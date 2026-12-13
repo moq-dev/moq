@@ -483,6 +483,8 @@ jobs:
         # virtual camera, a module load no pull request job should make.
         # `js worklet-matrix` loads `?worklet` output through the bundlers pinned in test/worklet.
         # `rs sweep` runs kio's suite under its adversarial sim schedules with the lost-wakeup probe.
+        # `c sanitize` and `cpp sanitize` run c/moq's and cpp/moq's probes under ASan, LSan, and
+        # UBSan, with negative controls proving each sanitizer still fires (see sh/sanitize.sh).
         # `test steady` runs one passthrough broadcast at 60 groups/s for 15 minutes over lite-07,
         # then over lite-06, and fails on a heap slope after warm-up, too long for a pull request
         # (see test/steady).
@@ -531,6 +533,14 @@ jobs:
             shell: .#rs
           - recipe: js worklet-matrix
             shell: .#js
+          # On x86, where the sanitizer lanes were proven; the sanitizers' shadow layout is
+          # address-space specific, as `rs tsan` found on ARM.
+          - recipe: c sanitize
+            shell: .#ffi
+            runner: ubuntu-24.04
+          - recipe: cpp sanitize
+            shell: .#ffi
+            runner: ubuntu-24.04
           - recipe: test steady
             shell: .#rs
           # Miri interprets kio's and moq-net's in-memory unsafe and kuic-sock's and moq-uring's

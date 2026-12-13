@@ -9,7 +9,7 @@
 //! Each case times the server's thread CPU over a burst on a connection that already freed the
 //! previous one's streams, so the cost of allocating fresh receive state for each stream shows.
 //!
-//! Run with `cargo bench -p kuic --features fuzz --bench receive_bursts`.
+//! Run with `cargo bench -p kuic --features _fuzz --bench receive_bursts`.
 
 use std::{fmt, task::Poll, time::Duration};
 

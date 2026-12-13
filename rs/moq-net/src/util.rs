@@ -194,7 +194,7 @@ impl TaskSet {
 	}
 
 	/// The children queued or running.
-	#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+	#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 	pub fn len(&self) -> usize {
 		self.state.read().queued.len() + self.active.len()
 	}

@@ -13,12 +13,23 @@ const CAP = 0.1;
  */
 const GAIN = 500;
 
+/** Speeding up takes only the depth every hop boundary over this many milliseconds kept, so it never strips the peak an arrival leaves. */
+const TROUGH = 500;
+
+/** The hop boundaries {@link TROUGH} spans. */
+const TROUGHS = TROUGH / 10;
+
 /** What a hop boundary decides on, in frames at the device rate. */
 export interface Inputs {
 	/** How far the playhead trails the shared clock: negative when it plays ahead of it. */
 	lag: number;
 	/** Received audio ahead of the playhead, decoded or still encoded. */
 	depth: number;
+	/**
+	 * The least `depth` at the hop boundaries over the last {@link TROUGH} milliseconds, this one's included,
+	 * each less the shifts splices took since, so speeding up never takes the same room twice.
+	 */
+	trough: number;
 	/** How far audio may trail the clock before it snaps onto it. Zero turns the stretch off. */
 	bound: number;
 	/** What the device reads at once. */
@@ -29,7 +40,7 @@ export interface Inputs {
 export interface Decision {
 	/** The rate the playhead moves at, less real time: positive plays faster, zero holds. */
 	pace: number;
-	/** The least and most one splice may shift the playhead. */
+	/** The range one splice may shift the playhead, which {@link Stretch.next} may widen toward zero to keep a tone's phase. */
 	low: number;
 	high: number;
 	/** Splice as soon as the cap allows, rather than once the pace adds up to a hop, as audio about to run out must. */
@@ -47,12 +58,13 @@ function hop(rate: number): number {
 /**
  * The shared decision rule. Audio about to run out, with less received ahead of the playhead than two
  * hops and a device read, slows down at the cap, never trailing the clock past the bound. Otherwise a
- * lag past half a hop moves the playhead toward the clock at a rate proportional to it. A splice moves
- * the playhead at least half a hop, never carries it more than half a hop past the clock, and never
- * speeds up into that cushion.
+ * lag past half a hop moves the playhead toward the clock at a rate proportional to it. A splice onto the
+ * clock moves the playhead at least half a hop, and no splice carries it more than half a hop past the
+ * clock or speeds up into that cushion, judged on the trough so the peak each arrival leaves is not stripped for
+ * the next trough to bridge.
  */
 export function decide(rate: number, inputs: Inputs): Decision {
-	const { lag, depth, bound, read } = inputs;
+	const { lag, depth, trough, bound, read } = inputs;
 	if (bound <= 0) return HOLD;
 	const frames = hop(rate);
 	const cushion = 2 * frames + read;
@@ -62,7 +74,7 @@ export function decide(rate: number, inputs: Inputs): Decision {
 	}
 	if (Math.abs(lag) <= least) return HOLD;
 	const pace = Math.min(Math.max((lag * 1000) / (rate * GAIN), -CAP), CAP);
-	if (lag > 0) return { pace, low: least, high: Math.floor(Math.min(lag + least, depth - cushion)), urgent: false };
+	if (lag > 0) return { pace, low: least, high: Math.floor(Math.min(lag + least, trough - cushion)), urgent: false };
 	return { pace, low: Math.ceil(lag - least), high: -least, urgent: false };
 }
 
@@ -97,6 +109,9 @@ export class Stretch {
 	#allowance = 0;
 	// Output frames until the next hop boundary.
 	#until = 0;
+	// The depth at the latest hop boundaries, less the shifts splices took since, and how many it has noted.
+	readonly #depths = new Float64Array(TROUGHS);
+	#noted = 0;
 
 	// The crossfade's weights, and the analysis scratch: the running energy across every channel.
 	readonly #weights: Float64Array;
@@ -171,12 +186,26 @@ export class Stretch {
 		this.#direction = 0;
 		this.#allowance = this.span;
 		this.#until = 0;
+		this.#noted = 0;
+	}
+
+	/**
+	 * Note the depth at this hop boundary, returning the least over the last {@link TROUGH} milliseconds of
+	 * them, each less the shifts splices took since: the decision's `trough`.
+	 */
+	trough(depth: number): number {
+		this.#depths[this.#noted % TROUGHS] = depth;
+		this.#noted++;
+		let least = depth;
+		for (let i = Math.min(this.#noted, TROUGHS) - 1; i >= 0; i--) least = Math.min(least, this.#depths[i]);
+		return least;
 	}
 
 	/**
 	 * Decide the hop starting now, returning the shift a splice took, or zero. The pace adds up until it
 	 * reaches a hop, or at once when urgent, and a splice then takes the most similar shift within a hop
-	 * of that, inside the decision's range, the cap's allowance, and what the stretch holds.
+	 * of that, inside the decision's range, the cap's allowance, and what the stretch holds, widened toward
+	 * zero to hold a whole period of any tone it reaches.
 	 */
 	next(decision: Decision): number {
 		this.#until = this.hop;
@@ -201,10 +230,20 @@ export class Stretch {
 			low = Math.max(low, Math.ceil(this.#owed) - this.hop);
 			high = Math.min(high, Math.floor(this.#owed) + this.hop);
 		}
-		const shift = this.#search(low, high, direction);
+		// Every range from half its far end, or from half a hop, to that far end holds a whole period of any
+		// tone it reaches, so its near end gives way that far, to a hop short of the far end, rather than jump a
+		// tone's phase. A splice onto the clock waits until it reaches a hop, as a spent allowance or thin depth
+		// may not let it, so it keeps any period up to one; an urgent bridge cannot wait.
+		const near = direction > 0 ? low : -high;
+		const far = direction > 0 ? high : -low;
+		if (near > far || (!decision.urgent && far < this.hop)) return 0;
+		const reach = Math.min(near, Math.max(far - this.hop, Math.min(Math.floor(this.hop / 2), Math.ceil(far / 2))));
+		const shift = direction > 0 ? this.#search(reach, far, direction) : this.#search(-far, -reach, direction);
 		if (shift === 0) return 0;
 		this.#shift = shift;
 		this.#faded = 0;
+		// The depths noted before it, as the splice leaves them.
+		for (let i = Math.min(this.#noted, TROUGHS) - 1; i >= 0; i--) this.#depths[i] -= shift;
 		this.#owed = Math.min(Math.max(this.#owed - shift, -this.span), this.span);
 		this.#allowance -= Math.abs(shift);
 		return shift;

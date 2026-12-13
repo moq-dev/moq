@@ -14,7 +14,7 @@ categories = ["multimedia", "filesystem"]
 
 [features]
 # Exposes the `fuzz/` harness's target body and seeds through the `fuzz` module.
-fuzz = []
+_fuzz = []
 
 [dependencies]
 bytes = { workspace = true }
@@ -42,12 +42,12 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "test-util", "time"] }
 workspace-hack = { path = "../workspace-hack" }
 
-# Writes the generated fuzzer corpus to disk. Needs the `fuzz` feature, so a default
+# Writes the generated fuzzer corpus to disk. Needs the `_fuzz` feature, so a default
 # build skips it.
 [[example]]
 name = "fuzz-seeds"
 path = "examples/fuzz-seeds.rs"
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "producer"

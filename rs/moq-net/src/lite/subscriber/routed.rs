@@ -27,9 +27,9 @@ use crate::{
 
 use super::{AnnouncedRoute, Subscriber};
 
-#[cfg(feature = "fuzz")]
+#[cfg(feature = "_fuzz")]
 mod bench;
-#[cfg(feature = "fuzz")]
+#[cfg(feature = "_fuzz")]
 pub use bench::{ClaimBench, ClaimShape};
 
 /// A prefix this session asked the peer for, by its Prefix ID.
@@ -44,6 +44,8 @@ struct Asked {
 
 /// An ANNOUNCE_REQUEST the peer has not answered yet.
 struct Editing {
+	/// What this answer can certify, narrowed by any revocations before it arrives.
+	grant: Option<crate::Prefixes>,
 	remove: Vec<u64>,
 	add: Vec<u64>,
 }
@@ -182,6 +184,8 @@ pub(in crate::lite) struct Routed {
 	asked: BTreeMap<u64, Asked>,
 	/// Live requests still missing SYNCED, relative to the session like the wants.
 	unsynced: BTreeSet<Path>,
+	/// Current authorized requests without a surviving, synced answer, including unsent ones.
+	missing: BTreeSet<Path>,
 	/// What of the grant the peer's answers already cover, `None` for everything: what
 	/// a grant change shows beyond it may already be in the peer's answer, unheard here.
 	covered: Option<crate::Prefixes>,
@@ -191,6 +195,8 @@ pub(in crate::lite) struct Routed {
 	/// The grant showed more since the last edit: the next is sent even when it changes
 	/// nothing, since its ANNOUNCE_OK follows what the change shows under a wider prefix.
 	regranted: bool,
+	/// The last acknowledged grant. Initial sets within it may still be outstanding.
+	acknowledged: Option<crate::Prefixes>,
 	next_prefix: u64,
 	/// The edits the peer has yet to answer, oldest first.
 	edits: VecDeque<Editing>,
@@ -373,9 +379,11 @@ impl Routed {
 			wants: BTreeMap::new(),
 			asked: BTreeMap::new(),
 			unsynced: BTreeSet::new(),
+			missing: BTreeSet::new(),
 			covered: permit.grant().cloned(),
 			gained: Vec::new(),
 			regranted: false,
+			acknowledged: permit.grant().cloned(),
 			next_prefix: 0,
 			edits: VecDeque::new(),
 			finished: false,
@@ -433,13 +441,21 @@ impl Routed {
 		if self.routing || self.finished || self.silent {
 			return;
 		}
+		let wanted = asks(&self.root, &self.permit, &self.wants);
+		// asking includes the edit in flight. Intersect it with live, synced IDs so
+		// neither a retiring parent nor its pending replacement can certify a reader.
+		let asking = self.stream.asking();
+		self.missing = wanted.iter().filter_map(|path| path.strip_prefix(&self.root)).collect();
+		for asked in self.asked.values() {
+			if asked.live && asking.contains(&asked.path) && !self.unsynced.contains(&asked.relative) {
+				self.missing.remove(&asked.relative);
+			}
+		}
 		// One edit at a time: its answer asks again for what the readers want by then, so
 		// a peer slow to answer holds one edit here, however often they come and go.
 		if !self.stream.answered() {
 			return;
 		}
-		let wanted = asks(&self.root, &self.permit, &self.wants);
-		let asking = self.stream.asking();
 		let edit = relay::Edit {
 			remove: asking.difference(&wanted).cloned().collect(),
 			add: wanted.difference(&asking).cloned().collect(),
@@ -452,20 +468,31 @@ impl Routed {
 		let _ = self.stream.ask(edit);
 	}
 
-	/// Let the origin's readers see each prefix synced whose answer is in: the peer
-	/// answered every request, and sent the initial set of each prefix asked for it.
+	/// Release each snapshot once every request covering its authorized regions has synced.
 	/// The caller serves what the node queued first.
 	pub(in crate::lite) fn release(&mut self) {
 		let done = self.finished || self.silent;
-		if !done && !self.stream.answered() {
+		if !done && self.routing && !self.stream.answered() {
 			return;
 		}
 		// Coarsening can put the request above the want. A grant can split it
 		// across several requests below. Look up both without visiting siblings.
-		let missing = &self.unsynced;
+		let missing = if self.routing { &self.unsynced } else { &self.missing };
+		let widening = if self.acknowledged.as_ref() == self.permit.grant() {
+			Vec::new()
+		} else {
+			self.permit
+				.beyond(self.acknowledged.as_ref())
+				.into_iter()
+				.filter(|(_, region)| self.root.join(region).is_ok())
+				.collect()
+		};
 		let answered = |prefix: &Path| {
-			done || missing.is_empty()
-				|| (!route::within_any(prefix, missing) && route::within_set(missing, prefix).next().is_none())
+			done || (!widening
+				.iter()
+				.any(|(_, region)| region.has_prefix(prefix) || prefix.has_prefix(region))
+				&& !route::within_any(prefix, missing)
+				&& route::within_set(missing, prefix).next().is_none())
 		};
 		for (want, snapshot) in &mut self.wants {
 			if snapshot.is_some() && answered(want) {
@@ -538,6 +565,7 @@ impl Routed {
 			return Vec::new();
 		}
 		let mut editing = Editing {
+			grant: self.permit.grant().cloned(),
 			remove: Vec::new(),
 			add: Vec::new(),
 		};
@@ -619,6 +647,7 @@ impl Routed {
 		self.stream
 			.recv(Msg::Edited)
 			.map_err(|err| refused(err, &mut self.cause))?;
+		self.acknowledged = editing.grant;
 		self.reask();
 		Ok(())
 	}
@@ -649,6 +678,9 @@ impl Routed {
 				let asked = self.asked.get(&prefix).filter(|asked| asked.live).ok_or(Error::ProtocolViolation)?;
 				if !self.unsynced.remove(&asked.relative) {
 					return Err(Error::ProtocolViolation);
+				}
+				if !self.edits.iter().any(|edit| edit.remove.contains(&prefix)) {
+					self.missing.remove(&asked.relative);
 				}
 				self.stream
 					.recv(Msg::Synced(asked.path.clone()))
@@ -885,11 +917,19 @@ impl Routed {
 		// synced.
 		if !permit.same_grant(&self.permit) {
 			// The peer's answers cover only what the new grant still shows of what they did.
-			self.covered = match (self.covered.take(), permit.grant()) {
-				(None, granted) => granted.cloned(),
-				(Some(covered), None) => Some(covered),
-				(Some(covered), Some(granted)) => Some(covered.intersect(granted)),
-			};
+			if let Some(granted) = permit.grant() {
+				let narrow = |previous: &mut Option<crate::Prefixes>| {
+					*previous = Some(match previous {
+						Some(before) => before.intersect(granted),
+						None => granted.clone(),
+					});
+				};
+				narrow(&mut self.covered);
+				narrow(&mut self.acknowledged);
+				for edit in &mut self.edits {
+					narrow(&mut edit.grant);
+				}
+			}
 			let overlaps = |a: &Path, b: &Path| a.has_prefix(b) || b.has_prefix(a);
 			let asking = self.stream.asking();
 			let mut before = std::mem::take(&mut self.gained);

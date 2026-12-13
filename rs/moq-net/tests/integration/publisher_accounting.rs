@@ -1171,17 +1171,10 @@ mod parity {
 			if event == Event::Read && self.events.contains(&Event::Read) {
 				return Err(Disabled);
 			}
-			// Known divergences: a group created after its drop, which reaches only the readers the
-			// drop has not settled, as documented (moq-dev/moq#10454), and one created below a
-			// finished track's end, which an arrival reader of the publisher's own track holds back
-			// (moq-dev/moq#10455).
+			// Known divergence: a group created after its drop reaches only the readers the drop
+			// has not settled, as documented (moq-dev/moq#10454).
 			if let Event::Step(Step::Append(key) | Step::Create(key)) = event
 				&& self.recreates(key)
-			{
-				return Err(Disabled);
-			}
-			if let Event::Step(Step::Create(_)) = event
-				&& self.events.contains(&Event::Step(Step::Finish))
 			{
 				return Err(Disabled);
 			}
@@ -1270,6 +1263,25 @@ mod parity {
 	#[test]
 	fn warm_copies_read_as_the_source_after_expiry() {
 		let stats = explore(Source::Expiring, 5, EXPIRING, true);
+		assert!(stats.distinct > 50, "{stats:?}");
+	}
+
+	/// Creates around a finish, deep enough for a group created below a finished end after a
+	/// reader subscribed: [`STEPS`] at depth 3 has no room for two creates, a finish, and a read.
+	const CREATING: &[Step] = &[Step::Create(0), Step::Create(2), Step::Release, Step::Finish];
+
+	/// Every history of up to four [`CREATING`] steps, read through cold relays as from the
+	/// publisher.
+	#[test]
+	fn cold_copies_read_as_the_source_around_a_finish() {
+		let stats = explore(Source::Unbounded, 4, CREATING, false);
+		assert!(stats.distinct > 50, "{stats:?}");
+	}
+
+	/// [`cold_copies_read_as_the_source_around_a_finish`] through warmed copies.
+	#[test]
+	fn warm_copies_read_as_the_source_around_a_finish() {
+		let stats = explore(Source::Unbounded, 4, CREATING, true);
 		assert!(stats.distinct > 50, "{stats:?}");
 	}
 

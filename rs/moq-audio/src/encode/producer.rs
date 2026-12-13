@@ -2109,6 +2109,79 @@ mod tests {
 		assert_eq!(retired.len(), 16);
 	}
 
+	/// Each utterance shorter than an Opus packet goes out as a group its end opens, so the second
+	/// one's end arrives behind the first's: the decoder still treats it as a fresh encoder,
+	/// trimming its pre-skip so its audio lands at its own stamp.
+	#[kio::test]
+	async fn consecutive_sub_frame_utterances_each_trim_the_pre_skip() {
+		const FRAMES: usize = 860;
+		const IMPULSE: usize = 700;
+		let input = Input {
+			format: Format::F32,
+			sample_rate: 48_000,
+			layout: Layout::Mono,
+		};
+		let options = Options {
+			track: Some("audio".to_string()),
+			config: Config {
+				layout: Layout::Mono,
+				bitrate: Some(moq_net::bandwidth::Rate::from_bps(128_000)),
+				..Config::default()
+			},
+			..Options::default()
+		};
+		let mut decoder_config = Encoder::new(&options.config).unwrap().catalog();
+		decoder_config.warmup = None;
+
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let consumer = broadcast.consume();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
+		let mut audio = AudioConsumer::new(
+			&consumer,
+			&decoder_config,
+			"audio",
+			DecodeOptions {
+				delay: crate::decode::Delay {
+					max: Some(Duration::from_secs(10)),
+					..Default::default()
+				},
+				..DecodeOptions::new()
+			},
+		)
+		.await
+		.unwrap();
+
+		let mut pcm = vec![0.0f32; FRAMES];
+		pcm[IMPULSE] = 1.0;
+		producer.write(&pcm_frame(&pcm, 0)).unwrap();
+		producer.discontinuity().unwrap();
+		producer.write(&pcm_frame(&pcm, 1_000_000)).unwrap();
+		let _finished = producer.finish().unwrap();
+
+		// Each utterance's samples, by where they land relative to its start.
+		let mut utterances = [Vec::new(), Vec::new()];
+		while let Some(frame) = decoded_frame(&mut audio).await.unwrap() {
+			let micros = frame.timestamp.as_micros().unwrap();
+			let (utterance, start) = if micros < 1_000_000 { (0, 0) } else { (1, 1_000_000) };
+			let offset = usize::try_from((micros - start) * 48_000 / 1_000_000).unwrap();
+			let samples = &mut utterances[utterance];
+			let pcm = Format::F32.as_interleaved_f32(&frame.data, 1).unwrap();
+			samples.resize(offset, 0.0);
+			samples.extend_from_slice(&pcm);
+		}
+		for (utterance, samples) in utterances.iter().enumerate() {
+			assert_eq!(samples.len(), FRAMES, "utterance {utterance} length");
+			let peak = (0..samples.len())
+				.max_by(|&a, &b| samples[a].abs().total_cmp(&samples[b].abs()))
+				.unwrap();
+			assert!(
+				peak.abs_diff(IMPULSE) <= 4,
+				"utterance {utterance} impulse landed at {peak}, not {IMPULSE}"
+			);
+		}
+	}
+
 	/// Terminal Opus lookahead samples survive both exact-frame and partial-frame input.
 	#[kio::test]
 	async fn finish_publishes_the_opus_lookahead_tail() {

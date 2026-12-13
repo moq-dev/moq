@@ -86,9 +86,6 @@ the audit; leaving the deadlocked `cut.md` link).
 
 ## Waiting
 
-- moq-dev/moq: `@moq/libav` is unpublished
-  ([#10476](https://github.com/moq-dev/moq/issues/10476), owned by the release
-  cut); the first run waits until it is on npm, then delete this item.
 - Maintainer (action): provision disposable Linux and Windows VMs with network
   access plus dedicated short-lived, budget-limited Claude API and Codex
   `auth.json` credentials for phase 3, and confirm which published release tag to
@@ -99,4 +96,3 @@ the audit; leaving the deadlocked `cut.md` link).
 
 - [Relay stack](/quest/0.22.0/relay-windows-main-stack.md), [onboarding](/quest/0.22.x/agent-onboarding.md), [comparison](/quest/0.22.x/use-case-compare.md), [interactive](/quest/0.22.x/use-case-interactive.md), [cameras](/quest/0.22.x/use-case-cameras.md) - this baseline's fixes
 - [moq-dev/moq.dev#330](https://github.com/moq-dev/moq.dev/issues/330) - website fixes from this baseline
-- [#10476](https://github.com/moq-dev/moq/issues/10476) - `@moq/libav` publishing, owned by the release cut

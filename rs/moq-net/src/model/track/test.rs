@@ -28522,3 +28522,23 @@ fn routed_group_read_follows_a_replaced_copy() {
 	}
 	drop(first);
 }
+
+/// An arrival reader of a finished track takes a group created below its end as it lands,
+/// while the held `Requests` handle still owes the keys between: only key order waits on them.
+#[test]
+#[cfg(feature = "async")]
+fn an_arrival_read_takes_a_group_created_below_a_finished_end() {
+	let producer = track_producer("test", Info::timed());
+	let requests = producer.requests();
+	let at = |millis| Frame::new(Timestamp::from_millis(millis).unwrap(), &b"a"[..]);
+	requests.create_group(at(2)).unwrap().finish().unwrap();
+	let producer = producer.finish().unwrap();
+
+	let mut arrival = producer.subscribe(Subscription::default().with_ranges([Range::ALL]));
+	assert_eq!(arrival.assert_group().start, 2);
+	arrival.assert_no_group();
+
+	requests.create_group(at(0)).unwrap().finish().unwrap();
+	assert_eq!(arrival.assert_group().start, 0, "lands at once");
+	arrival.assert_no_group();
+}

@@ -22,7 +22,7 @@ Public API: none. Wire: none.
 
 ## Waiting
 
-- moq-dev/moq: [Switch moq's bindings to rust2's exporter](/quest/m3/ffi-exporter.md) lands and deletes `[tool.maturin]` from root `pyproject.toml`; check with `git grep 'tool.maturin' pyproject.toml` returning no match.
+- moq-dev/moq: [Switch moq's bindings to rust2's exporter](/quest/0.23/ffi-exporter.md) lands and deletes `[tool.maturin]` from root `pyproject.toml`; check with `git grep 'tool.maturin' pyproject.toml` returning no match.
 
 ## Required
 
@@ -30,4 +30,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Switch moq's bindings to rust2's exporter](/quest/m3/ffi-exporter.md) - removes maturin from root `pyproject.toml`
+- [Switch moq's bindings to rust2's exporter](/quest/0.23/ffi-exporter.md) - removes maturin from root `pyproject.toml`

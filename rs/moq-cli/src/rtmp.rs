@@ -5,8 +5,8 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use anyhow::Context;
 use moq_rtmp::{Client, Connect, Export, Import, Pull, Push, Request, Server};
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::moq::{ImportTarget, notify_ready};
@@ -147,24 +147,23 @@ pub async fn connect_import(target: ImportTarget, url: Url) -> anyhow::Result<()
 	Ok(client.pull(pull).await?)
 }
 
-/// Push a broadcast from the Origin to a remote RTMP server (export).
+/// Push a broadcast from the Origin to a remote RTMP server (export), once it is served,
+/// unless `stop` is cancelled first.
 pub async fn connect_export(
 	origin: moq_net::origin::Consumer,
 	url: Url,
 	name: String,
 	delay: Duration,
+	stop: CancellationToken,
 ) -> anyhow::Result<()> {
 	let name = moq_net::Path::new(&name)?;
 	let (connect, key) = parse_url(&url)?;
-	// Wait for the broadcast to be announced before dialing; the FLV export resolves any
+	// Wait for the broadcast to be served before dialing; the FLV export resolves any
 	// referenced sibling broadcast through the same origin.
-	let broadcast = origin
-		.follow(&name, None)?
-		.available()
-		.await
-		.with_context(|| format!("failed to resolve broadcast `{name}`"))?
-		.context("went offline before serving")?;
-	let source = moq_mux::Source::new(origin, broadcast);
+	let format = moq_mux::catalog::CatalogFormat::default();
+	let Some(source) = crate::follow::serving(&origin, name.clone(), format, stop.cancelled_owned()).await? else {
+		return Ok(());
+	};
 
 	// The stream key is the ingest credential, so log the URL without it instead.
 	tracing::info!(url = %connect.url, %name, "RTMP client pushing");

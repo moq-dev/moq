@@ -11,7 +11,7 @@ gates the merge queue.
 
 Non-goals: hardware counters or wall-clock timing per landing (the
 [nightly series](/quest/m4/perf/kuic-series.md) and pre-release
-[performance audit](/quest/m3/audit-perf.md) cover those); other
+[performance audit](/quest/0.22.x/audit-perf.md) cover those); other
 crates, which [the batch count](/quest/m3/landing-counts/batch-count.md)
 covers.
 
@@ -22,7 +22,7 @@ Decided 2026-12-06 (maintainer, /quest-run, on
 ✅ count every landing that can move kuic on `main` right after it lands,
 each against its parent, so a regression names its PR without a bisect;
 nothing gates the merge queue, so the 2026-10-20 "benchmarks never gate the
-queue" decision ([the performance audit](/quest/m3/audit-perf.md)) stands
+queue" decision ([the performance audit](/quest/0.22.x/audit-perf.md)) stands
 (rejected: gating the queue on the exact count for kuic PRs; the rule and
 the nightly series alone). The maintainer's concern, from the pick round of
 [moq-dev/moq#10010](https://github.com/moq-dev/moq/pull/10010#issuecomment-7283310247),
@@ -47,7 +47,7 @@ Guidance, for the implementer to confirm against the tree:
   landing touched their code.
 - **Where it runs.** Decided 2026-12-07 (maintainer, `/quest-plan` backlog
   audit): ✅ run on the generic `public` runner pool (per
-  [ci/README.md](/quest/m3/ci/README.md)'s 2026-12-06 rule banning per-repo
+  [ci/README.md](/quest/0.22.0/ci/README.md)'s 2026-12-06 rule banning per-repo
   pinned runners) rather than pinning a dedicated repository runner (rejected:
   pinning a dedicated per-repo runner; deleting this quest in favor of
   `batch-count.md` alone). Instruction builds export `MBX_DISABLE=1`

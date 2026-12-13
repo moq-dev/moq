@@ -1,4 +1,4 @@
-//! Test support, enabled by the `fuzz` feature: fuzz target bodies for the wire codecs and
+//! Test support, enabled by the `_fuzz` feature: fuzz target bodies for the wire codecs and
 //! sessions and their seeds, plus the hooks the benches and `moq-net-tests` reach private
 //! state through.
 //!
@@ -22,7 +22,7 @@ pub use request::request;
 pub use session::{session_ietf, session_lite};
 
 /// Lite-07 claims and request edits for the claims bench.
-#[cfg(feature = "fuzz")]
+#[cfg(feature = "_fuzz")]
 pub use crate::lite::{ClaimBench, ClaimShape, RequestBench};
 /// Lite-07 publisher run loops for the publisher bench.
 pub use crate::lite::{CoverageBench, UpdateBench};
@@ -1140,6 +1140,21 @@ pub fn session_meter(registry: &crate::stats::Registry, tier: crate::stats::Tier
 		.tier(tier)
 		.session(crate::stats::SessionInfo::new(Path::new(label).expect("label fits")));
 	Meter(session.egress(Path::new(path).expect("path fits")).meter())
+}
+
+/// Build a session-local payload meter narrowed to the track `name`, as a session's egress
+/// lookup of a track hands out.
+pub fn track_meter(
+	registry: &crate::stats::Registry,
+	tier: crate::stats::Tier,
+	label: &str,
+	path: &str,
+	name: &str,
+) -> Meter {
+	let session = registry
+		.tier(tier)
+		.session(crate::stats::SessionInfo::new(Path::new(label).expect("label fits")));
+	Meter(session.egress(Path::new(path).expect("path fits")).track(name).meter())
 }
 
 /// Build the original per-path-only payload meter as the benchmark baseline.

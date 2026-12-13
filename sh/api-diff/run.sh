@@ -6,7 +6,10 @@
 # surface) as headers against the released archives. Writes
 # target/api-diff/report.md and prints it.
 #
-# usage: sh/api-diff/run.sh [--deny] [rust|js|ffi]...
+# usage: sh/api-diff/run.sh [--deny] [--changed=BASE] [rust|js|ffi]...
+#
+# --changed=BASE diffs only the surfaces the branch's diff since BASE can change
+# (sh/api-diff/scope.py), as main's merge queue does while the cycle is additive.
 #
 # --deny exits 1 on any break, for backports into `release`. Without it the run
 # only reports, as the cut PR does: release-plz bumps Rust versions after the cut
@@ -21,12 +24,14 @@
 # until rendered; that fails closed. See sortUnion in js/common/api.ts.
 set -euo pipefail
 
-usage="usage: sh/api-diff/run.sh [--deny] [rust|js|ffi]..."
+usage="usage: sh/api-diff/run.sh [--deny] [--changed=BASE] [rust|js|ffi]..."
 deny=
+changed=
 backends=()
 for arg in "$@"; do
     case "$arg" in
         --deny) deny=1 ;;
+        --changed=?*) changed=${arg#--changed=} ;;
         rust | js | ffi) backends+=("$arg") ;;
         *)
             echo "$usage" >&2
@@ -42,6 +47,27 @@ out=$root/target/api-diff
 base=${API_DIFF_BASE:-origin/release}
 rm -rf "$out"
 mkdir -p "$out"
+
+# `<backend> [name]` lines; a backend with none is skipped.
+declare -A scoped=()
+if [[ -n "$changed" ]]; then
+    selection=$(python3 sh/api-diff/scope.py "$changed")
+    while read -r backend name; do
+        [[ -n "$backend" ]] || continue
+        scoped[$backend]=1
+        [[ -z "$name" ]] || scoped["$backend $name"]=1
+    done <<<"$selection"
+    picked=()
+    for backend in "${backends[@]}"; do
+        [[ ! -v "scoped[$backend]" ]] || picked+=("$backend")
+    done
+    backends=("${picked[@]}")
+fi
+
+# Whether a scoped run covers this backend's surface `name`.
+wanted() {
+    [[ -z "$changed" || -v "scoped[$1 $2]" ]]
+}
 
 summary=$out/summary.md
 details=$out/details.md
@@ -93,7 +119,9 @@ compare() {
 # A feature whose name starts with `_` is private, as cargo-semver-checks' own
 # feature heuristic has it, so a crate whose current or released version defines
 # one is documented again alone on both sides without it: in the shared builds, a
-# dependent that enables it would unify it in.
+# dependent that enables it would unify it in. A released feature `X` that the current
+# crate has made private as `_X`, and no longer defines publicly, is left off the baseline
+# too, so the hooks it gated don't read as removed.
 rust() {
     local name kinds lib id path index version features status log target private public dir result other
     local crates=() libs=() versions=() ids=() current=() baseline=()
@@ -109,10 +137,11 @@ rust() {
     local packages
     packages=$(cargo metadata --locked --no-deps --format-version 1 |
         jq -r '.packages[] | select(.publish != []) |
-            "\(.name) \([.targets[].kind[]] | unique | join(",")) \([.targets[] | select(.kind | index("lib") or index("rlib")) | .name][0] // "-") \(any(.features | keys[]; startswith("_"))) [\([.features | keys[] | select(startswith("_") | not)] | join(","))] \(.id)"')
+            "\(.name) \([.targets[].kind[]] | unique | join(",")) \([.targets[] | select(.kind | index("lib") or index("rlib")) | .name][0] // "-") \([.features | keys[] | select(startswith("_"))] | tojson) \([.features | keys[] | select(startswith("_") | not)] | tojson) \(.id)"')
     while read -r name kinds lib private public id; do
         # A binary or a C library has no Rust API; libmoq and moq-ffi are diffed as FFI.
         [[ ",$kinds," == *,lib,* || ",$kinds," == *,rlib,* ]] || continue
+        wanted rust "$name" || continue
         # The sparse index shards names by length: 3/k/kio, ha/ng/hang.
         case ${#name} in
             1 | 2) path=${#name}/$name ;;
@@ -120,7 +149,8 @@ rust() {
             *) path=${name:0:2}/${name:2:2}/$name ;;
         esac
         index=$out/rust/$name.index
-        status=$(curl -sS -o "$index" -w '%{http_code}' "https://index.crates.io/$path")
+        # Retries a timeout, a refused connection, or a 408, 429, or 5xx; anything else still fails.
+        status=$(curl -sS --retry 4 --retry-connrefused -o "$index" -w '%{http_code}' "https://index.crates.io/$path")
         case "$status" in
             200) ;;
             404)
@@ -135,32 +165,30 @@ rust() {
         # The highest release that is neither yanked nor a pre-release, and its features.
         version=$(jq -rs '[.[] | select((.yanked | not) and (.vers | contains("-") | not))]
             | max_by(.vers | split(".") | map(tonumber)) | .vers' "$index")
-        features=$(jq -cs --arg v "$version" '.[] | select(.vers == $v) | (.features // {}) + (.features2 // {}) | keys' "$index")
-        # Temporary: moq-mux 0.22.0's `fuzz` reads files its tarball lacks, so that baseline can't
-        # build with it (moq-dev/moq#10897). Delete once moq-mux 0.22.1 is published.
-        if [[ $name == moq-mux && $version == 0.22.0 ]]; then
-            features=$(jq -c 'map(select(. != "fuzz"))' <<<"$features")
-        fi
+        features=$(jq -cs --arg v "$version" --argjson private "$private" --argjson public "$public" '.[] | select(.vers == $v)
+            | (.features // {}) + (.features2 // {}) | keys
+            | map(select(. as $f | ($private | index(["_" + $f]) | not) or ($public | index([$f]))))' "$index")
         printf '%s = { version = "=%s", features = %s }\n' "$name" "$version" "$features" >>"$manifest"
         # Either side's, so deleting a crate's last private feature still diffs it alone.
-        if [[ $private == true || $(jq 'any(.[]; startswith("_"))' <<<"$features") == true ]]; then
-            # The brackets keep an empty list one field wide.
-            public=${public#[}
-            isolated[${#crates[@]}]=${public%]}
+        # It stays out of the shared builds, which would document it only to be overwritten.
+        if [[ $private != "[]" || $(jq 'any(.[]; startswith("_"))' <<<"$features") == true ]]; then
+            isolated[${#crates[@]}]=$(jq -r 'join(",")' <<<"$public")
             isolated_released[${#crates[@]}]=$(jq -c 'map(select(startswith("_") | not))' <<<"$features")
+        else
+            current+=(-p "$id")
         fi
         crates+=("$name")
         libs+=("$lib")
         versions+=("$version")
         ids+=("$id")
-        current+=(-p "$id")
     done <<<"$packages"
 
     # The baseline resolves its own lockfile, as a consumer of those releases
     # would. A release without a library, or with another name for it, shows here.
-    packages=$(cargo metadata --manifest-path "$manifest" --format-version 1 |
-        jq -r '.packages[] | select(.source != null) |
-            "\(.name) \(.version) \([.targets[] | select(.kind | index("lib") or index("rlib")) | .name][0] // "-")"')
+    local metadata
+    metadata=$(cargo metadata --manifest-path "$manifest" --format-version 1)
+    packages=$(jq -r '.packages[] | select(.source != null) |
+        "\(.name) \(.version) \([.targets[] | select(.kind | index("lib") or index("rlib")) | .name][0] // "-")"' <<<"$metadata")
     while read -r name version lib; do
         released["$name $version"]=$lib
     done <<<"$packages"
@@ -168,15 +196,20 @@ rust() {
         if [[ "${released["${crates[$i]} ${versions[$i]}"]:--}" == - ]]; then
             row "${crates[$i]}" "${versions[$i]} (no library)" new
             unset "crates[$i]"
-        else
+        elif [[ ! -v "isolated[$i]" ]]; then
             baseline+=(-p "${crates[$i]}@${versions[$i]}")
         fi
     done
 
     export RUSTC_BOOTSTRAP=1 RUSTDOCFLAGS="-Z unstable-options --output-format json"
     target=$(cargo metadata --locked --no-deps --format-version 1 | jq -r .target_directory)
-    cargo doc --locked --no-deps --all-features "${current[@]}"
-    CARGO_TARGET_DIR=$target/api-diff-baseline cargo doc --manifest-path "$manifest" --no-deps "${baseline[@]}"
+    # Without a `-p`, Cargo would document every default member.
+    if ((${#current[@]})); then
+        cargo doc --locked --no-deps --all-features "${current[@]}"
+    fi
+    if ((${#baseline[@]})); then
+        CARGO_TARGET_DIR=$target/api-diff-baseline cargo doc --manifest-path "$manifest" --no-deps "${baseline[@]}"
+    fi
     for i in "${!isolated[@]}"; do
         # Unset above when the release has no library.
         [[ -n ${crates[$i]:-} ]] || continue
@@ -207,13 +240,17 @@ rust() {
                 result="break"
                 # Temporary: moq-net re-exports what moved to kixel-net, which rustdoc JSON
                 # shows cargo-semver-checks as missing items (moq-dev/moq#11083). Delete once
-                # moq-net 0.22.2, which re-exports them too, is published.
+                # a moq-net release with the move is published: 0.22.2 shipped from `release`
+                # without it.
                 # Only item-level lints fire on a crate move; member-level ones (methods,
                 # variants, fields) still read as a break. Test empty output, not `grep -q`,
                 # which exits early and lets SIGPIPE under pipefail fake a match.
                 other=$(grep -E '^--- failure ' "$log" |
                     grep -vE '^--- failure (struct|enum|trait|function|module|union|pub_module_level_const|pub_static|declarative_macro)_missing: ' || true)
-                if [[ $name == moq-net && ${versions[$i]} == 0.22.1 && -z $other ]]; then
+                if [[ $name == moq-net && -z $other ]] &&
+                    jq -e --arg v "${versions[$i]}" 'any(.packages[]; .name == "moq-net" and .version == $v
+                        and .source != null and all(.dependencies[]; .name != "kixel-net"))' <<<"$metadata" >/dev/null &&
+                    only_moved "$target/doc/moq_net.json" "$log"; then
                     result=re-exported
                 fi
                 row "$name" "${versions[$i]}" "$result" "$(grep -vE '^ *(Parsing|Parsed|Checked|Finished) ' "$log" |
@@ -228,6 +265,48 @@ rust() {
     done
 }
 
+# Whether every item a semver-checks `log` reports missing is one the current crate's
+# rustdoc `json` re-exports from kixel-net, by kind and name, or sits under a module it
+# re-exports, so an item removed rather than moved still breaks (see moq-net in rust()).
+# A log it finds no item in fails, so a change in its format can't pass a removal.
+only_moved() {
+    local reexported
+    reexported=$(jq -r '.paths as $paths | .index[]
+        | select(.inner.use? and (.inner.use.source | startswith("kixel_net::")))
+        | "\($paths[.inner.use.id | tostring].kind) \(.inner.use.name)"' "$1")
+    awk -v reexported="$reexported" '
+        BEGIN {
+            split("struct enum trait function module union pub_module_level_const pub_static declarative_macro", lints, " ")
+            split("struct enum trait function module union constant static macro", kinds, " ")
+            for (i in lints) kind[lints[i] "_missing"] = kinds[i]
+            n = split(reexported, lines, "\n")
+            for (i = 1; i <= n; i++) {
+                split(lines[i], f, " ")
+                moved[f[1] " " f[2]] = 1
+                if (f[1] == "module") modules[f[2]] = 1
+            }
+        }
+        /^--- failure / { lint = $3; sub(/:$/, "", lint); failed = 0; next }
+        /^Failed in:$/ { failed = 1; next }
+        failed && /^  / {
+            item = $0
+            sub(/(, previously)? in file .*/, "", item)
+            words = split(item, word, " ")
+            segments = split(word[words], segment, "::")
+            ok = (kind[lint] " " segment[segments]) in moved
+            for (i = 1; i < segments && !ok; i++) ok = segment[i] in modules
+            items++
+            if (!ok) {
+                print "api-diff: " lint " " word[words] " is not re-exported from kixel-net" > "/dev/stderr"
+                bad = 1
+            }
+            next
+        }
+        { failed = 0 }
+        END { exit bad || !items }
+    ' "$2"
+}
+
 # Each published `@moq/*` package's committed API reports against reports this
 # checkout's renderer (js/common/api.ts) draws from the base branch's source, so
 # a change to the renderer never reads as a change to the API. `just check`
@@ -237,21 +316,43 @@ js() {
         echo "api-diff: $base does not exist; fetch it or set API_DIFF_BASE" >&2
         exit 1
     }
-    local manifest dir name file entry surface
-    # The renderer imports TypeDoc from this checkout's install, which a fresh runner lacks. The
-    # current checkout uses the coordinated full install shared with other readers.
-    uv run --no-project python sh/js/install.py frozen >&2
-    # Not local: the trap runs after a failure has unwound this function's locals.
-    checkout=$out/js/checkout
-    # A run killed before its trap leaves the worktree registered, as on a
-    # persistent runner, which would refuse this add.
-    git worktree prune
-    git worktree add --detach "$checkout" "$base" >&2
-    trap 'git worktree remove --force "$checkout"' EXIT
-    (cd "$checkout" && bun install --frozen-lockfile --ignore-scripts) >&2
-    bun js/common/api.ts baseline "$checkout" "$out/js/baseline"
-    git worktree remove --force "$checkout"
-    trap - EXIT
+    local manifest dir name file entry surface key cache staged
+    # The baseline depends only on the base's source and this checkout's renderer and its
+    # install, so a persistent runner keeps one per pair and renders again only when either
+    # moves. Entries unused for 30 days go.
+    # patches/ holds the patches Bun applies, which bun.lock names only by path; it may be empty.
+    key=$(git rev-parse "$base^{commit}")-$(
+        shopt -s nullglob
+        cat js/common/*.ts js/common/package.json package.json bun.lock patches/* sh/api-diff/run.sh | git hash-object --stdin
+    )
+    cache=${XDG_CACHE_HOME:-$HOME/.cache}/moq-api-diff/js
+    mkdir -p "$cache" "$out/js"
+    find "$cache" -mindepth 1 -maxdepth 1 -mtime +30 -exec rm -rf {} +
+    if [[ -d "$cache/$key" ]]; then
+        echo "api-diff: reusing the JS baseline rendered from $base" >&2
+        touch "$cache/$key"
+        cp -R "$cache/$key" "$out/js/baseline"
+    else
+        # The renderer imports TypeDoc from this checkout's install, which a fresh runner lacks. The
+        # current checkout uses the coordinated full install shared with other readers.
+        uv run --no-project python sh/js/install.py frozen >&2
+        # Not local: the trap runs after a failure has unwound this function's locals.
+        checkout=$out/js/checkout
+        # A run killed before its trap leaves the worktree registered, as on a
+        # persistent runner, which would refuse this add.
+        git worktree prune
+        git worktree add --detach "$checkout" "$base" >&2
+        trap 'git worktree remove --force "$checkout"' EXIT
+        (cd "$checkout" && bun install --frozen-lockfile --ignore-scripts) >&2
+        bun js/common/api.ts baseline "$checkout" "$out/js/baseline"
+        git worktree remove --force "$checkout"
+        trap - EXIT
+        # Staged beside the entry and renamed into place, so a concurrent run on the same
+        # host never reads a partial one; when another run got there first, its copy stays.
+        staged=$(mktemp -d "$cache/.staged.XXXXXX")
+        cp -R "$out/js/baseline/." "$staged"
+        mv -T "$staged" "$cache/$key" 2>/dev/null || rm -rf "$staged"
+    fi
     # A package published at either end is compared, so one deleted or made private since the
     # baseline reads as removed instead of dropping out of the loop.
     local -A js_dirs=() js_versions=()
@@ -280,6 +381,7 @@ js() {
     done <<<"$manifests"
     # Sorted, since an associative array iterates in hash order and the report's rows should not shuffle.
     while read -r name; do
+        wanted js "$name" || continue
         dir=${js_dirs[$name]:-/nonexistent}
         while read -r file; do
             entry=${file%.api.md}
@@ -307,6 +409,10 @@ done
     echo "# Public API diff"
     echo
     echo "Each surface against its last published release. Feature PRs mark breaks with ! and describe migration in Impact; the breaking cut writes MIGRATE.md sections. A backport must have no API breaks."
+    if [[ -n "$changed" ]]; then
+        echo
+        echo "Only the surfaces the diff since $changed can change: ${backends[*]:-none}."
+    fi
     echo
     cat "$summary"
     if [[ -s "$details" ]]; then

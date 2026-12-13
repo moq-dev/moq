@@ -12,7 +12,10 @@ match CI. `just check` and `just fix` refuse to run outside it; set
 
 Use `nix develop .#rs` for `just rs` commands, `.#js` for TypeScript and
 browser-only checks, and `.#ffi` for bindings. The `.#drafts` and `.#infra`
-shells cover Internet-Drafts and infrastructure work. Use the default shell
+shells cover Internet-Drafts and infrastructure work. On x86_64 Linux,
+`nix develop .#android -c just rs android` lints and builds the Android
+backends with a pinned NDK; that shell accepts the Android SDK license, so it
+stays opt-in. Use the default shell
 for `just check`, `just fix`, packaging, and the cross-language media harness;
 `just check` and `just fix` refuse to run in a narrow shell.
 
@@ -26,7 +29,7 @@ for `just check`, `just fix`, packaging, and the cross-language media harness;
 | `just ci` | Run the merge queue's gate locally, strictly, before every push. No CI runs on pull requests; for `main` and `release`, only the queue gates landing. |
 | `just gate` | `just ci` over every package, as nightly and `release`'s merge queue run it. `just gate rs` runs only the named module. |
 | `just fix --all`, `just check --all` | The same, over every package. |
-| `just api-diff` | Diff every published API against its last release, the JS reports against ones rendered from `origin/release`. `release`'s merge queue runs it with `--deny`, which fails a backport on any break. |
+| `just api-diff` | Diff every published API against its last release, the JS reports against ones rendered from `origin/release`. `release`'s merge queue runs it with `--deny`, which fails a backport on any break; while the cycle is additive, `main`'s queue adds `--changed=BASE`, diffing only the surfaces the group's diff can change. |
 | `just pub bbb <url>` | Publish Big Buck Bunny (also `tos`, `clock`, `gst`, `hls`). |
 | `just relay` | Run a local relay on its own. |
 | `just boy` | Run the [MoQ Boy](/bin/demo) demo. |
@@ -130,8 +133,7 @@ WebCodecs fallback, with Nix. On Windows it downloads the published package of
 the same version instead, and fails until npm has that version.
 
 Run `just` recipes from **Git Bash**, not PowerShell or `cmd`: they need
-`bash`. Only one `just dev` can run at a time on Windows, because
-the free-port probe needs `lsof`. If a rebuild fails with "Access is denied",
+`bash`. `just dev` probes for a free TCP and UDP port starting at 4443. If a rebuild fails with "Access is denied",
 a previous relay is still running:
 
 ```bat

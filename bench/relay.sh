@@ -107,15 +107,17 @@ relay_config() {
 # A connect can succeed against somebody else's listener while our child is alive.
 # Check both sockets on the actual relay PID before treating that probe as readiness.
 relay_owns_port() {
-    local pid=$1 port=$2
-    lsof -nP -a -p "$pid" -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1 &&
-        lsof -nP -a -p "$pid" -iUDP:"$port" >/dev/null 2>&1 &&
-        case $TRANSPORT in
-            wss | tcp | tls) lsof -nP -a -p "$pid" -iTCP:"$((port + 2))" -sTCP:LISTEN >/dev/null 2>&1 ;;
-        esac
+    "${BENCH_XTASK:-$ROOT/sh/xtask}" harness owns "$1" "$2" "$TRANSPORT"
 }
 
 start_relay() {
+    # Keep teardown independent of Cargo output eviction for the entire run.
+    local helper
+    if [[ ! -x "$RUN/xtask" ]]; then
+        helper=${BENCH_XTASK:-$("$ROOT/sh/xtask")} || return
+        ln -L "$helper" "$RUN/xtask" 2>/dev/null || cp -L "$helper" "$RUN/xtask" || return
+    fi
+    BENCH_XTASK="$RUN/xtask"
     local relay=$1
     local directory=$2
     local runtime=${3:-}
@@ -156,7 +158,7 @@ start_relay() {
         if [[ ${INSTRUCTION_AFFINITY:-false} == true ]]; then
             affinity=(taskset -c "$BENCH_RELAY_CPUS")
         fi
-        env "${environment[@]}" "${affinity[@]}" "$relay" "$config" >"$log" 2>&1 &
+        "$BENCH_XTASK" harness spawn -- env "${environment[@]}" "${affinity[@]}" "$relay" "$config" >"$log" 2>&1 &
         RELAY_PID=$!
 
         for _ in {1..100}; do
@@ -179,7 +181,7 @@ start_relay() {
         done
 
         if [[ -n $RELAY_PID ]]; then
-            kill "$RELAY_PID" 2>/dev/null || true
+            "$BENCH_XTASK" harness stop "$RELAY_PID" 2>/dev/null || true
             wait "$RELAY_PID" 2>/dev/null || true
             RELAY_PID=
         fi
@@ -198,7 +200,7 @@ stop_relay() {
 
     local status=0
     local signaled=false
-    if kill -0 "$RELAY_PID" 2>/dev/null && kill "$RELAY_PID" 2>/dev/null; then
+    if kill -0 "$RELAY_PID" 2>/dev/null && "$BENCH_XTASK" harness stop "$RELAY_PID" 2>/dev/null; then
         signaled=true
     fi
     wait "$RELAY_PID" 2>/dev/null || status=$?

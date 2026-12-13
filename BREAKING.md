@@ -62,7 +62,7 @@ Every contested pre-`0.22.0` API audit item was relitigated with the maintainer 
 
 #### 1.6 `libmoq` final 0.22 ABI fixes before `moq-c` replacement
 
-- `libmoq` 0.22 is the last release of the hand-written C API before `rust2-ffi`'s generated `moq-c` replaces it (`quest/m3/ffi-exporter.md`).
+- `libmoq` 0.22 is the last release of the hand-written C API before `rust2-ffi`'s generated `moq-c` replaces it (`quest/0.23/ffi-exporter.md`).
 - Decided 2026-12-04 (maintainer, reversing this section's earlier additive-only rule): the final 0.22 line fixes four ABI bugs, breaking callers built against `libmoq-v0.6.28` ([moq-dev/moq#10688](https://github.com/moq-dev/moq/pull/10688)): `moq_bandwidth_consumer_changed(consumer, on_status, user_data)` argument order, an untimed NULL/zeroed `moq_track_info` (`timescale_present` removed), one `moq_encode_audio` / `moq_encode_video` shape, and a single `MOQ_ERROR_NOT_FOUND` for the nine handle-specific codes.
 - `#9922`'s `moq_session_request_reject` ABI break stays dropped, and `binding-zero-timeouts.md` still skips `libmoq`.
 - Exception (maintainer, 2026-12-01): [moq-dev/moq#10112](https://github.com/moq-dev/moq/pull/10112) drops `moq_publish_group_abort`'s `error_code` argument to mirror the error-less group abort everywhere; a stale caller fails to compile rather than misbehaving (§3.9).
@@ -127,11 +127,11 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
   - `moq-binary` / `@moq/binary`: Opaque byte streams are ordinary raw tracks with optional compression.
   - `moq-native`: Renamed to `moq-tokio` before this window; removed from workspace.
   - `moq-room` (Rust), `moq-wasm` / `@moq/wasm`: Unmaintained / replaced by native SDKs and pure-JS `@moq/net`.
-  - `moq-loc` / `@moq/loc`: Folded into `moq_mux::container::loc` (`Frame`, now `#[non_exhaustive]` with `Frame::new`, `encode`, `decode`, `Error`) and `@moq/hang/container`'s `Loc` (`Frame`, `encode`, `decode` beside `Format`); `moq-loc` gets a crates.io pointer release and `@moq/loc` an npm deprecation (`quest/m3/release/retired-names.md`).
+  - `moq-loc` / `@moq/loc`: Folded into `moq_mux::container::loc` (`Frame`, now `#[non_exhaustive]` with `Frame::new`, `encode`, `decode`, `Error`) and `@moq/hang/container`'s `Loc` (`Frame`, `encode`, `decode` beside `Format`); `moq-loc` gets a crates.io pointer release and `@moq/loc` an npm deprecation (`quest/0.22.0/release/retired-names.md`).
   - `@moq/hang/util`: Cut. `Aac`, `Opus`, and `Hex` (`toBytes`/`fromBytes`) move to `@moq/hang/catalog`; `Assets`, `Gesture`, `Hacks`, and `Libav` move to a private package bundled into `@moq/watch` and `@moq/publish`. `@moq/hang` drops its LGPL `@moq/libav` dependency and every browser global read at import.
   - `@moq/video`, `@moq/stats`: Never published at `0.22.0`; private workspace packages, with the renderer bundled into `@moq/watch` and `@moq/publish` (which keep re-exporting its `Backend` and `Canvas` types).
   - `@moq/boy` (`#8446`): Moved to `demo/boy` (application demo, not a library).
-  - `moq-sock`: Renamed in place to `kuic-sock`; `0.2.x` gets a final pointer release (`quest/m3/release/retired-names.md`).
+  - `moq-sock`: Renamed in place to `kuic-sock`; `0.2.x` gets a final pointer release (`quest/0.22.0/release/retired-names.md`).
   - `moq-e2ee`: Unpublished until the finished `moq-e2ee-01` format (`#10184`) lands, then publishes again on its own experimental `0.0.x` line; its `MIGRATE.md` already covers moving from crates.io's `0.0.26`.
 - **Newly published packages** (free shape until `0.22.0` ships):
   - Rust: `kongest`, `moq-crypto`, `kuic`, `kuic-sock`, `moq-rtsp`, `moq-webrtc`.

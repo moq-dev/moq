@@ -239,7 +239,7 @@ cleanup() {
         wait "$HOST_PID" 2>/dev/null || true
     fi
     if [[ -n $RELAY_PID ]]; then
-        kill "$RELAY_PID" 2>/dev/null || true
+        "$BENCH_XTASK" harness stop "$RELAY_PID" 2>/dev/null || true
         wait "$RELAY_PID" 2>/dev/null || true
     fi
     # Builds read the worktrees below, so stop them first. Each leads its own group.
@@ -455,11 +455,7 @@ generate_certificate() {
     fi
 
     umask 077
-    printf '[req]\ndistinguished_name = req_dn\n[req_dn]\n' >"$RUN/openssl.cnf"
-    if ! OPENSSL_CONF=$RUN/openssl.cnf \
-        openssl req -x509 -sha256 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-        -days 1 -subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost' \
-        -keyout "$RUN/localhost.key" -out "$RUN/localhost.crt" >"$RUN/openssl.log" 2>&1; then
+    if ! (cd "$RUN" && umask 077 && "$ROOT/sh/xtask" harness localhost) >"$RUN/openssl.log" 2>&1; then
         printf 'failed to generate the temporary benchmark certificate:\n' >&2
         cat "$RUN/openssl.log" >&2
         return 1

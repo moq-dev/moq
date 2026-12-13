@@ -5,7 +5,7 @@
 //! that edge's alone. A reclaim that looks at every edge shows a slope over the quiet edges;
 //! the frame size sets how many bytes each write pushes past the budget.
 //!
-//! Run with `cargo bench -p moq-net --features fuzz --bench edges`.
+//! Run with `cargo bench -p moq-net --features _fuzz --bench edges`.
 
 use std::fmt;
 

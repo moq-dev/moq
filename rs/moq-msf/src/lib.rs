@@ -267,7 +267,69 @@ impl<E: CatalogExt> FromStr for Catalog<E> {
 				"MSF catalog exceeds {MAX_CATALOG_BYTES} serialized bytes"
 			)));
 		}
+		// A repeated member would otherwise silently resolve to its last copy.
+		serde_json::from_str::<Unique>(s)?;
 		serde_json::from_str(s)
+	}
+}
+
+/// Walks a JSON document refusing any object that repeats a member name.
+struct Unique;
+
+impl<'de> Deserialize<'de> for Unique {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		struct Visitor;
+
+		impl<'de> serde::de::Visitor<'de> for Visitor {
+			type Value = Unique;
+
+			fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+				f.write_str("any JSON value")
+			}
+
+			fn visit_bool<E>(self, _: bool) -> Result<Unique, E> {
+				Ok(Unique)
+			}
+
+			fn visit_i64<E>(self, _: i64) -> Result<Unique, E> {
+				Ok(Unique)
+			}
+
+			fn visit_u64<E>(self, _: u64) -> Result<Unique, E> {
+				Ok(Unique)
+			}
+
+			fn visit_f64<E>(self, _: f64) -> Result<Unique, E> {
+				Ok(Unique)
+			}
+
+			fn visit_str<E>(self, _: &str) -> Result<Unique, E> {
+				Ok(Unique)
+			}
+
+			fn visit_unit<E>(self) -> Result<Unique, E> {
+				Ok(Unique)
+			}
+
+			fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Unique, A::Error> {
+				while seq.next_element::<Unique>()?.is_some() {}
+				Ok(Unique)
+			}
+
+			fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Unique, A::Error> {
+				let mut names = std::collections::HashSet::new();
+				while let Some(name) = map.next_key::<String>()? {
+					if names.contains(&name) {
+						return Err(serde::de::Error::custom(format!("duplicate member `{name}`")));
+					}
+					map.next_value::<Unique>()?;
+					names.insert(name);
+				}
+				Ok(Unique)
+			}
+		}
+
+		deserializer.deserialize_any(Visitor)
 	}
 }
 
@@ -725,6 +787,21 @@ mod test {
 		let error = serde_json::from_value::<Catalog<()>>(value).expect_err("Value parser must reject catalog");
 		assert_eq!(error.classify(), serde_json::error::Category::Data);
 		assert!(error.to_string().contains(expected), "unexpected Value error: {error}");
+	}
+
+	#[test]
+	fn a_repeated_member_is_refused() {
+		for json in [
+			r#"{"version":"draft-01","version":"draft-01","tracks":[]}"#,
+			r#"{"version":"draft-01","tracks":[{"name":"v","packaging":"loc","name":"w"}]}"#,
+			r#"{"version":"draft-01","tracks":[],"x":{"a":[{"b":1,"b":2}]}}"#,
+		] {
+			let error = Catalog::<()>::from_str(json).expect_err(json);
+			assert_eq!(error.classify(), serde_json::error::Category::Data, "{json}");
+			assert!(error.to_string().contains("duplicate member"), "{json}: {error}");
+		}
+		Catalog::<()>::from_str(r#"{"version":"draft-01","tracks":[{"name":"v","packaging":"loc"}],"x":{"a":1}}"#)
+			.unwrap();
 	}
 
 	#[test]

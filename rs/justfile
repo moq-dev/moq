@@ -45,53 +45,7 @@ check-test *args:
 # Everything `check` verifies besides clippy.
 [positional-arguments]
 lint *args:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    run() { "$@" || { echo "error: $* failed" >&2; return 1; }; }
-    pids=()
-    run python3 sh/rs/stats-docs.py & pids+=($!)
-    # The environment is process-wide, so nothing writes it. A text check, because the
-    # clock lint's test allowances also silence clippy's disallowed_methods.
-    (
-        rc=0
-        git grep --untracked -nE '(^|[^[:alnum:]_])(set_var|remove_var)[[:space:]]*\(' -- 'rs/*.rs' || rc=$?
-        [ "$rc" -eq 1 ] || { echo "error: a write to the process environment: pass the value down, or run a test in a child with test_env::Env" >&2; exit 1; }
-    ) & pids+=($!)
-    run cargo fmt --all --check & pids+=($!)
-    # The fuzz/ harness is its own workspace, so `--all` misses its shims.
-    run rustfmt --check --edition 2024 fuzz/fuzz_targets/*/*.rs & pids+=($!)
-    # Rustdoc is never shared across checkouts by the build cache, so only
-    # `just ci` (CI_STRICT), which the merge queue runs, builds the docs.
-    if [[ -n "${CI_STRICT:-}" ]]; then
-        RUSTDOCFLAGS="-D warnings" run bash sh/local.sh cargo doc --locked --no-deps "$@" & pids+=($!)
-    fi
-    run cargo shear --deny-warnings & pids+=($!)
-    # The workspace-hack's table order is `cargo hakari`'s, which `cargo sort` disagrees with.
-    (
-        mapfile -t manifests < <(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name != "workspace-hack") | .manifest_path | rtrimstr("/Cargo.toml")')
-        run cargo sort --check --no-format . "${manifests[@]}"
-    ) & pids+=($!)
-    # Name the regeneration itself, since Dependabot's hand-edited pins land here.
-    (
-        cargo hakari generate --diff || { echo "error: cargo hakari generate --diff failed; if it printed a diff, rs/workspace-hack is stale: run \`cargo hakari generate\`, then \`just rs cargo-nix\`" >&2; exit 1; }
-    ) & pids+=($!)
-    # The Verus proofs build in their own workspaces, whose lockfiles a version bump of a path
-    # dependency such as kio leaves stale, and `verify` (nightly) refuses a stale one.
-    for manifest in rs/kio/verify/Cargo.toml rs/moq-net/verify-verus/Cargo.toml; do
-        run cargo metadata --locked --format-version 1 --manifest-path "$manifest" >/dev/null & pids+=($!)
-    done
-    # The fuzz/ harness is outside the workspace, so resolve it here or a renamed crate or
-    # dropped feature breaks only Nightly. It seeds its gitignored lockfile as sh/rs/fuzz.sh does.
-    (cp Cargo.lock fuzz/Cargo.lock && run cargo metadata --format-version 1 --manifest-path fuzz/Cargo.toml >/dev/null) & pids+=($!)
-    run python3 sh/rs/hakari.py & pids+=($!)
-    run python3 sh/rs/crypto.py & pids+=($!)
-    run just rs bans & pids+=($!)
-    run python3 sh/rs/arch.py & pids+=($!)
-    run python3 sh/rs/spawn.py & pids+=($!)
-    run just rs crypto-features & pids+=($!)
-    fail=0
-    for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
-    exit "$fail"
+    sh/xtask jobs lint "$@"
 
 # Auto-fix clippy/format/shear/sort.
 [positional-arguments]
@@ -208,7 +162,7 @@ no-async:
 # moq-net's `fuzz` module alone, as the fuzz harness needs it: every other build
 # unifies `test-support` back in, which hides a call into a test-only door.
 net-fuzz:
-    CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo check --locked -p moq-net --features fuzz --lib
+    CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/local.sh cargo check --locked -p moq-net --features _fuzz --lib
 
 # Lint media tests without the device features the gate's test build enables.
 media-defaults:
@@ -258,9 +212,11 @@ x11-bench-ci:
     } 2>&1 | tee "$log"
 
 # moq-video's MediaCodec code is `#[cfg(target_os = "android")]`. Needs an NDK,
-# which the dev shell lacks, so android.yml runs it outside Nix with the
-# workspace-hack disabled (`cargo hakari disable && cargo update --workspace`).
-# Do the same locally, then restore Cargo.lock and rs/workspace-hack.
+# which only the opt-in x86_64 Linux shell carries: run
+# `nix develop .#android -c just rs android`. android.yml runs it outside Nix on
+# the runner's NDK instead, with the workspace-hack disabled
+# (`cargo hakari disable && cargo update --workspace`); do the same on other
+# hosts with your own NDK, then restore Cargo.lock and rs/workspace-hack.
 
 # Lint the Android backends, which the host-target clippy skips, and assert the
 # moq-ffi library links logcat (`Log::init` is silent on Android without it) and
@@ -279,7 +235,7 @@ android *args:
     undefined="$(nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so)" && ! printf '%s' "$undefined" | grep -Eq '__cxa_(begin_catch|guard_acquire|pure_virtual)|__gxx_personality'
 
 # Run moq-video's ignored MediaCodec tests on the Android device or emulator adb
-# reaches. Needs an NDK and the workspace-hack disabled, like `android`;
+# reaches. Needs an NDK, like `android`, and adb;
 # android.yml's `emulator` job runs it on an x86_64 emulator.
 [positional-arguments]
 android-test *args:
@@ -473,9 +429,11 @@ media-features *args:
 # The ignored tests are benchmarks and hardware tests, which run on real time by design.
 
 # Run library, binary, and integration tests, enforcing clippy from the same compile.
+# Arguments naming targets (`--lib`, `--test <name>`, `--bin <name>`) replace
+# `--tests`, which Cargo would otherwise build alongside them.
 [positional-arguments]
 test *args:
-    {{ if args =~ '--run-ignored' { '' } else { 'KIO_DENY_HOST_TIMERS=1' } }} KIO_LOCK_ORDER=1 CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/rs/nextest.sh cargo nextest run --locked --tests "$@"
+    {{ if args =~ '--run-ignored' { '' } else { 'KIO_DENY_HOST_TIMERS=1' } }} KIO_LOCK_ORDER=1 CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash sh/rs/nextest.sh cargo nextest run --locked {{ if args =~ '(^| )--(lib|tests?|bins?|examples?|benches|bench|all-targets)( |=|$)' { '' } else { '--tests' } }} "$@"
 
 # kuic's tests again with both ends negotiating multipath at a limit of four paths, so each
 # single-path test also runs the many-path route; a test that cannot keeps one path and says why.
@@ -548,7 +506,7 @@ tsan:
 # kani-verifier` and `cargo kani setup` (Nightly pins the version); a proof that stops
 # finishing in minutes is narrowed, never given a longer timeout.
 kani:
-    cargo kani -p moq-net --features fuzz --target-dir "${CARGO_TARGET_DIR:-target}/kani"
+    cargo kani -p moq-net --features _fuzz --target-dir "${CARGO_TARGET_DIR:-target}/kani"
 
 # Run kio's suite under each adversarial sim schedule with the lost-wakeup probe. Each run draws a fresh seed and prints it on failure.
 sweep:

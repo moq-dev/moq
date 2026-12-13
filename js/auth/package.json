@@ -22,7 +22,7 @@
 	"dependencies": {
 		"@moq/clock": "workspace:^",
 		"@moq/net": "workspace:^",
-		"jose": "^6.2.19",
+		"jose": "^6.3.0",
 		"zod": "^4.6.7"
 	},
 	"devDependencies": {

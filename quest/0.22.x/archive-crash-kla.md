@@ -28,5 +28,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Prove core implicit invariants and retire Rust TLA+ models](/quest/m3/formal-invariants/README.md) - sibling `kla` invariant proofs for the core protocol pillars
+- [Prove core implicit invariants and retire Rust TLA+ models](/quest/0.22.0/formal-invariants/README.md) - sibling `kla` invariant proofs for the core protocol pillars
 - [Provision sealed test archive and read-only credential for invariants audit](/quest/0.22.0/invariants-test-archive.md) - real-bucket audit sampling complementing this exhaustive model

@@ -42,7 +42,7 @@
 //! (half including hidden routes), which must never wake the public ones. A wave of them
 //! returns its origin, so `retained_bytes` guards against what the churn leaks.
 //!
-//! Run with `cargo bench -p moq-net --features fuzz --bench origin`.
+//! Run with `cargo bench -p moq-net --features _fuzz --bench origin`.
 
 #[path = "../tests/integration/support/mod.rs"]
 mod support;

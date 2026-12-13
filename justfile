@@ -6,32 +6,13 @@
 
 set unstable
 
-# Per-language modules. Language-specific recipes live in their own justfiles.
+# Shared menus. The demo and published-package smoke suites also run standalone.
 mod js
 mod rs
-mod py
-mod kt
-mod swift
-mod go
-# The C and C++ packages over moq-ffi.
-mod c
-mod cpp
-# Cross-language tests (`just test interop`, `just test drill`, ...).
+mod sdk
 mod test
-# Demos and infra.
-mod demo
 mod infra
-# IETF Internet-Drafts (`just drafts build`, `just drafts publish`).
-mod drafts
-# GitHub Actions workflow linting.
 mod gh '.github'
-# Shortcuts to avoid `demo::` prefix.
-mod boy 'demo/boy'
-mod carla 'demo/carla'
-mod voice 'demo/voice'
-mod pub 'demo/pub'
-mod relay 'demo/relay'
-mod web 'demo/web'
 
 # Run the demo by default.
 default:
@@ -41,9 +22,14 @@ default:
 dev:
     just demo
 
+# Start the web demo or a named demo recipe.
+[positional-arguments]
+demo *args:
+    just --justfile demo/justfile "$@"
+
 # Time the Cargo bench targets with swole, alone or paired with a commit: every target
 # without Cargo arguments, or those they select, such as
-# `just bench origin/main -- -p moq-net --features fuzz --bench varint`.
+# `just bench origin/main -- -p moq-net --features _fuzz --bench varint`.
 [positional-arguments]
 bench *args:
     bench/swole.sh "$@"
@@ -137,8 +123,8 @@ ci $BASE="":
 gate *modules:
     CHECK_MODULES={{ quote(modules) }} just ci --all
 
-# Diff every published API against its last release: `just api-diff [--deny] [rust|js|ffi]...`.
-# `--deny` fails on any break, as backports into `release` must.
+# Diff every published API against its last release: `just api-diff [--deny] [--changed=BASE] [rust|js|ffi]...`.
+# `--deny` fails on any break, as backports into `release` must; `--changed=BASE` diffs only what the diff since BASE can change.
 [positional-arguments]
 api-diff *args:
     sh/api-diff/run.sh "$@"
@@ -166,10 +152,102 @@ fix $BASE="":
 oss-scanner *args:
     sh/oss-scanner.sh "$@"
 
-# Set every eligible package to one minor at a release cut; omit to check.
-version TARGET="":
-    python3 sh/version.py {{ if TARGET == "" { "" } else { quote(TARGET) } }}
+# Check versions; `just version 0.22.0` sets every eligible package's minor at a cut, and
+# `just version --group kuic 0.2.0` a Rust version group's.
+[positional-arguments]
+version *args:
+    python3 sh/version.py "$@"
 
 # Delete this checkout's build artifacts and caches; `all` includes agent worktrees.
 clean SCOPE="here":
     sh/clean.sh {{ SCOPE }}
+
+[no-cd]
+[positional-arguments]
+c action="default" *args:
+    action="$1"; shift; just --justfile {{ quote(justfile()) }} sdk c-"$action" "$@"
+
+[no-cd]
+[positional-arguments]
+cpp action="default" *args:
+    action="$1"; shift; just --justfile {{ quote(justfile()) }} sdk cpp-"$action" "$@"
+
+[no-cd]
+[positional-arguments]
+go action="default" *args:
+    action="$1"; shift; just --justfile {{ quote(justfile()) }} sdk go-"$action" "$@"
+
+[no-cd]
+[positional-arguments]
+kt action="default" *args:
+    action="$1"; shift; just --justfile {{ quote(justfile()) }} sdk kt-"$action" "$@"
+
+[no-cd]
+[positional-arguments]
+py action="default" *args:
+    action="$1"; shift; just --justfile {{ quote(justfile()) }} sdk py-"$action" "$@"
+
+[no-cd]
+[positional-arguments]
+swift action="default" *args:
+    action="$1"; shift; just --justfile {{ quote(justfile()) }} sdk swift-"$action" "$@"
+
+[no-cd]
+[positional-arguments]
+boy action="default" *args:
+    action="$1"; shift; just --justfile {{ quote(justfile()) }} demo boy-"$action" "$@"
+
+[no-cd]
+[positional-arguments]
+carla action="default" *args:
+    action="$1"; shift; just --justfile {{ quote(justfile()) }} demo carla-"$action" "$@"
+
+[no-cd]
+[positional-arguments]
+pub action="init" *args:
+    action="$1"; shift; just --justfile {{ quote(justfile()) }} demo pub-"$action" "$@"
+
+[no-cd]
+[positional-arguments]
+relay action="default" *args:
+    action="$1"; shift; just --justfile {{ quote(justfile()) }} demo relay-"$action" "$@"
+
+[no-cd]
+[positional-arguments]
+voice action="default" *args:
+    action="$1"; shift; just --justfile {{ quote(justfile()) }} demo voice-"$action" "$@"
+
+[no-cd]
+[positional-arguments]
+web action="default" *args:
+    action="$1"; shift; just --justfile {{ quote(justfile()) }} demo web-"$action" "$@"
+
+[no-cd]
+[positional-arguments]
+drafts action="default" *args:
+    action="$1"; shift; just --justfile {{ quote(justfile()) }} drafts-"$action" "$@"
+
+# List the draft names (the argument to `build` / `publish`).
+[working-directory("drafts")]
+drafts-default:
+    @ls draft-*.md | sed 's/\.md$//'
+
+# Render one draft to <name>.txt and <name>.html (local editor's copy, gitignored).
+[working-directory("drafts")]
+drafts-build name:
+    ../sh/drafts/build.sh {{ name }}
+
+# Render every draft.
+[working-directory("drafts")]
+drafts-all:
+    ../sh/drafts/build.sh
+
+# Validate that every draft parses and that its generated XML passes validation.
+[working-directory("drafts")]
+drafts-check:
+    ../sh/drafts/check.sh
+
+# `just drafts publish draft-lcurley-moq-lite 05 you@example.com`.
+[working-directory("drafts")]
+drafts-publish name version email:
+    ../sh/drafts/publish.sh {{ name }} {{ version }} {{ email }}
