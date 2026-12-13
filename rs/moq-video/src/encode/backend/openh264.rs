@@ -22,11 +22,11 @@ use openh264::encoder::{
 	MatrixCoefficients, QpRange, RateControlMode, TransferCharacteristics, UsageType, VuiConfig,
 };
 use openh264::formats::YUVSlices;
-use openh264_sys2::{ENCODER_OPTION_BITRATE, SBitrateInfo, SPATIAL_LAYER_ALL};
-#[cfg(test)]
 use openh264_sys2::{
-	ENCODER_OPTION_COMPLEXITY, ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, LOW_COMPLEXITY, MEDIUM_COMPLEXITY, SEncParamExt,
+	ENCODER_OPTION_BITRATE, ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, SBitrateInfo, SEncParamExt, SPATIAL_LAYER_ALL,
 };
+#[cfg(test)]
+use openh264_sys2::{ENCODER_OPTION_COMPLEXITY, LOW_COMPLEXITY, MEDIUM_COMPLEXITY};
 
 use super::super::encoder::{Applied, Config, FrameDrops, Preset};
 use super::{Backend, Encoded};
@@ -209,7 +209,7 @@ impl Openh264 {
 		params
 	}
 
-	/// Set the rate on the live encoder. Only valid once it exists; see `pending`.
+	/// Set the rate on the live encoder. Only valid once it exists; see `State`.
 	fn apply_bitrate(&mut self, bitrate: u64) -> Result<(), Error> {
 		// The safe wrapper only takes a bitrate at construction, so go through the
 		// raw API. Safe to do here: the wrapper re-applies its own cached
@@ -231,6 +231,55 @@ impl Openh264 {
 		}
 		Ok(())
 	}
+
+	/// Reinitialize the live encoder with its current `SEncParamExt` so rate
+	/// control and frame counters start clean after a throwaway encode while
+	/// keeping the opening max bitrate and SPS level.
+	fn reset_rate_control(&mut self) -> Result<(), Error> {
+		// SAFETY: `SEncParamExt` is a plain C struct of integers, bools, and nested structs of the same.
+		let mut params: SEncParamExt = unsafe { std::mem::zeroed() };
+		let status = unsafe {
+			let api = self.encoder.raw_api();
+			api.get_option(
+				ENCODER_OPTION_SVC_ENCODE_PARAM_EXT,
+				std::ptr::from_mut(&mut params).cast(),
+			)
+		};
+		if status != 0 {
+			return Err(Error::codec(anyhow::anyhow!("openh264 get params: status {status}")));
+		}
+		// `WelsEncoderParamAdjust` only runs `WelsUninitEncoderExt`/`WelsInitEncoderExt`
+		// when a structural field differs from the active params; toggling
+		// `bEnableBackgroundDetection` and immediately restoring it resets RC
+		// state and forces an IDR without altering any effective setting.
+		params.bEnableBackgroundDetection = !params.bEnableBackgroundDetection;
+		let status = unsafe {
+			let api = self.encoder.raw_api();
+			api.set_option(
+				ENCODER_OPTION_SVC_ENCODE_PARAM_EXT,
+				std::ptr::from_mut(&mut params).cast(),
+			)
+		};
+		if status != 0 {
+			return Err(Error::codec(anyhow::anyhow!(
+				"openh264 reset params (phase 1): status {status}"
+			)));
+		}
+		params.bEnableBackgroundDetection = !params.bEnableBackgroundDetection;
+		let status = unsafe {
+			let api = self.encoder.raw_api();
+			api.set_option(
+				ENCODER_OPTION_SVC_ENCODE_PARAM_EXT,
+				std::ptr::from_mut(&mut params).cast(),
+			)
+		};
+		if status != 0 {
+			return Err(Error::codec(anyhow::anyhow!(
+				"openh264 reset params (phase 2): status {status}"
+			)));
+		}
+		Ok(())
+	}
 }
 
 impl Backend for Openh264 {
@@ -243,10 +292,11 @@ impl Backend for Openh264 {
 		// A rate set before the encoder existed. The first frame is a keyframe
 		// sized by the opening rate, and opening at the lower rate instead would
 		// reject later raises above it and lower the SPS level. Encode once to
-		// materialize the encoder and discard that output, force an IDR so the
-		// real first frame is a keyframe (and never pre-skipped by rate control:
-		// openh264 only skips P frames), apply the pending rate, and encode
-		// again.
+		// materialize the encoder (discarding its output), apply the pending
+		// rate, then reset the encoder's rate-control and frame counters with
+		// `ENCODER_OPTION_SVC_ENCODE_PARAM_EXT` (preserving the opening max
+		// bitrate and SPS level) so the discarded IDR's bits do not starve the P
+		// frames that follow or shift the periodic keyframe cadence.
 		if let State::Unstarted {
 			pending_bitrate: Some(bitrate),
 		} = self.state
@@ -257,6 +307,7 @@ impl Backend for Openh264 {
 			self.state = State::Started;
 			self.encoder.force_intra_frame();
 			self.apply_bitrate(bitrate)?;
+			self.reset_rate_control()?;
 		}
 
 		// The request survives a frame rate control skips, so no cut needs carrying
@@ -301,7 +352,7 @@ impl Backend for Openh264 {
 		match &mut self.state {
 			// Nothing to set it on yet: defer to the first frame, which goes out
 			// at this rate.
-			State::Unstarted { pending_bitrate } => {
+			State::Unstarted { pending_bitrate, .. } => {
 				*pending_bitrate = Some(bitrate);
 				Ok(())
 			}
@@ -470,6 +521,50 @@ mod tests {
 				low * 2 < full,
 				"{frame_drops:?}: {low} bytes at an eighth of the rate, {full} at the opening rate"
 			);
+
+			// Verify the first 10 P frames after a lowered start aren't starved by
+			// the throwaway encode's bit spend, and that raising back to the
+			// opening rate still succeeds.
+			let mut baseline = Openh264::new(&Config {
+				bitrate: Some(moq_net::bandwidth::Rate::from_bps(opened / 8)),
+				..cfg.clone()
+			})
+			.unwrap();
+			let base_first = baseline.encode_all(&frame, false).unwrap();
+			let base_emitted: usize = (1..=10u64)
+				.map(|i| {
+					let p_frame = Frame {
+						timestamp: moq_net::Timestamp::from_micros(i * 33_333).unwrap(),
+						..grain()
+					};
+					baseline.encode_all(&p_frame, false).unwrap().len()
+				})
+				.sum();
+
+			let mut enc = Openh264::new(&cfg).unwrap();
+			enc.set_bitrate(opened / 8).unwrap();
+			let first = enc.encode_all(&frame, false).unwrap();
+			assert_eq!(first.len(), 1, "{frame_drops:?}: opening frame");
+			assert!(first[0].keyframe, "{frame_drops:?}: opening keyframe");
+			assert_eq!(
+				first[0].payload.len(),
+				base_first[0].payload.len(),
+				"{frame_drops:?}: opening keyframe size diverged from clean start"
+			);
+			let mut emitted = 0usize;
+			for i in 1..=10u64 {
+				let p_frame = Frame {
+					timestamp: moq_net::Timestamp::from_micros(i * 33_333).unwrap(),
+					..grain()
+				};
+				emitted += enc.encode_all(&p_frame, false).unwrap().len();
+			}
+			assert_eq!(
+				emitted, base_emitted,
+				"{frame_drops:?}: throwaway encode starved following P frames ({emitted}/10 vs baseline {base_emitted}/10)"
+			);
+			enc.set_bitrate(opened).unwrap();
+			assert_eq!(enc.read_bitrate(), opened as i64, "{frame_drops:?}: raise back to opening");
 
 			// Extreme drop on high-entropy noise: the throwaway IDR overshoots
 			// the lowered target by a wide margin, yet the forced IDR still emits.
