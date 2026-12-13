@@ -1066,3 +1066,35 @@ fn own_batch_opposite_direction_moves_preserve_arrival_before_departure() {
 	assert_eq!(msgs[2].1.len(), 1);
 	assert!(msgs[2].1.iter().any(|(x, c)| *x == a && *c == Change::Lost));
 }
+
+#[test]
+fn independent_watches_share_split_horizon() {
+	let (node, _) = node();
+	let first = viewer(&node, 1);
+	let sending = publisher(&node, 1);
+	let second = viewer(&node, 1);
+	let other = viewer(&node, 2);
+	announce(&sending, &cast("a"), live(1));
+	assert!(told(&first).is_empty());
+	assert!(told(&second).is_empty());
+	assert_eq!(told(&other), [("a".into(), true)]);
+	first.finished();
+	assert_eq!(
+		node.poll_forward(1, None, &cast("a"), &kio::Waiter::noop()),
+		Poll::Ready(None)
+	);
+	drop(first);
+	announce(&sending, &cast("b"), live(2));
+	assert!(told(&second).is_empty());
+	assert_eq!(told(&other), [("b".into(), true)]);
+	assert_eq!(
+		node.poll_forward(1, None, &cast("b"), &kio::Waiter::noop()),
+		Poll::Ready(None)
+	);
+	// Even when every watch on that session has closed, its retained claims
+	// must not be echoed as unavailable to a new watch on the same session.
+	drop(second);
+	drop(sending);
+	let reopened = viewer(&node, 1);
+	assert!(told(&reopened).is_empty());
+}

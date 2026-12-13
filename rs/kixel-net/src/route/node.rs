@@ -1,11 +1,10 @@
-//! One origin node's router, shared by every lite-07 session on its origin.
+//! One origin's router, shared by the sessions on that origin.
 //!
-//! Each session is one neighbour key on the [`Router`], for both directions: it sends
-//! everything it says about routing on one stream and hears the peer on another, so the
-//! node sees one ordered queue each way. The session's [`Stream`] lives as long as the
-//! session, and dropping it closes the session for the router. A handle that reads part
-//! of what the peer asks for through a mount answers that part under a key of its own
-//! ([`Stream::mount`]), which only sends.
+//! A lite-07 session has one neighbour key for both directions. A caller
+//! using independent streams can register each under its own key. Keys on
+//! the same session share a tag so a claim never travels back to its source.
+//! Dropping a [`Stream`] removes its key and any send-only mounts
+//! ([`Stream::mount`]) answering part of that watch.
 //!
 //! The node does no I/O. A session feeds it what the peer sent and takes from its queue
 //! the messages to send and the claims to serve into the origin. A claim is served
@@ -33,7 +32,7 @@ use super::{
 	relay::{self, Next, NodeName, Port, Role, Router},
 };
 
-/// One session, or one mount a session answers through.
+/// One routing session, independent watch, or mount.
 pub type Key = u64;
 
 /// The keys the origin's own claims are filed under, one per [`Filing`]; sessions are
@@ -60,6 +59,7 @@ impl Filing {
 
 /// What a claim's publisher says of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Hash))]
 pub struct Attr {
 	/// Publisher run epoch; higher epochs supersede lower ones.
 	pub epoch: u64,
@@ -321,8 +321,8 @@ struct State {
 	/// The next [`Served::lifecycle`].
 	next_lifecycle: u64,
 	queues: HashMap<Key, kio::Shared<Outbox>>,
-	/// Each session's own key, by the tag every stream of the session shares.
-	tags: HashMap<u64, Key>,
+	/// Independent watches have distinct keys but share one session for split horizon.
+	tags: HashMap<u64, BTreeSet<Key>>,
 	/// The mounts of each session's own key.
 	mounts: HashMap<Key, BTreeSet<Key>>,
 	/// How the origin serves each broadcast the reader shows.
@@ -579,17 +579,18 @@ impl Node {
 		state.flush(self);
 	}
 
-	/// Register the session `tag` names, which this node asks at once as `port` says.
+	/// Register a stream of session `tag`, asking the peer as `port` specifies.
 	pub fn connect(&self, tag: u64, port: Port) -> Result<Stream, Error> {
 		let mut state = self.lock();
-		let key = state.register(port)?;
-		state.tags.insert(tag, key);
+		let key = state.register(port, tag)?;
+		state.tags.entry(tag).or_default().insert(key);
 		state.mounts.insert(key, BTreeSet::new());
 		state.flush(self);
 		Ok(Stream {
 			node: self.clone(),
 			key,
 			main: None,
+			tag,
 			queue: state.queues[&key].clone(),
 			clock: None,
 		})
@@ -610,8 +611,7 @@ impl Node {
 		loop {
 			let seen = *self.moved.read();
 			let state = self.lock();
-			let from = state.tags.get(&tag).copied();
-			if let Some(via) = state.forward(from, named, broadcast) {
+			if let Some(via) = state.forward(tag, named, broadcast) {
 				return Poll::Ready(via);
 			}
 			drop(state);
@@ -666,6 +666,7 @@ pub struct Stream {
 	key: Key,
 	/// The session's own key, for a mount.
 	main: Option<Key>,
+	tag: u64,
 	queue: kio::Shared<Outbox>,
 	/// The clock of the session the stream belongs to. The origin's clock moves only as
 	/// its driver polls, so an idle origin reads an old instant: what a session hands the
@@ -764,7 +765,7 @@ impl Stream {
 			role: Role::Scoped(Vec::new()),
 			..port
 		};
-		let key = state.register(port)?;
+		let key = state.register(port, self.tag)?;
 		state.mounts.entry(main).or_default().insert(key);
 		if let Some(stats) = state.stats.get(&main).cloned() {
 			state.stats.insert(key, stats);
@@ -773,6 +774,7 @@ impl Stream {
 			node: self.node.clone(),
 			key,
 			main: Some(main),
+			tag: self.tag,
 			queue: state.queues[&key].clone(),
 			clock: self.clock.clone(),
 		})
@@ -855,7 +857,7 @@ impl Stream {
 		let mut state = self.node.lock();
 		let now = self.now(&state);
 		state.router.clock(now);
-		state.close(self.key);
+		state.close(self.key, self.tag);
 		state.note(Some(self.key));
 		state.flush(&self.node);
 	}
@@ -898,7 +900,7 @@ impl Drop for Stream {
 		let now = self.now(&state);
 		state.router.clock(now);
 		for mount in state.mounts.remove(&self.key).unwrap_or_default() {
-			state.close(mount);
+			state.close(mount, self.tag);
 			state.queues.remove(&mount);
 			if let Some(stats) = state.stats.remove(&mount) {
 				state.unhooked.push(stats);
@@ -909,10 +911,9 @@ impl Drop for Stream {
 		{
 			mounts.remove(&self.key);
 		}
-		state.close(self.key);
+		state.close(self.key, self.tag);
 		state.queues.remove(&self.key);
 		let key = self.key;
-		state.tags.retain(|_, session| *session != key);
 		state.note(Some(key));
 		state.flush(&self.node);
 		if let Some(stats) = state.stats.remove(&key) {
@@ -922,11 +923,11 @@ impl Drop for Stream {
 }
 
 impl State {
-	fn register(&mut self, port: Port) -> Result<Key, Error> {
+	fn register(&mut self, port: Port, tag: u64) -> Result<Key, Error> {
 		let key = self.next_key;
 		let now = self.clock.now();
 		self.router.clock(now);
-		self.router.connect(key, port)?;
+		self.router.connect_tagged(key, port, Some(tag))?;
 		self.next_key += 1;
 		self.queues.insert(key, kio::Shared::default());
 		Ok(key)
@@ -934,7 +935,13 @@ impl State {
 
 	/// The session `key` is gone for the router: what it gave goes, and what it served
 	/// stays only where it left an orphan.
-	fn close(&mut self, key: Key) {
+	fn close(&mut self, key: Key, tag: u64) {
+		if let Some(keys) = self.tags.get_mut(&tag) {
+			keys.remove(&key);
+			if keys.is_empty() {
+				self.tags.remove(&tag);
+			}
+		}
 		self.router.disconnect(key);
 		if let Some(queue) = self.queues.get(&key) {
 			let mut outbox = queue.lock();
@@ -1209,7 +1216,11 @@ impl State {
 	}
 
 	/// Where a request goes ([`Node::poll_forward`]), or `None` to wait.
-	fn forward(&self, from: Option<Key>, named: Option<NodeName>, broadcast: &Broadcast) -> Option<Option<Via>> {
+	fn forward(&self, tag: u64, named: Option<NodeName>, broadcast: &Broadcast) -> Option<Option<Via>> {
+		// A routing session has a single key. Independent watches have
+		// no named routes and must never forward back over any sibling.
+		let keys = self.tags.get(&tag);
+		let from = keys.and_then(BTreeSet::first).copied();
 		let Some(origin) = named.or_else(|| self.router.pick(broadcast)) else {
 			return Some(None);
 		};
@@ -1231,7 +1242,7 @@ impl State {
 			let admitted = (ancestors(path).rev()).any(|above| admits(&claim(above)));
 			return Some(admitted.then_some(Via::Here));
 		}
-		if Some(session) == from {
+		if keys.is_some_and(|keys| keys.contains(&session)) {
 			return Some(None);
 		}
 		// The lane of the filing the router followed, not a deeper one of the same claimant

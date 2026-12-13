@@ -1919,6 +1919,11 @@ interface Hooks {
 	stampUnlisted: (target: BroadcastConsumer) => void;
 	/** Whether a broadcast handle was {@link stampUnlisted marked unlisted}. */
 	unlisted: (target: BroadcastConsumer) => boolean;
+	/**
+	 * End a broadcast consumed from a session for good, whichever handles still hold it: the
+	 * session's end, where {@link BroadcastConsumer.close} only releases one handle.
+	 */
+	endBroadcast: (target: BroadcastConsumer) => void;
 }
 
 /** Filled in by each owning module as it loads. */
@@ -2001,6 +2006,26 @@ export function* coveringPrefixes(path: Path.Valid): Generator<Path.Valid> {
 		// Drop the last segment and the `/` before it, if any.
 		end = Math.max(end - segments[i - 1].length - 1, 0);
 	}
+}
+
+/** Index a fixed set of scopes for claims at, above or below each one. */
+export function overlapping<T extends object>(scopes: ReadonlyMap<Path.Valid, T>) {
+	const below = new Map<Path.Valid, T[]>();
+	for (const [path, value] of scopes) {
+		for (const prefix of coveringPrefixes(path)) {
+			if (prefix === path) continue;
+			const nested = below.get(prefix);
+			if (nested) nested.push(value);
+			else below.set(prefix, [value]);
+		}
+	}
+	return function* (path: Path.Valid) {
+		for (const prefix of coveringPrefixes(path)) {
+			const value = scopes.get(prefix);
+			if (value) yield value;
+		}
+		yield* below.get(path) ?? [];
+	};
 }
 
 /**

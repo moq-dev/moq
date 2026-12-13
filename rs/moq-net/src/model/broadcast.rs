@@ -1454,7 +1454,7 @@ impl Consumer {
 	///
 	/// Used to deduplicate dynamically-served broadcasts in the origin: a live weak yields
 	/// a shared clone, a closed one is discarded so the next request re-serves.
-	pub(super) fn weak(&self) -> WeakConsumer {
+	pub(crate) fn weak(&self) -> WeakConsumer {
 		WeakConsumer {
 			info: self.info.clone(),
 			alive: self.alive.passive(),
@@ -1470,7 +1470,7 @@ impl Consumer {
 /// Only the `alive` handle needs to be weak; a [`kio::Shared`] carries no liveness,
 /// so holding the state outright pins nothing.
 #[derive(Clone)]
-pub(super) struct WeakConsumer {
+pub(crate) struct WeakConsumer {
 	info: Arc<Info>,
 	alive: kio::ConsumerPassive<()>,
 	state: kio::Shared<BroadcastState>,

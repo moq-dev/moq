@@ -4420,6 +4420,8 @@ struct TrackRun {
 	children: kio::Tasks<GroupServe>,
 	/// The track side's last poll, if it parked; see [`Self::poll_step`].
 	idle: Option<Box<Idle>>,
+	/// Whether [`Self::poll_track`] parked waiting for [`Self::children`] to drain.
+	waited_on_children: bool,
 	/// Lite-05/06: the name's datagram track, which the subscription carries too.
 	datagrams: Option<LegacyDatagrams>,
 	/// How many ranges the SUBSCRIBE carried, which the first SUBSCRIBE_START answers once
@@ -4580,6 +4582,7 @@ impl TrackRun {
 			gave_way: false,
 			children: kio::Tasks::new(),
 			idle: None,
+			waited_on_children: false,
 			datagrams: None,
 		}
 	}
@@ -5284,9 +5287,14 @@ impl TrackRun {
 				Err(err) => opening.settle_failed(&err),
 			}
 		}
-		// A retired machine releases its group, and the track side waits on the machines
-		// to finish or cover the subscription, neither of which the track notifies.
-		if self.children.len() < running {
+		// A retired machine releases its group; wake the track side only when it was
+		// waiting for children to drain or a group waiting for credit may now be stuck.
+		if self.children.len() < running
+			&& (self.opening.is_some() || (self.waited_on_children && self.children.is_empty()))
+		{
+			if self.children.is_empty() {
+				self.waited_on_children = false;
+			}
 			Idle::disarm(&mut self.idle);
 		}
 		// A group whose header does not fit this peer's varint wrote nothing. The
@@ -5299,8 +5307,13 @@ impl TrackRun {
 		// The starts inside a whole group's span went out with its GROUP_END, so the end of the
 		// track names none of them.
 		let whole = std::mem::take(&mut *self.ctx.outcomes.whole.lock().unwrap());
-		for span in whole {
-			self.mark_served(span);
+		if !whole.is_empty() {
+			for span in whole {
+				self.mark_served(span);
+			}
+			if self.peer_fin && self.bounded {
+				Idle::disarm(&mut self.idle);
+			}
 		}
 		// A reset may have cut a GROUP_END after its header arrived, so the starts it told go
 		// out again as a skip, even one dropped before the group finished: its readers ended
@@ -5377,7 +5390,11 @@ impl TrackRun {
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<ControlFlow<()>, Error>> {
-		if self.poll_forward_drop(true, writer, waiter)? || self.report_started(false, writer, waiter)? {
+		let forwarded = self.poll_forward_drop(true, writer, waiter)?;
+		if self.report_started(false, writer, waiter)? {
+			return Poll::Ready(Ok(ControlFlow::Continue(())));
+		}
+		if forwarded && self.answer.is_unresolved() {
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
 
@@ -5450,7 +5467,7 @@ impl TrackRun {
 		// take its place. Not before: a drop or start answered above returns ahead of the cursor,
 		// and a boundary or a group passed over below leaves the next contender unlooked at.
 		let reranked = std::mem::take(&mut self.rerank);
-		if reranked && polled.is_pending() {
+		if (reranked || forwarded) && polled.is_pending() {
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
 		if let Poll::Ready(res) = polled {
@@ -5534,11 +5551,13 @@ impl TrackRun {
 					// A group waiting for credit is still in flight too. One whose open this pass
 					// skipped to re-rank it gets that open now, since nothing is left to outrank it.
 					if !self.children.is_empty() || self.opening.is_some() {
-						return match reranked {
-							true => Poll::Ready(Ok(ControlFlow::Continue(()))),
-							false => Poll::Pending,
-						};
+						if reranked || forwarded {
+							return Poll::Ready(Ok(ControlFlow::Continue(())));
+						}
+						self.waited_on_children = !self.children.is_empty();
+						return Poll::Pending;
 					}
+					self.waited_on_children = false;
 					// A verdict the read reached on its way to the end, such as a skip a copy it let
 					// go of declared, goes out first: it is already answered, so no upstream wait
 					// holds it back, and the drops below name not found only what is left.
@@ -5549,7 +5568,10 @@ impl TrackRun {
 					// has yet to answer may start below every group held: nothing it owes is final
 					// until then.
 					if self.awaits_upstream(waiter) {
-						return Poll::Pending;
+						return match forwarded {
+							true => Poll::Ready(Ok(ControlFlow::Continue(()))),
+							false => Poll::Pending,
+						};
 					}
 					// Lite-07 sends no FIN to say nothing was served, so a track that ended
 					// before any group resolved the start still says where delivery starts,
@@ -5588,7 +5610,10 @@ impl TrackRun {
 						if self.peer_fin {
 							return Poll::Ready(Ok(ControlFlow::Break(())));
 						}
-						return Poll::Pending;
+						return match forwarded {
+							true => Poll::Ready(Ok(ControlFlow::Continue(()))),
+							false => Poll::Pending,
+						};
 					}
 				}
 			}
@@ -5611,20 +5636,21 @@ impl TrackRun {
 		}
 		// One-shot bounded SUBSCRIBE (subscriber already FINed): close cleanly once every
 		// range is answered, every group stream has drained, and every group is accounted for.
-		if self.peer_fin
-			&& self.bounded
-			&& self.opening.is_none()
-			&& self.children.is_empty()
-			&& self.answer.waiting() == 0
-			&& matches!(
-				self.answer,
-				Answer::Ranges(Ranges {
-					delivery: Delivery::Answered { .. },
-					..
-				})
-			) && self.track.told_covered(self.floor)
-		{
-			return Poll::Ready(Ok(ControlFlow::Break(())));
+		if self.peer_fin && self.bounded {
+			if !self.children.is_empty() {
+				self.waited_on_children = true;
+			} else if self.opening.is_none()
+				&& self.answer.waiting() == 0
+				&& matches!(
+					self.answer,
+					Answer::Ranges(Ranges {
+						delivery: Delivery::Answered { .. },
+						..
+					})
+				) && self.track.told_covered(self.floor)
+			{
+				return Poll::Ready(Ok(ControlFlow::Break(())));
+			}
 		}
 		Poll::Pending
 	}
@@ -7118,7 +7144,8 @@ impl GroupServe {
 					self.policy = policy;
 				}
 				// Lite-07: an update moved where a range ends partway through this group.
-				if self.ctx.version.has_ranges()
+				if matches!(self.state, GroupState::Serve { .. })
+					&& self.ctx.version.has_ranges()
 					&& let Poll::Ready(end) = poll_stop(&self.stops, self.key, self.end, waiter)
 				{
 					self.end = end;
@@ -7278,6 +7305,9 @@ impl GroupServe {
 										}
 									},
 									Poll::Ready(Err(err)) => break 'serve Err(err),
+									Poll::Pending if !self.ctx.meta && !self.group.saw_partial() => {
+										return Poll::Pending;
+									}
 									Poll::Pending => {}
 								}
 
@@ -7365,7 +7395,20 @@ impl GroupServe {
 							// The buffer drained before the final frame resolved, so the
 							// FIN follows the last byte.
 							match writer.finish() {
-								Ok(()) => self.state = GroupState::Closed { writer, ended },
+								Ok(()) => {
+									// If the transport already acknowledged the FIN, retire without
+									// another steering pass.
+									if let Poll::Ready(res) = writer.poll_closed(waiter) {
+										if res.is_err() {
+											self.settle_reset(&mut writer, ended);
+										}
+										writer.release();
+										return Poll::Ready(res.map(|()| {
+											tracing::debug!(key = self.key, "finished group");
+										}));
+									}
+									self.state = GroupState::Closed { writer, ended };
+								}
 								// The writer drops here: the Drop reset stands in for the abort.
 								Err(err) => {
 									self.settle_reset(&mut writer, ended);

@@ -950,18 +950,23 @@ impl TrackState {
 		if from >= end {
 			return;
 		}
-		let mut left = RangeSet::new();
-		left.insert(from..end);
-		for run in self.cache_state().production.produced.iter() {
-			left.remove(run.clone());
+		let cache = self.cache_state();
+		if cache.production.produced.is_empty() && cache.drops.map.overlapping(&(from..end)).next().is_none() {
+			self.settle_run(from..end);
+		} else {
+			let mut left = RangeSet::new();
+			left.insert(from..end);
+			for run in cache.production.produced.iter() {
+				left.remove(run.clone());
+			}
+			for (run, _) in cache.drops.map.overlapping(&(from..end)) {
+				left.remove(run.clone());
+			}
+			for run in left.iter() {
+				self.settle_run(run.clone());
+			}
+			self.cache_state_mut().production.produced.remove(0..end);
 		}
-		for (run, _) in self.cache_state().drops.map.overlapping(&(from..end)) {
-			left.remove(run.clone());
-		}
-		for run in left.iter() {
-			self.settle_run(run.clone());
-		}
-		self.cache_state_mut().production.produced.remove(0..end);
 		self.cache_state_mut().production.appended = Some(end);
 		if let Some(span) = &mut self.cache_state_mut().production.dropped_span {
 			span.start = span.start.max(end);
@@ -1621,7 +1626,7 @@ impl TrackState {
 	/// none: its bare starts are no time, so it ages by arrival alone.
 	pub(super) fn drift_edge(&self, servable: &Servable) -> Edge {
 		Edge {
-			presentation: self.live_edge(servable),
+			presentation: WholeEdge::default(),
 			whole: WholeEdge::default(),
 			servable: servable.clone(),
 		}
@@ -1967,7 +1972,9 @@ impl TrackState {
 			return false;
 		};
 		let whole = Edge {
-			presentation: *edge.whole.0.get_or_init(|| self.live_edge(&Servable::ALL)),
+			presentation: WholeEdge(std::sync::OnceLock::from(
+				*edge.whole.0.get_or_init(|| self.live_edge(&Servable::ALL)),
+			)),
 			whole: WholeEdge::default(),
 			servable: Servable::ALL,
 		};
@@ -2127,6 +2134,31 @@ impl TrackState {
 		edge: &Edge,
 		budget: Duration,
 	) -> bool {
+		// Common case: at most one gap in `keys` with no cached or departed groups inside that gap.
+		let mut gaps = delivered.gaps(keys.clone());
+		let Some(first) = gaps.next() else {
+			return true;
+		};
+		if gaps.next().is_none()
+			&& self.cache_state().lookup.range(first.start..first.end).next().is_none()
+			&& self
+				.cache_state()
+				.eviction
+				.departed
+				.range(first.start + 1..first.end)
+				.next()
+				.is_none()
+		{
+			let mut above = Walk {
+				state: self,
+				servable: &edge.servable,
+				key: first.end - 1,
+				arrival: None,
+				successor: None,
+				departed: None,
+			};
+			return self.drifted_by(first.end - 1, edge, budget, false, &mut above);
+		}
 		// Each key, and whether its own end counts.
 		let mut judged: Vec<(u64, bool)> = delivered.gaps(keys.clone()).map(|gap| (gap.end - 1, false)).collect();
 		for (&key, slot) in self.cache_state().lookup.range(keys.start..=keys.end) {
@@ -2161,7 +2193,7 @@ impl TrackState {
 	/// servable incarnation it was resolved from. It was resolved under an earlier lock,
 	/// and failing safe (delivering) is right, since the next poll resolves a fresh edge.
 	pub(super) fn live_above(&self, key: u64, edge: &Edge) -> Option<PresentationEdge> {
-		edge.presentation
+		edge.presentation(self)
 			.filter(|live| live.key > key && self.holds(live.key, live.stamp))
 	}
 
@@ -2276,7 +2308,7 @@ impl TrackState {
 			// edge to a lower group that may already sit past the deadline. Watch it, and
 			// re-resolve if it already landed. Terminates: an aborted group is never the
 			// edge again, so each pass resolves a lower one.
-			if let Some(live) = edge.presentation
+			if let Some(live) = edge.presentation(self)
 				&& let Some(slot) = self.cache_state().lookup.get(&live.key)
 				&& slot.group.poll_aborted(waiter).is_ready()
 			{
@@ -3035,6 +3067,7 @@ impl TrackState {
 			state.downgrade(),
 		);
 		let mut new = state.write().ok().expect("a new track is open");
+		new.cache_state_mut().fills.lock().share_refly(cache.refly_flag());
 		new.cache_state_mut().drops.bill = cache.extra();
 		new.cache_state_mut().production.arrivals_bill = cache.extra();
 		new.subscriptions.lock().account = Some(cache.clone());
@@ -3362,8 +3395,9 @@ impl TrackState {
 	}
 
 	/// Pay up to `share` bytes of the pool's excess now, as [`cache::Pool::resize`] asks of
-	/// every track when it shrinks: stalest whole groups past the pool's mean access time,
-	/// never records, frames being read, or the live edge. Returns what it freed.
+	/// every track when it shrinks: what every reader of a reflyable live edge took, stalest
+	/// whole groups past the pool's mean access time, then the live edge's warm heads, never
+	/// records or frames a reader has yet to take. Returns what it freed.
 	pub(in super::super) fn reclaim(&mut self, share: u64) -> u64 {
 		if self.cache_ref().is_none() {
 			return 0;
@@ -3408,8 +3442,9 @@ impl TrackState {
 	/// it, that one victim may overshoot `cap`). Returns the bytes it freed.
 	///
 	/// A [`Payment::Shrink`] offers every candidate rather than a handful, since no later
-	/// write retries it, and stops after the whole groups: with no write to pay for, nothing
-	/// justifies costing a reader its records or the frames it is reading.
+	/// write retries it, and stops after the whole groups and the live edge's warm heads: with
+	/// no write to pay for, nothing justifies costing a reader its records or the frames it is
+	/// reading, while a warm head costs only a later joiner a flight.
 	pub(super) fn pay_debt(&mut self, pool: &cache::Pool, cap: u64, payment: Payment) -> u64 {
 		let average = pool.average().unwrap_or(0);
 		// A write samples a handful of candidates; a shrink, which nothing retries, offers
@@ -3418,7 +3453,9 @@ impl TrackState {
 			Payment::Write => EVICT_SCAN,
 			Payment::Shrink => self.cache_state().eviction.order.len(),
 		};
-		let mut paid = 0u64;
+		// Tier 3 first: what every reader of a reflyable live edge took, which costs nobody
+		// anything a flight would not bring back, goes before any cold group.
+		let mut paid = self.shed_edge_read(cap);
 		let mut scanned = 0usize;
 		let mut fresh = Vec::new();
 		// Whether every cold group was offered, so a debt left at the end is one the track
@@ -3484,7 +3521,7 @@ impl TrackState {
 			paid = paid.saturating_add(size);
 		}
 		if payment == Payment::Shrink {
-			return paid;
+			return paid.saturating_add(self.drop_edge_warm(cap - paid.min(cap), true));
 		}
 		// Then the arrivals' oldest gaps, which costs a reader only the wait for a late group, as
 		// the grace passing would.
@@ -3503,15 +3540,12 @@ impl TrackState {
 		}
 		// No cold group left to pay with: shed the front of the groups that could not go
 		// whole, the ones being read and then the live edge, so neither grows without bound.
-		// A finished live edge is pinned instead: it no longer grows, and a new reader starts
-		// from it. A consumer's pin keeps a growing one whole too, as it keeps any group.
-		let latest = self.cache_state().latest_group.filter(|latest| {
-			self.protects(*latest)
-				&& !self.fill_held(*latest)
-				&& (self.cache_state().lookup)
-					.get(latest)
-					.is_none_or(|slot| !self.kept(*latest, slot.stamp))
-		});
+		// A reflyable copy sheds what every reader took (Tier 3), then what its fastest took
+		// (Tier 2), never what that reader has yet to take (Tier 0), keeping its warm head. Any
+		// other sheds its front, except a finished live edge, which is pinned: it no longer
+		// grows, and a new reader starts from it. A consumer's pin keeps a growing one whole
+		// too, as it keeps any group.
+		let latest = self.sheddable_edge();
 		fresh.extend(latest);
 		let c = self.cache_state_mut();
 		for key in fresh {
@@ -3523,15 +3557,28 @@ impl TrackState {
 			};
 			for group in slot.copies() {
 				let budget = cap - paid.min(cap);
-				let freed = match Some(key) == latest {
-					true => group.shed_growing(c.eviction.debt, budget),
-					false => group.shed(c.eviction.debt, budget),
+				let debt = c.eviction.debt;
+				let freed = match group.reflies() {
+					true => {
+						let read = group.shed_read(debt, budget);
+						read.saturating_add(group.shed_lag(debt - read.min(debt), budget - read.min(budget)))
+					}
+					false => match Some(key) == latest {
+						true => group.shed_growing(debt, budget),
+						false => group.shed(debt, budget),
+					},
 				};
 				c.eviction.debt -= freed.min(c.eviction.debt);
 				paid = paid.saturating_add(freed);
 			}
 		}
+		// Then the live edge's warm head, when a live join would ask for a fresh group anyway
+		// (Tier 1b): its joiners lose a frame-0 start a refresh soon replaces.
+		if self.joins_refresh() {
+			paid = paid.saturating_add(self.drop_edge_warm(cap - paid.min(cap), false));
+		}
 		// Then the flights, which readers ride for the same reason, cached group or not.
+		let c = self.cache_state_mut();
 		for flight in c.copies.flights.values().flatten() {
 			if c.eviction.debt == 0 || paid >= cap {
 				break;
@@ -3542,6 +3589,8 @@ impl TrackState {
 				paid = paid.saturating_add(freed);
 			}
 		}
+		// Then any warm head left (Tier 1a): its joiners board a flight from frame 0.
+		paid = paid.saturating_add(self.drop_edge_warm(cap - paid.min(cap), false));
 		// Last, the readers' records: nothing cheaper is left, so each reader folds what it
 		// settled for good, and one that cannot ends rather than forgo a promise.
 		if swept
@@ -3552,6 +3601,85 @@ impl TrackState {
 			self.cache.owe_readers(&mut c.eviction.debt);
 		}
 		paid
+	}
+
+	/// The live edge, unless it is spared from shedding: unprotected, held by a fill for a
+	/// reader, or kept by a consumer's pin or the floor.
+	fn sheddable_edge(&self) -> Option<u64> {
+		self.cache_state().latest_group.filter(|latest| {
+			self.protects(*latest)
+				&& !self.fill_held(*latest)
+				&& (self.cache_state().lookup)
+					.get(latest)
+					.is_none_or(|slot| !self.kept(*latest, slot.stamp))
+		})
+	}
+
+	/// Shed what every reader of each reflyable copy of the live edge took (Tier 3) toward the
+	/// debt, freeing at most about `cap`; returns what it freed.
+	fn shed_edge_read(&mut self, cap: u64) -> u64 {
+		let Some(latest) = self.sheddable_edge() else {
+			return 0;
+		};
+		let c = self.cache_state_mut();
+		let Some(slot) = c.lookup.get(&latest).filter(|_| c.eviction.debt > 0) else {
+			return 0;
+		};
+		let mut paid = 0u64;
+		for group in slot.copies() {
+			if c.eviction.debt == 0 || paid >= cap {
+				break;
+			}
+			let freed = group.shed_read(c.eviction.debt, cap - paid);
+			c.eviction.debt -= freed.min(c.eviction.debt);
+			paid = paid.saturating_add(freed);
+		}
+		paid
+	}
+
+	/// Drop the warm heads of the live edge's copies (Tier 1) while debt is owed, each once the
+	/// debt covers it, freeing at most about `cap`; returns what it freed. A `shrink` drops one
+	/// past what is owed, as it evicts a whole group: no later write pays the rest.
+	fn drop_edge_warm(&mut self, cap: u64, shrink: bool) -> u64 {
+		let Some(latest) = self.sheddable_edge() else {
+			return 0;
+		};
+		let c = self.cache_state_mut();
+		let Some(slot) = c.lookup.get(&latest).filter(|_| c.eviction.debt > 0) else {
+			return 0;
+		};
+		let mut paid = 0u64;
+		for group in slot.copies() {
+			if c.eviction.debt == 0 || paid >= cap {
+				break;
+			}
+			let freed = group.drop_warm(if shrink { u64::MAX } else { c.eviction.debt });
+			c.eviction.debt -= freed.min(c.eviction.debt);
+			paid = paid.saturating_add(freed);
+		}
+		paid
+	}
+
+	/// Whether a live join now would ask for a fresh group, as [`Ask::Join`] judges it: the
+	/// track refreshes, its newest group is past the ratio if one is set, and is at least the
+	/// interval old if one is set. Its warm head then goes before one a joiner has no refresh
+	/// to replace.
+	pub(super) fn joins_refresh(&self) -> bool {
+		let Some(refresh) = self.info.as_ref().map(|info| info.refresh).filter(Refresh::enabled) else {
+			return false;
+		};
+		let c = self.cache_state();
+		let Some(slot) = c.latest_group.and_then(|latest| c.lookup.get(&latest)) else {
+			return false;
+		};
+		if refresh.ratio.is_some_and(|ratio| !slot.serving().over_refresh(ratio)) {
+			return false;
+		}
+		refresh.interval.is_none_or(|interval| {
+			slot.arrived
+				.checked_add(interval)
+				.is_some_and(|due| self.cache.pool().now_wall() >= due)
+		})
 	}
 
 	/// Shed the frames each copy's fastest reader took of the live edge its session queued at
@@ -4600,6 +4728,21 @@ impl TrackState {
 		{
 			self.reclaim_aborted(key);
 		}
+	}
+
+	/// Evict group `key` as the pool's debt does if the track still caches `copy` there,
+	/// returning whether it did; see [`group::Finished::evict`].
+	#[cfg(any(test, feature = "test-support"))]
+	pub(in super::super) fn evict_copy(producer: &kio::Producer<Self>, key: u64, copy: &group::Handle) -> bool {
+		let Ok(mut state) = Self::modify(producer) else {
+			return false;
+		};
+		let cached =
+			(state.cache_state().lookup.get(&key)).is_some_and(|slot| slot.copies().any(|held| held.is_copy(copy)));
+		if cached {
+			state.evict_for_debt(key);
+		}
+		cached
 	}
 
 	/// Record the group at `key` skipped for good, superseding any copy of it that did not

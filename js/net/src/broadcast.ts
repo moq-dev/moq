@@ -658,6 +658,7 @@ export class Consumer {
 			target.#unlisted = true;
 		};
 		hooks.unlisted = (target) => target.#unlisted;
+		hooks.endBroadcast = (target) => closeState(target.#state);
 		hooks.serveMeta = (target) => {
 			target.#state.meta = true;
 		};

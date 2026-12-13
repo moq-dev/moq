@@ -11,7 +11,7 @@ Decided 2026-12-06 (maintainer, `/quest-plan`):
 - ✅ Wire work targets `0.23` in `m3` (gated on `version.json` `phase = "wire"` after the `0.22.0` post-cut re-split).
 
 Steps:
-- Register the MoQ data-plane stream types (`SUBSCRIBE`, `TRACK`, `TRACKS`, `GROUP`, `DATAGRAMS`, carrying Kixel's `Node`/`Identity` routing metadata) as a service on `kixel-00-wip` links in `rs/moq-net` and `js/net` (`@moq/net` consuming `@kixel/net`), plugging `kixel_net::route::Node` into `moq-net`'s pluggable routing interface from `single-session.md`. MoQ over `kixel-00-wip` reuses Kixel's `SETUP`, `AUTH`, `GOAWAY`, `PROBE`, and Route Stream with zero duplicate handshakes, while custom non-Kixel routers can still run hop-by-hop MoQ directly over plain `moq-lite-08-wip` links with no gossip.
+- Register the MoQ data-plane stream types (`SUBSCRIBE`, `TRACK`, `TRACKS`, `GROUP`, `DATAGRAMS`, carrying Kixel's `Node`/`Identity` routing metadata) as a service on `kixel-00-wip` links in `rs/moq-net` and `js/net` (`@moq/net` consuming `@kixel/net`), using `kixel_net::route::Node` through [pluggable routing](/quest/0.22.x/pluggable-routing.md). MoQ over `kixel-00-wip` reuses Kixel's `SETUP`, `AUTH`, `GOAWAY`, `PROBE`, and Route Stream with zero duplicate handshakes, while custom non-Kixel routers can still run hop-by-hop MoQ directly over plain `moq-lite-08-wip` links with no gossip.
 - Update `drafts/draft-lcurley-moq-lite.md`, `rs/moq-net`, and `js/net` to add `moq-lite-08-wip` without relay routing messages (`ROUTE`, `ROUTE_END`, `DEAD`, `DRAIN`, `ANNOUNCE_FLOOR`, `Marked`, `Chain`, or `Node` fields): edge discovery and pub/sub only.
 - Implement protocol-agnostic bridging of plain MoQ edge sessions (`moq-lite-08-wip`, `moq-lite-07`, and `moq-transport`) into `kixel_net::route::Node` inside `rs/moq-net` (never branching on negotiated wire version outside `moq-net`, per `AGENTS.md`). Clearly mark the `moq-lite-07` routing bridge as a temporary `0.22`->`0.23` migration shim.
 - Update `rs/moq-relay` only to configure offered/accepted ALPNs (cluster peer dials offering `kixel-00-wip` first with `moq-lite-07` fallback; edge listeners accepting `kixel-00-wip`, `moq-lite-08-wip`, `moq-lite-07`, and `moq-transport` on the same port) and pass sessions into `moq-net`.
@@ -22,7 +22,7 @@ Public API: `moq-net` Kixel service registration APIs and `moq-relay` default cl
 
 ## Required
 
-- [Single-session moq-net](/quest/m3/kixel-net/single-session.md) - decouples MoQ sessions from mesh routing
+- [Pluggable routing](/quest/0.22.x/pluggable-routing.md) - lets the MoQ service select routes with or without mesh gossip
 - [kixel-00-wip link protocol](/quest/m3/kixel-net/wire.md) - provides the `kixel-00-wip` link, Route Stream, and service dispatch
 
 ## Related

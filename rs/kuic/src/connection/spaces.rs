@@ -1087,13 +1087,11 @@ impl PendingAcks {
 				else {
 					return false;
 				};
-				if self.reordering_threshold > largest_acked {
-					return false;
-				}
 				// The largest packet number that could be declared lost without a new ACK being
 				// sent. The search excludes its lower bound, so the missing packet just above it
-				// counts.
-				let largest_reported_missing = largest_acked - self.reordering_threshold;
+				// counts. With fewer reported than the threshold, none could be, so every gap past
+				// the space's first packet counts.
+				let largest_reported_missing = largest_acked.saturating_sub(self.reordering_threshold);
 				let Some(smallest_missing_unreported) =
 					dedup.smallest_missing_in_interval(largest_reported_missing, largest_unacked)
 				else {

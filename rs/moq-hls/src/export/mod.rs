@@ -4569,7 +4569,7 @@ mod tests {
 			video0.at(4_000);
 			video0.finish();
 			test.finished("video0").await;
-			moq_net::fuzz::evict(lost);
+			lost.evict();
 			let drop = || requests.drop_groups(0..1);
 			if !mid_read {
 				drop().unwrap();
@@ -4600,7 +4600,7 @@ mod tests {
 		video0.at(4_000);
 		video0.finish();
 		test.finished("video0").await;
-		moq_net::fuzz::evict(evicted);
+		evicted.evict();
 		let mut cursor = test.rendition("video0").segments();
 		let next = tokio::spawn(async move {
 			cursor
@@ -4764,7 +4764,7 @@ mod tests {
 			tag: rendition.tag().to_string(),
 			at: segments::At::Sequence(segment),
 		};
-		moq_net::fuzz::evict(lost);
+		lost.evict();
 		drop(video0);
 		for segment in listed {
 			let got = rendition.segment(&id(segment)).await;
@@ -4795,7 +4795,7 @@ mod tests {
 
 		let mut cursor = test.rendition("video0").segments();
 		assert_eq!(cursor.peek().await.unwrap().unwrap().segment, 0);
-		moq_net::fuzz::evict(lost);
+		lost.evict();
 		video0.at(4_000);
 		test.listed("video0", 1).await;
 		assert!(matches!(

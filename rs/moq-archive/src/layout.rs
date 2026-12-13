@@ -557,6 +557,19 @@ impl SkipSet {
 		taken
 	}
 
+	/// The runs' keys within `range`, in order.
+	pub(crate) fn within(&self, range: ops::Range<u64>) -> impl Iterator<Item = ops::Range<u64>> + '_ {
+		let from = self
+			.runs
+			.range(..=range.start)
+			.next_back()
+			.map_or(range.start, |(&start, _)| start);
+		self.runs.range(from..range.end).filter_map(move |(&start, &end)| {
+			let run = start.max(range.start)..end.min(range.end);
+			(run.start < run.end).then_some(run)
+		})
+	}
+
 	pub(crate) fn into_vec(self) -> Vec<ops::Range<u64>> {
 		self.runs.into_iter().map(|(start, end)| start..end).collect()
 	}
@@ -1010,6 +1023,14 @@ mod tests {
 		assert_eq!(set.clone().into_vec(), vec![2..4, 6..10, 12..15]);
 
 		assert_eq!(set.take_range(3..8), vec![3..4, 6..8]);
+		assert_eq!(set.clone().into_vec(), vec![2..3, 8..10, 12..15]);
+
+		// Clipped to the range, from a run starting below it, and leaving the set as it was.
+		let within = |range| set.within(range).collect::<Vec<_>>();
+		assert_eq!(within(9..13), vec![9..10, 12..13]);
+		assert_eq!(within(2..3), vec![2..3]);
+		assert_eq!(within(3..8), Vec::<std::ops::Range<u64>>::new());
+		assert_eq!(within(0..u64::MAX), vec![2..3, 8..10, 12..15]);
 		assert_eq!(set.into_vec(), vec![2..3, 8..10, 12..15]);
 	}
 

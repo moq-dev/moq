@@ -2412,6 +2412,10 @@ impl Controller for Bbr3 {
         self.max_ack_delay = requested_max_ack_delay;
     }
 
+    fn in_startup(&self) -> bool {
+        self.state == BbrState::Startup
+    }
+
     fn window(&self) -> u64 {
         self.cwnd
     }
@@ -8391,6 +8395,7 @@ mod test {
     fn spurious_startup_exit_resumes_startup_after_probe_rtt() {
         let mut sim = scripted();
         sim.round(0, 100, 10 * MS);
+        assert!(sim.bbr.in_startup());
         // Lose six discontiguous packets of the next round.
         let first = sim.pn;
         sim.send(10 * MS, 100);
@@ -8417,6 +8422,8 @@ mod test {
             assert!(now < 1000 * MS, "ProbeRTT never ended");
         }
         assert_eq!(sim.bbr.state, BbrState::Startup);
+        // Back in Startup, which it reports as such
+        assert!(sim.bbr.in_startup());
     }
 
     /// Packet size for the packet identity tests.

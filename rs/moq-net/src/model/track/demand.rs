@@ -141,6 +141,8 @@ pub(super) struct Subscriptions {
 	epoch: u64,
 	/// One past the highest key written, which a pending refresh asks for.
 	next: u64,
+	/// Bumped whenever [`Self::waiters`] are woken, so unchanged polls skip [`Self::combined`].
+	revision: u64,
 	waiters: kio::WaiterList,
 	/// [`super::Refreshing`] callers, woken when their request is sent or ends.
 	callers: kio::WaiterList,
@@ -237,6 +239,12 @@ type Scalars = (bool, Option<Position>, Option<Position>);
 type Placed = (u64, Option<u64>, Policy);
 
 impl Subscriptions {
+	/// Take every waiter waiting on demand changes and advance the revision.
+	fn wake(&mut self) -> kio::WaiterList {
+		self.revision = self.revision.wrapping_add(1);
+		self.waiters.take()
+	}
+
 	pub(super) fn combined(&self) -> Option<Subscription> {
 		let (feed, resume, cap) = self.scalars()?;
 		let mut ranges = self.ranges.union();
@@ -319,7 +327,7 @@ impl Subscriptions {
 			self.joins.remove(&(join.min, join.end));
 		}
 		match before != after {
-			true => self.waiters.take(),
+			true => self.wake(),
 			false => Default::default(),
 		}
 	}
@@ -353,7 +361,7 @@ impl Subscriptions {
 			},
 		};
 		match moved {
-			true => self.waiters.take(),
+			true => self.wake(),
 			false => Default::default(),
 		}
 	}
@@ -373,7 +381,7 @@ impl Subscriptions {
 		self.refusals += 1;
 		let refused = RefusedTime { err, count };
 		self.refused.entry(time).or_default().insert(self.refusals, refused);
-		self.waiters.take()
+		self.wake()
 	}
 
 	/// Why time start `time` failed for a reader waiting on it since refusal `since`, if it did.
@@ -415,6 +423,20 @@ impl Subscriptions {
 			.map_or(Duration::ZERO, |(delay, _)| *delay)
 	}
 
+	/// The aggregate policy across every live subscriber without materializing the ranges.
+	pub(super) fn policy(&self) -> Option<Policy> {
+		if self.count == 0 {
+			return None;
+		}
+		let policies = self
+			.ranges
+			.top_policy()
+			.into_iter()
+			.chain(self.placed.keys().map(|(_, _, policy)| *policy))
+			.chain(self.exact.keys().map(|(_, _, policy)| *policy));
+		Some(Policy::top(policies))
+	}
+
 	fn scalars(&self) -> Option<Scalars> {
 		(self.count != 0).then(|| {
 			(
@@ -437,9 +459,15 @@ impl Subscriptions {
 		&mut self,
 		bound: Option<Duration>,
 		prev: &mut Option<Subscription>,
+		seen: &mut Option<(u64, Option<Duration>)>,
 		waiter: &kio::Waiter,
 	) -> Poll<Option<Subscription>> {
+		if *seen == Some((self.revision, bound)) {
+			waiter.register(&mut self.waiters);
+			return Poll::Pending;
+		}
 		let next = clamp_combined(self.combined(), bound);
+		*seen = Some((self.revision, bound));
 		if next != *prev {
 			*prev = next.clone();
 			Poll::Ready(next)
@@ -542,7 +570,7 @@ impl Subscriptions {
 			return Default::default();
 		}
 		pending.at = at;
-		self.waiters.take()
+		self.wake()
 	}
 
 	/// Whether the caller waiting on `epoch` is done: its request was sent or ended.
@@ -567,7 +595,7 @@ impl Subscriptions {
 		if pending.callers > 0 || pending.kept {
 			return Default::default();
 		}
-		[self.end_refresh(), self.waiters.take()]
+		[self.end_refresh(), self.wake()]
 	}
 
 	/// The pending refresh ended, answered or withdrawn: its callers are done.
@@ -593,7 +621,7 @@ impl Subscriptions {
 			}
 			false => Default::default(),
 		};
-		[callers, self.waiters.take()]
+		[callers, self.wake()]
 	}
 
 	/// Mutate counts under one lock, taking wakes only when the aggregate changes.
@@ -656,7 +684,7 @@ impl Subscriptions {
 			account.set_subscriber(priority);
 		}
 		if reshaped || self.scalars() != prev {
-			self.waiters.take()
+			self.wake()
 		} else {
 			Default::default()
 		}

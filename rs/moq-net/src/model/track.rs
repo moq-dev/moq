@@ -94,8 +94,9 @@ enum Payment {
 	/// A write's: the fronts of groups being read, the live edge, flights, then readers'
 	/// records, so a writing track never grows without bound.
 	Write,
-	/// A pool shrink's: nothing past whole groups. Records cost a reader a wait, a fill, or
-	/// a judgment, which only a write's growth justifies.
+	/// A pool shrink's: what every reader of the live edge took, then nothing past whole
+	/// groups. Records cost a reader a wait, a fill, or a judgment, which only a write's growth
+	/// justifies.
 	Shrink,
 }
 

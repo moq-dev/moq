@@ -6,7 +6,7 @@ use crate::connect;
 use crate::listen;
 use crate::quic::Resolved;
 use crate::quic::ServerId;
-use crate::tls::FingerprintVerifier;
+use moq_crypto::tls::FingerprintVerifier;
 use std::net;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -272,7 +272,7 @@ pub(crate) struct Client {
 	endpoints: Arc<Mutex<Endpoints>>,
 	bind: Bind,
 	pub transport: driver::transport::Config,
-	/// Whether an `http://` URL may bootstrap a pin (see [crate::tls::Connect::allows_http_bootstrap]).
+	/// Whether an `http://` URL may bootstrap a pin (see [crate::tls::allows_http_bootstrap]).
 	pub http_bootstrap: bool,
 	/// Optional TLS SNI / verification hostname override (from config).
 	pub host_name: Option<String>,
@@ -387,7 +387,7 @@ impl Client {
 			endpoints,
 			bind,
 			transport,
-			http_bootstrap: config.tls.allows_http_bootstrap(),
+			http_bootstrap: crate::tls::allows_http_bootstrap(&config.tls),
 			host_name: config.tls.host_name.clone(),
 			failover_delay: resolved.race,
 			resolution_delay: resolved.resolution_delay,
@@ -437,9 +437,11 @@ impl Client {
 		tls: &rustls::ClientConfig,
 		addr: crate::connect::Addr,
 		versions: &moq_net::Versions,
-	) -> Result<web::Session> {
+	) -> Result<crate::client::Reached<web::Session>> {
 		let mut url = addr.url().clone();
 		let mut config = tls.clone();
+		// Whether the configured trust verifies the server, rather than a pin fetched over plaintext.
+		let mut trusted = true;
 
 		let target = url.host().ok_or(Error::InvalidDnsName)?;
 		// URL brackets delimit IPv6 literals, but aren't part of the TLS server name.
@@ -498,10 +500,12 @@ impl Client {
 					.text()
 					.await
 					.map_err(|err| Error::ReadFingerprint(crate::error::message(err)))?;
-				let fingerprint = hex::decode(fingerprint.trim())?;
+				let fingerprint = crate::tls::parse_fingerprint(&fingerprint)
+					.map_err(|err| Error::InvalidFingerprint(err.to_string()))?;
 
-				let verifier = FingerprintVerifier::new(config.crypto_provider().clone(), vec![fingerprint]);
+				let verifier = FingerprintVerifier::new(config.crypto_provider().clone(), vec![fingerprint])?;
 				config.dangerous().set_certificate_verifier(Arc::new(verifier));
+				trusted = false;
 			} else {
 				tracing::warn!(
 					"ignoring insecure http:// fingerprint bootstrap; using the configured TLS verification"
@@ -536,6 +540,7 @@ impl Client {
 		})
 		.await?;
 		tracing::Span::current().record("id", connection.stable_id());
+		let chain = connection.peer_identity().filter(|_| trusted);
 
 		let session = match url.scheme() {
 			"https" => {
@@ -551,7 +556,7 @@ impl Client {
 			_ => return Err(Error::UnsupportedScheme(url.scheme().to_string())),
 		};
 
-		Ok(session)
+		Ok(crate::client::Reached { session, chain })
 	}
 }
 
@@ -1103,10 +1108,7 @@ mod tests {
 		let quic = crate::quic::Config::default();
 		let config = listen::Config {
 			bind: Some("[::]:0".parse().unwrap()),
-			tls: crate::tls::Listen {
-				generate: vec!["localhost".into()],
-				..Default::default()
-			},
+			tls: crate::tls::generated(),
 			..Default::default()
 		};
 		let tls = config.tls.load().unwrap();
@@ -1195,10 +1197,7 @@ mod tests {
 		let quic = crate::quic::Config::default();
 		let config = listen::Config {
 			bind: Some(bind.parse().unwrap()),
-			tls: crate::tls::Listen {
-				generate: vec!["localhost".into()],
-				..Default::default()
-			},
+			tls: crate::tls::generated(),
 			..Default::default()
 		};
 		let tls = config.tls.load().unwrap();
@@ -1320,10 +1319,7 @@ mod tests {
 	async fn live(quic: crate::quic::Config) -> Live {
 		let server_config = listen::Config {
 			bind: Some("127.0.0.1:0".parse().unwrap()),
-			tls: crate::tls::Listen {
-				generate: vec!["localhost".into()],
-				..Default::default()
-			},
+			tls: crate::tls::generated(),
 			..Default::default()
 		};
 
@@ -1367,7 +1363,8 @@ mod tests {
 			let session = client
 				.connect(&tls, url.into(), &moq_net::Versions::default())
 				.await
-				.expect("connect failed");
+				.expect("connect failed")
+				.session;
 			Live {
 				client: Controller::of(session.connection()),
 				server: accepted.await.expect("server task panicked"),

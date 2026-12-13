@@ -41,7 +41,6 @@ _fuzz = ["dep:arbitrary", "dep:tokio", "kio/manual", "sim", "_quiesce"]
 arbitrary = { version = "1.5", features = ["derive"], optional = true }
 bytes = { workspace = true }
 fastbloom = { version = "0.17", default-features = false }
-indexmap = { workspace = true }
 # The waiter every `poll_*` wait registers, owned by the caller, and the clock
 # without the runtime, which is meant for dev-dependencies; a driver brings its own.
 kio = { workspace = true }

@@ -2,7 +2,7 @@
 
 ## Goal
 
-Run the `docs` audit: `quest audit docs` prints what it checks, what each finding becomes, and how to plan its next run.
+All repository docs outside `quest/` (guides, READMEs, runbooks, the docs site, comments, snippets, and export doc comments; agent instructions belong to [audit-instructions](/quest/m3/audit-instructions.md)) match the code. Check untouched pages claim by claim, especially tables and lists of packages, features, platforms, or options (point to source instead of repeating them); verify CLI examples with `--help`, option names, and snippet builds; verify local links and external URLs (GET with a browser user agent, registries via API); run missing-docs lints where builds don't; and check feature and doc parity across languages and bindings. Read deployed systems and external services only. Fix errors in this PR and record the audited commit as the next run's baseline. Run per [Recurring audits](/quest/README.md).
 
 ## Plan
 
@@ -17,9 +17,9 @@ Baseline: 2026-11-23 at `890ea4e531` (before the 0.22.0 cut). Previous run: [moq
 - CLI and GStreamer: verify shell invocations in `doc/`, `README.md`, and `rs/moq-cli/README.md` parse with `--help` appended, and that `doc/bin/gstreamer.md` properties match `rs/moq-gst` (all matched at `890ea4e531`).
 - Cross-Package Sync: check commits since `890ea4e531` for features one language or binding lacks.
 
-## Audit
+## Role
 
-- docs
+- advice
 
 ## Scheduled
 

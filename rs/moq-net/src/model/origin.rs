@@ -1877,6 +1877,46 @@ fn publish_path(path: &Path) -> Result<(), Error> {
 	Ok(())
 }
 
+/// Validate a broadcast path requested directly on a session without an origin table.
+#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+pub(crate) fn validate_direct_path(path: &Path) -> Result<(), Error> {
+	publish_path(path)?;
+	if crate::path::wire_depth(path) > Path::MAX_PARTS {
+		return Err(BoundsExceeded.into());
+	}
+	Ok(())
+}
+
+/// Cache, budget, and stats parameters cloned from an origin for direct single-session
+/// broadcast consumption without pinning the origin's driver.
+#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[derive(Clone)]
+pub(crate) struct DirectParams {
+	pub pool: cache::Pool,
+	pub cache_duration: Option<Duration>,
+	pub frames: super::frame::Budget,
+	pub edges: super::cache::Edges,
+	pub stats: stats::Session,
+}
+
+#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+impl DirectParams {
+	/// Create a standalone source broadcast with this session's cache, budget, and stats.
+	pub(crate) fn create_source(&self, path: &Path) -> broadcast::Producer {
+		let ingress = self.stats.ingress(path);
+		broadcast::Info {
+			pool: self.pool.clone(),
+			cache_duration: self.cache_duration,
+			path: path.clone(),
+			identity: None,
+			frames: self.frames.clone(),
+			edges: self.edges.clone(),
+		}
+		.produce()
+		.with_stats(ingress)
+	}
+}
+
 // A `*` stays out of every path while a prefix refuses one (so a pattern written where a
 // prefix belongs fails loudly): a broadcast no listing can root at, and that pre-0.22
 // subscribers read as a wildcard, is refused before it is published or watched.
@@ -2736,6 +2776,20 @@ impl Producer {
 		}
 	}
 
+	/// Extract this origin's cache, budget, and stats settings for direct single-session
+	/// broadcast consumption without pinning the origin.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn direct_params(&self) -> DirectParams {
+		DirectParams {
+			pool: self.pool.clone(),
+			cache_duration: self.cache_duration,
+			frames: self.frames.clone(),
+			// As `create_source` does, so a peer's or upstream's broadcast is cached as one.
+			edges: self.edges.clone().with_link(self.link),
+			stats: self.stats.clone(),
+		}
+	}
+
 	/// Returns this origin's Node ID, random for each run.
 	pub fn node(&self) -> crate::NodeId {
 		self.node.into()
@@ -2768,7 +2822,8 @@ impl Producer {
 			max_hops: MAX_HOP_LIMIT,
 			root: Path::default(),
 			shared: SendCell::new(kio::Shared::new(OriginState::new(DEFAULT_UPDATE_HOLD, false))),
-			pool: cache::Pool::default(),
+			// Direct session reads still cache groups, even with discovery disabled.
+			pool: Config::default().pool,
 			cache_duration: None,
 			stats: stats::Session::default(),
 			link: Link::Local,

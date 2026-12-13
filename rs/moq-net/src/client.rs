@@ -322,7 +322,7 @@ impl Client {
 		allocator: &crate::bandwidth::Allocator,
 	) -> (Option<origin::Consumer>, Option<origin::Producer>) {
 		if self.publish.is_none() && self.subscribe.is_none() {
-			tracing::warn!("not publishing or consuming anything");
+			tracing::debug!("connecting without attached origins (single-session mode)");
 		}
 		let egress = self.stats.clone().with_audience(allocator.audience());
 		let publish = self.publish.clone().map(|origin| origin.with_stats(egress));
@@ -409,6 +409,7 @@ impl Client {
 				viewers,
 				peer_implementation: start.peer_implementation,
 				datagrams_unrouted: start.datagrams_unrouted,
+				direct: start.direct,
 			},
 		))
 	}
@@ -514,6 +515,7 @@ impl Client {
 				})?;
 
 				tracing::debug!(?version, "connected");
+				let direct = protocol.direct();
 				Ok(Connect::Started(Box::new(Session::new(
 					runtime,
 					session,
@@ -532,6 +534,7 @@ impl Client {
 						viewers: self.viewers(),
 						peer_implementation,
 						datagrams_unrouted: None,
+						direct,
 					},
 				))))
 			}

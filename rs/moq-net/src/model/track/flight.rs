@@ -69,19 +69,29 @@ pub(in super::super) fn board(track: &kio::Producer<TrackState>, reader: &group:
 		return Some(Board::Ride(copy, flight));
 	}
 	drop(state);
-	let frame = if compress { 0 } else { reader.index() };
-	board_at(track, reader.start, frame, reader.asking()).map(Board::Wait)
+	let frame = if compress { 0 } else { reader.copy_index() };
+	// A group reader drains frames a flight starts it on before its own, so it may share one
+	// starting a little earlier.
+	board_at(track, reader.start, frame, reader.asking(), fill::NEAR).map(Board::Wait)
 }
 
-/// Ask `track`'s [`Requests`] handlers for a flight of group `key` from `frame`.
-pub(super) fn board_at(track: &kio::Producer<TrackState>, key: u64, frame: u64, asking: Asking) -> Option<Boarding> {
+/// Ask `track`'s [`Requests`] handlers for a flight of group `key` from `frame`, sharing a
+/// pending one that starts at most `near` frames before it.
+pub(super) fn board_at(
+	track: &kio::Producer<TrackState>,
+	key: u64,
+	frame: u64,
+	asking: Asking,
+	near: u64,
+) -> Option<Boarding> {
 	let fills = track.read().cache_state().fills.clone();
 	// One group either way, so it never turns a wider fill it joins newest first.
 	let asking = fill::Asking {
 		order: Order::Ascending,
 		..asking
 	};
-	let join = fills.lock().fly(&fills, key, frame, asking)?;
+	// The flight may start a few frames before `frame`, which the reader then skips.
+	let (join, frame) = fills.lock().fly(&fills, key, frame, asking, near)?;
 	Some(Boarding {
 		join: Box::new(join),
 		key,
@@ -141,7 +151,9 @@ impl Refly {
 					if track.read().info.as_ref().is_none_or(|info| info.compressed()) {
 						return Poll::Ready(Err(Error::Stream(StreamError::Evicted)));
 					}
-					let Some(boarding) = board_at(&track, self.key, self.frame, self.asking) else {
+					// Only a flight from this frame: skipping frames takes none of them, so on one
+					// starting earlier the writer could stall on them once no other rider reads.
+					let Some(boarding) = board_at(&track, self.key, self.frame, self.asking, 0) else {
 						return Poll::Ready(Err(Error::Stream(StreamError::Evicted)));
 					};
 					self.state = ReflyState::Boarding(boarding);

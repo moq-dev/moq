@@ -110,7 +110,6 @@ humantime = "2.3"
 humantime-serde = "1.1.1"
 hyper = "1.11"
 hyper-util = { version = "0.1.21", features = ["tokio"] }
-indexmap = "2.14.2"
 io-uring = "0.7.15"
 jni = "0.22"
 jsonwebtoken = "12"
@@ -185,7 +184,7 @@ moq-uring = { version = "0.22.0", path = "rs/moq-uring", default-features = fals
 moq-video = { version = "0.22.0", path = "rs/moq-video", default-features = false }
 moq-webrtc = { version = "0.22.0", path = "rs/moq-webrtc" }
 mp4-atom = "0.17.1"
-naga = "30"
+naga = "31"
 nix = { version = "0.32.0", features = ["net", "socket", "uio"] }
 num_enum = "0.7"
 objc2 = "0.6.4"

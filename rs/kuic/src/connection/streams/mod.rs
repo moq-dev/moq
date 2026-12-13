@@ -9,6 +9,7 @@ mod lease;
 pub mod recv;
 use recv::{Reader, Recv};
 
+mod admission;
 #[cfg(test)]
 mod saturated;
 mod schedule;

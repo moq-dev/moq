@@ -62,8 +62,8 @@ kio = { path = "../kio", features = ["sim"] }
 moq-json = { path = "../moq-json", features = ["async"] }
 # Compile the async API used by the tests, benches, and examples.
 moq-mux = { path = ".", features = ["async"] }
-# Mints an identity for a test, as a session of an older wire does.
-moq-net = { path = "../moq-net", features = ["_fuzz"] }
+# Evicts a finished group in a test, as the cache pool does.
+moq-net = { path = "../moq-net", features = ["test-support"] }
 proptest = { workspace = true }
 swole = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

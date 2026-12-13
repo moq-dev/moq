@@ -22,6 +22,7 @@ from ._records import _strs
 from .errors import is_shutdown
 from .origin import OriginConsumer, OriginProducer
 from .publish import TrackDemand
+from .subscribe import BroadcastConsumer
 from .types import ConnectionState, ConnectionStats, Grant, RateTarget
 
 
@@ -102,6 +103,11 @@ class Session:
         """The subscribe-side origin: a read handle for announcements pushed by
         the remote."""
         return OriginConsumer(self._inner.consume())
+
+    def consume_broadcast(self, path: str) -> BroadcastConsumer:
+        """Consume a named broadcast directly over this session without waiting for
+        prior announcements or discovery."""
+        return BroadcastConsumer(self._inner.consume_broadcast(path))
 
     def stats(self) -> ConnectionStats:
         """Snapshot the current connection statistics (RTT, bandwidth estimates,

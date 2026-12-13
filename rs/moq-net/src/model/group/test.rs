@@ -2511,7 +2511,7 @@ fn a_taken_shed_drops_the_inflated_frames_a_reader_took() {
 	let (group, plain, ends) = inflated_group(&pool);
 	let billed = plain.bill.size();
 	// Frames 0 and 1 are all that is held of the slices, as after a long group's tail shed.
-	group.handle.state.write().ok().unwrap().shed_frames(2, true);
+	group.handle.state.write().ok().unwrap().shed_frames(2, true, true);
 	group.handle.state.read().pace.took(ends[0]);
 
 	group.handle.shed_taken();

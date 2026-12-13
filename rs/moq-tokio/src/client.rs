@@ -5,6 +5,7 @@
 //! accept side is [`crate::server`].
 
 use crate::{Addrs, Connecting, Error, Restart};
+use rustls::pki_types::CertificateDer;
 use std::future::Future;
 use url::Url;
 
@@ -142,7 +143,8 @@ impl Config {
 		let failover_delay = resolved.race;
 		let resolution_delay = resolved.resolution_delay;
 		let tls_host_name = config.tls.host_name.clone();
-		let client_cert = config.tls.has_client_cert();
+		let client_cert = crate::tls::has_client_cert(&config.tls);
+		let trust = config.tls.clone();
 		let mut policy = moq_net::reconnect::Config::default();
 		policy.backoff = config.backoff.resolve();
 		policy.goaway = config.goaway.resolve();
@@ -174,6 +176,7 @@ impl Config {
 			websocket: config.websocket,
 			tls_host_name,
 			tls,
+			trust,
 			quic,
 			qmux,
 			#[cfg(test)]
@@ -217,6 +220,8 @@ pub struct Client {
 	tls_host_name: Option<String>,
 	/// Only the TLS-based dials read this; the plaintext qmux transports have none.
 	tls: rustls::ClientConfig,
+	/// What `tls` was built from, which names the server each TLS dial verified.
+	trust: crate::tls::Connect,
 	/// `None` when the TLS config's provider can't run QUIC, so only the stream transports dial.
 	quic: Option<crate::quic::Client>,
 	/// The settings each qmux dial starts from: the `[quic]` windows and stream count, so a
@@ -450,7 +455,7 @@ impl Client {
 			let (session, driver) = moq.connect(moq_net::clock::Instant::now(), link).await?;
 			crate::runtime::Spawner::current().spawn(moq_net::clock::run(driver));
 			// What the link stands in for: a session the relay labels as QUIC.
-			return Ok(Dialed::new(session, crate::Transport::Quic));
+			return Ok(Dialed::new(session, crate::Transport::Quic, None));
 		}
 
 		// Each compiled backend adds state to this dispatch future. Keep it off the
@@ -492,12 +497,17 @@ impl Client {
 		if let Some(prober) = &self.prober {
 			let session = prober(addr).await?;
 			return Ok(Box::pin(async move {
-				Ok(Dialed::new(connect_session(&moq, session).await?, transport))
+				Ok(Dialed::new(connect_session(&moq, session).await?, transport, None))
 			}));
 		}
-		let session = self.quic()?.connect(&self.tls, addr, &self.versions).await?;
+		let reached = self.quic()?.connect(&self.tls, addr, &self.versions).await?;
+		let identity = self.identity(reached.chain);
 		Ok(Box::pin(async move {
-			Ok(Dialed::new(connect_session(&moq, session).await?, transport))
+			Ok(Dialed::new(
+				connect_session(&moq, reached.session).await?,
+				transport,
+				identity,
+			))
 		}))
 	}
 
@@ -518,7 +528,7 @@ impl Client {
 			)
 			.await?;
 			let session = connect_session(moq, session).await?;
-			return Ok(Dialed::new(session, crate::Transport::Tcp));
+			return Ok(Dialed::new(session, crate::Transport::Tcp, None));
 		}
 
 		// Qmux over TLS over TCP, for links that need neither QUIC nor a WebSocket.
@@ -533,8 +543,10 @@ impl Client {
 				self.resolution_delay,
 			)
 			.await?;
-			let session = connect_session(moq, session).await?;
-			return Ok(Dialed::new(session, crate::Transport::Tls));
+			let reached = Reached::from(session);
+			let identity = self.identity(reached.chain);
+			let session = connect_session(moq, reached.session).await?;
+			return Ok(Dialed::new(session, crate::Transport::Tls, identity));
 		}
 
 		// Unix domain socket (qmux, no TLS). Same-host only; the server can
@@ -543,7 +555,7 @@ impl Client {
 		if url.scheme() == "unix" {
 			let session = crate::unix::connect(url, &self.versions.alpns(), &self.qmux).await?;
 			let session = connect_session(moq, session).await?;
-			return Ok(Dialed::new(session, crate::Transport::Unix));
+			return Ok(Dialed::new(session, crate::Transport::Unix, None));
 		}
 
 		// A WebSocket URL names its transport. No QUIC backend can dial it, so there is
@@ -566,15 +578,16 @@ impl Client {
 			return self.race_moq_connect(moq, addr, quic_handle).await;
 		}
 
-		let session = quic_handle.await?;
-		let session = connect_session(moq, session).await?;
-		Ok(Dialed::new(session, quic_transport(&url)))
+		let reached = quic_handle.await?;
+		let identity = self.identity(reached.chain);
+		let session = connect_session(moq, reached.session).await?;
+		Ok(Dialed::new(session, quic_transport(&url), identity))
 	}
 
 	/// Connect over WebSocket alone.
 	async fn connect_websocket(&self, moq: &moq_net::Client, addr: crate::connect::Addr) -> crate::Result<Dialed> {
 		let alpns = self.versions.alpns();
-		let session = crate::websocket::connect(
+		let reached = crate::websocket::connect(
 			&self.websocket,
 			&self.tls,
 			self.tls_host_name.as_deref(),
@@ -583,8 +596,9 @@ impl Client {
 			&self.qmux,
 		)
 		.await?;
-		let session = connect_session(moq, session).await?;
-		Ok(Dialed::new(session, crate::Transport::WebSocket))
+		let identity = self.identity(reached.chain);
+		let session = connect_session(moq, reached.session).await?;
+		Ok(Dialed::new(session, crate::Transport::WebSocket, identity))
 	}
 
 	/// Race the QUIC dial against the WebSocket fallback, handshaking whichever wins.
@@ -596,7 +610,7 @@ impl Client {
 		quic: Q,
 	) -> crate::Result<Dialed>
 	where
-		Q: Future<Output = crate::Result<S>>,
+		Q: Future<Output = crate::Result<Reached<S>>>,
 		S: moq_net::transport::poll::Boxable,
 	{
 		let url = addr.url().clone();
@@ -619,13 +633,20 @@ impl Client {
 			.map(|res| res.map_err(Error::from))
 		};
 
-		match race_transport_connect(&url, quic, websocket).await? {
-			TransportRace::Quic(quic) => Ok(Dialed::new(connect_session(moq, quic).await?, transport)),
-			TransportRace::WebSocket(session) => {
-				let session = connect_session(moq, session).await?;
-				Ok(Dialed::new(session, crate::Transport::WebSocket))
-			}
-		}
+		let (session, transport, chain) = match race_transport_connect(&url, quic, websocket).await? {
+			TransportRace::Quic(quic) => (connect_session(moq, quic.session).await?, transport, quic.chain),
+			TransportRace::WebSocket(websocket) => (
+				connect_session(moq, websocket.session).await?,
+				crate::Transport::WebSocket,
+				websocket.chain,
+			),
+		};
+		Ok(Dialed::new(session, transport, self.identity(chain)))
+	}
+
+	/// The server a TLS dial reached, from the `chain` its handshake verified.
+	fn identity(&self, chain: Option<Vec<CertificateDer<'static>>>) -> Option<crate::tls::PeerIdentity> {
+		self.trust.peer(chain?)
 	}
 }
 
@@ -649,11 +670,33 @@ pub(crate) struct Dialed {
 	pub session: moq_net::Session,
 	/// What `session` runs on.
 	pub transport: crate::Transport,
+	/// The server its TLS handshake verified against the configured trust.
+	pub identity: Option<crate::tls::PeerIdentity>,
 }
 
 impl Dialed {
-	fn new(session: moq_net::Session, transport: crate::Transport) -> Self {
-		Self { session, transport }
+	fn new(session: moq_net::Session, transport: crate::Transport, identity: Option<crate::tls::PeerIdentity>) -> Self {
+		Self {
+			session,
+			transport,
+			identity,
+		}
+	}
+}
+
+/// A transport a dial brought up, and the server certificate chain its TLS handshake
+/// verified against the configured trust.
+pub(crate) struct Reached<S> {
+	pub session: S,
+	/// `None` off TLS, or when something other than the configured trust, such as an
+	/// `http://` fingerprint fetched over plaintext, verified the chain.
+	pub chain: Option<Vec<CertificateDer<'static>>>,
+}
+
+impl From<qmux::Session> for Reached<qmux::Session> {
+	fn from(session: qmux::Session) -> Self {
+		let chain = session.peer_certificates().map(<[_]>::to_vec);
+		Self { session, chain }
 	}
 }
 

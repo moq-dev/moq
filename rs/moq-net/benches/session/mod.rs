@@ -99,6 +99,7 @@ mod harness;
 pub(crate) mod mock;
 #[path = "../../tests/integration/support/schedule.rs"]
 mod schedule;
+pub(crate) mod watches;
 
 use std::fmt;
 use std::time::{Duration, Instant};

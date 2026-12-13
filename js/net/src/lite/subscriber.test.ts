@@ -527,6 +527,46 @@ test("a lite-07 restart replaces the identity, and the next consume subscribes f
 	subscriber.close();
 });
 
+test("lite-07 sends a burst of sibling watches in one request", async () => {
+	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07);
+	const a = subscriber.routes(Path.from("a"));
+	const b = subscriber.routes(Path.from("b"));
+	await settle();
+	await ok();
+	await subscriber.announce({ status: "synced", prefix: 0n });
+	expect(a.synced.peek()).toBe(true);
+	expect(b.synced.peek()).toBe(false);
+	await subscriber.announce({ status: "synced", prefix: 1n });
+	expect(b.synced.peek()).toBe(true);
+	a.close();
+	b.close();
+	subscriber.close();
+});
+
+test("lite-07 waits for the replacement prefix and releases siblings independently", async () => {
+	const v = Version.DRAFT_07;
+	const { subscriber, ok, settle } = announceHarness(v);
+	const synced = (prefix: bigint) => subscriber.announce({ status: "synced", prefix });
+	const child = subscriber.routes(Path.from("room/a/x"));
+	await ok();
+	const parent = subscriber.routes(Path.from("room/a"));
+	await settle();
+	const sibling = subscriber.routes(Path.from("room/a!"));
+	// The first snapshot ends while the peer is replacing it with its parent.
+	await synced(0n);
+	expect(child.synced.peek()).toBe(false);
+	await ok();
+	await ok();
+	const duplicate = subscriber.routes(Path.from("room/a/x"));
+	await synced(2n);
+	expect(sibling.synced.peek()).toBe(true);
+	for (const reader of [parent, child, duplicate]) expect(reader.synced.peek()).toBe(false);
+	await synced(1n);
+	for (const reader of [parent, child, duplicate]) expect(reader.synced.peek()).toBe(true);
+	for (const reader of [parent, child, duplicate, sibling]) reader.close();
+	subscriber.close();
+});
+
 // The peer answers a prefix wider than our grant region by region, so a region the grant gains
 // under a prefix already asked for is sent without a new prefix: the subscriber edits nothing, and
 // a reader overlapping the region, synced or not, waits for that edit's answer, which follows the
@@ -614,12 +654,10 @@ test("a lite-07 grant change under a coarsened ask holds the readers that arrive
 	const signal = new Signal<Grant | undefined>(grant("a"));
 	const { subscriber, send, ok, settle } = announceHarness(v, 1n, signal);
 	const readers = Array.from({ length: 17 }, (_, i) => subscriber.routes(Path.from(`a/${i}${"x".repeat(4000)}`)));
-	// The first reader is asked for alone, and the rest then move the ask to the root.
+	// The burst is coarsened to one request for the root.
 	await settle();
 	await ok();
-	await settle();
-	await ok();
-	await send((w) => encodeAnnounceBroadcast(w, { status: "synced", prefix: 1n }, v));
+	await send((w) => encodeAnnounceBroadcast(w, { status: "synced", prefix: 0n }, v));
 	await settle();
 	expect(readers.every((reader) => reader.synced.peek())).toBe(true);
 

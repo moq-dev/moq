@@ -40,8 +40,6 @@ struct Asked {
 	relative: Path,
 	/// The peer answered the ANNOUNCE_REQUEST adding it, so its stream may name it.
 	live: bool,
-	/// The peer sent its initial set.
-	synced: bool,
 }
 
 /// An ANNOUNCE_REQUEST the peer has not answered yet.
@@ -182,6 +180,8 @@ pub(in crate::lite) struct Routed {
 	wants: BTreeMap<Path, Option<crate::model::Snapshot>>,
 	/// The prefixes asked of the peer.
 	asked: BTreeMap<u64, Asked>,
+	/// Live requests still missing SYNCED, relative to the session like the wants.
+	unsynced: BTreeSet<Path>,
 	/// What of the grant the peer's answers already cover, `None` for everything: what
 	/// a grant change shows beyond it may already be in the peer's answer, unheard here.
 	covered: Option<crate::Prefixes>,
@@ -372,6 +372,7 @@ impl Routed {
 			origin: subscriber.origin.clone(),
 			wants: BTreeMap::new(),
 			asked: BTreeMap::new(),
+			unsynced: BTreeSet::new(),
 			covered: permit.grant().cloned(),
 			gained: Vec::new(),
 			regranted: false,
@@ -410,16 +411,19 @@ impl Routed {
 		self.stream.clone()
 	}
 
-	/// The origin wants `prefix` of the peer, holding `snapshot` until its initial set is in.
-	pub(in crate::lite) fn want(&mut self, prefix: Path, snapshot: crate::model::Snapshot) {
-		self.wants.insert(prefix, Some(snapshot));
-		self.reask();
-	}
-
-	/// The origin no longer wants `prefix` of the peer.
-	pub(in crate::lite) fn unwant(&mut self, prefix: &Path) {
-		self.wants.remove(prefix);
-		self.gained.retain(|gain| gain.want != *prefix);
+	/// Apply one burst of demand, holding each snapshot until its initial set is in.
+	pub(super) fn update(&mut self, changes: impl IntoIterator<Item = crate::discovery::Change>) {
+		for change in changes {
+			match change {
+				crate::discovery::Change::Open(prefix, snapshot) => {
+					self.wants.insert(prefix, Some(snapshot));
+				}
+				crate::discovery::Change::Close(prefix) => {
+					self.wants.remove(&prefix);
+					self.gained.retain(|gain| gain.want != prefix);
+				}
+			}
+		}
 		self.reask();
 	}
 
@@ -456,15 +460,12 @@ impl Routed {
 		if !done && !self.stream.answered() {
 			return;
 		}
-		let (root, asked) = (&self.root, &self.asked);
-		// Whether every prefix asked that overlaps `prefix` sent its initial set.
+		// Coarsening can put the request above the want. A grant can split it
+		// across several requests below. Look up both without visiting siblings.
+		let missing = &self.unsynced;
 		let answered = |prefix: &Path| {
-			let Ok(prefix) = root.join(prefix) else {
-				return true;
-			};
-			let mut answers = (asked.values())
-				.filter(|asked| route::within(&asked.path, &prefix) || route::within(&prefix, &asked.path));
-			done || answers.all(|asked| asked.synced)
+			done || missing.is_empty()
+				|| (!route::within_any(prefix, missing) && route::within_set(missing, prefix).next().is_none())
 		};
 		for (want, snapshot) in &mut self.wants {
 			if snapshot.is_some() && answered(want) {
@@ -559,7 +560,6 @@ impl Routed {
 				path,
 				relative: relative.clone(),
 				live: false,
-				synced: false,
 			};
 			self.asked.insert(id, asked);
 			editing.add.push(id);
@@ -580,6 +580,7 @@ impl Routed {
 		let mut removed = Vec::new();
 		for id in &editing.remove {
 			if let Some(asked) = self.asked.remove(id) {
+				self.unsynced.remove(&asked.relative);
 				removed.push(asked.relative);
 			}
 		}
@@ -589,6 +590,7 @@ impl Routed {
 		for id in &editing.add {
 			if let Some(asked) = self.asked.get_mut(id) {
 				asked.live = true;
+				self.unsynced.insert(asked.relative.clone());
 			}
 		}
 		if !removed.is_empty() {
@@ -644,12 +646,12 @@ impl Routed {
 		match announce {
 			Wire::Ok => self.ok()?,
 			Wire::Synced { prefix } => {
-				let asked = (self.asked.get_mut(&prefix)).filter(|asked| asked.live && !asked.synced);
-				let asked = asked.ok_or(Error::ProtocolViolation)?;
-				asked.synced = true;
-				let path = asked.path.clone();
+				let asked = self.asked.get(&prefix).filter(|asked| asked.live).ok_or(Error::ProtocolViolation)?;
+				if !self.unsynced.remove(&asked.relative) {
+					return Err(Error::ProtocolViolation);
+				}
 				self.stream
-					.recv(Msg::Synced(path))
+					.recv(Msg::Synced(asked.path.clone()))
 					.map_err(|err| refused(err, &mut self.cause))?;
 			}
 			Wire::Route { offer } => {
