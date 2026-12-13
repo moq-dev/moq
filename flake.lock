@@ -95,11 +95,11 @@
         "treefmt-nix": "treefmt-nix"
       },
       "locked": {
-        "lastModified": 1797120663,
-        "narHash": "sha256-7Wv4Ybjtzfzkh5kcEvlxjk0Zq9B5EDuFbHDHFJIddOE=",
+        "lastModified": 1797147987,
+        "narHash": "sha256-KbMQ08LbTI9B2xyxJ6BCW0hgBjA2SF82JQF/NwmnYoE=",
         "owner": "kixel-ai",
         "repo": "quest",
-        "rev": "ddcf38a8353252d4a5964534d878ba83e4b784e3",
+        "rev": "7a7f343abf040ba76514c263a4f604beba7400f7",
         "type": "github"
       },
       "original": {
@@ -111,11 +111,11 @@
     "quest-pinned": {
       "flake": false,
       "locked": {
-        "lastModified": 1797042345,
-        "narHash": "sha256-CzSxQBKTh4W9aw/it/yifkwrPFF5IbjJKFhiSh+Uk3g=",
+        "lastModified": 1797120663,
+        "narHash": "sha256-7Wv4Ybjtzfzkh5kcEvlxjk0Zq9B5EDuFbHDHFJIddOE=",
         "owner": "kixel-ai",
         "repo": "quest",
-        "rev": "c7972eaaba4e6d1290e7cb77be303db2a2f14b9b",
+        "rev": "ddcf38a8353252d4a5964534d878ba83e4b784e3",
         "type": "github"
       },
       "original": {

@@ -202,8 +202,8 @@ async fn close_gives_up_on_a_live_track_for(version: &str) {
 	assert_eq!((kio::clock::now() - started), Duration::from_secs(1));
 }
 
-/// A transport that never confirms this side's close, as WebTransport waits for a peer
-/// that is gone to acknowledge its close capsule, still ends the session after a grace,
+/// A transport that never confirms this side's close, as one waiting on a peer that is gone
+/// to acknowledge it might not, still ends the session after a grace,
 /// whether a handle closed it or the protocol did over a peer's violation.
 #[kio::test]
 async fn an_unconfirmed_close_still_ends_the_session() {

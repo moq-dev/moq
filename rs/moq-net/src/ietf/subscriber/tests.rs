@@ -1053,7 +1053,8 @@ async fn a_ready_rejection_beats_local_abandonment() {
 		log.writes.lock().unwrap().clone()
 	};
 
-	let session = crate::lite::test_transport::ScriptedSession::new(rejection);
+	// The publisher finishes the stream behind its refusal.
+	let session = crate::lite::test_transport::ScriptedSession::eof(rejection);
 	let log = session.log.clone();
 
 	let (tasks, _task_set) = crate::util::TaskSet::new();
@@ -5041,9 +5042,10 @@ async fn a_lapsed_announce_token_cancels_its_request_as_expired() {
 					assert_eq!(resets, vec![0x7], "{version} {end:?}");
 					assert_eq!(stops, vec![0x7], "{version} {end:?}");
 				}
+				// Finished rather than reset; the publisher's side, left unread, is cancelled.
 				TokenEnd::Revoked => {
 					assert!(resets.is_empty(), "{version} {end:?}: {resets:?}");
-					assert!(stops.is_empty(), "{version} {end:?}: {stops:?}");
+					assert_eq!(stops, vec![crate::ietf::error::CANCELLED], "{version} {end:?}");
 				}
 			}
 		}
