@@ -354,7 +354,7 @@ impl Granted {
 /// a fixed grant. [`ended`](Self::ended) resolves when that word no longer covers
 /// the session; the holder then closes the session, and the lease with the reason.
 pub struct Lease {
-	refresh: Option<refresh::Refresh>,
+	watch: Watch,
 	source: Option<Source>,
 	consumer: lease::Consumer,
 	token: Granted,
@@ -372,9 +372,17 @@ pub struct Lease {
 	pacer: Option<Pacer>,
 	/// The caps the connection holds.
 	caps: Caps,
-	/// Whether a gateway's connection lease asked its session to reconnect, after
-	/// which nothing is left to end it but the drain.
-	drained: bool,
+}
+
+/// What [`Lease::outcome`] watches.
+enum Watch {
+	/// The connection lease alone, as for a session without in-band credentials.
+	Lease,
+	/// The connection lease asked its session to reconnect, so nothing is left to end
+	/// it but the drain.
+	Drained,
+	/// Every credential the session holds, once it answers AUTH requests itself.
+	Refresh(refresh::Refresh),
 }
 
 struct Source {
@@ -418,7 +426,7 @@ impl Lease {
 			pacer.pace(caps);
 		}
 		Ok(Self {
-			refresh: None,
+			watch: Watch::Lease,
 			source: None,
 			token,
 			expires: grant.deadline(),
@@ -427,7 +435,6 @@ impl Lease {
 			stats: Default::default(),
 			pacer,
 			caps,
-			drained: false,
 		})
 	}
 
@@ -439,7 +446,7 @@ impl Lease {
 		role: Option<moq_net::setup::Role>,
 	) -> Result<Self, moq_net::Error> {
 		let refresh = refresh::Refresh::new(&mut self, handle, requests, role)?;
-		self.refresh = Some(refresh);
+		self.watch = Watch::Refresh(refresh);
 		Ok(self)
 	}
 
@@ -473,15 +480,15 @@ impl Lease {
 	/// The caps the connection is held to: the union of its live credentials once
 	/// [prepared](Self::preparing), which the connection applies before answering SETUP.
 	pub(crate) fn caps(&self) -> Caps {
-		match &self.refresh {
-			Some(refresh) => refresh.caps(),
-			None => self.caps,
+		match &self.watch {
+			Watch::Refresh(refresh) => refresh.caps(),
+			Watch::Lease | Watch::Drained => self.caps,
 		}
 	}
 
 	/// Ask the lease's producer to re-check now. A no-op on a fixed lease.
 	pub fn revalidate(&self) {
-		if let Some(refresh) = &self.refresh {
+		if let Watch::Refresh(refresh) = &self.watch {
 			refresh.revalidate();
 		} else {
 			self.consumer.revalidate();
@@ -514,17 +521,16 @@ impl Lease {
 	/// Waits for the lease to stop covering the session, as [`ended`](Self::ended)
 	/// does, and says whether the session drains for a reconnect or closes.
 	pub(crate) async fn outcome(&mut self) -> Ended {
-		if let Some(refresh) = &mut self.refresh {
-			return refresh.ended().await;
+		match &mut self.watch {
+			Watch::Refresh(refresh) => return refresh.ended().await,
+			// The connection lease keeps its grant for the drain once it asks for a reconnect.
+			Watch::Drained => return std::future::pending().await,
+			Watch::Lease => {}
 		}
-		// A gateway's only credential is the connection lease, which keeps its grant for
-		// the drain once it asks for a reconnect.
-		if self.drained {
-			return std::future::pending().await;
-		}
+		// A gateway's only credential is the connection lease.
 		match self.gateway_ended().await {
 			lease::Reason::Reconnect => {
-				self.drained = true;
+				self.watch = Watch::Drained;
 				Ended::Drain
 			}
 			reason => Ended::Close(reason),
@@ -630,14 +636,14 @@ impl Lease {
 		// end. A refreshed session instead reports the result of its whole union,
 		// which may have ended before the supervisor saw it: its first credential
 		// may have ended with a reason a replacement outlived.
-		match &mut self.refresh {
-			None => {
+		match &mut self.watch {
+			Watch::Lease | Watch::Drained => {
 				if let std::task::Poll::Ready(ended) = self.consumer.poll_closed(&kio::Waiter::noop()) {
 					reason = ended;
 				}
 				self.consumer.close(reason, bytes)
 			}
-			Some(refresh) => {
+			Watch::Refresh(refresh) => {
 				// The session has closed by now, withdrawing every grant it was issued.
 				// That is the effect of `reason`, not a verdict that overrides it.
 				if let Some(ended) = refresh.ended().now_or_never().map(Ended::reason)

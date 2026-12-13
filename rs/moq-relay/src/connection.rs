@@ -607,6 +607,8 @@ async fn draining(
 				auth::Ended::Close(why) => {
 					tracing::info!(%why, "lease ended while draining, closing session");
 					session.abort(crate::auth::error(&why));
+					// The drain counts the session until it has left.
+					(&mut drain).await;
 					return why;
 				}
 			},

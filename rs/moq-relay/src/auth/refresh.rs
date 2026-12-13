@@ -295,24 +295,27 @@ impl Refresh {
 	fn request(&mut self, request: auth::Request) {
 		if request.token().is_empty() {
 			// The connection's own lease answers an empty token while it lives, even
-			// after an earlier empty-token stream was withdrawn.
-			if let Some(reason) = self.owner.closed().now_or_never() {
-				let code = match reason {
-					lease::Reason::Expired => SessionError::Expired,
-					_ => SessionError::Unauthorized,
-				};
-				request.reject(code, "connection credential ended");
-				return;
-			}
+			// after an earlier empty-token stream was withdrawn. One that asked for a
+			// reconnect still answers the first: the drain keeps its grant.
+			let ended = self.owner.closed().now_or_never();
 			let unissued = self
 				.credentials
 				.iter()
-				.find_map(|(&id, credential)| (credential.initial && credential.issued.is_none()).then_some(id));
+				.find_map(|(&id, credential)| (credential.initial && credential.issued.is_none()).then_some(id))
+				.filter(|_| matches!(ended, None | Some(lease::Reason::Reconnect)));
 			if let Some(id) = unissued {
 				let mut initial = self.credentials.remove(&id).expect("found above");
 				initial.issued = Some(request.accept(initial.wire(self.role)));
 				self.arm_withdrawal(id, &mut initial);
 				self.credentials.insert(id, initial);
+				return;
+			}
+			if let Some(reason) = ended {
+				let code = match reason {
+					lease::Reason::Expired => SessionError::Expired,
+					_ => SessionError::Unauthorized,
+				};
+				request.reject(code, "connection credential ended");
 				return;
 			}
 			// The lease may have revalidated to a grant this session can no longer
@@ -1596,6 +1599,29 @@ mod tests {
 		);
 		clock.advance(Duration::from_secs(10));
 		supervising.await.unwrap().expect("a drained session is no failure");
+	}
+
+	/// A connection lease that asks for a reconnect before the client's setup AUTH was
+	/// read still answers it with the grant the drain keeps, rather than refusing it.
+	#[tokio::test(start_paused = true)]
+	async fn a_reconnect_before_the_setup_auth_still_grants_it() {
+		let (owner, consumer) = lease::Producer::new(grant("a", 3000));
+		let (lease, _admissions) = paced(consumer, None).await;
+		let (client, session, lease) = connect(lease).await;
+		owner.revoke(lease::Reason::Reconnect);
+		let (_trigger, shutdown) = crate::shutdown::Observer::new(Duration::from_secs(5));
+		let _supervising = tokio::spawn(crate::task::boxed(crate::connection::supervise(
+			session,
+			lease,
+			shutdown.serve(),
+			None,
+		)));
+		let mut granted = client.auth().grant();
+		let grant = kio::wait(|waiter| granted.poll_changed(waiter))
+			.await
+			.expect("the setup AUTH was never answered")
+			.expect("the setup AUTH was refused");
+		assert!(!grant.publish.is_empty(), "the setup AUTH was refused");
 	}
 
 	/// A shutdown starting while a reconnect drain's deadline close is still in flight

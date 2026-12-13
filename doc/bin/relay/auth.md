@@ -568,9 +568,10 @@ still ends its request at its own `expires`. Once the connection credential has
 left the session, for example because its grant expired while in-band
 credentials kept the session open, a later `Reconnect` on it drains nothing.
 Through any drain, a reconnect's or a shutdown's, every credential but one
-that asked for the reconnect stays enforced: one that is revoked, narrowed, or
-expires is withdrawn at once, the session closes once none covers it, and a
-verdict on an in-band token still attaches it.
+that asked for the reconnect stays enforced: a narrower grant applies at once,
+one that is revoked, expires, or stops covering the session is withdrawn at
+once, the session closes once none covers it, and a verdict on an in-band token
+still attaches it.
 Revoking an in-band credential's lease with `Reconnect` withdraws only that
 credential, as any other reason does, unless it is the last credential holding
 the session, which then drains the same way. Otherwise the relay closes the
