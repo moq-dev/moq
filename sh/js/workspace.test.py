@@ -62,7 +62,7 @@ class SelectionTest(unittest.TestCase):
         changed.chmod(0o755)
         tools = self.root / "tools"
         tools.mkdir()
-        for command in ("bun", "quest", "nixfmt", "taplo"):
+        for command in ("bun", "uv", "quest", "nixfmt", "taplo"):
             stub = tools / command
             stub.write_text("#!/bin/sh\nexit 0\n")
             stub.chmod(0o755)
