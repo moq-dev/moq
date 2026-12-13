@@ -240,6 +240,14 @@ impl Stream {
 		self.reader.poll_received_reset(waiter)
 	}
 
+	/// The code of the peer's reset once a read reached it, else `None`.
+	pub(crate) fn reset_code(&self) -> Option<VarInt> {
+		match self.reader.end {
+			End::Reset(code) => Some(code),
+			End::Reading | End::Finished => None,
+		}
+	}
+
 	/// Resolves once every byte up to the stream's end was read: `None` at a finish, including
 	/// an empty stream's, or `Some` with the reset's code once the bytes it still delivers were.
 	///

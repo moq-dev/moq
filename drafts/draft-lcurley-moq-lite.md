@@ -362,7 +362,7 @@ Routing nodes form a path-vector mesh where routes lead to routing nodes (each o
 ### Request Forwarding and Failover
 Requests (`TRACK`, `TRACKS`, `SUBSCRIBE`, `DATAGRAMS`) carry optional `Node` (the routing node owning the selected claim) and `Identity`/`Minted`:
 
-- A relay forwards a request naming `Node` (never back to the requester) along a route to `Node` via a neighbour that sent the claim (preferring its selected route), or along its selected route if it holds no covering claim of `Node`, or locally if `Node` is itself; else resets with `UNROUTABLE`. If the claim is available/eligible and a route exists to `Node` (not via requester) whose claims have not yet arrived, the relay holds the request until they arrive or eligibility ends.
+- A relay forwards a request naming `Node` (never back to the requester) only when it holds a covering claim of `Node`: along a route to `Node` via a neighbour that sent the claim (preferring its selected route), or locally if `Node` is itself. If the claim is available/eligible and a route exists to `Node` (not via requester) whose claims have not yet arrived, the relay holds the request until they arrive or eligibility ends. Otherwise, including when it holds no covering claim of `Node`, it resets with `UNROUTABLE`.
 - Relays MAY seamlessly move live subscriptions across claims sharing an `Identity` (including onto a higher `Epoch`) resuming at the next missing frame, and MUST NOT splice across differing Identities.
 - Bridging an older version without Identities mints a fresh Identity per `ANNOUNCE_START` with `Minted = 1, Epoch = 0`.
 
@@ -1121,6 +1121,7 @@ This document has no IANA actions.
 - Replaced bidirectional Announce Stream (`0x1`) with one unidirectional Announce Stream (`0x3`) per peer carrying prefix-set edits (`ANNOUNCE_REQUEST` with `More`, `ANNOUNCE_OK`), `SYNCED(Prefix ID)`, claims (`ANNOUNCE_START`/`UPDATE`/`END` with `Identity`, `Minted`, `Epoch`, `Above`, `Cost`, `Flags`, `Priority`, `Chain`, `Path Base`/`Path Keep`, `Lost`), and path-vector routing (`Node ID` parameter, `ROUTE`, `ROUTE_END`, `DEAD`, `DRAIN`, `ANNOUNCE_FLOOR`).
 - Added `Identity` (optional/empty on requests; non-empty UTF-8 up to 256 bytes on claims), `Minted`, and `Node` to `TRACK`, `TRACKS`, `SUBSCRIBE`, and `DATAGRAMS`; replaced Warm/Cold costs with single additive `Cost >= 1` and FNV-1a Rendezvous Hash tie-breaking.
 - Concrete announcements answering a claim carry an `Identity` of their own by default; a request pinned to the claim's `Identity` at a path now served under another `Identity` is refused with `UNROUTABLE`.
+- A relay forwards a request naming `Node` only while holding a covering claim of `Node` (or holds it until that claim's copy arrives); without one it is refused with `UNROUTABLE` rather than sent along the selected route.
 
 ### Tracks, Subscriptions, and Delivery {#changelog-07-delivery}
 {:numbered="false"}

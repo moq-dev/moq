@@ -13,6 +13,7 @@ infrastructure.
 | `infra/corpus` | `corpus.moq.dev` | `corpus-moq-dev`, `corpus-private-moq-dev` | Video-quality corpus |
 | `infra/go`  | `go.moq.dev`    | `go-moq-dev`    | Go module proxy for `moq.dev/moq-ffi`   |
 | `infra/maven` | `maven.moq.dev` | `maven-moq-dev` (B2) | Maven repository for `dev.moq` Kotlin |
+|             | `git.moq.dev`   | `pages-moq-dev` (B2) | Nightly report history behind the GitHub Pages site |
 
 Each worker is a standalone bun package with a `wrangler.jsonc` and a
 small TypeScript handler. The apt, rpm, and go workers proxy GETs out of the R2
@@ -66,7 +67,7 @@ names the Environment, and a branch that is not on the list fails to start it.
 | `npm` | `release` | Nothing; npm's trusted publisher names it |
 | `pypi` | `main`, `release`, `moq-ffi-v*` | Nothing; PyPI's trusted publisher names it |
 | `pub.dev` | `moq-dart-v*`, `moq-ffi-v*` | Nothing; pub.dev's automated publishing names it |
-| `github-pages` | `main` | Nothing |
+| `github-pages` | `main` | The Pages bucket's write key ([below](#the-pages-report-bucket)) |
 
 `workflow_run`, schedule, and default dispatch jobs run as `main`, so no job
 that names `publish` runs that way: a tag's own run calls its publishers as
@@ -437,6 +438,42 @@ All of this runs once and is done, except where marked.
    `/file/maven-moq-dev`, and sets Full (Strict) TLS for the host, which
    Cloudflare validates against B2's certificate for the CNAME target. Kixel's `cloudflare-admin-token` holds these
    permissions on moq.dev. (Done 2026-11-29.)
+
+## The Pages report bucket
+
+moq's GitHub Pages site (`git.moq.dev`, served by GitHub) is assembled on each
+deploy from the public `pages-moq-dev` bucket in Backblaze B2's `us-east-005`
+region: `bench/history.json` holds the nightly benchmark history, and
+`site/<directory>/` each report writer's latest render
+(`sh/gh/pages-bucket.sh`, `sh/gh/pages-publish.sh`). Anyone can read it at
+`https://f005.backblazeb2.com/file/pages-moq-dev/<path>`. B2 keeps an
+overwritten or deleted file's old version for 30 days, so a bad night's write
+is recoverable.
+
+All of this ran once (2026-12-12) and is done:
+
+1. **Create the bucket**, Public, with one lifecycle rule deleting a hidden
+   version 30 days after it is superseded:
+
+   ```bash
+   nix run nixpkgs#backblaze-b2 -- bucket create \
+     --lifecycle-rule '{"fileNamePrefix":"","daysFromHidingToDeleting":30,"daysFromUploadingToHiding":null}' \
+     pages-moq-dev allPublic
+   ```
+
+2. **Create its write key** `pages-write` with `listBuckets`, `listFiles`,
+   `readFiles`, `writeFiles`, and `deleteFiles` on `pages-moq-dev` alone (a
+   writer's sync removes files its report no longer writes), from a key holding
+   `writeKeys`, and put it straight into the `github-pages` Environment, which
+   only `main` deploys from, with no other copy:
+
+   ```bash
+   gh secret set PAGES_B2_ACCESS_KEY_ID --env github-pages --repo moq-dev/moq
+   gh secret set PAGES_B2_SECRET_ACCESS_KEY --env github-pages --repo moq-dev/moq
+   ```
+
+   To rotate it, create a new key, replace both secrets, rerun a Pages writer,
+   then delete the old key.
 
 ## Bootstrapping the Go module proxy
 

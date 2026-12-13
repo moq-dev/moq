@@ -869,6 +869,7 @@ fn a_short_group_waits_for_a_staged_replacement() {
 /// upstream may still hold the group.
 #[test]
 #[cfg(feature = "async")]
+#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 fn a_cut_group_goes_stale_while_its_track_restages() {
 	for (ceiling, named) in [(None, 1000), (Some(500), 500)] {
 		let routes = Producer::new();
@@ -3561,6 +3562,7 @@ fn a_front_withdraws_a_buffered_old_gap_on_widening() {
 /// max age bound, below a reader's wider budget: the copy asks upstream no wider, so the
 /// verdict answers that reader too.
 #[test]
+#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 fn a_front_reports_an_old_verdict_its_copys_bound_decided() {
 	let routes = Producer::new();
 	let logical = logical(&routes);

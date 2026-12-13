@@ -514,8 +514,14 @@ mod tests {
 		provider.install_default().unwrap();
 
 		let client = crate::connect::Config::default().init(Default::default()).unwrap();
-		assert!(!client.reaches(&"moqt://localhost:1/".parse().unwrap()));
-		assert!(client.reaches(&"tls://localhost:1/".parse().unwrap()));
+		assert!(matches!(
+			client.dialable(&"moqt://localhost:1/".parse().unwrap()),
+			Err(crate::Error::Undialable {
+				missing: crate::client::Missing::Quic,
+				..
+			})
+		));
+		assert!(client.dialable(&"tls://localhost:1/".parse().unwrap()).is_ok());
 		// WebSocket is its only HTTP transport, so a session on it probes no QUIC.
 		assert!(!client.on_fallback(&"https://localhost:1/".parse().unwrap(), crate::Transport::WebSocket));
 

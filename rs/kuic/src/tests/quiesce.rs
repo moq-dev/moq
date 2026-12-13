@@ -499,3 +499,28 @@ fn acked_after_loss_reports_the_quiesce() {
 		Poll::Ready(Err(send::Error::Stopped(CODE)))
 	);
 }
+
+/// A stream opened once the quiesce began, after the poll that ends the streams it can see, still
+/// opens, but its writer sees it stopped with the quiesce's code and the peer sees only a reset
+/// with it, never data, so nothing escapes the quiesce unended.
+#[test]
+fn a_stream_opened_during_the_quiesce_opens_reset() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	let (client_ch, server_ch) = pair.connect();
+
+	let waiter = Counter::new();
+	assert_eq!(quiesce(&mut pair, server_ch, &waiter, &[]), Poll::Ready(Ok(())));
+	let late = pair
+		.server_streams(server_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	assert_eq!(pair.server_send(server_ch, late).stopped(), Ok(Some(CODE)));
+	assert_eq!(
+		pair.server_send(server_ch, late).write(&mut &b"escaped"[..]),
+		Err(send::Error::Stopped(CODE))
+	);
+	pair.drive();
+	assert_eq!(reset_seen(&mut pair, client_ch, late), (Vec::new(), Some(CODE)));
+	assert_eq!(pair.server_conn_mut(server_ch).stats().frame_tx.stream, 0);
+}

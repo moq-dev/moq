@@ -1,38 +1,30 @@
 #!/usr/bin/env bash
+# Record a night's prepared benchmark reports in the stored history, render the
+# table from it, and assemble the Pages site in SITE.
+#
+#   sh/gh/bench-publish.sh REPORTS SITE
+#
+# REPORTS is `bench-report.py prepare`'s output. The checkout is the nightly's
+# commit; a source without a point for it failed tonight.
 set -euo pipefail
 
-case ${1:-} in
-    init)
-        # ls-remote distinguishes an absent history branch from an authentication failure.
-        if git ls-remote --exit-code --heads origin gh-pages; then
-            git fetch origin gh-pages:gh-pages
-        else
-            status=$?
-            if [[ $status != 2 ]]; then exit "$status"; fi
-            tree=$(git hash-object -t tree /dev/null)
-            commit=$(git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com \
-                commit-tree "$tree" -m 'Initialize benchmark history')
-            git branch gh-pages "$commit"
-        fi
-        ;;
-    finish)
-        if [[ $# != 3 ]]; then
-            echo 'usage: benchmark-publish finish DIRECTORY PAIRED' >&2
-            exit 2
-        fi
-        paired=$(realpath "$3")
-        git worktree add "$2" gh-pages
-        # The checkout is the nightly's commit; a source without a point for it failed tonight.
-        just gh benchmark-report index "$2" --commit "$(git rev-parse HEAD)" --paired "$paired"
-        git -C "$2" add index.html .nojekyll bench
-        if ! git -C "$2" diff --cached --quiet; then
-            git -C "$2" -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com \
-                commit -m 'Update benchmark table'
-        fi
-        git -C "$2" push origin HEAD:gh-pages
-        ;;
-    *)
-        echo 'usage: benchmark-publish {init|finish DIRECTORY PAIRED}' >&2
-        exit 2
-        ;;
-esac
+if [[ $# != 2 ]]; then
+    echo 'usage: benchmark-publish REPORTS SITE' >&2
+    exit 2
+fi
+reports=$(realpath "$1")
+site=$(realpath -m "$2")
+cd "$(git rev-parse --show-toplevel)"
+source sh/gh/pages-bucket.sh
+
+sh/gh/pages-migrate.sh
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+commit=$(git rev-parse HEAD)
+rclone copyto "$bucket/bench/history.json" "$work/history.json"
+python3 sh/gh/bench-report.py record "$work/history.json" "$reports/report.json" \
+    --commit "$commit" --timestamp "$(git log -1 --format=%cI "$commit")"
+python3 sh/gh/bench-report.py index "$work/history.json" "$work/bench" --commit "$commit" --paired "$reports/paired.json"
+# The history lands before the site, so a failed deploy still keeps tonight's points.
+rclone copyto "$work/history.json" "$bucket/bench/history.json"
+sh/gh/pages-publish.sh bench "$work/bench" "$site"
