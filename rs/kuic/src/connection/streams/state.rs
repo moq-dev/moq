@@ -27,7 +27,85 @@ use crate::{
 	transport_parameters::TransportParameters,
 };
 
+/// Late delivery evidence never shares the retransmit queue or its flow control.
+/// Charge the entire outstanding span until removal, even as gaps close, so
+/// selective ACKs and frame boundaries together stay linear in the send window.
+#[derive(Default)]
+pub(crate) struct Observations {
+	by_stream: FxHashMap<StreamId, Observation>,
+	bytes: u64,
+}
+
+struct Observation {
+	offset: u64,
+	sent: u64,
+	charge: u64,
+	acked: u64,
+	ranges: RangeSet,
+	report: Box<dyn FnMut(u64, u64) + std::marker::Send + Sync>,
+}
+
+impl Observations {
+	pub(super) fn register(
+		&mut self,
+		id: StreamId,
+		stream: &Send,
+		offset: u64,
+		window: u64,
+		report: Box<dyn FnMut(u64, u64) + std::marker::Send + Sync>,
+	) {
+		let sent = stream.sent_len().min(offset);
+		let start = stream.acked_len();
+		// Even a one-byte stream costs an entry when a peer withholds every reset ACK.
+		let charge = (sent.saturating_sub(start)).max(size_of::<Observation>() as u64);
+		if start >= sent || charge > window.saturating_sub(self.bytes) || self.by_stream.contains_key(&id) {
+			return;
+		}
+		let mut ranges = RangeSet::default();
+		for range in stream.pending.acks.overlapping(start..sent) {
+			ranges.insert(range.start.max(start)..range.end.min(sent));
+		}
+		self.bytes += charge;
+		self.by_stream.insert(
+			id,
+			Observation {
+				offset,
+				sent,
+				charge,
+				acked: start,
+				ranges,
+				report,
+			},
+		);
+	}
+
+	fn ack(&mut self, frame: &frame::StreamMeta) {
+		let Some(obs) = self.by_stream.get_mut(&frame.id) else {
+			return;
+		};
+		let range = frame.offsets.start.max(obs.acked)..frame.offsets.end.min(obs.sent);
+		if range.is_empty() {
+			return;
+		}
+		obs.ranges.insert(range);
+		if obs.ranges.min() == Some(obs.acked) {
+			obs.acked = obs.ranges.pop_min().unwrap().end;
+			(obs.report)(obs.offset - obs.sent, obs.offset - obs.acked);
+			if obs.acked == obs.sent {
+				self.remove(frame.id);
+			}
+		}
+	}
+
+	fn remove(&mut self, id: StreamId) {
+		if let Some(obs) = self.by_stream.remove(&id) {
+			self.bytes -= obs.charge;
+		}
+	}
+}
+
 pub(crate) struct StreamsState {
+	pub(crate) observations: Observations,
 	pub(super) side: Side,
 	// Set of streams that are currently open, or could be immediately opened by the peer
 	pub(super) send: FxHashMap<StreamId, Option<Box<Send>>>,
@@ -222,6 +300,7 @@ impl StreamsState {
 			side,
 			send: FxHashMap::default(),
 			ends: FxHashMap::default(),
+			observations: Default::default(),
 			recv: FxHashMap::default(),
 			next: [0, 0],
 			max: [0, 0],
@@ -1147,6 +1226,9 @@ impl StreamsState {
 		let id = frame.id;
 		let buffered = stream.pending.buffered();
 		let was_pending = stream.is_pending();
+		if self.observations.bytes != 0 {
+			self.observations.ack(&frame);
+		}
 		let finished = stream.ack(frame);
 		self.buffered_data -= buffered - stream.pending.buffered();
 		if was_pending && !stream.is_pending() {
@@ -1738,6 +1820,9 @@ impl StreamsState {
 
 	/// Drop a send stream's state, keeping how it ended until the application releases its ID
 	fn send_freed(&mut self, id: StreamId, mut stream: Box<Send>) {
+		if self.observations.bytes != 0 {
+			self.observations.remove(id);
+		}
 		self.pending.leave(&mut stream.slot);
 		// Its grant, and room its group's level kept as headroom, pass on at the end of the ACK
 		// batch that freed it

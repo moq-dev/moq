@@ -19,7 +19,10 @@ Implementation guidance:
 - If it reproduces on `main`, trace the real-QUIC ack/close wakeup path across `kuic`, `moq-tokio` (`quic/web/send.rs`, `quic/driver/send.rs`), `moq-uring`, `moq-net` (`coding/writer.rs`, `lite/publisher.rs`), and `moq-relay` stats draining/flushing (including checking whether any stats batching or stream-close wake is dropped) and fix the root cause.
 - If `#10949` already resolved it, verify against `258d32ca57` (to be sure the test reproduces the original bug) and land the real-QUIC two-relay regression test on `main`.
 
-Public API: none. Wire: none.
+## Impact
+
+- Add `observe_acks` to kuic send streams and the kixel-net poll transport trait re-exported by moq-net. Both WebTransport adapters support it.
+- No wire changes.
 
 ## Closes
 
