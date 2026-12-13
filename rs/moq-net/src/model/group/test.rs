@@ -2680,7 +2680,11 @@ fn reused_encoders_start_independent_group_streams() {
 	drop(reader);
 	assert_eq!(pool.used(), flate::ENCODER_HEAP, "the spare survives a sibling's abort");
 	drop(account);
-	assert_eq!(pool.used(), flate::ENCODER_HEAP, "the pool, not the track, owns the spare");
+	assert_eq!(
+		pool.used(),
+		flate::ENCODER_HEAP,
+		"the pool, not the track, owns the spare"
+	);
 }
 
 /// A compressed group stores DEFLATE slices, hands plain readers the frames as written
