@@ -23,7 +23,9 @@ enum Store {
 	/// Frames kept as received, without copying, and compacted when fragmented
 	Chunks(Chunks),
 	/// One copy of the unread window, used while too many gaps split it to track spans
-	Dense(Dense),
+	///
+	/// Boxed so the rare mode does not grow every stream's assembler.
+	Dense(Box<Dense>),
 }
 
 impl Default for Store {
@@ -132,7 +134,15 @@ impl Assembler {
 
 	/// Discard all buffered data
 	pub(super) fn clear(&mut self) {
-		self.store = Store::default();
+		match &mut self.store {
+			// In place: cheaper than dropping the deque here and again with the stream
+			Store::Chunks(chunks) => {
+				chunks.data.clear();
+				chunks.buffered = 0;
+				chunks.allocated = 0;
+			}
+			Store::Dense(_) => self.store = Store::default(),
+		}
 	}
 }
 
@@ -323,13 +333,13 @@ struct Dense {
 
 impl Dense {
 	/// Copy compacted, non-overlapping `data` starting at or after `bytes_read`
-	fn new(bytes_read: u64, data: VecDeque<Buffer>) -> Self {
-		let mut dense = Self {
+	fn new(bytes_read: u64, data: VecDeque<Buffer>) -> Box<Self> {
+		let mut dense = Box::new(Self {
 			bytes: BytesMut::new(),
 			present: VecDeque::new(),
 			base: bytes_read - bytes_read % 64,
 			missing: 0,
-		};
+		});
 		dense.grow(bytes_read, data.back().map_or(bytes_read, Buffer::end));
 		for buffer in data {
 			dense.write(bytes_read, buffer.offset, &buffer.bytes);
@@ -338,7 +348,7 @@ impl Dense {
 	}
 
 	/// Back to chunks if nothing is missing, as one chunk sharing this buffer
-	fn settle(self, bytes_read: u64) -> Store {
+	fn settle(self: Box<Self>, bytes_read: u64) -> Store {
 		if self.missing > 0 {
 			return Store::Dense(self);
 		}
