@@ -1968,31 +1968,29 @@ pub(crate) fn filed(
 	// claim's own prefix (`RouteEntry::claimed`) above the requested one.
 	let segments = requested.parts().count();
 	let place = |prefix: &Path| crate::path::wire_depth(prefix) <= Path::MAX_PARTS && publishes(prefix);
-	let places: Vec<Path> = match exact {
-		Some(paths) => (paths.iter())
+	let below = |prefix: Path| {
+		let below = u8::try_from(prefix.parts().count() - segments).expect("a path has at most 32 segments");
+		(prefix, below)
+	};
+	if let Some(paths) = exact {
+		return (paths.iter())
 			.filter(|path| path.has_prefix(requested) && scope.matches(path.as_str()) && place(path))
 			.cloned()
-			.collect(),
-		None => {
-			// The members beneath the requested path sort right after it, so the rest are never read.
-			let beneath = |member: &crate::Prefix| {
-				let mut parts = kixel_net::path::parts(member.as_str());
-				requested.parts().all(|part| parts.next() == Some(part))
-			};
-			let members = scope.iter().as_slice();
-			let at = members.partition_point(|member| kixel_net::path::parts(member.as_str()).lt(requested.parts()));
-			(members[at..].iter().take_while(|member| beneath(member)))
-				// A prefix too long for a path holds nothing a request could name.
-				.filter_map(|prefix| Path::new(prefix.as_str()).ok())
-				.filter(|prefix| prefix.has_prefix(requested) && place(prefix))
-				.collect()
-		}
+			.map(below)
+			.collect();
+	}
+	// The members beneath the requested path sort right after it, so the rest are never read.
+	let beneath = |member: &crate::Prefix| {
+		let mut parts = kixel_net::path::parts(member.as_str());
+		requested.parts().all(|part| parts.next() == Some(part))
 	};
-	(places.into_iter())
-		.map(|prefix| {
-			let below = u8::try_from(prefix.parts().count() - segments).expect("a path has at most 32 segments");
-			(prefix, below)
-		})
+	let members = scope.iter().as_slice();
+	let at = members.partition_point(|member| kixel_net::path::parts(member.as_str()).lt(requested.parts()));
+	(members[at..].iter().take_while(|member| beneath(member)))
+		// A prefix too long for a path holds nothing a request could name.
+		.filter_map(|prefix| Path::new(prefix.as_str()).ok())
+		.filter(|prefix| prefix.has_prefix(requested) && place(prefix))
+		.map(below)
 		.collect()
 }
 
