@@ -14,7 +14,7 @@ Background: encrypting one 16-byte AES-ECB header-protection sample per packet s
 
 Implementation guidance:
 1. **TX GSO trains (`rs/kuic/src/connection/mod.rs`, `packet_builder.rs`)**: Inside `transmit_on` when emitting multiple 1-RTT short-header packets under the same key phase into one GSO buffer, defer applying header protection until a batch of up to 8 packets completes (or the train flushes / key phase changes). Record each packet's `(header_offset, pn_len)` and 16-byte sample in small stack arrays (`[[u8; 16]; 8]`), invoke `mask_batch` once, and XOR the returned 5-byte masks onto each packet header.
-2. **RX GRO bursts (`rs/kuic/src/endpoint.rs`, `packet.rs`)**: Once `quic-engine.md` delivers GRO slice ingress into `Endpoint::handle`, scan a coalesced batch of same-connection 1-RTT short-header packets with matching DCID/key, compute their HP masks in one `mask_batch` call (chunks of up to 8), and unmask headers before AEAD decryption. Keep single-datagram RX, long headers, unknown CIDs, and non-`rind` providers on the single-sample path.
+2. **RX GRO bursts (`rs/moq-uring/src/quic/driver/endpoint.rs`, `rs/kuic/src/endpoint.rs`, `packet.rs`)**: Building on `quic-engine.md`'s borrowed `&mut [u8]` RX slices, preserve coalesced GRO bursts as a batch from the driver through `Endpoint::handle` into connection dispatch (rather than splitting each GRO segment before `Endpoint::handle`). Scan same-connection 1-RTT short-header packets with matching DCID/key, compute their HP masks in one `mask_batch` call (chunks of up to 8), and unmask headers before AEAD decryption. Keep single-datagram RX, long headers, unknown CIDs, and non-`rind` providers on the single-sample path.
 3. **Verification**:
    - Differential test verifying byte-for-byte identical wire packets on TX and identical decoded headers/payloads on RX compared to single-packet masking across AES-128-GCM, AES-256-GCM, and ChaCha20-Poly1305, including key-phase transitions mid-batch and short/truncated datagrams.
    - Add 8-packet batched seal/open cases to `rs/kuic/benches/crypto.rs` and measure before/after with `just bench-kuic count` and `just bench-kuic compare --hardware` (plus `just bench-profile instructions` on `video`/`fanout`).
@@ -28,7 +28,7 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Slab-pooled zero-copy kuic, concrete AEAD, and worker-fused TX](/quest/m4/relay-fast-path/quic-engine.md) - replaces `dyn HeaderKey` with concrete `rind` 1-RTT keys and introduces GRO slice ingress in `Endpoint::handle`
+- [Slab-pooled zero-copy kuic, concrete AEAD, and worker-fused TX](/quest/m4/relay-fast-path/quic-engine.md) - replaces `dyn HeaderKey` with concrete `rind` 1-RTT keys and introduces borrowed `&mut [u8]` RX slices in `Endpoint::handle`
 
 ## Related
 
