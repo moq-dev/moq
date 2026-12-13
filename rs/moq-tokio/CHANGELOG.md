@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Congestion control per connection: `server::Request::with_congestion` switches an accepted QUIC connection's controller before SETUP is answered, `Client::with_congestion` picks the controller every QUIC dial of that client starts on, and `quic::CongestionControl::custom` builds an application's own controller from a closure, which can capture per-session state.
+- A QUIC session offers moq-net a probe target according to the controller running it when the session starts, not the one its handshake started with.
+
 - `Connecting::drain` and `Connecting::hold`, so a connection still on its first dial drains as `Connection::drain` does: a session published before the drain gets a GOAWAY, and a dial still running stops.
 - `server::Request::link`, the session's `server::Link`.
 - `server::Request::without_publisher` and `without_subscriber` clear an origin the server config set, as `moq_net::server::Handshake` does.
