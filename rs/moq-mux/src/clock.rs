@@ -61,8 +61,8 @@ pub(crate) fn encodable(wall: Wall) -> bool {
 	moq_micros(wall) >= 0
 }
 
-/// Make a frozen clock with a wall time of its own this thread's ambient clock until the guard
-/// drops, for a synchronous test or fuzz target: a [`Clock`] made under it keeps reading it
+/// Enter a frozen clock with a wall time of its own as this thread's ambient clock until the guard
+/// drops, for a synchronous test or fuzz target. A [`Clock`] made under it keeps reading it
 /// afterward, so nothing it stamps depends on the host's clock.
 #[cfg(any(test, feature = "fuzz"))]
 pub(crate) fn mock() -> kio::clock::Entered {
@@ -549,7 +549,6 @@ mod tests {
 
 	#[test]
 	fn section_advertises_wall_in_clock_timescale() {
-		let _clock = crate::clock::mock();
 		let _clock = mock();
 		// PTS zero at exactly the moq epoch advertises 0.
 		let clock = Clock::at(epoch(), moq_epoch()).unwrap();
@@ -563,7 +562,6 @@ mod tests {
 
 	#[test]
 	fn unrepresentable_walls_are_refused() {
-		let _clock = crate::clock::mock();
 		let _clock = mock();
 		// One micro past the JSON-safe integer range: browsers would read a different number.
 		let far = moq_net::clock::EPOCH + Duration::from_micros(MAX_SAFE_INTEGER + 1);
@@ -580,7 +578,6 @@ mod tests {
 
 	#[test]
 	fn fresh_clock_leaves_room_before_now() {
-		let _clock = crate::clock::mock();
 		let _clock = mock();
 		let clock = Clock::new();
 		// PTS zero sits before construction, so a frame stamped a little before now still maps,
@@ -653,7 +650,6 @@ mod tests {
 
 	#[test]
 	fn wall_mapping_survives_a_system_clock_adjustment() {
-		let _clock = crate::clock::mock();
 		let _clock = mock();
 		let clock = Clock::at(epoch(), moq_epoch()).unwrap();
 		let before = clock.wall_clock(us(2_000_000)).unwrap();
@@ -671,7 +667,6 @@ mod tests {
 	/// Regression: a wall with a sub-millisecond part came back up to 999 µs early.
 	#[test]
 	fn wall_clock_roundtrips_a_microsecond_wall() {
-		let _clock = crate::clock::mock();
 		let _clock = mock();
 		let wall = moq_epoch() + Duration::from_micros(1_000_999);
 		let clock = Clock::at(epoch(), wall).unwrap();
@@ -680,7 +675,6 @@ mod tests {
 
 	#[test]
 	fn wall_clock_validates_bounds() {
-		let _clock = crate::clock::mock();
 		let _clock = mock();
 		let clock = Clock::at(epoch(), moq_epoch()).unwrap();
 		// The largest representable broadcast timestamp still maps.

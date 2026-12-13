@@ -1637,7 +1637,6 @@ fn block_tick_overflow_is_refused_before_timestamp_conversion() {
 #[test]
 fn subtitle_tracks_are_refused_before_their_rendition() {
 	let _clock = crate::clock::mock();
-	let _clock = crate::clock::mock();
 	for codec in ["S_TEXT/UTF8", "S_TEXT/WEBVTT", "S_TEXT/ASS"] {
 		for reverse in [false, true] {
 			let mut tracks = vec![

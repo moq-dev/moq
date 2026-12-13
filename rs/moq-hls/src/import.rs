@@ -1473,6 +1473,9 @@ mod tests {
 	}
 
 	fn track_state() -> TrackState {
+		// Entered for the sink alone: a clock made under it keeps reading it.
+		let _clock =
+			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		TrackState::new(
 			"video[0]".to_string(),
 			Url::parse("https://example.com/media.m3u8").unwrap(),
@@ -1603,8 +1606,9 @@ mod tests {
 		assert_eq!(other.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
 	}
 
-	#[tokio::test(start_paused = true)]
+	#[tokio::test]
 	async fn redirected_master_resolves_against_its_final_url() {
+		kio::clock::host_time(); // real TCP sockets
 		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let origin = format!("http://{}", listener.local_addr().unwrap());
 		let master = "#EXTM3U\n\
@@ -1630,8 +1634,9 @@ mod tests {
 		);
 	}
 
-	#[tokio::test(start_paused = true)]
+	#[tokio::test]
 	async fn redirected_media_playlist_resolves_against_its_final_url() {
+		kio::clock::host_time(); // real TCP sockets
 		let (init, fragments) = fmp4_parts(1);
 		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -1808,8 +1813,6 @@ mod tests {
 	/// Joining a live window must start near its edge, not replay the whole thing.
 	#[test]
 	fn first_anchor_joins_near_the_live_edge() {
-		let _clock =
-			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		let mut track = track_state();
 		assert_eq!(track.anchor(&window(100, 10, false)).unwrap(), 10 - ANCHOR_SEGMENTS);
 	}
@@ -1817,8 +1820,6 @@ mod tests {
 	/// A window shorter than the rewind is consumed whole rather than skipped.
 	#[test]
 	fn first_anchor_takes_a_short_window_whole() {
-		let _clock =
-			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		let mut track = track_state();
 		assert_eq!(track.anchor(&window(0, 2, false)).unwrap(), 0);
 	}
@@ -1840,8 +1841,6 @@ mod tests {
 	/// when the playlist ends in the same reload.
 	#[test]
 	fn an_empty_live_join_resumes_at_its_first_segment() {
-		let _clock =
-			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		let mut track = track_state();
 		assert_eq!(track.anchor(&window(100, 0, false)).unwrap(), 0);
 		assert_eq!(track.anchor(&window(100, 1, true)).unwrap(), 0);
@@ -1849,8 +1848,6 @@ mod tests {
 
 	#[test]
 	fn contiguous_anchor_resumes_where_it_left_off() {
-		let _clock =
-			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		let mut track = track_state();
 		track.next_sequence = Some(105);
 		assert_eq!(track.anchor(&window(100, 10, false)).unwrap(), 5);
@@ -1861,8 +1858,6 @@ mod tests {
 	/// A followed playlist that ends keeps importing from where it left off, through its end.
 	#[test]
 	fn contiguous_anchor_follows_a_playlist_into_its_end() {
-		let _clock =
-			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		let mut track = track_state();
 		track.next_sequence = Some(105);
 		assert_eq!(track.anchor(&window(100, 10, true)).unwrap(), 5);
@@ -1871,8 +1866,6 @@ mod tests {
 	/// An upstream sequence reset leaves us "ahead"; rejoin near the live edge.
 	#[test]
 	fn anchor_ahead_of_playlist_rejoins_near_the_live_edge() {
-		let _clock =
-			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		let mut track = track_state();
 		track.next_sequence = Some(500);
 		assert_eq!(track.anchor(&window(100, 10, false)).unwrap(), 10 - ANCHOR_SEGMENTS);
@@ -1883,8 +1876,6 @@ mod tests {
 	/// reset or an eviction, is rejoined near its edge and finishes: the live stream ended.
 	#[test]
 	fn a_followed_playlist_that_ends_is_rejoined() {
-		let _clock =
-			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		let mut track = track_state();
 		assert_eq!(track.anchor(&window(100, 10, false)).unwrap(), 10 - ANCHOR_SEGMENTS);
 		track.next_sequence = Some(500);
@@ -1900,8 +1891,6 @@ mod tests {
 	/// Falling out of the window loses media either way; take everything still there.
 	#[test]
 	fn anchor_behind_playlist_resumes_from_the_oldest_segment() {
-		let _clock =
-			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		let mut track = track_state();
 		track.next_sequence = Some(5);
 		assert_eq!(track.anchor(&window(100, 10, false)).unwrap(), 0);
@@ -1911,8 +1900,6 @@ mod tests {
 	/// A window whose sequence runs past `u64` is refused before anything is anchored.
 	#[test]
 	fn anchor_refuses_a_window_past_the_last_sequence() {
-		let _clock =
-			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		let mut track = track_state();
 		let err = track.anchor(&window(u64::MAX, 1, false)).unwrap_err();
 		assert!(matches!(
@@ -3246,8 +3233,9 @@ mod tests {
 	/// The catalog consumer jumps to the newest snapshot, so this looks while the second
 	/// rendition's playlist is still withheld: on a pass that publishes early, that read is
 	/// already the first catalog, and it must list every rendition.
-	#[tokio::test(start_paused = true)]
+	#[tokio::test]
 	async fn first_catalog_lists_every_rendition() {
+		kio::clock::host_time(); // real TCP sockets
 		let (init, fragments) = fmp4_parts(2);
 		let mut media = init.clone();
 		media.extend_from_slice(&fragments[0]);
