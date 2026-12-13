@@ -347,7 +347,9 @@ impl Session {
 	/// under live streams (<https://issues.chromium.org/issues/589817008>). Then a
 	/// `CloseWebTransportSession` capsule is written on the CONNECT stream before the QUIC
 	/// connection is closed, so browser clients receive the close code and reason via
-	/// `WebTransport.closed`.
+	/// `WebTransport.closed`. Writing the capsule, its acknowledgement, and the peer's own close
+	/// share one more `max(3 RTT, 100 ms)` deadline, so a peer withholding flow-control credit or
+	/// acknowledgements cannot hold the connection open; it then sees a plain connection close.
 	///
 	/// The capsule write and connection close happen asynchronously in a spawned task
 	/// that keeps the session alive until then, so the caller may drop it right away.
@@ -448,37 +450,42 @@ impl Session {
 		len.encode(&mut frame);
 		frame.extend_from_slice(&capsule_bytes);
 
-		// Write the DATA frame to the CONNECT send stream.
-		if let Err(e) = send.write_all(&frame[..]).await {
-			tracing::warn!(?e, "failed to write CloseWebTransportSession capsule");
-			self.conn.close(http3_code, "");
-			return;
-		}
-
-		// FIN the send stream so the peer knows no more capsules are coming.
-		let send = send.finish();
-
-		// A queued write is not delivery: tearing down QUIC before the DATA and FIN
-		// are acknowledged can discard the capsule during loss recovery. Transport
-		// failure (including endpoint shutdown) also completes this wait.
-		match send.await {
-			Ok(None) => {}
-			Ok(Some(code)) => {
-				tracing::debug!(?code, "peer stopped the CONNECT stream during close");
-				self.conn.close(http3_code, "");
+		// One deadline bounds the write, the FIN's ACK, and the peer's close together: the write
+		// needs the peer's flow-control credit and the ACK its cooperation, so a peer withholding
+		// either would otherwise hold the connection open until the endpoint closes.
+		let deliver = async {
+			// Write the DATA frame to the CONNECT send stream.
+			if let Err(e) = send.write_all(&frame[..]).await {
+				tracing::warn!(?e, "failed to write CloseWebTransportSession capsule");
 				return;
 			}
-			Err(e) => {
-				tracing::debug!(?e, "connection ended before the close capsule was acknowledged");
-				return;
-			}
-		}
 
-		// Wait for the peer to close the CONNECT stream after receiving the capsule.
-		if kio::clock::timeout(timeout, self.conn.closed()).await.is_err() {
-			tracing::debug!("timeout waiting for peer to close; force-closing connection");
-			self.conn.close(http3_code, "");
+			// FIN the send stream so the peer knows no more capsules are coming.
+			let send = send.finish();
+
+			// A queued write is not delivery: tearing down QUIC before the DATA and FIN
+			// are acknowledged can discard the capsule during loss recovery. Transport
+			// failure (including endpoint shutdown) also completes this wait.
+			match send.await {
+				Ok(None) => {}
+				Ok(Some(code)) => {
+					tracing::debug!(?code, "peer stopped the CONNECT stream during close");
+					return;
+				}
+				Err(e) => {
+					tracing::debug!(?e, "connection ended before the close capsule was acknowledged");
+					return;
+				}
+			}
+
+			// Wait for the peer to close the connection after receiving the capsule.
+			self.conn.closed().await;
+		};
+		if kio::clock::timeout(timeout, deliver).await.is_err() {
+			tracing::debug!("close deadline passed; force-closing connection");
 		}
+		// The first close stands, so this is a no-op once the connection already ended.
+		self.conn.close(http3_code, "");
 	}
 
 	/// Return why the session was closed, or None if it's not closed. See
@@ -1791,66 +1798,116 @@ mod tests {
 		);
 	}
 
-	/// A queued capsule must survive a stalled socket beyond the teardown grace.
+	/// A capsule whose ACK arrives within the deadline still reaches the peer, even after the
+	/// socket stalled with it queued.
 	#[tokio::test]
-	async fn close_waits_for_capsule_ack() {
-		close_with_stalled_socket(false).await;
-	}
-
-	/// Endpoint/drain cancellation must release a task waiting for a capsule ACK.
-	#[tokio::test]
-	async fn close_ack_wait_ends_with_connection() {
-		close_with_stalled_socket(true).await;
-	}
-
-	async fn close_with_stalled_socket(cancel: bool) {
-		let (client_conn, server_conn, _endpoints, gate) = gated_pair().await;
-		let (client, server) = tokio::join!(
-			Session::connect(client_conn, url::Url::parse("https://localhost/").unwrap()),
-			async { crate::quic::web::Request::accept(server_conn).await.unwrap().ok().await },
-		);
-		let client = client.unwrap();
-		let server = server.unwrap();
-		let conn = server.conn.clone();
-		let Mode::Web(web) = &server.mode else {
-			panic!("an HTTP/3 session");
-		};
-		let settings = Arc::downgrade(web);
-		tokio::time::pause();
-		gate.blocked.store(true, Ordering::SeqCst);
-		server.close(2, "unauthorized");
+	async fn close_delivers_a_capsule_acknowledged_in_time() {
+		let (client, server, conn, gate, _endpoints) = stalled_close().await;
 		drop(server);
-		gate.attempted.notified().await;
-		tokio::time::advance(Duration::from_secs(1)).await;
-		tokio::task::yield_now().await;
-		assert!(
-			conn.close_reason().is_none(),
-			"closed before the capsule was acknowledged"
-		);
-
-		if cancel {
-			conn.close(0u32.into(), "drain deadline");
-			conn.closed().await;
-			tokio::task::yield_now().await;
-			assert_eq!(
-				settings.strong_count(),
-				0,
-				"close task retained the HTTP/3 streams after cancellation"
-			);
-			return;
-		}
-
 		gate.blocked.store(false, Ordering::SeqCst);
 		for waker in std::mem::take(&mut *gate.wakers.lock().unwrap()) {
 			waker.wake();
 		}
-		tokio::time::resume();
 		let err = client.closed().await;
 		assert!(
 			matches!(err, Error::Closed(2, ref reason) if reason == "unauthorized"),
 			"{err:?}"
 		);
 		conn.closed().await;
+	}
+
+	/// A socket that stays stalled cannot hold a close open: the connection closes at the
+	/// deadline and the close task lets go of the HTTP/3 streams. The peer then sees a plain
+	/// connection close instead of the capsule.
+	#[tokio::test]
+	async fn close_ends_at_the_deadline_on_a_stalled_socket() {
+		let (_client, server, conn, _gate, _endpoints) = stalled_close().await;
+		let Mode::Web(web) = &server.mode else {
+			panic!("an HTTP/3 session");
+		};
+		let settings = Arc::downgrade(web);
+		drop(server);
+		tokio::time::pause();
+		let start = kio::clock::now();
+		kio::clock::timeout(Duration::from_secs(5), conn.closed())
+			.await
+			.expect("the close outlived its deadline");
+		assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+		tokio::task::yield_now().await;
+		assert_eq!(
+			settings.strong_count(),
+			0,
+			"close task retained the HTTP/3 streams past the deadline"
+		);
+	}
+
+	/// A WebTransport pair whose server closed with its socket stalled, once the socket refused
+	/// a send.
+	async fn stalled_close() -> (
+		Session,
+		Session,
+		crate::quic::driver::connection::Connection,
+		Arc<Gate>,
+		[crate::quic::driver::endpoint::Endpoint; 2],
+	) {
+		let (client_conn, server_conn, endpoints, gate) = gated_pair().await;
+		let (client, server) = tokio::join!(
+			Session::connect(client_conn, url::Url::parse("https://localhost/").unwrap()),
+			async { crate::quic::web::Request::accept(server_conn).await.unwrap().ok().await },
+		);
+		let (client, server) = (client.unwrap(), server.unwrap());
+		let conn = server.conn.clone();
+		gate.blocked.store(true, Ordering::SeqCst);
+		server.close(2, "unauthorized");
+		gate.attempted.notified().await;
+		(client, server, conn, gate, endpoints)
+	}
+
+	/// A peer that stops granting flow-control credit cannot hold a close open: the capsule write
+	/// gives up at the deadline and the connection closes. The credit withheld is the CONNECT
+	/// stream's, since a kuic peer evicts unread streams to free a stuck connection window.
+	#[tokio::test]
+	async fn close_ends_when_the_peer_withholds_credit() {
+		use futures::FutureExt;
+
+		let mut client_transport = crate::quic::driver::transport::Config::default();
+		client_transport.limits.stream_receive_window = std::num::NonZeroU64::new(1024);
+		let (client, server_conn, _endpoints, _gate) =
+			gated_pair_with_transport(Default::default(), client_transport).await;
+		// A raw peer that completes the handshake and then reads nothing, not even the CONNECT
+		// stream, so the server's writes spend that stream's window for good.
+		let (connected, server) = tokio::join!(
+			async {
+				let settings = Settings::connect(&client).await.unwrap();
+				let connected = Connected::open(&client, url::Url::parse("https://localhost/").unwrap())
+					.await
+					.unwrap();
+				(settings, connected)
+			},
+			async { crate::quic::web::Request::accept(server_conn).await.unwrap().ok().await },
+		);
+		let server = server.unwrap();
+		let conn = server.conn.clone();
+		{
+			let web = server.web().unwrap();
+			let mut connect = web.connect_send.lock().unwrap();
+			let connect = connect.as_mut().unwrap();
+			// Filler the peer never reads, until the window is spent.
+			let mut rest = Bytes::from(vec![0x21; 4 * 1024]);
+			while let Some(Ok(_)) = connect.write(&mut rest).now_or_never() {}
+			assert!(rest.has_remaining(), "the window never ran out");
+		}
+
+		tokio::time::pause();
+		let start = kio::clock::now();
+		server.close(2, "unauthorized");
+		drop(server);
+		kio::clock::timeout(Duration::from_secs(5), conn.closed())
+			.await
+			.expect("the close outlived its deadline");
+		// The quiesce and the delivery each get `max(3 RTT, 100 ms)` on a loopback RTT.
+		assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+		drop(connected);
 	}
 
 	fn assert_reset(err: Error) {
