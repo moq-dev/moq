@@ -686,8 +686,9 @@ async fn quic_client_close_stands_over_a_dropped_dial() {
 			let connecting = client.clone().with_reconnect(false).connect(url);
 			connected.await.expect("server accepted the dial");
 
-			let close = client.close();
+			// The relay's order: the dial drops its session, then its client closes.
 			drop(connecting);
+			let close = client.close();
 			// The runtime runs whatever the dropped dial sends before the wait is first polled.
 			let _ = closed.await;
 			close.await;
