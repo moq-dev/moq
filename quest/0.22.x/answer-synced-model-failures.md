@@ -6,7 +6,7 @@
 
 ## Plan
 
-Found by [moq-dev/moq#11575](https://github.com/moq-dev/moq/pull/11575) and reproduced on its base, 1e1cc7a13f, so its changes did not cause it. Two shrunk failures:
+Found by [moq-dev/moq#11575](https://github.com/moq-dev/moq/pull/11575) and reproduced on `main` at f1400fc04d, so its changes did not cause it. Two shrunk failures:
 
 - Default seed, `MOQ_ANSWER_CASES=4000`: `SYNCED for "" went out before a/x (i1) under grant None`. Case: no mount, no initial grant, claims `[(0, 1), (1, 0)]` (`a` through scope `["a/x", "b/x"]`, so shown at `a/x`, and `a/x` through scope `[""]`), ops `[Edit add "", Withdraw(1)]`: withdrawing the claim at `a/x` leaves the other claim shown there, and SYNCED goes out first.
 - Seeds 1, 2, and 3 at 4000 cases: `a/x (i1) ended as withdrawn while its publisher still announces it`, in cases with no grant change.
