@@ -2657,12 +2657,13 @@ impl<R: Route> Conn<R> {
 			SpaceId::Data => p.pto_count,
 			_ => 0,
 		};
-		self.set_loss_detection_timer(now, path);
 		if matches!(count, 1 | 2)
 			&& let Some(conn) = R::many(self)
 		{
 			conn.on_pto(R::id(path), count);
 		}
+		// After `on_pto`, whose verdict on the first decides what the next one counts from
+		self.set_loss_detection_timer(now, path);
 	}
 
 	/// Queue an ACK_FREQUENCY frame if `path`'s state has moved the request the peer should hold

@@ -484,11 +484,13 @@ outside its bound, and 2, with the cause and no table, when it refuses a number.
    do not apply or do not build there, those rows show as head only and
    nothing judges them. A `*_negotiated` row counts a connection that
    negotiated multipath at a limit of one path, and a `*_negotiated4` row at a
-   limit of four, both on the many-path route with one path open, and is held
+   limit of four, both on the many-path route with one path open, and a
+   `*_negotiated4_backup` row at a limit of four with a second path open as an
+   idle backup. Each is held
    to no merge-base bound: it is paired with the one-path row of its workload
    at the head, the row named without the suffix, and may cost at most 8% more
-   than that row (the maintainer's budget, per packet at either limit and per
-   handshake at a limit of one path), or 35% for the handshake at a limit of
+   than that row (the maintainer's budget, per packet at either limit, with the
+   backup open, and per handshake at a limit of one path), or 35% for the handshake at a limit of
    four, which issues a connection ID and its stateless reset token for each
    path ID either end may open (set on
    [moq-dev/moq#11240](https://github.com/moq-dev/moq/pull/11240#issuecomment-7579951717)). A
