@@ -4196,10 +4196,6 @@ impl Handle {
 
 	/// Wake the reads that passed over this group while it was frameless.
 	fn reveal_under(&self, track: &kio::Producer<track::TrackState>, state: kio::Ref<'_, track::TrackState>) {
-		// Started without a time, it bounds the reach of the group below it no more.
-		if self.track.timescale.is_some() && self.timestamp().is_none() {
-			self.cache.group_loosened();
-		}
 		let answers = state.reveal(self);
 		drop(state);
 		if answers && let Ok(mut state) = track.write() {

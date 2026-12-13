@@ -3291,6 +3291,10 @@ impl TrackState {
 			Some(slot) if slot.visible && slot.group.is_clone(group) && !slot.group.is_aborted() => {}
 			_ => return false,
 		}
+		// A live group started without a time bounds the reach of the group below it no more.
+		if self.timescale().is_some() && group.timestamp().is_none() {
+			self.cache.group_loosened();
+		}
 		self.wake_landed(key);
 		matches!(self.cache_state().upstream.feed, Feed::Answered { from } if key >= from)
 			|| self.cache_state().upstream.edge == (EdgeSource::FirstGroup { shown: false })
