@@ -59,7 +59,9 @@ fn identity() -> moq_tokio::tls::Serve {
 /// Run `scenario` on a fresh simulator, failing if it stalls.
 fn simulate<F: Future>(scenario: F) -> F::Output {
 	kio::clock::sim::run_seeded(SEED, async {
-		kio::clock::timeout(TIMEOUT, scenario).await.expect("the scenario stalled")
+		kio::clock::timeout(TIMEOUT, scenario)
+			.await
+			.expect("the scenario stalled")
 	})
 }
 
