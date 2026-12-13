@@ -3,7 +3,7 @@
 //!
 //! The crate's own tests drive two endpoints across a [`Link`] each way, and drivers that
 //! run QUIC on kio's simulator with no sockets use it too. [`Rules`] checks what crosses it
-//! against QUIC's rules. With the `fuzz` feature, `Clock` gives a driver that hands endpoints explicit
+//! against QUIC's rules. With the `_fuzz` feature, `Clock` gives a driver that hands endpoints explicit
 //! instants the wall time to match. It tracks the crate's internals, so it can change in any release.
 
 use rand::{RngExt, rngs::StdRng};
@@ -16,10 +16,10 @@ pub use rules::{Rules, Violation};
 
 /// The ambient clock for a driver that hands endpoints explicit instants, so the wall time they
 /// stamp and check tokens with moves with those instants rather than with the host's.
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub struct Clock(kio::clock::Deadlines);
 
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 impl Clock {
 	/// A clock at `now`, whose wall time reads [`kio::clock::Manual::WALL_START`] there.
 	pub fn new(now: Instant) -> Self {

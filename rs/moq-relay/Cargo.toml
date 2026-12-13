@@ -111,7 +111,7 @@ kongest = { path = "../kongest" }
 moq-auth = { path = "../moq-auth", features = ["client", "serve"] }
 # The shared session bench fills FETCH runs through the `fuzz` module and sets the
 # extensions each side offers.
-moq-net = { path = "../moq-net", features = ["_relay", "fuzz", "test-support"] }
+moq-net = { path = "../moq-net", features = ["_relay", "_fuzz", "test-support"] }
 moq-shaper = { path = "../moq-shaper", features = ["test"] }
 # The tests dial and serve bare QUIC and WebTransport through moq-tokio's driver.
 moq-tokio = { path = "../moq-tokio", features = ["test-support"] }

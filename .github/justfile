@@ -95,6 +95,7 @@ test changed="--all":
     job python3 bench/lock.test.py
     job python3 bench/targets.test.py
     job python3 bench/kuic.test.py
+    job python3 bench/legacy_fuzz.test.py
     job python3 bench/local.test.py
     job python3 sh/gh/gst-formula.test.py
     job python3 sh/changed.test.py
@@ -116,6 +117,7 @@ test changed="--all":
     job python3 sh/gh/install-formula.test.py
     job sh/gh/release.test.sh
     job sh/api-diff/breaks.test.sh
+    job python3 sh/api-diff/scope.test.py
     job python3 sh/gh/ffi.test.py
     job bun test ./sh/gh/ffi.test.ts ./sh/gh/cpp.test.ts ./sh/gh/publish.test.ts
     job python3 sh/rs/package-rename.test.py

@@ -6,7 +6,7 @@
 
 ## Plan
 
-Auto-planned 2026-12-07 from [moq-dev/moq#11119](https://github.com/moq-dev/moq/issues/11119) under the [questline](/quest/README.md) test-flake policy. Placed in [interop green](/quest/m3/interop-green/README.md) because `datagram_tracks_javascript` (`rs/moq-tokio/tests/integration/datagram_tracks.rs:244-246`) runs in `.github/workflows/interop.yml` (`just test js-peers`, signal-only Interop, observed twice locally on PR [moq-dev/moq#10990](https://github.com/moq-dev/moq/pull/10990)).
+Auto-planned 2026-12-07 from [moq-dev/moq#11119](https://github.com/moq-dev/moq/issues/11119) under the [questline](/quest/README.md) test-flake policy. Placed in [interop green](/quest/0.22.0/interop-green/README.md) because `datagram_tracks_javascript` (`rs/moq-tokio/tests/integration/datagram_tracks.rs:244-246`) runs in `.github/workflows/interop.yml` (`just test js-peers`, signal-only Interop, observed twice locally on PR [moq-dev/moq#10990](https://github.com/moq-dev/moq/pull/10990)).
 
 Verified root-cause lead (the issue's UDP hypothesis is wrong: `datagram_tracks.rs:3-4` and `test/datagram-tracks/client.ts:2-3` run over reliable WebSocket QMux, not UDP):
 - Both `js/net/src/datagram.ts:49,72-74,98` and `rs/moq-net/src/model/datagram.rs:70,122-124,216,249` enforce a hard 20 ms `MAX_AGE` on the in-memory datagram track buffer.

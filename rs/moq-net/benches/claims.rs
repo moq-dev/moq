@@ -14,7 +14,7 @@
 //! `request`: one ANNOUNCE_REQUEST removing the oldest prefix and adding a fresh one, over
 //! the prefixes the peer holds, up to the most that fit the one message the set must.
 //!
-//! Run with `cargo bench -p moq-net --features fuzz --bench claims`.
+//! Run with `cargo bench -p moq-net --features _fuzz --bench claims`.
 
 use std::fmt;
 
