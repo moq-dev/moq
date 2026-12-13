@@ -131,3 +131,29 @@ fn stops_at_root() {
 	cgroup(&leaf, &[]);
 	assert_eq!(walk(&leaf, &root), None);
 }
+
+/// Reclaimable page cache counts as room, as the host's `MemAvailable` counts it, so a
+/// slice held at its `memory.high` by cache doesn't pin the pool at its floor.
+#[test]
+fn inactive_page_cache_is_room() {
+	let root = tempfile::tempdir().unwrap();
+	let leaf = root.path().join("background.slice");
+	cgroup(
+		&leaf,
+		&[
+			("memory.high", "1000\n"),
+			("memory.current", "990\n"),
+			(
+				"memory.stat",
+				"anon 290\nfile 700\nactive_file 100\ninactive_file 600\n",
+			),
+		],
+	);
+	assert_eq!(
+		walk(&leaf, root.path()),
+		Some(Limit {
+			total: 1000,
+			available: 610
+		})
+	);
+}

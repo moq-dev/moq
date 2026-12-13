@@ -207,43 +207,44 @@ impl Config {
 pub(crate) fn total_memory() -> anyhow::Result<u64> {
 	let mut sys = system()?;
 	sys.refresh_memory();
-	let mut total = match cgroup_limits(&mut sys) {
-		Some(limits) => limits.total_memory,
+	Ok(match cgroup_limit(&mut sys) {
+		Some(limit) => limit.total.min(sys.total_memory()),
 		None => sys.total_memory(),
-	};
-	if let Some(limit) = cgroup::limit() {
-		total = total.min(limit.total);
-	}
-	Ok(total)
+	})
 }
 
-/// The memory limits of this process's own cgroup, such as a systemd unit's `MemoryMax`.
+/// The tightest memory limit on this process's own cgroup or its ancestors, such as a
+/// systemd unit's `MemoryMax=` or `MemoryHigh=`.
 ///
-/// Not [`sysinfo::System::cgroup_limits`], which reads the cgroup root this process can
-/// see: that is the container's own only under a private cgroup namespace, so a service
-/// limited by its parent cgroup would be sized against the whole host.
-fn cgroup_limits(sys: &mut sysinfo::System) -> Option<sysinfo::CGroupLimits> {
+/// cgroup v2 is read directly ([`cgroup::limit`]); sysinfo covers cgroup v1. Not
+/// [`sysinfo::System::cgroup_limits`], which reads the cgroup root this process can see:
+/// that is the container's own only under a private cgroup namespace, so a service limited
+/// by its parent cgroup would be sized against the whole host.
+fn cgroup_limit(sys: &mut sysinfo::System) -> Option<cgroup::Limit> {
+	if let Some(limit) = cgroup::limit() {
+		return Some(limit);
+	}
 	let pid = sysinfo::get_current_pid().ok()?;
 	sys.refresh_processes_specifics(
 		sysinfo::ProcessesToUpdate::Some(&[pid]),
 		false,
 		sysinfo::ProcessRefreshKind::nothing(),
 	);
-	sys.process(pid)?.cgroup_limits()
+	let limits = sys.process(pid)?.cgroup_limits()?;
+	Some(cgroup::Limit {
+		total: limits.total_memory,
+		available: limits.free_memory,
+	})
 }
 
 /// Memory this process could still take: its cgroups' room under `memory.max` and
 /// `memory.high`, unless the host as a whole has less.
 fn available(sys: &mut sysinfo::System) -> u64 {
 	sys.refresh_memory();
-	let mut available = sys.available_memory();
-	if let Some(limits) = cgroup_limits(sys) {
-		available = available.min(limits.free_memory);
+	match cgroup_limit(sys) {
+		Some(limit) => limit.available.min(sys.available_memory()),
+		None => sys.available_memory(),
 	}
-	if let Some(limit) = cgroup::limit() {
-		available = available.min(limit.available);
-	}
-	available
 }
 
 fn system() -> anyhow::Result<sysinfo::System> {
