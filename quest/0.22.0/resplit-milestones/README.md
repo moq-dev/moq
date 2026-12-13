@@ -39,7 +39,8 @@ Classify each quest by **release compatibility** first (per
      `hls-archive-vod`, `archive-dvr`, `payload-send-counter`, RTMP forward,
      archive finish/handoff, `quic-multipath`, `quic-path-return`,
      `route-health`, `tls-any-client-cert`, `qos`, `stats`,
-     `session-outcome-records`, `one-port`, `uring-demux`, `rate-websocket`,
+     `session-outcome-records`, `session-handover`, `tracks-limit`,
+     `one-port`, `uring-demux`, `rate-websocket`,
      `rtc-pacing`, `srt-rate-handle`, `route-wakes`, `cache-routing`,
      `gpu-health`, LL-HLS, CMAF-to-fMP4 remux, ML-DSA JWT,
      `quic-address-discovery`, `relay-one-socket`, Linux/ALSA capture,
@@ -57,7 +58,7 @@ Classify each quest by **release compatibility** first (per
      children `cid-generator` and `external-sockets`, `error-matches`,
      `moq-tokio-bin-split`, `kio-drop-model`, and breaking fixes or removals).
    - Wire-changing and combined API+wire work (`kixel-net` for `kixel-01-wip`
-     and `moq-lite-08-wip`, `unbounded-groups`, `session-handover`, and any
+     and `moq-lite-08-wip`, `unbounded-groups`, `ts-descriptor-in-place`, and any
      catalog or container format break).
 5. **`0.24`** (next cycle and low-priority work nobody waits on yet):
    - Benchmarks, speculative optimizations, tooling, and lower-priority

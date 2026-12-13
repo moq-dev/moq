@@ -1081,7 +1081,7 @@ benchmark runs alone in its own Valgrind process and counts once, so a change of
 a few percent shows without pairing. Some counts still move
 between runs of the same code: some benches read the wall clock and follow the
 host's load, by up to 32%, and some shift with the checkout's path
-([quest](/quest/m3/repeatable-instruction-counts.md)). CI counts one benchmark
+([quest](/quest/0.22.0/repeatable-instruction-counts.md)). CI counts one benchmark
 at a time (`--jobs 1`), so a bisect step counts under the nightly's load. Beside
 each count, swole writes its estimated cycles, which weigh Callgrind's simulated
 cache misses and branch mispredicts. A count sees no syscall's kernel work, and

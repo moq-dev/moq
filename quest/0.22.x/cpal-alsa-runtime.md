@@ -66,7 +66,7 @@ Guidance:
   lands in `0.23`). Keep `moq-audio`'s `pipewire` feature additive-safe
   while `phase = "additive"` (folding runtime-loaded PipeWire into
   `capture`/`playback` and keeping `pipewire` as an alias/no-op until
-  `0.23`, matching [moq-video's PipeWire on kodecs](/quest/m3/video-pipewire-kodecs.md)),
+  `0.23`, matching [moq-video's PipeWire on kodecs](/quest/0.22.x/video-pipewire-kodecs.md)),
   alongside `moq-cli`'s matching flags.
 - Tests: exercise both hosts for real in `just rs audio-devices`
   (`rs/justfile`: private headless PipeWire daemon via `test/lib/pipewire.py`,
@@ -89,4 +89,4 @@ until `0.23`. Wire: none.
 ## Related
 
 - [Ship capture and playback](/quest/m3/cli-packaging.md) - needs the microphone path to start without system libraries
-- [moq-video's PipeWire on kodecs](/quest/m3/video-pipewire-kodecs.md) - the same crate for screen and camera capture
+- [moq-video's PipeWire on kodecs](/quest/0.22.x/video-pipewire-kodecs.md) - the same crate for screen and camera capture

@@ -12,7 +12,7 @@ Decided 2026-12-04 (maintainer, `/quest-plan` on proving MoQ works):
 
 - ✅ Add both `kio::clock::sim` reachability/assertion macros (`sim_always!`, `sim_sometimes!`, `sim_reachable!`) and a seeded `proptest` + `kio::clock::sim` metamorphic cache-transparency oracle in `m3` (rejected: relying solely on existing unit tests and TLA+ models; skipping reachability assertions so silent non-coverage goes undetected).
 - ✅ Restated 2026-12-07 (maintainer, on https://github.com/moq-dev/moq/pull/11077, once the relay cache trusts the publisher's `max_age`): the oracle checks that a warm relay never serves past `max_age` from arrival at the relay, never invents content, skips, or ends, and otherwise answers as a cold relay does, with the arrival deadline scoped as the Goal says (rejected: exact warm/cold equivalence for every read, which arrival-based `max_age` trust breaks by design while a held group is fresh).
-- ✅ Keep a fast fixed seed set in `just ci` and run wide randomized sweeps in Nightly alongside [sim-adversarial-sweep](/quest/m3/sim-adversarial-sweep.md), so PRs catch deterministic regressions quickly without slowing `just ci` (rejected: Nightly-only with no PR gate; heavy sweeps inside `just ci`).
+- ✅ Keep a fast fixed seed set in `just ci` and run wide randomized sweeps in Nightly alongside [sim-adversarial-sweep](/quest/0.22.x/sim-adversarial-sweep.md), so PRs catch deterministic regressions quickly without slowing `just ci` (rejected: Nightly-only with no PR gate; heavy sweeps inside `just ci`).
 
 Implementation steps:
 
@@ -29,6 +29,6 @@ Public API: additive test/sim-only macros in `kio` (behind `test` or `sim` featu
 
 ## Related
 
-- [Adversarial deterministic simulation sweeps](/quest/m3/sim-adversarial-sweep.md) - shares Nightly sim sweep infrastructure and `sim_sometimes!` coverage checks
+- [Adversarial deterministic simulation sweeps](/quest/0.22.x/sim-adversarial-sweep.md) - shares Nightly sim sweep infrastructure and `sim_sometimes!` coverage checks
 - [Cluster fault schedules](/quest/0.22.x/cluster-fault-schedules.md) - multi-relay failover and partition schedules that benefit from `sim_sometimes!`
 - [Formal invariants](/quest/m3/formal-invariants/README.md) - exhaustive bounded proofs complementing randomized metamorphic simulation

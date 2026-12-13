@@ -27,7 +27,7 @@ Decided 2026-11-15 (maintainer, `/quest-plan` from kixel.ai's
 - ✅ Why it matters downstream: most NATs filter inbound packets by where the
   inside socket last sent, so a node's punch dials and the connection that
   reports its observed address
-  ([QUIC address discovery](/quest/m3/quic-address-discovery.md)) must leave
+  ([QUIC address discovery](/quest/0.22.x/quic-address-discovery.md)) must leave
   from the socket peers dial.
 - ✅ An io_uring relay keeps its tokio cluster dials on their own sockets
   (rejected: porting dials to the ring now, which would end the measurement
