@@ -142,6 +142,9 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	///
 	/// A failed stream never takes another byte, so a write error drops the buffer too.
 	pub fn poll_flush(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
+		if self.buffer.is_empty() {
+			return Poll::Ready(Ok(()));
+		}
 		self.poll_buffer(waiter, false)
 	}
 
@@ -156,8 +159,6 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 			let mut rest = &self.buffer[self.flushed..];
 			let n = if fin {
 				ready!(stream.poll_write_buf_fin(waiter, &mut rest))
-			} else if rest.is_empty() {
-				return Poll::Ready(Ok(()));
 			} else {
 				ready!(stream.poll_write(waiter, rest))
 			};
