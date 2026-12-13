@@ -225,7 +225,7 @@ test("outcomes preserve distinct records across groups", async () => {
 	for (const event of events) {
 		const group = track.appendGroup({ timestamp: key(), payload: encoder.encode(event) });
 		group.finish();
-		expect(await reader.next()).toEqual(event);
+		expect(event).toEqual(await reader.next());
 	}
 	expect(OutcomeSchema.safeParse({ type: "failed", at: 0, reason: "transport", endpoint: null }).success).toBe(false);
 	reader.close();

@@ -100,7 +100,7 @@ pub struct OutcomeConsumer {
 }
 enum OutcomeState {
 	Joining(moq_net::track::Subscribing),
-	Reading(moq_net::track::Ordered, Option<moq_net::group::Consumer>),
+	Reading(Box<moq_net::track::Ordered>, Option<moq_net::group::Consumer>),
 }
 impl OutcomeConsumer {
 	/// Read the next outcome in group and frame order, or none at the end.
@@ -109,7 +109,7 @@ impl OutcomeConsumer {
 		loop {
 			match &mut self.state {
 				OutcomeState::Joining(join) => {
-					self.state = OutcomeState::Reading(ready!(join.poll_ok(waiter))?.ordered(), None)
+					self.state = OutcomeState::Reading(Box::new(ready!(join.poll_ok(waiter))?.ordered()), None)
 				}
 				OutcomeState::Reading(track, group) => {
 					if let Some(current) = group {
