@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { SessionCode, SessionError } from "./error.ts";
+import { SessionCode, SessionError, StreamCredit } from "./error.ts";
 import { toHop } from "./hop.ts";
 import { NativeSession } from "./ietf/session.ts";
 import { Subscriber as IetfSubscriber } from "./ietf/subscriber.ts";
@@ -78,7 +78,9 @@ for (const protocol of ["lite", "ietf"] as const) {
 				}
 				// A lite subscription opens its SUBSCRIBE alongside its TRACK.
 				const opened = protocol === "lite" ? 2 : 1;
-				expect(transport.options).toEqual(Array.from({ length: opened }, () => ({ waitUntilAvailable: true })));
+				expect(transport.options).toEqual(
+					Array.from({ length: opened }, () => ({ waitUntilAvailable: protocol !== "lite" })),
+				);
 			} finally {
 				track.close();
 				broadcast.close();
@@ -258,3 +260,20 @@ for (const protocol of ["lite", "ietf"] as const) {
 		}
 	});
 }
+
+test("lite-07: a WebTransport quota refusal ends subscription setup", async () => {
+	const quic = {
+		closed: new Promise(() => {}),
+		createBidirectionalStream: () => Promise.reject(new DOMException("", "QuotaExceededError")),
+	} as unknown as WebTransport;
+	const subscriber = new LiteSubscriber(quic, Lite.DRAFT_07, toHop(1n));
+	const broadcast = subscriber.consume(Path.from("room"));
+	const track = broadcast.track("video").subscribe();
+	try {
+		expect(await track.closed).toBeInstanceOf(StreamCredit);
+	} finally {
+		track.close();
+		broadcast.close();
+		subscriber.close();
+	}
+});

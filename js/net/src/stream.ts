@@ -234,9 +234,11 @@ export class Stream {
 	 */
 	static async tryOpen(
 		quic: WebTransport,
-		options: OpenOptions & { signal: AbortSignal },
+		options: OpenOptions & { signal: AbortSignal; setup?: boolean },
 	): Promise<Stream | undefined> {
-		const opened = await lines(quic).bi.open(options.sendOrder ?? 0, options.signal);
+		const session = lines(quic);
+		const line = options.setup ? session.setup : session.bi;
+		const opened = await line.open(options.sendOrder ?? 0, options.signal);
 		return opened && new Stream({ readable: opened.readable, writable: opened.writable, version: options.version });
 	}
 

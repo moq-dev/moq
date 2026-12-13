@@ -14,7 +14,15 @@ import {
 	type Session,
 } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
-import { FrameTooLarge, SessionCode, SessionError, StreamCode, StreamError, TooFarBehind } from "./error.ts";
+import {
+	FrameTooLarge,
+	SessionCode,
+	SessionError,
+	StreamCode,
+	StreamCredit,
+	StreamError,
+	TooFarBehind,
+} from "./error.ts";
 import * as Ietf from "./ietf/index.ts";
 import { Publisher as IetfPublisher } from "./ietf/publisher.ts";
 import { RequestError } from "./ietf/request.ts";
@@ -3042,7 +3050,12 @@ test.each([Lite.ALPN_06, Lite.ALPN_07, Ietf.ALPN.DRAFT_22])(
 // A qmux session pair negotiating `protocol` over an in-memory socket at the `qmux` draft, the client
 // letting the server open `maxStreams` streams of each kind. The client opens every bidirectional
 // stream, so a small limit bounds only the server's group streams.
-function qmuxPair(protocol: string, maxStreams: number, qmux = "qmux-01"): { client: Qmux; server: Qmux } {
+function qmuxPair(
+	protocol: string,
+	maxStreams: number,
+	qmux = "qmux-01",
+	serverGrant?: number,
+): { client: Qmux; server: Qmux } {
 	const socket = (readable: ReadableStream<Uint8Array>, writable: WritableStream<Uint8Array>) => {
 		const closed = Promise.withResolvers<{ closeCode: number; reason: string }>();
 		return {
@@ -3058,9 +3071,51 @@ function qmuxPair(protocol: string, maxStreams: number, qmux = "qmux-01"): { cli
 	const up = pipe();
 	const down = pipe();
 	const client = new Qmux(socket(down.readable, up.writable), { config: { idleTimeout: null, maxStreams } });
-	const server = Qmux.accept(socket(up.readable, down.writable), { config: { idleTimeout: null } });
+	const server = Qmux.accept(socket(up.readable, down.writable), {
+		config: { idleTimeout: null, maxStreams: serverGrant },
+	});
 	return { client, server };
 }
+
+test(
+	"integration: lite-07 subscription grant boundary",
+	async () => {
+		using clock = manual();
+		const grant = process.env.MOQ_FULL_STREAM_GRANT ? 10_000 : 4;
+		const pair = qmuxPair(Lite.ALPN_07, grant, "qmux-01", grant);
+		await Promise.all([pair.client.ready, pair.server.ready]);
+		const origin = new OriginProducer();
+		const [client, server] = await Promise.all([
+			connect(url, { transport: pair.client }),
+			accept(pair.server, url, { publish: origin.consume() }),
+		]);
+		const broadcast = publish(origin, Path.from("live"));
+		const remote = wireOf(client).consume(Path.from("live"));
+		const held = [];
+		try {
+			for (let i = 0; i < grant; i++) {
+				const producer = defined(
+					broadcast.createTrack(String(i), { timescale: Timescale.MILLI, maxAge: null }),
+				);
+				producer.writeFrame(textFrame("hello"));
+				const reader = remote.track(String(i)).subscribe();
+				held.push(reader);
+				const group = reader.recvGroup();
+				expect(await settlesWithin(group, clock)).toBe(true);
+				// AUTH and the temporary TRACK leave room for grant - 2 subscriptions.
+				if (i < grant - 2) expect(await group).toBeDefined();
+				else expect(await group.catch((err: unknown) => err)).toBeInstanceOf(StreamCredit);
+			}
+		} finally {
+			for (const reader of held) reader.close();
+			remote.close();
+			broadcast.close();
+			client.abort();
+			server.abort();
+		}
+	},
+	process.env.MOQ_FULL_STREAM_GRANT ? { timeout: 3_600_000 } : {},
+);
 
 // On lite-07 a group whose stream a newer one reset to make room ends: its reader ends with
 // TOO_FAR_BEHIND, and a reader that wants the rest fetches it whole. The reset still delivers the

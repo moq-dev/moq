@@ -5565,7 +5565,11 @@ impl Pipelined {
 		let PipelinedState::Opening(establish) = &mut self.state else {
 			return Poll::Pending;
 		};
-		match ready!(establish.poll(waiter)) {
+		let result = establish.poll(waiter);
+		if establish.serve.subscriber.version.keeps_subscribe_open() && establish.open.waiting() {
+			return Poll::Ready(Error::StreamCredit);
+		}
+		match ready!(result) {
 			Ok(active) => {
 				self.state = PipelinedState::Open(active);
 				Poll::Pending
@@ -6114,13 +6118,17 @@ impl TrackServeRun {
 						}
 					}
 					pending_fills.retain_mut(|fill| fill.poll_withdrawn(waiter).is_pending());
-					// TRACK opens first: its stream fails fast without credit, where a fetch's
-					// waits for it, so fetches opened ahead could starve their own prerequisite.
+					// Open TRACK before any fetch that needs its answer.
 					let subscribed = pipelined
 						.as_ref()
 						.is_some_and(|subscribing| matches!(subscribing.state, PipelinedState::Open(_)));
 					let fetched = info.poll_fetch(&self.serve, subscribed, waiter);
 					let failed = match pipelined {
+						// TRACK must remain open through the SUBSCRIBE handoff. Waiting for
+						// either stream can strand the other behind long-lived subscriptions.
+						Some(_) if self.serve.subscriber.version.keeps_subscribe_open() && info.open.waiting() => {
+							Poll::Ready(Error::StreamCredit)
+						}
 						Some(subscribing) => subscribing.poll(waiter),
 						None => Poll::Pending,
 					};

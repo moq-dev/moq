@@ -277,6 +277,11 @@ pub(crate) struct Open {
 }
 
 impl Open {
+	/// Whether the last poll queued for stream credit.
+	pub(crate) fn waiting(&self) -> bool {
+		self.place.is_some()
+	}
+
 	/// Poll `open` once this is the most important open waiting for credit in `dir`, ranked by
 	/// `options` as of this poll.
 	pub(super) fn poll<T, E>(

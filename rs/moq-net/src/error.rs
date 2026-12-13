@@ -445,6 +445,10 @@ pub enum Error {
 	/// The underlying connection reached its transport idle deadline.
 	#[error("transport idle timeout")]
 	IdleTimeout,
+
+	/// Subscription setup could not open both streams within the peer's current grant.
+	#[error("insufficient bidirectional stream credit")]
+	StreamCredit,
 }
 
 impl Error {
@@ -627,7 +631,7 @@ impl From<&Error> for SessionError {
 			// Our own transport failed: there is no code to say so.
 			Error::Transport(_) | Error::IdleTimeout => Self::Internal,
 			// Stream-scoped conditions have no session code.
-			Error::Lagged | Error::InvalidRange | Error::MalformedTrack => Self::Internal,
+			Error::StreamCredit | Error::Lagged | Error::InvalidRange | Error::MalformedTrack => Self::Internal,
 			// A producer dropped without an end is a bug here, so it is never given a meaning.
 			Error::Dropped => Self::Internal,
 		}
@@ -676,7 +680,7 @@ impl From<&Error> for StreamError {
 			| Error::ProtocolViolation
 			| Error::UnexpectedMessage => Self::Session(SessionError::from(err)),
 			// No stream code says so: a fault on our own side.
-			Error::InvalidRange | Error::Encode(_) => Self::Internal,
+			Error::StreamCredit | Error::InvalidRange | Error::Encode(_) => Self::Internal,
 			// A producer dropped without an end is a bug here, so it is never given a meaning.
 			Error::Dropped => Self::Internal,
 		}

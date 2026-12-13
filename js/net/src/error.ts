@@ -303,6 +303,14 @@ export class RefusedRedirect extends Error {
 	}
 }
 
+/** Subscription setup could not open both streams within the peer's current grant. */
+export class StreamCredit extends Error {
+	constructor(cause: DOMException) {
+		super("insufficient bidirectional stream credit", { cause });
+		this.name = "StreamCredit";
+	}
+}
+
 /**
  * The dial and the MoQ handshake together outlived the connect's `timeout` option.
  *

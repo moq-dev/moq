@@ -3,6 +3,7 @@ import { type Getter, race } from "@moq/signals";
 import type { Probe } from "./connection/stats.ts";
 import { transportStats } from "./connection/stats.ts";
 import { transportOf } from "./connection/transport.ts";
+import { StreamCredit } from "./error.ts";
 
 /**
  * The one entry point every stream a session opens goes through.
@@ -282,6 +283,8 @@ export class OpenStreams {
 interface Lines {
 	uni: Line<SendStream>;
 	bi: Line<WebTransportBidirectionalStream>;
+	/** A refusal must never reach an unrelated open willing to wait for credit. */
+	setup: Line<WebTransportBidirectionalStream>;
 	streams: OpenStreams;
 	/** The peer's PROBE estimates, whose RTT stands in for a transport that reports none. */
 	probe?: Getter<Probe>;
@@ -303,6 +306,9 @@ export function lines(quic: WebTransport): Lines {
 	const sampled = (rtt?: Duration) => (rtt?.isZero() ? undefined : rtt);
 	const patience = async () =>
 		sampled((await transportStats(quic)).rtt) ?? sampled(session.probe?.peek().rtt) ?? Duration.millis(100);
+	const rankBi = (stream: WebTransportBidirectionalStream, sendOrder: number) => {
+		(stream.writable as SendStream).sendOrder = sendOrder;
+	};
 	const session: Lines = {
 		uni: new Line(
 			(sendOrder) => quic.createUnidirectionalStream(options(sendOrder)) as Promise<SendStream>,
@@ -311,12 +317,19 @@ export function lines(quic: WebTransport): Lines {
 			},
 			{ streams, patience },
 		),
-		bi: new Line(
-			(sendOrder) => quic.createBidirectionalStream(options(sendOrder)),
-			(stream, sendOrder) => {
-				(stream.writable as SendStream).sendOrder = sendOrder;
-			},
-		),
+		bi: new Line((sendOrder) => quic.createBidirectionalStream(options(sendOrder)), rankBi),
+		setup: new Line(async (sendOrder) => {
+			const immediate = { ...options(sendOrder), waitUntilAvailable: false };
+			try {
+				return await quic.createBidirectionalStream(immediate);
+			} catch (err) {
+				// WebTransport specifies QuotaExceededError. QMux reports NetworkError.
+				if (err instanceof DOMException && (err.name === "QuotaExceededError" || err.name === "NetworkError")) {
+					throw new StreamCredit(err);
+				}
+				throw err;
+			}
+		}, rankBi),
 		streams,
 	};
 	sessions.set(quic, session);

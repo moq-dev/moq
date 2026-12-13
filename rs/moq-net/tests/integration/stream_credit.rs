@@ -1,7 +1,7 @@
 #![cfg(feature = "async")]
 
-//! A peer granting few streams still gets everything asked of it, on each protocol: opens
-//! wait their turn for credit rather than failing.
+//! Group streams wait for credit. Lite-07 refuses a fresh subscription when its
+//! TRACK and SUBSCRIBE cannot both open.
 
 use crate::WithMax as _;
 use crate::support::EveryRange;
@@ -244,15 +244,12 @@ async fn a_reset_group_is_fetched_whole() {
 	}
 }
 
-/// A relay's upstream session out of request credit waits for it rather than refusing: a
-/// subscription past the publisher's credit is served once an earlier one leaves.
+/// On moq-transport the second SUBSCRIBE waits for credit behind SUBSCRIBE_NAMESPACE
+/// and the first SUBSCRIBE.
 #[kio::test]
 async fn a_subscription_past_the_credit_is_served_once_credit_returns() {
-	// lite-07 needs 3: session-long AUTH plus TRACK held until SUBSCRIBE answers, which a
-	// live join on an empty track leaves for its first group.
-	// moq-transport needs 2: SUBSCRIBE_NAMESPACE and the first SUBSCRIBE. The second
-	// subscription waits for the first's credit.
-	for (version, credit) in [("moq-lite-07", 3), ("moq-transport-22", 2)] {
+	for version in ["moq-transport-22", "moq-transport-23"] {
+		let credit = 2;
 		let version: Version = version.parse().unwrap();
 		let publisher = origin(1);
 		let viewer = origin(2);
@@ -311,9 +308,9 @@ async fn a_subscription_past_the_credit_is_served_once_credit_returns() {
 	}
 }
 
-/// Abandoning setup returns credit without ending earlier publishers or their route.
+/// A refused setup can be retried after the active reader releases its credit.
 #[kio::test]
-async fn an_abandoned_setup_returns_credit_with_the_publisher_still_live() {
+async fn a_refused_setup_can_resume_with_the_publisher_still_live() {
 	// lite-07 needs 3: session-long AUTH plus TRACK held until SUBSCRIBE answers, which a
 	// live join on an empty track leaves for its first group.
 	for (version, credit) in [("moq-lite-07", 3)] {
@@ -351,16 +348,11 @@ async fn an_abandoned_setup_returns_credit_with_the_publisher_still_live() {
 			max: Some(Duration::from_secs(30)),
 		})]);
 		let held = remote.track("first").unwrap().subscribe(join).await.unwrap();
-		let mut waiting = Box::pin(remote.track("second").unwrap().subscribe(prefs.clone()));
-		assert!(
-			kio::clock::timeout(Duration::from_secs(5), waiting.as_mut())
-				.await
-				.is_err(),
-			"{version}: the second subscription had no credit to wait for"
-		);
+		let refused = remote.track("second").unwrap().subscribe(prefs.clone()).await;
+		assert!(matches!(refused, Err(moq_net::Error::StreamCredit)));
 
-		drop(waiting);
 		drop(held);
+		crate::support::unwanted(first.demand()).await.unwrap();
 		let waiting = remote.track("third").unwrap().subscribe(prefs);
 		let mut subscriber = kio::clock::timeout(Duration::from_secs(60), waiting)
 			.await
@@ -376,6 +368,7 @@ async fn an_abandoned_setup_returns_credit_with_the_publisher_still_live() {
 		assert_eq!(group.start, 0, "{version}");
 		drop(group);
 		drop(subscriber);
+		crate::support::unwanted(third.demand()).await.unwrap();
 		let mut resumed = remote.track("second").unwrap().subscribe(None).await.unwrap();
 		let group = second.append_next(b"still live".as_slice()).unwrap();
 		group.finish().unwrap();
@@ -689,7 +682,7 @@ async fn a_closing_stream_does_not_rank_a_waiting_group() {
 	}
 }
 
-/// A direct request queued behind the stream limit sees the session end.
+/// A direct request without credit either fails at setup or observes the session end.
 #[kio::test]
 async fn direct_consume_closing_before_credit() {
 	for version in ["moq-lite-06", "moq-lite-07", "moq-transport-22", "moq-transport-23"] {
@@ -698,6 +691,10 @@ async fn direct_consume_closing_before_credit() {
 		let pair = connect_mock(options).await;
 		let direct = pair.client.consume_broadcast("live").unwrap();
 		let mut waiting = std::pin::pin!(direct.track("video").unwrap().subscribe(None));
+		if version == "moq-lite-07" {
+			assert!(matches!(waiting.await, Err(moq_net::Error::StreamCredit)));
+			continue;
+		}
 		assert!(futures::poll!(waiting.as_mut()).is_pending());
 		kio::clock::sim::yield_now().await;
 		pair.client
@@ -715,7 +712,12 @@ async fn direct_consume_closing_before_credit() {
 /// the first group before the next request so its temporary TRACK can retire.
 #[kio::test]
 async fn lite07_subscription_grant_boundary() {
-	let grant = if cfg!(miri) { 4 } else { 10_000 };
+	// The four-stream case exercises the same handoff without 10,000 live tasks in debug builds.
+	let grant = if std::env::var_os("MOQ_FULL_STREAM_GRANT").is_some() {
+		10_000
+	} else {
+		4
+	};
 	let publisher = origin(1);
 	let viewer = origin(2);
 	let broadcast = publisher
@@ -755,10 +757,13 @@ async fn lite07_subscription_grant_boundary() {
 		let result = kio::clock::timeout(Duration::from_secs(5), pending)
 			.await
 			.unwrap_or_else(|_| panic!("subscription {} stalled with {grant} bidi streams", i + 1));
-		if i + 1 == grant {
-			let err = result.err().expect("subscription exceeded the grant");
-			assert!(err.to_string().contains("stream credit"), "{err}");
-			return;
+		if i >= grant - 2 {
+			assert!(
+				matches!(result, Err(moq_net::Error::StreamCredit)),
+				"subscription {}",
+				i + 1
+			);
+			continue;
 		}
 		let mut subscriber = result.unwrap();
 		kio::clock::timeout(Duration::from_secs(5), subscriber.recv_group())
