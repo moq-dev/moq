@@ -4,9 +4,10 @@
 
 Decided 2026-12-13 (maintainer, on
 [moq-dev/moq#11571](https://github.com/moq-dev/moq/pull/11571#issuecomment-7679452616)):
-a lite-07 read of one held group is accepted at its current cost, about 1.0M
-instructions per group on the relay backend against lite-06 FETCH's 455k to
-643k. Rejected: specializing the shared cursor for one exact position, and
+the accepted cost of reading one held group per request in `fetch_range`
+is 548k to 1.12M instructions per group across relay topologies. The two
+historical lite-06 FETCH samples below cost 455k and 643k. The maintainer
+rejected specializing the shared cursor for one exact position and
 redesigning it.
 
 - **Protocol cost, accepted.** lite-07 has no FETCH: it asks for a held group
@@ -26,12 +27,15 @@ redesigning it.
   subscription pays them.
 
 Swole sim instructions per group read (round total over viewers times burst),
-relay backend at `06312c8703`, lite-07. The lite-06 column is
+lite-07 relay backend at
+[06312c8703](https://github.com/moq-dev/moq/commit/06312c8703853ecac34633956180dc33d1ea3829)
+with the [session benchmark changes from moq-dev/moq#11625](https://github.com/moq-dev/moq/pull/11625)
+applied. The base revision alone has no span benchmark. The lite-06 column is
 [moq-dev/moq#11571](https://github.com/moq-dev/moq/pull/11571)'s historical
 sweep on
 [35e6841f4f](https://github.com/moq-dev/moq/commit/35e6841f4fdd52d025490d7e8a2d0af40609c7f2).
 
-| Shape (publishers / viewers / burst or frames) | `fetch_range` | `fetch_span` | lite-06 FETCH |
+| Shape (publishers / viewers / burst) | `fetch_range` | `fetch_span` | lite-06 FETCH |
 | --- | ---: | ---: | ---: |
 | 1 / 1 / burst 2 | 1,005,716 | 703,299 | |
 | 1 / 1 / burst 16 | 1,026,737 | 355,456 | |

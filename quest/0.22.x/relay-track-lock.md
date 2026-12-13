@@ -58,7 +58,8 @@ Approach, in order of reach:
   (`rs/moq-net/src/model/track/admits.rs`) moves from its placeholder to its
   cursor without the redundant `Admits` lock round trips each step takes now.
 
-These three are also most of a lite-07 bounded read's accidental cost:
+Coalescing passes, registering lazily and counting admission once also
+address most of a lite-07 bounded read's accidental cost:
 [moq-dev/moq#11571](https://github.com/moq-dev/moq/pull/11571) measured each
 exact one-group `SUBSCRIBE` through the full `TrackRun` setup, and the rest
 is accepted in

@@ -973,8 +973,8 @@ impl<B: Backend> Room<B> {
 			}
 		}
 		let mut bytes = 0;
-		// A fetching viewer asks for each group independently; a subscription reads them
-		// round-robin, so no subscription's backlog waits on another's being read.
+		// A fetching viewer reads the whole burst in one pass, by group or as a span.
+		// Live subscriptions take turns so one backlog never delays another.
 		let passes = if self.shape.fetch.is_some() {
 			1
 		} else {
