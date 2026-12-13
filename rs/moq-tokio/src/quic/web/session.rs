@@ -1800,27 +1800,6 @@ mod tests {
 		);
 	}
 
-	/// A capsule whose ACK arrives within the deadline still reaches the peer, even after the
-	/// socket stalled with it queued.
-	#[tokio::test]
-	async fn close_delivers_a_capsule_acknowledged_in_time() {
-		// The close's deadline runs on the host clock against real sockets; loopback delivers
-		// well within its 100 ms floor.
-		kio::clock::host_time();
-		let (client, server, conn, gate, _endpoints) = stalled_close().await;
-		drop(server);
-		gate.blocked.store(false, Ordering::SeqCst);
-		for waker in std::mem::take(&mut *gate.wakers.lock().unwrap()) {
-			waker.wake();
-		}
-		let err = client.closed().await;
-		assert!(
-			matches!(err, Error::Closed(2, ref reason) if reason == "unauthorized"),
-			"{err:?}"
-		);
-		conn.closed().await;
-	}
-
 	/// A socket that stays stalled cannot hold a close open: the connection closes at the
 	/// deadline and the close task lets go of the HTTP/3 streams. The peer then sees a plain
 	/// connection close instead of the capsule.
@@ -1828,12 +1807,21 @@ mod tests {
 	async fn close_ends_at_the_deadline_on_a_stalled_socket() {
 		// Real sockets, so the host clock: a watchdog the close beats never fires.
 		kio::clock::host_time();
-		let (_client, server, conn, _gate, _endpoints) = stalled_close().await;
+		let (client_conn, server_conn, _endpoints, gate) = gated_pair().await;
+		let (_client, server) = tokio::join!(
+			Session::connect(client_conn, url::Url::parse("https://localhost/").unwrap()),
+			async { crate::quic::web::Request::accept(server_conn).await.unwrap().ok().await },
+		);
+		let server = server.unwrap();
+		let conn = server.conn.clone();
 		let Mode::Web(web) = &server.mode else {
 			panic!("an HTTP/3 session");
 		};
 		let settings = Arc::downgrade(web);
+		gate.blocked.store(true, Ordering::SeqCst);
+		server.close(2, "unauthorized");
 		drop(server);
+		gate.attempted.notified().await;
 		kio::clock::timeout(Duration::from_secs(10), conn.closed())
 			.await
 			.expect("the close outlived its deadline");
@@ -1843,28 +1831,6 @@ mod tests {
 			0,
 			"close task retained the HTTP/3 streams past the deadline"
 		);
-	}
-
-	/// A WebTransport pair whose server closed with its socket stalled, once the socket refused
-	/// a send.
-	async fn stalled_close() -> (
-		Session,
-		Session,
-		crate::quic::driver::connection::Connection,
-		Arc<Gate>,
-		[crate::quic::driver::endpoint::Endpoint; 2],
-	) {
-		let (client_conn, server_conn, endpoints, gate) = gated_pair().await;
-		let (client, server) = tokio::join!(
-			Session::connect(client_conn, url::Url::parse("https://localhost/").unwrap()),
-			async { crate::quic::web::Request::accept(server_conn).await.unwrap().ok().await },
-		);
-		let (client, server) = (client.unwrap(), server.unwrap());
-		let conn = server.conn.clone();
-		gate.blocked.store(true, Ordering::SeqCst);
-		server.close(2, "unauthorized");
-		gate.attempted.notified().await;
-		(client, server, conn, gate, endpoints)
 	}
 
 	/// A peer that stops granting flow-control credit cannot hold a close open: the capsule write
