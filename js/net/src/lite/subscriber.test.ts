@@ -697,6 +697,10 @@ test("a lite-07 region granted under a wider prefix syncs at the next answer", a
 	expect(everything.synced.peek()).toBe(true);
 	expect(a.synced.peek()).toBe(true);
 
+	const duplicate = subscriber.routes(Path.from("a"));
+	await settle();
+	expect(duplicate.synced.peek()).toBe(true);
+	duplicate.close();
 	a.close();
 	b.close();
 	everything.close();

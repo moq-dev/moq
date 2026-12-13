@@ -264,7 +264,7 @@ export class Routed {
 		const previous = this.#granted;
 		this.#regrant();
 		if ((changed || previous !== this.#granted) && this.#desired) {
-			this.#desired = undefined;
+			if (changed) this.#desired = undefined;
 			// Reconsider deferred SYNCEDs once per burst even if the wire is busy.
 			if (this.#editing?.kind === "sent") queueMicrotask(() => this.#release());
 		}
