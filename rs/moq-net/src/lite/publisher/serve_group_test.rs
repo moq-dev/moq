@@ -1717,7 +1717,11 @@ fn lite_run(
 		lite::Range::span(Some(0), 0, None, None)
 	};
 	let bounds = Bounds::new(&[start_range], None);
-	(TrackRun::new(ctx, track, bounds, 0, (steer, Steerings::default())), writer, log)
+	(
+		TrackRun::new(ctx, track, bounds, 0, (steer, Steerings::default())),
+		writer,
+		log,
+	)
 }
 
 /// [`lite07_run`] with the SUBSCRIBE asking for `ranges` on `track`.
@@ -3334,7 +3338,11 @@ fn lite07_policy_run(
 		crate::transport::boxed::SendStream::new(SinkSend::new(log.clone())),
 		Version::Lite07,
 	);
-	(TrackRun::new(ctx, subscriber, bounds, 0, (steer_tx, steerings)), writer, log)
+	(
+		TrackRun::new(ctx, subscriber, bounds, 0, (steer_tx, steerings)),
+		writer,
+		log,
+	)
 }
 
 /// A live join at `priority` and `order` whose groups go stale `max` behind the edge,
@@ -4282,7 +4290,11 @@ async fn lite07_retiring_a_range_moves_the_in_flight_groups_it_covered() {
 		log.groups(),
 		[(0, crate::priority::group(7, 0)), (1, crate::priority::group(2, 0))]
 	);
-	assert_eq!(log.joins(), [(0, 0), (0, 1)], "the retired range's group falls to the one left");
+	assert_eq!(
+		log.joins(),
+		[(0, 0), (0, 1)],
+		"the retired range's group falls to the one left"
+	);
 }
 
 /// A retune changes only a resolved time range's policy: the range keeps the group it

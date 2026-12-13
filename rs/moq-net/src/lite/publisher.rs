@@ -4701,7 +4701,10 @@ impl TrackRun {
 				retuned,
 			} => self.edit(retired, added, retuned),
 			lite::Applied::Replace(ranges) => {
-				debug_assert!(self.steerings.ranges.is_empty(), "only lite-07 ranges steer by Range ID");
+				debug_assert!(
+					self.steerings.ranges.is_empty(),
+					"only lite-07 ranges steer by Range ID"
+				);
 				let legacy = Bounds::legacy(self.ctx.version, upd.max_delay);
 				self.replace_ranges(ranges, legacy).then(Vec::new)
 			}
@@ -6719,7 +6722,11 @@ impl UpdateBench {
 			this._inflight.push(group);
 		}
 		this.settle();
-		assert_eq!(this.run.children.len() as u64, Self::INFLIGHT.min(ranges), "every group streams");
+		assert_eq!(
+			this.run.children.len() as u64,
+			Self::INFLIGHT.min(ranges),
+			"every group streams"
+		);
 		this
 	}
 
