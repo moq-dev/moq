@@ -92,6 +92,7 @@ NEGOTIATED4 = "rs/kuic/benches/endpoint.rs::endpoint_handshake::plaintext_negoti
 LEASE = "rs/kuic/benches/receive.rs::receive_lease_counted[read/streams_1/packets_2]"
 LEASE_NEGOTIATED = "rs/kuic/benches/receive.rs::receive_lease_counted_negotiated[read/streams_1/packets_2]"
 LEASE_NEGOTIATED4 = "rs/kuic/benches/receive.rs::receive_lease_counted_negotiated4[read/streams_1/packets_2]"
+LEASE_BACKUP = "rs/kuic/benches/receive.rs::receive_lease_counted_negotiated4_backup[read/streams_1/packets_2]"
 
 
 class Negotiated(unittest.TestCase):
@@ -103,6 +104,7 @@ class Negotiated(unittest.TestCase):
         self.assertEqual(kuic.one_path(NEGOTIATED4), HANDSHAKE)
         self.assertEqual(kuic.one_path(LEASE_NEGOTIATED), LEASE)
         self.assertEqual(kuic.one_path(LEASE_NEGOTIATED4), LEASE)
+        self.assertEqual(kuic.one_path(LEASE_BACKUP), LEASE)
         self.assertIsNone(kuic.one_path(HANDSHAKE))
         self.assertIsNone(kuic.one_path(LEASE))
 
@@ -125,6 +127,12 @@ class Negotiated(unittest.TestCase):
         self.assertTrue(result["receive_lease_counted_negotiated4[read/streams_1/packets_2]"].miss)
         result = self.judge({LEASE: (1000, 1000), LEASE_NEGOTIATED4: (None, 1080)})
         self.assertFalse(result["receive_lease_counted_negotiated4[read/streams_1/packets_2]"].miss)
+
+    def test_a_row_with_a_backup_open_keeps_the_per_packet_budget(self):
+        result = self.judge({LEASE: (1000, 1000), LEASE_BACKUP: (None, 1081)})
+        self.assertTrue(result["receive_lease_counted_negotiated4_backup[read/streams_1/packets_2]"].miss)
+        result = self.judge({LEASE: (1000, 1000), LEASE_BACKUP: (None, 1080)})
+        self.assertFalse(result["receive_lease_counted_negotiated4_backup[read/streams_1/packets_2]"].miss)
 
     def test_a_negotiated_row_pairs_with_its_one_path_row_at_the_head(self):
         result = self.judge({HANDSHAKE: (1000, 1005), NEGOTIATED: (None, 1085)})

@@ -32,4 +32,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Track lock passes](/quest/m3/relay-track-lock.md) - earlier pull-path lock reduction
+- [Track lock passes](/quest/0.22.x/relay-track-lock.md) - earlier pull-path lock reduction

@@ -6,7 +6,7 @@ In `@moq/net`, a reader that drains N separate drop runs together (a plain reade
 
 ## Plan
 
-Decided 2026-12-03 (maintainer, `/quest-import`): ✅ plan in m3 (rejected: close and wait for [rs2ts-js](/quest/m5/rs2ts-js.md); the cost is peer-controlled and has no small cap).
+Decided 2026-12-03 (maintainer, `/quest-import`): ✅ plan in m3 (rejected: close and wait for [rs2ts-js](/quest/parked/rs2ts-js.md); the cost is peer-controlled and has no small cap).
 
 Where the cost is (checked on `main` at `8bb6965325`):
 - `Reader.#tryDrop` in `js/net/src/resume.ts` returns one run per call. Each call re-filters `#drops`, walks it, and copies it again through `removeRun` (`js/net/src/internal.ts`). So draining N runs is O(N²).

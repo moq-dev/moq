@@ -5,7 +5,7 @@
 Patch-safe additive work for the `0.22` line (no public API breaks and no wire
 changes): downstream additive features, scale, telemetry, peripherals, active
 correctness, formal verification, fuzzing, simulation, UX quality, agent
-guardrails, `cut-gate/`, recurring audits, and relay/transport performance.
+guardrails, recurring audits, and relay/transport performance.
 
 ## Plan
 

@@ -24,7 +24,7 @@ generator never counted.
   publisher opened their streams. The relay used less CPU in those rounds (1.9
   to 2.8 cores) than in clean ones (4.1 to 4.2), so it stops draining its one
   socket rather than running out of CPU.
-  [Relay receive backlog](/quest/m3/relay-receive-backlog.md) owns the cause.
+  [Relay receive backlog](/quest/0.22.x/relay-receive-backlog.md) owns the cause.
 
 Read in key order, the backlog mostly shows as late groups and a lower
 delivered rate rather than as `loss_pct`. QUIC retransmits what the kernel
@@ -143,7 +143,7 @@ lock per drop poll, reading the revision that says whether a stale run
 received from upstream may be gone even when the reader held none;
 [moq-dev/moq#8979](https://github.com/moq-dev/moq/pull/8979) skips that read
 when nothing was received. The rest is accepted for the cut as the cost of drop
-forwarding and fills; [Track lock passes](/quest/m3/relay-track-lock.md)
+forwarding and fills; [Track lock passes](/quest/0.22.x/relay-track-lock.md)
 plans cutting it.
 
 All runs on `fedora` (32 CPUs, shared: one-minute load 24 to 66), `release`

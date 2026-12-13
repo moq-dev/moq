@@ -16,6 +16,7 @@ use crate::support;
 	reason = "shared benchmark measures host time"
 )]
 pub fn run(pending: usize, ready: usize, iterations: u64) -> Duration {
+	kio::clock::host_time();
 	let mut worker = Worker::new(Config::default()).expect("worker");
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");

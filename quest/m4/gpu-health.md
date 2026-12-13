@@ -19,14 +19,14 @@ Those are the caller's.
 Decided 2026-10-05 in moq.pro's quest audit: vendor-neutral now, not
 NVIDIA-scoped. Reason: the external GPU surface (#4975),
 Vulkan Video encode, and
-[VA-API import](/quest/m5/vaapi-vulkan-import.md) make AMD and Intel encode
+[VA-API import](/quest/parked/vaapi-vulkan-import.md) make AMD and Intel encode
 first-class, so an NVML-shaped API would be rewritten once they land.
 moq.pro's transcode admission shipped a local NVML adapter for NVIDIA on
 2026-11-13 and moved its upstream adoption to m3 (only needed once non-NVIDIA
 GPUs are added), so this quest moved from m3 to m4 on 2026-11-26.
 
 Decided 2026-10-05: the surface carries the render node's `dev_t` wherever
-one exists, which [VA-API import](/quest/m5/vaapi-vulkan-import.md) opens.
+one exists, which [VA-API import](/quest/parked/vaapi-vulkan-import.md) opens.
 NVIDIA's device UUID maps to its node through `VK_EXT_physical_device_drm`.
 The external GPU surface (#4975) carries that identity as
 `frame::vulkan::Device { device_uuid, driver_uuid, render_node: Option<u64> }`.
@@ -137,4 +137,4 @@ Public API: a device capacity and health snapshot in moq-video. Wire: none.
 
 ## Related
 
-- [VA-API encodes an external Vulkan image](/quest/m5/vaapi-vulkan-import.md) - picks a render node by the surface's `dev_t`
+- [VA-API encodes an external Vulkan image](/quest/parked/vaapi-vulkan-import.md) - picks a render node by the surface's `dev_t`
