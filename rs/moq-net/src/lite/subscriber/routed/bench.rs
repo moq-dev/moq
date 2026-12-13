@@ -94,6 +94,7 @@ impl ClaimBench {
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
 			announce_bytes: Default::default(),
+			tracks: Default::default(),
 			viewers: Default::default(),
 		});
 		let mut routed = Routed::new(&subscriber, 1, &Permit::default(), None, None).expect("a session files");

@@ -367,6 +367,8 @@ impl Launch {
 		let announces =
 			crate::session::Slots::new(limits.announces).with_stats(subscribe.stats(), crate::stats::Cap::Announces);
 
+		let tracks = crate::session::Slots::new(limits.tracks);
+
 		let control = Control::new(client);
 		// Send SETUP and retain its writer for the session's lifetime. Only a failure
 		// ends the session; the other halves report how it closed.
@@ -419,6 +421,7 @@ impl Launch {
 		.with_auth(auth.clone());
 
 		subscriber.announces = announces;
+		subscriber.tracks = tracks;
 
 		// When the peer's SETUP was pre-read (a gated server accept), monitor GOAWAY on
 		// that stream here; otherwise `Unis` does it when the SETUP arrives on the wire.
