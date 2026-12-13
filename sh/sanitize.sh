@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Build c/moq or cpp/moq and its probe under AddressSanitizer, LeakSanitizer, and
-# UndefinedBehaviorSanitizer (Linux), run the probe, and prove each sanitizer still fires on a
-# negative control (moq/test/sanitize.c or .cpp). Nightly and the release checks run it.
+# UndefinedBehaviorSanitizer (Linux), run the probe, and prove each sanitizer still fires on one
+# of the probe's negative controls (its `fault` modes). Nightly runs it.
 #
 # The C and C++ wrapper sources are instrumented; the moq-ffi staticlib is not. moq-ffi
 # allocates through the system allocator, which the sanitizer runtime linked into the probe
-# intercepts, so LSan still sees a leaked Rust object behind a dropped handle (the leak control
-# proves it) without a nightly toolchain or a second Rust build.
+# intercepts, so LSan also tracks the Rust objects behind a handle without a nightly toolchain
+# or a second Rust build.
 set -euo pipefail
 
 usage="usage: $0 c|cpp"
@@ -24,10 +24,6 @@ if [[ "$(uname -s)" != Linux ]]; then
     echo "sanitize: Linux only (LeakSanitizer)" >&2
     exit 1
 fi
-command -v pkg-config >/dev/null 2>&1 || {
-    echo "sanitize: pkg-config not on PATH" >&2
-    exit 1
-}
 
 cmake_command=(cmake)
 if command -v mbx >/dev/null 2>&1; then
@@ -93,22 +89,11 @@ for probe in "${probes[@]}"; do
     "$build/test/$probe"
 done
 
-pc="$prefix/lib/pkgconfig/moq-$lang.pc"
-# Assigned first: set -e ignores a failing substitution inside a command's arguments.
-pc_flags=$(pkg-config --cflags --libs "$pc")
-# shellcheck disable=SC2086 # flags are flag lists.
-if [[ "$lang" == c ]]; then
-    "${CC:-cc}" -std=c11 $flags -o "$build/control" moq/test/sanitize.c $pc_flags
-else
-    "${CXX:-c++}" -std=c++17 -fno-exceptions -fno-rtti $flags -o "$build/control" moq/test/sanitize.cpp \
-        "$wrapper" $pc_flags
-fi
-
-# Runs a control that must exit with `want`, hiding the report it is expected to print.
+# Runs a probe fault that must exit with `want`, hiding the report it is expected to print.
 control() {
     local want=$1 mode=$2 status=0
     local log="$build/control-$mode-$want.log"
-    "$build/control" "$mode" >"$log" 2>&1 || status=$?
+    "$build/test/probe" "$mode" >"$log" 2>&1 || status=$?
     if [[ "$status" != "$want" ]]; then
         cat "$log" >&2
         echo "sanitize: control '$mode' under ASAN_OPTIONS=$ASAN_OPTIONS exited $status, want $want" >&2
