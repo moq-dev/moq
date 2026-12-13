@@ -124,4 +124,4 @@ export interface Session {
 }
 
 /** A session this library opened, which always consumes broadcasts directly. @internal */
-export type Established = Session & Required<Pick<Session, "consumeBroadcast">>;
+export type Opened = Session & Required<Pick<Session, "consumeBroadcast">>;
