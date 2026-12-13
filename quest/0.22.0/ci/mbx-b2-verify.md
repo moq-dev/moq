@@ -118,4 +118,4 @@ through the maintainer's agent Chrome.
 
 ## Required
 
-- [R2's Rust cache is torn down](/quest/m3/ci/mbx-b2.md) - lands only once a scheduled Nightly hits B2
+- [R2's Rust cache is torn down](/quest/0.22.0/ci/mbx-b2.md) - lands only once a scheduled Nightly hits B2

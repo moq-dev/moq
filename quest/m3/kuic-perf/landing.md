@@ -47,7 +47,7 @@ Guidance, for the implementer to confirm against the tree:
   landing touched their code.
 - **Where it runs.** Decided 2026-12-07 (maintainer, `/quest-plan` backlog
   audit): ✅ run on the generic `public` runner pool (per
-  [ci/README.md](/quest/m3/ci/README.md)'s 2026-12-06 rule banning per-repo
+  [ci/README.md](/quest/0.22.0/ci/README.md)'s 2026-12-06 rule banning per-repo
   pinned runners) rather than pinning a dedicated repository runner (rejected:
   pinning a dedicated per-repo runner; deleting this quest in favor of
   `batch-count.md` alone). Instruction builds export `MBX_DISABLE=1`

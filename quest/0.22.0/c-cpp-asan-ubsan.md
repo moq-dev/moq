@@ -18,7 +18,7 @@ Implementation guidance:
 - Add sanitizer check recipes in `c/justfile` and `cpp/justfile` (or a sanitizer mode in `sh/c/check.sh` and `sh/cpp/check.sh`) that compile and link the C and C++ probes (and the `c/moq` and `cpp/moq` wrapper sources) with `-fsanitize=address,undefined -fno-omit-frame-pointer` (LSan enabled by default on Linux) against the `moq-ffi` library, failing loudly on any ASan, LSan, or UBSan error.
 - Decide cleanly how the sanitizer runtime links across the C/C++ consumer and Rust `moq-ffi` staticlib (either instrumenting `moq-ffi` with `-Zsanitizer=address` on nightly when needed for Rust-side allocations, or linking Clang/GCC's ASan+LSan+UBSan runtime cleanly around C/C++ callers and verifying with a negative-control leak and out-of-bounds read test that both ASan and LSan fire).
 - Fix any real leaks or UB surfaced in `c/moq`, `cpp/moq`, or `moq-ffi` rather than suppressing them; if an external native dependency (such as OpenH264 or aws-lc) requires a narrow LSan suppression, document the exact symbol and reason in a checked-in `.supp` file.
-- Wire the new sanitizer lane into `.github/workflows/nightly.yml` (on Linux) and update `/quest/m3/ci/release-checks.md` / `.github/workflows/release-checks.yml` (whichever is live) and `/quest/m3/ci/nightly-batch.md` so it runs as a batch and release-check member.
+- Wire the new sanitizer lane into `.github/workflows/nightly.yml` (on Linux) and update `/quest/0.22.0/ci/release-checks.md` / `.github/workflows/release-checks.yml` (whichever is live) and `/quest/0.22.0/ci/nightly-batch.md` so it runs as a batch and release-check member.
 
 Public API: none. Wire: none.
 
@@ -30,5 +30,5 @@ Public API: none. Wire: none.
 
 - [Run ThreadSanitizer on moq-ffi, moq-audio, moq-transcode, and moq-relay](/quest/0.22.x/tsan-ffi-media-relay.md) - sibling TSan coverage excluding retiring `rs/libmoq`
 - [Switch moq's bindings to rust2's exporter](/quest/0.23/ffi-exporter.md) - replaces UniFFI C/C++ bindings; this sanitizer lane carries over
-- [Every release candidate runs moq's release checks](/quest/m3/ci/release-checks.md) - release-check membership
-- [Nightly batches scoped to what changed](/quest/m3/ci/nightly-batch.md) - batch vs weekly tier placement
+- [Every release candidate runs moq's release checks](/quest/0.22.0/ci/release-checks.md) - release-check membership
+- [Nightly batches scoped to what changed](/quest/0.22.0/ci/nightly-batch.md) - batch vs weekly tier placement
