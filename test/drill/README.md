@@ -125,21 +125,6 @@ handshake, which can go quiet for seconds between a client's backed-off
 retransmits. The simulated paths have no such silence, so its relays take the
 clients' 2s.
 
-### Simulated cluster lane
-
-The cluster drills' gating lane runs on kio's QUIC simulator
-(`moq_tokio::quic::driver::sim`), as `rs/moq-relay/tests/integration/quic_sim.rs`
-does: each relay serves a relay `Connection` per session on its own simulated
-host, the edge's cluster dials the origin from another, and the publisher and
-subscriber bind on hosts of their own, every path clean. The whole drill runs on
-`kio::clock::sim`, whose clock only advances once every task is idle.
-
-Every session in these drills runs a 2s idle timeout. On the host clock, a
-runner stalling one relay's runtime that long idles out a healthy peer link,
-and the edge withdraws the route with the link up. Simulated time cannot
-advance during a host stall. Each run draws a fresh schedule seed and
-prints `KIO_SIM_SEED=...` on failure to replay it.
-
 It is a datagram relay, not an HTTP or TCP proxy, neither of which can impair
 QUIC. It needs no capabilities, works the same on macOS and Linux, and touches
 nothing on the host; QUIC is indifferent to the extra hop.
@@ -192,6 +177,32 @@ cargo run -p moq-shaper -- --listen 127.0.0.1:4444 --target 127.0.0.1:4443 \
 Kernel-real impairment (`netem` in a network namespace) is deliberately not
 used: it is Linux only, needs `CAP_NET_ADMIN`, and the drills grade the
 protocol's reaction to loss and delay, not the kernel's rendering of them.
+
+### Simulated cluster lane
+
+The cluster drills' gating lane runs on kio's QUIC simulator
+(`moq_tokio::quic::driver::sim`), as `rs/moq-relay/tests/integration/quic_sim.rs`
+does: each relay serves a relay `Connection` per session on its own simulated
+host, the edge's cluster dials the origin from another, and the publisher and
+subscriber bind on hosts of their own, every path clean. The whole drill runs on
+`kio::clock::sim`, whose clock only advances once every task is idle.
+
+Every session in these drills runs a 2s idle timeout. On the host clock, a
+runner stalling one relay's runtime that long idles out a healthy peer link,
+and the edge withdraws the route with the link up. Simulated time cannot
+advance during a host stall. Each run draws a fresh schedule seed and
+prints `KIO_SIM_SEED=...` on failure to replay it.
+
+The lane builds only with moq-relay's `test-support` feature, which the gate's
+workspace build turns on and `just test drill` passes; a build without it, such
+as `just rs windows-test`, runs every other drill's loopback lane and skips
+this one.
+
+What it leaves to the nightly impaired lane: the relays here are a cluster and
+a relay `Connection` per accepted session, not `Relay::run` built from a
+`Config`, so the binary's config, listener, and cluster wiring run only on real
+sockets. The edge's peer dials share one fixed port, since the simulator cuts a
+path per address pair, so only the impaired lane redials from a fresh port.
 
 ## Sensitivity
 
