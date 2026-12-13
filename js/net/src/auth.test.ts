@@ -484,7 +484,10 @@ describe.each([Lite.ALPN_07])("%s", (protocol) => {
 		server.abort();
 	});
 
-	test("a session-gone reset after a grant keeps it for the close to end", async () => {
+	test.each([
+		["its own handle", undefined],
+		["a shared handle", () => new Handle()],
+	])("a session-gone reset after a grant keeps it for the close to end, on %s", async (_, shared) => {
 		// A browser hears a closing WebTransport session's streams reset with WT_SESSION_GONE,
 		// reported as code 0, before the close itself arrives.
 		const gone = new StreamError(0 as StreamCode, {
@@ -502,7 +505,7 @@ describe.each([Lite.ALPN_07])("%s", (protocol) => {
 			return original.call(this, stream);
 		});
 		const warned = spyOn(console, "warn").mockImplementation(() => {});
-		const { client, server } = await connect({ publish: new OriginProducer(), protocol });
+		const { client, server } = await connect({ publish: new OriginProducer(), protocol, auth: shared?.() });
 		try {
 			await settles(() => replied.size === 2);
 			for (let i = 0; i < 10; i++) await yieldNow();

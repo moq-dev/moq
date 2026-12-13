@@ -1074,10 +1074,16 @@ export class AuthSession {
 				presented.stream?.abort(cancel());
 				closed = transportClosed(err);
 				// A browser hears a closing session's streams reset before the close itself, the
-				// same as a peer's code-0 reset. A session's own handle would end the token and
-				// empty the grant before the close arrives, so it keeps the grant for the session's
-				// close to end instead. Before any reply, a reset is a peer that predates AUTH.
-				if (answered && this.#state.own && !presented.withdrawn && !presented.ended && wire.gone(err)) {
+				// same as a peer's code-0 reset. A token only this session presents (its own handle's,
+				// or the connection credential) would end and empty the grant before the close
+				// arrives, so it keeps the grant for the session's close to end instead. Before any reply, a reset is a peer that predates AUTH.
+				if (
+					answered &&
+					(this.#state.own || presented.setup) &&
+					!presented.withdrawn &&
+					!presented.ended &&
+					wire.gone(err)
+				) {
 					presented.stream = undefined;
 					return;
 				}
