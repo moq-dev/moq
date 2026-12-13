@@ -108,7 +108,7 @@ test("an endpoint does not trim media resumed in a later group", () => {
 	expect(terminal.span({ timestamp: 5_000_000, sampleRate: 48_000, numberOfFrames: 960 }).frames).toBe(960);
 });
 
-test("an end opening a later group restarts the encoder, reapplying Opus pre-skip", () => {
+test("an end opening a later group starts a fresh codec epoch, reapplying Opus pre-skip", () => {
 	const terminal = new Terminal();
 	terminal.clear(312);
 	update(terminal, frame(0n, 0));
