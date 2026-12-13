@@ -29,16 +29,19 @@ impl<T> ById<T> {
 		}
 	}
 
-	pub fn insert(&mut self, id: u64, value: T) {
-		*self = match std::mem::take(self) {
-			Self::Empty => Self::One(id, value),
-			Self::One(key, _) if key == id => Self::One(id, value),
-			Self::One(key, old) => Self::Many(BTreeMap::from([(key, old), (id, value)])),
+	/// Like [`BTreeMap::insert`], returning the value `id` held before.
+	pub fn insert(&mut self, id: u64, value: T) -> Option<T> {
+		let (next, replaced) = match std::mem::take(self) {
+			Self::Empty => (Self::One(id, value), None),
+			Self::One(key, old) if key == id => (Self::One(id, value), Some(old)),
+			Self::One(key, old) => (Self::Many(BTreeMap::from([(key, old), (id, value)])), None),
 			Self::Many(mut map) => {
-				map.insert(id, value);
-				Self::Many(map)
+				let replaced = map.insert(id, value);
+				(Self::Many(map), replaced)
 			}
 		};
+		*self = next;
+		replaced
 	}
 
 	pub fn remove(&mut self, id: &u64) -> Option<T> {

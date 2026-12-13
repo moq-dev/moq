@@ -3060,14 +3060,12 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				self.sources.get(&claim).map(|source| Next::Local(source.peer))
 			}
 			// The best route whose neighbour holds the claim: one that has yet to hear it
-			// would refuse the request.
+			// would refuse the request. Without a covering claim of `origin` there is no
+			// filing to serve it from, so it goes nowhere.
 			false => {
-				match (self.eligible(origin, path, identity)).or_else(|| self.named(origin, path, identity, asker)) {
-					Some(claim) => self.lead(origin, &claim, asker).map(Next::Via),
-					None => (self.best.get(&origin))
-						.filter(|best| Some(best.via) != asker)
-						.map(|best| Next::Via(best.via)),
-				}
+				let claim =
+					(self.eligible(origin, path, identity)).or_else(|| self.named(origin, path, identity, asker))?;
+				self.lead(origin, &claim, asker).map(Next::Via)
 			}
 		}
 	}
