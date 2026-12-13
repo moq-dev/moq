@@ -524,7 +524,7 @@ fn a_configured_credential_replaces_a_lone_empty_jwt() {
 			"https://relay.example.com/room?x=1&jwt=&y=%2F",
 			"https://relay.example.com/room?x=1&y=%2F&jwt=a",
 		),
-		// Duplicates and an escaped key stay, so the service still refuses them.
+		// Duplicates stay, so the service still refuses them; a lone escaped key is the lone `jwt`.
 		(
 			"https://relay.example.com/room?jwt=&jwt=",
 			"https://relay.example.com/room?jwt=&jwt=&jwt=a",

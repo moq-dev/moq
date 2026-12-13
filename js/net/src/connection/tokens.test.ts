@@ -38,6 +38,10 @@ test("a configured credential replaces a lone empty jwt", () => {
 		expect(dial.url.href).toBe(expected);
 		expect(dial.setup).toBe("a");
 	}
+	// A non-empty one anywhere is the URL's own credential, as Rust reads it.
+	expect(credential(new URL("https://relay.example.com/room?jwt=&jwt=peer"), ["a"], URL_CARRIED).connection).toBe(
+		"peer",
+	);
 	// The WebSocket fallback's own empty jwt gives way to the primary's credential too.
 	const ws = fallback(
 		new URL("https://relay.example.com/room?jwt=p"),
