@@ -15,6 +15,10 @@ Browsers and every other egress keep their controller.
 Without the extension, `Gcc` and `Scream` fall back to BBR3 (or their RTT-only
 delay signal where supported).
 
+BBR3's `delay_bound` mode is weighed in the same comparison as an opt-in
+alternative, then either graduates out of `lab` as an opt-in selection or is
+deleted; `CongestionControl::Kbr`'s default stays RTT-only either way.
+
 ## Plan
 
 Decided with the maintainer on 2026-10-17 (the 2026-10-08 shrink to a bare
@@ -22,8 +26,9 @@ spike assumed no consumer; teleoperation uplinks are one):
 
 - Native publisher ingest for `Gcc` and `Scream`. Chrome's quiche can parse the
   frame but never negotiates it, so browser egress gains nothing, and browser
-  publishers run Chrome's controller. Relays never request receive
-  timestamps, so relay egress ACKs stay unchanged. (Historical note: on
+  publishers run Chrome's controller. Relays on the default `Kbr` request no
+  receive timestamps, so their egress ACKs stay unchanged (a relay set to
+  `gcc` or `scream` would request them). (Historical note: on
   2026-12-08 the maintainer superseded this for default
   `CongestionControl::Kbr`, auto-requesting timestamps on clients and relays,
   and reversed that on 2026-12-13, below.)
@@ -168,6 +173,14 @@ Remaining work once the candidates finish:
   `transport::Config::receive_timestamps` stayed off by default while awaiting
   controller graduation; superseded on 2026-12-08 by factory-driven auto-enable
   for `Gcc` and `Scream`.)
+- Evaluate `bbr3::delay_bound` as an opt-in mode in the same shared comparison
+  and sender models, after resolving the two items still open from
+  [moq-dev/moq#7544](https://github.com/moq-dev/moq/pull/7544): trim
+  `ProbeBW_UP`'s short transient queues, and explain or fix why post-drop
+  utilization fell to 80% on `cellular-step` and `cellular-deep` where BBR3
+  gets 98%. Then graduate it out of `lab` as an opt-in selection (the selector's
+  shape is an implementation choice) or delete it, recording which and why;
+  it never becomes `Kbr`'s default (decided 2026-12-13, below).
 - Wire the `Gcc` and `Scream` moq-shaper runs into the nightly so a regression in
   queuing delay shows up.
 - SCReAMv2's frame latency under main's corrected pacer: recover it, through
