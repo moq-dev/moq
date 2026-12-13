@@ -1901,9 +1901,10 @@ async function deliver(subscriber: Subscriber, request: FakeStream, id = 0n, key
 // version: the group ends with TOO_FAR_BEHIND, keeping what arrived, and the drop that follows the
 // reset changes nothing. Mirrors the Rust `a_group_reset_to_make_room_ends`.
 test.each([
-	{ name: "lite-06", version: Version.DRAFT_06 },
-	{ name: "lite-07", version: Version.DRAFT_07 },
-])("$name: a group reset to make room ends", async ({ version }) => {
+	{ name: "lite-06", version: Version.DRAFT_06, dropFirst: false },
+	{ name: "lite-07", version: Version.DRAFT_07, dropFirst: false },
+	{ name: "lite-06 drop first", version: Version.DRAFT_06, dropFirst: true },
+])("$name: a group reset to make room ends", async ({ version, dropFirst }) => {
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
 	const track = subscriber
@@ -1931,11 +1932,15 @@ test.each([
 		expect(group?.start).toBe(3n);
 		expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([1]));
 
+		const drop = async () => {
+			await respond(request, version, [{ drop: new SubscribeDrop({ start: 3n, end: 4n }) }]);
+			await drainReactions();
+		};
+		if (dropFirst) await drop();
 		first.reset(StreamCode.TooFarBehind);
 		await running;
 		expect(await group?.closed).toMatchObject({ code: StreamCode.TooFarBehind });
-		await respond(request, version, [{ drop: new SubscribeDrop({ start: 3n, end: 4n }) }]);
-		await drainReactions();
+		if (!dropFirst) await drop();
 		expect(await group?.closed).toMatchObject({ code: StreamCode.TooFarBehind });
 	} finally {
 		track.close();

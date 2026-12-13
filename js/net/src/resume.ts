@@ -3623,12 +3623,13 @@ class Recover implements GroupRecover {
 				// The serving route gave the group up, which ends it with that route's error however
 				// a fetch of the rest would answer. A copy that failed dropped its open groups with
 				// it, and a group the route failed is no verdict either.
-				const given = hooks.givenUp(serving.sub, this.key);
+				const given = hooks.givenUp(
+					serving.sub,
+					this.key,
+					serving === current && failed !== undefined && deliveryLoss(failed),
+				);
 				if (given.error && !deliveryLoss(given.error) && !routeFailed(given.error) && !copyFailed(serving)) {
-					// A legacy drop names no budget. The stream's typed reset tells
-					// us why this subscription lost the group.
-					const reset = given.superseded && serving === current && failed && deliveryLoss(failed);
-					if (!reset && !this.#excuses(given.error, serving)) throw given.error;
+					if (!this.#excuses(given.error, serving)) throw given.error;
 					this.#excusing = true;
 				}
 				waits.push(...given.changed);

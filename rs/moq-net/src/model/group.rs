@@ -5243,7 +5243,11 @@ impl Consumer {
 				Poll::Ready(Err(err)) => Cause::Failed(err.clone()),
 				Poll::Pending => Cause::Stalled,
 			};
-			if !recover.wants(&cause, waiter) {
+			// poll_flown already tried a flight for a local eviction. Only a
+			// peer's EVICTED reset warrants another fetch from this same route.
+			if !recover.wants(&cause, waiter)
+				|| (cause.error().is_some() && self.cursor.state.read().outcome.evicted() && recover.serves_copy())
+			{
 				match &cause {
 					Cause::Failed(err) => recover.failed(index, err),
 					Cause::Cut => recover.failed(index, &Error::Stream(StreamError::Evicted)),

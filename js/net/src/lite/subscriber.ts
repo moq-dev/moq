@@ -3031,9 +3031,10 @@ export class Subscriber {
 				// The publisher will never send these groups on this subscription, so they are accounted
 				// for without a stream. Lite-07 tells a stream a drop overtook from one whose gap the grace
 				// gave up on.
-				if (hasSkip(this.version)) entry.tail.drop(start, end);
-				else entry.tail.account(start, end);
-				this.#dropped(entry, start, end);
+				if (hasSkip(this.version)) {
+					entry.tail.drop(start, end);
+					this.#dropped(entry, start, end);
+				} else entry.tail.account(start, end);
 				let refusal: Refusal;
 				if ("old" in resp) {
 					// Stale, recorded under the max age it names it judged under: a reader wider than that
@@ -3045,13 +3046,12 @@ export class Subscriber {
 						hooks.dropTrackGroups(entry.track, given.start, given.end, hole);
 					refusal = stale(new StreamError(StreamCode.Old));
 				} else if (!hasSkip(this.version)) {
-					// Before lite-07 a drop carries no code and only ever names staleness, judged under no
-					// budget this side can see: superseded, as it always read. A group a fill still owes
-					// is left to the fill's recovery, which asks with no max delay: the publisher answers
-					// both, and which lands first must not decide what the reader gets. Mirrors the Rust
-					// `ServeLoop::apply_response`.
-					// Before lite-05 nothing recovers a fill, so the drop is recorded for it too.
+					// A legacy DROP carries no code. Leave arriving groups to the stream's own
+					// verdict and fills to their recovery, whichever order the answers land in.
 					const owed = hasTrackStream(this.version) ? hooks.fillsOwe(entry.track, start, end) : [];
+					for (const key of entry.reading?.values() ?? []) {
+						if (key >= start && key < end) insertRun(owed, key, key + 1n);
+					}
 					for (const given of runGaps(owed, start, end))
 						hooks.dropTrackGroups(entry.track, given.start, given.end, { reason: "old" });
 					refusal = stale(new StreamError(StreamCode.Old));
@@ -3697,7 +3697,7 @@ export class Subscriber {
 				throw violation;
 			}
 			// Registered before any duplicate wait below, so a drop that lands during it finds the read.
-			if (hasSkip(this.version)) {
+			if (hasTrackStream(this.version)) {
 				entry.reading ??= new Map();
 				entry.reading.set(counted, group.key);
 			}

@@ -1691,10 +1691,14 @@ impl Consumer {
 			let cause = failed.map_or(super::resume::Cause::Stalled, super::resume::Cause::Failed);
 			let reroute = match &mut self.resume {
 				Resume::Route(routed) => {
-					routed.recover.wants(&cause, waiter)
-						// A route that would only repeat the eviction, as one the front concluded on
-						// this copy does, leaves the frame to its flight.
-						&& !(evicted && cause.error().is_some_and(|err| routed.recover.repeats(err)))
+					// A local eviction waits on its flight like a stalled read, watching
+					// for a route change even though the copy already failed.
+					let watch = if evicted {
+						&super::resume::Cause::Stalled
+					} else {
+						&cause
+					};
+					routed.recover.wants(watch, waiter) && !(evicted && routed.recover.serves_copy())
 				}
 				_ => false,
 			};

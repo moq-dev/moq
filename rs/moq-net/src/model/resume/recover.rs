@@ -208,11 +208,9 @@ impl Recover {
 		!track::settles(&budget, &coverage, self.key, &track::Hole::stale(judged))
 	}
 
-	/// Whether the route would answer `err`, a failure of the copy being read, with `err`
-	/// again: it still serves that copy, as a clean end or conclusion leaves it, and `err`
-	/// judged the group rather than its delivery. The reader's other copies go unasked.
-	pub(in super::super) fn repeats(&self, err: &Error) -> bool {
-		if self.undelivered(err) {
+	/// A local pool eviction stays on a flight until this copy or its route fails or moves.
+	pub(in super::super) fn serves_copy(&self) -> bool {
+		if copy_failed(&self.copy) {
 			return false;
 		}
 		let route = self.route.consumer().read();

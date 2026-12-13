@@ -698,7 +698,7 @@ impl TrackEntry {
 				return Err(err);
 			}
 		};
-		if version.has_skip() {
+		if version.has_track_stream() {
 			reading.writing(&group.handle());
 		}
 		Ok(Open::Group(Opened {
@@ -7209,7 +7209,7 @@ impl ServeLoop {
 			//
 			// A lite-07 drop is this subscription's alone: it ends the copy it was delivering, and
 			// a reader still owed the group asks for it afresh. Before lite-07 a drop carries no
-			// code and only ever names staleness, judged under no budget this side can see:
+			// code and without a stream reads as stale under no budget this side can see:
 			// superseded, as it always read. A group a fill still owes is left to the fill's
 			// recovery, which asks with no max delay: the publisher answers both, and which lands
 			// first must not decide what the reader gets.
@@ -7230,9 +7230,13 @@ impl ServeLoop {
 						self.range_fills.refuse(groups, Refusal::Scoped);
 					}
 					false => {
-						if let Ok(mut tail) = active.tail.write() {
-							tail.account(groups.clone(), now);
-						}
+						// A legacy DROP may race the reset that explains it. Once the
+						// header landed, let the stream give its own verdict.
+						let writers = active
+							.tail
+							.write()
+							.map(|mut tail| tail.drop_groups(groups.clone(), now))
+							.unwrap_or_default();
 						// Before lite-05 nothing recovers a fill: it waits on this feed, so the
 						// drop is recorded for it too.
 						let owed = match serve.subscriber.version.has_track_stream() {
@@ -7241,6 +7245,9 @@ impl ServeLoop {
 						};
 						let mut given = rangemap::RangeSet::new();
 						given.insert(groups.clone());
+						for writer in writers {
+							given.remove(writer.start..writer.start.saturating_add(1));
+						}
 						for owed in owed.iter() {
 							given.remove(owed.clone());
 						}

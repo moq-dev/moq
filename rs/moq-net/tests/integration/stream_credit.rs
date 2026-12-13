@@ -217,13 +217,17 @@ async fn a_reset_group_is_fetched_whole() {
 			.write_frame(Frame::new(older.at_start(), b"b".as_slice()))
 			.unwrap();
 		older.finish().unwrap();
-		let frame = reset
-			.read_frame()
+		let frame = kio::clock::timeout(Duration::from_secs(5), reset.read_frame())
 			.await
+			.unwrap_or_else(|_| panic!("{version} ietf: {ietf}: missing suffix"))
 			.unwrap_or_else(|err| panic!("{version} {ietf} {err:?}"))
 			.unwrap();
 		assert_eq!(frame.payload, b"b".as_slice(), "{version} ietf: {ietf}");
-		assert!(reset.read_frame().await.unwrap().is_none());
+		let end = kio::clock::timeout(Duration::from_secs(5), reset.read_frame())
+			.await
+			.unwrap_or_else(|_| panic!("{version} ietf: {ietf}: missing recovered end"))
+			.unwrap();
+		assert!(end.is_none());
 	}
 }
 

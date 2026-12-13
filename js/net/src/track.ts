@@ -1091,6 +1091,8 @@ interface CheckedStart {
 	first: Timestamp;
 }
 
+// Clear a legacy drop contradicted by the stream's typed reset.
+let forgetSuperseded: (producer: Producer, key: bigint) => void;
 // A fresh read handle on a group the producer still caches; assigned in its static block.
 let cachedMirror: (producer: Producer, key: bigint, from: number) => GroupConsumer | undefined;
 let cachedSource: (producer: Producer, key: bigint) => GroupProducer | undefined;
@@ -2209,6 +2211,7 @@ export class Producer {
 		hooks.createEmpty = (producer, key) => producer.#createGroup(key, 0, { replace: true });
 		hooks.createGroup = (producer, frame) => producer.#create(frame);
 		hooks.appendEmpty = (producer, start) => producer.#appendAt(producer.#keyOf(start));
+		forgetSuperseded = (producer, key) => producer.#setDrops(key, key + 1n);
 		hooks.supersedeStale = (producer) => {
 			const held = producer.#state.drops.all.filter((run) => run.maxAge !== undefined);
 			for (const run of held) producer.#setDrops(run.start, run.end);
@@ -6871,9 +6874,15 @@ export class Subscriber {
 			const producer = subscriber.#state.producer;
 			return producer && judgingOf(producer);
 		};
-		hooks.givenUp = (subscriber, key) => {
+		hooks.givenUp = (subscriber, key, lost) => {
 			const { drops, refused } = subscriber.#state;
-			const drop = drops.at(key);
+			let drop = drops.at(key);
+			// A typed reset proves that a legacy DROP on this stream described
+			// delivery loss. The fill must not see it as a final stale verdict.
+			if (lost && drop?.reason === "old" && drop.maxAge === undefined && subscriber.#state.producer) {
+				forgetSuperseded(subscriber.#state.producer, key);
+				drop = undefined;
+			}
 			const own =
 				subscriber.#unconfirmedRefusal(key, key + 1n) === undefined ? dropAt(refused.peek(), key) : undefined;
 			// As in `givenUp`: only a drop that settles the reader hides its own refusal.
@@ -6883,7 +6892,6 @@ export class Subscriber {
 					settles({ ...drop, start: key }, subscriber.#drift().budget, subscriber.#coverage()));
 			return {
 				error: wins ? holeError(drop) : own && holeError(own),
-				superseded: !!wins && drop.reason === "old" && drop.maxAge === undefined,
 				changed: [
 					drops.version,
 					refused,
