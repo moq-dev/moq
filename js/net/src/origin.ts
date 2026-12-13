@@ -791,23 +791,21 @@ class OriginState {
 	// What backs the public `discovery` getter.
 	sessions = new Signal({ total: 0, discovery: 0 });
 
-	// The prefixes whose initial announcements a session is still delivering, counted. An
-	// announcement stream overlapping one has not synced yet.
-	snapshots = new Signal(new Map<Path.Valid, number>());
+	// Both holds delay listings and proof of absence. Only a session delivering its
+	// initial set can change the ranking of routes already available.
+	snapshots = new Signal(new Map<Path.Valid, { session: number; offline: number }>());
 
-	/** Hold an initial set in flight under the absolute `prefix` until the returned dispose. */
-	addSnapshot(prefix: Path.Valid): Dispose {
-		this.snapshots.mutate((counts) => {
-			counts.set(prefix, (counts.get(prefix) ?? 0) + 1);
+	addSnapshot(prefix: Path.Valid, kind: "session" | "offline"): Dispose {
+		const holds = this.snapshots.mutate((counts) => {
+			const entry = counts.get(prefix) ?? { session: 0, offline: 0 };
+			entry[kind]++;
+			counts.set(prefix, entry);
+			return entry;
 		});
-		let landed = false;
 		return () => {
-			if (landed) return;
-			landed = true;
 			this.snapshots.mutate((counts) => {
-				const count = (counts.get(prefix) ?? 0) - 1;
-				if (count > 0) counts.set(prefix, count);
-				else counts.delete(prefix);
+				holds[kind]--;
+				if (!holds.session && !holds.offline) counts.delete(prefix);
 			});
 			this.settle(prefix);
 		};
@@ -860,16 +858,19 @@ class OriginState {
 		this.#unsettled.clear();
 	}
 
-	/** Whether every attached session discovers and none owes an initial set covering `path`. */
+	/** Whether discovery can prove absence, including across reconnects. */
 	synced(path: Path.Valid): boolean {
 		const { total, discovery } = this.sessions.peek();
-		return total > 0 && discovery === total && this.sourcesSynced(path);
+		if (!total || discovery !== total) return false;
+		const snapshots = this.snapshots.peek();
+		for (const prefix of coveringPrefixes(path)) if (snapshots.has(prefix)) return false;
+		return true;
 	}
 
 	/** Route selection needs only the initial sets in flight, even with no sessions attached. */
 	sourcesSynced(path: Path.Valid): boolean {
 		const snapshots = this.snapshots.peek();
-		for (const prefix of coveringPrefixes(path)) if (snapshots.has(prefix)) return false;
+		for (const prefix of coveringPrefixes(path)) if (snapshots.get(prefix)?.session) return false;
 		return true;
 	}
 
@@ -1844,8 +1845,10 @@ export class Producer implements Table {
 				return path !== undefined && Path.check(path) === undefined && this.#scope.overlaps(path);
 			},
 			attach: (discovery) => this.#attach(discovery),
-			snapshot: (prefix) =>
-				this.#borrowed?.closed ? () => {} : this.#hold(this.#state.addSnapshot(this.#scope.prefix(prefix))),
+			snapshot: (prefix, kind = "session") =>
+				this.#borrowed?.closed
+					? () => {}
+					: this.#hold(this.#state.addSnapshot(this.#scope.prefix(prefix), kind)),
 			get requests() {
 				if (thisProducer.#scope === Scope.all) return thisProducer.#state.requests;
 				thisProducer.#requests ??= new Derived([thisProducer.#state.requests], (requests) =>
@@ -2712,9 +2715,10 @@ export class Consumer implements Reader {
 	 * The request owns discovery of its path until closed and retries route churn while
 	 * pending. It fails `Unroutable` once at least one session is attached and every
 	 * session's discovery has synced without a route for it, and can use a session without
-	 * discovery instead. With no session attached, such as between reconnects, it waits. Once resolved it keeps
-	 * that identity, ending when the identity stops serving. Use {@link follow} to move on
-	 * to the next one. Await `request.broadcast()` for the broadcast, or the error ending it first.
+	 * discovery instead. While reconnecting, available routes still work and missing paths wait.
+	 * Once resolved it keeps that identity, ending when the identity stops serving.
+	 * Use {@link follow} to move on to the next one. Await
+	 * `request.broadcast()` for the broadcast, or the error ending it first.
 	 *
 	 * A job's exact route ({@link Request.route}) carries its own identity. On this origin, a
 	 * request waiting on the job's claim resolves onto the job once its route announces. Through
