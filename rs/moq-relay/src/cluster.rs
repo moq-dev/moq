@@ -900,6 +900,8 @@ impl Drop for Held {
 		let Some(client) = state.clients.remove(&self.id) else {
 			return;
 		};
+		// `close` sends now, so the peer hears it before the cancel of the session the
+		// dial dropped beside this guard, which other tasks send.
 		state.closing.push(Child::new("cluster client close", client.close()));
 	}
 }

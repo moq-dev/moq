@@ -289,7 +289,7 @@ impl Endpoint {
 	/// the socket is released once they finish.
 	///
 	/// [`Connection::close()`]: crate::quic::driver::connection::Connection::close
-	pub fn close(&self, error_code: VarInt, reason: &str) -> impl Future<Output = ()> + Send + 'static {
+	pub fn close(&self, error_code: VarInt, reason: &str) -> impl Future<Output = ()> + Send + use<> {
 		self.close_now(error_code, reason);
 		let endpoint = self.clone();
 		async move {
