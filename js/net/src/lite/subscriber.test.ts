@@ -652,6 +652,31 @@ test("a grant widened during an edit waits for a subsequent acknowledgement", as
 	subscriber.close();
 });
 
+test("a grant narrowed back during an edit releases the readers its widening held", async () => {
+	const subscribe = (...paths: string[]): Grant => ({
+		publish: new Path.Prefixes(),
+		subscribe: Path.Prefixes.parse(paths),
+	});
+	const grant = new Signal<Grant | undefined>(subscribe("a"));
+	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07, 1n, grant);
+	const all = subscriber.routes();
+	await settle();
+	grant.set(subscribe("a", "b"));
+	const b = subscriber.routes(Path.from("b"));
+	const a = subscriber.routes(Path.from("a"));
+	await ok();
+	await subscriber.announce({ status: "synced", prefix: 0n });
+	for (const reader of [all, b]) expect(reader.synced.peek()).toBe(false);
+	// Nothing new can arrive once `b` is gone again, so they sync before the edit in flight answers.
+	grant.set(subscribe("a"));
+	await settle();
+	for (const reader of [all, a, b]) {
+		expect(reader.synced.peek()).toBe(true);
+		reader.close();
+	}
+	subscriber.close();
+});
+
 // The peer answers a prefix wider than our grant region by region, so a region the grant gains
 // under a prefix already asked for is sent without a new prefix: the subscriber edits nothing, and
 // a reader overlapping the region, synced or not, waits for that edit's answer, which follows the
