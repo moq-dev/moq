@@ -39,3 +39,17 @@ or accept it if the culprit traded the time for a correctness fix. Record the
 culprit, the before and after numbers, and the reason in the PR.
 
 Public API: none expected. Wire: none.
+
+Measured 2026-12-12 in [moq-dev/moq#11500](https://github.com/moq-dev/moq/pull/11500)
+on a 32-core x86_64 host (the Nightly runner is `ubuntu-24.04-arm`): the
+regression does not reproduce. Ten alternating Criterion pairs of the window's
+ends (`8cdf41b658` against `20ac31bc18`, each checkout's own `session` bench
+binary, filtered to this case) put the median head/base ratio at 0.977
+(0.858 to 1.061), both medians near 9.7 ms. The bench runs on a current-thread
+runtime, so the runner's core count should not matter. `main` at `ff654d6b68`
+under `swole bench dd4ff9afa2` (the first swole-era Nightly) measures 7.248 ms
+against 7.374 ms, -0.70% (-2.15% to +0.71%), with user instructions -0.12%. The
+Nightly trend's absolute points rose from 460 to 575 ms (Criterion's unit
+there) to 676 and 659 ms on 12-06 and 12-07, then fell to 596 ms on 12-08,
+before the swole cutover changed the unit. No ARM host was available to
+reproduce there.
