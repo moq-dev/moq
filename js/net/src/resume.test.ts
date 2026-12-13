@@ -7617,10 +7617,10 @@ for (const fetched of [false, true]) {
 	);
 }
 
-// The table moved while the same route still wins, which is the news a withdrawn fetched group waits
-// for: its loss after that move asks the route again at once, and one before it once it moves. The Rust reader gets this from its
-// front: the copy's own loss after the move re-splices the track (`a_loss_after_the_table_moved_asks_again_at_once`
-// in rs/moq-net/src/model/front/tests.rs), and a fetched group follows the new copy.
+// Mirrors `a_fetched_group_lost_after_the_table_moved_asks_its_route_again` in
+// rs/moq-net/src/model/origin/tests.rs: the table moved while the same route still wins, which is the
+// news a withdrawn fetched group waits for. Its loss after that move asks the route again at once, and
+// one before it once the table moves.
 for (const [loss, subscribed] of [
 	["after", false],
 	["after", true],

@@ -27,6 +27,8 @@ pub(super) struct Asked {
 	pub(super) fetch: kio::Pending<track::Fetching>,
 	/// What a staged copy answered, held until that copy is spliced.
 	pub(super) answer: Option<Result<group::Consumer>>,
+	/// The route's [`news`](Route::news) when it was asked.
+	pub(super) news: u64,
 }
 
 impl Fetching {
@@ -75,13 +77,14 @@ impl kio::Task for Fetching {
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
 		loop {
-			let (generation, serving, staged, spliced) = {
+			let (generation, serving, staged, spliced, news) = {
 				let route = self.route.state.read();
 				(
 					route.generation,
 					route.answering().map(|(generation, copy)| (generation, copy.clone())),
 					route.staged.clone(),
 					route.spliced,
+					route.news,
 				)
 			};
 			// A finished track's last copy that failed this fetch leaves it to the copy served
@@ -131,11 +134,18 @@ impl kio::Task for Fetching {
 			if self.poll_moved(generation, staged_id, waiter).is_ready() && self.moved(generation, staged_id) {
 				continue;
 			}
-			if self.pending.as_ref().is_none_or(|asked| asked.target != target) {
+			// The same copy is asked again only when it withdrew the fetch and the table moved
+			// since while its route still wins, as the front asks a track stranded on it.
+			let stale = |asked: &Asked| {
+				asked.target != target
+					|| (asked.news != news && matches!(&asked.answer, Some(Err(err)) if err.unroutable()))
+			};
+			if self.pending.as_ref().is_none_or(stale) {
 				self.pending = Some(Asked {
 					target,
 					fetch: copy.fetch_range(self.key, self.options.clone()),
 					answer: None,
+					news,
 				});
 			}
 			let asked = self.pending.as_mut().expect("asked above");
@@ -167,6 +177,7 @@ impl kio::Task for Fetching {
 						.with_range(self.options.options.frame_start..)
 						.with_end(self.options.end);
 					let handoff = group.handoff();
+					let news = Some(asked.news);
 					Poll::Ready(Ok(group.with_recover(Recover {
 						key: self.key,
 						reader: None,
@@ -178,6 +189,7 @@ impl kio::Task for Fetching {
 						out: None,
 						logical: Some(self.logical.clone()),
 						fetch: None,
+						news,
 						recovering: false,
 						judged: false,
 						excusing: false,
@@ -198,8 +210,23 @@ impl kio::Task for Fetching {
 					if (err.retryable() || copy_failed(&serving))
 						&& (self.route.moves() || self.moved(generation, staged_id)) =>
 				{
+					let unroutable = err.unroutable();
 					if let Some(asked) = &mut self.pending {
 						asked.answer = Some(Err(err));
+					}
+					// A withdrawal is asked again on news since the ask.
+					let asked = self.pending.as_ref().map_or(news, |asked| asked.news);
+					if unroutable
+						&& self
+							.route
+							.state
+							.poll(waiter, |route| match route.news != asked {
+								true => Poll::Ready(()),
+								false => Poll::Pending,
+							})
+							.is_ready()
+					{
+						continue;
 					}
 					ready!(self.poll_moved(generation, staged_id, waiter));
 					continue;

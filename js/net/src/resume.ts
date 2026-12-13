@@ -4628,7 +4628,7 @@ export class Front {
 				const failed = cause.kind === "failed" ? cause.error : undefined;
 				const withdrawn = failed && unroutable(failed) ? failed : undefined;
 				if (withdrawn) {
-					if (current.claimLost()) throw withdrawn;
+					if (this.#source === current && current.claimLost()) throw withdrawn;
 					await this.#retry(current, asked, signal);
 				}
 				const avoid = failed && undelivered(failed) ? undefined : current;
