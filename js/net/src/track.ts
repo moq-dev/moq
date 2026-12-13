@@ -451,8 +451,9 @@ export interface Live {
 	min: Duration | null;
 	/**
 	 * How long a superseded group stays worth delivering, measured from the live edge by the same
-	 * two clocks as {@link Info.maxAge}: it is skipped once its successor arrived this long ago or
-	 * starts this far behind the live edge, and never past the publisher's {@link Info.maxAge}.
+	 * two clocks as {@link Info.maxAge}: it is skipped once its successor arrived this long ago, or
+	 * once its end (for a whole group), else the lowest known timestamp above it, trails the live
+	 * edge this far, and never past the publisher's {@link Info.maxAge}.
 	 * Omitted means `0`, skipping a superseded group at once, timed or not; `null` sets no
 	 * subscriber limit, so the publisher's {@link Info.maxAge} alone bounds it. A larger budget
 	 * tolerates that much reordering before giving up, and never adds delay. Read in order, see
@@ -1079,7 +1080,8 @@ type CachedGroup = {
 };
 
 // A live group the cache let go of, which the group below it is still judged by: when it arrived,
-// and where it started presenting. Mirrors the Rust `Departed`.
+// and the lowest first frame known among it and the groups gone above it before the next cached
+// group. Mirrors the Rust `Departed`.
 interface Departed {
 	start: bigint;
 	arrived: Instant;
@@ -3118,7 +3120,8 @@ export class Producer {
 	}
 
 	// Record live group `entry`, which the cache let go of, for the groups below it: the lowest one
-	// gone between two cached groups shadows any above it. Mirrors the Rust `TrackState::depart`.
+	// gone between two cached groups shadows any above it, keeping the lowest first frame known among
+	// them, since any higher frame bounds the groups below. Mirrors the Rust `TrackState::depart`.
 	#depart(entry: CachedGroup, span: { first?: Timestamp; latest?: Timestamp }): void {
 		const key = entry.group.start;
 		const edge = this.#departedEdge;
@@ -3127,18 +3130,23 @@ export class Producer {
 		const held = this.#keys[keyIndex(this.#keys, key) - 1];
 		const departed = this.#departed;
 		const at = lowerBound(departed, key);
-		if (at > 0 && (held === undefined || departed[at - 1].start > held)) return;
-		this.#forgetDepartedAbove(key);
-		departed.splice(at, 0, { start: key, arrived: entry.arrived, first: span.first });
+		if (at > 0 && (held === undefined || departed[at - 1].start > held)) {
+			departed[at - 1].first ??= span.first;
+			return;
+		}
+		const shadowed = this.#forgetDepartedAbove(key);
+		departed.splice(at, 0, { start: key, arrived: entry.arrived, first: span.first ?? shadowed?.first });
 	}
 
-	// Forget the group gone between `key` and the next cached group: one at or below `key` shadows
-	// it now. Mirrors the Rust `TrackState::forget_departed_above`.
-	#forgetDepartedAbove(key: bigint): void {
+	// Forget the group gone between `key` and the next cached group, returning it: one at or below
+	// `key` shadows it now. Mirrors the Rust `TrackState::forget_departed_above`.
+	#forgetDepartedAbove(key: bigint): Departed | undefined {
 		const departed = this.#departed;
 		const at = lowerBound(departed, key + 1n);
 		const above = this.#keys[keyIndex(this.#keys, key + 1n)];
-		if (at < departed.length && (above === undefined || departed[at].start < above)) departed.splice(at, 1);
+		if (at < departed.length && (above === undefined || departed[at].start < above))
+			return departed.splice(at, 1)[0];
+		return undefined;
 	}
 
 	// The starts a first frame of group `key` must fall between: the nearest checked
@@ -5998,13 +6006,15 @@ export class Subscriber {
 			// A group lost or gained was or is the successor the gap below it is judged by, back to
 			// the group below that #after would count.
 			const timeline = state.timeline;
+			const info = state.info.peek();
+			const scaleless = info !== undefined && info.timescale == null;
 			for (const run of state.lost) {
 				let i = lowerBound(timeline, run.start) - 1;
 				while (
 					i >= 0 &&
 					(hooks.groupFailed(timeline[i]) ||
 						!this.#judges(timeline[i].start) ||
-						(state.info.peek()?.timescale != null && hooks.groupMinimum(timeline[i]) === undefined))
+						(!scaleless && hooks.groupMinimum(timeline[i]) === undefined))
 				)
 					i--;
 				insertRun(this.#unjudged, i < 0 ? 0n : timeline[i].start + 1n, run.end);

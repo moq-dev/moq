@@ -31,7 +31,7 @@ What remains open is why that fires early on a lossy link, not its unit.
 The reader is not the only layer that gives up: `Delay::subscription` carries `max` on the lite subscription (`Anchor::Live` in `rs/moq-net/src/lite/subscribe.rs`), so the publisher, or a relay serving it, expires a group that falls `max` behind the live edge and resets its stream before the reader sees the late frames.
 A reader-only test can inject frames the sender would already have dropped, so first find which layer gives the group up during an outage (a sender reset or the reader's skip), then reproduce it at that layer.
 
-Recommended order: first reproduce that give-up in a test and find what it drops, then check whether expire-by-higher-min already changes it, since it bounds a group that isn't whole by a higher group's lowest timestamp, keeping arrival age as a separate backstop that can still expire a superseded group; if it settles this, make this quest's test that quest's and delete this one.
+Recommended order: first reproduce that give-up in a test and find what it drops, then check whether [moq-dev/moq#11570](https://github.com/moq-dev/moq/pull/11570) already settles it. That change bounds a group that isn't whole by a higher group's lowest timestamp, with arrival age still a separate backstop that can expire a superseded group. If it does, land the test as a regression test and delete this quest.
 Reproduce with a deterministic test (a paused clock and a scripted late delivery), not the netem harness.
 
 Public API and wire: unknown until the cause is found; say which in the PR.

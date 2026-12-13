@@ -2539,6 +2539,40 @@ test("an evicted successor still bounds the reach", async () => {
 	}
 });
 
+// An evicted empty group does not hide the stamped group the cache let go of above it, whichever
+// landed first: the lowest record keeps the lowest first frame. The budget outlasts the idle wait,
+// so only media time can convict. Mirrors the Rust
+// `an_evicted_empty_group_keeps_the_start_evicted_above_it`.
+test("an evicted empty group keeps the start evicted above it", async () => {
+	for (const order of [
+		[500n, 1000n],
+		[1000n, 500n],
+	]) {
+		const clock = manualTime(10_000);
+		const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
+		try {
+			putGroup(producer, 0n, 0);
+			for (const key of order) putGroup(producer, key, key === 500n ? undefined : Number(key));
+			await clock.advanceTo(10_000 + CACHE_WINDOW_MS / 2);
+			const reader = producer.subscribe(withMax({ delay: { max: null } }));
+			const held = hooks.cachedGroup(reader, 0n);
+			if (!held) throw new Error("group 0 is cached");
+			hooks.refreshGroup(held);
+			held.close();
+			reader.close();
+			clock.set(10_000 + CACHE_WINDOW_MS + 200);
+			putGroup(producer, 120_000n, 120_000);
+			expectEvicted(producer, [0n, 500n, 1000n], [500n, 1000n]);
+			const subscriber = producer.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
+			expect({ order, read: drainGroups(subscriber) }).toEqual({ order, read: [120_000n] });
+		} finally {
+			producer.finish();
+			producer.close();
+			clock.installed.close();
+		}
+	}
+});
+
 // A reader whose runs skip a cached group is bounded by its own successor once the cache lets it
 // go, past a group gone it does not serve. Mirrors the Rust
 // `an_evicted_successor_past_an_unserved_one_still_bounds_the_reach`.

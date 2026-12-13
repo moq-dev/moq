@@ -558,12 +558,10 @@ impl Servable {
 
 /// What lies above a key and bounds it, as [`TrackState::drifted_by`] asks for it.
 pub(super) trait Above<'a> {
-	/// What [`TrackState::arrival`] finds.
-	fn arrival(&mut self) -> Option<&'a Slot>;
+	/// What [`TrackState::arrived_above`] finds.
+	fn arrived(&mut self) -> Option<crate::clock::Instant>;
 	/// What [`TrackState::successor`] finds.
 	fn successor(&mut self) -> Option<(u64, Timestamp)>;
-	/// What [`TrackState::departed_above`] finds below `held`.
-	fn departed(&mut self, held: Option<u64>) -> Option<(u64, &'a Departed)>;
 }
 
 /// [`Above`] found afresh for one key.
@@ -574,16 +572,14 @@ pub(super) struct Afresh<'a> {
 }
 
 impl<'a> Above<'a> for Afresh<'a> {
-	fn arrival(&mut self) -> Option<&'a Slot> {
-		self.state.arrival(self.key, self.servable)
+	fn arrived(&mut self) -> Option<crate::clock::Instant> {
+		self.state
+			.arrived_above(self.key, self.servable)
+			.map(|(_, arrived)| arrived)
 	}
 
 	fn successor(&mut self) -> Option<(u64, Timestamp)> {
 		self.state.successor(self.key, self.servable, None)
-	}
-
-	fn departed(&mut self, held: Option<u64>) -> Option<(u64, &'a Departed)> {
-		self.state.departed_above(self.key, self.servable, held)
 	}
 }
 
@@ -598,17 +594,8 @@ pub(super) struct Walk<'a> {
 	pub(super) servable: &'a Servable,
 	/// The key judged now.
 	pub(super) key: u64,
-	pub(super) arrival: Seen<&'a Slot>,
+	pub(super) arrived: Seen<crate::clock::Instant>,
 	pub(super) successor: Seen<Timestamp>,
-	pub(super) departed: Option<Scanned<'a>>,
-}
-
-/// The first departed group a search found above `from`, among those below `until`, the
-/// exclusive bound it scanned to, or onward without one.
-pub(super) struct Scanned<'a> {
-	pub(super) from: u64,
-	pub(super) until: Option<u64>,
-	pub(super) found: Option<(u64, &'a Departed)>,
 }
 
 impl Walk<'_> {
@@ -630,50 +617,14 @@ impl Walk<'_> {
 }
 
 impl<'a> Above<'a> for Walk<'a> {
-	fn arrival(&mut self) -> Option<&'a Slot> {
+	fn arrived(&mut self) -> Option<crate::clock::Instant> {
 		let (state, key, servable) = (self.state, self.key, self.servable);
-		Self::reuse(&mut self.arrival, key, || {
-			state.arrival(key, servable).map(|slot| (slot.group.start, slot))
-		})
-		.map(|(_, slot)| slot)
+		Self::reuse(&mut self.arrived, key, || state.arrived_above(key, servable)).map(|(_, arrived)| arrived)
 	}
 
 	fn successor(&mut self) -> Option<(u64, Timestamp)> {
 		let (state, key, servable) = (self.state, self.key, self.servable);
 		Self::reuse(&mut self.successor, key, || state.successor(key, servable, None))
-	}
-
-	fn departed(&mut self, held: Option<u64>) -> Option<(u64, &'a Departed)> {
-		let (state, key, servable) = (self.state, self.key, self.servable);
-		if let Some(seen) = &mut self.departed
-			&& seen.from <= key
-		{
-			match seen.found {
-				Some((gone, record)) if key < gone => {
-					return held.is_none_or(|held| gone < held).then_some((gone, record));
-				}
-				Some(_) => {}
-				// None between `from` and `until`, so only past `until` is new: never past `held`,
-				// the group the track holds above `key`, so groups out of reach cost no scan.
-				None => {
-					let until = seen.until?;
-					if held.is_some_and(|held| held <= until) {
-						return None;
-					}
-					seen.from = key;
-					seen.until = held;
-					seen.found = state.departed_above(until.max(key + 1) - 1, servable, held);
-					return seen.found;
-				}
-			}
-		}
-		let found = state.departed_above(key, servable, held);
-		self.departed = Some(Scanned {
-			from: key,
-			until: held,
-			found,
-		});
-		found
 	}
 }
 

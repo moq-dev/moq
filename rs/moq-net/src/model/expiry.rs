@@ -15,8 +15,8 @@ use super::Timestamp;
 /// A parked read goes stale once the live edge reaches its deadline: the group's end or the lowest
 /// known timestamp above it, plus its budget. The edge only ever takes a timestamp some frame
 /// write presented, so the write that crosses a deadline wakes the reads behind it and
-/// nobody else. The successor itself is watched per group (its first frame, its abort),
-/// except for a group landing between the read and it, which reads park on by key.
+/// nobody else. A group gaining its first frame wakes the reads parked down to the nearest
+/// stamped group below it, past any empty groups, and the successor's abort is watched per group.
 ///
 /// A parked read also goes stale once the wall clock reaches its successor's arrival plus
 /// its budget. Nothing written moves that clock, so those reads park by instant and the

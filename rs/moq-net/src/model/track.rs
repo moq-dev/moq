@@ -1001,7 +1001,8 @@ impl TrackState {
 struct Departed {
 	/// When it arrived, which started the wall clock of the group before it.
 	arrived: crate::clock::Instant,
-	/// Where it started presenting, which bounds the reach of the group before it.
+	/// The lowest start known among it and the groups gone above it before the next cached
+	/// group, which bounds the reach of the groups below it.
 	start: Option<Timestamp>,
 }
 

@@ -612,7 +612,8 @@ impl TrackState {
 	}
 
 	/// Record live group `key`, which the cache let go of, for the groups below it: the
-	/// lowest one gone between two cached groups shadows any above it.
+	/// lowest one gone between two cached groups shadows any above it, keeping the lowest
+	/// start known among them, since any higher frame bounds the groups below.
 	pub(super) fn depart(&mut self, key: u64, slot: &Slot) {
 		if !slot.is_shown() {
 			return;
@@ -632,34 +633,32 @@ impl TrackState {
 			.range(..key)
 			.next_back()
 			.map_or(0, |(&below, _)| below + 1);
-		if self.cache_state().eviction.departed.range(below..key).next().is_some() {
+		let start = self.started_at(slot);
+		if let Some((_, lower)) = self.cache_state_mut().eviction.departed.range_mut(below..key).next() {
+			lower.start = lower.start.or(start);
 			return;
 		}
-		self.forget_departed_above(key);
-		let start = self.started_at(slot);
+		let shadowed = self.forget_departed_above(key);
 		self.cache_state_mut().eviction.departed.insert(
 			key,
 			Departed {
 				arrived: slot.arrived,
-				start,
+				start: start.or(shadowed.and_then(|gone| gone.start)),
 			},
 		);
 	}
 
-	/// Forget the group gone between `key` and the next cached group: one at or below `key`
-	/// shadows it now.
-	pub(super) fn forget_departed_above(&mut self, key: u64) {
-		let Some(from) = key.checked_add(1) else {
-			return;
-		};
+	/// Forget the group gone between `key` and the next cached group, returning it: one at or
+	/// below `key` shadows it now.
+	pub(super) fn forget_departed_above(&mut self, key: u64) -> Option<Departed> {
+		let from = key.checked_add(1)?;
 		let above = self.cache_state().lookup.range(from..).next().map(|(&above, _)| above);
 		let shadowed = match above {
 			Some(above) => self.cache_state().eviction.departed.range(from..above).next(),
 			None => self.cache_state().eviction.departed.range(from..).next(),
 		};
-		if let Some((&shadowed, _)) = shadowed {
-			self.cache_state_mut().eviction.departed.remove(&shadowed);
-		}
+		let shadowed = *shadowed?.0;
+		self.cache_state_mut().eviction.departed.remove(&shadowed)
 	}
 
 	/// The live group gone just above `key` in `servable`, when the cache let it go below
@@ -1830,6 +1829,16 @@ impl TrackState {
 		})
 	}
 
+	/// Where `key`'s immediate successor in `servable` sits and when it arrived here: the
+	/// [`Self::arrival`] the cache holds, or a group it let go of below that one.
+	pub(super) fn arrived_above(&self, key: u64, servable: &Servable) -> Option<(u64, crate::clock::Instant)> {
+		let arrival = self.arrival(key, servable);
+		match self.departed_above(key, servable, arrival.map(|slot| slot.group.start)) {
+			Some((gone, record)) => Some((gone, record.arrived)),
+			None => arrival.map(|slot| (slot.group.start, slot.arrived)),
+		}
+	}
+
 	/// The slot `select` picks, with `waiter` parked on its abort.
 	///
 	/// An abort only closes the group, never touching the track, so one that failed before
@@ -1856,11 +1865,7 @@ impl TrackState {
 	/// hands it to the next one. The clock is read only once there is a successor,
 	/// so judging the newest group, the common case, costs no clock read.
 	pub(super) fn superseded<'a>(&'a self, budget: Duration, above: &mut impl Above<'a>) -> bool {
-		let arrival = above.arrival();
-		if let Some((_, gone)) = above.departed(arrival.map(|slot| slot.group.start)) {
-			return self.aged(gone.arrived, budget);
-		}
-		arrival.is_some_and(|slot| self.aged(slot.arrived, budget))
+		above.arrived().is_some_and(|arrived| self.aged(arrived, budget))
 	}
 
 	/// Whether a full `budget` passed since a successor arrived.
@@ -2133,9 +2138,8 @@ impl TrackState {
 				state: self,
 				servable: &edge.servable,
 				key: first.end - 1,
-				arrival: None,
+				arrived: None,
 				successor: None,
-				departed: None,
 			};
 			return self.drifted_by(first.end - 1, edge, budget, false, &mut above);
 		}
@@ -2159,9 +2163,8 @@ impl TrackState {
 			state: self,
 			servable: &edge.servable,
 			key: 0,
-			arrival: None,
+			arrived: None,
 			successor: None,
-			departed: None,
 		};
 		judged.into_iter().all(|(key, own)| {
 			above.key = key;
