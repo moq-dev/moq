@@ -49,12 +49,16 @@ The driver plays every other part:
   | Tier | Priority | Tracks | Delay budget |
   | --- | --- | --- | --- |
   | high | 2 | 30 | 500 ms |
-  | mid | 1 | 120 | live edge |
-  | low | 0 | 150 | live edge |
+  | mid | 1 | 40 | 500 ms |
+  | low | 0 | 230 | live edge |
+
+High and mid fit together below the cap. Low alone exceeds it, so the staggered
+high groups still compete for credit. The one-stream integration tests force
+preemption on a stable route and check recovery directly.
 
 A cell passes when:
 
-- the high tier read every group whole, every frame in order;
+- the high and mid tiers read every group whole, every frame in order;
 - every subscription ended cleanly within 10 s of the publisher finishing
   (the relay drains the last groups in under a second on loopback). A
   lite-07 reader waits for every group the relay owes it, so ending shows

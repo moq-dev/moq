@@ -7,8 +7,8 @@
  *
  * Each track keeps one group open at a time, the way a live video track keeps its GOP open, so
  * the relay wants 300 streams to the tab at once. Tiers of subscriber priority decide who gets
- * them. Exits 0 when the top tier received every group whole, every subscription ended cleanly
- * soon after the publisher finished, and the lower tiers lost frames in priority order.
+ * them. Exits 0 when the top two tiers received every group whole, every subscription ended cleanly
+ * soon after the publisher finished, and the low tier lost frames.
  *
  * @module
  */
@@ -52,14 +52,12 @@ if (
 	process.exit(2);
 }
 
-// Chromium and Firefox cap a WebTransport session at about 100 incoming streams. The top tier fits
-// inside it with room to spare; the rest compete for what is left. Its readers want every group
-// within a budget of a few group intervals, which only priority can meet under that contention:
-// at one priority for all, its groups wait their turn and go stale. The rest read the live edge.
+// High and mid fit together under the browsers' ~100-stream cap with room for recovery.
+// Low alone exceeds the cap, so it fills the remaining streams before high starts.
 const TIERS = [
 	{ name: "high", priority: 2, count: 30, budget: 500, every: true },
-	{ name: "mid", priority: 1, count: 120, budget: 0, every: false },
-	{ name: "low", priority: 0, count: 150, budget: 0, every: false },
+	{ name: "mid", priority: 1, count: 40, budget: 500, every: true },
+	{ name: "low", priority: 0, count: 230, budget: 0, every: false },
 ] as const;
 type Tier = (typeof TIERS)[number];
 
@@ -163,7 +161,7 @@ try {
 	const open = new Map<number, { group: Moq.Group.Producer; sequence: number }>();
 	const step = (offset: boolean, half: number) => {
 		for (const [i, track] of tracks.entries()) {
-			if (tierOf.get(plan.tracks[i].name)?.every !== offset) continue;
+			if ((tierOf.get(plan.tracks[i].name)?.name === "high") !== offset) continue;
 			const current = open.get(i);
 			// The first half of the interval starts a group, the second writes its second frame.
 			if (half === 0) {
@@ -248,7 +246,7 @@ function judge(report: Report) {
 			if (group.frames.some((frame, i) => frame !== expected[i]))
 				fail(`group ${group.sequence} read ${JSON.stringify(group.frames)}`);
 			frames.set(tier, (frames.get(tier) ?? 0) + group.frames.length);
-			// The top tier asks for every group, so none may stop early.
+			// The top two tiers ask for every group, so none may stop early.
 			if (tier.every && (group.error || group.frames.length !== expected.length))
 				fail(`group ${group.sequence} stopped after ${group.frames.length} frames: ${group.error}`);
 		}
