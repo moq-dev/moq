@@ -6727,6 +6727,7 @@ export class Subscriber {
 			subscriber.#settle();
 			return subscriber.#window.covering(key);
 		};
+		hooks.placements = (subscriber) => subscriber.#resume?.placements ?? subscriber.#state.startChanged;
 		hooks.editSubscriber = (subscriber, edit) => subscriber.#edit(edit);
 		hooks.restateSubscriber = (subscriber, subscription) => subscriber.#update(subscription, false);
 		hooks.stampSubscriber = (subscriber, since) => subscriber.#stamp(since);
