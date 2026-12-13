@@ -1010,6 +1010,11 @@ impl Connection {
 		route!(&self.inner, c => c.loss_detection_at(id))
 	}
 
+	/// How many of path `id`'s probe timeouts fired since the peer last acknowledged a packet on it
+	pub(crate) fn pto_count(&self, id: crate::path::Id) -> Option<u32> {
+		route!(&self.inner, c => c.pto_count(id))
+	}
+
 	/// Queue a keep-alive probe on path `id`, as its keep-alive timer does
 	pub(crate) fn queue_keep_alive_probe(&mut self, id: crate::path::Id) {
 		route!(&mut self.inner, c => c.queue_keep_alive_probe(id))

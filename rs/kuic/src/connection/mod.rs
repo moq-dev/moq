@@ -2394,6 +2394,13 @@ impl<R: Route> Conn<R> {
 			// sent history before their ACKs return, while each new one pushes the PTO back.
 			if new_largest && open {
 				self.detect_lost_packets(now, path, space, true);
+				// It still shows the peer heard the path, as any ACK of something new does (RFC 9002
+				// §6.2.1). The one-path route keeps its backoff, which would move its bytes.
+				if space == SpaceId::Data
+					&& let Some(conn) = R::many(self)
+				{
+					conn.on_forgotten_acked(now, R::id(path));
+				}
 				self.set_loss_detection_timer(now, path);
 			}
 			if open {
@@ -2645,10 +2652,16 @@ impl<R: Route> Conn<R> {
 			&& p.spaces[space].time_of_last_ack_eliciting_packet.is_some()
 			&& !p.heard_since_sent;
 		p.pto_count = p.pto_count.saturating_add(1);
-		let first = space == SpaceId::Data && p.pto_count == 1;
+		// The first two of the Data space decide whether the path went silent
+		let count = match space {
+			SpaceId::Data => p.pto_count,
+			_ => 0,
+		};
 		self.set_loss_detection_timer(now, path);
-		if first && let Some(conn) = R::many(self) {
-			conn.on_first_pto(R::id(path));
+		if matches!(count, 1 | 2)
+			&& let Some(conn) = R::many(self)
+		{
+			conn.on_pto(R::id(path), count);
 		}
 	}
 
@@ -2813,10 +2826,11 @@ impl<R: Route> Conn<R> {
 			let Some(mut since) = spaces[space].time_of_last_ack_eliciting_packet else {
 				continue;
 			};
-			// While another path could take over, a first probe timeout counts from the oldest
-			// packet the peer has not answered, which later sends would otherwise push back
+			// While another path could take over, a probe timeout that decides whether the path went
+			// silent counts from the oldest packet the peer has not answered, which later sends would
+			// otherwise push back
 			if space == SpaceId::Data
-				&& p.pto_count == 0
+				&& p.is_answering()
 				&& self.paths.len() > 1
 				&& let Some(oldest) = p.route.unacked_since()
 			{
@@ -4044,6 +4058,9 @@ impl<R: Route> Conn<R> {
 			};
 
 			self.stats.frame_rx.record(&frame);
+			if let Some(conn) = R::many(self) {
+				conn.route.frame_rx.record(&frame);
+			}
 
 			let _guard = span.as_ref().map(|x| x.enter());
 			ack_eliciting |= frame.is_ack_eliciting();
@@ -4702,6 +4719,10 @@ impl<R: Route> Conn<R> {
 		}
 
 		self.datagrams().drop_oversized();
+		// Its oldest unacknowledged packet may have gone with the 4-tuples it gave up
+		if let Some(conn) = R::many(self) {
+			conn.recount_unacked(R::id(path));
+		}
 		self.set_loss_detection_timer(now, path);
 		// The path's state reads from its 4-tuple, which went back to the one it left: live again
 		if let Some(conn) = R::many(self) {
@@ -4716,6 +4737,9 @@ impl<R: Route> Conn<R> {
 		// The old 4-tuple's congestion wait ends with it.
 		p.observe_congestion(now, true);
 		let old = mem::replace(&mut p.data, data);
+		// What the path left unacknowledged went to the old 4-tuple, so a probe timeout of the new
+		// one counts from what goes there. Falling back counts the old one's again.
+		p.route.on_acked();
 		self.ack_frequency.sync_controller(&mut p.data);
 		// What an address left unvalidated, or still challenged after a short challenge, sent
 		// counted toward its own anti-amplification limit, so the answers still queued to it have
