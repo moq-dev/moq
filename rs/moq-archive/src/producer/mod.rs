@@ -97,7 +97,9 @@ pub struct Config {
 	///
 	/// Each rewrite PUTs the exact stored bytes with a plain overwrite, even when objects are
 	/// created create-only: neither `.info` nor an object ever changes for its key, so it replaces
-	/// nothing. The producer keeps each track's newest object bytes in memory for this.
+	/// nothing. The producer keeps each subscribed track's newest object bytes in memory for this;
+	/// once a track's subscription ends (it finished or left the broadcast), it releases them and
+	/// reads them back from the store at each rewrite, until the track is listed again.
 	pub info_refresh: Option<Duration>,
 	/// Where each named track starts until this prefix stores a position for it: the group key
 	/// its recording begins at, skipping every earlier group, as when another archive already
