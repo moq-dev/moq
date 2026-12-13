@@ -63,9 +63,17 @@ export function fallback(primary: URL, url: URL, tokens: readonly string[], carr
 	return credential(url, tokens, carrier);
 }
 
-/** `url` with `jwt` appended to its query. @internal */
+/**
+ * `url` with `jwt` appended to its query. A lone empty `jwt` is dropped first, since the service
+ * reads it as no credential but refuses it beside a second one; any other `jwt` stays, so a
+ * duplicate is still refused.
+ *
+ * @internal
+ */
 function withJwt(url: URL, jwt: string): URL {
 	const next = new URL(url);
+	const existing = next.searchParams.getAll("jwt");
+	if (existing.length === 1 && existing[0] === "") next.searchParams.delete("jwt");
 	next.searchParams.append("jwt", jwt);
 	return next;
 }
