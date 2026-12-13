@@ -444,7 +444,7 @@ Accepted, flat per operation:
 - e2ee `protect` is 1.5x release on grouped frames and 1.21x on datagrams. The
   crypto is unchanged; the rest is the per-group model cost accepted above.
   Both branches expand the AES-GCM key on every frame, about a quarter of
-  `protect`, which the [performance audit](/quest/m3/audit-perf.md) owns.
+  `protect`, which the [performance audit](/quest/0.22.x/audit-perf.md) owns.
 - gst `moqsink/eos` is +12% instructions per event, from
   [moq-dev/moq#5512](https://github.com/moq-dev/moq/pull/5512) and the gstreamer-rs 0.25
   bump in [moq-dev/moq#6169](https://github.com/moq-dev/moq/pull/6169).
@@ -457,7 +457,7 @@ Accepted, flat per operation:
   frame) and the IETF `/fetch` delivery rows also reappear unchanged.
 - The TS export still grows with track count (1.50x at `1x1` to 2.24x at
   `16x64`). The T-STD schedule scans and sorts every queued unit per PCR slot,
-  which the [performance audit](/quest/m3/audit-perf.md) owns.
+  which the [performance audit](/quest/0.22.x/audit-perf.md) owns.
 
 Noise: `frame_recv/upfront/size=262144/streams=64` is 3 to 4x in wall time at
 0.96x instructions. Its 1.6M page faults (against 192k) are glibc returning
@@ -483,7 +483,7 @@ Decided 2026-10-25 (maintainer), in
   the cut; [moq-dev/moq#6921](https://github.com/moq-dev/moq/pull/6921)
   flattened it.
 - The TS schedule's growth is left to the
-  [performance audit](/quest/m3/audit-perf.md); it does not block the cut.
+  [performance audit](/quest/0.22.x/audit-perf.md); it does not block the cut.
 - ✅ Completed 2026-11-05 (see Final relay pairing): re-run the relay fanout pairing on a
   quiet host, recording `/proc/loadavg`, with
   `BENCH_ARTIFACTS=<scratch> just bench origin/release` (it also re-checks
@@ -620,4 +620,4 @@ live read is accepted, per delivered group through the session (see the
 
 ## Related
 
-- [Performance audit](/quest/m3/audit-perf.md) - compares nightly to nightly; this report compares main to release
+- [Performance audit](/quest/0.22.x/audit-perf.md) - compares nightly to nightly; this report compares main to release

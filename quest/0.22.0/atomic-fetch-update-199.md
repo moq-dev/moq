@@ -24,7 +24,7 @@ Call sites to replace (16 total across 5 crates):
 
 Steps:
 - Replace every `fetch_update(set_order, fetch_order, f)` call with an equivalent `load(fetch_order)` + `while` / `loop` + `compare_exchange_weak(current, next, set_order, fetch_order)` preserving exact success/failure `Ordering` and early-return semantics when `f` returns `None`.
-- Add `disallowed-methods` entries for `Atomic*::fetch_update` to `clippy.toml` (and `rs/kio/clippy.toml` / `rs/moq-webrtc/clippy.toml`, since per-crate `clippy.toml` overrides the root config) so the `1.98.1` CI toolchain rejects new `fetch_update` calls, and drop the stale `"Keep fetch_update while MSRV is 1.91"` clause in `quest/m3/audit-code.md`.
+- Add `disallowed-methods` entries for `Atomic*::fetch_update` to `clippy.toml` (and `rs/kio/clippy.toml` / `rs/moq-webrtc/clippy.toml`, since per-crate `clippy.toml` overrides the root config) so the `1.98.1` CI toolchain rejects new `fetch_update` calls, and drop the stale `"Keep fetch_update while MSRV is 1.91"` clause in `quest/0.22.x/audit-code.md`.
 - Confirm zero `fetch_update` call sites remain under `rs/` (excluding comments), and verify MSRV (`1.91`) compatibility alongside affected crate tests (`just check`).
 
 Public API: none. Wire: none.

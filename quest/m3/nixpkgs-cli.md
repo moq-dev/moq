@@ -20,7 +20,7 @@ Decided 2026-11-05 (maintainer, /quest-plan):
   is when every distribution builds `moq-cli`'s default feature set with
   capture and play enabled (decided 2026-12-07: no separate `full` feature).
 
-Follow [moq-relay in nixpkgs](/quest/m3/nixpkgs-relay.md)'s process: prepare
+Follow [moq-relay in nixpkgs](/quest/0.22.x/nixpkgs-relay.md)'s process: prepare
 a branch on kixelated/nixpkgs with `Assisted-by:` trailers, then wait for the
 maintainer to review and open the PR. The maintainer-list entry already exists
 by then.
@@ -37,4 +37,4 @@ their driver libraries, so make them findable at runtime (for example
 ## Required
 
 - [Ship capture and playback](/quest/m3/cli-packaging.md) - turns capture and play on in `moq-cli`'s default feature set that the nixpkgs package builds
-- [moq-relay in nixpkgs](/quest/m3/nixpkgs-relay.md) - kixelated's maintainer entry and the package conventions
+- [moq-relay in nixpkgs](/quest/0.22.x/nixpkgs-relay.md) - kixelated's maintainer entry and the package conventions

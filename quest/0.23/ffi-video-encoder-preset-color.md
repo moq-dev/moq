@@ -8,7 +8,7 @@ Expose `moq-video`'s `Preset`, `Color`, and `Sink::applied()` / `Sink::name()` c
 
 Decided 2026-12-12 (maintainer, `/quest-import`): ✅ wait for `0.23` (`phase = "breaking"`) to add `preset` and `color` cleanly in-place on `MoqVideoEncoderOutput`/`MoqVideoEncoderInput` alongside `name()`/`applied()` methods across the bindings shipping in `0.23`, rather than shipping throwaway additive builders in `0.22.x` (rejected: `0.22.x` additive builder + `0.23` consolidation; closing without exposure).
 
-- Coordinate with the `0.23` FFI exporter / generated C switch ([ffi-exporter](/quest/m3/ffi-exporter.md)) and `rs/libmoq` retirement ([c-retire](/quest/m3/release/c-retire.md), as `0.22` is the final `libmoq` line): target `moq-ffi` and the active generated C/C++/Python/Kotlin/Swift/Go wrappers scheduled to ship in `0.23`, skipping hand-written `rs/libmoq` ABI additions unless `libmoq` is still retained at implementation time.
+- Coordinate with the `0.23` FFI exporter / generated C switch ([ffi-exporter](/quest/0.23/ffi-exporter.md)) and `rs/libmoq` retirement ([c-retire](/quest/0.24/c-retire.md), as `0.22` is the final `libmoq` line): target `moq-ffi` and the active generated C/C++/Python/Kotlin/Swift/Go wrappers scheduled to ship in `0.23`, skipping hand-written `rs/libmoq` ABI additions unless `libmoq` is still retained at implementation time.
 - `rs/moq-ffi/src/video.rs`:
   - Expose `moq_video::encode::Preset` (`LowLatency`, `Balanced`, `Quality`), `moq_video::Color` (matrix, range, primaries, transfer, defaulting to `None` / `Color::infer` when omitted), and `moq_video::encode::Applied` (effective preset, controls string, `cut`, `frame_drops`) using future-proof shapes matching the active FFI layer (`rs/moq-ffi/AGENTS.md` or the post-exporter binding conventions if migrated).
   - Add `preset` to `MoqVideoEncoderOutput`, `color` to `MoqVideoEncoderInput`, and `name()` / `applied()` methods on both `MoqVideoEncoder` and `MoqVideoProducer`.
@@ -24,5 +24,5 @@ Public API: breaking (`0.23` in-place fields and new methods across `moq-ffi` an
 
 ## Related
 
-- [Replace UniFFI with rust2-ffi](/quest/m3/ffi-exporter.md) - `0.23` FFI exporter switch that sets the binding shapes
-- [Retire the hand-written libmoq crate](/quest/m3/release/c-retire.md) - retires `rs/libmoq` after `0.22` in favor of generated C bindings
+- [Replace UniFFI with rust2-ffi](/quest/0.23/ffi-exporter.md) - `0.23` FFI exporter switch that sets the binding shapes
+- [Retire the hand-written libmoq crate](/quest/0.24/c-retire.md) - retires `rs/libmoq` after `0.22` in favor of generated C bindings

@@ -245,6 +245,63 @@ async fn interest_changes_wait_for_the_unanswered_edit() {
 	assert_eq!(stream.try_wire(), None);
 }
 
+#[kio::test]
+async fn disjoint_edit_does_not_hold_an_empty_snapshot() {
+	let (subscriber, consumer) = subscriber();
+	let mut routed = Routed::new(&subscriber, 1, &Permit::default(), None, None).unwrap();
+	let a = consumer.scope("a", &crate::Prefixes::all()).unwrap();
+	let reader = a.routes();
+	let mut other = Routed::new(&subscriber, 1, &Permit::default(), None, None).unwrap();
+	other.update([Open(Path::from_static("a"), subscriber.origin.snapshot("a"))]);
+	pump(&mut other, &subscriber);
+	let mut request = std::pin::pin!(consumer.request("a", None));
+	routed.update([Open(Path::from_static("a"), subscriber.origin.snapshot("a"))]);
+	pump(&mut routed, &subscriber);
+	assert!(futures::poll!(request.as_mut()).is_pending());
+	routed.update([Open(Path::from_static("b"), subscriber.origin.snapshot("b"))]);
+	let Some(Msg::Ask(edit)) = routed.stream().try_wire() else {
+		panic!("expected b")
+	};
+	routed.ask(edit);
+	routed.receive(Wire::Synced { prefix: 0 }).unwrap();
+	routed.release();
+	assert!(reader.poll_synced(&kio::Waiter::noop()).is_pending());
+	assert!(futures::poll!(request.as_mut()).is_pending());
+	other.receive(Wire::Synced { prefix: 0 }).unwrap();
+	other.release();
+	assert!(reader.poll_synced(&kio::Waiter::noop()).is_ready());
+	assert!(futures::poll!(request.as_mut()).is_ready());
+	let child = a.scope("child", &crate::Prefixes::all()).unwrap().routes();
+	routed.update([Open(
+		Path::from_static("a/child"),
+		subscriber.origin.snapshot("a/child"),
+	)]);
+	routed.release();
+	assert!(child.poll_synced(&kio::Waiter::noop()).is_ready());
+}
+
+#[kio::test]
+async fn cancelling_a_queued_parent_reconsiders_its_child() {
+	let (subscriber, consumer) = subscriber();
+	let mut routed = Routed::new(&subscriber, 1, &Permit::default(), None, None).unwrap();
+	let reader = consumer.scope("a/x", &crate::Prefixes::all()).unwrap().routes();
+	let open = |path: &'static str| Open(Path::from_static(path), subscriber.origin.snapshot(path));
+	routed.update([open("a/x")]);
+	pump(&mut routed, &subscriber);
+	routed.update([open("b")]);
+	let Some(Msg::Ask(edit)) = routed.stream().try_wire() else {
+		panic!("expected b")
+	};
+	routed.ask(edit);
+	routed.update([open("a")]);
+	routed.receive(Wire::Synced { prefix: 0 }).unwrap();
+	routed.release();
+	assert!(reader.poll_synced(&kio::Waiter::noop()).is_pending());
+	routed.update([Close(Path::from_static("a"))]);
+	routed.release();
+	assert!(reader.poll_synced(&kio::Waiter::noop()).is_ready());
+}
+
 /// Both ends drop every claim within a prefix an edit removes when its ANNOUNCE_OK
 /// arrives: the claim's Announce ID is retired with no ANNOUNCE_END, and no route
 /// reaches it any longer.
@@ -429,6 +486,28 @@ async fn a_grant_change_unsyncs_only_the_readers_it_can_show_more() {
 	assert!(synced(&bd), "`b/d` is no longer shown");
 	answer(&mut routed, 2);
 	assert!(synced(&everything) && synced(&bc));
+}
+
+#[kio::test]
+async fn another_grant_does_not_postpone_an_acknowledged_gain() {
+	let (subscriber, consumer) = subscriber();
+	let grant = |paths: &[&str]| Permit::granting(paths.iter().map(|p| crate::Prefix::try_from(*p).unwrap()).collect());
+	let mut routed = Routed::new(&subscriber, 1, &grant(&[]), None, None).unwrap();
+	let a = consumer.scope("a", &crate::Prefixes::all()).unwrap().routes();
+	let all = consumer.routes();
+	routed.update([Open(Path::empty(), subscriber.origin.snapshot(""))]);
+	routed.release();
+	routed.limit(&grant(&["a"])).unwrap();
+	let Some(Msg::Ask(edit)) = routed.stream().try_wire() else {
+		panic!("expected a")
+	};
+	routed.ask(edit);
+	routed.limit(&grant(&["a", "b"])).unwrap();
+	routed.receive(Wire::Ok).unwrap();
+	routed.receive(Wire::Synced { prefix: 0 }).unwrap();
+	routed.release();
+	assert!(a.poll_synced(&kio::Waiter::noop()).is_ready());
+	assert!(all.poll_synced(&kio::Waiter::noop()).is_pending());
 }
 
 /// A grant change that shows more within a prefix asked, though within no reader's, still
