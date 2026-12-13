@@ -244,9 +244,10 @@ export interface Info {
 	 * Publisher Max Age: how long, in milliseconds, a superseded group stays fresh, or `null` for
 	 * no publisher limit. It is stale once either clock reaches the budget: the wall-clock time
 	 * since its successor arrived at this hop, or how far its end (for a whole group) or the
-	 * lowest known timestamp above it trails the live edge. The newest group is never stale, and an untimed track is judged by the wall
-	 * clock alone. Reported in TRACK_INFO (Lite05+) so relays re-serve with the same bound. A
-	 * track received without one has no limit; zero serves only the live edge.
+	 * lowest known timestamp above it trails the live edge. The newest group is never stale.
+	 * An untimed track is judged by the wall clock alone. Reported in TRACK_INFO (Lite05+) so
+	 * relays re-serve with the same bound. A track received without one has no limit. Zero
+	 * serves only the live edge.
 	 * This clamps each subscriber budget. A freshness bound, not retention: a hop's cache bounds
 	 * the bytes it keeps with its own window.
 	 */
@@ -5866,8 +5867,8 @@ export class Subscriber {
 	// or the keys up to the next group cached or gone, skipping what was handed out. So it costs what
 	// the cache holds, never the history since the join. It keeps steps to resume from, popped by what
 	// moves a reach under them: a wider budget or an edge moved back, and a group the timeline lost or
-	// gained below them (see `TrackState.lost`). It stops below a group yet to start, which may start
-	// with no timestamp and leave the keys below it unbounded. Steps merge as a skew binary counter
+	// gained below them (see `TrackState.lost`). A new first frame can only tighten
+	// the bound for keys already passed. Steps merge as a skew binary counter
 	// does, so they number the log of the pieces walked, and a pop walks again at most about twice what
 	// it took back.
 	#pastBudget(drift: Drift, read: bigint): { floor: bigint; passed: bigint } {
@@ -5917,6 +5918,7 @@ export class Subscriber {
 		if (below > 0) steps.splice(0, below);
 
 		const departed = departedOf(producer);
+		const walked = { own: true, walk: this.#walk(drift) };
 		let at = max(steps[steps.length - 1]?.key ?? floor, floor);
 		let reach = steps[steps.length - 1]?.reach ?? Number.NEGATIVE_INFINITY;
 		for (;;) {
@@ -5929,9 +5931,8 @@ export class Subscriber {
 				at = next;
 				continue;
 			}
-			const here = this.#reach(at, drift.end, drift.scope);
-			if (here === undefined || edge.at - here < widest || this.#awaitsStart(at, drift))
-				return { floor, passed: at };
+			const here = this.#reach(at, drift.end, drift.scope, walked);
+			if (here === undefined || edge.at - here < widest) return { floor, passed: at };
 			// The keys sharing its reach: a cached group alone, else up to the next group cached or gone.
 			const index = lowerBound(timeline, at);
 			let next = timeline[index]?.start === at ? at + 1n : (timeline[index]?.start ?? edge.key);
@@ -5971,19 +5972,6 @@ export class Subscriber {
 		return UNBOUNDED;
 	}
 
-	// Whether the first group after `key` that #after would count, failed and out-of-scope ones
-	// skipped, has yet to start and could tighten the bound.
-	#awaitsStart(key: bigint, drift: Drift): boolean {
-		const timeline = this.#state.timeline;
-		for (let i = lowerBound(timeline, key + 1n); i < timeline.length; i++) {
-			const group = timeline[i];
-			if (drift.end !== undefined && group.start >= drift.end) return false;
-			if (hooks.groupFailed(group) || !this.#judges(group.start, drift.scope)) continue;
-			return !hooks.groupStarted(group);
-		}
-		return false;
-	}
-
 	// Take what changed since the last probe as unjudged again: every key once the terms it
 	// was judged under change, else the drop runs changed or forgotten, the groups the timeline
 	// lost or gained with the gaps they bound, and what the received edge rose over, which
@@ -6016,7 +6004,7 @@ export class Subscriber {
 					i >= 0 &&
 					(hooks.groupFailed(timeline[i]) ||
 						!this.#judges(timeline[i].start) ||
-						hooks.groupMinimum(timeline[i]) === undefined)
+						(state.info.peek()?.timescale != null && hooks.groupMinimum(timeline[i]) === undefined))
 				)
 					i--;
 				insertRun(this.#unjudged, i < 0 ? 0n : timeline[i].start + 1n, run.end);
@@ -6607,10 +6595,7 @@ export class Subscriber {
 				}
 				while (delivered.has(live)) live++;
 			}
-			const unstarted = subscriber.#state.timeline.some(
-				(group) => !hooks.groupFailed(group) && !hooks.groupStarted(group),
-			);
-			return { walked, live, unstarted };
+			return { walked, live };
 		};
 		// Mirrors the Rust `Subscriber::ask_unproven`: a copy that is another front's logical track
 		// asks its serving copy the same way, one level per nesting.

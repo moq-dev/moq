@@ -7861,7 +7861,7 @@ test("a late empty group does not reopen fills already past the media budget", a
 // Where an arrival read's fill floor walks, over random groups landing in any order (stamped, empty,
 // headless, or yet to start), groups starting, budgets moving, and the cache evicting: the lowest key
 // it has not handed out that media time judged alone does not put past the widest budget, as a reader
-// that never walked judges it, and never past that while a group it holds has yet to start.
+// that never walked judges it, including while a group it holds has yet to start.
 test("an arrival read's fill floor walks to where each key judged alone puts it", async () => {
 	type Op =
 		| { kind: "land"; key: bigint; form: "stamped" | "empty" | "headless" | "open" }
@@ -7944,9 +7944,8 @@ test("an arrival read's fill floor walks to where each key judged alone puts it"
 					}
 					drainArrivals(reader);
 					await yieldNow();
-					const { walked, live, unstarted } = hooks.fillFloor(reader);
-					if (unstarted) expect(walked).toBeLessThanOrEqual(live);
-					else expect(walked).toBe(live);
+					const { walked, live } = hooks.fillFloor(reader);
+					expect(walked).toBe(live);
 				}
 				reader.close();
 			} finally {
