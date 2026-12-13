@@ -55,7 +55,8 @@ async fn run(version: Version) {
 	estimate.set(Some(ESTIMATE)).unwrap();
 	let allocator = Allocator::new(estimate.consume());
 
-	let server = driver::endpoint::Endpoint::new(endpoint(1, 1).with_server(server_config), network.bind(RELAY)).unwrap();
+	let server =
+		driver::endpoint::Endpoint::new(endpoint(1, 1).with_server(server_config), network.bind(RELAY)).unwrap();
 	let client = driver::endpoint::Endpoint::new(endpoint(1, 2), network.bind(PUBLISHER)).unwrap();
 	let relay = origin_producer();
 	let accept = async {
