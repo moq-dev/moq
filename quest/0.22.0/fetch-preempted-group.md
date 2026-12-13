@@ -2,63 +2,46 @@
 
 ## Goal
 
-A reader whose budget still wants a group, such as an ordered reader with no
-max age, gets that group whole even when the publisher reset its Group
-Stream to make room for a higher-priority one. Today it does not: the
-reader's group ends with `TOO_FAR_BEHIND` after the frames that arrived, and
-the next group follows, on every moq-lite version. Rust and `@moq/net`
-behave alike.
+A routed Origin reader in Rust or `@moq/net` reads a preempted group through
+the original handle, without duplicate frames, while its budget still wants
+the group and recovery attempts remain. This applies where the route can
+request a fill. Lite-01 through lite-04 have no recovery request. Bare
+subscribers outside the Origin front have no route to ask.
 
 ## Plan
 
-Found by [moq-dev/moq#8965](https://github.com/moq-dev/moq/pull/8965), which
-made the reset to make room a final drop on lite-07 too and left a reader to
-fetch the group itself. `test/stream-credit` does that fetch by hand in the
-tab (`test/stream-credit/src/main.ts`), and every fetched group comes back
-whole, so the publisher side is done.
+[The stream credit change](https://github.com/moq-dev/moq/pull/8965) made a
+reset to make room final on the subscription. Recover the missing frames
+from that route on a separate request.
 
-Where the gap is:
+- Model repeated preemption first in `rs/moq-net/verify/recover/StaleRecover.tla`.
+  Bound recovery even when a peer resets every response. Preserve the
+  reader's priority and expiry across the request.
+- In `rs/moq-net/src/model/resume/recover.rs` and `js/net/src/resume.ts`,
+  treat typed TooFarBehind, DeliveryTimeout and Evicted as delivery losses
+  for subscribed and fetched groups. Excuse Old only when the subscription's
+  judgment does not settle this reader (see `judged_under` and `excuses`).
+  Keep content, protocol, refusal and withdrawal errors terminal on that route.
+- On lite-07 use one bounded SUBSCRIBE with immediate subscriber FIN
+  (maintainer, 2026-11-24). For known plain groups start at the first missing
+  frame and end at frame zero of the following group. For DEFLATE or unknown
+  compression replay from zero and skip the prefix to restore the dictionary
+  ([maintainer, 2026-11-29](https://github.com/moq-dev/moq/pull/9992)).
+  This is the baseline for measuring takeover.
+- Carry frameStart and priority internally through JS wire and lite subscriber
+  fetches. Use committed track metadata before encoding the range. Include
+  frame offset in coalescing. Check lite-05/06 whole-group RangeFills for
+  mid-group recovery. If that needs substantial changes, scope this work to
+  lite-07 and file a follow-up for legacy fills.
+- Exercise the ordered reader in `rs/moq-net/tests/integration/stream_credit.rs`
+  and remove the manual retry in `test/stream-credit`. Require complete reads
+  for high. Mid and low have zero budget and may expire. Verify contention
+  independently of errors escaping to the page. Run `just test interop --all`.
 
-- `resume::Recover` (`rs/moq-net/src/model/resume.rs`, the verdict paths in
-  `Recover::poll_serving` and the drop recording) ends a group with a route's
-  non-retryable error, and `Error::retryable` (`rs/moq-net/src/error.rs`)
-  excludes `TooFarBehind`. The
-  `a_verdict_is_never_asked_of_its_own_route` test pins that.
-- `js/net/src/resume.ts` `routeFailed` does the same.
+No public API or wire changes.
 
-Recommended: a reader fetches a group it still wants whatever code the drop
-or reset carried, rather than matching on `TooFarBehind`. A drop judges the
-route's subscription, not whether the group exists, as the comment in
-`Recover::poll_serving` already says. Only a verdict the reader's own budget would
-reach, such as a stale (OLD) drop judged against the budget it sent, ends
-the group. Since [moq-dev/moq#8908](https://github.com/moq-dev/moq/pull/8908)
-a lite-07 subscriber already asks again, on a request of its own, for an OLD
-drop a wider reader still wants (`stale_budget` in
-`rs/moq-net/src/lite/subscriber.rs`); a drop to make room can take the same
-path. Updated 2026-11-24 (maintainer, /quest-plan of the subscribe/fetch
-audit): on lite-07, `FETCH` is removed and `SUBSCRIBE_OLD` carries its
-judged `Max Age` (replacing `stale_budget`), so re-requesting a preempted
-(`TOO_FAR_BEHIND`) group uses a one-shot bounded `SUBSCRIBE`
-with immediate subscriber `FIN` rather than wire `FETCH`. Decided 2026-11-29
-(maintainer, on [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992)):
-✅ start the bounded `SUBSCRIBE` at the first missing frame
-(`[Position(G, first_missing), Position(G + 1, 0))`) for known uncompressed
-groups instead of replaying from frame 0 when a prefix is already held, and use
-that as takeover's baseline (rejected:
-whole-group replay from frame 0). For compressed (lite-07 DEFLATE) groups (or
-before compression is known), keep the frame-zero fill
-(`[Position(G, 0), Position(G + 1, 0))`) and skip already-delivered frames,
-since a fresh partial stream lacks the earlier frames' DEFLATE dictionary
-state. Model the change with the verify-resume skill first,
-since it changes which errors end a group.
+## Waiting
 
-Tests: `rs/moq-net/tests/integration/stream_credit.rs`
-`a_reset_group_is_fetched_whole` drops its manual `fetch_group` and reads
-the group whole through the ordered reader; `test/stream-credit` drops the
-tab's fetch and asserts the top two tiers read every group whole. Run
-`just test interop --all`.
-
-This also gives takeover's "Measure first"
-the drop plus bounded SUBSCRIBE baseline it compares a continuation against.
-
-Public API: none. Wire: none.
+- Maintainer: When a recovery stream itself loses credit, which limit should Rust and JS enforce on the same route?
+  - Two recovery requests per group (Recommended) - survives one immediate re-preemption and bounds replay of compressed or legacy prefixes even if a peer advances by one frame each time. A third preemption ends the read even after progress.
+  - One request per first missing frame - allows sustained recovery while complete frames arrive, but an immediate second reset ends the read and frame-zero replay can cost quadratic work.

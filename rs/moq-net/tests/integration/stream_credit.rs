@@ -147,10 +147,7 @@ async fn a_newer_group_resets_an_unfinished_older_one() {
 	}
 }
 
-/// A group whose stream a newer one reset to make room is given up on its subscription, on
-/// lite-07, whose copy can be fetched by key: its reader ends with TOO_FAR_BEHIND after the frames that arrived, and a
-/// FETCH returns it whole once it finishes. So does one on a lite-07 relay link, where the
-/// `ietf` extension changes nothing for a moq-lite track.
+/// A newer group takes the only credit. The ordered reader recovers the missing suffix.
 #[kio::test]
 async fn a_reset_group_is_fetched_whole() {
 	for (version, ietf) in [("moq-lite-07", false), ("moq-lite-07", true)] {
@@ -211,36 +208,13 @@ async fn a_reset_group_is_fetched_whole() {
 			.unwrap();
 		assert_eq!(group.start, 1);
 
-		let end = kio::clock::timeout(Duration::from_secs(5), reset.read_frame())
-			.await
-			.expect("the reset group ends");
-		let err = end
-			.err()
-			.unwrap_or_else(|| panic!("{version} ietf: {ietf}: the reset group ends cleanly"));
-		assert_eq!(
-			moq_net::StreamError::from(&err),
-			moq_net::StreamError::TooFarBehind,
-			"{version} ietf: {ietf}"
-		);
-
-		// Written after the reset: no stream carries them, but a FETCH does.
 		older
 			.write_frame(Frame::new(older.at_start(), b"b".as_slice()))
 			.unwrap();
 		older.finish().unwrap();
-		let mut fetched = kio::clock::timeout(Duration::from_secs(5), remote.fetch_group(0, None))
-			.await
-			.expect("the fetch is answered")
-			.unwrap_or_else(|err| panic!("{version} ietf: {ietf}: {err}"));
-		let mut frames = Vec::new();
-		while let Some(frame) = kio::clock::timeout(Duration::from_secs(5), fetched.read_frame())
-			.await
-			.expect("the fetched group arrives")
-			.unwrap()
-		{
-			frames.push(frame.payload);
-		}
-		assert_eq!(frames, [b"a".as_slice(), b"b".as_slice()], "{version} ietf: {ietf}");
+		let frame = reset.read_frame().await.unwrap().unwrap();
+		assert_eq!(frame.payload, b"b".as_slice(), "{version} ietf: {ietf}");
+		assert!(reset.read_frame().await.unwrap().is_none());
 	}
 }
 
