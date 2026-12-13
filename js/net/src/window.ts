@@ -609,12 +609,6 @@ export interface Holdings {
 	containing(time: bigint, budget: number): Containing;
 	/** The lowest group held starting at or after `from`. */
 	nextStart(from: bigint): bigint | undefined;
-	/**
-	 * {@link containing} by the groups published live alone: one a fill wrote is a lookup's answer,
-	 * which its probe places, so a time it may contain stays "unknown". Absent for
-	 * {@link containing}. Mirrors the Rust `Holdings::containing_live`.
-	 */
-	containingLive?(time: bigint, budget: number): Containing;
 	/** Whether nothing more can arrive here, so a time start nothing contains reaches back to the oldest group rather than wait. */
 	complete(): boolean;
 	/**
@@ -1115,13 +1109,7 @@ export class Window {
 		let started = false;
 		for (const entry of tried) {
 			// Every key waiting on one time waits under the widest budget among their ranges.
-			const budget = this.#widestOf(entry.keys);
-			// One also looking its start up leaves the groups a fill wrote to that lookup.
-			const probing = [...entry.keys].some((key) => this.#spans.get(key)?.looking);
-			const containing =
-				probing && holdings.containingLive
-					? holdings.containingLive(entry.time, budget)
-					: holdings.containing(entry.time, budget);
+			const containing = holdings.containing(entry.time, this.#widestOf(entry.keys));
 			let start: bigint;
 			let floored: boolean;
 			if (typeof containing === "object") [start, floored] = [containing.at, true];
@@ -1146,7 +1134,6 @@ export class Window {
 		span.start = start;
 		span.floored = floored;
 		span.waiting = false;
-		// A lookup asked while it waited gives way to the groups held placing it.
 		const floor = unresolved(at, start, floored, holdings);
 		span.looking = floor !== undefined ? { time: at, floor } : undefined;
 		this.#count(key, span);
@@ -1330,6 +1317,14 @@ export class Window {
 		return lookups;
 	}
 
+	/** A live group supersedes a pending lookup only if no gap could hold a closer group. */
+	foundLive(time: bigint, start: bigint, holdings: Holdings): boolean {
+		return (
+			unresolved(time, start, true, holdings) === undefined &&
+			this.found(time, { kind: "group", group: start }, holdings)
+		);
+	}
+
 	/**
 	 * The lookup of time start `at` answered: its spans start where the answer says, never where the
 	 * groups held happen to. Left unanswered because no handler is left, they start where the groups
@@ -1370,7 +1365,10 @@ export class Window {
 						: holdings.looksUp?.()
 							? 0n
 							: undefined;
-					if (floor !== undefined && floor < asked) span.looking = { time: at, floor };
+					if (floor !== undefined && floor < asked) {
+						span.looking = { time: at, floor };
+						span.waiting = false;
+					}
 				}
 			}
 			this.#count(key, span);
@@ -1516,11 +1514,9 @@ export class Window {
 			return;
 		}
 		if (start === "waiting") {
-			// Reads only the groups from its time until the groups held place it; see #startWaiting. A
-			// handler serving the history may hold it already: look it up from the oldest key meanwhile,
-			// unless a group arriving first places it.
+			// With a history handler the lookup alone places the start, even on an empty track.
 			const looking = at !== undefined && holdings.looksUp?.() ? { time: at, floor: 0n } : undefined;
-			this.#count(key, { at, start: 0n, end, floored: false, looking, waiting: true, budget });
+			this.#count(key, { at, start: 0n, end, floored: false, looking, waiting: !looking, budget });
 			return;
 		}
 		// A time start the groups held can't place reads nothing until its lookup answers.

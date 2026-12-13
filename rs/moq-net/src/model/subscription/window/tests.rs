@@ -909,7 +909,12 @@ fn a_time_start_before_any_group_looks_up_while_it_waits() {
 			assert_eq!(window.lookups().count(), 0);
 		}
 		keys.held.insert(400);
-		assert!(window.settle(Some(400), &keys));
+		if abandoned {
+			assert!(window.settle(Some(400), &keys));
+		} else {
+			assert!(!window.settle(Some(400), &keys));
+			assert!(window.found_live(500, 400, &keys));
+		}
 		assert_eq!(window.lookups().count(), 0, "abandoned: {abandoned}");
 		keys.held.insert(300);
 		window.settle(Some(400), &keys);

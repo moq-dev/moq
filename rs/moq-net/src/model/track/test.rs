@@ -18392,6 +18392,29 @@ fn an_open_group_answering_an_empty_tracks_time_start_waits_for_its_end() {
 	assert_eq!(start(&mut subscriber), Some(1400));
 }
 
+/// Closing before the reader polls must not discard the lookup's answer in a pause.
+#[test]
+#[cfg(feature = "async")]
+fn a_time_start_keeps_its_answer_when_the_producer_closes_before_the_next_poll() {
+	let producer = track_producer("test", Info::timed());
+	let dynamic = producer.requests();
+	let mut subscriber = producer.subscribe(replay().with_ranges([Range::from(Start::Time(1700))]));
+	let waiter = kio::Waiter::noop();
+	assert!(subscriber.poll_recv_group(&waiter).is_pending());
+	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
+		panic!("the time start asks for its group");
+	};
+	let mut group = fill.accept(1000, None).unwrap().expect("a fresh group");
+	group
+		.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
+		.unwrap();
+	group.finish_at(1400).unwrap();
+	drop(fill);
+	drop(producer.finish().unwrap());
+	assert!(matches!(subscriber.poll_recv_group(&waiter), Poll::Ready(Ok(None))));
+	assert_eq!(subscriber.resolved_range(0).unwrap().start, 1400);
+}
+
 /// A handler that can tell which group holds a time, as from an index, answers a time
 /// start with a group starting below it, down to the floor: the reader starts there and
 /// asks the keys after it as misses. Below the floor is outside the fill, since the

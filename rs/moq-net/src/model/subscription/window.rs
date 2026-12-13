@@ -59,7 +59,7 @@ pub(in crate::model) trait Holdings {
 
 	/// Whether a [`Requests`](crate::track::Requests) handler serving the track's history
 	/// may look up a time its groups can't resolve: a time start before every group held
-	/// then waits on that lookup, and one with no group held yet looks up while it waits on one.
+	/// then waits on that lookup, even before the first group arrives.
 	fn looks_up(&self) -> bool {
 		false
 	}
@@ -78,12 +78,6 @@ pub(in crate::model) trait Holdings {
 
 	/// The lowest group held starting at or after `from`.
 	fn next_start(&self, from: u64) -> Option<u64>;
-
-	/// [`Self::containing`] by the groups published live alone: one a fill wrote is a lookup's
-	/// answer, which its probe places, so a time it may contain stays [`Containing::Unknown`].
-	fn containing_live(&self, time: u64, budget: Duration) -> Containing {
-		self.containing(time, budget)
-	}
 
 	/// Whether nothing more can arrive here, so a time start nothing contains reaches back
 	/// to the oldest group rather than wait.
@@ -946,13 +940,7 @@ impl Window {
 		};
 		let mut started = false;
 		for (time, key) in tried {
-			let budget = self.ranges[&key].budget();
-			// One also looking its start up leaves the groups a fill wrote to that lookup.
-			let containing = match self.spans[&key].looking {
-				Some(_) => holdings.containing_live(time, budget),
-				None => holdings.containing(time, budget),
-			};
-			let (start, floored) = match containing {
+			let (start, floored) = match holdings.containing(time, self.ranges[&key].budget()) {
 				Containing::At(start) => (start, true),
 				// The group holding it is older than any held, or nothing can arrive.
 				Containing::Before => (0, false),
@@ -972,7 +960,6 @@ impl Window {
 		let mut span = self.spans.remove(&key).expect("a waiting span");
 		self.uncount(key, &span);
 		(span.start, span.floored, span.waiting) = (start, floored, false);
-		// A lookup asked while it waited gives way to the groups held placing it.
 		span.looking = unresolved(time, start, floored, holdings)
 			.filter(|_| span.asks)
 			.map(|floor| Looking { time, floor });
@@ -1253,6 +1240,12 @@ impl Window {
 			.filter_map(|(_, key)| self.spans[key].looking.map(|looking| (looking.time, looking.floor)))
 	}
 
+	/// A live group arrived while a lookup was out. Keep asking if an intervening gap
+	/// could still hold a closer group.
+	pub fn found_live(&mut self, time: u64, start: u64, holdings: &impl Holdings) -> bool {
+		unresolved(time, start, true, holdings).is_none() && self.found(time, Found::Group(start), holdings)
+	}
+
 	/// The lookup of time start `time` answered: its spans start where the answer says,
 	/// never where the groups held happen to. Left unanswered because no handler is left,
 	/// they start where the groups held say, as with no handler at all, unless the cache since
@@ -1295,6 +1288,7 @@ impl Window {
 				span.looking = floor
 					.filter(|floor| asked.is_some_and(|asked| *floor < asked))
 					.map(|floor| Looking { time, floor });
+				span.waiting &= span.looking.is_none();
 			}
 			self.count(key, span);
 		}
@@ -1417,16 +1411,19 @@ impl Window {
 				self.pending.insert(key);
 				return;
 			}
-			// Reads only the groups from its time until the groups held place it; see
-			// [`Self::start_waiting`].
-			// A handler serving the history may hold it already: look it up from the oldest key
-			// meanwhile, unless a group arriving first places it.
+			// With a history handler the lookup alone places the start, even on an empty track.
 			Placed::Waiting => {
 				let looking = anchor
 					.filter(|_| asks && holdings.looks_up())
 					.map(|time| Looking { time, floor: 0 });
 				let span = Span::new(anchor, asks, 0, end, false, budget, looking);
-				self.count(key, Span { waiting: true, ..span });
+				self.count(
+					key,
+					Span {
+						waiting: looking.is_none(),
+						..span
+					},
+				);
 				return;
 			}
 		};

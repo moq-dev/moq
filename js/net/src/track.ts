@@ -5420,11 +5420,6 @@ export class Subscriber {
 				return { runs, mark };
 			},
 			nextStart: (from) => keys[keyIndex(keys, from)],
-			containingLive: (time, budget) => {
-				const index = keyIndex(keys, time + 1n);
-				if (index > 0 && filledAt(producer, keys[index - 1])) return "unknown";
-				return holdings.containing(time, budget);
-			},
 			// Only once the producer is gone: a group held below a reached end may still start.
 			complete: () => state.closed.peek() !== undefined,
 			// A received copy's handler is its session, which fetches by group alone.
@@ -5568,8 +5563,7 @@ export class Subscriber {
 		if (this.#refusal || this.#resume || this.#window.settled) return this.#refusal;
 		// The live feed had no group when the ranges resolved, so the newest one then was the first.
 		const latest = this.#window.pending ? this.#state.first : this.#latestGroup();
-		// Settle first, as the Rust `Cursor` syncs before it looks up: a group already held places a
-		// time start ahead of a lookup's answer, and a lookup it superseded is withdrawn.
+		// Settling may add a lookup. Only the lookup can place its start.
 		let moved = this.#window.settle(latest, this.#holdings());
 		if (this.#lookUp()) moved = true;
 		if (moved) this.#moved();
@@ -5622,7 +5616,19 @@ export class Subscriber {
 				if (start === undefined) continue;
 			} else {
 				const answer = stage.lookup?.answer();
-				if (answer === undefined && stage.lookup && !stage.lookup.done()) continue;
+				if (answer === undefined && stage.lookup && !stage.lookup.done()) {
+					// A fill's group needs its own probe, even when already in the cache.
+					if (!producer || lookup.floor !== 0n) continue;
+					const keys = keysOf(producer);
+					const key = keys[keyIndex(keys, time + 1n) - 1];
+					if (key === undefined || filledAt(producer, key)) continue;
+					const live = reached(key, time, wholeAt(producer, key));
+					if (!this.#window.foundLive(time, live, this.#holdings())) continue;
+					moved = true;
+					this.#lookups.splice(this.#lookups.indexOf(lookup), 1);
+					leaveLook(stage);
+					continue;
+				}
 				stage.lookup?.leave();
 				// A group answered below the time, or the one below a floor no group starts from, may end
 				// whole before the time, which then lies in the pause past it: its span places the time,

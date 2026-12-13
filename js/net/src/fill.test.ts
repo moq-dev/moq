@@ -1971,6 +1971,26 @@ test("fill: an open group answering an empty track's time start waits for its en
 	broadcast.close();
 });
 
+test("fill: a time start keeps its answer when the producer closes before the next poll", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const requests = track.requests();
+	const reader = track.subscribe(fromTime(1700n));
+	const next = reader.recvGroup();
+	const fill = defined(await requests.requestedFill());
+	const group = defined(fill.accept(1000n));
+	group.writeFrame({ payload: enc.encode("frame"), timestamp: Timestamp.fromMillis(1000) });
+	group.finishAt(1400n);
+	fill.close();
+	track.finish();
+	track.close();
+	expect(await next).toBeUndefined();
+	expect(hooks.servingResolved(reader)[0]?.start).toBe(1400n);
+	reader.close();
+	requests.close();
+	broadcast.close();
+});
+
 // A live group placing an empty track's time start before its lookup answers withdraws the lookup,
 // open or not. Mirrors the Rust `a_live_group_places_an_empty_tracks_time_start_first`.
 test("fill: a live group places an empty track's time start first", async () => {

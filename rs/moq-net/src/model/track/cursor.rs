@@ -2913,17 +2913,35 @@ impl Cursor {
 				} => {
 					// What the reader asks with still reaches the lookups it waits on.
 					join.update(asking);
-					let (answer, held) = match join.outcome().poll(waiter, |outcome| {
+					let outcome = match join.outcome().poll(waiter, |outcome| {
 						(outcome.time_start(time))
 							.map_or(Poll::Pending, |answer| Poll::Ready((answer, outcome.answer().cloned())))
 					}) {
-						Poll::Ready(Ok(answer)) => answer,
+						Poll::Ready(Ok(answer)) => Some(answer),
 						// Ended unanswered: no handler is left to answer it.
-						Poll::Ready(Err(closed)) => (
+						Poll::Ready(Err(closed)) => Some((
 							closed.time_start(time).unwrap_or(fill::TimeStart::Unanswered),
 							closed.answer().cloned(),
-						),
-						Poll::Pending => continue,
+						)),
+						Poll::Pending => None,
+					};
+					let Some((answer, held)) = outcome else {
+						// Only a live group can supersede a pending lookup. A fill's group needs
+						// its own probe, even when already in the cache.
+						if lookup.floor != 0 {
+							continue;
+						}
+						let state = self.state.read();
+						let Some((&key, slot)) = state.cache_state().lookup.range(..=time).next_back() else {
+							continue;
+						};
+						let start = slot.reached(key, time);
+						if !slot.filled && self.filter.window.found_live(time, start, &*state) {
+							drop(state);
+							lookup.stage = Look::Done;
+							*moved = true;
+						}
+						continue;
 					};
 					// A group answered below the time, or the one below a floor no group starts
 					// from, may end whole before the time, which then lies in the pause past it:

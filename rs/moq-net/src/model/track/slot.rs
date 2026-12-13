@@ -333,13 +333,6 @@ impl Holdings for TrackState {
 		self.cache_state().lookup.range(from..).next().map(|(&key, _)| key)
 	}
 
-	fn containing_live(&self, time: u64, budget: Duration) -> Containing {
-		match self.cache_state().lookup.range(..=time).next_back() {
-			Some((_, slot)) if slot.filled => Containing::Unknown,
-			_ => self.containing(time, budget),
-		}
-	}
-
 	fn complete(&self) -> bool {
 		// A finished lite-07 copy still served takes what it can't place from its upstream,
 		// which its session asks (see [`Subscriber::asks`]).

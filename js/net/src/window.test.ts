@@ -557,7 +557,8 @@ describe("Window", () => {
 			}
 			// The first group arriving places it, and a lower one arriving later does not.
 			held.held.add(400n);
-			expect(window.settle(400n, held)).toBe(true);
+			expect(window.settle(400n, held)).toBe(abandoned);
+			if (!abandoned) expect(window.foundLive(500n, 400n, held)).toBe(true);
 			expect(window.lookups()).toHaveLength(0);
 			held.held.add(300n);
 			window.settle(400n, held);
