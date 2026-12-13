@@ -69,13 +69,29 @@ function unavailable(status: number): boolean {
 	return status === 429 || status >= 500;
 }
 
-// S3 error codes for a request signed with a wrong or deleted key: a deploy
-// error. B2 answers a cap it reached with 403 AccessDenied instead, the same
-// code as a key lacking read access, so any other refusal is inconclusive.
+// S3's documented error codes for a request signed with a wrong or deleted
+// key: a deploy error. B2 answers a cap it reached with 403 AccessDenied
+// instead, the same code as a key lacking read access, so any other refusal
+// is inconclusive. The codes are B2's contract; its message text is not.
 const REJECTED_KEY = new Set(["SignatureDoesNotMatch", "InvalidAccessKeyId"]);
 
-// The code from an S3 XML error body, if it has one. A HEAD answer has no body.
-async function errorCode(response: Response): Promise<string | undefined> {
+function refused(status: number): boolean {
+	return status === 401 || status === 403;
+}
+
+// The S3 error code B2 refused a read with, if it gave one. A HEAD answer has
+// no body to carry it, so a refused HEAD asks again with a GET.
+async function refusalCode(client: AwsClient, url: string, response: Response): Promise<string | undefined> {
+	if (!response.body) {
+		const retried = await client.fetch(url).catch(() => undefined);
+		if (!retried) return undefined;
+		response = retried;
+	}
+	// Only an error body is short; a read that now succeeds is no refusal.
+	if (!refused(response.status)) {
+		await discard(response);
+		return undefined;
+	}
 	const text = await response.text().catch(() => "");
 	return /<Code>([^<]+)<\/Code>/.exec(text)?.[1];
 }
@@ -192,8 +208,8 @@ export default {
 				failed = true;
 				continue;
 			}
-			if (response.status === 401 || response.status === 403) {
-				const code = await errorCode(response);
+			if (refused(response.status)) {
+				const code = await refusalCode(client, url, response);
 				if (code && REJECTED_KEY.has(code)) {
 					throw new Error(`${bucket} rejected the read of ${key}: ${response.status} ${code}`);
 				}

@@ -94,6 +94,16 @@ describe("bucket reads", () => {
 		});
 	}
 
+	test("a refused HEAD reads the code from a GET", async () => {
+		// B2 answers a refused HEAD with no body, as HTTP requires.
+		const release = mock((input: Request) =>
+			input.method === "HEAD" ? new Response(null, { status: 403 }) : s3Error(403, "SignatureDoesNotMatch"),
+		);
+		b2({ release });
+		await expect(worker.fetch(request(key, "HEAD"), env)).rejects.toThrow("SignatureDoesNotMatch");
+		expect(release.mock.calls.map(([r]) => r.method)).toEqual(["HEAD", "GET"]);
+	});
+
 	// B2 answers a reached download or transaction cap this way.
 	test("a refusal that isn't the key falls back to the other bucket", async () => {
 		const body = "signed metadata";
@@ -106,7 +116,10 @@ describe("bucket reads", () => {
 	});
 
 	test("a refusal that isn't the key is retryable, not a miss", async () => {
-		b2({ release: () => s3Error(403, "AccessDenied") });
+		b2({
+			release: (input) =>
+				input.method === "HEAD" ? new Response(null, { status: 403 }) : s3Error(403, "AccessDenied"),
+		});
 		spyOn(console, "error").mockImplementation(() => {});
 		for (const method of ["GET", "HEAD"]) {
 			const response = await worker.fetch(request(key, method), env);
