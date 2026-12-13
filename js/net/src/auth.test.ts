@@ -11,7 +11,9 @@ import {
 	type Requests,
 	Unsupported,
 } from "./auth.ts";
+import { establish } from "./connection/connect.ts";
 import { accept as acceptSession, connect as connectSession, type Session } from "./connection/index.ts";
+import type { Established } from "./connection/session.ts";
 import { defined } from "./defined.test-util.ts";
 import { SessionCode, SessionError, StreamCode, StreamError, toStreamCode } from "./error.ts";
 import { appendFrame } from "./frame.test-util.ts";
@@ -67,7 +69,7 @@ async function settles(done: () => boolean): Promise<void> {
 }
 
 interface Pair {
-	client: Session;
+	client: Established;
 	server: Session;
 	transport: MockTransport;
 }
@@ -80,7 +82,7 @@ async function connect(opts: {
 }) {
 	const pair = createMockTransportPair(opts.protocol);
 	const [client, server] = await Promise.all([
-		connectSession({ url, transport: pair.client, publish: opts.publish?.consume(), auth: opts.auth }),
+		establish({ url, transport: pair.client, publish: opts.publish?.consume(), auth: opts.auth }),
 		acceptSession({ transport: pair.server, url, publish: opts.serverPublish?.consume() }),
 	]);
 	return { client, server, transport: pair.client } satisfies Pair;

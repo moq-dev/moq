@@ -34,7 +34,7 @@ import { DISCOVERY_REMOVED } from "./forward.ts";
 import type { Goaway as GoawayType, Handover as HandoverType, Redirect as RedirectType } from "./goaway.ts";
 import type { Liveness as LivenessType } from "./liveness.ts";
 import { type Backoff as BackoffType, pumpAnnounced, Reload, type ReloadStatus } from "./reload.ts";
-import type { Session as SessionType } from "./session.ts";
+import type { Established, Session as SessionType } from "./session.ts";
 import type { Probe as ProbeType, Sample as SampleType, Stats as StatsType } from "./stats.ts";
 import type { TokenStatus as TokenStatusType } from "./tokens.ts";
 import type { Transport as TransportType } from "./transport.ts";
@@ -260,7 +260,7 @@ export class Connection {
 	// Ended with this handle, so whoever answers its dials stops.
 	readonly #dials?: DialsClass;
 	readonly #status = new Signal<ReloadStatus>("disconnected");
-	readonly #established = new Signal<SessionType | undefined>(undefined);
+	readonly #established = new Signal<Established | undefined>(undefined);
 	readonly #origin = new Signal<Origin.Producer | undefined>(undefined);
 	// The loop serving this handle, set only while enabled with a URL.
 	readonly #loop = new Signal<Reload | undefined>(undefined);
