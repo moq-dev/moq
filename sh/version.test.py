@@ -123,6 +123,10 @@ class Versions(unittest.TestCase):
     def check(self, ok=True):
         return self.call(sys.executable, str(ROOT / "sh/version.py"), "--root", str(self.root), ok=ok)
 
+    def group_cut(self, group, target, ok=True):
+        args = (sys.executable, str(ROOT / "sh/version.py"), "--root", str(self.root), "--group", group, target)
+        return self.call(*args, ok=ok)
+
     def cut(self, ok=True):
         return self.call(sys.executable, str(ROOT / "sh/version.py"), "--root", str(self.root), "0.22.0", ok=ok)
 
@@ -324,6 +328,175 @@ class Versions(unittest.TestCase):
         self.assertEqual(
             tomllib.loads((self.root / "rs/binary/Cargo.toml").read_text())["package"]["version"], "0.22.0"
         )
+
+    def grouped(self, extra=""):
+        """Group `independent` with a new `grouped` crate, listing neither as a named exemption."""
+        self.crate("grouped", "0.6.2", extra)
+        self.call("cargo", "generate-lockfile", "--offline")
+        groups = {"rust": {"pair": ["independent", "grouped"]}}
+        self.config = {**self.config, "exemptions": {**self.config["exemptions"], "rust": []}, "groups": groups}
+        self.write("version.json", json.dumps(self.config))
+        return groups
+
+    def test_groups_share_a_minor_with_independent_patches(self):
+        groups = self.grouped()
+        # Groups are enforced even before the shared minor is.
+        output = self.check().stdout
+        self.assertIn("pair each share a minor", output)
+        self.assertIn("disabled", output)
+        self.crate("grouped", "0.7.0")
+        self.assertIn("must share a minor", self.check(ok=False).stderr)
+        # Members are listed once, exist, and are published; groups are Rust-only.
+        duplicate = {**self.config, "exemptions": {"rust": ["grouped"], "npm": ["@moq/qmux"]}}
+        self.write("version.json", json.dumps(duplicate))
+        self.assertIn("drop ['grouped'] from exemptions.rust", self.check(ok=False).stderr)
+        for groups, error in (
+            ({"rust": {"pair": []}}, "has no members"),
+            ({"rust": {"pair": ["independent", "missing"]}}, "missing or unpublished"),
+            ({"rust": {"pair": ["independent", "private"]}}, "missing or unpublished"),
+            ({"rust": {"a": ["independent"], "b": ["independent"]}}, "more than one version group"),
+            ({"npm": {"pair": ["@moq/qmux"]}}, "only rust"),
+        ):
+            self.write("version.json", json.dumps({**self.config, "groups": groups}))
+            self.assertIn(error, self.check(ok=False).stderr)
+
+    def test_shared_cut_leaves_group_members_off_the_shared_minor(self):
+        # A shared crate depending on a group member does not promote it.
+        self.crate("shared", "0.21.3", '[dependencies]\ngrouped = { path = "../grouped", version = "0.6.0" }\n')
+        self.grouped()
+        self.write("demo/bridge/Cargo.lock", 'version = 4\n\n[[package]]\nname = "grouped"\nversion = "0.6.2"\n')
+        self.commit("chore: group")
+        self.cut()
+        self.check()
+        packages = {p.key: p.current for p in module.packages(self.root)}
+        self.assertEqual(packages["rust", "shared"], "0.22.0")
+        self.assertEqual((packages["rust", "independent"], packages["rust", "grouped"]), ("0.6.0", "0.6.2"))
+        self.assertIn('name = "grouped"\nversion = "0.6.2"', (self.root / "demo/bridge/Cargo.lock").read_text())
+        # The cut records the config as written, without expanding groups into exemptions.
+        self.assertEqual(json.loads((self.root / "version.json").read_text()), {**self.config, "minor": "0.22"})
+        # With the shared minor active, a group cut still moves only the group and its requirements.
+        self.group_cut("pair", "0.7.0")
+        packages = {p.key: p.current for p in module.packages(self.root)}
+        self.assertEqual((packages["rust", "independent"], packages["rust", "grouped"]), ("0.7.0", "0.7.0"))
+        self.assertEqual(packages["rust", "shared"], "0.22.0")
+        self.assertIn('version = "0.7.0"', (self.root / "rs/shared/Cargo.toml").read_text())
+        self.assertIn('name = "grouped"\nversion = "0.7.0"', (self.root / "demo/bridge/Cargo.lock").read_text())
+
+    def test_group_cut_sets_every_member_and_keeps_changelogs(self):
+        self.grouped('[dependencies]\nindependent = { path = "../independent", version = "0.6.0" }\n')
+        changelog = "# Changelog\n\n## [Unreleased]\n\n## [0.6.0] - 2026-01-01\n"
+        self.write("rs/independent/CHANGELOG.md", changelog)
+        self.write(
+            "demo/bridge/Cargo.lock",
+            'version = 4\n\n[[package]]\nname = "grouped"\nversion = "0.6.2"\n'
+            '\n[[package]]\nname = "independent"\nversion = "0.6.0"\n',
+        )
+        self.commit("chore: group")
+        for target in ("0.6.0", "0.5.0", "0.7.1"):
+            self.assertNotEqual(self.group_cut("pair", target, ok=False).returncode, 0)
+        self.assertNotEqual(self.group_cut("missing", "0.7.0", ok=False).returncode, 0)
+        self.group_cut("pair", "0.7.0")
+        for name in ("independent", "grouped"):
+            manifest = tomllib.loads((self.root / f"rs/{name}/Cargo.toml").read_text())
+            self.assertEqual(manifest["package"]["version"], "0.7.0")
+        self.assertIn('version = "0.7.0"', (self.root / "rs/grouped/Cargo.toml").read_text().split("[dependencies]")[1])
+        self.assertEqual((self.root / "rs/independent/CHANGELOG.md").read_text(), changelog)
+        self.assertFalse((self.root / "rs/grouped/CHANGELOG.md").exists())
+        bridge = (self.root / "demo/bridge/Cargo.lock").read_text()
+        for name in ("independent", "grouped"):
+            self.assertIn(f'name = "{name}"\nversion = "0.7.0"\n', bridge)
+        # Other crates keep their versions.
+        shared = tomllib.loads((self.root / "rs/shared/Cargo.toml").read_text())
+        self.assertEqual(shared["package"]["version"], "0.21.3")
+        # A drifted group catches up to its newest member, which keeps its patch.
+        self.crate("grouped", "0.8.3", '[dependencies]\nindependent = { path = "../independent", version = "0.7.0" }\n')
+        self.call("cargo", "update", "--offline", "-p", "grouped")
+        self.commit("feat!: grouped breaks alone")
+        self.assertIn("must share a minor", self.check(ok=False).stderr)
+        self.group_cut("pair", "0.8.0")
+        for name, expected in (("independent", "0.8.0"), ("grouped", "0.8.3")):
+            manifest = tomllib.loads((self.root / f"rs/{name}/Cargo.toml").read_text())
+            self.assertEqual(manifest["package"]["version"], expected)
+        self.check()
+
+    def test_drifted_groups_repair_one_at_a_time_in_either_order(self):
+        # Two groups whose minors both differ: pair (independent 0.6.0, grouped 0.7.1)
+        # and duo (left 0.3.0, right 0.4.1), each also locked by a standalone project.
+        self.grouped()
+        self.crate("grouped", "0.7.1")
+        self.crate("left", "0.3.0")
+        self.crate("right", "0.4.1")
+        self.call("cargo", "generate-lockfile", "--offline")
+        self.config["groups"]["rust"]["duo"] = ["left", "right"]
+        self.write("version.json", json.dumps(self.config))
+        self.write(
+            "demo/bridge/Cargo.lock",
+            'version = 4\n\n[[package]]\nname = "independent"\nversion = "0.6.0"\n'
+            '\n[[package]]\nname = "left"\nversion = "0.3.0"\n',
+        )
+        self.commit("chore: two drifted groups")
+        drifted = self.snapshot()
+        stderr = self.check(ok=False).stderr
+        self.assertIn("version group pair: members must share a minor", stderr)
+        self.assertIn("version group duo: members must share a minor", stderr)
+        # A repair still refuses and rolls back when an unrelated check fails.
+        self.write("version.json", json.dumps({**self.config, "phase": "bogus"}))
+        self.assertIn("invalid phase", self.group_cut("pair", "0.7.0", ok=False).stderr)
+        self.assertEqual(self.snapshot(), {**drifted, "version.json": (self.root / "version.json").read_bytes()})
+        # An empty group is a misconfiguration, not drift a repair may hold.
+        empty = {**self.config, "groups": {"rust": {**self.config["groups"]["rust"], "none": []}}}
+        self.write("version.json", json.dumps(empty))
+        result = self.group_cut("pair", "0.7.0", ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("version group none: has no members", result.stderr)
+        self.assertEqual(self.snapshot(), {**drifted, "version.json": (self.root / "version.json").read_bytes()})
+        self.write("version.json", json.dumps(self.config))
+        repairs = {"pair": "0.7.0", "duo": "0.4.0"}
+        before = {g: self.member_versions(g) for g in repairs}
+        after = {
+            "pair": {"independent": ("0.7.0", "0.7.0"), "grouped": ("0.7.1", None)},
+            "duo": {"left": ("0.4.0", "0.4.0"), "right": ("0.4.1", None)},
+        }
+        for first, second in (("pair", "duo"), ("duo", "pair")):
+            with self.subTest(first=first):
+                self.call("git", "reset", "-q", "--hard")
+                self.call("git", "clean", "-fdq")
+                self.assertEqual(self.snapshot(), drifted)
+                result = self.group_cut(first, repairs[first])
+                self.assertIn(f"version group {second}: members must share a minor", result.stderr)
+                # The repair moves only its own group's manifests and lock entries.
+                self.assertEqual(self.member_versions(first), after[first])
+                self.assertEqual(self.member_versions(second), before[second])
+                # Plain checks still reject the remaining group, and only it.
+                stderr = self.check(ok=False).stderr
+                self.assertIn(f"version group {second}: members must share a minor", stderr)
+                self.assertNotIn(f"version group {first}:", stderr)
+                # Drift is held only while the group's versions are exactly as found.
+                metadata = module.cargo_metadata(self.root)
+                versions = module.published_versions(metadata)
+                held = {n: versions[n] for n in self.config["groups"]["rust"][second]}
+                module.check_groups(self.config, metadata, {second: held})
+                moved = {**held, next(iter(held)): "0.1.0"}
+                with self.assertRaisesRegex(ValueError, f"version group {second}: members must share"):
+                    module.check_groups(self.config, metadata, {second: moved})
+                self.group_cut(second, repairs[second])
+                self.assertEqual({g: self.member_versions(g) for g in repairs}, after)
+                self.assertIn("duo, pair each share a minor", self.check().stdout)
+                self.assertEqual((self.root / "rs/shared/Cargo.toml").read_bytes(), drifted["rs/shared/Cargo.toml"])
+
+    def member_versions(self, group):
+        """Each member's manifest version (matching Cargo.lock) and standalone lock entry, if any."""
+        lock = {p["name"]: p["version"] for p in tomllib.loads((self.root / "Cargo.lock").read_text())["package"]}
+        bridge = {
+            p["name"]: p["version"]
+            for p in tomllib.loads((self.root / "demo/bridge/Cargo.lock").read_text())["package"]
+        }
+        result = {}
+        for name in self.config["groups"]["rust"][group]:
+            manifest = tomllib.loads((self.root / f"rs/{name}/Cargo.toml").read_text())["package"]["version"]
+            self.assertEqual(lock[name], manifest)
+            result[name] = (manifest, bridge.get(name))
+        return result
 
 
 if __name__ == "__main__":

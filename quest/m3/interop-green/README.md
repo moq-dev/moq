@@ -23,7 +23,7 @@ release-check member since 2026-12-01, belongs to m0's
 
 ## Plan
 
-Decided 2026-12-01 (maintainer, cross-repo release model): ✅ Interop is never a release gate; it is batch signal, and its alert stays open until it passes. This supersedes the 2026-11-29 decision below that the `0.22.0` cut waits for a green scheduled Interop run, and [cut](/quest/m3/release/cut.md) no longer requires this epic. Its Goal stands as signal: a red Interop run should still mean a new break.
+Decided 2026-12-01 (maintainer, cross-repo release model): ✅ Interop is never a release gate; it is batch signal, and its alert stays open until it passes. This supersedes the 2026-11-29 decision below that the `0.22.0` cut waits for a green scheduled Interop run, and cut no longer requires this epic. Its Goal stands as signal: a red Interop run should still mean a new break.
 
 Decided 2026-12-01 (maintainer, `/quest-import` of [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)): ✅ moved from m0 to m3 with [test-flakes-5](https://github.com/moq-dev/moq/blob/bd9dc30c4d889a4a062d51df73f9d1654d049135/quest/m3/test-flakes-5/README.md), keeping its Goal as signal (rejected: keeping both in m0), since m0 holds what blocks a release and Interop blocks none.
 

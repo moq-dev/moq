@@ -29,6 +29,6 @@ Public API: none. Wire: none.
 ## Related
 
 - [Run ThreadSanitizer on moq-ffi, moq-audio, moq-transcode, and moq-relay](/quest/0.22.x/tsan-ffi-media-relay.md) - sibling TSan coverage excluding retiring `rs/libmoq`
-- [Switch moq's bindings to rust2's exporter](/quest/m3/ffi-exporter.md) - replaces UniFFI C/C++ bindings; this sanitizer lane carries over
+- [Switch moq's bindings to rust2's exporter](/quest/0.23/ffi-exporter.md) - replaces UniFFI C/C++ bindings; this sanitizer lane carries over
 - [Every release candidate runs moq's release checks](/quest/m3/ci/release-checks.md) - release-check membership
 - [Nightly batches scoped to what changed](/quest/m3/ci/nightly-batch.md) - batch vs weekly tier placement

@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `server::Handshake::without_publisher` and `without_subscriber` clear an origin the `Server` builder set, for a session admitted for only one direction.
+- `stats::Session::tracks` and `stats::Session::track`: the tracks one session serves its peer, stream and datagram alike, each with its egress counts (`stats::TrackEntry`, `stats::TrackTraffic`), kept once `stats::Config::with_tracks(true)` opts in. Off by default, so sessions keep no per-track state, and published stats gain no per-track rows either way.
 
 ### Deprecated
 
