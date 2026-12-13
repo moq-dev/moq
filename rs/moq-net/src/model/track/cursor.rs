@@ -3751,6 +3751,10 @@ impl Cursor {
 				// is asked again. A wider budget finds it in the cache, or misses it afresh.
 				if let Some(misses) = &mut self.misses {
 					misses.take_filled(group.start);
+					// Probe again before parking: nothing can wake us for an unasked refill.
+					if misses.can_promote() {
+						return Poll::Ready(Ok(Walked::Again));
+					}
 				}
 				floor = group.start.saturating_add(1);
 				continue;
