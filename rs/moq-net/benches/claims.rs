@@ -18,11 +18,15 @@
 //! keeping all stacked claims. `grant` adds and removes a peer grant outside every reader's
 //! interest. Both pairs start with the computed permit, after the session combines tokens.
 //!
+//! `token` re-grants one of the session's tokens, each granted its own region, with a region
+//! another token already covers added or dropped, so the union stays put; `token_moving` adds
+//! and drops one no token covers, so the union moves each time.
+//!
 //! Run with `cargo bench -p moq-net --features _fuzz --bench claims`.
 
 use std::fmt;
 
-use moq_net::fuzz::{ClaimBench, ClaimShape, RequestBench};
+use moq_net::fuzz::{ClaimBench, ClaimShape, RequestBench, TokenBench};
 use swole::bench;
 
 /// Claims the session holds.
@@ -124,6 +128,19 @@ fn limit(bench: &mut ClaimBench) {
 #[bench(args = PREFIXES, setup = ClaimBench::interests, items = |_: usize| 2)]
 fn grant(bench: &mut ClaimBench) {
 	bench.grant();
+}
+
+/// Tokens the session presents, each granted its own region.
+const TOKENS: [usize; 3] = [100, 1_000, 10_000];
+
+#[bench(args = TOKENS, setup = TokenBench::covered)]
+fn token(bench: &mut TokenBench) {
+	bench.regrant();
+}
+
+#[bench(args = TOKENS, setup = TokenBench::moving)]
+fn token_moving(bench: &mut TokenBench) {
+	bench.regrant();
 }
 
 fn main() {

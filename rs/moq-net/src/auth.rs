@@ -53,10 +53,14 @@ use bytes::Bytes;
 
 use crate::{Error, Prefixes, Result, SessionError, clock::Instant};
 
+#[cfg(feature = "_fuzz")]
+mod bench;
 mod tally;
 mod tokens;
 
 pub(crate) use tokens::{Dial, jwt, locate};
+#[cfg(feature = "_fuzz")]
+pub use bench::TokenBench;
 pub use tokens::{EmptyToken, Token, TokenStatus, TokenWatch, Tokens};
 
 /// Classify malformed AUTH messages separately from transport and local failures.
@@ -1497,7 +1501,7 @@ impl Link {
 	}
 
 	/// Open the token's stream as the driver does, if it is still queued.
-	#[cfg(test)]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn open(&self, id: u64) {
 		self.with(|link| {
 			if let Some(slot) = link.slots.get_mut(&id)
