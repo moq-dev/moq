@@ -852,12 +852,14 @@ export class Window {
 	/**
 	 * The ranges covering group `key`, by key, each with the budget in milliseconds `rangeOf` its key
 	 * gives, these ranges as given by default: a range not yet placed may cover any group up to its
-	 * end, and one looking its start up any from the floor it asked, as in {@link budget}.
+	 * end, as in {@link budget}. A range looking its start up covers only the groups it reads, none
+	 * until the answer places it, though its budget already reaches from the floor it asked. Mirrors the
+	 * Rust `Window::coverage`.
 	 */
 	covering(key: bigint, rangeOf = (id: bigint) => this.#ranges.get(id)): [bigint, number][] {
 		const ids: bigint[] = [];
 		for (const [id, span] of this.#spans)
-			if (span.layer && span.layer.start <= key && key < span.layer.end) ids.push(id);
+			if (span.reads && span.reads.start <= key && key < span.reads.end) ids.push(id);
 		for (const id of [...this.#pending, ...this.#reaching]) {
 			const range = rangeOf(id);
 			if (range !== undefined && !isEmpty(range) && (range.end === undefined || range.end >= key)) ids.push(id);

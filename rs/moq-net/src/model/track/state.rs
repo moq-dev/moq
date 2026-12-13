@@ -2068,8 +2068,8 @@ impl TrackState {
 	}
 
 	/// The first drop of `run` this track holds that settles a reader within `budget` reading
-	/// `coverage`, with why: a stale one only as [`settles`] judges it, as the reader's drop
-	/// scan does.
+	/// `coverage`, with why: a stale one only as [`settles`] judges it at the drop's own start
+	/// within `run`, not at a later range's start inside it as the reader's drop scan also does.
 	pub(super) fn next_settled_drop(
 		&self,
 		run: ops::Range<u64>,

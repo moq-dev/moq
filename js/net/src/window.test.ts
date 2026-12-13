@@ -411,7 +411,8 @@ describe("Window", () => {
 				[{ start: 8801n, end: 9001n }, 100],
 			]);
 		}
-		expect(window.covering(6000n).map(([key]) => key)).toEqual([0n, 1n]);
+		// Its pending lookup ranks no group, as the Rust `Window::coverage` reads none during one.
+		expect(window.covering(6000n).map(([key]) => key)).toEqual([0n]);
 		// Answered, it keeps only the groups it reads.
 		expect(window.found(8500n, { kind: "group", group: 8000n }, held)).toBe(true);
 		expect(window.budget().runs(4000n, 9001n)).toEqual([

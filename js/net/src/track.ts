@@ -4754,8 +4754,8 @@ export class Subscriber {
 	}
 
 	// The first drop of `[start, end)` this track holds that settles this reader, with why, which a
-	// start lowered to it owes once untold: a stale one only under the budget and coverage its drop
-	// scan judges by. A front's reader reads a skip it kept or its serving copy's drop, less what
+	// start lowered to it owes once untold: a stale one only as `settles` judges it at the drop's own
+	// start within the run, not at a later range's start inside it as the drop scan also does. A front's reader reads a skip it kept or its serving copy's drop, less what
 	// another copy may still deliver. Looked up one at a time, so a caller walking a long history
 	// holds none of it. Mirrors the Rust `Subscriber::next_settled_drop`.
 	#nextSettledDrop(start: bigint, end: bigint): DropRun | undefined | "pending" {

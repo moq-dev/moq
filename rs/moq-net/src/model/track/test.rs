@@ -23399,7 +23399,7 @@ fn a_stale_run_from_a_hole_settles_its_part_in_a_later_range() {
 	let mut reader = producer.subscribe(Subscription::default().with_ranges([join(1000, Some(3)), join(2, None)]));
 	// Placed by the upstream at 0 through 3, and from 10 on.
 	producer.answer_join(0, Some(Duration::from_secs(1)), Some(3), Some(0), budget);
-	producer.answer_join(0, Some(Duration::from_millis(2)), None, Some(10), budget);
+	producer.answer_join(1, Some(Duration::from_millis(2)), None, Some(10), budget);
 	producer.give_up(5..12, Hole::stale(budget));
 	let waiter = kio::Waiter::noop();
 	assert_eq!(reader.poll_drop(&waiter), Poll::Ready((10..12, Hole::stale(budget))));

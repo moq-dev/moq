@@ -5032,7 +5032,7 @@ test("a stale run from a hole settles its part in a later range", () => {
 		const reader = producer.subscribe({ ranges: [join(1000, 3n), join(2)] });
 		// Placed by the upstream at 0 through 3, and from 10 on.
 		hooks.answerJoin(producer, 0n, 1000, 3n, 0n, 500);
-		hooks.answerJoin(producer, 0n, 2, undefined, 10n, 500);
+		hooks.answerJoin(producer, 1n, 2, undefined, 10n, 500);
 		hooks.dropTrackGroups(producer, 5n, 12n, staleHole(500));
 		const run = hooks.tryDrop(reader);
 		expect(run && [run.start, run.end]).toEqual([10n, 12n]);
