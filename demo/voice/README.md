@@ -107,12 +107,12 @@ Run `sudo loginctl enable-linger "$USER"` once so the service starts at boot.
 
 ## Relay access
 
-On a hosted relay, give the demo a project of its own with no public publish rule, so only callers holding a token can reach a call. moq.dev's `/voice` page mints each caller a short-lived token behind a bot check, rooted at the project, that publishes only `viewer/voice/{id}.hang/**` and subscribes only to `voice/{id}.hang/**` and `voice/status/**`. Nobody else can listen to a call or speak into it.
+On a hosted relay, give the demo a project of its own with no public publish rule, so only callers holding a token can reach a call. moq.dev's `/voice` page mints each caller a short-lived token behind a bot check, rooted at the project, that publishes only under `viewer/voice/{id}.hang` and subscribes only under `voice/{id}.hang` and `voice/status`. Nobody else can listen to a call or speak into it.
 
-The worker connects with a long-lived token for the whole demo, signed with a key on that project:
+The worker connects with a long-lived token for the whole demo, signed with a key on that project (re-sign it before it expires):
 
 ```bash
-moq auth sign --key voice.jwk --root <project> --subscribe 'viewer/voice/**' --publish 'voice/**' > worker.jwt
+moq auth sign --key voice.jwk --root <project> --subscribe viewer/voice --publish voice --ttl 90d > worker.jwt
 ```
 
 Two project settings go with it:
