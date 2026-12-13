@@ -1926,7 +1926,7 @@ impl Reader {
 
 	/// The next queued run that `record` has not delivered and no other copy may still
 	/// deliver. A drop of keys the reader already handed out or passed goes unreported (see
-	/// [`Self::pass_drop`]).
+	/// [`Self::passes`]).
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn next_drop(
 		&mut self,
@@ -1938,8 +1938,7 @@ impl Reader {
 		// each poll reports one run, so such a pass would cost the queue squared to drain it,
 		// and a new reader can be handed one run per cached group and per gap between them.
 		while let Some((run, hole)) = (self.drops.first_range_value()).map(|(run, hole)| (run.clone(), hole.clone()))
-			&& !matches!(hole, track::Hole::Skip)
-			&& record.delivered.covers(run.clone())
+			&& Self::passes(record, key_order, &run, &hole)
 		{
 			self.pass_drop(record, key_order, run, &hole);
 		}
@@ -1957,10 +1956,7 @@ impl Reader {
 		let feeding = self.feeding();
 		let mut passed = Vec::new();
 		let next = self.drops.iter().find_map(|(run, err)| {
-			// Declared skips pass through even when `delivered` covers them (for example after
-			// an ordered read's `forget_below` or debt compaction), so the logical `reported`
-			// map still receives and coalesces them rather than fragmenting per group.
-			if !matches!(err, track::Hole::Skip) && delivered.covers(run.clone()) {
+			if Self::passes(record, key_order, run, err) {
 				passed.push((run.clone(), err.clone()));
 				return None;
 			}
@@ -1970,6 +1966,16 @@ impl Reader {
 			}
 			let open = match err {
 				track::Hole::Skip => feeding.gaps(&run).next()?,
+				// A superseded run the reader passed without telling, which `passes` keeps.
+				_ if delivered.covers(run.clone()) => {
+					let mut from = run.start;
+					std::iter::from_fn(|| {
+						let gap = record.first_untold(from..run.end)?;
+						from = gap.end;
+						Some(gap)
+					})
+					.find_map(|gap| feeding.gaps(&gap).next())?
+				}
 				_ => delivered
 					.gaps(run)
 					.into_iter()
@@ -2108,6 +2114,22 @@ impl Reader {
 	pub(super) fn remove_drop(&mut self, run: std::ops::Range<u64>) {
 		self.received.remove(run.clone());
 		self.drops.remove(run);
+	}
+
+	/// Whether a queued drop goes unreported, as keys `record` already handed out or passed.
+	/// Declared skips never do, even when `delivered` covers them (for example after an
+	/// ordered read's `forget_below` or debt compaction), so the logical `reported` map still
+	/// receives and coalesces them rather than fragmenting per group. Nor does a superseded
+	/// run an arrival-order reader passed without telling, as its budget fold passes the keys
+	/// between a lite-05/06 track's groups: a front's copy reads in arrival order, and the
+	/// front above it coalesces only what the copy reports, as a plain cursor reports it.
+	fn passes(record: &Record, key_order: bool, run: &std::ops::Range<u64>, hole: &track::Hole) -> bool {
+		match hole {
+			track::Hole::Skip => false,
+			_ if !record.delivered.covers(run.clone()) => false,
+			track::Hole::Old { max_age: None, .. } if !key_order => record.first_untold(run.clone()).is_none(),
+			_ => true,
+		}
 	}
 
 	/// Drop `run`, which `record` already handed out or passed, unreported. A key-order
