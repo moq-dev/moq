@@ -429,14 +429,20 @@ fn stop_sending_fails() {
 		Poll::Ready(Err(send::Error::Stopped(VarInt(7))))
 	);
 	for offset in [before, after] {
-		assert_eq!(acked(&mut pair, client_ch, s, offset), Err(send::Error::Stopped(VarInt(7))));
+		assert_eq!(
+			acked(&mut pair, client_ch, s, offset),
+			Err(send::Error::Stopped(VarInt(7)))
+		);
 	}
 
 	// The stop is kept after the echoed reset frees the stream's state.
 	pair.client_send(client_ch, s).reset(VarInt(7)).unwrap();
 	pair.drive();
 	for offset in [before, after] {
-		assert_eq!(acked(&mut pair, client_ch, s, offset), Err(send::Error::Stopped(VarInt(7))));
+		assert_eq!(
+			acked(&mut pair, client_ch, s, offset),
+			Err(send::Error::Stopped(VarInt(7)))
+		);
 	}
 }
 
