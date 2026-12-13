@@ -2442,7 +2442,11 @@ impl Request for SubscribeServe {
 			Ok(track) => track,
 			Err(err) => return Ok(Self::datagrams(Legacy::datagrams(legacy, err)?, &msg, None)),
 		};
-		let latest = track.latest_key();
+		let latest = if shared.version.resolves_start() {
+			None
+		} else {
+			track.latest_key()
+		};
 		let bounds = Bounds::new(&msg.ranges, Bounds::legacy(shared.version, msg.max_delay));
 		Ok(Self::subscribe(msg, bounds, &track, latest, None, legacy))
 	}
@@ -2596,13 +2600,18 @@ impl Request for SubscribeServe {
 						meta: msg.meta,
 					};
 
-					let latest = match shared.version {
-						Version::Lite01 | Version::Lite02 => latest,
-						_ => latest
-							.max(track.latest_key())
-							.max(track.peek_largest().map(|largest| largest.group)),
+					// Only a legacy join uses the live edge as its cursor floor.
+					let floor = if shared.version.resolves_start() {
+						0
+					} else {
+						let latest = match shared.version {
+							Version::Lite01 | Version::Lite02 => latest,
+							_ => latest
+								.max(track.latest_key())
+								.max(track.peek_largest().map(|largest| largest.group)),
+						};
+						cursor_floor(shared.version, bounds.groups().start(), latest)
 					};
-					let floor = cursor_floor(shared.version, bounds.groups().start(), latest);
 					let mut run = TrackRun::new(sub, track, bounds, floor, steer_tx);
 					run.datagrams = LegacyDatagrams::join(legacy, msg.id, msg.priority, timescale);
 					if let Some(update) = update {
@@ -3623,12 +3632,6 @@ impl Bounds {
 		Some(max_delay.map_or(Start::Oldest, Start::within))
 	}
 
-	/// Whether a subscription to these ranges over `version` is answered once they are
-	/// covered, even with no group to resolve its start: lite-07 with every range bounded.
-	fn ends(&self, version: Version) -> bool {
-		version.has_ranges() && self.ranges.iter().all(|range| range.end.is_some())
-	}
-
 	/// The model's preferences for these ranges. A read of history the track reached adds no
 	/// demand: the publisher's own fetches answer it.
 	fn groups(&self) -> crate::track::Subscription {
@@ -3791,7 +3794,7 @@ impl Requested {
 		}
 	}
 
-	/// Whether every range has an end; see [`Bounds::ends`].
+	/// Whether every range has an end, even if its start has yet to resolve.
 	fn bounded(&self) -> bool {
 		self.open == 0
 	}
@@ -4528,15 +4531,13 @@ impl TrackRun {
 		floor: u64,
 		steer_tx: kio::Producer<Steer>,
 	) -> Self {
-		// Apply the initial cap from the original Subscribe. Subsequent updates
-		// flow through the SUBSCRIBE_UPDATE arm below.
-		let groups = bounds.groups();
-		let cap = groups.end().map_or(Bound::Unbounded, Bound::Excluded);
+		let requested = bounds.requested(0..);
+		let cap = requested.end().map_or(Bound::Unbounded, Bound::Excluded);
 		// The FIN of a covered subscription is the wire's to send, below.
 		let track = track.with_range((Bound::Included(floor), cap)).parked();
 
 		let mut answer = Answer::new(ctx.version);
-		let bounded = bounds.ends(ctx.version);
+		let bounded = ctx.version.has_ranges() && requested.bounded();
 		let initial = bounds.ranges.len() as u64;
 		ctx.outcomes.set_stops(&bounds.frames.stops);
 
@@ -4562,7 +4563,7 @@ impl TrackRun {
 			unpinned,
 			peer_fin: false,
 			bounded,
-			requested: bounds.requested(0..),
+			requested,
 			frames: bounds.frames,
 			positions: bounds.positions,
 			stops: bounds.stops,
