@@ -15,10 +15,10 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-	pub(crate) fn new(publishers: u64, startup: Duration) -> Self {
+	pub(crate) fn new(publishers: u64, start: Instant) -> Self {
 		Self {
 			publishers,
-			start: clock::now().saturating_add(startup),
+			start,
 			ranks: std::array::from_fn(|class| {
 				WeightedIndex::new(
 					(class as u64..publishers)
@@ -155,9 +155,10 @@ impl Slot {
 					loop {
 						let read = async {
 							if self.media() {
+								// Replaying the full delay budget at each rejoin would dominate latency and throughput.
 								tokio::try_join!(
-									drain_track(broadcast.track("video")?, config.max_delay(), &stats),
-									drain_track(broadcast.track("audio")?, config.max_delay(), &stats)
+									drain_track(broadcast.track("video")?, Duration::ZERO, config.max_delay(), &stats),
+									drain_track(broadcast.track("audio")?, Duration::ZERO, config.max_delay(), &stats)
 								)?;
 							} else {
 								lossless(broadcast.track("chat")?, &mut sequence).await?;

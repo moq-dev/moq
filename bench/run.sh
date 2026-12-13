@@ -306,7 +306,7 @@ checkout_base() {
 source "$ROOT/bench/relay.sh"
 
 print_current_relay() {
-    printf '\n%-12s %11s %11s %10s %10s %9s %9s %10s %11s %11s %10s\n' \
+    printf '\n%-18s %11s %11s %10s %10s %9s %9s %10s %11s %11s %10s\n' \
         case send-Mbps recv-Mbps send-fps recv-fps loss-% p99-ms CPU-cores CPU-us/frame cores/Gbps RSS-MiB
     for case in "${RELAY_CASES[@]}"; do
         # Host CPU and RSS exist only where the sampler ran (Linux).
@@ -324,7 +324,7 @@ print_current_relay() {
 			(.rss_bytes | if . then . / 1048576 else null end | fixed)
 		] | @tsv' "$RUN/relay/current/$case/summary.json" |
             while IFS=$'\t' read -r name send recv send_fps recv_fps loss p99 cpu per_frame per_gbps rss; do
-                printf '%-12s %11.3f %11.3f %10.1f %10.1f %9.3f %9s %10s %11s %11s %10s\n' \
+                printf '%-18s %11.3f %11.3f %10.1f %10.1f %9.3f %9s %10s %11s %11s %10s\n' \
                     "$name" "$send" "$recv" "$send_fps" "$recv_fps" "$loss" "$p99" "$cpu" "$per_frame" "$per_gbps" "$rss"
             done
     done

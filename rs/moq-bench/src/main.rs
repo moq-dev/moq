@@ -149,7 +149,7 @@ fn roll(config: &Config, run_id: u64, count: u64, rng: &mut impl rand::RngExt) -
 		.map(|name| format!("{}/{run_id:08x}/{name}", config.name()));
 	let mut churn = config
 		.publishers
-		.map(|publishers| connection::churn::Plan::new(publishers, config.startup()));
+		.map(|publishers| connection::churn::Plan::new(publishers, kio::clock::now().saturating_add(config.startup())));
 	(0..count)
 		.map(|i| {
 			let role = match &fanout {

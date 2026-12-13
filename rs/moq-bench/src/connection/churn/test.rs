@@ -1,9 +1,9 @@
 use super::*;
 use rand::SeedableRng;
 
-#[tokio::test(start_paused = true)]
-async fn zipf_targets_are_reproducible_and_leave_cold_publishers() {
-	let plan = Plan::new(32, Duration::ZERO);
+#[test]
+fn zipf_targets_are_reproducible_and_leave_cold_publishers() {
+	let plan = Plan::new(32, Instant::ZERO);
 	let counts = |seed| {
 		let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
 		let mut counts = [0; 32];
@@ -21,13 +21,13 @@ async fn zipf_targets_are_reproducible_and_leave_cold_publishers() {
 	assert!(placement[0] > placement[30] && placement[1] > placement[31]);
 }
 
-#[tokio::test(start_paused = true)]
-async fn publisher_and_viewer_rotate_together_and_skip_expired_names() {
-	let plan = Plan::new(2, Duration::from_secs(2));
+#[test]
+fn publisher_and_viewer_rotate_together_and_skip_expired_names() {
+	let plan = Plan::new(2, Instant::ZERO.saturating_add(Duration::from_secs(2)));
 	let mut rng = rand::rngs::StdRng::seed_from_u64(1);
 	let publisher = plan.assign(0, &mut rng);
 	let viewer = plan.assign(2, &mut rng);
-	let start = clock::now();
+	let start = Instant::ZERO;
 	let (n, end) = publisher.generation(start, 1000);
 	assert_eq!(n, 0);
 	assert_eq!(end - start, Duration::from_millis(2500));
