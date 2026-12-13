@@ -428,10 +428,10 @@ export class Reload {
 		// a microtask later, after a watcher created alongside would already have synced.
 		if (props?.consume) {
 			const consume = wireOf(props.consume);
-			let hold = this.enabled.peek() ? consume.snapshot(Path.empty()) : undefined;
+			let hold = this.enabled.peek() ? consume.snapshot(Path.empty(), "offline") : undefined;
 			this.#signals.run((effect) => {
 				if (effect.get(this.enabled) && !effect.get(this.established)) {
-					hold ??= consume.snapshot(Path.empty());
+					hold ??= consume.snapshot(Path.empty(), "offline");
 				} else {
 					hold?.();
 					hold = undefined;

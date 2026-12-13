@@ -122,7 +122,8 @@ export interface ConnectionProps {
  *
  * The shared {@link origin} is wired to both directions. Everything the relay announces
  * lands in it, a publish into it is announced to the relay, and a page that publishes and
- * watches the same path resolves it locally with no round trip.
+ * watches the same path can use its local broadcast. An unpinned request waits for
+ * covering sessions to deliver their initial announcements before ranking routes.
  *
  * {@link close} releases this handle; the connection survives its last handle by a two-second
  * linger window, so a component torn down and rebuilt reuses the warm connection instead of redialing.
