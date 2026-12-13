@@ -3191,8 +3191,11 @@ impl Cluster {
 				() = async { retiring.next().await; }, if !retiring.is_empty() => {}
 			}
 		}
-		// A replacement still connecting has nothing to drain.
-		drop(renewal);
+		// A replacement that published its session before the drain decides gets a GOAWAY
+		// too; one still connecting just stops.
+		if let Renewal::Replacing(leg) = renewal {
+			retiring.push(leg.retire(dial, self.shared.shutdown.drain_timeout));
+		}
 		// Drained like an accepted session, so the peer hears GOAWAY and moves its
 		// routes before this relay goes, rather than seeing the link drop as a crash.
 		let ((), ()) = tokio::join!(

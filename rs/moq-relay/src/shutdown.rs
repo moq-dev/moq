@@ -1175,9 +1175,9 @@ mod tests {
 		(link, dials)
 	}
 
-	/// A first dial whose session is published after the drain began, but before the
-	/// link's drain decides, hears a GOAWAY, so the neighbour ranks its routes draining
-	/// rather than seeing the link drop.
+	/// A link handed over still as its first dial's `Connecting`, whose session was
+	/// published after the drain began, hears a GOAWAY, so the neighbour ranks its routes
+	/// draining rather than seeing the link drop.
 	#[tokio::test(start_paused = true)]
 	async fn a_first_dial_published_as_the_drain_starts_hears_goaway() {
 		const DRAIN: Duration = Duration::from_secs(600);
