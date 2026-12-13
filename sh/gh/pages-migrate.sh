@@ -11,10 +11,9 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 source sh/gh/pages-bucket.sh
 
-# lsf fails on a listing error, so an empty answer means the marker is absent.
-if [[ -n $(rclone lsf --files-only --include /migrated "$bucket") ]]; then
-    exit 0
-fi
+# A plain assignment lets `set -e` stop on a failed listing, so empty means the marker is absent.
+marker=$(rclone lsf --files-only --include /migrated "$bucket")
+[[ -z $marker ]] || exit 0
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

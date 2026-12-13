@@ -766,6 +766,16 @@ class ReportTest(unittest.TestCase):
         git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "pages", cwd=pages)
         git("push", str(origin), "gh-pages", cwd=pages)
 
+        # A failed marker listing stops the seed rather than reading as "not migrated".
+        broken = subprocess.run(
+            ["bash", "sh/gh/pages-migrate.sh"],
+            cwd=checkout,
+            env=dict(os.environ, PAGES_BUCKET=str(self.root / "missing")),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(broken.returncode, 0)
+        self.assertNotIn("seeded", broken.stdout)
         env = dict(os.environ, PAGES_BUCKET=str(bucket))
 
         def run(*args):

@@ -68,7 +68,7 @@ names the Environment, and a branch that is not on the list fails to start it.
 | `npm` | `release` | Nothing; npm's trusted publisher names it |
 | `pypi` | `main`, `release`, `moq-ffi-v*` | Nothing; PyPI's trusted publisher names it |
 | `pub.dev` | `moq-dart-v*`, `moq-ffi-v*` | Nothing; pub.dev's automated publishing names it |
-| `github-pages` | `main` | Nothing |
+| `github-pages` | `main` | The Pages bucket's write key ([below](#the-pages-report-bucket)) |
 
 `workflow_run`, schedule, and default dispatch jobs run as `main`, so no job
 that names `publish` runs that way: a tag's own run calls its publishers as
