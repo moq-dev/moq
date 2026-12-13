@@ -123,7 +123,7 @@ compare() {
 # crate has made private as `_X`, and no longer defines publicly, is left off the baseline
 # too, so the hooks it gated don't read as removed.
 rust() {
-    local name kinds lib id path index version features status log target private public dir result other
+    local name kinds lib id path index version features status log target private public dir result
     local crates=() libs=() versions=() ids=() current=() baseline=()
     local -A released=() isolated=() isolated_released=()
     local manifest=$out/rust/baseline/Cargo.toml
@@ -238,19 +238,9 @@ rust() {
             # paths relative to the checkout or the crates.io source.
             100)
                 result="break"
-                # Temporary: moq-net re-exports what moved to kixel-net, which rustdoc JSON
-                # shows cargo-semver-checks as missing items (moq-dev/moq#11083). Delete once
-                # a moq-net release with the move is published: 0.22.2 shipped from `release`
-                # without it.
-                # Only item-level lints fire on a crate move; member-level ones (methods,
-                # variants, fields) still read as a break. Test empty output, not `grep -q`,
-                # which exits early and lets SIGPIPE under pipefail fake a match.
-                other=$(grep -E '^--- failure ' "$log" |
-                    grep -vE '^--- failure (struct|enum|trait|function|module|union|pub_module_level_const|pub_static|declarative_macro)_missing: ' || true)
-                if [[ $name == moq-net && -z $other ]] &&
-                    jq -e --arg v "${versions[$i]}" 'any(.packages[]; .name == "moq-net" and .version == $v
-                        and .source != null and all(.dependencies[]; .name != "kixel-net"))' <<<"$metadata" >/dev/null &&
-                    only_moved "$target/doc/moq_net.json" "$log"; then
+                # cargo-semver-checks sees one crate's rustdoc JSON, where an item moved to another
+                # crate and re-exported at its old path reads as removed.
+                if python3 sh/api-diff/reexports.py "$target/doc/${libs[$i]//-/_}.json" "$log"; then
                     result=re-exported
                 fi
                 row "$name" "${versions[$i]}" "$result" "$(grep -vE '^ *(Parsing|Parsed|Checked|Finished) ' "$log" |
@@ -263,48 +253,6 @@ rust() {
                 ;;
         esac
     done
-}
-
-# Whether every item a semver-checks `log` reports missing is one the current crate's
-# rustdoc `json` re-exports from kixel-net, by kind and name, or sits under a module it
-# re-exports, so an item removed rather than moved still breaks (see moq-net in rust()).
-# A log it finds no item in fails, so a change in its format can't pass a removal.
-only_moved() {
-    local reexported
-    reexported=$(jq -r '.paths as $paths | .index[]
-        | select(.inner.use? and (.inner.use.source | startswith("kixel_net::")))
-        | "\($paths[.inner.use.id | tostring].kind) \(.inner.use.name)"' "$1")
-    awk -v reexported="$reexported" '
-        BEGIN {
-            split("struct enum trait function module union pub_module_level_const pub_static declarative_macro", lints, " ")
-            split("struct enum trait function module union constant static macro", kinds, " ")
-            for (i in lints) kind[lints[i] "_missing"] = kinds[i]
-            n = split(reexported, lines, "\n")
-            for (i = 1; i <= n; i++) {
-                split(lines[i], f, " ")
-                moved[f[1] " " f[2]] = 1
-                if (f[1] == "module") modules[f[2]] = 1
-            }
-        }
-        /^--- failure / { lint = $3; sub(/:$/, "", lint); failed = 0; next }
-        /^Failed in:$/ { failed = 1; next }
-        failed && /^  / {
-            item = $0
-            sub(/(, previously)? in file .*/, "", item)
-            words = split(item, word, " ")
-            segments = split(word[words], segment, "::")
-            ok = (kind[lint] " " segment[segments]) in moved
-            for (i = 1; i < segments && !ok; i++) ok = segment[i] in modules
-            items++
-            if (!ok) {
-                print "api-diff: " lint " " word[words] " is not re-exported from kixel-net" > "/dev/stderr"
-                bad = 1
-            }
-            next
-        }
-        { failed = 0 }
-        END { exit bad || !items }
-    ' "$2"
 }
 
 # Each published `@moq/*` package's committed API reports against reports this
