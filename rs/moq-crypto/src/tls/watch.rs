@@ -5,6 +5,8 @@ use std::path::Path;
 use std::path::PathBuf;
 
 /// Holds a file watch open; dropping it stops the callbacks without waiting for one in progress.
+///
+/// The OS watch itself closes once that call returns, since the worker thread owns it.
 #[cfg(feature = "watch")]
 #[derive(Debug)]
 pub(super) struct Handle(#[expect(dead_code, reason = "held for its drop, which stops the watch")] Worker);
@@ -83,7 +85,7 @@ fn callback(paths: &[PathBuf], mut changed: impl FnMut() + Send + 'static) -> no
 	// started still raises an event, so the reload never misses the latest bytes.
 	let worker = Worker::spawn(signal, move || {
 		if let Err(err) = watches.sync() {
-			tracing::warn!(%err, "failed to watch a TLS file's new symlink target");
+			tracing::warn!(%err, "failed to watch a file's new symlink target directory");
 		}
 		changed();
 	})
@@ -101,8 +103,11 @@ fn callback(paths: &[PathBuf], mut changed: impl FnMut() + Send + 'static) -> no
 struct Watches {
 	watcher: notify::RecommendedWatcher,
 	paths: Vec<PathBuf>,
-	/// The directories currently watched, sorted.
-	dirs: Vec<PathBuf>,
+	/// Each path's last known target directory, kept while the path stops resolving
+	/// so a rotation that briefly moves the target away still sees its replacement.
+	targets: Vec<Option<PathBuf>>,
+	/// The directories currently watched.
+	dirs: std::collections::BTreeSet<PathBuf>,
 }
 
 #[cfg(feature = "watch")]
@@ -111,16 +116,25 @@ impl Watches {
 		let mut watches = Self {
 			watcher: notify::recommended_watcher(handler)?,
 			paths: paths.to_vec(),
-			dirs: Vec::new(),
+			targets: vec![None; paths.len()],
+			dirs: Default::default(),
 		};
 		watches.sync()?;
 		Ok(watches)
 	}
 
 	/// Watch the directories the files resolve to now, dropping those they left.
+	///
+	/// Tries every directory, returning the first failure; one that fails is
+	/// retried on the next sync.
 	fn sync(&mut self) -> notify::Result<()> {
 		use notify::Watcher as _;
 
+		for (target, resolved) in self.targets.iter_mut().zip(resolve(&self.paths)) {
+			if let Some(dir) = resolved.as_deref().and_then(Path::parent) {
+				*target = Some(dir.to_path_buf());
+			}
+		}
 		// A bare filename like `cert.pem` has an empty-string parent (`Some("")`, not
 		// `None`), which the OS watcher rejects with "No path was found", so map that
 		// to the current directory. Canonicalized like the targets, so one directory
@@ -132,27 +146,34 @@ impl Watches {
 			.filter_map(|p| p.parent())
 			.map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p })
 			.map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
-		let resolved = resolve(&self.paths).into_iter().flatten();
-		let targets = resolved.filter_map(|p| p.parent().map(Path::to_path_buf));
-		let mut dirs: Vec<PathBuf> = configured.chain(targets).collect();
-		dirs.sort_unstable();
-		dirs.dedup();
+		let wanted: std::collections::BTreeSet<PathBuf> =
+			configured.chain(self.targets.iter().flatten().cloned()).collect();
 
-		for dir in &self.dirs {
-			if dirs.binary_search(dir).is_err() {
+		self.dirs.retain(|dir| {
+			let keep = wanted.contains(dir);
+			if !keep {
 				// A directory deleted along with an old target already lost its watch.
 				let _ = self.watcher.unwatch(dir);
 			}
-		}
-		// Recorded as each watch lands, so a failure retries the rest on the next sync.
-		let old = std::mem::take(&mut self.dirs);
-		for dir in dirs {
-			if old.binary_search(&dir).is_err() {
-				self.watcher.watch(&dir, notify::RecursiveMode::NonRecursive)?;
+			keep
+		});
+		let mut result = Ok(());
+		for dir in wanted {
+			if self.dirs.contains(&dir) {
+				continue;
 			}
-			self.dirs.push(dir);
+			match self.watcher.watch(&dir, notify::RecursiveMode::NonRecursive) {
+				Ok(()) => {
+					self.dirs.insert(dir);
+				}
+				Err(err) => {
+					if result.is_ok() {
+						result = Err(err);
+					}
+				}
+			}
 		}
-		Ok(())
+		result
 	}
 }
 

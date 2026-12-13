@@ -259,6 +259,13 @@ fn watches_follow_symlink_targets_into_other_directories() {
 	std::fs::write(path("v1/cert.pem"), "v1 stale").unwrap();
 	std::fs::write(path("v2/cert.pem"), "v2 rewritten").unwrap();
 	assert_eq!(written(), ["v2"], "the watch did not move to the new target");
+
+	// A rotation that moves the target aside before writing its replacement leaves
+	// the link dangling for a moment; the target's directory must stay watched.
+	std::fs::rename(path("v2/cert.pem"), path("v2/cert.bak")).unwrap();
+	watches.sync().unwrap();
+	std::fs::write(path("v2/cert.pem"), "v3").unwrap();
+	assert_eq!(written(), ["v2"], "the dangling target's directory was dropped");
 }
 
 /// A worker whose every call reports its start, then blocks until released.
