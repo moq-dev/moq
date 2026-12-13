@@ -22,4 +22,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Interop passes on main](/quest/m3/interop-green/README.md) - Chromium Interop `Media output and lifecycle` hits the same failure
+- [Interop passes on main](/quest/0.22.0/interop-green/README.md) - Chromium Interop `Media output and lifecycle` hits the same failure
