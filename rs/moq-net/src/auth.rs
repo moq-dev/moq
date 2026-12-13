@@ -556,7 +556,7 @@ pub(crate) struct Permit {
 
 impl Permit {
 	/// A permit limiting the peer to `limit`, with no grant of its own.
-	#[cfg(test)]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn limited(limit: Prefixes) -> Self {
 		Self {
 			granted: None,
@@ -565,7 +565,7 @@ impl Permit {
 	}
 
 	/// A permit the peer granted `granted`, with no limit of our own.
-	#[cfg(test)]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn granting(granted: Prefixes) -> Self {
 		Self {
 			granted: Some(granted),

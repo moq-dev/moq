@@ -14,6 +14,10 @@
 //! `request`: one ANNOUNCE_REQUEST removing the oldest prefix and adding a fresh one, over
 //! the prefixes the peer holds, up to the most that fit the one message the set must.
 //!
+//! `reader` resolves the stacked path once. `limit` narrows and restores our scope while
+//! keeping all stacked claims. `grant` adds and removes a peer grant outside every reader's
+//! interest. Both pairs start with the computed permit, after the session combines tokens.
+//!
 //! Run with `cargo bench -p moq-net --features _fuzz --bench claims`.
 
 use std::fmt;
@@ -101,6 +105,25 @@ const PREFIXES: [usize; 3] = [100, 1_000, 10_000];
 #[bench(args = PREFIXES, setup = RequestBench::new)]
 fn request(bench: &mut RequestBench) {
 	bench.churn();
+}
+
+fn stacked(count: usize) -> ClaimBench {
+	ClaimBench::new(count, ClaimShape::Shared, BYTES[0])
+}
+
+#[bench(args = CLAIMS, setup = stacked)]
+fn reader(bench: &mut ClaimBench) {
+	std::hint::black_box(bench.reader());
+}
+
+#[bench(args = CLAIMS, setup = stacked, items = |_: usize| 2)]
+fn limit(bench: &mut ClaimBench) {
+	bench.limit();
+}
+
+#[bench(args = PREFIXES, setup = ClaimBench::interests, items = |_: usize| 2)]
+fn grant(bench: &mut ClaimBench) {
+	bench.grant();
 }
 
 fn main() {

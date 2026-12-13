@@ -56,6 +56,46 @@ pub struct ClaimBench {
 }
 
 impl ClaimBench {
+	/// Resolve the stacked path as a front does on a wake.
+	pub fn reader(&self) -> Identity {
+		self.subscriber.origin.reader_identity(&Self::shared(self.bytes))
+	}
+
+	/// Narrow then restore our limit without disturbing any stacked claim.
+	pub fn limit(&mut self) {
+		let limit = Permit::limited(crate::Prefix::try_from(SHARED).unwrap().into());
+		self.routed.limit(&limit).unwrap();
+		self.routed.limit(&Permit::default()).unwrap();
+	}
+
+	/// Hold disjoint interests while a peer changes an unrelated grant.
+	pub fn interests(count: usize) -> Self {
+		let mut bench = Self::new(0, ClaimShape::Shared, 16);
+		bench
+			.routed
+			.limit(&Permit::granting(crate::Prefixes::default()))
+			.unwrap();
+		bench.pump();
+		let origin = &bench.subscriber.origin;
+		bench.routed.update(
+			std::iter::once(crate::discovery::Change::Close(Path::empty())).chain((0..count).map(|i| {
+				let path = Path::new(&format!("want/{i}")).unwrap();
+				crate::discovery::Change::Open(path.clone(), origin.snapshot(path))
+			})),
+		);
+		bench.pump();
+		bench
+	}
+
+	/// Grant then revoke a region no reader wants.
+	pub fn grant(&mut self) {
+		let grant = Permit::granting(crate::Prefix::try_from(SHARED).unwrap().into());
+		self.routed.limit(&grant).unwrap();
+		self.routed
+			.limit(&Permit::granting(crate::Prefixes::default()))
+			.unwrap();
+	}
+
 	/// Start `claims` claims laid out as `shape`, each at a path of about `bytes` bytes.
 	pub fn new(claims: usize, shape: ClaimShape, bytes: usize) -> Self {
 		let (local, peer) = crate::transport::memory::pair(Default::default());

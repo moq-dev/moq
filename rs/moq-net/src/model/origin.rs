@@ -2633,6 +2633,17 @@ pub struct Producer {
 }
 
 impl Producer {
+	/// Resolve one reader on the same table the session populates.
+	#[cfg(feature = "_fuzz")]
+	pub(crate) fn reader_identity(&self, path: &Path) -> Identity {
+		self.shared
+			.lock()
+			.best_route(path, Horizon::default(), &HashSet::new(), |_| true)
+			.expect("the stacked path is served")
+			.identity
+			.clone()
+	}
+
 	/// Build a producer from a [`Config`] (identity + cache pool) with no scoped
 	/// prefix and no pre-existing broadcasts, paired with the [`Driver`] that runs
 	/// the origin's lifecycle work.
