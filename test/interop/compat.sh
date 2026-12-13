@@ -10,8 +10,8 @@ WORKSPACE=$(cd "$DIR/../.." && pwd)
 # shellcheck source-path=SCRIPTDIR source=../lib/harness.sh
 source "$DIR/../lib/harness.sh"
 harness_begin wire-compat "just test wire-compat$(harness_argv "$@")"
-# The CI report's records (see harness_result). The token and catalog lanes are known up
-# front; the session cells depend on the resolved releases, so they are recorded as they run.
+# The CI report's records (see harness_result). The token, catalog and drain lanes are known up
+# front; the media cells depend on the resolved releases, so they are recorded as they run.
 record() {
     harness_result "$1" suite=wire-compat "${@:2}"
 }
@@ -19,6 +19,11 @@ for source in current released js-current js-released; do
     record "not run" case=token publisher="$source"
     record "not run" case=catalog/container publisher="$source"
 done
+record_drain() {
+    record "$1" case="drain $2" publisher=current subscriber=current transport=websocket version=moq-lite-07 "${@:3}"
+}
+record_drain "not run" released-to-current
+record_drain "not run" current-to-released
 # --remeasure runs the cells planned breaks cover, then rewrites planned-breaks.json
 # from the result: re-pinned to these releases if a cell still fails, else deleted.
 remeasure=
@@ -212,8 +217,7 @@ drain() {
         failed+=("$name")
         echo "FAIL $name" >&2
     fi
-    record "$result" case="drain $direction" publisher=current subscriber=current transport=websocket \
-        version=moq-lite-07 detail="$detail" seconds=$((SECONDS - started))
+    record_drain "$result" "$direction" detail="$detail" seconds=$((SECONDS - started))
 }
 current_relay="$HARNESS_RUN/current/moq-relay"
 released_relay="$HARNESS_RUN/released/bin/moq-relay"
