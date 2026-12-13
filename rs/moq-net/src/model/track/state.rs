@@ -1061,19 +1061,48 @@ impl TrackState {
 			lent.retain(|key| !groups.contains(&key));
 			self.cache.skip_largest(&groups);
 		}
+		self.update_drops(groups, hole);
+		self.trim_drops();
+	}
+
+	fn update_drops(&mut self, groups: ops::Range<u64>, hole: Option<Hole>) {
 		let pool = self.cache.pool().clone();
-		let added = hole.is_some();
 		self.cache_state_mut().drops.change(groups, hole, &pool);
 		self.retire_cut();
-		// The pool bills the set, but one with no capacity never sheds it, so a flood of
-		// disjoint runs stops here instead: stale runs first, then the lowest final ones.
-		while added
-			&& self.cache_state().drops.over_cap()
-			&& let Some(run) = self
-				.reclaimable_drop(0, true)
-				.or_else(|| self.reclaimable_drop(0, false))
-		{
+	}
+
+	/// Keep a window of final runs beyond what cached local groups can pin. A received
+	/// copy pins none. A local append need not walk the pins again until one is released.
+	fn trim_drops(&mut self) {
+		let c = self.cache_state();
+		let received = c.upstream.anchors.received();
+		let limit = MAX_FINAL_RUNS + if received { 0 } else { c.lookup.len() };
+		// A pool without a byte target never sheds even stale hints.
+		while received && self.cache_state().drops.stale_over_cap() {
+			let Some(run) = self.reclaimable_drop(&self.cache_state().drops.old, 0) else {
+				break;
+			};
 			self.forget_drops(run);
+		}
+		loop {
+			let drops = &self.cache_state().drops;
+			if drops.finals.max(drops.born.len()) <= limit {
+				break;
+			}
+			let Some(mut run) = self.reclaimable_drop(&drops.gone, drops.trim_from) else {
+				self.cache_state_mut().drops.trim_from = self.kept_drops();
+				break;
+			};
+			// Refreshing part of a drop can split its expiry without splitting the verdict.
+			// When only the expiry index overflowed, forget just its lowest entry.
+			if drops.finals <= limit
+				&& let Some((entry, _)) = drops.born.get_key_value(&run.start)
+			{
+				run.end = run.end.min(entry.end);
+			}
+			let end = run.end;
+			self.forget_drops(run);
+			self.cache_state_mut().drops.trim_from = end;
 		}
 	}
 
@@ -1083,9 +1112,8 @@ impl TrackState {
 	}
 
 	/// Forget the runs of the drop set given up longer than the pool's expiry window before
-	/// `now`: their keys are unknown again to a reader that never judged them, as a shed run's
-	/// are. Walks the set only once
-	/// its oldest run is due, which a quarter of the window separates from the next.
+	/// `now`. Their keys are unknown again to a reader that never judged them. Walk the
+	/// set only once its oldest run is due. Expiry ticks round up to a quarter window.
 	pub(super) fn expire_drops(&mut self, now: u64) {
 		if !self.drops_expired(now) {
 			return;
@@ -1094,19 +1122,18 @@ impl TrackState {
 		let expired: Vec<_> = self
 			.cache_state()
 			.drops
-			.born
-			.iter()
+			.expiries()
 			.filter(|(run, expires)| now >= **expires && run.start < kept && !self.pins_drops(run.start))
 			.map(|(run, _)| run.start..run.end.min(kept))
 			.collect();
 		for run in expired {
 			self.forget_drops(run);
 		}
+		self.trim_drops();
 		self.cache_state_mut().drops.oldest = self
 			.cache_state()
 			.drops
-			.born
-			.iter()
+			.expiries()
 			.filter(|(run, _)| run.start < kept && !self.pins_drops(run.start))
 			.map(|(_, expires)| *expires)
 			.min();
@@ -1146,49 +1173,36 @@ impl TrackState {
 		self.cache_state_mut().drops.rearm(runs);
 	}
 
-	/// Forget the lowest runs of the drop set until the debt is paid or `cap` bytes are freed,
-	/// returning the bytes freed: every stale run first, which a reader that never judged it
-	/// judges by its budget or fills by range, then the lowest final runs past
-	/// [`FINAL_FLOOR`], which a reader yet to report one loses, since it never asks for those
-	/// keys again. A reader that judged a run keeps its verdict.
+	/// Pay debt only with stale hints. A reader can judge those again or ask for a fill.
 	pub(super) fn shed_drops(&mut self, cap: u64) -> u64 {
 		let mut paid = 0u64;
-		for stale in [true, false] {
-			// Past the runs found pinned, so each is skipped once.
-			let mut from = 0;
-			while self.cache_state().eviction.debt > 0
-				&& paid < cap
-				&& (stale || self.cache_state().drops.finals > FINAL_FLOOR)
-				&& let Some(run) = self.reclaimable_drop(from, stale)
-			{
-				from = run.start;
-				let billed = self.cache_state().drops.bill.size();
-				self.forget_drops(run);
-				let freed = billed.saturating_sub(self.cache_state().drops.bill.size());
-				self.cache_state_mut().eviction.debt -= freed.min(self.cache_state().eviction.debt);
-				paid = paid.saturating_add(freed);
-			}
+		let mut from = 0;
+		while self.cache_state().eviction.debt > 0
+			&& paid < cap
+			&& let Some(run) = self.reclaimable_drop(&self.cache_state().drops.old, from)
+		{
+			from = run.end;
+			let billed = self.cache_state().drops.bill.size();
+			self.forget_drops(run);
+			let freed = billed.saturating_sub(self.cache_state().drops.bill.size());
+			self.cache_state_mut().eviction.debt -= freed.min(self.cache_state().eviction.debt);
+			paid = paid.saturating_add(freed);
 		}
 		paid
 	}
 
-	/// The lowest run of the drop set from `from` a reclaim may forget, up to
-	/// [`Self::kept_drops`] and past the runs [`Self::pins_drops`] keeps: a stale one with
-	/// `stale`, otherwise any.
-	pub(super) fn reclaimable_drop(&self, from: u64, stale: bool) -> Option<ops::Range<u64>> {
+	/// The lowest unpinned verdict in `index` below the edge. Adjacent verdicts can
+	/// share an index entry, so reclaim just the first run of the map.
+	fn reclaimable_drop(&self, index: &RangeSet<u64>, from: u64) -> Option<ops::Range<u64>> {
 		let kept = self.kept_drops();
 		if from >= kept {
 			return None;
 		}
 		let drops = &self.cache_state().drops;
-		let index = match stale {
-			true => &drops.old,
-			false => &drops.keys,
-		};
 		index
 			.overlapping(&(from..kept))
 			.find(|run| !self.pins_drops(run.start))
-			.and_then(|run| drops.map.overlapping(run).next())
+			.and_then(|run| drops.map.get_key_value(&run.start))
 			.map(|(run, _)| run.start..run.end.min(kept))
 	}
 
@@ -1214,7 +1228,7 @@ impl TrackState {
 			true => self.skipped_in(run.start..run.end.min(self.tail_floor())),
 			false => RangeSet::new(),
 		};
-		self.change_drops(run.clone(), None);
+		self.update_drops(run.clone(), None);
 		self.cache_state_mut().drops.forgotten.record(run.clone());
 		self.account_given(run, &skipped);
 	}
@@ -2919,8 +2933,11 @@ impl TrackState {
 				.filter(|run| run.start == above)
 				.cloned()
 		{
+			let drops = &mut self.cache_state_mut().drops;
+			drops.trim_from = drops.trim_from.min(above);
 			self.rearm_drops(run);
 		}
+		self.trim_drops();
 		self.cache_state_mut()
 			.bounds
 			.get_mut()
@@ -3130,6 +3147,7 @@ impl TrackState {
 		let kept = self.kept_drops();
 		self.cache_state_mut().max_key = Some(self.cache_state().max_key.map_or(key, |max| max.max(key)));
 		self.rearm_drops(kept..u64::MAX);
+		self.trim_drops();
 		self.cache.advance_largest(Position::group(key));
 		let wakes = self.subscriptions.lock().wrote(key, answers);
 		self.deferred
@@ -3559,9 +3577,7 @@ impl TrackState {
 		if self.cache_state().eviction.debt > 0 && paid < cap {
 			paid = paid.saturating_add(self.shed_lost(cap - paid));
 		}
-		// Then the drop set's stale runs, which cost a reader only a judgment or a fill, and
-		// the final runs past a small floor, which cost a reader that has yet to report one
-		// the skip or drop.
+		// Then stale hints, which cost a reader only a judgment or a fill.
 		if self.cache_state().eviction.debt > 0 && paid < cap {
 			paid = paid.saturating_add(self.shed_drops(cap - paid));
 		}

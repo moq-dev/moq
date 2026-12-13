@@ -1,16 +1,15 @@
-# [S] Cap a JS track's drop set at MAX_RUNS runs
+# [S] Bound a received JS track's final runs at 1024
 
 ## Goal
 
-`@moq/net`'s per-track drop set (`DropSet` in `js/net/src/drops.ts`, written by `#setDrops` in `js/net/src/track.ts`) holds at most `MAX_RUNS` runs (`js/net/src/ledger.ts`), however a peer fragments its `SUBSCRIBE_SKIP`, `SUBSCRIBE_DROP`, and `SUBSCRIBE_OLD` runs, so a publisher flooding disjoint skips through a relay cannot grow every JS reader's memory without bound.
-
-Non-goals: a byte budget or a final-run floor (nothing in `@moq/net` evicts for bytes, so no pressure sheds a run a reader has yet to report).
+A received `@moq/net` track keeps at most 1024 final skip and drop runs, even when its peer fragments the verdicts and the pool has no idle expiry. Stale hints have a separate bound so they cannot displace final verdicts. A local publisher keeps the skips its cached groups and declared end depend on.
 
 ## Plan
 
-Found by [moq-dev/moq#11538](https://github.com/moq-dev/moq/pull/11538), which caps the Rust drop set the same way (`TrackState::change_drops` in `rs/moq-net/src/model/track/state.rs`): past `ledger::MAX_RUNS` runs it forgets the lowest run a reclaim may take (below `#keptDrops()`, not `#pinsDrops`), stale (`old`) runs first, then the lowest final one, through the same accounting `#expireDrops` uses (`#forgot`, reading each run's skips first). Today only `#expireDrops` ever forgets a run, and a pool with no idle window (`Config.expiry` omitted, the default) never runs it.
+Found in [moq-dev/moq#11538](https://github.com/moq-dev/moq/pull/11538). In `js/net/src/track.ts`, `#setDrops` updates the `DropSet` and its expiry index. Only idle expiry reclaims these runs and it can be disabled. JS has no byte budget or debt fold.
 
-- Enforce the cap in `#setDrops` after an insertion, mirroring the Rust order and comments.
-- Test it in `js/net` the way `a_skip_flood_stays_bounded_without_a_capacity` (`rs/moq-net/src/model/track/test.rs`) does: a received copy in a pool with no expiry, flooded with twice `MAX_RUNS` disjoint skips and one stale run, keeps `MAX_RUNS` runs, the newest skips, and forgets the stale run first.
+- On received copies (`#wire`), mirror Rust's `TrackState::trim_drops`. Keep the highest `MAX_FINAL_RUNS = 1024` final runs and at most `ledger.ts`'s `MAX_RUNS` stale runs. Bound expiry entries too, including when refreshing part of a coalesced verdict. Check splits as well as insertions.
+- Reuse `#expireDrops` accounting. Read the skips first, clear both indexes and call `#forgot`. Preserve idle expiry and avoid scanning local pins on append.
+- Test disjoint skips and drops with and without expiry, including a low-key replay below a full window. A stale flood must leave the final window intact. Check that a local track with more than 1024 cached groups keeps the skips between them.
 
-Public API: none. Wire: none.
+No public API or wire change.

@@ -2182,10 +2182,9 @@ impl Misses {
 		}
 	}
 
-	/// Take the track's drops that settle `hole` for this reader as its own verdicts: the
-	/// track sheds its drop set under pool pressure, which must not reopen what this reader
-	/// already gave up. Only its record's fold forgets them. The drop poll names them, so
-	/// nothing is reported here.
+	/// Adopt the track's verdicts that settle `hole` so reclaiming them cannot reopen
+	/// what this reader already gave up. The drop poll reports them from the track,
+	/// so a reporting reader cannot count adoption alone as a report when folding.
 	fn adopt_drops(&mut self, state: &TrackState, hole: ops::Range<u64>, drift: &Drift) {
 		let mut adopted = false;
 		for (run, gone) in state.cache_state().drops.map.overlapping(&hole) {

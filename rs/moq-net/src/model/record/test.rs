@@ -252,12 +252,17 @@ fn a_debt_stops_at_what_a_reporting_reader_gave_up_unreported() {
 	let mut beside = GivenUp(1..2);
 	record.delivered.insert(0);
 	record.delivered.insert(2);
-	record.reported.insert(4..5, Report::Final);
+	record.reported.insert(3..4, Report::Final);
+	record.delivered.insert(4);
 	record.settle(|| track.clone(), &mut beside, reporting());
 	owe(&track, pool.used());
 	record.settle(|| track.clone(), &mut beside, reporting());
 	assert!(record.told(0), "what it handed out below folds");
 	assert!(!record.told(1), "the run it has yet to report stops the fold");
+	assert!(
+		record.told(2) && record.told(4),
+		"the settled stretch above still compacts"
+	);
 	assert_eq!(
 		record.report(1..2, &Hole::Skip, false),
 		Some(1..2),

@@ -2590,7 +2590,7 @@ fn a_lowered_start_walks_kept_skips_among_unsettled_verdicts() {
 	let a = wire_copy();
 	routes.serve(a.consume());
 	let mut sub = unlimited(&logical);
-	const SKIPS: u64 = crate::ledger::MAX_RUNS as u64;
+	const SKIPS: u64 = track::MAX_FINAL_RUNS as u64;
 	for key in (0..2 * SKIPS).step_by(2) {
 		a.skip_groups(key..key + 1);
 	}
@@ -8813,9 +8813,12 @@ fn nested_fronts_compact_fresh_skips(base: u64) {
 	const SPACING: u64 = 17;
 	let outer_pool = crate::cache::Pool::new(crate::cache::Config::default().with_capacity(1));
 	let inner_pool = crate::cache::Pool::new(crate::cache::Config::default().with_capacity(1));
-	// Tight source capacity keeps the newest few declared skips while evicting older ones
-	// well before the 16-run full-scan watermark.
-	let source_pool = crate::cache::Pool::new(crate::cache::Config::default().with_capacity(3 * 1024));
+	// Expire the source's skip proofs before the 16-run full-scan watermark.
+	let source_pool = crate::cache::Pool::new(
+		crate::cache::Config::default()
+			.with_capacity(3 * 1024)
+			.with_expiry(Duration::from_secs(4)),
+	);
 
 	let outer_broadcast = Arc::new(broadcast::Info {
 		pool: outer_pool.clone(),
@@ -8863,6 +8866,8 @@ fn nested_fronts_compact_fresh_skips(base: u64) {
 	let mut most_outer = 0;
 	let mut most_inner = 0;
 	for n in 0..200u64 {
+		elapse(&source, Duration::from_secs(1));
+		source.broadcast().pool.sweep();
 		let key = base + n * SPACING;
 		let mut group = source.create_empty(group::Info { start: key }).unwrap();
 		group.write_frame(Frame::new(ts(key), &b"x"[..])).unwrap();
@@ -8881,7 +8886,7 @@ fn nested_fronts_compact_fresh_skips(base: u64) {
 	});
 	assert!(
 		!earliest_retained,
-		"source pool must evict older skips to exercise short skip retention"
+		"source pool must expire older skips to exercise short skip retention"
 	);
 	assert!(
 		most_outer <= 4,

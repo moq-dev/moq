@@ -464,9 +464,9 @@ impl Record {
 
 	/// Raise the floor over the final prefix: each run from it up to the lowest one that is
 	/// not final. Final are the groups handed out, every report, and this reader's own
-	/// verdicts: its stale skips and what `beside` gave up, which a wider budget would offer
-	/// again only while they were held. Not final are the runs given up and not reported yet,
-	/// and the keys nothing settled.
+	/// verdicts. What `beside` gave up counts only for readers without a drop poll. A
+	/// reporting reader must report it first. An unreported gap stops this stretch,
+	/// but the walk continues at the next settled key.
 	///
 	/// A reader that started above its floor, as at a sparse-key track's live edge or its
 	/// oldest group, never settles the keys below its start, so each final stretch from its

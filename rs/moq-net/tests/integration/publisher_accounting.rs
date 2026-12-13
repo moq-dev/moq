@@ -763,8 +763,7 @@ fn two() -> cache::Pool {
 
 /// A time start past a group the publisher's cache evicted, with no fill handler to bring
 /// anything back: the skips its appends declared outlast the evicted groups, so every path
-/// places the time across them at the next group, names that group not found once the cache
-/// evicted it too, and never starts at the next group held, which would pass over it.
+/// places the time across the skip and delivers both groups still in the cache.
 #[kio::test]
 async fn a_time_start_in_an_evicted_group() {
 	check(Case {
@@ -780,8 +779,8 @@ async fn a_time_start_in_an_evicted_group() {
 			Step::Append(4000),
 		],
 		after: &[Step::Finish],
-		early: &["gap 3000..3001 not found", "group 4000"],
-		ordered: &["gap 3000..3001 not found", "group 4000", "end"],
+		early: &["group 3000", "group 4000"],
+		ordered: &["group 3000", "group 4000", "end"],
 		join: None,
 	})
 	.await;

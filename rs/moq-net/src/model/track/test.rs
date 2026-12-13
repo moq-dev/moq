@@ -170,7 +170,7 @@ proptest::proptest! {
 	/// every way a run is given up, split, replaced, or forgotten.
 	#[test]
 	fn dropped_cover_matches_a_walk_of_the_drops(
-		ops in proptest::collection::vec((0u8..5, 0u64..40, 1u64..8), 1..40),
+		ops in proptest::collection::vec((0u8..6, 0u64..40, 1u64..8), 1..40),
 		probes in proptest::collection::vec((0u64..48, 0u64..48), 16),
 	) {
 		let producer = track_producer("test", Info::default());
@@ -178,12 +178,15 @@ proptest::proptest! {
 			let groups = start..start + len;
 			match op {
 				0 => producer.drop_groups(groups),
-				1 => producer.drop_groups(groups),
-				4 => {
-					producer.give_up(groups, Hole::stale(Duration::from_millis(500)));
+				1 => {
+					producer.give_up(groups, Hole::superseded());
 				}
 				2 => producer.skip_groups(groups),
-				_ => producer.modify().unwrap().forget_drops(groups),
+				3 => producer.modify().unwrap().forget_drops(groups),
+				_ => {
+					let budget = if op == 4 { 500 } else { 2000 };
+					producer.give_up(groups, Hole::stale(Duration::from_millis(budget)));
+				}
 			}
 			let state = producer.state.read();
 			let mut union = RangeSet::new();
@@ -200,13 +203,16 @@ proptest::proptest! {
 			proptest::prop_assert_eq!(&gone, &state.cache_state().drops.gone);
 			let mut old = RangeSet::new();
 			for (run, hole) in state.cache_state().drops.map.iter() {
-				if matches!(hole, Hole::Old { .. }) {
+				if hole.stale_budget().is_some() {
 					old.insert(run.clone());
 				}
 			}
 			proptest::prop_assert_eq!(&old, &state.cache_state().drops.old);
-			let finals = state.cache_state().drops.map.iter().filter(|(_, hole)| !matches!(hole, Hole::Old { .. })).count();
+			let finals = state.cache_state().drops.map.iter().filter(|(_, hole)| hole.stale_budget().is_none()).count();
 			proptest::prop_assert_eq!(finals, state.cache_state().drops.finals);
+			let stale = state.cache_state().drops.map.len() - finals;
+			let billed = stale as u64 * RUN_OVERHEAD + old.len() as u64 * BORN_OVERHEAD;
+			proptest::prop_assert_eq!(state.cache_state().drops.bill.size(), billed);
 			for &(start, len) in &probes {
 				let keys = start..start + len;
 				let walk = |kind: &dyn Fn(&Hole) -> bool| {
@@ -22087,10 +22093,8 @@ fn a_reporting_reader_under_pool_debt_never_loses_an_unreported_skip() {
 	}
 }
 
-/// A pool shrink that evicts a delivered group and pays the debt with the drop set must not
-/// lose a skip or final drop its drop-reporting reader has yet to report: the reader never asks
-/// for those keys again, so its peer would never learn of them. Final runs are kept under the
-/// floor whatever the pin budget, since none pins them.
+/// Evicting a delivered group must preserve a skip or final drop its reader has yet
+/// to report, whatever the pin budget. The reader never asks for those keys again.
 #[test]
 #[cfg(feature = "async")]
 fn a_pool_shrink_keeps_an_unreported_final_run_after_an_evicted_group() {
@@ -22142,75 +22146,148 @@ fn a_pool_shrink_keeps_an_unreported_final_run_after_an_evicted_group() {
 	}
 }
 
-/// A peer flooding disjoint skips into a pool with no capacity, which never sheds for bytes,
-/// leaves at most [`ledger::MAX_RUNS`] runs, forgetting the lowest past it, and a stale run
-/// goes before any final one.
+/// The publisher reads every group but falls behind reporting the skips between them.
+/// Evicting the groups leaves every skip owed, then the reports let its debt fold again.
+#[test]
+#[cfg(feature = "async")]
+fn a_pool_shrink_keeps_a_backlog_of_unreported_skips() {
+	let (producer, pool) = pooled_producer(1 << 20);
+	producer.received();
+	let mut reader = producer.subscribe(replay().with_range(0..));
+	let waiter = kio::Waiter::noop();
+	assert!(reader.poll_drop(&waiter).is_pending());
+	for key in (0..512).step_by(2) {
+		write_group(&producer, key);
+		producer.skip_groups(key + 1..key + 2);
+		assert_eq!(drain_groups(&mut reader), [key]);
+	}
+	pool.resize(1);
+	assert!(producer.consume().peek_group(0).is_none());
+	write_group(&producer, 512);
+	assert_eq!(drain_groups(&mut reader), [512]);
+	for key in (1..512).step_by(2) {
+		assert_eq!(reader.poll_drop(&waiter), Poll::Ready((key..key + 1, Hole::Skip)));
+	}
+	assert!(reader.poll_drop(&waiter).is_pending());
+	assert!(reader.record().folded(511));
+}
+
+/// Even a full window of disjoint final runs leaves a tight pool's media budget intact.
+#[test]
+fn final_runs_never_displace_cached_groups() {
+	let (producer, pool) = pooled_producer(5000);
+	producer.received();
+	write_group(&producer, 0);
+	write_group(&producer, 1);
+	let used = pool.used();
+	assert!(used <= 5000);
+	for key in (2..2 + 2 * MAX_FINAL_RUNS as u64).step_by(2) {
+		producer.skip_groups(key..key + 1);
+	}
+	assert_eq!(pool.used(), used);
+	assert!(producer.consume().peek_group(0).is_some());
+	assert!(producer.consume().peek_group(1).is_some());
+}
+
+/// A copy keeps the highest final runs. A low replay cannot push them out, and a
+/// cursor that had queued the old runs reports only the ones the track still holds.
 #[test]
 fn a_skip_flood_stays_bounded_without_a_capacity() {
 	let producer = track_producer_pooled("test", cache::Pool::unbounded());
 	producer.received();
-	let stale = 2 * ledger::MAX_RUNS as u64;
-	producer.give_up(stale..stale + 1, Hole::stale(Duration::from_millis(500)));
-	for run in 0..2 * ledger::MAX_RUNS as u64 {
-		producer.skip_groups(2 * run + 1..2 * run + 2);
-		assert!(producer.state.read().cache_state().drops.map.len() <= ledger::MAX_RUNS);
+	let mut subscriber = producer.subscribe(replay().with_range(0..));
+	let waiter = kio::Waiter::noop();
+	let cap = MAX_FINAL_RUNS as u64;
+	for key in (1..2 * cap).step_by(2) {
+		producer.skip_groups(key..key + 1);
+	}
+	assert_eq!(subscriber.poll_drop(&waiter), Poll::Ready((1..2, Hole::Skip)));
+	for key in (2 * cap + 1..4 * cap).step_by(2) {
+		producer.skip_groups(key..key + 1);
+	}
+	producer.skip_groups(1..2);
+	assert_eq!(producer.state.read().cache_state().drops.finals, MAX_FINAL_RUNS);
+	for key in (2 * cap + 1..4 * cap).step_by(2) {
+		assert_eq!(subscriber.poll_drop(&waiter), Poll::Ready((key..key + 1, Hole::Skip)));
+	}
+	assert!(subscriber.poll_drop(&waiter).is_pending());
+}
+
+/// Refreshing alternating keys fragments the expiry index of a single drop. Trim
+/// only the excess prefix, leaving the higher keys available to report.
+#[test]
+fn a_fragmented_expiry_keeps_the_rest_of_a_final_run() {
+	let producer = track_producer("test", Info::timed());
+	producer.received();
+	let cap = MAX_FINAL_RUNS as u64;
+	producer.drop_groups(0..cap + 1);
+	elapse(&producer, cache::DEFAULT_EXPIRY / 2);
+	for key in (1..cap).step_by(2) {
+		producer.drop_groups(key..key + 1);
 	}
 	let state = producer.state.read();
 	let drops = &state.cache_state().drops;
-	assert_eq!(drops.map.len(), ledger::MAX_RUNS);
-	assert!(drops.old.is_empty(), "the stale run went first");
-	assert_eq!(drops.finals, ledger::MAX_RUNS);
-	let held: Vec<_> = drops.map.iter().map(|(run, _)| run.start).collect();
-	assert_eq!(
-		held.first(),
-		Some(&(2 * ledger::MAX_RUNS as u64 + 1)),
-		"the lowest skips were forgotten"
-	);
-	assert_eq!(held.last(), Some(&(4 * ledger::MAX_RUNS as u64 - 1)));
+	assert_eq!(drops.born.len(), MAX_FINAL_RUNS);
+	assert_eq!(drops.map.get_key_value(&cap), Some((&(1..cap + 1), &Hole::Drop)));
+	assert_eq!(drops.bill.size(), 0);
 }
 
-/// Paying debt with the drop set sheds every stale run before any final one, however much
-/// lower the final ones lie, and sheds the final ones only past the floor, lowest first: a
-/// reader yet to report one would lose it for good.
+/// Without byte pressure a stale flood has its own limit and cannot displace a skip.
 #[test]
-fn paying_debt_sheds_stale_runs_first_and_keeps_the_final_floor() {
-	let finals = 2 * FINAL_FLOOR as u64;
+fn a_stale_flood_leaves_the_final_window_alone() {
 	let producer = track_producer_pooled("test", cache::Pool::unbounded());
 	producer.received();
-	for run in 0..finals {
-		producer.skip_groups(2 * run..2 * run + 1);
+	producer.skip_groups(0..1);
+	for run in 1..=ledger::MAX_RUNS as u64 + 1 {
+		producer.give_up(2 * run..2 * run + 1, Hole::stale(Duration::from_secs(1)));
 	}
-	for run in 0..4 {
-		let key = 2 * finals + 2 * run;
-		producer.give_up(key..key + 1, Hole::stale(Duration::from_millis(500)));
-	}
-	let mut state = producer.state.write().ok().unwrap();
-	// A pool with no expiry bills each run its entry alone.
-	state.cache_state_mut().eviction.debt = 2 * RUN_OVERHEAD;
-	state.shed_drops(u64::MAX);
-	let drops = &state.cache_state().drops;
-	assert_eq!(
-		drops.finals, finals as usize,
-		"no final run went while a stale one could"
-	);
-	let stale: Vec<_> = drops.old.iter().cloned().collect();
-	assert_eq!(
-		stale,
-		[2 * finals + 4..2 * finals + 5, 2 * finals + 6..2 * finals + 7],
-		"the lowest stale went"
-	);
+	let state = producer.state.read();
+	assert!(state.skipped(0));
+	assert_eq!(state.cache_state().drops.old.len(), ledger::MAX_RUNS);
+	assert!(state.given_up(2).is_none());
+}
 
+/// A local append pins the skip above the preceding cached group. Once those groups
+/// leave, only a bounded history remains, even without another write.
+#[test]
+fn local_appends_keep_pinned_skips_until_their_groups_leave() {
+	let producer = track_producer_pooled("test", cache::Pool::unbounded());
+	let runs = 2 * MAX_FINAL_RUNS as u64;
+	for key in (0..=2 * runs).step_by(2) {
+		producer
+			.clone()
+			.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
+			.unwrap();
+	}
+	let mut state = producer.modify().unwrap();
+	assert_eq!(state.cache_state().drops.finals, runs as usize);
+	for key in (0..runs).rev().map(|i| 2 * i) {
+		state.evict_group(key, group::Abort::Evicted);
+		if key > 0 {
+			assert!(state.skipped(key - 1));
+		}
+	}
+	assert_eq!(state.cache_state().drops.finals, MAX_FINAL_RUNS + 1);
+	assert!(!state.skipped(1));
+	assert!(state.skipped(2 * runs - 1));
+}
+
+/// A debt can shed every withdrawable run and none of the final ones.
+#[test]
+fn paying_debt_sheds_only_stale_runs() {
+	let producer = track_producer_pooled("test", cache::Pool::unbounded());
+	producer.received();
+	for key in (0..512).step_by(2) {
+		producer.skip_groups(key..key + 1);
+		producer.give_up(key + 1..key + 2, Hole::stale(Duration::from_millis(500)));
+	}
+	let mut state = producer.modify().unwrap();
 	state.cache_state_mut().eviction.debt = u64::MAX;
-	state.shed_drops(u64::MAX);
+	assert_eq!(state.shed_drops(u64::MAX), 256 * RUN_OVERHEAD);
 	let drops = &state.cache_state().drops;
-	assert!(drops.old.is_empty(), "every stale run went");
-	assert_eq!(drops.finals, FINAL_FLOOR, "the floor stays");
-	let lowest = drops.map.iter().next().map(|(run, _)| run.start);
-	assert_eq!(
-		lowest,
-		Some(2 * (finals - FINAL_FLOOR as u64)),
-		"the newest final runs stay"
-	);
+	assert!(drops.old.is_empty());
+	assert_eq!(drops.bill.size(), 0);
+	assert_eq!(drops.finals, 256);
 }
 
 /// A peer that keeps moving its ranges to a disjoint single group, up or down the track,
@@ -23346,7 +23423,7 @@ fn an_append_keeps_a_drop_the_cache_forgot() {
 	let producer = track_producer("test", Info::timed());
 	let requests = producer.requests();
 	requests.drop_groups(2..4).unwrap();
-	producer.modify().unwrap().cache_state_mut().drops.map.remove(2..4);
+	producer.forget_drops(2..4);
 	producer.append_key(6).unwrap().finish().unwrap();
 	let drops: Vec<_> = producer
 		.state
@@ -23440,7 +23517,7 @@ fn fill_dropped_below_five() -> Producer {
 	let groups = fill.start().group..fill.end();
 	assert_eq!(groups, 0..5);
 	fill.drop_groups(groups);
-	producer.modify().unwrap().cache_state_mut().drops.map.remove(0..5);
+	producer.forget_drops(0..5);
 	producer
 }
 
@@ -23514,11 +23591,7 @@ fn the_sweep_forgets_runs_past_the_expiry_window() {
 	producer.drop_groups(2..3);
 	elapse(&producer, cache::DEFAULT_EXPIRY / 2);
 	producer.drop_groups(4..5);
-	assert_eq!(
-		pool.used(),
-		used + 3 * (RUN_OVERHEAD + BORN_OVERHEAD),
-		"each run and its expiry are billed"
-	);
+	assert_eq!(pool.used(), used, "final runs and their expiry entries are unbilled");
 
 	elapse(&producer, cache::DEFAULT_EXPIRY);
 	pool.sweep();
@@ -23532,7 +23605,7 @@ fn the_sweep_forgets_runs_past_the_expiry_window() {
 		.map(|(run, _)| run.start)
 		.collect();
 	assert_eq!(held, [4], "only the run given up within the window stays");
-	assert_eq!(pool.used(), used + RUN_OVERHEAD + BORN_OVERHEAD);
+	assert_eq!(pool.used(), used);
 	assert!(
 		producer.state.read().given_up(0).is_none(),
 		"a forgotten run is unknown again"
@@ -23588,34 +23661,6 @@ fn a_local_skip_between_held_groups_outlives_its_expiry() {
 		producer.state.read().cache_state().drops.map.is_empty(),
 		"the runs expire once their groups go"
 	);
-}
-
-/// Paying eviction debt past the final-run floor also keeps the skip directly above each
-/// group a local track holds.
-#[test]
-fn paying_debt_keeps_a_local_skip_between_held_groups() {
-	let producer = track_producer("test", Info::timed());
-	for millis in [1000, 3000, 4000] {
-		producer
-			.clone()
-			.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), &b"x"[..]))
-			.unwrap();
-	}
-	// Final runs past the edge, which a reclaim never takes, fill the floor.
-	for run in 0..FINAL_FLOOR as u64 {
-		producer.give_up(5000 + 2 * run..5001 + 2 * run, Hole::Drop);
-	}
-	let mut state = producer.state.write().ok().unwrap();
-	state.cache_state_mut().eviction.debt = u64::MAX;
-	state.shed_drops(u64::MAX);
-	let held: Vec<_> = state
-		.cache_state()
-		.drops
-		.keys
-		.overlapping(&(0..5000))
-		.cloned()
-		.collect();
-	assert_eq!(held, [1001..3000, 3001..4000]);
 }
 
 /// A forgotten run reaching a local track's first arrival extends it down, so a group
@@ -23968,14 +24013,13 @@ fn a_kept_out_fill_is_withdrawn_when_the_feed_ends() {
 	assert!(!fill.is_wanted(3), "nobody waits on the kept-out fill");
 }
 
-/// A source refusing a fill in disjoint groups pays for the runs it records, as a drop does.
+/// A source refusing a fill in disjoint groups leaves a bounded history of final drops.
 #[test]
 #[cfg(feature = "async")]
 fn a_fragmented_fill_refusal_stays_within_the_pool() {
-	const RUNS: u64 = 1000;
+	const RUNS: u64 = 2 * MAX_FINAL_RUNS as u64;
 	const START: u64 = 2 * RUNS;
-	// Room past the final runs every track keeps, so the refusals still shed.
-	let capacity = 2 * FINAL_FLOOR as u64 * (RUN_OVERHEAD + BORN_OVERHEAD);
+	let capacity = 64 * (RUN_OVERHEAD + BORN_OVERHEAD);
 	let (mut producer, pool) = pooled_producer(capacity);
 	let dynamic = producer.requests();
 	let mut subscriber = producer.subscribe(replay().with_range(0..));
@@ -23991,8 +24035,7 @@ fn a_fragmented_fill_refusal_stays_within_the_pool() {
 		fill.drop_groups(2 * run..2 * run + 1);
 	}
 	let held = producer.state.read().cache_state().drops.map.len() as u64;
-	assert!(held > 0, "the refusals are recorded");
-	assert!(held < RUNS, "the lowest runs were shed");
+	assert_eq!(held, MAX_FINAL_RUNS as u64 + 1, "one cached local group");
 	assert!(
 		pool.used() <= capacity + 2 * (RUN_OVERHEAD + BORN_OVERHEAD) + 1024,
 		"{}",
@@ -24058,7 +24101,7 @@ fn a_held_group_stays_above_the_fold() {
 	assert!(!subscriber.record().told(held), "its served mark is taken back");
 }
 
-/// A flood a reader reported, fragmented into runs alternating with upstream skips,
+/// A flood a reader reported, fragmented into runs alternating with handed-out groups,
 /// bills its record too. Once the pool shrinks under it and its track has shed what it
 /// can, the reader folds the runs, stale or not, and the groups it read into its floor and
 /// stays within the pool: every report is final.
@@ -24076,12 +24119,9 @@ fn a_reported_flood_folds_into_the_floor() {
 			false => Hole::Drop,
 		};
 		let mut reported = RangeSet::new();
-		let flood = |run: u64| {
-			producer.give_up(2 * run..2 * run + 1, hole.clone());
-			producer.give_up(2 * run + 1..2 * run + 2, Hole::Skip);
-		};
 		for run in 0..RUNS {
-			flood(run);
+			producer.give_up(2 * run..2 * run + 1, hole.clone());
+			subscriber.record_mut().delivered.insert(2 * run + 1);
 		}
 		while let Poll::Ready((run, _)) = subscriber.poll_drop(&waiter) {
 			assert!(!reported.overlaps(&run), "stale={stale}: {run:?} reported twice");
@@ -24089,20 +24129,19 @@ fn a_reported_flood_folds_into_the_floor() {
 		}
 		assert_eq!(
 			reported.iter().map(|run| run.end - run.start).sum::<u64>(),
-			2 * RUNS,
+			RUNS,
 			"stale={stale}"
 		);
 		assert!(subscriber.poll_recv_group(&waiter).is_pending(), "stale={stale}");
-		let used = pool.used();
+		let used = pool.recorded();
 		assert!(
-			used >= 2 * RUNS * super::super::record::RUN_OVERHEAD,
+			used >= (2 * RUNS - 1) * super::super::record::RUN_OVERHEAD,
 			"stale={stale}: the record is billed"
 		);
 
 		// The pool shrinks, and groups the reader reads above the flood accrue its debt: the
-		// track sheds its own drop set first, down to the final runs it keeps, then the reader
-		// pays.
-		let capacity = 2 * FINAL_FLOOR as u64 * (RUN_OVERHEAD + BORN_OVERHEAD);
+		// track sheds stale verdicts first, then the reader pays.
+		let capacity = 64 * (RUN_OVERHEAD + BORN_OVERHEAD);
 		pool.resize(capacity);
 		let mut read = None;
 		for key in 2 * RUNS..2 * RUNS + 64 {
@@ -24134,34 +24173,22 @@ fn a_reported_flood_folds_into_the_floor() {
 	}
 }
 
-/// A drop-only flood of disjoint runs bills the pool and sheds its lowest runs to stay
-/// within it, with no cached group to evict; a shed run is unknown again, so a wire cursor
-/// reports only the runs the track still holds.
+/// A stale flood of disjoint runs bills the pool and sheds its lowest runs to stay
+/// within it, with no cached group to evict; a shed run is unknown again.
 #[test]
-fn a_drop_flood_stays_within_the_pool() {
+fn a_stale_flood_stays_within_the_pool() {
 	const RUNS: u64 = 1000;
 	let capacity = 64 * (RUN_OVERHEAD + BORN_OVERHEAD);
 	let (producer, pool) = pooled_producer(capacity);
 	// A peer's drops, which a received copy holds.
 	producer.received();
-	let waiter = kio::Waiter::noop();
-	let mut subscriber = producer.subscribe(replay().with_range(0..));
-	let mut reported = Vec::new();
 	for run in 0..RUNS {
-		producer.drop_groups(2 * run..2 * run + 1);
+		producer.give_up(2 * run..2 * run + 1, Hole::stale(Duration::from_secs(30)));
 		assert!(
 			pool.used() <= capacity + 2 * (RUN_OVERHEAD + BORN_OVERHEAD),
 			"run {run} took the pool to {}",
 			pool.used()
 		);
-		// Midway, the cursor takes in every run held then, and reports the lowest; the
-		// rest are shed before it reports them.
-		if run == RUNS / 2 {
-			let Poll::Ready((first, _)) = subscriber.poll_drop(&waiter) else {
-				panic!("a run is owed");
-			};
-			reported.push(first);
-		}
 	}
 	let held: Vec<_> = producer
 		.state
@@ -24189,21 +24216,6 @@ fn a_drop_flood_stays_within_the_pool() {
 		producer.state.read().given_up(0).is_none(),
 		"a shed run is unknown again"
 	);
-
-	while let Poll::Ready((run, _)) = subscriber.poll_drop(&waiter) {
-		reported.push(run);
-	}
-	// Billing the reader's record shed the track's lowest runs before it reported them.
-	let held: Vec<_> = producer
-		.state
-		.read()
-		.cache_state()
-		.drops
-		.map
-		.iter()
-		.map(|(run, _)| run.clone())
-		.collect();
-	assert_eq!(reported[1..], held[..]);
 }
 
 /// A peer fragmenting its arrivals under a grace that never folds a gap bills each run to
@@ -24253,7 +24265,7 @@ fn a_kept_local_skip_expires_once_the_edge_passes_it() {
 	let _group = producer.create_empty(group::Info { start: 10 }).unwrap();
 	let state = producer.state.read();
 	assert!(!state.skipped(0), "the edge passed the skip");
-	assert_eq!(state.cache_state().drops.bill.size(), 0, "its bill went with it");
+	assert!(state.cache_state().drops.born.is_empty(), "its expiry went with it");
 }
 
 /// Skips are kept and reported as runs: a huge `skip_groups` or append gap costs one
