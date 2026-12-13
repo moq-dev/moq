@@ -1154,7 +1154,7 @@ async fn ended_routes_and_claims_give_back_their_room() {
 /// drawn from one small tree, so they nest, overlap, and repeat.
 #[kio::test]
 async fn a_limit_change_files_every_claim_as_a_full_refile_would() {
-	const PATHS: [&str; 8] = ["a", "a/b", "a/b/c", "a/c", "b", "b/a", "b/a/d", "c"];
+	const PATHS: [&str; 10] = ["a", "a/b", "a/b!", "a/b!/c", "a/b/c", "a/c", "b", "b/a", "b/a/d", "c"];
 	let mut seed: u64 = 0x5eed_f11e;
 	let mut next = move |below: usize| {
 		seed ^= seed << 13;
@@ -1162,7 +1162,7 @@ async fn a_limit_change_files_every_claim_as_a_full_refile_would() {
 		seed ^= seed << 17;
 		(seed % below as u64) as usize
 	};
-	for _ in 0..32 {
+	for _ in 0..128 {
 		let (subscriber, _consumer) = subscriber();
 		let mut routed = asking(&subscriber, &Permit::default());
 		for _ in 0..next(12) {

@@ -10,6 +10,7 @@
 
 use std::{
 	collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+	ops::Bound,
 	sync::Arc,
 	task::Poll,
 };
@@ -259,7 +260,7 @@ fn asks(
 	for want in wants.keys() {
 		// Whichever of the two lies within the other: each region within the want, and the want
 		// within a region above it, each found by lookup rather than a scan of the grant.
-		if confined {
+		if !regions.is_empty() {
 			relative.extend(route::within_set(&regions, want).cloned());
 		}
 		if !confined || route::within_any(want, &regions) {
@@ -933,12 +934,21 @@ impl Routed {
 			};
 		}
 		let same = permit.same_limit(&self.permit);
+		// What is asked of the peer follows only the grant's regions that overlap a want.
+		let mut reask = false;
 		// What a grant change newly shows within a prefix asked may already be in the
 		// peer's answer, unheard here: the next edit goes, since its answer follows the
 		// change, and the readers there and any reader arriving before that answer wait
 		// for it. Elsewhere, and on a narrowing, nothing new can arrive, and a reader stays
 		// synced.
 		if !permit.same_grant(&self.permit) {
+			let all = crate::Prefixes::all();
+			let before = self.permit.grant().unwrap_or(&all);
+			for prefix in differing(before, permit.grant().unwrap_or(&all)) {
+				if let Ok(region) = Path::new(prefix.as_str()) {
+					reask |= reaching(&self.wants, &region).next().is_some();
+				}
+			}
 			// The peer's answers cover only what the new grant still shows of what they did.
 			if let Some(granted) = permit.grant() {
 				let narrow = |previous: &mut Option<crate::Prefixes>| {
@@ -964,9 +974,11 @@ impl Routed {
 				};
 				if overlapping(&asking, &absolute) {
 					self.regranted = true;
+					reask = true;
 				}
 				for (want, _) in reaching(&self.wants, &region) {
 					self.regranted = true;
+					reask = true;
 					// Held already: keep its snapshot, so its readers wait on unbroken.
 					if let Some(kept) = before.remove(&(want.clone(), granted.clone())) {
 						self.gained.push(kept);
@@ -988,24 +1000,15 @@ impl Routed {
 			drop(before);
 		}
 		self.permit = permit.clone();
-		self.reask();
+		if reask {
+			self.reask();
+		}
 		if same {
 			return Ok(());
 		}
-		// Only the claims a prefix the scope gained or lost reaches can file elsewhere: those
-		// at or beneath it, and those above it (see [`filing`]).
 		let scope = self.permit.limiting(self.allowed.clone());
 		let before = std::mem::replace(&mut self.scope, scope);
-		let mut moved = BTreeSet::new();
-		for prefix in differing(&before, &self.scope) {
-			// A prefix too long for a path holds no claim, and files none.
-			let Some(region) = Path::new(prefix.as_str()).ok().and_then(|region| self.root.join(&region).ok()) else {
-				continue;
-			};
-			for (_, ids) in reaching(&self.by_path, &region) {
-				moved.extend(ids);
-			}
-		}
+		let moved = moved(&self.by_path, &self.root, &before, &self.scope);
 		let mut changes = Vec::new();
 		for id in moved {
 			let wire = self.claims.get_mut(&id).expect("indexed claims are held");
@@ -1235,7 +1238,70 @@ fn reaching<'a, V>(map: &'a BTreeMap<Path, V>, region: &'a Path) -> impl Iterato
 
 /// Whether some path of `set` lies at, above, or beneath `region`.
 fn overlapping(set: &BTreeSet<Path>, region: &Path) -> bool {
-	route::within_any(region, set) || route::within_set(set, region).next().is_some()
+	!set.is_empty() && (route::within_any(region, set) || route::within_set(set, region).next().is_some())
+}
+
+/// The Announce IDs of the claims in `by_path` whose filing a scope change from `before` to
+/// `after` (each relative to `root`) can move (see [`filing`]): those its covering changed for,
+/// and those above a member either holds that the other lacks.
+///
+/// Costs work in the members that differ, the members of the other scope beneath them, and the
+/// claims it returns, never in the claims both scopes cover alike: a claim beneath a member one
+/// scope lost stays where it is when the other covers it too, so the walk beneath each member
+/// skips the subtrees the other scope's members beneath it cover.
+fn moved(by_path: &BTreeMap<Path, BTreeSet<u64>>, root: &Path, before: &crate::Prefixes, after: &crate::Prefixes) -> BTreeSet<u64> {
+	let mut moved = BTreeSet::new();
+	let absolute = |prefix: &crate::Prefix| Path::new(prefix.as_str()).ok().and_then(|path| root.join(&path).ok());
+	for prefix in differing(before, after) {
+		// A prefix too long for a path holds no claim, and files none.
+		let Some(region) = absolute(prefix) else {
+			continue;
+		};
+		// Above it, a claim files at the members beneath it, which changed.
+		for head in route::heads(&region).filter(|head| *head != region.as_str()) {
+			moved.extend(by_path.get(head).into_iter().flatten());
+		}
+		// At and beneath it, a claim moves only where the other scope covers it otherwise: not
+		// where a member of the other at or above it covers it as this one did, nor within a
+		// member of the other beneath it.
+		let other = match before.iter().any(|member| member == prefix) {
+			true => after,
+			false => before,
+		};
+		if other.matches(prefix.as_str()) {
+			continue;
+		}
+		let skips: BTreeSet<Path> = beneath(other, prefix).filter_map(absolute).collect();
+		moved.extend(by_path.get(&region).into_iter().flatten());
+		let end = (!region.is_empty()).then(|| format!("{region}0"));
+		let end = end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+		let mut from = match region.is_empty() {
+			true => Bound::Excluded(String::new()),
+			false => Bound::Included(format!("{region}/")),
+		};
+		while let Some((path, ids)) = by_path.range::<str, _>((from.as_ref().map(String::as_str), end)).next() {
+			// Past a skipped member's own path lie its siblings, then its subtree.
+			from = match route::heads(path).find(|head| skips.contains(*head)) {
+				Some(skip) if skip != path.as_str() => Bound::Included(format!("{skip}0")),
+				Some(_) => Bound::Excluded(path.to_string()),
+				None => {
+					moved.extend(ids);
+					Bound::Excluded(path.to_string())
+				}
+			};
+		}
+	}
+	moved
+}
+
+/// The members of `prefixes` strictly beneath `prefix`, which sort right after it.
+fn beneath<'a>(prefixes: &'a crate::Prefixes, prefix: &'a crate::Prefix) -> impl Iterator<Item = &'a crate::Prefix> {
+	let members = prefixes.iter().as_slice();
+	let at = members.partition_point(|member| member <= prefix);
+	members[at..].iter().take_while(move |member| {
+		let mut parts = kixel_net::path::parts(member.as_str());
+		kixel_net::path::parts(prefix.as_str()).all(|part| parts.next() == Some(part))
+	})
 }
 
 /// The members of one set that the other lacks, either way, in one walk of both.
