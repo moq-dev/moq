@@ -312,6 +312,7 @@ features *shards:
                 run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked --workspace --all-features --no-deps
                 ;;
             test)
+                run just rs test-plugins
                 run bash sh/rs/nextest.sh cargo nextest run --locked --workspace --all-targets --all-features
                 ;;
         esac

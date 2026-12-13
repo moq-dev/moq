@@ -27,6 +27,7 @@ mod connection;
 #[cfg(feature = "test-support")]
 mod drain;
 mod drain_dialed;
+mod egress;
 mod embed;
 #[cfg(feature = "test-support")]
 mod federation;

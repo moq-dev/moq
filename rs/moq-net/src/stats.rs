@@ -2683,6 +2683,19 @@ impl Delivery {
 		self.meter.delivered(bytes);
 	}
 
+	/// Keep only frame boundaries covering transmitted data. A partially sent frame
+	/// keeps its original end so its last transmitted byte cannot complete it.
+	pub(crate) fn after_reset(&mut self, sent: u64, acked: u64) {
+		self.transmit(sent);
+		self.deliver(acked.min(sent));
+		while self.frames.back().is_some_and(|&(start, ..)| start >= sent) {
+			self.frames.pop_back();
+		}
+		if self.frames.capacity() > self.frames.len() * 2 {
+			self.frames.shrink_to_fit();
+		}
+	}
+
 	/// Whether stream offset `written` falls strictly within a waiting frame's payload.
 	pub(crate) fn within(&self, written: u64) -> bool {
 		self.frames

@@ -11516,6 +11516,73 @@ fn a_local_drop_and_end_never_cross() {
 	requests.drop_groups(1..2).unwrap();
 }
 
+/// A publisher whose only group so far is one it gave up, as a replay whose newest stored group
+/// was pruned, still reaches the end it declared just past it: the keys below are history a
+/// fill answers, and an arrival reader ends once it has.
+#[test]
+#[cfg(feature = "async")]
+fn an_end_past_a_dropped_newest_group_settles_after_its_history() {
+	let producer = track_producer("test", None);
+	let dynamic = producer.requests();
+	let mut subscriber = producer.subscribe(replay().with_range(0..));
+	dynamic.drop_groups(2..3).unwrap();
+	producer.clone().finish_at(Position::group(3)).unwrap();
+	let waiter = kio::Waiter::noop();
+	assert!(subscriber.poll_recv_group(&waiter).is_pending(), "the history is owed");
+	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
+		panic!("the history below the drop is asked of a fill");
+	};
+	assert_eq!((fill.start().group, fill.end()), (0, 2));
+	let mut group = fill.accept(0, None).unwrap().expect("a fresh group");
+	group
+		.write_frame(Frame::new(crate::Timestamp::unscaled(0), &b"x"[..]))
+		.unwrap();
+	group.finish().unwrap();
+	fill.drop_groups(1..2);
+	let Poll::Ready(Ok(Some(group))) = subscriber.poll_recv_group(&waiter) else {
+		panic!("the filled group is read");
+	};
+	assert_eq!(group.start, 0);
+	assert!(
+		matches!(subscriber.poll_recv_group(&waiter), Poll::Ready(Ok(None))),
+		"the reader ends"
+	);
+	assert!(
+		matches!(producer.poll_closed(&waiter), Poll::Ready(Ok(()))),
+		"the track settles"
+	);
+}
+
+/// An end settled past the publisher's own drop of its only group leaves the largest open while
+/// fills may still raise it with the history below, then ends once they have.
+#[test]
+#[cfg(feature = "async")]
+fn the_largest_stays_open_below_a_dropped_newest_group() {
+	let producer = track_producer("test", None);
+	let dynamic = producer.requests();
+	let mut subscriber = producer.subscribe(replay().with_range(0..));
+	dynamic.drop_groups(2..3).unwrap();
+	producer.clone().finish_at(Position::group(3)).unwrap();
+	let waiter = kio::Waiter::noop();
+	assert!(subscriber.poll_recv_group(&waiter).is_pending(), "the history is owed");
+	let mut largest = producer.consume();
+	assert!(
+		largest.poll_largest(&waiter).is_pending(),
+		"a fill may still raise the largest"
+	);
+	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
+		panic!("the history below the drop is asked of a fill");
+	};
+	let mut group = fill.accept(1, None).unwrap().expect("a fresh group");
+	group
+		.write_frame(Frame::new(crate::Timestamp::unscaled(1), &b"x"[..]))
+		.unwrap();
+	group.finish().unwrap();
+	fill.drop_groups(0..1);
+	assert_eq!(largest.poll_largest(&waiter), Poll::Ready(Some(Position::group(1))));
+	assert_eq!(largest.poll_largest(&waiter), Poll::Ready(None));
+}
+
 /// [`Producer::finish`] ends past the publisher's own highest drop above its newest group,
 /// skipping the keys up to it the publisher never produced, so readers end while its
 /// `Requests` handle is still held. A fill's miss there moves nothing.
@@ -19462,21 +19529,45 @@ fn an_ordered_reader_refills_an_evicted_group_in_order() {
 	assert_eq!(next(&mut subscriber), Some(3));
 }
 
-/// An ordered reader asks again for a refill evicted while it waits on a lower one, rather
-/// than giving it up: a key it is owed is never lost to the cache.
+/// An ordered reader still owes a refill evicted while it waits on a lower one, rather than
+/// giving it up, since a key it is owed is never lost to the cache, but asks for it again
+/// only once it reads up to it: asked now, nothing would hold it until then.
 #[test]
 #[cfg(feature = "async")]
 fn an_ordered_reader_asks_again_for_a_refill_evicted_while_it_waits_below() {
+	check_lapsed_refill(replay(), None);
+}
+
+/// Stepping over a stale refill must request the next owed group before the reader parks.
+/// The second range keeps group 2 due even after group 1 expires.
+#[test]
+#[cfg(feature = "async")]
+fn an_ordered_reader_asks_again_past_a_stale_refill() {
+	let budget = Duration::from_millis(50);
+	let mut both = Subscription::default().with_ranges([
+		Range::from(Start::within(budget)),
+		Range::from(Start::Live {
+			min: Some(Duration::from_secs(1)),
+			max: None,
+		}),
+	]);
+	both.placed = [(0, 0), (1, 2)].into();
+	check_lapsed_refill(both, Some(budget));
+}
+
+#[cfg(feature = "async")]
+fn check_lapsed_refill(subscription: Subscription, expire: Option<Duration>) {
 	let producer = track_producer("test", Info::timed());
 	let dynamic = producer.requests();
-	let mut subscriber = producer.subscribe(replay().ordered(Order::Ascending));
+	let mut subscriber = producer.subscribe(subscription.ordered(Order::Ascending));
 	for key in 0..4 {
 		write_group(&producer, key);
 	}
 	let waiter = kio::Waiter::noop();
 	let next = |subscriber: &mut Subscriber| match subscriber.poll_next_group(&kio::Waiter::noop()) {
 		Poll::Ready(Ok(Some(group))) => Some(group.start),
-		_ => None,
+		Poll::Pending => None,
+		_ => panic!("the read ended"),
 	};
 	assert_eq!(next(&mut subscriber), Some(0));
 	evict(&producer, 1);
@@ -19490,17 +19581,27 @@ fn an_ordered_reader_asks_again_for_a_refill_evicted_while_it_waits_below() {
 	evict(&producer, 2);
 	assert_eq!(next(&mut subscriber), None, "still waiting on group 1");
 	assert!(drained_drops(&mut subscriber).is_empty(), "nothing given up");
+	assert!(
+		dynamic.poll_requested_fill(&waiter).is_pending(),
+		"group 2 waits until the reader gets to it"
+	);
+	write_filled(fill.accept(1, None), 1);
+	drop(fill);
+	if let Some(budget) = expire {
+		// Only group 1 expires. The second range still owes group 2.
+		elapse(&producer, budget);
+	} else {
+		assert_eq!(next(&mut subscriber), Some(1));
+	}
+	assert_eq!(next(&mut subscriber), None, "group 2 comes before 3");
 	let Poll::Ready(Ok(Some(again))) = dynamic.poll_requested_fill(&waiter) else {
 		panic!("group 2 is asked again");
 	};
 	assert_eq!((again.start().group, again.end()), (2, 3));
 	write_filled(again.accept(2, None), 2);
-	write_filled(fill.accept(1, None), 1);
-	drop(fill);
-	let read = [next(&mut subscriber), next(&mut subscriber), next(&mut subscriber)];
-	assert_eq!(read, [Some(1), Some(2), Some(3)]);
+	assert_eq!([next(&mut subscriber), next(&mut subscriber)], [Some(2), Some(3)]);
 	drop(again);
-	assert!(drained_drops(&mut subscriber).is_empty(), "nothing given up");
+	assert_eq!(drained_drops(&mut subscriber), expire.map(|_| (1, 2)).as_slice());
 }
 
 /// A fill holds the group it wrote, which eviction passes over, only while a reader wants
@@ -20301,6 +20402,35 @@ fn a_refused_miss_that_arrives_late_is_read() {
 	assert_eq!(group.start, 1);
 	elapse(&producer, Duration::from_secs(31));
 	assert_eq!(drained_drops(&mut subscriber), [(0, 1)]);
+}
+
+/// A session abort says nothing about whether another route can fill the same groups.
+#[test]
+#[cfg(feature = "async")]
+fn an_aborted_copy_never_reports_its_pending_fill_as_lost() {
+	for finished in [true, false] {
+		let (mut producer, dynamic, mut reader) = started_late();
+		let waiter = kio::Waiter::noop();
+		assert_eq!(drain_groups(&mut reader), [3, 2]);
+		let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
+			panic!("below the start is a miss");
+		};
+		assert_eq!(fill.next_run(), Some(0..2));
+		assert!(reader.poll_drop(&waiter).is_pending());
+
+		if finished {
+			producer.finish_at(Position::group(4)).unwrap();
+			assert!(producer.state.read().is_settled());
+		}
+		producer.abort(Error::IdleTimeout).unwrap();
+		drop(fill);
+		drop(dynamic);
+		assert_eq!(reader.poll_drop(&waiter), Poll::Pending);
+		assert!(matches!(
+			reader.poll_recv_group(&waiter),
+			Poll::Ready(Err(Error::IdleTimeout))
+		));
+	}
 }
 
 /// A refused miss is named dropped as soon as the feed ends, since nothing more arrives,

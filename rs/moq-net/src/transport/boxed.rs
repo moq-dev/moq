@@ -197,11 +197,19 @@ impl Shared<dyn ErasedSession> {
 	/// half the `connection` window.
 	fn reserve(&self, charge: u64, connection: u64) -> bool {
 		let cap = connection / 2;
-		self.paused
-			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |paused| {
-				paused.checked_add(charge).filter(|total| *total <= cap)
-			})
-			.is_ok()
+		let mut paused = self.paused.load(Ordering::Acquire);
+		loop {
+			let Some(total) = paused.checked_add(charge).filter(|total| *total <= cap) else {
+				return false;
+			};
+			match self
+				.paused
+				.compare_exchange_weak(paused, total, Ordering::AcqRel, Ordering::Acquire)
+			{
+				Ok(_) => return true,
+				Err(actual) => paused = actual,
+			}
+		}
 	}
 }
 
@@ -882,6 +890,7 @@ trait ErasedSend: Send + Sync {
 	fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<(), Error>>;
 	fn offset(&self) -> Offset;
 	fn poll_acked(&self, waiter: &kio::Waiter, offset: &Offset) -> Poll<Result<(), Error>>;
+	fn observe_acks(&self, offset: &Offset, report: Box<dyn FnMut(u64, u64) + Send + Sync>);
 	fn unsent(&self, offset: &Offset) -> u64;
 }
 
@@ -1083,6 +1092,10 @@ impl<T: poll::SendStream<Group: Send + Sync, Offset: Send + Sync> + Send + Sync>
 
 	fn poll_acked(&self, waiter: &kio::Waiter, offset: &Offset) -> Poll<Result<(), Error>> {
 		poll::SendStream::poll_acked(self, waiter, own_offset::<T>(offset)).map_err(Error::new)
+	}
+
+	fn observe_acks(&self, offset: &Offset, report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
+		poll::SendStream::observe_acks(self, own_offset::<T>(offset), report)
 	}
 
 	fn unsent(&self, offset: &Offset) -> u64 {
@@ -1345,6 +1358,10 @@ impl poll::SendStream for SendStream {
 
 	fn poll_acked(&self, waiter: &kio::Waiter, offset: &Offset) -> Poll<Result<(), Error>> {
 		self.read(|held| held.stream.poll_acked(waiter, offset))
+	}
+
+	fn observe_acks(&self, offset: &Offset, report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
+		self.read(|held| held.stream.observe_acks(offset, report))
 	}
 
 	fn unsent(&self, offset: &Offset) -> u64 {
