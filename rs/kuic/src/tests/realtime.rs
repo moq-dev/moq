@@ -28,8 +28,6 @@ const RESTORE: Duration = Duration::from_secs(20);
 const END: Duration = Duration::from_secs(30);
 /// The span each throughput sample covers
 const BIN: Duration = Duration::from_millis(100);
-/// The most receive timestamps a candidate that reads them asks for per ACK
-const TIMESTAMPS: u32 = 32;
 /// The seeds the nightly table averages over
 const SEEDS: ops::RangeInclusive<u64> = 1..=8;
 
@@ -120,20 +118,18 @@ const KBR: Candidate = Candidate {
 	name: "KBR",
 	transport: || transport::Config {
 		congestion: Arc::new(bbr3::Config::kbr()),
+		max_paths: None,
 		..transport::Config::default()
 	},
 };
 
-const DELAY_BOUND: Candidate = Candidate {
-	name: "BBR3 delay bound",
+const RTT_ONLY: Candidate = Candidate {
+	name: "KBR RTT only",
 	transport: || {
-		let mut bbr = bbr3::Config::default();
-		bbr.delay_bound(true);
+		let mut bbr = bbr3::Config::kbr();
+		bbr.delay_bound(false);
 		transport::Config {
 			congestion: Arc::new(bbr),
-			receive_timestamps: NonZeroU32::new(TIMESTAMPS),
-			// Multipath refuses a client's receive timestamps until per-path ones land
-			max_paths: None,
 			..transport::Config::default()
 		}
 	},
@@ -373,10 +369,10 @@ impl Outcome {
 /// On the gate's seed, the delay bound keeps a shorter queue than BBR3 over cellular-step, whose
 /// drop BBR3 answers only once its estimate ages
 #[test]
-fn delay_bound_keeps_a_shorter_queue() {
+fn timestamped_kbr_keeps_a_shorter_queue() {
 	let _guard = subscribe();
 	let bbr3 = run(&STEP, &BBR3, 1, false, Sender::Bulk);
-	let bound = run(&STEP, &DELAY_BOUND, 1, false, Sender::Bulk);
+	let bound = run(&STEP, &KBR, 1, false, Sender::Bulk);
 	let (bbr3, bound) = (bbr3.queue(WARMUP..END, 0.95), bound.queue(WARMUP..END, 0.95));
 	assert!(
 		bound < bbr3,
@@ -387,10 +383,10 @@ fn delay_bound_keeps_a_shorter_queue() {
 /// On the gate's seed, KBR steps down and drains the queue faster than BBR3 over
 /// cellular-step, without needing receive timestamps
 #[test]
-fn kbr_keeps_a_shorter_queue() {
+fn rtt_only_kbr_keeps_a_shorter_queue() {
 	let _guard = subscribe();
 	let bbr3 = run(&STEP, &BBR3, 1, false, Sender::Bulk);
-	let kbr = run(&STEP, &KBR, 1, false, Sender::Bulk);
+	let kbr = run(&STEP, &RTT_ONLY, 1, false, Sender::Bulk);
 	let (bbr3, kbr) = (bbr3.queue(WARMUP..END, 0.95), kbr.queue(WARMUP..END, 0.95));
 	assert!(kbr < bbr3, "p95 queue {kbr:?} with KBR, {bbr3:?} with BBR3");
 }
@@ -406,7 +402,7 @@ fn compare() {
 	println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
 	for sender in [Sender::Bulk, Sender::Adaptive] {
 		for preset in [STEP, BURSTY, DEEP] {
-			for candidate in [BBR3, KBR, DELAY_BOUND] {
+			for candidate in [BBR3, RTT_ONLY, KBR] {
 				let alone: Vec<Outcome> = SEEDS
 					.map(|seed| run(&preset, &candidate, seed, false, sender))
 					.collect();

@@ -12,7 +12,7 @@ categories = ["multimedia", "network-programming", "algorithms"]
 
 [features]
 # Test support for the candidates under test and the comparisons that run them: the `gcc` and
-# `scream` controllers, BBR3's delay bound, and the probe hooks GoogCC overrides
+# `scream` controllers and the probe hooks GoogCC overrides
 # (`Controller::paces_probe`, `Controller::on_probe_target`), which kuic calls only under its
 # own `lab`. Meant for dev-dependencies; not for applications.
 lab = ["dep:tracing"]

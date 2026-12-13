@@ -34,8 +34,9 @@ pub struct Config {
 	///   stream.
 	/// - 4 MiB of unacknowledged outgoing data, whatever the peer allows.
 	pub limits: Limits,
-	/// The congestion controller each connection runs, KBR (BBR v3 with an RTT step-down) by
-	/// default.
+	/// The factory selects the controller and requests receive timestamps when needed.
+	/// KBR (the default) detects queue growth from forward delay when the peer reports
+	/// timestamps and uses RTT otherwise.
 	pub congestion: std::sync::Arc<dyn kongest::Factory + Send + Sync>,
 	/// Probe for a path MTU above the 1200-byte floor every QUIC path carries,
 	/// off by default. A probe the path drops costs only itself, and a path

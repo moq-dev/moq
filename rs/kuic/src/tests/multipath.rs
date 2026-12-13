@@ -721,12 +721,12 @@ fn receive_timestamps_stay_on_the_one_path_route() {
 	let _guard = subscribe();
 	let mut server_config = server_config();
 	with_paths(&mut server_config.transport, ONE);
-	server_config.transport.receive_timestamps = NonZeroU32::new(8);
+	server_config.transport.congestion = Arc::new(kongest::bbr3::Config::kbr());
 	let mut pair = Pair::new(Default::default(), server_config);
 
 	let mut one = client_config();
 	with_paths(&mut one.transport, None);
-	one.transport.receive_timestamps = NonZeroU32::new(8);
+	one.transport.congestion = Arc::new(kongest::bbr3::Config::kbr());
 	let (client_ch, server_ch) = pair.connect_with(one);
 	assert!(!pair.server_conn_mut(server_ch).is_many());
 	assert!(pair.server_conn_mut(server_ch).logs_receive_timestamps());
@@ -734,6 +734,7 @@ fn receive_timestamps_stay_on_the_one_path_route() {
 
 	let mut many = client_config();
 	with_paths(&mut many.transport, ONE);
+	many.transport.congestion = Arc::new(kongest::bbr3::Config::kbr());
 	let (client_ch, server_ch) = pair.connect_with(many);
 	assert!(pair.server_conn_mut(server_ch).is_many());
 	assert!(!pair.server_conn_mut(server_ch).logs_receive_timestamps());

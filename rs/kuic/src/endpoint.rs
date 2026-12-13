@@ -492,8 +492,9 @@ impl Endpoint {
 		let Some(loc_cid) = self.new_cid(RouteDatagramTo::Connection(ch)) else {
 			return Err(ConnectError::CidsExhausted);
 		};
+		let transport = config.transport.for_connection(Side::Client);
 		let params = TransportParameters::new(
-			&config.transport,
+			&transport,
 			&self.config,
 			self.local_cid_generator.as_ref(),
 			loc_cid,
@@ -518,7 +519,7 @@ impl Endpoint {
 			FourTuple { remote, local_ip: None },
 			now,
 			tls,
-			Arc::new(config.transport.clone()),
+			Arc::new(transport),
 			SideArgs::Client {
 				token_store: config.token_store.clone(),
 				server_name: server_name.into(),
@@ -837,8 +838,9 @@ impl Endpoint {
 		let Some(loc_cid) = self.new_cid(RouteDatagramTo::Incoming(incoming.incoming_idx)) else {
 			return Err(self.refuse_cids_exhausted(incoming, buf));
 		};
+		let transport = server_config.transport.for_connection(Side::Server);
 		let mut params = TransportParameters::new(
-			&server_config.transport,
+			&transport,
 			&self.config,
 			self.local_cid_generator.as_ref(),
 			loc_cid,
@@ -888,7 +890,7 @@ impl Endpoint {
 		let server_crypto = server_config.crypto.clone();
 		let args = ConnectionArgs {
 			grease_quic_bit: self.config.grease_quic_bit,
-			transport_config: Arc::new(server_config.transport.clone()),
+			transport_config: Arc::new(transport),
 			init_cid: dst_cid,
 			loc_cid,
 			rem_cid: src_cid,

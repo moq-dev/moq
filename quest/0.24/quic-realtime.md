@@ -25,7 +25,7 @@ spike assumed no consumer; teleoperation uplinks are one):
   publishers run Chrome's controller. (Historical 2026-10-17 note: originally
   relays never requested receive timestamps so relay egress ACKs stayed
   unchanged; on 2026-12-08 the maintainer superseded that for default
-  `CongestionControl::Kbr` in `/quest/0.22.x/quic-kbr-receive-ts.md`, where both
+  `CongestionControl::Kbr` in [the KBR PR](https://github.com/moq-dev/moq/pull/11567), where both
   clients and relays auto-request timestamps for `Kbr` while browser egress
   stays unchanged because browsers do not negotiate the extension.)
 - Win on queuing delay, not fairness: a queue near empty at the bottleneck,
@@ -42,7 +42,7 @@ spike assumed no consumer; teleoperation uplinks are one):
   cases; the `cellular-bursty` result came from the spike's real-socket run.
 - Evaluation harness (originally planned as a single-winner bake-off; amended
   2026-12-08 below to keep and ship both `Gcc` and `Scream` without pruning, and
-  splitting `bbr3::delay_bound` out to `/quest/0.22.x/quic-kbr-receive-ts.md`):
+  splitting `bbr3::delay_bound` out to [the KBR PR](https://github.com/moq-dev/moq/pull/11567)):
   each controller lives in `kongest` compiled behind its `lab` test-support
   feature until graduated. The moq-shaper presets `cellular-step`,
   `cellular-bursty` and `cellular-deep` measure them. The report states the
@@ -160,9 +160,8 @@ Remaining work once the candidates finish:
   property on `moqsink` forwarded into its QUIC config (moq-gst has no CLI or
   TOML loader). Do not prune either controller (decided 2026-12-08, below).
 - Report timestamp demand from `Gcc` and `Scream`'s `kongest::Factory`
-  implementations (via the additive `Factory::receive_timestamps` method from
-  `/quest/0.22.x/quic-kbr-receive-ts.md`), so both `moq-tokio` and `moq-uring`
-  automatically enable `transport::Config::receive_timestamps` for `Gcc` and
+  implementations via `Factory::receive_timestamps`, so kuic automatically
+  requests receive timestamps for `Gcc` and
   `Scream` without duplicating enum checks. (Historical 2026-10-30 note:
   `transport::Config::receive_timestamps` stayed off by default while awaiting
   controller graduation; superseded on 2026-12-08 by factory-driven auto-enable
@@ -174,7 +173,7 @@ Remaining work once the candidates finish:
   pacing ([moq-dev/moq#7547](https://github.com/moq-dev/moq/pull/7547)'s
   rerun on [moq-dev/moq#7606](https://github.com/moq-dev/moq/pull/7606)).
 
-Decided 2026-11-03 (maintainer, follow-up planning after the 2026-11-03 /quest-afk and /quest-complete runs): recovering SCReAMv2's frame latency (above) and resolving BBR3 `delay_bound`'s transient queues / post-drop utilization (now moved to `/quest/0.22.x/quic-kbr-receive-ts.md`) joined this quest's remaining work.
+Decided 2026-11-03 (maintainer, follow-up planning after the 2026-11-03 /quest-afk and /quest-complete runs): recovering SCReAMv2's frame latency (above) and resolving BBR3 `delay_bound`'s transient queues / post-drop utilization (now moved to [the KBR PR](https://github.com/moq-dev/moq/pull/11567)) joined this quest's remaining work.
 
 Moved to m4 2026-11-12 (maintainer, /quest-audit): its consumer, teleoperation uplinks, is deferred work, so nobody waits on it yet.
 
@@ -196,13 +195,13 @@ on [moq-dev/moq#8850](https://github.com/moq-dev/moq/pull/8850)), in the
 maintainer's words: "wait why a new crate? put them behind a feature then
 definitely not a new crate". ✅ GCC and SCReAMv2 stay modules of
 kongest, compiled only behind its `lab` test-support feature, which
-also gates the delay bound's setter (rejected: a separate workspace-only
+also gated the delay bound's setter until KBR adopted it (rejected: a separate workspace-only
 crate). This supersedes the earlier record of the #8764 pick as rejecting "an
 unstable feature", which paraphrased the pick rather than quoting it.
 
 Decided 2026-12-08 (maintainer, `/quest-plan`): ✅ split `bbr3::delay_bound` +
 auto `receive_timestamps` on `CongestionControl::Kbr` out into
-`/quest/0.22.x/quic-kbr-receive-ts.md`, and keep both `Gcc` and `Scream` here
+[the KBR PR](https://github.com/moq-dev/moq/pull/11567), and keep both `Gcc` and `Scream` here
 without pruning either controller (WebRTC users may want them), shipping both as
 named `CongestionControl` variants (`gcc`, `scream`) once verified instead of
 keeping only one winner (rejected: pruning GCC and SCReAMv2; bundling GCC and
@@ -210,5 +209,4 @@ SCReAMv2 into `0.22.x` now).
 
 ## Related
 
-- [Graduate BBR3 delay bound and auto receive-ts on KBR](/quest/0.22.x/quic-kbr-receive-ts.md) - split out from this quest for default `Kbr`
 - [Receive timestamps over multipath (PATH_ACK_RECEIVE_TIMESTAMPS)](/quest/0.24/quic-multipath-receive-ts.md) - enables `receive_timestamps` over multipath connections

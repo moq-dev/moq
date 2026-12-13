@@ -390,6 +390,11 @@ impl Init {
 
 /// Constructs controllers on demand
 pub trait Factory {
+    /// Maximum receive timestamps requested per ACK when the transport supports them.
+    fn receive_timestamps(&self) -> Option<std::num::NonZeroU32> {
+        None
+    }
+
     /// Construct a fresh `Controller`
     fn build(self: Arc<Self>, init: Init) -> Box<dyn Controller>;
 }

@@ -5,6 +5,7 @@ mod max_filter;
 
 #[cfg(test)]
 use std::collections::VecDeque;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use rand::{RngExt, SeedableRng};
@@ -1275,10 +1276,13 @@ impl Bbr3 {
         if self.inflight > self.inflight_with_headroom() {
             return false;
         }
-        if self.inflight > self.get_inflight(self.max_bw, 1.0) {
-            return false;
-        }
-        true
+        // A stale max_bw can declare the queue empty immediately after a capacity drop.
+        let bw = if self.timestamps_active() {
+            self.max_bw.min(self.bw_delay)
+        } else {
+            self.max_bw
+        };
+        self.inflight <= self.get_inflight(bw, 1.0)
     }
 
     /// equivalent to BBRInflight <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.6.4.2>
@@ -1302,10 +1306,10 @@ impl Bbr3 {
             if let Some(rate_sample) = self.rs {
                 self.full_bw = rate_sample.delivery_rate;
             }
-        } else if self.full_bw_now {
-            return true;
+            return false;
         }
-        false
+        // With forward feedback, two flat rounds limit the queue the probe itself builds.
+        self.full_bw_now || (self.full_bw_count >= 2 && self.timestamps_active())
     }
 
     /// equivalent to BBRProbeInflightLongtermUpward <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.3.9-9>
@@ -1915,7 +1919,7 @@ impl Bbr3 {
         self.cwnd_gain = self.default_cwnd_gain;
         self.state = BbrState::ProbeBw(ProbeBwSubstate::Down);
         // ProbeBW_UP intentionally paced at 1.25x to build a small probe queue; don't let its
-        // trailing packets trip `DELAY_BETA` on the ACK that transitions into ProbeBW_DOWN.
+        // trailing packets trigger another drain on the ACK that transitions into ProbeBW_DOWN.
         if self.delay.is_some() {
             self.delay_round_delivered = self.delivered;
         }
@@ -1996,15 +2000,17 @@ impl Bbr3 {
         Some(Ord::max(inflight, self.min_pipe_cwnd))
     }
 
+    fn timestamps_active(&self) -> bool {
+        self.delay.as_ref().is_some_and(delay::Detector::active)
+    }
+
     /// The delay bound's response to the forward delay's trend showing the bottleneck queue
     /// growing, at most once per round trip, so the response to one queue lands before it is
     /// judged again.
     ///
     /// While the queue grows, the bottleneck's rate bounds the delivery rate, so the round's
-    /// delivery rate measures it. ProbeBW_UP has found it: `bw_delay` falls to it, and the probe
-    /// stops, as loss stops it, so ProbeBW_DOWN drains the probe's queue. Growth in any other
-    /// ProbeBW phase means the path slowed under the estimate: `bw_delay` falls to
-    /// [`DELAY_BETA`] of the delivery rate, so pacing drains the queue that slowing built.
+    /// delivery rate measures it. Stop probing and drain in ProbeBW_DOWN. Outside a probe,
+    /// growth means the path slowed, so drain faster without discounting the cruising rate.
     ///
     /// Startup, Drain, and ProbeRTT are BBR3's own: Startup ends on its plateau or on loss, and
     /// Drain and ProbeRTT already send below the estimate.
@@ -2023,18 +2029,15 @@ impl Bbr3 {
         if delivery_rate <= 0.0 {
             return;
         }
-        match self.state {
-            BbrState::ProbeBw(ProbeBwSubstate::Up) => {
-                self.bw_delay = self.bw_delay.min(delivery_rate);
-                self.start_probe_bw_down(now);
-            }
-            BbrState::ProbeBw(_) => {
-                self.bw_delay = self.bw_delay.min(DELAY_BETA * delivery_rate);
-            }
-            BbrState::Startup | BbrState::Drain | BbrState::ProbeRtt => return,
+        let BbrState::ProbeBw(phase) = self.state else {
+            return;
+        };
+        self.bw_delay = self.bw_delay.min(delivery_rate);
+        self.start_probe_bw_down(now);
+        if phase != ProbeBwSubstate::Up {
+            self.pacing_gain = DELAY_BETA;
         }
         self.bound_bw_for_model();
-        self.delay_round_delivered = self.delivered;
     }
 
     /// Raises `bw_delay` to what Startup and ProbeBW_UP deliver without the queue growing: a
@@ -2279,7 +2282,7 @@ impl Controller for Bbr3 {
             return;
         }
         self.raise_bw_delay();
-        if self.delay.as_ref().is_some_and(delay::Detector::active) {
+        if self.timestamps_active() {
             // Receive timestamps own `bw_delay` from here, and an unverified RTT cut goes with
             // the detector that would have verified it.
             if let Some(detector) = self.rtt_step_down.take()
@@ -2574,7 +2577,7 @@ impl Config {
 }
 
 impl Config {
-    /// KBR: MoQ's BBR3 ([`Config::default`]) plus an RTT-based step-down for live media.
+    /// KBR uses forward delay to detect queue growth, falling back to RTT without timestamps.
     ///
     /// Without receive timestamps, BBR3 holds its bandwidth estimate for up to two probe cycles
     /// after a lossless capacity drop, so the bottleneck queue grows for seconds. KBR detects the
@@ -2582,6 +2585,7 @@ impl Config {
     /// down under competing loss-based traffic or a propagation-RTT route change.
     pub fn kbr() -> Self {
         Self {
+            delay_bound: true,
             rtt_step_down: true,
             ..Self::default()
         }
@@ -2592,17 +2596,13 @@ impl Config {
     /// A trend line over the forward delay, as GoogCC fits one, detects the queue growing. BBR3
     /// then bounds its bandwidth estimate, and with it the pacing rate and the window, at the
     /// delivery rate the queue's growth measured: a bandwidth probe stops there, as it stops on
-    /// loss, and growth outside a probe sets the bound below that rate, so the queue drains.
+    /// loss, and growth outside a probe temporarily slows pacing to drain the queue.
     /// Startup and ProbeBW_UP raise the bound to whatever they deliver, so the probes, native
     /// probing included, still find capacity that comes back. Startup and the model are BBR3's
     /// own.
     ///
-    /// Without receive timestamps, which the transport requests separately, it does nothing.
-    /// Off by default.
-    ///
-    /// Test support, enabled by the `lab` feature, until the realtime bake-off decides whether it
-    /// ships.
-    #[cfg(any(test, feature = "lab"))]
+    /// Requests up to 32 timestamps per ACK. Inactive until one arrives.
+    /// Enabled for [`Self::kbr`], disabled for [`Self::default`].
     pub fn delay_bound(&mut self, value: bool) -> &mut Self {
         self.delay_bound = value;
         self
@@ -2642,6 +2642,14 @@ impl Default for Config {
 }
 
 impl Factory for Config {
+    fn receive_timestamps(&self) -> Option<NonZeroU32> {
+        if self.delay_bound {
+            NonZeroU32::new(32)
+        } else {
+            None
+        }
+    }
+
     fn build(self: Arc<Self>, init: Init) -> Box<dyn Controller> {
         Box::new(Bbr3::new(self, init))
     }
@@ -2649,6 +2657,8 @@ impl Factory for Config {
 
 #[cfg(test)]
 mod test {
+    mod timestamps;
+
     use super::*;
     use crate::Acked;
     use std::cell::Cell;
@@ -2922,7 +2932,8 @@ mod test {
                 let p = self.flight.remove(i).unwrap();
                 self.inflight -= self.mss;
                 let sent = self.at(p.send_ns);
-                self.bbr.ack(now, sent, self.mss, pn);
+                let received = self.timestamps.then(|| Duration::from_nanos(p.recv_ns));
+                self.bbr.ack_received(now, sent, self.mss, pn, received);
             }
             self.bbr.end_acks(now, self.inflight, app_limited);
         }
@@ -9032,17 +9043,9 @@ mod test {
     /// bound: the RTT detector retires and lifts the cut it can no longer verify.
     #[test]
     fn rtt_step_down_hands_off_to_receive_timestamps() {
-        let mut config = Config::kbr();
-        config.delay_bound(true);
-        let (mut sim, t) = cut_kbr(config);
-        sim.send(t, 1);
-        let now = sim.at(t + 120 * MS);
-        let pn = sim.pn - 1;
-        sim.flight.pop_front();
-        sim.inflight -= sim.mss;
-        let received = Some(Duration::from_nanos(t + 60 * MS));
-        sim.bbr.ack_received(now, sim.at(t), sim.mss, pn, received);
-        sim.bbr.end_acks(now, sim.inflight, false);
+        let (mut sim, t) = cut_kbr(Config::kbr());
+        sim.timestamps = true;
+        sim.round(t, 1, 120 * MS);
         assert!(sim.bbr.rtt_step_down.is_none());
         assert!(
             sim.bbr.bw_delay.is_infinite(),

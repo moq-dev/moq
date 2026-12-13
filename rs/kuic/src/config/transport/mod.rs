@@ -136,8 +136,8 @@ pub struct Config {
 	/// local side always supports the extension.
 	pub(crate) ack_frequency: Option<ack_frequency::Config>,
 
-	/// The most receive timestamps to ask the peer for in each ACK, or `None` (the default) to ask
-	/// for none
+	/// The most receive timestamps to ask the peer for in each ACK, or `None` (the default)
+	/// to use the congestion controller's request on supported paths.
 	///
 	/// Only a peer that supports draft-ietf-quic-receive-ts sends them, and then only for 1-RTT
 	/// packets, as space in its ACKs allows. Whatever this is set to, the local side sends them to
@@ -209,6 +209,15 @@ pub struct Config {
 }
 
 impl Config {
+	/// Resolve once so TLS and incoming ACK validation use the same limit.
+	pub(crate) fn for_connection(&self, side: crate::Side) -> Self {
+		let mut config = self.clone();
+		if config.receive_timestamps.is_none() && (side == crate::Side::Server || config.max_paths.is_none()) {
+			config.receive_timestamps = config.congestion.receive_timestamps();
+		}
+		config
+	}
+
 	/// Refuse what a peer would reject or the state machine cannot honor
 	///
 	/// Endpoints call this on every config they are handed, so call it only to fail earlier.

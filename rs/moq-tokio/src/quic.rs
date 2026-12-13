@@ -97,8 +97,8 @@ pub(crate) struct Forward {
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum CongestionControl {
-	/// KBR, the default: [`Self::Bbr`] that also steps down when a lossless capacity drop builds
-	/// a queue, read from the round trip time, so the queue drains in about 2 s.
+	/// KBR, the default, adds queue detection to [`Self::Bbr`]. It requests receive timestamps
+	/// to measure forward delay and uses round-trip time until the peer sends timestamps.
 	#[default]
 	Kbr,
 	/// BBR v3: tracks the measured delivery rate and RTT instead of waiting for loss, which
@@ -116,10 +116,9 @@ pub enum CongestionControl {
 	/// holding it fails. Two values are equal, and hash alike, only when they hold the same
 	/// `Arc`.
 	///
-	/// The controller gets the built-in ones' per-packet inputs, with two limits: moq-tokio
-	/// never enables peer receive timestamps, so [`kongest::Acked::received`] is always `None`,
-	/// and kongest's probe hooks (`Controller::paces_probe`, `on_probe_target`) stay behind its
-	/// `lab` feature, so the controller can't size native bandwidth probes.
+	/// The factory can request peer receive times via [`kongest::Factory::receive_timestamps`].
+	/// [`kongest::Acked::received`] remains optional. The hooks for sizing native bandwidth
+	/// probes (`Controller::paces_probe`, `on_probe_target`) require kongest's `lab` feature.
 	#[serde(skip)]
 	Custom(std::sync::Arc<dyn kongest::Factory + Send + Sync>),
 }

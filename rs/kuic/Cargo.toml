@@ -68,7 +68,7 @@ cpu-time = "1.0.0"
 hex-literal = "1"
 # The tests and benches read time through the runtime, as the drivers do.
 kio = { path = "../kio", features = ["runtime", "sim"] }
-# The candidate controllers and BBR3's delay bound the simulated comparisons run.
+# The candidate controllers the simulated comparisons run.
 kongest = { path = "../kongest", features = ["lab"] }
 # The probe hooks GoogCC overrides, so the comparisons run it as it probes, the quiesce the
 # tests drive, and the path limit the benches set.

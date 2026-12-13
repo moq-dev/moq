@@ -48,6 +48,7 @@ struct Acked {
 /// Paces at a fixed rate with a window that never binds, recording every acknowledged packet
 #[derive(Clone)]
 struct Recorder {
+	request: Option<NonZeroU32>,
 	log: Arc<Mutex<Vec<Acked>>>,
 	rate: u64,
 	pacer: TestPacer,
@@ -56,6 +57,7 @@ struct Recorder {
 impl Recorder {
 	fn new(rate: u64) -> Self {
 		Self {
+			request: None,
 			log: Default::default(),
 			rate,
 			pacer: TestPacer::default(),
@@ -100,6 +102,10 @@ impl Controller for Recorder {
 }
 
 impl Factory for Recorder {
+	fn receive_timestamps(&self) -> Option<NonZeroU32> {
+		self.request
+	}
+
 	fn build(self: Arc<Self>, _init: congestion::Init) -> Box<dyn Controller> {
 		Box::new((*self).clone())
 	}
@@ -188,8 +194,11 @@ fn send(
 #[test]
 fn reports_arrival_times() {
 	let _guard = subscribe();
-	let recorder = Recorder::new(MEDIA);
-	let (mut pair, client_ch, server_ch) = pair_with(&recorder, Some(TIMESTAMPS), None);
+	// Ask for more than the factory's one timestamp per ACK. The transport override
+	// must win for the peer to report all arrivals in an aggregated ACK.
+	let mut recorder = Recorder::new(MEDIA);
+	recorder.request = Some(NonZeroU32::MIN);
+	let (mut pair, client_ch, server_ch) = pair_with(&recorder, Some(TIMESTAMPS), Some(4));
 	let start = send(&mut pair, client_ch, server_ch, Duration::from_secs(1), None);
 
 	let log = recorder.log.lock().unwrap();

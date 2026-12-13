@@ -74,10 +74,10 @@ fn frame_size(scenario: &Scenario, index: u64) -> u64 {
 /// The congestion controller the media's connection runs
 #[derive(Clone, Copy)]
 enum Congestion {
-	/// KBR: BBR3 with the RTT step-down
+	/// KBR with its RTT fallback, even when the peer could send timestamps
+	RttOnly,
+	/// KBR with automatic receive timestamps
 	Kbr,
-	/// BBR3 with the delay bound, reading the receive timestamps it asks for
-	DelayBound,
 	/// GCC, reading the receive timestamps it asks for
 	Gcc,
 }
@@ -289,14 +289,13 @@ fn run(scenario: &Scenario) -> Outcome {
 		transport.ack_frequency = Some(ack);
 	}
 	match scenario.congestion {
+		Congestion::RttOnly => {
+			let mut kbr = bbr3::Config::kbr();
+			kbr.delay_bound(false);
+			transport.congestion = Arc::new(kbr);
+		}
 		Congestion::Kbr => {
 			transport.congestion = Arc::new(bbr3::Config::kbr());
-		}
-		Congestion::DelayBound => {
-			let mut bbr = bbr3::Config::default();
-			bbr.delay_bound(true);
-			transport.congestion = Arc::new(bbr);
-			transport.receive_timestamps = NonZeroU32::new(32);
 			// Multipath refuses a client's receive timestamps until per-path ones land
 			one_path(&mut transport);
 		}
@@ -728,16 +727,15 @@ fn rises_to_target() {
 	rises(&compare("rises", opening(), GATE), Duration::from_secs(5));
 }
 
-/// The same under the delay bound: its brake on queue growth leaves BBR3's probing to raise the
-/// estimate, so a rung stopped for want of it comes back
+/// A peer that sends no receive timestamps still lets native probes find the new capacity.
 #[test]
-fn rises_to_target_under_delay_bound() {
+fn rises_to_target_without_timestamps() {
 	let _guard = subscribe();
 	let scenario = Scenario {
-		congestion: Congestion::DelayBound,
+		congestion: Congestion::RttOnly,
 		..opening()
 	};
-	rises(&compare("rises delay bound", scenario, GATE), Duration::from_secs(5));
+	rises(&compare("rises RTT only", scenario, GATE), Duration::from_secs(5));
 }
 
 /// The same under GCC, at the target and at twice it. GCC aims its probes at the target, at
@@ -1168,16 +1166,16 @@ fn steps_keyframes() {
 	falls(&trials, Duration::from_secs(40), 375_000);
 }
 
-/// Under the delay bound, as the keyframed steps without it
+/// The same keyframed steps on the RTT fallback
 #[test]
 #[ignore = "nightly: just rs quic-sim"]
-fn steps_delay_bound() {
+fn steps_without_timestamps() {
 	let _guard = subscribe();
 	let scenario = Scenario {
-		congestion: Congestion::DelayBound,
+		congestion: Congestion::RttOnly,
 		..steps()
 	};
-	let trials = compare("steps delay bound", scenario, SEEDS);
+	let trials = compare("steps RTT only", scenario, SEEDS);
 	rises(&trials, Duration::from_secs(20));
 	falls(&trials, Duration::from_secs(40), 375_000);
 }

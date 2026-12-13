@@ -120,7 +120,7 @@ impl Default for Detector {
             first_arrival: None,
             accumulated: 0.0,
             smoothed: 0.0,
-            history: VecDeque::with_capacity(WINDOW + 1),
+            history: VecDeque::new(),
             trend: 0.0,
             overusing: None,
             overuse_count: 0,
@@ -164,9 +164,14 @@ impl Detector {
     /// accumulate into false queue growth. In arrival order, a packet sent before the group in
     /// progress is skipped instead.
     pub(super) fn on_ack(&mut self, packets: &[Acked], acked: Instant) {
+        let mut arrivals = packets.iter().filter_map(|p| Some((p.received?, p.sent)));
+        let Some(first) = arrivals.next() else {
+            return;
+        };
         // Taken, since a reset in `on_packet` replaces the whole detector.
         let mut batch = std::mem::take(&mut self.batch);
-        batch.extend(packets.iter().filter_map(|p| Some((p.received?, p.sent))));
+        batch.push(first);
+        batch.extend(arrivals);
         // Stable, so arrivals a grant released together stay in send order.
         batch.sort_by_key(|&(received, _)| received);
         for &(received, sent) in &batch {
