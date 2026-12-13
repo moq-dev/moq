@@ -465,6 +465,7 @@
             rust ? false,
             browser ? false,
             full ? false,
+            env ? { },
           }:
           pkgs.mkShell {
             packages = baseDeps ++ [ quest-cli ] ++ packages;
@@ -530,6 +531,7 @@
                   # QUEST_* belongs to quest itself.
                   DEV_SHELL_QUEST = "${quest-cli}/bin/quest";
                 }
+                // env
                 // pkgs.lib.optionalAttrs full {
                   # What sh/dispatch.sh checks before a scoped `just check` or `just
                   # fix`. IN_NIX_SHELL would also pass inside another project's shell,
@@ -728,6 +730,51 @@
                 pkgs.jemalloc
               ];
           };
+        }
+        # `nix develop .#android -c just rs android` cross-compiles and lints the
+        # Android backends locally, as android.yml does on its runner's NDK. Its own
+        # nixpkgs instance accepts the Android SDK license and the NDK's unfree
+        # terms, so no other output evaluates with them. x86_64 Linux only: Google
+        # ships the NDK's host toolchain for no other Linux host.
+        // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          android =
+            let
+              androidPkgs = import nixpkgs {
+                inherit system;
+                config = {
+                  android_sdk.accept_license = true;
+                  # androidenv evaluates platform-tools alongside the NDK.
+                  allowUnfreePredicate =
+                    pkg:
+                    builtins.elem (pkgs.lib.getName pkg) [
+                      "android-sdk-ndk"
+                      "android-sdk-platform-tools"
+                      "ndk"
+                      "platform-tools"
+                    ];
+                };
+              };
+              # The NDK android.yml's ubuntu-24.04 runner exports as ANDROID_NDK_HOME.
+              ndkVersion = "27.3.13750724";
+              ndk =
+                (androidPkgs.androidenv.composeAndroidPackages {
+                  includeNDK = true;
+                  inherit ndkVersion;
+                  platformVersions = [ ];
+                  buildToolsVersions = [ ];
+                }).ndk-bundle;
+            in
+            mkDevShell {
+              rust = true;
+              packages = [
+                (rust-stable.override {
+                  extensions = [ "clippy" ];
+                  targets = [ "aarch64-linux-android" ];
+                })
+                pkgs.cargo-ndk
+              ];
+              env.ANDROID_NDK_HOME = "${ndk}/libexec/android-sdk/ndk/${ndkVersion}";
+            };
         };
 
         formatter = pkgs.nixfmt-tree;
