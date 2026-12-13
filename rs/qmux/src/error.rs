@@ -23,6 +23,8 @@ pub enum Error {
 	ConnectionReset { code: u64, reason: String },
 
 	/// The peer reset the stream with this code.
+	///
+	/// A lease that wanted more than the bytes left before the reset fails with this too, and a smaller one still takes them.
 	#[error("stream reset: {0}")]
 	StreamReset(u64),
 
