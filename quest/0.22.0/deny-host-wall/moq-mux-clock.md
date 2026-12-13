@@ -13,7 +13,3 @@ Decided 2026-12-12 (maintainer, /quest-run): ✅ use `kio::clock::Deadlines::wit
 - Give plain `#[test]`s calling `Clock::at()` (`rs/moq-mux/src/clock.rs`) a mocked clock too.
 - Switch pure in-memory async tests to `#[tokio::test(start_paused = true)]` or `#[kio::test]`.
 - Opt real-socket/real-process tests (`moq-rtsp` `client.rs`, `moq-cli` integration `identities`/`rtsp`, `moq-srt`, `moq-webrtc`) out with `kio::clock::host_time()` (or `Manual::install` where timeouts are stepped).
-
-## Required
-
-- [Give a kio Deadlines queue its own wall time](/quest/0.22.0/deny-host-wall/deadlines-wall.md) - adds `kio::clock::Deadlines::with_wall` for synchronous test helpers and `export_timing_test.rs`'s `Live::new`
