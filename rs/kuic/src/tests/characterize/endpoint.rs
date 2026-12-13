@@ -437,6 +437,45 @@ fn cids_exhausted_counts_random_bits_not_bytes() {
 	assert_eq!(exhaust(&mut pair), 193);
 }
 
+/// A generator that replays `.0`, repeating its last CID once the rest are spent, with 8-byte CIDs
+/// and the default `entropy_bits`, which overstates how many it can make
+struct Replay(std::collections::VecDeque<u8>);
+
+impl ConnectionIdGenerator for Replay {
+	fn generate_cid(&mut self) -> ConnectionId {
+		let byte = match self.0.len() {
+			1 => self.0[0],
+			_ => self.0.pop_front().unwrap(),
+		};
+		ConnectionId::new(&[byte; 8])
+	}
+	fn cid_len(&self) -> usize {
+		8
+	}
+	fn cid_lifetime(&self) -> Option<Duration> {
+		None
+	}
+}
+
+/// A generator whose space is smaller than its `entropy_bits` says runs out without the endpoint
+/// counting it full, so the search for a free CID gives up rather than spin.
+#[test]
+fn cid_search_gives_up_on_collisions() {
+	let _guard = subscribe();
+	let mut pair = exhausted_by(|| Box::new(Replay([0].into())));
+	assert_eq!(exhaust(&mut pair), 1);
+	assert_eq!(pair.server.endpoint.known_cids(), 1);
+}
+
+/// A collision alone is retried with the generator's next CID.
+#[test]
+fn cid_collision_is_retried() {
+	let _guard = subscribe();
+	let mut pair = exhausted_by(|| Box::new(Replay([0, 0, 1].into())));
+	assert_eq!(exhaust(&mut pair), 2);
+	assert_eq!(pair.server.endpoint.known_cids(), 2);
+}
+
 /// Connections asking for more IDs than are left get what the space has to give, never a search
 /// for one that may not exist: past 7/8 held, issuance stops.
 #[test]

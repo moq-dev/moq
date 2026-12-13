@@ -760,6 +760,9 @@ enum Verdict {
 struct Before {
 	arrived: Instant,
 	decode: Decode,
+	/// When the track's last frame decodes, which is later than `decode` while a step is
+	/// suspected on it: the hold measures the track's cadence from it.
+	last: Decode,
 }
 
 /// A generation whose clock is being acquired.
@@ -862,7 +865,7 @@ impl<K: Ord, T> Acquire<K, T> {
 			}
 			let previous = match (&frames[..], &self.opened) {
 				([.., previous, _], _) => Some(previous.decode),
-				(_, Opened::Lag(from)) => from.get(key).map(|before| before.decode),
+				(_, Opened::Lag(from)) => from.get(key).map(|before| before.last),
 				_ => None,
 			};
 			let interval = previous.map_or(0, |previous| last.decode.as_nanos() - previous.as_nanos());
@@ -1313,15 +1316,15 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// The frame a frame of `key` is judged lagging from: its track's last before the step
 	/// suspected on it, or its last.
 	fn before(&self, key: &K) -> Option<Before> {
-		if let Some(suspect) = self.steer.suspect.get(key) {
-			return Some(Before {
-				arrived: suspect.arrived,
-				decode: suspect.decode,
-			});
-		}
-		self.tracks.get(key).map(|track| Before {
-			arrived: track.arrived,
-			decode: track.decode,
+		let track = self.tracks.get(key)?;
+		let (arrived, decode) = match self.steer.suspect.get(key) {
+			Some(suspect) => (suspect.arrived, suspect.decode),
+			None => (track.arrived, track.decode),
+		};
+		Some(Before {
+			arrived,
+			decode,
+			last: track.decode,
 		})
 	}
 
@@ -4363,6 +4366,42 @@ mod tests {
 		assert!(run.out.is_sorted(), "a generation went out after the next");
 		let held = 2 * ((delay.as_secs_f64() * 10.0).ceil() as usize + 1);
 		assert!(run.out.len() + held + run.dropped as usize >= run.pushed);
+	}
+
+	/// A video track sent latest grows its lag through one hold, then a lone late frame opens
+	/// another and the path goes silent for longer than the delay before its backlog drains,
+	/// while audio, sent further ahead, keeps arriving behind a lag of its own yet on time. The
+	/// lone frame shows the track's cadence from its last frame, not from the one before the
+	/// suspected step, so the hold is a stall that drops what it made late, not a pause the
+	/// clock re-acquires on.
+	#[tokio::test(start_paused = true)]
+	async fn a_lone_late_frame_behind_a_suspected_lag_stalls() {
+		let run = paced(
+			Duration::from_millis(500),
+			25.0,
+			0.0,
+			30.0,
+			|track, sent| match (track, sent) {
+				(1, _) if sent < 20.0 => 0.3,
+				// One hold sees the lag grow.
+				(1, _) if sent < 20.34 => 0.9 + (sent - 20.0) * 0.5,
+				// The lone frame, just after that hold ends, then nothing until the backlog
+				// drains at 22.2 s.
+				(1, _) if sent < 20.38 => 1.06,
+				(1, _) => (22.2 - sent).max(0.3),
+				(_, _) if (20.0..23.0).contains(&sent) => 0.3,
+				_ => 0.0,
+			},
+			|_, _| 0.0,
+		)
+		.await;
+		assert!(run.err.is_none(), "{:?}, {} dropped", run.err, run.dropped);
+		assert!(run.dropped > 0, "the congestion dropped nothing");
+		assert_eq!(run.backward, 0, "frames went out of decode order");
+		assert!(
+			run.out.iter().all(|&generation| generation == 0),
+			"a stall re-acquired the clock"
+		);
 	}
 
 	/// The same 500 ms delay under a feed that resumes at 90 % of its media's pace: its lag

@@ -136,8 +136,15 @@ workspace-hack = { path = "../workspace-hack" }
 [[bench]]
 name = "fanout"
 harness = false
+
+# Seeded UDP simulation workloads over QUIC and raw sockets.
 [[bench]]
 name = "simulation"
+harness = false
+
+# Accept bursts, Happy Eyeballs, and GOAWAY handover on kio's simulator.
+[[bench]]
+name = "tokio_connect"
 harness = false
 
 [lints]

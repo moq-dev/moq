@@ -207,7 +207,7 @@ impl Writer<'_> {
 		};
 		state.cap(&group.handle())?;
 		state.commit_group(&group.handle(), state::Placement::Publish);
-		Ok(Some((Received::Group(group), adopted)))
+		Ok(Some((Received::Group(group.publish()), adopted)))
 	}
 
 	/// Skip `groups`, returning the cached keys it left alone, since a copy finished them
@@ -248,7 +248,7 @@ impl Writer<'_> {
 		deferred.wake();
 		// Ended with the track guard released.
 		for group in writers {
-			group.abort_dropped(Error::Stream(StreamError::Cancel));
+			group.abort_unfinished(group::Abort::Received(Error::Stream(StreamError::Cancel)));
 		}
 	}
 
@@ -353,9 +353,13 @@ impl Writer<'_> {
 	/// Settle the readers of each group still arriving that `hole` ended, with the track guard
 	/// released.
 	pub(super) fn abort_open(open: Vec<group::Handle>, hole: &Hole) {
-		let error = Error::Stream(hole.error());
+		let abort = if *hole == Hole::superseded() {
+			group::Abort::LegacyDrop
+		} else {
+			group::Abort::Received(Error::Stream(hole.error()))
+		};
 		for group in open {
-			group.abort_dropped(error.clone());
+			group.abort_unfinished(abort.clone());
 		}
 	}
 }
@@ -599,7 +603,7 @@ impl Producer {
 		drop(state);
 		deferred.wake();
 
-		Ok(group)
+		Ok(group.publish())
 	}
 
 	#[cfg(all(test, feature = "async"))]

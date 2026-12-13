@@ -423,7 +423,7 @@ impl Session {
 	/// the peer its teardown grace.
 	async fn close_with_capsule(
 		&self,
-		mut send: crate::quic::driver::send::Stream,
+		send: crate::quic::driver::send::Stream,
 		capsule: web_transport_proto::Capsule,
 		code: u32,
 		timeout: std::time::Duration,
@@ -471,13 +471,13 @@ impl Session {
 		// either would otherwise hold the connection open until the endpoint closes.
 		let deliver = async {
 			// Write the DATA frame to the CONNECT send stream.
-			if let Err(e) = send.write_all(&frame[..]).await {
-				tracing::warn!(?e, "failed to write CloseWebTransportSession capsule");
-				return;
-			}
-
-			// FIN the send stream so the peer knows no more capsules are coming.
-			let send = send.finish();
+			let send = match send.finish_with(&frame[..]).await {
+				Ok(send) => send,
+				Err(e) => {
+					tracing::warn!(?e, "failed to write CloseWebTransportSession capsule");
+					return;
+				}
+			};
 
 			// A queued write is not delivery: tearing down QUIC before the DATA and FIN
 			// are acknowledged can discard the capsule during loss recovery. Transport

@@ -1281,10 +1281,7 @@ pub struct Options {
 	/// Cluster identity, peers, and discovery.
 	pub config: Config,
 
-	/// Shared group pool and per-track max age ceiling.
-	///
-	/// `None` uses an unbounded pool with the standard LRU window and no
-	/// max age ceiling.
+	/// Shared group pool. `None` uses an unbounded pool with the standard idle window.
 	pub cache: Option<crate::cache::Cache>,
 
 	/// Stats publishing on the cluster's origin. Disabled by default.
@@ -2069,7 +2066,6 @@ impl Cluster {
 		}
 		if let Some(cache) = cache {
 			origin_config.pool = cache.pool;
-			origin_config.cache_duration = cache.duration;
 			if let Some(governor) = cache.governor {
 				work.push(Child::new("cache governor", governor));
 			}
@@ -4634,17 +4630,43 @@ mod tests {
 		.expect("cluster");
 
 		let origin = cluster.origin.clone();
-		assert_eq!(origin.config().cache_duration, Some(duration));
 		assert_eq!(origin.config().pool.expiry(), Some(duration));
+		#[expect(deprecated, reason = "The relay must leave the legacy freshness ceiling unset")]
+		let ceiling = origin.config().cache_duration;
+		assert_eq!(ceiling, None);
 
 		let broadcast = origin
 			.route("cam", moq_net::origin::RouteOptions::default())
 			.expect("create");
-		let mut track = broadcast.broadcast().create_track("data", timed()).expect("track");
-		track
-			.write_frame(Frame::new(moq_net::Timestamp::ZERO, b"hello"))
-			.expect("write");
+		let age = Duration::from_secs(60);
+		let info = timed().with_max_age(age);
+		let track = broadcast.broadcast().create_track("data", info.clone()).expect("track");
+		let upstream = track.requests();
+		let mut subscriber =
+			track.subscribe(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]));
+		let first = || Frame::new(moq_net::Timestamp::ZERO, b"hello");
+		track.append_group(first()).unwrap().finish().unwrap();
+		let mut reader = subscriber.recv_group().await.unwrap().unwrap();
+		assert_eq!(track.info().max_age, Some(age));
 		assert!(pool.used() > 0, "writes charge the constructed cache pool");
+		track
+			.append_group(Frame::new(moq_net::Timestamp::from_millis(1).unwrap(), b"next"))
+			.unwrap()
+			.finish()
+			.unwrap();
+		// Date the last access, then sweep past the idle window while the group is fresh.
+		let now = moq_net::clock::Instant::now();
+		pool.poll(now, &kio::Waiter::noop());
+		pool.poll(now.saturating_add(duration * 2), &kio::Waiter::noop());
+		let mut read = Box::pin(reader.read_frame());
+		let initial = (&mut read).now_or_never();
+		assert!(initial.is_none(), "expected a flight, got {initial:?}");
+		let fill = upstream.requested_fill().now_or_never().unwrap().unwrap().unwrap();
+		assert_eq!(fill.start().group, 0);
+		let mut refill = fill.accept(0, info).unwrap().unwrap();
+		refill.write_frame(first()).unwrap();
+		refill.finish().unwrap();
+		assert_eq!(&read.await.unwrap().unwrap().payload[..], b"hello");
 
 		let consumer = cluster.origin.consume();
 		kio::clock::timeout(Duration::from_secs(2), consumer.request("cam", None))

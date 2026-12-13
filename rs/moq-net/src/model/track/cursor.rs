@@ -1688,7 +1688,7 @@ impl Cursor {
 						});
 					}
 					Change::All(ranges) => {
-						self.filter.window = Window::keyed_since(ranges, since, state.latest_live(), holdings);
+						(self.filter.window).replace(Window::keyed_since(ranges, since, state.latest_live(), holdings));
 						self.filter.lookups.clear();
 					}
 				}
@@ -2913,17 +2913,46 @@ impl Cursor {
 				} => {
 					// What the reader asks with still reaches the lookups it waits on.
 					join.update(asking);
-					let (answer, held) = match join.outcome().poll(waiter, |outcome| {
+					let outcome = match join.outcome().poll(waiter, |outcome| {
 						(outcome.time_start(time))
 							.map_or(Poll::Pending, |answer| Poll::Ready((answer, outcome.answer().cloned())))
 					}) {
-						Poll::Ready(Ok(answer)) => answer,
+						Poll::Ready(Ok(answer)) => Some(answer),
 						// Ended unanswered: no handler is left to answer it.
-						Poll::Ready(Err(closed)) => (
+						Poll::Ready(Err(closed)) => Some((
 							closed.time_start(time).unwrap_or(fill::TimeStart::Unanswered),
 							closed.answer().cloned(),
-						),
-						Poll::Pending => continue,
+						)),
+						Poll::Pending => None,
+					};
+					let Some((answer, held)) = outcome else {
+						// Only a live group can supersede a pending lookup. A fill's group needs
+						// its own probe, even when already in the cache.
+						if lookup.floor != 0 {
+							continue;
+						}
+						// Register here: an arrival before the read parks must wake this lookup.
+						let placed = self.state.poll(waiter, |state| {
+							// An end at zero proves no group can answer, even with the publisher held.
+							if state.final_key() == Some(0) {
+								self.filter.window.found(time, Found::Dropped { floor: 0 }, &**state);
+								return Poll::Ready(());
+							}
+							let Some((&key, slot)) = state.cache_state().lookup.range(..=time).next_back() else {
+								return Poll::Pending;
+							};
+							let start = slot.reached(key, time);
+							if !slot.filled && self.filter.window.found_live(time, start, &**state) {
+								Poll::Ready(())
+							} else {
+								Poll::Pending
+							}
+						});
+						if matches!(placed, Poll::Ready(Ok(()))) {
+							lookup.stage = Look::Done;
+							*moved = true;
+						}
+						continue;
 					};
 					// A group answered below the time, or the one below a floor no group starts
 					// from, may end whole before the time, which then lies in the pause past it:

@@ -1866,7 +1866,6 @@ mod tests {
 				.with_end(None)
 				.with_order(Order::Ascending)]),
 		);
-		stand_in(&track, &fills, 60 * FRAME).finish().unwrap();
 		let waiter = kio::Waiter::noop();
 		while let std::task::Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
 		let fill = fills.requested_fill().await.unwrap().expect("a live track");

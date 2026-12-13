@@ -479,7 +479,7 @@ impl TrackState {
 
 	/// Evict cached group `key` to pay the pool's debt. A group the live feed delivered, or
 	/// one a fill holds for its reader, is lost to the cache, so a reader yet to take it asks
-	/// again while a fill could hold it; an expired one is stale for every reader instead.
+	/// again while a fill could hold it.
 	pub(super) fn evict_for_debt(&mut self, key: u64) {
 		let slot = self.cache_state().lookup.get(&key).expect("a cached group");
 		let (size, fed) = (slot.cache_size(), slot.visible);
@@ -1559,6 +1559,7 @@ impl TrackState {
 	/// The local freshness bound, or `None` when unknown or unlimited: the publisher's max
 	/// age under the local ceiling, how long a reader may wait for a late group, without
 	/// changing the publisher's metadata.
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub(super) fn max_age_bound(&self) -> Option<Duration> {
 		let published = self.info.as_ref()?.max_age;
 		match published {
@@ -1575,6 +1576,7 @@ impl TrackState {
 		clamp_max_delay(budget, self.stale_naming_bound())
 	}
 
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub(super) fn stale_naming_bound(&self) -> Option<Duration> {
 		let published = self.info.as_ref()?.max_age;
 		self.broadcast
@@ -1585,6 +1587,7 @@ impl TrackState {
 	/// The bound on the aggregate subscription: the local cache ceiling alone, or `None`
 	/// when unlimited. It needs no info, so a track asks upstream for the same demand
 	/// before and after its info lands, and the publisher enforces its own max age.
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub(super) fn demand_bound(&self) -> Option<Duration> {
 		self.broadcast.cache_duration
 	}
@@ -2455,7 +2458,7 @@ impl TrackState {
 			if slot.stamp != *stamp || slot.is_aborted() || !slot.is_expired(&scan) {
 				continue;
 			}
-			slot.abort(Error::Stream(StreamError::Old));
+			slot.abort(group::Abort::Evicted);
 		}
 	}
 
@@ -2493,10 +2496,8 @@ impl TrackState {
 					}
 					continue;
 				}
-				// Take the group out of the cache and abort it, so any consumer
-				// still reading surfaces `Error::Stream(StreamError::Old)` instead of blocking forever
-				// on a frame that will never arrive.
-				self.evict_group(key, Error::Stream(StreamError::Old));
+				// Idle expiry says nothing about freshness. Readers can still request a flight.
+				self.evict_group(key, group::Abort::Evicted);
 			}
 		}
 
@@ -3081,16 +3082,17 @@ impl TrackState {
 	/// copy's holds each frame's header alone. A `live` group, one the publisher sends
 	/// rather than one answering a fill, samples the track's timeline too: a subscription
 	/// may deliver history as well, which the timeline tells apart as its frames complete.
-	pub(super) fn new_group(&self, info: group::Info, track: Info, live: bool) -> group::Producer {
+	/// Made under the track lock, so a [`group::Fresh`] until the track holds it.
+	pub(super) fn new_group(&self, info: group::Info, track: Info, live: bool) -> group::Fresh {
 		let group = match self.meta {
 			true => group::Producer::new_meta(info, track, self.cache.clone()),
 			false => group::Producer::new(info, track, self.cache.clone()),
 		};
 		let group = group.with_meter(self.ingress.meter());
-		match live {
+		group::Fresh::new(match live {
 			true => group.with_timing(self.ingest.timing().clone()),
 			false => group,
-		}
+		})
 	}
 
 	/// Record a written key. It raises the largest too, so a later group below it never
@@ -3138,7 +3140,7 @@ impl TrackState {
 	/// eviction. Published groups reach arrival-order subscribers. A fetched backfill
 	/// is served by key only. A group counts as content only once [`Self::reveal`]
 	/// reports its first frame or finish.
-	fn insert_group(&mut self, group: &group::Handle, placement: Placement) {
+	fn insert_group(&mut self, group: &group::Handle, placement: Placement, filled: bool) {
 		let visible = placement != Placement::Backfill;
 		self.latch_settled();
 		let key = group.start;
@@ -3215,6 +3217,7 @@ impl TrackState {
 				stamp,
 				cached,
 				visible,
+				filled,
 				arrived: now,
 				head: None,
 			},
@@ -3317,7 +3320,7 @@ impl TrackState {
 	/// expire idle groups.
 	pub(super) fn commit_group(&mut self, group: &group::Handle, placement: Placement) {
 		self.charge_debt();
-		self.insert_group(group, placement);
+		self.insert_group(group, placement, false);
 		self.evict_expired();
 	}
 
@@ -4949,11 +4952,11 @@ impl TrackState {
 					&& frames.end.is_none()
 					&& self.cache_state().newest_produced.is_none_or(|newest| key > newest);
 				let placement = if live { Placement::Publish } else { Placement::Backfill };
-				self.insert_group(&group.handle(), placement)
+				self.insert_group(&group.handle(), placement, true)
 			}
 		}
 		self.evict_expired();
-		Ok(Some(group))
+		Ok(Some(group.publish()))
 	}
 }
 
@@ -4997,7 +5000,7 @@ impl TrackState {
 			.entry(key)
 			.or_default()
 			.push(group.handle().detach());
-		Ok(group)
+		Ok(group.publish())
 	}
 
 	/// The copy of its group `reader` rides at its frame, furthest along of those that admit
