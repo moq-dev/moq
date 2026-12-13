@@ -18,7 +18,7 @@
 //! reach the router as an endpoint's would: through a neighbour that is the origin.
 
 use std::{
-	collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+	collections::{BTreeMap, BTreeSet, HashMap},
 	sync::{Arc, Mutex, MutexGuard},
 	task::{Poll, ready},
 };
@@ -26,6 +26,10 @@ use std::{
 use kio::clock::{Deadlines, Instant};
 
 use crate::{Identity, Path};
+
+mod outbox;
+
+use outbox::Outbox;
 
 use super::{
 	Error, Id, Item, Kind, Metric,
@@ -179,83 +183,6 @@ pub(crate) enum Via {
 	Route { node: NodeName },
 }
 
-/// How many messages a session may leave unread beyond twice what it holds.
-const SLACK: usize = 1024;
-
-/// What a session has yet to act on.
-#[derive(Default)]
-struct Outbox {
-	wire: VecDeque<Msg>,
-	/// Unread wire weight: 1 per message envelope plus the number of changes in batched
-	/// claim messages, so large `Msg::Claims` / `Msg::Announce` batches cannot bypass the
-	/// peer's overrun limit.
-	queued: usize,
-	serve: VecDeque<Output>,
-	/// The session is leaving: it sends nothing more.
-	muted: bool,
-	/// The most wire units a reader that keeps up leaves unread. Never shrinks below the
-	/// pre-withdrawal budget until queued withdrawals drain.
-	limit: usize,
-	/// The post-drain limit for the claims the peer currently holds.
-	target_limit: usize,
-	/// Monotonic counts of pushed and popped wire messages, used to shrink `limit` down
-	/// to `target_limit` once the withdrawal that lowered `target_limit` is popped.
-	pushed: u64,
-	popped: u64,
-	shrink_at: u64,
-}
-
-impl Outbox {
-	fn weight(msg: &Msg) -> usize {
-		match msg {
-			// `Msg::Claims` sends a separate `ANNOUNCE_FLOOR` envelope plus its changes;
-			// `Msg::Announce` sends only its changes (at least 1 unit per message so
-			// singleton scoped announces are not charged twice).
-			Msg::Claims { changes, .. } => 1 + changes.len(),
-			Msg::Announce { changes } => changes.len().max(1),
-			_ => 1,
-		}
-	}
-
-	fn push_wire(&mut self, msg: Msg) {
-		self.queued = self.queued.saturating_add(Self::weight(&msg));
-		self.pushed += 1;
-		self.wire.push_back(msg);
-	}
-
-	fn pop_wire(&mut self) -> Option<Msg> {
-		let msg = self.wire.pop_front()?;
-		self.queued = self.queued.saturating_sub(Self::weight(&msg));
-		self.popped += 1;
-		if self.popped >= self.shrink_at && self.limit > self.target_limit {
-			self.limit = self.target_limit;
-		}
-		Some(msg)
-	}
-
-	fn set_limit(&mut self, limit: usize) {
-		if limit >= self.limit {
-			self.limit = limit;
-			self.target_limit = limit;
-			return;
-		}
-		if limit < self.target_limit {
-			self.shrink_at = self.pushed;
-		}
-		self.target_limit = limit;
-		if self.wire.is_empty() || self.popped >= self.shrink_at {
-			self.limit = limit;
-		}
-	}
-
-	fn clear_wire(&mut self) {
-		self.wire.clear();
-		self.queued = 0;
-		self.limit = self.target_limit;
-		self.shrink_at = self.pushed;
-	}
-}
-
 /// Whether a session serves a claim it was handed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Confirm {
@@ -295,6 +222,9 @@ struct State {
 	/// The next [`Served::lifecycle`].
 	next_lifecycle: u64,
 	queues: HashMap<Key, kio::Shared<Outbox>>,
+	/// How many times the router's output went to the queues, so each tells one flush from
+	/// the next.
+	flushes: u64,
 	/// Each session's own key, by the tag every stream of the session shares.
 	tags: HashMap<u64, Key>,
 	/// The mounts of each session's own key.
@@ -426,6 +356,7 @@ impl Node {
 				next_key: OWN.end,
 				next_lifecycle: 0,
 				queues: HashMap::new(),
+				flushes: 0,
 				tags: HashMap::new(),
 				mounts: HashMap::new(),
 				lanes: BTreeMap::new(),
@@ -654,25 +585,38 @@ impl Stream {
 		self
 	}
 
-	/// The next message to send the peer.
+	/// The next message to send the peer: what changed since it was last sent one, as it
+	/// stands now, so a peer that reads slowly is sent less rather than falling further
+	/// behind. Takes only the session's own lock, never the node's.
 	pub fn poll_wire(&self, waiter: &kio::Waiter) -> Poll<Msg> {
-		let ready = |outbox: &kio::Ref<'_, Outbox>| match outbox.wire.is_empty() {
+		let ready = |outbox: &kio::Ref<'_, Outbox>| match outbox.is_empty() {
 			true => Poll::Pending,
 			false => Poll::Ready(()),
 		};
-		let mut outbox = ready!(self.queue.poll(waiter, ready));
-		Poll::Ready(outbox.pop_wire().expect("checked above"))
+		loop {
+			let mut outbox = ready!(self.queue.poll(waiter, ready));
+			// Empty once it yields nothing: what was queued said nothing to the peer.
+			if let Some(msg) = outbox.pop() {
+				return Poll::Ready(msg);
+			}
+		}
 	}
 
 	/// The next message to send the peer already queued, without waiting.
 	#[cfg(any(test, feature = "fuzz"))]
 	pub fn try_wire(&self) -> Option<Msg> {
 		// Checked under the read lock, which wakes no waiter when nothing is queued.
-		let empty = self.queue.read().wire.is_empty();
+		let empty = self.queue.read().is_empty();
 		match empty {
 			true => None,
-			false => self.queue.lock().pop_wire(),
+			false => self.queue.lock().pop(),
 		}
+	}
+
+	/// How many routes, claims, and notices the peer has yet to be sent.
+	#[cfg(test)]
+	fn pending(&self) -> usize {
+		self.queue.read().pending()
 	}
 
 	/// The next change to what the session serves into the origin.
@@ -694,17 +638,6 @@ impl Stream {
 			true => None,
 			false => self.queue.lock().serve.pop_front(),
 		}
-	}
-
-	/// Ready once the peer left unread more than twice what it holds: it reads a trickle
-	/// while what it is sent changes faster, so the session cuts it off, as it does a
-	/// reader that stops.
-	pub fn poll_overrun(&self, waiter: &kio::Waiter) -> Poll<()> {
-		let overrun = |outbox: &kio::Ref<'_, Outbox>| match outbox.queued > outbox.limit {
-			true => Poll::Ready(()),
-			false => Poll::Pending,
-		};
-		self.queue.poll(waiter, overrun).map(|_| ())
 	}
 
 	/// A key answering part of what the peer asks for through a mount: the peer's edits
@@ -797,9 +730,7 @@ impl Stream {
 	/// The session is leaving: nothing more is queued for the peer.
 	pub fn mute(&self) {
 		let _state = self.node.lock();
-		let mut outbox = self.queue.lock();
-		outbox.muted = true;
-		outbox.clear_wire();
+		self.queue.lock().mute();
 	}
 
 	/// The peer finished its stream: it is leaving, so everything it gave goes, and it is
@@ -887,8 +818,7 @@ impl State {
 		self.router.disconnect(key);
 		if let Some(queue) = self.queues.get(&key) {
 			let mut outbox = queue.lock();
-			outbox.muted = true;
-			outbox.clear_wire();
+			outbox.mute();
 			outbox.serve.clear();
 		}
 		for broadcast in self.serving.remove(&key).unwrap_or_default() {
@@ -931,27 +861,10 @@ impl State {
 	/// Queue what the router has to say, and bring what the origin serves in line with
 	/// what its reader shows.
 	fn flush(&mut self, node: &Node) {
-		let mut sent = BTreeSet::new();
-		for (to, msg) in self.router.drain() {
-			let Some(queue) = self.queues.get(&to) else {
-				continue;
-			};
-			let mut outbox = queue.lock();
-			if !outbox.muted {
-				outbox.push_wire(msg);
-				sent.insert(to);
-			}
-		}
-		for to in sent {
-			let limit = self.router.held(to).saturating_mul(2).saturating_add(SLACK);
+		self.flushes += 1;
+		for (to, queued) in self.router.queued() {
 			if let Some(queue) = self.queues.get(&to) {
-				let needs_update = {
-					let outbox = queue.read();
-					outbox.target_limit != limit || outbox.limit < limit
-				};
-				if needs_update {
-					queue.lock().set_limit(limit);
-				}
+				queue.lock().push(queued, self.flushes);
 			}
 		}
 		let ended: BTreeSet<Broadcast> = (self.router.events().into_iter())

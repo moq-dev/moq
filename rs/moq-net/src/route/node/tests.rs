@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
+use super::outbox::RAW;
 use super::*;
 use crate::route::relay::{Edit, Hop, Offer, Role};
 
@@ -1438,110 +1439,6 @@ fn restate_batch_does_not_republish_copy_held_by_withdraw() {
 	);
 }
 
-/// Outbox overrun accounting charges batched `Msg::Claims` by envelope plus change count,
-/// not just one slot per revision.
-#[test]
-fn poll_overrun_charges_batched_claim_changes() {
-	let (node, _clock) = node();
-	let peer = routing_peer(&node, 1, 2);
-
-	let names: Vec<Broadcast> = (0..600).map(|i| cast(&format!("bulk/{i}"))).collect();
-	node.own_batch(names.iter().map(|b| (Filing::default(), b.clone(), live(0))));
-	let _ = claim_batches(&peer);
-
-	let waiter = kio::Waiter::noop();
-
-	// Limit for 600 held claims is 2 * 600 + 1024 = 2224. Four unread 600-claim revisions
-	// carry 4 * 601 = 2404 wire units (> 2224) with only 4 envelopes.
-	for cost in 1..=4 {
-		let update = Change::Live(Claim {
-			item: Attr { epoch: 0, above: 0 },
-			cost,
-			priority: i8::MAX,
-			draining: false,
-			unavailable: false,
-			chain: Vec::new(),
-			marked: false,
-		});
-		node.own_batch(names.iter().map(|b| (Filing::default(), b.clone(), update.clone())));
-	}
-	assert_eq!(peer.poll_overrun(&waiter), Poll::Ready(()));
-}
-
-/// A bulk withdrawal does not trip `poll_overrun` by shrinking the budget before the
-/// withdrawal drains, shrinks back once drained, and still trips on repeated unread flaps.
-#[test]
-fn poll_overrun_keeps_pre_withdrawal_budget_until_withdrawal_drains() {
-	let (node, _clock) = node();
-	let peer = routing_peer(&node, 1, 2);
-	let waiter = kio::Waiter::noop();
-
-	let names: Vec<Broadcast> = (0..2000).map(|i| cast(&format!("feed/{i}"))).collect();
-	// Announce 2,000 claims and leave that revision unread while a full withdrawal arrives
-	// right behind it (total 4,002 wire units <= pre-withdrawal limit 5,024).
-	node.own_batch(names.iter().map(|b| (Filing::default(), b.clone(), live(0))));
-	node.own_batch(names.iter().map(|b| (Filing::default(), b.clone(), Change::Lost)));
-	assert_eq!(
-		peer.poll_overrun(&waiter),
-		Poll::Pending,
-		"bulk withdrawal behind the preceding revision must fit in the pre-withdrawal budget"
-	);
-
-	// Drain both batches; the limit must now shrink back to the post-withdrawal SLACK (1,024).
-	let _ = claim_batches(&peer);
-	assert_eq!(peer.poll_overrun(&waiter), Poll::Pending);
-
-	// Announcing and withdrawing 600 claims twice (4 * 601 = 2,404 > 2 * 600 + 1,024 = 2,224)
-	// still trips overrun even though the final held count is 0.
-	let small = &names[..600];
-	for _ in 0..2 {
-		node.own_batch(small.iter().map(|b| (Filing::default(), b.clone(), live(0))));
-		node.own_batch(small.iter().map(|b| (Filing::default(), b.clone(), Change::Lost)));
-	}
-	assert_eq!(peer.poll_overrun(&waiter), Poll::Ready(()));
-}
-
-/// Singleton `Msg::Announce` messages to a scoped viewer charge 1 unit each (not 2), so
-/// replacing all 600 held identities in one batch stays within `2 * 600 + SLACK`.
-#[test]
-fn poll_overrun_does_not_double_charge_singleton_announces() {
-	let (node, _clock) = node();
-	let viewer = viewer(&node, 1);
-	let waiter = kio::Waiter::noop();
-
-	let old: Vec<Broadcast> = (0..600)
-		.map(|i| {
-			(
-				Path::new(&format!("s/{i}")).unwrap(),
-				format!("old-{i}").parse().unwrap(),
-			)
-		})
-		.collect();
-	let new: Vec<Broadcast> = (0..600)
-		.map(|i| {
-			(
-				Path::new(&format!("s/{i}")).unwrap(),
-				format!("new-{i}").parse().unwrap(),
-			)
-		})
-		.collect();
-
-	node.own_batch(old.iter().map(|b| (Filing::default(), b.clone(), live(0))));
-	while viewer.try_wire().is_some() {}
-
-	// One batch replaces all 600 identities (600 starts + 600 ends = 1,200 singleton
-	// `Msg::Announce` messages <= 2 * 600 + 1,024 = 2,224).
-	node.own_batch(
-		(new.iter().map(|b| (Filing::default(), b.clone(), live(0))))
-			.chain(old.iter().map(|b| (Filing::default(), b.clone(), Change::Ended))),
-	);
-	assert_eq!(
-		viewer.poll_overrun(&waiter),
-		Poll::Pending,
-		"1,200 singleton Announce messages must not double-charge past the 2,224 limit"
-	);
-}
-
 /// Moving A from unmarked to marked and B from marked to unmarked in one batch preserves
 /// arrival-before-departure across three floors: `me` adds B, `me_marked` adds A and
 /// removes B, then `me` removes A.
@@ -1578,4 +1475,358 @@ fn own_batch_opposite_direction_moves_preserve_arrival_before_departure() {
 	assert_eq!(msgs[2].0, me);
 	assert_eq!(msgs[2].1.len(), 1);
 	assert!(msgs[2].1.iter().any(|(x, c)| *x == a && *c == Change::Lost));
+}
+
+/// A slow peer cannot replay both sides of every swap. It gets the final two
+/// revisions, with no history of the short-lived broadcasts in between.
+#[test]
+fn unread_opposite_direction_moves_converge_at_the_latest_floors() {
+	let (node, _clock) = node();
+	let mut mirror = Mirror::routing(&node, 1, 2);
+	let mut a = cast("a");
+	let mut b = cast("b");
+	let publish = |a: &Broadcast, b: &Broadcast| {
+		node.own_batch([(Filing::default(), a.clone(), live(0)), (MARKED, b.clone(), live(0))]);
+	};
+	publish(&a, &b);
+	mirror.read_all();
+	for i in 0..=2 * RAW {
+		let fleeting = cast(&format!("fleeting/{i}"));
+		node.own(Filing::default(), fleeting.clone(), live(0));
+		node.own(Filing::default(), fleeting, Change::Ended);
+		std::mem::swap(&mut a, &mut b);
+		publish(&a, &b);
+	}
+	// Two origins with one arrival and one withdrawal each.
+	assert_eq!(mirror.stream.pending(), 6);
+	mirror.read(2);
+	assert!(mirror.stream.try_wire().is_none());
+	let me = node.me();
+	let state = node.lock();
+	for origin in [me, NodeName { marked: true, ..me }] {
+		let (floor, claims) = state.router.own_as(origin);
+		assert!(mirror.router.copies().contains(&(origin, floor, &claims)));
+	}
+}
+
+/// splitmix64, so every run builds the same churn.
+struct Rng(u64);
+
+impl Rng {
+	fn next(&mut self) -> u64 {
+		self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+		let mut z = self.0;
+		z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+		z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+		z ^ (z >> 31)
+	}
+
+	fn below(&mut self, n: u64) -> u64 {
+		self.next() % n
+	}
+}
+
+/// The neighbour's end of a session with `node`: its own router, which checks everything
+/// it reads, asking `node` for everything as `role` does from its side.
+struct Mirror {
+	stream: Stream,
+	router: Router<Key, Identity, Attr>,
+	/// How many closed sessions, draining nodes, and route ends it read.
+	dead: usize,
+	drain: usize,
+	ended: usize,
+}
+
+impl Mirror {
+	/// The key `node` files under at the neighbour.
+	const NODE: Key = 0;
+
+	/// `node`'s session with the neighbour named `peer_id`, `ours` as `node` sees it and
+	/// `theirs` as the neighbour sees `node`.
+	fn new(node: &Node, tag: u64, peer_id: u64, ours: Role, theirs: Role) -> Self {
+		let stream = node.connect(tag, port(ours)).unwrap();
+		let mut router = Router::new(id(peer_id), relay::debounce(relay::HOP));
+		router.clock(node.lock().clock.now());
+		router.connect(Self::NODE, port(theirs)).unwrap();
+		let mirror = Self {
+			stream,
+			router,
+			dead: 0,
+			drain: 0,
+			ended: 0,
+		};
+		mirror.ask();
+		mirror
+	}
+
+	/// A routing neighbour asking for the whole tree.
+	fn routing(node: &Node, tag: u64, peer_id: u64) -> Self {
+		Self::new(node, tag, peer_id, Role::Routing(id(peer_id)), Role::Routing(node.me()))
+	}
+
+	/// A scoped neighbour asking for everything, and asked for nothing.
+	fn scoped(node: &Node, tag: u64, peer_id: u64) -> Self {
+		Self::new(
+			node,
+			tag,
+			peer_id,
+			Role::Scoped(Vec::new()),
+			Role::Scoped(vec![Path::empty()]),
+		)
+	}
+
+	/// What the neighbour asks `node` for reaches it.
+	fn ask(&self) {
+		let mut router = self.router.clone();
+		for (_, msg) in router.drain() {
+			if matches!(msg, Msg::Ask(_)) {
+				self.stream.recv(msg).unwrap();
+			}
+		}
+		self.stream.flush();
+	}
+
+	/// The neighbour reads up to `count` messages `node` sent it, each of which it must take.
+	fn read(&mut self, count: usize) {
+		for _ in 0..count {
+			let Some(msg) = self.stream.try_wire() else {
+				return;
+			};
+			match &msg {
+				Msg::Dead { .. } => self.dead += 1,
+				Msg::Drain { .. } => self.drain += 1,
+				Msg::Route { offer: None, .. } => self.ended += 1,
+				_ => {}
+			}
+			if let Err(err) = self.router.recv(Self::NODE, msg.clone()) {
+				panic!("the neighbour refused {msg:?}: {err}");
+			}
+			// What it says back never reaches `node`: only its first ask matters here.
+			self.router.drain();
+		}
+	}
+
+	fn read_all(&mut self) {
+		self.read(usize::MAX);
+	}
+}
+
+/// Change a random handful of `names`, filed at random, as the origin's own claims.
+fn churn(node: &Node, rng: &mut Rng, names: &[Broadcast], epoch: u64) {
+	let batch: Vec<_> = (0..1 + rng.below(8))
+		.map(|_| {
+			let broadcast = names[rng.below(names.len() as u64) as usize].clone();
+			let filing = match rng.below(2) {
+				0 => Filing::default(),
+				_ => MARKED,
+			};
+			let change = match rng.below(4) {
+				0 => Change::Ended,
+				1 => Change::Lost,
+				_ => live(epoch),
+			};
+			(filing, broadcast, change)
+		})
+		.collect();
+	node.own_batch(batch);
+}
+
+/// A routing neighbour that stops reading while the origin's own claims churn, moving
+/// between its two identities, is left at most a delta as large as the table, and once it
+/// reads, it takes every message and ends with the origin's claims.
+#[test]
+fn unread_routing_churn_stays_bounded_and_converges() {
+	let (node, _clock) = node();
+	let mut mirror = Mirror::routing(&node, 1, 2);
+	mirror.read_all();
+	let me = node.me();
+	let me_marked = NodeName { marked: true, ..me };
+
+	const LIVE: usize = 40;
+	let names: Vec<Broadcast> = (0..LIVE).map(|i| cast(&format!("feed/{i}"))).collect();
+	let mut rng = Rng(7);
+	for round in 0..2_000 {
+		churn(&node, &mut rng, &names, round);
+		// Claims announced and withdrawn while unread are never sent.
+		let fleeting: Vec<_> = (0..4).map(|i| cast(&format!("fleeting/{round}/{i}"))).collect();
+		node.own_batch(fleeting.iter().map(|b| (Filing::default(), b.clone(), live(0))));
+		node.own_batch(fleeting.iter().map(|b| (Filing::default(), b.clone(), Change::Ended)));
+		// Each claim is pending at most once per identity, beside each identity's route.
+		let pending = mirror.stream.pending();
+		assert!(pending <= 2 * (LIVE + 1) + RAW, "round {round}: {pending} pending");
+		// It reads nothing for a long while, then now and then a little.
+		if round >= 1_000 && rng.below(10) == 0 {
+			mirror.read(rng.below(4) as usize);
+		}
+	}
+	mirror.read_all();
+	let state = node.lock();
+	for origin in [me, me_marked] {
+		let (_, claims) = state.router.own_as(origin);
+		let copies: Vec<_> = (mirror.router.copies().into_iter())
+			.filter(|(id, _, _)| *id == origin)
+			.map(|(_, _, items)| items.clone())
+			.collect();
+		assert!(!copies.is_empty(), "{origin:?}: no copy");
+		for copy in copies {
+			assert_eq!(copy, claims, "{origin:?}");
+		}
+	}
+}
+
+/// A scoped neighbour that stops reading while the origin's own claims churn is left at
+/// most a delta as large as the table, and once it reads, it shows what the origin does.
+#[test]
+fn unread_scoped_churn_stays_bounded_and_converges() {
+	let (node, _clock) = node();
+	let mut mirror = Mirror::scoped(&node, 1, 2);
+	mirror.read_all();
+
+	const LIVE: usize = 40;
+	let names: Vec<Broadcast> = (0..LIVE).map(|i| cast(&format!("feed/{i}"))).collect();
+	let mut rng = Rng(11);
+	for round in 0..2_000 {
+		churn(&node, &mut rng, &names, round);
+		let fleeting: Vec<_> = (0..4).map(|i| cast(&format!("fleeting/{round}/{i}"))).collect();
+		node.own_batch(fleeting.iter().map(|b| (Filing::default(), b.clone(), live(0))));
+		node.own_batch(fleeting.iter().map(|b| (Filing::default(), b.clone(), Change::Ended)));
+		let pending = mirror.stream.pending();
+		assert!(pending <= LIVE + RAW, "round {round}: {pending} pending");
+		if round >= 1_000 && rng.below(10) == 0 {
+			mirror.read(rng.below(4) as usize);
+		}
+	}
+	mirror.read_all();
+	let state = node.lock();
+	let shown = |shown: &BTreeMap<(Identity, Path), crate::route::Shown<Attr>>| -> BTreeMap<_, _> {
+		(shown.iter())
+			.map(|(key, shown)| (key.clone(), shown.item.clone()))
+			.collect()
+	};
+	assert_eq!(shown(mirror.router.shown()), shown(state.router.shown()));
+}
+
+fn pump((near, away): &(Stream, Stream)) {
+	loop {
+		let mut moved = false;
+		while let Some(msg) = away.try_wire() {
+			near.recv(msg).unwrap();
+			moved = true;
+		}
+		near.flush();
+		while let Some(msg) = near.try_wire() {
+			away.recv(msg).unwrap();
+			moved = true;
+		}
+		away.flush();
+		if !moved {
+			break;
+		}
+	}
+}
+
+/// Each relay goes away before its first route reaches the slow neighbour.
+#[test]
+fn unread_routing_departed_relays_leave_no_notices() {
+	let (node, clock) = node();
+	let mut mirror = Mirror::routing(&node, 1, 2);
+	mirror.read_all();
+	for relay in 3..(3 + 3 * RAW as u64) {
+		let far = Node::new(id(relay), true, clock.clone());
+		far.own_batch([(Filing::default(), cast("feed"), live(relay))]);
+		let near = node.connect(relay, port(Role::Routing(far.me()))).unwrap();
+		let away = far.connect(relay, port(Role::Routing(node.me()))).unwrap();
+		let session = (near, away);
+		pump(&session);
+		session.0.goaway();
+		pump(&session);
+		drop(session);
+	}
+	let pending = mirror.stream.pending();
+	assert!(pending <= RAW, "{pending} pending with no live relays");
+	mirror.read_all();
+}
+
+/// A routing neighbour that stops reading while a neighbour behind this node reconnects
+/// and churns its claims is left a bounded delta: no closed session or draining node it
+/// never held a route through, and once it reads, it takes every message and ends with
+/// the far node's claims.
+#[test]
+fn unread_routing_neighbour_reconnect_churn_stays_bounded() {
+	let clock = Deadlines::new(Instant::now());
+	let node = Node::new(id(1), true, clock.clone());
+	let far = Node::new(id(3), true, clock);
+	let mut mirror = Mirror::routing(&node, 1, 2);
+	mirror.read_all();
+
+	// One session between `node` and `far`, pumped both ways until quiet.
+	let link = |tag: u64| {
+		let near = node.connect(tag, port(Role::Routing(id(3)))).unwrap();
+		let away = far.connect(tag, port(Role::Routing(id(1)))).unwrap();
+		(near, away)
+	};
+
+	// Each copy the neighbour holds of the far node's claims matches them.
+	let converged = |mirror: &Mirror| {
+		let far_id = far.me();
+		let state = far.lock();
+		for origin in [far_id, NodeName { marked: true, ..far_id }] {
+			let (_, claims) = state.router.own_as(origin);
+			let copies: Vec<_> = (mirror.router.copies().into_iter())
+				.filter(|(id, _, _)| *id == origin)
+				.map(|(_, _, items)| items.clone())
+				.collect();
+			assert!(claims.is_empty() || !copies.is_empty(), "{origin:?}: no copy");
+			for copy in copies {
+				assert_eq!(copy, claims, "{origin:?}");
+			}
+		}
+	};
+
+	const LIVE: usize = 20;
+	let names: Vec<Broadcast> = (0..LIVE).map(|i| cast(&format!("far/{i}"))).collect();
+	let mut rng = Rng(13);
+	let mut session = link(100);
+	pump(&session);
+	for round in 0..600 {
+		churn(&far, &mut rng, &names, round);
+		pump(&session);
+		match rng.below(6) {
+			// The session closes, naming its hop dead to the neighbour, and opens anew.
+			0 => {
+				drop(session);
+				session = link(101 + round);
+				pump(&session);
+			}
+			1 => {
+				session.0.goaway();
+				pump(&session);
+			}
+			_ => {}
+		}
+		// The far node's two identities, each a route and its claims, and a notice or two.
+		let pending = mirror.stream.pending();
+		assert!(pending <= 2 * (LIVE + 1) + 4 + RAW, "round {round}: {pending} pending");
+		// It reads nothing for a while, then a little now and then, then keeps up only
+		// at times, so what is queued is sent now as queued and now coalesced.
+		match round {
+			..150 => {}
+			150..300 if rng.below(8) == 0 => mirror.read(rng.below(6) as usize),
+			150..300 => {}
+			_ if rng.below(3) == 0 => {
+				mirror.read_all();
+				converged(&mirror);
+			}
+			_ => {}
+		}
+	}
+	mirror.read_all();
+	assert!(
+		mirror.dead > 0 && mirror.drain > 0 && mirror.ended > 0,
+		"{} closed sessions, {} draining nodes, {} route ends",
+		mirror.dead,
+		mirror.drain,
+		mirror.ended
+	);
+	converged(&mirror);
 }

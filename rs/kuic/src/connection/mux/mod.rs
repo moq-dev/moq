@@ -378,6 +378,7 @@ impl Connection {
 				queued = true;
 			}
 		}
+		self.streams.end_ack_batch();
 		// Freed streams may grant the peer more
 		queued |= self.streams.queue_max_stream_id(&mut self.pending);
 		if queued {
