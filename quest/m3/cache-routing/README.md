@@ -86,8 +86,8 @@ This README's own work, once its child lands:
   uplink takes over when that one is lost.
 - Docs: warm and cold costs in `doc/bin/relay/cluster.md`, and a section on
   the routing concept page once the
-  [routing guide](/quest/m3/routing-guide.md) has added it.
+  [routing guide](/quest/0.22.x/routing-guide.md) has added it.
 
 ## Related
 
-- [Routing guide](/quest/m3/routing-guide.md) - standing route-layer decisions, including the node routes this ranks on
+- [Routing guide](/quest/0.22.x/routing-guide.md) - standing route-layer decisions, including the node routes this ranks on

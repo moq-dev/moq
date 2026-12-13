@@ -89,6 +89,13 @@ as the root workspace pins them, as `just rs fuzz` does.
   a lossy network do, with neither end timing out idle, and must end connected with every
   stream byte read, but on a stream the reader evicted.
 
+  An input starting with `kuic-failover` reads a path limit of 2, 3, or 4 from a mode byte and
+  keeps to honest ops: the plain ones a correct peer does, paths the client opens and abandons,
+  `PATH_STATUS` changes from either end, and links that go down both ways and come back, with
+  some path live at both ends on a link that is up throughout. Neither end times out idle, so
+  data must fail over from every link left down: the run ends connected with every stream byte
+  read, and neither end counts more RFC 10069 frames received than the other sent.
+
   After every op of every run, no timer is stuck in the past (firing what is due arms a
   later deadline), and each poll's transmit runs dry.
 

@@ -38,7 +38,7 @@ Voice AI demo user service installed from:
 Before starting, write the relay and provider settings to:
   $env_dir/voice.env
 
-  MOQ_URL=https://cdn.moq.pro/demo?jwt=<token>
+  MOQ_URL=https://cdn.moq.pro/<project>?jwt=<token>
   DEEPGRAM_API_KEY=<key>
   OPENAI_API_KEY=<key>
   CARTESIA_API_KEY=<key>

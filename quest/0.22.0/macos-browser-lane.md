@@ -27,7 +27,7 @@ Safari, so it does not count.
   remote automation). If the page only needs to navigate and read a result,
   speak raw WebDriver rather than add a client dependency.
 - Build the Safari driving so the
-  [Safari WebTransport](/quest/m5/safari-webtransport.md) quest's Safari
+  [Safari WebTransport](/quest/parked/safari-webtransport.md) quest's Safari
   publisher can join this lane later.
 - Show that the lane fails with the AAC timestamp shift (`shift` in
   `js/publish/src/audio/encoder.ts`) reverted. Record each browser's measured

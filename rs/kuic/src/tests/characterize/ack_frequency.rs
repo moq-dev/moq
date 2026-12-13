@@ -420,8 +420,13 @@ fn data_path_drives_both_controllers() {
 		Some((8, Duration::from_millis(25)))
 	);
 
-	pair.client_conn_mut(client_ch).set_data_path(id);
+	// Calling path 0 a backup moves the data to the new path, which answers and is live
+	let backup = crate::path::Status::Backup;
+	pair.client_conn_mut(client_ch)
+		.set_path_status(crate::path::Id::ZERO, backup)
+		.unwrap();
 	pair.drive();
+	assert_eq!(pair.client_conn_mut(client_ch).data_path_id(), id);
 	assert_eq!(pair.client_conn_mut(client_ch).stats().frame_tx.ack_frequency, 2);
 	let paths = scripts.paths.lock().unwrap();
 	for path in paths.iter() {

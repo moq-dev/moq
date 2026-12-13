@@ -28,4 +28,4 @@ Check the benefit on live traffic. Chromium 156.0.8078.4 advertised no `min_ack_
 
 ## Related
 
-- [Reduce ACK packet count with configurable max_ack_delay and tail-room piggybacking](/quest/m3/quic-ack-packing-and-pto-duplication.md) - cuts standalone ACKs sent by the local receiver
+- [Reduce ACK packet count with configurable max_ack_delay and tail-room piggybacking](/quest/0.22.x/quic-ack-packing-and-pto-duplication.md) - cuts standalone ACKs sent by the local receiver

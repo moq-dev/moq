@@ -27,4 +27,4 @@ Public API: `moq-net` Kixel service registration APIs and `moq-relay` default cl
 
 ## Related
 
-- [The moq.pro mesh runs lite-07](/quest/m5/lite07-mesh.md) - `0.22` rollout baseline that the `moq-lite-07` shim bridges from
+- [The moq.pro mesh runs lite-07](/quest/parked/lite07-mesh.md) - `0.22` rollout baseline that the `moq-lite-07` shim bridges from

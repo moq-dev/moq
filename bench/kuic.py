@@ -35,18 +35,20 @@ TARGETS = ("endpoint", "receive", "sent_packets", "streams")
 # Each is an exact ratio, so a count at exactly a bound compares inside it, which a float can miss.
 # A counted row may cost at most this much more than its base, with every opt-in extension unnegotiated.
 ROW_BOUND = Fraction(1, 100)
-# A `*_negotiated` row counts a connection that negotiated multipath at a path limit of one, and a
-# `*_negotiated4` row at four, on its own budget rather than ROW_BOUND: it may cost at most this much
-# more than the one-path row of its workload at the head, the row named without the suffix. The
-# maintainer set 8% per packet and 8% per handshake at a limit of one (moq-dev/moq#11208,
-# 2026-12-09), and 8% per packet at either limit (moq-dev/moq#11206).
+# A `*_negotiated` row counts a connection that negotiated multipath at a path limit of one, a
+# `*_negotiated4` row at four, and a `*_negotiated4_backup` row at four with a second path open as
+# an idle backup, on its own budget rather than ROW_BOUND: it may cost at most this much more than
+# the one-path row of its workload at the head, the row named without the suffix. The maintainer set
+# 8% per packet and 8% per handshake at a limit of one (moq-dev/moq#11208, 2026-12-09), 8% per
+# packet at either limit (moq-dev/moq#11206), and 8% per packet with the backup open
+# (moq-dev/moq#11395, 2026-12-12).
 NEGOTIATED_BOUND = Fraction(8, 100)
 # The handshake at a limit of four, which issues a connection ID, and so a stateless reset token,
 # for each path ID either end may open: set by the maintainer on moq-dev/moq#11240 (2026-12-10) from
 # the path lifecycle's +30.8%, to tighten once the reset-token key keeps its HMAC midstates.
 NEGOTIATED_FOUR_HANDSHAKE_BOUND = Fraction(35, 100)
 NEGOTIATED = "_negotiated"
-NEGOTIATED_SUFFIX = re.compile(f"{NEGOTIATED}(4?)(?=\\[|$)")
+NEGOTIATED_SUFFIX = re.compile(f"{NEGOTIATED}(4?)(?:_backup)?(?=\\[|$)")
 # Rows of benches that run no connection code, by `<file>::<path>` prefix, and the sources each
 # measures: they move only when the change touched those sources, or what builds them, and are
 # then held to ROW_BOUND.
@@ -290,9 +292,10 @@ def target(name):
 
 
 def one_path(name):
-    """The one-path row a `*_negotiated` or `*_negotiated4` row pairs with, or None for any other
-    row: `endpoint.rs::endpoint_handshake::plaintext_negotiated` pairs with `...::plaintext`, and
-    `receive.rs::receive_lease_counted_negotiated4[read/...]` with `...::receive_lease_counted[read/...]`."""
+    """The one-path row a `*_negotiated`, `*_negotiated4`, or `*_negotiated4_backup` row pairs with, or
+    None for any other row: `endpoint.rs::endpoint_handshake::plaintext_negotiated` pairs with
+    `...::plaintext`, and `receive.rs::receive_lease_counted_negotiated4_backup[read/...]` with
+    `...::receive_lease_counted[read/...]`."""
     paired = NEGOTIATED_SUFFIX.sub("", name, count=1)
     return None if paired == name else paired
 
