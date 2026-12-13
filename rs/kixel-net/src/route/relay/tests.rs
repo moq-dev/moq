@@ -553,6 +553,17 @@ fn a_neighbour_restating_its_copy_still_holds_it() {
 #[test]
 fn a_holder_overtaken_by_a_newer_route_claims_again() {
 	let mut router = Router::<usize, u64, Run>::new(node(1), debounce(HOP));
+	let mut downstream = Router::<usize, u64, Run>::new(node(8), debounce(HOP));
+	open(&mut router, 8, Role::Routing(node(8)));
+	open(&mut downstream, 1, Role::Routing(node(1)));
+	router.drain();
+	let forward = |router: &mut Router<usize, u64, Run>, downstream: &mut Router<usize, u64, Run>| {
+		for (peer, msg) in router.drain() {
+			if peer == 8 {
+				downstream.recv(1, msg).unwrap();
+			}
+		}
+	};
 	open(&mut router, 2, Role::Routing(node(2)));
 	open(&mut router, 4, Role::Routing(node(4)));
 	open(&mut router, 5, Role::Routing(node(5)));
@@ -567,13 +578,19 @@ fn a_holder_overtaken_by_a_newer_route_claims_again() {
 	};
 	router.recv(2, claims(2, chained(vec![9, 2]), 1)).unwrap();
 	router.recv(4, claims(4, chained(vec![9, 4]), 1)).unwrap();
-	router.recv(2, claims(2, Change::Ended, 2)).unwrap();
 	let shown = |router: &Router<usize, u64, Run>| router.shown().contains_key(&(7, p("live")));
+	forward(&mut router, &mut downstream);
+	assert!(shown(&downstream));
+	router.recv(2, claims(2, Change::Ended, 2)).unwrap();
+	forward(&mut router, &mut downstream);
+	assert!(!shown(&downstream));
 	assert!(!shown(&router), "node 4's copy is of the ended claim");
 
 	// One skipped revision changes each claim once at most: an unchanged copy is still
 	// the one held.
 	router.recv(5, claims(4, chained(vec![9, 4]), 2)).unwrap();
+	forward(&mut router, &mut downstream);
+	assert!(!shown(&downstream));
 	assert!(!shown(&router), "one revision cannot end and claim again");
 
 	// Node 4 ended its copy at 3 and claimed it again at 4; the route through 6 brings 4
@@ -582,6 +599,8 @@ fn a_holder_overtaken_by_a_newer_route_claims_again() {
 	router.recv(6, route(4, 6, 4)).unwrap();
 	router.recv(6, claims(4, chained(vec![9, 4]), 4)).unwrap();
 	assert!(shown(&router), "node 4 may have claimed it again");
+	forward(&mut router, &mut downstream);
+	assert!(shown(&downstream), "the next relay also sees the reannouncement");
 }
 
 /// Ending an announcer's exact claim leaves its broader claim presented at the same

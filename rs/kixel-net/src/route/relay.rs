@@ -2204,7 +2204,8 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		// A gap can hide a release and reannouncement only for a claim this
 		// message actually names. A new route's snapshot names every live
 		// claim, but a coalesced delta leaves untouched copies suppressed.
-		if floor.saturating_sub(known.floor) >= 2 && !self.withdrawn.is_empty() {
+		let gap = floor.saturating_sub(known.floor) >= 2;
+		if gap && !self.withdrawn.is_empty() {
 			for (broadcast, change) in &changes {
 				if matches!(change, Change::Live(_)) {
 					self.unhold(broadcast, |_, ended| _ = ended.origins.remove(&origin));
@@ -2237,6 +2238,13 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 							false => (broadcast.clone(), Change::Lost),
 						}),
 				);
+				// An identical live claim across a gap can release a hold farther
+				// downstream, even when this relay has no hold of its own.
+				if gap {
+					diff.extend(changes.into_iter().filter(
+						|(broadcast, change)| matches!(change, Change::Live(claim) if known.items.get(broadcast) == Some(claim)),
+					));
+				}
 				visited = heard.items.len() + known.items.len();
 				diff
 			}
