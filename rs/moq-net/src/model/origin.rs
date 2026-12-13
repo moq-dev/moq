@@ -2645,12 +2645,18 @@ pub struct Producer {
 }
 
 impl Producer {
-	/// Resolve one reader on the same table the session populates.
+	/// Resolve one reader on the same table the session populates, as [`Consumer::lookup`] does
+	/// for a viewer on a serving session: through a split horizon excluding a peer no route
+	/// passes through.
 	#[cfg(feature = "_fuzz")]
 	pub(crate) fn reader_identity(&self, path: &Path) -> Identity {
-		self.shared
-			.lock()
-			.best_route(path, Horizon::default(), &HashSet::new(), |_| true)
+		let state = self.shared.lock();
+		let viewer = Horizon {
+			exclude: Some(Hop::from(NonZeroU64::new(0x7e57_0001).expect("non-zero"))),
+			..Horizon::default()
+		};
+		let horizon = viewer.effective(&state.routes, path);
+		(state.best_route(path, horizon, &HashSet::new(), |_| true))
 			.expect("the stacked path is served")
 			.identity
 			.clone()

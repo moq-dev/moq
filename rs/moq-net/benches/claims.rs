@@ -14,9 +14,10 @@
 //! `request`: one ANNOUNCE_REQUEST removing the oldest prefix and adding a fresh one, over
 //! the prefixes the peer holds, up to the most that fit the one message the set must.
 //!
-//! `reader` resolves the stacked path once. `limit` narrows and restores our scope while
-//! keeping all stacked claims. `grant` adds and removes a peer grant outside every reader's
-//! interest. Both pairs start with the computed permit, after the session combines tokens.
+//! `reader` resolves the stacked path once, through a viewer's split horizon. `limit` narrows
+//! and restores our scope while keeping all stacked claims. `grant` adds and removes a peer
+//! grant region beside the one holding every interest, each asked of the peer. Both pairs start
+//! with the computed permit, after the session combines tokens.
 //!
 //! `token` re-grants one of the session's tokens, each granted its own region, with a region
 //! another token already covers added or dropped, so the union stays put; `token_moving` adds
@@ -125,7 +126,11 @@ fn limit(bench: &mut ClaimBench) {
 	bench.limit();
 }
 
-#[bench(args = PREFIXES, setup = ClaimBench::interests, items = |_: usize| 2)]
+/// Interests the session asks the peer for, each a prefix of its own: up to about the most that
+/// fit one message.
+const INTERESTS: [usize; 3] = [100, 1_000, 8_000];
+
+#[bench(args = INTERESTS, setup = ClaimBench::interests, items = |_: usize| 2)]
 fn grant(bench: &mut ClaimBench) {
 	bench.grant();
 }
