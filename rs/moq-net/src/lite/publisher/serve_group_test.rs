@@ -7542,3 +7542,41 @@ fn lite07_frontier_matches_a_full_scan() {
 		}
 	}
 }
+
+/// An archive lookup reads nothing until it places the live join. Unlike a time
+/// range, the join won't be pinned by the next edit.
+#[kio::test]
+async fn lite07_live_lookup_joins_streaming_history() {
+	let mut track = track_producer("test");
+	let requests = track.requests();
+	write_group(&mut track, 9000, 9000);
+	let history = lite::Range {
+		start: Some(lite::Anchor::Time(9000)),
+		..history_at(2, Order::Descending)
+	};
+	let session = SinkSession::new(Log::default()).with_groups().with_unacked_fin();
+	let (mut run, mut writer, _) = lite07_policy_run(session, &track, &[history]);
+	let waiter = kio::Waiter::noop();
+	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	let join = lite::Range {
+		start: Some(lite::Anchor::Live {
+			min: Some(Duration::from_secs(2)),
+			max: Some(Duration::from_secs(10)),
+		}),
+		..history_at(7, Order::Descending)
+	};
+	run.update(lite07_add(&run, &[(0, history)], 1, &[join]));
+	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	assert_eq!(run.children.iter().next().unwrap().policy.priority, 2);
+	let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
+		panic!("the lag asks the archive for its group")
+	};
+	assert_eq!(fill.start().group, 7000);
+	fill.drop_groups(fill.floor()..fill.end());
+	drop(fill);
+	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	assert!(run.track.resolved_range(1).is_some());
+	run.update(lite07_add(&run, &[(0, history), (1, join)], 2, &[history]));
+	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	assert_eq!(run.children.iter().next().unwrap().policy.priority, 7);
+}

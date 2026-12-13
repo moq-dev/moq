@@ -7,7 +7,7 @@ use crate::{SessionError, datagram, frame, group, origin, track};
 use rangemap::RangeMap;
 use std::{
 	borrow::Cow,
-	collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+	collections::{BTreeMap, HashMap, VecDeque},
 	ops::{Bound, ControlFlow, Range},
 	sync::{
 		Arc, Mutex,
@@ -4436,7 +4436,7 @@ struct TrackRun {
 	/// Lite-07: the live ranges' policies and budgets, which `steer_tx` sums up.
 	steerings: Steerings,
 	/// Provisional membership to revisit once a join resolves, even on an unrelated edit.
-	unplaced: BTreeSet<u64>,
+	unplaced: BTreeMap<u64, Option<std::ops::RangeInclusive<u64>>>,
 	/// Lite-07 over a transport with send groups: the subscription's, by priority.
 	groups: Option<Arc<SendGroups>>,
 	// The frame bounds of the requested ranges, which the model leaves to `position_group`.
@@ -5103,11 +5103,11 @@ impl TrackRun {
 		let ids = named
 			.iter()
 			.copied()
-			.chain(pending.into_iter().filter(|id| named.binary_search(id).is_err()));
+			.chain(pending.keys().copied().filter(|id| named.binary_search(id).is_err()));
 		self.track.coverage(ids, |id, groups, unplaced| {
 			if unplaced {
-				self.unplaced.insert(id);
-				if named.binary_search(&id).is_err() {
+				self.unplaced.insert(id, groups.clone());
+				if named.binary_search(&id).is_err() && pending.get(&id) == Some(&groups) {
 					return;
 				}
 			}
@@ -6489,7 +6489,8 @@ impl TrackRun {
 			self.track
 				.coverage(self.steerings.ranges.keys().copied(), |id, groups, unplaced| {
 					if unplaced {
-						self.unplaced.insert(id);
+						// Older streams still need the transition from their earlier coverage.
+						self.unplaced.entry(id).or_insert_with(|| groups.clone());
 					}
 					if groups.is_some_and(|groups| groups.contains(&key)) {
 						members.set(id, self.steerings.ranges.get(&id).copied());

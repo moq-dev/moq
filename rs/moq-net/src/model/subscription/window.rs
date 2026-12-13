@@ -783,14 +783,18 @@ impl Window {
 	) {
 		for id in ids {
 			let pending = self.pending.contains(&id) || self.reaching.contains(&id);
+			let span = self.spans.get(&id);
 			let groups = if pending {
 				range(id)
 					.filter(|range| !range.is_empty())
 					.map(|range| 0..=range.end.unwrap_or(u64::MAX))
 			} else {
-				self.spans.get(&id).and_then(|span| span.groups.clone())
+				span.and_then(|span| span.groups.clone())
 			};
-			visit(id, groups, pending);
+			// A join can also resolve through the archive. Keep its actual reads
+			// (none during a lookup) until the containing group is known.
+			let unresolved = pending || span.is_some_and(|span| span.looking.is_some() || span.waiting);
+			visit(id, groups, unresolved);
 		}
 	}
 
