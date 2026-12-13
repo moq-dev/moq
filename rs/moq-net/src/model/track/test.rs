@@ -20404,6 +20404,35 @@ fn a_refused_miss_that_arrives_late_is_read() {
 	assert_eq!(drained_drops(&mut subscriber), [(0, 1)]);
 }
 
+/// A session abort says nothing about whether another route can fill the same groups.
+#[test]
+#[cfg(feature = "async")]
+fn an_aborted_copy_never_reports_its_pending_fill_as_lost() {
+	for finished in [true, false] {
+		let (mut producer, dynamic, mut reader) = started_late();
+		let waiter = kio::Waiter::noop();
+		assert_eq!(drain_groups(&mut reader), [3, 2]);
+		let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
+			panic!("below the start is a miss");
+		};
+		assert_eq!(fill.next_run(), Some(0..2));
+		assert!(reader.poll_drop(&waiter).is_pending());
+
+		if finished {
+			producer.finish_at(Position::group(4)).unwrap();
+			assert!(producer.state.read().is_settled());
+		}
+		producer.abort(Error::IdleTimeout).unwrap();
+		drop(fill);
+		drop(dynamic);
+		assert_eq!(reader.poll_drop(&waiter), Poll::Pending);
+		assert!(matches!(
+			reader.poll_recv_group(&waiter),
+			Poll::Ready(Err(Error::IdleTimeout))
+		));
+	}
+}
+
 /// A refused miss is named dropped as soon as the feed ends, since nothing more arrives,
 /// and the read ends with it.
 #[test]

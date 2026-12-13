@@ -120,12 +120,11 @@ benchmark-report *args:
 ffi *args:
     python3 sh/gh/ffi.py "$@"
 
-# Prepare the shared history branch or publish its regression table.
-[positional-arguments]
-benchmark-publish *args:
-    sh/gh/bench-publish.sh "$@"
+# Record a night's prepared benchmark reports in the Pages bucket and assemble the site.
+benchmark-publish reports site:
+    sh/gh/bench-publish.sh {{ quote(reports) }} {{ quote(site) }}
 
-# Commit a built report to gh-pages under one directory, leaving the branch checked out for the deploy.
+# Store a built report in the Pages bucket under one directory and assemble the whole site for the deploy.
 pages-publish directory report site:
     sh/gh/pages-publish.sh {{ quote(directory) }} {{ quote(report) }} {{ quote(site) }}
 
