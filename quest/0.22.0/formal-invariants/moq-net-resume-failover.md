@@ -39,7 +39,6 @@ Public API: none. Wire: none.
 - [Fix moq-net resume reader audit bugs (lock-held retry, unjudged time start, held recovery, expired copy)](/quest/0.22.0/resume-reader-audit-fixes.md) - fixes known `resume.rs`/`frame.rs` bugs before proving the pure state machines
 - [A front's ordered read never passes a lost group a copy still owes (Rust and JS)](/quest/0.22.0/resume-owed-gap-fixes.md) - fixes known `resume.rs` owed-group ordering bugs before retiring `ResumeReader.tla`
 - [Preserve in-window groups when returning to a previously capped route copy](/quest/0.22.0/resume-capped-copy-return.md) - fixes returning capped-copy backfill and checks `/verify-resume` before it retires
-- [Recover route switches after header-only payload stalls without handing out expired groups](/quest/0.22.0/resume-header-stall.md) - fixes header-only stall failover and checks `/verify-resume`/`/verify-failover` before they retire
 
 ## Closes
 

@@ -472,6 +472,49 @@ test("a serving copy behind an inner front offers its group in Group Order befor
 	expect(drain(sub)).toEqual([3n, 0n]);
 });
 
+/**
+ * A replaced copy holding only the header of the group at its cap, the newest it holds, offers
+ * that group for the reader's budget after the serving copy passes the cap, and no longer, even
+ * though the reader always finds a newer group to take. Mirrors the Rust
+ * `a_held_header_ages_out_while_the_reader_takes_newer_groups`.
+ */
+test("a held header ages out while the reader takes newer groups", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const sources = [new BroadcastProducer(), new BroadcastProducer()];
+	const handles = sources.map((source) => source.consume());
+	const [ta, tb] = sources.map(copy);
+	front.serve(handles[0]);
+	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.secs(2) } }));
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		for (const handle of handles) handle.close();
+		for (const source of sources) source.close();
+	});
+	await clock.advance(Duration.ZERO);
+	ta.write(0n);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([0n]);
+	// Only the header of group 1 arrives through the first route, which raises the switch's
+	// boundary to it.
+	ta.write(1n, 0, false);
+	front.serve(handles[1]);
+	await clock.advance(Duration.ZERO);
+	tb.write(1n);
+	// Newest first, the reader takes each newer group as it lands, and group 1 never goes first.
+	for (const key of [2n, 3n, 4n]) {
+		tb.write(key);
+		await clock.advance(Duration.ZERO);
+		const group = sub.tryRecvGroup();
+		expect(group?.start).toBe(key);
+		group?.close();
+		await clock.advance(Duration.secs(1));
+	}
+	// Group 2 landed on the serving copy three seconds ago, past the budget.
+	expect(drain(sub)).toEqual([]);
+});
+
 test("a closed copy still holding groups hands them out in the reader's new Group Order", async () => {
 	const { clock } = manual();
 	const front = new Front();

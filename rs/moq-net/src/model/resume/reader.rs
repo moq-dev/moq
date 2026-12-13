@@ -1338,6 +1338,17 @@ impl Reader {
 		let mut held = false;
 		// The fills whose read waits on their route this pass: see [`Self::fill_owes_below`].
 		let mut waiting = Vec::new();
+		// A reader that always finds a newer group never reaches `let_go`, so a replaced copy's
+		// budget starts here too: otherwise the group at its cap, the newest it holds, never
+		// ages out of it, however long ago the serving copy passed it.
+		if self.copies.iter().any(|copy| copy.replaced && copy.since.is_none()) {
+			let edge = self.copies.last().and_then(|copy| copy.track.latest_key());
+			for copy in &mut self.copies {
+				if copy.replaced {
+					copy.supersede(edge);
+				}
+			}
+		}
 		for index in 0..self.copies.len() {
 			let Some(ran_out) = self.reads(&self.copies[index], widest, delivered, waiter) else {
 				continue;

@@ -387,6 +387,17 @@ impl Copy {
 		}
 	}
 
+	/// Note when the serving copy's newest group, `edge`, first passes this copy's cap: that
+	/// group supersedes every group under it; see [`Self::since`].
+	pub(super) fn supersede(&mut self, edge: Option<u64>) {
+		if self.since.is_none()
+			&& let Some(end) = self.end()
+			&& edge.is_some_and(|edge| edge >= end)
+		{
+			self.since = Some(self.track.now());
+		}
+	}
+
 	/// Whether `within` passed since this copy was superseded; see [`Self::since`]. Parks
 	/// `waiter` until it has, so a reader waiting on the copy looks again then.
 	pub(super) fn expired(&self, within: Duration, waiter: &kio::Waiter) -> bool {
@@ -427,13 +438,7 @@ impl Copy {
 		if !reader.groups_read {
 			return Retains::No;
 		}
-		// Superseded once the serving copy has a group past the cap.
-		if self.since.is_none()
-			&& let Some(end) = self.end()
-			&& reader.edge.is_some_and(|edge| edge >= end)
-		{
-			self.since = Some(self.track.now());
-		}
+		self.supersede(reader.edge);
 		// The copy is let go as a whole, so it waits out the widest budget any group gets. One
 		// whose wire names every start waits for it to, however long that takes.
 		let budget = reader.widest;

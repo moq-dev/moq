@@ -2412,6 +2412,40 @@ fn a_reader_takes_the_boundary_group_the_serving_copy_dropped() {
 	assert_eq!(dropped(&mut sub), []);
 }
 
+/// A replaced copy holding only the header of the group at its cap, the newest it holds,
+/// offers that group for the reader's budget after the serving copy passes the cap, and no
+/// longer, even though the reader never parks: it always finds a newer group to take. Handed
+/// out later, the read would continue from the serving copy's cached copy, past the budget.
+#[kio::test]
+async fn a_held_header_ages_out_while_the_reader_takes_newer_groups() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	let budget = Duration::from_secs(2);
+	let mut sub = subscribe(&logical, budget);
+	write(&a, 0);
+	assert_eq!(drain(&mut sub, false), [0]);
+	// Only the header of group 1 arrives through `a`, which raises the switch's boundary to it.
+	let _header = a.create_empty(group::Info { start: 1 }).unwrap();
+
+	let b = copy();
+	routes.serve(b.consume());
+	write(&b, 1);
+	// Newest first, the reader takes each newer group as it lands, and group 1 never goes first.
+	for key in 2..5 {
+		write(&b, key);
+		assert_eq!(recv(&mut sub).start, key);
+		kio::clock::sleep(Duration::from_secs(1)).await;
+	}
+	// Group 2 landed on the serving copy three seconds ago, past the budget.
+	assert_eq!(
+		drain(&mut sub, false),
+		Vec::<u64>::new(),
+		"a held header outlived the budget"
+	);
+}
+
 /// A received stale run the reader held back is unknown again once a new upstream
 /// subscription supersedes it on the serving copy, which may deliver it, so it is not
 /// reported meanwhile.

@@ -379,6 +379,12 @@ impl MockChunks {
 				})
 				.is_pending()
 		{
+			// The held rest never arrives, but a reset or the connection's close still does.
+			if let Some(inner) = self.inner.as_mut()
+				&& let Poll::Ready(err) = poll::RecvStream::poll_reset(inner, waiter)
+			{
+				return Poll::Ready(Err(err));
+			}
 			return Poll::Pending;
 		}
 
@@ -944,7 +950,7 @@ impl MockSession {
 	/// Deliver only the first write of each uni stream this side opens from now on, holding
 	/// the rest until [`Self::release_split`]. A group stream's first write is its header,
 	/// so the header lands before the group's first frame, as QUIC may split them across
-	/// packets.
+	/// packets. A reset or the connection's close still ends the stream.
 	pub fn split_unis(&self) {
 		*self.side.out.split.lock().unwrap() = Some(Arc::default());
 	}

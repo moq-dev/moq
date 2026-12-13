@@ -582,6 +582,15 @@ function copyEnd(copy: Pick<Copy, "until">): bigint | undefined {
 	return copy.until === null ? 0n : copy.until + 1n;
 }
 
+/**
+ * Note when the serving copy's newest group, `edge`, first passes `copy`'s cap: that group
+ * supersedes every group under it; see {@link Copy.since}. Mirrors the Rust `Copy::supersede`.
+ */
+function supersede(copy: Copy, edge: bigint | undefined): void {
+	const end = copyEnd(copy);
+	if (copy.since === undefined && end !== undefined && edge !== undefined && edge >= end) copy.since = now();
+}
+
 /** One reader's subscription to a logical track; see the module docs. */
 class Reader implements ResumeSource {
 	readonly route: Route;
@@ -2152,6 +2161,14 @@ class Reader implements ResumeSource {
 		const owing: Copy[] = [];
 		const floor = ordered ? (delivered.runEnd(0n) ?? 0n) : 0n;
 		const ascending = ordered || rangesPolicy(this.#shell.subscription.peek()?.ranges ?? []).order === "ascending";
+		// A reader that always finds a newer group never reaches #letGo, so a replaced copy's budget
+		// starts here too: otherwise the group at its cap, the newest it holds, never ages out of it,
+		// however long ago the serving copy passed it.
+		if (this.#copies.some((copy) => copy.replaced && copy.since === undefined)) {
+			const last = this.#copies.at(-1);
+			const edge = last && hooks.latestKey(last.sub);
+			for (const copy of this.#copies) if (copy.replaced) supersede(copy, edge);
+		}
 		for (const copy of this.#copies) {
 			if (!this.#feeds(copy)) continue;
 			for (;;) {
@@ -2422,8 +2439,7 @@ class Reader implements ResumeSource {
 		// An incumbent not yet bounded may still feed a group the new copy never has.
 		if (copy.until === undefined && copy.done === undefined) return "wait";
 		const end = copyEnd(copy);
-		// Superseded once the serving copy has a group past the bound.
-		if (copy.since === undefined && end !== undefined && edge !== undefined && edge >= end) copy.since = now();
+		supersede(copy, edge);
 		const budget = this.#budget();
 		// One whose wire names every start waits for it to, however long that takes.
 		const wait = hooks.provenTrack(copy.sub) ? undefined : grace(Duration.millis(budget));
