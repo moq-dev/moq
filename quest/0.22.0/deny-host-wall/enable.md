@@ -12,4 +12,3 @@
 ## Required
 
 - [Mock the moq-mux clock](/quest/0.22.0/deny-host-wall/moq-mux-clock.md) - largest group
-- [Guard origin()](/quest/0.22.0/deny-host-wall/origin.md) - widens the guard before it turns on

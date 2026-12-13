@@ -74,6 +74,7 @@ interface Reader extends Request {
 
 /** Readers sharing a prefix. The first hidden reader widens the request, the last to leave narrows it. */
 interface Scope {
+	prefix: Path.Valid;
 	readers: Set<Reader>;
 	hidden: number;
 }
@@ -83,7 +84,7 @@ interface Asked {
 	path: Path.Valid;
 	hidden: boolean;
 	/** The peer answered the ANNOUNCE_REQUEST adding it, so its stream may name it. */
-	live: boolean;
+	state: "pending" | "live" | "synced";
 }
 
 /** One live claim the peer sent, by its Announce ID. */
@@ -126,11 +127,15 @@ export class Routed {
 	#matching?: ReturnType<typeof overlapping<Scope>>;
 	/** The prefixes asked of the peer. */
 	#asked = new Map<bigint, Asked>();
-	/** Live requests that still owe their SYNCED. */
-	#unsynced = new Set<Path.Valid>();
+	/** Synced requests surviving the edit, indexed by path and hidden visibility. */
+	#ready = new Map<Path.Valid, boolean>();
+	#desired?: Map<Path.Valid, boolean>;
+	/** Grant certified by the last OK, minus subsequent revocations. */
+	#covered?: Path.Prefixes;
+	#widening: Path.Valid[] = [];
 	#nextPrefix = 0n;
 	/** One edit at a time, from collecting synchronous changes through ANNOUNCE_OK. */
-	#editing?: { kind: "collecting" } | { kind: "sent"; remove: bigint[]; add: bigint[] };
+	#editing?: { kind: "collecting" } | { kind: "sent"; remove: Set<bigint>; add: bigint[]; grant?: Path.Prefixes };
 	/** The peer finished its stream: it answers nothing more. */
 	#finished = false;
 	/** This side finished its stream: it asks for nothing more. */
@@ -167,6 +172,7 @@ export class Routed {
 			});
 		});
 		this.#granted = session.grant?.peek()?.subscribe;
+		this.#covered = this.#granted;
 		this.#stopGrant = session.grant?.subscribe(() => this.#ask(false));
 	}
 
@@ -180,6 +186,11 @@ export class Routed {
 		const granted = this.#granted;
 		if (next === granted || (next && granted?.equals(next))) return;
 		this.#granted = next;
+		if (next) {
+			this.#covered = this.#covered?.intersect(next) ?? next;
+			if (this.#editing?.kind === "sent") this.#editing.grant = this.#editing.grant?.intersect(next) ?? next;
+		}
+		this.#widening = gained(this.#covered, next);
 		const regions = gained(granted, next);
 		const overlaps = (prefix: Path.Valid) =>
 			regions.some((region) => Path.hasPrefix(region, prefix) || Path.hasPrefix(prefix, region));
@@ -201,7 +212,7 @@ export class Routed {
 		const { prefix, hidden } = request;
 		let scope = this.#scopes.get(prefix);
 		if (!scope) {
-			scope = { readers: new Set(), hidden: 0 };
+			scope = { prefix, readers: new Set(), hidden: 0 };
 			this.#scopes.set(prefix, scope);
 			this.#matching = undefined;
 		}
@@ -215,7 +226,7 @@ export class Routed {
 		}
 		for (const path of paths) this.#refresh(reader, path, false);
 		this.#ask(scope.readers.size === 1 || (hidden && scope.hidden === 1));
-		if (this.#answered(prefix)) announced.synced();
+		if ((this.#desired || this.#silent || this.#finished) && this.#answered(prefix)) announced.synced();
 		void race([announced.closed]).then(() => {
 			if (this.#closing) return;
 			scope.readers.delete(reader);
@@ -250,8 +261,15 @@ export class Routed {
 	// Keep only the current demand and fold the rest of this turn into one edit.
 	#ask(changed: boolean): void {
 		if (this.#finished || this.#silent || this.#closing) return;
+		const previous = this.#granted;
 		this.#regrant();
-		if (this.#editing || (!changed && !this.#regranted)) return;
+		if ((changed || previous !== this.#granted) && this.#desired) {
+			if (changed) this.#desired = undefined;
+			// Reconsider deferred SYNCEDs once per burst even if the wire is busy.
+			if (this.#editing?.kind === "sent") queueMicrotask(() => this.#release());
+		}
+		if (this.#editing) return;
+		if (!changed && !this.#regranted) return;
 		this.#editing = { kind: "collecting" };
 		queueMicrotask(() => this.#send());
 	}
@@ -259,11 +277,15 @@ export class Routed {
 	#send() {
 		if (this.#finished || this.#silent || this.#closing) return;
 		this.#regrant();
-		const wanted = this.#wanted();
+		this.#desired ??= this.#wanted();
+		const wanted = new Map(this.#desired);
 		const remove: bigint[] = [];
 		for (const [id, asked] of this.#asked) {
 			if (wanted.get(asked.path) === asked.hidden) wanted.delete(asked.path);
-			else remove.push(id);
+			else {
+				remove.push(id);
+				this.#ready.delete(asked.path);
+			}
 		}
 		if (remove.length === 0 && !wanted.size && !this.#regranted) {
 			this.#editing = undefined;
@@ -275,10 +297,11 @@ export class Routed {
 		const added: bigint[] = [];
 		for (const { prefix, hidden } of add) {
 			const id = this.#nextPrefix++;
-			this.#asked.set(id, { path: prefix, hidden, live: false });
+			this.#asked.set(id, { path: prefix, hidden, state: "pending" });
 			added.push(id);
 		}
-		this.#editing = { kind: "sent", remove, add: added };
+		this.#editing = { kind: "sent", remove: new Set(remove), add: added, grant: this.#granted };
+		this.#release();
 		console.debug(`announced: remove=${remove.join(",")} add=${add.map(({ prefix }) => prefix).join(",")}`);
 		// However large, the edit goes whole, in as many messages as it takes. A peer that stopped
 		// the stream is leaving, which the session's own handling of the stop ends these routes for.
@@ -289,20 +312,24 @@ export class Routed {
 		}
 	}
 
-	// Once the last edit is answered, each reader has one covering request.
+	// A late SYNCED can only certify the exact request current demand will keep.
 	#answered(prefix: Path.Valid): boolean {
 		if (this.#finished || this.#silent) return true;
-		if (this.#editing) return false;
-		if (!this.#unsynced.size) return true;
-		for (const path of coveringPrefixes(prefix)) if (this.#unsynced.has(path)) return false;
-		return true;
+		if (!this.#ready.size) return false;
+		if (this.#widening.some((region) => Path.hasPrefix(region, prefix) || Path.hasPrefix(prefix, region)))
+			return false;
+		this.#desired ??= this.#wanted();
+		for (const path of coveringPrefixes(prefix)) {
+			const hidden = this.#desired.get(path);
+			if (hidden !== undefined) return this.#ready.get(path) === hidden;
+		}
+		return false;
 	}
 
-	// An edit can replace several children by a parent, or the reverse.
-	// A SYNCED that arrived during the edit can only take effect here.
-	#release() {
-		for (const [prefix, scope] of this.#scopes) {
-			if (!this.#answered(prefix)) continue;
+	#release(scopes: Iterable<Scope> = this.#scopes.values()) {
+		if (this.#closing) return;
+		for (const scope of scopes) {
+			if (!this.#answered(scope.prefix)) continue;
 			for (const reader of scope.readers) reader.announced.synced();
 		}
 	}
@@ -335,7 +362,7 @@ export class Routed {
 		const scopes = this.#scopes;
 		this.#scopes = new Map();
 		this.#matching = undefined;
-		this.#unsynced.clear();
+		this.#ready.clear();
 		for (const scope of scopes.values()) {
 			for (const reader of scope.readers) reader.announced.close(err);
 		}
@@ -527,18 +554,17 @@ export class Routed {
 		for (const id of editing.remove) {
 			const asked = this.#asked.get(id);
 			if (asked) {
-				this.#unsynced.delete(asked.path);
+				this.#ready.delete(asked.path);
 				removed.push(asked.path);
 			}
 			this.#asked.delete(id);
 		}
 		// Whether a prefix in effect before the edit survives it: the peer's claims within one stay.
-		const survives = [...this.#asked.values()].some((asked) => asked.live);
+		const survives = [...this.#asked.values()].some((asked) => asked.state !== "pending");
 		for (const id of editing.add) {
 			const asked = this.#asked.get(id);
 			if (!asked) throw new Error("an added prefix");
-			asked.live = true;
-			this.#unsynced.add(asked.path);
+			asked.state = "live";
 		}
 		if (removed.length > 0) {
 			for (const [id, live] of [...this.#claims]) {
@@ -551,6 +577,8 @@ export class Routed {
 				if (within) this.#end(id, true);
 			}
 		}
+		this.#covered = editing.grant;
+		this.#widening = gained(this.#covered, this.#granted);
 		// What the readers want may have moved while the peer answered.
 		this.#send();
 	}
@@ -567,16 +595,17 @@ export class Routed {
 				break;
 			case "synced": {
 				const asked = this.#asked.get(msg.prefix);
-				if (!asked?.live) throw new ProtocolViolation(`SYNCED for unknown Prefix ID ${msg.prefix}`);
-				if (!this.#unsynced.delete(asked.path))
+				if (!asked || asked.state === "pending")
+					throw new ProtocolViolation(`SYNCED for unknown Prefix ID ${msg.prefix}`);
+				if (asked.state === "synced")
 					throw new ProtocolViolation(`duplicate SYNCED for Prefix ID ${msg.prefix}`);
+				asked.state = "synced";
+				if (this.#editing?.kind === "sent" && this.#editing.remove.has(msg.prefix)) break;
+				this.#ready.set(asked.path, asked.hidden);
 				// A grant may have changed before its signal callback ran.
 				this.#ask(false);
-				if (!this.#answered(asked.path)) break;
 				this.#matching ??= overlapping(this.#scopes);
-				for (const scope of this.#matching(asked.path)) {
-					for (const reader of scope.readers) reader.announced.synced();
-				}
+				this.#release(this.#matching(asked.path));
 				break;
 			}
 			case "request":

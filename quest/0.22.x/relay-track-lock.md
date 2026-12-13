@@ -56,4 +56,4 @@ after; `just bench-fanout` checks the single-threaded count did not grow.
 
 ## Related
 
-- [Performance audit](/quest/m3/audit-perf.md) - reruns the release pairing after the cut
+- [Performance audit](/quest/0.22.x/audit-perf.md) - reruns the release pairing after the cut

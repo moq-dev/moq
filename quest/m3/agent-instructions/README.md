@@ -23,4 +23,4 @@ Decided 2026-12-04 (maintainer, `/quest-plan`):
 
 ## Related
 
-- [Audit agent instructions](/quest/m3/audit-instructions.md) - recurring post-cut instructions audit
+- [Audit agent instructions](/quest/0.22.x/audit-instructions.md) - recurring post-cut instructions audit

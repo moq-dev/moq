@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Set the shared release minor, or check it without enforcing before the first cut."""
+"""Set or check the shared release minor (enforced from the first cut) and each Rust version group's minor."""
 
 import argparse
+import contextlib
 import json
 import re
 import subprocess
@@ -129,9 +130,16 @@ def packages(root, metadata=None):
     return result
 
 
-def eligible(packages, exemptions):
+def exemptions(config):
+    """Packages off the shared minor: named exemptions plus every Rust version group's members."""
+    named = {(ecosystem, name) for ecosystem, names in config["exemptions"].items() for name in names}
+    groups = config.get("groups", {}).get("rust", {})
+    return named | {("rust", name) for names in groups.values() for name in names}
+
+
+def eligible(packages, config):
     known = {p.key for p in packages}
-    exempt = {(ecosystem, name) for ecosystem, names in exemptions.items() for name in names}
+    exempt = exemptions(config)
     if stale := exempt - known:
         raise ValueError(f"exemptions name missing published packages: {sorted(stale)}")
     selected = {p.key for p in packages if p.key not in exempt and version(p.current)[:2] != (0, 0)}
@@ -166,21 +174,69 @@ def lock_version(root, package):
     return matches[0][1]
 
 
+def published_versions(metadata):
+    members = set(metadata["workspace_members"])
+    return {p["name"]: p["version"] for p in metadata["packages"] if p["id"] in members and p["publish"] != []}
+
+
+def check_groups(config, metadata, held=None):
+    """Each named group of Rust crates shares its own minor, off the shared one; patches stay independent.
+
+    `held` maps a group to its members' versions before another group's repair. Such a
+    group may keep its minor drift while its versions are unchanged, so drifted groups
+    can be repaired one at a time; every other error still fails.
+    """
+    held = held or {}
+    groups = config.get("groups", {})
+    if unknown := set(groups) - {"rust"}:
+        raise ValueError(f"version groups support only rust, got {sorted(unknown)}")
+    groups = groups.get("rust", {})
+    if not groups:
+        return
+    named = set(config["exemptions"].get("rust", []))
+    versions = published_versions(metadata)
+    names = [n for group in groups.values() for n in group]
+    errors = [f"{n} is in more than one version group" for n in sorted({n for n in names if names.count(n) > 1})]
+    remaining = {}
+    for group, names in sorted(groups.items()):
+        if not names:
+            errors.append(f"version group {group}: has no members")
+        elif missing := sorted(set(names) - set(versions)):
+            errors.append(f"version group {group}: names missing or unpublished crates {missing}")
+        elif listed := sorted(set(names) & named):
+            errors.append(f"version group {group}: drop {listed} from exemptions.rust; membership already exempts them")
+        elif len({".".join(versions[n].split(".")[:2]) for n in names}) != 1:
+            found = ", ".join(f"{n} {versions[n]}" for n in names)
+            drift = f"version group {group}: members must share a minor, found {found}"
+            if held.get(group) == {n: versions[n] for n in names}:
+                remaining[group] = f"{drift}; repair it next with just version --group {group}"
+            else:
+                errors.append(drift)
+    if errors:
+        raise ValueError("\n".join(errors))
+    for drift in remaining.values():
+        print(drift, file=sys.stderr)
+    print(f"version groups: {', '.join(sorted(set(groups) - set(remaining)))} each share a minor")
+
+
 # The release cycle's phase, which the API diff reads: `additive` denies breaks.
 PHASES = (None, "additive", "breaking")
 
 
-def check(root, config):
+def check(root, config, held=None):
     if config["phase"] not in PHASES:
         raise ValueError(f"invalid phase {config['phase']!r}: expected one of {PHASES}")
     minor = config["minor"]
+    metadata = cargo_metadata(root) if config.get("groups") or minor is not None else None
+    if config.get("groups"):
+        check_groups(config, metadata, held)
     if minor is None:
         print("shared version: disabled until the release cut runs just version")
         return
     if not re.fullmatch(r"0\.[1-9][0-9]*", minor):
         raise ValueError(f"invalid shared minor: {minor!r}")
-    inventory = packages(root)
-    selected = eligible(inventory, config["exemptions"])
+    inventory = packages(root, metadata)
+    selected = eligible(inventory, config)
     errors = []
     for p in selected:
         if ".".join(map(str, version(p.current)[:2])) != minor:
@@ -220,7 +276,7 @@ def bump(root, config, target):
     if major != 0 or minor == 0 or patch != 0:
         raise ValueError("a shared cut must be 0.MINOR.0 with a nonzero minor")
     metadata = cargo_metadata(root)
-    selected = eligible(packages(root, metadata), config["exemptions"])
+    selected = eligible(packages(root, metadata), config)
     if any(version(p.current) > (major, minor, patch) for p in selected):
         raise ValueError("the cut must not downgrade any package; choose a newer minor")
     # Prepare every text edit before release-plz mutates anything. Lockfile edits
@@ -245,54 +301,50 @@ def bump(root, config, target):
         path = root / path
         requirement = template.format(version=target, next_minor=minor + 1)
         edits[path] = replace(edits.get(path, path.read_text()), pattern, requirement)
-    rust = [p for p in selected if p.ecosystem == "rust"]
-    # Path dependents outside the workspace lock its versions too. Edit only those
-    # entries, as a resolve would need every dependency of those projects cached.
-    for lock in standalone_locks(root):
-        text = lock.read_text()
-        for p in rust:
-            pattern = rf'^\[\[package\]\]\nname = "{re.escape(p.name)}"\nversion = "([^"\n]+)"\n(?!source = )'
-            if re.search(pattern, text, re.MULTILINE):
-                text = replace(text, pattern, target)
-        if text != lock.read_text():
-            edits[lock] = text
-    # set-version renames the last release heading, including published history,
-    # and refuses crates without a changelog. Give it disposable changelogs;
-    # release-pr will generate the real entries from the committed cut later.
-    scratch = root / ".tmp"
-    scratch.mkdir(exist_ok=True)
-    paths = {root / "Cargo.toml", root / "Cargo.lock", root / "version.json", *edits, *standalone_locks(root)}
-    paths.update(Path(p["manifest_path"]) for p in metadata["packages"] if p["id"] in metadata["workspace_members"])
-    originals = {path: path.read_bytes() if path.exists() else None for path in paths}
-    try:
-        with tempfile.TemporaryDirectory(dir=scratch, prefix="version-") as temporary:
-            directory = Path(temporary)
-            config_path = directory / "release-plz.toml"
-            sections = []
-            for p in rust:
-                changelog = directory / f"{p.name}.md"
-                changelog.write_text(f"# Changelog\n\n## [{p.current}]\n")
-                sections.append(f'[[package]]\nname = "{p.name}"\nchangelog_path = {json.dumps(str(changelog))}\n')
-            config_path.write_text("\n".join(sections))
-            if rust:
-                # Older release-plz, such as a non-Nix one ahead on PATH, leaves versions unset without failing.
-                found = run(root, "release-plz", "--version").split()[-1]
-                if version(found) < (0, 4, 1):
-                    raise ValueError(f"release-plz {found} is older than 0.4.1; use the Nix dev shell's")
-                run(
-                    root,
-                    "release-plz",
-                    "set-version",
-                    "--config",
-                    str(config_path),
-                    *[f"{p.name}@{target}" for p in rust],
-                )
+    with restoring(root, metadata, edits):
+        set_rust(root, [p.name for p in selected if p.ecosystem == "rust"], target)
         for path, text in edits.items():
             path.write_text(text)
         config = {**config, "minor": f"{major}.{minor}"}
         check(root, config)
         # Activate enforcement only after every ecosystem passed validation.
         (root / "version.json").write_text(format_json(config))
+
+
+def bump_group(root, config, group, target):
+    major, minor, patch = version(target)
+    if patch != 0:
+        raise ValueError("a group's new minor must be MAJOR.MINOR.0")
+    names = config.get("groups", {}).get("rust", {}).get(group)
+    if names is None:
+        raise ValueError(f"no rust version group named {group!r}")
+    metadata = cargo_metadata(root)
+    current = {p["name"]: version(p["version"]) for p in metadata["packages"] if p["name"] in names}
+    if any(v[:2] > (major, minor) for v in current.values()):
+        raise ValueError(f"version group {group}: {target} must not be below any member's minor")
+    # Members already on the target minor keep their patch, so a drifted group can
+    # catch up to its newest member.
+    behind = sorted(n for n, v in current.items() if v[:2] < (major, minor))
+    if not behind:
+        raise ValueError(f"version group {group}: every member is already on {major}.{minor}")
+    # Other groups may already have drifted; each is repaired by its own run, so only
+    # their drift exactly as found here may remain, and the final check rejects it.
+    versions = published_versions(metadata)
+    groups = config["groups"]["rust"]
+    held = {g: {n: versions.get(n) for n in members} for g, members in groups.items() if g != group}
+    with restoring(root, metadata, {}):
+        set_rust(root, behind, target)
+        check(root, config, held)
+
+
+@contextlib.contextmanager
+def restoring(root, metadata, edits):
+    """Restore every file a version change can touch if it fails partway."""
+    paths = {root / "Cargo.toml", root / "Cargo.lock", root / "version.json", *edits, *standalone_locks(root)}
+    paths.update(Path(p["manifest_path"]) for p in metadata["packages"] if p["id"] in metadata["workspace_members"])
+    originals = {path: path.read_bytes() if path.exists() else None for path in paths}
+    try:
+        yield
     except BaseException:
         for path, original in originals.items():
             if original is None:
@@ -302,15 +354,48 @@ def bump(root, config, target):
         raise
 
 
+def set_rust(root, names, target):
+    """Set crate versions and every workspace requirement on them with release-plz."""
+    if not names:
+        return
+    # Older release-plz, such as a non-Nix one ahead on PATH, leaves versions unset without failing.
+    found = run(root, "release-plz", "--version").split()[-1]
+    if version(found) < (0, 4, 1):
+        raise ValueError(f"release-plz {found} is older than 0.4.1; use the Nix dev shell's")
+    # set-version otherwise renames the last release heading, including published
+    # history, and refuses crates without a changelog; release-pr writes entries later.
+    scratch = root / ".tmp"
+    scratch.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="version-") as temporary:
+        config_path = Path(temporary) / "release-plz.toml"
+        config_path.write_text("[workspace]\nchangelog_update = false\n")
+        run(root, "release-plz", "set-version", "--config", str(config_path), *[f"{n}@{target}" for n in names])
+    # Path dependents outside the workspace lock its versions too. Edit only those
+    # entries, as a resolve would need every dependency of those projects cached.
+    for lock in standalone_locks(root):
+        text = original = lock.read_text()
+        for name in names:
+            pattern = rf'^\[\[package\]\]\nname = "{re.escape(name)}"\nversion = "([^"\n]+)"\n(?!source = )'
+            if re.search(pattern, text, re.MULTILINE):
+                text = replace(text, pattern, target)
+        if text != original:
+            lock.write_text(text)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", nargs="?", help="0.MINOR.0 for a cut; omit to check")
+    parser.add_argument("--group", help="advance this Rust version group's lagging members to target's minor")
     parser.add_argument("--root", type=Path, default=ROOT, help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
         root = args.root.resolve()
         config = json.loads((root / "version.json").read_text())
-        if args.target:
+        if args.group:
+            if not args.target:
+                raise ValueError("--group needs a target version")
+            bump_group(root, config, args.group, args.target)
+        elif args.target:
             bump(root, config, args.target)
         else:
             check(root, config)

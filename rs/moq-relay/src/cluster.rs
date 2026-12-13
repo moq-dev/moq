@@ -4598,7 +4598,7 @@ mod tests {
 
 	/// Cache settings land on the one origin serving and stats share. A handle
 	/// cloned at construction stays on that origin.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn constructed_origin_keeps_cache_and_handles() {
 		let duration = Duration::from_secs(5);
 		let cache = crate::cache::Config {

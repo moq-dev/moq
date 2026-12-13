@@ -33,6 +33,10 @@ c-default: c-check
 c-check *args:
     {{ quote(justfile_directory() / "sh/c/check.sh") }} "$@"
 
+# Run the C package and probe under ASan, LSan, and UBSan on Linux.
+c-sanitize:
+    bash sh/sanitize.sh c
+
 # The documentation targets libmoq, whose header differs from the C package.
 c-doc-samples:
     just rs c-tests --syntax
@@ -63,6 +67,10 @@ cpp-default:
 cpp-check *args:
     python3 {{ quote(justfile_directory() / "sh/cpp/ffi.test.py") }}
     {{ quote(justfile_directory() / "sh/cpp/check.sh") }} "$@"
+
+# Run the C++ package and probe under ASan, LSan, and UBSan on Linux.
+cpp-sanitize:
+    bash sh/sanitize.sh cpp
 
 # Format the handwritten C++ with clang-format (.clang-format).
 [working-directory("cpp")]

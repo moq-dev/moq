@@ -6,8 +6,9 @@ name: Android
 # Linux job compiles them to nothing, and a moq-net change that breaks them
 # (a bitrate turning into a `bandwidth::Rate`, say) lands on main unnoticed.
 #
-# Outside Nix, unlike the merge queue: the dev shell has no NDK, and the GitHub
-# ubuntu image ships one that cargo-ndk finds through `ANDROID_NDK_HOME`. The
+# Outside Nix, unlike the merge queue: the default dev shell has no NDK, and the
+# GitHub ubuntu image ships one that cargo-ndk finds through `ANDROID_NDK_HOME`
+# (the version the opt-in `nix develop .#android` shell pinned for local runs). The
 # recipe is still `just rs android`, so a local run and this one compile the
 # same thing, and rust-toolchain.toml still pins the compiler.
 #

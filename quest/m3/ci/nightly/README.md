@@ -361,7 +361,7 @@ brotli 183,890 to 193,538) over the 5% day-over-day bound, two days of growth si
 job skipped. About 29.5 KB is `@moq/net` (`track`, the lite subscriber and publisher, `resume`)
 and 7.4 KB is `@moq/hang` (`health.js`, `util/aac.js`, the `cts` and `raw` containers), with no
 single culprit; the failed report is the next baseline. The trend (`js/hang` +20% since 11-18)
-went to the [cost audit](/quest/m3/audit-cost.md).
+went to the [cost audit](/quest/0.22.x/audit-cost.md).
 Today's run [46162157084](https://github.com/moq-dev/moq/actions/runs/46162157084) goes to the
 next triage; it already shows `kuic/wire` `wire_decode/padded/packets_64` +11.4% and a
 browser benchmark smoke `#writeFrame` error.
@@ -646,7 +646,7 @@ four crates; Drop).
   (`c0dd38ba69`). That change hands crate2nix builds their target features, so `rind` now builds its native backend.
   `libmoq.a`'s `rind` symbols went from 0.64 MB to 3.86 MB, almost all of it `rind::low::x86_64` replacing
   `rind::low::generic`. The faster crypto is intended. The next run compares against this point. The 30-day
-  comparison, which starts once 11-18's point is the anchor, belongs to [the cost audit](/quest/m3/audit-cost.md).
+  comparison, which starts once 11-18's point is the anchor, belongs to [the cost audit](/quest/0.22.x/audit-cost.md).
 
 Triaged 2026-12-04 (agent, scheduled /quest-plan run), from Nightly
 [47365344448](https://github.com/moq-dev/moq/actions/runs/47365344448) (`01c79c6a8a`, read while its release

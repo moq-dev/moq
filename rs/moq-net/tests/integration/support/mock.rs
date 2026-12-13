@@ -28,6 +28,15 @@ use moq_net::{
 
 use super::harness::now;
 
+// Latency runs on the same clock as the drivers, including paused Tokio in benches.
+fn deliver(task: impl Future<Output = ()> + Send + 'static) {
+	if kio::clock::sim::is_running() {
+		drop(kio::clock::sim::spawn(task));
+	} else {
+		drop(tokio::spawn(task));
+	}
+}
+
 /// One direction of a stream, shared by the knobs on its writer and its reader.
 #[derive(Default)]
 struct Line {
@@ -389,14 +398,13 @@ impl MockChunks {
 
 		let arrival = self.flight.as_ref().expect("flight set above").0;
 		if arrival > now() {
-			// Only a test sets a latency, so the flight lands on the simulated clock.
 			if self.landing != Some(arrival) {
 				self.landing = Some(arrival);
 				let waker = waiter.waker().clone();
-				drop(kio::clock::sim::spawn(async move {
+				deliver(async move {
 					kio::clock::sleep_until(arrival).await;
 					waker.wake();
-				}));
+				});
 			}
 			return Poll::Pending;
 		}
@@ -418,10 +426,10 @@ impl MockChunks {
 			poll::RecvStream::stop(&mut inner, code);
 			return;
 		}
-		drop(kio::clock::sim::spawn(async move {
+		deliver(async move {
 			kio::clock::sleep(latency).await;
 			poll::RecvStream::stop(&mut inner, code);
-		}));
+		});
 	}
 }
 

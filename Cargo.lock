@@ -3586,7 +3586,7 @@ dependencies = [
 
 [[package]]
 name = "kio-macros"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "kio",
  "proc-macro2",
@@ -3652,9 +3652,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-opus"
-version = "0.1.7"
+version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8c89bf5034f6fc3320b07fbca684cac062aa54573f60a0f1ef5a8ed7d66f8fb"
+checksum = "5f2b7e392a6d5036dc196929e54dc3428bd85c6e6431c7308e9e60e38d071281"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -3792,7 +3792,6 @@ dependencies = [
  "swole",
  "thiserror 2.0.21",
  "tinyvec",
- "tokio",
  "tracing",
  "tracing-subscriber",
  "workspace-hack",
@@ -4085,9 +4084,9 @@ dependencies = [
 
 [[package]]
 name = "memchr"
-version = "2.8.3"
+version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "memmap2"
@@ -7195,9 +7194,9 @@ dependencies = [
 
 [[package]]
 name = "rustls-pki-types"
-version = "1.15.1"
+version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f4925028c7eb5d1fcdaf196971378ed9d2c1c4efc7dc5d011256f76c99c0a96"
+checksum = "102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb"
 dependencies = [
  "zeroize",
 ]
@@ -8309,9 +8308,9 @@ dependencies = [
 
 [[package]]
 name = "sync_wrapper"
-version = "1.0.2"
+version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bf256ce5efdfa370213c1dabab5935a12e49f2c58d15e9eac2870d3b4f27263"
+checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
 dependencies = [
  "futures-core",
 ]
