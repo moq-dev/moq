@@ -16,6 +16,12 @@ Agent: m3, since quic-interop is signal-only and this is a bug fix in shipped co
 
 Public API: none. Wire: none.
 
+## Waiting
+
+- Maintainer: [The simulation](https://github.com/moq-dev/moq/pull/11517) accepts a new connection during drain. Corrupting every copy of the ClientHello prefix and every reply reproduces the small ACKs and timeout even on a fresh socket. How should we handle the nightly failure?
+  - Keep the routing regression test and verify the interop cell once the pinned runner is available (Recommended) - no routing failure reproduced and no handshake can finish without the missing bytes
+  - Investigate a change to handshake probing - this changes recovery policy and could send more traffic on a congested path
+
 ## Related
 
 - [Scheduled CI passes on main](/quest/0.22.0/ci/nightly/README.md) - the 12-02 triage that found it
