@@ -622,6 +622,9 @@ impl StreamsState {
 
 	/// End `id`, opened after a quiesce began with `code`: its writer sees it stopped, and only
 	/// its reset goes out, so the peer never reads a byte of it, a header included.
+	// Off the open path every connection runs: only a closing WebTransport session reaches it.
+	#[cold]
+	#[inline(never)]
 	pub(super) fn open_quiesced(&mut self, id: StreamId, code: VarInt, pending: &mut Retransmits) {
 		let max_data = self.max_send_data(id);
 		let send = self
