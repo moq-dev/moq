@@ -12,10 +12,10 @@ Decided 2026-12-13 (maintainer, `/quest-import` of [moq-dev/moq#11491](https://g
 
 Implementation guidance:
 
-- Move `Fanout` (from `js/publish/src/fanout.ts`) into `@moq/video` alongside a `latestFrame(effect, frames)` helper (which subscribes with `queue = 1`, holds one owned `VideoFrame`, closes superseded frames and the held frame on teardown, and returns a `Getter<VideoFrame | undefined>`). Re-export both from `@moq/video`, `@moq/publish`, and `@moq/watch` so existing `@moq/publish` imports stay backwards-compatible (`phase = "additive"`).
-- Expose `readonly frames: Fanout<VideoFrame>` on `Watch.Video.Decoder` (`js/watch/src/video/decoder.ts`), cloning each paced frame for active subscribers (zero extra clones when no subscriber is attached) and releasing cleanly on close, while keeping `out.frame` `@internal` for the built-in renderer and future worker boundary.
-- Document ownership and lifecycle guarantees (every frame from `Fanout.subscribe()` is owned by the reader and must be closed; `latestFrame()` owns and closes frames automatically while `effect` lives).
-- Add unit tests for `Watch.Video.Decoder.frames` (zero-subscriber overhead, multi-subscriber clone isolation, close cleanup) and `latestFrame()` (superseding closes old frames, abort/close cleans up, no leaked frames), plus `.d.ts` consumer verification (`stripInternal`).
+- Move `Fanout` (from `js/publish/src/fanout.ts`) into `@moq/video` alongside a `latestFrame(effect, frames)` helper (accepting either a `Fanout<VideoFrame>` or a `Getter<Fanout<VideoFrame> | undefined>`, subscribing with `queue = 1`, holding one owned `VideoFrame`, closing superseded frames and the held frame on teardown, and returning a `Getter<VideoFrame | undefined>`). Re-export both from `@moq/video`, `@moq/publish`, and `@moq/watch` so existing `@moq/publish` imports stay backwards-compatible (`phase = "additive"`).
+- Expose `readonly frames: Fanout<VideoFrame>` on `Watch.Video.Decoder` (`js/watch/src/video/decoder.ts`), backed by a decoder-owned stream that lives for the lifetime of the decoder across rendition switches (rather than ending on a track swap), cloning each paced frame for active subscribers (zero extra clones when no subscriber is attached) and closing on `Decoder.close()`, while keeping `out.frame` `@internal` for the built-in renderer and future worker boundary.
+- Document ownership and lifecycle guarantees (every frame from `Fanout.subscribe(effect)` is owned by the reader and must be closed; `latestFrame()` owns and closes frames automatically while `effect` lives; the `ReadableStream<VideoFrame>` returned by `subscribe()` is what can be transferred across a worker boundary).
+- Add unit tests for `Watch.Video.Decoder.frames` (zero-subscriber overhead, multi-subscriber clone isolation, survival across rendition switches, close cleanup) and `latestFrame()` (superseding closes old frames, abort/close cleans up, no leaked frames), plus `.d.ts` consumer verification (`stripInternal`).
 - Unblocks `moq-dev/hang.live`'s `quest/m2/adopt-moq-frame-api.md` once published/bumped.
 
 ## Closes
@@ -24,4 +24,4 @@ Implementation guidance:
 
 ## Related
 
-- [js/watch: playback runs in a worker, drawing to an OffscreenCanvas](/quest/m4/watch-worker.md) - owned `Fanout<VideoFrame>` streams stay transferable when decoding moves off the main thread
+- [js/watch: playback runs in a worker, drawing to an OffscreenCanvas](/quest/m4/watch-worker.md) - the owned `ReadableStream<VideoFrame>` returned by `subscribe()` stays transferable when decoding moves off the main thread

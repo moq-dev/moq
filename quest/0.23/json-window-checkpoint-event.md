@@ -2,7 +2,7 @@
 
 ## Goal
 
-`Window` consumers and decoders in both `moq-json` (Rust) and `@moq/json` (JS) deliver unseen records from a group checkpoint header (on initial join or post-gap recovery) as one atomic `Checkpoint` event variant, keeping live ops as single-record `Push` events and harmless group rolls silent, so callers can distinguish retained history from live updates without bypassing `Consumer`.
+`Window` consumers and decoders in both `moq-json` (Rust) and `@moq/json` (JS) deliver retained history on initial join and multi-record/discontinuous catch-up batches after a gap as one atomic `Checkpoint` event variant, while keeping live records (including single-record contiguous header rolls from `ops: false` producers such as `@moq/room` `Chat`) as `Push` events and harmless rolls silent, so callers can distinguish history/catch-up from live updates without bypassing `Consumer`.
 
 ## Plan
 
@@ -13,11 +13,12 @@ Decided 2026-12-13 (maintainer, `/quest-import` of [moq-dev/moq#11493](https://g
 Implementation guidance:
 
 - **Semantics (identical in Rust `rs/moq-json/src/window/decoder.rs` and JS `js/json/src/window/decoder.ts`)**:
-  - Live `Op::Push` frames still emit single-record `Event::Push { index, value }`; `Op::Pop` frames still emit `Event::Pop`.
+  - Live `Op::Push` frames emit single-record `Event::Push { index, value }`; `Op::Pop` frames emit `Event::Pop`.
   - Harmless group rolls where the header adds no unseen records (and no pops/skips) continue to emit nothing, so group rolls remain invisible to keeping-up readers.
-  - On initial join (first header) or post-gap recovery (header whose `end > delivered`), emit any `Pop` and `Skip` events for the gap followed by one atomic `Event::Checkpoint { index, records }` containing the non-empty unseen tail of the header's `records` starting at `index` (omitting `Checkpoint` when the unseen tail is empty, matching today's empty-header behavior and guaranteeing every `Checkpoint` is non-empty).
+  - Because `Encoder` also encodes live pushes as headers on cap/refresh rolls and when `ops: false` (such as `@moq/room`'s `Chat.Producer` in `js/room/src/chat.ts`), a subsequent header (`delivered` is already set) that emits no `Pop` (`offset == front`), no `Skip` (`start <= delivered`), and exactly one contiguous unseen record (`end == delivered + 1`) emits a normal `Event::Push { index, value }` rather than `Checkpoint`.
+  - Emit any `Pop` and `Skip` events for the header followed by one atomic `Event::Checkpoint { index, records }` (when the unseen tail is non-empty) in every other header case: on initial join (`delivered` was unset, even for a single retained record) or on post-gap recovery (`start > delivered`, `offset > front` alongside unseen records, or `end - delivered > 1`). Omit `Checkpoint` when the unseen tail is empty, matching today's empty-header behavior and guaranteeing every `Checkpoint` is non-empty.
   - Validate schema records in JS when delivering the `Checkpoint` event (still failing delivery permanently on invalid schema, matching existing contract).
-- Update `rs/moq-json` and `js/json` in the same PR (per cross-package sync rules), plus `@moq/room`'s `Chat` consumer if it wraps `Json.Window.Consumer`, cross-language test vectors, property tests, and API snapshots.
+- Update `rs/moq-json` and `js/json` in the same PR (per cross-package sync rules), update `@moq/room`'s `Chat.Consumer.next()` (`js/room/src/chat.ts`) so it validates every record in `event.checkpoint.records` is a string (not just `event.push.value`), and update cross-language test vectors, property tests, and API snapshots.
 - No wire format change; breaking public API change on `Event<T>`, so this runs once `0.23` opens `phase = "breaking"`.
 - Unblocks the `Window` portion of `moq-dev/hang.live`'s `quest/m2/adopt-moq-json-primitives.md` (which should drop its ephemeral-datagram expectation).
 
