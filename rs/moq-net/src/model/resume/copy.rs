@@ -397,7 +397,7 @@ impl Copy {
 	}
 
 	/// Whether group `key`, which this copy offers, fell `budget` behind on the serving copy,
-	/// once a switch replaced this one and it holds no group past `key` under its cap: the
+	/// once a switch replaced this one and it has no eligible successor under its cap: the
 	/// reader's next group past it is then the serving copy's, which this copy never gets, so
 	/// nothing here ages it out. One past it here is its successor, which this copy's own reads
 	/// judge it by, as one track's would. A backfill is judged by [`Self::lapsed`] alone: it fills
@@ -406,7 +406,7 @@ impl Copy {
 	pub(super) fn superseded(&self, key: u64, budget: Duration, serving: &Serving<'_>, waiter: &kio::Waiter) -> bool {
 		self.replaced
 			&& !self.fills
-			&& (self.track.key_after(key)).is_none_or(|next| self.end().is_some_and(|end| next >= end))
+			&& !matches!(&self.sub, Sub::Ready(sub) if sub.has_successor(key, self.end()))
 			&& serving.stale(key, budget, waiter)
 	}
 

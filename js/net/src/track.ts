@@ -6799,6 +6799,12 @@ export class Subscriber {
 			(subscriber.#state.closed.peek() !== undefined || subscriber.#complete()) &&
 			!hooks.hasUnreadGroup(subscriber, start, end, delivered);
 		hooks.awaitsFill = (subscriber) => subscriber.#fillWait;
+		hooks.hasSuccessor = (subscriber, key, cap) => {
+			const serving = subscriber.#resume?.serving();
+			if (serving) return hooks.hasSuccessor(serving, key, cap);
+			const end = subscriber.#cursor.peek().end;
+			return subscriber.#arrival(key, end === undefined ? cap : min(end, cap)) !== undefined;
+		};
 		hooks.staleAt = (subscriber, key, fetched, within) => {
 			const serving = subscriber.#resume?.serving();
 			if (serving) return hooks.staleAt(serving, key, fetched, within);

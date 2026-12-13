@@ -2468,6 +2468,31 @@ async fn a_held_header_ages_out_while_the_reader_pauses() {
 	assert_eq!(drain(&mut sub, false), [2], "a held header outlived the budget");
 }
 
+/// A fetched group raises the switch boundary but never joins the live arrivals.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_held_header_ages_out_past_a_fetched_group() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = received_copy();
+	let dynamic = a.requests();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&logical, Duration::from_secs(2));
+	write(&a, 0);
+	assert_eq!(drain(&mut sub, false), [0]);
+	let _header = a.create_empty(group::Info { start: 1 }).unwrap();
+	let fetching = a.consume().fetch_group(2, None);
+	let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
+	request.accept(None).unwrap().unwrap().finish().unwrap();
+	let _fetched = fetching.now_or_never().unwrap().unwrap();
+
+	let b = copy();
+	routes.serve(b.consume());
+	write(&b, 3);
+	kio::clock::sleep(Duration::from_secs(3)).await;
+	assert_eq!(drain(&mut sub, false), [3]);
+}
+
 /// The successor's arrival is on the serving track behind the inner front.
 #[kio::test]
 async fn a_held_header_ages_out_behind_a_nested_front() {

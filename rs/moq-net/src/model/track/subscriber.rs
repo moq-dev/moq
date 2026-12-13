@@ -1708,6 +1708,14 @@ impl Subscriber {
 		}
 	}
 
+	/// Whether a successor below the copy's cap starts this reader's wall clock for `key`.
+	pub(in super::super) fn has_successor(&self, key: u64, cap: Option<u64>) -> bool {
+		match &self.inner {
+			Inner::Plain(cursor) => cursor.state.read().arrival(key, &cursor.servable.below(cap)).is_some(),
+			Inner::Resume(resume, _) => resume.has_successor(key, cap),
+		}
+	}
+
 	/// Which groups this subscriber may still hand out, judged against one staleness verdict
 	/// taken now, so a walk over many keys resolves the edge once; see [`Taking::may_take`].
 	pub(in super::super) fn taking(&self) -> Taking<'_> {

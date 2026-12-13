@@ -519,6 +519,14 @@ impl Subscriber {
 		serving.map_or(end, |serving| serving.span_end(end))
 	}
 
+	/// A nested front judges expiry on its serving copy.
+	pub(in super::super) fn has_successor(&self, key: u64, cap: Option<u64>) -> bool {
+		self.reader()
+			.copies
+			.last()
+			.is_some_and(|copy| matches!(&copy.sub, Sub::Ready(sub) if sub.has_successor(key, cap)))
+	}
+
 	/// The freshness bound the serving copy holds its readers to; see
 	/// [`track::Subscriber::max_age_bound`].
 	pub(in super::super) fn max_age_bound(&self) -> Option<std::time::Duration> {

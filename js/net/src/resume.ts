@@ -2567,7 +2567,7 @@ class Reader implements ResumeSource {
 
 	/**
 	 * Whether group `key`, which `copy` offers, fell behind on the serving copy, once a switch
-	 * replaced `copy` and it holds no group past `key` under its bound: the reader's next group past
+	 * replaced `copy` and it has no eligible successor under its bound: the reader's next group past
 	 * it is then the serving copy's, which `copy` never gets, so nothing there ages it out. One past
 	 * it on `copy` is its successor, which `copy`'s own reads judge it by, as one track's would.
 	 * Judged within the reader's window and cap, under its budget for `key`, or `within`
@@ -2577,7 +2577,7 @@ class Reader implements ResumeSource {
 	 */
 	#superseded(copy: Copy, key: bigint, within?: number): boolean {
 		if (!copy.replaced || copy.fills) return false;
-		if (hooks.landed(copy.sub, key + 1n, copyEnd(copy) ?? UNBOUNDED) !== undefined) return false;
+		if (hooks.hasSuccessor(copy.sub, key, copyEnd(copy) ?? UNBOUNDED)) return false;
 		return this.#staleOnServing(copy, key, within);
 	}
 

@@ -547,6 +547,34 @@ test("a held header ages out while the reader pauses", async () => {
 	expect(drain(sub)).toEqual([2n]);
 });
 
+test("a held header ages out after its local successor aborts", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const sources = [new BroadcastProducer(), new BroadcastProducer()];
+	const handles = sources.map((source) => source.consume());
+	const [ta, tb] = sources.map(copy);
+	front.serve(handles[0]);
+	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.secs(2) } }));
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		for (const handle of handles) handle.close();
+		for (const source of sources) source.close();
+	});
+	await clock.advance(Duration.ZERO);
+	ta.write(0n);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([0n]);
+	ta.write(1n, 0, false);
+	const next = ta.write(2n, 0, false);
+	front.serve(handles[1]);
+	await clock.advance(Duration.ZERO);
+	hooks.abortGroup(next, new StreamError(StreamCode.Cancel));
+	tb.write(3n);
+	await clock.advance(Duration.secs(3));
+	expect(drain(sub)).toEqual([3n]);
+});
+
 test("a held header ages out behind a nested front", async () => {
 	const { clock } = manual();
 	const front = new Front();
