@@ -781,8 +781,14 @@ Release-gating blockers filed in `quest/0/`:
 - [ARM `vst3.rs` clippy casts and `test_plugins` fixture](/quest/0/vst3-arm-casts-and-fixture.md): culprit [moq-dev/moq#11026](https://github.com/moq-dev/moq/pull/11026), breaking `Gate`, `features / Features (rs features lint)`, and `features / Features (rs features test)` (leaving 11,944/14,881 tests unexecuted).
 - [`kio::order::acquire` unused type parameter under `--release`](/quest/0/kio-order-release-warning.md): culprit [moq-dev/moq#10993](https://github.com/moq-dev/moq/pull/10993), breaking `x11 / SHM and GetImage`.
 - [`api-diff` failures on `moq-net`, `moq-tokio`, and `@moq/net`](/quest/0/api-diff-additive-breaks.md): breaking `api-diff / Public API` (genuine additive-phase breaks including `ClaimShape`, `fuzz::evict`, and `@moq/net` `Connection.Session.consumeBroadcast`, plus rustdoc-JSON moved-type verification).
-- `Media (firefox player)`: the Chromium publisher rejected the 24 kHz Opus track before listing it. The `media-firefox` log shows 156 input samples of pre-skip versus 312 at 48 kHz. Firefox suspended while idle. `just test media --media-engines firefox --media-cases audio-format` reproduced the failure on main and followed the new 24 kHz track within the same four-second window on [moq-dev/moq#11512](https://github.com/moq-dev/moq/pull/11512).
+- [Chromium input-rate Opus pre-skip](/quest/0/browser-opus-preskip-rate.md) blocks `Media (firefox player)`.
 - [`TS long recovery` `export error: Lag` panic](/quest/0/ts-long-recovery-lag.md): consecutive scheduled `ts.yml` failures on `long_faults_hold_their_latency` plus missing `Upload failure artifacts` path.
+
+The `media-firefox` lifecycle log (lines 710–711) shows the Chromium publisher rejecting the 24 kHz track before listing it.
+Its 156 samples of pre-skip equal 312 at 48 kHz. With no audio config, the stalled player suspends its idle graph
+(`js/watch/src/audio/decoder.ts`, `#idle` and `#runEnabled`).
+`just test media --media-engines firefox --media-cases audio-format` reproduced the failure on main.
+On [moq-dev/moq#11512](https://github.com/moq-dev/moq/pull/11512), Firefox followed the new 24 kHz track within the same four-second window and passed the playback check.
 
 Owned elsewhere:
 - `platform / macOS`: failed in `Rust cache` on B2 `503 Service Unavailable (SlowDown)`: [mbx-doctor-throttled](/quest/0.22.0/ci/mbx-doctor-throttled.md).
