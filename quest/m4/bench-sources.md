@@ -25,7 +25,7 @@ through the same input format; the sources decided with the maintainer on
 
 A source joins as a `bench-*` artifact with a recorded outcome, which the
 benchmark-site job collects. The paired nightly comparison publishes beside the
-table from the same `gh-pages` branch (`bench/paired.json`); a new Rust source
+table from the same Pages bucket (`site/bench/paired.json`); a new Rust source
 joins it through `just gh benchmark-report rust`.
 
 Public API: none. Wire: none.

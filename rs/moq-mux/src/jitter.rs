@@ -679,6 +679,14 @@ pub(crate) struct Engine<K, T> {
 	failed: Option<Error>,
 }
 
+/// How long a lag must keep growing through one hold after another, at the least, before
+/// [`Buffer::push`] fails with [`Error::Lag`]: twice the delay, so a source falling behind
+/// without end fails a few holds in, but no less than two steering steps, so a burst of
+/// congestion lasting seconds at a small delay drops what it made late and recovers.
+fn growth(delay: Duration) -> Duration {
+	(2 * delay).max(2 * STEER)
+}
+
 /// How often the clock is steered, in our time: long enough that the floor covers a
 /// group's worth of frames sent ahead by different amounts.
 const STEER: Duration = Duration::from_secs(2);
@@ -935,11 +943,12 @@ struct Suspect {
 	latest: f64,
 	/// How far its latest frame lagged the one before the step, in seconds.
 	lag: f64,
-	/// Its last hold a late frame opened found the lag growing ([`Verdict::Growth`]): a next
-	/// hold that grows on it is a source falling further behind without end, which no clock
-	/// fixes. Whatever ends the suspicion ends this with it, and another track's steering
-	/// clears nothing.
-	grew: bool,
+	/// When its unbroken run of holds that each found the lag growing ([`Verdict::Growth`])
+	/// began, while the last hold did. Growth unbroken for [`growth`] is
+	/// a source falling further behind without end, which no clock fixes; a shorter run is a
+	/// burst of congestion the track recovers from. Whatever ends the suspicion ends this with
+	/// it, and another track's steering clears nothing.
+	growing: Option<Instant>,
 }
 
 impl<K> Default for Steer<K> {
@@ -1414,8 +1423,9 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		// lagging the step, so the source kept sending and only the tracks it holds fell
 		// behind; or the clock has not steered since it was re-acquired for the last lag. A lag
 		// that grows through a hold on a track whose last hold it grew through too, the track not
-		// having caught up between them, fails too: the source falls further behind without end,
-		// and each hold would drop it all.
+		// having caught up between them, fails too once that growth has gone on for
+		// [`growth`]: the source falls further behind without end, and each hold would drop it
+		// all.
 		if let (Opened::Lag(_), Some(clock)) = (&acquire.opened, self.clock) {
 			let fresh_on_time = (self.deadline(&clock, fresh.decode).max(fresh.deadline_floor))
 				.is_some_and(|deadline| deadline >= fresh.arrived);
@@ -1432,10 +1442,13 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			};
 			if verdict != Verdict::Pause || kept_sending || clock.resynced {
 				let grew = verdict == Verdict::Growth;
-				let again = grew
-					&& (acquire.tracks.keys())
-						.any(|key| self.steer.suspect.get(key).is_some_and(|suspect| suspect.grew));
-				if verdict == Verdict::Pause || again {
+				let floor = growth(self.delay);
+				let sustained = grew
+					&& (acquire.tracks.keys()).any(|key| {
+						(self.steer.suspect.get(key).and_then(|suspect| suspect.growing))
+							.is_some_and(|began| kio::clock::now().saturating_duration_since(began) >= floor)
+					});
+				if verdict == Verdict::Pause || sustained {
 					self.failed = Some(Error::Lag);
 				}
 				self.settle(acquire, clock, grew);
@@ -1486,8 +1499,8 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// Queue what a late frame's acquisition held back on the `clock` it was opened on, dropping
 	/// what is late there. A track whose last frame held still lags the step stays suspected
 	/// from its frame before it, so its next frames are judged against that again and kept out
-	/// of the fit, rather than taken as the track's new phase, and keeps whether the hold
-	/// found its lag growing.
+	/// of the fit, rather than taken as the track's new phase, and keeps when its unbroken run
+	/// of growing holds began, or ends it when this hold did not grow.
 	fn settle(&mut self, acquire: Acquire<K, T>, clock: Clock, grew: bool) {
 		let Opened::Lag(from) = acquire.opened else {
 			unreachable!("only a late frame's acquisition settles back on its clock");
@@ -1522,11 +1535,11 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 				since: latest,
 				latest,
 				lag,
-				grew,
+				growing: None,
 			});
 			suspect.latest = latest;
 			suspect.lag = lag;
-			suspect.grew = grew;
+			suspect.growing = grew.then(|| suspect.growing.unwrap_or(acquire.since));
 		}
 	}
 
@@ -1864,7 +1877,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 						since: now,
 						latest: now,
 						lag: lag(track.arrived, track.decode),
-						grew: false,
+						growing: None,
 					};
 					self.steer.suspect.insert(key.clone(), suspect);
 				}
@@ -4314,7 +4327,66 @@ mod tests {
 			run.err,
 			run.dropped
 		);
-		// Within the second growing hold: before 30 s of media went in.
+		// Within a few growing holds: before 30 s of media went in.
+		assert!(run.pushed < 2 * 10 * 30, "failed only after {} frames", run.pushed);
+	}
+
+	/// A path congested for 2 s of every 20 behind a drop-tail queue holding two delays, as
+	/// `ts-recovery`'s bottleneck: each burst's lag grows through several 500 ms holds in a
+	/// row, then drains. That is congestion, not a source falling behind without end: each
+	/// burst drops what it made late and the export carries on on its clock.
+	#[tokio::test(start_paused = true)]
+	async fn a_lag_growing_through_a_congestion_burst_carries_on() {
+		let delay = Duration::from_millis(500);
+		let run = paced(
+			delay,
+			10.0,
+			0.0,
+			120.0,
+			|_, sent| {
+				let into = sent % 20.0;
+				match into {
+					_ if !(17.0..21.0).contains(&into) => 0.0,
+					// A keyframe's burst fills the queue past the delay at once, and then only
+					// half the media's pace gets through.
+					_ if into < 19.0 => 0.6 + (into - 17.0) * 0.5,
+					// Then it drains at twice the media's pace.
+					_ => (1.6 - (into - 19.0)).max(0.0),
+				}
+			},
+			|_, _| 0.0,
+		)
+		.await;
+		assert!(run.err.is_none(), "{:?}, {} dropped", run.err, run.dropped);
+		assert!(run.dropped > 0, "the congestion dropped nothing");
+		assert_eq!(run.backward, 0, "frames went out of decode order");
+		assert!(run.out.is_sorted(), "a generation went out after the next");
+		let held = 2 * ((delay.as_secs_f64() * 10.0).ceil() as usize + 1);
+		assert!(run.out.len() + held + run.dropped as usize >= run.pushed);
+	}
+
+	/// The same 500 ms delay under a feed that resumes at 90 % of its media's pace: its lag
+	/// grows on past any congestion burst, and the export still fails.
+	#[tokio::test(start_paused = true)]
+	async fn a_lag_that_keeps_growing_fails_at_a_small_delay() {
+		let run = paced(
+			Duration::from_millis(500),
+			10.0,
+			0.0,
+			120.0,
+			|_, sent| match sent >= 20.0 {
+				true => 0.75 + (sent - 20.0) / 9.0,
+				false => 0.0,
+			},
+			|_, _| 0.0,
+		)
+		.await;
+		assert!(
+			matches!(run.err, Some(Error::Lag)),
+			"{:?}, {} dropped",
+			run.err,
+			run.dropped
+		);
 		assert!(run.pushed < 2 * 10 * 30, "failed only after {} frames", run.pushed);
 	}
 

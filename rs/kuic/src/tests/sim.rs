@@ -668,3 +668,38 @@ fn check_priority(sends: &[Sending], recvs: &[Receiving]) -> Result<(), TestCase
 	}
 	Ok(())
 }
+
+#[test]
+fn reconnect_during_drain() {
+	let _guard = subscribe();
+	// Split the ClientHello over two Initials, as with a hybrid key share.
+	let alpn: Vec<Vec<u8>> = (0..4).map(|i| vec![b'a' + i; 255]).collect();
+	let server = server::Config::new(Arc::new(server_crypto_with_alpn(alpn.clone())));
+	let mut pair = Pair::new(Default::default(), server);
+	let config = client::Config::new(Arc::new(client_crypto_with_alpn(alpn)));
+	let (client, server) = pair.connect_with(config.clone());
+	let now = pair.time;
+	pair.client_conn_mut(client).close(now, VarInt(0), String::new());
+	pair.drive_client();
+	pair.drive_server();
+	assert!(pair.server_conn_mut(server).is_closed());
+	assert!(!pair.server_conn_mut(server).is_drained());
+
+	let next = pair.begin_connect(config);
+	pair.drive_client();
+	// Only the tail arrives intact. Its ACK is corrupt too, so the client retries
+	// with the original destination ID after the old connection drains.
+	*pair.server.inbound[0].2.last_mut().unwrap() ^= 1;
+	pair.drive_server();
+	if pair.client.inbound.is_empty() {
+		pair.time = pair.client.next_wakeup().unwrap();
+		pair.drive_client();
+		pair.drive_server();
+	}
+	let accepted = pair.server.assert_accept();
+	assert_ne!(accepted, server);
+	*pair.client.inbound[0].2.last_mut().unwrap() ^= 1;
+	pair.drive();
+	pair.server.assert_no_accept();
+	pair.finish_connect(next, accepted);
+}

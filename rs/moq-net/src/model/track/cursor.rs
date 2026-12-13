@@ -3092,15 +3092,17 @@ impl Cursor {
 	}
 
 	/// The next group a fill answered for this cursor in `order`, cached and not handed out
-	/// yet, asking again for any evicted before it got to them.
+	/// yet. One evicted before it got to it lapses, asked again once it is the front.
 	pub(super) fn next_filled(&mut self, order: Order) -> Option<group::Handle> {
 		let misses = self.misses.as_mut().filter(|misses| misses.has_filled())?;
-		let (mut lost, mut given_up) = (RangeSet::new(), Vec::new());
-		let group = misses.next_filled(&self.state.read(), order, &mut lost, &mut given_up);
-		if !lost.is_empty() {
+		let mut given_up = Vec::new();
+		let group = misses.next_filled(&self.state.read(), order, &mut given_up);
+		// Asked with the subscription's order now, which picks the front.
+		let asking = asking(&self.subscription, self.key_order);
+		misses.update(&asking);
+		if misses.can_promote() {
 			let fills = self.state.read().cache_state().fills.clone();
-			let asking = asking(&self.subscription, self.key_order);
-			misses.ask(&self.state, &fills, &lost, &asking, &mut given_up);
+			misses.ask(&self.state, &fills, &RangeSet::new(), &asking, &mut given_up);
 		}
 		if self.drops.is_some() {
 			for (run, hole) in given_up {
@@ -3745,6 +3747,15 @@ impl Cursor {
 				// group's latest observed content.
 				self.seek_pending
 					.insert(group.start, (group.content(), drift.named_for(group.start, stale)));
+				// Stepped over, a fill's answer is no longer the front: a group lapsed past it
+				// is asked again. A wider budget finds it in the cache, or misses it afresh.
+				if let Some(misses) = &mut self.misses {
+					misses.take_filled(group.start);
+					// Probe again before parking: nothing can wake us for an unasked refill.
+					if misses.can_promote() {
+						return Poll::Ready(Ok(Walked::Again));
+					}
+				}
 				floor = group.start.saturating_add(1);
 				continue;
 			}
