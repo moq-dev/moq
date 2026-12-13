@@ -484,6 +484,39 @@ describe.each([Lite.ALPN_07])("%s", (protocol) => {
 		server.abort();
 	});
 
+	test("a session-gone reset after a grant keeps it for the close to end", async () => {
+		// A browser hears a closing WebTransport session's streams reset with WT_SESSION_GONE,
+		// reported as code 0, before the close itself arrives.
+		const gone = new StreamError(0 as StreamCode, {
+			cause: Object.assign(new Error("session gone"), { source: "stream", streamErrorCode: 0 }),
+		});
+		// Each side presents its own credential: every stream's first reply is real, the next is gone.
+		const original = LiteAuthWire.prototype.read;
+		const replied = new Set<Stream>();
+		const read = spyOn(LiteAuthWire.prototype, "read").mockImplementation(function (
+			this: LiteAuthWire,
+			stream: Stream,
+		) {
+			if (replied.has(stream)) return Promise.reject(gone);
+			replied.add(stream);
+			return original.call(this, stream);
+		});
+		const warned = spyOn(console, "warn").mockImplementation(() => {});
+		const { client, server } = await connect({ publish: new OriginProducer(), protocol });
+		try {
+			await settles(() => replied.size === 2);
+			for (let i = 0; i < 10; i++) await yieldNow();
+			// Not ended as a revocation: a publication is not judged against an emptied grant.
+			expect(wireOf(client).auth.grant.peek()?.publish.size).toBeGreaterThan(0);
+			expect(warned.mock.calls.some(([first]) => first === "auth token ended")).toBe(false);
+		} finally {
+			read.mockRestore();
+			warned.mockRestore();
+			client.abort();
+			server.abort();
+		}
+	});
+
 	test("a request waits for its token and survives union renewal", async () => {
 		const clock = new Manual();
 		const installed = clock.install();

@@ -101,6 +101,8 @@ export interface AuthWire {
 	refuse(stream: Stream, code: SessionCode, reason: string): Promise<void>;
 	/** End the stream telling the presenter its token or grant cannot be answered here. */
 	unsupported(stream: Stream, reason: string): Promise<void>;
+	/** Whether `err` may be the peer's whole session going away rather than the stream alone. */
+	gone(err: unknown): boolean;
 }
 
 /** The paths any of `grants` allows. Reduced once over all of them, not pairwise. */
@@ -1071,6 +1073,14 @@ export class AuthSession {
 				// abandoned it would hold the stream's credit until the session ends.
 				presented.stream?.abort(cancel());
 				closed = transportClosed(err);
+				// A browser hears a closing session's streams reset before the close itself, the
+				// same as a peer's code-0 reset. A session's own handle would end the token and
+				// empty the grant before the close arrives, so it keeps the grant for the session's
+				// close to end instead. Before any reply, a reset is a peer that predates AUTH.
+				if (answered && this.#state.own && !presented.withdrawn && !presented.ended && wire.gone(err)) {
+					presented.stream = undefined;
+					return;
+				}
 				if (presented.withdrawn || presented.ended) {
 					result = null;
 				} else if (!answered && err instanceof StreamError) {
