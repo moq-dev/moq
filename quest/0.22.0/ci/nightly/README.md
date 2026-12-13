@@ -591,7 +591,7 @@ New children (outside m0, by the questline's routing):
 - Miri through `Prefetch`'s own module: `Tests (rs miri)` timed out, with each of `model::group::`'s 101 tests loading moq-net under Miri for about 60 seconds.
 - the supplemental benchmarks' split ([moq-dev/moq#11048](https://github.com/moq-dev/moq/pull/11048)): timed out two minutes short, a repeat of 11-25.
 - [lite-07 stream-credit fetches](/quest/0.22.0/interop-green/stream-credit-fetch.md): Interop's lite-07 cells in both browsers fetched stopped groups as `NotFound`, new since 11-30's `87254a8bf0`.
-- [kuic on a reused address](/quest/0.22.0/kuic-reused-tuple.md): quic-interop's kuic-to-kuic `handshakecorruption`, where the server handed a new connection's Initials to the connection it had just closed on the same 4-tuple.
+- [kuic on a reused address](https://github.com/moq-dev/moq/pull/11517) timed out in kuic-to-kuic `handshakecorruption`. Simulation confirmed the server accepts a fresh connection ID during drain. The next seven retained self-pair runs passed.
 
 Owned elsewhere:
 - `Verus proofs`, `rs/moq-net/verify-verus/Cargo.lock` still at kio 0.6.2 after [moq-dev/moq#10053](https://github.com/moq-dev/moq/pull/10053): [moq-dev/moq#10268](https://github.com/moq-dev/moq/pull/10268), open and ready.
@@ -789,5 +789,5 @@ Owned elsewhere:
 
 Signal-only failures in run `49036477014` (not release blockers; separated by [nightly-split-signal](/quest/0.22.0/ci/nightly-split-signal.md)):
 - 8 benchmark jobs (`Rust bench targets`, `Rust shared bench targets`, `Relay session benchmarks`, `Rust benchmark tests`, `moq-net session benchmarks`, `moq-net track benchmarks`, `Rust supplemental benchmarks`, `Binding benchmark runners`), partially covered by open children in this epic and B2/release-build issues; re-triage after the `kio` release warning and `nightly-split-signal` land.
-- 5 `quic-interop` peers (`kuic`, `ngtcp2`, `quiche`, `quic-go`, `quinn`): signal-only, re-triage once separated into `nightly-signal.yml`.
+- 5 `quic-interop` peers (`kuic`, `ngtcp2`, `quiche`, `quic-go`, `quinn`): [restore the runner fetch](/quest/0.22.0/ci/nightly/quic-interop-runner.md).
 - 2 time-based audits (`Nightly (Audit)` and `Nightly (Go audit)`).
