@@ -88,42 +88,66 @@ let
     _: c: lib.nameValuePair (key c) (c.resolvedDefaultFeatures or null)
   ) generated.internal.crates;
 
-  # Crates the host runs or links natively: proc macros, build scripts'
-  # dependencies, and everything those depend on. crate2nix gives a crate one
-  # derivation for both sides of a native build, so these need machine code.
-  # Every other dependency is only ever read by the root's LTO.
-  hostKeys =
-    let
-      configs = generated.internal.crates;
-      deps = c: map (d: d.packageId) ((c.dependencies or [ ]) ++ (c.buildDependencies or [ ]));
-      seeds = lib.concatLists (
-        lib.mapAttrsToList (
-          id: c: map (d: d.packageId) (c.buildDependencies or [ ]) ++ lib.optional (c.procMacro or false) id
-        ) configs
-      );
-      ids = builtins.genericClosure {
-        startSet = map (id: { key = id; }) seeds;
-        operator = { key }: map (id: { key = id; }) (deps configs.${key});
-      };
-    in
-    lib.genAttrs (map (i: key configs.${i.key}) ids) (_: true);
+  # rs/Cargo.nix builds proc macros, build scripts' dependencies, and what
+  # those depend on from `pkgs.buildPackages`, and the rest from `pkgs`. On a
+  # native build both are the same set, so a crate the host and target both use
+  # would be one derivation; tag the build side so `profile` builds the host
+  # copy apart, as cargo does. Its own buildPackages stays tagged.
+  hostPkgs = pkgs.buildPackages // {
+    moqHost = true;
+    buildPackages = hostPkgs;
+  };
+  targetPkgs = pkgs // {
+    buildPackages = hostPkgs;
+  };
+
+  # buildRustCrate names a crate's rlib by its name, version, features, and
+  # dependencies, but not its profile, so the host and target copies of a crate
+  # share a file name. It also hands a crate every transitive dependency of its
+  # proc macros, which would put host copies beside target ones in its
+  # target/deps, where one shadows the other. rustc loads a proc macro without
+  # its dependencies, so a proc macro passes none on. buildRustCrate reads a
+  # dependency's completeDeps through lib.getLib, so this patches that too.
+  hideProcMacroDeps =
+    crate: drv:
+    if crate.procMacro or false then
+      drv
+      // {
+        completeDeps = [ ];
+        lib = drv.lib // {
+          completeDeps = [ ];
+        };
+      }
+    else
+      drv;
+
+  # cargo's release build-override. Opt-level 0 alone would turn on rustc's
+  # debug assertions and overflow checks, which the release profile keeps off.
+  buildOverride = [
+    "-C opt-level=0"
+    "-C debug-assertions=off"
+    "-C overflow-checks=off"
+  ];
 
   # Cargo.toml's `[profile.release]`, which buildRustCrate does not read:
   # codegen-units 1, and fat LTO and stripped symbols on the final artifact.
-  # Like cargo under fat LTO, a crate only the final link reads compiles to
-  # LLVM bitcode alone, and build scripts and proc macros (cargo's
-  # build-override) to unoptimized machine code. Every non-root crate is the
-  # same derivation in each package whose features resolve it the same way.
+  # Like cargo under fat LTO, a target crate only the final link reads
+  # compiles to LLVM bitcode alone, and host crates (cargo's build-override)
+  # to unoptimized machine code. Every non-root crate is the same derivation
+  # in each package whose features resolve it the same way.
   profile =
     {
       root,
       rustflags,
       rootAttrs,
+      host,
     }:
     crate:
+    assert lib.assertMsg (
+      crate.procMacro or false -> host
+    ) "nix/crates.nix: proc macro ${key crate} reached the target side";
     let
       isRoot = crate.crateName == root;
-      host = crate.procMacro or false;
       local = lib.isPath crate.src || crate.src ? origSrc;
       resolved = cargoFeatures.${key crate} or null;
       # As cargo does, LTO a library only when all its crate types allow it
@@ -132,7 +156,7 @@ let
       # type links only its binaries.
       rootTypes = generated.internal.crates.${root}.type or null;
       libLto = rootTypes != null && lib.all (t: t == "staticlib" || t == "cdylib") rootTypes;
-      bitcode = (rootTypes == null || libLto) && !isRoot && !(hostKeys ? ${key crate});
+      bitcode = (rootTypes == null || libLto) && !isRoot && !host;
     in
     buildRustCrate (
       crate
@@ -144,9 +168,9 @@ let
         extraRustcOpts =
           lib.filter (o: !lib.hasPrefix "-C target-feature=" o) (crate.extraRustcOpts or [ ])
           ++ rustflags
-          ++ lib.optional host "-C opt-level=0"
+          ++ lib.optionals host buildOverride
           ++ lib.optional bitcode "-C linker-plugin-lto";
-        extraRustcOptsForBuildRs = rustflags ++ [ "-C opt-level=0" ];
+        extraRustcOptsForBuildRs = rustflags ++ buildOverride;
         # Cargo exports this to build scripts; buildRustCrate does not.
         CARGO_CFG_TARGET_FEATURE = lib.concatStringsSep "," targetFeatures;
       }
@@ -214,8 +238,16 @@ in
     let
       drv =
         (import ../rs/Cargo.nix {
-          inherit pkgs targetFeatures;
-          buildRustCrateForPkgs = _: profile { inherit root rustflags rootAttrs; };
+          inherit targetFeatures;
+          pkgs = targetPkgs;
+          buildRustCrateForPkgs =
+            p: crate:
+            hideProcMacroDeps crate (
+              profile {
+                inherit root rustflags rootAttrs;
+                host = p.moqHost or false;
+              } crate
+            );
         }).workspaceMembers.${root}.build.override
           { features = [ "default" ] ++ features; };
     in

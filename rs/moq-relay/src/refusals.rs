@@ -17,7 +17,7 @@ impl From<&auth::Error> for RefusalKind {
 				_ => RefusalKind::Refused,
 			},
 			auth::Error::Unavailable(_) => RefusalKind::Unavailable,
-			auth::Error::Forbidden(_) => RefusalKind::Forbidden,
+			auth::Error::Forbidden(_) | auth::Error::Unenforced { .. } => RefusalKind::Forbidden,
 			auth::Error::Request(_) => RefusalKind::Request,
 		}
 	}
@@ -59,23 +59,25 @@ impl Refusals {
 			.refuse(moq_net::stats::Refusal::new(Path::empty(), reason));
 	}
 	pub(crate) fn record_auth(&self, err: &auth::Error) {
-		if let auth::Error::Refused(refusal) = err
-			&& self.attributed
-		{
-			// A refusal only counts: one naming a tier or root too long for a path counts
-			// under the default instead.
-			let tier = crate::configured_tier(refusal.tier.clone()).unwrap_or_default();
-			let root = refusal
-				.root
-				.as_deref()
-				.and_then(|root| Path::new(root).ok())
-				.unwrap_or_default();
-			self.registry
-				.tier(tier)
-				.refuse(moq_net::stats::Refusal::new(root, err.into()));
-		} else {
-			self.record(err.into());
+		// The decider's root, or a refused grant's own label, names the stats entry.
+		let (tier, label) = match err {
+			auth::Error::Refused(refusal) => (&refusal.tier, &refusal.root),
+			auth::Error::Unenforced { tier, label, .. } => (tier, label),
+			_ => return self.record(err.into()),
+		};
+		if !self.attributed {
+			return self.record(err.into());
 		}
+		// A refusal only counts: one naming a tier or label invalid as a path counts
+		// under the default instead.
+		let tier = crate::configured_tier(tier.clone()).unwrap_or_default();
+		let label = label
+			.as_deref()
+			.and_then(|label| Path::new(label).ok())
+			.unwrap_or_default();
+		self.registry
+			.tier(tier)
+			.refuse(moq_net::stats::Refusal::new(label, err.into()));
 	}
 	pub(crate) fn snapshot(&self) -> moq_net::stats::Refusals {
 		let mut counts = moq_net::stats::Refusals::default();

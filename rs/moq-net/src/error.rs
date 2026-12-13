@@ -305,7 +305,7 @@ impl StreamError {
 /// `Stream(StreamError::Session(SessionError::Cancel))`: to the stream that is the session
 /// failing under it.
 /// The flat variants are conditions only this side can find, such as [`Self::Lagged`],
-/// which a reader can recover from where a peer's TOO_FAR_BEHIND is final.
+/// which is distinct from a peer’s TOO_FAR_BEHIND reset. A routed reader can recover either.
 /// [`Self::Remote`] is an unrecognized request-rejection code (the IETF request registry),
 /// not a session or stream unknown.
 ///

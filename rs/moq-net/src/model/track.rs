@@ -906,6 +906,10 @@ impl Default for Backend {
 	}
 }
 
+/// A track's shared state, behind one lock. Never give a group up while holding that lock,
+/// whether by dropping or aborting a handed-out, unfinished [`group::Producer`] or by a write
+/// that fails it: the group tells the track, taking this lock again. A group made under it
+/// is a [`group::Fresh`] until handed out.
 #[derive(Default)]
 pub(crate) struct TrackState {
 	// Whether this is a metadata copy, holding each frame's header alone: a broadcast entry

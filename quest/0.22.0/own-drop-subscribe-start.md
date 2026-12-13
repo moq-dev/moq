@@ -15,7 +15,3 @@ Steps:
 - Update `rs/moq-net/verify/subscribe/SubscribeAccounting.tla` if its transitions change.
 
 Public API: none. Wire: none (when a start is sent changes, not its encoding).
-
-## Related
-
-- [Dropped runs above the newest group](/quest/0.22.0/dropped-run-above-newest-fetch.md) - owns [#10214](https://github.com/moq-dev/moq/issues/10214), the received-copy side of drops above the newest group

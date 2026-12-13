@@ -20,15 +20,7 @@ import {
 	Subscriptions,
 } from "./demand.ts";
 import { DropSet, Runs } from "./drops.ts";
-import {
-	ProtocolViolation,
-	Skipped,
-	StreamCode,
-	StreamError,
-	TimestampMismatch,
-	TooFarBehind,
-	toStreamCode,
-} from "./error.ts";
+import { ProtocolViolation, Skipped, StreamCode, StreamError, TimestampMismatch, toStreamCode } from "./error.ts";
 import { type Asker, FillState, type Lookup, type Requests, requestsOf } from "./fill.ts";
 import type { Info as FrameInfo, Producer as FrameProducer } from "./frame.ts";
 import { type Frame, type Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
@@ -55,6 +47,7 @@ import {
 	insertDrops,
 	insertRun,
 	type Land,
+	LegacyDrop,
 	NO_MAX_DELAY,
 	type Opening,
 	type Recv,
@@ -1091,6 +1084,11 @@ interface CheckedStart {
 	first: Timestamp;
 }
 
+// Only an untyped legacy drop leaves the reason for a lost delivery unknown.
+function legacyDrop(hole: Hole | undefined): boolean {
+	return hole?.reason === "old" && hole.maxAge === undefined;
+}
+
 // A fresh read handle on a group the producer still caches; assigned in its static block.
 let cachedMirror: (producer: Producer, key: bigint, from: number) => GroupConsumer | undefined;
 let cachedSource: (producer: Producer, key: bigint) => GroupProducer | undefined;
@@ -1167,6 +1165,9 @@ let outsideSpans: (producer: Producer, start: bigint, end: bigint) => Run[];
 // The first time the held group at `key` can't place, undefined once it finished, and 0 with none
 // held. Mirrors the Rust `Slot::unplaced_from`; assigned in its static block.
 let unplacedFromAt: (producer: Producer, key: bigint) => bigint | undefined;
+// Whether a fill wrote the held group at `key`. Mirrors the Rust `Slot::filled`; assigned in its
+// static block.
+let filledAt: (producer: Producer, key: bigint) => boolean;
 
 // The group a lookup's floor is past: the held one just below it, or a whole one ending there.
 // Assigned in its static block.
@@ -2109,6 +2110,7 @@ export class Producer {
 			const entry = key === undefined ? undefined : producer.#cached.get(key);
 			return entry && !placesAt(producer, entry.group.start, time) ? entry.group : undefined;
 		};
+		filledAt = (producer, key) => producer.#cached.get(key)?.fetched === true;
 		unplacedFromAt = (producer, key) => {
 			const entry = producer.#cached.get(key);
 			return entry === undefined ? 0n : hooks.groupUnplacedFrom(entry.group);
@@ -2498,7 +2500,7 @@ export class Producer {
 		// the readers it covers, so a fill asked by any other is still owed.
 		if (hole.maxAge === undefined) this.#fills.dropped(start, end);
 		for (const run of runs) this.#setDrops(run.start, run.end, hole);
-		for (const group of arriving) hooks.abortGroup(group, holeError(hole));
+		for (const group of arriving) hooks.abortGroup(group, legacyDrop(hole) ? new LegacyDrop() : holeError(hole));
 		// A pending tail owes nothing the publisher gave up (see `#owes`). The arrivals leave the
 		// run out while it is held, as in Rust: arriving it would open a gap below it, dated now,
 		// which folds before a group still landing there arrives.
@@ -3049,7 +3051,7 @@ export class Producer {
 		// the mirrors below would otherwise report a clean finish to a reader that had
 		// drained it. The usual case, an already-closed group aging out, keeps its own
 		// terminal state.
-		const lost = new TooFarBehind();
+		const lost = new StreamError(StreamCode.Evicted, { message: "group reclaimed by the cache" });
 		EVICTED.add(lost);
 		if (entry.group.closed.peek() === undefined) hooks.abortGroup(entry.group, lost);
 		const mirrors = [...entry.mirrors.values()].filter((mirror) => hooks.evictGroup(mirror, lost, entry.group));
@@ -4368,7 +4370,7 @@ export class Subscriber {
 	#cursor = new Signal<{ start: bigint; end?: bigint }>({ start: 0n });
 	// Whether this reads one group for a FETCH, which has no budget of its own: the publisher's
 	// maxAge alone bounds it.
-	#fetch = false;
+	#fetch?: "fetch" | "recovery";
 	// Whether a lite-07 publisher reads only named groups for its peer, a fetch, undefined until it
 	// says: see `hooks.fetches`.
 	#wireFetch?: boolean;
@@ -5559,11 +5561,9 @@ export class Subscriber {
 		if (this.#refusal || this.#resume || this.#window.settled) return this.#refusal;
 		// The live feed had no group when the ranges resolved, so the newest one then was the first.
 		const latest = this.#window.pending ? this.#state.first : this.#latestGroup();
-		let moved = this.#lookUp();
-		if (this.#window.settle(latest, this.#holdings())) {
-			moved = true;
-			if (this.#window.lookups().length > 0) this.#lookUp();
-		}
+		// Settling may add a lookup. Only the lookup can place its start.
+		let moved = this.#window.settle(latest, this.#holdings());
+		if (this.#lookUp()) moved = true;
 		if (moved) this.#moved();
 		// Whether the copy is fed over a lite-07 wire may have changed since the window last moved.
 		else this.#ask();
@@ -5613,8 +5613,22 @@ export class Subscriber {
 				start = probed(stage.probe, time);
 				if (start === undefined) continue;
 			} else {
-				const answer = stage.lookup?.answer();
-				if (answer === undefined && stage.lookup && !stage.lookup.done()) continue;
+				// An end at zero proves no group can answer, even with the publisher held.
+				const answer =
+					stage.lookup?.answer() ?? (this.#finalKey() === 0n ? { kind: "dropped" as const } : undefined);
+				if (answer === undefined && stage.lookup && !stage.lookup.done()) {
+					// A fill's group needs its own probe, even when already in the cache.
+					if (!producer || lookup.floor !== 0n) continue;
+					const keys = keysOf(producer);
+					const key = keys[keyIndex(keys, time + 1n) - 1];
+					if (key === undefined || filledAt(producer, key)) continue;
+					const live = reached(key, time, wholeAt(producer, key));
+					if (!this.#window.foundLive(time, live, this.#holdings())) continue;
+					moved = true;
+					this.#lookups.splice(this.#lookups.indexOf(lookup), 1);
+					leaveLook(stage);
+					continue;
+				}
 				stage.lookup?.leave();
 				// A group answered below the time, or the one below a floor no group starts from, may end
 				// whole before the time, which then lies in the pause past it: its span places the time,
@@ -6713,6 +6727,7 @@ export class Subscriber {
 			subscriber.#settle();
 			return subscriber.#window.covering(key);
 		};
+		hooks.placements = (subscriber) => subscriber.#resume?.placements ?? subscriber.#state.startChanged;
 		hooks.editSubscriber = (subscriber, edit) => subscriber.#edit(edit);
 		hooks.restateSubscriber = (subscriber, subscription) => subscriber.#update(subscription, false);
 		hooks.stampSubscriber = (subscriber, since) => subscriber.#stamp(since);
@@ -6871,9 +6886,10 @@ export class Subscriber {
 			const producer = subscriber.#state.producer;
 			return producer && judgingOf(producer);
 		};
-		hooks.givenUp = (subscriber, key) => {
+		hooks.givenUp = (subscriber, key, lost) => {
 			const { drops, refused } = subscriber.#state;
-			const drop = drops.at(key);
+			const held = drops.at(key);
+			const drop = lost && legacyDrop(held) ? undefined : held;
 			const own =
 				subscriber.#unconfirmedRefusal(key, key + 1n) === undefined ? dropAt(refused.peek(), key) : undefined;
 			// As in `givenUp`: only a drop that settles the reader hides its own refusal.
@@ -6983,8 +6999,8 @@ export class Subscriber {
 		};
 		hooks.groupChanged = (subscriber, fn) => subscriber.#groupChanged(fn);
 		hooks.askFetch = (subscriber, key) => subscriber.#askFetch(key);
-		hooks.asFetch = (subscriber) => {
-			subscriber.#fetch = true;
+		hooks.asFetch = (subscriber, recovering) => {
+			subscriber.#fetch = recovering ? "recovery" : "fetch";
 			subscriber.#state.fetch = true;
 			// Its group resolves by start now; see `#holdings`.
 			subscriber.#resolve();
@@ -7592,6 +7608,12 @@ export class Subscriber {
 		// now; otherwise only the runs that changed are, so a drop costs each reader the runs it
 		// touches.
 		const { drops, refused } = this.#state;
+		// A recovery asks for just this key. Its own fill decides it, even if
+		// the subscription that lost the delivery still reports OLD to siblings.
+		if (this.#fetch === "recovery" && legacyDrop(drops.at(start))) {
+			const own = dropAt(refused.peek(), start);
+			return own && this.#report(start, start + 1n, own);
+		}
 		const refusals = refused.peek();
 		const refusalFeed = refusals.length > 0 ? this.#refusalFeed() : undefined;
 		const refusalEnd = refusalFeed && this.#state.end.peek();

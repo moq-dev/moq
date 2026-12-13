@@ -224,28 +224,32 @@ impl Lines {
 			.map(|(key, stream)| ((stream.rank(), key), stream))
 			.collect();
 		for rank in owed {
-			// An open that cannot preempt the lowest stream finds no lower-priority group open,
-			// which would rank lower, so only its own group's oldest stream is left to check.
-			let candidate = match (open.first_key_value(), rank) {
-				(Some((&(lowest, key), _)), _) if rank.preempts(lowest) => (lowest, key),
-				(Some(_), Rank::Grouped { group, turn, .. }) => {
-					let first = Rank::Grouped {
-						group,
-						turn,
-						stream: i64::MIN,
-					};
-					match open.range((first, 0)..).next() {
-						Some((&(oldest, key), _)) if rank.preempts(oldest) => (oldest, key),
-						_ => continue,
+			loop {
+				// An open that cannot preempt the lowest stream finds no lower-priority group open,
+				// which would rank lower, so only its own group's oldest stream is left to check.
+				let candidate = match (open.first_key_value(), rank) {
+					(Some((&(lowest, key), _)), _) if rank.preempts(lowest) => (lowest, key),
+					(Some(_), Rank::Grouped { group, turn, .. }) => {
+						let first = Rank::Grouped {
+							group,
+							turn,
+							stream: i64::MIN,
+						};
+						match open.range((first, 0)..).next() {
+							Some((&(oldest, key), _)) if rank.preempts(oldest) => (oldest, key),
+							_ => break,
+						}
 					}
+					_ => break,
+				};
+				let ((lowest, key), stream) = open.remove_entry(&candidate).expect("just found");
+				tracing::debug!(?lowest, waiting = ?rank, "reset a lower-ranked stream to make room");
+				if stream.preempt() {
+					self.unlist(key);
+					line.resets += 1;
+					break;
 				}
-				_ => continue,
-			};
-			let ((lowest, key), stream) = open.remove_entry(&candidate).expect("just found");
-			tracing::debug!(?lowest, waiting = ?rank, "reset a lower-ranked stream to make room");
-			stream.preempt();
-			self.unlist(key);
-			line.resets += 1;
+			}
 		}
 	}
 

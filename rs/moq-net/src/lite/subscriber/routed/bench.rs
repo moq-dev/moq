@@ -17,6 +17,9 @@ use super::{super::SubscriberConfig, Routed, Subscriber};
 /// The first segment of the path stacked claims share.
 const SHARED: &str = "claims";
 
+/// The region [`ClaimBench::interests`] lie in.
+const WANTED: &str = "w";
+
 /// How the bench's claims are laid out.
 #[derive(Clone, Copy, Debug)]
 pub enum ClaimShape {
@@ -56,6 +59,48 @@ pub struct ClaimBench {
 }
 
 impl ClaimBench {
+	/// Resolve the stacked path as a front does on a wake.
+	pub fn reader(&self) -> Identity {
+		self.subscriber.origin.reader_identity(&Self::shared(self.bytes))
+	}
+
+	/// Narrow then restore our limit without disturbing any stacked claim.
+	pub fn limit(&mut self) {
+		let limit = Permit::limited(crate::Prefix::try_from(SHARED).unwrap().into());
+		self.routed.limit(&limit).unwrap();
+		self.routed.limit(&Permit::default()).unwrap();
+	}
+
+	/// Hold `count` interests the peer's grant shows, each asked of it as a prefix of its own,
+	/// while the peer changes the grant elsewhere.
+	pub fn interests(count: usize) -> Self {
+		let mut bench = Self::new(0, ClaimShape::Shared, 16);
+		bench.routed.limit(&Self::wanted(false)).unwrap();
+		bench.pump();
+		let origin = &bench.subscriber.origin;
+		bench.routed.update(
+			std::iter::once(crate::discovery::Change::Close(Path::empty())).chain((0..count).map(|i| {
+				// Short, so as many as fit one ANNOUNCE_REQUEST are each asked whole.
+				let path = Path::new(&format!("{WANTED}/{i:x}")).unwrap();
+				crate::discovery::Change::Open(path.clone(), origin.snapshot(path))
+			})),
+		);
+		bench.pump();
+		bench
+	}
+
+	/// Grant then revoke a region no reader wants, beside the one the interests lie in.
+	pub fn grant(&mut self) {
+		self.routed.limit(&Self::wanted(true)).unwrap();
+		self.routed.limit(&Self::wanted(false)).unwrap();
+	}
+
+	/// A grant of the region the interests lie in, and with `elsewhere`, of the stacked path's.
+	fn wanted(elsewhere: bool) -> Permit {
+		let regions = [WANTED].into_iter().chain(elsewhere.then_some(SHARED));
+		Permit::granting(regions.map(|region| crate::Prefix::try_from(region).unwrap()).collect())
+	}
+
 	/// Start `claims` claims laid out as `shape`, each at a path of about `bytes` bytes.
 	pub fn new(claims: usize, shape: ClaimShape, bytes: usize) -> Self {
 		let (local, peer) = crate::transport::memory::pair(Default::default());
@@ -94,6 +139,7 @@ impl ClaimBench {
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
 			announce_bytes: Default::default(),
+			tracks: Default::default(),
 			viewers: Default::default(),
 		});
 		let mut routed = Routed::new(&subscriber, 1, &Permit::default(), None, None).expect("a session files");

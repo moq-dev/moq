@@ -1688,7 +1688,7 @@ impl Cursor {
 						});
 					}
 					Change::All(ranges) => {
-						self.filter.window = Window::keyed_since(ranges, since, state.latest_live(), holdings);
+						(self.filter.window).replace(Window::keyed_since(ranges, since, state.latest_live(), holdings));
 						self.filter.lookups.clear();
 					}
 				}
@@ -2913,17 +2913,46 @@ impl Cursor {
 				} => {
 					// What the reader asks with still reaches the lookups it waits on.
 					join.update(asking);
-					let (answer, held) = match join.outcome().poll(waiter, |outcome| {
+					let outcome = match join.outcome().poll(waiter, |outcome| {
 						(outcome.time_start(time))
 							.map_or(Poll::Pending, |answer| Poll::Ready((answer, outcome.answer().cloned())))
 					}) {
-						Poll::Ready(Ok(answer)) => answer,
+						Poll::Ready(Ok(answer)) => Some(answer),
 						// Ended unanswered: no handler is left to answer it.
-						Poll::Ready(Err(closed)) => (
+						Poll::Ready(Err(closed)) => Some((
 							closed.time_start(time).unwrap_or(fill::TimeStart::Unanswered),
 							closed.answer().cloned(),
-						),
-						Poll::Pending => continue,
+						)),
+						Poll::Pending => None,
+					};
+					let Some((answer, held)) = outcome else {
+						// Only a live group can supersede a pending lookup. A fill's group needs
+						// its own probe, even when already in the cache.
+						if lookup.floor != 0 {
+							continue;
+						}
+						// Register here: an arrival before the read parks must wake this lookup.
+						let placed = self.state.poll(waiter, |state| {
+							// An end at zero proves no group can answer, even with the publisher held.
+							if state.final_key() == Some(0) {
+								self.filter.window.found(time, Found::Dropped { floor: 0 }, &**state);
+								return Poll::Ready(());
+							}
+							let Some((&key, slot)) = state.cache_state().lookup.range(..=time).next_back() else {
+								return Poll::Pending;
+							};
+							let start = slot.reached(key, time);
+							if !slot.filled && self.filter.window.found_live(time, start, &**state) {
+								Poll::Ready(())
+							} else {
+								Poll::Pending
+							}
+						});
+						if matches!(placed, Poll::Ready(Ok(()))) {
+							lookup.stage = Look::Done;
+							*moved = true;
+						}
+						continue;
 					};
 					// A group answered below the time, or the one below a floor no group starts
 					// from, may end whole before the time, which then lies in the pause past it:
@@ -3092,15 +3121,17 @@ impl Cursor {
 	}
 
 	/// The next group a fill answered for this cursor in `order`, cached and not handed out
-	/// yet, asking again for any evicted before it got to them.
+	/// yet. One evicted before it got to it lapses, asked again once it is the front.
 	pub(super) fn next_filled(&mut self, order: Order) -> Option<group::Handle> {
 		let misses = self.misses.as_mut().filter(|misses| misses.has_filled())?;
-		let (mut lost, mut given_up) = (RangeSet::new(), Vec::new());
-		let group = misses.next_filled(&self.state.read(), order, &mut lost, &mut given_up);
-		if !lost.is_empty() {
+		let mut given_up = Vec::new();
+		let group = misses.next_filled(&self.state.read(), order, &mut given_up);
+		// Asked with the subscription's order now, which picks the front.
+		let asking = asking(&self.subscription, self.key_order);
+		misses.update(&asking);
+		if misses.can_promote() {
 			let fills = self.state.read().cache_state().fills.clone();
-			let asking = asking(&self.subscription, self.key_order);
-			misses.ask(&self.state, &fills, &lost, &asking, &mut given_up);
+			misses.ask(&self.state, &fills, &RangeSet::new(), &asking, &mut given_up);
 		}
 		if self.drops.is_some() {
 			for (run, hole) in given_up {
@@ -3117,6 +3148,14 @@ impl Cursor {
 			return (None, false, false);
 		};
 		(misses.lowest_wanted(), misses.has_filled(), misses.is_waiting())
+	}
+
+	/// A settled track end still stands for readers that needed no failed backfill.
+	fn end_read(&self) -> Result<Walked> {
+		match self.misses.as_ref().and_then(|misses| misses.failure.as_ref()) {
+			Some(err) => Err(err.clone()),
+			None => Ok(Walked::Ended),
+		}
 	}
 
 	/// Whether a fill still owes this cursor a group, so the end of the feed is not its end.
@@ -3278,7 +3317,7 @@ impl Cursor {
 						}
 						// Nothing reads the kept-out keys now: a read polled again asks anew.
 						self.kept_out = None;
-						return Poll::Ready(Ok(Walked::Ended));
+						return Poll::Ready(self.end_read());
 					}
 					if self.owe_arrivals() {
 						drift = ready!(self.poll_drift(&self.servable, waiter))?;
@@ -3707,7 +3746,7 @@ impl Cursor {
 				// may count a conviction. This `None` can be an artifact of a floor
 				// that will lower again. A conviction never committed is dropped
 				// uncounted with the cursor.
-				return Poll::Ready(Ok(Walked::Ended));
+				return Poll::Ready(self.end_read());
 			};
 			// In order means a group a fill still owes below this one comes first. Its
 			// answer, or giving it up, wakes us.
@@ -3745,6 +3784,15 @@ impl Cursor {
 				// group's latest observed content.
 				self.seek_pending
 					.insert(group.start, (group.content(), drift.named_for(group.start, stale)));
+				// Stepped over, a fill's answer is no longer the front: a group lapsed past it
+				// is asked again. A wider budget finds it in the cache, or misses it afresh.
+				if let Some(misses) = &mut self.misses {
+					misses.take_filled(group.start);
+					// Probe again before parking: nothing can wake us for an unasked refill.
+					if misses.can_promote() {
+						return Poll::Ready(Ok(Walked::Again));
+					}
+				}
 				floor = group.start.saturating_add(1);
 				continue;
 			}

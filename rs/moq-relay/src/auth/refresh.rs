@@ -295,24 +295,27 @@ impl Refresh {
 	fn request(&mut self, request: auth::Request) {
 		if request.token().is_empty() {
 			// The connection's own lease answers an empty token while it lives, even
-			// after an earlier empty-token stream was withdrawn.
-			if let Some(reason) = self.owner.closed().now_or_never() {
-				let code = match reason {
-					lease::Reason::Expired => SessionError::Expired,
-					_ => SessionError::Unauthorized,
-				};
-				request.reject(code, "connection credential ended");
-				return;
-			}
+			// after an earlier empty-token stream was withdrawn. One that asked for a
+			// reconnect still answers the first: the drain keeps its grant.
+			let ended = self.owner.closed().now_or_never();
 			let unissued = self
 				.credentials
 				.iter()
-				.find_map(|(&id, credential)| (credential.initial && credential.issued.is_none()).then_some(id));
+				.find_map(|(&id, credential)| (credential.initial && credential.issued.is_none()).then_some(id))
+				.filter(|_| matches!(ended, None | Some(lease::Reason::Reconnect)));
 			if let Some(id) = unissued {
 				let mut initial = self.credentials.remove(&id).expect("found above");
 				initial.issued = Some(request.accept(initial.wire(self.role)));
 				self.arm_withdrawal(id, &mut initial);
 				self.credentials.insert(id, initial);
+				return;
+			}
+			if let Some(reason) = ended {
+				let code = match reason {
+					lease::Reason::Expired => SessionError::Expired,
+					_ => SessionError::Unauthorized,
+				};
+				request.reject(code, "connection credential ended");
 				return;
 			}
 			// The lease may have revalidated to a grant this session can no longer
@@ -516,8 +519,9 @@ impl Refresh {
 					self.authorize();
 				}
 				// The connection lease asking for a reconnect drains the whole session, which
-				// keeps every grant until the drain ends, attachments included. So does the
-				// session's last credential, whose withdrawal would close it anyway.
+				// keeps that credential's grant until the drain ends while the others stay
+				// enforced. So does the session's last credential, whose withdrawal would
+				// close it anyway.
 				Event::Changed(id, Change::Ended(lease::Reason::Reconnect), _)
 					if self.credentials.len() == 1
 						|| self.credentials.get(&id).is_some_and(|credential| credential.initial) =>
@@ -581,7 +585,9 @@ fn refuse(request: auth::Request, err: super::Error) {
 			tracing::debug!(%reason, "in-band token not verified; auth server unavailable");
 			request.reject(SessionError::Internal, "auth server unavailable");
 		}
-		super::Error::Forbidden(reason) => request.reject(SessionError::Unauthorized, reason),
+		super::Error::Forbidden(reason) | super::Error::Unenforced { reason, .. } => {
+			request.reject(SessionError::Unauthorized, reason)
+		}
 		err => request.reject(SessionError::from(&err), "token refused"),
 	}
 }
@@ -659,7 +665,25 @@ mod tests {
 		published: moq_net::origin::Producer,
 		received: moq_net::origin::Producer,
 	) -> (moq_net::Session, moq_net::Session, super::super::Lease) {
+		let (client, session, lease, _driving) = connect_with(lease, published, received, true).await;
+		(client, session, lease)
+	}
+
+	/// [`connect_origins`], preparing the lease for in-band AUTH only if `prepare`, as a
+	/// gateway's is not. Setting the returned handle to `false` pauses the server's driver.
+	async fn connect_with(
+		lease: super::super::Lease,
+		published: moq_net::origin::Producer,
+		received: moq_net::origin::Producer,
+		prepare: bool,
+	) -> (
+		moq_net::Session,
+		moq_net::Session,
+		super::super::Lease,
+		kio::Producer<bool>,
+	) {
 		let (client, server) = transports().await;
+		let driving = kio::Producer::new(true);
 		let now = moq_net::clock::Instant::now();
 		let client = async {
 			let (session, driver) = moq_net::Client::new()
@@ -679,15 +703,31 @@ mod tests {
 				.handshake(now, server)
 				.await
 				.unwrap();
-			let lease = lease
-				.preparing(request.auth(), request.requests(), request.role())
-				.unwrap();
+			let lease = match prepare {
+				true => lease
+					.preparing(request.auth(), request.requests(), request.role())
+					.unwrap(),
+				false => lease,
+			};
 			let (session, driver) = request.ok().await.unwrap();
-			tokio::spawn(crate::task::boxed(moq_net::clock::run(driver)));
+			let gate = driving.consume();
+			tokio::spawn(crate::task::boxed(async move {
+				let mut driver = std::pin::pin!(moq_net::clock::run(driver));
+				kio::wait(|waiter| {
+					// A dropped handle leaves the driver running.
+					std::task::ready!(gate.poll(waiter, |running| match **running {
+						true => std::task::Poll::Ready(()),
+						false => std::task::Poll::Pending,
+					}))
+					.unwrap_or(());
+					waiter.poll_future(driver.as_mut())
+				})
+				.await
+			}));
 			(session, lease)
 		};
 		let (client, (session, lease)) = tokio::join!(client, server);
-		(client, session, lease)
+		(client, session, lease, driving)
 	}
 
 	async fn sessions(lease: super::super::Lease) -> (moq_net::Session, tokio::task::JoinHandle<lease::Reason>) {
@@ -1426,6 +1466,203 @@ mod tests {
 		clock.advance(Duration::from_secs(5));
 		supervising.await.unwrap().expect("a drained session is no failure");
 		client.closed().await;
+	}
+
+	/// A shutdown drain keeps enforcing the lease: a revocation mid-drain closes the
+	/// session at once instead of serving it until the deadline, and is no forced close.
+	#[tokio::test(start_paused = true)]
+	async fn a_revocation_closes_a_shutdown_draining_session() {
+		let (producer, consumer) = lease::Producer::new(grant("a", 3000));
+		let (lease, _admissions) = paced(consumer, None).await;
+		let (client, session, lease) = connect(lease).await;
+		let (trigger, shutdown) = crate::shutdown::Observer::new(Duration::from_secs(5));
+		let supervising = tokio::spawn(crate::task::boxed(crate::connection::supervise(
+			session,
+			lease,
+			shutdown.serve(),
+			None,
+		)));
+		trigger.start();
+		let draining = client.draining();
+		kio::wait(|waiter| draining.poll(waiter))
+			.await
+			.expect("a GOAWAY before the close");
+
+		producer.revoke(lease::Reason::Refused);
+		kio::clock::timeout(Duration::from_secs(1), supervising)
+			.await
+			.expect("the revoked session was served until the drain deadline")
+			.unwrap()
+			.expect("a revoked session is no failure");
+		assert_eq!(shutdown.drained().await.forced, 0, "a revocation is no forced close");
+	}
+
+	/// A gateway lease, with no in-band credentials, still expires its session during a
+	/// shutdown drain, and drains past its grant once it asks for a reconnect.
+	#[tokio::test(start_paused = true)]
+	async fn a_gateway_lease_is_enforced_while_draining() {
+		let clock = manual();
+		let lease = super::super::Lease::new("/room", lease::Consumer::fixed(grant("a", 3))).unwrap();
+		let origins = || moq_tokio::origin::spawn();
+		let (client, session, lease, _driving) = connect_with(lease, origins(), origins(), false).await;
+		let (trigger, shutdown) = crate::shutdown::Observer::new(Duration::from_secs(10));
+		let mut supervising = tokio::spawn(crate::task::boxed(crate::connection::supervise(
+			session,
+			lease,
+			shutdown.serve(),
+			None,
+		)));
+		trigger.start();
+		let draining = client.draining();
+		kio::wait(|waiter| draining.poll(waiter))
+			.await
+			.expect("a GOAWAY before the close");
+		assert!(settles_pending(&mut supervising).await, "the drain ended early");
+		clock.advance(Duration::from_secs(4));
+		supervising.await.unwrap().expect("an expired session is no failure");
+		assert_eq!(shutdown.drained().await.forced, 0, "an expiry is no forced close");
+
+		let (producer, consumer) = lease::Producer::new(grant("a", 3));
+		let lease = super::super::Lease::new("/room", consumer).unwrap();
+		let (client, session, lease, _driving) = connect_with(lease, origins(), origins(), false).await;
+		let (_trigger, shutdown) = crate::shutdown::Observer::new(Duration::from_secs(10));
+		let mut supervising = tokio::spawn(crate::task::boxed(crate::connection::supervise(
+			session,
+			lease,
+			shutdown.serve(),
+			None,
+		)));
+		producer.revoke(lease::Reason::Reconnect);
+		let draining = client.draining();
+		kio::wait(|waiter| draining.poll(waiter))
+			.await
+			.expect("a GOAWAY before the close");
+		clock.advance(Duration::from_secs(4));
+		assert!(
+			settles_pending(&mut supervising).await,
+			"the reconnecting grant's expiry cut the drain short"
+		);
+		clock.advance(Duration::from_secs(10));
+		supervising.await.unwrap().expect("a drained session is no failure");
+	}
+
+	/// A reconnect drain keeps the reconnecting credential's grant while still enforcing
+	/// every other one: an attachment expiring mid-drain is withdrawn at once, and a token
+	/// whose verdict arrives mid-drain is attached. (A client stops presenting tokens once
+	/// it hears the GOAWAY, so the token is presented before it.)
+	#[tokio::test(start_paused = true)]
+	async fn a_reconnect_drain_still_expires_and_attaches_in_band() {
+		let clock = manual();
+		let (owner, consumer) = lease::Producer::new(grant("a", 3000));
+		let (lease, mut admissions) = paced(consumer, None).await;
+		let (client, session, lease) = connect(lease).await;
+		let (_trigger, shutdown) = crate::shutdown::Observer::new(Duration::from_secs(10));
+		let mut supervising = tokio::spawn(crate::task::boxed(crate::connection::supervise(
+			session,
+			lease,
+			shutdown.serve(),
+			None,
+		)));
+		let auth = client.auth();
+		let (expiring, ()) = tokio::join!(added(&auth, "expiring"), async {
+			admissions
+				.next()
+				.await
+				.unwrap()
+				.grant(lease::Consumer::fixed(grant("a", 3)));
+		});
+		let expiring = expiring.unwrap();
+		let late = auth.add("late").unwrap();
+		let admission = admissions.next().await.unwrap();
+		assert_eq!(admission.request.token.as_ref().unwrap().value, b"late"[..]);
+
+		owner.revoke(lease::Reason::Reconnect);
+		let draining = client.draining();
+		kio::wait(|waiter| draining.poll(waiter))
+			.await
+			.expect("a GOAWAY before the close");
+		admission.grant(lease::Consumer::fixed(grant("a", 3000)));
+		late.answered()
+			.await
+			.expect("a verdict given mid-drain was not attached");
+
+		clock.advance(Duration::from_secs(4));
+		assert!(
+			!settles_pending(expiring.closed()).await,
+			"an attachment outlived its expiry during the drain"
+		);
+		assert!(
+			settles_pending(&mut supervising).await,
+			"the drain ended before its deadline"
+		);
+		assert!(
+			late.closed().now_or_never().is_none(),
+			"the drain withdrew a live attachment"
+		);
+		clock.advance(Duration::from_secs(10));
+		supervising.await.unwrap().expect("a drained session is no failure");
+	}
+
+	/// A connection lease that asks for a reconnect before the client's setup AUTH was
+	/// read still answers it with the grant the drain keeps, rather than refusing it.
+	#[tokio::test(start_paused = true)]
+	async fn a_reconnect_before_the_setup_auth_still_grants_it() {
+		let (owner, consumer) = lease::Producer::new(grant("a", 3000));
+		let (lease, _admissions) = paced(consumer, None).await;
+		let (client, session, lease) = connect(lease).await;
+		owner.revoke(lease::Reason::Reconnect);
+		let (_trigger, shutdown) = crate::shutdown::Observer::new(Duration::from_secs(5));
+		let _supervising = tokio::spawn(crate::task::boxed(crate::connection::supervise(
+			session,
+			lease,
+			shutdown.serve(),
+			None,
+		)));
+		let mut granted = client.auth().grant();
+		let grant = kio::wait(|waiter| granted.poll_changed(waiter))
+			.await
+			.expect("the setup AUTH was never answered")
+			.expect("the setup AUTH was refused");
+		assert!(!grant.publish.is_empty(), "the setup AUTH was refused");
+	}
+
+	/// A shutdown starting while a reconnect drain's deadline close is still in flight
+	/// waits on that session and counts it forced.
+	#[tokio::test(start_paused = true)]
+	async fn a_shutdown_counts_a_reconnect_drain_still_closing() {
+		let clock = manual();
+		let (producer, consumer) = lease::Producer::new(grant("a", 3000));
+		let lease = super::super::Lease::new("/room", consumer).unwrap();
+		let origins = || moq_tokio::origin::spawn();
+		let (client, session, lease, driving) = connect_with(lease, origins(), origins(), true).await;
+		let (trigger, shutdown) = crate::shutdown::Observer::new(Duration::from_secs(5));
+		let mut supervising = tokio::spawn(crate::task::boxed(crate::connection::supervise(
+			session,
+			lease,
+			shutdown.serve(),
+			None,
+		)));
+		producer.revoke(lease::Reason::Reconnect);
+		let draining = client.draining();
+		kio::wait(|waiter| draining.poll(waiter))
+			.await
+			.expect("a GOAWAY before the close");
+
+		// The server driver stalls, so the deadline's close stays in flight.
+		*driving.write().unwrap_or_else(|_| panic!("driver gate closed")) = false;
+		clock.advance(Duration::from_secs(5));
+		assert!(settles_pending(&mut supervising).await, "the close did not stall");
+		trigger.start();
+		assert!(settles_pending(&mut supervising).await, "the close did not stall");
+		assert_eq!(
+			shutdown.draining_count(),
+			1,
+			"the shutdown does not wait on the closing drain"
+		);
+
+		*driving.write().unwrap_or_else(|_| panic!("driver gate closed")) = true;
+		supervising.await.unwrap().expect("a drained session is no failure");
+		assert_eq!(shutdown.drained().await.forced, 1);
 	}
 
 	/// A peer that closes a session held only by in-band credentials closes it cleanly:
