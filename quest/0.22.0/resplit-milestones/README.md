@@ -49,7 +49,7 @@ Classify each quest by **release compatibility** first (per
    - Active correctness, formal verification (`formal-invariants`, `kla`,
      Kani/TSan), fuzzing, simulation (`sim-adversarial-sweep`,
      `cluster-fault-schedules`, `kuic-cc-sim`), UX quality (`video-quality`,
-     `video-frame-drops`), agent guardrails, `cut-gate/`, recurring audits, and
+     `video-frame-drops`), agent guardrails, recurring audits, and
      relay/transport performance work.
 4. **`0.23`** (all breaking changes: API, CLI, config, env-var, binding, and
    wire):
