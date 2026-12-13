@@ -104,7 +104,9 @@ test("Nightly and alert chains retain packaged outputs with one shared producer"
 	expect(nightly.jobs["release-shared-ffi"].uses).toBe("./.github/workflows/release-shared-ffi.yml");
 	const sizes = await read("sizes");
 	expect(sizes.on.workflow_run?.workflows).toEqual(["Nightly"]);
-	expect(sizes.jobs.sizes.steps?.find((step) => step.env?.RUN_ID)?.env?.RUN_ID).toBe("${{ github.event.workflow_run.id }}");
+	expect(sizes.jobs.sizes.steps?.find((step) => step.env?.RUN_ID)?.env?.RUN_ID).toBe(
+		"${{ github.event.workflow_run.id }}",
+	);
 	expect(nightly.jobs.sizes).toBeUndefined();
 	expect(nightly.jobs["release-py-ffi"]).toBeDefined();
 	// A called workflow's jobs cannot exceed the caller's grant, so a dry-run

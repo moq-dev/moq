@@ -340,7 +340,8 @@ assert.equal(nightly.jobs["release-moq-sh"].with["dry-run"], true);
 assert.equal(nightly.jobs.tests.with.weekly, false);
 assert.equal(weekly.jobs.tests.with.weekly, true);
 const suites = await workflow("suite-tests");
-const recipes = (job: string) => suites.jobs[job].strategy.matrix.include.map((lane: { recipe: string }) => lane.recipe);
+const recipes = (job: string) =>
+	suites.jobs[job].strategy.matrix.include.map((lane: { recipe: string }) => lane.recipe);
 const slow = ["rs miri", "rs miri-seeds", "test drill-sensitivity", "test route-bench", "test steady"];
 assert.deepEqual(recipes("weekly").sort(), slow);
 assert.ok(recipes("tests").includes("rs uring"));
