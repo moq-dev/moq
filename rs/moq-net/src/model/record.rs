@@ -38,8 +38,8 @@ pub(crate) struct Record {
 	pub(super) pending: RangeMap<u64, Pending>,
 	/// Every key already reported, with how.
 	pub(super) reported: RangeMap<u64, Report>,
-	/// Everything below was settled for good and folded away under pool pressure: handed
-	/// out, or reported final, so none is handed out or reported again.
+	/// Everything below was settled for good and folded away, under pool pressure or past
+	/// [`FOLD_RUNS`]: handed out, or reported final, so none is handed out or reported again.
 	floor: u64,
 	/// What the runs above the floor bill to the track's account, opened on the first run.
 	bill: Option<cache::Reader>,
@@ -213,6 +213,15 @@ pub(super) trait Beside {
 	fn given_up_end(&self, key: u64) -> Option<u64>;
 	/// The lowest key from `key` on that it gave up, or still asks or awaits a fill for.
 	fn next_held(&self, key: u64) -> Option<u64>;
+	/// The lowest key from `key` on that a wider budget or range could still ask a fill for
+	/// again: what [`Self::next_held`] finds, less what it gave up for good.
+	fn next_open(&self, key: u64) -> Option<u64> {
+		self.next_held(key)
+	}
+	/// One past the run holding `key` that [`Self::next_open`] finds, when it knows it.
+	fn open_end(&self, key: u64) -> Option<u64> {
+		self.given_up_end(key)
+	}
 	/// Forget every run within `folded`, which the record folded as settled or forgot.
 	fn forget(&mut self, folded: std::ops::Range<u64>);
 }
@@ -287,6 +296,7 @@ impl Record {
 	/// Bill this record to `account`, opened on its first run. Once the reader's ranges
 	/// moved, retire the gaps they left behind (see [`Self::retire`]); under a debt the track
 	/// left its readers, pay what it can by folding what it settled for good into its floor.
+	/// Without one, past [`FOLD_RUNS`], fold only what can never change (see [`Fold::Immutable`]).
 	///
 	/// A record is its reader's owed gaps, not cached media, so it never ends its reader:
 	/// what is left after both is owed for a moment, a drop not reported yet or a miss still
@@ -377,6 +387,8 @@ impl Record {
 		for folded in folded {
 			beside.forget(folded);
 		}
+		// Whatever shrank the record, the next debt-free fold waits for twice what is left.
+		self.fold_at = self.fold_at.min(self.runs().saturating_mul(2));
 		let bytes = (self.runs() + beside.runs()) * RUN_OVERHEAD;
 		self.bill.as_mut().expect("opened above").set(bytes);
 	}
@@ -397,8 +409,8 @@ impl Record {
 	/// the same identity makes harmless.
 	///
 	/// Only a stretch through a retired gap is forgotten, and stale skips stop one: without a
-	/// debt, the record otherwise stays as it was, and a wider budget still offers a stale skip
-	/// again. Returns the runs it forgot.
+	/// debt, only what can never change folds (see [`Fold::Immutable`]), and a wider budget
+	/// still offers a stale skip again. Returns the runs it forgot.
 	fn retire(&mut self, reader: &Standing<'_>, beside: &dyn Beside) -> Vec<std::ops::Range<u64>> {
 		let Some(ranges) = reader.ranges.as_deref() else {
 			return Vec::new();
@@ -832,7 +844,7 @@ impl Record {
 impl Record {
 	/// The lowest key in `span` a wider budget or range could still offer again: a stale skip
 	/// or write-off, a run given up and not reported yet, a key a fold counted as handed out
-	/// while no range held it, or anything `beside` gave up or still asks.
+	/// while no range held it, or a miss `beside` still asks or judged stale.
 	fn reofferable(&self, span: Range<u64>, beside: &dyn Beside) -> Option<u64> {
 		let from = span.start;
 		[
@@ -846,7 +858,7 @@ impl Record {
 				.next()
 				.map(|(run, _)| run.start.max(from)),
 			self.delivered.next_unjudged(from).map(|run| run.start),
-			beside.next_held(from),
+			beside.next_open(from),
 		]
 		.into_iter()
 		.flatten()
@@ -865,7 +877,7 @@ impl Record {
 				.next_unjudged(key)
 				.filter(|run| run.start == key)
 				.map(|run| run.end),
-			beside.given_up_end(key),
+			beside.open_end(key),
 		]
 		.into_iter()
 		.flatten()

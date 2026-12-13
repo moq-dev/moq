@@ -1206,31 +1206,76 @@ fn unbounded() -> (cache::Pool, Arc<cache::Track>) {
 	(pool, track)
 }
 
+/// Misses beside a record, as a reader's fills keep them: given up for good, judged stale, or
+/// still asked.
+#[derive(Default)]
+struct Verdicts {
+	given_up: RangeSet<u64>,
+	stale: RangeSet<u64>,
+	asked: RangeSet<u64>,
+}
+
+impl Beside for Verdicts {
+	fn runs(&self) -> u64 {
+		(self.given_up.len() + self.stale.len() + self.asked.len()) as u64
+	}
+	fn given_up_end(&self, key: u64) -> Option<u64> {
+		self.given_up.get(&key).map(|run| run.end)
+	}
+	fn next_held(&self, key: u64) -> Option<u64> {
+		[&self.given_up, &self.asked]
+			.into_iter()
+			.filter_map(|set| set.overlapping(&(key..u64::MAX)).next().map(|run| run.start.max(key)))
+			.min()
+	}
+	fn next_open(&self, key: u64) -> Option<u64> {
+		[&self.stale, &self.asked]
+			.into_iter()
+			.filter_map(|set| set.overlapping(&(key..u64::MAX)).next().map(|run| run.start.max(key)))
+			.min()
+	}
+	fn open_end(&self, key: u64) -> Option<u64> {
+		[&self.stale, &self.asked]
+			.into_iter()
+			.filter_map(|set| set.get(&key).map(|run| run.end))
+			.max()
+	}
+	fn forget(&mut self, folded: Range<u64>) {
+		self.given_up.remove(folded.clone());
+		assert!(
+			!self.stale.overlaps(&folded) && !self.asked.overlaps(&folded),
+			"forgot open {folded:?}"
+		);
+	}
+}
+
 /// A reporting reader joined at a live edge on an unpressed pool, serving every other group
-/// and reporting the rest dropped, keeps its record bounded: past `FOLD_RUNS` it folds what can
+/// and reporting the rest dropped, each a miss given up for good, keeps its record bounded: past `FOLD_RUNS` it folds what can
 /// never change without a debt. Every key it settled stays told, and none below its start is.
 #[test]
 fn an_unpressed_reporting_reader_stays_bounded() {
 	let (pool, track) = unbounded();
 	let mut record = Record::default();
 	const BASE: u64 = 1_000;
+	let mut misses = Verdicts::default();
 	let mut most = 0;
 	for n in 0..10_000u64 {
 		let key = BASE + 2 * n;
 		record.delivered.insert(key);
 		record.tell(key..key + 1, Report::Final);
 		record.report(key + 1..key + 2, &Hole::Drop, false);
+		misses.given_up.insert(key + 1..key + 2);
 		let reader = Standing {
 			from: BASE,
 			handed: Some(key + 2),
 			..Default::default()
 		};
-		record.settle(|| track.clone(), &mut (), reader);
+		record.settle(|| track.clone(), &mut misses, reader);
 		assert!(!record.owes(), "an unbounded pool never presses");
-		most = most.max(record.runs());
+		most = most.max(record.runs() + misses.runs());
 	}
 	assert!(most <= 2 * FOLD_RUNS, "{most} runs at most");
-	assert_eq!(pool.used(), record.runs() * RUN_OVERHEAD);
+	assert_eq!(pool.used(), (record.runs() + misses.runs()) * RUN_OVERHEAD);
 	assert_eq!(
 		record.untold(BASE..BASE + 20_000),
 		RangeSet::new(),
@@ -1355,4 +1400,26 @@ fn an_unfoldable_record_backs_off() {
 		record.runs()
 	);
 	assert!(record.fold_at <= 4 * record.runs());
+}
+
+/// Without a debt, a miss still asked or judged stale stops the fold, which steps over its whole
+/// run at once: settling scales with the runs held, never with how many keys a run spans.
+#[test]
+fn an_unpressed_fold_steps_over_open_misses_whole() {
+	let (_pool, track) = roomy();
+	let mut record = Record::default();
+	const WIDE: u64 = 1 << 50;
+	record.tell(0..WIDE + 400, Report::Final);
+	for key in (0..100).chain((WIDE..WIDE + 400).step_by(2)) {
+		record.delivered.insert(key);
+	}
+	let mut misses = Verdicts::default();
+	misses.asked.insert(150..WIDE / 2);
+	misses.stale.insert(WIDE / 2..WIDE);
+	record.settle(|| track.clone(), &mut misses, Standing::default());
+
+	assert!(record.runs() < 64, "folded to {} runs", record.runs());
+	assert_eq!(record.floor, 150, "the floor stops at the asked miss");
+	assert!(record.delivered.covers(WIDE..WIDE + 400), "folded above them");
+	assert!(!record.delivered.contains(WIDE - 1), "the stale miss is kept");
 }
