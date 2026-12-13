@@ -178,17 +178,16 @@ carla-service-status:
 carla-service-logs:
     journalctl --user -u carla-worker.service -u carla-sim.service -f
 
-# `just check` lints and formats it.
-[working-directory("carla")]
+# Check the CARLA simulator and its service scripts.
 carla-check:
-    cd sim && {{ carla_dev }} --locked pyright
-    cd sim && {{ carla_dev }} --locked pytest -q
-    sim/python.test.sh
-    sim/server.test.sh
-    sim/systemd/install-user-service.test.sh
-    bridge/gpu.test.sh
+    cd carla/sim && {{ carla_dev }} --locked pyright
+    cd carla/sim && {{ carla_dev }} --locked pytest -q
+    carla/sim/python.test.sh
+    carla/sim/server.test.sh
+    carla/sim/systemd/install-user-service.test.sh
+    carla/bridge/gpu.test.sh
 
-# avoiding a second full compilation of the bridge workspace.
+# Check the native bridge separately from the simulator.
 [working-directory("carla")]
 carla-bridge-check:
     cd bridge && cargo fmt --check
@@ -580,13 +579,12 @@ voice-service-status:
 voice-service-logs:
     journalctl --user -u voice-demo.service -f
 
-# `just check` lints and formats it.
-[working-directory("voice")]
+# Check the voice demo and its service scripts.
 voice-check:
-    {{ voice_dev }} --locked pyright
-    {{ voice_dev }} --locked pytest -q
-    ./python.test.sh
-    systemd/install-user-service.test.sh
+    cd voice && {{ voice_dev }} --locked pyright
+    cd voice && {{ voice_dev }} --locked pytest -q
+    voice/python.test.sh
+    voice/systemd/install-user-service.test.sh
 
 # Run the web server targeting the default relay.
 [working-directory("web")]
