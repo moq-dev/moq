@@ -9,7 +9,7 @@
 //! session puts the ones it is handed into the origin, minting a source per request.
 
 use std::{
-	collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+	collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
 	ops::Bound,
 	sync::Arc,
 	task::Poll,
@@ -219,6 +219,11 @@ pub(in crate::lite) struct Routed {
 	/// The Announce IDs of the claims at each absolute path, so a limit change visits only
 	/// the claims its changed prefixes reach.
 	by_path: BTreeMap<Path, BTreeSet<u64>>,
+	/// The path and Identity of each live claim of a peer that exchanges no routes, which
+	/// names each at most once.
+	shown: HashSet<(Path, Identity)>,
+	/// The peer sent its first ANNOUNCE_OK: before it, the stream answers nothing asked.
+	answered: bool,
 	/// The claim changes since the last floor.
 	pending: Batch,
 	decoder: lite::AnnounceDecoder,
@@ -403,6 +408,8 @@ impl Routed {
 			next_route: 0,
 			claims: HashMap::new(),
 			by_path: BTreeMap::new(),
+			shown: HashSet::new(),
+			answered: false,
 			pending: Batch::default(),
 			decoder: Default::default(),
 			slots: subscriber.announces.clone(),
@@ -556,6 +563,7 @@ impl Routed {
 		shrink(&mut self.routes);
 		shrink(&mut self.named);
 		shrink(&mut self.claims);
+		shrink(&mut self.shown);
 		shrink(&mut self.held);
 		shrink(&mut self.pending.live);
 		shrink(&mut self.served);
@@ -612,6 +620,7 @@ impl Routed {
 	/// neighbour asked for nothing.
 	fn ok(&mut self) -> Result<(), Error> {
 		let editing = self.edits.pop_front().ok_or(Error::ProtocolViolation)?;
+		self.answered = true;
 		let mut removed = Vec::new();
 		for id in &editing.remove {
 			if let Some(asked) = self.asked.remove(id) {
@@ -641,9 +650,7 @@ impl Routed {
 				.map(|(id, _)| *id)
 				.collect();
 			for id in gone {
-				self.decoder.end(id)?;
-				self.forget(id);
-				self.held.pop();
+				self.retire(id)?;
 			}
 			if self.routing {
 				self.held.truncate(self.held.len().saturating_sub(self.routes.len()));
@@ -717,9 +724,7 @@ impl Routed {
 				self.held.pop();
 				// The route's end retires every claim under it.
 				for claim in claims {
-					self.decoder.end(claim)?;
-					self.forget(claim);
-					self.held.pop();
+					self.retire(claim)?;
 				}
 				let offer = None;
 				self.stream
@@ -744,8 +749,18 @@ impl Routed {
 				identity,
 				claim,
 			} => {
+				if !self.answered {
+					return Err(refused(route::Error::Unasked, &mut self.cause));
+				}
 				let relative = self.decoder.start(Some(suffix))?;
 				let id = self.decoder.last();
+				// Kept per path the wire names, so a claim this node cannot file still counts.
+				if !self.routing
+					&& let Some(relative) = &relative
+					&& !self.shown.insert((relative.clone(), identity.clone()))
+				{
+					return Err(Error::ProtocolViolation);
+				}
 				let path = relative.as_ref().and_then(|relative| self.root.join(relative).ok());
 				// Fields valid alone can still resolve to a path this node cannot hold. The
 				// claim keeps its id, and reaches no reader here.
@@ -785,9 +800,7 @@ impl Routed {
 				self.changed(id, false)?;
 			}
 			Wire::End { id, lost } => {
-				self.decoder.end(id)?;
-				let wire = self.forget(id).ok_or(Error::ProtocolViolation)?;
-				self.held.pop();
+				let wire = self.retire(id)?;
 				let change = match lost {
 					true => Change::Lost,
 					false => Change::Ended,
@@ -849,6 +862,17 @@ impl Routed {
 			true => Ok(()),
 			false => Err(Error::ProtocolViolation),
 		}
+	}
+
+	/// Retire the live claim with Announce ID `id`, giving back its slot.
+	fn retire(&mut self, id: u64) -> Result<WireClaim, Error> {
+		self.decoder.end(id)?;
+		let wire = self.forget(id).ok_or(Error::ProtocolViolation)?;
+		self.held.pop();
+		if let Some(relative) = &wire.relative {
+			self.shown.remove(&(relative.clone(), wire.identity.clone()));
+		}
+		Ok(wire)
 	}
 
 	/// The claim with Announce ID `id` started, when `fresh`, or changed: a routing
@@ -1207,17 +1231,14 @@ fn refile(
 	filing: Vec<Path>,
 	changed: bool,
 ) -> Vec<(node::Broadcast, Change)> {
-	let depth = wire.path.as_ref().map_or(0, crate::path::wire_depth);
+	let depth = wire.path.as_ref().map_or(0, |path| path.parts().count());
 	let mut changes = Vec::new();
 	for path in &filing {
 		if !changed && wire.filed.contains(path) {
 			continue;
 		}
 		let mut claim = wire.claim.clone();
-		claim.item.above = claim
-			.item
-			.above
-			.saturating_add((crate::path::wire_depth(path) - depth) as u64);
+		claim.item.above = claim.item.above.saturating_add((path.parts().count() - depth) as u64);
 		changes.push(((path.clone(), identity.clone()), Change::Live(claim)));
 	}
 	for path in &wire.filed {

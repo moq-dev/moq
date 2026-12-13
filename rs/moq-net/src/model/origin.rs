@@ -5722,7 +5722,15 @@ impl kio::Task for FrontServe {
 				// Every transition, for telling how a front ended a track in a run that failed.
 				let traced = tracing::enabled!(tracing::Level::DEBUG).then(|| format!("{event:?}"));
 				let selected = matches!(event, Event::Selected { .. });
+				let news = self.front.news();
 				let actions = self.front.step(event);
+				// The table moved while the serving route still wins: news for every fetched group
+				// waiting on a route that lost it.
+				if self.front.news() != news {
+					for io in self.tracks.values() {
+						io.routes.news();
+					}
+				}
 				if let Some(event) = traced {
 					tracing::debug!(path = %self.path, %event, ?actions, "front step");
 				}

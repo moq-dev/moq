@@ -93,6 +93,9 @@ struct Route {
 	spliced: Option<u64>,
 	/// The id the next stage takes.
 	next_stage: u64,
+	/// Bumped each time the table moves while the serving route still wins: the news a
+	/// fetched group its route withdrew waits for, as the copy it was asked of stays.
+	news: u64,
 }
 
 impl Route {
@@ -383,6 +386,13 @@ impl Producer {
 				.lock()
 				.unwrap_or_else(PoisonError::into_inner)
 				.sync(&kio::Waiter::noop());
+		}
+	}
+
+	/// The table moved while the serving route still wins; see [`Route::news`].
+	pub(super) fn news(&self) {
+		if let Ok(mut route) = self.state.write() {
+			route.news += 1;
 		}
 	}
 
