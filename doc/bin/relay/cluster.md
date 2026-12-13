@@ -101,6 +101,10 @@ peers from `connect`, [`api.url`](#dynamic-peer-lists), or
 connect = ["https://us-east.example.com/"]
 ```
 
+A peer URL whose scheme the relay can't dial (such as `ftp://`, or `wss://`
+with WebSocket turned off) fails startup, naming the peer. One served later by
+`api.url` or LAN discovery is logged once and skipped instead of redialed.
+
 A chain (`eu-west <- us-east <- us-west`) dedupes fetches through the middle;
 a full mesh trades that for one fewer hop. Mix shapes as your traffic demands.
 

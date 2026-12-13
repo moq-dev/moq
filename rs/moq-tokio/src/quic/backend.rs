@@ -195,11 +195,12 @@ pub enum Error {
 	#[error("{0}")]
 	Server(String),
 
-	/// The QUIC handshake never completed for an incoming connection.
+	/// The QUIC handshake never completed for an incoming raw QUIC connection.
 	#[error("failed to establish QUIC connection: {0}")]
 	Establish(String),
 
-	/// The client connected but never sent a valid WebTransport CONNECT request.
+	/// A WebTransport client never completed the QUIC handshake or never sent a valid CONNECT
+	/// request: the server starts HTTP/3 before the handshake completes, so both end here.
 	#[error("failed to receive WebTransport request: {0}")]
 	RecvRequest(String),
 
@@ -988,13 +989,6 @@ pub(crate) async fn accept(
 	let remote = conn.remote_address();
 	tracing::debug!(%host, ip = %remote, %alpn, "accepting");
 
-	// Wait for the QUIC connection to be established.
-	let conn = conn.await.map_err(|err| Error::Establish(crate::error::message(err)))?;
-
-	let span = tracing::Span::current();
-	span.record("id", conn.stable_id());
-	tracing::debug!(%host, ip = %remote, %alpn, "accepted");
-
 	let link = crate::server::Link {
 		remote: Some(remote),
 		local: None,
@@ -1004,11 +998,15 @@ pub(crate) async fn accept(
 
 	match alpn.as_str() {
 		web::ALPN => {
-			// Wait for the CONNECT request, then capture its URL and mTLS identity before
+			// Start HTTP/3 before the handshake completes, so our SETTINGS go out as 0.5-RTT
+			// data. Wait for the CONNECT request, then capture its URL and mTLS identity before
 			// the response consumes it.
+			let conn = conn.into_half_rtt();
+			tracing::Span::current().record("id", conn.stable_id());
 			let request = web::Request::accept(conn)
 				.await
 				.map_err(|err| Error::RecvRequest(crate::error::message(err)))?;
+			tracing::debug!(%host, ip = %remote, %alpn, "accepted");
 			let url = Some(request.request().url.clone());
 			let identity = request.connection().peer_identity().map(|chain| tls.peer(chain));
 			// The authority the client put in its CONNECT URL.
@@ -1042,6 +1040,9 @@ pub(crate) async fn accept(
 		// this also covers versions omitted from `moq_net::ALPNS` but enabled
 		// in this server's configuration.
 		alpn if alpns.contains(&alpn) => {
+			let conn = conn.await.map_err(|err| Error::Establish(crate::error::message(err)))?;
+			tracing::Span::current().record("id", conn.stable_id());
+			tracing::debug!(%host, ip = %remote, %alpn, "accepted");
 			let identity = conn.peer_identity().map(|chain| tls.peer(chain));
 			// Raw QUIC carries no request URL; the path rides the SETUP. The TLS SNI is the
 			// only authority the client can offer here, and it is optional.

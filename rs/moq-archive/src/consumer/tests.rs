@@ -1258,6 +1258,27 @@ async fn a_time_range_resolves_from_the_archive() {
 	}
 }
 
+/// A time start asked before the archive feeds its first object waits for that object,
+/// which may hold the group containing the time, rather than starting past it.
+#[tokio::test(start_paused = true)]
+async fn a_time_start_before_the_first_object_waits_for_it() {
+	let archive = Archive::new();
+	archive.track("video", 0, true).await;
+
+	let (broadcast, _run) = serve(&archive.store).await;
+	let track = broadcast.consume().track("video").unwrap();
+	let subscription = Subscription::default()
+		.with_ranges([track::Range::from(track::Start::Time(4_500)).with_order(Order::Ascending)]);
+	let mut reader = track.subscribe(subscription).await.unwrap().ordered();
+	kio::clock::sleep(2 * REFRESH).await;
+	stored(&archive, 0..10).await;
+	assert_eq!(
+		sequence(&mut reader).await,
+		Some(4_000),
+		"the group containing the time"
+	);
+}
+
 /// A time start whose lookup fails at the store, by a failing GET or an object that doesn't
 /// decode, fails the subscription with that failure, rather than starting where the groups
 /// cached happen to say.

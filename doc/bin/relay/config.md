@@ -188,11 +188,13 @@ certificate, route hop, or cluster-looking URL alone does not select peer limits
 ```toml
 [limits.client]
 announces = 1000                     # Simultaneous broadcasts or namespaces.
+tracks = 1000                        # Simultaneous tracks its listings hold.
 announce_bytes = "256KiB"            # Bytes of path its moq-lite-07 announcements name.
 live_edges = "256MiB"                # Bytes of live edges its tracks hold; "none" for no bound.
 
 [limits.peer]
 announces = 100000
+tracks = 100000
 announce_bytes = "16MiB"
 live_edges = "none"                  # No bound (the default).
 
@@ -233,6 +235,11 @@ removed `requests` limit is refused at startup. Size peer limits
 for the combined traffic they carry, and use session peak counters to check
 announcement and subscription headroom. Exceeding `announces` closes the session
 with `TOO_MANY_REQUESTS`; reconnecting with the same load will exceed it again.
+`tracks` bounds the tracks a session's track listings hold across every broadcast
+listed, apart from `announces`; a listing past it fails alone and the session
+stays. Listed tracks once counted against `announces`, so a relay that raised
+`announces` for a client listing many tracks should raise `tracks` with it.
+`tracks` has no session peak counter yet.
 Zero admits no entries of that kind, not unlimited entries.
 
 `announce_bytes` bounds the paths a session's moq-lite-07 announcements name in all.
@@ -386,7 +393,7 @@ replacement is up and it carries no subscription or fetch.
 [cache]
 capacity = "8GiB"                    # Target bytes of cached groups and buffered datagrams. "75%" of memory also works.
 headroom = "10%"                     # Keep this much system memory free and grow into the rest (the default).
-duration = "30s"                     # Set the cache idle window and cap every track's max age.
+duration = "30s"                     # Set the cache idle window.
 pins = "1%"                          # Let in-process consumers pin this much past pressure (the default).
 ```
 
@@ -419,9 +426,10 @@ stay cached for up to twice that window after its last read or write (60s by
 default), or 250 ms at the 100 ms minimum. Delayed sweeps can extend retention.
 A track's retention is that window, or its max age when shorter.
 Idle expiry spares the latest group of a live track and groups reserved for
-waiting readers within the byte budget. Setting `duration` also caps how long
-a superseded group stays fresh. When it is unset, each track keeps its own max
-age. The latest group of every track is kept past `capacity`: whole once it finished, so a new
+waiting readers within the byte budget. Tracks keep their advertised max age.
+If eviction interrupts a reader mid-group, the relay can fetch the remaining
+frames from upstream. The latest group of every track is kept past `capacity`:
+whole once it finished, so a new
 viewer always gets it, a catalog included. While it is still arriving, it and any
 group still being read shed their oldest frames instead. A group the relay can replay
 mid-group (an uncompressed one arriving over moq-lite-07 or later, or published here by a

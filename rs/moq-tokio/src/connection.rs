@@ -54,7 +54,7 @@ async fn close_by(session: moq_net::Session, deadline: kio::clock::Instant) -> R
 /// on like any other failure: settling it too would read the error's kind. Nothing else about
 /// the error's kind matters.
 fn verdict(client: &Client, url: &url::Url, err: &Error) -> Verdict {
-	if !client.reaches(url) {
+	if client.dialable(url).is_err() {
 		return Verdict::Unusable;
 	}
 	match err
@@ -2923,7 +2923,7 @@ mod tests {
 			config.websocket.enabled = Some(false);
 			let client = config.init(Default::default()).expect("build client");
 			assert!(
-				!client.reaches(&url("wss://localhost/")),
+				client.dialable(&url("wss://localhost/")).is_err(),
 				"a disabled WebSocket reaches nothing"
 			);
 		}
