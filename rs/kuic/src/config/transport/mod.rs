@@ -129,6 +129,16 @@ pub struct Config {
 	/// Defaults to `true`. When disabled, connections start with a 1200-byte UDP payload limit.
 	pub mtu_discovery: bool,
 
+	/// Longest to hold back acknowledging an ACK-eliciting packet, which the peer adds to its
+	/// probe timeout, 50 ms by default
+	///
+	/// Advertised in whole milliseconds as the `max_ack_delay` transport parameter, and the ACK
+	/// timer runs on the same truncated value. Must be at least 1 ms, the `min_ack_delay` this
+	/// side advertises, and under 16384 ms (RFC 9000 section 18.2). Once half of it has passed,
+	/// the pending ACK rides at the front of the next outgoing packet instead of waiting for
+	/// room left behind its STREAM frames. A peer's ACK_FREQUENCY frame overrides it.
+	pub max_ack_delay: Duration,
+
 	/// Test override for acknowledgement frequency, or `None` (the default) to adapt to the
 	/// data path's congestion window after initial Startup
 	///
@@ -220,7 +230,21 @@ impl Config {
 		{
 			return Err(ConfigError::IdleTimeout);
 		}
+		if !(1..MAX_ACK_DELAY_LIMIT_MS).contains(&self.max_ack_delay.as_millis()) {
+			return Err(ConfigError::MaxAckDelay);
+		}
 		Ok(())
+	}
+
+	/// The `max_ack_delay` transport parameter, in whole milliseconds
+	pub(crate) fn max_ack_delay_millis(&self) -> VarInt {
+		VarInt::try_from(self.max_ack_delay.as_millis()).expect("validated")
+	}
+
+	/// How long the ACK timer holds back an acknowledgement: what the transport parameter
+	/// advertises, so the peer's probe timeout never fires before it
+	pub(crate) fn local_max_ack_delay(&self) -> Duration {
+		Duration::from_millis(self.max_ack_delay_millis().into_inner())
 	}
 
 	/// The stream limit for each direction
@@ -281,6 +305,12 @@ pub fn ping_interval(configured: Option<Duration>, idle_timeout: Option<Duration
 
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The default [`Config::max_ack_delay`]
+const DEFAULT_MAX_ACK_DELAY: Duration = Duration::from_millis(50);
+
+/// The exclusive upper bound on `max_ack_delay` in milliseconds (RFC 9000 section 18.2)
+const MAX_ACK_DELAY_LIMIT_MS: u128 = 1 << 14;
+
 /// The path limit every test config starts from: `KUIC_TEST_MAX_PATHS`, or none
 #[cfg(test)]
 fn test_max_paths() -> Option<NonZeroU8> {
@@ -313,6 +343,7 @@ impl Default for Config {
 			min_mtu: INITIAL_MTU,
 			pad_to_mtu: false,
 			mtu_discovery: true,
+			max_ack_delay: DEFAULT_MAX_ACK_DELAY,
 			ack_frequency: None,
 			receive_timestamps: None,
 
@@ -357,6 +388,7 @@ impl fmt::Debug for Config {
 			min_mtu,
 			pad_to_mtu,
 			mtu_discovery,
+			max_ack_delay,
 			ack_frequency,
 			receive_timestamps,
 			congestion: _,
@@ -385,6 +417,7 @@ impl fmt::Debug for Config {
 			.field("min_mtu", min_mtu)
 			.field("pad_to_mtu", pad_to_mtu)
 			.field("mtu_discovery", mtu_discovery)
+			.field("max_ack_delay", max_ack_delay)
 			.field("ack_frequency", ack_frequency)
 			.field("receive_timestamps", receive_timestamps)
 			// congestion not debug
@@ -400,20 +433,4 @@ impl fmt::Debug for Config {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::LimitsError;
-
-	/// `None` is how to leave these unset; a zero would read as a setting it is not.
-	#[test]
-	fn validate_refuses_zero_timers() {
-		let config = Config {
-			idle_timeout: Some(Duration::ZERO),
-			..Config::default()
-		};
-		assert_eq!(config.validate(), Err(ConfigError::IdleTimeout));
-		let mut config = Config::default();
-		config.limits.ping_interval = Some(Duration::ZERO);
-		assert_eq!(config.validate(), Err(ConfigError::Limits(LimitsError::PingInterval)));
-	}
-}
+mod test;

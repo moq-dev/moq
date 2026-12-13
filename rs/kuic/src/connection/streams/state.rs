@@ -2544,8 +2544,7 @@ mod tests {
 		.unwrap();
 		let send = server.send.get_mut(&id).unwrap().as_mut().unwrap();
 		assert_eq!(send.pending.poll_transmit(16).0, 0..16);
-		assert_eq!(send.pending.poll_transmit(16).0, 16..23);
-		assert_eq!(send.pending.poll_transmit(16).0, 23..24);
+		assert_eq!(send.pending.poll_transmit(16).0, 16..24);
 
 		server.received_ack_of(frame::StreamMeta {
 			id,

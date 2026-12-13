@@ -1021,6 +1021,12 @@ impl PendingAcks {
 			.map(|earliest_unacked| earliest_unacked.saturating_add(max_ack_delay))
 	}
 
+	/// Whether an ACK-eliciting packet has waited at least `delay` for its acknowledgement
+	pub(super) fn held_since(&self, now: Instant, delay: Duration) -> bool {
+		self.earliest_ack_eliciting_since_last_ack_sent
+			.is_some_and(|earliest| earliest.saturating_add(delay) <= now)
+	}
+
 	/// Whether any ACK frames can be sent even if doing so requires a dedicated packet
 	pub(super) fn can_send(&self) -> bool {
 		self.immediate_ack_required && !self.ranges.is_empty()
