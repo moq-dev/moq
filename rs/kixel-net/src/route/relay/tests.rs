@@ -161,14 +161,25 @@ fn each_claimant_exports_its_best_way() {
 	);
 }
 
-/// A request naming a forwarding node whose claims this node has yet to hear follows the
-/// route to that node, but never back to the neighbour that asked.
+/// A request naming a forwarding node that holds no covering claim here goes nowhere,
+/// though a route to that node exists, and does not wait: no claim of it is shown, so
+/// nothing will make its sender retry. Once the claim arrives it follows the route, but
+/// never back to the neighbour that asked.
 #[test]
-fn a_request_for_an_unheard_claim_follows_the_route_but_not_back() {
+fn a_request_for_an_unheard_claim_is_unroutable() {
 	let mut router = Router::<usize, u64, Run>::new(node(1), debounce(HOP));
 	open(&mut router, 2, Role::Routing(node(2)));
 	router.recv(2, route(5, 2, 1)).unwrap();
 	let broadcast = (p("live"), 7);
+	assert_eq!(router.step(node(5), &broadcast, None), None);
+	assert!(!router.awaits(node(5), &broadcast, None));
+
+	let claims = Msg::Claims {
+		origin: node(5),
+		changes: vec![(broadcast.clone(), claim(run(1), 0))],
+		floor: 1,
+	};
+	router.recv(2, claims).unwrap();
 	assert_eq!(router.step(node(5), &broadcast, None), Some(Next::Via(2)));
 	assert_eq!(router.step(node(5), &broadcast, Some(2)), None);
 }
