@@ -1221,6 +1221,9 @@ async fn cross_cluster(lane: Lane, link: PeerLink) {
 					Step::Settled(sequence, outcome, generation)
 				}
 				Some((update, active)) = next_update(&mut announced) => Step::Route(update.prefix.to_string(), active),
+				// The subscriber's session closed: its announcements ended with the
+				// subscription down and nothing left pending.
+				else => panic!("the subscriber's announcements ended with nothing left to settle"),
 			}
 		})
 		.await
