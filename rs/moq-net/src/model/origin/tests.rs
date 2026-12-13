@@ -10631,7 +10631,7 @@ async fn own_cursor_dominance_counts_only_the_exported_way() {
 /// Every claimant's unmarked exported way dominates a peer-learned lite-06 transit route:
 /// a scoped upstream is told the closest claim it may be told (`Router::stands`), so a
 /// non-closest claimant's unmarked way reaches it while the closest is marked. A way
-/// whose chain would reach the hop limit once stamped reaches no one, and never does.
+/// whose chain an upstream could not take once stamped twice never does.
 #[kio::test]
 async fn own_cursor_dominance_counts_every_claimants_unmarked_way_for_peer_routes() {
 	let producer = origin(99).produce();
@@ -10665,7 +10665,7 @@ async fn own_cursor_dominance_counts_every_claimants_unmarked_way_for_peer_route
 			.with_marked(marked)
 			.with_cost(2)
 	};
-	let long: Vec<u64> = (100..100 + crate::route::MAX_HOPS as u64 - 1).collect();
+	let long: Vec<u64> = (100..100 + crate::route::MAX_HOPS as u64 - 2).collect();
 	// Relay 2's claim is the closest, over a marked way. Relay 3's exported way is marked
 	// too, with an unmarked standby behind it; relay 4's is unmarked, but too long to export.
 	let _closest = lite07.announce("room", way(2, true, true, true, &[2])).unwrap();

@@ -3543,10 +3543,10 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 					// Lost, and waiting out the debounce: the first of what it showed that
 					// `peer` may be told, as `tellable` admits a claim still held.
 					None => {
-						let (from, gone) = (tier.iter()).find_map(|(from, _)| {
+						let (from, gone) = (tier.iter()).find_map(|(from, at)| {
 							let gone = self.gone.get(from)?.get(identity)?.iter().find(|gone| {
-								!hidden(gone.source)
-									&& !(port.upstream && gone.claim.marked)
+								precedence(&gone.claim.item) == *at
+									&& !hidden(gone.source) && !(port.upstream && gone.claim.marked)
 									&& gone.claim.fits(self.me.relay, self.forwards)
 							})?;
 							Some((from, gone))
