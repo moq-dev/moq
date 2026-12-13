@@ -1129,7 +1129,7 @@ mod tests {
 				let _ = moq_net::clock::run(driver).await;
 			}
 		});
-		connecting.await.unwrap().expect("dialed");
+		let _established = connecting.await.unwrap().expect("dialed");
 		let broadcast = peer
 			.consume()
 			.follow("b", None)
@@ -1180,7 +1180,6 @@ mod tests {
 	/// rather than seeing the link drop.
 	#[tokio::test(start_paused = true)]
 	async fn a_first_dial_published_as_the_drain_starts_hears_goaway() {
-		use futures::StreamExt;
 		const DRAIN: Duration = Duration::from_secs(600);
 		let (trigger, shutdown) = Observer::new(DRAIN);
 		let published = moq_tokio::origin::spawn();
@@ -1205,17 +1204,20 @@ mod tests {
 		let mut routes = peer.consume().routes();
 		let (session, driver) = handshake.with_subscriber(peer.clone()).ok().await.unwrap();
 		let peer_side = tokio::spawn(async move { moq_net::clock::run(driver).await });
-		std::future::IntoFuture::into_future(link.clone())
+		let _established = std::future::IntoFuture::into_future(link.clone())
 			.await
 			.expect("published before the drain decides");
 		let route = routes.next().await.expect("announced").announce.route;
 		assert!(!route.draining(), "the route drains before the GOAWAY");
 
 		let drain = tokio::spawn(async move { serving.drain_link(link).await });
-		kio::clock::timeout(Duration::from_secs(1), kio::wait(|waiter| session.draining().poll(waiter)))
-			.await
-			.expect("the neighbour heard no GOAWAY")
-			.expect("the link closed without a GOAWAY");
+		kio::clock::timeout(
+			Duration::from_secs(1),
+			kio::wait(|waiter| session.draining().poll(waiter)),
+		)
+		.await
+		.expect("the neighbour heard no GOAWAY")
+		.expect("the link closed without a GOAWAY");
 		let route = kio::clock::timeout(Duration::from_secs(1), routes.next())
 			.await
 			.expect("the neighbour kept its route ranked live")
@@ -1248,10 +1250,7 @@ mod tests {
 			.await
 			.expect("the drain waited on a dial that carries nothing");
 		drop(dial);
-		assert!(
-			established.await.unwrap().is_err(),
-			"the first dial outlived the drain"
-		);
+		assert!(established.await.unwrap().is_err(), "the first dial outlived the drain");
 	}
 
 	#[tokio::test(start_paused = true)]
