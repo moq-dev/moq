@@ -261,7 +261,8 @@ x11-bench-ci:
 # which only the opt-in x86_64 Linux shell carries: run
 # `nix develop .#android -c just rs android`. android.yml runs it outside Nix on
 # the runner's NDK instead, with the workspace-hack disabled
-# (`cargo hakari disable && cargo update --workspace`).
+# (`cargo hakari disable && cargo update --workspace`); do the same on other
+# hosts with your own NDK, then restore Cargo.lock and rs/workspace-hack.
 
 # Lint the Android backends, which the host-target clippy skips, and assert the
 # moq-ffi library links logcat (`Log::init` is silent on Android without it) and
@@ -280,7 +281,7 @@ android *args:
     undefined="$(nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so)" && ! printf '%s' "$undefined" | grep -Eq '__cxa_(begin_catch|guard_acquire|pure_virtual)|__gxx_personality'
 
 # Run moq-video's ignored MediaCodec tests on the Android device or emulator adb
-# reaches. Needs an NDK, like `android`;
+# reaches. Needs an NDK, like `android`, and adb;
 # android.yml's `emulator` job runs it on an x86_64 emulator.
 [positional-arguments]
 android-test *args:

@@ -624,6 +624,54 @@
         legacyPackages = {
           inherit (pkgs) gst_all_1;
 
+          # `nix develop .#android -c just rs android` cross-compiles and lints the
+          # Android backends locally, as android.yml does on its runner's NDK. Its
+          # own nixpkgs instance accepts the Android SDK license and the NDK's
+          # unfree terms, so no other output evaluates with them. Here rather than
+          # in devShells so cache-warm never publishes the NDK to nix.moq.dev and
+          # `nix flake check` never evaluates it. x86_64 Linux only: Google ships
+          # the NDK's host toolchain for no other Linux host.
+          android = pkgs.lib.optionalAttrs (system == "x86_64-linux") (
+            let
+              androidPkgs = import nixpkgs {
+                inherit system;
+                config = {
+                  android_sdk.accept_license = true;
+                  # androidenv evaluates platform-tools alongside the NDK.
+                  allowUnfreePredicate =
+                    pkg:
+                    builtins.elem (pkgs.lib.getName pkg) [
+                      "android-sdk-ndk"
+                      "android-sdk-platform-tools"
+                      "ndk"
+                      "platform-tools"
+                    ];
+                };
+              };
+              # The NDK android.yml's ubuntu-24.04 runner exported as
+              # ANDROID_NDK_HOME when pinned; GitHub moves it on its own schedule.
+              ndkVersion = "27.3.13750724";
+              ndk =
+                (androidPkgs.androidenv.composeAndroidPackages {
+                  includeNDK = true;
+                  inherit ndkVersion;
+                  platformVersions = [ ];
+                  buildToolsVersions = [ ];
+                }).ndk-bundle;
+            in
+            mkDevShell {
+              rust = true;
+              packages = [
+                (rust-stable.override {
+                  extensions = [ "clippy" ];
+                  targets = [ "aarch64-linux-android" ];
+                })
+                pkgs.cargo-ndk
+              ];
+              env.ANDROID_NDK_HOME = "${ndk}/libexec/android-sdk/ndk/${ndkVersion}";
+            }
+          );
+
           # Nightly conformance needs both pinned Moxygen endpoints. Keep this
           # C++ dependency build out of the default shell and flake checks.
           moxygen = pkgs.callPackage ./nix/moxygen.nix { };
@@ -730,51 +778,6 @@
                 pkgs.jemalloc
               ];
           };
-        }
-        # `nix develop .#android -c just rs android` cross-compiles and lints the
-        # Android backends locally, as android.yml does on its runner's NDK. Its own
-        # nixpkgs instance accepts the Android SDK license and the NDK's unfree
-        # terms, so no other output evaluates with them. x86_64 Linux only: Google
-        # ships the NDK's host toolchain for no other Linux host.
-        // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
-          android =
-            let
-              androidPkgs = import nixpkgs {
-                inherit system;
-                config = {
-                  android_sdk.accept_license = true;
-                  # androidenv evaluates platform-tools alongside the NDK.
-                  allowUnfreePredicate =
-                    pkg:
-                    builtins.elem (pkgs.lib.getName pkg) [
-                      "android-sdk-ndk"
-                      "android-sdk-platform-tools"
-                      "ndk"
-                      "platform-tools"
-                    ];
-                };
-              };
-              # The NDK android.yml's ubuntu-24.04 runner exports as ANDROID_NDK_HOME.
-              ndkVersion = "27.3.13750724";
-              ndk =
-                (androidPkgs.androidenv.composeAndroidPackages {
-                  includeNDK = true;
-                  inherit ndkVersion;
-                  platformVersions = [ ];
-                  buildToolsVersions = [ ];
-                }).ndk-bundle;
-            in
-            mkDevShell {
-              rust = true;
-              packages = [
-                (rust-stable.override {
-                  extensions = [ "clippy" ];
-                  targets = [ "aarch64-linux-android" ];
-                })
-                pkgs.cargo-ndk
-              ];
-              env.ANDROID_NDK_HOME = "${ndk}/libexec/android-sdk/ndk/${ndkVersion}";
-            };
         };
 
         formatter = pkgs.nixfmt-tree;
