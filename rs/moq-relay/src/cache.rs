@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Size;
 
+mod cgroup;
 #[cfg(target_os = "linux")]
 mod psi;
 
@@ -201,15 +202,19 @@ impl Config {
 	}
 }
 
-/// Total memory this process can use: the cgroup limit when confined (e.g. a
-/// container), otherwise physical memory.
+/// Total memory this process can use: the tightest cgroup limit when confined (e.g. a
+/// container or a systemd unit's `MemoryMax=` or `MemoryHigh=`), otherwise physical memory.
 pub(crate) fn total_memory() -> anyhow::Result<u64> {
 	let mut sys = system()?;
 	sys.refresh_memory();
-	Ok(match cgroup_limits(&mut sys) {
+	let mut total = match cgroup_limits(&mut sys) {
 		Some(limits) => limits.total_memory,
 		None => sys.total_memory(),
-	})
+	};
+	if let Some(limit) = cgroup::limit() {
+		total = total.min(limit.total);
+	}
+	Ok(total)
 }
 
 /// The memory limits of this process's own cgroup, such as a systemd unit's `MemoryMax`.
@@ -227,14 +232,18 @@ fn cgroup_limits(sys: &mut sysinfo::System) -> Option<sysinfo::CGroupLimits> {
 	sys.process(pid)?.cgroup_limits()
 }
 
-/// Memory this process could still take: its cgroup's room, unless the host as a
-/// whole has less.
+/// Memory this process could still take: its cgroups' room under `memory.max` and
+/// `memory.high`, unless the host as a whole has less.
 fn available(sys: &mut sysinfo::System) -> u64 {
 	sys.refresh_memory();
-	match cgroup_limits(sys) {
-		Some(limits) => limits.free_memory.min(sys.available_memory()),
-		None => sys.available_memory(),
+	let mut available = sys.available_memory();
+	if let Some(limits) = cgroup_limits(sys) {
+		available = available.min(limits.free_memory);
 	}
+	if let Some(limit) = cgroup::limit() {
+		available = available.min(limit.available);
+	}
+	available
 }
 
 fn system() -> anyhow::Result<sysinfo::System> {
