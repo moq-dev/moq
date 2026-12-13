@@ -236,8 +236,10 @@ for the combined traffic they carry, and use session peak counters to check
 announcement and subscription headroom. Exceeding `announces` closes the session
 with `TOO_MANY_REQUESTS`; reconnecting with the same load will exceed it again.
 `tracks` bounds the tracks a session's track listings hold across every broadcast
-listed, apart from `announces`; a listing past it fails with `TOO_MANY_REQUESTS`
-alone and the session stays.
+listed, apart from `announces`; a listing past it fails alone and the session
+stays. Listed tracks once counted against `announces`, so a relay that raised
+`announces` for a client listing many tracks should raise `tracks` with it.
+`tracks` has no session peak counter yet.
 Zero admits no entries of that kind, not unlimited entries.
 
 `announce_bytes` bounds the paths a session's moq-lite-07 announcements name in all.

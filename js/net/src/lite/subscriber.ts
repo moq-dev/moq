@@ -1359,7 +1359,7 @@ export class Subscriber {
 			lister.abort(refused);
 			return;
 		}
-		// Each listed track holds an announces slot: discovery state the peer makes us hold. Each
+		// Each listed track holds a tracks slot: discovery state the peer makes us hold. Each
 		// kind is a namespace apart.
 		const listedTracks = new Set<string>();
 		const listedDatagrams = new Set<string>();

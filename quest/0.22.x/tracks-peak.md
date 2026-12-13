@@ -26,4 +26,4 @@ counters.
   JS stats frame, moq-stats aggregate) so the new `tracks` cap has headroom telemetry?
   - Add `tracks_peak` (Recommended) - one additive field, the same shape as the two
     existing peaks, and the only way to size `tracks` from data
-  - Drop it - operators size `tracks` blind or from `TOO_MANY_REQUESTS` listing resets
+  - Drop it - operators size `tracks` blind or from listing resets
