@@ -106,7 +106,7 @@ impl Recover {
 			// An explicit Position End back-cut always wants recovery once: even if a
 			// Stalled poll after switch-back advanced `self.generation` before the old
 			// bare FIN arrived, the copy will not deliver frames past `range_end`.
-			Cause::Cut => return true,
+			Cause::Cut | Cause::LegacyDrop => return true,
 			Cause::Stalled if copy_failed(&self.copy) => return true,
 			Cause::Closed if route_lost(&self.copy) || self.route.consumer().read().staged.is_some() => return true,
 			_ => {}
@@ -285,6 +285,7 @@ impl Recover {
 			// A verdict would repeat from the route that gave it.
 			if let Some(err) = failed
 				&& generation == self.generation
+				&& !matches!(cause, Cause::LegacyDrop)
 				&& !self.undelivered(err)
 			{
 				return Poll::Ready(Err(err.clone()));
@@ -334,7 +335,7 @@ impl Recover {
 					}
 					// It serves on with no front to replace it, so its close stands.
 					Cause::Closed => return Poll::Ready(Err(Error::Stream(StreamError::NotFound))),
-					Cause::Cut | Cause::Failed(_) => {}
+					Cause::Cut | Cause::LegacyDrop | Cause::Failed(_) => {}
 				}
 			}
 			// A peer can make one frame of progress per reset. Replaying a compressed
@@ -452,7 +453,9 @@ impl Recover {
 			{
 				if StreamError::from(&err) != StreamError::Old
 					|| !(self.excuses(serving)
-						|| (same && cause.error().is_some_and(delivery_loss) && serving.superseded(self.key)))
+						|| (same
+							&& (matches!(cause, Cause::LegacyDrop) || cause.error().is_some_and(delivery_loss))
+							&& serving.superseded(self.key)))
 				{
 					return Poll::Ready(Err(err));
 				}
@@ -649,6 +652,8 @@ pub(in super::super) enum Cause {
 	/// The copy was cut short at a Position End cap (lite-07 bare FIN under a mid-group cap):
 	/// another retained copy or a fetch from the serving route can supply the remaining suffix.
 	Cut,
+	/// A legacy DROP gives up delivery without an explicit OLD reset.
+	LegacyDrop,
 	/// The copy failed with this error.
 	Failed(Error),
 }
@@ -658,6 +663,7 @@ impl Cause {
 	pub(in super::super) fn error(&self) -> Option<&Error> {
 		match self {
 			Self::Failed(err) => Some(err),
+			Self::LegacyDrop => Some(&Error::Stream(StreamError::Old)),
 			Self::Stalled | Self::Closed | Self::Cut => None,
 		}
 	}
@@ -669,6 +675,7 @@ impl std::fmt::Display for Cause {
 			Self::Stalled => f.write_str("stalled behind a newer route"),
 			Self::Closed => f.write_str("closed short after the route moved"),
 			Self::Cut => f.write_str("cut short at a Position End cap"),
+			Self::LegacyDrop => f.write_str("legacy subscription drop"),
 			Self::Failed(err) => err.fmt(f),
 		}
 	}

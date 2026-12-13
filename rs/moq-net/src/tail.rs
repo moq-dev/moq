@@ -36,7 +36,7 @@ pub(crate) struct Tail {
 	first: Option<u64>,
 	// Streams whose header arrived and that are still being read.
 	active: u64,
-	// Group writers owned by this subscription, bounded by the receive stream credit.
+	// Lite-07 writers owned by this subscription, bounded by the receive stream credit.
 	writers: BTreeMap<(u64, u64), group::Handle>,
 	// The publisher's FIN ended the track, its only end before lite-05, so a session that
 	// dies before the tail settles declares that end before aborting.
@@ -237,7 +237,7 @@ impl Reading {
 		}
 	}
 
-	/// Track a group writer until this stream ends.
+	/// Track a lite-07 writer until this stream ends.
 	pub fn writing(&mut self, group: &group::Handle) {
 		if let Some(tail) = &self.tail
 			&& let Ok(mut state) = tail.write()

@@ -1897,9 +1897,7 @@ async function deliver(subscriber: Subscriber, request: FakeStream, id = 0n, key
 	};
 }
 
-// A Group Stream the publisher reset to make room for a higher-priority one is a final drop on every
-// version: the group ends with TOO_FAR_BEHIND, keeping what arrived, and the drop that follows the
-// reset changes nothing. Mirrors the Rust `a_group_reset_to_make_room_ends`.
+// A bare reader keeps the first verdict. A legacy drop carries no reset code.
 test.each([
 	{ name: "lite-06", version: Version.DRAFT_06, dropFirst: false },
 	{ name: "lite-07", version: Version.DRAFT_07, dropFirst: false },
@@ -1939,9 +1937,10 @@ test.each([
 		if (dropFirst) await drop();
 		first.reset(StreamCode.TooFarBehind);
 		await running;
-		expect(await group?.closed).toMatchObject({ code: StreamCode.TooFarBehind });
+		const code = dropFirst ? StreamCode.Old : StreamCode.TooFarBehind;
+		expect(await group?.closed).toMatchObject({ code });
 		if (!dropFirst) await drop();
-		expect(await group?.closed).toMatchObject({ code: StreamCode.TooFarBehind });
+		expect(await group?.closed).toMatchObject({ code });
 	} finally {
 		track.close();
 		subscriber.close();

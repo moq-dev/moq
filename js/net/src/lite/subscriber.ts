@@ -3031,10 +3031,9 @@ export class Subscriber {
 				// The publisher will never send these groups on this subscription, so they are accounted
 				// for without a stream. Lite-07 tells a stream a drop overtook from one whose gap the grace
 				// gave up on.
-				if (hasSkip(this.version)) {
-					entry.tail.drop(start, end);
-					this.#dropped(entry, start, end);
-				} else entry.tail.account(start, end);
+				if (hasSkip(this.version)) entry.tail.drop(start, end);
+				else entry.tail.account(start, end);
+				this.#dropped(entry, start, end);
 				let refusal: Refusal;
 				if ("old" in resp) {
 					// Stale, recorded under the max age it names it judged under: a reader wider than that
@@ -3046,12 +3045,9 @@ export class Subscriber {
 						hooks.dropTrackGroups(entry.track, given.start, given.end, hole);
 					refusal = stale(new StreamError(StreamCode.Old));
 				} else if (!hasSkip(this.version)) {
-					// A legacy DROP carries no code. Leave arriving groups to the stream's own
-					// verdict and fills to their recovery, whichever order the answers land in.
+					// An untyped drop ends an arriving group as OLD. A routed reader
+					// holding it can recover. Leave independent fills to their own answer.
 					const owed = hasTrackStream(this.version) ? hooks.fillsOwe(entry.track, start, end) : [];
-					for (const key of entry.reading?.values() ?? []) {
-						if (key >= start && key < end) insertRun(owed, key, key + 1n);
-					}
 					for (const given of runGaps(owed, start, end))
 						hooks.dropTrackGroups(entry.track, given.start, given.end, { reason: "old" });
 					refusal = stale(new StreamError(StreamCode.Old));
@@ -3697,7 +3693,7 @@ export class Subscriber {
 				throw violation;
 			}
 			// Registered before any duplicate wait below, so a drop that lands during it finds the read.
-			if (hasTrackStream(this.version)) {
+			if (hasSkip(this.version)) {
 				entry.reading ??= new Map();
 				entry.reading.set(counted, group.key);
 			}

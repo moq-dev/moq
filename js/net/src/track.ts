@@ -55,6 +55,7 @@ import {
 	insertDrops,
 	insertRun,
 	type Land,
+	LegacyDrop,
 	NO_MAX_DELAY,
 	type Opening,
 	type Recv,
@@ -2504,7 +2505,8 @@ export class Producer {
 		// the readers it covers, so a fill asked by any other is still owed.
 		if (hole.maxAge === undefined) this.#fills.dropped(start, end);
 		for (const run of runs) this.#setDrops(run.start, run.end, hole);
-		for (const group of arriving) hooks.abortGroup(group, holeError(hole));
+		for (const group of arriving)
+			hooks.abortGroup(group, hole.reason === "old" ? new LegacyDrop() : holeError(hole));
 		// A pending tail owes nothing the publisher gave up (see `#owes`). The arrivals leave the
 		// run out while it is held, as in Rust: arriving it would open a gap below it, dated now,
 		// which folds before a group still landing there arrives.
@@ -6879,7 +6881,7 @@ export class Subscriber {
 		};
 		hooks.givenUp = (subscriber, key, lost) => {
 			const { drops, refused } = subscriber.#state;
-			// A typed reset proves that a legacy DROP on this stream described
+			// A routed reader that already holds the group treats a legacy DROP as
 			// delivery loss. The fill must not see it as a final stale verdict.
 			if (lost && subscriber.#state.producer) forgetSuperseded(subscriber.#state.producer, key);
 			const drop = drops.at(key);

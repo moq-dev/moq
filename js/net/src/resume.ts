@@ -68,6 +68,7 @@ import {
 	insertDrops,
 	insertRun,
 	type Land,
+	LegacyDrop,
 	NO_MAX_DELAY,
 	type RecoverCause,
 	type Recv,
@@ -155,7 +156,8 @@ function unroutable(err: Error): boolean {
 function deliveryLoss(error: Error): boolean {
 	return (
 		error instanceof StreamError &&
-		(error.code === StreamCode.TooFarBehind ||
+		(error instanceof LegacyDrop ||
+			error.code === StreamCode.TooFarBehind ||
 			error.code === StreamCode.DeliveryTimeout ||
 			error.code === StreamCode.Evicted)
 	);

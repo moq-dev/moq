@@ -399,6 +399,13 @@ export function holeOf(error: Error): Hole {
 	}
 }
 
+/** An untyped drop ended an arriving group. Bare readers see OLD, routed readers can fill. */
+export class LegacyDrop extends StreamError {
+	constructor() {
+		super(StreamCode.Old);
+	}
+}
+
 /** The error a reader waiting on a key given up as `hole` ends with: a key never produced is simply not found. */
 export function holeError(hole: Hole): Error {
 	switch (hole.reason) {

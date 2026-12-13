@@ -1682,13 +1682,14 @@ impl Consumer {
 			if matches!(res, Poll::Ready(Ok(_))) && self.read_idx >= self.size() {
 				self.resume = Resume::None;
 			}
-			let failed = match &res {
+			let (cause, evicted) = match &res {
 				Poll::Ready(Ok(_)) => return res,
-				Poll::Ready(Err(err)) => Some(err.clone()),
-				Poll::Pending => None,
+				Poll::Ready(Err(err)) => {
+					let state = self.state.read();
+					(state.outcome.failure(err), state.outcome.evicted() && !state.sparse())
+				}
+				Poll::Pending => (super::resume::Cause::Stalled, false),
 			};
-			let evicted = failed.is_some() && self.evicted();
-			let cause = failed.map_or(super::resume::Cause::Stalled, super::resume::Cause::Failed);
 			let reroute = match &mut self.resume {
 				Resume::Route(routed) => {
 					// A local eviction waits on its flight like a stalled read, watching
@@ -1779,13 +1780,6 @@ impl Consumer {
 			self.state = frame.state;
 			self.source = frame.source;
 		}
-	}
-
-	/// Whether the pool evicted this frame's copy, which a flight continues only when dense:
-	/// a flight asks from the frame's ordinal, which names the frame only on a dense copy.
-	fn evicted(&self) -> bool {
-		let state = self.state.read();
-		state.outcome.evicted() && !state.sparse()
 	}
 
 	/// `Old` once the drift budget gives up on a stalled read, else `res`.

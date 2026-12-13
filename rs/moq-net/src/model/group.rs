@@ -443,6 +443,14 @@ impl Outcome {
 		}
 	}
 
+	/// Preserve the origin of OLD even after the track forgets its drop.
+	pub(super) fn failure(&self, err: &Error) -> Cause {
+		match self {
+			Self::Aborted(Abort::LegacyDrop) => Cause::LegacyDrop,
+			_ => Cause::Failed(err.clone()),
+		}
+	}
+
 	/// Whether the pool evicted this copy, so a reader short of its end is owed the frames
 	/// it freed, which a flight of the group brings.
 	pub(super) fn evicted(&self) -> bool {
@@ -460,6 +468,8 @@ pub(super) enum Abort {
 	/// cache policy, not this node's, so the copy is abandoned and lends its frames on.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	Received(Error),
+	/// An untyped subscription drop ended this delivery before any stream reset.
+	LegacyDrop,
 	/// Anything else: the copy failed, was given up, or aged out.
 	Failed(Error),
 }
@@ -471,6 +481,7 @@ impl Abort {
 	fn error(&self) -> &Error {
 		match self {
 			Self::Evicted => &EVICTED,
+			Self::LegacyDrop => &Error::Stream(StreamError::Old),
 			Self::Received(err) | Self::Failed(err) => err,
 		}
 	}
@@ -3535,15 +3546,8 @@ impl Handle {
 		self.abort_unfinished(err);
 	}
 
-	/// [`abort_open`](Self::abort_open) for a drop the subscription delivering it reported, as
-	/// [`Abort::Received`]: a policy code it names is the publisher's word on the group, not
-	/// this node's cache policy, so the copy lends its frames on.
-	pub(super) fn abort_dropped(&self, err: Error) {
-		self.abort_unfinished(Abort::Received(err));
-	}
-
 	/// Abort the copy unless it already ended, returning whether it did.
-	fn abort_unfinished(&self, abort: impl Into<Abort>) -> bool {
+	pub(super) fn abort_unfinished(&self, abort: impl Into<Abort>) -> bool {
 		if let Ok(state) = self.state.write()
 			&& state.outcome.frames().is_none()
 		{
@@ -3978,7 +3982,7 @@ impl Handle {
 	fn commit_abort(&self, mut guard: kio::Mut<'_, GroupState>, abort: impl Into<Abort>) {
 		let abort = abort.into();
 		let err = abort.error();
-		let policy = !matches!(abort, Abort::Received(_))
+		let policy = !matches!(abort, Abort::Received(_) | Abort::LegacyDrop)
 			&& matches!(
 				err,
 				Error::Stream(StreamError::Old) | Error::Timeout | Error::Stream(StreamError::Evicted)
@@ -5240,7 +5244,7 @@ impl Consumer {
 				Poll::Ready(Err(Error::Stream(StreamError::Evicted))) if self.cursor.state.read().past_cut(index) => {
 					Cause::Cut
 				}
-				Poll::Ready(Err(err)) => Cause::Failed(err.clone()),
+				Poll::Ready(Err(err)) => self.cursor.state.read().outcome.failure(err),
 				Poll::Pending => Cause::Stalled,
 			};
 			// poll_flown already tried a flight for a local eviction. Only a
@@ -5250,6 +5254,7 @@ impl Consumer {
 			{
 				match &cause {
 					Cause::Failed(err) => recover.failed(index, err),
+					Cause::LegacyDrop => recover.failed(index, &Error::Stream(StreamError::Old)),
 					Cause::Cut => recover.failed(index, &Error::Stream(StreamError::Evicted)),
 					// The copy being read still serves and holds no more than was read, so
 					// nothing continues the group.
@@ -5343,10 +5348,7 @@ impl Consumer {
 		let index = self.cursor.index as u64;
 		let recover = self.recover_mut().expect("only a recovering group needs a replacement");
 		let replacement = ready!(recover.poll(index, &cause, waiter))?;
-		let failed = match cause {
-			Cause::Failed(err) => Some(err),
-			Cause::Stalled | Cause::Closed | Cause::Cut => None,
-		};
+		let failed = cause.error().cloned();
 		// A plain read inflates from frame 0, which a replacement starting later lacks
 		// when the failed route's head was not lent to it.
 		if !self.cursor.raw

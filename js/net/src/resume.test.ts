@@ -8709,3 +8709,29 @@ for (const fetched of [false, true]) {
 		a.close();
 	});
 }
+
+test("a routed reader fills a legacy drop without waiting for a reset", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const source = copy(a);
+	const arriving = source.write(0n, 1, false);
+	const { route, asked } = counted(a, () => {
+		const next = new GroupProducer(0n);
+		for (const frame of ["0.0", "0.1"])
+			next.writeFrame({ payload: enc.encode(frame), timestamp: Timestamp.unscaled(0n) });
+		next.finish();
+		return next.consume();
+	});
+	front.serve(route);
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: 0n, end: 0n }] });
+	const group = defined(sub.tryRecvGroup());
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+	hooks.dropTrackGroups(source.producer, 0n, 1n, { reason: "old" });
+	expect(await arriving.closed).toMatchObject({ code: StreamCode.Old });
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.1");
+	expect(await group.readFrame()).toBeUndefined();
+	expect(asked).toEqual([0n]);
+	sub.close();
+	front.consumer.close();
+	a.close();
+});
