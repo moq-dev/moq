@@ -21,6 +21,12 @@ use crate::quic::web::{
 	send::Stream as SendStream,
 };
 
+/// `H3_REQUEST_CANCELLED`: the peer abandoned its request, here the CONNECT stream.
+const H3_REQUEST_CANCELLED: u64 = 0x010c;
+
+/// `H3_MESSAGE_ERROR`: a malformed HTTP/3 message, here a truncated or undecodable capsule.
+const H3_MESSAGE_ERROR: u64 = 0x010e;
+
 /// An established WebTransport session, acting like a full QUIC connection. See
 /// [`crate::quic::driver::connection::Connection`].
 ///
@@ -143,39 +149,51 @@ impl Session {
 	// then record the close error and tear down the connection.
 	async fn run_recv(
 		conn: crate::quic::driver::connection::Connection,
-		recv: crate::quic::driver::recv::Stream,
+		mut recv: crate::quic::driver::recv::Stream,
 		close: Arc<CloseReason>,
 	) {
-		let (code, reason, err) = match Self::read_capsules(recv).await {
-			Ok(Some((code, reason))) => (code, reason.clone(), Some(Error::Closed(code, reason))),
-			end => {
-				let connection_error = conn.close_reason();
-				if let Err(err) = end {
-					match &connection_error {
-						Some(reason) => tracing::debug!(?err, %reason, "CONNECT stream ended with the connection"),
-						None => tracing::warn!(?err, "failed to read capsule"),
-					}
-				}
-				// The capsule reader can lose the QUIC error when it reports a failed read.
-				// Record the connection's reason to wake streams waiting after WT_SESSION_GONE.
-				if let Some(err) = connection_error {
-					close.set(close.map(err.into()));
-					return;
-				}
-				(0, String::new(), None)
+		let read = Self::read_capsules(&mut recv).await;
+		let connection_error = conn.close_reason();
+		if let Err(err) = &read {
+			match &connection_error {
+				Some(reason) => tracing::debug!(?err, %reason, "CONNECT stream ended with the connection"),
+				None => match recv.reset_code() {
+					Some(code) => tracing::debug!(%code, "CONNECT stream reset"),
+					None => tracing::warn!(?err, "failed to read capsule"),
+				},
 			}
+		}
+		// The capsule reader can lose the QUIC error when it reports a failed read.
+		// Record the connection's reason to wake streams waiting after WT_SESSION_GONE.
+		if !matches!(read, Ok(Some(_)))
+			&& let Some(err) = connection_error
+		{
+			close.set(close.map(err.into()));
+			return;
+		}
+
+		let (http3_code, reason) = match read {
+			Ok(Some((code, reason))) => (web_transport_proto::error_to_http3(code), reason),
+			// A FIN without a capsule is a clean close with code 0.
+			Ok(None) => (web_transport_proto::error_to_http3(0), String::new()),
+			// The capsule reader hides the reset behind its own error, so ask the stream.
+			Err(err) => match recv.reset_code().map(|code| code.into_inner()) {
+				// A cancelled request is a clean close, which deployed peers expect as code 0.
+				Some(H3_REQUEST_CANCELLED) => (web_transport_proto::error_to_http3(0), String::new()),
+				Some(code) => (code, String::new()),
+				None => (H3_MESSAGE_ERROR, err.to_string()),
+			},
 		};
-		let http3_code: crate::quic::driver::VarInt = web_transport_proto::error_to_http3(code).try_into().unwrap();
-		let err = err.unwrap_or_else(|| {
-			crate::quic::driver::connection::Error::LocallyClosed {
+		let err = match web_transport_proto::error_from_http3(http3_code) {
+			Some(code) => Error::Closed(code, reason.clone()),
+			None => Error::Http3 {
 				code: http3_code,
-				reason: String::new(),
-			}
-			.into()
-		});
+				reason: reason.clone(),
+			},
+		};
 		// A local session close that already recorded its reason owns the teardown.
 		if close.set(err) {
-			conn.close(http3_code, &reason);
+			conn.close(http3_code.try_into().unwrap(), &reason);
 		}
 	}
 
@@ -183,7 +201,7 @@ impl Session {
 	// Returns Some((code, reason)) if a CloseWebTransportSession capsule was received,
 	// or None if the stream closed without a capsule.
 	async fn read_capsules(
-		recv: crate::quic::driver::recv::Stream,
+		recv: &mut crate::quic::driver::recv::Stream,
 	) -> Result<Option<(u32, String)>, web_transport_proto::CapsuleError> {
 		let mut reader = web_transport_proto::Http3CapsuleReader::new(recv);
 		loop {
@@ -1884,23 +1902,70 @@ mod tests {
 		assert!(!logs_contain("failed to read capsule"), "an ordinary close warned");
 	}
 
-	/// A CONNECT stream that ends mid-frame on a live connection still warns.
+	/// Run the server's CONNECT reader over a stream the client writes `prefix` to and then ends
+	/// with `end`, returning the recorded close and the HTTP/3 code the client's connection got.
+	async fn connect_stream_end(
+		prefix: &'static [u8],
+		end: impl FnOnce(crate::quic::driver::send::Stream),
+	) -> (Error, u64) {
+		let (client, server, _endpoints) = pair().await;
+		let (mut send, _recv) = client.open_bi(Default::default()).await.unwrap();
+		send.write_all(prefix).await.unwrap();
+		let (_send, recv) = server.accept_bi().await.unwrap();
+		end(send);
+
+		let close = Arc::new(CloseReason::new(false));
+		Session::run_recv(server, recv, close.clone()).await;
+		let crate::quic::driver::connection::Error::ApplicationClosed(closed) = client.closed().await else {
+			panic!("the server closed without an application code");
+		};
+		(close.get().unwrap(), closed.error_code.into_inner())
+	}
+
+	/// A CONNECT stream that ends mid-capsule is malformed: H3_MESSAGE_ERROR, not a clean close.
 	#[tokio::test]
 	#[tracing_test::traced_test]
-	async fn capsule_read_truncated_warns() {
-		let (client, server, _endpoints) = pair().await;
-
+	async fn capsule_read_truncated_is_a_message_error() {
 		// A DATA frame that promises 5 bytes and carries 1.
-		let (mut send, _recv) = client.open_bi(Default::default()).await.unwrap();
-		send.write_all(&[0x00, 0x05, 0x01][..]).await.unwrap();
-		send.finish();
-		let (_send, recv) = server.accept_bi().await.unwrap();
+		let (err, code) = connect_stream_end(&[0x00, 0x05, 0x01], |send| drop(send.finish())).await;
+		assert!(matches!(err, Error::Http3 { code: 0x010e, .. }), "{err:?}");
+		assert_eq!(code, 0x010e);
+		assert!(logs_contain("failed to read capsule"), "a truncated capsule was not reported");
+	}
 
-		Session::run_recv(server, recv, Arc::new(CloseReason::new(false))).await;
-		assert!(
-			logs_contain("failed to read capsule"),
-			"a truncated capsule stream was not reported"
-		);
+	/// A CONNECT stream finished without a capsule closes the session cleanly with code 0.
+	#[tokio::test]
+	async fn connect_fin_without_capsule_closes_cleanly() {
+		let (err, code) = connect_stream_end(&[0x21, 0x00], |send| drop(send.finish())).await;
+		assert!(matches!(err, Error::Closed(0, ref reason) if reason.is_empty()), "{err:?}");
+		assert_eq!(code, web_transport_proto::error_to_http3(0));
+	}
+
+	/// The peer's CONNECT reset keeps its code rather than being blamed on framing.
+	#[tokio::test]
+	async fn connect_reset_keeps_the_peer_code() {
+		let wt7 = web_transport_proto::error_to_http3(7);
+		// H3_REQUEST_CANCELLED is a clean cancel, a WebTransport code decodes, and any other
+		// HTTP/3 code passes through as is.
+		let cases: [(u64, fn(&Error) -> bool, u64); 3] = [
+			(
+				0x010c,
+				|err| matches!(err, Error::Closed(0, reason) if reason.is_empty()),
+				web_transport_proto::error_to_http3(0),
+			),
+			(wt7, |err| matches!(err, Error::Closed(7, reason) if reason.is_empty()), wt7),
+			(
+				0x0102,
+				|err| matches!(err, Error::Http3 { code: 0x0102, reason } if reason.is_empty()),
+				0x0102,
+			),
+		];
+		for (reset, want, echoed) in cases {
+			let (err, code) =
+				connect_stream_end(&[0x21, 0x00], move |send| send.reset(reset.try_into().unwrap())).await;
+			assert!(want(&err), "reset {reset:#x}: {err:?}");
+			assert_eq!(code, echoed, "reset {reset:#x}");
+		}
 	}
 
 	#[tokio::test]
