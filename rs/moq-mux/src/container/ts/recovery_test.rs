@@ -1901,11 +1901,12 @@ async fn a_congested_path_sheds_what_it_made_late() {
 		"the queue made pictures late"
 	);
 	let lags = lags(&run);
-	// A group's leading pictures decode just before its keyframe is presented, so they leave
-	// later than the rest: compare the least lag of a whole group at each end.
+	// A group's leading pictures decode before its keyframe is presented, so they leave later
+	// than the rest: compare the least lag of a whole group at each end. The first group spaces
+	// its leading pictures by its own frames, before any cadence is known, so start at the second.
 	let group = 12;
 	let (first, last) = (
-		lags[..group].iter().min().unwrap(),
+		lags[group..2 * group].iter().min().unwrap(),
 		lags[lags.len() - group..].iter().min().unwrap(),
 	);
 	assert!(
