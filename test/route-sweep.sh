@@ -13,4 +13,4 @@ export CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLO
 just rs test -p moq-net --release --features async --test integration -E 'test(/^mesh_sweep::seeded_meshes_hold_the_route_rules::/) | test(/^mesh_withdraw::random_meshes_retract_once::/)'
 # Check prefix anycast on the same seed range, then the multicast failures at 32 relays and small-mesh delivery orders.
 # The route benchmarks run from route-bench.sh instead, in a Nightly job of their own.
-just rs test --profile=sweep -p kixel-net --release --run-ignored only -E 'test(/^route::tests::(anycast::sweep_|multicast::sweep_|multicast_search::)/)'
+just rs test --profile=sweep -p kixel-net --release --lib --run-ignored only -E 'test(/^route::tests::(anycast::sweep_|multicast::sweep_|multicast_search::)/)'
