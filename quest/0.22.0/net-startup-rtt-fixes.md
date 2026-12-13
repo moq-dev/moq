@@ -21,7 +21,3 @@ Public API: none. Wire: none.
 
 - [Emit server 0.5-RTT HTTP/3 SETTINGS in moq-tokio and kuic](/quest/0.22.x/webtransport-half-rtt-settings.md) - removes the remaining native WebTransport startup RTT
 - [Measure known-path viewer joins independently of full discovery in the relay mesh bench](/quest/m4/perf/mesh-known-path-join.md) - measures join vs discovery cost
-
-## Required
-
-- [Fetch the missing final group for live readers](/quest/0.22.0/late-tail-history-live-race.md) - pipelining discovery exposes the race on the default schedule.
