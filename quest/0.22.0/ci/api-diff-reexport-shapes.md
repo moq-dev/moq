@@ -6,7 +6,7 @@
 
 ## Plan
 
-`cargo-semver-checks` reads one crate's rustdoc JSON, and `pub use other::Item` points at an item it cannot see. `sh/api-diff/reexports.py` (from the PR that adds this quest) now only proves each item reported missing is re-exported at its old path, so a moved item's shape goes unchecked. Before that PR, moq-net's kixel-net-only shim had the same gap.
+`cargo-semver-checks` reads one crate's rustdoc JSON, and `pub use other::Item` points at an item it cannot see. `sh/api-diff/reexports.py` (added by [moq-dev/moq#11488](https://github.com/moq-dev/moq/pull/11488)) now only proves each item reported missing is re-exported at its old path, so a moved item's shape goes unchecked. Before that PR, moq-net's kixel-net-only shim had the same gap.
 
 - In `rust()` (`sh/api-diff/run.sh`), when a crate's current rustdoc JSON re-exports items from another workspace crate, also document that crate's current rustdoc JSON. Then graft each re-exported item's subtree into the re-exporting crate's JSON in place of its `use` item: the item, its fields, variants, and impls, with ids remapped past the host's and external crate ids remapped by name. Run `cargo-semver-checks` on the grafted JSON, so member-level lints fire on moved items as they do on local ones. Re-exports of crates outside the workspace keep today's path check.
 - Test with fixtures that a field removed from a moved struct breaks and an unchanged one passes, and run it against moq-tokio's `moq_crypto::tls` re-exports and moq-net's `kixel_net` ones.

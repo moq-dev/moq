@@ -1,23 +1,14 @@
-# [M] Fix api-diff failures on moq-net and @moq/net
+# [S] Fix the @moq/net api-diff break
 
 ## Goal
 
-`just api-diff --deny` (Nightly's `api-diff / Public API` job and `release`'s API gate) passes on `main` while `version.json` has `phase == "additive"`: genuine additive-phase breaks on `moq-net` and `@moq/net` are restored compatibly, and any independently reproduced false positives in `sh/api-diff/` are fixed with regression tests.
+`just api-diff --deny` (Nightly's `api-diff / Public API` job and `release`'s API gate) passes on `main` while `version.json` has `phase == "additive"`, with `@moq/net`'s additive-phase break restored compatibly.
 
 ## Plan
 
-Evidence from Nightly [49036477014](https://github.com/moq-dev/moq/actions/runs/49036477014) (`c75d6e17d4`, `api-diff / Public API`), failing these surfaces:
+Evidence from Nightly [49036477014](https://github.com/moq-dev/moq/actions/runs/49036477014) (`c75d6e17d4`, `api-diff / Public API`). The Rust surfaces it failed are settled: `moq-net`'s and `moq-tokio`'s item-level `*_missing` failures are re-exports from `kixel-net` and `moq-crypto`, which `sh/api-diff/reexports.py` reads as `re-exported`. `moq-net`'s `ClaimShape` variants and `fuzz::evict` sit behind the private `_fuzz` feature, which api-diff leaves out on both sides.
 
-1. **`moq-net` (`0.22.2 -> 0.22.0`, 7 major checks failed):**
-   - `enum_variant_added`: `ClaimShape::Rooted` and `ClaimShape::RootedCovered` added to an exhaustive public enum in `rs/moq-net/src/lite/subscriber/routed/bench.rs` (culprit: [moq-dev/moq#11322](https://github.com/moq-dev/moq/pull/11322)).
-   - `function_missing`: `moq_net::fuzz::evict` removed (culprit: [moq-dev/moq#11427](https://github.com/moq-dev/moq/pull/11427)).
-   - The item-level `*_missing` failures on `moq_net::transport::*`, `moq_net::path::*`, and `moq_net::InvalidPrefix` are re-exports from `kixel-net`, which `sh/api-diff/reexports.py` reads as `re-exported`.
-2. **`@moq/net` (`0.22.1`, genuine interface break):**
-   - `Connection.Session` (`js/net/api/index.api.md:236`) added a required `consumeBroadcast(path: Path.Valid | string): Broadcast.Consumer;` method absent from the released `0.22.1` interface, so existing implementations stop satisfying `Connection.Session` (`sh/api-diff/breaks.awk:79-89` correctly flags this as breaking; `Origin.Producer`'s optional constructor parameter already passes `sh/api-diff/breaks.test.sh:239-247`). Make the `@moq/net` addition additive (for example an optional method, a standalone helper, or class-only method without adding a required member to the released interface).
+- `Connection.Session` (`js/net/api/index.api.md:236`) added a required `consumeBroadcast(path: Path.Valid | string): Broadcast.Consumer;` method absent from the released `0.22.1` interface, so existing implementations stop satisfying `Connection.Session` (`sh/api-diff/breaks.awk` correctly flags this as breaking). Make the addition additive, for example as an optional method, a standalone helper, or a class-only method, without adding a required member to the released interface.
+- Confirm `just api-diff --deny js` passes. If the break is intentional and needs a maintainer decision on reverting vs deferring to `0.23`, surface it under PR `## Waiting`.
 
-Steps:
-- Run `just api-diff --deny` locally to reproduce every reported break across `rust`, `js`, and `ffi`.
-- Restore additive `0.22.x` compatibility on `moq-net` and `@moq/net` (per `AGENTS.md` while `version.json` `phase == "additive"`). Change `sh/api-diff/` only for independently reproduced checker false positives (such as moved/re-exported Rust types if `cargo-semver-checks` mishandles them), adding regression tests for any checker fix.
-- Confirm `just api-diff --deny` passes cleanly. If any break is intentionally breaking and requires a maintainer decision on reverting vs gating behind a feature or `0.23`, surface it under PR `## Waiting`.
-
-Public API: restores additive `0.22.x` compatibility on `moq-net` and `@moq/net`. Wire: none.
+Public API: restores additive `0.22.x` compatibility on `@moq/net`. Wire: none.
