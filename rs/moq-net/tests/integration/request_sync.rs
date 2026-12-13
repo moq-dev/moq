@@ -87,26 +87,28 @@ async fn first(origin: &origin::Producer, path: &str) -> Result<String, Error> {
 	Ok(String::from_utf8(frame.payload.to_vec()).unwrap())
 }
 
-/// `far -> near` over lite-07, where each host claims `pipe/u`: `near` at a high cost, refusing
-/// or accepting, and `far` cheaply. A request on `near` made as the session comes up resolves
+/// On versions carrying route cost (lite-06 onward), both hosts claim `pipe/u`: `near` at a high
+/// cost, refusing or accepting, and `far` cheaply. A request as the session comes up resolves
 /// through `far`, and `near`'s handler never hears it, whether the session already asks about
 /// everything or only about what the request watches.
 #[kio::test]
 async fn a_request_ranks_a_costly_local_claim_against_a_syncing_peer() {
-	for discovers_all in [false, true] {
-		for full in [true, false] {
-			let far = produce_origin(10);
-			let near = produce_origin(1);
-			let _cheap = claim(&far, "pipe/u", 0, "far", false);
-			let costly = claim(&near, "pipe/u", 1000, "near", full);
-			let _link = link("moq-lite-07", &far, &near, discovers_all).await;
+	for version in ["moq-lite-06", "moq-lite-07", "moq-lite-08-wip"] {
+		for discovers_all in [false, true] {
+			for full in [true, false] {
+				let far = produce_origin(10);
+				let near = produce_origin(1);
+				let _cheap = claim(&far, "pipe/u", 0, "far", false);
+				let costly = claim(&near, "pipe/u", 1000, "near", full);
+				let _link = link(version, &far, &near, discovers_all).await;
 
-			let answer = kio::clock::timeout(Duration::from_secs(5), first(&near, "pipe/u/job"))
-				.await
-				.expect("the request hung");
-			let context = format!("discovers_all: {discovers_all}, full: {full}");
-			assert_eq!(answer.expect(&context), "far", "{context}");
-			assert_eq!(costly.get(), 0, "the costly local claim was asked ({context})");
+				let answer = kio::clock::timeout(Duration::from_secs(5), first(&near, "pipe/u/job"))
+					.await
+					.expect("the request hung");
+				let context = format!("{version}, discovers_all: {discovers_all}, full: {full}");
+				assert_eq!(answer.expect(&context), "far", "{context}");
+				assert_eq!(costly.get(), 0, "the costly local claim was asked ({context})");
+			}
 		}
 	}
 }
@@ -125,13 +127,14 @@ async fn synced(routes: &mut origin::Routes) -> kio::clock::Instant {
 /// resolves the moment the session syncs (at once on versions without a sync boundary, else a
 /// round trip or so after the ask), and at once after.
 #[kio::test]
-async fn a_local_broadcast_waits_only_for_a_fresh_session_to_sync() {
+async fn a_local_broadcast_waits_for_covering_announcements() {
 	for version in [
 		"moq-lite-03",
 		"moq-lite-04",
 		"moq-lite-05",
 		"moq-lite-06",
 		"moq-lite-07",
+		"moq-lite-08-wip",
 		"moq-transport-18",
 		"moq-transport-23",
 	] {

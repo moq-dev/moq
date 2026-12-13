@@ -10,7 +10,3 @@ Non-goals: delaying later takeovers once synced, or changing `Routes::poll_synce
 
 - `Following` resolves through `Consumer::routing` with no `discovery`, so the sync gate `Requesting::poll_ok` applies to a request never covers it. Gate its first resolution on `Follow::poll_sources_synced` (added by moq-dev/moq#11600), which `Following` already owns.
 - Paused-clock tests in `rs/moq-net`: a costly local claim plus a cheaper peer claim arriving before sync hands out the peer's identity without asking the local claim; a local-only follow resolves once sync lands; an already-synced follow resolves without waiting.
-
-## Related
-
-- [JS request and follow wait for route sync](/quest/0.22.0/js-request-waits-route-sync.md) - the JS counterpart

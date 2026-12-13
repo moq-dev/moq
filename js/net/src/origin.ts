@@ -331,8 +331,8 @@ interface Resolution {
 	readonly local?: boolean;
 	/** Whether the front came from a lite-07 peer's claim, whose refusal is final once its identity loses the path. */
 	readonly claim?: boolean;
-	/** Kept while a cheaper route of the identity has yet to answer: a takeover is pending. */
-	readonly pending?: boolean;
+	/** The server already asked for this path, including a pending takeover. */
+	readonly pending?: ServeState;
 }
 
 /**
@@ -813,6 +813,10 @@ class OriginState {
 		};
 	}
 
+	// A request still gathering routes cannot join a slot yet: a pin or follower sharing
+	// that path can already be using a route that will lose when discovery settles.
+	readonly waiting = new Map<Path.Valid, Set<() => void>>();
+
 	// The prefixes whose pending plain requests may have lost their last reason to wait.
 	#unsettled = new Set<Path.Valid>();
 
@@ -839,7 +843,13 @@ class OriginState {
 				visited.add(next);
 				// Children first: settling a request may prune its node.
 				stack.push(...next.children.values());
+				const waiting = this.waiting.get(next.path);
+				if (waiting && this.sourcesSynced(next.path)) {
+					this.waiting.delete(next.path);
+					for (const start of waiting) start();
+				}
 				const slot = requests.get(next.path);
+				if (slot && slot.handles.size > 0 && !slot.route.peek()) this.reroute(next.path, slot);
 				if (slot) for (const absent of [...slot.absent]) absent();
 				// A pinned slot waits detached.
 				for (const other of [...(this.detached.get(next.path) ?? [])]) {
@@ -853,7 +863,11 @@ class OriginState {
 	/** Whether every attached session discovers and none owes an initial set covering `path`. */
 	synced(path: Path.Valid): boolean {
 		const { total, discovery } = this.sessions.peek();
-		if (total === 0 || discovery < total) return false;
+		return total > 0 && discovery === total && this.sourcesSynced(path);
+	}
+
+	/** Route selection needs only the initial sets in flight, even with no sessions attached. */
+	sourcesSynced(path: Path.Valid): boolean {
 		const snapshots = this.snapshots.peek();
 		for (const prefix of coveringPrefixes(path)) if (snapshots.has(prefix)) return false;
 		return true;
@@ -1019,6 +1033,21 @@ class OriginState {
 				return;
 			}
 		}
+		// A pending request may have lost its route just as another session attached.
+		// Reconsider it at settlement, unless a pin or follower needs the route now.
+		if (
+			!current?.front &&
+			slot.handles.size === slot.blind &&
+			slot.pinned.size === 0 &&
+			!this.sourcesSynced(path)
+		) {
+			const best = this.bestEntry(path);
+			const answering = best?.server ? current?.pending === best.server : slot.answer !== undefined;
+			if (!answering || this.localWins(path, best)) {
+				slot.route.set(undefined);
+				return;
+			}
+		}
 		slot.route.set(this.route(path, slot));
 	}
 
@@ -1039,7 +1068,7 @@ class OriginState {
 		// A slot it follows records a pending takeover in `failover`, so one the slot was taken
 		// out of the table with is stale.
 		const current = slot.route.peek();
-		if (current?.pending) slot.route.set({ ...current, pending: false });
+		if (current?.pending) slot.route.set({ ...current, pending: undefined });
 		if (identity === undefined) {
 			if (source && this.serves(path, source, identity, true)) return;
 			this.drop(path, slot, unroutable());
@@ -1620,7 +1649,7 @@ class OriginState {
 			epoch: kept?.epoch,
 			source: kept?.source,
 			claim: kept?.claim,
-			pending: true,
+			pending: entry.server,
 		};
 	}
 }
@@ -2374,6 +2403,10 @@ export class Producer implements Table {
 		}
 		if (this.#state.closed.peek() !== undefined) return;
 		this.#state.closed.set(abort ?? null);
+		for (const waiting of this.#state.waiting.values()) {
+			for (const start of waiting) start();
+		}
+		this.#state.waiting.clear();
 		for (const watch of this.#state.watchers.values()) watch.version.update((n) => n + 1);
 		// Cleared before the broadcasts close, so each route's synchronous retraction finds
 		// nothing left to rebuild rather than rebuilding the table once per route.
@@ -2674,12 +2707,14 @@ export class Consumer implements Reader {
 	/**
 	 * Resolve one publisher identity serving `path`, pinned to `identity` when given.
 	 *
+	 * Unless pinned, each lookup waits for covering sessions' initial announcements so
+	 * local and peer routes rank together. A cold path can cost a round trip even locally.
 	 * The request owns discovery of its path until closed and retries route churn while
 	 * pending. It fails `Unroutable` once at least one session is attached and every
 	 * session's discovery has synced without a route for it, and can use a session without
 	 * discovery instead. With no session attached, such as between reconnects, it waits. Once resolved it keeps
 	 * that identity, ending when the identity stops serving. Use {@link follow} to move on
-	 * to the next one. Await the handle for the broadcast, or the error ending it first.
+	 * to the next one. Await `request.broadcast()` for the broadcast, or the error ending it first.
 	 *
 	 * A job's exact route ({@link Request.route}) carries its own identity. On this origin, a
 	 * request waiting on the job's claim resolves onto the job once its route announces. Through
@@ -2811,14 +2846,62 @@ export class Consumer implements Reader {
 		const relative = path;
 		path = this.#scope.path(path);
 		nameable(path);
-		const requests = this.#state.requests.peek();
+		const closed = new Once<Error | null>();
 		if (this.#state.closed.peek() !== undefined) {
-			// Closed origin: a request that can never resolve ends at once.
-			const closed = new Once<Error | null>();
 			closed.set(this.#state.closed.peek() ?? null);
 			return makeRequesting(relative, new Signal<broadcast.Consumer | undefined>(undefined), closed, () => {});
 		}
 
+		// Opening interest can synchronously start a covering snapshot.
+		const unwatch = this.#state.watch([path]);
+		const join = () => this.#join({ relative, path, identity, announced, closed, unwatch });
+		if (announced || identity !== undefined || this.#state.sourcesSynced(path)) return join();
+
+		const active = new Signal<broadcast.Consumer | undefined>(undefined);
+		let waiting = this.#state.waiting.get(path);
+		if (!waiting) {
+			waiting = new Set();
+			this.#state.waiting.set(path, waiting);
+		}
+		const pending = waiting;
+		let release = () => {
+			if (!pending.delete(start)) return;
+			if (!pending.size) this.#state.waiting.delete(path);
+			unwatch();
+			closed.set(this.#state.closed.peek() ?? null);
+		};
+		const start = () => {
+			if (this.#state.closed.peek() !== undefined) return release();
+			pending.delete(start);
+			const request = join();
+			active.set(request.active.peek());
+			const stop = request.active.subscribe((front) => active.set(front));
+			release = () => {
+				stop();
+				request.close();
+				active.set(undefined);
+			};
+		};
+		pending.add(start);
+		return makeRequesting(relative, active, closed, () => release());
+	}
+
+	#join({
+		relative,
+		path,
+		identity,
+		announced,
+		closed,
+		unwatch,
+	}: {
+		relative: Path.Valid;
+		path: Path.Valid;
+		identity: Identity.Valid | undefined;
+		announced: boolean;
+		closed: Once<Error | null>;
+		unwatch: Dispose;
+	}): Requesting {
+		const requests = this.#state.requests.peek();
 		// A pin naming another identity than the winner follows that identity's own routes, on a
 		// slot shared only by requests pinned to it, rather than filter the winner afterward.
 		const pin =
@@ -2833,6 +2916,7 @@ export class Consumer implements Reader {
 						(other) =>
 							other.pin === pin && !refused && !this.#state.retained.has(other) && !outdated(other),
 					);
+		const joined = slot !== undefined;
 		if (!slot && pin !== undefined) {
 			const created: RequestSlot = {
 				blind: 0,
@@ -2871,12 +2955,9 @@ export class Consumer implements Reader {
 				map.set(path, created);
 			});
 		}
-		const closed = new Once<Error | null>();
 		slot.handles.add(closed);
 		// Counted, not subscribed: serving sessions decide blindness from the live discovery state.
 		if (!announced) slot.blind += 1;
-		// Resolution owns discovery from the first ask, not just after a route arrives.
-		const unwatch = this.#state.watch([path]);
 		this.#state.requests.mutate(() => {});
 
 		// Hand out a handle of the request's own rather than the table's. Closing a consumer
@@ -3057,6 +3138,7 @@ export class Consumer implements Reader {
 		};
 
 		if (fresh) this.#state.follow(path, fresh, identity, undefined);
+		else if (joined && !route.peek()) this.#state.reroute(path, taken);
 		if (!announced) absent();
 		return makeRequesting(relative, active, closed, release);
 	}

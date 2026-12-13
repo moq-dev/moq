@@ -8669,7 +8669,7 @@ impl Requesting {
 					// so the lookup ranks the routes its peers announced alongside this origin's
 					// own: a costly or full local claim must not answer, or refuse, for a path a
 					// cheaper peer route is about to cover.
-					if let Some(discovery) = &self.discovery {
+					if let (None, Some(discovery)) = (&self.identity, &self.discovery) {
 						ready!(discovery.poll_sources_synced(waiter));
 					}
 					// `Unroutable` is a verdict of the routes covering the path as they
@@ -9565,12 +9565,12 @@ impl Consumer {
 	/// and when an asynchronous answer resolves. `None` leaves lookup unpinned.
 	///
 	/// The request owns discovery for its path and retries when its covering routes change.
-	/// It first waits for every session feeding the path to deliver its initial announcements
-	/// (see [`Routes::poll_synced`]), so a route a peer is about to report ranks alongside this
-	/// origin's own claims and broadcasts: a costly or full local claim is neither asked nor
-	/// left to refuse while a cheaper peer route may still arrive. With no session still
-	/// syncing, such as on an origin without one, it asks at once. Sessions answering a peer
-	/// never wait like this: a relay reports what it holds.
+	/// Before each lookup, an unpinned request waits for every session covering the path
+	/// to deliver its initial announcements (see [`Routes::poll_synced`]). This lets cheaper
+	/// peer routes compete before a local claim can accept or refuse. On a cold path this
+	/// can cost a round trip even for a local broadcast. A pinned request or one with no
+	/// pending announcements asks at once. Sessions answering a peer report what they hold.
+	///
 	/// It reports [`StreamError::Unroutable`](crate::StreamError::Unroutable) once discovery has synced without a covering route
 	/// for the requested identity. A selected handler's explicit refusal is returned as-is.
 	/// A broadcast resolved through a discovered route keeps
@@ -9589,9 +9589,8 @@ impl Consumer {
 		};
 		let mut routing = self.routing(path.clone(), identity.into());
 		match self.path_routes(&path) {
-			// A requests handler hears an already-routed request at creation time, unless a
-			// session's initial set is still on its way: the first poll asks once it lands.
-			Ok(discovery) if discovery.sources_synced() => {
+			// Ask at creation unless an unpinned request still needs the initial routes.
+			Ok(discovery) if routing.identity.is_some() || discovery.sources_synced() => {
 				routing.discovery = Some(discovery);
 				if let Some(resolved) = self.root.join(&path).ok().and_then(|named| self.scope.resolve(&named)) {
 					let mut table = self.shared.lock();
