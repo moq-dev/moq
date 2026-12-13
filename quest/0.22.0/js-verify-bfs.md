@@ -4,7 +4,7 @@
 
 Eliminate hand-maintained TLA+ copies of TypeScript player/publisher/room state machines by running a tiny deterministic TypeScript BFS model checker directly over pure extracted reducers in `bun test` (`just ci`), expanding coverage beyond the current TLA+ models and retiring `js/{watch,publish,room}/verify/*.tla`. In the same pass, deepen `js/signals` property testing and add Rust-vs-JS differential property tests for jitter estimation and audio ring/stretch arithmetic.
 
-Non-goals: replacing Rust `kla` models ([formal-invariants](/quest/m3/formal-invariants/README.md)), building a general-purpose third-party verification framework, or changing public JS package APIs.
+Non-goals: replacing Rust `kla` models ([formal-invariants](/quest/0.22.0/formal-invariants/README.md)), building a general-purpose third-party verification framework, or changing public JS package APIs.
 
 ## Plan
 
@@ -31,5 +31,5 @@ Public API: none (pure reducers are internal modules). Wire: none.
 
 ## Related
 
-- [Formal invariants](/quest/m3/formal-invariants/README.md) - Rust `kla` migration retiring `rs/moq-net/verify/*.tla`
-- [Deterministic A/V, ABR, and failover UX replay gate in just ci](/quest/0.22.x/watch-av-replay-gate.md) - complements exhaustive finite-state checks with trace-driven A/V and ABR replays
+- [Formal invariants](/quest/0.22.0/formal-invariants/README.md) - Rust `kla` migration retiring `rs/moq-net/verify/*.tla`
+- [Deterministic A/V, ABR, and failover UX replay gate in just ci](/quest/0.22.0/watch-av-replay-gate.md) - complements exhaustive finite-state checks with trace-driven A/V and ABR replays

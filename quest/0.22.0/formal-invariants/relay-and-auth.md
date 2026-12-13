@@ -26,6 +26,7 @@ Scope of implicit invariants to extract and check:
 
 Guidance:
 - Keep fast `kla` checks in `cargo nextest` (`just check`); place Verus proofs in a verify-only package wired into `rs/justfile`'s `verify` recipe (`nix develop .#verus --command just rs verify`) so Nightly checks them and plain builds compile no Verus crate.
+- Assert witness reachability on each `kla` machine so checked invariants and liveness properties cannot pass vacuously.
 
 Public API: none. Wire: none.
 

@@ -27,17 +27,20 @@ order, digits before letters), so finished version directories retire with
   work, not a blocker: the fix lands on `main` and deletes its `0` quest, and
   the port quest goes in the active fixes and velocity milestone (`0.22.0`), so it never
   blocks the backport it describes.
-- [0.22.0](/quest/0.22.0/README.md) (patch-safe fixes, velocity, and release
-  ports): bug fixes and regressions in shipped code, development velocity (CI
-  cost and latency, local dev-loops, test pruning, signal-only flake tracking
-  such as `interop-green` and `test-flakes-N`, and test-harness guardrails like
-  `deny-host-wall`), post-`0.22.0` release wrap-up and recurring on-demand cuts,
-  and `release` backport ports with no public API break and no wire change.
+- [0.22.0](/quest/0.22.0/README.md) (patch-safe fixes, velocity, core
+  verification, and release ports): bug fixes and regressions in shipped code,
+  development velocity (CI cost and latency, local dev-loops, test pruning,
+  signal-only flake tracking such as `interop-green` and `test-flakes-N`, and
+  test-harness guardrails like `deny-host-wall`), the prioritized core
+  verification wave (`formal-invariants`, sim sweeps/oracles, drills, soak,
+  playback replay gate, JS BFS, TSan), post-`0.22.0` release wrap-up and
+  recurring on-demand cuts, and `release` backport ports with no public API
+  break and no wire change.
 - [0.22.x](/quest/0.22.x/README.md) (patch-safe additive): additive features,
-  scale, telemetry, peripherals, and hardening with no public API break and no
-  wire change, covering active correctness, formal verification, fuzzing,
-  simulation, UX quality, agent guardrails, recurring audits, and
-  relay/transport performance.
+  scale, telemetry, peripherals, and remaining hardening, parser fuzzing,
+  secondary verification waves, video quality, agent guardrails, recurring
+  audits, and relay/transport performance with no public API break and no wire
+  change.
 - [0.23](/quest/0.23/README.md) (breaking API and wire): all semver-breaking
   changes for `0.23` (public API, CLI, config, env-var, binding, and wire or
   catalog/container format breaks including `kixel-01-wip` and

@@ -30,7 +30,16 @@ Implicit invariants to extract and check beyond existing `.tla` rules:
 
 Decided 2026-12-07 (maintainer, `/quest-import` of [#11099](https://github.com/moq-dev/moq/issues/11099)): ✅ model the non-aborting `max_age` cache-release path (`TrackState::let_go`, landed in [moq-dev/moq#11077](https://github.com/moq-dev/moq/pull/11077)) in the replacement `kla` resume state machine rather than patching `ResumeReader.tla` which this quest deletes (rejected: adding a `LetGo` action to `ResumeReader.tla`, matching the `#10493` precedent above). Cover an expired group whose live copy was released without aborting readers (`let_go`) so already-attached readers continue while new subscriptions refetch or observe expiry cleanly.
 
+Decided 2026-12-12 (maintainer, `/quest-plan` on prioritizing verification): ✅ gate this quest on the four open `0.22.0` `resume.rs` bug-fix quests so the `kla` proofs target clean state machines and those fixes can still run `/verify-resume` and `/verify-failover` before retirement; assert a witness trace/reachability check for each `kla` invariant and liveness property so checks cannot pass vacuously (rejected: proving `resume.rs` while known audit/owed-gap/bounce-back/header-stall bugs remain open).
+
 Public API: none. Wire: none.
+
+## Required
+
+- [Fix moq-net resume reader audit bugs (lock-held retry, unjudged time start, held recovery, expired copy)](/quest/0.22.0/resume-reader-audit-fixes.md) - fixes known `resume.rs`/`frame.rs` bugs before proving the pure state machines
+- [A front's ordered read never passes a lost group a copy still owes (Rust and JS)](/quest/0.22.0/resume-owed-gap-fixes.md) - fixes known `resume.rs` owed-group ordering bugs before retiring `ResumeReader.tla`
+- [Preserve in-window groups when returning to a previously capped route copy](/quest/0.22.0/resume-capped-copy-return.md) - fixes returning capped-copy backfill and checks `/verify-resume` before it retires
+- [Recover route switches after header-only payload stalls without handing out expired groups](/quest/0.22.0/resume-header-stall.md) - fixes header-only stall failover and checks `/verify-resume`/`/verify-failover` before they retire
 
 ## Closes
 

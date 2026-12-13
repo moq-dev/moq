@@ -21,4 +21,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Audio bufferbloat A/V](/quest/0.22.x/audio-bufferbloat-av.md) - tracks enforcing native `audio-quality` rows
+- [Audio bufferbloat A/V](/quest/0.22.0/audio-bufferbloat-av.md) - tracks enforcing native `audio-quality` rows
