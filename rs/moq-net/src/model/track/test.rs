@@ -27322,7 +27322,11 @@ async fn a_live_read_asks_a_group_its_quiet_feed_dropped() {
 			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"1")))
 			.unwrap();
 		group.finish().unwrap();
-		assert_eq!(read_now(&mut reader, false), Some(Some(1)), "scoped {scoped}: recovered");
+		assert_eq!(
+			read_now(&mut reader, false),
+			Some(Some(1)),
+			"scoped {scoped}: recovered"
+		);
 	}
 }
 
