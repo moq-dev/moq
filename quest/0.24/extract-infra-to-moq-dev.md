@@ -22,9 +22,9 @@ Public API: none. Wire: none.
 
 ## Waiting
 
-- moq-dev/moq: [Hand off infra/nix and infra/mbx](/quest/m3/ci/retire-infra-nix.md) deletes `infra/nix/` and `infra/mbx/`; check once neither directory exists on `main`.
+- moq-dev/moq: [Hand off infra/nix and infra/mbx](/quest/0.22.0/ci/retire-infra-nix.md) deletes `infra/nix/` and `infra/mbx/`; check once neither directory exists on `main`.
 - moq-dev/moq.dev: [moq-dev/moq.dev#347](https://github.com/moq-dev/moq.dev/issues/347) adopts `infra/{apt,rpm,go,maven,moq-sh,corpus}` and verifies live deploys from `moq-dev/moq.dev`; check once that issue is closed.
 
 ## Related
 
-- [Hand off infra/nix and infra/mbx to shared nix.kixel.quest and public B2 mbx cache](/quest/m3/ci/retire-infra-nix.md) - removes `infra/nix` and `infra/mbx` first
+- [Hand off infra/nix and infra/mbx to shared nix.kixel.quest and public B2 mbx cache](/quest/0.22.0/ci/retire-infra-nix.md) - removes `infra/nix` and `infra/mbx` first

@@ -55,7 +55,7 @@ replay's timings above, plus a criterion or swole cell that sweeps retained
 groups (for example 100, 1,000, and 10,000), so the scaling has a benchmark.
 
 Reproduce: decode the base64 from the job log into a file and replay it with
-`cargo nextest run -p moq-net --features fuzz --lib -E
+`cargo nextest run -p moq-net --features _fuzz --lib -E
 'test(=fuzz::tests::regressions)'` after dropping it into the regressions
 directory (42.7 s in a debug build against 0.24 s without it).
 

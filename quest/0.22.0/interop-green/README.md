@@ -5,23 +5,11 @@
 The scheduled Interop workflow passes on `main`, so a red run means a new
 break. Interop has failed every scheduled run since 2026-10-22. Video, a
 release-check member since 2026-12-01, belongs to m0's
-[scheduled CI epic](/quest/m3/ci/nightly/README.md).
-
-## Waiting
-
-- moq-dev/moq: the next scheduled Interop run on `main` passes. Check with
-  `gh run list --repo moq-dev/moq --workflow interop.yml --event schedule`,
-  then the run's STEPS summary. Earlier blockers have landed: the
-  [relay fill fix](https://github.com/moq-dev/moq/pull/10020), after which the
-  2026-11-30 run [46510847564](https://github.com/moq-dev/moq/actions/runs/46510847564)
-  (`87254a8bf0`) passed `Relay fills`, and the open-GOP fixture fix
-  ([moq-dev/moq#10081](https://github.com/moq-dev/moq/pull/10081)) for that
-  run's only failure, `Harness regressions`' `page: Decoding error.`. The
-  `replacement` case runs by default on both engines and every wire since
-  [moq-dev/moq#9293](https://github.com/moq-dev/moq/pull/9293), and the
-  datagram step runs since [moq-dev/moq#8443](https://github.com/moq-dev/moq/pull/8443).
+[scheduled CI epic](/quest/0.22.0/ci/nightly/README.md).
 
 ## Plan
+
+Final verification (this README's own closing work, after all children merge): confirm the next scheduled Interop run on `main` passes (`gh run list --repo moq-dev/moq --workflow interop.yml --event schedule`, then inspect the run's STEPS summary). Keeping this check in `## Plan` rather than `## Waiting` avoids deadlocking the children that fix the failing Interop steps ([kixel-ai/quest#1940](https://github.com/kixel-ai/quest/issues/1940)). Earlier blockers have landed: the [relay fill fix](https://github.com/moq-dev/moq/pull/10020), after which the 2026-11-30 run [46510847564](https://github.com/moq-dev/moq/actions/runs/46510847564) (`87254a8bf0`) passed `Relay fills`, and the open-GOP fixture fix ([moq-dev/moq#10081](https://github.com/moq-dev/moq/pull/10081)) for that run's only failure, `Harness regressions`' `page: Decoding error.`. The `replacement` case runs by default on both engines and every wire since [moq-dev/moq#9293](https://github.com/moq-dev/moq/pull/9293), and the datagram step runs since [moq-dev/moq#8443](https://github.com/moq-dev/moq/pull/8443).
 
 Decided 2026-12-01 (maintainer, cross-repo release model): ✅ Interop is never a release gate; it is batch signal, and its alert stays open until it passes. This supersedes the 2026-11-29 decision below that the `0.22.0` cut waits for a green scheduled Interop run, and cut no longer requires this epic. Its Goal stands as signal: a red Interop run should still mean a new break.
 
@@ -227,7 +215,7 @@ and a triage of Interop runs
 [40344007093](https://github.com/moq-dev/moq/actions/runs/40344007093), and
 [40195571889](https://github.com/moq-dev/moq/actions/runs/40195571889):
 one child per distinct cause, each landing on its own, as the
-[Nightly epic](/quest/m3/ci/nightly/README.md) does.
+[Nightly epic](/quest/0.22.0/ci/nightly/README.md) does.
 
 Not failures: the `FAIL pinned round`, `timeout round`, `empty round`, and
 port-reservation lines are negative self-tests in

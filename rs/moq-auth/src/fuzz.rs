@@ -1,4 +1,4 @@
-//! Test support, enabled by the `fuzz` feature: the `token` and `jwk` fuzz target bodies, plus
+//! Test support, enabled by the `_fuzz` feature: the `token` and `jwk` fuzz target bodies, plus
 //! their seeds.
 //!
 //! These are the parsers `moq auth serve` runs on what any client sends: the JWT in its query,

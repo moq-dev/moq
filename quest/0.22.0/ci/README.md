@@ -9,8 +9,8 @@ selected rather than on setup, cold caches, or repeated builds. Concurrent local
 expensive-command capacity, and retained tests earn their cost through useful
 regression signal. Valuable checks stay gated or move to an appropriate queue
 or nightly run; measured low-value redundancy may be retired. The epic also
-owns [moq's release checks](/quest/m3/ci/release-checks.md) and
-[scheduled CI passing on `main`](/quest/m3/ci/nightly/README.md), which left m0
+owns [moq's release checks](/quest/0.22.0/ci/release-checks.md) and
+[scheduled CI passing on `main`](/quest/0.22.0/ci/nightly/README.md), which left m0
 on 2026-12-03 and gate no release from here.
 
 ## Plan
@@ -45,7 +45,7 @@ Decisions (maintainer, 2026-10-13):
   Superseded 2026-11-23: both move to Backblaze B2 for its startup credits.
   The Rust cache reads and writes B2 since
   [moq-dev/moq#9624](https://github.com/moq-dev/moq/pull/9624), with
-  [R2's teardown](/quest/m3/ci/mbx-b2.md) left. `nix.moq.dev` serves from B2
+  [R2's teardown](/quest/0.22.0/ci/mbx-b2.md) left. `nix.moq.dev` serves from B2
   since [moq-dev/moq#9625](https://github.com/moq-dev/moq/pull/9625), with its R2 buckets deleted.
 - Untrusted runs only read. Write credentials live in GitHub Environments
   whose deployment policy allows only `main` (plus release tags for the Nix

@@ -19,7 +19,7 @@ mod follow;
 // The failover state machine origin fronts run; pure, so its transitions are
 // tested without a runtime.
 mod front;
-#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub(crate) use front::StandbyBench;
 
 mod bytes;
@@ -67,7 +67,7 @@ pub use time::*;
 /// Routing broadcasts into an origin, and consuming them through it.
 pub mod origin {
 	pub use super::follow::Following;
-	#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+	#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 	pub(crate) use super::origin_impl::Footprint;
 	#[cfg(feature = "async")]
 	// private: capability gap

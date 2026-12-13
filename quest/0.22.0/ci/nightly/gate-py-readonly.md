@@ -54,5 +54,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [mbx-doctor-throttled](/quest/m3/ci/mbx-doctor-throttled.md) - the other
+- [mbx-doctor-throttled](/quest/0.22.0/ci/mbx-doctor-throttled.md) - the other
   hosted-runner cache failure, B2 throttling at the probe

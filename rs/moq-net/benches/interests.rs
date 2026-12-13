@@ -12,7 +12,7 @@
 //!
 //! The session side is crate-private, so this reaches it through the `fuzz` module.
 //!
-//! Run with `cargo bench -p moq-net --features fuzz --bench interests`.
+//! Run with `cargo bench -p moq-net --features _fuzz --bench interests`.
 
 use std::fmt;
 

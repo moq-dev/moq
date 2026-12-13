@@ -245,7 +245,7 @@ impl Default for Draining {
 
 /// A detached signal for tests that build a subscriber without a session. Its
 /// channel is already closed, so it never reports a GOAWAY.
-#[cfg(any(test, feature = "test-support", feature = "fuzz"))]
+#[cfg(any(test, feature = "test-support", feature = "_fuzz"))]
 impl Default for GoingAway {
 	fn default() -> Self {
 		let received = kio::Producer::new(None);

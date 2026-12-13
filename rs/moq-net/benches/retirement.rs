@@ -1,7 +1,7 @@
 //! Cost of observing replacement at a covering source, swept over unrelated routes and held requests.
 //! The route-only control models the old gate: a more-specific source does not retract the broad route.
 //!
-//! Run with `cargo bench -p moq-net --features fuzz --bench retirement`.
+//! Run with `cargo bench -p moq-net --features _fuzz --bench retirement`.
 
 use std::fmt;
 
