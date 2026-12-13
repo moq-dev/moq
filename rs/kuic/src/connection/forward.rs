@@ -254,7 +254,9 @@ impl Connection {
 	/// stopped with `code`, as if the peer had stopped it, and its own reset is held with the
 	/// others. Ready once none is left open, or with the reason the connection was lost first. A
 	/// peer that keeps opening streams keeps this waiting, so bound the wait, and call
-	/// [`Self::abandon_quiesce`] when it runs out.
+	/// [`Self::abandon_quiesce`] when it runs out. A stream opened once a quiesce began, abandoned
+	/// or not, still opens, but its writer sees it stopped with `code` at once and only its reset
+	/// goes out.
 	///
 	/// Behind the private `_quiesce` feature, outside semver: a WebTransport close's workaround
 	/// for a Chromium crash, which any release may remove once a shipping Chrome carries the fix.

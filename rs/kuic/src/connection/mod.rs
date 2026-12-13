@@ -474,6 +474,7 @@ impl<R: Route> Conn<R> {
 	pub fn streams(&mut self) -> Streams<'_> {
 		Streams {
 			state: &mut self.streams,
+			pending: &mut self.spaces[SpaceId::Data].pending,
 			closed: self.state.is_closed(),
 		}
 	}
@@ -500,6 +501,7 @@ impl<R: Route> Conn<R> {
 		if let Some(err) = self.streams.waits.lost() {
 			return Poll::Ready(Err(err.clone()));
 		}
+		self.streams.begin_quiesce(code);
 		// The peer's stalled streams can fill `keep`, so look it up in constant time.
 		let keep: rustc_hash::FxHashSet<StreamId> = keep.iter().copied().collect();
 		let sending = self.streams.sending(&keep);
@@ -536,6 +538,7 @@ impl<R: Route> Conn<R> {
 		allow(dead_code, reason = "only the _quiesce feature calls it")
 	)]
 	fn quiesce_abandon(&mut self, code: VarInt, keep: &[StreamId]) {
+		self.streams.begin_quiesce(code);
 		let quiesced = self.streams.quiesced();
 		self.reset_quiesced(quiesced);
 		let keep: rustc_hash::FxHashSet<StreamId> = keep.iter().copied().collect();
