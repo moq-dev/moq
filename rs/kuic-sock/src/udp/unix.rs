@@ -406,7 +406,9 @@ pub(crate) fn send_single(state: &UdpSocketState, io: SockRef<'_>, transmit: &Tr
 	solarish
 )))]
 fn recv_via_recvmmsg(io: SockRef<'_>, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> io::Result<usize> {
-	let mut names = [MaybeUninit::<libc::sockaddr_storage>::uninit(); BATCH_SIZE];
+	// SAFETY: an all-zero `sockaddr_storage` is a valid value. The kernel writes only the
+	// address's own length, so the rest must be initialized before it is read.
+	let mut names = [unsafe { mem::zeroed::<libc::sockaddr_storage>() }; BATCH_SIZE];
 	let mut ctrls = [cmsg::Aligned(MaybeUninit::<[u8; cmsg::LEN]>::uninit()); BATCH_SIZE];
 	let mut hdrs = unsafe { mem::zeroed::<[libc::mmsghdr; BATCH_SIZE]>() };
 	let max_msg_count = bufs.len().min(BATCH_SIZE);
@@ -440,7 +442,9 @@ fn recv_via_recvmmsg(io: SockRef<'_>, bufs: &mut [IoSliceMut<'_>], meta: &mut [R
 	apple
 ))]
 pub(crate) fn recv_single(io: SockRef<'_>, bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta]) -> io::Result<usize> {
-	let mut name = MaybeUninit::<libc::sockaddr_storage>::uninit();
+	// SAFETY: an all-zero `sockaddr_storage` is a valid value. The kernel writes only the
+	// address's own length, so the rest must be initialized before it is read.
+	let mut name = unsafe { mem::zeroed::<libc::sockaddr_storage>() };
 	let mut ctrl = cmsg::Aligned(MaybeUninit::<[u8; cmsg::LEN]>::uninit());
 	let mut hdr = unsafe { mem::zeroed::<libc::msghdr>() };
 	let n = loop {
@@ -545,11 +549,11 @@ fn prepare_msg(
 
 fn prepare_recv(
 	buf: &mut IoSliceMut<'_>,
-	name: &mut MaybeUninit<libc::sockaddr_storage>,
+	name: &mut libc::sockaddr_storage,
 	ctrl: &mut cmsg::Aligned<MaybeUninit<[u8; cmsg::LEN]>>,
 	hdr: &mut libc::msghdr,
 ) {
-	hdr.msg_name = name.as_mut_ptr() as _;
+	hdr.msg_name = (name as *mut libc::sockaddr_storage).cast();
 	hdr.msg_namelen = size_of::<libc::sockaddr_storage>() as _;
 	hdr.msg_iov = buf as *mut IoSliceMut<'_> as *mut libc::iovec;
 	hdr.msg_iovlen = 1;
@@ -563,7 +567,7 @@ fn prepare_recv(
 /// `flags` are the `msg_flags` the kernel returned. `MSG_CTRUNC` keeps the datagram with the
 /// metadata that fit: losing metadata beats losing the packet.
 pub(crate) fn decode_recv<M: cmsg::MsgHdr<ControlMessage = libc::cmsghdr>>(
-	name: &MaybeUninit<libc::sockaddr_storage>,
+	name: &libc::sockaddr_storage,
 	hdr: &M,
 	flags: libc::c_int,
 	len: usize,
@@ -577,7 +581,6 @@ pub(crate) fn decode_recv<M: cmsg::MsgHdr<ControlMessage = libc::cmsghdr>>(
 			);
 		});
 	}
-	let name = unsafe { name.assume_init() };
 	let mut ctrl = ControlMetadata {
 		ecn_bits: 0,
 		dst_ip: None,
@@ -594,7 +597,7 @@ pub(crate) fn decode_recv<M: cmsg::MsgHdr<ControlMessage = libc::cmsghdr>>(
 	Ok(RecvMeta {
 		len,
 		stride: ctrl.stride,
-		addr: decode_socket_addr(&name)?,
+		addr: decode_socket_addr(name)?,
 		ecn: EcnCodepoint::from_bits(ctrl.ecn_bits),
 		dst_ip: ctrl.dst_ip,
 		interface_index: ctrl.interface_index,
@@ -883,7 +886,8 @@ mod tests {
 
 				let mut buf = [0u8; SEGMENT * SEGMENTS];
 				let mut iov = IoSliceMut::new(&mut buf);
-				let mut name = MaybeUninit::<libc::sockaddr_storage>::uninit();
+				// SAFETY: an all-zero `sockaddr_storage` is a valid value.
+				let mut name = unsafe { mem::zeroed::<libc::sockaddr_storage>() };
 				let mut ctrl = cmsg::Aligned(MaybeUninit::<[u8; cmsg::LEN]>::uninit());
 				let mut msg = unsafe { mem::zeroed::<libc::mmsghdr>() };
 				prepare_recv(&mut iov, &mut name, &mut ctrl, &mut msg.msg_hdr);
