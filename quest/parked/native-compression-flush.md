@@ -42,5 +42,5 @@ No public API, wire or new documentation page in this reporting work.
 
 ## Related
 
-- [Synchronous codecs](/quest/m5/native-compression-sync.md) - stateful synchronous calls are a separate API requirement
-- [Native adoption](/quest/m5/native-compression-adopt.md) - replace bundled code only when the native contract fits
+- [Synchronous codecs](/quest/parked/native-compression-sync.md) - stateful synchronous calls are a separate API requirement
+- [Native adoption](/quest/parked/native-compression-adopt.md) - replace bundled code only when the native contract fits

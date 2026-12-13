@@ -61,4 +61,4 @@ Public API: none. Wire: none.
 
 - [Deterministic A/V, ABR, and failover UX replay gate in just ci](/quest/m3/watch-av-replay-gate.md) - fast deterministic PR-gate replays of the same video, ABR, and failover UX metrics
 - [Probe up to a target bitrate](/quest/m3/probe/README.md) - lets an app-limited estimate rise, which the top-rung upgrade time measures
-- [ViSQOL grading](/quest/m5/audio-visqol.md) - adds a quality score to the same harness
+- [ViSQOL grading](/quest/parked/audio-visqol.md) - adds a quality score to the same harness

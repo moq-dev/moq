@@ -39,5 +39,5 @@ No public API, wire or new documentation page in this reporting work.
 
 ## Related
 
-- [Frame flush](/quest/m5/native-compression-flush.md) - nonfinal output while retaining the dictionary
-- [Native adoption](/quest/m5/native-compression-adopt.md) - use native operations after verifying the existing contract
+- [Frame flush](/quest/parked/native-compression-flush.md) - nonfinal output while retaining the dictionary
+- [Native adoption](/quest/parked/native-compression-adopt.md) - use native operations after verifying the existing contract

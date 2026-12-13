@@ -9,8 +9,7 @@ for peers that predate it.
 
 ## Plan
 
-In m5 because it waits on a deployment, not on code; it comes back once
-the mesh runs lite-07.
+Remove the exemption once the entire mesh runs lite-07.
 
 - Remove the exemption, the `with_hidden(token.peer)` in `Cluster::scope`
   (`rs/moq-relay/src/cluster.rs`, with its TODO) and the `with_hidden(bound.peer)`
@@ -23,4 +22,4 @@ the mesh runs lite-07.
 
 ## Required
 
-- [The moq.pro mesh runs lite-07](/quest/m5/lite07-mesh.md) - every peer opts in on the wire
+- [The moq.pro mesh runs lite-07](/quest/parked/lite07-mesh.md) - every peer opts in on the wire

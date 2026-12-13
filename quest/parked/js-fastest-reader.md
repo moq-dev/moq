@@ -18,7 +18,7 @@ Decided 2026-12-07 (maintainer, `/quest-import` of [#11095](https://github.com/m
 
 ## Required
 
-- [Browsers expose WebTransport receive credit](/quest/m5/browser-receive-credit.md) - the page can tell how much credit an unread stream holds
+- [Browsers expose WebTransport receive credit](/quest/parked/browser-receive-credit.md) - the page can tell how much credit an unread stream holds
 
 ## Closes
 

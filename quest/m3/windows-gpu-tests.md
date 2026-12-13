@@ -8,7 +8,7 @@ and what a run breaks is fixed.
 
 ## Plan
 
-Split from [Video hardware validation](/quest/m5/video-hardware.md) 2026-11-15
+Split from [Video hardware validation](/quest/parked/video-hardware.md) 2026-11-15
 (maintainer, /quest-complete): these items need only that host's GPU, not the
 cameras and other machines the rest of that quest waits on. Running ignored
 tests changes no API, but a downstream studio's Windows run lists the parent
@@ -69,4 +69,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Video hardware validation](/quest/m5/video-hardware.md) - the hardware paths that still wait on cameras and other machines
+- [Video hardware validation](/quest/parked/video-hardware.md) - the hardware paths that still wait on cameras and other machines

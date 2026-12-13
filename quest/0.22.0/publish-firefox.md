@@ -38,4 +38,4 @@ macOS, and the m5 Safari work publishes from Safari there.
 
 ## Related
 
-- [Safari WebTransport](/quest/m5/safari-webtransport.md) - the later Safari lane, the only engine with the worker capture path
+- [Safari WebTransport](/quest/parked/safari-webtransport.md) - the later Safari lane, the only engine with the worker capture path

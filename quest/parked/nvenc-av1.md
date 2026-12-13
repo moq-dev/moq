@@ -8,7 +8,7 @@ transcode, and refuses it elsewhere.
 
 ## Plan
 
-Split from the Main10 quest in the 2026-09-30 audit. It sits in m5 because it
+Split from the Main10 quest in the 2026-09-30 audit. It stays parked because it
 is hardware-gated: AV1 NVENC needs an Ada GPU, and the only GPU CI host is an
 RTX 3070 Ti. An Ada GPU on a CI host, or a consumer asking for AV1 encode,
 brings it back.
@@ -23,7 +23,7 @@ Public API: additive. Wire: existing AV1 codec signaling.
 
 ## Required
 
-- [An Ada NVIDIA GPU is available](/quest/m5/ada-gpu.md) - the hardware to verify on
+- [An Ada NVIDIA GPU is available](/quest/parked/ada-gpu.md) - the hardware to verify on
 
 ## Related
 

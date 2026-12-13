@@ -8,7 +8,7 @@ Non-goals: wire changes (the draft already states the rule; only enforcement is 
 
 ## Plan
 
-Decided 2026-12-07 (maintainer, `/quest-plan` backlog audit): ✅ mirror the span rule in `js/net` (`@moq/net`) in the same PR per `AGENTS.md` Cross-Package Sync (rejected: skipping `js/net` until [rs2ts-js](/quest/m5/rs2ts-js.md) replaces it).
+Decided 2026-12-07 (maintainer, `/quest-plan` backlog audit): ✅ mirror the span rule in `js/net` (`@moq/net`) in the same PR per `AGENTS.md` Cross-Package Sync (rejected: skipping `js/net` until [rs2ts-js](/quest/parked/rs2ts-js.md) replaces it).
 
 Decided 2026-12-01 (maintainer, /quest-run, [moq-dev/moq#10075](https://github.com/moq-dev/moq/pull/10075#issuecomment-7300436831)): ✅ a receiver refuses a peer's group that breaks the span rule, as a local producer does, so a relay serves only conforming spans downstream (rejected: keep it as the peer sent it).
 

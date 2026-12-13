@@ -25,7 +25,7 @@ Public API: additive `refuse_groups` method on `MoqFill` / `libmoq` and all lang
 
 ## Related
 
-- [Archive time followups](/quest/m5/archive-time-followups.md) - also extends `MoqFill` (`floor`) across bindings
+- [Archive time followups](/quest/0.22.x/archive-time-followups.md) - also extends `MoqFill` (`floor`) across bindings
 
 ## Closes
 

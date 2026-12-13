@@ -27,4 +27,4 @@ Public API: breaking in `@moq/watch` (`PlayerInput.timeline`, `SyncInput.clock`,
 
 ## Related
 
-- [Data tracks in sync](/quest/m5/watch-data-sync.md) - also registers new kinds of track with `Sync`
+- [Data tracks in sync](/quest/parked/watch-data-sync.md) - also registers new kinds of track with `Sync`

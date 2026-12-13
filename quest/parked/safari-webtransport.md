@@ -38,7 +38,7 @@ tracking since PR #3345 and closes with this.
 
 ## Required
 
-- [Safari ships the WebKit 319818 fix](/quest/m5/webkit-319818.md) - the release to gate on
+- [Safari ships the WebKit 319818 fix](/quest/parked/webkit-319818.md) - the release to gate on
 
 ## Closes
 

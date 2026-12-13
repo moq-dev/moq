@@ -30,7 +30,7 @@ Decided in planning (2026-10-28):
   fetched fails the run instead of being skipped (✅ "Manifest + R2" over "Private
   repo (moq.pro)" and "Synthetic + open only").
 - Gating: each row (host, backend, clip, rung) gets a VMAF floor and a pop
-  ceiling measured from nightlies, the way [ViSQOL](/quest/m5/audio-visqol.md)
+  ceiling measured from nightlies, the way [ViSQOL](/quest/parked/audio-visqol.md)
   keeps `budgets.json`. Scores also feed the [benchmark
   table](/quest/m4/bench-sources.md) for trends (✅ "Floors + trend" over
   "Trend only" and "Golden diff", which is brittle across drivers).

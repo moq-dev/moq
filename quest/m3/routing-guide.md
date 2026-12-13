@@ -84,7 +84,7 @@ states each of them, so they outlive this quest; later route work keeps them.
   sent routes learned from other connections. Relays default on;
   applications choose per peer connection (on for redundancy, off for
   conference offload). Browser tabs stay off until the
-  [Rust model runs in the browser](/quest/m5/rs2ts-js.md). Applications
+  [Rust model runs in the browser](/quest/parked/rs2ts-js.md). Applications
   explicitly select peer connections; discovery does not dial everyone.
 - Each CDN broadcast enters a local network once by configuration: local
   peers outrank a backup uplink, and origin aggregation joins the rest.

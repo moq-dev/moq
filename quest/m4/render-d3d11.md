@@ -31,5 +31,5 @@ common case.
 
 ## Related
 
-- [Video hardware validation](/quest/m5/video-hardware.md) - needs the same
+- [Video hardware validation](/quest/parked/video-hardware.md) - needs the same
   Windows machine
