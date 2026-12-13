@@ -36,7 +36,11 @@ before executing it.
   [Cargo feature review](https://github.com/moq-dev/moq/blob/ee835bbcde6de70c1da077e6c79134ff5131bce6/quest/m3/release/feature-flags.md),
   and
   [migration audit](https://github.com/moq-dev/moq/blob/1e1b1a12c5ca1d97c0ea5a16705f66e541cd3ca0/quest/m3/release/migrate-audit.md).
-  Rescope each Goal to what changed since the last breaking cut, give each no
+  Rescope `api-review.md` as a lightweight delta pass over only public APIs
+  added or changed during `<v>` after `<v>/audit-api.md`'s audited head commit
+  (recorded in `<v+1>/audit-api.md`'s Plan), since `<v>/audit-api.md` already
+  audited `<prev>.x`'s additive changes at the start of `<v>`; rescope the
+  other three Goals to what changed since the last breaking cut. Give each no
   `## Required`, and add each to this quest's `## Required`.
 - Confirm `main`'s `quest/0/` holds no quest before queueing.
 - Finalize every unpublished wire version (`-wip`).
@@ -94,11 +98,14 @@ one (`0.25`):
    - Post-publication proofs whose artifacts `<v>` just shipped (such as
      `c-publish.md`) -> `<v>.0/release/`, dropping their cut `Required`.
    - Patch-safe bug fixes and development velocity -> `<v>.0/`.
-   - Patch-safe additive work, recurring audits, and `vendor-sync/` ->
-     `<v>.x/`. Each follows [Recurring audits](/quest/README.md) when
-     finished: `quest rm` plus a fresh next-run quest in `<v+2>/` gated on
-     `/quest/<v+2>/cycle-cut.md`, never `quest mv`.
-   - Breaking API and wire work stays in `<v+1>`, including `c-retire.md`
+   - Patch-safe additive work, patch-safe recurring audits (`audit-*.md` other
+     than `audit-api.md`), and `vendor-sync/` -> `<v>.x/`. Each follows
+     [Recurring audits](/quest/README.md) when finished: `quest rm` plus a
+     fresh next-run quest in `<v+2>/` gated on `/quest/<v+2>/cycle-cut.md`,
+     never `quest mv`.
+   - Breaking API and wire work stays in `<v+1>`, including breaking-phase
+     recurring quests (`audit-api.md`, updating its baseline to the published
+     `<v>.0` cut commit, and `remove-deprecated-apis.md`) and `c-retire.md`
      (keeping its `c-publish.md` `Required` as `quest mv` rewrites it, or
      omitting it once `c-publish.md` has finished, and dropping the finished
      cut's `Required`).

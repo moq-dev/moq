@@ -23,7 +23,7 @@ While `phase` is `additive`, `main`'s merge queue runs `just api-diff --deny --c
 A cut's kind follows what it carries since the last cut:
 
 - An **additive** cut carries no break. It publishes patches: `just version` is not run, release-plz proposes Rust patches on `release`, and each changed JS package and binding wrapper takes a patch bump on `main` before the cut PR (Go derives its patch in CI; FFI packages follow their Rust crate). It runs the readiness checks: the release-to-main merge, the API diff (no break), `just test wire-compat`, package dry-runs, draft checks, all-language interop, the smoke clients, and the kuic hardware comparison when the cut falls within `rs/kuic/AGENTS.md`'s measurement scope.
-- A **breaking** cut advances the shared minor with `just version`. Besides the readiness checks, it needs the migration audit (its `MIGRATE.md` sections), the API shape, feature, and Cargo feature reviews of what changed since the last breaking cut, and finalizing any unpublished wire version. The `0.22.0` cut skipped those three reviews (maintainer, 2026-12-05).
+- A **breaking** cut advances the shared minor with `just version`. The breaking phase opens with the recurring advisor API audit (`audit-api.md`, reviewing additive changes since the last breaking cut for cleaner breaking shapes); besides the readiness checks, the cut itself needs the migration audit (its `MIGRATE.md` sections), the pre-cut delta API shape review (for APIs changed during the breaking phase), the feature and Cargo feature reviews of what changed since the last breaking cut, and finalizing any unpublished wire version. The `0.22.0` cut skipped those pre-cut reviews (maintainer, 2026-12-05).
 
 # Versions
 
