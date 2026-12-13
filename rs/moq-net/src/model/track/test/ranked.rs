@@ -1,0 +1,120 @@
+//! What a ranked read costs and picks over a backlog stale for one range and owed to another.
+
+use super::*;
+
+/// A live join newest first, stale after a second, over the whole history oldest first.
+fn live_over_history(producer: &Producer) -> Subscriber {
+	let live = Range::from(Start::within(Duration::from_secs(1))).with_priority(9);
+	let history = Range::ALL.with_priority(1).with_order(Order::Ascending);
+	producer.subscribe(Subscription::default().with_ranges([live, history]))
+}
+
+/// The group a ranked read hands out now, if any.
+fn ranked(subscriber: &mut Subscriber) -> Option<u64> {
+	match subscriber.poll_recv_group_above(None, &kio::Waiter::noop()) {
+		Poll::Ready(Ok(Some(group))) => Some(group.start),
+		Poll::Ready(Ok(None)) | Poll::Pending => None,
+		Poll::Ready(Err(err)) => panic!("the read failed: {err:?}"),
+	}
+}
+
+/// `backlog` groups the live join holds, then a newer one landing two seconds later, both
+/// newest read by the live join, so the rest is stale for it and owed to the history.
+async fn stale_backlog(producer: &Producer, subscriber: &mut Subscriber, backlog: u64) {
+	for key in 0..backlog {
+		write_group(producer, key);
+	}
+	assert_eq!(
+		ranked(subscriber),
+		Some(backlog - 1),
+		"the live join reads the newest first"
+	);
+	kio::clock::sim::advance(Duration::from_secs(2)).await;
+	write_group(producer, backlog);
+	assert_eq!(
+		ranked(subscriber),
+		Some(backlog),
+		"the newest group goes out by the live join"
+	);
+}
+
+/// Draining a backlog stale for the live join by ranked reads judges each group a constant
+/// number of times, not once per read, even as the live edge moves on meanwhile and each new
+/// group goes out by the live join as it lands.
+#[kio::test]
+async fn a_ranked_drain_judges_a_stale_backlog_once() {
+	const BACKLOG: u64 = 512;
+	let producer = track_producer("test", Info::timed());
+	let mut subscriber = live_over_history(&producer);
+	stale_backlog(&producer, &mut subscriber, BACKLOG).await;
+	cursor::JUDGED.set(0);
+	let mut next = BACKLOG + 1;
+	for oldest in 0..BACKLOG - 1 {
+		assert_eq!(ranked(&mut subscriber), Some(oldest), "the history drains oldest first");
+		if oldest % 64 == 0 {
+			write_group(&producer, next);
+			assert_eq!(
+				ranked(&mut subscriber),
+				Some(next),
+				"a new group goes out by the live join"
+			);
+			next += 1;
+		}
+	}
+	assert_eq!(ranked(&mut subscriber), None);
+	let judged = cursor::JUDGED.get();
+	assert!(
+		judged <= 4 * BACKLOG as usize,
+		"judged {judged} verdicts draining {BACKLOG} groups"
+	);
+}
+
+/// A group landing late inside a stretch the live join found stale restarts the clock of the
+/// group below it, which the live join wants again.
+#[kio::test]
+async fn a_late_group_freshens_the_stale_group_below_it() {
+	let producer = track_producer("test", Info::timed());
+	let mut subscriber = live_over_history(&producer);
+	for key in (0..20).step_by(2) {
+		write_group(&producer, key);
+	}
+	assert_eq!(ranked(&mut subscriber), Some(18));
+	kio::clock::sim::advance(Duration::from_secs(2)).await;
+	write_group(&producer, 20);
+	assert_eq!(ranked(&mut subscriber), Some(20));
+	assert_eq!(ranked(&mut subscriber), Some(0), "the rest is stale for the live join");
+
+	// Group 9 is stale behind group 10, but group 8 was superseded by group 10 two seconds ago
+	// and by group 9 only now.
+	write_group(&producer, 9);
+	assert_eq!(ranked(&mut subscriber), Some(8), "its new successor restarts its clock");
+	assert_eq!(ranked(&mut subscriber), Some(2));
+}
+
+/// A group failing inside a stretch the live join found stale hands the clock of the group
+/// below it to a newer successor, which the live join then wants again.
+#[kio::test]
+async fn a_failed_successor_freshens_the_stale_group_below_it() {
+	let producer = track_producer("test", Info::timed());
+	let mut subscriber = live_over_history(&producer);
+	for key in 0..8 {
+		write_group(&producer, key);
+	}
+	let mut open = producer.create_empty(group::Info { start: 8 }).unwrap();
+	open.write_frame(Frame::new(Timestamp::from_millis(8).unwrap(), &b"x"[..]))
+		.unwrap();
+	assert_eq!(ranked(&mut subscriber), Some(8));
+	kio::clock::sim::advance(Duration::from_secs(2)).await;
+	write_group(&producer, 9);
+	assert_eq!(ranked(&mut subscriber), Some(9));
+	assert_eq!(ranked(&mut subscriber), Some(0), "the rest is stale for the live join");
+
+	// Group 7 was superseded by group 8 two seconds ago, and by group 9 only now.
+	open.abort();
+	assert_eq!(
+		ranked(&mut subscriber),
+		Some(7),
+		"its successor failed, so it is live again"
+	);
+	assert_eq!(ranked(&mut subscriber), Some(1));
+}

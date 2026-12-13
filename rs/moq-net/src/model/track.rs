@@ -875,6 +875,10 @@ struct CacheState {
 	// and fetched heads joining a live group, which may give it a start. Neither is in the
 	// arrival ledger, so a time end parked on a gap looks again.
 	fetched: u64,
+	// Bumped as a live group lands at or below the newest one, replaces a live copy, or gains a
+	// fetched head: each can give a held group a newer successor or make it unread again, which
+	// softens the stale verdicts a ranked read passes over (see [`Proven`]).
+	reshaped: u64,
 	// Bumped as each group is cached, stamped on its slot: a reader judged a slot cached
 	// only if it was cached by the count the reader last judged at.
 	cached: u64,
@@ -1050,6 +1054,7 @@ mod flight;
 mod ordered;
 mod producer;
 mod production;
+mod proven;
 mod slot;
 mod state;
 mod subscriber;
@@ -1059,6 +1064,7 @@ use copies::Copies;
 use drops::Drops;
 use eviction::Eviction;
 use production::Production;
+use proven::{Basis, Proven};
 use upstream::Upstream;
 
 pub use consumer::{Consumer, Fetching, Resolving, Subscribing};
@@ -1083,8 +1089,6 @@ use futures::FutureExt;
 pub use ordered::{Item, Ordered};
 pub(super) use ordered::{SkipCursor, SkipSource, queue_skips};
 pub(crate) use producer::Arrivals;
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
-pub(crate) use producer::EdgesBench;
 #[cfg(any(feature = "_fuzz", all(test, feature = "async")))]
 pub(crate) use producer::Routed;
 use producer::{
@@ -1092,6 +1096,8 @@ use producer::{
 };
 pub use producer::{Demand, Finished, Producer, Requests};
 pub(super) use producer::{DemandState, TrackWeak};
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+pub(crate) use producer::{EdgesBench, RankedBench};
 pub(super) use slot::{BORN_OVERHEAD, CACHE_OVERHEAD, RUN_OVERHEAD};
 use slot::{Lent, Slot, reached};
 pub use subscriber::{Control, Refreshing, Request, Subscriber};

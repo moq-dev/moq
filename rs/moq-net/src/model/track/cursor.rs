@@ -997,6 +997,10 @@ pub(in super::super) struct Peeked {
 /// then its place in that policy's order ([`crate::priority::in_group`]), greater first.
 pub(crate) type Rank = (i8, i64);
 
+// How many verdicts ranked reads judged on this thread, for tests bounding what a read costs.
+#[cfg(test)]
+thread_local! { pub(super) static JUDGED: Cell<usize> = const { Cell::new(0) }; }
+
 /// Which of the groups it holds unread an arrival read hands out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
@@ -1356,6 +1360,8 @@ pub(super) struct Filter {
 	/// budget. Scanned in the cache in the subscription's order, so each cached group in
 	/// them is visited once.
 	pub(super) owed: RangeInclusiveSet<u64>,
+	/// What a ranked read found stale of what it holds unread, forgotten as it is owed anew.
+	pub(super) proven: Proven,
 	/// The keys the arrival walk just took in, until [`Cursor::owe_arrivals`] owes them.
 	/// Empty between reads, and kept at up to [`ARRIVED_KEPT`] keys of capacity so a wake
 	/// taking in a few groups allocates nothing.
@@ -1396,6 +1402,7 @@ impl Cursor {
 				admitted: Admitted::default(),
 				admitted_at: None,
 				owed: RangeInclusiveSet::new(),
+				proven: Proven::default(),
 				arrived: Vec::new(),
 				lookups: Vec::new(),
 			};
@@ -1996,10 +2003,14 @@ impl Cursor {
 					self.filter.owed.remove(run);
 				}
 				for run in gained {
+					self.filter.proven.forget(run.clone());
 					self.filter.owed.insert(run);
 				}
 			}
-			None => self.filter.owed = self.owed(&admitted),
+			None => {
+				self.filter.proven.clear();
+				self.filter.owed = self.owed(&admitted);
+			}
 		}
 		self.filter.admitted = admitted;
 		self.filter.admitted_at = Some(at);
@@ -2100,17 +2111,79 @@ impl Cursor {
 	/// from and its rank. Within one range's run its groups rank in that range's order, so the
 	/// first one there the range still wants ranks highest among them; the best of those, one
 	/// per range, is the best of all. `None` when no range wants any it holds.
+	///
+	/// Each range passes over what an earlier read proved stale under its budget (see
+	/// [`Proven`]), so a backlog one range finds stale and another still wants costs each group
+	/// one look as it drains, not one per read.
 	#[cfg(feature = "async")]
-	pub(super) fn best_unread(&self, drift: &Drift) -> Option<(group::Consumer, Taken, Rank)> {
+	pub(super) fn best_unread(&mut self, drift: &Drift) -> Option<(group::Consumer, Taken, Rank)> {
+		if let Some(added) = self.misses.as_mut().and_then(|misses| misses.take_added()) {
+			self.filter.proven.forget(added);
+		}
 		let state = self.state.read();
 		let owed = state.serves_bounded(&self.filter.window);
+		let mut proven = std::mem::take(&mut self.filter.proven);
+		proven.rebase(Basis {
+			failed: self.cache.failed(),
+			reshaped: state.reshaped(),
+			landed: state.cache_state().next_arrival,
+			servable: drift.edge.servable.clone(),
+			floor: state.cache_state().upstream.live_floor,
+			owed,
+			edge: drift.edge.presentation(&state),
+			whole: *drift.edge.whole.0.get_or_init(|| state.live_edge(&Servable::ALL)),
+		});
+		let stale = Cell::new(None);
+		let best = self.rank_unread(&state, drift, |budget, run, ascending, wants| {
+			let judge = |key: u64| {
+				#[cfg(test)]
+				JUDGED.set(JUDGED.get() + 1);
+				let wanted = wants(key);
+				if !wanted {
+					stale.set(stale.get().max(Some(key)));
+				}
+				wanted
+			};
+			self.first_fresh(&state, owed, run, ascending, proven.under(budget), judge)
+		});
+		proven.settle(stale.get(), |key| state.arrival(key, &drift.edge.servable).is_some());
+		// Every verdict passed over must still stand: judged afresh, the pick is the same.
+		#[cfg(debug_assertions)]
+		{
+			let afresh = self.rank_unread(&state, drift, |_, run, ascending, wants| {
+				self.first_unread(&state, owed, run, ascending, wants)
+			});
+			debug_assert_eq!(
+				afresh.map(|(key, _, rank)| (key, rank)),
+				best.map(|(key, _, rank)| (key, rank)),
+				"a ranked read passed over a group it wants"
+			);
+		}
+		self.filter.proven = proven;
+		let (key, taken, rank) = best?;
+		let consumer = match taken {
+			Taken::Owed | Taken::Filled => state.cache_state().lookup.get(&key)?.serving().consume(),
+			Taken::Head => self.heads.as_ref()?.filled.get(&key)?.clone(),
+		};
+		Some((consumer, taken, rank))
+	}
+
+	/// The best of what `first` finds unread in each range's run, ascending or not, that the
+	/// range wants under its budget, with where it came from and its rank.
+	#[cfg(feature = "async")]
+	fn rank_unread(
+		&self,
+		state: &TrackState,
+		drift: &Drift,
+		mut first: impl FnMut(Duration, ops::RangeInclusive<u64>, bool, &dyn Fn(u64) -> bool) -> Option<(u64, Taken)>,
+	) -> Option<(u64, Taken, Rank)> {
 		let mut best: Option<(u64, Taken, Rank)> = None;
 		for (range, run) in self.filter.window.reads() {
 			let policy = range.policy();
 			let budget = clamp_max_delay(range.budget(), drift.bound);
 			let wants = |key: u64| !state.is_stale(key, &drift.edge, budget);
 			let ascending = policy.order == Order::Ascending;
-			let Some((key, taken)) = self.first_unread(&state, owed, run, ascending, wants) else {
+			let Some((key, taken)) = first(budget, run, ascending, &wants) else {
 				continue;
 			};
 			let rank = (policy.priority, crate::priority::in_group(key, 0, policy.order));
@@ -2118,12 +2191,43 @@ impl Cursor {
 				best = Some((key, taken, rank));
 			}
 		}
-		let (key, taken, rank) = best?;
-		let consumer = match taken {
-			Taken::Owed | Taken::Filled => state.cache_state().lookup.get(&key)?.serving().consume(),
-			Taken::Head => self.heads.as_ref()?.filled.get(&key)?.clone(),
+		best
+	}
+
+	/// [`Self::first_unread`], passing over the runs of `stale` and adding what it passes to them.
+	#[cfg(feature = "async")]
+	fn first_fresh(
+		&self,
+		state: &TrackState,
+		owed: bool,
+		run: ops::RangeInclusive<u64>,
+		ascending: bool,
+		stale: &mut RangeInclusiveSet<u64>,
+		wants: impl Fn(u64) -> bool,
+	) -> Option<(u64, Taken)> {
+		let first = |gap: ops::RangeInclusive<u64>| self.first_unread(state, owed, gap, ascending, &wants);
+		let found = match stale.overlaps(&run) {
+			false => first(run.clone()),
+			true => {
+				let mut gaps: Vec<_> = stale.gaps(&run).collect();
+				if !ascending {
+					gaps.reverse();
+				}
+				gaps.into_iter().find_map(first)
+			}
 		};
-		Some((consumer, taken, rank))
+		// Everything before what it found, in the run's order, holds nothing the range wants.
+		let passed = match found {
+			None => Some(run),
+			Some((key, _)) => match ascending {
+				true => key.checked_sub(1).map(|below| *run.start()..=below),
+				false => key.checked_add(1).map(|above| above..=*run.end()),
+			},
+		};
+		if let Some(passed) = passed.filter(|passed| !passed.is_empty()) {
+			stale.insert(passed);
+		}
+		found
 	}
 
 	/// The first group in `run`, ascending or not, this arrival read holds unread that `wants`
@@ -2303,6 +2407,7 @@ impl Cursor {
 					}
 				}
 			}
+			self.filter.proven.forget(owed.clone());
 			self.filter.owed.insert(owed);
 		}
 	}
@@ -2625,6 +2730,7 @@ impl Cursor {
 				if let Some(misses) = misses {
 					misses.reopen(key..key.saturating_add(1));
 				}
+				self.filter.proven.forget(key..=key);
 				self.filter.owed.insert(key..=key);
 			}
 		}
@@ -3370,6 +3476,7 @@ impl Cursor {
 		let mut arrived = std::mem::take(&mut self.filter.arrived);
 		for key in arrived.drain(..) {
 			if key >= floor && self.admits(key) {
+				self.filter.proven.forget(key..=key);
 				self.filter.owed.insert(key..=key);
 			}
 		}
@@ -3480,6 +3587,7 @@ impl Cursor {
 				heads.fetching.insert(key, fetching);
 			}
 			Poll::Ready(Ok(group)) => {
+				self.filter.proven.forget(key..=key);
 				heads.filled.insert(key, group);
 			}
 			Poll::Ready(Err(_)) => self.give_up_heads(std::iter::once(key..key.saturating_add(1))),
@@ -3495,11 +3603,13 @@ impl Cursor {
 		heads.fetching.retain(|key, _| admitted(key));
 		heads.filled.retain(|key, _| admitted(key));
 		let mut given_up = Vec::new();
+		let proven = &mut self.filter.proven;
 		heads
 			.fetching
 			.retain(|key, fetching| match kio::Task::poll(fetching, waiter) {
 				Poll::Pending => true,
 				Poll::Ready(Ok(group)) => {
+					proven.forget(*key..=*key);
 					heads.filled.insert(*key, group);
 					false
 				}

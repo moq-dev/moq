@@ -254,6 +254,21 @@ impl LiveEdges {
 	}
 }
 
+/// A ranked read draining a backlog stale for its live join, for the publisher bench.
+pub struct RankedDrain(crate::model::track::RankedBench);
+
+impl RankedDrain {
+	/// A backlog of `backlog` groups, all but the newest two stale for the live join.
+	pub fn new(backlog: u64) -> Self {
+		Self(crate::model::track::RankedBench::new(backlog))
+	}
+
+	/// Hand out every stale group by rank.
+	pub fn drain(&mut self) {
+		self.0.drain()
+	}
+}
+
 /// A front with standbys on, for the standby bench.
 pub struct Standbys(crate::model::StandbyBench);
 

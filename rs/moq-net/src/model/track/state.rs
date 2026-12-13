@@ -2554,6 +2554,12 @@ impl TrackState {
 		self.cache_state().arrival.range(start..)
 	}
 
+	/// How many times a landing could have softened a stale verdict below the newest group;
+	/// see [`CacheState::reshaped`].
+	pub(super) fn reshaped(&self) -> u64 {
+		self.cache_state().reshaped
+	}
+
 	/// Whether `(key, stamp)` names the currently cached incarnation.
 	pub(super) fn is_current(&self, key: u64, stamp: u32) -> bool {
 		self.cache_state()
@@ -3171,6 +3177,9 @@ impl TrackState {
 			if let Feed::Live { first, .. } = &mut self.cache_state_mut().upstream.feed {
 				first.get_or_insert(key);
 			}
+			if self.cache_state().newest_produced.is_some_and(|newest| key <= newest) {
+				self.cache_state_mut().reshaped += 1;
+			}
 			self.cache_state_mut().newest_produced = self.cache_state().newest_produced.max(Some(key));
 		}
 		if self.protects(key) {
@@ -3219,6 +3228,9 @@ impl TrackState {
 				head: None,
 			},
 		);
+		if replaced.as_ref().is_some_and(|slot| slot.visible) {
+			self.cache_state_mut().reshaped += 1;
+		}
 		match visible {
 			true => {
 				// Held again, so it is no longer gone.
@@ -4891,7 +4903,9 @@ impl TrackState {
 					true => group.handle().cache_promote(),
 					false => group.handle().cache_demote(),
 				}
-				if let Some(head) = slot.head.replace(Box::new(group.handle())) {
+				let head = slot.head.replace(Box::new(group.handle()));
+				self.cache_state_mut().reshaped += 1;
+				if let Some(head) = head {
 					head.cache_leave_edge();
 					// Detached, nothing would clear its marks later.
 					for mark in cache::Mark::ALL {

@@ -1459,6 +1459,11 @@ pub(super) struct Track {
 	// so a reader looking for one skips that lock until there is one to read.
 	declared: AtomicBool,
 
+	// How many of the track's groups failed: an abort never takes the track lock, yet a failed
+	// group hands the clock of the groups below it to a later one, which a ranked read's
+	// stale verdicts rest on.
+	failed: AtomicU64,
+
 	// What the frames this track's groups are still receiving may allocate up front,
 	// shared with every track minted from the same origin handle.
 	frames: super::frame::Budget,
@@ -1670,6 +1675,7 @@ impl Track {
 			frames,
 			edges,
 			moves: AtomicU64::new(0),
+			failed: AtomicU64::new(0),
 			seq: AtomicU64::new(0),
 			subscriber: AtomicI8::new(i8::MIN),
 			publisher: AtomicI8::new(0),
@@ -1864,6 +1870,17 @@ impl Track {
 	/// Whether the live edge is still the one its `moves`th move queued.
 	pub(super) fn edge_is(&self, moves: u64) -> bool {
 		self.moves.load(Ordering::Relaxed) == moves
+	}
+
+	/// Count a group of this track failing. Release pairs with [`Self::failed`]: a reader that
+	/// sees the count sees the abort.
+	pub(super) fn group_failed(&self) {
+		self.failed.fetch_add(1, Ordering::Release);
+	}
+
+	/// How many of this track's groups failed so far.
+	pub(super) fn failed(&self) -> u64 {
+		self.failed.load(Ordering::Acquire)
 	}
 
 	/// The track's reads parked on their drift budget.
