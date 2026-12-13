@@ -3235,9 +3235,25 @@ impl Cursor {
 					let index = Cell::new(self.index);
 					let floor = self.floor();
 					let arrived = std::cell::RefCell::new(std::mem::take(&mut self.filter.arrived));
+					// A feed that ended while a fill still owes a group parks on the track under the
+					// same lock that found it ended: its fill's answer wakes the read, as does a
+					// group landing first, which a publisher's writer may still create below the
+					// end without answering any fill.
+					let awaits_fill = self.awaits_fill();
+					let parked = Cell::new(false);
 					let polled = self.poll(waiter, |state| {
-						state.poll_arrivals(&index, floor, &self.filter.window, &mut arrived.borrow_mut())
+						match state.poll_arrivals(&index, floor, &self.filter.window, &mut arrived.borrow_mut()) {
+							Poll::Ready(Ok(false)) if awaits_fill => {
+								parked.set(true);
+								Poll::Pending
+							}
+							res => res,
+						}
 					});
+					let polled = match parked.get() {
+						true => Poll::Ready(Ok(false)),
+						false => polled,
+					};
 					self.filter.arrived = arrived.into_inner();
 					self.index = index.get();
 					// A moved window moved the servable edge `drift` was judged against. A feed found
@@ -3256,8 +3272,8 @@ impl Cursor {
 						continue;
 					}
 					if !ready!(polled)? {
-						// The feed ended, but a fill still owes a group. Its answer wakes us.
-						if self.awaits_fill() {
+						// The feed ended, but a fill still owes a group; parked above.
+						if awaits_fill {
 							return Poll::Pending;
 						}
 						// Nothing reads the kept-out keys now: a read polled again asks anew.
