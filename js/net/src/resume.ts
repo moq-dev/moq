@@ -2464,8 +2464,7 @@ class Reader implements ResumeSource {
 		}
 		if (copy.lease > 0) return "keep";
 		const gracePeriod = wait?.asMillis() ?? Number.POSITIVE_INFINITY;
-		const lands =
-			!this.#lapsed(copy, gracePeriod) && (end === undefined || !this.#expired(copy, end, gracePeriod));
+		const lands = !this.#lapsed(copy, gracePeriod) && (end === undefined || !this.#expired(copy, end, gracePeriod));
 		return this.#backs(copy, lands, wait) ? "keep" : undefined;
 	}
 
