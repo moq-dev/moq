@@ -3849,6 +3849,7 @@ fn encode_responses(version: Version, responses: impl IntoIterator<Item = lite::
 }
 
 #[kio::test]
+#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 async fn a_one_shot_fill_records_old_under_the_smaller_max_age() {
 	let version = Version::Lite07;
 	let ceiling = Duration::from_secs(2);

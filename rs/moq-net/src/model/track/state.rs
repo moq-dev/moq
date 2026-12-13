@@ -1562,7 +1562,7 @@ impl TrackState {
 	pub(super) fn max_age_bound(&self) -> Option<Duration> {
 		let published = self.info.as_ref()?.max_age;
 		match published {
-			Some(age) => Some(self.broadcast.cache_duration.map_or(age, |ceiling| age.min(ceiling))),
+			Some(age) => Some(self.demand_bound().map_or(age, |ceiling| age.min(ceiling))),
 			None => self.demand_bound(),
 		}
 	}
@@ -1577,14 +1577,14 @@ impl TrackState {
 
 	pub(super) fn stale_naming_bound(&self) -> Option<Duration> {
 		let published = self.info.as_ref()?.max_age;
-		self.broadcast
-			.cache_duration
+		self.demand_bound()
 			.filter(|&ceiling| published.is_none_or(|age| ceiling < age))
 	}
 
 	/// The bound on the aggregate subscription: the local cache ceiling alone, or `None`
 	/// when unlimited. It needs no info, so a track asks upstream for the same demand
 	/// before and after its info lands, and the publisher enforces its own max age.
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub(super) fn demand_bound(&self) -> Option<Duration> {
 		self.broadcast.cache_duration
 	}
@@ -2455,7 +2455,7 @@ impl TrackState {
 			if slot.stamp != *stamp || slot.is_aborted() || !slot.is_expired(&scan) {
 				continue;
 			}
-			slot.abort(Error::Stream(StreamError::Old));
+			slot.abort(group::Abort::Evicted);
 		}
 	}
 
@@ -2493,10 +2493,8 @@ impl TrackState {
 					}
 					continue;
 				}
-				// Take the group out of the cache and abort it, so any consumer
-				// still reading surfaces `Error::Stream(StreamError::Old)` instead of blocking forever
-				// on a frame that will never arrive.
-				self.evict_group(key, Error::Stream(StreamError::Old));
+				// Idle expiry says nothing about freshness. Readers can still request a flight.
+				self.evict_group(key, group::Abort::Evicted);
 			}
 		}
 

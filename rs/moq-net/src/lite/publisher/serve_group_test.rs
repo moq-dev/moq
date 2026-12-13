@@ -3056,6 +3056,7 @@ async fn lite07_a_fresh_copy_answers_empty_only_once_its_upstream_does() {
 /// start, as a final run is: no budget a subscriber asks reaches past that bound, so a relay
 /// copy reading from the oldest group would otherwise wait on it forever.
 #[kio::test]
+#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 async fn lite07_names_history_stale_under_the_bound_below_the_start() {
 	let info = broadcast::Info {
 		cache_duration: Some(Duration::from_secs(30)),
@@ -5841,6 +5842,7 @@ async fn a_budget_changed_before_the_start_names_no_history() {
 /// history as a drop of its own, nor behind one step per run of it, holding the first group
 /// back while live groups arrive. Polled as a session's request does, up to 32 steps a wake.
 #[kio::test]
+#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 async fn a_lite06_join_on_a_sparse_copy_starts_where_its_budget_reads() {
 	const STEP: u64 = 20;
 	// Some copies learned the gaps only for their recent history, as one fed since before

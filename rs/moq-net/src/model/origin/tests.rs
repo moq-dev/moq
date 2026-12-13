@@ -9996,7 +9996,7 @@ async fn stalled_publisher_open_group_is_reclaimed() {
 	// is simulated, so the wait costs nothing.
 	let reclaimed = kio::clock::timeout(Duration::from_secs(60), reading.read_frame()).await;
 	assert!(
-		matches!(reclaimed, Ok(Err(Error::Stream(crate::StreamError::Old)))),
+		matches!(reclaimed, Ok(Err(Error::Stream(crate::StreamError::Evicted)))),
 		"the sweep must reclaim an idle open group and surface the gap, got {reclaimed:?}"
 	);
 }
