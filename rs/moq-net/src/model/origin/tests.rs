@@ -2379,7 +2379,10 @@ async fn a_full_local_claim_never_refuses_before_its_peers_sync() {
 		request.reject(Error::Stream(crate::StreamError::Unroutable));
 	}
 	assert!(heard(&full).await.is_none());
-	assert!((&mut pending).now_or_never().is_none(), "settled before the peers synced");
+	assert!(
+		(&mut pending).now_or_never().is_none(),
+		"settled before the peers synced"
+	);
 
 	let idle = crate::Identity::random();
 	let cheaper = peer.forward("pipe/u", claim_route(&idle, 7, 0, 1)).unwrap();
