@@ -430,7 +430,11 @@ impl Misses {
 	/// Whether no fill can answer this reader and no gap is timed: nothing joined, nothing
 	/// left to ask, nothing deferred. Its probe then has nothing to resolve.
 	pub fn is_idle(&self) -> bool {
-		self.joins.is_empty() && self.unasked.is_empty() && self.lapsed.is_empty() && self.deferred.runs.is_empty()
+		// A lapsed run behind the front waits for the front to move, which only a read does.
+		self.joins.is_empty()
+			&& self.unasked.is_empty()
+			&& self.front_lapsed().is_none()
+			&& self.deferred.runs.is_empty()
 	}
 
 	/// Whether a fill still owes this reader a group.
@@ -1397,7 +1401,7 @@ impl Misses {
 		}
 		// A fill's answer evicted before it was taken is no longer held for this reader, which
 		// asks for it again only while a hold fits, as every path finding the eviction does
-		// (see `Self::reask`); a group the live feed delivered keeps its ask.
+		// (see `Self::lapse`); a group the live feed delivered keeps its ask.
 		let mut answered = RangeSet::new();
 		for run in refills.iter() {
 			let filled: Vec<u64> = self.filled.range(run.clone()).copied().collect();

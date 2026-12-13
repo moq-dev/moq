@@ -90,6 +90,31 @@ pub fn session_lite_advancing(data: &[u8], advance: Duration) -> bool {
 	session(true, data, advance)
 }
 
+/// `data`, a session input, with its actions from its first [`Action::Advance`] on replaced by
+/// `Advance`s passing `advance` in all: its setup, then the peer idling while the bystander
+/// publishes. `None` if it has no `Advance`.
+pub fn session_then_idle(data: &[u8], advance: Duration) -> Option<Vec<u8>> {
+	let (&version, mut rest) = data.split_first()?;
+	let mut out = vec![version];
+	loop {
+		let mut script = Script(rest);
+		match script.next()? {
+			Action::Advance { .. } => break,
+			_ => {
+				out.extend_from_slice(&rest[..rest.len() - script.0.len()]);
+				rest = script.0;
+			}
+		}
+	}
+	let mut ticks = advance.as_millis() / TICK.as_millis();
+	while ticks > 0 {
+		let step = ticks.min(u8::MAX.into());
+		Action::Advance { ticks: step as u8 }.encode(&mut out);
+		ticks -= step;
+	}
+	Some(out)
+}
+
 /// Drive a moq-transport session.
 pub fn session_ietf(data: &[u8]) -> bool {
 	session(false, data, ADVANCE)

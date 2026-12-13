@@ -17,33 +17,16 @@ use swole::bench;
 /// The fuzz input.
 const INPUT: &[u8] = include_bytes!("../fuzz/regressions/session_lite/lite05-stalled-newest-first-refetch");
 
-/// Where the input's first `Advance` starts: its version byte, then SETUP, the announce, and
-/// the subscription.
-const PREFIX: usize = 125;
-
-/// The `Advance` action's opcode, which moves the clock by its operand in 100 ms ticks.
-const ADVANCE: u8 = 11;
-
-/// How many opcodes the session script reads its action byte modulo.
-const KINDS: u8 = 13;
-
 /// The streams the peer lets the relay open, each holding one group the relay delivered.
 const STREAMS: u64 = 100;
 
 /// Groups the relay keeps owing the stalled peer.
 const RETAINED: [u64; 3] = [100, 300, 1_000];
 
-/// The input's setup, then `STREAMS + retained` seconds of `Advance`.
+/// The input's setup, then `STREAMS + retained` seconds idle.
 fn script(retained: u64) -> Vec<u8> {
-	assert_eq!(INPUT[PREFIX] % KINDS, ADVANCE, "the prefix ends at the first Advance");
-	let mut script = INPUT[..PREFIX].to_vec();
-	let mut ticks = (STREAMS + retained) * 10;
-	while ticks > 0 {
-		let step = ticks.min(u8::MAX as u64);
-		script.extend([ADVANCE, step as u8]);
-		ticks -= step;
-	}
-	script
+	moq_net::fuzz::session_then_idle(INPUT, Duration::from_secs(STREAMS + retained))
+		.expect("the input advances the clock")
 }
 
 #[bench(args = RETAINED, setup = script, items = |retained: u64| retained)]
