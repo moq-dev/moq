@@ -58,7 +58,7 @@ const STEP_MAX: u64 = 64 << 20;
 #[non_exhaustive]
 pub struct Config {
 	/// Target bytes of cached group payload, e.g. "8GiB", "512MB", or a
-	/// percentage of memory like "75%" (respecting the cgroup limit when set).
+	/// percentage of memory like "75%" (respecting the tightest cgroup memory limit when set).
 	/// Unbounded when unset or "none", apart from what `headroom` frees; "0" targets
 	/// nothing past each track's newest group.
 	///
@@ -70,7 +70,7 @@ pub struct Config {
 	pub capacity: Option<Size>,
 
 	/// Target at least this much system memory available, e.g. "2GiB" or "10%".
-	/// Defaults to "10%" (respecting the cgroup limit when set); "none" disables it,
+	/// Defaults to "10%" (respecting the tightest cgroup memory limit when set); "none" disables it,
 	/// and a zero is refused.
 	///
 	/// Runs a background governor that re-sizes the cache as it grows (every
@@ -216,7 +216,8 @@ pub(crate) fn total_memory() -> anyhow::Result<u64> {
 /// The tightest memory limit on this process's own cgroup or its ancestors, such as a
 /// systemd unit's `MemoryMax=` or `MemoryHigh=`.
 ///
-/// cgroup v2 is read directly ([`cgroup::limit`]); sysinfo covers cgroup v1. Not
+/// cgroup v2 is read directly ([`cgroup::limit`]); sysinfo answers whenever that finds no
+/// limit, which covers cgroup v1. Not
 /// [`sysinfo::System::cgroup_limits`], which reads the cgroup root this process can see:
 /// that is the container's own only under a private cgroup namespace, so a service limited
 /// by its parent cgroup would be sized against the whole host.

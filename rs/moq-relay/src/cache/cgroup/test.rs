@@ -132,7 +132,7 @@ fn stops_at_root() {
 	assert_eq!(walk(&leaf, &root), None);
 }
 
-/// Reclaimable page cache counts as room, as the host's `MemAvailable` counts it, so a
+/// Reclaimable (inactive) page cache counts as room, so a
 /// slice held at its `memory.high` by cache doesn't pin the pool at its floor.
 #[test]
 fn inactive_page_cache_is_room() {

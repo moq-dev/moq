@@ -47,7 +47,8 @@ pub(super) fn limit() -> Option<Limit> {
 /// whose `memory.current` is unreadable, adds no bound.
 ///
 /// Room is the limit minus `memory.current`, less the `inactive_file` page cache the kernel
-/// reclaims first when the cgroup reaches its limit, as the host's `MemAvailable` counts it.
+/// reclaims first when the cgroup reaches its limit: a narrower take on the host's
+/// `MemAvailable`, which also counts some active file pages.
 /// Counting that cache as used would pin the pool at its floor under any slice whose
 /// members write files, since reclaim holds such a slice at its `memory.high`.
 fn walk(leaf: &Path, root: &Path) -> Option<Limit> {
