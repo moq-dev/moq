@@ -109,6 +109,12 @@ updates:
       # API break that waits for the breaking phase (quest/0.23/wgpu-31.md).
       - dependency-name: "wgpu"
         update-types: ["version-update:semver-major"]
+      # moq-video's `render` export passes `windows` COM types across wgpu-hal's
+      # boundary, and wgpu-hal still supplies windows 0.62 types (30 today, 31
+      # per quest/0.23/wgpu-31.md); see the windows comment in
+      # rs/moq-video/Cargo.toml. Lift this once wgpu-hal moves off 0.62.
+      - dependency-name: "windows"
+        versions: [">=0.63"]
       # Moves with the flake's swole runner by hand; see the nix entry.
       - dependency-name: "swole"
       - dependency-name: "swole-macros"
