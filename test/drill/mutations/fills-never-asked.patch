@@ -1,4 +1,4 @@
-# drill: bursts_cross_a_cluster::loopback
+# drill: bursts_cross_a_cluster::simulated
 # expect: Unanswered
 #
 # Removes every way a fill asks upstream for an owed group. On lite-07 a fill's
