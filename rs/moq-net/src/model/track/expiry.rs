@@ -77,12 +77,7 @@ pub(in super::super) fn settles(budget: &Budget, coverage: &Coverage, start: u64
 /// the run's start, or else the start of one of the reader's ranges inside it, that piece
 /// judged as a run of its own, since the keys below it lie outside what the reader reads.
 /// `None` when no part of it settles the reader; see [`settles`].
-pub(super) fn settled_from(
-	budget: &Budget,
-	coverage: &Coverage,
-	run: &ops::Range<u64>,
-	hole: &Hole,
-) -> Option<u64> {
+pub(super) fn settled_from(budget: &Budget, coverage: &Coverage, run: &ops::Range<u64>, hole: &Hole) -> Option<u64> {
 	if settles(budget, coverage, run.start, hole) {
 		return Some(run.start);
 	}

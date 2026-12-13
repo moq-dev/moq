@@ -552,7 +552,10 @@ async fn a_narrower_answer_in_the_same_burst_keeps_the_wider_probes() {
 		since,
 	};
 	let (_, reasked) = join_probes(Some(&active), &[join], &[narrow]);
-	assert!(reasked.is_empty(), "the probe counts as answered, so none is asked afresh");
+	assert!(
+		reasked.is_empty(),
+		"the probe counts as answered, so none is asked afresh"
+	);
 	assert_eq!(
 		reader.resolved_range(0).map(|resolved| resolved.start),
 		Some(10),
