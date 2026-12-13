@@ -101,6 +101,25 @@ let
     buildPackages = hostPkgs;
   };
 
+  # buildRustCrate names a crate's rlib by its name, version, features, and
+  # dependencies, but not its profile, so the host and target copies of a crate
+  # share a file name. It also hands a crate every transitive dependency of its
+  # proc macros, which would put host copies beside target ones in its
+  # target/deps, where one shadows the other. rustc loads a proc macro without
+  # its dependencies, so a proc macro passes none on.
+  hideProcMacroDeps =
+    crate: drv:
+    if crate.procMacro or false then
+      drv
+      // {
+        completeDeps = [ ];
+        lib = drv.lib // {
+          completeDeps = [ ];
+        };
+      }
+    else
+      drv;
+
   # Cargo.toml's `[profile.release]`, which buildRustCrate does not read:
   # codegen-units 1, and fat LTO and stripped symbols on the final artifact.
   # Like cargo under fat LTO, a target crate only the final link reads
@@ -213,11 +232,13 @@ in
           inherit targetFeatures;
           pkgs = targetPkgs;
           buildRustCrateForPkgs =
-            p:
-            profile {
-              inherit root rustflags rootAttrs;
-              host = p.moqHost or false;
-            };
+            p: crate:
+            hideProcMacroDeps crate (
+              profile {
+                inherit root rustflags rootAttrs;
+                host = p.moqHost or false;
+              } crate
+            );
         }).workspaceMembers.${root}.build.override
           { features = [ "default" ] ++ features; };
     in
