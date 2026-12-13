@@ -300,14 +300,16 @@ mod goaway {
 			let connecting = client.connect(url);
 
 			let publish = async {
-				for sequence in 0u64.. {
-					let timestamp = Timestamp::from_millis(sequence * INTERVAL.as_millis() as u64).unwrap();
+				let mut millis = 0;
+				loop {
+					let timestamp = Timestamp::from_millis(millis).unwrap();
 					for track in &tracks {
 						let group = track
 							.append_group(Frame::new(timestamp, vec![0; FRAME]))
 							.expect("group");
 						group.finish().expect("finish");
 					}
+					millis += INTERVAL.as_millis() as u64;
 					kio::clock::sleep(INTERVAL).await;
 				}
 			};
