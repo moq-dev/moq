@@ -51,6 +51,8 @@ pub(super) struct CidState {
 	requested: u32,
 	/// cid length used to decode short packet, at most `MAX_CID_SIZE`
 	cid_len: u8,
+	/// Where the rotation of the oldest expired CIDs stands
+	rotation: Rotation,
 	//// cid lifetime
 	cid_lifetime: Option<Duration>,
 }
@@ -74,6 +76,7 @@ impl CidState {
 			prev_retire_seq: 0,
 			retire_seq: 0,
 			requested: 0,
+			rotation: Rotation::Idle,
 			cid_len: u8::try_from(cid_len).expect("a connection ID is at most 20 bytes"),
 			cid_lifetime,
 		};
@@ -87,9 +90,10 @@ impl CidState {
 	/// Find the next timestamp when previously issued CID should be retired
 	///
 	/// `None` while the peer has yet to retire every CID the last Retire Prior To asked for, since
-	/// no update may follow until it has; its retirements re-arm the timer.
+	/// no update may follow until it has, and while a rotation waits on the endpoint for a CID to
+	/// carry it; its retirements re-arm the timer.
 	pub(crate) fn next_timeout(&mut self) -> Option<Instant> {
-		if self.unretired() {
+		if self.unretired() || self.rotation != Rotation::Idle {
 			return None;
 		}
 		self.retire_timestamp.front().map(|nc| {
@@ -126,29 +130,25 @@ impl CidState {
 		});
 	}
 
-	/// Update local CID state when previously issued CID is retired
+	/// Start rotating out the oldest expired batch of CIDs
 	///
-	/// Return whether a new CID needs to be pushed that notifies remote peer to respond `RETIRE_CONNECTION_ID`
+	/// Returns whether a new CID must be asked for to carry the new Retire Prior To, which takes
+	/// effect only once one is issued, since only a `NEW_CONNECTION_ID` frame carries it.
 	pub(crate) fn on_cid_timeout(&mut self) -> bool {
-		let unretired_ids_found = self.unretired();
-		let current_retire_prior_to = self.retire_seq;
-
 		// According to RFC:
 		// Endpoints SHOULD NOT issue updates of the Retire Prior To field
 		// before receiving RETIRE_CONNECTION_ID frames that retire all
 		// connection IDs indicated by the previous Retire Prior To value.
 		// https://tools.ietf.org/html/draft-ietf-quic-transport-29#section-5.1.2
-		if !unretired_ids_found {
-			// All Cids are retired, `prev_retire_cid_seq` can be assigned to `retire_cid_seq`
-			self.prev_retire_seq = self.retire_seq;
-			// Advance `retire_seq` if next cid that needs to be retired exists. Otherwise the batch
-			// stays queued for when the peer catches up.
-			if let Some(next) = self.retire_timestamp.pop_front() {
-				self.retire_seq = next.sequence + 1;
-			}
+		if self.unretired() || self.rotation != Rotation::Idle {
+			return false;
 		}
+		// Otherwise the batch stays queued for when the peer catches up
+		let Some(next) = self.retire_timestamp.front() else {
+			return false;
+		};
+		let retire_prior_to = next.sequence + 1;
 
-		// Check if retirement of all CIDs that reach their lifetime is still needed
 		// According to RFC:
 		// An endpoint MUST NOT
 		// provide more connection IDs than the peer's limit.  An endpoint MAY
@@ -156,10 +156,28 @@ impl CidState {
 		// NEW_CONNECTION_ID frame also requires the retirement of any excess,
 		// by including a sufficiently large value in the Retire Prior To field.
 		//
-		// If yes (return true), a new CID must be pushed with updated `retire_prior_to` field to remote peer.
-		// If no (return false), it means CIDs that reach the end of lifetime have been retired already. Do not push a new CID in order to avoid violating above RFC.
-		let range = current_retire_prior_to..self.retire_seq;
-		self.active_seq.iter().any(|seq| range.contains(seq))
+		// A batch the peer already retired needs no new CID, which would exceed its limit.
+		let range = self.retire_seq..retire_prior_to;
+		if self.active_seq.iter().any(|seq| range.contains(seq)) {
+			self.rotation = Rotation::Asked { retire_prior_to };
+			return true;
+		}
+		self.advance(retire_prior_to);
+		false
+	}
+
+	/// Ask the peer to retire every CID below `retire_prior_to`, dropping their expiry batches
+	fn advance(&mut self, retire_prior_to: u64) {
+		self.prev_retire_seq = self.retire_seq;
+		self.retire_seq = retire_prior_to;
+		while self
+			.retire_timestamp
+			.front()
+			.is_some_and(|batch| batch.sequence < retire_prior_to)
+		{
+			self.retire_timestamp.pop_front();
+		}
+		self.rotation = Rotation::Idle;
 	}
 
 	/// Drop the expiry batch covering `sequence` once the peer retired all of its CIDs
@@ -205,10 +223,22 @@ impl CidState {
 	/// requested
 	pub(crate) fn new_cids(&mut self, asked: u64, ids: &[IssuedCid], now: Instant) {
 		self.requested = self.requested.saturating_sub(u32::try_from(asked).unwrap_or(u32::MAX));
-		// `ids` could be `None` once active_connection_id_limit is set to 1 by peer
+		// `ids` could be `None` once active_connection_id_limit is set to 1 by peer, or once the
+		// endpoint's CID space is full
 		let Some(last_cid) = ids.last() else {
+			// The rotation's own answer, when no other may still bring a CID to carry it, waits
+			// for the peer to retire one and so free a CID
+			if let Rotation::Asked { retire_prior_to } = self.rotation
+				&& self.requested == 0
+			{
+				self.rotation = Rotation::Deferred { retire_prior_to };
+			}
 			return;
 		};
+		// Any CID carries a pending rotation, whichever request it answers
+		if let Rotation::Asked { retire_prior_to } | Rotation::Deferred { retire_prior_to } = self.rotation {
+			self.advance(retire_prior_to);
+		}
 		self.issued += ids.len() as u64;
 		// Record the timestamp of CID with the largest seq number
 		let sequence = last_cid.sequence;
@@ -237,6 +267,10 @@ impl CidState {
 		}
 		let retired = self.active_seq.remove(&sequence);
 		self.forget_retired(sequence);
+		// The endpoint freed the retired CID, so a rotation it had none for may get one now
+		if let Rotation::Deferred { .. } = self.rotation {
+			self.rotation = Rotation::Idle;
+		}
 		// Consider a scenario where peer A has active remote cid 0,1,2.
 		// Peer B first send a NEW_CONNECTION_ID with cid 3 and retire_prior_to set to 1.
 		// Peer A processes this NEW_CONNECTION_ID frame; update remote cid to 1,2,3
@@ -291,6 +325,17 @@ impl CidState {
 	}
 }
 
+/// Where the rotation of the oldest expired CIDs stands
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum Rotation {
+	/// None waits on the endpoint
+	Idle,
+	/// A CID was asked for to carry `retire_prior_to` to the peer
+	Asked { retire_prior_to: u64 },
+	/// The endpoint had no CID to give, so it waits for the peer to retire one
+	Deferred { retire_prior_to: u64 },
+}
+
 /// Data structure that records when issued cids should be retired
 #[derive(Copy, Clone, Eq, PartialEq)]
 struct CidTimestamp {
@@ -327,6 +372,7 @@ mod tests {
 
 		assert_eq!(state.next_timeout(), Some(start.saturating_add(lifetime)));
 		assert!(state.on_cid_timeout());
+		state.new_cids(0, &[cid(3)], start.saturating_add(lifetime));
 		assert_eq!(state.retire_prior_to(), 2);
 		// No update until the peer retires 0 and 1, even when asked
 		assert_eq!(state.next_timeout(), None);
@@ -341,7 +387,71 @@ mod tests {
 			Some(start.saturating_add(Duration::from_secs(15)))
 		);
 		assert!(state.on_cid_timeout());
+		state.new_cids(0, &[cid(4)], start.saturating_add(Duration::from_secs(15)));
 		assert_eq!(state.retire_prior_to(), 3);
+	}
+
+	/// An expiry the endpoint has no CID to carry is kept rather than advanced unseen, and asked
+	/// again once the peer retires a CID
+	#[test]
+	fn expiry_without_a_cid_retries_after_a_retirement() {
+		let lifetime = Duration::from_secs(10);
+		let start = Instant::now();
+		let mut state = CidState::new(8, Some(lifetime), start, 2);
+		let cid = |sequence| IssuedCid {
+			path: crate::path::Id::ZERO,
+			sequence,
+			id: ConnectionId::new(&[sequence as u8]),
+			reset_token: [0xab; crate::RESET_TOKEN_SIZE].into(),
+		};
+		state.request(1);
+		state.new_cids(1, &[cid(2)], start.saturating_add(Duration::from_secs(5)));
+
+		let expiry = start.saturating_add(lifetime);
+		assert_eq!(state.next_timeout(), Some(expiry));
+		assert!(state.on_cid_timeout());
+		state.request(1);
+		// The endpoint's space is full: no CID carries the new Retire Prior To, so it stays put
+		state.new_cids(1, &[], expiry);
+		assert_eq!(state.retire_prior_to(), 0);
+		// Nor does the timer spin on the expiry it cannot act on
+		assert_eq!(state.next_timeout(), None);
+
+		// A retirement frees a CID, so the expiry is due again
+		state.on_cid_retirement(2, LIMIT).unwrap();
+		assert_eq!(state.next_timeout(), Some(expiry));
+		assert!(state.on_cid_timeout());
+		state.request(1);
+		state.new_cids(1, &[cid(3)], expiry);
+		assert_eq!(state.retire_prior_to(), 2);
+	}
+
+	/// A CID answering an earlier request carries an expiry still waiting on its own
+	#[test]
+	fn expiry_rides_any_issued_cid() {
+		let lifetime = Duration::from_secs(10);
+		let start = Instant::now();
+		let mut state = CidState::new(8, Some(lifetime), start, 2);
+		let cid = |sequence| IssuedCid {
+			path: crate::path::Id::ZERO,
+			sequence,
+			id: ConnectionId::new(&[sequence as u8]),
+			reset_token: [0xab; crate::RESET_TOKEN_SIZE].into(),
+		};
+		let expiry = start.saturating_add(lifetime);
+		// A replacement asked before the expiry, and the rotation's own CID asked after
+		state.request(1);
+		assert!(state.on_cid_timeout());
+		state.request(1);
+		state.new_cids(1, &[cid(2)], expiry);
+		assert_eq!(state.retire_prior_to(), 2);
+		// The rotation's own answer, empty, changes nothing
+		state.new_cids(1, &[], expiry);
+		assert_eq!(state.retire_prior_to(), 2);
+
+		state.on_cid_retirement(0, LIMIT).unwrap();
+		state.on_cid_retirement(1, LIMIT).unwrap();
+		assert_eq!(state.next_timeout(), Some(expiry.saturating_add(lifetime)));
 	}
 
 	/// CIDs the peer retires and we replace while a retirement is outstanding leave no expiry
