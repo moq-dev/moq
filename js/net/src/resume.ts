@@ -506,6 +506,8 @@ interface Copy {
 	since?: Instant;
 	/** Groups still read that came from this copy, which keep a replaced copy subscribed. */
 	lease: number;
+	/** Stops forwarding the copy's placements to {@link Reader.placements}, once let go. */
+	unplace?: Dispose;
 	/**
 	 * It handed out a group, or got one it holds back for a placement, so a failure is its route
 	 * failing mid-serve rather than refusing.
@@ -621,6 +623,8 @@ class Reader implements ResumeSource {
 	#refused?: { generation: number; start: bigint; end: bigint };
 	/** Bumped when this reader subscribes a new copy or a copy's last lease ends, waking its parked reads. */
 	#changed = new Signal(0);
+	/** Bumped whenever a copy may place one of the reader's ranges, as its window then reads it. */
+	readonly placements = new Signal(0);
 	#dispose: Dispose[] = [];
 	#closed = false;
 	/**
@@ -924,6 +928,7 @@ class Reader implements ResumeSource {
 		source.retain();
 		this.#readWhole(copy);
 		this.#bound(copy);
+		copy.unplace = hooks.placements(copy.sub).subscribe(() => this.placements.update((n) => n + 1));
 		this.#copies.splice(index, 0, copy);
 		this.route.copied();
 		const shell = this.#shell;
@@ -2597,6 +2602,7 @@ class Reader implements ResumeSource {
 	#drop(copy: Copy, abort?: Error): void {
 		// Including what it learned since it was replaced, under its bound or not.
 		this.#keepSkips(copy);
+		copy.unplace?.();
 		copy.sub.close(abort);
 		copy.source.release();
 	}

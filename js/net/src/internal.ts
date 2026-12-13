@@ -890,6 +890,8 @@ export interface ResumeSource {
 	window(): Window;
 	/** The reader's ranges covering group `key`, by index, with their budgets; see `hooks.servingCovering`. */
 	covering(key: bigint): [bigint, number][];
+	/** Changes whenever a copy may place one of the reader's ranges; see `hooks.placements`. */
+	readonly placements: Getter<unknown>;
 	/** Whether a time start the serving copy still waits to place holds back a gap; see `hooks.gapHeld`. */
 	gapHeld(at: bigint, end: bigint): boolean;
 	/** Whether a route's copy serves the reader now. */
@@ -1441,6 +1443,12 @@ interface Hooks {
 	 * to its end. Mirrors the Rust `Subscriber::covering`; assigned by `track.ts`.
 	 */
 	servingCovering: (subscriber: Subscriber, key: bigint) => [bigint, number][];
+	/**
+	 * Changes whenever {@link servingCovering} may report other ranges for a group, such as once a
+	 * live join waiting on its upstream's answer is placed. Mirrors the Rust
+	 * `Subscriber::placements`; assigned by `track.ts`.
+	 */
+	placements: (subscriber: Subscriber) => Getter<unknown>;
 	/**
 	 * Where a live join placed at `placed` starts under `budget` milliseconds. A publisher
 	 * passes an unlimited budget so only the serving copy's own bound limits the history it

@@ -7580,3 +7580,79 @@ async fn lite07_live_lookup_joins_streaming_history() {
 	while run.poll_step(&mut writer, &waiter).is_ready() {}
 	assert_eq!(run.children.iter().next().unwrap().policy.priority, 7);
 }
+
+/// A live join waiting on its upstream's answer covers a history group in flight; once the
+/// upstream places it past that group, the group falls to the history range's priority with
+/// no SUBSCRIBE_UPDATE, woken by the placement itself.
+#[kio::test]
+async fn lite07_a_placed_join_reranks_in_flight_history_without_an_edit() {
+	let mut track = track_producer("test");
+	track.received();
+	track.anchored();
+	track.answers_joins();
+	let session = SinkSession::new(Log::default()).with_groups().with_unacked_fin();
+	let log = session.log.clone();
+	let ranges = [
+		history_at(2, Order::Descending),
+		live_at(Duration::from_secs(10), 7, Order::Descending),
+	];
+	let (mut run, mut writer, _) = lite07_policy_run(session, &track, &ranges);
+	write_group(&mut track, 0, 0);
+	let woken = Arc::new(Woken::default());
+	let waiter = kio::Waiter::new(std::task::Waker::from(woken.clone()));
+	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	assert_eq!(run.children.iter().next().unwrap().policy.priority, 7);
+	assert_eq!(log.groups(), [(0, crate::priority::group(7, 0))]);
+
+	woken.0.store(false, Ordering::Relaxed);
+	track.answer_join(None, None, Some(5), Duration::from_secs(10));
+	assert!(woken.0.load(Ordering::Relaxed), "the placement wakes the run");
+	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	assert_eq!(
+		run.children.iter().next().unwrap().policy.priority,
+		2,
+		"the join placed past the group leaves it to the history range"
+	);
+	assert_eq!(
+		log.groups(),
+		[(0, crate::priority::group(7, 0)), (1, crate::priority::group(2, 0))]
+	);
+	assert_eq!(
+		log.joins(),
+		[(0, 0), (0, 1)],
+		"the stream moves to the history range's group"
+	);
+}
+
+/// [`lite07_a_placed_join_reranks_in_flight_history_without_an_edit`] through a relay's
+/// logical track, which reads its copy's placements through its own window.
+#[kio::test]
+async fn lite07_a_relay_placed_join_reranks_in_flight_history_without_an_edit() {
+	let mut routed = track::Routed::new("test", track::Info::timed());
+	routed.copy.received();
+	routed.copy.anchored();
+	routed.copy.answers_joins();
+	let ranges = [
+		history_at(2, Order::Descending),
+		live_at(Duration::from_secs(10), 7, Order::Descending),
+	];
+	let session = SinkSession::new(Log::default()).with_groups().with_unacked_fin();
+	let (mut run, mut writer, _) = lite07_policy_run(session, &routed.copy, &ranges);
+	run.track = routed
+		.logical
+		.consume()
+		.subscribe(Bounds::new(&ranges, None).groups())
+		.await
+		.unwrap();
+	write_group(&mut routed.copy, 0, 0);
+	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	assert_eq!(run.children.iter().next().unwrap().policy.priority, 7);
+
+	routed.copy.answer_join(None, None, Some(5), Duration::from_secs(10));
+	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	assert_eq!(
+		run.children.iter().next().unwrap().policy.priority,
+		2,
+		"the join placed past the group leaves it to the history range"
+	);
+}

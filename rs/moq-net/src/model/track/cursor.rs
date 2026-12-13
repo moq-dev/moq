@@ -1688,7 +1688,7 @@ impl Cursor {
 						});
 					}
 					Change::All(ranges) => {
-						self.filter.window = Window::keyed_since(ranges, since, state.latest_live(), holdings);
+						(self.filter.window).replace(Window::keyed_since(ranges, since, state.latest_live(), holdings));
 						self.filter.lookups.clear();
 					}
 				}

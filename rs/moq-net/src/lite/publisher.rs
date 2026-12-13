@@ -4435,8 +4435,10 @@ struct TrackRun {
 	steer_tx: kio::Producer<Steer>,
 	/// Lite-07: the live ranges' policies and budgets, which `steer_tx` sums up.
 	steerings: Steerings,
-	/// Provisional membership to revisit once a join resolves, even on an unrelated edit.
+	/// Provisional membership to revisit once a join resolves, on an edit or as it is placed.
 	unplaced: BTreeMap<u64, Option<std::ops::RangeInclusive<u64>>>,
+	/// The track's [`track::Subscriber::placements`] when `unplaced` was last revisited.
+	placements: u64,
 	/// Lite-07 over a transport with send groups: the subscription's, by priority.
 	groups: Option<Arc<SendGroups>>,
 	// The frame bounds of the requested ranges, which the model leaves to `position_group`.
@@ -4637,6 +4639,7 @@ impl TrackRun {
 			steer_tx,
 			steerings,
 			unplaced: Default::default(),
+			placements: 0,
 			groups,
 			answer,
 			history: VecDeque::new(),
@@ -5091,7 +5094,7 @@ impl TrackRun {
 		moved.then_some(named)
 	}
 
-	/// Recheck unresolved joins once per edit. Only changed placements and named
+	/// Recheck unresolved joins once per edit or placement. Only changed placements and named
 	/// ranges reach the streams, even when many joins still await an answer.
 	fn recover(&mut self, named: Vec<u64>) {
 		if self.children.is_empty() && self.opening.is_none() {
@@ -5104,7 +5107,7 @@ impl TrackRun {
 			.iter()
 			.copied()
 			.chain(pending.keys().copied().filter(|id| named.binary_search(id).is_err()));
-		self.track.coverage(ids, |id, groups, unplaced| {
+		self.placements = self.track.coverage(ids, |id, groups, unplaced| {
 			if unplaced {
 				self.unplaced.insert(id, groups.clone());
 				if named.binary_search(&id).is_err() && pending.get(&id) == Some(&groups) {
@@ -5494,6 +5497,12 @@ impl TrackRun {
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<ControlFlow<()>, Error>> {
+		// A range placed since the groups in flight were ranked moves them at once, not on the
+		// next edit: a live join waiting on its upstream's answer covered every group up to its
+		// end meanwhile, and a stream backpressure stretches would keep its urgent rank.
+		if !self.unplaced.is_empty() && self.track.placements() != self.placements {
+			self.recover(Vec::new());
+		}
 		let forwarded = self.poll_forward_drop(true, writer, waiter)?;
 		if self.report_started(false, writer, waiter)? {
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
