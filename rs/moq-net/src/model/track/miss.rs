@@ -36,7 +36,7 @@ use super::super::delivered::Delivered;
 use super::super::subscription::{Budget, Cover};
 pub(super) use super::fill::Asking;
 use super::fill::{Ask, FillState, Join};
-use super::{Drift, Hole, Order, Position, TrackState};
+use super::{Drift, Error, Hole, Order, Position, TrackState};
 
 /// What a probe judges against: the span read, the feed's newest group, where the feed
 /// and readers start, and the drops revision.
@@ -55,6 +55,8 @@ pub(super) struct Bound {
 /// The misses of one cursor, judged as what it reads or the feed moves.
 #[derive(Default)]
 pub(super) struct Misses {
+	/// A failed route left a hole unanswered. Drain held groups, then fail this reader.
+	pub(super) failure: Option<Error>,
 	/// What the last probe judged against. A probe that sees the same skips judging.
 	at: Option<JudgedAt>,
 	ledger_revision: u64,
@@ -815,7 +817,7 @@ impl Misses {
 					// answered, so a group lost to the cache since is its verdict too.
 					Err(_) => {
 						for run in self.settle(&state, groups, given_up).iter() {
-							self.give_up(run.clone(), given_up);
+							self.settle_refusal(&state, run.clone(), given_up);
 						}
 					}
 				}
@@ -1410,7 +1412,7 @@ impl Misses {
 							let gone = refused.start.max(run.start)..refused.end.min(run.end);
 							self.refused.remove(gone.clone());
 							asks.remove(gone.clone());
-							self.give_up(gone, given_up);
+							self.settle_refusal(state, gone, given_up);
 						}
 					}
 					for (run, folds) in awaited {
@@ -1964,9 +1966,10 @@ impl Misses {
 			for groups in unfillable {
 				self.unwant(groups.clone());
 				// No fill can bring back a group lost to the cache either.
-				let lost = self.settle(&state.read(), groups, given_up);
+				let state = state.read();
+				let lost = self.settle(&state, groups, given_up);
 				for run in lost.iter() {
-					self.give_up(run.clone(), given_up);
+					self.settle_refusal(&state, run.clone(), given_up);
 				}
 			}
 			self.hold(joins);
@@ -2103,6 +2106,17 @@ impl Misses {
 		left
 	}
 
+	/// A refusal becomes a drop only if the feed can vouch for the missing groups.
+	fn settle_refusal(&mut self, state: &TrackState, groups: ops::Range<u64>, given_up: &mut GivenUp) {
+		if let Some(err) = state.outcome.aborted().filter(|err| err.retryable())
+			&& state.cache_state().upstream.anchors.received()
+		{
+			self.failure = Some(err.clone());
+		} else {
+			self.give_up(groups, given_up);
+		}
+	}
+
 	/// Take in a fill's refusal of `groups`: final where the feed gave up on them too,
 	/// otherwise held until it does, since the live feed may still deliver them.
 	/// Returns what the feed delivered and the pool evicted before this reader took it, for
@@ -2118,7 +2132,7 @@ impl Misses {
 			let unfed = state.unfed(hole, now, self.fetch);
 			for run in unfed.never.iter() {
 				left.remove(run.clone());
-				self.give_up(run.clone(), given_up);
+				self.settle_refusal(state, run.clone(), given_up);
 			}
 			for run in unfed.lost.iter() {
 				left.remove(run.clone());
