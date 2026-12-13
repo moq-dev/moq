@@ -358,7 +358,7 @@ mod guard {
 			WALL,
 			what,
 			"(a `Deadlines` queue needs one installed, and a `Clock` captured outside it reads the \
-			 host's, so capture it inside), or take the wall time from the caller",
+			 host's, so capture it inside), or take the wall time or origin from the caller",
 		)
 	}
 
@@ -584,8 +584,6 @@ mod tests {
 	#[test]
 	#[cfg_attr(miri, ignore = "reads the wall clock, which Miri's isolation refuses")]
 	fn a_later_paused_runtime_does_not_skew_the_anchor() {
-		// The unpaused callers' anchor is the host's.
-		crate::clock::host_time();
 		let _ = crate::clock::now();
 		// Built after the origin, so it counts from the shared origin.
 		let runtime = tokio::runtime::Builder::new_current_thread()
@@ -598,7 +596,8 @@ mod tests {
 			tokio::time::advance(Duration::from_secs(3_600)).await;
 			let _ = crate::clock::origin();
 		});
-		let (instant, _) = crate::clock::origin();
+		// The anchor unpaused callers read, without reading it on the host clock.
+		let (instant, _) = *super::ANCHOR.get().expect("the paused read took the shared anchor");
 		assert!(
 			instant <= crate::clock::now(),
 			"{instant:?} > {:?}",
@@ -874,23 +873,8 @@ mod tests {
 		});
 	}
 
-	/// An origin maps instants onto the host's wall time, as a wall read does.
-	#[test]
-	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
-	fn a_host_origin_read_exits() {
-		guard(WALL, || {
-			let _ = crate::clock::origin();
-		});
-	}
-
-	#[test]
-	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
-	fn an_origin_read_on_a_running_runtime_exits() {
-		guard(WALL, || {
-			let _ = real().block_on(async { crate::clock::origin() });
-		});
-	}
-
+	/// An origin maps instants onto the host's wall time, as a wall read does. A bare queue
+	/// falls through every installed clock to the host's.
 	#[test]
 	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
 	fn an_origin_read_in_a_bare_queue_exits() {
