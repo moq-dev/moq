@@ -174,21 +174,25 @@ async fn membership_outcome_keeps_the_proof_private() {
 	let mut outcomes = broadcast.track("outcomes.json").unwrap().subscribe(None).await.unwrap();
 	let url = format!("https://{}/.cluster/private-proof", relay.quic);
 	assert_refused(url.parse().unwrap(), false).await;
-	kio::clock::timeout(TIMEOUT, async {
-		while let Some(mut group) = outcomes.recv_group().await.unwrap() {
-			while let Some(frame) = group.read_frame().await.unwrap() {
-				let payload = frame.payload;
-				let record = std::str::from_utf8(&payload).unwrap();
-				assert!(!record.contains("private-proof"));
-				if record.contains("\"membership\"") {
-					return;
-				}
-			}
-		}
-		panic!("outcome track ended before the membership refusal");
+	let frame = kio::clock::timeout(TIMEOUT, async {
+		let mut group = outcomes.recv_group().await.unwrap().unwrap();
+		group.read_frame().await.unwrap().unwrap()
 	})
 	.await
 	.expect("membership refusal");
+	assert!(!std::str::from_utf8(&frame.payload).unwrap().contains("private-proof"));
+	let event: moq_net::stats::Outcome = serde_json::from_slice(&frame.payload).unwrap();
+	let moq_net::stats::Outcome::Refused {
+		reason,
+		endpoint: Some(endpoint),
+		..
+	} = event
+	else {
+		panic!("missing membership endpoint")
+	};
+	assert_eq!(reason, moq_net::stats::RefusalKind::Membership);
+	assert_eq!(endpoint.path, "/.cluster");
+	assert_eq!(endpoint.transport, "webtransport");
 	relay.stop().await;
 }
 

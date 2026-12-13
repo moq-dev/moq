@@ -7,6 +7,16 @@ use moq_net::{
 	stats::{Registry, Tier},
 };
 
+/// LAN membership puts the proof in the path itself, even on failed admission.
+pub(crate) fn endpoint(request: &moq_auth::Request) -> moq_net::stats::Endpoint {
+	let path = if crate::cluster::Cluster::is_lan_path(&request.path) {
+		"/.cluster"
+	} else {
+		&request.path
+	};
+	moq_net::stats::Endpoint::new(path, request.transport.as_str())
+}
+
 impl From<&auth::Error> for RefusalKind {
 	// Exhaustive on purpose: a new `auth::Error` variant must pick its reason here.
 	fn from(err: &auth::Error) -> Self {
@@ -53,12 +63,12 @@ impl Refusals {
 			Self::default()
 		}
 	}
-	pub(crate) fn record(&self, reason: RefusalKind) {
+	pub(crate) fn record(&self, reason: RefusalKind, request: &moq_auth::Request) {
 		self.registry
 			.tier(Tier::default())
-			.refuse(moq_net::stats::Refusal::new(Path::empty(), reason));
+			.refuse(moq_net::stats::Refusal::new(Path::empty(), reason).with_endpoint(endpoint(request)));
 	}
-	pub(crate) fn record_auth(&self, err: &auth::Error) {
+	pub(crate) fn record_auth(&self, err: &auth::Error, request: &moq_auth::Request) {
 		if let auth::Error::Refused(refusal) = err
 			&& self.attributed
 		{
@@ -72,9 +82,9 @@ impl Refusals {
 				.unwrap_or_default();
 			self.registry
 				.tier(tier)
-				.refuse(moq_net::stats::Refusal::new(root, err.into()));
+				.refuse(moq_net::stats::Refusal::new(root, err.into()).with_endpoint(endpoint(request)));
 		} else {
-			self.record(err.into());
+			self.record(err.into(), request);
 		}
 	}
 	pub(crate) fn snapshot(&self) -> moq_net::stats::Refusals {
@@ -110,7 +120,7 @@ mod tests {
 					refusal.root = root.map(str::to_owned);
 					refusal.tier = tier.map(str::to_owned);
 					let error = auth::Error::Refused(refusal);
-					refusals.record_auth(&error);
+					refusals.record_auth(&error, &moq_auth::Request::new("test", moq_auth::Transport::Quic, "/"));
 				}
 			}
 		}
@@ -138,7 +148,10 @@ mod tests {
 			let mut refusal = moq_auth::Refusal::default();
 			refusal.root = Some(format!("tenant-{index}"));
 			refusal.tier = Some(format!("tier-{index}"));
-			refusals.record_auth(&auth::Error::Refused(refusal));
+			refusals.record_auth(
+				&auth::Error::Refused(refusal),
+				&moq_auth::Request::new("test", moq_auth::Transport::Quic, "/"),
+			);
 		}
 		assert_eq!(refusals.registry.snapshot().sessions().len(), 1);
 		assert_eq!(refusals.count(RefusalKind::Refused), 64);

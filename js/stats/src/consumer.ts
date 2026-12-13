@@ -1,10 +1,14 @@
+import { Duration } from "@moq/clock";
 import * as Json from "@moq/json";
+import type { Group, Track } from "@moq/net";
 import { type Broadcast, Path, type Timed } from "@moq/net";
 import { race } from "@moq/signals";
 import type * as z from "zod/mini";
 import {
 	type BucketFrame,
 	BucketFrameSchema,
+	type Outcome,
+	OutcomeSchema,
 	type PrefixFrame,
 	PrefixFrameSchema,
 	type PresenceFrame,
@@ -12,7 +16,7 @@ import {
 	type TotalsFrame,
 	TotalsFrameSchema,
 } from "./frame.ts";
-import { parseBucketTrack, prefixTrack, presenceTrack, totalsTrack } from "./track.ts";
+import { outcomesTrack, parseBucketTrack, prefixTrack, presenceTrack, totalsTrack } from "./track.ts";
 
 // The readers' constructors are private; these let `Consumer` build them.
 let makeReader: <T>(broadcast: Broadcast.Consumer, name: string, schema: z.ZodMiniType<T>) => Reader<T>;
@@ -38,6 +42,11 @@ export class Consumer {
 	/** Subscribe to the presence track for stats label `label`. */
 	presence(label: string): Reader<PresenceFrame> {
 		return makeReader(this.#broadcast, presenceTrack(label), PresenceFrameSchema);
+	}
+
+	/** Follow a label's live session outcomes on the node broadcast. */
+	outcomes(label: string): OutcomeReader {
+		return new OutcomeReader(this.#broadcast.track(outcomesTrack(label)));
 	}
 
 	/** Subscribe to the prefix track for broadcast prefix `path`. */
@@ -202,5 +211,54 @@ export class BucketReader {
 		this.#closed = true;
 		this.#tracks.close();
 		if (this.#run) this.#end(this.#run);
+	}
+}
+
+/** Reads every stream record in order across the node's publish intervals. */
+export class OutcomeReader {
+	#track: Track.Ordered;
+	#group?: Group.Consumer;
+	#decoder = new Json.Stream.Decoder<Outcome>({ schema: OutcomeSchema });
+	#reading: Promise<unknown> = Promise.resolve();
+	#closed = false;
+
+	constructor(track: Track.Consumer) {
+		this.#track = track
+			.subscribe({ ranges: [{ start: { live: { min: Duration.ZERO, max: null } }, order: "ascending" }] })
+			.ordered();
+	}
+
+	/** Read the next record, or undefined when closed. */
+	next(): Promise<Outcome | undefined> {
+		const read = this.#reading.then(() => this.#read());
+		this.#reading = read.catch(() => this.close());
+		return read;
+	}
+
+	async #read(): Promise<Outcome | undefined> {
+		while (!this.#closed) {
+			if (!this.#group) {
+				const group = await this.#track.nextGroup();
+				if (this.#closed || !group) {
+					group?.close();
+					return undefined;
+				}
+				this.#group = group;
+			}
+			const frame = await this.#group.readFrame();
+			if (this.#closed) return undefined;
+			if (frame) return this.#decoder.decode(frame.payload);
+			this.#group.close();
+			this.#group = undefined;
+		}
+		return undefined;
+	}
+
+	/** Release the group and subscription, including an outstanding read. */
+	close(): void {
+		if (this.#closed) return;
+		this.#closed = true;
+		this.#group?.close();
+		this.#track.close();
 	}
 }

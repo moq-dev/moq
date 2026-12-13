@@ -70,3 +70,8 @@ export function parseNodePath(prefix: Path.Valid, path: Path.Valid): Path.Valid 
 	if (rest === null) return undefined;
 	return Path.stripPrefix(Path.from("node"), rest) ?? undefined;
 }
+
+/** Session outcomes for a label on the node broadcast. */
+export function outcomesTrack(label: string): string {
+	return keyed(label, "outcomes.json");
+}

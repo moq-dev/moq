@@ -7,6 +7,8 @@ import {
 	bucketTrack,
 	Consumer,
 	Nodes,
+	OutcomeSchema,
+	outcomesTrack,
 	PresenceSchema,
 	parseBucketTrack,
 	parseNodePath,
@@ -209,5 +211,23 @@ test("a bucket reader refuses a bucket no track name could carry", () => {
 	const consumer = new Consumer(origin.route(Path.from(".stats/node/a")).broadcast.consume());
 	for (const bucket of ["/acme", "acme/", "acme//live"]) expect(() => consumer.bucket(bucket)).toThrow();
 	consumer.bucket("acme/live").close();
+	origin.close();
+});
+
+test("outcomes preserve distinct records across groups", async () => {
+	const origin = new Origin.Producer();
+	const broadcast = origin.route(Path.from(".stats/node/a")).broadcast;
+	expect(outcomesTrack("")).toBe("outcomes.json");
+	const track = defined(broadcast.createTrack("team/outcomes.json"));
+	const reader = new Consumer(broadcast.consume()).outcomes("team");
+	const encoder = new Json.Stream.Encoder();
+	const events: unknown[] = await Bun.file(new URL("../../../rs/moq-stats/outcomes.json", import.meta.url)).json();
+	for (const event of events) {
+		const group = track.appendGroup({ timestamp: key(), payload: encoder.encode(event) });
+		group.finish();
+		expect(await reader.next()).toEqual(event);
+	}
+	expect(OutcomeSchema.safeParse({ type: "failed", at: 0, reason: "transport", endpoint: null }).success).toBe(false);
+	reader.close();
 	origin.close();
 });
