@@ -6729,7 +6729,7 @@ pub struct UpdateBench {
 	track: track::Producer,
 	/// Groups left open, so their streams stay in flight.
 	_inflight: Vec<crate::group::Producer>,
-	_routed: Option<track::Routed>,
+	routed: Option<track::Routed>,
 	_peer: crate::transport::memory::Session,
 }
 
@@ -6762,15 +6762,45 @@ impl UpdateBench {
 		this
 	}
 
-	fn with(ranges: u64, routed: bool, overlap: bool) -> Self {
-		let version = Version::Lite07;
-		let (local, peer) = crate::transport::memory::pair(Default::default());
-		let session = Transport::new(local);
-		let Poll::Ready(Ok(stream)) =
-			session.poll_open_uni(&mut Default::default(), &kio::Waiter::noop(), SendOptions::default())
-		else {
-			panic!("a memory stream opens at once");
+	/// [`Self::routed`] with a history range and a live join the route's copy waits on its
+	/// upstream to place, which never answers: the join stays unplaced while groups arrive.
+	pub fn unplaced() -> Self {
+		let history = lite::Range {
+			start: Some(lite::Anchor::Time(0)),
+			priority: 2,
+			..lite::Range::OPEN
 		};
+		let join = lite::Range {
+			start: Some(lite::Anchor::Live {
+				min: None,
+				max: Some(Duration::from_secs(10)),
+			}),
+			priority: 7,
+			..lite::Range::OPEN
+		};
+		let mut this = Self::with_wire(vec![history, join], true, |copy| {
+			copy.received();
+			copy.anchored();
+			copy.answers_joins();
+		});
+		this.arrive();
+		assert!(!this.run.unplaced.is_empty(), "the join waits on its upstream");
+		this
+	}
+
+	/// A group arriving on the route's copy, served whole.
+	pub fn arrive(&mut self) {
+		let copy = &mut self.routed.as_mut().expect("a routed bench").copy;
+		let key = copy.latest_key().map_or(0, |key| key + 1);
+		let millis = crate::Timestamp::from_millis(key).expect("a small time");
+		let group = copy
+			.append_group(crate::frame::Frame::new(millis, bytes::Bytes::from_static(b"x")))
+			.expect("a new group");
+		group.finish().expect("an open group");
+		self.settle();
+	}
+
+	fn with(ranges: u64, routed: bool, overlap: bool) -> Self {
 		let wire: Vec<_> = (0..ranges)
 			.map(|id| {
 				if overlap {
@@ -6783,6 +6813,20 @@ impl UpdateBench {
 				}
 			})
 			.collect();
+		Self::with_wire(wire, routed, |copy| copy.starts_at_keys())
+	}
+
+	/// A subscription to `wire`, on a relay's front whose route's copy `copy` prepares when
+	/// `routed`.
+	fn with_wire(wire: Vec<lite::Range>, routed: bool, copy: impl FnOnce(&track::Producer)) -> Self {
+		let version = Version::Lite07;
+		let (local, peer) = crate::transport::memory::pair(Default::default());
+		let session = Transport::new(local);
+		let Poll::Ready(Ok(stream)) =
+			session.poll_open_uni(&mut Default::default(), &kio::Waiter::noop(), SendOptions::default())
+		else {
+			panic!("a memory stream opens at once");
+		};
 		let bounds = Bounds::new(&wire, None);
 		let track = track::Producer::new(
 			Arc::new(crate::broadcast::Info::default()),
@@ -6794,7 +6838,7 @@ impl UpdateBench {
 		track.starts_at_keys();
 		let routed = routed.then(|| {
 			let routed = track::Routed::new("bench", track.info().clone());
-			routed.copy.starts_at_keys();
+			copy(&routed.copy);
 			routed
 		});
 		let subscriber = match &routed {
@@ -6835,7 +6879,7 @@ impl UpdateBench {
 			retuning: 0,
 			track,
 			_inflight: Vec::new(),
-			_routed: routed,
+			routed,
 			_peer: peer,
 		};
 		this.settle();
