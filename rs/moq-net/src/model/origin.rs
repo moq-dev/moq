@@ -1396,7 +1396,13 @@ impl OriginConsumerState {
 	/// Whether the consumer has read everything its sources announced before they
 	/// synced. A torn-down origin has no sources left to wait on.
 	fn synced(&self) -> bool {
-		(self.waiting.load(Ordering::Relaxed) == 0 || self.ended) && self.owed == 0
+		self.sources_synced() && self.owed == 0
+	}
+
+	/// Whether every source feeding the consumer has delivered its initial set to the
+	/// table, read or not. A torn-down origin has no sources left to wait on.
+	fn sources_synced(&self) -> bool {
+		self.waiting.load(Ordering::Relaxed) == 0 || self.ended
 	}
 
 	/// Owe every pending update that changes which prefixes are announced: a start
@@ -8659,6 +8665,13 @@ impl Requesting {
 					self.watch = None;
 				}
 				(None, None) => {
+					// Ask only once every session feeding the path has delivered its initial set,
+					// so the lookup ranks the routes its peers announced alongside this origin's
+					// own: a costly or full local claim must not answer, or refuse, for a path a
+					// cheaper peer route is about to cover.
+					if let Some(discovery) = &self.discovery {
+						ready!(discovery.poll_sources_synced(waiter));
+					}
 					// `Unroutable` is a verdict of the routes covering the path as they
 					// stood when the request was made. Re-asking the same routes would
 					// spin, so watch them before asking and wait for them to move (a
@@ -9552,6 +9565,12 @@ impl Consumer {
 	/// and when an asynchronous answer resolves. `None` leaves lookup unpinned.
 	///
 	/// The request owns discovery for its path and retries when its covering routes change.
+	/// It first waits for every session feeding the path to deliver its initial announcements
+	/// (see [`Routes::poll_synced`]), so a route a peer is about to report ranks alongside this
+	/// origin's own claims and broadcasts: a costly or full local claim is neither asked nor
+	/// left to refuse while a cheaper peer route may still arrive. With no session still
+	/// syncing, such as on an origin without one, it asks at once. Sessions answering a peer
+	/// never wait like this: a relay reports what it holds.
 	/// It reports [`StreamError::Unroutable`](crate::StreamError::Unroutable) once discovery has synced without a covering route
 	/// for the requested identity. A selected handler's explicit refusal is returned as-is.
 	/// A broadcast resolved through a discovered route keeps
@@ -9570,7 +9589,9 @@ impl Consumer {
 		};
 		let mut routing = self.routing(path.clone(), identity.into());
 		match self.path_routes(&path) {
-			Ok(discovery) => {
+			// A requests handler hears an already-routed request at creation time, unless a
+			// session's initial set is still on its way: the first poll asks once it lands.
+			Ok(discovery) if discovery.sources_synced() => {
 				routing.discovery = Some(discovery);
 				if let Some(resolved) = self.root.join(&path).ok().and_then(|named| self.scope.resolve(&named)) {
 					let mut table = self.shared.lock();
@@ -9579,9 +9600,9 @@ impl Consumer {
 					drop(table);
 					routing.watch = Some((watch, seen));
 				}
-				// A requests handler hears an already-routed request at creation time.
 				routing.request = Some(self.lookup(path, routing.identity.as_ref()).into_inner());
 			}
+			Ok(discovery) => routing.discovery = Some(discovery),
 			Err(err) => routing.request = Some(Lookup::failed(err)),
 		}
 		kio::Pending::new(routing)
@@ -10156,6 +10177,23 @@ impl Routes {
 	pub fn poll_synced(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.state
 			.poll(waiter, |state| match state.synced() {
+				true => Poll::Ready(()),
+				false => Poll::Pending,
+			})
+			.map(|_| ())
+	}
+
+	/// Whether every source feeding this consumer has delivered its initial set to the
+	/// origin, whether or not this consumer has read it yet: the table then ranks every
+	/// route those sources announced. See [`Self::poll_synced`].
+	pub(crate) fn sources_synced(&self) -> bool {
+		self.state.read().sources_synced()
+	}
+
+	/// Poll until [`Self::sources_synced`], registering `waiter` until then.
+	pub(crate) fn poll_sources_synced(&self, waiter: &kio::Waiter) -> Poll<()> {
+		self.state
+			.poll(waiter, |state| match state.sources_synced() {
 				true => Poll::Ready(()),
 				false => Poll::Pending,
 			})

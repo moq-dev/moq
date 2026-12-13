@@ -2329,6 +2329,128 @@ async fn a_pinned_request_resolves_its_identity_under_a_better_claim() {
 	assert_eq!(resolved.info().identity, Some(pinned));
 }
 
+/// Drive `pending` while `claim` hears its path and serves it, returning what it resolves.
+#[cfg(feature = "async")]
+async fn serve_through(
+	claim: &Claim,
+	path: &str,
+	pending: impl std::future::Future<Output = Result<broadcast::Consumer, Error>>,
+) -> broadcast::Consumer {
+	let answer = async {
+		let request = kio::clock::timeout(Duration::from_secs(1), queued(claim))
+			.await
+			.expect("the claim was never asked");
+		assert_eq!(request.path().as_str(), path);
+		let source = broadcast::Info::new().produce();
+		request.serve(&source);
+		source
+	};
+	let (result, _source) = futures::join!(kio::clock::timeout(Duration::from_secs(1), pending), answer);
+	result.expect("the request never resolved").expect("resolves")
+}
+
+/// Pop the next request a claim's handler would hear, if any, after letting the driver run.
+#[cfg(feature = "async")]
+async fn heard(claim: &Claim) -> Option<Request> {
+	for _ in 0..20 {
+		kio::clock::sim::yield_now().await;
+	}
+	match claim.poll_requested(&kio::Waiter::noop()) {
+		Poll::Ready(request) => request,
+		Poll::Pending => None,
+	}
+}
+
+/// A full local claim that would refuse every path never answers for one while a session
+/// covering it still delivers its initial set, so a cheaper peer route arriving in that set
+/// serves the request instead of the refusal.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_full_local_claim_never_refuses_before_its_peers_sync() {
+	let producer = origin(1).produce();
+	let peer = producer.clone().with_link(Link::Peer);
+	let snapshot = peer.snapshot("pipe");
+	let full = producer.claim("pipe/u", RouteOptions::default().with_cost(10)).unwrap();
+	let mut pending = Box::pin(producer.consume().request("pipe/u/job", None));
+	assert!((&mut pending).now_or_never().is_none());
+
+	// Full: it refuses whatever it hears, here before the peer route arrives.
+	if let Some(request) = heard(&full).await {
+		request.reject(Error::Stream(crate::StreamError::Unroutable));
+	}
+	assert!(heard(&full).await.is_none());
+	assert!((&mut pending).now_or_never().is_none(), "settled before the peers synced");
+
+	let idle = crate::Identity::random();
+	let cheaper = peer.forward("pipe/u", claim_route(&idle, 7, 0, 1)).unwrap();
+	drop(snapshot);
+
+	let resolved = serve_through(&cheaper, "pipe/u/job", pending).await;
+	assert_eq!(resolved.info().identity, Some(idle));
+	assert!(heard(&full).await.is_none(), "the full claim was never asked");
+}
+
+/// An accepting but costly local claim is not asked while a session covering the path still
+/// delivers its initial set: the request ranks it against the cheaper peer route that set
+/// brings, and its handler never starts a job it would lose.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_costly_local_claim_is_not_asked_before_its_peers_sync() {
+	let producer = origin(1).produce();
+	let peer = producer.clone().with_link(Link::Peer);
+	let snapshot = peer.snapshot("pipe");
+	let costly = producer.claim("pipe/u", RouteOptions::default().with_cost(10)).unwrap();
+	let mut pending = Box::pin(producer.consume().request("pipe/u/job", None));
+	assert!((&mut pending).now_or_never().is_none());
+	assert!(heard(&costly).await.is_none(), "asked before the peers synced");
+
+	let idle = crate::Identity::random();
+	let cheaper = peer.forward("pipe/u", claim_route(&idle, 7, 0, 1)).unwrap();
+	assert!((&mut pending).now_or_never().is_none());
+	assert!(heard(&costly).await.is_none(), "asked before the peers synced");
+	drop(snapshot);
+
+	let resolved = serve_through(&cheaper, "pipe/u/job", pending).await;
+	assert_eq!(resolved.info().identity, Some(idle));
+	assert!(heard(&costly).await.is_none(), "the costly claim was never asked");
+}
+
+/// With no session still delivering its initial set, a request asks the claim covering it from
+/// creation, before anything polls it: on an origin with no session, and once a session synced.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_synced_request_asks_at_creation() {
+	for session in [false, true] {
+		let producer = origin(1).produce();
+		if session {
+			drop(producer.clone().with_link(Link::Peer).snapshot("pipe"));
+		}
+		let claim = producer.claim("pipe/u", RouteOptions::default()).unwrap();
+		// Never polled: the claim hears it from creation alone.
+		let _pending = producer.consume().request("pipe/u/job", None);
+		let request = heard(&claim).await;
+		let request = request.unwrap_or_else(|| panic!("the claim was not asked at creation (session: {session})"));
+		assert_eq!(request.path().as_str(), "pipe/u/job");
+	}
+}
+
+/// A request whose only route is a local claim waits out a covering session's initial set,
+/// then asks that claim and resolves through it.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_local_only_request_resolves_once_its_peers_sync() {
+	let producer = origin(1).produce();
+	let snapshot = producer.clone().with_link(Link::Peer).snapshot("pipe");
+	let claim = producer.claim("pipe/u", RouteOptions::default()).unwrap();
+	let mut pending = Box::pin(producer.consume().request("pipe/u/job", None));
+	assert!((&mut pending).now_or_never().is_none());
+	assert!(heard(&claim).await.is_none(), "asked before the peers synced");
+	drop(snapshot);
+
+	let resolved = serve_through(&claim, "pipe/u/job", pending).await;
+	assert_eq!(resolved.info().identity, claim.route().unwrap().identity);
+}
+
 /// An escaped `/` belongs to its segment, so a claim filed beneath a scope's escaped prefix
 /// sits one segment below its own prefix, not two, and keeps that prefix's tier.
 #[test]
