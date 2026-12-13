@@ -3010,6 +3010,7 @@ fn an_ended_track_judges_by_its_expired_successor() {
 	pool.step(Duration::from_secs(1));
 	append_frozen(&mut producer); // the successor
 	assert!(!held.poll_expired(&waiter), "the successor is recorded");
+	let mut unread = subscriber.assert_group();
 	let state = producer.state.downgrade();
 	let producer = producer.finish().unwrap();
 	drop(producer);
@@ -3024,6 +3025,10 @@ fn an_ended_track_judges_by_its_expired_successor() {
 		Some(true),
 		"expired in place"
 	);
+	assert!(matches!(
+		unread.poll_read_frame(&waiter),
+		Poll::Ready(Err(Error::Stream(StreamError::Evicted)))
+	));
 	assert!(!held.poll_expired(&waiter), "early");
 
 	pool.step(budget - idle);
@@ -3283,6 +3288,7 @@ fn max_delay_clamped_to_cache() {
 
 /// Mint a track under an origin whose max age ceiling is `cap`, so the
 /// local delivery budget is capped without rewriting the publisher's max age.
+#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 fn track_producer_capped(name: impl Into<Arc<str>>, info: Info, cap: Duration) -> Producer {
 	Producer::new(
 		Arc::new(broadcast::Info {
@@ -3418,6 +3424,7 @@ fn max_delay_aggregate_clamps_across_subscribers() {
 /// own, and a request asks for the same before and after its info lands.
 #[kio::test]
 #[cfg(feature = "async")]
+#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 async fn the_aggregate_is_not_clamped_to_the_publisher_max_age() {
 	let broadcast = broadcast::Info {
 		cache_duration: Some(Duration::from_secs(30)),
@@ -3452,6 +3459,7 @@ async fn the_aggregate_is_not_clamped_to_the_publisher_max_age() {
 /// (`Some(Duration::MAX)`) must not reach the wire as a value no version can carry.
 #[kio::test]
 #[cfg(feature = "async")]
+#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 async fn a_huge_ceiling_keeps_an_unbounded_demand_unbounded() {
 	let broadcast = broadcast::Info {
 		cache_duration: Some(Duration::MAX),
@@ -5874,6 +5882,7 @@ fn a_received_copy_places_a_live_join_only_from_its_upstreams_answer() {
 /// Under no ceiling, a narrower answer places only the readers within it.
 #[test]
 #[cfg(feature = "async")]
+#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 fn a_live_join_takes_the_answer_its_cache_ceiling_capped() {
 	let ceiling = Duration::from_secs(30);
 	for (cache_duration, max, placed) in [
@@ -16664,10 +16673,11 @@ async fn refetched_latest_stays_protected() {
 #[kio::test]
 #[cfg(feature = "async")]
 async fn a_finished_group_evicts_as_the_pool_does() {
-	for handler in [false, true] {
-		let producer = track_producer("test", Info::timed());
+	for (handler, idle) in [(false, false), (true, false), (true, true), (false, true)] {
+		let pool = cache::Pool::new(cache::Config::default().with_expiry(Duration::from_secs(1)));
+		let producer = track_producer_pooled("test", pool.clone());
 		let dynamic = handler.then(|| producer.requests());
-		let mut subscriber = producer.subscribe(None);
+		let mut subscriber = producer.subscribe(Subscription::default().with_ranges([Range::ALL]));
 
 		let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
 		for payload in [&b"a"[..], b"b"] {
@@ -16676,7 +16686,13 @@ async fn a_finished_group_evicts_as_the_pool_does() {
 		let group = group.finish().unwrap();
 		let mut reader = subscriber.assert_group();
 
-		group.evict();
+		if idle {
+			producer.append_next().unwrap().finish().unwrap();
+			elapse(&producer, Duration::from_secs(2));
+			pool.sweep();
+		} else {
+			group.evict();
+		}
 		assert!(
 			producer.consume().peek_group(0).is_none(),
 			"handler={handler}: still cached"
@@ -16688,7 +16704,8 @@ async fn a_finished_group_evicts_as_the_pool_does() {
 			continue;
 		};
 		let mut read = Box::pin(reader.read_frame());
-		assert!((&mut read).now_or_never().is_none(), "the read rides a flight");
+		let initial = (&mut read).now_or_never();
+		assert!(initial.is_none(), "expected a flight, got {initial:?}");
 		let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
 		assert_eq!(request.key(), 0);
 		let mut refill = request.accept(Info::timed()).unwrap().expect("a fresh group");

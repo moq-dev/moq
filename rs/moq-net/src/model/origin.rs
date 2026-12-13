@@ -128,6 +128,9 @@ pub struct Config {
 	/// reclamation of idle content is separate: [`Self::pool`]'s
 	/// [`expiry`](cache::Pool::expiry) window. `None` (the default) imposes no ceiling,
 	/// leaving each track's own window in force.
+	#[deprecated(
+		note = "Still caps track max_age until removal. Leave unset so publishers and subscribers determine freshness."
+	)]
 	pub cache_duration: Option<Duration>,
 
 	/// Whether a moq-lite-07 session on this origin carries its peer's traffic to other
@@ -236,6 +239,7 @@ use lite06_churn::{DEFAULT_UPDATE_HOLD, RETRACT_QUARANTINE};
 
 impl Default for Config {
 	/// A node minted per origin, with no byte target and the default idle expiry.
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	fn default() -> Self {
 		let pool = cache::Pool::new(cache::Config::default().with_expiry(cache::DEFAULT_EXPIRY));
 		Self {
@@ -1911,6 +1915,7 @@ pub(crate) struct DirectParams {
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 impl DirectParams {
 	/// Create a standalone source broadcast with this session's cache, budget, and stats.
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub(crate) fn create_source(&self, path: &Path) -> broadcast::Producer {
 		let ingress = self.stats.ingress(path);
 		broadcast::Info {
@@ -2648,6 +2653,7 @@ impl Producer {
 	///
 	/// Poll the driver with caller-supplied time for the origin to make progress.
 	/// `moq_tokio::origin::spawn` wraps this for tokio callers.
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub fn new(config: Config) -> (Self, Driver) {
 		let (tasks, set) = TaskSet::new();
 		let scope = OriginScope::default();
@@ -2772,6 +2778,7 @@ impl Producer {
 
 	/// This origin's construction config, less its Node ID: an origin built from it is a
 	/// new node.
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub fn config(&self) -> Config {
 		let shared = self.shared.lock();
 		Config {
@@ -2890,6 +2897,7 @@ impl Producer {
 
 	/// An exact route at the absolute `full` path, answering `request` on its first
 	/// announce when it is a job's.
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	fn exact(&self, full: Path, options: RouteOptions, request: Option<Request>) -> Result<Route, Error> {
 		publish_path(&full)?;
 		if !self.scope.permits(&full) || !self.scope.publishes(&full) {
@@ -2976,6 +2984,7 @@ impl Producer {
 	/// the request's result channel, so the table never needs to resolve it.
 	/// The source takes new tracks only while `validity` holds.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub(crate) fn create_source(
 		&self,
 		path: Path,
@@ -9581,6 +9590,7 @@ impl Consumer {
 	/// The routes as they stand now, without discovery or retry: what a session answers a
 	/// peer's request with. Refused with [`StreamError::Unroutable`] unless the winning route serves
 	/// `identity`: a peer asking for one stream must not be handed another.
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub(crate) fn lookup(&self, path: Path, identity: Option<&Identity>) -> kio::Pending<Lookup> {
 		// The path as this handle names it, absolute: what its scope authorizes and
 		// what its egress is counted under, so a read through a mount bills where

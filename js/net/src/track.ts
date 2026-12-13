@@ -20,15 +20,7 @@ import {
 	Subscriptions,
 } from "./demand.ts";
 import { DropSet, Runs } from "./drops.ts";
-import {
-	ProtocolViolation,
-	Skipped,
-	StreamCode,
-	StreamError,
-	TimestampMismatch,
-	TooFarBehind,
-	toStreamCode,
-} from "./error.ts";
+import { ProtocolViolation, Skipped, StreamCode, StreamError, TimestampMismatch, toStreamCode } from "./error.ts";
 import { type Asker, FillState, type Lookup, type Requests, requestsOf } from "./fill.ts";
 import type { Info as FrameInfo, Producer as FrameProducer } from "./frame.ts";
 import { type Frame, type Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
@@ -3049,7 +3041,7 @@ export class Producer {
 		// the mirrors below would otherwise report a clean finish to a reader that had
 		// drained it. The usual case, an already-closed group aging out, keeps its own
 		// terminal state.
-		const lost = new TooFarBehind();
+		const lost = new StreamError(StreamCode.Evicted, { message: "group reclaimed by the cache" });
 		EVICTED.add(lost);
 		if (entry.group.closed.peek() === undefined) hooks.abortGroup(entry.group, lost);
 		const mirrors = [...entry.mirrors.values()].filter((mirror) => hooks.evictGroup(mirror, lost, entry.group));

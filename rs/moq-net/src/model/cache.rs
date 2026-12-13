@@ -131,8 +131,9 @@ impl Config {
 
 	/// Set the wall-clock LRU window. `None` disables idle reclamation.
 	///
-	/// A cached group idle past this window is eligible for reclamation, which
-	/// surfaces to remaining readers as `Error::Stream(StreamError::Old)`. The
+	/// A cached group idle past this window is eligible for reclamation. Readers
+	/// can recover unread frames through a fill handler. Without one they see
+	/// `Error::Stream(StreamError::Evicted)`. The
 	/// latest group of a live track and groups reserved for pending fills within
 	/// the byte budget are exempt. Track [`max_age`](crate::track::Info::max_age)
 	/// separately decides what readers skip.
