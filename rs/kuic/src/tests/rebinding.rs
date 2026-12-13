@@ -160,7 +160,10 @@ fn rebinding_validates_past_a_collapsed_pacer_many() {
 
 /// While the send rate cap holds a rebound client's PATH_CHALLENGE, no packet of ACKs alone goes
 /// there to spend the budget the client's PINGs gave: the first packet the client hears at its
-/// new address carries the challenge, and the server's data reaches it there
+/// new address carries the challenge, and the server's data reaches it there. A cap this slow
+/// still holds the full-size challenge that follows a short validation past its timeout, so the
+/// server keeps falling back (`quest/0.22.0/kuic-short-validation-fallback.md`), and this checks
+/// no address.
 fn holds_acks_for_a_capped_challenge(many: bool) {
 	let _guard = subscribe();
 	// The handshake alone overdraws a cap this low, which then holds the server's sends for
