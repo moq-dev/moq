@@ -2,9 +2,8 @@
 
 ## Goal
 
-Every unclaimed non-release epic in `quest/m3/` (listed under Scope, excluding
-`quest/m3/release/`) whose `Required` prerequisites have moved or sit in the
-same batch is classified and moved into `0`, `0.22.0`, `0.22.x`, `0.23`,
+Every unclaimed epic in `quest/m3/` (listed under Scope) whose `Required`
+prerequisites have moved or sit in the same batch is classified and moved into `0`, `0.22.0`, `0.22.x`, `0.23`,
 `0.24`, or `parked`.
 
 ## Plan
@@ -24,9 +23,9 @@ Follow the shared rubric and mechanical rules in
 [resplit-milestones](/quest/0.22.0/resplit-milestones/README.md).
 
 Scope:
-- All 25 remaining subdirectories under `quest/m3/` **except**
-  `quest/m3/release/`, `quest/m3/c/`, and `quest/m3/vendor-sync/` (owned by
-  [release-and-audits](/quest/0.22.0/resplit-milestones/release-and-audits.md)):
+- All 25 remaining subdirectories under `quest/m3/` (`release/`, `c/`, and
+  `vendor-sync/` already moved in
+  [moq-dev/moq#11449](https://github.com/moq-dev/moq/pull/11449)):
   `agent`, `agent-instructions`, `cache-routing`, `ci`, `embedder-slots`,
   `formal-invariants`, `idle-conn-memory`, `interop-green`, `kixel-net`,
   `kuic-cc-sim`, `kuic-perf`, `landing-counts`, `layers`, `one-port`, `probe`,
@@ -41,11 +40,9 @@ Concrete placement checks:
   fixes shipped code or improves development velocity (`0.22.0`, including `ci/`
   and `interop-green/` once unclaimed), or adds patch-safe features/hardening
   (`0.22.x`).
-- Leave `kixel-net/` and `c/` if their `Required` links still point to
-  `/quest/m3/release/cut.md` or `/quest/m3/ffi-exporter.md`, and leave any epic
-  that currently has an open claim PR (`agent`, `ci`, `obs-moq-video`,
-  `quic-multipath`, `transcribe`, `unbounded-groups`, `video-quality`) unless
-  its claim has already merged or closed.
+- Leave any epic that currently has an open claim PR (`agent`, `ci`,
+  `obs-moq-video`, `quic-multipath`, `transcribe`, `unbounded-groups`,
+  `video-quality`) unless its claim has already merged or closed.
 - Move with `quest mv` and verify with `quest check` and `just check`.
   `quic-multipath/path-api.md` and `quic-multipath/paths-linux.md`
   each carry a breaking change (`Transmit`'s local handle in kuic and in

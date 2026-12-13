@@ -26,4 +26,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Audit code hygiene](/quest/m3/audit-code.md) - recurring lint and suppression audit
+- [Audit code hygiene](/quest/0.22.x/audit-code.md) - recurring lint and suppression audit
