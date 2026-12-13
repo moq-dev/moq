@@ -7656,3 +7656,62 @@ async fn lite07_a_relay_placed_join_reranks_in_flight_history_without_an_edit() 
 		"the join placed past the group leaves it to the history range"
 	);
 }
+
+/// [`lite07_a_placed_join_reranks_in_flight_history_without_an_edit`] with an older group
+/// waiting for stream credit behind the one in flight, as backpressure leaves it: both fall to
+/// the history range's priority, whose oldest-first order puts the waiting group ahead, so it
+/// takes the stream's place rather than waiting behind the join's stale urgent rank.
+#[kio::test]
+async fn lite07_a_placed_join_reranks_a_group_waiting_for_credit() {
+	let mut track = track_producer("test");
+	track.received();
+	track.anchored();
+	track.answers_joins();
+	let gate = kio::Producer::new(true);
+	let session = (SinkSession::new(Log::default()).with_groups()).with_open_uni_gate(gate.consume());
+	let log = session.log.clone();
+	let ranges = [
+		history_at(2, Order::Ascending),
+		live_at(Duration::from_secs(10), 7, Order::Descending),
+	];
+	let (mut run, mut writer, _) = lite07_policy_run(session, &track, &ranges);
+	let woken = Arc::new(Woken::default());
+	let waiter = kio::Waiter::new(std::task::Waker::from(woken.clone()));
+	// Left open, so its stream keeps serving.
+	let mut newer = track.create_empty(group::Info { start: 1 }).unwrap();
+	newer
+		.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"x".as_slice()))
+		.unwrap();
+	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	assert_eq!(run.children.iter().next().unwrap().policy.priority, 7);
+
+	*gate.write().ok().unwrap() = false;
+	write_group(&mut track, 0, 0);
+	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	let opening = run.opening.as_ref().expect("group 0 waits for credit");
+	assert_eq!((opening.key, opening.policy.priority), (0, 7));
+	assert!(run.stuck().is_some(), "newest first, group 0 ranks below the stream in flight");
+	assert!(log.resets().is_empty());
+
+	woken.0.store(false, Ordering::Relaxed);
+	track.answer_join(None, None, Some(5), Duration::from_secs(10));
+	assert!(woken.0.load(Ordering::Relaxed), "the placement wakes the run");
+	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	assert_eq!(
+		log.joins(),
+		[(0, 0), (0, 1)],
+		"the stream in flight moves to the history range's group"
+	);
+	let opening = run.opening.as_ref().expect("group 0 still waits for credit");
+	assert_eq!(
+		(opening.key, opening.policy.priority),
+		(0, 2),
+		"the waiting group falls to the history range too"
+	);
+	assert_eq!(
+		log.resets().len(),
+		1,
+		"oldest first, the waiting group now outranks the stream in flight and takes its place"
+	);
+	drop(newer);
+}
