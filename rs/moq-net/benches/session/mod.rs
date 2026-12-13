@@ -57,7 +57,8 @@
 //! `session_reconnect_storm` connects a fresh session to a relay whose 1,000 to 10,000 tracks a
 //! resident viewer keeps live, subscribes to every one in one burst, and reads each track's
 //! first snapshot; the session stays held until after the call, so `retained_bytes` per item
-//! is the heap one subscribed track costs.
+//! includes the viewer origin and cache, both session halves and the in-memory link.
+//! Neither dense scenario records a second copy of every snapshot in the mock.
 //! Both grant stream credit without limit, so they measure software cost: each lite-07
 //! subscription holds a bidi stream, and a production endpoint's 10,000-stream grant
 //! (`moq_tokio::quic::DEFAULT_MAX_STREAMS`) stalls a 10,000-track session's last subscribe.
@@ -2635,6 +2636,7 @@ impl<B: Backend> Dense<B> {
 		options.client_publish = Some(origin.consume());
 		options.server_subscribe = Some(B::origin(&cluster.relays[0]).clone());
 		let pair = B::connect(options, &cluster.relays[0], false).await;
+		pair.server_transport.stop_recording();
 		cluster._pairs.push(pair);
 		cluster.origins.push(origin);
 
@@ -2653,6 +2655,7 @@ impl<B: Backend> Dense<B> {
 	/// order, and read each track's first delivered snapshot.
 	async fn viewer(&mut self) -> Viewer {
 		let mut viewer = self.cluster.join(0, false).await;
+		viewer._pair.server_transport.stop_recording();
 		let origin = viewer.origin.consume();
 		let broadcasts = futures::future::join_all(self.paths.iter().map(|path| {
 			let mut follow = origin.follow(path, None).unwrap();
