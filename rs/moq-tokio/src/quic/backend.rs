@@ -195,11 +195,12 @@ pub enum Error {
 	#[error("{0}")]
 	Server(String),
 
-	/// The QUIC handshake never completed for an incoming connection.
+	/// The QUIC handshake never completed for an incoming raw QUIC connection.
 	#[error("failed to establish QUIC connection: {0}")]
 	Establish(String),
 
-	/// The client connected but never sent a valid WebTransport CONNECT request.
+	/// A WebTransport client never completed the QUIC handshake or never sent a valid CONNECT
+	/// request: the server starts HTTP/3 before the handshake completes, so both end here.
 	#[error("failed to receive WebTransport request: {0}")]
 	RecvRequest(String),
 
