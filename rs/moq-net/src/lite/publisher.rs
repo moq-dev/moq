@@ -6701,20 +6701,19 @@ impl UpdateBench {
 	/// Subscribe to `ranges` one-group time ranges on a track whose groups start at their keys,
 	/// so every range resolves without a group held and nothing is served.
 	pub fn new(ranges: u64) -> Self {
-		Self::with(ranges, false)
+		Self::with(ranges, false, false)
 	}
 
 	/// [`Self::new`] on a relay's front: the subscription reads a logical track straight from
 	/// one route's copy, so each update reaches the copy too.
 	pub fn routed(ranges: u64) -> Self {
-		Self::with(ranges, true)
+		Self::with(ranges, true, false)
 	}
 
-	/// [`Self::new`] with the first [`Self::INFLIGHT`] ranges' groups open and streaming, so each
-	/// update re-ranks the groups in flight.
-	pub fn inflight(ranges: u64) -> Self {
-		let mut this = Self::with(ranges, false);
-		for id in 0..Self::INFLIGHT.min(ranges) {
+	/// Stream groups across disjoint one-group ranges or ranges all covering every group.
+	pub fn inflight(ranges: u64, groups: u64, overlap: bool) -> Self {
+		let mut this = Self::with(ranges, false, overlap);
+		for id in 0..groups {
 			let key = crate::Timestamp::from_millis(2 * id).expect("a small time");
 			let group = (this.track)
 				.append_group(crate::frame::Frame::new(key, bytes::Bytes::from_static(b"x")))
@@ -6722,18 +6721,11 @@ impl UpdateBench {
 			this._inflight.push(group);
 		}
 		this.settle();
-		assert_eq!(
-			this.run.children.len() as u64,
-			Self::INFLIGHT.min(ranges),
-			"every group streams"
-		);
+		assert_eq!(this.run.children.len() as u64, groups, "every group streams");
 		this
 	}
 
-	/// Groups [`Self::inflight`] holds open.
-	const INFLIGHT: u64 = 32;
-
-	fn with(ranges: u64, routed: bool) -> Self {
+	fn with(ranges: u64, routed: bool, overlap: bool) -> Self {
 		let version = Version::Lite07;
 		let (local, peer) = crate::transport::memory::pair(Default::default());
 		let session = Transport::new(local);
@@ -6742,7 +6734,18 @@ impl UpdateBench {
 		else {
 			panic!("a memory stream opens at once");
 		};
-		let wire: Vec<_> = (0..ranges).map(Self::range).collect();
+		let wire: Vec<_> = (0..ranges)
+			.map(|id| {
+				if overlap {
+					lite::Range {
+						start: Some(lite::Anchor::Time(0)),
+						..lite::Range::OPEN
+					}
+				} else {
+					Self::range(id)
+				}
+			})
+			.collect();
 		let bounds = Bounds::new(&wire, None);
 		let track = track::Producer::new(
 			Arc::new(crate::broadcast::Info::default()),
