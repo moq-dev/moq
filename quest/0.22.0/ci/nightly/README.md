@@ -771,3 +771,23 @@ Dropped as a one-night failure (re-check if it repeats): TS was cancelled at its
 because the remote cache had no prior build: [moq-dev/moq#10805](https://github.com/moq-dev/moq/pull/10805) set the
 shared 0.22.0 version on every crate. The test steps took their usual time, and a warm run takes 50 to 53 of its
 60 minutes.
+
+Triaged 2026-12-12 (maintainer, `/quest-plan`), Nightly
+[49036477014](https://github.com/moq-dev/moq/actions/runs/49036477014) (`c75d6e17d4`, 30 of 198 jobs failed) and
+scheduled TS [49041014884](https://github.com/moq-dev/moq/actions/runs/49041014884):
+
+Release-gating blockers filed in `quest/0/`:
+- [Windows `just` action missing `unzip`](/quest/0/windows-just-unzip.md): culprit [moq-dev/moq#11379](https://github.com/moq-dev/moq/pull/11379), breaking 8 jobs (`platform / Windows`, `libmoq`, `moq-cli`, `moq-relay`, `Release FFI / Shared moq-ffi`, `Release FFI / C++ native input`, `Release FFI / Release Go FFI / Package`, `Release FFI / Release Kotlin FFI / Package`).
+- [ARM `vst3.rs` clippy casts and `test_plugins` fixture](/quest/0/vst3-arm-casts-and-fixture.md): culprit [moq-dev/moq#11026](https://github.com/moq-dev/moq/pull/11026), breaking `Gate`, `features / Features (rs features lint)`, and `features / Features (rs features test)` (leaving 11,944/14,881 tests unexecuted).
+- [`kio::order::acquire` unused type parameter under `--release`](/quest/0/kio-order-release-warning.md): culprit [moq-dev/moq#10993](https://github.com/moq-dev/moq/pull/10993), breaking `x11 / SHM and GetImage`.
+- [`api-diff` failures on `moq-net`, `moq-tokio`, and `@moq/net`](/quest/0/api-diff-additive-breaks.md): breaking `api-diff / Public API` (genuine additive-phase breaks including `ClaimShape`, `fuzz::evict`, and `@moq/net` `Connection.Session.consumeBroadcast`, plus rustdoc-JSON moved-type verification).
+- [`Media (firefox player)` audio sample-rate change stall](/quest/0/media-firefox-sample-rate.md): `audioContext: "suspended"` in `audio-format`.
+- [`TS long recovery` `export error: Lag` panic](/quest/0/ts-long-recovery-lag.md): consecutive scheduled `ts.yml` failures on `long_faults_hold_their_latency` plus missing `Upload failure artifacts` path.
+
+Owned elsewhere:
+- `platform / macOS`: failed in `Rust cache` on B2 `503 Service Unavailable (SlowDown)`: [mbx-doctor-throttled](/quest/0.22.0/ci/mbx-doctor-throttled.md).
+
+Signal-only failures in run `49036477014` (not release blockers; separated by [nightly-split-signal](/quest/0.22.0/ci/nightly-split-signal.md)):
+- 8 benchmark jobs (`Rust bench targets`, `Rust shared bench targets`, `Relay session benchmarks`, `Rust benchmark tests`, `moq-net session benchmarks`, `moq-net track benchmarks`, `Rust supplemental benchmarks`, `Binding benchmark runners`), partially covered by open children in this epic and B2/release-build issues; re-triage after the `kio` release warning and `nightly-split-signal` land.
+- 5 `quic-interop` peers (`kuic`, `ngtcp2`, `quiche`, `quic-go`, `quinn`): signal-only, re-triage once separated into `nightly-signal.yml`.
+- 2 time-based audits (`Nightly (Audit)` and `Nightly (Go audit)`).

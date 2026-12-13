@@ -20,7 +20,7 @@ Note the runner was NOT CPU-starved (`+3.50s idle 82.5%: firefox 21.6%, chrome:r
 
 Steps:
 - Check recent Nightly runs for the first failing commit of `Media (firefox player)` (`audio sample-rate change`) and bisect if deterministic.
-- Reproduce locally with `just test media --browsers firefox --media-cases sample-rate` (or the matching case name in `test/interop/media.sh`).
+- Reproduce locally with `just test media --media-engines firefox --media-cases audio-format`.
 - Root-cause why `@moq/watch` (or Firefox's `AudioContext` teardown/recreation on sample-rate change) ends up with `hasAudio: false`, `audioContext: "suspended"`, `audioStalled: true`, fix the root cause (without loosening timeouts or retries), and add a focused regression test proving the failure before the fix and passing after.
 
 Public API: none expected. Wire: none.

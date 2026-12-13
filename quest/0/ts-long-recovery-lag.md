@@ -18,7 +18,7 @@ thread 'container::ts::recovery_test::long_faults_hold_their_latency' panicked a
 Also inspect the earlier step warnings in the same run (`continuity: FAIL 470 CC error(s)`, `tstd: FAIL PID 257 B overflow x13391`) to verify whether they share a root cause or are separate.
 
 Steps:
-- Reproduce locally with `just ts-recovery` (or `cargo nextest run -p moq-mux container::ts::recovery_test::long_faults_hold_their_latency`).
+- Reproduce locally with `just rs ts-recovery` (which selects the `#[ignore]`d `long_faults_hold_their_latency` test, matching `ts.yml`).
 - Pin the culprit commit via `git bisect` or `ts.yml` run history, root-cause why the TS exporter returns `Lag` during long fault recovery (without loosening bounds, adding sleeps, or masking `Lag`), and verify the fix passes reliably.
 - Fix `.github/workflows/ts.yml`'s `Upload failure artifacts` step so a failure in a step that writes no files under `${{ runner.temp }}/moq-test-runs` does not mask the real failure with `No files were found` (`if-no-files-found: ignore` or ensure the step only runs when artifacts exist).
 

@@ -21,4 +21,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Add diff-scoped cross-OS action smoke and ARM/release guards to main's merge queue](/quest/0.22.0/ci/queue-shift-left-guards.md) - catches future `.github/actions/**` Windows regressions pre-merge
+- [Add diff-scoped cross-OS action smoke and c_char/ARM cast guard](/quest/0.22.0/ci/queue-shift-left-guards.md) - catches future `.github/actions/**` Windows regressions on push to `main`

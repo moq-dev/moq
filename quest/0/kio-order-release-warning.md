@@ -29,4 +29,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Add diff-scoped cross-OS action smoke and ARM/release guards to main's merge queue](/quest/0.22.0/ci/queue-shift-left-guards.md) - catches future `--release` warning breaks pre-merge
+- [Scheduled CI passes on main](/quest/0.22.0/ci/nightly/README.md) - tracks all release-check Nightly members staying green

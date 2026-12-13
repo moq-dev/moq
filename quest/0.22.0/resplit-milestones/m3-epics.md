@@ -42,7 +42,11 @@ Concrete placement checks:
   patch-safe features/hardening (`0.22.x`).
 - Leave any epic that currently has an open claim PR (`agent`,
   `obs-moq-video`, `quic-multipath`, `transcribe`, `unbounded-groups`,
-  `video-quality`) unless its claim has already merged or closed.
+  `video-quality`) unless its claim has already merged or closed. (`ci/` was
+  moved early to `0.22.0/ci/` with no `quest/m3/ci*` claim branches on `origin`;
+  [moq-dev/moq#10311](https://github.com/moq-dev/moq/pull/10311) still sits on
+  its pre-move `quest/m0/release-checks` branch and already tracks merging
+  `main` and deleting `release-checks.md` at its new path.)
 - Move with `quest mv` and verify with `quest check` and `just check`.
   `quic-multipath/path-api.md` and `quic-multipath/paths-linux.md`
   each carry a breaking change (`Transmit`'s local handle in kuic and in
