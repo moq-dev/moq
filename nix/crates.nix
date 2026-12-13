@@ -133,6 +133,32 @@ let
       rootTypes = generated.internal.crates.${root}.type or null;
       libLto = rootTypes != null && lib.all (t: t == "staticlib" || t == "cdylib") rootTypes;
       bitcode = (rootTypes == null || libLto) && !isRoot && !(hostKeys ? ${key crate});
+      features =
+        if resolved != null then
+          lib.filter (f: lib.elem f resolved) (crate.features or [ ])
+        else
+          crate.features or [ ];
+      # Separate tikv-jemalloc-sys's C build from its libc dependency so libc
+      # feature changes across roots reuse libjemalloc_pic.a instead of
+      # rebuilding jemalloc from source.
+      jemallocLib = buildRustCrate (
+        crate
+        // {
+          inherit features;
+          dependencies = [ ];
+          codegenUnits = 16;
+          extraRustcOpts = rustflags ++ [
+            "-C opt-level=0"
+            "-C embed-bitcode=no"
+          ];
+          extraRustcOptsForBuildRs = rustflags ++ [
+            "-C opt-level=0"
+            "-C embed-bitcode=no"
+          ];
+          CARGO_CFG_TARGET_FEATURE = lib.concatStringsSep "," targetFeatures;
+          postPatch = ": > src/lib.rs";
+        }
+      );
     in
     buildRustCrate (
       crate
@@ -144,14 +170,26 @@ let
         extraRustcOpts =
           lib.filter (o: !lib.hasPrefix "-C target-feature=" o) (crate.extraRustcOpts or [ ])
           ++ rustflags
-          ++ lib.optional host "-C opt-level=0"
+          ++ lib.optionals host [
+            "-C opt-level=0"
+            "-C embed-bitcode=no"
+          ]
           ++ lib.optional bitcode "-C linker-plugin-lto";
-        extraRustcOptsForBuildRs = rustflags ++ [ "-C opt-level=0" ];
+        extraRustcOptsForBuildRs = rustflags ++ [
+          "-C opt-level=0"
+          "-C embed-bitcode=no"
+        ];
         # Cargo exports this to build scripts; buildRustCrate does not.
         CARGO_CFG_TARGET_FEATURE = lib.concatStringsSep "," targetFeatures;
       }
       // lib.optionalAttrs (resolved != null) {
-        features = lib.filter (f: lib.elem f resolved) (crate.features or [ ]);
+        inherit features;
+      }
+      // lib.optionalAttrs (crate.crateName == "tikv-jemalloc-sys") {
+        JEMALLOC_OVERRIDE = "${jemallocLib.lib}/lib/tikv-jemalloc-sys.out/lib/libjemalloc_pic.a";
+        passthru = (crate.passthru or { }) // {
+          inherit jemallocLib;
+        };
       }
       // lib.optionalAttrs local (manifestMetadata crate.src)
       // lib.optionalAttrs local {
@@ -175,7 +213,9 @@ let
           name = "${crate.crateName}-${crate.version}";
           preBuild = ''
             EXTRA_LINK_ARGS_BINS+=" -C lto=fat -C strip=symbols"
-            EXTRA_LINK_ARGS_LIB+=" ${lib.optionalString libLto "-C lto=fat "}-C strip=symbols"
+            EXTRA_LINK_ARGS_LIB+=" ${
+              if libLto then "-C lto=fat " else lib.optionalString (rootTypes == null) "-C linker-plugin-lto "
+            }-C strip=symbols"
           '';
         }
         // rootAttrs
@@ -193,10 +233,16 @@ let
         }) (root.dependencies ++ root.buildDependencies);
         operator =
           { drv, ... }:
-          map (d: {
-            key = d.outPath;
-            drv = d;
-          }) (drv.dependencies ++ drv.buildDependencies);
+          map
+            (d: {
+              key = d.outPath;
+              drv = d;
+            })
+            (
+              (drv.dependencies or [ ])
+              ++ (drv.buildDependencies or [ ])
+              ++ lib.optional (drv ? jemallocLib) drv.jemallocLib.lib
+            );
       }
     );
 in
