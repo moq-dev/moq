@@ -59,6 +59,27 @@ Run the local relay workloads:
 nix develop --command just bench-relay
 ```
 
+Run the opt-in churn sweep or profile its 32-publisher, 128-viewer case locally.
+
+```bash
+BENCH_WORKLOAD=churn nix develop --command just bench-relay "" quic
+BENCH_WORKLOAD=churn nix develop --command just bench-relay origin/main quic
+nix develop --command just bench-profile "cpu lock heap" churn 4
+```
+
+The sweep crosses 8 and 32 publishers with 32 and 128 viewers. Each class gets
+half the viewers, assigned by seeded Zipf rank. Media broadcasts carry audio
+and video. Chat sends eight single-frame groups every 200 ms. Publishers rotate
+to fresh names on staggered schedules. Viewers leave for 200 ms and rejoin.
+Chat readers fetch missed groups within each generation and fail on an
+unrecoverable gap. The summary counts delivered `messages` and
+`groups_recovered` (including cache hits). Media keyframes supply latency.
+
+In `summary.json`, `ramp` counts confirmed loss through the sample opening the
+throughput window. `steady` counts subsequent confirmations through its end.
+Each reports groups lost, groups expected and the loss percentage. The table's
+`loss_pct` still covers the whole run.
+
 Measure small-group session cost over independent publisher and viewer counts,
 for SUBSCRIBE and FETCH:
 
@@ -665,7 +686,7 @@ Each comparison reports the median of the paired percentage deltas, their median
 absolute deviation and range, and flags fewer than three observations or a sign
 that varies across pairs. MAD is descriptive dispersion, not a confidence
 interval; three rounds cannot establish a small improvement. Timing remains
-informational. Loss and latency are explicitly lifetime statistics; throughput
+informational. The table shows lifetime loss and latency. Steady loss, throughput
 and CPU use the same load-window boundaries. On Linux, one host sampler observes
 both the relay and the generator, then stops the generator after the measurement
 ends. CPU counters are linearly interpolated between the surrounding 500 ms

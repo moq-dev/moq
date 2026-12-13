@@ -3,6 +3,7 @@ set -euo pipefail
 
 # Runs the local relay workloads: video over QUIC, and chat and fanout over each of
 # BENCH_TRANSPORTS. With a base commit, the relay summary prints the base/current delta.
+# BENCH_WORKLOAD=churn selects the publisher/viewer matrix on each requested transport.
 # The Cargo bench targets are swole's to time (see bench/README.md).
 # `--runtime` instead compares one multi-threaded Tokio
 # runtime with the same number of independent Tokio/epoll and io_uring workers
@@ -178,13 +179,28 @@ case $MODE in
         fi
         BASE=$MODE
         # Video stays on QUIC; chat (per-message cost) and fanout (per-byte cost) sweep the transports.
-        RELAY_CASES=(quic/video)
+        case ${BENCH_WORKLOAD:-default} in
+            default) RELAY_CASES=(quic/video) ;;
+            churn) RELAY_CASES=() ;;
+            *)
+                printf 'expected default or churn\n' >&2
+                exit 1
+                ;;
+        esac
         for value in ${BENCH_TRANSPORTS:-quic ws wss tcp tls}; do
             if [[ ! $value =~ ^(quic|ws|wss|tcp|tls)$ ]]; then
                 printf 'unknown transport %q; expected quic, ws, wss, tcp, or tls\n' "$value" >&2
                 exit 1
             fi
-            RELAY_CASES+=("$value/chat" "$value/fanout")
+            if [[ ${BENCH_WORKLOAD:-default} == churn ]]; then
+                for publishers in 8 32; do
+                    for subscribers in 32 128; do
+                        RELAY_CASES+=("$value/churn-$publishers-$subscribers")
+                    done
+                done
+            else
+                RELAY_CASES+=("$value/chat" "$value/fanout")
+            fi
         done
         ;;
 esac
