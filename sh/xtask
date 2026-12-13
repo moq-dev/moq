@@ -4,11 +4,13 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
-binary=$(cd "$root" && cargo build --quiet --locked -p xtask --message-format=json-render-diagnostics 2>"$log" |
-	jq -r 'select(.executable != null) | .executable') || {
+binary=$(cd "$root" && cargo run --quiet --locked -p xtask -- path 2>"$log") || {
 	cat "$log" >&2
 	exit 1
 }
+if [[ "$OSTYPE" == msys* ]]; then
+	binary=$(cygpath -u "$binary")
+fi
 [[ -x "$binary" ]] || {
 	echo "cargo did not produce xtask" >&2
 	exit 1

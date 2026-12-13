@@ -273,7 +273,7 @@ module markdown '\.(md|markdown)$' \
 # Workflow lints and repository-wide policy, such as every opt-in test having a
 # caller, so they gate every diff.
 module gh '' \
-    tools='actionlint zizmor bun python3 uv cargo jq'
+    tools='actionlint zizmor bun python3 uv cargo jq' compiles=check
 # `just gh test`, the repository tooling tests, follow what they run and read,
 # including the selectors under sh/, the release-plz configuration, the nfpm
 # configs, the Cargo and Bun workspace manifests and lockfiles, and the flake
@@ -283,7 +283,7 @@ module gh '' \
 # a run of every test is quest.toml's tooling task, and a diff's own picks,
 # which depend on the diff rather than on files a task can name, are a memo.
 module tooling '^(rs/xtask/|sdk/|quest\.toml$|sh/|fuzz/|js/common/coverage-symbols\.ts$|bench/|test/smoke/|packaging/|\.github/|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|rs/moq-ffi/build\.sh$|go/wrapper/|infra/maven/|rs/[^/]+/(Cargo\.toml|verify/.*\.cfg)$|js/[^/]+/(bench/|package\.json$)|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
-    tools='bun python3 uv cargo release-plz clippy-driver dpkg-deb nfpm rpm' memo flake=swole
+    tools='bun python3 uv cargo release-plz clippy-driver dpkg-deb nfpm rpm' compiles=check memo flake=swole
 # The drill mutations patch Rust source, so a Rust change can move the code
 # they target. Only nightly runs the drills; this catches a stale patch.
 module drill '^(rs/|test/drill/)'

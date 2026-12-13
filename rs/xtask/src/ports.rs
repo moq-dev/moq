@@ -55,6 +55,13 @@ fn lock(root: &Path, port: u16) -> Result<File> {
 	Ok(file)
 }
 
+// Detach before recursive cleanup so interruption cannot leave a half-deleted claim.
+fn retire(target: &Path) -> Result<()> {
+	let stale = tempfile::tempdir_in(target.parent().context("missing port root")?)?;
+	fs::rename(target, stale.path().join("old")).with_context(|| target.display().to_string())?;
+	Ok(())
+}
+
 // A concurrent scan must see either the entire claim or no claim.
 pub(crate) fn release(run: &Path, targets: impl IntoIterator<Item = PathBuf>) -> Result<()> {
 	for target in targets {
@@ -68,7 +75,7 @@ pub(crate) fn release(run: &Path, targets: impl IntoIterator<Item = PathBuf>) ->
 			fs::read_to_string(target.join("run"))? == format!("{}\n", run.display()),
 			"reservation changed owners"
 		);
-		fs::remove_dir_all(target)?;
+		retire(&target)?;
 	}
 	Ok(())
 }
@@ -97,19 +104,25 @@ impl Reservation {
 						"malformed reservation {}",
 						target.display()
 					);
-					let pid = fs::read_to_string(target.join("pid"))?;
-					let pid = pid.trim().parse::<u32>()?;
-					if let std::collections::hash_map::Entry::Vacant(entry) = owners.entry(pid) {
-						entry.insert(identity(pid)?);
-					}
-					if let Some(Some(current)) = owners.get(&pid) {
-						let previous = fs::read_to_string(target.join("identity")).unwrap_or_default();
-						if current.is_empty() || previous.trim().is_empty() || current == previous.trim() {
-							continue;
+					// Older harnesses could be interrupted halfway through removing the claim.
+					let pid_file = target.join("pid");
+					if pid_file.try_exists()?
+						&& let Ok(pid) = fs::read_to_string(&pid_file)
+							.with_context(|| pid_file.display().to_string())?
+							.trim()
+							.parse::<u32>()
+					{
+						if let std::collections::hash_map::Entry::Vacant(entry) = owners.entry(pid) {
+							entry.insert(identity(pid)?);
+						}
+						if let Some(Some(current)) = owners.get(&pid) {
+							let previous = fs::read_to_string(target.join("identity")).unwrap_or_default();
+							if current.is_empty() || previous.trim().is_empty() || current == previous.trim() {
+								continue;
+							}
 						}
 					}
-					let stale = tempfile::tempdir_in(&self.root)?;
-					fs::rename(&target, stale.path().join("old"))?;
+					retire(&target)?;
 				}
 				let claim = tempfile::tempdir_in(&self.root)?;
 				fs::write(claim.path().join("pid"), format!("{}\n", self.owner))?;

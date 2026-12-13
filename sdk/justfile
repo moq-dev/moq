@@ -33,6 +33,10 @@ c-default: c-check
 c-check *args:
     {{ quote(justfile_directory() / "sh/c/check.sh") }} "$@"
 
+# The documentation targets libmoq, whose header differs from the C package.
+c-doc-samples:
+    just rs c-tests --syntax
+
 # Format the handwritten C with clang-format (.clang-format).
 [working-directory("c")]
 c-fix:

@@ -93,7 +93,7 @@ impl Action {
 				let budget = Duration::from_secs(seconds);
 				while let Some(left) = budget.checked_sub(start.elapsed()) {
 					let ready = Command::new("curl")
-						.args(["-sf", "--max-time", &left.as_secs_f64().to_string(), &url])
+						.args(["-sf", "--max-time", &left.as_secs_f64().max(0.001).to_string(), &url])
 						.stdout(Stdio::null())
 						.status()?
 						.success();

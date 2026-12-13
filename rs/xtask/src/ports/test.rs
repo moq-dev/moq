@@ -70,3 +70,14 @@ fn reused_pid_and_pinned_port() {
 	assert!(release(Path::new("unrelated"), [target.clone()]).is_err());
 	release(dir.path(), [target]).unwrap();
 }
+
+#[test]
+fn interrupted_release() {
+	let dir = tempfile::tempdir().unwrap();
+	let mut r = request(dir.path());
+	r.count = 2;
+	fs::create_dir(dir.path().join("4500")).unwrap();
+	fs::create_dir(dir.path().join("4501")).unwrap();
+	fs::write(dir.path().join("4501/pid"), "partial").unwrap();
+	assert_eq!(r.reserve(|_| {}).unwrap(), [4500, 4501]);
+}

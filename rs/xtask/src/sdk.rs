@@ -13,6 +13,11 @@ pub(crate) struct Request {
 
 impl Request {
 	pub(crate) fn run(self) -> Result<()> {
+		ensure!(
+			self.lang.is_some() || !matches!(self.action.as_str(), "stage" | "package"),
+			"{} requires --lang because archive inputs differ by SDK",
+			self.action
+		);
 		let manifest: BTreeMap<String, BTreeMap<String, String>> =
 			toml::from_str(&fs::read_to_string("sdk/manifest.toml")?)?;
 		let mut ran = false;

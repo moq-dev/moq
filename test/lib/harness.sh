@@ -178,7 +178,10 @@ harness_ports() {
         return 2
     fi
     if [[ -n "$wanted" ]]; then
-        [[ "$wanted" =~ ^[1-9][0-9]{3,4}$ ]] || return 1
+        [[ "$wanted" =~ ^[1-9][0-9]{3,4}$ ]] || {
+            echo "error: port for $label must be 1024..65535 (got '$wanted')" >&2
+            return 1
+        }
         args+=(--wanted "$wanted")
     else
         args+=(--base "${HARNESS_PORT_BASE:-4500}")
@@ -188,13 +191,13 @@ harness_ports() {
         echo "error: could not reserve ports for $label" >&2
         return 1
     }
-    mapfile -t HARNESS_BATCH <<<"$result"
-    for port in "${HARNESS_BATCH[@]}"; do
+    HARNESS_BATCH=()
+    while IFS= read -r port; do
+        HARNESS_BATCH+=("$port")
         HARNESS_PORTS+=("$root/$port")
-    done
-    # shellcheck disable=SC2034 # The caller reads the reserved port.
-    HARNESS_PORT=$port
-    HARNESS_CURSOR=$(((port + 1) % 65536))
+        HARNESS_PORT=$port
+    done <<<"$result"
+    HARNESS_CURSOR=$(((HARNESS_PORT + 1) % 65536))
 }
 
 harness_port() {

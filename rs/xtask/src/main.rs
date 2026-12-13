@@ -8,6 +8,8 @@ mod sdk;
 
 #[derive(Parser)]
 enum Task {
+	/// Locate the host binary so callers can stage it before starting children.
+	Path,
 	#[command(subcommand)]
 	Harness(harness::Action),
 	#[command(subcommand)]
@@ -23,6 +25,10 @@ fn run(command: &mut Command) -> Result<()> {
 
 fn main() -> Result<()> {
 	match Task::parse() {
+		Task::Path => {
+			println!("{}", std::env::current_exe()?.display());
+			Ok(())
+		}
 		Task::Harness(action) => action.run(),
 		Task::Jobs(pool) => pool.run(),
 		Task::Sdk(request) => request.run(),

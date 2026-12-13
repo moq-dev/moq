@@ -26,7 +26,9 @@ impl Pool {
 				let mut lines: Vec<_> = list.lines().collect();
 				if let Self::Test { changed } = self {
 					limit = env::var("CHECK_TOOLING_JOBS")
-						.unwrap_or_else(|_| "8".into())
+						.ok()
+						.filter(|s| !s.is_empty())
+						.unwrap_or_else(|| "8".into())
 						.parse()
 						.context("CHECK_TOOLING_JOBS must be a positive integer")?;
 					ensure!(limit > 0, "CHECK_TOOLING_JOBS must be a positive integer");
@@ -63,6 +65,10 @@ impl Pool {
 					let mut words = line.split_whitespace();
 					let mut command = Command::new(words.next().context("empty job")?);
 					command.args(words);
+					// Keep the fixture's startup deadline independent of Cargo target lock waits.
+					if line == "python3 bench/relay.test.py" {
+						command.env("BENCH_XTASK", env::current_exe()?);
+					}
 					jobs.push(command);
 				}
 			}
@@ -89,7 +95,9 @@ git grep --untracked -nE '(^|[^[:alnum:]_])(set_var|remove_var)[[:space:]]*\(' -
 mapfile -t manifests <<<"$paths"
 cargo sort --check --no-format . "${manifests[@]}""#,
 				);
-				lint("cargo hakari generate --diff");
+				lint(
+					"cargo hakari generate --diff || { echo 'Regenerate with cargo hakari generate and just rs cargo-nix' >&2; exit 1; }",
+				);
 				for manifest in ["rs/kio/verify", "rs/moq-net/verify-verus"] {
 					lint(&format!(
 						"cargo metadata --locked --format-version 1 --manifest-path {manifest}/Cargo.toml >/dev/null"

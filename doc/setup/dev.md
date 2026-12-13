@@ -130,8 +130,7 @@ WebCodecs fallback, with Nix. On Windows it downloads the published package of
 the same version instead, and fails until npm has that version.
 
 Run `just` recipes from **Git Bash**, not PowerShell or `cmd`: they need
-`bash`. Only one `just dev` can run at a time on Windows, because
-the free-port probe needs `lsof`. If a rebuild fails with "Access is denied",
+`bash`. `just dev` probes for a free TCP and UDP port starting at 4443. If a rebuild fails with "Access is denied",
 a previous relay is still running:
 
 ```bat

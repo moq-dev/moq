@@ -1,7 +1,7 @@
 [c]
 check = "c-check"
 fix = "c-fix"
-doc-samples = "c-check"
+doc-samples = "c-doc-samples"
 stage = "c-package"
 package = "c-package"
 

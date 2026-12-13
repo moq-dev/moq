@@ -111,7 +111,13 @@ relay_owns_port() {
 }
 
 start_relay() {
-    BENCH_XTASK=$("$ROOT/sh/xtask") || return
+    # Keep teardown independent of Cargo output eviction for the entire run.
+    local helper
+    if [[ ! -x "$RUN/xtask" ]]; then
+        helper=${BENCH_XTASK:-$("$ROOT/sh/xtask")} || return
+        ln -L "$helper" "$RUN/xtask" 2>/dev/null || cp -L "$helper" "$RUN/xtask" || return
+    fi
+    BENCH_XTASK="$RUN/xtask"
     local relay=$1
     local directory=$2
     local runtime=${3:-}
