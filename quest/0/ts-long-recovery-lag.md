@@ -24,6 +24,10 @@ Steps:
 
 Public API: none. Wire: none.
 
+## Waiting
+
+- moq-dev/moq: [Congestion recovery and evidence capture](https://github.com/moq-dev/moq/pull/11509) owns the jitter fix. Verify `just rs ts-recovery` with that fix before completing this quest.
+
 ## Related
 
 - [Scheduled CI passes on main](/quest/0.22.0/ci/nightly/README.md) - tracks all release-check Nightly members staying green
