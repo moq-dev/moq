@@ -19,6 +19,7 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 
 use futures::channel::mpsc;
+use futures::stream::FusedStream;
 use moq_net::clock::Instant;
 use moq_net::{Error, StreamError, Timestamp, Version, origin, stats, track};
 
@@ -342,6 +343,8 @@ fn observe(rx: &mut mpsc::UnboundedReceiver<Delivery>, sub: &mut track::Subscrib
 			(_, Err(err)) => observed.failed.push(err),
 		}
 	}
+	// A clean end drops the only sender without sending an error.
+	observed.ended |= rx.is_terminated();
 	let waiter = kio::Waiter::noop();
 	while let std::task::Poll::Ready(Some(largest)) = sub.poll_largest(&waiter) {
 		observed.largest = Some(largest);

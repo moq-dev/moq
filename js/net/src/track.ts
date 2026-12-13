@@ -6783,18 +6783,21 @@ export class Subscriber {
 			};
 		};
 		// A front's subscriber buffers nothing itself: its copies hold the groups.
-		hooks.hasUnreadGroup = (subscriber, start, end, delivered) =>
-			subscriber.#resume
-				? subscriber.#resume.hasUnreadGroup(start, end, delivered)
-				: subscriber.#state.groups
-						.peek()
-						.some(
-							(group) =>
-								group.start >= start &&
-								(end === undefined || group.start < end) &&
-								!delivered.has(group.start) &&
-								!hooks.groupFailed(group),
-						);
+		hooks.hasUnreadGroup = (subscriber, start, end, delivered, afterExpiry) => {
+			if (subscriber.#resume) return subscriber.#resume.hasUnreadGroup(start, end, delivered, afterExpiry);
+			const taking = afterExpiry && hooks.taking(subscriber);
+			return subscriber.#state.groups
+				.peek()
+				.some(
+					(group) =>
+						group.start >= start &&
+						(end === undefined || group.start < end) &&
+						!delivered.has(group.start) &&
+						!hooks.groupFailed(group) &&
+						(!taking ||
+							(hooks.hasSuccessor(subscriber, group.start, end ?? UNBOUNDED) && taking(group.start))),
+				);
+		};
 		hooks.spent = (subscriber, start, end, delivered) =>
 			(subscriber.#state.closed.peek() !== undefined || subscriber.#complete()) &&
 			!hooks.hasUnreadGroup(subscriber, start, end, delivered);

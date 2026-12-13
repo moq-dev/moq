@@ -6459,7 +6459,8 @@ test("a fetch waits for the copy being read to say what the track is", async () 
 // cursor never forgets what it still holds to hand out. Mirrors the Rust
 // `a_replaced_copys_unread_late_groups_outlive_the_serving_copys_stale_verdict`.
 test("a replaced copy's unread late groups outlive the serving copy's stale verdict", async () => {
-	for (const routed of [false, true]) {
+	for (const mode of ["direct", "routed", "expire"]) {
+		const routed = mode !== "direct";
 		const { clock, installed } = manual();
 		try {
 			const front = new Front();
@@ -6486,9 +6487,18 @@ test("a replaced copy's unread late groups outlive the serving copy's stale verd
 			(routed ? tb : ta).write(6n);
 			await clock.advance(Duration.millis(2_000));
 			for (const key of [4n, 2n, 1n]) ta.write(key);
-			expect(drain(sub), `routed ${routed}`).toEqual([6n, 2n, 1n]);
-
 			held.close();
+			hooks.nextSettledDrop(sub, 1n, 5n);
+			if (mode === "expire") {
+				// Without a group read, retention ends when the local successors age out.
+				await clock.advance(Duration.secs(1));
+				hooks.nextSettledDrop(sub, 1n, 5n);
+				await settle();
+				expect(ta.producer.demand().wanted.peek()).toBe(false);
+				expect(drain(sub)).toEqual([6n]);
+			} else {
+				expect(drain(sub), mode).toEqual([6n, 2n, 1n]);
+			}
 			sub.close();
 			front.consumer.close();
 			a.close();

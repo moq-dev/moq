@@ -717,6 +717,7 @@ fn a_front_reader_reports_its_ranges_as_a_plain_reader_does() {
 		assert!(!sub.covered(0, &RangeSet::from_iter([0..5])), "routed={routed}");
 		assert!(sub.covered(0, &RangeSet::from_iter([0..6])), "routed={routed}");
 		let unread = track::Unread {
+			after_expiry: None,
 			start: 0,
 			end: None,
 			delivered: &Delivered::default(),
@@ -7840,7 +7841,7 @@ async fn a_clean_drain_ends_the_wait_for_a_replaced_copys_unread_group_after_a_b
 /// one track: a cursor never forgets what it still holds to hand out.
 #[kio::test]
 async fn a_replaced_copys_unread_late_groups_outlive_the_serving_copys_stale_verdict() {
-	for routed in [false, true] {
+	for (routed, expire) in [(false, false), (true, false), (true, true)] {
 		let routes = Producer::new();
 		let logical = logical(&routes);
 		let a = copy();
@@ -7850,7 +7851,7 @@ async fn a_replaced_copys_unread_late_groups_outlive_the_serving_copys_stale_ver
 		write(&a, 0);
 		write(&a, 5);
 		// Held, so the replaced copy stays subscribed.
-		let _held = recv(&mut sub);
+		let held = recv(&mut sub);
 		assert_eq!(drain(&mut sub, false), [0]);
 		let b = copy();
 		if routed {
@@ -7865,7 +7866,17 @@ async fn a_replaced_copys_unread_late_groups_outlive_the_serving_copys_stale_ver
 		for key in [4, 2, 1] {
 			write(&a, key);
 		}
-		assert_eq!(drain(&mut sub, false), [6, 2, 1], "routed {routed}");
+		drop(held);
+		let _ = sub.poll_drop(&fresh());
+		if expire {
+			// Without a group read, retention ends when the local successors age out.
+			kio::clock::sleep(budget).await;
+			let _ = sub.poll_drop(&fresh());
+			assert!(a.subscription().is_none());
+			assert_eq!(drain(&mut sub, false), [6]);
+		} else {
+			assert_eq!(drain(&mut sub, false), [6, 2, 1], "routed {routed}");
+		}
 	}
 }
 

@@ -410,17 +410,13 @@ impl Copy {
 			&& serving.stale(key, budget, waiter)
 	}
 
-	/// Whether everything under this replaced copy's cap fell `within` behind, landed or not:
-	/// once [`Self::lapsed`], or the group at the cap [`Self::superseded`], since nothing under
-	/// the cap lands to restart its clock. Parks `waiter` until it may have.
-	pub(super) fn expired(&self, within: Duration, serving: &Serving<'_>, waiter: &kio::Waiter) -> bool {
-		self.lapsed(within, waiter)
-			|| (self.replaced
-				&& !self.fills
-				&& self
-					.end()
-					.and_then(|end| end.checked_sub(1))
-					.is_some_and(|last| serving.stale(last, within, waiter)))
+	/// Whether the serving copy aged out the last possible group under this cap.
+	fn expired(&self, end: u64, within: Duration, serving: &Serving<'_>, waiter: &kio::Waiter) -> bool {
+		self.replaced
+			&& !self.fills
+			&& end
+				.checked_sub(1)
+				.is_some_and(|last| serving.stale(last, within, waiter))
 	}
 
 	/// Whether this copy drains group `key` for a reader from the local floor `start` within
@@ -462,64 +458,66 @@ impl Copy {
 			true => Duration::MAX,
 			false => ledger::grace(budget),
 		};
-		// What is under the bound is past the reader's budget a full budget after a newer
-		// group superseded it, landed or not.
 		if self.done.is_none()
-			&& !self.expired(budget, &reader.serving, reader.waiter)
 			&& let Some(end) = self.end()
+			&& !self.lapsed(budget, reader.waiter)
 		{
+			// A stale cap ends the wait for gaps. Late arrivals can still age one another.
+			let expired = self.expired(end, budget, &reader.serving, reader.waiter);
 			let start = reader.groups.0;
-			// From where it was asked to start, or else from what it first got. A backfill
-			// owes what the reader's window hands out below its floor too.
-			let floor = self.floor;
-			let from = self.start(start);
-			// A group still to land is waited for, as a gap is, but not one a copy declared
-			// skipped: its publisher never produced it, so no route will.
-			if reader
-				.window
-				.runs(from)
-				.take_while(|run| *run.start() < end)
-				.any(|run| {
-					let end = run.end().saturating_add(1).min(end);
-					reader
-						.skipped
-						.gaps(&(*run.start()..end))
-						.any(|open| self.may_land(open, floor.is_some(), grace, Some(reader.delivered), reader.waiter))
-				}) {
-				return Retains::Wait;
-			}
-			// A time start no copy placed at a group yet waits on the group holding its time,
-			// which starts at or before it and past any group held below it, and on the rest of
-			// its range under the cap. Below the copy's first arrival too: it was asked from there.
-			if reader.window.unplaced_times().any(|(time, last)| {
-				let held = (self.track.peek_before(time.saturating_add(1))).map_or(0, |group| group.start);
-				let end = last.map_or(end, |last| end.min(last.saturating_add(1)));
-				let groups = held.max(from)..end;
-				!groups.is_empty() && self.may_land(groups, true, grace, Some(reader.delivered), reader.waiter)
-			}) {
-				return Retains::Wait;
-			}
-			// A fill still owes what the reader owes under its bound and its own feed has not
-			// accounted for: unanswered, it may land.
-			if self.fills {
-				let lacking: Vec<std::ops::Range<u64>> = (reader.owed.overlapping(&(from..end)))
-					.map(|run| run.start.max(from)..run.end.min(end))
-					.collect();
-				let owes = !lacking.is_empty()
-					&& match self.poll_ready(reader.groups, &kio::Waiter::noop()) {
-						Poll::Pending => true,
-						Poll::Ready(Ok(sub)) => !sub.accounts_for(&[reader.delivered], &lacking, reader.waiter),
-						Poll::Ready(Err(_)) => false,
-					};
-				if owes {
+			if !expired {
+				// From where it was asked to start, or else from what it first got. A backfill
+				// owes what the reader's window hands out below its floor too.
+				let floor = self.floor;
+				let from = self.start(start);
+				// A group still to land is waited for, as a gap is, but not one a copy declared
+				// skipped: its publisher never produced it, so no route will.
+				if reader
+					.window
+					.runs(from)
+					.take_while(|run| *run.start() < end)
+					.any(|run| {
+						let end = run.end().saturating_add(1).min(end);
+						reader.skipped.gaps(&(*run.start()..end)).any(|open| {
+							self.may_land(open, floor.is_some(), grace, Some(reader.delivered), reader.waiter)
+						})
+					}) {
 					return Retains::Wait;
+				}
+				// A time start no copy placed at a group yet waits on the group holding its time,
+				// which starts at or before it and past any group held below it, and on the rest of
+				// its range under the cap. Below the copy's first arrival too: it was asked from there.
+				if reader.window.unplaced_times().any(|(time, last)| {
+					let held = (self.track.peek_before(time.saturating_add(1))).map_or(0, |group| group.start);
+					let end = last.map_or(end, |last| end.min(last.saturating_add(1)));
+					let groups = held.max(from)..end;
+					!groups.is_empty() && self.may_land(groups, true, grace, Some(reader.delivered), reader.waiter)
+				}) {
+					return Retains::Wait;
+				}
+				// A fill still owes what the reader owes under its bound and its own feed has not
+				// accounted for: unanswered, it may land.
+				if self.fills {
+					let lacking: Vec<std::ops::Range<u64>> = (reader.owed.overlapping(&(from..end)))
+						.map(|run| run.start.max(from)..run.end.min(end))
+						.collect();
+					let owes = !lacking.is_empty()
+						&& match self.poll_ready(reader.groups, &kio::Waiter::noop()) {
+							Poll::Pending => true,
+							Poll::Ready(Ok(sub)) => !sub.accounts_for(&[reader.delivered], &lacking, reader.waiter),
+							Poll::Ready(Err(_)) => false,
+						};
+					if owes {
+						return Retains::Wait;
+					}
 				}
 			}
 			// Inspect without moving either cursor: a later group poll still chooses its
-			// order and applies the current bounds and drift budget. Ignore the local cap
+			// order and applies the current bounds and drift budget. Until expiry ignore the local cap
 			// here, since unread groups become eligible again when it rises.
 			if let Poll::Ready(Ok(sub)) = self.poll_ready(reader.groups, &kio::Waiter::noop())
 				&& sub.has_unread_group(&track::Unread {
+					after_expiry: expired.then_some(reader.waiter),
 					start,
 					end: Some(end),
 					delivered: reader.delivered,
@@ -529,7 +527,10 @@ impl Copy {
 		}
 		// A group still read from it, or that it holds or may yet get within the grace a late
 		// group is waited for: a failure of the copy that group is read from continues here.
-		let lands = !self.expired(grace, &reader.serving, reader.waiter);
+		let lands = !self.lapsed(grace, reader.waiter)
+			&& !self
+				.end()
+				.is_some_and(|end| self.expired(end, grace, &reader.serving, reader.waiter));
 		let backs = |key: u64| {
 			// A group at or past where it was asked to start may land even before its first
 			// arrival; without a floor, only what follows its first arrival can.

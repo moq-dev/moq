@@ -3734,6 +3734,7 @@ fn the_cache_below_the_floor_is_unread_only_to_unlimited_reads() {
 	framed(&producer, 6, 1).finish().unwrap();
 	let delivered = Delivered::default();
 	let unread = Unread {
+		after_expiry: None,
 		start: 0,
 		end: Some(6),
 		delivered: &delivered,
@@ -16849,6 +16850,7 @@ async fn a_lowered_floor_reoffers_live_groups_and_owes_fetched_ones() {
 	lowered.set_range(0..);
 	let delivered = super::super::delivered::Delivered::default();
 	let unread = Unread {
+		after_expiry: None,
 		start: 0,
 		end: Some(3),
 		delivered: &delivered,

@@ -1749,8 +1749,8 @@ class Reader implements ResumeSource {
 		return end;
 	}
 
-	hasUnreadGroup(start: bigint, end: bigint | undefined, delivered: Delivered): boolean {
-		return this.#copies.some((copy) => hooks.hasUnreadGroup(copy.sub, start, end, delivered));
+	hasUnreadGroup(start: bigint, end: bigint | undefined, delivered: Delivered, afterExpiry?: boolean): boolean {
+		return this.#copies.some((copy) => hooks.hasUnreadGroup(copy.sub, start, end, delivered, afterExpiry));
 	}
 
 	/**
@@ -2428,24 +2428,27 @@ class Reader implements ResumeSource {
 		const budget = this.#budget();
 		// One whose wire names every start waits for it to, however long that takes.
 		const wait = hooks.provenTrack(copy.sub) ? undefined : grace(Duration.millis(budget));
-		// What is under the bound is past the reader's budget a full budget after a newer group
-		// superseded it, landed or not.
-		if (copy.done === undefined && end !== undefined && !this.#expired(copy, budget)) {
+		// A stale cap ends the wait for gaps. Late arrivals can still age one another.
+		if (copy.done === undefined && end !== undefined && !this.#lapsed(copy, budget)) {
+			const expired = this.#expired(copy, end, budget);
 			const cursor = this.#shell.cursor.peek();
-			// From where it was asked to start, or else from what it first got. A backfill owes what
-			// the reader's window hands out below its floor too.
-			const start = copy.backfill ? cursor.start : max(cursor.start, copy.floor ?? 0n);
-			const floor = copy.floor !== undefined;
-			// A group still to land in the reader's window is waited for, as a gap is, but not one a
-			// copy declared skipped: its publisher never produced it, so no route will.
-			const lands = (run: { start: bigint; end: bigint }) =>
-				runGaps(this.skippedIn(run.start, run.end), run.start, run.end).some((open) =>
-					hooks.mayLand(copy.sub, { ...open, floor, grace: wait, delivered }),
-				);
-			if (this.#window().runs(start, end).some(lands)) return "wait";
-			const owes = copy.fills ? this.#fillOwes(copy, start, end, delivered) : undefined;
-			if (owes === "wait") return "wait";
-			if (owes === "keep" || hooks.hasUnreadGroup(copy.sub, cursor.start, end, delivered)) return "keep";
+			if (!expired) {
+				// From where it was asked to start, or else from what it first got. A backfill owes what
+				// the reader's window hands out below its floor too.
+				const start = copy.backfill ? cursor.start : max(cursor.start, copy.floor ?? 0n);
+				const floor = copy.floor !== undefined;
+				// A group still to land in the reader's window is waited for, as a gap is, but not one a
+				// copy declared skipped: its publisher never produced it, so no route will.
+				const lands = (run: { start: bigint; end: bigint }) =>
+					runGaps(this.skippedIn(run.start, run.end), run.start, run.end).some((open) =>
+						hooks.mayLand(copy.sub, { ...open, floor, grace: wait, delivered }),
+					);
+				if (this.#window().runs(start, end).some(lands)) return "wait";
+				const owes = copy.fills ? this.#fillOwes(copy, start, end, delivered) : undefined;
+				if (owes === "wait") return "wait";
+				if (owes === "keep") return "keep";
+			}
+			if (hooks.hasUnreadGroup(copy.sub, cursor.start, end, delivered, expired)) return "keep";
 		}
 		// Until the serving copy holds a group, a failure of it serves this one again; see #revert.
 		// Only after a group still to land is waited for, so a clean end of the serving copy
@@ -2460,7 +2463,9 @@ class Reader implements ResumeSource {
 			return "keep";
 		}
 		if (copy.lease > 0) return "keep";
-		const lands = !this.#expired(copy, wait?.asMillis() ?? Number.POSITIVE_INFINITY);
+		const gracePeriod = wait?.asMillis() ?? Number.POSITIVE_INFINITY;
+		const lands =
+			!this.#lapsed(copy, gracePeriod) && (end === undefined || !this.#expired(copy, end, gracePeriod));
 		return this.#backs(copy, lands, wait) ? "keep" : undefined;
 	}
 
@@ -2588,16 +2593,9 @@ class Reader implements ResumeSource {
 		return within === undefined ? stale.expired() : (stale.aged?.(within) ?? stale.expired());
 	}
 
-	/**
-	 * Whether everything under replaced `copy`'s bound fell `within` milliseconds behind, landed or
-	 * not: once {@link #lapsed}, or the group at the bound {@link #superseded}, since nothing under
-	 * the bound lands to restart its clock. Mirrors the Rust `Copy::expired`.
-	 */
-	#expired(copy: Copy, within: number): boolean {
-		if (this.#lapsed(copy, within)) return true;
-		if (!copy.replaced || copy.fills) return false;
-		const end = copyEnd(copy);
-		return end !== undefined && end > 0n && this.#staleOnServing(copy, end - 1n, within);
+	/** Whether the serving copy aged out the last possible group under this cap. */
+	#expired(copy: Copy, end: bigint, within: number): boolean {
+		return copy.replaced && !copy.fills && end > 0n && this.#staleOnServing(copy, end - 1n, within);
 	}
 
 	/**

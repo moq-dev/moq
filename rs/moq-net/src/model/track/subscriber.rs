@@ -61,6 +61,8 @@ impl Reported {
 
 /// Unread groups a logical reader can still take from a replaced copy.
 pub(in super::super) struct Unread<'a> {
+	/// Once the cap expires, only a group fresh by its own successor still counts.
+	pub after_expiry: Option<&'a kio::Waiter>,
 	pub start: u64,
 	pub end: Option<u64>,
 	pub delivered: &'a Delivered,
@@ -1039,11 +1041,21 @@ impl Subscriber {
 			.floor()
 			.max(budget.floor(state.cache_state().upstream.live_floor))
 			.max(unread.start);
+		let local = unread
+			.after_expiry
+			.map(|waiter| (cursor.servable.below(unread.end), waiter));
 		let eligible = |key: u64| {
 			key >= floor
 				&& super::super::subscription::before_end(key, unread.end)
 				&& cursor.filter.window.contains(key)
 				&& !unread.delivered.contains(key)
+				&& local.as_ref().is_none_or(|(servable, waiter)| {
+					key >= cursor.next_key
+						&& state.arrival(key, servable).is_some()
+						&& state
+							.poll_stale(key, &cursor.servable, budget.at(key), None, waiter)
+							.is_none()
+				})
 		};
 		// What a widening owes, the walk has yet to take in, or lifting the local cap would:
 		// a group past it is unread, not gone.
