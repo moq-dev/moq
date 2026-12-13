@@ -1997,7 +1997,8 @@ fn a_live_join_starts_at_the_answered_edge() {
 	assert_eq!(reader.floor(), Some(4), "the answer places the start");
 }
 
-/// A cached observer must not keep an unfinished writer alive or serve its dead copy.
+/// A cached observer must not keep an unfinished writer alive or serve its dead copy, and the
+/// track reclaims the slot at once, as [`group::Producer::abort`] does.
 #[kio::test]
 async fn dropped_group_writer_aborts_and_releases_its_cached_copy() {
 	let pool = cache::Pool::unbounded();
@@ -2015,10 +2016,12 @@ async fn dropped_group_writer_aborts_and_releases_its_cached_copy() {
 		Poll::Ready(Err(Error::Stream(StreamError::Cancel)))
 	));
 	let state = producer.state.read();
-	assert!(state.cache_state().lookup.get(&3).unwrap().is_aborted());
-	assert_eq!(state.cache_state().lookup.get(&3).unwrap().cache_size(), 0);
+	assert!(!state.cache_state().lookup.contains_key(&3), "reclaimed at once");
+	// What it billed is gone, but for the record that it was lost, which a reader still owed
+	// it asks for again.
+	assert_eq!(state.cache_state().eviction.lost.len(), 1);
 	drop(state);
-	assert_eq!(pool.used(), 0);
+	assert_eq!(pool.used(), miss::LOST_OVERHEAD);
 }
 
 #[kio::test]
@@ -2047,8 +2050,97 @@ async fn dropped_group_writer_is_absent_and_its_key_can_be_recreated() {
 	));
 }
 
+/// Dropping an unfinished frame's writer gives its group up, and the track reclaims the slot at
+/// once, as [`group::Producer::abort`] does.
 #[kio::test]
-async fn dropped_group_writer_preserves_the_committed_resume_position() {
+async fn a_dropped_frame_writer_reclaims_its_group_at_once() {
+	let producer = track_producer("test", Info::timed());
+	let mut group = producer.create_empty(group::Info { start: 3 }).unwrap();
+	let timestamp = group.key_time();
+	group
+		.write_frame(Frame::new(timestamp, bytes::Bytes::from_static(b"head")))
+		.unwrap();
+	let frame = group.create_frame(frame::Info { size: 4, timestamp }).unwrap();
+	assert!(producer.state.read().cache_state().lookup.contains_key(&3));
+	drop(frame);
+	assert!(
+		!producer.state.read().cache_state().lookup.contains_key(&3),
+		"reclaimed at once"
+	);
+}
+
+/// An end below the group's latest frame fails the group, and the track reclaims the slot at
+/// once, as [`group::Producer::abort`] does.
+#[test]
+fn a_refused_end_reclaims_its_group_at_once() {
+	let producer = Producer::new(Arc::new(broadcast::Info::default()), "test", Info::timed());
+	let mut group = producer.create_empty(group::Info { start: 10 }).unwrap();
+	group
+		.write_frame(Frame::new(Timestamp::from_millis(30).unwrap(), b"x".as_slice()))
+		.unwrap();
+	assert!(producer.state.read().cache_state().lookup.contains_key(&10));
+	assert!(matches!(
+		group.finish_at(20),
+		Err(Error::Stream(StreamError::TimestampMismatch))
+	));
+	assert!(
+		!producer.state.read().cache_state().lookup.contains_key(&10),
+		"reclaimed at once"
+	);
+}
+
+/// A copy failed by a frame another copy holds differently tells the track at once, as an
+/// abort does, once the track lock frame 0's check read under is released.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_conflicting_copy_is_reclaimed_at_once() {
+	let at = |millis| Timestamp::from_millis(millis).unwrap();
+	let producer = received_producer(Info::timed());
+	let Ok(Received::Group(mut live)) = producer.create_group_at(group::Info { start: 0 }, 0, 0..0) else {
+		panic!("the live copy opens");
+	};
+	// A flight of the group, held apart from the cached copy, shares its content.
+	let mut flight = producer
+		.state
+		.write()
+		.ok()
+		.unwrap()
+		.insert_flight(0, group::Bounds::default(), None)
+		.unwrap();
+	assert!(live.handle().same_content(&flight.handle()));
+	flight.write_frame(Frame::new(at(0), &b"key"[..])).unwrap();
+	assert!(producer.state.read().cache_state().lookup.contains_key(&0));
+	live.write_frame(Frame::new(at(0), &b"other"[..]))
+		.expect_err("frame 0 is `key`");
+	assert!(
+		!producer.state.read().cache_state().lookup.contains_key(&0),
+		"reclaimed at once"
+	);
+}
+
+/// A group made under the track lock that fails before the track holds it aborts without
+/// telling the track, whose lock its maker holds.
+#[test]
+fn a_fresh_group_refused_under_the_track_lock_tells_nothing() {
+	let state = TrackState::spawn(Arc::new(broadcast::Info::default()), false);
+	let mut guard = state.write().ok().unwrap();
+	for bounds in [
+		group::Bounds { start: 2, end: Some(1) },
+		group::Bounds {
+			start: u64::MAX,
+			end: None,
+		},
+	] {
+		assert!(guard.insert_group_request(0, bounds, None).is_err(), "{bounds:?}");
+		assert!(guard.insert_flight(0, bounds, None).is_err(), "{bounds:?}");
+	}
+	assert!(!guard.cache_state().lookup.contains_key(&0));
+}
+
+/// A group whose writer dropped mid-frame leaves the cache at once, as an aborted one does, so
+/// a replacement route resumes past it rather than continuing a copy nothing holds.
+#[kio::test]
+async fn dropped_group_writer_resumes_past_its_abandoned_group() {
 	let producer = track_producer("test", Info::timed());
 	let consumer = producer.consume();
 	let mut group = producer.create_empty(group::Info { start: 3 }).unwrap();
@@ -2065,7 +2157,7 @@ async fn dropped_group_writer_preserves_the_committed_resume_position() {
 	assert_eq!(handle.frame_count(), 2);
 	drop(_partial);
 	assert_eq!(handle.resume_frame(), Some(1));
-	assert_eq!(consumer.resume_position(), Some(Position { group: 3, frame: 1 }));
+	assert_eq!(consumer.resume_position(), Some(Position::group(4)));
 }
 
 /// No group holds the reserved key, so its fetch fails at once rather than parking
@@ -3335,6 +3427,8 @@ fn a_refusal_releases_the_live_edge_a_fill_cached() {
 		guard.cache_state().eviction.order.iter().any(|(key, _)| *key == 0),
 		"the released live edge is reclaimable"
 	);
+	// Before the group, whose drop tells the track.
+	drop(guard);
 }
 
 #[test]
@@ -14238,6 +14332,8 @@ async fn a_fetched_heads_end_bounds_the_span() {
 	let state = producer.state.read();
 	assert_eq!(state.span_end(5), 20, "the head's end, though the live copy is open");
 	assert_eq!(state.outside_spans(0..25), vec![0..1, 20..25]);
+	// Before the group, whose drop tells the track.
+	drop(state);
 	drop(live);
 }
 
@@ -26550,10 +26646,11 @@ fn pool_debt_sheds_a_flight_without_its_cached_group() {
 			.unwrap();
 		assert!(pool.used() < 2 * POOL, "frame {index}: {} bytes held", pool.used());
 	}
-	// Ending every copy frees what they held, though the read still holds their slots.
+	// Ending every copy frees what they held, though the read still holds their slots, but for
+	// the record that the newer group, dropped unfinished, was lost.
 	flight.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
 	drop((late, old, newer));
-	assert_eq!(pool.used(), 0);
+	assert_eq!(pool.used(), miss::LOST_OVERHEAD);
 }
 
 /// A handler that refuses a flight leaves the reader where a track without one does: a
