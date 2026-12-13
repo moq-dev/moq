@@ -11,7 +11,7 @@ Found by [moq-dev/moq#11575](https://github.com/moq-dev/moq/pull/11575). That PR
 - The permit carries its changes:
   - When the union moves, `auth::tally` (Rust) and `auth_tally.ts` (JS) report the members that went and came. They already know when a prefix with nothing counted above it comes or goes.
   - The link applies those changes to the union it holds in place, and shares it rather than cloning it per consumer. `Prefixes` is a sorted `Vec`; give the union a structure with logarithmic insert and remove.
-  - Each permit consumer reads the changes since its epoch, so a consumer that slept through several moves still sees each one.
+  - Each permit consumer reads the net changes since its epoch, folded to one went-or-came state per member, as `poll_permit` coalesces today. A consumer that slept through many `AUTH_OK`s, such as a publisher stalled on backpressure while the peer keeps re-granting, then reads at most the union's size, never a log of every move.
 - Consumers apply the changes rather than diffing two sets with `auth::differing`:
   - the subscriber's `Routed::limit` and `reask`;
   - the publisher's `Answer::renarrow` and `reshow`;
