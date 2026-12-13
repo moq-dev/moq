@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use anyhow::Context;
 use axum::http::Method;
 use moq_tokio::RedactedUrl;
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::moq::{ImportTarget, notify_ready};
@@ -118,16 +119,20 @@ pub async fn connect_import(target: ImportTarget, url: Url, identity: moq_net::I
 	}
 }
 
-/// WHIP client: push a broadcast from the Origin to a remote (export).
-pub async fn connect_export(origin: moq_net::origin::Consumer, url: Url, name: String) -> anyhow::Result<()> {
-	// Wait for the broadcast to be announced before dialing; the egress resolves any
-	// referenced sibling broadcast through the same origin.
-	let broadcast = origin
-		.follow(name.as_str(), None)?
-		.available()
-		.await
-		.with_context(|| format!("failed to resolve broadcast `{name}`"))?
-		.context("went offline before serving")?;
+/// WHIP client: push a broadcast from the Origin to a remote (export), once it is served,
+/// unless `stop` is cancelled first.
+pub async fn connect_export(
+	origin: moq_net::origin::Consumer,
+	url: Url,
+	name: String,
+	stop: CancellationToken,
+) -> anyhow::Result<()> {
+	// Wait for the broadcast to be served before dialing; the egress resolves any referenced
+	// sibling broadcast through the same origin.
+	let mut follow = crate::follow::Follower::new(&origin, moq_net::Path::new(&name)?, stop.cancelled_owned())?;
+	let Some(broadcast) = follow.next().await else {
+		return Ok(());
+	};
 	// The first identity followed may be a cold claim's, which the catalog follows onto its job.
 	let source = moq_mux::Source::new(origin, broadcast);
 

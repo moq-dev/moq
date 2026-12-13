@@ -184,9 +184,13 @@ pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
 		output_path,
 		config,
 	};
+	// Biased so the session's error wins over the follower it stops.
 	tokio::select! {
-		res = following.run() => res,
+		biased;
 		res = session.closed() => Ok(res?),
+		res = following.run(async {
+			let _ = session.closed().await;
+		}) => res,
 	}
 }
 
@@ -201,12 +205,13 @@ struct Following {
 }
 
 impl Following {
-	async fn run(self) -> anyhow::Result<()> {
-		let mut identities = self.origin.follow(&self.source_path, None)?;
+	/// Transcode each source identity as it takes over, until `stop` resolves.
+	async fn run(self, stop: impl Future<Output = ()>) -> anyhow::Result<()> {
+		let mut identities = crate::follow::Follower::new(&self.origin, self.source_path.clone(), stop)?;
 		let mut running = None;
 		loop {
 			tokio::select! {
-				event = identities.available() => match event? {
+				event = identities.next() => match event {
 					Some(source) => {
 						let output = self.publish.route(&self.output_path, moq_net::origin::RouteOptions::hidden())?;
 						let transcoder = moq_transcode::Transcoder::new(source, output.broadcast().clone(), self.config.clone())?;
@@ -222,7 +227,7 @@ impl Following {
 							transcoder.run().await
 						}));
 					}
-					None => tracing::info!(source = %self.source_path, "offline, waiting for it to return"),
+					None => return Ok(()),
 				},
 				result = async { running.as_mut().expect("guarded").await }, if running.is_some() => {
 					running = None;
@@ -280,7 +285,7 @@ mod tests {
 			output_path: moq_net::Path::from_static("derived"),
 			config: Default::default(),
 		};
-		let task = tokio::spawn(following.run());
+		let task = tokio::spawn(following.run(std::future::pending()));
 		let first = next(&mut derivatives).await;
 		assert_eq!(next_route(&mut routes).await, moq_net::origin::RouteKind::Start);
 		let mut old_catalog = first
@@ -336,7 +341,7 @@ mod tests {
 			output_path: moq_net::Path::from_static("derived"),
 			config: Default::default(),
 		};
-		let task = tokio::spawn(following.run());
+		let task = tokio::spawn(following.run(std::future::pending()));
 		let first = next(&mut derivatives).await;
 
 		catalog.finish().unwrap();
