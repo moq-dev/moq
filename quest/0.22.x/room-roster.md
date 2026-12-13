@@ -25,8 +25,8 @@ so it rewrote discovery instead of using `Room`.
   players.
 - Cover alias announce/withdraw and reconnect through the roster in tests.
   [Room keeps a participant while one of its aliases is
-  announced](/quest/m3/room-alias-withdraw.md) and [room participants
-  survive your own blip](/quest/m3/room-keep-through-blip.md) change the same
+  announced](/quest/0.22.0/room-alias-withdraw.md) and [room participants
+  survive your own blip](/quest/0.22.0/room-keep-through-blip.md) change the same
   attach and detach code; whichever lands second adapts.
 
 Public API: one new export from `@moq/room`, not breaking. Wire: none.

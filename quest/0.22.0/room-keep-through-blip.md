@@ -22,7 +22,7 @@ broadcast withdrawn), so a reconnect resumes the same player. Add a rule to
 live stays on screen across the user's reconnect.
 
 Related: [a room keeps a participant while one of its aliases is
-announced](/quest/m3/room-alias-withdraw.md) changes the same attach and
+announced](/quest/0.22.0/room-alias-withdraw.md) changes the same attach and
 detach code; whichever lands second adapts.
 
 Public API: none. Wire: none.

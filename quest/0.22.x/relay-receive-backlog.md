@@ -58,4 +58,4 @@ sent none.
 
 ## Related
 
-- [Track lock passes](/quest/m3/relay-track-lock.md) - `main`'s extra relay CPU per frame in the same workload
+- [Track lock passes](/quest/0.22.x/relay-track-lock.md) - `main`'s extra relay CPU per frame in the same workload

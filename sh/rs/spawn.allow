@@ -1,5 +1,5 @@
 # Raw tokio spawns left in library code, per file, which sh/rs/spawn.py holds to these counts.
-# Convert one to a `kio::Tasks` child its owner polls and lower its count (quest/m3/spawn-audit.md);
+# Convert one to a `kio::Tasks` child its owner polls and lower its count (quest/0.22.x/spawn-audit.md);
 # a new one needs a reason the reviewer accepts. `python3 sh/rs/spawn.py --write` rewrites this.
 rs/libmoq/src/api.rs 1
 rs/libmoq/src/auth.rs 2

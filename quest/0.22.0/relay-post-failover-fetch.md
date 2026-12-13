@@ -21,7 +21,7 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Relay upstream death NotFound](/quest/m3/relay-upstream-death-not-found.md) - upstream death mid-fill returning `NotFound`
+- [Relay upstream death NotFound](/quest/0.22.0/relay-upstream-death-not-found.md) - upstream death mid-fill returning `NotFound`
 - [Route health](/quest/m3/route-health/README.md) - multi-hop failover validation
 
 ## Closes
