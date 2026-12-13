@@ -1176,7 +1176,11 @@ async fn a_limit_change_files_every_claim_as_a_full_refile_would() {
 		for _ in 0..8 {
 			let permit = match next(4) {
 				0 => Permit::default(),
-				_ => Permit::limited((0..next(4)).map(|_| crate::Prefix::try_from(PATHS[next(PATHS.len())]).unwrap()).collect()),
+				_ => Permit::limited(
+					(0..next(4))
+						.map(|_| crate::Prefix::try_from(PATHS[next(PATHS.len())]).unwrap())
+						.collect(),
+				),
 			};
 			routed.limit(&permit).unwrap();
 			let scope = permit.limiting(subscriber.origin.allowed());

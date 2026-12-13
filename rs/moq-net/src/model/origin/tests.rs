@@ -2366,7 +2366,11 @@ fn a_filing_finds_the_members_a_full_scan_does() {
 					})
 					.collect(),
 			};
-			assert_eq!(filed(&scope, &requested, |_| true), scanned, "{requested} under {scope:?}");
+			assert_eq!(
+				filed(&scope, &requested, |_| true),
+				scanned,
+				"{requested} under {scope:?}"
+			);
 		}
 	}
 }
@@ -11166,7 +11170,9 @@ fn a_request_resolves_as_a_scan_of_every_claim_would() {
 					route.with_node(Some(node_id(relay))).with_lane(lane)
 				}
 			};
-			let handle = producer.clone().with_link([Link::Peer, Link::Local, Link::Upstream][next(3) as usize]);
+			let handle = producer
+				.clone()
+				.with_link([Link::Peer, Link::Local, Link::Upstream][next(3) as usize]);
 			if let Ok(forwarded) = handle.forward(PATHS[at], route) {
 				held.push(forwarded);
 			}
@@ -11174,12 +11180,25 @@ fn a_request_resolves_as_a_scan_of_every_claim_would() {
 		let table = producer.shared.read();
 		for path in PATHS {
 			let path = Path::new(path).unwrap();
-			for node in [NodeFilter::Any, NodeFilter::Own, NodeFilter::Route { node: node_id(10) }] {
-				let horizon = Horizon { node, ..Horizon::default() };
+			for node in [
+				NodeFilter::Any,
+				NodeFilter::Own,
+				NodeFilter::Route { node: node_id(10) },
+			] {
+				let horizon = Horizon {
+					node,
+					..Horizon::default()
+				};
 				for only in [None, Some(&identities[0])] {
 					let filter = |entry: &RouteEntry| only.is_none_or(|identity| entry.identity == *identity);
-					let indexed = table.routes.best_route(&path, horizon, &HashSet::new(), filter).map(|entry| entry.id);
-					let scanned = table.routes.best_route_scan(&path, horizon, &HashSet::new(), filter).map(|entry| entry.id);
+					let indexed = table
+						.routes
+						.best_route(&path, horizon, &HashSet::new(), filter)
+						.map(|entry| entry.id);
+					let scanned = table
+						.routes
+						.best_route_scan(&path, horizon, &HashSet::new(), filter)
+						.map(|entry| entry.id);
 					assert_eq!(indexed, scanned, "run {run}, {path:?} through {node:?}, only {only:?}");
 				}
 			}

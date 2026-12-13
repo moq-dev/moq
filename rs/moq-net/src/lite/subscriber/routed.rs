@@ -1249,7 +1249,12 @@ fn overlapping(set: &BTreeSet<Path>, region: &Path) -> bool {
 /// claims it returns, never in the claims both scopes cover alike: a claim beneath a member one
 /// scope lost stays where it is when the other covers it too, so the walk beneath each member
 /// skips the subtrees the other scope's members beneath it cover.
-fn moved(by_path: &BTreeMap<Path, BTreeSet<u64>>, root: &Path, before: &crate::Prefixes, after: &crate::Prefixes) -> BTreeSet<u64> {
+fn moved(
+	by_path: &BTreeMap<Path, BTreeSet<u64>>,
+	root: &Path,
+	before: &crate::Prefixes,
+	after: &crate::Prefixes,
+) -> BTreeSet<u64> {
 	let mut moved = BTreeSet::new();
 	let absolute = |prefix: &crate::Prefix| Path::new(prefix.as_str()).ok().and_then(|path| root.join(&path).ok());
 	for prefix in crate::auth::differing(before, after) {

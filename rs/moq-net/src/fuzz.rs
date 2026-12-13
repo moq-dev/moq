@@ -21,12 +21,12 @@ pub use mesh::{RouteMesh, RouteShape, RouteTally};
 pub use request::request;
 pub use session::{session_ietf, session_lite, session_lite_advancing, session_then_idle};
 
-/// Lite-07 claims and request edits for the claims bench.
-#[cfg(feature = "_fuzz")]
-pub use crate::lite::{ClaimBench, ClaimShape, RequestBench};
 /// A session combining many tokens' grants, for the claims bench.
 #[cfg(feature = "_fuzz")]
 pub use crate::auth::TokenBench;
+/// Lite-07 claims and request edits for the claims bench.
+#[cfg(feature = "_fuzz")]
+pub use crate::lite::{ClaimBench, ClaimShape, RequestBench};
 /// Lite-07 publisher run loops for the publisher bench.
 pub use crate::lite::{CoverageBench, UpdateBench};
 

@@ -6,19 +6,25 @@ use crate::{Prefixes, auth::Grant};
 /// Prefixes drawn from a small tree, so grants nest, overlap, and repeat.
 fn prefixes() -> impl Strategy<Value = Prefixes> {
 	let prefix = prop::sample::select(vec!["", "a", "a/b", "a/b/c", "a/c", "b", "b/a", "c\\/d", "c"]);
-	prop::collection::vec(prefix, 0..4)
-		.prop_map(|texts| texts.into_iter().map(|text| text.parse().expect("a valid prefix")).collect())
+	prop::collection::vec(prefix, 0..4).prop_map(|texts| {
+		texts
+			.into_iter()
+			.map(|text| text.parse().expect("a valid prefix"))
+			.collect()
+	})
 }
 
 fn grant() -> impl Strategy<Value = Option<Grant>> {
 	let expires = prop::option::of((1u64..4).prop_map(kio::clock::Wall::from_unix_secs));
-	prop::option::of((prefixes(), prefixes(), expires).prop_map(|(publish, subscribe, expires)| {
-		let mut grant = Grant::default();
-		grant.publish = publish;
-		grant.subscribe = subscribe;
-		grant.expires = expires;
-		grant
-	}))
+	prop::option::of(
+		(prefixes(), prefixes(), expires).prop_map(|(publish, subscribe, expires)| {
+			let mut grant = Grant::default();
+			grant.publish = publish;
+			grant.subscribe = subscribe;
+			grant.expires = expires;
+			grant
+		}),
+	)
 }
 
 proptest! {

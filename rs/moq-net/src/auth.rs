@@ -58,9 +58,9 @@ mod bench;
 mod tally;
 mod tokens;
 
-pub(crate) use tokens::{Dial, jwt, locate};
 #[cfg(feature = "_fuzz")]
 pub use bench::TokenBench;
+pub(crate) use tokens::{Dial, jwt, locate};
 pub use tokens::{EmptyToken, Token, TokenStatus, TokenWatch, Tokens};
 
 /// Classify malformed AUTH messages separately from transport and local failures.

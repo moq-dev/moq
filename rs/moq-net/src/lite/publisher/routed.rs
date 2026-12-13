@@ -533,13 +533,23 @@ impl Answer {
 			.filter(|id| !removing.contains(id))
 			.filter_map(|id| self.prefixes.get(id))
 			// A pending edit's prefixes are few: as many as fit its one message.
-			.chain(pending.into_iter().flat_map(|request| request.add.iter().map(|(_, prefix)| prefix)));
+			.chain(
+				pending
+					.into_iter()
+					.flat_map(|request| request.add.iter().map(|(_, prefix)| prefix)),
+			);
 		let mut edit = relay::Edit::default();
 		for path in prefixes.filter_map(|prefix| prefix.path.as_ref()) {
 			let wanted = self.narrow(self.regions.as_ref(), path);
 			let reading: BTreeSet<&Path> = route::within_set(&self.reads, path).collect();
-			edit.remove.extend(reading.iter().filter(|read| !wanted.contains(**read)).map(|read| (*read).clone()));
-			edit.add.extend(wanted.into_iter().filter(|read| !reading.contains(read)));
+			edit.remove.extend(
+				reading
+					.iter()
+					.filter(|read| !wanted.contains(**read))
+					.map(|read| (*read).clone()),
+			);
+			edit.add
+				.extend(wanted.into_iter().filter(|read| !reading.contains(read)));
 		}
 		let removed = edit.remove.clone();
 		let added = edit.add.len();
