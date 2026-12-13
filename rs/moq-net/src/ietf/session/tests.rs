@@ -1042,7 +1042,8 @@ async fn a_flood_of_request_streams_yields() {
 /// A late group must reach the dispatch loop and stop with CANCELLED.
 #[kio::test]
 async fn a_group_for_a_retired_alias_is_stopped_with_cancelled() {
-	let (log, result, _unis) = dispatch_uni(Version::Draft18, subgroup_header(Version::Draft18, 7, 0).await, Some(7)).await;
+	let (log, result, _unis) =
+		dispatch_uni(Version::Draft18, subgroup_header(Version::Draft18, 7, 0).await, Some(7)).await;
 
 	assert_eq!(
 		log.stops(),
@@ -1173,7 +1174,8 @@ fn bidi_driver(session: crate::lite::test_transport::ScriptedSession, publish: O
 /// A non-zero subgroup is refused on its own stream, never by closing the session.
 #[kio::test]
 async fn a_non_zero_subgroup_is_stopped_without_closing_the_session() {
-	let (log, result, _unis) = dispatch_uni(Version::Draft18, subgroup_header(Version::Draft18, 7, 1).await, None).await;
+	let (log, result, _unis) =
+		dispatch_uni(Version::Draft18, subgroup_header(Version::Draft18, 7, 1).await, None).await;
 
 	assert_eq!(log.stops(), vec![crate::ietf::error::INTERNAL_ERROR]);
 	assert!(result.is_none(), "one refused subgroup ended the session: {result:?}");

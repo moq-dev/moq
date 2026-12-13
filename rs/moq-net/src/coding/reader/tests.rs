@@ -217,7 +217,10 @@ fn drop_stops_with_cancel() {
 		let log = StopLog::default();
 		drop(Reader::new(Buffered::new(log.clone()), version));
 		assert_eq!(
-			log.stops().iter().map(|&code| version.decode_stream_code(code)).collect::<Vec<_>>(),
+			log.stops()
+				.iter()
+				.map(|&code| version.decode_stream_code(code))
+				.collect::<Vec<_>>(),
 			vec![StreamError::Cancel],
 			"{version:?}"
 		);
