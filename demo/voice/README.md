@@ -112,13 +112,13 @@ On a hosted relay, give the demo a project of its own with no public publish rul
 The worker connects with a long-lived token for the whole demo, signed with a key on that project (re-sign it before it expires):
 
 ```bash
-moq auth sign --key voice.jwk --root <project> --subscribe viewer/voice --publish voice --ttl 90d > worker.jwt
+moq auth sign --key voice.jwk --root <project> --subscribe viewer/voice --publish voice --ttl 90d
 ```
 
 Two project settings go with it:
 
 - A public subscribe rule for `voice/status`, so the page shows capacity before a call.
-- Any per-token session limit at `VOICE_MAX_SESSIONS + 1` or more: the worker opens one relay session per call beside its own.
+- Any per-token session limit at `2 * VOICE_MAX_SESSIONS + 1` or more: the worker holds its own relay session plus two per call (the call transport and the observer that waits for the caller's audio).
 
 ## Checks
 
