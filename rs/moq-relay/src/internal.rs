@@ -1107,7 +1107,7 @@ fn encode_uring(encoder: &mut DescriptorEncoder, workers: &[UringWorker]) -> std
 		),
 		(
 			"moq_relay_uring_tx_oversized",
-			"Data sends refused with EMSGSIZE as too large for the route; MTU probes are not counted.",
+			"Data datagrams refused with EMSGSIZE as too large for the route, counting each GSO segment; MTU probes are not counted.",
 			|snap| snap.tx_oversized,
 		),
 		(

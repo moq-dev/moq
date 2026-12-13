@@ -590,7 +590,11 @@ impl SockShared {
 				tracing::debug!(%err, to = %op.to, "send lost");
 				return;
 			}
-			(Some(libc::EMSGSIZE), Payload::Data) => self.metrics.tx_oversized.add(1),
+			(Some(libc::EMSGSIZE), Payload::Data) => {
+				// A GSO train loses every datagram it carries, as many as it would sent alone.
+				let segment = op.train.and_then(|(_, one)| one.segment).map_or(op.expect, usize::from);
+				self.metrics.tx_oversized.add(op.expect.div_ceil(segment) as u64);
+			}
 			_ => {}
 		}
 		let now = kio::clock::now();

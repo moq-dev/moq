@@ -726,9 +726,10 @@ pub(crate) struct State {
 	/// The endpoint's socket, sent through without keeping it open
 	slot: Arc<Slot>,
 	send_buffer: Vec<u8>,
-	/// We buffer a transmit when the underlying I/O would block, with whether it carries the
-	/// CONNECTION_CLOSE: a close that came after it leaves it an ordinary packet
-	buffered_transmit: Option<(kuic::Transmit, bool)>,
+	/// We buffer a transmit when the underlying I/O would block, with what it carries, classified
+	/// against the MTU it was built for, and whether it carries the CONNECTION_CLOSE: a close
+	/// that came after it leaves it an ordinary packet
+	buffered_transmit: Option<(kuic::Transmit, Payload, bool)>,
 }
 
 impl State {
@@ -768,7 +769,7 @@ impl State {
 
 		loop {
 			// Retry the last transmit, or get a new one.
-			let (t, closes) = match self.buffered_transmit.take() {
+			let (t, payload, closes) = match self.buffered_transmit.take() {
 				Some(buffered) => buffered,
 				None => {
 					self.send_buffer.clear();
@@ -783,8 +784,11 @@ impl State {
 								None => 1,
 								Some(s) => t.size.div_ceil(s), // round up
 							};
+							// Classified now: black-hole detection may lower the MTU before a
+							// blocked retry, which would mistake a data train for a probe.
+							let payload = Payload::of(&t, self.inner.current_mtu());
 							// This transmit carries the CONNECTION_CLOSE the loss owed.
-							(t, owed && !self.inner.owes_close())
+							(t, payload, owed && !self.inner.owes_close())
 						}
 						Poll::Pending => break,
 					}
@@ -792,13 +796,12 @@ impl State {
 			};
 
 			let len = t.size;
-			let payload = Payload::of(&t, self.inner.current_mtu());
 			match self
 				.slot
 				.poll_send(&udp_transmit(&t, &self.send_buffer[..len]), payload, cx)
 			{
 				Poll::Pending => {
-					self.buffered_transmit = Some((t, closes));
+					self.buffered_transmit = Some((t, payload, closes));
 					return Ok(false);
 				}
 				// The datagram is lost, and kuic decides whether the connection survives it.
@@ -945,7 +948,7 @@ impl State {
 	fn check_lost(&mut self, waiter: &kio::Waiter) {
 		if let Poll::Ready(reason) = self.inner.poll_closed(waiter)
 			&& !self.inner.owes_close()
-			&& !self.buffered_transmit.as_ref().is_some_and(|(_, closes)| *closes)
+			&& !self.buffered_transmit.as_ref().is_some_and(|(_, _, closes)| *closes)
 		{
 			self.publish(reason);
 		}

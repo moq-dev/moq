@@ -251,8 +251,8 @@ pub struct Snapshot {
 	/// Times the send-buffer pool became drained at its ceiling and an
 	/// acquisition had to wait. Send-side backpressure.
 	pub tx_stalls: u64,
-	/// Data sends the kernel refused with `EMSGSIZE` as too large for the route, each a lost
-	/// packet. MTU probes, which PLPMTUD expects a narrow route to refuse, are not counted, so
+	/// Datagrams of data sends the kernel refused with `EMSGSIZE` as too large for the route,
+	/// counting each segment of a GSO train, so each is a lost packet. MTU probes, which PLPMTUD expects a narrow route to refuse, are not counted, so
 	/// any rise means packets outgrew the path: a route change or a sizing bug.
 	pub tx_oversized: u64,
 	/// Submission queue entries the kernel accepted.
