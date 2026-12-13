@@ -315,14 +315,15 @@ pub(super) struct Weak {
 }
 
 impl Weak {
-	/// Join the track as a new consumer, unless it already ended.
-	pub(super) fn try_consume(&self, stats: stats::Scope) -> Option<Consumer> {
-		Consumer::join(self.name.clone(), &self.state, stats, Some(DEFAULT_PRIORITY))
+	/// Join the track as a new consumer, unless it already ended. An uncounted one adds
+	/// demand but lists no subscription until its priority is set, as for a peer's lookup.
+	pub(super) fn try_consume(&self, stats: stats::Scope, counted: bool) -> Option<Consumer> {
+		Consumer::join(self.name.clone(), &self.state, stats, Some(DEFAULT_PRIORITY), counted)
 	}
 
 	/// Observe a live track without adding demand; its stream subscription already holds that.
 	pub(super) fn observe(&self, stats: stats::Scope) -> Option<Consumer> {
-		Consumer::join(self.name.clone(), &self.state, stats, None)
+		Consumer::join(self.name.clone(), &self.state, stats, None, false)
 	}
 }
 
@@ -446,6 +447,7 @@ impl Producer {
 			&self.state,
 			stats::Scope::default(),
 			Some(DEFAULT_PRIORITY),
+			true,
 		)
 		.unwrap_or_else(|| Consumer::ended(self.name.clone(), &self.state))
 	}
@@ -646,6 +648,9 @@ pub struct Consumer {
 	// The absolute index of the next datagram to read.
 	cursor: u64,
 	stats: stats::Scope,
+	// Counts this consumer among its track's subscriptions: from the start for a subscriber,
+	// or once its priority is set for an observer or a reader held for a peer's lookup.
+	reading: Option<stats::Reading>,
 	// A wire publisher counts each datagram once the transport takes it, see [`Self::delegate`].
 	delegated: bool,
 }
@@ -654,8 +659,14 @@ pub struct Consumer {
 type Delivered = (Datagram, Option<u64>);
 
 impl Consumer {
-	/// Join a live track, or `None` once it ended.
-	fn join(name: Arc<str>, state: &kio::Shared<State>, stats: stats::Scope, priority: Option<i8>) -> Option<Self> {
+	/// Join a live track, or `None` once it ended, counted among its subscriptions if `counted`.
+	fn join(
+		name: Arc<str>,
+		state: &kio::Shared<State>,
+		stats: stats::Scope,
+		priority: Option<i8>,
+		counted: bool,
+	) -> Option<Self> {
 		let mut guard = state.lock();
 		if guard.end.is_some() {
 			return None;
@@ -668,6 +679,7 @@ impl Consumer {
 			state: state.clone(),
 			slot: Some(slot),
 			cursor,
+			reading: counted.then(|| stats.read_datagrams()),
 			stats,
 			delegated: false,
 		})
@@ -682,6 +694,7 @@ impl Consumer {
 			slot: None,
 			cursor,
 			stats: stats::Scope::default(),
+			reading: None,
 			delegated: false,
 		}
 	}
@@ -695,6 +708,8 @@ impl Consumer {
 	}
 
 	pub(super) fn with_stats(mut self, scope: stats::Scope) -> Self {
+		// Counted on the new scope's track instead.
+		self.reading = self.reading.take().map(|_| scope.read_datagrams());
 		self.stats = scope;
 		self
 	}
@@ -794,6 +809,9 @@ impl Consumer {
 	pub fn set_priority(&mut self, priority: i8) {
 		if let Some(slot) = self.slot {
 			self.state.lock().priorities[slot] = Some(priority);
+			if self.reading.is_none() {
+				self.reading = Some(self.stats.read_datagrams());
+			}
 		}
 	}
 
@@ -811,6 +829,7 @@ impl Consumer {
 			slot,
 			cursor: self.cursor,
 			stats: self.stats.clone(),
+			reading: None,
 			delegated: false,
 		}
 	}
@@ -835,6 +854,7 @@ impl Clone for Consumer {
 			state: self.state.clone(),
 			slot,
 			cursor: self.cursor,
+			reading: self.reading.as_ref().map(|_| self.stats.read_datagrams()),
 			stats: self.stats.clone(),
 			delegated: self.delegated,
 		}

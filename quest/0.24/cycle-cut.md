@@ -46,9 +46,11 @@ before executing it.
   (`git log --no-merges origin/main..origin/release`), with a test of each on
   the candidate.
 - Advance the shared minor with `just version <v>.0` and verify with
-  `just version`. `just version` skips every package `version.json` exempts from the
-  shared minor: check each against its registry by hand, bump any that changed past
-  its newest published version, and raise its workspace requirement to match.
+  `just version`. `just version` skips every package off the shared minor (`version.json`
+  `exemptions` and `groups`): check each against its registry by hand, move a
+  broken group together with `just version --group <group> <minor>`, bump any
+  changed exempt package past its newest published version, and raise each
+  workspace requirement to match.
   Regenerate `rs/Cargo.nix` with `just rs cargo-nix`.
 - List every package the cut publishes that its registry does not have yet.
   New crates first-publish through release-plz on `release` with the

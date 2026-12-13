@@ -26,6 +26,7 @@ mod stream_code;
 mod stream_limits;
 mod subscription_end_integrity;
 mod tokens;
+mod track_stats;
 mod unannounce;
 mod worker;
 

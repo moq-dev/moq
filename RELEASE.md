@@ -11,7 +11,7 @@ While `phase` is `additive`, Nightly runs `just api-diff --deny` on `main` and t
 
 - Before queueing any PR into `release` (a release cut, a backport, or a `release-plz` patch), confirm that `main`'s `quest/0/` holds no quest (besides its `README.md`).
 - Smoke clients call only the latest published APIs. A release cut updates `test/smoke/clients` to the APIs being published, then verifies the affected smoke lanes.
-- A release is cut by hand: a PR merging `main` into `release`, with a merge commit. After the pre-cut merge of `release` into `main`, run `just version 0.22.0` on `main` for the first shared cut, or the next shared minor for a later breaking cut. Commit the resulting versions and lockfiles before opening the cut PR. Run `just version` to check them.
+- A release is cut by hand: a PR merging `main` into `release`, with a merge commit. After the pre-cut merge of `release` into `main`, run `just version 0.22.0` on `main` for the first shared cut, or the next shared minor for a later breaking cut, plus `just version --group <group> <minor>` for each version group a member broke, then `just rs cargo-nix`. Commit the resulting versions and lockfiles before opening the cut PR. Run `just version` to check them.
 - A breaking cut first writes, on `main`, each changed package's version-transition section in its `MIGRATE.md` (`## 0.3 -> 0.4`), the only `MIGRATE.md` edit `just check` allows (`sh/migrate.sh` accepts edits inside a version section `release` doesn't have yet, so fixes land until the cut ships it, and refuses edits to published ones), from the migration audit: the `!` subjects since the `release` merge base, each of those PRs' Impact section, the API diff, and a manual pass over what the API diff cannot see: the diff of the hand-written binding wrappers (`py/moq-rs`, `kt/moq`, `go/wrapper`, `swift`, `cpp/moq`) and of each binary's flags, env vars, config keys, NixOS options, and GStreamer properties.
 - Suggest a `release` backport for any serious bug fix (crash, security, data loss, broken interop), whether found on `main` or reported against a release. Land it on `main` first, then port it onto `release` as a separate PR that keeps the published API, so it ships as a patch. A backport quest or PR names "the next release", never a version number, since the `release` bump can land first. From the next cut on, every PR into `release`, the cut included, lands through its merge queue as a merge commit, and the queue's build runs `just gate` and `just api-diff`. The API diff runs with `--deny` for a backport or release-plz PR, so it refuses one that changes the published API. Run both locally before pushing a backport. The queue checks only Linux: run `just rs features` for a backport touching Cargo features or code behind a `cfg(feature)`, and dispatch `platform.yml` on its branch for one touching macOS or Windows code. Queue backports only once every package the last cut bumped is published, since the API diff's Rust and FFI baselines are the published releases. The cut, whose head is on `main`, gets `--deny` only while `phase` is `additive`; otherwise its diff only reports. Open it from a branch pinned at the candidate SHA (such as `cut/0.22.0`), not from `main`: each landing on `main` would move its head and drop it from the queue. Pin the cut to a `main` commit, never a cherry-pick: the queue's API diff treats a head that isn't on `main` as a backport and denies the cut's breaks. Before queueing it, read passing Nightly, TS, and Video runs at the candidate SHA (dispatch any that didn't run there). Interop is signal only: read its newest run covering the candidate for context, not as a gate. Until the next cut merges `main` into it, `release` has neither recipe nor the queue workflow but keeps its own `check.yml` and `release-gate.yml`, so a backport relies on those `Check` and `Release gate` runs instead. The cut removes them and brings the queue workflows, so before queueing it, the `release` ruleset swaps those required checks for the merge queue and its `Merge queue / CI` context, and the cut is the first PR to land through it.
 - A bench-only backport ports `main`'s benchmarks onto `release`, so a pairing against `release` (`BENCH_BASE=origin/release just gh nightly <group>` for each Rust bench group, which names every target and feature) compares them. It carries only benchmarks and their harness: bench targets, bench-only dev-dependencies, and `bench/`. It changes no shipped code, and it shims locally any API that `release` lacks, keeping each case's ID the same as on `main`. A case that measures code `release` doesn't have is left out, and the PR lists it. Merging one makes release-plz propose patch bumps for the crates it touches, though no shipped code changed.
@@ -30,12 +30,24 @@ Releases are cut separately; bump only when asked. Every published MoQ package
 shares one minor across ecosystems. The first shared cut is `0.22.0`; every
 later breaking cut advances the minor together, including unchanged
 packages, and an additive cut publishes patches under the current minor. Patch
-versions stay independent per package, including Rust: release-plz has no
-`version_group`.
+versions stay independent per package, including Rust: `.release-plz.toml`
+sets no `version_group`, which republishes a group on every release once one
+member has a dependency the others lack.
 
-`kio`, `kio-macros`, `kongest`, `kuic`, `kuic-sock`, `qmux`, and npm `@moq/qmux` keep
-their own version lines, since a generic crate's version should move with its
-own changes, not with MoQ's API cuts; `@moq/signals` joins the shared minor.
+`kio`, `kio-macros`, `kixel-net`, `kongest`, `kuic`, `kuic-sock`, `qmux`, and npm `@moq/qmux` are
+off the shared minor, since a generic crate's version should move with its own
+changes, not with MoQ's API cuts; `@moq/signals` joins the shared minor.
+Crates off the shared minor that ship as one library form a Rust group in
+`version.json` (`groups.rust`) that shares its own minor, with independent
+patches: `kuic`, `kuic-sock`, and `kongest` form `kuic`; `kio` and `kio-macros`
+form `kio`. Group membership alone takes a crate off the shared minor, so
+`exemptions` lists only crates in no group, and `just version` rejects a
+grouped crate listed there too. When one member breaks,
+set the whole group's next minor on `main` before the cut (`just version --group kuic 0.2.0`); `just version` rejects a group whose minors differ.
+The target may equal the newest member's minor, which moves only the members behind it.
+When several groups have drifted, repair them one `--group` run at a time, in any order: each run
+still applies every other check and rolls back on any failure, except that another group's drift,
+with its versions exactly as found, may remain (it is printed). Plain `just version` still rejects it until repaired.
 moq-dev/kodecs publishes `kodecs-opus` on its own version line too. New experiments start at `0.0.x`.
 A published library's normal or build dependency on an experimental package
 in the same ecosystem promotes that package into the shared minor, including
@@ -49,13 +61,14 @@ workspace's and those of tracked projects outside it, without resolving
 unrelated dependencies. It also advances Python and Kotlin
 bindings requirements to the cut's minor while allowing independent patches.
 Rust requirements are updated by
-`release-plz set-version`; disposable changelogs keep published history intact.
-The recipe records the shared minor and named exemptions in `version.json`,
+`release-plz set-version` with changelog updates off, so published history stays intact.
+The recipe records the shared minor, named exemptions, and groups in `version.json`,
 which also holds the cycle's `phase` (see [Releases](#releases)); the check
 accepts `null`, `additive`, or `breaking`, and `null` disables the phase's
 API-diff enforcement.
-`just version` checks it on every `just check` and `just ci`; enforcement is
-disabled while its minor is `null`, until the cut runs the recipe. Once active,
+`just version` checks it on every `just check` and `just ci`. Version groups are
+always enforced; the shared minor is enforced only once the cut runs the recipe,
+not while its minor is `null`. Once active,
 the check rejects minor drift, unpromoted dependencies, stale exemptions, and
 mismatched npm/Python lock entries, and stale bindings requirements.
 

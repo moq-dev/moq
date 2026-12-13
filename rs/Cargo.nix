@@ -15522,7 +15522,7 @@ rec {
       };
       "kio-macros" = rec {
         crateName = "kio-macros";
-        version = "0.1.0";
+        version = "0.7.0";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -21543,6 +21543,7 @@ rec {
           {
             name = "moq-shaper";
             packageId = "moq-shaper";
+            features = [ "test" ];
           }
           {
             name = "moq-tokio";
@@ -45424,9 +45425,9 @@ rec {
       };
       "rustls-pki-types" = rec {
         crateName = "rustls-pki-types";
-        version = "1.15.1";
+        version = "1.16.0";
         edition = "2021";
-        sha256 = "15hakk4pcvr5278cazgw9qf2r7gdg09rg5pivbyd3dbyih12aj9g";
+        sha256 = "1yv38vs71zaxmmx8cx0w8gm0sgi5yn96bzqw3z3dh1kvvvvkabqh";
         libName = "rustls_pki_types";
         dependencies = [
           {
