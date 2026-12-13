@@ -22,6 +22,15 @@ pub(crate) fn depth(config: &VideoConfig) -> crate::Result<Option<usize>> {
 	Ok(Some(usize::from(reorder)))
 }
 
+/// The lower bound on a group's leading decode times.
+#[derive(Clone, Copy)]
+pub(crate) enum Floor {
+	/// The first tick available on this timeline.
+	At(i128),
+	/// The preceding stream can still advance, so leave only one tick per leading frame.
+	Pending,
+}
+
 /// One group's decode clock, at its rendition's declared reorder depth.
 ///
 /// The n-th frame of a group in decode order decodes at the group's (n - depth)-th presentation
@@ -68,7 +77,7 @@ pub(crate) struct DeclaredClock<T> {
 	/// The previous group's least step between presentation slots, if it released two.
 	prior_step: Option<u64>,
 	/// The least DTS the caller can carry, for the leading frames to fit above.
-	floor: Option<i128>,
+	floor: Option<Floor>,
 	/// The last presentation slot released.
 	last_slot: Option<u64>,
 	/// The least step between the presentation slots released.
@@ -133,8 +142,8 @@ impl<T> DeclaredClock<T> {
 		}
 	}
 
-	/// Keep the leading frames at or above DTS `floor` where they fit, at a step of at least a tick.
-	pub(crate) fn floor(&mut self, floor: i128) {
+	/// Constrain the leading frames before releasing the first one.
+	pub(crate) fn floor(&mut self, floor: Floor) {
 		self.floor = Some(floor);
 	}
 
@@ -169,7 +178,8 @@ impl<T> DeclaredClock<T> {
 				.unwrap_or(1),
 		};
 		let step = match self.floor {
-			Some(floor) if depth > 0 => {
+			Some(Floor::Pending) => 1,
+			Some(Floor::At(floor)) if depth > 0 => {
 				let fit = (i128::from(earliest) - floor) / depth;
 				u64::try_from(fit).unwrap_or(0).min(step)
 			}
@@ -503,7 +513,7 @@ mod tests {
 	fn a_floor_narrows_the_leading_step() {
 		let read = |floor: i128| {
 			let mut clock = DeclaredClock::new(2);
-			clock.floor(floor);
+			clock.floor(Floor::At(floor));
 			let mut out = Vec::new();
 			for pts in PYRAMID.map(|place| 100 + place * FRAME) {
 				clock.push((), pts, at(pts)).unwrap();

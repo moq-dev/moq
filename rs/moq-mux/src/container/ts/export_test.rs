@@ -1380,6 +1380,15 @@ async fn export_declared_reorder_decodes_each_group_from_its_frames() {
 /// frames apart: DTS never steps back on the PID.
 #[tokio::test(start_paused = true)]
 async fn a_track_taking_over_a_pid_decodes_after_the_one_before() {
+	pid_takeover(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pid_takeover_reads_the_new_group_before_the_old_tail() {
+	pid_takeover(true).await;
+}
+
+async fn pid_takeover(backpressured: bool) {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
 	let mut catalog = crate::catalog::Producer::new(
@@ -1426,20 +1435,37 @@ async fn a_track_taking_over_a_pid_decodes_after_the_one_before() {
 
 	let old = rendition("a");
 	write(&old, &[0, 160, 80, 40, 120]);
-	write(&old, &[200, 360, 280, 240, 320]);
+	let tail = &[200, 360, 280, 240, 320];
 	let mut export = open_ts(
 		crate::source::announced(&consumer).await,
 		crate::catalog::CatalogFormat::Hang,
 		RECORDING_MAX_AGE,
 	)
 	.await
-	.unwrap()
-	.with_replay();
-	let mut frames = drain_frames(&mut export).await;
-	let new = rendition("b");
-	write(&new, &[400, 560, 480, 440, 520]);
+	.unwrap();
+	let mut frames = poll_frames(&mut export);
+	let mut replace = || {
+		let new = rendition("b");
+		write(&new, &[400, 560, 480, 440, 520]);
+		new
+	};
+	let (new, _old) = if backpressured {
+		// Read the replacement before the old track can supply its tail, without advancing
+		// to the replacement's departure (which would retire the old track).
+		let new = replace();
+		frames.extend(poll_frames(&mut export));
+		write(&old, tail);
+		(new, old.finish().unwrap())
+	} else {
+		write(&old, tail);
+		let finished = old.finish().unwrap();
+		frames.extend(poll_frames(&mut export));
+		let new = replace();
+		frames.extend(poll_frames(&mut export));
+		(new, finished)
+	};
 	write(&new, &[600, 760, 680, 640, 720]);
-	let (_old, _new) = (old.finish().unwrap(), new.finish().unwrap());
+	let _new = new.finish().unwrap();
 	catalog.finish().unwrap();
 	let (rest, end) = drain_to_end(&mut export).await;
 	end.unwrap();
@@ -1451,6 +1477,12 @@ async fn a_track_taking_over_a_pid_decodes_after_the_one_before() {
 	// Signed, so the first group's leading frames, wrapped below zero, sort first.
 	let dts: Vec<i64> = (timing.iter()).map(|&(_, dts)| ((dts << 31) as i64) >> 31).collect();
 	assert!(dts.is_sorted_by(|a, b| a < b), "DTS stepped back on the PID: {dts:?}");
+	if backpressured {
+		assert_eq!(&dts[10..13], &[35998, 35999, 36000]);
+	} else {
+		assert_eq!(&dts[10..13], &[25202, 30601, 36000]);
+	}
+	assert_eq!(&dts[15..18], &[46800, 50400, 54000]);
 }
 
 /// Open-GOP leading pictures an export trims, because it started at their group, still take

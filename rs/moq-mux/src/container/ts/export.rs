@@ -47,7 +47,7 @@ use crate::codec::annexb::InBandCodec;
 use crate::codec::video::{Hrd, Reorder};
 use crate::codec::{aac, annexb, opus};
 use crate::container::consumer::Event;
-use crate::container::declared::DeclaredClock;
+use crate::container::declared::{DeclaredClock, Floor};
 use crate::container::decode::{DecodeClock, MAX_REORDER, Settle};
 use crate::container::{ExportSource, Frame};
 use crate::jitter::{self, Arrival, Push};
@@ -430,10 +430,9 @@ struct Track {
 	/// The last frame's decode time, its jitter buffer key ([`Self::release_key`]) and the PES
 	/// it may share.
 	released: Option<(Timestamp, Timestamp, Option<PesStart>)>,
-	/// The restart count and signed DTS of the last video frame queued, or of the stream whose PID
-	/// it waits for, which a declared group's leading frames decode after on the same timeline,
-	/// whichever clock or source it came from.
-	last_dts: Option<(u64, i128)>,
+	/// The earliest next video DTS, inherited from the previous PID holder
+	/// until this track queues its first video frame.
+	decode_floor: Floor,
 }
 
 /// Whether a track still reads its source.
@@ -492,7 +491,7 @@ impl Track {
 			padded: false,
 			pack: None,
 			released: None,
-			last_dts: None,
+			decode_floor: Floor::At(0),
 		}
 	}
 
@@ -512,6 +511,7 @@ impl Track {
 			// on the timeline left behind, no longer marks what leads it.
 			self.release(name, jitter, true)?;
 			self.restart = pending.restart;
+			self.decode_floor = Floor::At(0);
 			self.clock = DecodeClock::default();
 			// The step changes the timeline, not the group's declared reorder bound.
 			self.declared = self.declared.take().map(DeclaredClock::restart);
@@ -871,8 +871,7 @@ impl Track {
 		if let Some(mut clock) = self.declared.take() {
 			// Leading frames fit at or past zero, which the schedule starts from, and after the
 			// last DTS on this timeline.
-			let last = (self.last_dts).and_then(|(restart, dts)| (restart == self.restart).then_some(dts + 1));
-			clock.floor(last.unwrap_or(0).max(0));
+			clock.floor(self.decode_floor);
 			let released = (|| {
 				while let Some((item, dts, pts)) = clock.pop(flush)? {
 					let Some((mut pending, description)) = item else {
@@ -937,7 +936,7 @@ impl Track {
 		} = pending;
 		if matches!(self.kind, Kind::Video(_)) {
 			let ticks = dts.unwrap_or_else(|| i128::from(to_ticks(frame.timestamp)));
-			self.last_dts = Some((restart, ticks));
+			self.decode_floor = Floor::At((ticks + 1).max(0));
 		}
 		let dts = dts.filter(|&dts| dts != i128::from(to_ticks(frame.timestamp)));
 		let decode = dts
@@ -2509,17 +2508,27 @@ where
 	/// keyframe that carries the parameter sets. [`ExportSource`] has already transformed
 	/// Annex-B input into length-prefixed form and resolved the avcC/hvcC.
 	fn fill(&mut self, waiter: &kio::Waiter) -> crate::Result<()> {
-		// A track waiting on a PID a dropped stream still drains on ([`Self::list`]) decodes after
-		// that stream's last frame, so its first group's leading frames never step DTS back there.
-		if self.program.tracks.values().any(|track| !track.listed) {
-			let held: Vec<(u16, i128)> = (self.program.tracks.values())
+		// A live holder may read its tail after the replacement has fixed its first DTS.
+		// Only a stopped holder has a final floor. Once the replacement queues a frame,
+		// its own clock governs the rest of the group and every group after it.
+		let tracks = &mut self.program.tracks;
+		if self.program.psi.is_some() && tracks.values().any(|track| !track.listed && track.released.is_none()) {
+			let held: HashMap<_, _> = tracks
+				.values()
 				.filter(|track| track.listed)
-				.filter_map(|track| Some((track.pid, track.last_dts?.1)))
+				.map(|track| {
+					let floor = match track.read {
+						Read::Live => Floor::Pending,
+						_ => track.decode_floor,
+					};
+					(track.pid, floor)
+				})
 				.collect();
-			for track in self.program.tracks.values_mut().filter(|track| !track.listed) {
-				if let Some(&(_, dts)) = held.iter().find(|(pid, _)| *pid == track.pid) {
-					let own = (track.last_dts).filter(|&(restart, _)| restart == track.restart);
-					track.last_dts = Some((track.restart, own.map_or(dts, |(_, own)| own.max(dts))));
+			for track in tracks.values_mut().filter(|track| !track.listed) {
+				if track.released.is_none()
+					&& let Some(&floor) = held.get(&track.pid)
+				{
+					track.decode_floor = floor;
 				}
 			}
 		}

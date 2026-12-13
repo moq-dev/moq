@@ -38,7 +38,7 @@ use super::{
 };
 use crate::catalog::Stream;
 use crate::container::consumer::Event;
-use crate::container::declared::DeclaredClock;
+use crate::container::declared::{DeclaredClock, Floor};
 use crate::container::{ExportSource, Frame};
 use moq_net::stats::Bill;
 
@@ -298,7 +298,7 @@ impl FlvTrack {
 		let released = (|| {
 			// The leading frames fit at or past the tag clock's zero and above the track's last tag.
 			let floor = self.last_dts.map_or(0, |last| i128::from(last) + 1);
-			clock.floor(floor - i128::from(shift));
+			clock.floor(Floor::At(floor - i128::from(shift)));
 			while let Some(((mut arrival, record, bill), dts, pts)) = clock.pop(flush)? {
 				// A tie the clock moved presents on the tick it moved to.
 				if arrival.item.timestamp.as_millis()? != u128::from(pts) {
