@@ -7462,7 +7462,7 @@ async fn lite07_placed_join_leaves_older_history() {
 	write_group(&mut track, 0, 0);
 	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 	assert_eq!(run.children.iter().next().unwrap().policy.priority, 7);
-	track.answer_join(None, None, Some(5), Duration::from_secs(10));
+	track.answer_join(0, None, None, Some(5), Duration::from_secs(10));
 	run.update(lite07_add(
 		&run,
 		&[(0, ranges[0]), (1, ranges[1])],

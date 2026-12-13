@@ -2259,7 +2259,7 @@ test("lite draft-07: an edge answered just before the loop parks answers its ran
 			return known;
 		};
 		// Wakes the parked loop with nothing for this subscription.
-		hooks.answerJoin(sub.track, 1_000, undefined, 0n, NO_MAX_DELAY);
+		hooks.answerJoin(sub.track, 0n, 1_000, undefined, 0n, NO_MAX_DELAY);
 		for (let i = 0; i < 10; i++) await flush();
 		if (!answered || !("start" in answered)) throw new Error("expected SUBSCRIBE_START");
 		expect(answered.start.id).toBe(0n);

@@ -45,11 +45,13 @@ pub(super) struct Upstream {
 	/// asks its upstream with a range of its own (see [`Subscriptions::asks`](demand::Subscriptions::asks)). Replaced whole as
 	/// the ranges change, so it holds at most one entry per time asked from.
 	pub(super) time_starts: BTreeMap<u64, TimeStart>,
-	/// How the upstream publisher answered the newest of a lite-07 copy's live wire ranges
-	/// asking each live join, by its lag and end: only that answer places a reader's join, the
-	/// live edge being the upstream's (see [`Subscriptions::joins`](demand::Subscriptions::joins)). Holds only the joins its
-	/// live ranges still ask.
-	pub(super) join_answers: BTreeMap<(Option<Duration>, Option<u64>), JoinAnswer>,
+	/// How the upstream publisher answered each of a lite-07 copy's live wire ranges asking a
+	/// live join, by the join's lag and end, then the range's Range ID: only those answers place
+	/// a reader's join, the live edge being the upstream's (see
+	/// [`Subscriptions::joins`](demand::Subscriptions::joins)). Ranges asking one join under
+	/// different maxes answer for different readers, so none replaces another's. Holds only the
+	/// live ranges still asking.
+	pub(super) join_answers: BTreeMap<(Option<Duration>, Option<u64>), BTreeMap<u64, JoinAnswer>>,
 	/// Counts changes to how a time start is placed other than by groups arriving or drops:
 	/// `time_starts`, `anchors`, and `starts_at_keys`. See [`Unplaced::mark`].
 	pub(super) placing: u64,

@@ -1274,25 +1274,27 @@ interface Hooks {
 	 */
 	timeStarts: (producer: Producer, starts: Iterable<readonly [bigint, bigint | undefined]>) => void;
 	/**
-	 * Record how the upstream publisher answered a range of a lite-07 copy asking the live join `min`
-	 * milliseconds behind the live edge through the time `end`: at group `start`, or undefined for
-	 * nothing to deliver, asked under at most `budget` milliseconds ({@link NO_MAX_DELAY} for no
-	 * limit). It replaces the join's earlier answer, and places every reader of that join that began
+	 * Record how the upstream publisher answered the range `id` of a lite-07 copy asking the live join
+	 * `min` milliseconds behind the live edge through the time `end`: at group `start`, or undefined
+	 * for nothing to deliver, asked under at most `budget` milliseconds ({@link NO_MAX_DELAY} for no
+	 * limit). It replaces that range's earlier answer, and places every reader of that join that began
 	 * waiting before now, within the budget. Returns the tick it was recorded at. Mirrors the Rust
 	 * `track::Producer::answer_join`; assigned by `track.ts`.
 	 */
 	answerJoin: (
 		producer: Producer,
+		id: bigint,
 		min: number | null,
 		end: bigint | undefined,
 		start: bigint | undefined,
 		budget: number,
 	) => number;
 	/**
-	 * Forget the answers of the live joins `keep` rejects: no live range asks them, so no reader waits
-	 * on them. Mirrors the Rust `track::Producer::retain_joins`; assigned by `track.ts`.
+	 * Forget the answers of the ranges `keep` rejects, by Range ID and the live join each answered: no
+	 * live range asks that join under that ID any more, so its answer is no subscriber's to judge.
+	 * Mirrors the Rust `track::Producer::retain_joins`; assigned by `track.ts`.
 	 */
-	retainJoins: (producer: Producer, keep: (min: number | null, end: bigint | undefined) => boolean) => void;
+	retainJoins: (producer: Producer, keep: (id: bigint, min: number | null, end: bigint | undefined) => boolean) => void;
 	/** Mint a track {@link Request}; assigned by `track.ts`. */
 	makeRequest: (options: TrackRequestOptions) => Request;
 	/**

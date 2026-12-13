@@ -5636,7 +5636,7 @@ fn a_received_copy_takes_an_answer_landing_after_its_end() {
 	producer.finish_at(Position::group(2)).unwrap();
 	assert_eq!(drain_groups(&mut reader), Vec::<u64>::new(), "waits on its upstream");
 
-	producer.answer_join(None, None, Some(0), Duration::ZERO);
+	producer.answer_join(0, None, None, Some(0), Duration::ZERO);
 	assert_eq!(drain_groups(&mut reader), vec![0]);
 }
 
@@ -5672,7 +5672,7 @@ fn a_placed_join_waits_on_an_unanswered_one_to_start() {
 		"waits on the answer"
 	);
 
-	producer.answer_join(Some(Duration::ZERO), None, Some(0), Duration::ZERO);
+	producer.answer_join(0, Some(Duration::ZERO), None, Some(0), Duration::ZERO);
 	assert!(reader.poll_start(&kio::Waiter::noop()).is_ready());
 	assert_eq!(starts(&mut reader), vec![Some(0), Some(0)]);
 }
@@ -5857,8 +5857,8 @@ fn a_received_copy_places_a_live_join_only_from_its_upstreams_answer() {
 	);
 
 	// Upstream answers each join where its live edge was.
-	producer.answer_join(Some(Duration::ZERO), None, Some(9), Duration::MAX);
-	producer.answer_join(Some(Duration::from_millis(2)), None, Some(7), Duration::MAX);
+	producer.answer_join(0, Some(Duration::ZERO), None, Some(9), Duration::MAX);
+	producer.answer_join(0, Some(Duration::from_millis(2)), None, Some(7), Duration::MAX);
 	write_group(&producer, 7);
 	assert_eq!((placed(&mut live), placed(&mut behind)), (Some(9), Some(7)));
 	let mut groups = drain_groups(&mut behind);
@@ -5871,7 +5871,7 @@ fn a_received_copy_places_a_live_join_only_from_its_upstreams_answer() {
 	let mut later = producer.subscribe(join(2));
 	assert_eq!(placed(&mut later), None);
 	assert_eq!(asked(&producer), [(Some(Duration::from_millis(2)), None)]);
-	producer.answer_join(Some(Duration::from_millis(2)), None, Some(9), Duration::MAX);
+	producer.answer_join(0, Some(Duration::from_millis(2)), None, Some(9), Duration::MAX);
 	assert_eq!(placed(&mut later), Some(9));
 	assert_eq!(placed(&mut behind), Some(7), "an earlier reader stays where it started");
 }
@@ -5919,7 +5919,7 @@ fn a_live_join_takes_the_answer_its_cache_ceiling_capped() {
 		// comes back under the ceiling.
 		let mut group = producer.create_empty(group::Info { start: 3513 }).unwrap();
 		let mut live = producer.clone();
-		live.answer_join(Some(Duration::ZERO), None, Some(3513), ceiling);
+		live.answer_join(0, Some(Duration::ZERO), None, Some(3513), ceiling);
 		live.report_edge(3513);
 		live.set_live(Some(Position { group: 3513, frame: 0 }), Some(true), Some(3513))
 			.unwrap();
@@ -5949,7 +5949,7 @@ fn a_copy_edited_with_a_readers_tick_places_from_an_earlier_answer() {
 
 	// The reader added its join, then the copy's upstream answered it.
 	let added = demand::join_tick();
-	producer.answer_join(lag, None, Some(9), Duration::MAX);
+	producer.answer_join(0, lag, None, Some(9), Duration::MAX);
 	let edit = Edit {
 		placed: Default::default(),
 		retire: Vec::new(),
@@ -6019,7 +6019,7 @@ fn a_received_copy_shares_a_join_answer_within_its_budget() {
 	);
 
 	// An answer judged under a narrower max places only the readers within it.
-	producer.answer_join(Some(Duration::from_millis(2)), None, Some(7), second_budget);
+	producer.answer_join(0, Some(Duration::from_millis(2)), None, Some(7), second_budget);
 	assert_eq!(
 		[placed(&mut first), placed(&mut second), placed(&mut wider)],
 		[Some(7), Some(7), None]
@@ -6029,7 +6029,7 @@ fn a_received_copy_shares_a_join_answer_within_its_budget() {
 		budgets.iter().map(|join| join.budget).collect::<Vec<_>>(),
 		[Duration::MAX]
 	);
-	producer.answer_join(Some(Duration::from_millis(2)), None, Some(7), Duration::MAX);
+	producer.answer_join(0, Some(Duration::from_millis(2)), None, Some(7), Duration::MAX);
 	assert_eq!(placed(&mut wider), Some(7));
 }
 
@@ -6085,7 +6085,7 @@ fn a_received_copy_keeps_a_join_answer_past_its_declared_end() {
 			max: Some(Duration::from_secs(1)),
 		})]);
 		let mut reader = producer.subscribe(join.clone());
-		producer.answer_join(min, None, Some(4000), Duration::from_secs(1));
+		producer.answer_join(0, min, None, Some(4000), Duration::from_secs(1));
 		// An end past the groups held, still owed the ones between.
 		producer.finish_at(Position::group(7001)).unwrap();
 		write_group(&producer, 4000);
@@ -6116,7 +6116,7 @@ fn a_received_copy_keeps_an_empty_join_answer_past_its_declared_end() {
 		..Default::default()
 	}]);
 	let mut reader = producer.subscribe(join);
-	producer.answer_join(min, Some(500), None, Duration::MAX);
+	producer.answer_join(0, min, Some(500), None, Duration::MAX);
 	// An end past the groups held, still owed the ones between.
 	producer.finish_at(Position::group(7001)).unwrap();
 	write_group(&producer, 1000);
@@ -6148,7 +6148,7 @@ fn a_received_copy_delivers_nothing_for_a_join_answered_empty() {
 		.with_max(None);
 	let mut reader = producer.subscribe(join);
 	assert!(reader.resolved_range(0).is_none());
-	producer.answer_join(min, Some(500), None, Duration::MAX);
+	producer.answer_join(0, min, Some(500), None, Duration::MAX);
 	assert!(reader.resolved_range(0).is_some());
 	assert!(reader.poll_start(&kio::Waiter::noop()).is_ready());
 	assert_eq!(drain_groups(&mut reader), Vec::<u64>::new());
@@ -23398,8 +23398,8 @@ fn a_stale_run_from_a_hole_settles_its_part_in_a_later_range() {
 	};
 	let mut reader = producer.subscribe(Subscription::default().with_ranges([join(1000, Some(3)), join(2, None)]));
 	// Placed by the upstream at 0 through 3, and from 10 on.
-	producer.answer_join(Some(Duration::from_secs(1)), Some(3), Some(0), budget);
-	producer.answer_join(Some(Duration::from_millis(2)), None, Some(10), budget);
+	producer.answer_join(0, Some(Duration::from_secs(1)), Some(3), Some(0), budget);
+	producer.answer_join(0, Some(Duration::from_millis(2)), None, Some(10), budget);
 	producer.give_up(5..12, Hole::stale(budget));
 	let waiter = kio::Waiter::noop();
 	assert_eq!(reader.poll_drop(&waiter), Poll::Ready((10..12, Hole::stale(budget))));
@@ -27809,7 +27809,7 @@ fn ended_before_answered<R>(
 		!producer.modify().unwrap().is_complete(),
 		"the end alone completes nothing"
 	);
-	producer.answer_join(lag, None, Some(10), Duration::MAX);
+	producer.answer_join(0, lag, None, Some(10), Duration::MAX);
 	producer.start_resolved(10).unwrap();
 	assert!(woken.take(), "the answer wakes the read");
 	assert!(!producer.modify().unwrap().is_complete(), "nor does the answer");
