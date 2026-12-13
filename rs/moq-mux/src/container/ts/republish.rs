@@ -349,6 +349,7 @@ mod tests {
 	/// input is split, the next identity reads it from the step on.
 	#[test]
 	fn a_switch_republishes_under_a_new_identity_with_the_rate() {
+		let _clock = crate::clock::mock();
 		let open = || {
 			let origin = crate::source::produce_origin();
 			Republish::new(
@@ -521,6 +522,7 @@ mod tests {
 	/// out, republishes rather than failing: only the last identity has to declare a track.
 	#[test]
 	fn a_switch_before_the_first_catalog_republishes() {
+		let _clock = crate::clock::mock();
 		// 1.5 s of input, then the step, all in one chunk.
 		let mut data = CLIP[..400 * 188].to_vec();
 		data.extend(shift(CLIP, |_| -SWITCH));
@@ -544,6 +546,7 @@ mod tests {
 	/// The new PAT resolves a switch even when none of the old clock or media PIDs return.
 	#[test]
 	fn a_pid_changing_switch_republishes_on_decode() {
+		let _clock = crate::clock::mock();
 		let origin = crate::source::produce_origin();
 		let mut republish = Republish::new(
 			origin,
@@ -620,6 +623,7 @@ mod tests {
 	/// Input that ends before declaring a track fails, and nothing was announced.
 	#[test]
 	fn an_input_with_no_track_fails_unannounced() {
+		let _clock = crate::clock::mock();
 		let origin = crate::source::produce_origin();
 		let republish = Republish::new(
 			origin,

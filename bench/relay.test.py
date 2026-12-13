@@ -176,10 +176,14 @@ def bind_tcp_and_udp_on_one_port(sockets):
 
 @unittest.skipUnless(sys.platform == "linux", "relay process metrics require Linux")
 class PortOwnership(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.xtask = os.environ.get("BENCH_XTASK") or subprocess.check_output([ROOT / "sh/xtask"], text=True).strip()
+
     def run_shell(self, script, directory, relay, **env):
         process = subprocess.Popen(
             ["bash", "-c", script, "test", str(ROOT), str(directory), str(relay)],
-            env=dict(os.environ, **env),
+            env=dict(os.environ, BENCH_XTASK=self.xtask, **env),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

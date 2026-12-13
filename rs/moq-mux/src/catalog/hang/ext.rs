@@ -21,6 +21,7 @@ struct Scte35 {
 
 #[test]
 fn extension_roundtrip() {
+	let _clock = crate::clock::mock();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let config = crate::catalog::Config::default().with_catalog(Catalog::<Scte35Ext>::default());
 	let mut producer = crate::catalog::Producer::new(&mut broadcast, config).unwrap();
@@ -47,6 +48,7 @@ fn extension_roundtrip() {
 
 #[test]
 fn untyped_extra_roundtrip() {
+	let _clock = crate::clock::mock();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let config = crate::catalog::Config::default().with_catalog(Catalog::<Extra>::default());
 	let mut producer = crate::catalog::Producer::<Extra>::new(&mut broadcast, config).unwrap();

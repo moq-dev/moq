@@ -677,6 +677,13 @@ impl kio::Task for PresentToken {
 			if let PresentState::Run { stream, .. } = std::mem::replace(&mut self.state, PresentState::Done) {
 				stream.writer.abort(&Error::Stream(crate::StreamError::Cancel));
 			}
+			// The session is ending, which took the stream with it: no verdict on the token.
+			// The driver's close ends every token with the real reason; ending it here would
+			// first empty the union, and a broadcast judged on that wakeup would read as
+			// published outside the grant.
+			if self.session.poll_ending(&kio::Waiter::noop()).is_ready() {
+				return Poll::Ready(());
+			}
 			let err = match err {
 				// A peer that predates AUTH resets a stream type it does not know, and one
 				// that takes no tokens in band refuses the same way: either way, before any

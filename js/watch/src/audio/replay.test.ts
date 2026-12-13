@@ -257,15 +257,17 @@ describe("replay against the shared clock", () => {
 		expect(accelerated).toBe(0);
 	});
 
-	// The stretch raises no target, so the flushes still underrun, but what arrives late plays and is
-	// caught up by speeding up, where a zero stretch skips it.
+	// The stretch raises no target, but what arrives late plays where a zero stretch skips it. Each
+	// flush's peak never lasts to the next one's trough, so the playhead settles behind the clock by
+	// what the flushes need rather than speeding up into the next trough.
 	it("keeps the audio a fixed target short of the spread receives late, where a zero stretch skips it", async () => {
 		const off = await lag(flushed, { ...fixed, stretch: 0 }, SETTLED);
 		const on = await lag(flushed, fixed, SETTLED);
 		// A zero stretch skips over a third of the audio; the stretch skips only the backlog it joins on.
 		expect(off.trimmed).toBeGreaterThan((flushed.length * 20) / 3);
 		expect(on.trimmed).toBeLessThanOrEqual(40);
-		expect(on.accelerated).toBeGreaterThan(0);
+		expect(on.accelerated).toBe(0);
+		expect((on.lags.at(-1) ?? 0) - on.lags[0]).toBeLessThanOrEqual(HOP);
 	});
 });
 

@@ -23,12 +23,13 @@ Follow the shared rubric and mechanical rules in
 [resplit-milestones](/quest/0.22.0/resplit-milestones/README.md).
 
 Scope:
-- All 23 remaining subdirectories under `quest/m3/` (`release/`, `c/`, and
+- All 22 remaining subdirectories under `quest/m3/` (`release/`, `c/`, and
   `vendor-sync/` already moved in
   [moq-dev/moq#11449](https://github.com/moq-dev/moq/pull/11449); `ci/` and
-  `interop-green/` moved to `0.22.0/`):
+  `interop-green/` moved to `0.22.0/`; `formal-invariants/` moved directly into
+  `0.22.0/` as part of the prioritized verification wave):
   `agent`, `agent-instructions`, `cache-routing`, `embedder-slots`,
-  `formal-invariants`, `idle-conn-memory`, `kixel-net`,
+  `idle-conn-memory`, `kixel-net`,
   `kuic-cc-sim`, `kuic-perf`, `landing-counts`, `layers`, `one-port`, `probe`,
   `proxy`, `qos`, `quic-multipath`, `route-health`, `stats`, `ts-verify`,
   `unbounded-groups`, `video-frame-drops`, `video-quality`, `webrtc` (`m1` is

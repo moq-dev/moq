@@ -30,5 +30,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Prove core implicit invariants and retire Rust TLA+ models](/quest/m3/formal-invariants/README.md) - core formal invariants epic
-- [Prove moq-net reconnect and routing invariants with kla and retire Handover TLA+](/quest/m3/formal-invariants/moq-net-reconnect-warm.md) - covers the router state machine around the algebra
+- [Prove core implicit invariants and retire Rust TLA+ models](/quest/0.22.0/formal-invariants/README.md) - core formal invariants epic
+- [Prove moq-net reconnect and routing invariants with kla and retire Handover TLA+](/quest/0.22.0/formal-invariants/moq-net-reconnect-warm.md) - covers the router state machine around the algebra

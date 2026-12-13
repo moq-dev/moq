@@ -13,7 +13,7 @@ accepted on `status`, which every viewer reads.
 │   ├── moq_carla_sim/  # safety gate, CARLA world, MoQ publish and control
 │   └── systemd/        # rootless user units for an always-on workstation
 ├── bridge/   # Rust: the GPU video bridge the simulator loads (moq-carla-bridge)
-└── justfile  # `just carla <recipe>`
+└── ../justfile  # `just carla <recipe>`
 ```
 
 The simulator itself is a CARLA source build with the bridge's Unreal module,

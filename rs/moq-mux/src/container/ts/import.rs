@@ -2196,10 +2196,16 @@ impl Retained {
 			if add == 0 {
 				return true;
 			}
-			used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-				used.checked_add(add).filter(|&sum| sum <= max)
-			})
-			.is_ok()
+			let mut held = used.load(Ordering::Relaxed);
+			loop {
+				let Some(sum) = held.checked_add(add).filter(|&sum| sum <= max) else {
+					return false;
+				};
+				match used.compare_exchange_weak(held, sum, Ordering::Relaxed, Ordering::Relaxed) {
+					Ok(_) => return true,
+					Err(actual) => held = actual,
+				}
+			}
 		};
 		ensure!(
 			reserve(&self.staging.bytes, bytes, STAGING_BYTES_MAX),
@@ -5204,6 +5210,7 @@ pub(super) mod test {
 
 	#[test]
 	fn remapping_a_pid_keeps_its_retired_resync_stats() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
@@ -5480,6 +5487,7 @@ pub(super) mod test {
 	// section is published (a `Catalog<catalog::Ext>` carries the rendition).
 	#[test]
 	fn scte35_extension_catalogs_the_cue_track() {
+		let _clock = crate::clock::mock();
 		use crate::catalog::hang::Catalog;
 		use crate::container::ts::catalog::Ext;
 
@@ -5516,6 +5524,7 @@ pub(super) mod test {
 	// The generic demuxer records the `mpegts` section only when its init opts in.
 	#[test]
 	fn the_demuxer_records_cues_only_when_asked() {
+		let _clock = crate::clock::mock();
 		use crate::catalog::hang::Catalog;
 		use crate::container::ts::catalog::Ext;
 		use crate::import::{ContainerFormat, ContainerInit, Demuxer};
@@ -5740,6 +5749,7 @@ pub(super) mod test {
 	#[test]
 	#[tracing_test::traced_test]
 	fn sparse_cuei_pid_beside_a_stalled_video_is_not_logged() {
+		let _clock = crate::clock::mock();
 		use crate::catalog::hang::Catalog;
 		use crate::container::ts::catalog::Ext;
 
@@ -5839,6 +5849,7 @@ pub(super) mod test {
 	// and a private PES arriving after the video must not overwrite it.
 	#[test]
 	fn media_clock_follows_video_not_private_pes() {
+		let _clock = crate::clock::mock();
 		const VIDEO_PID: u16 = 0x0050;
 		const PRIVATE_PID: u16 = 0x0051;
 
@@ -5883,6 +5894,7 @@ pub(super) mod test {
 	// anchor the catalog, or cues stamped with its PTS map to the construction-time clock.
 	#[test]
 	fn a_clock_only_stream_anchors_the_catalog() {
+		let _clock = crate::clock::mock();
 		const VIDEO_PID: u16 = 0x0050;
 		const PTS_SECS: u64 = 3600;
 
@@ -6124,6 +6136,7 @@ pub(super) mod test {
 
 	#[test]
 	fn aac_jitter_accumulates_adjacent_pes_per_pid() {
+		let _clock = crate::clock::mock();
 		const AUDIO: u16 = 0x60;
 		const VIDEO: u16 = 0x61;
 		const OTHER: u16 = 0x62;
@@ -6177,6 +6190,7 @@ pub(super) mod test {
 
 	#[test]
 	fn aac_pes_jitter_survives_bitrate_updates() {
+		let _clock = crate::clock::mock();
 		const PID: u16 = 0x60;
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
@@ -6218,6 +6232,7 @@ pub(super) mod test {
 
 	#[test]
 	fn aac_pes_jitter_counts_completed_split_frames() {
+		let _clock = crate::clock::mock();
 		const PID: u16 = 0x60;
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
@@ -6298,6 +6313,7 @@ pub(super) mod test {
 	/// it back to one frame.
 	#[test]
 	fn aac_jitter_is_the_pes_burst_not_one_frame() {
+		let _clock = crate::clock::mock();
 		const AAC_PID: u16 = 0x0060;
 		// 1024 samples at 48 kHz, in 90 kHz ticks.
 		const FRAME: u64 = 1024 * 90_000 / 48_000;
@@ -6350,6 +6366,7 @@ pub(super) mod test {
 	// inflated by the inter-PID PTS offset.
 	#[test]
 	fn verbatim_audio_does_not_anchor_aac_jitter() {
+		let _clock = crate::clock::mock();
 		const AAC_PID: u16 = 0x0060;
 		const MP2_PID: u16 = 0x0061;
 
@@ -7554,6 +7571,7 @@ pub(super) mod test {
 	// really parses would scan forever. Only confirmed frames may reset it.
 	#[test]
 	fn legacy_gives_up_when_nothing_ever_parses() {
+		let _clock = crate::clock::mock();
 		const MP2_PID: u16 = 0x0061;
 
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -7820,6 +7838,7 @@ pub(super) mod test {
 	// on private sections, spec section 7) and NOT cataloged. The rest keeps importing.
 	#[test]
 	fn section_pid_without_cuei_is_dropped_not_cataloged() {
+		let _clock = crate::clock::mock();
 		use crate::catalog::hang::Catalog;
 		use crate::container::ts::catalog::Ext;
 
@@ -7936,7 +7955,7 @@ pub(super) mod test {
 
 	/// A private-data-only program publishes its clock with its first PCR. A private PES's PTS is
 	/// opaque, so one ahead of any PCR neither anchors the clock nor releases the catalog.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn private_pes_only_program_publishes_its_pcr_clock() {
 		use crate::catalog::hang::Catalog;
 		use crate::container::ts::catalog::Ext;
@@ -8072,6 +8091,7 @@ pub(super) mod test {
 
 	#[test]
 	fn a_multi_program_input_is_refused_before_publishing() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
@@ -8086,6 +8106,7 @@ pub(super) mod test {
 
 	#[test]
 	fn a_program_added_mid_stream_ends_the_import() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
@@ -8134,6 +8155,7 @@ pub(super) mod test {
 
 	#[test]
 	fn a_selected_program_the_pat_does_not_list_is_refused() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve()).with_program(3);
@@ -8234,6 +8256,7 @@ pub(super) mod test {
 	}
 
 	fn psi_import() -> (crate::catalog::Producer, super::Import) {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let import = super::Import::new(broadcast, catalog.reserve());
@@ -8394,6 +8417,7 @@ pub(super) mod test {
 
 	#[test]
 	fn timebase_reset_clears_unpublished_pending() {
+		let _clock = crate::clock::mock();
 		let (_, _, mut import) = two_stream_import();
 		let payload = mp2_frame(0xAA);
 		import
@@ -8414,6 +8438,7 @@ pub(super) mod test {
 
 	#[test]
 	fn timebase_reset_clears_si_clock() {
+		let _clock = crate::clock::mock();
 		let (_, _, mut import) = two_stream_import();
 		import.last_pts = Some(Timestamp::from_micros(45_000_000).unwrap());
 		import.published = true;
@@ -8425,6 +8450,7 @@ pub(super) mod test {
 	/// the clock's zero.
 	#[test]
 	fn si_stamps_follow_the_audio_without_video() {
+		let _clock = crate::clock::mock();
 		let (_, _, mut import) = two_stream_import();
 		import
 			.decode_at(mp2_pes(PEER_PID, 0, 90_000, [0xAA, 0xBB]).as_slice(), None)
@@ -8440,6 +8466,7 @@ pub(super) mod test {
 	/// With no media to anchor the clock, SI snapshots follow the PCR.
 	#[test]
 	fn si_stamps_follow_the_pcr_without_media() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(
 			&mut broadcast,
@@ -8666,6 +8693,7 @@ pub(super) mod test {
 
 	#[test]
 	fn sections_without_a_media_anchor_follow_whole_pes_handling() {
+		let _clock = crate::clock::mock();
 		use crate::catalog::hang::Catalog;
 		use crate::container::ts::catalog::Ext;
 
@@ -8718,7 +8746,7 @@ pub(super) mod test {
 
 	/// A finish that fails is final: every track drops unfinished rather than staying open, and
 	/// later calls report it instead of finishing again or accepting input.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_failed_finish_drops_every_track() {
 		use crate::catalog::hang::Catalog;
 		use crate::container::ts::catalog::Ext;
@@ -8773,6 +8801,7 @@ pub(super) mod test {
 
 	#[test]
 	fn unanchored_sections_cannot_cross_a_clock_break() {
+		let _clock = crate::clock::mock();
 		use crate::catalog::hang::Catalog;
 		use crate::container::ts::catalog::Ext;
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -8937,6 +8966,7 @@ pub(super) mod test {
 
 	#[test]
 	fn pes_headers_fragment_at_every_byte_boundary() {
+		let _clock = crate::clock::mock();
 		const PID: u16 = 0x50;
 		for (optional, paired) in [(5, false), (10, true), (255, true)] {
 			let mut header = vec![0, 0, 1, 0xe0, 0, 0, 0x80, if paired { 0xc0 } else { 0x80 }, optional];
@@ -8971,6 +9001,7 @@ pub(super) mod test {
 	}
 
 	fn ignored_pes_import() -> super::Import {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
@@ -9290,6 +9321,7 @@ pub(super) mod test {
 
 	#[test]
 	fn untimed_sections_stop_at_the_shared_budget_and_release_after_a_clock() {
+		let _clock = crate::clock::mock();
 		use crate::catalog::hang::Catalog;
 		use crate::container::ts::catalog::Ext;
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -9583,6 +9615,7 @@ pub(super) mod test {
 		crate::catalog::Producer<Ext>,
 		super::Import<Ext>,
 	) {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let consumer = broadcast.consume();
 		let catalog = crate::catalog::Producer::new(
@@ -10246,6 +10279,7 @@ pub(super) mod test {
 	/// A keyframe whose inline SPS does not parse ends the import with the cause, after the
 	/// pictures ahead of it published.
 	fn malformed_sps_ends_the_import(stream_type: StreamType) {
+		let _clock = crate::clock::mock();
 		let (params, idr, delta): (&[&[u8]], &[u8], &[u8]) = match stream_type {
 			StreamType::H264 => {
 				use crate::container::test_util::{IDR, PPS, SPS};
@@ -10324,6 +10358,7 @@ pub(super) mod test {
 	/// clock bits are read; one on a PID the import does not carry is not read at all.
 	#[test]
 	fn invalid_adaptation_fields_end_the_import_on_media_and_clock_pids() {
+		let _clock = crate::clock::mock();
 		// Clear of the PMT PID and every stream, so only the clock reads it.
 		const PCR: u16 = 0x0200;
 		const IGNORED: u16 = 0x0300;
@@ -10369,6 +10404,7 @@ pub(super) mod test {
 	/// wrap, so the field is malformed and ends the import before any clock step reads it.
 	#[test]
 	fn a_pcr_extension_past_299_ends_the_import() {
+		let _clock = crate::clock::mock();
 		const PCR: u16 = 0x0200;
 		let mut mux = Mux {
 			out: synth_pmt(&[(StreamType::H264, VIDEO)], false),
@@ -10394,6 +10430,7 @@ pub(super) mod test {
 	/// the preceding unbounded PES published.
 	#[test]
 	fn malformed_pes_start_ends_the_import_after_the_unit_before_it() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
@@ -10429,6 +10466,7 @@ pub(super) mod test {
 	/// proves nothing whole: the unbounded picture open across it is cut short and dropped.
 	#[test]
 	fn flagged_break_without_payload_drops_the_open_picture() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
@@ -10461,6 +10499,7 @@ pub(super) mod test {
 	/// A malformed unbounded PES drained at EOF ends the finish with the cause.
 	#[test]
 	fn malformed_final_access_unit_fails_the_finish() {
+		let _clock = crate::clock::mock();
 		let mut au = annexb_au(true);
 		let nal = au
 			.windows(5)
@@ -10484,6 +10523,7 @@ pub(super) mod test {
 	/// is published.
 	#[test]
 	fn malformed_opus_pes_ends_the_import_unpublished() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
@@ -11010,6 +11050,7 @@ pub(super) mod test {
 	/// an update once a window measures it; a variable-rate one never does.
 	#[test]
 	fn first_ts_catalog_gains_the_mux_rate_as_an_update() {
+		let _clock = crate::clock::mock();
 		use crate::catalog::hang::Catalog;
 		use crate::container::ts::catalog::Ext;
 
@@ -11062,6 +11103,7 @@ pub(super) mod test {
 	/// goes out with the first media, and the first window still refines the rate.
 	#[test]
 	fn a_measured_ts_catalog_goes_out_with_the_first_media() {
+		let _clock = crate::clock::mock();
 		use crate::catalog::hang::Catalog;
 		use crate::container::ts::catalog::Ext;
 
@@ -11107,6 +11149,7 @@ pub(super) mod test {
 	/// declared time-base break keeps it.
 	#[test]
 	fn mux_rate_follows_the_clock() {
+		let _clock = crate::clock::mock();
 		use crate::catalog::hang::Catalog;
 		use crate::container::ts::catalog::Ext;
 
@@ -11604,6 +11647,7 @@ pub(super) mod test {
 	}
 
 	fn import_program(data: &[u8]) -> crate::catalog::hang::Catalog {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
@@ -11647,6 +11691,7 @@ pub(super) mod test {
 	#[test]
 	#[tracing_test::traced_test]
 	fn pmt_reports_each_new_stream_once() {
+		let _clock = crate::clock::mock();
 		use crate::container::ts::psi::{Es, Pmt};
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(
@@ -11713,6 +11758,7 @@ pub(super) mod test {
 	#[test]
 	#[tracing_test::traced_test]
 	fn pmt_reports_route_changes() {
+		let _clock = crate::clock::mock();
 		use crate::container::ts::psi::{Es, Pmt};
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(
@@ -11849,6 +11895,7 @@ pub(super) mod test {
 	/// type that needs no PCR, though the program still has none.
 	#[test]
 	fn an_unclocked_pid_reassigned_to_a_decoded_type_routes_again() {
+		let _clock = crate::clock::mock();
 		use crate::container::ts::psi::{Es, Pmt};
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(
@@ -11882,6 +11929,7 @@ pub(super) mod test {
 	/// opens a rendition under a new name whose entry records the revised descriptors.
 	#[test]
 	fn a_relabelled_decoded_stream_reopens_under_a_new_name() {
+		let _clock = crate::clock::mock();
 		use crate::container::ts::psi::{Es, Pmt};
 		const AUDIO_PID: u16 = 0x0061;
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -11958,6 +12006,7 @@ pub(super) mod test {
 	/// and carried under a new name when it returns.
 	#[test]
 	fn program_descriptors_follow_the_pmt_and_reroute_the_cue_pid() {
+		let _clock = crate::clock::mock();
 		use crate::container::ts::psi::{Es, Pmt};
 		const CUE_PID: u16 = 0x0021;
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -12285,6 +12334,7 @@ pub(super) mod test {
 	/// the new PID, the PMT there revises the program, and the old PID no longer speaks for it.
 	#[test]
 	fn a_moved_pmt_is_followed() {
+		let _clock = crate::clock::mock();
 		use super::super::fixture::Mux;
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(
@@ -12328,6 +12378,7 @@ pub(super) mod test {
 	/// A section-framed PID the PMT drops keeps its stats row, so what it delivered stays counted.
 	#[test]
 	fn a_dropped_section_route_keeps_its_stats_row() {
+		let _clock = crate::clock::mock();
 		const VIDEO_PID: u16 = 0x0050;
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(
@@ -12356,6 +12407,7 @@ pub(super) mod test {
 	/// import, as end of input does, rather than drop the section it holds.
 	#[test]
 	fn a_section_route_dropped_before_the_media_clock_refuses_the_import() {
+		let _clock = crate::clock::mock();
 		const VIDEO_PID: u16 = 0x0050;
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(
@@ -12389,6 +12441,7 @@ pub(super) mod test {
 	/// no PCR interval places is counted unplaced.
 	#[test]
 	fn a_section_route_dropped_past_a_lone_pcr_counts_its_section_unplaced() {
+		let _clock = crate::clock::mock();
 		const VIDEO_PID: u16 = 0x0050;
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(
@@ -12417,6 +12470,7 @@ pub(super) mod test {
 	/// section route it ended on.
 	#[test]
 	fn a_dropped_route_reports_the_route_it_ended_on() {
+		let _clock = crate::clock::mock();
 		use crate::container::ts::psi::{Es, Pmt};
 		const AUDIO_PID: u16 = 0x0062;
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -12458,6 +12512,7 @@ pub(super) mod test {
 	/// counters include that frame.
 	#[test]
 	fn a_dropped_audio_route_counts_the_frame_its_end_drains() {
+		let _clock = crate::clock::mock();
 		use crate::container::ts::psi::{Es, Pmt};
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(
@@ -12500,6 +12555,7 @@ pub(super) mod test {
 	/// and none leaves its track's HLS records or catalog entry behind.
 	#[test]
 	fn pmt_churn_keeps_flat_state() {
+		let _clock = crate::clock::mock();
 		use crate::container::ts::psi::{Es, Pmt};
 		// Each round of three revisions ends where it started.
 		const ROUNDS: u32 = 333;
@@ -12553,6 +12609,7 @@ pub(super) mod test {
 	/// carries none.
 	#[test]
 	fn the_first_pmt_records_its_program_descriptors_even_when_empty() {
+		let _clock = crate::clock::mock();
 		use crate::container::ts::psi::{Es, Pmt};
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = crate::catalog::Producer::new(

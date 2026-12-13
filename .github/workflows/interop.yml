@@ -233,9 +233,10 @@ jobs:
           path: ${{ runner.temp }}/interop-report
           if-no-files-found: error
 
-  # Publish the scheduled run's report to https://git.moq.dev/interop/. gh-pages is
-  # one site with several writers (see sh/gh/pages-publish.sh); each commits only its
-  # own directory, deploys the whole branch, and holds the benchmark-pages group.
+  # Publish the scheduled run's report to https://git.moq.dev/interop/. The Pages
+  # site has several writers (see sh/gh/pages-publish.sh); each stores only its own
+  # directory in the Pages bucket, deploys every directory, and holds the
+  # benchmark-pages group.
   # `queue: max` keeps every waiting writer: the default queue holds one and cancels
   # the older, which would silently drop a night's report.
   report:
@@ -249,7 +250,7 @@ jobs:
       cancel-in-progress: false
       queue: max
     permissions:
-      contents: write
+      contents: read
       pages: write
       id-token: write
     environment:
@@ -259,10 +260,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # This job pushes the shared gh-pages branch.
-          persist-credentials: true
+          persist-credentials: false
 
       - uses: ./.github/actions/just
+      - uses: ./.github/actions/nix
 
       - name: Download report
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -270,8 +271,11 @@ jobs:
           name: interop-report
           path: ${{ runner.temp }}/interop-report
 
-      - name: Commit report
-        run: just gh pages-publish interop "$RUNNER_TEMP/interop-report" "$RUNNER_TEMP/pages"
+      - name: Publish report
+        run: nix shell --inputs-from . nixpkgs#rclone --command just gh pages-publish interop "$RUNNER_TEMP/interop-report" "$RUNNER_TEMP/pages"
+        env:
+          PAGES_B2_ACCESS_KEY_ID: ${{ secrets.PAGES_B2_ACCESS_KEY_ID }}
+          PAGES_B2_SECRET_ACCESS_KEY: ${{ secrets.PAGES_B2_SECRET_ACCESS_KEY }}
 
       # Each Pages publisher names its own artifact: a run's names must be unique.
       - name: Upload site

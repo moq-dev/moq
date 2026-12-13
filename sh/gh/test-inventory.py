@@ -218,7 +218,9 @@ def inventory(root: Path) -> tuple[dict[str, str], list[str]]:
         if Path(name).stem not in fuzzed:
             orphans[f"fuzz {Path(name).stem}"] = name
 
-    sources = tracked(root, "*justfile", "*.sh", "*.py", "*.ts", "*.mts", "*.js", "*.yml", "*package.json")
+    sources = tracked(
+        root, "sh/gh/*.txt", "*justfile", "*.sh", "*.py", "*.ts", "*.mts", "*.js", "*.yml", "*package.json"
+    )
     reached = "\n".join(bodies[name] for name in ci)
     for name in tracked(root, "js/*/bench/*.ts", "js/*/bench/**/*.ts"):
         if name.endswith((".d.ts", ".test.ts")):
@@ -261,7 +263,9 @@ def inventory(root: Path) -> tuple[dict[str, str], list[str]]:
             orphans[f"script {name}"] = name
 
     errors = []
-    for name, text in tracked(root, "*justfile", "*.sh", ".github/workflows/*.yml", "*package.json").items():
+    for name, text in tracked(
+        root, "sh/gh/*.txt", "*justfile", "*.sh", ".github/workflows/*.yml", "*package.json"
+    ).items():
         for match in BUN_TEST.finditer(text):
             for word in match.group(1).split():
                 if BUN_FILE.search(word) and not word.startswith(("./", "/", "-", "$", "{")):

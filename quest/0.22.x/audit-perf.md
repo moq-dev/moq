@@ -63,7 +63,7 @@ such as `relay_auth_refresh`, is not attributable this way.
 ### Check first
 
 - At least five nights of history by commit, read through the paired
-  comparison rather than raw `gh-pages` series. Nightly pairs only the Rust
+  comparison rather than raw `bench/history.json` series. Nightly pairs only the Rust
   bench targets: pick JS and Rust benchmark-test candidates from their history
   and compare each against the release separately.
 - `track_stamp_groups/append`'s per-group cost (a start-index insert and a

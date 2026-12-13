@@ -75,7 +75,12 @@ async fn export_echo_reports_where_the_import_solicits() {
 		serde_json::to_value(final_report).unwrap()
 	});
 	let (out, read) = tokio::io::duplex(64 * 1024);
-	let sink = tokio::spawn(write_echo(origin.consume(), "viewers".into(), out));
+	let sink = tokio::spawn(write_echo(
+		origin.consume(),
+		"viewers".into(),
+		CancellationToken::new(),
+		out,
+	));
 	let mut lines = BufReader::new(read).lines();
 	let mut feedback = Vec::<Feedback>::new();
 

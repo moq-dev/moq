@@ -70,6 +70,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn http_error_redacts_url() {
+		kio::clock::host_time(); // real sockets
 		// A bound, unlistening socket keeps the port reserved while refusing dials with ECONNREFUSED,
 		// so reqwest fails with the dialed URL attached without racing parallel tests.
 		let socket = tokio::net::TcpSocket::new_v4().expect("socket");

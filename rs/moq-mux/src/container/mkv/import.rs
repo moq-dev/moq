@@ -1732,6 +1732,7 @@ mod tests {
 
 	#[test]
 	fn ignored_payload_does_not_accumulate_under_a_large_metadata_master() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 		let mut import = Import::new(broadcast, catalog.reserve());
@@ -1755,6 +1756,7 @@ mod tests {
 
 	#[test]
 	fn completed_live_elements_do_not_accumulate_a_metadata_prefix() {
+		let _clock = crate::clock::mock();
 		let mut header = Vec::new();
 		{
 			let mut writer = WebmWriter::new(&mut header);
@@ -1876,7 +1878,7 @@ mod tests {
 
 	const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_block_streams_into_its_frame_before_it_completes() {
 		const SIZE: usize = 1024 * 1024;
 		let (mut import, catalog, consumer) = import();
@@ -1906,6 +1908,7 @@ mod tests {
 
 	#[test]
 	fn a_block_past_the_frame_limit_is_refused_before_its_payload() {
+		let _clock = crate::clock::mock();
 		let (mut import, _catalog, _consumer) = import();
 		import.decode(&live(vec![entry(1, 1, "V_VP9")])).unwrap();
 		let err = import.decode(&simple_block(1, 1 << 40)).unwrap_err();
@@ -1929,6 +1932,7 @@ mod tests {
 
 	#[test]
 	fn a_track_entry_publishes_before_its_tracks_master_ends() {
+		let _clock = crate::clock::mock();
 		let (mut import, _catalog, _consumer) = import();
 		let mut data = Vec::new();
 		{
@@ -2012,6 +2016,7 @@ mod tests {
 
 	#[test]
 	fn unused_track_fields_are_discarded_as_they_arrive() {
+		let _clock = crate::clock::mock();
 		const SIZE: u64 = 1024 * 1024;
 		// Name, Language, and LanguageIETF have no effect on output.
 		for id in [&[0x53, 0x6e][..], &[0x22, 0xb5, 0x9c], &[0x22, 0xb5, 0x9d]] {
@@ -2025,6 +2030,7 @@ mod tests {
 
 	#[test]
 	fn unsupported_projection_private_data_is_not_held() {
+		let _clock = crate::clock::mock();
 		const SIZE: u64 = 1024 * 1024;
 		for projection_type in [0, 1] {
 			// Video: PixelWidth 320, PixelHeight 240, then Projection: ProjectionType, then the
@@ -2067,6 +2073,7 @@ mod tests {
 
 	#[test]
 	fn leaves_larger_than_supported_are_refused_at_their_header() {
+		let _clock = crate::clock::mock();
 		const HUGE: u64 = 1 << 30;
 		let ebml = [
 			header(&[0x1a, 0x45, 0xdf, 0xa3], HUGE + 16),
@@ -2172,6 +2179,7 @@ mod tests {
 
 	#[test]
 	fn hvcc_sei_is_discarded_as_it_arrives() {
+		let _clock = crate::clock::mock();
 		// Like x265's encoder settings: prefix SEI (39) arrays, here of NAL units at the 64 KiB limit.
 		let sei = hvcc_array(39, 2, u16::MAX);
 		let (canonical, record) = hvcc_around(&[sei.clone(), sei]);
@@ -2194,6 +2202,7 @@ mod tests {
 
 	#[test]
 	fn hvcc_past_its_parameter_sets_or_framing_is_refused() {
+		let _clock = crate::clock::mock();
 		let (_, record) = hvcc_around(&[]);
 		let unsupported = [
 			// One more VPS, SPS, or PPS than there are ids, counted across arrays.
@@ -2231,6 +2240,7 @@ mod tests {
 
 	#[test]
 	fn unused_codec_fields_are_discarded_as_they_arrive() {
+		let _clock = crate::clock::mock();
 		const SIZE: u64 = 1024 * 1024;
 		// A CodecID longer than any supported one fails only a track that needs its codec.
 		for (track_type, supported) in [(3, true), (1, false)] {
@@ -2258,7 +2268,7 @@ mod tests {
 		let _finished = import.finish().unwrap();
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn skipped_and_unknown_track_payloads_are_discarded_as_they_arrive() {
 		let (mut import, catalog, consumer) = import();
 		// Track 2 is a role the importer skips; track 9 is never declared.
@@ -2283,6 +2293,7 @@ mod tests {
 	/// Output nobody reads is evicted by its track, so the importer keeps accepting input.
 	#[test]
 	fn unread_output_does_not_stall_the_importer() {
+		let _clock = crate::clock::mock();
 		let (mut import, _catalog, _consumer) = import();
 		import.decode(&live(vec![entry(1, 1, "V_VP9")])).unwrap();
 		let payload = vec![3; 1024 * 1024];
@@ -2394,7 +2405,7 @@ mod tests {
 		drop(import);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_drop_fails_the_frame_cut_short() {
 		let (mut import, catalog, consumer) = import();
 		import.decode(&live(vec![entry(1, 1, "V_VP9")])).unwrap();

@@ -23,7 +23,7 @@ ran and what they cover.
   current code before relying on the standalone models. The baseline exercised
   `StaleRecover.cfg`, `SubscribeAccountingCutGroupEnd.cfg`, and
   `ReceiveCredit.cfg`. Check the code-level replacements in the
-  [formal invariants epic](/quest/m3/formal-invariants/README.md) first.
+  [formal invariants epic](/quest/0.22.0/formal-invariants/README.md) first.
 
 ## Role
 
