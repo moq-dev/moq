@@ -199,7 +199,10 @@ fn trunk(down: Down, queue: Queue) -> Recovery {
 		}
 		rtt_after = rtt_after.max(pair.server_conn_mut(server_ch).rtt());
 	}
-	assert!(!pair.server_conn_mut(server_ch).is_closed(), "the outage closed the connection");
+	assert!(
+		!pair.server_conn_mut(server_ch).is_closed(),
+		"the outage closed the connection"
+	);
 	Recovery {
 		heard: heard.expect("the client never heard the server again"),
 		caught_up,
@@ -210,7 +213,7 @@ fn trunk(down: Down, queue: Queue) -> Recovery {
 
 /// Print the recovery of every outage shape, for measuring
 #[test]
-#[ignore = "a measurement, run with --ignored --nocapture"]
+#[ignore = "the outage recovery table, run nightly by `just rs quic-sim`"]
 fn measure() {
 	for queue in [Queue::Short, Queue::Bloated] {
 		for down in [Down::ToClient, Down::ToServer, Down::Both] {
@@ -230,9 +233,16 @@ fn measure() {
 #[test]
 fn a_two_way_outage_leaves_the_rtt() {
 	let _guard = subscribe();
-	let Recovery { rtt: (before, after), .. } = trunk(Down::Both, Queue::Short);
-	assert!(after < 2 * before, "the smoothed round trip went from {before:?} to {after:?}");
-	let Recovery { rtt: (before, after), .. } = trunk(Down::Both, Queue::Bloated);
+	let Recovery {
+		rtt: (before, after), ..
+	} = trunk(Down::Both, Queue::Short);
+	assert!(
+		after < 2 * before,
+		"the smoothed round trip went from {before:?} to {after:?}"
+	);
+	let Recovery {
+		rtt: (before, after), ..
+	} = trunk(Down::Both, Queue::Bloated);
 	assert!(
 		after > before + RTT && after < 3 * before,
 		"behind a bufferbloated queue, the smoothed round trip went from {before:?} to {after:?}"
