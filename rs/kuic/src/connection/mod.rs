@@ -1012,6 +1012,18 @@ impl<R: Route> Conn<R> {
 				// (see https://github.com/quinn-rs/quinn/issues/2785)
 				// A padded Initial counts in flight even when it carries only an ACK (RFC 9002
 				// §2), so the window holds it too, though the pacer lets an ACK out at once.
+				// The packet carrying a path's pending PATH_CHALLENGE skips the pacer, as a probe
+				// does: one the pacer holds can miss the path's validation timeout, and the
+				// anti-amplification limit bounds it anyway.
+				let challenge = space_id == SpaceId::Data
+					&& self.paths[path]
+						.data
+						.challenge
+						.is_some_and(|challenge| challenge.pending);
+				// While an unvalidated path's challenge waits on a limit, its ACKs do not go
+				// alone: they would spend the anti-amplification budget the challenge waits on,
+				// which a peer sending only small packets refills slowly.
+				let acks_alone = acks_alone && !(challenge && !self.paths[path].data.validated);
 				if (ack_eliciting || padded) && self.paths[path].spaces[space_id].loss_probes == 0 && !close {
 					debug_assert!(untracked_bytes <= segment_size as u64);
 
@@ -1034,7 +1046,8 @@ impl<R: Route> Conn<R> {
 					}
 					// Check whether the next datagram is blocked by pacing
 					else if ack_eliciting
-						&& let Some(delay) = self.paths[path].data.congestion.pace(now, bytes_to_send)
+						&& !challenge && let Some(delay) =
+						self.paths[path].data.congestion.pace(now, bytes_to_send)
 					{
 						R::set_pacing(self, path, Some(delay));
 						send_blocked = true;
