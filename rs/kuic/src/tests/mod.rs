@@ -3090,6 +3090,38 @@ fn finish_stream_flow_control_reordered() {
 	assert_matches!(chunks.next(usize::MAX), Ok(None));
 }
 
+/// A server writing as soon as it accepts, before the client's Finished, sends that 0.5-RTT data
+/// in its first flight: the client reads it the moment its own handshake completes, having sent
+/// the server nothing more.
+#[test]
+fn server_half_rtt_data() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	let client_ch = pair.begin_connect(client_config());
+	pair.drive_client();
+	// The server takes the client's Initial but transmits nothing yet.
+	pair.server.receive_only(pair.time, pair.client.addr);
+	let server_ch = pair.server.assert_accept();
+	assert!(pair.server_conn_mut(server_ch).is_handshaking());
+
+	const MSG: &[u8] = b"settings";
+	let s = pair
+		.server_streams(server_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	pair.server_send(server_ch, s).write(&mut &MSG[..]).unwrap();
+	pair.drive_server();
+
+	// The client handles the server's first flight; its Finished stays with it.
+	pair.client.drive(pair.time, pair.server.addr);
+	assert!(is_connected(pair.client_conn_mut(client_ch)));
+	assert!(pair.server_conn_mut(server_ch).is_handshaking());
+	assert_matches!(pair.client_streams(client_ch).accept(Dir::Uni), Some(stream) if stream == s);
+	let mut recv = pair.client_recv(client_ch, s);
+	let mut chunks = recv.test_reader();
+	assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk == MSG);
+}
+
 #[test]
 fn handshake_1rtt_handling() {
 	let _guard = subscribe();
