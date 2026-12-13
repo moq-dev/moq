@@ -19,7 +19,7 @@ mod session;
 pub use ingest::ingest;
 pub use mesh::{RouteMesh, RouteShape, RouteTally};
 pub use request::request;
-pub use session::{session_ietf, session_lite};
+pub use session::{session_ietf, session_lite, session_lite_advancing, session_then_idle};
 
 /// Lite-07 claims and request edits for the claims bench.
 #[cfg(feature = "_fuzz")]

@@ -223,6 +223,12 @@ name = "bandwidth"
 harness = false
 required-features = ["_fuzz"]
 
+# Replays a fuzz input through the `fuzz` module's session target.
+[[bench]]
+name = "fill"
+harness = false
+required-features = ["_fuzz"]
+
 # Uses the `fuzz` module to observe source selection without public API.
 [[bench]]
 name = "retirement"

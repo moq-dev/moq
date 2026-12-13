@@ -256,8 +256,7 @@ impl poll::SendStream for MockSendStream {
 		}
 		// A logged stream writes one chunk at a time, so the log sees each byte.
 		if self.log.is_some() {
-			let chunk = buf.chunk().to_vec();
-			let written = poll::SendStream::poll_write(self, waiter, &chunk);
+			let written = poll::SendStream::poll_write(self, waiter, buf.chunk());
 			if let Poll::Ready(Ok(size)) = written {
 				buf.advance(size);
 			}
@@ -798,8 +797,8 @@ impl MockSession {
 		*self.side.on_stats.lock().unwrap() = Some(Arc::new(hook));
 	}
 
-	/// Never confirm a close this side makes, as a WebTransport close waits for a peer
-	/// that is gone to acknowledge its capsule.
+	/// Never confirm a close this side makes, as a transport waiting on a peer that is gone
+	/// to acknowledge its close might not.
 	pub fn withhold_close_confirmation(&self) {
 		self.side.withhold_close.store(true, Ordering::Relaxed);
 	}

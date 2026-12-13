@@ -68,6 +68,8 @@ pub struct Log {
 	/// The send group and priority each datagram was sent with, beside [`Self::datagrams`].
 	datagram_ranks: Arc<Mutex<Vec<Rank>>>,
 	pub writes: Arc<Mutex<Vec<u8>>>,
+	/// Buffer lengths offered to a single transport write, before any partial acceptance.
+	pub offers: Arc<Mutex<Vec<(usize, bool)>>>,
 	pub resets: Arc<Mutex<Vec<u32>>>,
 	/// Every write, FIN and reset on every send stream, in call order. See [`Self::trail`].
 	trail: Arc<Mutex<Vec<(usize, Sent)>>>,
@@ -393,6 +395,27 @@ impl poll::SendStream for SinkSend {
 		self.log.writes.lock().unwrap().extend_from_slice(buf);
 		self.log.record(self.id, Sent::Write(buf.to_vec()));
 		Poll::Ready(Ok(buf.len()))
+	}
+
+	fn poll_write_buf<B: bytes::Buf>(&mut self, waiter: &kio::Waiter, buf: &mut B) -> Poll<Result<usize, Self::Error>> {
+		self.log.offers.lock().unwrap().push((buf.remaining(), false));
+		let n = std::task::ready!(self.poll_write(waiter, buf.chunk()))?;
+		buf.advance(n);
+		Poll::Ready(Ok(n))
+	}
+
+	fn poll_write_buf_fin<B: bytes::Buf>(
+		&mut self,
+		waiter: &kio::Waiter,
+		buf: &mut B,
+	) -> Poll<Result<usize, Self::Error>> {
+		self.log.offers.lock().unwrap().push((buf.remaining(), true));
+		let n = std::task::ready!(self.poll_write(waiter, buf.chunk()))?;
+		buf.advance(n);
+		if !buf.has_remaining() {
+			self.finish()?;
+		}
+		Poll::Ready(Ok(n))
 	}
 
 	fn set_priority(&mut self, order: i64) {
@@ -1364,10 +1387,19 @@ impl poll::Session for ScriptedSession {
 			},
 			None => SinkSend::new(self.log.clone()),
 		};
-		send.unacked_fin = self
-			.unacked_unis
-			.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| count.checked_sub(1))
-			.is_ok();
+		let mut count = self.unacked_unis.load(Ordering::Relaxed);
+		send.unacked_fin = loop {
+			let Some(left) = count.checked_sub(1) else {
+				break false;
+			};
+			match self
+				.unacked_unis
+				.compare_exchange_weak(count, left, Ordering::Relaxed, Ordering::Relaxed)
+			{
+				Ok(_) => break true,
+				Err(actual) => count = actual,
+			}
+		};
 		Poll::Ready(Ok(send.opened(options)))
 	}
 
