@@ -16,6 +16,8 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 struct Counts {
 	built: AtomicUsize,
 	sent: AtomicUsize,
+	/// Woken on each send, so a test can await the first without polling the count
+	sending: tokio::sync::Notify,
 }
 
 /// Counts what it sends into the state its closure captured, under a window no built-in
@@ -25,6 +27,7 @@ struct Counting(Arc<Counts>);
 impl kongest::Controller for Counting {
 	fn on_sent(&mut self, _: kongest::Sent, _: &mut kongest::Packet) {
 		self.0.sent.fetch_add(1, Ordering::Relaxed);
+		self.0.sending.notify_one();
 	}
 	fn on_ack(&mut self, _: kongest::Ack<'_>, _: &mut kongest::Delivery) {}
 	fn on_loss(&mut self, _: kongest::Loss<'_>, _: &kongest::Delivery) {}
@@ -104,10 +107,10 @@ async fn request_congestion_is_per_session() {
 			1,
 			"one controller for the one path"
 		);
-		assert!(
-			counts.sent.load(Ordering::Relaxed) > 0,
-			"the session's own controller sent its SETUP"
-		);
+		// The driver sends the SETUP answer after `Request::ok` queues it.
+		kio::clock::timeout(TIMEOUT, counts.sending.notified())
+			.await
+			.expect("the session's own controller sends its SETUP answer");
 		drop(session);
 	}
 	seen.sort();

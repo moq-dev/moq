@@ -602,6 +602,10 @@ impl Connection {
 
 	/// Run congestion control with controllers `factory` builds from now on; see
 	/// [`kuic::connection::Connection::set_congestion`]
+	///
+	/// moq-net reads whether the connection probes once, when a session starts: a swap after
+	/// that leaves the probe level the session advertised unchanged, though kuic ignores the
+	/// peer's probe target under a controller that doesn't probe.
 	pub fn set_congestion(&self, factory: Arc<dyn kongest::Factory + Send + Sync>) {
 		self.0.state.lock().inner.set_congestion(Instant::now(), factory);
 	}

@@ -517,8 +517,9 @@ impl Connection {
 	/// told the probe target and the ACK-frequency parameters in force. Paths opened or migrated
 	/// to later build from `factory` too. A new controller hears nothing of the packets sent
 	/// before it: their acknowledgements, losses, CE marks, and spurious losses go unreported,
-	/// though they still count in flight until resolved. Whether the connection probes for
-	/// bandwidth ([`Self::bandwidth_probes`]) follows the new controller.
+	/// and count toward no persistent congestion, though they still count in flight until
+	/// resolved. Whether the connection probes for bandwidth ([`Self::bandwidth_probes`]) follows
+	/// the new controller, and an attempt to reach the probe target starts over.
 	pub fn set_congestion(&mut self, now: Instant, factory: Arc<dyn congestion::Factory + Send + Sync>) {
 		route!(&mut self.inner, c => c.set_congestion(now, factory))
 	}

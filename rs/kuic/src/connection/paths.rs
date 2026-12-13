@@ -471,8 +471,8 @@ impl<R: Route> Path<R> {
 	/// seeding each with `seed`
 	///
 	/// The new controllers hear nothing of the packets sent before: the old stamps go unread, a
-	/// late ACK of an earlier loss undoes no response of theirs, and the peer's CE count stays the
-	/// old controllers' until it passes every mark those packets could still bring.
+	/// late ACK of an earlier loss undoes no response of theirs, and an ACK of one of those packets
+	/// bounds the CE marks that may be the old controllers' (`NumberSpace::controller_since`).
 	pub(super) fn rebuild_congestion(
 		&mut self,
 		now: Instant,
@@ -488,17 +488,13 @@ impl<R: Route> Path<R> {
 		let handshake = self.spaces.has(SpaceId::Initial);
 		for space in SpaceId::iter().filter(|&space| handshake || space == SpaceId::Data) {
 			let space = &mut self.spaces[space];
-			let mut marked = 0;
 			for info in space.sent_packets.values_mut(0) {
 				info.congestion = None;
-				marked += u64::from(info.ecn);
 			}
 			for lost in space.lost_packets.values_mut(0) {
 				lost.congestion_path = None;
-				marked += u64::from(lost.ecn_path.is_some());
 			}
-			let prior = space.ecn_feedback.ce.saturating_add(marked);
-			space.ecn_prior_ce = space.ecn_prior_ce.max(prior);
+			space.controller_since = space.next_packet_number;
 		}
 	}
 
@@ -609,7 +605,10 @@ fn spurious_loss(data: &mut PathData, space: &mut NumberSpace, ack: &frame::Ack,
 		for pn in spurious_losses {
 			// A late packet still carried its mark into the peer's counts
 			let lost = space.lost_packets.remove(pn).expect("listed above");
-			if lost.ecn_path.is_some_and(|path| path != generation) {
+			if lost
+				.ecn_path
+				.is_some_and(|path| path != generation || pn < space.controller_since)
+			{
 				space.on_prior_path_acked(ack.ecn);
 			}
 			if lost.congestion_path == Some(generation) {
