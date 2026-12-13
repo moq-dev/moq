@@ -44,7 +44,8 @@ order, digits before letters), so finished version directories retire with
 - [0.23](/quest/0.23/README.md) (breaking API and wire): all semver-breaking
   changes for `0.23` (public API, CLI, config, env-var, binding, and wire or
   catalog/container format breaks including `kixel-01-wip` and
-  `moq-lite-08-wip`). Blocked on `0.22.0` and `0.22.x` and parked while
+  `moq-lite-08-wip`), plus the recurring breaking-phase `audit-api.md` and
+  `remove-deprecated-apis.md`. Blocked on `0.22.0` and `0.22.x` and parked while
   `version.json` `phase = "additive"`; opens when the maintainer finishes or
   defers selected `0.22` work (moving deferred items to `0.24` or `parked`),
   sets `version.json` `phase = "breaking"`, and removes the phase item
@@ -108,7 +109,12 @@ next-cycle holding milestone (currently `0.24/`) with `## Required` on its
 Goal, Role, and any standing procedures or settled decisions in Plan alongside
 updated baselines, exclusions, and check-first notes (dropping only one-off run
 findings and results), and setting `## Scheduled` one week out where
-applicable. Never move a finished recurring audit or `vendor-sync/` with
+applicable. Breaking-phase recurring quests (`audit-api.md`, which is read-only
+and files breaking quests with `Maintainer:` `## Waiting` choices instead of
+editing code, and `remove-deprecated-apis.md`) follow the same `quest rm` +
+recreate pattern into the holding milestone gated on `cycle-cut.md`, except
+rollover keeps them in `<v+1>/` rather than moving them into `<v>.x/` so they
+become ready when the next `phase = "breaking"` opens. Never move a finished recurring audit or `vendor-sync/` with
 `quest mv`: `quest mv` rewrites `cycle-cut.md`'s `## Required` into the holding
 milestone and forms a `quest check` cycle. Until 2026-12-11 `quest audit <name>`
 shipped these prompts; `quest` v0.39.6 removed it
