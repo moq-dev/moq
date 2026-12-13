@@ -82,6 +82,30 @@ async fn a_dialer_leaves_from_the_listener_and_closes_only_its_dials() {
 	socket_step(outsider.close()).await;
 }
 
+/// Once the listener closes, no retry can bring its QUIC socket back.
+#[tokio::test(start_paused = true)]
+async fn closing_the_listener_ends_quic_redials() {
+	let (peer, mut sessions) = peer().await;
+	let mut config = moq_tokio::listen::Config::default();
+	config.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.tls.generate = vec!["localhost".into()];
+	let listener = config.init(Default::default()).unwrap().listen().await.unwrap();
+	let mut config = moq_tokio::client::Config::default();
+	config.connect = template();
+	config.connect.websocket.enabled = Some(true);
+	config.dialer = listener.dialer();
+	let client = config.init().unwrap();
+	let connection = socket_step(connect(&client, peer)).await.unwrap();
+	let _session = socket_step(sessions.recv()).await.unwrap();
+	tokio::time::advance(DIAL).await;
+	socket_step(listener.close()).await;
+	assert!(client.dialable(&"moqt://localhost/".parse().unwrap()).is_err());
+	client.dialable(&"https://localhost/".parse().unwrap()).unwrap();
+	socket_step(connection.closed())
+		.await
+		.expect_err("a closed listener redialed");
+}
+
 /// The reconnect loop moves an ephemeral socket after failed dials; a listener's never moves.
 #[tokio::test(start_paused = true)]
 async fn a_dialer_redials_from_the_listener() {

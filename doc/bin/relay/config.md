@@ -366,9 +366,9 @@ See [Clustering](/bin/relay/cluster).
 Settings for outbound dials (cluster peers, auth API). Where and with what
 credential to dial come from `[cluster]`: `cluster.connect` names the peers, and
 `cluster.token` or a peer's `token` its credential. `[connect]` has no `url` or
-`tokens` key. Cluster dials leave from the QUIC listening socket, so `bind`
-applies only to a relay without a tokio QUIC listener, such as one on the
-io\_uring workers, and is refused otherwise.
+`tokens` key. Cluster QUIC dials use the Tokio listener's address and port,
+so its address family must reach each peer. Set `connect.bind` only without a
+Tokio QUIC listener, such as on io\_uring workers without a cluster listener.
 
 ```toml
 [connect]

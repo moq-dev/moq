@@ -557,7 +557,8 @@ impl Config {
 	/// Whether cluster dials leave from a tokio QUIC listener, as `Relay::load` wires
 	/// them: the cluster port, else the QUIC port unless the io_uring workers own it.
 	fn dials_from_listener(&self) -> bool {
-		self.cluster.listen.bind.is_some() || (self.listen.serves_quic() && !self.runtime.io_uring())
+		self.cluster.listen.bind.is_some()
+			|| (!self.runtime.io_uring() && (self.listen.serves_quic() || self.runtime.workers().is_some()))
 	}
 
 	/// Refuse a dial bind that cluster dials would not use.

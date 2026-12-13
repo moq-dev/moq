@@ -2266,10 +2266,10 @@ impl Cluster {
 	}
 
 	/// Attach the dial template every peer dial is built from, with the
-	/// [`Options::peer`] QUIC limits. Static and API peers share one socket, which
-	/// every redial reuses: the [`dialer`](Self::with_dialer)'s, else one bound on
-	/// the template's bind address. Without a dialer, each LAN dial takes its own
-	/// ephemeral port.
+	/// [`Options::peer`] QUIC limits. Static and API peers share a client. Every
+	/// redial reuses the [`dialer`](Self::with_dialer)'s socket or a fixed bind
+	/// port. An ephemeral bind can change after failed attempts. Without a dialer,
+	/// each LAN dial takes its own ephemeral port.
 	///
 	/// A peer is handed only `cluster.token` or its own `token`.
 	///
@@ -3061,8 +3061,8 @@ impl Cluster {
 		let redacted = moq_tokio::RedactedUrl::new(first);
 		tracing::info!(url = %redacted, "dialing cluster peer");
 
-		// Static and API peers share one client, so every session and redial leaves from
-		// one socket. A LAN dial pins its peer's fingerprint, so it has a client of its own,
+		// Static and API peers share one client. A LAN dial pins its peer's
+		// fingerprint, so it has a client of its own,
 		// still on the dialer's socket when there is one.
 		let (client, _held) = match (&self.shared.dial, target.lan) {
 			(Some(shared), false) => (moq_tokio::Client::clone(shared), None),
@@ -3251,7 +3251,9 @@ impl Cluster {
 			.cloned()
 			.context("cluster dial without a dial template (call Cluster::with_connect)")?;
 		let lan = target.is_some_and(|target| target.lan);
-		if lan && self.shared.dialer.is_none() {
+		// LAN-only startup validates the template on the same kind of ephemeral
+		// socket as the actual LAN dials, leaving a configured fixed port alone.
+		if self.shared.dialer.is_none() && (lan || !self.shared.config.dials_statics()) {
 			let mut bind = connect.resolve().bind;
 			bind.set_port(0);
 			connect.bind = Some(bind);

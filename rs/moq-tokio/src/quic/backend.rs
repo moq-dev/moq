@@ -385,7 +385,10 @@ struct Endpoints {
 
 impl Client {
 	pub fn is_closed(&self) -> bool {
-		self.endpoints.lock().unwrap().closed
+		// A server can close its listener independently of this client. No retry
+		// can replace that socket, unlike an ephemeral client endpoint.
+		let closed = self.endpoints.lock().unwrap().closed;
+		closed || (matches!(self.bind, Bind::Server(_)) && !self.quic.is_running())
 	}
 
 	/// Whether each endpoint binds on a simulated host rather than a UDP socket.
@@ -483,13 +486,15 @@ impl Client {
 		let closes: Vec<futures::future::BoxFuture<'static, ()>> = {
 			let mut endpoints = self.endpoints.lock().unwrap();
 			endpoints.closed = true;
-			let dialed = std::mem::take(&mut endpoints.dialed);
 			let owned = endpoints
 				.all
 				.iter()
 				.filter_map(|endpoint| endpoint.upgrade())
 				.map(|endpoint| Box::pin(endpoint.close(code, reason)) as _);
-			let dialed = dialed.into_iter().map(|conn| Box::pin(conn.close(code, reason)) as _);
+			let dialed = endpoints
+				.dialed
+				.iter()
+				.map(|conn| Box::pin(conn.close(code, reason)) as _);
 			owned.chain(dialed).collect()
 		};
 		async move {

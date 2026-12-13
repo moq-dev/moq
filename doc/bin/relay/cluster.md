@@ -533,13 +533,15 @@ services.moq-relay = {
 };
 ```
 
-Every cluster dial, and every redial, leaves from the relay's QUIC listening
-socket: `cluster.listen.bind` when set, else `listen.bind`. A peer then sees each
-link arrive from the address it would dial to reach this relay, which is the
-address a NAT in front of it admits replies to. `connect.bind` does not apply and
-is refused. A relay on the io\_uring workers (`runtime.io_uring`) does not share
-its socket: without a cluster listener, its dials bind `connect.bind`, one socket
-for static and API peers and an ephemeral port per LAN dial.
+Cluster QUIC dials and redials use the Tokio listener on `cluster.listen.bind`
+when set, otherwise `listen.bind`. Peers see the port they dial to reach this
+relay. Choose a listener that can reach every peer. For example, an IPv4-only
+listener cannot dial an IPv6-only peer. Leave `connect.bind` unset.
+
+Without a Tokio QUIC listener, including on io\_uring workers without a
+cluster listener, dials use `connect.bind`. Static and API peers share a client.
+An ephemeral port may change after failed attempts. LAN dials take their own
+ephemeral ports.
 
 The `/nodes` [internal endpoint](/bin/relay/http#get-nodes) lists the peers
 this relay dials, including peers still retrying, with their live transports and

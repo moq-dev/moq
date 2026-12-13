@@ -449,15 +449,16 @@ impl Client {
 	/// connection's first close even when a dropped session's own close would otherwise run
 	/// before the future is polled.
 	///
-	/// Clones share ownership of their endpoints, so this closes theirs too, including
-	/// fresh sockets opened after failed dials. Dropping the connections
+	/// Clones share their dials, so this closes theirs too, including fresh sockets
+	/// opened after failed dials. A [`Dialer`](crate::quic::Dialer) leaves the server's
+	/// listener and connections from other clients open. Dropping the connections
 	/// only queues the close, which nothing sends once the runtime stops: a process
 	/// that exits without this leaves each peer waiting out its idle timeout.
 	///
 	/// This closes at once, discarding stream data the peer has not acknowledged yet.
 	/// Call [`Connection::close`](crate::Connection::close) on each connection first to deliver it.
 	///
-	/// Only the QUIC endpoint is closed. WebSocket, TCP, and UDS sessions end when their
+	/// Only QUIC is closed. WebSocket, TCP, and UDS sessions end when their
 	/// [`Connection`](crate::Connection) is dropped (the kernel closes the socket on exit).
 	pub fn close(self) -> impl Future<Output = ()> + Send + 'static {
 		let quic = self.quic.map(crate::quic::Client::close);

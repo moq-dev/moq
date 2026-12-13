@@ -39,8 +39,8 @@ pub(crate) async fn peer() -> (SocketAddr, mpsc::UnboundedReceiver<(SocketAddr, 
 	(addr, recv)
 }
 
-/// Each source gets an independent upstream socket, as in the relay's cluster_fresh_port
-/// test, and a blocked source is black-holed. Report each source only once.
+/// Each source gets an independent upstream socket, and a blocked source is
+/// black-holed. Report each source only once.
 pub(crate) struct Proxy {
 	pub(crate) addr: SocketAddr,
 	pub(crate) sources: mpsc::UnboundedReceiver<SocketAddr>,
