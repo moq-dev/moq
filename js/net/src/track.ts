@@ -1089,6 +1089,12 @@ interface Departed {
 	first?: { start: bigint; stamp: Timestamp };
 }
 
+// Keep the lower-keyed of `record`'s stamped group and `other`, so no merge order can lose or raise
+// the bound. Mirrors the Rust `Departed::keep_lowest`.
+function keepLowest(record: Departed, other: Departed["first"]): void {
+	if (other && (!record.first || other.start < record.first.start)) record.first = other;
+}
+
 // A group's checked start, kept by key.
 interface CheckedStart {
 	start: bigint;
@@ -3131,24 +3137,25 @@ export class Producer {
 		const held = this.#keys[keyIndex(this.#keys, key) - 1];
 		const departed = this.#departed;
 		const at = lowerBound(departed, key);
+		const first = span.first && { start: key, stamp: span.first };
 		if (at > 0 && (held === undefined || departed[at - 1].start > held)) {
-			departed[at - 1].first ??= span.first && { start: key, stamp: span.first };
+			keepLowest(departed[at - 1], first);
 			return;
 		}
-		const shadowed = this.#forgetDepartedAbove(key);
-		const first = span.first ? { start: key, stamp: span.first } : shadowed?.first;
 		departed.splice(at, 0, { start: key, arrived: entry.arrived, first });
+		this.#forgetDepartedAbove(key);
 	}
 
-	// Forget the group gone between `key` and the next cached group, returning it: one at or below
-	// `key` shadows it now. Mirrors the Rust `TrackState::forget_departed_above`.
-	#forgetDepartedAbove(key: bigint): Departed | undefined {
+	// Forget the group gone between `key` and the next cached group: the record at or below `key`
+	// shadows it now, and keeps its stamped group if lower. Mirrors the Rust
+	// `TrackState::forget_departed_above`.
+	#forgetDepartedAbove(key: bigint): void {
 		const departed = this.#departed;
 		const at = lowerBound(departed, key + 1n);
 		const above = this.#keys[keyIndex(this.#keys, key + 1n)];
-		if (at < departed.length && (above === undefined || departed[at].start < above))
-			return departed.splice(at, 1)[0];
-		return undefined;
+		if (at >= departed.length || (above !== undefined && departed[at].start >= above)) return;
+		const [gone] = departed.splice(at, 1);
+		if (at > 0) keepLowest(departed[at - 1], gone.first);
 	}
 
 	// The starts a first frame of group `key` must fall between: the nearest checked

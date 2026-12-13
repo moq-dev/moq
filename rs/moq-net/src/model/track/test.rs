@@ -5059,6 +5059,62 @@ fn an_evicted_empty_group_keeps_the_start_evicted_above_it() {
 	}
 }
 
+/// A departure record keeps the lowest stamped group gone in its stretch whatever the order:
+/// a stretch merging as a cached group between two records leaves folds the upper record's
+/// stamp into the lower, and that group's own lower stamp then replaces it.
+#[test]
+#[cfg(feature = "async")]
+fn a_departure_record_keeps_the_lowest_stamped_group_in_any_order() {
+	let read = |producer: &Producer, max: Duration| {
+		let mut subscriber = producer.subscribe(
+			Subscription::default()
+				.with_ranges([Range {
+					start: crate::track::Start::Oldest,
+					end: None,
+					..Default::default()
+				}])
+				.with_max(max),
+		);
+		drain_groups(&mut subscriber)
+	};
+	let empty = |producer: &Producer, key: u64| {
+		producer
+			.create_empty(group::Info { start: key })
+			.unwrap()
+			.finish()
+			.unwrap();
+	};
+
+	// 800 leaving merges record 1000's stretch into record 500's.
+	let producer = track_producer("test", Info::timed());
+	write_group(&producer, 0);
+	empty(&producer, 500);
+	empty(&producer, 800);
+	write_group(&producer, 1000);
+	write_group(&producer, 3000);
+	for key in [500, 1000, 800] {
+		evict(&producer, key);
+	}
+	let merged = read(&producer, Duration::from_secs(1));
+	assert!(!merged.contains(&0), "the evicted 1000 still bounds it: {merged:?}");
+
+	// 700 leaving folds 1000's record into 500's, then its own lower stamp replaces it.
+	let producer = track_producer("test", Info::timed());
+	write_group(&producer, 0);
+	empty(&producer, 500);
+	write_group(&producer, 700);
+	write_group(&producer, 1000);
+	write_group(&producer, 3000);
+	for key in [500, 1000, 700] {
+		evict(&producer, key);
+	}
+	let lowered = read(&producer, Duration::from_millis(2200));
+	assert!(
+		!lowered.contains(&0),
+		"the evicted 700 bounds it, not 1000: {lowered:?}"
+	);
+}
+
 /// A finished track's live join measures the edge its publisher produced, not the newest
 /// group its cache still holds.
 #[test]

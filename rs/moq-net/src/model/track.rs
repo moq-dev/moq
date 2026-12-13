@@ -1007,6 +1007,14 @@ struct Departed {
 	first: Option<(u64, Timestamp)>,
 }
 
+impl Departed {
+	/// Keep the lower-keyed of this record's stamped group and `other`, so no merge order can
+	/// lose or raise the bound.
+	fn keep_lowest(&mut self, other: Option<(u64, Timestamp)>) {
+		self.first = self.first.into_iter().chain(other).min_by_key(|&(key, _)| key);
+	}
+}
+
 /// A publisher-produced group in [`TrackState::arrival`].
 #[derive(Clone, Copy, Debug)]
 struct Arrived {

@@ -635,30 +635,38 @@ impl TrackState {
 			.map_or(0, |(&below, _)| below + 1);
 		let first = self.started_at(slot).map(|stamp| (key, stamp));
 		if let Some((_, lower)) = self.cache_state_mut().eviction.departed.range_mut(below..key).next() {
-			lower.first = lower.first.or(first);
+			lower.keep_lowest(first);
 			return;
 		}
-		let shadowed = self.forget_departed_above(key);
 		self.cache_state_mut().eviction.departed.insert(
 			key,
 			Departed {
 				arrived: slot.arrived,
-				first: first.or(shadowed.and_then(|gone| gone.first)),
+				first,
 			},
 		);
+		self.forget_departed_above(key);
 	}
 
-	/// Forget the group gone between `key` and the next cached group, returning it: one at or
-	/// below `key` shadows it now.
-	pub(super) fn forget_departed_above(&mut self, key: u64) -> Option<Departed> {
-		let from = key.checked_add(1)?;
+	/// Forget the group gone between `key` and the next cached group: the record at or below
+	/// `key` shadows it now, and keeps its stamped group if lower.
+	pub(super) fn forget_departed_above(&mut self, key: u64) {
+		let Some(from) = key.checked_add(1) else {
+			return;
+		};
 		let above = self.cache_state().lookup.range(from..).next().map(|(&above, _)| above);
 		let shadowed = match above {
 			Some(above) => self.cache_state().eviction.departed.range(from..above).next(),
 			None => self.cache_state().eviction.departed.range(from..).next(),
 		};
-		let shadowed = *shadowed?.0;
-		self.cache_state_mut().eviction.departed.remove(&shadowed)
+		let Some(&shadowed) = shadowed.map(|(key, _)| key) else {
+			return;
+		};
+		let departed = &mut self.cache_state_mut().eviction.departed;
+		let gone = departed.remove(&shadowed).and_then(|gone| gone.first);
+		if let Some((_, shadow)) = departed.range_mut(..=key).next_back() {
+			shadow.keep_lowest(gone);
+		}
 	}
 
 	/// The live group gone just above `key` in `servable`, when the cache let it go below
@@ -1781,7 +1789,7 @@ impl TrackState {
 	}
 
 	/// Where group `key` ends, once its producer finished it whole: what bounds its reach
-	/// without a successor (see [`group::Producer::finish_at`]).
+	/// once superseded (see [`group::Producer::finish_at`]).
 	pub(super) fn own_end(&self, key: u64) -> Option<Timestamp> {
 		self.presented(self.cache_state().lookup.get(&key)?.end()?)
 	}
