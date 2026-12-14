@@ -6077,14 +6077,14 @@ fn a_read_finding_the_end_places_its_waiting_join_first() {
 			panic!("a drift");
 		};
 		let walked = match ordered {
-			true => cursor.poll_next_with(cursor.next_key.max(cursor.floor()), drift, &noop),
+			true => cursor.poll_next_with(cursor.next_key.max(cursor.floor()), drift, &mut Scan::next(true), &noop),
 			false => cursor.poll_recv_with(drift, Pick::Next, &noop),
 		};
 		let Poll::Ready(Ok(Walked::Again)) = walked else {
 			panic!("ordered={ordered}: the read ended without the group");
 		};
 		let peeked = match ordered {
-			true => cursor.poll_peek_next(&noop),
+			true => cursor.poll_peek_next(&mut Scan::next(true), &noop),
 			false => cursor.poll_peek_recv(Pick::Next, &noop),
 		};
 		let Poll::Ready(Ok(Some(peeked))) = peeked else {
@@ -7970,6 +7970,68 @@ fn drain_ordered(subscriber: &mut Ordered) -> Vec<u64> {
 	keys
 }
 
+/// A bounded time read over a default, zero-max-age track. The last group is
+/// fresh, and a range ending just before it gets only the gap.
+#[kio::test]
+async fn ordered_expiry_yields() {
+	let producer = track_producer("test", Info::default().with_timescale(Timescale::MILLI));
+	let last = 4097;
+	for start in 0..=last {
+		let frame = Frame::new(Timestamp::from_millis(start).unwrap(), b"x".as_slice());
+		producer.append_group(frame).unwrap().finish_at(start + 1).unwrap();
+	}
+	for end in [last, last - 1] {
+		let range = Range::from(Start::Time(0)).with_end(end).with_order(Order::Ascending);
+		let mut reader = producer
+			.subscribe(Subscription::default().with_ranges([range]))
+			.ordered();
+		kio::clock::sim::yield_now().await;
+		let mut yielded = false;
+		let item = std::future::poll_fn(|cx| {
+			let result = reader.poll_next_item(&kio::Waiter::new(cx.waker().clone()));
+			yielded |= result.is_pending();
+			result
+		})
+		.await
+		.unwrap();
+		assert!(yielded);
+		let Some(Item::Gap { range, error, .. }) = item else {
+			panic!("expected the expired prefix");
+		};
+		assert_eq!(range, 0..last);
+		assert_eq!(error.stream(), Some(&StreamError::Old));
+		let waiter = kio::Waiter::noop();
+		if end == last {
+			assert!(matches!(reader.poll_next_item(&waiter), Poll::Ready(Ok(Some(Item::Group(g)))) if g.start == last));
+		}
+		assert!(matches!(reader.poll_next_item(&waiter), Poll::Ready(Ok(None))));
+	}
+}
+
+/// A yield passes no key for good. Widening the budget reoffers the whole
+/// prefix, and a real wait after the last group still wakes on the next append.
+#[test]
+fn ordered_expiry_widens_while_yielded() {
+	let mut producer = track_producer("test", Info::timed());
+	for _ in 0..512 {
+		append_frozen(&mut producer);
+	}
+	let mut reader = producer.subscribe(within(Duration::ZERO, None)).ordered();
+	let (woke, waiter) = Flag::waiter();
+	assert!(reader.poll_next_item(&waiter).is_pending());
+	assert!(woke.take());
+	reader.update(replay()).unwrap();
+	for key in 0..512 {
+		assert!(matches!(reader.poll_next_item(&waiter), Poll::Ready(Ok(Some(Item::Group(g)))) if g.start == key));
+	}
+	woke.take();
+	assert!(reader.poll_next_item(&waiter).is_pending());
+	assert!(!woke.take());
+	append_frozen(&mut producer);
+	assert!(woke.take());
+	assert!(matches!(reader.poll_next_item(&waiter), Poll::Ready(Ok(Some(Item::Group(g)))) if g.start == 512));
+}
+
 /// A cached backlog is not free to deliver: a consumer that stalls and resumes would
 /// otherwise replay it at 1x and stay behind forever, since nothing it reads ever
 /// blocks. The budget applies as the cursor reads, exactly as on the arrival cursor.
@@ -8645,7 +8707,7 @@ fn the_first_arrival_retakes_a_pending_drift_snapshot() {
 		append_at(&mut producer, 0);
 		append_at(&mut producer, 1000);
 		let res = match ordered {
-			true => cursor.poll_next_with(0, drift, &waiter),
+			true => cursor.poll_next_with(0, drift, &mut Scan::next(true), &waiter),
 			false => cursor.poll_recv_with(drift, Pick::Next, &waiter),
 		};
 		let Poll::Ready(Ok(Walked::Found(peeked))) = res else {
@@ -12500,7 +12562,7 @@ fn next_group_returns_arrivals_in_order() {
 /// The key a peek reserves, without taking it.
 fn peek(subscriber: &mut Subscriber, ordered: bool) -> Poll<Option<u64>> {
 	subscriber
-		.poll_peek_group(ordered, Pick::Next, &kio::Waiter::noop())
+		.poll_peek_group(&mut Scan::next(ordered), &kio::Waiter::noop())
 		.map(|res| res.unwrap().map(|reserved| reserved.key()))
 }
 
@@ -12541,7 +12603,8 @@ fn an_ordered_skip_counts_only_convictions_not_delivered_elsewhere() {
 		append_at(&mut producer, second * 1000);
 	}
 	let mut subscriber = producer.subscribe(within(Duration::ZERO, None));
-	let Poll::Ready(Ok(Some(reserved))) = subscriber.poll_peek_group(true, Pick::Next, &kio::Waiter::noop()) else {
+	let Poll::Ready(Ok(Some(reserved))) = subscriber.poll_peek_group(&mut Scan::next(true), &kio::Waiter::noop())
+	else {
 		panic!("group 3 is servable");
 	};
 	assert_eq!(reserved.key(), 3);
@@ -12601,7 +12664,8 @@ fn taking_a_peeked_group_does_not_substitute_after_eviction() {
 				.finish()
 				.unwrap();
 		}
-		let Poll::Ready(Ok(Some(reserved))) = subscriber.poll_peek_group(ordered, Pick::Next, &kio::Waiter::noop())
+		let Poll::Ready(Ok(Some(reserved))) =
+			subscriber.poll_peek_group(&mut Scan::next(ordered), &kio::Waiter::noop())
 		else {
 			panic!("group 1 is servable");
 		};
@@ -12664,7 +12728,11 @@ fn peeking_keeps_each_orders_cursor_and_rechecks_bounds() {
 		assert_eq!(group.start, first);
 		let second = if ordered { 2 } else { 1 };
 		subscriber.set_range(..0);
-		assert!(subscriber.poll_peek_group(ordered, Pick::Next, &waiter).is_pending());
+		assert!(
+			subscriber
+				.poll_peek_group(&mut Scan::next(ordered), &waiter)
+				.is_pending()
+		);
 		subscriber.set_range(..);
 		assert_eq!(peek(&mut subscriber, ordered), Poll::Ready(Some(second)));
 	}
