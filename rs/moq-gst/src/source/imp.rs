@@ -241,6 +241,8 @@ fn connect(
 
 #[derive(Default)]
 pub struct MoqSrc {
+	#[cfg(test)]
+	offline: tokio::sync::Notify,
 	settings: Mutex<Settings>,
 	session: Mutex<Option<SessionController>>,
 }
@@ -593,6 +595,7 @@ impl Pads {
 			rendition: rendition.clone(),
 			pad,
 			added: false,
+			last: None,
 		};
 		let (disable, disabled) = watch::channel(false);
 		let task = RUNTIME.spawn(STREAMING.scope(element.clone(), actor.run(commands.clone(), disabled)));
@@ -677,6 +680,17 @@ struct PadActor {
 	pad: gst::Pad,
 	/// Set once a play added the pad to the element.
 	added: bool,
+	/// Updated by the sole writer, after downstream accepts a buffer.
+	last: Option<Pushed>,
+}
+
+/// The last group pushed on this pad. A new play starts with a fresh decoder, so it
+/// must skip the whole group even if the previous play stopped partway through it.
+struct Pushed {
+	path: moq_net::Path,
+	identity: moq_net::Identity,
+	track: String,
+	group: u64,
 }
 
 impl PadActor {
@@ -765,7 +779,7 @@ impl PadActor {
 		if *play.shutdown.borrow() {
 			let _ = self.pad.set_active(false);
 		}
-		play.stream(&self.pad, &self.rendition).await;
+		play.stream(&self.pad, &self.rendition, &mut self.last).await;
 		Exit::Done
 	}
 
@@ -827,6 +841,13 @@ struct Session {
 	shutdown: watch::Receiver<bool>,
 }
 
+/// The current catalog run. Its timeline survives a return of the same identity.
+struct Run {
+	id: Option<moq_net::Identity>,
+	timeline: Arc<Timeline>,
+	cancel: watch::Sender<bool>,
+}
+
 impl Session {
 	/// A session for `element`, with no pads yet.
 	fn new(element: glib::WeakRef<super::MoqSrc>, shutdown: watch::Receiver<bool>, max_delay: Duration) -> Self {
@@ -875,8 +896,7 @@ impl Session {
 		let mut follow = origin.follow(path, None)?;
 		let mut shutdown = self.shutdown.clone();
 		let mut runs = tokio::task::JoinSet::new();
-		// Cancels the latest run.
-		let mut latest: Option<watch::Sender<bool>> = None;
+		let mut latest: Option<Run> = None;
 		let mut lost = std::pin::pin!(lost);
 
 		tracing::info!(%path, "waiting for broadcast to be announced");
@@ -891,6 +911,10 @@ impl Session {
 					}
 					Ok(None) => {
 						tracing::info!(%path, "offline, holding pads until it returns");
+						#[cfg(test)]
+						if let Some(element) = self.element.upgrade() {
+							element.imp().offline.notify_one();
+						}
 						None
 					}
 					Err(moq_net::Error::Closed) => break Ok(()),
@@ -906,16 +930,33 @@ impl Session {
 			if let Some(broadcast) = broadcast {
 				// Cut over at once: the old run's readers hand their pads back without waiting for their
 				// subscriptions to end.
-				if let Some(cancel) = latest.take() {
-					let _ = cancel.send(true);
-				}
-				// The follower hands out each identity, so a run never moves off its own.
-				latest = Some(self.play(&mut runs, moq_mux::Source::pinned(origin.clone(), broadcast)));
+				let id = broadcast.info().identity.clone();
+				let timeline = latest
+					.take()
+					.and_then(|run| {
+						let _ = run.cancel.send(true);
+						(id.is_some() && run.id == id).then_some(run.timeline)
+					})
+					.unwrap_or_default();
+				let source = moq_mux::Source::pinned(origin.clone(), broadcast);
+				let (cancel, mut cancelled) = watch::channel(false);
+				latest = Some(Run {
+					id,
+					timeline: timeline.clone(),
+					cancel,
+				});
+				let session = self.clone();
+				runs.spawn_on(
+					STREAMING.scope(self.element.clone(), async move {
+						session.follow_catalog(source, timeline, &mut cancelled).await
+					}),
+					RUNTIME.handle(),
+				);
 			}
 		};
 
-		if let Some(cancel) = latest.take() {
-			let _ = cancel.send(true);
+		if let Some(run) = latest {
+			let _ = run.cancel.send(true);
 		}
 		while runs.join_next().await.is_some() {}
 		// A stop removes the pads; anything else ends the stream downstream first.
@@ -924,24 +965,15 @@ impl Session {
 		result
 	}
 
-	/// Start the identity handed out by the follower until it ends or is replaced, returning its
-	/// cancel handle.
-	fn play(&self, runs: &mut tokio::task::JoinSet<Result<()>>, source: moq_mux::Source) -> watch::Sender<bool> {
-		let (cancel, mut cancelled) = watch::channel(false);
-		let session = self.clone();
-		runs.spawn_on(
-			STREAMING.scope(self.element.clone(), async move {
-				session.follow_catalog(source, &mut cancelled).await
-			}),
-			RUNTIME.handle(),
-		);
-		cancel
-	}
-
 	/// Follow one broadcast's catalog, with one [`Follower`] per broadcast its renditions reference.
 	/// Returns once the catalog closes and the last follower drains, or `cancel` fires. The pads stay
 	/// with the session, except those of renditions the catalog retired.
-	async fn follow_catalog(&self, source: moq_mux::Source, cancel: &mut watch::Receiver<bool>) -> Result<()> {
+	async fn follow_catalog(
+		&self,
+		source: moq_mux::Source,
+		timeline: Arc<Timeline>,
+		cancel: &mut watch::Receiver<bool>,
+	) -> Result<()> {
 		let broadcast = source.broadcast();
 		// A restart can drop the resolved publisher before this run first gets polled. Treat
 		// loss at subscription the same as loss during reading, so an obsolete run cannot fail
@@ -969,7 +1001,7 @@ impl Session {
 		let playback = Playback {
 			session: self.clone(),
 			broadcast: broadcast.clone(),
-			timeline: Arc::default(),
+			timeline,
 			stop: stopped,
 		};
 		let mut followers: HashMap<moq_net::Path, Followed> = HashMap::new();
@@ -1223,7 +1255,7 @@ impl Followed {
 }
 
 /// What one broadcast run shares with every follower and reader it starts. The session survives a
-/// broadcast switch; the run's timing does not.
+/// broadcast switch. Only the same identity keeps its timing.
 #[derive(Clone)]
 struct Playback {
 	session: Session,
@@ -1762,7 +1794,7 @@ struct Play {
 impl Play {
 	/// Stream the track's frames to `pad` until the track ends, errors, its identity stops serving,
 	/// or the reader is cancelled.
-	async fn stream(self, pad: &gst::Pad, rendition: &Rendition) {
+	async fn stream(self, pad: &gst::Pad, rendition: &Rendition, last: &mut Option<Pushed>) {
 		let Play {
 			element,
 			shape,
@@ -1775,7 +1807,17 @@ impl Play {
 			..
 		} = self;
 		let (kind, name) = (rendition.0, &rendition.1);
-		let mut sent_segment = false;
+		// Snapshot the boundary once: later frames in a group this play starts still belong to it.
+		let info = identity.info();
+		let through = last
+			.as_ref()
+			.filter(|previous| {
+				Some(&previous.identity) == info.identity.as_ref()
+					&& previous.path == info.path
+					&& previous.track == shape.track
+			})
+			.map(|previous| previous.group);
+
 		// Each play starts a new stream on the pad, which opusdec decodes from a fresh state.
 		let mut clip = OpusClip::new(&shape.caps, shape.warmup);
 		let mut first = true;
@@ -1807,10 +1849,13 @@ impl Play {
 					if cancel.has_changed().unwrap_or(true) {
 						return;
 					}
+					if through.is_some_and(|last| group <= last) {
+						continue;
+					}
 					// Nothing precedes group 0, and a group delivers from its frame 0 or not at
 					// all, so a play that reads it first decodes from the encoder's first packet,
 					// which has no history to warm up from.
-					if std::mem::take(&mut first)
+					if first
 						&& group == 0 && let Some(clip) = &mut clip
 					{
 						clip.track_start();
@@ -1842,12 +1887,11 @@ impl Play {
 						}
 						return;
 					}
-					let segment = (!sent_segment).then(|| {
+					let segment = first.then(|| {
 						let base = element
 							.upgrade()
 							.and_then(|obj| obj.current_running_time())
 							.unwrap_or(gst::ClockTime::ZERO);
-						sent_segment = true;
 						gst::event::Segment::new(timeline.segment(buffer.pts().unwrap(), base))
 					});
 					// pad.push() blocks until downstream accepts the buffer (full queues, a
@@ -1861,7 +1905,19 @@ impl Play {
 						pad.push(buffer)
 					});
 					match pushed {
-						Ok(_) => {}
+						Ok(_) => {
+							if first {
+								first = false;
+								*last = info.identity.clone().map(|identity| Pushed {
+									path: info.path.clone(),
+									identity,
+									track: shape.track.clone(),
+									group,
+								});
+							} else if let Some(previous) = last {
+								previous.group = group;
+							}
+						}
 						Err(gst::FlowError::NotNegotiated) => {
 							if let Some(obj) = element.upgrade() {
 								gst::element_error!(
@@ -2560,7 +2616,7 @@ mod session_tests {
 			let (origin, _driver) = moq_net::origin::Producer::new(Default::default());
 			let source = moq_mux::Source::new(origin.consume(), broadcast);
 			Session::new(element, stopping, DEFAULT_MAX_DELAY)
-				.follow_catalog(source, &mut shutdown)
+				.follow_catalog(source, Default::default(), &mut shutdown)
 				.await
 		})
 	}
@@ -2762,8 +2818,9 @@ mod session_tests {
 							pads,
 							shutdown,
 						};
-						let task =
-							super::RUNTIME.spawn(async move { session.follow_catalog(source, &mut cancelled).await });
+						let task = super::RUNTIME.spawn(async move {
+							session.follow_catalog(source, Default::default(), &mut cancelled).await
+						});
 						let first = usize::from(audio_first);
 						let other = 1 - first;
 						let mut write = |index: usize, seconds: u64| {
@@ -3002,7 +3059,7 @@ mod session_tests {
 		let session = super::RUNTIME.spawn(async move {
 			let stopping = cancelled.clone();
 			Session::new(weak, stopping, max_delay)
-				.follow_catalog(source, &mut cancelled)
+				.follow_catalog(source, Default::default(), &mut cancelled)
 				.await
 		});
 
@@ -3043,7 +3100,7 @@ mod session_tests {
 		let session = super::RUNTIME.spawn(async move {
 			let stopping = cancelled.clone();
 			Session::new(weak, stopping, max_delay)
-				.follow_catalog(source, &mut cancelled)
+				.follow_catalog(source, Default::default(), &mut cancelled)
 				.await
 		});
 
@@ -3594,7 +3651,8 @@ mod session_tests {
 				pads,
 				shutdown,
 			};
-			super::RUNTIME.spawn(async move { session.follow_catalog(source, &mut cancelled).await })
+			super::RUNTIME
+				.spawn(async move { session.follow_catalog(source, Default::default(), &mut cancelled).await })
 		};
 		let pad = super::RUNTIME.block_on(adds.recv()).unwrap();
 		assert!(pad.starts_with("video_"), "{pad} was added first");
@@ -3709,7 +3767,8 @@ mod session_tests {
 				pads: pads.clone(),
 				shutdown,
 			};
-			super::RUNTIME.spawn(async move { session.follow_catalog(source, &mut cancelled).await })
+			super::RUNTIME
+				.spawn(async move { session.follow_catalog(source, Default::default(), &mut cancelled).await })
 		};
 		super::RUNTIME.block_on(buffers.recv()).unwrap();
 
@@ -4696,7 +4755,7 @@ mod session_tests {
 				shutdown,
 			};
 			let pad = gst::Pad::builder(gst::PadDirection::Src).build();
-			super::RUNTIME.block_on(play.stream(&pad, &rendition));
+			super::RUNTIME.block_on(play.stream(&pad, &rendition, &mut None));
 			assert!(
 				finished.contains(&rendition, "video", super::Attached { serial: 1, start: 2 }),
 				"the end was not recorded for the identity's next start (cancelled: {cancelled})"
@@ -4790,7 +4849,7 @@ mod session_tests {
 			let source = moq_mux::Source::new(origin.consume(), room.broadcast.consume());
 			super::RUNTIME.spawn(async move {
 				Session::new(weak, shutdown, DEFAULT_MAX_DELAY)
-					.follow_catalog(source, &mut cancelled)
+					.follow_catalog(source, Default::default(), &mut cancelled)
 					.await
 			})
 		};
@@ -5583,7 +5642,11 @@ mod session_tests {
 		let (_shutdown, shutdown) = watch::channel(false);
 		let (_cancel, mut cancel) = watch::channel(false);
 		let result = super::RUNTIME.block_on(
-			Session::new(element.downgrade(), shutdown, DEFAULT_MAX_DELAY).follow_catalog(source, &mut cancel),
+			Session::new(element.downgrade(), shutdown, DEFAULT_MAX_DELAY).follow_catalog(
+				source,
+				Default::default(),
+				&mut cancel,
+			),
 		);
 		assert!(result.is_ok(), "{result:?}");
 	}
@@ -5759,8 +5822,7 @@ mod session_tests {
 	///
 	/// The publisher stamps frames from the pipeline's test clock, which stands still while a
 	/// frame travels, so a frame is late only when moqsrc placed it wrong, however long it took
-	/// to arrive. A frame placed later than it was stamped waits on the clock, which then moves
-	/// to it as real time would.
+	/// to arrive. A wait past the current stamp would add playback delay.
 	fn rendered(sink: &gst::Element, publisher: &mut Publisher, tag: u8) {
 		const FRAMES: usize = 10;
 		let clock = test_clock(sink);
@@ -5802,9 +5864,8 @@ mod session_tests {
 			if !waiting {
 				return None;
 			}
-			if let Some(due) = clock.next_entry_time().filter(|due| *due > clock.time()) {
-				clock.set_time(due);
-			}
+			let due = clock.next_entry_time().unwrap();
+			assert!(due <= clock.time(), "sink waits until {due} at {}", clock.time());
 			clock.process_next_clock_id().unwrap();
 			let outcome = outcomes
 				.recv_timeout(Duration::from_secs(10))
@@ -5971,8 +6032,36 @@ mod session_tests {
 		let mut publisher = Publisher::new(&relay.origin, Default::default(), video_rendition());
 		let (pipeline, sink) = pipeline(&relay.url);
 		rendered(&sink, &mut publisher, 1);
+		// A quick redial can leave the original reader running. Keep the relay down until
+		// the source sees the path go offline, forcing a new catalog run on its return.
+		let src = pipeline
+			.by_name("src")
+			.unwrap()
+			.downcast::<super::super::MoqSrc>()
+			.unwrap();
+		*relay.admit.lock().unwrap() = Admit::Down;
 		relay.close.send(moq_net::Error::ProtocolViolation).unwrap();
+		super::RUNTIME
+			.block_on(async { kio::clock::timeout(Duration::from_secs(10), src.imp().offline.notified()).await })
+			.expect("the source never went offline");
+
+		// Count even the buffers a synced sink would drop as late.
+		let (sent, tags) = std::sync::mpsc::channel();
+		sink.static_pad("sink")
+			.unwrap()
+			.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+				let _ = sent.send(info.buffer().unwrap().map_readable().unwrap()[0]);
+				gst::PadProbeReturn::Ok
+			});
+		// The first new frame is already 50 ms old when the relay returns. Rebasing
+		// the timeline there would put the next frame 50 ms into the future.
+		let clock = test_clock(&sink);
+		clock.set_time(clock.time() + gst::ClockTime::from_mseconds(50));
+		publisher.write(2);
+		clock.set_time(clock.time() + gst::ClockTime::from_mseconds(50));
+		*relay.admit.lock().unwrap() = Admit::Serve;
 		rendered(&sink, &mut publisher, 2);
+		assert!(tags.try_iter().all(|tag| tag == 2), "a group played twice");
 		assert_played_cleanly(pipeline);
 		relay.stop();
 	}
