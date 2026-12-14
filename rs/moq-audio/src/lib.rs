@@ -77,6 +77,7 @@ mod comfort;
 mod error;
 mod format;
 mod frame;
+#[cfg(test)]
 mod jitter;
 mod layout;
 mod level;

@@ -237,10 +237,10 @@ the opt-in `vpx` feature adds software VP8 and VP9 through the build host's
 libvpx. The log
 names the decoder each track opened.
 
-Playback starts at the newest group and trails the live edge by `--delay`. The
-default, `auto`, sizes the buffer to how unevenly audio arrives, with the same
-[algorithm](/concept/audio-jitter) as the browser player. A duration fixes the
-delay instead. Audio and video play from one clock and stay in sync while both
+Playback trails the live edge by `--delay`. The default, `auto`, measures how
+unevenly audio and video arrive with the browser player's
+[algorithm](/concept/audio-jitter) and follows the larger target. A duration
+fixes the delay. Audio and video play from one clock and stay in sync while both
 arrive on time. After a stall, video shows each late frame as it arrives, while
 audio slows down and falls behind the clock rather than dropping what arrives
 late, then speeds up until it is back on it. Audio that trails by more than

@@ -11,10 +11,6 @@ use crate::subscribe::{CatalogFormatArg, Mode, SelectArgs};
 
 use moq_mux::container::DELAY_MAX;
 
-/// How far playback trails the live edge under `auto` while audio holds no
-/// estimate, as when there is none: video has no estimator of its own.
-const AUTO_VIDEO_DELAY: Duration = Duration::from_millis(100);
-
 /// How far past the shared delay audio is still waited on and observed: the
 /// arrival estimate's 2 s ceiling, so every frame late enough to move the
 /// target is measured. `--stretch` does not size it.
@@ -23,7 +19,7 @@ pub(super) const REACH: Duration = Duration::from_secs(2);
 /// How far playback trails the live edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Delay {
-	/// Sized from how unevenly audio arrives, and following it as that changes.
+	/// Follow the larger of the audio and video estimates.
 	Auto,
 	/// Held at exactly this.
 	Fixed(Duration),
@@ -63,9 +59,9 @@ pub struct Args {
 	/// How far playback trails the live edge: `auto`, or a fixed duration.
 	///
 	/// The first video picture appears immediately while the buffer fills. Paced playback
-	/// then trails the live edge by this delay. `auto` measures how unevenly audio
-	/// arrives and follows it, so a publisher that flushes in bursts gets a buffer deep
-	/// enough to play through them. A duration fixes the delay instead, and doubles as the
+	/// then trails the live edge by this delay. `auto` measures how unevenly audio and
+	/// video arrive and follows the larger target, giving bursty streams a buffer deep
+	/// enough to play through bursts. A duration fixes the delay instead, and doubles as the
 	/// staleness budget, since nothing older than the playhead is worth presenting. The
 	/// speaker holds the delay, with a 50ms floor under it, so a smaller value than that
 	/// does not reach the picture either.
@@ -134,11 +130,6 @@ impl Args {
 	/// How far audio may trail the clock before it skips onto it; zero turns the time stretch off.
 	pub(super) fn stretch(&self) -> Duration {
 		self.stretch.into()
-	}
-
-	/// How far playback trails the live edge while no audio estimate sets it.
-	pub(super) fn video_delay(&self) -> Duration {
-		self.fixed_delay().unwrap_or(AUTO_VIDEO_DELAY)
 	}
 
 	/// Reject a codec the local decoders can't open.
@@ -243,7 +234,6 @@ mod tests {
 		let args = parse(&["--delay", "500ms"]);
 		assert_eq!(args.fixed_delay(), Some(Duration::from_millis(500)));
 		assert_eq!(args.max_delay(), Duration::from_millis(2500));
-		assert_eq!(args.video_delay(), Duration::from_millis(500));
 
 		for stretch in ["0", "200ms", "5s"] {
 			let args = parse(&["--delay", "500ms", "--stretch", stretch]);

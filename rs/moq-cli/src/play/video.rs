@@ -6,6 +6,9 @@ use std::time::Duration;
 
 use kio::clock::Instant;
 use moq_mux::container::{Frame, Read};
+#[cfg(test)]
+use moq_mux::estimate::Mode;
+use moq_mux::estimate::Target;
 
 use super::buffer::Buffer;
 use super::output::Output;
@@ -77,9 +80,9 @@ pub(super) struct Video<O> {
 	pub changed: Arc<tokio::sync::Notify>,
 	pub output: O,
 	pub max_delay: Duration,
-	/// The playout delay the subscription was opened for; a shared delay past it grows every budget by the excess.
+	/// The fixed playout delay, zero under auto; a shared delay past it grows every budget by the excess.
 	pub min_delay: Duration,
-	/// The rendition's catalog `delay`, held as this track's playout target.
+	/// The rendition's catalog `delay`, added to the measured target.
 	pub delay: tokio::sync::watch::Receiver<Option<Duration>>,
 }
 
@@ -172,7 +175,8 @@ impl<O: Output> Video<O> {
 	/// Play `track` through `decoder`.
 	#[cfg(test)]
 	pub async fn run<D: Decoder>(self, track: Track, decoder: D) -> anyhow::Result<()> {
-		self.resume(None, track, decoder).await
+		let target = Target::new(Mode::Fixed(self.min_delay), None);
+		self.resume(None, track, decoder, kio::Lock::new(target)).await
 	}
 
 	/// Play `track` through `decoder`, starting with `first`, already read from it.
@@ -181,6 +185,7 @@ impl<O: Output> Video<O> {
 		mut first: Option<Read>,
 		mut track: Track,
 		mut decoder: D,
+		estimate: kio::Lock<Target>,
 	) -> anyhow::Result<()> {
 		struct Screen<'a, O: Output>(&'a O);
 		impl<O: Output> Drop for Screen<'_, O> {
@@ -199,13 +204,17 @@ impl<O: Output> Video<O> {
 		let advanced = tokio::sync::Notify::new();
 		let role = self.presentation.track(moq_mux::container::Kind::Video);
 		let receive = async {
-			// Video has no jitter estimate, so its target is the encoder delay alone,
-			// which holds audio back with it.
 			let mut encoder = self.delay.clone();
-			let target = |delay: Option<Duration>| {
-				if let Some(delay) = delay
-					&& role.set_target(delay)
-				{
+			let auto = estimate.lock().is_auto();
+			// The receiver can drain several pictures in one turn before the
+			// decoder runs. Keep its decode lead locally so a short target
+			// cannot evict their keyframe. The wire still follows the clock.
+			let retention = |held| {
+				let budget: Duration = self.max_delay + held;
+				if auto { budget.max(DECODE_AHEAD) } else { budget }
+			};
+			let target = |delay| {
+				if auto && role.set_target(estimate.lock().playout(delay)) {
 					self.changed.notify_one();
 					self.output.send(Event::Wake);
 				}
@@ -241,7 +250,7 @@ impl<O: Output> Video<O> {
 					.filter(|segment| segment.oldest().is_some())
 					.filter_map(|segment| segment.arrived)
 					.min()
-					.is_some_and(|arrived| arrived.elapsed() > self.max_delay + held)
+					.is_some_and(|arrived| arrived.elapsed() > retention(held))
 				{
 					tokio::select! {
 						() = advanced.notified() => {}
@@ -255,18 +264,34 @@ impl<O: Output> Video<O> {
 				let read = if let Some(read) = first.take() {
 					Some(read)
 				} else {
-					tokio::select! {
-					read = track.read() => read?,
-					Ok(()) = encoder.changed() => {
-						target(*encoder.borrow_and_update());
-						continue;
+					let read = tokio::select! {
+						read = track.read() => read?,
+						Ok(()) = encoder.changed() => {
+							target(*encoder.borrow_and_update());
+							continue;
+						}
+						delay = role.delay_changed(shared) => {
+							shared = delay;
+							follow(&mut track, &mut held, shared);
+							continue;
+						}
+					};
+					if let Some(item) = &read
+						&& auto
+					{
+						let changed = {
+							let mut current = estimate.lock();
+							let before = current.delay();
+							current.read(&track, item);
+							current.delay() != before
+						};
+						if changed {
+							target(*encoder.borrow_and_update());
+							shared = schedule.delay();
+							follow(&mut track, &mut held, shared);
+						}
 					}
-					delay = role.delay_changed(shared) => {
-						shared = delay;
-						follow(&mut track, &mut held, shared);
-						continue;
-					}
-					}
+					read
 				};
 				let mut buffers = buffers.lock().unwrap();
 				let before = buffers.front().unwrap().generation;
@@ -292,11 +317,11 @@ impl<O: Output> Video<O> {
 						if let Some(report) = &self.report {
 							report.frame(frame.timestamp, frame.payload.len());
 						}
-						if role.received(frame.timestamp, Instant::now()) {
+						if role.received(frame.timestamp, track.arrival().unwrap_or_else(Instant::now)) {
 							self.output.send(Event::Wake);
 						}
 						let back = buffers.back_mut().unwrap();
-						let late = back.push(frame, self.max_delay + held);
+						let late = back.push(frame, retention(held));
 						if let Some(report) = &self.report {
 							report.late(late as u64);
 						}
@@ -674,6 +699,26 @@ pub(super) mod tests {
 		moq_mux::container::Consumer::new(subscriber, format)
 	}
 
+	#[tokio::test(start_paused = true)]
+	async fn a_short_auto_target_keeps_a_burst_decodable() {
+		let mut target = Target::new(Mode::Auto(Duration::ZERO), None);
+		for i in 0..500 {
+			let media = Duration::from_millis(i * 16);
+			target.observe(Instant::ZERO.saturating_add(media), media);
+		}
+		let delay = target.delay();
+		assert_eq!(delay, Duration::from_millis(20));
+		let media = media(Duration::ZERO);
+		let track = track([frame(0, true), frame(16, false), frame(33, false)], delay).await;
+		let decoder = Buffered::default();
+		let decoded = decoder.decoded.clone();
+		playback(&media, Duration::ZERO)
+			.resume(None, track, decoder, kio::Lock::new(target))
+			.await
+			.unwrap();
+		assert_eq!(decoded.lock().unwrap().len(), 3);
+	}
+
 	/// A burst through a codec that needs two inputs for its first picture.
 	pub(in crate::play) async fn poster_burst(
 		delay: Duration,
@@ -683,7 +728,7 @@ pub(super) mod tests {
 		let track = track([frame(0, true), frame(40, false), frame(80, false)], delay).await;
 		let decoder = Buffered::default();
 		let decoded = decoder.decoded.clone();
-		let task = tokio::spawn(playback(&media, delay).resume(None, track, decoder));
+		let task = tokio::spawn(playback(&media, delay).run(track, decoder));
 		tokio::task::yield_now().await;
 		let submitted: Vec<_> = decoded
 			.lock()
@@ -740,12 +785,17 @@ pub(super) mod tests {
 			delay,
 			..playback(&media, budget)
 		};
-		let task = tokio::spawn(video.run(track_consumer, Buffered::default()));
+		let task = tokio::spawn(video.resume(
+			None,
+			track_consumer,
+			Buffered::default(),
+			kio::Lock::new(Target::new(Mode::Auto(Duration::ZERO), None)),
+		));
 		producer.write(frame(0, true)).unwrap();
 		settle().await;
 		assert_eq!(
 			media.presentation.due(moq_net::Timestamp::ZERO),
-			start.checked_add(Duration::from_millis(200)),
+			start.checked_add(Duration::from_millis(300)),
 			"audio plays in sync with the delayed video"
 		);
 
@@ -755,7 +805,7 @@ pub(super) mod tests {
 		let clock = media.presentation.consume();
 		assert_eq!(
 			clock.delay(),
-			Duration::from_millis(300),
+			Duration::from_millis(400),
 			"a rising catalog delay moves the schedule"
 		);
 

@@ -1312,6 +1312,8 @@ impl MoqVideoConsumer {
 		let reference = catalog_video.broadcast.clone();
 		let cfg = video_config(catalog_video)?;
 		let mut options = moq_video::decode::Options::default();
+		// This binding exposes only an explicit playout delay.
+		options.estimate = false;
 		let backend = output.backend.map(Into::into).unwrap_or_default();
 		(options.decoder.output, options.decoder.backend) = decoder_output(output.surface, HAS_SURFACE, backend)?;
 		// Through the binding, which follows a cold claim onto its job.

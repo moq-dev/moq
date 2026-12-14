@@ -17,6 +17,7 @@ use super::playback::{Half, Kind, Playback, Running, Switch, Track, joined};
 use super::timeline::Playhead;
 use super::video::{Picture, Video};
 use super::window::Event;
+use moq_mux::estimate::{Mode, Target};
 use moq_mux::sync::Producer as Presentation;
 
 /// How much longer than the speaker holds to wait for it to drain. A device that
@@ -78,7 +79,7 @@ impl<O: Output> Media<O> {
 
 					// Another identity's timeline is its own, so nothing of the old one carries over.
 					drop(playing.take());
-					self.presentation = self.presentation.reset(self.args.video_delay());
+					self.presentation = self.presentation.reset(self.args.fixed_delay().unwrap_or_default());
 					self.playhead = self.playhead.clone().reset();
 					self.video.lock().unwrap().clear();
 					self.drained.notify_one();
@@ -136,6 +137,8 @@ impl<O: Output> Media<O> {
 		// replaced lets go: the presentation clock keeps one track per kind, and the old one's
 		// release would clear the new one's.
 		let video_clock = Arc::new(tokio::sync::Mutex::new(()));
+		// Keep only the last promoted rendition, even if it ends before its successor opens.
+		let mut previous_video = None;
 		// Shared by an audio rendition and the retired tails still playing beside
 		// it, so their sinks mix on one stream: a second stream on an exclusive
 		// device would fail to open. Released once none of them is left; the
@@ -272,8 +275,8 @@ impl<O: Output> Media<O> {
 									frames: self.video.clone(),
 									changed: self.drained.clone(),
 									output: self.output.clone(),
-									max_delay: self.args.video_delay(),
-									min_delay: self.args.video_delay(),
+									max_delay: self.args.fixed_delay().unwrap_or_default(),
+									min_delay: self.args.fixed_delay().unwrap_or_default(),
 									delay: held,
 								};
 								let (stop, mut stopped) = tokio::sync::oneshot::channel();
@@ -289,6 +292,8 @@ impl<O: Output> Media<O> {
 								demand.hold(&self.args, playback.latest().and_then(|snapshot| snapshot.video.renditions.get(&demand.name)).and_then(|config| config.delay));
 								let (first, track, decoder) = (ready.first, ready.track, ready.decoder);
 								let clock = video_clock.clone();
+								let target = kio::Lock::new(ready.target);
+								previous_video = Some((ready.reference.clone(), target.clone()));
 								tasks.spawn(async move {
 									// The task it replaces is stopped as this starts, so this waits only
 									// for that task to let go of the video clock.
@@ -296,7 +301,7 @@ impl<O: Output> Media<O> {
 										clock = clock.lock_owned() => clock,
 										_ = &mut stopped => return (Kind::Video, task, Ok((false, None))),
 									};
-									let result = until_stopped(player.resume(Some(first), track, decoder), stopped).await;
+									let result = until_stopped(player.resume(Some(first), track, decoder, target), stopped).await;
 									// Its hold on the video clock went with `resume`.
 									drop(clock);
 									(Kind::Video, task, result.map(|(finished, _)| (finished, None)))
@@ -617,8 +622,14 @@ impl<O: Output> Media<O> {
 					{
 						// Replaces one still opening, which the newer snapshot or viewport overrides.
 						let candidates = Arc::new(Mutex::new(candidates));
-						let future =
-							self.open_video(&source, snapshot.video.clone(), available, turning, candidates.clone());
+						let future = self.open_video(
+							&source,
+							snapshot.video.clone(),
+							available,
+							turning,
+							candidates.clone(),
+							previous_video.clone(),
+						);
 						video.open(Opening {
 							candidates,
 							future: Box::pin(future),
@@ -676,12 +687,14 @@ impl<O: Output> Media<O> {
 		available: Vec<VideoCandidate>,
 		turning: bool,
 		order: Order<hang::catalog::VideoConfig>,
+		previous: Option<(Track, kio::Lock<Target>)>,
 	) -> Opened<VideoReady> {
 		let render = self.output.render().await;
 		let orientation = *self.viewport.borrow();
 		let arranged = arrange(&video, available, orientation, turning);
 		order.lock().unwrap().clone_from(&arranged);
 		let video = &video;
+		let previous = previous.as_ref();
 		open_first(
 			source,
 			"video",
@@ -696,9 +709,17 @@ impl<O: Output> Media<O> {
 				let decoder = moq_video::decode::Sink::open(&config, &decode).await?;
 				// Nothing older than the playhead is worth presenting, so the delay
 				// doubles as the staleness budget on the wire.
+				let fixed = self.args.fixed_delay();
+				let mut target = Target::video(fixed.map_or(Mode::Auto(Duration::ZERO), Mode::Fixed), &config);
+				if let Some((path, outgoing)) = previous
+					&& path.same_broadcast(&reference)
+				{
+					target.continue_from(&outgoing.lock());
+				}
+				let initial = target.playout(config.delay);
 				let delay = moq_mux::container::Delay {
-					min: Some(self.args.video_delay()),
-					max: Some(self.args.video_delay()),
+					min: Some(initial),
+					max: Some(initial),
 				};
 				let playout = moq_mux::container::Playout::new(delay, Duration::ZERO);
 				// The whole delay from the first request, so a cold join never states a
@@ -726,6 +747,7 @@ impl<O: Output> Media<O> {
 				let mut stopped = None;
 				let first = loop {
 					let read = track.read().await?.context("the track ended before its first frame")?;
+					target.read(&track, &read);
 					match &read {
 						moq_mux::container::Read::Frame { group, .. } if stopped != Some(*group) => break read,
 						moq_mux::container::Read::End { group, .. } => stopped = Some(*group),
@@ -733,6 +755,7 @@ impl<O: Output> Media<O> {
 					}
 				};
 				Ok(VideoReady {
+					target,
 					shape: video.orientation(&config),
 					name,
 					reference,
@@ -974,6 +997,7 @@ struct Opened<T> {
 
 /// A video rendition subscribed, answering, and with its decoder open, ready to play.
 struct VideoReady {
+	target: Target,
 	name: String,
 	/// How it is shown.
 	shape: Option<Orientation>,
@@ -2664,6 +2688,9 @@ mod tests {
 		config.backend = moq_video::encode::Backend::Software;
 		config.join = Duration::from_secs(4);
 		let mut encoder = moq_video::encode::Encoder::new(&config).unwrap();
+		// All pictures land together. Opening the decoder can advance paused
+		// time, but the schedule is anchored to the cache arrival.
+		let landed = Instant::now();
 		for index in 0..=60 {
 			let surface = moq_video::Surface::rgba(&vec![128; 64 * 64 * 4], moq_video::Size::new(64, 64)).unwrap();
 			let frame = moq_video::Frame::new(moq_net::Timestamp::from_millis(index * 33).unwrap(), surface);
@@ -2703,7 +2730,7 @@ mod tests {
 		let track = moq_mux::container::Consumer::new(subscriber, Wire::try_from(&catalog).unwrap());
 		let recorder = Recorder::default();
 		let media = media(&origin, delay, recorder.clone());
-		let now = Instant::now();
+		let clock = media.presentation.consume();
 		let last = moq_net::Timestamp::from_millis(60 * 33).unwrap();
 		let task = tokio::spawn(
 			Video {
@@ -2718,20 +2745,16 @@ mod tests {
 			}
 			.run(track, decoder),
 		);
-		loop {
-			tokio::task::yield_now().await;
-			if media.video.lock().unwrap().len() == 30
-				|| media.presentation.due(last) == Some(now.saturating_add(delay))
-			{
-				break;
-			}
+		let mut schedule = clock.schedule();
+		while schedule.due(last) != Some(landed.saturating_add(delay)) {
+			schedule = clock.changed(schedule).await;
 		}
-		let due = media.presentation.due(last);
+		let due = schedule.due(last);
 		task.abort();
 		let _ = task.await;
 		assert_eq!(
 			due,
-			Some(now.saturating_add(delay)),
+			Some(landed.saturating_add(delay)),
 			"the decoder did not observe the live edge"
 		);
 		assert!(recorder.present(&media).is_none(), "nothing is due before its delay");
