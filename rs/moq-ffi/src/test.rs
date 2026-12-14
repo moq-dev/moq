@@ -11018,6 +11018,46 @@ async fn raw_read_frame_moves_on_when_next_group_takes_its_group() {
 	drop(open);
 }
 
+/// An unconfined host can resume a parked read on the thread closing the broadcast.
+#[test]
+fn broadcast_close_allows_inline_reader_reentry() {
+	struct Inline(std::sync::Mutex<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>);
+	impl std::task::Wake for Inline {
+		fn wake(self: Arc<Self>) {
+			// Ignore a self-wake while the read completes.
+			if let Ok(mut read) = self.0.try_lock() {
+				let waker = std::task::Waker::from(self.clone());
+				let _ = read.as_mut().poll(&mut std::task::Context::from_waker(&waker));
+			}
+		}
+	}
+
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let track = broadcast.publish_track("data".into(), None).unwrap();
+	let reader = track.consume(None).unwrap();
+	let callback = broadcast.clone();
+	let (done, resumed) = std::sync::mpsc::channel();
+	let inline = Arc::new(Inline(std::sync::Mutex::new(Box::pin(async move {
+		assert!(reader.read_frame().await.is_err());
+		assert!(callback.state.try_lock().is_ok(), "broadcast locked during reader wake");
+		assert!(matches!(callback.consume(), Err(MoqError::Closed)));
+		callback.close().unwrap();
+		done.send(std::thread::current().id()).unwrap();
+	}))));
+	let waker = std::task::Waker::from(inline.clone());
+	assert!(
+		inline
+			.0
+			.lock()
+			.unwrap()
+			.as_mut()
+			.poll(&mut std::task::Context::from_waker(&waker))
+			.is_pending()
+	);
+	broadcast.close().unwrap();
+	assert_eq!(resumed.try_recv().unwrap(), std::thread::current().id());
+}
+
 /// UniFFI's waker runs the foreign continuation on the waking thread, and a binding may poll
 /// the woken call right there. `next_group` taking a parked `read_frame`'s group wakes that
 /// read, so it must have released the track's state by then, or the inline poll deadlocks.

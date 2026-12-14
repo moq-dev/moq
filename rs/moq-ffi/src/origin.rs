@@ -811,7 +811,7 @@ mod supervision_tests {
 		let broadcast = origin.route("retained".into(), hidden()).unwrap().broadcast();
 		// A dynamic handle outlives the consumed producer, so only an explicit close ends it.
 		let _dynamic = broadcast.requests().unwrap();
-		let consumer = broadcast.state.lock().unwrap().as_ref().unwrap().broadcast.consume();
+		let consumer = broadcast.consume_inner().unwrap();
 		let catalog = crate::media::MoqMediaCatalogProducer::new(broadcast.clone()).unwrap();
 		*trigger
 			.write()

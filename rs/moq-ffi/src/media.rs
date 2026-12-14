@@ -608,7 +608,7 @@ impl MoqMediaTimebase {
 impl Drop for MoqMediaTimebase {
 	fn drop(&mut self) {
 		if let Some(broadcast) = self.broadcast.upgrade()
-			&& let Some(state) = broadcast.state.lock().unwrap().as_mut()
+			&& let Some(state) = broadcast.state.lock().unwrap().open()
 		{
 			state.timebases.remove(&(Arc::as_ptr(&self.key) as usize));
 		}

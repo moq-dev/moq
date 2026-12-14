@@ -23,7 +23,3 @@ Implementation steps:
 - Verify Nightly wall-clock runtime stays reasonable and note in `sh/rs/tsan.sh` docs that TSan is dynamic evidence (coverage depends on exercised concurrent schedules), not an exhaustive proof.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [FFI close wakes outside locks](/quest/0.22.0/ffi-close-wakes-outside-locks.md) - related FFI shutdown/locking correctness work

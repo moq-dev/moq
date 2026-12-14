@@ -322,7 +322,23 @@ impl Children {
 /// A broadcast in which tracks can be published.
 #[derive(uniffi::Object)]
 pub struct MoqBroadcastProducer {
-	pub(crate) state: std::sync::Mutex<Option<BroadcastProducer>>,
+	pub(crate) state: std::sync::Mutex<BroadcastState>,
+	closed: std::sync::Condvar,
+}
+
+pub(crate) enum BroadcastState {
+	Open(Box<BroadcastProducer>),
+	Closing(std::thread::ThreadId),
+	Closed,
+}
+
+impl BroadcastState {
+	pub(crate) fn open(&mut self) -> Option<&mut BroadcastProducer> {
+		match self {
+			Self::Open(state) => Some(state),
+			Self::Closing(_) | Self::Closed => None,
+		}
+	}
 }
 
 /// A handler for requests for tracks in a broadcast.
@@ -378,14 +394,15 @@ impl MoqBroadcastProducer {
 			moq_mux::catalog::Config::default().with_catalog(moq_mux::catalog::hang::Catalog::<Extra>::default());
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, config)?;
 		Ok(Self {
-			state: std::sync::Mutex::new(Some(BroadcastProducer {
+			closed: std::sync::Condvar::new(),
+			state: std::sync::Mutex::new(BroadcastState::Open(Box::new(BroadcastProducer {
 				children: Children::new(broadcast.clone()),
 				broadcast,
 				catalog,
 				timebases: Default::default(),
 				driver,
 				ended: false,
-			})),
+			}))),
 		})
 	}
 
@@ -402,7 +419,7 @@ impl MoqBroadcastProducer {
 		f: impl FnOnce(&mut BroadcastProducer) -> Result<R, MoqError>,
 	) -> Result<R, MoqError> {
 		let mut guard = self.state.lock().unwrap();
-		let state = guard.as_mut().ok_or(MoqError::Closed)?;
+		let state = guard.open().ok_or(MoqError::Closed)?;
 		state.driver.check()?;
 		let result = f(state);
 		state.driver.check()?;
@@ -486,11 +503,34 @@ impl MoqBroadcastProducer {
 	/// calls fail with `Closed`. Finish a track first to end it cleanly. Every later call on this producer fails with `Closed`; closing again is a no-op.
 	pub fn close(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		// Hold the lock through shutdown so a concurrent close() returns only once it is done.
-		let mut guard = self.state.lock().unwrap();
-		let Some(mut state) = guard.take() else {
+		// An inline reader can call back on this thread. Only other threads can wait
+		// for shutdown, which itself needs that reader to return.
+		let owner = std::thread::current().id();
+		let mut guard = self
+			.closed
+			.wait_while(
+				self.state.lock().unwrap(),
+				|state| matches!(state, BroadcastState::Closing(id) if *id != owner),
+			)
+			.unwrap();
+		if !matches!(*guard, BroadcastState::Open(_)) {
 			return Ok(());
+		}
+
+		// Signal after even the last producer drops, including on error or unwind.
+		struct Complete<'a>(&'a MoqBroadcastProducer);
+		impl Drop for Complete<'_> {
+			fn drop(&mut self) {
+				*self.0.state.lock().unwrap() = BroadcastState::Closed;
+				self.0.closed.notify_all();
+			}
+		}
+		let _complete = Complete(self);
+		let BroadcastState::Open(mut state) = std::mem::replace(&mut *guard, BroadcastState::Closing(owner)) else {
+			unreachable!()
 		};
+		drop(guard);
+
 		// The broadcast first, so a track it releases next reads to its readers as the broadcast
 		// leaving rather than as a renewal to wait on, then its children, so none outlives it, and
 		// both before the catalog so they end even if finalizing the catalog fails.
@@ -985,7 +1025,7 @@ impl MoqTrackProducer {
 		f: impl FnOnce(moq_net::track::Producer, Option<&Children>) -> Result<T, MoqError>,
 	) -> Result<Arc<T>, MoqError> {
 		// Taken for the whole construction, so a racing adopt finds the handle closed. `f` runs
-		// outside the lock: it may take the broadcast's, which a close holds while it takes this one.
+		// outside the lock: it may wake readers that call back into this handle.
 		let (raw, phase) = {
 			let mut guard = self.phase.lock().unwrap();
 			let raw = guard.raw()?.clone();
@@ -1390,8 +1430,8 @@ mod metadata_tests {
 		for _ in 0..3 {
 			track.finish().unwrap();
 		}
-		let state = broadcast.state.lock().unwrap();
-		let kept = match &*state.as_ref().unwrap().children.family.lock().unwrap() {
+		let mut state = broadcast.state.lock().unwrap();
+		let kept = match &*state.open().unwrap().children.family.lock().unwrap() {
 			Family::Open { kept, .. } => kept.len(),
 			_ => unreachable!("the broadcast is still open"),
 		};
