@@ -22610,6 +22610,10 @@ rec {
             features = [ "runtime" ];
           }
           {
+            name = "kuic-sock";
+            packageId = "kuic-sock";
+          }
+          {
             name = "moq-crypto";
             packageId = "moq-crypto";
             usesDefaultFeatures = false;

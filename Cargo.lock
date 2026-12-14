@@ -5020,6 +5020,7 @@ dependencies = [
  "bytes",
  "hang",
  "kio",
+ "kuic-sock",
  "moq-crypto",
  "moq-mux",
  "moq-net",

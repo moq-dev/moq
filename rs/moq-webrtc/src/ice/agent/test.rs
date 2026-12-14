@@ -27,7 +27,7 @@ async fn outbox_is_bounded() {
 	let mut agent = unpolled();
 	let dst = agent.locals[0];
 	for _ in 0..crate::ice::INBOX + 10 {
-		agent.send(&[1; 100], dst);
+		agent.send(&[1; 100], dst, None);
 	}
 	assert_eq!(agent.outbox.len(), crate::ice::INBOX);
 }

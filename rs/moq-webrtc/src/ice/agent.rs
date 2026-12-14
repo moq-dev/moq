@@ -10,7 +10,7 @@ use str0m::net::{Protocol, Receive};
 use str0m::{Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::UdpSocket;
 
-use super::{Inbound, Socket};
+use super::{Inbound, Packet, Socket};
 
 /// Backstop deadline for reaching a connected ICE state, covering the one case
 /// str0m's agent deliberately never times out: a peer that provides no remote
@@ -73,7 +73,8 @@ pub struct Agent {
 	/// Whether `socket` is AF_INET6, which needs IPv4 destinations mapped.
 	socket_v6: bool,
 	/// The host candidates advertised to the peer. Each inbound datagram is tagged
-	/// with the one whose family matches its source: str0m drops a STUN request
+	/// with the reached IP when advertised, else a family match behind NAT.
+	/// str0m drops a STUN request
 	/// whose destination is not a local candidate, and a wildcard bind is not one.
 	/// Never empty.
 	locals: Vec<SocketAddr>,
@@ -82,7 +83,7 @@ pub struct Agent {
 	/// When str0m next wants a timeout, as of the last drain.
 	timeout: Instant,
 	/// Datagrams the socket refused for lack of buffer space, sent first next time.
-	outbox: VecDeque<(Vec<u8>, SocketAddr)>,
+	outbox: VecDeque<(Vec<u8>, SocketAddr, Option<IpAddr>)>,
 	phase: Phase,
 	/// Close once connected with nothing due, which [`Agent::close`] asked for.
 	closing: bool,
@@ -162,8 +163,14 @@ impl Agent {
 				return Ok(event);
 			}
 			// Sent before reporting an end too, which may have queued a close_notify.
-			while let Some((data, dst)) = self.outbox.front() {
-				match self.socket.send_to(data, *dst).await {
+			while let Some((data, dst, ip)) = self.outbox.front() {
+				match self
+					.socket
+					.writable()
+					.await
+					.and_then(|()| self.try_send(data, *dst, *ip))
+				{
+					Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
 					Ok(_) => {}
 					Err(err) => tracing::warn!(%err, dst = %dst, "send failed"),
 				}
@@ -199,12 +206,12 @@ impl Agent {
 			if deadline > now {
 				tokio::select! {
 					packet = self.inbound.packets.recv() => {
-						let Some((data, src)) = packet else {
+						let Some(packet) = packet else {
 							// Every sender dropped: nothing more will arrive.
 							self.fail(Error::Closed);
 							continue;
 						};
-						self.receive(&data, src);
+						self.receive(packet);
 						continue;
 					}
 					_ = kio::clock::sleep_until(deadline) => {}
@@ -257,7 +264,12 @@ impl Agent {
 						}
 						checks.push_back((check.trans_id(), transmit.destination));
 					}
-					self.send(&transmit.contents, transmit.destination)
+					let ip = self
+						.inbound
+						.route
+						.as_ref()
+						.and_then(|route| route.source(transmit.destination, transmit.source));
+					self.send(&transmit.contents, transmit.destination, ip)
 				}
 				Output::Event(event) => {
 					if let str0m::Event::IceConnectionStateChange(state) = &event {
@@ -288,15 +300,31 @@ impl Agent {
 		}
 	}
 
+	fn try_send(&self, data: &[u8], dst: SocketAddr, src_ip: Option<IpAddr>) -> std::io::Result<()> {
+		let Some(route) = &self.inbound.route else {
+			return self.socket.try_send_to(data, dst).map(|_| ());
+		};
+		let transmit = kuic_sock::udp::Transmit {
+			destination: dst,
+			src_ip,
+			contents: data,
+			ecn: None,
+			segment_size: None,
+		};
+		self.socket.try_io(tokio::io::Interest::WRITABLE, || {
+			route.state.try_send(self.socket.as_ref().into(), &transmit)
+		})
+	}
+
 	/// Send without waiting, keeping the datagram for later when the socket is full.
-	fn send(&mut self, data: &[u8], dst: SocketAddr) {
+	fn send(&mut self, data: &[u8], dst: SocketAddr, ip: Option<IpAddr>) {
 		let dst = to_family(dst, self.socket_v6);
-		match self.socket.try_send_to(data, dst) {
+		match self.try_send(data, dst, ip) {
 			Ok(_) => {}
 			// Changes can keep coming while the socket stays full, so the backlog is
 			// bounded like the inbound queue; ICE, DTLS, and RTP recover the loss.
 			Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && self.outbox.len() < crate::ice::INBOX => {
-				self.outbox.push_back((data.to_vec(), dst))
+				self.outbox.push_back((data.to_vec(), dst, ip))
 			}
 			Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
 				tracing::debug!(%dst, len = data.len(), "dropped a datagram: the socket is full")
@@ -305,14 +333,27 @@ impl Agent {
 		}
 	}
 
-	fn receive(&mut self, data: &[u8], src: SocketAddr) {
+	fn receive(&mut self, packet: Packet) {
+		let Packet {
+			data,
+			src,
+			dst_ip,
+			signed,
+		} = packet;
+		let data = data.as_slice();
 		// On a reused address the previous session can still send an encrypted
 		// ACK. Until a Hello selects the version, dimpl cannot decrypt a DTLS
 		// 1.3 unified record (RFC 9147 §4.1) and mistakes it for the first response.
 		if matches!(data.first(), Some(32..=63)) && self.rtc.direct_api().dtls_protocol_version().is_none() {
 			return;
 		}
-		let local = pick_local(&self.locals, src);
+		let reached = dst_ip.map(|ip| ip.to_canonical());
+		let local = self
+			.locals
+			.iter()
+			.copied()
+			.find(|addr| Some(addr.ip()) == reached)
+			.unwrap_or_else(|| pick_local(&self.locals, src));
 		// Anything can arrive on a public socket, so a datagram that is not STUN,
 		// DTLS, or RTP is noise, not a failure.
 		let Ok(receive) = Receive::new(Protocol::Udp, src, local, data) else {
@@ -320,6 +361,7 @@ impl Agent {
 			return;
 		};
 		// Before str0m sees it, since the answer may be what connects ICE.
+		let mut learn = signed;
 		if self.inbound.route.is_some()
 			&& let Phase::Establishing { checks, answered, .. } = &mut self.phase
 			&& answered.len() < CHECKS
@@ -327,6 +369,10 @@ impl Agent {
 			&& answers_check(checks, data, src)
 		{
 			answered.push(src);
+			learn = true;
+		}
+		if learn && let (Some(route), Some(ip)) = (&mut self.inbound.route, dst_ip) {
+			route.learn(src, local, ip);
 		}
 		let result = self
 			.rtc_mut()
