@@ -47,8 +47,8 @@ mod replaykit;
 // Native V4L2 camera capture on Linux.
 #[cfg(target_os = "linux")]
 mod v4l2;
-// The mode choice V4L2 and PipeWire cameras share.
-#[cfg(target_os = "linux")]
+// Shared camera mode selection.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod mode;
 // Native X11 display and window capture, including the portal fallback.
 #[cfg(target_os = "linux")]
