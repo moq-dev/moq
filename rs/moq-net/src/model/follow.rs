@@ -135,6 +135,8 @@ struct Last {
 /// Whether a [`Following`] owes the end of the broadcast it handed out.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Handed {
+	/// The first lookup still needs the covering sessions' initial announcements.
+	Initial,
 	/// Nothing handed out, or its end already reported.
 	Nothing,
 	/// A broadcast was handed out and its end is not yet due, even if a refused takeover means
@@ -154,7 +156,7 @@ impl Following {
 			unseen: false,
 			resolving: None,
 			last: None,
-			handed: Handed::Nothing,
+			handed: Handed::Initial,
 			refused: false,
 		}
 	}
@@ -215,6 +217,14 @@ impl Following {
 				return Poll::Pending;
 			}
 
+			// A replayed local claim may lose to a peer still announcing its routes.
+			// A pin already names its identity, and later takeovers stay live.
+			if self.handed == Handed::Initial {
+				if self.identity.is_none() {
+					ready!(self.follow.poll_sources_synced(waiter));
+				}
+				self.handed = Handed::Nothing;
+			}
 			let resolving = self
 				.resolving
 				.get_or_insert_with(|| self.consumer.routing(self.path.clone(), self.identity.clone()));

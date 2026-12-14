@@ -4,7 +4,7 @@ import { defined } from "./defined.test-util.ts";
 import { StreamCode, StreamError } from "./error";
 import { toHop, WireRoute } from "./hop";
 import * as Identity from "./identity.ts";
-import { frameText } from "./mock.ts";
+import { frameText, manual } from "./mock.ts";
 import { type Claim, type Following, Producer, type Requesting, type Route } from "./origin";
 import * as Path from "./path";
 import { readsFrom } from "./resume.test-util";
@@ -1768,8 +1768,13 @@ test("a held request is unwanted once a newer epoch wins", async () => {
 	origin.close();
 });
 
-for (const full of [false, true]) {
-	test(`a request ranks a cheaper peer before asking a local claim (full: ${full})`, async () => {
+for (const [method, full] of [
+	["request", false],
+	["request", true],
+	["follow", true],
+] as const) {
+	test(`${method} ranks a cheaper peer before asking a local claim (full: ${full})`, async () => {
+		using _clock = manual();
 		const origin = new Producer();
 		const wire = wireOf(origin);
 		const path = Path.from("pipe/u/job");
@@ -1789,7 +1794,7 @@ for (const full of [false, true]) {
 		const stop = wire.interests((head, wanted) => {
 			if (wanted) snapshots.push(wire.snapshot(head));
 		});
-		const request = origin.request(path);
+		const request = origin[method](path);
 		await settle();
 		expect(heard).toEqual([]);
 		const peer = wire.receive(prefix, { identity: Identity.random(), cost: 0n, claimed: true });
@@ -1797,7 +1802,8 @@ for (const full of [false, true]) {
 		await settle();
 		expect(heard).toEqual([]);
 		for (const land of snapshots) land();
-		expect((await request.broadcast()).identity).toBe(peer.identity);
+		await settle();
+		expect(request.active.peek()?.identity).toBe(peer.identity);
 		expect(heard).toEqual(["peer"]);
 		request.close();
 		stop();
@@ -1808,6 +1814,35 @@ for (const full of [false, true]) {
 		origin.close();
 	});
 }
+
+test("follow waits only for initial unpinned discovery", async () => {
+	using _clock = manual();
+	const origin = new Producer();
+	const path = Path.from("room/audio");
+	const route = origin.route(path);
+	const wire = wireOf(origin);
+	const land = wire.snapshot(Path.from("room"));
+	const offline = wire.snapshot(Path.empty(), "offline");
+	const waiting = origin.follow(path);
+	const pinned = origin.follow(path, { identity: route.identity });
+	expect(pinned.active.peek()?.identity).toBe(route.identity);
+	await settle();
+	expect(waiting.active.peek()).toBeUndefined();
+	land();
+	await settle();
+	expect(waiting.active.peek()?.identity).toBe(route.identity);
+	const synced = origin.follow(path);
+	expect(synced.active.peek()?.identity).toBe(route.identity);
+	const later = wire.snapshot(Path.empty());
+	const next = origin.route(path);
+	await settle();
+	expect(waiting.active.peek()?.identity).toBe(next.identity);
+	expect(synced.active.peek()?.identity).toBe(next.identity);
+	later();
+	offline();
+	for (const handle of [waiting, pinned, synced, next, route]) handle.close();
+	origin.close();
+});
 
 test("only unpinned requests wait for all covering snapshots, even on a shared broadcast", async () => {
 	const origin = new Producer();
@@ -1832,32 +1867,37 @@ test("only unpinned requests wait for all covering snapshots, even on a shared b
 	origin.close();
 });
 
-test("a local claim arriving during discovery waits for sync and skips cancelled requests", async () => {
-	const origin = new Producer();
-	const land = wireOf(origin).snapshot(Path.from("room"));
-	const cancelled = origin.request(Path.from("room/cancelled"));
-	const waiting = origin.request(Path.from("room/live"));
-	const claim = origin.claim(Path.from("room"));
-	const source = new BroadcastProducer();
-	const heard: string[] = [];
-	const serving = (async () => {
-		for await (const job of claim.requested()) {
-			heard.push(job.path);
-			job.serve(source.consume());
-		}
-	})();
-	await settle();
-	expect(heard).toEqual([]);
-	cancelled.close();
-	land();
-	await waiting.broadcast();
-	expect(heard).toEqual(["room/live"]);
-	waiting.close();
-	claim.close();
-	await serving;
-	source.close();
-	origin.close();
-});
+test.each(["request", "follow"] as const)(
+	"%s waits for a local claim during discovery and respects cancellation",
+	async (method) => {
+		using _clock = manual();
+		const origin = new Producer();
+		const land = wireOf(origin).snapshot(Path.from("room"));
+		const cancelled = origin[method](Path.from("room/cancelled"));
+		const waiting = origin[method](Path.from("room/live"));
+		const claim = origin.claim(Path.from("room"));
+		const source = new BroadcastProducer();
+		const heard: string[] = [];
+		const serving = (async () => {
+			for await (const job of claim.requested()) {
+				heard.push(job.path);
+				job.serve(source.consume());
+			}
+		})();
+		await settle();
+		expect(heard).toEqual([]);
+		cancelled.close();
+		land();
+		await settle();
+		expect(waiting.active.peek()?.identity).toBe(claim.identity);
+		expect(heard).toEqual(["room/live"]);
+		waiting.close();
+		claim.close();
+		await serving;
+		source.close();
+		origin.close();
+	},
+);
 
 test("closing the origin ends a request waiting on discovery", async () => {
 	const origin = new Producer();

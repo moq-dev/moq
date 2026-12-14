@@ -2395,6 +2395,69 @@ async fn a_local_only_request_resolves_once_its_peers_sync() {
 	assert_eq!(resolved.info().identity, claim.route().unwrap().identity);
 }
 
+#[kio::test]
+#[cfg(feature = "async")]
+async fn follow_ranks_claims_after_sync() {
+	for cheaper in [false, true] {
+		let producer = origin(1).produce();
+		let peer = producer.clone().with_link(Link::Peer);
+		let snapshot = peer.snapshot("pipe");
+		let local = producer
+			.claim("pipe/u", RouteOptions::default().with_cost(1000))
+			.unwrap();
+		let mut following = producer.consume().follow("pipe/u/job", None).unwrap();
+		let waiter = kio::Waiter::noop();
+		assert!(
+			kio::clock::timeout(Duration::from_secs(1), following.available())
+				.await
+				.is_err()
+		);
+		assert!(local.poll_requested(&waiter).is_pending());
+
+		let remote = cheaper.then(|| {
+			peer.forward("pipe/u", claim_route(&crate::Identity::random(), 2, 0, 1))
+				.unwrap()
+		});
+		let winner = remote.as_ref().unwrap_or(&local);
+		assert!(
+			kio::clock::timeout(Duration::from_secs(1), following.available())
+				.await
+				.is_err()
+		);
+		assert!(winner.poll_requested(&waiter).is_pending());
+		drop(snapshot);
+		let resolved = serve_through(winner, "pipe/u/job", async {
+			Ok(following.available().await?.unwrap())
+		})
+		.await;
+		assert_eq!(resolved.info().identity, winner.route().unwrap().identity);
+		assert!(local.poll_requested(&waiter).is_pending());
+	}
+}
+
+#[kio::test]
+#[cfg(feature = "async")]
+async fn follow_only_waits_for_initial_unpinned_sync() {
+	let producer = origin(1).produce();
+	let snapshot = producer.clone().with_link(Link::Peer).snapshot("pipe");
+	let route = producer.route("pipe/job", RouteOptions::default()).unwrap();
+	let consumer = producer.consume();
+	let mut pinned = consumer.follow("pipe/job", route.identity()).unwrap();
+	assert!(pinned.available().await.unwrap().is_some());
+	drop(snapshot);
+	let mut synced = consumer.follow("pipe/job", None).unwrap();
+	let first = synced.available().await.unwrap().unwrap();
+	let _later = producer.clone().with_link(Link::Peer).snapshot("pipe");
+	drop(route);
+	assert!(synced.available().await.unwrap().is_none());
+	let next = producer.route("pipe/job", RouteOptions::default()).unwrap();
+	assert_ne!(first.info().identity, Some(next.identity()));
+	assert_eq!(
+		synced.available().await.unwrap().unwrap().info().identity,
+		Some(next.identity())
+	);
+}
+
 /// An escaped `/` belongs to its segment, so a claim filed beneath a scope's escaped prefix
 /// sits one segment below its own prefix, not two, and keeps that prefix's tier.
 #[test]
