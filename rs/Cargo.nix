@@ -19889,6 +19889,10 @@ rec {
             packageId = "json-patch";
           }
           {
+            name = "kla";
+            packageId = "kla";
+          }
+          {
             name = "moq-json";
             packageId = "moq-json";
             features = [ "async" ];
@@ -22631,6 +22635,10 @@ rec {
           {
             name = "rind-str0m";
             packageId = "rind-str0m";
+          }
+          {
+            name = "socket2";
+            packageId = "socket2 0.6.5";
           }
           {
             name = "str0m";

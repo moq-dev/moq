@@ -1854,6 +1854,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		let Some((entry, alone)) = select(self.program, pat)? else {
 			return Ok(());
 		};
+		ensure!(
+			(1..=8190).contains(&entry.pmt_pid.as_u16()),
+			"invalid PMT PID {}",
+			entry.pmt_pid.as_u16()
+		);
 		let identity = (pat.transport_stream_id, entry.program_number);
 		if let Some((transport_stream_id, program_number)) = self.identity
 			&& (transport_stream_id, program_number) != identity

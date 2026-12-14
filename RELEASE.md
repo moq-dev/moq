@@ -63,6 +63,9 @@ unrelated dependencies. It also advances Python and Kotlin
 bindings requirements to the cut's minor while allowing independent patches.
 Rust requirements are updated by
 `release-plz set-version` with changelog updates off, so published history stays intact.
+For both shared and `--group` cuts, `just version` adds a dated release heading
+below each bumped crate's non-empty `## [Unreleased]` heading, with a compare
+link when the changelog lists a previous version. It skips existing target headings.
 The recipe records the shared minor, named exemptions, and groups in `version.json`,
 which also holds the cycle's `phase` (see [Releases](#releases)); the check
 accepts `null`, `additive`, or `breaking`, and `null` disables the phase's

@@ -54,8 +54,32 @@ test("media joins live at its min delay, retunes only the join's max, and update
 	priority.set(-3);
 	await waitFor(current, (value) => value?.ranges?.[0]?.priority === -3);
 	expect(updates.at(-1)).toEqual({ ranges: live(500, -3) });
-
 	effect.close();
+
+	// A replacement stays at the same media time even when its delay changes.
+	const replacement = new Effect();
+	const group = new Once<bigint>();
+	subscribeMedia(replacement, { broadcast, track: "replacement", seek: { time: 375n, group }, priority, delay });
+	expect(initial?.ranges).toEqual([{ start: 375n, priority: -3 }]);
+	delay.set({ max: Duration.millis(200) });
+	priority.set(5);
+	await yieldNow();
+	expect(updates.at(-1)?.ranges).toEqual([{ start: 375n, priority: 5 }]);
+
+	// Once the containing group arrives, restore expiry there without resolving a new lag.
+	group.set(300n);
+	await yieldNow();
+	expect(updates.at(-1)?.placed?.get(0)).toBe(300n);
+	expect(updates.at(-1)?.ranges).toEqual([
+		{ start: { live: { min: Duration.millis(200), max: Duration.millis(200) } }, priority: 5 },
+	]);
+	delay.set({ max: Duration.ZERO });
+	await yieldNow();
+	expect(updates.at(-1)?.placed?.get(0)).toBe(300n);
+	expect(updates.at(-1)?.ranges).toEqual([
+		{ start: { live: { min: Duration.millis(200), max: Duration.ZERO } }, priority: 5 },
+	]);
+	replacement.close();
 });
 
 test("media asks its group order on the request and carries a change of it in an update", async () => {

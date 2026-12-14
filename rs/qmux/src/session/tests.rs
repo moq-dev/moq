@@ -54,7 +54,7 @@ enum Flow {
 	Open,
 	/// Stop reading, so the sender's writes back up.
 	Stall,
-	/// Read and discard them, like a dead peer.
+	/// Discard bytes and EOF, so each end sees only silence.
 	Drop,
 }
 
@@ -90,6 +90,11 @@ async fn relay(
 			_ = flow.changed() => continue,
 		};
 		let Ok(n @ 1..) = n else {
+			// Independent probe schedules let one peer time out before the other.
+			// Keep its EOF behind the same outage as its records.
+			if mode == Flow::Drop {
+				let _ = flow.changed().await;
+			}
 			let _ = to.shutdown().await;
 			return;
 		};

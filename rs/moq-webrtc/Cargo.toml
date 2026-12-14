@@ -37,6 +37,7 @@ moq-tokio = { workspace = true }
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
 # str0m's crypto: DTLS (dimpl on rind), SRTP, and STUN MESSAGE-INTEGRITY.
 rind-str0m = { workspace = true }
+socket2 = { workspace = true }
 # The WebRTC stack: SDP, ICE, DTLS, RTP/RTCP, and SRTP.
 str0m = { workspace = true }
 thiserror = { workspace = true }

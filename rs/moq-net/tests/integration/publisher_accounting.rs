@@ -350,15 +350,16 @@ async fn read(
 		kio::clock::sleep(SETTLE).await;
 	}
 	source.run(case.after).await;
-	let finished = kio::clock::timeout(TIMEOUT, async {
-		ordered_task.await.unwrap();
-		arrival_task.await.unwrap();
-	})
-	.await;
+	let (ordered_done, arrival_done) = tokio::join!(
+		kio::clock::timeout(TIMEOUT, async { ordered_task.await.unwrap() }),
+		kio::clock::timeout(TIMEOUT, async { arrival_task.await.unwrap() }),
+	);
 	let mut ordered = items.lock().unwrap().clone();
 	let mut arrived = arrivals.lock().unwrap().clone();
-	if finished.is_err() {
+	if ordered_done.is_err() {
 		ordered.push("hang".to_string());
+	}
+	if arrival_done.is_err() {
 		arrived.push("hang".to_string());
 	}
 	arrived.sort();
@@ -1112,7 +1113,83 @@ mod parity {
 			})
 		}
 
-		/// Every read that differs from the publisher's own.
+		/// Obligations independent of what any reader observed. Appends and the last writer's
+		/// release skip unproduced keys below the head. A dropping handler answers them as gaps.
+		fn progress(&self, ordered: &[String], arrived: &[String]) -> Result<(), String> {
+			use std::collections::BTreeSet;
+
+			let mut groups = BTreeSet::new();
+			let mut gaps = BTreeSet::new();
+			let mut skipped_to = 0;
+			let mut dropping = false;
+			let mut reading = false;
+			for event in &self.events {
+				match *event {
+					Event::Read => reading = true,
+					Event::Step(Step::Append(key)) => {
+						skipped_to = key;
+						groups.insert(key);
+					}
+					Event::Step(Step::Create(key)) => {
+						groups.insert(key);
+					}
+					Event::Step(Step::DropGroups(start, end)) => {
+						gaps.extend(start.max(skipped_to)..end);
+					}
+					Event::Step(Step::Release) if !dropping => skipped_to = groups.last().copied().unwrap_or(0),
+					Event::Step(Step::Drop) => dropping = true,
+					// Readers already subscribed can take a group before the expiry wait.
+					Event::Step(Step::Expire) if !reading && self.source == Source::Expiring => {
+						while groups.len() > 1 {
+							gaps.insert(groups.pop_first().unwrap());
+						}
+					}
+					_ => {}
+				}
+			}
+
+			// Finish skips the tail between the newest group and any higher drop.
+			let finished = self.events.contains(&Event::Step(Step::Finish));
+			let end = if finished {
+				groups.last().copied().unwrap_or(0)
+			} else {
+				groups.last().max(gaps.last()).map_or(0, |key| key + 1)
+			};
+			let owed = (skipped_to..end).find(|k| !dropping && !groups.contains(k) && !gaps.contains(k));
+			if finished {
+				let blocked = self
+					.events
+					.iter()
+					.any(|e| matches!(e, Event::Step(Step::Refuse | Step::Ignore)));
+				if !blocked && owed.is_none() && ordered.iter().chain(arrived).any(|item| item == "hang") {
+					return Err("finished track hung".into());
+				}
+				return Ok(());
+			}
+
+			for key in &groups {
+				if !arrived.contains(&format!("group {key}")) {
+					return Err(format!("arrival missed group {key}"));
+				}
+			}
+			for key in 0..owed.unwrap_or(end) {
+				if groups.contains(&key) {
+					if !ordered.contains(&format!("group {key}")) {
+						return Err(format!("ordered missed group {key}"));
+					}
+				} else if (gaps.contains(&key) || (dropping && key >= skipped_to))
+					&& !ordered
+						.iter()
+						.filter_map(|item| parse_gap(item))
+						.any(|(start, end, kind)| (start..end).contains(&key) && kind == "not found")
+				{
+					return Err(format!("ordered missed gap at {key}"));
+				}
+			}
+			Ok(())
+		}
+
+		/// Every stalled read or divergence from the publisher's own read.
 		fn differing(&self) -> Vec<String> {
 			let Some((before, after)) = self.split() else {
 				return Vec::new();
@@ -1149,14 +1226,21 @@ mod parity {
 				let mut wrong = Vec::new();
 				// Warming the publisher's own track is a read there too, which its pool
 				// charges, so a warmed copy reads as a warmed publisher does.
-				let direct = read(&case, 0, warm, unbounded).await;
-				for (links, relay) in [(1, unbounded as fn() -> cache::Pool), (2, two)] {
-					let relayed = read(&case, links, warm, relay).await;
-					if relayed != direct {
-						wrong.push(format!(
-							"{links} links, warm {warm}, relay pool {:?}: {relayed:?}, direct {direct:?}",
-							relay().capacity()
-						));
+				let mut direct = None;
+				for (links, relay) in [(0, unbounded as fn() -> cache::Pool), (1, unbounded), (2, two)] {
+					let observed = read(&case, links, warm, relay).await;
+					if let Err(reason) = self.progress(&observed.1, &observed.2) {
+						wrong.push(format!("{links} links, warm {warm}: {reason}: {observed:?}"));
+					}
+					if let Some(source) = &direct {
+						if &observed != source {
+							wrong.push(format!(
+								"{links} links, warm {warm}, relay pool {:?}: {observed:?}, direct {source:?}",
+								relay().capacity()
+							));
+						}
+					} else {
+						direct = Some(observed);
 					}
 				}
 				wrong

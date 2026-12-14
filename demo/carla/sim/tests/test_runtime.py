@@ -8,7 +8,7 @@ from moq_carla_sim import runtime
 from moq_carla_sim.drive import Command, Drive, DriveState, Gear, TimestampEntry
 from moq_carla_sim.publish import Pose
 from moq_carla_sim.runtime import MAX_STAGE_MS, StuckDetector, latency_breakdown
-from moq_carla_sim.world import Truck, drive_hold
+from moq_carla_sim.world import STARTUP_HOLD, Clock, Truck, drive_hold, status_hold
 
 
 class FakeClock:
@@ -723,28 +723,51 @@ def test_a_parked_world_is_not_a_stuck_truck(monkeypatch: pytest.MonkeyPatch, la
     """Nothing is meant to be moving, so respawning on it would fire forever."""
 
     async def scenario() -> None:
-        clock = 0.0
-        respawns: list[float] = []
+        clock = Clock(SimpleNamespace(), 30)
+        clock.release(STARTUP_HOLD)
+        respawns = []
+        samples = []
+        published = []
+        ticks = asyncio.Queue()
+        yield_once = asyncio.sleep
+        now = 0.0
+        monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
 
         async def sleep(delay: float) -> None:
-            nonlocal clock
-            clock += delay
-            if clock > runtime.STUCK_TIMEOUT * 2:
-                raise asyncio.CancelledError
+            assert clock.running, "scheduled a telemetry tick while parked"
+            assert delay == runtime.TELEMETRY_INTERVAL
+            await ticks.get()
 
         monkeypatch.setattr(runtime.asyncio, "sleep", sleep)
-        loop = asyncio.get_running_loop()
-        monkeypatch.setattr(loop, "time", lambda: clock)
-
-        session = telemetry_session(pose=lambda: Pose(x=5.0, y=5.0, yaw=0.0, speed=0.0), autonomous=not latched)
-        session._clock = FakeClock(running=False)
-        session._truck.respawn = lambda: respawns.append(clock)
-        session._publish = lambda _telemetry: None
+        pose = Pose(x=5.0, y=5.0, yaw=0.0, speed=0.0)
+        session = telemetry_session(pose=lambda: samples.append(pose) or pose, autonomous=not latched)
+        session._clock = clock
+        session._truck.respawn = lambda: respawns.append(True)
+        session._publish = lambda telemetry: published.append(telemetry.pose)
         if latched:
             estopped_by_bystander(session._drive)
 
-        with pytest.raises(asyncio.CancelledError):
-            await session._publish_telemetry()
+        task = asyncio.create_task(session._publish_telemetry())
+        try:
+            await yield_once(0)
+            for reason in (status_hold("truck1"), drive_hold("truck2")):
+                if task.done():
+                    await task
+                clock.hold(reason)
+                ticks.put_nowait(None)
+                await yield_once(0)
+                assert published == [pose]
+                clock.release(reason)
+                ticks.put_nowait(None)  # The timer already in flight expires after parking.
+                await yield_once(0)
+                assert samples == published == [pose]
+                now += runtime.STUCK_TIMEOUT * 2
+                samples.clear()
+                published.clear()
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
         assert respawns == []
         assert session._drive.estopped is latched

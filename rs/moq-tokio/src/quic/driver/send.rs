@@ -161,12 +161,9 @@ impl Stream {
 		self.half.reset(None, error_code);
 	}
 
-	/// Close the send stream immediately, but still deliver the data before `offset`
+	/// Reset immediately, keeping the bytes before `offset` only with RESET_STREAM_AT.
 	///
-	/// Like [`Self::reset()`], except the data before `offset` still reaches the peer. A peer
-	/// that accepts RESET_STREAM_AT reads it before the error. Otherwise the reset waits a round
-	/// trip until the peer acknowledges the data, and the peer's application may never read it:
-	/// see [`kuic::send::Stream::reset_at`].
+	/// See [`kuic::send::Stream::reset_at`].
 	///
 	/// # Panics
 	/// - when `offset` came from another stream

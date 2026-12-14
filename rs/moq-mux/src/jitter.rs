@@ -819,15 +819,15 @@ impl<K: Ord, T> Acquire<K, T> {
 	/// than that and is not a `step` past when its next was due; and each track's least queued
 	/// frame in the last quarter of what it holds is as far behind its decode time as in the
 	/// first, within a quarter of `step` as jitter and [`PACE`] of the decode time between them;
-	/// and on the steadiest track, within [`PACE`] of the decode time between those two frames
-	/// and a sixteenth of `step`. A backlog a stall released arrives faster than the media, a
+	/// and on the steadiest track, within [`PACE`] and a sixteenth of `step` even counting
+	/// a rise and drain together. A backlog a stall released arrives faster than the media, a
 	/// path narrower than it slower, or in fewer frames than the time it held them, and a frame
 	/// that stalled alone has none behind it. The least of each quarter passes over a keyframe's
 	/// burst, and the jitter over a send-ahead that wanders a little; a drain moves every track,
 	/// so the steadiest shows it however short the hold. A track whose frames, held with the
-	/// `queued` bytes of its own, filled `max_bytes` is judged over the span it kept, since
+	/// queued bytes of its own, filled `max_bytes` is judged over the span it kept, since
 	/// reading stopped there. A lag that moved further behind is [`Verdict::Growth`].
-	fn judge(&self, step: Duration, now: Instant, queued: impl Fn(&K) -> usize, max_bytes: usize) -> Verdict {
+	fn judge(&self, step: Duration, now: Instant, tracks: &BTreeMap<K, Track<T>>, max_bytes: usize) -> Verdict {
 		let step = step.as_nanos() as i128;
 		let behind = |frame: &&Arrival<T>| since(self.since, frame.arrived) - frame.decode.as_nanos();
 		let moving = |late: i128, early: i128| match late > early {
@@ -858,9 +858,30 @@ impl<K: Ord, T> Acquire<K, T> {
 				if (moved - step / 4) as f64 > span as f64 * PACE {
 					return moving(late, early);
 				}
-				let off = moved as f64 - (late_at - early_at).abs() as f64 * PACE;
+				let mut off = moved as f64 - (late_at - early_at).abs() as f64 * PACE;
+				let mut verdict = moving(late, early);
+				let jitter = step / 16;
+				if frames.len() >= 4 && off <= jitter as f64 {
+					// Matching ends can hide a queue that grew and drained within the hold.
+					// Allow each leg its pace, but share the hold's jitter allowance.
+					let mid = frames.len() / 2;
+					let (second, second_at) = least(&frames[quarter..mid]);
+					let (third, third_at) = least(&frames[mid..frames.len() - quarter]);
+					let rise = (second - early) as f64 - (second_at - early_at).abs() as f64 * PACE;
+					let drain = (third - late) as f64 - (late_at - third_at).abs() as f64 * PACE;
+					// A repeating encoder cadence can show the same peak every hold.
+					// If the previous hold ended at this lag too, the queue made no progress.
+					let repeating = tracks.get(key).is_some_and(|track| {
+						let previous = since(self.since, track.arrived) - track.decode.as_nanos();
+						(late - previous).abs() <= jitter
+					});
+					if !repeating && rise > 0.0 && drain > 0.0 && rise + drain > jitter as f64 {
+						off = rise + drain;
+						verdict = Verdict::Stall;
+					}
+				}
 				if steadiest.as_ref().is_none_or(|(steadiest, _)| off < *steadiest) {
-					steadiest = Some((off, moving(late, early)));
+					steadiest = Some((off, verdict));
 				}
 			}
 			let previous = match (&frames[..], &self.opened) {
@@ -876,7 +897,7 @@ impl<K: Ord, T> Acquire<K, T> {
 				hold if hold > 0 => step * since(frames[0].read, now).clamp(0, hold) / hold,
 				_ => step,
 			};
-			if span < owed && !sparse && held.bytes + queued(key) < max_bytes {
+			if span < owed && !sparse && held.bytes + tracks.get(key).map_or(0, |track| track.bytes) < max_bytes {
 				return Verdict::Stall;
 			}
 		}
@@ -1438,10 +1459,9 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 					&& track.generation == clock.generation
 					&& track.arrived >= acquire.since
 			});
-			let queued = |key: &K| self.tracks.get(key).map_or(0, |track| track.bytes);
 			let verdict = match fresh_on_time {
 				true => Verdict::Stall,
-				false => acquire.judge(self.step(), kio::clock::now(), queued, self.max_bytes),
+				false => acquire.judge(self.step(), kio::clock::now(), &self.tracks, self.max_bytes),
 			};
 			if verdict != Verdict::Pause || kept_sending || clock.resynced {
 				let grew = verdict == Verdict::Growth;
@@ -2383,6 +2403,10 @@ fn depth(points: &VecDeque<(f64, f64)>, slope: f64, at: f64, now: f64) -> f64 {
 	below.sort_by(f64::total_cmp);
 	below[below.len() / 2]
 }
+
+#[cfg(test)]
+#[path = "jitter/turnaround.rs"]
+mod turnaround;
 
 #[cfg(test)]
 mod tests {
@@ -4051,7 +4075,7 @@ mod tests {
 	}
 
 	/// What [`lagged`] saw.
-	struct Lagged {
+	pub(super) struct Lagged {
 		err: Option<Error>,
 		dropped: u64,
 		/// The source's rate the buffer measured at the end.
@@ -4105,7 +4129,7 @@ mod tests {
 	}
 
 	/// [`stepped`], through a buffer holding `delay`, with `fps` frames a second of each track.
-	async fn paced(
+	pub(super) async fn paced(
 		delay: Duration,
 		fps: f64,
 		ppm: f64,
@@ -4753,7 +4777,7 @@ mod tests {
 	/// Asserts `run` neither failed nor went out of order, ended on generation `last`, and
 	/// dropped at most `dropped` frames, letting go of every other but what is still within
 	/// `held` at the end.
-	fn assert_recovered(run: &Lagged, held: Duration, fps: f64, last: u64, dropped: u64, case: &str) {
+	pub(super) fn assert_recovered(run: &Lagged, held: Duration, fps: f64, last: u64, dropped: u64, case: &str) {
 		assert!(run.err.is_none(), "{case}: {:?}", run.err);
 		assert!(run.dropped <= dropped, "{case}: {} dropped", run.dropped);
 		assert!(run.out.is_sorted(), "{case}: a generation went out after the next");

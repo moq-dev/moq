@@ -311,10 +311,10 @@ impl Broadcaster {
 		self.renditions.poll_ready(waiter)
 	}
 
-	/// Ready once the [master playlist](Self::master_playlist) lists every video rendition that
-	/// could be listed, or at least one rendition while no video rendition could still be listed. A
-	/// player keeps the variants of the first master it loads, so answer a master only once this is
-	/// ready, or after a bounded wait: how long is the caller's policy.
+	/// Ready once the [master playlist](Self::master_playlist) lists every enabled audio and
+	/// video rendition of this broadcast that hasn't been refused. If none can be listed, an
+	/// included rendition can satisfy the wait. Players keep the first master they load, so
+	/// serve it once ready or after a bounded wait chosen by the caller.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_advertised(&self, waiter: &kio::Waiter) -> Poll<()> {
 		let own = self.renditions.poll_advertised(waiter);
@@ -4870,6 +4870,49 @@ mod tests {
 			);
 		}
 		drop((catalog, media, broadcast));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn recording_across_a_long_pause() {
+		let test = Groups::with(&["video0"], &["audio0"]);
+		let mut video = test.publish("video0");
+		let mut audio = test.publish("audio0");
+		let mut picture = test.rendition("video0").segments();
+		let mut sound = test.rendition("audio0").segments();
+
+		// Video closes before the pause. Audio only closes when the next group arrives.
+		video.open(0).finish_at(2_000).unwrap();
+		audio.at(0);
+		let first = picture.next().await.unwrap().unwrap();
+		assert_eq!(first.segment, 0);
+		assert!(first.media.is_some());
+
+		let resume = segments::MAX_SEGMENTS as u64 + 10;
+		for track in [&mut video, &mut audio] {
+			track.gop(resume);
+			track.gop(resume + 1);
+		}
+		for name in ["video0", "audio0"] {
+			let snapshot = test.listed(name, resume).await;
+			assert!(snapshot.segments[0].segment > 1);
+		}
+
+		let info = sound.peek().await.unwrap().unwrap();
+		assert_eq!(info.segment, 0);
+		assert!(info.bytes > 0);
+		let previous = sound.next().await.unwrap().unwrap();
+		assert_eq!(previous.segment, 0);
+		assert!(previous.media.is_some());
+		assert_eq!(previous.discontinuity, first.discontinuity);
+
+		for expected in numbers(&test.rendition("video0").snapshot()) {
+			for cursor in [&mut picture, &mut sound] {
+				let next = cursor.next().await.unwrap().unwrap();
+				assert_eq!(next.segment, expected);
+				assert_eq!(next.discontinuity, first.discontinuity);
+				assert_eq!(next.media.is_some(), expected == resume);
+			}
+		}
 	}
 
 	// A pause leaves the grid slots it skipped as gaps, listed once content resumes, and needs no
