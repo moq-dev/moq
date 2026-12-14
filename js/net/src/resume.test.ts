@@ -4427,6 +4427,7 @@ test("an unbounded read asks again for a group a drained replaced copy lacks", a
 	tb.write(5n);
 	expect(drain(sub)).toEqual([5n]);
 	hooks.dropTrackGroups(ta.producer, 3n, 4n, { reason: "drop" });
+	ta.write(5n); // The old copy declares the same end, past the replacement's group 5.
 	ta.producer.finish();
 	await settle();
 	expect(drain(sub)).toEqual([]);

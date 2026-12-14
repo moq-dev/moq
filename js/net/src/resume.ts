@@ -2287,7 +2287,7 @@ class Reader implements ResumeSource {
 		// Refused before any copy fed it: nothing will.
 		if (!last && route.refusal) return this.#fail(route.refusal);
 		if (route.concluded) {
-			// No front is left to replace the copy: the track ends as it does.
+			// The serving copy gives the final verdict. Without one, the track is unroutable.
 			if (!serving) return this.#fail(dropped());
 			if (ended instanceof Error) return this.#fail(ended);
 		}
