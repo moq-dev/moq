@@ -1803,7 +1803,7 @@ impl Handle {
 				root,
 				connected: matches!(context, Context::Session),
 				account: Arc::new(Account {
-					traffic: traffic.clone(),
+					traffic: SendCell::new(traffic.clone()),
 					track: None,
 				}),
 				traffic,
@@ -2091,7 +2091,9 @@ impl hashbrown::Equivalent<TrackKey> for TrackRef<'_> {
 /// What a [`Meter`] counts its session's payload toward: the session's totals and, once
 /// [`Scope::track`] narrowed it, one egress track's. One pointer, so a group's meter stays small.
 struct Account {
-	traffic: Arc<SessionTraffic>,
+	// A meter reaches the whole current session row. Prove it Send here once
+	// so downstream futures carrying meters stay within rustc's recursion limit.
+	traffic: SendCell<Arc<SessionTraffic>>,
 	track: Option<Carried>,
 }
 
@@ -2448,7 +2450,7 @@ impl SessionInner {
 			name: name.into(),
 		};
 		let account = Arc::new(Account {
-			traffic: self.traffic.clone(),
+			traffic: SendCell::new(self.traffic.clone()),
 			track: Some(Carried {
 				tracks: SendCell::new(Arc::downgrade(tracks)),
 				key: key.clone(),
