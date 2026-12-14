@@ -339,8 +339,7 @@ pub enum ConnectError {
 }
 
 impl ConnectError {
-	/// Only the transports that carry an HTTP status (WebTransport, WebSocket) can
-	/// classify one; qmux over tcp/unix has no such response.
+	/// Only WebTransport and WebSocket carry an HTTP status.
 	pub(crate) fn from_status_u16(status: u16) -> Option<Self> {
 		match status {
 			401 => Some(Self::Unauthorized),
@@ -635,7 +634,7 @@ pub struct Target {
 	/// The URL to dial.
 	///
 	/// Supports WebTransport (`https`/`http`), WebSocket (`ws`/`wss`), raw QUIC
-	/// (`moqt`/`moql`), and qmux over `tcp`/`unix`. The URL path is the
+	/// (`moqt`/`moql`), and QMux over `tcp`, `tls`, or `unix`. The URL path is the
 	/// request/auth path (e.g. `/anon` for a public relay) and `?jwt=` supplies a
 	/// token. `http://` first fetches `/certificate.sha256` for the (insecure)
 	/// self-signed fingerprint; `https://` connects directly. With a client

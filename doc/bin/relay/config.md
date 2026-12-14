@@ -178,6 +178,8 @@ Clients and peers share it, so a peer link carries one group stream as fast as
 a client connection does. It bounds no memory: the connection's `receive_window`
 caps what all of a peer's streams hold together.
 
+<a id="session-and-peer"></a>
+
 ## \[limits.client] and \[limits.peer]
 
 Session limits apply separately to each session on every transport. The relay

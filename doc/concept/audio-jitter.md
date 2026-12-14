@@ -312,6 +312,8 @@ timestamp holds them still, since a frame more than `WINDOW` behind the newest
 is not measured, and that holds its own stall open: it freezes its own
 broadcast's estimate, at no cost beyond the four numbers.
 
+<a id="the-joins-backlog"></a>
+
 ### The join's backlog
 
 A subscription opens with the backlog its relay holds, delivered faster than real

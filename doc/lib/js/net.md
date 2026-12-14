@@ -85,7 +85,7 @@ Readers that fall behind the shed front receive `Evicted`; tracks that
 `refresh` also request a fresh group. A join never starts at an arbitrary
 frame in the retained tail.
 
-Frames have no size cap either. `group.createFrame({ size })` returns a
+Frames have no local size cap either. `group.createFrame({ size, timestamp })` returns a
 `Moq.Frame.Producer` that writes one in pieces, and `group.nextFrame()` returns a
 `Moq.Frame.Consumer` that reads it as it arrives with `readChunk()`, so a
 file-sized frame passes through holding only the tail. The tail sheds a large
@@ -94,10 +94,10 @@ the tail behind gets `Evicted`. `readFrame()` still works for any size, but it
 collects the frame into one buffer. A compressed track takes a frame of any
 size too, but encodes it whole once written, because its header declares each
 compressed slice's size before the bytes. A peer receives a frame of up to
-32 MiB, compressed or not:
+32 MiB, compressed or not. On a timed track, stamp the frame at capture:
 
 ```ts
-const frame = group.createFrame({ size: file.size });
+const frame = group.createFrame({ size: file.size, timestamp: Moq.Time.Timestamp.now() });
 for await (const chunk of file.stream()) frame.write(chunk);
 frame.finish();
 
