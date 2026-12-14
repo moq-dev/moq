@@ -264,6 +264,11 @@ impl TrackState {
 			return SourceStart::Empty;
 		}
 		let floor = spanned.map_or(start, |whole| whole.max(start));
+		// No group can contain this time. Naming an earlier key would promise one
+		// there, though the cursor reports drops only from the requested time.
+		if reach > floor && self.dropped_cover(0..reach.saturating_add(1)) {
+			return SourceStart::Named(reach);
+		}
 		if self.fills_fetches() {
 			return SourceStart::At {
 				floor,

@@ -6859,6 +6859,92 @@ async fn the_start_names_past_the_upstream_dropped_range() {
 	}
 }
 
+/// An explicit start can release a drop without a group, but only once the feed answers.
+#[kio::test]
+async fn held_drops_wait_for_the_feed_start() {
+	for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
+		for feed in [1, 5] {
+			let mut track = track_producer("test");
+			track.request_start(Some(1)).unwrap();
+			let bounds = Bounds::new(&[lite::Range::span(Some(1), 0, None, None)], None);
+			let subscriber = track.subscribe(bounds.groups());
+			let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
+			asked(&mut run, &bounds.ranges);
+			track.drop_groups(1..3);
+			settle_run(&mut run, &mut writer).await;
+			assert_eq!(run.answer.resolved(), None, "{version}");
+			assert!(drops(&mut writer, &log, version).await.is_empty());
+
+			track.start_resolved(feed).unwrap();
+			settle_run(&mut run, &mut writer).await;
+			assert_eq!(run.answer.resolved(), Some(feed), "{version}");
+			if feed == 1 {
+				assert_eq!(drops(&mut writer, &log, version).await, [(1, 2)], "{version}");
+			}
+		}
+	}
+}
+
+#[kio::test]
+async fn drops_alone_respect_each_ranges_feed_boundary() {
+	let mut track = track_producer("test");
+	track.received();
+	track.anchored();
+	track.request_start(Some(0)).unwrap();
+	track.start_resolved(5).unwrap();
+	track.report_largest(track::Position::group(9), false);
+	track.time_starts([(2, Some(2))]);
+	let (mut run, mut writer, log) = lite07_run_ranges(
+		&track,
+		&[
+			lite::Range::span(None, 0, None, None),
+			lite::Range::span(Some(2), 0, None, None),
+		],
+	);
+	track.drop_groups(5..7);
+	settle_run(&mut run, &mut writer).await;
+	assert_eq!(
+		starts(&responses(&mut writer, &log).await),
+		[(0, Some(5)), (1, Some(2))]
+	);
+}
+
+#[kio::test]
+async fn drops_alone_answer_an_updated_range() {
+	let track = track_producer("test");
+	let live = lite::Range {
+		start: Some(lite::Anchor::Live { min: None, max: None }),
+		..lite::Range::OPEN
+	};
+	let (mut run, mut writer, log) = lite07_run_ranges(&track, &[live]);
+	let time = lite::Range {
+		start: Some(lite::Anchor::Time(0)),
+		..lite::Range::OPEN
+	};
+	run.update(lite07_add(&run, &[], 1, &[time]));
+	track.drop_groups(0..2);
+	settle_run(&mut run, &mut writer).await;
+	assert_eq!(starts(&responses(&mut writer, &log).await), [(1, Some(0))]);
+}
+
+#[kio::test]
+async fn drops_alone_do_not_name_a_group_below_the_requested_time() {
+	let track = track_producer("test");
+	let time = lite::Range {
+		start: Some(lite::Anchor::Time(2500)),
+		..lite::Range::OPEN
+	};
+	let (mut run, mut writer, log) = lite07_run_ranges(&track, &[time]);
+	track.drop_groups(2000..3000);
+	settle_run(&mut run, &mut writer).await;
+	assert!(responses(&mut writer, &log).await.is_empty());
+
+	// Only now is there no possible group containing the requested time.
+	track.drop_groups(0..2000);
+	settle_run(&mut run, &mut writer).await;
+	assert_eq!(starts(&responses(&mut writer, &log).await), [(0, Some(2500))]);
+}
+
 /// A range given up before the start resolves, but above it, is still named promptly.
 #[kio::test]
 async fn a_range_skipped_above_the_start_is_dropped() {

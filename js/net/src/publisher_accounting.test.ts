@@ -545,3 +545,15 @@ for (const c of cases) {
 		await check(c);
 	});
 }
+
+// No group can warm the copy. The drop must reach every cold reader before the finish.
+test.each([0, 1, 2])("publisher accounting: drops alone place an open subscription (%i links)", async (links) => {
+	const c: Case = {
+		name: "drop without a group",
+		before: [{ dropGroups: [0, 2] }],
+		after: ["finish"],
+		early: ["gap 0..2 not found"],
+		ordered: ["gap 0..2 not found", "end"],
+	};
+	expect(await read(c, links, false)).toEqual([c.early, c.ordered, ["end"]]);
+});

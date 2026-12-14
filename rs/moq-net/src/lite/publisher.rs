@@ -5638,7 +5638,7 @@ impl TrackRun {
 						match final_key(fin) {
 							0 => self.answer_empty(),
 							fin => {
-								self.resolve_held(fin, writer)?;
+								self.resolve_held(self.floor, Some(fin), writer)?;
 								answered = true;
 							}
 						}
@@ -5682,10 +5682,36 @@ impl TrackRun {
 		// its start: answer it now, with the drops held for that start, so the subscriber
 		// learns every group's fate without a FIN.
 		if self.unservable() {
-			self.resolve_held(self.floor, writer)?;
+			self.resolve_held(self.floor, Some(self.floor), writer)?;
 			// No group can resolve a range still waiting either.
 			self.report_started(true, writer, waiter)?;
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
+		}
+		// An open track may have only drops. Once the feed and edge are known, name
+		// them after a proven start, without waiting for a group that may never come.
+		let held = match &self.answer {
+			Answer::Single(Single::Waiting {
+				first: None, skipped, ..
+			})
+			| Answer::Ranges(Ranges {
+				delivery: Delivery::Unresolved { served: None, skipped },
+				..
+			}) => !skipped.is_empty(),
+			_ => false,
+		};
+		if held
+			&& let Poll::Ready(source) = self.track.poll_start(waiter)
+			&& self.largest(waiter) != lite::Edge::Unknown
+		{
+			// A copy placing each range upstream can vouch for history below its feed.
+			let floor = if self.per_range(waiter) {
+				self.floor
+			} else {
+				source.unwrap_or(self.floor)
+			};
+			if self.resolve_held(floor, None, writer)? {
+				return Poll::Ready(Ok(ControlFlow::Continue(())));
+			}
 		}
 		// One-shot bounded SUBSCRIBE (subscriber already FINed): close cleanly once every
 		// range is answered, every group stream has drained, and every group is accounted for.
@@ -6005,11 +6031,11 @@ impl TrackRun {
 	/// Where each of the SUBSCRIBE's ranges still waiting for its answer starts once delivery
 	/// starts at `start`, by Range ID: `None` for one with no group there, and absent for one
 	/// still waiting to resolve, whose answer [`Self::report_started`] sends once it does.
-	fn starts(&mut self, start: u64) -> Vec<(u64, Option<u64>)> {
+	fn starts(&mut self, start: u64, ids: impl std::ops::RangeBounds<u64>) -> Vec<(u64, Option<u64>)> {
 		let Some(ranges) = self.answer.ranges() else {
 			return Vec::new();
 		};
-		let asked: Vec<(u64, Unstarted)> = ranges.waiting().filter(|(id, _)| *id < self.initial).collect();
+		let asked: Vec<_> = ranges.waiting.range(ids).map(|(&id, &asked)| (id, asked)).collect();
 		let ids: Vec<u64> = asked.iter().map(|(id, _)| *id).collect();
 		let resolved = self.track.resolved_keys(ids.iter().copied());
 		let unresolved: Vec<u64> = (ids.iter().zip(&resolved))
@@ -6023,7 +6049,7 @@ impl TrackRun {
 		// A range reaching back to the oldest group, on a copy placing each range as its
 		// upstream answered it, starts where the copy's feed does, which it may not know yet.
 		let per_range = self.per_range(&kio::Waiter::noop());
-		let reaches = per_range && self.track.poll_start(&kio::Waiter::noop()).is_pending();
+		let feed = per_range.then(|| self.track.poll_start(&kio::Waiter::noop()));
 		let own = !per_range && self.track.reads_source(&kio::Waiter::noop());
 		let mut starts = Vec::new();
 		for ((id, asked), resolved) in asked.into_iter().zip(resolved) {
@@ -6033,7 +6059,15 @@ impl TrackRun {
 				// the groups it holds, before those the join is owed arrive.
 				Some(resolved) => match asked.joins {
 					true => (self.track.join_start(resolved.start, Duration::MAX), resolved.end),
-					false if reaches && !resolved.floored => continue,
+					false
+						if !resolved.floored
+							&& let Some(feed) = feed =>
+					{
+						match feed {
+							Poll::Ready(source) => (resolved.start.max(source.unwrap_or(start)), resolved.end),
+							Poll::Pending => continue,
+						}
+					}
 					// On the track's own publisher, at the keys the source names from where it
 					// starts, as a range an update adds starts (see [`Self::report_started`]).
 					false
@@ -6198,16 +6232,27 @@ impl TrackRun {
 	}
 
 	/// Resolve a start no group resolved: the lowest range start the cursor resolves, or
-	/// `none` when no range starts anywhere, never above a group lite-07 already served while
-	/// delivery was unresolved, as [`Self::start`] does.
+	/// the explicit pre-07 floor. Without either, wait unless the caller supplies a fallback.
+	/// As in [`Self::start`], never start above a group lite-07 already served.
 	fn resolve_held(
 		&mut self,
-		none: u64,
+		floor: u64,
+		fallback: Option<u64>,
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
-	) -> Result<(), Error> {
+	) -> Result<bool, Error> {
+		// An update may have replaced every initial range before the first answer.
 		let start = match self.ctx.version.has_ranges() {
-			true => self.starts(self.floor).into_iter().filter_map(|(_, start)| start).min(),
-			false => None,
+			true => {
+				let starts = self.starts(floor, ..);
+				// An unplaced range could start below every one answered now.
+				let partial = fallback.is_none() && starts.len() < self.answer.waiting();
+				let first = starts.into_iter().filter_map(|(_, start)| start).min();
+				first.map(|start| if partial { floor } else { start })
+			}
+			false => self.requested.start().map(|start| start.max(floor)),
+		};
+		let Some(start) = start.or(fallback) else {
+			return Ok(false);
 		};
 		let served = match &self.answer {
 			Answer::Ranges(Ranges {
@@ -6216,8 +6261,8 @@ impl TrackRun {
 			}) => *served,
 			_ => None,
 		};
-		let start = start.unwrap_or(none);
-		self.resolve(served.map_or(start, |served| served.min(start)), writer)
+		self.resolve(served.map_or(start, |served| served.min(start)), writer)?;
+		Ok(true)
 	}
 
 	/// Lite-07, on a track known to have no group yet: answer each range starting at the oldest
@@ -6312,7 +6357,7 @@ impl TrackRun {
 		};
 		let largest = self.largest(&kio::Waiter::noop());
 		let mut lowest = start;
-		for (id, at) in self.starts(start) {
+		for (id, at) in self.starts(start, ..self.initial) {
 			let asked = self
 				.answer
 				.ranges()
@@ -6615,11 +6660,13 @@ impl CoverageBench {
 			})
 			.collect();
 		let bounds = Bounds::new(&wire, None);
-		let track = track::Producer::new(
+		let mut track = track::Producer::new(
 			Arc::new(crate::broadcast::Info::default()),
 			"bench",
 			track::Info::default(),
 		);
+		// Keep the feed start pending so partial coverage still exercises held drops.
+		track.request_start(Some(0)).unwrap();
 		let subscriber = track.subscribe(bounds.groups());
 		let steer = kio::Producer::new(Steer::default());
 		let ctx = Subscription {

@@ -1883,6 +1883,33 @@ export class Publisher {
 			return start;
 		};
 
+		// The ranges this hop can answer at a delivery start, as in TrackRun::starts.
+		const starts = function* (from: bigint, largest: Edge, before?: bigint) {
+			const ids = [...unstarted.keys()].filter(
+				(id) => (before === undefined || id < before) && controls.holds(id),
+			);
+			const resolution = hooks.servingResolvedKeys(track, ids);
+			// A range reaching back to the oldest group, on a copy placing each range as its upstream
+			// answered it, starts where the copy's feed does, which it may not know yet.
+			const feed = perRange() ? hooks.sourceStart(track) : undefined;
+			for (const [index, id] of ids.entries()) {
+				const range = resolution[index];
+				// An update taken while an earlier start went out may have retired it.
+				if (!range || !controls.holds(id) || (unstarted.get(id)?.live && largest === "unknown")) continue;
+				// A live join starts at the history this hop vouches for from where it was placed, whatever
+				// its max, which may be below where delivery starts: a relay serves first the groups it
+				// holds, before those the join is owed arrive. It moves delivery down to it. Any other
+				// range starts no earlier than delivery.
+				const ask = unstarted.get(id);
+				const source = !ask?.joins && !range.floored ? feed : undefined;
+				if (source === "pending") continue;
+				const start = ask?.joins
+					? hooks.joinStart(track, range.start, NO_MAX_DELAY)
+					: historyStart(ask, range, source ?? from);
+				yield { id, at: range.end === undefined || range.end > start ? start : undefined };
+			}
+		};
+
 		// Resolve delivery at `from`, `position` the newest this hop saw, then name the groups given up
 		// above it while it was held back. Before lite-07 the one start answers the subscription. On
 		// lite-07 each of the SUBSCRIBE's ranges resolved there is answered now; one still waiting, or
@@ -1901,27 +1928,8 @@ export class Publisher {
 			const { skipped } = answer;
 			answer = { kind: "withheld", from, held: [] };
 			const largest = edge(position);
-			const ids = [...unstarted.keys()].filter((id) => id < initial && controls.holds(id));
-			const resolution = hooks.servingResolvedKeys(track, ids);
-			// A range reaching back to the oldest group, on a copy placing each range as its upstream
-			// answered it, starts where the copy's feed does, which it may not know yet.
-			const reaches = perRange() && hooks.sourceStart(track) === "pending";
-			for (const [index, id] of ids.entries()) {
-				const range = resolution[index];
-				// An update taken while an earlier start went out may have retired it.
-				if (!range || !controls.holds(id) || (unstarted.get(id)?.live && largest === "unknown")) continue;
-				// A live join starts at the history this hop vouches for from where it was placed, whatever
-				// its max, which may be below where delivery starts: a relay serves first the groups it
-				// holds, before those the join is owed arrive. It moves delivery down to it. Any other
-				// range starts no earlier than delivery.
-				const ask = unstarted.get(id);
-				const joins = ask?.joins === true;
-				if (!joins && reaches && !range.floored) continue;
-				const start = joins
-					? hooks.joinStart(track, range.start, NO_MAX_DELAY)
-					: historyStart(ask, range, from);
+			for (const { id, at } of starts(from, largest, initial)) {
 				unstarted.delete(id);
-				const at = range.end === undefined || range.end > start ? start : undefined;
 				if (at !== undefined) lowerFrom(at);
 				if (!(await sendStart(new SubscribeStart({ id, start: at, largest })))) return false;
 			}
@@ -2013,6 +2021,28 @@ export class Publisher {
 			if (source === "pending") return undefined;
 			const from = hooks.deliveryStart(track, { first: answer.served, source, givenUp: answer.skipped });
 			return resolveStart(from, position);
+		};
+
+		// An open track may have only drops. Wait for a known edge and feed, then
+		// consider every range, including replacements made before the first answer.
+		const heldStart = (position: track.Position | undefined): bigint | undefined => {
+			const source = hooks.sourceStart(track);
+			const largest = edge(position);
+			if (source === "pending" || largest === "unknown") return undefined;
+			if (answer.kind === "waiting") {
+				const start = bounds.startGroup;
+				return start === undefined ? undefined : max(start, source ?? floor);
+			}
+			// A copy placing each range upstream can vouch for history below its feed.
+			const base = perRange() ? floor : (source ?? floor);
+			let from: bigint | undefined;
+			let waiting = unstarted.size;
+			for (const { at } of starts(base, largest)) {
+				waiting--;
+				if (at !== undefined) from = min(from ?? at, at);
+			}
+			// An unplaced range could start below every one answered now.
+			return from !== undefined && waiting > 0 ? base : from;
 		};
 
 		// Lite-07: whether a range still unanswered waits on this copy's upstream to place it, which
@@ -2505,6 +2535,17 @@ export class Publisher {
 							const empty = await resolveEmpty();
 							if (empty === false) return false;
 							if (empty) continue;
+						}
+						if (
+							(answer.kind === "waiting" ||
+								(answer.kind === "unresolved" && answer.served === undefined)) &&
+							answer.skipped.size > 0
+						) {
+							const from = heldStart(largest);
+							if (from !== undefined) {
+								if (!(await resolveStart(from, largest))) return false;
+								continue;
+							}
 						}
 						// Lite-07 SUBSCRIBE + FIN: once every bounded range is resolved,
 						// accounted for, and every group stream has finished, close cleanly.

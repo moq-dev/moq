@@ -2410,6 +2410,49 @@ test("lite draft-07: a finished copy answers a time only once placed", async () 
 	}
 });
 
+test("lite draft-07: drops alone leave room for an older time still waiting", async () => {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({
+		version,
+		ranges: [{ start: { absolute: 10n } }, { start: { time: 6n } }],
+		dropped: [[20n, 22n]],
+	});
+	try {
+		await settle();
+		const first = await decodeSubscribeResponse(sub.client.reader, version);
+		expect(first).toMatchObject({ start: { id: 0n, start: 10n } });
+		expect(await decodeSubscribeResponse(sub.client.reader, version)).toHaveProperty("drop");
+		sub.serve(5n);
+		const older = await decodeSubscribeResponse(sub.client.reader, version);
+		expect(older).toMatchObject({ start: { id: 1n, start: 5n } });
+	} finally {
+		await sub.close();
+	}
+});
+
+test("lite draft-07: drops alone respect each range's feed boundary", async () => {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({
+		version,
+		ranges: [{}, { start: { absolute: 2n } }],
+		received: {},
+		reported: 9n,
+	});
+	try {
+		hooks.startTrack(sub.track, { start: 5n, requested: 0n });
+		hooks.answerEdge(sub.track);
+		hooks.dropTrackGroups(sub.track, 5n, 7n, { reason: "drop" });
+		expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({
+			start: { id: 0n, start: 5n },
+		});
+		expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({
+			start: { id: 1n, start: 2n },
+		});
+	} finally {
+		await sub.close();
+	}
+});
+
 // A relay's copy that placed one range from its upstream's answer, which also asked for the oldest
 // group held: that range starts where the copy's feed does, so it is answered only once the copy
 // knows, never at the floor delivery started from. Mirrors the Rust
