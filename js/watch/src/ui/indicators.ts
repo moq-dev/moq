@@ -17,7 +17,9 @@ type Input = {
 	audioStalled: boolean;
 };
 
-function badge({ url, connection, broadcast }: Input) {
+type Badge = { variant: "live" | "loading" | "connecting" | "error"; text: string };
+
+function badge({ url, connection, broadcast }: Input): Badge | undefined {
 	// The center overlay already explains these states.
 	if (broadcast === "offline" || broadcast === "error" || broadcast === "unsupported") return;
 	if (!url) return { variant: "error", text: "No URL" };

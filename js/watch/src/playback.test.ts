@@ -228,8 +228,14 @@ async function replay({ duration, latency, arrivals = paced(duration), schedule 
 	const disrupt = async () => {
 		if (!fault) return;
 		await until(FAULT);
-		if (fault === "goaway") wireOf(sessions[0]).leave();
-		else if (fault === "drop") {
+		if (fault === "goaway") {
+			wireOf(sessions[0]).leave();
+			// Give the replacement a GOP to take over, then take the old relay
+			// away. An open replacement alone does not prove it carries media.
+			await until(RESTART);
+			expect(sessions).toHaveLength(2);
+			sessions[0].abort();
+		} else if (fault === "drop") {
 			sessions[0].abort();
 			await until(RESTART);
 			links[1].release();
@@ -258,6 +264,7 @@ async function replay({ duration, latency, arrivals = paced(duration), schedule 
 		for (const result of results) if (result.status === "rejected") throw result.reason;
 		expect(failures).toEqual([]);
 		expect(sessions.length).toBe(links.length);
+		if (fault === "goaway") expect(sessions[0].closed.peek()).toBeDefined();
 		if (schedule.length) expect(reload.viewers.target.peek()).toBe(2 * TOP);
 		expect(player.renderer.out.error.peek()).toBeUndefined();
 		expect(player.video.out.error.peek()).toBeUndefined();
@@ -272,7 +279,12 @@ async function replay({ duration, latency, arrivals = paced(duration), schedule 
 					`picture rewound from ${previous.timestamp} to ${frame.timestamp} ms at ${frame.at} ms`,
 				);
 		}
-		const stages = { ...stamps, decoded: device.decoded?.since(start).asMillis(), rendered: frames[0]?.at };
+		const stages = {
+			...stamps,
+			submitted: device.submitted?.since(start).asMillis(),
+			decoded: device.decoded?.since(start).asMillis(),
+			rendered: frames[0]?.at,
+		};
 		return {
 			frames,
 			display,
@@ -309,7 +321,9 @@ function startup({ stages }: Row) {
 	const connect = defined(stages.connected);
 	const catalog = defined(stages.catalog) - connect;
 	const arrival = defined(stages.group) - defined(stages.catalog);
-	const decode = defined(stages.decoded) - defined(stages.group);
+	// Measure the codec independently. The sum will miss any idle time between
+	// receiving the first group and actually submitting it to the decoder.
+	const decode = defined(stages.decoded) - defined(stages.submitted);
 	const paint = defined(stages.rendered) - defined(stages.decoded);
 	expect(decode).toBe(DECODE);
 	expect(Math.min(connect, catalog, arrival, paint)).toBeGreaterThanOrEqual(0);
@@ -331,6 +345,10 @@ function steady(row: Row, from: number, to: number) {
 	expect(video_skew_ms.length).toBeGreaterThan(0);
 	expect(video_skew_ms.length).toBe(row.frames.filter((f) => f.at >= from && f.at <= to).length);
 	expect(Math.max(...video_skew_ms.map(Math.abs))).toBeLessThanOrEqual(FRAME);
+	continuous(row, from, to);
+}
+
+function continuous(row: Row, from: number, to: number) {
 	const heard = row.audible.filter((at) => at >= from && at <= to);
 	expect(heard.length).toBeGreaterThan(0);
 	// The source is never silent. A missing packet's worth of PCM would be audible.
@@ -467,8 +485,9 @@ for (const [name, arrivals, outage, congestion] of [
 		// The tracks follow the clock independently. Allow the blocked interval to cost
 		// its media, then one refill. The stretch can spend 200 ms at 10% plus the
 		// 500 ms trough and gain windows converging before the final steady GOP.
-		const resumed = row.audible.find((at) => at >= clear);
-		expect(defined(resumed)).toBeLessThanOrEqual(clear + DELAY + PACKET);
+		const resumed = defined(row.audible.find((at) => at >= clear));
+		expect(resumed).toBeLessThanOrEqual(clear + DELAY + PACKET);
+		continuous(row, resumed, row.to);
 		steady(row, clear + (congestion === GOP ? DELAY + FRAME : STRETCH.asMillis() / 0.1 + 1000), row.to);
 		neverFrozenSilently(row.display);
 	});
@@ -480,7 +499,7 @@ test.each(["goaway", "drop", "restart"] as const)("%s recovers on the same playe
 	expect(row.sessions).toBe(fault === "restart" ? 1 : 2);
 	steady(row, PLAYING, FAULT);
 	if (fault === "goaway") {
-		// The old relay serves through the handover.
+		// The picture and audio keep moving even after the predecessor exits.
 		steady(row, PLAYING, row.to);
 	} else {
 		const during = row.display.filter(({ at }) => at >= FAULT + BUFFERING && at < RESTART);

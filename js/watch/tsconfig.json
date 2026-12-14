@@ -1,8 +1,8 @@
 {
 	"extends": "../tsconfig.json",
 	"compilerOptions": {
-		// The player replays import the audio-quality harness’s video reducer by relative path, so
-		// the type-check spans the workspace. The build pins `rootDir` to src and skips tests.
+		// Tests borrow identity minting from @moq/net and the video reducer from test/audio-quality
+		// by relative path. The build pins `rootDir` to src and skips tests.
 		"rootDir": "../..",
 		"outDir": "dist",
 		"emitDeclarationOnly": true,

@@ -112,6 +112,7 @@ export function browser(transport: unknown) {
 	const callbacks = new Map<number, FrameRequestCallback>();
 	let id = 0;
 	let worklet: FakeWorklet | undefined;
+	let submitted: Instant | undefined;
 	let decoded: Instant | undefined;
 	let readings = 0;
 	let painted: Picture | undefined;
@@ -168,6 +169,7 @@ export function browser(transport: unknown) {
 			if (this.state !== "configured" || (type === "key") !== !!key || (!key && this.#publisher !== publisher))
 				throw new Error("unprimed video decoder");
 			this.#publisher = publisher;
+			submitted ??= now();
 			const { signal } = this.#pending;
 			void sleep(Duration.millis(DECODE), { signal }).then(
 				() => {
@@ -222,6 +224,9 @@ export function browser(transport: unknown) {
 	const output = new Float32Array(QUANTUM);
 	return {
 		canvas: canvas as unknown as HTMLCanvasElement,
+		get submitted() {
+			return submitted;
+		},
 		get decoded() {
 			return decoded;
 		},

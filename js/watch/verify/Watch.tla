@@ -10,7 +10,7 @@
 \* broadcast (#runStatus), and #runCatalog's progress otherwise. `media` is whether frames are
 \* painting. `finished` is a publisher that stopped cleanly, whose broadcast stays announced for its
 \* linger so late subscribers get the tail. What the screen shows is derived exactly as
-\* js/watch/src/ui/components derive it. An announcement reaches a synced viewer in the step that
+\* js/watch/src/ui/indicators.ts derives it. An announcement reaches a synced viewer in the step that
 \* makes it; its transit is left out.
 EXTENDS Naturals
 
@@ -118,17 +118,15 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
-\* What the screen shows, as the UI components derive it.
+\* What the screen shows, as indicators() and badge() in src/ui/indicators.ts derive it.
 Online == status \in {"loading", "live"}
-\* buffering-indicator.ts: loading, or a stalled decoder, while online, supported, and playing.
+\* Loading, or a stalled decoder, while online, supported, and playing.
 Spinner == (status = "loading" \/ (status = "live" /\ media # "playing")) /\ Online /\ ~paused
-\* offline-indicator.ts.
 OfflineShown == status = "offline"
-\* unsupported-indicator.ts.
 UpdateShown == status = "unsupported"
-\* refused-indicator.ts shows Reload.error, set once the loop gives up.
+\* Reload.error is set once the loop gives up.
 RefusedShown == net = "refused"
-\* live-badge.ts hides while the broadcast reads offline or unsupported, and says CONNECTING or
+\* The badge hides while the broadcast reads offline or unsupported, and says CONNECTING or
 \* DISCONNECTED while the connection is down or its announcements have not arrived.
 BadgeShown == status \notin {"offline", "unsupported"}
 ConnectionShown == BadgeShown /\ (net # "connected" \/ status = "connecting")
