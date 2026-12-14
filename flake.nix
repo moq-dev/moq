@@ -37,8 +37,6 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    # The quest CLI, which also serves the quest guide and skills the stubs in
-    # .claude/skills call. Bump the rev to upgrade them.
     quest = {
       url = "github:kixel-ai/quest";
       inputs.flake-utils.follows = "flake-utils";
@@ -470,7 +468,7 @@
             env ? { },
           }:
           pkgs.mkShell {
-            packages = baseDeps ++ [ quest-cli ] ++ packages;
+            packages = baseDeps ++ packages;
 
             # jemalloc's configure uses -O0 test builds, which conflict with
             # Nix's _FORTIFY_SOURCE hardening (requires -O).
@@ -492,10 +490,6 @@
               if [ -x "$shim" ]; then
                 export PATH="$(dirname "$shim"):$PATH"
               fi
-            ''
-            + ''
-              # Skills invoke quest directly, so keep it ahead of host installs.
-              export PATH="${quest-cli}/bin:$PATH"
             ''
             # Names the checkout this shell was entered for, so `quest test` runs
             # quest.toml's tasks here instead of entering the shell again; quest
@@ -528,10 +522,6 @@
                   # code built in two checkouts differs by its path and counts
                   # different instructions (bench/README.md, Instruction counts).
                   NIX_NO_SELF_RPATH = "1";
-
-                  # Local launchers need the exact build without evaluating the flake again.
-                  # QUEST_* belongs to quest itself.
-                  DEV_SHELL_QUEST = "${quest-cli}/bin/quest";
                 }
                 // env
                 // pkgs.lib.optionalAttrs full {
