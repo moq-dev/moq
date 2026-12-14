@@ -295,8 +295,10 @@ The `mpegts` JSON object is identical in both catalog formats:
 # Rebuilding a Transport Stream {#rebuild}
 A consumer rebuilding a transport stream:
 
-- MUST place each track on its recorded `pid` (assigning an unused PID if unrecorded) and emit the PMT on `program.pmtPid`.
-- MUST build PAT and PMT from `program` (synthesizing identity if `program` is absent), listing program `0` with `network_PID` `0x0010` whenever `si` carries a NIT (`table_id` `0x40` on PID `0x0010`).
+- MUST place each track on its recorded `pid` (assigning an unused PID if unrecorded) and emit the PMT on `program.pmtPid` (an unused PID if `program` is absent).
+- MUST build PAT and PMT from `program`, listing program `0` with `network_PID` `0x0010` whenever `si` carries a NIT (`table_id` `0x40` on PID `0x0010`).
+  If `program` is absent, the consumer synthesizes a program identity (for example, `transportStreamId` and `programNumber` both `1`).
+  It still forwards `si` verbatim, even when a table names a different service or transport stream.
 - MUST emit PCRs on a chosen PCR PID (using an unused adaptation-only PID when no media stream exists; never refusing audio- or data-only programs) and MUST NOT move the PCR PID until its stream ends.
 - MUST track catalog revisions monotonically: increment PMT `version_number` (mod 32) on `tracks` or `programDescriptors` changes (emitting the new PMT before added streams and stopping removed streams before it), and increment PAT `version_number` when `program.pmtPid` moves (never emitting PMT on the new PID before or the old PID after).
 - MUST re-emit `descriptors` and `programDescriptors` in order; MAY derive implied descriptors (such as SCTE-35 `CUEI` for section-framed `0x86` when `programDescriptors` is absent) only if they do not contradict recorded ones.
