@@ -114,14 +114,11 @@ async fn master_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response {
 	// A master listing no variant is unplayable: wait for one that can start, else answer
 	// unavailable.
 	let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.advertised()).await;
-	let (video, audio) = broadcaster.variants(query);
+	let (video, audio, sources) = broadcaster.variants(query);
 	if video.is_empty() && audio.is_empty() {
 		return refused(StatusCode::NOT_FOUND, NO_RENDITIONS);
 	}
-	m3u8((
-		crate::export::master::render(&video, &audio),
-		Sources([broadcaster.source()].into()),
-	))
+	m3u8((crate::export::master::render(&video, &audio), sources))
 }
 
 async fn manifest(server: &Server, broadcast: &str, query: Option<&str>, live: bool) -> Response {
@@ -904,14 +901,11 @@ mod tests {
 		broadcaster.set_generation(Some("run-1")).unwrap();
 
 		let response = oneshot(app.clone(), &format!("/live/@{AT}/video/video0/media.m3u8")).await;
-		let expected = Sources(
-			[crate::export::Source {
-				path: moq_net::Path::from_static("live"),
-				identity: Some(RUN.parse().unwrap()),
-			}]
-			.into(),
-		);
-		assert_eq!(response.extensions().get::<Sources>(), Some(&expected));
+		let expected = crate::export::Source {
+			path: moq_net::Path::from_static("live"),
+			identity: Some(RUN.parse().unwrap()),
+		};
+		assert!(response.extensions().get::<Sources>().unwrap().iter().eq([&expected]));
 		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
 		let playlist = String::from_utf8(body.to_vec()).unwrap();
 		assert!(playlist.contains("\nseg/run-1.523b5cf0.0.m4s\n"), "{playlist}");
@@ -929,7 +923,10 @@ mod tests {
 		] {
 			let response = oneshot(app.clone(), &uri).await;
 			assert_eq!(response.status(), StatusCode::OK, "{uri}");
-			assert_eq!(response.extensions().get::<Sources>(), Some(&expected), "{uri}");
+			assert!(
+				response.extensions().get::<Sources>().unwrap().iter().eq([&expected]),
+				"{uri}"
+			);
 		}
 		assert_eq!(
 			status(&app, &format!("/live/@{AT}/video/video0/init.mp4")).await,
@@ -1024,6 +1021,14 @@ mod tests {
 		}
 		let master = oneshot(app.clone(), "/room/live/master.m3u8").await;
 		assert_eq!(master.status(), StatusCode::OK);
+		let paths: Vec<_> = master
+			.extensions()
+			.get::<Sources>()
+			.unwrap()
+			.iter()
+			.map(|s| s.path.as_str())
+			.collect();
+		assert_eq!(paths, ["room/live", "room/source"]);
 		let master = axum::body::to_bytes(master.into_body(), usize::MAX).await.unwrap();
 		let master = String::from_utf8(master.to_vec()).unwrap();
 		assert!(master.contains("video/video0/"));

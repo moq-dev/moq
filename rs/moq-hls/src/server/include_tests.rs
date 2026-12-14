@@ -580,6 +580,12 @@ async fn includes_take_the_roots_grid_and_denied_ones_are_not_advertised() {
 	let prefixes = moq_net::Prefixes::from("room/live".parse::<moq_net::Prefix>().unwrap());
 	let denied = Server::new(origin.consume().scope("", &prefixes).unwrap(), Default::default());
 	master(&denied, "include/", false).await;
+	for (viewer, expected) in [(&server, vec![&child, &root]), (&denied, vec![&root])] {
+		let broadcaster = viewer.broadcaster("room/live").await.unwrap();
+		let (_, sources) = broadcaster.master_playlist_with_sources(None);
+		let ids: Vec<_> = sources.iter().map(|source| source.identity.as_ref().unwrap()).collect();
+		assert_eq!(ids, expected);
+	}
 	for resource in ["media.m3u8", "init.abcd.mp4", "seg/abcd.0.m4s"] {
 		assert_eq!(
 			request(

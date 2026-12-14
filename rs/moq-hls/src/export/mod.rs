@@ -104,10 +104,18 @@ impl Source {
 }
 
 /// Broadcasts supplying a resource. Authorize the viewer against each before serving a cache hit.
-/// A master names its catalog, a media playlist the distinct owners of its listed segments,
+/// A master names its root catalog and each listed variant’s catalog and media binding,
+/// a media playlist the distinct owners of its listed segments,
 /// and a media segment its one owner. An empty playlist has no segment sources.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct Sources(pub std::collections::BTreeSet<Source>);
+pub struct Sources(std::collections::BTreeSet<Source>);
+
+impl Sources {
+	/// Distinct sources in path and identity order.
+	pub fn iter(&self) -> impl ExactSizeIterator<Item = &Source> {
+		self.0.iter()
+	}
+}
 
 /// Export tuning shared across renditions.
 ///
@@ -395,23 +403,28 @@ impl Broadcaster {
 	/// so an early render may list audio alone, or nothing at all. A disabled rendition (catalog `enabled: false`) is left out until
 	/// it re-enables, while its media playlist keeps serving.
 	pub fn master_playlist(&self, query: Option<&str>) -> String {
-		let (video, audio) = self.variants(query);
-		master::render(&video, &audio)
+		self.master_playlist_with_sources(query).0
 	}
 
-	/// The catalog broadcast supplying this master playlist.
-	pub fn source(&self) -> Source {
-		Source::new(self.broadcast.info())
+	/// [`master_playlist`](Self::master_playlist) with the catalogs and media its variants use.
+	pub fn master_playlist_with_sources(&self, query: Option<&str>) -> (String, Sources) {
+		let (video, audio, sources) = self.variants(query);
+		(master::render(&video, &audio), sources)
 	}
 
-	/// The variants [`master_playlist`](Self::master_playlist) lists.
-	pub(crate) fn variants(&self, query: Option<&str>) -> (Vec<master::VideoVariant>, Vec<master::AudioVariant>) {
+	/// The variants [`master_playlist`](Self::master_playlist) lists and their sources.
+	pub(crate) fn variants(
+		&self,
+		query: Option<&str>,
+	) -> (Vec<master::VideoVariant>, Vec<master::AudioVariant>, Sources) {
+		let mut sources = Sources([Source::new(self.broadcast.info())].into());
 		let mut video = Vec::new();
 		let mut audio = Vec::new();
 		for rendition in self.renditions.snapshot() {
 			if !rendition.is_enabled() || !rendition.is_advertised() {
 				continue;
 			}
+			sources.0.extend(rendition.source());
 			match rendition.kind {
 				Kind::Video => video.push(master::VideoVariant {
 					uri: master::rendition_uri(&self.token, Kind::Video, &rendition.name, query),
@@ -429,11 +442,11 @@ impl Broadcaster {
 			}
 		}
 		if let Some(include) = &self.include {
-			let (extra_video, extra_audio) = include.variants(&self.token, query);
+			let (extra_video, extra_audio) = include.variants(&self.token, query, &mut sources);
 			video.extend(extra_video);
 			audio.extend(extra_audio);
 		}
-		(video, audio)
+		(video, audio, sources)
 	}
 
 	/// The include rendition `at` names, once the catalog is read.

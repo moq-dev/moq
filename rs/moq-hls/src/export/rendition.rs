@@ -1377,10 +1377,10 @@ impl Rendition {
 		// Collect only after trimming, once per owner, before the snapshot loses row ownership.
 		let mut sources = Sources::default();
 		for rows in inherited.chunk_by(|a, b| Arc::ptr_eq(&a.0, &b.0)) {
-			sources.0.extend(rows[0].0.media.source());
+			sources.0.extend(rows[0].0.source());
 		}
 		if !window.segments.is_empty() {
-			sources.0.extend(self.media.source());
+			sources.0.extend(self.source());
 		}
 		Ok((
 			self.snapshot_from_window(inherited, window, finished, generation),
@@ -1415,6 +1415,11 @@ impl Rendition {
 	/// its siblings stay available.
 	pub(crate) fn failed_alone(&self) -> bool {
 		self.fanout.failure().is_none() && self.check().is_err()
+	}
+
+	/// The binding that makes this variant visible in a master.
+	pub(super) fn source(&self) -> Option<Source> {
+		self.media.source()
 	}
 
 	/// Whether a track query pins this rendition's media identity.
