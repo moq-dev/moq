@@ -32,7 +32,7 @@ pub(super) struct FrameChannel {
 	state: Mutex<State>,
 	notify: Notify,
 	epoch: Instant,
-	/// Minimum spacing between deliveries, including repeats. Cameras have their own cadence.
+	/// Spacing between slots, including repeats. Cameras have their own cadence.
 	interval: Option<Duration>,
 }
 
@@ -42,12 +42,18 @@ struct Held {
 	surface: Option<Surface>,
 	/// The latest timestamp returned, which the next frame must exceed.
 	timestamp: Timestamp,
-	/// When it was returned, which the next repeat waits from.
-	at: Instant,
+	/// The next change and the next still-picture repeat, respectively.
+	next: Instant,
+	repeat: Instant,
+}
+
+struct Pending {
+	frame: Frame,
+	slot: Instant,
 }
 
 struct State {
-	frame: Option<Frame>,
+	frame: Option<Pending>,
 	/// Only a repeating channel holds one.
 	held: Option<Held>,
 	#[cfg(any(target_os = "linux", target_os = "windows", test))]
@@ -56,15 +62,6 @@ struct State {
 	error: Option<Error>,
 	/// Frames replaced before the consumer reached them.
 	skipped: u64,
-}
-
-impl State {
-	/// Hold `frame` as the latest, counting the one it replaces as skipped.
-	fn replace(&mut self, frame: Frame) {
-		if self.frame.replace(frame).is_some() {
-			self.skipped += 1;
-		}
-	}
 }
 
 /// How a device's own timeline maps onto this stream's.
@@ -194,15 +191,11 @@ impl FrameChannel {
 	}
 
 	fn queue(&self, state: &mut State, frame: Frame) {
-		// A paced frame replaced before its slot was held back on purpose, not missed.
-		let early = match (self.interval, &state.held) {
-			(Some(spacing), Some(held)) => Instant::now() < held.at.saturating_add(spacing),
-			_ => false,
-		};
-		if early {
-			state.frame = Some(frame);
-		} else {
-			state.replace(frame);
+		let now = Instant::now();
+		let slot = state.held.as_ref().map_or(now, |held| held.next.max(now));
+		// A change replaced before its slot was held back on purpose, not missed.
+		if state.frame.replace(Pending { frame, slot }).is_some() && slot == now {
+			state.skipped += 1;
 		}
 	}
 
@@ -281,46 +274,37 @@ impl FrameChannel {
 				if let Some(error) = state.error.take() {
 					return Err(error);
 				}
-				// A paced frame waits for its slot even when draining on close.
-				let slot = match (self.interval, &state.held) {
-					(Some(spacing), Some(held)) if state.frame.is_some() => {
-						Some(held.at.saturating_add(spacing)).filter(|slot| Instant::now() < *slot)
-					}
-					_ => None,
-				};
-				if slot.is_none()
-					&& let Some(frame) = state.frame.take()
-				{
-					return Ok(Some(self.hold(&mut state, frame)?));
+				let now = Instant::now();
+				if let Some(pending) = state.frame.take_if(|pending| now >= pending.slot) {
+					return Ok(Some(self.hold(&mut state, pending, now)?));
 				}
-				if state.closed && slot.is_none() {
+				if let Some(pending) = &state.frame {
+					Some(pending.slot)
+				} else if state.closed {
 					return Ok(None);
-				}
-				match (self.interval, &mut state.held) {
-					_ if slot.is_some() => slot,
-					(
-						Some(repeat),
-						Some(Held {
-							surface: Some(surface),
-							timestamp,
-							at,
-						}),
-					) => {
-						let due = at.saturating_add(repeat.max(REPEAT));
-						let now = Instant::now();
-						if now >= due {
-							// Stamped now rather than its capture time plus the interval, so
-							// a repeat a slow consumer reached late is not delivered late.
-							*timestamp = past(self.at(now), *timestamp)?;
-							*at = now;
-							return Ok(Some(Frame::new(
-								*timestamp,
-								surface.retain().expect("only a retained surface is held"),
-							)));
-						}
-						Some(due)
+				} else if let (
+					Some(interval),
+					Some(Held {
+						surface: Some(surface),
+						timestamp,
+						next,
+						repeat,
+					}),
+				) = (self.interval, &mut state.held)
+				{
+					if now >= *repeat {
+						// A repeat starts a fresh interval even when the consumer woke late.
+						*timestamp = past(self.at(now), *timestamp)?;
+						*next = now.saturating_add(interval);
+						*repeat = now.saturating_add(interval.max(REPEAT));
+						return Ok(Some(Frame::new(
+							*timestamp,
+							surface.retain().expect("only a retained surface is held"),
+						)));
 					}
-					_ => None,
+					Some(*repeat)
+				} else {
+					None
 				}
 			};
 			match due {
@@ -331,10 +315,11 @@ impl FrameChannel {
 	}
 
 	/// Keep a copy of `frame` to repeat, if this channel repeats.
-	fn hold(&self, state: &mut State, mut frame: Frame) -> Result<Frame, Error> {
-		if self.interval.is_none() {
+	fn hold(&self, state: &mut State, pending: Pending, now: Instant) -> Result<Frame, Error> {
+		let Pending { mut frame, slot } = pending;
+		let Some(interval) = self.interval else {
 			return Ok(frame);
-		}
+		};
 		// A frame captured before a repeat was stamped, but pushed after it, would
 		// rewind the stream, so it goes just past the repeat instead.
 		if let Some(held) = &state.held {
@@ -343,7 +328,10 @@ impl FrameChannel {
 		state.held = Some(Held {
 			surface: frame.surface.retain(),
 			timestamp: frame.timestamp,
-			at: Instant::now(),
+			// Advance from the scheduled slot so timer rounding does not accumulate.
+			// A consumer that missed a whole interval starts over without a burst.
+			next: next_slot(slot, now, interval),
+			repeat: now.saturating_add(interval.max(REPEAT)),
 		});
 		Ok(frame)
 	}
@@ -357,6 +345,16 @@ impl FrameChannel {
 		let micros = instant.saturating_duration_since(self.epoch).as_micros();
 		let micros = u64::try_from(micros).unwrap_or(u64::MAX);
 		Timestamp::from_micros(micros).expect("capture timestamp fits")
+	}
+}
+
+/// Advance from the scheduled slot unless a whole interval was missed.
+pub(super) fn next_slot(slot: Instant, now: Instant, interval: Duration) -> Instant {
+	let next = slot.saturating_add(interval);
+	if next <= now {
+		now.saturating_add(interval)
+	} else {
+		next
 	}
 }
 

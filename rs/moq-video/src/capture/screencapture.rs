@@ -154,7 +154,13 @@ async fn open(config: &Config, filter: &SCContentFilter, size: (u32, u32)) -> Re
 		configuration.setWidth(width as usize);
 		configuration.setHeight(height as usize);
 		configuration.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
-		configuration.setMinimumFrameInterval(CMTime::new(1, rate.rounded() as i32));
+		// Core Media uses a signed 32-bit timescale. For larger numerators
+		// request a rate above the target and let the channel enforce it.
+		let interval = match i32::try_from(rate.numerator()) {
+			Ok(scale) => CMTime::new(i64::from(rate.denominator()), scale),
+			Err(_) => CMTime::new(1, rate.numerator().div_ceil(rate.denominator()) as i32),
+		};
+		configuration.setMinimumFrameInterval(interval);
 		configuration.setShowsCursor(config.cursor.drawn());
 	}
 

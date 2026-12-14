@@ -224,11 +224,11 @@ async fn changes_keep_their_cadence_and_postpone_the_repeat() {
 	assert_eq!(next(&chan).await, (9, 547));
 }
 
-/// A paced channel holds a change that comes early until its slot, where a
+/// A repeating channel holds a change that comes early until its slot, where a
 /// newer one replaces it, so a burst's last change goes out, then repeats.
 /// Only a frame replaced after its slot came counts as skipped.
 #[tokio::test(start_paused = true)]
-async fn a_paced_channel_keeps_the_last_change_of_a_burst() {
+async fn a_repeating_channel_keeps_the_last_change_of_a_burst() {
 	let chan = FrameChannel::repeating(std::time::Duration::from_millis(100));
 	chan.push(frame(1));
 	assert_eq!(next(&chan).await, (1, 0));
@@ -257,9 +257,9 @@ async fn a_paced_channel_keeps_the_last_change_of_a_burst() {
 	assert_eq!(next(&chan).await.0, 5);
 }
 
-/// A paced channel that ends still hands over the frame waiting for its slot.
+/// A repeating channel that ends still hands over the frame waiting for its slot.
 #[tokio::test(start_paused = true)]
-async fn a_paced_channel_hands_over_its_waiting_frame_on_close() {
+async fn a_repeating_channel_hands_over_its_waiting_frame_on_close() {
 	let chan = FrameChannel::repeating(std::time::Duration::from_millis(100));
 	chan.push(frame(1));
 	next(&chan).await;
@@ -420,4 +420,24 @@ async fn repeats_and_changes_share_one_frame_per_second() {
 	}
 	assert_eq!(delivered.len(), 10, "{delivered:?}");
 	assert_eq!(delivered, [0, 0, 11, 11, 32, 32, 53, 53, 74, 74]);
+}
+
+/// A millisecond timer wakes just after each fractional deadline. Those
+/// fractions must not add up to a whole lost picture on an active display.
+#[tokio::test(start_paused = true)]
+async fn timer_rounding_does_not_accumulate_at_sixty_fps() {
+	let interval = crate::FrameRate::integer(60).interval();
+	let chan = FrameChannel::repeating(interval);
+	for id in 0..120 {
+		let elapsed = chan.epoch.elapsed();
+		tokio::time::advance((interval * id).saturating_sub(elapsed)).await;
+		chan.push(frame(id));
+		let tick = (interval * id).as_nanos().div_ceil(1_000_000);
+		tokio::time::advance(Duration::from_millis(tick as u64).saturating_sub(chan.epoch.elapsed())).await;
+		tokio::select! {
+			biased;
+			(actual, _) = next(&chan) => assert_eq!(actual, id),
+			_ = std::future::ready(()) => panic!("missed frame {id}"),
+		}
+	}
 }
