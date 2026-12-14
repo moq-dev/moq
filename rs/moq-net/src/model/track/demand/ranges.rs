@@ -104,7 +104,8 @@ impl Ranges {
 						.is_some_and(|budgets| budgets.range(budget..).next().is_some())
 			}),
 			Some(Shape::Time(start, end)) => {
-				above.any(|(_, (_, class))| class.open > 0) || self.times.covers(rank, start, end)
+				above.any(|(_, (_, class))| class.open > 0)
+					|| self.times.covered(rank, start, end.map_or(u64::MAX, |e| e - 1))
 			}
 		};
 		if !covered {
@@ -364,14 +365,19 @@ impl Class {
 	}
 }
 
-/// Decompose each original span into maximal aligned intervals. Addition
-/// and removal visit exactly the same nodes, even when other spans overlap.
-/// Only the two boundary paths descend, each at most 64 bits deep.
+/// A compressed radix tree. Each span is counted at the maximal aligned
+/// intervals it contains. Only those intervals and branch points need nodes:
+/// n isolated timestamps take 2n-1 nodes whatever their spacing.
 #[derive(Default)]
-struct Times {
+struct Times(Option<Box<Interval>>);
+
+struct Interval {
+	first: u64,
+	last: u64,
 	here: BTreeMap<Rank, usize>,
-	children: Option<Box<[Times; 2]>>,
-	/// Worst of the best ranks at each start, or None if any start is uncovered.
+	left: Times,
+	right: Times,
+	/// Worst winning rank across the entire interval, None if it has a gap.
 	worst: Option<Rank>,
 }
 
@@ -384,70 +390,90 @@ enum Edit {
 impl Times {
 	fn edit(&mut self, range: Range, edit: Edit) {
 		if let Start::Time(start) = range.start {
-			self.shift(
-				range.policy().rank(),
-				&(start..=range.end.unwrap_or(u64::MAX)),
-				edit,
-				0..=u64::MAX,
-			);
+			self.shift(range.policy().rank(), start, range.end.unwrap_or(u64::MAX), edit);
 		}
 	}
 
-	fn shift(&mut self, rank: Rank, span: &Span, edit: Edit, bounds: Span) {
+	fn shift(&mut self, rank: Rank, start: u64, end: u64, edit: Edit) {
 		#[cfg(test)]
 		tests::visit();
-		if span.start() <= bounds.start() && span.end() >= bounds.end() {
+		if self.0.as_ref().is_none_or(|node| start < node.first || end > node.last) {
+			// Insert the smallest aligned ancestor containing both spans.
+			// A removed range already has every node at which it was counted.
+			debug_assert!(matches!(edit, Edit::Add));
+			let first = self.0.as_ref().map_or(start, |node| start.min(node.first));
+			let last = self.0.as_ref().map_or(end, |node| end.max(node.last));
+			let mask = u64::MAX.checked_shr((first ^ last).leading_zeros()).unwrap_or(0);
+			let mut parent = Box::new(Interval {
+				first: first & !mask,
+				last: last | mask,
+				here: BTreeMap::new(),
+				left: Times::default(),
+				right: Times::default(),
+				worst: None,
+			});
+			if let Some(child) = self.0.take() {
+				if child.first <= parent.first.midpoint(parent.last) {
+					parent.left.0 = Some(child);
+				} else {
+					parent.right.0 = Some(child);
+				}
+			}
+			self.0 = Some(parent);
+		}
+		let node = self.0.as_mut().expect("interval contains edit");
+		let mid = node.first.midpoint(node.last);
+		if start == node.first && end == node.last {
 			match edit {
-				Edit::Add => add(&mut self.here, rank),
-				Edit::Remove => remove(&mut self.here, rank),
+				Edit::Add => add(&mut node.here, rank),
+				Edit::Remove => remove(&mut node.here, rank),
 			};
 		} else {
-			let mid = bounds.start().midpoint(*bounds.end());
-			let [left, right] = self.children.get_or_insert_with(Default::default).as_mut();
-			if *span.start() <= mid {
-				left.shift(rank, span, edit, *bounds.start()..=mid);
+			if start <= mid {
+				node.left.shift(rank, start, end.min(mid), edit);
 			}
-			if *span.end() > mid {
-				right.shift(rank, span, edit, mid + 1..=*bounds.end());
-			}
-			if left.empty() && right.empty() {
-				self.children = None;
+			if end > mid {
+				node.right.shift(rank, start.max(mid + 1), end, edit);
 			}
 		}
-		let across = self
-			.children
-			.as_deref()
-			.and_then(|[left, right]| Some(left.worst?.max(right.worst?)));
-		self.worst = self.here.keys().next().copied().into_iter().chain(across).min();
+		if node.here.is_empty() && (node.left.0.is_none() || node.right.0.is_none()) {
+			self.0 = node.left.0.take().or_else(|| node.right.0.take());
+			return;
+		}
+		// A compressed child may leave a gap before or after its own span.
+		let across = node
+			.left
+			.whole(node.first, mid)
+			.zip(node.right.whole(mid.saturating_add(1), node.last))
+			.map(|(left, right)| left.max(right));
+		node.worst = node.here.keys().next().copied().into_iter().chain(across).min();
 	}
 
-	fn empty(&self) -> bool {
-		self.children.is_none() && self.here.is_empty()
+	fn whole(&self, first: u64, last: u64) -> Option<Rank> {
+		let node = self.0.as_ref()?;
+		(node.first == first && node.last == last)
+			.then_some(node.worst)
+			.flatten()
 	}
 
-	fn covers(&self, rank: Rank, start: u64, end: Option<u64>) -> bool {
-		self.covered(rank, &(start..=end.map_or(u64::MAX, |e| e - 1)), 0..=u64::MAX)
-	}
-
-	fn covered(&self, rank: Rank, span: &Span, bounds: Span) -> bool {
+	fn covered(&self, rank: Rank, start: u64, end: u64) -> bool {
 		#[cfg(test)]
 		tests::visit();
-		if self.worst.is_some_and(|worst| worst < rank) {
+		let Some(node) = &self.0 else { return false };
+		if start < node.first || end > node.last {
+			return false;
+		}
+		if node.worst.is_some_and(|worst| worst < rank) {
 			return true;
 		}
-		if span.start() <= bounds.start() && span.end() >= bounds.end() {
+		if start == node.first && end == node.last {
 			return false;
 		}
-		let Some([left, right]) = self.children.as_deref() else {
-			return false;
-		};
-		let mid = bounds.start().midpoint(*bounds.end());
-		(*span.start() > mid || left.covered(rank, span, *bounds.start()..=mid))
-			&& (*span.end() <= mid || right.covered(rank, span, mid + 1..=*bounds.end()))
+		let mid = node.first.midpoint(node.last);
+		(start > mid || node.left.covered(rank, start, end.min(mid)))
+			&& (end <= mid || node.right.covered(rank, start.max(mid + 1), end))
 	}
 }
-
-type Span = std::ops::RangeInclusive<u64>;
 
 /// Signed boundary counts over group starts: the coverage of the time ranges.
 #[derive(Default)]

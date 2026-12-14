@@ -152,3 +152,30 @@ fn overlapping_ranges_cover_through_the_last_start() {
 	assert!(ranges.remove(right));
 	assert!(ranges.remove(all));
 }
+
+#[test]
+fn sparse_timestamps_only_store_points_and_branch_nodes() {
+	fn nodes(times: &Times) -> usize {
+		times
+			.0
+			.as_ref()
+			.map_or(0, |node| 1 + nodes(&node.left) + nodes(&node.right))
+	}
+	let mut ranges = Ranges::default();
+	let n = if cfg!(miri) { 32 } else { 8192 };
+	let points = (0..n).map(|i| {
+		let start = (i as u64).reverse_bits();
+		time(1, start, start)
+	});
+	for point in points.clone() {
+		assert!(ranges.add(point));
+	}
+	assert_eq!(nodes(&ranges.times), 2 * n - 1);
+	let wide = time(0, 0, u64::MAX);
+	assert!(ranges.add(wide), "compressed edges leave uncovered gaps");
+	assert!(ranges.remove(wide));
+	for point in points {
+		assert!(ranges.remove(point));
+	}
+	assert_eq!(nodes(&ranges.times), 0);
+}
