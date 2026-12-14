@@ -40,7 +40,7 @@ impl Sent {
 		self.bitrate.store(bitrate.as_bps(), Relaxed);
 	}
 
-	pub(crate) fn report(&self) -> hang::stats::Rendition {
+	fn report(&self) -> hang::stats::Rendition {
 		let mut report = hang::stats::Rendition::default();
 		report.frames = self.frames.load(Relaxed);
 		report.bytes = self.bytes.load(Relaxed);
@@ -230,12 +230,6 @@ impl<T: Default> Registry<T> {
 		entries.entry(name.to_string()).or_default().clone()
 	}
 
-	/// The counters for `name`, if a track has enrolled under it.
-	pub(crate) fn get(&self, name: &str) -> Option<Arc<T>> {
-		let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-		entries.get(name).cloned()
-	}
-
 	/// Read every entry. A track that ended keeps its final counts until the registry fills, as the
 	/// catalog a finished import leaves up still lists it.
 	fn report<R>(&self, read: impl Fn(&T) -> R) -> BTreeMap<String, R> {
@@ -248,6 +242,12 @@ impl<T: Default> Registry<T> {
 }
 
 impl Registry<Sent> {
+	/// Read under the lock so an Arc clone cannot make an ended track look live to eviction.
+	pub(crate) fn get(&self, name: &str) -> Option<hang::stats::Rendition> {
+		let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+		entries.get(name).map(|sent| sent.report())
+	}
+
 	/// What each enrolled track has written.
 	pub(crate) fn sent(&self) -> BTreeMap<String, hang::stats::Rendition> {
 		self.report(Sent::report)

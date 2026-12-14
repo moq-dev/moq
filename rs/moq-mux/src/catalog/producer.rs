@@ -1237,10 +1237,12 @@ impl<E: CatalogExt> Producer<E> {
 		self.sent.track(name)
 	}
 
-	/// What the media track under catalog key `name` has written, or `None` if no track has
-	/// used that key: the one entry of [`stats`](Self::stats), without building the map.
+	/// Read the entry for catalog key `name` from [`stats`](Self::stats) without building the map.
+	///
+	/// Returns `None` if the key is absent. At the 1,024-key limit, new keys can evict ended
+	/// tracks. If every entry is live, a new key goes unreported.
 	pub fn sent(&self, name: &str) -> Option<hang::stats::Rendition> {
-		self.sent.get(name).map(|sent| sent.report())
+		self.sent.get(name)
 	}
 
 	/// What each media track minted under this catalog has written, keyed by its catalog key: the
