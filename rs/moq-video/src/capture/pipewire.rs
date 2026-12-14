@@ -66,6 +66,7 @@ fn err(ctx: &str, e: impl std::fmt::Display) -> Error {
 }
 
 pub(super) mod camera;
+mod crop;
 
 /// Open a system-picked screen or window and stream frames from a PipeWire thread.
 pub(super) async fn open(config: &Config, selection: &portal::Selection) -> Result<Stream, Error> {
@@ -178,7 +179,7 @@ async fn start(config: &Config, capture: Capture, session: Option<SessionGuard>)
 		_session: session,
 	};
 
-	let geo = match kio::clock::timeout(FORMAT_TIMEOUT, geo_rx).await {
+	let mut geo = match kio::clock::timeout(FORMAT_TIMEOUT, geo_rx).await {
 		Ok(Ok(result)) => result?,
 		Ok(Err(_)) => {
 			return Err(Error::codec(anyhow::anyhow!(
@@ -204,6 +205,9 @@ async fn start(config: &Config, capture: Capture, session: Option<SessionGuard>)
 		}
 	};
 
+	// The format describes the allocation. Only a delivered frame knows the window size.
+	geo.width = first.surface.width();
+	geo.height = first.surface.height();
 	tracing::info!(
 		?kind,
 		source = %geo.label,
@@ -440,16 +444,8 @@ impl DmaBufFrame for PipeWireDmaBuf {
 						None => frame,
 					})
 				}
-				DrmFormat::XRGB8888 | DrmFormat::ARGB8888 => I420::from_bgra(
-					data,
-					self.layout.stride,
-					crate::Size::new(self.layout.width, self.layout.height),
-				),
-				DrmFormat::XBGR8888 | DrmFormat::ABGR8888 => I420::from_rgba(
-					data,
-					self.layout.stride,
-					crate::Size::new(self.layout.width, self.layout.height),
-				),
+				DrmFormat::XRGB8888 | DrmFormat::ARGB8888 => packed_rgb(data, self.layout, I420::from_bgra),
+				DrmFormat::XBGR8888 | DrmFormat::ABGR8888 => packed_rgb(data, self.layout, I420::from_rgba),
 				other => Err(Error::codec(anyhow::anyhow!(
 					"cannot download DMA-BUF format {:#x}",
 					other.as_raw()
@@ -937,7 +933,11 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 				state.dmabuf_modifier = dmabuf_modifier;
 				let buffers = buffer_offer(state.dmabuf_modifier.is_some());
 				if let Some(param) = spa::pod::Pod::from_bytes(&buffers) {
-					let mut params = [param];
+					let crop = (kind == Kind::Screen).then(crop::offer);
+					let mut params = vec![param];
+					if let Some(bytes) = &crop {
+						params.push(spa::pod::Pod::from_bytes(bytes).expect("static crop pod"));
+					}
 					if let Err(e) = stream.update_params(&mut params) {
 						tracing::warn!(error = %e, "DMA-BUF buffer negotiation failed; capture may use shared memory");
 					} else {
@@ -996,8 +996,20 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 		.process({
 			let state = state.clone();
 			let chan = chan.clone();
+			let restart = mainloop.downgrade();
 			let mainloop = mainloop.downgrade();
 			let return_tx = return_tx.clone();
+			let mut output_size = None;
+			let mut publish = move |surface: Surface| {
+				let dimensions = (surface.width(), surface.height());
+				if *output_size.get_or_insert(dimensions) == dimensions {
+					chan.push(surface);
+				} else if let Some(mainloop) = restart.upgrade() {
+					// As on format renegotiation, reopen the encoder at the new size.
+					chan.forget();
+					mainloop.quit();
+				}
+			};
 			move |stream, _| {
 				let mut state = state.borrow_mut();
 				let Some((width, height)) = state.geometry else { return };
@@ -1008,6 +1020,7 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 				let Some(mut buffer) = (unsafe { Dequeued::new(stream) }) else {
 					return;
 				};
+				let region = if kind == Kind::Screen { buffer.crop() } else { None };
 				let datas = buffer.datas_mut();
 				let [data] = datas else {
 					tracing::warn!(
@@ -1050,13 +1063,29 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 					ChunkKind::Empty => return,
 					ChunkKind::Invalid => return,
 				}
+				let (skip, layout) = if let Some(region) = region {
+					let source = state.format.size();
+					let full = FrameLayout {
+						width: source.width,
+						height: source.height,
+						..layout
+					};
+					let Some(cropped) = crop::apply(full, state.format.format(), region) else {
+						tracing::warn!("invalid PipeWire video crop");
+						return;
+					};
+					cropped
+				} else {
+					(0, layout)
+				};
 				// A JPEG spans its chunk, whatever its layout would suggest. An
 				// empty one carries no frame.
 				let required = match state.format.format() {
 					VideoFormat::Encoded if size == 0 => return,
 					VideoFormat::Encoded => size,
 					format => {
-						let Some(required) = frame_data_size(format, layout) else {
+						let Some(required) = frame_data_size(format, layout).and_then(|len| skip.checked_add(len))
+						else {
 							tracing::warn!("pipewire frame layout overflows its buffer");
 							return;
 						};
@@ -1095,7 +1124,11 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 							None
 						}
 					};
-					let Some(base) = map_offset.checked_add(offset as u32) else {
+					let Some(offset) = offset.checked_add(skip) else { return };
+					let Some(base) = u32::try_from(offset)
+						.ok()
+						.and_then(|offset| map_offset.checked_add(offset))
+					else {
 						tracing::warn!("DMA-BUF plane offset overflow");
 						return;
 					};
@@ -1138,7 +1171,7 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 						},
 						inner,
 					) {
-						Ok(frame) => chan.push(Surface::DmaBuf(frame)),
+						Ok(frame) => publish(Surface::DmaBuf(frame)),
 						Err(e) => tracing::warn!(error = %e, "invalid PipeWire DMA-BUF"),
 					}
 					return;
@@ -1190,10 +1223,18 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 				// in a debug build). Copy the JPEG out and give the buffer back
 				// before decoding. Raw frames convert in well under a frame.
 				let read = || {
-					chunk_bytes(allocation, offset, required)
+					// Keep the last row's padding when present so yuv can read full strides.
+					let available = if dmabuf { allocation_size - offset } else { size };
+					let span = match format {
+						VideoFormat::BGRx | VideoFormat::BGRA | VideoFormat::RGBx | VideoFormat::RGBA => skip
+							.saturating_add((layout.height as usize).saturating_mul(stride as usize))
+							.min(available),
+						_ => required,
+					};
+					chunk_bytes(allocation, offset, span)
 						.map(|bytes| match format {
 							VideoFormat::Encoded => Ok(Picture::Jpeg(bytes.into_owned())),
-							_ => convert(format, bytes.as_ref(), layout, color).map(Picture::I420),
+							_ => convert(format, &bytes[skip..], layout, color).map(Picture::I420),
 						})
 						.transpose()
 				};
@@ -1220,7 +1261,7 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 				};
 				match converted {
 					Ok(None) => {}
-					Ok(Some(i420)) => chan.push(Surface::I420(i420)),
+					Ok(Some(i420)) => publish(Surface::I420(i420)),
 					Err(e) => {
 						// Persistent (bad format), not per-frame; stop rather than spam.
 						tracing::warn!(?kind, error = %e, "frame conversion failed; stopping capture");
@@ -1522,6 +1563,29 @@ enum Picture {
 }
 
 /// Convert one strided frame to tightly-packed I420.
+// yuv processes pairs of complete strides. A crop ending on the last source
+// row can leave the last stride short even when every visible pixel is present.
+fn packed_rgb(
+	bytes: &[u8],
+	layout: FrameLayout,
+	convert: fn(&[u8], u32, Size) -> Result<I420, Error>,
+) -> Result<I420, Error> {
+	let size = Size::new(layout.width, layout.height);
+	let stride = layout.stride as usize;
+	if bytes.len() / stride >= layout.height as usize {
+		return convert(bytes, layout.stride, size);
+	}
+	let width = layout.width * 4;
+	let mut packed = Vec::with_capacity(width as usize * layout.height as usize);
+	for row in bytes.chunks(stride) {
+		let pixels = row
+			.get(..width as usize)
+			.ok_or_else(|| Error::codec(anyhow::anyhow!("incomplete PipeWire RGB row")))?;
+		packed.extend_from_slice(pixels);
+	}
+	convert(&packed, width, size)
+}
+
 fn convert(format: VideoFormat, bytes: &[u8], layout: FrameLayout, color: Option<Color>) -> Result<I420, Error> {
 	match format {
 		VideoFormat::NV12 | VideoFormat::YUY2 => {
@@ -1534,12 +1598,8 @@ fn convert(format: VideoFormat, bytes: &[u8], layout: FrameLayout, color: Option
 				None => frame,
 			})
 		}
-		VideoFormat::BGRx | VideoFormat::BGRA => {
-			I420::from_bgra(bytes, layout.stride, crate::Size::new(layout.width, layout.height))
-		}
-		VideoFormat::RGBx | VideoFormat::RGBA => {
-			I420::from_rgba(bytes, layout.stride, crate::Size::new(layout.width, layout.height))
-		}
+		VideoFormat::BGRx | VideoFormat::BGRA => packed_rgb(bytes, layout, I420::from_bgra),
+		VideoFormat::RGBx | VideoFormat::RGBA => packed_rgb(bytes, layout, I420::from_rgba),
 		// Only a camera negotiates MJPEG, which the format records as `Encoded`.
 		VideoFormat::Encoded => I420::from_mjpeg(bytes, crate::Size::new(layout.width, layout.height)),
 		other => Err(Error::codec(anyhow::anyhow!(
