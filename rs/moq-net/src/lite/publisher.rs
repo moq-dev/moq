@@ -7683,11 +7683,9 @@ impl GroupServe {
 				GroupState::Closed { writer, .. } => {
 					let res = match writer.poll_closed(waiter) {
 						Poll::Ready(res) => res,
-						// Those bytes still hold the connection until acknowledged, so a group
-						// gone stale meanwhile releases them like one still serving, even after a
-						// lite-07 GROUP_END: stale bytes would fill the send window and stall the
-						// streams behind them.
-						Poll::Pending if self.group.poll_expired(waiter) => {
+						// Free stale bytes from the send window, including any GROUP_END.
+						// A bare FIN holds no bytes, and resetting it can turn clean EOF into loss.
+						Poll::Pending if self.group.poll_expired(waiter) && !writer.acknowledged() => {
 							let GroupState::Closed { mut writer, ended } =
 								std::mem::replace(&mut self.state, GroupState::Done)
 							else {

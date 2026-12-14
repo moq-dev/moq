@@ -3318,12 +3318,13 @@ export class Publisher {
 			}
 			stream.close();
 			group.close();
-			// A stream that fails after its FIN may have lost its header, so report it for a DROP,
-			// unless a lite-07 reset still delivers it. Its bytes still hold the connection until
-			// acknowledged, so a group gone stale meanwhile is reset like one still serving, as the
-			// Rust `GroupServe` does: stale bytes must not fill the send window ahead of the streams
-			// behind them.
-			await write(() => stream.closed);
+			// Free stale bytes from the send window unless only the FIN remains. A reset
+			// then could turn clean EOF into loss. Browser WebTransport cannot prove delivery.
+			const stop = await givenUp.write(() => stream.closed);
+			if (stop) {
+				if (!(await stream.acknowledged())) throw stop;
+				await stream.closed;
+			}
 			return undefined;
 		} catch (err: unknown) {
 			const e = servedError(error(err));

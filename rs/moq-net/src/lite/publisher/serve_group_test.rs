@@ -1540,12 +1540,20 @@ async fn completed_group_does_not_reset() {
 	);
 }
 
-/// A FIN holds the group's bytes until the peer acknowledges it, so a group that
-/// goes stale while waiting still expires instead of pinning them.
+/// Expiry frees stale payload, but must not race a bare FIN with a reset.
 #[kio::test]
-async fn unacknowledged_fin_expires_with_the_group() {
+async fn expiry_while_waiting_for_fin() {
+	for version in [Version::Lite06, Version::Lite07] {
+		for all_acked in [true, false] {
+			expire_finished_group(version, all_acked).await;
+		}
+	}
+}
+
+async fn expire_finished_group(version: Version, all_acked: bool) {
 	let session = SinkSession::new(Log::default()).with_unacked_fin();
 	let log = session.log.clone();
+	log.ack(0);
 	let steer = kio::Producer::new(Steer::default());
 	let subscription = Subscription {
 		session: crate::driver::Transport::new(session.clone()),
@@ -1556,8 +1564,8 @@ async fn unacknowledged_fin_expires_with_the_group() {
 		group: None,
 		steer: steer.consume(),
 		steer_seen: Steer::default(),
-		version: Version::Lite06,
-		stamp: Stamp::new(Version::Lite06, Some(crate::Timescale::MILLI)),
+		version,
+		stamp: Stamp::new(version, Some(crate::Timescale::MILLI)),
 		outcomes: Default::default(),
 		object_records: false,
 		meta: false,
@@ -1567,20 +1575,29 @@ async fn unacknowledged_fin_expires_with_the_group() {
 	let mut subscriber = track.subscribe(None);
 	let mut old = track.append_next().unwrap();
 	old.write_frame(Frame::new(old.key_time(), b"old".as_slice())).unwrap();
-	old.finish().unwrap();
 	let group = subscriber.recv_group().await.unwrap().expect("old group");
 
 	let handle = subscription.priority.insert(Priority::new(0, 0, 0));
 	let mut serve = std::pin::pin!(subscription.serve_group(0, 0, handle, group));
-	assert!(futures::poll!(serve.as_mut()).is_pending(), "the FIN is unacknowledged");
+	assert!(futures::poll!(serve.as_mut()).is_pending(), "waiting for another frame");
 	assert!(log.resets().is_empty());
+
+	let written = log.writes.lock().unwrap().len() as u64;
+	log.ack(written - u64::from(!all_acked));
 
 	kio::clock::sim::advance(Duration::from_secs(1)).await;
 	let mut edge = track.append_next().unwrap();
 	edge.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), b"edge".as_slice()))
 		.unwrap();
-	edge.finish().unwrap();
+	// Match snapshot rollover: publish the next group and finish the previous one
+	// before the serving task runs again.
+	old.finish().unwrap();
 
+	if all_acked {
+		assert!(futures::poll!(serve.as_mut()).is_pending());
+		assert!(log.resets().is_empty());
+		return;
+	}
 	assert!(matches!(
 		futures::poll!(serve.as_mut()),
 		Poll::Ready(Err(Error::Stream(StreamError::Old)))
@@ -5036,7 +5053,7 @@ async fn an_update_reopens_no_drop() {
 }
 
 /// A group whose stream wrote its FIN, and on lite-07 its GROUP_END, but goes stale before
-/// the acknowledgement resets with OLD, so its bytes stop holding the send window. Before
+/// its last byte is acknowledged resets with OLD, so its bytes stop holding the send window. Before
 /// lite-07 a stale drop names it; lite-07's reset delivers the header instead, so a
 /// subscriber that read the stream whole first is never told otherwise, unless the
 /// transport resets plainly, which may lose the header, so a drop names the group again.
@@ -5052,6 +5069,7 @@ async fn a_stale_unacknowledged_fin_is_never_served_again() {
 		let mut track = track_producer("test");
 		let subscriber = track.subscribe(track::Subscription::default().with_max(budget));
 		let session = Log::default();
+		session.ack(0);
 		let sink = SinkSession::new(session.clone()).with_unacked_fin();
 		let sink = if plain { sink.with_plain_reset() } else { sink };
 		let (mut run, mut writer, log) = lite_run(version, sink, subscriber);

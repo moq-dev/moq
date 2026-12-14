@@ -597,7 +597,7 @@ interface Reliable {
 	/** Whether the peer acknowledges what a stream wrote. */
 	acked: boolean;
 	/** Whether a stream opened from now on delivers its FIN, rather than withholding it forever. */
-	fin: boolean;
+	fin: boolean | Promise<void>;
 	/** Every reset of a stream: the prefix it still delivers, if any, and its code. */
 	resets: { offset?: number; code?: number }[];
 	/** Whether the peer negotiated RESET_STREAM_AT, so a reset keeps its prefix for the reader. */
@@ -630,7 +630,11 @@ function reliableStreams(quic: MockTransport, state: Reliable) {
 				await inner.write(chunk);
 				written += chunk.byteLength;
 			},
-			close: () => (fin ? inner.close() : new Promise<void>(() => undefined)),
+			async close() {
+				if (fin === false) return new Promise<void>(() => undefined);
+				if (fin !== true) await fin;
+				await inner.close();
+			},
 		});
 		// The peer's stop fails the stream, as on a real transport.
 		inner.closed.catch((err: unknown) => controller.error(err));
@@ -1941,10 +1945,8 @@ test.each([
 	}
 });
 
-// Lite-07 on a transport that resets reliably: a stream sent whole that goes stale before its FIN is
-// acknowledged resets with OLD, still delivering its GROUP header, which accounts for the group, so no
-// drop names it. Mirrors the Rust `a_stale_unacknowledged_fin_is_never_served_again`.
-test("lite draft-07: a stale stream sent whole resets at its header and is not dropped", async () => {
+// A reliable reset preserves the header, so neither path owes a drop.
+test.each([true, false])("lite draft-07: expiry with FIN pending and payload acknowledged=%s", async (acked) => {
 	const clock = new Manual();
 	const installed = clock.install();
 	const budget = 1_000;
@@ -1960,18 +1962,23 @@ test("lite draft-07: a stale stream sent whole resets at its header and is not d
 		);
 		expect("start" in (await decodeSubscribeResponse(sub.client.reader, version))).toBe(true);
 
-		// Its FIN is never acknowledged.
-		sub.reliable.fin = false;
+		const fin = Promise.withResolvers<void>();
+		sub.reliable.fin = fin.promise;
+		sub.reliable.acked = false;
 		sub.serve(1n);
 		expect(await sub.servedHeader()).toBe(1n);
 		await flush();
+		sub.reliable.acked = acked;
 		sub.reliable.fin = true;
 		await clock.advance(Duration.millis(budget * 10));
 		sub.serve(2n);
 		expect(await sub.servedSequence()).toBe(2n);
 		await clock.advance(Duration.millis(budget));
 		await flush();
-		expect(sub.reliable.resets).toEqual([{ offset: await headerSize(version, 1n), code: StreamCode.Old }]);
+		expect(sub.reliable.resets).toEqual(
+			acked ? [] : [{ offset: await headerSize(version, 1n), code: StreamCode.Old }],
+		);
+		if (acked) fin.resolve();
 
 		sub.track.finish();
 		sub.track.close();
@@ -2002,6 +2009,7 @@ test("lite draft-07: a reset that cut a GROUP_END names its span's starts again"
 		expect("start" in (await decodeSubscribeResponse(sub.client.reader, version))).toBe(true);
 
 		// Its FIN, after the GROUP_END naming its span [1, 3), is never acknowledged.
+		sub.reliable.acked = false;
 		sub.reliable.fin = false;
 		const group = hooks.createEmpty(sub.track, 1n);
 		group.writeFrame(textFrame("x", Timestamp.fromMillis(1)));
@@ -2754,6 +2762,7 @@ test.each(heldOutcomes)("lite-07: a held OLD keeps the shared Max Age (%s)", asy
 		const second = cut ? undefined : await open(2n);
 		if (cut) {
 			// Leave the FIN after GROUP_END unacknowledged so the reset cuts the span.
+			sub.reliable.acked = false;
 			sub.reliable.fin = false;
 			const group = hooks.createEmpty(sub.track, 2n);
 			group.writeFrame(textFrame("x", Timestamp.fromMillis(2)));

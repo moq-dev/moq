@@ -425,6 +425,15 @@ impl Held {
 		Self { stream, floor: None }
 	}
 
+	/// A FIN adds no bytes to the offset, so this can precede its acknowledgment.
+	fn acknowledged(&self) -> bool {
+		let offset = self.stream.offset();
+		matches!(
+			self.stream.poll_acked(&kio::Waiter::noop(), &offset),
+			Poll::Ready(Ok(()))
+		)
+	}
+
 	/// Reset with `code`, still delivering what precedes the floor.
 	fn reset(&mut self, code: u32) {
 		match &self.floor {
@@ -488,6 +497,11 @@ impl SendStream {
 	/// Whether [`Self::hold`] marked the bytes every later reset still delivers.
 	pub(crate) fn held(&self) -> bool {
 		self.read(|held| held.floor.is_some())
+	}
+
+	/// Whether the peer acknowledged everything written so far.
+	pub(crate) fn acknowledged(&self) -> bool {
+		self.read(Held::acknowledged)
 	}
 
 	/// Whether the peer acknowledged every byte [held](Self::hold), false when nothing is.
@@ -597,12 +611,7 @@ impl Listed {
 	/// Whether the peer acknowledged everything written to it, always so for a transport that
 	/// cannot see acknowledgments.
 	pub(super) fn acknowledged(&self) -> bool {
-		let state = self.lock();
-		let offset = state.stream.stream.offset();
-		matches!(
-			state.stream.stream.poll_acked(&kio::Waiter::noop(), &offset),
-			Poll::Ready(Ok(()))
-		)
+		self.lock().stream.acknowledged()
 	}
 
 	/// Reset the stream to make room, failing its writer with the reset's code, still delivering
