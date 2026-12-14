@@ -274,6 +274,8 @@ fn a_claim_prefix_ranks_as_one_tier_wherever_filed() {
 	let me = router.me();
 	let under = (p("src/a/b"), 7);
 	assert_eq!(router.pick(&under), Some(node(5)), "the tier's cheaper claim");
+	assert!(!router.blocks(&under), "a claim of the tier is available");
+	assert!(!router.blocks(&(p("other"), 7)), "no claim of the tier is known");
 	assert_eq!(router.step(node(5), &under, None), Some(Next::Via(4)));
 	assert_eq!(
 		router.step(me, &under, None),
@@ -298,6 +300,7 @@ fn a_claim_prefix_ranks_as_one_tier_wherever_filed() {
 	};
 	router.recv(4, newer).unwrap();
 	assert_eq!(router.pick(&under), None);
+	assert!(router.blocks(&under), "the newer run blocks its tier");
 	assert_eq!(router.step(me, &under, None), None, "named, its older run never serves");
 	assert_eq!(told(&router.drain()), Some((Run { epoch: 2, above: 1 }, true, 0)));
 	// A claim exactly at a narrower path shadows the whole tier, unreachable or not.

@@ -81,6 +81,7 @@ mod relay_upstream_close;
 mod remove_fetch;
 mod replacement;
 mod request_caps;
+mod request_sync;
 mod route_acceptance;
 mod route_audit;
 mod route_backpressure;

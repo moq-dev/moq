@@ -395,7 +395,8 @@ impl MoqOriginConsumer {
 		}))
 	}
 
-	/// Request the broadcast at `path`, resolving one publisher identity as soon as it can be served.
+	/// Request the broadcast at `path`, resolving one publisher identity.
+	/// Unless pinned, the request waits for covering sessions' initial announcements.
 	///
 	/// Resolves through the best announced route covering the path: an announced broadcast
 	/// on this origin, a route a session announced (served on demand by that session), or a

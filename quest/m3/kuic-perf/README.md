@@ -86,8 +86,7 @@ when one attribute moved.
   Quest's filer and bisector retired on 2026-11-30 nothing files or
   bisects them until [the batch count](/quest/m3/landing-counts/batch-count.md)
   lands.
-  [Repeatable counts](/quest/0.22.0/repeatable-instruction-counts.md) owns
-  determinism.
+  The same code counts the same at any load, `--jobs`, or checkout path.
 - [moq-dev/moq#10025](https://github.com/moq-dev/moq/pull/10025) added
   the warmed receive, send, and handshake rows, and made
   `sh/rs/instructions.sh` bypass `mbx` (`MBX_DISABLE=1`).
@@ -197,5 +196,4 @@ What remains is [counting each landing against its parent](/quest/m3/kuic-perf/l
 ## Related
 
 - [QUIC multipath](/quest/m3/quic-multipath/README.md) - the first consumer; its plan points to `rs/kuic/AGENTS.md` and keeps only its multipath-only notes
-- [Every counted bench repeats its instruction count](/quest/0.22.0/repeatable-instruction-counts.md) - determinism of the counts the rule relies on
 - [Performance audit](/quest/0.22.x/audit-perf.md) - each release's audit, which reads what this records

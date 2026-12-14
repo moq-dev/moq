@@ -2011,6 +2011,11 @@ test("lite draft-07: a reset that cut a GROUP_END names its span's starts again"
 		sub.reliable.fin = true;
 		await clock.advance(Duration.millis(budget * 10));
 		await flush();
+		expect(sub.reliable.resets).toEqual([]);
+		sub.serve(3n);
+		expect(await sub.servedSequence()).toBe(3n);
+		await clock.advance(Duration.millis(budget));
+		await flush();
 		expect(sub.reliable.resets).toEqual([{ offset: await headerSize(version, 1n), code: StreamCode.Old }]);
 		expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({
 			skip: { start: 2n, end: 3n },

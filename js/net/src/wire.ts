@@ -101,7 +101,7 @@ export interface OriginProducer {
 	 * Hold the origin's announcement streams overlapping `prefix` unsynced until
 	 * the returned dispose: a session holds one while its peer's initial set is in flight.
 	 */
-	snapshot(prefix: Path.Valid): Dispose;
+	snapshot(prefix: Path.Valid, kind?: "session" | "offline"): Dispose;
 	readonly requests: Getter<ReadonlyMap<Path.Valid, RequestSlot>>;
 	changed(): GetPromise<unknown>;
 	/** Whether sessions should answer the request with a blind subscription right now. */
