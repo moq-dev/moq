@@ -279,10 +279,6 @@ export class Encoder {
 	// marker and are dropped.
 	#floor: Duration | undefined;
 
-	// The end of the newest retained frame replayed into the encoder. Chunks below it are history
-	// caught up behind the live edge, not frames written late, so they never raise the catalog delay.
-	#history: Duration | undefined;
-
 	// The last valid join, which #runConfig validates.
 	#join = Container.JOIN;
 	// How far apart groups start under the resolved config, a whole number of frames, which the
@@ -506,7 +502,8 @@ export class Encoder {
 			const format = capture ? effect.get(capture.out.format) : undefined;
 			const fatal = effect.get(this.#out.error);
 			const resolved = effect.get(this.#config);
-			if (!format || fatal || !resolved) return;
+			// A new channel layout cannot feed the old codec while its replacement is probing.
+			if (!format || fatal || !resolved || format.channelCount !== resolved.catalog.numberOfChannels) return;
 
 			// Raw history needs a finite bound, so an unlimited max age keeps the media default's worth.
 			const maxAge = effect.get(broadcast.in.maxAge) ?? Container.MAX_AGE;
@@ -772,7 +769,8 @@ export class Encoder {
 				// stamp input after a gap as if it were contiguous. Every browser emits one chunk per
 				// input, in order, so a codec that holds a chunk only delays its stamp, and neither a
 				// break nor a stop needs a flush.
-				const owed: ({ timestamp: Duration } | { cut: Duration } | { close: Duration })[] = [];
+				const owed: ({ timestamp: Duration; history: boolean } | { cut: Duration } | { close: Duration })[] =
+					[];
 				// Write every break and group end the codec has caught up with.
 				const settle = () => {
 					for (let next = owed[0]; next && !("timestamp" in next); next = owed[0]) {
@@ -819,8 +817,8 @@ export class Encoder {
 							} else {
 								live.start = start;
 							}
-							const history = this.#history !== undefined && timestamp.lt(this.#history);
-							if (!history && this.#estimator.write(timestamp.asMicros(), order, keyframe)) {
+							// Catch-up behind the live edge says nothing about steady-state encoding delay.
+							if (!input.history && this.#estimator.write(timestamp.asMicros(), order, keyframe)) {
 								this.#estimate.set({ ...this.#estimator.estimate });
 							}
 						}
@@ -884,7 +882,7 @@ export class Encoder {
 				// Both move earlier by the priming the catalog can't signal: the chunk for an input carries
 				// that much audio from before it, so the markers follow where the emitted audio ends.
 				const stamp = (at: Duration) => Math.max(0, Math.round(at.asMicros() - shift));
-				const submit = (data: AudioFrame, end: Duration) => {
+				const submit = (data: AudioFrame, end: Duration, history: boolean) => {
 					const micros = stamp(data.timestamp);
 					const timestamp = Duration.micros(micros);
 					if (contiguous !== undefined && !timestamp.eq(contiguous)) cut();
@@ -907,7 +905,7 @@ export class Encoder {
 						transfer: [joined.buffer],
 					});
 
-					owed.push({ timestamp });
+					owed.push({ timestamp, history });
 					try {
 						encoder.encode(frame);
 					} finally {
@@ -923,7 +921,8 @@ export class Encoder {
 					breakPending = false;
 					if (this.#encoding && backlog.empty) {
 						if (pending) cut();
-						submit(data, end);
+						// Only startup replay pushes before the pipeline is published.
+						submit(data, end, this.#pipeline === undefined);
 						return;
 					}
 					// It waits for a subscriber. Started here rather than from the backlog, which may not
@@ -944,8 +943,7 @@ export class Encoder {
 							// A pause broke the timeline here.
 							if (backlog.takeCut()) cut();
 							backlog.shift();
-							submit(entry.frame, entry.end);
-							this.#history = this.#next;
+							submit(entry.frame, entry.end, true);
 						}
 						deadline.set(backlog.deadline);
 						// The audio retained before a pause is all encoded, so the break follows it, even
@@ -991,7 +989,7 @@ export class Encoder {
 				// Replay before the next read, even if capture has already ended. The normal push path
 				// still gates speech and retains codec-sized frames when there's no demand.
 				const pending = this.#pending;
-				if (pending && format.channelCount === pipeline.channelCount) {
+				if (pending) {
 					pending.expire(clock(), this.#budget);
 					try {
 						for (let frame = pending.shift(); frame; frame = pending.shift()) pipeline.push(frame);
