@@ -62,12 +62,12 @@ impl Subscriber {
 	/// so a range widened meanwhile is still read.
 	pub(in super::super) fn poll_peek_group(
 		&mut self,
-		ordered: bool,
-		pick: track::Pick,
+		scan: &mut track::Scan,
 		parks: bool,
 		record: &mut Record,
 		waiter: &kio::Waiter,
 	) -> Poll<std::result::Result<Option<Candidate>, Failure>> {
+		let ordered = scan.ordered();
 		let walk = Walk::new(ordered);
 		if self.parked(walk, waiter) {
 			return Poll::Pending;
@@ -80,7 +80,7 @@ impl Subscriber {
 			// even on a path that parks without looking at the route.
 			reader.route.register(waiter);
 			let polled = loop {
-				if let Some(result) = reader.poll_first(ordered, pick, parks, &mut record.delivered, waiter) {
+				if let Some(result) = reader.poll_first(scan, parks, &mut record.delivered, waiter) {
 					break result;
 				}
 			};

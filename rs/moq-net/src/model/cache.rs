@@ -1904,7 +1904,6 @@ impl Track {
 	}
 
 	/// Snapshot before judging, never holding this lock while consulting a group.
-	#[cfg(feature = "async")]
 	pub(super) fn changes(&self) -> Changes {
 		*self.loosened.lock().unwrap_or_else(PoisonError::into_inner)
 	}

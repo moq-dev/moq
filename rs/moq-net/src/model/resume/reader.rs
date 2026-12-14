@@ -1332,12 +1332,12 @@ impl Reader {
 	/// first in the subscription's Group Order. A tie favors the newer copy.
 	pub(super) fn poll_first(
 		&mut self,
-		ordered: bool,
-		pick: track::Pick,
+		scan: &mut track::Scan,
 		parks: bool,
 		delivered: &mut Delivered,
 		waiter: &kio::Waiter,
 	) -> Option<Poll<std::result::Result<Option<Candidate>, Failure>>> {
+		let ordered = scan.ordered();
 		self.sync(waiter);
 		self.groups_read = true;
 		// Before any copy's group is judged against it, not when the read settles: one may have
@@ -1387,7 +1387,7 @@ impl Reader {
 				let seen = fills.then(|| sub.cached());
 				// The copy's own record bills to its track as a direct reader's does, including
 				// what a peek skipped before it parked.
-				let res = sub.poll_peek_group(ordered, pick, waiter);
+				let res = sub.poll_peek_group(scan, waiter);
 				sub.settle_record(None);
 				match res {
 					Poll::Pending => {
@@ -1518,11 +1518,16 @@ impl Reader {
 			if rearm && !matches!(self.resumed, Some(Resumed::Route)) {
 				self.resumed = Some(Resumed::Route);
 			}
+			// Clearing copy.done consumed the late arrival. Rearm its route even
+			// when scanning this copy yielded before finding a candidate.
+			if matches!(scan, track::Scan::Yielded) {
+				return Some(Poll::Pending);
+			}
 		}
 		// A later copy placed the window this pass: a group held back above may now go first.
 		if held && !self.window().is_pending() {
 			drop(first);
-			return self.poll_first(ordered, pick, parks, delivered, waiter);
+			return self.poll_first(scan, parks, delivered, waiter);
 		}
 		if let Some(first) = first {
 			// An ordered hand-out passes every key below it: a group a copy was left to drain

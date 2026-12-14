@@ -996,6 +996,29 @@ pub(crate) enum Pick {
 	Ranked,
 }
 
+/// One read across all route copies. A yield must reach the caller before it can
+/// take a later copy's group, report a gap, or decide the window ran out.
+pub(in super::super) enum Scan {
+	Arrival(Pick),
+	Ordered(kio::coop::Budget),
+	Yielded,
+}
+
+impl Scan {
+	pub(in super::super) fn next(ordered: bool) -> Self {
+		match ordered {
+			// Each skip polls both the track and the drift verdict. Leave room
+			// for the probe, gap reporting and the caller's own read loop.
+			true => Self::Ordered(kio::coop::Budget::new(128)),
+			false => Self::Arrival(Pick::Next),
+		}
+	}
+
+	pub(in super::super) fn ordered(&self) -> bool {
+		!matches!(self, Self::Arrival(_))
+	}
+}
+
 /// What one walk of a cursor's read came to.
 #[allow(
 	clippy::large_enum_variant,
@@ -1054,14 +1077,14 @@ pub(super) struct Within<'a> {
 /// The span, window revision, and the budget and coverage that settle received stale runs
 /// (see [`Drift::settles`]) a [`DropCursor`] last scanned the whole span under; between them
 /// it folds in only the runs that changed, and what the window gained.
-pub(super) type Scan = (ops::Range<u64>, u64, Option<(Budget, Coverage)>);
+pub(super) type DropScan = (ops::Range<u64>, u64, Option<(Budget, Coverage)>);
 
 /// What a wire publisher's cursor gave up, found as it changes rather than by rescanning
 /// the cache on every poll.
 pub(super) struct DropCursor {
-	/// What [`Record::pending`] last folded in; see [`Scan`].
+	/// What [`Record::pending`] last folded in; see [`DropScan`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(super) scanned: Option<Scan>,
+	pub(super) scanned: Option<DropScan>,
 	/// The [`Drops::changes`] revision [`Record::pending`] folded in.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) seen: u64,
@@ -1320,6 +1343,17 @@ pub(super) fn since_of(prefs: &demand::Prefs, keys: impl IntoIterator<Item = u64
 /// The capacity, in keys, a reader keeps in [`Filter::arrived`] between arrival walks.
 pub(super) const ARRIVED_KEPT: usize = 4;
 
+/// The stale prefix of an ordered seek, still uncommitted. A new window, a fill,
+/// a changed successor or a lost edge can make a group in the prefix fresh again.
+struct Seek {
+	through: u64,
+	newest: Option<u64>,
+	changed: usize,
+	fetched: u64,
+	live_floor: Option<u64>,
+	edges: [Option<(u64, u32)>; 2],
+}
+
 /// A cursor's own ranges, resolved, and what keeps them current.
 pub(super) struct Filter {
 	/// Only the groups in it are read.
@@ -1337,6 +1371,7 @@ pub(super) struct Filter {
 	pub(super) admitted: Admitted,
 	/// The floor, [`Self::revision`], and cap [`Self::admitted`] was taken at.
 	pub(super) admitted_at: Option<(u64, u64, Option<u64>)>,
+	seek: Option<Box<Seek>>,
 	/// What the arrival read holds unread: the arrivals it took in and not handed out yet,
 	/// and the spans a widening newly covers, from the ranges, the floor, the cap, or the
 	/// budget. Scanned in the cache in the subscription's order, so each cached group in
@@ -1383,6 +1418,7 @@ impl Cursor {
 				refused: None,
 				admitted: Admitted::default(),
 				admitted_at: None,
+				seek: None,
 				owed: RangeInclusiveSet::new(),
 				proven: Proven::default(),
 				arrived: Vec::new(),
@@ -1534,6 +1570,7 @@ impl Cursor {
 	/// to the groups already handed out and what it admits to the track. Costs the ranges,
 	/// never the cache.
 	pub(super) fn update_servable(&mut self) {
+		self.filter.seek = None;
 		// A moved window or cap notifies nothing this cursor parked on.
 		idle::Idle::disarm(&mut self.idle);
 		self.count_admitted();
@@ -3756,6 +3793,7 @@ impl Cursor {
 			return;
 		}
 		idle::Idle::disarm(&mut self.idle);
+		self.filter.seek = None;
 		self.next_key = floor;
 		self.count_admitted();
 		// A group delivered on another copy is not a stale skip on this one.
@@ -3785,7 +3823,7 @@ impl Cursor {
 
 	/// The lowest servable group past the last one returned, walking off everything the
 	/// drift budget has convicted on the way.
-	pub(super) fn poll_peek_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Peeked>>> {
+	pub(super) fn poll_peek_next(&mut self, scan: &mut Scan, waiter: &kio::Waiter) -> Poll<Result<Option<Peeked>>> {
 		loop {
 			let next = self.next_key;
 			self.sync();
@@ -3809,7 +3847,7 @@ impl Cursor {
 			if let Some(misses) = &mut self.misses {
 				misses.pick_up();
 			}
-			if let Some(peeked) = ready!(self.poll_next_with(floor, drift, waiter))?.settled() {
+			if let Some(peeked) = ready!(self.poll_next_with(floor, drift, scan, waiter))?.settled() {
 				return Poll::Ready(Ok(peeked));
 			}
 		}
@@ -3820,21 +3858,57 @@ impl Cursor {
 		&mut self,
 		mut floor: u64,
 		mut drift: Drift,
+		scan: &mut Scan,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<Walked>> {
 		let end = self.end_key;
 		self.poll_heads(waiter);
 		// Where the gap below the candidate starts: groups stepped over as stale are cached.
 		let mut from = floor;
-		// The cached count the walk from `from` began at: a group cached past it may sit below
-		// a key the walk already passed.
+		// Snapshot arrivals for poll_owed anew each batch. Appends between polls
+		// are still ahead of us, so counting them as late could restart forever.
+		let snapshot = |state: &TrackState| {
+			let cache = state.cache_state();
+			(
+				cache.cached,
+				cache.newest_produced,
+				cache.fetched,
+				cache.upstream.live_floor,
+			)
+		};
+		let changed;
 		let mut seen = None;
+		if let Some(seek) = &self.filter.seek {
+			let state = self.state.read();
+			let cache = state.cache_state();
+			changed = self.cache.changes().count;
+			// A live arrival at or below the old newest bumps changed. Only a
+			// fetch can take the scan past it, where even an append could land
+			// below the saved position.
+			if seek.changed == changed
+				&& seek.fetched == cache.fetched
+				&& (seek.newest == cache.newest_produced || seek.newest.is_some_and(|key| key >= seek.through))
+				&& seek.live_floor == cache.upstream.live_floor
+				&& seek
+					.edges
+					.into_iter()
+					.flatten()
+					.all(|(key, stamp)| state.holds(key, stamp))
+			{
+				floor = floor.max(seek.through.saturating_add(1));
+				seen = Some(snapshot(&state));
+			} else {
+				self.filter.seek = None;
+			}
+		} else {
+			changed = self.cache.changes().count;
+		}
 		let group = loop {
 			let window = &self.filter.window;
 			let polled = self.poll(waiter, |state| {
 				state
 					.poll_next_in_range(floor, end, window)
-					.map_ok(|group| (group, state.cache_state().cached))
+					.map_ok(|group| (group, snapshot(state)))
 			});
 			// A moved window moved the servable edge `drift` was judged against. A feed found ended
 			// settles the window first and starts over from the next key, as the arrival read does:
@@ -3853,7 +3927,7 @@ impl Cursor {
 				self.expire_heads(&drift, waiter);
 			}
 			let (producer, cached) = ready!(polled)?;
-			let began = *seen.get_or_insert(cached);
+			let (began, newest, fetched, live_floor) = *seen.get_or_insert(cached);
 			let Some(producer) = producer else {
 				// The feed ended, but a fill still owes a group. Its answer wakes us.
 				if self.awaits_fill() {
@@ -3894,8 +3968,8 @@ impl Cursor {
 				}
 			}
 
-			// Skip a group the budget has given up on and keep scanning, so one poll
-			// walks a whole backlog off rather than handing it out group by group.
+			// Skip stale groups in batches. Only handing out a group or passing the end
+			// commits the skip, so the gap still starts at `from` after a yield.
 			if let Some(stale) = ready!(self.poll_stale(group.start, &drift, waiter))? {
 				// Not counted yet: a conviction is not permanent (the budget can widen,
 				// the edge can be evicted), so the group may still be delivered.
@@ -3907,12 +3981,36 @@ impl Cursor {
 				// is asked again. A wider budget finds it in the cache, or misses it afresh.
 				if let Some(misses) = &mut self.misses {
 					misses.take_filled(group.start);
-					// Probe again before parking: nothing can wake us for an unasked refill.
-					if misses.can_promote() {
-						return Poll::Ready(Ok(Walked::Again));
-					}
 				}
 				floor = group.start.saturating_add(1);
+				// Keep progress even when this copy finds a group: another copy may
+				// yield before the reader takes it, and both share the scan budget.
+				let seek = self.filter.seek.get_or_insert_with(|| {
+					Box::new(Seek {
+						through: group.start,
+						newest,
+						changed,
+						fetched,
+						live_floor,
+						edges: [None; 2],
+					})
+				});
+				seek.through = group.start;
+				seek.newest = newest;
+				for (saved, edge) in seek.edges.iter_mut().zip([&drift.edge.presentation, &drift.edge.whole]) {
+					if let Some(Some(edge)) = edge.0.get() {
+						*saved = Some((edge.key, edge.stamp));
+					}
+				}
+				let Scan::Ordered(budget) = scan else { unreachable!() };
+				if budget.poll_yield(waiter).is_pending() {
+					*scan = Scan::Yielded;
+					return Poll::Pending;
+				}
+				// Probe again before parking: nothing can wake us for an unasked refill.
+				if self.misses.as_ref().is_some_and(|misses| misses.can_promote()) {
+					return Poll::Ready(Ok(Walked::Again));
+				}
 				continue;
 			}
 
@@ -3928,6 +4026,7 @@ impl Cursor {
 			// gap's start, since it may sit below a group stepped over as stale.
 			if ready!(self.poll_owed(from..group.start, began, &drift, waiter))? {
 				floor = from;
+				self.filter.seek = None;
 				seen = None;
 				continue;
 			}
@@ -3980,6 +4079,7 @@ impl Cursor {
 	}
 
 	pub(super) fn advance_key(&mut self, group: group::Consumer) -> group::Consumer {
+		self.filter.seek = None;
 		self.next_key = group.start + 1;
 		self.count_admitted();
 		// The reader holds the group itself now, as on the arrival path.

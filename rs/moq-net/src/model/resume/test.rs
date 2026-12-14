@@ -777,6 +777,29 @@ fn an_ordered_read_ended_under_a_cap_reads_on_once_it_rises() {
 	}
 }
 
+/// A copy yielding while it walks off stale groups can still have the first
+/// fresh group, ahead of what the new route already holds.
+#[kio::test]
+async fn ordered_expiry_does_not_let_a_new_route_pass_the_old_one() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&logical, Duration::from_millis(3));
+	append(&a, 0);
+	assert_eq!(drain(&mut sub, true), [0]);
+	for key in 1..=512 {
+		append(&a, key);
+	}
+	let b = copy();
+	append(&b, 513);
+	routes.serve(b.consume());
+	for key in 509..=513 {
+		let next = std::future::poll_fn(|cx| sub.poll_next_group(&kio::Waiter::new(cx.waker().clone()))).await;
+		assert_eq!(next.unwrap().unwrap().start, key);
+	}
+}
+
 /// A front's reader counts the groups its budget skips, as a plain reader does.
 #[test]
 fn a_front_reader_counts_the_groups_its_budget_skips() {
@@ -3195,7 +3218,8 @@ const SHORT: Duration = Duration::from_millis(50);
 
 /// The group a peek reserves, to take later.
 fn peek(sub: &mut track::Subscriber, ordered: bool) -> track::Reserved {
-	let Poll::Ready(Ok(Some(reserved))) = sub.poll_peek_group(ordered, track::Pick::Next, &kio::Waiter::noop()) else {
+	let Poll::Ready(Ok(Some(reserved))) = sub.poll_peek_group(&mut track::Scan::next(ordered), &kio::Waiter::noop())
+	else {
 		panic!("a group to reserve")
 	};
 	reserved
@@ -6095,7 +6119,7 @@ fn the_fronts_subscription_keeps_where_a_live_join_resolved() {
 	let mut sub = routes.consume().subscribe(preferences.clone(), None);
 	let mut record = Record::default();
 	let Poll::Ready(Ok(Some(candidate))) =
-		sub.poll_peek_group(false, track::Pick::Next, false, &mut record, &kio::Waiter::noop())
+		sub.poll_peek_group(&mut track::Scan::next(false), false, &mut record, &kio::Waiter::noop())
 	else {
 		panic!("a group to reserve")
 	};
@@ -6150,7 +6174,7 @@ fn the_fronts_subscription_leaves_changed_ranges_past_a_failed_copy() {
 	let mut sub = routes.consume().subscribe(preferences.clone(), None);
 	let mut record = Record::default();
 	let Poll::Ready(Ok(Some(candidate))) =
-		sub.poll_peek_group(false, track::Pick::Next, false, &mut record, &kio::Waiter::noop())
+		sub.poll_peek_group(&mut track::Scan::next(false), false, &mut record, &kio::Waiter::noop())
 	else {
 		panic!("a group to reserve")
 	};
@@ -6203,7 +6227,7 @@ fn the_fronts_subscription_starts_a_time_range_where_the_serving_copy_resolves_i
 		let mut sub = routes.consume().subscribe(preferences.clone(), None);
 		let mut record = Record::default();
 		let Poll::Ready(Ok(Some(candidate))) =
-			sub.poll_peek_group(false, track::Pick::Next, false, &mut record, &kio::Waiter::noop())
+			sub.poll_peek_group(&mut track::Scan::next(false), false, &mut record, &kio::Waiter::noop())
 		else {
 			panic!("a group to reserve")
 		};
@@ -6231,7 +6255,7 @@ fn the_fronts_subscription_starts_a_time_range_where_the_serving_copy_resolves_i
 			true => {
 				routes.serve(b.consume());
 				assert!(matches!(
-					sub.poll_peek_group(false, track::Pick::Next, false, &mut record, &kio::Waiter::noop()),
+					sub.poll_peek_group(&mut track::Scan::next(false), false, &mut record, &kio::Waiter::noop()),
 					Poll::Ready(Ok(Some(_)))
 				));
 			}
@@ -6279,7 +6303,7 @@ fn a_placed_live_join_keeps_its_place_once_the_change_log_overflows() {
 		let mut record = Record::default();
 		let mut next = |sub: &mut Subscriber| {
 			let Poll::Ready(Ok(Some(candidate))) =
-				sub.poll_peek_group(false, track::Pick::Next, false, &mut record, &kio::Waiter::noop())
+				sub.poll_peek_group(&mut track::Scan::next(false), false, &mut record, &kio::Waiter::noop())
 			else {
 				panic!("a group to reserve")
 			};
