@@ -34,7 +34,3 @@ once the group closes.
 
 Public API: possibly a status field; none if existing stats carry it.
 Wire: none.
-
-## Related
-
-- [A library recorder gets the takeover cut](/quest/0.22.x/mux-source-cut.md) - the other [moq-dev/moq#7399](https://github.com/moq-dev/moq/pull/7399) follow-up

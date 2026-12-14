@@ -475,6 +475,17 @@ impl Source {
 		Ok(subscriber)
 	}
 
+	/// Follow the publisher identities serving the catalog path, independently of the held broadcast.
+	///
+	/// Unlike [`follow(None)`](Self::follow), the first result is whoever serves the path now,
+	/// which may already be a replacement. Following does not move the source's pin.
+	/// Fails if the origin cannot follow this path within its scope.
+	pub fn identities(&self) -> crate::Result<crate::follow::Identities> {
+		Ok(crate::follow::Identities::following(
+			self.origin.follow(&self.path, None)?,
+		))
+	}
+
 	/// Follow the broadcast a rendition's reference names across its announcements.
 	///
 	/// Holds nothing: each identity serving a sibling is handed out as it comes online or takes

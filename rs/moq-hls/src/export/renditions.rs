@@ -7,7 +7,7 @@
 //! A [`Consumer`] is a cursor for a recorder that mirrors the *whole* broadcast: [`next`](Consumer::next)
 //! yields one [`Event`] at a time as renditions are added or removed, replaying the current
 //! set as [`Added`](Event::Added) when first consumed, and returning `None` once the catalog
-//! finishes cleanly, or an error when the recording is incomplete.
+//! finishes cleanly or another publisher takes over. An incomplete recording returns an error.
 
 use kio::clock::Wall;
 use std::collections::{BTreeMap, BTreeSet};
@@ -885,7 +885,7 @@ pub struct Consumer {
 }
 
 impl Consumer {
-	/// The next rendition change; `None` only after the catalog finishes cleanly.
+	/// The next rendition change, or `None` after a clean catalog end or publisher takeover.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<Event>>> {
 		let Some(event) = std::task::ready!(self.poll_event(waiter))? else {
