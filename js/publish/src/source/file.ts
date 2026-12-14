@@ -28,6 +28,11 @@ export type FileOutput = {
 	source: Getter<Media | undefined>;
 };
 
+/** @internal Lazy demuxer import, replaceable in teardown tests. */
+export const media = {
+	load: () => import("mediabunny"),
+};
+
 // Image, video, and audio files we know how to decode (see #decode).
 const ACCEPT = "image/*,video/*,audio/*";
 
@@ -145,7 +150,7 @@ export class File {
 	async #decodeMedia(file: globalThis.File, effect: Effect, onError: (error: unknown, track?: keyof Media) => void) {
 		const signal = effect.abort;
 		// Keep the picker and image path available without downloading the media demuxers.
-		const { ALL_FORMATS, AudioSampleSink, BlobSource, Input, VideoSampleSink } = await import("mediabunny");
+		const { ALL_FORMATS, AudioSampleSink, BlobSource, Input, VideoSampleSink } = await media.load();
 		if (signal.aborted) return;
 
 		const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
