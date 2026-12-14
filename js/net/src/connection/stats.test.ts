@@ -76,9 +76,23 @@ test("stats() snapshots the transport on demand", async () => {
 	}
 });
 
+test("stats() exposes WebSocket credit stalls without enabling rate estimates", async () => {
+	const pair = createMockTransportPair(Lite.ALPN_06);
+	Object.assign(pair.client, { transport: "websocket" });
+	const url = new URL("https://example.com/");
+	const [client, server] = await Promise.all([connect(url, { transport: pair.client }), accept(pair.server, url)]);
+	try {
+		pair.client.stats = { creditStalls: 2, creditStalled: Duration.millis(17) };
+		expect(await client.stats()).toMatchObject(pair.client.stats);
+		expect(estimates(client)).toBe(false);
+	} finally {
+		client.abort();
+		server.abort();
+	}
+});
+
 test("stats() has no transport counters on a transport without getStats", async () => {
 	const pair = createMockTransportPair(Lite.ALPN_06);
-	// Shadow the mock's getStats to imitate the qmux/WebSocket fallback.
 	(pair.client as unknown as { getStats?: unknown }).getStats = undefined;
 	const url = new URL("https://example.com/");
 	const [client, server] = await Promise.all([connect(url, { transport: pair.client }), accept(pair.server, url)]);

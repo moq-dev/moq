@@ -69,6 +69,8 @@ export class Session {
 	createUnidirectionalStream(options?: SendStreamOptions): Promise<SendStream>;
 	get datagrams(): Datagrams;
 	getStats(): Promise<{
+		creditStalled: Duration;
+		creditStalls: number;
 		datagrams: {};
 	}>;
 	readonly incomingBidirectionalStreams: ReadableStream<BidirectionalStream>;
