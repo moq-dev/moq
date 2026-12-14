@@ -73,12 +73,20 @@ async fn handshake() -> (Session, Session) {
 /// With `withhold`, the server answers the client's tokens itself and never does, returning
 /// the queue that keeps them unanswered while it is held.
 async fn handshake_with(version: crate::Version, withhold: bool) -> (Session, Session, Option<auth::Requests>) {
+	handshake_client(crate::Client::new(), version, withhold).await
+}
+
+async fn handshake_client(
+	dial: crate::Client,
+	version: crate::Version,
+	withhold: bool,
+) -> (Session, Session, Option<auth::Requests>) {
 	let (client, server) = crate::transport::memory::pair({
 		let mut config = crate::transport::memory::Config::default();
 		config.protocol = Some(version.alpn().to_string());
 		config
 	});
-	let dial = crate::Client::new().with_versions(version.into());
+	let dial = dial.with_versions(version.into());
 	let serve = crate::Server::new().with_versions(version.into());
 	let (client, (server, requests)) = futures::join!(
 		async {
@@ -2066,4 +2074,58 @@ async fn a_signed_dial_carries_no_token_on_its_requests() {
 			false => assert_eq!(carried(&session), Some(b"changed".to_vec())),
 		}
 	}
+}
+
+#[kio::test]
+async fn signing_disables_set_in_either_builder_order() {
+	for first in [true, false] {
+		let set = auth::Tokens::new(Vec::new());
+		let machine =
+			Reconnect::<Url, TestError>::new(config(INITIAL, None), vec![url("tcp://peer:1/")], kio::clock::now())
+				.unwrap();
+		let dials = Dials::new();
+		let _policy = if first {
+			machine.with_dials(dials).with_tokens(set.clone())
+		} else {
+			machine.with_tokens(set.clone()).with_dials(dials)
+		};
+		set.set(vec!["ignored".parse().unwrap()]);
+		assert!(matches!(set.poll_answered(&kio::Waiter::noop()), Poll::Ready(Ok(()))));
+	}
+}
+
+#[kio::test]
+async fn a_signed_attempt_waits_for_its_own_auth_streams() {
+	let dials = Dials::<TestError>::new();
+	let set = auth::Tokens::new(Vec::new());
+	let mut machine = Reconnect::new(
+		config(INITIAL, None),
+		vec![url("tcp://peer:1/?jwt=relay")],
+		kio::clock::now(),
+	)
+	.unwrap()
+	.with_tokens(set.clone())
+	.with_dials(dials.clone());
+	let extra = "extra".parse().unwrap();
+	let watch = set.watch(&extra);
+	let (action, ()) = futures::join!(next(&mut machine), async {
+		dials.next().await.unwrap().present(vec![extra]);
+	});
+	let Action::Dial(attempt) = action else {
+		panic!("no signed dial")
+	};
+	let (session, _server, requests) = handshake_client(attempt.client(&crate::Client::new()), version(), true).await;
+	machine.connected(kio::clock::now(), session);
+	let mut requests = requests.unwrap();
+	let mut grants = Vec::new();
+	for _ in 0..2 {
+		let request = kio::wait(|waiter| requests.poll_next(waiter)).await.unwrap();
+		if !request.token().is_empty() {
+			assert_eq!(request.token().as_ref(), b"extra");
+			assert!(set.poll_answered(&kio::Waiter::noop()).is_pending());
+		}
+		grants.push(request.accept(auth::Grant::all()));
+	}
+	set.answered().await.unwrap();
+	assert_eq!(watch.peek().grant, Some(auth::Grant::all()));
 }

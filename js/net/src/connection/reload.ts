@@ -395,7 +395,7 @@ export class Reload {
 		const tokens = props?.tokens ?? [];
 		this.#dials = tokens instanceof Dials ? tokens : undefined;
 		this.tokens = Signal.from(tokens instanceof Dials ? [] : tokens);
-		this.#verdict = new Verdict(this.tokens, this.auth);
+		this.#verdict = new Verdict(this.#dials ? undefined : this.tokens, this.auth);
 		this.redirect = this.#redirect;
 		// Resolved and validated once here rather than by every attempt.
 		this.#pacing = pacing(props?.backoff ?? {});
@@ -610,7 +610,10 @@ export class Reload {
 							return;
 						}
 						// A probe's dial signed its own set too, which `answered()` judges from here.
-						if (this.#dials) this.tokens.set(signed.tokens);
+						if (this.#dials) {
+							this.#verdict.signed(signed.tokens);
+							this.tokens.set(signed.tokens);
+						}
 						const websocket = this.#dial.websocket;
 						connection = await establish(
 							{

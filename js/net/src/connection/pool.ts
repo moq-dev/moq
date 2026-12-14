@@ -146,7 +146,6 @@ export interface ConnectionProps {
  */
 export class Connection {
 	/** Tokens a connection asks for at each dial: pass one as `tokens` and answer its {@link Dials.next} dials. */
-	// fallow-ignore-next-line unused-class-member
 	static readonly Dials = DialsClass;
 
 	/** Establish a one-shot session; a supplied transport belongs here, not in the reconnect loop. */
@@ -474,6 +473,7 @@ export class Connection {
 	 * once the peer refuses it, and nothing is re-checked after the answer. A set replaced before
 	 * its answer moves the wait to the new one, and a connection with no tokens answers at once.
 	 *
+	 * With {@link Connection.Dials}, every dial gets a fresh verdict even for repeated values.
 	 * An app that re-signs its credential for each dial can end the connection on a refusal by
 	 * aborting its {@link auth} handle, which makes the loop give up with that error.
 	 *

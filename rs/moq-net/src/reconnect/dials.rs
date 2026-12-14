@@ -150,12 +150,8 @@ impl<E> Dial<E> {
 		self.failure.as_ref()
 	}
 
-	/// Present `tokens` on this dial, as [`Reconnect::with_tokens`](super::Reconnect::with_tokens)
-	/// would: the first is the connection credential, and the rest ride AUTH on its session.
-	///
-	/// Only the credential is this dial's alone. The rest join the connection's shared set,
-	/// which a successor attaches to before its own answer replaces them, so a single-use
-	/// token belongs first.
+	/// Present `tokens` only on this dial's session. The first is the connection credential
+	/// and the rest ride AUTH. If the URL supplies `?jwt=`, all tokens ride AUTH.
 	pub fn present(self, tokens: Vec<Token>) {
 		self.answer(Answer::Present(tokens));
 	}
