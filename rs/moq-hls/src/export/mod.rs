@@ -107,10 +107,12 @@ impl Source {
 ///
 /// Masters and DASH manifests name the root catalog and the sources of visible variants.
 /// A media playlist names the owners of its listed segments, or its binding when ended
-/// without segments. A catalog-only init can name the catalog before its media resolves.
+/// without segments. Included resources also name the included catalog. A catalog-only
+/// init can name the catalog before its media resolves.
 ///
 /// Share a cache entry only when [`is_shareable`](Self::is_shareable) and after authorizing
-/// every source. Omitted variants leave no trace here. Never serve a restricted viewer's
+/// the route and every source. Key playlists and manifests on the query too, since child
+/// URLs carry it. Omitted variants leave no trace here. Never serve a restricted viewer's
 /// filtered master or manifest to a viewer with broader grants.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct Sources(std::collections::BTreeSet<Source>);
@@ -463,7 +465,7 @@ impl Broadcaster {
 			if !rendition.is_enabled() || !rendition.is_advertised() {
 				continue;
 			}
-			sources.0.extend(rendition.source());
+			rendition.add_sources(&mut sources);
 			match rendition.kind {
 				Kind::Video => video.push(master::VideoVariant {
 					uri: master::rendition_uri(&self.token, Kind::Video, &rendition.name, query),
@@ -568,7 +570,7 @@ impl Broadcaster {
 			};
 			// The MPD renderer omits empty timelines, even when their init is ready.
 			if representation.as_ref().is_some_and(|rep| !rep.segments.is_empty()) {
-				sources.0.extend(rendition.source());
+				rendition.add_sources(&mut sources);
 			}
 			match rendition.kind {
 				Kind::Video => video.extend(representation),
@@ -3780,7 +3782,7 @@ mod tests {
 	async fn catalog_init_precedes_the_sibling_binding() {
 		let test = Sibling::new().await;
 		let (_set, rendition) = export(&test.upstream, &test.config);
-		assert!(rendition.source().is_none());
+		assert!(rendition.poll_resolved(&kio::Waiter::noop()).is_pending());
 		let hash = rendition.representation().unwrap().unwrap().init;
 		let (_, sources) = rendition.init_with_sources(&hash).await.unwrap().unwrap();
 		assert_eq!(sources.0, [Source::new(test.upstream.broadcast().info())].into());

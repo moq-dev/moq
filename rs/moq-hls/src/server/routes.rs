@@ -72,7 +72,8 @@ impl Server {
 	/// itself.
 	///
 	/// Every 200 OK response carries [`Sources`] in its extensions. Share a cache entry only
-	/// when [`Sources::is_shareable`] and after authorizing each source. A filtered master or
+	/// when [`Sources::is_shareable`] and after authorizing the route and each source. Match
+	/// the query too on playlists and manifests, since child URLs carry it. A filtered master or
 	/// DASH manifest lists only visible sources, so never reuse it for a viewer with broader grants.
 	///
 	/// A refusal answers `no-store` with a short plain-text reason. Init and segment bytes

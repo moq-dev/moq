@@ -315,15 +315,6 @@ impl Media {
 		}
 	}
 
-	// A catalog description can produce the init before a sibling binding settles.
-	fn init_sources(&self) -> Sources {
-		Sources([self.source().unwrap_or_else(|| self.catalog.clone())].into())
-	}
-
-	fn sources(&self) -> Sources {
-		Sources(self.source().into_iter().collect())
-	}
-
 	/// The settled authorization refusal of this rendition's referenced broadcast.
 	fn refusal(&self) -> Option<crate::Error> {
 		let handle = self.handle.lock().expect("media lock poisoned");
@@ -1384,10 +1375,10 @@ impl Rendition {
 		// Collect only after trimming, once per owner, before the snapshot loses row ownership.
 		let mut sources = Sources::default();
 		for rows in inherited.chunk_by(|a, b| Arc::ptr_eq(&a.0, &b.0)) {
-			sources.0.extend(rows[0].0.source());
+			rows[0].0.add_sources(&mut sources);
 		}
 		if !window.segments.is_empty() || (finished && inherited.is_empty()) {
-			sources.0.extend(self.source());
+			self.add_sources(&mut sources);
 		}
 		Ok((
 			self.snapshot_from_window(inherited, window, finished, generation),
@@ -1424,9 +1415,20 @@ impl Rendition {
 		self.fanout.failure().is_none() && self.check().is_err()
 	}
 
-	/// The binding that makes this variant visible in a master.
-	pub(super) fn source(&self) -> Option<Source> {
-		self.media.source()
+	pub(super) fn add_sources(&self, sources: &mut Sources) {
+		let binding = self.media.source();
+		// Lazy includes name the catalog by an opaque ID in the URL. A cache needs its
+		// path too. Before media resolves, the catalog alone can supply an init.
+		if self.media.lazy || binding.is_none() {
+			sources.0.insert(self.media.catalog.clone());
+		}
+		sources.0.extend(binding);
+	}
+
+	fn sources(&self) -> Sources {
+		let mut sources = Sources::default();
+		self.add_sources(&mut sources);
+		sources
 	}
 
 	/// Whether a track query pins this rendition's media identity.
@@ -1652,14 +1654,14 @@ impl Rendition {
 			if let Some(init) = rendition.built_init(&rendition.run()).filter(|init| init.hash == hash)
 				&& rendition.authorize().is_ok()
 			{
-				return Ok(Some((init.bytes.clone(), rendition.media.init_sources())));
+				return Ok(Some((init.bytes.clone(), rendition.sources())));
 			}
 		}
 		let mut load = LoadInit::default();
 		let init = kio::wait(|waiter| load.poll(self, waiter)).await?;
 		Ok(init
 			.filter(|init| init.hash == hash)
-			.map(|init| (init.bytes.clone(), self.media.init_sources())))
+			.map(|init| (init.bytes.clone(), self.sources())))
 	}
 
 	/// The current CMAF init segment, whatever its hash, built on first request and cached.
@@ -1776,7 +1778,7 @@ impl Rendition {
 		// A generation change while fetching may have swapped the rows under the lookup.
 		Ok(segment
 			.filter(|_| owner.generation().as_deref() == id.generation.as_deref())
-			.map(|body| (body, owner.media.sources())))
+			.map(|body| (body, owner.sources())))
 	}
 
 	/// The fetch of `fetch`'s row already under way, else `fetch` itself, shared with every later

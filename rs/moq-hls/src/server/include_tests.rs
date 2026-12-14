@@ -681,3 +681,49 @@ async fn a_named_server_lists_no_minted_include() {
 	kio::clock::sleep(Duration::from_secs(1)).await;
 	master(&named, "include/", false).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn included_resources_name_both_catalog_and_referenced_media() {
+	let origin = moq_tokio::origin::spawn();
+	let root = Identity::random();
+	let child = Identity::random();
+	let media = Identity::random();
+	let _parent = publish(&origin, "room/live", &root, &parent_catalog());
+	let mut value = catalog();
+	value.video.renditions.get_mut("same").unwrap().broadcast = Some(moq_net::path::Relative::new("./other").unwrap());
+	let _include = publish(&origin, "room/ladder", &child, &value);
+	let other = publish(&origin, "room/other", &media, &catalog());
+	frames(&other.video, 0);
+	let server = Server::new(origin.consume(), Default::default());
+	let base = format!(
+		"/room/live/@{}/include/rung%2Fa/video/same/@{}",
+		crate::export::token(&root),
+		crate::export::token(&child)
+	);
+	let get = async |resource: &str| {
+		let uri = format!("{base}/{resource}");
+		let response = server
+			.router()
+			.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+			.await
+			.unwrap();
+		assert_eq!(response.status(), StatusCode::OK, "{resource}");
+		let sources = response.extensions().get::<crate::export::Sources>().unwrap();
+		assert!(
+			sources
+				.iter()
+				.map(|s| s.identity.as_ref())
+				.eq([Some(&child), Some(&media)]),
+			"{resource}: {sources:?}"
+		);
+		axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()
+	};
+	let playlist = String::from_utf8(get("media.m3u8").await.to_vec()).unwrap();
+	let init = playlist
+		.lines()
+		.find_map(|line| line.strip_prefix("#EXT-X-MAP:URI=\""))
+		.unwrap()
+		.trim_end_matches('"');
+	get(init).await;
+	get(playlist.lines().find(|line| line.starts_with("seg/")).unwrap()).await;
+}

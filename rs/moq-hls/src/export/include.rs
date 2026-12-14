@@ -66,7 +66,6 @@ enum Current {
 struct Identity {
 	/// The [`token`](super::token) its URLs carry.
 	id: Arc<str>,
-	catalog: super::Source,
 	renditions: renditions::Producer,
 	_owner: driver::Owner,
 }
@@ -194,8 +193,7 @@ impl Producer {
 				{
 					continue;
 				}
-				sources.0.insert(identity.catalog.clone());
-				sources.0.extend(rendition.source());
+				rendition.add_sources(sources);
 				let uri = master::include_uri(parent, id, &identity.id, &rendition, query);
 				match rendition.kind {
 					Kind::Video => video.push(master::VideoVariant {
@@ -269,7 +267,6 @@ impl kio::Task for FollowIdentities {
 					Current::Offline
 				}
 				Ok(Some(broadcast)) => {
-					let catalog = super::Source::new(broadcast.info());
 					let id = broadcast
 						.info()
 						.identity
@@ -287,7 +284,6 @@ impl kio::Task for FollowIdentities {
 					));
 					Current::Online(Arc::new(Identity {
 						id,
-						catalog,
 						renditions,
 						_owner: owner,
 					}))
