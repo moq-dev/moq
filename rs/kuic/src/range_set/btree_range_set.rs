@@ -1,12 +1,12 @@
 use std::{collections::BTreeMap, ops::Range};
 
-/// Sorted, disjoint, non-adjacent runs. Only a second run needs a tree.
+/// Sorted, disjoint, non-adjacent runs. A second run promotes the set until it drains.
 #[derive(Debug, Default, Clone)]
 pub(crate) enum RangeSet {
 	#[default]
 	Empty,
 	One(Range<u64>),
-	Many(BTreeMap<u64, u64>),
+	Tree(BTreeMap<u64, u64>),
 }
 
 impl RangeSet {
@@ -18,7 +18,7 @@ impl RangeSet {
 	fn pred(&self, x: u64) -> Option<Range<u64>> {
 		match self {
 			Self::One(r) if r.start <= x => Some(r.clone()),
-			Self::Many(tree) => tree.range(..=x).next_back().map(|(&start, &end)| start..end),
+			Self::Tree(tree) => tree.range(..=x).next_back().map(|(&start, &end)| start..end),
 			_ => None,
 		}
 	}
@@ -27,7 +27,7 @@ impl RangeSet {
 	fn next(&self, x: u64) -> Option<Range<u64>> {
 		match self {
 			Self::One(r) if r.start >= x => Some(r.clone()),
-			Self::Many(tree) => tree.range(x..).next().map(|(&start, &end)| start..end),
+			Self::Tree(tree) => tree.range(x..).next().map(|(&start, &end)| start..end),
 			_ => None,
 		}
 	}
@@ -36,8 +36,8 @@ impl RangeSet {
 	fn put(&mut self, x: Range<u64>) {
 		match self {
 			Self::Empty => *self = Self::One(x),
-			Self::One(r) => *self = Self::Many(BTreeMap::from([(r.start, r.end), (x.start, x.end)])),
-			Self::Many(tree) => {
+			Self::One(r) => *self = Self::Tree(BTreeMap::from([(r.start, r.end), (x.start, x.end)])),
+			Self::Tree(tree) => {
 				tree.insert(x.start, x.end);
 			}
 		}
@@ -45,7 +45,7 @@ impl RangeSet {
 
 	fn erase(&mut self, start: u64) {
 		match self {
-			Self::Many(tree) => {
+			Self::Tree(tree) => {
 				tree.remove(&start);
 			}
 			Self::One(_) => *self = Self::Empty,
@@ -53,14 +53,13 @@ impl RangeSet {
 		}
 	}
 
-	/// Wait until the edit is complete so replacing a run reuses the tree.
+	/// A partial retransmit pops a run and reinserts its tail. Keep the leaf
+	/// across two-to-one transitions so that packet needs no new allocation.
 	fn compact(&mut self) {
-		if let Self::Many(tree) = self
-			&& tree.len() <= 1
+		if let Self::Tree(tree) = self
+			&& tree.is_empty()
 		{
-			*self = tree
-				.first_key_value()
-				.map_or(Self::Empty, |(&start, &end)| Self::One(start..end));
+			*self = Self::Empty;
 		}
 	}
 
@@ -85,7 +84,6 @@ impl RangeSet {
 			x.end = x.end.max(r.end);
 		}
 		self.put(x);
-		self.compact();
 		true
 	}
 
@@ -127,7 +125,7 @@ impl RangeSet {
 		match self {
 			Self::Empty => None,
 			Self::One(r) => Some(r.start),
-			Self::Many(tree) => tree.first_key_value().map(|(&start, _)| start),
+			Self::Tree(tree) => tree.first_key_value().map(|(&start, _)| start),
 		}
 	}
 
@@ -139,7 +137,7 @@ impl RangeSet {
 				*self = Self::Empty;
 				Some(result)
 			}
-			Self::Many(tree) => {
+			Self::Tree(tree) => {
 				let (start, end) = tree.pop_first()?;
 				self.compact();
 				Some(start..end)
@@ -155,7 +153,7 @@ impl RangeSet {
 			match self {
 				Self::Empty => {}
 				Self::One(r) => one = (r.start < x.end && r.end > x.start).then(|| r.clone()),
-				Self::Many(tree) => {
+				Self::Tree(tree) => {
 					let first = self
 						.pred(x.start)
 						.filter(|r| r.end > x.start)
@@ -182,7 +180,7 @@ impl RangeSet {
 		match self {
 			Self::Empty => 0,
 			Self::One(_) => 1,
-			Self::Many(tree) => tree.len(),
+			Self::Tree(tree) => tree.len(),
 		}
 	}
 

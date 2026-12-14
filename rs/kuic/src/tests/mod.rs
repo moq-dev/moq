@@ -44,6 +44,7 @@ mod ack_delay;
 mod ack_frequency;
 mod acked;
 mod admission;
+pub(crate) mod allocation;
 mod characterize;
 mod endpoint_paths;
 mod keep_alive;

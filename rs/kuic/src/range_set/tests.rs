@@ -283,6 +283,7 @@ proptest::proptest! {
 	fn transitions(ops in proptest::collection::vec((0..5u8, 0..=32u64, 0..=32u64), 1..100)) {
 		let mut set = RangeSet::new();
 		let mut reference = RefRangeSet::new(32);
+		let mut promoted = false;
 		for (op, a, b) in ops {
 			let x = a.min(b)..a.max(b);
 			match op {
@@ -299,7 +300,13 @@ proptest::proptest! {
 			}
 			assert_eq!(set.elts().collect::<Vec<_>>(), reference.elts());
 			assert_eq!(set.len(), reference.len());
-			assert_eq!(matches!(set, RangeSet::Many(_)), reference.len() > 1);
+			promoted = match reference.len() {
+				0 => false,
+				1 => promoted,
+				_ => true,
+			};
+			assert_eq!(matches!(set, RangeSet::Tree(_)), promoted);
+			assert_eq!(set.is_empty(), reference.is_empty());
 			assert_eq!(set.contains(a), reference.data.get(a as usize) == Some(&true));
 			let expected = reference.elts().into_iter().filter(|i| x.contains(i));
 			assert!(set.overlapping(x.clone()).flatten().filter(|i| x.contains(i)).eq(expected));
