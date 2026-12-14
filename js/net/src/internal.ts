@@ -825,10 +825,10 @@ export interface ResumeSource {
 	 */
 	tryGroup(ordered: boolean, delivered: Delivered, dispositions: boolean, admit?: bigint): Recv;
 	/**
-	 * The next run no copy may still deliver, reported once as a `drop`, without taking a group.
+	 * Take one drop, or all reportable drops for a synchronous drain.
 	 * Below `passing`, which a key-order read is about to pass, no copy can deliver one later.
 	 */
-	tryDrop(delivered: Delivered, passing?: bigint): (Recv & { kind: "drop" }) | undefined;
+	takeDrops(delivered: Delivered, drain?: { passing?: bigint }): (Recv & { kind: "drop" })[];
 	/**
 	 * The next skip any copy of the track declared, one the front served before too, that `report`
 	 * has yet to report, as it reports it.
@@ -1424,7 +1424,7 @@ interface Hooks {
 	 * From the first call on, the budget skips of {@link tryRecvGroup} without dispositions are
 	 * kept for it, so a resumed reader takes groups the plain way and drops from here.
 	 */
-	tryDrop: (subscriber: Subscriber) => (Recv & { kind: "drop" }) | undefined;
+	tryDrop: (subscriber: Subscriber, drain?: boolean) => (Recv & { kind: "drop" }) | undefined;
 	/** How many runs the subscriber holds for its fills: asked, given up, heads, and adopted verdicts. */
 	fillRuns: (subscriber: Subscriber) => number;
 	/** How many steps the subscriber's fill floor keeps to resume its walk from. */

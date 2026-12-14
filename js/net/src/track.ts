@@ -69,6 +69,7 @@ import {
 	wireMillis,
 } from "./internal.ts";
 import { grace, Ledger, MAX_RUNS } from "./ledger.ts";
+import { Queue } from "./queue.ts";
 import { rescale } from "./rescale.ts";
 import { floorAt, Timescale, type Timestamp } from "./time.ts";
 import { checkKey, max, min, UNBOUNDED } from "./util/key.ts";
@@ -1373,7 +1374,8 @@ function givenUp(
 ): DropRun[] {
 	const found = drops.overlapping(start, end);
 	if (refused.length === 0) return found;
-	const own = refused.filter((run) => run.start < end && start < run.end);
+	const own: DropRun[] = [];
+	for (let i = runsFrom(refused, start); i < refused.length && refused[i].start < end; i++) own.push(refused[i]);
 	const hiding = found.filter((run) => settles({ ...run, start: max(run.start, start) }));
 	for (const run of subtractRuns(own, hiding)) found.push(run);
 	return found.sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
@@ -4307,7 +4309,7 @@ const WHOLE: Scope = () => true;
 // An ordered read's state, mirroring the Rust `Ordered`: a group read and held back because a gap
 // below it goes first, the gaps found and not returned yet (sorted and disjoint), and one past
 // the highest key returned, as a group or the end of a gap.
-type Items = { held?: GroupConsumer; gaps: DropRun[]; at: bigint };
+type Items = { held?: GroupConsumer; gaps: Queue<DropRun>; at: bigint };
 
 // A group that landed after an ordered read passed its key: superseded, under no budget of its own.
 function late(): Hole {
@@ -4453,7 +4455,7 @@ export class Subscriber {
 	// What this cursor reports as drops: keys given up and not reported yet,
 	// the track's drops last folded in, and every key already reported. Drops are
 	// persistent track state, so they are tracked here rather than removed for everyone.
-	#pending: DropRun[] = [];
+	#pending = new Queue<DropRun>();
 	#dropsSeen?: {
 		// The track's drops revision folded in: later changes fold in alone.
 		drops: number;
@@ -5268,11 +5270,14 @@ export class Subscriber {
 			narrowest = Math.min(narrowest, now);
 			keys.push(key);
 			// Judged again, so a stale drop not reported yet is withdrawn.
-			if (dropAt(this.#pending, key)?.maxAge !== undefined) {
-				this.#pending = this.#pending.flatMap((run) =>
-					run.start <= key && key < run.end && run.maxAge !== undefined
-						? removeRun([run], key, key + 1n)
-						: [run],
+			const pending = [...this.#pending];
+			if (dropAt(pending, key)?.maxAge !== undefined) {
+				this.#pending = new Queue(
+					pending.flatMap((run) =>
+						run.start <= key && key < run.end && run.maxAge !== undefined
+							? removeRun([run], key, key + 1n)
+							: [run],
+					),
 				);
 			}
 		}
@@ -6712,7 +6717,7 @@ export class Subscriber {
 			}
 			return out;
 		};
-		hooks.tryDrop = (subscriber) => subscriber.#tryDrop();
+		hooks.tryDrop = (subscriber, drain) => subscriber.#tryDrop(drain);
 		hooks.fillRuns = (subscriber) =>
 			subscriber.#asked.length +
 			subscriber.#givenUp.length +
@@ -7624,9 +7629,8 @@ export class Subscriber {
 		let dropped: (Recv & { kind: "drop" }) | undefined;
 		if (dispositions) {
 			dropped = this.#report(group.start, group.start + 1n, staleHole(named));
-		} else if (this.#dropsSeen) {
-			// A cursor #tryDrop reads reports it there.
-			this.#pending = insertDrop(this.#pending, group.start, group.start + 1n, staleHole(named));
+		} else {
+			this.#giveUp({ start: group.start, end: group.start + 1n }, staleHole(named));
 		}
 		// Stale at the bound, or past the track's max age, is final: settled as handed out,
 		// compacted the same way, as the Rust `retire_written_off` does, so nothing counts on this
@@ -7676,7 +7680,7 @@ export class Subscriber {
 	// The next run this cursor gave up and has not reported, without taking a group. From the
 	// first call on, a read without dispositions keeps its budget skips for it too. A resumed
 	// one reports what its routes' copies gave up.
-	#tryDrop(): (Recv & { kind: "drop" }) | undefined {
+	#tryDrop(drain = false): (Recv & { kind: "drop" }) | undefined {
 		if (this.#resume) {
 			this.#resumeDropping = true;
 			for (;;) {
@@ -7687,9 +7691,9 @@ export class Subscriber {
 				if (skipped) return skipped;
 				const queued = this.#nextResumedDrop();
 				if (queued) return queued;
-				const next = this.#resume.tryDrop(this.#delivered);
-				if (!next) return undefined;
-				this.#queueResumedDrop(next);
+				const drops = this.#resume.takeDrops(this.#delivered, drain ? {} : undefined);
+				if (!drops.length) return undefined;
+				for (const drop of drops) this.#queueResumedDrop(drop);
 			}
 		}
 		this.#settle();
@@ -7725,7 +7729,7 @@ export class Subscriber {
 			!budget.equals(seen.budget) ||
 			!sameCoverage(seen.coverage, coverage);
 		const changed: Run[] = full ? [{ start, end: end ?? UNBOUNDED }] : drops.since(seen.drops);
-		if (full) this.#pending = this.#pending.filter((run) => !run.received);
+
 		this.#dropsSeen = {
 			drops: drops.revision,
 			refused: refusals,
@@ -7738,17 +7742,19 @@ export class Subscriber {
 			budget,
 			coverage,
 		};
+		// The change log is in revision order. Its live runs are disjoint, so one
+		// sorted sweep can withdraw superseded verdicts and overlay their replacements.
+		const cuts: Run[] = [];
+		const received: DropRun[] = [];
+		changed.sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
 		for (const span of changed) {
 			const from = max(span.start, start);
 			const to = end === undefined ? span.end : min(span.end, end);
 			if (from >= to) continue;
-			if (!full) {
-				this.#pending = this.#pending.flatMap((run) => (run.received ? removeRun([run], from, to) : [run]));
-			}
+			cuts.push({ start: from, end: to });
 			// The reader's own refusals too: clearing the span above took out those it covered.
 			const own = this.#confirmedRefusals(from, to, refusalFeed);
 			const folded = givenUp(drops, own, from, to, (run) => settles(run, budget, coverage));
-			const received: DropRun[] = [];
 			for (const dropped of folded) {
 				// Judged from where it meets this cursor's span, as Rust clips it.
 				const run = { ...dropped, start: max(dropped.start, from), end: min(dropped.end, to) };
@@ -7758,26 +7764,38 @@ export class Subscriber {
 				if (settled === undefined) continue;
 				received.push({ ...run, start: settled, received: true });
 			}
-			// Sorted and disjoint: the settling drops and the refusals they leave never overlap.
-			this.#pending = insertDrops(this.#pending, received);
 		}
-		for (let run = this.#pending.shift(); run; run = this.#pending.shift()) {
+		if (full || cuts.length) {
+			const pending = [...this.#pending];
+			const local = pending.filter((run) => !run.received);
+			if (!full) {
+				const previous = pending.filter((run) => run.received);
+				for (const run of subtractRuns(previous, cuts)) received.push(run);
+				received.sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
+			}
+			this.#pending = new Queue(insertDrops(local, received));
+		}
+		while (this.#pending.first) {
+			const head = this.#pending.first;
+			let run = head;
 			// A received run the track has since forgotten, expired or superseded, is unknown again:
 			// only the part it still holds as it was folded in is owed.
 			if (run.received) {
-				const folded = run;
 				const own = this.#confirmedRefusals(run.start, run.end, refusalFeed);
 				const held = givenUp(drops, own, run.start, run.end, (run) => settles(run, budget, coverage)).find(
-					(given) => sameVerdict(given, folded),
+					(given) => sameVerdict(given, head),
 				);
-				if (!held) continue;
-				if (held.end < run.end) this.#pending.unshift({ ...run, start: held.end });
+				if (!held) {
+					this.#pending.shift();
+					continue;
+				}
 				run = { ...run, start: max(run.start, held.start), end: min(run.end, held.end) };
 			}
 			const dropped = this.#report(run.start, run.end, run);
-			if (!dropped) continue;
-			if (dropped.end < run.end) this.#pending.unshift({ ...run, start: dropped.end });
-			return dropped;
+			const through = dropped?.end ?? run.end;
+			if (through < head.end) head.start = through;
+			else this.#pending.shift();
+			if (dropped) return dropped;
 		}
 		return undefined;
 	}
@@ -7872,11 +7890,7 @@ export class Subscriber {
 				// the copies gave up there: a session-fed copy reports a key it passed to take this group.
 				if (ordered) {
 					const key = recv.group.start;
-					for (
-						let drop = resume.tryDrop(this.#delivered, key);
-						drop;
-						drop = resume.tryDrop(this.#delivered, key)
-					) {
+					for (const drop of resume.takeDrops(this.#delivered, { passing: key })) {
 						this.#queueResumedDrop(drop);
 					}
 				}
@@ -7908,11 +7922,12 @@ export class Subscriber {
 	// The lowest queued run's first part nothing already reported blocks, now reported; the rest
 	// of that run waits its turn. Mirrors the Rust `Record::next_pending`.
 	#nextResumedDrop(): (Recv & { kind: "drop" }) | undefined {
-		for (let run = this.#pending.shift(); run; run = this.#pending.shift()) {
+		while (this.#pending.first) {
+			const run = this.#pending.first;
 			const dropped = this.#reportRun(run.start, run.end, run);
-			if (!dropped) continue;
-			if (dropped.end < run.end) this.#pending.unshift({ ...run, start: dropped.end });
-			return dropped;
+			if (dropped && dropped.end < run.end) run.start = dropped.end;
+			else this.#pending.shift();
+			if (dropped) return dropped;
 		}
 		return undefined;
 	}
@@ -8113,7 +8128,7 @@ export class Subscriber {
 	#tryItem(): ItemRecv {
 		let items = this.#items;
 		if (!items) {
-			items = this.#items = { gaps: [], at: 0n };
+			items = this.#items = { gaps: new Queue<DropRun>(), at: 0n };
 			// The drop record starts before the first read, so the cursor keeps what it gives up.
 			this.#findGaps(items);
 		}
@@ -8123,7 +8138,10 @@ export class Subscriber {
 		// recorded there before it finished goes unreported, as a peer past its SUBSCRIBE_END never
 		// names one.
 		const final = items.gaps.length > 0 ? this.#finalKey() : undefined;
-		if (final !== undefined) cutRun(items.gaps, final, UNBOUNDED);
+		if (final !== undefined) {
+			while (items.gaps.last && items.gaps.last.start >= final) items.gaps.pop();
+			if (items.gaps.last && items.gaps.last.end > final) items.gaps.last.end = final;
+		}
 		switch (read.kind) {
 			case "group": {
 				const key = read.group.start;
@@ -8280,19 +8298,20 @@ export class Subscriber {
 	// replaces what it overlaps, and a skip was never a group, so it removes them. Runs come lowest
 	// first, so one past every gap waiting is appended without copying the rest.
 	#findGaps(items: Items): void {
-		for (let dropped = this.#tryDrop(); dropped; dropped = this.#tryDrop()) {
-			const last = items.gaps.at(-1);
-			if (!last || last.end <= dropped.start) {
-				if (dropped.reason === "skip") continue;
-				const gap: DropRun = { start: dropped.start, end: dropped.end, reason: dropped.reason };
+		const earlier: DropRun[] = [];
+		for (let dropped = this.#tryDrop(true); dropped; dropped = this.#tryDrop(true)) {
+			const last = items.gaps.last;
+			const gap: DropRun = { start: dropped.start, end: dropped.end, reason: dropped.reason };
+			if (last && last.end > gap.start) earlier.push(gap);
+			else if (gap.reason !== "skip") {
 				if (last && last.end === gap.start && sameHole(last, gap)) last.end = gap.end;
 				else items.gaps.push(gap);
-				continue;
 			}
-			items.gaps =
-				dropped.reason === "skip"
-					? removeRun(items.gaps, dropped.start, dropped.end)
-					: insertDrop(items.gaps, dropped.start, dropped.end, { reason: dropped.reason });
+		}
+		// The record reports each key once, even when different copies report out of order.
+		if (earlier.length) {
+			earlier.sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
+			items.gaps = new Queue(insertDrops([...items.gaps], earlier).filter((run) => run.reason !== "skip"));
 		}
 	}
 
@@ -8302,7 +8321,7 @@ export class Subscriber {
 	// Mirrors the Rust `Ordered::lowest_gap`.
 	#lowestGap(items: Items): { index: number; span: Run } | undefined {
 		for (let index = 0; index < items.gaps.length; index++) {
-			const gap = items.gaps[index];
+			const gap = items.gaps.at(index) as DropRun;
 			const [span] = this.#placedIn(gap.start, gap.end);
 			if (span) return { index, span };
 		}
@@ -8322,11 +8341,7 @@ export class Subscriber {
 		// Passing the keys hands them out as far as #delivered knows, so first take what the copies
 		// gave up there, as a group handed out does.
 		if (this.#resume) {
-			for (
-				let drop = this.#resume.tryDrop(this.#delivered, end);
-				drop;
-				drop = this.#resume.tryDrop(this.#delivered, end)
-			) {
+			for (const drop of this.#resume.takeDrops(this.#delivered, { passing: end })) {
 				this.#queueResumedDrop(drop);
 			}
 		}
@@ -8360,11 +8375,16 @@ export class Subscriber {
 
 	// Remove `[from, resume)` from the gap at `index`, returning its error.
 	#cutGap(items: Items, index: number, from: bigint, resume: bigint): Error {
-		const gap = items.gaps[index];
+		const gap = items.gaps.at(index) as DropRun;
 		const kept: DropRun[] = [];
 		if (gap.start < from) kept.push({ ...gap, end: from });
 		if (gap.end > resume) kept.push({ ...gap, start: resume });
-		items.gaps.splice(index, 1, ...kept);
+		if (index === 0 && !kept.length) items.gaps.shift();
+		else {
+			const gaps = [...items.gaps];
+			gaps.splice(index, 1, ...kept);
+			items.gaps = new Queue(gaps);
+		}
 		return holeError(gap);
 	}
 
@@ -8388,9 +8408,9 @@ export class Subscriber {
 		if (items) {
 			// A gap the bounds left out below where the read is can never come in key order, and an
 			// ordered read never goes back, so it is dropped rather than held for a widening.
-			if ((items.gaps[0]?.start ?? items.at) < items.at) items.gaps = removeRun(items.gaps, 0n, items.at);
+			while (items.gaps.first && items.gaps.first.end <= items.at) items.gaps.shift();
+			if (items.gaps.first && items.gaps.first.start < items.at) items.gaps.first.start = items.at;
 			at = min(at, items.at);
-			for (const gap of items.gaps) at = min(at, gap.start);
 		}
 		for (const run of this.#pending) if (run.end > this.#floor) at = min(at, run.start);
 		if (at <= this.#floor) return;
@@ -8443,7 +8463,7 @@ export class Subscriber {
 
 	// Keep a run the key cursor gave up, once the drop record started, so a read reports it.
 	#giveUp(run: Run, hole: Hole): void {
-		if (this.#dropsSeen) this.#pending = insertDrop(this.#pending, run.start, run.end, hole);
+		if (this.#dropsSeen) this.#pending = new Queue(insertDrop([...this.#pending], run.start, run.end, hole));
 	}
 
 	// The runs of `[start, end)` this reader has a verdict on: a drop that settles it, or what its
