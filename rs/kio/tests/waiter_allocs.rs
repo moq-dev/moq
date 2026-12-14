@@ -140,8 +140,9 @@ fn single_held_wakes_do_not_allocate() {
 	let mut list = WaiterList::new();
 	waiter.register(&mut list);
 
-	let before = ALLOCS.get();
+	// Some targets allocate when registering the thread-local destructor.
 	let hold = kio::hold();
+	let before = ALLOCS.get();
 	list.wake();
 	drop(hold);
 	let after_list = ALLOCS.get();
