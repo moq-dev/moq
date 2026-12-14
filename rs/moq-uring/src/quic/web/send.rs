@@ -15,8 +15,8 @@ use crate::quic::driver::send;
 ///
 /// A stream this side opened writes its WebTransport header ahead of its first data, so opening
 /// one waits only for the peer's stream credit. Dropping it before [`finish`](Self::finish)
-/// resets it with code 0, or WT_SESSION_GONE once the session closed, still delivering the header
-/// once written.
+/// resets it with code 0, or WT_SESSION_GONE once the session closed. Only RESET_STREAM_AT
+/// preserves a written header.
 ///
 /// This wrapper is mainly needed for error codes, which is unfortunate.
 /// WebTransport uses u32 error codes and they're mapped in a reserved HTTP/3 error space.
@@ -182,13 +182,13 @@ impl Stream {
 		}
 	}
 
-	/// Reset the stream while still delivering its WebTransport header.
+	/// Reset the stream, preserving its written WebTransport header with RESET_STREAM_AT.
 	pub fn reset(mut self, code: u32) {
 		self.reset_mut(None, code);
 	}
 
-	/// Reset the stream while still delivering its WebTransport header and the data before
-	/// `offset`. See [`send::Stream::reset_at`].
+	/// With RESET_STREAM_AT, preserve the written header and data before `offset`.
+	/// Otherwise reset immediately. See [`send::Stream::reset_at`].
 	///
 	/// # Panics
 	/// - when `offset` came from another stream
@@ -310,7 +310,7 @@ impl Stream {
 	}
 }
 
-/// Where a reset delivers everything before: the later of `offset` and the WebTransport header.
+/// The requested reliable prefix ends at the later of `offset` and the WebTransport header.
 fn clamp_reset_offset(header: Option<send::Offset>, offset: Option<send::Offset>) -> Option<send::Offset> {
 	match (header, offset) {
 		(Some(header), Some(offset)) if u64::from(offset) < u64::from(header) => Some(header),
@@ -460,11 +460,11 @@ impl Finished {
 	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<Option<u32>, Error>> {
 		self.stream.poll_closed(waiter)
 	}
-	/// Reset the stream while still delivering its WebTransport header.
+	/// Reset the stream, preserving its written WebTransport header with RESET_STREAM_AT.
 	pub fn reset(self, code: u32) {
 		self.stream.reset(code);
 	}
-	/// Reset the stream while still delivering the data before `offset`. See [`Stream::reset_at`].
+	/// Reset the stream as in [`Stream::reset_at`].
 	pub fn reset_at(self, offset: send::Offset, code: u32) {
 		self.stream.reset_at(offset, code);
 	}

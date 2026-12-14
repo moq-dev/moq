@@ -56,15 +56,18 @@ pub(super) struct AckFrequencyState {
 }
 
 impl AckFrequencyState {
-	pub(super) fn new(default_max_ack_delay: Duration) -> Self {
+	/// Assume the peer delays by `peer_max_ack_delay`, RFC 9000's default until its transport
+	/// parameters say otherwise, and delay local ACKs by `max_ack_delay`, which this side
+	/// advertises
+	pub(super) fn new(peer_max_ack_delay: Duration, max_ack_delay: Duration) -> Self {
 		Self {
 			in_flight: VecDeque::new(),
 			lost: None,
 			latest: None,
-			peer_max_ack_delay: default_max_ack_delay,
+			peer_max_ack_delay,
 
 			last_ack_frequency_frame: None,
-			max_ack_delay: default_max_ack_delay,
+			max_ack_delay,
 		}
 	}
 

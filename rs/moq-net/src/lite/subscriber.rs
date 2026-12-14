@@ -790,7 +790,7 @@ impl Subscriber {
 		}
 	}
 
-	/// The recorded session end, or cancellation when the dispatcher was dropped.
+	/// The recorded session end, or stream cancellation for a run dropped mid-session.
 	fn end_reason(&self) -> Error {
 		self.ended
 			.lock()
@@ -1243,13 +1243,14 @@ pub(super) struct SubscriberDriver {
 	/// session's one Announce Stream in place of `announces`. Parked in its own task set so
 	/// idle group/frame polls skip the route stream's channel polls and flushes.
 	routes: Option<(kio::Tasks<route_stream::RouteStream>, kio::TaskKey)>,
+	/// Drop the sources after active subscription cleanup but before the group receivers:
+	/// each lingering copy must end its open groups before their receivers cancel them.
+	sources: kio::Tasks<SourceServe>,
 	uni: UniAccept,
 	/// PROBE feedback; finishes quietly when unsupported or given up on.
 	bandwidth: Option<RecvBandwidth>,
 	/// Datagram receive; inert on a version or transport without datagrams.
 	datagrams: Option<DatagramRecv>,
-	/// One machine per minted source, serving the origin's track requests.
-	sources: kio::Tasks<SourceServe>,
 }
 
 impl SubscriberDriver {
@@ -1459,7 +1460,7 @@ impl Drop for SubscriberDriver {
 		self.close_direct();
 		// `abort` already recorded a session error when the driver failed. A driver
 		// dropped without that still has to name an end before its setup machines drop.
-		self.subscriber.note_end(&Error::Stream(crate::StreamError::Cancel));
+		self.subscriber.note_end(&Error::Session(crate::SessionError::Cancel));
 		// The route stream disconnects before `cleanup` aborts what is still subscribed, so
 		// the routes through this session have left the route layer by the time a reader
 		// sees its copy fail, and a front fails over rather than ending.
@@ -3958,7 +3959,7 @@ impl SubStream {
 						let budget = asked.min(crate::track::budget(max));
 						// Kept with it, so a retune wider after it lands still finds the answer narrower.
 						self.join_budgets.insert(id, budget);
-						entry.insert(serving.answer_join(min, through(range.end), start, budget));
+						entry.insert(serving.answer_join(id, min, through(range.end), start, budget));
 					}
 					continue;
 				}
@@ -3982,7 +3983,7 @@ impl SubStream {
 		}
 		serving.time_starts(times);
 		let live = &self.live;
-		serving.retain_joins(|min, end| live.iter().any(|(_, range)| wire_join(range) == Some((min, end))));
+		serving.retain_joins(|id, min, end| live.get(id).is_some_and(|range| wire_join(range) == Some((min, end))));
 	}
 
 	/// Declare on the copy where the live feed starts, by [`Self::feed_start`], so a reader
@@ -5112,8 +5113,14 @@ impl TrackServe {
 			meta: self.meta,
 		};
 		// One that can't go out leaves no room, and fails as it would have.
-		msg.encode_bytes(self.subscriber.version)
-			.map_or(usize::MAX, |bytes| bytes.len())
+		let version = self.subscriber.version;
+		// Reserve the variable-length strings and room for the ID, lengths and open range.
+		// Only the size is needed, so keep the scratch buffer out of Bytes.
+		let strings =
+			self.path.as_str().len() + self.name.len() + self.identity.as_ref().map_or(0, |id| id.as_str().len());
+		let mut buf = Vec::with_capacity(strings + 4 * crate::coding::varint::MAX_LEN);
+		msg.encode(&mut crate::coding::Encoder::new(&mut buf, version.into()), version)
+			.map_or(usize::MAX, |()| buf.len())
 	}
 
 	/// What a SUBSCRIBE carries for the demand `pref`: the subscription and its ranges, or
@@ -5301,6 +5308,7 @@ impl TrackServe {
 		let session = self.subscriber.session.clone();
 		Establish {
 			open: Default::default(),
+			stall: Default::default(),
 			validity: self.validity.start(),
 			serve: self.clone(),
 			_working: session.work().start(),
@@ -5411,6 +5419,8 @@ struct Request {
 struct Establish {
 	/// Its place in line for the peer's stream credit while its stream opens.
 	open: crate::transport::open::Open,
+	/// Lite-07 with live demand, not one-shot: whether that credit stopped returning.
+	stall: crate::transport::open::Stall,
 	validity: crate::model::broadcast::RequestValidity,
 	serve: TrackServe,
 	session: Transport,
@@ -5449,12 +5459,22 @@ impl Establish {
 		#[every_poll]
 		self.validity.check(waiter)?;
 
-		let mut stream: Stream<Transport, Version> = wait!(Open => Stream::poll_open(
-			&self.session,
-			&mut self.open,
-			self.serve.subscriber.version,
-			waiter
-		))?;
+		let mut stream: Stream<Transport, Version> = wait!(Open => {
+			let version = self.serve.subscriber.version;
+			let opened = Stream::poll_open(&self.session, &mut self.open, version, waiter);
+			// A lite-07 live subscription's TRACK stays open until this answers, so credit held
+			// by subscriptions that never end could leave both waiting for good. A one-shot
+			// recovery holds no TRACK, so it waits like a fill.
+			if opened.is_pending()
+				&& version.keeps_subscribe_open()
+				&& self.demand.is_some()
+				&& !self.fin
+				&& self.stall.poll(&self.open, &self.serve.subscriber.runtime, waiter).is_ready()
+			{
+				return Poll::Ready(Err(Error::StreamCredit));
+			}
+			opened
+		})?;
 		let policy = self.policy();
 		let msg = lite::Subscribe {
 			identity: self.serve.identity.clone(),
@@ -5603,7 +5623,7 @@ struct TrackServeRun {
 	/// Lite-05/06: the name's datagram track, taking the datagrams its subscription carries.
 	datagrams: Option<SharedDatagrams>,
 	/// The copy once the publisher finished it, still serving fills below its end.
-	finished: Option<FinishedServe>,
+	finished: Option<Box<FinishedServe>>,
 }
 
 /// A copy whose publisher finished the track, which still takes a group below its end that a
@@ -5857,10 +5877,6 @@ impl Drop for SharedDatagrams {
 	}
 }
 
-#[expect(
-	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk"
-)]
 enum TrackRunState {
 	/// Lite05+ learns the track's immutable properties once, up front, via a
 	/// TRACK stream. A SUBSCRIBE and any lite-07 fills go out alongside, rather
@@ -6120,8 +6136,8 @@ impl TrackServeRun {
 						}
 					}
 					pending_fills.retain_mut(|fill| fill.poll_withdrawn(waiter).is_pending());
-					// TRACK opens first: its stream fails fast without credit, where a fetch's
-					// waits for it, so fetches opened ahead could starve their own prerequisite.
+					// TRACK opens first: its SUBSCRIBE and any fetch that needs its answer wait
+					// behind it in line for credit.
 					let subscribed = pipelined
 						.as_ref()
 						.is_some_and(|subscribing| matches!(subscribing.state, PipelinedState::Open(_)));
@@ -6245,7 +6261,7 @@ impl TrackServeRun {
 								// The time starts readers waited on already, which the live loop saw.
 								let (priority, asks) = (serve_loop.serving.subscription())
 									.map_or((0, Vec::new()), |demand| (demand.policy().priority, demand.asks));
-								self.finished = Some(FinishedServe {
+								self.finished = Some(Box::new(FinishedServe {
 									serving: Some(serve_loop.serving),
 									asks,
 									priority,
@@ -6256,7 +6272,7 @@ impl TrackServeRun {
 									fetches: serve_loop.fetches,
 									range_fills: serve_loop.range_fills.finish_feed(),
 									closed: serve_loop.closed,
-								});
+								}));
 							}
 							if let Some(datagrams) = &mut self.datagrams {
 								datagrams.end(Ok(()));
@@ -6357,6 +6373,19 @@ impl TrackServeRun {
 
 impl Drop for TrackServeRun {
 	fn drop(&mut self) {
+		// The last unsubscribe removes the map entry before the copy's last reader
+		// leaves. End that copy too, after SubscriptionCleanup has settled active tails.
+		let copy = match &self.state {
+			TrackRunState::Serve(run) => Some(&run.serving),
+			_ => self.finished.as_ref().and_then(|run| run.serving.as_ref()),
+		};
+		if let Some(copy) = copy {
+			let end = self.serve.subscriber.ended.lock().clone();
+			if let Some(err) = end {
+				let _ = copy.clone().abort(err);
+			}
+			return;
+		}
 		// Still waiting on TRACK_INFO: the request has no copy for the driver's abort to
 		// end. Reject with the session's error.
 		let TrackRunState::Info {
@@ -6560,15 +6589,12 @@ enum FedState {
 	Active,
 }
 
-#[expect(
-	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk"
-)]
 enum ServeMode {
 	/// Selecting the next event.
 	Select,
 	/// Driving an upstream SUBSCRIBE open. The demand arms wait meanwhile.
-	Establish(Establish),
+	/// Keep setup off the live track's task slot while it waits in Select.
+	Establish(Box<Establish>),
 	/// The publisher FINned once the track ended, as before lite-07, but QUIC does not order
 	/// streams: keep the subscription routable until every owed group is accounted for. The
 	/// grace bounds an unaccounted key. Lite-07 keeps serving
@@ -6924,7 +6950,7 @@ impl ServeLoop {
 		match pipelined.state {
 			PipelinedState::Opening(mut establish) => {
 				establish.parked = true;
-				self.mode = ServeMode::Establish(establish);
+				self.mode = ServeMode::Establish(Box::new(establish));
 			}
 			PipelinedState::Open(mut active) => {
 				active.parked = true;
@@ -6994,7 +7020,7 @@ impl ServeLoop {
 				self.linger.set(None);
 				// A fresh subscription may deliver what the last one would not.
 				self.range_fills.forget_refused();
-				self.mode = ServeMode::Establish(est);
+				self.mode = ServeMode::Establish(Box::new(est));
 			}
 			Begin::None => {}
 		}
@@ -7870,7 +7896,11 @@ impl ServeLoop {
 									let Sub::Active(active) = &mut self.sub else {
 										break;
 									};
-									tracing::warn!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, %err, "subscribe error");
+									if serve.subscriber.session.closing().is_local() {
+										tracing::info!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, "subscription closed");
+									} else {
+										tracing::warn!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, %err, "subscribe error");
+									}
 									self.mode = ServeMode::Failed {
 										err,
 										tail: active.tail.consume(),

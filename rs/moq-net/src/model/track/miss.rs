@@ -34,10 +34,11 @@ use crate::util::Idle;
 use rangemap::{RangeInclusiveSet, RangeMap, RangeSet};
 
 use super::super::delivered::Delivered;
+use super::super::record::{Beside, Record};
 use super::super::subscription::{Budget, Cover};
 pub(super) use super::fill::Asking;
 use super::fill::{Ask, FillState, Join};
-use super::{Drift, Error, Hole, Order, Position, TrackState};
+use super::{Drift, Error, Hole, Order, Position, TrackState, Walk};
 
 /// What a probe judges against: the span read, the feed's newest group, where the feed
 /// and readers start, and the drops revision.
@@ -109,6 +110,9 @@ pub(super) struct Misses {
 	lapsed: RangeSet<u64>,
 	/// Answered by a fill and cached, not handed out yet.
 	filled: BTreeSet<u64>,
+	/// The span of what `filled` took in since `take_added` last asked, which a ranked
+	/// read has yet to judge.
+	added: Option<ops::RangeInclusive<u64>>,
 	/// What each join's fill answered that a drop poll took in, told to the fill only once a
 	/// read picks it up (see [`Self::pick_up`]).
 	picked: BTreeMap<u64, RangeSet<u64>>,
@@ -137,7 +141,7 @@ pub(super) struct Misses {
 	inbox: Option<Inbox>,
 	/// The track's eviction count this reader last emptied its inbox at.
 	evictions: u64,
-	/// The last key of the highest received stale run above the newest group that this
+	/// The highest key above the newest group in a received stale run that this
 	/// reader cannot trust, as of [`Self::unknown_at`]; see [`Self::unknown`].
 	unknown: Option<u64>,
 	/// The drops revision, budget, and coverage [`Self::unknown`] was found under: while the
@@ -540,7 +544,22 @@ impl Misses {
 	/// Offer `key`, a fill's answer still cached, again: a widened budget owes it once more, or
 	/// a read handed it back unread.
 	pub fn refill(&mut self, key: u64) {
-		self.filled.insert(key);
+		self.fill(key..=key);
+	}
+
+	/// Take `keys`, held in the cache, as answered.
+	fn fill(&mut self, keys: ops::RangeInclusive<u64>) {
+		self.filled.extend(keys.clone());
+		self.added = Some(match self.added.take() {
+			Some(added) => (*added.start()).min(*keys.start())..=(*added.end()).max(*keys.end()),
+			None => keys,
+		});
+	}
+
+	/// The span of the keys answered since the last call, if any were.
+	#[cfg(feature = "async")]
+	pub fn take_added(&mut self) -> Option<ops::RangeInclusive<u64>> {
+		self.added.take()
 	}
 
 	/// Take `key` as handed out, if a fill answered it.
@@ -806,7 +825,7 @@ impl Misses {
 						}
 						for (&key, slot) in state.cache_state().lookup.range(groups) {
 							if slot.serves_end() {
-								self.filled.insert(key);
+								self.fill(key..=key);
 								taken.remove(key..key + 1);
 							}
 						}
@@ -951,7 +970,7 @@ impl Misses {
 		}
 	}
 
-	/// The last key of the highest received stale run above the newest group that `drift`
+	/// The highest key above the newest group in a received stale run that `drift`
 	/// does not settle. While the terms hold and the run it found still stands, only the runs
 	/// changed since are looked at, so a drop costs each reader the runs it touches.
 	fn unknown(&mut self, state: &TrackState, drift: &Drift) -> Option<u64> {
@@ -971,7 +990,11 @@ impl Misses {
 			self.unknown = None;
 			return None;
 		}
-		let unsettled = |run: &ops::Range<u64>, hole| above(run) && !drift.settles(run.start, hole);
+		let unsettled = |run: &ops::Range<u64>, hole| {
+			let end = super::settled_from(&drift.budget, &drift.coverage, run, hole).unwrap_or(run.end);
+			let prefix = run.start..end;
+			(!prefix.is_empty() && above(&prefix)).then(|| end - 1)
+		};
 		let revision = state.cache_state().drops.changes.revision();
 		if self.unknown.is_none()
 			&& self.unknown_at.as_ref().is_some_and(|(seen, budget, coverage)| {
@@ -993,7 +1016,7 @@ impl Misses {
 						.drops
 						.map
 						.get_key_value(&top)
-						.is_some_and(|(run, hole)| unsettled(run, hole))
+						.is_some_and(|(run, hole)| unsettled(run, hole) == Some(top))
 				})
 			});
 		self.unknown = match since {
@@ -1001,9 +1024,7 @@ impl Misses {
 				let mut unknown = self.unknown;
 				for changed in state.cache_state().drops.changes.since(seen) {
 					for (run, hole) in state.cache_state().drops.map.overlapping(&changed) {
-						if unsettled(run, hole) {
-							unknown = unknown.max(Some(run.end - 1));
-						}
+						unknown = unknown.max(unsettled(run, hole));
 					}
 				}
 				unknown
@@ -1015,8 +1036,7 @@ impl Misses {
 				.iter()
 				.rev()
 				.take_while(|(run, _)| above(run))
-				.find(|(run, hole)| !drift.settles(run.start, hole))
-				.map(|(run, _)| run.end - 1),
+				.find_map(|(run, hole)| unsettled(run, hole)),
 		};
 		self.unknown_at = Some((revision, drift.budget.clone(), drift.coverage.clone()));
 		self.unknown
@@ -1460,8 +1480,8 @@ impl Misses {
 			// reaches it: this reader takes it as filled, as it would its own fill's answer,
 			// even while the live feed may still deliver the group, so a warm cache serves
 			// what a cold one fills. A live copy landing later is the same group handed out.
-			for held in backfill(state, run.clone()).iter() {
-				self.filled.extend(held.clone());
+			for held in backfill(state, run.clone()).iter().filter(|held| !held.is_empty()) {
+				self.fill(held.start..=held.end - 1);
 			}
 			for hole in holes(state, run.clone()).into_iter().flat_map(|hole| taken.gaps(hole)) {
 				self.adopt_drops(state, hole.clone(), drift);
@@ -1535,6 +1555,8 @@ impl Misses {
 		// A stretch under one budget with no group the cache let go of inside it shares one
 		// successor, so its newest key judges it. One that lands late restarts the clock of the
 		// keys below it, so each piece cut at such a group is judged by its own newest key.
+		// Judged lowest first, so one walk finds each group above the pieces once.
+		let mut above = Walk::new(state, &drift.edge.servable);
 		let stale: Vec<(ops::Range<u64>, Duration)> = (asks.iter())
 			.flat_map(|run| drift.budget.runs(run.clone()))
 			.flat_map(|(run, budget)| {
@@ -1542,7 +1564,10 @@ impl Misses {
 					.split_at_departed(run, &drift.edge.servable)
 					.map(move |piece| (piece, budget))
 			})
-			.filter(|(piece, budget)| state.drifted(piece.end - 1, &drift.edge, *budget))
+			.filter(|(piece, budget)| {
+				above.key = piece.end - 1;
+				state.drifted_by(piece.end - 1, &drift.edge, *budget, true, &mut above)
+			})
 			.collect();
 		for (run, budget) in stale {
 			asks.remove(run.clone());
@@ -2281,10 +2306,37 @@ impl Misses {
 		}
 	}
 
-	/// Take the track's drops that settle `hole` for this reader as its own verdicts: the
-	/// track sheds its drop set under pool pressure, which must not reopen what this reader
-	/// already gave up. Only its record's fold forgets them. The drop poll names them, so
-	/// nothing is reported here.
+	/// A reporting reader borrows the track's answer until it reports it. Use the
+	/// same forgotten spans as `judge`, even if a queue-only poll or a record fold
+	/// already cleared the received pending run. A fill's own answer still stands.
+	pub fn reopen_unreported(&mut self, state: &TrackState, record: &Record) {
+		let drops = &state.cache_state().drops;
+		if self.forgotten == drops.forgotten.revision || self.given_up.is_empty() {
+			return;
+		}
+		for run in drops.forgotten.since(self.forgotten).0 {
+			// Older spans coalesce across runs the track still holds.
+			for gap in drops.map.gaps(&run) {
+				if self.given_up.overlapping(&gap).next().is_none() {
+					continue;
+				}
+				let mut open = record.untold(gap.clone());
+				for (range, pending) in record.pending.overlapping(&gap) {
+					if !pending.received {
+						open.remove(range.clone());
+					}
+				}
+				for range in open.iter() {
+					// Keep judged intact: judge revisits just these candidates below.
+					self.forget(range.clone());
+				}
+			}
+		}
+	}
+
+	/// Adopt the track's verdicts that settle `hole` so reclaiming them cannot reopen
+	/// what this reader already gave up. The drop poll reports them from the track,
+	/// so a reporting reader cannot count adoption alone as a report when folding.
 	fn adopt_drops(&mut self, state: &TrackState, hole: ops::Range<u64>, drift: &Drift) {
 		let mut adopted = false;
 		for (run, gone) in state.cache_state().drops.map.overlapping(&hole) {
@@ -2880,7 +2932,7 @@ fn clip(run: ops::Range<u64>, from: u64, admitted: &RangeInclusiveSet<u64>) -> V
 
 /// The misses a reader gave up, billed with its record and forgotten where it folds: it
 /// settled those keys, so never asks a fill for them again.
-impl super::super::record::Beside for Misses {
+impl Beside for Misses {
 	fn runs(&self) -> u64 {
 		(self.given_up.len() + self.skipped.len() + self.stale.len() + self.unasked.len() + self.lapsed.len()) as u64
 	}

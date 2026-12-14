@@ -128,9 +128,9 @@ test("every hosted job using the Rust cache can request an OIDC token and holds 
 	expect(hostedUsers.length).toBeGreaterThan(10);
 });
 
-test("nightly fuzzing restores and saves minimized target-specific corpora", async () => {
-	const nightly = Bun.YAML.parse(await Bun.file(".github/workflows/nightly.yml").text());
-	const steps = nightly.jobs.fuzz.steps;
+test("weekly fuzzing restores and saves minimized target-specific corpora", async () => {
+	const weekly = Bun.YAML.parse(await Bun.file(".github/workflows/suite-weekly.yml").text());
+	const steps = weekly.jobs.fuzz.steps;
 	const restore = steps.findIndex((step: Step) => step.uses?.startsWith("actions/cache/restore@"));
 	const run = steps.findIndex((step: Step) => step.name === "Fuzz");
 	const minimize = steps.findIndex((step: Step) => step.name === "Minimize corpus");

@@ -20,6 +20,7 @@ import { Cost, routesEqual, WireRoute } from "../hop.ts";
 import type * as Identity from "../identity.ts";
 import { arrival, bestOfTier, coveringPrefixes, type Filed, hiddenBelow, overlapping } from "../internal.ts";
 import * as Path from "../path.ts";
+import { type Filing, Front, Ranking } from "../ranking.ts";
 import { SlotMap, type Slots } from "../util/limits.ts";
 import {
 	type Add,
@@ -77,6 +78,9 @@ interface Scope {
 	prefix: Path.Valid;
 	readers: Set<Reader>;
 	hidden: number;
+	/** The claims shown at the prefix itself: each filed at or above it, ranked as a consume of
+	 * the prefix ranks them. */
+	root?: { front: Front<bigint>; readers: number };
 }
 
 /** A prefix this session asked the peer for, by its Prefix ID. */
@@ -112,14 +116,6 @@ const checkAbove = (path: Path.Valid, above: bigint) => {
 		throw new ProtocolViolation(`a claim at ${path} cannot be ${above} segments above it`);
 };
 
-/** A claim covering a reader's path: filed at `prefix`, and shown to the reader as `shown`. */
-interface Candidate {
-	readonly prefix: Path.Valid;
-	readonly ref: object;
-	readonly filed: WireRoute;
-	readonly shown: WireRoute;
-}
-
 /** The claims a lite-07 session's peer sends, shared by every reader of the session. */
 export class Routed {
 	#session: Session;
@@ -153,8 +149,8 @@ export class Routed {
 
 	// Each live claim holds one of the session's announce slots.
 	#claims: SlotMap<bigint, Live>;
-	// The claims shown at each path, oldest first.
-	#byPath = new Map<Path.Valid, Set<bigint>>();
+	// The claims shown at each path, ranked as a reader beneath the path shows them.
+	#byPath = new Map<Path.Valid, Ranking<bigint>>();
 	#history = new AnnounceHistory();
 
 	// What crossing this link costs, known before the first claim arrives.
@@ -169,16 +165,28 @@ export class Routed {
 		this.#session = session;
 		this.#claims = new SlotMap(session.slots);
 		// A draining peer ranks its claims last from the GOAWAY itself.
-		this.#stopDrain = session.goaway?.changed(() => {
-			if (this.#closing) return;
-			// As one change, so a path its claims cover never passes through another route.
-			session.consumes.batch(() => {
-				for (const [id, live] of this.#claims) this.#serve(id, live, false, false);
-			});
-		});
+		this.#stopDrain = session.goaway?.changed(() => this.#drain());
 		this.#granted = session.grant?.peek()?.subscribe;
 		this.#covered = this.#granted;
 		this.#stopGrant = session.grant?.subscribe(() => this.#ask(false));
+	}
+
+	// A subscriber can attach a reader or a queued announce can change a claim before
+	// the GOAWAY waiter runs. Drain the whole ranking before replay or mutation.
+	#drain(): void {
+		if (this.#closing || !this.#stopDrain || this.#session.goaway?.peek() === undefined) return;
+		this.#stopDrain();
+		this.#stopDrain = undefined;
+		// As one change, so a path its claims cover never passes through another route: every
+		// claim re-ranked before any reader of a path they share is told.
+		this.#session.consumes.batch(() => {
+			const touched = new Set<Path.Valid>();
+			for (const [id, live] of this.#claims) {
+				const path = this.#file(id, live, false);
+				if (path !== undefined) touched.add(path);
+			}
+			for (const path of touched) this.#touch(path, false);
+		});
 	}
 
 	// Note a grant change, read as it is set rather than when its listeners run, so a reader
@@ -217,6 +225,7 @@ export class Routed {
 			announced.close();
 			return;
 		}
+		this.#drain();
 		const reader: Reader = { ...request, announced, reported: new Map() };
 		const { prefix, hidden } = request;
 		let scope = this.#scopes.get(prefix);
@@ -224,6 +233,10 @@ export class Routed {
 			scope = { prefix, readers: new Set(), hidden: 0 };
 			this.#scopes.set(prefix, scope);
 			this.#matching = undefined;
+		}
+		if (!reader.claims) {
+			scope.root ??= { front: new Front(prefix, this.#byPath), readers: 0 };
+			scope.root.readers++;
 		}
 		scope.readers.add(reader);
 		if (hidden) scope.hidden++;
@@ -239,6 +252,7 @@ export class Routed {
 		void race([announced.closed]).then(() => {
 			if (this.#closing) return;
 			scope.readers.delete(reader);
+			if (!reader.claims && scope.root && --scope.root.readers === 0) scope.root = undefined;
 			if (hidden) scope.hidden--;
 			if (scope.readers.size === 0) {
 				this.#scopes.delete(prefix);
@@ -363,6 +377,7 @@ export class Routed {
 
 	/** The peer finished its stream: it is leaving, its claims go, and it answers nothing more. */
 	finish(): void {
+		this.#drain();
 		this.#finished = true;
 		for (const id of [...this.#claims.keys()]) this.#end(id, true);
 		this.#release();
@@ -423,31 +438,45 @@ export class Routed {
 	// not before the change. `restart` marks another epoch, whose consumes subscribe fresh, and
 	// `lost` a claim let go rather than withdrawn.
 	#serve(id: bigint, live: Live, restart: boolean, lost: boolean, was = this.#shown(live)) {
-		if (live.path === undefined) return;
+		const path = this.#file(id, live, restart, was);
+		if (path !== undefined) this.#touch(path, lost, live.identity);
+	}
+
+	// File the claim `id` as `live` in the rankings and the consume cache, telling no reader;
+	// returns the path whose readers must be told, unless nothing changed.
+	#file(id: bigint, live: Live, restart: boolean, was = this.#shown(live)): Path.Valid | undefined {
+		const path = live.path;
+		if (path === undefined) return;
 		const consumes = this.#session.consumes;
-		let ids = this.#byPath.get(live.path);
+		this.#matching ??= overlapping(this.#scopes);
+		let filed = this.#byPath.get(path);
 		if (this.#shown(live)) {
-			if (!ids) {
-				ids = new Set();
-				this.#byPath.set(live.path, ids);
+			// A claim shown anew or restarted ranks as the newest; a re-price keeps its place, as
+			// the consume cache does. See mostSpecific.
+			if (!was || restart) live.ref = {};
+			const route = this.#candidate(live, live.claim);
+			const filing = { prefix: path, depth: Path.parts(path).length, arrival: arrival(live.ref), route };
+			if (!filed) {
+				filed = new Ranking(path);
+				this.#byPath.set(path, filed);
 			}
-			// A claim shown anew or restarted iterates last, as the newest; a re-price keeps its
-			// place, as the consume cache does. See mostSpecific.
-			if (!was || restart) {
-				ids.delete(id);
-				live.ref = {};
-				arrival(live.ref);
+			filed.set(id, filing);
+			// Shown too at the root of each reader the path covers.
+			for (const scope of this.#matching(path)) {
+				if (Path.hasPrefix(path, scope.prefix)) scope.root?.front.update(live.identity);
 			}
-			ids.add(id);
-			consumes.announce(live.path, live.owner, this.#candidate(live, live.claim), restart);
+			consumes.announce(path, live.owner, route, restart);
 		} else if (was) {
-			ids?.delete(id);
-			if (ids?.size === 0) this.#byPath.delete(live.path);
-			consumes.withdraw(live.path, live.owner);
+			filed?.delete(id);
+			if (filed?.size === 0) this.#byPath.delete(path);
+			for (const scope of this.#matching(path)) {
+				if (Path.hasPrefix(path, scope.prefix)) scope.root?.front.update(live.identity);
+			}
+			consumes.withdraw(path, live.owner);
 		} else {
 			return;
 		}
-		this.#touch(live.path, lost);
+		return path;
 	}
 
 	// The claim `id` is gone: its publisher withdrew it unless `lost`.
@@ -461,76 +490,41 @@ export class Routed {
 		this.#serve(id, live, false, lost, was);
 	}
 
-	// The claims `reader` is shown at `path`, each with where it is filed and how it is shown:
-	// those at the path itself, and at the reader's own prefix each claim at or above it, as the
-	// peer presents a claim covering more than a requested prefix: that many segments more above
-	// the path, so a claim exactly there still outranks it. Oldest first at each filing.
-	#candidates(reader: Reader, path: Path.Valid): Candidate[] {
-		const candidates: Candidate[] = [];
-		for (const at of path === reader.prefix ? coveringPrefixes(path) : [path]) {
-			const by = BigInt(Path.parts(path).length - Path.parts(at).length);
-			for (const id of this.#byPath.get(at) ?? []) {
-				const live = this.#claim(id);
-				const filed = this.#candidate(live, live.claim);
-				const shown =
-					by === 0n ? filed : this.#candidate(live, { ...live.claim, above: live.claim.above + by });
-				candidates.push({ prefix: at, ref: live.ref, filed, shown });
-			}
-		}
-		return candidates;
-	}
-
 	// Report to `reader` the best claim at `path`, or with `claims` each identity's, and each
-	// one's end. `lost` marks the claims leaving as let go rather than withdrawn, so they go
-	// offline rather than ending.
-	#refresh(reader: Reader, path: Path.Valid, lost: boolean) {
+	// one's end. A change to one claim changes only its identity's pick, so with `claims` and
+	// `only` just that identity's is reported. `lost` marks the claims leaving as let go rather
+	// than withdrawn, so they go offline rather than ending.
+	#refresh(reader: Reader, path: Path.Valid, lost: boolean, only?: Identity.Valid) {
 		const { announced } = reader;
 		if (announced.closed.peek() !== undefined) return;
-		// Keyed by identity with `claims`, and otherwise the one key `undefined`.
+		// At the reader's own prefix, the same pick a consume of `path` makes from the cache: each
+		// claim at or above it, ranked where it is filed, and shown as the peer presents a claim
+		// covering more than a requested prefix. Beneath it, the best claim filed at `path`, as the
+		// origin's listing shows each row: each carries its Above, so the reader holds every filing.
+		const root = path === reader.prefix;
+		const filings = root ? [...coveringPrefixes(path)] : [path];
+		const scoped = reader.claims && only !== undefined;
 		const now = new Map<Identity.Valid | undefined, WireRoute>();
 		if (visible(reader, path)) {
-			const candidates = this.#candidates(reader, path);
-			// At the reader's own prefix, the same pick a consume of `path` makes from the cache,
-			// ranked where each claim is filed, newest first at each filing. Beneath it, the best
-			// claim filed at `path`, as the origin's listing shows each row: each carries its Above,
-			// so the reader holds every filing. Ranked from the claims alone, never walking the
-			// prefixes they are not filed at, so a refresh stays linear in the claims shown.
-			const depths = new Map<Path.Valid, number>();
-			const pick = (among: Candidate[]) => {
-				// Alone, it is the pick: nothing supersedes or outranks it.
-				if (among.length === 1) return among[0];
-				const orders = new Map<Path.Valid, number>();
-				const filed: Filed<Candidate>[] = [];
-				// Newest first at each filing, as mostSpecific numbers them.
-				for (let i = among.length - 1; i >= 0; i--) {
-					const candidate = among[i];
-					const { prefix, ref } = candidate;
-					let depth = depths.get(prefix);
-					if (depth === undefined) {
-						depth = Path.parts(prefix).length;
-						depths.set(prefix, depth);
-					}
-					const order = orders.get(prefix) ?? 0;
-					orders.set(prefix, order + 1);
-					filed.push({ prefix, depth, order, arrival: arrival(ref), candidate, route: candidate.filed });
-				}
-				return bestOfTier(path, filed)?.candidate;
-			};
-			if (reader.claims) {
-				// Each identity's pick, as a consume pinned to it makes, from one pass over the claims.
-				const identities = new Map<Identity.Valid | undefined, Candidate[]>();
-				for (const candidate of candidates) {
-					const own = identities.get(candidate.filed.identity);
-					if (own) own.push(candidate);
-					else identities.set(candidate.filed.identity, [candidate]);
-				}
-				for (const [identity, own] of identities) {
-					const best = pick(own);
-					if (best) now.set(identity, best.shown);
-				}
+			if (!reader.claims) {
+				const best = (root ? this.#scopes.get(path)?.root?.front : this.#byPath.get(path))?.best();
+				if (best) now.set(undefined, this.#presented(best, path));
 			} else {
-				const best = pick(candidates);
-				if (best) now.set(undefined, best.shown);
+				const identities = scoped
+					? [only]
+					: new Set(filings.flatMap((at) => [...(this.#byPath.get(at)?.identities() ?? [])]));
+				// Each identity's pick, as a consume pinned to it makes.
+				for (const identity of identities) {
+					const own: Filed<Filing & { key: bigint }>[] = [];
+					for (const at of filings) {
+						for (const row of this.#byPath.get(at)?.of(identity, path) ?? []) {
+							// Newest first at each filing, as mostSpecific numbers them.
+							own.push({ ...row, order: -row.arrival, candidate: row });
+						}
+					}
+					const best = bestOfTier(path, own)?.candidate;
+					if (best) now.set(identity, this.#presented(best, path));
+				}
 			}
 		}
 
@@ -539,28 +533,46 @@ export class Routed {
 		for (const [key, next] of now) {
 			const was = prev.get(key);
 			if (was && routesEqual(was, next)) continue;
-			const restart = !!was && (was.identity !== next.identity || was.epoch !== next.epoch);
-			const kind = !was ? "start" : restart ? "restart" : "update";
-			console.debug(`announced: broadcast=${path} ${kind} identity=${next.identity}`);
-			announced.append({ prefix: path, kind, route: next });
+			const event: announce.RouteEvent =
+				was && (was.identity !== next.identity || was.epoch !== next.epoch)
+					? { prefix: path, kind: "restart", route: next, old: was, lost }
+					: { prefix: path, kind: was ? "update" : "start", route: next };
+			console.debug(`announced: broadcast=${path} ${event.kind} identity=${next.identity}`);
+			announced.append(event);
 		}
-		for (const [key, was] of prev) {
-			if (now.has(key)) continue;
+		for (const [key, was] of scoped ? [[only, prev.get(only)] as const] : prev) {
+			if (!was || now.has(key)) continue;
 			console.debug(`announced: broadcast=${path} active=false lost=${lost}`);
 			announced.append({ prefix: path, kind: lost ? "offline" : "end", route: was });
 		}
-		if (now.size > 0) reader.reported.set(path, now);
+		if (scoped) {
+			const next = now.get(only);
+			if (next) prev.set(only, next);
+			else prev.delete(only);
+		}
+		const reported = scoped ? prev : now;
+		if (reported.size > 0) reader.reported.set(path, reported);
 		else reader.reported.delete(path);
 	}
 
+	// How the claim filed as `row` is shown at `path`: that many segments more above it than
+	// where it is filed, so a claim exactly there still outranks it.
+	#presented(row: Filing & { key: bigint }, path: Path.Valid): WireRoute {
+		const by = BigInt(Path.parts(path).length - row.depth);
+		if (by === 0n) return row.route;
+		const live = this.#claim(row.key);
+		return this.#candidate(live, { ...live.claim, above: live.claim.above + by });
+	}
+
 	// Report the claims at `path` to every reader it shows under: at the path itself for a reader
-	// above it, and at the reader's own prefix for one below.
-	#touch(path: Path.Valid, lost: boolean) {
+	// above it, and at the reader's own prefix for one below. With `only`, the claim that changed
+	// carries that identity.
+	#touch(path: Path.Valid, lost: boolean, only?: Identity.Valid) {
 		this.#matching ??= overlapping(this.#scopes);
 		for (const scope of this.#matching(path)) {
 			for (const reader of scope.readers) {
 				const at = Path.hasPrefix(reader.prefix, path) ? path : reader.prefix;
-				this.#refresh(reader, at, lost);
+				this.#refresh(reader, at, lost, only);
 			}
 		}
 	}
@@ -611,6 +623,7 @@ export class Routed {
 	 */
 	async receive(msg: AnnounceBroadcast): Promise<void> {
 		if (this.#closing || this.#finished) return;
+		this.#drain();
 		switch (msg.status) {
 			case "ok":
 				this.#ok();
@@ -642,10 +655,8 @@ export class Routed {
 				const id = this.#history.next - 1n;
 				if (path === undefined) console.warn(`refusing a claim: claim=${id} reason=path`);
 				else checkAbove(path, msg.claim.above);
-				for (const other of path === undefined ? [] : (this.#byPath.get(path) ?? [])) {
-					if (this.#claim(other).identity === msg.identity)
-						throw new ProtocolViolation(`${path} claimed twice for one identity`);
-				}
+				if (path !== undefined && this.#byPath.get(path)?.carries(msg.identity))
+					throw new ProtocolViolation(`${path} claimed twice for one identity`);
 				const live: Live = {
 					path,
 					identity: msg.identity,

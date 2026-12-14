@@ -1,0 +1,19 @@
+# UniFFI's global config for moq-ffi's Kotlin bindings, passed with `--config`
+# after `--`. It is not the crate-root `uniffi.toml`, which maturin would pass to
+# its own `cargo run --bin uniffi-bindgen` with no `--`, where mbx's Cargo shim
+# reads it as Cargo's `--config` and hands the build to plain Cargo, which then
+# rebuilds crates whose read-only, store-linked outputs it cannot overwrite.
+
+# A decoded frame's `close()` releases its surface, which Kotlin's own
+# AutoCloseable `close()` already does by releasing the only handle to it.
+[crates.moq_ffi.bindings.kotlin]
+exclude = ["MoqVideoDecodedFrame.close"]
+
+# Kotlin objects are AutoCloseable, and `close()` there releases the handle,
+# which a suspended call such as `priorityChanged` keeps alive, and which ends a
+# broadcast only once no `requests()` handle remains. The generated forced end is
+# `end()` so it doesn't collide with it.
+[crates.moq_ffi.bindings.kotlin.rename]
+"MoqBroadcastProducer.close" = "end"
+"MoqTrackProducer.close" = "end"
+"MoqDatagramProducer.close" = "end"

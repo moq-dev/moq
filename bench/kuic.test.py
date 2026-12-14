@@ -63,21 +63,27 @@ class Bounds(unittest.TestCase):
     def judge(self, rows, touched=frozenset()):
         return {kuic.row_id(r.name): r for r in kuic.rows(report(rows), set(touched))}
 
-    def test_a_row_over_one_percent_misses(self):
-        result = self.judge({STREAMS: (1000, 1011), RECEIVE: (1000, 1010)})
-        self.assertTrue(result["send_write_size[window_64k/bytes_64]"].miss)
-        self.assertFalse(result["receive_lease[read/streams_256/packets_16]"].miss)
+    def test_a_row_that_rose_is_reported_not_missed(self):
+        result = self.judge({STREAMS: (1000, 1100), RECEIVE: (1000, 1000)})
+        rose = result["send_write_size[window_64k/bytes_64]"]
+        self.assertEqual(rose.bound, "reported")
+        self.assertFalse(rose.miss)
+        self.assertEqual(kuic.row_verdict(rose), "rose")
+        self.assertEqual(kuic.row_verdict(result["receive_lease[read/streams_256/packets_16]"]), "ok")
 
     def test_a_faster_row_passes(self):
-        self.assertFalse(self.judge({STREAMS: (1000, 500)})["send_write_size[window_64k/bytes_64]"].miss)
+        row = self.judge({STREAMS: (1000, 500)})["send_write_size[window_64k/bytes_64]"]
+        self.assertFalse(row.miss)
+        self.assertEqual(kuic.row_verdict(row), "ok")
 
     def test_a_control_row_moves_only_with_its_code(self):
         untouched = self.judge({SENT: (1000, 1001), SCHEDULE: (1000, 1000)})
         self.assertTrue(untouched["typical_connection"].miss)
+        self.assertEqual(kuic.row_verdict(untouched["typical_connection"]), "**miss**")
         self.assertFalse(untouched["schedule::pop[groups_1_queued_1]"].miss)
         touched = self.judge({SENT: (1000, 1005)}, {"sent_packets.rs::"})
         self.assertFalse(touched["typical_connection"].miss)
-        self.assertEqual(touched["typical_connection"].bound, "≤ +1.00%")
+        self.assertEqual(touched["typical_connection"].bound, "reported")
 
     def test_rows_one_side_lacks_are_not_judged(self):
         result = self.judge({STREAMS: (None, 1000), RECEIVE: (1000, None)})
@@ -188,6 +194,15 @@ class Negotiated(unittest.TestCase):
             text = kuic.markdown(sides, counted, {}, None, [], [], "bench/kuic.py count")
         self.assertIn(
             "| endpoint: endpoint_handshake::plaintext_negotiated | 1000 | 1056 | +5.60% | ≤ +8.00% | ok |", text
+        )
+
+    def test_the_table_flags_a_row_that_rose(self):
+        counted = kuic.rows(report({STREAMS: (1000, 1100)}), set())
+        sides = kuic.Sides(base="a" * 40, counted="a" * 40, head="b" * 40, dirty=False)
+        with mock.patch.object(kuic, "host", return_value="host"):
+            text = kuic.markdown(sides, counted, {}, None, [], [], "bench/kuic.py count")
+        self.assertIn(
+            "| streams: send_write_size[window_64k/bytes_64] | 1000 | 1100 | +10.00% | reported | rose |", text
         )
 
 

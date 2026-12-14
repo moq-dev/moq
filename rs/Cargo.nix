@@ -15675,9 +15675,9 @@ rec {
       };
       "kodecs-h264" = rec {
         crateName = "kodecs-h264";
-        version = "0.4.1";
+        version = "0.4.2";
         edition = "2024";
-        sha256 = "0lx07inks42bf3ya8i94gj9yd5f2m2d51d4sl0crv50ab67nhla7";
+        sha256 = "0k5688zzrnzz8cz9lyg44vrcgzckfg5kfk5hg4w0fnm637wx1309";
         libName = "kodecs_h264";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -15692,9 +15692,9 @@ rec {
       };
       "kodecs-h265" = rec {
         crateName = "kodecs-h265";
-        version = "0.2.7";
+        version = "0.2.8";
         edition = "2024";
-        sha256 = "0091mvdifpx6dkg8f5psbqwk9p9iwrxw4b88p2mk1wq8yw8nz6mq";
+        sha256 = "1nppfs01n2bg82symzldrnirfch95ynazhjbv5x21di6gr2bhgkg";
         libName = "kodecs_h265";
         authors = [
           "The ChromiumOS Authors"
@@ -15715,9 +15715,9 @@ rec {
       };
       "kodecs-nvenc" = rec {
         crateName = "kodecs-nvenc";
-        version = "0.4.0";
+        version = "0.4.1";
         edition = "2021";
-        sha256 = "11bwf12zyyprygagzrns6s2k65kn52m52q6mg2cf6g62zr8wzymx";
+        sha256 = "1p88yldnyxqinpg69fjz5f5m57pj2irpx6b6dsbsq33z3kgl0hdi";
         libName = "kodecs_nvenc";
         dependencies = [
           {
@@ -15743,9 +15743,9 @@ rec {
       };
       "kodecs-opus" = rec {
         crateName = "kodecs-opus";
-        version = "0.1.8";
+        version = "0.1.9";
         edition = "2024";
-        sha256 = "108j0y6y6q4yiqqcfcb4drfdi2s2qd6yaab937f3cl3d58wpwasz";
+        sha256 = "1wdb5pdsfwcf5h4jj8x3d6hxdzzf0568zcq22vksh3sx9i3bw1rm";
         libName = "kodecs_opus";
         dependencies = [
           {
@@ -15759,9 +15759,9 @@ rec {
       };
       "kodecs-rtmp" = rec {
         crateName = "kodecs-rtmp";
-        version = "0.3.0";
+        version = "0.3.1";
         edition = "2024";
-        sha256 = "06dbra4ry5lnm00w6wy7kcs85dsbxmv4ldvpzhi5r7c4yb07w97q";
+        sha256 = "1p8n62d2i8772dvihpqr524kybgd9nwv4ikm6yn54dh7g5zf12xy";
         libName = "kodecs_rtmp";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -15794,9 +15794,9 @@ rec {
       };
       "kodecs-srt" = rec {
         crateName = "kodecs-srt";
-        version = "0.4.0";
+        version = "0.4.1";
         edition = "2024";
-        sha256 = "1y382wp0cp0r9sjn18qrp07w10gnbsw2ww9592ijijvz6h5rn6b3";
+        sha256 = "0dzp23ld08ma57b7rd1z0czqx6wr4xs1g7xbwxbgysmhvvzb1sjk";
         libName = "kodecs_srt";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -15880,27 +15880,29 @@ rec {
       };
       "kodecs-v4l" = rec {
         crateName = "kodecs-v4l";
-        version = "0.3.0";
+        version = "0.3.1";
         edition = "2021";
-        sha256 = "1mrlkrac047xcqcn9hilmrr34z3bfbjh6dyypff7psbb1z2zkj0a";
+        sha256 = "023k2z6va9bzgx52a9ijmp2k8fvs63d8x0ck6b40109kx2h2gksw";
         libName = "kodecs_v4l";
         dependencies = [
           {
             name = "bitflags";
             packageId = "bitflags 2.13.2";
+            target = { target, features }: ("linux" == target."os" or null);
           }
           {
             name = "libc";
             packageId = "libc";
+            target = { target, features }: ("linux" == target."os" or null);
           }
         ];
 
       };
       "kodecs-vaapi" = rec {
         crateName = "kodecs-vaapi";
-        version = "0.4.1";
+        version = "0.4.2";
         edition = "2021";
-        sha256 = "0qxr1gd4dqmjwdw66mdc5rh87hybx6ly9kk17bmrcs7jdf8dfvmr";
+        sha256 = "02d9j3a2cshl4hnps5640japqnfb3r84p0jx4v74qqjfpsw4gib1";
         libName = "kodecs_vaapi";
         authors = [
           "The ChromiumOS Authors"
@@ -19888,6 +19890,10 @@ rec {
             packageId = "json-patch";
           }
           {
+            name = "kla";
+            packageId = "kla";
+          }
+          {
             name = "moq-json";
             packageId = "moq-json";
             features = [ "async" ];
@@ -22636,6 +22642,10 @@ rec {
           {
             name = "rind-str0m";
             packageId = "rind-str0m";
+          }
+          {
+            name = "socket2";
+            packageId = "socket2 0.6.5";
           }
           {
             name = "str0m";

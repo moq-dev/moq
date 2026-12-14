@@ -11,7 +11,7 @@ import { codecNumber, countSchema, renditions } from "./section.ts";
 const AV1 = /^av01\.[0-2]\.[0-9]{2}[MH]\.[0-9]{2}(\.[01]\.[01]{2}[0-3]\.[0-9]{2}\.[0-9]{2}\.[0-9]{2}\.[01])?$/;
 
 // vp09.<profile>.<level>.<bitDepth>, optionally followed by all five color fields, each two digits.
-const VP9 = /^vp09(\.[0-9]{2}){3}((\.[0-9]{2}){5})?$/;
+const VP9 = /^vp09(\.[0-9]{2}){3}((\.[0-9]{2}){4}\.0[01])?$/;
 
 // hvc1/hev1.<space?><profile>.<compatibility>.<tier><level>[.<constraint>]{0,6}
 function hevcValid(codec: string): boolean {

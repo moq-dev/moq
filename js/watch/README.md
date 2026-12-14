@@ -115,7 +115,7 @@ const connection = new Watch.Net.Connection({
 const muted = new Signal(false);
 const player = new Watch.Player({
     origin: connection.origin,
-    probe: connection.probe,
+    viewer: { viewers: connection.viewers },
     name: Watch.Net.Path.from("room/alice.hang"),
     video: { canvas },
     audio: { muted },

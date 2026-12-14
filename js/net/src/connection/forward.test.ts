@@ -86,7 +86,7 @@ class FakeSession {
 	}
 
 	routes(scope: Path.Valid = Path.empty(), options?: Announce.RouteOptions): Announce.Routes {
-		const stream = new Announce.Producer();
+		const stream = new Announce.Producer(options);
 		this.requests.push({
 			scope,
 			hidden: options?.hidden,
@@ -724,9 +724,13 @@ test("a scoped session filters discovered routes and requests under its root", a
 	const denied = origin.request(Path.from("tenant/room/bob/video"));
 	await settle();
 	expect(events).toEqual(["start tenant/room/alice/chat", "start tenant/room/bob/chat"]);
+	expect(session.consumes(Path.from("room/bob/chat"))).toBe(0);
+	session.stream("room/bob/chat").synced();
+	await settle();
 	expect(session.consumes(Path.from("room/bob/chat"))).toBe(1);
 	expect(session.consumes(Path.from("room/bob/video"))).toBe(0);
 
+	session.stream("room/alice/chat").synced();
 	const routed = origin.request(Path.from("tenant/room/alice/chat"));
 	await settle();
 	expect(session.consumes(Path.from("room/alice/chat"))).toBe(1);

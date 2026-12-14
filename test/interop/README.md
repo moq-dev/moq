@@ -126,9 +126,9 @@ GStreamer checks the late tail alone. `moqsrc` keeps watching a finished
 broadcast, since an announcement means online/offline, so it has no end,
 withdrawal, or session to report. It joins once the broadcast has finished and
 requires exactly ten nonempty video buffers; its cell passes with the end check
-marked N/A. A finished track's last group ages out its max delay after it ends,
-so like the other finish readers it subscribes with a max delay of its whole
-read phase: how late `gst-launch` starts is not the delivery under test. A
+marked N/A. The newest group never ages, so the tail survives however late
+`gst-launch` starts; it still subscribes with a max delay of its whole read
+phase, so the cell tests delivery rather than its budget. A
 pinned moq-transport pass records the case as skipped: moq-transport is a
 compatibility layer, and a finished broadcast's late tail between our own
 clients is not planned work.
@@ -464,8 +464,10 @@ Firefox only resumes Web Audio on an output device, so each Linux run gets a
 private null sink from `test/lib/pulse.py`. That sink renders in 50 ms blocks, so a fresh
 player's context starts in tens of milliseconds, as on a real device; the null sink's
 default 2 s block held a late joiner's audio, and with it live playback, for up to 2 s.
-Chromium plays to its fake output instead,
-with or without a host sound server.
+On Linux, Chromium uses its fake output because its audio graph barely advances
+on the private sink. On macOS, Chromium uses its default output, so check the
+selected device when investigating timing differences. Headless Playwright
+mutes Chromium after the point where the harness measures volume.
 
 Nightly runs the Firefox player only. Playwright's Linux WebKit 27.2 fails two
 cases: its VP8 decoder keeps reporting the first coded size after an in-band

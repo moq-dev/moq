@@ -482,7 +482,7 @@ impl Pool {
 	}
 
 	/// What readers' records and tails bill in all.
-	#[cfg(all(test, feature = "async"))]
+	#[cfg(test)]
 	pub(super) fn recorded(&self) -> u64 {
 		self.inner.recorded.load(Ordering::Relaxed)
 	}
@@ -1469,6 +1469,9 @@ pub(super) struct Track {
 	// so a reader looking for one skips that lock until there is one to read.
 	declared: AtomicBool,
 
+	// A failed successor can restart the clock below it without taking the track's write lock.
+	loosened: Mutex<Changes>,
+
 	// What the frames this track's groups are still receiving may allocate up front,
 	// shared with every track minted from the same origin handle.
 	frames: super::frame::Budget,
@@ -1542,6 +1545,15 @@ impl Largest {
 		}
 		self.position = Some(position);
 	}
+}
+
+/// Recent changes that can undo a ranked verdict. Keep a small batch inline so a
+/// relay can receive several streams between picks without storing a log per reader.
+/// A reader further behind simply judges its backlog again.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Changes {
+	pub(super) count: usize,
+	pub(super) keys: [u64; 8],
 }
 
 impl Track {
@@ -1658,24 +1670,32 @@ impl Track {
 		next
 	}
 
-	/// Open an account against `pool` for the track behind `state`, its frames
-	/// allocating up front within `frames` and its live edge billed to `edges`.
+	/// A standalone account for tests and benchmarks.
+	#[cfg(any(test, all(feature = "async", feature = "_fuzz")))]
 	pub(super) fn new(
 		pool: Pool,
 		frames: super::frame::Budget,
 		edges: Edges,
 		state: kio::Weak<TrackState>,
 	) -> Arc<Self> {
+		let mut track = Self::unregistered(pool, frames, edges);
+		track.attach(state);
+		track
+	}
+
+	/// Allocate the account before the channel it will point back to exists.
+	pub(super) fn unregistered(pool: Pool, frames: super::frame::Budget, edges: Edges) -> Arc<Self> {
 		if let Some(inner) = &edges.budget {
 			inner.tracks.fetch_add(1, Ordering::Relaxed);
 		}
 		// A capacity can shrink under an idle track, which `Pool::resize` then reaches here.
 		let pool_expires = pool.expiry().is_some() || pool.capacity().is_some();
-		let track = Arc::new(Self {
+		Arc::new(Self {
 			pool,
 			frames,
 			edges,
 			moves: AtomicU64::new(0),
+			loosened: Mutex::default(),
 			seq: AtomicU64::new(0),
 			subscriber: AtomicI8::new(i8::MIN),
 			publisher: AtomicI8::new(0),
@@ -1685,7 +1705,7 @@ impl Track {
 			written: AtomicU64::new(0),
 			next_expiry: AtomicU64::new(0),
 			expiry_cursor: AtomicUsize::new(0),
-			state,
+			state: kio::Weak::new(),
 			id: Id::default(),
 			swept: pool_expires,
 			wakes: Default::default(),
@@ -1694,11 +1714,15 @@ impl Track {
 			readers: Readers::default(),
 			admits: track::Admits::default(),
 			refly: Arc::default(),
-		});
-		if track.swept {
-			track.pool.register(&track);
+		})
+	}
+
+	/// Install the back link before the sweep registry can reach the account.
+	pub(super) fn attach(self: &mut Arc<Self>, state: kio::Weak<TrackState>) {
+		Arc::get_mut(self).expect("a new account is unshared").state = state;
+		if self.swept {
+			self.pool.register(self);
 		}
-		track
 	}
 
 	/// What the track's cursors admit.
@@ -1869,6 +1893,20 @@ impl Track {
 	/// Whether the live edge is still the one its `moves`th move queued.
 	pub(super) fn edge_is(&self, moves: u64) -> bool {
 		self.moves.load(Ordering::Relaxed) == moves
+	}
+
+	/// Remember a key whose arrival, failure or removal can soften a ranked verdict.
+	pub(super) fn group_loosened(&self, key: u64) {
+		let mut changes = self.loosened.lock().unwrap_or_else(PoisonError::into_inner);
+		let at = changes.count % changes.keys.len();
+		changes.keys[at] = key;
+		changes.count = changes.count.wrapping_add(1);
+	}
+
+	/// Snapshot before judging, never holding this lock while consulting a group.
+	#[cfg(feature = "async")]
+	pub(super) fn changes(&self) -> Changes {
+		*self.loosened.lock().unwrap_or_else(PoisonError::into_inner)
 	}
 
 	/// The track's reads parked on their drift budget.

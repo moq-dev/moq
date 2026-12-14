@@ -229,6 +229,40 @@ fn transmitted_bytes_counts_only_beside_a_wire() {
 	assert_eq!((row.presence.sent_bytes, row.presence.transmitted_bytes), (12, Some(5)));
 }
 
+#[kio::test]
+async fn outcomes_follow_the_final_label_and_end_once() {
+	let registry = test_stats();
+	let label = Path::from_static("room");
+	let handle = registry.tier(Tier::default());
+	let mut outcomes = registry.outcomes(&label).unwrap();
+	let endpoint = Endpoint::new("/live", "quic");
+	drop(handle.session(SessionInfo::new(&label)));
+	let session = handle.session(SessionInfo::new(Path::empty()).with_endpoint(endpoint.clone()));
+	let clone = session.clone();
+	session.retag(Tier::default(), &label);
+	session.end(&crate::Error::IdleTimeout);
+	drop(session);
+	let noop = kio::Waiter::noop();
+	assert!(outcomes.poll_next(&noop).is_pending());
+	kio::clock::sleep(std::time::Duration::from_millis(250)).await;
+	drop(clone);
+	let std::task::Poll::Ready(Outcome::Failed {
+		reason,
+		duration_ms,
+		endpoint: got,
+		..
+	}) = outcomes.poll_next(&noop)
+	else {
+		panic!("missing abnormal end")
+	};
+	assert_eq!(reason, Failure::IdleTimeout);
+	assert_eq!(duration_ms, 250);
+	assert_eq!(got, Some(endpoint));
+	assert!(outcomes.poll_next(&noop).is_pending());
+	drop(outcomes);
+	assert!(registry.shared.as_ref().unwrap().outcomes.lock().is_empty());
+}
+
 #[test]
 fn outcomes_survive_clones_tier_changes_and_pruning() {
 	let stats = test_stats();

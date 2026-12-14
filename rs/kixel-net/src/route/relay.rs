@@ -584,8 +584,16 @@ pub(super) struct Queued<I, A> {
 	/// Whether the neighbour held each change's claim before it, for a [`Msg::Claims`]
 	/// or [`Msg::Announce`], or the route before it, for a [`Msg::Route`].
 	pub existed: Held,
-	/// An [`Msg::Edited`] at which both sides drop every route.
-	pub cleared: bool,
+	/// What both sides drop at this edit.
+	pub clear: Clear,
+}
+
+#[derive(Clone, Debug)]
+#[cfg_attr(test, derive(Hash))]
+pub(super) enum Clear {
+	None,
+	Routes,
+	Prefixes(Vec<Path>),
 }
 
 impl<I, A> Queued<I, A> {
@@ -593,7 +601,7 @@ impl<I, A> Queued<I, A> {
 		Self {
 			msg,
 			existed: Held::Uniform(false),
-			cleared: false,
+			clear: Clear::None,
 		}
 	}
 }
@@ -1468,17 +1476,17 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		if routing && !is_empty && !whole {
 			return Err(Error::Partial);
 		}
-		let queued = Queued {
-			cleared: routing && !was_empty && is_empty,
-			..Queued::new(Msg::Edited)
-		};
-		self.out.push((peer, queued));
+		let mut edited = Queued::new(Msg::Edited);
 		let state = self.peers.get_mut(&peer).expect("a neighbour");
 		for prefix in &edit.remove {
 			state.asks.remove(prefix);
 		}
 		state.asks.extend(adding);
 		if routing {
+			if !was_empty && is_empty {
+				edited.clear = Clear::Routes;
+			}
+			self.out.push((peer, edited));
 			match (was_empty, is_empty) {
 				(true, false) => {
 					self.routing.insert(peer);
@@ -1518,6 +1526,10 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			}
 			self.unask(prefix, peer);
 		}
+		if !edit.remove.is_empty() {
+			edited.clear = Clear::Prefixes(edit.remove);
+		}
+		self.out.push((peer, edited));
 		let added = edit.add;
 		for prefix in &added {
 			let askers = self.askers.entry(prefix.clone()).or_default();
@@ -2945,6 +2957,14 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	pub fn pick(&self, (path, identity): &Broadcast<I>) -> Option<NodeName> {
 		let tier = self.tier(path, identity, ancestors(path).rev());
 		self.resolve(identity, &tier, |_, _| true).map(|(origin, ..)| origin)
+	}
+
+	/// Whether [`Self::pick`] fails a request for `broadcast` because no claim of its
+	/// known tier is available, as when a newer epoch no route reaches outranks the rest,
+	/// rather than because it knows no claim of the tier.
+	pub(crate) fn blocks(&self, (path, identity): &Broadcast<I>) -> bool {
+		let tier = self.tier(path, identity, ancestors(path).rev());
+		!tier.is_empty() && self.resolve(identity, &tier, |_, _| true).is_none()
 	}
 
 	/// As [`Self::pick`], for a request `asker` sent: the closest claim of the tier among

@@ -1767,3 +1767,126 @@ test("a held request is unwanted once a newer epoch wins", async () => {
 	serving.close();
 	origin.close();
 });
+
+for (const full of [false, true]) {
+	test(`a request ranks a cheaper peer before asking a local claim (full: ${full})`, async () => {
+		const origin = new Producer();
+		const wire = wireOf(origin);
+		const path = Path.from("pipe/u/job");
+		const prefix = Path.from("pipe/u");
+		const local = origin.claim(prefix, { cost: 1000n });
+		const source = new BroadcastProducer();
+		const heard: string[] = [];
+		const serve = async (claim: Claim, name: string) => {
+			for await (const job of claim.requested()) {
+				heard.push(name);
+				if (full && claim === local) job.reject(new StreamError(StreamCode.Unroutable));
+				else job.serve(source.consume());
+			}
+		};
+		const serving = serve(local, "local");
+		const snapshots: (() => void)[] = [];
+		const stop = wire.interests((head, wanted) => {
+			if (wanted) snapshots.push(wire.snapshot(head));
+		});
+		const request = origin.request(path);
+		await settle();
+		expect(heard).toEqual([]);
+		const peer = wire.receive(prefix, { identity: Identity.random(), cost: 0n, claimed: true });
+		const remote = serve(peer, "peer");
+		await settle();
+		expect(heard).toEqual([]);
+		for (const land of snapshots) land();
+		expect((await request.broadcast()).identity).toBe(peer.identity);
+		expect(heard).toEqual(["peer"]);
+		request.close();
+		stop();
+		peer.close();
+		local.close();
+		await Promise.all([serving, remote]);
+		source.close();
+		origin.close();
+	});
+}
+
+test("only unpinned requests wait for all covering snapshots, even on a shared broadcast", async () => {
+	const origin = new Producer();
+	const path = Path.from("room/audio");
+	const route = origin.route(path);
+	const wire = wireOf(origin);
+	const first = wire.snapshot(Path.empty());
+	const last = wire.snapshot(Path.from("room"));
+	const unrelated = wire.snapshot(Path.from("elsewhere"));
+	const waiting = origin.request(path);
+	const pinned = origin.request(path, { identity: route.identity });
+	expect(pinned.active.peek()?.identity).toBe(route.identity);
+	first();
+	await settle();
+	expect(waiting.active.peek()).toBeUndefined();
+	last();
+	expect((await waiting.broadcast()).identity).toBe(route.identity);
+	const synced = origin.request(path);
+	expect(synced.active.peek()?.identity).toBe(route.identity);
+	unrelated();
+	for (const handle of [waiting, pinned, synced, route]) handle.close();
+	origin.close();
+});
+
+test("a local claim arriving during discovery waits for sync and skips cancelled requests", async () => {
+	const origin = new Producer();
+	const land = wireOf(origin).snapshot(Path.from("room"));
+	const cancelled = origin.request(Path.from("room/cancelled"));
+	const waiting = origin.request(Path.from("room/live"));
+	const claim = origin.claim(Path.from("room"));
+	const source = new BroadcastProducer();
+	const heard: string[] = [];
+	const serving = (async () => {
+		for await (const job of claim.requested()) {
+			heard.push(job.path);
+			job.serve(source.consume());
+		}
+	})();
+	await settle();
+	expect(heard).toEqual([]);
+	cancelled.close();
+	land();
+	await waiting.broadcast();
+	expect(heard).toEqual(["room/live"]);
+	waiting.close();
+	claim.close();
+	await serving;
+	source.close();
+	origin.close();
+});
+
+test("closing the origin ends a request waiting on discovery", async () => {
+	const origin = new Producer();
+	const land = wireOf(origin).snapshot(Path.empty());
+	const request = origin.request(Path.from("room"));
+	const abort = new Error("origin stopped");
+	origin.close(abort);
+	expect(await request.closed).toBe(abort);
+	request.close();
+	land();
+});
+
+test("a new snapshot delays a retry but not an answer already in flight", async () => {
+	const origin = new Producer();
+	const path = Path.from("room");
+	const claim = origin.claim(path);
+	const answering = origin.request(path);
+	const job = defined((await claim.requested().next()).value);
+	const other = Path.from("other");
+	const retry = origin.request(other);
+	const land = wireOf(origin).snapshot(Path.empty());
+	const source = new BroadcastProducer();
+	job.serve(source.consume());
+	const route = origin.route(other);
+	await settle();
+	expect(answering.active.peek()?.identity).toBe(claim.identity);
+	expect(retry.active.peek()).toBeUndefined();
+	land();
+	expect((await retry.broadcast()).identity).toBe(route.identity);
+	for (const handle of [answering, retry, route, claim, source]) handle.close();
+	origin.close();
+});

@@ -19,7 +19,3 @@ Implementation guidance:
 Verify each guard catches a deliberately broken variant (missing `unzip`/broken action step, `c_char as u8`) and skips cleanly on unrelated diffs. Run `just gh check` and `just ci origin/main`.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [Fix missing unzip in .github/actions/just on Windows](/quest/0/windows-just-unzip.md) - motivating Windows action regression

@@ -40,9 +40,9 @@ pub(crate) struct Inner {
 	pub(crate) conn: RefCell<kuic::connection::Connection>,
 	/// Updated by packet ingress and egress, so readers never wake the worker to sample.
 	pub(crate) wire: moq_net::transport::Wire,
-	/// The session's probe target, read before every egress, or `None` when the congestion
-	/// controller cannot probe
-	pub(crate) probe: Option<moq_net::transport::Probe>,
+	/// The session's probe target, read before every egress and offered to moq-net while the
+	/// congestion controller probes
+	pub(crate) probe: moq_net::transport::Probe,
 	pub(crate) state: RefCell<State>,
 	/// The worker driving this connection, which anything layered on it
 	/// (the WebTransport handshake, say) runs on too.
@@ -328,6 +328,17 @@ impl Connection {
 		self.shared.conn.borrow_mut().set_limits(limits)
 	}
 
+	/// Run congestion control with controllers `factory` builds from now on; see
+	/// [`kuic::connection::Connection::set_congestion`].
+	///
+	/// moq-net reads whether the connection probes once, when a session starts: a swap after
+	/// that leaves the probe level the session advertised unchanged, though kuic ignores the
+	/// peer's probe target under a controller that doesn't probe.
+	pub fn set_congestion(&self, factory: std::sync::Arc<dyn kongest::Factory + Send + Sync>) {
+		let now = self.shared.owner.now();
+		self.shared.conn.borrow_mut().set_congestion(now, factory);
+	}
+
 	/// Wait until the peer's stale signal differs from `stale`; see
 	/// [`kuic::connection::Connection::poll_stale`].
 	pub fn poll_stale(&self, waiter: &kio::Waiter, stale: bool) -> std::task::Poll<bool> {
@@ -339,9 +350,10 @@ impl Connection {
 		self.shared.wire.clone()
 	}
 
-	/// The target this connection probes up to, or `None` when its congestion controller cannot probe.
+	/// The target this connection probes up to, or `None` while its congestion controller cannot probe.
 	pub(crate) fn probe(&self) -> Option<moq_net::transport::Probe> {
-		self.shared.probe.clone()
+		let probes = self.shared.conn.borrow().bandwidth_probes();
+		probes.then(|| self.shared.probe.clone())
 	}
 
 	/// Whether a reset still delivers its prefix to the peer's reader: the peer accepts
@@ -385,10 +397,9 @@ pub(crate) fn launch(
 	// The handshake's first datagrams arrived before this driver existed.
 	let wire = moq_net::transport::Wire::new();
 	record(&wire, &conn.stats());
-	let probe = conn.bandwidth_probes().then(moq_net::transport::Probe::new);
 	let shared = Rc::new(Inner {
 		wire,
-		probe,
+		probe: moq_net::transport::Probe::new(),
 		conn: RefCell::new(conn),
 		state: RefCell::new(State::new()),
 		owner: owner.clone(),
@@ -876,10 +887,9 @@ impl Driver {
 				))));
 			}
 			// A new target waits for the next egress: probing only resends data in flight, so it
-			// has nothing to send until a write or an ACK wakes the driver anyway.
-			if let Some(probe) = &self.shared.probe {
-				conn.set_probe_target(probe.target().as_bps() / 8);
-			}
+			// has nothing to send until a write or an ACK wakes the driver anyway. A controller
+			// that never probes ignores it.
+			conn.set_probe_target(self.shared.probe.target().as_bps() / 8);
 			// kuic encrypts the train straight into the socket's buffer.
 			// Nothing to send registers us until the application queues
 			// something; paced, the timer re-polls us. Either way the buffer

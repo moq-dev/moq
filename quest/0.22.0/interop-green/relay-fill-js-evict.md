@@ -49,5 +49,5 @@ Public API: none expected. Wire: none.
 
 ## Related
 
-- [lite-07 stream-credit fetches](/quest/0.22.0/interop-green/stream-credit-fetch.md) -
+- [lite-07 stream-credit fetches](https://github.com/moq-dev/moq/pull/11742) -
   the other lite-07 Interop break in a nearby window

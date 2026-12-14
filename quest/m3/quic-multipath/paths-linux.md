@@ -20,19 +20,19 @@ Recommended:
 
 - One socket, with the egress interface chosen per packet through the
   interface index in `IP_PKTINFO` and `IPV6_PKTINFO`, which `kuic_sock::udp`
-  already encodes as zero. It keeps
-  [one socket per relay](/quest/0.22.x/relay-one-socket.md) and needs no
+  already encodes as zero. It keeps the relay's one socket, which its
+  cluster dials already share, and needs no
   privilege, where `SO_BINDTODEVICE` needs one. Confirm the kernel honors
   it for the routing lookup before building on it.
 - Config nests under `[quic]` with typed fields (an interface and a role
   per entry), not `name=role` strings, per `AGENTS.md`. A setting the
   platform cannot honor stops startup. When a client sets `max_paths > 0` with
   a congestion controller whose `kongest::Factory::receive_timestamps` is
-  `Some(_)` (such as default `Kbr` after `/quest/0.22.x/quic-kbr-receive-ts.md`
-  lands), skip auto-enabling `receive_timestamps` on that client so default
-  `Kbr` + `max_paths > 0` does not trip the fail-loud guard that
-  `Endpoint::connect` applies to a client's config until `/quest/0.24/quic-multipath-receive-ts.md` lands; relays keep
-  `receive_timestamps` enabled on their endpoint config so single-path
+  `Some(_)` (such as `Gcc` and `Scream` after `/quest/0.24/quic-realtime.md`
+  lands), skip auto-enabling `receive_timestamps` on that client so such a
+  controller + `max_paths > 0` does not trip the fail-loud guard that
+  `Endpoint::connect` applies to a client's config until `/quest/0.24/quic-multipath-receive-ts.md` lands; a relay
+  whose controller requests them keeps `receive_timestamps` on its endpoint config so single-path
   `Conn<One>` connections keep using it while `Conn<Many>` suppresses it per
   connection.
 - The session handle follows the path lifecycle enum from the

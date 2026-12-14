@@ -72,7 +72,10 @@ describe("cea608 feed", () => {
 		feed.frame(12, text("AFTER"));
 		expect(lines(feed, 11.9)).toEqual(["SHOWN"]);
 		expect(lines(feed, 12)).toEqual([]);
-		const later = play(feed, 12.1, rollUp(1, "NEW"));
+		// A row address identifies the channel but cannot recover the missing first row.
+		const end = play(feed, 12.1, [pairs(0x14, 0x60), text("SECOND ROW"), pairs(0x14, 0x2f)]);
+		expect(lines(feed, end)).toEqual([]);
+		const later = play(feed, end, rollUp(1, "NEW"));
 		expect(lines(feed, later)).toEqual(["NEW"]);
 	});
 

@@ -34,7 +34,10 @@ pub(super) struct Eviction {
 	/// The live groups the cache let go of, by key: only the lowest between two cached groups,
 	/// so one at most per cached group and one below them all. It is still the immediate
 	/// successor of the group below it, which a read judges by and a time start past it is
-	/// not placed in (see [`TrackState::departed_above`]).
+	/// not placed in (see [`TrackState::departed_above`]). It keeps the lowest stamped group
+	/// gone up to the next cached one, so an empty departure cannot hide a stamped one above it.
+	/// A group landing again at a record's key drops that stamp with the record, which only
+	/// loosens media expiry below it until the wall clock catches up.
 	///
 	/// That bound is deliberate: keeping every departure a reader's disjoint ranges might
 	/// judge by would grow with eviction history rather than with the cache. A reader whose

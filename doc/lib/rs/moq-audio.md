@@ -151,5 +151,7 @@ call `filter::plugin::serve()` first thing when it sees that argument.
 `pipewire` and `pulseaudio` only take effect on Linux and the BSDs; elsewhere they compile to nothing, so a dependent can enable them on every platform. There, `pulseaudio` changes nothing without `capture` or `playback`. On Linux, `pipewire` always links libpipewire-0.3, since Cargo cannot make a dependency need two features.
 
 API: [docs.rs/moq-audio](https://docs.rs/moq-audio). Pair with
-[`moq-video`](/lib/rs/moq-video). The playout target `moq play` and
-`<moq-watch>` share is [audio jitter](/concept/audio-jitter).
+[`moq-video`](/lib/rs/moq-video). `moq play` and `<moq-watch>` use the same
+[audio jitter](/concept/audio-jitter) target. The browser also reuses a sibling track’s estimate on the same path
+and slows video during small delay rises. Native `moq_mux::sync` and
+`moq_audio::playout` do not yet apply those two rules.

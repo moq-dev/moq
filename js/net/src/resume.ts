@@ -527,9 +527,9 @@ interface Copy {
 	 */
 	done?: Error | number;
 	/**
-	 * When a newer group superseded every group under the bound: the newer copy's first group, or
-	 * the track's end. What the reader still lacks from it is waited for from here, for no longer
-	 * than the reader's budget.
+	 * When the budget for every group under the bound started where the serving copy holds no newer
+	 * group to judge it by: once the track ended, or for a backfill, when it was asked. Otherwise
+	 * the serving copy's groups judge it; see `Reader.#expired`.
 	 */
 	since?: Instant;
 	/** Groups still read that came from this copy, which keep a replaced copy subscribed. */
@@ -959,6 +959,9 @@ class Reader implements ResumeSource {
 	/** Read `copy` as the newest one, or at `index`, recording the properties it commits. */
 	#add(copy: Copy, index = this.#copies.length): void {
 		const { source } = copy;
+		// An arrival take can pass the peeked group, so judge the actual group before the
+		// subscriber marks it delivered. A nested front passes the verdict down to its copies.
+		hooks.superseded(copy.sub, (key) => this.#superseded(copy, key) || this.#shell.superseded(key));
 		this.#stamp(copy);
 		source.retain();
 		this.#readWhole(copy);
@@ -1571,7 +1574,6 @@ class Reader implements ResumeSource {
 		for (const replaced of this.#copies) {
 			if (replaced === copy || !replaced.replaced || replaced.until !== undefined) continue;
 			replaced.until = bound < 0n ? null : bound;
-			replaced.since = now();
 			this.#update(replaced);
 			this.#bound(replaced);
 		}
@@ -1600,12 +1602,13 @@ class Reader implements ResumeSource {
 		});
 	}
 
-	#deliverable(copy: Copy, key: bigint, delivered: Delivered): boolean {
+	#deliverable(copy: Copy, key: bigint, delivered: Delivered, ordered: boolean): boolean {
 		const end = copyEnd(copy);
 		if (end !== undefined && key >= end) return false;
 		// A range a copy placed during this read may hold a group a fold counted handed out.
 		if (delivered.unjudged(key) && this.#window().holds(key)) this.#reopenFolded(delivered);
-		return !delivered.has(key);
+		// Arrival reads already applied the verdict before hand-out, so a wider budget can undo it.
+		return !delivered.has(key) && (!ordered || !this.#superseded(copy, key));
 	}
 
 	// Whether a copy's next group, `key`, waits for the reader's window to be placed, which decides
@@ -1676,7 +1679,7 @@ class Reader implements ResumeSource {
 				// The take may pass the offered group, such as one missing its head, for a later one
 				// the window leaves out: judge the group it got.
 				const key = recv.group.start;
-				const deliverable = this.#deliverable(next, key, delivered);
+				const deliverable = this.#deliverable(next, key, delivered, ordered);
 				if (!deliverable || !this.#inWindow(key)) {
 					if (deliverable) this.#skip(next, key);
 					recv.group.close();
@@ -1716,7 +1719,7 @@ class Reader implements ResumeSource {
 				}
 				if (recv.kind === "group") {
 					const key = recv.group.start;
-					const deliverable = this.#deliverable(copy, key, delivered);
+					const deliverable = this.#deliverable(copy, key, delivered, ordered);
 					if (!deliverable || !this.#inWindow(key)) {
 						if (deliverable) this.#skip(copy, key);
 						recv.group.close();
@@ -1786,8 +1789,8 @@ class Reader implements ResumeSource {
 		return end;
 	}
 
-	hasUnreadGroup(start: bigint, end: bigint | undefined, delivered: Delivered): boolean {
-		return this.#copies.some((copy) => hooks.hasUnreadGroup(copy.sub, start, end, delivered));
+	hasUnreadGroup(start: bigint, end: bigint | undefined, delivered: Delivered, afterExpiry?: boolean): boolean {
+		return this.#copies.some((copy) => hooks.hasUnreadGroup(copy.sub, start, end, delivered, afterExpiry));
 	}
 
 	/**
@@ -2075,7 +2078,7 @@ class Reader implements ResumeSource {
 		// A copy failing is no verdict: another route or a fill may still deliver the group, and one
 		// it failed while buffered is handed out to continue through its recovery. Only a skip it
 		// failed with, or a stale verdict, says anything of the track.
-		if (dropped.failed && dropped.reason === "drop") return undefined;
+		if (dropped.reason === "drop" && (dropped.failed || copyFailed(serving))) return undefined;
 		if (dropped.start >= dropped.end) return undefined;
 		// A stale run the copy holds came from its upstream, which a new subscription may supersede.
 		const received =
@@ -2166,14 +2169,16 @@ class Reader implements ResumeSource {
 			key < (copyEnd(copy) ?? UNBOUNDED) &&
 			taking?.(key) === true &&
 			!copyFailed(copy) &&
-			hooks.holdsGroup(copy.sub, key, true)
+			hooks.holdsGroup(copy.sub, key, true) &&
+			!this.#superseded(copy, key, this.#budget())
 		);
 	}
 
-	// Whether `copy` may still feed groups: its channel has not run out, and what it holds is
-	// within the reader's budget, which ends a full budget after a newer group superseded it.
+	// Whether `copy` may still feed groups: its channel has not run out, nor a full budget passed
+	// since a drain or a backfill's ask started it (see {@link Copy.since}). Each group a switch's
+	// copy offers is judged on its own; see {@link #superseded}.
 	#feeds(copy: Copy): boolean {
-		return copy.done === undefined && !this.#expired(copy, this.#budget());
+		return copy.done === undefined && !this.#lapsed(copy, this.#budget());
 	}
 
 	// `copy` gave up `key`, a group outside the reader's window, for good: a widened window asks
@@ -2202,7 +2207,7 @@ class Reader implements ResumeSource {
 				);
 				// At or past `admit`, it stays next, unjudged.
 				if (key === undefined || this.#waits(copy, key) || (admit !== undefined && key >= admit)) break;
-				const deliverable = this.#deliverable(copy, key, delivered);
+				const deliverable = this.#deliverable(copy, key, delivered, ordered);
 				if (deliverable && this.#inWindow(key)) {
 					// A tie goes to the newer copy, so the serving one hands out its first group and
 					// bounds the copies it replaced.
@@ -2385,7 +2390,6 @@ class Reader implements ResumeSource {
 		this.#learnEnd();
 		if (this.#closed) return false;
 		const last = this.#copies.at(-1);
-		const edge = last && hooks.latestKey(last.sub);
 		const cursor = this.#shell.cursor.peek();
 		const asking = this.#asking(delivered);
 		let asked: Copy | undefined;
@@ -2404,7 +2408,7 @@ class Reader implements ResumeSource {
 				// A group read from a copy it replaced may still continue from it.
 				if (this.#backs(copy, true, grace(Duration.millis(this.#budget())))) return true;
 			} else {
-				const retains = this.#retains(copy, delivered, edge);
+				const retains = this.#retains(copy, delivered);
 				if (retains === "wait") waits = true;
 				if (retains || copy === asked) return true;
 				// Let go with a group a walk left it to drain, which it gave up by its own verdict:
@@ -2453,38 +2457,38 @@ class Reader implements ResumeSource {
 
 	/**
 	 * How the reader still needs replaced `copy`: `"wait"` while a group the reader lacks may still
-	 * land on it, `"keep"` while it holds one unread or backs a group handed out. `edge` is the
-	 * newest group the serving copy has.
+	 * land on it, `"keep"` while it holds one unread or backs a group handed out.
 	 */
-	#retains(copy: Copy, delivered: Delivered, edge: bigint | undefined): "wait" | "keep" | undefined {
+	#retains(copy: Copy, delivered: Delivered): "wait" | "keep" | undefined {
 		// Until the first group read, no cached copy needs to be retained.
 		if (!this.#groupsRead) return undefined;
 		// An incumbent not yet bounded may still feed a group the new copy never has.
 		if (copy.until === undefined && copy.done === undefined) return "wait";
 		const end = copyEnd(copy);
-		// Superseded once the serving copy has a group past the bound.
-		if (copy.since === undefined && end !== undefined && edge !== undefined && edge >= end) copy.since = now();
 		const budget = this.#budget();
 		// One whose wire names every start waits for it to, however long that takes.
 		const wait = hooks.provenTrack(copy.sub) ? undefined : grace(Duration.millis(budget));
-		// What is under the bound is past the reader's budget a full budget after a newer group
-		// superseded it, landed or not.
-		if (copy.done === undefined && end !== undefined && !this.#expired(copy, budget)) {
+		// A stale cap ends the wait for gaps. Late arrivals can still age one another.
+		if (copy.done === undefined && end !== undefined && !this.#lapsed(copy, budget)) {
+			const expired = this.#expired(copy, end, budget);
 			const cursor = this.#shell.cursor.peek();
-			// From where it was asked to start, or else from what it first got. A backfill owes what
-			// the reader's window hands out below its floor too.
-			const start = copy.backfill ? cursor.start : max(cursor.start, copy.floor ?? 0n);
-			const floor = copy.floor !== undefined;
-			// A group still to land in the reader's window is waited for, as a gap is, but not one a
-			// copy declared skipped: its publisher never produced it, so no route will.
-			const lands = (run: { start: bigint; end: bigint }) =>
-				runGaps(this.skippedIn(run.start, run.end), run.start, run.end).some((open) =>
-					hooks.mayLand(copy.sub, { ...open, floor, grace: wait, delivered }),
-				);
-			if (this.#window().runs(start, end).some(lands)) return "wait";
-			const owes = copy.fills ? this.#fillOwes(copy, start, end, delivered) : undefined;
-			if (owes === "wait") return "wait";
-			if (owes === "keep" || hooks.hasUnreadGroup(copy.sub, cursor.start, end, delivered)) return "keep";
+			if (!expired) {
+				// From where it was asked to start, or else from what it first got. A backfill owes what
+				// the reader's window hands out below its floor too.
+				const start = copy.backfill ? cursor.start : max(cursor.start, copy.floor ?? 0n);
+				const floor = copy.floor !== undefined;
+				// A group still to land in the reader's window is waited for, as a gap is, but not one a
+				// copy declared skipped: its publisher never produced it, so no route will.
+				const lands = (run: { start: bigint; end: bigint }) =>
+					runGaps(this.skippedIn(run.start, run.end), run.start, run.end).some((open) =>
+						hooks.mayLand(copy.sub, { ...open, floor, grace: wait, delivered }),
+					);
+				if (this.#window().runs(start, end).some(lands)) return "wait";
+				const owes = copy.fills ? this.#fillOwes(copy, start, end, delivered) : undefined;
+				if (owes === "wait") return "wait";
+				if (owes === "keep") return "keep";
+			}
+			if (hooks.hasUnreadGroup(copy.sub, cursor.start, end, delivered, expired)) return "keep";
 		}
 		// Until the serving copy holds a group, a failure of it serves this one again; see #revert.
 		// Only after a group still to land is waited for, so a clean end of the serving copy
@@ -2499,7 +2503,8 @@ class Reader implements ResumeSource {
 			return "keep";
 		}
 		if (copy.lease > 0) return "keep";
-		const lands = !this.#expired(copy, wait?.asMillis() ?? Number.POSITIVE_INFINITY);
+		const gracePeriod = wait?.asMillis() ?? Number.POSITIVE_INFINITY;
+		const lands = !this.#lapsed(copy, gracePeriod) && (end === undefined || !this.#expired(copy, end, gracePeriod));
 		return this.#backs(copy, lands, wait) ? "keep" : undefined;
 	}
 
@@ -2605,10 +2610,38 @@ class Reader implements ResumeSource {
 	}
 
 	/**
-	 * Whether `within` passed since `copy` was superseded; see {@link Copy.since}. Arms a wakeup
-	 * for then, so a read waiting on the copy looks again.
+	 * Whether group `key`, which `copy` offers, fell behind on the serving copy, once a switch
+	 * replaced `copy` and it has no eligible successor under its bound: the reader's next group past
+	 * it is then the serving copy's, which `copy` never gets, so nothing there ages it out. One past
+	 * it on `copy` is its successor, which `copy`'s own reads judge it by, as one track's would.
+	 * Judged within the reader's window and cap, under its budget for `key`, or `within`
+	 * milliseconds when given. A backfill is judged by {@link #lapsed} alone: it fills groups under
+	 * the serving copy's resume point, which that copy's groups would judge stale before they land.
+	 * Mirrors the Rust `Copy::superseded`.
 	 */
-	#expired(copy: Copy, within: number): boolean {
+	#superseded(copy: Copy, key: bigint, within?: number): boolean {
+		if (!copy.replaced || copy.fills) return false;
+		if (hooks.hasSuccessor(copy.sub, key, copyEnd(copy) ?? UNBOUNDED)) return false;
+		return this.#staleOnServing(copy, key, within);
+	}
+
+	#staleOnServing(copy: Copy, key: bigint, within?: number): boolean {
+		const serving = this.#copies.at(-1);
+		if (!serving || serving === copy) return false;
+		const stale = hooks.staleAt(serving.sub, key, undefined, this.within);
+		return within === undefined ? stale.expired() : (stale.aged?.(within) ?? stale.expired());
+	}
+
+	/** Whether the serving copy aged out the last possible group under this cap. */
+	#expired(copy: Copy, end: bigint, within: number): boolean {
+		return copy.replaced && !copy.fills && end > 0n && this.#staleOnServing(copy, end - 1n, within);
+	}
+
+	/**
+	 * Whether `within` passed since {@link Copy.since} started `copy`'s budget. Arms a wakeup for
+	 * then, so a read waiting on the copy looks again.
+	 */
+	#lapsed(copy: Copy, within: number): boolean {
 		if (copy.since === undefined) return false;
 		// Plain nanoseconds: an unenforced budget is infinite, which no Duration holds.
 		const at = copy.since.since(Instant.ZERO).asNanos() + within * 1_000_000;
@@ -2796,6 +2829,12 @@ class Reader implements ResumeSource {
 			this.route.skips.changed.changed(once),
 		);
 		for (const copy of this.#copies) disposes.push(hooks.groupChanged(copy.sub, once));
+		// What a replaced copy holds ages on the serving copy (see #superseded), which a let-go waits on.
+		const serving = this.#copies.at(-1);
+		if (serving && this.#copies.some((copy) => copy !== serving && copy.replaced && !copy.fills)) {
+			for (const signal of hooks.staleAt(serving.sub, 0n, undefined, this.within).changed)
+				disposes.push(signal.changed(once));
+		}
 		return dispose;
 	}
 
@@ -2947,10 +2986,10 @@ class Reader implements ResumeSource {
 		return max(copies, this.route.skips.skippedBelow(key));
 	}
 
-	/** Whether a route's copy serves the reader now. */
-	serving(): boolean {
+	/** The route's subscriber serving the reader now, if any. */
+	serving(): track.Subscriber | undefined {
 		this.sync();
-		return this.#serving() !== undefined;
+		return this.#serving()?.sub;
 	}
 
 	/**

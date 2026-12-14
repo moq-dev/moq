@@ -79,7 +79,7 @@ class BroadcastState {
 
 // A new track of the broadcast, caching into its pool: its metadata copy when `meta`.
 function createProducer(state: BroadcastState, name: string, meta = false): track.Producer {
-	const producer = hooks.pendingTrack(name);
+	const producer = hooks.pendingTrack(name, state.closed);
 	hooks.poolTrack(producer, state.pool);
 	if (meta) hooks.metaTrack(producer);
 	return producer;

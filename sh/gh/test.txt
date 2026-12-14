@@ -18,6 +18,7 @@ python3 sh/gh/gst-formula.test.py
 python3 sh/changed.test.py
 python3 sh/large-files.test.py
 python3 sh/migrate.test.py
+python3 sh/shell.test.py
 python3 sh/text.test.py
 python3 sh/coverage-tables.test.py
 python3 sh/tlc.test.py
@@ -37,7 +38,7 @@ sh/api-diff/breaks.test.sh
 python3 sh/api-diff/scope.test.py
 python3 sh/api-diff/reexports.test.py
 python3 sh/gh/ffi.test.py
-bun test ./sh/gh/ffi.test.ts ./sh/gh/cpp.test.ts ./sh/gh/publish.test.ts
+bun test ./sh/gh/ffi.test.ts ./sh/gh/publish.test.ts
 python3 sh/rs/package-rename.test.py
 python3 sh/kt/gradle.test.py
 python3 infra/maven/upload.test.py

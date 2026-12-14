@@ -13,7 +13,7 @@ Decided 2026-12-10 (maintainer, `/quest-plan` feature audit): ✅ delete `previe
 Steps:
 - Delete `js/publish/src/preview-transcode.ts` and `js/publish/src/preview-transcode.test.ts`.
 - Narrow `Mode` in `js/publish/src/preview.ts` to `"none" | "source"`, drop the `encoder` input on `RendererInput` if unused elsewhere, and remove `"encoded"` mode handling from `js/publish/src/element.ts`, `js/publish/src/ui/`, `demo/web/`, and `doc/lib/js/publish.md`.
-- Document the breaking removal in `BREAKING.md` / `js/publish/MIGRATE.md`.
+- Document the breaking removal in the PR’s `## Impact` section for the 0.23 cut’s `js/publish/MIGRATE.md`.
 - Run `just js check` and `bun test` in `js/publish`.
 
 Public API: breaking removal of `"encoded"` from `@moq/publish` preview `Mode` (and `RendererInput.encoder` if unused). Wire: none.

@@ -15,7 +15,7 @@ use super::args::Args;
 use super::output::{Output, Sink};
 use super::playback::{Half, Kind, Playback, Running, Switch, Track, joined};
 use super::timeline::Playhead;
-use super::video::Video;
+use super::video::{Picture, Video};
 use super::window::Event;
 use moq_mux::sync::Producer as Presentation;
 
@@ -31,7 +31,7 @@ pub(super) struct Media<O: Output> {
 	pub(super) origin: moq_net::origin::Consumer,
 	pub(super) broadcast: String,
 	pub(super) args: Args,
-	pub(super) video: Arc<Mutex<VecDeque<moq_video::Frame>>>,
+	pub(super) video: Arc<Mutex<VecDeque<Picture>>>,
 	pub(super) presentation: Presentation,
 	/// What the speaker is sounding, for `--metrics`.
 	pub(super) playhead: Playhead,

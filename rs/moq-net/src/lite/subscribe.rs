@@ -1021,7 +1021,7 @@ pub enum RangeEdit {
 pub(crate) struct LiveRanges {
 	version: Version,
 	next: u64,
-	live: std::collections::BTreeMap<u64, Range>,
+	live: crate::util::ById<Range>,
 	/// The live ranges counted by policy, highest first, so [`Self::top`] costs no walk.
 	policies: std::collections::BTreeMap<(std::cmp::Reverse<i8>, std::cmp::Reverse<Order>), usize>,
 	/// The bytes the live ranges take on the wire, held to what one SUBSCRIBE carries.
@@ -1253,7 +1253,7 @@ impl LiveRanges {
 		};
 		// Asking for nothing is refused like a SUBSCRIBE that does, and a set no SUBSCRIBE
 		// could carry like one too large to send.
-		if self.live.is_empty() {
+		if self.live.len() == 0 {
 			return Err(DecodeError::InvalidSubscribeLocation);
 		}
 		if self.size > super::message::MAX_MESSAGE_SIZE {
@@ -1301,7 +1301,7 @@ impl LiveRanges {
 			// Replaced ranges take fresh Range IDs, so nothing said of the old ones applies.
 			let ranges: Vec<Range> = ranges.iter().map(|(_, range)| *range).collect();
 			if !self.live.values().eq(&ranges) {
-				self.live.clear();
+				self.live = Default::default();
 				self.policies.clear();
 				self.size = 0;
 				self.add(ranges.iter().copied());
@@ -1314,7 +1314,7 @@ impl LiveRanges {
 			*wanted.entry(*wanted_range).or_default() += 1;
 		}
 		let mut remove = Vec::new();
-		for (&id, range) in &self.live {
+		for (&id, range) in self.live.iter() {
 			match wanted.get_mut(&(key_of(id), *range)) {
 				Some(count) if *count > 0 => *count -= 1,
 				_ => remove.push(id),

@@ -226,6 +226,50 @@ fn a_debt_folds_over_what_the_reader_gave_up_beside_it() {
 	assert!(!record.told(3), "a key nothing settled stops the fold");
 }
 
+/// A reader that reports what it gave up, as a drop poll does, settles such a run only once
+/// it reported it: a debt folding over it first would leave its wire never told.
+#[test]
+fn a_debt_stops_at_what_a_reporting_reader_gave_up_unreported() {
+	struct GivenUp(Range<u64>);
+	impl Beside for GivenUp {
+		fn runs(&self) -> u64 {
+			1
+		}
+		fn given_up_end(&self, key: u64) -> Option<u64> {
+			self.0.contains(&key).then_some(self.0.end)
+		}
+		fn next_held(&self, key: u64) -> Option<u64> {
+			(self.0.end > key).then_some(self.0.start.max(key))
+		}
+		fn forget(&mut self, _folded: Range<u64>) {}
+	}
+	let reporting = || Standing {
+		reports: true,
+		..Standing::default()
+	};
+	let (pool, track) = account();
+	let mut record = Record::default();
+	let mut beside = GivenUp(1..2);
+	record.delivered.insert(0);
+	record.delivered.insert(2);
+	record.reported.insert(3..4, Report::Final);
+	record.delivered.insert(4);
+	record.settle(|| track.clone(), &mut beside, reporting());
+	owe(&track, pool.used());
+	record.settle(|| track.clone(), &mut beside, reporting());
+	assert!(record.told(0), "what it handed out below folds");
+	assert!(!record.told(1), "the run it has yet to report stops the fold");
+	assert!(
+		record.told(2) && record.told(4),
+		"the settled stretch above still compacts"
+	);
+	assert_eq!(
+		record.report(1..2, &Hole::Skip, false),
+		Some(1..2),
+		"and is reported after"
+	);
+}
+
 /// A debt that needs a run this reader was promised, one given up and not reported yet or
 /// a run above one, never ends it, at any capacity: the run is owed for a moment, and
 /// what is final below it still folds.
@@ -1010,6 +1054,7 @@ fn retire_skips_wide_withdrawable_report_in_one_step() {
 			ranges: Some(std::borrow::Cow::Owned(Cover::new(std::iter::once(
 				wide_end + 20..=wide_end + 20,
 			)))),
+			reports: false,
 		},
 	);
 	assert_eq!(
@@ -1071,6 +1116,7 @@ fn fresh_tail_skip_proofs_compact_before_expiring() {
 				handed: Some(key),
 				held: None,
 				ranges: None,
+				reports: false,
 			},
 			Some(&skips),
 		);
@@ -1123,6 +1169,7 @@ fn late_skip_proofs_compact_on_the_full_scan() {
 				handed: Some(key),
 				held: None,
 				ranges: None,
+				reports: false,
 			},
 			Some(&skips),
 		);

@@ -53,6 +53,41 @@ function lines(caption: Caption): [number, string][] {
 
 const white = (text: string): Span => ({ text, color: "white", italic: false, underline: false });
 
+describe("cold join", () => {
+	it("skips a partial pop-on swap and accepts the next cue without ENM or RCL", () => {
+		const decoder = new Decoder("CC1");
+		expect(feed(decoder, PAC15, text("SECOND ROW"), EOC)).toBe(false);
+		expect(lines(decoder.caption())).toEqual([]);
+		feed(decoder, PAC15, text("FULL"), EOC);
+		expect(lines(decoder.caption())).toEqual([[15, "FULL"]]);
+	});
+
+	it("starts a clean pop-on cue at ENM or RCL", () => {
+		for (const start of [ENM, RCL]) {
+			const decoder = new Decoder("CC1");
+			feed(decoder, PAC15, text("PARTIAL"), start, PAC15, text("NEW"), EOC);
+			expect(lines(decoder.caption())).toEqual([[15, "NEW"]]);
+		}
+	});
+
+	it("starts a fresh roll-up line at CR without a window command", () => {
+		const decoder = new Decoder("CC1");
+		feed(decoder, PAC15, text("PARTIAL"), CR, text("ONE"), CR, text("TWO"));
+		expect(lines(decoder.caption())).toEqual([
+			[14, "ONE"],
+			[15, "TWO"],
+		]);
+	});
+
+	it("paints from RDC without saving earlier text for a later swap", () => {
+		const decoder = new Decoder("CC1");
+		feed(decoder, PAC15, text("PARTIAL"), RDC, text("NEW"));
+		expect(decoder.caption().rows).toEqual([{ row: 15, indent: 0, spans: [white("NEW")] }]);
+		feed(decoder, EOC);
+		expect(lines(decoder.caption())).toEqual([]);
+	});
+});
+
 describe("pop-on", () => {
 	it("loads off screen and shows on EOC", () => {
 		const decoder = new Decoder("CC1");

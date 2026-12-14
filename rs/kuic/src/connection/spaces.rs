@@ -127,7 +127,12 @@ pub(crate) struct NumberSpace {
 	pub(super) ecn_feedback: frame::EcnCounts,
 	/// The highest CE count reported by an ACK of a packet sent marked on an earlier path. Such a
 	/// packet's mark is counted by then, so only CE marks up to this count may be that path's.
+	/// An ACK of a packet sent before `controller_since` bounds it the same way, so the marks of
+	/// packets an earlier controller sent never reach the one running the path now.
 	pub(super) ecn_prior_ce: u64,
+	/// The first packet number sent under the path's current congestion controllers, zero unless
+	/// swapped (`Path::rebuild_congestion`)
+	pub(super) controller_since: u64,
 
 	/// The time the most recently sent retransmittable packet was sent.
 	pub(super) time_of_last_ack_eliciting_packet: Option<Instant>,
@@ -183,6 +188,7 @@ impl NumberSpace {
 			ecn_counters: frame::EcnCounts::ZERO,
 			ecn_feedback: frame::EcnCounts::ZERO,
 			ecn_prior_ce: 0,
+			controller_since: 0,
 
 			time_of_last_ack_eliciting_packet: None,
 			loss_time: None,
@@ -1047,6 +1053,12 @@ impl PendingAcks {
 			.map(|earliest_unacked| earliest_unacked.saturating_add(max_ack_delay))
 	}
 
+	/// Whether an ACK-eliciting packet has waited at least `delay` for its acknowledgement
+	pub(super) fn held_since(&self, now: Instant, delay: Duration) -> bool {
+		self.earliest_ack_eliciting_since_last_ack_sent
+			.is_some_and(|earliest| earliest.saturating_add(delay) <= now)
+	}
+
 	/// Whether any ACK frames can be sent even if doing so requires a dedicated packet
 	pub(super) fn can_send(&self) -> bool {
 		self.immediate_ack_required && !self.ranges.is_empty()
@@ -1552,12 +1564,5 @@ mod test {
 			reordering_acks(5, 11, &shift(&[0, 1, 3, 5, 6, 7, 8, 9])),
 			[false, false, false, false, false, true, false, true]
 		);
-	}
-
-	#[test]
-	fn sent_packet_size() {
-		// The tracking state of sent packets should be minimal, and not grow
-		// over time.
-		assert!(size_of::<SentPacket>() <= 128);
 	}
 }

@@ -3174,8 +3174,7 @@ impl Producer {
 	/// timescale, returning the [`Finished`] group: no more frames can be written, but it can
 	/// still be read or aborted.
 	///
-	/// A finished group's own end bounds how long it stays fresh, so the last group of a
-	/// paused or finished track ages out without a successor (see
+	/// Once superseded, the group ages in media time from `end` (see
 	/// [`track::Info::max_age`]). Its span, from its start to `end`, holds no other group's
 	/// start, so no successor may start before `end`. An `end` below the group's start or
 	/// below any of its frames' timestamps is [`StreamError::TimestampMismatch`], which aborts the
@@ -4072,6 +4071,9 @@ impl Handle {
 		// After the outcome exists, so a scan reading the mirror never hides a live group.
 		// The group lock admits one abort, so this is the only store.
 		self.alive.fall.store(fall as u8, Ordering::Release);
+		if fall == Fall::Abandoned {
+			self.cache.group_loosened(self.start);
+		}
 		guard.release(salvage);
 		guard.close();
 	}

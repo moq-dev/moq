@@ -1,4 +1,4 @@
-# The libFuzzer harness for every crate. `just rs fuzz <target>` drives it, and nightly.yml
+# The libFuzzer harness for every crate. `just rs fuzz <target>` drives it, and suite-weekly.yml
 # runs every target.
 #
 # Its own workspace, outside the root one: libFuzzer needs a nightly toolchain and sanitizer

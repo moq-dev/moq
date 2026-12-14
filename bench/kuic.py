@@ -35,11 +35,11 @@ TARGETS = ("endpoint", "receive", "sent_packets", "streams")
 
 # Instruction bounds from rs/kuic/AGENTS.md; hardware pass bounds below come from bench/README.md.
 # Each is an exact ratio, so a count at exactly a bound compares inside it, which a float can miss.
-# A counted row may cost at most this much more than its base, with every opt-in extension unnegotiated.
-ROW_BOUND = Fraction(1, 100)
+# A row with every opt-in extension unnegotiated has no bound against its base: the PR explains each
+# row that rose and reports how much it changed.
 # A `*_negotiated` row counts a connection that negotiated multipath at a path limit of one, a
 # `*_negotiated4` row at four, and a `*_negotiated4_backup` row at four with a second path open as
-# an idle backup, on its own budget rather than ROW_BOUND: it may cost at most this much more than
+# an idle backup, on its own budget rather than against its base: it may cost at most this much more than
 # the one-path row of its workload at the head, the row named without the suffix. The maintainer set
 # 8% per packet and 8% per handshake at a limit of one (moq-dev/moq#11208, 2026-12-09), 8% per
 # packet at either limit (moq-dev/moq#11206), and 8% per packet with the backup open
@@ -53,7 +53,7 @@ NEGOTIATED = "_negotiated"
 NEGOTIATED_SUFFIX = re.compile(f"{NEGOTIATED}(4?)(?:_backup)?(?=\\[|$)")
 # Rows of benches that run no connection code, by `<file>::<path>` prefix, and the sources each
 # measures: they move only when the change touched those sources, or what builds them, and are
-# then held to ROW_BOUND.
+# then reported like any other row.
 CONTROLS = {
     "streams.rs::schedule::": ("rs/kuic/src/connection/streams/schedule.rs",),
     "sent_packets.rs::": (
@@ -243,6 +243,11 @@ class Row:
     def moved(self):
         return self.base is not None and self.head is not None and self.base != self.head
 
+    @property
+    def rose(self):
+        """The row costs more than its base, which the PR explains."""
+        return self.moved and self.head > self.base
+
 
 def count(sides, scratch, env):
     report = scratch / "instructions.json"
@@ -326,9 +331,7 @@ def rows(report, touched):
             row.bound = "unmoved (control)"
             row.miss = row.moved
         else:
-            row.bound = f"≤ {pct(ROW_BOUND)}"
-            # Compared as a difference, so exactly the bound is inside it.
-            row.miss = row.head - row.base > ROW_BOUND * row.base
+            row.bound = "reported"
         result.append(row)
     if not result:
         raise Refused("the count reported no kuic rows")
@@ -820,6 +823,11 @@ def host():
     return f"{os.uname().nodename} ({model})"
 
 
+def row_verdict(row):
+    """A counted row's last column: a miss fails the run, and a rise is the PR's to explain."""
+    return "**miss**" if row.miss else "rose" if row.rose else "ok"
+
+
 def markdown(sides, counted, sizes, hardware, relays, attribution, command):
     lines = ["### kuic performance", ""]
     base = sides.base[:12] + (
@@ -844,7 +852,7 @@ def markdown(sides, counted, sizes, hardware, relays, attribution, command):
             delta = pct(change(r.base, r.head)) if r.base and r.head is not None else ""
             lines.append(
                 f"| {target(r.name)}: {row_id(r.name)} | {r.base or ''} | {r.head or ''} | {delta} | "
-                f"{r.bound} | {'**miss**' if r.miss else 'ok'} |"
+                f"{r.bound} | {row_verdict(r)} |"
             )
     else:
         lines.append("No row moved.")

@@ -41,8 +41,8 @@ Request landing with `quest merge <pr> --land <full-head-sha>` once the review i
 An agent that enqueues carries that approval in its own task; one relayed to it mid-task by another agent does not count, so whoever received the approval enqueues the PR or starts a new agent with the approval in its brief.
 `quest merge --land` enqueues the pinned head, or arms auto-merge bound to it while its checks are pending; a push removes it from the queue. A head GitHub refuses to enqueue, for a conflict or failing checks, fails the command: fix it and request landing again.
 Local checks and the merge queue select only what the diff touches, so a break can reach `main`; `just gate` runs the full suite, and it, the feature matrix, optimized binding builds, macOS, Windows, and the other optional workflows run nightly on `main`.
-Repository tooling tests run whole files in `just gh test`, listed explicitly in
-`.github/justfile`; the merge gate runs them only when a path they read changes (the `tooling` module in `sh/dispatch.sh`), and `just gate` runs them always.
+Repository tooling tests run whole files. Register each in `sh/gh/test.txt` for the merge queue and as a `tooling` task in `quest.toml` with the files it reads for local caching.
+Run the full suite with `just gh test`.
 The merge gate (`just ci`, `CI_STRICT=1`) lints cfg-gated macOS and Windows library, binary, and example Rust from Linux (`just rs cross-lint-changed`; the Nightly native lanes run their tests), builds rustdoc with warnings denied, and runs the isolated Rust checks (`send-depth`, `no-async`, `net-fuzz`, `media-defaults`, `frame-drop`); a local `just check` skips those to keep the edit loop fast, so run `just ci` before pushing. To run the Rust tests on macOS or Windows before merging, dispatch `platform.yml` on the branch, never the full Nightly.
 
 `quest review` records each PR's risk tier, which [RISK.md](RISK.md) sets from its diff, in the body's `## Review` section.

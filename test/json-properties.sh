@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Nightly explores fresh sequences; printed settings replay either implementation.
+# MOQ_JSON_SEED replays each runner's independent random search.
+# Paste a minimized failure into vectors/json/*-regressions.json to replay the same history in both.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 

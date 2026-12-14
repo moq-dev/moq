@@ -4,14 +4,15 @@ Real `moq-relay` processes meshed over shaped links, played through the faults a
 deployment has: a link reopening, a relay reopening every link it has, a crash, a
 publisher leaving, and a roll that drains and replaces each relay's binary, one at a
 time, between the newest release and this checkout. Publishers and readers run
-through the whole script, and every event is reported by what it cost the mesh and
+while their relay belongs to the mesh, and every event is reported by what it cost the mesh and
 its readers.
 
 The route simulator, its sweeps, and the route audit
 (`rs/moq-net/tests/integration/route_audit/`) run the same failures on mock sessions
 and mocked time; the drills (`test/drill/`) inject one fault into a relay or a pair.
-This is the only place a mesh runs with releases mixed: mid-roll, two new relays
-speak moq-lite-07 to each other and lite-06 to an old one, so one route crosses both.
+Mid-roll, a route can cross both released and checkout relays. To exercise both
+moq-lite-07 and lite-06 on that route, pass `--old-versions moq-lite-06` with a
+release that supports it.
 
 ```bash
 just test mesh-replay                          # the nightly mesh and script, 4 broadcasts per relay
@@ -39,7 +40,10 @@ On each relay, `moq-bench replay` publishes the relay's broadcasts
 (`replay/<relay>/<n>`, one single-frame group every 100ms) and another follows every
 other relay's, across every identity that serves it, the way a viewer waiting on a
 stream would. The reader writes when its groups paused or skipped, and every second
-its state, which is how a stall is told apart from a route that is gone.
+its state. Each frame carries two big-endian 64-bit integers, the group sequence
+and the publisher's Unix time in milliseconds. Only a sequence advance within the
+serving identity (or its first group) updates the arrival and production times
+(`last` and `last_produced`).
 
 ## Files
 
@@ -86,14 +90,40 @@ The script ([`script.toml`](script.toml)) is the sequence of events:
 | Key | Meaning |
 | --- | --- |
 | `start` | The build every relay starts on: `old` or `new`. |
+| `held` | Relays to leave out at startup, such as `["d"]`. Defaults to none. |
 | `down` | How long a cut link or a crashed relay stays down. Longer than the idle timeout ends the session. |
 | `quiet` | How long no route or announce message may move for the mesh to count as quiet. |
-| `settle` | The longest an event waits for quiet and for every reader to read again. |
+| `settle` | The longest an event waits for quiet and for expected routes and fresh reads. |
 | `stall` | How long a reader may read nothing and still count as fed, once it read since the fault ended. |
-| `[[events]]` | `roll` (`to = "new"` or `"old"`), `reopen-link` (`link = "a-b"`), `reopen-relay`, `kill`, `end-source` (each `relay = "c"`), with an optional `times`. An event naming no relay takes the one with the most links, and a `reopen-link` naming no link its first link every build dials. |
-| `[[known]]` | A violation a quest already owns: `check`, its `kind`, optionally the event `kind`, optionally the reader relay's `build` (`old` or `new`, for `unfed` checks) when the strand began, and the `quest`. It is reported and does not fail the run, except at the start, before any fault. |
+| `[[events]]` | `roll` (`to = "new"` or `"old"`), `reopen-link` (`link = "a-b"`), `reopen-relay`, `kill`, `end-source` (each `relay = "c"`), with an optional `times`. A single-relay fault naming no relay takes the live one with the most links, and a `reopen-link` naming no link its first link every build dials. |
+| `[[known]]` | A violation a quest already owns: `check`, its `kind`, optionally the event `kind`, optionally the reader relay's `build` (`old` or `new`, for `unfed` when the strand began or `unrouted` at observation), and the `quest`. It is reported and does not fail the run, except at the start, before any fault. |
 
-A roll drains each relay in the mesh file's order with SIGTERM and starts the other
+To grow and shrink the four-relay ring, start with `a-b-c`, join `d` and retire `a`:
+
+```toml
+held = ["d"]
+
+[[events]]
+kind = "join"
+relays = ["d"]
+build = "new"
+
+[[events]]
+kind = "remove"
+relays = ["a"]
+```
+
+Each entry in `relays` runs and settles separately, in order. The live mesh must
+stay nonempty and connected at startup and after each step. Only a held relay can
+join, on `build = "old"` or `"new"`. Its incident links to live neighbours, publisher
+and reader start then. Existing readers already follow its paths, which count only
+while it belongs to the mesh. Only a live relay can leave. Removal drains it with
+SIGTERM, withdraws it from surviving dialers' peer lists, then stops its publisher,
+reader and incident shapers. Removal is permanent. Neither event can repeat with
+`times`. Scripts with either event require builds that watch local JSON peer lists
+via `cluster.api.url`.
+
+A roll defaults to all live relays in mesh order. It drains each relay with SIGTERM and starts the other
 build on its port once it exits. Reopening a link pauses its shaper for `down`, then
 resumes it; reopening a relay pauses all of its shapers at once. A kill is SIGKILL,
 then the same build after `down`. Ending a source stops one relay's publisher,
@@ -105,18 +135,23 @@ where a new relay sits between a new one and an old one.
 
 ## What fails a run
 
-- **unfed**: once an event settles, a reader whose relay shows its live broadcast, or whose
-  follow holds it online, read nothing since the fault ended or for `stall`. `stuck` means its follow holds a
-  broadcast whose track ended and never handed out another; `starved` means it holds
-  one whose groups stopped. A reader still unfed from an earlier event, having read
-  nothing since, is reported as unfed since that event and matched against its known
-  entries, so one strand fails the run once, not again at every later event.
-- **unrouted**: at the start, before any fault, a reader's relay does not show a live
-  broadcast, so nothing behind it would be tested. A mesh starting on the new build with a link
-  marked `upstream` may hide a route, so there it is only reported, as after every other
-  event.
+At startup and after every event, each live relay must see the broadcasts of
+active publishers on every other reachable live relay. Only links dialed by the
+current builds count. A new-build dialer marks routes learned from an `upstream`
+peer. The mark travels through ordinary peers and prevents onward export to
+another upstream. Each relay exports only its cheapest route, preferring an
+unmarked route on a tie. An unpriced link costs one.
+
+- **unrouted** means an expected broadcast is missing from the relay's announcements
+  or the relay never answers. This includes broadcasts outside the `--follow` subset.
+- **unfed** means a followed, expected broadcast has no group produced at or after
+  restoration, or the last advancing group arrived more than `stall` ago. An offline
+  reader can fail both checks. A cached group produced before restoration cannot
+  prove recovery. A follow holding an ended track is `stuck`, otherwise it is
+  `starved`. A continuous stall is reported at each event and counted once against
+  the known entries of the event where it began.
 - **shown**: once an event settles, a relay still shows a broadcast whose publisher stopped.
-- **hung**: a rolled relay still had not exited 20s after its 10s drain, so the run killed it.
+- **hung**: a rolled or removed relay still had not exited 20s after its 10s drain, so the run killed it.
 - **down**: once an event settles or its `settle` runs out, a link its dialer's build
   dials holds no session, so the event never went quiet. A build that does not log
   `negotiated version=` fails every event this way.
@@ -138,8 +173,8 @@ reports and logs together with `HARNESS_KEEP=1`. For each event:
 - **Quiet**: seconds after the fault ended until the later of the last route or
   announce message and the return of every link its dialer's build dials, once those
   all hold a session and nothing more moved for `quiet`, so a reconnect's cost lands in
-  its own event; **Fed**: until every
-  reader with a route, or with a follow online, read a group sent after the fault ended.
+  its own event; **Fed**: until every expected route is visible and every
+  expected follow has read a fresh group after restoration.
 - **Announce msgs / bytes**: control messages of the `announce` class, which carries
   ROUTE, ROUTE\_END, DEAD, and DRAIN on lite-07, sent by every relay.
 - **Link bytes**: every UDP payload byte the links' shapers received either way during
@@ -157,7 +192,7 @@ reports and logs together with `HARNESS_KEEP=1`. For each event:
   whose relay and source were both outside the fault, the **longest** pause, and the
   groups **missed** within one identity.
 
-For a roll it also reports, per link of the drained relay, whether the neighbour heard a
+For a roll or removal it also reports, per link of the drained relay, whether the neighbour heard a
 GOAWAY before the link closed (DRAIN) or only saw it close (DEAD), read from the
 neighbour's log and, on the new build, its GOAWAY counter. A link the drained relay
 dialed is starred: a release that predates
