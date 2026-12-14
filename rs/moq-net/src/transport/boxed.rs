@@ -70,25 +70,27 @@ impl Session {
 		options: SendOptions<'_, Group>,
 		preempt: u32,
 	) -> Poll<Result<SendStream, Error>> {
-		let SendStream(Sender::Own(stream)) = ready!(self.poll_open_uni(open, waiter, options))? else {
-			unreachable!("a stream is listed only here");
-		};
-		let listed = Arc::new(Listed {
-			state: Mutex::new(ListedState {
-				stream,
-				group: options.group.map(|group| group.rank.clone()),
-				priority: options.priority,
-				preempt,
-				status: Status::Open,
-				waiters: Default::default(),
-			}),
-		});
-		let key = self.opens.list(&listed);
-		Poll::Ready(Ok(SendStream(Sender::Listed(Listing {
-			listed,
-			lines: self.opens.clone(),
-			key: Some(key),
-		}))))
+		open.poll(&self.opens, Dir::Uni, waiter, &options, |waiter| {
+			let SendStream(Sender::Own(stream)) = ready!(self.inner.session.poll_open_uni(waiter, options))? else {
+				unreachable!("a stream is listed only here");
+			};
+			let listed = Arc::new(Listed {
+				state: Mutex::new(ListedState {
+					stream,
+					group: options.group.map(|group| group.rank.clone()),
+					priority: options.priority,
+					preempt,
+					status: Status::Open,
+					waiters: Default::default(),
+				}),
+			});
+			let key = self.opens.list(&listed);
+			Poll::Ready(Ok(SendStream(Sender::Listed(Listing {
+				listed,
+				lines: self.opens.clone(),
+				key: Some(key),
+			}))))
+		})
 	}
 
 	/// The session's open group streams, the lowest ranked first.

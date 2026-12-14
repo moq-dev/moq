@@ -20,11 +20,17 @@
 //! never returns can tell a slow return from none: see [`Stall`].
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::Poll;
 use std::time::Duration;
+
+mod cursor;
+pub(crate) use cursor::{Admit, Cursor};
+
+#[cfg(test)]
+mod model;
 
 use super::boxed;
 use super::poll::SendOptions;
@@ -46,7 +52,7 @@ pub(super) enum Dir {
 /// one that took credit longest ago goes first. A group's stream priority orders only its own
 /// streams, so a subscription whose groups are numbered higher, say from a clock, never
 /// starves another of the same priority.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Rank {
 	Grouped {
 		group: i64,
@@ -103,27 +109,178 @@ struct Listing {
 }
 
 /// A place in line: the highest rank first, then the earliest arrival.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Key {
 	rank: Reverse<Rank>,
 	arrival: u64,
 }
 
-/// The opens waiting for credit in one direction.
-#[derive(Default)]
+/// The opens waiting for credit in one direction, ordered independently of their waiters.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct Line {
-	waiting: BTreeMap<Key, kio::WaiterList>,
+	waiting: BTreeSet<Key>,
 	arrivals: u64,
-	/// Streams reset to make room whose credit has yet to reach an open, never more than the
-	/// opens waiting: the first this many in line are owed one.
+	/// The first this many opens are already owed credit from a reset.
 	resets: usize,
-	/// The opens admitted so far: the peer's credit returning.
-	admitted: u64,
 }
 
 impl Line {
-	fn head(&self) -> Option<Key> {
-		self.waiting.keys().next().copied()
+	fn join(&mut self, rank: Rank) -> Key {
+		let key = Key {
+			rank: Reverse(rank),
+			arrival: self.arrivals,
+		};
+		self.arrivals += 1;
+		self.waiting.insert(key);
+		key
+	}
+
+	/// Leaving and moving back both pass responsibility for polling the transport to the new head.
+	fn wake_head(&self, was_head: bool) -> Option<Key> {
+		self.waiting.first().copied().filter(|_| was_head)
+	}
+
+	fn leave(&mut self, key: Key) -> Option<Key> {
+		let was_head = self.waiting.first() == Some(&key);
+		let removed = self.waiting.remove(&key);
+		debug_assert!(removed);
+		self.resets = self.resets.min(self.waiting.len());
+		self.wake_head(was_head)
+	}
+
+	/// Freeze the owed prefix for this pass. An unsuccessful reset (a concurrent finish)
+	/// discards only that candidate, leaving the same open at the front of the pass.
+	fn room(&mut self) -> Room<'_> {
+		Room {
+			owed: self.waiting.iter().skip(self.resets).peekable(),
+			resets: &mut self.resets,
+		}
+	}
+}
+
+struct Room<'a> {
+	owed: std::iter::Peekable<std::iter::Skip<std::collections::btree_set::Iter<'a, Key>>>,
+	resets: &'a mut usize,
+}
+
+impl Room<'_> {
+	/// The lowest preemptible listing and the open it would make room for.
+	fn next<T>(&mut self, open: &BTreeMap<(Rank, u64), T>) -> Option<((Rank, u64), Rank)> {
+		let (&lowest, _) = open.first_key_value()?;
+		while let Some(key) = self.owed.peek() {
+			let rank = key.rank.0;
+			if rank.preempts(lowest.0) {
+				return Some((lowest, rank));
+			}
+			// No lower priority remains. A tied group's turn cannot make it a victim,
+			// but the opening group's own oldest stream may still qualify.
+			if let Rank::Grouped { group, turn, .. } = rank {
+				let first = Rank::Grouped {
+					group,
+					turn,
+					stream: i64::MIN,
+				};
+				if let Some((&oldest, _)) = open.range((first, 0)..).next()
+					&& rank.preempts(oldest.0)
+				{
+					return Some((oldest, rank));
+				}
+			}
+			self.owed.next();
+		}
+		None
+	}
+
+	fn confirmed(&mut self) {
+		self.owed.next();
+		*self.resets += 1;
+	}
+}
+
+/// Pure credit decisions for one direction. An uncontended open never allocates a place.
+/// Only a successful transport result consumes a reset and advances the stall clock.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+struct StateMachine {
+	line: Line,
+	admitted: u64,
+}
+
+enum Request {
+	Ask(Option<Key>),
+	Wait { key: Key, wake: Option<Key> },
+}
+
+impl StateMachine {
+	fn request(&mut self, place: Option<Key>, rank: Rank) -> Request {
+		let line = &mut self.line;
+		let mut displaced = false;
+		let key = match place {
+			None if line.waiting.is_empty() => return Request::Ask(None),
+			None => line.join(rank),
+			Some(key) if key.rank.0 != rank => {
+				displaced = line.waiting.first() == Some(&key);
+				let removed = line.waiting.remove(&key);
+				debug_assert!(removed);
+				let moved = Key {
+					rank: Reverse(rank),
+					..key
+				};
+				line.waiting.insert(moved);
+				moved
+			}
+			Some(key) => key,
+		};
+		if line.waiting.first() == Some(&key) {
+			Request::Ask(Some(key))
+		} else {
+			Request::Wait {
+				key,
+				wake: line.wake_head(displaced),
+			}
+		}
+	}
+
+	fn pending(&mut self, place: Option<Key>, rank: Rank) -> Key {
+		place.unwrap_or_else(|| self.line.join(rank))
+	}
+
+	/// Complete, fail or cancel. Return the next open to wake, if any.
+	fn leave(&mut self, place: Option<Key>, opened: bool) -> Option<Key> {
+		if opened {
+			self.admitted += 1;
+			self.line.resets = self.line.resets.saturating_sub(1);
+		}
+		place.and_then(|key| self.line.leave(key))
+	}
+}
+
+/// The driver holds the direction lock from request through the transport poll and all
+/// effects, including publishing a newly opened group stream before a competing poll.
+/// The transport registers its own credit wake on Pending and must not reenter the line.
+/// A place keeps its waiter list across rank changes and loses it on every exit path.
+/// Queue wakes under the lock. Deliver them after release so wakers can poll inline.
+#[derive(Default)]
+struct Driver {
+	state: StateMachine,
+	waiters: HashMap<u64, kio::WaiterList>,
+}
+
+impl Driver {
+	fn wake(&mut self, wake: Option<Key>) {
+		if let Some(key) = wake {
+			self.waiters.get_mut(&key.arrival).expect("queued head").wake();
+		}
+	}
+
+	fn leave(&mut self, place: Option<Key>, opened: bool) {
+		let wake = self.state.leave(place, opened);
+		if let Some(key) = place {
+			self.waiters.remove(&key.arrival);
+			self.wake(wake);
+			if self.waiters.is_empty() {
+				tracing::debug!("no opens waiting in line");
+			}
+		}
 	}
 
 	/// Say that the line starts waiting for the peer's stream credit, and what the session's open
@@ -143,44 +300,14 @@ impl Line {
 			"out of the peer's stream credit: opens wait in priority order"
 		);
 	}
-
-	fn join(&mut self, rank: Rank) -> Key {
-		let key = Key {
-			rank: Reverse(rank),
-			arrival: self.arrivals,
-		};
-		self.arrivals += 1;
-		self.waiting.insert(key, kio::WaiterList::default());
-		key
-	}
-
-	/// Leave the line, waking whoever is now first so it asks the transport for credit.
-	fn leave(&mut self, key: Key) {
-		let was_head = self.head() == Some(key);
-		self.waiting.remove(&key);
-		// Never more resets owed than opens left to owe them to.
-		self.resets = self.resets.min(self.waiting.len());
-		if was_head {
-			self.wake_head();
-		}
-		if self.waiting.is_empty() {
-			tracing::debug!("no opens waiting in line");
-		}
-	}
-
-	fn wake_head(&mut self) {
-		if let Some(waiters) = self.waiting.values_mut().next() {
-			waiters.wake();
-		}
-	}
 }
 
 /// The lines of one session's opens, and the group streams it has open, shared by every task
 /// opening on it.
 #[derive(Default)]
 pub(crate) struct Lines {
-	uni: Mutex<Line>,
-	bi: Mutex<Line>,
+	uni: Mutex<Driver>,
+	bi: Mutex<Driver>,
 	listing: Mutex<Listing>,
 	/// The last turn handed to a send group, so every group's turn is its own.
 	turns: AtomicU64,
@@ -208,8 +335,7 @@ impl Lines {
 
 	/// Reset the lowest-ranked open group stream each waiting open not yet owed a reset preempts.
 	fn make_room(&self, line: &mut Line) {
-		let owed: Vec<Rank> = line.waiting.keys().skip(line.resets).map(|key| key.rank.0).collect();
-		if owed.is_empty() {
+		if line.waiting.len() == line.resets {
 			return;
 		}
 		// Read each stream outside the listing's lock, which its owner takes to leave.
@@ -223,32 +349,13 @@ impl Lines {
 			.into_iter()
 			.map(|(key, stream)| ((stream.rank(), key), stream))
 			.collect();
-		for rank in owed {
-			loop {
-				// An open that cannot preempt the lowest stream finds no lower-priority group open,
-				// which would rank lower, so only its own group's oldest stream is left to check.
-				let candidate = match (open.first_key_value(), rank) {
-					(Some((&(lowest, key), _)), _) if rank.preempts(lowest) => (lowest, key),
-					(Some(_), Rank::Grouped { group, turn, .. }) => {
-						let first = Rank::Grouped {
-							group,
-							turn,
-							stream: i64::MIN,
-						};
-						match open.range((first, 0)..).next() {
-							Some((&(oldest, key), _)) if rank.preempts(oldest) => (oldest, key),
-							_ => break,
-						}
-					}
-					_ => break,
-				};
-				let ((lowest, key), stream) = open.remove_entry(&candidate).expect("just found");
-				tracing::debug!(?lowest, waiting = ?rank, "reset a lower-ranked stream to make room");
-				if stream.preempt() {
-					self.unlist(key);
-					line.resets += 1;
-					break;
-				}
+		let mut room = line.room();
+		while let Some((candidate, rank)) = room.next(&open) {
+			let ((lowest, key), stream) = open.remove_entry(&candidate).expect("just found");
+			tracing::debug!(?lowest, waiting = ?rank, "reset a lower-ranked stream to make room");
+			if stream.preempt() {
+				self.unlist(key);
+				room.confirmed();
 			}
 		}
 	}
@@ -268,7 +375,7 @@ impl Lines {
 		self.listing.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 	}
 
-	fn line(&self, dir: Dir) -> std::sync::MutexGuard<'_, Line> {
+	fn line(&self, dir: Dir) -> std::sync::MutexGuard<'_, Driver> {
 		let line = match dir {
 			Dir::Uni => &self.uni,
 			Dir::Bi => &self.bi,
@@ -290,7 +397,7 @@ impl Open {
 	/// While the last poll left this waiting in line, how many opens its line has admitted.
 	fn admitted(&self) -> Option<u64> {
 		let (lines, dir, _) = self.place.as_ref()?;
-		Some(lines.line(*dir).admitted)
+		Some(lines.line(*dir).state.admitted)
 	}
 
 	/// Poll `open` once this is the most important open waiting for credit in `dir`, ranked by
@@ -303,82 +410,48 @@ impl Open {
 		options: &SendOptions<'_, super::boxed::Group>,
 		open: impl FnOnce(&kio::Waiter) -> Poll<Result<T, E>>,
 	) -> Poll<Result<T, E>> {
+		let _hold = kio::hold();
+		let mut driver = lines.line(dir);
 		let rank = Rank::of(options);
-		let mut line = lines.line(dir);
-		// Asked at most once a poll: an open that found no credit before joining waits its turn.
-		let mut open = Some(open);
-		let key = match self.place.take() {
-			None => {
-				// Nobody is waiting: take credit if there is any, and join the line only without it.
-				if line.waiting.is_empty()
-					&& let Some(open) = open.take()
-				{
-					if let Poll::Ready(res) = open(waiter) {
-						if res.is_ok() {
-							line.admitted += 1;
-						}
-						return Poll::Ready(took_turn(res, lines, options));
+		let place = self.place.take().map(|(owner, direction, key)| {
+			debug_assert!(Arc::ptr_eq(&owner, lines) && direction == dir);
+			key
+		});
+		let key = match driver.state.request(place, rank) {
+			Request::Ask(place) => match open(waiter) {
+				Poll::Ready(result) => {
+					driver.leave(place, result.is_ok());
+					if let (Ok(_), Some(group)) = (&result, options.group) {
+						group.take_turn(lines.next_turn());
 					}
-					Line::start(lines);
+					return Poll::Ready(result);
 				}
-				line.join(rank)
-			}
-			// A rank that moved while waiting moves the open's place, keeping its arrival.
-			Some((_, _, key)) if key.rank.0 != rank => {
-				let was_head = line.head() == Some(key);
-				let waiters = line.waiting.remove(&key).expect("an open's place stays in line");
-				let moved = Key {
-					rank: Reverse(rank),
-					arrival: key.arrival,
-				};
-				line.waiting.insert(moved, waiters);
-				if was_head && line.head() != Some(moved) {
-					line.wake_head();
+				Poll::Pending => {
+					if place.is_none() {
+						Driver::start(lines);
+					}
+					driver.state.pending(place, rank)
 				}
-				moved
+			},
+			Request::Wait { key, wake } => {
+				driver.wake(wake);
+				key
 			}
-			Some((_, _, key)) => key,
 		};
 		self.place = Some((lines.clone(), dir, key));
-
-		line.waiting
-			.get_mut(&key)
-			.expect("an open's place stays in line")
-			.register(waiter);
-		let res = match open {
-			Some(open) if line.head() == Some(key) => open(waiter),
-			_ => Poll::Pending,
-		};
-		let Poll::Ready(res) = res else {
-			if dir == Dir::Uni {
-				lines.make_room(&mut line);
-			}
-			return Poll::Pending;
-		};
-		self.place = None;
-		// Whichever open the credit reaches, a reset's credit may be the one it took.
-		if res.is_ok() {
-			line.resets = line.resets.saturating_sub(1);
-			line.admitted += 1;
+		driver.waiters.entry(key.arrival).or_default().register(waiter);
+		if dir == Dir::Uni {
+			lines.make_room(&mut driver.state.line);
 		}
-		// Whoever is next may find credit left over, or the same failure.
-		line.leave(key);
-		Poll::Ready(took_turn(res, lines, options))
+		Poll::Pending
 	}
-}
-
-/// Move an opened stream's group to the back of its priority's turns.
-fn took_turn<T, E>(res: Result<T, E>, lines: &Lines, options: &SendOptions<'_, super::boxed::Group>) -> Result<T, E> {
-	if let (Ok(_), Some(group)) = (&res, options.group) {
-		group.take_turn(lines.next_turn());
-	}
-	res
 }
 
 impl Drop for Open {
 	fn drop(&mut self) {
 		if let Some((lines, dir, key)) = self.place.take() {
-			lines.line(dir).leave(key);
+			let _hold = kio::hold();
+			lines.line(dir).leave(Some(key), false);
 		}
 	}
 }

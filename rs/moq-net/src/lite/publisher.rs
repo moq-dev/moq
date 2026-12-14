@@ -1,4 +1,5 @@
 use crate::driver::Transport;
+use crate::transport::open::{Admit, Cursor};
 use crate::transport::poll::Session as _;
 
 use crate::model::record::Report;
@@ -3924,22 +3925,6 @@ impl Steerings {
 	}
 }
 
-/// Which groups a run's cursor hands out.
-#[derive(Clone, Copy)]
-enum Admit {
-	/// None: a group waits for credit it can make room for, so the backlog waits in the cache.
-	None,
-	/// Any, in the subscription's order.
-	All,
-	/// Any, the group ranked highest by the policy it would go out at now first: one that gave
-	/// way may wait among them, or the ranges rank at more than one policy.
-	Best,
-	/// Behind a group waiting for credit it cannot make room for, ranked here: the group ranked
-	/// highest by the policy it would go out at now, if it outranks that one; see
-	/// [`TrackRun::poll_track`].
-	Above((i8, i64)),
-}
-
 /// What one lite-07 range ranks its groups by: its policy, until a group ages past its budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Steering {
@@ -4482,12 +4467,9 @@ struct TrackRun {
 	/// withholds credit. One that cannot make room gives way to a group that outranks it
 	/// (see [`Self::stuck`]).
 	opening: Option<GroupServe>,
-	/// The group waiting for credit moved where it ranks, which the track side ranks against the
-	/// cache before it may take credit.
-	rerank: bool,
-	/// A group that waited for credit gave way since the cursor last had nothing left to hand
-	/// out, so the place refills by rank rather than in the subscription's order: see
-	/// [`Self::give_way`].
+	/// Admission and re-ranking for the one place, independent of its stream and cache.
+	cursor: Cursor,
+	/// Refill by rank until the cache drains after a group gives way.
 	gave_way: bool,
 	/// The groups with a stream, serving or awaiting the acknowledgement of their FIN.
 	children: kio::Tasks<GroupServe>,
@@ -4654,7 +4636,7 @@ impl TrackRun {
 			scanned: 0..0,
 			end_sent: false,
 			opening: None,
-			rerank: false,
+			cursor: Cursor::default(),
 			gave_way: false,
 			children: kio::Tasks::new(),
 			idle: None,
@@ -5378,15 +5360,12 @@ impl TrackRun {
 		// without one, and the cursor fills its place.
 		// One that moved where it ranks, aging out of a range, is ranked anew against the cache
 		// before it may take credit.
-		if self.opening.as_mut().is_some_and(|opening| opening.poll_rank(waiter)) {
-			self.rerank = true;
-			Idle::disarm(&mut self.idle);
-		}
-		let polled = match self.rerank {
-			true => None,
-			false => (self.opening.as_mut())
-				.map(|opening| opening.poll_open(&mut self.ctx.session, self.ctx.group.as_ref(), waiter)),
-		};
+		self.rerank(waiter);
+		let polled = self
+			.opening
+			.as_mut()
+			.filter(|_| self.cursor.can_open())
+			.map(|opening| opening.poll_open(&mut self.ctx.session, self.ctx.group.as_ref(), waiter));
 		if let Some(Poll::Ready(res)) = polled {
 			// The track side takes groups again.
 			Idle::disarm(&mut self.idle);
@@ -5571,24 +5550,17 @@ impl TrackRun {
 		// outranks it, and the waiting one goes back to the cache unread. Nothing ranked lower
 		// is handed out, so none holds back one ranked higher: the backlog waits in the cache,
 		// which ages and evicts it. Behind a group that can make room, it waits there too.
-		let admit = match (&self.opening, self.stuck()) {
-			// Free credit goes to the best group too where ranges rank at more than one policy.
-			(None, _) if self.gave_way || self.ctx.steer_seen.mixed => Admit::Best,
-			(None, _) => Admit::All,
-			(Some(_), None) => Admit::None,
-			(Some(_), Some(waiting)) => Admit::Above(waiting),
-		};
+		let admit = self.stuck();
 		let polled = poll_recv_next(&mut self.track, admit, emit_boundary, waiter);
-		// With nothing left to hand out, no group that gave way waits unread.
-		if polled.is_pending() && matches!(admit, Admit::Best) {
-			self.gave_way = false;
-		}
-		// Ranked anew, the group still waiting may take credit once the cursor found no group to
-		// take its place. Not before: a drop or start answered above returns ahead of the cursor,
-		// and a boundary or a group passed over below leaves the next contender unlooked at.
-		let reranked = std::mem::take(&mut self.rerank);
-		if (reranked || forwarded) && polled.is_pending() {
-			return Poll::Ready(Ok(ControlFlow::Continue(())));
+		// A boundary or a skipped group leaves the next contender unexamined. Complete
+		// the pass only on an empty read or when we actually take the new group.
+		if polled.is_pending() {
+			if admit == Admit::Best {
+				self.gave_way = false;
+			}
+			if self.cursor.examined() || forwarded {
+				return Poll::Ready(Ok(ControlFlow::Continue(())));
+			}
 		}
 		if let Poll::Ready(res) = polled {
 			match res? {
@@ -5599,7 +5571,6 @@ impl TrackRun {
 					// the subscriber settled it for good.
 					let key = group.start;
 					if self.answer.emits_range() && self.track.record_mut().told(key) {
-						self.rerank = reranked;
 						return Poll::Ready(Ok(ControlFlow::Continue(())));
 					}
 					let Some(group) = position_group(group, &self.frames, !self.ctx.version.has_ranges()) else {
@@ -5615,7 +5586,6 @@ impl TrackRun {
 								self.drop_range(key..key + 1, &hole, writer)?;
 							}
 						}
-						self.rerank = reranked;
 						return Poll::Ready(Ok(ControlFlow::Continue(())));
 					};
 					match &mut self.answer {
@@ -5644,7 +5614,6 @@ impl TrackRun {
 					// even if trailing groups (below it) are still in flight, then
 					// keep serving them until the live edge reaches the boundary.
 					self.end_sent = true;
-					self.rerank = reranked;
 					// Lite-05/06 carry the name's datagrams on this subscription, keyed in the
 					// groups' space: the end covers the highest datagram sent, everything above
 					// the stream's own end is dropped, and no later datagram is sent. Keys below
@@ -5668,6 +5637,7 @@ impl TrackRun {
 					}
 				}
 				Recv::Finished => {
+					let reranked = self.cursor.examined();
 					// A group waiting for credit is still in flight too. One whose open this pass
 					// skipped to re-rank it gets that open now, since nothing is left to outrank it.
 					if !self.children.is_empty() || self.opening.is_some() {
@@ -6483,18 +6453,27 @@ impl TrackRun {
 		self.open(group, frame_start);
 	}
 
-	/// The rank of the group waiting for stream credit, if it cannot make room among this
-	/// subscription's streams: it ranks below every one it could take over, none included, so a
-	/// group that outranks it takes its place, while one that outranks a stream would take that
-	/// stream over now. With none of its own, it waits on other subscriptions' credit, which a
-	/// higher-ranked group may preempt where it may not. A finished stream waiting for its
-	/// acknowledgement can't be taken over, so it isn't ranked.
-	fn stuck(&self) -> Option<(i8, i64)> {
-		let waiting = self.opening.as_ref()?.rank();
-		let mut held = (self.children.iter())
+	/// Refresh the waiting rank before the open, even on a pass that would otherwise park.
+	fn rerank(&mut self, waiter: &kio::Waiter) {
+		if self.opening.as_mut().is_some_and(|opening| opening.poll_rank(waiter)) {
+			self.cursor.rerank();
+			Idle::disarm(&mut self.idle);
+		}
+	}
+
+	/// What the cursor may read given whether the waiting group is stuck. A finished
+	/// stream awaiting acknowledgement cannot be taken over, so it has no vote.
+	fn stuck(&self) -> Admit {
+		let held = self
+			.children
+			.iter()
 			.filter(|serve| serve.serving())
 			.map(GroupServe::rank);
-		held.all(|held| held > waiting).then_some(waiting)
+		self.cursor.admit(
+			self.opening.as_ref().map(GroupServe::rank),
+			held,
+			self.gave_way || self.ctx.steer_seen.mixed,
+		)
 	}
 
 	/// The live ranges covering the group at `key`, for the policy it goes out at; none when
@@ -6523,18 +6502,18 @@ impl TrackRun {
 	/// account for it as for any group never handed out. At most one group per subscription
 	/// waits for credit.
 	fn give_way(&mut self) {
-		let Some(waiting) = self.opening.take() else {
+		let Some(waiting) = self.cursor.take(&mut self.opening) else {
 			return;
 		};
 		let key = waiting.key;
 		tracing::debug!(subscribe = self.ctx.id, track = %self.ctx.track_name, key, "giving way to a higher-ranked group");
 		waiting.give_way();
+		self.gave_way = true;
 		if self.answer.emits_range() {
 			debug_assert!(!self.track.record().folded(key), "a held group stays above the fold");
 			self.track.record_mut().untell(key..key + 1);
 		}
 		self.track.give_back(key);
-		self.gave_way = true;
 	}
 
 	/// Open a group machine streaming `group` from `frame_start`, which waits for stream

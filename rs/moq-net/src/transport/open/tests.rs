@@ -143,7 +143,7 @@ fn dropping_the_head_wakes_the_next() {
 	assert!(next.woken());
 	credit.lock().unwrap().grant(1);
 	assert!(next.poll(&lines, &credit));
-	assert!(lines.line(Dir::Uni).waiting.is_empty());
+	assert!(lines.line(Dir::Uni).state.line.waiting.is_empty());
 }
 
 /// Out of credit, each waiting open resets the lowest stream below it, one reset in flight
@@ -367,4 +367,75 @@ fn tied_groups_never_reset_each_other() {
 		"a higher group priority resets a lower"
 	);
 	drop(higher);
+}
+
+/// A wake may poll inline. By then the new stream must be visible to preemption
+/// and the direction lock available to the next open, even on a failed open or drop.
+#[test]
+fn handoff_publishes_before_waking_outside_the_lock() {
+	#[derive(Default)]
+	struct Observer {
+		lines: Arc<Lines>,
+		seen: Mutex<Vec<(u64, usize)>>,
+	}
+
+	impl std::task::Wake for Observer {
+		fn wake(self: Arc<Self>) {
+			let listed = self.lines.open_streams().len();
+			let line = self.lines.uni.try_lock().expect("inline poll must not deadlock");
+			self.seen.lock().unwrap().push((line.state.admitted, listed));
+		}
+	}
+
+	let session = boxed::Session::new(crate::lite::test_transport::SinkSession::default());
+	let lines = &session.opens;
+	let seen = Arc::new(Observer {
+		lines: lines.clone(),
+		..Default::default()
+	});
+	let waiter = kio::Waiter::new(seen.clone().into());
+	let options = |priority| SendOptions { group: None, priority };
+	let mut next = Open::default();
+	let mut first = Open::default();
+	let noop = kio::Waiter::noop();
+	let mut queue = |first: &mut Open| {
+		assert!(
+			first
+				.poll(lines, Dir::Uni, &noop, &options(2), |_| Poll::<Result<(), ()>>::Pending)
+				.is_pending()
+		);
+		assert!(
+			next.poll::<(), ()>(lines, Dir::Uni, &waiter, &options(1), |_| panic!("only the head polls"))
+				.is_pending()
+		);
+	};
+	queue(&mut first);
+	assert!(matches!(
+		first.poll(lines, Dir::Uni, &noop, &options(2), |_| Poll::Ready(Err::<(), _>(()))),
+		Poll::Ready(Err(()))
+	));
+	queue(&mut first);
+	drop(first);
+	let mut first = Open::default();
+	queue(&mut first);
+	let Poll::Ready(Ok(_stream)) = session.poll_open_group(&mut first, &noop, options(2), 7) else {
+		panic!("transport grants credit");
+	};
+	assert_eq!(*seen.seen.lock().unwrap(), [(0, 0), (0, 0), (1, 1)]);
+}
+
+/// A stale listing lost the race with finish. Retry the same open against the next
+/// victim, and charge it only once the stream confirms the reset.
+#[test]
+fn failed_reset_does_not_spend_the_opens_claim() {
+	let mut line = Line::default();
+	line.join(Rank::Ungrouped { stream: 3 });
+	let mut open = BTreeMap::from([1, 2].map(|stream| ((Rank::Ungrouped { stream }, 0), ())));
+	let mut room = line.room();
+	let (stale, _) = room.next(&open).unwrap();
+	open.remove(&stale);
+	let (second, _) = room.next(&open).unwrap();
+	assert_eq!(second.0, Rank::Ungrouped { stream: 2 });
+	room.confirmed();
+	assert_eq!(line.resets, 1);
 }
