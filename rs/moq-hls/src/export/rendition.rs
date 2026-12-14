@@ -279,11 +279,16 @@ impl Media {
 		self.poll_sync(&kio::Waiter::noop(), window)
 	}
 
-	/// Register the bound broadcast's close and retain its track before new lookups are refused.
+	/// Register a sibling broadcast's close and retain its track before new lookups are refused.
 	fn poll_sync(&self, waiter: &kio::Waiter, window: &segments::Producer) -> Arc<moq_mux::Binding> {
 		let mut handle = self.handle.lock().expect("media lock poisoned");
 		if !self.lazy && handle.binding.poll_broadcast(waiter).is_ready() {
 			let _ = handle.poll_capture(&self.track, waiter);
+		}
+		// The catalog watcher already owns the lifetime of its own broadcast. Only a
+		// sibling can end independently and needs a close waiter per rendition.
+		if !self.sibling {
+			return handle.binding.clone();
 		}
 		// Closed for good: a cold claim's broadcast closing hands off to its job instead. Once
 		// `Capture::Ready` holds a broadcast, watch that captured broadcast directly so a failed
@@ -295,7 +300,7 @@ impl Media {
 					&& handle.binding.poll_closed(waiter).is_ready()
 			}
 		};
-		if self.sibling && closed {
+		if closed {
 			// End and Restart both drain only the pinned identity. Looking its path up again
 			// could serve a replacement under the old track's rows.
 			window.end();
