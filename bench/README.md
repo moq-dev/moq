@@ -1019,7 +1019,7 @@ The table includes these measurements:
 - The CSV tables the JS benchmarks and the Rust benchmark tests print. A header
   line names the columns; the time columns (`ns`, `us`, `ms`, and their
   per-operation variants such as `ns_per_frame` or `plain_ns_per_read`),
-  `size_bytes` and `peak_bytes`, `mib_per_s`, and `*_packets` and `*_messages`
+  `size_bytes`, `peak_bytes`, `wire_bytes`, `retained_bytes`, `announce_streams`, `mib_per_s`, and `*_packets` and `*_messages`
   columns are measurements, and every other column is a workload dimension in each series
   name, so print outcomes only in measured columns. The Rust benchmark tests
   (`just gh nightly rust-test` and `rust-test-apps`) run in release builds, one at a time, under

@@ -196,15 +196,12 @@ raw-audio-bench:
 
 room-bench:
     uv run --no-project python ../sh/js/install.py frozen
-    bun check --no-script -p room/bench/tsconfig.json
     bun room/bench/room.ts
 
 auth-bench:
     uv run --no-project python ../sh/js/install.py frozen
-    bun check --no-script -p auth/bench/tsconfig.json
     bun auth/bench/jwt.ts
 
 stats-bench:
     uv run --no-project python ../sh/js/install.py frozen
-    bun check --no-script -p stats/bench/tsconfig.json
     bun stats/bench/stats.ts

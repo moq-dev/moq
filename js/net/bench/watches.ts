@@ -33,7 +33,7 @@ try {
 		return metric.value * 1000;
 	};
 	console.log(
-		"protocol,shape,prefixes,readers_per_prefix,spacing_ms,streams,wire_bytes,retained_bytes,first_claim_ms,first_miss_ms,first_sync_ms,p95_sync_ms,max_sync_ms,simulated_ms,cpu_ms",
+		"protocol,shape,prefixes,readers_per_prefix,spacing_millis,announce_streams,wire_bytes,retained_bytes,first_result_ms,first_sync_ms,p95_sync_ms,max_sync_ms,simulated_ms,cpu_ms",
 	);
 	for (const prefixes of [1, 64, 1024]) {
 		for (const shape of ["empty", "live", "parent"] as const) {
@@ -59,8 +59,7 @@ try {
 							result.streams,
 							result.bytes,
 							result.retained,
-							result.claims[0],
-							result.misses[0],
+							shape === "live" ? result.claims[0] : result.misses[0],
 							result.sync[0],
 							result.sync.sort((a, b) => a - b)[Math.ceil(result.sync.length * 0.95) - 1],
 							Math.max(...result.sync),

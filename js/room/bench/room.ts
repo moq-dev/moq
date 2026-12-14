@@ -21,7 +21,7 @@ const { Room } = await import("../src/room.ts");
 // Watch logs every received catalog. Reserve stdout for CSV.
 console.debug = () => {};
 
-console.log("participants,events_per_second,presence_us_per_op,chat_us_per_op,churn_us_per_op");
+console.log("participants,events_per_second,presence_us_per_op,chat_us_per_op,churn_us_per_pair");
 for (const participants of [4, 16, 64]) {
 	for (const rate of [1, 4, 16]) {
 		const clock = new Manual();
@@ -48,6 +48,11 @@ for (const participants of [4, 16, 64]) {
 				assert(remote);
 				return remote;
 			});
+			// Deliver the initial snapshot before measuring incremental presence updates.
+			preview.update({ info: { name: "initial", typing: false } }, Time.Timestamp.unscaled(0n));
+			for (const value of await Promise.all(remotes.map((remote) => remote.out.preview.changed()))) {
+				assert.deepEqual(value, { name: "initial", typing: false });
+			}
 			let presence = 0;
 			let messages = 0;
 			let churn = 0;
@@ -55,7 +60,7 @@ for (const participants of [4, 16, 64]) {
 				await clock.advance(Duration.millis(1000 / rate));
 				const info = { name: `speaker-${i}`, typing: i % 2 === 0 };
 				const start = performance.now();
-				preview.update({ info }, Time.Timestamp.unscaled(BigInt(i)));
+				preview.update({ info }, Time.Timestamp.unscaled(BigInt(i + 1)));
 				const seen = await Promise.all(remotes.map((remote) => remote.out.preview.changed()));
 				presence += performance.now() - start;
 				for (const value of seen) assert.deepEqual(value, info);
