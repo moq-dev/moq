@@ -34,9 +34,9 @@ type Rank = (Reverse<i8>, Reverse<Order>);
 #[derive(Default)]
 pub(super) struct Ranges {
 	classes: BTreeMap<Rank, (Policy, Class)>,
-	/// With three or more policies, several higher policies can cover one run together.
-	/// Keep the index until empty so a policy coming and going never rebuilds it.
-	times: Option<Box<Times>>,
+	/// Build from the first edit: the retune that adds the third policy
+	/// must not have to replay every range already held.
+	times: Times,
 	union: OnceCell<Vec<Range>>,
 }
 
@@ -52,15 +52,7 @@ impl Ranges {
 		let (_, class) = self.classes.entry(rank).or_insert_with(|| (policy, Class::default()));
 		let moved = class.add(range);
 		let shape = (moved && !top).then(|| class.extent(range));
-		if let Some(times) = &mut self.times {
-			times.edit(range, 1);
-		} else if self.classes.len() == 3 {
-			let mut times = Box::<Times>::default();
-			for (&rank, (_, class)) in &self.classes {
-				times.seed(rank, &class.time.root);
-			}
-			self.times = Some(times);
-		}
+		self.times.edit(range, Edit::Add);
 		moved && self.visible(rank, shape)
 	}
 
@@ -78,11 +70,7 @@ impl Ranges {
 		if class.held == 0 {
 			self.classes.remove(&rank);
 		}
-		if self.classes.is_empty() {
-			self.times = None;
-		} else if let Some(times) = &mut self.times {
-			times.edit(range, -1);
-		}
+		self.times.edit(range, Edit::Remove);
 		moved && self.visible(rank, shape)
 	}
 
@@ -100,7 +88,7 @@ impl Ranges {
 	/// hide every piece and nothing below can notice. Otherwise this policy's
 	/// own output changes, whatever happens below it.
 	fn visible(&mut self, rank: Rank, shape: Option<Shape>) -> bool {
-		let mut above = self.classes.range_mut(..rank);
+		let mut above = self.classes.range(..rank);
 		let covered = match shape {
 			None => false,
 			Some(Shape::Empty) => unreachable!(),
@@ -116,11 +104,7 @@ impl Ranges {
 						.is_some_and(|budgets| budgets.range(budget..).next().is_some())
 			}),
 			Some(Shape::Time(start, end)) => {
-				if let Some(times) = &self.times {
-					above.any(|(_, (_, class))| class.open > 0) || times.covers(rank, start, end)
-				} else {
-					above.any(|(_, (_, class))| class.open > 0 || class.time.min(start, end) > 0)
-				}
+				above.any(|(_, (_, class))| class.open > 0) || self.times.covers(rank, start, end)
 			}
 		};
 		if !covered {
@@ -380,50 +364,54 @@ impl Class {
 	}
 }
 
-/// A sparse segment tree over the 64 bits of a group start. Each rank's minimum
-/// count over a node lives here, less what its ancestors already hold. Thus an
-/// edit only descends the two boundary paths, even when it covers many holes.
+/// Decompose each original span into maximal aligned intervals. Addition
+/// and removal visit exactly the same nodes, even when other spans overlap.
+/// Only the two boundary paths descend, each at most 64 bits deep.
 #[derive(Default)]
 struct Times {
-	here: BTreeMap<Rank, i64>,
+	here: BTreeMap<Rank, usize>,
 	children: Option<Box<[Times; 2]>>,
 	/// Worst of the best ranks at each start, or None if any start is uncovered.
 	worst: Option<Rank>,
 }
 
-impl Times {
-	// The treap has lost the pairing between starts and ends. Replaying its
-	// deltas in order on suffixes restores the counts, including overlaps.
-	fn seed(&mut self, rank: Rank, link: &Link) {
-		if let Some(node) = link {
-			self.seed(rank, &node.left);
-			self.shift(rank, &(node.key..=u64::MAX), node.delta, 0..=u64::MAX);
-			self.seed(rank, &node.right);
-		}
-	}
+#[derive(Clone, Copy)]
+enum Edit {
+	Add,
+	Remove,
+}
 
-	fn edit(&mut self, range: Range, delta: i64) {
+impl Times {
+	fn edit(&mut self, range: Range, edit: Edit) {
 		if let Start::Time(start) = range.start {
 			self.shift(
 				range.policy().rank(),
 				&(start..=range.end.unwrap_or(u64::MAX)),
-				delta,
+				edit,
 				0..=u64::MAX,
 			);
 		}
 	}
 
-	fn count(&self, rank: Rank) -> i64 {
-		self.here.get(&rank).copied().unwrap_or_default()
-	}
-
-	fn adjust(&mut self, rank: Rank, delta: i64) {
-		if delta != 0 {
-			let count = self.here.entry(rank).or_default();
-			*count += delta;
-			debug_assert!(*count >= 0);
-			if *count == 0 {
-				self.here.remove(&rank);
+	fn shift(&mut self, rank: Rank, span: &Span, edit: Edit, bounds: Span) {
+		#[cfg(test)]
+		tests::visit();
+		if span.start() <= bounds.start() && span.end() >= bounds.end() {
+			match edit {
+				Edit::Add => add(&mut self.here, rank),
+				Edit::Remove => remove(&mut self.here, rank),
+			};
+		} else {
+			let mid = bounds.start().midpoint(*bounds.end());
+			let [left, right] = self.children.get_or_insert_with(Default::default).as_mut();
+			if *span.start() <= mid {
+				left.shift(rank, span, edit, *bounds.start()..=mid);
+			}
+			if *span.end() > mid {
+				right.shift(rank, span, edit, mid + 1..=*bounds.end());
+			}
+			if left.empty() && right.empty() {
+				self.children = None;
 			}
 		}
 		let across = self
@@ -431,39 +419,6 @@ impl Times {
 			.as_deref()
 			.and_then(|[left, right]| Some(left.worst?.max(right.worst?)));
 		self.worst = self.here.keys().next().copied().into_iter().chain(across).min();
-	}
-
-	fn shift(&mut self, rank: Rank, span: &Span, delta: i64, bounds: Span) {
-		#[cfg(test)]
-		tests::visit();
-		if span.start() <= bounds.start() && span.end() >= bounds.end() {
-			self.adjust(rank, delta);
-			return;
-		}
-		let mid = bounds.start().midpoint(*bounds.end());
-		// To subtract from part of a node, first lend both halves the
-		// common count needed by the less covered half.
-		let lend = if delta < 0 { self.count(rank).min(-delta) } else { 0 };
-		let [left, right] = self.children.get_or_insert_with(Default::default).as_mut();
-		if lend > 0 {
-			left.adjust(rank, lend);
-			right.adjust(rank, lend);
-		}
-		if *span.start() <= mid {
-			left.shift(rank, span, delta, *bounds.start()..=mid);
-		}
-		if *span.end() > mid {
-			right.shift(rank, span, delta, mid + 1..=*bounds.end());
-		}
-		let shared = left.count(rank).min(right.count(rank));
-		if shared > 0 {
-			left.adjust(rank, -shared);
-			right.adjust(rank, -shared);
-		}
-		if left.empty() && right.empty() {
-			self.children = None;
-		}
-		self.adjust(rank, shared - lend);
 	}
 
 	fn empty(&self) -> bool {

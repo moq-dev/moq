@@ -104,6 +104,8 @@ fn higher_policies_cover_the_whole_merged_run_together() {
 fn mixed_policy_edits_only_visit_boundary_paths() {
 	let n = if cfg!(miri) { 128u64 } else { 8192 };
 	let mut ranges = Ranges::default();
+	// Allow several treap splits/merges per boundary plus two 64-bit index paths per edit.
+	let limit = 128 * (n.ilog2() as usize + 1);
 	for i in 0..n {
 		ranges.add(time(0, 2 * i, 2 * i));
 	}
@@ -111,24 +113,25 @@ fn mixed_policy_edits_only_visit_boundary_paths() {
 	let retuned = time(1, n, n);
 	let wide = time(1, 0, 2 * n);
 	for policies in 2..=3 {
-		ranges.add(time(policies - 1, 2 * n + 2, 2 * n + 2));
+		VISITS.set(0);
+		assert!(ranges.add(time(policies - 1, 2 * n + 2, 2 * n + 2)));
+		assert!(VISITS.get() < limit, "policy {policies} joined: {}", VISITS.get());
 		for (old, new) in [(item, retuned), (retuned, item)] {
 			VISITS.set(0);
 			assert!(ranges.remove(old));
 			assert!(ranges.add(new));
 			let visits = VISITS.get();
-			// Two edits, each with a fixed-depth index path and several treap splits/merges.
-			assert!(visits < 128 * (n.ilog2() as usize + 1), "{policies} policies: {visits}");
+			assert!(visits < limit, "{policies} policies: {visits}");
 		}
 		VISITS.set(0);
 		assert!(ranges.add(wide));
 		assert!(ranges.remove(wide));
-		assert!(VISITS.get() < 128 * (n.ilog2() as usize + 1), "wide: {}", VISITS.get());
+		assert!(VISITS.get() < limit, "wide: {}", VISITS.get());
 	}
 }
 
 #[test]
-fn seeding_keeps_overlaps_and_the_last_start() {
+fn overlapping_ranges_cover_through_the_last_start() {
 	let mut ranges = Ranges::default();
 	let left = time(2, 0, 8);
 	let right = time(2, 4, u64::MAX);
