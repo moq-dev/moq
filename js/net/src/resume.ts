@@ -3479,8 +3479,10 @@ class Recover implements GroupRecover {
 	readonly key: bigint;
 	/** The copy being read, whose subscription this group keeps alive while it is read. */
 	#copy?: Copy;
-	/** The route generation when `#copy` was acquired; kept separate because `Reader.sync` updates `copy.generation` in place on switch-back. */
+	/** The generation acquired by this read. A switch-back can update `copy.generation` in place. */
 	#generation: number;
+	/** The failed generation whose group this older cache is continuing. */
+	#failedGeneration?: number;
 	/**
 	 * The group being read came from the reader's own fetch, judged under the reader's own terms, or
 	 * from looking past a copy's too-old verdict once already: its own too old stands, which bounds
@@ -3662,7 +3664,12 @@ class Recover implements GroupRecover {
 				if (closed && (!routeLost(current) || route.concluded)) throw standing();
 				// Nothing serves: a failed copy waits for a route, unless none will come.
 				if (failed && route.concluded) throw failed;
-			} else if (closed && generation === this.#generation) {
+			} else if (
+				closed &&
+				(generation === this.#generation || (generation === this.#failedGeneration && copyFailed(serving)))
+			) {
+				// A reset can precede the subscription failure. Judge it at FIN, and again
+				// if the subscription fails while this read waits for a continuation.
 				// It serves on with no front to replace it, so its close stands, unless its route
 				// failed or the front stages the copy to replace it: then that one may hold more.
 				if ((!routeLost(current) && !route.staged) || route.concluded) throw standing();
@@ -3753,6 +3760,8 @@ class Recover implements GroupRecover {
 				if (!fetched) copy.delivered = true;
 				this.#release();
 				this.#copy = copy;
+				// Only a failure moves the read backwards onto a replaced copy's cache.
+				this.#failedGeneration = generation < this.#generation ? this.#generation : undefined;
 				this.#generation = generation;
 				this.#judged = fetched || this.#excusing;
 				this.#excusing = false;

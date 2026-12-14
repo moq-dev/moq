@@ -25,7 +25,3 @@ Public API: none. Wire: none.
 
 - [#11253](https://github.com/moq-dev/moq/issues/11253)
 - [#11252](https://github.com/moq-dev/moq/issues/11252)
-
-## Related
-
-- [Return EOF on js/net groups continued from a replaced copy cache](/quest/0.22.0/js-resume-cached-group-eof.md) - sibling `js/net/src/resume.ts` fix from `#11249`

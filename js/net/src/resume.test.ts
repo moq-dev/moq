@@ -3993,40 +3993,52 @@ test("a minted claim's copy that delivered only to a moved group read ends the t
 	a.close();
 });
 
-// A group still read continues from a replaced copy holding it whole, even once the minted claim's
-// copy it came from fails for good: the group's name fixes its content.
-test("a group a minted claim's lost copy left open continues from a replaced copy holding it", async () => {
-	const front = new Front();
-	const a = new BroadcastProducer();
-	const b = new BroadcastProducer();
-	const older = copy(a);
-	front.serve(a.consume(), false, true, {}, false);
-	const sub = front.consumer.track("seq").subscribe();
-	// Group 0 stays read, which keeps the older copy subscribed once the newer one serves.
-	older.write(0n, 1, false);
-	const leased = await sub.recvGroup();
-	if (leased?.start !== 0n) throw new Error("expected group 0");
-	const newer = copy(b);
-	front.serve(b.consume(), false, true, {}, false);
-	const open = newer.write(1n, 1, false);
-	const group = await sub.recvGroup();
-	if (group?.start !== 1n) throw new Error("expected group 1");
-	expect(dec.decode((await group.readFrame())?.payload)).toBe("1.0");
-	older.write(1n, 3);
-	await settle();
+for (const [carried, order] of [
+	[true, "cached"],
+	[false, "cached"],
+	[true, "late track failure"],
+	[false, "late cache FIN"],
+	[true, "only FIN missing"],
+] as const) {
+	test(`a lost ${carried ? "carried" : "minted"} claim continues from a replaced copy through EOF (${order})`, async () => {
+		const front = new Front();
+		const a = new BroadcastProducer();
+		const b = new BroadcastProducer();
+		const older = copy(a);
+		front.serve(a.consume(), false, true, {}, carried);
+		const sub = front.consumer.track("seq").subscribe();
+		// Group 0 stays read, which keeps the older copy subscribed once the newer one serves.
+		older.write(0n, 1, false);
+		const leased = await sub.recvGroup();
+		if (leased?.start !== 0n) throw new Error("expected group 0");
+		const newer = copy(b);
+		front.serve(b.consume(), false, true, {}, carried);
+		const delivered = order === "only FIN missing" ? 3 : 1;
+		const open = newer.write(1n, delivered, false);
+		const group = await sub.recvGroup();
+		if (group?.start !== 1n) throw new Error("expected group 1");
+		for (let i = 0; i < delivered; i++) expect(dec.decode((await group.readFrame())?.payload)).toBe(`1.${i}`);
+		const cached = older.write(1n, 3, order !== "late cache FIN");
+		await settle();
 
-	const next = group.readFrame();
-	const failure = new StreamError(StreamCode.Cancel);
-	hooks.abortGroup(open, failure);
-	hooks.abortTrack(newer.producer, failure);
-	expect(dec.decode((await next)?.payload)).toBe("1.1");
-	expect(dec.decode((await group.readFrame())?.payload)).toBe("1.2");
+		const next = group.readFrame();
+		const failure = new StreamError(StreamCode.Cancel);
+		hooks.abortGroup(open, failure);
+		if (order !== "late track failure") hooks.abortTrack(newer.producer, failure);
+		if (delivered === 1) {
+			expect(dec.decode((await next)?.payload)).toBe("1.1");
+			if (order === "late track failure") hooks.abortTrack(newer.producer, failure);
+			if (order === "late cache FIN") cached.finish();
+			expect(dec.decode((await group.readFrame())?.payload)).toBe("1.2");
+		}
+		expect(await (delivered === 1 ? group.readFrame() : next)).toBeUndefined();
 
-	sub.close();
-	front.consumer.close();
-	a.close();
-	b.close();
-});
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	});
+}
 
 // A reader reading a group's frames polls only the group, so the group read is what sees its copy
 // cut short: it still asks the route again once the table moved.
