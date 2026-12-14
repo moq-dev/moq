@@ -17,16 +17,91 @@ function publish(origin: OriginProducer, path: Path.Valid): BroadcastProducer {
 
 const p = (s: string) => Path.from(s);
 
-test("next streams every appended event in order", async () => {
+test("idle route churn leaves one start with the latest route", async () => {
 	const producer = new Announce.Producer();
-	const consumer = producer.consume();
+	const routes = producer.consume();
+	const prefix = p("a");
+	producer.append(start("a"));
+	for (let cost = 1n; cost <= 100n; cost++) {
+		producer.append({ prefix, kind: "update", route: { ...WireRoute.default, cost } });
+	}
+	producer.append(start("b"));
+	expect(await routes.next()).toMatchObject({ prefix, kind: "start", route: { cost: 100n } });
+	expect(await routes.next()).toEqual(start("b"));
+});
 
-	const route = WireRoute.default;
-	producer.append({ prefix: p("a"), kind: "start", route });
-	producer.append({ prefix: p("a"), kind: "end", route });
+test("independent claims at one prefix coalesce per identity", async () => {
+	const producer = new Announce.Producer({ claims: true });
+	const routes = producer.consume();
+	const a = WireRoute.normalize({ identity: Identity.random() });
+	const b = WireRoute.normalize({ identity: Identity.random() });
+	producer.append({ ...start("room"), route: a });
+	producer.append({ ...start("room"), route: b });
+	producer.append({ prefix: p("room"), kind: "end", route: a });
+	producer.append(start("other"));
+	expect(await routes.next()).toEqual({ ...start("room"), route: b });
+	expect(await routes.next()).toEqual(start("other"));
+});
 
-	expect(await consumer.next()).toEqual({ prefix: p("a"), kind: "start", route });
-	expect(await consumer.next()).toEqual({ prefix: p("a"), kind: "end", route });
+test("withdrawing an unread start cancels its sync debt", async () => {
+	const producer = new Announce.Producer();
+	const routes = producer.consume();
+	producer.append(start("a"));
+	producer.synced();
+	producer.append(start("b"));
+	producer.append({ ...start("a"), kind: "end" });
+	expect(routes.synced.peek()).toBe(true);
+	expect(await routes.next()).toEqual(start("b"));
+});
+
+test("a restart after a read survives a pending reprice", async () => {
+	const origin = new OriginProducer();
+	const routes = origin.consume().routes();
+	const prefix = p("a");
+	const first = wireOf(origin).receive(prefix);
+	const held = await routes.next();
+	first.close();
+	const next = wireOf(origin).receive(prefix);
+	await yieldNow();
+	wireOf(next).update({ ...wireOf(next).info, cost: 3n });
+	await yieldNow();
+	const event = await routes.next();
+	expect(event).toMatchObject({ prefix, kind: "restart", route: { cost: 3n } });
+	expect(event?.route.identity).not.toBe(held?.route.identity);
+	routes.close();
+	origin.close();
+});
+
+test("withdrawing an unread takeover retracts the lost identity offline", async () => {
+	const origin = new OriginProducer();
+	const routes = origin.consume().routes();
+	const prefix = p("a");
+	const first = wireOf(origin).receive(prefix);
+	const held = await routes.next();
+	first.close();
+	const next = wireOf(origin).receive(prefix);
+	await yieldNow();
+	wireOf(next).end();
+	await yieldNow();
+	expect(await routes.next()).toEqual({ prefix, kind: "offline", route: held?.route });
+	routes.close();
+	origin.close();
+});
+
+test("a withdrawal and fresh start both precede sync", async () => {
+	const producer = new Announce.Producer();
+	const routes = producer.consume();
+	producer.append(start("a"));
+	await routes.next();
+	producer.append({ ...start("a"), kind: "offline" });
+	producer.append(start("a"));
+	producer.synced();
+	producer.append(start("b"));
+	expect((await routes.next())?.kind).toBe("offline");
+	expect(await routes.next()).toEqual(start("a"));
+	expect(routes.synced.peek()).toBe(false);
+	expect(await routes.next()).toEqual(start("b"));
+	expect(routes.synced.peek()).toBe(true);
 });
 
 test("a listing reports only a path becoming present or absent", async () => {
@@ -36,11 +111,11 @@ test("a listing reports only a path becoming present or absent", async () => {
 	// The origin mints every delivered route's identity.
 	const route = WireRoute.normalize({ identity: Identity.random() });
 	producer.append({ prefix: p("a"), kind: "start", route });
+	expect((await listing.next())?.kind).toBe("present");
 	producer.append({ prefix: p("a"), kind: "update", route });
-	producer.append({ prefix: p("a"), kind: "restart", route });
+	producer.append({ prefix: p("a"), kind: "restart", route, old: route, lost: false });
 	producer.append({ prefix: p("a"), kind: "end", route });
 
-	expect((await listing.next())?.kind).toBe("present");
 	expect((await listing.next())?.kind).toBe("absent");
 });
 
@@ -75,20 +150,23 @@ test("a listing stays quiet as availability flips and reports a let-go path abse
 	const held = { ...route, available: false };
 
 	producer.append({ prefix: p("a"), kind: "start", route: held });
+	const seen = [await listing.next()];
 	// Neither a re-price nor an availability flip is reported.
 	producer.append({ prefix: p("a"), kind: "update", route: { ...held, cost: 3n } });
 	producer.append({ prefix: p("a"), kind: "update", route });
-	producer.append({ prefix: p("a"), kind: "restart", route: held });
+	producer.append({ prefix: p("a"), kind: "update", route: held });
 	producer.append({ prefix: p("a"), kind: "offline", route: held });
 	producer.append({ prefix: p("b"), kind: "start", route });
+	seen.push(await listing.next(), await listing.next());
 	producer.append({ prefix: p("b"), kind: "end", route });
 
-	const seen = [];
-	for (let i = 0; i < 4; i++) {
-		const event = await listing.next();
-		seen.push(`${event?.kind} ${event?.prefix} ${event?.route.available}`);
-	}
-	expect(seen).toEqual(["present a false", "absent a false", "present b true", "absent b true"]);
+	seen.push(await listing.next());
+	expect(seen.map((event) => `${event?.kind} ${event?.prefix} ${event?.route.available}`)).toEqual([
+		"present a false",
+		"absent a false",
+		"present b true",
+		"absent b true",
+	]);
 });
 
 test("the consumer is an async iterable of the same events", async () => {
@@ -97,29 +175,14 @@ test("the consumer is an async iterable of the same events", async () => {
 
 	const route = WireRoute.default;
 	producer.append({ prefix: p("a"), kind: "start", route });
-	producer.append({ prefix: p("a"), kind: "end", route });
 
 	const events = consumer[Symbol.asyncIterator]();
 	expect((await events.next()).value?.kind).toBe("start");
+	producer.append({ prefix: p("a"), kind: "end", route });
 	expect((await events.next()).value?.kind).toBe("end");
 	// A close drops what was queued and ends the iteration.
 	producer.close();
 	expect((await events.next()).done).toBe(true);
-});
-
-test("a same-name re-announce is a distinct update", async () => {
-	const producer = new Announce.Producer();
-	const consumer = producer.consume();
-
-	// The stream is a log, not a set: it carries a redundant announce as its own update rather
-	// than collapsing it. Deciding what a repeat means belongs to the session layer, which resolves
-	// a restart into either nothing (an identical route) or an in-place update.
-	const route = WireRoute.default;
-	producer.append({ prefix: p("a"), kind: "start", route });
-	producer.append({ prefix: p("a"), kind: "start", route });
-
-	expect(await consumer.next()).toEqual({ prefix: p("a"), kind: "start", route });
-	expect(await consumer.next()).toEqual({ prefix: p("a"), kind: "start", route });
 });
 
 test("closing resolves next with undefined", async () => {

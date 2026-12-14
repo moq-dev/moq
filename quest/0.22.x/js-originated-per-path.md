@@ -31,7 +31,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#10159](https://github.com/moq-dev/moq/issues/10159)
-
-## Related
-
-- [JS announced coalescing](/quest/0.22.0/js-announced-coalesce.md) - the same route stream's pending events

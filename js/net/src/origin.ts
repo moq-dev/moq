@@ -3344,7 +3344,13 @@ export class Consumer implements Reader {
 					if (!prev) {
 						producer.append({ prefix: path, kind: "start", route: snap.route });
 					} else if (!sameIdentity(prev, snap)) {
-						producer.append({ prefix: path, kind: "restart", route: snap.route });
+						producer.append({
+							prefix: path,
+							kind: "restart",
+							route: snap.route,
+							old: prev.route,
+							lost: prev.lost?.() ?? false,
+						});
 					} else if (!routesEqual(prev.route, snap.route)) {
 						producer.append({ prefix: path, kind: "update", route: snap.route });
 					}
