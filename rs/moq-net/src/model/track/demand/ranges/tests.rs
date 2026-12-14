@@ -63,3 +63,89 @@ fn incremental_union_matches_a_full_fold() {
 		assert_eq!(changed, before != after, "step {step}");
 	}
 }
+
+thread_local! {
+	static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn visit() {
+	VISITS.set(VISITS.get() + 1);
+}
+
+fn time(priority: i8, start: u64, end: u64) -> Range {
+	Range {
+		priority,
+		start: Start::Time(start),
+		end: Some(end),
+		..Range::ALL
+	}
+}
+
+#[test]
+fn higher_policies_cover_the_whole_merged_run_together() {
+	let mut ranges = Ranges::default();
+	assert!(ranges.add(time(2, 0, 3)));
+	assert!(ranges.add(time(1, 4, 7)));
+	let middle = time(0, 2, 6);
+	assert!(!ranges.add(middle));
+	assert!(!ranges.remove(middle));
+	let tail = time(0, 7, 8);
+	assert!(ranges.add(tail));
+	assert!(ranges.add(middle), "the visible tail now starts earlier");
+	assert!(ranges.remove(middle));
+	assert!(ranges.remove(tail));
+	// Rejoining a third policy must still see edits at the two remaining policies.
+	assert!(ranges.remove(time(1, 4, 7)));
+	assert!(ranges.add(time(1, 5, 7)));
+	assert!(ranges.add(middle), "there is now a hole at 4");
+}
+
+#[test]
+fn mixed_policy_edits_only_visit_boundary_paths() {
+	let n = if cfg!(miri) { 128u64 } else { 8192 };
+	let mut ranges = Ranges::default();
+	for i in 0..n {
+		ranges.add(time(0, 2 * i, 2 * i));
+	}
+	let item = time(0, n, n);
+	let retuned = time(1, n, n);
+	let wide = time(1, 0, 2 * n);
+	for policies in 2..=3 {
+		ranges.add(time(policies - 1, 2 * n + 2, 2 * n + 2));
+		for (old, new) in [(item, retuned), (retuned, item)] {
+			VISITS.set(0);
+			assert!(ranges.remove(old));
+			assert!(ranges.add(new));
+			let visits = VISITS.get();
+			// Two edits, each with a fixed-depth index path and several treap splits/merges.
+			assert!(visits < 128 * (n.ilog2() as usize + 1), "{policies} policies: {visits}");
+		}
+		VISITS.set(0);
+		assert!(ranges.add(wide));
+		assert!(ranges.remove(wide));
+		assert!(VISITS.get() < 128 * (n.ilog2() as usize + 1), "wide: {}", VISITS.get());
+	}
+}
+
+#[test]
+fn seeding_keeps_overlaps_and_the_last_start() {
+	let mut ranges = Ranges::default();
+	let left = time(2, 0, 8);
+	let right = time(2, 4, u64::MAX);
+	let middle = time(1, 1, 3);
+	let all = Range {
+		start: Start::Time(0),
+		priority: 0,
+		..Range::ALL
+	};
+	assert!(ranges.add(left));
+	assert!(ranges.add(right));
+	assert!(!ranges.add(middle));
+	assert!(!ranges.add(all));
+	assert!(ranges.remove(left));
+	assert!(ranges.remove(all), "start zero is exposed");
+	assert!(ranges.add(time(1, 0, 0)));
+	assert!(!ranges.add(all), "the overlap survives removal through the last start");
+	assert!(ranges.remove(right));
+	assert!(ranges.remove(all));
+}
