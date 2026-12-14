@@ -521,7 +521,7 @@ impl Client {
 					session,
 					version,
 					None,
-					crate::driver::Protocol::Ietf(protocol),
+					crate::driver::Protocol::Ietf(Box::new(protocol)),
 					crate::session::Handles {
 						peer_node,
 						stats: self.stats.clone(),
