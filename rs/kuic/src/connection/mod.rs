@@ -3150,9 +3150,8 @@ impl<R: Route> Conn<R> {
 	/// Probe the unheard peer, unless something ack-eliciting went out within the probe interval,
 	/// then check again an interval after the latest
 	///
-	/// Ack-eliciting packets on a dead path stay in flight, and PTO probes back off exponentially,
-	/// so this bounds the gap between probes: a path that heals is heard within an interval, even
-	/// with the congestion window full.
+	/// Even a capped PTO can exceed the probe interval on a long path. Keep probing at the
+	/// requested interval when the congestion window is full or nothing is in flight.
 	fn probe(&mut self, now: Instant, path: R::Path) {
 		let Some(after) = self
 			.probe_interval()

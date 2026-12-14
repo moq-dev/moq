@@ -223,8 +223,8 @@ fn busy_session_pays_nothing() {
 
 /// How long after healing an `outage` a client blackholed mid-send hears its peer again (`STALE`
 /// if it never does): the dead path fills its congestion window with packets nothing
-/// acknowledges, and its PTO probes back off further apart than the probe interval. A
-/// `straggler` lets one of the peer's packets through that long into the outage.
+/// acknowledges. Both capped PTOs and keep-alive probes can reach the peer past that window.
+/// A `straggler` lets one of the peer's packets through that long into the outage.
 fn full_window_heal(outage: Duration, straggler: Option<Duration>) -> Duration {
 	let (mut pair, client_ch, server_ch) = connect();
 	pair.drive();
@@ -287,8 +287,7 @@ fn full_window_heal(outage: Duration, straggler: Option<Duration>) -> Duration {
 	live.map_or(STALE, |live| live - healed)
 }
 
-/// The probe leaves with a full window, so a busy session turns live within a probe interval of
-/// healing instead of waiting for the next backed-off PTO, perhaps past the idle timeout
+/// A busy session turns live within a probe interval of healing even with a full window.
 #[test]
 fn full_window_still_probes_after_healing() {
 	let _guard = subscribe();
