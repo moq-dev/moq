@@ -20,10 +20,10 @@ class ShellTests(unittest.TestCase):
             wrapper.write_text(
                 '#!/usr/bin/env bash\nargs="$*"\n'
                 "[[ ${!#} != -- && ${#args} -lt 32767 ]] || exit 1\n"
-                'PATH="$ORIGINAL_PATH" exec shfmt "$@"\n'
+                'PATH="${PATH#*:}" exec shfmt "$@"\n'
             )
             wrapper.chmod(0o755)
-            env = dict(os.environ, PATH=f"{repo}/.git:{os.environ['PATH']}", ORIGINAL_PATH=os.environ["PATH"])
+            env = dict(os.environ, PATH=f"{repo}/.git{os.pathsep}{os.environ['PATH']}")
 
             def run(action):
                 subprocess.run(["bash", SHELL, action], cwd=repo, env=env, check=True)
