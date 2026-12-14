@@ -272,6 +272,7 @@ async function guardedPlayback(
 	const owed = new Set(hold);
 	const pending: Array<() => void> = [];
 	let resets = 0;
+	const codecs = new Signal(0);
 	const errors: VideoDecoderInit["error"][] = [];
 	const frames: VideoDecoderInit["output"][] = [];
 	const closed = new Set<number>();
@@ -303,6 +304,7 @@ async function guardedPlayback(
 			decoded.push([]);
 			errors.push(callbacks.error);
 			frames.push(callbacks.output);
+			codecs.set(errors.length);
 		}
 		configure(config: VideoDecoderConfig) {
 			configures.push(config);
@@ -431,9 +433,7 @@ async function guardedPlayback(
 		fail: (error: DOMException, index = -1) => errors.at(index)?.(error),
 		emit: (timestamp: number, index = -1) =>
 			frames.at(index)?.(new Picture(timestamp, pictures) as unknown as VideoFrame),
-		get codecs() {
-			return errors.length;
-		},
+		codecs,
 		closed,
 		switchRendition(track = "replacement", fields: Partial<Catalog.VideoConfig> = {}) {
 			catalog.set({ video: { renditions: { [track]: { ...video, ...fields } } } });
@@ -514,10 +514,7 @@ for (const kind of ["legacy", "cmaf"] as const) {
 			try {
 				if (teardown === "replacement") {
 					playback.switchRendition();
-					await waitFor(
-						() => playback.codecs,
-						(value) => value === 2,
-					);
+					await waitFor(playback.codecs, (value) => value === 2);
 					playback.emit(2_000);
 				} else if (teardown === "disable") playback.enabled.set(false);
 				else if (teardown === "failure") playback.fail(new DOMException("decode failed"));
@@ -584,10 +581,7 @@ it("promoting from no active track holds its picture and timestamp until a frame
 		playback.enabled.set(false);
 		await waitFor(playback.decoder.out.stalled, (value) => value === false);
 		playback.enabled.set(true);
-		await waitFor(
-			() => playback.codecs,
-			(value) => value === 2,
-		);
+		await waitFor(playback.codecs, (value) => value === 2);
 		expect(playback.decoder.out.frame.peek()).toBe(held);
 		expect(playback.decoder.out.timestamp.peek()).toEqual(Duration.millis(1));
 		expect((held as unknown as Picture).closed).toBe(false);
@@ -973,7 +967,7 @@ it("keeps a video failure while the same rendition is muted by its publisher", a
 		// Restoring the same failed rendition should keep its error and reuse its identity.
 		await yieldNow();
 		expect(playback.decoder.out.error.peek()).toBe(failure);
-		expect(playback.codecs).toBe(1);
+		expect(playback.codecs.peek()).toBe(1);
 	} finally {
 		playback.close();
 	}
@@ -1001,15 +995,13 @@ for (const kind of ["legacy", "cmaf"] as const) {
 	}
 
 	it(`reports the outgoing ${kind} decoder failing during a rendition handover`, async () => {
+		const clock = manualAt(1000);
 		const playback = await guardedPlayback(kind, [sample(1n, 100_000)]);
 		try {
 			expect(playback.decoder.out.timestamp.peek()).toEqual(Duration.millis(100));
 			playback.switchRendition();
-			await waitFor(
-				() => playback.codecs,
-				(value) => value === 2,
-			);
-			expect(playback.codecs).toBe(2);
+			await waitFor(playback.codecs, (value) => value === 2);
+			expect(playback.codecs.peek()).toBe(2);
 			const failure = new DOMException("outgoing decoder failed", "EncodingError");
 			playback.fail(failure, 0);
 			await waitFor(playback.decoder.out.error, (value) => value === failure);
@@ -1019,24 +1011,20 @@ for (const kind of ["legacy", "cmaf"] as const) {
 			expect(playback.decoder.out.timestamp.peek()).toEqual(Duration.millis(200));
 			expect(playback.decoder.out.error.peek()).toBeUndefined();
 			playback.switchRendition("video");
-			await waitFor(
-				() => playback.codecs,
-				(value) => value === 3,
-			);
-			expect(playback.codecs).toBe(3);
+			await waitFor(playback.codecs, (value) => value === 3);
+			expect(playback.codecs.peek()).toBe(3);
 		} finally {
 			playback.close();
+			clock.installed.close();
 		}
 	});
 
 	it(`clears an outgoing ${kind} failure once the source changes before the replacement plays`, async () => {
+		const clock = manualAt(1000);
 		const playback = await guardedPlayback(kind, [sample(1n, 100_000)]);
 		try {
 			playback.switchRendition();
-			await waitFor(
-				() => playback.codecs,
-				(value) => value === 2,
-			);
+			await waitFor(playback.codecs, (value) => value === 2);
 			const failure = new DOMException("outgoing decoder failed", "EncodingError");
 			playback.fail(failure, 0);
 			await waitFor(playback.decoder.out.error, (value) => value === failure);
@@ -1046,17 +1034,16 @@ for (const kind of ["legacy", "cmaf"] as const) {
 			expect(playback.decoder.out.error.peek()).toBeUndefined();
 		} finally {
 			playback.close();
+			clock.installed.close();
 		}
 	});
 
 	it(`keeps a failed pending ${kind} rendition out of the active slot`, async () => {
+		const clock = manualAt(1000);
 		const playback = await guardedPlayback(kind, [sample(1n, 100_000)]);
 		try {
 			playback.switchRendition();
-			await waitFor(
-				() => playback.codecs,
-				(value) => value === 2,
-			);
+			await waitFor(playback.codecs, (value) => value === 2);
 			const failure = new DOMException("replacement decoder failed", "EncodingError");
 			playback.fail(failure, 1);
 			await waitFor(playback.decoder.out.error, (value) => value === failure);
@@ -1078,9 +1065,10 @@ for (const kind of ["legacy", "cmaf"] as const) {
 			playback.enabled.set(true);
 			// Showing the same failed codecs should create no new codec.
 			await yieldNow();
-			expect(playback.codecs).toBe(2);
+			expect(playback.codecs.peek()).toBe(2);
 		} finally {
 			playback.close();
+			clock.installed.close();
 		}
 	});
 }
@@ -1946,13 +1934,10 @@ for (const kind of ["legacy", "cmaf"] as const) {
 			await waitFor(() => playback.closed.has(0), Boolean);
 			const poster = playback.decoder.out.frame.peek() as unknown as Picture;
 			expect(playback.pictures.filter((frame) => !frame.closed)).toEqual([poster]);
-			const codecs = playback.codecs;
+			const codecs = playback.codecs.peek();
 			playback.enabled.set(true);
-			await waitFor(
-				() => playback.codecs,
-				(value) => value === codecs + 1,
-			);
-			expect(playback.codecs).toBe(codecs + 1);
+			await waitFor(playback.codecs, (value) => value === codecs + 1);
+			expect(playback.codecs.peek()).toBe(codecs + 1);
 			// A late output from the cancelled codec must not replace the retained poster.
 			playback.emit(900_000, 0);
 			// Output from the retired codec should leave the poster unchanged.
