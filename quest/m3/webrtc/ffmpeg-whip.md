@@ -20,7 +20,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#10472](https://github.com/moq-dev/moq/issues/10472)
-
-## Related
-
-- [Browser WHIP and WHEP round trip](/quest/0.22.x/whip-whep-browser.md) - the browser counterpart of this interop test

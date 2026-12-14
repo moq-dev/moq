@@ -139,6 +139,10 @@ interop-negative *args:
 media *args:
     ./interop/interop.sh --media --timeout 30 "$@"
 
+# Round-trip fake camera video through the WebRTC gateways in Chromium and Firefox.
+whip-whep:
+    bash ../sh/local.sh bash whip-whep.sh
+
 # Disrupts a real relay over real QUIC three ways: cancel a stalled reader, kill
 # the relay mid-group, and republish an interrupted publisher's name. Ordinary
 # tests, so `just check` runs the loopback lane (the cluster drills' simulated
