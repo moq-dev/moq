@@ -225,8 +225,9 @@ just test drill-sensitivity reconnect-stops-after-session-loss
 ```
 
 Recovery mutations use the faster `loopback` lane, or `simulated` for the
-cluster drills. The ingress activation
-mutation uses `impaired`, where that fault is armed.
+cluster drills. The ingress activation mutation uses `impaired`, where that
+fault is armed. The max-age and stale-peer drills each use their own shaped
+socket path. The no-publisher negative control has no recovery to remove.
 
 | Mutation | Removes | Drill that must fail |
 |---|---|---|
@@ -236,6 +237,8 @@ mutation uses `impaired`, where that fault is armed.
 | `ingress-burst-never-collected` | collecting the deliberately armed ingress burst; natural shaping still runs | `bursts_cross_a_cluster::impaired` |
 | `fills-never-asked` | asking upstream for a group a fill owes: on lite-07 through the subscription's ranges, or a `Recovery` subscription for a group it already accounted for or dropped as stale | `bursts_cross_a_cluster::simulated` |
 | `peer-link-never-redialed` | redialing a cluster peer after its link is lost | `bursts_cross_a_flapping_peer::simulated` |
+| `transport-fetch-never-sent` | opening a standalone IETF FETCH for a gap on moq-transport-22, leaving the live subscription and joining FETCH intact | `bursts_cross_a_transport_peer::simulated` |
+| `stale-streams-never-reset` | resetting superseded group streams while their bytes wait for transport credit or acknowledgement | `lite_subscriber_max_age_skips_bufferbloat` |
 | `stale-session-never-demoted` | ranking a stale session's routes as draining | `a_stale_peer_link_drains_its_routes_until_heard` |
 
 The `quic-` mutations break one of QUIC's rules in kuic while data still
