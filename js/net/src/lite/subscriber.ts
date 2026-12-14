@@ -2226,8 +2226,11 @@ export class Subscriber {
 				entry.consumedId === consumed.id &&
 				entry.track.name === track
 			) {
-				// Another subscription may already have recovered a spent key into this copy.
-				if (hooks.producerHoldsGroup(entry.track, key, true)) return true;
+				// A reset waiting for its verdict still looks open, but cannot deliver the rest.
+				if (hooks.producerHoldsGroup(entry.track, key, true)) {
+					for (const read of entry.reading ?? []) if (read.key === key && "lost" in read) return false;
+					return true;
+				}
 				const largest = entry.track.largest()?.group;
 				if (largest !== undefined && key <= largest && !entry.tail.isSpent(key)) return true;
 			}
@@ -3822,11 +3825,9 @@ export class Subscriber {
 			) {
 				// Resets return stream credit, so a peer withholding verdicts must not pin
 				// unlimited producers after the streams have gone away.
-				if (reads.size > MAX_RUNS) {
-					hooks.abortTrack(
-						track,
-						new StreamError(StreamCode.Unroutable, { message: "too many unresolved resets" }),
-					);
+				if (reads.size > MAX_RUNS && [...reads].filter((read) => "lost" in read).length >= MAX_RUNS) {
+					// Fail only the excess copy. Other subscriptions may still be delivering.
+					hooks.abortGroup(producer, new StreamError(StreamCode.Unroutable, { cause: e }));
 					return;
 				}
 				const lost = { key: group.key, producer, lost: e };

@@ -2247,9 +2247,12 @@ test.each(["before data", "after data", "after our FIN", "no verdict"] as const)
 			const group = await track.recvGroup();
 			if (order !== "before data") expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([1]));
 			const lost = new TypeError("Error in input stream");
+			const canShare = () => subscriber.canDeduplicateFetch(Path.from("room"), { id: 0 }, "video", 0n);
+			expect(canShare()).toBe(true);
 			first.error(lost);
 			await running;
 			expect(group?.closed.peek()).toBeUndefined();
+			expect(canShare()).toBe(false);
 			if (order === "no verdict") {
 				await respond(request, version, [{ end: new SubscribeEnd(1n) }], true);
 				await drainReactions();
