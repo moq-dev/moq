@@ -3,10 +3,9 @@
 //! small app window publishes.
 //!
 //! Run with `cargo bench -p moq-video --bench convert`.
-use std::hint::black_box;
-use std::time::Duration;
 
-use criterion::{BenchmarkId, Criterion, Throughput};
+use std::fmt;
+
 use moq_video::{Color, I420, Size};
 
 const SIZES: [(u32, u32); 3] = [(640, 360), (1280, 720), (1920, 1080)];
@@ -19,31 +18,54 @@ const LAYOUTS: [(&str, u32, Convert); 3] = [
 	("bgra", 4, I420::from_bgra),
 ];
 
-fn bench_convert(c: &mut Criterion) {
-	let mut group = c.benchmark_group("to_i420");
-	group.warm_up_time(Duration::from_millis(500));
-	group.measurement_time(Duration::from_secs(2));
-	group.throughput(Throughput::Elements(1));
+/// One packed layout at one size, named `<layout>/<width>x<height>`.
+#[derive(Clone, Copy)]
+struct Case {
+	layout: &'static str,
+	bytes: u32,
+	convert: Convert,
+	size: Size,
+}
+
+impl Case {
+	/// A tightly packed picture in this case's layout.
+	fn pixels(self) -> (Vec<u8>, Case) {
+		let len = self.stride() as usize * self.size.height as usize;
+		((0..len).map(|i| (i * 31) as u8).collect(), self)
+	}
+
+	fn stride(self) -> u32 {
+		self.size.width * self.bytes
+	}
+}
+
+impl fmt::Display for Case {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		write!(f, "{}/{}", self.layout, self.size)
+	}
+}
+
+fn cases() -> Vec<Case> {
+	let mut cases = Vec::new();
 	for (width, height) in SIZES {
-		let size = Size::new(width, height);
-		let color = Color::infer(size);
-		for (name, bytes, convert) in LAYOUTS {
-			let stride = width * bytes;
-			let pixels: Vec<u8> = (0..stride as usize * height as usize).map(|i| (i * 31) as u8).collect();
-			group.bench_function(BenchmarkId::new(name, size), |b| {
-				b.iter(|| convert(black_box(&pixels), stride, size, color).unwrap());
+		for (layout, bytes, convert) in LAYOUTS {
+			let size = Size::new(width, height);
+			cases.push(Case {
+				layout,
+				bytes,
+				convert,
+				size,
 			});
 		}
 	}
-	group.finish();
+	cases
+}
+
+#[swole::bench(args = cases(), setup = Case::pixels, items = |_: Case| 1u64)]
+fn to_i420((pixels, case): &(Vec<u8>, Case)) -> I420 {
+	(case.convert)(pixels, case.stride(), case.size, Color::infer(case.size)).unwrap()
 }
 
 fn main() {
-	// Nextest lists all targets as potential test binaries.
-	if std::env::args().any(|arg| arg == "--list") {
-		return;
-	}
-	let mut criterion = Criterion::default().configure_from_args();
-	bench_convert(&mut criterion);
-	criterion.final_summary();
+	swole::main();
 }
