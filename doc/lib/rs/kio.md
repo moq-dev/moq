@@ -24,15 +24,16 @@ forward or back without any time passing, so it never measures elapsed time.
 
 Async code reads the ambient clock: `now()`, `wall()`, `sleep()`,
 `sleep_until()`, `timeout()`, `interval()`, and `drive()` resolve to the
-current runtime's clock. That is tokio's, including paused tokio. Nothing is
-plumbed through. Every unpaused runtime and every plain thread share one
-clock, so their instants compare. A paused tokio runtime has its own clock,
-and its wall time moves with its instants. The simulator is its own clock
-too. A runtime that reads the time itself, like a moq-uring worker, enters a
-`Deadlines` queue on its thread, and the ambient clock is that queue.
+current clock. Unpaused Tokio runtimes and plain threads share the host
+clock. Paused Tokio and the simulator each have their own timeline.
 
-Host timers need the `runtime` feature, which is off by default so a kio user
-that never waits on the host clock compiles no runtime backend:
+An event loop can enter `LiveDeadlines`
+once and schedule one host alarm. Park a waiter to learn when to reschedule
+it and call `fire()` when it rings. Time stays live without Tokio. A loop
+that supplies one timestamp per turn, like a moq-uring worker, enters
+`Deadlines` and advances it explicitly.
+
+For Tokio timers, enable the `runtime` feature.
 
 ```toml
 [dependencies]
