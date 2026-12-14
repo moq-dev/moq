@@ -220,12 +220,12 @@ def gate(directory):
 
 def measurement_unit(column):
     """The unit a benchmark CSV column measures, or None for a workload dimension."""
-    if column in ("size_bytes", "peak_bytes"):
+    if column in ("size_bytes", "peak_bytes", "wire_bytes", "retained_bytes"):
         return "bytes"
     # Named exactly: other benchmarks print frame and stream counts as workload dimensions.
     if column == "delivered_frames":
         return "frames"
-    if column == "evicted_streams":
+    if column in ("evicted_streams", "announce_streams"):
         return "streams"
     # The video-quality rows' grade: a VMAF score, and the worst GoP boundary's pop ratio.
     if column in ("vmaf_mean", "vmaf_min"):

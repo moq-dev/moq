@@ -237,6 +237,9 @@ case "$1" in
         javascript audio-warmup just js audio-warmup-bench
         javascript audio-support just js audio-support-bench
         javascript clock just js clock-bench
+        javascript room just js room-bench
+        javascript auth just js auth-bench
+        javascript stats just js stats-bench
         ;;
     # The binding benchmark's runners at a token budget, so they keep working at this
     # commit; rust2's `just bench-ffi` measures them at its pinned moq revision. Swift
