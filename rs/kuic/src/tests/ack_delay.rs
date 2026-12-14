@@ -161,7 +161,7 @@ fn ack_never_displaces_a_full_datagram() {
 	let (mut pair, client) = pair(DEFAULT_DELAY, LATENCY);
 	let (client_ch, server_ch) = pair.connect_with(client);
 	pair.drive();
-	pair.to_server.bottleneck = Some(Bottleneck::new(RATE / 8, BUFFER / 8, false));
+	pair.to_server.bottleneck = Some(Bottleneck::new(RATE, BUFFER, false));
 	pair.server.capture_inbound_packets = true;
 	let max = pair.client_datagrams(client_ch).max_size().unwrap();
 	let start = pair.time;
@@ -204,6 +204,37 @@ fn ack_never_displaces_a_full_datagram() {
 	// The full queue drops some of the ACKs
 	assert!(pings >= 10 && acked >= pings / 2, "{acked} ACKs of {pings} PINGs");
 	assert_eq!(ack_ping, 0, "of {packets} packets");
+}
+
+/// Full DATAGRAMs leave the peer's ACK-only packets pending until its PING needs an ACK.
+#[test]
+fn ping_ack_covers_deferred_lazy_ack() {
+	let (mut pair, client) = pair(DEFAULT_DELAY, Duration::ZERO);
+	let (client_ch, server_ch) = pair.connect_without_ack_frequency(client);
+	pair.drive();
+	pair.server.capture_inbound_packets = true;
+	let max = pair.client_datagrams(client_ch).max_size().unwrap();
+	let acks = pair.client_conn_mut(client_ch).stats().frame_rx.acks;
+	// Eleven ACKs cross the lazy threshold. The twelfth DATAGRAM must still go alone.
+	for _ in 0..12 {
+		pair.client_datagrams(client_ch)
+			.send(Bytes::from(vec![0; max]), Default::default())
+			.unwrap();
+		pair.drive();
+	}
+	assert_eq!(pair.client_conn_mut(client_ch).stats().frame_rx.acks - acks, 12);
+	assert_eq!(pair.server.captured_packets.len(), 12);
+	pair.server.captured_packets.clear();
+
+	pair.server_conn_mut(server_ch).ping();
+	pair.drive();
+	assert_eq!(pair.server.captured_packets.len(), 1);
+	let packet = pair.server.captured_packets.pop().unwrap();
+	let mut frames = frame::Iter::new(Bytes::from(packet), false).unwrap();
+	let Frame::Ack(ack) = frames.next().unwrap().unwrap() else {
+		panic!("expected an ACK of the PING");
+	};
+	assert!(ack.iter().next().unwrap().count() >= 13);
 }
 
 /// Video at 2 Mbit/s and 30 fps, a stream per frame

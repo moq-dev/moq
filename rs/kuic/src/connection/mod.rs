@@ -4949,7 +4949,6 @@ impl<R: Route> Conn<R> {
 		let space = &mut self.spaces[space_id];
 		let p = &mut self.paths[path];
 		let numbers = &mut p.spaces[space_id];
-		numbers.pending_acks.maybe_ack_non_eliciting();
 
 		let pre_payload_len = buf.len();
 		// A packet planned as ACK-only skipped the limits on ack-eliciting packets, so it must
@@ -5020,20 +5019,18 @@ impl<R: Route> Conn<R> {
 		// Only 1-RTT ACKs carry receive timestamps, and the Data space sends no 0-RTT ACK
 		let timestamps = self.receive_timestamps.as_mut().filter(|_| space_id == SpaceId::Data);
 
-		// ACK, its receive timestamps leaving half the room to the frames that follow. One not yet
-		// due goes too once half the delay has passed, if it leaves room for the first frame
-		// scheduled behind it: STREAM frames fill a packet to its end, so it would otherwise wait
-		// out the delay and go alone, but a DATAGRAM it displaced would leave this packet only the
-		// ACK and a PING. It goes below the Ack-Eliciting Threshold too, as riding a packet sent
-		// anyway costs the peer less than the packet of its own it saves.
+		// After half the delay or enough non-eliciting packets, bundle an ACK ahead of STREAM
+		// frames that would fill the packet. Reserve room for the first scheduled frame so a
+		// full DATAGRAM never gives way to just an optional ACK and a PING.
 		let acks_start = buf.len();
 		let acks_end = if numbers.pending_acks.can_send() {
 			Some(max_size)
 		} else if space_id == SpaceId::Data
 			&& ack_eliciting
-			&& numbers
-				.pending_acks
-				.held_since(now, self.ack_frequency.max_ack_delay / 2)
+			&& (numbers.pending_acks.maybe_ack_non_eliciting()
+				|| numbers
+					.pending_acks
+					.held_since(now, self.ack_frequency.max_ack_delay / 2))
 			&& numbers.pending_acks.can_send_with_other_frames()
 		{
 			let behind = self

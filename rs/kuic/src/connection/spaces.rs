@@ -1222,20 +1222,10 @@ impl PendingAcks {
 		&self.ranges
 	}
 
-	/// Queue an ACK if a significant number of non-ACK-eliciting packets have not yet been
-	/// acknowledged
-	///
-	/// Should be called immediately before a non-probing packet is composed, when we've already
-	/// committed to sending a packet regardless.
-	pub(super) fn maybe_ack_non_eliciting(&mut self) {
-		// If we're going to send a packet anyway, and we've received a significant number of
-		// non-ACK-eliciting packets, then include an ACK to help the peer perform timely loss
-		// detection even if they're not sending any ACK-eliciting packets themselves. Exact
-		// threshold chosen somewhat arbitrarily.
+	/// Whether to bundle an ACK for timely loss detection even if the peer sends only ACKs.
+	pub(super) fn maybe_ack_non_eliciting(&self) -> bool {
 		const LAZY_ACK_THRESHOLD: u64 = 10;
-		if self.non_ack_eliciting_since_last_ack_sent > LAZY_ACK_THRESHOLD {
-			self.immediate_ack_required = true;
-		}
+		self.non_ack_eliciting_since_last_ack_sent > LAZY_ACK_THRESHOLD
 	}
 }
 
