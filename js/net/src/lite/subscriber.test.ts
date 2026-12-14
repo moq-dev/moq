@@ -5535,8 +5535,6 @@ test("a lite-07 reader below the request ranks a broader claim as above its pref
 	expect(edits).toHaveLength(1);
 	const [broad, exact] = [Identity.parse("broad"), Identity.parse("exact")];
 	await send({ status: "start", suffix: x, identity: broad, claim: claimOf() });
-	await send({ status: "start", suffix: xa, identity: exact, claim: claimOf({ cost: 10n }) });
-	await settled();
 	// The broader claim shows first, one segment above the reader's prefix, until the exact one
 	// arrives, which outranks it whatever it costs.
 	expect(await narrow.announced.next()).toMatchObject({
@@ -5544,6 +5542,8 @@ test("a lite-07 reader below the request ranks a broader claim as above its pref
 		kind: "start",
 		route: { identity: broad, above: 1n },
 	});
+	await send({ status: "start", suffix: xa, identity: exact, claim: claimOf({ cost: 10n }) });
+	await settled();
 	expect(await narrow.announced.next()).toMatchObject({ prefix: xa, route: { identity: exact, above: 0n } });
 
 	narrow.announced.close();
