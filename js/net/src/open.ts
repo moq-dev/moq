@@ -314,7 +314,7 @@ export class OpenStreams {
 
 /** The lines of one session's opens, and the group streams it has open. */
 interface Lines {
-	/** The dial's shared sample, only while negotiating SETUP. */
+	/** The dial's shared sample, only while negotiating SETUP. @internal */
 	initial?: Promise<TransportStats | undefined>;
 	uni: Line<SendStream>;
 	bi: Line<WebTransportBidirectionalStream>;
