@@ -7897,12 +7897,6 @@ impl GroupServe {
 	/// Fill in the header flags and the read slice from the group's relay state.
 	fn describe(&mut self, wire: Option<group::Wire>) -> Result<(), Error> {
 		let relayed = wire.is_some();
-		// Deriving moq-timestamp IDs from a moq-lite or local copy needs the group from frame 0:
-		// an offset copy (`first_frame > 0`) would miss a run of tied timestamps before it that
-		// pushed the IDs higher.
-		if !relayed && self.timed && self.group.first_frame() > 0 {
-			return Err(Error::Stream(StreamError::NotSupported));
-		}
 		// A moq-transport publisher's objects carry its own Prior Group ID Gap, which passes
 		// through untouched, and only frame 0 names ours.
 		if wire.is_some() || self.slice.skip > 0 {
@@ -8023,6 +8017,12 @@ impl GroupServe {
 						return Poll::Ready(Err(Error::Stream(StreamError::Cancel)));
 					}
 					let wire = match ready!(self.group.poll_wire(waiter)) {
+						// Earlier ties can lift every subsequent Object ID. Recover before slicing,
+						// then describe the replacement once its own relay state settles.
+						Ok(None) if self.timed && self.group.first_frame() > 0 => {
+							ready!(self.group.poll_head(waiter))?;
+							continue;
+						}
 						Ok(wire) => wire,
 						Err(err) => {
 							self.state = GroupState::Done;
