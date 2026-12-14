@@ -2584,6 +2584,20 @@ fn ephemeral_retained((mut ephemeral, cycles): (Ephemeral, usize)) -> Ephemeral 
 	ephemeral
 }
 
+/// Switch one track, report one skip per reader, and release the replaced copies.
+/// The cost of harvesting the two histories should not multiply by the reader count.
+#[bench(
+	args = cases([(1, 1), (64, 1), (1, 512), (64, 512)], |(r, s)| format!("{r}r_{s}s")),
+	setup = skip_switch,
+)]
+fn failover_skips(rig: moq_net::fuzz::SkipSwitch) {
+	rig.switch();
+}
+
+fn skip_switch(case: Case<(usize, u64)>) -> moq_net::fuzz::SkipSwitch {
+	moq_net::fuzz::SkipSwitch::new(case.of.0, case.of.1)
+}
+
 fn main() {
 	swole::main();
 }

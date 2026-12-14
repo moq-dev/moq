@@ -842,3 +842,6 @@ pub(super) use subscriber::{Candidate, Held, Mirror, Subscriber};
 
 #[cfg(test)]
 mod test;
+
+#[cfg(feature = "_fuzz")]
+pub(super) mod bench;
