@@ -1835,8 +1835,11 @@ impl Admitted {
 	///
 	/// Refuses a session declaring this relay's own identity, a dial of itself. Serves
 	/// the session the admitted origins, stats, and limits, and clears the origin of a
-	/// direction it was not admitted for, by its grant or its SETUP role, so one set on
-	/// the [`moq_net::Server`] never reaches a session that may not use it. Counts the session in the relay's drain before the
+	/// direction its SETUP role or the admitting request's role excludes, so one set on
+	/// the [`moq_net::Server`] never reaches a session that may not use it. Otherwise
+	/// both origins open the whole root and the live grant bounds each request, so a
+	/// direction the grant lacks stays refused until a re-check or in-band AUTH grants
+	/// it. Counts the session in the relay's drain before the
 	/// SETUP reply, abandons a reply still pending at the drain's deadline, then holds
 	/// the session with [`supervise`](crate::supervise), which brings re-checks,
 	/// revocation, and the drain's GOAWAY. Pass the `registration` from
@@ -2093,7 +2096,7 @@ impl Cluster {
 		Ok((cluster, Driver { work }))
 	}
 
-	/// Admit a gateway session and scope both origin directions from its grant.
+	/// Admit a gateway session and scope its origins as [`Self::scope`] does.
 	///
 	/// Waits on the decider for as long as the caller does; the caller owns the
 	/// deadline, as for [`auth::Auth::admit`].

@@ -61,24 +61,22 @@ impl Node {
 		let mut grant = moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
 		grant.link = granted;
 		let server = moq_net::Server::new().with_versions(newest().into());
-		self.serve(link, moq_auth::lease::Consumer::fixed(grant), None, server)
-			.0
+		self.serve(link, fixed(grant), None, server).0
 	}
 
-	/// Accepts `link` from `server` under `grant`, as an embedder does: a lease,
-	/// [`Cluster::scope`], and [`Admitted::serve`](cluster::Admitted::serve). Returns
+	/// Accepts `link` from `server` on `lease`, as an embedder does: [`Cluster::scope`]
+	/// and [`Admitted::serve`](cluster::Admitted::serve). Returns
 	/// the session's limits and what `serve` returned.
 	fn serve(
 		&self,
 		link: memory::Session,
-		grant: moq_auth::lease::Consumer,
+		lease: auth::Lease,
 		role: Option<moq_auth::Role>,
 		server: moq_net::Server,
 	) -> (
 		moq_net::session::Limits,
 		kio::clock::sim::JoinHandle<anyhow::Result<()>>,
 	) {
-		let lease = auth::Lease::new("/", grant).expect("lease");
 		let mut request = moq_auth::Request::new("embedder", moq_auth::Transport::Quic, "/");
 		request.role = role;
 		let admitted = self.cluster.scope(lease, &request).expect("scoped");
@@ -124,6 +122,17 @@ impl Node {
 		drop(kio::clock::sim::spawn(moq_net::clock::run(driver)));
 		(link, session, limits)
 	}
+}
+
+/// A lease on `grant`, which never changes.
+fn fixed(grant: moq_auth::Grant) -> auth::Lease {
+	auth::Lease::new("/", moq_auth::lease::Consumer::fixed(grant)).expect("lease")
+}
+
+/// A lease on `grant` and the producer that changes it.
+fn changing(grant: moq_auth::Grant) -> (auth::Lease, moq_auth::lease::Producer) {
+	let (producer, consumer) = moq_auth::lease::Producer::new(grant);
+	(auth::Lease::new("/", consumer).expect("lease"), producer)
 }
 
 /// Waits until `origin` lists an active route at `path`, hidden ones included.
@@ -327,7 +336,7 @@ async fn a_publisher_reads_nothing_through_a_default_origin() {
 		let server = moq_net::Server::new()
 			.with_versions(version.into())
 			.with_publisher(&default);
-		let (_, _served) = relay.serve(accepting, moq_auth::lease::Consumer::fixed(grant), role, server);
+		let (_, _served) = relay.serve(accepting, fixed(grant), role, server);
 
 		let mine = moq_relay::sim::origin();
 		let _mine = mine
@@ -379,7 +388,7 @@ async fn a_subscriber_publishes_nothing_through_a_default_origin() {
 		let server = moq_net::Server::new()
 			.with_versions(version.into())
 			.with_subscriber(default.clone());
-		let (_, _served) = relay.serve(accepting, moq_auth::lease::Consumer::fixed(grant), role, server);
+		let (_, _served) = relay.serve(accepting, fixed(grant), role, server);
 
 		let mine = moq_relay::sim::origin();
 		let _mine = mine
@@ -594,7 +603,7 @@ fn active(seen: &Mutex<Vec<(String, bool)>>, path: &str) -> bool {
 		.is_some_and(|(_, active)| *active)
 }
 
-/// An embedder's session admitted on a grant its lease producer changes. The relay
+/// An embedder's session admitted on a lease whose grant may change. The relay
 /// carries `room/a/cam` and `room/b/cam`, each with one group, and the client publishes
 /// what [`publish`](Self::publish) adds.
 struct Live {
@@ -607,14 +616,14 @@ struct Live {
 	mine: moq_net::origin::Producer,
 	/// What the client reads through the session.
 	read: moq_net::origin::Consumer,
-	_session: moq_net::Session,
+	session: moq_net::Session,
 	_served: kio::clock::sim::JoinHandle<anyhow::Result<()>>,
 	routes: Vec<moq_net::origin::Route>,
 	_tracks: Vec<moq_net::track::Producer>,
 }
 
 impl Live {
-	async fn new(version: moq_net::Version, admitted: moq_auth::Grant) -> (Self, moq_auth::lease::Producer) {
+	async fn new(version: moq_net::Version, lease: auth::Lease) -> Self {
 		let relay = Node::new();
 		let learned = learned(&relay);
 		let mut routes = Vec::new();
@@ -630,13 +639,12 @@ impl Live {
 			routes.push(route);
 			tracks.push(track);
 		}
-		let (producer, consumer) = moq_auth::lease::Producer::new(admitted);
 
 		let mut config = memory::Config::default();
 		config.protocol = Some(version.alpn().to_string());
 		let (dialing, accepting) = memory::pair(config);
 		let server = moq_net::Server::new().with_versions(version.into());
-		let (_, served) = relay.serve(accepting, consumer, None, server);
+		let (_, served) = relay.serve(accepting, lease, None, server);
 
 		let mine = moq_relay::sim::origin();
 		let received = moq_relay::sim::origin();
@@ -649,18 +657,17 @@ impl Live {
 			.await
 			.expect("connect");
 		drop(kio::clock::sim::spawn(moq_net::clock::run(driver)));
-		let live = Self {
+		Self {
 			_relay: relay,
 			learned,
 			seen,
 			mine,
 			read: received.consume(),
-			_session: session,
+			session,
 			_served: served,
 			routes,
 			_tracks: tracks,
-		};
-		(live, producer)
+		}
 	}
 
 	/// Publishes `room/<under>/up` from the client.
@@ -724,7 +731,8 @@ fn versions() -> [moq_net::Version; 4] {
 #[kio::test]
 async fn a_widened_grant_applies_to_an_embedder_session_in_place() {
 	for version in versions() {
-		let (mut live, producer) = Live::new(version, grant("room/a", "room/a")).await;
+		let (lease, producer) = changing(grant("room/a", "room/a"));
+		let mut live = Live::new(version, lease).await;
 		live.publish("a");
 		live.reaches("a").await;
 		live.misses("b").await;
@@ -741,7 +749,8 @@ async fn a_widened_grant_applies_to_an_embedder_session_in_place() {
 #[kio::test]
 async fn a_narrowed_grant_applies_to_an_embedder_session_in_place() {
 	for version in versions() {
-		let (mut live, producer) = Live::new(version, grant("room", "room")).await;
+		let (lease, producer) = changing(grant("room", "room"));
+		let mut live = Live::new(version, lease).await;
 		live.publish("a");
 		live.publish("b");
 		live.reaches("a").await;
@@ -762,7 +771,8 @@ async fn a_narrowed_grant_applies_to_an_embedder_session_in_place() {
 #[kio::test]
 async fn an_embedder_session_reaches_nothing_outside_its_grant() {
 	for version in versions() {
-		let (mut live, producer) = Live::new(version, grant("room/a", "room/a")).await;
+		let (lease, producer) = changing(grant("room/a", "room/a"));
+		let mut live = Live::new(version, lease).await;
 		live.publish("a");
 		if version.to_string() != "moq-lite-07" {
 			live.publish("b");
@@ -777,4 +787,69 @@ async fn an_embedder_session_reaches_nothing_outside_its_grant() {
 		live.reaches("b").await;
 		live.misses("a").await;
 	}
+}
+
+/// A role-less session admitted only to subscribe has a publisher origin open to the
+/// whole root, yet the relay takes none of its announces until a re-check grants it
+/// publishing, which then applies in place. A client that knows its grant
+/// (moq-lite-07) does not announce before then, so only the others try.
+#[kio::test]
+async fn a_subscribe_only_embedder_session_publishes_once_granted() {
+	let subscribe_only =
+		|| moq_auth::Grant::new(moq_auth::Prefixes::new(), "room".parse::<moq_auth::Prefix>().unwrap());
+	for version in versions() {
+		let (lease, producer) = changing(subscribe_only());
+		let mut live = Live::new(version, lease).await;
+		let knows = version.to_string() == "moq-lite-07";
+		if !knows {
+			live.publish("a");
+		}
+		recorded(&live.seen, "room/a/cam", true).await;
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		assert!(
+			!active(&live.learned, "room/a/up"),
+			"{version}: the relay took an announce"
+		);
+
+		producer.update(grant("room", "room"));
+		if knows {
+			live.publish("a");
+		}
+		live.reaches("a").await;
+	}
+}
+
+/// A token the client presents in band on an embedder's session widens what it
+/// reaches in place, on top of the grant it was admitted on.
+#[kio::test]
+async fn an_in_band_token_widens_an_embedder_session_in_place() {
+	let (auth, mut admissions) = auth::Auth::embedded("edge");
+	let decider = kio::clock::sim::spawn(async move {
+		let admitted = admissions.next().await.expect("the session asks to connect");
+		assert!(!admitted.attached());
+		admitted.grant(moq_auth::lease::Consumer::fixed(grant("room/a", "room/a")));
+		let attached = admissions.next().await.expect("the client attaches a token");
+		assert!(attached.attached());
+		attached.grant(moq_auth::lease::Consumer::fixed(grant("room/b", "room/b")));
+		admissions
+	});
+	let request = auth.request(moq_auth::Transport::Embedded, "/");
+	let lease = kio::clock::timeout(TIMEOUT, auth.admit(request))
+		.await
+		.expect("admit timeout")
+		.expect("admitted");
+	let mut live = Live::new("moq-lite-07".parse().unwrap(), lease).await;
+	live.publish("a");
+	live.reaches("a").await;
+	live.misses("b").await;
+
+	let token = live.session.auth().add("wider").expect("add a token");
+	kio::clock::timeout(TIMEOUT, token.answered())
+		.await
+		.expect("answer timeout")
+		.expect("token granted");
+	live.publish("b");
+	live.reaches("b").await;
+	live.reaches("a").await;
+	drop(decider);
 }

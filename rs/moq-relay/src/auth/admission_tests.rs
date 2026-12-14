@@ -9,7 +9,7 @@ fn prefixes(texts: &[&str]) -> Prefixes {
 }
 
 #[tokio::test]
-async fn gateway_admission_scopes_origins_and_revoke_stops_work() {
+async fn gateway_admission_follows_its_role_and_revoke_stops_work() {
 	let cluster = cluster::Cluster::spawn(cluster::Options::default()).unwrap();
 	let (auth, mut admissions) = auth::Auth::embedded("edge");
 	let mut grant = Grant::new(prefixes(&["media"]), prefixes(&["watch"]));
