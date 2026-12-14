@@ -933,7 +933,7 @@ impl I420 {
 	/// sample is the average of its 2x2 block. The conversion is SIMD where the
 	/// CPU supports it.
 	pub fn from_rgb(rgb: &[u8], stride: u32, size: Size, color: Color) -> Result<Self, Error> {
-		Self::convert(rgb, stride, size, color, "RGB", |planar, range, matrix| {
+		Self::convert(rgb, stride, 3, size, color, "RGB", |planar, range, matrix| {
 			rgb_to_yuv420(planar, rgb, stride, range, matrix, YuvConversionMode::Balanced)
 		})
 	}
@@ -942,7 +942,7 @@ impl I420 {
 	/// I420 in `color`. `stride` is at least `width * 4`; otherwise the same as
 	/// [`from_rgb`](Self::from_rgb).
 	pub fn from_rgba(rgba: &[u8], stride: u32, size: Size, color: Color) -> Result<Self, Error> {
-		Self::convert(rgba, stride, size, color, "RGBA", |planar, range, matrix| {
+		Self::convert(rgba, stride, 4, size, color, "RGBA", |planar, range, matrix| {
 			rgba_to_yuv420(planar, rgba, stride, range, matrix, YuvConversionMode::Balanced)
 		})
 	}
@@ -951,7 +951,7 @@ impl I420 {
 	/// BGRX) to I420 in `color`. `stride` is at least `width * 4`; otherwise the
 	/// same as [`from_rgb`](Self::from_rgb).
 	pub fn from_bgra(bgra: &[u8], stride: u32, size: Size, color: Color) -> Result<Self, Error> {
-		Self::convert(bgra, stride, size, color, "BGRA", |planar, range, matrix| {
+		Self::convert(bgra, stride, 4, size, color, "BGRA", |planar, range, matrix| {
 			bgra_to_yuv420(planar, bgra, stride, range, matrix, YuvConversionMode::Balanced)
 		})
 	}
@@ -968,12 +968,22 @@ impl I420 {
 	fn convert(
 		pixels: &[u8],
 		stride: u32,
+		bytes_per_pixel: u32,
 		size: Size,
 		color: Color,
 		what: &str,
 		convert: impl FnOnce(&mut YuvPlanarImageMut<'_, u8>, YuvRange, YuvStandardMatrix) -> Result<(), YuvError>,
 	) -> Result<Self, Error> {
 		size.validate(what)?;
+		// Check the stride before allocating: with a short stride the length
+		// check below passes for a buffer far smaller than the picture, and the
+		// output would be sized from `size` alone.
+		let row = size.width.checked_mul(bytes_per_pixel);
+		if row.is_none_or(|row| stride < row) {
+			return Err(Error::codec(anyhow::anyhow!(
+				"{what} {size} to I420: stride {stride} is smaller than a row of {bytes_per_pixel}-byte pixels"
+			)));
+		}
 		// `yuv` accepts a last row without its padding but then skips the
 		// final row pair, leaving it unconverted, so insist on whole rows.
 		let needed = (stride as usize).checked_mul(size.height as usize).ok_or_else(|| {
@@ -3503,6 +3513,21 @@ mod tests {
 				"{layout}: short buffer"
 			);
 			assert!(convert(&packed, row - 1, size).is_err(), "{layout}: stride below a row");
+		}
+	}
+
+	/// A stride below one row is refused before the output is allocated, so a
+	/// huge size with an empty buffer errors instead of allocating for it.
+	#[test]
+	fn packed_rgb_checks_the_stride_before_allocating() {
+		let huge = Size::new(u32::MAX - 1, 1 << 31);
+		for layout in ["rgb", "rgba", "bgra"] {
+			for stride in [0, 1, u32::MAX] {
+				assert!(
+					from_packed(layout, &[], stride, huge, crate::Color::BT601).is_err(),
+					"{layout}: stride {stride} with no pixels"
+				);
+			}
 		}
 	}
 
