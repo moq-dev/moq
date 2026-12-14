@@ -150,9 +150,15 @@ test("weekly fuzzing restores and saves minimized target-specific corpora", asyn
 	expect(cached.key).toStartWith(cached["restore-keys"].trim());
 	expect(steps[save].with.path).toBe(cached.path);
 	expect(steps[save].with.key).toBe(cached.key);
-	// Default success guards preserve the last healthy corpus after a crash or failed minimization.
+	// Keep the last healthy cache on a crash or failed minimization. A JS disagreement
+	// must still save this run's discoveries, including the input that failed replay.
 	expect(steps[minimize].if).toBeUndefined();
-	expect(steps[save].if).toBeUndefined();
+	expect(steps[minimize].id).toBe("minimize");
+	expect(steps[save].if).toBe("${{ !cancelled() && steps.minimize.outcome == 'success' }}");
+	const replay = steps.findIndex((step: Step) => step.name === "Replay minimized wire corpus in js/net");
+	expect(replay).toBeGreaterThan(minimize);
+	expect(replay).toBeLessThan(save);
+	expect(steps[replay].run).toContain("just rs fuzz-corpus");
 	expect(steps[minimize].run).toBe("nix develop .#rs --command just rs fuzz --minimize ${{ matrix.target }}");
 	expect(steps.find((step: Step) => step.name === "Preserve failure inputs").if).toBe("${{ failure() }}");
 });

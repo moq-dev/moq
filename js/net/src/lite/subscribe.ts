@@ -5,6 +5,7 @@ import { type Hole, NO_MAX_DELAY } from "../internal.ts";
 import * as Path from "../path.ts";
 import type { Reader, Writer } from "../stream.ts";
 import type { Order, Position, Range, Start } from "../track.ts";
+import { toNumber } from "../util/bigint.ts";
 import { UNBOUNDED } from "../util/key.ts";
 import { lengthLeadingOnes, parts, split } from "../util/varint.ts";
 import {
@@ -29,6 +30,7 @@ import {
 	hasRanges,
 	hasRefresh,
 	hasSkip,
+	hasTrackStream,
 	resolvesStart,
 	Version,
 } from "./version.ts";
@@ -1095,7 +1097,7 @@ export class LiveRanges {
 
 /** Step over the retired `Ordered` byte on a version whose layout still has it. */
 async function skipGroupOrder(r: Reader, version: Version) {
-	if (hasGroupOrder(version)) await r.bool();
+	if (hasGroupOrder(version)) await r.u8();
 }
 
 /** Write the retired `Ordered` byte as 0, keeping a deployed version's field offsets. */
@@ -1255,8 +1257,7 @@ export class SubscribeUpdate {
 		switch (version) {
 			case Version.DRAFT_01:
 			case Version.DRAFT_02:
-				await w.u8(toWire(this.priority));
-				break;
+				throw new Error("SUBSCRIBE_UPDATE requires lite-03 or newer");
 			default:
 				// Lite-07 carries a priority and order per range instead.
 				if (!hasRanges(version)) {
@@ -1297,7 +1298,7 @@ export class SubscribeUpdate {
 		switch (version) {
 			case Version.DRAFT_01:
 			case Version.DRAFT_02:
-				return new SubscribeUpdate({ priority: fromWire(await r.u8()), maxDelay: null });
+				throw new ProtocolViolation("SUBSCRIBE_UPDATE requires lite-03 or newer");
 			default: {
 				// Lite-07 carries a priority and order per range, which the publisher reads off the live
 				// ranges once it applies the edit.
@@ -1628,6 +1629,7 @@ export class SubscribeStart {
 
 	async encode(w: Writer, version: Version): Promise<void> {
 		return Message.encode(w, async (w) => {
+			if (!hasTrackStream(version)) throw new Error("SUBSCRIBE_START requires lite-05 or newer");
 			if (!hasRanges(version)) {
 				if (this.id !== 0n || this.start === undefined || this.largest !== "unknown")
 					throw new Error("one start group before draft-07");
@@ -1646,6 +1648,7 @@ export class SubscribeStart {
 	}
 
 	static async decode(r: Reader, version: Version): Promise<SubscribeStart> {
+		if (!hasTrackStream(version)) throw new ProtocolViolation("SUBSCRIBE_START requires lite-05 or newer");
 		return Message.decode(r, async (r) => {
 			if (!hasRanges(version)) return new SubscribeStart({ id: 0n, start: await r.u62(), largest: "unknown" });
 			const id = await r.u62();
@@ -1682,13 +1685,15 @@ export class SubscribeEnd {
 		this.group = group;
 	}
 
-	async encode(w: Writer, _version: Version): Promise<void> {
+	async encode(w: Writer, version: Version): Promise<void> {
+		if (!hasTrackStream(version)) throw new Error("SUBSCRIBE_END requires lite-05 or newer");
 		return Message.encode(w, async (w) => {
 			await w.u62(this.group);
 		});
 	}
 
-	static async decode(r: Reader, _version: Version): Promise<SubscribeEnd> {
+	static async decode(r: Reader, version: Version): Promise<SubscribeEnd> {
+		if (!hasTrackStream(version)) throw new ProtocolViolation("SUBSCRIBE_END requires lite-05 or newer");
 		return Message.decode(r, async (r) => new SubscribeEnd(await r.u62()));
 	}
 }
@@ -1737,12 +1742,16 @@ export class SubscribeDrop {
 
 	async encode(w: Writer, version: Version): Promise<void> {
 		return Message.encode(w, async (w) => {
+			if (version === Version.DRAFT_01 || version === Version.DRAFT_02)
+				throw new Error("SUBSCRIBE_DROP requires lite-03 or newer");
 			await encodeGroups(w, this.start, this.end, version);
 			if (!hasSkip(version)) await w.u53(0);
 		});
 	}
 
 	static async decode(r: Reader, version: Version): Promise<SubscribeDrop> {
+		if (version === Version.DRAFT_01 || version === Version.DRAFT_02)
+			throw new ProtocolViolation("SUBSCRIBE_DROP requires lite-03 or newer");
 		return Message.decode(r, async (r) => {
 			const { start, end } = await decodeGroups(r, version);
 			if (!hasSkip(version)) await r.u62();
@@ -1809,8 +1818,7 @@ export class SubscribeOld {
 		return Message.decode(r, async (r) => {
 			const { start, end } = await decodeGroups(r, version);
 			const maxAge = await r.u62();
-			if (maxAge > BigInt(Number.MAX_SAFE_INTEGER)) throw new RangeError("max age exceeds safe milliseconds");
-			return new SubscribeOld({ start, end, maxAge: Number(maxAge) });
+			return new SubscribeOld({ start, end, maxAge: toNumber(maxAge) });
 		});
 	}
 }

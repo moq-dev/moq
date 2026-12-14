@@ -505,6 +505,18 @@ impl<'a> Decode<'a, Version> for Cost {
 	}
 }
 
+#[cfg(any(test, feature = "_fuzz"))]
+impl AnnounceBroadcast {
+	/// Only peers with a Node ID exchange these messages. An endpoint refuses even a well-formed one.
+	pub(crate) fn routing(data: &[u8], v: Version) -> bool {
+		v.has_routes()
+			&& matches!(
+				Decoder::new(data, v.into()).varint(),
+				Ok(ANNOUNCE_FLOOR | ROUTE | ROUTE_END | DEAD | DRAIN)
+			)
+	}
+}
+
 impl Encode<Version> for AnnounceBroadcast {
 	fn encode(&self, w: &mut Encoder<'_>, version: Version) -> Result<(), EncodeError> {
 		w.control = Some(crate::stats::Message::Announce);

@@ -611,6 +611,17 @@ audio-devices:
     python3 test/lib/pipewire.py --dir "$dir/pw" -- \
         just rs test -p moq-audio --features capture,pipewire --run-ignored only -E 'test(/^capture::pipewire::/)'
 
+# Compare a moq-net wire corpus with js/net after `just js install frozen`.
+[positional-arguments]
+fuzz-corpus target dir:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export MOQ_CORPUS
+    MOQ_CORPUS=$(mktemp)
+    trap 'rm -f "$MOQ_CORPUS"' EXIT
+    cargo run --locked --manifest-path rs/moq-net/Cargo.toml --features _fuzz --example fuzz-corpus -- "$1" "$2" > "$MOQ_CORPUS"
+    bun test ./js/net/src/lite/corpus.test.ts
+
 # Needs nightly and cargo-fuzz; CI replays the corpus on stable through each
 # crate's own tests instead. See fuzz/Cargo.toml and the README in each rs/<crate>/fuzz/.
 

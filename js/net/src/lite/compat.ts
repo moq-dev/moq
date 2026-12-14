@@ -24,7 +24,9 @@ async function frame(w: Writer, id: number, f: (w: Writer) => Promise<void>): Pr
 
 /** Read the type `id`, then a u16-sized body, refusing anything else. */
 async function unframe(r: Reader, id: number): Promise<Reader> {
-	const kind = await r.u53();
+	if (r.version !== Version.DRAFT_01 && r.version !== Version.DRAFT_02)
+		throw new Error("compatibility setup requires lite-01/02 framing");
+	const kind = await r.u8();
 	if (kind !== id) throw new Error(`unexpected SETUP message type: 0x${kind.toString(16)}`);
 	const size = await r.u16();
 	return new Reader(undefined, await r.read(size), r.version);

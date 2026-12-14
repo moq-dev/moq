@@ -21,9 +21,37 @@ and `varint` targets split that byte between the two protocols, so their
 draft-23 selector is 47. Other selectors in those targets keep their original
 draft mapping so saved inputs replay the same draft.
 
-The Nightly workflow runs every codec target for five minutes and each session target for
+The Weekly workflow runs every codec target for five minutes and each session target for
 fifteen, with a 10 second per-input timeout. Each resumes from the previous run's minimized
 corpus and uploads failure inputs as workflow artifacts.
+
+## Cross-language replay
+
+Weekly replays each minimized `lite`, `ietf`, `varint`, `announce` and `path` corpus in Bun.
+From the repository root, after `just js install frozen`, replay a directory locally with
+
+```bash
+just rs fuzz-corpus lite rs/moq-net/fuzz/corpus/lite
+```
+
+Each line is one observation. A wire record's hex starts **after** the selectors.
+A null result means refusal. Otherwise compare the consumed prefix and canonical
+encoding (null if unencodable). A JS number field can refuse an exact integer above
+2^53 − 1. Bigint varints must agree through the full wire range. A projected encoding
+removes fields the endpoint drops, including authorization tokens and relay properties.
+Both codecs already discard draft-23 Error Details and subscription-only Track Status
+fields. Session reports, FETCH object headers and inline Setup Options have decode-only
+comparisons. Routing messages must be refused by JS. Private lite parameters and
+relay TrackProperties, and IETF PublishOk, PublishSkipped and SubscribeTracks have
+no standalone JS codec. An incomplete selector names no message.
+
+Announcement records compare resolved events through the last valid endpoint message.
+Path records compare UTF-8, both spellings, operations and the lite and namespace bytes.
+The other moq-net targets exercise incremental ingest, request stream state, or full
+sessions (`ingest`, `request`, `session_lite`, `session_ietf`), without a matching JS
+single-input codec. Commit a disagreement in `../fixtures/fuzz.json` with its target, selector bytes
+and the printed observation. Both languages replay those records. Complete messages
+with a specific budget or version selection go in `../fixtures/lite.json`.
 
 ## How it fits together
 
