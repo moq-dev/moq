@@ -28,7 +28,12 @@ type Memory = (Cell | undefined)[][];
 
 // Where characters go: pop-on loads the hidden memory until EOC swaps it in, paint-on and roll-up
 // write the displayed one, and text mode belongs to another service, so its characters are dropped.
-type Mode = { kind: "popon" } | { kind: "painton" } | { kind: "rollup"; depth: number } | { kind: "text" };
+type Mode =
+	| { kind: "unsynced" }
+	| { kind: "popon" }
+	| { kind: "painton" }
+	| { kind: "rollup"; depth: number }
+	| { kind: "text" };
 
 const COLORS: readonly Color[] = ["white", "green", "blue", "cyan", "red", "yellow", "magenta"];
 const PLAIN: Style = { color: "white", italic: false, underline: false };
@@ -101,7 +106,7 @@ export class Decoder {
 
 	#displayed = memory();
 	#hidden = memory();
-	#mode: Mode = { kind: "popon" };
+	#mode: Mode = { kind: "unsynced" };
 	// The cursor, as a zero-based row and column. The column reaches COLUMNS once a character lands in
 	// the last column, so an extended character or backspace after it still steps back onto that cell.
 	#row = ROWS - 1;
@@ -199,7 +204,7 @@ export class Decoder {
 	reset(): void {
 		this.#displayed = memory();
 		this.#hidden = memory();
-		this.#mode = { kind: "popon" };
+		this.#mode = { kind: "unsynced" };
 		this.#row = ROWS - 1;
 		this.#column = 0;
 		this.#style = PLAIN;
@@ -320,16 +325,25 @@ export class Decoder {
 			case 0x2c: // EDM
 				return this.#erase("displayed");
 			case 0x2d: // CR
+				// A continuous roll-up stream may never repeat RU. Use the smallest window until it does.
+				if (this.#mode.kind === "unsynced") {
+					this.#mode = { kind: "rollup", depth: 2 };
+					this.#row = Math.max(this.#row, 1);
+					this.#column = 0;
+					return false;
+				}
 				return this.#carriageReturn();
 			case 0x2e: // ENM
+				if (this.#mode.kind === "unsynced") this.#mode = { kind: "popon" };
 				this.#erase("hidden");
 				return false;
 			case 0x2f: {
-				// EOC: swap the memories and enter pop-on.
-				[this.#displayed, this.#hidden] = [this.#hidden, this.#displayed];
+				// EOC ends a potentially partial cue on join. Start loading the next one without swapping.
+				const swap = this.#mode.kind !== "unsynced";
+				if (swap) [this.#displayed, this.#hidden] = [this.#hidden, this.#displayed];
 				this.#mode = { kind: "popon" };
 				this.#column = 0;
-				return true;
+				return swap;
 			}
 			default: // FON, and the reserved codes
 				return false;
@@ -372,7 +386,7 @@ export class Decoder {
 		return changed;
 	}
 
-	// The memory characters go to, or undefined in text mode.
+	// A row address identifies the channel but can arrive midway through a caption.
 	#target(): Memory | undefined {
 		switch (this.#mode.kind) {
 			case "popon":
@@ -380,6 +394,7 @@ export class Decoder {
 			case "painton":
 			case "rollup":
 				return this.#displayed;
+			case "unsynced":
 			case "text":
 				return undefined;
 		}
