@@ -32,9 +32,14 @@ permissions:
 
 on:
   workflow_call:
+    inputs:
+      emulator:
+        description: Run the emulator instead of the cross-build
+        type: boolean
+        default: false
 
 concurrency:
-  group: android-${{ github.ref }}
+  group: android-${{ inputs.emulator }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -43,6 +48,7 @@ env:
 
 jobs:
   android:
+    if: ${{ !inputs.emulator }}
     name: Android
     # x86_64 rather than the arm runners Nightly uses: GitHub documents the
     # Android SDK and NDK as preinstalled on this image.
@@ -79,6 +85,7 @@ jobs:
         run: just rs android
 
   emulator:
+    if: inputs.emulator
     name: Android emulator
     runs-on: ubuntu-24.04
     timeout-minutes: 30
