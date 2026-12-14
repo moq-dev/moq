@@ -13,7 +13,7 @@ Follows the 2026-12-13 maintainer decision in `kixel-ai/rust2#1764` and `quest/m
 Guidance:
 
 1. Replace `flate2::{Compress, Decompress, FlushCompress, FlushDecompress, Status}` in `rs/moq-net/src/model/flate.rs` and `rs/moq-net/src/model/flate/test.rs` (including `slices_fit_the_bound`'s `window_bits = 9` encoders and `a_final_block_is_malformed`'s `Finish` check) with the published `rust2` zlib streaming `Encoder`/`Decoder` API (`Format::Raw`, `Level`, `WindowBits`, `CompressFlush`, `DecompressFlush`, `Step`, `Status::StreamEnd`, `reset`, `total_in`/`total_out`).
-2. Drop `flate2` from `rs/moq-net/Cargo.toml`, `rs/moq-net/verify-verus/Cargo.toml`, and root `Cargo.toml`, then run `cargo hakari generate` and `just rs cargo-nix`.
+2. Drop `flate2` from `rs/moq-net/Cargo.toml`, `rs/moq-net/verify-verus/Cargo.toml`, and root `Cargo.toml`, refresh the standalone `rs/moq-net/verify-verus/Cargo.lock`, and run `cargo hakari generate` and `just rs cargo-nix`.
 3. Under the recommended embedded WASM option in `rust2`, instantiation is lazy and synchronous on first `Encoder::new`/`Decoder::new`, requiring no browser startup `init()` call; only wire `init(source)` if `rust2` instead adopts the external `.wasm` asset option.
 4. Preserve the `draft-lcurley-moq-flate` wire format (raw DEFLATE, shared per-group window, stripped `00 00 ff ff` sync-flush tail, bounded 1-byte zip-bomb probe, `StreamEnd` rejection) and native `ENCODER_HEAP`/`DECODER_HEAP` accounting; verify native, WASM, and interop tests pass.
 

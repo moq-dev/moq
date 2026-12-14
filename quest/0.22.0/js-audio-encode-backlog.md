@@ -1,20 +1,27 @@
-# [S] Bound live WebCodecs audio backlog before it poisons A/V delay
+# [S] Bound live WebCodecs audio backlog and stop transient stalls from latching A/V delay
 
 ## Goal
 
-Live audio encoding in `js/publish/src/audio/encoder.ts` bounds outstanding WebCodecs `AudioEncoder` work so a transient renderer slowdown sheds excess live audio with clean discontinuities instead of queuing seconds of stale PCM that permanently inflate catalog audio delay and shared A/V playout delay.
+Live audio encoding in `js/publish/src/audio/encoder.ts` bounds outstanding WebCodecs `AudioEncoder` work with clean timeline discontinuities, and `js/publish/src/order.ts` does not permanently latch a transient encoder or callback stall spike as the broadcast's catalog audio delay and shared A/V playout delay floor.
 
-Non-goals: weakening `order.ts`'s monotonic measured catalog delay for real steady-state rendition skew, dropping intentional raw history draining, or changing the wire/catalog format.
+Non-goals: dropping intentional raw history draining, hiding genuine steady-state rendition skew, or changing the wire/catalog format.
 
 ## Plan
 
-- In `js/publish/src/audio/encoder.ts`, live `take()` -> `submit()` pushes onto `owed` and calls `encoder.encode(frame)` without checking `encoder.encodeQueueSize` or live `owed` depth (unlike `js/publish/src/video/encoder.ts`, which sheds frames when `encoder.encodeQueueSize > 0`). During a renderer slowdown (reproduced at `cdc90e0484` with 619 queued inputs / >12 s audio lag, and independently by holding `AudioEncoder` callbacks for 4 s), stale live audio drains seconds late and permanently raises catalog audio delay and shared A/V playout delay in `order.ts`.
-- Bound live encode backlog in `js/publish/src/audio/encoder.ts`:
-  - Shed incoming live frames once outstanding live `AudioEncoder` work exceeds a small bounded budget, cutting the epoch cleanly (`cut()`) so decoders and `order.ts` see a clean discontinuity rather than stretched or late audio.
-  - Keep intentional raw history (`drain()` / `#history` frames) exempt from live shedding so retained history still drains intact.
-  - Preserve sample timing, discontinuity ordering in `owed`, and codecs that buffer multiple inputs before emitting a chunk (e.g. AAC/Opus priming lookahead — do not cap so tightly that normal lookahead frames get dropped).
-  - Ensure stale frames already queued before/during a transient stall cannot permanently poison the advertised catalog delay once live shedding engages or the encoder recovers.
-- Add a deterministic controlled-slow-encoder unit test in `js/publish` covering bounded outstanding work, discontinuity handling, and post-stall delay recovery alongside the existing history and real rendition skew tests, confirming the test fails on the unbounded path.
+Decided 2026-12-13 (maintainer, `/quest-import` of [moq-dev/moq#11636](https://github.com/moq-dev/moq/issues/11636)):
+- ✅ Bound live audio encode backlog in `js/publish/src/audio/encoder.ts` AND prevent transient callback/main-thread stalls from permanently latching catalog delay in `js/publish/src/order.ts` (rejected: bounding `audio/encoder.ts` only while leaving `order.ts` strictly monotonic; not fixing).
+
+Guidance:
+
+- **Bound live backlog in `js/publish/src/audio/encoder.ts`**:
+  - Live `take()` -> `submit()` currently appends to `owed` and calls `encoder.encode(frame)` without checking `encoder.encodeQueueSize` or live `owed` depth (unlike `js/publish/src/video/encoder.ts`, which sheds frames when `encoder.encodeQueueSize > 0`).
+  - Shed excess incoming live audio once outstanding live work exceeds a small bounded budget, cutting the epoch cleanly (`cut()`) so decoders see a clean discontinuity rather than seconds of stale queued audio.
+  - Keep intentional raw history (`drain()` / `#history`) exempt from live shedding, and allow enough bounded slack for codecs that buffer multiple inputs before emitting a chunk (e.g. AAC/Opus priming lookahead) while preserving sample timing and `owed` ordering.
+- **Prevent transient stall latching in `js/publish/src/order.ts` (and/or `encoder.ts` estimator feeding)**:
+  - Bounding queue size alone does not stop a multi-second callback/main-thread stall (the issue's second reproduction held `AudioEncoder` output callbacks for 4 s) from emitting stale chunks that permanently raise the catalog delay floor.
+  - Ensure transient stall spikes (including chunks delayed across a shed/stall boundary or one-off main-thread stalls) do not permanently poison the advertised catalog delay while preserving accurate steady-state delay estimation for real rendition skew.
+- **Verification**:
+  - Add deterministic controlled-slow-encoder and held-callback unit tests in `js/publish` covering bounded outstanding work, clean discontinuity handling, and delay recovery alongside existing history and real rendition skew tests, confirming each fails on the unfixed path.
 
 Public API: none. Wire: none.
 
