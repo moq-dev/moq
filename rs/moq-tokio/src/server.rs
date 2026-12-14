@@ -1295,8 +1295,8 @@ pub(crate) struct Accepted<S> {
 }
 
 /// What the transport knows about an accepted session's link, reported to whoever
-/// authorizes it. Every field is optional: a unix socket has no addresses, and a qmux
-/// stream negotiates no ALPN.
+/// authorizes it. Every field is optional: a Unix socket has no IP addresses, and
+/// plaintext `tcp://` negotiates no ALPN.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Link {
