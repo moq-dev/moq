@@ -3,59 +3,66 @@
 ## Goal
 
 The ignored moq-video tests that need a Windows GPU, and that no CI runner
-hosts, pass on the maintainer's `windows` host (Windows 11, NVIDIA RTX 2070),
+hosts, pass on the maintainer's `windows` host (Windows 11, Intel Graphics and RTX 5060 Ti),
 and what a run breaks is fixed.
 
 ## Plan
 
-Split from [Video hardware validation](/quest/parked/video-hardware.md) 2026-11-15
-(maintainer, /quest-complete): these items need only that host's GPU, not the
-cameras and other machines the rest of that quest waits on. Running ignored
-tests changes no API, but a downstream studio's Windows run lists the parent
-quest as related, so they sit in m4 rather than the lab.
+The serial Windows run on 2026-12-14 used Intel(R) Graphics 32.0.101.9033
+for every hardware test by default. Temporary adapter and MFT logging
+confirmed the selection. The DX12 software refusal test used Microsoft
+Basic Render Driver 10.0.26100.10248. The host also has an NVIDIA GeForce
+RTX 5060 Ti, driver 621.14 (32.0.16.2114).
 
-- Direct3D11 video processing: `d3d11_resize_defaults_to_the_gpu`,
-  `d3d11_resize_matches_cpu`, and
-  `mediafoundation_resized_texture_reencodes_in_place`. `VideoProcessorBlt`
-  can hang on affected drivers, so run them one at a time.
-- WGC conversion and encode: `wgc_conversion_crops_odd_edges_and_preserves_color`,
-  `wgc_conversion_workload`, and
-  `wgc_nv12_encodes_with_matching_color_on_gpu_and_software`; `just rs wgc`
-  runs them with the `wgc_*` capture tests.
-- Media Foundation encode: `mediafoundation_cpu_rgba`.
-  `mediafoundation_camera_texture` needs a camera the host lacks, so it stays
-  in the parent quest.
-- Media Foundation rate control:
-  `encode::backend::mediafoundation::tests::quality_under_a_cap`, run with
-  `--nocapture` so it prints the mode each MFT reports and each scene's mean
-  and peak. It skips without a hardware MFT, so on a hosted runner it passes
-  without encoding. Then measure the average and peak against a 4000 kbps cap
-  on 10 s 720p30 I420 static, talking-head, and high-motion clips (for
-  example `testsrc2` looped from one frame, and `mandelbrot`) with
-  `cargo run --release -p moq-video --example encode-presets -- <clip>.yuv 1280x720 30 4000000 mediafoundation <h264|h265> low-latency`.
-  A peak past the cap tunes `MIN_QP` or `BUFFER_FRAMES` in
-  `mediafoundation.rs`, or narrows which MFTs get peak-constrained VBR.
-  Capped VBR on Media Foundation shipped without this run (maintainer,
-  2026-11-28, [moq-dev/moq#9715](https://github.com/moq-dev/moq/pull/9715)):
-  the `windows` host was down, and its numbers belong here rather than
-  holding that PR.
-- A GPU export on a hardware encoder:
-  `render::export::dx12::tests::exports_an_nv12_texture` (the Platform runner
-  has only WARP, which has no Direct3D11 video device) and
-  `render::export::dx12::tests::media_foundation_encodes_the_export_in_place`.
-  The [studio](https://github.com/moq-dev/studio), the export's main consumer,
-  confirms in its own repository that its Output panel reports no readback on
-  this machine.
+Run from the checkout root with `just rs test -p moq-video --features
+capture,openh264,render --lib --run-ignored all --no-capture --no-fail-fast
+-E 'test(/d3d11_resize_|mediafoundation_resized_texture_reencodes_in_place|wgc_conversion_|wgc_nv12_encodes_with_matching_color_on_gpu_and_software|mediafoundation_cpu_rgba|mediafoundation::tests::quality_under_a_cap|render::export::dx12::tests::/)'`.
+Nextest's `--no-capture` runs one test at a time. Keep doing so because
+`VideoProcessorBlt` can hang on affected drivers.
 
-- `wgc_nv12_encodes_with_matching_color_on_gpu_and_software` also fails on an RTX 5060 Ti
-  host (`mediafoundation 640x480 SPS color`): the Media Foundation H.264 MFT's output for a
-  BT.601 640x480 D3D11 texture omits the SPS color description. Decide whether the MFT
-  ignores the `MF_MT_*` color attributes for texture input or the test expects more than
-  `set_color`'s request-not-guarantee contract, and fix whichever is wrong.
+Passed on Intel: all four `d3d11_resize_*` cases, `mediafoundation_resized_texture_reencodes_in_place`,
+`mediafoundation_cpu_rgba`, `wgc_conversion_workload`, and both hardware DX12
+exports. The WARP refusal passed too. With the D3D11 adapter set to
+NVIDIA, all four resize and three WGC conversion probes passed. Filtering
+the default MFT enumeration for NVIDIA found no usable NVIDIA encoder.
 
-Fix only a defect a run hits, and record the driver version each test ran on.
-Running them here gives them no CI caller, so `sh/gh/test-inventory.allow`
-keeps naming the parent quest as their owner.
+The two WGC color conversions and WGC encode also passed on Intel after
+submitting the synthetic BGRA upload. Without submission, a red frame
+read back as black (Y=16 instead of 81 at every pixel). Intel Quick Sync
+omitted the 640x480 H.264 SPS color description, but the decoder inferred
+BT.601 and recovered red. Both encoders passed at both resolutions.
+
+Remaining work:
+
+- Rerun `encode::backend::mediafoundation::tests::quality_under_a_cap`
+  after the [rate control fix](/quest/0.22.0/mf-h264-bitrate-cap.md).
+  Intel Quick Sync H.264 reported CBR, no QP floor and a three-frame
+  buffer. Calm at 8 Mbps averaged 7999496 bps and peaked at 7999504.
+  Busy at 2 Mbps averaged and peaked at 6000000 bps despite reading back
+  2000000 bps and a 25000-byte buffer. The assertion stopped the test
+  before H.265. With the driver's own buffer, busy peaked at 2382240 bps
+  both before and after the change to 1 Mbps.
+- Repeat the 4000 kbps cap measurements below after fixing rate control.
+  Use `cargo run --release -p moq-video --example encode-presets -- <clip>.yuv 1280x720 30 4000000 mediafoundation <h264|h265> low-latency`
+  for 300 I420 frames per scene. Static is the first testsrc2 frame
+  looped, talking head is [Akiyo](https://media.xiph.org/video/derf/y4m/akiyo_cif.y4m)
+  scaled to 960x720 and centered on black, and high motion is mandelbrot.
+
+Intel Graphics 32.0.101.9033, mean / peak kbps (rolling one-second
+peak), no skipped frames:
+
+| Scene | Intel Quick Sync H.264 | Intel Hardware H.265 |
+| --- | --- | --- |
+| Static | 3980 / 4151 | 199 / 428 |
+| Talking head | 3980 / 4104 | 2721 / 3076 |
+| High motion | 3989 / 4190 | 3988 / 4158 |
+
+Decided 2026-12-14 (afk, /quest-afk): require an explicit SPS description
+from OpenH264 alone. Media Foundation's color attributes are requests.
+Keep decoded color and pixel checks for both encoders.
+
+The camera test stays in [Video hardware validation](/quest/parked/video-hardware.md),
+which also remains the owner in `sh/gh/test-inventory.allow`.
 
 Public API: none. Wire: none.
 
