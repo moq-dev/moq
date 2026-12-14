@@ -747,11 +747,14 @@ fn a_watch_follows_its_token_until_the_handle_ends() {
 	let set = Tokens::new(tokens(&["primary", "alpha", "beta"]));
 	let session = dial(&set, true, false);
 	let mut watch = set.watch(&token("alpha"));
+	let mut late = set.watch(&token("alpha"));
 	let waiter = kio::Waiter::noop();
 	assert!(watch.poll_changed(&waiter).is_pending());
 	session.link.grant(id(&set, "beta"), room("room"));
 	assert!(watch.poll_changed(&waiter).is_pending(), "woke on another token");
 	session.link.grant(id(&set, "alpha"), room("room"));
+	assert_eq!(late.read().grant, Some(room("room")));
+	assert!(late.poll_changed(&waiter).is_pending());
 	let changed = watch.poll_changed(&waiter);
 	assert!(
 		matches!(&changed, Poll::Ready(Ok(status)) if status.grant == Some(room("room"))),

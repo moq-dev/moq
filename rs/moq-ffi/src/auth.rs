@@ -146,7 +146,16 @@ impl MoqTokenWatch {
 		self.peek.peek().into()
 	}
 
-	/// Wait for a different status than at creation or the last change returned.
+	/// Start iteration with the current status, consuming any change up to this snapshot.
+	pub fn read(&self) -> MoqTokenStatus {
+		let _guard = crate::ffi::enter();
+		self.changed
+			.peek_mut(moq_net::auth::TokenWatch::read)
+			.unwrap_or_else(|| self.peek.peek())
+			.into()
+	}
+
+	/// Wait for a different status than at creation, the last read or the last change returned.
 	/// A refusal is a status. The wait errors when the connection ends or the watch is cancelled.
 	pub async fn changed(&self) -> Result<MoqTokenStatus, MoqError> {
 		self.changed

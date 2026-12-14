@@ -557,13 +557,18 @@ pub struct TokenWatch {
 }
 
 impl TokenWatch {
-	/// The token's status right now.
+	/// The token's status right now, without consuming a change.
 	pub fn peek(&self) -> TokenStatus {
 		status(&self.handle.state.read(), &self.token)
 	}
 
-	/// The token's status once it differs from the last one this watch returned (or saw at
-	/// creation).
+	/// Read the current status and use it as the baseline for the next change.
+	pub fn read(&mut self) -> TokenStatus {
+		self.last = self.peek();
+		self.last.clone()
+	}
+
+	/// The token's status once it differs from the last read, change or initial status.
 	///
 	/// # Errors
 	///

@@ -298,6 +298,7 @@ final class SmokeTests: XCTestCase {
         }
         let setup = try tokens.watch("setup")
         let extra = try tokens.watch("extra")
+        let late = try tokens.watch("extra")
         var updates = extra.makeAsyncIterator()
         guard case .pending = try await updates.next()?.verdict else { return XCTFail("expected pending") }
         XCTAssertNil(extra.status().grant)
@@ -312,6 +313,10 @@ final class SmokeTests: XCTestCase {
             return XCTFail("expected unsupported")
         }
         XCTAssertNil(denied.grant)
+        var delayed = late.makeAsyncIterator()
+        guard case .refused(.Unsupported) = try await delayed.next()?.verdict else {
+            return XCTFail("expected the current refusal")
+        }
         guard case .granted = setup.status().verdict else { return XCTFail("expected granted") }
         XCTAssertEqual(setup.status().grant, everything)
         setup.cancel()
@@ -329,6 +334,8 @@ final class SmokeTests: XCTestCase {
         } catch MoqError.Closed {}
         let end = try await updates.next()
         XCTAssertNil(end)
+        let lateEnd = try await delayed.next()
+        XCTAssertNil(lateEnd, "the initial refusal must not be replayed")
         peer.cancel(code: 0)
     }
 

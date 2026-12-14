@@ -1451,6 +1451,7 @@ class SmokeTest {
                     assertFailsWith<MoqException.Config> { tokens.watch("") }
                     val setup = tokens.watch("setup")
                     val extra = tokens.watch("extra")
+                    val late = tokens.watch("extra")
                     val updates =
                         async(start = CoroutineStart.UNDISPATCHED) {
                             extra.updates().take(2).toList()
@@ -1469,6 +1470,7 @@ class SmokeTest {
                     moq.session.cancel(0u)
                     assertFailsWith<MoqException.Closed> { idle.changed() }
                     assertIs<TokenVerdictPending>(idle.updates().toList().single().verdict)
+                    assertIs<TokenVerdictRefused>(late.updates().toList().single().verdict)
                     assertIs<TokenVerdictPending>(statuses.first().verdict)
                     val denied = assertIs<TokenVerdictRefused>(statuses.last().verdict)
                     assertIs<MoqException.Unsupported>(denied.error)

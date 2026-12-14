@@ -555,7 +555,7 @@ class TokenWatch(_Stream[TokenStatus]):
     async def _next(self) -> TokenStatus | None:
         if not self._started:
             self._started = True
-            return self.status()
+            return TokenStatus._from_ffi(self._inner.read())
         try:
             return await self.changed()
         except Exception as err:

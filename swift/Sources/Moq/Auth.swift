@@ -129,7 +129,7 @@ public final class TokenWatch: AsyncSequence, Sendable {
     public func makeAsyncIterator() -> AsyncThrowingStream<TokenStatus, Swift.Error>.Iterator {
         let first = First()
         return moqStream(cancel: { [ffi] in ffi.cancel() }) { [ffi] () async throws -> TokenStatus? in
-            if first.take() { return ffi.status() }
+            if first.take() { return ffi.read() }
             do {
                 return try await ffi.changed()
             } catch let error as MoqError where error.isShutdown {
