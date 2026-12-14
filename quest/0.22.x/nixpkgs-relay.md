@@ -1,70 +1,40 @@
-# [M] moq-relay in nixpkgs
+# [S] Document moq-relay in nixpkgs
 
 ## Goal
 
-`nix-shell -p moq-relay` (and `pkgs.moq-relay` on NixOS) installs the
-released relay from upstream nixpkgs, with kixelated as maintainer, and the
-nixpkgs-update bot keeps it current from our `moq-relay-v*` tags. The first
-nixpkgs package is a `moq-relay` 0.22 release, so this starts after the
-`0.22.0` cut. `doc/setup/install.md` gives the nixpkgs command once the
-package reaches nixpkgs-unstable.
+Ship the released relay in nixpkgs with kixelated as maintainer and
+nixpkgs-update tracking `moq-relay-v*` tags. Once it reaches nixpkgs-unstable,
+document `nix-shell -p moq-relay` and `pkgs.moq-relay` in `doc/setup/install.md`
+beside the existing flake commands.
 
-Out of scope: upstreaming the `services.moq-relay` NixOS module, moq-gst,
-and moq-bench. Our flake, overlay, and nix.moq.dev cache stay as they are for
-`main` and `release` builds. The CLI follows in
-[moq-cli in nixpkgs](/quest/m3/nixpkgs-cli.md).
+Keep the flake, overlay and nix.moq.dev cache for `main` and `release` builds.
+The NixOS service module, moq-gst and moq-bench stay out of scope.
 
 ## Plan
 
-Decided 2026-11-29 (maintainer, recorded by /quest-import of
-[#10156](https://github.com/moq-dev/moq/issues/10156)): ✅ start only after
-the `0.22.0` release cut, so nixpkgs first
-packages a 0.22 release (rejected: packaging the pre-cut line now). The CLI
-package depends on this one, so it inherits the gate.
+Decided 2026-11-05 and 2026-11-29 (maintainer): prepare the relay alone
+after the 0.22.0 cut. The maintainer reviews and submits the nixpkgs PR.
+The [CLI package](/quest/m3/nixpkgs-cli.md) follows separately.
 
-Decided 2026-11-05 (maintainer, /quest-plan):
+Decided 2026-12-14 (afk, /quest-afk): package 0.22.3 with nixpkgs'
+`rust-jemalloc-sys-unprefixed` so fortify stays enabled. Use `gitUpdater`
+to select stable `moq-relay-v*` tags and `nix-update-script` to refresh
+`cargoHash`. The releases API selected 0.22.2 even though 0.22.3 was tagged.
 
-- Which of our outputs become nixpkgs packages?
-  - ✅ moq-relay + moq-cli
-  - NixOS module
-  - moq-gst plugin
-  - moq-bench
-- Who submits the nixpkgs PR?
-  - ✅ Agent preps, you open
-  - Agent opens after your review
-  - You write it by hand
-- Relay first or with the CLI? ✅ (maintainer's words) "moq-relay as a
-  standalone first, moq-cli only when we're happy with the feature set"
+After the waits clear, verify the install command against nixpkgs-unstable,
+update the install guide and delete this quest.
 
-nixpkgs requires a responsible human to review any AI-assisted contribution
-before it is submitted, with an `Assisted-by:` commit trailer naming the tool
-and model (`CONTRIBUTING.md`, "Automation/AI policy"). That is why the
-maintainer opens the PR rather than an agent.
+## Waiting
 
-Two stages, each its own PR here:
-
-1. Prepare. Use the existing kixelated/nixpkgs fork (it exists as of
-   2026-11-12, with no moq-relay branch yet) and push a branch with two commits: kixelated's
-   `maintainers/maintainer-list.nix` entry (GitHub `kixelated`, id 432854),
-   then `pkgs/by-name/mo/moq-relay/package.nix`. Both commits carry
-   `Assisted-by:`. Package from the latest `moq-relay-v*` tag (0.22 or
-   later) with `fetchFromGitHub`, `rustPlatform.buildRustPackage`, `-p moq-relay`, and
-   the `jemalloc` feature our overlay builds (`nix/overlay.nix`,
-   `moqRelayArgs`). Set `passthru.updateScript` to `nix-update-script` with
-   `--version-regex 'moq-relay-v(.*)'`, since the monorepo tags every crate.
-   Run whatever tests pass inside the sandbox rather than disabling them all.
-   Prove it with `nix-build -A moq-relay`, the by-name and nixfmt checks
-   nixpkgs CI runs, `moq-relay --help`, and the update script run once.
-   Then this quest's PR rewrites the quest to the waiting state: a
-   `Maintainer:` item to review the branch and open the nixpkgs PR (agents
-   cannot be the accountable submitter), followed by `NixOS/nixpkgs:` merge
-   and channel items.
-2. Finish. Once `moq-relay` reaches nixpkgs-unstable, add it to
-   `doc/setup/install.md` beside the flake commands, and delete this quest.
-
-The nixpkgs `moq` attribute is an unrelated Go mocking tool
-([matryer/moq](https://github.com/matryer/moq)), which only matters for the
-CLI.
+- Maintainer: review both commits on [kixelated/nixpkgs:moq-relay](https://github.com/kixelated/nixpkgs/tree/moq-relay)
+  and open the PR against NixOS/nixpkgs master in your own words. Keep both
+  `Assisted-by:` trailers. The [nixpkgs AI policy](https://github.com/NixOS/nixpkgs/blob/master/CONTRIBUTING.md#automationai-policy)
+  requires a responsible human to review the contribution before submission.
+  Record the upstream PR link here.
+- NixOS/nixpkgs: merge the maintainer entry and relay package. Verify that
+  the upstream PR is merged and master has `pkgs/by-name/mo/moq-relay/package.nix`.
+- NixOS/nixpkgs: publish the package to nixpkgs-unstable. Verify with
+  `nix run github:NixOS/nixpkgs/nixpkgs-unstable#moq-relay -- --help`.
 
 ## Closes
 
