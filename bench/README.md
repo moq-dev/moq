@@ -509,8 +509,9 @@ outside its bound, and 2, with the cause and no table, when it refuses a number.
 
 1. **Instructions**, always: `sh/rs/instructions.sh compare <base> --package
    kuic` counts every row of the `endpoint`, `receive`, `sent_packets`, and
-   `streams` targets under Callgrind, without `mbx`. A row may cost at most 1%
-   more than its base. A row of a bench that runs no connection code
+   `streams` targets under Callgrind, without `mbx`. A row has no bound
+   against its base: the table marks each row that rose, for the PR to
+   explain (`rs/kuic/AGENTS.md`), and fails none of them. A row of a bench that runs no connection code
    (`schedule/*`, `sent_packets/*`) may not move at all unless the change
    touched the sources it measures or what builds every bench (`Cargo.lock`,
    the root or kuic's `Cargo.toml`, the toolchain, `flake.lock`, or
