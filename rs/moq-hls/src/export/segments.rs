@@ -11,7 +11,7 @@
 //!   (via [`Rendition`]), and yields the CMAF bytes.
 //!
 //! A segment is addressed by its track's tag and its number (the `seg/{tag}.{segment}.m4s`
-//! URI); the number alone is its `EXT-X-MEDIA-SEQUENCE` and the recorder cursor's position. Each
+//! URI); the number alone is its `EXT-X-MEDIA-SEQUENCE` on the playlist. Each
 //! rendition numbers its own segments, so a number means the same on every edge and reload of
 //! that rendition, but nothing across renditions: players match renditions by timestamp.
 
@@ -78,6 +78,13 @@ pub(crate) struct Producer {
 struct State {
 	/// Rows within the window, oldest first. Every row is a complete segment.
 	rows: VecDeque<Row>,
+	/// Media that slid out of the playlist but still fits the recording window, by append position.
+	retained: VecDeque<(u64, Row)>,
+	/// Media count and duration across both queues. Gaps spend neither budget.
+	media_count: usize,
+	media_duration: Duration,
+	/// A cursor before this position missed media, even if only gaps remain in the playlist.
+	lost_before: u64,
 	/// The first listed segment, or the segment that would follow an empty trimmed window.
 	sequence: u64,
 	/// The newest discontinuity seen, retained when the playlist window becomes empty.
@@ -196,7 +203,7 @@ pub(crate) struct Window {
 /// The next segment a [`Consumer`] should emit, resolved from the window.
 enum Next {
 	/// A segment is ready to fetch.
-	Ready(Row),
+	Ready(u64, Row),
 	/// No further segment will ever appear (the media track ended or failed).
 	Done,
 	/// Nothing new yet; wait for the next window change.
@@ -220,14 +227,29 @@ impl State {
 		}
 	}
 
-	/// The row at a cursor's append position, refusing any lost prefix or reset.
+	fn reset(&mut self) {
+		self.rows.clear();
+		self.retained.clear();
+		self.media_count = 0;
+		self.media_duration = Duration::ZERO;
+		self.resets += 1;
+	}
+
+	/// Skip expired gaps, but refuse a reset or any lost media.
 	fn next_at(&self, position: (u64, u64)) -> Result<Next> {
 		let first = self.produced - self.rows.len() as u64;
-		if position.0 != self.resets || position.1 < first {
+		if position.0 != self.resets || position.1 < self.lost_before {
 			return Err(crate::Error::RecordingLagged);
 		}
-		Ok(match self.rows.get((position.1 - first) as usize) {
-			Some(row) => Next::Ready(row.clone()),
+		if position.1 < first {
+			let index = self.retained.partition_point(|(at, _)| *at < position.1);
+			if let Some((at, row)) = self.retained.get(index) {
+				return Ok(Next::Ready(*at, row.clone()));
+			}
+		}
+		let at = position.1.max(first);
+		Ok(match self.rows.get((at - first) as usize) {
+			Some(row) => Next::Ready(at, row.clone()),
 			None if self.live() => Next::Pending,
 			None => Next::Done,
 		})
@@ -264,6 +286,10 @@ impl Producer {
 		Self {
 			state: kio::Producer::new(State {
 				rows: VecDeque::new(),
+				retained: VecDeque::new(),
+				media_count: 0,
+				media_duration: Duration::ZERO,
+				lost_before: 0,
 				sequence: start,
 				discontinuity: 0,
 				phase: Phase::Live,
@@ -288,11 +314,14 @@ impl Producer {
 			// the old window can't be stitched onto the new one, so start over.
 			if super::span(row.pts) < super::span(back.pts) || row.segment <= back.segment {
 				tracing::warn!("HLS segments jumped backwards; resetting the playlist window");
-				state.rows.clear();
-				state.resets += 1;
+				state.reset();
 			}
 		}
 
+		if !row.stop {
+			state.media_count += 1;
+			state.media_duration += row.duration;
+		}
 		state.discontinuity = row.discontinuity;
 		state.rows.push_back(row);
 		state.produced += 1;
@@ -305,7 +334,24 @@ impl Producer {
 			if !evicts(window, state.rows.len(), rest) {
 				break;
 			}
-			state.rows.pop_front();
+			let at = state.produced - state.rows.len() as u64;
+			let expired = state.rows.pop_front().unwrap();
+			if !expired.stop {
+				state.retained.push_back((at, expired));
+			}
+		}
+
+		// A whole playlist of gaps can arrive in the same burst as the preceding media.
+		// Only newer media can evict that segment from a recording.
+		while let Some((at, oldest)) = state.retained.front() {
+			let rest = state.media_duration - oldest.duration;
+			if !evicts(window, state.media_count, rest) {
+				break;
+			}
+			state.lost_before = at + 1;
+			state.media_count -= 1;
+			state.media_duration = rest;
+			state.retained.pop_front();
 		}
 		state.sequence = state.rows.front().unwrap().segment;
 	}
@@ -316,8 +362,7 @@ impl Producer {
 		if let Ok(mut state) = self.state.write()
 			&& !matches!(state.phase, Phase::Cut)
 		{
-			state.rows.clear();
-			state.resets += 1;
+			state.reset();
 		}
 	}
 
@@ -669,17 +714,15 @@ impl Consumer {
 	/// [`CatalogFailed`](crate::Error::CatalogFailed). A denied referenced broadcast fails every
 	/// call with its authorization error.
 	///
-	/// Fetches and transmuxes the next segment's groups. A stop, or a record its successor can't
-	/// bound, is yielded without media, so every segment number is accounted for, except across a
-	/// pause longer than the playlist window: only its newest
-	/// `MAX_SEGMENTS` gaps are listed, since older ones would slide out of every window before
-	/// the next segment, so the numbers before them are skipped. Until the first segment with media,
-	/// rows already listed when the cursor opened whose media the source no longer serves are
-	/// skipped too, so a cursor opened mid-broadcast starts at the oldest segment it can record.
-	/// Otherwise missing window rows or unavailable media fail the recording with
-	/// [`SegmentUnavailable`](crate::Error::SegmentUnavailable) instead of silently omitting
-	/// segments. Fetch/transmux errors leave the cursor in place so the caller can retry. A bound identity's retained media drains after End or Restart; a replacement's
-	/// media is never read under the old rows.
+	/// Gaps keep their segment numbers and carry no media. Across a long pause the cursor
+	/// skips gaps that have left the playlist, retaining media independently of those gaps.
+	/// Until the first segment with media, it also skips rows already listed when the cursor
+	/// opened whose media the source no longer serves.
+	///
+	/// A reset or lost media row fails with [`RecordingLagged`](crate::Error::RecordingLagged).
+	/// Unavailable media fails with [`SegmentUnavailable`](crate::Error::SegmentUnavailable).
+	/// Fetch and transmux errors leave the cursor in place for retry. A bound identity's retained
+	/// media drains after End or Restart. A replacement's media is never read under the old rows.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Segment>>> {
 		if self.fetch.as_ref().is_some_and(Fetch::sizes) {
@@ -732,7 +775,10 @@ impl Consumer {
 		}
 		let found = match ready!(self.state.poll(waiter, |state| -> Poll<Result<Option<Row>>> {
 			match state.next_at(self.position)? {
-				Next::Ready(row) => Poll::Ready(Ok(Some(row))),
+				Next::Ready(at, row) => {
+					self.position.1 = at;
+					Poll::Ready(Ok(Some(row)))
+				}
 				Next::Done => Poll::Ready(Ok(None)),
 				Next::Pending => Poll::Pending,
 			}
@@ -990,12 +1036,12 @@ mod tests {
 		live.push(row(0, 0, 0, 2_000), window);
 		live.push(row(1, 1, 2_000, 2_000), window);
 
-		let Next::Ready(first) = live.state.read().next_at((0, 0)).unwrap() else {
+		let Next::Ready(0, first) = live.state.read().next_at((0, 0)).unwrap() else {
 			panic!("expected a segment");
 		};
 		assert_eq!(first.segment, 0);
 		let next = |segment| (0, segment);
-		let Next::Ready(second) = live.state.read().next_at(next(1)).unwrap() else {
+		let Next::Ready(1, second) = live.state.read().next_at(next(1)).unwrap() else {
 			panic!("expected a segment");
 		};
 		assert_eq!(second.segment, 1);
@@ -1006,6 +1052,35 @@ mod tests {
 
 		live.end();
 		assert!(matches!(live.state.read().next_at(next(2)).unwrap(), Next::Done));
+	}
+
+	#[test]
+	fn recording_across_a_long_pause_keeps_only_a_window_of_media() {
+		let live = Producer::new(0);
+		let window = Duration::from_secs(4);
+		let resume = MAX_SEGMENTS as u64 + 10;
+		live.push(row(0, 0, 0, 2_000), window);
+		for i in 1..resume {
+			live.push(
+				Row {
+					stop: true,
+					groups: Default::default(),
+					..row(i, i, i * 2_000, 2_000)
+				},
+				window,
+			);
+		}
+		live.push(row(resume, 1, resume * 2_000, 2_000), window);
+		assert_eq!(live.window().sequence, resume - 1);
+		assert!(matches!(live.state.read().next_at((0, 0)), Ok(Next::Ready(0, r)) if r.segment == 0));
+		live.push(row(resume + 1, 2, (resume + 1) * 2_000, 2_000), window);
+		assert!(matches!(
+			live.state.read().next_at((0, 0)),
+			Err(crate::Error::RecordingLagged)
+		));
+		assert!(
+			matches!(live.state.read().next_at((0, 1)), Ok(Next::Ready(at, r)) if at == resume && r.segment == resume)
+		);
 	}
 
 	#[test]
@@ -1021,13 +1096,13 @@ mod tests {
 			live.state.read().next_at((0, 0)),
 			Err(crate::Error::RecordingLagged)
 		));
-		assert!(matches!(live.state.read().next_at((0, 1)), Ok(Next::Ready(_))));
+		assert!(matches!(live.state.read().next_at((0, 1)), Ok(Next::Ready(..))));
 		live.push(row(8, 8, 16_000, 2_000), window);
 		assert!(matches!(
 			live.state.read().next_at((0, 1)),
 			Err(crate::Error::RecordingLagged)
 		));
-		assert!(matches!(live.state.read().next_at((0, 3)), Ok(Next::Ready(_))));
+		assert!(matches!(live.state.read().next_at((0, 3)), Ok(Next::Ready(..))));
 		assert!(matches!(live.state.read().next_at((0, 4)), Ok(Next::Pending)));
 		live.clear();
 		live.push(row(0, 0, 0, 2_000), window);
@@ -1035,7 +1110,7 @@ mod tests {
 			live.state.read().next_at((0, 4)),
 			Err(crate::Error::RecordingLagged)
 		));
-		assert!(matches!(live.state.read().next_at((1, 4)), Ok(Next::Ready(_))));
+		assert!(matches!(live.state.read().next_at((1, 4)), Ok(Next::Ready(..))));
 	}
 
 	#[test]
