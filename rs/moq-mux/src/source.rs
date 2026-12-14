@@ -393,6 +393,7 @@ impl Source {
 		self.retain_valid_references("video", &mut catalog.video.renditions);
 		self.retain_valid_references("audio", &mut catalog.audio.renditions);
 		self.retain_valid_references("text", &mut catalog.text.renditions);
+		self.retain_valid_references("thumbnail", &mut catalog.thumbnail.renditions);
 		self.retain_valid_references("json", &mut catalog.json.tracks);
 		self.retain_valid_references("binary", &mut catalog.binary.tracks);
 	}

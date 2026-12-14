@@ -76,6 +76,9 @@ function filterCatalog(catalog: Catalog.Root, usable: Usable): Catalog.Root {
 		text: catalog.text
 			? { ...catalog.text, renditions: filterRenditions(catalog.text.renditions, usable) }
 			: undefined,
+		thumbnail: catalog.thumbnail
+			? { ...catalog.thumbnail, renditions: filterRenditions(catalog.thumbnail.renditions, usable) }
+			: undefined,
 		json: catalog.json ? { ...catalog.json, tracks: filterRenditions(catalog.json.tracks, usable) } : undefined,
 		binary: catalog.binary
 			? { ...catalog.binary, tracks: filterRenditions(catalog.binary.tracks, usable) }

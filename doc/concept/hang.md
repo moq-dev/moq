@@ -131,11 +131,16 @@ by image type and size. Each group contains one complete image.
 ```
 
 In Rust, feed the latest captured or decoded frame to one
-`moq_video::thumbnail::Producer` per rendition. The first live reader triggers
-the first encode. Later joins and `refresh()` requests share the next encode
-once the track's interval permits it, even on a static screen. A relay can
-deliver a cached image first. To see the result of an action, request a refresh
-once it settles and check the image's sampling time on the broadcast clock.
+`moq_video::thumbnail::Producer` per rendition. Use a surface that supports
+`Surface::to_rgba`. GPU-only surfaces without CPU readback cannot be encoded.
+
+The first live reader triggers the first encode. Later joins and
+[`refresh()` requests](/concept/moq-lite#refresh) share the next encode once
+the track's interval permits it, even on a static screen. Remote refresh
+requires moq-lite 07 at every hop. A reader can receive a cached image or
+one already in flight. To see the result of an action, request a refresh
+once it settles and check the sampling time on the broadcast clock. Request
+again if the image predates the action.
 
 ## Data tracks
 

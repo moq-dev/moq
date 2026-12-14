@@ -446,6 +446,7 @@ export class Broadcast {
 				catalog.audio?.renditions,
 				catalog.video?.renditions,
 				catalog.text?.renditions,
+				catalog.thumbnail?.renditions,
 				catalog.json?.tracks,
 				catalog.binary?.tracks,
 			]) {
