@@ -13,7 +13,12 @@ fi
 # Give each backend its own harness teardown, even when the first fails.
 backend=$1
 if [[ $backend == both ]]; then
-    export SOAK_BIN
+    # Cargo can replace either shared executable while the first backend runs.
+    harness_begin soak-bin "just test soak"
+    harness_stage bin/moq-relay "${RELAY_BIN:-$SOAK_BIN/moq-relay}"
+    harness_stage bin/moq-bench "$SOAK_BIN/moq-bench"
+    unset RELAY_BIN
+    export SOAK_BIN="$HARNESS_RUN/bin"
     status=0
     for runtime in tokio uring; do
         bash test/soak/run.sh "$runtime" || {
@@ -58,7 +63,7 @@ harness_spawn churn "$HARNESS_RUN/churn.log" "${bench[@]}" --publishers 2 --conn
 churn=$HARNESS_PID
 harness_spawn publisher "$HARNESS_RUN/publisher.log" "${bench[@]}" --name late --broadcasts 1 --subscribe 0 --group-size 2
 publisher=$HARNESS_PID
-warmup=40
+warmup=180
 harness_spawn cycles "$HARNESS_RUN/cycles.log" env PYTHONPATH=test/lib python3 test/soak/cycles.py \
     "$HARNESS_RUN" "$relay" "$backend" "$warmup" "${bench[@]}"
 harness_wait "$HARNESS_PID" || {
