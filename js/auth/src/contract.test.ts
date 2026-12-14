@@ -194,7 +194,7 @@ test("grant roots and both sides of a mount follow Path.from", () => {
 	const long = "é".repeat(2048);
 	const grants = (path: string) => [{ root: path }, { mounts: { [path]: "target" } }, { mounts: { at: path } }];
 	for (const path of ["", ".svc", "a/*", "a\\\\b", deep, long]) {
-		expect(Path.from(path)).toBe(path);
+		expect(path).toBe(Path.from(path));
 		for (const fields of grants(path)) {
 			expect(GrantSchema.parse({ subscribe: [""], ...fields })).toEqual({ subscribe: ["**"], ...fields });
 		}
