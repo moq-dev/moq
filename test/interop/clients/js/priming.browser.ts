@@ -18,7 +18,11 @@ const CASES = [
 	["aac", 48_000, 1, "disable", undefined],
 ] as const;
 
-for (const engine of ["chromium", "firefox"] satisfies Engine[]) {
+const engines: Engine[] = ["chromium", "firefox"];
+// macOS WebKit exposes the platform AAC encoder, including its longer priming.
+if (process.platform === "darwin") engines.push("webkit");
+
+for (const engine of engines) {
 	test(`${engine}: published audio decodes at its capture timestamp, within one sample`, async () => {
 		const server = await createServer({
 			configFile: false,
@@ -34,6 +38,7 @@ for (const engine of ["chromium", "firefox"] satisfies Engine[]) {
 			page.on("pageerror", (error) => errors.push(error.message));
 			await page.goto(server.resolvedUrls?.local[0] ?? "");
 			for (const [codec, rate, channels, gap, bitrate] of CASES) {
+				if (engine === "webkit" && codec !== "aac") continue;
 				const result: Result = await page.evaluate(
 					async ([codec, rate, channels, gap, bitrate]) => {
 						const p = await import(`${location.origin}/main.ts`);
@@ -43,7 +48,8 @@ for (const engine of ["chromium", "firefox"] satisfies Engine[]) {
 				);
 				const label = `${engine} ${codec} ${rate} Hz x${channels}${gap ? ` after ${gap === true ? "a gap" : gap}` : ""}${bitrate ? ` at ${bitrate} bps` : ""}`;
 				if (result.kind === "unsupported") {
-					// Every engine encodes Opus; AAC depends on the platform's encoder.
+					// WebKit on macOS is the dedicated AAC regression lane.
+					expect(engine).not.toBe("webkit");
 					console.info(`unsupported: ${label}`);
 					expect(codec).toBe("aac");
 					continue;
