@@ -4069,7 +4069,10 @@ export class Producer {
 	 * Rust `track::Producer`; refuse a request with an error through `Request.reject` instead.
 	 */
 	close(): void {
-		if (this.#state.end.peek() !== undefined) return this.#close(undefined);
+		if (this.#state.end.peek() !== undefined) {
+			this.#close(undefined);
+			return;
+		}
 		const code = this.#broadcastClosed?.peek() === null ? StreamCode.Unroutable : StreamCode.Cancel;
 		this.#close(new StreamError(code, { message: `track ${this.name} closed without finish` }));
 	}
