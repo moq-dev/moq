@@ -225,7 +225,10 @@ fn hits_from_an_unseeded_thread_diverge() {
 		replay.run(0, &());
 	});
 	std::fs::remove_dir_all(kept).unwrap();
-	assert!(failure.contains("diverged in the case's sim_sometimes! hits"), "{failure}");
+	assert!(
+		failure.contains("diverged in the case's sim_sometimes! hits"),
+		"{failure}"
+	);
 }
 
 /// A broken `sim_always!` fails its case, naming the site and the seed that replays it.
@@ -237,6 +240,9 @@ fn a_broken_always_fails_its_case() {
 		replay.run(3, &3);
 	});
 	std::fs::remove_dir_all(kept).unwrap();
-	assert!(failure.contains(r#"kio::sim_always!("not-three") failed: seed != 3"#), "{failure}");
+	assert!(
+		failure.contains(r#"kio::sim_always!("not-three") failed: seed != 3"#),
+		"{failure}"
+	);
 	assert!(failure.contains("KIO_SIM_SEED=3"), "{failure}");
 }

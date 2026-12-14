@@ -420,8 +420,9 @@ where
 			);
 			let trace = replica.as_ref().map(|dir| Arc::new(Trace::create(&dir.join("trace"))));
 			// Called inside the run, so a timer the case makes up front is a simulated one.
-			let (output, hits) =
-				super::assertions::collect(|| super::enter(seed, None, config, trace, async move { case(input).await }));
+			let (output, hits) = super::assertions::collect(|| {
+				super::enter(seed, None, config, trace, async move { case(input).await })
+			});
 			if let Some(dir) = &replica {
 				let output = serde_json::to_vec(&output).expect("serialize a kio::clock::sim::Replay output");
 				write(&dir.join("output.json"), &output);
