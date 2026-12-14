@@ -5027,6 +5027,7 @@ dependencies = [
  "reqwest",
  "rind",
  "rind-str0m",
+ "socket2 0.6.5",
  "str0m",
  "thiserror 2.0.21",
  "tokio",

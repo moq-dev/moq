@@ -7,7 +7,7 @@ use crate::{SessionError, datagram, frame, group, origin, track};
 use rangemap::RangeMap;
 use std::{
 	borrow::Cow,
-	collections::{BTreeMap, HashMap, VecDeque},
+	collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
 	ops::{Bound, ControlFlow, Range},
 	sync::{
 		Arc, Mutex,
@@ -4233,10 +4233,13 @@ enum Single {
 
 /// A lite-07 subscription's answers, one per range.
 struct Ranges {
-	/// Each live range's answer, by Range ID.
-	states: std::collections::BTreeMap<u64, RangeState>,
-	/// How many of `states` still wait, so a pass with none waiting costs nothing.
-	waiting: usize,
+	/// Only unanswered IDs are needed: retirement and an answer both forget the range.
+	waiting: BTreeMap<u64, Unstarted>,
+	/// Placed ranges waiting for the live edge or the start of the whole feed.
+	edge: BTreeSet<u64>,
+	feed: BTreeSet<u64>,
+	/// New or changed placements to answer on the next pass.
+	due: BTreeSet<u64>,
 	/// How many of those waiting start at the oldest group, so a pass with none costs nothing.
 	oldest: usize,
 	delivery: Delivery,
@@ -4244,16 +4247,6 @@ struct Ranges {
 	/// delivery to resolve or for the first SUBSCRIBE_START, `Duration::MAX` with none held. An
 	/// unjudged `OLD` among them names no wider, since a widening since never judged it.
 	held_narrowest: Duration,
-}
-
-/// One lite-07 range's answer.
-#[derive(Clone, Copy, Debug)]
-enum RangeState {
-	/// No SUBSCRIBE_START yet: the range as it was asked.
-	Waiting(Unstarted),
-	/// Answered by its SUBSCRIBE_START, or by SUBSCRIBE_END at group 0 on a track that ended
-	/// before its first group.
-	Started,
 }
 
 /// Where a lite-07 subscription's delivery starts, and what holds the drops a subscriber
@@ -4285,8 +4278,10 @@ impl Answer {
 				held_end: None,
 			}),
 			(true, true) => Self::Ranges(Ranges {
-				states: Default::default(),
-				waiting: 0,
+				waiting: BTreeMap::new(),
+				edge: BTreeSet::new(),
+				feed: BTreeSet::new(),
+				due: BTreeSet::new(),
 				oldest: 0,
 				delivery: Delivery::Unresolved {
 					served: None,
@@ -4331,7 +4326,7 @@ impl Answer {
 	/// How many lite-07 ranges still wait for their SUBSCRIBE_START.
 	fn waiting(&self) -> usize {
 		match self {
-			Self::Ranges(ranges) => ranges.waiting,
+			Self::Ranges(ranges) => ranges.waiting.len(),
 			_ => 0,
 		}
 	}
@@ -4376,51 +4371,37 @@ impl Ranges {
 	/// Ask range `id` as `asked`, waiting for its SUBSCRIBE_START.
 	fn ask(&mut self, id: u64, asked: Unstarted) {
 		self.retire(id);
-		self.states.insert(id, RangeState::Waiting(asked));
-		self.waiting += 1;
+		self.waiting.insert(id, asked);
 		self.oldest += usize::from(asked.oldest);
 	}
 
-	/// Forget range `id`: one retired before its start resolved is owed no SUBSCRIBE_START.
+	/// A retired or answered range is owed no further SUBSCRIBE_START.
 	fn retire(&mut self, id: u64) {
-		if let Some(RangeState::Waiting(asked)) = self.states.remove(&id) {
-			self.waiting -= 1;
+		if let Some(asked) = self.waiting.remove(&id) {
 			self.oldest -= usize::from(asked.oldest);
-		}
-	}
-
-	/// Mark range `id` answered.
-	fn answer(&mut self, id: u64) {
-		if let Some(state) = self.states.get_mut(&id) {
-			if let RangeState::Waiting(asked) = state {
-				self.waiting -= 1;
-				self.oldest -= usize::from(asked.oldest);
-			}
-			*state = RangeState::Started;
+			self.edge.remove(&id);
+			self.feed.remove(&id);
+			self.due.remove(&id);
 		}
 	}
 
 	/// The ranges still waiting, by Range ID, each as it was asked.
 	fn waiting(&self) -> impl Iterator<Item = (u64, Unstarted)> + '_ {
-		self.states.iter().filter_map(|(id, state)| match state {
-			RangeState::Waiting(asked) => Some((*id, *asked)),
-			RangeState::Started => None,
-		})
+		self.waiting.iter().map(|(&id, &asked)| (id, asked))
 	}
 
-	/// The Range IDs still waiting, lowest first.
-	fn waiting_ids(&self) -> Vec<u64> {
-		match self.waiting {
-			0 => Vec::new(),
-			_ => self.waiting().map(|(id, _)| id).collect(),
-		}
-	}
-
-	/// How range `id` was asked, while it waits.
 	fn asked(&self, id: u64) -> Option<Unstarted> {
-		match self.states.get(&id) {
-			Some(RangeState::Waiting(asked)) => Some(*asked),
-			_ => None,
+		self.waiting.get(&id).copied()
+	}
+
+	/// Recheck only IDs the window placed since the last pass. Its first snapshot and a
+	/// rebuild invalidate all placements, including those held for the edge or feed.
+	fn refresh(&mut self, track: &mut track::Subscriber) {
+		match track.take_changes() {
+			Some(ids) => self
+				.due
+				.extend(ids.into_iter().filter(|id| self.waiting.contains_key(id))),
+			None => self.due.extend(self.waiting.keys().copied()),
 		}
 	}
 }
@@ -5237,20 +5218,39 @@ impl TrackRun {
 		let Some(ranges) = self.answer.ranges() else {
 			return Ok(false);
 		};
-		let ids = ranges.waiting_ids();
-		if ids.is_empty() {
+		if ranges.waiting.is_empty() {
 			return Ok(false);
 		}
-		let asked: Vec<Unstarted> = ids.iter().map(|id| ranges.asked(*id).expect("waiting")).collect();
 		let largest = self.settled_largest(finished, waiter);
 		let per_range = self.per_range(waiter);
-		// A received copy is never the source, so skip the serving-copy lookup there.
+		let ranges = self.answer.ranges().expect("lite-07");
+		if finished {
+			ranges.due.extend(ranges.waiting.keys().copied());
+		} else {
+			ranges.refresh(&mut self.track);
+		}
+		if largest != lite::Edge::Unknown {
+			ranges.due.append(&mut ranges.edge);
+		}
+		if !ranges.feed.is_empty() && (!per_range || self.track.poll_start(waiter).is_ready()) {
+			ranges.due.append(&mut ranges.feed);
+		}
+		if ranges.due.is_empty() {
+			return Ok(false);
+		}
+		let ids = std::mem::take(&mut ranges.due);
 		let own = !per_range && self.track.reads_source(waiter);
 		let resolved = self.track.resolved_keys(ids.iter().copied());
 		let mut answers = Vec::new();
 		let mut lowest = from;
-		for ((id, asked), resolved) in ids.into_iter().zip(asked).zip(resolved) {
+		for (id, resolved) in ids.into_iter().zip(resolved) {
+			let asked = ranges.waiting[&id];
+			ranges.edge.remove(&id);
+			ranges.feed.remove(&id);
 			if asked.live && largest == lite::Edge::Unknown {
+				if resolved.is_some() {
+					ranges.edge.insert(id);
+				}
 				continue;
 			}
 			let start = match resolved {
@@ -5290,7 +5290,10 @@ impl TrackRun {
 						(false, _) if per_range => match self.track.poll_start(waiter) {
 							Poll::Ready(source) => Some(resolved.start.max(source.unwrap_or(from))),
 							Poll::Pending if finished => Some(resolved.start.max(from)),
-							Poll::Pending => continue,
+							Poll::Pending => {
+								ranges.feed.insert(id);
+								continue;
+							}
 						},
 						(false, _) => Some(resolved.start.max(from)),
 					};
@@ -5785,12 +5788,22 @@ impl TrackRun {
 		let Some(ranges) = self.answer.ranges() else {
 			return false;
 		};
-		let ids = ranges.waiting_ids();
-		if self.track.resolved_keys(ids).iter().all(Option::is_some) {
+		if ranges.waiting.is_empty() || self.track.poll_start(waiter).is_ready() {
 			return false;
 		}
-		// Pending while a range waits on the copy to place it, which the copy's answer wakes.
-		self.track.poll_start(waiter).is_pending()
+		// Register before checking: the read may have placed another range since report_started.
+		if ranges.delivery.from().is_some() {
+			ranges.refresh(&mut self.track);
+			if !ranges.due.is_empty() {
+				waiter.waker().wake_by_ref();
+				return true;
+			}
+			return ranges.waiting.len() > ranges.edge.len() + ranges.feed.len();
+		}
+		self.track
+			.resolved_keys(ranges.waiting.keys().copied())
+			.iter()
+			.any(Option::is_none)
 	}
 
 	/// Lite-07, on a track that ended before its first group: its SUBSCRIBE_END at group 0
@@ -5799,9 +5812,11 @@ impl TrackRun {
 		let Some(ranges) = self.answer.ranges() else {
 			return;
 		};
-		for id in ranges.waiting_ids() {
-			ranges.answer(id);
-		}
+		ranges.waiting.clear();
+		ranges.edge.clear();
+		ranges.feed.clear();
+		ranges.due.clear();
+		ranges.oldest = 0;
 		ranges.delivery = Delivery::Answered { from: 0 };
 	}
 
@@ -6001,7 +6016,7 @@ impl TrackRun {
 		let Some(ranges) = self.answer.ranges() else {
 			return Ok(());
 		};
-		ranges.answer(start.id);
+		ranges.retire(start.id);
 		let held = match &mut ranges.delivery {
 			Delivery::Withheld { from, held } => {
 				let held = std::mem::take(held);

@@ -689,6 +689,9 @@ pub(crate) mod fixtures {
 }
 
 #[cfg(test)]
+mod test;
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 	use bytes::BufMut;

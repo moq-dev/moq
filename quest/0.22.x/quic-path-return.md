@@ -1,14 +1,18 @@
-# [M] A path that's back is used within an RTT
+# [L] An outage's losses don't hold a trunk below its rate
 
 ## Goal
 
-After a link outage in either direction, `kuic` resumes sending within
-about one RTT of the path's return, and the outage doesn't leave smoothed RTT
-inflated. Today a 5 s one-way outage leaves the relay's next send 2.4 s after
-the link returns, on its backed-off probe timer. A two-way outage raises
-smoothed RTT from 105 ms to between 0.74 and 0.99 s, and puts the next send
-0.95 to 7.76 s after the return. The consumer is MPEG-TS trunks under a fixed
-`moq export ts --delay`, which compete with SRT on outage loss.
+Once a link outage in either direction ends and a probe finds the path, the
+congestion controller's response to the outage's losses doesn't hold an
+MPEG-TS trunk below its multiplex's rate, so what it produces after the return
+reaches the subscriber inside a 2 s `moq export ts --delay` behind a short
+queue too. Graded on the relay matrix of
+[moq-dev/moq#8559](https://github.com/moq-dev/moq/issues/8559) by
+`just rs quic-sim`'s `tests::outage::measure`: a trunk catches up inside a
+delay when everything produced from the link's return on reaches the
+subscriber within it. Today it misses two of its 18 cells, both short-queued
+(`cake`-like) at 2 s: relay→subscriber, and both ways. The consumer is
+MPEG-TS trunks, which compete with SRT on outage loss.
 
 ## Plan
 
@@ -22,35 +26,54 @@ issue reasons it but has not isolated it. (Superseded 2026-12-08, maintainer,
 `/quest-plan`: re-opened in `/quest/0.24/quic-careful-resume.md` with a
 measure-first redial-ramp precondition.)
 
-Verified in `kuic`'s connection code:
+Decided 2026-12-13 (maintainer,
+[moq-dev/moq#11562](https://github.com/moq-dev/moq/pull/11562#issuecomment-7675718043)):
+✅ restate the Goal as "after an outage, a trunk catches up inside its
+`moq export ts --delay`", graded on the issue's relay matrix, and pick the
+least aggressive Data-space PTO backoff cap that meets it (likely 2^2), plus
+the RTT fix (rejected: cap at 2^1 to meet the old "within about one RTT"
+wording, which the import agent wrote rather than the maintainer; cap at 2^2
+without regrading; RTT fix only).
 
-- One-way outage. `on_loss_detection_timeout` arms `probe_when_heard` once
-  ([moq-dev/moq#6178](https://github.com/moq-dev/moq/pull/6178)), and
-  `Path::on_heard` clears it on the first packet heard. In a one-way outage,
-  the subscriber's own packets spend it while the relay's direction is still
-  dead, so nothing remains to fire when that direction returns.
-  `pto_time_and_space` then waits out `pto_base * 2^pto_count`.
-- Two-way outage. `RttEstimator::update` takes the first acknowledgment after
-  the return as an ordinary sample, which spans the outage (about 5 s), with
-  no outlier guard.
-- Additional root causes reported by `kixel-ai/kixel.ai` m1 (`quest/m1/fleet/flap-stall.md`,
-  promoted to m1 on 2026-11-26): a stretched `3 * PTO` (~29 s) idle timeout
-  after a link flap and a full congestion window holding back ACKs on path
-  return. Check both alongside the probe and RTT fixes above.
+Decided 2026-12-13 (maintainer,
+[moq-dev/moq#11562](https://github.com/moq-dev/moq/pull/11562#issuecomment-7676607926)):
+✅ land the Data-space PTO backoff cap (2^2, with a bare PING past it) and the
+RTT fix in #11562, and rewrite this quest to what remains: an outage's losses
+holding a trunk below its rate (rejected: fix the congestion response in
+#11562 too; delete this quest and accept the short-queued 2 s misses).
 
-Recommended fixes, to be confirmed by measurement:
+Measured on [moq-dev/moq#11562](https://github.com/moq-dev/moq/pull/11562)
+(`tests::outage::measure`, seeds 0–2: 20 Mb/s, 100 ms RTT, a 9.95 Mb/s
+multiplex served newest group first, a 5 s outage, short-queued and
+bufferbloated, both ends on moq-tokio's default transport: KBR, no MTU
+discovery, 4 MiB windows). Every direction the outage took down carries a
+datagram again 0.05–0.46 s after the return, and every bufferbloated cell and
+every 5.75 s and 11.71 s cell passes. What misses 2 s short-queued is the rate
+after the path is found (traced on seed 0 at 3534c12e1d under kuic's default
+BBR3, while probes past the cap still carried data; KBR is BBR3 with an RTT
+step-down, and these traces weren't repeated under it):
 
-- Keep the heard-probe armed until new data is acknowledged, rate-limited so
-  a one-way outage doesn't send a probe per packet received (#6178's
-  concern).
-- Keep a sample out of smoothed RTT when its packet was sent before a probe
-  timeout that went unanswered. RFC 9002 leaves this to the implementation.
+- **Relay→subscriber** (0.00–0.77 s of post-return video misses 2 s): the
+  relay declares persistent congestion (RFC 9002 §7.6), and `kongest::bbr3`'s
+  `on_loss` collapses the window to `min_pipe_cwnd`, 4 packets (5.8 KB at
+  0.8 s). It regrows to 293 KB by 1.7 s, and the restart then loses packets in
+  the 15 ms queue. Video produced 30 ms after the return arrived 2.13 s after
+  it.
+- **Both ways** (1.01–1.06 s misses 2 s): no collapse, but BBR's window holds
+  at 42–45 KB, its bandwidth estimate drops from 2.50 to 1.75 MB/s, and it
+  delivers about 3 Mb/s for 2.5 s, until its next bandwidth probe raises the
+  window at 2.9 s.
 
-Grade on the issue's shape (20 Mb/s `cake`, 100 ms RTT, a 9.95 Mb/s
-multiplex, 5 s outage one-way and both ways, three replicates) and on
-bufferbloat: time from the return to the first send and to the multiplex's
-rate, and video lost under `--delay` 2 s, 5.75 s, and 11.71 s. Report
-spurious probes during the outage.
+The same transport with the backoff uncapped met 9 of 18 cells, the downed
+directions carrying nothing for 1.93–2.43 s after the return.
+
+The fix belongs in `kongest`'s loss response after a blackout (persistent
+congestion's collapse, and BBR's short-term loss bounds `bw_shortterm` and
+`inflight_shortterm`), not the probe timer. Grade it on the two missing cells
+without losing any of the other 16, keep `tests::outage`'s gate tests green,
+and check `just bench-cc`'s scorecard for the controller every connection
+runs. A departure from an RFC 9002 or BBR draft requirement is the
+maintainer's call.
 
 Public API: none. Wire: none.
 

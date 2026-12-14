@@ -22637,6 +22637,10 @@ rec {
             packageId = "rind-str0m";
           }
           {
+            name = "socket2";
+            packageId = "socket2 0.6.5";
+          }
+          {
             name = "str0m";
             packageId = "str0m";
             usesDefaultFeatures = false;

@@ -2190,7 +2190,7 @@ async fn served_group(info: crate::track::Info, ietf: bool) -> Vec<u8> {
 	let origin = crate::origin::Config::default().produce();
 	let broadcast = origin.route("room", crate::origin::RouteOptions::hidden()).unwrap();
 	broadcast.announce().unwrap();
-	let track = broadcast.broadcast().create_track("video", info).unwrap();
+	let track = broadcast.broadcast().received_track("video", info).unwrap();
 	let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 	for (millis, payload) in [(0, &b"key"[..]), (33, b"delta")] {
 		group

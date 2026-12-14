@@ -27,5 +27,5 @@ Public API: additive (defaulted no-op resume hook on `kongest::Controller`). Wir
 
 ## Related
 
-- [A path that's back is used within an RTT](/quest/0.22.x/quic-path-return.md) - recovery on a live connection rather than a reconnect
+- [An outage's losses don't hold a trunk below its rate](/quest/0.22.x/quic-path-return.md) - recovery on a live connection rather than a reconnect
 - [Per-stream and per-datagram deadlines](/quest/m4/quic-deadline.md) - historical 2026-11-12 deletion record superseded by this quest
