@@ -251,6 +251,8 @@ test("a slow bucket reader drains the active run before switching or reporting l
 	first.update({ epoch: "one" }, key());
 	expect(await bucket.next()).toMatchObject({ kind: "frame", frame: { epoch: "one" } });
 
+	// Unlisting leaves the subscription open for the final counters.
+	broadcast.removeTrack("bucket.one.json");
 	const pending = bucket.next();
 	const skipped = publish(broadcast, "bucket.two.json");
 	skipped.update({ epoch: "two" }, key());

@@ -121,9 +121,10 @@ export class BucketReader {
 
 	/**
 	 * The current run's newest frame, `ended` once that run ends with no newer one listed, or
-	 * `undefined` once the broadcast ends. A run error ends just that run. A listing error
-	 * closes the reader after the active run drains. Runs that start and finish while
-	 * it drains can disappear from the listing before the next read.
+	 * `undefined` once the active run and listing both end. A run error ends just that run.
+	 * Listing errors surface once after the active run drains. Unlisting alone does not
+	 * end a subscription. If the publisher leaves it open, call close() to stop waiting.
+	 * Runs that start and finish while draining may disappear before the next read.
 	 */
 	next(): Promise<BucketUpdate | undefined> {
 		// Calls run one at a time, since each one advances the shared listing and run.
