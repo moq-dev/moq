@@ -3024,6 +3024,9 @@ impl Cursor {
 		// One lock for the judgement, since every subscriber of the track probes through it.
 		let asks = {
 			let state = self.state.read();
+			if self.drops.is_some() {
+				misses.reopen_unreported(&state, &self.record);
+			}
 			let taken = &self.record.delivered;
 			misses.judge(
 				&state,

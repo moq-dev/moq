@@ -28968,3 +28968,51 @@ fn an_arrival_read_takes_a_group_created_below_a_finished_end() {
 	assert_eq!(arrival.assert_group().start, 0, "lands at once");
 	arrival.assert_no_group();
 }
+
+/// Lite-07 closes a FINed bounded subscription on told coverage while the track stays live.
+#[test]
+#[cfg(feature = "async")]
+fn a_skip_forgotten_before_reporting_is_filled() {
+	for expiry in [false, true] {
+		let pool = cache::Pool::new(cache::Config::default().with_expiry(cache::DEFAULT_EXPIRY));
+		let mut producer = track_producer_pooled("test", pool.clone());
+		producer.received();
+		let dynamic = producer.requests();
+		producer.start_at(3).unwrap();
+		producer.set_fed(Fed::none());
+		write_group(&producer, 3);
+		producer.drop_groups(0..1);
+		// The pending run coalesces, but its two halves expire separately.
+		producer.skip_groups(1..2);
+		elapse(&producer, cache::DEFAULT_EXPIRY / 2);
+		producer.skip_groups(2..3);
+		let mut reader = producer.subscribe(patient().with_range(0..3));
+		let waiter = kio::Waiter::noop();
+		assert_eq!(reader.poll_drop(&waiter), Poll::Ready((0..1, Hole::Drop)));
+		assert!(dynamic.poll_requested_fill(&waiter).is_pending());
+		let missing = if expiry {
+			elapse(&producer, cache::DEFAULT_EXPIRY);
+			pool.sweep();
+			assert_eq!(reader.poll_queued_drop(&waiter), Poll::Ready((2..3, Hole::Skip)));
+			1..2
+		} else {
+			for key in (4..4 + 2 * MAX_FINAL_RUNS as u64).step_by(2) {
+				producer.skip_groups(key..key + 1);
+			}
+			1..3
+		};
+		assert!(reader.poll_queued_drop(&waiter).is_pending());
+		assert!(reader.poll_drop(&waiter).is_pending());
+		assert!(!reader.told_covered(0));
+		let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
+			panic!("the forgotten answer must be asked again, expiry={expiry}");
+		};
+		assert_eq!(fill.start().group..fill.end(), missing);
+		fill.skip_groups(missing.clone());
+		drop(fill);
+		assert_eq!(reader.poll_drop(&waiter), Poll::Ready((missing, Hole::Skip)));
+		assert!(reader.told_covered(0));
+		assert!(reader.poll_drop(&waiter).is_pending());
+		assert!(dynamic.poll_requested_fill(&waiter).is_pending());
+	}
+}
