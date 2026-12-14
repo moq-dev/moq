@@ -54,6 +54,7 @@ watched at 100 ms by one viewer and 10 s by another.
 | How do I add chat, state, or custom tracks? | [JSON tracks](/lib/js/json), [rooms](/lib/js/room), or [raw pub/sub](/lib/rs/moq-net) |
 | How does media encryption fit in? | [hang](/concept/hang#encryption) and the [E2EE draft](/draft/moq-e2ee) |
 | How do multiple relays or redundant sources fit together? | [Clustering](/bin/relay/cluster) and [redundant ingest](/setup/redundancy) |
+| How do I seek to a time or read one group? | [Addressing by time](/concept/time-addressing) |
 | How do restarts and failover keep content apart? | [Identity and recovery](/concept/identity) |
 | Which package implements this layer? | [Libraries](/lib/) to integrate it, [repository map](/setup/repository) to change it |
 | How can I observe a running system? | [Inspect a relay](/bin/inspect) and [stats](/concept/stats) |
