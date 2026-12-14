@@ -301,7 +301,7 @@ impl Connection {
 		if let Err(err) = self.process(payload, now) {
 			self.fail(err);
 		}
-		self.observe_credit(now);
+		self.streams.observe_credit(now, self.is_closed());
 	}
 
 	/// The transport found the peer violating its framing, such as overrunning a buffer it
@@ -474,6 +474,7 @@ impl Connection {
 	/// Accrue a writer's wait on the peer's credit, and a hold on the spent receive window, up to `now`
 	fn observe_credit(&mut self, now: Instant) {
 		let closed = self.is_closed();
+		self.streams.settle_grants(now, closed);
 		self.streams.observe_credit(now, closed);
 	}
 

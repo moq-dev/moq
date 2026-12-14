@@ -829,8 +829,7 @@ impl StreamsState {
 		// The usual case: a clear episode stays clear, and nothing is held without a holder of a
 		// spent window
 		let spent = !closed && self.window_max_data <= self.data_recvd;
-		if self.admission.is_idle()
-			&& self.send_stalls.episode == Episode::Clear
+		if self.send_stalls.episode == Episode::Clear
 			&& self.holds.since.is_none()
 			&& (!spent || self.holds.by.is_none())
 		{
@@ -843,11 +842,6 @@ impl StreamsState {
 	// function, `receive_lease_counted::read/streams_1[packets_2]` runs 0.12% more instructions;
 	// `#[inline(never)]` here saved under 0.1%, so the compiler keeps the choice)
 	fn accrue_credit(&mut self, now: Instant, closed: bool) {
-		if !closed && self.admission.settle(now) {
-			self.distribute();
-			// Credit handed on by expiry gets a full turn of its own.
-			self.admission.settle(now);
-		}
 		let waiting = !closed && self.data_sent == self.max_data && self.admission.any_blocked();
 		let stalls = &mut self.send_stalls;
 		if let Episode::Since(since) = stalls.episode {
@@ -1402,6 +1396,16 @@ impl StreamsState {
 		(self.max_data - self.data_sent)
 			// `send_window` can be set after construction to something *less* than `buffered_data`
 			.min(self.send_window.saturating_sub(self.buffered_data))
+	}
+
+	/// Only transmit and timeout drives have a fresh clock. A datagram may have waited in the
+	/// endpoint queue longer than the entire scheduling allowance before it woke the writer.
+	pub(crate) fn settle_grants(&mut self, now: Instant, closed: bool) {
+		if !self.admission.is_idle() && !closed && self.admission.settle(now) {
+			self.distribute();
+			// Credit handed on by expiry gets a full turn of its own.
+			self.admission.settle(now);
+		}
 	}
 
 	/// A dead grant can be the only thing holding up a connection with no more packets due.

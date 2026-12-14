@@ -290,10 +290,10 @@ fn idle_or_ended_top_writer_passes_credit() {
 					// Video's own poll cannot take the grants either
 					assert_eq!(s.conn.poll(s.video, &video, 1), 0);
 					// No more credit events. Control's grant passes to audio, then video.
-					s.conn.state.observe_credit(Instant::ZERO, false);
+					s.conn.state.settle_grants(Instant::ZERO, false);
 					for _ in 0..2 {
 						let at = s.conn.state.grant_deadline().unwrap();
-						s.conn.state.observe_credit(at, false);
+						s.conn.state.settle_grants(at, false);
 					}
 				}
 				Idle::Reset | Idle::Finished => {
@@ -360,6 +360,7 @@ fn a_grant_outlives_batched_acks() {
 	let rest = frames.split_off(1);
 
 	s.conn.ack(frames);
+	s.conn.state.settle_grants(Instant::ZERO, false);
 	assert_eq!((control.wakes(), audio.wakes()), (1, 0));
 	assert!(rest.len() >= 2);
 	for frame in rest {
@@ -492,7 +493,7 @@ proptest::proptest! {
 				Op::Regroup(priority) => send::Groups { state: &mut s.conn.state }.set_priority(&s._groups[1], priority),
 			}
 			let state = &mut s.conn.state;
-			state.observe_credit(now, false);
+			state.settle_grants(now, false);
 			let room = state.write_limit();
 			proptest::prop_assert!(state.admission.granted() <= room);
 			let idle = state.admission.is_empty() && state.admission.granted() == 0;
@@ -564,19 +565,19 @@ fn partial_grant_keeps_its_first_deadline() {
 		let live = Counter::new();
 		conn.fill(first, &dead);
 		let now = Instant::ZERO.saturating_add(crate::Duration::from_secs(20));
-		conn.state.observe_credit(Instant::ZERO, false);
+		conn.state.settle_grants(Instant::ZERO, false);
 		conn.free(1);
-		conn.state.observe_credit(now, false);
+		conn.state.settle_grants(now, false);
 		assert_eq!(conn.state.grant_deadline(), None);
 		let at = now.saturating_add(super::GRANT_TTL);
 		let before = at.saturating_sub(crate::Duration::from_nanos(1));
 		for _ in 0..8 {
 			conn.free(1);
-			conn.state.observe_credit(before, false);
+			conn.state.settle_grants(before, false);
 		}
 		assert_eq!(conn.poll(late, &live, 9), 0);
 		assert_eq!(conn.state.grant_deadline(), Some(at));
-		conn.state.observe_credit(at, false);
+		conn.state.settle_grants(at, false);
 		assert_eq!(live.wakes(), 1);
 		assert_eq!(conn.poll(late, &live, 9), 9);
 	}

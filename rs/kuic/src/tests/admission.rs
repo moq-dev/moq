@@ -133,3 +133,28 @@ fn window_change_rearms_a_backpressured_driver() {
 	assert_eq!(live.wakes(), 1);
 	assert_eq!(c.send_stream(b).write(&mut &b"z"[..]).unwrap(), 1);
 }
+
+/// The endpoint timestamps ACKs before the connection task runs. Its queue can outlast a grant.
+#[test]
+fn queued_ack_does_not_backdate_a_grant() {
+	let mut pair = Pair::new(Default::default(), server_config());
+	let (ch, _) = pair.connect();
+	let c = pair.client_conn_mut(ch);
+	c.set_send_window(WINDOW);
+	let a = c.streams().open(Dir::Uni, Default::default()).unwrap();
+	let b = c.streams().open(Dir::Uni, Default::default()).unwrap();
+	let first = Counter::new();
+	let second = Counter::new();
+	let data = [0; WRITE];
+	assert_eq!(c.send_stream(a).write(&mut &data[..]).unwrap(), WINDOW as usize);
+	assert!(c.send_stream(a).poll_write(&first, &mut &data[..]).is_pending());
+	assert!(c.send_stream(b).poll_write(&second, &mut &data[..]).is_pending());
+	pair.drive_client();
+	pair.drive_server();
+	pair.client.receive_only(pair.time, pair.server.addr);
+	assert_eq!(first.wakes(), 1);
+	let now = pair.time.saturating_add(Duration::from_millis(100));
+	pair.client.drive_outgoing(now);
+	assert_eq!(second.wakes(), 0);
+	assert!(pair.client_send(ch, a).write(&mut &data[..]).unwrap() > 0);
+}
