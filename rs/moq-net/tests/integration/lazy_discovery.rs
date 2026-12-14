@@ -577,10 +577,10 @@ async fn ietf_lingers_after_the_last_watcher() {
 	}
 }
 
-/// A broader watch after a narrower one discovers everything, and retracts nothing the
-/// narrower one holds.
+/// Exclusive discovery ends the narrow request before opening its replacement.
+/// The broader request restores the route and keeps serving the narrow watch.
 #[kio::test]
-async fn ietf_a_broader_watch_retracts_nothing() {
+async fn ietf_a_broader_watch_replaces_the_narrower_request() {
 	for version in IETF {
 		let lazy = Lazy::new(version).await;
 		let mut narrower = lazy.watch("a");
@@ -593,9 +593,10 @@ async fn ietf_a_broader_watch_retracts_nothing() {
 		settled(&mut root, &mut all).await;
 		assert_eq!(all, ["a/x", "b/y"], "{version}");
 		assert!(
-			!settled(&mut narrower, &mut held).await,
-			"{version}: retracted {held:?}"
+			settled(&mut narrower, &mut held).await,
+			"{version}: narrow request stayed open"
 		);
+		assert_eq!(held, ["x"], "{version}: replacement did not restore the route");
 
 		drop(root);
 		kio::clock::sleep(LINGERED).await;
