@@ -1517,11 +1517,7 @@ impl Schedule {
 	/// Push a unit of `packets` on `pid` due by `timing`, after every unit pushed before it.
 	fn enqueue(&mut self, pid: u16, timing: Timing, packets: Vec<u8>, tables: Option<Program>) -> &mut Unit {
 		let due = slot(timing.by);
-		// A long silence cannot let resumed media precede its own send-ahead.
-		let start = self
-			.last
-			.filter(|last| due.saturating_sub(*last) <= BACKFILL)
-			.map_or(due, |last| (last + 1).min(due));
+		let start = self.start(due);
 		self.last = Some(due);
 		let runs = self.runs(&packets);
 		let seq = self.seq;
@@ -1709,9 +1705,19 @@ impl Schedule {
 		Some((index, index + 1))
 	}
 
-	/// Whether all slots before the slot containing `nanos` have been laid.
-	pub fn laid_until(&self, nanos: u128) -> bool {
-		self.next.is_some_and(|next| next >= slot(nanos))
+	/// The earliest slot for tables leading the next unit, including the backfill
+	/// from the previous deadline that [`Self::release`] allows.
+	pub fn tables_slot(&self, by: u128, buffer: Option<&Buffer>) -> u128 {
+		let due = slot(by);
+		let release = due.saturating_sub(ahead(buffer, self.window)).min(self.start(due));
+		release.max(self.next.unwrap_or_default())
+	}
+
+	fn start(&self, due: u128) -> u128 {
+		// A long silence cannot let resumed media precede its own send-ahead.
+		self.last
+			.filter(|last| due.saturating_sub(*last) <= BACKFILL)
+			.map_or(due, |last| (last + 1).min(due))
 	}
 
 	pub fn rate(&self) -> Option<u64> {

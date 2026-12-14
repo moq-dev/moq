@@ -244,7 +244,7 @@ where
 	mux_rate_override: Option<u64>,
 	/// The rate the last program tables carried to the schedule, which pads to it from there.
 	led_rate: Option<u64>,
-	/// The wire time in nanoseconds the schedule must reach before tables can carry
+	/// The first wire slot in which tables can carry
 	/// [`Self::mux_rate`]. A keyframe can lead tables well before its decode time.
 	rate_from: Option<u128>,
 	/// The newest catalog snapshot while the export waits for the rate a TS import has yet to
@@ -2939,7 +2939,7 @@ where
 		let short = engine
 			.and_then(|engine| engine.lasting_margin())
 			.filter(|&margin| margin < 0.0);
-		let mut grown = Duration::ZERO;
+		let mut newest = None;
 		for (name, track) in self.program.tracks.iter_mut() {
 			// A new track packs for the rate the tables lead, as the others do.
 			track.padded = self.program.led_rate.is_some();
@@ -2964,19 +2964,15 @@ where
 						-margin * 1e3,
 					);
 				}
-				grown = grown.max(buffer.reach);
+				if let Some((decode, ..)) = track.released {
+					newest = newest.max(Some(nanos(decode)));
+				}
 			}
 		}
-		if !grown.is_zero() && self.program.psi.is_some() {
-			let newest = self
-				.program
-				.tracks
-				.values()
-				.filter(|track| track.kind.class() == super::stats::Class::Audio)
-				.filter_map(|track| track.released)
-				.map(|(decode, ..)| nanos(decode))
-				.max();
-			self.program.rate_from = newest.map(|decode| decode + grown.as_nanos() + PCR_INTERVAL.as_nanos());
+		if let Some(decode) = newest.filter(|_| self.program.psi.is_some()) {
+			// Keys clamped to the previous key are released with it. Once its due slot
+			// has been laid, even a picture sent far ahead cannot switch the rate early.
+			self.program.rate_from = Some(schedule::slot(decode) + 1);
 		} else if self.program.mux_rate != previous {
 			// A rate that sends audio no further ahead than the one the tables carry waits for no
 			// frames, so one replacing a slower rate still waiting takes over at once.
@@ -3986,12 +3982,12 @@ where
 	}
 
 	/// Hand the program tables to the schedule ahead of the next unit if they are due.
-	fn lead_tables(&mut self) -> Result<()> {
+	fn lead_tables(&mut self, by: u128, buffer: Option<Buffer>) -> Result<()> {
 		if !std::mem::take(&mut self.program.psi_due) {
 			return Ok(());
 		}
 		let rate = match self.program.rate_from {
-			Some(from) if !self.program.schedule.laid_until(from) => self.program.led_rate,
+			Some(from) if self.program.schedule.tables_slot(by, buffer.as_ref()) < from => self.program.led_rate,
 			_ => {
 				self.program.rate_from = None;
 				self.program.mux_rate
@@ -4090,11 +4086,14 @@ where
 		// rather than the next table repeat. The rate waits on until a lead takes it, so a lead
 		// already due takes it instead of the frames after leading again.
 		if !self.program.psi_due
-			&& self
-				.program
-				.rate_from
-				.is_some_and(|from| self.program.schedule.laid_until(from))
-		{
+			&& self.program.rate_from.is_some_and(|from| {
+				let by = if kind.placed() {
+					nanos(frame.timestamp)
+				} else {
+					nanos(decode).saturating_sub(track.drain().as_nanos())
+				};
+				self.program.schedule.tables_slot(by, track.buffer().as_ref()) >= from
+			}) {
 			self.program.revised = true;
 		}
 		let psi = std::mem::take(&mut self.program.revised) || cadence;
@@ -4258,7 +4257,7 @@ where
 		if let Some(buffer) = buffer {
 			self.program.schedule.set_buffer(pid, buffer);
 		}
-		self.lead_tables()?;
+		self.lead_tables(place, buffer)?;
 		self.program.schedule.push_placed(
 			pid,
 			(place, decode.unwrap_or(place)),
@@ -4409,7 +4408,7 @@ where
 			);
 		}
 		let by = nanos(decode).saturating_sub(track.drain().as_nanos());
-		self.lead_tables()?;
+		self.lead_tables(by, track.buffer())?;
 		let track = self.program.tracks.get(name).context("missing track")?;
 		if let Some(buffer) = self.scheduled(track) {
 			self.program.schedule.set_buffer(pid, buffer);

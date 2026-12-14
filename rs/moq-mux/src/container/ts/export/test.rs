@@ -9,7 +9,7 @@ async fn a_keyframe_sent_ahead_keeps_the_old_audio_rate() {
 	let pid = export.program.tracks["video"].pid;
 	let rate = Some(2_000_000);
 	export.program.mux_rate = rate;
-	export.program.rate_from = Some(1_225_000_000);
+	export.program.rate_from = Some(schedule::slot(1_225_000_000));
 	for (send, decode, expected) in [(800, 1300, None), (1300, 1800, rate)] {
 		export.program.schedule.clear();
 		export.program.schedule.skip_empty(schedule::slot(send * 1_000_000));
