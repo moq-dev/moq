@@ -120,4 +120,5 @@ impl Buffer {
 }
 
 #[cfg(test)]
+#[path = "buffer/test.rs"]
 mod test;
