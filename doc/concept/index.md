@@ -45,7 +45,7 @@ watched at 100 ms by one viewer and 10 s by another.
 - [Compressed tracks](/concept/compression): when to compress a track, what each protocol version receives, and the relay's cost.
 - [Stats](/concept/stats): the traffic counters a relay publishes as broadcasts, and how to read them.
 - [Standards](/concept/standard): how this relates to the IETF moq-transport, MSF, LOC, and this project's own drafts, including [e2ee](/draft/moq-e2ee).
-- [Use cases](/concept/use-case/): MoQ compared with HLS/DASH, RTMP/SRT, WebRTC, and used for AI.
+- [Use cases](/concept/use-case/): Compare MoQ with HLS/DASH, RTMP/SRT, and WebRTC, or see how it fits [live auctions and betting](/concept/use-case/interactive) and AI.
 
 ## Find a feature
 

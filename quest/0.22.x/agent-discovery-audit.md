@@ -94,5 +94,5 @@ the audit; leaving the deadlocked `cut.md` link).
 
 ## Related
 
-- [onboarding](/quest/0.22.x/agent-onboarding.md), [comparison](/quest/0.22.x/use-case-compare.md), [interactive](/quest/0.22.x/use-case-interactive.md), [cameras](/quest/0.22.x/use-case-cameras.md) - this baseline's fixes
+- [onboarding](/quest/0.22.x/agent-onboarding.md), [comparison](/quest/0.22.x/use-case-compare.md), [cameras](/quest/0.22.x/use-case-cameras.md) - this baseline's fixes
 - [moq-dev/moq.dev#330](https://github.com/moq-dev/moq.dev/issues/330) - website fixes from this baseline

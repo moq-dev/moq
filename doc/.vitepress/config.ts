@@ -144,6 +144,7 @@ export default defineConfig({
 								{ text: "vs HLS/DASH", link: "/concept/use-case/distribution" },
 								{ text: "vs RTMP/SRT", link: "/concept/use-case/contribution" },
 								{ text: "vs WebRTC", link: "/concept/use-case/conferencing" },
+								{ text: "Interactive live video", link: "/concept/use-case/interactive" },
 								{ text: "For AI", link: "/concept/use-case/ai" },
 							],
 						},
