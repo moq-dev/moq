@@ -55,6 +55,7 @@ fn counting(counts: &Arc<Counts>) -> moq_tokio::quic::CongestionControl {
 
 /// A raw QUIC listener on loopback, and the URL that dials it at `path`
 async fn listen() -> (moq_tokio::Listener, impl Fn(&str) -> url::Url) {
+	kio::clock::host_time(); // Real QUIC sockets on loopback.
 	let mut config = moq_tokio::listen::Config::default();
 	config.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.tls.generate = vec!["localhost".into()];
