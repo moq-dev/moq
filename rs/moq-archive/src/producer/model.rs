@@ -3,10 +3,7 @@
 //! The host restarts failed runs and reopens failed readers. After the track
 //! end commits the source never continues it (that would revoke the end).
 use super::{Config, Held, Seal, resume, seal, track};
-use crate::{
-	Info,
-	layout::{self, At, End},
-};
+use crate::layout::{self, At, End};
 use kla::{Disabled, Explore, Fair, Machine, Property};
 use object_store::path::Path;
 
@@ -57,24 +54,33 @@ struct Archive {
 	running: bool,
 	reader: Reader,
 	healthy: bool,
-	overwrite: bool,
-	lost: bool,
+	// Actual stored position and the first position committed before a crash.
+	end: Option<u64>,
+	original: Option<u64>,
+	assumption: Assumption,
+	media: bool,
 }
 
-fn marker(prefix: Prefix) -> Option<End> {
-	(prefix >= Prefix::TrackEnd).then(|| {
-		let bytes = End::Finish(At { group: 5, frame: 0 }).encode().unwrap();
-		End::decode(&bytes).unwrap()
-	})
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Assumption {
+	Normal,
+	Overwrite,
+	HiddenMedia,
 }
 
-fn classify(info: bool, media: bool, end: bool) -> resume::Resumed {
-	let info = info.then(|| {
-		let info = Info::new(0, None).unwrap();
-		let bytes = info.encode().unwrap();
-		(info, bytes)
-	});
-	resume::classify(Path::from("t/.info"), info, media, end)
+impl Archive {
+	fn marker(&self) -> Option<End> {
+		if self.listed < Prefix::TrackEnd {
+			return None;
+		}
+		let bytes = End::Finish(At {
+			group: self.end.unwrap(),
+			frame: 0,
+		})
+		.encode()
+		.unwrap();
+		Some(End::decode(&bytes).unwrap())
+	}
 }
 
 impl Machine for Archive {
@@ -84,33 +90,57 @@ impl Machine for Archive {
 	fn step(&mut self, event: Step, _: &mut Vec<()>) -> Result<(), Disabled> {
 		use Prefix::*;
 		match event {
-			Step::Write if self.running && self.durable < BroadcastEnd => self.durable = self.durable.advance(),
-			Step::Publish if self.listed < self.durable => self.listed = self.listed.advance(),
-			Step::Crash if !self.healthy && self.running => self.running = false,
+			Step::Write if self.running && self.durable < BroadcastEnd => {
+				self.durable = self.durable.advance();
+				if self.durable == Media {
+					self.media = true;
+				}
+				if self.durable == TrackEnd {
+					self.end = Some(5);
+				}
+			}
+			Step::Publish if self.listed < self.durable => {
+				self.listed = if !self.media && self.listed == Info {
+					TrackEnd
+				} else {
+					self.listed.advance()
+				};
+			}
+			Step::Crash if !self.healthy && self.running && self.durable < BroadcastEnd => {
+				self.running = false;
+				if self.durable == TrackEnd && self.original.is_none() {
+					self.original = self.end;
+				}
+			}
 			Step::Restart(finish) if !self.running => {
-				// A track the source no longer lists cannot complete on a stale
-				// media-only snapshot. The host can restart after LIST catches up.
-				if self.durable == TrackEnd && self.listed >= Info {
-					let resume::Resumed::Held(mut track) =
-						classify(true, self.listed >= Media, self.listed >= TrackEnd)
-					else {
-						unreachable!()
-					};
-					track.end = marker(self.listed);
-					match seal(finish, track.end) {
+				// Before a clean track end the source may resume recording.
+				// A finishing host instead seals exactly the listed media.
+				if self.listed == BroadcastEnd || (finish && self.listed == Empty) {
+					return Err(Disabled);
+				}
+				if finish || self.durable >= TrackEnd {
+					match seal(finish, self.marker()) {
 						Seal::Wait => return Err(Disabled),
 						Seal::Preserve => {}
 						Seal::Finish => {
-							let held = Held {
-								end: track.end,
-								reached: moq_net::track::Position::new(0, 0),
-							};
-							let (_, mode) = held.marker(finish, &Config::default()).unwrap();
-							if mode == object_store::PutMode::Create && !self.overwrite {
-								// AlreadyExists fails this run. Retry from a later snapshot.
+							let hidden = self.durable == Media && self.listed < Media;
+							if hidden && self.assumption != Assumption::HiddenMedia {
 								return Err(Disabled);
 							}
-							self.lost = true;
+							let reached = if self.media && self.listed >= Media { 4 } else { 0 };
+							let held = Held {
+								end: None,
+								reached: moq_net::track::Position::group(reached),
+							};
+							let (End::Finish(at), mode) = held.marker(finish, &Config::default()).unwrap();
+							if mode == object_store::PutMode::Create
+								&& self.assumption != Assumption::Overwrite
+								&& self.end.is_some_and(|end| end != at.group)
+							{
+								return Err(Disabled);
+							}
+							self.end = Some(at.group);
+							self.durable = TrackEnd;
 						}
 					}
 				}
@@ -119,10 +149,8 @@ impl Machine for Archive {
 			Step::ReadError if !self.healthy && self.reader == Reader::Following => self.reader = Reader::Closed,
 			Step::Open if self.reader == Reader::Closed && self.listed >= Info => self.reader = Reader::Following,
 			Step::Refresh if self.reader == Reader::Following => {
-				let end = crate::consumer::replay_end(self.listed == BroadcastEnd, marker(self.listed));
-				if let Some(End::Finish(at)) = end
-					&& !self.lost
-				{
+				let end = crate::consumer::replay_end(self.listed == BroadcastEnd, self.marker());
+				if let Some(End::Finish(at)) = end {
 					self.reader = Reader::Ended(at.group);
 				}
 			}
@@ -134,9 +162,12 @@ impl Machine for Archive {
 
 	fn invariant(&self) -> Result<(), &'static str> {
 		if let Reader::Ended(group) = self.reader
-			&& (self.listed != Prefix::BroadcastEnd || group != 5)
+			&& (self.listed != Prefix::BroadcastEnd || Some(group) != self.end)
 		{
 			return Err("NoInventedContent");
+		}
+		if self.media && self.end.is_some_and(|end| end < 4) && self.original.is_none() {
+			return Err("EndCoversMedia");
 		}
 		Ok(())
 	}
@@ -174,25 +205,32 @@ impl Fair for Archive {
 
 #[test]
 fn committed_end_survives_crash() {
-	let check = |overwrite| {
+	let check = |assumption| {
 		kla::checker(Archive {
 			durable: Prefix::Empty,
 			listed: Prefix::Empty,
 			running: true,
 			reader: Reader::Closed,
 			healthy: false,
-			overwrite,
-			lost: false,
+			assumption,
+			media: false,
+			end: None,
+			original: None,
 		})
 		.exact()
 		.live(&[Property::leads_to(
 			"CommittedEndPreserved",
-			|s: &Archive| s.durable == Prefix::TrackEnd && !s.running,
-			|s| s.reader == Reader::Ended(5),
+			|s: &Archive| s.original.is_some(),
+			|s| matches!(s.reader, Reader::Ended(group) if Some(group) == s.original),
 		)])
+		.map_err(Box::new)
 	};
-	check(false).unwrap();
-	let Err(kla::Error::Violation(v)) = check(true) else {
+	check(Assumption::Normal).unwrap();
+	let kla::Error::Violation(hidden) = *check(Assumption::HiddenMedia).unwrap_err() else {
+		panic!("missed hidden media")
+	};
+	assert_eq!(hidden.rule, "EndCoversMedia");
+	let kla::Error::Violation(v) = *check(Assumption::Overwrite).unwrap_err() else {
 		panic!("missed lost end")
 	};
 	assert_eq!(v.rule, "CommittedEndPreserved");
@@ -203,8 +241,7 @@ fn committed_end_survives_crash() {
 fn lifecycle_and_dvr_restart() {
 	for end in [false, true] {
 		for media in [false, true] {
-			assert!(matches!(classify(true, media, end), resume::Resumed::Held(_)));
-			match classify(false, media, end) {
+			match resume::expired(Path::from("t/.info"), media, end) {
 				resume::Resumed::Expired(path) => assert!(media && path == Path::from("t/.info")),
 				resume::Resumed::Gone { stored_end, next_skip } => {
 					assert!(!media && stored_end == end && next_skip == 0)

@@ -2343,7 +2343,7 @@ async fn stale_deletes_fail_until_confirmation_catches_up() {
 		assert!(index::refresh_skips(mock, &index).await.unwrap().is_empty());
 		assert!(index::pruned(mock, &index, (0, 0)).await.unwrap());
 		assert_eq!(index.lock().unwrap().len(), 0);
-		mock.fail_lists();
+		mock.fail_delimiter();
 		assert!(mock.list_with_delimiter(Some(archive.store.prefix())).await.is_err());
 		assert!(mock.take().contains(&Op::Delimiter("rec".into())));
 	}
@@ -2371,4 +2371,64 @@ async fn cancelled_relist_still_expires_skip_records() {
 	assert_eq!(index.lock().unwrap().len(), 1);
 	index::refresh_skips(mock, &index).await.unwrap();
 	assert!(index.lock().unwrap().skips.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_replay_reselects_the_newest_survivor() {
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	for i in [3, 8] {
+		archive.object_v3("t", groups(&[i]), vec![]).await;
+	}
+	archive.complete().await;
+	let gate = archive.store.inner().stall_gets("0000000000000000008-");
+	let broadcast = broadcast::Info::new().produce();
+	let mut open = Box::pin(Consumer::open(
+		archive.store.clone(),
+		broadcast.clone(),
+		Config::default(),
+	));
+	assert!(futures::poll!(&mut open).is_pending());
+	archive.prune("t", 8).await;
+	gate.add_permits(1);
+	let _run = tokio::spawn(open.await.unwrap().run());
+	assert_eq!(fetch(&broadcast, "t", 3).await.unwrap(), expected(false, 3, 0..1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn losing_a_continuation_aborts_only_that_group() {
+	for more in [false, true] {
+		let archive = Archive::new();
+		archive.track("t", 0, false).await;
+		archive.object("t", 0, groups(&[0])).await;
+		let broadcast = broadcast::Info::new().produce();
+		let mut consumer = Consumer::open(archive.store.clone(), broadcast.clone(), Config::default())
+			.await
+			.unwrap();
+		let mut reader = subscribe(&broadcast, "t").await;
+		let mut group = reader.next_group().await.unwrap().unwrap();
+		assert!(group.read_frame().await.unwrap().is_some());
+		archive.object("t", 1, vec![frames(false, 0, 1..2)]).await;
+		if more {
+			archive.object("t", 2, vec![frames(false, 0, 2..3)]).await;
+		}
+		archive.object("t", 0, groups(&[1])).await;
+		archive.complete().await;
+		let key = layout::Start { group: 0, frame: 1 }.name().unwrap();
+		let gate = archive.store.inner().stall_gets(&key);
+		let mut pending = Box::pin(refresh(
+			consumer.shared.clone(),
+			consumer.snapshots(),
+			HashSet::new(),
+			false,
+		));
+		assert!(futures::poll!(&mut pending).is_pending());
+		archive.store.inner().delete(&archive.dir("t").join(key)).await.unwrap();
+		gate.add_permits(1);
+		consumer.apply(pending.await.unwrap()).unwrap();
+		let _run = tokio::spawn(consumer.run());
+		assert!(group.read_frame().await.is_err());
+		assert_eq!(fetch(&broadcast, "t", 1).await.unwrap(), expected(false, 1, 0..1));
+		not_found(fetch(&broadcast, "t", 0).await);
+	}
 }

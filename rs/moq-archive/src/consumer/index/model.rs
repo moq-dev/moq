@@ -117,9 +117,16 @@ impl Machine for Reader {
 						.chain([None])
 						.find_map(|next| confirmation(&path, next))
 				});
-				if gone == Some(true) || self.mutation == Mutation::DropOnGetError {
-					// Cancellation can leave the second full reconciliation outstanding.
+				if self.mutation == Mutation::DropOnGetError {
 					self.index.remove(start);
+				} else if gone == Some(true) {
+					if self.index.objects.range(..start).next_back().is_none() {
+						self.index
+							.reconcile(self.index.known, &self.snapshot(response.unwrap()));
+					} else {
+						// Cancellation can leave the second full reconciliation outstanding.
+						self.index.remove(start);
+					}
 				}
 			}
 			Step::Read(i) => {
@@ -149,7 +156,7 @@ impl Machine for Reader {
 		{
 			return Err("NoInventedContent");
 		}
-		if self.visible == 2 {
+		if self.index.len() == 2 && self.deleted == 0 {
 			let mut index = self.index.clone();
 			if self.mutation == Mutation::InventSkip {
 				index.skips.insert(1..2);
@@ -260,7 +267,7 @@ fn hole_verdicts_and_loss_cleanup() {
 		for right in [2, 3] {
 			for recorded in [true, false] {
 				let mut index = Reader::new(Mutation::None).index;
-				index.add(&[listing(0), listing(1)]);
+				index.add(&[listing(0)]);
 				if recorded {
 					index.skips.insert(1..2);
 				}

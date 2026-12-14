@@ -2345,3 +2345,22 @@ async fn stale_finish_cannot_replace_an_unlisted_durable_end() {
 	assert!(complete(&store).await);
 	assert_eq!(end(&store, "video").await, Some(durable));
 }
+
+#[tokio::test(start_paused = true)]
+async fn matching_hidden_end_is_an_idempotent_finish() {
+	let store = store();
+	store
+		.put_info("video", &Info::new(0, None).unwrap(), PutMode::Create)
+		.await
+		.unwrap();
+	store.inner().snapshot().await;
+	let path = object_store::path::Path::from("rec/video/end");
+	let end = End::Finish(At { group: 0, frame: 0 });
+	store.inner().put(&path, end.encode().unwrap().into()).await.unwrap();
+	let broadcast = broadcast::Info::new().produce();
+	broadcast.close();
+	let (finish, task) = spawn_finishable(&store, &broadcast, config());
+	finish.finish();
+	finished(task).await;
+	assert!(complete(&store).await);
+}

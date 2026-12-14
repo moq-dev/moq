@@ -107,6 +107,11 @@ impl Feed {
 	}
 }
 
+pub(super) enum Update {
+	Media(Arc<Object>),
+	LostContinuation(u64),
+}
+
 impl Live {
 	pub fn new(producer: track::Producer, requests: track::Requests) -> Self {
 		let timescale = producer.info().timescale;
@@ -131,9 +136,23 @@ impl Live {
 
 	/// Feed `objects`' entries from sequence `from` on, in order, answering the holes between
 	/// them by the skips the objects and the track's skip-only records, which `index` holds.
-	pub fn push(&mut self, objects: &[Arc<Object>], from: u64, index: &mut Index) -> Result<()> {
+	pub fn push(&mut self, objects: &[Update], from: u64, index: &mut Index) -> Result<()> {
 		let mut next = self.reach.read().next();
-		for object in objects {
+		for update in objects {
+			let object = match update {
+				Update::Media(object) => object,
+				Update::LostContinuation(sequence) => {
+					if let Some(open) = &mut self.open
+						&& open.sequence == *sequence
+					{
+						if let Some((group, _)) = open.feed.take() {
+							group.abort();
+						}
+						self.requests.drop_groups(*sequence..*sequence + 1)?;
+					}
+					continue;
+				}
+			};
 			for (position, entry) in object.entries.iter().enumerate() {
 				if entry.sequence < from {
 					continue;
@@ -185,7 +204,7 @@ impl Live {
 		// rather than dropping it.
 		let open = match &mut self.open {
 			Some(open) => {
-				if open.next != first {
+				if open.next != first && !matches!(open.feed, Feed::Refused) {
 					return Err(Error::Sequence);
 				}
 				open
@@ -734,6 +753,11 @@ async fn serve_stored<S: ObjectStore>(
 		// An untimed one's frames all share its key, so a tail needs only what holds it.
 		let timed = index.timed();
 		let (holding, after) = index.holding(sequence, if timed { 0 } else { frame });
+		if holding.iter().any(|(start, _)| index.torn(*start) == Some(sequence)) {
+			drop(index);
+			fill.drop_groups(sequence..sequence + 1);
+			return true;
+		}
 		(holding, after, timed, index.timescale)
 	};
 	// Past every group the index holds, which the recording may yet reach.
@@ -1014,11 +1038,11 @@ mod tests {
 			end: None,
 		};
 		live.push(
-			&[Arc::new(Object {
+			&[Update::Media(Arc::new(Object {
 				frame_start: 0,
 				entries: vec![entry],
 				skips: None,
-			})],
+			}))],
 			0,
 			&mut index(),
 		)

@@ -40,6 +40,9 @@ pub(super) struct Index {
 	pub timescale: Option<Timescale>,
 	/// Each object's key. A group's sequence is its start, so these sort by time too.
 	objects: BTreeMap<Start, Path>,
+	/// A retained object's final group whose continuation was pruned. At
+	/// most one such group per object, forgotten with the object itself.
+	torn: BTreeMap<Start, u64>,
 	/// `.info`, which a listing of the whole directory starts after.
 	origin: Path,
 	/// The newest key the live feed took, which the next listing starts after.
@@ -80,6 +83,7 @@ impl Index {
 			lost: SkipSet::default(),
 			timescale: info.timescale,
 			objects: BTreeMap::new(),
+			torn: BTreeMap::new(),
 			cursor: origin.clone(),
 			origin,
 			known: None,
@@ -119,9 +123,21 @@ impl Index {
 	/// indexed before it began, that it no longer holds, since the store pruned them, and add
 	/// the newer ones. The cursor stays, so the live feed still takes the new ones.
 	fn reconcile(&mut self, through: Option<Start>, found: &[Listing]) {
+		let mut previous = None;
 		let before = self.objects.len();
 		self.objects.retain(|start, _| {
-			Some(*start) > through || found.binary_search_by_key(start, |(start, _)| *start).is_ok()
+			let keep = Some(*start) > through || found.binary_search_by_key(start, |(start, _)| *start).is_ok();
+			if keep {
+				previous = Some(*start);
+			} else {
+				self.torn.remove(start);
+				if start.1 != 0
+					&& let Some(key) = previous
+				{
+					self.torn.entry(key).or_insert(start.0);
+				}
+			}
+			keep
 		});
 		let dropped = self.objects.len() < before;
 		self.add(found);
@@ -137,6 +153,12 @@ impl Index {
 		if self.objects.remove(&failed).is_none() {
 			return false;
 		}
+		self.torn.remove(&failed);
+		if failed.1 != 0
+			&& let Some((&key, _)) = self.objects.range(..failed).next_back()
+		{
+			self.torn.entry(key).or_insert(failed.0);
+		}
 		self.dropped();
 		true
 	}
@@ -149,6 +171,10 @@ impl Index {
 		// kept that covers them only that late is passed over, which keeps the set bounded.
 		let oldest = self.objects.first_key_value().map_or(0, |(start, _)| start.0);
 		self.lost.remove(0..oldest);
+	}
+
+	pub fn torn(&self, start: Start) -> Option<u64> {
+		self.torn.get(&start).copied()
 	}
 
 	/// The newest object, which holds the newest stored sequence.

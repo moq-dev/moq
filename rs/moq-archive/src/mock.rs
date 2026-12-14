@@ -41,6 +41,7 @@ struct State {
 	fail_deletes: Vec<String>,
 	/// Streaming listings end with an error after every entry.
 	fail_lists: bool,
+	fail_delimiter: bool,
 	snapshot: Option<Arc<InMemory>>,
 	lose_reply: Option<String>,
 	stall_offset: Option<Path>,
@@ -158,6 +159,10 @@ impl Mock {
 
 	pub fn stall_offset(&self, offset: Path) {
 		self.state().stall_offset = Some(offset);
+	}
+
+	pub fn fail_delimiter(&self) {
+		self.state().fail_delimiter = true;
 	}
 
 	pub fn fail_lists(&self) -> &Self {
@@ -390,7 +395,7 @@ impl ObjectStore for Mock {
 
 	async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
 		self.log(Op::Delimiter(prefix.map(ToString::to_string).unwrap_or_default()));
-		if self.state().fail_lists {
+		if self.state().fail_delimiter {
 			return Err(unsupported("list_with_delimiter"));
 		}
 		self.listing_store().list_with_delimiter(prefix).await

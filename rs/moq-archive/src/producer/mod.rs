@@ -69,16 +69,14 @@ pub struct Config {
 	pub flush: Duration,
 	/// Prune old objects (a DVR), or keep everything when `None` (an archive).
 	pub dvr: Option<Dvr>,
-	/// The host guarantees this producer is the prefix's only writer, so `.info` and objects are
-	/// written with plain overwriting PUTs instead of create-only ones.
+	/// The host guarantees this producer is the prefix's only writer, so `.info`, objects and
+	/// inferred ends use plain overwriting PUTs instead of create-only ones.
 	///
 	/// For stores without conditional create, such as Backblaze B2, which refuses
 	/// `If-None-Match: *`. The promise covers every other process, including an earlier run on the
 	/// same prefix: every PUT it issued must have settled and be visible to LIST on restart,
-	/// so use a fresh prefix when one's outcome
-	/// is unknown. It also needs a store that keeps keys differing only in case apart. A second
-	/// writer is then not detected as [`Error::Conflict`], and may silently replace objects. Off by
-	/// default.
+	/// so use a fresh prefix when one's outcome is unknown. The store must keep keys differing
+	/// only in case apart. A second writer may silently replace objects. Off by default.
 	pub exclusive: bool,
 	/// Rewrite each track's `.info` and newest object(s) at this interval while the broadcast is
 	/// recorded, so a store lifecycle rule that expires every object by its own age keeps what a
@@ -285,6 +283,10 @@ impl<S: ObjectStore> Producer<S> {
 	/// Record until the broadcast ends, or a [`Finisher`] asks, then write each track `end` and
 	/// the broadcast's `.end`.
 	///
+	/// Before restarting, ensure LIST sees the previous run's media. A finish infers the
+	/// position from visible objects. A different end hidden from LIST causes
+	/// [`Error::Conflict`] in create-only mode. Restart once the marker is visible.
+	///
 	/// Fails at once with [`Error::InfoRefresh`] when [`Config::info_refresh`] is zero. Returns at
 	/// once, recording nothing, when the prefix already holds `.end`. A refused TRACKS
 	/// listing (including not found) fails the recording unless a finish was requested first,
@@ -423,10 +425,21 @@ impl<S: ObjectStore> Producer<S> {
 		for (name, track) in &held {
 			if let Some((end, mode)) = track.marker(finished, &shared.config) {
 				let path = push(&layout::track_dir(store.prefix(), name)?, layout::TRACK_END)?;
-				store
+				match store
 					.inner()
 					.put_opts(&path, PutPayload::from(end.encode()?), mode.into())
-					.await?;
+					.await
+				{
+					Ok(_) => {}
+					// The previous PUT may have committed before its reply was lost.
+					Err(object_store::Error::AlreadyExists { .. }) => {
+						let stored = End::decode(&store.inner().get(&path).await?.bytes().await?)?;
+						if stored != end {
+							return Err(Error::Conflict(path.to_string()));
+						}
+					}
+					Err(err) => return Err(err.into()),
+				}
 			}
 		}
 		if complete {
