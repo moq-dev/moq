@@ -567,7 +567,8 @@ describe("Effect", () => {
 		expectTypeOf<EventOf<EventTarget, "pong">>().toEqualTypeOf<Event>();
 	});
 
-	test("EventOf keeps the possible events of a union of targets", () => {
+	test("EventOf keeps the possible events of union names and targets", () => {
+		expectTypeOf<EventOf<HTMLCanvasElement, "touchstart" | "mousedown">>().toEqualTypeOf<TouchEvent | MouseEvent>();
 		type Target<E> = EventTarget & { onping: ((event: E) => void) | null };
 		expectTypeOf<EventOf<Target<MouseEvent> | Target<KeyboardEvent>, "ping">>().toEqualTypeOf<
 			MouseEvent | KeyboardEvent
