@@ -214,7 +214,12 @@ async fn withdraw_before_init_sends_the_initial_burst() {
 
 	let mut run = AnnounceRun::new(crate::Path::default(), self_origin, Version::Lite01);
 	run.withdraw(&mut stream, &consumer, &mut announced).unwrap();
-	let _ = kio::wait(|waiter| Poll::Ready(run.poll(&mut stream, &consumer, &mut announced, waiter))).await;
+	let _ = kio::wait(|waiter| {
+		Poll::Ready(run.poll(&mut stream, &consumer, &mut announced, waiter, || {
+			Error::ProtocolViolation
+		}))
+	})
+	.await;
 
 	let writes = log.writes.lock().unwrap();
 	assert_eq!(
@@ -2666,4 +2671,88 @@ async fn a_request_naming_no_node_takes_another_claimant_than_one_behind_its_pee
 		matches!(filtered, Poll::Ready(Some(_))),
 		"a pick only back through the peer leaves the origin's lookup to answer"
 	);
+}
+
+/// Drive the dispatcher as well as the child task. A complete but empty message
+/// body is invalid for every request below. After a request even one byte is too many.
+#[kio::test]
+async fn control_request_ends() {
+	use kio::Task as _;
+	use lite::ControlType::*;
+	async fn dispatch(session: ScriptedSession, version: Version) -> Option<u32> {
+		let log = session.log.clone();
+		let transport = Transport::new(session);
+		let stream = Stream::open(&transport, version).await.unwrap();
+		let estimate = kio::Producer::default();
+		let probe = probe_server(transport, stream, version, &estimate);
+		probe.shared.peer_setup.set(lite::Setup::default()).unwrap();
+		let mut control = Control {
+			shared: probe.shared,
+			runtime: crate::clock::sim(),
+			state: ControlState::Start {
+				stream: probe.stream.unwrap(),
+			},
+		};
+		assert!(control.poll(&kio::Waiter::noop()).is_ready());
+		log.closes().first().map(|c| c.0)
+	}
+	let v = Version::Lite07;
+	let old = Version::Lite06;
+	let announce = lite::AnnounceRequest {
+		prefix: crate::Path::empty(),
+		exclude_hop: Hop::UNKNOWN,
+	}
+	.encode_bytes(old)
+	.unwrap();
+	let auth = lite::Auth {
+		token: Default::default(),
+	}
+	.encode_bytes(v)
+	.unwrap();
+	// A type has no invalid complete encoding. Only a truncated varint is malformed.
+	for (script, close, violation) in [
+		(vec![], Close::Fin, false),
+		(vec![], Close::ResetStream(StreamError::Cancel.to_code()), false),
+		(vec![0x80], Close::Fin, true),
+	] {
+		let session = ScriptedSession::new(script);
+		session.close(close);
+		assert_eq!(
+			dispatch(session, v).await,
+			violation.then(|| SessionError::ProtocolViolation.to_code())
+		);
+	}
+	for (version, kind, request) in [
+		(v, Auth, &[][..]),
+		(v, Probe, &[]),
+		(v, Goaway, &[]),
+		(v, Track, &[]),
+		(v, Tracks, &[]),
+		(v, Subscribe, &[]),
+		(v, Datagrams, &[]),
+		(old, Announce, &[]),
+		(old, Announce, &announce),
+		(v, Auth, &auth),
+	] {
+		for close in [
+			Some(Close::Fin),
+			Some(Close::ResetStream(StreamError::Internal.to_code())),
+			None,
+		] {
+			let mut script = kind.encode_bytes(version).unwrap().to_vec();
+			script.extend_from_slice(request);
+			if close.is_none() {
+				script.push(0);
+			}
+			let session = ScriptedSession::new(script);
+			if let Some(close) = close {
+				session.close(close);
+			}
+			assert_eq!(
+				dispatch(session, version).await,
+				close.is_none().then(|| SessionError::ProtocolViolation.to_code()),
+				"{kind:?} {close:?} {request:?}"
+			);
+		}
+	}
 }

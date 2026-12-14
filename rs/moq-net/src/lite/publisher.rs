@@ -27,7 +27,8 @@ use crate::{
 	util::{Idle, SendCell},
 };
 
-use super::Version;
+use super::{Version, error::protocol_violation};
+use crate::coding::{Recv as Received, ResetKind};
 
 #[cfg(test)]
 mod accounting_model;
@@ -400,7 +401,7 @@ impl Publisher {
 		let mut run = AnnounceRun::new(crate::Path::default(), self_origin, version);
 		run.auth =
 			auth.map(|handle| crate::auth::Gate::new(handle, crate::Path::empty(), crate::auth::Direction::Publish));
-		kio::wait(|waiter| run.poll(stream, origin, announced, waiter)).await
+		kio::wait(|waiter| run.poll(stream, origin, announced, waiter, || Error::ProtocolViolation)).await
 	}
 }
 
@@ -440,13 +441,9 @@ impl kio::Task for Control {
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
 		if let Err(err) = ready!(self.poll_serve(waiter)) {
-			let err = lite::error::control(&mut self.shared.session.clone(), err);
 			// A requester may give up before its request is even read: routine, like a
 			// request cancelled later (`RequestServe::poll`).
-			match is_cancel(&err) {
-				true => tracing::debug!(%err, "control stream cancelled"),
-				false => tracing::warn!(%err, "control stream error"),
-			}
+			tracing::debug!(%err, "control stream ended");
 		}
 		Poll::Ready(())
 	}
@@ -457,12 +454,10 @@ impl Control {
 		loop {
 			match &mut self.state {
 				ControlState::Start { stream } => {
-					let kind = match ready!(stream.reader.poll_decode::<lite::ControlType>(waiter)) {
-						Ok(kind) => Some(kind),
-						// The only way a type decodes invalid is an unknown value.
-						Err(Error::Decode(crate::DecodeError::InvalidValue)) => None,
-						Err(err) => return Poll::Ready(Err(err)),
-					};
+					// An unknown extension type is still a well-formed varint.
+					let kind =
+						ready!(stream.reader.poll_recv_with(waiter, |r| r.varint())).required(&self.shared.session)?;
+					let kind = lite::ControlType::try_from(kind).ok();
 					let version = self.shared.version;
 					// PROBE is lite-03+, GOAWAY lite-04+, the Track Stream lite-05+, and the Auth and
 					// Tracks Streams lite-07+.
@@ -508,7 +503,9 @@ impl Control {
 						}
 						lite::ControlType::Auth => ControlState::Auth(AuthServe::new(self.shared.clone(), stream)?),
 						lite::ControlType::Goaway => ControlState::Goaway { stream },
-						lite::ControlType::Session => return Poll::Ready(Err(Error::UnexpectedStream)),
+						lite::ControlType::Session => {
+							return Poll::Ready(Err(protocol_violation(&self.shared.session, Error::UnexpectedStream)));
+						}
 					};
 				}
 				ControlState::Announce(serve) => return serve.poll(waiter),
@@ -523,12 +520,16 @@ impl Control {
 					let uri = ready!(
 						stream
 							.reader
-							.poll_decode_with(waiter, |r| { Ok(lite::Goaway::decode(r, version)?.uri.into_owned()) })
-					)?;
+							.poll_recv_with(waiter, |r| { Ok(lite::Goaway::decode(r, version)?.uri.into_owned()) })
+					)
+					.required(&self.shared.session)?;
 					tracing::info!(uri_len = uri.len(), "received goaway");
 
 					if !self.shared.client && !uri.is_empty() {
-						return Poll::Ready(Err(Error::ProtocolViolation));
+						return Poll::Ready(Err(protocol_violation(
+							&self.shared.session,
+							"client sent a GOAWAY redirect",
+						)));
 					}
 					// moq-lite has no timeout field on the wire.
 					let goaway = match uri.is_empty() {
@@ -536,7 +537,10 @@ impl Control {
 						false => crate::goaway::Goaway::redirect(uri),
 					};
 
-					self.shared.goaway.record(goaway)?;
+					self.shared
+						.goaway
+						.record(goaway)
+						.map_err(|err| protocol_violation(&self.shared.session, err))?;
 					return Poll::Ready(Ok(()));
 				}
 				ControlState::Done => return Poll::Ready(Ok(())),
@@ -562,6 +566,14 @@ struct AuthServe {
 	unsupported: bool,
 }
 
+impl Shared {
+	fn auth_violation(&self) -> Error {
+		let err = protocol_violation(&self.session, "malformed AUTH stream");
+		self.auth.close(err.clone());
+		err
+	}
+}
+
 impl AuthServe {
 	fn new(shared: Arc<Shared>, stream: Stream<Transport, Version>) -> Result<Self, Error> {
 		// The Auth Stream is lite-07+ only.
@@ -579,22 +591,12 @@ impl AuthServe {
 	}
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
-		let res = ready!(self.poll_serve(waiter)).map_err(crate::auth::protocol_error);
+		let res = ready!(self.poll_serve(waiter));
 		let err = match res {
 			Ok(()) if self.unsupported => Error::Stream(StreamError::NotSupported),
 			Ok(()) => Error::Stream(StreamError::Cancel),
 			Err(err) => {
-				match &err {
-					Error::Stream(StreamError::Cancel)
-					| Error::Stream(StreamError::NotSupported)
-					| Error::Stream(_)
-					| Error::Session(_)
-					| Error::Transport(_)
-					| Error::IdleTimeout => {
-						tracing::debug!(%err, "auth stream ended")
-					}
-					err => tracing::warn!(%err, "auth stream error"),
-				}
+				tracing::debug!(%err,"auth stream ended");
 				if let Some(stream) = self.stream.take() {
 					stream.writer.abort(&err);
 				}
@@ -603,10 +605,6 @@ impl AuthServe {
 		};
 		if let Some(serving) = &self.serving {
 			serving.end(err.clone());
-		}
-		if matches!(err, Error::ProtocolViolation) {
-			self.shared.auth.close(err.clone());
-			return Poll::Ready(Err(err));
 		}
 		Poll::Ready(Ok(()))
 	}
@@ -617,7 +615,14 @@ impl AuthServe {
 		let issue = match &self.serving {
 			Some(serving) => serving.issue.clone(),
 			None => {
-				let msg = ready!(stream.reader.poll_decode::<lite::Auth>(waiter))?;
+				let msg = match ready!(stream.reader.poll_recv::<lite::Auth>(waiter)) {
+					Received::Message(msg) => msg,
+					Received::Reset(err, _) => return Poll::Ready(Err(err)),
+					Received::Ended => return Poll::Ready(Ok(())),
+					Received::Truncated(_) | Received::Malformed(_) => {
+						return Poll::Ready(Err(self.shared.auth_violation()));
+					}
+				};
 				let serving = crate::auth::Serving::new(self.shared.auth.clone());
 				let issue = serving.issue.clone();
 				match self.shared.auth.acceptor() {
@@ -655,15 +660,15 @@ impl AuthServe {
 
 			// The presenter withdrew the token, by FIN or by a cancelling reset, or its
 			// stream died.
-			if let Poll::Ready(res) = stream.reader.poll_read_chunk(waiter, 1).map(|res| {
-				res.and_then(|chunk| match chunk {
-					None => Ok(()),
-					Some(_) => Err(Error::ProtocolViolation),
-				})
-			}) {
+			if let Poll::Ready(res) = stream.reader.poll_recv::<NoUpdate>(waiter) {
 				match res {
-					Ok(()) | Err(Error::Stream(crate::StreamError::Cancel)) => {}
-					Err(err) => return Poll::Ready(Err(err)),
+					Received::Ended => {}
+					Received::Reset(_, ResetKind::Stream(code)) if code == StreamError::Cancel.to_code() => {}
+					Received::Reset(err, _) => return Poll::Ready(Err(err)),
+					Received::Truncated(_) | Received::Malformed(_) => {
+						return Poll::Ready(Err(self.shared.auth_violation()));
+					}
+					Received::Message(never) => match never {},
 				}
 				// That is why the token ended, whether or not our own FIN reaches a
 				// presenter that left.
@@ -850,23 +855,10 @@ impl ProbeServe {
 		// The stream carried the target, so it lapses with it, back to another open
 		// stream's target if a replacement already sent one.
 		self.shared.clear_peer_target(self.id);
-		match res {
-			Ok(()) => tracing::debug!("probe stream closed"),
-			Err(err) => {
-				self.stream.take().expect("stream present").writer.abort(&err);
-				match err {
-					// The session or the peer ended it cleanly: not an error for the control stream.
-					Error::Stream(StreamError::Cancel) | Error::Session(crate::SessionError::Cancel) => {
-						tracing::debug!(%err, "probe stream cancelled")
-					}
-					err => {
-						tracing::warn!(%err, "probe stream error");
-						return Poll::Ready(Err(err));
-					}
-				}
-			}
+		if let Err(err) = &res {
+			self.stream.take().expect("stream present").writer.abort(err);
 		}
-		Poll::Ready(Ok(()))
+		Poll::Ready(res)
 	}
 
 	fn poll_probe(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
@@ -881,7 +873,11 @@ impl ProbeServe {
 			// consumed so buffered bytes cannot hide the peer's FIN or a malformed
 			// complete message.
 			loop {
-				match stream.reader.poll_decode_maybe::<lite::Probe>(waiter) {
+				match stream
+					.reader
+					.poll_recv::<lite::Probe>(waiter)
+					.map(|msg| msg.optional(&self.shared.session))
+				{
 					Poll::Ready(Ok(Some(probe))) => {
 						let target = probe.bitrate.map(crate::bandwidth::Rate::from_bps);
 						self.shared
@@ -1003,7 +999,7 @@ impl AnnounceServe {
 		// Reading the ANNOUNCE_REQUEST.
 		let interest = wait!(Decode => {
 			let stream = self.stream.as_mut().expect("stream present");
-			stream.reader.poll_decode::<lite::AnnounceRequest>(waiter)
+			stream.reader.poll_recv::<lite::AnnounceRequest>(waiter).map(|msg|msg.required(&self.shared.session))
 		})?;
 		let prefix: crate::Path = interest.prefix.clone();
 		// The identity whose routes we filter out. Lite-04/05 carry it per
@@ -1034,7 +1030,7 @@ impl AnnounceServe {
 			if withdrawing {
 				run.withdraw(stream, origin, announced)?;
 			}
-			let res = ready!(run.poll(stream, origin, announced, waiter));
+			let res = ready!(run.poll(stream, origin, announced, waiter, || protocol_violation(&self.shared.session,"unexpected bytes after ANNOUNCE_REQUEST")));
 			if let Err(err) = res {
 				Self::abort(&mut self.stream, origin.root(), err);
 			}
@@ -1045,17 +1041,7 @@ impl AnnounceServe {
 
 	/// End the stream on an error, quietly when the session is only closing.
 	fn abort(stream: &mut Option<Stream<Transport, Version>>, prefix: &crate::Path, err: Error) {
-		match &err {
-			Error::Stream(StreamError::Cancel)
-			| Error::Session(crate::SessionError::Cancel)
-			| Error::Transport(_)
-			| Error::IdleTimeout => {
-				tracing::debug!(%prefix, "announcing cancelled");
-			}
-			err => {
-				tracing::warn!(%err, %prefix, "announcing error");
-			}
-		}
+		tracing::debug!(%err, %prefix, "announce stream ended");
 		stream.take().expect("stream present").writer.abort(&err);
 	}
 
@@ -1469,6 +1455,7 @@ impl AnnounceRun {
 		origin: &origin::Consumer,
 		announced: &mut origin::Routes,
 		waiter: &kio::Waiter,
+		violation: impl FnOnce() -> Error,
 	) -> Poll<Result<(), Error>> {
 		if matches!(self.phase, AnnouncePhase::Init) {
 			// Start from the grant the setup token earns, so the initial set never
@@ -1517,8 +1504,13 @@ impl AnnounceRun {
 				continue;
 			}
 
-			if let Poll::Ready(res) = stream.reader.poll_closed(waiter) {
-				return Poll::Ready(res);
+			if let Poll::Ready(res) = stream.reader.poll_recv::<NoUpdate>(waiter) {
+				return Poll::Ready(match res {
+					Received::Ended => Ok(()),
+					Received::Reset(err, _) => Err(err),
+					Received::Malformed(_) | Received::Truncated(_) => Err(violation()),
+					Received::Message(never) => match never {},
+				});
 			}
 			if self.initial == Some(0) {
 				stream.writer.buffer(&lite::AnnounceBroadcast::Synced { prefix: 0 })?;
@@ -1578,18 +1570,6 @@ impl AnnounceRun {
 			}
 		}
 	}
-}
-
-/// Whether an error means the stream was walked away from, rather than a fault worth a warning.
-fn is_cancel(err: &Error) -> bool {
-	// TODO better classify WebTransport errors.
-	matches!(
-		err,
-		Error::Stream(StreamError::Cancel)
-			| Error::Session(crate::SessionError::Cancel)
-			| Error::Transport(_)
-			| Error::IdleTimeout
-	)
 }
 
 /// One kind of request stream (TRACK, SUBSCRIBE, FETCH), served by [`RequestServe`].
@@ -1670,7 +1650,7 @@ trait Request: Sized {
 
 /// The update of a request that takes none: any byte after the request is a violation.
 #[derive(Debug)]
-enum NoUpdate {}
+pub(super) enum NoUpdate {}
 
 impl<'a> Decode<'a, Version> for NoUpdate {
 	fn decode(_: &mut Decoder<'a>, _: Version) -> Result<Self, DecodeError> {
@@ -1790,8 +1770,6 @@ struct RequestServe<R: Request> {
 	track: Cow<'static, str>,
 	// A reply that always has another group ready still lets the session's other tasks run.
 	budget: kio::coop::Budget,
-	// The requester's update failed to decode: the peer's fault, unlike a failed reply.
-	malformed: bool,
 	// The requester cleanly FINed its send direction (accepted on lite-07 SUBSCRIBE: no further
 	// updates, deliver the requested ranges and FIN once accounted for).
 	peer_fin: bool,
@@ -1838,7 +1816,6 @@ impl<R: Request> RequestServe<R> {
 			broadcast: Default::default(),
 			track: Default::default(),
 			budget: kio::coop::Budget::new(32),
-			malformed: false,
 			peer_fin: false,
 		}
 	}
@@ -1864,23 +1841,9 @@ impl<R: Request> RequestServe<R> {
 				tracing::debug!(broadcast = %crate::path::Rooted(self.shared.origin.root(), &self.broadcast), track = %self.track(), "{} complete", R::KIND);
 				Poll::Ready(Ok(()))
 			}
-			// The peer's own malformed bytes are a control violation, even after request setup.
-			Err(err) if matches!(self.state, RequestState::Decode) || self.malformed => Poll::Ready(Err(err)),
+			Err(err) if matches!(self.state, RequestState::Decode) => Poll::Ready(Err(err)),
 			Err(err) => {
-				match &err {
-					err if is_cancel(err) => {
-						tracing::debug!(broadcast = %crate::path::Rooted(self.shared.origin.root(), &self.broadcast), track = %self.track(), "{} cancelled", R::KIND)
-					}
-					Error::Stream(StreamError::Unauthorized) => {
-						tracing::info!(broadcast = %crate::path::Rooted(self.shared.origin.root(), &self.broadcast), track = %self.track(), "{} unauthorized", R::KIND)
-					}
-					Error::Stream(StreamError::Old) => {
-						tracing::debug!(broadcast = %crate::path::Rooted(self.shared.origin.root(), &self.broadcast), track = %self.track(), "{} expired", R::KIND)
-					}
-					err => {
-						tracing::warn!(broadcast = %crate::path::Rooted(self.shared.origin.root(), &self.broadcast), track = %self.track(), %err, "{} error", R::KIND)
-					}
-				}
+				tracing::debug!(broadcast = %crate::path::Rooted(self.shared.origin.root(), &self.broadcast), track = %self.track(), %err, "{} ended", R::KIND);
 				self.stream.take().expect("stream present").writer.abort(&err);
 				Poll::Ready(Ok(()))
 			}
@@ -1949,7 +1912,8 @@ impl<R: Request> RequestServe<R> {
 			match &mut self.state {
 				RequestState::Decode => {
 					let version = self.shared.version;
-					let msg = ready!(stream.reader.poll_decode_with(waiter, |r| R::decode(r, version)))?;
+					let msg = ready!(stream.reader.poll_recv_with(waiter, |r| R::decode(r, version)))
+						.required(&self.shared.session)?;
 					self.history = Some(R::Update::state(&msg, version));
 					let (broadcast, track) = R::target(&msg);
 					self.broadcast = broadcast.clone();
@@ -2057,19 +2021,13 @@ impl<R: Request> RequestServe<R> {
 					if delivered {
 						self.settle();
 					}
-					let closed = ready!(self.poll_closed(waiter));
-					// Let go of the request now, not when the serve is dropped.
+					// A FIN or reset both release the hold. A stray byte closes the
+					// session in poll_requester before we let go of the request.
+					let _ = ready!(self.poll_closed(waiter));
 					self.state = RequestState::Finish {
 						finished: true,
 						stale: None,
 					};
-					// A FIN or a reset both end the requester's interest; only a stray byte
-					// is a fault.
-					if let Err(err) = closed
-						&& !is_cancel(&err)
-					{
-						return Poll::Ready(Err(err));
-					}
 					if delivered {
 						return Poll::Ready(Ok(()));
 					}
@@ -2105,15 +2063,17 @@ impl<R: Request> RequestServe<R> {
 	/// its send direction.
 	fn poll_requester(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Resolved<R>>, Error>> {
 		let stream = self.stream.as_mut().expect("stream present");
-		let res = ready!(stream.reader.poll_decode_maybe::<R::Update>(waiter)).and_then(|update| {
-			let Some(update) = update else { return Ok(None) };
-			let history = self.history.as_mut().expect("seeded by the request");
-			Ok(Some(update.resolve(history)?))
-		});
-		if let Err(err) = &res {
-			self.malformed = matches!(err, Error::Decode(_));
-		}
-		Poll::Ready(res)
+		let update = ready!(stream.reader.poll_recv::<R::Update>(waiter)).optional(&self.shared.session)?;
+		let Some(update) = update else {
+			return Poll::Ready(Ok(None));
+		};
+		let history = self.history.as_mut().expect("seeded by the request");
+		Poll::Ready(
+			update
+				.resolve(history)
+				.map(Some)
+				.map_err(|err| protocol_violation(&self.shared.session, err)),
+		)
 	}
 
 	/// Ready with `Old` once a finishing reply's group goes stale while its bytes wait.

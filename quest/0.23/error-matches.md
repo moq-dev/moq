@@ -65,8 +65,7 @@ Sites, with recommendations (re-grep each on the head):
   `web_transport_proto` errors (`quic/web.rs`), whose fix may belong
   upstream in moq-dev/web-transport.
 
-Not here: moq-lite's control streams
-([control-stream-recv](/quest/0.22.x/control-stream-recv.md)), the moq-json
+Not here: the moq-json
 stream producer and moqsink ([error-outcomes-rest](/quest/0.23/error-outcomes-rest.md)),
 kuic's stream errors (reshaped in
 [moq-dev/moq#9152](https://github.com/moq-dev/moq/pull/9152)), `create_group`'s `Duplicate` (gone since
@@ -81,4 +80,3 @@ in the PR. Wire: none.
 ## Related
 
 - [error-outcomes-rest](/quest/0.23/error-outcomes-rest.md) - the two sites the previous run left
-- [control-stream-recv](/quest/0.22.x/control-stream-recv.md) - moq-lite's control-stream reads

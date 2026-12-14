@@ -590,3 +590,44 @@ async fn clients_never_emit_a_goaway_redirect() {
 		);
 	}
 }
+
+#[kio::test]
+async fn a_finished_grant_is_not_presented_again() {
+	let session = ScriptedSession::per_stream_eof(vec![empty_grant(Version::Lite07)]);
+	let log = session.log.clone();
+	let _token = present_on_shared_handle(session).await;
+	assert_eq!(
+		log.writes
+			.lock()
+			.unwrap()
+			.windows(5)
+			.filter(|window| *window == b"token")
+			.count(),
+		1
+	);
+	assert!(log.closes().is_empty());
+}
+
+#[kio::test]
+async fn legacy_session_info_ends() {
+	use crate::lite::test_transport::Close;
+	for (close, expected) in [
+		(Some(Close::Fin), Error::Stream(crate::StreamError::Cancel)),
+		(
+			Some(Close::ResetStream(crate::StreamError::Internal.to_code())),
+			Error::Stream(crate::StreamError::Internal),
+		),
+		(None, Error::ProtocolViolation),
+	] {
+		let session = ScriptedSession::new(Vec::new());
+		if let Some(close) = close {
+			session.close(close);
+		} else {
+			session.push(&[0]);
+		}
+		let mut stream = Stream::open(&Transport::new(session), Version::Lite02).await.unwrap();
+		let err = kio::wait(|waiter| poll_session_stream(&mut stream, waiter)).await;
+		assert_eq!(err.stream(), expected.stream());
+		assert_eq!(SessionError::from(&err), SessionError::from(&expected));
+	}
+}

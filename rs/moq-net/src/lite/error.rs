@@ -1,6 +1,8 @@
 //! moq-lite's session close boundary.
 
-use crate::{Error, SessionError};
+#[cfg(feature = "async")]
+use crate::Error;
+use crate::SessionError;
 
 /// The code to close a moq-lite session with.
 pub(crate) fn to_session_code(error: &SessionError) -> u32 {
@@ -12,18 +14,31 @@ pub(crate) fn to_session_code(error: &SessionError) -> u32 {
 	}
 }
 
-/// Classify control bytes at a stream boundary, keeping a transport FIN/reset distinct.
+/// Child tasks do not propagate their errors to the driver.
 #[cfg(feature = "async")]
-pub(super) fn control(session: &mut crate::driver::Transport, err: Error) -> Error {
+pub(super) fn protocol_violation(session: &crate::driver::Transport, reason: impl std::fmt::Display) -> Error {
 	use crate::transport::poll::Session as _;
-	let err = match err {
-		Error::Decode(crate::DecodeError::Short) => err,
-		err => crate::auth::protocol_error(err),
-	};
-	if matches!(err, Error::ProtocolViolation) {
-		session.close(SessionError::ProtocolViolation.to_code(), &err.to_string());
+	session.close(SessionError::ProtocolViolation.to_code(), &reason.to_string());
+	Error::ProtocolViolation
+}
+
+#[cfg(feature = "async")]
+impl<T> crate::coding::Recv<T> {
+	/// A control stream may finish between messages, but never inside one.
+	pub(in crate::lite) fn optional(self, session: &crate::driver::Transport) -> Result<Option<T>, Error> {
+		match self {
+			Self::Message(msg) => Ok(Some(msg)),
+			Self::Ended => Ok(None),
+			Self::Reset(err, _) => Err(err),
+			Self::Truncated(err) => Err(protocol_violation(session, err)),
+			Self::Malformed(err) => Err(protocol_violation(session, err)),
+		}
 	}
-	err
+
+	/// A FIN before the required message ends only this request.
+	pub(in crate::lite) fn required(self, session: &crate::driver::Transport) -> Result<T, Error> {
+		self.optional(session)?.ok_or_else(|| crate::DecodeError::Short.into())
+	}
 }
 
 #[cfg(test)]
