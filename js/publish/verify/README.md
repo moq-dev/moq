@@ -10,6 +10,7 @@ with what the status badge says and whether viewers can find the broadcast.
 | --- | --- | --- |
 | `LiveMeansWatchable` | The badge says LIVE only while viewers can find the broadcast. | Breaks: the badge reads the connection and the captured sources, not the announce gate, so it says LIVE while the gate waits for the encoders to settle. Accepted 2026-11-10 (maintainer): the window is usually milliseconds, so `Publish.cfg` leaves it out. |
 | `StopStopsPublishing` | A publisher who stopped the camera publishes nothing. | Holds. |
+| `FailedOnlyAfterLive` | A missing camera clears the selection unless the broadcast already went live. | Holds. |
 | `DenialIsShown` | A publisher who refused the camera is told so. | Holds. |
 
 A camera lost after going live keeps the broadcast announced (by
@@ -22,7 +23,7 @@ FAILED once the reopen budget runs out.
 | --- | --- |
 | `js/publish/src/source/camera.ts` `Camera.#run`, `Camera.#retry` `js/publish/src/source/retry.ts` `Retry.LIMIT`, `Retry.failed`, `Retry.spent` | `Choose`, `Grant`, `Deny`, `Lost`, `Reopened`, `Spent`, `Stop` |
 | `js/publish/src/video/encoder.ts` `Encoder.settled` `js/publish/src/audio/encoder.ts` `Encoder.settled` | `Settle` |
-| `js/publish/src/announce.ts` `run` | `Gate` |
+| `js/publish/src/announce.ts` `run` | `Gate`, `Spent` |
 | `js/net/src/connection/reload.ts` `Reload.#connect` | `Connect`, `Drop` |
 | `js/publish/src/ui/components/status-badge.ts` `statusBadge` | `Badge` |
 

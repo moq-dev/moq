@@ -21,7 +21,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#10748](https://github.com/moq-dev/moq/issues/10748)
-
-## Related
-
-- [@moq/publish: fail Camera cleanly and release mic when no video device exists](/quest/0.22.0/publish-camera-no-video.md) - touches the same source picker component

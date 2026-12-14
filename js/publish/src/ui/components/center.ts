@@ -19,7 +19,14 @@ function pick(publish: MoqPublish, source: SourceType) {
 
 function sourcePicker(parent: Effect, publish: MoqPublish): HTMLElement {
 	const picker = DOM.create("div", { className: "picker" });
-	picker.appendChild(DOM.create("div", { className: "picker-title" }, "Choose a source to go live"));
+	const error = parent.get(publish.cameraError);
+	picker.appendChild(
+		DOM.create(
+			"div",
+			{ className: "picker-title", role: error ? "alert" : undefined },
+			error ?? "Choose a source to go live",
+		),
+	);
 
 	const options = DOM.create("div", { className: "picker-options" });
 	for (const opt of OPTIONS) {
