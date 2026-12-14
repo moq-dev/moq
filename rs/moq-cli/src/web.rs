@@ -73,7 +73,6 @@ pub async fn run_web(bind: moq_tokio::listen::Bind, certificates: moq_tokio::tls
 		// to pin one generated self-signed certificate. See the relay's copy.
 		match certificates.fingerprints().into_iter().next() {
 			Some(fingerprint) => fingerprint.into_response(),
-			// A stream-only server has no certificate to pin.
 			None => (StatusCode::NOT_FOUND, "no certificate\n").into_response(),
 		}
 	};
