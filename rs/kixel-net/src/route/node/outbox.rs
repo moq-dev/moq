@@ -310,7 +310,10 @@ impl Epoch {
 			unreachable!("pending arrival")
 		};
 		let claim = match entry.get_mut().taken.take() {
-			Some(taken) => taken,
+			Some(taken) => {
+				entry.get_mut().held = true;
+				taken
+			}
 			None => entry.remove().claim,
 		};
 		(key, Change::Live(claim))
@@ -617,12 +620,24 @@ impl Outbox {
 			Clear::Routes => None,
 			Clear::Prefixes(paths) => Some(paths.into_iter().collect()),
 		};
+		// A later epoch may withdraw a start retired here. Only the first
+		// withdrawal of a claim already sent has an observer.
+		let mut absent = BTreeSet::new();
 		for mut epoch in std::mem::take(&mut self.epochs) {
 			if let Some(paths) = &removed {
-				let keep = |(path, _): &Broadcast| !crate::route::within_any(path, paths);
-				epoch.arrive.retain(|key, _| keep(key));
-				epoch.depart.retain(|key, _| keep(key));
-				epoch.replaced.retain(|key, _| keep(key));
+				let removed = |(path, _): &Broadcast| crate::route::within_any(path, paths);
+				let mut keep = |key: &Broadcast, _: &mut Change| !removed(key) || absent.insert(key.clone());
+				epoch.depart.retain(&mut keep);
+				epoch.replaced.retain(keep);
+				epoch.arrive.retain(|key, arrival| {
+					if !removed(key) {
+						return true;
+					}
+					if !arrival.held {
+						absent.insert(key.clone());
+					}
+					false
+				});
 			} else {
 				epoch = Epoch {
 					markers: epoch.markers,

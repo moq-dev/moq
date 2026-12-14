@@ -997,3 +997,26 @@ fn scoped_grant_sequences_preserve_markers_and_only_current_snapshots() {
 		assert_eq!(markers, expected);
 	}
 }
+
+#[test]
+fn removing_a_read_keeps_only_withdrawals_the_peer_can_observe() {
+	let mut outbox = eager();
+	let end = announce_at("a/x", "i", Change::Ended, true);
+	outbox.flushed([
+		announce_at("a/y", "i", live(1, false), false),
+		queued(Msg::Synced(Path::new("a").unwrap()), &[]),
+	]);
+	outbox.flushed([
+		end.clone(),
+		announce_at("a/x", "i", live(2, false), false),
+		announce_at("a/y", "i", Change::Lost, true),
+	]);
+	outbox.flushed([Queued {
+		clear: Clear::Prefixes(vec![Path::new("a").unwrap()]),
+		..queued(Msg::Edited, &[])
+	}]);
+	assert_eq!(
+		sent(&mut outbox),
+		[Msg::Synced(Path::new("a").unwrap()), end.msg, Msg::Edited]
+	);
+}
