@@ -130,11 +130,10 @@ public final class TrackRequests: AsyncSequence, Sendable {
         self.ffi = ffi
     }
 
-    /// Wait for the next fill. Throws the abort once the track is aborted, and
-    /// `MoqError.Cancelled` or returns `nil` once its broadcast closes. Returns `nil` once the
-    /// track ends: when its producer closes unfinished, or for a finished track, which its
-    /// broadcast keeps for late readers, when the broadcast closes. This handler doesn't keep the
-    /// track open.
+    /// Wait for the next fill. Returns `nil` when the track or its broadcast closes.
+    /// Throws the track's error on abort and `MoqError.Cancelled` on explicit `cancel()`.
+    /// This handler doesn't keep the track open. A finished track stays available for late
+    /// readers until its broadcast closes.
     public func requestedFill() async throws -> Fill? {
         try await ffi.requestedFill().map { Fill($0) }
     }

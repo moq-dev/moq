@@ -614,12 +614,16 @@ final class SmokeTests: XCTestCase {
         dynamic.cancel()
     }
 
-    func testBroadcastProducerOpensTracks() throws {
+    func testBroadcastProducerOpensTracks() async throws {
         let broadcast = try BroadcastProducer()
         let track = try broadcast.publishTrack(name: "events")
         XCTAssertEqual(try track.demand().name, "events")
+        let requests = try track.requests()
         try track.finish()
         try broadcast.close()
+        for try await _ in requests {
+            XCTFail("unexpected fill after close")
+        }
     }
 
     func testBroadcastCloseTwiceIsNoop() throws {

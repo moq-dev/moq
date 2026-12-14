@@ -170,6 +170,27 @@ func TestPublishAudioLifecycle(t *testing.T) {
 	}
 }
 
+func TestBroadcastCloseEndsFills(t *testing.T) {
+	broadcast, err := moq.NewBroadcastProducer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	track, err := broadcast.PublishTrack("events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requests, err := track.Requests()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := broadcast.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for fill, err := range requests.All(context.Background()) {
+		t.Fatalf("unexpected fill after close: %v, %v", fill, err)
+	}
+}
+
 func TestCatalogFinishThenClose(t *testing.T) {
 	broadcast, err := moq.NewBroadcastProducer()
 	if err != nil {

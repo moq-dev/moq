@@ -198,7 +198,7 @@ pub(crate) trait Child: Send + Sync {
 	/// A track that already finished ends at its declared end.
 	fn close(&self);
 
-	/// Whether this only serves a track's fills, which a close cancels before releasing any
+	/// Whether this only serves a track's fills, which a close ends before releasing any
 	/// producer: the release could otherwise end its wait with the track's verdict first.
 	fn serves(&self) -> bool {
 		false
@@ -343,23 +343,39 @@ struct RequestsInner {
 /// Serves on-demand fetches of uncached groups for one track.
 #[derive(uniffi::Object)]
 pub struct MoqTrackRequests {
-	reads: Polled<moq_net::track::Requests>,
+	// Broadcast close takes the handler. Explicit cancellation ends the Polled itself.
+	reads: Polled<Option<FillHandler>>,
+}
+
+struct FillHandler {
+	requests: moq_net::track::Requests,
+	/// Dropping the handler wakes every parked fill call, even on an unaccepted request.
+	ended: kio::Producer<()>,
 }
 
 impl MoqTrackRequests {
-	/// Wrap `inner` as a child of the broadcast `children` belongs to, so the broadcast's close
-	/// cancels it, as it does a handler on a request never accepted.
+	/// Register even handlers on requests that haven't been accepted yet.
 	fn child(inner: moq_net::track::Requests, children: &Children) -> Result<Arc<Self>, MoqError> {
 		children.adopt(Arc::new(Self {
-			reads: Polled::new(inner),
+			reads: Polled::new(Some(FillHandler {
+				requests: inner,
+				ended: kio::Producer::new(()),
+			})),
 		}))
+	}
+
+	fn with_requests<T>(&self, f: impl FnOnce(&moq_net::track::Requests) -> T) -> Result<T, MoqError> {
+		self.reads
+			.peek(|handler| handler.as_ref().map(|handler| f(&handler.requests)))
+			.flatten()
+			.ok_or(MoqError::Cancelled)
 	}
 }
 
 impl Child for MoqTrackRequests {
 	fn close(&self) {
 		let _guard = crate::ffi::enter();
-		self.reads.cancel();
+		drop(self.reads.peek_mut(Option::take));
 	}
 
 	fn serves(&self) -> bool {
@@ -586,15 +602,20 @@ impl MoqTrackRequests {
 	/// Cached groups are served without reaching this method. A reader's time start that no
 	/// cached group places asks for the group starting at that time, as any other.
 	///
-	/// `None` once the track's last producer closed or dropped, finished or not; the broadcast
-	/// holds a finished track for late readers until it closes. This handler doesn't keep the
-	/// track open, so a fill loop ends with it. Errors with the abort once the
-	/// track is aborted. Once its broadcast closes, it ends with `Cancelled` or `None`, whichever
-	/// it sees first. Call `cancel()` to stop serving it sooner.
+	/// Returns `None` when the broadcast closes or the track's last producer drops. This handler
+	/// doesn't keep the track open. The broadcast keeps a finished track for late readers until
+	/// it closes. An abort returns the track's error. Explicit [cancellation](Self::cancel)
+	/// returns [`MoqError::Cancelled`].
 	pub async fn requested_fill(&self) -> Result<Option<Arc<MoqFill>>, MoqError> {
 		let fill = self
 			.reads
-			.wait(|requests, waiter| requests.poll_requested_fill(waiter).map_err(Into::into))
+			.wait(|handler, waiter| {
+				let Some(handler) = handler else {
+					return Poll::Ready(Ok(None));
+				};
+				let _ = handler.ended.poll_closed(waiter);
+				handler.requests.poll_requested_fill(waiter).map_err(Into::into)
+			})
 			.await?;
 		Ok(fill.map(|fill| Arc::new(MoqFill::new(fill))))
 	}
@@ -608,10 +629,7 @@ impl MoqTrackRequests {
 	pub fn create_group(&self, frame: MoqFrame) -> Result<Arc<MoqGroupProducer>, MoqError> {
 		let _guard = crate::ffi::enter();
 		let timestamp: moq_net::Timestamp = frame.timestamp.try_into()?;
-		let group = self
-			.reads
-			.peek(|requests| requests.create_group(Frame::new(timestamp, frame.payload)))
-			.ok_or(MoqError::Cancelled)??;
+		let group = self.with_requests(|requests| requests.create_group(Frame::new(timestamp, frame.payload)))??;
 		Ok(Arc::new(MoqGroupProducer::from_inner(group)))
 	}
 
@@ -623,9 +641,7 @@ impl MoqTrackRequests {
 	/// and one still being written ends skipped.
 	pub fn skip_groups(&self, start: u64, end: u64) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		self.reads
-			.peek(|requests| requests.skip_groups(start..end))
-			.ok_or(MoqError::Cancelled)
+		self.with_requests(|requests| requests.skip_groups(start..end))
 	}
 
 	/// Declare that groups `start` up to the exclusive `end` will not be produced by this
@@ -639,9 +655,7 @@ impl MoqTrackRequests {
 	/// it fails and records nothing.
 	pub fn drop_groups(&self, start: u64, end: u64) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		self.reads
-			.peek(|requests| requests.drop_groups(start..end))
-			.ok_or(MoqError::Cancelled)??;
+		self.with_requests(|requests| requests.drop_groups(start..end))??;
 		Ok(())
 	}
 
