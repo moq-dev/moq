@@ -207,10 +207,14 @@ test_features := "--features testing,openh264"
 py-default:
     just sdk py-check
 
-# maturin's run finds it fresh. Adding `--package` would resolve other features.
+# Build moq-ffi (maturin cdylib + bindings) and install the pure-python moq-rs
+# wrapper, both editable into the workspace venv. `--no-deps` on the wrapper
+# keeps uv from fetching moq-ffi off PyPI; maturin just installed it locally.
+# The build uses target/ffi-testing, keeping py's cdylib, often built with
+# `testing,openh264`, apart from the default one the other bindings read.
 [working-directory("py")]
 py-_develop *args:
-    cd .. && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/ffi-testing" bash sh/local.sh bash -euo pipefail -c 'cargo build --locked --bin uniffi-bindgen --features cli && exec uv run --no-sync maturin develop --locked --uv "$@"' _ {{ args }}
+    cd .. && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/ffi-testing" bash sh/local.sh uv run --no-sync maturin develop --locked --uv {{ args }}
     uv pip install --no-deps -e moq-rs
 
 # Type-check, editable-build, check the doc samples, and render the docs.
@@ -241,11 +245,13 @@ py-test:
     just sdk py-_develop {{ test_features }}
     just sdk py-pytest
 
+# Run the unit tests on the editable build `check` or `test` installed. sh/dispatch.sh runs
 # this right after `check`, which already built and installed `test`'s features.
 [working-directory("py")]
 py-pytest:
     bash ../sh/local.sh uv run --no-sync pytest moq-rs/tests/ moq-ffi/tests/
 
+# Local dev build: editable install of moq-ffi (with the cdylib + uniffi
 # bindings) and the moq-rs wrapper into the workspace venv.
 [working-directory("py")]
 py-build:
@@ -260,6 +266,8 @@ py-bench:
     uv pip install --no-deps -e moq-rs
     uv run --no-sync python moq-rs/benches/ffi.py
 
+# Build the pure-python moq-rs wrapper sdist + wheel into py/dist (for release).
+# moq-ffi is built separately by maturin (see release-py-ffi.yml); the wrapper is
 # pure python so it needs no compilation, just a metadata-correct wheel.
 [working-directory("py")]
 py-package:

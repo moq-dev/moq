@@ -181,8 +181,10 @@ generate_bindings() {
 
     for lang in kotlin swift python; do
         echo "  Generating $lang bindings..."
+        local config=()
+        [[ "$lang" != kotlin ]] || config=(--config "$SCRIPT_DIR/uniffi-kotlin.toml")
         cargo run --locked --release --package uniffi-bindgen --features cli --manifest-path "$WORKSPACE_DIR/Cargo.toml" -- \
-            generate --library "$lib_path" \
+            generate --library "$lib_path" ${config[@]+"${config[@]}"} \
             --language "$lang" --out-dir "$OUTPUT_DIR/bindings/$lang"
     done
 

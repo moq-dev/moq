@@ -34,6 +34,9 @@ Repository = "https://github.com/moq-dev/moq"
 # the raw classes). The ergonomic `moq` wrapper depends on this package and
 # is versioned independently.
 [tool.maturin]
+# Keep rs/moq-ffi free of a crate-root uniffi.toml: maturin would pass it to its
+# `cargo run --bin uniffi-bindgen` as `--config` with no `--`, which mbx's Cargo
+# shim mistakes for Cargo's own flag, so the run would miss mbx (see rs/moq-ffi/uniffi-kotlin.toml).
 bindings = "uniffi"
 manifest-path = "rs/moq-ffi/Cargo.toml"
 # The OpenH264 software fallback is opt-in in Rust; the wheel ships it.

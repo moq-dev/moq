@@ -25,12 +25,12 @@ cargo ndk -t arm64-v8a build --release --package moq-ffi
 
 ## Generating bindings
 
-After building, generate language bindings with the `uniffi-bindgen` package.
+After building, generate language bindings with the `uniffi-bindgen` package, from the repository root. Kotlin's renames live in `rs/moq-ffi/uniffi-kotlin.toml`, so its command passes `--config`.
 
 The library extension depends on your platform: `.dylib` (macOS/iOS), `.so` (Linux/Android), `.dll` (Windows).
 
 ```bash
-cargo run --package uniffi-bindgen --features cli -- generate --library target/release/libmoq_ffi.{dylib,so} --language kotlin --out-dir out/
+cargo run --package uniffi-bindgen --features cli -- generate --library target/release/libmoq_ffi.{dylib,so} --language kotlin --config rs/moq-ffi/uniffi-kotlin.toml --out-dir out/
 cargo run --package uniffi-bindgen --features cli -- generate --library target/release/libmoq_ffi.{dylib,so} --language swift --out-dir out/
 cargo run --package uniffi-bindgen --features cli -- generate --library target/release/libmoq_ffi.{dylib,so} --language python --out-dir out/
 ```

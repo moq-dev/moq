@@ -669,7 +669,7 @@ Fixed in [moq-dev/moq#10625](https://github.com/moq-dev/moq/pull/10625):
   first group they had not yet written.
 
 New children:
-- [Gate's `check py` on a read-only cache](/quest/0.22.0/ci/nightly/gate-py-readonly.md): repeated 12-03's
+- Gate's `check py` on a read-only cache (fixed in [moq-dev/moq#11612](https://github.com/moq-dev/moq/pull/11612)): repeated 12-03's
   `not writeable` rmeta, exposed by [moq-dev/moq#9760](https://github.com/moq-dev/moq/pull/9760) moving Gate to
   a hosted runner. Gate is a release-check member, but it stays in m3 under the 2026-12-03 rule.
 - kuic's 256-stream cells in `Nightly (Rust shared bench targets)`: the receive cells (+21% to +23%)
