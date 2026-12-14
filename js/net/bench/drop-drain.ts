@@ -5,14 +5,16 @@ import { hooks } from "../src/internal.ts";
 import { Front } from "../src/resume.ts";
 import { Timestamp } from "../src/time.ts";
 
-function measure(count: number, resumed: boolean) {
+function measure(count: number, mode: "plain" | "ordered" | "nested" | "relay") {
 	const source = new Producer();
 	const track = defined(source.createTrack("seq", { maxAge: null }));
-	const front = resumed ? new Front() : undefined;
-	front?.serve(source.consume());
+	const inner = mode === "nested" ? new Front() : undefined;
+	inner?.serve(source.consume());
+	const front = mode === "plain" ? undefined : new Front();
+	front?.serve(inner?.consumer ?? source.consume());
 	const consumer = front?.consumer ?? source.consume();
 	const sub = consumer.track("seq").subscribe({ ranges: [{}] });
-	const ordered = resumed ? sub.ordered() : undefined;
+	const ordered = mode === "ordered" || mode === "nested" ? sub.ordered() : undefined;
 	function group(key: bigint) {
 		const group = hooks.createEmpty(track, key);
 		group.writeFrame({ payload: new Uint8Array(1), timestamp: Timestamp.unscaled(key) });
@@ -28,8 +30,13 @@ function measure(count: number, resumed: boolean) {
 	const next = BigInt(count) + 1n;
 	if (ordered) group(next);
 	for (let i = 1n; i <= count; i++) {
-		const gap = ordered ? ordered.tryNextItem() : hooks.tryDrop(sub);
-		if (!gap || gap.kind === "group" || gap.start !== i || gap.end !== i + 1n) throw new Error(`missing gap ${i}`);
+		const gap = ordered
+			? ordered.tryNextItem()
+			: mode === "relay"
+				? hooks.tryRecvGroup(sub, true)
+				: hooks.tryDrop(sub);
+		if (!gap || (gap.kind !== "drop" && gap.kind !== "gap") || gap.start !== i || gap.end !== i + 1n)
+			throw new Error(`missing gap ${i}`);
 	}
 	if (ordered) {
 		const last = defined(ordered.tryNextItem());
@@ -42,13 +49,15 @@ function measure(count: number, resumed: boolean) {
 	if (ordered) ordered.close();
 	else sub.close();
 	consumer.close();
+	inner?.consumer.close();
 	source.close();
 	return elapsed;
 }
 
 const max = Number(process.env.DROP_DRAIN_MAX ?? 16384);
-console.log("runs,plain_ms,ordered_front_ms");
+console.log("runs,plain_ms,ordered_front_ms,nested_ms,relay_ms");
 for (const n of [16, 64, 256, 1024, 4096, 16384]) {
 	if (n > max) break;
-	console.log(`${n},${measure(n, false).toFixed(2)},${measure(n, true).toFixed(2)}`);
+	const times = (["plain", "ordered", "nested", "relay"] as const).map((mode) => measure(n, mode).toFixed(2));
+	console.log([n, ...times].join(","));
 }

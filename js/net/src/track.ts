@@ -6683,7 +6683,7 @@ export class Subscriber {
 			}
 			return out;
 		};
-		hooks.tryDrop = (subscriber) => subscriber.#tryDrop();
+		hooks.tryDrop = (subscriber, drain) => subscriber.#tryDrop(drain);
 		hooks.fillRuns = (subscriber) =>
 			subscriber.#asked.length +
 			subscriber.#givenUp.length +
@@ -7646,7 +7646,7 @@ export class Subscriber {
 	// The next run this cursor gave up and has not reported, without taking a group. From the
 	// first call on, a read without dispositions keeps its budget skips for it too. A resumed
 	// one reports what its routes' copies gave up.
-	#tryDrop(ordered = false): (Recv & { kind: "drop" }) | undefined {
+	#tryDrop(drain = false): (Recv & { kind: "drop" }) | undefined {
 		if (this.#resume) {
 			this.#resumeDropping = true;
 			for (;;) {
@@ -7657,7 +7657,7 @@ export class Subscriber {
 				if (skipped) return skipped;
 				const queued = this.#nextResumedDrop();
 				if (queued) return queued;
-				const drops = this.#resume.takeDrops(this.#delivered, ordered ? 0n : undefined);
+				const drops = this.#resume.takeDrops(this.#delivered, drain ? {} : undefined);
 				if (!drops.length) return undefined;
 				for (const drop of drops) this.#queueResumedDrop(drop);
 			}
@@ -7856,7 +7856,7 @@ export class Subscriber {
 				// the copies gave up there: a session-fed copy reports a key it passed to take this group.
 				if (ordered) {
 					const key = recv.group.start;
-					for (const drop of resume.takeDrops(this.#delivered, key)) {
+					for (const drop of resume.takeDrops(this.#delivered, { passing: key })) {
 						this.#queueResumedDrop(drop);
 					}
 				}
@@ -8307,7 +8307,7 @@ export class Subscriber {
 		// Passing the keys hands them out as far as #delivered knows, so first take what the copies
 		// gave up there, as a group handed out does.
 		if (this.#resume) {
-			for (const drop of this.#resume.takeDrops(this.#delivered, end)) {
+			for (const drop of this.#resume.takeDrops(this.#delivered, { passing: end })) {
 				this.#queueResumedDrop(drop);
 			}
 		}
