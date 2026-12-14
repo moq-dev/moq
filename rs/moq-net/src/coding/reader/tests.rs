@@ -149,7 +149,14 @@ fn a_read_tells_a_cut_stream_from_malformed_bytes() {
 	reader.stream.get_mut().fin = true;
 	assert!(matches!(
 		reader.poll_recv::<lite::Probe>(waiter),
-		Poll::Ready(Recv::Reset(_))
+		Poll::Ready(Recv::Truncated(_))
+	));
+
+	let mut reader = queue(&[&bytes[..2]], version);
+	reader.stream.get_mut().reset = true;
+	assert!(matches!(
+		reader.poll_recv::<lite::Probe>(waiter),
+		Poll::Ready(Recv::Reset(..))
 	));
 
 	// A body cut short inside its declared size is malformed.
@@ -303,6 +310,9 @@ impl Chunks for Queue {
 
 	fn poll_read_chunk(&mut self, _: &kio::Waiter, max: usize) -> Poll<Result<Option<Bytes>, Self::Error>> {
 		let Some(chunk) = self.chunks.pop_front() else {
+			if self.reset {
+				return Poll::Ready(Err(Default::default()));
+			}
 			return match self.fin {
 				true => Poll::Ready(Ok(None)),
 				false => Poll::Pending,
@@ -399,13 +409,13 @@ fn a_message_across_chunks_waits_for_its_body() {
 	let waiter = &kio::Waiter::noop();
 	let version = crate::lite::Version::Lite05;
 	let mut goaway = |r: &mut Decoder<'_>| Ok(crate::lite::Goaway::decode(r, version)?.uri.into_owned());
-	assert!(reader.poll_decode_with(waiter, &mut goaway).is_pending());
+	assert!(reader.poll_recv_with(waiter, &mut goaway).is_pending());
 	assert_eq!(reader.want, 4, "the prefix declared the whole message");
 
 	reader.stream.get_mut().chunks.push_back(b"bnext");
 	assert!(matches!(
-		reader.poll_decode_with(waiter, &mut goaway),
-		Poll::Ready(Ok(uri)) if uri == "ab"
+		reader.poll_recv_with(waiter, &mut goaway),
+		Poll::Ready(Recv::Message(uri)) if uri == "ab"
 	));
 	assert_eq!(leased(&mut reader), 4, "what follows the message stays leased");
 	assert!(reader.scratch.is_empty() || reader.scratch.capacity() <= SCRATCH_KEEP);
@@ -459,18 +469,18 @@ fn refuses_frame_with<V: StreamCodes + Into<Form> + Copy>(
 ) {
 	let mut reader = queue(&[prefix, b"following bytes"], version);
 	let waiter = &kio::Waiter::noop();
-	let result = reader.poll_decode_with(waiter, decode);
+	let result = reader.poll_recv_with(waiter, decode);
 	if oversized {
 		assert!(
 			matches!(
 				result,
-				Poll::Ready(Err(Error::Decode(DecodeError::MessageTooLarge { .. })))
+				Poll::Ready(Recv::Malformed(DecodeError::MessageTooLarge { .. }))
 			),
 			"{result:?}"
 		);
 	} else {
 		assert!(
-			matches!(result, Poll::Ready(Err(Error::Decode(DecodeError::InvalidValue)))),
+			matches!(result, Poll::Ready(Recv::Malformed(DecodeError::InvalidValue))),
 			"{result:?}"
 		);
 	}

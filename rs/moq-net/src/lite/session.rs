@@ -3,7 +3,7 @@ use crate::origin;
 use crate::transport::poll::Session as _;
 use crate::{
 	Error, Hop, SessionError, bandwidth,
-	coding::{Reader, Stream, Writer},
+	coding::{Reader, Recv, ResetKind, Stream, Writer},
 	lite::SessionInfo,
 };
 
@@ -678,8 +678,6 @@ impl kio::Task for PresentToken {
 					| PresentState::Run { answered: true, .. }
 					| PresentState::Retry { answered: true, .. }
 			);
-			// The transport evicting the stream here under receive pressure is no reply at all.
-			let evicted = matches!(&self.state, PresentState::Run { stream, .. } if stream.reader.evicted());
 			if let PresentState::Run { stream, .. } = std::mem::replace(&mut self.state, PresentState::Done) {
 				stream.writer.abort(&Error::Stream(crate::StreamError::Cancel));
 			}
@@ -690,15 +688,6 @@ impl kio::Task for PresentToken {
 			if self.session.poll_ending(&kio::Waiter::noop()).is_ready() {
 				return Poll::Ready(());
 			}
-			let err = match err {
-				// A peer that predates AUTH resets a stream type it does not know, and one
-				// that takes no tokens in band refuses the same way: either way, before any
-				// reply, this token earns nothing here.
-				Error::Stream(_) if !answered && !evicted => Error::Stream(crate::StreamError::NotSupported),
-				// A malformed reply, truncated ones included, is the peer breaking the session
-				// protocol, not refusing a token.
-				err => crate::auth::protocol_error(err),
-			};
 			if let Some(delay) = self.handle.retry(self.id, &err) {
 				tracing::debug!(%err, ?delay, "auth token presenting again");
 				self.state = PresentState::Retry {
@@ -707,19 +696,7 @@ impl kio::Task for PresentToken {
 				};
 				continue;
 			}
-			match &err {
-				Error::Stream(crate::StreamError::Cancel)
-				| Error::Stream(crate::StreamError::NotSupported)
-				| Error::Transport(_)
-				| Error::IdleTimeout
-				| Error::Session(_) => {
-					tracing::debug!(%err, "auth token ended")
-				}
-				err => tracing::warn!(%err, "auth token ended"),
-			}
-			if let Error::ProtocolViolation = err {
-				self.violation.lock().get_or_insert(err.clone());
-			}
+			tracing::debug!(%err,"auth token ended");
 			self.handle.ended(self.id, err);
 			return Poll::Ready(());
 		}
@@ -727,6 +704,11 @@ impl kio::Task for PresentToken {
 }
 
 impl PresentToken {
+	fn violation(&self) -> Poll<Error> {
+		self.violation.lock().get_or_insert(Error::ProtocolViolation);
+		Poll::Ready(Error::ProtocolViolation)
+	}
+
 	/// Run the stream, resolving with why the token ended.
 	fn poll_present(&mut self, waiter: &kio::Waiter) -> Poll<Error> {
 		let mut budget = kio::coop::Budget::new(32);
@@ -762,23 +744,28 @@ impl PresentToken {
 					if self.handle.poll_withdrawn(self.id, waiter).is_ready() {
 						return Poll::Ready(Error::Stream(crate::StreamError::Cancel));
 					}
-					let reply = match ready!(stream.reader.poll_decode_maybe::<super::AuthReply>(waiter)) {
-						Ok(Some(reply)) => reply,
+					let reply = match ready!(stream.reader.poll_recv::<super::AuthReply>(waiter)) {
+						Recv::Message(reply) => reply,
 						// The peer ended the grant without revoking it, or closed without
 						// ever answering (mapped to unsupported by the caller).
-						Ok(None) if *answered => {
+						Recv::Ended if *answered => {
 							self.handle.finished(self.id);
 							return Poll::Ready(Error::Stream(crate::StreamError::Cancel));
 						}
-						Ok(None) => return Poll::Ready(Error::Stream(crate::StreamError::NotSupported)),
-						Err(err) => return Poll::Ready(err),
+						Recv::Ended => return Poll::Ready(Error::Stream(crate::StreamError::NotSupported)),
+						// Older peers refuse an unknown AUTH stream before any reply. Local eviction is retryable.
+						Recv::Reset(_, ResetKind::Stream(_)) if !*answered && !stream.reader.evicted() => {
+							return Poll::Ready(Error::Stream(crate::StreamError::NotSupported));
+						}
+						Recv::Reset(err, _) => return Poll::Ready(err),
+						Recv::Malformed(_) | Recv::Truncated(_) => return self.violation(),
 					};
 					match reply {
 						super::AuthReply::Ok(ok) => {
 							// The expiry is the peer's number: one past the local clock's range
 							// is malformed, not a reason to panic.
 							let expires = match ok.expires.map(|expires| kio::clock::wall().checked_add(expires)) {
-								Some(None) => return Poll::Ready(Error::ProtocolViolation),
+								Some(None) => return self.violation(),
 								expires => expires.flatten(),
 							};
 							*answered = true;
@@ -794,16 +781,16 @@ impl PresentToken {
 						super::AuthReply::Error(refused) => {
 							// Session codes are u32 everywhere else, so a wider one is malformed.
 							let Ok(code) = u32::try_from(refused.code) else {
-								return Poll::Ready(Error::ProtocolViolation);
+								return self.violation();
 							};
 							let err = match crate::SessionError::from_code(code) {
 								crate::SessionError::Unsupported => Error::Stream(crate::StreamError::NotSupported),
-								code => Error::Session(code),
+								code => {
+									self.handle.refused(self.id, refused.undecided());
+									Error::Session(code)
+								}
 							};
 							tracing::warn!(%err, reason = %refused.reason, "auth token refused");
-							if !matches!(err, Error::Stream(crate::StreamError::NotSupported)) {
-								self.handle.refused(self.id, refused.undecided());
-							}
 							*answered = true;
 							return Poll::Ready(err);
 						}
@@ -835,10 +822,11 @@ fn poll_session_stream(stream: &mut Stream<Transport, Version>, waiter: &kio::Wa
 	let mut budget = kio::coop::Budget::new(32);
 	loop {
 		ready!(budget.poll_yield(waiter));
-		match ready!(stream.reader.poll_decode_maybe::<SessionInfo>(waiter)) {
-			Ok(Some(_info)) => {}
-			Ok(None) => return Poll::Ready(Error::Stream(crate::StreamError::Cancel)),
-			Err(err) => return Poll::Ready(err),
+		match ready!(stream.reader.poll_recv::<SessionInfo>(waiter)) {
+			Recv::Message(_) => {}
+			Recv::Ended => return Poll::Ready(Error::Stream(crate::StreamError::Cancel)),
+			Recv::Reset(err, _) => return Poll::Ready(err),
+			Recv::Malformed(_) | Recv::Truncated(_) => return Poll::Ready(Error::ProtocolViolation),
 		}
 	}
 }

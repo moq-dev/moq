@@ -26,8 +26,9 @@ use crate::{
 	transport::poll::Session as _,
 };
 
-use super::{Subscriber, routed::Routed};
+use super::{Subscriber, protocol_violation, routed::Routed};
 use crate::lite::publisher::routed::Answer;
+use coding::{Recv, ResetKind};
 
 /// The stream this session's messages go out on.
 pub(in crate::lite) type Writer = coding::Writer<crate::transport::boxed::SendStream, Version>;
@@ -170,7 +171,7 @@ impl RouteStream {
 			self.withdrawing = None;
 		}
 		match res {
-			Poll::Ready(Err(err)) => Poll::Ready(lite::error::control(&mut self.subscriber.session.clone(), err)),
+			Poll::Ready(Err(err)) => Poll::Ready(err),
 			Poll::Ready(Ok(())) | Poll::Pending => Poll::Pending,
 		}
 	}
@@ -446,7 +447,7 @@ impl Running {
 			// The peer opens one stream for the session.
 			if self.reader.replace(reader).is_some() {
 				subscriber.origin.stats().route_closed(RouteClose::Malformed);
-				return Err(Error::ProtocolViolation);
+				return Err(protocol_violation(&subscriber.session, Error::ProtocolViolation));
 			}
 		}
 		if self.reader.is_none() || self.finished {
@@ -479,41 +480,43 @@ impl Running {
 			}
 			// Whatever the peer sends that closes the session counts as a route-layer close.
 			let stats = subscriber.origin.stats();
-			match reader.poll_decode_maybe::<Msg>(waiter) {
-				Poll::Ready(Ok(Some(Msg::Request { more, remove, add }))) => {
+			match reader.poll_recv::<Msg>(waiter) {
+				Poll::Ready(Recv::Message(Msg::Request { more, remove, add })) => {
 					if let Err(err) = self.answer.request(more, remove, add) {
 						stats.route_closed(self.answer.closed());
 						return Err(err);
 					}
 				}
 				// Nothing comes between the ANNOUNCE_REQUESTs of one edit.
-				Poll::Ready(Ok(Some(_))) if self.answer.continuing() => {
+				Poll::Ready(Recv::Message(_)) if self.answer.continuing() => {
 					stats.route_closed(RouteClose::Malformed);
-					return Err(Error::ProtocolViolation);
+					return Err(protocol_violation(&subscriber.session, Error::ProtocolViolation));
 				}
-				Poll::Ready(Ok(Some(announce))) => {
+				Poll::Ready(Recv::Message(announce)) => {
 					if let Err(err) = self.routed.receive(announce) {
 						stats.route_closed(self.routed.closed());
 						return Err(err);
 					}
 				}
 				// The peer is leaving: what it sent ended, and it asks for nothing more.
-				Poll::Ready(Ok(None)) => {
+				Poll::Ready(Recv::Ended) => {
 					self.finished = true;
 					self.routed.finish();
 					return Ok(true);
 				}
-				// The peer may only finish the stream: while the session lives, whatever else
-				// broke it lost what the peer said. An ending session's own end says why, which a
-				// read can report before the session's close is seen: `transport_error` makes an
-				// `Error::Session` only of the transport's session close, never of a stream reset.
-				Poll::Ready(Err(err)) => {
-					if matches!(err, Error::Session(_)) || subscriber.session.poll_ending(waiter).is_ready() {
-						return Err(err);
-					}
-					tracing::debug!(%err, "the peer's Announce Stream broke");
+				// The Announce Stream lives as long as the session. Its reset loses routes,
+				// but a session close may reach the reader before the session reports it.
+				Poll::Ready(Recv::Reset(err, ResetKind::Session)) => return Err(err),
+				Poll::Ready(Recv::Reset(err, _)) if subscriber.session.poll_ending(waiter).is_ready() => {
+					return Err(err);
+				}
+				Poll::Ready(Recv::Reset(err, _) | Recv::Truncated(err)) => {
 					stats.route_closed(RouteClose::Malformed);
-					return Err(Error::ProtocolViolation);
+					return Err(protocol_violation(&subscriber.session, err));
+				}
+				Poll::Ready(Recv::Malformed(err)) => {
+					stats.route_closed(RouteClose::Malformed);
+					return Err(protocol_violation(&subscriber.session, err));
 				}
 				Poll::Pending => return Ok(read),
 			}
