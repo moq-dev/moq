@@ -752,8 +752,7 @@ export class Encoder {
 				// marker goes down once every chunk before it is out, or the end of the open group when
 				// encoding stopped. Chunks are stamped from here, never by the codec: Chrome and Firefox
 				// stamp input after a gap as if it were contiguous. Every browser emits one chunk per
-				// input, in order, so a codec that holds a chunk only delays its stamp, and neither a
-				// break nor a stop needs a flush.
+				// input in order, except for the padding an AAC flush can append.
 				const owed: ({ timestamp: Duration } | { cut: Duration } | { close: Duration })[] = [];
 				// Write every break and group end the codec has caught up with.
 				const settle = () => {
@@ -764,11 +763,16 @@ export class Encoder {
 					}
 				};
 
+				// While AAC drains, keep later submissions out of the codec and its timestamp queue.
+				type Command = { data: AudioFrame; timestamp: Duration } | { cut: Duration } | { close: Duration };
+				let pending: Command[] | undefined;
 				const encoder = new AudioEncoder({
 					output: (frame) => {
 						if (frame.type !== "key") {
 							throw new Error("only key frames are supported");
 						}
+						// A flush can emit the lookahead and padding after the last owed chunk.
+						if (pending && !owed.length) return;
 						const input = owed.shift();
 						if (!input || !("timestamp" in input)) {
 							this.#abort(new Error("the audio encoder emitted a chunk for no input"));
@@ -850,13 +854,64 @@ export class Encoder {
 					}, at.saturatingSub(clock()));
 				});
 
-				// End the epoch where the submitted audio ends, once the codec has emitted all of it: a
-				// marker placed while chunks are still owed would drop them as pre-gap.
+				// AAC keeps samples even after emitting a chunk for every input. Drain any owed
+				// chunks before the marker, then discard that lookahead by restarting the codec.
+				// Opus carries its pre-skip in the catalog and continues without a restart.
+				const restart = () => {
+					encoder.reset();
+					encoder.configure(encoderConfig);
+				};
+				// Return true when the next command must wait for an AAC flush.
+				const process = (command: Command): boolean => {
+					if ("data" in command) {
+						encode(command.data, command.timestamp);
+						return false;
+					}
+					owed.push(command);
+					settle();
+					if ("cut" in command && config.codec === AAC_CODEC) {
+						if (owed.length) return true;
+						restart();
+					}
+					return false;
+				};
+				const send = (command: Command) => {
+					if ("close" in command) {
+						const last = (pending ?? owed).at(-1);
+						if (last && "close" in last) return;
+					}
+					if (pending) {
+						pending.push(command);
+						return;
+					}
+					if (!process(command)) return;
+
+					const queue: Command[] = [];
+					pending = queue;
+					effect.spawn(async () => {
+						try {
+							let flush = true;
+							for (;;) {
+								if (flush) {
+									await encoder.flush();
+									if (aborted.aborted) return;
+									if (owed.length) throw new Error("AAC flush left missing chunks");
+									restart();
+								}
+								const next = queue.shift();
+								if (!next) break;
+								flush = process(next);
+							}
+							pending = undefined;
+						} catch (error) {
+							if (!aborted.aborted) this.#abort(error);
+						}
+					});
+				};
 				const cut = () => {
 					if (contiguous === undefined) return;
-					owed.push({ cut: contiguous });
+					send({ cut: contiguous });
 					contiguous = undefined;
-					settle();
 				};
 
 				// Encode one frame ending at `end`, breaking the timeline first if it does not continue the
@@ -867,10 +922,15 @@ export class Encoder {
 				// that much audio from before it, so the markers follow where the emitted audio ends.
 				const stamp = (at: Duration) => Math.max(0, Math.round(at.asMicros() - shift));
 				const submit = (data: AudioFrame, end: Duration) => {
-					const micros = stamp(data.timestamp);
-					const timestamp = Duration.micros(micros);
+					const timestamp = Duration.micros(stamp(data.timestamp));
 					if (contiguous !== undefined && !timestamp.eq(contiguous)) cut();
 
+					send({ data, timestamp });
+					contiguous = Duration.micros(stamp(end));
+					this.#next = contiguous;
+				};
+
+				const encode = (data: AudioFrame, timestamp: Duration) => {
 					const joinedLength = data.channels.reduce((total, channel) => total + channel.length, 0);
 					const joined = new Float32Array(joinedLength);
 
@@ -884,16 +944,17 @@ export class Encoder {
 						sampleRate: config.sampleRate,
 						numberOfFrames: data.channels[0].length,
 						numberOfChannels: data.channels.length,
-						timestamp: micros,
+						timestamp: timestamp.asMicros(),
 						data: joined,
 						transfer: [joined.buffer],
 					});
 
 					owed.push({ timestamp });
-					encoder.encode(frame);
-					frame.close();
-					contiguous = Duration.micros(stamp(end));
-					this.#next = contiguous;
+					try {
+						encoder.encode(frame);
+					} finally {
+						frame.close();
+					}
 				};
 
 				// Encode a captured frame now, or retain it until a subscriber wants it.
@@ -939,10 +1000,7 @@ export class Encoder {
 					// grow the queue behind a chunk the codec holds.
 					stop: () => {
 						if (contiguous === undefined) return;
-						const last = owed.at(-1);
-						if (last && "close" in last) return;
-						owed.push({ close: contiguous });
-						settle();
+						send({ close: contiguous });
 					},
 					push: (captured: AudioFrame) => {
 						if (paused) return;
@@ -967,10 +1025,7 @@ export class Encoder {
 					},
 				};
 
-				// A disable or a mute stops taking capture but keeps the codec and retained audio, so a
-				// subscriber still gets that history and resuming needs no reconfigure. Neither flushes:
-				// the codec emits what it owes on its own, and a flush would send its lookahead tail at
-				// once, a frame ahead of its media.
+				// A disable or mute stops capture but keeps retained audio reachable.
 				effect.run((toggle) => {
 					if (toggle.get(this.in.enabled) && !toggle.get(this.muted)) {
 						paused = false;

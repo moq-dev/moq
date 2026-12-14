@@ -206,6 +206,10 @@ class FakeAudioEncoder {
 			if (index !== -1) FakeAudioEncoder.instances.splice(index, 1);
 		}
 		for (const chunk of this.#held.splice(0)) this.#emit(chunk);
+		// AAC flush can also deliver the buffered lookahead, past the last submitted chunk.
+		if (!this.#probe && this.#config?.codec === "mp4a.40.2" && this.#pcm.length) {
+			this.#emit({ timestamp: this.#encoded, duration: 0, samples: Float32Array.from(this.#pcm) });
+		}
 	}
 
 	reset(): void {
@@ -2010,6 +2014,52 @@ test("Opus description is probed with the exact live config before advertising",
 	expect(FakeAudioEncoder.probes.at(-1)).toEqual(voice);
 	expect(env.encoder.out.catalog.peek()?.description).toBe(headOf(voice));
 });
+
+for (const boundary of ["mute", "disable", "capture gap"] as const) {
+	test(`AAC lookahead stays before a ${boundary} marker`, async () => {
+		using _webcodecs = installFakeWebCodecs();
+		FakeAudioEncoder.DELAY = 2112;
+		FakeAudioEncoder.LAG = 2;
+		using env = await setup(new Order(), "aac");
+		const { encoder, enabled, feed, written } = env;
+		const encode = spyOn(Container.Legacy.Producer.prototype, "encode");
+		try {
+			await feed.push({ timestamp: Duration.secs(1), channels: [new Float32Array(1024 * 6).fill(1)] });
+			await feed.drain();
+			if (boundary !== "capture gap") {
+				if (boundary === "mute") encoder.muted.set(true);
+				else enabled.set(false);
+				await settle();
+				await feed.push({ timestamp: Duration.millis(1500), channels: [new Float32Array(1024).fill(1)] });
+				await feed.drain();
+				encoder.muted.set(false);
+				enabled.set(true);
+				await settle();
+			}
+			const resumed = new Float32Array(1024 * 6);
+			resumed[0] = 0.5;
+			await feed.push({ timestamp: Duration.secs(2), channels: [resumed] });
+			await feed.drain();
+			await settle();
+
+			// Six chunks (including the two held), the marker, then four resumed chunks.
+			expect(written.slice(6, 8)).toEqual([
+				[1_083_999, 0],
+				[1_956_000, 1],
+			]);
+			const pcm = encode.mock.calls
+				.slice(6)
+				.flatMap(([frame]) => [...(frame as unknown as { samples: Float32Array }).samples]);
+			expect(pcm).toHaveLength(4096);
+			expect(pcm.findIndex((sample) => sample !== 0)).toBe(2112);
+			expect(pcm[2112]).toBe(0.5);
+			expect(pcm).not.toContain(1);
+			expect(encoder.out.error.peek()).toBeUndefined();
+		} finally {
+			encode.mockRestore();
+		}
+	});
+}
 
 // An AudioSpecificConfig cannot declare the encoder's priming, so each chunk is stamped that much
 // earlier and the priming lands before the first input sample instead of delaying every one.

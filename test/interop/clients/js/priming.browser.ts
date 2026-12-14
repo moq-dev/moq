@@ -14,6 +14,8 @@ const CASES = [
 	["aac", 48_000, 2, false, undefined],
 	["aac", 44_100, 1, false, undefined],
 	["aac", 48_000, 1, true, undefined],
+	["aac", 48_000, 1, "mute", undefined],
+	["aac", 48_000, 1, "disable", undefined],
 ] as const;
 
 for (const engine of ["chromium", "firefox"] satisfies Engine[]) {
@@ -39,9 +41,10 @@ for (const engine of ["chromium", "firefox"] satisfies Engine[]) {
 					},
 					[codec, rate, channels, gap, bitrate] as const,
 				);
-				const label = `${engine} ${codec} ${rate} Hz x${channels}${gap ? " after a gap" : ""}${bitrate ? ` at ${bitrate} bps` : ""}`;
+				const label = `${engine} ${codec} ${rate} Hz x${channels}${gap ? ` after ${gap === true ? "a gap" : gap}` : ""}${bitrate ? ` at ${bitrate} bps` : ""}`;
 				if (result.kind === "unsupported") {
 					// Every engine encodes Opus; AAC depends on the platform's encoder.
+					console.info(`unsupported: ${label}`);
 					expect(codec).toBe("aac");
 					continue;
 				}
