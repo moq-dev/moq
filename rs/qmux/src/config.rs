@@ -58,8 +58,8 @@ pub struct Config {
 	///
 	/// The probe interval defaults to 3/10 of the timeout (see [`Limits::ping_interval`]).
 	/// QMux01+ sends `QX_PING` up to an eighth early and marks a silent peer stale after two
-	/// full intervals. QMux00 WebSocket sessions send WebSocket Pings at the configured
-	/// interval and closes after this long without a frame. With neither side's timeout, no
+	/// full intervals. QMux00 WebSocket sessions send WebSocket Pings at that probe
+	/// interval and close after this long without a frame. With neither side's timeout, no
 	/// configured interval, and [`rtt_interval`](Config::rtt_interval) off, nothing probes, so a server that sleeps between messages stays asleep;
 	/// behind a proxy with its own idle limit (Cloudflare's is about 100s), expect it to close a
 	/// quiet session instead.
