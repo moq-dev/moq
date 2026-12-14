@@ -813,6 +813,19 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 		}
 	};
 
+	// Keep the loop owned by this thread even between dispatches. Without an
+	// owner, libspa can invoke callbacks directly on the producer's thread.
+	struct Entered<'a>(&'a pw::loop_::Loop);
+	impl Drop for Entered<'_> {
+		fn drop(&mut self) {
+			// SAFETY: the matching enter precedes construction on this thread.
+			unsafe { self.0.leave() };
+		}
+	}
+	// SAFETY: the guard pairs this enter with leave after the stream drops.
+	unsafe { mainloop.loop_().enter() };
+	let entered = Entered(mainloop.loop_());
+
 	let (name, role) = match kind {
 		Kind::Screen => ("moq-screen", "Screen"),
 		Kind::Camera => ("moq-camera", "Camera"),
@@ -895,6 +908,9 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 				}
 
 				let mut state = state.borrow_mut();
+				if matches!(state.output, Output::Ended(_)) {
+					return;
+				}
 				if media_subtype == spa::param::format::MediaSubtype::Mjpg {
 					// libspa parses only raw formats. MJPEG is recorded as an
 					// `Encoded` raw format carrying the negotiated size and rate.
@@ -1055,8 +1071,7 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 						..layout
 					};
 					let Some(cropped) = crop::apply(full, state.format.format(), region) else {
-						state.output =
-							Output::Ended(Some(Error::SourceUnavailable("invalid PipeWire video crop".into())));
+						tracing::debug!("dropping frame without a usable PipeWire crop");
 						return;
 					};
 					cropped
@@ -1141,7 +1156,7 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 					if skip != 0 {
 						match inner.download_i420() {
 							Ok(frame) => chan.push(Surface::I420(frame)),
-							Err(error) => state.output = Output::Ended(Some(error)),
+							Err(error) => tracing::warn!(%error, "dropping unreadable cropped DMA-BUF"),
 						}
 						return;
 					}
@@ -1327,7 +1342,12 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 
 	let _quit = quit_rx.attach(mainloop.loop_(), {
 		let state = state.clone();
-		move |_| state.borrow_mut().output = Output::Ended(None)
+		move |_| {
+			let mut state = state.borrow_mut();
+			if !matches!(state.output, Output::Ended(_)) {
+				state.output = Output::Ended(None);
+			}
+		}
 	});
 
 	// Wait for PipeWire events or the resize deadline. A static window may
@@ -1348,7 +1368,8 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 		} else {
 			pw::loop_::Timeout::Infinite
 		};
-		let result = mainloop.loop_().iterate(timeout);
+		// SAFETY: entered keeps this loop entered across every iteration.
+		let result = unsafe { entered.0.iterate_unguarded(timeout) };
 		if result < 0 && result != -libc::EINTR {
 			return Err(err("PipeWire loop", std::io::Error::from_raw_os_error(-result)));
 		}

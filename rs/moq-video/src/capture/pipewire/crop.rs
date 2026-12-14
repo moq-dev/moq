@@ -51,25 +51,19 @@ pub(super) fn apply(
 	format: VideoFormat,
 	region: spa::utils::Region,
 ) -> Option<(usize, FrameLayout)> {
-	let x = u32::try_from(region.position.x).ok()?;
-	let y = u32::try_from(region.position.y).ok()?;
-	let width = region.size.width & !1;
-	let height = region.size.height & !1;
-	if width == 0
-		|| height == 0
-		|| x.checked_add(region.size.width)? > layout.width
-		|| y.checked_add(region.size.height)? > layout.height
-	{
-		return None;
-	}
-	let bytes = if format == VideoFormat::NV12 {
-		if x % 2 != 0 || y % 2 != 0 {
-			return None;
-		}
-		1
-	} else {
-		4
+	// Keep only complete chroma cells inside both the crop and the buffer.
+	// Rounding an odd NV12 origin down would reveal pixels outside the crop.
+	let nv12 = format == VideoFormat::NV12;
+	let axis = |start: i32, length: u32, limit: u32| {
+		let end = (i64::from(start) + i64::from(length)).clamp(0, i64::from(limit)) as u32;
+		let start = start.max(0) as u32;
+		let start = if nv12 { start.next_multiple_of(2) } else { start };
+		let length = end.checked_sub(start)? & !1;
+		(length > 0).then_some((start, length))
 	};
+	let (x, width) = axis(region.position.x, region.size.width, layout.width)?;
+	let (y, height) = axis(region.position.y, region.size.height, layout.height)?;
+	let bytes = if nv12 { 1 } else { 4 };
 	if (x + width).checked_mul(bytes)? > layout.stride {
 		return None;
 	}

@@ -47,3 +47,19 @@ fn nv12_crop_offsets_both_planes() {
 	assert_eq!(frame.u(), &[22]);
 	assert_eq!(frame.v(), &[23]);
 }
+
+#[test]
+fn odd_nv12_origin_keeps_only_complete_chroma_cells() {
+	let layout = FrameLayout {
+		stride: 4,
+		width: 4,
+		height: 4,
+		source_height: 4,
+	};
+	let region = spa::utils::Region {
+		position: spa::utils::Point { x: 1, y: 1 },
+		size: spa::utils::Rectangle { width: 3, height: 3 },
+	};
+	let (offset, layout) = apply(layout, VideoFormat::NV12, region).unwrap();
+	assert_eq!((offset, layout.width, layout.height), (10, 2, 2));
+}
