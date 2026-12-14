@@ -1,0 +1,5 @@
+{
+	"extends": "../tsconfig.json",
+	"compilerOptions": { "rootDir": "..", "noEmit": true },
+	"include": ["./*.ts", "../../common/worklet.d.ts", "../src/vite-env.d.ts"]
+}

@@ -411,7 +411,10 @@ class NightlyTest(unittest.TestCase):
         result, calls = self.run_group("js", "js bench reader")
         self.assertEqual(result.returncode, 1)
         self.assertIn("just js bench frames", calls)
-        self.assertEqual(calls[-1], "just js clock-bench")
+        self.assertEqual(
+            calls[-4:],
+            ["just js clock-bench", "just js room-bench", "just js auth-bench", "just js stats-bench"],
+        )
         self.assertIn("failed: just js bench reader", result.stderr)
 
     def test_binding_runner_fails_without_its_report(self):
