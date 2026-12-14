@@ -37,7 +37,7 @@ Follow `rs/moq-net/verify/README.md`. Replay as a test in `model/resume/test.rs`
 
 ## Coverage
 
-Sync commit: `dd515b60a62c9367cd14f875e7b4128dfee861a1`, for ResumeReader and StaleRecover alike. Run `git log dd515b60a6.. -- rs/moq-net/src/model/resume.rs rs/moq-net/src/model/resume rs/moq-net/src/model/skips.rs rs/moq-net/src/model/track.rs rs/moq-net/src/model/track rs/moq-net/src/lite/subscriber.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
+Sync commit: `c7ed2634a8852e1a65a444a1e28ecd7c297922e4`, for ResumeReader and StaleRecover alike. Run `git log c7ed2634a8.. -- rs/moq-net/src/model/resume.rs rs/moq-net/src/model/resume rs/moq-net/src/model/skips.rs rs/moq-net/src/model/track.rs rs/moq-net/src/model/track rs/moq-net/src/lite/subscriber.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
 
 | Code | Model |
 | --- | --- |
@@ -50,7 +50,7 @@ Sync commit: `dd515b60a62c9367cd14f875e7b4128dfee861a1`, for ResumeReader and St
 | `rs/moq-net/src/model/resume.rs` `Producer::splice`, `serve_from`, `Producer::end`, `Phase::Finished` | `Serve`, `FrontFinish`, `FrontFail` |
 | `rs/moq-net/src/model/track/state.rs` `is_complete`, `may_land`; `rs/moq-net/src/model/track.rs` `max_key`; `rs/moq-net/src/model/track/consumer.rs` `Consumer::latest_key`, `Consumer::poll_arrived`; `rs/moq-net/src/model/track/subscriber.rs` `track::Subscriber::has_unread_group`; `rs/moq-net/src/model/track/producer.rs` `Producer::finish_shared` | `Seal`, `Held`, `MayLand`, `Latest`, `Landed`, `HasUnread`, `Settle` |
 | `rs/moq-net/src/model/track/state.rs` `evict_group` | `Evict`, `Arrived` |
-| `rs/moq-net/src/model/resume/reader.rs` `Reader::skipped_in`; `rs/moq-net/src/model/resume/copy.rs` `Copy::skipped_in`; `rs/moq-net/src/model/skips.rs` `Skips::learn` (from `Reader::sync` and `let_go`; `Reader::keep_floor_skips` is left out) | `Known`, `kept` in `Sync` and `LetGo` |
+| `rs/moq-net/src/model/resume/reader.rs` `Reader::skipped_in`; `rs/moq-net/src/model/resume/copy.rs` `Copy::skipped_in`; `rs/moq-net/src/model/skips.rs` `Skips::learn` (via `Harvest::keep` on switch and release, excluding drop polls) | `Known`, `kept` in `Serve`, `Sync` and `LetGo` |
 | `rs/moq-net/src/model/track/state.rs` `skip_groups` | `Skip` |
 | `rs/moq-net/src/model/resume/recover.rs` `Recover::undelivered`, `outgrows_judging`, `poll_serving` (StaleRecover) | `Recover` |
 | `rs/moq-net/src/model/track/producer.rs` `Producer::judge_under`; `rs/moq-net/src/model/track/consumer.rs` `Consumer::judged_under`; `rs/moq-net/src/model/track/expiry.rs` `settles` (StaleRecover) | `Retune`, `Reset`, `Recover` |
@@ -58,4 +58,4 @@ Sync commit: `dd515b60a62c9367cd14f875e7b4128dfee861a1`, for ResumeReader and St
 
 ## Not covered
 
-ResumeReader has one reader, so the shared logical-track `Skips`, its pool-pressure shedding, and copies kept for later readers (`Producer::serve_from`, `park`, `unpark`, `release`, a dropped reader of a copy the front no longer serves) are left out, as are `Reader::skipped`, skip drop variants, a skipped last group, compressed groups, fetches, ordered or ascending reads, refusals, drops and their reports, and re-offers. `Pick::Ranked` and `Subscriber::give_back` belong to SendCredit.tla. StaleRecover leaves out caps, route changes, and resets that give up a delivery rather than judge an age (evicted, too far behind, delivery timeout). `resume_model.rs`'s proptest and the tests in `model/resume/test.rs` own the rest.
+ResumeReader has one reader, so cursor sharing across readers, different resume floors, pool-pressure shedding, and copies kept for later readers (`Producer::serve_from`, `park`, `unpark`, `release`, a dropped reader of a copy the front no longer serves) are left out, as are `Reader::skipped`, skip drop variants, a skipped last group, compressed groups, fetches, ordered or ascending reads, refusals, drops and their reports, and re-offers. `Pick::Ranked` and `Subscriber::give_back` belong to SendCredit.tla. StaleRecover leaves out caps, route changes, and resets that give up a delivery rather than judge an age (evicted, too far behind, delivery timeout). `resume_model.rs`'s proptest and the tests in `model/resume/test.rs` own the rest.
