@@ -518,8 +518,11 @@ impl Lease {
 	/// revoked, or was re-checked into one that no longer covers the token.
 	///
 	/// A grant with the same root and mounts re-authorizes an attached session for its
-	/// patterns, narrower or wider, and keeps going; the origin handles the session was
-	/// admitted with still bound it, so it never reaches past them. Without an attached
+	/// patterns, narrower or wider, and keeps going. For a session served through
+	/// [`Admitted::serve`](crate::cluster::Admitted::serve) the admitted root and role
+	/// stay fixed, while the live grant may widen past the prefixes it was admitted
+	/// with: its origins open the whole root and each request is checked against the
+	/// live grant. Without an attached
 	/// session a narrower grant ends the lease and a wider one changes nothing.
 	/// A changed root or mounts ends it, and so does a changed `link`,
 	/// since the routes it already announced would be misreported as entering here or

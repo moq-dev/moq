@@ -617,6 +617,7 @@ struct Live {
 	/// What the client reads through the session.
 	read: moq_net::origin::Consumer,
 	session: moq_net::Session,
+	version: moq_net::Version,
 	_served: kio::clock::sim::JoinHandle<anyhow::Result<()>>,
 	routes: Vec<moq_net::origin::Route>,
 	_tracks: Vec<moq_net::track::Producer>,
@@ -664,6 +665,7 @@ impl Live {
 			mine,
 			read: received.consume(),
 			session,
+			version,
 			_served: served,
 			routes,
 			_tracks: tracks,
@@ -675,6 +677,24 @@ impl Live {
 		let path = format!("room/{under}/up");
 		let route = self.mine.route(path.as_str(), moq_net::origin::RouteOptions::default());
 		self.routes.push(route.expect("create broadcast"));
+	}
+
+	/// Waits until a client that knows its grant (moq-lite-07) sees it cover
+	/// publishing `room/<under>/up`, so it announces there once published. The
+	/// relay applies a re-check before the client learns of it.
+	async fn granted(&self, under: &str) {
+		if self.version.to_string() != "moq-lite-07" {
+			return;
+		}
+		let path = format!("room/{under}/up");
+		let mut watch = self.session.auth().grant();
+		kio::clock::timeout(TIMEOUT, async {
+			while !watch.peek().is_some_and(|grant| grant.publish.matches(&path)) {
+				watch.changed().await.expect("grant watch ended");
+			}
+		})
+		.await
+		.unwrap_or_else(|_| panic!("the client never saw a grant to publish {path}"));
 	}
 
 	/// Asserts the session reaches `room/<under>`: the relay learns `room/<under>/up`
@@ -738,6 +758,7 @@ async fn a_widened_grant_applies_to_an_embedder_session_in_place() {
 		live.misses("b").await;
 
 		producer.update(grant("room", "room"));
+		live.granted("b").await;
 		live.publish("b");
 		live.reaches("b").await;
 		live.reaches("a").await;
@@ -782,6 +803,7 @@ async fn an_embedder_session_reaches_nothing_outside_its_grant() {
 
 		// A re-check to a disjoint grant moves the session rather than adding to it.
 		producer.update(grant("room/b", "room/b"));
+		live.granted("b").await;
 		live.publish("b");
 		recorded(&live.learned, "room/a/up", false).await;
 		live.reaches("b").await;
@@ -813,6 +835,7 @@ async fn a_subscribe_only_embedder_session_publishes_once_granted() {
 
 		producer.update(grant("room", "room"));
 		if knows {
+			live.granted("a").await;
 			live.publish("a");
 		}
 		live.reaches("a").await;
