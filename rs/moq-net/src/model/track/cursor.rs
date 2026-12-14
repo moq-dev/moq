@@ -1346,8 +1346,8 @@ pub(super) const ARRIVED_KEPT: usize = 4;
 /// The stale prefix of an ordered seek, still uncommitted. A new window, a fill,
 /// a changed successor or a lost edge can make a group in the prefix fresh again.
 struct Seek {
-	next: u64,
-	seen: u64,
+	through: u64,
+	newest: Option<u64>,
 	changed: usize,
 	fetched: u64,
 	live_floor: Option<u64>,
@@ -3851,15 +3851,29 @@ impl Cursor {
 		self.poll_heads(waiter);
 		// Where the gap below the candidate starts: groups stepped over as stale are cached.
 		let mut from = floor;
-		// A later arrival can sit below a key already passed. Preserve the original
-		// count for poll_owed, even across yields and peeks another copy wins.
-		let changed = self.cache.changes().count;
+		// Snapshot arrivals for poll_owed anew each batch. Appends between polls
+		// are still ahead of us, so counting them as late could restart forever.
+		let snapshot = |state: &TrackState| {
+			let cache = state.cache_state();
+			(
+				cache.cached,
+				cache.newest_produced,
+				cache.fetched,
+				cache.upstream.live_floor,
+			)
+		};
+		let changed;
 		let mut seen = None;
 		if let Some(seek) = &self.filter.seek {
 			let state = self.state.read();
 			let cache = state.cache_state();
+			changed = self.cache.changes().count;
+			// A live arrival at or below the old newest bumps changed. Only a
+			// fetch can take the scan past it, where even an append could land
+			// below the saved position.
 			if seek.changed == changed
 				&& seek.fetched == cache.fetched
+				&& (seek.newest == cache.newest_produced || seek.newest.is_some_and(|key| key >= seek.through))
 				&& seek.live_floor == cache.upstream.live_floor
 				&& seek
 					.edges
@@ -3867,19 +3881,20 @@ impl Cursor {
 					.flatten()
 					.all(|(key, stamp)| state.holds(key, stamp))
 			{
-				floor = floor.max(seek.next);
-				seen = Some((seek.seen, seek.fetched, seek.live_floor));
+				floor = floor.max(seek.through.saturating_add(1));
+				seen = Some(snapshot(&state));
 			} else {
 				self.filter.seek = None;
 			}
+		} else {
+			changed = self.cache.changes().count;
 		}
 		let group = loop {
 			let window = &self.filter.window;
 			let polled = self.poll(waiter, |state| {
-				state.poll_next_in_range(floor, end, window).map_ok(|group| {
-					let cache = state.cache_state();
-					(group, (cache.cached, cache.fetched, cache.upstream.live_floor))
-				})
+				state
+					.poll_next_in_range(floor, end, window)
+					.map_ok(|group| (group, snapshot(state)))
 			});
 			// A moved window moved the servable edge `drift` was judged against. A feed found ended
 			// settles the window first and starts over from the next key, as the arrival read does:
@@ -3898,7 +3913,7 @@ impl Cursor {
 				self.expire_heads(&drift, waiter);
 			}
 			let (producer, cached) = ready!(polled)?;
-			let (began, fetched, live_floor) = *seen.get_or_insert(cached);
+			let (began, newest, fetched, live_floor) = *seen.get_or_insert(cached);
 			let Some(producer) = producer else {
 				// The feed ended, but a fill still owes a group. Its answer wakes us.
 				if self.awaits_fill() {
@@ -3958,15 +3973,16 @@ impl Cursor {
 				// yield before the reader takes it, and both share the scan budget.
 				let seek = self.filter.seek.get_or_insert_with(|| {
 					Box::new(Seek {
-						next: floor,
-						seen: began,
+						through: group.start,
+						newest,
 						changed,
 						fetched,
 						live_floor,
 						edges: [None; 2],
 					})
 				});
-				seek.next = floor;
+				seek.through = group.start;
+				seek.newest = newest;
 				for (saved, edge) in seek.edges.iter_mut().zip([&drift.edge.presentation, &drift.edge.whole]) {
 					if let Some(Some(edge)) = edge.0.get() {
 						*saved = Some((edge.key, edge.stamp));

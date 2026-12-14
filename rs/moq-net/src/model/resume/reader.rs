@@ -1389,9 +1389,6 @@ impl Reader {
 				// what a peek skipped before it parked.
 				let res = sub.poll_peek_group(scan, waiter);
 				sub.settle_record(None);
-				if matches!(scan, track::Scan::Yielded) {
-					return Some(Poll::Pending);
-				}
 				match res {
 					Poll::Pending => {
 						if let Some(seen) = seen {
@@ -1520,6 +1517,11 @@ impl Reader {
 			// this copy was left to drain.
 			if rearm && !matches!(self.resumed, Some(Resumed::Route)) {
 				self.resumed = Some(Resumed::Route);
+			}
+			// Clearing copy.done consumed the late arrival. Rearm its route even
+			// when scanning this copy yielded before finding a candidate.
+			if matches!(scan, track::Scan::Yielded) {
+				return Some(Poll::Pending);
 			}
 		}
 		// A later copy placed the window this pass: a group held back above may now go first.

@@ -8008,6 +8008,28 @@ async fn ordered_expiry_yields() {
 	}
 }
 
+/// A new live group between each pair of polls must not send a reader back
+/// to the start of the backlog every time it catches up.
+#[test]
+fn ordered_expiry_catches_a_moving_edge() {
+	let mut producer = track_producer("test", Info::timed());
+	for _ in 0..512 {
+		append_frozen(&mut producer);
+	}
+	let mut reader = producer.subscribe(within(Duration::ZERO, None)).ordered();
+	let (woke, waiter) = Flag::waiter();
+	let mut latest = 511;
+	loop {
+		if let Poll::Ready(group) = reader.poll_next_group(&waiter) {
+			assert_eq!(group.unwrap().unwrap().start, latest);
+			break;
+		}
+		assert!(woke.take());
+		latest = append_frozen(&mut producer);
+		assert!(latest < 1024, "the backlog doubled without a delivery");
+	}
+}
+
 /// A yield passes no key for good. Widening the budget reoffers the whole
 /// prefix, and a real wait after the last group still wakes on the next append.
 #[test]
