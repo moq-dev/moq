@@ -464,8 +464,10 @@ Firefox only resumes Web Audio on an output device, so each Linux run gets a
 private null sink from `test/lib/pulse.py`. That sink renders in 50 ms blocks, so a fresh
 player's context starts in tens of milliseconds, as on a real device; the null sink's
 default 2 s block held a late joiner's audio, and with it live playback, for up to 2 s.
-Chromium plays to its fake output instead,
-with or without a host sound server.
+On Linux, Chromium uses its fake output because its audio graph barely advances
+on the private sink. On macOS, Chromium uses its default output, so check the
+selected device when investigating timing differences. Headless Playwright
+mutes Chromium after the point where the harness measures volume.
 
 Nightly runs the Firefox player only. Playwright's Linux WebKit 27.2 fails two
 cases: its VP8 decoder keeps reporting the first coded size after an in-band
