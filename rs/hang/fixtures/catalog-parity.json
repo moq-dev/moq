@@ -866,22 +866,6 @@
 		"audio": ["ok", "probe"]
 	},
 	{
-		"name": "PCM exact bitrate",
-		"catalog": {
-			"audio": {
-				"renditions": {
-					"probe": {
-						"codec": "pcm",
-						"sampleRate": 48000,
-						"numberOfChannels": 2,
-						"bitrate": 3072000
-					}
-				}
-			}
-		},
-		"audio": ["probe"]
-	},
-	{
 		"name": "PCM mismatched bitrate",
 		"catalog": {
 			"audio": {

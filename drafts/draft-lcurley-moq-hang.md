@@ -160,7 +160,7 @@ A `codec` starting with a known prefix below MUST match its parameter syntax (un
 
 - `avc1.` or `avc3.`: exactly 6 hex digits.
 - `hvc1.` or `hev1.`: ISO/IEC 14496-15 fields: optional profile space (`A`-`C`) + decimal profile, up to 32-bit hex compatibility flags, `L`/`H` + decimal level, up to 6 hex constraint bytes (one trailing empty field tolerated).
-- `vp09.`: 3 or 8 two-digit decimal fields.
+- `vp09.`: 3 or 8 two-digit decimal fields. The eighth field, when present, MUST be `00` or `01`.
 - `av01.`: profile `0`–`2`, 2-digit level + tier `M`/`H`, 2-digit bit depth, and optionally all of monochrome, chroma, colour, and range fields.
 - `mp4a.40.`: decimal object type `0`–`255`.
 
@@ -615,6 +615,7 @@ This document has no IANA actions.
 ## moq-hang-04
 {:numbered="false"}
 
+- Restricted the VP9 full-range flag to `00` or `01`.
 - Added optional audio rendition `lang` and grouped MSF audio alternatives by language.
 - An AAC frame's timestamp includes encoder priming: publishers stamp frames earlier by the priming, which an AudioSpecificConfig cannot declare.
 - Added `transport.sentBytes` and `transport.uptime`.
