@@ -46,8 +46,26 @@ Approach, in order of reach:
   again at an unchanged version without the lock. A pending deadline (the
   misses' deferred gaps, `watch_wall`) wakes without a version change, so a
   cursor waiting on one judges again.
-- One pass takes the lock once: the drift edge, the judgement, and the drop
-  cursor's next run share one guard.
+- One pass takes the lock once: the drift edge, the judgement, the drop
+  cursor's next run, and the read path's peek (`poll_peek_group`, `take`,
+  `forget_past_budget`) share one guard, coalescing `poll_track`'s repeated
+  drop, peek, and probe passes.
+- A subscription registers only what it uses: its `DropCursor`
+  (`rs/moq-net/src/model/track/cursor.rs`), `Misses`, and eviction inbox
+  (`rs/moq-net/src/model/track/miss.rs`) exist once a drop or miss does, not
+  at setup.
+- Setup counts admission once: a reader's `admits::Counted`
+  (`rs/moq-net/src/model/track/admits.rs`) moves from its placeholder to its
+  cursor without the redundant `Admits` lock round trips each step takes now.
+
+Coalescing passes, registering lazily and counting admission once also
+address most of a lite-07 bounded read's accidental cost:
+[moq-dev/moq#11571](https://github.com/moq-dev/moq/pull/11571) measured each
+exact one-group `SUBSCRIBE` through the full `TrackRun` setup, and the rest
+is accepted in
+[release-perf.md](/.github/release-perf.md#lite-07-bounded-reads-2026-12-13).
+Rerun `session_delivery_fetch_range` and `session_delivery_fetch_span` on the
+relay backend before and after.
 
 Measure futex and total instructions per frame in both workloads with
 `just bench-profile instructions chat "2 8 16" tokio-workers origin/main`,

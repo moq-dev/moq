@@ -297,7 +297,7 @@ class OriginConsumer:
 
     Iterate :meth:`announced` to watch broadcasts appear, :meth:`follow` a
     specific path across its publisher identities, or :meth:`request` one
-    identity as soon as it can be served.
+    identity.
     """
 
     def __init__(self, inner: MoqOriginConsumer) -> None:
@@ -321,14 +321,16 @@ class OriginConsumer:
         return Following(self._inner.follow(path, identity))
 
     async def request(self, path: str, *, identity: Identity | None = None) -> BroadcastConsumer:
-        """Request the broadcast at ``path``, resolving one publisher identity as soon as it can be served.
+        """Request the broadcast at ``path``, resolving one publisher identity.
+
+        Unless pinned, the request waits for covering sessions' initial announcements.
 
         Resolves through the best announced route covering the path: an
         announced broadcast on this origin, a route a session announced (served
         on demand by that session), or a dynamic handler on the origin. An
         unannounced broadcast is unroutable. Unlike :meth:`follow`, this
-        answers for what is reachable now and raises if nothing can serve the
-        path. Pass an ``identity`` to refuse any other stream.
+        raises if no route covers the path once discovery syncs. Pass an
+        ``identity`` to refuse any other stream.
         """
         return BroadcastConsumer(await self._inner.request(path, identity))
 

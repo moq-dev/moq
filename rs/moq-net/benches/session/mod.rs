@@ -16,7 +16,8 @@
 //! `session_delivery_group_cost` sweeps publishers and viewers independently for SUBSCRIBE
 //! and FETCH; its constrained cases release held streams only after a real blocked write.
 //! A one-relay FETCH fixture asserts one upstream request per group during setup.
-//! `session_delivery_fetch_range` FETCHes missing groups independently, swept over burst length.
+//! `session_delivery_fetch_range` FETCHes missing groups independently, swept over burst length;
+//! `session_delivery_fetch_span` reads the same bursts through one bounded subscription each.
 //! `session_range_updates` widens established draft-22 subscriptions over a fresh cached
 //! burst's largest group, swept over burst length and concurrent requests. Narrowing and
 //! writing the next burst happen outside timing; the update and largest-group fill count.
@@ -57,7 +58,8 @@
 //! `session_reconnect_storm` connects a fresh session to a relay whose 1,000 to 10,000 tracks a
 //! resident viewer keeps live, subscribes to every one in one burst, and reads each track's
 //! first snapshot; the session stays held until after the call, so `retained_bytes` per item
-//! is the heap one subscribed track costs.
+//! includes the viewer origin and cache, both session halves and the in-memory link.
+//! Neither dense scenario records a second copy of every snapshot in the mock.
 //! Both grant stream credit without limit, so they measure software cost: each lite-07
 //! subscription holds a bidi stream, and a production endpoint's 10,000-stream grant
 //! (`moq_tokio::quic::DEFAULT_MAX_STREAMS`) stalls a 10,000-track session's last subscribe.
@@ -146,6 +148,15 @@ const DASH_FRAME: usize = 128;
 const RELAY_CACHE: u64 = 16 * 1024 * 1024;
 const CLIENT_CACHE: u64 = 1024 * 1024;
 
+/// How a fetching viewer reads each round's burst of finished groups.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fetch {
+	/// One request per group, by key.
+	Groups,
+	/// One subscription bounded to the burst.
+	Span,
+}
+
 /// One topology: publishers and viewers spread round-robin over a full mesh of
 /// relays.
 #[derive(Clone, Copy)]
@@ -180,8 +191,8 @@ struct Shape {
 	credit: Option<usize>,
 	/// Publish compressed groups and exercise negotiated versus plain fallback egress.
 	compress: bool,
-	/// Read each group via a fresh FETCH rather than a live subscription.
-	fetch: bool,
+	/// Read each round's groups by key rather than through a live subscription.
+	fetch: Option<Fetch>,
 	/// Deliver each round as `burst` datagrams of `frame` bytes per watched broadcast's
 	/// datagram track instead of groups.
 	datagrams: bool,
@@ -207,7 +218,7 @@ impl Shape {
 		history: 1,
 		window: 1024 * 1024,
 		credit: None,
-		fetch: false,
+		fetch: None,
 		compress: false,
 		datagrams: false,
 		meta: None,
@@ -239,7 +250,7 @@ impl Shape {
 		let datagrams =
 			!self.datagrams || version.parse::<Version>().unwrap().is_lite() || version == "moq-transport-22";
 		// A lite-05/06 copy is live-only: it refuses a fetch by key.
-		let fetch = !self.fetch || version != "moq-lite-06";
+		let fetch = self.fetch.is_none() || version != "moq-lite-06";
 		datagrams && fetch && (self.meta.is_none() || version == "moq-lite-07")
 	}
 
@@ -284,10 +295,18 @@ impl Shape {
 				if meta { "meta" } else { "payload" }
 			);
 		}
-		if self.fetch && self.burst > 1 {
+		if let Some(fetch) = self.fetch
+			&& self.burst > 1
+		{
 			return format!(
-				"{version}/publishers={}/viewers={}/burst={}/fetch",
-				self.publishers, self.viewers, self.burst
+				"{version}/publishers={}/viewers={}/burst={}/{}",
+				self.publishers,
+				self.viewers,
+				self.burst,
+				match fetch {
+					Fetch::Groups => "fetch",
+					Fetch::Span => "span",
+				}
 			);
 		}
 		format!(
@@ -318,7 +337,7 @@ impl Shape {
 			} else {
 				String::new()
 			},
-			if self.fetch { "/fetch" } else { "" },
+			if self.fetch.is_some() { "/fetch" } else { "" },
 			if self.history > 1 {
 				format!("/history={}", self.history)
 			} else {
@@ -774,7 +793,10 @@ impl<B: Backend> Room<B> {
 			"a viewer can't watch or follow more broadcasts than exist"
 		);
 		assert!(!shape.paced || shape.burst == 1, "a paced round writes one frame");
-		assert!(!shape.fetch || !shape.paced, "fetch rounds read finished groups");
+		assert!(
+			shape.fetch.is_none() || !shape.paced,
+			"fetch rounds read finished groups"
+		);
 		let mut cluster = Cluster::<B>::new(version, shape, true).await;
 
 		let mut viewers = Vec::new();
@@ -790,7 +812,7 @@ impl<B: Backend> Room<B> {
 			for broadcast in broadcasts {
 				if shape.datagrams {
 					viewer.watch_datagrams(&path(broadcast)).await;
-				} else if shape.fetch {
+				} else if shape.fetch.is_some() {
 					let source = viewer
 						.origin
 						.consume()
@@ -870,7 +892,7 @@ impl<B: Backend> Room<B> {
 				"the constrained fixture must exercise flow control"
 			);
 		}
-		if shape.fetch && shape.relays == 1 {
+		if shape.fetch == Some(Fetch::Groups) && shape.relays == 1 {
 			// Every request names one group and its type encodes in one byte. moq-lite-07 has no
 			// FETCH: it asks for a held group with a SUBSCRIBE bounded to it.
 			let kind = match room.cluster.version.as_str() {
@@ -952,10 +974,15 @@ impl<B: Backend> Room<B> {
 			}
 		}
 		let mut bytes = 0;
-		// A fetching viewer asks for each group independently; a subscription reads them
-		// round-robin, so no subscription's backlog waits on another's being read.
-		let passes = if self.shape.fetch { 1 } else { self.shape.burst };
+		// A fetching viewer reads the whole burst in one pass, by group or as a span.
+		// Live subscriptions take turns so one backlog never delays another.
+		let passes = if self.shape.fetch.is_some() {
+			1
+		} else {
+			self.shape.burst
+		};
 		let burst = self.shape.burst as u64;
+		let fetch = self.shape.fetch;
 		for _ in 0..passes {
 			for viewer in &mut self.viewers {
 				let transport = &viewer._pair.server_transport;
@@ -963,11 +990,25 @@ impl<B: Backend> Room<B> {
 					let mut bytes = 0;
 					for (broadcast, track) in &viewer.fetches {
 						let newest = newest[*broadcast];
-						for key in newest + 1 - burst..=newest {
-							let mut group = track.fetch_group(key, None).await.unwrap();
-							while let Some(frame) = group.read_frame().await.unwrap() {
-								bytes += frame.payload.len();
+						let oldest = newest + 1 - burst;
+						match fetch {
+							Some(Fetch::Groups) => {
+								for key in oldest..=newest {
+									let mut group = track.fetch_group(key, None).await.unwrap();
+									while let Some(frame) = group.read_frame().await.unwrap() {
+										bytes += frame.payload.len();
+									}
+								}
 							}
+							Some(Fetch::Span) => {
+								// Keys are the groups' start times in milliseconds (`append_next`).
+								let range = from(oldest).with_end(newest).with_order(track::Order::Ascending);
+								let mut span = track.subscribe(track::Subscription::from(range)).await.unwrap();
+								for _ in oldest..=newest {
+									bytes += read_group(&mut span).await;
+								}
+							}
+							None => unreachable!("only fetching viewers hold fetch tracks"),
 						}
 					}
 					for subscriber in &mut viewer.subscribers {
@@ -1496,7 +1537,7 @@ pub(crate) fn delivery_group_cost() -> Vec<Case> {
 	delivery([1, 16].into_iter().flat_map(|publishers| {
 		[1, 16, 64].into_iter().flat_map(move |viewers| {
 			[64, 1024 * 1024].into_iter().flat_map(move |window| {
-				[false, true].map(move |fetch| Shape {
+				[None, Some(Fetch::Groups)].map(move |fetch| Shape {
 					publishers,
 					viewers,
 					window,
@@ -1537,7 +1578,7 @@ pub(crate) fn delivery_fetch_frames() -> Vec<Case> {
 				publishers,
 				viewers,
 				group_frames,
-				fetch: true,
+				fetch: Some(Fetch::Groups),
 				..Shape::BASE
 			})
 		})
@@ -1546,13 +1587,23 @@ pub(crate) fn delivery_fetch_frames() -> Vec<Case> {
 
 /// Independent one-group FETCHes across publishers, viewers, and burst lengths.
 pub(crate) fn delivery_fetch_range() -> Vec<Case> {
+	fetch_bursts(Fetch::Groups)
+}
+
+/// `delivery_fetch_range`'s rows read through one bounded subscription per burst instead,
+/// the shape lite-07 amortizes: its per-request stream setup is paid once per burst.
+pub(crate) fn delivery_fetch_span() -> Vec<Case> {
+	fetch_bursts(Fetch::Span)
+}
+
+fn fetch_bursts(fetch: Fetch) -> Vec<Case> {
 	delivery([1, 16].into_iter().flat_map(|publishers| {
 		[1, 16].into_iter().flat_map(move |viewers| {
 			[2, 16].map(move |burst| Shape {
 				publishers,
 				viewers,
 				burst,
-				fetch: true,
+				fetch: Some(fetch),
 				..Shape::BASE
 			})
 		})
@@ -2635,6 +2686,7 @@ impl<B: Backend> Dense<B> {
 		options.client_publish = Some(origin.consume());
 		options.server_subscribe = Some(B::origin(&cluster.relays[0]).clone());
 		let pair = B::connect(options, &cluster.relays[0], false).await;
+		pair.server_transport.stop_recording();
 		cluster._pairs.push(pair);
 		cluster.origins.push(origin);
 
@@ -2653,6 +2705,7 @@ impl<B: Backend> Dense<B> {
 	/// order, and read each track's first delivered snapshot.
 	async fn viewer(&mut self) -> Viewer {
 		let mut viewer = self.cluster.join(0, false).await;
+		viewer._pair.server_transport.stop_recording();
 		let origin = viewer.origin.consume();
 		let broadcasts = futures::future::join_all(self.paths.iter().map(|path| {
 			let mut follow = origin.follow(path, None).unwrap();
@@ -2860,6 +2913,7 @@ macro_rules! benches {
 		$crate::session::benches!(@delivery $backend, session_delivery_datagram, delivery_datagram, items = objects);
 		$crate::session::benches!(@delivery $backend, session_delivery_fetch_frames, delivery_fetch_frames, bytes = bytes);
 		$crate::session::benches!(@delivery $backend, session_delivery_fetch_range, delivery_fetch_range, bytes = bytes);
+		$crate::session::benches!(@delivery $backend, session_delivery_fetch_span, delivery_fetch_span, bytes = bytes);
 
 		$crate::session::benches!(@join $backend, session_join_broadcasts, join_broadcasts);
 		$crate::session::benches!(@join $backend, session_join_stale, join_stale);

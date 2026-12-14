@@ -800,9 +800,9 @@ fn two() -> cache::Pool {
 	cache::Pool::new(cache::Config::default().with_capacity(5000))
 }
 
-/// A time start inside a group the publisher's cache evicted, with no fill handler to bring it
-/// back: every path names the keys from the time to the next group held not found, and a relay
-/// starts the range there rather than at that group, which would pass over them.
+/// A time start past a group the publisher's cache evicted, with no fill handler to bring
+/// anything back: the skips its appends declared outlast the evicted groups, so every path
+/// places the time across the skip and delivers both groups still in the cache.
 #[kio::test]
 async fn a_time_start_in_an_evicted_group() {
 	check(Case {
@@ -818,8 +818,8 @@ async fn a_time_start_in_an_evicted_group() {
 			Step::Append(4000),
 		],
 		after: &[Step::Finish],
-		early: &["gap 2500..3000 not found", "group 3000", "group 4000"],
-		ordered: &["gap 2500..3000 not found", "group 3000", "group 4000", "end"],
+		early: &["group 3000", "group 4000"],
+		ordered: &["group 3000", "group 4000", "end"],
 		join: None,
 	})
 	.await;
@@ -929,7 +929,8 @@ async fn a_time_start_in_a_group_below_a_recorded_drop() {
 /// A bounded range can be answered wholly by drops, with no group reaching the copy.
 #[kio::test]
 async fn a_bounded_time_range_in_evicted_groups() {
-	// A warmed copy of a finished track still has to ask upstream to place the time.
+	// The range lies inside a skip the publisher's appends declared, which outlasts the evicted
+	// groups, so every path finds nothing to deliver, a warmed copy of the finished track too.
 	check(Case {
 		name: "bounded time in evicted groups",
 		pool: two,
@@ -944,8 +945,8 @@ async fn a_bounded_time_range_in_evicted_groups() {
 			Step::Finish,
 		],
 		after: &[],
-		early: &["gap 2500..2901 not found", "end"],
-		ordered: &["gap 2500..2901 not found", "end"],
+		early: &["end"],
+		ordered: &["end"],
 		join: None,
 	})
 	.await;

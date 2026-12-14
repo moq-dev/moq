@@ -1,5 +1,10 @@
 use super::*;
 
+/// A peer can fragment a track even without an expiry window. Keep the highest final
+/// verdicts independently of the media budget, including across eviction of their groups.
+/// A late verdict below this window is deliberately forgotten even on insertion.
+pub(in super::super) const MAX_FINAL_RUNS: usize = 1024;
+
 /// Keys the upstream publisher or producer gave up, together with their change index, expiry
 /// timestamps, pool billing, and reclaimed-run ledger.
 #[derive(Default)]
@@ -15,22 +20,25 @@ pub(super) struct Drops {
 	/// The keys in `map` no budget takes back, skips and final drops, as coalesced runs: a
 	/// stale drop says nothing of a reader wider than the budget it was judged under.
 	pub(super) gone: RangeSet<u64>,
+	/// Coalesced withdrawable stale runs. Pressure can seek past all final verdicts.
+	pub(super) old: RangeSet<u64>,
+	/// Number of verdicts in `map` covered by `gone`, including a pre-07 drop with no budget.
+	pub(super) finals: usize,
+	/// Lowest key that might have an unpinned final run on a local track.
+	pub(super) trim_from: u64,
 	/// Bumped on every insert or removal in `map`, so a cursor rescans it only after a change.
 	pub(super) revision: u64,
 	/// Bumped whenever a stale run leaves `map` or another verdict replaces it, so a front's
 	/// reader rechecks the received stale runs it queued only after one may be gone.
 	pub(super) stale_revision: u64,
 	pub(super) changes: ledger::Changes,
-	/// The pool tick past which each run of `map` outlives the pool's expiry window, as of
-	/// when it was last given up, rounded up to a quarter of the window so runs given up
-	/// together stay one entry. Empty when the pool has no expiry.
+	/// Expiry ticks rounded to a quarter window. Keep the two kinds separate so a
+	/// refresh can split an expiry entry without charging a final run to the pool.
 	pub(super) born: RangeMap<u64, u64>,
-	/// At most the lowest tick in `born`, so an expiry scan finds nothing to forget
-	/// without walking it.
+	old_born: RangeMap<u64, u64>,
+	/// Lower bound on the next expiry in either index.
 	pub(super) oldest: Option<u64>,
-	/// What `map` and `born` bill to the pool: [`RUN_OVERHEAD`] and [`BORN_OVERHEAD`]
-	/// per entry. Paying eviction debt sheds the lowest runs, and the expiry scan forgets
-	/// those older than the pool's window; either leaves their keys unknown again.
+	/// Only stale verdicts and their expiry entries can pay eviction debt.
 	pub(super) bill: cache::Extra,
 	/// The runs reclaimed from `map`, for readers that judged them to judge again.
 	pub(super) forgotten: miss::Forgotten,
@@ -40,95 +48,90 @@ impl Drops {
 	/// Update `groups` to `hole` (or remove it when `None`), keeping the coalesced key sets,
 	/// change index, expiry schedule, revision counters, and pool bill aligned.
 	pub(super) fn change(&mut self, groups: ops::Range<u64>, hole: Option<Hole>, pool: &cache::Pool) {
-		let entries = |drops: &Self| drops.map.len() as u64 * RUN_OVERHEAD + drops.born.len() as u64 * BORN_OVERHEAD;
-		let before = entries(self);
-		// Fast path: appending a new disjoint run past the highest existing drop touches no prior
-		// run, skipping three overlapping scans on `map`.
+		let before = self.bill.size();
+		// A disjoint append touches no neighbours and needs no overlapping scans.
 		let at_tail = hole.is_some()
 			&& self
 				.map
 				.last_range_value()
 				.is_none_or(|(last, _)| groups.start > last.end);
-		if at_tail {
-			let hole = hole.expect("checked above");
-			if hole.stale_budget().is_none() {
-				self.gone.insert(groups.clone());
+		let mut affected = groups.clone();
+		if !at_tail {
+			let touching = groups.start.saturating_sub(1)..groups.end.saturating_add(1);
+			let mut stale_removed = false;
+			for (run, held) in self.map.overlapping(&touching) {
+				self.changes.remove(run.start);
+				self.finals -= usize::from(held.stale_budget().is_none());
+				stale_removed |= held.stale_budget().is_some() && run.start < groups.end && groups.start < run.end;
+				affected.start = affected.start.min(run.start);
+				affected.end = affected.end.max(run.end);
 			}
-			self.map.insert(groups.clone(), hole);
-			self.keys.insert(groups.clone());
-			let max_ticks = pool.expiry_ticks();
-			if max_ticks != u64::MAX {
-				let quarter = (max_ticks / 4).max(1);
-				let now = pool.now();
-				let expires = (now / quarter)
-					.saturating_add(1)
-					.saturating_mul(quarter)
-					.saturating_add(max_ticks);
-				self.born.insert(groups.clone(), expires);
-				self.oldest = Some(self.oldest.map_or(expires, |oldest| oldest.min(expires)));
+			if stale_removed && hole.as_ref().is_none_or(|hole| hole.stale_budget().is_none()) {
+				self.stale_revision += 1;
 			}
-			self.changes.insert(groups);
-			let after = entries(self);
-			self.bill.add(after - before);
-			self.revision += 1;
-			return;
 		}
-		if hole.as_ref().is_none_or(|hole| hole.stale_budget().is_none())
-			&& self
-				.map
-				.overlapping(&groups)
-				.any(|(_, held)| held.stale_budget().is_some())
-		{
-			self.stale_revision += 1;
-		}
-		let touching = groups.start.saturating_sub(1)..groups.end.saturating_add(1);
-		let mut affected = touching.clone();
-		for (run, _) in self.map.overlapping(&touching) {
-			self.changes.remove(run.start);
-			affected.start = affected.start.min(run.start);
-			affected.end = affected.end.max(run.end);
-		}
-		// Whole-map lengths: a coalesced run can span many expiry entries, which a count over
-		// the affected span would scan on every change.
+		// An insertion can add a lower run and a removal can unpin the piece above it.
+		self.trim_from = self.trim_from.min(groups.start);
 		match hole {
 			Some(hole) => {
-				match hole.stale_budget() {
-					Some(_) => self.gone.remove(groups.clone()),
-					None => self.gone.insert(groups.clone()),
+				let (index, other, born, other_born) = match hole.stale_budget() {
+					Some(_) => (&mut self.old, &mut self.gone, &mut self.old_born, &mut self.born),
+					None => (&mut self.gone, &mut self.old, &mut self.born, &mut self.old_born),
+				};
+				index.insert(groups.clone());
+				if !at_tail {
+					other.remove(groups.clone());
+					other_born.remove(groups.clone());
 				}
-				self.map.insert(groups.clone(), hole);
-				self.keys.insert(groups.clone());
 				let max_ticks = pool.expiry_ticks();
 				if max_ticks != u64::MAX {
-					// Rounded up to a quarter of the window, so a run is forgotten no sooner
-					// than the window after it was given up.
 					let quarter = (max_ticks / 4).max(1);
-					let now = pool.now();
-					let expires = (now / quarter)
+					let expires = (pool.now() / quarter)
 						.saturating_add(1)
 						.saturating_mul(quarter)
 						.saturating_add(max_ticks);
-					self.born.insert(groups, expires);
+					born.insert(groups.clone(), expires);
 					self.oldest = Some(self.oldest.map_or(expires, |oldest| oldest.min(expires)));
 				}
+				if at_tail {
+					self.finals += usize::from(hole.stale_budget().is_none());
+					self.changes.insert(groups.clone());
+				}
+				self.map.insert(groups.clone(), hole);
+				self.keys.insert(groups);
 			}
 			None => {
 				self.map.remove(groups.clone());
 				self.keys.remove(groups.clone());
 				self.gone.remove(groups.clone());
-				self.born.remove(groups);
+				self.old.remove(groups.clone());
+				self.born.remove(groups.clone());
+				self.old_born.remove(groups);
 			}
 		}
-		for (run, _) in self.map.overlapping(&affected) {
-			self.changes.insert(run.clone());
+		if !at_tail {
+			for (run, hole) in self.map.overlapping(&affected) {
+				self.changes.insert(run.clone());
+				self.finals += usize::from(hole.stale_budget().is_none());
+			}
 		}
-		let after = entries(self);
+		let after = (self.map.len() - self.finals) as u64 * RUN_OVERHEAD + self.old_born.len() as u64 * BORN_OVERHEAD;
 		if after > before {
 			self.bill.add(after - before);
-		} else {
+		} else if after < before {
 			self.bill.sub(before - after);
 		}
 		self.revision += 1;
+	}
+
+	/// Whether an unbounded pool needs to trim stale hints.
+	pub(super) fn stale_over_cap(&self) -> bool {
+		(self.map.len() - self.finals).max(self.old_born.len()) > ledger::MAX_RUNS
+	}
+
+	/// Expiry entries for both final and withdrawable verdicts.
+	pub(super) fn expiries(&self) -> impl Iterator<Item = (&ops::Range<u64>, &u64)> {
+		self.born.iter().chain(self.old_born.iter())
 	}
 
 	/// Whether a run of the drop set may have outlived the pool's expiry window by `now`.
@@ -142,7 +145,12 @@ impl Drops {
 		if runs.is_empty() {
 			return;
 		}
-		let due = self.born.overlapping(&runs).map(|(_, expires)| *expires).min();
+		let due = self
+			.born
+			.overlapping(&runs)
+			.chain(self.old_born.overlapping(&runs))
+			.map(|(_, expires)| *expires)
+			.min();
 		if let Some(due) = due {
 			self.oldest = Some(self.oldest.map_or(due, |oldest| oldest.min(due)));
 		}
