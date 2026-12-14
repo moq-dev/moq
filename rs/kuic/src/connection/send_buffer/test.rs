@@ -275,3 +275,44 @@ fn aggregate_unacked(buf: &SendBuffer) -> Vec<u8> {
 fn get(buf: &SendBuffer, offsets: Range<u64>) -> Vec<&[u8]> {
 	buf.get(offsets).collect()
 }
+
+#[test]
+fn in_order_ack_allocations() {
+	use std::alloc::{GlobalAlloc, Layout, System};
+	use std::cell::Cell;
+
+	thread_local! {
+		static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+	}
+	struct Count;
+	#[global_allocator]
+	static ALLOCATOR: Count = Count;
+
+	// SAFETY: All pointers and layouts pass unchanged to the system allocator.
+	unsafe impl GlobalAlloc for Count {
+		unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+			ALLOCATIONS.set(ALLOCATIONS.get().wrapping_add(1));
+			// SAFETY: The caller supplied a valid layout.
+			unsafe { System.alloc(layout) }
+		}
+
+		unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+			// SAFETY: The allocation came from System with this layout.
+			unsafe { System.dealloc(ptr, layout) }
+		}
+	}
+
+	let mut buf = SendBuffer::new();
+	// Only the segment deque needs storage. Reserve it outside the measured lifecycle.
+	buf.unacked_segments.reserve(4);
+	let before = ALLOCATIONS.get();
+	for i in 0..4 {
+		buf.write(Bytes::from_static(b"abcd"));
+		assert_eq!(buf.poll_transmit(16).0, i * 4..i * 4 + 4);
+	}
+	for i in 0..4 {
+		buf.ack(i * 4..i * 4 + 4);
+		assert_eq!(buf.acked(), (i + 1) * 4);
+	}
+	assert_eq!(ALLOCATIONS.get() - before, 0);
+}
