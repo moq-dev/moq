@@ -11,9 +11,11 @@ on:
 permissions:
   contents: read
 
+# Queue whole tag builds so a slow older tag cannot finish after a newer one
+# and roll back the Go wrapper. Nightly owns cancellation of its own dry runs.
 concurrency:
-  group: release-shared-ffi-${{ github.ref_type == 'tag' && 'publish' || github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+  group: release-shared-ffi-${{ github.event_name == 'push' && 'publish' || github.run_id }}
+  queue: max
 
 jobs:
   native:

@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { YAML } from "bun";
 
 type Job = {
+	concurrency?: { group: string; queue?: string };
 	name?: string;
 	if?: string;
 	uses?: string;
@@ -12,6 +13,7 @@ type Job = {
 	steps?: { name?: string; if?: string; env?: Record<string, string>; with?: Record<string, string>; run?: string }[];
 };
 type Workflow = {
+	concurrency?: { group: string; queue?: string; "cancel-in-progress"?: boolean | string };
 	on: { push?: { tags?: string[] }; workflow_call?: unknown; workflow_run?: { workflows: string[] } };
 	permissions: Record<string, string>;
 	jobs: Record<string, Job>;
@@ -19,6 +21,30 @@ type Workflow = {
 async function read(name: string): Promise<Workflow> {
 	return YAML.parse(await Bun.file(`.github/workflows/${name}.yml`).text()) as Workflow;
 }
+
+test("FFI tags queue through completion while Nightly cancels superseded runs", async () => {
+	expect((await read("release-shared-ffi")).concurrency).toEqual({
+		group: "release-shared-ffi-${{ github.event_name == 'push' && 'publish' || github.run_id }}",
+		queue: "max",
+	});
+	expect((await read("nightly")).concurrency).toEqual({
+		group: "nightly-${{ github.ref }}",
+		"cancel-in-progress": true,
+	});
+});
+
+test("wrapper releases queue both release pushes and FFI completions", async () => {
+	expect((await read("release-go")).concurrency).toEqual({ group: "release-go", queue: "max" });
+	expect((await read("release-swift-lib")).concurrency).toEqual({
+		group: "release-swift-lib-${{ (github.event_name == 'push' || github.event_name == 'workflow_run') && 'publish' || github.ref }}",
+		queue: "max",
+	});
+});
+
+test("Go mirror writes serialize without dropping pending tags", async () => {
+	const go = await read("release-go-ffi");
+	expect(go.jobs.publish.concurrency).toEqual({ group: "release-go-ffi-publish", queue: "max" });
+});
 
 test("shared default builds cover each consumer exactly once", async () => {
 	const shared = await read("release-shared-ffi");
