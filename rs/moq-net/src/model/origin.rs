@@ -5220,10 +5220,6 @@ struct FrontServe {
 	/// The current wait's waiter. Each wait gets a fresh one: a reused waiter keeps the
 	/// registrations an earlier wait left, which wake the front spuriously.
 	park: kio::Park,
-	/// The source the broadcast's datagram lookups go to, as last handed over: datagram
-	/// tracks are live only, so a lookup joins the serving source's own track rather than a
-	/// copy the front would splice.
-	datagram_source: Option<u64>,
 	/// Once the front picks a route a session received, it asks sessions to keep
 	/// discovering its path for as long as it lives, so the route outlives whatever
 	/// reader found it, such as a listing that has since closed.
@@ -5295,7 +5291,6 @@ impl FrontServe {
 		broadcast.serve_datagrams_from(None);
 		let mut serve = Self {
 			park: kio::Park::default(),
-			datagram_source: None,
 			discovered: None,
 			events: VecDeque::new(),
 			held: true,
@@ -5354,8 +5349,8 @@ impl FrontServe {
 			if pending.selected != entry.identity {
 				pending.selected = entry.identity.clone();
 			}
-			if pending.epoch != entry.epoch {
-				pending.epoch = entry.epoch;
+			if pending.epoch != Some(entry.epoch) {
+				pending.epoch = Some(entry.epoch);
 			}
 		}
 		// Whether another identity than the front's wins the path, through every route this
@@ -5765,7 +5760,20 @@ impl kio::Task for FrontServe {
 				let traced = tracing::enabled!(tracing::Level::DEBUG).then(|| format!("{event:?}"));
 				let selected = matches!(event, Event::Selected { .. });
 				let news = self.front.news();
+				let previous = self.front.serving();
 				let actions = self.front.step(event);
+				let serving = self.front.serving();
+				if serving != previous {
+					// Route datagrams before Resolve exposes the broadcast. On later switches,
+					// admit nobody between sources, even while the old claim still wins.
+					self.broadcast
+						.serve_datagrams_from(serving.and_then(|id| self.sources.get(&id)).cloned());
+					if self.resolved.is_some()
+						&& let Ok(mut pending) = self.request.write()
+					{
+						pending.epoch = serving.and_then(|id| self.identities.get(&id)).map(|(_, epoch)| *epoch);
+					}
+				}
 				// The table moved while the serving route still wins: news for every fetched group
 				// waiting on a route that lost it.
 				if self.front.news() != news {
@@ -5863,16 +5871,10 @@ impl kio::Task for FrontServe {
 							let Some((identity, epoch)) = self.identities.get(&source).cloned() else {
 								continue;
 							};
-							// Route datagram lookups before a requester can see the broadcast,
-							// which would otherwise find no source to ask.
-							if self.datagram_source != Some(source) {
-								self.datagram_source = Some(source);
-								self.broadcast.serve_datagrams_from(self.sources.get(&source).cloned());
-							}
 							self.resolved = Some(identity.clone());
 							if let Ok(mut pending) = self.request.write() {
 								pending.resolved.get_or_insert(Ok(identity));
-								pending.epoch = epoch;
+								pending.epoch = Some(epoch);
 							}
 							// The identity names the routes standbys watch, which a selection
 							// before it could not: read them now, not on the table's next change.
@@ -6122,18 +6124,6 @@ impl kio::Task for FrontServe {
 					&& io.staged.as_ref().is_some_and(|asked| asked.source == source)
 				{
 					io.staged = None;
-				}
-			}
-
-			if self.front.serving() != self.datagram_source {
-				self.datagram_source = self.front.serving();
-				self.broadcast
-					.serve_datagrams_from(self.datagram_source.and_then(|id| self.sources.get(&id)).cloned());
-				// A switch to another epoch of the identity admits the requests that select it.
-				if let Some((_, epoch)) = self.datagram_source.and_then(|id| self.identities.get(&id))
-					&& let Ok(mut pending) = self.request.write()
-				{
-					pending.epoch = *epoch;
 				}
 			}
 
@@ -8523,11 +8513,9 @@ struct PendingBroadcast {
 /// this carries no handle that would keep the front held.
 struct PendingFront {
 	resolved: Option<Result<Identity, Error>>,
-	/// The epoch of the route the front serves from once resolved, and of the one it selected
-	/// until then. A front still serving or resolving a superseded epoch keeps its readers while
-	/// it moves to the newer one, but admits nobody: a request selecting the newer epoch must
-	/// never resolve through the older one, whose answer may already be on its way.
-	epoch: u64,
+	/// The epoch admitting new requests: selected until resolution, then the serving
+	/// source's epoch. None while a resolved front has lost its source and awaits another.
+	epoch: Option<u64>,
 	/// The identity the front resolves on unless the table moves first: the winner it
 	/// was minted for, then each one it selects. Written under the table's lock, so a
 	/// request never joins a front that picked an identity the request saw beaten.
@@ -10002,7 +9990,7 @@ impl Consumer {
 		if let Some(front) = state.fronts.get(&key) {
 			let current = {
 				let pending = front.request.read();
-				pending.epoch == epoch
+				pending.epoch == Some(epoch)
 					&& match &pending.resolved {
 						None => pending.selected == best,
 						Some(Ok(resolved)) => *resolved == best,
@@ -10043,7 +10031,7 @@ impl Consumer {
 		broadcast.serve_meta();
 		let request = kio::Producer::new(PendingFront {
 			resolved: None,
-			epoch,
+			epoch: Some(epoch),
 			selected: best,
 			refused: false,
 		});
