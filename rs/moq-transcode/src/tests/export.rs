@@ -86,11 +86,12 @@ async fn replace(order: Order) {
 		group.finish().unwrap();
 		assert!(retired.finished().await.is_err());
 		drain(&mut export);
+		// The source edit can arrive separately from the ladder rebuilt for it.
+		send.try_send(first).unwrap();
+		drain(&mut export);
 		if matches!(order, Order::StillListed) {
-			// Confirm the failed name before the catalog wait expires.
-			next.value = first.value;
-			send.try_send(next).unwrap();
-			assert!(matches!(export.poll_next(&kio::Waiter::noop()), Poll::Ready(Err(_))));
+			drop(send);
+			assert!(export.next().await.is_err());
 			driver.abort();
 			return;
 		}

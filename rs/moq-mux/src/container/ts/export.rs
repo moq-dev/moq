@@ -1864,6 +1864,11 @@ where
 		let poll = self.poll_frame(waiter);
 		if poll.is_pending() {
 			self.caught_up = Some(kio::clock::now());
+		} else if matches!(poll, Poll::Ready(Ok(Some(_))))
+			&& let Feed::Live(Some(loss)) = &mut self.program.feed
+		{
+			// Playing buffered output does not spend the follow window.
+			loss.since = kio::clock::now();
 		}
 		poll
 	}
@@ -2266,7 +2271,10 @@ where
 			return Ok(true);
 		}
 		// 1. Drain catalog updates, discovering the track layout.
-		let mut ended = false;
+		let loss = match &mut self.program.feed {
+			Feed::Live(loss) => loss.take(),
+			_ => None,
+		};
 		while matches!(self.program.feed, Feed::Live(_))
 			&& let Some(catalog) = self.program.catalog.as_mut()
 		{
@@ -2276,20 +2284,11 @@ where
 					self.program.held_catalog = Some(snapshot.value);
 				}
 				Poll::Ready(None) => {
-					ended = true;
+					self.program.feed = Feed::Ended;
 					break;
 				}
 				Poll::Pending => break,
 			}
-		}
-		let loss = match &mut self.program.feed {
-			Feed::Live(loss) => loss.take_if(|pending| {
-				ended || self.program.held_catalog.is_some() || waiter.poll_future(pending.timer.as_mut()).is_ready()
-			}),
-			_ => None,
-		};
-		if ended {
-			self.program.feed = Feed::Ended;
 		}
 		if let Some(mut snapshot) = self.program.held_catalog.take() {
 			if self.awaiting_rate(&mut snapshot, waiter) {
@@ -2299,14 +2298,21 @@ where
 			}
 		}
 
-		if let Some(loss) = loss {
-			for (name, err) in loss.tracks {
-				if self
-					.program
+		// The source edit and the ladder it rebuilds can arrive in separate snapshots.
+		// An intermediate snapshot still naming the failed source settles nothing.
+		if let Some(mut loss) = loss
+			&& !self.program.tracks.values().any(|track| track.read == Read::Live)
+		{
+			loss.tracks.retain(|(name, _)| {
+				self.program
 					.tracks
-					.get(&name)
+					.get(name)
 					.is_some_and(|track| track.cataloged && track.failed())
-				{
+			});
+			if !loss.tracks.is_empty() {
+				if matches!(self.program.feed, Feed::Live(_)) && waiter.poll_future(loss.timer.as_mut()).is_pending() {
+					self.program.feed = Feed::Live(Some(loss));
+				} else if let Some((_, err)) = loss.tracks.pop() {
 					return Err(err);
 				}
 			}
@@ -2584,6 +2590,9 @@ where
 	/// source, such as a microphone, may list a replacement, which joins like any new rendition.
 	/// The last reader can end before the catalog withdrawing it arrives on its own stream.
 	fn survive(&mut self, name: &str, err: crate::Error, waiter: &kio::Waiter) -> crate::Result<()> {
+		self.program.expected.retain(|key| key.name != name);
+		self.program.expected_changed = true;
+		self.expect_tracks();
 		if !self.program.tracks[name].cataloged {
 			return Ok(());
 		}
@@ -2604,9 +2613,6 @@ where
 			pending.tracks.push((name.to_owned(), err));
 			return Ok(());
 		}
-		self.program.expected.retain(|key| key.name != name);
-		self.program.expected_changed = true;
-		self.expect_tracks();
 		tracing::warn!(track = name, %err, "rendition failed; the export keeps its other media");
 		Ok(())
 	}
@@ -2770,13 +2776,10 @@ where
 					track.timing.configure(config, name)?;
 				}
 			}
-			// A track that leaves the catalog is read to its own end. A publisher retires a
-			// rendition as its track finishes or drops, and the catalog update races that end
-			// on another stream, so the leaving cannot say which it was. The track's end does:
-			// a finish ends it cleanly, and a drop is the error the export reports. One the PMT
-			// does not list yet is read no further, so a publisher that never ends what it
-			// withdraws leaves nothing behind but what it already sent, which still goes out. A
-			// name that returns before that is gone is the same stream, so it is read on.
+			// A listed track drains to its own end. Once withdrawn, either a finish or a
+			// drop ends it cleanly. One the PMT does not list yet is read no further,
+			// so only its buffered media goes out. A name that returns before that is
+			// gone is the same stream, so it is read on.
 			for (name, track) in self.program.tracks.iter_mut() {
 				track.cataloged = active.contains_key(name);
 				match track.read {
