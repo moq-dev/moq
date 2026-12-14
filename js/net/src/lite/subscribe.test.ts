@@ -877,10 +877,11 @@ test("max delay is carried only before lite-07", async () => {
 		(await encodeMessage(version, new SubscribeUpdate({ priority: 0, maxDelay, ranges: [] }))).slice(3);
 	expect(await field(Version.DRAFT_07, 250)).toEqual(await field(Version.DRAFT_07, null));
 
-	for (const version of [Version.DRAFT_01, Version.DRAFT_03, Version.DRAFT_06, Version.DRAFT_07]) {
+	for (const version of [Version.DRAFT_01, Version.DRAFT_02, Version.DRAFT_03, Version.DRAFT_06, Version.DRAFT_07]) {
 		for (const maxDelay of [null, 0, 250, Number.MAX_SAFE_INTEGER - 1]) {
 			const expected = {
 				[Version.DRAFT_01]: null,
+				[Version.DRAFT_02]: null,
 				[Version.DRAFT_03]: maxDelay,
 				[Version.DRAFT_06]: maxDelay,
 				[Version.DRAFT_07]: null,
@@ -890,7 +891,12 @@ test("max delay is carried only before lite-07", async () => {
 			expect((await Subscribe.decode(new Reader(undefined, subscribe, version), version)).maxDelay).toBe(
 				expected,
 			);
-			const update = await encodeMessage(version, new SubscribeUpdate({ priority: 3, maxDelay, ranges: [] }));
+			const message = new SubscribeUpdate({ priority: 3, maxDelay, ranges: [] });
+			if (version === Version.DRAFT_01 || version === Version.DRAFT_02) {
+				await expect(encodeMessage(version, message)).rejects.toThrow();
+				continue;
+			}
+			const update = await encodeMessage(version, message);
 			expect((await SubscribeUpdate.decode(new Reader(undefined, update, version), version)).maxDelay).toBe(
 				expected,
 			);

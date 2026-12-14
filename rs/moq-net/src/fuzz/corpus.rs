@@ -35,7 +35,7 @@ enum Comparison {
 	Routing,
 	RustOnly,
 	DecodeOnly(&'static str),
-	Projected { field: &'static str, hex: String },
+	Projected { field: &'static str, hex: Option<String> },
 }
 
 #[derive(Serialize)]
@@ -110,7 +110,7 @@ where
 		if let Some(field) = project(&mut value) {
 			comparison = Comparison::Projected {
 				field,
-				hex: hex(&value.encode_bytes(version).unwrap()),
+				hex: value.encode_bytes(version).ok().map(|b| hex(&b)),
 			};
 		}
 		Decoded { consumed, reencoded }
@@ -202,7 +202,7 @@ fn ietf_record(data: &[u8], v: ietf::Version, kind: u8) -> Record {
 		($ty:ty,$name:tt,$v:expr) => {{
 			let comparison = match $name {
 				"SubscribeTracks" | "PublishSkipped" | "PublishOk" => Comparison::RustOnly,
-				"Parameters" => Comparison::DecodeOnly("repeated unknown setup options"),
+
 				"FetchObject" => Comparison::DecodeOnly("fetch stream position"),
 				_ => Comparison::Exact,
 			};
@@ -210,6 +210,9 @@ fn ietf_record(data: &[u8], v: ietf::Version, kind: u8) -> Record {
 		}};
 	}
 	macro_rules! token {
+		($s:ident,"Parameters") => {
+			$s.endpoint_options().then_some("repeated unknown setup options")
+		};
 		($s:ident,"Subscribe") => {
 			token!($s)
 		};
@@ -282,7 +285,7 @@ fn paths(text: &str) -> Paths {
 	}
 }
 
-/// Observe one stored input for a wire target, including its original selector bytes in the caller's file.
+/// Observe one corpus input, resolving the fuzzer selectors to a version and message name.
 pub fn record(target: &str, data: &[u8]) -> impl Serialize {
 	match (target, data) {
 		("lite", [s, k, rest @ ..]) => {

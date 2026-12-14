@@ -1,3 +1,5 @@
+// One dispatch for named regression fixtures and the weekly JSON Lines stream.
+// Rust removes only the fuzzer selectors. Always decode the complete remaining input.
 import { expect, test } from "bun:test";
 import { select } from "../connection/accept.ts";
 import { ObjectDatagram } from "../ietf/datagram.ts";
@@ -62,7 +64,7 @@ type Comparison =
 	| "routing"
 	| "rust_only"
 	| { decode_only: string }
-	| { projected: { field: string; hex: string } };
+	| { projected: { field: string; hex: string | null } };
 interface Wire {
 	target: "wire";
 	version: string;
@@ -261,6 +263,16 @@ async function announce(bytes: Uint8Array) {
 		try {
 			const m = await decodeAnnounceBroadcast(r, v);
 			switch (m.status) {
+				case "synced":
+				case "ok":
+				case "request":
+					// Control messages advance the stream without assigning an announce id.
+					break;
+				case "active":
+				case "ended":
+				case "update":
+				case "skipped":
+					return { events, consumed };
 				case "start": {
 					const path = history.start(m);
 					if (path === undefined) return { events, consumed };
