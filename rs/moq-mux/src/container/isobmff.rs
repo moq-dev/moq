@@ -1,4 +1,4 @@
-//! Errors shared by the ISO base media file format (ISO/IEC 14496-12) containers.
+//! Support shared by the ISO base media file format (ISO/IEC 14496-12) containers.
 //!
 //! [`fmp4`](super::fmp4) and [`mp4`](super::mp4) parse, mux, and write the same boxes, so they
 //! report one [`Error`]: a fragmented stream, a CMAF track, and a regular MP4 file fail alike.
@@ -418,3 +418,50 @@ impl Error {
 
 /// A result using this module's error type.
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// The CEA-608 captions an H.264 or H.265 track's SEI carries, published as `cea608` text tracks
+/// while the SEI stays in the video.
+pub(super) struct Captioned {
+	pub(super) scanner: crate::codec::cea608::Scanner,
+	pub(super) captions: crate::container::captions::Captions,
+}
+
+/// The NAL length size, shape, and declared reorder depth of a track whose SEI can carry CEA-608
+/// captions.
+fn captioned(trak: &mp4_atom::Trak) -> Option<(usize, crate::codec::cea608::Codec, Option<u8>)> {
+	use crate::codec::cea608::Codec;
+	match trak.mdia.minf.stbl.stsd.codecs.as_slice() {
+		[mp4_atom::Codec::Avc1(mp4_atom::Avc1 { avcc, .. }) | mp4_atom::Codec::Avc3(mp4_atom::Avc3 { avcc, .. })] => {
+			let reorder = avcc
+				.sequence_parameter_sets
+				.iter()
+				.filter_map(|sps| (Codec::H264.reorder)(sps))
+				.max();
+			Some((avcc.length_size as usize, Codec::H264, reorder))
+		}
+		[mp4_atom::Codec::Hev1(mp4_atom::Hev1 { hvcc, .. }) | mp4_atom::Codec::Hvc1(mp4_atom::Hvc1 { hvcc, .. })] => {
+			let reorder = (hvcc.arrays.iter())
+				.filter(|array| array.nal_unit_type == 33)
+				.flat_map(|array| &array.nalus)
+				.filter_map(|sps| (Codec::H265.reorder)(sps))
+				.max();
+			Some((hvcc.length_size_minus_one as usize + 1, Codec::H265, reorder))
+		}
+		_ => None,
+	}
+}
+
+impl Captioned {
+	pub(super) fn new<E: crate::catalog::hang::CatalogExt>(
+		trak: &mp4_atom::Trak,
+		catalog: &crate::catalog::Producer<E>,
+	) -> Option<Box<Self>> {
+		let (length_size, codec, reorder) = captioned(trak)?;
+		let mut captions = super::captions::Captions::new(catalog.clone(), codec);
+		captions.declare(reorder);
+		Some(Box::new(Self {
+			scanner: crate::codec::cea608::Scanner::new(length_size, codec),
+			captions,
+		}))
+	}
+}
