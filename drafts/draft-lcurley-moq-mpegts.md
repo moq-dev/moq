@@ -295,7 +295,7 @@ The `mpegts` JSON object is identical in both catalog formats:
 # Rebuilding a Transport Stream {#rebuild}
 A consumer rebuilding a transport stream:
 
-- MUST place each track on its recorded `pid` (assigning an unused PID if unrecorded) and emit the PMT on `program.pmtPid` (an unused PID if `program` is absent).
+- MUST place each track on its recorded `pid` (assigning an unused PID if unrecorded) and emit the PMT on `program.pmtPid` when `program` is present.
 - MUST build PAT and PMT from `program`, listing program `0` with `network_PID` `0x0010` whenever `si` carries a NIT (`table_id` `0x40` on PID `0x0010`).
   If `program` is absent, the consumer synthesizes a program identity (for example, `transportStreamId` and `programNumber` both `1`).
   It still forwards `si` verbatim, even when a table names a different service or transport stream.

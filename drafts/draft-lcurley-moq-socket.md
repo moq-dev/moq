@@ -229,7 +229,10 @@ A reliable, ordered byte stream with TCP semantics {{RFC9293}} maps onto a sessi
 - **Groups:** Each half carries one long-lived Group for the life of the connection, or rolling Groups ([Traversing Uncooperative Relays](#uncooperative)).
   The initial Group ID SHOULD be chosen randomly (for example a uniform 32-bit integer), and each later Group takes the next consecutive Group ID.
   The initial Group is the lowest Group ID published, regardless of arrival order.
-  Readers wait until the subscription accounts for all lower IDs (in {{moql}}, by Range Start or a leading `SUBSCRIBE_SKIP`), then read consecutive Groups through their end markers in order.
+  Readers read Groups in ascending Group ID order whatever order they arrive in, each through its end marker before the next.
+- **Initial Group in {{moql}} with `SUBSCRIBE_SKIP`:** As soon as the writer opens the initial Group, it sends `SUBSCRIBE_SKIP` for any lower IDs still in range.
+  The reader waits for Range Start and any leading `SUBSCRIBE_SKIP` spans to account for all lower IDs before delivering bytes.
+  A leading `SUBSCRIBE_DROP` or `SUBSCRIBE_OLD` resets the connection because it could hide a lost initial Group.
 - **Frames:** Each non-empty write produces one Frame.
   Writes larger than a bounded maximum frame size `MAX_FRAME` (64 KiB is a practical default matching typical socket copy buffers) MUST be split into multiple frames to limit per-frame serialization latency and relay cache slot granularity.
   Readers SHOULD return bytes as chunks of a frame arrive rather than buffering an entire frame.

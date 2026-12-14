@@ -67,7 +67,7 @@ The compression level is a publisher choice.
 # Declaring Compression {#declare}
 Compression is declared at the transport layer, alongside each object's inflated size.
 From moq-lite-07, {{moql}} carries a Compression codec id in TRACK_INFO.
-On payload subscriptions, each FRAME carries an Inflated Size only when `Compression != none`.
+On payload subscriptions, each FRAME carries an Inflated Size if and only if `Compression != none`.
 A consumer MUST NOT infer compression from payload bytes, and MUST treat an object whose inflated length differs from its declared inflated size as malformed and abandon the subgroup.
 
 A relay forwards compressed objects unchanged to peers whose transport negotiated compression.
