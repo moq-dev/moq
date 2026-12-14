@@ -407,8 +407,11 @@ pub struct Config {
 	/// The quantizers the rate control may pick between. The default keeps each
 	/// backend's own floor and no ceiling; see [`Qp`].
 	pub qp: Qp,
-	/// The color space of the input frames, written into the bitstream's VUI so a
-	/// decoder doesn't have to guess. `None` uses [`Color::infer`], which is both
+	/// The color space of the input frames, requested in the bitstream's VUI.
+	/// Media Foundation drivers may omit the description, leaving the decoder
+	/// to infer the space from the picture size.
+	///
+	/// `None` uses [`Color::infer`], which is both
 	/// what the crate's own RGB conversions produce and what a player falls back
 	/// to, so leaving it unset keeps the pixels and the label in agreement.
 	///
