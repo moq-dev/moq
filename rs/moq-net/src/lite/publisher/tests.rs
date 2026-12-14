@@ -1775,9 +1775,16 @@ enum Fin {
 	Running,
 }
 
-/// What the publisher sends for a bounded SUBSCRIBE of group 3 whose FIN lands `fin`: the
+#[derive(Clone, Copy)]
+enum Tail {
+	GroupOnly,
+	HeldSkip,
+	ForgottenSkip,
+}
+
+/// What the publisher sends for a bounded SUBSCRIBE starting at group 3: the
 /// subscribe stream's bytes, then each group stream's, by stream.
-async fn bounded_subscribe(fin: Fin) -> Vec<(usize, Sent)> {
+async fn bounded_subscribe(fin: Fin, tail: Tail) -> Vec<(usize, Sent)> {
 	let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let broadcast = origin.route("room", crate::origin::RouteOptions::hidden()).unwrap();
 	let mut dynamic = broadcast.broadcast().requests();
@@ -1816,7 +1823,10 @@ async fn bounded_subscribe(fin: Fin) -> Vec<(usize, Sent)> {
 		max_delay: None,
 		ranges: vec![lite::Range {
 			start: position(3),
-			end: position(4),
+			end: position(match tail {
+				Tail::GroupOnly => 4,
+				Tail::HeldSkip | Tail::ForgottenSkip => 6,
+			}),
 			priority: 0,
 			order: crate::track::Order::Ascending,
 		}],
@@ -1849,12 +1859,43 @@ async fn bounded_subscribe(fin: Fin) -> Vec<(usize, Sent)> {
 		.expect("track requested")
 		.unwrap()
 		.accept(crate::track::Info::timed());
-	for key in [0, 3, 5] {
+	let keys: &[u64] = match tail {
+		Tail::GroupOnly => &[0, 3, 5],
+		Tail::HeldSkip | Tail::ForgottenSkip => {
+			track.received();
+			&[0, 3]
+		}
+	};
+	for &key in keys {
 		let mut group = track.create_empty(group::Info { start: key }).unwrap();
 		group
 			.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
 			.unwrap();
 		group.finish().unwrap();
+	}
+	if !matches!(tail, Tail::GroupOnly) {
+		let requests = track.requests();
+		assert!(!drive(&mut serve).await);
+		// The skip lands between poll_track's drop probe and group read. That read
+		// adopts it before the publisher gets to drain queued reports.
+		track.skip_groups(4..6);
+		track.create_empty(group::Info { start: 6 }).unwrap().finish().unwrap();
+		track.set_fed(track::Fed::none());
+		let RequestState::Serve(SubscribeServe::Run(run)) = &mut serve.state else {
+			panic!("subscription should still be running");
+		};
+		let waiter = kio::Waiter::noop();
+		assert!(run.track.poll_recv_group(&waiter).is_pending());
+		assert!(requests.poll_requested_fill(&waiter).is_pending());
+		if matches!(tail, Tail::ForgottenSkip) {
+			track.forget_drops(4..6);
+			assert!(!drive(&mut serve).await, "{:?}", session.log.trail());
+			let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
+				panic!("the missing skip must be filled");
+			};
+			assert_eq!(fill.start().group..fill.end(), 4..6);
+			fill.skip_groups(4..6);
+		}
 	}
 	if let Fin::Running = fin {
 		assert!(!drive(&mut serve).await, "{fin:?}: ended before its FIN");
@@ -1867,18 +1908,26 @@ async fn bounded_subscribe(fin: Fin) -> Vec<(usize, Sent)> {
 	sent
 }
 
+#[kio::test]
+async fn a_skip_forgotten_before_reporting_finishes_on_the_wire() {
+	let held = bounded_subscribe(Fin::WithSubscribe, Tail::HeldSkip).await;
+	let filled = bounded_subscribe(Fin::WithSubscribe, Tail::ForgottenSkip).await;
+	assert!(filled.contains(&(0, Sent::Finish)));
+	assert_eq!(filled, held);
+}
+
 /// A lite-07 bounded SUBSCRIBE answers alike whenever its FIN lands: the one engine serving
 /// every SUBSCRIBE sends the same START, group, and end, whether the FIN shares the
 /// SUBSCRIBE's packet or follows it while the track resolves or once it runs.
 #[kio::test]
 async fn a_subscriber_fin_answers_alike_whenever_it_lands() {
-	let with = bounded_subscribe(Fin::WithSubscribe).await;
+	let with = bounded_subscribe(Fin::WithSubscribe, Tail::GroupOnly).await;
 	assert!(
 		with.iter().any(|(id, sent)| *id > 0 && matches!(sent, Sent::Write(_))),
 		"no group went out: {with:?}"
 	);
 	for fin in [Fin::Resolving, Fin::Running] {
-		assert_eq!(bounded_subscribe(fin).await, with, "{fin:?}");
+		assert_eq!(bounded_subscribe(fin, Tail::GroupOnly).await, with, "{fin:?}");
 	}
 }
 

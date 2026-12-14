@@ -927,6 +927,7 @@ impl Subscriber {
 						.is_settled()
 						.then(|| window.groups().map(std::borrow::Cow::Borrowed))
 						.flatten(),
+					reports: cursor.drops.is_some(),
 				};
 				let skips: Option<&dyn SkipLookup> = cursor.drops.is_none().then_some(state);
 				match cursor.misses.as_deref_mut() {

@@ -1071,6 +1071,7 @@ mod upstream;
 
 use copies::Copies;
 use drops::Drops;
+pub(super) use drops::MAX_FINAL_RUNS;
 use eviction::Eviction;
 use production::Production;
 use upstream::Upstream;
