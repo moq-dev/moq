@@ -78,6 +78,10 @@
 }
 
 /* Center source picker (shown when no source is selected). */
+.center {
+	container-type: size;
+}
+
 .picker {
 	pointer-events: auto;
 	display: flex;
@@ -131,6 +135,25 @@
 .picker-option span {
 	font-size: 0.75rem;
 	font-weight: 500;
+}
+
+/* Center the compact picker above the pinned controls (2.25rem plus bar padding). */
+@container (height < 15rem) {
+	.picker {
+		margin-bottom: calc(2.25rem + var(--spacing-8) + var(--spacing-12));
+		padding: var(--spacing-8);
+		gap: var(--spacing-8);
+	}
+
+	.picker-options {
+		gap: var(--spacing-8);
+		flex-wrap: nowrap;
+	}
+
+	.picker-option {
+		padding: var(--spacing-8);
+		gap: var(--spacing-4);
+	}
 }
 
 /* "Video off" placeholder shown when a source is active but video is hidden. */
