@@ -154,7 +154,3 @@ such as `relay_auth_refresh`, is not attributable this way.
     Chromium's native `WebSocketStream` (`session.ts:936` already normalizes
     `ArrayBuffer`) and `Array.shift()` in `Scheduler.#datagrams` instead of
     `Queue`.
-
-## Related
-
-- [Finish concrete 0.22.0 post-cut review leftovers](/quest/0.22.0/post-022-followups.md) - sibling follow-ups from `#10768`

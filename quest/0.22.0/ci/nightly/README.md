@@ -56,6 +56,15 @@ This README's own work, after the children:
   The receive-windows benchmark's overcommitted cells, skipped since
   [moq-dev/moq#7838](https://github.com/moq-dev/moq/pull/7838), run again
   since [moq-dev/moq#10545](https://github.com/moq-dev/moq/pull/10545).
+  The [December 5 run](https://github.com/moq-dev/moq/actions/runs/47539293240) already included that change.
+  All eight failed jobs in the four groups under review passed again, across two runs.
+  [December 6](https://github.com/moq-dev/moq/actions/runs/47670396955) passed Rust benchmark tests, Rust shared
+  bench targets, OBS, OBS TSan, kuic and ngtcp2, and session_lite fuzzing.
+  [December 7](https://github.com/moq-dev/moq/actions/runs/47910128023) passed Relay session benchmarks and Rust
+  supplemental benchmarks. No scheduled run from December 6 through 13 passed all eight together.
+  On [December 13](https://github.com/moq-dev/moq/actions/runs/49172158894), Rust benchmark tests and all 33 fuzz
+  jobs passed, eight benchmark jobs and all five quic-interop peers failed, and OBS had
+  [moved out of this repository](https://github.com/moq-dev/moq/pull/11347).
 - Recheck the first scheduled results on `main` after
   [moq-dev/moq#10386](https://github.com/moq-dev/moq/pull/10386) merged:
   `platform / macOS`, `TS long recovery`, `features / Features (rs features test)`
