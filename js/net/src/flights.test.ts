@@ -7,7 +7,6 @@ import { Manual } from "@moq/clock/test";
 import { DEFAULT_EXPIRY } from "./cache.ts";
 import { defined } from "./defined.test-util.ts";
 import { StreamCode, StreamError } from "./error.ts";
-import { acceptFlight, flightFrame } from "./fill.ts";
 import type { Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { hooks } from "./internal.ts";
 import { withMax } from "./subscription.test-util.ts";
@@ -68,7 +67,7 @@ test("flights: a late joiner replays a shed group and hands over to the live cop
 
 	const reading = late.readFrameIndex();
 	const fill = await nextFill(requests);
-	expect([fill.start, fill.end, flightFrame(fill)]).toEqual([0n, 1n, 0]);
+	expect([fill.start, fill.end, fill.frameStart(fill.start)]).toEqual([0n, 1n, 0]);
 	const flight = defined(fill.accept(0n));
 	fill.close();
 	// The rider boarded as the handler accepted, so the flight is wanted before its first frame.
@@ -145,12 +144,13 @@ test("flights: a rider shed by its flight boards a new one", async () => {
 
 	const next = slow.readFrameIndex();
 	const again = await nextFill(requests);
-	expect([again.start, flightFrame(again)]).toEqual([0n, 2]);
-	const second = defined(acceptFlight(again));
+	expect([again.start, again.frameStart(again.start)]).toEqual([0n, 2]);
+	expect(again.frameStart(1n)).toBe(0);
+	const second = defined(again.accept(again.start));
 	again.close();
 	expect(hooks.groupOffset(second)).toBe(2);
 	write(second, 2);
-	expect((await next)?.index).toBe(2);
+	expect(number(defined(await next).payload)).toBe(2);
 
 	reader.close();
 	requests.close();
@@ -174,8 +174,8 @@ test.each([
 
 	const next = behind.readFrameIndex();
 	const fill = await nextFill(requests);
-	expect(flightFrame(fill)).toBe(start);
-	const flight = defined(acceptFlight(fill));
+	expect(fill.frameStart(fill.start)).toBe(start);
+	const flight = defined(fill.accept(fill.start));
 	fill.close();
 	for (let index = start; index < 7; index++) write(flight, index);
 	expect((await next)?.index).toBe(5);
@@ -224,7 +224,7 @@ test.each(["old", "failed"] as const)(
 		const late = defined(await reader.recvGroup());
 		const reading = late.readFrame();
 		const fill = await nextFill(requests);
-		const flight = defined(acceptFlight(fill));
+		const flight = defined(fill.accept(fill.start));
 		fill.close();
 		hooks.abortGroup(flight, new StreamError(kind === "old" ? StreamCode.Old : StreamCode.NotFound));
 		await expect(reading).rejects.toMatchObject({ code: kind === "old" ? StreamCode.Old : StreamCode.Evicted });
@@ -284,7 +284,7 @@ test.each([
 	["plain", undefined, 35],
 	["compressed", "deflate", 0],
 ] as const)(
-	"flights: a %s flight written from below its rider's frame keeps the rider",
+	"flights: a %s flight keeps a rider resuming past the tail",
 	async (_, compression, start) => {
 		const track = new TrackProducer("data", { maxAge: null, compression });
 		const group = track.appendGroup({ payload: numbered(0), timestamp: Timestamp.unscaled(0n) });
@@ -300,12 +300,12 @@ test.each([
 
 		const next = behind.readFrameIndex();
 		const fill = await nextFill(requests);
-		expect(flightFrame(fill)).toBe(start);
-		// The public answer starts at frame 0, and runs past the flight's tail before the rider reads.
+		expect(fill.frameStart(fill.start)).toBe(start);
+		// Only compressed flights must replay the prefix before the rider reads.
 		const flight = defined(fill.accept(0n));
 		fill.close();
-		for (let index = 0; index < 40; index++) write(flight, index);
-		expect((await next)?.index).toBe(35);
+		for (let index = start; index < 40; index++) write(flight, index);
+		expect(number(defined(await next).payload)).toBe(35);
 		expect(await readIndex(behind)).toBe(36);
 		// No second flight was asked.
 		const another = requests.requestedFill();
@@ -339,8 +339,8 @@ test("flights: a finished group the cache reclaims mid-read reads its rest on a 
 
 		const reading = held.readFrameIndex();
 		const fill = await nextFill(requests);
-		expect([fill.start, flightFrame(fill)]).toEqual([0n, 1]);
-		const flight = defined(acceptFlight(fill));
+		expect([fill.start, fill.frameStart(fill.start)]).toEqual([0n, 1]);
+		const flight = defined(fill.accept(fill.start));
 		fill.close();
 		write(flight, 1);
 		flight.finish();
@@ -405,11 +405,12 @@ test.each([1, 2, 3, 4, 5, 6])("flights: every rider reads the whole group in ord
 	const serving = (async () => {
 		for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
 			fills++;
-			const flight = acceptFlight(fill);
+			const start = fill.frameStart(fill.start);
+			const flight = fill.accept(fill.start);
 			fill.close();
 			if (!flight) continue;
 			void (async () => {
-				for (let index = hooks.groupOffset(flight); flight.demand().wanted.peek(); ) {
+				for (let index = start; flight.demand().wanted.peek(); ) {
 					if (index === total) {
 						flight.finish();
 						return;

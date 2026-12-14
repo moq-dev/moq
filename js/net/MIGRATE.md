@@ -2,6 +2,14 @@
 
 How to update your code for each breaking change, newest first.
 
+## Next release
+
+### Resume fill groups at the requested frame
+
+`FillGroups.accept(key, info?)` now starts a flight's group at `fill.frameStart(key)`.
+Skip earlier frames before writing. Replaying from zero would label the first payload as the reader's resume frame.
+Ordinary fills and subsequent groups still start at zero.
+
 ## 0.4 -> 0.22
 
 ### One `Origin.Route` handle owns what you publish ([#7806](https://github.com/moq-dev/moq/pull/7806), [#8292](https://github.com/moq-dev/moq/pull/8292))

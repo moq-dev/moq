@@ -25,7 +25,7 @@ import {
 	sessionCause,
 	unauthorized,
 } from "../error.ts";
-import { acceptFlight, flightFrame } from "../fill.ts";
+import { isFlight } from "../fill.ts";
 import * as netGroup from "../group.ts";
 import { Cost, type Hop, MAX_HOPS, routesEqual, UNKNOWN_HOP, type WireRoute } from "../hop.ts";
 import * as Identity from "../identity.ts";
@@ -2533,7 +2533,7 @@ export class Subscriber {
 		const driving = this.#driveFills(entry, fills);
 		try {
 			for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
-				if (flightFrame(fill) === undefined) fills.push(fill);
+				if (!isFlight(fill)) fills.push(fill);
 				else this.#fly(broadcast, consumed, entry, fill);
 			}
 		} finally {
@@ -2557,7 +2557,7 @@ export class Subscriber {
 		const priority = fill.priority;
 		let group: netGroup.Producer | undefined;
 		try {
-			group = acceptFlight(fill);
+			group = fill.accept(key);
 		} catch (err) {
 			// Such as the track closing since the flight was asked: refuse this one alone, and serve on.
 			fill.refuseGroups(key, key + 1n, err instanceof Error ? err : new Error(String(err)));

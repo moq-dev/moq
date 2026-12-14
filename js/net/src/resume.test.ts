@@ -9035,7 +9035,7 @@ for (const fetched of [false, true]) {
 		expect(await isPending(read)).toBe(true);
 		const fill = defined(await requests.requestedFill());
 		const next = defined(fill.accept(0n));
-		for (const frame of ["0.0", "0.1"])
+		for (const frame of ["0.0", "0.1"].slice(fill.frameStart(0n)))
 			next.writeFrame({ payload: enc.encode(frame), timestamp: Timestamp.unscaled(0n) });
 		next.finish();
 		fill.close();

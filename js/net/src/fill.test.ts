@@ -7,6 +7,7 @@ import { accept as acceptSession, connect as connectSession } from "./connection
 import { defined } from "./defined.test-util.ts";
 import { NotFound, StreamCode, StreamError, TimestampMismatch, toStreamCode } from "./error.ts";
 import { type Asker, FillState, requestsOf } from "./fill.ts";
+import { checkFlight } from "./flight.test-util.ts";
 import type { Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { hooks, staleHole } from "./internal.ts";
 import * as Lite from "./lite/index.ts";
@@ -48,7 +49,7 @@ function serve(fill: FillGroups, archive: Archive): void {
 			continue;
 		}
 		const group = defined(fill.accept(key));
-		for (const frame of frames)
+		for (const frame of frames.slice(fill.frameStart(key)))
 			group.writeFrame({ payload: enc.encode(frame), timestamp: Timestamp.unscaled(group.start) });
 		group.finish();
 	}
@@ -2440,4 +2441,8 @@ test("fill: a fill answers what the cache holds whole without the handler", asyn
 	}
 	expect(wanted).toEqual([1n, 3n]);
 	requests.close();
+});
+
+test("fill: the archive resumes at the rider's frame", async () => {
+	await checkFlight((fill) => serve(fill, new Map([[2n, ["c0", "c1", "c2", "c3", "c4"]]])));
 });

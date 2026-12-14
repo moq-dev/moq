@@ -769,6 +769,7 @@ export namespace Track {
 		dropGroups(start: bigint, end: bigint): void;
 		readonly end: bigint;
 		readonly floor: bigint;
+		frameStart(key: bigint): number;
 		isWanted(key: bigint): boolean;
 		get order(): Track.Order;
 		get priority(): number;
