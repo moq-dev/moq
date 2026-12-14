@@ -4546,8 +4546,9 @@ impl<R: Route> Conn<R> {
 			&& remote == p.data.remote
 		{
 			p.data.validated = true;
-			// Even a short response proves the address. Only the MTU can still fail.
-			p.prev = None;
+			if let Some((_, prev)) = p.prev.as_deref_mut() {
+				prev.challenge = None;
+			}
 			if challenge.short {
 				// RFC 9000 §8.2.1: the address is validated, but the path is not yet shown to carry
 				// `min_mtu`, so validate it again at full size.
@@ -4574,6 +4575,7 @@ impl<R: Route> Conn<R> {
 		let p = &mut self.paths[path];
 		p.timers.stop(PathTimer::PathValidation);
 		p.data.challenge = None;
+		p.prev = None;
 		if let Some(conn) = R::many(self) {
 			conn.report(R::id(path));
 			conn.on_path_up(now, R::id(path));
