@@ -579,8 +579,11 @@ the arrival-minus-media `offsets`, and gives the `reference` offset after each r
 
 A track that replaces another in the same slot and on the same broadcast path,
 such as the new name a codec change publishes under, continues the outgoing
-track's histogram, prior weight included, instead of starting over. The path's
-arrivals did not change with the name; a track on another path starts from the prior.
+track's histogram, prior weight included, instead of starting over. In the
+browser, a track without its own same-path predecessor continues an
+active sibling's histogram on that path. Unmuting can therefore use what video
+has learned. The rendition's resolved broadcast path counts, including any
+override. Without a match the track starts from the prior.
 Restarting would drop the target to the cold-start 100 ms at the switch, then
 raise it as the lateness is relearned, and the playout follows both moves. Only the
 reference window restarts, so the new track's frames are measured against its
@@ -623,9 +626,17 @@ raised to the output latency, as [Fixed targets](#fixed-targets) describes.
 
 ## Rise, fall, startup, and the ceiling
 
-There is **no separate rise or fall limiter**. The histogram is the only
-dynamic, and a second rate limit on top of it would be two knobs describing one
-behaviour.
+The **target** has no separate rise or fall limiter. Subscriptions, buffer
+sizes and the speaker clock use it immediately. A newly unmuted output needs
+its full lead even when video has been playing closer to live.
+
+During automatic browser playback, video absorbs a rise of up to 200 ms by
+playing at 90% speed until it reaches the target. Further increases count
+from the delay already reached. This trades a brief lead over newly joined
+audio for continuous motion. Larger rises, decreases, startup, a new timeline
+and explicit delay changes take effect immediately. Native parity for this
+pacing and same-path handoff belongs in `moq_mux::sync` alongside
+[`moq_audio::playout`](/lib/rs/moq-audio).
 
 The asymmetry a playout target needs falls out of the shape rather than being
 dialled in. An underrun is an audible glitch and excess buffer is latency nobody

@@ -162,6 +162,47 @@ describe("wait", () => {
 	afterEach(() => installed.close());
 	const nowMs = () => now().since(Instant.ZERO).asMillis();
 
+	it("continues a rise from the current presentation position and snaps at timeline and mode boundaries", async () => {
+		const delay = new Signal<Delay>("auto");
+		const sync = new Sync({ delay });
+		const target = new Signal(Duration.millis(33));
+		const video = sync.track({ target });
+		const depth = () => nowMs() - (sync.now()?.asMillis() ?? 0);
+		try {
+			video.received(Duration.millis(nowMs()));
+			await clock.advance(Duration.ZERO);
+			expect(depth()).toBe(33);
+			target.set(Duration.millis(100));
+			await clock.advance(Duration.millis(100));
+			expect(depth()).toBe(43);
+			target.set(Duration.millis(150));
+			await clock.advance(Duration.millis(100));
+			expect(depth()).toBe(53);
+			delay.set(Duration.millis(150));
+			await clock.advance(Duration.ZERO);
+			expect(depth()).toBe(150);
+			target.set(Duration.millis(180));
+			delay.set("auto");
+			await clock.advance(Duration.ZERO);
+			expect(depth()).toBe(180);
+			target.set(Duration.millis(210));
+			await clock.advance(Duration.millis(100));
+			expect(depth()).toBe(190);
+			sync.reset();
+			video.received(Duration.millis(nowMs()));
+			await clock.advance(Duration.ZERO);
+			expect(depth()).toBe(210);
+			target.set(Duration.millis(900));
+			await clock.advance(Duration.ZERO);
+			expect(depth()).toBe(900);
+			target.set(Duration.millis(33));
+			await clock.advance(Duration.ZERO);
+			expect(depth()).toBe(33);
+		} finally {
+			sync.close();
+		}
+	});
+
 	it("presents at once when constructed instant, before effects flush", async () => {
 		const sync = new Sync({ delay: "instant" });
 		const video = sync.track({ target: new Signal<Duration | undefined>(undefined) });

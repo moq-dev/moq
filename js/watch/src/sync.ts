@@ -1,6 +1,8 @@
 import { Duration, Instant, now, sleep } from "@moq/clock";
 import { Container } from "@moq/hang";
+import type { Path } from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+import { CAP } from "./audio/stretch.ts";
 
 /**
  * How far playback trails the live edge.
@@ -117,6 +119,8 @@ export type TrackProps = {
 	target: Getter<Duration | undefined>;
 	/** For buffered startup: undefined is inactive, null is selected but has no playable span yet. */
 	startup?: Getter<Span | null | undefined>;
+	/** Read on demand so pending renditions never replace the active path's estimate. */
+	active?: () => { path: Path.Valid; consumer: Container.Consumer } | undefined;
 };
 
 /** What one track holds in the clock. @internal */
@@ -317,6 +321,7 @@ export class Clock {
 		this.epoch.update((epoch) => epoch + 1);
 		this.floor = undefined;
 		this.owner = undefined;
+		if (this.#pacing !== "manual") this.#pacing = "steady";
 		this.phase.set(this.out.buffered.peek() ? "starting" : "idle");
 		this.out.reference.set(undefined);
 	}
@@ -338,13 +343,45 @@ export class Clock {
 		return this.floor !== undefined && timestamp.asMillis() < this.floor;
 	}
 
-	now(): Duration | undefined {
-		const position = this.position();
-		// Media time is nonnegative, so a playhead before the first frame's turn reads as zero.
-		return position === undefined ? undefined : Duration.millis(Math.max(0, position));
+	// Only presentation eases into a higher target. Audio needs the full output lead from
+	// its first read, and subscriptions and buffer sizes must follow the target immediately.
+	#pacing: "manual" | "steady" | { at: number; from: number } = "manual";
+
+	setDelay(delay: Duration, auto: boolean): void {
+		const previous = this.out.delay.peek();
+		if (auto && this.#pacing !== "manual" && previous.eq(delay)) return;
+		const at = wall();
+		const from = this.#presentation(at);
+		// Bound the whole outstanding rise, including a series of smaller increases.
+		this.#pacing =
+			auto &&
+			this.#pacing !== "manual" &&
+			this.phase.peek() === "playing" &&
+			this.out.reference.peek() !== undefined &&
+			!previous.isZero() &&
+			delay.gt(previous) &&
+			delay.asMillis() - from <= STRETCH.asMillis()
+				? { at, from }
+				: auto
+					? "steady"
+					: "manual";
+		this.out.delay.set(delay);
 	}
 
-	// The media time due now in milliseconds, negative before media zero's turn.
+	#presentation(at: number): number {
+		const target = this.out.delay.peek().asMillis();
+		const pacing = this.#pacing;
+		return typeof pacing === "string" ? target : Math.min(target, pacing.from + (at - pacing.at) * CAP);
+	}
+
+	now(): Duration | undefined {
+		const reference = this.out.reference.peek();
+		if (reference === undefined || !this.playing.peek()) return undefined;
+		const at = wall();
+		return Duration.millis(Math.max(0, at - reference - this.#presentation(at)));
+	}
+
+	// The audio target in milliseconds, negative before media zero's turn.
 	position(): number | undefined {
 		if (!this.playing.peek()) return undefined;
 		const reference = this.out.reference.peek();
@@ -376,7 +413,14 @@ export class Clock {
 			}
 
 			// NOTE: This function runs in parallel for each frame.
-			const sleep = reference + timestamp.asMillis() - wall() + this.out.delay.peek().asMillis();
+			const at = wall();
+			const remaining = reference + timestamp.asMillis() - at;
+			// The playhead runs at 1 - CAP until the target catches it, then at real time.
+			// Whichever line reaches this frame first gives its deadline, even across the bend.
+			const sleep = Math.min(
+				remaining + this.out.delay.peek().asMillis(),
+				(remaining + this.#presentation(at)) / (1 - CAP),
+			);
 
 			// Skip the timer for small sleeps; the host's timer resolution (~4ms) would overshoot.
 			if (sleep < 5) return true;
@@ -428,6 +472,15 @@ export class Track {
 		this.#clock = clock;
 		this.#part = { props, epoch: new Signal(0) };
 		clock.parts.update((parts) => [...parts, this.#part]);
+	}
+
+	/** An active sibling on this same media path can seed a first subscription. @internal */
+	predecessor(path: Path.Valid): Container.Consumer | undefined {
+		for (const part of this.#clock.parts.peek()) {
+			if (part === this.#part) continue;
+			const active = part.props.active?.();
+			if (active?.path === path) return active.consumer;
+		}
 	}
 
 	/** Fold a received frame into the clock and report whether it arrived too late for its turn. */
@@ -577,7 +630,7 @@ export class Sync {
 			delay = delay.min(DELAY_MAX);
 		}
 
-		this.#clock.out.delay.set(delay);
+		this.#clock.setDelay(delay, mode === "auto");
 	}
 
 	/**
@@ -598,8 +651,8 @@ export class Sync {
 	}
 
 	/**
-	 * {@link Sync.now} in milliseconds, negative rather than zero before media time zero's turn, as
-	 * when an opening waits for its output to sound it.
+	 * Audio's target position in milliseconds, including the whole delay during a presentation rise.
+	 * Negative before the opening is due.
 	 * @internal
 	 */
 	position(): number | undefined {
