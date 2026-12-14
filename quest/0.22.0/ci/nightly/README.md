@@ -634,7 +634,7 @@ Triaged 2026-12-03 (maintainer, /quest-plan), the signal-only jobs of Nightly
 unowned. Decided (maintainer): ✅ one child per regression in this epic (rejected: drill only; one bench quest for all
 four crates; Drop).
 
-- `Nightly (Rust supplemental benchmarks)`: [moq-hls include lookups](/quest/0.22.0/ci/nightly/hls-include-lookup.md),
+- `Nightly (Rust supplemental benchmarks)`: moq-hls include lookups (fixed by [moq-dev/moq#11613](https://github.com/moq-dev/moq/pull/11613)),
   `moq-e2ee` protection (accepted 2026-12-10 with no owner as the per-group and per-datagram-run key derivation
   `moq-e2ee-01` requires ([moq-dev/moq#10184](https://github.com/moq-dev/moq/pull/10184)) plus a more realistic
   datagram bench, measured in [moq-dev/moq#11058](https://github.com/moq-dev/moq/pull/11058); the crate and bench leave
