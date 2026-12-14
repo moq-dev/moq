@@ -143,6 +143,8 @@ pub struct Broadcaster {
 	clock: kio::clock::Clock,
 	/// Shared by every clone; its drop with the last one ends the catalog watcher.
 	_guard: Arc<Guard>,
+	/// Direct callers watch for takeover here. The server already follows the path for routing.
+	_takeover: Option<Arc<driver::Owner>>,
 	/// Held while this handle or a clone of it lives, for whoever handed it out.
 	_lease: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
@@ -151,8 +153,22 @@ pub struct Broadcaster {
 struct Guard {
 	renditions: renditions::Producer,
 	include: Option<include::Producer>,
-	/// Ends the catalog watcher when dropped, or when [`replaced`](Broadcaster::replaced) takes it.
+	/// Ends the catalog watcher when dropped, or when [`replaced`](Self::replaced) takes it.
 	watcher: Mutex<Option<driver::Owner>>,
+}
+
+impl Guard {
+	/// End every playlist and recording cursor at the segments listed now, because another
+	/// publisher run took the broadcast over, and stop following this one's catalog and media.
+	/// The replaced publisher may keep sending, so nothing else would end them.
+	fn replaced(&self) {
+		let watcher = self.watcher.lock().unwrap().take();
+		drop(watcher);
+		self.renditions.cut();
+		if let Some(include) = &self.include {
+			include.clear();
+		}
+	}
 }
 
 impl Drop for Guard {
@@ -184,10 +200,46 @@ impl Broadcaster {
 	/// [`Driver`] runs.
 	///
 	/// It holds the broadcast `source` holds now for good, since its URLs name that identity.
+	/// When another identity takes over the path, recordings drain the segments already listed
+	/// and end, even if the original publisher stays online.
 	/// On a cold on-demand path, resolve the job's broadcast first, as [`Server`](crate::Server)
 	/// does, or follow the path and start one per identity, rather than hand it a claim's.
 	pub fn new(source: moq_mux::Source, config: Config) -> (Self, Driver) {
-		Self::start(source, config, None, None)
+		let identities = source.identities();
+		let (mut broadcaster, mut driver) = Self::start(source, config, None, None);
+		// Keep watching even after a clean catalog end: media can still be flowing.
+		let mut identities = match identities {
+			Ok(identities) => identities,
+			Err(err) => {
+				drop(broadcaster._guard.watcher.lock().unwrap().take());
+				broadcaster.renditions.finish(Err(err.into()));
+				return (broadcaster, driver);
+			}
+		};
+		let held = broadcaster.broadcast.clone();
+		let guard = Arc::downgrade(&broadcaster._guard);
+		broadcaster._takeover = Some(Arc::new(driver.lead(move |waiter: &kio::Waiter| {
+			if held.poll_closed(waiter).is_ready() {
+				return Poll::Ready(());
+			}
+			let mut failed = false;
+			loop {
+				match ready!(identities.poll_next(waiter)) {
+					Ok(Some(next)) if !held.is_clone(&next) => {
+						if let Some(guard) = guard.upgrade() {
+							guard.replaced();
+						}
+						return Poll::Ready(());
+					}
+					Ok(_) => failed = false,
+					// A refusal waits for a route change on the next poll. A closed origin
+					// keeps returning an error immediately.
+					Err(_) if failed => return Poll::Ready(()),
+					Err(_) => failed = true,
+				}
+			}
+		})));
+		(broadcaster, driver)
 	}
 
 	/// [`new`](Self::new), reading includes from `origin` when given and reusing an already-started
@@ -222,6 +274,7 @@ impl Broadcaster {
 		let broadcaster = Self {
 			broadcast,
 			token,
+			_takeover: None,
 			_guard: Arc::new(Guard {
 				renditions: renditions.clone(),
 				include: include.clone(),
@@ -544,20 +597,9 @@ impl Broadcaster {
 		}
 	}
 
-	/// End every playlist and recording cursor at the segments listed now, because another
-	/// publisher run took the broadcast over, and stop following this one's catalog and media.
-	/// The replaced publisher may keep sending, so nothing else would end them.
-	#[cfg_attr(
-		not(feature = "server"),
-		allow(dead_code, reason = "only the `server` feature follows takeovers")
-	)]
+	#[cfg(any(feature = "server", test))]
 	pub(crate) fn replaced(&self) {
-		let watcher = self._guard.watcher.lock().unwrap().take();
-		drop(watcher);
-		self.renditions.cut();
-		if let Some(include) = &self.include {
-			include.clear();
-		}
+		self._guard.replaced();
 	}
 
 	/// Whether the current catalog contains no servable renditions (serve path).
@@ -2209,6 +2251,40 @@ mod tests {
 			rendition.media_playlist(None).unwrap().is_none(),
 			"clearing the generation is a change too"
 		);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_direct_recording_ends_at_what_it_listed_on_takeover() {
+		let origin = produce_origin();
+		let old = origin.route("live", Default::default()).unwrap();
+		let (_catalog, mut media) = publish_vp8(&mut old.broadcast().clone(), video_config());
+		let (broadcaster, driver) = Broadcaster::new(crate::resolved(&origin, "live").await, Config::default());
+		tokio::spawn(driver.run());
+		let mut events = broadcaster.renditions();
+		let Some(renditions::Event::Added(rendition)) = events.next().await.unwrap() else {
+			panic!("expected the video rendition");
+		};
+		until_listed(&rendition, 2).await;
+		let mut segments = rendition.segments();
+
+		let _new = origin.route("live", Default::default()).unwrap();
+		kio::clock::timeout(Duration::from_secs(5), async {
+			while events.next().await.unwrap().is_some() {}
+		})
+		.await
+		.expect("takeover ends the rendition set");
+
+		// The original publisher keeps sending, but its unlisted tail stays out of the recording.
+		for micros in [6_000_000, 8_000_000, 10_000_000] {
+			media.write(vp8_frame(micros, true)).unwrap();
+		}
+		for expected in [0, 1] {
+			let segment = segments.next().await.unwrap().expect("listed segment");
+			assert_eq!(segment.segment, expected);
+			assert!(segment.media.is_some());
+		}
+		assert!(segments.next().await.unwrap().is_none());
+		assert!(!broadcaster.is_closed());
 	}
 
 	// A replaced identity's ended playlists keep their URLs: a generation set after the cut would
