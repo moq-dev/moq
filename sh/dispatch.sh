@@ -244,7 +244,7 @@ carla_bridge_scope() {
         {
             cargo metadata --no-deps --format-version 1 --manifest-path demo/carla/bridge/Cargo.toml
             cargo metadata --no-deps --format-version 1
-        } | jq -rs '
+        } | jq --binary -rs '
             (.[1].workspace_root + "/") as $root
             | (.[1].packages | map({key: (.manifest_path | rtrimstr("/Cargo.toml")), value: [.dependencies[] | select(.kind != "dev") | .path // empty]}) | from_entries) as $deps
             | def close: (. + [.[] | $deps[.][]?] | unique) as $next | if $next == . then . else $next | close end;

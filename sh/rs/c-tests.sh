@@ -43,7 +43,7 @@ else
     # stale copy or nothing. Replays the build above from cache, so it costs a
     # process, not a compile.
     log=$(cargo build --locked -p libmoq --features openh264 --message-format=json)
-    lib=$(jq -r 'select(.reason == "compiler-artifact") | .filenames[] | select(endswith("/libmoq.a"))' <<<"$log" | tail -1)
+    lib=$(jq --binary -r 'select(.reason == "compiler-artifact") | .filenames[] | select(endswith("/libmoq.a"))' <<<"$log" | tail -1)
     if [ -z "$lib" ]; then
         echo "cargo reported no libmoq.a for libmoq" >&2
         exit 1
@@ -51,7 +51,7 @@ else
     profile=$(dirname "$lib")
 fi
 # rs/libmoq/build.rs writes the header into its OUT_DIR.
-out_dir=$(jq -r 'select(.reason == "build-script-executed") | select(.package_id | test("/libmoq#")) | .out_dir' <<<"$log" | tail -1)
+out_dir=$(jq --binary -r 'select(.reason == "build-script-executed") | select(.package_id | test("/libmoq#")) | .out_dir' <<<"$log" | tail -1)
 include="$out_dir/include"
 if [ -z "$out_dir" ] || [ ! -f "$include/moq.h" ]; then
     echo "cargo reported no generated moq.h for libmoq" >&2

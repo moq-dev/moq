@@ -46,7 +46,7 @@ else
         [[ -r "$candidate" ]] && egl_vendor=$candidate && break
     done
     [[ -n "$egl_vendor" ]] || fail 'missing the NVIDIA EGL vendor manifest glvnd/egl_vendor.d/10_nvidia.json'
-    egl_lib=$(jq -er '.ICD.library_path' "$egl_vendor")
+    egl_lib=$(jq --binary -er '.ICD.library_path' "$egl_vendor")
     [[ "$egl_lib" == /* ]] || egl_lib=$host_lib/$egl_lib
     [[ -r "$egl_lib" ]] || fail "missing NVIDIA EGL driver $egl_lib"
     loaded+=("$egl_lib")
@@ -60,7 +60,7 @@ for library in libcuda.so.1 libnvcuvid.so.1 libnvidia-encode.so.1 libnvidia-ptxj
 done
 
 [[ -r "$icd" ]] || fail "missing NVIDIA Vulkan ICD at $icd"
-icd_lib=$(jq -er '.ICD.library_path' "$icd")
+icd_lib=$(jq --binary -er '.ICD.library_path' "$icd")
 case "$icd_lib" in
     /*) icd_path=$icd_lib ;;
     */*) icd_path=${icd%/*}/$icd_lib ;;

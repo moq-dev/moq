@@ -84,7 +84,7 @@ strip c "$work"/c/*/include/moq.h "$out/baseline/moq.h"
 
 # libmoq's build script writes the header into its OUT_DIR, which `cargo check` runs.
 c_out=$(cargo check --locked -p libmoq --message-format=json |
-    jq -r 'select(.reason == "build-script-executed") | select(.package_id | test("/libmoq#")) | .out_dir' | tail -1)
+    jq --binary -r 'select(.reason == "build-script-executed") | select(.package_id | test("/libmoq#")) | .out_dir' | tail -1)
 if [[ -z "$c_out" || ! -f "$c_out/include/moq.h" ]]; then
     echo "cargo check -p libmoq wrote no moq.h" >&2
     exit 1
@@ -97,7 +97,7 @@ mkdir -p "$work/ffi"
 asset "$ffi_tag" 'moq-ffi-default-*-x86_64-unknown-linux-gnu.tar.gz' "$work/ffi/moq-ffi.tar.gz"
 tar -xzf "$work/ffi/moq-ffi.tar.gz" -C "$work/ffi" lib/libmoq_ffi.so
 lib=$(cargo build-ffi --lib --message-format=json |
-    jq -r 'select(.reason == "compiler-artifact" and .target.name == "moq_ffi") | .filenames[] | select(test("\\.(so|dylib)$"))' | tail -1)
+    jq --binary -r 'select(.reason == "compiler-artifact" and .target.name == "moq_ffi") | .filenames[] | select(test("\\.(so|dylib)$"))' | tail -1)
 if [[ -z "$lib" ]]; then
     echo "cargo build -p moq-ffi produced no shared library" >&2
     exit 1

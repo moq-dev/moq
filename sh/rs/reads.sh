@@ -45,7 +45,7 @@ awk '
     }
     { prev = $0 }
 ' $files |
-    jq -rRs --arg crates "$crates" --arg manifests "$manifests" '
+    jq --binary -rRs --arg crates "$crates" --arg manifests "$manifests" '
     def resolve: reduce split("/")[] as $s ([];
         if $s == ".." then .[:-1] elif $s == "." or $s == "" then . else . + [$s] end) | join("/");
     ($crates | split("\n") | map(select(. != ""))) as $crates
