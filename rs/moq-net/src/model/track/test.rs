@@ -24082,6 +24082,11 @@ fn a_stale_run_from_a_hole_settles_its_part_in_a_later_range() {
 	producer.give_up(5..12, Hole::stale(budget));
 	let waiter = kio::Waiter::noop();
 	assert_eq!(reader.poll_drop(&waiter), Poll::Ready((10..12, Hole::stale(budget))));
+	assert_eq!(reader.next_settled_drop(5..10, &waiter), Poll::Ready(None));
+	assert_eq!(
+		reader.next_settled_drop(5..12, &waiter),
+		Poll::Ready(Some((10..12, Hole::stale(budget))))
+	);
 }
 
 /// A wider coverage settling a received stale run wholly below a reader's floor owes
