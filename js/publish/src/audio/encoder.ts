@@ -83,9 +83,9 @@ export type EncoderInput = {
 	// Whether to serve this rendition. Defaults to true. When false it stops taking capture, ending the
 	// epoch, but stays in the catalog with `enabled: false` and its last config, and stays registered so a
 	// subscriber still gets an idle track. Audio retained before the disable stays too: a subscriber
-	// still gets it encoded, and it expires on the broadcast's `maxAge`. The codec stays configured, so
-	// re-enabling resumes at once. For a pause the rendition comes back from, such as push-to-talk, use
-	// `muted` instead, which costs subscribers no catalog update.
+	// still gets it encoded, and it expires on the broadcast's `maxAge`. Opus stays configured. AAC
+	// finishes outstanding chunks and restarts, discarding the last priming interval of audio.
+	// For push-to-talk, use `muted` instead, which costs subscribers no catalog update.
 	enabled: Getter<boolean>;
 
 	// The broadcast to register the rendition on. Undefined resolves the config but has nowhere to publish.
