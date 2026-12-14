@@ -214,7 +214,8 @@ struct Reader {
 
 impl Consumer {
 	/// Subscribe to `name` in `broadcast`, decoding it per the catalog entry.
-	/// Errors if the rendition's codec is not supported by a native backend.
+	/// Errors if the rendition's codec is not supported by a native backend
+	/// or if the requested minimum exceeds the track's maximum age.
 	pub async fn new(
 		broadcast: &moq_net::broadcast::Consumer,
 		catalog: &VideoConfig,

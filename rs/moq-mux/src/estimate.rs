@@ -66,6 +66,32 @@ impl Target {
 		Self::new(delay, estimate, floor)
 	}
 
+	/// Seed a replacement on the same path without sharing its media timeline or floor.
+	/// The old rendition keeps playing while a candidate opens, so leave it untouched.
+	pub fn continue_from(&mut self, previous: &Self) {
+		let (Self::Auto(next), Self::Auto(old)) = (self, previous) else {
+			return;
+		};
+		next.histogram = old.histogram;
+		next.prior = old.prior;
+		if old.origin.is_some() {
+			// Close the partial interval against the old join, including a stall
+			// the switch may itself have been triggered by.
+			next.stall = old.stall;
+			next.pending = old.pending;
+			next.due = old.due;
+			next.late = old.late;
+			if old.joining() {
+				next.pending += 1.0;
+			} else {
+				next.close(old.bucket());
+			}
+			next.settle();
+			next.due = f64::INFINITY;
+			next.late = f64::NEG_INFINITY;
+		}
+	}
+
 	/// The playout target, without the encoder offset.
 	pub fn delay(&self) -> Duration {
 		match self {
@@ -324,6 +350,7 @@ impl History {
 }
 
 /// Frames stuck behind one outage across several intervals, folded as one observation.
+#[derive(Clone, Copy)]
 struct Stall {
 	/// The bucket of the largest delay seen.
 	bucket: usize,
@@ -464,7 +491,7 @@ impl Estimator {
 			self.pending += 1.0;
 		} else {
 			self.open = false;
-			self.close(((self.peak / BUCKET).floor() as usize).min(BUCKETS - 1));
+			self.close(self.bucket());
 		}
 
 		if resumed {
@@ -499,6 +526,10 @@ impl Estimator {
 			self.due = self.due.min(arrival - delay);
 			self.late = self.late.max(arrival);
 		}
+	}
+
+	fn bucket(&self) -> usize {
+		((self.peak / BUCKET).floor() as usize).min(BUCKETS - 1)
 	}
 
 	/// Folds the interval that just ended. One whose stalled frames were due before the

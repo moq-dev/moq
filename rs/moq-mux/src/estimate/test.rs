@@ -140,3 +140,21 @@ fn the_history_is_capped() {
 	assert_eq!(estimator.history.ring.len(), MAX_HISTORY);
 	assert!(estimator.target().is_finite());
 }
+
+#[test]
+fn replacement_folds_the_outgoing_stall_but_restarts_media_time() {
+	let mut old = Target::new(Duration::ZERO, true, None);
+	old.observe(0.0, 0.0);
+	old.observe(900.0, 100.0);
+	let mut next = Target::new(Duration::ZERO, true, None);
+	next.continue_from(&old);
+	assert_eq!(next.millis(), 820.0);
+	assert!(old.millis() < next.millis());
+	// The successor measures a fresh timeline. The old target remains usable.
+	next.observe(0.0, 0.0);
+	next.observe(500.0, 500.0);
+	assert_eq!(next.millis(), 820.0);
+	let mut cold = Target::new(Duration::ZERO, true, Some(Duration::from_secs(1)));
+	cold.continue_from(&old);
+	assert_eq!(cold.millis(), 1000.0);
+}

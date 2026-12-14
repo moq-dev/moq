@@ -17,6 +17,7 @@ use super::playback::{Half, Kind, Playback, Running, Switch, Track, joined};
 use super::timeline::Playhead;
 use super::video::Video;
 use super::window::Event;
+use moq_mux::estimate::Target;
 use moq_mux::sync::Producer as Presentation;
 
 /// How much longer than the speaker holds to wait for it to drain. A device that
@@ -136,6 +137,8 @@ impl<O: Output> Media<O> {
 		// replaced lets go: the presentation clock keeps one track per kind, and the old one's
 		// release would clear the new one's.
 		let video_clock = Arc::new(tokio::sync::Mutex::new(()));
+		// Keep only the last promoted rendition, even if it ends before its successor opens.
+		let mut previous_video = None;
 		// Shared by an audio rendition and the retired tails still playing beside
 		// it, so their sinks mix on one stream: a second stream on an exclusive
 		// device would fail to open. Released once none of them is left; the
@@ -289,6 +292,8 @@ impl<O: Output> Media<O> {
 								demand.hold(&self.args, playback.latest().and_then(|snapshot| snapshot.video.renditions.get(&demand.name)).and_then(|config| config.delay));
 								let (first, track, decoder) = (ready.first, ready.track, ready.decoder);
 								let clock = video_clock.clone();
+								let target = kio::Lock::new(ready.target);
+								previous_video = Some((ready.reference.clone(), target.clone()));
 								tasks.spawn(async move {
 									// The task it replaces is stopped as this starts, so this waits only
 									// for that task to let go of the video clock.
@@ -296,7 +301,7 @@ impl<O: Output> Media<O> {
 										clock = clock.lock_owned() => clock,
 										_ = &mut stopped => return (Kind::Video, task, Ok((false, None))),
 									};
-									let result = until_stopped(player.resume(Some(first), track, decoder, ready.target), stopped).await;
+									let result = until_stopped(player.resume(Some(first), track, decoder, target), stopped).await;
 									// Its hold on the video clock went with `resume`.
 									drop(clock);
 									(Kind::Video, task, result.map(|(finished, _)| (finished, None)))
@@ -617,8 +622,14 @@ impl<O: Output> Media<O> {
 					{
 						// Replaces one still opening, which the newer snapshot or viewport overrides.
 						let candidates = Arc::new(Mutex::new(candidates));
-						let future =
-							self.open_video(&source, snapshot.video.clone(), available, turning, candidates.clone());
+						let future = self.open_video(
+							&source,
+							snapshot.video.clone(),
+							available,
+							turning,
+							candidates.clone(),
+							previous_video.clone(),
+						);
 						video.open(Opening {
 							candidates,
 							future: Box::pin(future),
@@ -676,12 +687,14 @@ impl<O: Output> Media<O> {
 		available: Vec<VideoCandidate>,
 		turning: bool,
 		order: Order<hang::catalog::VideoConfig>,
+		previous: Option<(Track, kio::Lock<Target>)>,
 	) -> Opened<VideoReady> {
 		let render = self.output.render().await;
 		let orientation = *self.viewport.borrow();
 		let arranged = arrange(&video, available, orientation, turning);
 		order.lock().unwrap().clone_from(&arranged);
 		let video = &video;
+		let previous = previous.as_ref();
 		open_first(
 			source,
 			"video",
@@ -697,7 +710,12 @@ impl<O: Output> Media<O> {
 				// Nothing older than the playhead is worth presenting, so the delay
 				// doubles as the staleness budget on the wire.
 				let fixed = self.args.fixed_delay();
-				let mut target = moq_mux::estimate::Target::video(fixed.unwrap_or_default(), fixed.is_none(), &config);
+				let mut target = Target::video(fixed.unwrap_or_default(), fixed.is_none(), &config);
+				if let Some((path, outgoing)) = previous
+					&& path.same_broadcast(&reference)
+				{
+					target.continue_from(&outgoing.lock());
+				}
 				let initial = target.playout(config.delay);
 				let delay = moq_mux::container::Delay {
 					min: Some(initial),
@@ -979,7 +997,7 @@ struct Opened<T> {
 
 /// A video rendition subscribed, answering, and with its decoder open, ready to play.
 struct VideoReady {
-	target: moq_mux::estimate::Target,
+	target: Target,
 	name: String,
 	/// How it is shown.
 	shape: Option<Orientation>,

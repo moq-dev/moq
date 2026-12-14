@@ -260,9 +260,12 @@ backend, or Linux without DMA-BUF import). `capture::Config::output` makes the s
 for captured frames. `decode::Config::scale_hint` asks a decoder with a hardware scaler
 (NVDEC) to emit that size; it is a hint, so check `Frame::size` and use
 `Frame::resize` for the exact size. `decode::Consumer` takes `decode::Options`,
-which pairs that config with the subscription's `start` and `delay`: a
-`decode::Delay` whose `min` is your playout delay, where a cold join starts, and
-whose `max` is how far behind the live edge a stalled group may fall. Its
+which pairs that config with the subscription's `start` and `delay`: the
+`min` floors the playout target and `max` limits how far behind live a stalled
+group may fall. A `Start::Latest` join reaches back by the target, initially
+100 ms or the floor if higher. Read the target with `Consumer::delay()`, or
+set `estimate = false` to hold `min` exactly (zero if omitted). A minimum
+above the track's maximum age is refused. The subscription's
 `priority` (hang's video priority by default) orders the track against others on
 the session under congestion, and `decode::Consumer::set_priority` moves it in place.
 `decode::Consumer::arrival` reports when the access unit behind the latest picture
