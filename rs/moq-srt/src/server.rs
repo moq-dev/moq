@@ -14,6 +14,11 @@
 //!   [`Play::reject`]. This is the egress path: a player (VLC, ffmpeg) pulls
 //!   `srt://host:port?streamid=#!::r=<broadcast>,m=request`.
 //!
+//! Either `accept` runs the SRT handshake and then the session in one future. To learn the
+//! handshake's outcome first (an embedder that admits or meters sessions needs it before the
+//! session runs), call [`Publish::handshake`] / [`Play::handshake`] instead, which resolve
+//! before any media flows, then [`Published::serve`] / [`Played::serve`] the session.
+//!
 //! This mirrors `moq-tokio`'s `Server` / `Request`, so the gateway stays
 //! unopinionated about auth: the embedder (e.g. a relay verifying the stream id
 //! as a JWT) owns that policy.
@@ -21,16 +26,20 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use futures::{SinkExt, Stream, StreamExt};
+use futures::{Stream, StreamExt};
+use kodecs_srt::access::{
+	AccessControlList, ConnectionMode, CoreRejectReason, RejectReason, ServerRejectReason, StandardAccessControlEntry,
+};
+use kodecs_srt::options::{MediaDirection, SocketOptions};
+use kodecs_srt::statistics::SocketStatistics;
 use moq_mux::container::Frame;
 use moq_net::clock::Instant;
 use moq_net::origin;
 use moq_net::transport::Wire;
-use srt_tokio::access::{AccessControlList, ConnectionMode, RejectReason, StandardAccessControlEntry};
-use srt_tokio::options::{KeySize, PacketCount, SocketOptions, StreamId};
-use srt_tokio::{ConnectionRequest, SocketStatistics, SrtIncoming, SrtListener, SrtSocket};
+use tokio::sync::watch;
 
-use crate::{Error, Passphrase, Program, Result};
+use crate::srt::{Connection, Incoming, Listener};
+use crate::{Passphrase, Program, Refused, Result};
 
 /// Why an SRT publish or subscribe was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,14 +56,15 @@ pub enum Reject {
 }
 
 impl Reject {
+	/// libsrt's predefined rejection for each, which a libsrt caller reports as 1401, 1403,
+	/// 1503, or 1400 (2401, 2403, 2503, or 2400 on the wire, which adds 1000 to every reason).
 	fn reason(self) -> RejectReason {
-		let code = match self {
-			Self::Unauthorized => 1401,
-			Self::Forbidden => 1403,
-			Self::Unavailable => 1503,
-			Self::BadRequest => 1400,
-		};
-		RejectReason::CoreUnrecognized(code)
+		RejectReason::Server(match self {
+			Self::Unauthorized => ServerRejectReason::Unauthorized,
+			Self::Forbidden => ServerRejectReason::Forbidden,
+			Self::Unavailable => ServerRejectReason::Down,
+			Self::BadRequest => ServerRejectReason::BadRequest,
+		})
 	}
 }
 
@@ -138,29 +148,25 @@ impl Egress {
 	}
 }
 
-/// Match libsrt's standard send-buffer window.
-const SRT_BUFFER_PACKETS: PacketCount = PacketCount(8192);
-
-/// How often a connection reports its statistics, and so how stale its [`Wire`] counts run.
-/// srt-protocol drops the final report when a connection closes, so this also bounds the
-/// bytes of a connection's last moments that go uncounted; 200 ms is the shortest it accepts.
+/// How often a connection reports its statistics, and so how stale its [`Wire`] counts run
+/// until it ends and reports the rest.
 const STATISTICS_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Size the sender's buffer, and report statistics often enough for [`track`].
-///
-/// srt-tokio defaults its sender to only 32 packets, so one large keyframe can
-/// evict an unsent packet and wedge its send queue behind the missing sequence
-/// number.
-pub(crate) fn configure(options: &mut SocketOptions) {
-	options.sender.buffer_size = SRT_BUFFER_PACKETS * options.session.max_segment_size;
+/// The options a [`Server`] listens and a [`Client`](crate::Client) calls with: `latency` both
+/// ways, and statistics often enough for [`track`].
+pub(crate) fn options(latency: Duration) -> SocketOptions {
+	let mut options = SocketOptions::default();
+	options.sender.peer_latency = latency;
+	options.receiver.latency = latency;
 	options.session.statistics_interval = STATISTICS_INTERVAL;
+	options
 }
 
-/// The IPv4 and UDP header bytes srt-protocol adds to every packet it counts, whatever the
+/// The IPv4 and UDP header bytes kodecs-srt adds to every packet it counts, whatever the
 /// address family, so subtracting them leaves the SRT packet.
 const IP_UDP_HEADERS: u64 = 20 + 8;
 
-/// A cumulative byte count of SRT packets, without the IP and UDP headers srt-protocol estimates.
+/// A cumulative byte count of SRT packets, without the IP and UDP headers kodecs-srt estimates.
 fn srt_bytes(all_bytes: u64, packets: u64) -> u64 {
 	all_bytes.saturating_sub(packets.saturating_mul(IP_UDP_HEADERS))
 }
@@ -170,8 +176,18 @@ fn srt_bytes(all_bytes: u64, packets: u64) -> u64 {
 ///
 /// The task holds only the report stream, which ends with the connection, so it outlives
 /// neither the socket nor the wait for the last report.
-pub(crate) fn track(socket: &mut SrtSocket, wire: Wire) -> tokio::task::JoinHandle<()> {
-	tokio::spawn(record(socket.statistics().clone(), wire))
+pub(crate) fn track(socket: &Connection, wire: Wire) -> tokio::task::JoinHandle<()> {
+	tokio::spawn(record(reports(socket.statistics()), wire))
+}
+
+/// Each report a connection's statistics take, ending with the connection's final one.
+fn reports(statistics: watch::Receiver<SocketStatistics>) -> impl Stream<Item = SocketStatistics> + Unpin {
+	Box::pin(futures::stream::unfold(statistics, |mut statistics| async move {
+		// Yields a report sent just before the connection ended, then the end.
+		statistics.changed().await.ok()?;
+		let report = statistics.borrow_and_update().clone();
+		Some((report, statistics))
+	}))
 }
 
 /// Run `serve`, which owns the socket and drops it, then wait for `tracking` to apply the
@@ -198,11 +214,8 @@ async fn record(mut reports: impl Stream<Item = SocketStatistics> + Unpin, wire:
 /// Each [`Request`] is produced before the SRT handshake is finalized, so the
 /// caller can authorize (and pick the broadcast path) before any media flows.
 pub struct Server {
-	/// Held to keep the listener (and its UDP socket) alive for the server's lifetime.
-	_listener: SrtListener,
-	incoming: SrtIncoming,
-	local_addr: SocketAddr,
-	/// The negotiated SRT receive latency, reused as the egress delay (at least a
+	listener: Listener,
+	/// The configured SRT receive latency, reused as the egress delay (at least a
 	/// second) on each [`Play`] (see [`crate::ts::Subscriber::new`]).
 	latency: Duration,
 }
@@ -212,32 +225,13 @@ impl Server {
 	/// `config` says.
 	pub async fn bind(addr: SocketAddr, config: Config) -> Result<Self> {
 		let Config { latency } = config;
-
-		// srt-tokio refuses to listen on port 0 and never reports the port it bound,
-		// so bind the UDP socket first (with srt-tokio's own buffer sizing) and hand
-		// it over under its resolved address.
-		let mut options = SocketOptions::default();
-		options.connect.local = addr;
-		let socket = srt_tokio::bind_socket(&options).await?;
-		let local_addr = socket.local_addr()?;
-
-		let (listener, incoming) = SrtListener::builder()
-			.socket(socket)
-			.latency(latency)
-			.set(configure)
-			.bind(local_addr)
-			.await?;
-		Ok(Self {
-			_listener: listener,
-			incoming,
-			local_addr,
-			latency,
-		})
+		let listener = Listener::bind(addr, options(latency)).await?;
+		Ok(Self { listener, latency })
 	}
 
 	/// The address the listener is bound to, with any `:0` port resolved.
 	pub fn local_addr(&self) -> SocketAddr {
-		self.local_addr
+		self.listener.local_addr()
 	}
 
 	/// Wait for the next connection that wants to publish or play.
@@ -247,15 +241,17 @@ impl Server {
 	/// actionable. Returns `None` only if the listener stops accepting (it
 	/// currently never does).
 	pub async fn accept(&mut self) -> Option<Request> {
-		while let Some(request) = self.incoming.incoming().next().await {
+		while let Some(request) = self.listener.accept().await {
 			let peer = request.remote();
 			let Some((resource, mode)) = parse_stream_id(request.stream_id()) else {
-				tracing::warn!(%peer, stream_id = ?request.stream_id(), "rejecting SRT: no usable stream id");
-				reject_log(request, Reject::BadRequest, peer).await;
+				// The stream id is where encoders put their token (`#!::m=publish,jwt=...`), so log
+				// only its length: the embedder redacts what it logs from the `Request`.
+				tracing::warn!(%peer, stream_id_len = ?request.stream_id().map(str::len), "rejecting SRT: no usable stream id");
+				reject_log(request, Reject::BadRequest, peer);
 				continue;
 			};
 
-			let stream_id = request.stream_id().map(|id| id.as_str().to_string());
+			let stream_id = request.stream_id().map(str::to_string);
 			let pending = Pending {
 				request,
 				resource,
@@ -278,7 +274,7 @@ impl Server {
 /// Common state behind a pending [`Request`]: the SRT connection plus the
 /// routing info parsed from its stream id.
 struct Pending {
-	request: ConnectionRequest,
+	request: Incoming,
 	/// The resource name to route on: the stream id's `r=` value, or the raw
 	/// stream id when it carries no access-control list.
 	resource: String,
@@ -291,25 +287,23 @@ struct Pending {
 }
 
 impl Pending {
-	/// Complete the handshake, encrypting with `passphrase` when there is one. Fails, and the
-	/// caller is refused, when the caller's encryption does not match.
-	async fn accept(self, passphrase: Option<&Passphrase>) -> Result<SrtSocket> {
-		let key_size = self.request.key_size();
-		let keys = match passphrase {
-			Some(passphrase) => Some(passphrase.key_settings(key_size)),
-			// srt-protocol panics accepting an encrypted caller without a passphrase, so one that
-			// advertises its key size is refused here. A caller advertising none (libsrt without
-			// `pbkeylen`) is indistinguishable from a plaintext one until the panic.
-			None if key_size != KeySize::Unspecified => {
-				let unsecure = RejectReason::Core(srt_protocol::packet::CoreRejectReason::Unsecure);
-				if let Err(err) = self.request.reject(unsecure).await {
-					tracing::debug!(peer = %self.peer, %err, "failed to send SRT rejection");
-				}
-				return Err(Error::Encrypted);
-			}
-			None => None,
+	/// Complete the handshake, encrypting with `passphrase` when there is one, for a connection
+	/// that carries media `direction` from here. kodecs-srt refuses a caller whose encryption does
+	/// not match with libsrt's reason, and this fails with [`Error::Refused`](crate::Error::Refused) naming it.
+	async fn accept(self, passphrase: Option<&Passphrase>, direction: MediaDirection) -> Result<Connection> {
+		let keys = passphrase.map(|passphrase| passphrase.key_settings(direction));
+		let reason = match self.request.accept(keys).await? {
+			Ok(connection) => return Ok(connection),
+			Err(reason) => reason,
 		};
-		Ok(self.request.accept(keys).await?)
+		let refused = match reason {
+			RejectReason::Core(CoreRejectReason::BadSecret) => Refused::Passphrase,
+			RejectReason::Core(CoreRejectReason::Unsecure) if passphrase.is_some() => Refused::Unencrypted,
+			RejectReason::Core(CoreRejectReason::Unsecure) => Refused::Encrypted,
+			_ => Refused::Invalid,
+		};
+		tracing::debug!(peer = %self.peer, %reason, "SRT handshake refused");
+		Err(refused.into())
 	}
 }
 
@@ -383,8 +377,56 @@ impl Publish {
 		self.0.peer
 	}
 
-	/// Accept the publish: announce the [`Import`]'s broadcast in its publisher and pump the
-	/// connection's MPEG-TS into it, published as its ingest says, until the client disconnects.
+	/// Complete the SRT handshake, encrypting with `passphrase` when there is one, without
+	/// reading any media.
+	///
+	/// Resolves once the caller is connected, or fails with [`Error::Refused`](crate::Error::Refused) when its
+	/// encryption does not match, so an embedder can tell a refused caller from a started
+	/// session before admitting, metering, or logging it. Then [`Published::serve`] the
+	/// session, or drop the handle to close it.
+	///
+	/// A completed handshake proves the caller's keys unwrap with `passphrase`, not that it
+	/// holds the passphrase now: a replayed key exchange completes it too, though without
+	/// the keys it carries the replayer can neither send nor read media.
+	pub async fn handshake(self, passphrase: Option<&Passphrase>) -> Result<Published> {
+		let peer = self.0.peer;
+		let socket = self.0.accept(passphrase, MediaDirection::Receive).await?;
+		Ok(Published {
+			socket,
+			peer,
+			encrypted: passphrase.is_some(),
+		})
+	}
+
+	/// Accept the publish: [`handshake`](Self::handshake) with the [`Import`]'s passphrase,
+	/// then [`serve`](Published::serve) it.
+	pub async fn accept(self, import: Import<'_>) -> Result<()> {
+		self.handshake(import.passphrase.as_ref()).await?.serve(import).await
+	}
+
+	/// Reject the publish with a verdict the client can distinguish on the wire.
+	///
+	/// This hands the verdict to the listener, which sends it even if the [`Server`] has
+	/// since been dropped.
+	pub async fn reject(self, reason: Reject) -> Result<()> {
+		Ok(self.0.request.reject(reason.reason())?)
+	}
+}
+
+/// An SRT publish whose handshake completed, waiting to [`serve`](Self::serve) its media.
+///
+/// Dropping it closes the connection without reading any media.
+pub struct Published {
+	socket: Connection,
+	peer: SocketAddr,
+	encrypted: bool,
+}
+
+impl Published {
+	/// Announce the [`Import`]'s broadcast in its publisher and pump the connection's MPEG-TS
+	/// into it, published as its ingest says, until the client disconnects.
+	///
+	/// The import's passphrase is unused: the handshake already keyed the connection.
 	///
 	/// The publisher is whatever the caller wants the media published into (e.g. a
 	/// relay's shared origin, optionally scoped per the authenticated token). This
@@ -397,33 +439,28 @@ impl Publish {
 	///
 	/// The ingest's max age is unrelated to the SRT receive latency [`Server::bind`]
 	/// negotiates, which is a transport buffer on this hop.
-	pub async fn accept(self, import: Import<'_>) -> Result<()> {
+	pub async fn serve(self, import: Import<'_>) -> Result<()> {
 		let Import {
 			publisher,
 			broadcast,
 			ingest,
 			program,
 			wire,
-			passphrase,
+			passphrase: _,
 		} = import;
-		let peer = self.0.peer;
-		let mut socket = self.0.accept(passphrase.as_ref()).await?;
-		tracing::info!(%peer, path = %broadcast, encrypted = passphrase.is_some(), "SRT publish accepted");
-		let tracking = track(&mut socket, wire);
+		let Self {
+			socket,
+			peer,
+			encrypted,
+		} = self;
+		let latency = socket.settings().recv_tsbpd_latency;
+		tracing::info!(%peer, path = %broadcast, ?latency, encrypted, "SRT publish accepted");
+		let tracking = track(&socket, wire);
 		settled(
 			tracking,
 			serve_publish(publisher, broadcast.as_str(), socket, &ingest, program),
 		)
 		.await
-	}
-
-	/// Reject the publish with a verdict the client can distinguish on the wire.
-	///
-	/// This hands the verdict to the listener rather than sending it: the [`Server`]
-	/// has to outlive the client's handshake, or the packet is never transmitted and
-	/// the client times out instead of learning why it was refused.
-	pub async fn reject(self, reason: Reject) -> Result<()> {
-		Ok(self.0.request.reject(reason.reason()).await?)
 	}
 }
 
@@ -455,18 +492,67 @@ impl Play {
 		self.0.peer
 	}
 
-	/// Accept the play: resolve the [`Export`]'s broadcast in its subscriber, re-mux
-	/// it to MPEG-TS, and stream it down to the caller until either side ends.
+	/// Complete the SRT handshake, encrypting with `passphrase` when there is one, without
+	/// sending any media.
+	///
+	/// As [`Publish::handshake`]: resolves once the caller is connected, or fails with
+	/// [`Error::Refused`](crate::Error::Refused) when its encryption does not match. Then [`Played::serve`] the
+	/// session, or drop the handle to close it.
+	pub async fn handshake(self, passphrase: Option<&Passphrase>) -> Result<Played> {
+		let (peer, latency) = (self.0.peer, self.0.latency);
+		let socket = self.0.accept(passphrase, MediaDirection::Send).await?;
+		Ok(Played {
+			socket,
+			peer,
+			latency,
+			encrypted: passphrase.is_some(),
+		})
+	}
+
+	/// Accept the play: [`handshake`](Self::handshake) with the [`Export`]'s passphrase,
+	/// then [`serve`](Played::serve) it.
+	pub async fn accept(self, export: Export<'_>) -> Result<()> {
+		self.handshake(export.passphrase.as_ref()).await?.serve(export).await
+	}
+
+	/// Reject the play with a verdict the client can distinguish on the wire.
+	///
+	/// As with a publish, the listener sends it even if the [`Server`] has since been dropped.
+	pub async fn reject(self, reason: Reject) -> Result<()> {
+		Ok(self.0.request.reject(reason.reason())?)
+	}
+}
+
+/// An SRT play whose handshake completed, waiting to [`serve`](Self::serve) its media.
+///
+/// Dropping it closes the connection without sending any media.
+pub struct Played {
+	socket: Connection,
+	peer: SocketAddr,
+	/// The SRT receive latency, reused as the egress delay (at least a second).
+	latency: Duration,
+	encrypted: bool,
+}
+
+impl Played {
+	/// Resolve the [`Export`]'s broadcast in its subscriber, re-mux it to MPEG-TS, and stream
+	/// it down to the caller until either side ends.
+	///
+	/// The export's passphrase is unused: the handshake already keyed the connection.
 	///
 	/// Waits for the broadcast to be announced (so a caller may connect before the
 	/// publisher), cancelling cleanly if the caller disconnects first. This future
 	/// resolves when playback ends, so callers usually run it on its own task.
-	pub async fn accept(self, export: Export<'_>) -> Result<()> {
-		let (peer, latency) = (self.0.peer, self.0.latency);
-		let mut socket = self.0.accept(export.passphrase.as_ref()).await?;
-		let tracking = track(&mut socket, export.wire.clone());
-		let encrypted = export.passphrase.is_some();
-		tracing::info!(%peer, path = %export.broadcast, encrypted, "SRT play accepted");
+	pub async fn serve(self, export: Export<'_>) -> Result<()> {
+		let Self {
+			socket,
+			peer,
+			latency,
+			encrypted,
+		} = self;
+		let tracking = track(&socket, export.wire.clone());
+		let send_latency = socket.settings().send_tsbpd_latency;
+		tracing::info!(%peer, path = %export.broadcast, ?send_latency, encrypted, "SRT play accepted");
 		let options = crate::ts::Options {
 			latency,
 			follow: export.follow,
@@ -477,14 +563,6 @@ impl Play {
 			serve_subscribe(export.subscriber, export.broadcast.as_str(), socket, options),
 		)
 		.await
-	}
-
-	/// Reject the play with a verdict the client can distinguish on the wire.
-	///
-	/// As with a publish, the [`Server`] has to outlive the client's handshake for
-	/// the verdict to reach the wire.
-	pub async fn reject(self, reason: Reject) -> Result<()> {
-		Ok(self.0.request.reject(reason.reason()).await?)
 	}
 }
 
@@ -507,8 +585,8 @@ pub struct Import<'a> {
 	/// It holds SRT packet bytes, headers and retransmits included, without IP and UDP.
 	pub wire: Wire,
 	/// The passphrase the connection encrypts with, or `None` (the default) for plaintext.
-	/// A caller whose encryption does not match is refused during the handshake, except an
-	/// encrypted caller advertising no key size accepted with `None` (see the crate docs).
+	/// A caller whose encryption does not match is refused during the handshake. Used by `accept`
+	/// and [`Client`](crate::Client); `serve` after a `handshake` ignores it.
 	pub passphrase: Option<Passphrase>,
 }
 
@@ -549,8 +627,8 @@ pub struct Export<'a> {
 	/// It holds SRT packet bytes, headers and retransmits included, without IP and UDP.
 	pub wire: Wire,
 	/// The passphrase the connection encrypts with, or `None` (the default) for plaintext.
-	/// A caller whose encryption does not match is refused during the handshake, except an
-	/// encrypted caller advertising no key size accepted with `None` (see the crate docs).
+	/// A caller whose encryption does not match is refused during the handshake. Used by `accept`
+	/// and [`Client`](crate::Client); `serve` after a `handshake` ignores it.
 	pub passphrase: Option<Passphrase>,
 }
 
@@ -570,8 +648,8 @@ impl<'a> Export<'a> {
 
 /// Reject a connection request, logging (but not propagating) a send failure.
 /// Used for connections the server drops itself, before they reach the caller.
-async fn reject_log(request: ConnectionRequest, reason: Reject, peer: SocketAddr) {
-	if let Err(err) = request.reject(reason.reason()).await {
+fn reject_log(request: Incoming, reason: Reject, peer: SocketAddr) {
+	if let Err(err) = request.reject(reason.reason()) {
 		tracing::debug!(%peer, %err, "failed to send SRT rejection");
 	}
 }
@@ -581,19 +659,20 @@ async fn reject_log(request: ConnectionRequest, reason: Reject, peer: SocketAddr
 pub(crate) async fn serve_publish(
 	origin: &origin::Producer,
 	path: &str,
-	mut socket: SrtSocket,
+	mut socket: Connection,
 	ingest: &moq_mux::Ingest,
 	program: Option<Program>,
 ) -> Result<()> {
-	use futures::TryStreamExt;
-
 	let mut publisher = crate::ts::Publisher::new(origin, path, ingest.catalog(), program)?;
 
 	// Run the read/feed loop so an error surfaces here instead of unwinding past
 	// the publisher, which would drop it (and its tracks) with a bare Error::Dropped.
 	let result: Result<()> = async {
-		while let Some((_instant, bytes)) = socket.try_next().await? {
-			publisher.feed(bytes)?;
+		while let Some((sent, bytes)) = socket.recv().await {
+			// TSBPD releases a payload one receive latency after the sender sent it. Counting the
+			// clock from the send time keeps that latency out of the broadcast's wall clock.
+			let sent = kio::clock::wall().checked_sub(Instant::now().saturating_duration_since(sent));
+			publisher.feed(bytes, sent)?;
 		}
 		Ok(())
 	}
@@ -601,9 +680,9 @@ pub(crate) async fn serve_publish(
 
 	match result {
 		// The stream ended: serve the finished broadcasts for the linger, so a subscriber
-		// that arrives after the end still gets the tail. srt-tokio ends the stream the same
-		// way for a shutdown and a peer gone silent, so both count as clean here; the
-		// media up to that point is complete either way.
+		// that arrives after the end still gets the tail. The connection ends the same way for
+		// a shutdown and a peer gone silent, so both count as clean here; the media up to that
+		// point is complete either way.
 		Ok(()) => {
 			drop(socket);
 			let linger = ingest.linger;
@@ -626,7 +705,7 @@ pub(crate) async fn serve_publish(
 pub(crate) async fn serve_subscribe(
 	origin: &origin::Consumer,
 	path: &str,
-	mut socket: SrtSocket,
+	mut socket: Connection,
 	options: crate::ts::Options,
 ) -> Result<()> {
 	// Resolve the broadcast, but watch the socket while we wait: following it
@@ -664,14 +743,15 @@ pub(crate) async fn serve_subscribe(
 		};
 		// Sample the muxer's generation alongside the frame it describes, so a new
 		// program clock re-anchors the pacing rather than mapping the new timeline
-		// through the old anchor. srt-tokio paces on std's clock, where a late payload
-		// keeps its past instant, so TSBPD still sees its spacing from its neighbors.
+		// through the old anchor. A late payload keeps its past instant, so TSBPD still sees its
+		// spacing from its neighbors.
 		for (at, payload) in egress.push(&frame, subscriber.discontinuity(), moq_net::clock::Instant::now()) {
-			socket.send((at.into_std(), payload)).await?;
+			socket.send(at, payload).await?;
 		}
 	}
 
-	socket.close().await?;
+	// Dropping the socket closes it once the payloads are delivered.
+	drop(socket);
 
 	Ok(())
 }
@@ -692,9 +772,8 @@ fn clamp_to_floor(send_at: Instant, floor: &mut Option<Instant>) -> Instant {
 /// Resolve once the SRT caller hangs up (a clean close or an error), draining and
 /// ignoring any unexpected inbound packets. A subscribe caller normally sends
 /// nothing, so this is purely a disconnect signal to race against waiting on the broadcast.
-async fn wait_closed(socket: &mut SrtSocket) {
-	use futures::TryStreamExt;
-	while let Ok(Some(_)) = socket.try_next().await {}
+async fn wait_closed(socket: &mut Connection) {
+	while socket.recv().await.is_some() {}
 }
 
 /// Parse an SRT stream id into its resource name and connection mode.
@@ -702,8 +781,8 @@ async fn wait_closed(socket: &mut SrtSocket) {
 /// Prefers the standard `#!::r=<resource>,m=<mode>` form, then falls back to the
 /// raw stream-id string (always treated as publish). Returns `None` when there's
 /// nothing usable to route on.
-fn parse_stream_id(stream_id: Option<&StreamId>) -> Option<(String, ConnectionMode)> {
-	let raw = stream_id?.as_str().trim();
+fn parse_stream_id(stream_id: Option<&str>) -> Option<(String, ConnectionMode)> {
+	let raw = stream_id?.trim();
 
 	// Standard SRT access-control form: `#!::r=<resource>,m=<mode>,...`. Absent
 	// `m=` defaults to publish, matching a bare stream id and OBS-style ingest.
@@ -731,836 +810,4 @@ fn parse_stream_id(stream_id: Option<&StreamId>) -> Option<(String, ConnectionMo
 }
 
 #[cfg(test)]
-mod tests {
-
-	use super::*;
-	use bytes::Bytes;
-	use std::time::Duration;
-
-	/// Regression: srt-tokio's 32-packet default sender buffer evicts unsent packets
-	/// once a burst overflows it, wedging the connection within the first few messages
-	/// (see [`configure`]).
-	#[tokio::test]
-	async fn accepted_socket_sends_a_burst_larger_than_srt_tokio_default() {
-		// TSBPD holds every payload for the negotiated latency before releasing it, so
-		// ask for a short one: this asserts buffering, not delay.
-		let mut server = Server::bind(
-			"127.0.0.1:0".parse().unwrap(),
-			Config {
-				latency: Duration::from_millis(50),
-			},
-		)
-		.await
-		.unwrap();
-		let addr = server.local_addr();
-		let caller = tokio::spawn(async move {
-			SrtSocket::builder()
-				.call(addr, Some("#!::r=buffer-test,m=request"))
-				.await
-				.unwrap()
-		});
-
-		let request = server.accept().await.expect("an SRT request");
-		let Request::Play(play) = request else {
-			panic!("m=request must create a play request");
-		};
-		let mut sender = play.0.request.accept(None).await.unwrap();
-		let mut receiver = caller.await.unwrap();
-
-		// Several times srt-tokio's 32-packet default, which stalls before the tenth
-		// message. Keep it well under the ~1000 packets the sender paces out per second
-		// while its send buffer ages: past that, SRT drops the tail of the burst as too
-		// late and (silently, in srt-tokio) never retransmits it, which is a property of
-		// the burst size rather than of the buffer under test.
-		const MESSAGES: usize = 128;
-		for sequence in 0..MESSAGES {
-			sender
-				.send((
-					kio::clock::now().into_std(),
-					Bytes::copy_from_slice(&sequence.to_be_bytes()),
-				))
-				.await
-				.unwrap();
-		}
-
-		for sequence in 0..MESSAGES {
-			let (_, payload) = kio::clock::timeout(Duration::from_secs(3), receiver.next())
-				.await
-				.expect("SRT sender stalled after its small default buffer overflowed")
-				.expect("SRT sender closed before the burst finished")
-				.unwrap();
-			assert_eq!(payload.as_ref(), sequence.to_be_bytes());
-		}
-	}
-
-	/// A report counting `packets` packets of `payload` SRT payload bytes each, the way
-	/// srt-protocol does: IPv4, UDP, and SRT headers included.
-	fn report(packets: u64, payload: u64) -> SocketStatistics {
-		let mut stats = SocketStatistics::default();
-		stats.tx_all_packets = packets;
-		stats.tx_all_bytes = packets * (payload + 44);
-		stats.rx_all_packets = 2 * packets;
-		stats.rx_all_bytes = 2 * packets * (payload + 44);
-		stats
-	}
-
-	/// Each report replaces the last, a count short of its own headers never underflows, and the
-	/// final report stays after the stream ends.
-	#[tokio::test]
-	async fn wire_counts_srt_packets_without_ip_and_udp() {
-		let wire = Wire::new();
-		let mut short = SocketStatistics::default();
-		short.tx_all_bytes = 10;
-		short.tx_all_packets = 1;
-		record(futures::stream::iter([report(2, 1316), short]), wire.clone()).await;
-		assert_eq!((wire.sent_bytes(), wire.received_bytes()), (0, 0));
-
-		record(futures::stream::iter([report(2, 1316), report(3, 1316)]), wire.clone()).await;
-		// 16 bytes of SRT header per packet, and nothing of IP or UDP.
-		assert_eq!(wire.sent_bytes(), 3 * (1316 + 16));
-		assert_eq!(wire.received_bytes(), 6 * (1316 + 16));
-	}
-
-	/// A play's connection counts at least the SRT packets of the payload it sent.
-	/// srt-protocol's own data-only counters give the ground truth: payload plus a 16 byte SRT
-	/// header per packet, retransmits included, once the 28 byte IP and UDP estimate is gone.
-	#[tokio::test]
-	async fn wire_covers_the_payload_a_connection_carried() {
-		kio::clock::host_time(); // real SRT sockets
-		const MESSAGES: u64 = 64;
-		const PAYLOAD: u64 = SRT_PAYLOAD as u64;
-		let mut server = Server::bind(
-			"127.0.0.1:0".parse().unwrap(),
-			Config {
-				latency: Duration::from_millis(50),
-			},
-		)
-		.await
-		.unwrap();
-		let addr = server.local_addr();
-		let caller = tokio::spawn(async move {
-			SrtSocket::builder()
-				.set(configure)
-				.latency(Duration::from_millis(50))
-				.call(addr, Some("#!::r=wire-test,m=request"))
-				.await
-				.unwrap()
-		});
-		let Some(Request::Play(play)) = server.accept().await else {
-			panic!("m=request must create a play request");
-		};
-		let mut sender = play.0.request.accept(None).await.unwrap();
-		let mut receiver = caller.await.unwrap();
-
-		let (sent, received) = (Wire::new(), Wire::new());
-		let tracking = [track(&mut sender, sent.clone()), track(&mut receiver, received.clone())];
-		let mut sender_reports = sender.statistics().clone();
-		let mut receiver_reports = receiver.statistics().clone();
-		for _ in 0..MESSAGES {
-			sender
-				.send((kio::clock::now().into_std(), Bytes::from(vec![7; SRT_PAYLOAD])))
-				.await
-				.unwrap();
-		}
-		for _ in 0..MESSAGES {
-			kio::clock::timeout(Duration::from_secs(3), receiver.next())
-				.await
-				.expect("the receiver stalled")
-				.expect("the sender closed early")
-				.unwrap();
-		}
-
-		// Wait for a report that has seen every data packet. A tracker holds it, or a later one,
-		// by the time its stream ends.
-		let report = kio::clock::timeout(Duration::from_secs(10), async {
-			loop {
-				let stats = sender_reports.next().await.expect("the sender's connection ended");
-				if stats.tx_unique_data >= MESSAGES {
-					return stats;
-				}
-			}
-		})
-		.await
-		.expect("the sender never reported its data");
-		// A late ACK under load makes SRT retransmit even on loopback, and the data counters count
-		// every copy, so each packet sent carries the payload and its SRT header.
-		assert_eq!(report.tx_unique_data, MESSAGES);
-		assert_eq!(
-			srt_bytes(report.tx_bytes, report.tx_data),
-			report.tx_data * (PAYLOAD + 16)
-		);
-		// The receiver counts the packets it got on its own.
-		let report = kio::clock::timeout(Duration::from_secs(10), async {
-			loop {
-				let stats = receiver_reports.next().await.expect("the receiver's connection ended");
-				// A packet that fills a gap counts as retransmitted rather than unique.
-				if stats.rx_unique_data + stats.rx_retransmit_data >= MESSAGES {
-					return stats;
-				}
-			}
-		})
-		.await
-		.expect("the receiver never reported its data");
-		assert_eq!(
-			srt_bytes(report.rx_bytes, report.rx_data),
-			report.rx_data * (PAYLOAD + 16)
-		);
-
-		drop((sender, receiver));
-		for task in tracking {
-			task.await.unwrap();
-		}
-		assert!(
-			sent.sent_bytes() >= MESSAGES * (PAYLOAD + 16),
-			"sent {} for {MESSAGES} packets of {PAYLOAD} bytes",
-			sent.sent_bytes()
-		);
-		assert!(received.received_bytes() >= MESSAGES * (PAYLOAD + 16));
-		// The receiver answers with control packets alone.
-		assert!(sent.received_bytes() < sent.sent_bytes());
-	}
-
-	/// One muxer frame of `payload` bytes at `micros` of media time.
-	fn frame(micros: u64, payload: &[u8]) -> Frame {
-		Frame::new(
-			moq_net::Timestamp::from_micros(micros).unwrap(),
-			Bytes::copy_from_slice(payload),
-		)
-	}
-
-	/// A reordered (B-frame) timestamp arrives on the same generation, so it must be
-	/// clamped to the first packet rather than re-anchored: treating every backwards
-	/// step as a rewind would drag the whole stream onto the reorder's instant.
-	#[test]
-	fn a_reorder_is_not_a_rewind() {
-		let start = Instant::ZERO.saturating_add(Duration::from_secs(1));
-		let mut egress = Egress::default();
-
-		let first = egress.push(&frame(1_400_000, &[1; SRT_PAYLOAD]), 0, start);
-		let edge = egress.push(
-			&frame(1_483_000, &[2; SRT_PAYLOAD]),
-			0,
-			start.saturating_add(Duration::from_millis(1)),
-		);
-		let reorder = egress.push(
-			&frame(1_442_000, &[3; SRT_PAYLOAD]),
-			0,
-			start.saturating_add(Duration::from_millis(2)),
-		);
-
-		assert_eq!(first[0].0, start, "the first payload anchors the connection");
-		assert_eq!(
-			edge[0].0,
-			start.saturating_add(Duration::from_millis(1)),
-			"the live edge re-anchors"
-		);
-		assert_eq!(reorder[0].0, first[0].0, "the reorder is clamped, not re-anchored");
-	}
-
-	/// The 33-bit PTS wrap lives in the TS packets the muxer writes, not in the media
-	/// timestamps it stamps its frames with, so it never bumps the generation counter
-	/// and pacing runs straight through it.
-	#[test]
-	fn the_33_bit_wrap_is_not_a_rewind() {
-		// 2^33 ticks of the 90 kHz TS clock, in microseconds: where a PTS wraps.
-		const WRAP: u64 = (1u64 << 33) * 100 / 9;
-		let start = moq_net::clock::Instant::now();
-		let mut egress = Egress::default();
-
-		let before = egress.push(&frame(WRAP - 25_000, &[1; SRT_PAYLOAD]), 0, start);
-		let after = egress.push(
-			&frame(WRAP + 25_000, &[2; SRT_PAYLOAD]),
-			0,
-			start.saturating_add(Duration::from_millis(50)),
-		);
-
-		assert_eq!(before[0].0, start);
-		assert_eq!(
-			after[0].0,
-			start.saturating_add(Duration::from_millis(50)),
-			"the wrap paces like any other 50ms step"
-		);
-	}
-
-	/// Regression for the SRT half of #2833: a new program clock can start earlier than the
-	/// old one (a switch to another publisher identity starts its timeline over), so an
-	/// egress that keeps its old anchor maps the whole new span into the past, where the
-	/// first-packet floor collapses it onto one instant. The receiver then sees the program
-	/// stop until the media climbs back to where it left off, then the accumulated backlog
-	/// arrive at once.
-	#[test]
-	fn a_new_clock_re_anchors_the_pacing() {
-		const SLOT: Duration = Duration::from_millis(25);
-		let start = moq_net::clock::Instant::now();
-		let mut egress = Egress::default();
-
-		// Ten minutes into the program, on the muxer's 25ms grid.
-		let first = egress.push(&frame(600_000_000, &[1; SRT_PAYLOAD]), 0, start);
-		let second = egress.push(&frame(600_025_000, &[1; SRT_PAYLOAD]), 0, start.saturating_add(SLOT));
-		assert_eq!(first[0].0, start, "the first payload anchors the connection");
-		assert_eq!(second[0].0, start.saturating_add(SLOT));
-
-		// The program switches to an identity whose timeline starts at zero.
-		let mut now = start.saturating_add(2 * SLOT);
-		let switched = egress.push(&frame(0, &[2; SRT_PAYLOAD]), 1, now);
-		assert_eq!(switched[0].0, now, "the new generation becomes the live edge");
-
-		// The grid slots that follow pace off the new anchor. Against the old one every
-		// one of them is ten minutes in the past and clamps to `start`, so the receiver
-		// gets the next ten minutes of program under a single timestamp.
-		for slot in 1..=8u64 {
-			now = now.saturating_add(SLOT);
-			let chunks = egress.push(&frame(slot * 25_000, &[3; SRT_PAYLOAD]), 1, now);
-			assert_eq!(chunks[0].0, now, "slot {slot} paces off the new anchor");
-		}
-	}
-
-	/// Each run leaves with its own timestamp, even when shorter than an SRT payload.
-	#[test]
-	fn short_runs_leave_immediately_with_their_own_timestamp() {
-		const SLOT: Duration = Duration::from_millis(25);
-		let start = moq_net::clock::Instant::now();
-		let mut egress = Egress::default();
-
-		let clock = egress.push(&frame(600_000_000, &[1; 188]), 0, start);
-		assert_eq!(clock, [(start, Bytes::from_static(&[1; 188]))]);
-
-		let next = start.saturating_add(SLOT);
-		let catch_up = egress.push(&frame(600_025_000, &[2; SRT_PAYLOAD + 188]), 0, next);
-		assert_eq!(
-			catch_up,
-			[
-				(next, Bytes::from_static(&[2; SRT_PAYLOAD])),
-				(next, Bytes::from_static(&[2; 188]))
-			]
-		);
-
-		let switched = egress.push(&frame(0, &[3; 188]), 1, next);
-		assert_eq!(switched, [(next, Bytes::from_static(&[3; 188]))]);
-	}
-
-	/// End to end over a real SRT receiver: a publisher that declares a marker after
-	/// ten minutes must keep the program flowing, with the new generation stamped at
-	/// the wall clock it was muxed at rather than back at the connection's first packet.
-	///
-	/// The receiver's TSBPD releases each message at the origin instant the sender
-	/// stamped, so what it observes is exactly the pacing decision under test: with a
-	/// stale anchor the new generation carries the first packet's timestamp, which is
-	/// already a latency in the past by the time it is sent, so it is released at once
-	/// (or dropped as too late) instead of on the media clock.
-	#[tokio::test]
-	async fn a_publisher_marker_keeps_an_srt_receiver_playing() {
-		use moq_mux::catalog::hang::Wire as MuxContainer;
-		use moq_mux::container::{Producer, ts};
-		use moq_net::Timestamp;
-
-		kio::clock::host_time(); // real SRT sockets
-
-		// Short enough to keep the test quick, long enough that the release instants
-		// either side of the marker are separated by more than clock noise.
-		const LATENCY: Duration = Duration::from_millis(300);
-		// Ten minutes in, the span from the evidence on #2833.
-		const OFFSET: u64 = 600_000_000;
-
-		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-		tokio::spawn(moq_net::clock::run(driver));
-		let route = origin
-			.route("marker", moq_net::origin::RouteOptions::default())
-			.unwrap();
-		let broadcast = route.broadcast();
-		let mut catalog = moq_mux::catalog::Producer::new(
-			&mut broadcast.clone(),
-			moq_mux::catalog::Config::default().with_catalog(moq_mux::catalog::hang::Catalog::<ts::Ext>::default()),
-		)
-		.unwrap();
-		let track = broadcast
-			.create_track(
-				broadcast.unique_name(".aac"),
-				hang::container::track_info(hang::catalog::PRIORITY.audio),
-			)
-			.unwrap();
-		{
-			let mut guard = catalog.modify(None).unwrap();
-			let mut config = hang::catalog::AudioConfig::new(hang::catalog::AAC { profile: 2 }, 48_000, 2);
-			config.description = Some(Bytes::from_static(&[0x11, 0x90]));
-			config.container = hang::catalog::Container::Legacy;
-			guard.audio.renditions.insert(track.name().to_string(), config);
-		}
-		let mut producer = Producer::new(track, MuxContainer::legacy(moq_mux::container::Kind::Audio));
-
-		// 100ms audio frames in one-second groups.
-		fn write(producer: &mut Producer<MuxContainer>, count: u64, offset: u64) {
-			for i in 0..count {
-				producer
-					.write(
-						Frame::new(
-							Timestamp::from_micros(offset + i * 100_000).unwrap(),
-							Bytes::from_iter((0..180u16).map(|b| (b ^ i as u16) as u8)),
-						)
-						.with_keyframe(i % 10 == 0),
-					)
-					.unwrap();
-				if i % 10 == 9 {
-					producer.cut(None).unwrap();
-				}
-			}
-		}
-
-		let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Config { latency: LATENCY })
-			.await
-			.unwrap();
-		let addr = server.local_addr();
-		let caller = tokio::spawn(async move {
-			SrtSocket::builder()
-				.call(addr, Some("#!::r=marker,m=request"))
-				.await
-				.unwrap()
-		});
-
-		let Request::Play(play) = server.accept().await.expect("an SRT request") else {
-			panic!("m=request must create a play request");
-		};
-		let consumer = origin.consume();
-		let egress = tokio::spawn(async move {
-			play.accept(Export::new(&consumer, moq_net::Path::from_static("marker")))
-				.await
-		});
-		let mut receiver = caller.await.unwrap();
-
-		// Three seconds of program, then wait until the receiver is actually playing it
-		// so the marker lands a real wall-clock distance after the first packet.
-		write(&mut producer, 30, OFFSET);
-		let mut received = Vec::new();
-		let first = kio::clock::timeout(Duration::from_secs(10), receiver.next())
-			.await
-			.expect("the first payload never arrived")
-			.expect("the SRT egress closed early")
-			.unwrap();
-		received.push(first);
-
-		// The publisher declares a break and continues forward, with half a second written at
-		// once: a longer burst would leave the marker's group stale before the egress reads it.
-		producer.discontinuity().unwrap();
-		write(&mut producer, 5, OFFSET + 3_000_000);
-
-		// Drain until the muxer flags the break, which it does exactly once, on the new
-		// generation's leading clock packet.
-		let boundary = loop {
-			let payload = kio::clock::timeout(Duration::from_secs(10), receiver.next())
-				.await
-				.expect("the resumed generation never arrived")
-				.expect("the SRT egress closed before the marker")
-				.unwrap();
-			received.push(payload);
-			if let Some(index) = received.iter().position(|(_, payload)| flags_a_break(payload)) {
-				break index;
-			}
-		};
-
-		assert!(boundary > 0, "the break cannot be in the connection's first payload");
-		assert!(
-			received[boundary].0 > received[0].0 + Duration::from_millis(100),
-			"the new generation must be stamped at the wall clock it was muxed at, \
-			 not back at the first packet ({:?} after it)",
-			received[boundary].0.saturating_duration_since(received[0].0),
-		);
-		assert!(
-			received[boundary].0 > received[boundary - 1].0,
-			"the new generation starts its own payload rather than joining the old tail's",
-		);
-
-		drop(receiver);
-		egress.abort();
-	}
-
-	/// One publisher identity of `live`: an announced broadcast under its own identity with one
-	/// Legacy AAC track, for the egress tests.
-	struct Identity {
-		_route: moq_net::origin::Route,
-		catalog: moq_mux::catalog::Producer<moq_mux::container::ts::Ext>,
-		audio: moq_mux::container::Producer<moq_mux::catalog::hang::Wire>,
-	}
-
-	impl Identity {
-		fn publish(origin: &moq_net::origin::Producer, track: &str) -> Self {
-			let route = origin.route("live", moq_net::origin::RouteOptions::default()).unwrap();
-			let mut catalog = moq_mux::catalog::Producer::new(
-				&mut route.broadcast().clone(),
-				moq_mux::catalog::Config::default()
-					.with_catalog(moq_mux::catalog::hang::Catalog::<moq_mux::container::ts::Ext>::default()),
-			)
-			.unwrap();
-			let audio = route
-				.broadcast()
-				.create_track(track, hang::container::track_info(hang::catalog::PRIORITY.audio))
-				.unwrap();
-			let mut config = hang::catalog::AudioConfig::new(hang::catalog::AAC { profile: 2 }, 48_000, 2);
-			config.description = Some(Bytes::from_static(&[0x11, 0x90]));
-			config.container = hang::catalog::Container::Legacy;
-			catalog
-				.modify(None)
-				.unwrap()
-				.audio
-				.renditions
-				.insert(track.to_string(), config);
-			let audio = moq_mux::container::Producer::new(
-				audio,
-				moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
-			);
-			Self {
-				_route: route,
-				catalog,
-				audio,
-			}
-		}
-
-		/// Write `count` 100ms frames from `offset` microseconds, in one-second groups.
-		fn write(&mut self, count: u64, offset: u64) {
-			for i in 0..count {
-				self.audio
-					.write(
-						Frame::new(
-							moq_net::Timestamp::from_micros(offset + i * 100_000).unwrap(),
-							bytes::Bytes::from_iter((0..180u16).map(|b| (b ^ i as u16) as u8)),
-						)
-						.with_keyframe(i % 10 == 0),
-					)
-					.unwrap();
-				if i % 10 == 9 {
-					self.audio.cut(None).unwrap();
-				}
-			}
-		}
-
-		/// End the broadcast cleanly.
-		fn finish(mut self) {
-			let _finished = self.audio.finish().unwrap();
-			self.catalog.finish().unwrap();
-		}
-	}
-
-	/// Accept one `m=request` caller for `live` with `follow` and `stitch`, returning the
-	/// receiving socket and the egress task.
-	async fn egress(
-		origin: &moq_net::origin::Producer,
-		follow: Duration,
-		stitch: bool,
-	) -> (SrtSocket, tokio::task::JoinHandle<Result<()>>) {
-		kio::clock::host_time(); // real SRT sockets
-		let mut server = Server::bind(
-			"127.0.0.1:0".parse().unwrap(),
-			Config {
-				latency: Duration::from_millis(300),
-			},
-		)
-		.await
-		.unwrap();
-		let addr = server.local_addr();
-		let caller = tokio::spawn(async move {
-			SrtSocket::builder()
-				.call(addr, Some("#!::r=live,m=request"))
-				.await
-				.unwrap()
-		});
-		let Request::Play(play) = server.accept().await.expect("an SRT request") else {
-			panic!("m=request must create a play request");
-		};
-		let consumer = origin.consume();
-		let task = tokio::spawn(async move {
-			let _server = server;
-			play.accept(Export {
-				subscriber: &consumer,
-				broadcast: moq_net::Path::from_static("live"),
-				follow,
-				stitch,
-				wire: Wire::new(),
-				passphrase: None,
-			})
-			.await
-		});
-		(caller.await.unwrap(), task)
-	}
-
-	/// The `version_number` of each PAT section a payload starts.
-	fn pat_versions(payload: &[u8]) -> Vec<u8> {
-		payload
-			.as_chunks::<188>()
-			.0
-			.iter()
-			.filter(|p| (u16::from(p[1] & 0x1f) << 8 | u16::from(p[2])) == 0 && p[1] & 0x40 != 0)
-			.map(|p| {
-				let start = 4 + if p[3] & 0x20 != 0 { 1 + usize::from(p[4]) } else { 0 };
-				let section = start + 1 + usize::from(p[start]);
-				(p[section + 5] >> 1) & 0x1f
-			})
-			.collect()
-	}
-
-	/// With stitch, another identity replacing the broadcast switches the program on the same
-	/// SRT connection: the caller keeps receiving, now under a new PAT version.
-	#[tokio::test]
-	async fn a_stitched_replacement_keeps_the_srt_connection() {
-		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-		tokio::spawn(moq_net::clock::run(driver));
-		let mut old = Identity::publish(&origin, "old.aac");
-		let (mut receiver, egress) = egress(&origin, Duration::from_secs(10), true).await;
-
-		old.write(30, 600_000_000);
-		let first = kio::clock::timeout(Duration::from_secs(10), receiver.next())
-			.await
-			.expect("the first payload never arrived")
-			.expect("the SRT egress closed early")
-			.unwrap();
-		assert_eq!(pat_versions(&first.1), [0], "the old program opens the connection");
-
-		// The replacement starts its own timeline over while the old identity stays up.
-		let mut new = Identity::publish(&origin, "new.aac");
-		new.write(30, 0);
-		kio::clock::timeout(Duration::from_secs(10), async {
-			loop {
-				let (_, payload) = receiver
-					.next()
-					.await
-					.expect("the SRT egress closed at the switch")
-					.unwrap();
-				if pat_versions(&payload).contains(&1) {
-					break;
-				}
-			}
-		})
-		.await
-		.expect("the switched program never arrived");
-
-		drop((old, new, receiver));
-		egress.abort();
-	}
-
-	/// An end that nothing replaces closes the SRT stream once the follow runs out, so a
-	/// finished broadcast never leaves a caller connected indefinitely.
-	#[tokio::test]
-	async fn an_unreplaced_end_closes_the_srt_stream_once_the_follow_ends() {
-		const FOLLOW: Duration = Duration::from_secs(1);
-		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-		tokio::spawn(moq_net::clock::run(driver));
-		let mut live = Identity::publish(&origin, "a.aac");
-		let (mut receiver, egress) = egress(&origin, FOLLOW, false).await;
-
-		live.write(5, 0);
-		kio::clock::timeout(Duration::from_secs(10), receiver.next())
-			.await
-			.expect("the first payload never arrived")
-			.expect("the SRT egress closed early")
-			.unwrap();
-		let ended = kio::clock::now();
-		live.finish();
-
-		kio::clock::timeout(Duration::from_secs(10), async {
-			while let Some(payload) = receiver.next().await {
-				payload.unwrap();
-			}
-		})
-		.await
-		.expect("the SRT stream stayed open past the follow");
-		assert!(ended.elapsed() >= FOLLOW, "closed after only {:?}", ended.elapsed());
-		egress.await.unwrap().unwrap();
-	}
-
-	/// A caller hanging up while the egress follows ends it then, rather than holding the
-	/// task and its socket until the follow runs out.
-	#[tokio::test]
-	async fn a_caller_hanging_up_during_the_follow_ends_the_egress() {
-		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-		tokio::spawn(moq_net::clock::run(driver));
-		let mut live = Identity::publish(&origin, "a.aac");
-		let (mut receiver, egress) = egress(&origin, Duration::from_secs(600), false).await;
-
-		live.write(5, 0);
-		kio::clock::timeout(Duration::from_secs(10), receiver.next())
-			.await
-			.expect("the first payload never arrived")
-			.expect("the SRT egress closed early")
-			.unwrap();
-		live.finish();
-		// Take everything the broadcast sent, so the egress is following when the caller goes.
-		while let Ok(Some(payload)) = kio::clock::timeout(Duration::from_secs(2), receiver.next()).await {
-			payload.unwrap();
-		}
-		receiver.close().await.unwrap();
-
-		kio::clock::timeout(Duration::from_secs(10), egress)
-			.await
-			.expect("the egress outlived its caller")
-			.unwrap()
-			.unwrap();
-	}
-
-	/// Whether a payload carries a TS packet whose adaptation field sets
-	/// `discontinuity_indicator`: the muxer flags the new generation's leading clock
-	/// packet with it and nothing else.
-	fn flags_a_break(payload: &[u8]) -> bool {
-		payload
-			.as_chunks::<188>()
-			.0
-			.iter()
-			.any(|packet| packet[3] & 0x20 != 0 && packet[4] > 0 && packet[5] & 0x80 != 0)
-	}
-
-	fn sid(s: &str) -> StreamId {
-		StreamId::try_from(s.as_bytes().to_vec()).unwrap()
-	}
-
-	fn parse(s: &str) -> Option<(String, ConnectionMode)> {
-		parse_stream_id(Some(&sid(s)))
-	}
-
-	#[test]
-	fn standard_resource_form() {
-		let (resource, mode) = parse("#!::r=live/cam0,m=publish").unwrap();
-		assert_eq!(resource, "live/cam0");
-		assert_eq!(mode, ConnectionMode::Publish);
-	}
-
-	#[test]
-	fn request_mode_is_egress() {
-		let (resource, mode) = parse("#!::r=live/cam0,m=request").unwrap();
-		assert_eq!(resource, "live/cam0");
-		assert_eq!(mode, ConnectionMode::Request);
-	}
-
-	#[test]
-	fn absent_mode_defaults_to_publish() {
-		// Both a bare stream id and an `r=`-only ACL ingest by default.
-		assert_eq!(parse("app/key").unwrap().1, ConnectionMode::Publish);
-		assert_eq!(parse("#!::r=cam0").unwrap().1, ConnectionMode::Publish);
-	}
-
-	#[test]
-	fn raw_stream_id() {
-		let (resource, mode) = parse("app/key").unwrap();
-		assert_eq!(resource, "app/key");
-		assert_eq!(mode, ConnectionMode::Publish);
-	}
-
-	#[test]
-	fn missing_or_empty_is_rejected() {
-		assert!(parse_stream_id(None).is_none());
-		assert!(parse("").is_none());
-		assert!(parse("#!::").is_none());
-	}
-
-	const PASSPHRASE: &str = "correct horse battery";
-
-	/// Dial `server` with `caller` while it accepts the play with `passphrase`, handing back both
-	/// handshakes. Driven inline, as dial's rejection tests are, so the listener outlives a refusal.
-	async fn handshake(
-		server: &mut Server,
-		passphrase: Option<&str>,
-		caller: srt_tokio::SrtSocketBuilder,
-	) -> (Result<SrtSocket>, std::io::Result<SrtSocket>) {
-		let addr = server.local_addr();
-		let passphrase = passphrase.map(|text| text.parse::<Passphrase>().unwrap());
-		let handshakes = async {
-			tokio::join!(
-				async {
-					let Some(Request::Play(play)) = server.accept().await else {
-						panic!("m=request must create a play request");
-					};
-					play.0.accept(passphrase.as_ref()).await
-				},
-				caller.call(addr, Some("#!::r=encrypted,m=request")),
-			)
-		};
-		kio::clock::timeout(Duration::from_secs(10), handshakes)
-			.await
-			.expect("the SRT handshake hung")
-	}
-
-	/// TSBPD holds every payload for the negotiated latency, so a short one keeps these quick.
-	const LATENCY: Duration = Duration::from_millis(50);
-
-	async fn loopback() -> Server {
-		kio::clock::host_time(); // real SRT sockets
-		Server::bind("127.0.0.1:0".parse().unwrap(), Config { latency: LATENCY })
-			.await
-			.unwrap()
-	}
-
-	/// The reason a refused caller saw.
-	fn refusal(caller: std::io::Result<SrtSocket>) -> RejectReason {
-		let err = match caller {
-			Ok(_) => panic!("a refused SRT caller connected"),
-			Err(err) => err,
-		};
-		assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused, "{err}");
-		match err
-			.get_ref()
-			.and_then(|err| err.downcast_ref::<srt_protocol::protocol::pending_connection::ConnectionReject>())
-		{
-			Some(srt_protocol::protocol::pending_connection::ConnectionReject::Rejected(reason)) => *reason,
-			other => panic!("not a rejection: {other:?}"),
-		}
-	}
-
-	/// A caller with the passphrase connects, and what it receives was decrypted with it,
-	/// whether it advertises its key size or leaves it to the listener as libsrt does by default.
-	#[tokio::test]
-	async fn a_passphrase_encrypts_the_connection() {
-		let mut server = loopback().await;
-		for key_size in [0, 16, 32] {
-			let caller = SrtSocket::builder().latency(LATENCY).encryption(key_size, PASSPHRASE);
-			let (sender, receiver) = handshake(&mut server, Some(PASSPHRASE), caller).await;
-			let (mut sender, mut receiver) = (sender.unwrap(), receiver.unwrap());
-			sender
-				.send((kio::clock::now().into_std(), Bytes::from_static(b"plaintext")))
-				.await
-				.unwrap();
-			let (_, payload) = kio::clock::timeout(Duration::from_secs(3), receiver.next())
-				.await
-				.expect("the encrypted payload never arrived")
-				.expect("the connection closed")
-				.unwrap();
-			assert_eq!(payload.as_ref(), b"plaintext", "key size {key_size}");
-		}
-	}
-
-	#[tokio::test]
-	async fn a_caller_without_the_passphrase_is_refused() {
-		let mut server = loopback().await;
-		let (accepted, caller) = handshake(&mut server, Some(PASSPHRASE), SrtSocket::builder()).await;
-		assert!(accepted.is_err());
-		assert_eq!(
-			refusal(caller),
-			RejectReason::Core(srt_protocol::packet::CoreRejectReason::Unsecure)
-		);
-	}
-
-	#[tokio::test]
-	async fn a_wrong_passphrase_is_refused() {
-		let mut server = loopback().await;
-		let caller = SrtSocket::builder().encryption(0, "the wrong passphrase");
-		let (accepted, caller) = handshake(&mut server, Some(PASSPHRASE), caller).await;
-		assert!(accepted.is_err());
-		assert_eq!(
-			refusal(caller),
-			RejectReason::Core(srt_protocol::packet::CoreRejectReason::BadSecret)
-		);
-	}
-
-	/// srt-protocol panics accepting an encrypted caller without a passphrase, taking the listener
-	/// down. One that advertises its key size is refused before that, and the listener keeps serving.
-	#[tokio::test]
-	async fn an_encrypted_caller_is_refused_without_a_passphrase() {
-		let mut server = loopback().await;
-		let caller = SrtSocket::builder().encryption(16, PASSPHRASE);
-		let (accepted, caller) = handshake(&mut server, None, caller).await;
-		assert!(matches!(accepted, Err(Error::Encrypted)));
-		assert_eq!(
-			refusal(caller),
-			RejectReason::Core(srt_protocol::packet::CoreRejectReason::Unsecure)
-		);
-
-		let (accepted, caller) = handshake(&mut server, None, SrtSocket::builder()).await;
-		accepted.expect("the listener stopped serving");
-		caller.expect("a plaintext caller connects");
-	}
-}
+mod test;

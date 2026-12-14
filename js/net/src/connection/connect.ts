@@ -3,7 +3,7 @@ import type { Session as Qmux, SessionOptions as QmuxOptions, Version as QmuxVer
 import { race } from "@moq/signals";
 import type * as Auth from "../auth.ts";
 import { vacant } from "../auth_session.ts";
-import type { Viewers } from "../bandwidth.ts";
+import { type Allocator, audience, type Viewers } from "../bandwidth.ts";
 import {
 	ConnectTimeout,
 	error,
@@ -36,7 +36,7 @@ import {
 	VERSIONS,
 } from "./handshake.ts";
 import * as Liveness from "./liveness.ts";
-import type { Session } from "./session.ts";
+import type { Opened, Session } from "./session.ts";
 import { inspect } from "./stats.ts";
 import { credential, fallback, hold, type Presentation } from "./tokens.ts";
 import { protocolOf, transportOf } from "./transport.ts";
@@ -306,6 +306,13 @@ export interface ConnectProps {
 	viewers?: Viewers;
 
 	/**
+	 * The send allocator whose reservations claim only for the tracks this session's peer reads.
+	 *
+	 * @internal Set by `Connection.Reload`, which owns it across reconnects.
+	 */
+	allocator?: Allocator;
+
+	/**
 	 * Maximum time for one connect, covering the dial and the MoQ handshake, which has no
 	 * deadline of its own (default: 30 s). `null` waits forever. Past it, the connect rejects
 	 * with {@link ConnectTimeout} and closes whatever it had opened.
@@ -400,7 +407,7 @@ export function connect(props: ConnectProps): Promise<Session> {
  *
  * @internal
  */
-export async function establish({ url, ...props }: ConnectProps, reached?: Reached, signed = false): Promise<Session> {
+export async function establish({ url, ...props }: ConnectProps, reached?: Reached, signed = false): Promise<Opened> {
 	if ("discovery" in props) throw new TypeError(DISCOVERY_REMOVED);
 	const offered = offer(normalizeVersions(props));
 	// A supplied transport is never dialed, so `urlAuth` would drop the credential, and the
@@ -521,7 +528,7 @@ async function connectInner(
 	abort: Promise<void>,
 	reached?: WebTransport,
 	signed = false,
-): Promise<[Session, Presentation]> {
+): Promise<[Opened, Presentation]> {
 	const carrier = { setupToken: offered.setupToken, urlAuth: props.urlAuth };
 	const dial = credential(raw, tokens, carrier);
 	const url = parse(dial.url).url;
@@ -534,6 +541,7 @@ async function connectInner(
 		carry: carried(presented, signed),
 		implementation: props.implementation ?? IMPLEMENTATION,
 		probeTarget: props.viewers?.target,
+		audience: props.allocator && audience(props.allocator),
 		...link(props),
 	});
 
@@ -685,7 +693,7 @@ async function connectTransport(
 	session: WebTransport,
 	wiring: Omit<SessionProps, "liveness">,
 	setup: Lite.Version[],
-): Promise<Session> {
+): Promise<Opened> {
 	const closed = session.closed.then(fromClose, error);
 	const terminal = closed.then((cause) => {
 		throw cause ?? new Error("session closed during SETUP");
@@ -728,7 +736,7 @@ async function negotiate(
 	session: WebTransport,
 	wiring: SessionProps,
 	setup: Lite.Version[],
-): Promise<Session> {
+): Promise<Opened> {
 	const protocol = protocolOf(session);
 	console.debug(show(parse(url)), "negotiated ALPN:", protocol ?? "(none)");
 	const alpn = await pinned(url, session, protocol, wiring);

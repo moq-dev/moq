@@ -26,9 +26,12 @@ async fn sequential_viewers_share_the_relays_fetched_groups() {
 		let broadcast = publisher.route("room", origin::RouteOptions::default()).unwrap();
 		let track = broadcast
 			.broadcast()
+			// A max age past the test's end: the relay serves each group it fetched until then.
 			.create_track(
 				"video",
-				track::Info::default().with_timescale(moq_net::Timescale::MILLI),
+				track::Info::default()
+					.with_timescale(moq_net::Timescale::MILLI)
+					.with_max_age(Duration::from_secs(10)),
 			)
 			.unwrap();
 		let relay = origin(2);

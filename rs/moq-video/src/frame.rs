@@ -65,6 +65,16 @@ pub struct Frame {
 	pub surface: Surface,
 }
 
+/// Prints the timestamp and size, never the pixels.
+impl std::fmt::Debug for Frame {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Frame")
+			.field("timestamp", &self.timestamp)
+			.field("size", &self.size())
+			.finish_non_exhaustive()
+	}
+}
+
 impl Frame {
 	/// A frame shown at `timestamp`.
 	pub fn new(timestamp: Timestamp, surface: Surface) -> Self {
@@ -1412,10 +1422,16 @@ pub mod android {
 	/// both share.
 	pub(crate) struct Reader(ImageReader);
 
-	// No `unsafe impl` here on purpose. Both holders of a `Reader` carry their
-	// own (`HardwareBuffer` below, and the decoder backend), so auto-trait
-	// derivation over this type is never consulted, and asserting `Sync` for it
-	// would claim concurrent acquires are sound when nothing performs them.
+	// SAFETY: frames on other threads share the reader through an `Arc`, so the
+	// last one dropped deletes it wherever it is. The NDK serializes every
+	// `AImageReader` entry point (acquire, delete, the listener setters) on the
+	// reader's own mutex (AOSP `media/ndk/NdkImageReader.cpp`), and the `ndk`
+	// wrapper's other `&self` methods (checked against `ndk` 0.9) only read fields
+	// fixed at creation (size, format, window). The listeners it stores are
+	// `Send`, are unreachable through `&ImageReader`, and are invoked only by the
+	// reader's callback thread.
+	unsafe impl Send for Reader {}
+	unsafe impl Sync for Reader {}
 
 	impl Reader {
 		pub(crate) fn new(reader: ImageReader) -> Self {
@@ -1443,11 +1459,12 @@ pub mod android {
 	/// as it lives, and the decoder stalls once the queue is empty. Draw and drop
 	/// rather than holding a backlog.
 	pub struct HardwareBuffer {
-		/// The reader owns the queue each image is a slot in, and deleting it
-		/// invalidates images already acquired from it, so a frame outliving its
-		/// decoder has to keep the reader alive too.
-		_reader: Arc<Reader>,
+		/// Declared before `_reader` so it is dropped first: deleting the reader
+		/// invalidates images still acquired from it.
 		image: Image,
+		/// The reader owns the queue each image is a slot in, so a frame outliving
+		/// its decoder has to keep the reader alive too.
+		_reader: Arc<Reader>,
 		/// The image's own `AHardwareBuffer`, borrowed: valid while `image` is.
 		buffer: NonNull<c_void>,
 		pub(crate) left: u32,
@@ -1463,7 +1480,7 @@ pub mod android {
 	// (`AImage_getPlane*`) of an image nothing else can reach: the decoder acquires
 	// it and hands ownership straight out, and it is never re-acquired. The cached
 	// `AHardwareBuffer*` is the image's own, only ever handed out, and valid for as
-	// long as the image is. The reader alongside it carries its own assertion. `Sync`
+	// long as the image is. The reader alongside it is `Send + Sync` itself. `Sync`
 	// is load-bearing the same way it is for the CoreVideo pixel buffer, since
 	// moq-transcode fans decoded frames out as `Arc<Frame>`.
 	unsafe impl Send for HardwareBuffer {}
@@ -3696,7 +3713,7 @@ mod tests {
 
 	/// A gradient I420 frame with structure in every plane, so resize bugs
 	/// (plane swaps, stride mistakes) shift the averages measurably.
-	fn gradient_i420(width: u32, height: u32) -> I420 {
+	pub(super) fn gradient_i420(width: u32, height: u32) -> I420 {
 		let (w, h) = (width as usize, height as usize);
 		let (cw, ch) = (w / 2, h / 2);
 		let mut data = vec![0u8; I420::len(Size::new(width, height)).unwrap()];
@@ -3968,57 +3985,6 @@ mod tests {
 			data,
 			color: None,
 		}
-	}
-
-	/// GPU (box filter) and CPU (bilinear convolution) resizes agree on a
-	/// smooth gradient. Runs on real hardware; skips without the NVIDIA driver.
-	#[cfg(all(target_os = "linux", feature = "nvidia"))]
-	#[test]
-	fn cuda_resize_matches_cpu() {
-		use std::sync::Arc;
-
-		use cudarc::driver::{CudaContext, result};
-
-		use super::cuda;
-
-		// Same probe as the codec backends: no driver, no test.
-		if unsafe { libloading::Library::new("libcuda.so.1") }.is_err() {
-			return;
-		}
-		let Ok(ctx): Result<Arc<CudaContext>, _> = CudaContext::new(0) else {
-			return;
-		};
-
-		let (w, h) = (322u32, 242u32); // odd-ish sizes: exercise pitch != width
-		let src_i420 = gradient_i420(w, h);
-
-		// Upload as pitched NV12: Y rows, then interleaved UV rows.
-		let pitch = 512u32;
-		let frame = cuda::Frames::new(&ctx).alloc(Size::new(w, h), pitch).unwrap();
-		let mut host = vec![0u8; pitch as usize * h as usize * 3 / 2];
-		for row in 0..h as usize {
-			let dst = row * pitch as usize;
-			host[dst..dst + w as usize].copy_from_slice(&src_i420.y()[row * w as usize..(row + 1) * w as usize]);
-		}
-		let (cw, ch) = (w as usize / 2, h as usize / 2);
-		for row in 0..ch {
-			let dst = (h as usize + row) * pitch as usize;
-			for col in 0..cw {
-				host[dst + 2 * col] = src_i420.u()[row * cw + col];
-				host[dst + 2 * col + 1] = src_i420.v()[row * cw + col];
-			}
-		}
-		// SAFETY: the frame's buffer is exactly host.len() bytes.
-		unsafe { result::memcpy_htod_sync(frame.device_ptr(), &host) }.unwrap();
-
-		let scaled = frame.resize(Size::new(160, 120)).unwrap();
-		let gpu = scaled.download_i420().unwrap();
-		let cpu = src_i420.resize(crate::Size::new(160, 120)).unwrap();
-
-		assert_eq!((gpu.width, gpu.height), (160, 120));
-		assert!(mae(gpu.y(), cpu.y()) < 4, "GPU and CPU luma disagree");
-		assert!(mae(gpu.u(), cpu.u()) < 4, "GPU and CPU u disagree");
-		assert!(mae(gpu.v(), cpu.v()) < 4, "GPU and CPU v disagree");
 	}
 }
 

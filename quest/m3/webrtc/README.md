@@ -30,7 +30,7 @@ up: one `b=` line per SDP media section
 ([moq-dev/moq#7373](https://github.com/moq-dev/moq/pull/7373)), DTLS
 retransmits running out before ICE connects
 ([moq-dev/moq#7379](https://github.com/moq-dev/moq/pull/7379)), no hook to
-charge or serve NACK resends ([rtc-pacing](/quest/m3/rtc-pacing.md)), and
+charge or serve NACK resends ([rtc-pacing](/quest/0.22.x/rtc-pacing.md)), and
 `std::time::Instant` in a `kio::clock` workspace. Vendoring landed on
 2026-11-07 ([moq-dev/moq#8163](https://github.com/moq-dev/moq/pull/8163))
 with a trim of what MoQ did not use.
@@ -59,4 +59,4 @@ PR that makes them stale.
 
 ## Related
 
-- [moq-webrtc paces WHEP viewers](/quest/m3/rtc-pacing.md) - needs retransmits charged to the cap, which upstream has no hook for
+- [moq-webrtc paces WHEP viewers](/quest/0.22.x/rtc-pacing.md) - needs retransmits charged to the cap, which upstream has no hook for

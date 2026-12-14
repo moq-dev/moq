@@ -20,7 +20,6 @@ pub(super) struct Clock {
 	pmt: SectionReassembler,
 	association: Option<psi::Association>,
 	pmt_pcr_pid: Option<u16>,
-	crc_errors: u64,
 	// A group may start after its PAT and PMT. Keep its opening packets until the next PMT
 	// names the PID, then use the PCRs already in those packets to recover their timing.
 	probed: u64,
@@ -48,6 +47,8 @@ pub(super) struct Timed {
 	pub restart: u64,
 	pub after_loss: bool,
 	pub provisional: bool,
+	/// The PID of the PCR that opens the run, or before any, the one the tables name.
+	pub pcr_pid: Option<u16>,
 }
 
 struct Input {
@@ -259,6 +260,7 @@ impl Clock {
 				restart: self.restarts,
 				after_loss: std::mem::take(&mut self.after_loss),
 				provisional: false,
+				pcr_pid: self.last.map(|(pid, ..)| pid).or(self.pid()),
 			},
 		));
 		input.from = input.cursor;
@@ -271,20 +273,14 @@ impl Clock {
 		if let Some((last_pid, last_raw, last)) = self.last {
 			let step = (raw + PCR_WRAP - last_raw) % PCR_WRAP;
 			let flagged = flagged && !(self.samples.len() == 1 && last_raw == raw);
-			let spliced = splice(step, flagged);
-			if last_pid != pid || flagged || spliced {
+			if last_pid != pid || splice(step, flagged) {
 				self.drain(false, false)?;
 				// The packet count at the boundary is known unless the transport lost bytes.
-				ticks = if spliced || last_pid != pid {
-					if self.samples.is_empty() {
-						last.ticks
-					} else {
-						locate(at, &self.samples)
-					}
-					.max(self.last_micros.unwrap_or_default() * TICKS_PER_MICRO)
-				} else {
-					last.ticks + step
-				};
+				ticks = match self.samples.is_empty() {
+					true => last.ticks,
+					false => locate(at, &self.samples),
+				}
+				.max(self.last_micros.unwrap_or_default() * TICKS_PER_MICRO);
 				self.samples.clear();
 				self.restarts += 1;
 				self.after_loss = true;
@@ -361,7 +357,7 @@ impl Clock {
 			return;
 		}
 		if pid == Pid::PAT {
-			if let Some(pat) = self.pat.push(packet, &mut self.crc_errors) {
+			if let Some(pat) = self.pat.push(packet, &mut 0) {
 				let association = pat.programs.into_iter().find(|program| {
 					program.program_number != 0 && self.program.is_none_or(|wanted| wanted == program.program_number)
 				});

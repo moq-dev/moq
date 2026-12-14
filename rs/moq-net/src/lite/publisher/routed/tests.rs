@@ -69,10 +69,12 @@ fn prefixes(members: &[&str]) -> Prefixes {
 }
 
 fn grant(index: usize) -> crate::auth::Grant {
-	crate::auth::Grant {
-		publish: Prefixes::new(),
-		subscribe: prefixes(GRANTS[index]),
-		expires: None,
+	{
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = Prefixes::new();
+		grant.subscribe = prefixes(GRANTS[index]);
+		grant.expires = None;
+		grant
 	}
 }
 
@@ -654,6 +656,26 @@ fn run(case: &Case) -> Result<(), TestCaseError> {
 	for (id, asked) in &sim.prefixes {
 		prop_assert!(sim.synced.contains(id), "no SYNCED for {:?} once drained", asked.path);
 	}
+	rederived(&sim.answer)
+}
+
+/// Once everything is out, the answer stands where re-deriving every prefix's reads and every
+/// claim from scratch leaves it, so a grant change that visits only what it reaches missed none.
+fn rederived(answer: &Answer) -> Result<(), TestCaseError> {
+	let mut reads = BTreeSet::new();
+	for prefix in answer.prefixes.values() {
+		let wanted = (prefix.path.as_ref())
+			.map(|path| answer.narrow(answer.regions.as_ref(), path))
+			.unwrap_or_default();
+		prop_assert_eq!(&prefix.reads, &wanted, "the reads of {:?}", prefix.path);
+		reads.extend(wanted);
+	}
+	prop_assert_eq!(&answer.reads, &reads, "what the session's key reads");
+	let keys: BTreeSet<&(Path, Identity)> = answer.told.map.keys().chain(answer.live.map.keys()).collect();
+	for key in keys {
+		let shown = answer.told.contains_key(key) && answer.shows(&key.0);
+		prop_assert_eq!(answer.live.contains_key(key), shown, "whether the peer holds {:?}", key);
+	}
 	Ok(())
 }
 
@@ -773,10 +795,12 @@ fn a_grant_change_shows_what_it_keeps_before_synced() {
 		.consume();
 	let auth = crate::auth::Link::new(false);
 	let authorize = |subscribe: &[&str]| {
-		auth.handle().authorize(&crate::auth::Grant {
-			publish: Prefixes::new(),
-			subscribe: prefixes(subscribe),
-			expires: None,
+		auth.handle().authorize(&{
+			let mut grant = crate::auth::Grant::default();
+			grant.publish = Prefixes::new();
+			grant.subscribe = prefixes(subscribe);
+			grant.expires = None;
+			grant
 		})
 	};
 	authorize(&["a/u/z/old", "a/drop"]);
@@ -876,4 +900,96 @@ async fn the_relays_own_claims_win_its_excluded_prefix() {
 	);
 	// The publisher's claim serves nothing, so only the relay's own broadcast answers.
 	origin.consume().request(".stats/node", None).await.unwrap();
+}
+
+/// Claims announced in a burst, then withdrawn: the answer gives back the room it grew for
+/// them, rather than holding it for as long as the session lives.
+const BURST: usize = 1024;
+
+/// Far below room for the whole burst, whatever the table rounds to.
+const DRAINED: usize = BURST / 8;
+
+/// Announce [`BURST`] claims on `origin`, answer `answer`'s peer with them, then withdraw
+/// them and answer again.
+fn burst(origin: &origin::Producer, answer: &mut Answer, writer: &mut Writer, peer: &mut Peer) {
+	let claims: Vec<_> = (0..BURST)
+		.map(|i| origin.announce(format!("live/{i}"), origin::RouteInfo::new()).unwrap())
+		.collect();
+	origin.route_node();
+	let starts = sent(answer, writer, peer);
+	let starts = starts
+		.iter()
+		.filter(|msg| matches!(msg, AnnounceBroadcast::Start { .. }));
+	assert_eq!(starts.count(), BURST);
+
+	drop(claims);
+	origin.route_node();
+	let ends = sent(answer, writer, peer);
+	let ends = ends.iter().filter(|msg| matches!(msg, AnnounceBroadcast::End { .. }));
+	assert_eq!(ends.count(), BURST);
+}
+
+#[test]
+fn withdrawn_claims_give_back_their_room() {
+	let origin = Hop::new(1).unwrap().produce();
+	let mut answer = Answer::alone(origin.consume());
+	let (mut writer, mut peer) = stream();
+	answer.request(false, Vec::new(), vec![(path(""), false)]).unwrap();
+	sent(&mut answer, &mut writer, &mut peer);
+	burst(&origin, &mut answer, &mut writer, &mut peer);
+	assert!(answer.live.map.capacity() <= DRAINED, "{}", answer.live.map.capacity());
+}
+
+/// The same for a routing peer, sent the claims under the node's route.
+#[test]
+fn withdrawn_routed_claims_give_back_their_room() {
+	let origin = Hop::new(1).unwrap().produce();
+	let port = crate::route::relay::Port {
+		cost: 1,
+		priority: 0,
+		upstream: false,
+		local: false,
+		view_local: false,
+		role: crate::route::relay::Role::Routing(crate::route::NodeName {
+			relay: 7,
+			marked: false,
+		}),
+	};
+	let main = origin.route_node().connect(lite::session_tag(), port).unwrap();
+	let mut answer = Answer::new(origin.consume(), crate::auth::Link::new(false), Arc::new(main), true);
+	let (mut writer, mut peer) = stream();
+	answer.request(false, Vec::new(), vec![(path(""), true)]).unwrap();
+	sent(&mut answer, &mut writer, &mut peer);
+	burst(&origin, &mut answer, &mut writer, &mut peer);
+	let sent: Vec<usize> = answer.routes.values().map(|sent| sent.claims.capacity()).collect();
+	assert!(!sent.is_empty(), "the node's own route stays");
+	assert!(sent.iter().all(|capacity| *capacity <= DRAINED), "{sent:?}");
+}
+
+/// However much churn the node queued for a peer that reads nothing, the peer edits one
+/// request at a time: a second ANNOUNCE_REQUEST before the first's ANNOUNCE_OK is sent is
+/// refused, and once it is sent the next is taken.
+#[test]
+fn a_backed_up_peer_still_edits_one_request_at_a_time() {
+	let origin = Hop::new(1).unwrap().produce();
+	let auth = crate::auth::Link::new(false);
+	auth.handle().authorize(&grant(0));
+	let mut answer = Answer::alone_on(origin.consume(), auth);
+	answer.request(false, Vec::new(), vec![(path("a"), false)]).unwrap();
+	let _kept = origin.announce("a/kept", origin::RouteInfo::new()).unwrap();
+	for i in 0..500 {
+		let churn = origin.announce(format!("a/{i}"), origin::RouteInfo::new()).unwrap();
+		origin.route_node();
+		drop(churn);
+		origin.route_node();
+	}
+	assert!(
+		answer.request(false, Vec::new(), vec![(path("b"), false)]).is_err(),
+		"a second edit before the first is answered"
+	);
+	let (mut writer, mut peer) = stream();
+	let msgs = sent(&mut answer, &mut writer, &mut peer);
+	// The churn started and went while unsent, so none of it reaches the peer.
+	assert_eq!(events(&mut peer, &msgs), ["SYNCED 0", "a/kept"], "{msgs:?}");
+	answer.request(false, Vec::new(), vec![(path("b"), false)]).unwrap();
 }

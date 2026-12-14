@@ -112,7 +112,7 @@ mod tests {
 
 	/// The max age the caller configured has to land on the media tracks the codec
 	/// bridges mint, not just on the catalog producer it was set on.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn tracks_inherit_the_configured_max_age() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let config = moq_mux::catalog::Config::default().with_max_age(Duration::from_secs(3));
@@ -133,7 +133,7 @@ mod tests {
 
 	/// A clean end finishes every track, the catalog and a video track that never got a frame
 	/// included, so the held sink serves them to a late subscriber for the linger.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn finish_keeps_every_track_for_the_linger() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let consumer = broadcast.consume();
@@ -274,7 +274,7 @@ mod tests {
 
 	/// Dropping a sink before its session ends, as when shutdown cancels a pull, drops its
 	/// tracks unfinished.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_dropped_sink_drops_its_tracks() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let consumer = broadcast.consume();

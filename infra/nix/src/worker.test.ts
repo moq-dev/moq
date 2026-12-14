@@ -60,7 +60,7 @@ describe("bucket reads", () => {
 
 	for (const bucket of ["release", "ci"] as const) {
 		for (const failure of ["503", "429", "network"]) {
-			test(`${bucket} ${failure} failure makes GET and HEAD a non-cacheable miss`, async () => {
+			test(`${bucket} ${failure} failure makes GET and HEAD retryable, not a miss`, async () => {
 				const failed = mock(async (_: Request) => {
 					if (failure === "network") throw new Error("connection reset");
 					return new Response("busy", { status: Number(failure) });
@@ -70,8 +70,9 @@ describe("bucket reads", () => {
 				for (const method of ["GET", "HEAD"]) {
 					for (const path of [key, "nar/archive.nar.zst"]) {
 						const response = await worker.fetch(request(path, method), env);
-						expect(response.status).toBe(404);
+						expect(response.status).toBe(503);
 						expect(response.headers.get("Cache-Control")).toBe("no-store");
+						expect(response.headers.get("Retry-After")).toBe("1");
 					}
 				}
 				expect(log).toHaveBeenCalledTimes(4);
@@ -81,9 +82,49 @@ describe("bucket reads", () => {
 		}
 	}
 
-	test("a rejected key is a configuration error", async () => {
-		b2({ release: () => new Response("AccessDenied", { status: 403 }) });
-		await expect(worker.fetch(request(), env)).rejects.toThrow("403");
+	const s3Error = (status: number, code: string) =>
+		new Response(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>${code}</Code><Message>m</Message></Error>`, {
+			status,
+		});
+
+	for (const code of ["SignatureDoesNotMatch", "InvalidAccessKeyId"]) {
+		test(`a ${code} key is a configuration error`, async () => {
+			b2({ release: () => s3Error(403, code) });
+			await expect(worker.fetch(request(), env)).rejects.toThrow(code);
+		});
+	}
+
+	test("a refused HEAD reads the code from a GET", async () => {
+		// B2 answers a refused HEAD with no body, as HTTP requires.
+		const release = mock((input: Request) =>
+			input.method === "HEAD" ? new Response(null, { status: 403 }) : s3Error(403, "SignatureDoesNotMatch"),
+		);
+		b2({ release });
+		await expect(worker.fetch(request(key, "HEAD"), env)).rejects.toThrow("SignatureDoesNotMatch");
+		expect(release.mock.calls.map(([r]) => r.method)).toEqual(["HEAD", "GET"]);
+	});
+
+	// B2 answers a reached download or transaction cap this way.
+	test("a refusal that isn't the key falls back to the other bucket", async () => {
+		const body = "signed metadata";
+		b2({ release: () => s3Error(403, "AccessDenied"), ci: () => found(body, body.length) });
+		const log = spyOn(console, "error").mockImplementation(() => {});
+		const response = await worker.fetch(request(), env);
+		expect(response.status).toBe(200);
+		expect(await response.text()).toBe(body);
+		expect(log).toHaveBeenCalledTimes(1);
+	});
+
+	test("a refusal that isn't the key is retryable, not a miss", async () => {
+		b2({
+			release: (input) =>
+				input.method === "HEAD" ? new Response(null, { status: 403 }) : s3Error(403, "AccessDenied"),
+		});
+		spyOn(console, "error").mockImplementation(() => {});
+		for (const method of ["GET", "HEAD"]) {
+			const response = await worker.fetch(request(key, method), env);
+			expect(response.status).toBe(503);
+		}
 	});
 
 	test("a key B2 refuses is a plain miss", async () => {
@@ -156,6 +197,7 @@ describe("bucket reads", () => {
 		const response = await worker.fetch(request(), env);
 		expect(response.status).toBe(404);
 		expect(response.headers.get("Cache-Control")).toBeNull();
+		expect(response.headers.get("Retry-After")).toBeNull();
 	});
 
 	test("cache metadata needs no bucket read", async () => {
@@ -178,11 +220,16 @@ describe("body resume", () => {
 				controller.close();
 			},
 		});
-	const partial = (stream: ReadableStream<Uint8Array>) => new Response(stream, { status: 206 });
+	// The rest of a 5-byte object from `start`, as B2 answers a ranged read.
+	const partial = (stream: ReadableStream<Uint8Array>, start: number, etag = '"a"', size = 5) =>
+		new Response(stream, {
+			status: 206,
+			headers: { ETag: etag, "Content-Range": `bytes ${start}-${size - 1}/${size}` },
+		});
 
 	test("a failed body continues from the bytes already sent", async () => {
 		const release = mock((input: Request) =>
-			input.headers.has("Range") ? partial(body(["cde"])) : found(body(["ab"], true), 5),
+			input.headers.has("Range") ? partial(body(["cde"]), 2) : found(body(["ab"], true), 5),
 		);
 		b2({ release });
 		spyOn(console, "error").mockImplementation(() => {});
@@ -192,7 +239,9 @@ describe("body resume", () => {
 		expect(release).toHaveBeenCalledTimes(2);
 		const resumed = release.mock.calls[1][0];
 		expect(resumed.headers.get("Range")).toBe("bytes=2-");
-		expect(resumed.headers.get("If-Match")).toBe('"a"');
+		// Cloudflare drops conditional headers from a Worker's subrequest, which
+		// would break a signature covering them.
+		expect(resumed.headers.get("If-Match")).toBeNull();
 	});
 
 	test("a body that fails after its last byte ends cleanly", async () => {
@@ -203,19 +252,28 @@ describe("body resume", () => {
 		expect(release).toHaveBeenCalledTimes(1);
 	});
 
-	test("an overwritten object ends the stream instead of splicing bytes", async () => {
-		b2({
-			release: (input) =>
-				input.headers.has("Range") ? new Response("", { status: 412 }) : found(body(["ab"], true), 5),
+	const changed = {
+		etag: partial(body(["cde"]), 2, '"b"'),
+		size: partial(body(["cdef"]), 2, '"a"', 6),
+		start: partial(body(["bcde"]), 1),
+		"no range": new Response(body(["cde"]), { status: 206, headers: { ETag: '"a"' } }),
+	};
+	for (const [what, resumed] of Object.entries(changed)) {
+		test(`a resume with another ${what} ends the stream instead of splicing bytes`, async () => {
+			const release = mock((input: Request) =>
+				input.headers.has("Range") ? resumed : found(body(["ab"], true), 5),
+			);
+			b2({ release });
+			spyOn(console, "error").mockImplementation(() => {});
+			const response = await worker.fetch(request(nar), env);
+			await expect(response.text()).rejects.toThrow("changed");
+			expect(release).toHaveBeenCalledTimes(2);
 		});
-		spyOn(console, "error").mockImplementation(() => {});
-		const response = await worker.fetch(request(nar), env);
-		await expect(response.text()).rejects.toThrow("changed");
-	});
+	}
 
 	test("a body that keeps failing stops resuming", async () => {
 		const release = mock((input: Request) =>
-			input.headers.has("Range") ? partial(body([], true)) : found(body([], true), 5),
+			input.headers.has("Range") ? partial(body([], true), 0) : found(body([], true), 5),
 		);
 		b2({ release });
 		spyOn(console, "error").mockImplementation(() => {});
@@ -233,7 +291,7 @@ describe("body resume", () => {
 				if (resumes === 1) throw new Error("resume failed");
 				// A server ignoring Range would send the whole object again.
 				if (resumes === 2) return found(body(["abcde"]), 5);
-				return partial(body(["cde"]));
+				return partial(body(["cde"]), 2);
 			},
 		});
 		spyOn(console, "error").mockImplementation(() => {});

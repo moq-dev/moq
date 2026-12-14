@@ -16,7 +16,7 @@ machine lands in `kodecs-srt` first.
 
 Decided 2026-11-28 (maintainer, `/quest-import` of
 [moq-dev/moq#9776](https://github.com/moq-dev/moq/issues/9776)): ✅ the driver
-runs `kodecs-srt`, kodecs's [fork](/quest/m3/srt-fork.md) of srt-rs, not upstream
+runs `kodecs-srt`, kodecs's [fork](https://github.com/moq-dev/kodecs/tree/main/kodecs-srt) of srt-rs, not upstream
 `srt-protocol` (rejected: depending on an unmaintained library). The fork
 already drops `srt-tokio`, so this quest moves its driver onto the demuxed
 socket. Record the close cause in the fork's state machine where it's known,
@@ -66,6 +66,3 @@ Tests: `moq-srt`'s existing integration test runs against the shared socket
 with a QUIC client active on the same port; a QUIC short header from a new
 4-tuple during an SRT session still reaches QUIC.
 
-## Required
-
-- [SRT fork](/quest/m3/srt-fork.md) - the owned sans-io stack and driver this moves onto the shared socket

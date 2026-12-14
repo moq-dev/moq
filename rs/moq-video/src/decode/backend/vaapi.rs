@@ -58,7 +58,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
-use kodecs_vaapi::decode::{Config as VaapiConfig, Decoder, ExportedFrame};
+use kodecs_vaapi::decode::{Config as VaapiConfig, DecodeExportedError, Decoder, ExportError, ExportedFrame};
 use kodecs_vaapi::{Display, DrmDeviceIterator, VAEntrypoint, VAProfile};
 use moq_net::Timestamp;
 
@@ -168,35 +168,57 @@ impl Vaapi {
 			return None;
 		}
 
-		let exported = self.decoder.decode_exported(access_unit, key).and_then(share);
+		let exported = match self.decoder.decode_exported(access_unit, key) {
+			Ok(exported) => share(exported),
+			Err(DecodeExportedError::Decode(err)) => return Some(Err(Error::codec(err.context("VAAPI decode")))),
+			// The access unit went in, so a refusal leaves its pictures queued for
+			// the next `decode` to download rather than decoding it again.
+			Err(DecodeExportedError::Export(err)) => return Some(self.refused(err)),
+		};
 		Some(self.exported(exported))
 	}
 
 	/// The same for the stream's tail, so a track that ends does not switch to
-	/// downloading for its last few pictures.
+	/// downloading for its last few pictures. `None` leaves the tail to a
+	/// download, including after a refusal here, which leaves it queued.
 	fn flush_shared(&mut self) -> Option<Result<(), Error>> {
 		if self.export == Export::Downloading {
 			return None;
 		}
 
-		let exported = self.decoder.flush_exported().and_then(share);
+		let exported = match self.decoder.flush_exported() {
+			Ok(exported) => share(exported),
+			Err(err) => return self.refused(err).err().map(Err),
+		};
 		Some(self.exported(exported))
 	}
 
-	/// Queues the pictures a shared decode produced, and decides what a failure
-	/// to produce any means.
+	/// Decides what a picture `kodecs-vaapi` would not export means. The batch
+	/// it came in stays queued in the decoder either way, less a picture that
+	/// failed to decode.
 	///
-	/// A driver can decode without being able to share what it decoded, and
-	/// native output permits CPU pictures, so until one picture
-	/// has come back that way a failure is read as this driver answering the
-	/// question. Losing the pictures of the call that found out beats losing the
-	/// stream, and the DPB is untouched by it: those pictures had already been
-	/// bumped out of it.
+	/// A failed sync is that picture failing to decode, which says nothing about
+	/// exporting. Any other refusal is the driver's verdict, so every later
+	/// picture downloads, starting with the queued ones.
+	fn refused(&mut self, err: ExportError) -> Result<(), Error> {
+		if let ExportError::Sync(_) = err {
+			return Err(Error::codec(anyhow::Error::from(err).context("VAAPI decode")));
+		}
+		tracing::warn!(%err, "VAAPI cannot hand out decoded surfaces; downloading them instead");
+		self.export = Export::Downloading;
+		Ok(())
+	}
+
+	/// Queues the pictures a shared decode produced, and decides what a failure
+	/// to wrap them as DMA-BUFs means.
+	///
+	/// The driver exported them, but in a layout the renderer cannot import, and
+	/// native output permits CPU pictures, so until one picture has come back
+	/// that way a failure is read as this driver answering the question. Losing
+	/// the pictures of the call that found out beats losing the stream.
 	///
 	/// Once a picture has come back the question is settled, and a later failure
-	/// is a decode error rather than a verdict on the driver. Reporting it as
-	/// one keeps a corrupt access unit from silently costing the rest of the
-	/// session its fast path.
+	/// is an error rather than a verdict on the driver.
 	fn exported(&mut self, exported: anyhow::Result<Vec<(u64, Surface)>>) -> Result<(), Error> {
 		match exported {
 			Ok(pictures) => {
@@ -211,9 +233,7 @@ impl Vaapi {
 				}
 				Ok(())
 			}
-			Err(err) if self.export == Export::Exporting => {
-				Err(Error::codec(err.context("VAAPI decode to a shared surface")))
-			}
+			Err(err) if self.export == Export::Exporting => Err(Error::codec(err.context("VAAPI shared surface"))),
 			Err(err) => {
 				tracing::warn!(%err, "VAAPI cannot hand out decoded surfaces; downloading them instead");
 				self.export = Export::Downloading;

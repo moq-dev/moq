@@ -149,9 +149,17 @@ impl Content {
 	/// Release a dropped frame's `charge`, and the row at `key` if `owns` finds the row is
 	/// that frame's rather than a successor's.
 	pub(in crate::model) fn forget_frame(&self, key: Key, owns: impl FnOnce(&frame::SharedWeak) -> bool, charge: u64) {
-		self.frame_charge
-			.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| total.checked_sub(charge))
-			.expect("canonical frame charge underflow");
+		let mut total = self.frame_charge.load(Ordering::Relaxed);
+		loop {
+			let left = total.checked_sub(charge).expect("canonical frame charge underflow");
+			match self
+				.frame_charge
+				.compare_exchange_weak(total, left, Ordering::Relaxed, Ordering::Relaxed)
+			{
+				Ok(_) => break,
+				Err(actual) => total = actual,
+			}
+		}
 		let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
 		if state.get(&key).is_some_and(|row| owns(&row.content)) {
 			remove(&mut state, &key, &self.bill);
@@ -277,14 +285,14 @@ impl Contents {
 }
 
 /// The actual weak-index/strong-frame ownership used by canonical cache accounting.
-#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub(crate) struct StorageBench {
 	content: Arc<Content>,
 	_owners: Vec<Vec<frame::Shared>>,
 	_charge: cache::Charge,
 }
 
-#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 impl StorageBench {
 	pub(crate) fn new(frames: usize, views: usize) -> Self {
 		let account = cache::Track::new(

@@ -58,9 +58,7 @@ window.subscribe = async (plan) => {
 
 	const started = performance.now();
 	reading = (async () => {
-		const tracks = await Promise.all(
-			plan.tracks.map((track, i) => read(plan, track, consumers[i], subscribers[i], started)),
-		);
+		const tracks = await Promise.all(plan.tracks.map((track, i) => read(track, subscribers[i], started)));
 		const closed = connection.closed;
 		await connection.close();
 		return { version: connection.version, tracks, closed: String((await closed) ?? "") || null };
@@ -75,18 +73,9 @@ window.report = () => {
 window.pending = () => progress.filter((received) => received.at === undefined);
 
 // Read every group the subscription hands out until it ends. Frames are read concurrently with
-// the next group, since a group waiting on its frames must not hold back the groups after it. A
-// group that ends early for any reason but going stale is fetched, as a reader that still wants
-// it would: the relay reset its stream to make room. A fetch is a one-shot subscription whose group
-// competes for the same cap. A moq-lite-05/06 copy serves live media alone, so the page leaves such
-// a group lost.
-async function read(
-	plan: Plan,
-	track: Track,
-	consumer: Moq.Track.Consumer,
-	subscriber: Moq.Track.Subscriber,
-	started: number,
-): Promise<Received> {
+// the next group, since a group waiting on its frames must not hold back the groups after it.
+// Only the original handle may continue a preempted group.
+async function read(track: Track, subscriber: Moq.Track.Subscriber, started: number): Promise<Received> {
 	const received: Received = { name: track.name, groups: [], ended: null };
 	progress.push(received);
 	const frames: Promise<void>[] = [];
@@ -109,9 +98,6 @@ async function read(
 						entry.at = performance.now() - started;
 					} catch (err) {
 						entry.error = String(err);
-						if (err instanceof Moq.Errors.Stream && err.code === Moq.StreamCode.Old) return;
-						entry.stopped = true;
-						if (plan.fetch) entry.fetched = await fetch(consumer, group.start);
 					}
 				})(),
 			);
@@ -122,24 +108,4 @@ async function read(
 	await Promise.all(frames);
 	received.at = performance.now() - started;
 	return received;
-}
-
-// Every frame of group `sequence`, fetched whole, or why the fetch failed. A fetch's group
-// competes for the same cap, so the relay may reset its stream to make room too (TOO_FAR_BEHIND); a
-// reader that still wants the rest of a preempted group asks again, as the draft says.
-async function fetch(consumer: Moq.Track.Consumer, sequence: bigint): Promise<string[] | string> {
-	for (;;) {
-		const frames: string[] = [];
-		try {
-			const group = await consumer.fetchGroup(sequence);
-			for (;;) {
-				const frame = await group.readFrame().then((frame) => frame && new TextDecoder().decode(frame.payload));
-				if (frame === undefined) return frames;
-				frames.push(frame);
-			}
-		} catch (err) {
-			if (err instanceof Moq.Errors.Stream && err.code === Moq.StreamCode.TooFarBehind) continue;
-			return `${frames.length} frames, then ${err}`;
-		}
-	}
 }

@@ -1,11 +1,12 @@
 // Replays rs/moq-auth/tests/corpus.json, which the Rust crate replays too, so the two
-// parsers cannot disagree on a token, key, key set, grant, signable root, or scope field without both failing.
+// parsers cannot disagree on a token, key, key set, grant, signable root, or wire field name without both failing.
 import { describe, expect, test } from "bun:test";
 import * as jose from "jose";
-import { type Access, type Claims, prefixes, ScopeWireSchema } from "./claims.ts";
+import { type Access, type Claims, ClaimsWireSchema, prefixes, ScopeWireSchema } from "./claims.ts";
 import { GrantSchema } from "./contract.ts";
 import { Key } from "./key.ts";
 import { KeySet } from "./set.ts";
+import { CappedWireSchema, PublishObjectWireSchema } from "./wire.ts";
 
 type Case = { name: string; jwk?: unknown; jwks?: unknown; grant?: unknown; valid: boolean };
 
@@ -16,7 +17,7 @@ const corpus = (await Bun.file(new URL("../../../rs/moq-auth/tests/corpus.json",
 	sets: Case[];
 	grants: Case[];
 	roots: { root: string; signable: boolean }[];
-	fields: { scope: string[] };
+	fields: Record<string, string[]>;
 };
 
 // The claims as the corpus writes them: prefixes reduced, absent roles empty, a capped role
@@ -92,6 +93,21 @@ describe("roots", () => {
 	}
 });
 
-test("fields", () => {
-	expect(Object.keys(ScopeWireSchema.shape).sort()).toEqual(corpus.fields.scope);
+describe("fields", () => {
+	const schemas: Record<string, { shape: Record<string, unknown> }> = {
+		scope: ScopeWireSchema,
+		claims: ClaimsWireSchema,
+		// The wire object the grant's checks and transform start from.
+		grant: GrantSchema._zod.def.in,
+		publish: PublishObjectWireSchema,
+		access: CappedWireSchema,
+	};
+	test("every listed object is checked", () => {
+		expect(Object.keys(schemas).sort()).toEqual(Object.keys(corpus.fields).sort());
+	});
+	for (const [name, schema] of Object.entries(schemas)) {
+		test(name, () => {
+			expect(Object.keys(schema.shape).sort()).toEqual(corpus.fields[name]);
+		});
+	}
 });

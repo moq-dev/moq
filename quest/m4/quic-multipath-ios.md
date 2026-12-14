@@ -24,7 +24,7 @@ Recommended:
   handle's names and the Kotlin API from
   [Android](/quest/m4/quic-multipath-android.md).
 - The same Darwin code serves macOS; enabling and testing it there is
-  [macOS](/quest/m5/quic-multipath-macos.md)'s.
+  [macOS](/quest/parked/quic-multipath-macos.md)'s.
 - The app learns which interfaces exist from `NWPathMonitor`; the library
   opens paths only on what it is handed.
 

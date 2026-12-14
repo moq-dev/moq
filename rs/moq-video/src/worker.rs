@@ -7,9 +7,14 @@
 //! driven, and dropped on one thread, and a `!Send`-in-practice handle cannot be
 //! left to migrate between executor workers or FFI callers.
 //!
+//! On macOS and iOS the reason is the caller's executor instead: VideoToolbox
+//! decode, the NV12 download, and encode or resize work run long enough per
+//! picture that several 1080p60 streams inline would starve the binding's host
+//! executor or tokio workers.
+//!
 //! This owns the parts that are easy to get subtly wrong (the open handshake,
-//! the cancellation poison, joining on drop). Each codec supplies its own
-//! request type and serve loop.
+//! the cancellation poison, teardown on drop). Each codec supplies its own
+//! request type and serve loop, and picks its [`Teardown`].
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -72,6 +77,18 @@ impl<I> Ready<I> {
 	}
 }
 
+/// What dropping a [`Worker`] waits for.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Teardown {
+	/// Join the thread, so the codec's teardown (COM uninit, a hardware
+	/// session's release) completes before drop returns. A codec wedged in a
+	/// call stalls the drop, the same tradeoff as the capture pump.
+	Join,
+	/// Leave the thread to finish its current call and drop the codec on its
+	/// own, so the dropping thread (usually an executor worker) never waits on it.
+	Detach,
+}
+
 /// A codec running on its own thread, and the channel to it.
 ///
 /// `R` is the request type the codec's serve loop matches on, and `I` what the
@@ -81,6 +98,7 @@ pub(crate) struct Worker<R, I> {
 	/// before joining.
 	tx: Option<mpsc::UnboundedSender<R>>,
 	handle: Option<JoinHandle<()>>,
+	teardown: Teardown,
 	info: I,
 	/// Set between queueing a request and taking its reply, so a cancelled call
 	/// is caught rather than silently skipped. See [`Worker::request`].
@@ -90,12 +108,14 @@ pub(crate) struct Worker<R, I> {
 impl<R: Send + 'static, I: Send + 'static> Worker<R, I> {
 	/// Spawn `run` on a thread called `thread_name` and wait for it to report
 	/// its codec open, so a bad config surfaces here rather than on first use.
+	/// `teardown` is what dropping the worker waits for.
 	///
 	/// `run` owns the whole thread: build the codec, report through [`Ready`],
 	/// then serve requests until the receiver closes. Everything it builds is
 	/// created and dropped there, which is the point.
 	pub(crate) async fn open(
 		thread_name: &'static str,
+		teardown: Teardown,
 		run: impl FnOnce(Ready<I>, mpsc::UnboundedReceiver<R>) + Send + 'static,
 	) -> Result<Self, Error> {
 		let (req_tx, req_rx) = mpsc::unbounded_channel::<R>();
@@ -110,6 +130,7 @@ impl<R: Send + 'static, I: Send + 'static> Worker<R, I> {
 			Ok(Ok(info)) => Ok(Self {
 				tx: Some(req_tx),
 				handle: Some(handle),
+				teardown,
 				info,
 				abandoned: false,
 			}),
@@ -163,13 +184,53 @@ impl<R: Send + 'static, I: Send + 'static> Worker<R, I> {
 impl<R, I> Drop for Worker<R, I> {
 	fn drop(&mut self) {
 		// Drop the sender so the thread's `blocking_recv` returns `None` and it
-		// exits, dropping the codec on its own thread; then join so teardown (COM
-		// uninit) completes before we return. A wedged codec blocking the thread
-		// would stall this join, the same tradeoff as the capture pump.
+		// exits, dropping the codec on its own thread.
 		self.tx.take();
-		if let Some(handle) = self.handle.take() {
-			let _ = handle.join();
+		let Some(handle) = self.handle.take() else {
+			return;
+		};
+		match self.teardown {
+			Teardown::Join => {
+				let _ = handle.join();
+			}
+			Teardown::Detach => detached::push(handle),
 		}
+	}
+}
+
+/// Threads a dropped [`Worker`] left to exit on their own.
+mod detached {
+	use std::thread::JoinHandle;
+
+	#[cfg(test)]
+	thread_local! {
+		static DETACHED: std::cell::RefCell<Vec<JoinHandle<()>>> = const { std::cell::RefCell::new(Vec::new()) };
+	}
+
+	/// Kept per dropping thread under test so [`join`](super::join_detached) can wait them out.
+	#[cfg(test)]
+	pub(super) fn push(handle: JoinHandle<()>) {
+		DETACHED.with_borrow_mut(|detached| detached.push(handle));
+	}
+
+	#[cfg(not(test))]
+	pub(super) fn push(handle: JoinHandle<()>) {
+		drop(handle);
+	}
+
+	#[cfg(test)]
+	pub(super) fn take() -> Vec<JoinHandle<()>> {
+		DETACHED.take()
+	}
+}
+
+/// Wait for every codec thread a [`Worker`] dropped on this thread left behind,
+/// so a test reads the codec's teardown deterministically. A no-op for workers
+/// that join on drop.
+#[cfg(test)]
+pub(crate) fn join_detached() {
+	for handle in detached::take() {
+		let _ = handle.join();
 	}
 }
 
@@ -187,7 +248,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn an_init_that_drops_its_reply_is_a_worker_failure() {
-		let result = Worker::<(), ()>::open("test-codec", |_, _| {}).await;
+		let result = Worker::<(), ()>::open("test-codec", Teardown::Join, |_, _| {}).await;
 		assert!(matches!(result, Err(Error::CodecGone(_))));
 	}
 }

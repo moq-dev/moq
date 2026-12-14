@@ -19,7 +19,9 @@
 //! The `runtime` feature arms timers on tokio's clock. Without it, reads fall back
 //! to std, and waiting on the host clock panics. With `KIO_DENY_HOST_TIMERS=1` in the
 //! environment, a host timer that waits exits the process, so a test that waits on
-//! real time fails every run; one that needs real time calls [`host_time`].
+//! real time fails every run; with `KIO_DENY_HOST_WALL=1`, so does reading [`wall`] or [`origin`]
+//! where it resolves to the host's wall clock (an unpaused runtime, a plain thread, or a
+//! [`Deadlines`] queue with neither its own wall time nor an installed clock). One that needs real time calls [`host_time`].
 //!
 //! The `manual` feature adds `Manual::install`, which makes a [`Manual`] clock
 //! the ambient clock of one tokio runtime. It moves only when told to, never on
@@ -92,9 +94,8 @@ pub fn now() -> Instant {
 ///
 /// When the host's wall clock reads before 1970.
 pub fn wall() -> Wall {
-	#[cfg(feature = "manual")]
-	if let Some(clock) = deadline::installed() {
-		return clock.wall();
+	if let Some(wall) = deadline::wall() {
+		return wall;
 	}
 	#[cfg(feature = "sim")]
 	if let Some(wall) = sim::wall() {
@@ -114,9 +115,8 @@ pub fn wall() -> Wall {
 /// `origin()` returns, since a runtime clock's instant zero predates 1970 and so has no
 /// [`Wall`].
 pub fn origin() -> (Instant, Wall) {
-	#[cfg(feature = "manual")]
-	if let Some(clock) = deadline::installed() {
-		return clock.anchor();
+	if let Some(origin) = deadline::origin() {
+		return origin;
 	}
 	#[cfg(feature = "sim")]
 	if let Some(anchor) = sim::anchor() {

@@ -1,7 +1,7 @@
 # Cross-language tests
 
 Harnesses that span more than one language or need a server. Per-language unit
-tests live in each language's own justfile and are selected by `just check`.
+tests live in the Rust, JavaScript and SDK menus and are selected by `just check`.
 Run `just --list test` for the full recipe list; the table below routes common
 questions to a harness. For builds and CI selection, see the
 [development guide](../doc/setup/dev.md#checks-and-tests).
@@ -15,6 +15,7 @@ questions to a harness. For builds and CI selection, see the
 | [registry smoke](smoke/README.md) | `just test smoke` | published packages install and interoperate; see the guide for matrix selection |
 | [browser media](interop/README.md) | `just test media` | browser capture and playback deliver video and audio through publication lifecycle changes |
 | [failure drills](drill/README.md) | `just test drill` | relay and transport failures terminate or recover as expected |
+| [routing simulations](route.md) | `just test route-sweep`, `just test route-bench` | prefix resolution and forwarding after failures, discovery traffic with and without viewers, and track sharing in the warm routing prototype |
 | [mesh replay](mesh-replay/README.md) | `just test mesh-replay` | how long a mesh of real relays takes to feed every reader again and go quiet after link reopens, a crash, and a roll between the newest release and this checkout, and the control traffic each costs; the guide lists what fails a run |
 | [ts](ts/README.md) | `just test ts` | the subscriber's `export ts` output is IRD-compliant |
 | [native-play](native-play/README.md) | `just test native-play` | the shipped headless player follows overlapping publishers and fallback through decoded PCM on a private Linux null audio device |
@@ -24,7 +25,7 @@ questions to a harness. For builds and CI selection, see the
 | [steady](steady/README.md) | `just test steady` | the TS passthrough chain's import, relay, and export stop growing their allocated heap after warm-up on one steady broadcast |
 | [stream-credit](stream-credit/README.md) | `just test stream-credit` | a browser tab reads 300 live tracks past its ~100-stream WebTransport cap, the highest priority first, and nothing hangs |
 | qmux | `just test qmux` | `@moq/qmux`, as client and as server, interoperates with the Rust qmux 0.6.3 release on every QMux draft |
-| vr | `just test vr` | a VR180 left-right MP4 with ambisonic Opus keeps its catalog projection, stereo, and layout through import and a relay, and `demo/vr` lays out each eye and turns the sound field with the head |
+| cc608 | `just test cc608` | a generated CEA-608 fixture imported as fMP4, unwrapped and CMAF passthrough, lists a `cea608` CC1 caption track in its hang catalog (with `channel`) and its MSF catalog (without), and `<moq-watch>` selecting it over moq-lite-07 draws each caption word for word while its pictures play, a roll-up row staying up through a pause with no gap reported, reading either catalog |
 | video | `just test video` | the `@moq/video` renderer paints through WebGPU and falls back to Canvas2D after losing the GPU |
 | [json-properties](json-properties.md) | `just test json-properties` | both Snapshot codecs reconstruct, and both Window codecs emit the exact events for, random JSON sequences with replayable seeds |
 
@@ -52,9 +53,11 @@ needs. Binary overrides are staged too, including nested wire-compat cells.
 `/tmp/moq-test-ports-<uid>` (`HARNESS_PORT_ROOT`), held for the whole run, and
 released on the way out. That reservation is the point: probing for a free port and then
 releasing it is a race, and two runs that probe at the same moment pick the same
-number. The walk starts at `HARNESS_PORT_BASE` (4500). A reservation whose owner
+number. The Rust allocator starts at `HARNESS_PORT_BASE` (4500), scans up to
+8192 ports through 65535 and wraps to the base. Each call resumes after the
+last claim. Use `harness_ports LABEL COUNT` for a batch in `HARNESS_BATCH`. A reservation whose owner
 process is gone is reclaimed, atomically, so two reclaimers cannot both win.
-Replacement is serialized by `flock` on Linux or `lockf` on macOS, and the
+Replacement takes a per-port advisory file lock. The
 reservation records the owner's process start so a reused PID is not mistaken
 for the original run.
 

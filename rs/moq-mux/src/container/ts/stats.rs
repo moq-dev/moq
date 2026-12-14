@@ -58,7 +58,8 @@ pub struct Snapshot {
 	/// Packets before every listed PMT has arrived are acquisition and not counted; so are null
 	/// packets. An import of one program from a multiplex that lists
 	/// others counts no PID no table claims, since another program's PMT may. An SI PID has a
-	/// `.si` row only once it counts [`Stream::unplaced`] sections.
+	/// `.si` row only once it counts [`Stream::unplaced`], [`Stream::damaged`] or
+	/// [`Stream::refused`] sections.
 	// Keys read from strings: a flattened section loses JSON's integer-key parsing.
 	#[serde_as(as = "BTreeMap<serde_with::DisplayFromStr, _>")]
 	#[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -67,7 +68,8 @@ pub struct Snapshot {
 	/// table already in force standing, or, before any, delayed the program's start to the
 	/// next good repetition. Counted for the stream rather than per elementary stream, since
 	/// the PSI PIDs have no row of their own. TR 101 290 2.2 `CRC_error`, on the PAT and PMT
-	/// only: the reduced-SI set of its table 5.1b. Captured SI is not CRC-checked.
+	/// only: the reduced-SI set of its table 5.1b. A captured SI section that fails its CRC
+	/// counts in its PID's [`Stream::damaged`] instead.
 	#[serde(skip_serializing_if = "is_zero")]
 	pub crc_error: u64,
 	/// 1.1 `TS_sync_loss`: sync lost after two consecutive corrupt sync bytes on the packet
@@ -167,12 +169,13 @@ pub struct Stream {
 	/// counted separately from a resync.
 	#[serde(skip_serializing_if = "is_zero")]
 	pub unconfirmed: u64,
-	/// Damaged packets or PES refused whole on this PID. Export stays zero.
+	/// Damaged packets or PES refused whole on this PID, and SI sections dropped for a CRC-32
+	/// that does not match. Export stays zero.
 	#[serde(skip_serializing_if = "is_zero")]
 	pub damaged: u64,
 	/// Whole PES or sections, SI included, dropped because the program clock could not place
-	/// them: before the first PCR, after the last with no interval to extrapolate from, or
-	/// before the broadcast clock's zero. Any PES lands before that zero while its stream is
+	/// them: before the first PCR, after the last with no interval to extrapolate from (whole
+	/// PES and sections only: SI ages from the last PCR), or before the broadcast clock's zero. Any PES lands before that zero while its stream is
 	/// still behind a wrap the import's first PTS already crossed. Export stays zero.
 	#[serde(skip_serializing_if = "is_zero")]
 	pub unplaced: u64,
@@ -184,7 +187,8 @@ pub struct Stream {
 	/// `pack_header_field`, a TREF), an unbounded non-video PES, or a header export refuses,
 	/// whose track ends and leaves the catalog. Once for each TS-scrambled packet on a carried
 	/// stream, which the raw lane could carry, and each PES-scrambled PES on one; the stream
-	/// resumes once it is clear. And once for
+	/// resumes once it is clear. Once for each SI table refused for outgrowing the capture's
+	/// budget, whose snapshot goes empty and leaves the catalog. And once for
 	/// each packet on a PID no table claims ([`Snapshot::streams`]). Export stays zero.
 	#[serde(skip_serializing_if = "is_zero")]
 	pub refused: u64,

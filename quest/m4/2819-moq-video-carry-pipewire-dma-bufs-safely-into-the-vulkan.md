@@ -35,4 +35,4 @@ Refs #2481, #1837.
 
 ## Related
 
-- [Video hardware validation](/quest/m5/video-hardware.md) - owns the KDE capture stall and the shared-memory fallback check
+- [Video hardware validation](/quest/parked/video-hardware.md) - owns the KDE capture stall and the shared-memory fallback check

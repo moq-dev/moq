@@ -1,6 +1,7 @@
 import { Duration } from "@moq/clock";
 import type { Getter } from "@moq/signals";
 import type * as Auth from "../auth.ts";
+import type { Audience } from "../bandwidth.ts";
 import { closeReason, ProtocolViolation, StreamError } from "../error.ts";
 import { Cost, randomHop } from "../hop.ts";
 import { IetfSessionCode } from "../ietf/error.ts";
@@ -11,7 +12,7 @@ import type { Consumer as OriginConsumer, Producer as OriginProducer } from "../
 import { acceptBudget, Reader, Stream, UnexpectedEnd, Writer } from "../stream.ts";
 import { wireOf } from "../wire.ts";
 import type * as Liveness from "./liveness.ts";
-import type { Session } from "./session.ts";
+import type { Opened } from "./session.ts";
 
 /** A supported version: the ALPN that negotiates it, and its moq-lite or moq-transport version. */
 type Version = { alpn: string; lite: Lite.Version } | { alpn: string; ietf: Ietf.IetfVersion };
@@ -68,6 +69,8 @@ export type SessionProps = {
 	implementation: string;
 	/** The PROBE target to send a peer that advertised `Increase`. */
 	probeTarget?: Getter<number>;
+	/** The connection whose allocator counts the subscriptions the session serves. */
+	audience?: Audience;
 	/** The peer's liveness, on a transport that probes it. */
 	liveness?: Getter<Liveness.Liveness>;
 } & Link;
@@ -81,7 +84,7 @@ export async function pinned(
 	quic: WebTransport,
 	protocol: string | undefined,
 	wiring: SessionProps,
-): Promise<Session | undefined> {
+): Promise<Opened | undefined> {
 	if (protocol === undefined || protocol === Lite.ALPN) return undefined;
 	const version = PINNED.get(protocol);
 	if (!version) throw new Error(`unsupported WebTransport protocol: ${protocol}`);

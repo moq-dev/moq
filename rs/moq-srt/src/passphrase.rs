@@ -3,8 +3,8 @@
 use std::fmt;
 use std::str::FromStr;
 
-use srt_protocol::settings::KeySettings;
-use srt_tokio::options::{self, KeySize};
+use kodecs_srt::options::{self, KeySize, MediaDirection};
+use kodecs_srt::settings::KeySettings;
 
 use crate::{Error, Result};
 
@@ -21,19 +21,17 @@ impl Passphrase {
 	/// The longest passphrase SRT takes, in bytes.
 	pub const MAX: usize = 79;
 
-	/// The key settings for a connection whose caller advertised `key_size`.
-	///
-	/// srt-protocol panics when the size a listener keys with differs from the one the caller
-	/// advertised, so the caller's is the only size used. A caller advertising none (libsrt
-	/// without `pbkeylen`) wraps AES-128 keys, which is what `Unspecified` unwraps.
-	pub(crate) fn key_settings(&self, key_size: KeySize) -> KeySettings {
+	/// The key settings for an accepted connection carrying media `direction` from here. A
+	/// listener takes the caller's keys at whatever size it sent them, so none is chosen here.
+	pub(crate) fn key_settings(&self, direction: MediaDirection) -> KeySettings {
 		KeySettings {
-			key_size,
+			direction,
+			key_size: KeySize::Unspecified,
 			passphrase: self.0.clone(),
 		}
 	}
 
-	/// The passphrase in srt-protocol's form, for a caller's socket options.
+	/// The passphrase in kodecs-srt's form, for a caller's socket options.
 	pub(crate) fn options(&self) -> options::Passphrase {
 		self.0.clone()
 	}

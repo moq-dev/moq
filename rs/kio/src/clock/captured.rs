@@ -17,6 +17,8 @@ pub struct Clock(Source);
 enum Source {
 	/// The host clock every unpaused runtime and plain thread shares.
 	Host,
+	/// A [`Deadlines`](crate::clock::Deadlines) queue with a wall time of its own.
+	Queue(crate::clock::Deadlines),
 	/// A tokio runtime's own clock, which differs from the host's while it is paused.
 	#[cfg(feature = "runtime")]
 	Runtime(tokio::runtime::Handle),
@@ -31,10 +33,15 @@ enum Source {
 impl Clock {
 	/// Capture the ambient clock, in the order [`now`](crate::clock::now) picks it.
 	///
-	/// An entered [`Deadlines`](crate::clock::Deadlines) queue is a view of the clock it is
-	/// advanced from, so the capture is that clock: the installed or simulated one, else the host's.
+	/// An entered [`Deadlines`](crate::clock::Deadlines) queue with its own wall time is the
+	/// capture. Any other is a view of the clock it is advanced from, so the capture is that clock:
+	/// the installed or simulated one, else the host's.
 	pub fn current() -> Self {
-		let entered = super::deadline::entered().is_some();
+		let entered = super::deadline::entered();
+		if let Some(queue) = entered.as_ref().filter(|queue| queue.owns_wall()) {
+			return Self(Source::Queue(queue.clone()));
+		}
+		let entered = entered.is_some();
 		#[cfg(feature = "manual")]
 		if entered && let Some(clock) = super::deadline::installed() {
 			return Self(Source::Installed(clock));
@@ -65,6 +72,7 @@ impl Clock {
 	pub fn now(&self) -> Instant {
 		match &self.0 {
 			Source::Host => super::runtime::host_now(),
+			Source::Queue(queue) => queue.now(),
 			#[cfg(feature = "runtime")]
 			Source::Runtime(runtime) => {
 				let _entered = runtime.enter();
@@ -85,7 +93,8 @@ impl Clock {
 	/// reads before 1970.
 	pub fn wall(&self) -> Wall {
 		match &self.0 {
-			Source::Host => super::runtime::wall(),
+			Source::Host => super::runtime::host_wall(),
+			Source::Queue(queue) => queue.wall().expect("the queue keeps its own wall time"),
 			#[cfg(feature = "runtime")]
 			Source::Runtime(runtime) => {
 				let _entered = runtime.enter();
@@ -112,6 +121,8 @@ impl Clock {
 	pub fn suspended(&self) -> Duration {
 		match &self.0 {
 			Source::Host => super::runtime::suspended(),
+			// Handed only instants, the queue never sees the host sleep.
+			Source::Queue(_) => std::time::Duration::ZERO,
 			#[cfg(feature = "runtime")]
 			Source::Runtime(_) => super::runtime::suspended(),
 			#[cfg(feature = "manual")]
@@ -127,16 +138,13 @@ impl PartialEq for Clock {
 	fn eq(&self, other: &Self) -> bool {
 		match (&self.0, &other.0) {
 			(Source::Host, Source::Host) => true,
+			(Source::Queue(a), Source::Queue(b)) => a.same(b),
 			#[cfg(feature = "runtime")]
 			(Source::Runtime(a), Source::Runtime(b)) => a.id() == b.id(),
 			#[cfg(feature = "manual")]
 			(Source::Installed(a), Source::Installed(b)) => a.same(b),
 			#[cfg(feature = "sim")]
 			(Source::Sim(a), Source::Sim(b)) => a == b,
-			#[cfg_attr(
-				not(any(feature = "runtime", feature = "sim")),
-				expect(unreachable_patterns, reason = "only the host clock exists without features")
-			)]
 			_ => false,
 		}
 	}
@@ -148,6 +156,7 @@ impl std::fmt::Debug for Clock {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		match &self.0 {
 			Source::Host => f.write_str("Host"),
+			Source::Queue(queue) => f.debug_tuple("Queue").field(&queue.now()).finish(),
 			#[cfg(feature = "runtime")]
 			Source::Runtime(runtime) => f.debug_tuple("Runtime").field(&runtime.id()).finish(),
 			#[cfg(feature = "manual")]

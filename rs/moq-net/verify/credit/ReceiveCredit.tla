@@ -275,9 +275,9 @@ Stop(s) ==
 
 \* `Stream::poll_lease` for one unit, from `r`: hand out what arrived, or wait for it.
 Lease(s, r, sl, ch) ==
-    LET filled == [r EXCEPT !.filled = r.arr, !.unl = FALSE, !.leased = TRUE, !.want = FALSE,
+    LET filled == [r EXCEPT !.filled = r.arr, !.unl = TRUE, !.leased = TRUE, !.want = FALSE,
                             !.ready = FALSE]
-        f == Queue([filled EXCEPT !.ranked = filled.ranked \/ Held(filled) > 0])
+        f == [filled EXCEPT !.ranked = filled.ranked \/ Held(filled) > 0]
         len == f.filled - f.taken
         frameRem == FrameLen - (f.taken % FrameLen)
         segRem == Seg - (f.taken % Seg)
@@ -286,10 +286,10 @@ Lease(s, r, sl, ch) ==
        /\ IF len > 0
           THEN \E chunk \in 1..len :
                  LET take == IF chunk >= frameRem THEN frameRem ELSE Min(chunk, segRem) IN
-                 /\ q' = [q EXCEPT ![s] = [f EXCEPT !.out = TRUE, !.hand = take, !.unl = TRUE]]
+                 /\ q' = [q EXCEPT ![s] = Queue([f EXCEPT !.out = TRUE, !.hand = take])]
                  /\ pc' = [pc EXCEPT ![s] = "out"]
                  /\ UNCHANGED <<credited, stuckWaiting, woken>>
-          ELSE LET waiting == Queue([f EXCEPT !.want = TRUE, !.unl = TRUE]) IN
+          ELSE LET waiting == Queue([f EXCEPT !.want = TRUE]) IN
                \E p \in Pass([q EXCEPT ![s] = waiting], credited) :
                  \* Parked, unless the pass evicted the stream itself.
                  /\ Settle(p, [woken EXCEPT ![s] = p.q[s].rdr = "evicted"])

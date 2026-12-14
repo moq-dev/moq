@@ -1148,6 +1148,7 @@ mod tests {
 	/// first keyframe, which carries the SDP's SPS and PPS in band.
 	#[tokio::test]
 	async fn h264_and_aac_start_on_a_keyframe() {
+		kio::clock::host_time(); // real sockets
 		let server = Server::bind(vec![Media::H264 { sprop: true }, Media::Aac]).await;
 		let (broadcast, catalog) = broadcast();
 		let client = client(server.url());
@@ -1215,6 +1216,7 @@ mod tests {
 	/// keyframe, and it carries the SDP's parameter sets.
 	#[tokio::test]
 	async fn h264_starts_on_a_recovery_point() {
+		kio::clock::host_time(); // real sockets
 		let server = Server::bind(vec![Media::H264 { sprop: true }]).await;
 		let (broadcast, catalog) = broadcast();
 		let client = client(server.url());
@@ -1252,6 +1254,7 @@ mod tests {
 	/// started, are dropped rather than taken for a jump.
 	#[tokio::test]
 	async fn h265_starts_on_a_cra() {
+		kio::clock::host_time(); // real sockets
 		let server = Server::bind(vec![Media::H265]).await;
 		let (broadcast, catalog) = broadcast();
 		let client = client(server.url());
@@ -1299,6 +1302,7 @@ mod tests {
 	#[tokio::test]
 	#[tracing_test::traced_test]
 	async fn g711_is_skipped() {
+		kio::clock::host_time(); // real sockets
 		let server = Server::bind(vec![Media::H264 { sprop: true }, Media::Pcmu]).await;
 		let (broadcast, catalog) = broadcast();
 		let client = client(server.url());
@@ -1318,6 +1322,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn no_supported_stream_is_refused() {
+		kio::clock::host_time(); // real sockets
 		let server = Server::bind(vec![Media::Pcmu]).await;
 		let (broadcast, catalog) = broadcast();
 		let client = client(server.url());
@@ -1332,6 +1337,7 @@ mod tests {
 	/// the tracks cleanly with only the frames before the jump.
 	#[tokio::test]
 	async fn a_timestamp_jump_ends_the_session() {
+		kio::clock::host_time(); // real sockets
 		// Parameter sets in band only, as many cameras send them.
 		let server = Server::bind(vec![Media::H264 { sprop: false }]).await;
 		let (broadcast, catalog) = broadcast();
@@ -1359,6 +1365,7 @@ mod tests {
 	/// identity, each new broadcast with its own catalog.
 	#[tokio::test]
 	async fn two_sessions_restart_together_on_a_jump() {
+		kio::clock::host_time(); // real sockets
 		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 		tokio::spawn(moq_net::clock::run(driver));
 		let sd = Server::bind(vec![Media::H264 { sprop: true }]).await;
@@ -1432,6 +1439,7 @@ mod tests {
 	#[tokio::test]
 	#[tracing_test::traced_test]
 	async fn credentials_ride_the_userinfo() {
+		kio::clock::host_time(); // real sockets
 		let server = Server::bind(vec![Media::H264 { sprop: true }])
 			.await
 			.with_basic_auth("admin", "p@ss word");
@@ -1684,6 +1692,7 @@ mod tests {
 	/// whose references never arrived.
 	#[tokio::test]
 	async fn packet_loss_waits_for_a_keyframe() {
+		kio::clock::host_time(); // real sockets
 		let server = Server::bind(vec![Media::H264 { sprop: true }]).await;
 		let (broadcast, catalog) = broadcast();
 		let client = client(server.url());
@@ -1719,6 +1728,7 @@ mod tests {
 	/// A first keyframe that lost a packet is damaged, so the track opens on the next one.
 	#[tokio::test]
 	async fn a_lossy_first_keyframe_is_dropped() {
+		kio::clock::host_time(); // real sockets
 		let server = Server::bind(vec![Media::H264 { sprop: true }]).await;
 		let (broadcast, catalog) = broadcast();
 		let client = client(server.url());
@@ -1857,6 +1867,7 @@ mod tests {
 	/// while its timestamps stay the session's own, moved by the lead.
 	#[tokio::test]
 	async fn the_catalog_clock_times_a_frame_at_its_arrival() {
+		kio::clock::host_time(); // real sockets
 		let server = Server::bind(vec![Media::H265]).await;
 		let (broadcast, catalog, pull) = pull(client(server.url()));
 
@@ -2135,6 +2146,7 @@ mod tests {
 	/// session to be placed.
 	#[tokio::test]
 	async fn an_audio_only_session_is_timed_on_its_first_frame() {
+		kio::clock::host_time(); // real sockets
 		let server = Server::bind(vec![Media::Aac]).await;
 		let (broadcast, catalog, pull) = pull(client(server.url()));
 
@@ -2415,6 +2427,8 @@ mod tests {
 	/// exactly as far before it as their timestamps are apart.
 	#[test]
 	fn a_replay_with_a_wrong_camera_clock_is_placed_on_its_live_frames() {
+		let _clock =
+			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		let (broadcast, catalog) = broadcast();
 		let track = broadcast.unique_track(".aac", catalog.track_info(hang::catalog::PRIORITY.audio));
 		let config = aac::config(fake::AAC_CONFIG).unwrap();
@@ -2568,6 +2582,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn wrong_credentials_are_unauthorized() {
+		kio::clock::host_time(); // real sockets
 		let server = Server::bind(vec![Media::H264 { sprop: true }])
 			.await
 			.with_basic_auth("admin", "secret");
@@ -2585,6 +2600,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn forbidden_is_unauthorized() {
+		kio::clock::host_time(); // real sockets
 		let server = Server::bind(vec![Media::H264 { sprop: true }]).await.forbidden();
 		let client = client(server.url());
 		let (broadcast, catalog) = broadcast();

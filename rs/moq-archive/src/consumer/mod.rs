@@ -14,10 +14,18 @@
 //! finds added tracks, and one LIST per track after its newest key finds new objects. That LIST
 //! covers the whole track instead once the objects added since its last whole listing outnumber
 //! the ones that listing found, and a read that finds an object gone lists the whole track at
-//! once, so a reader attached to a pruned archive indexes about what the store retains. A fetch of
-//! a group past the newest one stored waits for the recording to reach it. Once the prefix holds
-//! `.end`, each track ends as recorded and refreshing stops. Without it the archive stays live,
-//! which is also how one whose producer stopped early reads.
+//! once, so a reader attached to a pruned archive indexes about what the store retains. When the
+//! prefix holds `.skips/`, each refresh also lists each track's skip-only records after the newest
+//! one read, so replay answers the keys they cover as skipped, including keys already answered as
+//! not found before the record was listed. A fetch of a group past the newest one stored waits
+//! for the recording to reach it. Once the prefix holds `.end`, each track ends as recorded and
+//! refreshing stops, and such a fetch reads as the hole up to the track's end. Without it the archive stays
+//! live by default. A host that knows the writer has stopped can set [`Config::finished`] when
+//! opening or call [`Finisher::finish`] while serving. Both leave the store untouched.
+//!
+//! A track directory whose `.info` is gone expired, as under a store lifecycle rule that expires
+//! every object by its own age, and is skipped while every other track is served. Each refresh
+//! checks a skipped track again, serving it once its `.info` is back.
 //!
 //! ```no_run
 //! # async fn example(broadcast: moq_net::broadcast::Producer) -> moq_archive::Result<()> {
@@ -37,7 +45,7 @@ mod track;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
@@ -56,6 +64,8 @@ use index::{Index, Start};
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Config {
+	/// Treat the opening listing as final even without `.end`. Defaults to false.
+	pub finished: bool,
 	/// How often a growing archive is listed for new objects and tracks.
 	pub refresh: Duration,
 	/// The most object bytes kept in memory, so neighbouring groups come from one GET.
@@ -65,6 +75,7 @@ pub struct Config {
 impl Default for Config {
 	fn default() -> Self {
 		Self {
+			finished: false,
 			refresh: Duration::from_secs(1),
 			cache: 64 * 1024 * 1024,
 		}
@@ -72,6 +83,12 @@ impl Default for Config {
 }
 
 impl Config {
+	/// Set [`finished`](Self::finished).
+	pub fn with_finished(mut self, finished: bool) -> Self {
+		self.finished = finished;
+		self
+	}
+
 	/// Set [`refresh`](Self::refresh).
 	pub fn with_refresh(mut self, refresh: Duration) -> Self {
 		self.refresh = refresh;
@@ -93,8 +110,25 @@ pub struct Consumer<S> {
 	requests: broadcast::Requests,
 	refresh: Duration,
 	tracks: HashMap<String, Track>,
-	/// Whether the prefix held `.end`, so every track ended and nothing is refreshed.
+	/// Tracks skipped since a listing confirmed their `.info` gone.
+	expired: HashSet<String>,
+	finish: kio::Producer<()>,
+	/// Every track has ended and nothing is refreshed.
 	ended: bool,
+}
+
+/// Signals that a [`Consumer`]'s archive will no longer grow. Dropping it does nothing.
+pub struct Finisher {
+	finish: kio::Producer<()>,
+}
+
+impl Finisher {
+	/// Ask [`Consumer::run`] to take a final listing after any refresh in progress and end
+	/// tracks as if `.end` were present. Returns immediately. Replay keeps serving history
+	/// without writing to the store. Has no effect once the archive has ended.
+	pub fn finish(self) {
+		let _ = self.finish.close();
+	}
 }
 
 struct Shared<S> {
@@ -115,8 +149,12 @@ struct Refreshed {
 	added: Vec<(String, moq_net::track::Info, Arc<Mutex<Index>>)>,
 	/// Each track's new objects, fed live from the sequence given.
 	pushes: Vec<(String, Vec<Arc<Object>>, u64)>,
-	/// Each track's clean end, if it has one, once the prefix holds `.end`.
+	/// Each track's keys answered as not found that skip-only records listed since cover.
+	late: Vec<(String, Vec<std::ops::Range<u64>>)>,
+	/// Each track's clean end, if it has one, on the final listing.
 	ends: Option<Vec<(String, Option<End>)>>,
+	/// Every listed track still skipped for its missing `.info`.
+	expired: HashSet<String>,
 }
 
 /// A track as a refresh starts: where its listing resumes and whether its feed started.
@@ -130,8 +168,8 @@ impl<S: ObjectStore> Consumer<S> {
 	/// List `store`'s prefix and create every stored track on `broadcast`, so a host can announce
 	/// it with every track listed.
 	///
-	/// Fails with [`Error::NotFound`] when the prefix holds no track, and with [`Error::Path`]
-	/// when it holds a key the layout does not name.
+	/// Fails with [`Error::NotFound`] when the prefix holds no track with its `.info`, and with
+	/// [`Error::Path`] when it holds a key the layout does not name.
 	pub async fn open(store: Store<S>, broadcast: broadcast::Producer, config: Config) -> Result<Self> {
 		let shared = Arc::new(Shared {
 			store,
@@ -148,14 +186,23 @@ impl<S: ObjectStore> Consumer<S> {
 			broadcast,
 			refresh: config.refresh,
 			tracks: HashMap::new(),
+			expired: HashSet::new(),
+			finish: kio::Producer::new(()),
 			ended: false,
 		};
-		let refreshed = refresh(consumer.shared.clone(), Vec::new()).await?;
+		let refreshed = refresh(consumer.shared.clone(), Vec::new(), HashSet::new(), config.finished).await?;
 		if refreshed.added.is_empty() {
 			return Err(Error::NotFound(consumer.shared.store.prefix().to_string()));
 		}
 		consumer.apply(refreshed)?;
 		Ok(consumer)
+	}
+
+	/// A handle to signal the end of recording from any task or synchronous code.
+	pub fn finisher(&self) -> Finisher {
+		Finisher {
+			finish: self.finish.clone(),
+		}
 	}
 
 	/// Serve the archive until the broadcast closes, following it while it grows.
@@ -184,11 +231,14 @@ impl<S: ObjectStore> Consumer<S> {
 		loop {
 			if refreshing.is_none() && !self.ended {
 				let snapshots = self.snapshots();
-				let (shared, period) = (self.shared.clone(), self.refresh);
+				let (shared, period, expired) = (self.shared.clone(), self.refresh, self.expired.clone());
+				let finish = self.finish.clone();
 				refreshing = Some(
 					async move {
-						kio::clock::sleep(period).await;
-						refresh(shared, snapshots).await
+						// A refresh advances index cursors before apply feeds the live tracks.
+						// Interrupt only the sleep, never discard a listing already underway.
+						let finished = kio::clock::timeout(period, finish.closed()).await.is_ok();
+						refresh(shared, snapshots, expired, finished).await
 					}
 					.boxed(),
 				);
@@ -197,7 +247,13 @@ impl<S: ObjectStore> Consumer<S> {
 			let event = kio::wait(|waiter| {
 				for track in self.tracks.values() {
 					while let Poll::Ready(Ok(Some(fill))) = track.dynamic.poll_requested_fill(waiter) {
-						let serve = track::serve(self.shared.clone(), track.index.clone(), track.live.reach(), fill);
+						let serve = track::serve(
+							self.shared.clone(),
+							track.index.clone(),
+							track.live.reach(),
+							track.dynamic.clone(),
+							fill,
+						);
 						fills.push(task(serve.boxed()));
 					}
 				}
@@ -242,12 +298,14 @@ impl<S: ObjectStore> Consumer<S> {
 	}
 
 	fn apply(&mut self, refreshed: Refreshed) -> Result<()> {
+		self.expired = refreshed.expired;
 		for (name, info, index) in refreshed.added {
 			let producer = self
 				.broadcast
 				.create_track(name.as_str(), info)
 				.ok_or(moq_net::Error::Duplicate)?;
-			let dynamic = producer.requests();
+			// The store serves a fill from any frame of a stored group.
+			let dynamic = producer.requests().partial_groups();
 			self.tracks.insert(
 				name,
 				Track {
@@ -259,13 +317,24 @@ impl<S: ObjectStore> Consumer<S> {
 		}
 		for (name, objects, from) in refreshed.pushes {
 			if let Some(track) = self.tracks.get_mut(&name) {
-				track.live.push(&objects, from)?;
+				let mut index = track.index.lock().unwrap();
+				track.live.push(&objects, from, &mut index)?;
+			}
+		}
+		// A skip supersedes the drop that answered the key before its record was listed, so every
+		// later read agrees with a consumer opened after.
+		for (name, late) in refreshed.late {
+			if let Some(track) = self.tracks.get(&name) {
+				for run in late {
+					track.dynamic.skip_groups(run);
+				}
 			}
 		}
 		if let Some(ends) = refreshed.ends {
 			for (name, end) in ends {
 				if let Some(track) = self.tracks.get_mut(&name) {
-					track.live.end(end)?;
+					let mut index = track.index.lock().unwrap();
+					track.live.end(end, &mut index)?;
 				}
 			}
 			self.ended = true;
@@ -275,14 +344,19 @@ impl<S: ObjectStore> Consumer<S> {
 }
 
 /// List the prefix for added tracks and `.end`, then each track after its newest key, and GET
-/// what each track's live feed takes next.
-async fn refresh<S: ObjectStore>(shared: Arc<Shared<S>>, mut tracks: Vec<Snapshot>) -> Result<Refreshed> {
+/// what each track's live feed takes next. `expired` names the tracks already confirmed to have
+/// lost their `.info`.
+async fn refresh<S: ObjectStore>(
+	shared: Arc<Shared<S>>,
+	mut tracks: Vec<Snapshot>,
+	expired: HashSet<String>,
+	mut ended: bool,
+) -> Result<Refreshed> {
 	let store = &shared.store;
 	let prefix = store.prefix();
 	let scope = (!prefix.as_ref().is_empty()).then_some(prefix);
 	let listed = store.inner().list_with_delimiter(scope).await?;
 
-	let mut ended = false;
 	for object in &listed.objects {
 		match object.location.filename() {
 			Some(layout::BROADCAST_END) => ended = true,
@@ -290,16 +364,26 @@ async fn refresh<S: ObjectStore>(shared: Arc<Shared<S>>, mut tracks: Vec<Snapsho
 		}
 	}
 
+	// Only a v3 writer stores skip-only records, so an archive without any lists none.
+	let mut skips = false;
 	let mut refreshed = Refreshed::default();
 	for dir in listed.common_prefixes {
 		let segment = dir.filename().ok_or_else(|| Error::Path(dir.to_string()))?;
+		if segment == layout::SKIPS_DIR {
+			skips = true;
+			continue;
+		}
 		let name = layout::parse_track(segment)?;
 		if tracks.iter().any(|track| track.name == name) {
 			continue;
 		}
-		let stored = index::info(store.inner(), &dir).await?;
+		let Some(stored) = index::info(store.inner(), &dir, expired.contains(&name)).await? else {
+			refreshed.expired.insert(name);
+			continue;
+		};
 		let info = track::info(&stored)?;
-		let index = Arc::new(Mutex::new(Index::new(dir, &stored)?));
+		let skips_dir = layout::track_skips_dir(prefix, &name)?;
+		let index = Arc::new(Mutex::new(Index::new(dir, skips_dir, &stored)?));
 		refreshed.added.push((name.clone(), info, index.clone()));
 		tracks.push(Snapshot {
 			name,
@@ -312,6 +396,13 @@ async fn refresh<S: ObjectStore>(shared: Arc<Shared<S>>, mut tracks: Vec<Snapsho
 	for track in tracks {
 		let timed = track.index.lock().unwrap().timed();
 		let listed = index::refresh(store.inner(), &track.index, ended).await?;
+		// Listed after the objects, so a skip recorded before them is known when they are fed.
+		if skips {
+			let late = index::refresh_skips(store.inner(), &track.index).await?;
+			if !late.is_empty() {
+				refreshed.late.push((track.name.clone(), late));
+			}
+		}
 		if ended {
 			ends.push((track.name.clone(), listed.end));
 		}

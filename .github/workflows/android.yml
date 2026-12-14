@@ -1,13 +1,14 @@
 name: Android
 
-# Compiles moq-video for Android, which no landing worker does.
+# Compiles and lints moq-video for Android, which no landing worker does.
 # Its MediaCodec encoder and decoder, the `Surface::HardwareBuffer` variant and
 # the `frame::android` module are all `#[cfg(target_os = "android")]`, so every
 # Linux job compiles them to nothing, and a moq-net change that breaks them
 # (a bitrate turning into a `bandwidth::Rate`, say) lands on main unnoticed.
 #
-# Outside Nix, unlike the merge queue: the dev shell has no NDK, and the GitHub
-# ubuntu image ships one that cargo-ndk finds through `ANDROID_NDK_HOME`. The
+# Outside Nix, unlike the merge queue: the default dev shell has no NDK, and the
+# GitHub ubuntu image ships one that cargo-ndk finds through `ANDROID_NDK_HOME`
+# (the version the opt-in `nix develop .#android` shell pinned for local runs). The
 # recipe is still `just rs android`, so a local run and this one compile the
 # same thing, and rust-toolchain.toml still pins the compiler.
 #
@@ -31,9 +32,14 @@ permissions:
 
 on:
   workflow_call:
+    inputs:
+      emulator:
+        description: Run the emulator instead of the cross-build
+        type: boolean
+        default: false
 
 concurrency:
-  group: android-${{ github.ref }}
+  group: android-${{ inputs.emulator }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -42,6 +48,7 @@ env:
 
 jobs:
   android:
+    if: ${{ !inputs.emulator }}
     name: Android
     # x86_64 rather than the arm runners Nightly uses: GitHub documents the
     # Android SDK and NDK as preinstalled on this image.
@@ -74,10 +81,11 @@ jobs:
           cargo hakari disable
           cargo update --workspace
 
-      - name: Check
+      - name: Lint and build
         run: just rs android
 
   emulator:
+    if: inputs.emulator
     name: Android emulator
     runs-on: ubuntu-24.04
     timeout-minutes: 30

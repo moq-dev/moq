@@ -1,6 +1,7 @@
 //! Admission and lease behavior for a gateway embedding the relay.
 
 use crate::{auth, cluster};
+use axum::http;
 use moq_auth::{Grant, Prefix, Prefixes, Role, Transport, lease};
 
 fn prefixes(texts: &[&str]) -> Prefixes {
@@ -14,13 +15,13 @@ async fn gateway_admission_scopes_origins_and_revoke_stops_work() {
 	let mut grant = Grant::new(prefixes(&["media"]), prefixes(&["watch"]));
 	grant.root = Some("canonical".into());
 	grant.tier = Some("gateway".into());
-	let decider = tokio::spawn(async move {
+	let decider = tokio::spawn(crate::task::boxed(async move {
 		let admission = admissions.next().await.expect("gateway asks to connect");
 		assert_eq!(admission.request.transport, Transport::Rtmp);
 		let (producer, consumer) = lease::Producer::new(grant);
 		admission.grant(consumer);
 		producer
-	});
+	}));
 
 	let mut request = auth.request(Transport::Rtmp, "/legacy");
 	request.role = Some(Role::Publisher);
@@ -44,13 +45,13 @@ async fn gateway_admission_scopes_origins_and_revoke_stops_work() {
 async fn a_gateway_role_without_scope_is_forbidden() {
 	let cluster = cluster::Cluster::spawn(cluster::Options::default()).unwrap();
 	let (auth, mut admissions) = auth::Auth::embedded("edge");
-	tokio::spawn(async move {
+	tokio::spawn(crate::task::boxed(async move {
 		let admission = admissions.next().await.unwrap();
 		admission.grant(lease::Consumer::fixed(Grant::new(
 			prefixes(&["media"]),
 			Prefixes::new(),
 		)));
-	});
+	}));
 	let mut request = auth.request(Transport::WebRtc, "/room");
 	request.role = Some(Role::Subscriber);
 	assert!(matches!(
@@ -63,12 +64,12 @@ async fn a_gateway_role_without_scope_is_forbidden() {
 async fn completed_gateway_work_closes_its_lease() {
 	let cluster = cluster::Cluster::spawn(cluster::Options::default()).unwrap();
 	let (auth, mut admissions) = auth::Auth::embedded("edge");
-	let decider = tokio::spawn(async move {
+	let decider = tokio::spawn(crate::task::boxed(async move {
 		let admission = admissions.next().await.unwrap();
 		let (producer, consumer) = lease::Producer::new(Grant::new(prefixes(&["media"]), Prefixes::new()));
 		admission.grant(consumer);
 		producer
-	});
+	}));
 	let admitted = cluster
 		.admit(&auth, auth.request(Transport::Srt, "/room"))
 		.await
@@ -82,12 +83,12 @@ async fn completed_gateway_work_closes_its_lease() {
 async fn a_narrowed_gateway_grant_stops_work() {
 	let cluster = cluster::Cluster::spawn(cluster::Options::default()).unwrap();
 	let (auth, mut admissions) = auth::Auth::embedded("edge");
-	let decider = tokio::spawn(async move {
+	let decider = tokio::spawn(crate::task::boxed(async move {
 		let admission = admissions.next().await.unwrap();
 		let (producer, consumer) = lease::Producer::new(Grant::new(prefixes(&["media"]), Prefixes::new()));
 		admission.grant(consumer);
 		producer
-	});
+	}));
 	let mut request = auth.request(Transport::Rtmp, "/room");
 	request.role = Some(Role::Publisher);
 	let admitted = cluster.admit(&auth, request).await.unwrap();
@@ -118,7 +119,7 @@ async fn a_moved_gateway_tier_retags_its_stats() {
 	let (auth, mut admissions) = auth::Auth::embedded("edge");
 	let mut grant = Grant::new(prefixes(&["media"]), Prefixes::new());
 	grant.tier = Some("gateway".into());
-	let decider = tokio::spawn({
+	let decider = tokio::spawn(crate::task::boxed({
 		let grant = grant.clone();
 		async move {
 			let admission = admissions.next().await.unwrap();
@@ -126,7 +127,7 @@ async fn a_moved_gateway_tier_retags_its_stats() {
 			admission.grant(consumer);
 			producer
 		}
-	});
+	}));
 	let admitted = cluster
 		.admit(&auth, auth.request(Transport::Srt, "/room"))
 		.await
@@ -134,7 +135,10 @@ async fn a_moved_gateway_tier_retags_its_stats() {
 	let producer = decider.await.unwrap();
 	assert_eq!(active("gateway"), 1);
 
-	let work = tokio::spawn(auth::hold(admitted.lease, std::future::pending::<()>()));
+	let work = tokio::spawn(crate::task::boxed(auth::hold(
+		admitted.lease,
+		std::future::pending::<()>(),
+	)));
 	grant.tier = Some("moved".into());
 	producer.update(grant);
 	kio::clock::timeout(std::time::Duration::from_secs(5), async {
@@ -219,4 +223,65 @@ async fn embedded_expired_refusals_keep_verified_root_and_tier() {
 		assert_eq!(presence.sessions_started, 0);
 		assert_eq!(presence.sessions_refused.expired, 1);
 	}
+}
+
+/// A capped credential refused on a transport that cannot pace it reports, and counts
+/// under, the grant's own label and tier. A revalidated cap on a live session ends its
+/// lease instead, as a session termination rather than an admission refusal.
+#[tokio::test]
+async fn unenforced_cap_refusals_keep_the_grants_label_and_tier() {
+	use moq_net::stats::{Registry, Report};
+	let rate = moq_auth::Rate::from_bps(8000).unwrap();
+	let mut grant = Grant::new(prefixes(&["media"]), prefixes(&["watch"]));
+	grant.subscribe.rate = Some(rate);
+	grant.label = Some("tenant/key".into());
+	grant.tier = Some("edge".into());
+	let unenforced = |err: auth::Error| match err {
+		auth::Error::Unenforced {
+			label, tier, reason, ..
+		} => {
+			assert_eq!(label.as_deref(), Some("tenant/key"));
+			assert_eq!(tier.as_deref(), Some("edge"));
+			assert_eq!(reason, auth::caps::UNENFORCED);
+		}
+		err => panic!("expected an unenforced refusal, got {err:?}"),
+	};
+
+	let registry = Registry::new(Default::default());
+	let mut cluster = cluster::Cluster::spawn(cluster::Options::default()).unwrap();
+	cluster.shared_mut().refusals = crate::refusals::Refusals::new(&registry);
+	let (auth, mut admissions) = auth::Auth::embedded("edge");
+	let decided = grant.clone();
+	let decider = tokio::spawn(crate::task::boxed(async move {
+		let admission = admissions.next().await.unwrap();
+		assert_eq!(admission.request.transport, Transport::WebSocket);
+		admission.grant(lease::Consumer::fixed(decided));
+	}));
+	let request = auth.request(Transport::WebSocket, "/room");
+	let Err(err) = cluster.admit_session(&auth, request, None).await else {
+		panic!("a WebSocket session admitted a cap it cannot enforce");
+	};
+	decider.await.unwrap();
+	assert_eq!(http::StatusCode::from(&err), http::StatusCode::FORBIDDEN);
+	assert_eq!(moq_net::SessionError::from(&err), moq_net::SessionError::Unauthorized);
+	unenforced(err);
+
+	let mut report = Report::default();
+	registry.report(&mut report, moq_net::clock::Instant::now());
+	let [entry] = report.sessions.as_slice() else {
+		panic!("expected one attributed entry: {:?}", report.sessions);
+	};
+	assert_eq!(entry.label.as_str(), "tenant/key");
+	assert_eq!(entry.tier.as_str(), "edge");
+	assert_eq!(entry.presence.sessions_refused.forbidden, 1);
+
+	// A gateway that paces only publishing refuses a subscribe cap the same way.
+	let limits = auth::Limits {
+		publish: Some(moq_net::bandwidth::Limit::default()),
+		..auth::Limits::default()
+	};
+	let Err(err) = auth::Lease::gateway("/room", lease::Consumer::fixed(grant), limits) else {
+		panic!("an uncapped gateway admitted a subscribe cap");
+	};
+	unenforced(err);
 }

@@ -352,14 +352,14 @@ mod tests {
 		drop(live);
 	}
 
-	#[test]
-	fn arrival_pairs_the_latest_timestamp_with_its_wall_time() {
+	#[kio::test]
+	async fn arrival_pairs_the_latest_timestamp_with_its_wall_time() {
 		let registry = Registry::<Received>::default();
 		let track = registry.track("hd");
 		assert_eq!(registry.received()["hd"].arrival, None);
 
 		let wall = Wall::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-		crate::clock::fake_host_wall(wall);
+		kio::clock::sim::step_wall(wall);
 		track.frame(moq_net::Timestamp::from_millis(40).unwrap(), 100);
 		track.frame(moq_net::Timestamp::from_millis(80).unwrap(), 50);
 		let report = &registry.received()["hd"];
@@ -370,11 +370,11 @@ mod tests {
 	}
 
 	/// A host clock before the MoQ epoch has no wire encoding: the frame counts, its arrival doesn't.
-	#[test]
-	fn an_unset_host_clock_records_no_arrival() {
+	#[kio::test]
+	async fn an_unset_host_clock_records_no_arrival() {
 		let registry = Registry::<Received>::default();
 		let track = registry.track("hd");
-		crate::clock::fake_host_wall(Wall::UNIX_EPOCH + Duration::from_secs(86_400));
+		kio::clock::sim::step_wall(Wall::UNIX_EPOCH + Duration::from_secs(86_400));
 		track.frame(moq_net::Timestamp::from_millis(40).unwrap(), 100);
 		let report = &registry.received()["hd"];
 		assert_eq!((report.frames, report.bytes), (1, 100));
@@ -383,10 +383,10 @@ mod tests {
 
 	/// A reader that counts on its own and folds the deltas in reports what counting each frame
 	/// here would, except that an arrival before the MoQ epoch is never recorded.
-	#[test]
-	fn folded_deltas_match_counting_each_frame() {
+	#[kio::test]
+	async fn folded_deltas_match_counting_each_frame() {
 		let wall = Wall::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-		crate::clock::fake_host_wall(wall);
+		kio::clock::sim::step_wall(wall);
 		let first = moq_net::Timestamp::from_millis(40).unwrap();
 		let second = moq_net::Timestamp::from_millis(80).unwrap();
 

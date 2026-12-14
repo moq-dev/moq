@@ -127,29 +127,41 @@ export const AccessSchema = z.union([
 /** A value parsed by {@link AccessSchema}. */
 export type Access = z.output<typeof AccessSchema>;
 
+/**
+ * A capped role as a token or grant spells it. `corpus.test.ts` checks its keys against the
+ * corpus `fields` list Rust checks too.
+ *
+ * @internal
+ */
+export const CappedWireSchema = z.strictObject({ path: WirePrefixListSchema, rate: RateSchema });
+
 /** TEMPORARY MIGRATION (see {@link readPrefix}): a role as a token or grant spells it, read as its prefixes. */
-export const WireAccessSchema = z.union([
-	WirePrefixListSchema,
-	z.strictObject({ path: WirePrefixListSchema, rate: RateSchema }),
-]);
+export const WireAccessSchema = z.union([WirePrefixListSchema, CappedWireSchema]);
 
 /** TEMPORARY MIGRATION (see {@link readPrefix}): `access` with each prefix spelled as {@link written} does. */
 export function writtenAccess(access: Access): Access {
 	return Array.isArray(access) ? written(access) : { ...access, path: written(access.path) };
 }
 
+/**
+ * A grant's publish role in its object form, as an auth server spells it. `corpus.test.ts` checks
+ * its keys against the corpus `fields` list Rust checks too.
+ *
+ * @internal
+ */
+export const PublishObjectWireSchema = z.strictObject({
+	/** Prefixes the session may publish, relative to the root, each covering its subtree. */
+	path: WirePrefixListSchema,
+	/** The most the session may publish, in bits per second. */
+	rate: z.optional(RateSchema),
+	/** Prefixes, relative to the root, beneath which the session publishes no hidden path, even through a covering `path`. */
+	exclude_hidden: z.optional(WirePrefixListSchema),
+});
+
 /** TEMPORARY MIGRATION (see {@link readPrefix}): a grant's publish role as an auth server spells it, read as its prefixes. */
 export const WirePublishSchema = z.union([
 	WirePrefixListSchema,
-	z
-		.strictObject({
-			/** Prefixes the session may publish, relative to the root, each covering its subtree. */
-			path: WirePrefixListSchema,
-			/** The most the session may publish, in bits per second. */
-			rate: z.optional(RateSchema),
-			/** Prefixes, relative to the root, beneath which the session publishes no hidden path, even through a covering `path`. */
-			exclude_hidden: z.optional(WirePrefixListSchema),
-		})
+	PublishObjectWireSchema
 		// So a misspelled field is refused rather than read as none, as an `Access` object needs its `rate`.
 		.check(
 			z.refine((publish) => publish.rate !== undefined || publish.exclude_hidden !== undefined, {

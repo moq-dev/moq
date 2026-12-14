@@ -1,10 +1,11 @@
 /**
  * Reduces one row of a run directory to `<tag>.summary.json`, and prints it.
  *
- * Reads what the row left: `<tag>.ndjson` and `<tag>.page.json` from the driver, and the shaper's log
- * and exit status from run.sh.
+ * Reads what the row left: `<tag>.ndjson` and `<tag>.page.json` from the driver, and the shaper's log,
+ * exit status, and start from run.sh. A row shaped by a profile file whose downlink rate steps, as the
+ * A/V rows are, names it with `--shaper-profile`, and its video is graded against those steps.
  *
- *     bun analyze.ts --run <run dir> --row <tag> [--warmup 5]
+ *     bun analyze.ts --run <run dir> --row <tag> [--warmup 5] [--shaper-profile <profile.toml>]
  *
  * @module
  */
@@ -15,7 +16,9 @@ import { analyze } from "./src/analyze.ts";
 import {
 	type Environment,
 	METRICS,
+	type Ms,
 	parseRow,
+	type RateStep,
 	type Sample,
 	type Shaper,
 	type ShaperCounters,
@@ -28,10 +31,11 @@ const { values } = parseArgs({
 		run: { type: "string" },
 		row: { type: "string" },
 		warmup: { type: "string", default: "5" },
+		"shaper-profile": { type: "string" },
 	},
 });
 if (!values.run || !values.row) {
-	console.error("usage: analyze.ts --run <run dir> --row <tag> [--warmup 5]");
+	console.error("usage: analyze.ts --run <run dir> --row <tag> [--warmup 5] [--shaper-profile <profile.toml>]");
 	process.exit(2);
 }
 const run = values.run;
@@ -76,6 +80,39 @@ function shaperOf(): Shaper | null {
 	};
 }
 
+/** A profile duration as moq-shaper's TOML writes one: whole `ms` or `s`. */
+function duration(text: string): Ms {
+	const match = text.match(/^(\d+)(ms|s)$/);
+	if (!match) throw new Error(`unsupported profile duration ${JSON.stringify(text)}: write whole ms or s`);
+	return Number(match[1]) * (match[2] === "s" ? 1000 : 1);
+}
+
+/**
+ * The profile's downlink rate over the run, on the viewer clock. Its steps are timed from shaper
+ * startup, which run.sh stamps on the Unix epoch once the shaper is bound; the page's time origin is
+ * on the same epoch.
+ */
+function scheduleOf(path: string | undefined, timeOrigin: Ms | undefined): RateStep[] {
+	if (path === undefined) return [];
+	type Profile = {
+		down?: { rate?: { bits_per_second: number }; steps?: { at: string; bits_per_second?: number }[] };
+	};
+	const profile = Bun.TOML.parse(readFileSync(path, "utf8")) as Profile;
+	const initial = profile.down?.rate?.bits_per_second;
+	if (initial === undefined) throw new Error(`${path} shapes no downlink rate`);
+	const start = read(`shaper-${tag}.start`);
+	if (start === undefined) throw new Error(`shaper-${tag}.start is missing, so ${path}'s steps cannot be placed`);
+	// A page that never reported is void already, with nothing to grade against the steps.
+	if (timeOrigin === undefined) return [];
+	const origin = Number.parseInt(start, 10) - timeOrigin;
+	const steps: RateStep[] = [{ at: origin, bps: initial }];
+	for (const step of profile.down?.steps ?? []) {
+		if (step.bits_per_second === undefined) continue;
+		steps.push({ at: origin + duration(step.at), bps: step.bits_per_second });
+	}
+	return steps;
+}
+
 const summary = analyze({
 	row: parseRow(tag),
 	samples,
@@ -83,6 +120,7 @@ const summary = analyze({
 	voids: page?.voids ?? [{ assertion: "driver", detail: "left no page report" }],
 	notes: page?.notes ?? [],
 	shaper: shaperOf(),
+	schedule: scheduleOf(values["shaper-profile"], page?.environment?.timeOrigin),
 	warmupMs: Number.parseFloat(values.warmup) * 1000,
 });
 await Bun.write(join(run, `${tag}.summary.json`), JSON.stringify(summary, null, 1));

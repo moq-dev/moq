@@ -4,6 +4,11 @@
 # native lanes. The selection comes from `sh/rs/select.sh cross`; the targets
 # are the Mac runner's and the one release-binary.yml ships for Windows.
 #
+# moq-video, when selected, is also linted for iOS with `capture` on: its
+# camera and screen backends are the only iOS-only code, and no lane builds
+# them otherwise. Its library alone, since the tests' dev-dependencies build C
+# that zig has no iOS headers for.
+#
 # Lints library, binary, and example targets only: test targets made up most of
 # this check's CPU. The Nightly macOS and Windows lanes compile and run them
 # natively, but never run clippy on them, so a lint in platform-gated test or
@@ -38,9 +43,25 @@ for target in "${targets[@]}"; do
     export "CC_$var=zig-cc.sh" "CXX_$var=zig-c++.sh" "AR_$var=zig-ar.sh"
 done
 
-# Keep cross artifacts in their own target dir inside target/ so check rs_cross
-# does not hold target/.cargo-lock while check rs runs in parallel.
+# Keep cross artifacts in their own target dir inside target/ so the foreign
+# sysroot never thrashes host build fingerprints.
 target_dir="${CARGO_TARGET_DIR:-$PWD/target}/cross"
 
 # Both targets in one build share its host build scripts and proc macros.
 cargo clippy --locked --target-dir "$target_dir" "${targets[@]/#/--target=}" --bins --examples "$@" -- -D warnings
+
+# A selection without `--package` is the whole workspace.
+ios=true
+for arg; do
+    case "$arg" in
+        --package) ios=false ;;
+    esac
+done
+for arg; do
+    case "$arg" in
+        */rs/moq-video#*) ios=true ;;
+    esac
+done
+if [[ "$ios" == true ]]; then
+    cargo clippy --locked --target-dir "$target_dir" --target=aarch64-apple-ios --package moq-video --features capture --lib -- -D warnings
+fi

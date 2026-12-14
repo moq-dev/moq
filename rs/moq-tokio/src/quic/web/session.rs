@@ -21,6 +21,12 @@ use crate::quic::web::{
 	send::Stream as SendStream,
 };
 
+/// `H3_REQUEST_CANCELLED`: the peer abandoned its request, here the CONNECT stream.
+const H3_REQUEST_CANCELLED: u64 = 0x010c;
+
+/// `H3_MESSAGE_ERROR`: a malformed HTTP/3 message, here a truncated or undecodable capsule.
+const H3_MESSAGE_ERROR: u64 = 0x010e;
+
 /// An established WebTransport session, acting like a full QUIC connection. See
 /// [`crate::quic::driver::connection::Connection`].
 ///
@@ -143,39 +149,49 @@ impl Session {
 	// then record the close error and tear down the connection.
 	async fn run_recv(
 		conn: crate::quic::driver::connection::Connection,
-		recv: crate::quic::driver::recv::Stream,
+		mut recv: crate::quic::driver::recv::Stream,
 		close: Arc<CloseReason>,
 	) {
-		let (code, reason, err) = match Self::read_capsules(recv).await {
-			Ok(Some((code, reason))) => (code, reason.clone(), Some(Error::Closed(code, reason))),
-			end => {
-				let connection_error = conn.close_reason();
-				if let Err(err) = end {
-					match &connection_error {
-						Some(reason) => tracing::debug!(?err, %reason, "CONNECT stream ended with the connection"),
-						None => tracing::warn!(?err, "failed to read capsule"),
-					}
-				}
-				// The capsule reader can lose the QUIC error when it reports a failed read.
-				// Record the connection's reason to wake streams waiting after WT_SESSION_GONE.
-				if let Some(err) = connection_error {
-					close.set(close.map(err.into()));
-					return;
-				}
-				(0, String::new(), None)
+		let read = Self::read_capsules(&mut recv).await;
+		// The capsule reader can lose the QUIC error when it reports a failed read.
+		// Record the connection's reason to wake streams waiting after WT_SESSION_GONE.
+		if !matches!(read, Ok(Some(_)))
+			&& let Some(reason) = conn.close_reason()
+		{
+			if let Err(err) = read {
+				tracing::debug!(?err, %reason, "CONNECT stream ended with the connection");
 			}
+			close.set(close.map(reason.into()));
+			return;
+		}
+		let (http3_code, reason) = match read {
+			Ok(Some((code, reason))) => (web_transport_proto::error_to_http3(code), reason),
+			// A FIN without a capsule is a clean close with code 0.
+			Ok(None) => (web_transport_proto::error_to_http3(0), String::new()),
+			// The capsule reader hides a reset behind its own error, so ask the stream.
+			Err(err) => match recv.reset_code().map(|code| code.into_inner()) {
+				// A cancelled request is a clean close, which deployed peers expect as code 0.
+				Some(H3_REQUEST_CANCELLED) => (web_transport_proto::error_to_http3(0), String::new()),
+				Some(code) => {
+					tracing::debug!(code, "CONNECT stream reset");
+					(code, String::new())
+				}
+				None => {
+					tracing::warn!(?err, "failed to read capsule");
+					(H3_MESSAGE_ERROR, "malformed capsule".to_string())
+				}
+			},
 		};
-		let http3_code: crate::quic::driver::VarInt = web_transport_proto::error_to_http3(code).try_into().unwrap();
-		let err = err.unwrap_or_else(|| {
-			crate::quic::driver::connection::Error::LocallyClosed {
+		let err = match web_transport_proto::error_from_http3(http3_code) {
+			Some(code) => Error::Closed(code, reason.clone()),
+			None => Error::Http3 {
 				code: http3_code,
-				reason: String::new(),
-			}
-			.into()
-		});
+				reason: reason.clone(),
+			},
+		};
 		// A local session close that already recorded its reason owns the teardown.
 		if close.set(err) {
-			conn.close(http3_code, &reason);
+			conn.close(http3_code.try_into().unwrap(), &reason);
 		}
 	}
 
@@ -183,7 +199,7 @@ impl Session {
 	// Returns Some((code, reason)) if a CloseWebTransportSession capsule was received,
 	// or None if the stream closed without a capsule.
 	async fn read_capsules(
-		recv: crate::quic::driver::recv::Stream,
+		recv: &mut crate::quic::driver::recv::Stream,
 	) -> Result<Option<(u32, String)>, web_transport_proto::CapsuleError> {
 		let mut reader = web_transport_proto::Http3CapsuleReader::new(recv);
 		loop {
@@ -347,7 +363,9 @@ impl Session {
 	/// under live streams (<https://issues.chromium.org/issues/589817008>). Then a
 	/// `CloseWebTransportSession` capsule is written on the CONNECT stream before the QUIC
 	/// connection is closed, so browser clients receive the close code and reason via
-	/// `WebTransport.closed`.
+	/// `WebTransport.closed`. Writing the capsule, its acknowledgement, and the peer's own close
+	/// share one more `max(3 RTT, 100 ms)` deadline, so a peer withholding flow-control credit or
+	/// acknowledgements cannot hold the connection open; it then sees a plain connection close.
 	///
 	/// The capsule write and connection close happen asynchronously in a spawned task
 	/// that keeps the session alive until then, so the caller may drop it right away.
@@ -405,7 +423,7 @@ impl Session {
 	/// the peer its teardown grace.
 	async fn close_with_capsule(
 		&self,
-		mut send: crate::quic::driver::send::Stream,
+		send: crate::quic::driver::send::Stream,
 		capsule: web_transport_proto::Capsule,
 		code: u32,
 		timeout: std::time::Duration,
@@ -448,37 +466,42 @@ impl Session {
 		len.encode(&mut frame);
 		frame.extend_from_slice(&capsule_bytes);
 
-		// Write the DATA frame to the CONNECT send stream.
-		if let Err(e) = send.write_all(&frame[..]).await {
-			tracing::warn!(?e, "failed to write CloseWebTransportSession capsule");
-			self.conn.close(http3_code, "");
-			return;
-		}
+		// One deadline bounds the write, the FIN's ACK, and the peer's close together: the write
+		// needs the peer's flow-control credit and the ACK its cooperation, so a peer withholding
+		// either would otherwise hold the connection open until the endpoint closes.
+		let deliver = async {
+			// Write the DATA frame to the CONNECT send stream.
+			let send = match send.finish_with(&frame[..]).await {
+				Ok(send) => send,
+				Err(e) => {
+					tracing::warn!(?e, "failed to write CloseWebTransportSession capsule");
+					return;
+				}
+			};
 
-		// FIN the send stream so the peer knows no more capsules are coming.
-		let send = send.finish();
-
-		// A queued write is not delivery: tearing down QUIC before the DATA and FIN
-		// are acknowledged can discard the capsule during loss recovery. Transport
-		// failure (including endpoint shutdown) also completes this wait.
-		match send.await {
-			Ok(None) => {}
-			Ok(Some(code)) => {
-				tracing::debug!(?code, "peer stopped the CONNECT stream during close");
-				self.conn.close(http3_code, "");
-				return;
+			// A queued write is not delivery: tearing down QUIC before the DATA and FIN
+			// are acknowledged can discard the capsule during loss recovery. Transport
+			// failure (including endpoint shutdown) also completes this wait.
+			match send.await {
+				Ok(None) => {}
+				Ok(Some(code)) => {
+					tracing::debug!(?code, "peer stopped the CONNECT stream during close");
+					return;
+				}
+				Err(e) => {
+					tracing::debug!(?e, "connection ended before the close capsule was acknowledged");
+					return;
+				}
 			}
-			Err(e) => {
-				tracing::debug!(?e, "connection ended before the close capsule was acknowledged");
-				return;
-			}
-		}
 
-		// Wait for the peer to close the CONNECT stream after receiving the capsule.
-		if kio::clock::timeout(timeout, self.conn.closed()).await.is_err() {
-			tracing::debug!("timeout waiting for peer to close; force-closing connection");
-			self.conn.close(http3_code, "");
+			// Wait for the peer to close the connection after receiving the capsule.
+			self.conn.closed().await;
+		};
+		if kio::clock::timeout(timeout, deliver).await.is_err() {
+			tracing::debug!("close deadline passed; force-closing connection");
 		}
+		// The first close stands, so this is a no-op once the connection already ended.
+		self.conn.close(http3_code, "");
 	}
 
 	/// Return why the session was closed, or None if it's not closed. See
@@ -556,7 +579,9 @@ impl Session {
 	/// [`Error::Closed`] with the code and reason from the capsule.
 	///
 	/// After [`close()`](Self::close), this waits for the `CloseWebTransportSession` capsule
-	/// to be delivered and then for the QUIC connection to send its own close. Use
+	/// to be delivered, for at most `max(3 RTT, 100 ms)` beyond the stream quiesce, and then for
+	/// the QUIC connection to send its own close, so resolving does not prove the peer saw the
+	/// capsule. Use
 	/// [`close_reason()`](Self::close_reason) for a non-blocking check.
 	#[kio::wrapper]
 	pub fn poll_closed(&self, waiter: &Waiter) -> Poll<Error> {
@@ -1743,12 +1768,12 @@ mod tests {
 
 		// An accept parked as a session's reader keeps one, as moq-net does.
 		let parked = server.clone();
-		let _accepting = tokio::spawn(async move {
+		let _accepting = tokio::spawn(crate::runtime::boxed(async move {
 			let mut held = Vec::new();
 			while let Ok(recv) = parked.accept_uni().await {
 				held.push(recv);
 			}
-		});
+		}));
 		tokio::task::yield_now().await;
 		server.close(2, "unauthorized");
 		let gone = crate::quic::driver::VarInt::from_u64(super::super::error::WT_SESSION_GONE).unwrap();
@@ -1791,66 +1816,87 @@ mod tests {
 		);
 	}
 
-	/// A queued capsule must survive a stalled socket beyond the teardown grace.
+	/// A socket that stays stalled cannot hold a close open: the connection closes at the
+	/// deadline and the close task lets go of the HTTP/3 streams. The peer then sees a plain
+	/// connection close instead of the capsule.
 	#[tokio::test]
-	async fn close_waits_for_capsule_ack() {
-		close_with_stalled_socket(false).await;
-	}
-
-	/// Endpoint/drain cancellation must release a task waiting for a capsule ACK.
-	#[tokio::test]
-	async fn close_ack_wait_ends_with_connection() {
-		close_with_stalled_socket(true).await;
-	}
-
-	async fn close_with_stalled_socket(cancel: bool) {
+	async fn close_ends_at_the_deadline_on_a_stalled_socket() {
+		// Real sockets, so the host clock: a watchdog the close beats never fires.
+		kio::clock::host_time();
 		let (client_conn, server_conn, _endpoints, gate) = gated_pair().await;
-		let (client, server) = tokio::join!(
+		let (_client, server) = tokio::join!(
 			Session::connect(client_conn, url::Url::parse("https://localhost/").unwrap()),
 			async { crate::quic::web::Request::accept(server_conn).await.unwrap().ok().await },
 		);
-		let client = client.unwrap();
 		let server = server.unwrap();
 		let conn = server.conn.clone();
 		let Mode::Web(web) = &server.mode else {
 			panic!("an HTTP/3 session");
 		};
 		let settings = Arc::downgrade(web);
-		tokio::time::pause();
 		gate.blocked.store(true, Ordering::SeqCst);
 		server.close(2, "unauthorized");
 		drop(server);
 		gate.attempted.notified().await;
-		tokio::time::advance(Duration::from_secs(1)).await;
+		kio::clock::timeout(Duration::from_secs(10), conn.closed())
+			.await
+			.expect("the close outlived its deadline");
 		tokio::task::yield_now().await;
-		assert!(
-			conn.close_reason().is_none(),
-			"closed before the capsule was acknowledged"
+		assert_eq!(
+			settings.strong_count(),
+			0,
+			"close task retained the HTTP/3 streams past the deadline"
 		);
+	}
 
-		if cancel {
-			conn.close(0u32.into(), "drain deadline");
-			conn.closed().await;
-			tokio::task::yield_now().await;
-			assert_eq!(
-				settings.strong_count(),
-				0,
-				"close task retained the HTTP/3 streams after cancellation"
-			);
-			return;
+	/// A peer that stops granting flow-control credit cannot hold a close open: the capsule write
+	/// gives up at the deadline and the connection closes. The credit withheld is the CONNECT
+	/// stream's, since a kuic peer evicts unread streams to free a stuck connection window.
+	#[tokio::test]
+	async fn close_ends_when_the_peer_withholds_credit() {
+		use futures::FutureExt;
+
+		let mut client_transport = crate::quic::driver::transport::Config::default();
+		client_transport.limits.stream_receive_window = std::num::NonZeroU64::new(1024);
+		let (client, server_conn, _endpoints, _gate) =
+			gated_pair_with_transport(Default::default(), client_transport).await;
+		// A raw peer that completes the handshake and then reads nothing, not even the CONNECT
+		// stream, so the server's writes spend that stream's window for good.
+		let (connected, server) = tokio::join!(
+			async {
+				let settings = Settings::connect(&client).await.unwrap();
+				let connected = Connected::open(&client, url::Url::parse("https://localhost/").unwrap())
+					.await
+					.unwrap();
+				(settings, connected)
+			},
+			async { crate::quic::web::Request::accept(server_conn).await.unwrap().ok().await },
+		);
+		let server = server.unwrap();
+		let conn = server.conn.clone();
+		{
+			let web = server.web().unwrap();
+			let mut connect = web.connect_send.lock().unwrap();
+			let connect = connect.as_mut().unwrap();
+			// Filler the peer never reads, until the window is spent.
+			let mut rest = Bytes::from(vec![0x21; 4 * 1024]);
+			while rest.has_remaining()
+				&& let Some(Ok(_)) = connect.write(&mut rest).now_or_never()
+			{}
+			assert!(rest.has_remaining(), "the window never ran out");
 		}
 
-		gate.blocked.store(false, Ordering::SeqCst);
-		for waker in std::mem::take(&mut *gate.wakers.lock().unwrap()) {
-			waker.wake();
-		}
-		tokio::time::resume();
-		let err = client.closed().await;
-		assert!(
-			matches!(err, Error::Closed(2, ref reason) if reason == "unauthorized"),
-			"{err:?}"
-		);
-		conn.closed().await;
+		// Real sockets, so the host clock: a watchdog the close beats never fires.
+		kio::clock::host_time();
+		let start = kio::clock::now();
+		server.close(2, "unauthorized");
+		drop(server);
+		kio::clock::timeout(Duration::from_secs(10), conn.closed())
+			.await
+			.expect("the close outlived its deadline");
+		// The write gave up at the deadline rather than failing outright.
+		assert!(start.elapsed() >= Duration::from_millis(100), "{:?}", start.elapsed());
+		drop(connected);
 	}
 
 	fn assert_reset(err: Error) {
@@ -1884,23 +1930,80 @@ mod tests {
 		assert!(!logs_contain("failed to read capsule"), "an ordinary close warned");
 	}
 
-	/// A CONNECT stream that ends mid-frame on a live connection still warns.
+	/// Run the server's CONNECT reader over a stream the client writes `prefix` to and then ends
+	/// with `end`, returning the recorded close and the HTTP/3 code the client's connection got.
+	async fn connect_stream_end(
+		prefix: &'static [u8],
+		end: impl FnOnce(crate::quic::driver::send::Stream),
+	) -> (Error, u64) {
+		let (client, server, _endpoints) = pair().await;
+		let (mut send, _recv) = client.open_bi(Default::default()).await.unwrap();
+		send.write_all(prefix).await.unwrap();
+		let (_send, recv) = server.accept_bi().await.unwrap();
+		end(send);
+
+		let close = Arc::new(CloseReason::new(false));
+		Session::run_recv(server, recv, close.clone()).await;
+		let crate::quic::driver::connection::Error::ApplicationClosed(closed) = client.closed().await else {
+			panic!("the server closed without an application code");
+		};
+		(close.get().unwrap(), closed.error_code.into_inner())
+	}
+
+	/// A CONNECT stream that ends mid-capsule is malformed: H3_MESSAGE_ERROR, not a clean close.
 	#[tokio::test]
 	#[tracing_test::traced_test]
-	async fn capsule_read_truncated_warns() {
-		let (client, server, _endpoints) = pair().await;
-
+	async fn capsule_read_truncated_is_a_message_error() {
 		// A DATA frame that promises 5 bytes and carries 1.
-		let (mut send, _recv) = client.open_bi(Default::default()).await.unwrap();
-		send.write_all(&[0x00, 0x05, 0x01][..]).await.unwrap();
-		send.finish();
-		let (_send, recv) = server.accept_bi().await.unwrap();
-
-		Session::run_recv(server, recv, Arc::new(CloseReason::new(false))).await;
+		let (err, code) = connect_stream_end(&[0x00, 0x05, 0x01], |send| drop(send.finish())).await;
+		assert!(matches!(err, Error::Http3 { code: 0x010e, .. }), "{err:?}");
+		assert_eq!(code, 0x010e);
 		assert!(
 			logs_contain("failed to read capsule"),
-			"a truncated capsule stream was not reported"
+			"a truncated capsule was not reported"
 		);
+	}
+
+	/// A CONNECT stream finished without a capsule closes the session cleanly with code 0.
+	#[tokio::test]
+	async fn connect_fin_without_capsule_closes_cleanly() {
+		let (err, code) = connect_stream_end(&[0x21, 0x00], |send| drop(send.finish())).await;
+		assert!(
+			matches!(err, Error::Closed(0, ref reason) if reason.is_empty()),
+			"{err:?}"
+		);
+		assert_eq!(code, web_transport_proto::error_to_http3(0));
+	}
+
+	/// The peer's CONNECT reset keeps its code rather than being blamed on framing.
+	#[tokio::test]
+	async fn connect_reset_keeps_the_peer_code() {
+		let reset = |code: u64| connect_stream_end(&[0x21, 0x00], move |send| send.reset(code.try_into().unwrap()));
+
+		// H3_REQUEST_CANCELLED is a clean cancel, echoed as code 0 like a FIN.
+		let (err, code) = reset(0x010c).await;
+		assert!(
+			matches!(err, Error::Closed(0, ref reason) if reason.is_empty()),
+			"{err:?}"
+		);
+		assert_eq!(code, web_transport_proto::error_to_http3(0));
+
+		// A WebTransport code decodes and is echoed.
+		let wt7 = web_transport_proto::error_to_http3(7);
+		let (err, code) = reset(wt7).await;
+		assert!(
+			matches!(err, Error::Closed(7, ref reason) if reason.is_empty()),
+			"{err:?}"
+		);
+		assert_eq!(code, wt7);
+
+		// Any other HTTP/3 code passes through as is.
+		let (err, code) = reset(0x0102).await;
+		assert!(
+			matches!(err, Error::Http3 { code: 0x0102, ref reason } if reason.is_empty()),
+			"{err:?}"
+		);
+		assert_eq!(code, 0x0102);
 	}
 
 	#[tokio::test]
@@ -2042,11 +2145,9 @@ mod tests {
 		drop(recv);
 
 		let stopped = |mut send: SendStream| async move {
-			loop {
-				if let Err(err) = send.write(&mut &b"more"[..]).await {
-					return err;
-				}
-			}
+			// Ready writes can monopolize the runtime the driver needs to receive STOP_SENDING.
+			assert_eq!(send.closed().await.unwrap(), Some(0));
+			send.write(&mut &b"more"[..]).await.unwrap_err()
 		};
 		let (uni, bi) = kio::clock::timeout(Duration::from_secs(10), async {
 			tokio::join!(stopped(uni), stopped(bi))

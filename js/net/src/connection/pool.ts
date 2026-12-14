@@ -10,6 +10,7 @@ import type * as Announce from "../announce.ts";
 import { Producer as AnnounceProducer, list, type Routes } from "../announced.ts";
 import type * as Auth from "../auth.ts";
 import type { Handle, Viewers } from "../bandwidth.ts";
+import type * as Broadcast from "../broadcast.ts";
 import { error } from "../error.ts";
 import * as Origin from "../origin.ts";
 import * as Path from "../path.ts";
@@ -33,7 +34,7 @@ import { DISCOVERY_REMOVED } from "./forward.ts";
 import type { Goaway as GoawayType, Handover as HandoverType, Redirect as RedirectType } from "./goaway.ts";
 import type { Liveness as LivenessType } from "./liveness.ts";
 import { type Backoff as BackoffType, pumpAnnounced, Reload, type ReloadStatus } from "./reload.ts";
-import type { Session as SessionType } from "./session.ts";
+import type { Opened, Session as SessionType } from "./session.ts";
 import type { Probe as ProbeType, Sample as SampleType, Stats as StatsType } from "./stats.ts";
 import type { TokenStatus as TokenStatusType } from "./tokens.ts";
 import type { Transport as TransportType } from "./transport.ts";
@@ -121,7 +122,8 @@ export interface ConnectionProps {
  *
  * The shared {@link origin} is wired to both directions. Everything the relay announces
  * lands in it, a publish into it is announced to the relay, and a page that publishes and
- * watches the same path resolves it locally with no round trip.
+ * watches the same path can use its local broadcast. An unpinned request waits for
+ * covering sessions to deliver their initial announcements before ranking routes.
  *
  * {@link close} releases this handle; the connection survives its last handle by a two-second
  * linger window, so a component torn down and rebuilt reuses the warm connection instead of redialing.
@@ -178,8 +180,8 @@ export class Connection {
 	 * The failure that stopped retrying the current URL, or undefined while the loop is live.
 	 *
 	 * Set on an auth rejection, when a private retry window expires, or when {@link versions} names
-	 * one this build cannot offer. Cleared when a new URL or version list, or a disable/re-enable,
-	 * starts another key, not on a page hide/show.
+	 * one this build cannot offer. Cleared when the URL is cleared, the handle is disabled, or a
+	 * new URL or version list starts another key, not on a page hide/show.
 	 */
 	readonly error: Getter<Error | undefined>;
 
@@ -259,7 +261,7 @@ export class Connection {
 	// Ended with this handle, so whoever answers its dials stops.
 	readonly #dials?: DialsClass;
 	readonly #status = new Signal<ReloadStatus>("disconnected");
-	readonly #established = new Signal<SessionType | undefined>(undefined);
+	readonly #established = new Signal<Opened | undefined>(undefined);
 	readonly #origin = new Signal<Origin.Producer | undefined>(undefined);
 	// The loop serving this handle, set only while enabled with a URL.
 	readonly #loop = new Signal<Reload | undefined>(undefined);
@@ -361,7 +363,10 @@ export class Connection {
 
 			const versions = offered(list);
 			if (versions instanceof Error) {
-				signals.run((effect) => effect.set(this.#error, versions, undefined));
+				signals.run((effect) => {
+					if (!effect.get(this.enabled) || !effect.get(href)) return;
+					effect.set(this.#error, versions, undefined);
+				});
 				return;
 			}
 
@@ -449,6 +454,16 @@ export class Connection {
 	// fallow-ignore-next-line unused-class-member
 	async stats(): Promise<StatsType | undefined> {
 		return this.#established.peek()?.stats();
+	}
+
+	/**
+	 * Consume a named broadcast directly over the currently live session without waiting for
+	 * prior announcements or discovery, or `undefined` while disconnected.
+	 * The broadcast ends with that session. Call again after reconnecting.
+	 */
+	// fallow-ignore-next-line unused-class-member
+	consumeBroadcast(path: Path.Valid | string): Broadcast.Consumer | undefined {
+		return this.#established.peek()?.consumeBroadcast(path);
 	}
 
 	/**

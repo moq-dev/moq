@@ -4,7 +4,7 @@
 
 Confirm that a browser publisher on stable Chrome adapts to its uplink once Chrome exposes `WebTransport.getStats()`'s `estimatedSendRate` by default: the estimate, `Reservation.rate`, and the encoded rate follow a capacity drop while the subscriber keeps receiving frames.
 
-Firefox already does: [moq-dev/moq#10429](https://github.com/moq-dev/moq/pull/10429) applies each positive grant to the constant-bitrate encoder at its next scheduled keyframe and measured Firefox 161 through a shaped uplink step. The WebSocket fallback, and so every WebKit browser, stays out of scope (no browser estimate to read); [Safari WebTransport](/quest/m5/safari-webtransport.md) owns Safari's estimate.
+Firefox already does: [moq-dev/moq#10429](https://github.com/moq-dev/moq/pull/10429) applies each positive grant to the constant-bitrate encoder at its next scheduled keyframe and measured Firefox 161 through a shaped uplink step. The WebSocket fallback, and so every WebKit browser, stays out of scope (no browser estimate to read); [Safari WebTransport](/quest/parked/safari-webtransport.md) owns Safari's estimate.
 
 ## Plan
 
@@ -20,5 +20,4 @@ Public API: none expected. Wire: none.
 
 ## Related
 
-- [Padding probes](/quest/m5/probe-padding.md) - raises the estimate once one exists
 - [Media stats](/quest/m3/stats/README.md) - its JS stats read PROBE for the downlink

@@ -295,8 +295,8 @@ mod test {
 		let mut rng = new_rng();
 		let mut log = BloomTokenLog::new_expected_items(800, 200);
 
-		let issued = Wall::now();
 		let lifetime = Duration::from_secs(1_000_000);
+		let issued = UNIX_EPOCH + lifetime * 10;
 
 		for i in 0..200 {
 			let token = rng.random::<u128>();
@@ -348,8 +348,8 @@ mod test {
 	fn test_doesnt_panic(log: BloomTokenLog) {
 		let mut rng = new_rng();
 
-		let issued = Wall::now();
 		let lifetime = Duration::from_secs(1_000_000);
+		let issued = UNIX_EPOCH + lifetime * 10;
 
 		for _ in 0..200 {
 			let _ = log.check_and_insert(rng.random::<u128>(), issued, lifetime);

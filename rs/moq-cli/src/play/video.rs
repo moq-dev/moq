@@ -583,6 +583,7 @@ mod tests {
 			drained: Default::default(),
 			output: Recorder::default(),
 			viewport: tokio::sync::watch::channel(None).1,
+			stop: Default::default(),
 		}
 	}
 

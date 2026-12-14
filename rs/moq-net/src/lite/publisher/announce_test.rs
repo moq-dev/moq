@@ -206,10 +206,12 @@ async fn a_lite07_prefix_wider_than_the_grant_is_answered_region_by_region() {
 		.unwrap()
 		.consume();
 	let auth = crate::auth::Link::new(false);
-	let limit = |paths: &[&str]| crate::auth::Grant {
-		publish: crate::Prefixes::new(),
-		subscribe: subtrees(paths),
-		expires: None,
+	let limit = |paths: &[&str]| {
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = crate::Prefixes::new();
+		grant.subscribe = subtrees(paths);
+		grant.expires = None;
+		grant
 	};
 	auth.handle().authorize(&limit(&["a/b"]));
 	let mut answer = super::routed::Answer::alone_on(consumer, auth.clone());
@@ -311,13 +313,15 @@ async fn lite07_grant_changes_queued_back_to_back_apply_in_order() {
 		.unwrap()
 		.consume();
 	let auth = crate::auth::Link::new(false);
-	let limit = |prefixes: &[&str]| crate::auth::Grant {
-		publish: crate::Prefixes::new(),
-		subscribe: prefixes
+	let limit = |prefixes: &[&str]| {
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = crate::Prefixes::new();
+		grant.subscribe = prefixes
 			.iter()
 			.map(|prefix| crate::Prefix::try_from(*prefix).unwrap())
-			.collect(),
-		expires: None,
+			.collect();
+		grant.expires = None;
+		grant
 	};
 	auth.handle().authorize(&limit(&["a", "x"]));
 	let mut answer = super::routed::Answer::alone_on(consumer, auth.clone());
@@ -369,10 +373,12 @@ async fn a_lite07_mount_replaced_before_synced_still_holds_it() {
 		.unwrap()
 		.consume();
 	let auth = crate::auth::Link::new(false);
-	let limit = |prefix: &str| crate::auth::Grant {
-		publish: crate::Prefixes::new(),
-		subscribe: crate::Prefix::try_from(prefix).unwrap().into(),
-		expires: None,
+	let limit = |prefix: &str| {
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = crate::Prefixes::new();
+		grant.subscribe = crate::Prefix::try_from(prefix).unwrap().into();
+		grant.expires = None;
+		grant
 	};
 	auth.handle().authorize(&limit("a"));
 	let mut answer = super::routed::Answer::alone_on(consumer, auth.clone());
@@ -415,10 +421,12 @@ async fn a_lite07_claim_above_what_the_scope_matches_is_shown() {
 	let _deep = origin.announce("a/x/y", origin::RouteInfo::new()).unwrap();
 	let _b = origin.announce("b", origin::RouteInfo::new()).unwrap();
 	let auth = crate::auth::Link::new(false);
-	auth.handle().authorize(&crate::auth::Grant {
-		publish: crate::Prefixes::new(),
-		subscribe: crate::Prefix::try_from("a/x").unwrap().into(),
-		expires: None,
+	auth.handle().authorize(&{
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = crate::Prefixes::new();
+		grant.subscribe = crate::Prefix::try_from("a/x").unwrap().into();
+		grant.expires = None;
+		grant
 	});
 	let waiter = kio::Waiter::noop();
 	let disjoint = (origin.consume())

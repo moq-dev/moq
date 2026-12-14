@@ -45,35 +45,6 @@ test("shared default builds cover each consumer exactly once", async () => {
 	expect(shared.on.push?.tags).toEqual(["moq-ffi-v*"]);
 });
 
-test("Dart reuses every shared library and builds none of its own", async () => {
-	const shared = await read("release-shared-ffi");
-	const dart = await read("release-dart-ffi");
-	expect(dart.on.push).toBeUndefined();
-	expect(dart.on.workflow_call).toBeDefined();
-	expect(shared.jobs.dart.uses).toBe("./.github/workflows/release-dart-ffi.yml");
-	expect(shared.jobs.dart.with?.["reuse-native"]).toBe(true);
-	expect(shared.jobs.dart.if).toContain("always()");
-	expect(shared.jobs.dart.if).toContain("!cancelled()");
-	// The shared run checks out as the tag, which pub.dev's trusted publishing admits.
-	expect(shared.jobs.dart.permissions).toEqual({ contents: "write", "id-token": "write" });
-	// Dart ships exactly the shared targets, so the coordinator's run builds nothing for it.
-	expect(dart.jobs.ffi.with?.["reuse-native"]).toBe("${{ inputs.reuse-native || false }}");
-	const targets = JSON.parse(dart.jobs.ffi.with?.targets as string) as string[];
-	expect(targets.toSorted()).toEqual(JSON.parse(shared.jobs.native.with?.targets as string).toSorted());
-	// The staging step fails on a missing library, so a reused artifact cannot silently drop a platform.
-	const stage = dart.jobs.assets.steps?.find((step) => step.name === "Stage");
-	expect(stage?.env?.TARGETS).toBe("${{ needs.ffi.outputs.targets }}");
-	expect(stage?.run).toContain("missing native library artifact");
-	const nightly = await read("nightly");
-	// Nightly dry-runs Dart through the coordinator; a second call would upload the same artifacts again.
-	expect(nightly.jobs["release-dart-ffi"]).toBeUndefined();
-	expect(nightly.jobs["release-shared-ffi"].permissions).toEqual({
-		actions: "read",
-		contents: "write",
-		"id-token": "write",
-	});
-});
-
 test("wrapper gates preserve trusted tag inputs and inspect only their publisher", async () => {
 	for (const [file, language, first] of [
 		["go", "go", "build"],
@@ -98,7 +69,7 @@ test("wrapper gates preserve trusted tag inputs and inspect only their publisher
 });
 
 // The tag patterns the `release tags` ruleset protects (infra/README.md).
-const PROTECTED = /^(moq-(relay|cli|gst|ffi|dart)|libmoq|c|cpp)-v$/;
+const PROTECTED = /^(moq-(relay|cli|gst|ffi)|libmoq|c|cpp)-v$/;
 
 test("privileged workflow_run jobs require a protected release tag before running its code", async () => {
 	for (const [file, job] of [
@@ -131,7 +102,12 @@ test("privileged workflow_run jobs require a protected release tag before runnin
 test("Nightly and alert chains retain packaged outputs with one shared producer", async () => {
 	const nightly = await read("nightly");
 	expect(nightly.jobs["release-shared-ffi"].uses).toBe("./.github/workflows/release-shared-ffi.yml");
-	expect(nightly.jobs.sizes.needs).toContain("release-shared-ffi");
+	const sizes = await read("sizes");
+	expect(sizes.on.workflow_run?.workflows).toEqual(["Nightly"]);
+	expect(sizes.jobs.build.steps?.find((step) => step.env?.RUN_ID)?.env?.RUN_ID).toBe(
+		"${{ github.event.workflow_run.id }}",
+	);
+	expect(nightly.jobs.sizes).toBeUndefined();
 	expect(nightly.jobs["release-py-ffi"]).toBeDefined();
 	// A called workflow's jobs cannot exceed the caller's grant, so a dry-run
 	// of a gated wrapper must pass on the gate's permissions.

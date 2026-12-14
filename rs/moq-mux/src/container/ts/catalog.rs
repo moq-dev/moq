@@ -224,8 +224,10 @@ pub struct PassthroughTrack {
 	/// Whether every group starts at a random access point of the multiplex's video stream, or of
 	/// its clock PID when it has none, so a subscriber can decode from the first object of any.
 	///
-	/// Only ever true for a single program with at most one video stream: programs or video
-	/// streams sharing a clock can stagger their GOPs, leaving no packet that starts all of them.
+	/// Only ever true for a single program with at most one video stream, not counting temporal
+	/// video subsets (stream types 0x25 and 0x34), which share their base layer's random access
+	/// points: programs or video streams sharing a clock can stagger their GOPs, leaving no
+	/// packet that starts all of them.
 	/// Always written; a reader treats it as false when absent.
 	#[serde(default)]
 	pub random_access: bool,
@@ -810,7 +812,7 @@ mod test {
 
 	/// The `mpegts` section is not hang-only: the same JSON rides the MSF catalog track, so a
 	/// broadcast demuxed from MPEG-TS can be re-muxed from either catalog.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn section_rides_the_msf_catalog() {
 		use crate::catalog::Stream as _;
 

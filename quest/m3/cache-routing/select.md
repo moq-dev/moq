@@ -6,10 +6,12 @@ A relay with demand for an Instance advertises it on Kixel's Route Stream (`kixe
 each peer or upstream that could take it. A relay with a reader of its own
 ranks it by its route cost to the Instance, then its Node ID, and every
 pull, advert, and subscribe answer carries the lowest rank its sender feeds.
-A relay pulls from the cheapest of its route and the warm copies that feed a
-reader ranked below every reader it feeds, and moves, make before break,
-whenever that set or its own rank changes. Once readers, links, and
-publishers stop changing, the pulls settle. A later step lets an edge query
+A broadcast advert identifies a candidate. For each requested track the relay
+chooses between its route and confirmed live copies feeding a reader ranked
+below every reader it feeds. Warmth is a best-effort saving. A relay may
+miss a cheaper copy, but keeps its working feed until a move succeeds.
+Once readers, links and publishers stop changing, the pulls settle.
+A later step lets an edge query
 its other upstreams when it gains demand, once the conditions below hold. A
 relay that sends no rank or warm signal is treated as cold and behaves as it
 does today, and a relay it pulls through takes its route. Relays export how many
@@ -191,7 +193,7 @@ are the rerun of 2026-11-16, after the route order gained the mark
 ([moq-dev/moq#8904](https://github.com/moq-dev/moq/pull/8904)); ranked
 readers were measured on 2026-11-17 beside a rerun that matched them.
 
-The simulator, `rs/moq-net/src/route/tests/warm.rs`, runs ranked readers as
+The simulator, `rs/kixel-net/src/route/tests/warm.rs`, runs ranked readers as
 `advertise_not_down+hops+order_route`, settled pulls as
 `advertise_not_down+hops+stay+reroute`, and the query as
 `advertise_not_down_query+hops+stay+reroute`; its `warmth.rs` holds the
@@ -294,6 +296,7 @@ query is the one part that only an edge with more than one upstream uses.
 | the rank | a route cost and a Node ID on each SUBSCRIBE, advert, and subscribe answer, and an update message for a subscription's rank | one per served subscription and per heard advert or answer, and the rank last told on each pull | as the adverts | the rule never settles (`Orderless.cfg`); without moving for price at all, settled pulls drift +3.4% / +16.2% / +5.4% |
 | the route layer's mark on adverts | one bit on the advert, the answer, and the query's answer, as a route's offer carries | the bit with each heard advert and live pull | one per offer | an edge carries a copy between its cores, which no route would: 51 readers in 400 churned regions fed that way under the pick |
 | offer on the subscribe answer | a cost, path, mark, and rank on the answer, and an update on each change; none when the parent lost its upstream | one per pull | one per subscription | a relay cannot keep its current parent by its answer once that parent stops advertising to it, and a lost parent cannot say so |
+| checking a hinted track | ordinary ranked SUBSCRIBE and answer, then cancel on a miss | one pending move per active track, remembered misses per neighbour | demanded tracks and neighbours | an audio-only neighbour can keep a video detour alive |
 | path in the offer | a list on the advert, the answer, and the query's answer | as the offer | the hop limit | under ranked readers no mesh went unsettled, but a pull cycle formed on stale adverts lasted up to 99 deliveries on drones against 29; under settled pulls 2 of 6,000 churned meshes never settled |
 | query, the later step | a request naming an Instance; one answer, offer, path, mark, and rank or none | the edge keeps one answer per extra upstream per demanded Instance until judged; the upstream none | upstreams beyond the first | an edge whose cheaper uplink is cold: 29 against 24 |
 
@@ -308,9 +311,9 @@ outright.
 
 - **The rank.** A relay with a reader of its own for an Instance ranks it
   `(route cost, Node ID)`, the route layer's summed cold cost to the
-  Instance; it changes with the route. Each SUBSCRIBE carries the lowest rank
-  among the readers it feeds, the relay's own and each downstream pull's,
-  and an update message when that changes. A relay with no ranked reader
+  Instance. It changes with the route. Each SUBSCRIBE carries the lowest rank
+  among the readers of its track, local and downstream, with an update
+  when that changes. A relay with no ranked reader
   downstream sends none.
 - **The offer.** What a relay R with a live upstream through parent P offers
   neighbour N: `O(R→N) = O(P→R) + warm(P, R)`. The publisher's relay offers
@@ -320,24 +323,27 @@ outright.
   from the publisher's relay to the sender, and carries the mark: set once
   the copy came down a link its receiver marked upstream anywhere on that
   path, and kept on every hop after, as a route's mark is.
-- **Adverts.** While R has demand for an Instance besides N, N has not
-  marked R upstream, and R has not both marked N upstream and a copy whose
-  mark is set, it tells N its offer and the lowest rank it feeds besides N on
-  Kixel's Route Stream (`kixel-00-wip`) when `O(R→N) + cold(R, N)` is below N's route cost for
-  the Instance, or equals it through a next hop other than R. It tells again
-  on each change, and withdraws when the demand, its upstream, or that test
-  ends. Adverts keep their order with the route layer's messages on the same
-  Kixel Route Stream. The audience is priced from the publisher, unlike the
+- **Adverts.** Test each live track of the Instance for eligibility to
+  advertise from R to N. R needs demand besides N. N must not have marked
+  R upstream. If R marked N upstream, the copy must be unmarked.
+  `O(R→N) + cold(R, N)` must beat N's route cost for the Instance or tie
+  through a different next hop. Send one hint per Instance to N, using
+  the eligible track with the lowest independent reader rank, breaking
+  ties by offer cost and then track name. Take the entire offer, mark,
+  path and rank from that track. No track names go in the hint. Update
+  on a change to those fields and withdraw when no track qualifies.
+  A hint never proves another track's rank or path. Adverts stay ordered
+  with the route layer's messages on the Kixel Route Stream. The audience
+  is priced from the publisher, unlike the
   choice, so a warm core never tells another core whose own route is
   cheaper. R knows N's route cost from what N announces it, and computes it
   when N's route runs through R. The mark is the route layer's own rule:
   without it an edge advertised one core's copy to its other core, which
   then pulled through the edge, a path no route offers.
-- **Answers.** The subscribe answer carries the parent's offer, path, mark,
-  and the lowest rank it feeds besides the subscriber, an update on each
-  change, and none once the parent lost its own upstream, which it says at
-  once to a new subscriber too. A subscriber waits for that answer before it
-  counts the pull as live.
+- **Answers.** The parent answers with the track's offer, path, mark
+  and lowest reader rank excluding the subscriber. It updates the answer
+  on each change and sends none on loss of its own feed. A subscriber
+  waits for that answer before it counts the pull as live.
 - **The query, the later step.** A relay with more than one upstream sends
   each upstream besides the one its path join takes one query when it gains
   demand: one request, one answer. The upstream answers its warm offer and
@@ -349,13 +355,13 @@ outright.
 
 ### What a relay chooses
 
-- **Its rank** is the lowest rank it feeds: its own reader's, and each
-  subscription it serves.
+- **Its rank** for a track is the lowest rank among local readers and
+  subscriptions it feeds for that track.
 - **Its options** are its route, priced at the route layer's summed cold
-  cost, and each warm copy it has heard of, by advert or by its current
-  parent's answer, whose rank is strictly below its own, priced at the
-  link's cold price alone: that copy is fed whatever this relay does. A copy
-  whose path names the relay is never an option.
+  cost, and confirmed copies of that track whose rank is strictly below
+  its own. Price a confirmed copy at the link's cold price alone because
+  it flows independently. An advert can prompt a check. A copy whose
+  path names the relay is never an option.
 - **It heads for the cheapest option** whenever its options or its rank
   change: at a join, on an advert, answer, or rank update, and on a route
   change. Equal options fall to a warm copy before the route, then the
@@ -393,6 +399,77 @@ on drones at once), and 64 messages against 32. A drone that loses the
 uplink hands it to one other drone, not four (94 against settled pulls'
 118).
 
+### Which copies save egress
+
+Decided 2026-12-12 (maintainer). ✅ Keep adverts per broadcast Instance
+and check the requested track on demand. The maintainer accepts missed
+savings. Prefer bounded attempts over per-track gossip or discounting an
+entire broadcast during cache linger. In
+`rs/kixel-net/src/route/tests/warmth.rs`,
+`a_warm_broadcast_can_be_cold_for_another_track` shows why. Routing video
+via an audio-only neighbour takes three transfers across both tracks
+instead of two. On the example `warmth.mesh`, `benchmark_warmth_tracks`
+with nine readers, four renditions and a common track counted 37 group
+transfers and 53 control messages for ranked broadcast selection, versus
+29 transfers and 112 messages for independent per-track selection. Neither
+models verification on demand. Measure that combination before porting it.
+
+- ✅ Use the ordinary ranked `SUBSCRIBE`. The requester knows whether it
+  is following its cold route or trying a cheaper hint. The receiver
+  serves both normally. A cold neighbour can briefly start a new upstream
+  copy. Count those bytes, including any groups already in flight. Reject
+  a warm-only flag and a separate probe for this best-effort optimization.
+  The deferred query to other upstreams stays separate.
+- On a hinted attempt keep the current feed. Check the answer for the
+  requested Instance and track against the current path, mark and rank
+  rules. Only an independent lower-ranked reader **excluding the asker**
+  qualifies. The pull it just caused cannot justify the discount. On
+  a miss cancel the tentative subscription and keep or take the ordinary
+  route, which needs no independent reader. Never duplicate the cold
+  subscription to check its own next hop. If the last independent video
+  reader leaves while audio keeps the hint alive, remove the discount
+  from the video answer and reselect make before break. Treat loss of
+  eligibility as a miss too. Never suppress the ordinary cold route.
+- ✅ Accept a missed saving when video appears behind an unchanged audio
+  hint. Reject track-set refreshes and polling. Try newly advertised
+  candidates on demand. After a miss suppress that neighbour for this
+  track until local demand restarts or the cold route changes. A failed
+  attempt's own advert or rank churn cannot trigger another attempt.
+  Drop the record when demand or the session ends. Existing subscriptions
+  still react to loss of their feed and to rank and path changes.
+- Test audio alone, a failed video check, video arriving later with
+  unchanged hint fields, a fresh demand finding it, then its independent
+  reader leaving. Check delayed answers, cancellation and reordering in
+  the settlement model. Require continued delivery and eventual quiet
+  even when a tentative pull creates demand along a cold path. Report
+  missed savings and temporary extra transfers separately.
+- `IDLE_LINGER` in `rs/moq-net/src/model/track.rs` retains cached state
+  after the upstream closes. Keep serving proven cache hits as today.
+  Linger alone never qualifies for a live discount. Do not add a warm
+  timer or reprice the route to the publisher.
+- In `benchmark_warmth_mesh` and `benchmark_warmth_tracks`, compare ordinary
+  path joins, broadcast-only selection, independent per-track selection
+  and broadcast hints with on-demand checks. Run on the sparse graph
+  and again with configured skip links. Hold placements and demand fixed.
+  Sweep viewer PoPs and readers per PoP, including sibling relays with
+  free private transfers, distinct renditions and a shared track. Keep
+  routing prices positive. Account for bytes separately by **sending**
+  link, track and group. Count one shared transfer once and every extra
+  copy during a move. Report control traffic, first-frame delay and
+  session count alongside metered bytes. For a monetary comparison apply
+  each sending pool's rates and remaining allowance to its aggregate
+  usage. Keep operator prices and private graphs out of the wire and repo.
+- Check settled trees against an independent minimum on small equal-price
+  fixtures. Collapse free sibling links and enumerate connected supersets
+  of the source and receiving PoPs. A tree on `m` PoPs needs `m - 1` metered
+  sends per group. Report the gap without assuming global optimality. A lone
+  distant viewer needs a configured shortcut to bypass a transit PoP. With
+  two receiving PoPs, direct fan-out and a chain through one receiver can
+  both cost two sends. Assert the saving when siblings share one inbound
+  transfer. Simulate cold skip, intermediate demand, its withdrawal and
+  loss of the shortcut. The [epic](/quest/m3/cache-routing/README.md)
+  owns the real-session checks.
+
 ### What holds
 
 - A warm link costs its warm price and a cold one its cold price, both at
@@ -407,7 +484,7 @@ uplink hands it to one other drone, not four (94 against settled pulls'
   and the churn sweep onto production relays: pops, drones in turn and at
   once, the lost uplink, the ring, the tiers, and random churned mesh 503.
 - Port the rule the `verify-warm` model checks as `Rule = "order"`, moved here
-  from [moq-net-reconnect-warm](/quest/m3/formal-invariants/moq-net-reconnect-warm.md)
+  from [moq-net-reconnect-warm](/quest/0.22.0/formal-invariants/moq-net-reconnect-warm.md)
   after the 2026-11-29 decision on
   [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992):
   - Replace `rs/moq-net/verify/warm/` (`WarmSettle.tla`) and
@@ -499,7 +576,7 @@ uplink hands it to one other drone, not four (94 against settled pulls'
   rank change, route change, parent lost its upstream, and query answer once
   it lands), moves, and adverts and rank updates sent and held, through the
   relay's existing metrics.
-- The root `AGENTS.md` says a cache only makes things faster. That
+- The root `AGENTS.md` says caching must never break stream correctness. That
   covers answers to requests; this changes which neighbour a request goes
   to. Bring a rewording to the maintainer if the two contradict.
 
@@ -513,17 +590,22 @@ here, rather than as a separate quest):
   test had a local viewer pull through the cheaper route-layer route while a
   request naming this relay as claimant (`NodeFilter::Own`) pulled the same
   Instance through a lite-06 route, which is common while lite-06 and
-  lite-07 relays mix. This port assumes one pull per Instance, so it needs a
-  shared per-Instance copy layer below the fronts, with the horizon only
-  filtering which copies a reader may take. Decided 2026-11-29 (maintainer, on
-  [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992)): ✅
-  [track failover](/quest/m3/route-health/failover.md) owns that shared
-  per-Instance copy layer (rejected: a separate prerequisite quest); reuse it
-  here rather than building a second one.
+  lite-07 relays mix. Share the pull per Instance and track. Decided
+  2026-12-07 (maintainer, on
+  [moq-dev/moq#10968](https://github.com/moq-dev/moq/pull/10968)): ✅ when
+  the same Instance's track would be pulled through two different routes
+  (two fronts whose horizons select different best routes, or a standby's
+  detour beside another front's serving route), the route-choice rule here
+  shares one copy, so a reader may take a route other than its own best,
+  among those its horizon admits (rejected: a shared per-Instance copy layer
+  built first by route-health failover, which would pick routes by a rule
+  this one replaces; dropping the sharing). This supersedes the 2026-11-29
+  decision on [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992)
+  that failover owns that layer. Every pull through one route is already
+  shared: fronts asking one route take its `ServeState::served` broadcast,
+  one front's detours share its `held_alternates` source per route, and a
+  broadcast serves each track name from one copy.
 - Not verified (raised by Gemini): answer each before building.
-  - Warmth is per broadcast, while subscriptions are per track. A relay
-    whose only reader takes audio could steer a neighbour's video pull onto
-    itself.
   - The split horizon hides a neighbour's route cost whenever this relay is
     anywhere on that route, not only its next hop.
   - The draft permits asymmetric link costs, while `WarmSettle.tla` assumes
@@ -541,22 +623,24 @@ link. Wire, originally targeting the first wip version after lite-07 as decided
 an opt-in multicast-demand advert on Kixel's Route Stream carrying an Instance's
 offer, path, mark, and rank, and its withdrawal, in order with the route messages
 there (keeping Kixel's core unicast FIB media-agnostic); a rank on the MoQ
-service's `SUBSCRIBE` and a message updating it; the same offer,
-path, mark, and rank on the subscribe answer and its updates; and, with the
-later step, a query naming an Instance, answered once with an offer, path,
-mark, and rank or none. A rank is a route cost and a Node ID. Nothing
-lite-07 freezes changes.
+service's `SUBSCRIBE` and a message updating it. The answer and updates
+carry the track's offer, path, mark and rank excluding the asker. Checking
+a hint reuses this exchange and cancellation without a new wire mode.
+The later query names an Instance and gets one answer with an offer, path,
+mark and rank or none. A rank is a route cost and a Node ID. The lite-07
+wire stays unchanged.
+
+Decided 2026-12-08 (maintainer, /quest-run): accept the warm discount and build the port on `kixel-00-wip`. The trade is for cost: 20% fewer backbone link-groups means less duplicated traffic, worth +7 to 21% mean reader latency. Rejected: drop it; defer until re-measured. The 20% was measured under latency link costs (4% under today's hop-count pricing), so the port still waits on that rollout.
 
 ## Waiting
 
-- Maintainer: once the deployment routes by latency link costs, whether to accept the warm discount's trade and build the port on `kixel-00-wip` after the lite-07 cut, or drop it. Measured on the deployment's graph under latency costs: 20% fewer backbone link-groups at +7 to 21% mean reader latency with a warm price at a third of the cold, and 2% without one. Done when the answer is recorded in this Plan.
+- kixel-ai/kixel.ai: the deployment routes by latency link costs instead of hop count. Check: the deployed relay config prices links by measured latency.
 
 ## Required
 
-- [Track failover](/quest/m3/route-health/failover.md) - owns the shared per-Instance copy layer below `Front` that ranked-reader routing reuses
 - [MoQ service](/quest/m3/kixel-net/moq-service.md) - defines the `kixel-00-wip` MoQ service framing that the rank on `SUBSCRIBE` extends
 
 ## Related
 
 - `test/mesh-replay/` - run the post-cut port against the mesh with `just test mesh-replay --new <its relay>`
-- [Reconnect and routing invariants](/quest/m3/formal-invariants/moq-net-reconnect-warm.md) - sibling `kla` verification quest; warm-pull liveness and `WarmSettle.tla` retirement moved here so reconnect verification is not blocked on this port
+- [Reconnect and routing invariants](/quest/0.22.0/formal-invariants/moq-net-reconnect-warm.md) - sibling `kla` verification quest; warm-pull liveness and `WarmSettle.tla` retirement moved here so reconnect verification is not blocked on this port

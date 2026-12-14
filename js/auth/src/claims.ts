@@ -139,6 +139,25 @@ const IgnoredFields = {
 const LegacyPrefixListSchema = z.union([z.string(), z.array(z.string())]);
 
 /**
+ * The fields of a token's payload as the wire spells them, before {@link ClaimsSchema} reads them.
+ * `corpus.test.ts` checks its keys against the corpus `fields` list Rust checks too.
+ *
+ * @internal
+ */
+export const ClaimsWireSchema = z.strictObject({
+	root: z.optional(z.string()),
+	publish: z.optional(WireAccessSchema),
+	subscribe: z.optional(WireAccessSchema),
+	exp: z.optional(UnixSecondsSchema),
+	iat: z.optional(UnixSecondsSchema),
+	nbf: z.optional(UnixSecondsSchema),
+	jti: z.optional(TokenIdSchema),
+	...IgnoredFields,
+	put: z.optional(LegacyPrefixListSchema),
+	get: z.optional(LegacyPrefixListSchema),
+});
+
+/**
  * A token's JSON payload, parsed into {@link Claims}.
  *
  * `root` is optional on the wire: a token scoped to the top-level path omits it, so
@@ -152,18 +171,7 @@ const LegacyPrefixListSchema = z.union([z.string(), z.array(z.string())]);
  */
 export const ClaimsSchema = z.pipe(
 	z.pipe(
-		z.strictObject({
-			root: z.optional(z.string()),
-			publish: z.optional(WireAccessSchema),
-			subscribe: z.optional(WireAccessSchema),
-			exp: z.optional(UnixSecondsSchema),
-			iat: z.optional(UnixSecondsSchema),
-			nbf: z.optional(UnixSecondsSchema),
-			jti: z.optional(TokenIdSchema),
-			...IgnoredFields,
-			put: z.optional(LegacyPrefixListSchema),
-			get: z.optional(LegacyPrefixListSchema),
-		}),
+		ClaimsWireSchema,
 		// Fed to the strict fields, so a claim misnamed here is refused rather than dropped.
 		z.transform(
 			({ iss: _iss, sub: _sub, exp, iat, nbf, jti, ...grants }, ctx): z.input<typeof ClaimsFieldsSchema> => ({

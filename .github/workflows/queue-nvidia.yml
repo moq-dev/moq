@@ -1,0 +1,31 @@
+name: Queue NVIDIA
+
+on:
+  workflow_call:
+    inputs:
+      affected:
+        description: The group's diff can affect the NVIDIA tests.
+        type: boolean
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  nvidia:
+    name: Tests
+    # The runner group restricts this file and ref. Check the calling event
+    # here so other workflows cannot run a different tree on the device.
+    if: inputs.affected && github.repository == 'moq-dev/moq' && github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')
+    runs-on: [self-hosted, public-nvidia, nixos]
+    timeout-minutes: 60
+    env:
+      NEXTEST_TEST_THREADS: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust cache
+        uses: ./.github/actions/rust-cache
+      - name: NVIDIA tests
+        run: exec nix develop --command just rs nvidia

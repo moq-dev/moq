@@ -9,8 +9,6 @@
 //! values used by those flags and TOML keys, and [`Bound`] a limit `none` turns off.
 
 pub(crate) mod bound;
-#[path = "deprecated.rs"]
-mod deprecated;
 pub(crate) mod duration;
 #[cfg(feature = "toml")]
 mod merge;
@@ -18,10 +16,10 @@ mod merge;
 use std::ffi::OsStr;
 
 pub use bound::Bound;
-pub use deprecated::Deprecated;
 pub use duration::Duration;
 #[cfg(feature = "toml")]
 pub use merge::{FileSource, Merge};
+pub use moq_crypto::cli::Deprecated;
 
 /// What a Usage parse result asks the process to do.
 #[non_exhaustive]

@@ -98,10 +98,10 @@ jobs:
         with:
           go-version: stable
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
@@ -382,11 +382,11 @@ jobs:
           if-no-files-found: error
 
   # Publish the relay report from main only (nightly or on demand). moq has one
-  # Pages site, so this commits under relays/ on the gh-pages branch the nightly
-  # benchmark table and the interop report also write, then deploys that whole
-  # branch. Sharing nightly.yml's concurrency group, with every
-  # waiting writer queued, keeps the writers from racing the branch or each
-  # other's deploy.
+  # Pages site, so this stores relays/ in the Pages bucket the weekly benchmark
+  # table and the interop reports also write, then deploys every directory the
+  # bucket holds (sh/gh/pages-publish.sh). Sharing suite-weekly.yml's concurrency
+  # group, with every waiting writer queued, keeps the writers from racing the
+  # bucket or each other's deploy.
   relays-report:
     name: Publish relay report
     needs: relays
@@ -398,7 +398,7 @@ jobs:
       cancel-in-progress: false
       queue: max
     permissions:
-      contents: write
+      contents: read
       pages: write
       id-token: write
     environment:
@@ -408,10 +408,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # This job pushes the shared gh-pages branch.
-          persist-credentials: true
+          persist-credentials: false
 
       - uses: ./.github/actions/just
+      - uses: ./.github/actions/nix
 
       - name: Download report
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -419,8 +419,12 @@ jobs:
           name: relay-report
           path: ${{ runner.temp }}/relay-report
 
-      - name: Commit report
-        run: just publish "$RUNNER_TEMP/relay-report" "$RUNNER_TEMP/pages"
+      - name: Publish report
+        working-directory: .
+        run: nix shell --inputs-from . nixpkgs#rclone --command just gh pages-publish relays "$RUNNER_TEMP/relay-report" "$RUNNER_TEMP/pages"
+        env:
+          PAGES_B2_ACCESS_KEY_ID: ${{ secrets.PAGES_B2_ACCESS_KEY_ID }}
+          PAGES_B2_SECRET_ACCESS_KEY: ${{ secrets.PAGES_B2_SECRET_ACCESS_KEY }}
 
       # Each Pages publisher names its own artifact: a run's names must be unique.
       - name: Upload site
@@ -464,9 +468,8 @@ jobs:
       # `cargo build` through it; without mise, setup only reports where the
       # shim lives, so put that directory first on PATH (as moq's dev shell
       # does). `--status` exits non-zero when there is no shim.
-      - uses: jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd # v1.7.4
+      - uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
         with:
-          version: 2.0.0
           github-cache-mode: objects
           cache-key: ${{ runner.os }}-${{ runner.arch }}-mbx-objects-cloudflare-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-mbx-objects-cloudflare-
@@ -512,9 +515,8 @@ jobs:
       # `cargo build` through it; without mise, setup only reports where the
       # shim lives, so put that directory first on PATH (as moq's dev shell
       # does). `--status` exits non-zero when there is no shim.
-      - uses: jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd # v1.7.4
+      - uses: jdx/mr-boxington-action@03efec5a4a796908e6d590288858f9781069173b # v1.8.1
         with:
-          version: 2.0.0
           github-cache-mode: objects
           cache-key: ${{ runner.os }}-${{ runner.arch }}-mbx-objects-moxygen-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-mbx-objects-moxygen-
@@ -592,7 +594,7 @@ jobs:
       cancel-in-progress: false
       queue: max
     permissions:
-      contents: write
+      contents: read
       pages: write
       id-token: write
     defaults:
@@ -605,9 +607,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: true
+          persist-credentials: false
 
       - uses: ./.github/actions/just
+      - uses: ./.github/actions/nix
 
       - name: Download upstream report
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -615,8 +618,11 @@ jobs:
           name: interop-runner-report
           path: ${{ runner.temp }}/interop-runner-report
 
-      - name: Commit upstream report
-        run: just gh pages-publish interop-runner "$RUNNER_TEMP/interop-runner-report" "$RUNNER_TEMP/pages"
+      - name: Publish upstream report
+        run: nix shell --inputs-from . nixpkgs#rclone --command just gh pages-publish interop-runner "$RUNNER_TEMP/interop-runner-report" "$RUNNER_TEMP/pages"
+        env:
+          PAGES_B2_ACCESS_KEY_ID: ${{ secrets.PAGES_B2_ACCESS_KEY_ID }}
+          PAGES_B2_SECRET_ACCESS_KEY: ${{ secrets.PAGES_B2_SECRET_ACCESS_KEY }}
 
       - name: Upload site
         id: pages

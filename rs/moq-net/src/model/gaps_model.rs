@@ -322,7 +322,7 @@ fn explore(keys: u64, depth: usize) -> kla::Stats {
 	{
 		Ok(stats) => stats,
 		Err(kla::Error::Violation(violation)) => {
-			let ops = &violation.trace.steps.last().expect("the empty history").state.ops;
+			let ops = &violation.trace.replay().finish().ops;
 			let (_, early, late) = replay(ops).unwrap();
 			panic!("{}: {ops:?}\nearly {early:?}\nlate {late:?}", violation.rule);
 		}

@@ -1,6 +1,5 @@
 //! Publishing a JSON value over a track: an [`Encoder`] plus the track it writes to.
 
-use moq_net::frame::Frame;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -8,20 +7,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::{Encoded, Encoder};
-use crate::refresh::Refresh;
+use super::Encoder;
+use crate::state::{Lifecycle, Rolling};
 
 use crate::{Error, Result};
 
 pub use super::Config;
 
 /// Take the shared publishing state, recovering if a prior guard panicked while holding it.
-///
-/// A panic under this lock is an in-flight edit being unwound. That edit is discarded (see
-/// [`Guard`]'s `Drop`) and the last value that reached the wire is still consistent, so poisoning
-/// would only turn the next `modify`/`update` into a panic during cleanup.
 fn take<T>(inner: &Mutex<Inner<T>>) -> MutexGuard<'_, Inner<T>> {
-	inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+	crate::state::lock(inner)
 }
 
 /// Publishes a JSON value over a track, choosing snapshots and deltas automatically.
@@ -57,32 +52,25 @@ impl<T> Producer<T> {
 	/// Create a subscriber for the underlying track.
 	pub fn consume(&self) -> moq_net::track::Subscriber {
 		let _hold = kio::hold();
-		take(&self.inner).track.inner.subscribe()
+		take(&self.inner).state.subscribe()
 	}
 
 	/// A watch-only handle to the underlying track's subscriber demand.
 	///
 	/// Weak, so holding it neither keeps the track open nor contends with publishing.
 	pub fn demand(&self) -> moq_net::track::Demand {
-		take(&self.inner).track.inner.demand()
+		take(&self.inner).state.demand()
 	}
 }
 
 impl<T: Serialize> Producer<T> {
 	/// Create a producer that publishes to the given track.
 	pub fn new(track: moq_net::track::Producer, config: Config) -> Self {
+		let keep_open = config.deltas;
 		Self {
 			inner: Arc::new(Mutex::new(Inner {
-				refresh: Refresh::new(&track),
-				track: Track {
-					inner: crate::state::Raw::Held(track),
-					group: None,
-					largest: None,
-					deltas: config.deltas,
-				},
+				state: Lifecycle::open(Rolling::new(track, keep_open)),
 				encoder: Encoder::new(config),
-				at: None,
-				state: crate::state::State::Open,
 			})),
 			_marker: PhantomData,
 		}
@@ -186,6 +174,7 @@ impl<T: Serialize> Producer<T> {
 			value,
 			dirty: false,
 			at,
+			unwinding: std::thread::panicking(),
 		})
 	}
 
@@ -238,12 +227,12 @@ impl<T> Finished<T> {
 	/// Create a subscriber for the underlying track.
 	pub fn consume(&self) -> moq_net::track::Subscriber {
 		let _hold = kio::hold();
-		take(&self.inner).track.inner.subscribe()
+		take(&self.inner).state.subscribe()
 	}
 
 	/// A watch-only handle to the underlying track's subscriber demand.
 	pub fn demand(&self) -> moq_net::track::Demand {
-		take(&self.inner).track.inner.demand()
+		take(&self.inner).state.demand()
 	}
 }
 
@@ -262,6 +251,9 @@ pub struct Guard<'a, T: Serialize> {
 	value: T,
 	dirty: bool,
 	at: moq_net::Timestamp,
+	/// Opened while the thread was already unwinding, such as in a cleanup `Drop`, so its edit is
+	/// whole and publishes.
+	unwinding: bool,
 }
 
 impl<T: Serialize> Guard<'_, T> {
@@ -310,8 +302,9 @@ impl<T: Serialize> DerefMut for Guard<'_, T> {
 impl<T: Serialize> Drop for Guard<'_, T> {
 	fn drop(&mut self) {
 		let _hold = kio::hold();
-		// The in-flight copy may be torn by a panic; keep the last value that reached the wire.
-		if !std::thread::panicking()
+		// A panic while the guard was held may tear the in-flight copy; keep the last value that
+		// reached the wire.
+		if (self.unwinding || !std::thread::panicking())
 			&& let Err(err) = self.publish()
 		{
 			tracing::error!(%err, "failed to publish JSON value on guard drop, stopping the producer");
@@ -330,43 +323,18 @@ impl<T: Serialize> Drop for Guard<'_, T> {
 /// before locking: a reader polled inline by its wake may call back into a clone of the producer,
 /// so its wake goes out only once the lock is released.
 ///
-/// The track and the encoder are separate fields so a [`Pending`](super::Pending) frame (which
-/// borrows the encoder) and the write that consumes it (which borrows the track) don't contend for
-/// one `&mut self`.
+/// The lifecycle state and the encoder are separate fields so a [`Pending`](super::Pending) frame
+/// (which borrows the encoder) and the write that consumes it (which borrows the open track) don't
+/// contend for one `&mut self`.
 struct Inner<T> {
-	track: Track,
+	state: Lifecycle<Rolling>,
 	encoder: Encoder<T>,
-
-	/// Watches for a joiner wanting a group past the largest written.
-	refresh: Refresh,
-
-	/// The newest timestamp written, which a refresh restates the value at. A group's timestamps
-	/// never decrease, so a later write may not go below it, nor a new group start before it.
-	/// `None` before the first write.
-	at: Option<moq_net::Timestamp>,
-
-	/// Whether this producer still publishes, or how it ended the track.
-	state: crate::state::State,
 }
 
 impl<T> Inner<T> {
 	/// Refuse further edits once the track can't take another group.
 	fn open(&self) -> Result<()> {
-		self.state.check()?;
-
-		// The same test `append_group` applies: a boundary declared ahead of the live edge still
-		// admits the groups below it. The largest counts every group, even an empty one, so the
-		// next group is the one after it.
-		let track = self.track.inner.held()?;
-		let next = track.largest().map_or(0, |largest| largest.group.saturating_add(1));
-		if track.is_closed()
-			|| track
-				.finished()
-				.is_some_and(|end| moq_net::track::Position::group(next) >= end)
-		{
-			return Err(moq_net::Error::Closed.into());
-		}
-		Ok(())
+		self.state.active()?.ensure_open()
 	}
 
 	/// Stop publishing with a failure nobody could return, which every later call reports.
@@ -375,33 +343,33 @@ impl<T> Inner<T> {
 	/// ends rather than waiting on a producer that will never publish again.
 	fn fail(&mut self, err: Error) {
 		self.encoder.reset();
-		if let Some(group) = self.track.group.take() {
-			group.abort();
-		}
-		self.track.inner.release();
 		self.state.abort(err);
-		self.refresh.ended();
 	}
 
 	/// Close the open group, leaving the next update to open a replacement with a full snapshot.
 	fn cut(&mut self) -> Result<()> {
-		if self.track.group.is_none() {
+		let Lifecycle::Open(track) = &mut self.state else {
 			return Ok(());
-		}
+		};
+		let Some(group) = track.group.take() else {
+			return Ok(());
+		};
 
 		// The group closes either way below, so reset first: a `close` error must not leave the
 		// encoder emitting deltas against a snapshot whose group is gone.
 		self.encoder.reset();
-		self.track.cut()
+		group.finish()?;
+		Ok(())
 	}
 }
 
 impl<T: Serialize> Inner<T> {
 	fn update(&mut self, value: &T, at: moq_net::Timestamp) -> Result<Option<usize>> {
-		self.open()?;
-		let timestamp = self.track.rescale(at)?;
 		// Split the borrow so `frame` can hold the encoder while `track` is written through.
-		let Inner { track, encoder, .. } = self;
+		let Inner { state, encoder } = self;
+		let track = state.active_mut()?;
+		track.ensure_open()?;
+		let timestamp = track.rescale(at)?;
 
 		let Some(frame) = encoder.update(value)? else {
 			return Ok(None);
@@ -411,169 +379,30 @@ impl<T: Serialize> Inner<T> {
 		// resynchronizes with a fresh snapshot. Most failures kill the track outright, but a rejected
 		// frame (too large) doesn't, and a delta against a snapshot no consumer ever saw is unreadable.
 		// The value stays the last one written, so a refresh restates that rather than the rejection.
-		track.write(timestamp, &frame)?;
+		track.write(timestamp, frame.keyframe, frame.payload.clone())?;
 		let size = frame.payload.len();
 		frame.commit();
-		if self.at.is_none_or(|newest| timestamp > newest) {
-			self.at = Some(timestamp);
-			self.refresh.advanced();
-		}
+		track.note_timestamp(timestamp);
 
 		Ok(Some(size))
 	}
 
 	fn poll_refresh(&mut self, waiter: &kio::Waiter) -> std::task::Poll<Result<()>> {
-		// A finished track still has subscribers draining it, so its demand alone never says stop.
-		self.open()?;
-		std::task::ready!(self.refresh.poll(self.track.largest, waiter))?;
-
-		let Inner {
-			track,
-			encoder,
-			at,
-			refresh,
-			..
-		} = self;
-		// Two groups never share a start, so a refresh at the newest group's own start waits for a
-		// later write. Checked before encoding, since a snapshot dropped unwritten resets the encoder.
-		let Some(at) = *at else {
-			return refresh.park(waiter);
-		};
-		if !crate::starts_past(track.inner.held()?, at) {
-			return refresh.park(waiter);
-		}
+		let Inner { state, encoder } = self;
+		let track = state.active_mut()?;
+		let at = std::task::ready!(track.poll_refresh(waiter))?;
 		// A group was written, so a value was encoded and there is one to restate.
 		let Some(frame) = encoder.snapshot()? else {
 			return std::task::Poll::Pending;
 		};
-		track.write(at, &frame)?;
+		track.write(at, frame.keyframe, frame.payload.clone())?;
 		frame.commit();
 		std::task::Poll::Ready(Ok(()))
 	}
 
 	fn finish(&mut self) -> Result<()> {
-		match &self.state {
-			crate::state::State::Open => {}
-			crate::state::State::Finished => return Ok(()),
-			crate::state::State::Aborted(err) => return Err(err.clone()),
-		}
-		// The open group goes with the track, so the encoder must not keep emitting deltas into it.
-		// Any further update fails on the closed track, but it has to fail as an error rather than by
-		// writing a delta with no group to hold it.
-		self.encoder.reset();
-		if let Err(err) = self.track.finish() {
-			// Half-finished, the track could still take groups, so it is released unfinished instead.
-			self.fail(err.clone());
-			return Err(err);
-		}
-		self.state = crate::state::State::Finished;
-		self.refresh.ended();
-		Ok(())
-	}
-}
-
-/// The track half of [`Inner`]: where an encoded frame goes and how groups are rolled.
-struct Track {
-	inner: crate::state::Raw,
-
-	/// The group a delta would be appended to, open only while deltas are enabled.
-	group: Option<moq_net::group::Producer>,
-
-	/// The start of the newest group written, which a refresh has to pass.
-	largest: Option<u64>,
-
-	/// Whether the encoder can emit deltas at all. With them off every frame is a snapshot, so a
-	/// group is closed the moment it's written and never held open.
-	deltas: bool,
-}
-
-impl Track {
-	/// Close the open group without opening a replacement.
-	fn cut(&mut self) -> Result<()> {
-		if let Some(group) = self.group.take() {
-			group.finish()?;
-		}
-		Ok(())
-	}
-
-	/// `timestamp` at the track's timescale, or [`moq_net::StreamError::TimestampMismatch`] when it is
-	/// unscaled on a timed track, scaled on a scale-less one, or beyond what the scale can hold.
-	///
-	/// An update checks this before encoding. Found by `write_frame` instead, the mismatch would
-	/// come after a snapshot published its group, leaving an empty newest group in place of the
-	/// last value, and the dropped frame would reset the encoder, rolling a group for nothing.
-	fn rescale(&self, timestamp: moq_net::Timestamp) -> Result<moq_net::Timestamp> {
-		Ok(self.inner.held()?.info().rescale(timestamp)?)
-	}
-
-	/// Write one encoded frame at a timestamp already [rescaled](Self::rescale) to the track, rolling a
-	/// group when it's a snapshot.
-	fn write(&mut self, timestamp: moq_net::Timestamp, encoded: &Encoded) -> Result<()> {
-		// Check before touching a group. `write_snapshot` closes the previous group and publishes a
-		// new one before the frame is written, so discovering the limit inside `write_frame` would
-		// leave an empty newest group behind: a snapshot consumer jumps to the newest, so the previous
-		// value would be lost even though this update reported an error.
-		if encoded.payload.len() as u64 > crate::MAX_GROUP_BYTES {
-			return Err(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge).into());
-		}
-
-		match encoded.keyframe {
-			true => self.write_snapshot(timestamp, encoded.payload.clone()),
-			false => self.write_delta(timestamp, encoded.payload.clone()),
-		}
-	}
-
-	/// Write a snapshot as the first frame of a new group starting at `timestamp`, then close the
-	/// previous group.
-	///
-	/// A start at or before the newest group's is [`moq_net::StreamError::TimestampMismatch`], and a
-	/// frame too large [`moq_net::StreamError::FrameTooLarge`]: both are refused before the previous
-	/// group closes, leaving no group behind.
-	fn write_snapshot(&mut self, timestamp: moq_net::Timestamp, payload: bytes::Bytes) -> Result<()> {
-		let group = self.inner.held()?.append_group(Frame::new(timestamp, payload))?;
-		self.largest = Some(group.start);
-
-		// The previous group is complete; no more frames will be appended to it. One that can't
-		// close (already aborted) fails the write, taking the group just published with it rather
-		// than leaving it to drop as `Dropped`.
-		if let Some(previous) = self.group.take()
-			&& let Err(err) = previous.finish()
-		{
-			group.abort();
-			return Err(err.into());
-		}
-
-		match self.deltas {
-			// Keep the group open so future deltas can be appended to it.
-			true => self.group = Some(group),
-			// One frame per group, identical to a plain JSON track.
-			false => drop(group.finish()?),
-		}
-
-		Ok(())
-	}
-
-	/// Append a delta to the group the last snapshot opened.
-	fn write_delta(&mut self, timestamp: moq_net::Timestamp, payload: bytes::Bytes) -> Result<()> {
-		let group = self
-			.group
-			.as_mut()
-			.expect("the encoder only emits a delta after a snapshot opened a group");
-		group.write_frame(Frame::new(crate::frame_time(group, timestamp), payload))?;
-		Ok(())
-	}
-
-	fn finish(&mut self) -> Result<()> {
-		if let Some(group) = self.group.take() {
-			group.finish()?;
-		}
-		// Another handle may have declared the end already, which stands. This shared state
-		// keeps its own clone, whose appends the end refuses.
-		let track = self.inner.held()?;
-		if track.finished().is_none() {
-			drop(track.clone().finish()?);
-		}
-		Ok(())
+		let Inner { state, encoder } = self;
+		state.finish_rolling(|| encoder.reset())
 	}
 }
 
@@ -581,6 +410,7 @@ impl Track {
 mod tests {
 	use std::task::Poll;
 
+	use moq_net::frame::Frame;
 	use serde_json::{Value, json};
 
 	use super::*;
@@ -671,14 +501,22 @@ mod tests {
 			.append_group(Frame::new(moq_net::Timestamp::unscaled(1), b"{}".as_slice()))
 			.unwrap();
 		drop(other);
-		let open = inner.track.group.replace(aborted).expect("an open group");
+		let open = inner
+			.state
+			.active_mut()
+			.unwrap()
+			.group
+			.replace(aborted)
+			.expect("an open group");
 		let _finished = open.finish().unwrap();
 		let err = inner
-			.track
-			.write_snapshot(moq_net::Timestamp::unscaled(2), bytes::Bytes::from_static(b"{}"))
+			.state
+			.active_mut()
+			.unwrap()
+			.write_keyframe(moq_net::Timestamp::unscaled(2), bytes::Bytes::from_static(b"{}"))
 			.unwrap_err();
 		assert!(matches!(err, crate::Error::Net(_)), "{err}");
-		assert!(inner.track.group.is_none());
+		assert!(inner.state.active().unwrap().group.is_none());
 		drop(inner);
 
 		let waiter = kio::Waiter::noop();

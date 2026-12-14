@@ -1269,6 +1269,8 @@ mod tests {
 	/// track's milliseconds; one that doesn't lands a unit past it, as does a scale-less key.
 	#[test]
 	fn derived_stamps_follow_the_source_without_rewinding() {
+		let _clock =
+			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		let mut output = moq_net::broadcast::Info::new().produce();
 		let mut derived = Derived::new(&mut output, None).unwrap();
 		let mut publish = |at| {

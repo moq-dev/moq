@@ -38,4 +38,4 @@ epic's Plan says what this delivers and how it reaches upstream.
 
 ## Related
 
-- [Safari ships the WebKit 319818 fix](/quest/m5/webkit-319818.md) - the release wait this shortens
+- [Safari ships the WebKit 319818 fix](/quest/parked/webkit-319818.md) - the release wait this shortens

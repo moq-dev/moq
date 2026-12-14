@@ -28,6 +28,8 @@ services.github-runner-vms.queue-ci = {
       extra-trusted-public-keys = [
         "nix.moq.dev-1:BZ0DtCypDFv1ESX3hxuB42yc0vitSA1YHojSmVwB5bk="
       ];
+      # nix.moq.dev answers 503 when a bucket read is inconclusive; build instead.
+      fallback = true;
     };
   };
 };

@@ -520,6 +520,7 @@ mod test {
 
 	#[test]
 	fn a_stream_track_roundtrips() {
+		let _clock = crate::clock::mock();
 		let (mut broadcast, catalog) = catalog();
 		let mut chat = catalog
 			.json_stream::<Value>(track(&mut broadcast, "chat"), Config::default())
@@ -541,6 +542,7 @@ mod test {
 
 	#[test]
 	fn a_snapshot_track_roundtrips() {
+		let _clock = crate::clock::mock();
 		let (mut broadcast, catalog) = catalog();
 		let mut status = catalog
 			.json_snapshot::<Value>(track(&mut broadcast, "status"), Config::default())
@@ -562,6 +564,7 @@ mod test {
 	/// an hour in shifts onto it: the publisher keeps stamping on the clock it started with.
 	#[test]
 	fn an_importer_joins_the_data_tracks_clock() {
+		let _clock = crate::clock::mock();
 		let (mut broadcast, catalog) = catalog();
 		let mut status = catalog
 			.json_snapshot::<Value>(track(&mut broadcast, "status"), Config::default())
@@ -606,6 +609,7 @@ mod test {
 	/// that group.
 	#[test]
 	fn the_deltas_option_reaches_the_encoder() {
+		let _clock = crate::clock::mock();
 		let (mut broadcast, catalog) = catalog();
 		let mut full = catalog
 			.json_snapshot::<Value>(track(&mut broadcast, "full"), Config::default().with_deltas(false))
@@ -646,6 +650,7 @@ mod test {
 
 	#[test]
 	fn the_entry_describes_how_to_read_the_track() {
+		let _clock = crate::clock::mock();
 		let (mut broadcast, catalog) = catalog();
 		let _chat = catalog
 			.json_stream::<Value>(
@@ -662,6 +667,7 @@ mod test {
 
 	#[test]
 	fn dropping_the_producer_retires_the_entry() {
+		let _clock = crate::clock::mock();
 		let (mut broadcast, catalog) = catalog();
 		let chat = catalog
 			.json_stream::<Value>(track(&mut broadcast, "chat"), Config::default())
@@ -679,6 +685,7 @@ mod test {
 	/// handler serving the renewal can publish it anew under the same name.
 	#[test]
 	fn dropping_a_read_snapshot_retires_the_entry_before_the_renewal() {
+		let _clock = crate::clock::mock();
 		struct Listed {
 			catalog: crate::catalog::Producer,
 			at_wake: std::sync::Mutex<Option<bool>>,
@@ -722,6 +729,7 @@ mod test {
 	/// only misleads a consumer that subscribes afterwards.
 	#[test]
 	fn finishing_retires_the_entry_too() {
+		let _clock = crate::clock::mock();
 		let (mut broadcast, catalog) = catalog();
 		let chat = catalog
 			.json_stream::<Value>(track(&mut broadcast, "chat"), Config::default())
@@ -737,6 +745,7 @@ mod test {
 	/// at and then retire it entirely on drop, so the name counts as taken.
 	#[test]
 	fn an_existing_catalog_entry_is_not_replaced() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 
 		let mut existing = JsonConfig::new(Mode::Snapshot);
@@ -758,6 +767,7 @@ mod test {
 	/// Writes fill an absent bitrate; one the publisher supplied is left alone.
 	#[test]
 	fn writes_fill_an_absent_bitrate() {
+		let _clock = crate::clock::mock();
 		let (mut broadcast, catalog) = catalog();
 		let mut gps = catalog
 			.json_stream::<Value>(track(&mut broadcast, "gps"), Config::default())
@@ -820,6 +830,7 @@ mod test {
 	/// path. Each entry carries its own name, so nothing has to be threaded alongside it.
 	#[test]
 	fn the_catalog_enumerates_its_tracks() {
+		let _clock = crate::clock::mock();
 		let (mut broadcast, catalog) = catalog();
 		let _chat = catalog
 			.json_stream::<Value>(track(&mut broadcast, "chat"), Config::default())
@@ -848,7 +859,7 @@ mod test {
 
 	/// The whole read path: name the track once, and the entry resolves the subscription (through
 	/// `Source`, so a cross-broadcast reference is followed) and says how to decode it.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn an_entry_subscribes_and_reads() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
@@ -881,6 +892,7 @@ mod test {
 	/// consumer could discover.
 	#[test]
 	fn an_unserializable_record_ends_the_track_and_the_entry() {
+		let _clock = crate::clock::mock();
 		struct Record(bool);
 
 		impl Serialize for Record {
@@ -916,6 +928,7 @@ mod test {
 	/// advertised and the next record still lands.
 	#[test]
 	fn an_oversized_record_keeps_the_track_and_the_entry() {
+		let _clock = crate::clock::mock();
 		let (mut broadcast, catalog) = catalog();
 		let mut chat = catalog
 			.json_stream::<Value>(track(&mut broadcast, "chat"), Config::default())
@@ -941,6 +954,7 @@ mod test {
 	/// up front instead of on every write, and nothing is advertised for it.
 	#[test]
 	fn an_untimed_track_is_refused() {
+		let _clock = crate::clock::mock();
 		let (mut broadcast, catalog) = catalog();
 		let untimed = |broadcast: &mut moq_net::broadcast::Producer, name: &str| {
 			broadcast.create_track(name, moq_net::track::Info::default()).unwrap()

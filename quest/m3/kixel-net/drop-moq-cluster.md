@@ -24,4 +24,4 @@ Public API: removes any `moq-cluster`-specific options if exposed. Wire: removes
 
 ## Related
 
-- [Range FETCH](/quest/m3/ietf-range-fetch.md) - `moq-transport` upstream range `FETCH` proxying remains for edge-to-relay links once relay-to-relay `moq-transport` clustering is removed
+- [Range FETCH](/quest/0.22.x/ietf-range-fetch.md) - `moq-transport` upstream range `FETCH` proxying remains for edge-to-relay links once relay-to-relay `moq-transport` clustering is removed

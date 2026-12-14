@@ -184,10 +184,13 @@ pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
 		output_path,
 		config,
 	};
-	tokio::select! {
-		res = following.run() => res,
-		res = session.closed() => Ok(res?),
-	}
+	// The follower stops once the session closes, whose error is the verdict.
+	following
+		.run(async {
+			let _ = session.closed().await;
+		})
+		.await?;
+	Ok(session.closed().await?)
 }
 
 /// Each source identity owns a fresh derivative, so its timestamps and track names never
@@ -201,13 +204,15 @@ struct Following {
 }
 
 impl Following {
-	async fn run(self) -> anyhow::Result<()> {
-		let mut identities = self.origin.follow(&self.source_path, None)?;
+	/// Transcode each source identity as it takes over, until `stop` resolves.
+	async fn run(self, stop: impl Future<Output = ()>) -> anyhow::Result<()> {
+		let mut identities = crate::follow::Follower::new(&self.origin, self.source_path.clone(), stop)?;
 		let mut running = None;
 		loop {
 			tokio::select! {
-				event = identities.available() => match event? {
+				event = identities.next() => match event {
 					Some(source) => {
+						let catalog = source.track(hang::Catalog::DEFAULT_NAME)?;
 						let output = self.publish.route(&self.output_path, moq_net::origin::RouteOptions::hidden())?;
 						let transcoder = moq_transcode::Transcoder::new(source, output.broadcast().clone(), self.config.clone())?;
 						output.announce()?;
@@ -219,20 +224,28 @@ impl Following {
 						// The ladder holds its route, so the output stays announced while it runs.
 						running = Some(Box::pin(async move {
 							let _output = output;
-							transcoder.run().await
+							// Over a session, a relay's route covering a source without a publisher
+							// is handed out as a broadcast whose catalog it refuses: an `Err` here
+							// waits for the identity that takes the path over.
+							let _catalog = catalog.subscribe(None).await?;
+							Ok(transcoder.run().await)
 						}));
 					}
-					None => tracing::info!(source = %self.source_path, "offline, waiting for it to return"),
+					None => return Ok(()),
 				},
 				result = async { running.as_mut().expect("guarded").await }, if running.is_some() => {
 					running = None;
+					let result: Result<_, moq_net::Error> = result;
 					match result {
-						Ok(()) => {}
+						Err(err) => {
+							tracing::warn!(%err, source = %self.source_path, "catalog not served, waiting for the next identity");
+						}
+						Ok(Ok(())) => {}
 						// The identity ended cleanly before advertising anything to transcode.
-						Err(moq_transcode::Error::NoSource) => {
+						Ok(Err(moq_transcode::Error::NoSource)) => {
 							tracing::info!(source = %self.source_path, "ended before its video was ready, waiting for it to return");
 						}
-						Err(err) => return Err(err).context("transcoding failed"),
+						Ok(Err(err)) => return Err(err).context("transcoding failed"),
 					}
 				}
 			}
@@ -280,7 +293,7 @@ mod tests {
 			output_path: moq_net::Path::from_static("derived"),
 			config: Default::default(),
 		};
-		let task = tokio::spawn(following.run());
+		let task = tokio::spawn(following.run(std::future::pending()));
 		let first = next(&mut derivatives).await;
 		assert_eq!(next_route(&mut routes).await, moq_net::origin::RouteKind::Start);
 		let mut old_catalog = first
@@ -318,6 +331,43 @@ mod tests {
 		assert!(task.await.unwrap_err().is_cancelled());
 	}
 
+	/// Over a relay, a route covering the source before its publisher starts refuses its catalog:
+	/// the command waits, and transcodes the publisher that takes the path over.
+	#[tokio::test(start_paused = true)]
+	async fn a_relayed_refusal_waits_for_the_publisher() {
+		let relay = moq_tokio::origin::spawn();
+		let claim = relay.claim("source", moq_net::origin::RouteOptions::default()).unwrap();
+		let (origin, _sessions) = crate::follow::test::relayed(&relay).await;
+		let publish = moq_tokio::origin::spawn();
+		let mut derivatives = publish.consume().follow("derived", None).unwrap();
+		let following = Following {
+			origin: origin.consume(),
+			publish: publish.clone(),
+			source_path: moq_net::Path::from_static("source"),
+			output_path: moq_net::Path::from_static("derived"),
+			config: Default::default(),
+		};
+		let task = tokio::spawn(following.run(std::future::pending()));
+		let provisional = next(&mut derivatives).await;
+
+		let request = kio::clock::timeout(std::time::Duration::from_secs(10), claim.requested())
+			.await
+			.expect("the catalog reaches the claim")
+			.unwrap();
+		request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+		// Idle until the refusal reached the command and it waits for the next identity.
+		kio::clock::sleep(std::time::Duration::from_secs(1)).await;
+		assert!(!task.is_finished(), "a relayed refusal ended the command");
+
+		let source = relay.route("source", moq_net::origin::RouteOptions::default()).unwrap();
+		let _catalog = moq_mux::catalog::Producer::new(&mut source.broadcast().clone(), Default::default()).unwrap();
+		source.announce().unwrap();
+		let derivative = next(&mut derivatives).await;
+		assert!(!provisional.is_clone(&derivative));
+		assert!(!task.is_finished());
+		task.abort();
+	}
+
 	/// A source that finishes its catalog before advertising any video is a clean end, so the
 	/// command keeps following and the next identity still gets a ladder.
 	#[tokio::test(start_paused = true)]
@@ -336,7 +386,7 @@ mod tests {
 			output_path: moq_net::Path::from_static("derived"),
 			config: Default::default(),
 		};
-		let task = tokio::spawn(following.run());
+		let task = tokio::spawn(following.run(std::future::pending()));
 		let first = next(&mut derivatives).await;
 
 		catalog.finish().unwrap();

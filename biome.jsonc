@@ -35,7 +35,7 @@
 			"!**/*.svg",
 			"!doc/concept/audio-jitter/**/*.json",
 			"!test/audio-quality/traces/*.json",
-			"!nix/crate-hashes.json"
+			"!rs/crate-hashes.json"
 		]
 	},
 	"linter": {

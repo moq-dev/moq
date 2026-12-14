@@ -660,18 +660,22 @@ async fn a_request_token_never_joins_the_union() {
 }
 
 fn subscribe_only(prefix: &str) -> Grant {
-	Grant {
-		publish: Prefixes::new(),
-		subscribe: crate::Prefix::try_from(prefix).unwrap().into(),
-		expires: None,
+	{
+		let mut grant = Grant::default();
+		grant.publish = Prefixes::new();
+		grant.subscribe = crate::Prefix::try_from(prefix).unwrap().into();
+		grant.expires = None;
+		grant
 	}
 }
 
 fn publish_only(prefix: &str) -> Grant {
-	Grant {
-		publish: crate::Prefix::try_from(prefix).unwrap().into(),
-		subscribe: Prefixes::new(),
-		expires: None,
+	{
+		let mut grant = Grant::default();
+		grant.publish = crate::Prefix::try_from(prefix).unwrap().into();
+		grant.subscribe = Prefixes::new();
+		grant.expires = None;
+		grant
 	}
 }
 
@@ -773,10 +777,12 @@ async fn an_unauthorized_session_has_no_scope() {
 use std::time::Duration;
 
 fn grant_in(secs: u64) -> Grant {
-	Grant {
-		publish: Prefixes::all(),
-		subscribe: Prefixes::all(),
-		expires: kio::clock::wall().checked_add(Duration::from_secs(secs)),
+	{
+		let mut grant = Grant::default();
+		grant.publish = Prefixes::all();
+		grant.subscribe = Prefixes::all();
+		grant.expires = kio::clock::wall().checked_add(Duration::from_secs(secs));
+		grant
 	}
 }
 
@@ -811,9 +817,10 @@ async fn an_already_expired_grant_is_refused() {
 	let runtime = crate::clock::sim();
 	let handle = Link::new(true);
 	let mut requests = handle.handle().requests();
-	let expired = || Grant {
-		expires: Some(kio::clock::wall()),
-		..grant_in(0)
+	let expired = || {
+		let mut grant = grant_in(0);
+		grant.expires = Some(kio::clock::wall());
+		grant
 	};
 
 	let verdict = handle.verify_request(token(b"old", 0), None);
@@ -1044,15 +1051,19 @@ async fn an_update_that_stops_covering_ends_the_request() {
 /// `publish`, never the other way around.
 #[test]
 fn request_coverage_is_from_the_presenters_side() {
-	let read_only = Grant {
-		publish: Prefixes::new(),
-		subscribe: Prefixes::all(),
-		expires: None,
+	let read_only = {
+		let mut grant = Grant::default();
+		grant.publish = Prefixes::new();
+		grant.subscribe = Prefixes::all();
+		grant.expires = None;
+		grant
 	};
-	let write_only = Grant {
-		publish: Prefixes::all(),
-		subscribe: Prefixes::new(),
-		expires: None,
+	let write_only = {
+		let mut grant = Grant::default();
+		grant.publish = Prefixes::all();
+		grant.subscribe = Prefixes::new();
+		grant.expires = None;
+		grant
 	};
 	assert!(RequestKind::Publish.covers(&write_only, "room"));
 	assert!(!RequestKind::Publish.covers(&read_only, "room"));
@@ -1064,10 +1075,12 @@ fn request_coverage_is_from_the_presenters_side() {
 /// namespace beneath it too, but not one above it or beside it.
 #[test]
 fn an_announce_needs_its_whole_subtree() {
-	let room = Grant {
-		publish: crate::Prefix::try_from("room").unwrap().into(),
-		subscribe: Prefixes::new(),
-		expires: None,
+	let room = {
+		let mut grant = Grant::default();
+		grant.publish = crate::Prefix::try_from("room").unwrap().into();
+		grant.subscribe = Prefixes::new();
+		grant.expires = None;
+		grant
 	};
 	assert!(RequestKind::PublishNamespace.covers(&room, "room"));
 	assert!(RequestKind::PublishNamespace.covers(&room, "room/cam"));

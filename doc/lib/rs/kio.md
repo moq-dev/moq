@@ -63,6 +63,11 @@ To test one directly, step a `Manual` clock and pass `manual.now()` in.
 `advance()` moves both instant and wall time. `step_wall()` moves only wall
 time, so a test can show that a clock correction never creates elapsed time.
 
+Code that reads the ambient `wall()` or `origin()` instead, such as token
+stamping, runs inside a queue made with `Deadlines::with_wall(now, wall)` and
+entered. Its wall time moves with the instants the queue is handed, and needs
+no runtime or installed clock, so a plain `#[test]` can drive it.
+
 ## Testing on the simulator
 
 The `sim` feature adds a single-threaded, deterministic executor. Enable it

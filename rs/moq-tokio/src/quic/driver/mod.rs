@@ -71,7 +71,7 @@ pub(crate) use std::time::Duration;
 pub use kuic::{ConfigError, Limits, LimitsError, Rate, VarInt, client, crypto, server, stream, transport};
 pub(crate) use kuic::{EcnCodepoint, Transmit};
 
-pub(crate) use crate::quic::driver::runtime::{Slot, wrap_udp_socket};
+pub(crate) use crate::quic::driver::runtime::{Payload, Slot, wrap_udp_socket};
 
 #[cfg(test)]
 mod tests;

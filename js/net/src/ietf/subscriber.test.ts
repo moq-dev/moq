@@ -180,7 +180,7 @@ async function syncInline(stream: Stream, announced: announce.Routes, cluster?: 
  * The unsolicited request ending must not retract what the subscription still holds, or a
  * watcher drops a broadcast that is still being published.
  */
-test("an announcement survives the first of its two sources ending", async () => {
+test("an announcement survives until both of its sources end", async () => {
 	using clock = manual();
 	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const session = new NativeSession(pair.server, VERSION, true);
@@ -206,7 +206,15 @@ test("an announcement survives the first of its two sources ending", async () =>
 	peer.close();
 	await handler;
 
-	expect(await settlesWithin(announced.next(), clock, Duration.millis(250))).toBe(false);
+	const offline = announced.next();
+	expect(await settlesWithin(offline, clock, Duration.millis(250))).toBe(false);
+
+	await subscription.writer.u53(SubscribeNamespaceEntryDone.id);
+	await new SubscribeNamespaceEntryDone({ suffix: Path.from("both") }).encode(subscription.writer, VERSION);
+	expect(await offline).toMatchObject({ prefix: Path.from("both"), kind: "end" });
+	announced.close();
+	subscription.close();
+	session.close();
 });
 
 test("announced lists routes beneath the prefix unless covering asks for those above it too", async () => {
@@ -262,39 +270,6 @@ test("a prefix no request can carry is refused before anything is asked", () => 
 	const subscriber = new Subscriber({ session: new NativeSession(pair.server, VERSION, true) });
 	expect(() => subscriber.routes(Path.from("room/*"))).toThrow(Path.InvalidPrefix);
 	expect(() => subscriber.routes(Path.from("a".repeat(Path.MAX_BYTES + 1)))).toThrow("bytes");
-});
-
-/**
- * The mirror of the above, and the reason the count exists rather than a flag: once the
- * last source goes, the path really is gone and consumers have to hear it.
- */
-test("an announcement ends once its last source does", async () => {
-	const pair = createMockTransportPair(ALPN.DRAFT_18);
-	const session = new NativeSession(pair.server, VERSION, true);
-	const subscriber = new Subscriber({ session });
-
-	const announced = subscriber.routes();
-	const subscription = await acceptSubscribeNamespace(pair.client);
-
-	const request = await Stream.open(pair.server, { version: VERSION });
-	const handler = subscriber.runPublishNamespace(
-		new PublishNamespace({ requestId: 0n, trackNamespace: Path.from("both") }),
-		request,
-	);
-	expect(await announced.next()).toMatchObject({ prefix: Path.from("both"), kind: "start" });
-
-	await inlineNamespace(subscription, Path.from("both"));
-	await syncInline(subscription, announced);
-
-	const peer = await nextStream(pair.client);
-	peer.close();
-	await handler;
-
-	// Now the subscription drops it too, which is the last reference.
-	await subscription.writer.u53(SubscribeNamespaceEntryDone.id);
-	await new SubscribeNamespaceEntryDone({ suffix: Path.from("both") }).encode(subscription.writer, VERSION);
-
-	expect(await announced.next()).toMatchObject({ prefix: Path.from("both"), kind: "end" });
 });
 
 /**

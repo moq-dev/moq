@@ -16,7 +16,7 @@ bench_lock() {
     # A fixed path rather than $TMPDIR, so every checkout, agent, and shell on the host shares it.
     local path=/tmp/moq-bench.lock
     exec 9<>"$path" || return
-    python3 "$(dirname "${BASH_SOURCE[0]}")/lock.py" "$path" 9 "$$" "$@" || return
+    "$(dirname "${BASH_SOURCE[0]}")/../sh/xtask" harness lock "$path" 9 "$$" "$@" || return
     export BENCH_LOCK_HELD=1
 }
 

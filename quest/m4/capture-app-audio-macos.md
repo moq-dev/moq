@@ -19,7 +19,3 @@ source variant naming the application: `Source::App`, listed by
 survives a restart (decided 2026-12-01 on
 [moq-dev/moq#10169](https://github.com/moq-dev/moq/pull/10169)).
 `Source::System` keeps capturing all desktop audio through its display filter.
-
-## Related
-
-- [Linux capture parity](/quest/m3/capture-linux.md) - per-app audio through PipeWire nodes

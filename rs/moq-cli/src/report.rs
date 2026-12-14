@@ -16,6 +16,7 @@ use moq_mux::catalog::{CatalogFormat, Stream};
 use moq_mux::container::ts;
 use moq_tokio::connection::Monitor;
 use tokio::io::AsyncWriteExt;
+use tokio_util::sync::CancellationToken;
 
 /// How often a report is written: about once a second, as the hang draft asks of a producer.
 pub(crate) const INTERVAL: Duration = Duration::from_secs(1);
@@ -338,16 +339,24 @@ async fn snapshot(
 
 /// `export report`: write the broadcast's media reports to stdout as JSON lines, following the
 /// track its catalog's `stats` section names, until the catalog and that track have both ended.
-pub async fn print_report(origin: moq_net::origin::Consumer, path: String) -> anyhow::Result<()> {
-	follow_report(origin, path, |_, value| Ok(Some(value.to_string()))).await
+pub async fn print_report(
+	origin: moq_net::origin::Consumer,
+	path: String,
+	stop: CancellationToken,
+) -> anyhow::Result<()> {
+	follow_report(origin, path, stop, |_, value| Ok(Some(value.to_string()))).await
 }
 
 /// `export health`: grade the broadcast's publisher reports as `export report` follows them and
 /// write each [`hang::health::Health`] to stdout as a JSON line. A report that is not a publisher
 /// snapshot is logged and skipped.
-pub async fn print_health(origin: moq_net::origin::Consumer, path: String) -> anyhow::Result<()> {
+pub async fn print_health(
+	origin: moq_net::origin::Consumer,
+	path: String,
+	stop: CancellationToken,
+) -> anyhow::Result<()> {
 	let mut previous = None;
-	follow_report(origin, path, |observer, value| {
+	follow_report(origin, path, stop, |observer, value| {
 		let snapshot = match serde_json::from_value(value) {
 			Ok(snapshot) => snapshot,
 			Err(err) => {
@@ -379,21 +388,20 @@ fn grade(
 
 /// Call `line` with each report of the broadcast at `path`, and the observer that read it, and write
 /// the line it returns, if any, to stdout, following the track the catalog's `stats` section names until the
-/// catalog and that track have both ended.
+/// catalog and that track have both ended. Waits for the broadcast to be served until `stop` is
+/// cancelled.
 async fn follow_report(
 	origin: moq_net::origin::Consumer,
 	path: String,
+	stop: CancellationToken,
 	mut line: impl FnMut(hang::health::Observer, serde_json::Value) -> anyhow::Result<Option<String>>,
 ) -> anyhow::Result<()> {
 	let mut stdout = tokio::io::stdout();
-	let broadcast = origin
-		.follow(path.as_str(), None)?
-		.available()
-		.await
-		.with_context(|| format!("failed to resolve broadcast `{path}`"))?
-		.context("went offline before serving")?;
-	// The first identity followed may be a cold claim's, which the catalog follows onto its job.
-	let source = moq_mux::Source::new(origin, broadcast);
+	let served = moq_net::Path::new(&path)?;
+	let Some(source) = crate::follow::serving(&origin, served, CatalogFormat::Hang, stop.cancelled_owned()).await?
+	else {
+		return Ok(());
+	};
 	let mut catalog = Some(source.catalog::<()>(CatalogFormat::Hang).await?);
 	// The catalog's answer settled the source, so the stats track and the observer read the
 	// identity that supplied it.
@@ -444,15 +452,20 @@ struct EchoLine<'a> {
 }
 
 /// `export echo`: write the feedback of every `.echo` broadcast under `prefix` to stdout as JSON
-/// lines, following them as they start and end.
-pub async fn print_echo(origin: moq_net::origin::Consumer, prefix: String) -> anyhow::Result<()> {
-	write_echo(origin, prefix, tokio::io::stdout()).await
+/// lines, following them as they start and end. Each reader stops once `stop` is cancelled.
+pub async fn print_echo(
+	origin: moq_net::origin::Consumer,
+	prefix: String,
+	stop: CancellationToken,
+) -> anyhow::Result<()> {
+	write_echo(origin, prefix, stop, tokio::io::stdout()).await
 }
 
 /// [`print_echo`] to any writer.
 async fn write_echo(
 	origin: moq_net::origin::Consumer,
 	prefix: String,
+	stop: CancellationToken,
 	mut stdout: impl tokio::io::AsyncWrite + Unpin,
 ) -> anyhow::Result<()> {
 	// Announcements leave hidden routes out unless asked, and a prefix naming one asks.
@@ -475,7 +488,7 @@ async fn write_echo(
 					continue;
 				}
 				if active {
-					let reader = tokio::spawn(read_echo(origin.clone(), path.clone(), lines.clone()));
+					let reader = tokio::spawn(read_echo(origin.clone(), path.clone(), lines.clone(), stop.clone()));
 					readers.start(path, reader);
 				} else {
 					readers.end(path);
@@ -538,9 +551,15 @@ impl Readers {
 	}
 }
 
-/// Send a line for each feedback snapshot the broadcast at `path` publishes, until it ends.
-async fn read_echo(origin: moq_net::origin::Consumer, path: moq_net::Path, lines: tokio::sync::mpsc::Sender<String>) {
-	let mut following = match origin.follow(&path, None) {
+/// Send a line for each feedback snapshot the broadcast at `path` publishes, until it ends or
+/// `stop` is cancelled.
+async fn read_echo(
+	origin: moq_net::origin::Consumer,
+	path: moq_net::Path,
+	lines: tokio::sync::mpsc::Sender<String>,
+	stop: CancellationToken,
+) {
+	let mut following = match crate::follow::Follower::new(&origin, path.clone(), stop.cancelled_owned()) {
 		Ok(following) => following,
 		Err(err) => return tracing::debug!(%err, path = %path.as_str(), "stopped reading feedback"),
 	};
@@ -549,13 +568,9 @@ async fn read_echo(origin: moq_net::origin::Consumer, path: moq_net::Path, lines
 	let mut reading = None;
 	loop {
 		tokio::select! {
-			change = following.available() => match change {
-				Ok(Some(broadcast)) => reading = Some(Box::pin(read_feedback(broadcast, path.clone(), lines.clone()))),
-				Ok(None) => {}
-				Err(moq_net::Error::Closed) => return,
-				// The listing reports nothing new while the path stays present, so a refusal
-				// waits here for the serving route to change.
-				Err(err) => tracing::debug!(%err, path = %path.as_str(), "feedback not resolved; waiting for a route change"),
+			change = following.next() => match change {
+				Some(broadcast) => reading = Some(Box::pin(read_feedback(broadcast, path.clone(), lines.clone()))),
+				None => return,
 			},
 			read = async { reading.as_mut().expect("guarded").await }, if reading.is_some() => {
 				reading = None;
@@ -667,7 +682,12 @@ mod tests {
 
 		let (out, read) = tokio::io::duplex(4096);
 		let mut lines = BufReader::new(read).lines();
-		tokio::spawn(write_echo(origin.consume(), String::new(), out));
+		tokio::spawn(write_echo(
+			origin.consume(),
+			String::new(),
+			CancellationToken::new(),
+			out,
+		));
 
 		feedback
 			.update(&serde_json::json!({ "n": 1 }), moq_net::Timestamp::unscaled(1))
@@ -691,7 +711,12 @@ mod tests {
 		let origin = moq_tokio::origin::spawn();
 		let (out, read) = tokio::io::duplex(4096);
 		let mut lines = BufReader::new(read).lines();
-		tokio::spawn(write_echo(origin.consume(), String::new(), out));
+		tokio::spawn(write_echo(
+			origin.consume(),
+			String::new(),
+			CancellationToken::new(),
+			out,
+		));
 
 		let claim = origin
 			.claim("viewer.echo", moq_net::origin::RouteOptions::default())
@@ -750,7 +775,12 @@ mod tests {
 
 		let (out, read) = tokio::io::duplex(4096);
 		let mut lines = BufReader::new(read).lines();
-		tokio::spawn(write_echo(origin.consume(), ".viewers".to_string(), out));
+		tokio::spawn(write_echo(
+			origin.consume(),
+			".viewers".to_string(),
+			CancellationToken::new(),
+			out,
+		));
 
 		feedback
 			.update(&serde_json::json!({ "n": 1 }), moq_net::Timestamp::unscaled(1))

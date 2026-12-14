@@ -17,6 +17,14 @@ struct Rate {
 	denominator: u32,
 }
 
+impl Rate {
+	/// A clock of `numerator / denominator` seconds per POC step; `None` unless both are
+	/// positive, as the VUI requires (E.2.1), so a malformed one signals no clock.
+	fn new(numerator: u64, denominator: u32) -> Option<Self> {
+		(numerator > 0 && denominator > 0).then_some(Self { numerator, denominator })
+	}
+}
+
 #[derive(Clone, Copy)]
 struct Anchor {
 	poc: i64,
@@ -31,10 +39,12 @@ pub(crate) struct Clock {
 	hevc: Option<HevcPoc>,
 	anchor: Option<Anchor>,
 	/// Updated in place as each access unit parses, since kodecs-h264's parser has no `Clone` to
-	/// stage an update with, and dropped when one fails.
+	/// stage an update with, and dropped when a parameter set fails.
 	avc_ctx: Option<kodecs_h264::Parser>,
 	hevc_ctx: Option<Arc<kodecs_h265::Parser>>,
 	hevc_update: Option<Option<Arc<kodecs_h265::Parser>>>,
+	/// The retained parameter-set revision last offered by [`bootstrap`](Self::bootstrap).
+	bootstrapped: Option<u64>,
 }
 
 impl Clock {
@@ -43,6 +53,15 @@ impl Clock {
 		self.hevc = None;
 		self.anchor = None;
 		self.hevc_update = None;
+	}
+
+	/// Whether to parse the splitter's retained parameter sets, at `revision`, ahead of the next
+	/// access unit. Only a clock without a parser context needs them, and each revision is offered
+	/// once: sets the parser refuses would otherwise be re-parsed for every picture until new ones
+	/// arrive. Sets carried inline in an access unit are always parsed.
+	pub fn bootstrap(&mut self, revision: u64) -> bool {
+		let primed = self.avc_ctx.is_some() || self.hevc_ctx.is_some();
+		!primed && self.bootstrapped.replace(revision) != Some(revision)
 	}
 
 	pub fn commit(&mut self) {
@@ -86,6 +105,8 @@ impl Clock {
 			.checked_mul(rate.denominator.into())
 			.and_then(|n| n.checked_add(delta?))
 			.and_then(|n| n.checked_mul(1_000_000))
+			// Division truncates toward zero, so a negative time under a microsecond would read as 0.
+			.filter(|n| *n >= 0)
 			.and_then(|n| u64::try_from(n / denominator).ok())
 			.ok_or_else(|| malformed!("TS video timestamp outside the media clock"))?;
 		Ok(Timestamp::from_micros(micros)?)
@@ -102,18 +123,24 @@ impl Clock {
 			.take()
 			.unwrap_or_else(|| kodecs_h264::Parser::new(usize::MAX));
 		let parsed = (|| {
-			for bytes in bootstrap.into_iter().chain(nals(&unit.data)?) {
+			for bytes in bootstrap.into_iter().chain(nals(&unit.data).map_err(Failure::Picture)?) {
 				// Only parameter sets and slice headers (whole slices or data partition A) bear on
 				// timing; a damaged SEI or extension unit must not cost the access unit its clock.
-				if !matches!(bytes.first().map(|byte| byte & 0x1f), Some(1 | 2 | 5 | 7 | 8)) {
+				let kind = bytes.first().map(|byte| byte & 0x1f);
+				if !matches!(kind, Some(1 | 2 | 5 | 7 | 8)) {
 					continue;
 				}
+				let failure = if matches!(kind, Some(7 | 8)) {
+					Failure::Sets
+				} else {
+					Failure::Picture
+				};
 				let header = kodecs_h264::Nalu::new(&bytes, usize::MAX)
-					.map_err(|err| err.to_string())?
+					.map_err(|err| failure(err.to_string()))?
 					.header;
 				// Parameter sets are stored, and an updated SPS brings the PPSs naming it up to date.
 				let kodecs_h264::Unit::Slice { header: hdr, sps, .. } =
-					ctx.parse(&bytes).map_err(|err| err.to_string())?
+					ctx.parse(&bytes).map_err(|err| failure(err.to_string()))?
 				else {
 					continue;
 				};
@@ -122,10 +149,7 @@ impl Clock {
 					.as_ref()
 					.and_then(|vui| vui.timing)
 					.filter(|timing| self.temporal_poc && timing.fixed_frame_rate)
-					.map(|timing| Rate {
-						numerator: timing.num_units_in_tick.into(),
-						denominator: timing.time_scale,
-					});
+					.and_then(|timing| Rate::new(timing.num_units_in_tick.into(), timing.time_scale));
 				let picture = AvcSlice {
 					idr: header.type_ == kodecs_h264::NaluType::SliceIdr,
 					reference: header.ref_idc != 0,
@@ -146,21 +170,24 @@ impl Clock {
 					log2_max_frame_num: sps.log2_max_frame_num,
 					pic_order_cnt: sps.pic_order_cnt.clone(),
 				};
-				let (poc, mmco5) = self.avc.compute(&picture, &sps)?;
+				let (poc, mmco5) = self.avc.compute(&picture, &sps).map_err(Failure::Picture)?;
 				return Ok((poc, rate, picture.idr, mmco5));
 			}
-			Err("missing AVC picture".to_owned())
+			Err(Failure::Picture("missing AVC picture".to_owned()))
 		})();
 		let (poc, rate, reset, mmco5) = match parsed {
 			Ok(parsed) => {
 				self.avc_ctx = Some(ctx);
 				parsed
 			}
-			Err(err) => {
+			Err(failure) => {
 				self.reset();
+				if let Failure::Picture(_) = failure {
+					self.avc_ctx = Some(ctx);
+				}
 				return unit
 					.pts
-					.ok_or_else(|| malformed!("TS video timestamp cannot be derived: {err}"));
+					.ok_or_else(|| malformed!("TS video timestamp cannot be derived: {failure}"));
 			}
 		};
 		let pts = self.stamp(unit.pts, poc, rate, reset)?;
@@ -173,40 +200,44 @@ impl Clock {
 	}
 
 	pub fn hevc<'a>(&mut self, unit: &Unit, params: impl Iterator<Item = &'a Bytes>) -> Result<Timestamp> {
+		let mut ctx = self.hevc_ctx.clone().unwrap_or_default();
 		let parsed = (|| {
-			let mut ctx = self.hevc_ctx.clone().unwrap_or_default();
 			let bootstrap: Vec<_> = if self.hevc_ctx.is_none() {
 				params.cloned().collect()
 			} else {
 				Vec::new()
 			};
-			for bytes in bootstrap.into_iter().chain(nals(&unit.data)?) {
+			for bytes in bootstrap.into_iter().chain(nals(&unit.data).map_err(Failure::Picture)?) {
 				// Only parameter sets and slices bear on timing; a damaged SEI or metadata unit must
 				// not cost the access unit its clock.
 				let kind = kodecs_h265::NaluType::new(bytes.first().map_or(0, |byte| byte >> 1 & 0x3f));
 				if !kind.is_vcl() && kind != kodecs_h265::NaluType::Sps && kind != kodecs_h265::NaluType::Pps {
 					continue;
 				}
-				let nal = kodecs_h265::Nalu::new(&bytes).map_err(|err| err.to_string())?;
+				let failure = if kind.is_vcl() { Failure::Picture } else { Failure::Sets };
+				let nal = kodecs_h265::Nalu::new(&bytes).map_err(|err| failure(err.to_string()))?;
 				let header = nal.header;
 				match header.type_ {
 					// Pictures are timed by their base layer, whose slices only reference its own sets.
 					kodecs_h265::NaluType::Sps | kodecs_h265::NaluType::Pps if header.nuh_layer_id > 0 => {}
 					kodecs_h265::NaluType::Sps => {
-						Arc::make_mut(&mut ctx).parse_sps(&nal).map_err(|err| err.to_string())?;
+						Arc::make_mut(&mut ctx)
+							.parse_sps(&nal)
+							.map_err(|err| Failure::Sets(err.to_string()))?;
 					}
 					kodecs_h265::NaluType::Pps => {
 						// A refused PPS whose id reads drops that id from the parser, so only slices
 						// naming it lose their clock; one without a readable id could leave any set stale.
 						if let Err(err) = Arc::make_mut(&mut ctx).parse_pps(&nal) {
-							kodecs_h265::Pps::peek_id(nal.payload()).map_err(|_| err.to_string())?;
+							kodecs_h265::Pps::peek_id(nal.payload()).map_err(|_| Failure::Sets(err.to_string()))?;
 						}
 					}
 					kind if kind.is_vcl() => {
 						if header.nuh_layer_id > 0 {
-							return Err("multilayer HEVC timing is unsupported".to_owned());
+							return Err(Failure::Picture("multilayer HEVC timing is unsupported".to_owned()));
 						}
-						let (lsb, width, rate) = hevc_picture(Arc::make_mut(&mut ctx), nal)?;
+						let (lsb, width, rate) =
+							hevc_picture(Arc::make_mut(&mut ctx), nal).map_err(Failure::Picture)?;
 						let reset = kind.is_idr() || kind.is_bla() || (kind.is_cra() && self.hevc.is_none());
 						let max = 1i64 << width;
 						let prev = self.hevc.unwrap_or_default();
@@ -219,29 +250,53 @@ impl Clock {
 						} else {
 							Some(prev.msb)
 						}
-						.ok_or("HEVC POC overflow")?;
-						let poc = msb.checked_add(lsb).ok_or("HEVC POC overflow")?;
+						.ok_or_else(|| Failure::Picture("HEVC POC overflow".to_owned()))?;
+						let poc = msb
+							.checked_add(lsb)
+							.ok_or_else(|| Failure::Picture("HEVC POC overflow".to_owned()))?;
 						// 8.3.1: prevTid0Pic is the last TemporalId 0 picture that is no RASL, RADL, or
 						// sub-layer non-reference picture.
 						if header.nuh_temporal_id() == 0 && !kind.is_rasl() && !kind.is_radl() && !kind.is_slnr() {
 							self.hevc = Some(HevcPoc { msb, lsb });
 						}
-						self.hevc_update = Some(Some(ctx));
 						return Ok((poc, rate, reset));
 					}
 					_ => {}
 				}
 			}
-			Err("missing HEVC picture".to_owned())
+			Err(Failure::Picture("missing HEVC picture".to_owned()))
 		})();
 		match parsed {
-			Ok((poc, rate, reset)) => self.stamp(unit.pts, poc, rate, reset),
-			Err(err) => {
-				self.reset();
-				self.hevc_update = Some(None);
-				unit.pts
-					.ok_or_else(|| malformed!("TS video timestamp cannot be derived: {err}"))
+			Ok((poc, rate, reset)) => {
+				self.hevc_update = Some(Some(ctx));
+				self.stamp(unit.pts, poc, rate, reset)
 			}
+			Err(failure) => {
+				self.reset();
+				self.hevc_update = Some(match failure {
+					Failure::Picture(_) => Some(ctx),
+					Failure::Sets(_) => None,
+				});
+				unit.pts
+					.ok_or_else(|| malformed!("TS video timestamp cannot be derived: {failure}"))
+			}
+		}
+	}
+}
+
+/// Why an access unit's timing failed to parse, which decides whether the parser survives it.
+enum Failure {
+	/// A parameter set was refused in a way that could leave the parser's sets stale.
+	Sets(String),
+	/// The picture was refused, leaving the parser's sets intact: kodecs drops only the PPS a
+	/// slice names when that PPS no longer parses.
+	Picture(String),
+}
+
+impl std::fmt::Display for Failure {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::Sets(err) | Self::Picture(err) => f.write_str(err),
 		}
 	}
 }
@@ -259,10 +314,13 @@ fn hevc_picture(ctx: &mut kodecs_h265::Parser, nal: kodecs_h265::Nalu) -> Result
 	let sps = &pps.sps;
 	let vui = &sps.vui_parameters;
 	let rate = (sps.vui_parameters_present_flag && vui.timing_info_present_flag && vui.poc_proportional_to_timing_flag)
-		.then(|| Rate {
-			numerator: u64::from(vui.num_units_in_tick) * (u64::from(vui.num_ticks_poc_diff_one_minus1) + 1),
-			denominator: vui.time_scale,
-		});
+		.then(|| {
+			Rate::new(
+				u64::from(vui.num_units_in_tick) * (u64::from(vui.num_ticks_poc_diff_one_minus1) + 1),
+				vui.time_scale,
+			)
+		})
+		.flatten();
 	let width = u32::from(sps.log2_max_pic_order_cnt_lsb_minus4) + 4;
 	Ok((i64::from(hdr.pic_order_cnt_lsb), width, rate))
 }
@@ -503,13 +561,31 @@ mod tests {
 		assert_eq!(state.compute(&slice(1, 2, true, false), &sps).unwrap().0, 2);
 	}
 
+	/// A time before the media clock's zero is refused, even one under a microsecond that integer
+	/// division would truncate to 0.
+	#[test]
+	fn inferred_clock_refuses_a_negative_time() {
+		let mut clock = Clock::default();
+		let rate = Rate::new(1, 1_000_000_000);
+		clock
+			.stamp(Some(Timestamp::from_scale(0, 90_000).unwrap()), 1, rate, true)
+			.unwrap();
+		assert!(clock.stamp(None, 0, rate, false).is_err());
+		assert_eq!(clock.stamp(None, 2, rate, false).unwrap().as_micros().unwrap(), 0);
+	}
+
+	/// The VUI requires both terms positive, so a zero signals no clock rather than dividing by it.
+	#[test]
+	fn a_zero_vui_term_signals_no_clock() {
+		assert!(Rate::new(0, 90_000).is_none());
+		assert!(Rate::new(1, 0).is_none());
+		assert!(Rate::new(1, 90_000).is_some());
+	}
+
 	#[test]
 	fn inferred_clock_rounds_only_after_combining_anchor_and_signed_poc_distance() {
 		let mut clock = Clock::default();
-		let rate = Some(Rate {
-			numerator: 1001,
-			denominator: 60_000,
-		});
+		let rate = Rate::new(1001, 60_000);
 		let anchor = Timestamp::from_scale(123_123, 90_000).unwrap();
 		clock.stamp(Some(anchor), 6, rate, true).unwrap();
 		for poc in [2, 7, 12, 60_006] {
@@ -568,40 +644,75 @@ mod tests {
 		}
 	}
 
+	// libx264's Constrained Baseline 64x64 stream: its SPS, PPS, and the start of its IDR slice.
+	const SPS: [u8; 23] = [
+		0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x04, 0x26, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00,
+		0xf0, 0x3c, 0x48, 0x99, 0x20,
+	];
+	const PPS: [u8; 5] = [0x68, 0xcb, 0x83, 0xcb, 0x20];
+	const IDR: [u8; 12] = [0x65, 0x88, 0x84, 0x1d, 0xf1, 0x08, 0x8a, 0xb8, 0x30, 0x21, 0x69, 0xc0];
+
+	fn annexb(nals: &[&[u8]]) -> Vec<u8> {
+		nals.iter().flat_map(|nal| [&[0, 0, 0, 1][..], nal].concat()).collect()
+	}
+
+	fn unit(nals: &[&[u8]]) -> Unit {
+		Unit {
+			data: annexb(nals).into(),
+			pts: Some(Timestamp::from_micros(0).unwrap()),
+			reorder: None,
+			end_sequence: false,
+			_retained: super::super::Retained::new(Arc::default()),
+		}
+	}
+
 	/// Only parameter sets and slices reach the AVC parser, so an SEI with a damaged header
 	/// costs no access unit its clock.
 	#[test]
 	fn avc_skips_a_damaged_sei() {
-		// libx264's Constrained Baseline 64x64 stream: its SPS, PPS, and the start of its IDR slice.
-		const SPS: [u8; 23] = [
-			0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x04, 0x26, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00,
-			0xf0, 0x3c, 0x48, 0x99, 0x20,
-		];
-		const PPS: [u8; 5] = [0x68, 0xcb, 0x83, 0xcb, 0x20];
-		const IDR: [u8; 12] = [0x65, 0x88, 0x84, 0x1d, 0xf1, 0x08, 0x8a, 0xb8, 0x30, 0x21, 0x69, 0xc0];
-		let unit = |nals: &[&[u8]], pts: Option<Timestamp>| {
-			let mut data = Vec::new();
-			for nal in nals {
-				data.extend_from_slice(&[0, 0, 0, 1]);
-				data.extend_from_slice(nal);
-			}
-			Unit {
-				data: data.into(),
-				pts,
-				reorder: None,
-				end_sequence: false,
-				parameters: false,
-				_retained: super::super::Retained::new(Arc::default()),
-			}
-		};
-		let pts = Some(Timestamp::from_micros(0).unwrap());
-
 		// An SEI setting forbidden_zero_bit.
 		let mut clock = Clock::default();
 		clock
-			.avc(&unit(&[&SPS, &PPS, &[0x86, 0x05], &IDR], pts), std::iter::empty())
+			.avc(&unit(&[&SPS, &PPS, &[0x86, 0x05], &IDR]), std::iter::empty())
 			.unwrap();
 		assert!(clock.avc_ctx.is_some(), "the damaged SEI dropped the parser");
+	}
+
+	/// A retained set the parser refuses, here a PPS the splitter kept after reading only its id,
+	/// is parsed once per snapshot, not once per picture, and new retained sets are still taken.
+	#[test]
+	fn avc_bootstrap_parses_each_retained_snapshot_once() {
+		// pic_parameter_set_id 1, cut short after its first flags.
+		const TRUNCATED: [u8; 2] = [0x68, 0x4e];
+		let pts = Timestamp::from_micros(0).unwrap();
+		let mut split = crate::codec::h264::Split::new();
+		let decode = |split: &mut crate::codec::h264::Split, nals: &[&[u8]]| {
+			split.decode(&annexb(nals), pts).unwrap();
+			split.flush(pts).unwrap();
+		};
+		decode(&mut split, &[&SPS, &PPS, &TRUNCATED, &IDR]);
+
+		let mut clock = Clock::default();
+		clock
+			.avc(&unit(&[&SPS, &PPS, &TRUNCATED, &IDR]), std::iter::empty())
+			.unwrap();
+		assert!(clock.avc_ctx.is_none(), "the truncated PPS is refused");
+		let mut offered = 0;
+		for _ in 0..4 {
+			if clock.bootstrap(split.revision()) {
+				offered += 1;
+				clock.avc(&unit(&[&IDR]), split.params().nals()).unwrap();
+			}
+		}
+		assert_eq!(offered, 1);
+		assert!(clock.avc_ctx.is_none());
+
+		// A keyframe redefining the PPSs drops the truncated one, and the clock recovers from it.
+		decode(&mut split, &[&PPS, &IDR]);
+		assert!(clock.bootstrap(split.revision()));
+		clock.avc(&unit(&[&IDR]), split.params().nals()).unwrap();
+		assert!(clock.avc_ctx.is_some());
+		assert!(!clock.bootstrap(split.revision() + 1), "a primed clock needs no sets");
 	}
 
 	#[test]
@@ -655,7 +766,6 @@ mod tests {
 			pts: Some(Timestamp::from_micros(0).unwrap()),
 			reorder: None,
 			end_sequence: false,
-			parameters: false,
 			_retained: super::super::Retained::new(Arc::default()),
 		};
 		let mut clock = Clock::default();

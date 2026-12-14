@@ -2,11 +2,13 @@
 
 ## Goal
 
-A relay pulls each broadcast from the cheapest copy: a neighbour that
-already has demand for its Instance when that costs less than a fresh copy
-from the source. A join stops at no pop without demand, drones with their
+A relay discovers candidates per broadcast Instance and shares a live
+track when it confirms a cheaper copy serving independent demand. It can
+miss a saving. Delivery must still work over the cold route. Where a skip
+link allows it, a join bypasses a PoP with no such demand. Drones with their
 own uplinks pull one copy over one uplink, edges that prefer different cores
-share one copy between regions, and no link carries a group twice. Routing
+share one copy between regions, and no link carries a group twice in the
+settled tree. Account for temporary copies during joins and moves. Routing
 converges once demand and topology stop changing, and a broadcast nobody
 reads costs no message of its own.
 
@@ -21,8 +23,8 @@ Reopened 2026-11-15 (maintainer, /quest-plan on
 "there is a cold cost for a route and a warm cost", and routes coalesce onto
 a node that says it carries a broadcast). What stands and what goes:
 
-- ✅ Joins stop at the first relay carrying the Instance, which the route
-  layer gives with no message
+- ✅ An on-path join stops at the first relay already carrying the
+  requested track of the Instance, with no extra discovery message
   ([requests](https://github.com/moq-dev/moq/pull/8881)).
 - ✅ How a relay learns of a warm neighbour off its path is picked from
   measurements ([warmth](https://github.com/moq-dev/moq/pull/8903)), which
@@ -42,8 +44,9 @@ a node that says it carries a broadcast). What stands and what goes:
   to `kixel-00-wip` (opt-in multicast-demand adverts ordered on Kixel's Route
   Stream + rank/offer on the MoQ service's `SUBSCRIBE`/answer) since
   `moq-lite-08-wip` strips relay routing. The port is
-  measured and not yet built, pending the maintainer (the coordinating
-  session, under the maintainer's delegation, 2026-11-19).
+  measured and not yet built; the maintainer approved building it for its
+  cost saving on 2026-12-08 (`/quest-run`), once the deployment prices
+  links by latency ([select](/quest/m3/cache-routing/select.md)).
 - The non-goal of "one copy across a multi-hop sparse overlay rather than
   among direct neighbors" is dropped: a mesh is the product this serves.
 
@@ -71,16 +74,20 @@ subscriptions off cold routes and spread readers within a region.
 This README's own work, once its child lands:
 
 - End-to-end tests over real sessions, time mocked. A chain of three relays
-  plus a skip link: a cold broadcast takes the skip, a reader on the skipped
-  relay makes the far relay join it, and that reader leaving sends it back.
+  plus a skip link. A cold broadcast takes the skip, a reader of the same
+  track on the skipped relay makes the far relay join it, and that reader
+  leaving sends it back even if a different track stays live. Lose the
+  shortcut and verify delivery over the remaining path. Count
+  metered transfers before, during and after the move as described in
+  [warm selection](/quest/m3/cache-routing/select.md).
   Two LAN relays with their own uplinks and readers on both pull one copy
   over one uplink when the readers arrive in turn, and when they arrive at
   once, the higher-ranked relay moving onto the other's copy. The other
   uplink takes over when that one is lost.
 - Docs: warm and cold costs in `doc/bin/relay/cluster.md`, and a section on
   the routing concept page once the
-  [routing guide](/quest/m3/routing-guide.md) has added it.
+  [routing guide](/quest/0.22.x/routing-guide.md) has added it.
 
 ## Related
 
-- [Cluster routing](/quest/m3/cluster-routing/README.md) - the node routes this ranks on
+- [Routing guide](/quest/0.22.x/routing-guide.md) - standing route-layer decisions, including the node routes this ranks on

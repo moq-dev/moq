@@ -242,7 +242,7 @@ impl Cancel {
 /// Deliver the last message buffered on a response: flush it, then finish the stream and
 /// wait for the peer's acknowledgement.
 ///
-/// Only the flush can fail: a peer dropping the response once it has read it is a normal
+/// Only the final write can fail: a peer dropping the response once it has read it is a normal
 /// end. The acknowledgement releases the stream, so dropping the writer resets nothing.
 pub(super) struct Deliver {
 	state: DeliverState,
@@ -261,12 +261,8 @@ impl Deliver {
 		waiter: &kio::Waiter,
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
 	) -> Poll<Result<(), Error>> {
-		wait!(Flush => writer.poll_flush(waiter))?;
-		let finished: bool = writer.finish().is_ok();
-		let _ = wait!(Close => match *finished {
-			true => writer.poll_close(waiter),
-			false => Poll::Ready(Ok(())),
-		});
+		wait!(Flush => writer.poll_flush_and_finish(waiter))?;
+		let _ = wait!(Close => writer.poll_close(waiter));
 		Poll::Ready(Ok(()))
 	}
 }

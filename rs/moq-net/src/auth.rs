@@ -38,6 +38,10 @@
 //! unknown, since a request that names it carries its token; on moq-lite without AUTH its
 //! answer is [`StreamError::NotSupported`](crate::StreamError::NotSupported). moq-lite carries a grant's prefixes as they are, and refuses one
 //! too large for a single AUTH_OK rather than trim it.
+//!
+//! [`Grant::expires`] is enforced by the session; note that only a moq-transport route
+//! token's grant ends on its own when its expiry arrives, while a session-scoped grant
+//! stays live until re-authorized or revoked.
 
 use std::{
 	collections::{BTreeMap, VecDeque},
@@ -49,8 +53,13 @@ use bytes::Bytes;
 
 use crate::{Error, Prefixes, Result, SessionError, clock::Instant};
 
+#[cfg(feature = "_fuzz")]
+mod bench;
+mod tally;
 mod tokens;
 
+#[cfg(feature = "_fuzz")]
+pub use bench::TokenBench;
 pub(crate) use tokens::{Dial, jwt, locate};
 pub use tokens::{EmptyToken, Token, TokenStatus, TokenWatch, Tokens};
 
@@ -85,69 +94,8 @@ pub(crate) enum Answer {
 	Requests,
 }
 
-/// What a peer lets this side do, in this side's own paths.
-///
-/// The paths are relative to the session's root, the same paths the session
-/// announces and subscribes with. Each is a set of prefixes, each covering its whole
-/// subtree: the empty prefix grants everything. `Grant::default()` grants nothing; set
-/// the fields on it to grant more.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Grant {
-	/// The broadcasts this side may publish to the peer.
-	pub publish: Prefixes,
-	/// The broadcasts this side may subscribe to from the peer.
-	pub subscribe: Prefixes,
-	/// The wall-clock time the grant ends at, or `None` for never. Only a moq-transport route
-	/// token's grant ends here by itself; the acceptor holding any other [`Issued`] revokes it.
-	pub expires: Option<kio::clock::Wall>,
-}
-
-impl Grant {
-	/// A grant of everything that never expires.
-	pub fn all() -> Self {
-		Self {
-			publish: Prefixes::all(),
-			subscribe: Prefixes::all(),
-			expires: None,
-		}
-	}
-
-	/// The paths any of `grants` allows, lapsing at the earliest expiry, which is when
-	/// the union next shrinks. Reduced once over all of them, not pairwise.
-	fn union<'a>(grants: impl IntoIterator<Item = &'a Self>) -> Self {
-		let mut publish = Vec::new();
-		let mut subscribe = Vec::new();
-		let mut expires = None;
-		for grant in grants {
-			publish.extend(grant.publish.iter().cloned());
-			subscribe.extend(grant.subscribe.iter().cloned());
-			expires = earliest(expires, grant.expires);
-		}
-		Self {
-			publish: publish.into_iter().collect(),
-			subscribe: subscribe.into_iter().collect(),
-			expires,
-		}
-	}
-
-	/// The paths both grants allow, lapsing at the earlier expiry.
-	fn intersect(&self, other: &Self) -> Self {
-		Self {
-			publish: self.publish.intersect(&other.publish),
-			subscribe: self.subscribe.intersect(&other.subscribe),
-			expires: earliest(self.expires, other.expires),
-		}
-	}
-}
-
-/// The earlier of two optional expiries, where `None` is never.
-fn earliest(a: Option<kio::clock::Wall>, b: Option<kio::clock::Wall>) -> Option<kio::clock::Wall> {
-	match (a, b) {
-		(Some(a), Some(b)) => Some(a.min(b)),
-		(a, b) => a.or(b),
-	}
-}
+#[doc(inline)]
+pub use kixel_net::auth::Grant;
 
 /// How long a token refused for a reason that may pass waits before its session presents it
 /// again, doubling on each refusal up to [`RETRY_MAX`]. A moq-transport refusal that may pass
@@ -216,12 +164,17 @@ struct Attached {
 	opening: VecDeque<u64>,
 	/// The union of every open token's grant, `None` until the peer first replies.
 	union: Option<Grant>,
+	/// Every open token's grant, counted, which `union` is re-derived from only when it changes.
+	granted: tally::Tally,
 	/// The peer replied to some token, so the union is known even when empty.
 	replied: bool,
 	/// The grants the application issued to the peer's session tokens, by issue, in the
 	/// peer's terms: its AUTH tokens and the moq-transport tokens its requests carry. A route
 	/// token, on a PUBLISH_NAMESPACE or PUBLISH, never joins them.
 	issued: BTreeMap<u64, Grant>,
+	/// The limit and every issued grant, counted, which `scope` is re-derived from only when it
+	/// changes.
+	scoped: tally::Tally,
 	/// The newest request-carried token granted, by its place in the order the peer
 	/// presented them; `0` before any. It and no older one holds a grant in `issued`.
 	newest_request: u64,
@@ -352,15 +305,18 @@ impl Attached {
 			slots: BTreeMap::new(),
 			opening: VecDeque::new(),
 			union: None,
+			granted: tally::Tally::default(),
 			replied: false,
 			issued: BTreeMap::new(),
+			scoped: tally::Tally::default(),
 			newest_request: 0,
 			scope: None,
 			epoch: 0,
 			acceptance: Acceptance::Accepted,
 			carried: Carried::default(),
 		};
-		attached.rescope(limit);
+		attached.scoped.replace(None, limit);
+		attached.rescope(limit.is_some(), true);
 		attached
 	}
 
@@ -404,19 +360,13 @@ impl Attached {
 
 	/// End token `id` on this session, if it is still live here.
 	fn end(&mut self, id: u64, err: &Error) {
-		let Some(slot) = self.slots.get_mut(&id) else {
-			return;
-		};
-		match slot.phase {
-			Phase::Ended(_) => return,
+		match self.slots.get(&id).map(|slot| &slot.phase) {
+			None | Some(Phase::Ended(_)) => return,
 			// Nothing will read a withdrawn slot again, and its driver finds it gone.
-			Phase::Withdrawn { .. } => {
-				self.slots.remove(&id);
-			}
-			_ => slot.phase = Phase::Ended(err.clone()),
+			Some(Phase::Withdrawn { .. }) => self.remove(id),
+			Some(_) => self.set(id, Phase::Ended(err.clone())),
 		}
 		self.epoch += 1;
-		self.recompute();
 	}
 
 	/// The last [`Credential`] clone for token `id` dropped.
@@ -434,28 +384,59 @@ impl Attached {
 			// Already over, or no stream whose close would end it: nothing left to close.
 			Phase::Queued { .. } | Phase::Requests | Phase::Ended(_) => {
 				self.opening.retain(|opening| *opening != id);
-				self.slots.remove(&id);
-				self.recompute();
+				self.remove(id);
 				return;
 			}
 		};
 	}
 
-	fn recompute(&mut self) {
-		let mut granted = self.slots.values().filter_map(|slot| slot.phase.grant()).peekable();
-		if granted.peek().is_none() && !self.replied {
+	/// Move token `id` to `phase`, counting the grant it held out of the union and the one it
+	/// now holds in.
+	fn set(&mut self, id: u64, phase: Phase) {
+		let Some(slot) = self.slots.get_mut(&id) else {
+			return;
+		};
+		let before = std::mem::replace(&mut slot.phase, phase);
+		let changed = self.granted.replace(before.grant(), slot.phase.grant());
+		self.recompute(changed);
+	}
+
+	/// Forget token `id`, counting any grant it held out of the union.
+	fn remove(&mut self, id: u64) {
+		if let Some(slot) = self.slots.remove(&id) {
+			let changed = self.granted.replace(slot.phase.grant(), None);
+			self.recompute(changed);
+		}
+	}
+
+	/// Re-derive the union once the grants `changed` what it covers, or once the peer first
+	/// replies. Costs work in the whole union only then.
+	fn recompute(&mut self, changed: bool) {
+		// A closed session's union holds its last value: its tokens ended with the session,
+		// not by any verdict, and its driver may still judge a broadcast on that wakeup.
+		// The handle's watchers skip a closed session anyway.
+		if self.closed.is_some() {
 			return;
 		}
-		let union = Grant::union(granted);
+		let first = self.union.is_none() && (self.replied || !self.granted.is_empty());
+		if !changed && !first {
+			return;
+		}
+		let union = self.granted.union();
 		if self.union.as_ref() != Some(&union) {
 			self.union = Some(union);
 			self.epoch += 1;
 		}
 	}
 
-	/// Re-derive the scope from the handle's limit and the issued grants.
-	fn rescope(&mut self, limit: Option<&Grant>) {
-		let scope = limit.map(|limit| Grant::union(std::iter::once(limit).chain(self.issued.values())));
+	/// Re-derive the scope once the limit or an issued grant `changed` it, `None` while the
+	/// session sets no limit.
+	fn rescope(&mut self, limited: bool, changed: bool) {
+		let scope = match limited {
+			true if !changed && self.scope.is_some() => return,
+			true => Some(self.scoped.union()),
+			false => None,
+		};
 		if self.scope != scope {
 			self.scope = scope;
 			self.epoch += 1;
@@ -607,7 +588,7 @@ pub(crate) struct Permit {
 
 impl Permit {
 	/// A permit limiting the peer to `limit`, with no grant of its own.
-	#[cfg(test)]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn limited(limit: Prefixes) -> Self {
 		Self {
 			granted: None,
@@ -616,7 +597,7 @@ impl Permit {
 	}
 
 	/// A permit the peer granted `granted`, with no limit of our own.
-	#[cfg(test)]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn granting(granted: Prefixes) -> Self {
 		Self {
 			granted: Some(granted),
@@ -729,6 +710,25 @@ impl Permit {
 			(Some(this), Some(other)) => this.covers(other),
 		};
 		covers(&self.granted, &other.granted) && covers(&self.limit, &other.limit)
+	}
+}
+
+/// The members `a` holds that `b` lacks, and those `b` holds that `a` lacks, in one walk of
+/// both.
+pub(crate) fn differing<'a>(a: &'a Prefixes, b: &'a Prefixes) -> (Vec<&'a crate::Prefix>, Vec<&'a crate::Prefix>) {
+	let (mut only_a, mut only_b) = (Vec::new(), Vec::new());
+	let (mut a, mut b) = (a.iter().peekable(), b.iter().peekable());
+	loop {
+		match (a.peek(), b.peek()) {
+			(None, None) => return (only_a, only_b),
+			(Some(left), Some(right)) if left == right => {
+				a.next();
+				b.next();
+			}
+			(Some(left), Some(right)) if left < right => only_a.extend(a.next()),
+			(Some(_), None) => only_a.extend(a.next()),
+			(_, Some(_)) => only_b.extend(b.next()),
+		}
 	}
 }
 
@@ -861,10 +861,11 @@ impl Handle {
 		if state.limit.as_ref() == Some(grant) {
 			return;
 		}
-		state.limit = Some(grant.clone());
+		let before = state.limit.replace(grant.clone());
 		for link in state.links.values_mut() {
 			link.epoch += 1;
-			link.rescope(state.limit.as_ref());
+			let changed = link.scoped.replace(before.as_ref(), Some(grant));
+			link.rescope(true, changed);
 		}
 	}
 
@@ -1478,10 +1479,9 @@ impl Link {
 			if slot.setup && link.acceptance == Acceptance::Awaiting {
 				link.acceptance = Acceptance::Accepted;
 			}
-			slot.phase = Phase::Granted(grant);
 			slot.verdict = Some(Ok(()));
 			link.replied = true;
-			link.recompute();
+			link.set(id, Phase::Granted(grant));
 			state.answer(id, Ok(Answer::Granted));
 			// Latch a set this grant completed, before a later revocation can replace its answer.
 			state.record();
@@ -1493,17 +1493,16 @@ impl Link {
 	/// peer's verdict, where a reset of the same stream leaves the token undecided.
 	pub(crate) fn finished(&self, id: u64) {
 		self.with(|link| {
-			if let Some(slot) = link.slots.get_mut(&id)
+			if let Some(slot) = link.slots.get(&id)
 				&& let Phase::Granted(_) = slot.phase
 			{
-				slot.phase = Phase::Finished;
-				link.recompute();
+				link.set(id, Phase::Finished);
 			}
 		});
 	}
 
 	/// Open the token's stream as the driver does, if it is still queued.
-	#[cfg(test)]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn open(&self, id: u64) {
 		self.with(|link| {
 			if let Some(slot) = link.slots.get_mut(&id)
@@ -1530,11 +1529,11 @@ impl Link {
 	/// The driver then calls [`retry`](Self::retry), as on every end of the token's stream.
 	pub(crate) fn refused(&self, id: u64, undecided: bool) {
 		self.with(|link| {
-			let Some(slot) = link.slots.get_mut(&id) else {
+			let Some(slot) = link.slots.get(&id) else {
 				return;
 			};
 			link.replied = true;
-			slot.phase = match slot.phase {
+			let phase = match slot.phase {
 				Phase::Pending { backoff } | Phase::Refused { backoff, .. } => Phase::Refused { backoff, undecided },
 				// A refusal after a grant revokes it.
 				Phase::Granted(_) => Phase::Refused {
@@ -1543,7 +1542,7 @@ impl Link {
 				},
 				_ => return,
 			};
-			link.recompute();
+			link.set(id, phase);
 		});
 	}
 
@@ -1579,9 +1578,8 @@ impl Link {
 			let delay = backoff.map_or(RETRY_INITIAL, |delay| (delay * 2).min(RETRY_MAX));
 			// Unanswered again, as on its first presentation: a request or publication the
 			// token might cover waits for the retry's verdict rather than being judged without it.
-			slot.phase = Phase::Queued { backoff: Some(delay) };
+			link.set(id, Phase::Queued { backoff: Some(delay) });
 			link.epoch += 1;
-			link.recompute();
 			Some(delay)
 		})
 	}
@@ -1640,14 +1638,11 @@ impl Link {
 			match slot.phase {
 				Phase::Ended(_) => {}
 				// The handle is gone and the token is over: nothing will read the slot again.
-				Phase::Withdrawn { .. } => {
-					link.slots.remove(&id);
-				}
-				_ => slot.phase = Phase::Ended(err.clone()),
+				Phase::Withdrawn { .. } => link.remove(id),
+				_ => link.set(id, Phase::Ended(err.clone())),
 			}
 			// Even with the union unchanged, a request carrying this token must drop it.
 			link.epoch += 1;
-			link.recompute();
 			if settled {
 				state.end_token(id, err);
 			}
@@ -1845,7 +1840,8 @@ impl Link {
 					slot.phase = Phase::Ended(err.clone());
 				}
 			}
-			link.recompute();
+			// The union holds its last value from here, so nothing is counted any more.
+			link.granted = Default::default();
 			Some(match state.bound {
 				true => state.abort(err.clone()),
 				false => None,
@@ -2264,24 +2260,25 @@ impl Scoped {
 		let Some(link) = state.links.get_mut(&self.link) else {
 			return;
 		};
-		match grant {
-			Some(_) if self.request && self.id < link.newest_request => {
-				link.issued.remove(&self.id);
-			}
+		let forget = |link: &mut Attached, id: u64| {
+			(link.issued.remove(&id)).is_some_and(|grant| link.scoped.replace(Some(&grant), None))
+		};
+		let changed = match grant {
+			Some(_) if self.request && self.id < link.newest_request => forget(link, self.id),
 			Some(grant) => {
+				let mut changed = false;
 				if self.request {
 					let replaced = std::mem::replace(&mut link.newest_request, self.id);
 					if replaced != self.id {
-						link.issued.remove(&replaced);
+						changed |= forget(link, replaced);
 					}
 				}
-				link.issued.insert(self.id, grant);
+				let before = link.issued.insert(self.id, grant);
+				changed | link.scoped.replace(before.as_ref(), link.issued.get(&self.id))
 			}
-			None => {
-				link.issued.remove(&self.id);
-			}
-		}
-		link.rescope(state.limit.as_ref());
+			None => forget(link, self.id),
+		};
+		link.rescope(state.limit.is_some(), changed);
 	}
 
 	/// Whether a newer request-carried token's grant replaced this one's.
@@ -3301,6 +3298,11 @@ impl Enforce {
 		announced: &mut crate::origin::Routes,
 		waiter: &kio::Waiter,
 	) -> Poll<Option<crate::Path>> {
+		// A closed session judges nothing: its close ended every token, a wait included,
+		// without a verdict, and the driver ends with the close's own reason.
+		if handle.closed().is_some() {
+			return Poll::Pending;
+		}
 		if !self.setup {
 			ready_or!(handle.poll_setup_answered(waiter));
 			self.setup = true;

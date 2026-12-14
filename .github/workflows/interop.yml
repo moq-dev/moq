@@ -25,8 +25,9 @@ jobs:
   interop:
     name: Interop
     runs-on: ubuntu-latest
-    # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
-    environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     # The matrix runs in real time (ffmpeg -re pacing + per-subscriber timeouts);
     # this is a safety net against a hung relay/client plus a cold first build.
     # A full run takes 40 to 60 minutes, so 60 cancelled a run that never hung.
@@ -47,12 +48,11 @@ jobs:
       - uses: ./.github/actions/nix
 
       # The relay, cli, moq-ffi, and libmoq all build from source.
+      # Skipped on a fork, which builds without mbx, so the report says so.
       - name: Rust cache
         id: rust-cache
+        if: github.repository_owner == 'moq-dev'
         uses: ./.github/actions/rust-cache
-        with:
-          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
 
       - name: Workspace dependencies
         id: setup
@@ -138,10 +138,10 @@ jobs:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
           HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
 
-      - name: VR catalog fields
-        id: vr
+      - name: CEA-608 captions
+        id: cc608
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: nix develop --command just test vr
+        run: nix develop --command just test cc608
         shell: bash -leo pipefail {0}
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
@@ -219,7 +219,7 @@ jobs:
             "Interop (moq-transport)": "${{ steps.interop-ietf.outcome }}",
             "Released wire compatibility": "${{ steps.wire-compat.outcome }}",
             "Portrait transcode": "${{ steps.portrait.outcome }}",
-            "VR catalog fields": "${{ steps.vr.outcome }}",
+            "CEA-608 captions": "${{ steps.cc608.outcome }}",
             "Interop negative control": "${{ steps.negative.outcome }}",
             "Media output and lifecycle": "${{ steps.media.outcome }}",
             "Media track identity changes": "${{ steps.media-rename.outcome }}"
@@ -233,9 +233,10 @@ jobs:
           path: ${{ runner.temp }}/interop-report
           if-no-files-found: error
 
-  # Publish the scheduled run's report to https://git.moq.dev/interop/. gh-pages is
-  # one site with several writers (see sh/gh/pages-publish.sh); each commits only its
-  # own directory, deploys the whole branch, and holds the benchmark-pages group.
+  # Publish the scheduled run's report to https://git.moq.dev/interop/. The Pages
+  # site has several writers (see sh/gh/pages-publish.sh); each stores only its own
+  # directory in the Pages bucket, deploys every directory, and holds the
+  # benchmark-pages group.
   # `queue: max` keeps every waiting writer: the default queue holds one and cancels
   # the older, which would silently drop a night's report.
   report:
@@ -249,7 +250,7 @@ jobs:
       cancel-in-progress: false
       queue: max
     permissions:
-      contents: write
+      contents: read
       pages: write
       id-token: write
     environment:
@@ -259,10 +260,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # This job pushes the shared gh-pages branch.
-          persist-credentials: true
+          persist-credentials: false
 
       - uses: ./.github/actions/just
+      - uses: ./.github/actions/nix
 
       - name: Download report
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -270,8 +271,11 @@ jobs:
           name: interop-report
           path: ${{ runner.temp }}/interop-report
 
-      - name: Commit report
-        run: just gh pages-publish interop "$RUNNER_TEMP/interop-report" "$RUNNER_TEMP/pages"
+      - name: Publish report
+        run: nix shell --inputs-from . nixpkgs#rclone --command just gh pages-publish interop "$RUNNER_TEMP/interop-report" "$RUNNER_TEMP/pages"
+        env:
+          PAGES_B2_ACCESS_KEY_ID: ${{ secrets.PAGES_B2_ACCESS_KEY_ID }}
+          PAGES_B2_SECRET_ACCESS_KEY: ${{ secrets.PAGES_B2_SECRET_ACCESS_KEY }}
 
       # Each Pages publisher names its own artifact: a run's names must be unique.
       - name: Upload site

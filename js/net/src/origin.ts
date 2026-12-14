@@ -34,7 +34,7 @@ import {
 	superseded,
 } from "./internal.ts";
 import * as Path from "./path.ts";
-import { Front } from "./resume.ts";
+import { type Alternates, Front } from "./resume.ts";
 import { closeUnwanted } from "./util/announce.ts";
 import {
 	type Advertised,
@@ -331,8 +331,8 @@ interface Resolution {
 	readonly local?: boolean;
 	/** Whether the front came from a lite-07 peer's claim, whose refusal is final once its identity loses the path. */
 	readonly claim?: boolean;
-	/** Kept while a cheaper route of the identity has yet to answer: a takeover is pending. */
-	readonly pending?: boolean;
+	/** The server already asked for this path, including a pending takeover. */
+	readonly pending?: ServeState;
 }
 
 /**
@@ -770,6 +770,13 @@ class OriginState {
 	// identical metadata compare equal, and a coalesced write could hide a takeover
 	// or the origin closing. Watchers read the table and `closed` themselves when woken.
 	watchers = new Map<Path.Valid, { users: number; version: Signal<number> }>();
+	/** Whether each logical front's read payload tracks keep a standby; see {@link ProducerOptions.standby}. */
+	standby = false;
+	/**
+	 * The requests standbys hold open through a route other than the one a path resolves to, by
+	 * path and route, counted: neither {@link forget} nor {@link closeUnheld} lets them go.
+	 */
+	standbyHolds = new Map<Path.Valid, Map<RouteEntry, number>>();
 
 	// Slots taken out of `requests` because another identity won their path, still open for
 	// their handles. Nothing joins them, but they are refreshed with the table, so one ends
@@ -784,27 +791,29 @@ class OriginState {
 	// What backs the public `discovery` getter.
 	sessions = new Signal({ total: 0, discovery: 0 });
 
-	// The prefixes whose initial announcements a session is still delivering, counted. An
-	// announcement stream overlapping one has not synced yet.
-	snapshots = new Signal(new Map<Path.Valid, number>());
+	// Both holds delay listings and proof of absence. Only a session delivering its
+	// initial set can change the ranking of routes already available.
+	snapshots = new Signal(new Map<Path.Valid, { session: number; offline: number }>());
 
-	/** Hold an initial set in flight under the absolute `prefix` until the returned dispose. */
-	addSnapshot(prefix: Path.Valid): Dispose {
-		this.snapshots.mutate((counts) => {
-			counts.set(prefix, (counts.get(prefix) ?? 0) + 1);
+	addSnapshot(prefix: Path.Valid, kind: "session" | "offline"): Dispose {
+		const holds = this.snapshots.mutate((counts) => {
+			const entry = counts.get(prefix) ?? { session: 0, offline: 0 };
+			entry[kind]++;
+			counts.set(prefix, entry);
+			return entry;
 		});
-		let landed = false;
 		return () => {
-			if (landed) return;
-			landed = true;
 			this.snapshots.mutate((counts) => {
-				const count = (counts.get(prefix) ?? 0) - 1;
-				if (count > 0) counts.set(prefix, count);
-				else counts.delete(prefix);
+				holds[kind]--;
+				if (!holds.session && !holds.offline) counts.delete(prefix);
 			});
 			this.settle(prefix);
 		};
 	}
+
+	// A request still gathering routes cannot join a slot yet: a pin or follower sharing
+	// that path can already be using a route that will lose when discovery settles.
+	readonly waiting = new Map<Path.Valid, Set<() => void>>();
 
 	// The prefixes whose pending plain requests may have lost their last reason to wait.
 	#unsettled = new Set<Path.Valid>();
@@ -832,7 +841,13 @@ class OriginState {
 				visited.add(next);
 				// Children first: settling a request may prune its node.
 				stack.push(...next.children.values());
+				const waiting = this.waiting.get(next.path);
+				if (waiting && this.sourcesSynced(next.path)) {
+					this.waiting.delete(next.path);
+					for (const start of waiting) start();
+				}
 				const slot = requests.get(next.path);
+				if (slot && slot.handles.size > 0 && !slot.route.peek()) this.reroute(next.path, slot);
 				if (slot) for (const absent of [...slot.absent]) absent();
 				// A pinned slot waits detached.
 				for (const other of [...(this.detached.get(next.path) ?? [])]) {
@@ -843,12 +858,19 @@ class OriginState {
 		this.#unsettled.clear();
 	}
 
-	/** Whether every attached session discovers and none owes an initial set covering `path`. */
+	/** Whether discovery can prove absence, including across reconnects. */
 	synced(path: Path.Valid): boolean {
 		const { total, discovery } = this.sessions.peek();
-		if (total === 0 || discovery < total) return false;
+		if (!total || discovery !== total) return false;
 		const snapshots = this.snapshots.peek();
 		for (const prefix of coveringPrefixes(path)) if (snapshots.has(prefix)) return false;
+		return true;
+	}
+
+	/** Route selection needs only the initial sets in flight, even with no sessions attached. */
+	sourcesSynced(path: Path.Valid): boolean {
+		const snapshots = this.snapshots.peek();
+		for (const prefix of coveringPrefixes(path)) if (snapshots.get(prefix)?.session) return false;
 		return true;
 	}
 
@@ -947,6 +969,7 @@ class OriginState {
 				const server = entry.server;
 				const pending = server?.pending.get(path);
 				if (!server || !pending || server.demanding.has(path) || server === wanted) continue;
+				if (this.standbyHolds.get(path)?.has(entry)) continue;
 				if (failovers) {
 					// Build once, only when pending work needs a failover ownership check.
 					if (!held) {
@@ -1011,6 +1034,21 @@ class OriginState {
 				return;
 			}
 		}
+		// A pending request may have lost its route just as another session attached.
+		// Reconsider it at settlement, unless a pin or follower needs the route now.
+		if (
+			!current?.front &&
+			slot.handles.size === slot.blind &&
+			slot.pinned.size === 0 &&
+			!this.sourcesSynced(path)
+		) {
+			const best = this.bestEntry(path);
+			const answering = best?.server ? current?.pending === best.server : slot.answer !== undefined;
+			if (!answering || this.localWins(path, best)) {
+				slot.route.set(undefined);
+				return;
+			}
+		}
 		slot.route.set(this.route(path, slot));
 	}
 
@@ -1031,7 +1069,7 @@ class OriginState {
 		// A slot it follows records a pending takeover in `failover`, so one the slot was taken
 		// out of the table with is stale.
 		const current = slot.route.peek();
-		if (current?.pending) slot.route.set({ ...current, pending: false });
+		if (current?.pending) slot.route.set({ ...current, pending: undefined });
 		if (identity === undefined) {
 			if (source && this.serves(path, source, identity, true)) return;
 			this.drop(path, slot, unroutable());
@@ -1093,6 +1131,148 @@ class OriginState {
 	}
 
 	/**
+	 * The routes a logical front of `identity` at `epoch` switches its tracks between at `path`,
+	 * for their standbys, until the returned `close`; the returned `epoch` follows the front onto a
+	 * newer epoch it serves. Routes are named by their entries' refs, the most specific claims first
+	 * and then by rank. Mirrors the Rust front driver's alternates.
+	 */
+	alternates(
+		path: Path.Valid,
+		identity: Identity.Valid,
+		epoch: bigint | undefined,
+	): {
+		alternates: Alternates;
+		epoch: (next: bigint | undefined) => void;
+		close: Dispose;
+	} {
+		let watch = this.watchers.get(path);
+		if (!watch) {
+			watch = { users: 0, version: new Signal(0) };
+			this.watchers.set(path, watch);
+		}
+		watch.users++;
+		const watched = watch;
+		const entries = (): RouteEntry[] => {
+			const ranked: { entry: RouteEntry; depth: number; route: WireRoute }[] = [];
+			let depth = 0;
+			for (const prefix of coveringPrefixes(path)) {
+				for (const entry of this.routes.peek().get(prefix) ?? []) {
+					const route = entry.route.peek();
+					if (!entry.server || !admits(entry, path) || route.identity !== identity) continue;
+					if ((route.epoch ?? 0n) !== (epoch ?? 0n)) continue;
+					ranked.push({ entry, depth, route });
+				}
+				depth++;
+			}
+			ranked.sort((a, b) => a.depth - b.depth || compareRoutes(a.route, b.route));
+			return ranked.map(({ entry }) => entry);
+		};
+		const refs = () => entries().map((entry) => entry.ref);
+		const routes = new Signal<readonly object[]>(refs());
+		const update = () => {
+			const next = refs();
+			const current = routes.peek();
+			if (next.length !== current.length || next.some((ref, index) => ref !== current[index]))
+				routes.set(next, true);
+		};
+		const unsubscribe = watched.version.subscribe(update);
+		let closed = false;
+		return {
+			epoch: (next) => {
+				if ((next ?? 0n) === (epoch ?? 0n)) return;
+				epoch = next;
+				update();
+			},
+			alternates: {
+				routes,
+				request: (ref, signal) => {
+					const entry = entries().find((candidate) => candidate.ref === ref);
+					return entry ? this.#requestThrough(path, entry, signal) : Promise.resolve(undefined);
+				},
+			},
+			close: () => {
+				if (closed) return;
+				closed = true;
+				unsubscribe();
+				if (--watched.users === 0 && this.watchers.get(path) === watched) this.watchers.delete(path);
+			},
+		};
+	}
+
+	/**
+	 * Ask `entry`'s route for `path` whichever route the path resolves to, holding the request open
+	 * until `signal` aborts: its broadcast, or undefined once it refuses, the route ends, or `signal`
+	 * aborts first.
+	 */
+	async #requestThrough(
+		path: Path.Valid,
+		entry: RouteEntry,
+		signal: AbortSignal,
+	): Promise<broadcast.Consumer | undefined> {
+		const server = entry.server;
+		if (!server || signal.aborted) return undefined;
+		let holds = this.standbyHolds.get(path);
+		if (!holds) {
+			holds = new Map();
+			this.standbyHolds.set(path, holds);
+		}
+		holds.set(entry, (holds.get(entry) ?? 0) + 1);
+		const release = () => {
+			const held = this.standbyHolds.get(path);
+			const count = (held?.get(entry) ?? 1) - 1;
+			if (count > 0) {
+				held?.set(entry, count);
+				return;
+			}
+			held?.delete(entry);
+			if (held?.size === 0) this.standbyHolds.delete(path);
+			// Nothing else asking, the request is withdrawn, and an answer nothing else holds closes.
+			this.forget(path);
+			const served = server.served.get(path);
+			if (served) this.closeUnheld(path, served);
+		};
+		if (signal.aborted) release();
+		else signal.addEventListener("abort", release, { once: true });
+		let wake = () => {};
+		const woken = () => wake();
+		signal.addEventListener("abort", woken, { once: true });
+		try {
+			return await this.#awaitServed(path, server, signal, (resolve) => {
+				wake = resolve;
+			});
+		} finally {
+			signal.removeEventListener("abort", woken);
+		}
+	}
+
+	/** Wait for `server` to answer `path`; see {@link #requestThrough}. */
+	async #awaitServed(
+		path: Path.Valid,
+		server: ServeState,
+		signal: AbortSignal,
+		onWake: (resolve: () => void) => void,
+	): Promise<broadcast.Consumer | undefined> {
+		for (;;) {
+			if (signal.aborted || server.closed.peek() !== undefined) return undefined;
+			const served = server.served.get(path);
+			if (served && served.closed.peek() === undefined) return served;
+			if (server.publishes(path)) return undefined;
+			server.enqueue(path);
+			if (!server.pending.has(path)) return undefined;
+			// Settles on an answer, a refusal, or a reset; the abort and the route's end wake it too.
+			const { promise, resolve } = Promise.withResolvers<void>();
+			const dispose = server.settled.changed(() => resolve());
+			onWake(resolve);
+			await race([promise, server.closed]);
+			dispose();
+			if (signal.aborted) return undefined;
+			const answered = server.served.get(path);
+			if (answered && answered.closed.peek() === undefined) return answered;
+			if (!server.pending.has(path)) return undefined;
+		}
+	}
+
+	/**
 	 * Make `front` the session answer `slot` holds, closing the one it held unless the cache or
 	 * another detached slot shares it: a session serves one answer per path, so a pinned slot and
 	 * the path's own requests can take the same one.
@@ -1106,6 +1286,8 @@ class OriginState {
 	/** Close a session answer nothing at `path` holds any more: neither the cache nor a detached slot. */
 	closeUnheld(path: Path.Valid, front: broadcast.Consumer): void {
 		if (this.materialized.get(path)?.front === front) return;
+		for (const entry of this.standbyHolds.get(path)?.keys() ?? [])
+			if (entry.server?.served.get(path) === front) return;
 		for (const slot of this.detached.get(path) ?? []) if (slot.retired === front) return;
 		front.close();
 	}
@@ -1468,7 +1650,7 @@ class OriginState {
 			epoch: kept?.epoch,
 			source: kept?.source,
 			claim: kept?.claim,
-			pending: true,
+			pending: entry.server,
 		};
 	}
 }
@@ -1556,6 +1738,27 @@ export interface RouteOptions {
 	identity?: { id: Identity.Valid; epoch: bigint };
 }
 
+/** Options for a new {@link Producer}. */
+export interface ProducerOptions {
+	/**
+	 * Whether a track read here watches a second route to the same broadcast and moves to it once
+	 * its own stalls: off (the default) or on. Mirrors the Rust `origin::Config::standby`.
+	 *
+	 * On, each track a reader here subscribes to for its payload holds a metadata-only
+	 * subscription, a standby, on the next-best route to the same broadcast identity. When a frame
+	 * the standby reported is still missing from the route the track reads after the readers'
+	 * budget (the widest max age they ask, or 2 s), that track alone moves to the standby's route,
+	 * resuming from its first missing frame, and the route it left serves it again only once that
+	 * one stops. This recovers a route that died without a close before the transport's idle
+	 * timeout, and one whose session stays up while its media stalls. A standby about doubles a
+	 * track's subscription state and sends its headers down a second path: a node on links that
+	 * stall turns it on, a CDN tier leaves it off. Off, it costs nothing. Only a route that carries
+	 * the broadcast's identity (moq-lite-07) can be a standby. A reader that only fetches groups, or
+	 * only asks a track's info, gets no standby.
+	 */
+	standby?: boolean;
+}
+
 /** Options for resolving one publisher identity with {@link Consumer.request}. */
 export interface RequestOptions {
 	/** Refuse a different publisher identity, including an asynchronous answer or a retry. */
@@ -1608,7 +1811,9 @@ export class Producer implements Table {
 		exactRoute = (producer, path, options, request) => producer.#exact(path, options, request);
 	}
 
-	constructor() {
+	/** An origin; see {@link ProducerOptions}. */
+	constructor(options: ProducerOptions = {}) {
+		this.#state.standby = options.standby ?? false;
 		const thisProducer = this;
 		registerWire(this, {
 			receive: (prefix, route) => this.#receive(prefix, route),
@@ -1640,8 +1845,10 @@ export class Producer implements Table {
 				return path !== undefined && Path.check(path) === undefined && this.#scope.overlaps(path);
 			},
 			attach: (discovery) => this.#attach(discovery),
-			snapshot: (prefix) =>
-				this.#borrowed?.closed ? () => {} : this.#hold(this.#state.addSnapshot(this.#scope.prefix(prefix))),
+			snapshot: (prefix, kind = "session") =>
+				this.#borrowed?.closed
+					? () => {}
+					: this.#hold(this.#state.addSnapshot(this.#scope.prefix(prefix), kind)),
 			get requests() {
 				if (thisProducer.#scope === Scope.all) return thisProducer.#state.requests;
 				thisProducer.#requests ??= new Derived([thisProducer.#state.requests], (requests) =>
@@ -2199,6 +2406,10 @@ export class Producer implements Table {
 		}
 		if (this.#state.closed.peek() !== undefined) return;
 		this.#state.closed.set(abort ?? null);
+		for (const waiting of this.#state.waiting.values()) {
+			for (const start of waiting) start();
+		}
+		this.#state.waiting.clear();
 		for (const watch of this.#state.watchers.values()) watch.version.update((n) => n + 1);
 		// Cleared before the broadcasts close, so each route's synchronous retraction finds
 		// nothing left to rebuild rather than rebuilding the table once per route.
@@ -2499,12 +2710,15 @@ export class Consumer implements Reader {
 	/**
 	 * Resolve one publisher identity serving `path`, pinned to `identity` when given.
 	 *
+	 * Unless pinned, each lookup waits for covering sessions' initial announcements so
+	 * local and peer routes rank together. A cold path can cost a round trip even locally.
 	 * The request owns discovery of its path until closed and retries route churn while
 	 * pending. It fails `Unroutable` once at least one session is attached and every
 	 * session's discovery has synced without a route for it, and can use a session without
-	 * discovery instead. With no session attached, such as between reconnects, it waits. Once resolved it keeps
-	 * that identity, ending when the identity stops serving. Use {@link follow} to move on
-	 * to the next one. Await the handle for the broadcast, or the error ending it first.
+	 * discovery instead. While reconnecting, available routes still work and missing paths wait.
+	 * Once resolved it keeps that identity, ending when the identity stops serving.
+	 * Use {@link follow} to move on to the next one. Await
+	 * `request.broadcast()` for the broadcast, or the error ending it first.
 	 *
 	 * A job's exact route ({@link Request.route}) carries its own identity. On this origin, a
 	 * request waiting on the job's claim resolves onto the job once its route announces. Through
@@ -2636,14 +2850,62 @@ export class Consumer implements Reader {
 		const relative = path;
 		path = this.#scope.path(path);
 		nameable(path);
-		const requests = this.#state.requests.peek();
+		const closed = new Once<Error | null>();
 		if (this.#state.closed.peek() !== undefined) {
-			// Closed origin: a request that can never resolve ends at once.
-			const closed = new Once<Error | null>();
 			closed.set(this.#state.closed.peek() ?? null);
 			return makeRequesting(relative, new Signal<broadcast.Consumer | undefined>(undefined), closed, () => {});
 		}
 
+		// Opening interest can synchronously start a covering snapshot.
+		const unwatch = this.#state.watch([path]);
+		const join = () => this.#join({ relative, path, identity, announced, closed, unwatch });
+		if (announced || identity !== undefined || this.#state.sourcesSynced(path)) return join();
+
+		const active = new Signal<broadcast.Consumer | undefined>(undefined);
+		let waiting = this.#state.waiting.get(path);
+		if (!waiting) {
+			waiting = new Set();
+			this.#state.waiting.set(path, waiting);
+		}
+		const pending = waiting;
+		let release = () => {
+			if (!pending.delete(start)) return;
+			if (!pending.size) this.#state.waiting.delete(path);
+			unwatch();
+			closed.set(this.#state.closed.peek() ?? null);
+		};
+		const start = () => {
+			if (this.#state.closed.peek() !== undefined) return release();
+			pending.delete(start);
+			const request = join();
+			active.set(request.active.peek());
+			const stop = request.active.subscribe((front) => active.set(front));
+			release = () => {
+				stop();
+				request.close();
+				active.set(undefined);
+			};
+		};
+		pending.add(start);
+		return makeRequesting(relative, active, closed, () => release());
+	}
+
+	#join({
+		relative,
+		path,
+		identity,
+		announced,
+		closed,
+		unwatch,
+	}: {
+		relative: Path.Valid;
+		path: Path.Valid;
+		identity: Identity.Valid | undefined;
+		announced: boolean;
+		closed: Once<Error | null>;
+		unwatch: Dispose;
+	}): Requesting {
+		const requests = this.#state.requests.peek();
 		// A pin naming another identity than the winner follows that identity's own routes, on a
 		// slot shared only by requests pinned to it, rather than filter the winner afterward.
 		const pin =
@@ -2658,6 +2920,7 @@ export class Consumer implements Reader {
 						(other) =>
 							other.pin === pin && !refused && !this.#state.retained.has(other) && !outdated(other),
 					);
+		const joined = slot !== undefined;
 		if (!slot && pin !== undefined) {
 			const created: RequestSlot = {
 				blind: 0,
@@ -2696,12 +2959,9 @@ export class Consumer implements Reader {
 				map.set(path, created);
 			});
 		}
-		const closed = new Once<Error | null>();
 		slot.handles.add(closed);
 		// Counted, not subscribed: serving sessions decide blindness from the live discovery state.
 		if (!announced) slot.blind += 1;
-		// Resolution owns discovery from the first ask, not just after a route arrives.
-		const unwatch = this.#state.watch([path]);
 		this.#state.requests.mutate(() => {});
 
 		// Hand out a handle of the request's own rather than the table's. Closing a consumer
@@ -2719,6 +2979,10 @@ export class Consumer implements Reader {
 		let source: Resolution | undefined;
 		let handle: broadcast.Consumer | undefined;
 		let logical: Front | undefined;
+		// Stops following the routes the logical front's standbys watch.
+		let closeAlternates: Dispose = () => {};
+		// Moves those routes onto a newer epoch of the identity the logical front serves.
+		let alternatesEpoch: (epoch: bigint | undefined) => void = () => {};
 		// Whether another identity than the one the handle reads wins the path, judged over every
 		// route the origin holds: a claim's refusal is then final. Mirrors the Rust `superseded`.
 		const superseded = () => {
@@ -2730,21 +2994,40 @@ export class Consumer implements Reader {
 			// A follower takes only a front something announced; a blind answer is for plain handles.
 			const offered = announced && !resolution?.source ? undefined : resolution?.front;
 			const front = identity === undefined || resolution?.identity === identity ? offered : undefined;
+			const carried = resolution?.identity !== undefined && !Identity.isMinted(resolution.identity);
 			if (logical && source?.identity !== undefined && resolution?.identity === source.identity) {
 				// Between routes of the identity, readers wait for the next one to answer.
-				if (front) logical.serve(front, resolution?.local, resolution?.claim);
-				else logical.park();
+				if (front) {
+					alternatesEpoch(resolution?.epoch);
+					logical.serve(front, resolution?.local, resolution?.claim, resolution?.source, carried);
+				} else logical.park();
 				return handle;
 			}
 			if (front !== source?.front || resolution?.identity !== source?.identity) {
 				const previous = handle;
 				const concluded = logical;
 				source = front ? { front, identity: resolution?.identity } : undefined;
-				// A minted identity names an announcement over a wire that carries none, whose
-				// route may answer a re-request with another stream, so nothing re-sources it.
-				const carried = resolution?.identity !== undefined && !Identity.isMinted(resolution.identity);
-				logical = front && carried ? new Front(superseded) : undefined;
-				logical?.serve(front as broadcast.Consumer, resolution?.local, resolution?.claim);
+				// A non-claim minted identity names an announcement over a wire that carries none,
+				// whose route may answer a re-request with another stream, so nothing re-sources
+				// it. A lite-07 claim carrying a minted identity still moves its table across route
+				// updates and debounces, so it still uses a logical front (without standbys or
+				// mid-serve resubscribe on non-unroutable failures).
+				closeAlternates();
+				const alternates =
+					front && carried && this.#state.standby
+						? this.#state.alternates(path, resolution.identity as Identity.Valid, resolution.epoch)
+						: undefined;
+				closeAlternates = alternates?.close ?? (() => {});
+				alternatesEpoch = alternates?.epoch ?? (() => {});
+				logical =
+					front && (carried || resolution?.claim) ? new Front(superseded, alternates?.alternates) : undefined;
+				logical?.serve(
+					front as broadcast.Consumer,
+					resolution?.local,
+					resolution?.claim,
+					resolution?.source,
+					carried,
+				);
 				handle = logical ? logical.consumer : front?.clone();
 				if (handle) {
 					hooks.stampPath(handle, relative);
@@ -2823,6 +3106,7 @@ export class Consumer implements Reader {
 			if (pinned) taken.pinned.delete(pinned);
 			logical?.conclude();
 			logical = undefined;
+			closeAlternates();
 			handle?.close();
 			handle = undefined;
 			source = undefined;
@@ -2858,6 +3142,7 @@ export class Consumer implements Reader {
 		};
 
 		if (fresh) this.#state.follow(path, fresh, identity, undefined);
+		else if (joined && !route.peek()) this.#state.reroute(path, taken);
 		if (!announced) absent();
 		return makeRequesting(relative, active, closed, release);
 	}

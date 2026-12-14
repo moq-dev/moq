@@ -40,18 +40,28 @@ use crate::{
 mod util;
 use util::*;
 
+mod ack_delay;
+mod ack_frequency;
 mod acked;
+mod admission;
 mod characterize;
 mod endpoint_paths;
 mod keep_alive;
+mod multipath;
+mod outage;
+mod path_lifecycle;
+mod path_schedules;
 mod probe;
 mod provider;
 mod quiesce;
 mod rate;
 mod realtime;
+mod rebinding;
 mod receive_ts;
 mod reset_stream_at;
+mod retired_cids;
 mod scream;
+mod set_congestion;
 mod sim;
 mod token;
 mod waits;
@@ -117,7 +127,7 @@ fn pending_incoming_can_retry_after_disabling_server() {
 	let incoming = pair.server.waiting_incoming.pop().unwrap();
 
 	pair.server.set_server_config(None);
-	pair.server.retry(incoming);
+	pair.server.retry(incoming, pair.time);
 	pair.server.set_server_config(Some(config));
 	pair.server.handle_incoming = Box::new(|incoming| {
 		assert!(incoming.remote_address_validated());
@@ -191,7 +201,7 @@ fn version_negotiate_client() {
 	let _guard = subscribe();
 	let server_addr = "[::2]:7890".parse().unwrap();
 	// Configure client to use empty CIDs so we can easily hardcode a server version negotiation
-	// packet
+	// packet, which multipath refuses
 	let cid_generator_factory: fn() -> Box<dyn ConnectionIdGenerator> =
 		|| Box::new(RandomConnectionIdGenerator::new(0));
 	let mut client = Endpoint::new(
@@ -206,7 +216,7 @@ fn version_negotiate_client() {
 		.connect(
 			Instant::now(),
 			Dial {
-				config: &client_config(),
+				config: &one_path_client_config(),
 				remote: server_addr,
 				server_name: "localhost",
 			},
@@ -411,7 +421,7 @@ fn close_before_a_client_certificate_leaves_ends() {
 		let mut transmits = Vec::new();
 		let mut buf = Vec::new();
 		while transmits.len() <= 2
-			&& let Some(transmit) = client.transmit(now, 1, &mut buf)
+			&& let Some((transmit, _)) = client.transmit(now, 1, &mut buf)
 		{
 			let datagram = Bytes::copy_from_slice(&buf[..transmit.size]);
 			transmits.push((transmit, datagram));
@@ -940,7 +950,6 @@ fn finish_stream_simple() {
 		Poll::Ready(Ok(send::End::Finished))
 	);
 	assert_eq!(pair.client_streams(client_ch).send_streams(), 0);
-	assert_eq!(pair.server_conn_mut(client_ch).streams().send_streams(), 0);
 	assert_eq!(accept.wakes(), 1);
 	// Receive-only streams hold no send state
 	assert_eq!(pair.server_conn_mut(client_ch).streams().send_streams(), 0);
@@ -1339,9 +1348,10 @@ fn an_initial_past_the_per_attempt_limit_is_dropped() {
 #[test]
 fn retransmitted_zero_length_cid_initial_joins_its_attempt() {
 	let _guard = subscribe();
+	// Multipath refuses zero-length CIDs
 	let server = Endpoint::new(
 		endpoint::Config {
-			server: Some(server_config()),
+			server: Some(one_path_server_config()),
 			cid_generator: Some(Arc::new(|| Box::new(RandomConnectionIdGenerator::new(0)))),
 			..Default::default()
 		},
@@ -1372,7 +1382,8 @@ fn retransmitted_zero_length_cid_initial_joins_its_attempt() {
 fn tiny_datagrams_to_a_pending_attempt_are_bounded_by_what_they_hold() {
 	let _guard = subscribe();
 	let limit = 64 << 10;
-	let mut server_config = server_config();
+	// Multipath refuses zero-length CIDs
+	let mut server_config = one_path_server_config();
 	server_config.incoming_buffer_size = limit;
 	let server = Endpoint::new(
 		endpoint::Config {
@@ -1488,58 +1499,93 @@ fn alpn_success() {
 	assert_eq!(server.server_name.as_deref(), Some("localhost"));
 }
 
+/// A server that asks for a second ClientHello (HelloRetryRequest) knows the name from the first,
+/// but its handshake data waits for the protocol, which only the second one settles.
 #[test]
-fn server_alpn_unset() {
+fn alpn_after_hello_retry() {
 	let _guard = subscribe();
-	let mut pair = Pair::new(endpoint::Config::default(), server_config());
-	let client_config = client::Config::new(Arc::new(client_crypto_with_alpn(vec!["foo".into()])));
+	const ALPN: &[u8] = b"foo";
 
-	let client_ch = pair.begin_connect(client_config);
-	pair.drive();
-	assert_matches!(
-		pair.client_conn_mut(client_ch).error(),
-		Some(ConnectionError::ConnectionClosed(err)) if err.error_code == TransportErrorCode::crypto(0x78)
-	);
+	// The client's key share is X25519, which the server lacks, so it asks for P-256 instead.
+	let mut acceptor = default_provider();
+	acceptor.kx_groups = vec![rind_rustls::kx_group::SECP256R1];
+	let mut server_tls = rustls::ServerConfig::builder_with_provider(Arc::new(acceptor))
+		.with_protocol_versions(&[&rustls::version::TLS13])
+		.unwrap()
+		.with_no_client_auth()
+		.with_single_cert(
+			vec![CERTIFIED_KEY.cert.der().clone()],
+			PrivateKeyDer::Pkcs8(CERTIFIED_KEY.signing_key.serialize_der().into()),
+		)
+		.unwrap();
+	server_tls.alpn_protocols = vec![ALPN.into()];
+
+	let mut dialer = default_provider();
+	dialer.kx_groups = vec![rind_rustls::kx_group::X25519, rind_rustls::kx_group::SECP256R1];
+	let dialer = Arc::new(dialer);
+	let mut roots = RootCertStore::empty();
+	roots.add(CERTIFIED_KEY.cert.der().clone()).unwrap();
+	let mut client_tls = rustls::ClientConfig::builder_with_provider(dialer.clone())
+		.with_protocol_versions(&[&rustls::version::TLS13])
+		.unwrap()
+		.with_root_certificates(roots)
+		.with_no_client_auth();
+	client_tls.alpn_protocols = vec![ALPN.into()];
+
+	let server = Endpoint::new(
+		endpoint::Config {
+			server: Some(server::Config::new(Arc::new(server_tls))),
+			..endpoint::Config::default()
+		},
+		true,
+	)
+	.unwrap();
+	let client = Endpoint::new(
+		endpoint::Config {
+			provider: Some(dialer),
+			..endpoint::Config::default()
+		},
+		true,
+	)
+	.unwrap();
+	let mut pair = Pair::new_from_endpoint(client, server);
+	let client_ch = pair.begin_connect(client::Config::new(Arc::new(client_tls)));
+
+	let mut ready = false;
+	while pair.step() {
+		for conn in pair.server.connections.values_mut() {
+			if !ready && has_handshake_data(conn) {
+				assert_eq!(conn.handshake_data().unwrap().alpn.as_deref(), Some(ALPN));
+				ready = true;
+			}
+		}
+	}
+	assert!(ready);
+	assert_established(pair.client_conn_mut(client_ch));
 }
 
 #[test]
-fn client_alpn_unset() {
+fn alpn_negotiation_refuses_without_a_shared_protocol() {
 	let _guard = subscribe();
-	let server_config = server::Config::new(Arc::new(server_crypto_with_alpn(vec![
-		"foo".into(),
-		"bar".into(),
-		"baz".into(),
-	])));
-
-	let mut pair = Pair::new(endpoint::Config::default(), server_config);
-	let client_ch = pair.begin_connect(client_config());
-	pair.drive();
-	assert_matches!(
-		pair.client_conn_mut(client_ch).error(),
-		Some(ConnectionError::ConnectionClosed(err)) if err.error_code == TransportErrorCode::crypto(0x78)
-	);
-}
-
-#[test]
-fn alpn_mismatch() {
-	let _guard = subscribe();
-	let server_config = server::Config::new(Arc::new(server_crypto_with_alpn(vec![
-		"foo".into(),
-		"bar".into(),
-		"baz".into(),
-	])));
-
-	let mut pair = Pair::new(endpoint::Config::default(), server_config);
-	let client_ch = pair.begin_connect(client::Config::new(Arc::new(client_crypto_with_alpn(vec![
-		"quux".into(),
-		"corge".into(),
-	]))));
-
-	pair.drive();
-	assert_matches!(
-		pair.client_conn_mut(client_ch).error(),
-		Some(ConnectionError::ConnectionClosed(err)) if err.error_code == TransportErrorCode::crypto(0x78)
-	);
+	for (server, client) in [
+		(&[][..], &["foo"][..]),
+		(&["foo", "bar", "baz"][..], &[][..]),
+		(&["foo", "bar", "baz"][..], &["quux", "corge"][..]),
+	] {
+		let server_config = server::Config::new(Arc::new(server_crypto_with_alpn(
+			server.iter().map(|name| (*name).into()).collect(),
+		)));
+		let client_config = client::Config::new(Arc::new(client_crypto_with_alpn(
+			client.iter().map(|name| (*name).into()).collect(),
+		)));
+		let mut pair = Pair::new(endpoint::Config::default(), server_config);
+		let client_ch = pair.begin_connect(client_config);
+		pair.drive();
+		assert_matches!(
+			pair.client_conn_mut(client_ch).error(),
+			Some(ConnectionError::ConnectionClosed(err)) if err.error_code == TransportErrorCode::crypto(0x78)
+		);
+	}
 }
 
 /// A server accepted before the rest of a multi-packet ClientHello arrives learns the client's
@@ -2249,7 +2295,9 @@ fn instant_server_close() {
 #[test]
 fn idle_timeout() {
 	let _guard = subscribe();
-	const IDLE_TIMEOUT: u64 = 100;
+	// Past three probe timeouts, each carrying the peer's 50 ms max_ack_delay, so the idle
+	// timeout itself sets the deadline
+	const IDLE_TIMEOUT: u64 = 200;
 	let server = server::Config {
 		transport: transport::Config {
 			idle_timeout: Some(Duration::from_millis(IDLE_TIMEOUT)),
@@ -2261,17 +2309,33 @@ fn idle_timeout() {
 	let (client_ch, server_ch) = pair.connect();
 	pair.client_conn_mut(client_ch).ping();
 	let start = pair.time;
+	let mut client_closed = None;
+	let mut client_sent = (start, 0);
 
 	while !pair.client_conn_mut(client_ch).is_closed() || !pair.server_conn_mut(server_ch).is_closed() {
+		// A step handles its time, then advances to the next wakeup.
+		let at = pair.time;
 		if !pair.step()
 			&& let Some(t) = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup())
 		{
 			pair.time = t;
 		}
 		pair.client.inbound.clear(); // Simulate total S->C packet loss
+		if client_closed.is_none() && pair.client_conn_mut(client_ch).is_closed() {
+			client_closed = Some(at - start);
+		}
+		let sent = pair.client_conn_mut(client_ch).stats().path.sent_packets;
+		if sent != client_sent.1 {
+			client_sent = (at, sent);
+		}
 	}
 
-	assert!(pair.time - start < Duration::from_millis(2 * IDLE_TIMEOUT));
+	// Each side idles out at its deadline, the idle timeout floored at three probe timeouts: the
+	// client a deadline after the start, unheard since, and the server a deadline after the last
+	// probe it heard, which the client may send as late as it closes.
+	let deadline = Duration::from_millis(IDLE_TIMEOUT * 3 / 2);
+	assert!(client_closed.unwrap() < deadline);
+	assert!(pair.time - client_sent.0 < deadline);
 	assert_matches!(pair.client_conn_mut(client_ch).error(), Some(ConnectionError::TimedOut));
 	assert_matches!(pair.server_conn_mut(server_ch).error(), Some(ConnectionError::TimedOut));
 }
@@ -2755,14 +2819,15 @@ fn zero_length_cid() {
 	let _guard = subscribe();
 	let cid_generator_factory: fn() -> Box<dyn ConnectionIdGenerator> =
 		|| Box::new(RandomConnectionIdGenerator::new(0));
+	// Multipath refuses zero-length CIDs
 	let mut pair = Pair::new(
 		endpoint::Config {
 			cid_generator: Some(Arc::new(cid_generator_factory)),
 			..endpoint::Config::default()
 		},
-		server_config(),
+		one_path_server_config(),
 	);
-	let (client_ch, server_ch) = pair.connect();
+	let (client_ch, server_ch) = pair.connect_with(one_path_client_config());
 	// Ensure we can reconnect after a previous connection is cleaned up
 	info!("closing");
 	pair.client
@@ -2776,7 +2841,7 @@ fn zero_length_cid() {
 		.get_mut(&server_ch)
 		.unwrap()
 		.close(pair.time, VarInt(42), String::new());
-	pair.connect();
+	pair.connect_with(one_path_client_config());
 }
 
 #[test]
@@ -2855,23 +2920,6 @@ fn idle_keep_alive_gaps(
 	gaps
 }
 
-/// A client that sets no PING interval still probes a server that advertises a shorter idle
-/// timeout, below the negotiated timeout rather than its own.
-#[test]
-fn keep_alive_derives_from_a_shorter_peer_idle_timeout() {
-	let _guard = subscribe();
-	const PEER: Duration = Duration::from_secs(2);
-	let mut server = server_config();
-	server.transport.idle_timeout = Some(PEER);
-	let mut client = client_config();
-	client.transport.idle_timeout = Some(Duration::from_secs(10));
-	let mut pair = Pair::new(Default::default(), server);
-	let (client_ch, server_ch) = pair.connect_with(client);
-	let gaps = idle_keep_alive_gaps(&mut pair, client_ch, server_ch, PEER);
-	assert!(gaps.len() >= 10, "{gaps:?}");
-	assert!(gaps.iter().all(|&gap| gap * 3 < PEER), "{gaps:?}");
-}
-
 /// A peer advertising the smallest idle timeout the wire carries still idles on three probe
 /// timeouts, so it draws PINGs no faster than those allow, and the connection stays up.
 #[test]
@@ -2884,10 +2932,11 @@ fn keep_alive_floors_a_tiny_peer_idle_timeout_at_three_ptos() {
 	const IDLE: Duration = Duration::from_millis(50);
 	let gaps = idle_keep_alive_gaps(&mut pair, client_ch, server_ch, IDLE);
 	assert!(gaps.len() >= 10, "{gaps:?}");
-	// A probe timeout is at least the RTT, the timer granularity, and the peer's max_ack_delay.
+	// A probe timeout is at least the RTT, the timer granularity, and the peer's max_ack_delay,
+	// and a connection's jitter probes up to an eighth of the interval early.
 	let rtt = pair.client_conn_mut(client_ch).stats().path.rtt;
-	let max_ack_delay = Duration::from_millis(TransportParameters::default().max_ack_delay.0);
-	let floor = 3 * (rtt + TIMER_GRANULARITY + max_ack_delay) * 3 / 10;
+	let max_ack_delay = transport::Config::default().max_ack_delay;
+	let floor = 3 * (rtt + TIMER_GRANULARITY + max_ack_delay) * 3 / 10 * 7 / 8;
 	assert!(
 		gaps.len() as f64 <= (20 * IDLE).div_duration_f64(floor) + 1.0,
 		"{floor:?}: {gaps:?}"
@@ -2915,26 +2964,29 @@ fn keep_alive_follows_the_local_idle_timeout() {
 }
 
 /// An explicit PING interval no shorter than the negotiated idle timeout falls back to the derived
-/// interval, and an unset one uses that same default.
+/// interval. An unset interval also derives from the peer's shorter idle timeout.
 #[test]
 fn keep_alive_explicit_cap_and_default() {
 	let _guard = subscribe();
 	const IDLE: Duration = Duration::from_secs(2);
-	let connect = |keep_alive| {
+	let connect = |keep_alive, local_idle| {
 		let mut server = server_config();
 		server.transport.idle_timeout = Some(IDLE);
 		let mut client = client_config();
 		client.transport.limits.ping_interval = keep_alive;
+		if let Some(local_idle) = local_idle {
+			client.transport.idle_timeout = Some(local_idle);
+		}
 		let mut pair = Pair::new(Default::default(), server);
 		let (client_ch, server_ch) = pair.connect_with(client);
 		(pair, client_ch, server_ch)
 	};
 
-	let (mut pair, client_ch, server_ch) = connect(Some(Duration::from_secs(60)));
+	let (mut pair, client_ch, server_ch) = connect(Some(Duration::from_secs(60)), None);
 	let gaps = idle_keep_alive_gaps(&mut pair, client_ch, server_ch, IDLE);
 	assert!(gaps.iter().all(|&gap| gap * 3 < IDLE), "{gaps:?}");
 
-	let (mut pair, client_ch, server_ch) = connect(None);
+	let (mut pair, client_ch, server_ch) = connect(None, Some(Duration::from_secs(10)));
 	let gaps = idle_keep_alive_gaps(&mut pair, client_ch, server_ch, IDLE);
 	assert!(gaps.len() >= 10, "{gaps:?}");
 	assert!(gaps.iter().all(|&gap| gap * 3 < IDLE), "{gaps:?}");
@@ -3106,6 +3158,38 @@ fn finish_stream_flow_control_reordered() {
 	let mut recv = pair.server_recv(server_ch, s);
 	let mut chunks = recv.test_reader();
 	assert_matches!(chunks.next(usize::MAX), Ok(None));
+}
+
+/// A server writing as soon as it accepts, before the client's Finished, sends that 0.5-RTT data
+/// in its first flight: the client reads it the moment its own handshake completes, having sent
+/// the server nothing more.
+#[test]
+fn server_half_rtt_data() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	let client_ch = pair.begin_connect(client_config());
+	pair.drive_client();
+	// The server takes the client's Initial but transmits nothing yet.
+	pair.server.receive_only(pair.time, pair.client.addr);
+	let server_ch = pair.server.assert_accept();
+	assert!(pair.server_conn_mut(server_ch).is_handshaking());
+
+	const MSG: &[u8] = b"settings";
+	let s = pair
+		.server_streams(server_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	pair.server_send(server_ch, s).write(&mut &MSG[..]).unwrap();
+	pair.drive_server();
+
+	// The client handles the server's first flight; its Finished stays with it.
+	pair.client.drive(pair.time, pair.server.addr);
+	assert!(is_connected(pair.client_conn_mut(client_ch)));
+	assert!(pair.server_conn_mut(server_ch).is_handshaking());
+	assert_matches!(pair.client_streams(client_ch).accept(Dir::Uni), Some(stream) if stream == s);
+	let mut recv = pair.client_recv(client_ch, s);
+	let mut chunks = recv.test_reader();
+	assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk == MSG);
 }
 
 #[test]
@@ -3394,24 +3478,13 @@ fn tail_loss_probe_ended_short_ends_the_gso_batch() {
 	assert!(server_stats.frame_rx.stream > 0);
 }
 
-/// A tail loss probe re-sends the stream data in flight, so a probe that gets through delivers it
-/// while every ACK is lost
+/// The first probe carries the lost stream data and any STOP_SENDING,
+/// whether the control frame rode with the data or in a later packet.
 #[test]
-fn tail_loss_probe_resends_stream_data() {
-	tail_loss_probe_resends(None);
-}
-
-/// The same when the lost packet also carried a control frame, which the probe re-sends alongside
-#[test]
-fn tail_loss_probe_resends_stream_data_and_control_frames() {
-	tail_loss_probe_resends(Some(ControlFrame::SamePacket));
-}
-
-/// The same when a later lost packet carried the control frame, which the older data must not crowd
-/// out of the probe
-#[test]
-fn tail_loss_probe_resends_older_stream_data_and_later_control_frames() {
-	tail_loss_probe_resends(Some(ControlFrame::LaterPacket));
+fn tail_loss_probe_resends_lost_data_and_control() {
+	for control in [None, Some(ControlFrame::SamePacket), Some(ControlFrame::LaterPacket)] {
+		tail_loss_probe_resends(control);
+	}
 }
 
 /// Where a lost STOP_SENDING goes relative to the lost stream data
@@ -3591,25 +3664,6 @@ fn tail_loss_respect_max_datagrams() {
 	// Finally checking the number of sent udp datagrams match the number of iops
 	let client_stats = pair.client_conn_mut(client_ch).stats();
 	assert_eq!(client_stats.udp_tx.ios, client_stats.udp_tx.datagrams);
-}
-
-#[test]
-fn datagram_send_recv() {
-	let _guard = subscribe();
-	let mut pair = Pair::default();
-	let (client_ch, server_ch) = pair.connect();
-	let recv = Counter::new();
-	assert!(pair.server_datagrams(server_ch).poll_recv(&recv).is_pending());
-	assert_matches!(pair.client_datagrams(client_ch).max_size(), Some(x) if x > 0);
-
-	const DATA: &[u8] = b"whee";
-	pair.client_datagrams(client_ch)
-		.send(Bytes::from(DATA), Default::default())
-		.unwrap();
-	pair.drive();
-	assert_eq!(recv.wakes(), 1);
-	assert_eq!(pair.server_datagrams(server_ch).recv().unwrap(), DATA);
-	assert_matches!(pair.server_datagrams(server_ch).recv(), None);
 }
 
 /// Writes more than a congestion window to a stream in a group at `stream`, queues datagrams in
@@ -3812,66 +3866,27 @@ fn datagram_larger_than_send_buffer_is_too_large() {
 }
 
 #[test]
-fn datagram_unsupported() {
+fn datagrams_are_unsupported_when_disabled_locally_or_by_the_peer() {
 	let _guard = subscribe();
-	let server = server::Config {
-		transport: transport::Config {
-			datagram: transport::datagram::Config {
-				receive_buffer: None,
-				..transport::Config::default().datagram
-			},
-			..transport::Config::default()
-		},
-		..server_config()
-	};
-	let mut pair = Pair::new(Default::default(), server);
-	let (client_ch, _) = pair.connect();
-	assert_matches!(pair.client_datagrams(client_ch).max_size(), None);
-
-	match pair.client_datagrams(client_ch).send(Bytes::new(), Default::default()) {
-		Err(datagram::Error::Unsupported) => {}
-		Err(e) => panic!("unexpected error: {e}"),
-		Ok(_) => panic!("unexpected success"),
+	// RFC 9221 treats an advertised frame size of zero as no DATAGRAM support.
+	let default_window = transport::Config::default().datagram.receive_buffer;
+	for (peer_window, local_window) in [
+		(None, default_window),
+		(Some(0), default_window),
+		(default_window, None),
+	] {
+		let mut server = server_config();
+		server.transport.datagram.receive_buffer = peer_window;
+		let mut client = client_config();
+		client.transport.datagram.receive_buffer = local_window;
+		let mut pair = Pair::new(Default::default(), server);
+		let (client_ch, _) = pair.connect_with(client);
+		assert_matches!(pair.client_datagrams(client_ch).max_size(), None);
+		assert_matches!(
+			pair.client_datagrams(client_ch).send(Bytes::new(), Default::default()),
+			Err(datagram::Error::Unsupported)
+		);
 	}
-}
-
-/// A side that refuses to receive datagrams reports none to send either, as `send` refuses them
-#[test]
-fn datagram_disabled_locally() {
-	let _guard = subscribe();
-	let mut pair = Pair::default();
-	let mut client = client_config();
-	client.transport.datagram.receive_buffer = None;
-	let (client_ch, _) = pair.connect_with(client);
-	assert_matches!(pair.client_datagrams(client_ch).max_size(), None);
-	assert_matches!(
-		pair.client_datagrams(client_ch).send(Bytes::new(), Default::default()),
-		Err(datagram::Error::Unsupported)
-	);
-}
-
-/// RFC 9221 section 3: a `max_datagram_frame_size` of 0 means no DATAGRAM support, and no frame,
-/// not even an empty one, fits it
-#[test]
-fn datagram_zero_limit_unsupported() {
-	let _guard = subscribe();
-	let server = server::Config {
-		transport: transport::Config {
-			datagram: transport::datagram::Config {
-				receive_buffer: Some(0),
-				..transport::Config::default().datagram
-			},
-			..transport::Config::default()
-		},
-		..server_config()
-	};
-	let mut pair = Pair::new(Default::default(), server);
-	let (client_ch, _) = pair.connect();
-	assert_matches!(pair.client_datagrams(client_ch).max_size(), None);
-	assert_matches!(
-		pair.client_datagrams(client_ch).send(Bytes::new(), Default::default()),
-		Err(datagram::Error::Unsupported)
-	);
 }
 
 #[test]
@@ -4272,8 +4287,8 @@ fn early_handshake_done_drops_initial_keys() {
 	pair.client.receive_only(now, server);
 	assert!(is_confirmed(pair.client_conn_mut(client_ch)));
 
-	// An Initial PING the client still held keys for would be read
-	let largest = pair.client_conn_mut(client_ch).largest_received(SpaceId::Initial);
+	// An Initial PING the client still held keys for would be read, on either route
+	let pings = pair.client_conn_mut(client_ch).stats().frame_rx.ping;
 	let ping = pair
 		.server_conn_mut(server_ch)
 		.forge_packet(now, SpaceId::Initial, &[0x01]);
@@ -4282,7 +4297,7 @@ fn early_handshake_done_drops_initial_keys() {
 	let client = pair.client_conn_mut(client_ch);
 	// A closed connection would leave it unread too
 	assert!(client.error().is_none());
-	assert_eq!(client.largest_received(SpaceId::Initial), largest);
+	assert_eq!(client.stats().frame_rx.ping, pings);
 }
 
 /// The ack-eliciting frames the client has sent, which its probes carry
@@ -4339,9 +4354,14 @@ fn probe_through_outage(
 
 /// Connect `pair` over a 20 ms RTT, the client's last packet a PING whose ACK it has, so no
 /// packet the server sends after it acknowledges anything new
-fn settled_pair(mut pair: Pair) -> (Pair, ConnectionHandle, ConnectionHandle) {
+fn settled_pair(pair: Pair) -> (Pair, ConnectionHandle, ConnectionHandle) {
+	settled_pair_with(pair, client_config())
+}
+
+/// [`settled_pair`], the client dialing with `config`
+fn settled_pair_with(mut pair: Pair, config: client::Config) -> (Pair, ConnectionHandle, ConnectionHandle) {
 	pair.latency = Duration::from_millis(10);
-	let (client_ch, server_ch) = pair.connect();
+	let (client_ch, server_ch) = pair.connect_with(config);
 	pair.time = pair.time.saturating_add(Duration::from_millis(100));
 	pair.drive();
 	pair.client_conn_mut(client_ch).ping();
@@ -4366,12 +4386,20 @@ fn drive_until(pair: &mut Pair, mut done: impl FnMut(&mut Pair) -> bool) -> Inst
 	}
 }
 
-/// Assert that each gap between `probes` is about twice the one before
+/// Assert that each gap between `probes` is about twice the one before for two backoffs, and then
+/// holds: an established connection's probe timeout stops at four times its base
 fn assert_backs_off(probes: &[Duration]) {
-	assert!(probes.len() >= 5, "{probes:?}");
-	for sends in probes.windows(3) {
-		let (gap, next) = (sends[1] - sends[0], sends[2] - sends[1]);
-		assert!(next >= gap.mul_f32(1.9), "the client backs off: {probes:?}");
+	let gaps: Vec<_> = probes.windows(2).map(|sends| sends[1] - sends[0]).collect();
+	assert!(gaps.len() >= 5, "{probes:?}");
+	for (backoffs, gaps) in gaps.windows(2).enumerate() {
+		let (gap, next) = (gaps[0], gaps[1]);
+		match backoffs < 2 {
+			true => assert!(next >= gap.mul_f32(1.9), "the client backs off: {probes:?}"),
+			false => assert!(
+				next >= gap.mul_f32(0.9) && next <= gap.mul_f32(1.1),
+				"the client's backoff holds at its cap: {probes:?}"
+			),
+		}
 	}
 }
 
@@ -4389,8 +4417,16 @@ fn a_peer_heard_after_an_outage_brings_the_probe_forward() {
 		.unwrap();
 	pair.client_send(client_ch, s).write(&mut &b"hello"[..]).unwrap();
 
-	let probes = probe_through_outage(&mut pair, (client_ch, server_ch), Duration::from_secs(5), false, None);
+	// Ends between backed-off probes, well short of the next
+	let probes = probe_through_outage(&mut pair, (client_ch, server_ch), Duration::from_secs(4), false, None);
 	assert_backs_off(&probes);
+	// Dark until the next probe, so the one after it is a whole backed-off timeout away.
+	pair.to_server.loss = 1.0;
+	pair.to_client.loss = 1.0;
+	let sent = client_probes(&mut pair, client_ch);
+	drive_until(&mut pair, |pair| client_probes(pair, client_ch) > sent);
+	pair.to_server.loss = 0.0;
+	pair.to_client.loss = 0.0;
 
 	let end = pair.time;
 	let due = pair.client.next_wakeup().unwrap() - end;
@@ -4571,7 +4607,7 @@ fn a_close_drops_a_pending_path_challenge() {
 	let challenges = conn.stats().frame_tx.path_challenge;
 	conn.close(arrival, 7u32.into(), String::new());
 	let mut buf = Vec::new();
-	let close = conn.transmit(arrival, 1, &mut buf).expect("the close goes out");
+	let (close, _) = conn.transmit(arrival, 1, &mut buf).expect("the close goes out");
 	assert_eq!(close.remote, moved, "the challenge to the previous path went out");
 	assert_eq!(conn.stats().frame_tx.path_challenge, challenges);
 	buf.clear();
@@ -4586,15 +4622,19 @@ fn a_close_drops_a_pending_path_challenge() {
 #[test]
 fn an_unprotected_packet_does_not_bring_the_probe_forward() {
 	let _guard = subscribe();
-	// Without connection IDs, a forged packet reaches the connection by its address alone.
+	// Without connection IDs, a forged packet reaches the connection by its address alone, which
+	// multipath refuses.
 	let cids: fn() -> Box<dyn ConnectionIdGenerator> = || Box::new(RandomConnectionIdGenerator::new(0));
-	let (mut pair, client_ch, server_ch) = settled_pair(Pair::new(
-		endpoint::Config {
-			cid_generator: Some(Arc::new(cids)),
-			..endpoint::Config::default()
-		},
-		server_config(),
-	));
+	let (mut pair, client_ch, server_ch) = settled_pair_with(
+		Pair::new(
+			endpoint::Config {
+				cid_generator: Some(Arc::new(cids)),
+				..endpoint::Config::default()
+			},
+			one_path_server_config(),
+		),
+		one_path_client_config(),
+	);
 	let s = pair
 		.client_streams(client_ch)
 		.open(Dir::Uni, Default::default())
@@ -4887,7 +4927,10 @@ fn server_acks_client_ack_only_handshake_packet() {
 	// The ACKs and PINGs the server sends for a client Handshake packet acknowledging all the
 	// client received and nothing else, as a client that does not re-send its Finished early sends
 	let client_acks = |pair: &mut Pair| {
-		let largest = pair.client_conn_mut(client_ch).largest_received(SpaceId::Handshake);
+		let largest = pair
+			.client_conn_mut(client_ch)
+			.largest_received(SpaceId::Handshake)
+			.expect("the client still holds the handshake");
 		let mut ranges = crate::range_set::ArrayRangeSet::new();
 		ranges.insert(0..largest + 1);
 		let mut ack = Vec::new();
@@ -5237,7 +5280,7 @@ fn reordering_pair() -> (Pair, ConnectionHandle) {
 	// A PING arrives a millisecond or two late, inside the time threshold of 9/8 RTT, which with
 	// no delay would bottom out at a millisecond
 	pair.latency = Duration::from_millis(10);
-	let (client_ch, _) = pair.connect_with(client_config_with_deterministic_pns());
+	let (client_ch, _) = pair.connect_without_ack_frequency(client_config_with_deterministic_pns());
 	pair.drive();
 	(pair, client_ch)
 }
@@ -5750,11 +5793,8 @@ fn single_ack_eliciting_packet_triggers_ack_after_delay() {
 	assert_eq!(stats_after_drive.frame_rx.acks - stats_after_ping.frame_rx.acks, 1);
 
 	// The time is start + max_ack_delay
-	let default_max_ack_delay_ms = TransportParameters::default().max_ack_delay.into_inner();
-	assert_eq!(
-		pair.time,
-		start.saturating_add(Duration::from_millis(default_max_ack_delay_ms))
-	);
+	let max_ack_delay = transport::Config::default().max_ack_delay;
+	assert_eq!(pair.time, start.saturating_add(max_ack_delay));
 
 	// The ACK delay is properly calculated
 	assert_eq!(pair.client.captured_packets.len(), 1);
@@ -5766,7 +5806,7 @@ fn single_ack_eliciting_packet_triggers_ack_after_delay() {
 	if let Frame::Ack(ack) = frames.remove(0) {
 		let ack_delay_exp = TransportParameters::default().ack_delay_exponent;
 		let delay = ack.delay << ack_delay_exp.into_inner();
-		assert_eq!(delay, default_max_ack_delay_ms * 1_000);
+		assert_eq!(delay, max_ack_delay.as_micros() as u64);
 	} else {
 		panic!("Expected ACK frame");
 	}
@@ -5798,7 +5838,7 @@ fn immediate_ack_triggers_ack() {
 fn out_of_order_ack_eliciting_packet_triggers_ack() {
 	let _guard = subscribe();
 	let mut pair = Pair::default_with_deterministic_pns();
-	let (client_ch, server_ch) = pair.connect_with(client_config_with_deterministic_pns());
+	let (client_ch, server_ch) = pair.connect_without_ack_frequency(client_config_with_deterministic_pns());
 	pair.drive();
 
 	let default_mtu = pair.mtu;
@@ -6160,7 +6200,8 @@ fn handshake_ack_leaves_the_max_ack_delay() {
 	// Losing everything the client sends keeps the server from confirming the handshake, so the
 	// client keeps its Handshake keys. The client takes what the server already sent, and
 	// acknowledges it once its max ACK delay runs out.
-	for wait in [pair.latency, Duration::from_millis(25)] {
+	let max_ack_delay = transport::Config::default().max_ack_delay;
+	for wait in [pair.latency, max_ack_delay] {
 		pair.server.inbound.clear();
 		pair.time = pair.time.saturating_add(wait);
 		pair.drive_client();
@@ -6182,7 +6223,7 @@ fn handshake_ack_leaves_the_max_ack_delay() {
 	// A Handshake PING is acknowledged at once
 	ping(&mut pair, SpaceId::Handshake);
 	assert_eq!(acks(&mut pair), before + 1);
-	pair.time = pair.time.saturating_add(Duration::from_millis(25));
+	pair.time = pair.time.saturating_add(max_ack_delay);
 	pair.drive_client();
 	assert_eq!(acks(&mut pair), before + 2, "the 1-RTT ACK never went out");
 }
@@ -6345,7 +6386,7 @@ fn stream_gso() {
 fn datagram_gso() {
 	let _guard = subscribe();
 	let mut pair = Pair::default();
-	let (client_ch, server_ch) = pair.connect();
+	let (client_ch, server_ch) = pair.connect_without_ack_frequency(client_config());
 
 	// Sending ack-eliciting packet from server let client send ACK, which prevents
 	// sending bundled ACK for a while.
@@ -6497,7 +6538,7 @@ fn min_mtu_limits_application_loss_probes() {
 	let stream = client.streams().open(Dir::Uni, Default::default()).unwrap();
 	client.send_stream(stream).write(&mut &[42; 3000][..]).unwrap();
 	let mut buf = Vec::new();
-	let transmit = client.transmit(now, 1, &mut buf).unwrap();
+	let (transmit, _) = client.transmit(now, 1, &mut buf).unwrap();
 	assert_eq!(transmit.size, usize::from(MIN_MTU));
 	assert_eq!(buf.len(), usize::from(MIN_MTU));
 	pair.drive();
@@ -7070,7 +7111,7 @@ fn application_close_in_initial_is_rejected() {
 
 	// Grab the client's Initial packet so we can learn the connection IDs and version it chose.
 	let mut buf = Vec::new();
-	let transmit = conn
+	let (transmit, _) = conn
 		.transmit(now, 1, &mut buf)
 		.expect("client should send an Initial packet");
 	let initial = &buf[..transmit.size];
@@ -7414,7 +7455,7 @@ fn send_quantum_bounds_the_gso_batch() {
 
 	let now = pair.time;
 	let mut buf = Vec::new();
-	let transmit = pair
+	let (transmit, _) = pair
 		.client_conn_mut(client_ch)
 		.transmit(now, MAX_DATAGRAMS, &mut buf)
 		.expect("a stream write must produce a transmit");
@@ -7696,6 +7737,8 @@ fn congestion_callbacks_resolve_each_packet_once() {
 fn recorded_pair(factory: PacketRecorderFactory) -> (Pair, ConnectionHandle, PacketLog) {
 	let factory = Arc::new(factory);
 	let transport = transport::Config {
+		// The callback ordering tests need several distinct ACKs from a single flight.
+		ack_frequency: Some(Default::default()),
 		congestion: factory.clone(),
 		..transport::Config::default()
 	};
@@ -8108,7 +8151,9 @@ fn check_acks_go_alone(factory: PacketRecorderFactory) {
 	let _guard = subscribe();
 	let mut config = client_config();
 	config.transport.congestion = Arc::new(factory);
-	let mut pair = Pair::default();
+	let mut server = server_config();
+	server.transport.ack_frequency = Some(Default::default());
+	let mut pair = Pair::new(Default::default(), server);
 	let (client_ch, server_ch) = pair.connect_with(config);
 	// Refill a pacer the handshake drained, as `check_blocked_backlog_is_not_app_limited` does.
 	pair.time = pair.time.saturating_add(Duration::from_millis(100));

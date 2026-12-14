@@ -229,6 +229,40 @@ fn transmitted_bytes_counts_only_beside_a_wire() {
 	assert_eq!((row.presence.sent_bytes, row.presence.transmitted_bytes), (12, Some(5)));
 }
 
+#[kio::test]
+async fn outcomes_follow_the_final_label_and_end_once() {
+	let registry = test_stats();
+	let label = Path::from_static("room");
+	let handle = registry.tier(Tier::default());
+	let mut outcomes = registry.outcomes(&label).unwrap();
+	let endpoint = Endpoint::new("/live", "quic");
+	drop(handle.session(SessionInfo::new(&label)));
+	let session = handle.session(SessionInfo::new(Path::empty()).with_endpoint(endpoint.clone()));
+	let clone = session.clone();
+	session.retag(Tier::default(), &label);
+	session.end(&crate::Error::IdleTimeout);
+	drop(session);
+	let noop = kio::Waiter::noop();
+	assert!(outcomes.poll_next(&noop).is_pending());
+	kio::clock::sleep(std::time::Duration::from_millis(250)).await;
+	drop(clone);
+	let std::task::Poll::Ready(Outcome::Failed {
+		reason,
+		duration_ms,
+		endpoint: got,
+		..
+	}) = outcomes.poll_next(&noop)
+	else {
+		panic!("missing abnormal end")
+	};
+	assert_eq!(reason, Failure::IdleTimeout);
+	assert_eq!(duration_ms, 250);
+	assert_eq!(got, Some(endpoint));
+	assert!(outcomes.poll_next(&noop).is_pending());
+	drop(outcomes);
+	assert!(registry.shared.as_ref().unwrap().outcomes.lock().is_empty());
+}
+
 #[test]
 fn outcomes_survive_clones_tier_changes_and_pruning() {
 	let stats = test_stats();
@@ -562,8 +596,8 @@ fn report_returns_detail_and_prunes() {
 	assert!(drain(&stats).traffic.is_empty(), "nothing left after the prune");
 }
 
-#[test]
-fn report_keeps_idle_but_announced_entry() {
+#[kio::test]
+async fn report_keeps_idle_but_announced_entry() {
 	// A broadcast with a live announce guard but no traffic must stay in
 	// the registry indefinitely: announces_started != announces_ended means a
 	// subscription could still begin at any moment.
@@ -876,8 +910,8 @@ fn retag_moves_presence() {
 	assert_eq!(snap(&gold), Some((1, 1)), "the session closes on its current tier");
 }
 
-#[test]
-fn retag_moves_subsequent_traffic() {
+#[kio::test]
+async fn retag_moves_subsequent_traffic() {
 	let stats = test_stats();
 	let gold = Tier::new(crate::Path::from_static("gold"));
 	let ctx = stats
@@ -1170,6 +1204,218 @@ fn distinct_contexts_are_distinct_viewers() {
 }
 
 #[test]
+fn a_track_lists_while_its_session_holds_and_uses_it() {
+	let stats = tracked_stats();
+	let ctx = stats
+		.tier(Tier::default())
+		.session(SessionInfo::new(crate::Path::from_static("root")));
+	let path = crate::Path::from_static("demo/bbb");
+	let _ingress = ctx.ingress(path.clone()).track("data").subscribe();
+	let _excluded = ctx
+		.egress(crate::Path::from_static(".stats/node"))
+		.track("data")
+		.subscribe();
+	assert!(ctx.tracks().is_empty(), "ingress and excluded paths list nothing");
+
+	// A lookup alone, as a peer asking about the track holds, lists nothing.
+	let scope = ctx.egress(path.clone()).track("data");
+	assert_eq!(ctx.track(&path, "data"), None);
+	let subscription = scope.subscribe();
+	let entry = ctx.track(&path, "data").expect("subscribed");
+	assert_eq!((entry.path.as_str(), &*entry.name), ("demo/bbb", "data"));
+	assert_eq!(
+		entry.egress,
+		TrackTraffic {
+			subscriptions: 1,
+			..Default::default()
+		}
+	);
+	assert_eq!(ctx.track(&path, "other"), None);
+	assert_eq!(ctx.tracks(), vec![entry]);
+
+	let mut meter = scope.meter().with_group();
+	meter.frames(2);
+	meter.bytes(10);
+	drop(subscription);
+	let egress = ctx.track(&path, "data").expect("sent on, and still held").egress;
+	assert_eq!(
+		egress,
+		TrackTraffic {
+			subscriptions: 0,
+			bytes: 10,
+			frames: 2,
+			groups: 1,
+			datagrams: 0,
+		}
+	);
+	drop((scope, meter));
+	assert!(ctx.tracks().is_empty());
+	let inner = ctx.inner.as_ref().expect("tagged");
+	let tracks = inner.tracks.as_ref().expect("kept apart");
+	assert!(tracks.lock().unwrap().is_empty(), "the session forgets the track");
+
+	// A later subscription starts from zero.
+	let scope = ctx.egress(path.clone()).track("data");
+	let _subscription = scope.subscribe();
+	assert_eq!(ctx.track(&path, "data").unwrap().egress.bytes, 0);
+}
+
+/// A held track lists only while it has an open subscription or has sent payload: one whose
+/// subscription closed with nothing sent lists no all-zero row, and one that sent does.
+#[test]
+fn a_held_track_lists_only_once_it_sent_after_its_subscription_closed() {
+	let stats = tracked_stats();
+	let ctx = stats
+		.tier(Tier::default())
+		.session(SessionInfo::new(crate::Path::from_static("root")));
+	let path = crate::Path::from_static("demo/bbb");
+	let idle = ctx.egress(path.clone()).track("idle");
+	drop(idle.subscribe());
+	let sent = ctx.egress(path.clone()).track("sent");
+	let subscription = sent.subscribe();
+	sent.meter().bytes(10);
+	drop(subscription);
+
+	assert_eq!(ctx.track(&path, "idle"), None, "held, but nothing open or sent");
+	let entry = ctx.track(&path, "sent").expect("held, and sent on");
+	assert_eq!(
+		entry.egress,
+		TrackTraffic {
+			bytes: 10,
+			..Default::default()
+		}
+	);
+	assert_eq!(ctx.tracks(), vec![entry]);
+	drop((idle, sent));
+	assert!(ctx.tracks().is_empty());
+}
+
+#[test]
+fn stream_and_datagram_readers_of_a_name_share_one_entry() {
+	let stats = tracked_stats();
+	let raw = || tier_counters(&stats, "demo/bbb", &Tier::default()).publisher.snapshot();
+	let ctx = stats
+		.tier(Tier::default())
+		.session(SessionInfo::new(crate::Path::from_static("root")));
+	let path = crate::Path::from_static("demo/bbb");
+	let broadcast = ctx.egress(path.clone());
+	let stream = broadcast.track("audio");
+	let datagrams = broadcast.track("audio");
+
+	let _subscription = stream.subscribe();
+	let reading = datagrams.read_datagrams();
+	datagrams.meter().datagram(7);
+	let egress = ctx.track(&path, "audio").unwrap().egress;
+	assert_eq!((egress.subscriptions, egress.datagrams, egress.bytes), (2, 1, 7));
+	assert_eq!(ctx.tracks().len(), 1);
+	// A datagram reader is no subscription or viewer of the broadcast's traffic.
+	let traffic = raw();
+	assert_eq!((traffic.subscriptions_started, traffic.broadcasts_started), (1, 1));
+	assert_eq!(traffic.datagrams, 1);
+
+	drop(reading);
+	assert_eq!(ctx.track(&path, "audio").unwrap().egress.subscriptions, 1);
+}
+
+#[test]
+fn each_session_counts_its_own_tracks() {
+	let stats = tracked_stats();
+	let path = crate::Path::from_static("demo/bbb");
+	let sessions: Vec<_> = ["a", "b"]
+		.map(|label| {
+			stats
+				.tier(Tier::default())
+				.session(SessionInfo::new(crate::Path::from_static(label)))
+		})
+		.into();
+	let scopes: Vec<_> = sessions
+		.iter()
+		.map(|ctx| ctx.egress(path.clone()).track("data"))
+		.collect();
+	scopes[0].meter().bytes(3);
+	scopes[1].meter().bytes(5);
+	assert_eq!(sessions[0].track(&path, "data").unwrap().egress.bytes, 3);
+	assert_eq!(sessions[1].track(&path, "data").unwrap().egress.bytes, 5);
+}
+
+#[test]
+fn a_track_lookup_never_lists_unless_tracks_are_kept_apart() {
+	let path = crate::Path::from_static("demo/bbb");
+	for ctx in [
+		Session::default(),
+		Registry::disabled()
+			.tier(Tier::default())
+			.session(SessionInfo::new(crate::Path::from_static("a"))),
+		test_stats()
+			.tier(Tier::default())
+			.session(SessionInfo::new(crate::Path::from_static("a"))),
+	] {
+		let scope = ctx.egress(path.clone()).track("data");
+		let _subscription = scope.subscribe();
+		scope.meter().bytes(3);
+		assert!(scope.carried().is_none());
+		assert!(ctx.tracks().is_empty());
+	}
+}
+
+/// A registry whose sessions keep their egress tracks apart.
+fn tracked_stats() -> Registry {
+	Registry::new(Config::new().with_exclude(".stats".parse().unwrap()).with_tracks(true))
+}
+
+/// The broadcast traffic and session totals one egress workload leaves, kept apart by track
+/// or not, which must agree.
+#[test]
+fn keeping_tracks_apart_leaves_every_total_unchanged() {
+	let run = |stats: Registry| {
+		let ctx = stats
+			.tier(Tier::default())
+			.session(SessionInfo::new(crate::Path::from_static("root")));
+		let path = crate::Path::from_static("demo/bbb");
+		let broadcast = ctx.egress(path.clone());
+		let video = broadcast.track("video");
+		let audio = broadcast.track("audio");
+		let subscriptions = (video.subscribe(), audio.subscribe());
+		let reading = audio.read_datagrams();
+		let mut meter = video.meter().with_group();
+		meter.frames(3);
+		meter.bytes(30);
+		audio.meter().datagram(7);
+		let mut delegated = video.meter().with_group();
+		let mut delivery = Delivery::new(delegated.delegate());
+		delivery.frame(0, 5);
+		delivery.deliver(5);
+		drop((subscriptions, reading, meter, delegated, delivery));
+		let kept = ctx.tracks().len();
+		let traffic = tier_counters(&stats, "demo/bbb", &Tier::default()).publisher.snapshot();
+		let presence = session_snapshot(&stats, &Tier::default(), "root").expect("session");
+		(kept, traffic, presence.sent_bytes)
+	};
+	let (kept, traffic, sent) = run(tracked_stats());
+	assert_eq!(kept, 2, "both tracks were sent on");
+	assert_eq!((traffic.bytes, traffic.datagrams, sent), (42, 1, 42));
+	assert_eq!(
+		run(test_stats()),
+		(0, traffic, sent),
+		"the default counts the same totals"
+	);
+}
+
+/// Off by default, a session holds no track map, and narrowing a lookup hands out the
+/// broadcast's own scope, so the per-track path allocates nothing.
+#[test]
+fn the_default_keeps_no_per_track_state() {
+	let ctx = test_stats()
+		.tier(Tier::default())
+		.session(SessionInfo::new(crate::Path::from_static("root")));
+	assert!(ctx.inner.as_ref().expect("tagged").tracks.is_none());
+	let scope = ctx.egress(crate::Path::from_static("demo/bbb")).track("data");
+	assert!(scope.carried().is_none());
+	assert!(scope.meter().track().is_none());
+	assert!(scope.read_datagrams().0.is_none());
+}
+
+#[test]
 fn ingress_subscription_has_no_viewer() {
 	// An ingress (producer-lifetime) subscription bumps subscriptions but never
 	// the viewer refcount, which is egress-only.
@@ -1273,8 +1519,8 @@ fn fetch_counts_separately_from_subscriptions() {
 	assert_eq!(r.broadcasts_started, 0);
 }
 
-#[test]
-fn announce_guard_records_bytes_on_open_and_close() {
+#[kio::test]
+async fn announce_guard_records_bytes_on_open_and_close() {
 	// The announce guard bumps `announces_started` + the path length on open, and
 	// `announces_ended` + the path length again on drop.
 	let stats = test_stats();

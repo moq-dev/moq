@@ -820,25 +820,7 @@ pub(crate) mod test_util {
 	/// quietly drops the VUI (or a driver that ignores it) fails the test instead
 	/// of passing on our own bookkeeping.
 	pub(crate) fn declared_color(annexb: &[u8]) -> Option<Described> {
-		// Every 4-byte start code contains a 3-byte one at offset 1, so scanning
-		// for the short form finds both.
-		let starts: Vec<usize> = (0..annexb.len().saturating_sub(2))
-			.filter(|&i| annexb[i..i + 3] == [0, 0, 1])
-			.map(|i| i + 3)
-			.collect();
-
-		let sps = starts.iter().enumerate().find_map(|(n, &start)| {
-			// Bound the NAL at the next start code: a trailing slice would
-			// leave the SPS parser reading into the following NAL.
-			let end = starts.get(n + 1).map_or(annexb.len(), |&next| next - 3);
-			let nal = &annexb[start..end];
-			match nal.first()? & 0x1f {
-				7 => kodecs_h264::Sps::parse(nal, usize::MAX).ok(),
-				_ => None,
-			}
-		})?;
-
-		let signal = sps.vui?.video_signal?;
+		let signal = sps(annexb)?.vui?.video_signal?;
 		let colour = signal.colour?;
 		// Code point 2 means "unspecified": a flagged description of 2s still
 		// leaves the decoder guessing, so it describes nothing.
@@ -850,6 +832,35 @@ pub(crate) mod test_util {
 			transfer: colour.transfer,
 			matrix: colour.matrix,
 			full_range: signal.full_range,
+		})
+	}
+
+	/// The `max_num_reorder_frames` an H.264 Annex-B stream declares in its SPS, or
+	/// `None` if it declares no bitstream restriction and a decoder would size its
+	/// reorder buffer from the level.
+	#[cfg(all(target_os = "linux", feature = "nvidia"))]
+	pub(crate) fn declared_reorder(annexb: &[u8]) -> Option<u8> {
+		Some(sps(annexb)?.vui?.restriction?.max_num_reorder_frames)
+	}
+
+	/// The first SPS in an H.264 Annex-B stream.
+	fn sps(annexb: &[u8]) -> Option<kodecs_h264::Sps> {
+		// Every 4-byte start code contains a 3-byte one at offset 1, so scanning
+		// for the short form finds both.
+		let starts: Vec<usize> = (0..annexb.len().saturating_sub(2))
+			.filter(|&i| annexb[i..i + 3] == [0, 0, 1])
+			.map(|i| i + 3)
+			.collect();
+
+		starts.iter().enumerate().find_map(|(n, &start)| {
+			// Bound the NAL at the next start code: a trailing slice would
+			// leave the SPS parser reading into the following NAL.
+			let end = starts.get(n + 1).map_or(annexb.len(), |&next| next - 3);
+			let nal = &annexb[start..end];
+			match nal.first()? & 0x1f {
+				7 => kodecs_h264::Sps::parse(nal, usize::MAX).ok(),
+				_ => None,
+			}
 		})
 	}
 }

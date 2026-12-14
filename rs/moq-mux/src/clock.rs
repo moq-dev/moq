@@ -26,8 +26,10 @@
 //! so its clock carries no mapping and the catalog omits `clock` rather than advertise a false one.
 //!
 //! A container importer publishes its stream's own timestamps. The first to receive a frame before
-//! anything fixes the clock places the mapping so that frame is live on arrival; any other shifts
-//! onto the clock (see [`catalog::Timebase`](crate::catalog::Timebase)).
+//! anything fixes the clock places the mapping so that frame is live on arrival, or at its send
+//! time for an MPEG-TS import told it, as SRT does (see
+//! [`ts::Import::decode_at`](crate::container::ts::Import::decode_at)); any other shifts onto the
+//! clock (see [`catalog::Timebase`](crate::catalog::Timebase)).
 
 use kio::clock::Wall;
 use std::{
@@ -51,8 +53,6 @@ pub(crate) fn host_wall() -> Option<Wall> {
 
 /// `now`, or `None` while it reads before the moq epoch (2020): a wall clock not yet set.
 fn set(now: Wall) -> Option<Wall> {
-	#[cfg(test)]
-	let now = HOST_WALL.get().unwrap_or(now);
 	encodable(now).then_some(now)
 }
 
@@ -61,16 +61,12 @@ pub(crate) fn encodable(wall: Wall) -> bool {
 	moq_micros(wall) >= 0
 }
 
-#[cfg(test)]
-thread_local! {
-	/// What [`host_wall`] reads on this thread instead of the system clock.
-	static HOST_WALL: std::cell::Cell<Option<Wall>> = const { std::cell::Cell::new(None) };
-}
-
-/// Make this thread's host wall clock read `now`, so a test can fake one that was never set.
-#[cfg(test)]
-pub(crate) fn fake_host_wall(now: Wall) {
-	HOST_WALL.set(Some(now));
+/// Enter a frozen clock with a wall time of its own as this thread's ambient clock until the guard
+/// drops, for a synchronous test or fuzz target. A [`Clock`] made under it keeps reading it
+/// afterward, so nothing it stamps depends on the host's clock.
+#[cfg(any(test, feature = "_fuzz"))]
+pub(crate) fn mock() -> kio::clock::Entered {
+	kio::clock::Deadlines::with_wall(Instant::ZERO, kio::clock::Manual::WALL_START).enter()
 }
 
 /// The catalog clock for PTS zero at `wall`.
@@ -553,6 +549,7 @@ mod tests {
 
 	#[test]
 	fn section_advertises_wall_in_clock_timescale() {
+		let _clock = mock();
 		// PTS zero at exactly the moq epoch advertises 0.
 		let clock = Clock::at(epoch(), moq_epoch()).unwrap();
 		assert_eq!(clock.wall().unwrap().wall().value(), 0);
@@ -565,6 +562,7 @@ mod tests {
 
 	#[test]
 	fn unrepresentable_walls_are_refused() {
+		let _clock = mock();
 		// One micro past the JSON-safe integer range: browsers would read a different number.
 		let far = moq_net::clock::EPOCH + Duration::from_micros(MAX_SAFE_INTEGER + 1);
 		assert!(Clock::at(epoch(), far).is_err());
@@ -580,6 +578,7 @@ mod tests {
 
 	#[test]
 	fn fresh_clock_leaves_room_before_now() {
+		let _clock = mock();
 		let clock = Clock::new();
 		// PTS zero sits before construction, so a frame stamped a little before now still maps,
 		// and the mapping still names the current wall time.
@@ -618,9 +617,9 @@ mod tests {
 
 	/// A host wall clock before 2020 is unset: the clock keeps its monotonic timeline without a wall
 	/// mapping, and refuses whatever needs one rather than invent it.
-	#[test]
-	fn an_unset_host_clock_has_no_wall() {
-		fake_host_wall(Wall::UNIX_EPOCH + Duration::from_secs(86_400));
+	#[kio::test]
+	async fn an_unset_host_clock_has_no_wall() {
+		kio::clock::sim::step_wall(Wall::UNIX_EPOCH + Duration::from_secs(86_400));
 
 		let clock = Clock::new();
 		assert_eq!(clock.wall(), None);
@@ -651,6 +650,7 @@ mod tests {
 
 	#[test]
 	fn wall_mapping_survives_a_system_clock_adjustment() {
+		let _clock = mock();
 		let clock = Clock::at(epoch(), moq_epoch()).unwrap();
 		let before = clock.wall_clock(us(2_000_000)).unwrap();
 
@@ -667,6 +667,7 @@ mod tests {
 	/// Regression: a wall with a sub-millisecond part came back up to 999 µs early.
 	#[test]
 	fn wall_clock_roundtrips_a_microsecond_wall() {
+		let _clock = mock();
 		let wall = moq_epoch() + Duration::from_micros(1_000_999);
 		let clock = Clock::at(epoch(), wall).unwrap();
 		assert_eq!(clock.wall_clock(moq_net::Timestamp::ZERO).unwrap(), wall);
@@ -674,6 +675,7 @@ mod tests {
 
 	#[test]
 	fn wall_clock_validates_bounds() {
+		let _clock = mock();
 		let clock = Clock::at(epoch(), moq_epoch()).unwrap();
 		// The largest representable broadcast timestamp still maps.
 		let max = moq_net::Timestamp::from_micros((1u64 << 61) - 1).unwrap();

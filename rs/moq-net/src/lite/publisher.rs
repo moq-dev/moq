@@ -7,7 +7,7 @@ use crate::{SessionError, datagram, frame, group, origin, track};
 use rangemap::RangeMap;
 use std::{
 	borrow::Cow,
-	collections::{HashMap, VecDeque},
+	collections::{BTreeMap, HashMap, VecDeque},
 	ops::{Bound, ControlFlow, Range},
 	sync::{
 		Arc, Mutex,
@@ -32,6 +32,8 @@ use super::Version;
 #[cfg(test)]
 mod accounting_model;
 pub(super) mod routed;
+#[cfg(feature = "_fuzz")]
+pub use routed::{GrantBench, RequestBench};
 
 pub(super) struct PublisherConfig {
 	/// The runtime that arms the publisher's timers.
@@ -185,8 +187,10 @@ impl Shared {
 	/// the node `node` that claims it: this node's own when it serves the claim itself,
 	/// else the claim it follows to `node`. `None` when nothing reaches that node or the
 	/// way would lead back to the peer. A request naming no node resolves through any
-	/// route. Waits while the session the request would leave on has yet to serve the claim,
-	/// whether or not the request names a node.
+	/// route, unless it pins an identity whose tier the router knows blocked, as when a
+	/// newer epoch no route reaches outranks the rest: it is then `None` too. Waits while the
+	/// session the request would leave on has yet to serve the claim, whether or not the
+	/// request names a node.
 	fn poll_node_filter(
 		&self,
 		origin: origin::Consumer,
@@ -201,11 +205,16 @@ impl Shared {
 			// serving it lands its route in the origin, each on its own task. A peer that
 			// asks the moment it hears must find that route, not an origin without one.
 			if let Some(claim) = claim {
-				let _ = ready!(
-					origin
-						.route_node()
-						.poll_forward(self.peer_setup.tag(), None, &claim, waiter)
-				);
+				let node = origin.route_node();
+				let via = ready!(node.poll_forward(self.peer_setup.tag(), None, &claim, waiter));
+				// A tier whose claims are all unavailable, such as a newer epoch no route
+				// reaches, may be one the origin was never handed or already let go: its
+				// lookup must not fall back to the superseded claim it does hold. Any other
+				// `None` (a pick only back through the peer, or an identity the router never
+				// heard) leaves the origin's lookup to answer, as before.
+				if via.is_none() && node.blocks(&claim) {
+					return Poll::Ready(None);
+				}
 			}
 			return Poll::Ready(Some(origin));
 		};
@@ -218,11 +227,14 @@ impl Shared {
 				.route_node()
 				.poll_forward(self.peer_setup.tag(), Some(node), &claim, waiter)
 		);
-		Poll::Ready(via.map(|via| {
-			origin.with_node(match via {
+		Poll::Ready(via.and_then(|via| {
+			let filter = match via {
 				crate::route::node::Via::Here => origin::NodeFilter::Own,
-				crate::route::node::Via::Route { node } => origin::NodeFilter::Route { node },
-			})
+				crate::route::node::Via::Route { node, .. } => origin::NodeFilter::Route { node },
+				// A way this build cannot follow reaches nothing.
+				_ => return None,
+			};
+			Some(origin.with_node(filter))
 		}))
 	}
 
@@ -518,10 +530,10 @@ impl Control {
 					if !self.shared.client && !uri.is_empty() {
 						return Poll::Ready(Err(Error::ProtocolViolation));
 					}
-					let goaway = crate::goaway::Goaway {
-						uri: uri.clone(),
-						// moq-lite has no timeout field on the wire.
-						timeout: None,
+					// moq-lite has no timeout field on the wire.
+					let goaway = match uri.is_empty() {
+						true => crate::goaway::Goaway::new(),
+						false => crate::goaway::Goaway::redirect(uri),
 					};
 
 					self.shared.goaway.record(goaway)?;
@@ -694,14 +706,11 @@ impl AuthServe {
 
 	fn write(stream: &mut Stream<Transport, Version>, reply: crate::auth::Reply) -> Result<bool, Error> {
 		let msg = match reply {
-			crate::auth::Reply::Grant(grant) => {
-				let now = kio::clock::wall();
-				lite::AuthReply::Ok(lite::AuthOk {
-					publish: grant.publish,
-					subscribe: grant.subscribe,
-					expires: grant.expires.map(|at| at.saturating_duration_since(now)),
-				})
-			}
+			crate::auth::Reply::Grant(grant) => lite::AuthReply::Ok(lite::AuthOk {
+				publish: grant.publish,
+				subscribe: grant.subscribe,
+				expires: grant.expires.map(|at| at.saturating_duration_since(kio::clock::wall())),
+			}),
 			crate::auth::Reply::Refuse { code, reason } => lite::AuthReply::Error(lite::AuthError {
 				code: crate::lite::error::to_session_code(&code).into(),
 				reason,
@@ -1359,6 +1368,7 @@ impl AnnounceRun {
 			// Filtered on the way out; the peer never saw it.
 			return Ok(());
 		};
+		crate::util::shrink(&mut self.live);
 		tracing::debug!(route = %absolute, "unannounce");
 		match advertised.id {
 			Some(id) => {
@@ -1727,7 +1737,7 @@ impl Resolve<lite::Subscribe<'static>> for lite::SubscribeUpdate {
 		// wanting it (see [`Steer::serving`]). The subscription's as a whole still ranks a group
 		// no range wants, orders the cursor, and asks upstream.
 		if live.reports_starts() {
-			let policy = lite::Policy::top(live.iter().map(|(_, range)| range.policy()));
+			let policy = live.top();
 			self.priority = policy.priority;
 			self.order = policy.order;
 		}
@@ -2561,16 +2571,8 @@ impl Request for SubscribeServe {
 					// messages broadcast new values to the run loop (so future groups inherit
 					// them) and the in-flight group machines (so they update via
 					// PriorityHandle::steer). Lite-07 ranges carry their own, by Range ID.
-					let ranges = match shared.version.has_ranges() {
-						true => Arc::new((0..).zip(msg.ranges.iter().map(Steering::of)).collect()),
-						false => Default::default(),
-					};
-					let steer = Steer {
-						priority: msg.priority,
-						order: msg.order,
-						ranges,
-						inflight: Default::default(),
-					};
+					let steerings = Steerings::new(shared.version, &msg.ranges);
+					let steer = steerings.steer(msg.priority, msg.order);
 					let steer_tx = kio::Producer::new(steer.clone());
 
 					let session = shared.session.clone();
@@ -2600,7 +2602,7 @@ impl Request for SubscribeServe {
 							.max(track.peek_largest().map(|largest| largest.group)),
 					};
 					let floor = cursor_floor(shared.version, bounds.groups().start(), latest);
-					let mut run = TrackRun::new(sub, track, bounds, floor, steer_tx);
+					let mut run = TrackRun::new(sub, track, bounds, floor, (steer_tx, steerings));
 					run.datagrams = LegacyDatagrams::join(legacy, msg.id, msg.priority, timescale);
 					if let Some(update) = update {
 						run.update(update);
@@ -2702,7 +2704,8 @@ struct Legacy {
 	broadcast: crate::broadcast::Consumer,
 	name: String,
 	/// The name's datagram track, asked for beside the stream track: `None` until asked, as
-	/// a relayed broadcast's stays, and `Some(None)` once a handler refused it.
+	/// a relayed broadcast's stays, and `Some(None)` once a handler refused it. Held as a
+	/// lookup, so it counts no subscription until a SUBSCRIBE sets its priority.
 	datagrams: Option<Option<datagram::Consumer>>,
 	/// A SUBSCRIBE's: the holds its datagram track is read from (see [`HeldDatagrams`]).
 	held: Option<HeldDatagrams>,
@@ -2764,7 +2767,7 @@ impl Legacy {
 			}
 			// So is a name nothing can answer yet, such as before a handler exists: only a
 			// handler's refusal is final.
-			let Ok(consumer) = this.broadcast.datagrams(&this.name) else {
+			let Ok(consumer) = this.broadcast.datagrams_lookup(&this.name) else {
 				return Poll::Pending;
 			};
 			this.datagrams = Some(Some(consumer));
@@ -2797,7 +2800,7 @@ impl Legacy {
 		}
 		let asked = match legacy.datagrams.take() {
 			Some(asked) => asked,
-			None => legacy.broadcast.datagrams(&legacy.name).ok(),
+			None => legacy.broadcast.datagrams_lookup(&legacy.name).ok(),
 		};
 		Ok(legacy.adopt(asked.ok_or(err)?))
 	}
@@ -3800,17 +3803,125 @@ impl Requested {
 }
 
 /// The part of each group's rank a SUBSCRIBE_UPDATE can move.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Steer {
 	/// The subscription's as a whole: what a group no live range wants goes out at, and the
 	/// order the cursor hands groups out in.
 	priority: i8,
 	order: Order,
-	/// Lite-07: each live range's own priority, order, and budget, by Range ID.
-	ranges: Arc<std::collections::BTreeMap<u64, Steering>>,
-	/// Lite-07: the Range IDs covering each group in flight when an update last edited the
-	/// ranges, by group key, so a group already streaming goes out at the ranges wanting it now.
-	inflight: Arc<std::collections::BTreeMap<u64, Vec<u64>>>,
+	/// Lite-07: whether the live ranges rank groups at more than one policy, so the next group
+	/// in the subscription's order may not be its best.
+	mixed: bool,
+	/// Lite-07: the narrowest budget among the live ranges.
+	narrowest: Option<Duration>,
+}
+
+/// A stream owns its membership, so reopening a group always starts from the current window.
+/// Only the widest budget at each policy can win, and only if it outlasts all better ones.
+#[derive(Default)]
+struct Membership {
+	ranges: BTreeMap<u64, Steering>,
+	policies: BTreeMap<lite::Policy, BTreeMap<Duration, usize>>,
+	frontier: Arc<[Steering]>,
+}
+
+impl Membership {
+	fn set(&mut self, id: u64, next: Option<Steering>) {
+		if let Some(old) = self.ranges.remove(&id) {
+			let budgets = self.policies.get_mut(&old.policy).expect("counted policy");
+			let count = budgets.get_mut(&old.budget).expect("counted budget");
+			*count -= 1;
+			if *count == 0 {
+				budgets.remove(&old.budget);
+			}
+			if budgets.is_empty() {
+				self.policies.remove(&old.policy);
+			}
+		}
+		if let Some(steering) = next {
+			self.ranges.insert(id, steering);
+			*self
+				.policies
+				.entry(steering.policy)
+				.or_default()
+				.entry(steering.budget)
+				.or_default() += 1;
+		}
+	}
+
+	fn publish(&mut self) {
+		let mut best = Vec::<Steering>::new();
+		for (&policy, budgets) in self.policies.iter().rev() {
+			let (&budget, _) = budgets.last_key_value().expect("counted policy");
+			if best.last().is_none_or(|top| top.budget < budget) {
+				best.push(Steering { policy, budget });
+				if budget == Duration::MAX {
+					break;
+				}
+			}
+		}
+		self.frontier = best.into();
+	}
+}
+
+/// Lite-07: each live range's [`Steering`] by Range ID, with their policies and budgets
+/// counted, so an update costs the ranges it names rather than every live one.
+#[derive(Debug, Default)]
+struct Steerings {
+	ranges: std::collections::BTreeMap<u64, Steering>,
+	policies: std::collections::BTreeMap<(std::cmp::Reverse<i8>, std::cmp::Reverse<Order>), usize>,
+	budgets: std::collections::BTreeMap<Duration, usize>,
+}
+
+impl Steerings {
+	/// The ranges of a lite-07 SUBSCRIBE, by Range ID from 0; none on an earlier wire, which
+	/// carries one policy for the whole subscription.
+	fn new(version: Version, ranges: &[lite::Range]) -> Self {
+		let mut this = Self::default();
+		if version.has_ranges() {
+			for (id, range) in (0..).zip(ranges) {
+				this.insert(id, Steering::of(range));
+			}
+		}
+		this
+	}
+
+	fn insert(&mut self, id: u64, steering: Steering) {
+		if let Some(replaced) = self.ranges.insert(id, steering) {
+			self.uncount(replaced);
+		}
+		*self.policies.entry(steering.policy.rank()).or_default() += 1;
+		*self.budgets.entry(steering.budget).or_default() += 1;
+	}
+
+	fn remove(&mut self, id: u64) {
+		if let Some(removed) = self.ranges.remove(&id) {
+			self.uncount(removed);
+		}
+	}
+
+	fn uncount(&mut self, steering: Steering) {
+		fn uncount<K: Ord>(counts: &mut std::collections::BTreeMap<K, usize>, key: K) {
+			if let std::collections::btree_map::Entry::Occupied(mut held) = counts.entry(key) {
+				*held.get_mut() -= 1;
+				if *held.get() == 0 {
+					held.remove();
+				}
+			}
+		}
+		uncount(&mut self.policies, steering.policy.rank());
+		uncount(&mut self.budgets, steering.budget);
+	}
+
+	/// The steer of a subscription at `priority` and `order` as a whole, over these ranges.
+	fn steer(&self, priority: i8, order: Order) -> Steer {
+		Steer {
+			priority,
+			order,
+			mixed: self.policies.len() > 1,
+			narrowest: self.budgets.first_key_value().map(|(budget, _)| *budget),
+		}
+	}
 }
 
 /// Which groups a run's cursor hands out.
@@ -3827,15 +3938,6 @@ enum Admit {
 	/// highest by the policy it would go out at now, if it outranks that one; see
 	/// [`TrackRun::poll_track`].
 	Above((i8, i64)),
-}
-
-/// The Range IDs of `track`'s ranges covering the group at `key`, for the policy it goes out
-/// at; none when no range carries a policy of its own in `steer`, so the subscription's applies.
-fn covering(steer: &Steer, track: &mut track::Subscriber, key: u64) -> Vec<u64> {
-	match steer.ranges.is_empty() {
-		true => Vec::new(),
-		false => track.covering(key).into_iter().map(|(id, _)| id).collect(),
-	}
 }
 
 /// What one lite-07 range ranks its groups by: its policy, until a group ages past its budget.
@@ -3859,18 +3961,6 @@ impl Steering {
 	}
 }
 
-// Compared on every pass of every group stream, so an unchanged map is told by its pointer.
-impl PartialEq for Steer {
-	fn eq(&self, other: &Self) -> bool {
-		self.priority == other.priority
-			&& self.order == other.order
-			&& (Arc::ptr_eq(&self.ranges, &other.ranges) || self.ranges == other.ranges)
-			&& (Arc::ptr_eq(&self.inflight, &other.inflight) || self.inflight == other.inflight)
-	}
-}
-
-impl Eq for Steer {}
-
 impl Steer {
 	/// The subscription's priority and order as a whole.
 	fn whole(&self) -> lite::Policy {
@@ -3880,45 +3970,19 @@ impl Steer {
 		}
 	}
 
-	/// Whether its ranges rank groups at more than one policy, so the next group in the
-	/// subscription's order may not be its best.
-	fn mixed(&self) -> bool {
-		let mut policies = self.ranges.values().map(|steering| steering.policy);
-		policies
-			.next()
-			.is_some_and(|first| policies.any(|policy| policy != first))
-	}
-
-	/// The policy and budget of the live range with Range ID `id`, `None` when it carries
-	/// none of its own: before lite-07, or once retired.
-	fn steering(&self, id: u64) -> Option<Steering> {
-		self.ranges.get(&id).copied()
-	}
-
-	/// The policy a group goes out at, `covers` being the Range IDs covering it, each at its
+	/// The policy a group goes out at, `covers` being the ranges covering it, each at its
 	/// current budget, and `aged` the widest budget it is known to have aged past: the highest
 	/// priority among the ranges still wanting it, at that priority's order, newest first
 	/// breaking a tie. The subscription's as a whole when no range with a policy wants it.
 	///
 	/// Also returns the budget whose aging may lower that policy, `None` once none can: a
 	/// range ranked below it wanting the group for longer.
-	fn serving(&self, covers: &[u64], aged: Option<Duration>) -> (lite::Policy, Option<Duration>) {
-		let wanting = || {
-			(covers.iter())
-				.filter_map(|id| self.steering(*id))
-				.filter(move |steering| aged.is_none_or(|aged| steering.budget > aged))
-				.map(|steering| (steering.policy, steering.budget))
-		};
-		let rank = |policy: &lite::Policy| (policy.priority, policy.order == Order::Descending);
-		let Some(top) = wanting().map(|(policy, _)| policy).max_by_key(rank) else {
-			return (self.whole(), None);
-		};
-		let lasts = (wanting().filter(|(policy, _)| *policy == top))
-			.map(|(_, budget)| budget)
-			.max()
-			.expect("the top policy wants it");
-		let outlasted = wanting().any(|(policy, budget)| policy != top && budget > lasts);
-		(top, outlasted.then_some(lasts))
+	fn serving(&self, covers: &[Steering], aged: Option<Duration>) -> (lite::Policy, Option<Duration>) {
+		let first = covers.partition_point(|entry| aged.is_some_and(|age| entry.budget <= age));
+		match covers.get(first) {
+			Some(top) => (top.policy, (first + 1 < covers.len()).then_some(top.budget)),
+			None => (self.whole(), None),
+		}
 	}
 }
 
@@ -3926,7 +3990,7 @@ impl Steer {
 /// budgets of `covers` set it, registering `waiter` for the aging that would lower it.
 fn poll_policy(
 	steer: &Steer,
-	covers: &[u64],
+	covers: &[Steering],
 	aged: &mut Option<Duration>,
 	group: &group::Consumer,
 	waiter: &kio::Waiter,
@@ -4173,6 +4237,8 @@ struct Ranges {
 	states: std::collections::BTreeMap<u64, RangeState>,
 	/// How many of `states` still wait, so a pass with none waiting costs nothing.
 	waiting: usize,
+	/// How many of those waiting start at the oldest group, so a pass with none costs nothing.
+	oldest: usize,
 	delivery: Delivery,
 	/// The narrowest max age the subscription asked as each drop it holds was given up, for
 	/// delivery to resolve or for the first SUBSCRIBE_START, `Duration::MAX` with none held. An
@@ -4221,6 +4287,7 @@ impl Answer {
 			(true, true) => Self::Ranges(Ranges {
 				states: Default::default(),
 				waiting: 0,
+				oldest: 0,
 				delivery: Delivery::Unresolved {
 					served: None,
 					skipped: RangeMap::new(),
@@ -4270,13 +4337,13 @@ impl Answer {
 	}
 
 	/// The resolved start, if any.
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	fn resolved(&self) -> Option<u64> {
 		self.from()
 	}
 
 	/// The groups held back for the start.
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	fn skipped(&self) -> Option<&RangeMap<u64, Hole>> {
 		match self {
 			Self::Single(Single::Waiting { skipped, .. })
@@ -4311,20 +4378,23 @@ impl Ranges {
 		self.retire(id);
 		self.states.insert(id, RangeState::Waiting(asked));
 		self.waiting += 1;
+		self.oldest += usize::from(asked.oldest);
 	}
 
 	/// Forget range `id`: one retired before its start resolved is owed no SUBSCRIBE_START.
 	fn retire(&mut self, id: u64) {
-		if let Some(RangeState::Waiting(_)) = self.states.remove(&id) {
+		if let Some(RangeState::Waiting(asked)) = self.states.remove(&id) {
 			self.waiting -= 1;
+			self.oldest -= usize::from(asked.oldest);
 		}
 	}
 
 	/// Mark range `id` answered.
 	fn answer(&mut self, id: u64) {
 		if let Some(state) = self.states.get_mut(&id) {
-			if matches!(state, RangeState::Waiting(_)) {
+			if let RangeState::Waiting(asked) = state {
 				self.waiting -= 1;
+				self.oldest -= usize::from(asked.oldest);
 			}
 			*state = RangeState::Started;
 		}
@@ -4370,6 +4440,12 @@ struct TrackRun {
 	cap: Bound<u64>,
 	/// Broadcasts SUBSCRIBE_UPDATE priorities to the in-flight group machines.
 	steer_tx: kio::Producer<Steer>,
+	/// Lite-07: the live ranges' policies and budgets, which `steer_tx` sums up.
+	steerings: Steerings,
+	/// Provisional membership to revisit once a join resolves, on an edit or as it is placed.
+	unplaced: BTreeMap<u64, Option<std::ops::RangeInclusive<u64>>>,
+	/// The track's [`track::Subscriber::placements`] when `unplaced` was last revisited.
+	placements: u64,
 	/// Lite-07 over a transport with send groups: the subscription's, by priority.
 	groups: Option<Arc<SendGroups>>,
 	// The frame bounds of the requested ranges, which the model leaves to `position_group`.
@@ -4417,6 +4493,8 @@ struct TrackRun {
 	children: kio::Tasks<GroupServe>,
 	/// The track side's last poll, if it parked; see [`Self::poll_step`].
 	idle: Option<Box<Idle>>,
+	/// Whether [`Self::poll_track`] parked waiting for [`Self::children`] to drain.
+	waited_on_children: bool,
 	/// Lite-05/06: the name's datagram track, which the subscription carries too.
 	datagrams: Option<LegacyDatagrams>,
 	/// How many ranges the SUBSCRIBE carried, which the first SUBSCRIBE_START answers once
@@ -4520,7 +4598,7 @@ impl TrackRun {
 		track: track::Subscriber,
 		bounds: Bounds,
 		floor: u64,
-		steer_tx: kio::Producer<Steer>,
+		(steer_tx, steerings): (kio::Producer<Steer>, Steerings),
 	) -> Self {
 		// Apply the initial cap from the original Subscribe. Subsequent updates
 		// flow through the SUBSCRIBE_UPDATE arm below.
@@ -4566,6 +4644,9 @@ impl TrackRun {
 			floor,
 			cap,
 			steer_tx,
+			steerings,
+			unplaced: Default::default(),
+			placements: 0,
 			groups,
 			answer,
 			history: VecDeque::new(),
@@ -4577,6 +4658,7 @@ impl TrackRun {
 			gave_way: false,
 			children: kio::Tasks::new(),
 			idle: None,
+			waited_on_children: false,
 			datagrams: None,
 		}
 	}
@@ -4616,57 +4698,46 @@ impl TrackRun {
 			self.track.ask(crate::model::track::Ask::Refresh);
 		}
 		// The steer wakes every in-flight group, so an update that keeps it wakes none.
-		let mut ranges = self.steer_tx.read().ranges.clone();
 		if let lite::Applied::Edit {
 			retired,
 			added,
 			retuned,
 		} = &upd.ranges
-			&& !(retired.is_empty() && added.is_empty() && retuned.is_empty())
 		{
-			let ranges = Arc::make_mut(&mut ranges);
 			for id in retired {
-				ranges.remove(id);
+				self.steerings.remove(*id);
 			}
-			ranges.extend(
-				added
-					.iter()
-					.chain(retuned)
-					.map(|(id, range)| (*id, Steering::of(range))),
-			);
+			for (id, range) in added.iter().chain(retuned) {
+				self.steerings.insert(*id, Steering::of(range));
+			}
 		}
 		// Read first: the edit moves them.
 		let requested = self.requested.start();
 		let widest = (!self.ctx.version.has_ranges()).then(|| self.track.subscription().widest());
-		let edited = match upd.ranges {
+		let moved = match upd.ranges {
 			lite::Applied::Edit {
 				retired,
 				added,
 				retuned,
 			} => self.edit(retired, added, retuned),
 			lite::Applied::Replace(ranges) => {
+				debug_assert!(
+					self.steerings.ranges.is_empty(),
+					"only lite-07 ranges steer by Range ID"
+				);
 				let legacy = Bounds::legacy(self.ctx.version, upd.max_delay);
-				self.replace_ranges(ranges, legacy)
+				self.replace_ranges(ranges, legacy).then(Vec::new)
 			}
 		};
+		let edited = moved.is_some();
 		// A group already in flight goes out at the ranges wanting it now, which an edit may
-		// retire, re-add under a new Range ID, or join.
-		let inflight = match edited && !ranges.is_empty() {
-			true => {
-				let keys: Vec<u64> = (self.children.iter().chain(&self.opening))
-					.map(|serve| serve.key)
-					.collect();
-				let mut covering = |key| (self.track.covering(key).into_iter().map(|(id, _)| id)).collect();
-				Arc::new(keys.into_iter().map(|key| (key, covering(key))).collect())
-			}
-			false => self.steer_tx.read().inflight.clone(),
-		};
-		let steer = Steer {
-			priority: upd.priority,
-			order: upd.order,
-			ranges,
-			inflight,
-		};
+		// retire, re-add under a new Range ID, retune, or join.
+		if let Some(named) = moved
+			&& self.ctx.version.has_ranges()
+		{
+			self.recover(named);
+		}
+		let steer = self.steerings.steer(upd.priority, upd.order);
 		if *self.steer_tx.read() != steer {
 			let priority = steer.priority;
 			if let Ok(mut value) = self.steer_tx.write() {
@@ -4925,13 +4996,19 @@ impl TrackRun {
 
 	/// Lite-07: retire the ranges with Range IDs `retired`, add `added`, and give each range in
 	/// `retuned` its new priority and order, and a live join its new max age, passing the edit straight to the model, so it costs
-	/// the ranges it names whatever else is live. Returns whether the ranges moved.
+	/// the ranges it names whatever else is live. Returns the Range IDs it moved in the model,
+	/// sorted, if any.
 	///
 	/// A range left live keeps where it resolved: the model keeps each by its Range ID, so it
 	/// never places a live join again by a newer live edge, nor looks a time start up again in
 	/// newer groups. A retuned range is the same range to the model at its new policy (and a
 	/// join at its new max), resolved and placed where it was.
-	fn edit(&mut self, retired: Vec<u64>, added: Vec<(u64, lite::Range)>, retuned: Vec<(u64, lite::Range)>) -> bool {
+	fn edit(
+		&mut self,
+		retired: Vec<u64>,
+		added: Vec<(u64, lite::Range)>,
+		retuned: Vec<(u64, lite::Range)>,
+	) -> Option<Vec<u64>> {
 		let (mut positions, mut stopping) = (Vec::new(), Vec::new());
 		let mut placed = std::collections::BTreeMap::new();
 		let added: Vec<(u64, crate::track::Range)> = added
@@ -4978,10 +5055,15 @@ impl TrackRun {
 			add: replaced().chain(&added).copied().collect(),
 			placed: placed.clone(),
 		};
+		let mut named: Vec<u64> = (edit.retire.iter().copied())
+			.chain(edit.add.iter().map(|(id, _)| *id))
+			.collect();
+		named.sort_unstable();
+		named.dedup();
 		// A refusal leaves the model's ranges as they were, so this side keeps them too.
 		if let Err(err) = self.track.edit(edit) {
 			self.refused = Some(err);
-			return false;
+			return None;
 		}
 		for id in &retired {
 			self.requested.remove(*id);
@@ -5016,7 +5098,45 @@ impl TrackRun {
 			self.frames.stops = stops(self.stops.values(), self.requested.ranges.values());
 			self.ctx.outcomes.set_stops(&self.frames.stops);
 		}
-		moved
+		moved.then_some(named)
+	}
+
+	/// Recheck unresolved joins once per edit or placement. Only changed placements and named
+	/// ranges reach the streams, even when many joins still await an answer.
+	fn recover(&mut self, named: Vec<u64>) {
+		if self.children.is_empty() && self.opening.is_none() {
+			self.unplaced.clear();
+			return;
+		}
+		let mut changes = Vec::new();
+		let pending = std::mem::take(&mut self.unplaced);
+		let ids = named
+			.iter()
+			.copied()
+			.chain(pending.keys().copied().filter(|id| named.binary_search(id).is_err()));
+		self.placements = self.track.coverage(ids, |id, groups, unplaced| {
+			if unplaced {
+				self.unplaced.insert(id, groups.clone());
+				if named.binary_search(&id).is_err() && pending.get(&id) == Some(&groups) {
+					return;
+				}
+			}
+			changes.push((id, groups, self.steerings.ranges.get(&id).copied()));
+		});
+		for serve in self.children.iter().chain(&self.opening) {
+			let mut members = serve.members.lock();
+			let mut changed = false;
+			for (id, groups, steering) in &changes {
+				let next = steering.filter(|_| groups.as_ref().is_some_and(|groups| groups.contains(&serve.key)));
+				if members.ranges.get(id).copied() != next {
+					members.set(*id, next);
+					changed = true;
+				}
+			}
+			if changed {
+				members.publish();
+			}
+		}
 	}
 
 	/// Each live range whose start or end resolved since the last update, with them replaced
@@ -5281,9 +5401,14 @@ impl TrackRun {
 				Err(err) => opening.settle_failed(&err),
 			}
 		}
-		// A retired machine releases its group, and the track side waits on the machines
-		// to finish or cover the subscription, neither of which the track notifies.
-		if self.children.len() < running {
+		// A retired machine releases its group; wake the track side only when it was
+		// waiting for children to drain or a group waiting for credit may now be stuck.
+		if self.children.len() < running
+			&& (self.opening.is_some() || (self.waited_on_children && self.children.is_empty()))
+		{
+			if self.children.is_empty() {
+				self.waited_on_children = false;
+			}
 			Idle::disarm(&mut self.idle);
 		}
 		// A group whose header does not fit this peer's varint wrote nothing. The
@@ -5296,8 +5421,13 @@ impl TrackRun {
 		// The starts inside a whole group's span went out with its GROUP_END, so the end of the
 		// track names none of them.
 		let whole = std::mem::take(&mut *self.ctx.outcomes.whole.lock().unwrap());
-		for span in whole {
-			self.mark_served(span);
+		if !whole.is_empty() {
+			for span in whole {
+				self.mark_served(span);
+			}
+			if self.peer_fin && self.bounded {
+				Idle::disarm(&mut self.idle);
+			}
 		}
 		// A reset may have cut a GROUP_END after its header arrived, so the starts it told go
 		// out again as a skip, even one dropped before the group finished: its readers ended
@@ -5374,7 +5504,17 @@ impl TrackRun {
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<ControlFlow<()>, Error>> {
-		if self.poll_forward_drop(true, writer, waiter)? || self.report_started(false, writer, waiter)? {
+		// A range placed since the groups in flight were ranked moves them at once, not on the
+		// next edit: a live join waiting on its upstream's answer covered every group up to its
+		// end meanwhile, and a stream backpressure stretches would keep its urgent rank.
+		if !self.unplaced.is_empty() && self.track.placements() != self.placements {
+			self.recover(Vec::new());
+		}
+		let forwarded = self.poll_forward_drop(true, writer, waiter)?;
+		if self.report_started(false, writer, waiter)? {
+			return Poll::Ready(Ok(ControlFlow::Continue(())));
+		}
+		if forwarded && self.answer.is_unresolved() {
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
 
@@ -5433,7 +5573,7 @@ impl TrackRun {
 		// which ages and evicts it. Behind a group that can make room, it waits there too.
 		let admit = match (&self.opening, self.stuck()) {
 			// Free credit goes to the best group too where ranges rank at more than one policy.
-			(None, _) if self.gave_way || self.ctx.steer_seen.mixed() => Admit::Best,
+			(None, _) if self.gave_way || self.ctx.steer_seen.mixed => Admit::Best,
 			(None, _) => Admit::All,
 			(Some(_), None) => Admit::None,
 			(Some(_), Some(waiting)) => Admit::Above(waiting),
@@ -5447,7 +5587,7 @@ impl TrackRun {
 		// take its place. Not before: a drop or start answered above returns ahead of the cursor,
 		// and a boundary or a group passed over below leaves the next contender unlooked at.
 		let reranked = std::mem::take(&mut self.rerank);
-		if reranked && polled.is_pending() {
+		if (reranked || forwarded) && polled.is_pending() {
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
 		if let Poll::Ready(res) = polled {
@@ -5531,11 +5671,13 @@ impl TrackRun {
 					// A group waiting for credit is still in flight too. One whose open this pass
 					// skipped to re-rank it gets that open now, since nothing is left to outrank it.
 					if !self.children.is_empty() || self.opening.is_some() {
-						return match reranked {
-							true => Poll::Ready(Ok(ControlFlow::Continue(()))),
-							false => Poll::Pending,
-						};
+						if reranked || forwarded {
+							return Poll::Ready(Ok(ControlFlow::Continue(())));
+						}
+						self.waited_on_children = !self.children.is_empty();
+						return Poll::Pending;
 					}
+					self.waited_on_children = false;
 					// A verdict the read reached on its way to the end, such as a skip a copy it let
 					// go of declared, goes out first: it is already answered, so no upstream wait
 					// holds it back, and the drops below name not found only what is left.
@@ -5546,7 +5688,10 @@ impl TrackRun {
 					// has yet to answer may start below every group held: nothing it owes is final
 					// until then.
 					if self.awaits_upstream(waiter) {
-						return Poll::Pending;
+						return match forwarded {
+							true => Poll::Ready(Ok(ControlFlow::Continue(()))),
+							false => Poll::Pending,
+						};
 					}
 					// Lite-07 sends no FIN to say nothing was served, so a track that ended
 					// before any group resolved the start still says where delivery starts,
@@ -5585,7 +5730,10 @@ impl TrackRun {
 						if self.peer_fin {
 							return Poll::Ready(Ok(ControlFlow::Break(())));
 						}
-						return Poll::Pending;
+						return match forwarded {
+							true => Poll::Ready(Ok(ControlFlow::Continue(()))),
+							false => Poll::Pending,
+						};
 					}
 				}
 			}
@@ -5608,20 +5756,21 @@ impl TrackRun {
 		}
 		// One-shot bounded SUBSCRIBE (subscriber already FINed): close cleanly once every
 		// range is answered, every group stream has drained, and every group is accounted for.
-		if self.peer_fin
-			&& self.bounded
-			&& self.opening.is_none()
-			&& self.children.is_empty()
-			&& self.answer.waiting() == 0
-			&& matches!(
-				self.answer,
-				Answer::Ranges(Ranges {
-					delivery: Delivery::Answered { .. },
-					..
-				})
-			) && self.track.told_covered(self.floor)
-		{
-			return Poll::Ready(Ok(ControlFlow::Break(())));
+		if self.peer_fin && self.bounded {
+			if !self.children.is_empty() {
+				self.waited_on_children = true;
+			} else if self.opening.is_none()
+				&& self.answer.waiting() == 0
+				&& matches!(
+					self.answer,
+					Answer::Ranges(Ranges {
+						delivery: Delivery::Answered { .. },
+						..
+					})
+				) && self.track.told_covered(self.floor)
+			{
+				return Poll::Ready(Ok(ControlFlow::Break(())));
+			}
 		}
 		Poll::Pending
 	}
@@ -6137,21 +6286,20 @@ impl TrackRun {
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
 		waiter: &kio::Waiter,
 	) -> Result<bool, Error> {
-		let Some(ranges) = self.answer.ranges() else {
-			return Ok(false);
-		};
-		let oldest: Vec<u64> = ranges
-			.waiting()
-			.filter(|(_, asked)| asked.oldest)
-			.map(|(id, _)| id)
-			.collect();
-		if oldest.is_empty() {
+		if self.answer.ranges().is_none_or(|ranges| ranges.oldest == 0) {
 			return Ok(false);
 		}
 		// A track that ended before its first group is answered by its end alone.
 		if self.largest(waiter) != lite::Edge::Empty || self.track.poll_finished(&kio::Waiter::noop()).is_ready() {
 			return Ok(false);
 		}
+		let Some(ranges) = self.answer.ranges() else {
+			return Ok(false);
+		};
+		let oldest: Vec<u64> = (ranges.waiting())
+			.filter(|(_, asked)| asked.oldest)
+			.map(|(id, _)| id)
+			.collect();
 		self.resolve(0, writer)?;
 		for id in oldest {
 			// Answered with delivery, or retired by nothing since: still waiting, it starts here.
@@ -6349,9 +6497,24 @@ impl TrackRun {
 		held.all(|held| held > waiting).then_some(waiting)
 	}
 
-	/// The Range IDs covering the group at `key`; see [`covering`].
-	fn covering(&mut self, key: u64) -> Vec<u64> {
-		covering(&self.ctx.steer_seen, &mut self.track, key)
+	/// The live ranges covering the group at `key`, for the policy it goes out at; none when
+	/// no range carries a policy of its own, so the subscription's applies.
+	fn covering(&mut self, key: u64) -> Membership {
+		let mut members = Membership::default();
+		if !self.steerings.ranges.is_empty() {
+			self.track
+				.coverage(self.steerings.ranges.keys().copied(), |id, groups, unplaced| {
+					if unplaced {
+						// Older streams still need the transition from their earlier coverage.
+						self.unplaced.entry(id).or_insert_with(|| groups.clone());
+					}
+					if groups.is_some_and(|groups| groups.contains(&key)) {
+						members.set(id, self.steerings.ranges.get(&id).copied());
+					}
+				});
+			members.publish();
+		}
+		members
 	}
 
 	/// Take the group waiting for stream credit out of line, for one that outranks it, and give
@@ -6383,7 +6546,7 @@ impl TrackRun {
 		// Use the latest steer for new groups so SUBSCRIBE_UPDATE applies to them too.
 		self.ctx.steer_current();
 		let covers = self.covering(key);
-		let (policy, _) = self.ctx.steer_seen.serving(&covers, None);
+		let (policy, _) = self.ctx.steer_seen.serving(&covers.frontier, None);
 		let rank = match &self.ctx.group {
 			Some(_) => Rank::Group,
 			// The subscribe id scopes the group tie-break: one queue serves every
@@ -6409,7 +6572,7 @@ impl TrackRun {
 /// A bounded lite-07 subscription's run loop still waiting on SUBSCRIBE_START, for the
 /// `publisher` bench: a wake that finds nothing new ends in the coverage check, and a drop
 /// gives up one more of its ranges.
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub struct CoverageBench {
 	run: TrackRun,
 	writer: Writer<crate::transport::boxed::SendStream, Version>,
@@ -6419,7 +6582,7 @@ pub struct CoverageBench {
 	_peer: crate::transport::memory::Session,
 }
 
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 impl CoverageBench {
 	/// Subscribe to `ranges` one-group ranges, then give up the first `skipped` of them, one
 	/// wake each. A range is left open, so the start never resolves and nothing is covered.
@@ -6523,7 +6686,7 @@ impl CoverageBench {
 		let mut drops = drops;
 		drops.reverse();
 		let mut this = Self {
-			run: TrackRun::new(ctx, subscriber, bounds, 0, steer),
+			run: TrackRun::new(ctx, subscriber, bounds, 0, (steer, Steerings::default())),
 			writer: Writer::new(stream, version),
 			track,
 			drops,
@@ -6560,7 +6723,7 @@ impl CoverageBench {
 /// A lite-07 subscription's run loop taking a stream of SUBSCRIBE_UPDATEs, for the
 /// `publisher` bench: each edit retires the oldest ranges and adds as many new ones, so the
 /// live set keeps its size and an update's cost shows up as a slope over it.
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub struct UpdateBench {
 	run: TrackRun,
 	live: lite::LiveRanges,
@@ -6568,26 +6731,101 @@ pub struct UpdateBench {
 	/// The oldest live Range ID.
 	oldest: u64,
 	priority: u8,
-	_track: track::Producer,
-	_routed: Option<track::Routed>,
+	/// The next Range ID [`Self::retune`] moves.
+	retuning: u64,
+	track: track::Producer,
+	/// Groups left open, so their streams stay in flight.
+	_inflight: Vec<crate::group::Producer>,
+	routed: Option<track::Routed>,
 	_peer: crate::transport::memory::Session,
 }
 
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 impl UpdateBench {
 	/// Subscribe to `ranges` one-group time ranges on a track whose groups start at their keys,
 	/// so every range resolves without a group held and nothing is served.
 	pub fn new(ranges: u64) -> Self {
-		Self::with(ranges, false)
+		Self::with(ranges, false, false)
 	}
 
 	/// [`Self::new`] on a relay's front: the subscription reads a logical track straight from
 	/// one route's copy, so each update reaches the copy too.
 	pub fn routed(ranges: u64) -> Self {
-		Self::with(ranges, true)
+		Self::with(ranges, true, false)
 	}
 
-	fn with(ranges: u64, routed: bool) -> Self {
+	/// Stream groups across disjoint one-group ranges or ranges all covering every group.
+	pub fn inflight(ranges: u64, groups: u64, overlap: bool) -> Self {
+		let mut this = Self::with(ranges, false, overlap);
+		for id in 0..groups {
+			let key = crate::Timestamp::from_millis(2 * id).expect("a small time");
+			let group = (this.track)
+				.append_group(crate::frame::Frame::new(key, bytes::Bytes::from_static(b"x")))
+				.expect("a new group");
+			this._inflight.push(group);
+		}
+		this.settle();
+		assert_eq!(this.run.children.len() as u64, groups, "every group streams");
+		this
+	}
+
+	/// [`Self::routed`] with a history range and a live join the route's copy waits on its
+	/// upstream to place, which never answers: the join stays unplaced while groups arrive.
+	pub fn unplaced() -> Self {
+		let history = lite::Range {
+			start: Some(lite::Anchor::Time(0)),
+			priority: 2,
+			..lite::Range::OPEN
+		};
+		let join = lite::Range {
+			start: Some(lite::Anchor::Live {
+				min: None,
+				max: Some(Duration::from_secs(10)),
+			}),
+			priority: 7,
+			..lite::Range::OPEN
+		};
+		let mut this = Self::with_wire(vec![history, join], true, |copy| {
+			copy.received();
+			copy.anchored();
+			copy.answers_joins();
+		});
+		this.arrive();
+		assert!(!this.run.unplaced.is_empty(), "the join waits on its upstream");
+		this
+	}
+
+	/// A group arriving on the route's copy, served whole.
+	pub fn arrive(&mut self) {
+		let copy = &mut self.routed.as_mut().expect("a routed bench").copy;
+		let key = copy.latest_key().map_or(0, |key| key + 1);
+		let millis = crate::Timestamp::from_millis(key).expect("a small time");
+		let group = copy
+			.append_group(crate::frame::Frame::new(millis, bytes::Bytes::from_static(b"x")))
+			.expect("a new group");
+		group.finish().expect("an open group");
+		self.settle();
+	}
+
+	fn with(ranges: u64, routed: bool, overlap: bool) -> Self {
+		let wire: Vec<_> = (0..ranges)
+			.map(|id| {
+				if overlap {
+					lite::Range {
+						start: Some(lite::Anchor::Time(0)),
+						..lite::Range::OPEN
+					}
+				} else {
+					Self::range(id)
+				}
+			})
+			.collect();
+		Self::with_wire(wire, routed, |copy| copy.starts_at_keys())
+	}
+
+	/// A subscription to `wire`, on a relay's front whose route's copy `copy` prepares when
+	/// `routed`.
+	fn with_wire(wire: Vec<lite::Range>, routed: bool, copy: impl FnOnce(&track::Producer)) -> Self {
 		let version = Version::Lite07;
 		let (local, peer) = crate::transport::memory::pair(Default::default());
 		let session = Transport::new(local);
@@ -6596,7 +6834,6 @@ impl UpdateBench {
 		else {
 			panic!("a memory stream opens at once");
 		};
-		let wire: Vec<_> = (0..ranges).map(Self::range).collect();
 		let bounds = Bounds::new(&wire, None);
 		let track = track::Producer::new(
 			Arc::new(crate::broadcast::Info::default()),
@@ -6608,7 +6845,7 @@ impl UpdateBench {
 		track.starts_at_keys();
 		let routed = routed.then(|| {
 			let routed = track::Routed::new("bench", track.info().clone());
-			routed.copy.starts_at_keys();
+			copy(&routed.copy);
 			routed
 		});
 		let subscriber = match &routed {
@@ -6621,7 +6858,10 @@ impl UpdateBench {
 			}
 			None => track.subscribe(bounds.groups()),
 		};
-		let steer = kio::Producer::new(Steer::default());
+		// Each range ranks its groups by its own policy, as a lite-07 SUBSCRIBE sets it.
+		let steerings = Steerings::new(version, &wire);
+		let steer = steerings.steer(0, Order::default());
+		let steer_tx = kio::Producer::new(steer.clone());
 		let ctx = Subscription {
 			session,
 			id: 0,
@@ -6629,8 +6869,8 @@ impl UpdateBench {
 			priority: PriorityQueue::default(),
 			publisher: 0,
 			group: None,
-			steer: steer.consume(),
-			steer_seen: Steer::default(),
+			steer: steer_tx.consume(),
+			steer_seen: steer,
 			version,
 			stamp: None,
 			outcomes: Default::default(),
@@ -6638,13 +6878,15 @@ impl UpdateBench {
 			meta: false,
 		};
 		let mut this = Self {
-			run: TrackRun::new(ctx, subscriber, bounds, 0, steer),
+			run: TrackRun::new(ctx, subscriber, bounds, 0, (steer_tx, steerings)),
 			live: lite::LiveRanges::new(version, &wire),
 			writer: Writer::new(stream, version),
 			oldest: 0,
 			priority: 0,
-			_track: track,
-			_routed: routed,
+			retuning: 0,
+			track,
+			_inflight: Vec::new(),
+			routed,
 			_peer: peer,
 		};
 		this.settle();
@@ -6673,6 +6915,28 @@ impl UpdateBench {
 				remove,
 				add,
 				retune: Vec::new(),
+			},
+			0,
+		);
+	}
+
+	/// Give one live range, the next in turn, a new priority.
+	pub fn retune(&mut self) {
+		let id = self.oldest + self.retuning;
+		self.retuning = (self.retuning + 1) % (self.live.next() - self.oldest);
+		self.priority ^= 1;
+		let retune = lite::Retune {
+			policy: lite::Policy {
+				priority: self.priority as i8,
+				order: Order::Ascending,
+			},
+			max: None,
+		};
+		self.apply(
+			lite::RangeEdit::Edit {
+				remove: Vec::new(),
+				add: Vec::new(),
+				retune: vec![(id, retune)],
 			},
 			0,
 		);
@@ -6810,8 +7074,9 @@ struct GroupServe {
 	stops: kio::Consumer<Vec<(u64, u64)>>,
 	/// The times the stream carried, which each FRAME's delta and GROUP_END count from.
 	clock: lite::Clock,
-	/// Lite-07: the Range IDs of the live ranges covering the group when it opened.
-	covers: Vec<u64>,
+	/// Lite-07: the live ranges covering the group, as it opened or an update last moved them.
+	members: kio::Shared<Membership>,
+	covers: Arc<[Steering]>,
 	/// The widest budget among `covers` the group is known to have aged past.
 	aged: Option<Duration>,
 	/// The priority and order the stream is ranked at; see [`Steer::serving`].
@@ -6902,7 +7167,8 @@ impl GroupServe {
 			open: Default::default(),
 			group,
 			clock,
-			covers: Vec::new(),
+			members: Default::default(),
+			covers: Default::default(),
 			aged: None,
 			policy,
 			key,
@@ -6915,10 +7181,22 @@ impl GroupServe {
 		}
 	}
 
-	/// This, ranked by the policies of `covers`, the live ranges covering its group.
-	/// Take a new steer into `ctx`, and with it the Range IDs `covers` the group at `key` if an
-	/// update edited them. Polled until pending, so the next update wakes the group too.
-	fn poll_steer(ctx: &mut GroupContext, covers: &mut Vec<u64>, key: u64, waiter: &kio::Waiter) {
+	/// Follow both the subscription and this stream's own policy frontier.
+	fn poll_steer(
+		ctx: &mut GroupContext,
+		members: &kio::Shared<Membership>,
+		covers: &mut Arc<[Steering]>,
+		waiter: &kio::Waiter,
+	) {
+		while let Poll::Ready(current) = members.poll(waiter, |value| {
+			if Arc::ptr_eq(&value.frontier, covers) {
+				Poll::Pending
+			} else {
+				Poll::Ready(())
+			}
+		}) {
+			*covers = current.frontier.clone();
+		}
 		loop {
 			let seen = &ctx.steer_seen;
 			let Poll::Ready(Ok(value)) = ctx.steer.poll(waiter, |value| match **value != *seen {
@@ -6927,16 +7205,15 @@ impl GroupServe {
 			}) else {
 				return;
 			};
-			if let Some(now) = value.inflight.get(&key) {
-				covers.clone_from(now);
-			}
 			ctx.steer_seen = value;
 		}
 	}
 
-	fn covered_by(mut self, covers: Vec<u64>) -> Self {
-		self.policy = self.ctx.steer_seen.serving(&covers, None).0;
-		self.covers = covers;
+	/// This, ranked by the policies of `covers`, the live ranges covering its group.
+	fn covered_by(mut self, members: Membership) -> Self {
+		self.policy = self.ctx.steer_seen.serving(&members.frontier, None).0;
+		self.covers = members.frontier.clone();
+		*self.members.lock() = members;
 		self
 	}
 
@@ -6970,7 +7247,7 @@ impl GroupServe {
 	/// returning whether that moved where it ranks.
 	fn poll_rank(&mut self, waiter: &kio::Waiter) -> bool {
 		let ranked = self.rank();
-		Self::poll_steer(&mut self.ctx, &mut self.covers, self.key, waiter);
+		Self::poll_steer(&mut self.ctx, &self.members, &mut self.covers, waiter);
 		let policy = poll_policy(&self.ctx.steer_seen, &self.covers, &mut self.aged, &self.group, waiter);
 		if let Rank::Queue(handle) = &mut self.rank
 			&& policy != self.policy
@@ -7091,7 +7368,7 @@ impl GroupServe {
 					}
 				}
 				// A dropped producer just disables this arm, like the queue arm above.
-				Self::poll_steer(&mut self.ctx, &mut self.covers, self.key, waiter);
+				Self::poll_steer(&mut self.ctx, &self.members, &mut self.covers, waiter);
 				// Before lite-07 the run loop moves the send group itself, and a stream only
 				// follows the order. A lite-07 group's policy also falls as it ages past the
 				// ranges ranked above, moving it to the send group of its new priority.
@@ -7115,7 +7392,8 @@ impl GroupServe {
 					self.policy = policy;
 				}
 				// Lite-07: an update moved where a range ends partway through this group.
-				if self.ctx.version.has_ranges()
+				if matches!(self.state, GroupState::Serve { .. })
+					&& self.ctx.version.has_ranges()
 					&& let Poll::Ready(end) = poll_stop(&self.stops, self.key, self.end, waiter)
 				{
 					self.end = end;
@@ -7141,20 +7419,34 @@ impl GroupServe {
 						}
 						loop {
 							ready!(self.budget.poll_yield(waiter));
-							match writer.poll_flush(waiter) {
-								// The first flush is the header alone: nothing else is buffered before it.
-								Poll::Ready(Ok(())) if !writer.held() && self.ctx.reliable_reset => writer.hold(),
-								Poll::Ready(Ok(())) => {}
-								Poll::Ready(Err(err)) => break 'serve Err(err),
-								// Parking on the transport is the one stall the group cursor cannot
-								// see, and the only place a served group applies the drift budget:
-								// flow control must not pin a stream that has gone stale, or one
-								// whose unread rest the cache evicted.
-								Poll::Pending => {
-									if let Some(err) = poll_given_up(&mut self.group, waiter) {
-										break 'serve Err(err);
+							// Take an available first chunk before flushing its header. When the
+							// payload stalls, the header must still reach the peer.
+							if chunk.is_none()
+								&& let Some(pending) = frame
+							{
+								match pending.poll_read_chunk(waiter) {
+									Poll::Ready(Ok(Some(next))) => *chunk = Some(next.into()),
+									Poll::Ready(Ok(None)) => *frame = None,
+									Poll::Ready(Err(err)) => break 'serve Err(err),
+									Poll::Pending => {}
+								}
+							}
+							if chunk.is_none() {
+								match writer.poll_flush(waiter) {
+									// The first flush is the header alone: nothing else is buffered before it.
+									Poll::Ready(Ok(())) if !writer.held() && self.ctx.reliable_reset => writer.hold(),
+									Poll::Ready(Ok(())) => {}
+									Poll::Ready(Err(err)) => break 'serve Err(err),
+									// Parking on the transport is the one stall the group cursor cannot
+									// see, and the only place a served group applies the drift budget:
+									// flow control must not pin a stream that has gone stale, or one
+									// whose unread rest the cache evicted.
+									Poll::Pending => {
+										if let Some(err) = poll_given_up(&mut self.group, waiter) {
+											break 'serve Err(err);
+										}
+										return Poll::Pending;
 									}
-									return Poll::Pending;
 								}
 							}
 							if let Some(records) = records {
@@ -7183,13 +7475,8 @@ impl GroupServe {
 										return Poll::Pending;
 									}
 								}
-							} else if let Some(pending) = frame {
-								match pending.poll_read_chunk(waiter) {
-									Poll::Ready(Ok(Some(next))) => *chunk = Some(next.into()),
-									Poll::Ready(Ok(None)) => *frame = None,
-									Poll::Ready(Err(err)) => break 'serve Err(err),
-									Poll::Pending => return Poll::Pending,
-								}
+							} else if frame.is_some() {
+								return Poll::Pending;
 							} else if matches!(*ending, Ending::Whole(_)) {
 								// Everything flushed after the GROUP_END.
 								break 'serve Ok(());
@@ -7275,6 +7562,9 @@ impl GroupServe {
 										}
 									},
 									Poll::Ready(Err(err)) => break 'serve Err(err),
+									Poll::Pending if !self.ctx.meta && !self.group.saw_partial() => {
+										return Poll::Pending;
+									}
 									Poll::Pending => {}
 								}
 
@@ -7362,7 +7652,20 @@ impl GroupServe {
 							// The buffer drained before the final frame resolved, so the
 							// FIN follows the last byte.
 							match writer.finish() {
-								Ok(()) => self.state = GroupState::Closed { writer, ended },
+								Ok(()) => {
+									// If the transport already acknowledged the FIN, retire without
+									// another steering pass.
+									if let Poll::Ready(res) = writer.poll_closed(waiter) {
+										if res.is_err() {
+											self.settle_reset(&mut writer, ended);
+										}
+										writer.release();
+										return Poll::Ready(res.map(|()| {
+											tracing::debug!(key = self.key, "finished group");
+										}));
+									}
+									self.state = GroupState::Closed { writer, ended };
+								}
 								// The writer drops here: the Drop reset stands in for the abort.
 								Err(err) => {
 									self.settle_reset(&mut writer, ended);
@@ -7484,8 +7787,7 @@ impl GroupServe {
 		let failed = match self.group.expired_under() {
 			Some(budget) => GroupDrop::Verdict(Hole::stale(budget)),
 			None if failed == Hole::superseded() && self.ctx.version.has_skip() => {
-				let steer = self.ctx.steer.read();
-				let narrowest = steer.ranges.values().map(|range| range.budget).min();
+				let narrowest = self.ctx.steer.read().narrowest;
 				match narrowest.and_then(crate::track::max_of) {
 					Some(budget) => GroupDrop::Unjudged(budget),
 					None => GroupDrop::Verdict(Hole::Drop),

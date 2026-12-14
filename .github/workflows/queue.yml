@@ -6,9 +6,9 @@ name: Queue
 # for that base runs the land fixer and re-enqueues it
 # (https://github.com/moq-dev/moq/blob/17a81d6c64/quest/m0/ci/land.md).
 #
-# Both branches' rulesets require the `Merge queue / CI` context, the build
-# below. On a pull request, queue-pr.yml reports it as skipped; only the merge
-# group build runs code, and only a maintainer's pick enters the queue. The
+# Both branches' rulesets require the `Merge queue / CI` context. The NVIDIA
+# check for main is `NVIDIA gate / Tests`. On a pull request, queue-pr.yml reports the
+# contexts as skipped; only the merge group runs code. The
 # rust-cache action admits a self-hosted run only under this workflow's name.
 on:
   merge_group:
@@ -31,3 +31,11 @@ jobs:
   build:
     name: Merge queue
     uses: moq-dev/moq/.github/workflows/queue-build.yml@main # zizmor: ignore[unpinned-uses] this repository's own main, the only ref the `public` runner group admits for this repository's queue-build.yml
+  nvidia:
+    name: NVIDIA gate
+    needs: build
+    if: github.event.merge_group.base_ref == 'refs/heads/main'
+    uses: moq-dev/moq/.github/workflows/queue-nvidia.yml@main # zizmor: ignore[unpinned-uses] the public-nvidia runner group admits only this workflow on main
+    with:
+      # Before queue-build.yml reports its scope, the full suite runs on main.
+      affected: ${{ needs.build.outputs.nvidia != 'false' }}

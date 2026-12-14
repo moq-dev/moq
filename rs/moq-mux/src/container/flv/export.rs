@@ -38,7 +38,7 @@ use super::{
 };
 use crate::catalog::Stream;
 use crate::container::consumer::Event;
-use crate::container::declared::DeclaredClock;
+use crate::container::declared::{DeclaredClock, Floor};
 use crate::container::{ExportSource, Frame};
 use moq_net::stats::Bill;
 
@@ -277,7 +277,8 @@ impl FlvTrack {
 			Some(config) if self.flavor.has_composition_time() => crate::container::declared::depth(config)?,
 			_ => None,
 		};
-		self.declared = depth.map(DeclaredClock::new);
+		let prior = self.declared.take();
+		self.declared = depth.map(|depth| DeclaredClock::after(prior, depth));
 		Ok(())
 	}
 
@@ -295,6 +296,9 @@ impl FlvTrack {
 			return Ok(());
 		};
 		let released = (|| {
+			// The leading frames fit at or past the tag clock's zero and above the track's last tag.
+			let floor = self.last_dts.map_or(0, |last| i128::from(last) + 1);
+			clock.floor(Floor::At(floor - i128::from(shift)));
 			while let Some(((mut arrival, record, bill), dts, pts)) = clock.pop(flush)? {
 				// A tie the clock moved presents on the tick it moved to.
 				if arrival.item.timestamp.as_millis()? != u128::from(pts) {
@@ -303,7 +307,11 @@ impl FlvTrack {
 				if let Some(settled) = settled {
 					arrival.arrived = arrival.arrived.max(settled);
 				}
-				let timestamp = u32::try_from(dts + i128::from(shift)).map_err(|_| Error::TimestampRange)?;
+				// Where not even a tick per leading frame fits above the last tag, each still goes a
+				// tick past the one before, as on the inferred clock ([`author_dts`]).
+				let timestamp = dts + i128::from(shift);
+				let timestamp = (self.last_dts).map_or(timestamp, |last| timestamp.max(i128::from(last) + 1));
+				let timestamp = u32::try_from(timestamp).map_err(|_| Error::TimestampRange)?;
 				self.queue(key, (arrival, record, bill), timestamp, shift, jitter)?;
 			}
 			Ok::<_, crate::Error>(())
@@ -466,6 +474,7 @@ impl<S: Stream> Export<S> {
 		}
 
 		if let Poll::Ready(ready) = self.jitter.poll_next(waiter) {
+			let ready = ready?;
 			let (kind, index) = ready.track;
 			return Poll::Ready(Ok(Some(self.encode_frame(kind == 0, index, ready.item)?)));
 		}
@@ -589,7 +598,7 @@ impl<S: Stream> Export<S> {
 					}
 					match &mut track.declared {
 						Some(clock) => {
-							// Clocked in FLV's milliseconds, so the leading frames step a tag tick apart.
+							// Clocked in FLV's milliseconds, the tag clock's tick.
 							let source = arrival.item.timestamp;
 							let arrived = arrival.arrived;
 							clock.push((arrival, record, bill), source.as_millis()? as u64, source)?;
@@ -954,8 +963,9 @@ impl<S: Stream> Export<S> {
 				false => track.read = Read::Omitted,
 			}
 		}
-		// A group decodes its first `reorder` frames a millisecond apart before its earliest
-		// presentation, so the deepest declaration bounds how far before zero a DTS can fall.
+		// A group decodes its first `reorder` frames before its earliest presentation, at least a
+		// millisecond apart, and the clock's floor keeps them at or past the shifted zero where
+		// they fit: the deepest declaration bounds how far before zero a DTS can fall.
 		self.shift = self
 			.video
 			.iter()

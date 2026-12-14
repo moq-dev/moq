@@ -1,10 +1,12 @@
 // Exercises the installed package end to end over a real QUIC session: connect, subscribe,
 // read a frame through a future, a continuation, and (on C++20) a coroutine, cancel pending
-// reads, and observe errors as returned values. Built with exceptions and RTTI disabled.
+// reads, and observe errors as returned values. Built with exceptions and RTTI disabled. With an
+// argument, it commits one fault instead (see fault).
 
 #include <moq/moq.hpp>
 
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -361,10 +363,42 @@ void minted_identity()
 	route->cancel();
 }
 
+// Negative controls for `just cpp sanitize`: each mode commits one fault that one sanitizer
+// reports, and exits 0 if none does, so a lane that stopped instrumenting fails instead of passing.
+int fault(int argc, const char *mode)
+{
+	if (std::strcmp(mode, "leak") == 0) {
+		// A handle the caller never releases.
+		auto *volatile leaked = new auto(moq::OriginProducer::init({}));
+		leaked = nullptr;
+		(void)leaked;
+		return 0;
+	}
+	if (std::strcmp(mode, "overflow") == 0) {
+		auto *volatile buffer = new char[8]();
+		// argc (2) keeps the index, one past the end, opaque to the compiler.
+		int read = buffer[argc + 6];
+		delete[] buffer;
+		return read & 0;
+	}
+	if (std::strcmp(mode, "undefined") == 0) {
+		volatile int base = INT_MAX;
+		// Stored, so the compiler cannot fold the overflowing sum away.
+		volatile int sum = base + argc;
+		(void)sum;
+		return 0;
+	}
+	std::fprintf(stderr, "unknown fault: %s\n", mode);
+	return 2;
+}
+
 } // namespace
 
-int main()
+int main(int argc, char **argv)
 {
+	if (argc > 1) {
+		return fault(argc, argv[1]);
+	}
 	timestamp_roundtrip();
 	group_finish_at();
 	track_refresh();

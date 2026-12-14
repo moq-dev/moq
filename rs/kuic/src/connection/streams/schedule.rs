@@ -21,6 +21,7 @@
 use std::{
 	cmp::Reverse,
 	collections::{BTreeMap, BTreeSet, btree_map},
+	ops::Bound,
 };
 
 use slab::Slab;
@@ -192,6 +193,15 @@ pub(super) struct Schedule<K, D> {
 	streams: usize,
 	/// Datagrams [`Self::defer_datagram`] took out of line until [`Self::restore`].
 	deferred: Vec<(Option<usize>, Key, Item<K, D>)>,
+	/// How many groups some stream names at each priority, counted only once admission first
+	/// asks, as a connection short of send credit does, so the rest never pay for it.
+	#[expect(
+		clippy::box_collection,
+		reason = "a connection that never asks holds only one pointer"
+	)]
+	member_levels: Option<Box<BTreeMap<i64, usize>>>,
+	/// Streams that name a group.
+	grouped: u32,
 }
 
 impl<K: Copy, D> Schedule<K, D> {
@@ -207,6 +217,8 @@ impl<K: Copy, D> Schedule<K, D> {
 			frames: BTreeMap::new(),
 			streams: 0,
 			deferred: Vec::new(),
+			member_levels: None,
+			grouped: 0,
 		}
 	}
 
@@ -261,12 +273,51 @@ impl<K: Copy, D> Schedule<K, D> {
 		self.groups[group].priority
 	}
 
+	/// Whether any stream belongs to a send group.
+	#[inline]
+	pub(super) fn any_grouped(&self) -> bool {
+		self.grouped > 0
+	}
+
+	/// The priority of the group a stream belongs to, or `None` while ungrouped.
+	pub(super) fn slot_priority(&self, slot: &Slot) -> Option<i64> {
+		slot.group.map(|group| self.groups[group].priority)
+	}
+
+	/// How many distinct priorities above `priority` have a group some stream names, up to `cap`.
+	pub(super) fn levels_above(&mut self, priority: i64, cap: usize) -> usize {
+		let groups = &self.groups;
+		let count = || {
+			let mut levels = BTreeMap::new();
+			for (_, group) in groups.iter().filter(|(_, g)| g.members > 0) {
+				*levels.entry(group.priority).or_default() += 1;
+			}
+			levels
+		};
+		let levels = self.member_levels.get_or_insert_with(|| Box::new(count()));
+		debug_assert_eq!(**levels, count(), "member levels drifted from the groups");
+		let above = (Bound::Excluded(priority), Bound::Unbounded);
+		levels.range(above).take(cap).count()
+	}
+
+	/// Count a group at `priority` gaining its first member, or with `joined` false losing its last.
+	#[inline]
+	fn count_level(&mut self, priority: i64, joined: bool) {
+		if let Some(levels) = &mut self.member_levels {
+			count_level(levels, priority, joined);
+		}
+	}
+
 	/// Move a group to another priority level, keeping its credit.
 	pub(super) fn set_group_priority(&mut self, group: usize, priority: i64) {
 		if self.groups[group].priority == priority {
 			return;
 		}
 
+		if self.groups[group].members > 0 {
+			self.count_level(self.groups[group].priority, false);
+			self.count_level(priority, true);
+		}
 		self.unindex(Some(group));
 		let ringed = self.groups[group].ring.is_some();
 		if ringed {
@@ -295,6 +346,10 @@ impl<K: Copy, D> Schedule<K, D> {
 		slot.group = group;
 		if let Some(group) = group {
 			self.groups[group].members += 1;
+			if self.groups[group].members == 1 {
+				self.count_level(self.groups[group].priority, true);
+			}
+			self.grouped += 1;
 		}
 		if queued {
 			self.push(id, slot, priority);
@@ -483,7 +538,30 @@ impl<K: Copy, D> Schedule<K, D> {
 		if let Some(next) = self.ungrouped.pop(None) {
 			return Some(next);
 		}
+		let group = self.turn()?;
+		Some(self.groups[group].queue.pop(Some(group)).expect("checked non-empty"))
+	}
 
+	/// The frame bytes of the datagram [`Self::pop`] returns next, or `None` when a stream or
+	/// nothing comes next
+	///
+	/// It turns the round robin as far as that `pop` would, which takes nothing.
+	pub(super) fn next_datagram(&mut self) -> Option<usize> {
+		let queue = match self.ungrouped.next.is_some() || !self.ungrouped.items.is_empty() {
+			true => &self.ungrouped,
+			false => {
+				let group = self.turn()?;
+				&self.groups[group].queue
+			}
+		};
+		match queue.items.last_key_value() {
+			Some((_, Item::Datagram(_, frame))) if queue.next.is_none() => Some(*frame),
+			_ => None,
+		}
+	}
+
+	/// The group whose turn it is to send, turning the round robin past groups out of credit
+	fn turn(&mut self) -> Option<usize> {
 		loop {
 			let mut level = self.levels.last_entry()?;
 			let group = *level.get();
@@ -497,8 +575,7 @@ impl<K: Copy, D> Schedule<K, D> {
 				*level.get_mut() = group_state.ring.expect("a level's head is ringed").next;
 				continue;
 			}
-
-			return Some(group_state.queue.pop(Some(group)).expect("checked non-empty"));
+			return Some(group);
 		}
 	}
 
@@ -620,6 +697,10 @@ impl<K: Copy, D> Schedule<K, D> {
 	fn release(&mut self, slot: &mut Slot) {
 		if let Some(group) = slot.group.take() {
 			self.groups[group].members -= 1;
+			if self.groups[group].members == 0 {
+				self.count_level(self.groups[group].priority, false);
+			}
+			self.grouped -= 1;
 			self.free_group(group);
 		}
 	}
@@ -679,6 +760,21 @@ impl<K: Copy, D> Schedule<K, D> {
 	/// The round-robin neighbors of a ringed group.
 	fn link(&mut self, group: usize) -> &mut Ring {
 		self.groups[group].ring.as_mut().expect("group is ringed")
+	}
+}
+
+/// [`Schedule::count_level`] once admission asked for the levels, off the usual path.
+#[cold]
+#[inline(never)]
+fn count_level(levels: &mut BTreeMap<i64, usize>, priority: i64, joined: bool) {
+	let level = levels.entry(priority).or_default();
+	if joined {
+		*level += 1;
+		return;
+	}
+	*level -= 1;
+	if *level == 0 {
+		levels.remove(&priority);
 	}
 }
 
@@ -922,6 +1018,47 @@ mod tests {
 		assert_eq!(sim.schedule.datagram_bytes(), 100);
 		assert!(sim.schedule.is_clean());
 		assert_eq!(sim.drain(), [kept]);
+	}
+
+	/// Looking at the datagram next in line, which turns the round robin, never changes what goes
+	/// next, and names exactly the datagrams that do
+	#[test]
+	fn next_datagram_takes_nothing() {
+		let build = || {
+			let mut sim = Sim::new();
+			let a = sim.schedule.open_group(0);
+			let b = sim.schedule.open_group(0);
+			let low = sim.schedule.open_group(-1);
+			sim.stream(Some(a), 0, 5_000);
+			sim.stream(Some(b), 0, 3_000);
+			sim.stream(Some(low), 0, 2_000);
+			let mut sizes = HashMap::new();
+			for (group, order, bytes) in [
+				(Some(a), 1, 900),
+				(Some(b), 0, 300),
+				(Some(low), 2, 700),
+				(None, 0, 1100),
+			] {
+				sizes.insert(sim.datagram(group, order, bytes, usize::MAX).0, bytes);
+			}
+			(sim, sizes)
+		};
+		let plain = build().0.drain();
+
+		let (mut sim, sizes) = build();
+		let mut peeked = Vec::new();
+		loop {
+			let next = sim.schedule.next_datagram();
+			// Twice, as a packet may look before the frames that follow write
+			assert_eq!(sim.schedule.next_datagram(), next);
+			let Some(id) = sim.step(1000) else {
+				assert_eq!(next, None);
+				break;
+			};
+			assert_eq!(next, sizes.get(&id).copied(), "{id}");
+			peeked.push(id);
+		}
+		assert_eq!(peeked, plain);
 	}
 
 	#[test]

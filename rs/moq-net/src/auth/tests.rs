@@ -214,10 +214,12 @@ fn prefixes(texts: &[&str]) -> Prefixes {
 }
 
 fn grant(publish: &[&str], subscribe: &[&str]) -> Grant {
-	Grant {
-		publish: prefixes(publish),
-		subscribe: prefixes(subscribe),
-		expires: None,
+	{
+		let mut grant = Grant::default();
+		grant.publish = prefixes(publish);
+		grant.subscribe = prefixes(subscribe);
+		grant.expires = None;
+		grant
 	}
 }
 

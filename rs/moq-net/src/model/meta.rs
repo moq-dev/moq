@@ -118,6 +118,81 @@ impl Subscriber {
 	pub fn update(&mut self, subscription: track::Subscription) -> Result<()> {
 		self.inner.update(subscription)
 	}
+
+	/// Read this track's groups in key order instead of arrival order, as
+	/// [`track::Subscriber::ordered`] does.
+	pub fn ordered(self) -> Ordered {
+		Ordered {
+			inner: self.inner.ordered(),
+		}
+	}
+}
+
+/// A metadata [`Subscriber`] that reads groups in key order: [`track::Ordered`] whose groups
+/// hold headers alone.
+pub struct Ordered {
+	inner: track::Ordered,
+}
+
+/// What [`Ordered::poll_next_item`] returns next, as [`track::Item`] does.
+#[non_exhaustive]
+pub enum Item {
+	/// A group, with a higher key than any group returned before.
+	Group(Group),
+	/// Groups this reader gave up on, which it will not return; see [`track::Item::Gap`].
+	#[non_exhaustive]
+	Gap {
+		/// The keys given up, as group starts.
+		range: std::ops::Range<u64>,
+		/// Why: what a read of those groups would have ended with.
+		error: crate::Error,
+		/// When the latest of those groups landed here, if one did and is still cached.
+		landed: Option<crate::clock::Instant>,
+	},
+}
+
+impl Ordered {
+	/// The track's [`track::Info`], resolved when the subscription was established.
+	pub fn info(&self) -> &track::Info {
+		self.inner.info()
+	}
+
+	/// The track's name, unique within its broadcast.
+	pub fn name(&self) -> &str {
+		self.inner.name()
+	}
+
+	/// The broadcast this track belongs to, as reached through the handle it came from.
+	pub fn broadcast(&self) -> &broadcast::Info {
+		self.inner.broadcast()
+	}
+
+	/// Create a handle for updating this subscriber's delivery preferences.
+	pub fn control(&self) -> track::Control {
+		self.inner.control()
+	}
+
+	/// The next group with a higher key than any previously returned, or a gap this reader
+	/// gave up on, as [`track::Ordered::poll_next_item`] returns them.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_next_item(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Item>>> {
+		let item = ready!(self.inner.poll_next_item(waiter))?;
+		Poll::Ready(Ok(item.map(|item| match item {
+			track::Item::Group(group) => Item::Group(Group::new(group)),
+			track::Item::Gap { range, error, landed } => Item::Gap { range, error, landed },
+		})))
+	}
+
+	/// The track's declared end, as [`track::Ordered::poll_finished`] reports it.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_finished(&mut self, waiter: &kio::Waiter) -> Poll<Result<track::Position>> {
+		self.inner.poll_finished(waiter)
+	}
+
+	/// Replace this subscriber's delivery preferences; see [`track::Ordered::update`].
+	pub fn update(&mut self, subscription: track::Subscription) -> Result<()> {
+		self.inner.update(subscription)
+	}
 }
 
 /// One group of a metadata subscription, read header by header.

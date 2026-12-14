@@ -686,6 +686,18 @@ mod test {
 		));
 		catalog.video.remove("empty");
 
+		for framerate in [f64::NAN, f64::INFINITY] {
+			let mut config = VideoConfig::new(VideoCodec::VP8);
+			config.framerate = Some(framerate);
+			catalog.video.insert("fps", config).unwrap();
+			assert!(matches!(
+				catalog.check_renditions(),
+				Err(crate::Error::NotFinite("framerate"))
+			));
+			assert!(serde_json::to_string(&catalog).is_err(), "JSON would write it as null");
+			catalog.video.remove("fps");
+		}
+
 		let mut config = VideoConfig::new(VideoCodec::VP8);
 		config.projection = Some(Projection::Equirectangular { fov: Some(400.0) });
 		catalog.video.insert("vr", config).unwrap();

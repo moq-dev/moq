@@ -54,6 +54,15 @@ fn plan(estimate: Rate, entries: impl IntoIterator<Item = (Want, track::DemandSt
 	Plan::divided(estimate, 0, 0, entries, kio::Waiter::noop())
 }
 
+/// How many claims `allocator`'s registry holds.
+fn registered(allocator: &Allocator) -> usize {
+	allocator
+		.dividers()
+		.iter()
+		.map(|divider| divider.registry.read().entries.len())
+		.sum()
+}
+
 /// Bits per second, so the tables below stay readable.
 fn bps(bps: u64) -> Rate {
 	Rate::from_bps(bps)
@@ -439,7 +448,7 @@ fn a_closed_track_is_pruned() {
 	let (_second_broadcast, second) = track(VIDEO);
 	let _second_share = allocator.reserve(&second.demand(), bps(4_000_000));
 
-	assert_eq!(allocator.registry.read().entries.len(), 1);
+	assert_eq!(registered(&allocator), 1);
 }
 
 /// Dropping the reservation hands the room back. The registry only ever prunes
@@ -467,7 +476,7 @@ async fn dropping_a_reservation_releases_it() {
 	assert_eq!(orphan.changed().await.unwrap(), Some(bps(1_000_000)));
 
 	drop(first_reserved);
-	assert_eq!(allocator.registry.read().entries.len(), 1);
+	assert_eq!(registered(&allocator), 1);
 	assert_eq!(second_reserved.rate(), Some(bps(2_000_000)));
 
 	// The orphaned reader is woken and told, rather than being left parked on a slice
@@ -501,7 +510,7 @@ fn update_changes_the_claim_in_place() {
 	// It reopens at a mode that can use much more, and the split follows without a
 	// second entry appearing.
 	small_reserved.update(bps(4_000_000));
-	assert_eq!(allocator.registry.read().entries.len(), 2);
+	assert_eq!(registered(&allocator), 2);
 	assert_eq!(small_reserved.rate(), Some(bps(3_000_000)));
 	assert_eq!(large_reserved.rate(), Some(bps(3_000_000)));
 
@@ -827,4 +836,229 @@ fn a_viewer_requests_the_estimate() {
 	);
 	drop(grant);
 	assert!(!estimate.demand().wanted());
+}
+
+/// A subscription to `track` that a session serving `audience`'s connection made.
+fn watched_by(track: &track::Producer, audience: track::Audience) -> track::Subscriber {
+	let scope = crate::stats::Session::default()
+		.with_audience(Some(audience))
+		.egress(crate::Path::default());
+	let pending = track.consume().with_stats(scope).subscribe(None).into_inner();
+	match pending.poll_ok(&kio::Waiter::noop()) {
+		Poll::Ready(Ok(subscriber)) => subscriber,
+		_ => panic!("a local track resolves at once"),
+	}
+}
+
+/// One connection: its estimate, its allocator, and the audience its session tags.
+struct Connection {
+	estimate: Producer,
+	allocator: Allocator,
+	audience: track::Audience,
+}
+
+impl Connection {
+	fn new(estimate: u64) -> Self {
+		let producer = Producer::new();
+		producer.set(Some(bps(estimate))).unwrap();
+		let allocator = Allocator::new(producer.consume());
+		let audience = allocator.audience().expect("one connection's allocator");
+		Self {
+			estimate: producer,
+			allocator,
+			audience,
+		}
+	}
+}
+
+/// A session's allocator counts only the subscriptions its own connection serves: a track
+/// read locally or over another connection claims nothing here, though it still reads what
+/// it would get back.
+#[test]
+fn a_connection_counts_only_its_own_readers() {
+	let connection = Connection::new(2_000_000);
+	let other = track::Audience::new();
+
+	let (_watched_broadcast, watched) = track(VIDEO);
+	let _watched_sub = watched_by(&watched, connection.audience);
+	let watched_share = connection.allocator.reserve(&watched.demand(), bps(4_000_000));
+
+	let (_elsewhere_broadcast, elsewhere) = track(VIDEO);
+	let _local = elsewhere.subscribe(None);
+	let elsewhere_sub = watched_by(&elsewhere, other);
+	let elsewhere_share = connection.allocator.reserve(&elsewhere.demand(), bps(4_000_000));
+
+	assert_eq!(watched_share.rate(), Some(bps(2_000_000)));
+	assert_eq!(elsewhere_share.rate(), Some(bps(1_000_000)), "what it would get back");
+
+	// This connection starts reading it too, and the split happens.
+	let _here = watched_by(&elsewhere, connection.audience);
+	assert_eq!(watched_share.rate(), Some(bps(1_000_000)));
+	assert_eq!(elsewhere_share.rate(), Some(bps(1_000_000)));
+	drop(elsewhere_sub);
+	assert_eq!(watched_share.rate(), Some(bps(1_000_000)));
+}
+
+/// The connection's readers joining or leaving wake a share parked on its sibling, as demand does.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_connections_reader_leaving_wakes_its_siblings() {
+	let connection = Connection::new(2_000_000);
+
+	let (_mine_broadcast, mine) = track(VIDEO);
+	let _mine_sub = watched_by(&mine, connection.audience);
+	let mine_reserved = connection.allocator.reserve(&mine.demand(), bps(4_000_000));
+	let mut mine_share = mine_reserved.consume();
+
+	let (_sibling_broadcast, sibling) = track(VIDEO);
+	// A local reader keeps the track wanted throughout, so only the connection's moves.
+	let _local = sibling.subscribe(None);
+	let sibling_sub = watched_by(&sibling, connection.audience);
+	let _sibling_share = connection.allocator.reserve(&sibling.demand(), bps(4_000_000));
+	assert_eq!(mine_share.changed().await.unwrap(), Some(bps(1_000_000)));
+
+	drop(sibling_sub);
+	assert_eq!(mine_share.changed().await.unwrap(), Some(bps(2_000_000)));
+	let _again = watched_by(&sibling, connection.audience);
+	assert_eq!(mine_share.changed().await.unwrap(), Some(bps(1_000_000)));
+}
+
+/// A track on several connections follows the lowest slice among those reading it, and a
+/// connection whose readers left sets no ceiling, so the sender is not held to its slice.
+#[test]
+fn lowest_follows_the_lowest_reading_connection() {
+	let primary = Connection::new(2_000_000);
+	let backup = Connection::new(1_000_000);
+	let allocator = Allocator::lowest([primary.allocator.clone(), backup.allocator.clone()]);
+
+	let (_broadcast, producer) = track(VIDEO);
+	let reservation = allocator.reserve(&producer.demand(), bps(4_000_000));
+	// Nobody reads it yet: the lowest slice it would get back.
+	assert_eq!(reservation.rate(), Some(bps(1_000_000)));
+	assert_eq!(registered(&allocator), 2, "one claim per connection");
+
+	let primary_sub = watched_by(&producer, primary.audience);
+	assert_eq!(reservation.rate(), Some(bps(2_000_000)), "only the primary reads it");
+	let backup_sub = watched_by(&producer, backup.audience);
+	assert_eq!(reservation.rate(), Some(bps(1_000_000)));
+
+	// The backup's readers leave: the primary alone sets the rate again.
+	drop(backup_sub);
+	assert_eq!(reservation.rate(), Some(bps(2_000_000)));
+	drop(primary_sub);
+	assert_eq!(reservation.rate(), Some(bps(1_000_000)));
+
+	// A connection with no estimate drops out, and none at all is "hold your rate".
+	backup.estimate.set(None).unwrap();
+	assert_eq!(reservation.rate(), Some(bps(2_000_000)));
+	primary.estimate.set(None).unwrap();
+	assert_eq!(reservation.rate(), None);
+
+	// A reader without an estimate holds the rate rather than following an idle connection.
+	backup.estimate.set(Some(bps(1_000_000))).unwrap();
+	let primary_sub = watched_by(&producer, primary.audience);
+	assert_eq!(reservation.rate(), None, "the only reader has no estimate");
+	drop(primary_sub);
+	assert_eq!(reservation.rate(), Some(bps(1_000_000)));
+
+	reservation.update(bps(500_000));
+	primary.estimate.set(Some(bps(2_000_000))).unwrap();
+	assert_eq!(
+		reservation.rate(),
+		Some(bps(500_000)),
+		"the ceiling moved on every connection"
+	);
+	drop(reservation);
+	assert_eq!(registered(&allocator), 0);
+}
+
+/// The headline case: a sender following the primary's collapsed slice is handed the
+/// backup's once the primary is lost, rather than holding the last slice it was granted.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn losing_the_primary_hands_over_the_backup() {
+	let primary = Connection::new(4_000_000);
+	let backup = Connection::new(3_000_000);
+	let allocator = Allocator::lowest([primary.allocator.clone(), backup.allocator.clone()]);
+
+	let (_broadcast, producer) = track(VIDEO);
+	let primary_sub = watched_by(&producer, primary.audience);
+	let _backup_sub = watched_by(&producer, backup.audience);
+	let reservation = allocator.reserve(&producer.demand(), bps(10_000_000));
+	let mut rate = reservation.consume();
+	assert_eq!(rate.changed().await.unwrap(), Some(bps(3_000_000)));
+
+	// The primary's queue fills, so its estimate collapses and the sender follows it down.
+	primary.estimate.set(Some(bps(200_000))).unwrap();
+	assert_eq!(rate.changed().await.unwrap(), Some(bps(200_000)));
+
+	// Then it is lost: its subscriptions end with its session, and so does its estimate.
+	drop(primary_sub);
+	let Connection { estimate, .. } = primary;
+	drop(estimate);
+	assert_eq!(rate.changed().await.unwrap(), Some(bps(3_000_000)));
+
+	// Once every connection is gone for good, so is the rate.
+	drop(backup.estimate);
+	assert!(rate.changed().await.is_err());
+}
+
+/// A combined slice is probed only while every connection it follows is, since the lowest
+/// can rise only once each of them can.
+#[test]
+#[cfg(feature = "async")]
+fn lowest_is_probed_once_every_counted_connection_is() {
+	let primary = Connection::new(2_000_000);
+	let backup = Connection::new(1_000_000);
+	let allocator = Allocator::lowest([primary.allocator.clone(), backup.allocator.clone()]);
+	let (_broadcast, producer) = track(VIDEO);
+	let _primary_sub = watched_by(&producer, primary.audience);
+	let backup_sub = watched_by(&producer, backup.audience);
+	let reservation = allocator.reserve(&producer.demand(), bps(4_000_000));
+	let grant = reservation.consume();
+
+	let _primary_target = primary.allocator.target();
+	assert!(!grant.probed(), "the backup counts and nobody probes it");
+	drop(backup_sub);
+	assert!(grant.probed(), "only the probed primary counts");
+	assert!(
+		allocator.target().poll_changed(&kio::Waiter::noop()).is_pending(),
+		"a combined allocator probes for nothing itself"
+	);
+	allocator.set_target(Some(Rate::ZERO));
+	assert!(!grant.probed(), "the override reaches every connection");
+}
+
+/// A stateless read drops a connection gone for good, as a poll does, and a connection
+/// passed twice claims once.
+#[test]
+fn lowest_drops_a_gone_connection_when_read() {
+	let primary = Connection::new(200_000);
+	let backup = Connection::new(3_000_000);
+	let allocator = Allocator::lowest([
+		primary.allocator.clone(),
+		backup.allocator.clone(),
+		primary.allocator.clone(),
+	]);
+	let (_broadcast, producer) = track(VIDEO);
+	let reservation = allocator.reserve(&producer.demand(), bps(10_000_000));
+	assert_eq!(registered(&allocator), 2, "one claim per connection");
+	assert_eq!(reservation.rate(), Some(bps(200_000)));
+
+	drop(primary.estimate);
+	assert_eq!(reservation.rate(), Some(bps(3_000_000)));
+	assert_eq!(reservation.consume().peek(), Some(bps(3_000_000)));
+}
+
+/// Combining flattens, so a combination of combinations claims once per connection.
+#[test]
+fn lowest_flattens() {
+	let connections: Vec<_> = (1..=3).map(|mbps| Connection::new(mbps * 1_000_000)).collect();
+	let inner = Allocator::lowest([connections[0].allocator.clone(), connections[1].allocator.clone()]);
+	let allocator = Allocator::lowest([inner, connections[2].allocator.clone()]);
+	let (_broadcast, producer) = track(VIDEO);
+	let reservation = allocator.reserve(&producer.demand(), bps(4_000_000));
+	assert_eq!(registered(&allocator), 3);
+	assert_eq!(reservation.rate(), Some(bps(1_000_000)));
+	assert_eq!(Allocator::lowest([]).reserve(&producer.demand(), bps(1)).rate(), None);
 }

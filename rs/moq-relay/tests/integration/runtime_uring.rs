@@ -760,7 +760,7 @@ async fn uring_workers_run_the_configured_congestion_control() {
 	assert!(reports(&cubic, "ssthresh"), "cubic reported no ssthresh");
 	assert!(!reports(&cubic, "pacing_rate"), "cubic reported a pacing rate");
 
-	// Unset is BBR v3.
+	// Unset is KBR, a BBR v3.
 	let bbr = traced_session(None).await;
 	assert!(reports(&bbr, "pacing_rate"), "bbr reported no pacing rate");
 	assert!(!reports(&bbr, "ssthresh"), "bbr reported an ssthresh");

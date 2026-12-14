@@ -10,6 +10,15 @@ mod source;
 
 use block::block_on;
 
+/// The one Tokio runtime every `moqsink` and `moqsrc` element in the process shares, so a
+/// pipeline with many elements runs one worker pool rather than one per element type.
+pub(crate) static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
+	tokio::runtime::Builder::new_multi_thread()
+		.enable_all()
+		.build()
+		.expect("spawn tokio runtime")
+});
+
 /// The `moqsink` publish connection lifecycle, exposed as its read-only `status` property.
 pub use sink::ConnectionStatus;
 /// The media container selected by the `moqsink` `container` property.

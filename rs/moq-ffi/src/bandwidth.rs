@@ -96,8 +96,9 @@ impl MoqReservation {
 	/// This reservation's slice right now, in bits per second.
 	///
 	/// `None` means no estimate: hold the current rate. `Some(0)` is a real zero
-	/// rate. While nothing subscribes to the track, this is the slice it would get
-	/// back, without claiming it from the others. `None` too once a producer that
+	/// rate. While nothing subscribes to the track (on a session's allocator, nothing
+	/// through its own connection), this is the slice it would get back, without
+	/// claiming it from the others. `None` too once a producer that
 	/// owns this claim releases it.
 	pub fn rate(&self) -> Option<u64> {
 		let _guard = crate::ffi::enter();
@@ -409,6 +410,51 @@ mod tests {
 		assert_eq!(second.rate(), None);
 		second.update(1_000_000);
 		assert_eq!(second.rate(), None);
+	}
+
+	#[tokio::test]
+	async fn zero_ceiling_releases_a_retained_reservation() {
+		use crate::producer::MoqTrackInfo;
+		use moq_net::bandwidth::Rate;
+
+		let estimate = moq_net::bandwidth::Producer::new();
+		let bandwidth = allocator(&estimate);
+		let broadcast = MoqBroadcastProducer::new().unwrap();
+		let encoder = broadcast
+			.publish_track(
+				"encoder".into(),
+				Some(MoqTrackInfo {
+					priority: 1,
+					max_age: None,
+					refresh: Default::default(),
+					timescale: None,
+					compression: None,
+				}),
+			)
+			.unwrap();
+		let _encoder_sub = encoder.consume(None).unwrap();
+		let encoder = encoder.demand().unwrap();
+		let sibling = named_track(&broadcast, "sibling");
+		let _sibling_sub = sibling.consume(None).unwrap();
+
+		let retired = bandwidth.reserve(&encoder, u64::MAX);
+		let replacement = bandwidth.reserve(&encoder, 1);
+		let sibling = bandwidth.reserve(&sibling.demand().unwrap(), 1);
+		let mut grant = sibling.consume();
+
+		estimate.set(Some(Rate::from_bps(1_000_000))).unwrap();
+		assert_eq!(grant.changed().await.unwrap(), Some(Rate::ZERO));
+		retired.update(0);
+		assert_eq!(grant.changed().await.unwrap(), Some(Rate::from_bps(1)));
+		assert_eq!(retired.rate(), Some(0));
+		assert_eq!(replacement.rate(), Some(1));
+
+		retired.update(u64::MAX);
+		assert_eq!(grant.changed().await.unwrap(), Some(Rate::ZERO));
+		retired.update(0);
+		retired.update(0);
+		assert_eq!(grant.changed().await.unwrap(), Some(Rate::from_bps(1)));
+		assert!(encoder.wanted());
 	}
 
 	/// A missing estimate (disconnected) reports `None`; a later value is a grant

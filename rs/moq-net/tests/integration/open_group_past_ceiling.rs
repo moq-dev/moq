@@ -16,6 +16,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the publisher's cache keeps a group fresh.
 const CEILING: Duration = Duration::from_secs(30);
 
+#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 fn produce_origin(hop: u64, ceiling: Option<Duration>) -> origin::Producer {
 	let mut config = origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
 	config.proxy = true;

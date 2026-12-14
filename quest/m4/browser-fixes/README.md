@@ -9,14 +9,14 @@ release. Each child writes one fix, proves it against moq's reproduction in a
 local build of that browser, and hands it to the maintainer to submit.
 
 Not included: new web APIs (the receive-credit contract
-[Browsers expose WebTransport receive credit](/quest/m5/browser-receive-credit.md)
+[Browsers expose WebTransport receive credit](/quest/parked/browser-receive-credit.md)
 waits on is W3C spec work), and carrying browser forks: a patch upstream
 rejects is reported back to the maintainer, not maintained.
 
 ## Plan
 
 Decided 2026-11-25 (maintainer, /quest-plan from a brainstorm of outlandish
-improvements): ✅ write the fixes ourselves for the four bugs below
+improvements): ✅ write the fixes ourselves for the four bugs below (two remain: the Chromium reset-before-accept and Firefox reset-code children were deleted 2026-12-07 as won't-fix, since their workarounds stay)
 (rejected: also propose a W3C receive-credit API; keep waiting on vendors).
 
 Decided 2026-11-25 (maintainer, /quest-plan): ✅ agents build, the maintainer
@@ -57,5 +57,5 @@ once per host and reuse the tree; never put it in `target/`.
 ## Related
 
 - [Report approved upstream bugs](/quest/m4/upstream-reports.md) - non-WebTransport browser bugs we only report
-- [Safari WebTransport returns](/quest/m5/safari-webtransport.md) - what the WebKit fix unblocks
-- [Send a WebTransport close's capsule without waiting](/quest/m5/chromium-close-quiesce.md) - the workaround the Chromium close fix lets us delete
+- [Safari WebTransport returns](/quest/parked/safari-webtransport.md) - what the WebKit fix unblocks
+- [Send a WebTransport close's capsule without waiting](/quest/parked/chromium-close-quiesce.md) - the workaround the Chromium close fix lets us delete

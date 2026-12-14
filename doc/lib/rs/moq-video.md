@@ -14,7 +14,7 @@ ffmpeg, no GStreamer, no system codec to install. `moq import capture` and
 
 | Module | Does | Backends |
 | --- | --- | --- |
-| `capture` | Camera, display, window, or application frames | AVFoundation + ScreenCaptureKit (macOS), V4L2 + X11/portal + PipeWire (Linux), Media Foundation + Windows.Graphics.Capture (Windows) |
+| `capture` | Camera, display, window, or application frames | AVFoundation + ScreenCaptureKit (macOS), AVFoundation + ReplayKit (iOS), V4L2 + X11/portal + PipeWire (Linux), Media Foundation + Windows.Graphics.Capture (Windows) |
 | `encode` | Frames to H.264/H.265, published as a hang track | VideoToolbox, Media Foundation, NVENC, Vulkan Video, VAAPI, V4L2 M2M, MediaCodec (Android), openh264 |
 | `decode` | A subscribed track back to frames | VideoToolbox, Media Foundation/DXVA, NVDEC, VAAPI, V4L2 M2M, MediaCodec (Android), openh264, libvpx |
 | `render` | A frame as a `wgpu` texture | wgpu, with zero-copy Metal and Vulkan imports |
@@ -82,6 +82,15 @@ restore it in a later process too, watch `Selection::restore_token` and persist
 each change, then seed the next run with `with_restore_token`. X11 continues
 to select displays and windows by ID, and `capture::Source::Display`
 refuses anything else rather than opening the picker.
+
+On iOS, `capture::Source::Display` captures the app's own screen through
+ReplayKit after a system prompt, and cameras capture through AVFoundation. Both
+pause while the app is in the background and resume on return. A call or lock
+that stops ReplayKit ends the screen capture with its error instead, and the
+app starts it again to resume. As the phone
+rotates, `encode::publish_capture` writes the turn that shows the camera
+upright to the catalog's `rotation` (iOS 17 and later). Capturing the whole
+device's screen needs a broadcast upload extension, which is not covered.
 
 Windows display and window capture use Windows.Graphics.Capture on Windows 10
 2004 or newer; application capture is not provided there. System and per-app

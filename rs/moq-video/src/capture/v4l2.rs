@@ -10,8 +10,7 @@ use kodecs_v4l::buffer::Type as BufType;
 use kodecs_v4l::capability::Flags;
 use kodecs_v4l::frameinterval::FrameIntervalEnum;
 use kodecs_v4l::framesize::FrameSizeEnum;
-use kodecs_v4l::io::mmap::Stream as MmapStream;
-use kodecs_v4l::io::traits::CaptureStream;
+use kodecs_v4l::io::mmap::{Stream as MmapStream, Streaming};
 use kodecs_v4l::video::Capture;
 use kodecs_v4l::video::capture::Parameters;
 use kodecs_v4l::{Device, Format, FourCC};
@@ -333,7 +332,7 @@ impl Source {
 }
 
 pub(crate) struct Camera {
-	stream: MmapStream,
+	stream: MmapStream<Streaming>,
 	source: Source,
 	width: u32,
 	height: u32,
@@ -368,6 +367,9 @@ impl Camera {
 		let mut stream = MmapStream::with_buffers(&device, BufType::VideoCapture, BUFFER_COUNT)
 			.map_err(|e| Error::codec(anyhow::anyhow!("V4L2 stream init: {e}")))?;
 		stream.set_timeout(READ_TIMEOUT);
+		let stream = stream
+			.start()
+			.map_err(|(e, _)| Error::SourceUnavailable(format!("V4L2 camera {name}: stream on: {e}")))?;
 
 		tracing::info!(device = %name, width, height, "opened V4L2 capture");
 		Ok(Self {
@@ -384,7 +386,7 @@ impl Camera {
 	/// Pull the next frame. Blocks one frame interval, or at most [`READ_TIMEOUT`];
 	/// the pump thread calls this in a loop and checks its stop flag between calls.
 	fn read(&mut self) -> Result<pump::Read, Error> {
-		let (buf, meta) = match CaptureStream::next(&mut self.stream) {
+		let (buf, meta) = match self.stream.next_frame() {
 			Ok(next) => next,
 			// No frame yet. The stream stays open, so a slow camera can still start.
 			Err(error) if error.kind() == std::io::ErrorKind::TimedOut => return Ok(pump::Read::Idle),

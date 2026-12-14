@@ -16,6 +16,7 @@ fn presence(registry: &Registry) -> Presence {
 }
 
 async fn wire_sources(io_uring: bool) {
+	kio::clock::host_time(); // a real relay on real sockets
 	// Process-wide: another test in this binary may have installed it first.
 	moq_tokio::crypto::install_default();
 	let dir = tempfile::tempdir().unwrap();

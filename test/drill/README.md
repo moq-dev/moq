@@ -8,7 +8,8 @@ cluster, with its peer link steady, flapping, or on moq-transport.
 
 The drills themselves are ordinary Rust integration tests in
 `rs/moq-relay/tests/drills.rs`, so `just check` already runs their loopback
-lane whenever moq-relay or anything under it changes. The impaired lane is
+lane (the cluster drills' simulated lane) whenever moq-relay or anything under
+it changes. The impaired lane is
 `#[ignore]`d there and runs nightly (see [Two lanes](#two-lanes)). This
 directory holds the focused recipe, which runs both lanes, and the sensitivity
 proof.
@@ -87,9 +88,11 @@ that port back fails every run.
 
 ## Two lanes
 
-Every drill runs twice, as `<drill>::loopback` and `<drill>::impaired`. The
-`lanes!` macro generates both from one body, so a scenario cannot drift between
-them. The impaired lane draws a fresh seed on every run, which makes it a soak
+Every drill runs twice, as `<drill>::loopback` and `<drill>::impaired`
+(`<drill>::simulated` and `<drill>::impaired` for the cluster drills, see
+[Simulated cluster lane](#simulated-cluster-lane)). The `lanes!` and
+`cluster_lanes!` macros generate both from one body, so a scenario cannot
+drift between them. The impaired lane draws a fresh seed on every run, which makes it a soak
 that explores the decision space rather than a merge gate, so pull requests run
 only loopback and Nightly runs `just test drill impaired`. In the impaired lane every client dials a `moq-shaper` in front of the
 relay instead of the relay itself. The shaper is a userspace UDP relay that
@@ -110,16 +113,17 @@ concurrent streams (each group is a stream, each FETCH another) and receive
 windows of a few groups, so senders wait on `MAX_STREAMS` and `MAX_DATA` under
 congestion. The bottleneck sits below the rate those windows allow, so
 both bind, and the drill fails unless some burst overflowed a queue. Its
-loopback lane keeps the defaults.
+simulated lane keeps the defaults.
 
-`bursts_cross_a_flapping_peer` cuts the peer link with `Shaper::cut`, which
-drops every datagram both ways until it is restored, so its loopback lane puts a
-shaper on that link too, one that forwards untouched. The cut lasts until the
-subscriber sees the route withdrawn, which the relays' idle timeout bounds,
-rather than for a fixed time. In the impaired lane the relays keep the default
-10s, because a short one also bounds their side of an impaired handshake, which
-can go quiet for seconds between a client's backed-off retransmits. Loopback has
-no such silence, so its relays take the clients' 2s.
+`bursts_cross_a_flapping_peer` cuts the peer link, dropping every datagram both
+ways until it is restored: with `Shaper::cut` in the impaired lane, and by
+setting the simulated path's loss to 100% in the simulated lane. The cut lasts
+until the subscriber sees the route withdrawn, which the relays' idle timeout
+bounds, rather than for a fixed time. In the impaired lane the relays keep the
+default 10s, because a short one also bounds their side of an impaired
+handshake, which can go quiet for seconds between a client's backed-off
+retransmits. The simulated paths have no such silence, so its relays take the
+clients' 2s.
 
 It is a datagram relay, not an HTTP or TCP proxy, neither of which can impair
 QUIC. It needs no capabilities, works the same on macOS and Linux, and touches
@@ -174,6 +178,32 @@ Kernel-real impairment (`netem` in a network namespace) is deliberately not
 used: it is Linux only, needs `CAP_NET_ADMIN`, and the drills grade the
 protocol's reaction to loss and delay, not the kernel's rendering of them.
 
+### Simulated cluster lane
+
+The cluster drills' gating lane runs on kio's QUIC simulator
+(`moq_tokio::quic::driver::sim`), as `rs/moq-relay/tests/integration/quic_sim.rs`
+does: each relay serves a relay `Connection` per session on its own simulated
+host, the edge's cluster dials the origin from another, and the publisher and
+subscriber bind on hosts of their own, every path clean. The whole drill runs on
+`kio::clock::sim`, whose clock only advances once every task is idle.
+
+Every session in these drills runs a 2s idle timeout. On the host clock, a
+runner stalling one relay's runtime that long idles out a healthy peer link,
+and the edge withdraws the route with the link up. Simulated time cannot
+advance during a host stall. Each run draws a fresh schedule seed and
+prints `KIO_SIM_SEED=...` on failure to replay it.
+
+The lane builds only with moq-relay's `test-support` feature, which the gate's
+workspace build turns on and `just test drill` passes; a build without it, such
+as `just rs windows-test`, runs every other drill's loopback lane and skips
+this one.
+
+What it leaves to the nightly impaired lane: the relays here are a cluster and
+a relay `Connection` per accepted session, not `Relay::run` built from a
+`Config`, so the binary's config, listener, and cluster wiring run only on real
+sockets. The edge's peer dials share one fixed port, since the simulator cuts a
+path per address pair, so only the impaired lane redials from a fresh port.
+
 ## Sensitivity
 
 The Nightly workflow runs all mutations, so patches that stop applying and drills
@@ -194,7 +224,8 @@ just test drill-sensitivity --list
 just test drill-sensitivity reconnect-stops-after-session-loss
 ```
 
-Recovery mutations use the faster `loopback` lane. The ingress activation
+Recovery mutations use the faster `loopback` lane, or `simulated` for the
+cluster drills. The ingress activation
 mutation uses `impaired`, where that fault is armed.
 
 | Mutation | Removes | Drill that must fail |
@@ -203,8 +234,8 @@ mutation uses `impaired`, where that fault is armed.
 | `reconnect-stops-after-session-loss` | redialing after an established session is lost | `relay_killed_mid_group_aborts_then_resumes::loopback` |
 | `relay-withdraws-lost-publisher` | withdrawing a publisher's announcements when its session is lost | `interrupted_publisher_republishes_new_content::loopback` |
 | `ingress-burst-never-collected` | collecting the deliberately armed ingress burst; natural shaping still runs | `bursts_cross_a_cluster::impaired` |
-| `fills-never-asked` | asking upstream for a group a fill owes, which on lite-07 joins the subscription's ranges | `bursts_cross_a_cluster::loopback` |
-| `peer-link-never-redialed` | redialing a cluster peer after its link is lost | `bursts_cross_a_flapping_peer::loopback` |
+| `fills-never-asked` | asking upstream for a group a fill owes: on lite-07 through the subscription's ranges, or a `Recovery` subscription for a group it already accounted for or dropped as stale | `bursts_cross_a_cluster::simulated` |
+| `peer-link-never-redialed` | redialing a cluster peer after its link is lost | `bursts_cross_a_flapping_peer::simulated` |
 | `stale-session-never-demoted` | ranking a stale session's routes as draining | `a_stale_peer_link_drains_its_routes_until_heard` |
 
 The `quic-` mutations break one of QUIC's rules in kuic while data still

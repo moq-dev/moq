@@ -3,7 +3,8 @@ import { StreamCode, StreamError } from "./error.ts";
 import type { WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
 import { arrival, coveringPrefixes, mostSpecific } from "./internal.ts";
-import type * as Path from "./path.ts";
+import * as Path from "./path.ts";
+import { Front, Ranking } from "./ranking.ts";
 import { type Served, sameIdentity } from "./wire.ts";
 
 // Unroutable, as in Rust: the identity going away is an end, not a failure.
@@ -60,6 +61,10 @@ export class BroadcastCache {
 	#blind = new Map<Path.Valid, Blind>();
 	#blindPrefixes = new Map<Path.Valid, Set<Path.Valid>>();
 	#paths = new Map<Path.Valid, Set<Path.Valid>>();
+	// One full index per filing, with only a bounded front per cached path.
+	#filed = new Map<Path.Valid, Ranking<object>>();
+	#ranked = new Map<Path.Valid, Front<object>>();
+	#unranked?: Front<object>;
 	// The prefixes a batch changed, rechecked once it ends.
 	#batched?: Set<Path.Valid>;
 
@@ -86,6 +91,7 @@ export class BroadcastCache {
 
 	/** Record this interest's live advertisement, preserving ref across route updates. */
 	announce(path: Path.Valid, owner: object, route: WireRoute, restart = false): void {
+		this.#unranked = undefined;
 		// Only unannounced consumers covered by this advertisement lose their blind ref.
 		for (const covered of this.#blindPrefixes.get(path) ?? []) this.#forgetBlind(covered);
 		let entries = this.#announced.get(path);
@@ -95,28 +101,50 @@ export class BroadcastCache {
 		}
 		const previous = entries.get(owner);
 		const ref = (!restart && previous?.ref) || {};
-		arrival(ref);
 		// A new or restarted stream ranks as the newest, which wins a full tie at its own path; see mostSpecific.
+		const filing = { prefix: path, depth: Path.parts(path).length, arrival: arrival(ref), route };
 		if (!previous || restart) entries.delete(owner);
 		entries.set(owner, { ref, route });
+		let filed = this.#filed.get(path);
+		if (!filed) {
+			filed = new Ranking(path);
+			this.#filed.set(path, filed);
+		}
+		if (previous && restart) filed.delete(previous.ref);
+		filed.set(ref, filing);
+		for (const cached of this.#paths.get(path) ?? []) {
+			const ranking = this.#ranked.get(cached);
+			if (previous && previous.route.identity !== route.identity) ranking?.update(previous.route.identity);
+			ranking?.update(route.identity);
+		}
 		this.#update(path);
 	}
 
 	/** Withdraw this interest's advertisement without disturbing another interest's routes. */
 	withdraw(path: Path.Valid, owner: object): void {
+		this.#unranked = undefined;
 		const entries = this.#announced.get(path);
+		const previous = entries?.get(owner);
 		entries?.delete(owner);
 		if (entries?.size === 0) this.#announced.delete(path);
+		if (previous) {
+			const filed = this.#filed.get(path);
+			filed?.delete(previous.ref);
+			if (!filed?.size) this.#filed.delete(path);
+			for (const cached of this.#paths.get(path) ?? []) this.#ranked.get(cached)?.update(previous.route.identity);
+		}
 		this.#update(path);
 	}
 
 	/** Resolve the same most-specific-prefix and route preference as the origin. */
 	identity(path: Path.Valid): Selection {
-		const best = mostSpecific(
-			path,
-			(prefix) => this.#eligible(prefix).reverse(),
-			(entry) => entry,
-		);
+		let ranking = this.#ranked.get(path);
+		if (!ranking) {
+			ranking = new Front(path, this.#filed);
+			this.#unranked = ranking;
+		}
+		const ranked = ranking.best();
+		const best = ranked && { ref: ranked.key, route: ranked.route };
 		if (best) {
 			const cached = this.#live(path, best);
 			// A minted identity names the announcement, not the publisher's stream, so a
@@ -169,6 +197,11 @@ export class BroadcastCache {
 		}
 		const key = identity.route.identity ?? identity.ref;
 		const entry = { consumer, selection: identity };
+		if (!this.#ranked.has(path)) {
+			const fresh = this.#unranked?.path === path ? this.#unranked : new Front(path, this.#filed);
+			this.#ranked.set(path, fresh);
+		}
+		this.#unranked = undefined;
 		entries.set(key, entry);
 		for (const prefix of coveringPrefixes(path)) {
 			let paths = this.#paths.get(prefix);
@@ -216,6 +249,7 @@ export class BroadcastCache {
 
 	#forgetPath(path: Path.Valid): void {
 		this.#cache.delete(path);
+		this.#ranked.delete(path);
 		for (const prefix of coveringPrefixes(path)) {
 			const paths = this.#paths.get(prefix);
 			paths?.delete(path);

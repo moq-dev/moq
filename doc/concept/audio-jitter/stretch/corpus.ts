@@ -75,6 +75,10 @@ function chord(rate: number, frames: number): Float32Array {
 	return out;
 }
 
+function sine(rate: number, frames: number, hz: number): Float32Array {
+	return Float32Array.from({ length: frames }, (_, i) => 0.25 * Math.sin((2 * Math.PI * hz * i) / rate));
+}
+
 function white(frames: number, seed: number): Float32Array {
 	const next = noise(seed);
 	return Float32Array.from({ length: frames }, () => 0.5 * next());
@@ -91,7 +95,14 @@ function interleave(...channels: Float32Array[]): Float32Array {
 
 const ms = (rate: number, duration: number) => Math.round((rate * duration) / 1000);
 
-function rule(name: string, about: string, rate: number, inputs: Inputs): Rule {
+/** A rule whose depth held steady, so its trough is its depth, unless one is given. */
+function rule(
+	name: string,
+	about: string,
+	rate: number,
+	{ trough, ...rest }: Omit<Inputs, "trough"> & { trough?: number },
+): Rule {
+	const inputs = { ...rest, trough: trough ?? rest.depth };
 	return { name, about, rate, ...inputs, decision: decide(rate, inputs) };
 }
 
@@ -164,6 +175,42 @@ export const rules: Rule[] = [
 		{
 			lag: 960,
 			depth: 1400,
+			bound: 9600,
+			read: READ,
+		},
+	),
+	rule(
+		"speeds-up-only-past-the-cushion-at-the-trough",
+		"Ample depth now, but a recent trough little past the cushion: the splice may take only what the trough leaves past it.",
+		48000,
+		{
+			lag: 960,
+			depth: 9600,
+			trough: 1400,
+			bound: 9600,
+			read: READ,
+		},
+	),
+	rule(
+		"a-trough-in-the-cushion-never-speeds-up",
+		"An arrival's peak clears the cushion, but the trough before it did not: speeding up into the peak would leave the next trough to bridge.",
+		48000,
+		{
+			lag: 960,
+			depth: 2400,
+			trough: 1000,
+			bound: 9600,
+			read: READ,
+		},
+	),
+	rule(
+		"bridging-reads-the-depth-not-the-trough",
+		"A low trough never bridges while the depth now clears the cushion: ahead of the clock, it slows down as usual.",
+		48000,
+		{
+			lag: -720,
+			depth: 1500,
+			trough: 600,
 			bound: 9600,
 			read: READ,
 		},
@@ -253,10 +300,17 @@ function stretch(
 }
 
 const behind = (rate: number) =>
-	decide(rate, { lag: ms(rate, 100), depth: ms(rate, 400), bound: ms(rate, 200), read: READ });
+	decide(rate, { lag: ms(rate, 100), depth: ms(rate, 400), trough: ms(rate, 400), bound: ms(rate, 200), read: READ });
 const ahead = (rate: number) =>
-	decide(rate, { lag: -ms(rate, 100), depth: ms(rate, 400), bound: ms(rate, 200), read: READ });
-const running = (rate: number) => decide(rate, { lag: 0, depth: ms(rate, 5), bound: ms(rate, 200), read: READ });
+	decide(rate, {
+		lag: -ms(rate, 100),
+		depth: ms(rate, 400),
+		trough: ms(rate, 400),
+		bound: ms(rate, 200),
+		read: READ,
+	});
+const running = (rate: number) =>
+	decide(rate, { lag: 0, depth: ms(rate, 5), trough: ms(rate, 5), bound: ms(rate, 200), read: READ });
 
 export const cases: Case[] = [
 	stretch("hold", "Play as received.", 8000, 1, voiced(8000, ms(8000, 50), 180, 220), [HOLD]),
@@ -302,11 +356,27 @@ export const cases: Case[] = [
 	),
 	stretch(
 		"narrow-range",
-		"A decision's range bounds the splice whatever matches better past it.",
+		"A splice onto the clock whose range does not reach a hop from zero waits rather than splice off a period, however long the pace asks.",
 		8000,
 		1,
 		voiced(8000, ms(8000, 200), 190, 210, 7),
 		[{ pace: 0.1, low: 50, high: 60, urgent: false }],
+	),
+	stretch(
+		"tone-narrow-range",
+		"A range holding no whole period of a tone gives way toward half a hop until it spans a hop, so the splice keeps the tone's phase; its far end still bounds it.",
+		8000,
+		1,
+		sine(8000, ms(8000, 200), 160),
+		[{ pace: 0.1, low: 60, high: 90, urgent: false }],
+	),
+	stretch(
+		"tone-spent-bridge",
+		"A bridge whose allowance a splice spent cannot wait for it to refill, so its range reaches back toward zero to repeat a tone a whole number of periods.",
+		8000,
+		1,
+		sine(8000, ms(8000, 200), 220),
+		[running(8000)],
 	),
 	stretch(
 		"music",

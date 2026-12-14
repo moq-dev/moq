@@ -123,7 +123,8 @@ kinds!(
 	{
 		/// The peer stopped reading its route stream.
 		Stalled => stalled,
-		/// The peer read its route stream too slowly for what changed.
+		/// No longer counted. Slow readers receive coalesced updates. A peer that stops
+		/// reading is counted under [`RouteClose::Stalled`].
 		Overrun => overrun,
 		/// The peer sent a route, claim, request, or prefix the rule never builds, or broke
 		/// its route stream.

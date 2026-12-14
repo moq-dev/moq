@@ -15,9 +15,9 @@ run's minimized corpus, and uploads failure inputs as workflow artifacts.
 
 ## How it fits together
 
-The target body is not in `fuzz_targets/`; it is in `qmux`'s `fuzz` module
+The target body is not in its shim in `fuzz/fuzz_targets/qmux/`; it is in `qmux`'s `fuzz` module
 (`src/fuzz/session.rs`), because it builds the peer from the crate's private transports,
-and so `just check` replays it on the pinned stable toolchain. The shim here also registers
+and so `just check` replays it on the pinned stable toolchain. The shim also registers
 the counting allocator the body measures with.
 
 `just rs fuzz` regenerates `seeds/` from `qmux::fuzz::seeds()` before each run. See

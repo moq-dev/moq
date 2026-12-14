@@ -1,15 +1,14 @@
 # Shared FFI releases
 
 `release-shared-ffi.yml` (Release FFI) owns the `moq-ffi-v*` tag trigger for
-Go, Kotlin, Swift and Dart. Nightly calls the same coordinator without publisher
+Go, Kotlin, Swift and C++. Nightly calls the same coordinator without publisher
 secrets. It builds each default-feature target once and uploads
 `default-lib-<target>`; binding jobs read the built Linux library with
 `just rs package-ffi --bindings-only --library PATH` instead of compiling
 moq-ffi again. Package workflows select only their own targets and keep their
 own binding names, outputs, publisher steps and credentials. Kotlin's tag run
 publishes the bindings and the wrapper to maven.moq.dev (`kt/README.md`). Only manual
-dispatches build their own libraries. Dart ships every shared library,
-failing if any of its nine is missing.
+dispatches build their own libraries.
 Python keeps its own wheel builds. Sharing produces the same native code as per-language
 builds ([#5549](https://github.com/moq-dev/moq/pull/5549)).
 

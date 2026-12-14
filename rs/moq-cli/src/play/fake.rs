@@ -6,9 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kio::clock::Instant;
-use moq_audio::playback::Input;
 
-use super::output::{Output, Sink, Speaker};
+use moq_audio::Error;
+use moq_audio::playout::{Sink, Stream};
+
+use super::output::Output;
 use super::window::Event;
 
 /// One write, as the speaker plays it.
@@ -16,8 +18,6 @@ use super::window::Event;
 pub(super) struct Played {
 	/// Which sink it went through, in the order they were opened.
 	pub sink: usize,
-	/// Which utterance on that sink: each [`Sink::resume`] starts another.
-	pub utterance: usize,
 	/// Its first sample, which tells a test's renditions apart.
 	pub sample: f32,
 	/// When it starts sounding.
@@ -96,11 +96,10 @@ impl Output for Recorder {
 	}
 }
 
-impl Speaker for Recorder {
+impl moq_audio::playout::Output for Recorder {
 	type Sink = FakeSink;
 
-	fn sink(&self, input: Input) -> anyhow::Result<FakeSink> {
-		anyhow::ensure!(input.format == moq_audio::Format::F32, "the fake sink only reads f32");
+	fn sink(&mut self, input: Stream) -> Result<FakeSink, Error> {
 		let id = {
 			let mut state = self.state.lock().unwrap();
 			state.sinks += 1;
@@ -113,11 +112,11 @@ impl Speaker for Recorder {
 			stride: input.layout.channels() as usize * size_of::<f32>(),
 			sample_rate: input.sample_rate,
 			latency: input.latency,
+			opened: input.latency,
 			capacity: input.latency + RING_HEADROOM,
 			refill: false,
 			declared: false,
 			resuming: false,
-			utterance: 0,
 			prime: Some(input.latency),
 			pending: Vec::new(),
 			queued: Duration::ZERO,
@@ -128,6 +127,9 @@ impl Speaker for Recorder {
 		})
 	}
 }
+
+/// What `moq_audio::playback::Sink` reports as its room past the latency it opened on.
+const SINK_ROOM: Duration = Duration::from_secs(2);
 
 /// The real ring's room past the latency it opens on, and the processing window
 /// a latency must leave free of it (`moq_audio::playback::Sink::set_latency`).
@@ -145,6 +147,8 @@ pub(super) struct FakeSink {
 	stride: usize,
 	sample_rate: u32,
 	latency: Duration,
+	/// The latency it opened on.
+	opened: Duration,
 	/// How much the real ring holds, past which a latency fails and a write drops as there.
 	capacity: Duration,
 	refill: bool,
@@ -152,25 +156,28 @@ pub(super) struct FakeSink {
 	declared: bool,
 	/// The next write starts the next utterance one latency out.
 	resuming: bool,
-	utterance: usize,
 	prime: Option<Duration>,
 	pending: Vec<(f32, Duration)>,
 	queued: Duration,
 	/// When everything written so far has played.
 	end: Instant,
-	/// What [`Sink::stats`] reports as underruns, which a test sets.
+	/// What [`Sink::underruns`] reports, which a test sets.
 	pub(super) underruns: u64,
 }
 
 impl Sink for FakeSink {
-	fn set_latency(&mut self, latency: Duration) -> anyhow::Result<()> {
-		anyhow::ensure!(latency + RING_WINDOW < self.capacity, "past the ring's capacity");
+	fn set_latency(&mut self, latency: Duration) -> Result<(), Error> {
+		if latency + RING_WINDOW >= self.capacity {
+			return Err(Error::Unsupported("past the ring's capacity".into()));
+		}
 		self.latency = latency;
 		Ok(())
 	}
 
 	/// Playing onto the clock is the real ring's stretch, which this fake leaves out.
-	fn due(&mut self, _at: Instant, _stretch: Duration) {}
+	fn due(&mut self, _at: Instant) -> Result<(), Error> {
+		Ok(())
+	}
 
 	async fn finish(mut self) {
 		// A finite short tail drains even when it cannot refill the target.
@@ -183,8 +190,8 @@ impl Sink for FakeSink {
 		kio::clock::sleep_until(self.end).await;
 	}
 
-	fn write(&mut self, samples: &[u8]) -> anyhow::Result<moq_audio::playback::Write> {
-		anyhow::ensure!(samples.len().is_multiple_of(self.stride), "misaligned write");
+	fn write(&mut self, samples: &[u8]) -> Result<usize, Error> {
+		assert!(samples.len().is_multiple_of(self.stride), "misaligned write");
 		let now = Instant::now();
 		// DSP and clock drift are tested in moq-audio's real ring. This fake
 		// models its emergency recovery: no synthetic padding, and no PCM
@@ -195,10 +202,8 @@ impl Sink for FakeSink {
 			// The opening silence already holds the first utterance one latency out.
 			if std::mem::take(&mut self.resuming) {
 				self.declared = false;
-				self.utterance += 1;
 			}
 		} else if std::mem::take(&mut self.resuming) {
-			self.utterance += 1;
 			// Comfort noise tops the queue up to the latency ahead of the utterance.
 			if self.refill {
 				self.release();
@@ -221,11 +226,9 @@ impl Sink for FakeSink {
 			.first_chunk::<4>()
 			.map(|bytes| f32::from_le_bytes(*bytes))
 			.unwrap_or_default();
-		let mut written = moq_audio::playback::Write::default();
 		// A write past the ring's capacity is dropped, as the real ring drops it.
 		if self.buffered() + duration > self.capacity {
-			written.dropped_sample_frames = frames as usize;
-			return Ok(written);
+			return Ok(0);
 		}
 		if self.refill {
 			self.pending.push((sample, duration));
@@ -236,8 +239,7 @@ impl Sink for FakeSink {
 		} else {
 			self.play(sample, duration);
 		}
-		written.accepted_sample_frames = frames as usize;
-		Ok(written)
+		Ok(frames as usize)
 	}
 
 	fn silence(&mut self) {
@@ -253,10 +255,12 @@ impl Sink for FakeSink {
 		None
 	}
 
-	fn stats(&self) -> moq_audio::playback::Stats {
-		let mut stats = moq_audio::playback::Stats::default();
-		stats.underruns = self.underruns;
-		stats
+	fn room(&self) -> Duration {
+		self.opened + SINK_ROOM
+	}
+
+	fn underruns(&self) -> u64 {
+		self.underruns
 	}
 
 	fn buffered(&self) -> Duration {
@@ -274,7 +278,6 @@ impl FakeSink {
 	fn play(&mut self, sample: f32, duration: Duration) {
 		self.state.lock().unwrap().played.push(Played {
 			sink: self.id,
-			utterance: self.utterance,
 			sample,
 			from: self.end,
 			to: self.end.saturating_add(duration),
@@ -337,18 +340,19 @@ mod tests {
 	#[tokio::test]
 	async fn underrun_waits_for_a_cushion_of_received_audio() {
 		tokio::time::pause();
-		let recorder = Recorder::default();
-		let mut sink = recorder.sink(Input::default()).unwrap();
+		let mut recorder = Recorder::default();
+		let stream = Stream::new(48_000, moq_audio::Layout::Stereo);
+		let mut sink = moq_audio::playout::Output::sink(&mut recorder, stream).unwrap();
 		let pcm = [0u8; 960 * 2 * 4];
-		assert_eq!(sink.write(&pcm).unwrap().accepted_sample_frames, 960);
+		assert_eq!(sink.write(&pcm).unwrap(), 960);
 		tokio::time::advance(Duration::from_millis(100)).await;
 		// The cushion, not the target, however deep the target is.
 		sink.set_latency(Duration::from_millis(500)).unwrap();
 		let heard = recorder.played().len();
-		assert_eq!(sink.write(&pcm).unwrap().accepted_sample_frames, 960);
+		assert_eq!(sink.write(&pcm).unwrap(), 960);
 		assert_eq!(sink.buffered(), Duration::from_millis(20));
 		assert_eq!(recorder.played().len(), heard);
-		assert_eq!(sink.write(&pcm).unwrap().accepted_sample_frames, 960);
+		assert_eq!(sink.write(&pcm).unwrap(), 960);
 		let played = recorder.played();
 		assert_eq!(played.len(), heard + 2);
 		assert_eq!(played[heard].from, Instant::now());
@@ -358,11 +362,12 @@ mod tests {
 	#[tokio::test]
 	async fn finish_releases_a_short_refill_without_padding() {
 		tokio::time::pause();
-		let recorder = Recorder::default();
-		let mut sink = recorder.sink(Input::default()).unwrap();
-		assert_eq!(sink.write(&[0; 960 * 2 * 4]).unwrap().accepted_sample_frames, 960);
+		let mut recorder = Recorder::default();
+		let stream = Stream::new(48_000, moq_audio::Layout::Stereo);
+		let mut sink = moq_audio::playout::Output::sink(&mut recorder, stream).unwrap();
+		assert_eq!(sink.write(&[0; 960 * 2 * 4]).unwrap(), 960);
 		tokio::time::advance(Duration::from_millis(100)).await;
-		assert_eq!(sink.write(&[0; 960 * 2 * 4]).unwrap().accepted_sample_frames, 960);
+		assert_eq!(sink.write(&[0; 960 * 2 * 4]).unwrap(), 960);
 		assert_eq!(recorder.played().len(), 1);
 		let now = Instant::now();
 		sink.finish().await;

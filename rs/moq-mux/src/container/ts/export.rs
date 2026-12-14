@@ -47,7 +47,7 @@ use crate::codec::annexb::InBandCodec;
 use crate::codec::video::{Hrd, Reorder};
 use crate::codec::{aac, annexb, opus};
 use crate::container::consumer::Event;
-use crate::container::declared::DeclaredClock;
+use crate::container::declared::{DeclaredClock, Floor};
 use crate::container::decode::{DecodeClock, MAX_REORDER, Settle};
 use crate::container::{ExportSource, Frame};
 use crate::jitter::{self, Arrival, Push};
@@ -56,7 +56,7 @@ use super::adts;
 use super::catalog;
 use super::psi;
 use super::release::{Spread, poll_deadline};
-use super::schedule::{self, Buffer, Schedule};
+use super::schedule::{self, Buffer, Pace, Schedule};
 
 /// PID of the single program's PMT.
 const PMT_PID: u16 = 0x1000;
@@ -210,7 +210,8 @@ where
 	si: BTreeMap<(u16, u8), SiTrack>,
 	/// Last muxed media time, including audio that continues past the final video picture.
 	last_pts: Option<Timestamp>,
-	/// The importer stamps SI with the last video PTS, even when audio follows it.
+	/// The last video PTS. The importer stamps SI on the video clock even when audio follows it,
+	/// and on the audio or PCR clock only in a program without video.
 	video_pts: Option<Timestamp>,
 	/// Timestamp of the last returned run, shared by its trailing SI frame.
 	last_output: Option<Timestamp>,
@@ -293,7 +294,7 @@ enum Feed {
 struct Tally {
 	index: u128,
 	/// The rate used to lay out this slot, before any tables in it take effect.
-	rate: Option<u64>,
+	pace: Option<Pace>,
 	/// The frame's PCR in 27 MHz ticks.
 	pcr: u64,
 	/// The PID of each access unit whose packets begin in the frame.
@@ -429,6 +430,9 @@ struct Track {
 	/// The last frame's decode time, its jitter buffer key ([`Self::release_key`]) and the PES
 	/// it may share.
 	released: Option<(Timestamp, Timestamp, Option<PesStart>)>,
+	/// The earliest next video DTS, inherited from the previous PID holder
+	/// until this track queues its first video frame.
+	decode_floor: Floor,
 }
 
 /// Whether a track still reads its source.
@@ -487,6 +491,7 @@ impl Track {
 			padded: false,
 			pack: None,
 			released: None,
+			decode_floor: Floor::At(0),
 		}
 	}
 
@@ -506,6 +511,7 @@ impl Track {
 			// on the timeline left behind, no longer marks what leads it.
 			self.release(name, jitter, true)?;
 			self.restart = pending.restart;
+			self.decode_floor = Floor::At(0);
 			self.clock = DecodeClock::default();
 			// The step changes the timeline, not the group's declared reorder bound.
 			self.declared = self.declared.take().map(DeclaredClock::restart);
@@ -549,7 +555,8 @@ impl Track {
 			if self.declared.is_some() || depth.is_some() {
 				self.release(name, jitter, true)?;
 			}
-			self.declared = depth.map(DeclaredClock::new);
+			let prior = self.declared.take();
+			self.declared = depth.map(|depth| DeclaredClock::after(prior, depth));
 			// The frame was just read, or is the first, held while the source read no further.
 			self.declared_group = self.source.group();
 		}
@@ -569,8 +576,9 @@ impl Track {
 	///
 	/// Audio presents in decode order, so any frame below one read before it is out of order.
 	/// Video reorders within only the catalog `reorder` its rendition declares, so the frame must
-	/// also follow more frames than that in presentation order ([`DeclaredClock::reorders_past`]).
-	/// Video that declares none is left as it is: its decode clock infers reordering from the
+	/// also follow more frames than that in presentation order ([`DeclaredClock::reorders_past`]),
+	/// unless it is a keyframe, which presents after every frame of the groups before it. Video
+	/// that declares none is left as it is: its decode clock infers reordering from the
 	/// timestamps, so nothing tells a step back from a reorder deeper than any it has seen, and a
 	/// guess would restart a healthy stream.
 	///
@@ -585,8 +593,13 @@ impl Track {
 		}
 		let pts = pending.frame.timestamp;
 		let high = (self.high).and_then(|(restart, high)| (restart == pending.restart).then_some(high));
+		// A keyframe presents after every frame of the groups before it (its leading pictures
+		// present before it but trail it in decode order), which a short group's clock, holding
+		// no more than the depth frames, cannot tell. The catalog's depth decides, since a rebind
+		// leaves no clock until the keyframe opens one.
 		let stepped = high.is_some_and(|high| pts < high)
 			&& match self.kind {
+				Kind::Video(_) if pending.frame.keyframe => self.timing.reorder.is_some(),
 				Kind::Video(_) => (self.declared)
 					.as_ref()
 					.is_some_and(|clock| clock.reorders_past(to_ticks(pts))),
@@ -856,6 +869,9 @@ impl Track {
 	/// track ends, so they keep their own arrival and go out late if they must.
 	fn release(&mut self, name: &str, jitter: &mut jitter::Buffer<TrackKey, Queued>, flush: bool) -> Result<()> {
 		if let Some(mut clock) = self.declared.take() {
+			// Leading frames fit at or past zero, which the schedule starts from, and after the
+			// last DTS on this timeline.
+			clock.floor(self.decode_floor);
 			let released = (|| {
 				while let Some((item, dts, pts)) = clock.pop(flush)? {
 					let Some((mut pending, description)) = item else {
@@ -901,8 +917,8 @@ impl Track {
 	/// Queue a frame decoding at `dts` (signed 90 kHz ticks), else at its PTS.
 	///
 	/// A DTS before the timeline's zero, a declared group's leading frames at its start, wraps
-	/// into the 33-bit wire field like any other, and is scheduled from zero: the few ticks it
-	/// precedes zero by are below anything the T-STD resolves.
+	/// into the 33-bit wire field like any other, and is scheduled from zero: the clock's floor
+	/// keeps them to a tick apart there, below anything the T-STD resolves.
 	fn push(
 		&mut self,
 		name: &str,
@@ -918,6 +934,10 @@ impl Track {
 			read,
 			..
 		} = pending;
+		if matches!(self.kind, Kind::Video(_)) {
+			let ticks = dts.unwrap_or_else(|| i128::from(to_ticks(frame.timestamp)));
+			self.decode_floor = Floor::At((ticks + 1).max(0));
+		}
 		let dts = dts.filter(|&dts| dts != i128::from(to_ticks(frame.timestamp)));
 		let decode = dts
 			.and_then(|ticks| Timestamp::from_scale(u64::try_from(ticks.max(0)).ok()?, 90_000).ok())
@@ -1019,7 +1039,9 @@ impl Timing {
 	/// Take the rendition's timing from a catalog snapshot, before or after the program
 	/// tables are written.
 	fn configure(&mut self, config: &VideoConfig, name: &str) -> crate::Result<()> {
-		self.jitter = config.jitter.map_or(0, |t| (t.as_micros() * 90_000 / 1_000_000) as u64);
+		self.jitter = config
+			.jitter
+			.map_or(0, |t| (t.as_nanos() * 90_000 / 1_000_000_000) as u64);
 		self.framerate = config.framerate.filter(|fps| fps.is_finite() && *fps > 0.0);
 		self.level = Some(video_level(config, name));
 		self.reorder = crate::container::declared::depth(config)?;
@@ -1048,7 +1070,7 @@ impl Timing {
 			None => (level.bit_rate, level.cpb),
 		};
 		Some(Buffer {
-			rate: bit_rate.saturating_mul(level.factor) / 1_000,
+			rate: bit_rate.saturating_mul(level.factor.0) / level.factor.1,
 			leak: Some(level.leak),
 			size: Some(usize::try_from(cpb / 8).unwrap_or(usize::MAX)),
 			transport: 512,
@@ -1446,6 +1468,13 @@ impl SiTrack {
 		}
 	}
 
+	/// How often an ordinary table repeats, on the media timeline and on the schedule's grid. A
+	/// declared interval is its limit, and a copy goes out within its period, so a period of half
+	/// of it keeps two copies inside the limit.
+	fn cadence(interval: Option<Duration>) -> Duration {
+		interval.map_or(PSI_INTERVAL, |limit| limit / 2)
+	}
+
 	/// The snapshot an inline-form entry's sections reduce to.
 	fn inline(entry: &catalog::SiEntry) -> super::si::Snapshot {
 		let mut snapshot = super::si::Snapshot::default();
@@ -1620,7 +1649,9 @@ impl SiTrack {
 		);
 	}
 
-	/// Take a due snapshot, keeping revisions and repeats on their respective cadence.
+	/// Take a due snapshot, keeping revisions and repeats on their respective cadence. Ordinary
+	/// tables repeat on the media timeline as PAT and PMT do, which the schedule's grid fills in
+	/// between on the wire ([`Self::cadence`]); clock values never repeat unchanged.
 	fn emit(&mut self, timestamp: Timestamp) -> Option<Vec<Bytes>> {
 		self.advance(timestamp);
 		let interval = self.interval.unwrap_or(PSI_INTERVAL);
@@ -1631,11 +1662,7 @@ impl SiTrack {
 			} else {
 				si_due(timestamp, self.last_emit, floor)
 			};
-		// A declared interval is the table's limit. The sections go out with the frame they are
-		// muxed ahead of, up to its send-ahead late on the media timeline, so they repeat at
-		// half of it.
-		let cadence = self.interval.map_or(PSI_INTERVAL, |limit| limit / 2);
-		let repeat = !self.clock && due(timestamp, self.last_emit, cadence);
+		let repeat = !self.clock && due(timestamp, self.last_emit, Self::cadence(self.interval));
 		if self.active.is_empty() || !(revision || repeat) {
 			return None;
 		}
@@ -1852,7 +1879,11 @@ where
 				}
 				self.stop_old(waiter)?;
 				let ready = match self.jitter.poll_pending(waiter) {
-					Poll::Ready(ready) => ready,
+					Poll::Ready(Ok(ready)) => ready,
+					Poll::Ready(Err(err)) => {
+						self.reject_pending(err.into())?;
+						break;
+					}
 					Poll::Pending if !self.waiting_for_video(self.selected()) => {
 						let Some(ready) = self.jitter.resume_pending() else {
 							break;
@@ -1924,7 +1955,7 @@ where
 			let ready = match self.held.take() {
 				Some(ready) => ready,
 				None => match self.jitter.poll_next(waiter) {
-					Poll::Ready(ready) => ready,
+					Poll::Ready(ready) => ready?,
 					Poll::Pending => break,
 				},
 			};
@@ -2099,18 +2130,18 @@ where
 				.program
 				.queue
 				.front()
-				.map(|(_, tally)| (tally.index, tally.rate))
+				.map(|(_, tally)| (tally.index, tally.pace))
 				.or_else(|| {
 					self.slot_settled()
-						.map(|(known, _)| (known - 1, self.program.schedule.rate()))
+						.map(|(known, _)| (known - 1, self.program.schedule.pace()))
 				});
 			let now = kio::clock::now();
 			let (start, next) = match self.slot_at(index).filter(|at| *at <= now) {
 				Some(at) => {
-					let start = self.output_at(index, tally.rate).unwrap_or(at);
+					let start = self.output_at(index, tally.pace).unwrap_or(at);
 					let next = following
-						.filter(|&(next, rate)| next == index + 1 && rate == tally.rate)
-						.and_then(|(next, rate)| self.output_at(next, rate).zip(slot_stamp(next, rate).ok()));
+						.filter(|&(next, pace)| next == index + 1 && pace == tally.pace)
+						.and_then(|(next, pace)| self.output_at(next, pace).zip(slot_stamp(next, pace).ok()));
 					(start, next)
 				}
 				// A forced drain can lay a slot before it would have run on the clock.
@@ -2477,6 +2508,30 @@ where
 	/// keyframe that carries the parameter sets. [`ExportSource`] has already transformed
 	/// Annex-B input into length-prefixed form and resolved the avcC/hvcC.
 	fn fill(&mut self, waiter: &kio::Waiter) -> crate::Result<()> {
+		// A live holder may read its tail after the replacement has fixed its first DTS.
+		// Only a stopped holder has a final floor. Once the replacement queues a frame,
+		// its own clock governs the rest of the group and every group after it.
+		let tracks = &mut self.program.tracks;
+		if self.program.psi.is_some() && tracks.values().any(|track| !track.listed && track.released.is_none()) {
+			let held: HashMap<_, _> = tracks
+				.values()
+				.filter(|track| track.listed)
+				.map(|track| {
+					let floor = match track.read {
+						Read::Live => Floor::Pending,
+						_ => track.decode_floor,
+					};
+					(track.pid, floor)
+				})
+				.collect();
+			for track in tracks.values_mut().filter(|track| !track.listed) {
+				if track.released.is_none()
+					&& let Some(&floor) = held.get(&track.pid)
+				{
+					track.decode_floor = floor;
+				}
+			}
+		}
 		let mut input = Input {
 			waiting_for_header: self.program.psi.is_none(),
 			video_start: self.program.video_out.and(self.program.video_start),
@@ -2558,6 +2613,10 @@ where
 			self.program.mux_rate = mux_rate;
 			self.program.revised = true;
 		}
+		// Unpadded output sends audio no further ahead than any rate does, so it waits for no frames.
+		if mux_rate.is_none() {
+			self.program.rate_from = None;
+		}
 		if self.program.psi.is_none() {
 			self.program.lead_rate(self.program.mux_rate);
 			self.program.schedule.set_rate(self.program.mux_rate);
@@ -2567,9 +2626,14 @@ where
 		// after the PAT/PMT is built (a table acquired late): they ride standalone
 		// PIDs outside the program, so unlike the elementary tracks below they are
 		// not part of the latched layout.
-		self.program
-			.si
-			.retain(|key, _| mpegts.si.get(&key.0).is_some_and(|t| t.contains_key(&key.1)));
+		let schedule = &mut self.program.schedule;
+		self.program.si.retain(|key, _| {
+			let kept = mpegts.si.get(&key.0).is_some_and(|t| t.contains_key(&key.1));
+			if !kept {
+				schedule.forget_si(*key);
+			}
+			kept
+		});
 		for pid in mpegts.si.keys() {
 			ensure!(
 				(1..0x1fff).contains(pid) && *pid != self.pmt_pid(),
@@ -2596,10 +2660,20 @@ where
 						}
 						replacement.last_emit = existing.last_emit;
 						replacement.position = existing.position;
+						if existing.interval != entry.interval {
+							self.program
+								.schedule
+								.retime_si((*pid, *table_id), SiTrack::cadence(entry.interval));
+						}
 						*existing = replacement;
 					}
 					Some(existing) => {
-						existing.interval = entry.interval;
+						if existing.interval != entry.interval {
+							existing.interval = entry.interval;
+							self.program
+								.schedule
+								.retime_si((*pid, *table_id), SiTrack::cadence(entry.interval));
+						}
 						// Inline sections arrive with the catalog itself, so a revised
 						// table shows up here rather than on a track.
 						if !entry.sections.is_empty() {
@@ -2847,17 +2921,23 @@ where
 			false => self.jitter.replacement_engine(),
 		};
 		let engine = engine.filter(|_| self.program.psi.is_some());
-		let spare = match engine.and_then(|engine| engine.spare_seen()) {
+		// The least spare that lasted over a whole second and since below a slot: the delay is
+		// shorter than the source sends its audio ahead, not a moment's late arrival in either.
+		let slot = PCR_INTERVAL.as_secs_f64();
+		let lasting = engine.and_then(|engine| engine.lasting_margin());
+		let short = lasting.filter(|&margin| margin < slot);
+		// A moment's late arrival that left too little to spare, but did not last, holds the
+		// send-ahead back no more than it refuses the rate: the frames around it had what lasted.
+		let seen = engine.and_then(|engine| engine.spare_seen()).map(|seen| match lasting {
+			Some(lasting) if seen < slot && lasting >= slot => lasting,
+			_ => seen,
+		});
+		let spare = match seen {
 			None => self.program.delay,
 			Some(seen) => {
 				Duration::try_from_secs_f64(seen).map_or(Duration::ZERO, |seen| seen.saturating_sub(PCR_INTERVAL))
 			}
 		};
-		// The least spare over a whole second below a slot: the delay is shorter than the source
-		// sends its audio ahead, not a moment's late arrival.
-		let short = engine
-			.and_then(|engine| engine.margin())
-			.filter(|&margin| margin < PCR_INTERVAL.as_secs_f64());
 		let mut grown = Duration::ZERO;
 		for (name, track) in self.program.tracks.iter_mut() {
 			// A new track packs for the rate the tables lead, as the others do.
@@ -2907,6 +2987,26 @@ where
 				.map(|(decode, ..)| nanos(decode))
 				.max();
 			self.program.rate_from = newest.map(|decode| decode + 2 * grown.as_nanos() + PCR_INTERVAL.as_nanos());
+		} else if self.program.mux_rate != previous {
+			// A rate that sends audio no further ahead than the one the tables carry waits for no
+			// frames, so one replacing a slower rate still waiting takes over at once.
+			let (led, delay) = (self.program.led_rate, self.program.delay);
+			let waits = self
+				.program
+				.tracks
+				.values()
+				.filter(|track| track.kind.class() == super::stats::Class::Audio)
+				.filter_map(|track| track.buffer.as_ref())
+				.any(|buffer| {
+					let carried = Buffer {
+						reach: audio_reach(buffer, led, delay).min(buffer.reach),
+						..*buffer
+					};
+					schedule::ahead(Some(buffer), window) > schedule::ahead(Some(&carried), window)
+				});
+			if !waits {
+				self.program.rate_from = None;
+			}
 		}
 		// The clock anchors on whichever track a source sends latest against its decode time
 		// (audio just in time while video runs most of a second ahead), so it waits to hear
@@ -3130,7 +3230,7 @@ where
 	/// holds the new generation's first frame behind the old one's tail. Returns its PID.
 	#[cfg(test)]
 	pub(super) fn hold_next(&mut self) -> Option<u16> {
-		let Poll::Ready(ready) = self.jitter.poll_next(&kio::Waiter::noop()) else {
+		let Poll::Ready(Ok(ready)) = self.jitter.poll_next(&kio::Waiter::noop()) else {
 			return None;
 		};
 		let pid = self.program.tracks.get(&ready.track.name)?.pid;
@@ -3995,6 +4095,13 @@ where
 		// interval lapses, and lead with a revision.
 		let tune_in = frame.keyframe && kind.class() == super::stats::Class::Video;
 		let cadence = tune_in || due(frame.timestamp, self.program.last_psi, PSI_INTERVAL);
+		// The revision that brought a rate waiting for the frames keyed before it went out with
+		// the rate before, so the first frame past them leads the tables again as a revision,
+		// rather than the next table repeat. The rate waits on until a lead takes it, so a lead
+		// already due takes it instead of the frames after leading again.
+		if !self.program.psi_due && self.program.rate_from.is_some_and(|from| nanos(decode) >= from) {
+			self.program.revised = true;
+		}
 		let psi = std::mem::take(&mut self.program.revised) || cadence;
 		if psi {
 			// A receiver tunes in at the tables, so each AAC PID's next frame repeats its program
@@ -4022,22 +4129,35 @@ where
 		let mut out = Vec::with_capacity(TsPacket::SIZE);
 
 		if cadence {
-			self.program.last_psi = Some(frame.timestamp);
+			served(&mut self.program.last_psi, frame.timestamp);
 		}
 
 		// Clock revisions wait for their stamped position on the revision grid, independent
 		// of arrival or join time. Ordinary SI keeps its revision floor and absolute repeat
 		// cadence. Clock values never repeat unchanged: that would re-assert an old time.
-		let pending: Vec<(u16, Vec<Bytes>)> = self
+		let pending: Vec<(schedule::SiKey, Option<Duration>, Vec<Bytes>)> = self
 			.program
 			.si
 			.iter_mut()
-			.filter_map(|((pid, _), si)| si.emit(frame.timestamp).map(|sections| (*pid, sections)))
+			.filter_map(|(key, si)| si.emit(frame.timestamp).map(|sections| (*key, si.interval, sections)))
 			.collect();
-		for (pid, sections) in pending {
+		for (key, interval, sections) in pending {
+			let pid = key.0;
 			self.program.schedule.set_buffer(pid, Buffer::SYSTEM);
+			let mut packets = Vec::new();
 			for section in &sections {
-				self.write_section(&mut out, pid, section)?;
+				if self.write_section(&mut out, pid, section)? {
+					section_packets(&mut packets, pid, section, false)?;
+				}
+			}
+			// A zero interval rides every frame, which no grid period between them adds to.
+			let period = SiTrack::cadence(interval);
+			if self.program.si[&key].clock || period.is_zero() {
+				self.program.schedule.forget_si(key);
+			} else {
+				self.program
+					.schedule
+					.set_si(key, super::schedule::Si { packets, period });
 			}
 		}
 		// A reader drops SI it cannot place on the program clock, so while the opening's PCR
@@ -4333,12 +4453,12 @@ where
 		self.jitter.at(self.program.generation, settled)
 	}
 
-	fn output_at(&self, index: u128, rate: Option<u64>) -> Option<kio::clock::Instant> {
-		let Some(rate) = rate else {
+	fn output_at(&self, index: u128, pace: Option<Pace>) -> Option<kio::clock::Instant> {
+		let Some(pace) = pace else {
 			return self.slot_at(index);
 		};
 		let nominal = index * PCR_INTERVAL.as_nanos();
-		let exact = schedule::rate_time(index, rate) + schedule::rate_hold(rate);
+		let exact = pace.opens(index) + pace.hold(index);
 		let key = self.slot_key(index + 1) + exact - nominal;
 		self.jitter.at(
 			self.program.generation,
@@ -4521,7 +4641,7 @@ where
 			}
 			self.number(&mut payload);
 			let frame = Frame {
-				timestamp: slot_stamp(slot.index, slot.rate)?,
+				timestamp: slot_stamp(slot.index, slot.pace)?,
 				decode: None,
 				duration: None,
 				payload: Bytes::from(payload),
@@ -4540,7 +4660,7 @@ where
 			// Skipped slots retain the source timeline, so silence statistics include the jump.
 			let tally = Tally {
 				index: slot.index,
-				rate: slot.rate,
+				pace: slot.pace,
 				pcr: slot.pcr,
 				units: slot.units,
 				tables,
@@ -4962,6 +5082,16 @@ fn due(timestamp: Timestamp, last: Option<Timestamp>, interval: Duration) -> boo
 	slot(timestamp, interval) > slot(last, interval)
 }
 
+/// Record tables muxed at `timestamp` in `last`, the latest [`due`] slot served. It only moves
+/// forward: a keyframe presented before a frame muxed ahead of it (another track's, or an
+/// earlier picture's) would otherwise hand the slot back, and the next frame crossing into it
+/// again would repeat the tables for nothing.
+fn served(last: &mut Option<Timestamp>, timestamp: Timestamp) {
+	if last.is_none_or(|last| last < timestamp) {
+		*last = Some(timestamp);
+	}
+}
+
 /// Whether a changed SI snapshot may go out: `interval` has elapsed on the media
 /// timeline since the entry last hit the wire.
 ///
@@ -4994,11 +5124,8 @@ fn slot(timestamp: Timestamp, interval: Duration) -> u128 {
 }
 
 /// A repetition slot's boundary as a media timestamp.
-fn slot_stamp(index: u128, rate: Option<u64>) -> Result<Timestamp> {
-	stamp(rate.map_or_else(
-		|| index * PCR_INTERVAL.as_nanos(),
-		|rate| schedule::rate_time(index, rate),
-	))
+fn slot_stamp(index: u128, pace: Option<Pace>) -> Result<Timestamp> {
+	stamp(pace.map_or_else(|| index * PCR_INTERVAL.as_nanos(), |pace| pace.opens(index)))
 }
 
 /// A nanosecond position on the media timeline as a microsecond [`Timestamp`], the
@@ -5031,11 +5158,11 @@ fn adaptation_size(af: &AdaptationField) -> usize {
 }
 
 /// Where an audio frame of `samples` at `rate` presented at `timestamp` sits on the media
-/// timeline, counted in frames. Rounded, since a frame need not last whole microseconds:
+/// timeline, counted in frames. Rounded, since a frame need not last whole nanoseconds:
 /// AAC's 1,024 samples at 48 kHz.
 fn place(timestamp: Timestamp, samples: u64, rate: u32) -> u128 {
-	let frame = 1_000_000 * u128::from(samples);
-	(nanos(timestamp) / 1_000 * u128::from(rate) + frame / 2) / frame
+	let frame = 1_000_000_000 * u128::from(samples);
+	(nanos(timestamp) * u128::from(rate) + frame / 2) / frame
 }
 
 /// The 33-bit wire timestamp field (90 kHz). DTS and PTS both wrap into it.
@@ -5044,9 +5171,18 @@ const TS_TIMESTAMP_MASK: u64 = (1 << 33) - 1;
 /// Continuous (unwrapped) 90 kHz tick count for a media timestamp. The decode clock runs in
 /// this domain so it never wraps mid-stream (the source timestamps are already unwrapped);
 /// [`to_ts_timestamp`] masks to the 33-bit wire field only at emission.
+///
+/// Converted straight from the timestamp's own scale, so a 90 kHz source keeps its ticks and a
+/// 29.97 fps or 48 kHz one rounds once rather than through whole nanoseconds and microseconds.
 fn to_ticks(timestamp: Timestamp) -> u64 {
-	(nanos(timestamp) / 1_000 * 90_000 / 1_000_000) as u64
+	timestamp.as_scale(TICKS).unwrap_or_default() as u64
 }
+
+/// The 90 kHz clock a PTS and DTS count in.
+const TICKS: moq_net::Timescale = match moq_net::Timescale::new(90_000) {
+	Ok(scale) => scale,
+	Err(_) => unreachable!(),
+};
 
 /// A media timestamp in nanoseconds.
 ///
@@ -5123,20 +5259,24 @@ fn stream_edge(source: ExportSource, kind: &Kind, replay: bool) -> ExportSource 
 /// A video level's T-STD limits (H.222.0 2.14.3.1, 2.17.2), in bits per second and bits.
 #[derive(Clone, Copy, Debug)]
 struct Level {
-	/// The leak from MB into EB, Rbx: CpbBrNalFactor * MaxBR.
+	/// The leak from MB into EB, Rbx: 1200 * MaxBR for H.264 whatever the profile (H.222.0
+	/// 2.14.3.1), and the profile's CpbNalFactor * MaxBR for H.265.
 	leak: u64,
-	/// BitRate without an HRD, which `factor` scales to Rx: 1200 * MaxBR for H.264, the
-	/// least cpbBrNalFactor of any profile, and CpbBrVclFactor * MaxBR for H.265.
+	/// BitRate without an HRD, which `factor` scales to Rx: the profile's cpbBrNalFactor *
+	/// MaxBR for H.264 and CpbBrVclFactor * MaxBR for H.265 (CpbVclFactor * HbrFactor, A.4.2).
 	bit_rate: u64,
-	/// EB without an HRD: CpbBrNalFactor * MaxCPB.
+	/// EB without an HRD: 1200 * MaxCPB for H.264 whatever the profile, and the profile's
+	/// CpbNalFactor * MaxCPB for H.265.
 	cpb: u64,
-	/// Rx over an HRD's BitRate, in thousandths: 1.2 for H.264, CpbBrNalFactor /
-	/// CpbBrVclFactor for H.265.
-	factor: u64,
+	/// Rx over an HRD's BitRate, as (numerator, denominator): 1.2 for H.264, CpbBrNalFactor /
+	/// CpbBrVclFactor for H.265, which HbrFactor cancels out of.
+	factor: (u64, u64),
 }
 
-/// A video rendition's level limits from its catalog codec (H.264 Table A-1, H.265 Table
-/// A.8). A level the tables don't list takes the lowest, which only sends its units earlier.
+/// A video rendition's level limits from its catalog codec (H.264 Tables A-1 and A-2, H.265
+/// Tables A.8 and A.9), scaled by its profile's factors. A level the tables don't list takes
+/// the lowest, and a profile they don't list Main's factors, at or below its own, so both only
+/// send its units earlier.
 fn video_level(config: &VideoConfig, name: &str) -> Level {
 	let level = match &config.codec {
 		VideoCodec::H264(h264) => {
@@ -5162,11 +5302,18 @@ fn video_level(config: &VideoConfig, name: &str) -> Level {
 				62 => Some((800_000, 800_000)),
 				_ => None,
 			};
+			// cpbBrNalFactor (H.264 Table A-2; Multiview and Stereo High as High, H.10.2).
+			let nal = match h264.profile {
+				100 | 118 | 128 => 1_500,
+				110 => 3_600,
+				122 | 244 | 44 => 4_800,
+				_ => 1_200,
+			};
 			limits.map(|(max_br, max_cpb)| Level {
 				leak: 1_200 * max_br,
-				bit_rate: 1_200 * max_br,
+				bit_rate: nal * max_br,
 				cpb: 1_200 * max_cpb,
-				factor: 1_200,
+				factor: (1_200, 1_000),
 			})
 		}
 		VideoCodec::H265(h265) => {
@@ -5192,11 +5339,13 @@ fn video_level(config: &VideoConfig, name: &str) -> Level {
 				(186, hang::catalog::Tier::High) => Some((800_000, 800_000)),
 				_ => None,
 			};
+			let (vcl, nal) = h265_cpb_factors(h265);
+			let hbr = h265_hbr_factor(h265);
 			limits.map(|(max_br, max_cpb)| Level {
-				leak: 1_100 * max_br,
-				bit_rate: 1_000 * max_br,
-				cpb: 1_100 * max_cpb,
-				factor: 1_100,
+				leak: nal * max_br,
+				bit_rate: hbr * vcl * max_br,
+				cpb: nal * max_cpb,
+				factor: (nal, vcl),
 			})
 		}
 		_ => None,
@@ -5207,9 +5356,59 @@ fn video_level(config: &VideoConfig, name: &str) -> Level {
 			leak: 1_200 * 64,
 			bit_rate: 1_200 * 64,
 			cpb: 1_200 * 175,
-			factor: 1_200,
+			factor: (1_200, 1_000),
 		}
 	})
+}
+
+/// An H.265 profile's (CpbVclFactor, CpbNalFactor) (H.265 Table A.9). The range extensions
+/// profiles take theirs from the format their general constraint flags cap them at (A.3.5):
+/// chroma from `general_max_422chroma` and `general_max_monochrome`, depth from
+/// `general_max_8bit`, `_10bit` and `_12bit`. Main, Main 10, Main Still Picture, any other
+/// profile, and range extensions flags that name no profile take Main's.
+fn h265_cpb_factors(h265: &hang::catalog::H265) -> (u64, u64) {
+	const MAIN: (u64, u64) = (1_000, 1_100);
+	if h265.profile_idc != 4 {
+		return MAIN;
+	}
+	let [flags, more, ..] = h265.constraint_flags;
+	let intra = more & 0x20 != 0;
+	let depth = match () {
+		_ if flags & 0x02 != 0 => 8,
+		_ if flags & 0x04 != 0 => 10,
+		_ if flags & 0x08 != 0 => 12,
+		_ => 16,
+	};
+	let monochrome = more & 0x40 != 0;
+	let chroma_420 = more & 0x80 != 0;
+	let chroma_422 = flags & 0x01 != 0;
+	match (monochrome, chroma_420, chroma_422, depth) {
+		// Only Monochrome 16 and the intra profiles lift every depth cap (Table A.2), so color
+		// at 16 bits without the intra flag is no profile, such as a catalog that drops the flags.
+		(false, _, _, 16) if !intra => MAIN,
+		(true, _, _, 8) => (667, 733),
+		(true, _, _, 10) => (833, 917),
+		(true, _, _, 12) => (1_000, 1_100),
+		(true, _, _, _) => (1_333, 1_467),
+		(false, true, _, 8 | 10) => (1_000, 1_100),
+		(false, true, _, _) => (1_500, 1_650),
+		(false, false, true, 8 | 10) => (1_667, 1_833),
+		(false, false, true, _) => (2_000, 2_200),
+		(false, false, false, 8) => (2_000, 2_200),
+		(false, false, false, 10) => (2_500, 2_750),
+		(false, false, false, 12) => (3_000, 3_300),
+		(false, false, false, _) => (4_000, 4_400),
+	}
+}
+
+/// An H.265 profile's HbrFactor (A.4.2): 2 - `general_lower_bit_rate_constraint_flag` for the
+/// range extensions intra profiles, else 1. It scales only BitRate, not the CPB or Rbx.
+fn h265_hbr_factor(h265: &hang::catalog::H265) -> u64 {
+	let more = h265.constraint_flags[1];
+	match h265.profile_idc == 4 && more & 0x20 != 0 {
+		true => 2 - u64::from(more & 0x08 != 0),
+		false => 1,
+	}
 }
 
 /// How long `bits` take to arrive at `rate` bits per second: how far ahead of its decode
@@ -5676,8 +5875,27 @@ mod tests {
 
 	use super::{
 		Buffer, DecodeClock, Dolby, Kind, Laid, PES_OPTIONAL_LEN, PSI_INTERVAL, PesPacket, PesUnit, Psi, Settle,
-		dolby_removals, due, is_complete_section, pes_packets, si_due, slot, unwrap_pts, verbatim_buffer,
+		dolby_removals, due, is_complete_section, pes_packets, served, si_due, slot, unwrap_pts, verbatim_buffer,
 	};
+
+	/// A timestamp converts straight to 90 kHz ticks, rounding once: through whole nanoseconds and
+	/// then whole microseconds, a 29.97 fps picture, a 48 kHz AAC frame, or a 90 kHz PTS lands a
+	/// tick early.
+	#[test]
+	fn a_timestamp_converts_to_ticks_in_one_rounding() {
+		for n in 0..10_000u64 {
+			let at = |value: u64, scale: u64| super::to_ticks(Timestamp::from_scale(value, scale).unwrap());
+			assert_eq!(at(1001 * n, 30_000), 3003 * n, "29.97 fps picture {n}");
+			assert_eq!(at(1001 * n, 60_000), 3003 * n / 2, "59.94 fps picture {n}");
+			assert_eq!(at(1024 * n, 48_000), 1920 * n, "48 kHz AAC frame {n}");
+			assert_eq!(at(n, 90_000), n, "90 kHz PTS {n}");
+		}
+		// One past the wire field's wrap stays continuous.
+		assert_eq!(
+			super::to_ticks(Timestamp::from_scale(1 << 33, 90_000).unwrap()),
+			1 << 33
+		);
+	}
 
 	/// The tables as they stand take the version after the last laid, whatever was set on the
 	/// schedule meanwhile, and the last laid's own when they come back to it. The PAT keeps its
@@ -5748,6 +5966,12 @@ mod tests {
 	/// order, each frame presented at `(ms, keyframe)`, clocked as [`super::Track::queue`] clocks
 	/// it: on a clock per group at the catalog `reorder` depth, or inferred when it declares none.
 	async fn video_steps(reorder: Option<usize>, frames: &[(u64, bool)]) -> u64 {
+		rebound_video_steps(reorder, &[frames]).await
+	}
+
+	/// [`video_steps`] over `legs`, each after the first read from a source the catalog rebound
+	/// the track to, which leaves it no declared clock ([`super::Export::rebind`]).
+	async fn rebound_video_steps(reorder: Option<usize>, legs: &[&[(u64, bool)]]) -> u64 {
 		use crate::catalog::hang::Wire;
 		use crate::container::{Kind as MediaKind, Producer};
 
@@ -5762,38 +5986,46 @@ mod tests {
 		)
 		.unwrap();
 		let mut track = super::Track::new(source, Kind::Video(mpeg2ts::es::StreamType::H264));
+		track.timing.reorder = reorder;
 		let arrived = kio::clock::now();
-		for &(at, keyframe) in frames {
-			let mut pending = super::Pending {
-				frame: super::Frame {
-					timestamp: ms(at),
-					decode: None,
-					duration: None,
-					payload: bytes::Bytes::new(),
-					keyframe,
-				},
-				restart: track.steps,
-				skip: track.steps,
-				cut: 0,
-				arrived,
-				read: arrived,
-			};
-			track.steps_back(&mut pending);
-			if pending.restart != track.restart {
-				track.restart = pending.restart;
+		for (leg, frames) in legs.iter().enumerate() {
+			if leg > 0 {
 				track.clock = DecodeClock::default();
-				track.declared = track.declared.take().map(super::DeclaredClock::restart);
+				track.declared = None;
 			}
-			if keyframe {
-				track.declared = reorder.map(super::DeclaredClock::new);
-			}
-			let pts = super::to_ticks(ms(at));
-			match &mut track.declared {
-				Some(clock) => {
-					clock.push(Some((pending, None)), pts, ms(at)).unwrap();
-					while clock.pop(false).unwrap().is_some() {}
+			for &(at, keyframe) in frames.iter() {
+				let mut pending = super::Pending {
+					frame: super::Frame {
+						timestamp: ms(at),
+						decode: None,
+						duration: None,
+						payload: bytes::Bytes::new(),
+						keyframe,
+					},
+					restart: track.steps,
+					skip: track.steps,
+					cut: 0,
+					arrived,
+					read: arrived,
+				};
+				track.steps_back(&mut pending);
+				if pending.restart != track.restart {
+					track.restart = pending.restart;
+					track.clock = DecodeClock::default();
+					track.declared = track.declared.take().map(super::DeclaredClock::restart);
 				}
-				None => track.clock.push((pending, None), pts, arrived, 0),
+				if keyframe {
+					let prior = track.declared.take();
+					track.declared = reorder.map(|depth| super::DeclaredClock::after(prior, depth));
+				}
+				let pts = super::to_ticks(ms(at));
+				match &mut track.declared {
+					Some(clock) => {
+						clock.push(Some((pending, None)), pts, ms(at)).unwrap();
+						while clock.pop(false).unwrap().is_some() {}
+					}
+					None => track.clock.push((pending, None), pts, arrived, 0),
+				}
 			}
 		}
 		track.steps
@@ -5842,6 +6074,31 @@ mod tests {
 			0,
 			"in-bound reordering past the delay"
 		);
+		// A group no deeper than the depth holds too few frames to bound a reorder, but a keyframe
+		// presents after every frame before it.
+		let short = [(10_000, true), (10_040, false), (9_000, true), (9_040, false)];
+		assert_eq!(video_steps(Some(2), &short).await, 1, "a short group stepped back");
+		// A rebind leaves no clock, but the new source's first keyframe still steps back.
+		let (before, after) = (&short[..2], &short[2..]);
+		assert_eq!(
+			rebound_video_steps(Some(2), &[before, after]).await,
+			1,
+			"a rebound source stepped back"
+		);
+		// Open-GOP leading pictures present before their keyframe, after the group before.
+		let open = [
+			(10_000, true),
+			(10_160, false),
+			(10_080, false),
+			(10_040, false),
+			(10_120, false),
+			(10_360, true),
+			(10_240, false),
+			(10_200, false),
+			(10_280, false),
+			(10_320, false),
+		];
+		assert_eq!(video_steps(Some(2), &open).await, 0, "open-GOP leading pictures");
 	}
 
 	/// Video that declares no `reorder` is left as it is: neither a deep reorder nor a step back
@@ -5956,7 +6213,7 @@ mod tests {
 			);
 			tokio::time::advance(Duration::from_millis(500)).await;
 			let video = std::iter::from_fn(|| match jitter.poll_next(&waiter) {
-				std::task::Poll::Ready(ready) => Some(ready),
+				std::task::Poll::Ready(ready) => Some(ready.unwrap()),
 				std::task::Poll::Pending => None,
 			})
 			.find(|ready| ready.track.name == "video")
@@ -6306,6 +6563,105 @@ mod tests {
 			}
 			assert!(peaks > 10, "b={b}: fixture must have peaks to join at, got {peaks}");
 		}
+	}
+
+	/// Each H.264 profile scales its level's default BitRate by its cpbBrNalFactor (Table A-2),
+	/// while Rbx and the default EB stay at 1200 (H.222.0 2.14.3.1): level 4 is 20 Mb/s and
+	/// 25 Mb of CPB.
+	#[test]
+	fn h264_t_std_limits_scale_by_profile() {
+		for (profile, nal) in [
+			(66, 1_200),
+			(77, 1_200),
+			(100, 1_500),
+			(110, 3_600),
+			(122, 4_800),
+			(244, 4_800),
+			(44, 4_800),
+		] {
+			let config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
+				profile,
+				constraints: 0,
+				level: 40,
+				in_band: true,
+			});
+			let level = super::video_level(&config, "video");
+			assert_eq!(
+				(level.leak, level.bit_rate, level.cpb, level.factor),
+				(1_200 * 20_000, nal * 20_000, 1_200 * 25_000, (1_200, 1_000)),
+				"profile {profile}"
+			);
+		}
+	}
+
+	/// Each H.265 profile scales its level's MaxBR and MaxCPB by its CpbVclFactor and
+	/// CpbNalFactor (Table A.9), range extensions profiles by the format their general
+	/// constraint flags cap them at, and the intra ones their BitRate by HbrFactor (A.4.2):
+	/// level 4.1 Main tier is 20 Mb/s and 20 Mb of CPB at Main's. Rx is BitRate times the
+	/// exact NAL/VCL ratio.
+	#[test]
+	fn h265_t_std_limits_scale_by_profile() {
+		// (profile_idc, first two general constraint flag bytes as Table A.2 sets them for the
+		// profile, CpbVclFactor, CpbNalFactor, HbrFactor).
+		let cases = [
+			(1, [0x90, 0x00], 1_000, 1_100, 1),
+			(2, [0x90, 0x00], 1_000, 1_100, 1),
+			// Main 12: 4:2:0 at 12 bits.
+			(4, [0x99, 0x80], 1_500, 1_650, 1),
+			// Main 4:2:2 10 and 12.
+			(4, [0x9d, 0x00], 1_667, 1_833, 1),
+			(4, [0x99, 0x00], 2_000, 2_200, 1),
+			// Main 4:4:4, 4:4:4 10 and 4:4:4 12.
+			(4, [0x9e, 0x00], 2_000, 2_200, 1),
+			(4, [0x9c, 0x00], 2_500, 2_750, 1),
+			(4, [0x98, 0x00], 3_000, 3_300, 1),
+			// Main 4:4:4 Intra and 4:4:4 16 Intra, at the high bit rate unless the lower bit rate
+			// constraint flag is set.
+			(4, [0x9e, 0x20], 2_000, 2_200, 2),
+			(4, [0x90, 0x20], 4_000, 4_400, 2),
+			(4, [0x90, 0x28], 4_000, 4_400, 1),
+			// Main Intra: 4:2:0 at 8 bits.
+			(4, [0x9f, 0xa0], 1_000, 1_100, 2),
+			// Monochrome, 10, 12 and 16.
+			(4, [0x9f, 0xc0], 667, 733, 1),
+			(4, [0x9d, 0xc0], 833, 917, 1),
+			(4, [0x99, 0xc0], 1_000, 1_100, 1),
+			(4, [0x91, 0xc0], 1_333, 1_467, 1),
+			// Color with no depth cap and no intra flag is no profile, so Main's: a catalog that
+			// drops the flags, or keeps only the source flags.
+			(4, [0x00, 0x00], 1_000, 1_100, 1),
+			(4, [0x90, 0x00], 1_000, 1_100, 1),
+		];
+		for (profile_idc, [first, second], vcl, nal, hbr) in cases {
+			let config = hang::catalog::VideoConfig::new(hang::catalog::H265 {
+				in_band: false,
+				profile_space: 0,
+				profile_idc,
+				profile_compatibility_flags: [0; 4],
+				tier: hang::catalog::Tier::Main,
+				level_idc: 123,
+				constraint_flags: [first, second, 0, 0, 0, 0],
+			});
+			let level = super::video_level(&config, "video");
+			assert_eq!(
+				(level.leak, level.bit_rate, level.cpb, level.factor),
+				(nal * 20_000, hbr * vcl * 20_000, nal * 20_000, (nal, vcl)),
+				"profile {profile_idc} flags {first:#04x} {second:#04x}"
+			);
+		}
+	}
+
+	/// A keyframe presented before the tables last muxed keeps their slot: the frame after it,
+	/// back in that slot, repeats no tables.
+	#[test]
+	fn an_earlier_keyframe_keeps_the_psi_slot_served() {
+		let mut last = None;
+		for at in [0, 520, 480] {
+			served(&mut last, ms(at));
+		}
+		assert_eq!(last.map(|last| last.as_millis().unwrap()), Some(520));
+		assert!(!due(ms(500), last, PSI_INTERVAL));
+		assert!(due(ms(1_000), last, PSI_INTERVAL));
 	}
 
 	#[test]

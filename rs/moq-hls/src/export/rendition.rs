@@ -11,28 +11,23 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared, WeakShared};
-use hang::catalog::{AudioConfig, Clock, Reference, TextConfig, VideoConfig};
+use hang::catalog::{AudioConfig, Clock, Reference, VideoConfig};
 use moq_mux::container::fmp4::Muxer;
 
-mod text;
-
 use super::driver::Owner;
-use super::playlist::{Format, Segment, Snapshot};
+use super::playlist::{Segment, Snapshot};
 use super::{grid, mpd, renditions, segments};
 use crate::Result;
 
 /// Fallback advertised bitrates when the catalog doesn't carry one.
 const DEFAULT_VIDEO_BITRATE: u64 = 2_000_000;
 const DEFAULT_AUDIO_BITRATE: u64 = 128_000;
-/// A few short cues a second, so a DASH `bandwidth` (which every representation needs) stays honest.
-const DEFAULT_TEXT_BITRATE: u64 = 1_000;
 
 /// The fallback advertised bitrate for a rendition of this kind.
 fn default_bandwidth(kind: Kind) -> u64 {
 	match kind {
 		Kind::Video => DEFAULT_VIDEO_BITRATE,
 		Kind::Audio => DEFAULT_AUDIO_BITRATE,
-		Kind::Text => DEFAULT_TEXT_BITRATE,
 	}
 }
 
@@ -46,18 +41,16 @@ pub(crate) const MAX_SEGMENT_GROUPS: u64 = 1 << 16;
 /// DASH timelines are in milliseconds.
 const TIMESCALE: u32 = 1000;
 
-/// Whether a rendition carries video, audio, or text.
+/// Whether a rendition carries video or audio.
 ///
 /// Also the first URL path component of a rendition (`/{broadcast}/{kind}/{name}/...`),
-/// so renditions of different kinds that share a name don't collide.
+/// so video and audio renditions that share a name don't collide.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Kind {
 	/// A video rendition.
 	Video,
 	/// An audio rendition.
 	Audio,
-	/// A text rendition, served as WebVTT subtitles.
-	Text,
 }
 
 impl Kind {
@@ -66,17 +59,15 @@ impl Kind {
 		match value {
 			"video" => Some(Self::Video),
 			"audio" => Some(Self::Audio),
-			"text" => Some(Self::Text),
 			_ => None,
 		}
 	}
 
-	/// The URL path component for this kind (`"video"`, `"audio"`, or `"text"`).
+	/// The URL path component for this kind (`"video"` / `"audio"`).
 	pub fn as_str(self) -> &'static str {
 		match self {
 			Kind::Video => "video",
 			Kind::Audio => "audio",
-			Kind::Text => "text",
 		}
 	}
 }
@@ -137,7 +128,6 @@ struct Run {
 enum Config {
 	Video(VideoConfig),
 	Audio(AudioConfig),
-	Text(TextConfig),
 }
 
 /// The broadcast serving this rendition's media. A sibling that ends ends the rendition: it is
@@ -414,23 +404,6 @@ fn normalize_audio(config: &AudioConfig) -> AudioConfig {
 	config
 }
 
-/// The text counterpart of [`normalize_video`]: the publisher's lateness estimates change no cue.
-fn normalize_text(config: &TextConfig) -> TextConfig {
-	let mut config = config.clone();
-	config.jitter = None;
-	config.delay = None;
-	config
-}
-
-/// How far a text rendition's cues may reach the transport behind the rest of the broadcast: its
-/// catalog `delay` plus `jitter`.
-fn text_lag(config: &TextConfig) -> Duration {
-	config
-		.delay
-		.unwrap_or_default()
-		.saturating_add(config.jitter.unwrap_or_default())
-}
-
 /// `EXT-X-TARGETDURATION` for segments `length` long: twice that, in whole seconds rounded up, and
 /// at least one. That is twice the interval when a segment is one interval (maintainer,
 /// 2026-11-03), and 2 s for 1 s segments of 20 ms audio groups.
@@ -549,15 +522,10 @@ pub struct Rendition {
 	pub width: Option<u32>,
 	/// Coded height, for the master playlist `RESOLUTION` (video only).
 	pub height: Option<u32>,
-	/// RFC 6381 codec string for the master playlist `CODECS` attribute (`wvtt` for text, which
-	/// no `CODECS` lists).
+	/// RFC 6381 codec string for the master playlist `CODECS` attribute.
 	pub codec: String,
 
 	config: Config,
-	/// How far a text rendition's cues may trail the rest of the broadcast: the catalog's `delay`
-	/// plus `jitter`, refreshed in place. A span with no cue is closed only once the media is that
-	/// far past it.
-	lag: RwLock<Duration>,
 	/// The container its media track carries, to decode a group's first frame.
 	container: Arc<moq_mux::catalog::hang::Wire>,
 	/// The catalog's `sync.interval`, which fixes [`segment`](Self::segment).
@@ -763,14 +731,6 @@ impl Rendition {
 		normalize_audio(current) == normalize_audio(config)
 	}
 
-	/// The text counterpart of [`matches_video`](Self::matches_video).
-	pub(crate) fn matches_text(&self, config: &TextConfig) -> bool {
-		let Config::Text(current) = &self.config else {
-			return false;
-		};
-		normalize_text(current) == normalize_text(config)
-	}
-
 	/// Whether this rendition follows `previous` onto the same media track: the same track name in
 	/// the same broadcast, whose group sequences continue across the two.
 	fn continues(&self, previous: &Rendition) -> bool {
@@ -778,7 +738,6 @@ impl Rendition {
 		let source = |rendition: &Rendition| match &rendition.config {
 			Config::Video(config) => config.broadcast().cloned(),
 			Config::Audio(config) => config.broadcast().cloned(),
-			Config::Text(config) => config.broadcast().cloned(),
 		};
 		self.track() == previous.track() && source(self) == source(previous)
 	}
@@ -828,31 +787,6 @@ impl Rendition {
 		self.enabled.store(enabled, Ordering::Relaxed);
 	}
 
-	/// Take a text rendition's latest lateness estimates without resetting it (see [`lag`](Self::lag)).
-	pub(crate) fn refresh_text(&self, config: &TextConfig) {
-		*self.lag.write().expect("lag lock poisoned") = text_lag(config);
-	}
-
-	/// How far a text rendition's cues may trail the rest of the broadcast.
-	fn lag(&self) -> Duration {
-		*self.lag.read().expect("lag lock poisoned")
-	}
-
-	/// Whether a text rendition's catalog role is `caption`: it describes every sound, not only
-	/// the dialogue.
-	pub(crate) fn is_caption(&self) -> bool {
-		self.text_config()
-			.is_some_and(|config| config.role == hang::catalog::TextRole::Caption)
-	}
-
-	/// The text rendition's catalog config, or `None` for video and audio.
-	pub(crate) fn text_config(&self) -> Option<&TextConfig> {
-		match &self.config {
-			Config::Text(config) => Some(config),
-			_ => None,
-		}
-	}
-
 	/// Whether the catalog enables this rendition, so the master playlist and DASH manifest
 	/// list it. The media playlist serves either way.
 	pub(crate) fn is_enabled(&self) -> bool {
@@ -900,7 +834,6 @@ impl Rendition {
 			height: config.coded_height,
 			codec: config.codec.to_string(),
 			config: Config::Video(normalized),
-			lag: RwLock::default(),
 			target_duration: target_duration(grid::segment_length(interval)),
 			overruns: AtomicU64::new(0),
 			interval,
@@ -946,7 +879,6 @@ impl Rendition {
 			height: None,
 			codec: config.codec.to_string(),
 			config: Config::Audio(normalized),
-			lag: RwLock::default(),
 			target_duration: target_duration(grid::segment_length(interval)),
 			overruns: AtomicU64::new(0),
 			interval,
@@ -963,70 +895,11 @@ impl Rendition {
 			build: Mutex::new(None),
 			fetching: Mutex::default(),
 		})
-	}
-
-	/// Build a text rendition serving its cues as WebVTT segments on a grid of `interval`, failing
-	/// like [`video`](Self::video), or when this build converts its format to no cues.
-	pub(crate) fn text(
-		name: String,
-		config: &TextConfig,
-		source: &moq_mux::Source,
-		interval: Duration,
-		clock: Option<Clock>,
-		fanout: renditions::Fanout,
-	) -> moq_mux::Result<Self> {
-		let track = config.track(&name);
-		// Refuses a format with no cues up front, so every fetch can decode.
-		moq_mux::container::text::Decoder::new(&config.format)?;
-		gridded(&config.container)?;
-		let container = Arc::new(moq_mux::catalog::hang::Wire::new(
-			&config.container,
-			moq_mux::container::Kind::Data,
-		)?);
-		let media = Media::bind(source, config, track, fanout.lazy)?;
-		let normalized = normalize_text(config);
-		Ok(Self {
-			tag: tag(track, interval, &normalized),
-			container,
-			name,
-			kind: Kind::Text,
-			bitrate: RwLock::new(None),
-			framerate: RwLock::new(None),
-			enabled: AtomicBool::new(true),
-			width: None,
-			height: None,
-			codec: "wvtt".to_string(),
-			config: Config::Text(normalized),
-			lag: RwLock::new(text_lag(config)),
-			target_duration: target_duration(grid::segment_length(interval)),
-			overruns: AtomicU64::new(0),
-			interval,
-			segment: grid::segment_length(interval),
-			clock,
-			live: Arc::new(segments::Producer::new(0)),
-			fanout,
-			watcher: Mutex::default(),
-			claim: kio::Producer::default(),
-			previous: Mutex::new(None),
-			media: Arc::new(media),
-			run: kio::Producer::default(),
-			building: Building::default(),
-			build: Mutex::new(None),
-			fetching: Mutex::default(),
-		})
-	}
-
-	/// The task following this rendition's track onto the grid.
-	fn watcher(self: &Arc<Self>) -> Owner {
-		match self.kind {
-			Kind::Text => self.fanout.spawn(text::Watch::new(self)),
-			Kind::Video | Kind::Audio => self.fanout.spawn(WatchMedia::new(self)),
-		}
 	}
 
 	/// Start following this rendition's media track onto the grid.
 	pub(crate) fn watch(self: &Arc<Self>) {
-		let watcher = self.watcher();
+		let watcher = self.fanout.spawn(WatchMedia::new(self));
 		self.watcher.lock().expect("watcher lock poisoned").media = Some(watcher);
 	}
 
@@ -1044,7 +917,7 @@ impl Rendition {
 		watcher.idle.take();
 		watcher.requests += 1;
 		if watcher.media.is_none() && !watcher.stopped {
-			watcher.media = Some(self.watcher());
+			watcher.media = Some(self.fanout.spawn(WatchMedia::new(self)));
 		}
 		Demand(Some(self.clone()))
 	}
@@ -1391,12 +1264,6 @@ impl Rendition {
 		self.live.poll_listed(waiter)
 	}
 
-	/// The oldest and newest segments this identity lists, registering `waiter` to wake when that
-	/// changes.
-	pub(crate) fn poll_listed(&self, waiter: &kio::Waiter) -> Option<(u64, u64)> {
-		self.live.poll_span(waiter)
-	}
-
 	/// End the window if the bound sibling ended, registering `waiter` to wake when it does, and
 	/// return the binding this rendition's media is fetched through now.
 	pub(crate) fn poll_media(&self, waiter: &kio::Waiter) -> Arc<moq_mux::Binding> {
@@ -1432,9 +1299,6 @@ impl Rendition {
 		if snapshot.segments.is_empty() && !snapshot.finished {
 			return Ok(None);
 		}
-		if self.kind == Kind::Text {
-			return Ok(Some(super::render_media(&snapshot, Format::WebVtt, query)));
-		}
 		// A predecessor's segment maps its own init, `""` while that is not built.
 		if snapshot.segments.iter().any(|s| s.map.as_deref() == Some("")) {
 			return Ok(None);
@@ -1449,11 +1313,7 @@ impl Rendition {
 			},
 			false => String::new(),
 		};
-		Ok(Some(super::render_media(
-			&snapshot,
-			Format::Cmaf { init: &init },
-			query,
-		)))
+		Ok(Some(super::render_media(&snapshot, &init, query)))
 	}
 
 	/// Wait until the media playlist is servable, then render it: at least one segment is
@@ -1636,13 +1496,8 @@ impl Rendition {
 		if let Some(err) = self.failure(&window) {
 			return Err(err);
 		}
-		// A WebVTT segment stands alone, without an init.
-		let init = match self.kind {
-			Kind::Text => None,
-			Kind::Video | Kind::Audio => match self.built_init(&run) {
-				Some(init) => Some(init.hash.clone()),
-				None => return Ok(None),
-			},
+		let Some(init) = self.built_init(&run) else {
+			return Ok(None);
 		};
 		let ended = window.ended;
 		let segments = window
@@ -1662,7 +1517,6 @@ impl Rendition {
 		let (framerate, sample_rate, channel_count) = match &self.config {
 			Config::Video(_) => (self.framerate(), None, None),
 			Config::Audio(config) => (None, Some(config.sample_rate), Some(config.channel_count)),
-			Config::Text(_) => (None, None, None),
 		};
 		Ok(Some(mpd::Representation {
 			name: self.name.clone(),
@@ -1678,9 +1532,7 @@ impl Rendition {
 			segments,
 			ended,
 			tag: self.tag.to_string(),
-			init,
-			lang: self.text_config().and_then(|config| config.lang.clone()),
-			caption: self.is_caption(),
+			init: init.hash.clone(),
 			generation: run.generation.clone(),
 		}))
 	}
@@ -1716,7 +1568,6 @@ impl Rendition {
 		Ok(match &self.config {
 			Config::Video(config) => Muxer::video(config)?,
 			Config::Audio(config) => Muxer::audio(config)?,
-			Config::Text(_) => return Err(moq_mux::Error::UnsupportedMode("text has no CMAF init".to_string()).into()),
 		})
 	}
 
@@ -1741,10 +1592,6 @@ impl Rendition {
 	/// media remains usable after its broadcast ends or is replaced; replacement media is never
 	/// read.
 	pub async fn init(&self, hash: &str) -> Result<Option<Bytes>> {
-		// A WebVTT segment stands alone.
-		if self.kind == Kind::Text {
-			return Ok(None);
-		}
 		// A predecessor's segments still listed map its init, which was built before any playlist
 		// listed them (see `media_playlist`), so it is served without building this identity's.
 		// Only the identity supplying the bytes is authorized: a denied one leaves them to this
@@ -1771,9 +1618,6 @@ impl Rendition {
 	/// `run`'s init if it is already built, or can be without media: an out-of-band codec
 	/// builds its init straight from the catalog.
 	fn built_init(&self, run: &Run) -> Option<Arc<Init>> {
-		if self.kind == Kind::Text {
-			return None;
-		}
 		if let Some(init) = &run.init {
 			return Some(init.clone());
 		}
@@ -1799,9 +1643,6 @@ impl Rendition {
 	/// The build never holds the rendition itself, and ends when the rendition drops, so
 	/// one stuck on an open group cannot keep a torn-down export's state alive.
 	pub(crate) fn start_init(self: &Arc<Self>) {
-		if self.kind == Kind::Text {
-			return;
-		}
 		let Ok(binding) = self.authorize() else {
 			return;
 		};
@@ -1987,8 +1828,6 @@ enum Fetching {
 		/// Where the newest group read ends, as its GROUP_END says.
 		declared: Option<moq_net::Timestamp>,
 	},
-	/// Decoding a text row's cues.
-	Text(Box<text::Read>),
 	Done,
 }
 
@@ -2021,34 +1860,14 @@ impl Fetch {
 
 	/// The row's CMAF fragment, or `None` when it is a stop or its media is gone.
 	pub(crate) fn poll(&mut self, rendition: &Rendition, waiter: &kio::Waiter) -> Poll<Result<Option<Bytes>>> {
-		let result = match rendition.kind {
-			Kind::Text => ready!(self.poll_text(rendition, waiter)),
-			Kind::Video | Kind::Audio => ready!(self.poll_fragment(rendition, waiter)),
-		};
+		let result = ready!(self.poll_fragment(rendition, waiter));
 		self.state = Fetching::Done;
 		Poll::Ready(result)
-	}
-
-	/// The text row's WebVTT segment.
-	fn poll_text(&mut self, rendition: &Rendition, waiter: &kio::Waiter) -> Poll<Result<Option<Bytes>>> {
-		if !matches!(self.state, Fetching::Text(_)) {
-			self.state = Fetching::Text(Box::default());
-		}
-		let Fetching::Text(read) = &mut self.state else {
-			unreachable!("set above");
-		};
-		read.poll(rendition, &self.row, waiter)
 	}
 
 	/// The bytes a [`sizing`](Self::sizing) fetch's groups carry, without decoding them, or
 	/// `None` when it is a stop or its media is gone. Keeps no segment-wide accumulation.
 	pub(crate) fn poll_size(&mut self, rendition: &Rendition, waiter: &kio::Waiter) -> Poll<Result<Option<usize>>> {
-		// A text segment is a few cues: its size is that of the segment itself.
-		if rendition.kind == Kind::Text {
-			let result = ready!(self.poll_text(rendition, waiter)).map(|segment| segment.map(|segment| segment.len()));
-			self.state = Fetching::Done;
-			return Poll::Ready(result);
-		}
 		let result = ready!(self.poll_groups(rendition, waiter)).map(|read| {
 			let size = self.sizing.as_ref().expect("a sizing fetch");
 			(read && size.frames > 0).then_some(size.bytes)
@@ -2195,7 +2014,6 @@ impl Fetch {
 					);
 					return Poll::Ready(Ok(false));
 				}
-				Fetching::Text(_) => unreachable!("a text fetch reads no media groups"),
 				Fetching::Done => panic!("polled a finished segment fetch"),
 			}
 		}
@@ -2242,9 +2060,6 @@ impl Loading {
 			match self {
 				Self::Start => {
 					let binding = rendition.authorize()?;
-					if rendition.kind == Kind::Text {
-						return Poll::Ready(Ok(None));
-					}
 					// A transmuxed segment can cache the init while another bootstrap holds
 					// `building`, blocked on an unfinished group.
 					if let Some(init) = rendition.run().init {
@@ -2333,9 +2148,6 @@ impl Playlist {
 					ready!(rendition.poll_playable(waiter));
 					// A failed media track may never supply the keyframe an inline init waits for.
 					rendition.check()?;
-					if rendition.kind == Kind::Text {
-						return Poll::Ready(rendition.media_playlist(query));
-					}
 					// Build the inits the listed segments map. An inline-codec init needs a keyframe
 					// group fetched first. Building it caches, so the player's follow-up GET of the
 					// init is free.
@@ -3234,7 +3046,6 @@ fn row(rendition: &Rendition, slot: grid::Slot, broken: bool) -> segments::Row {
 		// Listed once a later segment started or the track ended, so its groups are all complete.
 		complete: !stop,
 		content: content.map(super::span),
-		frames: None,
 	}
 }
 
@@ -3744,7 +3555,6 @@ mod tests {
 			stop: false,
 			complete: true,
 			content: None,
-			frames: None,
 		};
 		let segment = rendition.fetch(&row);
 		tokio::pin!(segment);

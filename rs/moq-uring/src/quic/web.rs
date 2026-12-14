@@ -293,8 +293,7 @@ impl Request {
 		}
 		let mut buf = Vec::new();
 		response.to_proto().encode(&mut buf).map_err(Error::connect)?;
-		write_all(&mut self.send, &buf).await?;
-		let send = self.send.finish();
+		let send = self.send.finish_with(&buf[..]).await?;
 
 		// The guard stays armed across the wait below. Cancelling this future
 		// mid-grace would otherwise skip the deliberate close and leak the
@@ -894,7 +893,7 @@ fn close(conn: &Connection, web: Option<&Rc<Web>>, code: u32, reason: &str) {
 			}
 			if let Some(Closing::Writing(stream)) = &mut closing {
 				while frame.has_remaining() {
-					match stream.poll_write_buf(waiter, &mut frame) {
+					match stream.poll_write_fin(waiter, &mut frame) {
 						Poll::Ready(Ok(_)) => {}
 						// The stream is unusable, so the connection close below
 						// is all the peer is going to get.

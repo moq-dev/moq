@@ -272,6 +272,7 @@ mod tests {
 	/// a description str0m still parses, and an uncapped one carries no bandwidth line.
 	#[tokio::test]
 	async fn a_capped_answer_carries_tias() {
+		kio::clock::host_time(); // real sockets
 		let server = Server::bind("127.0.0.1:0".parse().unwrap(), crate::server::Config::default())
 			.await
 			.unwrap();
@@ -294,6 +295,7 @@ mod tests {
 	/// forward another public port to the bound one; a port of 0 takes the bound port.
 	#[tokio::test]
 	async fn an_advertised_candidate_keeps_its_port() {
+		kio::clock::host_time(); // real sockets
 		let config = crate::server::Config {
 			ice_candidates: vec!["203.0.113.1:5000".parse().unwrap(), "[2001:db8::1]:0".parse().unwrap()],
 		};
@@ -353,6 +355,7 @@ mod tests {
 	/// it leaves.
 	#[tokio::test]
 	async fn a_reconnect_replaces_the_stale_session() {
+		kio::clock::host_time(); // real sockets
 		let server = Server::bind("127.0.0.1:0".parse().unwrap(), crate::server::Config::default())
 			.await
 			.unwrap();

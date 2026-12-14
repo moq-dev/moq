@@ -112,10 +112,11 @@ async fn replay_in(ops: &[Op]) -> Option<Result<(), &'static str>> {
 		.unwrap();
 	broadcast.announce().unwrap();
 	let subscriber = origin(2);
-	let (client, server) = crate::transport::memory::pair(crate::transport::memory::Config {
-		protocol: Some(version.alpn().to_string()),
-		latency: LATENCY,
-		..Default::default()
+	let (client, server) = crate::transport::memory::pair({
+		let mut config = crate::transport::memory::Config::default();
+		config.protocol = Some(version.alpn().to_string());
+		config.latency = LATENCY;
+		config
 	});
 	let dial = crate::Client::new()
 		.with_versions(version.into())
@@ -326,7 +327,7 @@ fn the_reader_gets_every_start() {
 	match kla::checker(init).check() {
 		Ok(stats) => assert!(stats.distinct > 500, "{stats:?}"),
 		Err(kla::Error::Violation(violation)) => {
-			let ops: Vec<Op> = violation.trace.steps.iter().map(|step| step.event).collect();
+			let ops = &violation.trace.events;
 			panic!("{} after {ops:?}", violation.rule);
 		}
 		Err(err) => panic!("{err:?}"),

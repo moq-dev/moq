@@ -118,7 +118,7 @@ origin (`route/node.rs`, about line 816), and `ways` (`relay.rs`, about line
 GOAWAY in a 30-relay full mesh relanes every broadcast at about 29 route
 evaluations each, under the node mutex. Log and relane only when a
 broadcast's chosen route or its standby moves, but keep every usable route
-available to the front: [route-health failover](/quest/m3/route-health/failover.md)
+available to the front: the route-health standby (`model::standby`)
 needs the alternates, so change what is emitted, not what is held. Sweep
 `routes/drain` and `routes/reopen/spare` over mesh degree and broadcasts
 before and after.

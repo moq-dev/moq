@@ -83,6 +83,7 @@ harness_env() {
 # installs the teardown trap; every other function needs this called first.
 harness_begin() {
     local name="$1" rerun="${2:-}"
+    HARNESS_CURSOR=""
 
     # Runs live in the checkout, so a kept run goes away with its worktree and the
     # binaries staged into it never fill a shared or tmpfs TMPDIR.
@@ -152,89 +153,55 @@ harness_port_root() {
     echo "$root"
 }
 
-# True when PORT is a number a test can bind: `harness_valid_port <port>`.
-#
-# The reservation is a directory named after the port, so this guards the
-# filesystem as much as the socket: an unchecked `../../name` would create a
-# directory outside the reservation root that teardown then removes.
-harness_valid_port() {
-    local port="$1"
-    [[ "$port" =~ ^[1-9][0-9]*$ ]] && ((${#port} <= 5)) && ((port >= 1024 && port <= 65535))
+# Stage once on first use. A later Cargo build or cache cleanup can replace
+# the target path while we still need the helper to reap children on exit.
+harness_xtask() {
+    local binary
+    if [[ ! -x "$HARNESS_RUN/xtask" ]]; then
+        binary=$("$HARNESS_LIB/../../sh/xtask") || return
+        harness_stage xtask "$binary" || return
+    fi
+    HARNESS_XTASK="$HARNESS_RUN/xtask"
 }
 
-# Reserve a port for this run, held until it exits, and set HARNESS_PORT.
-#
-# `harness_port <label> [wanted]`. With `wanted` that exact port is taken or the
-# call fails, which is what an explicit INTEROP_PORT asks for; without it
-# the search walks up from HARNESS_PORT_BASE.
-#
-# The answer lands in a variable rather than on stdout because `$(harness_port)`
-# would run it in a subshell, where the reservation it just took is recorded into
-# a copy of the table and never released by the run that owns it.
-#
-# Holding the reservation for the run's lifetime is the difference from probing:
-# a probe that finds a port free has already released it by the time the relay
-# binds, so two runs that probe together pick the same number. An advisory lock
-# serializes replacement, and a populated claim is renamed into place atomically.
-# shellcheck disable=SC2034  # HARNESS_PORT is the result, read by the caller
-harness_port() {
-    local label="$1" wanted="${2:-}"
-    local root port last status
+# Keep results in the owning shell so EXIT also releases a whole batch.
+harness_ports() {
+    local label="$1" count="$2" wanted="${3:-}" root result port
+    harness_xtask || return
+    local -a args=()
     root=$(harness_port_root)
-    # Only the reservation root needs private permissions, not its parents.
+    [[ "$root" == /* ]] || root="$PWD/$root"
     # shellcheck disable=SC2174
-    mkdir -m 700 -p "$root"
+    mkdir -m 700 -p "$root" || return
     if [[ -L "$root" || ! -O "$root" ]]; then
         echo "error: port reservation root must be owned by this user and not a symlink: $root" >&2
         return 2
     fi
-
     if [[ -n "$wanted" ]]; then
-        harness_valid_port "$wanted" || {
+        [[ "$wanted" =~ ^[1-9][0-9]{3,4}$ ]] || {
             echo "error: port for $label must be 1024..65535 (got '$wanted')" >&2
             return 1
         }
-        if harness_port_take "$root" "$wanted"; then
-            HARNESS_PORT="$wanted"
-            return 0
-        else
-            status=$?
-        fi
-        if ((status == 1)); then
-            echo "error: port $wanted ($label) is held by another run; see $root/$wanted" >&2
-            return 1
-        fi
-        return "$status"
+        args+=(--wanted "$wanted")
+    else
+        args+=(--base "${HARNESS_PORT_BASE:-4500}")
+        [[ -z "$HARNESS_CURSOR" ]] || args+=(--cursor "$HARNESS_CURSOR")
     fi
-
-    port="${HARNESS_PORT_BASE:-4500}"
-    # A base outside the port range would hand out numbers no socket can bind, and
-    # the run would report it much later as a relay that never became ready.
-    harness_valid_port "$port" || {
-        echo "error: HARNESS_PORT_BASE must be 1024..65535 (got '$port')" >&2
+    result=$("$HARNESS_XTASK" harness reserve "$root" "$$" "$HARNESS_RUN" "$count" "${args[@]}") || {
+        echo "error: could not reserve ports for $label" >&2
         return 1
     }
-    last=$((port + 500))
-    ((last <= 65535)) || last=65535
-    while ((port <= last)); do
-        if harness_port_take "$root" "$port"; then
-            HARNESS_PORT="$port"
-            return 0
-        else
-            status=$?
-        fi
-        ((status == 1)) || return "$status"
-        port=$((port + 1))
-    done
-    echo "error: no free port for $label in ${HARNESS_PORT_BASE:-4500}..$last (see $root)" >&2
-    return 1
+    HARNESS_BATCH=()
+    while IFS= read -r port; do
+        HARNESS_BATCH+=("$port")
+        HARNESS_PORTS+=("$root/$port")
+        HARNESS_PORT=$port
+    done <<<"$result"
+    HARNESS_CURSOR=$(((HARNESS_PORT + 1) % 65536))
 }
 
-# Claim one port. Private; `harness_port` is the entry point.
-harness_port_take() {
-    local root="$1" port="$2"
-    harness_locked "$root/.lock-$port" "$HARNESS_LIB/reserve.sh" "$root" "$port" "$$" "$HARNESS_RUN" || return $?
-    HARNESS_PORTS+=("$root/$port")
+harness_port() {
+    harness_ports "$1" 1 "${2:-}"
 }
 
 # Run CMD holding an exclusive advisory lock on FILE: `harness_locked <file> <cmd...>`.
@@ -262,33 +229,10 @@ harness_endpoint() {
     echo "endpoint: $label $url"
 }
 
-# Poll URL until it answers, up to SECONDS: `harness_ready <url> [seconds] [pid]`.
-# Tight interval on purpose; a relay binds in about 130ms, so a half-second tick
-# spends most of the wait asleep.
-#
-# With PID, the process that is supposed to be answering. A URL that answers
-# while that process is gone is somebody else's server on our port, and the run
-# would otherwise go on to test whatever binary that is; a process that has
-# already exited will never bind, so waiting out the budget only delays the
-# report of a bind that failed.
+# Wait for HTTP readiness and verify the listening process when supplied.
 harness_ready() {
-    local url="$1" seconds="${2:-30}" pid="${3:-}" deadline remaining
-    deadline=$((SECONDS + seconds))
-    while ((SECONDS < deadline)); do
-        remaining=$((deadline - SECONDS))
-        if harness_probe "$url" "$remaining"; then
-            if [[ -n "$pid" ]] && harness_exited "$pid"; then
-                echo "error: $url answered, but the process this run started is gone" >&2
-                return 1
-            fi
-            return 0
-        fi
-        if [[ -n "$pid" ]] && harness_exited "$pid"; then
-            return 1
-        fi
-        sleep 0.05
-    done
-    return 1
+    harness_xtask || return
+    "$HARNESS_XTASK" harness wait "$1" "${2:-30}" ${3:+"$3"}
 }
 
 # Probe one URL without letting a connected but unresponsive peer block forever.
@@ -329,6 +273,10 @@ harness_exited() {
 harness_spawn() {
     local label="$1" log="$2"
     shift 2
+    harness_xtask || return
+    if ! declare -F "$1" >/dev/null; then
+        set -- "$HARNESS_XTASK" harness spawn -- "$@"
+    fi
     set -m
     if [[ "$log" == "-" ]]; then
         "$@" </dev/null &
@@ -368,7 +316,7 @@ harness_index() {
 harness_wait() {
     local pid="$1" status=0 i
     wait "$pid" || status=$?
-    kill -KILL -- -"$pid" 2>/dev/null || true
+    "$HARNESS_XTASK" harness stop "$pid" --force 2>/dev/null || true
     if i=$(harness_index "$pid"); then
         HARNESS_STATES[i]="done"
     fi
@@ -387,7 +335,7 @@ harness_reap() {
     [[ "${HARNESS_STATES[$i]}" == live ]] || return 0
     # The group first, so grandchildren go with it; the bare PID is the fallback
     # for a job that somehow never became a group leader.
-    kill -KILL -- -"$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+    "$HARNESS_XTASK" harness stop "$pid" --force 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
     HARNESS_STATES[i]="done"
 }
@@ -451,7 +399,7 @@ PY
 # spawned or a port was ever reserved.
 harness_finish() {
     local status=${1:-$?}
-    local reservation i
+    local i
     trap - EXIT INT TERM
 
     # Name what is about to be force-reaped when the run is failing, so a hung
@@ -466,9 +414,9 @@ harness_finish() {
 
     harness_reap_all
 
-    for reservation in ${HARNESS_PORTS[@]+"${HARNESS_PORTS[@]}"}; do
-        rm -rf "$reservation"
-    done
+    if ((${#HARNESS_PORTS[@]})); then
+        "$HARNESS_XTASK" harness release "$HARNESS_RUN" "${HARNESS_PORTS[@]}" || status=1
+    fi
     HARNESS_PORTS=()
 
     [[ -n "$HARNESS_RUN" ]] || return "$status"

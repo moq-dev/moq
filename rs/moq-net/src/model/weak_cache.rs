@@ -8,7 +8,7 @@ use super::ordered::Ordered;
 ///
 /// Implemented by the weak consumer handles cached for dynamic dedup
 /// ([`super::broadcast::WeakConsumer`], [`super::track::TrackWeak`]).
-pub(super) trait WeakEntry {
+pub(crate) trait WeakEntry {
 	/// True once the underlying channel has closed (every producer dropped).
 	fn is_closed(&self) -> bool;
 
@@ -24,7 +24,7 @@ const GC_PROBE: usize = 2;
 /// Each handle has one slot: keyed removal unlinks it immediately, including when
 /// no later operation arrives. Inserts and owner removals also probe a bounded
 /// window, so closed one-shot keys do not accumulate or require a whole-table scan.
-pub(super) struct WeakCache<K, V> {
+pub(crate) struct WeakCache<K, V> {
 	// Preserve the standard map's hasher for peer-chosen names.
 	map: Ordered<K, V, RandomState>,
 }

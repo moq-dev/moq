@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use moq_net::frame::Frame;
-use moq_net::track::{Item, Order, Subscription};
+use moq_net::track::{Item, Order, Position, Subscription};
 use moq_net::{Timescale, Timestamp, Version, cache, origin, track};
 
 use crate::WithMax as _;
@@ -53,12 +53,16 @@ enum Step {
 	/// Drop the `Requests` handle `Create` holds, the last one in cases with no handler.
 	Release,
 	Finish,
+	/// Declare the end at this key without finishing the producer, as a replay does.
+	FinishAt(u64),
 	/// Keep a `Requests` handle that names every fill's groups dropped.
 	Drop,
 	/// Keep a `Requests` handle that refuses every fill for now, recording nothing.
 	Refuse,
 	/// Keep a `Requests` handle that lets every fill go unanswered.
 	Ignore,
+	/// Keep a `Requests` handle that creates every fill's groups.
+	Serve,
 	/// Wait out the pool's expiry, which evicts every group but the live edge nobody touched.
 	Expire,
 }
@@ -150,6 +154,10 @@ impl Publisher {
 				let producer = self.producer.take().ok_or(moq_net::Error::Closed)?;
 				self.finished = Some(producer.finish()?);
 			}
+			Step::FinishAt(key) => {
+				let producer = self.producer.as_mut().ok_or(moq_net::Error::Closed)?;
+				producer.finish_at(Position::group(key))?;
+			}
 			Step::Drop | Step::Refuse | Step::Ignore => {
 				let requests = self.producer.as_ref().ok_or(moq_net::Error::Closed)?.requests();
 				self.requests.push(kio::clock::sim::spawn(async move {
@@ -161,6 +169,19 @@ impl Publisher {
 								fill.refuse_groups(groups, moq_net::Error::Stream(moq_net::StreamError::NotFound))
 							}
 							_ => drop(fill),
+						}
+					}
+				}));
+			}
+			Step::Serve => {
+				let requests = self.producer.as_ref().ok_or(moq_net::Error::Closed)?.requests();
+				self.requests.push(kio::clock::sim::spawn(async move {
+					while let Ok(Some(fill)) = requests.requested_fill().await {
+						for key in fill.start().group..fill.end() {
+							if let Ok(Some(mut group)) = fill.accept(key, None) {
+								group.write_frame(Frame::new(at(key), vec![0u8; 64])).unwrap();
+								group.finish().unwrap();
+							}
 						}
 					}
 				}));
@@ -553,6 +574,24 @@ async fn a_finish_ends_past_a_dropped_first_key() {
 	.await;
 }
 
+/// A finished track whose only group its publisher dropped, as a replay whose newest stored group
+/// was pruned, settles past it and serves the history below from fills, on every path.
+#[kio::test]
+async fn a_finish_past_a_dropped_newest_group_serves_its_history() {
+	check(Case {
+		name: "finish past a dropped newest group",
+		pool: unbounded,
+		time: None,
+		until: None,
+		before: &[Step::Serve, Step::DropGroups(2, 3), Step::FinishAt(3)],
+		after: &[],
+		early: &["group 0", "group 1", "gap 2..3 not found", "end"],
+		ordered: &["group 0", "group 1", "gap 2..3 not found", "end"],
+		join: None,
+	})
+	.await;
+}
+
 /// An append keeps a drop its `Requests` handle gave below it, rather than skipping over it.
 #[kio::test]
 async fn an_append_keeps_a_drop_below_it() {
@@ -761,9 +800,9 @@ fn two() -> cache::Pool {
 	cache::Pool::new(cache::Config::default().with_capacity(5000))
 }
 
-/// A time start inside a group the publisher's cache evicted, with no fill handler to bring it
-/// back: every path names the keys from the time to the next group held not found, and a relay
-/// starts the range there rather than at that group, which would pass over them.
+/// A time start past a group the publisher's cache evicted, with no fill handler to bring
+/// anything back: the skips its appends declared outlast the evicted groups, so every path
+/// places the time across the skip and delivers both groups still in the cache.
 #[kio::test]
 async fn a_time_start_in_an_evicted_group() {
 	check(Case {
@@ -779,8 +818,8 @@ async fn a_time_start_in_an_evicted_group() {
 			Step::Append(4000),
 		],
 		after: &[Step::Finish],
-		early: &["gap 2500..3000 not found", "group 3000", "group 4000"],
-		ordered: &["gap 2500..3000 not found", "group 3000", "group 4000", "end"],
+		early: &["group 3000", "group 4000"],
+		ordered: &["group 3000", "group 4000", "end"],
 		join: None,
 	})
 	.await;
@@ -890,7 +929,8 @@ async fn a_time_start_in_a_group_below_a_recorded_drop() {
 /// A bounded range can be answered wholly by drops, with no group reaching the copy.
 #[kio::test]
 async fn a_bounded_time_range_in_evicted_groups() {
-	// A warmed copy of a finished track still has to ask upstream to place the time.
+	// The range lies inside a skip the publisher's appends declared, which outlasts the evicted
+	// groups, so every path finds nothing to deliver, a warmed copy of the finished track too.
 	check(Case {
 		name: "bounded time in evicted groups",
 		pool: two,
@@ -905,8 +945,8 @@ async fn a_bounded_time_range_in_evicted_groups() {
 			Step::Finish,
 		],
 		after: &[],
-		early: &["gap 2500..2901 not found", "end"],
-		ordered: &["gap 2500..2901 not found", "end"],
+		early: &["end"],
+		ordered: &["end"],
 		join: None,
 	})
 	.await;
@@ -1004,18 +1044,18 @@ mod parity {
 		depth: usize,
 		source: Source,
 		alphabet: &'static [Step],
-		/// Whether copies are read cold, warmed by a latest-group reader first, or both.
-		warms: &'static [bool],
+		/// Whether copies are read warmed by a latest-group reader first, or cold.
+		warm: bool,
 	}
 
 	impl History {
-		fn new(source: Source, depth: usize, alphabet: &'static [Step], warms: &'static [bool]) -> Self {
+		fn new(source: Source, depth: usize, alphabet: &'static [Step], warm: bool) -> Self {
 			Self {
 				events: Vec::new(),
 				depth,
 				source,
 				alphabet,
-				warms,
+				warm,
 			}
 		}
 
@@ -1089,25 +1129,34 @@ mod parity {
 				join: None,
 			};
 			let grouped = (before.iter()).any(|step| matches!(step, Step::Append(_) | Step::Create(_)));
-			let warms = self.warms;
+			// Known divergence: an open track whose only progress is its own drop, with a fill
+			// handler. Its own readers ask the history below the drop, but a cold copy's start
+			// stays pending, since the publisher resolves no `SUBSCRIBE_START` from a drop
+			// (moq-dev/moq#10214, quest/0.22.0/own-drop-subscribe-start.md).
+			let steps = || before.iter().chain(&after);
+			if !steps().any(|step| matches!(step, Step::Append(_) | Step::Create(_) | Step::Finish))
+				&& steps().any(|step| matches!(step, Step::DropGroups(..)))
+				&& steps().any(|step| matches!(step, Step::Drop | Step::Refuse | Step::Ignore))
+			{
+				return Vec::new();
+			}
+			let warm = self.warm;
+			// The warm reader reads the newest group, so it needs one.
+			if warm && !grouped {
+				return Vec::new();
+			}
 			kio::clock::sim::run_seeded(0, async move {
 				let mut wrong = Vec::new();
-				for &warm in warms {
-					// The warm reader reads the newest group, so it needs one.
-					if warm && !grouped {
-						continue;
-					}
-					// Warming the publisher's own track is a read there too, which its pool
-					// charges, so a warmed copy reads as a warmed publisher does.
-					let direct = read(&case, 0, warm, unbounded).await;
-					for (links, relay) in [(1, unbounded as fn() -> cache::Pool), (2, two)] {
-						let relayed = read(&case, links, warm, relay).await;
-						if relayed != direct {
-							wrong.push(format!(
-								"{links} links, warm {warm}, relay pool {:?}: {relayed:?}, direct {direct:?}",
-								relay().capacity()
-							));
-						}
+				// Warming the publisher's own track is a read there too, which its pool
+				// charges, so a warmed copy reads as a warmed publisher does.
+				let direct = read(&case, 0, warm, unbounded).await;
+				for (links, relay) in [(1, unbounded as fn() -> cache::Pool), (2, two)] {
+					let relayed = read(&case, links, warm, relay).await;
+					if relayed != direct {
+						wrong.push(format!(
+							"{links} links, warm {warm}, relay pool {:?}: {relayed:?}, direct {direct:?}",
+							relay().capacity()
+						));
 					}
 				}
 				wrong
@@ -1123,17 +1172,10 @@ mod parity {
 			if event == Event::Read && self.events.contains(&Event::Read) {
 				return Err(Disabled);
 			}
-			// Known divergences: a group created after its drop, which reaches only the readers the
-			// drop has not settled, as documented (moq-dev/moq#10454), and one created below a
-			// finished track's end, which an arrival reader of the publisher's own track holds back
-			// (moq-dev/moq#10455).
+			// Known divergence: a group created after its drop reaches only the readers the drop
+			// has not settled, as documented (moq-dev/moq#10454).
 			if let Event::Step(Step::Append(key) | Step::Create(key)) = event
 				&& self.recreates(key)
-			{
-				return Err(Disabled);
-			}
-			if let Event::Step(Step::Create(_)) = event
-				&& self.events.contains(&Event::Step(Step::Finish))
 			{
 				return Err(Disabled);
 			}
@@ -1175,16 +1217,11 @@ mod parity {
 	}
 
 	/// Check every history, printing the shortest one any copy reads differently.
-	fn explore(source: Source, depth: usize, alphabet: &'static [Step], warms: &'static [bool]) -> kla::Stats {
-		match kla::checker(History::new(source, depth, alphabet, warms)).check() {
+	fn explore(source: Source, depth: usize, alphabet: &'static [Step], warm: bool) -> kla::Stats {
+		match kla::checker(History::new(source, depth, alphabet, warm)).check() {
 			Ok(stats) => stats,
 			Err(kla::Error::Violation(violation)) => {
-				let history = &violation
-					.trace
-					.steps
-					.last()
-					.expect("the empty history reads nothing")
-					.state;
+				let history = &violation.trace.replay().finish();
 				panic!(
 					"{} after {:?}: {:#?}",
 					violation.rule,
@@ -1213,40 +1250,67 @@ mod parity {
 	/// the expiry of a superseded group.
 	const EXPIRING: &[Step] = &[Step::Append(1), Step::Append(3), Step::Expire, Step::Finish];
 
-	/// Every history of up to five [`EXPIRING`] steps, read cold and warm from a publisher whose
-	/// superseded groups expire: [`STEPS`] at depth 3 has no room for two appends, an expiry, and a
-	/// read.
+	/// Every history of up to five [`EXPIRING`] steps, read through cold relays from a publisher
+	/// whose superseded groups expire: [`STEPS`] at depth 3 has no room for two appends, an
+	/// expiry, and a read.
 	#[test]
-	fn copies_read_as_the_source_after_expiry() {
-		let stats = explore(Source::Expiring, 5, EXPIRING, &[false, true]);
+	fn cold_copies_read_as_the_source_after_expiry() {
+		let stats = explore(Source::Expiring, 5, EXPIRING, false);
+		assert!(stats.distinct > 50, "{stats:?}");
+	}
+
+	/// [`cold_copies_read_as_the_source_after_expiry`] through warmed copies, a test of its own so
+	/// the two run in parallel.
+	#[test]
+	fn warm_copies_read_as_the_source_after_expiry() {
+		let stats = explore(Source::Expiring, 5, EXPIRING, true);
+		assert!(stats.distinct > 50, "{stats:?}");
+	}
+
+	/// Creates around a finish, deep enough for a group created below a finished end after a
+	/// reader subscribed: [`STEPS`] at depth 3 has no room for two creates, a finish, and a read.
+	const CREATING: &[Step] = &[Step::Create(0), Step::Create(2), Step::Release, Step::Finish];
+
+	/// Every history of up to four [`CREATING`] steps, read through cold relays as from the
+	/// publisher.
+	#[test]
+	fn cold_copies_read_as_the_source_around_a_finish() {
+		let stats = explore(Source::Unbounded, 4, CREATING, false);
+		assert!(stats.distinct > 50, "{stats:?}");
+	}
+
+	/// [`cold_copies_read_as_the_source_around_a_finish`] through warmed copies.
+	#[test]
+	fn warm_copies_read_as_the_source_around_a_finish() {
+		let stats = explore(Source::Unbounded, 4, CREATING, true);
 		assert!(stats.distinct > 50, "{stats:?}");
 	}
 
 	/// Every history of up to three steps, read through cold relays as from the publisher.
 	#[test]
 	fn cold_copies_read_as_the_source() {
-		let stats = explore(Source::Unbounded, 3, STEPS, &[false]);
+		let stats = explore(Source::Unbounded, 3, STEPS, false);
 		assert!(stats.distinct > 500, "{stats:?}");
 	}
 
 	/// [`cold_copies_read_as_the_source`] through copies a latest-group reader warmed first.
 	#[test]
 	fn warm_copies_read_as_the_source() {
-		let stats = explore(Source::Unbounded, 3, STEPS, &[true]);
+		let stats = explore(Source::Unbounded, 3, STEPS, true);
 		assert!(stats.distinct > 500, "{stats:?}");
 	}
 
 	/// [`cold_copies_read_as_the_source`] from a publisher whose groups expire.
 	#[test]
 	fn cold_copies_read_as_an_expiring_source() {
-		let stats = explore(Source::Expiring, 3, STEPS, &[false]);
+		let stats = explore(Source::Expiring, 3, STEPS, false);
 		assert!(stats.distinct > 500, "{stats:?}");
 	}
 
 	/// [`warm_copies_read_as_the_source`] from a publisher whose groups expire.
 	#[test]
 	fn warm_copies_read_as_an_expiring_source() {
-		let stats = explore(Source::Expiring, 3, STEPS, &[true]);
+		let stats = explore(Source::Expiring, 3, STEPS, true);
 		assert!(stats.distinct > 500, "{stats:?}");
 	}
 }

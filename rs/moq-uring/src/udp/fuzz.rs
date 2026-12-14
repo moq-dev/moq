@@ -1,4 +1,4 @@
-//! Test support, enabled by the `fuzz` feature: the `uring_cmsg` fuzz target body for
+//! Test support, enabled by the `_fuzz` feature: the `uring_cmsg` fuzz target body for
 //! `RecvMeta::parse`, the receive control-message walk, plus its seeds.
 //!
 //! The walk is the unsafe code a received datagram reaches: it steps through the kernel's control
@@ -22,7 +22,7 @@ use super::{Ecn, RecvMeta, Wall};
 /// One fuzz target body.
 pub type Target = fn(&[u8]);
 
-/// Every target, keyed by the name of its `fuzz_targets/<name>.rs` shim.
+/// Every target, keyed by the name of its `fuzz/fuzz_targets/moq-uring/<name>.rs` shim.
 pub const TARGETS: &[(&str, Target)] = &[("uring_cmsg", uring_cmsg)];
 
 /// `RecvMeta::parse` reads what the reference model reads from the well-formed messages, with

@@ -35,7 +35,7 @@ in sync at the latency you ask for.
 | `delay` | How far playback trails the live edge: `"auto"` (the default, sized from how late frames arrive, at most 10 s; see [audio jitter](/concept/audio-jitter)), a duration like `"300ms"`, or `"instant"` to paint video as it decodes, with no audio. |
 | `lookahead` | How far ahead of the live edge media may run; see [buffered playback](#buffered-playback). |
 | `stretch` | How far audio may trail the clock before it skips onto it: a duration like `"200ms"` (the default), or `"0"` to turn the time stretch off; see [catching up](#catching-up). |
-| `captions` | The caption track to show. |
+| `captions` | The caption track to show: any `vtt`, `utf8`, `transcript`, or `cea608` text rendition, such as the CC1 track an importer extracts from the video's CEA-608 captions. A `cea608` track keeps its caption state across pauses between captions only over moq-lite-07 or moq-transport, which declare the groups a pause skipped; over moq-lite-06 every pause reads as a loss, so the screen clears and roll-up captions start over. |
 | `visible` | Only download video while the element is on screen (or near it). |
 | `backend` | How the canvas is drawn; see [WebGPU or Canvas2D](#webgpu-or-canvas2d). `auto` (default), `webgpu`, or `2d`. |
 | `follow` | Follow the broadcast's announcements (default on): wait for one before subscribing, so a player can mount before the stream exists, and move to each restart. Off requests the name once. |
@@ -268,6 +268,19 @@ lookahead and `stretch`; a zero `stretch` still turns the stretch off:
 `lookahead` is not a jitter buffer: a live stream leaves it at zero and tunes
 `delay`, since playback only skips ahead once media sits more than
 `delay + lookahead` past the playhead.
+
+A nonzero `lookahead` joins audio, video, and captions `delay + lookahead`
+behind the newest frame, rather than `delay`, and subscribes oldest group first. A reply
+written in one burst before the player subscribes has its future-dated end as
+the newest frame, so it still plays from its opening as long as it fits in the
+lookahead, and the opening arrives before its live edge rather than after it.
+A track joined mid-stream starts up to `lookahead` behind its newest content. Live
+playback asks for the newest group first, which lets it skip a backlog after a
+stall. The order needs moq-lite-07 end to end; an older hop sends newest first.
+The order is a send preference: a relay serving both kinds of viewer at the
+same priority asks upstream for newest first wherever their ranges overlap, so
+a track with a mixed audience can reach a buffered viewer newest first too, and
+audio sorts the opening before decoding it.
 
 Durations need a unit; a bare number other than zero is rejected. From script,
 the `delay`, `lookahead`, and `stretch` properties take a `Duration` from

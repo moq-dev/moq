@@ -45,14 +45,14 @@ pub(super) enum Event {
 	/// still queued, then stop.
 	Ended,
 	Failed(String),
-	/// Audio resumed after a declared silence, starting at this media timestamp.
-	Utterance(Duration),
+	/// Audio resumed after a declared silence.
+	Utterance(moq_audio::playout::Utterance),
 	/// Received audio the player discarded rather than played to bound its
-	/// delay: skipped at the fast threshold, or refused by a full sink. `skip`
-	/// marks the first frame of a spell, one jump however many frames it spans.
+	/// delay: skipped at the fast threshold, or refused by a full sink. `skips`
+	/// counts the spells it started, each one jump however many frames it spans.
 	Trimmed {
 		audio: Duration,
-		skip: bool,
+		skips: u64,
 	},
 }
 
@@ -82,6 +82,7 @@ pub fn run(
 	// pick and open a video rendition.
 	let render = Arc::new(tokio::sync::SetOnce::new());
 	let (viewport, viewed) = tokio::sync::watch::channel(None);
+	let stop = tokio_util::sync::CancellationToken::new();
 
 	let media = tokio::spawn(
 		Media {
@@ -98,10 +99,11 @@ pub fn run(
 				render: render.clone(),
 			},
 			viewport: viewed,
+			stop: stop.clone(),
 		}
 		.run(),
 	);
-	let network = tokio::spawn(watch_network(network, proxy.clone()));
+	let network = tokio::spawn(watch_network(network, proxy.clone(), stop));
 	let signal = tokio::spawn({
 		let proxy = proxy.clone();
 		async move {
@@ -153,7 +155,12 @@ impl Output for Remote {
 	}
 }
 
-async fn watch_network(mut tasks: tokio::task::JoinSet<anyhow::Result<()>>, proxy: EventLoopProxy<Event>) {
+/// Report the first network task to end, cancelling `stop` before the rest drop with the origin.
+async fn watch_network(
+	mut tasks: tokio::task::JoinSet<anyhow::Result<()>>,
+	proxy: EventLoopProxy<Event>,
+	stop: tokio_util::sync::CancellationToken,
+) {
 	while let Some(result) = tasks.join_next().await {
 		let event = match result {
 			Ok(Ok(())) => Event::Finished,
@@ -162,6 +169,7 @@ async fn watch_network(mut tasks: tokio::task::JoinSet<anyhow::Result<()>>, prox
 			Err(err) => Event::Failed(format!("MoQ transport task failed: {err}")),
 		};
 		let _ = proxy.send_event(event);
+		stop.cancel();
 		return;
 	}
 }

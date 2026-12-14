@@ -43,7 +43,7 @@ features:
   - icon:
       src: /emoji/box.svg
     title: Cross-Platform
-    details: Libraries for Rust (native) and TypeScript (web), plus FFI bindings for C, Python, Kotlin, Swift, Go, and Dart. Integrations with ffmpeg, OBS, GStreamer, and more to come.
+    details: Libraries for Rust (native) and TypeScript (web), plus FFI bindings for C, Python, Kotlin, Swift, Go, and C++. Integrations with ffmpeg, OBS, GStreamer, and more to come.
 
   - icon:
       src: /emoji/battery.svg

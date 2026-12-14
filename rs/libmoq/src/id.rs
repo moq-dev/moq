@@ -41,11 +41,15 @@ impl<T> NonZeroSlab<T> {
 		}
 
 		loop {
-			let raw = next
-				.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
-					Some(if id == i32::MAX as u32 { 1 } else { id + 1 })
-				})
-				.unwrap();
+			let mut raw = next.load(Ordering::Relaxed);
+			while let Err(actual) = next.compare_exchange_weak(
+				raw,
+				if raw == i32::MAX as u32 { 1 } else { raw + 1 },
+				Ordering::Relaxed,
+				Ordering::Relaxed,
+			) {
+				raw = actual;
+			}
 			let id = Id::try_from(raw)?;
 			if let Entry::Vacant(entry) = self.map.entry(id) {
 				entry.insert(value);

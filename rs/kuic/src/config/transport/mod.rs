@@ -2,7 +2,7 @@
 
 use std::{
 	fmt,
-	num::{NonZeroU32, NonZeroU64},
+	num::{NonZeroU8, NonZeroU32, NonZeroU64},
 	sync::Arc,
 };
 
@@ -129,11 +129,21 @@ pub struct Config {
 	/// Defaults to `true`. When disabled, connections start with a 1200-byte UDP payload limit.
 	pub mtu_discovery: bool,
 
-	/// The acknowledgement frequency to request of the peer, or `None` (the default) to leave the
-	/// peer's own
+	/// Longest to hold back acknowledging an ACK-eliciting packet, which the peer adds to its
+	/// probe timeout, 50 ms by default
 	///
-	/// Ignored if the peer does not support the acknowledgement frequency QUIC extension. Even when
-	/// `None`, the local side still supports the extension.
+	/// Advertised in whole milliseconds as the `max_ack_delay` transport parameter, and the ACK
+	/// timer runs on the same truncated value. Must be at least 1 ms, the `min_ack_delay` this
+	/// side advertises, and under 16384 ms (RFC 9000 section 18.2). Once half of it has passed,
+	/// the pending ACK rides at the front of the next outgoing packet instead of waiting for
+	/// room left behind its STREAM frames. A peer's ACK_FREQUENCY frame overrides it.
+	pub max_ack_delay: Duration,
+
+	/// Test override for acknowledgement frequency, or `None` (the default) to adapt to the
+	/// data path's congestion window after initial Startup
+	///
+	/// Ignored if the peer does not support the acknowledgement frequency QUIC extension. The
+	/// local side always supports the extension.
 	pub(crate) ack_frequency: Option<ack_frequency::Config>,
 
 	/// The most receive timestamps to ask the peer for in each ACK, or `None` (the default) to ask
@@ -146,6 +156,26 @@ pub struct Config {
 
 	/// How to construct each connection's congestion controller, BBRv3 by default
 	pub congestion: Arc<dyn congestion::Factory + Send + Sync>,
+
+	/// The most paths a connection keeps at once, counting the one the handshake ran on, or `None`
+	/// (the default) to refuse multipath ([RFC 10069])
+	///
+	/// A connection negotiates multipath only when both ends set this, and then runs the many-path
+	/// route from authenticated handshake completion on; otherwise it sends exactly what it would
+	/// without. It needs non-empty local connection IDs and a TLS provider that protects packets
+	/// per path, and a client cannot also ask for receive timestamps. What a peer can make a
+	/// connection hold (paths, path IDs, connection IDs, retirements, per-path recovery state)
+	/// scales with this limit, whatever the peer sends.
+	///
+	/// A path holds its slot until it is freed, a few probe timeouts after it is abandoned, and no
+	/// slot is kept spare: with every slot held, opening one more fails with
+	/// [`Error::Limit`](crate::path::Error::Limit). Set 3 or more to open a replacement path while
+	/// an abandoned one drains beside the one that carries data. Crate-private until the public path API
+	/// lands: kuic's tests set it, and its benches through `fuzz::set_max_paths`, under the `fuzz`
+	/// and private `_multipath` features.
+	///
+	/// [RFC 10069]: https://www.rfc-editor.org/rfc/rfc10069
+	pub(crate) max_paths: Option<NonZeroU8>,
 
 	/// How unreliable datagrams are buffered
 	pub datagram: datagram::Config,
@@ -181,6 +211,11 @@ pub struct Config {
 	/// before they see them.
 	#[cfg(test)]
 	pub(crate) deterministic_packet_numbers: bool,
+
+	/// Build each connection on the many-path route from the start, rather than moving it there as
+	/// the handshake completes, for the test that checks both send the same
+	#[cfg(test)]
+	pub(crate) many_route: bool,
 }
 
 impl Config {
@@ -195,7 +230,21 @@ impl Config {
 		{
 			return Err(ConfigError::IdleTimeout);
 		}
+		if !(1..MAX_ACK_DELAY_LIMIT_MS).contains(&self.max_ack_delay.as_millis()) {
+			return Err(ConfigError::MaxAckDelay);
+		}
 		Ok(())
+	}
+
+	/// The `max_ack_delay` transport parameter, in whole milliseconds
+	pub(crate) fn max_ack_delay_millis(&self) -> VarInt {
+		VarInt::try_from(self.max_ack_delay.as_millis()).expect("validated")
+	}
+
+	/// How long the ACK timer holds back an acknowledgement: what the transport parameter
+	/// advertises, so the peer's probe timeout never fires before it
+	pub(crate) fn local_max_ack_delay(&self) -> Duration {
+		Duration::from_millis(self.max_ack_delay_millis().into_inner())
 	}
 
 	/// The stream limit for each direction
@@ -256,6 +305,23 @@ pub fn ping_interval(configured: Option<Duration>, idle_timeout: Option<Duration
 
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The default [`Config::max_ack_delay`]
+const DEFAULT_MAX_ACK_DELAY: Duration = Duration::from_millis(50);
+
+/// The exclusive upper bound on `max_ack_delay` in milliseconds (RFC 9000 section 18.2)
+const MAX_ACK_DELAY_LIMIT_MS: u128 = 1 << 14;
+
+/// The path limit every test config starts from: `KUIC_TEST_MAX_PATHS`, or none
+#[cfg(test)]
+fn test_max_paths() -> Option<NonZeroU8> {
+	static MAX_PATHS: std::sync::LazyLock<Option<NonZeroU8>> = std::sync::LazyLock::new(|| {
+		std::env::var("KUIC_TEST_MAX_PATHS")
+			.ok()
+			.map(|paths| paths.parse().expect("KUIC_TEST_MAX_PATHS is a path count"))
+	});
+	*MAX_PATHS
+}
+
 /// A limit on the wire, or its default when unset
 fn varint(limit: Option<NonZeroU64>, default: u64) -> VarInt {
 	VarInt::from_u64(limit.map_or(default, NonZeroU64::get)).expect("validated")
@@ -277,10 +343,17 @@ impl Default for Config {
 			min_mtu: INITIAL_MTU,
 			pad_to_mtu: false,
 			mtu_discovery: true,
+			max_ack_delay: DEFAULT_MAX_ACK_DELAY,
 			ack_frequency: None,
 			receive_timestamps: None,
 
 			congestion: Arc::new(congestion::bbr3::Config::default()),
+			#[cfg(not(test))]
+			max_paths: None,
+			// The suite runs a second time with both ends negotiating multipath (`just rs
+			// kuic-many`), so each test that does not set it also runs the many-path route
+			#[cfg(test)]
+			max_paths: test_max_paths(),
 
 			datagram: datagram::Config {
 				receive_buffer: Some(STREAM_RWND as usize),
@@ -294,6 +367,8 @@ impl Default for Config {
 			reset_stream_at: true,
 			#[cfg(test)]
 			deterministic_packet_numbers: false,
+			#[cfg(test)]
+			many_route: false,
 		}
 	}
 }
@@ -313,9 +388,11 @@ impl fmt::Debug for Config {
 			min_mtu,
 			pad_to_mtu,
 			mtu_discovery,
+			max_ack_delay,
 			ack_frequency,
 			receive_timestamps,
 			congestion: _,
+			max_paths,
 			datagram,
 			crypto_buffer_size,
 			allow_spin,
@@ -324,6 +401,8 @@ impl fmt::Debug for Config {
 			reset_stream_at,
 			#[cfg(test)]
 				deterministic_packet_numbers: _,
+			#[cfg(test)]
+				many_route: _,
 		} = self;
 		fmt.debug_struct("Config")
 			.field("limits", limits)
@@ -338,9 +417,11 @@ impl fmt::Debug for Config {
 			.field("min_mtu", min_mtu)
 			.field("pad_to_mtu", pad_to_mtu)
 			.field("mtu_discovery", mtu_discovery)
+			.field("max_ack_delay", max_ack_delay)
 			.field("ack_frequency", ack_frequency)
 			.field("receive_timestamps", receive_timestamps)
 			// congestion not debug
+			.field("max_paths", max_paths)
 			.field("datagram", datagram)
 			.field("crypto_buffer_size", crypto_buffer_size)
 			.field("allow_spin", allow_spin)
@@ -352,20 +433,4 @@ impl fmt::Debug for Config {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::LimitsError;
-
-	/// `None` is how to leave these unset; a zero would read as a setting it is not.
-	#[test]
-	fn validate_refuses_zero_timers() {
-		let config = Config {
-			idle_timeout: Some(Duration::ZERO),
-			..Config::default()
-		};
-		assert_eq!(config.validate(), Err(ConfigError::IdleTimeout));
-		let mut config = Config::default();
-		config.limits.ping_interval = Some(Duration::ZERO);
-		assert_eq!(config.validate(), Err(ConfigError::Limits(LimitsError::PingInterval)));
-	}
-}
+mod test;

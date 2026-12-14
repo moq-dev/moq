@@ -227,8 +227,9 @@ pub struct Jwk {
 	pub algorithm: Algorithm,
 
 	/// The permitted operations, defaulting to sign and verify when `key_ops` is absent
-	/// (optional per RFC 7517 section 4.3).
-	#[serde(rename = "key_ops", default = "sign_verify")]
+	/// (optional per RFC 7517 section 4.3). [`import`](Self::import) refuses an empty set, and
+	/// serializing one fails, so no file is written that would not load.
+	#[serde(rename = "key_ops", default = "sign_verify", serialize_with = "serialize_operations")]
 	pub operations: HashSet<KeyOperation>,
 
 	/// The key material.
@@ -256,6 +257,15 @@ fn sign_verify() -> HashSet<KeyOperation> {
 	[KeyOperation::Sign, KeyOperation::Verify].into()
 }
 
+fn serialize_operations<S: Serializer>(operations: &HashSet<KeyOperation>, serializer: S) -> Result<S::Ok, S::Error> {
+	if operations.is_empty() {
+		return Err(serde::ser::Error::custom(
+			"a key with no key_ops permits nothing and would not load",
+		));
+	}
+	operations.serialize(serializer)
+}
+
 /// Matches the minimum `@moq/auth` enforces, so a key that loads in one loads in the other.
 const MIN_OCT_SECRET_BYTES: usize = 32;
 
@@ -281,6 +291,11 @@ impl Jwk {
 	/// `validate` methods elsewhere in this crate check without converting.
 	pub fn import(self) -> crate::Result<Key> {
 		crate::crypto::init();
+
+		// An explicit `key_ops: []` permits nothing, so it is refused as `@moq/auth` refuses it.
+		if self.operations.is_empty() {
+			return Err(KeyError::VerifyUnsupported.into());
+		}
 
 		if let Some(scope) = &self.scope {
 			scope.validate()?;
@@ -817,8 +832,8 @@ mod tests {
 		assert!(Key::from_str(json).is_err());
 	}
 
-	#[test]
-	fn test_key_without_key_ops_defaults_sign_verify() {
+	#[kio::test]
+	async fn test_key_without_key_ops_defaults_sign_verify() {
 		let json = r#"{"kty":"oct","alg":"HS256","k":"Fp8kipWUJeUFqeSqWym_tRC_tyI8z-QpqopIGrbrD68","kid":"no-ops"}"#;
 		let key = Key::from_str(json).unwrap();
 
@@ -868,6 +883,27 @@ mod tests {
 		assert_eq!(secret.len(), 32);
 	}
 
+	/// A key that permits no operation loads in neither library.
+	#[test]
+	fn test_key_empty_key_ops_is_refused() {
+		let json = r#"{"kty":"oct","alg":"HS256","key_ops":[],"k":"Fp8kipWUJeUFqeSqWym_tRC_tyI8z-QpqopIGrbrD68"}"#;
+		assert!(Key::from_str(json).is_err());
+
+		let mut jwk = Jwk::new(Algorithm::HS256, KeyMaterial::OCT { secret: vec![0; 32] });
+		jwk.operations.clear();
+		assert!(
+			serde_json::to_string(&jwk).is_err(),
+			"an unloadable key is never written"
+		);
+		assert!(matches!(
+			jwk.import(),
+			Err(crate::Error::Key(KeyError::VerifyUnsupported))
+		));
+
+		let key = Key::generate(Algorithm::HS256, None).unwrap().with_operations([]);
+		assert!(key.to_base64().is_err(), "nor is one restricted to nothing");
+	}
+
 	#[test]
 	fn test_key_without_key_ops_to_public() {
 		let json = r#"{"kty":"OKP","alg":"EdDSA","crv":"Ed25519","x":"UiU9fT_SdBBpkFtJPRCY0gX1jK_Dr9syYLFuEz4QUM4","d":"lm-L_PV3ksuQ-KrFBgFMDJqAZC3_Z6Z5UC4ZQY5OoDQ","kid":"defaulted"}"#;
@@ -900,8 +936,8 @@ mod tests {
 		assert!(loaded.operations.contains(&KeyOperation::Verify));
 	}
 
-	#[test]
-	fn test_key_sign_success() {
+	#[kio::test]
+	async fn test_key_sign_success() {
 		let key = create_test_key();
 		let claims = create_test_claims();
 		let token = key.sign(&claims).unwrap();
@@ -941,8 +977,8 @@ mod tests {
 
 	/// A token or key scope never names a root no peer can spell, though one already minted
 	/// with boundary slashes still verifies.
-	#[test]
-	fn test_key_mints_only_strict_roots() {
+	#[kio::test]
+	async fn test_key_mints_only_strict_roots() {
 		let key = create_test_key();
 		let claims = |root: &str| Claims {
 			root: root.into(),
@@ -975,8 +1011,8 @@ mod tests {
 
 	/// A key's crypto material is derived once and cached, so the fields it was derived from must
 	/// stay fixed. Changing the algorithm means building a new key, which derives fresh material.
-	#[test]
-	fn test_key_derived_material_never_stale() {
+	#[kio::test]
+	async fn test_key_derived_material_never_stale() {
 		let claims = Claims {
 			root: "test-path".into(),
 			publish: prefixes(&["test-pub"]).into(),
@@ -1027,8 +1063,8 @@ mod tests {
 		assert!(Key::from_str(json).is_err());
 	}
 
-	#[test]
-	fn test_key_sign_no_permission() {
+	#[kio::test]
+	async fn test_key_sign_no_permission() {
 		let key = create_test_key().with_operations([KeyOperation::Verify]);
 		let claims = create_test_claims();
 
@@ -1060,8 +1096,8 @@ mod tests {
 		);
 	}
 
-	#[test]
-	fn test_key_verify_success() {
+	#[kio::test]
+	async fn test_key_verify_success() {
 		let key = create_test_key();
 		let claims = create_test_claims();
 		let token = key.sign(&claims).unwrap();
@@ -1093,8 +1129,8 @@ mod tests {
 		assert!(result.is_err());
 	}
 
-	#[test]
-	fn test_key_verify_path_mismatch() {
+	#[kio::test]
+	async fn test_key_verify_path_mismatch() {
 		let key = create_test_key();
 		let claims = create_test_claims();
 		let token = key.sign(&claims).unwrap();
@@ -1114,8 +1150,8 @@ mod tests {
 	/// An issuer's bookkeeping is read and dropped; anything else is refused by name,
 	/// since it might narrow the grant, and a misspelled `root` would widen it to
 	/// everything.
-	#[test]
-	fn test_key_verify_only_registered_claims() {
+	#[kio::test]
+	async fn test_key_verify_only_registered_claims() {
 		let key = create_test_key();
 		let now = kio::clock::wall()
 			.checked_duration_since(Wall::UNIX_EPOCH)
@@ -1151,8 +1187,8 @@ mod tests {
 		assert!(key.verify(&token).is_err());
 	}
 
-	#[test]
-	fn test_key_verify_enforces_not_before() {
+	#[kio::test]
+	async fn test_key_verify_enforces_not_before() {
 		let key = create_test_key();
 		let at = |offset: i64| {
 			let now = kio::clock::wall()
@@ -1169,8 +1205,8 @@ mod tests {
 	}
 
 	/// `exp` is refused at the instant itself and `nbf` accepted at it, matching `jose`.
-	#[test]
-	fn validate_times_at_the_boundary() {
+	#[kio::test]
+	async fn validate_times_at_the_boundary() {
 		let now = Wall::UNIX_EPOCH + Duration::from_secs(1_000);
 		let second = Duration::from_secs(1);
 
@@ -1193,8 +1229,8 @@ mod tests {
 		));
 	}
 
-	#[test]
-	fn test_key_verify_expired_token() {
+	#[kio::test]
+	async fn test_key_verify_expired_token() {
 		let key = create_test_key();
 		let mut claims = create_test_claims();
 		claims.expires = Some(kio::clock::wall() - Duration::from_secs(3600)); // 1 hour ago
@@ -1216,8 +1252,8 @@ mod tests {
 		assert!(matches!(key.verify(&token), Err(crate::Error::TokenExpired)));
 	}
 
-	#[test]
-	fn test_key_verify_token_without_exp() {
+	#[kio::test]
+	async fn test_key_verify_token_without_exp() {
 		let key = create_test_key();
 		let claims = Claims {
 			root: "test-path".to_string(),
@@ -1237,8 +1273,8 @@ mod tests {
 		assert_eq!(verified_claims.expires, None);
 	}
 
-	#[test]
-	fn test_key_round_trip() {
+	#[kio::test]
+	async fn test_key_round_trip() {
 		let key = create_test_key();
 		let original_claims = Claims {
 			root: "test-path".to_string(),
@@ -1504,8 +1540,8 @@ mod tests {
 		assert!(serde_json::from_str::<crate::KeySet>(&format!("{{\"keys\":[{json}]}}")).is_err());
 	}
 
-	#[test]
-	fn test_hmac_algorithms() {
+	#[kio::test]
+	async fn test_hmac_algorithms() {
 		let key_256 = Key::generate(Algorithm::HS256, Some(crate::KeyId::decode("test-id").unwrap()));
 		let key_384 = Key::generate(Algorithm::HS384, Some(crate::KeyId::decode("test-id").unwrap()));
 		let key_512 = Key::generate(Algorithm::HS512, Some(crate::KeyId::decode("test-id").unwrap()));
@@ -1562,8 +1598,8 @@ mod tests {
 		);
 	}
 
-	#[test]
-	fn private_rsa_uses_supplied_crt_parameters() {
+	#[kio::test]
+	async fn private_rsa_uses_supplied_crt_parameters() {
 		let key = Key::generate(Algorithm::RS256, None).unwrap();
 		for field in ["dp", "dq", "qi"] {
 			let mut json = serde_json::to_value(&key).unwrap();
@@ -1576,8 +1612,8 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn test_rsa_pkcs1_asymmetric_algorithms() {
+	#[kio::test]
+	async fn test_rsa_pkcs1_asymmetric_algorithms() {
 		let key_rs256 = Key::generate(Algorithm::RS256, Some(crate::KeyId::decode("test-id").unwrap()));
 		let key_rs384 = Key::generate(Algorithm::RS384, Some(crate::KeyId::decode("test-id").unwrap()));
 		let key_rs512 = Key::generate(Algorithm::RS512, Some(crate::KeyId::decode("test-id").unwrap()));
@@ -1587,8 +1623,8 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn test_rsa_pss_asymmetric_algorithms() {
+	#[kio::test]
+	async fn test_rsa_pss_asymmetric_algorithms() {
 		let key_ps256 = Key::generate(Algorithm::PS256, Some(crate::KeyId::decode("test-id").unwrap()));
 		let key_ps384 = Key::generate(Algorithm::PS384, Some(crate::KeyId::decode("test-id").unwrap()));
 		let key_ps512 = Key::generate(Algorithm::PS512, Some(crate::KeyId::decode("test-id").unwrap()));
@@ -1598,8 +1634,8 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn test_ec_asymmetric_algorithms() {
+	#[kio::test]
+	async fn test_ec_asymmetric_algorithms() {
 		let key_es256 = Key::generate(Algorithm::ES256, Some(crate::KeyId::decode("test-id").unwrap()));
 		let key_es384 = Key::generate(Algorithm::ES384, Some(crate::KeyId::decode("test-id").unwrap()));
 
@@ -1608,8 +1644,8 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn ec_private_key_must_match_its_public_point() {
+	#[kio::test]
+	async fn ec_private_key_must_match_its_public_point() {
 		let other = Key::generate(Algorithm::ES256, None).unwrap();
 		let KeyMaterial::EC { d: other_d, .. } = &other.material else {
 			unreachable!("ES256 keys are EC");
@@ -1624,8 +1660,8 @@ mod tests {
 		assert!(jwk.import().unwrap().sign(&create_test_claims()).is_err());
 	}
 
-	#[test]
-	fn test_ed_asymmetric_algorithms() {
+	#[kio::test]
+	async fn test_ed_asymmetric_algorithms() {
 		let key_eddsa = Key::generate(Algorithm::EdDSA, Some(crate::KeyId::decode("test-id").unwrap()));
 
 		test_asymmetric_key(key_eddsa);
@@ -1648,8 +1684,8 @@ mod tests {
 		assert_eq!(public_verified_claims.root, claims.root, "validation using public key");
 	}
 
-	#[test]
-	fn test_cross_algorithm_verification_fails() {
+	#[kio::test]
+	async fn test_cross_algorithm_verification_fails() {
 		let key_256 = Key::generate(Algorithm::HS256, Some(crate::KeyId::decode("test-id").unwrap()));
 		assert!(key_256.is_ok());
 		let key_256 = key_256.unwrap();
@@ -1666,8 +1702,8 @@ mod tests {
 		assert!(result.is_err());
 	}
 
-	#[test]
-	fn test_asymmetric_cross_algorithm_verification_fails() {
+	#[kio::test]
+	async fn test_asymmetric_cross_algorithm_verification_fails() {
 		let key_rs256 = Key::generate(Algorithm::RS256, Some(crate::KeyId::decode("test-id").unwrap()));
 		assert!(key_rs256.is_ok());
 		let key_rs256 = key_rs256.unwrap();
@@ -1819,8 +1855,8 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn test_legacy_scoped_key_signs_within_its_prefixes() {
+	#[kio::test]
+	async fn test_legacy_scoped_key_signs_within_its_prefixes() {
 		// A key minted by moq-token-cli with `--root demo --put room`.
 		let json = r#"{"kty":"oct","alg":"HS256","key_ops":["sign","verify"],"k":"Fp8kipWUJeUFqeSqWym_tRC_tyI8z-QpqopIGrbrD68","scope":{"root":"demo","put":["room"]}}"#;
 		let key = Key::from_str(json).unwrap();
@@ -1927,29 +1963,22 @@ mod tests {
 		use super::*;
 		use std::os::unix::fs::PermissionsExt;
 
-		fn temp_path(name: &str) -> std::path::PathBuf {
-			let unique = kio::clock::wall()
-				.checked_duration_since(Wall::UNIX_EPOCH)
-				.unwrap()
-				.as_nanos();
-			std::env::temp_dir().join(format!("test_perms_{name}_{unique}.jwk"))
-		}
-
 		fn mode(path: &std::path::Path) -> u32 {
 			std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 		}
 
 		#[test]
 		fn private_key_is_owner_only() {
-			let path = temp_path("private");
+			let dir = tempfile::tempdir().unwrap();
+			let path = dir.path().join("key.jwk");
 			create_test_key().to_file(&path).unwrap();
 			assert_eq!(mode(&path), 0o600);
-			std::fs::remove_file(&path).ok();
 		}
 
 		#[test]
 		fn private_key_tightens_existing_file() {
-			let path = temp_path("existing");
+			let dir = tempfile::tempdir().unwrap();
+			let path = dir.path().join("key.jwk");
 			std::fs::write(&path, "stale").unwrap();
 			std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
 
@@ -1959,19 +1988,18 @@ mod tests {
 			// The old contents are gone, not just hidden behind the new mode.
 			let contents = std::fs::read_to_string(&path).unwrap();
 			assert!(!contents.contains("stale"));
-			std::fs::remove_file(&path).ok();
 		}
 
 		#[test]
 		fn public_key_keeps_default_permissions() {
-			let path = temp_path("public");
+			let dir = tempfile::tempdir().unwrap();
+			let path = dir.path().join("key.jwk");
 			std::fs::write(&path, "").unwrap();
 			std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
 
 			let public = Key::generate(Algorithm::ES256, None).unwrap().public().unwrap();
 			public.to_file(&path).unwrap();
 			assert_eq!(mode(&path), 0o644);
-			std::fs::remove_file(&path).ok();
 		}
 	}
 }

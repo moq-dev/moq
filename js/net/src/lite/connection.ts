@@ -3,6 +3,9 @@ import { Effect, type GetPromise, type Getter, Once, Signal } from "@moq/signals
 import * as announce from "../announced.ts";
 import type * as Auth from "../auth.ts";
 import { AuthSession } from "../auth_session.ts";
+import type { Audience } from "../bandwidth.ts";
+import type * as Broadcast from "../broadcast.ts";
+import { DirectBroadcasts } from "../connection/direct.ts";
 import type { Goaway as Received } from "../connection/goaway.ts";
 import type { Liveness } from "../connection/liveness.ts";
 import type { Session } from "../connection/session.ts";
@@ -89,6 +92,12 @@ export interface ConnectionProps {
 	implementation?: string;
 	/** The PROBE target to send a peer that advertised `Increase`, in bits per second; zero sends none. */
 	probeTarget?: Getter<number>;
+	/**
+	 * The connection whose allocator counts the subscriptions this session serves.
+	 *
+	 * @internal
+	 */
+	audience?: Audience;
 	/** The peer's liveness, on a transport that probes it; see {@link Session.liveness}. */
 	liveness?: Getter<Liveness>;
 	/** This link's price, declared in our SETUP and winning over the peer's (lite-06+). */
@@ -131,6 +140,9 @@ export class Connection implements Session {
 
 	// Module for distributing tracks.
 	#subscriber: Subscriber;
+
+	// Broadcasts consumed directly, shared per path and ended with the session.
+	#direct = new DirectBroadcasts();
 
 	// The received unidirectional streams still being read, which a closing session drains.
 	#unis = new Set<Promise<void>>();
@@ -198,6 +210,7 @@ export class Connection implements Session {
 		token,
 		implementation = IMPLEMENTATION,
 		probeTarget,
+		audience,
 		liveness,
 		cost,
 		priority = 0,
@@ -273,10 +286,17 @@ export class Connection implements Session {
 			this.#fail(err);
 		});
 
-		this.#publisher = new Publisher(this.#quic, this.#version, this.hop, publish, {
-			grant: this.#auth.scope,
-			ready: this.#auth.setupAnswered(),
-		});
+		this.#publisher = new Publisher(
+			this.#quic,
+			this.#version,
+			this.hop,
+			publish,
+			{
+				grant: this.#auth.scope,
+				ready: this.#auth.setupAnswered(),
+			},
+			audience,
+		);
 		this.#subscriber = new Subscriber(
 			this.#quic,
 			this.#version,
@@ -294,6 +314,7 @@ export class Connection implements Session {
 		this.#probeTarget = probeTarget;
 		// Only the lite-05+ Setup Stream carries it.
 		if (!hasSetupStream(version)) this.#peerImplementation.resolve(undefined);
+		void this.closed.then(() => this.#direct.end());
 		registerWire(this, {
 			consume: (path, identity) => this.#subscriber.consume(path, identity),
 			exclusive: false,
@@ -322,6 +343,12 @@ export class Connection implements Session {
 	/** Our tokens and grants; see {@link Session.auth}. */
 	get auth(): Auth.Handle {
 		return this.#auth.handle;
+	}
+
+	/** Consume a named broadcast directly over this session without discovery; see {@link Session.consumeBroadcast}. */
+	consumeBroadcast(path: Path.Valid | string): Broadcast.Consumer {
+		const valid = Path.from(path);
+		return this.#direct.consume(valid, () => this.#subscriber.consumeDirect(valid));
 	}
 
 	/**

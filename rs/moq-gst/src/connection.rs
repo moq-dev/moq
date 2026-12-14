@@ -5,6 +5,10 @@ use gst::glib;
 use gst::prelude::*;
 use std::time::Duration;
 
+/// How long a test session must stay up before its end redials instead of failing the attempt.
+#[cfg(test)]
+pub(crate) const TEST_HEALTHY: Duration = Duration::from_millis(250);
+
 #[derive(Debug, Clone)]
 pub(crate) struct Settings {
 	version: Option<String>,
@@ -109,6 +113,13 @@ impl Settings {
 		connect.websocket.enabled = Some(self.websocket_enabled);
 		connect.tls.insecure = Some(self.connect_tls_insecure);
 		connect.backoff.timeout = Some(moq_tokio::cli::Bound::NONE);
+		// Tests sit out short backoffs instead of the real seconds; elements expose none of these.
+		#[cfg(test)]
+		{
+			connect.backoff.healthy = Some(TEST_HEALTHY.into());
+			connect.backoff.initial = Some(Duration::from_millis(10).into());
+			connect.backoff.max = Some(Duration::from_millis(50).into());
+		}
 		let mut quic = moq_tokio::quic::Config::default();
 		quic.idle_timeout = self
 			.connect_idle_timeout

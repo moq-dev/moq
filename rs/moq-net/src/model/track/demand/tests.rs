@@ -233,3 +233,51 @@ fn controls_and_pending_subscriptions_share_one_contribution() {
 	drop(control);
 	assert_eq!(producer.subscription(), None);
 }
+
+/// A subscription's request time moves only when an edit or replacement asks for groups the
+/// ranges it changed did not: a retune keeps it, so a group held from before keeps aging.
+#[test]
+fn only_a_widening_change_moves_the_request_time() {
+	let range = |start, end, priority| Range {
+		start: Start::Time(start),
+		end: Some(end),
+		priority,
+		..Default::default()
+	};
+	kio::clock::sim::run(async {
+		let broadcast = crate::broadcast::Info::default().produce();
+		let producer = broadcast.create_track("demand", None).unwrap();
+		let mut subscriber =
+			producer.subscribe(Subscription::default().with_ranges([range(0, 10, 0), range(20, 30, 0)]));
+		let opened = subscriber.preferences().opened();
+		let later = |subscriber: &super::super::Subscriber| subscriber.preferences().opened() > opened;
+
+		kio::clock::sleep(std::time::Duration::from_secs(1)).await;
+		// The same span under a new priority, keyed afresh or in place, asks for nothing new.
+		subscriber
+			.edit(Edit {
+				retire: vec![0],
+				add: vec![(2, range(0, 10, 5))],
+				..Default::default()
+			})
+			.unwrap();
+		subscriber
+			.edit(Edit {
+				add: vec![(1, range(20, 30, 5))],
+				..Default::default()
+			})
+			.unwrap();
+		subscriber
+			.update(Subscription::default().with_ranges([range(0, 10, 1), range(20, 30, 1)]))
+			.unwrap();
+		assert!(!later(&subscriber), "a retune keeps the request time");
+
+		subscriber
+			.edit(Edit {
+				add: vec![(3, range(40, 50, 0))],
+				..Default::default()
+			})
+			.unwrap();
+		assert!(later(&subscriber), "a new span moves it");
+	});
+}

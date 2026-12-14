@@ -1,0 +1,19 @@
+[package]
+name = "xtask"
+description = "Shared MoQ development and test helpers"
+version = "0.0.0"
+edition = "2024"
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+workspace-hack = { path = "../workspace-hack" }

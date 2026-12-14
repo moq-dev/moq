@@ -19,7 +19,7 @@ mod follow;
 // The failover state machine origin fronts run; pure, so its transitions are
 // tested without a runtime.
 mod front;
-#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub(crate) use front::StandbyBench;
 
 mod bytes;
@@ -59,7 +59,7 @@ mod time;
 mod weak_cache;
 
 use request_queue::RequestQueue;
-use weak_cache::{WeakCache, WeakEntry};
+pub(crate) use weak_cache::{WeakCache, WeakEntry};
 
 pub use bytes::*;
 pub use time::*;
@@ -67,7 +67,7 @@ pub use time::*;
 /// Routing broadcasts into an origin, and consuming them through it.
 pub mod origin {
 	pub use super::follow::Following;
-	#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+	#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 	pub(crate) use super::origin_impl::Footprint;
 	#[cfg(feature = "async")]
 	// private: capability gap
@@ -79,7 +79,7 @@ pub mod origin {
 		RouteOptions,
 	};
 	#[cfg(feature = "async")]
-	pub(crate) use super::origin_impl::{Lane, NodeFilter, filed};
+	pub(crate) use super::origin_impl::{DirectParams, Lane, NodeFilter, filed, validate_direct_path};
 
 	// Relay-level: every route change, for forwarding and stats. Apps read
 	// `announce` and `follow` instead.

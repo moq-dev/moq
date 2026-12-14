@@ -152,74 +152,30 @@ pub struct Producer {
 	unwritten: bool,
 }
 
-impl Producer {
-	/// Open the encoder and publish a track for it in `broadcast`, registering its rendition in
-	/// `catalog` immediately.
-	///
-	/// The rendition comes from [`Config::probe`], so it says what the first keyframe will. An
-	/// unsupported codec, resolution, or backend fails here, before the track exists.
-	pub async fn new<E: CatalogExt>(
-		broadcast: &moq_net::broadcast::Producer,
-		catalog: moq_mux::catalog::Producer<E>,
-		options: Options,
-	) -> Result<Self, Error> {
-		let name = options.track.clone();
-		let codec = options.config.codec;
-		Self::open_on(catalog, options, |info| match name {
-			Some(name) => Ok(broadcast.create_track(name, info).ok_or(moq_net::Error::Duplicate)?),
-			None => Ok(broadcast.unique_track(suffix(codec), info)),
-		})
-		.await
-	}
+/// An encoder opened for a track not yet published: the slow, fallible half of
+/// [`Producer::new`].
+///
+/// Opening a codec, a hardware one above all, can take long enough that a caller serializing
+/// its publishes behind a lock should not hold it meanwhile. Open here first, then
+/// [`publish`](Self::publish) or serve a [`requested`](Self::requested) track under the lock.
+/// Success never waits on the codec. On failure, dropping the encoder can wait for its worker
+/// to shut down while the caller still holds the lock.
+pub struct Opened {
+	track: Option<String>,
+	config: Config,
+	/// Probed from the encoder, so it says what the first keyframe will.
+	rendition: hang::catalog::VideoConfig,
+	sink: Sink,
+	bandwidth: moq_net::bandwidth::Allocator,
+	lower: Option<Rung>,
+}
 
-	/// Open the encoder and publish the track a subscriber's `request` asks for, registering its
-	/// rendition in `catalog` immediately, as [`new`](Self::new) does.
-	///
-	/// This is how an on-demand publisher serves a track asked for again after its last producer
-	/// dropped while read: serve it with the options it was first published with. Its readers
-	/// hold the track info they set, so options that change it (such as the priority a
-	/// [`lower`](Options::lower) rung sets) end the track with
-	/// [`MalformedTrack`](moq_net::Error::MalformedTrack) and fail here. Nothing checks the rest: its
-	/// readers also decode with the codec settings they were first given, so keep those too. The
-	/// request names the track, so [`Options::track`] must be `None`. A config this machine can't
-	/// encode, or a name the catalog already gives another rendition, rejects the request with
-	/// [`NotFound`](moq_net::StreamError::NotFound) before it is accepted.
-	pub async fn requested<E: CatalogExt>(
-		request: moq_net::track::Request,
-		catalog: moq_mux::catalog::Producer<E>,
-		options: Options,
-	) -> Result<Self, Error> {
-		let mut request = Some(request);
-		let claims = catalog.clone();
-		let opened = match options.track {
-			Some(_) => Err(Error::UnsupportedConfig("a requested track is already named".into())),
-			None => {
-				Self::open_on(catalog, options, |info| {
-					let name = request.as_ref().expect("accepted once").name();
-					if claims.is_claimed::<hang::catalog::VideoConfig>(name) {
-						return Err(moq_mux::Error::from(hang::Error::Duplicate(name.to_owned())).into());
-					}
-					Ok(accepted(request.take().expect("accepted once"), info)?)
-				})
-				.await
-			}
-		};
-		// Not accepted: the subscribers waiting on it learn it won't be served. `NotFound`, not
-		// `Unsupported`, which moq-lite sends as a retryable `Internal`, so a relay would ask again.
-		if let (Err(_), Some(request)) = (&opened, request) {
-			request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
-		}
-		opened
-	}
-
-	/// Open the encoder and publish it on the track `create` makes from its info.
-	async fn open_on<E: CatalogExt>(
-		catalog: moq_mux::catalog::Producer<E>,
-		options: Options,
-		create: impl FnOnce(moq_net::track::Info) -> Result<moq_net::track::Producer, Error>,
-	) -> Result<Self, Error> {
+impl Opened {
+	/// Open the encoder `options` describe. An unsupported codec, resolution, or backend fails
+	/// here, before any track exists.
+	pub async fn new(options: Options) -> Result<Self, Error> {
 		let Options {
-			track: _,
+			track,
 			config,
 			bandwidth,
 			lower,
@@ -239,14 +195,121 @@ impl Producer {
 		// one opens, so only one codec session is live.
 		let rendition = config.probe().await?;
 		let sink = Sink::open(&config).await?;
+		Ok(Self {
+			track,
+			config,
+			rendition,
+			sink,
+			bandwidth,
+			lower,
+		})
+	}
 
-		let priority = lower
+	/// Publish a track for the encoder in `broadcast`, registering its rendition in `catalog`
+	/// immediately, as [`Producer::new`] does.
+	pub fn publish<E: CatalogExt>(
+		self,
+		broadcast: &moq_net::broadcast::Producer,
+		catalog: moq_mux::catalog::Producer<E>,
+	) -> Result<Producer, Error> {
+		let name = self.track.clone();
+		let codec = self.config.codec;
+		self.publish_on(catalog, |info| match name {
+			Some(name) => Ok(broadcast.create_track(name, info).ok_or(moq_net::Error::Duplicate)?),
+			None => Ok(broadcast.unique_track(suffix(codec), info)),
+		})
+	}
+
+	/// Publish the encoder on the track a subscriber's `request` asks for, as
+	/// [`Producer::requested`] does, which documents what is checked and how a failure answers the
+	/// request.
+	pub fn requested<E: CatalogExt>(
+		self,
+		request: moq_net::track::Request,
+		catalog: moq_mux::catalog::Producer<E>,
+	) -> Result<Producer, Error> {
+		let mut request = Some(request);
+		let claims = catalog.clone();
+		let published = match self.track {
+			Some(_) => Err(Error::UnsupportedConfig("a requested track is already named".into())),
+			None => self.publish_on(catalog, |info| {
+				let name = request.as_ref().expect("accepted once").name();
+				if claims.is_claimed::<hang::catalog::VideoConfig>(name) {
+					return Err(moq_mux::Error::from(hang::Error::Duplicate(name.to_owned())).into());
+				}
+				Ok(accepted(request.take().expect("accepted once"), info)?)
+			}),
+		};
+		// Not accepted: the subscribers waiting on it learn it won't be served. `NotFound`, not
+		// `Unsupported`, which moq-lite sends as a retryable `Internal`, so a relay would ask again.
+		if let (Err(_), Some(request)) = (&published, request) {
+			request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+		}
+		published
+	}
+
+	/// Publish the encoder on the track `create` makes from its info.
+	fn publish_on<E: CatalogExt>(
+		self,
+		catalog: moq_mux::catalog::Producer<E>,
+		create: impl FnOnce(moq_net::track::Info) -> Result<moq_net::track::Producer, Error>,
+	) -> Result<Producer, Error> {
+		let priority = self
+			.lower
 			.as_ref()
 			.map_or(hang::catalog::PRIORITY.video, |lower| lower.priority.saturating_sub(1));
 		let track = create(catalog.track_info(priority))?;
-		let mut producer = Self::with_track(track, &catalog, config, rendition, bandwidth, lower)?;
-		producer.encoding = Encoding::Open(sink);
+		let mut producer =
+			Producer::with_track(track, &catalog, self.config, self.rendition, self.bandwidth, self.lower)?;
+		producer.encoding = Encoding::Open(self.sink);
 		Ok(producer)
+	}
+}
+
+impl Producer {
+	/// Open the encoder and publish a track for it in `broadcast`, registering its rendition in
+	/// `catalog` immediately.
+	///
+	/// The rendition comes from [`Config::probe`], so it says what the first keyframe will. An
+	/// unsupported codec, resolution, or backend fails here, before the track exists. [`Opened`]
+	/// splits the codec open from the publish.
+	pub async fn new<E: CatalogExt>(
+		broadcast: &moq_net::broadcast::Producer,
+		catalog: moq_mux::catalog::Producer<E>,
+		options: Options,
+	) -> Result<Self, Error> {
+		Opened::new(options).await?.publish(broadcast, catalog)
+	}
+
+	/// Open the encoder and publish the track a subscriber's `request` asks for, registering its
+	/// rendition in `catalog` immediately, as [`new`](Self::new) does.
+	///
+	/// This is how an on-demand publisher serves a track asked for again after its last producer
+	/// dropped while read: serve it with the options it was first published with. Its readers
+	/// hold the track info they set, so options that change it (such as the priority a
+	/// [`lower`](Options::lower) rung sets) end the track with
+	/// [`MalformedTrack`](moq_net::Error::MalformedTrack) and fail here. Nothing checks the rest: its
+	/// readers also decode with the codec settings they were first given, so keep those too. The
+	/// request names the track, so [`Options::track`] must be `None`. A config this machine can't
+	/// encode, or a name the catalog already gives another rendition, rejects the request with
+	/// [`NotFound`](moq_net::StreamError::NotFound) before it is accepted.
+	pub async fn requested<E: CatalogExt>(
+		request: moq_net::track::Request,
+		catalog: moq_mux::catalog::Producer<E>,
+		options: Options,
+	) -> Result<Self, Error> {
+		// Checked before the codec opens, which would be wasted.
+		let opened = match options.track {
+			Some(_) => Err(Error::UnsupportedConfig("a requested track is already named".into())),
+			None => Opened::new(options).await,
+		};
+		match opened {
+			Ok(opened) => opened.requested(request, catalog),
+			Err(err) => {
+				request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+				Err(err)
+			}
+		}
 	}
 
 	/// Publish `rendition` on `track` with no encoder open yet: the next frame written, or
@@ -596,7 +659,8 @@ impl Producer {
 			return;
 		}
 		tracing::info!(track = %demand.name(), "video moved to a new track");
-		self.reservation = Arc::new(self.allocator.reserve(&demand, *self.ceiling.read()));
+		let ceiling = *self.ceiling.read();
+		self.reservation = Arc::new(self.allocator.reserve(&demand, ceiling));
 		self.demand = demand;
 		if let Some(grant) = self.grant.as_mut() {
 			let mut moved = rate::Grant::new(self.reservation.consume(), grant.policy().clone());
@@ -633,7 +697,9 @@ impl Producer {
 		// Each target is one the grant would not hand out again without a new grant, a deadline,
 		// or a failure, all of which leave it pending until the next write.
 		loop {
-			let policy = policy(*self.ceiling.read(), self.lower.as_ref());
+			// Copied out first, so this rung's lock is released before the lower rung's is taken.
+			let ceiling = *self.ceiling.read();
+			let policy = policy(ceiling, self.lower.as_ref());
 			let Some(grant) = self.grant.as_mut() else { return };
 			grant.set_policy(policy);
 			let target = match grant.poll_next(&noop) {
@@ -993,7 +1059,7 @@ mod tests {
 
 	/// A rung the grant cannot fund stops encoding, drops what is written, and advertises itself
 	/// disabled; resumed, it opens a fresh encoder and advertises itself again.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[expect(
 		clippy::await_holding_lock,
 		reason = "the guard only keeps other tests out of the process-wide probe log, and this runtime has one thread, so holding it across an await blocks nothing"
@@ -1045,7 +1111,7 @@ mod tests {
 
 	/// A rung whose resumed encoder refuses the funded rate stays disabled rather than open at a
 	/// ceiling the grant cannot fund, and from then on resumes only at its full ceiling.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[expect(
 		clippy::await_holding_lock,
 		reason = "the guard only keeps other tests out of the process-wide probe log, and this runtime has one thread, so holding it across an await blocks nothing"
@@ -1372,7 +1438,7 @@ mod tests {
 
 	/// A rung must sit above the rendition it falls back to: one that does not fails before its
 	/// track exists.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_rung_at_or_below_its_lower_rendition_is_refused() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
@@ -1387,7 +1453,7 @@ mod tests {
 
 	/// A rung takes the priority below the rendition it falls back to, so the allocator funds
 	/// that one first.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[cfg(feature = "openh264")]
 	async fn a_rung_takes_the_priority_below_its_lower_rendition() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -1404,7 +1470,7 @@ mod tests {
 
 	/// A track asked for again after its producer dropped while read is served by a producer on
 	/// the request, published with the same options, and its reader reads on.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[cfg(feature = "openh264")]
 	async fn a_requested_producer_serves_a_renewal() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -1443,7 +1509,7 @@ mod tests {
 
 	/// A renewal served with options that change its track info ends the track with
 	/// `MalformedTrack`, so the producer fails rather than advertise a rendition nothing will carry.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[cfg(feature = "openh264")]
 	async fn a_requested_producer_refuses_a_renewal_it_would_change() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -1469,7 +1535,7 @@ mod tests {
 
 	/// A rendition the catalog refuses, here a name another producer claims, drops its track
 	/// unfinished, so a subscriber already waiting on it isn't left waiting.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_refused_rendition_drops_its_track() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
@@ -1495,7 +1561,7 @@ mod tests {
 
 	/// A request names its track, so a requested producer given a name of its own fails and
 	/// rejects the request, ending the subscriber waiting on it.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_requested_producer_refuses_another_name() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut requests = broadcast.requests();
@@ -1536,7 +1602,7 @@ mod tests {
 
 	/// A discontinuity drains the encoder and marks the break once, however often it is called,
 	/// and the next frame opens a fresh encoder on a keyframe.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[cfg(feature = "openh264")]
 	async fn a_discontinuity_marks_the_break_once() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -1558,7 +1624,7 @@ mod tests {
 
 	/// A disabled rung's last frames reach the track before its break marker, and it resumes on
 	/// a keyframe, so a subscriber reads the gap as a break rather than a stall.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[cfg(feature = "openh264")]
 	async fn a_disabled_rung_resumes_on_a_new_group() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -1584,7 +1650,7 @@ mod tests {
 
 	/// A rung resumed at a ceiling past its declared level publishes a new track, and its
 	/// bandwidth claim moves there with it rather than watching the track that ended.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[cfg(feature = "openh264")]
 	async fn a_resume_past_the_declared_level_moves_the_claim() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -1613,7 +1679,7 @@ mod tests {
 
 	/// A disable that fails partway leaves the catalog and the encoder agreeing, so viewers
 	/// never wait on a rendition the catalog calls enabled while its frames are dropped.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[cfg(feature = "openh264")]
 	async fn a_failed_disable_leaves_the_catalog_and_encoder_agreeing() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -1643,7 +1709,7 @@ mod tests {
 
 	/// A lost tail must reach the subscriber as a dropped track: finishing the track anyway would
 	/// report a truncated stream as a complete one, and only the publisher would ever know.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[expect(
 		clippy::await_holding_lock,
 		reason = "the guard only keeps other tests out of the process-wide probe log, and this runtime has one thread, so holding it across an await blocks nothing"

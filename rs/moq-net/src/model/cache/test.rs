@@ -10,15 +10,15 @@ fn bounded(capacity: u64) -> Pool {
 	Pool::new(config)
 }
 
-/// Reuse transfers existing heap, concurrent users allocate separately, and only
-/// one finished encoder stays parked until the account's final owner drops.
+/// Reuse transfers existing heap, concurrent users allocate separately, and a finished
+/// encoder parks in the pool, not its track, so another track's group reuses it.
 #[test]
 fn encoder_spare_transfers_its_charge_without_write_debt() {
 	let pool = Pool::unbounded();
-	let charge = charge(&pool);
-	let first = charge.extra();
-	let second = charge.extra();
-	let account = charge.track.as_ref().unwrap();
+	let track = charge(&pool);
+	let first = track.extra();
+	let second = track.extra();
+	let account = track.track.as_ref().unwrap();
 	account.take_written();
 	let encoder = first.take_encoder();
 	let concurrent = second.take_encoder();
@@ -28,22 +28,53 @@ fn encoder_spare_transfers_its_charge_without_write_debt() {
 	first.park_encoder(encoder);
 	assert_eq!(first.size(), 0);
 	assert_eq!(pool.used(), ENTRY_OVERHEAD + 2 * flate::ENCODER_HEAP);
-	let encoder = first.take_encoder();
-	assert_eq!(first.size(), flate::ENCODER_HEAP);
-	assert_eq!(account.take_written(), 0, "reuse must not inflate write debt");
-	first.park_encoder(encoder);
+	assert_eq!(pool.pinned(), flate::ENCODER_HEAP);
+
+	// Another track's group takes the spare its sibling track parked.
+	let other = charge(&pool);
+	let third = other.extra();
+	other.track.as_ref().unwrap().take_written();
+	let encoder = third.take_encoder();
+	assert_eq!(third.size(), flate::ENCODER_HEAP);
+	assert_eq!(pool.pinned(), 0);
+	assert_eq!(
+		other.track.as_ref().unwrap().take_written(),
+		0,
+		"reuse must not inflate write debt"
+	);
+	third.park_encoder(encoder);
 	second.park_encoder(concurrent);
 	assert_eq!(second.size(), 0);
-	assert_eq!(pool.used(), ENTRY_OVERHEAD + flate::ENCODER_HEAP, "only one spare");
+	assert_eq!(pool.used(), 2 * ENTRY_OVERHEAD + 2 * flate::ENCODER_HEAP);
 
-	// A group and its inflated copy may outlive the track. They still own its
-	// account, so the parked encoder stays billed until that last owner drops.
-	drop(charge);
-	assert_eq!(pool.used(), flate::ENCODER_HEAP);
-	drop(first);
-	assert_eq!(pool.used(), flate::ENCODER_HEAP);
-	drop(second);
-	assert_eq!(pool.used(), 0);
+	// The spares belong to the pool: tracks ending free nothing, and the next one reuses them.
+	drop((track, first, second, other, third));
+	assert_eq!(pool.used(), 2 * flate::ENCODER_HEAP);
+	let next = charge(&pool);
+	let extra = next.extra();
+	let encoder = extra.take_encoder();
+	assert_eq!(pool.used(), ENTRY_OVERHEAD + 2 * flate::ENCODER_HEAP);
+	extra.park_encoder(encoder);
+	assert_eq!(pool.used(), ENTRY_OVERHEAD + 2 * flate::ENCODER_HEAP);
+}
+
+/// The pool keeps at most [`SPARE_ENCODERS`] finished encoders however many groups finish at
+/// once, freeing the rest, and an idle track holds none.
+#[test]
+fn encoder_spares_are_capped() {
+	let pool = Pool::unbounded();
+	let charges: Vec<_> = (0..SPARE_ENCODERS + 2).map(|_| charge(&pool)).collect();
+	let extras: Vec<_> = charges.iter().map(Charge::extra).collect();
+	let encoders: Vec<_> = extras.iter().map(Extra::take_encoder).collect();
+	let entries = ENTRY_OVERHEAD * charges.len() as u64;
+	assert_eq!(pool.used(), entries + charges.len() as u64 * flate::ENCODER_HEAP);
+
+	for (extra, encoder) in extras.iter().zip(encoders) {
+		extra.park_encoder(encoder);
+		assert_eq!(extra.size(), 0);
+	}
+	assert_eq!(pool.used(), entries + SPARE_ENCODERS as u64 * flate::ENCODER_HEAP);
+	assert_eq!(pool.pinned(), SPARE_ENCODERS as u64 * flate::ENCODER_HEAP);
 }
 
 struct Flag(std::sync::atomic::AtomicBool);
@@ -654,4 +685,117 @@ fn resize() {
 	pool.resize(None);
 	assert_eq!(pool.capacity(), None);
 	assert_eq!(pool.accrue(50), None);
+}
+
+/// Whatever order bytes, edges, finishes, and marks come in, each byte counts in exactly the
+/// counter its group's flags name (computed here from scratch), the pin budget counts exactly
+/// the pinned bytes whatever their class, its session bills exactly a floor's every byte and a
+/// live edge's content, the access mean samples exactly the demoted groups no pin or budgeted
+/// floor keeps, and everything returns to zero once the groups go: checked against both a budgeted
+/// session and one without a budget.
+#[test]
+fn marks_count_every_byte_in_one_class() {
+	use rand::{RngExt, SeedableRng};
+
+	for bounded in [false, true] {
+		for seed in 0..64u64 {
+			let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+			let pool = Pool::new(
+				Config::default()
+					.with_capacity(1 << 20)
+					.with_pins(None)
+					.with_floor(Duration::from_secs(5)),
+			);
+			let edges = Edges::new(bounded.then_some(u64::MAX / 4));
+			let track = Track::new(pool.clone(), Default::default(), edges.clone(), kio::Weak::new());
+			// Each group: its charge, and the flags the model expects, as (edge, whole, marks).
+			let mut groups: Vec<(Charge, bool, bool, u8)> = Vec::new();
+			for _ in 0..200 {
+				if groups.is_empty() || rng.random_range(0..8) == 0 {
+					groups.push((track.charge(), false, false, 0));
+				}
+				let at = rng.random_range(0..groups.len());
+				let (charge, edge, whole, marks) = &mut groups[at];
+				match rng.random_range(0..7) {
+					0 => {
+						charge.add(rng.random_range(1..5_000));
+					}
+					1 => charge.sub(rng.random_range(1..5_000)),
+					2 => {
+						charge.promote();
+						// Promoting a demoted group is a no-op.
+						*edge |= !charge.demoted;
+					}
+					3 => {
+						charge.demote();
+						*edge = false;
+					}
+					4 => {
+						charge.finish(true);
+						*whole = true;
+					}
+					5 | 6 => {
+						let mark = Mark::ALL[rng.random_range(0..Mark::ALL.len())];
+						let on = rng.random_bool(0.5);
+						charge.mark(mark, on);
+						match on {
+							true => *marks |= mark.bit(),
+							false => *marks &= !mark.bit(),
+						}
+					}
+					_ => unreachable!(),
+				}
+				if rng.random_range(0..32) == 0 {
+					groups.swap_remove(at);
+				}
+
+				// The model: each group's bytes in the class its flags name.
+				let (mut kept, mut pins, mut floating, mut held, mut billed) = (0, 0, 0, 0, 0);
+				let mut sampled = 0;
+				for (charge, edge, whole, marks) in &groups {
+					let mut flags = 0;
+					if *edge {
+						flags |= EDGE;
+					}
+					if *whole {
+						flags |= FINAL;
+					}
+					for mark in Mark::ALL {
+						if marks & mark.bit() != 0 {
+							flags |= mark.flag();
+						}
+					}
+					if charge.demoted && flags & PIN == 0 && !(bounded && flags & FLOOR != 0) {
+						sampled += 1;
+					}
+					let content = charge.content;
+					let fixed = charge.bytes - content;
+					for (part, bytes) in [(Part::Content, content), (Part::Fixed, fixed)] {
+						if flags & PIN != 0 {
+							pins += bytes;
+						}
+						match part.class(flags, bounded) {
+							Class::Pinned => kept += bytes,
+							Class::Floor => floating += bytes,
+							Class::Held => held += bytes,
+							Class::Free => {}
+						}
+						if part.billed(flags) {
+							billed += bytes;
+						}
+					}
+				}
+				assert_eq!(pool.kept(), kept, "seed {seed}");
+				assert_eq!(pool.pins(), pins, "seed {seed}");
+				assert_eq!(pool.floating(), floating, "seed {seed}");
+				assert_eq!(pool.held(), held, "seed {seed}");
+				assert_eq!(pool.inner.access_count.load(Ordering::Relaxed), sampled, "seed {seed}");
+				assert_eq!(edges.used(), if bounded { billed } else { 0 }, "seed {seed}");
+			}
+			drop(groups);
+			assert_eq!(pool.used(), 0);
+			assert_eq!((pool.kept(), pool.pins(), pool.floating(), pool.held()), (0, 0, 0, 0));
+			assert_eq!(edges.used(), 0);
+		}
+	}
 }

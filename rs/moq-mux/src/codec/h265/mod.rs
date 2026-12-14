@@ -423,9 +423,7 @@ impl Hvc1 {
 			(&mut self.sps, frame_sps),
 			(&mut self.pps, frame_pps),
 		] {
-			let before = active.clone();
-			crate::codec::annexb::adopt_parameter_sets(active, frame);
-			changed |= *active != before;
+			changed |= crate::codec::annexb::adopt_parameter_sets(active, frame);
 		}
 		if changed {
 			self.rebuild_hvcc()?;
@@ -600,7 +598,7 @@ fn decode_hvcc(hvcc: &[u8]) -> Result<mp4_atom::Hvcc> {
 
 /// Real parameter sets, mostly from a single-frame x265 encode (1280x720, Main profile),
 /// for tests that need an SPS rather than hand-built bytes, and the fuzz seeds.
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 #[cfg_attr(
 	not(test),
 	allow(dead_code, reason = "the fuzz seeds use only the Main parameter sets")
@@ -689,6 +687,9 @@ pub(crate) mod fixtures {
 		.expect("real parameter sets must build an hvcC")
 	}
 }
+
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {

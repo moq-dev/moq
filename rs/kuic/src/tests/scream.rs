@@ -172,6 +172,8 @@ fn run(scenario: &Scenario) -> Outcome {
 	let mut config = client_config();
 	config.transport.congestion = scenario.controller.clone();
 	config.transport.receive_timestamps = NonZeroU32::new(TIMESTAMPS);
+	// Multipath refuses a client's receive timestamps until per-path ones land
+	one_path(&mut config.transport);
 	let (client_ch, server_ch) = pair.connect_with(config);
 
 	let (_, first) = path.rates[0];

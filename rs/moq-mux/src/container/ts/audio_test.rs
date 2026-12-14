@@ -100,7 +100,7 @@ fn import(data: &[u8]) -> Imported {
 	)
 	.unwrap();
 	let mut import = super::Import::new(broadcast, catalog.reserve());
-	import.decode(data).unwrap();
+	import.decode_at(data, None).unwrap();
 	import.finish_in_place().unwrap();
 	Imported {
 		consumer,
@@ -344,7 +344,7 @@ async fn eac3_under_a_dvb_ac3_descriptor_withholds_no_catalog() {
 	)
 	.unwrap();
 	let mut import = super::Import::new(broadcast, catalog.reserve());
-	import.decode(&mux.bytes()).unwrap();
+	import.decode_at(&mux.bytes(), None).unwrap();
 
 	let track = consumer.track(crate::catalog::CatalogFormat::Hang.track()).unwrap();
 	let mut reader = crate::catalog::hang::Consumer::<Ext>::new(track);
@@ -413,7 +413,7 @@ async fn a_damaged_first_ac3_core_withholds_the_catalog_until_the_core() {
 	let track = consumer.track(crate::catalog::CatalogFormat::Hang.track()).unwrap();
 	let mut reader = crate::catalog::hang::Consumer::<Ext>::new(track);
 
-	import.decode(&skipped).unwrap();
+	import.decode_at(&skipped, None).unwrap();
 	assert!(
 		kio::clock::timeout(Duration::from_millis(50), reader.next())
 			.await
@@ -421,7 +421,7 @@ async fn a_damaged_first_ac3_core_withholds_the_catalog_until_the_core() {
 		"no catalog before the AC-3 track is configured"
 	);
 
-	import.decode(&all[skipped.len()..]).unwrap();
+	import.decode_at(&all[skipped.len()..], None).unwrap();
 	let published = kio::clock::timeout(Duration::from_millis(50), reader.next())
 		.await
 		.expect("the catalog was published")

@@ -36,7 +36,7 @@ fn a_refused_fill_wakes_at_the_live_gaps_deadline() {
 		}
 		let requests = handled.then(|| track.requests());
 		let state = track.state.consume();
-		let fills = state.read().fills.clone();
+		let fills = state.read().cache_state().fills.clone();
 		let mut misses = Misses::default();
 		let mut given_up = Vec::new();
 		misses.ask(
@@ -295,7 +295,7 @@ async fn a_recreated_accounted_group_clears_its_earlier_fill_refusal() {
 		&mut given_up,
 		&waiter,
 	);
-	let fills = state.fills.clone();
+	let fills = state.cache_state().fills.clone();
 	drop(state);
 	misses.ask(
 		&track.state.consume(),
@@ -323,8 +323,8 @@ async fn a_recreated_accounted_group_clears_its_earlier_fill_refusal() {
 	track.drop_groups(2..3);
 	track.modify().unwrap().uncache(2);
 	let state = track.state.read();
-	assert!(state.drops.contains_key(&2));
-	assert!(!state.lookup.contains_key(&2));
+	assert!(state.cache_state().drops.map.contains_key(&2));
+	assert!(!state.cache_state().lookup.contains_key(&2));
 	misses.judge(
 		&state,
 		(0, 0, None),
@@ -338,7 +338,7 @@ async fn a_recreated_accounted_group_clears_its_earlier_fill_refusal() {
 		&waiter,
 	);
 	assert!(misses.refused.contains(&2));
-	let revision = state.arrivals.changes().revision();
+	let revision = state.cache_state().production.arrivals.changes().revision();
 	drop(state);
 	track
 		.create_empty(crate::group::Info { start: 2 })
@@ -346,10 +346,13 @@ async fn a_recreated_accounted_group_clears_its_earlier_fill_refusal() {
 		.finish()
 		.unwrap();
 	let state = track.state.read();
-	assert!(state.drops.is_empty(), "recreation removed the last drop run");
-	assert!(state.arrivals.covers(2..3));
 	assert!(
-		state.arrivals.changes().revision() > revision,
+		state.cache_state().drops.map.is_empty(),
+		"recreation removed the last drop run"
+	);
+	assert!(state.cache_state().production.arrivals.covers(2..3));
+	assert!(
+		state.cache_state().production.arrivals.changes().revision() > revision,
 		"the real incarnation invalidates its current run"
 	);
 	misses.judge(
@@ -375,7 +378,7 @@ async fn a_recreated_accounted_group_clears_its_earlier_fill_refusal() {
 async fn releasing_both_pieces_of_a_split_join_drops_it_once() {
 	let broadcast = crate::broadcast::Info::default().produce();
 	let track = broadcast.create_track("split", crate::track::Info::default()).unwrap();
-	let fills = track.state.read().fills.clone();
+	let fills = track.state.read().cache_state().fills.clone();
 	fills.lock().add_handler();
 	let mut misses = Misses::default();
 	let mut given_up = Vec::new();
@@ -440,7 +443,7 @@ async fn an_aborted_live_group_is_asked_again_after_a_fill_refusal() {
 		&mut given_up,
 		&waiter,
 	);
-	let fills = state.fills.clone();
+	let fills = state.cache_state().fills.clone();
 	drop(state);
 	misses.ask(
 		&track.state.consume(),
@@ -463,7 +466,10 @@ async fn an_aborted_live_group_is_asked_again_after_a_fill_refusal() {
 		.abort(Error::Stream(crate::StreamError::Cancel))
 		.unwrap();
 	let state = track.state.read();
-	assert!(!state.lookup.contains_key(&2), "the track reclaims it at once");
+	assert!(
+		!state.cache_state().lookup.contains_key(&2),
+		"the track reclaims it at once"
+	);
 	let asks = misses.judge(
 		&state,
 		(0, 0, None),
@@ -524,7 +530,7 @@ async fn a_refused_group_evicted_after_it_arrived_is_asked_again() {
 		&mut given_up,
 		&waiter,
 	);
-	let fills = state.fills.clone();
+	let fills = state.cache_state().fills.clone();
 	drop(state);
 	let asking = Asking {
 		priority: 0,
@@ -541,7 +547,7 @@ async fn a_refused_group_evicted_after_it_arrived_is_asked_again() {
 		.unwrap();
 	track.modify().unwrap().evict_for_debt(2);
 	let state = track.state.read();
-	assert!(!state.lookup.contains_key(&2));
+	assert!(!state.cache_state().lookup.contains_key(&2));
 	let asks = misses.judge(
 		&state,
 		(0, 0, None),
@@ -854,38 +860,78 @@ fn adopting_a_prefix_rejudges_a_parked_fill() {
 	assert_eq!(given_up.first().map(|(run, _)| run.clone()), Some(1..2));
 }
 
-/// Judging the stretches a fill still owes by their shared successor gives up exactly
-/// what judging each stretch alone would, as groups arrive, start, abort, or leave the
-/// cache in any order, on either clock, against a window of one run or several, under one
-/// budget or several.
+/// A departure record a reader does not serve judges none of its stretch, even when the stamp
+/// it keeps came from a group gone above it that the reader serves: that stamp bounds only the
+/// keys below its own group, while the stretch shares one verdict up to the next group cached.
 #[test]
-fn expiring_by_successor_matches_each_stretch_judged_alone() {
+fn a_stamp_kept_on_an_unserved_record_gives_up_no_fresh_key() {
+	use super::super::super::subscription::Cover;
+
+	let broadcast = crate::broadcast::Info::default().produce();
+	let track = broadcast
+		.create_track(
+			"expire",
+			crate::track::Info::default().with_timescale(crate::Timescale::MILLI),
+		)
+		.unwrap();
+	let frame = |ms| Frame::new(crate::Timestamp::from_millis(ms).unwrap(), bytes::Bytes::new());
+	let mut groups = Vec::new();
+	for (key, stamps) in [(500, &[][..]), (900, &[900][..]), (2000, &[2000, 3000][..])] {
+		let mut group = track.create_empty(crate::group::Info { start: key }).unwrap();
+		for &ms in stamps {
+			group.write_frame(frame(ms)).unwrap();
+		}
+		match stamps.is_empty() {
+			true => drop(group.finish().unwrap()),
+			false => groups.push(group),
+		}
+	}
+	// 900 leaves after the empty 500, so the record at 500 keeps 900's stamp.
+	for key in [500, 900] {
+		track.modify().unwrap().evict_group(key, crate::group::Abort::Evicted);
+	}
+	let servable = Servable::covering(Cover::new([0..=399, 800..=u64::MAX]), None, &Default::default());
+	let state = track.state.read();
+	let drift = Drift {
+		budget: Budget::uniform(Duration::from_millis(1500)),
+		naming: None,
+		bound: None,
+		edge: state.drift_edge(&servable),
+		coverage: None,
+	};
+	let mut misses = Misses::default();
+	misses.wanted.insert(300..301);
+	misses.wanted.insert(1500..1501);
+	let (stale, _, _) = misses.expired(&state, &drift, &kio::Waiter::noop(), &mut None);
+	// 2000 bounds 1500 at 1 s behind the edge, inside the budget.
+	assert!(!stale.contains(&1500), "1500 is fresh: {stale:?}");
+	// Each wanted key judged alone agrees.
+	for key in [300, 1500] {
+		let alone = state.poll_drifted_wall(key, &servable, drift.budget.at(key), None, &kio::Waiter::noop(), |_| {});
+		assert_eq!(stale.contains(&key), alone, "{key} judged alone");
+	}
+}
+
+/// Judging the stretches a fill still owes by their shared successor gives up exactly
+/// what judging each key alone would, as groups arrive, start, abort, leave the cache, or
+/// are evicted past a departure record in any order, on either clock, against a window of
+/// one run or several, under one budget or several.
+#[test]
+fn expiring_by_successor_matches_each_key_judged_alone() {
 	use super::super::super::subscription::{Cover, Joining, Unheld, Window};
 	use crate::Timestamp;
 	use crate::track::{Range, Start};
 
-	/// The old judgement: each stretch between the live groups cached in a wanted run, cut
-	/// where the budget changes, by its own start.
+	/// Each wanted key judged alone under its own budget, or arrived when the live feed cached it.
 	fn each(misses: &Misses, state: &TrackState, drift: &Drift) -> (RangeSet<u64>, RangeSet<u64>) {
 		let waiter = kio::Waiter::noop();
 		let (mut stale, mut arrived) = (RangeSet::new(), RangeSet::new());
-		for run in misses.wanted.iter() {
-			let mut from = run.start;
-			let cached = state
-				.lookup
-				.range(run.clone())
-				.filter(|(_, slot)| slot.is_walked())
-				.map(|(&key, _)| key);
-			for at in cached.chain(std::iter::once(run.end)) {
-				for (part, budget) in drift.budget.runs(from..at) {
-					if state.poll_drifted_wall(part.start, &drift.edge.servable, budget, None, &waiter, |_| {}) {
-						stale.insert(part);
-					}
-				}
-				if at < run.end {
-					arrived.insert(at..at + 1);
-				}
-				from = at.saturating_add(1);
+		for key in misses.wanted.iter().flat_map(|run| run.clone()) {
+			let walked = (state.cache_state().lookup.get(&key)).is_some_and(|slot| slot.is_walked());
+			if walked {
+				arrived.insert(key..key + 1);
+			} else if state.poll_drifted_wall(key, &drift.edge.servable, drift.budget.at(key), None, &waiter, |_| {}) {
+				stale.insert(key..key + 1);
 			}
 		}
 		(stale, arrived)
@@ -970,12 +1016,17 @@ fn expiring_by_successor_matches_each_stretch_judged_alone() {
 			match next(8) {
 				0..=2 => {
 					if let Ok(mut group) = track.create_empty(crate::group::Info { start: key }) {
-						if next(4) > 0 {
-							group
-								.write_frame(Frame::new(at(key * 20), bytes::Bytes::from_static(b"x")))
-								.unwrap();
+						match next(8) {
+							// Finished empty: shown, so a departure record with no stamp of its own.
+							0 => drop(group.finish().unwrap()),
+							1 => groups.push(group),
+							_ => {
+								group
+									.write_frame(Frame::new(at(key * 20), bytes::Bytes::from_static(b"x")))
+									.unwrap();
+								groups.push(group);
+							}
 						}
-						groups.push(group);
 					}
 				}
 				3 => {
@@ -987,7 +1038,16 @@ fn expiring_by_successor_matches_each_stretch_judged_alone() {
 					}
 				}
 				4 => {
-					let _ = track.modify().unwrap().uncache(key);
+					let mut state = track.modify().unwrap();
+					match next(2) {
+						0 => drop(state.uncache(key)),
+						// Recorded for the groups below it, as the pool lets a group go.
+						_ if state.cache_state().lookup.contains_key(&key) => {
+							state.evict_group(key, crate::group::Abort::Evicted);
+							groups.retain(|group| group.start != key);
+						}
+						_ => {}
+					}
 				}
 				5 => broadcast.info().pool.step(Duration::from_millis(next(120))),
 				6 => {
@@ -1090,7 +1150,7 @@ async fn a_moved_window_is_judged_as_the_whole_window_would_be() {
 		if next(2) == 0 {
 			track.start_at(next(KEYS / 2)).unwrap();
 		}
-		let fills = track.state.read().fills.clone();
+		let fills = track.state.read().cache_state().fills.clone();
 		fills.lock().add_handler();
 		let fixed = runs(6);
 		let mut shared = Cover::new(fixed.clone());

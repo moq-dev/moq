@@ -24,9 +24,10 @@
 //!
 //! A connection encrypts with the [`Import::passphrase`] or [`Export::passphrase`] it was
 //! accepted with, which an embedder may pick per connection from its stream id. A caller whose
-//! encryption does not match is refused during the handshake, except an encrypted caller that
-//! advertises no key size (libsrt without `pbkeylen`) accepted without a passphrase, which
-//! still panics srt-protocol and takes the listener down.
+//! encryption does not match is refused during the handshake with libsrt's reason, failing with
+//! [`Error::Refused`], and the listener keeps serving everyone else. To learn that outcome before
+//! the session runs, [`Publish::handshake`] or [`Play::handshake`] first, then `serve` the
+//! handle it returns.
 //!
 //! Beyond the listener, [`Client`] is the *dial-out* role: name a remote SRT
 //! listener and either [`Client::publish`] a MoQ broadcast to it (restream MoQ
@@ -37,8 +38,8 @@
 //! A command-line interface is provided by the `moq-cli` binary, on top of this
 //! library.
 //!
-//! Pure Rust: SRT is provided by `srt-tokio`, with no libsrt or ffmpeg
-//! dependency.
+//! Pure Rust: SRT is provided by the sans-io `kodecs-srt`, driven on tokio here, with no
+//! libsrt or ffmpeg dependency.
 
 #![warn(missing_docs)]
 
@@ -46,10 +47,11 @@ mod dial;
 mod error;
 mod passphrase;
 mod server;
+mod srt;
 mod ts;
 
 pub use dial::Client;
-pub use error::{Error, Result};
+pub use error::{Error, Refused, Result};
 pub use passphrase::Passphrase;
-pub use server::{Config, Export, Import, Play, Publish, Reject, Request, Server};
+pub use server::{Config, Export, Import, Play, Played, Publish, Published, Reject, Request, Server};
 pub use ts::Program;

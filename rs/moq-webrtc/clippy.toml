@@ -13,6 +13,7 @@ disallowed-methods = [
     { path = "tokio::time::interval", reason = "use the ambient clock: kio::clock::interval()" },
     { path = "tokio::time::timeout_at", reason = "use deadlines from the ambient clock" },
     { path = "tokio::time::interval_at", reason = "tick on the ambient clock" },
+    { path = "core::sync::atomic::Atomic::fetch_update", reason = "deprecated in Rust 1.99 and try_update needs 1.95: loop on compare_exchange_weak" },
 ]
 
 disallowed-types = [
@@ -20,4 +21,11 @@ disallowed-types = [
     { path = "tokio::time::Instant", reason = "use kio::clock::Instant" },
     { path = "tokio::time::Sleep", reason = "use kio::clock::Sleep" },
     { path = "tokio::time::Interval", reason = "use kio::clock::Interval" },
+]
+
+# kio's lock guards, which `await_holding_lock` doesn't know: a `Lock`'s and a channel's.
+await-holding-invalid-types = [
+    { path = "kio::LockGuard", reason = "release kio's lock before awaiting" },
+    { path = "kio::Ref", reason = "release the channel's lock before awaiting" },
+    { path = "kio::Mut", reason = "release the channel's lock before awaiting" },
 ]

@@ -27,14 +27,17 @@ skipping inside the Nix shell.
   tests (Android, D3D11, PipeWire). Inside that selection a missing GPU fails
   the test instead of returning early. Keep the no-driver tests
   (`missing_driver_errors_instead_of_panicking`) outside it.
-- `just rs nvidia`, a one-line recipe over `sh/rs/nvidia.sh`: symlink only those three libraries (by
-  soname) from `/usr/lib/x86_64-linux-gnu` into a private directory, put that
-  on `LD_LIBRARY_PATH`, and run that selection. Fail when a library is missing
-  instead of skipping. `sh/rs/vulkan-cuda.sh`, the NVIDIA branch of
-  `just rs gpu`, already symlinks those three libraries for its `vulkan_cuda_`
-  tests; widen it into this script rather than adding a second one. They also need
-  the Vulkan loader to find the host NVIDIA ICD: point it at the ICD manifest
-  and expose the driver libraries it names, or keep them in their own recipe.
+- `just rs nvidia`, a one-line recipe over `sh/rs/nvidia.sh` (which replaced
+  `sh/rs/vulkan-cuda.sh`): symlink only the host's NVIDIA driver libraries
+  (from `/run/opengl-driver/lib` on NixOS, else the directory `ldconfig` gives
+  `libcuda.so.1`) into a private directory, put that on `LD_LIBRARY_PATH`,
+  point the Vulkan loader at the host NVIDIA ICD manifest, and run that
+  selection. Off NixOS the driver libraries carry no RUNPATH, so the Vulkan
+  driver's X11 dependencies and glvnd's libEGL (which it starts through) come
+  from nixpkgs, built against the shell's libc, pointed at the host's NVIDIA
+  EGL vendor manifest.
+  Fail when anything is missing, including a driver dependency the shell
+  cannot load, instead of skipping.
 - `just rs gpu` (added by #4975) detects the host's GPU vendors and runs
   each one's ignored tests. `just rs nvidia` is its NVIDIA branch, not a
   second detector.
@@ -56,7 +59,7 @@ skipping inside the Nix shell.
   the NVIDIA device nodes and the host driver's libraries bound in, as
   [GPU runners](/quest/m3/video-quality/gpu-runners.md) plans for the quality
   job (rejected: (b) a VFIO-passthrough VM from `github-runner-vm`, which
-  conflicts with the [CI epic](/quest/m3/ci/README.md)'s choice of kernel
+  conflicts with the [CI epic](/quest/0.22.0/ci/README.md)'s choice of kernel
   sandboxing over a VM). The container-over-VM choice still holds; the
   2026-12-06 entry replaces only which runner it is.
 - Decided 2026-11-30 (maintainer, /quest-run,
@@ -100,9 +103,27 @@ skipping inside the Nix shell.
   self-hosted runner). dotfiles' `quest/m0/runner-classes/nixos-slots.md`
   brings the class up.
 
+- Decided 2026-12-07 (maintainer, `/quest-import` of [#11060](https://github.com/moq-dev/moq/issues/11060), carrying forward retired `dotfiles` `nixos-slots.md` checks from `kixel-ai/dotfiles#720`): ✅ before turning the NVIDIA merge-queue job into a required gate, verify and record (1) `mq-nvidia`'s first real workflow job after `kixel-ai/dotfiles#707` allowlists the reusable workflow, and (2) that the full NVIDIA test suite passes on `mq-nvidia` while both `kixel.ai` nightly and the CARLA demo container are active concurrently on `nixos` (confirming VRAM and concurrent GPU load coexistence alongside `kixel-ai/dotfiles#738`'s NVENC session-cap patch; rejected: a separate quest).
+
 Public API: none. Wire: none.
+
+## Waiting
+
+- Maintainer (action): once the caller in `queue.yml` is on `main`, record
+  the checks decided above: `mq-nvidia`'s first real merge-group job, and the
+  full `just rs nvidia` suite passing on it while the `kixel.ai` nightly and
+  the CARLA demo run on `nixos`. Then add `NVIDIA gate / Tests` (GitHub
+  Actions) to the `main` ruleset's required status checks beside
+  `Merge queue / CI`, and dispatch `gh workflow run queue-pr.yml -f sha=<head>`
+  for each open main PR whose head predates the placeholder; check a new main
+  PR shows the context skipped and a moq-video merge group runs it on
+  `public-nvidia`.
+
+## Closes
+
+- [#11060](https://github.com/moq-dev/moq/issues/11060)
 
 ## Related
 
-- [Video hardware validation](/quest/m5/video-hardware.md) - hardware paths nothing runs yet
-- [Video quality hardware rows](/quest/m3/video-quality/hardware.md) - the nightly quality job; `public-nvidia` admits only allowlisted queue workflows, so that quest's Waiting decides how its `nixos` row runs
+- [Video hardware validation](/quest/parked/video-hardware.md) - hardware paths nothing runs yet
+- [Video quality hardware rows](/quest/m3/video-quality/hardware.md) - the nightly quality job; its `nixos` row runs on `public-nvidia` once [GPU runners](/quest/m3/video-quality/gpu-runners.md) allowlists the video-quality workflow

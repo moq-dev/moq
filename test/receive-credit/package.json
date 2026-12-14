@@ -10,6 +10,6 @@
 		"@moq/web-transport": "^0.1.6"
 	},
 	"devDependencies": {
-		"typescript": "7.0.2"
+		"typescript": "7.1.1-rc"
 	}
 }

@@ -6,7 +6,7 @@ A native player built on a binding can tell its user that the catalog
 listed renditions it skipped because a newer moq-hang draft defines them,
 the way `@moq/watch` warns and `hang::Catalog::skipped` reports. `MoqCatalog`
 in `rs/moq-ffi/src/media.rs` carries the skipped video and audio rendition
-IDs with their versions, and every wrapper (Python, Go, Kotlin, Swift, Dart,
+IDs with their versions, and every retained wrapper (Python, Go, Kotlin, Swift,
 C, C++) exposes them under the same name.
 
 ## Plan

@@ -23,4 +23,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Browser WHIP and WHEP round trip](/quest/m3/whip-whep-browser.md) - the browser counterpart of this interop test
+- [Browser WHIP and WHEP round trip](/quest/0.22.x/whip-whep-browser.md) - the browser counterpart of this interop test

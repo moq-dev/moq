@@ -64,6 +64,12 @@ pub enum Error {
 		expected: usize,
 	},
 
+	/// A filter chain's plugin failed to load, crashed, or kept missing its
+	/// deadline. The chain bypasses that filter and keeps the audio flowing;
+	/// `filter::Status::Failed` carries this to the chain's observers.
+	#[error("audio plugin: {0}")]
+	Plugin(String),
+
 	/// The sample-rate converter could not be constructed.
 	#[error("resample construction: {0}")]
 	ResamplerConstruction(String),

@@ -256,12 +256,8 @@ async fn replay_in(ops: &[Op], peer: Peer) -> Option<Replayed> {
 	// As the Subscribe Stream starts a lite-07 subscription: each range steers by its own
 	// policy, and the subscription as a whole by the top one.
 	let whole = lite::Policy::top(asked.iter().map(lite::Range::policy));
-	let steer = Steer {
-		priority: whole.priority,
-		order: whole.order,
-		ranges: Arc::new((0..).zip(asked.iter().map(Steering::of)).collect()),
-		inflight: Default::default(),
-	};
+	let steerings = Steerings::new(version, &asked);
+	let steer = steerings.steer(whole.priority, whole.order);
 	let steer_tx = kio::Producer::new(steer.clone());
 	let ctx = Subscription {
 		session: crate::driver::Transport::new(session),
@@ -278,7 +274,7 @@ async fn replay_in(ops: &[Op], peer: Peer) -> Option<Replayed> {
 		object_records: false,
 		meta: false,
 	};
-	let mut run = TrackRun::new(ctx, track.subscribe(bounds.groups()), bounds, 0, steer_tx);
+	let mut run = TrackRun::new(ctx, track.subscribe(bounds.groups()), bounds, 0, (steer_tx, steerings));
 
 	let mut out = Wire::default();
 	let mut latest: Option<u64> = None;
@@ -620,6 +616,7 @@ impl Explore for Accounting {
 			Op::Skip,
 			Op::Abort,
 			Op::Reset,
+			Op::Drop,
 			Op::Grant,
 		]);
 		out.extend(Preset::ALL.map(Op::Add));
@@ -647,7 +644,7 @@ fn check(peer: Peer) {
 	match kla::checker(Accounting::new(3, peer)).check() {
 		Ok(stats) => assert!(stats.distinct > 1_000, "{peer:?}: {stats:?}"),
 		Err(kla::Error::Violation(violation)) => {
-			let ops: Vec<Op> = violation.trace.steps.iter().map(|step| step.event).collect();
+			let ops = &violation.trace.events;
 			panic!("{peer:?}: {} after {ops:?}", violation.rule);
 		}
 		Err(err) => panic!("{err:?}"),
@@ -738,10 +735,10 @@ fn the_histories_reach_every_outcome() {
 	assert!(lost.streams.iter().any(|stream| stream.reset == Some(None)), "{lost:?}");
 }
 
-/// A group the subscription owes but has not handed out yet, aborted by its producer or reset
-/// upstream, is named in SUBSCRIBE_DROP rather than passed over: before, the run never named it, so the
-/// subscriber waited on it for good. Whether it waited for credit and gave way to a newer
-/// group, or arrived behind one waiting in the subscription's order.
+/// A group the subscription owes but has not handed out yet, aborted or dropped by its producer
+/// or reset upstream, is named in SUBSCRIBE_DROP rather than passed over, so the subscriber never
+/// waits on it for good. Whether it waited for credit and gave way to a newer group, or arrived
+/// behind one waiting in the subscription's order.
 #[test]
 #[cfg_attr(miri, ignore = "replays a run loop")]
 fn an_owed_group_aborted_unread_is_dropped() {
@@ -753,6 +750,8 @@ fn an_owed_group_aborted_unread_is_dropped() {
 	assert_eq!(dropped(&gave_way), [(0, 1)]);
 	let reset = quiet(&[Op::Open, Op::Write, Op::Reset], peer);
 	assert_eq!(dropped(&reset), [(0, 1)]);
+	let dropped_producer = quiet(&[Op::Open, Op::Write, Op::Drop], peer);
+	assert_eq!(dropped(&dropped_producer), [(0, 1)]);
 	let behind = quiet(
 		&[
 			Op::Add(Preset::Time),
@@ -775,21 +774,4 @@ fn dropped(wire: &Wire) -> Vec<(u64, u64)> {
 			_ => None,
 		})
 		.collect()
-}
-
-/// Dropping an unfinished group's producer abandons it too, but tells the track nothing, so
-/// a subscription that owes it unread names it only once the track next changes: quiet, it
-/// waits on it for good. The search leaves [`Op::Drop`] out; this pins the shortest
-/// counterexample until <https://github.com/moq-dev/moq/issues/10459> fixes it.
-#[test]
-#[cfg_attr(miri, ignore = "replays a run loop")]
-fn a_dropped_group_owed_unread_waits_for_the_next_change() {
-	let peer = Peer {
-		plain: false,
-		unacked: false,
-	};
-	let replayed = replay(&[Op::Open, Op::Write, Op::Drop], peer).expect("replays");
-	assert_eq!(replayed.quiet.check_quiet(), Err("Settled"));
-	let changed = quiet(&[Op::Open, Op::Write, Op::Drop, Op::Write], peer);
-	assert_eq!(dropped(&changed), [(0, 1)]);
 }

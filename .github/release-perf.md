@@ -1,5 +1,71 @@
 # Release performance comparison
 
+## lite-07 bounded reads (2026-12-13)
+
+Decided 2026-12-13 (maintainer, on
+[moq-dev/moq#11571](https://github.com/moq-dev/moq/pull/11571#issuecomment-7679452616)):
+the accepted cost of reading one held group per request in `fetch_range`
+is 548k to 1.12M instructions per group across relay topologies. The two
+historical lite-06 FETCH samples below cost 455k and 643k. The maintainer
+rejected specializing the shared cursor for one exact position and
+redesigning it.
+
+- **Protocol cost, accepted.** lite-07 has no FETCH: it asks for a held group
+  with a `SUBSCRIBE` bounded to it, so each hop opens a bidi stream for the
+  request and a uni stream for the group, four on a cold relay miss. lite-06's
+  FETCH carried the group inline on its one bidi stream. No cursor work removes
+  that floor, and lite-06 FETCH no longer exists to pair against.
+- **Amortized by spans.** `session_delivery_fetch_range` and
+  `session_delivery_fetch_frames` read one group per request, the shape lite-07
+  doesn't amortize. `session_delivery_fetch_span` reads the same bursts through
+  one bounded subscription each: at 16 groups a group costs 195k to 375k, below
+  lite-06 FETCH's per-group cost.
+- **Accidental cost, deferred.** The shared setup and lock-pass wins found
+  while measuring (coalescing `TrackRun::poll_track`'s passes, registering drop
+  and miss state lazily, and counting admission once at setup) belong to
+  [the track-lock quest](/quest/0.22.x/relay-track-lock.md), since every
+  subscription pays them.
+
+Swole sim instructions per group read (round total over viewers times burst),
+lite-07 relay backend at
+[06312c8703](https://github.com/moq-dev/moq/commit/06312c8703853ecac34633956180dc33d1ea3829)
+with the [session benchmark changes from moq-dev/moq#11625](https://github.com/moq-dev/moq/pull/11625)
+applied. The base revision alone has no span benchmark. The lite-06 column is
+[moq-dev/moq#11571](https://github.com/moq-dev/moq/pull/11571)'s historical
+sweep on
+[35e6841f4f](https://github.com/moq-dev/moq/commit/35e6841f4fdd52d025490d7e8a2d0af40609c7f2).
+
+| Shape (publishers / viewers / burst) | `fetch_range` | `fetch_span` | lite-06 FETCH |
+| --- | ---: | ---: | ---: |
+| 1 / 1 / burst 2 | 1,005,716 | 703,299 | |
+| 1 / 1 / burst 16 | 1,026,737 | 355,456 | |
+| 1 / 16 / burst 2 | 575,546 | 396,472 | |
+| 1 / 16 / burst 16 | 547,951 | 195,581 | |
+| 16 / 1 / burst 2 | 1,008,574 | 703,048 | |
+| 16 / 1 / burst 16 | 1,028,068 | 354,430 | |
+| 16 / 16 / burst 2 | 1,108,020 | 801,145 | 642,866 |
+| 16 / 16 / burst 16 | 1,115,044 | 374,500 | |
+
+| `fetch_frames` (publishers / viewers / frames) | lite-07 | lite-06 FETCH |
+| --- | ---: | ---: |
+| 1 / 1 / 4 | 1,007,113 | 454,553 |
+| 1 / 1 / 256 | 7,199,447 | |
+| 1 / 16 / 4 | 611,495 | |
+| 1 / 16 / 256 | 3,808,019 | |
+| 4 / 1 / 4 | 1,007,700 | |
+| 4 / 1 / 256 | 7,197,012 | |
+| 4 / 16 / 4 | 718,338 | |
+| 4 / 16 / 256 | 4,498,699 | |
+
+Rerun on an x86_64 Linux host (swole's simulator fingerprints only x86_64):
+
+```sh
+mkdir -p .tmp
+run_swole() { quest gate nix develop --command nix run --inputs-from . swole -- "$@" -- -p moq-relay --features test-support --bench session; }
+run_swole list | grep 'fetch_.*lite-07' >.tmp/rows
+run_swole sim --benchmarks .tmp/rows --report .tmp/sweep.json
+```
+
 ## Chat startup loss (2026-11-27)
 
 The groups `main` lost while `chat`'s 2,000 viewers joined were two things:
@@ -24,7 +90,7 @@ generator never counted.
   publisher opened their streams. The relay used less CPU in those rounds (1.9
   to 2.8 cores) than in clean ones (4.1 to 4.2), so it stops draining its one
   socket rather than running out of CPU.
-  [Relay receive backlog](/quest/m3/relay-receive-backlog.md) owns the cause.
+  [Relay receive backlog](/quest/0.22.x/relay-receive-backlog.md) owns the cause.
 
 Read in key order, the backlog mostly shows as late groups and a lower
 delivered rate rather than as `loss_pct`. QUIC retransmits what the kernel
@@ -143,7 +209,7 @@ lock per drop poll, reading the revision that says whether a stale run
 received from upstream may be gone even when the reader held none;
 [moq-dev/moq#8979](https://github.com/moq-dev/moq/pull/8979) skips that read
 when nothing was received. The rest is accepted for the cut as the cost of drop
-forwarding and fills; [Track lock passes](/quest/m3/relay-track-lock.md)
+forwarding and fills; [Track lock passes](/quest/0.22.x/relay-track-lock.md)
 plans cutting it.
 
 All runs on `fedora` (32 CPUs, shared: one-minute load 24 to 66), `release`
@@ -444,7 +510,7 @@ Accepted, flat per operation:
 - e2ee `protect` is 1.5x release on grouped frames and 1.21x on datagrams. The
   crypto is unchanged; the rest is the per-group model cost accepted above.
   Both branches expand the AES-GCM key on every frame, about a quarter of
-  `protect`, which the [performance audit](/quest/m3/audit-perf.md) owns.
+  `protect`, which the [performance audit](/quest/0.22.x/audit-perf.md) owns.
 - gst `moqsink/eos` is +12% instructions per event, from
   [moq-dev/moq#5512](https://github.com/moq-dev/moq/pull/5512) and the gstreamer-rs 0.25
   bump in [moq-dev/moq#6169](https://github.com/moq-dev/moq/pull/6169).
@@ -457,7 +523,7 @@ Accepted, flat per operation:
   frame) and the IETF `/fetch` delivery rows also reappear unchanged.
 - The TS export still grows with track count (1.50x at `1x1` to 2.24x at
   `16x64`). The T-STD schedule scans and sorts every queued unit per PCR slot,
-  which the [performance audit](/quest/m3/audit-perf.md) owns.
+  which the [performance audit](/quest/0.22.x/audit-perf.md) owns.
 
 Noise: `frame_recv/upfront/size=262144/streams=64` is 3 to 4x in wall time at
 0.96x instructions. Its 1.6M page faults (against 192k) are glibc returning
@@ -483,7 +549,7 @@ Decided 2026-10-25 (maintainer), in
   the cut; [moq-dev/moq#6921](https://github.com/moq-dev/moq/pull/6921)
   flattened it.
 - The TS schedule's growth is left to the
-  [performance audit](/quest/m3/audit-perf.md); it does not block the cut.
+  [performance audit](/quest/0.22.x/audit-perf.md); it does not block the cut.
 - ✅ Completed 2026-11-05 (see Final relay pairing): re-run the relay fanout pairing on a
   quiet host, recording `/proc/loadavg`, with
   `BENCH_ARTIFACTS=<scratch> just bench origin/release` (it also re-checks
@@ -620,4 +686,4 @@ live read is accepted, per delivered group through the session (see the
 
 ## Related
 
-- [Performance audit](/quest/m3/audit-perf.md) - compares nightly to nightly; this report compares main to release
+- [Performance audit](/quest/0.22.x/audit-perf.md) - compares nightly to nightly; this report compares main to release

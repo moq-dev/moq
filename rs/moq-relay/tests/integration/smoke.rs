@@ -139,6 +139,16 @@ fn client_version(version: Option<moq_net::Version>) -> moq_tokio::Client {
 #[tokio::test]
 async fn relay_websocket_round_trip_uses_newest_version() {
 	let (port, web_handle) = spawn_relay().await;
+
+	let resp = kio::clock::timeout(TIMEOUT, reqwest::get(format!("http://127.0.0.1:{port}/health")))
+		.await
+		.expect("health request timeout")
+		.expect("health request failed");
+
+	assert_eq!(resp.status(), reqwest::StatusCode::OK);
+	let body = resp.text().await.expect("health body");
+	assert_eq!(body, "ok\n");
+
 	let url: url::Url = format!("ws://127.0.0.1:{port}/smoke").parse().expect("parse url");
 	let expected_version = newest_lite_version();
 
@@ -883,23 +893,6 @@ async fn raw_quic_path_reaches_server() {
 	}
 
 	handle.abort();
-}
-
-/// `/health` is a liveness probe that always returns `200 ok`.
-#[tokio::test]
-async fn health_endpoint_reports_ok() {
-	let (port, web_handle) = spawn_relay().await;
-
-	let resp = kio::clock::timeout(TIMEOUT, reqwest::get(format!("http://127.0.0.1:{port}/health")))
-		.await
-		.expect("health request timeout")
-		.expect("health request failed");
-
-	assert_eq!(resp.status(), reqwest::StatusCode::OK);
-	let body = resp.text().await.expect("health body");
-	assert_eq!(body, "ok\n");
-
-	web_handle.abort();
 }
 
 /// Dial once and hand back the client with its connection.

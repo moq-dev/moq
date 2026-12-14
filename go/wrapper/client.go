@@ -127,7 +127,7 @@ type QUICConfig struct {
 	GSO *bool
 	// MTUDiscovery toggles path MTU discovery.
 	MTUDiscovery *bool
-	// CongestionControl picks the congestion control algorithm; nil runs BBR v3.
+	// CongestionControl picks the congestion control algorithm; nil runs KBR.
 	CongestionControl *CongestionControl
 	// Qlog is a directory, which must exist, to write qlog traces into.
 	Qlog string
@@ -338,11 +338,10 @@ func (c *Client) Follow(path string, identity *Identity) (*Following, error) {
 	return c.consumer.Follow(path, identity)
 }
 
-// Request resolves one publisher identity of the broadcast at path as soon as
-// it can be served: an existing exact-path broadcast, a covering announced
-// route, or a dynamic fallback on the origin, or an error. Unlike Follow, it
-// does not wait for a future announcement. A non-nil identity refuses any other
-// stream.
+// Request waits for covering sessions' initial announcements unless pinned.
+// It resolves one publisher identity through the best route covering path,
+// or returns an error if nothing serves it once discovery syncs. A non-nil
+// identity refuses any other stream. Unlike Follow, it returns only once.
 func (c *Client) Request(ctx context.Context, path string, identity *Identity) (*BroadcastConsumer, error) {
 	return c.consumer.Request(ctx, path, identity)
 }

@@ -16,6 +16,16 @@ A camera lost after going live keeps the broadcast announced (by
 design, so a capture gap only edits the catalog) while the badge says NO SOURCE, then CAMERA
 FAILED once the reopen budget runs out.
 
+## Coverage
+
+| Code | Model |
+| --- | --- |
+| `js/publish/src/source/camera.ts` `Camera.#run`, `Camera.#retry` `js/publish/src/source/retry.ts` `Retry.LIMIT`, `Retry.failed`, `Retry.spent` | `Choose`, `Grant`, `Deny`, `Lost`, `Reopened`, `Spent`, `Stop` |
+| `js/publish/src/video/encoder.ts` `Encoder.settled` `js/publish/src/audio/encoder.ts` `Encoder.settled` | `Settle` |
+| `js/publish/src/announce.ts` `run` | `Gate` |
+| `js/net/src/connection/reload.ts` `Reload.#connect` | `Connect`, `Drop` |
+| `js/publish/src/ui/components/status-badge.ts` `statusBadge` | `Badge` |
+
 ## Run
 
 ```sh

@@ -540,6 +540,21 @@ fn grouped_roundtrip() {
 	));
 }
 
+/// Frame `2^32 - 1` is the last valid index: it seals, and the one after it is `identity`.
+#[test]
+fn grouped_frames_reach_u32_max() {
+	let pair = pair("video");
+	let mut group = pair.producer.append_group(frame(1, b"frame-zero")).unwrap();
+	group.skip_to(u32::MAX);
+	group.write_frame(frame(2, b"last")).unwrap();
+	assert_eq!(group.next_frame(), u32::MAX);
+	assert_eq!(
+		group.write_frame(frame(3, b"past")).unwrap_err().to_string(),
+		"identity"
+	);
+	assert_eq!(group.next_frame(), u32::MAX);
+}
+
 /// Each group seals under a key of its own, so the same frame in two groups differs beyond the
 /// nonce, and a group's ciphertext does not open as another's.
 #[test]

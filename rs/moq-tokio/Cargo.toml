@@ -33,7 +33,7 @@ test-support = ["kio/sim", "kuic/sim", "moq-net/test-support"]
 _relay = ["moq-net/_relay"]
 # Reload TLS files and QUIC-LB peers when they change on disk, and publish `watch`. Without
 # it, those files are read once at startup.
-watch = ["dep:notify"]
+watch = ["moq-crypto/watch"]
 # Read TOML files: a config file merged under the command line and environment
 # (`cli::Merge`), and a QUIC-LB peers file.
 toml = ["dep:toml"]
@@ -42,11 +42,11 @@ toml = ["dep:toml"]
 env-filter = ["tracing-subscriber/env-filter"]
 
 [dependencies]
-bytes = "1"
+bytes = { workspace = true }
 # Family-restricted `getaddrinfo`, so the AAAA and A queries can be issued separately
 # (RFC 8305 section 3) while still going through the system resolver.
 dns-lookup = "4"
-futures = "0.3"
+futures = { workspace = true }
 hex = { workspace = true }
 http = "1"
 # Parses the WebSocket upgrade response without reading past it.
@@ -59,49 +59,36 @@ kongest = { workspace = true }
 kuic = { workspace = true, features = ["_quiesce"] }
 kuic-sock = { workspace = true }
 mdns-sd = { workspace = true }
-# The shared rustls provider, the process default (rind's when none is), re-exported as `crypto`.
-# Needs no moq-net.
-moq-crypto = { workspace = true, features = ["provider"] }
+# The shared rustls provider, the process default (rind's when none is), re-exported as `crypto`,
+# and the TLS configs, re-exported as `tls`. Needs no moq-net.
+moq-crypto = { workspace = true, features = ["provider", "tls"] }
 moq-net = { workspace = true, features = ["async"] }
-notify = { version = "9", optional = true }
 qmux = { workspace = true }
-rand = "0.10.1"
-rcgen = { workspace = true }
-reqwest = { version = "0.13", default-features = false }
+rand = { workspace = true }
+reqwest = { workspace = true }
 rind = { workspace = true }
-rind-rcgen = { workspace = true }
 rustc-hash = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
-# OS-native server-cert verifier for the rustls backend.
-rustls-platform-verifier = "0.7"
-rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }
-serde = { version = "1", features = ["derive"] }
-serde_with = { version = "3", features = ["hex"] }
-thiserror = "2"
+serde = { workspace = true }
+serde_with = { workspace = true, features = ["hex"] }
+thiserror = { workspace = true }
 # `stats` builds jemalloc's counters, which each SIGUSR1 logs as the exact live heap.
 tikv-jemalloc-ctl = { version = "0.7", features = ["stats"], optional = true }
 tikv-jemallocator = { version = "0.7", features = ["profiling", "unprefixed_malloc_on_supported_platforms"], optional = true }
-time = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 # The TLS stream `tcp::TlsAcceptor` accepts from a listener sharing its port.
 tokio-rustls = { workspace = true }
 # The WebSocket upgrade's HTTP handshake; qmux runs the frames after it.
 tokio-tungstenite = { workspace = true, features = ["handshake"] }
 toml = { workspace = true, optional = true }
-tracing = "0.1"
-tracing-subscriber = "0.3"
-url = { version = "2", features = ["serde"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+url = { workspace = true, features = ["serde"] }
 usage-rs = { workspace = true, features = ["config"] }
 web-transport-proto = { workspace = true }
-x509-parser = { workspace = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
-# Android's platform verifier needs a JNI handle to the app Context (see
-# `tls::init_android`); jni is the bridge. Until init runs, verification falls
-# back to the bundled Mozilla roots.
-jni = { workspace = true }
 tracing-android = "0.2"
-webpki-roots = "1"
 
 [target.'cfg(unix)'.dependencies]
 # Errno constants for classifying an `accept(2)` failure (`accept::Failure`).
@@ -109,16 +96,16 @@ webpki-roots = "1"
 libc = { workspace = true }
 
 [dev-dependencies]
-anyhow = "1"
-bytes = "1"
+anyhow = { workspace = true }
+bytes = { workspace = true }
 chrono = "0.4"
-criterion = { package = "bench-harness", path = "../bench-harness" }
 # Use the channel type behind `mdns_sd::Receiver` so the mDNS readiness gate can
 # be driven with synthetic daemon events.
 flume = "0.12"
 kio = { path = "../kio", features = ["manual", "sim"] }
-# A bufferbloated path for the receive-credit tests and benchmark.
-moq-shaper = { path = "../moq-shaper" }
+# A bufferbloated path for the receive-credit tests and benchmark, and held acknowledgments
+# for the track stats test.
+moq-shaper = { path = "../moq-shaper", features = ["test"] }
 # The tests drive the QUIC driver directly and run sessions on the simulator. Only
 # `test-support`, so a test build keeps the features it was asked for.
 moq-tokio = { path = ".", default-features = false, features = ["test-support"] }
@@ -135,13 +122,12 @@ serde_json = { workspace = true }
 # worker tests can prove a stopped group closed its own, and port reservations
 # that never listen, so a test needn't release a port another test could take.
 socket2 = { workspace = true, features = ["all"] }
-tempfile = "3"
-# Runs the tests that need a variable set in a child process given it.
-test-env = { path = "../test-env" }
+swole = { workspace = true }
+tempfile = { workspace = true }
 # test-util adds tokio::time::pause/auto-advance for the time-dependent tests.
 tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls = { workspace = true }
-toml = "1.1"
+toml = { workspace = true }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
@@ -149,5 +135,11 @@ workspace-hack = { path = "../workspace-hack" }
 [[bench]]
 name = "fanout"
 harness = false
+
+# Accept bursts, Happy Eyeballs, and GOAWAY handover on kio's simulator.
+[[bench]]
+name = "tokio_connect"
+harness = false
+
 [lints]
 workspace = true

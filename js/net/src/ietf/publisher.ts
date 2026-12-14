@@ -4,6 +4,7 @@ import type { Credential, Grant } from "../auth.ts";
 import { Gate } from "../auth_gate.ts";
 import type { AuthSession } from "../auth_session.ts";
 import { enforceGrant } from "../auth_session.ts";
+import type { Audience } from "../bandwidth.ts";
 import type * as broadcast from "../broadcast.ts";
 import { Withdrawal } from "../connection/withdrawal.ts";
 import type * as datagram from "../datagram.ts";
@@ -402,6 +403,9 @@ export class Publisher {
 	// The bytes a request carries for a route's token, for only the tokens this session issued.
 	#auth?: Carrier;
 
+	// The connection this session serves for, whose allocator counts its subscriptions.
+	#audience?: Audience;
+
 	/**
 	 * Creates a new Publisher instance.
 	 *
@@ -417,6 +421,7 @@ export class Publisher {
 		cluster,
 		grant = new Signal<Grant | undefined>(undefined),
 		auth,
+		audience,
 	}: {
 		/** The WebTransport session, for uni streams. */
 		quic: WebTransport;
@@ -436,8 +441,11 @@ export class Publisher {
 		grant?: Getter<Grant | undefined>;
 		/** This session's tokens, which a route names for its request to carry. */
 		auth?: Carrier;
+		/** The connection this session serves for, whose allocator counts its subscriptions. */
+		audience?: Audience;
 	}) {
 		this.#quic = quic;
+		this.#audience = audience;
 		this.#datagramWriter = DatagramStream.datagramWriter(quic);
 		this.#grant = grant;
 		this.#gate = new Gate(grant);
@@ -528,11 +536,13 @@ export class Publisher {
 			// Parked past a bounded window's end: the peer reads this stream's end as the track's.
 			// Every other filter starts at the live edge, which resolves once subscribed.
 			return hooks.parked(
-				source.track(msg.trackName).subscribe(
+				hooks.consumeIn(
+					source.track(msg.trackName),
 					atPolicy(fixed.start ? serveRequest(fixed) : LIVE_JOIN, {
 						priority: fromWire(msg.subscriberPriority),
 						order: msg.groupOrder,
 					}),
+					this.#audience,
 				),
 			);
 		};

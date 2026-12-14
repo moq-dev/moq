@@ -54,8 +54,8 @@ through an ordered track reader whose own live join's `max` is what the ring hol
 the delay plus the stretch threshold, past which the ring would skip the hole's
 audio anyway, and plays each gap that reader reports as the hole. The reader
 gives up on a missing group by the same two clocks as any stale group: once the
-newest frame is that far past where the group after it starts, or that group
-arrived that long ago. A late burst that fills a hole a moment after the group
+newest frame is that far past the earliest frame known in any group after it, or
+the group after it arrived that long ago. A late burst that fills a hole a moment after the group
 past it lands still plays it, and a viewer resuming behind a replayed backlog
 does not hold the live audio for the backlog's oldest group. That reader's
 budget is its own: a second subscription to the same track, read in arrival
@@ -495,6 +495,10 @@ constant offset between tracks cancels out of `measured`: a video encoder that
 flushes 200 ms behind the audio encoder produces the same video target as one
 that does not, and its frames would all arrive 200 ms late for the shared clock.
 
+Natively, only audio estimates its target yet: `moq play`'s video holds no
+estimator of its own, so under `--delay auto` the shared clock follows audio's
+target alone, or a constant 100 ms with no audio.
+
 The catalog `delay` field carries that offset. It is an addend, not a floor,
 because nothing on this page contains it, and it is never lowered.
 
@@ -888,12 +892,17 @@ runs at the cap and a smaller one decays with a 500 ms time constant.
 
 ### Decision
 
-At each hop boundary a player decides on four inputs, in frames:
+At each hop boundary a player decides on five inputs, in frames:
 
 - `lag`: how far the playhead trails the shared clock, negative when it plays
   ahead of it. The clock is where it stands at that boundary, so it advances
   through a device read.
 - `depth`: the received audio ahead of the playhead, decoded or not.
+- `trough`: the least `depth` at the last 50 hop boundaries the player decided
+  (500 ms), this one included, each less the shifts splices took since, so
+  speeding up never takes the same room twice. A skip that drops what the
+  stretch holds starts it afresh. Arrivals spaced further apart than the
+  window still cycle.
 - `bound`: how far audio may trail the clock: the player's `stretch` setting
   (200 ms by default), or for a buffered player the larger of it and the
   lookahead. It sizes nothing else.
@@ -901,9 +910,10 @@ At each hop boundary a player decides on four inputs, in frames:
   render quantum in the browser.
 
 With `cushion = 2 * hop + read` and `least = floor(hop / 2)`, the decision is a
-`pace` (the rate less real time: positive plays faster), the least and most one
-splice may shift the playhead (`low` and `high`; a positive shift skips ahead,
-a negative one repeats), and whether it is `urgent`:
+`pace` (the rate less real time: positive plays faster), the range one splice
+may shift the playhead (`low` and `high`, which the splice may widen toward
+zero; a positive shift skips ahead, a negative one repeats), and whether it is
+`urgent`:
 
 1. `bound <= 0`: hold.
 2. `depth < cushion` and `lag < bound`: bridge, with `pace = -CAP`,
@@ -911,15 +921,23 @@ a negative one repeats), and whether it is `urgent`:
 3. `|lag| <= least`: hold.
 4. Otherwise `pace = clamp(lag * 1000 / (R * GAIN), -CAP, CAP)`, not urgent.
    Behind the clock, `low = least` and
-   `high = floor(min(lag + least, depth - cushion))`; ahead of it,
+   `high = floor(min(lag + least, trough - cushion))`; ahead of it,
    `low = ceil(lag - least)` and `high = -least`.
 
-Hold is `pace = low = high = 0`, not urgent. So a splice moves the playhead at
-least half a hop, never carries it more than half a hop past the clock, never
-speeds up into the bridge's cushion, and a bridge never lets audio trail the
+Hold is `pace = low = high = 0`, not urgent. So a splice onto the clock moves
+the playhead at least half a hop, no splice carries it more than half a hop
+past the clock or speeds up into the bridge's cushion, and a bridge never lets audio trail the
 clock past the bound. The cushion is the stretch's window less the hop a splice
 plays, and one device read: a slowdown must start while a splice still has
 received audio to search.
+
+Speeding up reads the `trough` rather than the `depth`, since arrivals land a
+frame or a flush at a time: the depth peaks as one lands and falls to its
+trough before the next. Speeding up into a peak would leave the next trough
+inside the cushion for a bridge to repeat, and the two would cycle for as long
+as the clock asks for less depth than the cushion and that sawtooth, splicing
+every few hops for no net movement. On the trough, a playhead asked for less
+settles behind the clock by what the cushion needs, and stops splicing.
 
 A moved target moves the clock, so a rise leaves audio ahead of it and a fall
 leaves audio behind, and both become ordinary slowing down and speeding up
@@ -949,6 +967,14 @@ when urgent. The shift's range is
 the decision's `[low, high]`, within ±`floor(allowance)`, at least `-head` (the
 history held) and at most what is held past the playhead less a hop; when not
 urgent, also within a hop of `owed`, `[ceil(owed) - hop, floor(owed) + hop]`.
+So a splice keeps a tone's phase, the range then widens toward zero. With
+`near` and `far` its ends' distances from zero in the pace's direction, a
+splice that is not urgent waits until `far >= hop`; then `near` becomes
+`min(near, max(far - hop, min(least, ceil(far / 2))))`. Every range from half
+its far end, or from `least`, to the far end holds a whole period of any tone it
+reaches, so a splice onto the clock keeps the phase of any period up to a hop,
+and a bridge, which cannot wait for a spent allowance to refill, that of any
+period up to its reach.
 An empty range, or a zero shift, splices nothing. A splice subtracts its shift
 from `owed`, clamped to ±`span`, and its size from the allowance, so past one
 span the stretch never moves the playhead faster than the cap.
@@ -1035,7 +1061,7 @@ of about one window.
 ### Stretch corpus
 
 `audio-jitter/stretch/decisions.json` holds the rule's cases, each a device
-rate and the four inputs with the decision they produce. Compare exactly.
+rate and the five inputs with the decision they produce. Compare exactly.
 
 `audio-jitter/stretch/corpus.json` holds the splice's cases, each a device rate
 and channel count, interleaved input PCM, the decision for each hop boundary
@@ -1044,7 +1070,9 @@ interleaved output PCM. The input is fed as a player does, topped up to a
 window before each boundary. Compare shifts exactly and output within 1e-6
 absolute sample amplitude. It covers a hold, speeding up and slowing down on
 a voiced signal, a bridge through its allowance and the refill after, a pace
-that turns around, a narrow range, music, noise, silence, linked stereo,
+that turns around, a range too narrow to splice onto the clock, tones kept in
+phase by a widened range and by a bridge with a spent allowance, music, noise,
+silence, linked stereo,
 stereo in opposite phase, and splices at 8, 16, 44.1, and 48 kHz.
 
 `stretch/reference.ts` generated both, from this page and not from either

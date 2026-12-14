@@ -459,6 +459,7 @@ async fn assert_open_until_closed(
 /// The scripted server admits, and every request carries what the relay knows.
 #[tokio::test]
 async fn admits_and_reports_the_session() {
+	let _clock = crate::manual();
 	let script = Script::new(grant(Duration::from_secs(3600)));
 	let (port, relay) = spawn_relay(build_auth(script.spawn().await)).await;
 	let (pub_session, sub_session) = connect_and_round_trip(&room_url("tcp", port)).await;
@@ -484,6 +485,7 @@ async fn admits_and_reports_the_session() {
 /// a policy keyed on `tcp` sees only the plaintext link.
 #[tokio::test]
 async fn reports_a_tls_session_as_tls() {
+	let _clock = crate::manual();
 	let script = Script::new(grant(Duration::from_secs(3600)));
 	let mut config = moq_tokio::listen::Config::default();
 	config.tcp.tls = Some(true);
@@ -515,6 +517,7 @@ async fn write_all(send: &mut qmux::SendStream, mut data: &[u8]) {
 /// A moq-transport client's SETUP token reaches the auth server byte for byte.
 #[tokio::test]
 async fn forwards_the_setup_token() {
+	let _clock = crate::manual();
 	use moq_net::transport::poll::{RecvStream as _, Session as _};
 
 	for websocket in [false, true] {
@@ -588,6 +591,7 @@ async fn forwards_the_setup_token() {
 /// in the query as a `?jwt=`.
 #[tokio::test]
 async fn a_configured_token_is_the_connection_credential() {
+	let _clock = crate::manual();
 	let token = moq_auth::Token::new(moq_auth::Token::OUT_OF_BAND, b"credential".to_vec());
 	for (versions, setup, query) in [
 		(vec!["moq-lite-07"], Some(token.clone()), None),
@@ -646,9 +650,52 @@ async fn a_configured_token_is_the_connection_credential() {
 	}
 }
 
+/// A URL carrying a lone empty `?jwt=` still connects with a configured token: the dial
+/// replaces it rather than sending a second `jwt` the verifier refuses as a duplicate.
+#[tokio::test]
+async fn a_configured_token_replaces_an_empty_url_jwt() {
+	let keys = tempfile::tempdir().unwrap();
+	let key = moq_auth::Key::generate(moq_auth::Algorithm::HS256, None).unwrap();
+	let key_path = keys.path().join("key.jwk");
+	key.to_file(&key_path).unwrap();
+	let claims = moq_auth::Claims::default()
+		.with_root("room")
+		.with_subscribe([moq_auth::Prefix::all()]);
+	let token = key.sign(&claims).unwrap();
+
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let mut policy = moq_auth::serve::Policy::default();
+	policy.keys = Some(moq_auth::serve::Keys::File(key_path));
+	let server = moq_auth::serve::Server::new(policy).unwrap();
+	let auth_url: url::Url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+	let verifier = tokio::spawn(async move { server.serve(listener).await.unwrap() });
+	let (port, relay) = spawn_relay(build_auth(auth_url)).await;
+
+	// The default versions include ones without a SETUP token, so the token rides the URL too.
+	let client = client().with_credentials(vec![token.parse().unwrap()]);
+	let url: url::Url = format!("tcp://127.0.0.1:{port}/room?jwt=").parse().unwrap();
+	let session = kio::clock::timeout(TIMEOUT, client.with_subscriber(moq_tokio::origin::spawn()).connect(url))
+		.await
+		.expect("connect timeout")
+		.expect("the configured token was refused");
+	let mut grant = session.auth().grant();
+	kio::clock::timeout(TIMEOUT, async {
+		while grant.peek().is_none() {
+			grant.changed().await.expect("the relay refused the configured token");
+		}
+	})
+	.await
+	.expect("grant timeout");
+
+	session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+	relay.abort();
+	verifier.abort();
+}
+
 /// A refusal at connect, a 5xx, and a garbage reply all refuse the session.
 #[tokio::test]
 async fn refusals_and_outages_refuse_at_connect() {
+	let _clock = crate::manual();
 	let script = Script::new(grant(Duration::from_secs(3600)));
 	let (port, relay) = spawn_relay(build_auth(script.spawn().await)).await;
 
@@ -1044,17 +1091,21 @@ async fn a_moved_root_closes_live_sessions() {
 	relay.abort();
 }
 
-/// A refusal on re-check closes the session, and the `end` says why.
-/// 403, 401, and an empty grant are all a no.
+/// A refusal on re-check closes the session, and the `end` says why: a 401 refuses the
+/// credential, while a 403 or an empty grant forbids a credential that reaches nothing here.
 #[tokio::test]
 async fn a_refusal_closes_live_sessions() {
 	let clock = crate::manual();
 	let answers = [
-		("403", Answer::Status(403)),
-		("401", Answer::Status(401)),
-		("empty grant", Answer::Grant(Grant::default())),
+		("403", Answer::Status(403), moq_auth::lease::Reason::Forbidden),
+		("401", Answer::Status(401), moq_auth::lease::Reason::Refused),
+		(
+			"empty grant",
+			Answer::Grant(Grant::default()),
+			moq_auth::lease::Reason::Forbidden,
+		),
 	];
-	for (label, answer) in answers {
+	for (label, answer, expected) in answers {
 		let script = Script::new(grant(Duration::from_secs(3600)));
 		let (port, relay) = spawn_relay(build_auth(script.spawn().await)).await;
 		let (pub_session, sub_session) = connect_and_round_trip(&room_url("tcp", port)).await;
@@ -1070,7 +1121,7 @@ async fn a_refusal_closes_live_sessions() {
 			let Event::End { reason, .. } = &end.event else {
 				unreachable!()
 			};
-			assert_eq!(*reason, moq_auth::lease::Reason::Refused, "{label}");
+			assert_eq!(*reason, expected, "{label}");
 		}
 
 		relay.abort();
@@ -1209,8 +1260,8 @@ async fn http_routes_hold_a_lease() {
 	script.until("the fetch session ended", http_ends(2)).await;
 	let ended = ends(&script);
 	assert_eq!(ended.len(), 2, "the fetch session ended");
-	// Refused, not `done`: the lease was still held while the body streamed.
-	assert_eq!(end_reason(&ended[1]), moq_auth::lease::Reason::Refused);
+	// Forbidden, not `done`: the lease was still held while the body streamed.
+	assert_eq!(end_reason(&ended[1]), moq_auth::lease::Reason::Forbidden);
 	assert_open_until_closed(&script, [pub_session], "refusing the fetch").await;
 
 	drop(group);
@@ -1223,6 +1274,8 @@ async fn http_routes_hold_a_lease() {
 /// Over QUIC, the one transport whose connection reports its totals.
 #[tokio::test]
 async fn the_end_carries_duration_and_bytes() {
+	// QUIC over real UDP, whose pacing and loss timers run on real time.
+	kio::clock::host_time();
 	let script = Script::new(grant(Duration::from_secs(3600)));
 	let (addr, relay) = spawn_quic_relay(build_auth(script.spawn().await), None).await;
 	let url: url::Url = format!("moql://127.0.0.1:{}/room?jwt=token", addr.port())
@@ -1652,6 +1705,7 @@ impl Decider {
 /// gone, nobody is admitted.
 #[tokio::test]
 async fn an_embedded_decider_admits_and_revokes() {
+	let _clock = crate::manual();
 	let (auth, admissions) = moq_relay::auth::Auth::embedded("test-relay");
 	let decider = Decider::spawn(admissions, grant(Duration::from_secs(3600)));
 	let (port, relay) = spawn_relay(auth.clone()).await;
@@ -1833,6 +1887,7 @@ async fn closes_at_expires(clock: &kio::clock::Installed, consumer: moq_auth::le
 /// decider's grant admits sessions through the assembled relay.
 #[tokio::test]
 async fn a_relay_without_an_auth_source_is_decided_by_the_embedder() {
+	let _clock = crate::manual();
 	let _ = rind_rustls::default_provider().install_default();
 	let config = || {
 		let mut config = Config::default();
@@ -1927,9 +1982,10 @@ async fn an_unanswered_admission_closes_at_the_handshake_deadline() {
 /// Admission has no bound but the handshake deadline: a decision after more than
 /// ten seconds still admits the session, under a deadline or with `"0"`, which
 /// sets none. The wait stays under the transport's keep-alive, which a longer jump
-/// of the paused clock would trip on its own.
+/// of the clock would trip on its own.
 #[tokio::test]
 async fn a_late_decision_within_the_deadline_admits() {
+	let clock = crate::manual();
 	let wait = Duration::from_secs(11);
 	for timeout in [Some(Duration::from_secs(30)), None] {
 		let (relay, mut admissions, connecting) = connect_through_embedded_admission(timeout).await;
@@ -1937,9 +1993,7 @@ async fn a_late_decision_within_the_deadline_admits() {
 		let running = tokio::spawn(relay.run());
 		let admission = admissions.next().await.expect("the admission is asked");
 
-		tokio::time::pause();
-		tokio::time::advance(wait).await;
-		tokio::time::resume();
+		clock.advance(wait);
 		let (lease, consumer) = moq_auth::lease::Producer::new(grant(Duration::from_secs(3600)));
 		admission.grant(consumer);
 		let connection = kio::clock::timeout(TIMEOUT, connecting)
@@ -1972,6 +2026,8 @@ async fn a_late_decision_within_the_deadline_admits() {
 /// WebTransport CONNECT host selected no certificate and never stands in for one.
 #[tokio::test]
 async fn quic_and_webtransport_report_distinct_auth_transports() {
+	// QUIC over real UDP, whose pacing and loss timers run on real time.
+	kio::clock::host_time();
 	let script = Script::new(grant(Duration::from_secs(3600)));
 	let (addr, relay) = spawn_quic_relay(build_auth(script.spawn().await), None).await;
 	for (scheme, expected) in [("moql", "quic"), ("https", "webtransport")] {
@@ -1997,6 +2053,7 @@ async fn quic_and_webtransport_report_distinct_auth_transports() {
 /// lite-07 carries a token in band.
 #[tokio::test]
 async fn in_band_tokens_widen_and_withdraw_live_prefixes() {
+	let _clock = crate::manual();
 	for scheme in ["tcp", "ws"] {
 		let mut initial = Grant::new(all(), "a".parse::<moq_auth::Prefix>().unwrap());
 		initial.expires = Some(kio::clock::wall() + Duration::from_secs(3600));
@@ -2274,6 +2331,7 @@ async fn relay_request_limits_distinguish_clients_and_peers() {
 /// Browser-visible policy refusals happen after the WebSocket upgrade, in MoQ's close registry.
 #[tokio::test]
 async fn websocket_refusal_is_in_band() {
+	let _clock = crate::manual();
 	use moq_auth::refusal::Reason;
 	use moq_net::transport::{
 		Error as _,
@@ -2348,6 +2406,7 @@ async fn websocket_publisher_role_is_refused_by_a_subscribe_only_grant() {
 /// as a refused dial does: it never went live, so a redial would present the same credential.
 #[tokio::test]
 async fn websocket_unauthorized_ends_a_first_session() {
+	let _clock = crate::manual();
 	let script = Script::new(grant(Duration::from_secs(3600)));
 	script.on_connect(Answer::Status(401));
 	let (port, relay) = spawn_ws_relay(build_auth(script.spawn().await)).await;

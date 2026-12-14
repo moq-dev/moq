@@ -146,6 +146,9 @@ pub struct Sink {
 	/// Keeps the driver thread running while this sink is alive, so dropping the
 	/// [`Engine`](super::Engine) that made it doesn't cut playback short.
 	engine: Arc<super::Handle>,
+	/// The stretch a [`playout`](crate::playout) opened it with, which each
+	/// [`playout::Sink::due`](crate::playout::Sink::due) applies.
+	pub(crate) stretch: Duration,
 }
 
 impl Sink {
@@ -538,6 +541,7 @@ pub(super) fn new(
 		overflowing: false,
 		shared,
 		engine,
+		stretch: Duration::ZERO,
 	};
 
 	let registration = Registration {

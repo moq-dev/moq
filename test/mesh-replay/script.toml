@@ -8,8 +8,9 @@ start = "old"
 
 # A cut or a crash lasts past the relays' 10s QUIC idle timeout, so each ends a session.
 down = "15s"
-# An event is over once no route or announce message moved for `quiet` and every
-# reader with a route is reading; one that takes longer than `settle` fails a reader.
+# An event is over once every dialed link is up, no route or announce message moved for
+# `quiet` since, every expected route is visible, and every expected follow has
+# read a group produced since restoration. Missing routes or reads fail after `settle`.
 quiet = "3s"
 settle = "60s"
 # A reader that read nothing for this long is unfed.
@@ -37,10 +38,11 @@ kind = "roll"
 to = "old"
 
 # Mid-roll, a relay still on the release ends a front at its session's close rather than wait
-# for the detour, leaving a follow holding a track that ended. It lasts until the release cut
-# ships the fix.
+# for the detour, leaving a follow holding a track that ended. The fix shipped in 0.22.0, so this
+# entry is likely stale.
 [[known]]
 check = "unfed"
 kind = "stuck"
 event = "roll"
-quest = "/quest/m3/release/cut.md"
+build = "old"
+quest = "/quest/0.22.0/mesh-replay-stale-known.md"

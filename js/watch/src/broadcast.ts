@@ -211,7 +211,7 @@ export type BroadcastInput = {
 
 	// Whether to follow the broadcast's announcements (`Origin.follow`), waiting for one before
 	// subscribing and moving to each restart. Defaults to true; pass false to request it once
-	// (`Origin.request`), subscribing immediately without waiting for an announcement.
+	// (`Origin.request`), ranking routes after covering sessions deliver their initial announcements.
 	follow: Getter<boolean>;
 
 	// Which catalog format to use. When `undefined` (the default), the format is

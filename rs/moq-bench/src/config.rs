@@ -27,6 +27,50 @@ pub struct Config {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub fanout: Option<String>,
 
+	/// Enable churn with this many alternating media and lossless publishers.
+	#[usage(long, env = "MOQ_BENCH_PUBLISHERS", setting = "publishers")]
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(crate) publishers: Option<u64>,
+
+	/// Seed for Zipf subscriber placement.
+	#[usage(long, env = "MOQ_BENCH_SEED", default = "42", setting = "seed")]
+	pub(crate) seed: u64,
+
+	/// Media broadcast lifetime in milliseconds.
+	#[usage(
+		long,
+		env = "MOQ_BENCH_MEDIA_LIFETIME_MS",
+		default = "3200",
+		setting = "media_lifetime_ms"
+	)]
+	pub(crate) media_lifetime_ms: u64,
+
+	/// Lossless broadcast lifetime in milliseconds.
+	#[usage(
+		long,
+		env = "MOQ_BENCH_CHAT_LIFETIME_MS",
+		default = "2400",
+		setting = "chat_lifetime_ms"
+	)]
+	pub(crate) chat_lifetime_ms: u64,
+
+	/// Media subscription lifetime in milliseconds.
+	#[usage(
+		long,
+		env = "MOQ_BENCH_MEDIA_REJOIN_MS",
+		default = "1300",
+		setting = "media_rejoin_ms"
+	)]
+	pub(crate) media_rejoin_ms: u64,
+
+	/// Lossless subscription lifetime in milliseconds.
+	#[usage(long, env = "MOQ_BENCH_CHAT_REJOIN_MS", default = "900", setting = "chat_rejoin_ms")]
+	pub(crate) chat_rejoin_ms: u64,
+
+	/// Lossless groups per burst.
+	#[usage(long, env = "MOQ_BENCH_BURST", default = "8", setting = "burst")]
+	pub(crate) burst: u64,
+
 	/// Spread connection and subscription startup over this duration to avoid a thundering herd.
 	#[usage(long, env = "MOQ_BENCH_STARTUP", default = "10s", setting = "startup")]
 	pub(crate) startup: moq_tokio::cli::Duration,
@@ -113,7 +157,21 @@ pub struct Config {
 	/// Provenance from the last [`Self::parse_and_merge`].
 	#[usage(skip)]
 	#[serde(skip)]
-	origins: Option<usage_rs::config::Resolved>,
+	origins: Option<Origins>,
+}
+
+/// The merge's resolved values and provenance.
+///
+/// `Resolved` holds every setting's value verbatim, `?jwt=` URLs and connection tokens
+/// included, and its derived `Debug` prints them all, which would put them in
+/// `Config::load`'s trace. Only provenance is read.
+#[derive(Clone)]
+struct Origins(usage_rs::config::Resolved);
+
+impl std::fmt::Debug for Origins {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("Origins(..)")
+	}
 }
 
 /// A tool that runs instead of the load generator.
@@ -130,6 +188,13 @@ impl Default for Config {
 		Self {
 			name: "bench".into(),
 			fanout: None,
+			publishers: None,
+			seed: 42,
+			media_lifetime_ms: 3200,
+			chat_lifetime_ms: 2400,
+			media_rejoin_ms: 1300,
+			chat_rejoin_ms: 900,
+			burst: 8,
 			startup: Duration::from_secs(10).into(),
 			duration: None,
 			report: Duration::from_secs(1).into(),
@@ -280,10 +345,38 @@ impl Config {
 		.map_err(|err| anyhow::anyhow!("{err}"))?;
 		deprecated.extend(config.deprecated());
 		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
-		config.origins = Some(resolved);
+		config.origins = Some(Origins(resolved));
 		// `Stats::report` feeds this into `kio::clock::interval`, which panics on a
 		// zero period. Reject it up front with a clear message.
 		anyhow::ensure!(!config.report().is_zero(), "--report must be greater than 0s");
+		if let Some(publishers) = config.publishers {
+			anyhow::ensure!(
+				config.fanout.is_none() && config.broadcasts.is_none() && config.subscribe.is_none(),
+				"--publishers owns the churn shape"
+			);
+			anyhow::ensure!(
+				publishers >= 2
+					&& config
+						.connections
+						.min
+						.min(config.connections.max)
+						.saturating_sub(publishers)
+						>= 2,
+				"churn needs at least two publishers and two subscribers"
+			);
+			anyhow::ensure!(
+				[
+					config.media_lifetime_ms,
+					config.chat_lifetime_ms,
+					config.media_rejoin_ms,
+					config.chat_rejoin_ms,
+					config.burst
+				]
+				.into_iter()
+				.all(|v| v > 0),
+				"churn lifetimes, rejoin intervals and burst must be positive"
+			);
+		}
 		if let Some(fanout) = &config.fanout {
 			anyhow::ensure!(!fanout.is_empty(), "--fanout must name a broadcast");
 			let connections = config.connections();
@@ -320,7 +413,7 @@ impl Config {
 	pub fn source(&self, key: &str) -> Option<&str> {
 		self.origins
 			.as_ref()
-			.and_then(|resolved| resolved.origin_key(key))
+			.and_then(|origins| origins.0.origin_key(key))
 			.map(usage_rs::config::Origin::describe)
 	}
 
@@ -371,7 +464,7 @@ impl Config {
 
 	/// Whether this configuration expects subscribers to receive media.
 	pub fn expects_delivery(&self) -> bool {
-		self.fanout.is_some() || self.subscribe().min.max(self.subscribe().max) > 0
+		self.publishers.is_some() || self.fanout.is_some() || self.subscribe().min.max(self.subscribe().max) > 0
 	}
 
 	/// Whether any connection may publish a generated broadcast.
@@ -383,6 +476,27 @@ impl Config {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// `Config::load` traces the merged config: neither the dial URL's credentials nor a
+	/// connection token may print, while provenance still answers.
+	#[test]
+	fn debug_redacts_credentials() {
+		if !test_env::Env::without(&["MOQ_CONNECT", "MOQ_CONNECT_TOKEN"]).isolate() {
+			return;
+		}
+		let config = Config::parse_and_merge([
+			"moq-bench",
+			"--connect=https://user:SECRET1@relay.example/SECRET2?jwt=SECRET3",
+			"--connect-token=SECRET4",
+		])
+		.unwrap();
+		assert_eq!(config.client.target.tokens.len(), 1);
+		let debug = format!("{config:?}");
+		assert!(!debug.contains("SECRET"), "Debug must not leak a credential: {debug}");
+		assert!(debug.contains("relay.example"), "Debug keeps the address: {debug}");
+		assert_eq!(config.source("connect.url"), Some("--connect"));
+		assert_eq!(config.source("connect.tokens"), Some("--connect-token"));
+	}
 
 	#[test]
 	fn readiness_refuses_unreachable_or_idle_generated_media() {

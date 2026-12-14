@@ -436,6 +436,8 @@ struct Pair {
 	setup_token: Option<moq_net::setup::Token>,
 	/// Aborting it drops the server's driver without letting it finish.
 	server_driver: kio::clock::sim::JoinHandle<Error>,
+	/// How the client's driver ended.
+	client_driver: kio::clock::sim::JoinHandle<Error>,
 }
 
 async fn connect(opts: Options) -> Pair {
@@ -480,9 +482,11 @@ async fn connect(opts: Options) -> Pair {
 	let observe = client_transport.clone();
 	let observe_server = server_transport.clone();
 	let client_fut = async {
-		let (session, driver) = client.connect(now(), client_transport).await.expect("client handshake");
-		spawn(driver);
-		session
+		let (session, mut driver) = client.connect(now(), client_transport).await.expect("client handshake");
+		let driver = kio::clock::sim::spawn(kio::clock::drive(move |now, waiter| {
+			moq_net::clock::Driver::poll(&mut driver, now, waiter)
+		}));
+		(session, driver)
 	};
 	let server_fut = async {
 		let mut handshake = server
@@ -498,7 +502,8 @@ async fn connect(opts: Options) -> Pair {
 		}));
 		(session, requests, setup_token, driver)
 	};
-	let (client, (server, requests, setup_token, server_driver)) = futures::join!(client_fut, server_fut);
+	let ((client, client_driver), (server, requests, setup_token, server_driver)) =
+		futures::join!(client_fut, server_fut);
 
 	Pair {
 		client,
@@ -508,6 +513,7 @@ async fn connect(opts: Options) -> Pair {
 		requests,
 		setup_token,
 		server_driver,
+		client_driver,
 	}
 }
 
@@ -2818,6 +2824,90 @@ async fn lite_07_a_grant_too_wide_to_ask_is_answered_region_by_region() {
 			seen,
 			std::collections::BTreeSet::from([format!("{last}/live")]),
 			"synced again with the new region's broadcast"
+		);
+	})
+	.await
+	.expect("timed out");
+}
+
+/// A peer closing the session after AUTH_OK ends the AUTH stream with the transport, which
+/// is no revocation: a broadcast announced on that same wakeup is not judged against an
+/// emptied grant, and the session ends with the peer's close, never `Unauthorized`.
+#[kio::test]
+async fn lite_07_a_peer_close_is_not_unauthorized() {
+	within(async {
+		let publisher = produce_origin(2);
+		let pair = connect(Options {
+			version: Some(LITE_07),
+			client_publish: Some(publisher.clone()),
+			server_subscribe: Some(produce_origin(1)),
+			..Default::default()
+		})
+		.await;
+		assert_ne!(granted(&pair.client).await, Grant::default());
+
+		// No yield between the two: the client's driver sees both on one wakeup.
+		let racing = publisher
+			.route("room/late", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		racing.announce().unwrap();
+		// The peer timing out, as a relay closing an idle control stream does.
+		let code = SessionError::Timeout.to_code();
+		moq_net::transport::poll::Session::close(&pair.server_transport, code, "timeout");
+
+		// The driver's own result is what it logs and reports, past the peer's close.
+		let err = pair.client_driver.await.expect("client driver");
+		assert!(
+			matches!(err, Error::Session(SessionError::Timeout)),
+			"client driver ended with {err:?}"
+		);
+		let closed = pair.client.closed().await;
+		assert!(
+			matches!(closed, Error::Session(SessionError::Timeout)),
+			"client saw {closed:?}"
+		);
+		assert_eq!(
+			pair.client_transport.close_reason(),
+			Some((code, "timeout".to_string()))
+		);
+	})
+	.await
+	.expect("timed out");
+}
+
+/// A publication waiting on an unanswered token is released by the session's close, which
+/// is no verdict: the session still ends with the peer's close, never `Unauthorized`.
+#[kio::test]
+async fn lite_07_a_peer_close_releases_a_waiting_publication_unjudged() {
+	within(async {
+		let publisher = produce_origin(2);
+		let mut pair = connect(Options {
+			version: Some(LITE_07),
+			client_publish: Some(publisher.clone()),
+			server_subscribe: Some(produce_origin(1)),
+			server_requests: true,
+			..Default::default()
+		})
+		.await;
+		let mut requests = pair.requests.take().unwrap();
+		let _setup = requests.next().await.unwrap().accept(grant(&["baz"], &[]));
+		assert_eq!(granted(&pair.client).await, grant(&["baz"], &[]));
+		let auth = pair.client.auth();
+		let _pending = kio::clock::sim::spawn(async move { added(&auth, "new").await });
+		let _unanswered = requests.next().await.unwrap();
+		let broadcast = publisher
+			.route("foo/bar", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		broadcast.announce().unwrap();
+		kio::clock::sleep(Duration::from_secs(1)).await;
+
+		let code = SessionError::Timeout.to_code();
+		moq_net::transport::poll::Session::close(&pair.server_transport, code, "timeout");
+
+		let err = pair.client_driver.await.expect("client driver");
+		assert!(
+			matches!(err, Error::Session(SessionError::Timeout)),
+			"client driver ended with {err:?}"
 		);
 	})
 	.await

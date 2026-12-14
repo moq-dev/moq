@@ -1,6 +1,6 @@
 use std::{
 	io, str,
-	sync::{Arc, OnceLock},
+	sync::{Arc, Mutex, OnceLock, PoisonError},
 };
 
 use bytes::BytesMut;
@@ -9,13 +9,14 @@ use rustls::{
 	self,
 	client::danger::ServerCertVerifier,
 	pki_types::{CertificateDer, PrivateKeyDer, ServerName},
-	quic::{Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Suite, Version},
+	quic::{Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Space, Suite, Version},
 };
 
 use crate::{
 	ConnectionId, Side, TransportError, TransportErrorCode,
 	crypto::{self, CryptoError, HandshakeData, HeaderKey, KeyPair, Keys},
 	endpoint::ConnectError,
+	packet::SpaceId,
 	path,
 	transport_parameters::TransportParameters,
 };
@@ -109,7 +110,7 @@ impl crypto::Session for TlsSession {
 		}
 	}
 
-	fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
+	fn read_handshake(&mut self, space: SpaceId, buf: &[u8]) -> Result<bool, TransportError> {
 		let Tls::Live {
 			inner,
 			got_handshake_data,
@@ -121,7 +122,13 @@ impl crypto::Session for TlsSession {
 				"TLS message after the handshake".into(),
 			));
 		};
-		inner.read_hs(buf).map_err(|e| {
+		let space = match space {
+			SpaceId::Initial => Space::Initial,
+			SpaceId::Handshake => Space::Handshake,
+			SpaceId::Data => Space::ApplicationData,
+		};
+		// rustls refuses a handshake message split across spaces, which RFC 9001 section 4.1.3 forbids.
+		inner.read_hs_in_space(buf, space).map_err(|e| {
 			if let Some(alert) = inner.alert() {
 				TransportError {
 					code: TransportErrorCode::crypto(alert.into()),
@@ -141,7 +148,11 @@ impl crypto::Session for TlsSession {
 				Connection::Client(_) => false,
 				Connection::Server(session) => session.server_name().is_some(),
 			};
-			if inner.alpn_protocol().is_some() || have_server_name || !inner.is_handshaking() {
+			// After a HelloRetryRequest the server knows the name, but picks the protocol only from
+			// the client's second ClientHello. When no protocol is negotiated, a retried
+			// handshake's data waits until the handshake completes.
+			let retried = inner.handshake_kind() == Some(rustls::HandshakeKind::FullWithHelloRetryRequest);
+			if inner.alpn_protocol().is_some() || (have_server_name && !retried) || !inner.is_handshaking() {
 				*got_handshake_data = true;
 				return Ok(true);
 			}
@@ -282,8 +293,8 @@ impl HeaderKey for Box<dyn HeaderProtectionKey> {
 pub(crate) struct QuicClientConfig {
 	pub(crate) inner: Arc<rustls::ClientConfig>,
 	initial: Option<Suite>,
-	/// The provider's answer to `multipath`, probed once per config, the first time it is asked,
-	/// so building a config derives no keys
+	/// The provider's answer to `multipath`, the first time it is asked, so building a config
+	/// derives no keys; each suite is probed once for every config ([`probed_suite`])
 	multipath: OnceLock<bool>,
 }
 
@@ -345,8 +356,8 @@ impl crypto::ClientConfig for QuicClientConfig {
 pub(crate) struct QuicServerConfig {
 	pub(crate) inner: Arc<rustls::ServerConfig>,
 	initial: Option<Suite>,
-	/// The provider's answer to `multipath`, probed once per config, the first time it is asked,
-	/// so building a config derives no keys
+	/// The provider's answer to `multipath`, the first time it is asked, so building a config
+	/// derives no keys; each suite is probed once for every config ([`probed_suite`])
 	multipath: OnceLock<bool>,
 }
 
@@ -470,7 +481,31 @@ fn multipath(provider: &rustls::crypto::CryptoProvider) -> bool {
 		.iter()
 		.filter_map(|suite| suite.tls13()?.quic_suite())
 		.peekable();
-	suites.peek().is_some() && suites.all(|suite| seals_per_path(&suite))
+	suites.peek().is_some() && suites.all(|suite| probed_suite(&suite))
+}
+
+/// Each TLS 1.3 suite's answer to [`seals_per_path`], by the suite's address
+///
+/// A suite is a `'static` value, never freed, so its address names it alone for the life of the
+/// process, and every config of every provider offering it shares the one probe. Each entry is a
+/// suite some provider offers, so the list grows only as suites are built.
+static SUITES: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());
+
+/// [`seals_per_path`] for `suite`, probed the first time any config asks
+fn probed_suite(suite: &Suite) -> bool {
+	let address = std::ptr::from_ref(suite.suite).addr();
+	let held = |suites: &[(usize, bool)]| suites.iter().find(|(at, _)| *at == address).map(|(_, answer)| *answer);
+	if let Some(answer) = held(&SUITES.lock().unwrap_or_else(PoisonError::into_inner)) {
+		return answer;
+	}
+	// Probed with the lock released, as it runs the provider's code: two configs probing one suite
+	// at once each derive the same answer, and the first one kept stands
+	let answer = seals_per_path(suite);
+	let mut suites = SUITES.lock().unwrap_or_else(PoisonError::into_inner);
+	held(&suites).unwrap_or_else(|| {
+		suites.push((address, answer));
+		answer
+	})
 }
 
 /// Whether a key of `suite` seals on path 1, opens that on path 1, and refuses path 0's seal there:
@@ -635,17 +670,26 @@ mod tests {
 		.unwrap();
 		let mut server = rustls::quic::ServerConnection::new(server, Version::V1, Vec::new()).unwrap();
 		let early_keys = client.zero_rtt_keys().is_some();
+		// Each side's flight goes in the space it wrote it in; a key change applies to the next.
+		let advance = |space, change| match change {
+			None => space,
+			Some(KeyChange::Handshake { .. }) => Space::Handshake,
+			Some(KeyChange::OneRtt { .. }) => Space::ApplicationData,
+		};
+		let (mut client_space, mut server_space) = (Space::Initial, Space::Initial);
 		loop {
 			let mut to_server = Vec::new();
-			let _ = client.write_hs(&mut to_server);
+			let change = client.write_hs(&mut to_server);
 			if !to_server.is_empty() {
-				server.read_hs(&to_server).unwrap();
+				server.read_hs_in_space(&to_server, client_space).unwrap();
 			}
+			client_space = advance(client_space, change);
 			let mut to_client = Vec::new();
-			let _ = server.write_hs(&mut to_client);
+			let change = server.write_hs(&mut to_client);
 			if !to_client.is_empty() {
-				client.read_hs(&to_client).unwrap();
+				client.read_hs_in_space(&to_client, server_space).unwrap();
 			}
+			server_space = advance(server_space, change);
 			if to_server.is_empty() && to_client.is_empty() {
 				break;
 			}
@@ -698,6 +742,51 @@ mod tests {
 			handshake(wrapped_client.inner, wrapped_server.inner),
 			(rustls::HandshakeKind::Resumed, false, false)
 		);
+	}
+
+	/// A ClientHello split across packet number spaces is refused with TLS's unexpected-message
+	/// alert, as RFC 9001 section 4.1.3 requires, while the same bytes in one space are read.
+	#[test]
+	fn handshake_message_split_across_spaces_is_refused() {
+		let identity = identity();
+		let cert = identity.cert.der().clone();
+		let mut roots = rustls::RootCertStore::empty();
+		roots.add(cert.clone()).unwrap();
+		let client = rustls::ClientConfig::builder_with_provider(moq_crypto::provider::provider())
+			.with_protocol_versions(&[&rustls::version::TLS13])
+			.unwrap()
+			.with_root_certificates(roots)
+			.with_no_client_auth();
+		let client = Arc::new(QuicClientConfig::new(Arc::new(client)));
+		let server = QuicServerConfig::inner(
+			vec![cert],
+			PrivateKeyDer::Pkcs8(identity.signing_key.serialize_der().into()),
+		)
+		.unwrap();
+		let server = Arc::new(QuicServerConfig::new(Arc::new(server)));
+		let params = TransportParameters::default();
+
+		let mut session =
+			crypto::ClientConfig::start_session(client, crate::Version::V1, "localhost", &params).unwrap();
+		let mut hello = Vec::new();
+		assert!(session.write_handshake(&mut hello).is_none());
+		let (first, rest) = hello.split_at(hello.len() / 2);
+
+		let start = || crypto::ServerConfig::start_session(server.clone(), crate::Version::V1, &params).unwrap();
+		let mut whole = start();
+		assert!(!whole.read_handshake(SpaceId::Initial, first).unwrap());
+		assert!(whole.read_handshake(SpaceId::Initial, rest).unwrap());
+
+		for space in [SpaceId::Handshake, SpaceId::Data] {
+			let mut split = start();
+			assert!(!split.read_handshake(SpaceId::Initial, first).unwrap());
+			let err = split.read_handshake(space, rest).unwrap_err();
+			assert_eq!(
+				err.code,
+				TransportErrorCode::crypto(rustls::AlertDescription::UnexpectedMessage.into()),
+				"{space:?}"
+			);
+		}
 	}
 
 	/// A provider without the Initial suite fails each connection instead of borrowing
@@ -1066,8 +1155,9 @@ mod tests {
 		))));
 	}
 
-	/// The configs ask the provider once, when first asked: building them and starting sessions
-	/// on them derive no keys, so a handshake never pays for the probe.
+	/// The configs ask the provider once between them, when first asked: building them and
+	/// starting sessions on them derive no keys, so a handshake never pays for the probe, and a
+	/// server config on the client's provider reuses the client's.
 	#[test]
 	fn configs_probe_once_off_the_handshake() {
 		let identity = identity();
@@ -1102,12 +1192,36 @@ mod tests {
 			assert_eq!(crypto::ClientConfig::multipath(&*client), expected);
 			assert_eq!(crypto::ServerConfig::multipath(&*server), expected);
 			assert_eq!(crypto::ServerConfig::multipath(&*server), expected);
-			assert_eq!(built.load(Ordering::Relaxed), 2 * once, "{paths:?}");
+			assert_eq!(built.load(Ordering::Relaxed), once, "{paths:?}");
 			probed.push(once);
 		}
 		// Passing probes every suite; the first refusal ends it after one.
 		let (provider, _) = provider(|_| Paths::All);
 		assert_eq!(probed[0], suites(&provider).len() * probed[1]);
+	}
+
+	/// A provider cloned from another offers the same suites, which its configs answer from the
+	/// first's probe, while a provider with suites of its own probes them
+	#[test]
+	fn providers_sharing_suites_probe_once() {
+		let config = |provider: Arc<CryptoProvider>| {
+			let client = rustls::ClientConfig::builder_with_provider(provider)
+				.with_protocol_versions(&[&rustls::version::TLS13])
+				.unwrap()
+				.with_root_certificates(rustls::RootCertStore::empty())
+				.with_no_client_auth();
+			QuicClientConfig::new(Arc::new(client))
+		};
+		let (first, built) = provider(|_| Paths::All);
+		assert!(crypto::ClientConfig::multipath(&config(first.clone())));
+		let once = built.load(Ordering::Relaxed);
+		assert!(once > 0);
+		let cloned = Arc::new(CryptoProvider::clone(&first));
+		assert!(crypto::ClientConfig::multipath(&config(cloned)));
+		assert_eq!(built.load(Ordering::Relaxed), once, "the clone probed its suites again");
+		let (other, other_built) = provider(|_| Paths::All);
+		assert!(crypto::ClientConfig::multipath(&config(other)));
+		assert_eq!(other_built.load(Ordering::Relaxed), once, "new suites went unprobed");
 	}
 
 	/// Path 0 seals the bytes kuic sealed before paths on every suite of rind-rustls's provider,

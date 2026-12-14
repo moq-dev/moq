@@ -245,7 +245,7 @@ elif args[0] == "run":
 else: raise AssertionError(args)
 """,
                 )
-                for generator in ["uniffi-bindgen-go", "uniffi_bindgen_dart", "uniffi-bindgen-cpp"]:
+                for generator in ["uniffi-bindgen-go", "uniffi-bindgen-cpp"]:
                     self.tool(generator, "pass\n")
                 args = [
                     "bash",
@@ -291,7 +291,7 @@ else: raise AssertionError("unexpected native build")
 """,
         )
         self.tool("rustc", 'print("host: x86_64-unknown-linux-gnu")\n')
-        for tool in ["uniffi-bindgen-go", "uniffi_bindgen_dart", "uniffi-bindgen-cpp"]:
+        for tool in ["uniffi-bindgen-go", "uniffi-bindgen-cpp"]:
             self.tool(
                 tool,
                 """import os, pathlib, sys
@@ -316,7 +316,7 @@ pathlib.Path(sys.argv[sys.argv.index("--out-dir") + 1]).mkdir(parents=True)
         self.assertEqual([call[0] for call in calls], ["metadata", "run", "run", "run"])
         self.assertEqual(
             sorted(p.name for p in (self.root / "dist/bindings").iterdir()),
-            ["cpp", "dart", "go", "kotlin", "python", "swift"],
+            ["cpp", "go", "kotlin", "python", "swift"],
         )
         for suffix in [["--library", str(library)], ["--bindings-only", "--library", str(self.root / "missing")]]:
             result = subprocess.run(

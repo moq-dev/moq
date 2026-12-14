@@ -1,0 +1,25 @@
+[Unit]
+Description=MoQ Voice AI demo worker
+Documentation=file://@VOICE_REPO@/demo/voice/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=VOICE_REPO=@VOICE_REPO@
+# MOQ_URL (with ?jwt=...) and provider API keys live here so secrets stay off
+# the command line.
+EnvironmentFile=%E/moq/voice.env
+ExecStart=@NIX_BIN@ develop --accept-flake-config ${VOICE_REPO} --command just --justfile ${VOICE_REPO}/justfile voice worker
+# just reports a recipe killed by SIGTERM as exit 143 rather than dying of
+# the signal, which systemd would otherwise log as a failed stop.
+SuccessExitStatus=143
+Restart=on-failure
+RestartSec=10s
+RestartSteps=4
+RestartMaxDelaySec=2min
+TimeoutStartSec=3min
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=default.target

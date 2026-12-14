@@ -37,6 +37,16 @@ pub struct Rgba {
 	data: Vec<u8>,
 }
 
+/// Prints the size and stride, never the pixels.
+impl std::fmt::Debug for Rgba {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Rgba")
+			.field("size", &self.size)
+			.field("stride", &self.stride)
+			.finish_non_exhaustive()
+	}
+}
+
 impl Rgba {
 	/// Wrap tightly packed `size` RGBA8 pixels.
 	#[cfg(feature = "render")]

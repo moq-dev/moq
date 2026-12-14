@@ -10,12 +10,14 @@
 //! node gets a key of its own, and the two halves only share the streams.
 
 use std::{
+	collections::BTreeMap,
 	sync::Arc,
 	task::{Poll, ready},
 };
 
 use crate::{
 	Error, Path, SessionError, coding,
+	discovery::Change,
 	driver::Transport,
 	lite::{self, AnnounceBroadcast as Msg, Version},
 	origin,
@@ -123,8 +125,16 @@ pub(super) struct RouteStream {
 	withdrawing: Option<crate::session::Withdrawing>,
 	open: crate::transport::open::Open,
 	/// What the origin wanted before the route layer started.
-	wants: Vec<(Path, crate::model::Snapshot)>,
+	wants: BTreeMap<Path, crate::model::Snapshot>,
 	state: State,
+}
+
+impl kio::Task for RouteStream {
+	type Output = Error;
+
+	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Error> {
+		RouteStream::poll(self, waiter)
+	}
 }
 
 impl RouteStream {
@@ -134,24 +144,22 @@ impl RouteStream {
 			subscriber,
 			publish,
 			open: Default::default(),
-			wants: Vec::new(),
+			wants: BTreeMap::new(),
 			state: State::Opening,
 		}
 	}
 
-	/// The origin wants `prefix` of the peer, holding `snapshot` until its initial set is in.
-	pub(super) fn want(&mut self, prefix: Path, snapshot: crate::model::Snapshot) {
-		match &mut self.state {
-			State::Running(running) => running.routed.want(prefix, snapshot),
-			_ => self.wants.push((prefix, snapshot)),
+	/// Keep just the current demand while the session is still starting.
+	pub(super) fn update(&mut self, changes: impl Iterator<Item = Change>) {
+		if let State::Running(running) = &mut self.state {
+			running.routed.update(changes);
+			return;
 		}
-	}
-
-	/// The origin no longer wants `prefix` of the peer.
-	pub(super) fn unwant(&mut self, prefix: &Path) {
-		match &mut self.state {
-			State::Running(running) => running.routed.unwant(prefix),
-			_ => self.wants.retain(|(want, _)| want != prefix),
+		for change in changes {
+			match change {
+				Change::Open(prefix, snapshot) => self.wants.insert(prefix, snapshot),
+				Change::Close(prefix) => self.wants.remove(&prefix),
+			};
 		}
 	}
 
@@ -242,11 +250,11 @@ impl RouteStream {
 			let stats = self.publish.origin.stats();
 			let stream = (answering.connect(subscriber.peer_setup.tag(), port))
 				.map_err(|err| {
-					stats.route_closed(err.close());
+					stats.route_closed(crate::route::close(err));
 					Error::ProtocolViolation
 				})?
 				.with_clock(subscriber.runtime.clone())
-				.with_stats(stats.clone());
+				.with_stats(Arc::new(stats.clone()));
 			streams.push(Arc::new(stream));
 		}
 		let main = streams.last().expect("the session's key").clone();
@@ -261,9 +269,12 @@ impl RouteStream {
 		if routing.is_some() && !(answer.whole() && super::routed::whole(&permit)) {
 			return Poll::Ready(Err(Error::Stream(crate::StreamError::Unauthorized)));
 		}
-		for (prefix, snapshot) in self.wants.drain(..) {
-			routed.want(prefix, snapshot);
-		}
+		let wants = std::mem::take(&mut self.wants);
+		routed.update(
+			wants
+				.into_iter()
+				.map(|(prefix, snapshot)| Change::Open(prefix, snapshot)),
+		);
 		let State::Setup(writer) = std::mem::replace(&mut self.state, State::Opening) else {
 			unreachable!("polled in setup");
 		};
@@ -355,13 +366,8 @@ impl Running {
 							self.stall.armed = None;
 						}
 						Poll::Pending => {
-							// A reader that keeps reading a trickle while its routes fail faster
-							// is cut off too, before the node holds every failure for it.
-							if self.answer.poll_overrun(waiter).is_ready() {
-								subscriber.origin.stats().route_closed(RouteClose::Overrun);
-								self.stall.close("announce stream fell behind");
-								return Poll::Ready(Err(Error::Timeout));
-							}
+							// What the node has yet to send stays as large as what changed, however
+							// slowly the peer reads, so only a peer that stops reading is cut off.
 							if self.stall.poll(self.writer.written(), waiter).is_ready() {
 								subscriber.origin.stats().route_closed(RouteClose::Stalled);
 								return Poll::Ready(Err(Error::Timeout));

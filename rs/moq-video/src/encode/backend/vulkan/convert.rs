@@ -67,7 +67,7 @@ impl Pipeline {
 				naga::back::spv::BindingInfo {
 					descriptor_set: 0,
 					binding,
-					binding_array_size: None,
+					..Default::default()
 				},
 			);
 		}

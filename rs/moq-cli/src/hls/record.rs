@@ -216,10 +216,6 @@ impl Recording {
 
 	/// Start recording a new identity of a rendition, or queue it behind the one recording.
 	fn add(&mut self, rendition: Arc<Rendition>) -> anyhow::Result<Option<Read>> {
-		// The recording is CMAF with an init per identity; WebVTT subtitles are not recorded.
-		if rendition.kind == Kind::Text {
-			return Ok(None);
-		}
 		let key = (rendition.kind, rendition.name.clone());
 		// Subscribe now: the cursor starts at the oldest row retained when it is created.
 		let cursor = rendition.segments();
@@ -366,10 +362,9 @@ impl Recording {
 					bandwidth: variant.bandwidth,
 					codec: variant.codec.clone(),
 				}),
-				Kind::Text => {}
 			}
 		}
-		master::render(&video, &audio, &[])
+		master::render(&video, &audio)
 	}
 
 	/// End every playlist with `EXT-X-ENDLIST`: the broadcast finished and every cursor drained.
@@ -780,7 +775,7 @@ mod tests {
 		found
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_finished_broadcast_records_every_segment() {
 		let mut publisher = Publisher::new(&["video0", "video1"]);
 		let broadcaster = publisher.broadcaster();
@@ -826,7 +821,7 @@ mod tests {
 	/// A reconfigured rendition keeps one playlist: the replacement continues after the last
 	/// segment its predecessor recorded, under its own init, behind a discontinuity only its own
 	/// playlist marks.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_reconfigured_rendition_continues_its_playlist() {
 		let mut publisher = Publisher::new(&["video0", "video1"]);
 		let broadcaster = publisher.broadcaster();
@@ -871,7 +866,7 @@ mod tests {
 
 	/// A rendition removed mid-recording is released once its cursor drains, while the master
 	/// playlist keeps listing what it recorded.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_removed_rendition_is_released_once_drained() {
 		let mut publisher = Publisher::new(&["video0", "video1"]);
 		let broadcaster = publisher.broadcaster();
@@ -917,7 +912,7 @@ mod tests {
 
 	/// A rendition whose directory another rendition already holds, as two names differing only
 	/// in case do on a case-insensitive filesystem, fails the recording instead of mixing files.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn renditions_sharing_a_directory_are_refused() {
 		let mut publisher = Publisher::new(&["video0"]);
 		let broadcaster = publisher.broadcaster();
@@ -936,7 +931,7 @@ mod tests {
 	}
 
 	/// A publisher that drops its session fails the recording, leaving playlists unended.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn an_abrupt_end_fails_the_recording() {
 		let mut publisher = Publisher::new(&["video0"]);
 		let broadcaster = publisher.broadcaster();

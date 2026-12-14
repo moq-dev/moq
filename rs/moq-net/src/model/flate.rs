@@ -110,7 +110,7 @@ impl Decoder {
 
 	/// Inflate the next frame's `slice`, which must produce exactly `size` bytes.
 	///
-	/// Inflates as a stream into [`SEGMENT`] segments, allocating each only once output
+	/// Inflates as a stream into [`SEGMENT`] segments, growing each only as output
 	/// reaches it, and fails the moment output passes `size`: a slice that inflates past its
 	/// declaration costs no more than the declaration, and one that falls short costs only
 	/// what it produced. [`Error::WrongSize`] if the output differs from `size`,
@@ -177,7 +177,7 @@ struct Output {
 	// The declared size, which output never passes.
 	size: usize,
 	sealed: Vec<Bytes>,
-	// The segment being filled, allocated at its full length once output reaches it.
+	// The segment being filled, grown as output reaches its end.
 	open: Vec<u8>,
 	// Bytes of `open` written.
 	filled: usize,
@@ -198,21 +198,32 @@ impl Output {
 		self.sealed.len() * SEGMENT + self.filled
 	}
 
-	/// Room in the open segment, sealing a full one and opening the next, or none once every
+	/// Room in the open segment, sealing a full one and growing the next, or none once every
 	/// declared byte is written.
+	///
+	/// The open segment doubles from [`CHUNK`] as output fills it, so a slice that declares a
+	/// large frame and produces little commits memory in what it produced, not what it declared.
 	fn spare(&mut self) -> Option<&mut [u8]> {
 		if self.filled == self.open.len() {
-			let written = self.written();
-			if written == self.size {
+			if self.written() == self.size {
 				return None;
 			}
-			if self.filled > 0 {
+			if self.filled == self.segment_len() {
 				self.sealed.push(Bytes::from(std::mem::take(&mut self.open)));
 				self.filled = 0;
 			}
-			self.open = vec![0; (self.size - written).min(SEGMENT)];
+			let full = self.segment_len();
+			let len = (self.open.len() * 2).clamp(CHUNK.min(full), full);
+			// `resize` alone may double capacity past `len`, slack `Bytes::from` would keep.
+			self.open.reserve_exact(len - self.open.len());
+			self.open.resize(len, 0);
 		}
 		Some(&mut self.open[self.filled..])
+	}
+
+	/// The open segment's length once full: [`SEGMENT`], or what is left of the frame.
+	fn segment_len(&self) -> usize {
+		(self.size - self.sealed.len() * SEGMENT).min(SEGMENT)
 	}
 
 	/// Count `produced` bytes the inflater just wrote into [`Self::spare`], or into the probe

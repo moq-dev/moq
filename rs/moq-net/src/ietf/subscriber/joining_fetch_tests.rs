@@ -1171,7 +1171,7 @@ async fn a_subscription_ended_copy_does_not_linger() {
 	assert!(end.is_err(), "{version}: the copy ended cleanly: {end:?}");
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FetchStage {
 	Credit,
 	CreditRetired,
@@ -1384,8 +1384,14 @@ async fn abandon_group_fetch(version: Version, stage: FetchStage) {
 		}
 	}
 
+	// A complete fetch finishes its request rather than resetting it, and stops reading
+	// the publisher's side as a cancel while that is still open.
 	if complete {
-		assert!(session.log.stops().is_empty());
+		let stops: &[u32] = match stage {
+			FetchStage::CompleteReset => &[],
+			_ => &[crate::ietf::error::CANCELLED],
+		};
+		assert_eq!(session.log.stops(), stops, "{stage:?}");
 		assert!(session.log.resets().is_empty());
 		return;
 	}

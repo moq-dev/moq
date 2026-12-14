@@ -6,7 +6,7 @@ use crate::connect;
 use crate::listen;
 use crate::quic::Resolved;
 use crate::quic::ServerId;
-use crate::tls::FingerprintVerifier;
+use moq_crypto::tls::FingerprintVerifier;
 use std::net;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -195,11 +195,12 @@ pub enum Error {
 	#[error("{0}")]
 	Server(String),
 
-	/// The QUIC handshake never completed for an incoming connection.
+	/// The QUIC handshake never completed for an incoming raw QUIC connection.
 	#[error("failed to establish QUIC connection: {0}")]
 	Establish(String),
 
-	/// The client connected but never sent a valid WebTransport CONNECT request.
+	/// A WebTransport client never completed the QUIC handshake or never sent a valid CONNECT
+	/// request: the server starts HTTP/3 before the handshake completes, so both end here.
 	#[error("failed to receive WebTransport request: {0}")]
 	RecvRequest(String),
 
@@ -272,7 +273,7 @@ pub(crate) struct Client {
 	endpoints: Arc<Mutex<Endpoints>>,
 	bind: Bind,
 	pub transport: driver::transport::Config,
-	/// Whether an `http://` URL may bootstrap a pin (see [crate::tls::Connect::allows_http_bootstrap]).
+	/// Whether an `http://` URL may bootstrap a pin (see [crate::tls::allows_http_bootstrap]).
 	pub http_bootstrap: bool,
 	/// Optional TLS SNI / verification hostname override (from config).
 	pub host_name: Option<String>,
@@ -387,7 +388,7 @@ impl Client {
 			endpoints,
 			bind,
 			transport,
-			http_bootstrap: config.tls.allows_http_bootstrap(),
+			http_bootstrap: crate::tls::allows_http_bootstrap(&config.tls),
 			host_name: config.tls.host_name.clone(),
 			failover_delay: resolved.race,
 			resolution_delay: resolved.resolution_delay,
@@ -415,8 +416,9 @@ impl Client {
 		Ok(())
 	}
 
-	/// Close every connection, including endpoints replaced by reconnect loops.
-	pub async fn close(self) {
+	/// Close every connection now, including endpoints replaced by reconnect loops; the
+	/// returned future waits until each has sent its close.
+	pub fn close(self) -> impl Future<Output = ()> + Send + 'static {
 		let closes: Vec<_> = {
 			let mut endpoints = self.endpoints.lock().unwrap();
 			endpoints.closed = true;
@@ -424,12 +426,12 @@ impl Client {
 				.all
 				.iter()
 				.filter_map(|endpoint| endpoint.upgrade())
-				.map(|endpoint| async move {
-					endpoint.close(driver::VarInt::from_u32(0), "client shutdown").await;
-				})
+				.map(|endpoint| endpoint.close(driver::VarInt::from_u32(0), "client shutdown"))
 				.collect()
 		};
-		futures::future::join_all(closes).await;
+		async move {
+			futures::future::join_all(closes).await;
+		}
 	}
 
 	pub async fn connect(
@@ -437,9 +439,11 @@ impl Client {
 		tls: &rustls::ClientConfig,
 		addr: crate::connect::Addr,
 		versions: &moq_net::Versions,
-	) -> Result<web::Session> {
+	) -> Result<crate::client::Reached<web::Session>> {
 		let mut url = addr.url().clone();
 		let mut config = tls.clone();
+		// Whether the configured trust verifies the server, rather than a pin fetched over plaintext.
+		let mut trusted = true;
 
 		let target = url.host().ok_or(Error::InvalidDnsName)?;
 		// URL brackets delimit IPv6 literals, but aren't part of the TLS server name.
@@ -498,10 +502,12 @@ impl Client {
 					.text()
 					.await
 					.map_err(|err| Error::ReadFingerprint(crate::error::message(err)))?;
-				let fingerprint = hex::decode(fingerprint.trim())?;
+				let fingerprint = crate::tls::parse_fingerprint(&fingerprint)
+					.map_err(|err| Error::InvalidFingerprint(err.to_string()))?;
 
-				let verifier = FingerprintVerifier::new(config.crypto_provider().clone(), vec![fingerprint]);
+				let verifier = FingerprintVerifier::new(config.crypto_provider().clone(), vec![fingerprint])?;
 				config.dangerous().set_certificate_verifier(Arc::new(verifier));
+				trusted = false;
 			} else {
 				tracing::warn!(
 					"ignoring insecure http:// fingerprint bootstrap; using the configured TLS verification"
@@ -536,6 +542,7 @@ impl Client {
 		})
 		.await?;
 		tracing::Span::current().record("id", connection.stable_id());
+		let chain = connection.peer_identity().filter(|_| trusted);
 
 		let session = match url.scheme() {
 			"https" => {
@@ -551,11 +558,20 @@ impl Client {
 			_ => return Err(Error::UnsupportedScheme(url.scheme().to_string())),
 		};
 
-		Ok(session)
+		Ok(crate::client::Reached { session, chain })
 	}
 }
 
 impl Error {
+	/// [`Never`](moq_net::Retry::Never) for a URL this backend can never dial, else
+	/// [`Same`](moq_net::Retry::Same). See [`crate::Error::retry`].
+	pub(crate) fn retry(&self) -> moq_net::Retry {
+		match self {
+			Self::InvalidDnsName | Self::InvalidScheme | Self::UnsupportedScheme(_) => moq_net::Retry::Never,
+			_ => moq_net::Retry::Same,
+		}
+	}
+
 	pub(crate) fn connect_error(&self) -> Option<crate::ConnectError> {
 		match self {
 			Self::ConnectRejected(err) => Some(*err),
@@ -865,13 +881,6 @@ pub(crate) async fn accept(
 	let remote = conn.remote_address();
 	tracing::debug!(%host, ip = %remote, %alpn, "accepting");
 
-	// Wait for the QUIC connection to be established.
-	let conn = conn.await.map_err(|err| Error::Establish(crate::error::message(err)))?;
-
-	let span = tracing::Span::current();
-	span.record("id", conn.stable_id());
-	tracing::debug!(%host, ip = %remote, %alpn, "accepted");
-
 	let link = crate::server::Link {
 		remote: Some(remote),
 		local: None,
@@ -881,11 +890,15 @@ pub(crate) async fn accept(
 
 	match alpn.as_str() {
 		web::ALPN => {
-			// Wait for the CONNECT request, then capture its URL and mTLS identity before
+			// Start HTTP/3 before the handshake completes, so our SETTINGS go out as 0.5-RTT
+			// data. Wait for the CONNECT request, then capture its URL and mTLS identity before
 			// the response consumes it.
+			let conn = conn.into_half_rtt();
+			tracing::Span::current().record("id", conn.stable_id());
 			let request = web::Request::accept(conn)
 				.await
 				.map_err(|err| Error::RecvRequest(crate::error::message(err)))?;
+			tracing::debug!(%host, ip = %remote, %alpn, "accepted");
 			let url = Some(request.request().url.clone());
 			let identity = request.connection().peer_identity().map(|chain| tls.peer(chain));
 			// The authority the client put in its CONNECT URL.
@@ -919,6 +932,9 @@ pub(crate) async fn accept(
 		// this also covers versions omitted from `moq_net::ALPNS` but enabled
 		// in this server's configuration.
 		alpn if alpns.contains(&alpn) => {
+			let conn = conn.await.map_err(|err| Error::Establish(crate::error::message(err)))?;
+			tracing::Span::current().record("id", conn.stable_id());
+			tracing::debug!(%host, ip = %remote, %alpn, "accepted");
 			let identity = conn.peer_identity().map(|chain| tls.peer(chain));
 			// Raw QUIC carries no request URL; the path rides the SETUP. The TLS SNI is the
 			// only authority the client can offer here, and it is optional.
@@ -1056,14 +1072,14 @@ mod tests {
 
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let port = listener.local_addr().unwrap().port();
-		tokio::spawn(async move {
+		tokio::spawn(crate::runtime::boxed(async move {
 			let (mut socket, _) = listener.accept().await.unwrap();
 			let mut buf = [0; 1024];
 			let _ = socket.read(&mut buf).await;
 			let _ = socket
 				.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
 				.await;
-		});
+		}));
 
 		let config = connect::Config {
 			bind: Some("127.0.0.1:0".parse().unwrap()),
@@ -1094,10 +1110,7 @@ mod tests {
 		let quic = crate::quic::Config::default();
 		let config = listen::Config {
 			bind: Some("[::]:0".parse().unwrap()),
-			tls: crate::tls::Listen {
-				generate: vec!["localhost".into()],
-				..Default::default()
-			},
+			tls: crate::tls::generated(),
 			..Default::default()
 		};
 		let tls = config.tls.load().unwrap();
@@ -1186,10 +1199,7 @@ mod tests {
 		let quic = crate::quic::Config::default();
 		let config = listen::Config {
 			bind: Some(bind.parse().unwrap()),
-			tls: crate::tls::Listen {
-				generate: vec!["localhost".into()],
-				..Default::default()
-			},
+			tls: crate::tls::generated(),
 			..Default::default()
 		};
 		let tls = config.tls.load().unwrap();
@@ -1272,6 +1282,10 @@ mod tests {
 		assert!(cubic.metrics().ssthresh.is_some());
 		assert!(!cubic.probes());
 
+		let kbr = build(CongestionControl::Kbr);
+		assert!(kbr.probes());
+		assert!(kbr.metrics().pacing_rate.is_some());
+
 		let bbr = build(CongestionControl::Bbr);
 		assert!(bbr.probes());
 		assert!(bbr.metrics().pacing_rate.is_some());
@@ -1307,10 +1321,7 @@ mod tests {
 	async fn live(quic: crate::quic::Config) -> Live {
 		let server_config = listen::Config {
 			bind: Some("127.0.0.1:0".parse().unwrap()),
-			tls: crate::tls::Listen {
-				generate: vec!["localhost".into()],
-				..Default::default()
-			},
+			tls: crate::tls::generated(),
 			..Default::default()
 		};
 
@@ -1327,11 +1338,11 @@ mod tests {
 		.expect("server init");
 		let addr = server.local_addr();
 
-		let accepted = tokio::spawn(async move {
+		let accepted = tokio::spawn(crate::runtime::boxed(async move {
 			let incoming = server.accept().await.expect("no incoming connection");
 			let conn = incoming.accept().expect("accept").await.expect("handshake");
 			Controller::of(&conn)
-		});
+		}));
 
 		// tls::Connect has a private field, so it can't be built with a struct literal.
 		let mut tls_config = crate::tls::Connect::default();
@@ -1354,7 +1365,8 @@ mod tests {
 			let session = client
 				.connect(&tls, url.into(), &moq_net::Versions::default())
 				.await
-				.expect("connect failed");
+				.expect("connect failed")
+				.session;
 			Live {
 				client: Controller::of(session.connection()),
 				server: accepted.await.expect("server task panicked"),

@@ -54,12 +54,19 @@ async function load(base: URL | undefined, native: typeof AudioDecoder | undefin
 	if (native) return true;
 
 	type Config = Parameters<InstanceType<typeof libav.AudioDecoder>["configure"]>[0];
-	// The polyfill refuses every "mp4a" string, so the WebCodecs registry's AAC strings reach
-	// libav's own AAC decoder through the polyfill's libav.js codec escape hatch instead.
+	// The polyfill refuses every "mp4a" string, and "opus" with any description, which it takes for an
+	// Ogg stream. So the WebCodecs registry's AAC strings, and Opus with its OpusHead, reach libav's
+	// own decoders through the polyfill's libav.js codec escape hatch instead, which hands the
+	// description to libav as extradata.
 	const aac = (config: Config) =>
 		typeof config.codec === "string" && Catalog.Aac.objectType(config.codec) !== undefined;
+	const opusHead = (config: Config) => config.codec === "opus" && config.description !== undefined;
 	const route = (config: Config): Config =>
-		aac(config) ? { ...config, codec: { libavjs: { codec: "aac" } } } : config;
+		aac(config)
+			? { ...config, codec: { libavjs: { codec: "aac" } } }
+			: opusHead(config)
+				? { ...config, codec: { libavjs: { codec: "libopus" } } }
+				: config;
 
 	class AudioDecoder extends libav.AudioDecoder {
 		override configure(config: Config): void {

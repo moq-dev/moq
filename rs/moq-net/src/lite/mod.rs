@@ -37,8 +37,10 @@ pub(crate) mod priority;
 mod probe;
 #[cfg(feature = "async")]
 mod publisher;
-#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub use publisher::{CoverageBench, UpdateBench};
+#[cfg(all(feature = "async", feature = "_fuzz"))]
+pub use publisher::{GrantBench, RequestBench};
 #[cfg(feature = "async")]
 pub(crate) mod replay;
 #[cfg(feature = "async")]
@@ -48,6 +50,8 @@ mod stream;
 mod subscribe;
 #[cfg(feature = "async")]
 mod subscriber;
+#[cfg(all(feature = "async", feature = "_fuzz"))]
+pub use subscriber::{ClaimBench, ClaimShape};
 #[cfg(all(test, feature = "async"))]
 pub(crate) mod test_transport;
 mod track;
@@ -74,7 +78,7 @@ pub use subscribe::*;
 #[cfg(feature = "async")]
 use subscriber::*;
 // The fuzz harness drives a group stream's ingest directly.
-#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub(crate) use subscriber::FrameIngest;
 pub use track::*;
 pub use tracks::*;

@@ -85,7 +85,7 @@ export class Terminal {
 	/** Whether applying a read would end a codec epoch, as `update` reports. */
 	ends(read: Update): boolean {
 		if (read.kind === "gap") return this.#started;
-		return read.kind === "frame" && this.#endGroup !== undefined && read.group > this.#endGroup;
+		return this.#endGroup !== undefined && read.group > this.#endGroup;
 	}
 
 	/**
@@ -104,9 +104,12 @@ export class Terminal {
 			return this.#started;
 		}
 		if (read.kind === "end") {
+			// A later group opening with its own end comes from a fresh encoder too.
+			const reset = this.ends(read);
+			if (reset) this.#restart();
 			this.#end = read.end.asMicros();
 			this.#endGroup = read.group;
-			return false;
+			return reset;
 		}
 		// A later group after a declared end comes from a fresh encoder; the end's own group carries
 		// the stopped encoder's final packets.

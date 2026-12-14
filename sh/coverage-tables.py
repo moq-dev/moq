@@ -9,7 +9,9 @@ inside `A`'s own definition or `impl` blocks, so a same-named member of another
 type does not count. Lowercase leading segments name modules and are skipped.
 TypeScript names top-level declarations and direct class or object members as `A.b`.
 A rename or deletion of modelled code fails here until the table, and so the
-model's mapping, follows it.
+model's mapping, follows it. Each skill's `paths:` frontmatter, which scopes when
+Claude Code offers it, must match every path its table names, so new coverage
+cannot fall outside the trigger.
 
 `--root DIR` checks another tree. TypeScript rows use the Bun workspace parser.
 """
@@ -31,6 +33,7 @@ IMPL = re.compile(r"\bimpl\b([^;{]*)\{")
 # A field `name: T`, or a variant `Name,`, `Name(..)`, `Name {{`, or `Name` alone; a call such as `name(..)` is neither.
 FIELD = r"^\s*(?:pub(?:\([^)]*\))?\s+)?{}\s*:(?!:)"
 VARIANT = r"^\s*{}\s*(?:,|\(|\{{|$)"
+SCOPE = re.compile(r'^  - "([^"]+)"$')
 
 
 def rows(skill: Path):
@@ -46,6 +49,28 @@ def rows(skill: Path):
         if cell == "Code" or set(cell) <= set("-: "):
             continue
         yield number, cell
+
+
+def scope(skill: Path) -> list[str] | None:
+    """The `paths:` globs in a skill's frontmatter, or None when it declares none."""
+    lines = skill.read_text().splitlines()
+    if not lines or lines[0] != "---" or "paths:" not in lines[1 : lines.index("---", 1)]:
+        return None
+    start = lines.index("paths:") + 1
+    globs = []
+    for line in lines[start:]:
+        match = SCOPE.match(line)
+        if not match:
+            break
+        globs.append(match.group(1))
+    return globs
+
+
+def glob(pattern: str) -> re.Pattern:
+    """Compile a path glob where `**` spans directories and `*` stays within one."""
+    parts = re.split(r"(\*\*/?|\*|\?)", pattern)
+    wild = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
+    return re.compile("".join(wild.get(part, re.escape(part)) for part in parts) + r"\Z")
 
 
 def defines(source: str, name: str) -> bool:
@@ -95,6 +120,10 @@ def check(root: Path, skills_dir: Path, tables: list[Path]) -> list[str]:
     for skill in [*skills, *(root / table for table in tables)]:
         where = skill.relative_to(root)
         found = False
+        globs = scope(skill) if skill in skills else []
+        if globs is None or (skill in skills and not globs):
+            errors.append(f"{where}: no `paths:` frontmatter scoping the skill to its Coverage code")
+            globs = []
         for number, cell in rows(skill):
             found = True
             tokens = TICKED.findall(PAREN.sub("", cell))
@@ -102,6 +131,8 @@ def check(root: Path, skills_dir: Path, tables: list[Path]) -> list[str]:
             for token in tokens:
                 if "/" in token or token.endswith((".ts", ".rs")):
                     path = root / token
+                    if skill in skills and not any(glob(g).match(token) for g in globs):
+                        errors.append(f"{where}:{number}: `{token}` is outside the skill's `paths:` scope")
                     if path.suffix not in {".rs", ".ts"} or not path.is_file():
                         errors.append(f"{where}:{number}: `{token}` is not a Rust or TypeScript file in the tree")
                         source = False

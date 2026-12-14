@@ -21,8 +21,8 @@ use super::driver::{Owner, Spawner};
 use super::master;
 use super::rendition::{Kind, Rendition};
 
-/// The `(kind, name)` identity of a rendition. Video, audio, and text are separate axes, so
-/// renditions of different kinds may share a name without colliding.
+/// The `(kind, name)` identity of a rendition. Video and audio are separate axes, so a video
+/// and an audio rendition may share a name without colliding.
 pub(crate) type Key = (Kind, String);
 
 /// Numbers each rendition's content breaks: its segments after its media timestamps went back, or
@@ -69,7 +69,7 @@ pub enum Event {
 	Added(Arc<Rendition>),
 	/// A rendition disappeared (removed from the catalog, or replaced by a reconfigure).
 	Removed {
-		/// Which axis (video, audio, or text) the removed rendition was on.
+		/// Which axis (video or audio) the removed rendition was on.
 		kind: Kind,
 		/// The removed rendition's name.
 		name: String,
@@ -126,10 +126,9 @@ struct State {
 	finished: Option<crate::Result<()>>,
 	// Cache catalog quality order without counting it as a holder.
 	audio: Vec<Weak<Rendition>>,
-	/// The renditions and audio order the catalog last listed, kept while an update has left no
-	/// media: a publisher that drops its tracks before its broadcast ends cleanly, and the set
-	/// takes them back on [`close`](Producer::close), with any captions still listed, so the
-	/// ended tail serves what it listed.
+	/// The renditions and audio order the catalog last listed, kept while an update has emptied
+	/// the set: a publisher that drops its tracks before its broadcast ends cleanly, and the set
+	/// takes them back on [`close`](Producer::close), so the ended tail serves what it listed.
 	emptied: Option<Listing>,
 	/// What the ended tail serves in place of the emptied set, once [`close`](Producer::close)
 	/// takes the emptied listing back. Kept apart from `renditions`, which a cursor reconciles
@@ -316,24 +315,20 @@ impl Producer {
 		}
 	}
 
-	/// Snapshot video by name, audio in catalog quality order, then text by name (for the master
-	/// playlist).
+	/// Snapshot video by name and audio in catalog quality order (for the master playlist).
 	pub fn snapshot(&self) -> Vec<Arc<Rendition>> {
 		let current = self.state.read();
 		let (renditions, audio) = current.listed();
-		let of = |kind: Kind| {
-			renditions
-				.values()
-				.filter(move |rendition| rendition.kind == kind)
-				.cloned()
-		};
-		let mut snapshot: Vec<_> = of(Kind::Video).collect();
+		let mut snapshot: Vec<_> = renditions
+			.values()
+			.filter(|rendition| rendition.kind == Kind::Video)
+			.cloned()
+			.collect();
 		snapshot.extend(
 			audio
 				.iter()
 				.map(|rendition| rendition.upgrade().expect("ranked audio is held in the rendition map")),
 		);
-		snapshot.extend(of(Kind::Text));
 		snapshot
 	}
 
@@ -346,8 +341,7 @@ impl Producer {
 		self.state.read().listed().0.is_empty()
 	}
 
-	/// Whether any video or audio rendition could still be listed: enabled and not failed on its
-	/// own. Subtitles alone play nothing.
+	/// Whether any rendition could still be listed: enabled and not failed on its own.
 	#[cfg_attr(
 		not(feature = "server"),
 		allow(dead_code, reason = "only the `server` feature uses it")
@@ -358,7 +352,7 @@ impl Producer {
 			.listed()
 			.0
 			.values()
-			.any(|rendition| rendition.kind != Kind::Text && rendition.is_enabled() && !rendition.failed_alone())
+			.any(|rendition| rendition.is_enabled() && !rendition.failed_alone())
 	}
 
 	/// Release every rendition the map is holding.
@@ -430,16 +424,7 @@ impl Producer {
 		let Ok(mut state) = self.state.write() else {
 			return;
 		};
-		// Captions still listed past their media's removal end with it in the tail.
-		state.tail = state.emptied.take().map(|(mut kept, audio)| {
-			kept.extend(
-				state
-					.renditions
-					.iter()
-					.map(|(key, rendition)| (key.clone(), rendition.clone())),
-			);
-			(kept, audio)
-		});
+		state.tail = state.emptied.take();
 		state.close();
 	}
 }
@@ -469,24 +454,6 @@ impl Fanout {
 	/// Why the catalog failed, if it did.
 	pub fn failure(&self) -> Option<crate::Error> {
 		self.feed.read().failed.clone()
-	}
-
-	/// The oldest and newest segments the video and audio renditions list, registering `waiter` to
-	/// wake when they may move: the media's window on the grid, whose live edge a text rendition
-	/// closes its quiet spans by.
-	pub fn poll_media_edge(&self, waiter: &kio::Waiter) -> Option<(u64, u64)> {
-		// Collected under the lock and released after it: dropping the last handle to a rendition
-		// may reach the feed again.
-		let mut renditions = Vec::new();
-		let _ = self.feed.poll_ref(waiter, |feed| {
-			renditions.extend(feed.targets.iter().filter_map(Weak::upgrade));
-			Poll::<()>::Pending
-		});
-		renditions
-			.iter()
-			.filter(|rendition| rendition.kind != Kind::Text)
-			.filter_map(|rendition| rendition.poll_listed(waiter))
-			.reduce(|(oldest, newest), (first, last)| (oldest.min(first), newest.max(last)))
 	}
 
 	/// List every rendition under `generation` from now on.
@@ -551,15 +518,14 @@ impl Fanout {
 }
 
 impl Producer {
-	/// Ready once at least one video or audio rendition has a playable media playlist, or the set
-	/// closed. Text never holds it back nor stands in for media.
+	/// Ready once at least one rendition has a playable media playlist, or the set closed.
 	pub fn poll_ready(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.state
 			.poll_ref(waiter, |current| {
 				if current
 					.renditions
 					.values()
-					.any(|rendition| rendition.kind != Kind::Text && rendition.poll_playable(waiter).is_ready())
+					.any(|rendition| rendition.poll_playable(waiter).is_ready())
 				{
 					Poll::Ready(())
 				} else {
@@ -579,11 +545,8 @@ impl Producer {
 	pub(crate) fn poll_advertised(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.state
 			.poll_ref(waiter, |current| {
-				// Subtitles never hold back a master, which lists them whenever they are listed.
 				let advertised = |rendition: &Arc<Rendition>| {
-					rendition.kind != Kind::Text
-						&& rendition.is_enabled()
-						&& (self.fanout.lazy || rendition.poll_advertised(waiter).is_ready())
+					rendition.is_enabled() && (self.fanout.lazy || rendition.poll_advertised(waiter).is_ready())
 				};
 				let mut video = current
 					.renditions
@@ -678,12 +641,12 @@ impl Producer {
 		if added.is_empty() {
 			return Vec::new();
 		}
-		let mut feed = self
+		let mut guard = self
 			.fanout
 			.feed
 			.write()
 			.unwrap_or_else(|_| unreachable!("fanout is open"));
-		let feed = &mut *feed;
+		let feed = &mut *guard;
 		// Fixed by the first batch, while each target is still its own declared duration.
 		let baseline = *feed
 			.baseline
@@ -697,8 +660,6 @@ impl Producer {
 				if let Some(err) = &feed.failed {
 					rendition.fail(err.clone());
 					rendition.close();
-				} else if !self.fanout.lazy {
-					rendition.watch();
 				}
 				feed.targets.push(Arc::downgrade(&rendition));
 				rendition
@@ -714,6 +675,15 @@ impl Producer {
 			.map(|rendition| (rendition.kind, rendition.name.clone()))
 			.collect();
 		feed.discontinuities.renditions.retain(|key, _| live.contains(key));
+		let failed = feed.failed.is_some();
+		// Started once the feed's lock is released: a watcher holds its claim while it stamps
+		// the feed, so starting one under the feed's lock would take the two in both orders.
+		drop(guard);
+		if !failed && !self.fanout.lazy {
+			for rendition in &added {
+				rendition.watch();
+			}
+		}
 		added
 	}
 
@@ -806,11 +776,6 @@ impl Producer {
 					.renditions
 					.get(name)
 					.is_some_and(|config| rendition.matches_audio(config)),
-				Kind::Text => !catalog
-					.text
-					.renditions
-					.get(name)
-					.is_some_and(|config| rendition.matches_text(config)),
 			})
 			.map(|(key, _)| key.clone())
 			.collect();
@@ -822,7 +787,7 @@ impl Producer {
 			if let Some(rendition) = current.renditions.remove(&key) {
 				let successor = match &key {
 					(Kind::Video, name) => catalog.video.renditions.get(name),
-					(Kind::Audio | Kind::Text, _) => None,
+					(Kind::Audio, _) => None,
 				};
 				handoffs.insert(key.clone(), rendition.retire(successor));
 				removed.insert(key, rendition);
@@ -881,30 +846,6 @@ impl Producer {
 				Err(err) => tracing::warn!(rendition = name, %err, "ignoring unservable audio rendition"),
 			}
 		}
-		// Every text rendition this build turns into cues, as WebVTT subtitles.
-		let text =
-			catalog.text.renditions.iter().filter(|(_, config)| {
-				interval.is_some() && moq_mux::container::text::Decoder::supports(&config.format)
-			});
-		for (name, text) in text {
-			if !master::is_path_segment(name) {
-				tracing::warn!(
-					rendition = name,
-					"ignoring text rendition not named as a URL path segment"
-				);
-				continue;
-			}
-			let key = (Kind::Text, name.clone());
-			if let Some(rendition) = current.renditions.get(&key) {
-				rendition.refresh_text(text);
-				continue;
-			}
-			let interval = interval.expect("filtered above");
-			match Rendition::text(name.clone(), text, source, interval, clock, self.fanout()) {
-				Ok(rendition) => added.push(rendition.after(handoffs.get(&key))),
-				Err(err) => tracing::warn!(rendition = name, %err, "ignoring unservable text rendition"),
-			}
-		}
 		for rendition in self.register(added) {
 			current
 				.renditions
@@ -925,24 +866,12 @@ impl Producer {
 			.map(Arc::downgrade)
 			.collect();
 		let audio = std::mem::replace(&mut current.audio, audio);
-		// Only the update that leaves no media, or empties the set, keeps what it last listed:
-		// what it removed and the captions still listed. While any video or audio is listed, a
-		// removed rendition is gone for good, and later caption changes add nothing: `close`
-		// merges in only the captions listed then.
-		let media = |key: &Key| key.0 != Kind::Text;
-		if current.renditions.keys().any(media) {
+		// Only an update that empties the set keeps what it removed: while any rendition is
+		// listed, a removed one is gone for good.
+		if !current.renditions.is_empty() {
 			current.emptied = None;
-		} else if current.emptied.is_none()
-			&& (removed.keys().any(media) || (current.renditions.is_empty() && !removed.is_empty()))
-		{
-			let mut kept = removed;
-			kept.extend(
-				current
-					.renditions
-					.iter()
-					.map(|(key, rendition)| (key.clone(), rendition.clone())),
-			);
-			current.emptied = Some((kept, audio));
+		} else if !removed.is_empty() {
+			current.emptied = Some((removed, audio));
 		}
 	}
 }

@@ -6,6 +6,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -192,6 +193,21 @@ class MetricsTest(unittest.TestCase):
         self.assertEqual(totals.changed, 0.0)
         totals.observe({"moq_relay_control_tx_messages_total|class=announce": 1.0}, now=2.0)
         self.assertEqual(totals.changed, 2.0)
+        # A release counts announce bytes but no messages.
+        totals.observe({"moq_relay_control_tx_bytes_total|class=announce": 9.0}, now=3.0)
+        self.assertEqual(totals.changed, 3.0)
+
+
+class ShaperBytesTest(unittest.TestCase):
+    def test_reads_both_ways_of_the_newest_counter_line(self):
+        log = mesh_file("")
+        self.assertEqual(replay.shaper_bytes(log), 0)
+        line = '{"profile":"a-b","seed":1,"up":{"bytes":%d},"down":{"bytes":%d}}\n'
+        log.write_text("==== start moq-shaper\nshaper: 127.0.0.1:1 -> 127.0.0.1:2\n" + line % (5, 7) + line % (50, 70))
+        self.assertEqual(replay.shaper_bytes(log), 120)
+        # A long log is read from its tail, whose first line the window may cut in two.
+        log.write_text(line % (1, 1) * 1000 + line % (100, 1))
+        self.assertEqual(replay.shaper_bytes(log), 101)
 
 
 class ReaderTest(unittest.TestCase):
@@ -206,7 +222,11 @@ class ReaderTest(unittest.TestCase):
             [
                 {"ms": 1000, "event": "online", "path": "replay/a/0"},
                 {"ms": 5000, "event": "gap", "path": "replay/a/0", "from": 2000, "missed": 3},
-                {"ms": 6000, "event": "status", "paths": {"replay/a/0": {"online": True, "groups": 9, "last": 6000}}},
+                {
+                    "ms": 6000,
+                    "event": "status",
+                    "paths": {"replay/a/0": {"online": True, "groups": 9, "last": 6000, "last_produced": 5990}},
+                },
             ]
         )
         path = reader.paths["replay/a/0"]
@@ -247,7 +267,11 @@ class ReaderReportTest(unittest.TestCase):
     def test_a_status_line_a_second_old_is_no_pause(self):
         readout = replay.ReaderLog(Path("/nonexistent"))
         readout.apply(
-            {"ms": 6000, "event": "status", "paths": {"replay/b/0": {"online": True, "groups": 50, "last": 5950}}}
+            {
+                "ms": 6000,
+                "event": "status",
+                "paths": {"replay/b/0": {"online": True, "groups": 50, "last": 5950, "last_produced": 5940}},
+            }
         )
         relay = SimpleNamespace(name="a", readout=readout)
         run = SimpleNamespace(relays={"a": relay})
@@ -342,6 +366,191 @@ class KnownTest(unittest.TestCase):
         fresh = check("roll", 9.0)
         self.assertNotIn("began", fresh)
         self.assertNotIn("known", fresh)
+
+    def test_known_build_excuses_only_readers_on_that_relay_build(self):
+        follow_old = replay.Follow(last=5.0)
+        follow_new = replay.Follow(last=5.0)
+        run = SimpleNamespace(
+            script=SimpleNamespace(
+                known=[{"check": "unfed", "kind": "stuck", "event": "roll", "build": "old", "quest": "/q.md"}]
+            ),
+            relays={
+                "old_r": SimpleNamespace(
+                    name="old_r",
+                    build=SimpleNamespace(name="old"),
+                    readout=SimpleNamespace(paths={"replay/b/0": follow_old}),
+                    publisher=SimpleNamespace(alive=True),
+                    proc=SimpleNamespace(alive=False),
+                ),
+                "new_r": SimpleNamespace(
+                    name="new_r",
+                    build=SimpleNamespace(name="new"),
+                    readout=SimpleNamespace(paths={"replay/b/0": follow_new}),
+                    publisher=SimpleNamespace(alive=True),
+                    proc=SimpleNamespace(alive=False),
+                ),
+            },
+            procs=lambda: [],
+            violations=[],
+            strands={},
+        )
+        run.violation = lambda *args: replay.Run.violation(run, *args)
+        report = {"name": "roll to new", "kind": "roll"}
+        replay.Run.check(
+            run,
+            report,
+            [
+                {"reader": "old_r", "path": "replay/b/0", "kind": "stuck", "last": 5.0, "build": "old"},
+                {"reader": "new_r", "path": "replay/b/0", "kind": "stuck", "last": 5.0, "build": "new"},
+            ],
+            [],
+        )
+        by_reader = {v["items"][0]["reader"]: v for v in report["violations"]}
+        self.assertEqual(by_reader["old_r"]["known"], "/q.md")
+        self.assertNotIn("known", by_reader["new_r"])
+
+        # Carrying the same strand into another event with the same report name keeps its original build.
+        repeat = {"name": "roll to new", "kind": "roll"}
+        replay.Run.check(
+            run,
+            repeat,
+            [{"reader": "old_r", "path": "replay/b/0", "kind": "stuck", "last": 5.0, "build": "new"}],
+            [],
+        )
+        self.assertEqual(repeat["violations"][0]["known"], "/q.md")
+
+    def test_known_unrouted_is_scoped_to_the_reader_build(self):
+        script = mesh_file('[[known]]\ncheck = "unrouted"\nbuild = "old"\nquest = "/q.md"\n')
+        run = SimpleNamespace(
+            script=replay.load_script(script, replay.load_mesh(mesh_file(RING))),
+            relays={},
+            strands={},
+            violations=[],
+            procs=lambda: [],
+        )
+        run.violation = lambda *args: replay.Run.violation(run, *args)
+        report = {"name": "roll b", "kind": "roll"}
+        routes = [{"reader": build, "path": "replay/b/0", "build": build} for build in ("old", "new")]
+        replay.Run.check(run, report, [], routes)
+        self.assertEqual([v.get("known") for v in report["violations"]], ["/q.md", None])
+
+    def test_known_build_rejected_for_shown(self):
+        mesh = replay.load_mesh(mesh_file(RING))
+        script = mesh_file('start = "old"\n[[known]]\ncheck = "shown"\nbuild = "old"\nquest = "/q.md"\n')
+        with self.assertRaisesRegex(ValueError, "unfed"):
+            replay.load_script(script, mesh)
+
+
+class HungryTest(unittest.TestCase):
+    """Who `hungry` counts unfed: a's reader follows b's one broadcast, and a publishes none."""
+
+    def run_of(self, shows):
+        run = SimpleNamespace(
+            script=SimpleNamespace(stall=3.0, known=[]),
+            broadcasts=1,
+            follow=0,
+            procs=lambda: [],
+            violations=[],
+            strands={},
+        )
+        run.mesh = replay.Mesh("pair", ["a", "b"], [replay.Link("a", "b", None, False, {})])
+        run.relays = {}
+        for name in "ab":
+            relay = replay.Relay.__new__(replay.Relay)
+            relay.run, relay.name = run, name
+            relay.build = replay.Build("new", "relay", [])
+            relay.proc = SimpleNamespace(alive=True)
+            relay.publisher = SimpleNamespace(alive=True)
+            relay.readout = replay.ReaderLog(Path("/nonexistent"))
+            relay.announced = lambda: shows
+            run.relays[name] = relay
+        # a publishes nothing, so b's reader owes no read.
+        run.relays["a"].paths = lambda: []
+        run.readers = lambda: replay.Run.readers(run)
+        run.violation = lambda *args: replay.Run.violation(run, *args)
+        return run
+
+    def status(self, run, ms, online, last, produced=None):
+        paths = {
+            "replay/b/0": {
+                "online": online,
+                "groups": 1,
+                "last": last,
+                "last_produced": last if produced is None else produced,
+            }
+        }
+        run.relays["a"].readout.apply({"ms": ms, "event": "status", "paths": paths})
+
+    def event(self, run, name, restored, now):
+        unfed, unrouted = replay.Run.hungry(run, now, restored)
+        report = {"name": name, "kind": name}
+        replay.Run.check(run, report, unfed, unrouted)
+        return unfed, unrouted, report.get("violations", [])
+
+    def test_an_online_follow_stalled_across_events_fails_where_it_began(self):
+        # Its relay stopped showing the broadcast, or stopped answering, yet the follow still holds
+        # it online and reads nothing: a stall no later event clears.
+        for shows in (set(), None):
+            with self.subTest(shows=shows):
+                run = self.run_of(shows)
+                self.status(run, 120_000, True, 100_000)
+                unfed, unrouted, violations = self.event(run, "kill", 110.0, 120.0)
+                self.assertEqual(violations[-1]["kind"], "starved")
+                self.assertEqual(unfed[0]["since_s"], 20.0)
+                self.assertEqual(len(unrouted), 1)
+                # Unread through the next event: carried, measured from its last read, counted once.
+                self.status(run, 160_000, True, 100_000)
+                unfed, _, violations = self.event(run, "reopen-link", 150.0, 160.0)
+                self.assertEqual((violations[-1]["began"], unfed[0]["since_s"]), ("kill", 60.0))
+                self.assertEqual([v["event"] for v in run.violations if v["check"] == "unfed"], ["kill"])
+                # Reading again with a route, it is fed.
+                run.relays["a"].announced = lambda: {"replay/b/0"}
+                self.status(run, 171_000, True, 170_500)
+                self.assertEqual(self.event(run, "roll", 165.0, 171.0)[2], [])
+
+    def test_withdrawn_route_and_offline_reader_fail_every_restoration(self):
+        for kind in {*replay.KINDS, "start", "restart-source"}:
+            with self.subTest(kind=kind):
+                run = self.run_of(set())
+                self.status(run, 120_000, False, 100_000)
+                _, _, violations = self.event(run, kind, 110.0, 120.0)
+                self.assertEqual({v["check"] for v in violations}, {"unrouted", "unfed"})
+                self.assertFalse(any("known" in v for v in violations))
+
+    def test_missing_unfollowed_route_delays_settlement(self):
+        run = self.run_of({"replay/b/0"})
+        run.broadcasts, run.follow = 2, 1
+        self.status(run, 120_000, True, 119_000)
+        run.script.quiet, run.script.settle = 1.0, 10.0
+        run.versions = lambda: {}
+        run.changed = lambda: 110.0
+        run.hungry = lambda now, restored: replay.Run.hungry(run, now, restored)
+        with unittest.mock.patch.object(replay.time, "time", return_value=120.0):
+            _, fed, unfed, unrouted = replay.Run.settle(run, 110.0)
+        self.assertIsNone(fed)
+        self.assertEqual(unfed, [])
+        self.assertEqual([item["path"] for item in unrouted], ["replay/b/1"])
+
+    def test_cached_arrival_cannot_feed_a_restored_reader(self):
+        run = self.run_of({"replay/b/0"})
+        self.status(run, 120_000, True, 119_000, 109_999)
+        self.assertEqual(self.event(run, "roll", 110.0, 120.0)[2][0]["check"], "unfed")
+        self.status(run, 121_000, True, 120_000, 110_000)
+        self.assertEqual(self.event(run, "roll", 110.0, 121.0)[2], [])
+
+    def test_a_reader_nothing_owes_a_read_is_not_unfed(self):
+        # Online, but its relay or its source is down, or its source stopped publishing.
+        for down in ("a.proc", "b.proc", "b.publisher"):
+            with self.subTest(down=down):
+                run = self.run_of({"replay/b/0"})
+                self.status(run, 120_000, True, 100_000)
+                relay, proc = down.split(".")
+                setattr(run.relays[relay], proc, SimpleNamespace(alive=False))
+                self.assertEqual(replay.Run.hungry(run, 120.0, 110.0), ([], []))
+        # Shown, online, and read within `stall` since the fault ended.
+        run = self.run_of({"replay/b/0"})
+        self.status(run, 120_000, True, 118_000)
+        self.assertEqual(replay.Run.hungry(run, 120.0, 110.0), ([], []))
 
 
 class ProcTest(unittest.TestCase):
@@ -516,20 +725,69 @@ class EventTest(unittest.TestCase):
         replay.Run.run_event(run, {"kind": "roll", "to": "new", "relays": ["a"], "times": 2})
         self.assertEqual(rolls, [("new", " (1/2)"), ("new", " (2/2)")])
 
-    def test_the_start_needs_every_route_unless_an_applied_mark_may_hide_one(self):
-        from types import SimpleNamespace
+    def test_only_selected_routes_propagate_to_upstream_peers(self):
+        direct = replay.Link("b", "a", 2, True, {}, cost_build="new")
+        mesh = replay.Mesh(
+            "detour",
+            list("abcd"),
+            [
+                direct,
+                replay.Link("b", "d", None, True, {}),
+                replay.Link("a", "c", None, False, {}),
+                replay.Link("c", "b", None, False, {}),
+            ],
+        )
+        on = dict.fromkeys(mesh.relays, "new")
+        # At equal cost b prefers the unmarked route via c and can export it to d.
+        self.assertEqual(mesh.reachable("a", on), set("abcd"))
+        direct.cost_build = "old"
+        # Now b prefers the cheaper direct route, which it cannot export to d.
+        self.assertEqual(mesh.reachable("a", on), set("abc"))
 
-        def run(upstream, build):
-            relays = {"a": SimpleNamespace(build=replay.Build(build, "relay", []))}
-            return SimpleNamespace(
-                mesh=SimpleNamespace(links=[replay.Link("a", "b", None, upstream, {})]), relays=relays
-            )
+    def test_upstream_mark_travels_across_peers_but_an_unmarked_detour_can_restore_visibility(self):
+        mesh = replay.Mesh(
+            "chain",
+            list("abcd"),
+            [
+                replay.Link("b", "a", None, True, {}),
+                replay.Link("b", "c", None, False, {}),
+                replay.Link("c", "d", None, True, {}),
+                replay.Link("a", "d", None, False, {}, "old"),
+            ],
+        )
+        on = dict.fromkeys(mesh.relays, "new")
+        self.assertEqual(mesh.reachable("a", on), set("abc"))
+        self.assertEqual(mesh.reachable("d", on), set("bcd"))
+        on["a"] = "old"
+        self.assertEqual(mesh.reachable("a", on), set("abcd"))
+        del on["d"]
+        self.assertEqual(mesh.reachable("a", on), set("abc"))
+        on.update(b="old", d="new", a="new")
+        self.assertEqual(mesh.reachable("a", on), set("abcd"))
 
-        self.assertTrue(replay.Run.baseline(run(False, "new"), "start"))
-        self.assertFalse(replay.Run.baseline(run(False, "new"), "kill"))
-        self.assertFalse(replay.Run.baseline(run(True, "new"), "start"))
-        # The old build is written no mark, so nothing may hide its routes.
-        self.assertTrue(replay.Run.baseline(run(True, "old"), "start"))
+    def test_quiet_waits_for_links_back_and_restarts_when_one_drops(self):
+        clock = SimpleNamespace(now=0.0)
+        fake = SimpleNamespace(time=lambda: clock.now, sleep=lambda s: setattr(clock, "now", clock.now + s))
+
+        def versions():
+            # a-b connects at 1, drops at 2, and is back at 3.
+            up = 1.0 <= clock.now < 2.0 or clock.now >= 3.0
+            return {"a-b": "moq-lite-07" if up else "down"}
+
+        run = SimpleNamespace(
+            script=SimpleNamespace(settle=10.0, quiet=1.0),
+            versions=versions,
+            changed=lambda: 0.0,
+            hungry=lambda now, restored: ([], []),
+        )
+        original = replay.time
+        replay.time = fake
+        try:
+            quiet_at, fed_at, _, _ = replay.Run.settle(run, 0.0)
+        finally:
+            replay.time = original
+        self.assertEqual(quiet_at, 3.0)
+        self.assertEqual(fed_at, 0.0)
 
 
 if __name__ == "__main__":

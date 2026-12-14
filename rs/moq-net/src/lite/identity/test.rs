@@ -20,7 +20,7 @@ fn lite07_carries_the_pin() {
 /// itself, and a named identity that looks like the old `~` mark stays named.
 #[test]
 fn lite07_carries_the_minted_flag() {
-	let minted = Identity::minted();
+	let minted = crate::identity::minted();
 	let decoded = pin(Version::Lite07, Some(&minted)).unwrap();
 	assert!(decoded.is_minted());
 	assert_eq!(decoded, minted);

@@ -46,7 +46,7 @@ pub use estimate::Estimate;
 pub(crate) use estimate::Estimator;
 pub(crate) use estimate::Reading;
 pub use format::*;
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub(crate) use producer::to_msf;
 pub use producer::{Config, Guard, Producer};
 pub use select::Select;

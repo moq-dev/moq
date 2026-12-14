@@ -7,7 +7,7 @@ import { createMockTransportPair } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { Stream, Writer } from "../stream.ts";
-import { Timescale } from "../time.ts";
+import { Timescale, Timestamp } from "../time.ts";
 import { Connection } from "./connection.ts";
 import { IetfSessionCode } from "./error.ts";
 import { Fetch, type FetchType } from "./fetch.ts";
@@ -522,6 +522,61 @@ for (const [version, alpn] of [[Version.DRAFT_22, ALPN.DRAFT_22]] as const) {
 			expect(error.errorCode).toBe(0x4);
 		} finally {
 			close();
+		}
+	});
+}
+
+/** Direct single-session consumeBroadcast subscribes without announcements or SUBSCRIBE_NAMESPACE. */
+for (const [version, alpn] of [
+	[Version.DRAFT_18, ALPN.DRAFT_18],
+	[Version.DRAFT_22, ALPN.DRAFT_22],
+] as const) {
+	test(`consumeBroadcast subscribes directly without announcements on ${alpn}`, async () => {
+		const pair = createMockTransportPair(alpn);
+		const origin = new OriginProducer();
+		const route = origin.route(Path.from("direct/stream"));
+		const track = defined(route.broadcast.createTrack("video", { timescale: Timescale.MILLI }));
+
+		const [serverSetup, clientSetup] = await Promise.all([
+			exchangeSetup(pair.server, version, "test", { client: false }),
+			exchangeSetup(pair.client, version, "test", { client: true }),
+		]);
+		const server = new Connection({
+			url: new URL("https://example.com"),
+			quic: pair.server,
+			control: serverSetup.control,
+			version,
+			client: false,
+			publish: origin.consume(),
+		});
+		const client = new Connection({
+			url: new URL("https://example.com"),
+			quic: pair.client,
+			control: clientSetup.control,
+			version,
+			client: true,
+		});
+
+		try {
+			const broadcast = client.consumeBroadcast("direct/stream");
+			const sub = broadcast.track("video").subscribe();
+			const group = track.appendGroup({
+				payload: new TextEncoder().encode("direct-ietf"),
+				timestamp: Timestamp.fromMillis(0),
+			});
+			group.finish();
+
+			const received = await sub.recvGroup();
+			expect(received).toBeDefined();
+			const frame = await defined(received).readFrame();
+			expect(new TextDecoder().decode(frame?.payload)).toBe("direct-ietf");
+			sub.close();
+			broadcast.close();
+		} finally {
+			client.abort();
+			server.abort();
+			route.broadcast.close();
+			origin.close();
 		}
 	});
 }

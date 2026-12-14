@@ -1053,7 +1053,8 @@ async fn a_ready_rejection_beats_local_abandonment() {
 		log.writes.lock().unwrap().clone()
 	};
 
-	let session = crate::lite::test_transport::ScriptedSession::new(rejection);
+	// The publisher finishes the stream behind its refusal.
+	let session = crate::lite::test_transport::ScriptedSession::eof(rejection);
 	let log = session.log.clone();
 
 	let (tasks, _task_set) = crate::util::TaskSet::new();
@@ -4316,19 +4317,20 @@ fn auth_announce_harness_on<S: crate::transport::poll::Boxable + Clone>(
 	let auth = crate::auth::Link::new(true);
 	let requests = auth.handle().requests();
 	let cred = auth.present(bytes::Bytes::from_static(b"cred"), true).unwrap();
-	auth.grant(
-		0,
-		crate::auth::Grant {
-			publish: crate::Prefixes::new(),
-			subscribe: crate::Prefix::try_from("other").unwrap().into(),
-			expires: None,
-		},
-	);
+	auth.grant(0, {
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = crate::Prefixes::new();
+		grant.subscribe = crate::Prefix::try_from("other").unwrap().into();
+		grant.expires = None;
+		grant
+	});
 	// We let the peer announce only "other".
-	auth.handle().authorize(&crate::auth::Grant {
-		publish: crate::Prefix::try_from("other").unwrap().into(),
-		subscribe: crate::Prefixes::new(),
-		expires: None,
+	auth.handle().authorize(&{
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = crate::Prefix::try_from("other").unwrap().into();
+		grant.subscribe = crate::Prefixes::new();
+		grant.expires = None;
+		grant
 	});
 	assert!(
 		!auth.within_limit(crate::auth::Direction::Subscribe, "room/alice"),
@@ -4357,14 +4359,16 @@ fn auth_announce_harness_on<S: crate::transport::poll::Boxable + Clone>(
 /// A grant to publish everything, lapsing in `secs` (or never), on the subscriber's clock:
 /// what an announcing peer's token must carry.
 fn publish_grant_expiring(secs: Option<u64>) -> crate::auth::Grant {
-	crate::auth::Grant {
-		publish: crate::Prefixes::all(),
-		subscribe: crate::Prefixes::new(),
-		expires: secs.map(|s| {
+	{
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = crate::Prefixes::all();
+		grant.subscribe = crate::Prefixes::new();
+		grant.expires = secs.map(|s| {
 			kio::clock::wall()
 				.checked_add(std::time::Duration::from_secs(s))
 				.unwrap()
-		}),
+		});
+		grant
 	}
 }
 /// An out-of-band request token, the only kind a session verifies.
@@ -4514,11 +4518,12 @@ async fn a_revoked_token_retracts_an_announce_whose_ok_is_blocked() {
 			"{version}: routed until the peer could be told"
 		);
 
-		let Ok(mut open) = gate.write() else {
-			panic!("request stream gate closed");
-		};
-		*open = true;
-		drop(open);
+		{
+			let Ok(mut open) = gate.write() else {
+				panic!("request stream gate closed");
+			};
+			*open = true;
+		}
 		let _ = kio::clock::timeout(std::time::Duration::from_secs(1), run.as_mut())
 			.await
 			.unwrap_or_else(|_| panic!("{version}: outlived its grant"));
@@ -4639,10 +4644,12 @@ async fn a_covering_peer_grant_never_skips_the_verifier() {
 #[kio::test]
 async fn a_covering_limit_still_verifies_the_token() {
 	const VERSION: Version = Version::Draft18;
-	let limit = |subtree: &str| crate::auth::Grant {
-		publish: crate::Prefix::try_from(subtree).unwrap().into(),
-		subscribe: crate::Prefixes::new(),
-		expires: None,
+	let limit = |subtree: &str| {
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = crate::Prefix::try_from(subtree).unwrap().into();
+		grant.subscribe = crate::Prefixes::new();
+		grant.expires = None;
+		grant
 	};
 	let auth = crate::auth::Link::new(false);
 	auth.handle().authorize(&limit("room"));
@@ -4729,10 +4736,12 @@ async fn a_token_authorized_announce_is_exempt_from_the_limit() {
 	}
 	assert!(routed, "the token admits the announce outside the limit");
 
-	auth.handle().authorize(&crate::auth::Grant {
-		publish: crate::Prefix::try_from("other").unwrap().into(),
-		subscribe: crate::Prefixes::new(),
-		expires: None,
+	auth.handle().authorize(&{
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = crate::Prefix::try_from("other").unwrap().into();
+		grant.subscribe = crate::Prefixes::new();
+		grant.expires = None;
+		grant
 	});
 	for _ in 0..50 {
 		let _ = futures::poll!(acceptor.as_mut());
@@ -5033,9 +5042,10 @@ async fn a_lapsed_announce_token_cancels_its_request_as_expired() {
 					assert_eq!(resets, vec![0x7], "{version} {end:?}");
 					assert_eq!(stops, vec![0x7], "{version} {end:?}");
 				}
+				// Finished rather than reset; the publisher's side, left unread, is cancelled.
 				TokenEnd::Revoked => {
 					assert!(resets.is_empty(), "{version} {end:?}: {resets:?}");
-					assert!(stops.is_empty(), "{version} {end:?}: {stops:?}");
+					assert_eq!(stops, vec![crate::ietf::error::CANCELLED], "{version} {end:?}");
 				}
 			}
 		}
@@ -5271,10 +5281,12 @@ async fn a_narrowed_limit_ends_a_session_announce() {
 		);
 
 		// Nothing was held for the limit to bring back.
-		auth.handle().authorize(&crate::auth::Grant {
-			publish: crate::Prefix::try_from("other").unwrap().into(),
-			subscribe: crate::Prefixes::new(),
-			expires: None,
+		auth.handle().authorize(&{
+			let mut grant = crate::auth::Grant::default();
+			grant.publish = crate::Prefix::try_from("other").unwrap().into();
+			grant.subscribe = crate::Prefixes::new();
+			grant.expires = None;
+			grant
 		});
 		settle().await;
 		assert!(probe.state.lock().broadcasts.is_empty(), "{version}: held");
@@ -5862,15 +5874,19 @@ async fn a_queued_update_spends_its_request_id_when_the_announce_ends() {
 #[kio::test]
 async fn an_announce_token_needs_a_publish_grant() {
 	const VERSION: Version = Version::Draft18;
-	let read_only = crate::auth::Grant {
-		publish: crate::Prefixes::new(),
-		subscribe: crate::Prefixes::all(),
-		expires: None,
+	let read_only = {
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = crate::Prefixes::new();
+		grant.subscribe = crate::Prefixes::all();
+		grant.expires = None;
+		grant
 	};
-	let write_only = crate::auth::Grant {
-		publish: crate::Prefixes::all(),
-		subscribe: crate::Prefixes::new(),
-		expires: None,
+	let write_only = {
+		let mut grant = crate::auth::Grant::default();
+		grant.publish = crate::Prefixes::all();
+		grant.subscribe = crate::Prefixes::new();
+		grant.expires = None;
+		grant
 	};
 	for (grant, admitted) in [(read_only, false), (write_only, true)] {
 		let (mut subscriber, mut requests, consumer, session) =

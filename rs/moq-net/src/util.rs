@@ -2,15 +2,19 @@
 
 use std::{collections::VecDeque, task::Poll};
 
+mod by_id;
 mod cell;
 mod idle;
 #[cfg(feature = "async")]
 mod later;
+mod shrink;
 mod wake;
+pub(crate) use by_id::ById;
 pub(crate) use cell::SendCell;
 pub(crate) use idle::Idle;
 #[cfg(feature = "async")]
 pub(crate) use later::{Later, Learning};
+pub(crate) use shrink::shrink;
 pub(crate) use wake::QueueWake;
 
 /// A boxed [`kio::Tasks`] task.
@@ -171,8 +175,12 @@ impl TaskSet {
 			}) else {
 				break;
 			};
-			while let Some(task) = state.queued.pop_front() {
-				self.active.push(task);
+			// Drain through the guard only when there is something to take: a write
+			// publishes, and an owner-only set is orphaned on every pass.
+			if !state.queued.is_empty() {
+				for task in state.queued.drain(..) {
+					self.active.push(task);
+				}
 			}
 			// No handles left: nothing can ever submit again.
 			if orphaned {
@@ -188,7 +196,7 @@ impl TaskSet {
 	}
 
 	/// The children queued or running.
-	#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+	#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 	pub fn len(&self) -> usize {
 		self.state.read().queued.len() + self.active.len()
 	}

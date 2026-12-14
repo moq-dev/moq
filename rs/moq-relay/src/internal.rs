@@ -624,7 +624,7 @@ impl CacheUsage {
 		single(
 			encoder,
 			"moq_relay_cache_pinned_bytes",
-			"The part of the cache's charge no eviction can free while its tracks live.",
+			"The part of the cache's charge pressure never evicts: live edges, floors, and consumer pins.",
 			ConstGauge::new(self.pinned),
 		)?;
 		if let Some(capacity) = self.capacity {
@@ -1106,6 +1106,11 @@ fn encode_uring(encoder: &mut DescriptorEncoder, workers: &[UringWorker]) -> std
 			|snap| snap.tx_stalls,
 		),
 		(
+			"moq_relay_uring_tx_oversized",
+			"Data datagrams refused with EMSGSIZE as too large for the route, counting each GSO segment; MTU probes are not counted.",
+			|snap| snap.tx_oversized,
+		),
+		(
 			"moq_relay_uring_submissions",
 			"Submission queue entries the kernel accepted.",
 			|snap| snap.submissions,
@@ -1328,10 +1333,10 @@ mod tests {
 		.unwrap();
 		let addr = internal.addr().unwrap();
 		let app = internal.routes();
-		let server = tokio::spawn(internal.serve(app));
+		let server = tokio::spawn(crate::task::boxed(internal.serve(app)));
 		let socket = tokio::net::TcpStream::connect(addr).await.unwrap();
 		let (mut client, connection) = h2::client::handshake(socket).await.unwrap();
-		let connection = tokio::spawn(connection);
+		let connection = tokio::spawn(crate::task::boxed(connection));
 		for (authority, host, origin, expected) in [
 			(addr.to_string(), None, None, StatusCode::OK),
 			("evil.example".into(), None, None, StatusCode::FORBIDDEN),
@@ -1377,7 +1382,7 @@ mod tests {
 			let app = internal
 				.routes()
 				.merge(Router::new().route("/embedder", get(async || "embedded")));
-			let server = tokio::spawn(internal.serve(app));
+			let server = tokio::spawn(crate::task::boxed(internal.serve(app)));
 			for (method, path, headers, expected) in [
 				("GET", "/sessions", format!("Host: {addr}\r\n"), 200),
 				("POST", "/sessions/revalidate", format!("Host: {addr}\r\n"), 200),
@@ -1641,7 +1646,7 @@ mod tests {
 		let app = internal
 			.routes()
 			.merge(Router::new().route("/embedder", get(async || "embedded\n")));
-		let server = tokio::spawn(internal.serve(app));
+		let server = tokio::spawn(crate::task::boxed(internal.serve(app)));
 
 		let client = reqwest::Client::new();
 		let url = format!("http://{addr}");
@@ -1851,7 +1856,7 @@ mod tests {
 		}
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn announce_metrics_keep_retired_totals() {
 		let stats = moq_net::stats::Registry::new(Default::default());
 		let producer = moq_tokio::origin::spawn().with_stats(
@@ -2122,7 +2127,7 @@ mod tests {
 
 	/// The whole `/metrics` series set for one fixture of every source, pinned so a
 	/// renamed, relabeled, or retyped series fails here rather than on a dashboard.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn metrics_series_are_pinned() {
 		let stats = moq_net::stats::Registry::new(Default::default());
 		let edge = stats.tier(moq_net::stats::Tier::new(moq_net::Path::from_static("edge")));
@@ -2131,7 +2136,10 @@ mod tests {
 		let _broadcast = origin.route("demo", moq_net::origin::RouteOptions::default()).unwrap();
 		drop(edge.request(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("root"))));
 		let refusals = crate::refusals::Refusals::default();
-		refusals.record(crate::refusals::RefusalKind::Unavailable);
+		refusals.record(
+			crate::refusals::RefusalKind::Unavailable,
+			&moq_auth::Request::new("test", moq_auth::Transport::Quic, "/"),
+		);
 		let (_trigger, shutdown) = crate::shutdown::Observer::new(std::time::Duration::from_secs(1));
 		let pool = moq_net::cache::Pool::new(moq_net::cache::Config::default().with_capacity(1024));
 
@@ -2317,6 +2325,7 @@ gauge moq_relay_sessions_connected{state="idle",tier="edge"} 1
 # TYPE moq_relay_uring_timers_fired_total counter
 # TYPE moq_relay_uring_turns_total counter
 # TYPE moq_relay_uring_tx_datagrams_total counter
+# TYPE moq_relay_uring_tx_oversized_total counter
 # TYPE moq_relay_uring_tx_pool_bytes gauge
 # TYPE moq_relay_uring_tx_pool_in_use_bytes gauge
 # TYPE moq_relay_uring_tx_sends_total counter
@@ -2337,6 +2346,7 @@ counter moq_relay_uring_timers_cancelled_total{worker="0"} 0
 counter moq_relay_uring_timers_fired_total{worker="0"} 0
 counter moq_relay_uring_turns_total{worker="0"} 0
 counter moq_relay_uring_tx_datagrams_total{worker="0"} 0
+counter moq_relay_uring_tx_oversized_total{worker="0"} 0
 counter moq_relay_uring_tx_sends_total{worker="0"} 0
 counter moq_relay_uring_tx_stalls_total{worker="0"} 0
 counter moq_relay_uring_wakes_total{worker="0"} 0

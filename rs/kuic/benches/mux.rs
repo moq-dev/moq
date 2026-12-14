@@ -2,16 +2,16 @@
 //! (split into one frame per message on draft-00), and the receiver decodes them and reassembles
 //! the stream.
 
-use std::{hint::black_box, task::Poll};
+use std::{fmt, hint::black_box, task::Poll};
 
 use bytes::{Buf, Bytes};
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use kio::clock::Instant;
 use kuic::{
 	Side,
 	connection::mux::{Config, Connection, Version},
 	stream::Dir,
 };
+use swole::bench;
 
 #[allow(
 	dead_code,
@@ -19,7 +19,7 @@ use kuic::{
 )]
 mod common;
 
-use common::{StreamsNow, ThreadCpu, WriteNow};
+use common::{StreamsNow, WriteNow};
 
 /// Bytes per stream, within the default 256 KiB stream window.
 const STREAM: usize = 128 << 10;
@@ -100,26 +100,32 @@ impl Pair {
 	}
 }
 
-fn bench_transfer(c: &mut Criterion<ThreadCpu>) {
-	let mut group = c.benchmark_group("qmux_transfer");
-	group.throughput(Throughput::Bytes((STREAM * STREAMS) as u64));
-	let data = Bytes::from(vec![0x71; STREAM]);
-	for &version in Version::ALL {
-		let mut pair = Pair::new(version);
-		group.bench_function(BenchmarkId::from_parameter(version.alpn()), |b| {
-			b.iter(|| {
-				for _ in 0..STREAMS {
-					pair.transfer(&data);
-				}
-			});
-		});
+/// A QMux draft, named by its ALPN.
+#[derive(Clone, Copy)]
+struct Draft(Version);
+
+impl fmt::Display for Draft {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		f.write_str(self.0.alpn())
 	}
-	group.finish();
 }
 
-criterion_group! {
-	name = group;
-	config = common::config();
-	targets = bench_transfer
+fn drafts() -> Vec<Draft> {
+	Version::ALL.iter().map(|&version| Draft(version)).collect()
 }
-criterion_main!(group);
+
+/// An established pair and the stream each transfer sends.
+fn established(draft: Draft) -> (Pair, Bytes) {
+	(Pair::new(draft.0), Bytes::from(vec![0x71; STREAM]))
+}
+
+#[bench(args = drafts(), setup = established, bytes = |_: Draft| STREAM * STREAMS)]
+fn qmux_transfer((pair, data): &mut (Pair, Bytes)) {
+	for _ in 0..STREAMS {
+		pair.transfer(data);
+	}
+}
+
+fn main() {
+	swole::main();
+}

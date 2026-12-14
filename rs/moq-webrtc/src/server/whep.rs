@@ -301,6 +301,7 @@ mod tests {
 	/// a WHEP play must watch the broadcast rather than request it blind.
 	#[tokio::test]
 	async fn a_broadcast_resolves_through_a_lazy_client_session() {
+		kio::clock::host_time(); // real sockets
 		let pub_origin = moq_tokio::origin::spawn();
 
 		let source = pub_origin

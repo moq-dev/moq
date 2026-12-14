@@ -10,18 +10,18 @@ Decided 2026-11-26 (maintainer, `/quest-plan` of the `kuic` audit): ✅ include 
 
 Current limitations found in the audit:
 
-- `PacketSpace::detect_ecn` (`rs/kuic/src/connection/spaces.rs:194-220`) rejects `ect1_increase != 0` as `"ECN corruption"` and only supports `ECT(0)` marking.
+- `NumberSpace::detect_ecn` (`rs/kuic/src/connection/spaces.rs:290-316`) rejects `ect1_increase != 0` as `"ECN corruption"` and only supports `ECT(0)` marking.
 - `kongest::Ce` (`rs/kongest/src/lib.rs:238-243`) only carries `{ now, sent }` as a boolean congestion trigger without `ce_increase` or `acked_ect` counts, preventing proportional L4S / Prague / SCReAMv2 / BBRv3 ECN-alpha rate control.
 
 Guidance:
 
 - Allow the congestion controller (or transport config) to choose `ECT(0)` vs `ECT(1)` marking per path, and update `detect_ecn` to validate against the codepoint actually sent on that path (falling back cleanly to `NotEct` if `ECT(1)` is bleached or corrupted).
 - Pass `ce_packets` and `acked_packets` (or `ect1`/`ce` deltas) in `congestion::Ce` so controllers can compute L4S marking fraction `alpha`.
-- On `ECT(1)` paths, a CE mark triggers an immediate ACK only when the CE state changes, relying on AccECN counts otherwise; the other immediate-ACK triggers (loss or reordering, `IMMEDIATE_ACK`, `max_ack_delay` expiry) stay as `quic-ack-packing-and-pto-duplication.md` keeps them: today every CE-marked packet forces an immediate ACK (`connection/mod.rs`), so an L4S queue's frequent marks would mean about one ACK per packet (found re-reviewing [moq-dev/moq#9707](https://github.com/moq-dev/moq/pull/9707)).
+- On `ECT(1)` paths, a CE mark triggers an immediate ACK only when the CE state changes, relying on AccECN counts otherwise; the other immediate-ACK triggers (loss or reordering, `IMMEDIATE_ACK`, `max_ack_delay` expiry) stay as [moq-dev/moq#11565](https://github.com/moq-dev/moq/pull/11565) keeps them: today every CE-marked packet forces an immediate ACK (`connection/mod.rs`), so an L4S queue's frequent marks would mean about one ACK per packet (found re-reviewing [moq-dev/moq#9707](https://github.com/moq-dev/moq/pull/9707)).
 - Extend `kuic`'s `sim::Link` with an L4S DualQ / shallow-threshold CE marker and test BBRv3 and SCReAMv2 queuing latency under L4S vs classic bufferbloat, asserting standalone-ACK counts.
 
 Public API: additive (optional ECN/L4S mode on `#[non_exhaustive]` config; `kongest` `Ce` fields). Wire: none (standard RFC 9000 `ACK_ECN` + RFC 9330/9331 `ECT(1)`).
 
 ## Related
 
-- [Realtime congestion control](/quest/m5/quic-realtime.md) - SCReAMv2 and BBR3 delay-bound candidates that benefit from L4S CE fractions
+- [Realtime congestion control](/quest/0.24/quic-realtime.md) - SCReAMv2 and BBR3 delay-bound candidates that benefit from L4S CE fractions

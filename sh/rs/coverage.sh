@@ -4,11 +4,7 @@ set -euo pipefail
 crate=${1:-workspace}
 report=()
 if [[ $crate == workspace ]]; then
-    # Fuzz targets require nightly.
-    # Assigned apart so a failure stops the script.
-    fuzz_crates=$(bash sh/rs/no-fuzz.sh)
     packages=(--workspace)
-    for fuzz in $fuzz_crates; do packages+=(--exclude "$fuzz"); done
 elif [[ $crate =~ ^[a-zA-Z0-9_-]+$ ]]; then
     packages=(-p "$crate")
     report=(-p "$crate")

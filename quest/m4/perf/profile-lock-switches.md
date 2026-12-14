@@ -12,9 +12,8 @@ number lost is reported beside the result.
 
 Decided 2026-11-03 (maintainer, /quest-plan of the follow-ups from
 [moq-dev/moq#7742](https://github.com/moq-dev/moq/pull/7742)): in the perf
-epic. The `bench-profile lock` bullet moves here from
-[cluster route memory](/quest/m4/perf/cluster-route-memory.md), since it has
-nothing to do with route memory.
+epic. The `bench-profile lock` bullet moved here from the former
+`cluster-route-memory` quest, since it has nothing to do with route memory.
 
 - Decision prompt (maintainer, 2026-11-03): cluster-route-memory said to
   tolerate and count nonalternating switch records, while #7742 said to keep
@@ -28,9 +27,8 @@ nothing to do with route memory.
     other agent was running, so outside load is not an established cause.
   - [moq-dev/moq#7533](https://github.com/moq-dev/moq/pull/7533) could not
     record base chat at 16 workers.
-  - The [kio channel contention](/quest/m5/kio-channel-contention/README.md)
-    notes, and the log lock profile quest #7742 deleted, also record
-    refusals.
+  - The former `kio-channel-contention` notes, and the log lock profile quest
+    #7742 deleted, also record refusals.
 - Check: the refusal is at `bench/profile.py:131`, with its test at
   `bench/profile.test.py:459`. Duplicate records at one timestamp are
   already skipped; records at distinct timestamps still refuse. Capture the raw records of a refused run and
@@ -41,5 +39,8 @@ nothing to do with route memory.
   raised the perf buffer by hand (`SPIKE_PERF_BUFFER`). Size the buffer for
   high-switch shapes, report the lost count, and cover both in
   `bench/profile.test.py`.
+- Folded 2026-12-07 from deleted `route-lock.md`: make `bench/profile.py lock`
+  also accept `tokio-rt-worker` threads (flagged in
+  [moq-dev/moq#7493](https://github.com/moq-dev/moq/pull/7493)).
 
 Public API: none. Wire: none.

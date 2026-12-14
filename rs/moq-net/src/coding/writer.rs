@@ -142,24 +142,49 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	///
 	/// A failed stream never takes another byte, so a write error drops the buffer too.
 	pub fn poll_flush(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
-		while self.flushed < self.buffer.len() {
+		if self.buffer.is_empty() {
+			return Poll::Ready(Ok(()));
+		}
+		self.poll_buffer(waiter, false)
+	}
+
+	/// Flush the last buffered message and queue FIN with its last byte.
+	pub(crate) fn poll_flush_and_finish(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
+		self.poll_buffer(waiter, true)
+	}
+
+	fn poll_buffer(&mut self, waiter: &kio::Waiter, fin: bool) -> Poll<Result<(), Error>> {
+		loop {
 			let stream = self.stream.as_mut().unwrap();
-			match ready!(stream.poll_write(waiter, &self.buffer[self.flushed..])) {
-				Ok(n) => {
-					self.flushed += n;
-					self.written += n as u64;
-					self.ask();
-				}
-				Err(err) => {
-					self.buffer.clear();
-					self.flushed = 0;
-					return Poll::Ready(Err(self.version.transport_error(err)));
-				}
+			let mut rest = &self.buffer[self.flushed..];
+			let n = if fin {
+				ready!(stream.poll_write_buf_fin(waiter, &mut rest))
+			} else {
+				ready!(stream.poll_write(waiter, rest))
+			};
+			self.advance_buffer(n)?;
+			if self.buffer.is_empty() {
+				return Poll::Ready(Ok(()));
 			}
 		}
-		self.buffer.clear();
-		self.flushed = 0;
-		Poll::Ready(Ok(()))
+	}
+
+	/// Account for the entire write, returning only bytes past the buffered prefix.
+	fn advance_buffer(&mut self, result: Result<usize, S::Error>) -> Result<usize, Error> {
+		let n = result.map_err(|err| {
+			self.buffer.clear();
+			self.flushed = 0;
+			self.version.transport_error(err)
+		})?;
+		let prefix = n.min(self.buffer.len() - self.flushed);
+		self.flushed += prefix;
+		if self.flushed == self.buffer.len() {
+			self.buffer.clear();
+			self.flushed = 0;
+		}
+		self.written += n as u64;
+		self.ask();
+		Ok(n - prefix)
 	}
 
 	/// Encode the given message to the stream.
@@ -191,7 +216,14 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	/// Poll a write of `buf`, flushing any buffered message bytes first so the
 	/// stream never reorders around the buffer.
 	pub fn poll_write<Buf: bytes::Buf>(&mut self, waiter: &kio::Waiter, buf: &mut Buf) -> Poll<Result<usize, Error>> {
-		ready!(self.poll_flush(waiter))?;
+		while !self.buffer.is_empty() {
+			let mut chained = bytes::Buf::chain(&self.buffer[self.flushed..], &mut *buf);
+			let result = ready!(self.stream.as_mut().unwrap().poll_write_buf(waiter, &mut chained));
+			let payload = self.advance_buffer(result)?;
+			if payload > 0 || (self.buffer.is_empty() && !buf.has_remaining()) {
+				return Poll::Ready(Ok(payload));
+			}
+		}
 		let written = ready!(self.stream.as_mut().unwrap().poll_write_buf(waiter, buf))
 			.map_err(|err| self.version.transport_error(err))?;
 		self.written += written as u64;
@@ -237,22 +269,15 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	///
 	/// Consumes the writer: a later write won't compile, and the [`Drop`] fallback can't
 	/// reset a second time and overwrite the reason with a plain `Error::Stream(StreamError::Cancel)`.
-	pub fn abort(mut self, err: &Error) {
-		self.settle();
-		if let Some(mut stream) = self.stream.take() {
-			// The code comes from the negotiated protocol's registry: the same number means
-			// different things on the two wires, so the version is what picks the table.
-			stream.reset(self.version.encode_stream_code(&StreamError::from(err)));
-		}
+	pub fn abort(self, err: &Error) {
+		let code = self.version.encode_stream_code(&StreamError::from(err));
+		self.reset(code);
 	}
 
 	/// Reset the stream with `code`, for a condition no [`StreamError`] names, which the
 	/// caller has already looked up in the negotiated protocol's registry.
 	pub(crate) fn reset(mut self, code: u32) {
-		self.settle();
-		if let Some(mut stream) = self.stream.take() {
-			stream.reset(code);
-		}
+		self.reset_stream(code);
 	}
 
 	/// Finish the stream and wait for the peer to acknowledge everything written.
@@ -575,19 +600,39 @@ impl<S: crate::transport::poll::SendStream> Writer<S, ietf::Version> {
 	}
 }
 
+impl<S: crate::transport::poll::SendStream, V> Writer<S, V> {
+	fn reset_stream(&mut self, code: u32) {
+		let Some(mut stream) = self.stream.take() else { return };
+		if let Some(mut billing) = self.billing.take() {
+			billing.poll(&stream, self.written, &kio::Waiter::noop());
+			let Billing {
+				mut delivery,
+				ack,
+				mark,
+			} = *billing;
+			let asked = match ack {
+				Ack::Asking(mut asks) => asks.pop_back(),
+				Ack::Ended => None,
+			};
+			if let Some((offset, through)) = [asked, mark].into_iter().flatten().max_by_key(|x| x.1)
+				&& delivery.waiting(through)
+			{
+				stream.observe_acks(
+					&offset,
+					Box::new(move |unsent, unacked| {
+						delivery.after_reset(through.saturating_sub(unsent), through.saturating_sub(unacked));
+					}),
+				);
+			}
+		}
+		stream.reset(code);
+	}
+}
+
 impl<S: crate::transport::poll::SendStream, V> Drop for Writer<S, V> {
 	fn drop(&mut self) {
-		if let (Some(billing), Some(stream)) = (&mut self.billing, &self.stream) {
-			billing.poll(stream, self.written, &kio::Waiter::noop());
-		}
-		if let Some(mut stream) = self.stream.take() {
-			// Unlike the Quinn default, we abort the stream on drop.
-			//
-			// A `Drop` impl cannot add the bound that would reach the version's registry, and
-			// it does not need one: CANCELLED is 0x1 in moq-lite and in every moq-transport
-			// draft we negotiate, which `both_registries_agree_about_a_cancellation` pins.
-			stream.reset(StreamError::Cancel.to_code());
-		}
+		// Drop cannot add the version bound. Both protocol registries use the same cancel code.
+		self.reset_stream(StreamError::Cancel.to_code());
 	}
 }
 #[cfg(test)]

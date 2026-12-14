@@ -16,6 +16,10 @@ categories = ["multimedia", "network-programming", "algorithms"]
 # (`Controller::paces_probe`, `Controller::on_probe_target`), which kuic calls only under its
 # own `lab`. Meant for dev-dependencies; not for applications.
 lab = ["dep:tracing"]
+# BBR3 ablations for bench/cc-sim: setters on `bbr3::Config` that turn off the app-limited
+# ProbeRTT skip and the aged bandwidth estimate, and count ProbeRTT entries. Private (`_`), so
+# `just api-diff` treats none of it as public API; compiled out otherwise.
+_ablation = []
 
 [dependencies]
 kio = { workspace = true }

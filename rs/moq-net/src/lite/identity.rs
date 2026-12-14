@@ -102,7 +102,7 @@ fn decode(bytes: &[u8], minted: bool) -> Result<Identity, DecodeError> {
 		return Err(DecodeError::InvalidValue);
 	}
 	let text = std::str::from_utf8(bytes).map_err(|_| DecodeError::InvalidValue)?;
-	Identity::decoded(text, minted).map_err(|_| DecodeError::InvalidValue)
+	crate::identity::decoded(text, minted).map_err(|_| DecodeError::InvalidValue)
 }
 
 #[cfg(test)]

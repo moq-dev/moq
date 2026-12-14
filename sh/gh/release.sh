@@ -16,9 +16,6 @@
 #   GITHUB_REF        - set by GitHub Actions (e.g. refs/tags/moq-relay-v1.2.3)
 #   GITHUB_OUTPUT     - set by GitHub Actions (for writing step outputs)
 #   GH_TOKEN          - required for `create` subcommand
-#   RELEASE_CHECKSUMS - manifest filename for `create` (default SHA256SUMS). Set
-#                       it when more than one workflow publishes into the same
-#                       release, so each writes its own manifest.
 
 set -euo pipefail
 
@@ -64,14 +61,12 @@ prev_tag() {
     echo "Previous tag: ${prev:-none}"
 }
 
-# Write a checksum manifest for every file in <artifacts_dir>, in
-# `sha256sum -c` format. The name comes from $RELEASE_CHECKSUMS so that
-# workflows sharing a release each own a manifest: a single shared name would
-# make the last uploader's partial manifest replace everyone else's.
+# Write a SHA256SUMS manifest for every file in <artifacts_dir>, in
+# `sha256sum -c` format.
 # Args: <artifacts_dir>
 write_checksums() {
     local artifacts_dir="$1"
-    local manifest="${RELEASE_CHECKSUMS:-SHA256SUMS}"
+    local manifest=SHA256SUMS
     local names=()
     local path
     for path in "$artifacts_dir"/*; do

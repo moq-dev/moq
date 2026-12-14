@@ -72,7 +72,9 @@ enum Known {
 }
 
 impl Serialize for Projection {
+	/// Refuses a projection [`Deserialize`] would, so nothing writes one a reader rejects.
 	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		self.check().map_err(serde::ser::Error::custom)?;
 		let known = match self {
 			Self::Rectilinear => Known::Rectilinear,
 			Self::Equirectangular { fov } => Known::Equirectangular { fov: *fov },
@@ -166,5 +168,12 @@ mod tests {
 		for fov in [None, Some(0.5), Some(180.0), Some(360.0)] {
 			Projection::Equirectangular { fov }.check().unwrap();
 		}
+	}
+
+	/// What decoding refuses never encodes either.
+	#[test]
+	fn out_of_range_fov_fails_to_serialize() {
+		let err = serde_json::to_string(&Projection::Equirectangular { fov: Some(400.0) }).unwrap_err();
+		assert!(err.to_string().contains("400"), "{err}");
 	}
 }

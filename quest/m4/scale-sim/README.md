@@ -11,9 +11,9 @@ so a fan-out change is benchmarked at audience scale. It runs nightly on
 `main` and on demand locally, never on the PR gate.
 
 Not included: finding correctness faults
-([random fault schedules](/quest/m3/cluster-fault-schedules.md) owns that),
+([random fault schedules](/quest/0.22.0/cluster-fault-schedules.md) owns that),
 and load against real hosts (`moq-bench` and
-[the nightly soak](/quest/m3/relay-soak.md) own that).
+[the nightly soak](/quest/0.22.0/relay-soak.md) own that).
 
 ## Plan
 
@@ -34,7 +34,7 @@ The building blocks exist: `kio::clock::sim` runs tasks on virtual time,
 `test-support` feature); the relay integration harness
 (`rs/moq-relay/tests/integration`) already binds listeners, cluster peers, and
 viewers to that network. Not `moq_tokio::sim::Network`, which answers dials
-with an in-memory pair and skips QUIC (found re-reviewing [moq-dev/moq#9591](https://github.com/moq-dev/moq/pull/9591)). `kuic` already has a plaintext crypto behind its `fuzz` feature.
+with an in-memory pair and skips QUIC (found re-reviewing [moq-dev/moq#9591](https://github.com/moq-dev/moq/pull/9591)). `kuic` already has a plaintext crypto behind its `_fuzz` feature.
 
 [What a simulated viewer costs](/quest/m4/scale-sim/viewer-cost.md) comes
 first, then [the event scenario](/quest/m4/scale-sim/event.md) runs at the

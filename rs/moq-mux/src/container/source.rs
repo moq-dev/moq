@@ -353,22 +353,6 @@ impl ExportSource {
 		Ok(Some(export))
 	}
 
-	/// Subscribe to a text rendition. Text has no codec-shape transform or description.
-	///
-	/// Rejects an escaping `broadcast` reference like [`Self::for_video`].
-	pub(crate) fn for_text(
-		source: &crate::Source,
-		name: &str,
-		config: &hang::catalog::TextConfig,
-		delay: crate::container::Delay,
-	) -> Result<Option<Self>, crate::Error> {
-		let media = HangWire::new(&config.container, crate::container::Kind::Data)?;
-		let Some(target) = Target::of(source, name, config) else {
-			return Ok(None);
-		};
-		Ok(Some(Self::new(source, name, target, media, delay)))
-	}
-
 	/// Subscribe to a verbatim `mpegts` stream rendition (SCTE-35, private PES, ...).
 	/// No codec-shape transform and no description: the frames are Legacy-framed
 	/// verbatim bytes the muxer writes back out as PES or private sections.
@@ -1138,7 +1122,7 @@ mod tests {
 	/// A rendition whose `broadcast` escapes the root is skipped, rather than resolving
 	/// against whatever broadcast the clamped path lands on. The test origin serves every
 	/// path it is asked for, so a clamped request would happily resolve.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn escaping_reference_skips_the_rendition() {
 		let live = Live::avc3();
 		let source = live.source().await;
@@ -1165,7 +1149,7 @@ mod tests {
 
 	/// A legal reference still resolves, as does an absent or empty one (the catalog's own
 	/// broadcast). A lone `.` names the parent, which here is the root.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn legal_reference_keeps_the_rendition() {
 		let live = Live::avc3();
 		let source = live.source().await;
@@ -1392,7 +1376,7 @@ mod tests {
 	/// zero budget drops as superseded before the update lands. A live start joins at the edge,
 	/// since it would skip any history behind it, and on a narrow path that history delays the
 	/// newest group by a group or two.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn latency_is_sent_with_the_initial_subscription() {
 		for live_start in [false, true] {
 			let live = Live::avc3();

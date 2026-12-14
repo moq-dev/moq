@@ -30,14 +30,6 @@
 //! * a recorder (push): the [`renditions::Consumer`] and [`segments::Consumer`] cursors, which
 //!   yield every rendition and every finalized segment in order, for mirroring a broadcast to
 //!   storage.
-//!
-//! A text rendition in a format with cues (`vtt`, `ttml`, `utf8`, `transcript`) is served as
-//! WebVTT subtitles ([`Kind::Text`]): an HLS subtitles rendition and a DASH text adaptation set,
-//! whose segments span the same grid lines, so they share the media's segment numbers. A segment
-//! is listed once every cue starting in it is final, and a quiet span once the media passed it;
-//! it is decoded from the track's groups per request, like any segment.
-//! A DASH manifest lists a text set only once it has a segment, and a player keeps the sets of
-//! the first manifest it loads, so one that loads before the text lists gets no subtitles.
 
 #[cfg(test)]
 mod archive_tests;
@@ -52,8 +44,6 @@ mod route;
 
 pub mod renditions;
 pub mod segments;
-#[cfg(test)]
-mod text_tests;
 
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, ready};
@@ -148,6 +138,9 @@ pub struct Broadcaster {
 	/// The current rendition set, reconciled from the catalog by the watcher task.
 	renditions: renditions::Producer,
 	include: Option<include::Producer>,
+	/// The clock it was started on, so a manifest rendered on any thread stamps its publish time
+	/// on that clock rather than on whichever one the rendering thread reads.
+	clock: kio::clock::Clock,
 	/// Shared by every clone; its drop with the last one ends the catalog watcher.
 	_guard: Arc<Guard>,
 	/// Held while this handle or a clone of it lives, for whoever handed it out.
@@ -236,6 +229,7 @@ impl Broadcaster {
 			}),
 			renditions,
 			include,
+			clock: kio::clock::Clock::current(),
 			_lease: None,
 		};
 		(broadcaster, driver)
@@ -294,8 +288,8 @@ impl Broadcaster {
 		self.broadcast.poll_closed(waiter)
 	}
 
-	/// Look up a rendition by kind and name. Video, audio, and text are separate axes, so
-	/// renditions of different kinds may share a name without colliding. A rendition is found
+	/// Look up a rendition by kind and name. Video and audio are separate axes, so a
+	/// video and an audio rendition may share a name without colliding. A rendition is found
 	/// only once the catalog declares its join interval.
 	pub fn rendition(&self, kind: Kind, name: &str) -> Option<Arc<Rendition>> {
 		self.renditions.get(kind, name)
@@ -374,42 +368,17 @@ impl Broadcaster {
 	///
 	/// Lists only enabled own renditions a player can start, i.e. ones listing at least one segment,
 	/// so an early render may list audio alone, or nothing at all. A disabled rendition (catalog `enabled: false`) is left out until
-	/// it re-enables, while its media playlist keeps serving. Each text rendition the catalog lists
-	/// in a format this build turns into cues is offered as a subtitles rendition every variant
-	/// references.
+	/// it re-enables, while its media playlist keeps serving.
 	pub fn master_playlist(&self, query: Option<&str>) -> String {
-		let (video, audio, subtitles) = self.variants(query);
-		master::render(&video, &audio, &subtitles)
+		let (video, audio) = self.variants(query);
+		master::render(&video, &audio)
 	}
 
 	/// The variants [`master_playlist`](Self::master_playlist) lists.
-	///
-	/// A text rendition is listed as subtitles as soon as it is known, without waiting for its first
-	/// segment: a player keeps the renditions of the first master it loads, and a subtitles playlist
-	/// lists its first segment once the media does.
-	pub(crate) fn variants(
-		&self,
-		query: Option<&str>,
-	) -> (
-		Vec<master::VideoVariant>,
-		Vec<master::AudioVariant>,
-		Vec<master::SubtitleVariant>,
-	) {
+	pub(crate) fn variants(&self, query: Option<&str>) -> (Vec<master::VideoVariant>, Vec<master::AudioVariant>) {
 		let mut video = Vec::new();
 		let mut audio = Vec::new();
-		let mut subtitles = Vec::new();
 		for rendition in self.renditions.snapshot() {
-			if let Some(config) = rendition.text_config() {
-				if !rendition.failed_alone() {
-					subtitles.push(master::SubtitleVariant {
-						name: config.label.clone().unwrap_or_else(|| rendition.name.clone()),
-						language: config.lang.clone(),
-						caption: rendition.is_caption(),
-						uri: master::rendition_uri(&self.token, Kind::Text, &rendition.name, query),
-					});
-				}
-				continue;
-			}
 			if !rendition.is_enabled() || !rendition.is_advertised() {
 				continue;
 			}
@@ -427,7 +396,6 @@ impl Broadcaster {
 					bandwidth: rendition.bandwidth(),
 					codec: rendition.codec.clone(),
 				}),
-				Kind::Text => unreachable!("listed as subtitles above"),
 			}
 		}
 		if let Some(include) = &self.include {
@@ -435,7 +403,7 @@ impl Broadcaster {
 			video.extend(extra_video);
 			audio.extend(extra_audio);
 		}
-		(video, audio, subtitles)
+		(video, audio)
 	}
 
 	/// The include rendition `at` names, once the catalog is read.
@@ -463,9 +431,8 @@ impl Broadcaster {
 	/// finished broadcast renders `static`. `query` propagates to every child URL exactly as
 	/// in [`master_playlist`](Self::master_playlist).
 	///
-	/// A text rendition is an adaptation set of WebVTT segments on the same timeline, never holding
-	/// the rest back. A disabled rendition is left out, as in the master playlist. Each video or
-	/// audio representation names its init by a hash of the bytes, so a rendition is left out until its init is known. An
+	/// A disabled rendition is left out, as in the master playlist. Each representation names
+	/// its init by a hash of the bytes, so a rendition is left out until its init is known. An
 	/// inline-parameter-set codec only learns it from media, so rendering starts building each
 	/// missing init in the background and a later render lists that rendition; no render waits
 	/// on one.
@@ -479,7 +446,6 @@ impl Broadcaster {
 		}
 		let mut video = Vec::new();
 		let mut audio = Vec::new();
-		let mut text = Vec::new();
 		let mut availability_start = None;
 		// A failure left out of the listing, answered if no other rendition lists, now or once
 		// its init is built.
@@ -502,7 +468,7 @@ impl Broadcaster {
 			pending |= rendition.init_pending();
 			let representation = match rendition.representation() {
 				Ok(representation) => {
-					listable |= rendition.kind != Kind::Text;
+					listable = true;
 					representation
 				}
 				// Its own playlist answers the error, while its siblings stay listed.
@@ -515,22 +481,19 @@ impl Broadcaster {
 			match rendition.kind {
 				Kind::Video => video.extend(representation),
 				Kind::Audio => audio.extend(representation),
-				Kind::Text => text.extend(representation),
 			}
 		}
 
 		if let (false, Some(err)) = (listable, skipped) {
 			return Err(err);
 		}
-		// Subtitles alone play nothing.
 		let representations = || video.iter().chain(&audio);
 		if representations().all(|rep| rep.segments.is_empty()) {
 			return Ok(None);
 		}
 		// Static only once every representation is final and no init is still building, so
-		// neither a listed nor a pending rendition stops being refreshed early. Subtitles count:
-		// a transcript's last captions can land after the media ends.
-		let finished = !pending && representations().chain(&text).all(|rep| rep.ended);
+		// neither a listed nor a pending rendition stops being refreshed early.
+		let finished = !pending && representations().all(|rep| rep.ended);
 		if !finished {
 			// A dynamic presentation needs pts 0 anchored to the wall clock. The fallback is
 			// set whenever a segment has been listed.
@@ -544,12 +507,11 @@ impl Broadcaster {
 			&mpd::Manifest {
 				identity: self.token.clone(),
 				availability_start,
-				publish: kio::clock::wall(),
+				publish: self.clock.wall(),
 				window: self.renditions.window(),
 				finished,
 				video,
 				audio,
-				text,
 			},
 			query,
 		)))
@@ -1365,33 +1327,6 @@ mod tests {
 		relisted.close();
 		assert_eq!(listed(&relisted), ["audio0"]);
 
-		// Captions outliving their media, as a transcript's last ones do, keep it in the tail.
-		let mut captioned = both.clone();
-		let subs = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Utf8);
-		captioned.text.renditions.insert("subs".to_string(), subs.clone());
-		let mut captions = none.clone();
-		captions.text.renditions.insert("subs".to_string(), subs);
-		let sorted = |renditions: &renditions::Producer| {
-			let mut names = listed(renditions);
-			names.sort();
-			names
-		};
-		for catalogs in [&[&captioned, &captions][..], &[&captioned, &captions, &none]] {
-			let outlived = set(catalogs);
-			outlived.close();
-			assert_eq!(sorted(&outlived), ["audio0", "subs", "video0"]);
-		}
-		// Captions renamed after the media left keep only what was listed then and at close.
-		let renamed = |name: &str| {
-			let mut catalog = none.clone();
-			let subs = hang::catalog::TextConfig::new(hang::catalog::TextFormat::Utf8);
-			catalog.text.renditions.insert(name.to_string(), subs);
-			catalog
-		};
-		let rotated = set(&[&captioned, &captions, &renamed("subs2"), &renamed("subs3")]);
-		rotated.close();
-		assert_eq!(sorted(&rotated), ["audio0", "subs", "subs3", "video0"]);
-
 		let cleared = set(&[&both, &none]);
 		cleared.clear();
 		cleared.close();
@@ -1469,7 +1404,6 @@ mod tests {
 							Kind::Audio => {
 								catalog.audio.renditions.insert(name.into(), opus());
 							}
-							Kind::Text => unreachable!("no text rendition is refused here"),
 						}
 					}
 				},
@@ -2220,7 +2154,7 @@ mod tests {
 
 	// A generation rides every segment URL. The first one labels the run already listed;
 	// replacing it drops that run's rows, and the next run lists under the new generation.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_generation_versions_segment_urls_and_a_new_one_resets_the_window() {
 		let origin = produce_origin();
 		let broadcast = origin
@@ -2279,7 +2213,7 @@ mod tests {
 
 	// A replaced identity's ended playlists keep their URLs: a generation set after the cut would
 	// otherwise relabel its frozen rows under a run they never belonged to.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_replaced_identity_keeps_its_generation() {
 		let origin = produce_origin();
 		let broadcast = origin
@@ -2304,7 +2238,7 @@ mod tests {
 
 	// A restarted inline-codec publisher can carry new parameter sets under the same catalog, so
 	// a new generation drops the init built from the old run's media along with its rows.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_new_generation_rebuilds_an_inline_init() {
 		let origin = produce_origin();
 		let broadcast = origin
@@ -2344,7 +2278,7 @@ mod tests {
 		assert_eq!(rendition.init(init_hash(&playlist)).await.unwrap(), Some(new));
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn serves_playlist_and_segments_from_the_media() {
 		let origin = produce_origin();
 		let broadcast = origin
@@ -2513,7 +2447,7 @@ mod tests {
 
 	// A fetched segment's last sample runs to where the next group starts, as its row says,
 	// rather than to a guess from the framerate.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_segment_ends_where_its_record_says() {
 		let origin = produce_origin();
 		let broadcast = origin
@@ -2540,7 +2474,7 @@ mod tests {
 
 	// A duration marker already times a video group's last sample, so the segment's end is not
 	// pinned on an earlier sample instead.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_timed_trailing_sample_keeps_its_duration() {
 		let origin = produce_origin();
 		let broadcast = origin
@@ -2577,7 +2511,7 @@ mod tests {
 	// The DASH half of the fetch-on-demand path: the manifest renders from the same segment
 	// windows as the HLS playlists (dynamic while live, matching S entries across renditions),
 	// and $Time$ addressing resolves a segment's pts to the same bytes its number does.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn serves_dash_manifest_and_time_addressed_segments() {
 		let origin = produce_origin();
 		let broadcast = origin
@@ -2681,7 +2615,7 @@ mod tests {
 	/// that a long GOP overran, keeps its grid line in HLS but is timed by its media everywhere else:
 	/// its DASH `S@t` is its `tfdt`, the `$Time$` URL the manifest advertises fetches it, and its
 	/// wall-clock time is its first sample's.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_segment_is_timed_by_its_media() {
 		let origin = produce_origin();
 		let broadcast = origin
@@ -2758,7 +2692,7 @@ mod tests {
 	}
 
 	// The catalog root clock times EXT-X-PROGRAM-DATE-TIME and the DASH availabilityStartTime.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn root_clock_times_playlists_and_manifest() {
 		let origin = produce_origin();
 		let broadcast = origin
@@ -2803,7 +2737,7 @@ mod tests {
 
 	// Without a catalog clock the DASH manifest still anchors, estimating pts 0 from the first
 	// segment's arrival, and playlists simply omit EXT-X-PROGRAM-DATE-TIME.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn manifest_falls_back_to_arrival_anchor_without_a_clock() {
 		let origin = produce_origin();
 		let broadcast = origin
@@ -3202,7 +3136,7 @@ mod tests {
 	}
 
 	// A broadcast without video segments on its audio alone.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn an_audio_only_broadcast_segments_on_its_audio() {
 		let origin = produce_origin();
 		let broadcast = origin
@@ -3232,7 +3166,7 @@ mod tests {
 		drop((audio, catalog, broadcast));
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn audio_and_video_on_one_grid_line_up() {
 		let origin = produce_origin();
 		let broadcast = origin
@@ -3520,7 +3454,7 @@ mod tests {
 	// derived from the old broadcast's catalog must not serve the replacement's media: its group
 	// numbering restarts, so those bytes would be served under the replaced broadcast's segment
 	// number, duration, and PROGRAM-DATE-TIME.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_replacement_publisher_is_not_served_under_the_replaced_catalog() {
 		const OLD: &[u8] = b"OLDOLDOLDOLDOLDO";
 		const NEW: &[u8] = b"NEWNEWNEWNEWNEWN";
@@ -3596,7 +3530,7 @@ mod tests {
 	// bound to whatever serves that path when the rendition is created, not when its first
 	// segment is requested: its rows keep describing the identity they were read from, so a media
 	// publisher that reconnects (restarting its group numbering) must not answer for them.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_replacement_sibling_is_not_served_under_the_replaced_catalog() {
 		const OLD: &[u8] = b"OLDOLDOLDOLDOLDO";
 		const NEW: &[u8] = b"NEWNEWNEWNEWNEWN";
@@ -3777,7 +3711,7 @@ mod tests {
 
 	// A replacement already present when the export starts is the sibling the request
 	// resolves to: it is served, not treated as a stale identity.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_sibling_present_at_export_start_is_served() {
 		const NEW: &[u8] = b"NEWNEWNEWNEWNEWN";
 
@@ -3935,7 +3869,7 @@ mod tests {
 
 	// Dropping the broadcaster must release its renditions even when a cursor (and an
 	// `Arc<Rendition>` it was handed) outlives it.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn dropping_the_broadcaster_releases_its_renditions() {
 		let origin = produce_origin();
 		let broadcast = origin
@@ -3980,7 +3914,7 @@ mod tests {
 	// The recording path: the renditions cursor yields the video rendition, its segment cursor
 	// yields each finalized segment with its media, and losing the publisher fails both cursors
 	// instead of completing a truncated recording.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn record_cursors_yield_renditions_and_segments() {
 		let origin = produce_origin();
 		let broadcast = origin
@@ -4635,7 +4569,7 @@ mod tests {
 			video0.at(4_000);
 			video0.finish();
 			test.finished("video0").await;
-			moq_net::fuzz::evict(lost);
+			lost.evict();
 			let drop = || requests.drop_groups(0..1);
 			if !mid_read {
 				drop().unwrap();
@@ -4666,7 +4600,7 @@ mod tests {
 		video0.at(4_000);
 		video0.finish();
 		test.finished("video0").await;
-		moq_net::fuzz::evict(evicted);
+		evicted.evict();
 		let mut cursor = test.rendition("video0").segments();
 		let next = tokio::spawn(async move {
 			cursor
@@ -4830,7 +4764,7 @@ mod tests {
 			tag: rendition.tag().to_string(),
 			at: segments::At::Sequence(segment),
 		};
-		moq_net::fuzz::evict(lost);
+		lost.evict();
 		drop(video0);
 		for segment in listed {
 			let got = rendition.segment(&id(segment)).await;
@@ -4861,7 +4795,7 @@ mod tests {
 
 		let mut cursor = test.rendition("video0").segments();
 		assert_eq!(cursor.peek().await.unwrap().unwrap().segment, 0);
-		moq_net::fuzz::evict(lost);
+		lost.evict();
 		video0.at(4_000);
 		test.listed("video0", 1).await;
 		assert!(matches!(

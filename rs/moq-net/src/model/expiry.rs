@@ -12,11 +12,11 @@ use super::Timestamp;
 /// A track's parked group reads, indexed by the events that can expire them, so a frame
 /// write or a group insert wakes only the reads whose verdict it could change.
 ///
-/// A parked read goes stale once the live edge reaches its deadline: where its immediate
-/// successor starts, plus its budget. The edge only ever takes a timestamp some frame
+/// A parked read goes stale once the live edge reaches its deadline: the group's end or the lowest
+/// known timestamp above it, plus its budget. The edge only ever takes a timestamp some frame
 /// write presented, so the write that crosses a deadline wakes the reads behind it and
-/// nobody else. The successor itself is watched per group (its first frame, its abort),
-/// except for a group landing between the read and it, which reads park on by key.
+/// nobody else. A group gaining its first frame wakes the reads parked down to the nearest
+/// stamped group below it, past any empty groups, and the successor's abort is watched per group.
 ///
 /// A parked read also goes stale once the wall clock reaches its successor's arrival plus
 /// its budget. Nothing written moves that clock, so those reads park by instant and the
@@ -41,6 +41,9 @@ pub(super) struct Wakes {
 	/// read lock, which orders them against insertion too. First-frame reveal holds only
 	/// a track read lock and must always take the parked lock instead.
 	landing_waiters: AtomicBool,
+	/// Whether `parked.arrivals` has any entries, so insertions and skips avoid locking `parked`
+	/// when no arrival waiters are registered.
+	arrival_waiters: AtomicBool,
 	/// The highest key a servable group ever landed at, or 0, so a read with nothing
 	/// above it skips the track lock. Nothing landing and group 0 landing put no group
 	/// above any read, so 0 serves both. Never lowered: a group that later fails or leaves
@@ -120,6 +123,7 @@ impl Default for Wakes {
 		Self {
 			earliest: AtomicU64::new(u64::MAX),
 			landing_waiters: AtomicBool::new(false),
+			arrival_waiters: AtomicBool::new(false),
 			newest: AtomicU64::new(0),
 			parked: kio::Lock::default(),
 		}
@@ -245,11 +249,16 @@ impl Wakes {
 
 	/// Park until this exact group is cached, or a declared boundary excludes it.
 	pub(super) fn watch_arrival(&self, key: u64, waiter: &kio::Waiter) {
-		self.parked.lock().arrivals.register(key, waiter);
+		let mut parked = self.parked.lock();
+		parked.arrivals.register(key, waiter);
+		self.arrival_waiters.store(true, Ordering::Relaxed);
 	}
 
 	/// Wake only cache arrivals whose outcome this insertion or boundary changes.
 	pub(super) fn arrived(&self, groups: impl std::ops::RangeBounds<u64>) {
+		if !self.arrival_waiters.load(Ordering::Relaxed) {
+			return;
+		}
 		let groups = (groups.start_bound().cloned(), groups.end_bound().cloned());
 		let mut woken = Vec::new();
 		{
@@ -258,6 +267,9 @@ impl Wakes {
 				woken.extend(parked.arrivals.lists.remove(&at));
 			}
 			parked.arrivals.drained();
+			if parked.arrivals.lists.is_empty() {
+				self.arrival_waiters.store(false, Ordering::Relaxed);
+			}
 		}
 		woken.iter_mut().for_each(kio::WaiterList::wake);
 	}

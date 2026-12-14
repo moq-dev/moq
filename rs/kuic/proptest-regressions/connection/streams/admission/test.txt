@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 9d08f9f554b1236ff72ecab55f997ada9f128425eec37c51e73036f6ce938f16 # shrinks to limit = MaxData, ops = [Poll(0, 1838), Poll(0, 816), Poll(0, 1502), Poll(0, 1433), Poll(0, 2906), Poll(0, 2719), Poll(0, 2412), Poll(0, 1907), Poll(0, 467), Poll(2, 1742), Poll(0, 453), Free(1), Poll(0, 1), Free(4), Free(465), Poll(0, 561), Regroup(1), Free(1789), Poll(0, 517), Poll(1, 45), Poll(2, 1696)]

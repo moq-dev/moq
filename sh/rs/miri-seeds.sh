@@ -17,7 +17,8 @@ COMPONENTS=miri,rust-src source sh/rs/nightly.sh
 kio_tests=(
     channel::tests::racing_publishes_and_closes_wake_every_waiter
     clock::captured::tests::a_paused_runtime_reads_the_same_everywhere
-    clock::deadline::tests::entering_nests
+    clock::deadline::test::a_queue_keeps_its_own_wall
+    clock::deadline::test::entering_nests
     clock::installed::tests::advance_wakes_a_parked_timer
     clock::installed::tests::an_entered_queue_keeps_the_installed_clock
     clock::random::tests::the_host_seed_holds_while_draws_move

@@ -82,8 +82,8 @@ impl crypto::Session for LimitedSession {
 	fn is_handshaking(&self) -> bool {
 		self.0.is_handshaking()
 	}
-	fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
-		self.0.read_handshake(buf)
+	fn read_handshake(&mut self, space: SpaceId, buf: &[u8]) -> Result<bool, TransportError> {
+		self.0.read_handshake(space, buf)
 	}
 	fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
 		self.0.transport_parameters()
@@ -464,7 +464,11 @@ fn resend_after_falling_back(hops: u8) {
 	)
 	.unwrap();
 	let mut pair = Pair::new_from_endpoint(client, server);
-	let (client_ch, server_ch) = pair.connect_with(client_with(|t| t.mtu_discovery = false));
+	// Multipath refuses the client's zero-length CIDs
+	let (client_ch, server_ch) = pair.connect_with(client_with(|t| {
+		t.mtu_discovery = false;
+		one_path(t);
+	}));
 	pair.drive();
 	let client = pair.client.addr;
 

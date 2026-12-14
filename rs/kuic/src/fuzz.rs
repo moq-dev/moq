@@ -1,9 +1,9 @@
-//! Test support, enabled by the `fuzz` feature: fuzz target bodies and their seeds, plus the
+//! Test support, enabled by the `_fuzz` feature: fuzz target bodies and their seeds, plus the
 //! plaintext crypto and sent-packet storage the benches run on.
 //!
 //! Each `pub fn` here is one target: it takes raw fuzzer bytes and drives a parser or
 //! a state machine with them. The bodies live in the crate rather than in
-//! `fuzz/fuzz_targets/` because the frame decoder and the stream state are private,
+//! the root `fuzz/` package's shims because the frame decoder and the stream state are private,
 //! and because the tests below replay them on stable, which is what turns a crash the
 //! fuzzer found into a regression `just check` runs.
 //!
@@ -34,7 +34,7 @@ use crate::{
 	transport_parameters::{PreferredAddress, TransportParameters},
 };
 
-#[cfg(feature = "fuzz")]
+#[cfg(feature = "_fuzz")]
 pub use crate::connection::BenchSentPackets as SentPackets;
 pub use crate::connection::mux::fuzz::mux_wire;
 pub use bench::{Protection, TokenLog, ack_receive_timestamps, decode_frames, stream_frames};
@@ -45,6 +45,55 @@ pub use plaintext::Plaintext;
 /// Whether `conn` is still handshaking, for the benches to wait out.
 pub fn is_handshaking(conn: &crate::connection::Connection) -> bool {
 	conn.is_handshaking()
+}
+
+/// Sets the most paths each of `transport`'s connections keeps (RFC 10069 multipath), or `None` to
+/// refuse it, for the benches to count connections that negotiate it.
+///
+/// Behind the private `_multipath` feature: the path limit is otherwise crate-private until
+/// kuic's public path API replaces this.
+#[cfg(feature = "_multipath")]
+pub fn set_max_paths(transport: &mut crate::transport::Config, paths: Option<std::num::NonZeroU8>) {
+	transport.max_paths = paths;
+}
+
+/// The path limit `conn` negotiated multipath with, once it moved to the many-path route, or `None`
+/// on one path, for the benches to check what a row counts.
+///
+/// Behind the private `_multipath` feature, like [`set_max_paths`].
+#[cfg(feature = "_multipath")]
+pub fn max_paths(conn: &crate::connection::Connection) -> Option<std::num::NonZeroU8> {
+	conn.max_paths()
+}
+
+/// Opens a path on `conn` from local end `local` to `remote`, a backup when `backup`, returning
+/// whether it opened, for the benches to count a connection holding a second path.
+///
+/// Behind the private `_multipath` feature, like [`set_max_paths`].
+#[cfg(feature = "_multipath")]
+pub fn open_path(
+	conn: &mut crate::connection::Connection,
+	now: crate::Instant,
+	local: u32,
+	remote: std::net::SocketAddr,
+	backup: bool,
+) -> bool {
+	let mut open = crate::path::Open::new(crate::path::Local(local), remote);
+	if backup {
+		open.status = crate::path::Status::Backup;
+	}
+	conn.open_path(now, open).is_ok()
+}
+
+/// How many of `conn`'s paths are live, for the benches to wait out a path's validation.
+///
+/// Behind the private `_multipath` feature, like [`set_max_paths`].
+#[cfg(feature = "_multipath")]
+pub fn live_paths(conn: &crate::connection::Connection) -> usize {
+	conn.paths()
+		.into_iter()
+		.filter(|&id| conn.path_state(id) == Some(crate::path::State::Live))
+		.count()
 }
 
 /// Counts send streams whose frames may still be unacknowledged.
@@ -71,7 +120,7 @@ pub fn pin_mtu(transport: &mut crate::transport::Config, mtu: u16) {
 /// is what [`seeds`] is checked against.
 pub type Target = fn(&[u8]) -> bool;
 
-/// Every target, by the name its `fuzz/fuzz_targets/` shim and corpus directory use.
+/// Every target, by the name its `fuzz/fuzz_targets/kuic/` shim and corpus directory use.
 pub const TARGETS: &[(&str, Target)] = &[
 	("packet", packet),
 	("params", params),
@@ -217,11 +266,11 @@ pub fn streams(data: &[u8]) -> bool {
 		};
 		match op {
 			StreamOp::Open => {
-				Streams::new(&mut state, false).open(dir, Default::default());
+				Streams::new(&mut state, &mut pending, false).open(dir, Default::default());
 			}
 			StreamOp::Accept { uni } => {
 				let dir = if uni { Dir::Uni } else { Dir::Bi };
-				Streams::new(&mut state, false).accept(dir);
+				Streams::new(&mut state, &mut pending, false).accept(dir);
 			}
 			StreamOp::Finish { id } => {
 				let _ = crate::send::Stream::new(StreamId(id), &mut state, &mut pending, false).finish();
@@ -325,10 +374,13 @@ pub fn frame(data: &[u8]) -> bool {
 	decoded
 }
 
-/// RFC 10069's frame types, which decode only with multipath
-const MULTIPATH_FRAME_TYPES: [FrameType; 10] = [
+/// RFC 10069's frame types and draft-ietf-quic-receive-ts's PATH_ACK_RECEIVE_TIMESTAMPS, which
+/// decode only with multipath
+const MULTIPATH_FRAME_TYPES: [FrameType; 12] = [
 	FrameType::PATH_ACK,
 	FrameType::PATH_ACK_ECN,
+	FrameType::PATH_ACK_RECEIVE_TIMESTAMPS,
+	FrameType::PATH_ACK_RECEIVE_TIMESTAMPS_ECN,
 	FrameType::PATH_ABANDON,
 	FrameType::PATH_STATUS_BACKUP,
 	FrameType::PATH_STATUS_AVAILABLE,
@@ -414,8 +466,35 @@ pub fn seeds() -> Vec<Seed> {
 			let mut data = vec![0; len];
 			StdRng::seed_from_u64(seed as u64).fill_bytes(&mut data);
 			if target == "connection" {
-				let extended = [connection::EXTENSIONS, &data].concat();
+				// The extensions' run on the one-path route, whatever its noise drew for the mode
+				let mut extended = [connection::EXTENSIONS, &data].concat();
+				extended[connection::EXTENSIONS.len()] &= !connection::MULTIPATH_MODE;
 				seeds.push(Seed { target, data: extended });
+				// The extensions' run that negotiates multipath, whose injected datagrams carry ECN
+				let mut multipath = [connection::EXTENSIONS, &data].concat();
+				multipath[connection::EXTENSIONS.len()] |= connection::MULTIPATH_MODE;
+				seeds.push(Seed {
+					target,
+					data: multipath,
+				});
+				// The run that opens and abandons extra paths
+				seeds.push(Seed {
+					target,
+					data: [connection::PATHS, &data].concat(),
+				});
+				// The hostile run at whatever its noise drew for the mode, and honest
+				seeds.push(Seed {
+					target,
+					data: [connection::HOSTILE, &data].concat(),
+				});
+				let mut honest = [connection::HOSTILE, &data].concat();
+				honest[connection::HOSTILE.len()] |= connection::HONEST;
+				seeds.push(Seed { target, data: honest });
+				// The run whose links go down while data fails over
+				seeds.push(Seed {
+					target,
+					data: [connection::FAILOVER, &data].concat(),
+				});
 			}
 			seeds.push(Seed { target, data });
 		}
@@ -467,7 +546,7 @@ fn frame_types() -> impl Iterator<Item = u64> {
 	(0x00..=0x1f)
 		.chain([0x24, 0x30, 0x31, 0x3e, 0x3f, 0xaf])
 		.chain(0x3e75..=0x3e7c)
-		.chain([0x03178307, 0x03178308])
+		.chain([0x03178307, 0x03178308, 0x03178309, 0x0317830a])
 }
 
 /// Repeating one byte gives every field a small valid value: 0x00 an empty ACK block,
@@ -561,6 +640,16 @@ mod tests {
 				}
 				let data = std::fs::read(&path).expect("could not read a regression input");
 				target(&data);
+				// The plain run negotiates multipath since the many-path route landed, and the
+				// inputs found before then crashed the one-path route, so each replays on both
+				if *name == "connection"
+					&& !data.starts_with(connection::EXTENSIONS)
+					&& !data.starts_with(connection::PATHS)
+					&& !data.starts_with(connection::HOSTILE)
+					&& !data.starts_with(connection::FAILOVER)
+				{
+					connection::connection_on_one_path(&data);
+				}
 			}
 		}
 	}

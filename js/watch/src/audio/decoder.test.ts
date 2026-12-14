@@ -26,13 +26,15 @@ const { Decoder } = await import("./decoder.ts");
 
 // Every context built, and a gate the worklet module load waits on.
 let contexts: FakeContext[] = [];
+// The output latency each context built reports, in seconds.
+let outputLatency = 0;
 let moduleLoaded: Promise<void> = Promise.resolve();
 
 class FakeContext extends EventTarget {
 	state: AudioContextState = "running";
 	readonly currentTime = 0;
 	readonly baseLatency = 0;
-	readonly outputLatency = 0;
+	readonly outputLatency = outputLatency;
 	readonly sampleRate: number;
 	// No output position yet, so the ring plays without a clock.
 	getOutputTimestamp(): AudioTimestamp {
@@ -204,6 +206,7 @@ beforeEach(() => {
 	audioConfigs = [];
 	audioChunks = [];
 	contexts = [];
+	outputLatency = 0;
 	worklets = [];
 	moduleLoaded = Promise.resolve();
 	for (const name of globals) originals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
@@ -639,23 +642,23 @@ it("re-primes an AAC decoder on frames that state no duration", async () => {
 	}
 });
 
-// A subscription's head arrives newest-first, one group per frame. Chrome's AudioDecoder stamps every
-// output from its first input, so decoding the older frames after it shifts the rest of the track.
+// A head arriving newest-first, one group per frame, as a relay serving a live audience too sends it.
+// Chrome's AudioDecoder stamps every output from its first input, so decoding the older frames after
+// it shifts the rest of the track.
 for (const cmaf of [false, true]) {
 	it(`decodes a ${cmaf ? "CMAF" : "legacy"} buffered subscription head in timestamp order`, async () => {
 		const playback = await play(Duration.millis(100), true, cmaf);
 		try {
-			for (const ms of [140, 120, 100, 80, 60, 40, 20, 0]) {
+			for (const ms of [60, 40, 20, 0]) {
 				frameTimestamp = (ms - 20) * 1000;
 				playback.push({ ...frame(), group: BigInt(ms / 20) });
 				await playback.caughtUp();
 			}
 			expect(playback.inserted()).toEqual([]);
 
-			// The live edge moves on, so the head is complete and plays from its oldest frame, refilling
-			// the 100 ms floor.
-			frameTimestamp = 140_000;
-			playback.push({ ...frame(), group: 8n });
+			// Five 20 ms packets span the 100 ms floor, so the head plays from its oldest frame.
+			frameTimestamp = 60_000;
+			playback.push({ ...frame(), group: 4n });
 			await waitFor(playback.inserted, (value) => value.length >= 5);
 			expect(playback.inserted()).toEqual([0, 20_000, 40_000, 60_000, 80_000]);
 		} finally {
@@ -686,16 +689,18 @@ for (const cmaf of [false, true]) {
 		it("starts a buffered Opus head whose pre-skip outlasts the floor", async () => {
 			const playback = await play(Duration.millis(1000), true);
 			try {
-				// OpusHead, version 1, stereo, a 520 ms pre-skip of 24,960 samples: past the 500 ms floor, yet
-				// within the head the harness covers, since it queues nothing behind a released batch.
+				// OpusHead, version 1, stereo, a 520 ms pre-skip of 24,960 samples: past the 500 ms floor.
 				playback.restore({ description: "4f707573486561640102" + "8061" + "80bb0000" + "0000" + "00" });
 				await waitFor(
 					() => audioConfigs.at(-1),
 					(value) => value?.description !== undefined,
 				);
 				const target = playback.target().asMillis();
+				const first = frameTimestamp + 20_000;
 				while (frameTimestamp <= (target + 2000) * 1000) {
 					playback.push(frame());
+					// What arrives while the decode loop waits is still queued behind it, as a consumer reports.
+					playback.queued([{ start: Duration.micros(first), end: Duration.micros(frameTimestamp + 20_000) }]);
 					await playback.caughtUp();
 				}
 				// The first output to outlast the pre-skip lands at the start of the timeline.
@@ -810,6 +815,32 @@ describe("Decoder across a broadcast disable", () => {
 function liveMax(subscription: Moq.Track.Subscription | undefined): Duration | null | undefined {
 	const start = subscription?.ranges?.[0]?.start;
 	return typeof start === "object" ? (start.live.max ?? Duration.ZERO) : undefined;
+}
+
+// A reply written in one burst has its future-dated end as the live edge, so a buffered player
+// joins the whole lookahead further back, where live playback joins at the delay. Both of its
+// subscriptions ask the same join, since they share one upstream request.
+for (const buffered of [false, true]) {
+	it(`joins ${buffered ? "a buffered" : "live"} subscription ${buffered ? "delay + lookahead" : "the delay"} behind the live edge`, async () => {
+		const joins: (Duration | null | undefined)[] = [];
+		const subscribe = Moq.Track.Consumer.prototype.subscribe;
+		const subscribes = spyOn(Moq.Track.Consumer.prototype, "subscribe").mockImplementation(function (
+			this: Moq.Track.Consumer,
+			...args: Parameters<typeof subscribe>
+		) {
+			const start = args[0]?.ranges?.[0]?.start;
+			joins.push(typeof start === "object" ? start.live.min : undefined);
+			return subscribe.apply(this, args);
+		});
+		const playback = await play(Duration.millis(100), buffered);
+		try {
+			await playback.play();
+			expect(joins).toEqual([Duration.millis(buffered ? 1100 : 100), Duration.millis(buffered ? 1100 : 100)]);
+		} finally {
+			subscribes.mockRestore();
+			playback.close();
+		}
+	});
 }
 
 describe("Decoder across a delay change", () => {
@@ -2198,6 +2229,8 @@ it.each([false, true])("releases shared startup across a hole in queued audio (C
 		const next = frame();
 		next.group = 1n;
 		playback.push(next);
+		// The ordered read reports the hole once it gives up on it, which releases the held head.
+		playback.push({ kind: "gap", timestamp: Duration.millis(620), duration: Duration.millis(880) });
 		await clock.advance(Duration.ZERO);
 		const ring = playback.rings()[0];
 		expect(ring.ring?.length).toBe(24000);
@@ -2222,9 +2255,20 @@ it.each([false, true])("releases shared startup across a hole in queued audio (C
 // and a zero stretch turns the time stretch off in either mode. The subscription reaches the
 // estimator's 2 s ceiling past the delay whatever the stretch is, while the ordered reader that
 // delivers the audio waits a hole out for as long as the ring could still play it: the delay it holds
-// plus that bound, never less than one stretch window.
-for (const buffered of [false, true]) {
-	it(`bounds ${buffered ? "buffered" : "live"} audio's lag by the stretch alone`, async () => {
+// plus that bound, never less than one stretch window, nor, for a buffered player whose join reaches
+// back `delay + lookahead`, less than that join: an output latency shrinks what the ring holds, but
+// never the buffered join's own oldest groups.
+for (const [buffered, latency] of [
+	[false, 0],
+	[true, 0],
+	[false, 40],
+	[true, 40],
+] as const) {
+	it(`bounds ${buffered ? "buffered" : "live"} audio's lag by the stretch alone at ${latency} ms output latency`, async () => {
+		outputLatency = latency / 1000;
+		// What the ring holds of the 100 ms delay, and the most a buffered read reaches back: its join.
+		const held = 100 - latency;
+		const hole = (wait: number) => (buffered ? Math.max(held + wait, 1100) : held + wait);
 		// The max delay each subscription last asked for, in the order they opened.
 		const asked = new Map<Moq.Track.Subscriber, Duration | null | undefined>();
 		const subscribe = Moq.Track.Consumer.prototype.subscribe;
@@ -2250,15 +2294,15 @@ for (const buffered of [false, true]) {
 			const bound = () => worklets.at(-1)?.terms?.bound;
 			expect(bound()).toBe(buffered ? 1000 : 200);
 			const budgets = (hole: number) => [Duration.millis(2100), Duration.millis(hole)];
-			expect([...asked.values()].slice(-2)).toEqual(budgets(buffered ? 1100 : 300));
+			expect([...asked.values()].slice(-2)).toEqual(budgets(hole(200)));
 			playback.stretch.set(Duration.millis(1500));
 			await waitFor(bound, (value) => value === 1500);
 			expect(bound()).toBe(1500);
-			expect([...asked.values()].slice(-2)).toEqual(budgets(1600));
+			expect([...asked.values()].slice(-2)).toEqual(budgets(hole(1500)));
 			playback.stretch.set(Duration.ZERO);
 			await waitFor(bound, (value) => value === 0);
 			expect(bound()).toBe(0);
-			expect([...asked.values()].slice(-2)).toEqual(budgets(130));
+			expect([...asked.values()].slice(-2)).toEqual(budgets(hole(30)));
 		} finally {
 			subscribes.mockRestore();
 			updates.mockRestore();
@@ -2278,7 +2322,10 @@ for (const cmaf of [false, true]) {
 				await playback.caughtUp();
 				const inserted = playback.inserted().length;
 				const start = frameTimestamp;
-				for (const ms of [140, 120, 100, 80, 60, 40, 20, 0, 160]) {
+				// A newest-first head: buffered audio holds it until it spans the floor and plays it sorted,
+				// where live audio skips what is older than its live edge.
+				const head = buffered ? [80, 60, 40, 20, 0, 100] : [140, 120, 100, 80, 60, 40, 20, 0, 160];
+				for (const ms of head) {
 					frameTimestamp = start + (ms - 20) * 1000;
 					playback.push({ ...frame(), group: BigInt(1 + ms / 20) });
 					await playback.caughtUp();

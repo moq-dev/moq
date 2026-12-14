@@ -532,6 +532,10 @@ impl Config {
 				"tls.identity needs a TLS listener (--listen or --listen-tcp-tls)",
 			),
 			(
+				!tcp_tls && self.tls.resolver.is_some(),
+				"tls.resolver needs a TLS listener (--listen or --listen-tcp-tls)",
+			),
+			(
 				self.preferred_v4.is_some(),
 				"--listen-preferred-v4 needs a QUIC listener (--listen)",
 			),
@@ -925,10 +929,23 @@ peers = "peers.toml"
 			..Default::default()
 		};
 		type Set = fn(&mut Config);
-		let cases: [(&str, Set); 7] = [
+		let cases: [(&str, Set); 8] = [
 			("--listen-tls-cert", |c| c.tls.cert = vec!["cert.pem".into()]),
 			("--listen-tls-key", |c| c.tls.key = vec!["key.pem".into()]),
 			("--listen-tls-generate", |c| c.tls.generate = vec!["localhost".into()]),
+			("tls.resolver", |c| {
+				#[derive(Debug)]
+				struct NoCert;
+				impl rustls::server::ResolvesServerCert for NoCert {
+					fn resolve(
+						&self,
+						_: rustls::server::ClientHello<'_>,
+					) -> Option<std::sync::Arc<rustls::sign::CertifiedKey>> {
+						None
+					}
+				}
+				c.tls.resolver = Some(std::sync::Arc::new(NoCert));
+			}),
 			("--listen-preferred-v4", |c| {
 				c.preferred_v4 = Some("192.0.2.1:443".parse().unwrap())
 			}),

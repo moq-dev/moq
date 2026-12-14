@@ -1,0 +1,58 @@
+# Self-hosted Pipecat Voice AI demo worker. Not published: a demo, run from the repo.
+#
+# moq's bindings are deliberately NOT listed here. venv.sh installs them from
+# this checkout's py/ (moq-ffi built by maturin, moq-rs editable), so the
+# worker always runs the bindings of the tree it ships in, never a PyPI release.
+[project]
+name = "moq-voice-demo"
+version = "0.1.0"
+description = "Self-hosted Pipecat voice AI agent over Media over QUIC."
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    # kixelated/pipecat `moq/voice-timeline`: upstream main plus outgoing-track
+    # rotation, voice timeline media timestamps, and moq-rs binding ports.
+    "pipecat-ai[silero,deepgram,cartesia,openai] @ git+https://github.com/kixelated/pipecat.git@88fdfd8b104fd3b11a08adbce53a619bf293ae0d",
+    "pydantic>=2",
+    "loguru",
+    "aiohttp>=3.12",
+    "openai>=2.20",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["moq_voice_demo"]
+
+[tool.uv.extra-build-dependencies]
+docopt = ["setuptools"]
+pipecat-ai = ["setuptools>=64", "setuptools-scm>=8"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+# RUF100 fails a `noqa` that no longer suppresses anything.
+select = ["E", "F", "W", "I", "RUF100"]
+
+[tool.ruff.format]
+quote-style = "double"
+
+# Collected from the root uv workspace's dev tools rather than the voice venv:
+# tests/conftest.py stubs `moq` and `pipecat`, so the package imports from source.
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["."]
+
+# Type-checks the worker against the in-tree moq wrapper source, so an API
+# change there fails the gate instead of crashing at runtime.
+[tool.pyright]
+include = ["moq_voice_demo"]
+extraPaths = ["../../py/moq-rs"]
+pythonVersion = "3.12"
+reportMissingModuleSource = false
+reportMissingImports = "none"

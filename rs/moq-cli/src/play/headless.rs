@@ -63,6 +63,7 @@ pub(crate) async fn run(
 		None => (None, None),
 	};
 	let output = Headless { events, observe };
+	let stop = tokio_util::sync::CancellationToken::new();
 	let mut media = tokio::spawn(
 		Media {
 			echo,
@@ -76,6 +77,7 @@ pub(crate) async fn run(
 			output,
 			// No window, so the catalog's ranking decides.
 			viewport: tokio::sync::watch::channel(None).1,
+			stop: stop.clone(),
 		}
 		.run(),
 	);
@@ -90,14 +92,14 @@ pub(crate) async fn run(
 				Some(Event::Wake | Event::VideoReport(_)) => {}
 				Some(Event::Ended | Event::Finished) => break Ok(()),
 				Some(Event::Failed(error)) => break Err(anyhow::anyhow!(error)),
-				Some(Event::Utterance(timestamp)) => {
+				Some(Event::Utterance(utterance)) => {
 					if let Some(metrics) = &mut metrics {
-						metrics.utterance(timestamp);
+						metrics.utterance(utterance);
 					}
 				}
-				Some(Event::Trimmed { audio, skip }) => {
+				Some(Event::Trimmed { audio, skips }) => {
 					if let Some(metrics) = &mut metrics {
-						metrics.trimmed(audio, skip);
+						metrics.trimmed(audio, skips);
 					}
 				}
 				None => break Err(anyhow::anyhow!("audio playback event channel closed")),
@@ -110,6 +112,8 @@ pub(crate) async fn run(
 				// Read the queued final event before reporting successful task completion.
 			},
 			result = network.join_next(), if !network.is_empty() => {
+				// The origin may be closing with it, which would fail every wait for the broadcast.
+				stop.cancel();
 				break match result {
 					Some(Ok(result)) => result.context("MoQ transport failed"),
 					Some(Err(error)) => Err(error).context("MoQ transport task failed"),

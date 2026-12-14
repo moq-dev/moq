@@ -4,13 +4,13 @@
 //! Both sides run the `fuzz` module's plaintext crypto, which skips TLS and leaves packets
 //! unprotected, unless a benchmark asks for TLS ([`Setup::tls`]), and the congestion window is
 //! unlimited, so a benchmark measures protocol CPU rather than AES or a controller's model. Time
-//! is virtual: it only advances to the next timer once no datagram is in flight. Cases are timed
-//! in thread CPU time, so a busy host descheduling the benchmark does not inflate them.
+//! is virtual: it only advances to the next timer once no datagram is in flight. A case that times one side of an exchange reads
+//! that side's thread CPU time, so a busy host descheduling the benchmark does not inflate it.
 
 use std::{
 	collections::{HashMap, VecDeque},
 	net::{Ipv6Addr, SocketAddr},
-	num::NonZeroU64,
+	num::{NonZeroU8, NonZeroU64},
 	sync::{Arc, Mutex},
 	task::{Poll, Waker},
 	time::Duration,
@@ -18,10 +18,6 @@ use std::{
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cpu_time::ThreadTime;
-use criterion::{
-	Criterion,
-	measurement::{Measurement, ValueFormatter, WallTime},
-};
 use kio::clock::Instant;
 use kongest::{Ack, Ce, Controller, Delivery, Factory, Init, Loss, Metrics, Packet, Sent};
 use kuic::{
@@ -49,6 +45,11 @@ const SETTLE: Duration = Duration::from_secs(1);
 const TICK: Duration = Duration::from_millis(100);
 /// How far virtual time may jump to a timer before a stuck exchange fails loudly.
 const STALL: Duration = Duration::from_secs(10);
+/// The server's second address, which a client's backup path ([`Setup::backup_path`]) goes to, so
+/// a transmit names the path it leaves on by where it goes.
+const SERVER_BACKUP: SocketAddr = SocketAddr::new(std::net::IpAddr::V6(Ipv6Addr::LOCALHOST), 4434);
+/// The first port of the client addresses a backup path leaves from, one per client.
+const BACKUP_PORT: u16 = 20_000;
 
 /// How a peer's application handles each stream the other side opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,10 +93,42 @@ pub(crate) struct Setup {
 	/// Run TLS 1.3 on the process's rustls provider rather than plaintext crypto, to count the
 	/// handshake's and the packet protection's real cost.
 	pub(crate) tls: bool,
+	/// The server's path limit, which a client that sets one too negotiates multipath with.
+	pub(crate) server_paths: Option<NonZeroU8>,
+	/// The client's path limit.
+	pub(crate) client_paths: Option<NonZeroU8>,
+	/// Whether each client opens a second path, a backup that stays idle while path 0 carries the
+	/// data, once its handshake settles: a `*_negotiated4_backup` row's setup.
+	pub(crate) backup_path: bool,
+}
+
+impl Setup {
+	/// Both ends negotiating multipath at a limit of `paths` paths, which runs the many-path route
+	/// on path 0: a `*_negotiated` row's setup at a limit of one path, a `*_negotiated4` row's at
+	/// four, each judged against the one-path row of its workload.
+	pub(crate) fn negotiated(paths: u8) -> Self {
+		let paths = NonZeroU8::new(paths);
+		Self {
+			server_paths: paths,
+			client_paths: paths,
+			..Self::default()
+		}
+	}
+
+	/// [`Self::negotiated`] at a limit of four paths, with each client holding a second path open as
+	/// an idle backup: a `*_negotiated4_backup` row's setup, judged against the one-path row of its
+	/// workload.
+	pub(crate) fn negotiated_backup() -> Self {
+		Self {
+			backup_path: true,
+			..Self::negotiated(4)
+		}
+	}
 }
 
 impl Default for Setup {
 	fn default() -> Self {
+		let (server_paths, client_paths) = *PATHS;
 		Self {
 			clients: 1,
 			client_cid_len: 8,
@@ -103,9 +136,34 @@ impl Default for Setup {
 			client_send_window: SEND_WINDOW,
 			client_probe_target: 0,
 			tls: false,
+			server_paths,
+			client_paths,
+			backup_path: false,
 		}
 	}
 }
+
+/// The path limits every row's [`Setup`] starts from, server's then client's, to count a whole
+/// suite with multipath advertised by one end, on the same route: `KUIC_BENCH_MAX_PATHS=server:1`
+/// sets the server's alone, `client:1` the client's, and `1` both ends', which negotiates it.
+/// Unset, both refuse it, as by default. Read once, so a row that builds connections times none
+/// of it after its first.
+static PATHS: std::sync::LazyLock<(Option<NonZeroU8>, Option<NonZeroU8>)> = std::sync::LazyLock::new(|| {
+	let paths = std::env::var("KUIC_BENCH_MAX_PATHS").unwrap_or_default();
+	let parse = |paths: &str| -> Option<NonZeroU8> {
+		Some(
+			paths
+				.parse()
+				.expect("KUIC_BENCH_MAX_PATHS is a path count, after `server:` or `client:` for one end"),
+		)
+	};
+	match paths.split_once(':') {
+		_ if paths.is_empty() => (None, None),
+		Some(("server", paths)) => (parse(paths), None),
+		Some(("client", paths)) => (None, parse(paths)),
+		_ => (parse(&paths), parse(&paths)),
+	}
+});
 
 /// What one of the application's waiters waits on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -187,7 +245,7 @@ pub(crate) struct Peer {
 	pub(crate) conns: HashMap<ConnectionHandle, Connection>,
 	pub(crate) sink: Sink,
 	pub(crate) received: Received,
-	/// Wall time spent in [`Peer::process`], to time one side of an exchange.
+	/// Thread CPU time spent in [`Peer::process`], to time one side of an exchange.
 	pub(crate) busy: Duration,
 	tasks: Tasks,
 	inbound: VecDeque<(SocketAddr, BytesMut)>,
@@ -453,7 +511,7 @@ fn lease(conn: &mut Connection, id: StreamId, want: usize, received: &mut Receiv
 			Poll::Ready(Err(recv::Error::Closed)) => return true,
 			Poll::Ready(Err(err)) => {
 				match err {
-					recv::Error::Reset(_) => received.reset += 1,
+					recv::Error::Reset(_) | recv::Error::Truncated(_) => received.reset += 1,
 					recv::Error::Evicted => received.evicted += 1,
 					err => panic!("lease failed: {err}"),
 				}
@@ -497,7 +555,9 @@ pub(crate) struct Pair {
 	/// window the sender encoded for, a few dozen packets.
 	pub(crate) lose_every: Option<u64>,
 	sent: u64,
-	by_addr: HashMap<SocketAddr, usize>,
+	/// Each client address the server sends to: the client's index, and whether it is the one its
+	/// backup path leaves from.
+	by_addr: HashMap<SocketAddr, (usize, bool)>,
 }
 
 impl Pair {
@@ -515,7 +575,9 @@ impl Pair {
 				log: log.clone(),
 			})
 		}));
-		server_endpoint.server = Some(server_config(setup.server_receive_window, setup.tls));
+		let mut server_config = server_config(setup.server_receive_window, setup.tls);
+		kuic::fuzz::set_max_paths(&mut server_config.transport, setup.server_paths);
+		server_endpoint.server = Some(server_config);
 		let server = Endpoint::new(server_endpoint, false).unwrap();
 		let server = Peer::new(server, SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 4433));
 
@@ -529,7 +591,11 @@ impl Pair {
 			by_addr: HashMap::new(),
 		};
 
-		let client_config = client_config(setup.client_send_window, setup.client_probe_target > 0, setup.tls);
+		let mut client_config = client_config(setup.client_send_window, setup.client_probe_target > 0, setup.tls);
+		// Multipath needs non-empty connection IDs (RFC 10069 section 2.1), so a client issuing
+		// empty ones keeps one path whatever its setup asks
+		let client_paths = setup.client_paths.filter(|_| setup.client_cid_len != 0);
+		kuic::fuzz::set_max_paths(&mut client_config.transport, client_paths);
 		for index in 0..setup.clients {
 			let mut config = endpoint::Config::default();
 			let cid_len = setup.client_cid_len;
@@ -554,7 +620,7 @@ impl Pair {
 			let mut conn = conn;
 			conn.set_probe_target(setup.client_probe_target);
 			client.conns.insert(ch, conn);
-			pair.by_addr.insert(addr, index);
+			pair.by_addr.insert(addr, (index, false));
 			pair.clients.push(client);
 		}
 
@@ -568,7 +634,43 @@ impl Pair {
 					.all(|c| !kuic::fuzz::is_handshaking(c))
 		});
 		pair.settle();
+		// A row that asks for multipath counts connections that negotiated it
+		if setup.server_paths.is_some() && client_paths.is_some() {
+			assert!(
+				pair.server
+					.conns
+					.values()
+					.chain(pair.clients.iter().flat_map(|c| c.conns.values()))
+					.all(|c| kuic::fuzz::max_paths(c).is_some()),
+				"a negotiated row's connection is not on the many-path route"
+			);
+		}
+		if setup.backup_path {
+			pair.open_backup_paths();
+		}
 		pair
+	}
+
+	/// Opens a backup path on every client, to the server's second address from one of its own, and
+	/// settles once each is live at both ends.
+	fn open_backup_paths(&mut self) {
+		let now = self.now;
+		for (index, client) in self.clients.iter_mut().enumerate() {
+			let addr = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), BACKUP_PORT + index as u16);
+			self.by_addr.insert(addr, (index, true));
+			assert!(
+				kuic::fuzz::open_path(client.conn(), now, 1, SERVER_BACKUP, true),
+				"the backup path did not open"
+			);
+		}
+		self.drive_until(|pair| {
+			pair.server
+				.conns
+				.values()
+				.chain(pair.clients.iter().flat_map(|c| c.conns.values()))
+				.all(|c| kuic::fuzz::live_paths(c) == 2)
+		});
+		self.settle();
 	}
 
 	/// The only client's connection.
@@ -592,23 +694,31 @@ impl Pair {
 	/// Runs every peer once and delivers what they sent, returning whether anything moved.
 	pub(crate) fn step(&mut self) -> bool {
 		let mut moved = false;
-		for client in &mut self.clients {
+		for (index, client) in self.clients.iter_mut().enumerate() {
 			client.process(self.now);
 			for (destination, datagram) in client.outbound.drain(..) {
-				assert_eq!(destination, self.server.addr);
+				// A backup path leaves from the client's second address, to the server's
+				let from = match destination {
+					SERVER_BACKUP => SocketAddr::new(Ipv6Addr::LOCALHOST.into(), BACKUP_PORT + index as u16),
+					_ => {
+						assert_eq!(destination, self.server.addr);
+						client.addr
+					}
+				};
 				moved = true;
 				self.sent += 1;
 				if self.lose_every.is_some_and(|n| self.sent.is_multiple_of(n)) {
 					continue;
 				}
-				self.server.inbound.push_back((client.addr, datagram));
+				self.server.inbound.push_back((from, datagram));
 			}
 		}
 
 		self.server.process(self.now);
 		for (destination, datagram) in self.server.outbound.drain(..) {
-			let client = &mut self.clients[self.by_addr[&destination]];
-			client.inbound.push_back((self.server.addr, datagram));
+			let (index, backup) = self.by_addr[&destination];
+			let from = if backup { SERVER_BACKUP } else { self.server.addr };
+			self.clients[index].inbound.push_back((from, datagram));
 			moved = true;
 		}
 		moved
@@ -939,48 +1049,6 @@ impl Controller for Unlimited {
 impl Factory for Unlimited {
 	fn build(self: Arc<Self>, _init: Init) -> Box<dyn Controller> {
 		Box::new(*self)
-	}
-}
-
-/// The Criterion config every target runs with: thread CPU time, not elapsed time.
-///
-/// The suite is single-threaded, so this thread's CPU time is the protocol's, and a loaded host
-/// preempting the benchmark does not count toward it.
-pub(crate) fn config() -> Criterion<ThreadCpu> {
-	Criterion::default().with_measurement(ThreadCpu)
-}
-
-/// Measures this thread's CPU time.
-pub(crate) struct ThreadCpu;
-
-impl Measurement for ThreadCpu {
-	type Intermediate = ThreadTime;
-	type Value = Duration;
-
-	fn start(&self) -> ThreadTime {
-		ThreadTime::now()
-	}
-
-	fn end(&self, start: ThreadTime) -> Duration {
-		start.elapsed()
-	}
-
-	fn add(&self, a: &Duration, b: &Duration) -> Duration {
-		*a + *b
-	}
-
-	fn zero(&self) -> Duration {
-		Duration::ZERO
-	}
-
-	fn to_f64(&self, value: &Duration) -> f64 {
-		value.as_nanos() as f64
-	}
-
-	fn formatter(&self) -> &dyn ValueFormatter {
-		// Durations, so they format the way elapsed time does.
-		static WALL: WallTime = WallTime;
-		WALL.formatter()
 	}
 }
 

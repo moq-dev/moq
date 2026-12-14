@@ -90,11 +90,16 @@ impl Transcoder {
 	///
 	/// Synchronous, and everything a consumer can race is in place by the time
 	/// it returns, so announce `output` after this rather than before.
+	///
+	/// Fails on quantizer bounds no encoder opens with (see [`Encoder::qp`]), before
+	/// registering anything on `output`.
 	pub fn new(
 		source: moq_net::broadcast::Consumer,
 		mut output: moq_net::broadcast::Producer,
 		config: Config,
 	) -> Result<Self, Error> {
+		config.encoder.qp.validate()?;
+
 		// The catalog starts empty and fills in during `run`, exactly like a
 		// media importer that hasn't seen parameter sets yet.
 		let derived = catalog::Derived::new(&mut output, config.source.clone())?;
@@ -293,6 +298,12 @@ impl Moving {
 
 #[cfg(test)]
 mod tests {
+	#[cfg(not(target_os = "linux"))]
+	mod hardware;
+	#[cfg(all(target_os = "linux", feature = "nvidia"))]
+	#[path = "hardware.rs"]
+	mod nvidia;
+
 	use moq_net::frame::Frame;
 
 	use super::*;
@@ -321,6 +332,23 @@ mod tests {
 		);
 		drop(output);
 		assert!(consumer.is_closed());
+	}
+
+	/// Quantizer bounds no encoder opens with fail the constructor, rather than every
+	/// rung's encoder once a source arrives.
+	#[test]
+	fn a_qp_floor_above_its_ceiling_is_refused() {
+		let source = moq_net::broadcast::Info::new().produce();
+		let output = moq_net::broadcast::Info::new().produce();
+		let mut config = Config::default();
+		config.encoder.qp = moq_video::encode::Qp::default().with_min(30).with_max(20);
+		let err = Transcoder::new(source.consume(), output, config)
+			.err()
+			.expect("refused");
+		assert!(
+			matches!(err, Error::Video(moq_video::Error::UnsupportedConfig(_))),
+			"{err:?}"
+		);
 	}
 
 	/// A live source broadcast, whose producers keep its tracks open.
@@ -481,7 +509,7 @@ mod tests {
 	/// A source catalog with no `sync.clock` is mirrored as is, with no wall clock invented for the
 	/// derivative, and the transcoder keeps following the source when the source later declares one:
 	/// the derivative already published under none.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_clockless_source_yields_a_clockless_derivative() {
 		let mut source = RawSource::new();
 		source.publish(None, 640, 360);
@@ -504,7 +532,7 @@ mod tests {
 
 	/// A source clock adopted at the start is mirrored, and a later change or removal of it keeps the
 	/// one the derivative published under without ending the transcoder.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_clock_changed_after_publishing_keeps_the_first() {
 		let first = clock_at(1_000_000);
 		let mut source = RawSource::new();
@@ -765,63 +793,6 @@ mod tests {
 		live_groups(config, &["video/120p", "video/60p"]).await;
 	}
 
-	/// The multi-rung live path on real hardware: one shared NVDEC session
-	/// decodes the source, the GPU box filter resizes per rung, and each rung's
-	/// NVENC session encodes the CUDA frame in place. Skips without a GPU.
-	#[cfg_attr(
-		target_os = "windows",
-		ignore = "explicit live-DXVA GPU probe; VideoProcessorBlt can hang on affected drivers"
-	)]
-	#[tokio::test(start_paused = true)]
-	async fn live_multi_rung_hardware() {
-		if !hardware_available() {
-			eprintln!("skipping: no hardware decoder + encoder available");
-			return;
-		}
-		// 180p and 120p: NVENC rejects tiny frames (80x60 is below its minimum
-		// encode resolution), so the hardware ladder stays a bit larger than the
-		// software test's.
-		let config = Config {
-			ladder: Ladder::new([
-				Rung::new(180, moq_net::bandwidth::Rate::from_bps(200_000)),
-				Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000)),
-			])
-			.unwrap(),
-			encoder: crate::Encoder {
-				backend: moq_video::encode::Backend::Hardware,
-				..Default::default()
-			},
-			decoder: crate::Decoder {
-				backend: moq_video::decode::Backend::Hardware,
-				..Default::default()
-			},
-			source: None,
-			..Default::default()
-		};
-		live_groups(config, &["video/180p", "video/120p"]).await;
-	}
-
-	/// Whether a hardware decoder AND encoder are usable here (e.g. a Linux box
-	/// with the NVIDIA driver). Probed through the public API so the hardware
-	/// test skips cleanly on GPU-less CI.
-	fn hardware_available() -> bool {
-		let mut encode = moq_video::encode::Config::new(160, 120, moq_video::FrameRate::new(30, 1).unwrap());
-		encode.backend = moq_video::encode::Backend::Hardware;
-		if moq_video::encode::Encoder::new(&encode).is_err() {
-			return false;
-		}
-
-		let video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			in_band: true,
-			profile: 0x42,
-			constraints: 0,
-			level: 30,
-		});
-		let mut decode = moq_video::decode::Config::new();
-		decode.backend = moq_video::decode::Backend::Hardware;
-		moq_video::decode::Decoder::new(&video, &decode).is_ok()
-	}
-
 	#[cfg(feature = "vaapi")]
 	fn vaapi_decoder_available() -> bool {
 		let video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
@@ -838,7 +809,7 @@ mod tests {
 	/// A fetched group drains VAAPI before finishing, so its buffered tail is
 	/// encoded into that group rather than dropped with the decoder.
 	#[cfg(feature = "vaapi")]
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn vaapi_fetch_keeps_the_buffered_tail() {
 		let source = source_broadcast(1, 5);
 		let config = Config {
@@ -907,65 +878,9 @@ mod tests {
 		live_groups(config, &["video/120p"]).await;
 	}
 
-	/// The GPU pipeline end to end: hardware decode (NVDEC, scaling in the
-	/// decoder) into hardware encode (NVENC, consuming the CUDA frame in place).
-	/// Skips on machines without both; on a Linux + NVIDIA box this is the
-	/// zero-copy transcode path under the real broadcast plumbing.
-	#[cfg_attr(
-		target_os = "windows",
-		ignore = "explicit live-DXVA GPU probe; VideoProcessorBlt can hang on affected drivers"
-	)]
-	#[tokio::test]
-	async fn end_to_end_hardware() {
-		if !hardware_available() {
-			eprintln!("skipping: no hardware decoder + encoder available");
-			return;
-		}
-
-		let source = source_broadcast(2, 5);
-		let config = Config {
-			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: crate::Encoder {
-				backend: moq_video::encode::Backend::Hardware,
-				..Default::default()
-			},
-			decoder: crate::Decoder {
-				backend: moq_video::decode::Backend::Hardware,
-				..Default::default()
-			},
-			source: None,
-			..Default::default()
-		};
-
-		let output = moq_net::broadcast::Info::default().produce();
-		let consumer = output.consume();
-		let transcoder = tokio::spawn(run(source.broadcast.consume(), output, config));
-
-		// Fetch a specific group: runs a one-shot pipeline to completion, so all
-		// 5 source frames must come through the GPU path.
-		let track = loop {
-			match consumer.track("video/120p") {
-				Ok(track) => break track,
-				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
-				Err(err) => panic!("rung track: {err}"),
-			}
-		};
-		let mut fetched = track.fetch_group(0, None).await.unwrap();
-		let payload = fetched.read_frame().await.unwrap().unwrap();
-		let frame = hang::container::Frame::decode(payload.payload).unwrap();
-		assert!(
-			frame.payload.starts_with(&[0, 0, 0, 1]) || frame.payload.starts_with(&[0, 0, 1]),
-			"hardware rung output is not Annex-B"
-		);
-		while fetched.read_frame().await.unwrap().is_some() {}
-		assert_eq!(fetched.frame_count(), 5, "hardware transcode dropped frames");
-
-		transcoder.abort();
-	}
-
 	/// Serving encoders share the session budget: a rung's live encoder holds one while it
 	/// serves, and a second rung waits for it rather than opening a session past the budget.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn encoders_share_the_session_budget() {
 		let source = source_broadcast(2, 5);
 		let sessions = Sessions::new(std::num::NonZeroUsize::MIN);
@@ -1026,7 +941,7 @@ mod tests {
 	/// A source that resizes while viewers hold the whole budget still gets its new ladder: the
 	/// probe for the fresh rung never waits on the serving encoders, which retire only once
 	/// that probe has resolved the new ladder.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_full_budget_still_follows_a_source_resize() {
 		let mut source = source_catalog(640, 360);
 		let sessions = Sessions::new(std::num::NonZeroUsize::MIN);
@@ -1082,7 +997,7 @@ mod tests {
 
 	/// Under a budget, a fetch alone starts no live encode: one would take the only session and
 	/// hold it for as long as the fetch, waiting behind it for that session, stays demand.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_fetch_alone_takes_the_only_session() {
 		let source = source_catalog(320, 240);
 		let source_fetches = source._track.requests();
@@ -1145,7 +1060,7 @@ mod tests {
 	/// Under a budget, a subscription over past groups only, as a lite-07 relay sends for a
 	/// run of fills, leaves the live path at the first newer source group without opening it,
 	/// so the fills of its groups get the only session.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_subscriber_over_past_groups_leaves_the_session_to_its_fills() {
 		let source = source_catalog(320, 240);
 		let source_fetches = source._track.requests();
@@ -1219,6 +1134,7 @@ mod tests {
 	/// place the edge by, one would hold the only session for good, starving the fills.
 	#[tokio::test]
 	async fn a_past_subscription_of_a_paused_source_leaves_the_session_to_its_fills() {
+		kio::clock::host_time(); // real encoder and decoder threads, timed on the host clock
 		let source = source_catalog(320, 240);
 		let source_fetches = source._track.requests();
 		let config = Config {
@@ -1288,7 +1204,7 @@ mod tests {
 	/// that group and then its track with its source track, rather than being cut off with the
 	/// catalog. An idle rung ends at once, and the derivative catalog finishes, so the transcoder
 	/// ends with its last serving rung even while the source broadcast stays open.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_finished_catalog_lets_the_rungs_drain() {
 		let mut source = source_catalog(320, 240);
 		let config = Config {
@@ -1344,6 +1260,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn end_to_end() {
+		kio::clock::host_time(); // real encoder and decoder threads, timed on the host clock
 		let source = source_broadcast(2, 5);
 
 		let config = Config {
@@ -1457,7 +1374,7 @@ mod tests {
 
 	/// A source rendition keyed apart from its track is read from the track, on
 	/// both the live path and the fetch path.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_source_keyed_apart_from_its_track() {
 		let mut source = source_broadcast(2, 5);
 		source
@@ -1531,7 +1448,7 @@ mod tests {
 	/// handed the ladder, sees each rendition start and stop, and can bill the
 	/// seconds in between. Nothing else distinguishes a transcoder publishing a
 	/// catalog from one saturating a GPU.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn reports_active_rungs() {
 		let source = source_broadcast(2, 5);
 
@@ -1601,7 +1518,7 @@ mod tests {
 	/// every rung width, so a rung retires and its replacement serves the same
 	/// height. That replacement must not reuse the retired track's name: it is a
 	/// different picture, and a name always means the same content.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_resized_rung_takes_a_fresh_name() {
 		let mut source = source_catalog(640, 360);
 
@@ -1681,6 +1598,7 @@ mod tests {
 	/// do have to keep serving, and the passthrough entry has to follow.
 	#[tokio::test]
 	async fn ladder_follows_a_source_resize() {
+		kio::clock::host_time(); // real encoder and decoder threads, timed on the host clock
 		let mut source = source_catalog(640, 360);
 
 		let config = Config {
@@ -1797,6 +1715,7 @@ mod tests {
 	/// other half of the boundary.
 	#[tokio::test]
 	async fn retirement_rides_out_an_open_live_group() {
+		kio::clock::host_time(); // real encoder and decoder threads, timed on the host clock
 		let mut source = source_catalog(320, 240);
 		let group = media_group(&source._track, Open::Append, frames(0, 1));
 
@@ -1870,6 +1789,7 @@ mod tests {
 	/// ever idling.
 	#[tokio::test]
 	async fn an_idle_rung_leaves_its_source_unused() {
+		kio::clock::host_time(); // real encoder and decoder threads, timed on the host clock
 		let source = source_catalog(320, 240);
 		let mut demand = source._track.demand();
 
@@ -1944,7 +1864,7 @@ mod tests {
 	/// through a [`moq_net::track::Requests`] instead. That handle also parks the
 	/// fetch at exactly the point in question: past the rung's handler, before
 	/// its `FillGroups::accept`.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn retirement_waits_for_an_unclaimed_fetch() {
 		let mut source = source_catalog(320, 240);
 		// The source track carries no live groups; this serves them on demand, so
@@ -2042,6 +1962,7 @@ mod tests {
 	/// where this accept would come back `None`.
 	#[tokio::test]
 	async fn an_abandoned_fetch_encodes_nothing() {
+		kio::clock::host_time(); // real encoder and decoder threads, timed on the host clock
 		let source = source_catalog(320, 240);
 		// Held, not served, until the abandoned fetch has let go of it.
 		let source_fetches = source._track.requests();
@@ -2481,7 +2402,7 @@ mod tests {
 	/// Two transcoders fed the same source publish groups that mirror the
 	/// source's keys and timestamps rather than anything numbered per
 	/// instance.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn two_instances_mirror_source_groups() {
 		let source = source_broadcast(2, 5);
 		let config = Config {
@@ -2545,7 +2466,7 @@ mod tests {
 
 	/// A source on a nanosecond track keeps its timescale on every rung, so a cold fetch of an
 	/// output group transcodes the source group live serves at the same key.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_finer_source_fetches_the_group_live_serves() {
 		let info = hang::container::track_info(hang::catalog::PRIORITY.video).with_timescale(moq_net::Timescale::NANO);
 		let source = source_broadcast_on(2, 5, info);
@@ -2623,7 +2544,7 @@ mod tests {
 
 	/// A source moving onto a track that never answers keeps the transcoder serving: rung requests
 	/// are still answered, and a newer catalog snapshot drops the move.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn an_unanswered_source_track_leaves_the_ladder_serving() {
 		let mut source = source_catalog(320, 240);
 		// Serves any track nothing created, and answers none of them.
@@ -2694,6 +2615,7 @@ mod tests {
 	/// transcoder, even though its catalog track stays open.
 	#[tokio::test]
 	async fn a_source_closed_before_its_timescale_ends_the_transcoder() {
+		kio::clock::host_time(); // real encoder and decoder threads, timed on the host clock
 		let mut source = source_catalog(320, 240);
 		let mut withheld = source.broadcast.requests();
 		let mut moved = source.catalog.snapshot().video.renditions["video"].clone();
@@ -2740,7 +2662,7 @@ mod tests {
 	/// every rung retires with it. The picture may not have moved at all, so shape
 	/// alone would hand the replacements the names that just ended. They have to be
 	/// fresh names for the same reason a resized rung's is.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_rebuilt_decode_renames_every_rung() {
 		let mut source = source_catalog(320, 240);
 
@@ -2861,7 +2783,7 @@ mod tests {
 	/// A larger rendition this host can't decode must not win the source. With
 	/// only the software decoder, the 1080p H.265 entry would be chosen, sized a
 	/// ladder the H.264 one can't serve, and failed the moment a rung was asked for.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn an_undecodable_larger_rendition_is_not_the_source() {
 		let (broadcast, _catalog, _tracks) = mixed_codec_source();
 
@@ -2913,6 +2835,7 @@ mod tests {
 	/// transcode from, and `run` has to say so rather than wait forever.
 	#[tokio::test]
 	async fn a_missing_decoder_is_refused() {
+		kio::clock::host_time(); // real encoder and decoder threads, timed on the host clock
 		let (broadcast, _catalog, _tracks) = mixed_codec_source();
 
 		let config = Config {
@@ -2949,7 +2872,7 @@ mod tests {
 
 	/// `run` must terminate (not hang in its shutdown drain) when the source
 	/// broadcast goes away, even with a rung task that was never subscribed.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn shuts_down_on_source_end() {
 		let source = source_broadcast(1, 3);
 

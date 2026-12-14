@@ -10,16 +10,19 @@
 //! (see [`window`]), so a hop holds about what its upstream peer can have in flight on
 //! that stream; twice that on a transport that shapes a paced stream's credit to the room
 //! left, which then buffers in the group what the transport no longer does. A local
-//! writer, which has no transport, uses [`AHEAD`] itself.
+//! writer, which has no transport to keep fed, uses the smaller [`LOCAL`].
 //!
 //! Progress is in bytes on one scale per group copy: each frame entering the copy's log
 //! ends where the frames before it, payload and slot, add up to. A frame larger than the
 //! window never stalls its writer, since a reader that took every committed frame is
 //! waiting on the writer.
+//!
+//! Every cursor also registers where it reads next, so a copy under memory pressure can
+//! shed what all of its readers took (behind the slowest) before what only the fastest did.
 
 use std::sync::{
-	Mutex, OnceLock, PoisonError,
-	atomic::{AtomicBool, AtomicU64, Ordering},
+	Arc, Mutex, OnceLock, PoisonError, Weak,
+	atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::task::Waker;
 
@@ -31,6 +34,11 @@ use crate::transport::ReceiveWindow;
 /// The furthest a paced writer runs ahead of its group's fastest reader: half the live
 /// tail, so the other half stays behind the fastest reader for slower ones.
 pub(crate) const AHEAD: u64 = MAX_CACHE_BYTES / 2;
+
+/// The furthest a local writer runs ahead of its group's fastest reader. It has no stream
+/// credit to keep filled, so it buffers only what smooths its own bursts; a single frame
+/// larger than this still goes ahead once that reader is waiting on the writer.
+pub(crate) const LOCAL: u64 = 2 * 1024 * 1024;
 
 /// How far ingest reading a stream runs ahead of its group's fastest reader: the credit one
 /// stream may hold under `receive`, the windows its transport grants, capped at [`AHEAD`].
@@ -47,7 +55,6 @@ pub(crate) fn window(receive: Option<ReceiveWindow>) -> u64 {
 }
 
 /// One group copy's reader progress, shared by its writer and every cursor.
-#[derive(Default)]
 pub(super) struct Pace {
 	// Where the last frame the fastest reader took ends.
 	read: AtomicU64,
@@ -62,9 +69,138 @@ pub(super) struct Pace {
 	// Told when the fastest reader takes a frame the copy still holds, set only while its
 	// session has a live-edge budget to shed those frames toward.
 	report: OnceLock<cache::Report>,
+	// Where each cursor of the copy reads next, and the slowest as a shed last found it.
+	readers: Mutex<Readers>,
+	// Set when a cursor joins, moves, or leaves, so the next shed looks for the slowest again
+	// rather than at every cursor on every write under pressure.
+	moved: AtomicBool,
+	// The window the writer last paced at: [`AHEAD`] until it paces, the most any writer
+	// may run ahead of the fastest reader.
+	window: AtomicU64,
+}
+
+impl Default for Pace {
+	fn default() -> Self {
+		Self {
+			read: AtomicU64::default(),
+			written: AtomicU64::default(),
+			front: AtomicU64::default(),
+			parked: AtomicBool::default(),
+			writer: Mutex::default(),
+			report: OnceLock::default(),
+			readers: Mutex::default(),
+			moved: AtomicBool::default(),
+			window: AtomicU64::new(AHEAD),
+		}
+	}
+}
+
+/// One cursor's place, which its copy's [`Pace`] reads to find the slowest.
+struct Cursor {
+	// The frame it reads next.
+	at: AtomicUsize,
+	// Set as its cursor drops, before the registration does, so a look racing the drop
+	// never counts it.
+	gone: AtomicBool,
+	// The cache tick its reads last stamped the group at, kept here only to share the
+	// allocation: nothing but the cursor reads it.
+	refreshed: AtomicU64,
+}
+
+/// A copy's cursors: weak, so a cursor dropping leaves nothing to deregister.
+#[derive(Default)]
+struct Readers {
+	cursors: Vec<Weak<Cursor>>,
+	// The frame the slowest reads next as the last shed found it, `None` with none left.
+	slowest: Option<usize>,
+}
+
+/// Where one cursor reads next, registered with its copy's [`Pace`].
+pub(super) struct Reading(Arc<Cursor>);
+
+impl Reading {
+	/// The cache tick the cursor's reads last stamped its group at.
+	#[inline]
+	pub fn refreshed(&self) -> u64 {
+		self.0.refreshed.load(Ordering::Relaxed)
+	}
+
+	/// The cursor's reads stamped its group at `tick`.
+	#[inline]
+	pub fn refresh(&self, tick: u64) {
+		self.0.refreshed.store(tick, Ordering::Relaxed);
+	}
 }
 
 impl Pace {
+	/// Register a cursor reading frame `index` next, its reads last stamped at `refreshed`.
+	pub fn join(&self, index: usize, refreshed: u64) -> Reading {
+		let reading = Arc::new(Cursor {
+			at: AtomicUsize::new(index),
+			gone: AtomicBool::new(false),
+			refreshed: AtomicU64::new(refreshed),
+		});
+		let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+		let cursors = &mut readers.cursors;
+		// Forget the cursors gone before growing, so churn never grows it past the live ones.
+		if cursors.len() == cursors.capacity() {
+			cursors.retain(|reader| reader.strong_count() > 0);
+		}
+		cursors.push(Arc::downgrade(&reading));
+		self.moved.store(true, Ordering::Relaxed);
+		Reading(reading)
+	}
+
+	/// `reading` reads frame `index` next.
+	#[inline]
+	pub fn at(&self, reading: &Reading, index: usize) {
+		if reading.0.at.load(Ordering::Relaxed) != index {
+			reading.0.at.store(index, Ordering::Relaxed);
+			self.moved();
+		}
+	}
+
+	/// `reading`'s cursor leaves the copy: it never counts as the slowest again, even to a look
+	/// already under way, which then leaves the next to look again.
+	pub fn leave(&self, reading: &Reading) {
+		reading.0.gone.store(true, Ordering::SeqCst);
+		self.moved.store(true, Ordering::SeqCst);
+	}
+
+	/// Note that the slowest cursor may have changed. Writes only once after each shed looked,
+	/// so cursors moving under no pressure share the flag's line unmodified.
+	#[inline]
+	fn moved(&self) {
+		if !self.moved.load(Ordering::Relaxed) {
+			self.moved.store(true, Ordering::Relaxed);
+		}
+	}
+
+	/// The frame the slowest live cursor reads next, or `None` with no cursor left: looked for
+	/// again only once a cursor joined, moved, or left since the last call, so a write under
+	/// pressure while readers stall costs no scan of them.
+	///
+	/// A cursor moving while this looks may go unseen until the next move. A shed then keeps a
+	/// frame it could take, or takes one a rewound reader boards a flight for.
+	pub fn slowest(&self) -> Option<usize> {
+		let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+		// Cleared before looking, so a move during the look leaves it set for the next.
+		if !self.moved.swap(false, Ordering::SeqCst) {
+			return readers.slowest;
+		}
+		let mut slowest = None;
+		readers.cursors.retain(|reader| match reader.upgrade() {
+			Some(reader) if !reader.gone.load(Ordering::SeqCst) => {
+				let at = reader.at.load(Ordering::Relaxed);
+				slowest = Some(slowest.map_or(at, |slowest: usize| slowest.min(at)));
+				true
+			}
+			_ => false,
+		});
+		readers.slowest = slowest;
+		slowest
+	}
+
 	/// A reader took the frame ending at `end`, and every frame before it.
 	pub fn took(&self, end: u64) {
 		// The common case, a reader trailing the fastest one, writes nothing.
@@ -176,9 +312,23 @@ impl Pace {
 		read < written && read >= self.front.load(Ordering::SeqCst) && written.saturating_add(partial) - read > window
 	}
 
-	/// Whether the writer is paced, as [`Self::paced`] judges it now.
+	/// Whether the writer is paced, as [`Self::paced`] judges it now, recording `window` as
+	/// the one it paces at.
 	pub fn ahead(&self, partial: u64, window: u64) -> bool {
+		self.pace_at(window);
 		self.paced(self.read.load(Ordering::SeqCst), partial, window)
+	}
+
+	fn pace_at(&self, window: u64) {
+		if self.window.load(Ordering::Relaxed) != window {
+			self.window.store(window, Ordering::Relaxed);
+		}
+	}
+
+	/// How far the writer may run ahead of the fastest reader: the window it last paced at, or
+	/// [`AHEAD`] until it paces.
+	pub fn window(&self) -> u64 {
+		self.window.load(Ordering::Relaxed)
 	}
 
 	/// How many more bytes a writer `partial` bytes into an uncommitted frame may take
@@ -189,6 +339,7 @@ impl Pace {
 	/// Measured from where readers got even before one holds the group, since the first to
 	/// arrive starts there.
 	pub fn room(&self, partial: u64, window: u64, owed: impl FnOnce() -> bool) -> Option<u64> {
+		self.pace_at(window);
 		let read = self.read.load(Ordering::SeqCst);
 		if read < self.front.load(Ordering::SeqCst) {
 			return None;

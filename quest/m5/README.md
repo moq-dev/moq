@@ -10,7 +10,7 @@ speculative feature or study with no named consumer yet.
 ## Plan
 
 Decided 2026-11-13 (maintainer, /quest-plan): this milestone requires the
-[release cut](/quest/m3/release/cut.md), so until it lands spare capacity goes
+release cut, so until it lands spare capacity goes
 to m0 to m3 (rejected:
 requiring m0, m1, and m2, which lifts only when they empty, and m0 rarely
 does; also gating m3, which holds the cut). The cut's PR deletes the cut
@@ -50,7 +50,3 @@ downstream plans, and no bug in shipped code) are kept here instead of
 deleted (rejected: deleting them; leaving them in m3 and m4). Each says so in
 its Plan. Speculative tuning experiments from the deleted `m9` lab milestone
 returned here on 2026-11-26.
-
-## Required
-
-- [Release cut](/quest/m3/release/cut.md) - the cut lands before this milestone's work starts

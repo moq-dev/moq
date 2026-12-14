@@ -34,7 +34,7 @@ mod params;
 mod timer;
 mod wire;
 
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub(crate) mod fuzz;
 
 #[cfg(test)]
@@ -381,6 +381,7 @@ impl Connection {
 				queued = true;
 			}
 		}
+		self.streams.end_ack_batch();
 		// Freed streams may grant the peer more
 		queued |= self.streams.queue_max_stream_id(&mut self.pending);
 		if queued {
@@ -390,7 +391,7 @@ impl Connection {
 
 	/// The next record to write, if any, as [`Self::poll_transmit`] without the wait, and taken
 	/// by the transport at once
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn transmit(&mut self, now: Instant) -> Option<Bytes> {
 		let record = self.take(now)?;
 		self.transmitted();
@@ -481,6 +482,7 @@ impl Connection {
 		Streams {
 			closed: self.is_closed(),
 			state: &mut self.streams,
+			pending: &mut self.pending,
 		}
 	}
 
@@ -932,7 +934,7 @@ impl Connection {
 				}
 				if self
 					.datagrams
-					.received(datagram, &Some(self.config.datagram_receive_buffer_size))?
+					.received(&datagram.data, self.config.datagram_receive_buffer_size)
 				{
 					self.streams.waits.wake_datagram();
 				}
@@ -1012,6 +1014,7 @@ impl Connection {
 		if self.is_closed() {
 			return;
 		}
+		self.streams.observations = None;
 		self.streams.waits.lose(error.clone());
 		self.end = End::Closing { error, frame };
 	}

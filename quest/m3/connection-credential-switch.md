@@ -52,7 +52,7 @@ refuses.
   handover.
 
 Related: [room participants survive your own connection
-blip](/quest/m3/room-keep-through-blip.md) keeps remotes on screen through a
+blip](/quest/0.22.0/room-keep-through-blip.md) keeps remotes on screen through a
 blip, but not your own broadcast as others see it.
 [Rust tokens carry the credential in the URL](/quest/m4/tokens-url-auth.md) is
 the Rust side of replacing a credential on redial.

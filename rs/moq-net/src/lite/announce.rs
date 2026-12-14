@@ -336,7 +336,7 @@ pub(crate) fn request_fits<'a>(set: impl Iterator<Item = &'a Path>, version: Ver
 
 /// The Adds of one ANNOUNCE_REQUEST, counted as they arrive, so checking that they still
 /// fit costs only the latest.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct RequestSize {
 	version: Version,
 	count: usize,
@@ -357,6 +357,13 @@ impl RequestSize {
 	pub fn add(&mut self, prefix: &Path) {
 		self.count += 1;
 		self.bytes = self.bytes.saturating_add(add_size(prefix, self.version));
+	}
+
+	/// Stop counting an Add of `prefix`, counted before.
+	#[cfg(feature = "async")]
+	pub fn remove(&mut self, prefix: &Path) {
+		self.count -= 1;
+		self.bytes -= add_size(prefix, self.version);
 	}
 
 	/// Whether the Adds counted fit one message.

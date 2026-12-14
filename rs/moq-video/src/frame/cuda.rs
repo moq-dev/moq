@@ -25,7 +25,7 @@
 //!
 //! What the hardware says (RTX 3070 Ti, driver 595.91.07, `just rs gpu`):
 //! the kernels match a CPU reference exactly, and an `nsys --trace=cuda` capture
-//! of `tests::vulkan_cuda_three_view_workload` records no `cuMemcpy` in either
+//! of `nvidia::vulkan_cuda_three_view_workload` records no `cuMemcpy` in either
 //! direction.
 //!
 //! # Nothing per frame takes the driver's device lock
@@ -680,4 +680,4 @@ impl Target {
 
 #[cfg(test)]
 #[path = "cuda_test.rs"]
-mod tests;
+mod nvidia;

@@ -114,8 +114,10 @@ fn a_connection_writes_a_trace() {
 
 /// A sink pointed at a directory that does not exist fails where it is
 /// configured, rather than silently writing nothing for the whole run.
-#[test]
-fn a_missing_directory_is_refused() {
+#[tokio::test]
+async fn a_missing_directory_is_refused() {
+	// A manual clock for the sink's start time, as no socket is involved.
+	let _clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	let dir = tempfile::tempdir().expect("temp dir");
 	let err = quic::qlog::Sink::directory(dir.path().join("nope")).expect_err("missing directory");
 	assert!(matches!(err, quic::Error::Qlog(_)), "{err}");

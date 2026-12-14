@@ -354,11 +354,23 @@ dependencies = [
 
 [[package]]
 name = "kio-macros"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "kixel-net"
+version = "0.1.0"
+dependencies = [
+ "arrayvec",
+ "bytes",
+ "kio",
+ "rand",
+ "serde",
+ "thiserror",
 ]
 
 [[package]]
@@ -389,6 +401,7 @@ dependencies = [
  "futures",
  "hashbrown",
  "kio",
+ "kixel-net",
  "num_enum",
  "rand",
  "rangemap",

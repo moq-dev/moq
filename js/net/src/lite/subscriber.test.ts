@@ -29,8 +29,8 @@ import * as Path from "../path.ts";
 import { concat, Reader, Writer } from "../stream.ts";
 import { everyRange, withMax } from "../subscription.test-util.ts";
 import { Timestamp } from "../time.ts";
-import type { Producer } from "../track.ts";
-import { SEGMENT_BYTES } from "../util/limits.ts";
+import { type Producer, Producer as TrackProducer } from "../track.ts";
+import { LIMITS, type Limits, SEGMENT_BYTES } from "../util/limits.ts";
 import { Budget } from "../util/yield.ts";
 import {
 	type Add,
@@ -105,6 +105,51 @@ test("a join range retuned wider before its answer is probed", () => {
 	expect(joinProbes(entry, [join], [demand])).toEqual({ probes: [demand], reasked: [] });
 });
 
+// A wider probe and a narrower demand range asking one live join, both answered in one burst, each
+// keep their answer: the narrower one processed last places no reader waiting with the wider max,
+// which only the probe's answer does, while `joinProbes` already counts the probe answered and asks no
+// fresh one. The burst is recorded as `#reportStarts` records it, in Range ID order. Mirrors the Rust
+// `a_narrower_answer_in_the_same_burst_keeps_the_wider_probes`.
+test("a narrower answer in the same burst keeps the wider probe's", () => {
+	const asked = (max: number) => ({ start: { live: { min: 0, max } } });
+	const [wide, narrow] = [asked(100), asked(0)];
+	const producer = new TrackProducer("video", { maxAge: null });
+	hooks.receiveTrack(producer);
+	hooks.answersJoins(producer);
+	try {
+		const reader = producer.subscribe({
+			ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.millis(100) } } }],
+		});
+		const [{ since }] = hooks.requested(producer).joins();
+		// The widened probe goes first, then the demand range asking the join under 0 ms.
+		const entry = {
+			live: new LiveRanges(Version.DRAFT_07, [wide, narrow]),
+			joinBudgets: new Map<bigint, number>(),
+			joinTicks: new Map<bigint, number>(),
+			starts: new Map([
+				[0n, 10n],
+				[1n, 20n],
+			]),
+			fillIds: new Set(),
+			probeIds: new Set([0n]),
+		};
+		for (const [id, at] of entry.starts) {
+			const budget = id === 0n ? 100 : 0;
+			entry.joinBudgets.set(id, budget);
+			entry.joinTicks.set(id, hooks.answerJoin(producer, id, 0, undefined, at, budget));
+		}
+		const join = { min: 0, end: undefined, budget: 100, since };
+		const probes = joinProbes(entry as unknown as Parameters<typeof joinProbes>[0], [join], [narrow]);
+		// The probe counts as answered, so none is asked afresh.
+		expect(probes.reasked).toEqual([]);
+		// Placed by the probe's answer.
+		expect(hooks.servingResolved(reader).map((range) => range?.start)).toEqual([10n]);
+		reader.close();
+	} finally {
+		producer.close();
+	}
+});
+
 // A flood of time starts the copy's readers wait on leaves room for a live join's probe, so a reader
 // joining live is not held behind history readers, nor they behind joins. Mirrors the Rust
 // `time_probes_leave_room_for_a_join`.
@@ -154,7 +199,7 @@ test("closing the subscriber suppresses probe stream warnings", async () => {
 // Drives a Subscriber's announce stream directly: the harness plays the peer, writing
 // forged announce messages into the stream the subscriber opens. On lite-07 they are the
 // peer's Announce Stream instead, delivered in order as the session does.
-function announceHarness(version: Version, origin = 1n, grant?: Signal<Grant | undefined>) {
+function announceHarness(version: Version, origin = 1n, grant?: Signal<Grant | undefined>, limits: Limits = LIMITS) {
 	const routed = version === Version.DRAFT_07;
 	const reading = Promise.withResolvers<void>();
 	let inbound!: ReadableStreamDefaultController<Uint8Array>;
@@ -191,7 +236,7 @@ function announceHarness(version: Version, origin = 1n, grant?: Signal<Grant | u
 		},
 	} as unknown as WebTransport;
 
-	const subscriber = new Subscriber(quic, version, toHop(origin), undefined, undefined, undefined, grant);
+	const subscriber = new Subscriber(quic, version, toHop(origin), undefined, undefined, undefined, grant, limits);
 
 	const send = async (f: (w: Writer) => Promise<void>) => {
 		const written: Uint8Array[] = [];
@@ -527,6 +572,156 @@ test("a lite-07 restart replaces the identity, and the next consume subscribes f
 	subscriber.close();
 });
 
+test("lite-07 sends a burst of sibling watches in one request", async () => {
+	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07);
+	const a = subscriber.routes(Path.from("a"));
+	const b = subscriber.routes(Path.from("b"));
+	await settle();
+	await ok();
+	await subscriber.announce({ status: "synced", prefix: 0n });
+	expect(a.synced.peek()).toBe(true);
+	expect(b.synced.peek()).toBe(false);
+	await subscriber.announce({ status: "synced", prefix: 1n });
+	expect(b.synced.peek()).toBe(true);
+	a.close();
+	b.close();
+	subscriber.close();
+});
+
+test("lite-07 releases an empty snapshot during a disjoint edit", async () => {
+	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07);
+	const a = subscriber.routes(Path.from("a"));
+	await ok();
+	const b = subscriber.routes(Path.from("b"));
+	await settle();
+	const c = subscriber.routes(Path.from("c"));
+	await subscriber.announce({ status: "synced", prefix: 0n });
+	expect(a.synced.peek()).toBe(true);
+	const child = subscriber.routes(Path.from("a/child"));
+	await settle();
+	expect(child.synced.peek()).toBe(true);
+	for (const reader of [b, c]) expect(reader.synced.peek()).toBe(false);
+	await ok();
+	await subscriber.announce({ status: "synced", prefix: 1n });
+	expect(b.synced.peek()).toBe(true);
+	expect(c.synced.peek()).toBe(false);
+	for (const reader of [a, b, c, child]) reader.close();
+	subscriber.close();
+});
+
+test("lite-07 reconsiders deferred sync when a hidden watch leaves mid-edit", async () => {
+	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07);
+	const a = subscriber.routes(Path.from("a"));
+	await ok();
+	const b = subscriber.routes(Path.from("b"));
+	await settle();
+	const hidden = subscriber.routes(Path.from("a/.private"));
+	await subscriber.announce({ status: "synced", prefix: 0n });
+	expect(hidden.synced.peek()).toBe(false);
+	expect(a.synced.peek()).toBe(false);
+	hidden.close();
+	await settle();
+	expect(a.synced.peek()).toBe(true);
+	expect(b.synced.peek()).toBe(false);
+	a.close();
+	b.close();
+	subscriber.close();
+});
+
+test("lite-07 a retiring parent cannot sync a replacement child", async () => {
+	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07);
+	const parent = subscriber.routes(Path.from("a"));
+	const child = subscriber.routes(Path.from("a/x"));
+	await ok();
+	parent.close();
+	await settle();
+	const again = subscriber.routes(Path.from("a"));
+	await subscriber.announce({ status: "synced", prefix: 0n });
+	for (const reader of [child, again]) expect(reader.synced.peek()).toBe(false);
+	await ok();
+	await subscriber.announce({ status: "synced", prefix: 1n });
+	expect(child.synced.peek()).toBe(false);
+	await ok();
+	await subscriber.announce({ status: "synced", prefix: 2n });
+	for (const reader of [child, again]) {
+		expect(reader.synced.peek()).toBe(true);
+		reader.close();
+	}
+	subscriber.close();
+});
+
+test("lite-07 waits for the replacement prefix and releases siblings independently", async () => {
+	const v = Version.DRAFT_07;
+	const { subscriber, ok, settle } = announceHarness(v);
+	const synced = (prefix: bigint) => subscriber.announce({ status: "synced", prefix });
+	const child = subscriber.routes(Path.from("room/a/x"));
+	await ok();
+	const parent = subscriber.routes(Path.from("room/a"));
+	await settle();
+	const sibling = subscriber.routes(Path.from("room/a!"));
+	// The first snapshot ends while the peer is replacing it with its parent.
+	await synced(0n);
+	expect(child.synced.peek()).toBe(false);
+	await ok();
+	await ok();
+	const duplicate = subscriber.routes(Path.from("room/a/x"));
+	await synced(2n);
+	expect(sibling.synced.peek()).toBe(true);
+	for (const reader of [parent, child, duplicate]) expect(reader.synced.peek()).toBe(false);
+	await synced(1n);
+	for (const reader of [parent, child, duplicate]) expect(reader.synced.peek()).toBe(true);
+	for (const reader of [parent, child, duplicate, sibling]) reader.close();
+	subscriber.close();
+});
+
+test("a grant widened during an edit waits for a subsequent acknowledgement", async () => {
+	const grant = new Signal<Grant | undefined>({
+		publish: new Path.Prefixes(),
+		subscribe: Path.Prefixes.parse(["a"]),
+	});
+	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07, 1n, grant);
+	const all = subscriber.routes();
+	await settle();
+	grant.set({ publish: new Path.Prefixes(), subscribe: Path.Prefixes.parse(["a", "b"]) });
+	const b = subscriber.routes(Path.from("b"));
+	const a = subscriber.routes(Path.from("a"));
+	await ok();
+	await subscriber.announce({ status: "synced", prefix: 0n });
+	expect(a.synced.peek()).toBe(true);
+	for (const reader of [all, b]) expect(reader.synced.peek()).toBe(false);
+	await ok();
+	for (const reader of [all, a, b]) {
+		expect(reader.synced.peek()).toBe(true);
+		reader.close();
+	}
+	subscriber.close();
+});
+
+test("a grant narrowed back during an edit releases the readers its widening held", async () => {
+	const subscribe = (...paths: string[]): Grant => ({
+		publish: new Path.Prefixes(),
+		subscribe: Path.Prefixes.parse(paths),
+	});
+	const grant = new Signal<Grant | undefined>(subscribe("a"));
+	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07, 1n, grant);
+	const all = subscriber.routes();
+	await settle();
+	grant.set(subscribe("a", "b"));
+	const b = subscriber.routes(Path.from("b"));
+	const a = subscriber.routes(Path.from("a"));
+	await ok();
+	await subscriber.announce({ status: "synced", prefix: 0n });
+	for (const reader of [all, b]) expect(reader.synced.peek()).toBe(false);
+	// Nothing new can arrive once `b` is gone again, so they sync before the edit in flight answers.
+	grant.set(subscribe("a"));
+	await settle();
+	for (const reader of [all, a, b]) {
+		expect(reader.synced.peek()).toBe(true);
+		reader.close();
+	}
+	subscriber.close();
+});
+
 // The peer answers a prefix wider than our grant region by region, so a region the grant gains
 // under a prefix already asked for is sent without a new prefix: the subscriber edits nothing, and
 // a reader overlapping the region, synced or not, waits for that edit's answer, which follows the
@@ -572,6 +767,10 @@ test("a lite-07 region granted under a wider prefix syncs at the next answer", a
 	expect(everything.synced.peek()).toBe(true);
 	expect(a.synced.peek()).toBe(true);
 
+	const duplicate = subscriber.routes(Path.from("a"));
+	await settle();
+	expect(duplicate.synced.peek()).toBe(true);
+	duplicate.close();
 	a.close();
 	b.close();
 	everything.close();
@@ -614,12 +813,10 @@ test("a lite-07 grant change under a coarsened ask holds the readers that arrive
 	const signal = new Signal<Grant | undefined>(grant("a"));
 	const { subscriber, send, ok, settle } = announceHarness(v, 1n, signal);
 	const readers = Array.from({ length: 17 }, (_, i) => subscriber.routes(Path.from(`a/${i}${"x".repeat(4000)}`)));
-	// The first reader is asked for alone, and the rest then move the ask to the root.
+	// The burst is coarsened to one request for the root.
 	await settle();
 	await ok();
-	await settle();
-	await ok();
-	await send((w) => encodeAnnounceBroadcast(w, { status: "synced", prefix: 1n }, v));
+	await send((w) => encodeAnnounceBroadcast(w, { status: "synced", prefix: 0n }, v));
 	await settle();
 	expect(readers.every((reader) => reader.synced.peek())).toBe(true);
 
@@ -672,6 +869,41 @@ test("a lite-07 unresolved claim outlives another prefix's removal", async () =>
 	// That retired the id, so naming it again is the violation.
 	await end();
 	expect((await sessionEnded())?.closeCode).toBe(SessionCode.ProtocolViolation);
+
+	a.close();
+	subscriber.close();
+});
+
+// A claim is charged the bytes of the path it resolves to, not of the message: a few bytes naming
+// a base past the session's byte budget close the session, and an ended claim gives its bytes back.
+test("a lite-07 claim is charged the bytes of its resolved path", async () => {
+	const v = Version.DRAFT_07;
+	const { subscriber, send, ok, settle, sessionEnded } = announceHarness(v, 1n, undefined, {
+		...LIMITS,
+		announceBytes: 100,
+	});
+	const a = subscriber.routes(Path.from("a"));
+	await settle();
+	await ok();
+
+	const long = Path.from(`a/${"x".repeat(60)}`);
+	const start = (suffix: Path.Valid, pathBase?: { distance: bigint; keep: number }) =>
+		send((w) =>
+			encodeAnnounceBroadcast(
+				w,
+				{ status: "start", suffix, pathBase, identity: Identity.random(), claim: ownClaim(0n) },
+				v,
+			),
+		);
+	const end = (id: bigint) => send((w) => encodeAnnounceBroadcast(w, { status: "endedId", id, lost: false }, v));
+	for (const id of [0n, 1n, 2n]) {
+		await start(long);
+		await end(id);
+	}
+	await start(long);
+	// Keeps both segments of the claim before it and adds one: three bytes on the wire for 64.
+	await expect(start(Path.from("y"), { distance: 1n, keep: 2 })).rejects.toThrow("too many announced path bytes");
+	expect((await sessionEnded())?.closeCode).toBe(SessionCode.TooManyRequests);
 
 	a.close();
 	subscriber.close();
@@ -1711,7 +1943,7 @@ function handStream(version: Version) {
 // Answers a lite-07 one-shot fetch's SUBSCRIBE `id` on `request` at group `key`, and opens the Group
 // Stream carrying it, which the test feeds by hand. `stopped` settles with what the subscriber stops it
 // with.
-async function deliver(subscriber: Subscriber, request: FakeStream, id = 0n, key = 0n) {
+async function deliver(subscriber: Subscriber, request: FakeStream, id = 0n, key = 0n, frameStart = 0) {
 	const version = Version.DRAFT_07;
 	await respond(request, version, [{ start: answer(version, key) }]);
 	let controller!: ReadableStreamDefaultController<Uint8Array>;
@@ -1722,7 +1954,10 @@ async function deliver(subscriber: Subscriber, request: FakeStream, id = 0n, key
 		},
 		cancel: (reason) => stopped.resolve(fromTransport(reason)),
 	});
-	const running = subscriber.runGroup(new Group({ subscribe: id, key }), new Reader(readable, undefined, version));
+	const running = subscriber.runGroup(
+		new Group({ subscribe: id, key, frameStart }),
+		new Reader(readable, undefined, version),
+	);
 	return {
 		frame: async (payload: Uint8Array, sent?: number) => controller.enqueue(await liteFrame(payload, sent)),
 		write: (chunk: Uint8Array) => controller.enqueue(chunk),
@@ -1732,13 +1967,12 @@ async function deliver(subscriber: Subscriber, request: FakeStream, id = 0n, key
 	};
 }
 
-// A Group Stream the publisher reset to make room for a higher-priority one is a final drop on every
-// version: the group ends with TOO_FAR_BEHIND, keeping what arrived, and the drop that follows the
-// reset changes nothing. Mirrors the Rust `a_group_reset_to_make_room_ends`.
+// A bare reader keeps the first verdict. A legacy drop carries no reset code.
 test.each([
-	{ name: "lite-06", version: Version.DRAFT_06 },
-	{ name: "lite-07", version: Version.DRAFT_07 },
-])("$name: a group reset to make room ends", async ({ version }) => {
+	{ name: "lite-06", version: Version.DRAFT_06, dropFirst: false },
+	{ name: "lite-07", version: Version.DRAFT_07, dropFirst: false },
+	{ name: "lite-06 drop first", version: Version.DRAFT_06, dropFirst: true },
+])("$name: a group reset to make room ends", async ({ version, dropFirst }) => {
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
 	const track = subscriber
@@ -1766,12 +2000,17 @@ test.each([
 		expect(group?.start).toBe(3n);
 		expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([1]));
 
+		const drop = async () => {
+			await respond(request, version, [{ drop: new SubscribeDrop({ start: 3n, end: 4n }) }]);
+			await drainReactions();
+		};
+		if (dropFirst) await drop();
 		first.reset(StreamCode.TooFarBehind);
 		await running;
-		expect(await group?.closed).toMatchObject({ code: StreamCode.TooFarBehind });
-		await respond(request, version, [{ drop: new SubscribeDrop({ start: 3n, end: 4n }) }]);
-		await drainReactions();
-		expect(await group?.closed).toMatchObject({ code: StreamCode.TooFarBehind });
+		const code = dropFirst ? StreamCode.Old : StreamCode.TooFarBehind;
+		expect(await group?.closed).toMatchObject({ code });
+		if (!dropFirst) await drop();
+		expect(await group?.closed).toMatchObject({ code });
 	} finally {
 		track.close();
 		subscriber.close();
@@ -2507,6 +2746,38 @@ test("a failed TRACK_INFO fails the SUBSCRIBE sent alongside it", async () => {
 	await streams[1].cancelled;
 
 	subscriber.close();
+});
+
+test("a recovery requests its suffix separately from a concurrent whole-group fetch", async () => {
+	const version = Version.DRAFT_07;
+	const { quic, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	try {
+		const path = Path.from("room");
+		const suffix = subscriber.fetchGroup(path, "video", 3n, { frameStart: 2, priority: 7 });
+		await answerTrackInfo(await opened(0), version);
+		const stream = await opened(1);
+		await stream.finished;
+		const sent = new Reader(stream.outbound, undefined, version);
+		expect(await sent.u53()).toBe(StreamId.Subscribe);
+		const request = await Subscribe.decode(sent, version);
+		expect(request.ranges).toMatchObject([
+			{ start: { absolute: 3n, frame: 2 }, end: { absolute: 4n, frame: 0 }, priority: 7 },
+		]);
+		const whole = subscriber.fetchGroup(path, "video", 3n);
+		await answerTrackInfo(await opened(2), version);
+		const other = await opened(3);
+		const rest = await deliver(subscriber, stream, 0n, 3n, 2);
+		await rest.frame(Uint8Array.of(2));
+		rest.finish();
+		const all = await deliver(subscriber, other, 1n, 3n);
+		for (const frame of [0, 1, 2]) await all.frame(Uint8Array.of(frame));
+		all.finish();
+		expect((await (await suffix).readFrame())?.payload).toEqual(Uint8Array.of(2));
+		expect((await (await whole).readFrame())?.payload).toEqual(Uint8Array.of(0));
+	} finally {
+		subscriber.close();
+	}
 });
 
 // Coalesced fetches share one SUBSCRIBE. An abort releases only that caller's share; the stream is
@@ -5106,25 +5377,14 @@ test("a lite-07 claim at the root updates and ends", async () => {
 	subscriber.close();
 });
 
-// The peer only lost its way to a claim it ends as lost, which its publisher never withdrew.
-test("a lite-07 claim the peer lost goes offline", async () => {
+// Losing a route or its stream leaves the publisher's claim offline.
+test.each(["lost route", "stream FIN"] as const)("a lite-07 claim goes offline after %s", async (cause) => {
 	const { subscriber, announced, send } = await routedStream();
 	const room = Path.from("room");
 	await send({ status: "start", suffix: room, identity: Identity.parse("i"), claim: claimOf() });
 	expect(await announced.next()).toMatchObject({ prefix: room, kind: "start" });
-	await send({ status: "endedId", id: 0n, lost: true });
-	expect(await announced.next()).toMatchObject({ prefix: room, kind: "offline" });
-	announced.close();
-	subscriber.close();
-});
-
-// The peer finishing its stream is leaving: what it claimed was never withdrawn.
-test("a lite-07 peer finishing its stream takes its claims offline", async () => {
-	const { subscriber, announced, send } = await routedStream();
-	const room = Path.from("room");
-	await send({ status: "start", suffix: room, identity: Identity.parse("i"), claim: claimOf() });
-	expect(await announced.next()).toMatchObject({ prefix: room, kind: "start" });
-	subscriber.announceFinished();
+	if (cause === "lost route") await send({ status: "endedId", id: 0n, lost: true });
+	else subscriber.announceFinished();
 	expect(await announced.next()).toMatchObject({ prefix: room, kind: "offline" });
 	announced.close();
 	subscriber.close();

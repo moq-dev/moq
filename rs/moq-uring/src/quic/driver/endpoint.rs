@@ -466,6 +466,7 @@ impl Inner {
 			segment: transmit.segment_size.unwrap_or(transmit.size),
 			ecn: transmit.ecn.map(super::ecn_from_quic),
 			src_ip: transmit.local_ip,
+			payload: udp::Payload::Data,
 		};
 		if let Err(err) = tx.send(transmit) {
 			tracing::debug!(%err, "failed to send an endpoint response");

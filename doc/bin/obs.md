@@ -128,7 +128,7 @@ bandwidth, which takes kuic with BBR3.
 
 ## Set up from a web page
 
-[`@moq/obs`](/lib/js/api/obs) runs the steps above from a page through OBS's
+[`@moq/obs`](https://github.com/moq-dev/obs/tree/main/js) runs the steps above from a page through OBS's
 built-in WebSocket server (Tools > WebSocket Server Settings), with the
 password the user set there. It puts a MoQ relay, or an RTMP(S) server for a
 stock OBS, in a dedicated **MoQ** profile so the user's other profiles keep
@@ -165,19 +165,12 @@ moq --connect http://localhost:4443/anon --broadcast my-obs.hang transcode
 ## Install
 
 Prebuilt archives for macOS (Apple Silicon) and Windows (x64) are attached to
-each [`obs-moq` release](https://github.com/moq-dev/moq/releases?q=obs-moq).
+the [`obs-moq-v0.6.28` release](https://github.com/moq-dev/moq/releases/tag/obs-moq-v0.6.28).
 Extract into your OBS plugins directory. The archives are unsigned, so
-Gatekeeper and SmartScreen warn on first load. Linux builds from source:
-
-```bash
-nix develop .#obs
-just obs build
-```
-
-macOS and Windows source builds use `just obs setup && just obs build` with
-Xcode or Visual Studio 2022, plus Rust and
-[`uniffi-bindgen-cpp`](/lib/cpp/) to build the C++ package in-tree; see
-[`cpp/obs/`](https://github.com/moq-dev/moq/tree/main/cpp/obs).
+Gatekeeper and SmartScreen warn on first load. The plugin is developed in
+[`moq-dev/obs`](https://github.com/moq-dev/obs), alongside `@moq/obs` and the
+self-hosted `moq-ingest` RTMP(S) router; see its
+[plugin README](https://github.com/moq-dev/obs/tree/main/plugin) to build from source.
 
 ## Advanced settings
 
@@ -193,8 +186,8 @@ To decrypt a packet capture, turn on **TLS key log** here or in a MoQ Source's
 properties and start OBS with `SSLKEYLOGFILE` naming the file; the variable
 alone writes nothing, and the toggle without it fails the connection. Existing Unix log files must be private (mode 0600); files accessible to group or others are refused.
 
-The plugin is C++ over the [generated C++ bindings](/lib/cpp/) and ships with
-every moq-cpp release. Stopping finishes the tracks and drains for up to one
+The plugin is C++ over the [generated C++ bindings](/lib/cpp/) and is developed in
+[`moq-dev/obs`](https://github.com/moq-dev/obs). Stopping finishes the tracks and drains for up to one
 second. Lite-05 and newer, including the default lite-07, wait for the peer to receive the tails.
 
 If the relay closes the session for too many requests, reduce the broadcasts

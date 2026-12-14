@@ -16,11 +16,25 @@ use crate::{
 /// a producer modifies it. Cloning a consumer increments the consumer reference
 /// count. When the last consumer is dropped, the consumer-count waiters
 /// (e.g. [`Producer::poll_wanted_changed`](crate::Producer::poll_wanted_changed)) are notified.
+///
+/// The handle is `Send + Sync` exactly when `T: Send`.
+///
+/// ```compile_fail,E0277
+/// fn require_send<T: Send>() {}
+/// require_send::<kio::Consumer<std::rc::Rc<()>>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn require_sync<T: Sync>() {}
+/// require_sync::<kio::Consumer<std::rc::Rc<()>>>();
+/// ```
 #[derive(Debug)]
 pub struct Consumer<T> {
 	pub(crate) state: Arc<Channel<T>>,
 	pub(crate) counts: Arc<Counts>,
 }
+
+crate::channel::handle_traits!(Consumer { state, counts });
 
 /// Mint a consumer, or `None` if `only_open` and the channel has closed.
 ///

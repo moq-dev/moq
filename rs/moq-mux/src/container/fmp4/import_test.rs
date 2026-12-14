@@ -42,6 +42,7 @@ fn run_fmp4_passthrough(data: &[u8]) -> crate::catalog::hang::Catalog {
 }
 
 fn run_fmp4_with(data: &[u8], passthrough: bool) -> crate::catalog::hang::Catalog {
+	let _clock = crate::clock::mock();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 
@@ -55,6 +56,7 @@ fn run_fmp4_with(data: &[u8], passthrough: bool) -> crate::catalog::hang::Catalo
 }
 
 fn run_fmp4_select(data: &[u8], select: crate::select::Broadcast) -> crate::catalog::hang::Catalog {
+	let _clock = crate::clock::mock();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 
@@ -86,6 +88,7 @@ fn video_config(codec: mp4_atom::Codec) -> hang::catalog::VideoConfig {
 }
 
 fn video_config_result(codec: mp4_atom::Codec) -> crate::Result<hang::catalog::VideoConfig> {
+	let _clock = crate::clock::mock();
 	let (ftyp, mut moov) = decode_init(include_bytes!("test_data/bbb.mp4"));
 	let trak = moov
 		.trak
@@ -626,6 +629,7 @@ fn test_bbb_catalog() {
 
 #[test]
 fn aac_without_decoder_specific_info_is_rejected() {
+	let _clock = crate::clock::mock();
 	let data = include_bytes!("test_data/bbb.mp4");
 	let (ftyp, mut moov) = decode_init(data);
 
@@ -681,6 +685,7 @@ fn aac_decoder_specific_info_is_preserved() {
 
 #[test]
 fn dropping_import_retires_catalog_renditions() {
+	let _clock = crate::clock::mock();
 	let data = include_bytes!("test_data/bbb.mp4");
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
@@ -706,6 +711,7 @@ fn dropping_import_retires_catalog_renditions() {
 /// renditions, finished or not, so the catalog holds only the live generation's state.
 #[test]
 fn repeated_reinit_keeps_flat_state() {
+	let _clock = crate::clock::mock();
 	// The init segment and its complete fragments; the fixture ends on a truncated one.
 	let data = &include_bytes!("test_data/bbb.mp4")[..2035];
 	for passthrough in [false, true] {
@@ -801,7 +807,7 @@ async fn published(
 
 /// Unwrapping publishes exactly the samples a consumer would have decoded out of the passthrough
 /// fragments: the same bytes at the same presentation times, opening groups at the same samples.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn unwrapped_samples_match_the_passthrough_fragments() {
 	let [video, audio] = bbb_samples(false).await;
 	let [cmaf_video, cmaf_audio] = bbb_samples(true).await;
@@ -813,7 +819,7 @@ async fn unwrapped_samples_match_the_passthrough_fragments() {
 /// A fragment whose runs are separated by padding and by another track's run publishes each
 /// sample's own bytes at its own time, passthrough or unwrapped, whether a run's offset is explicit
 /// or continues the run before it, and whether its sizes come from the table or the tfhd defaults.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn separated_runs_keep_their_samples() {
 	let (init, (video_id, video_scale), (audio_id, audio_scale)) = bbb_init();
 	let video_tick = video_scale.as_u64() / 24;
@@ -941,6 +947,7 @@ async fn separated_runs_keep_their_samples() {
 /// A sample must own input bytes even when its size comes from a default.
 #[test]
 fn empty_samples_are_refused() {
+	let _clock = crate::clock::mock();
 	let (init, (video_id, timescale), _) = bbb_init();
 	for explicit in [false, true] {
 		let moof = mp4_atom::Moof {
@@ -995,6 +1002,7 @@ fn empty_samples_are_refused() {
 /// A file-relative base is explicitly unsupported on both input paths.
 #[test]
 fn absolute_sample_bases_are_refused() {
+	let _clock = crate::clock::mock();
 	let (init, (video_id, timescale), _) = bbb_init();
 	for base in [0, 1024, u64::MAX] {
 		let moof = mp4_atom::Moof {
@@ -1039,7 +1047,7 @@ fn absolute_sample_bases_are_refused() {
 /// A run pointing at bytes an earlier sample took is refused, passthrough or unwrapped, whether
 /// that sample is in the same track or another, rather than copying or publishing those bytes once
 /// per run: a moof of many such runs would multiply its mdat.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn shared_sample_bytes_are_refused() {
 	let (init, (video_id, video_scale), (audio_id, audio_scale)) = bbb_init();
 	let traf = |track_id, scale: moq_net::Timescale, runs| mp4_atom::Traf {
@@ -1106,7 +1114,7 @@ async fn shared_sample_bytes_are_refused() {
 /// An unwrapped sample presents at `tfdt + the durations before it + its composition offset`, so
 /// reordered (B-frame) samples keep decode order on the wire with their own presentation times,
 /// and only the sync sample opens a group.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn unwrapped_samples_present_at_their_composition_time() {
 	let (init, (video_id, video_scale), _) = bbb_init();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -1186,6 +1194,7 @@ async fn unwrapped_samples_present_at_their_composition_time() {
 /// are refused at the moof, before the keyframe scan or sample planning walks them.
 #[test]
 fn fieldless_runs_do_not_stall_the_segment_scan() {
+	let _clock = crate::clock::mock();
 	let (_, (video_id, video_scale), _) = bbb_init();
 	let init = bbb_init_with_edits(video_id, vec![media_edit(0)]);
 	let tick = video_scale.as_u64() / 24;
@@ -1270,7 +1279,7 @@ fn media_edit(media_time: u64) -> mp4_atom::ElstEntry {
 /// The edit list moves every sample to its presentation time and drops the samples before the
 /// edit, priming that fills a frame or straddles one, passthrough or unwrapped. The passthrough
 /// init loses the `edts`, so no consumer applies it a second time.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn audio_presents_from_its_edit() {
 	let (_, _, (audio_id, audio_scale)) = bbb_init();
 	let micros = |ticks: u64| u128::from(ticks) * 1_000_000 / u128::from(audio_scale.as_u64());
@@ -1386,7 +1395,7 @@ fn track_moof(track_id: u32, tick: u64, trafs: &[TrackRun]) -> Vec<u8> {
 /// The edit list drops the video samples before it and keeps every other one at its own
 /// presentation time and in decode order, passthrough or unwrapped. A dropped sync sample takes the
 /// samples decoding from it along, so the track resumes at the next one.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn video_drops_the_samples_before_its_edit() {
 	let (_, (video_id, video_scale), _) = bbb_init();
 	let tick = video_scale.as_u64() / 24;
@@ -1497,7 +1506,7 @@ async fn a_passthrough_group_ends_at_the_rewritten_fragment_reach() {
 /// A video track joined mid-GOP, at the start or after a `rejoin`, publishes nothing before its next
 /// sync sample, passthrough or unwrapped, even when that sample sits inside a fragment, so no group
 /// opens on a frame its decoder cannot use.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn video_joined_mid_gop_starts_at_a_sync_sample() {
 	let (_, (video_id, video_scale), _) = bbb_init();
 	let tick = video_scale.as_u64() / 24;
@@ -1550,7 +1559,7 @@ async fn video_joined_mid_gop_starts_at_a_sync_sample() {
 /// unwrapped: a sync sample that doesn't start after the newest sample continues the open group,
 /// a later one presenting at or before the groups before its own is dropped, and with no group open
 /// to continue, a sync sample at or before the newest is dropped with the samples decoding from it.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn video_groups_never_overlap() {
 	let (_, (video_id, video_scale), _) = bbb_init();
 	let tick = video_scale.as_u64() / 24;
@@ -1641,7 +1650,7 @@ async fn video_groups_never_overlap() {
 
 /// A segment's first moof carrying two runs of one audio track opens one group, not one per run,
 /// passthrough or unwrapped.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn audio_runs_in_one_moof_share_a_group() {
 	let (init, _, (audio_id, _)) = bbb_init();
 	let tick = 1024;
@@ -1673,7 +1682,7 @@ async fn audio_runs_in_one_moof_share_a_group() {
 /// restart when it dips below the latest group's start. Passed through, the fragment is stamped at
 /// its earliest presentation time, which would take its group's timestamps backwards, so it is
 /// refused.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn video_continuing_keeps_a_leading_picture_below_its_start() {
 	let (_, (video_id, video_scale), _) = bbb_init();
 	let tick = video_scale.as_u64() / 24;
@@ -1718,7 +1727,7 @@ async fn video_continuing_keeps_a_leading_picture_below_its_start() {
 /// A leading picture dropped for presenting with the group before takes the sync sample's later
 /// leading pictures along, since they may reference it, passthrough or unwrapped: the pictures
 /// presenting after the sync sample never do, so they publish.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn video_drops_the_leading_pictures_after_a_dropped_one() {
 	let (_, (video_id, video_scale), _) = bbb_init();
 	let tick = video_scale.as_u64() / 24;
@@ -1754,7 +1763,7 @@ async fn video_drops_the_leading_pictures_after_a_dropped_one() {
 /// In a source without `styp`, a video keyframe that continues the open group at a segment
 /// boundary still rolls the segment, so the next keyframe starts another and audio rolls with it,
 /// passthrough or unwrapped.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn continuing_keyframe_rolls_the_segment() {
 	let (_, (video_id, video_scale), (audio_id, _)) = bbb_init();
 	let tick = video_scale.as_u64() / 24;
@@ -1938,7 +1947,7 @@ fn test_vp9_catalog() {
 /// `catalog::Producer` publishes both the hang (`catalog.json`) and MSF (`catalog`)
 /// catalog tracks, so subscribing to the MSF one and decoding via `MsfConsumer`
 /// exercises the full unified pipeline (hang -> MSF JSON on the wire -> hang).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_msf_catalog_roundtrip() {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	// Take the consumer before adding tracks; track() is called after the
@@ -2281,6 +2290,7 @@ fn opus_dops_surround_round_trips() {
 /// whose OpusHead carries a demixing matrix, and a family 1 table past its 8 channels.
 #[test]
 fn opus_dops_mapping_the_head_cannot_describe_is_refused() {
+	let _clock = crate::clock::mock();
 	let (_, init) = opus_init(48_000);
 	let cases = [
 		(
@@ -2381,7 +2391,7 @@ fn drain_group_frames(consumer: &mut moq_net::track::Subscriber) -> Vec<usize> {
 /// sample a sync sample, so keying the group off the keyframe bit made audio's unit a fragment
 /// while video's stayed a segment. The two tracks then disagreed on where segments fell, which is
 /// what an HLS/DASH export needs them to agree on, and LL-HLS parts have no consistent unit at all.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn segmented_source_groups_per_segment() {
 	for passthrough in [false, true] {
 		segmented_source_groups_per_segment_in(passthrough).await;
@@ -2438,7 +2448,7 @@ async fn segmented_source_groups_per_segment_in(passthrough: bool) {
 
 /// Each declared segment is one group per track, rather than audio grouping per fragment, and the
 /// join interval is measured from those groups whether or not the import passes fragments through.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn segmented_source_writes_one_group_per_segment() {
 	for passthrough in [false, true] {
 		segmented_source_writes_one_group_per_segment_in(passthrough).await;
@@ -2554,7 +2564,7 @@ async fn groups_with_skew(video_offset_us: i64, passthrough: bool) -> (Vec<u64>,
 }
 
 /// Video's IDR lands 20ms AFTER audio's first sample of the segment, the normal interleave.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn audio_leading_video_still_indexes_one_group_each() {
 	let expected = vec![0, 1, 2];
 	for passthrough in [false, true] {
@@ -2566,7 +2576,7 @@ async fn audio_leading_video_still_indexes_one_group_each() {
 }
 
 /// Video's IDR lands 20ms BEFORE audio's first sample, the other side of the same skew.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn audio_lagging_video_still_indexes_one_group_each() {
 	let expected = vec![0, 1, 2];
 	for passthrough in [false, true] {
@@ -2585,7 +2595,7 @@ async fn audio_lagging_video_still_indexes_one_group_each() {
 /// second boundary. A keyframe is always a legal segment start, so it is the honest fallback.
 /// Sub-segment IDRs may therefore split a declared segment into several groups, which is
 /// harmless: a timeline range spans as many groups as the segment needs.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_single_leading_styp_still_segments_on_keyframes() {
 	for passthrough in [false, true] {
 		a_single_leading_styp_still_segments_on_keyframes_in(passthrough).await;
@@ -2645,7 +2655,7 @@ async fn a_single_leading_styp_still_segments_on_keyframes_in(passthrough: bool)
 /// Unwrapped video drops samples until its first sync sample, so its segment opens there, not on
 /// the skipped fragment. Counting the skipped fragment as opened rolled the next keyframe into a
 /// second segment, leaving audio one group ahead of video for the rest of the stream.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_mid_gop_join_keeps_tracks_on_the_same_groups() {
 	for passthrough in [false, true] {
 		a_mid_gop_join_keeps_tracks_on_the_same_groups_in(passthrough).await;
@@ -2738,6 +2748,7 @@ fn audio_fragment(base_media_decode_time: u64, duration: u32, size: u32) -> Vec<
 /// the collision.
 #[test]
 fn non_advancing_fragment_decode_time_is_rejected() {
+	let _clock = crate::clock::mock();
 	let data = include_bytes!("test_data/bbb.mp4");
 	let (ftyp, moov) = decode_init(data);
 	let mut init = Vec::new();
@@ -2772,6 +2783,7 @@ fn non_advancing_fragment_decode_time_is_rejected() {
 
 #[test]
 fn rejected_fragment_keeps_the_first_error() {
+	let _clock = crate::clock::mock();
 	let (ftyp, moov) = decode_init(include_bytes!("test_data/bbb.mp4"));
 	let mut init = Vec::new();
 	ftyp.encode(&mut init).unwrap();
@@ -2831,6 +2843,7 @@ fn fragment_jitter_never_shrinks() {
 }
 
 fn fragment_jitter_never_shrinks_in(passthrough: bool) {
+	let _clock = crate::clock::mock();
 	let (ftyp, moov) = decode_init(include_bytes!("test_data/bbb.mp4"));
 	let mut init = Vec::new();
 	ftyp.encode(&mut init).unwrap();
@@ -2881,6 +2894,7 @@ fn fragment_jitter_never_shrinks_in(passthrough: bool) {
 
 #[test]
 fn fragment_jitter_uses_sample_endpoints() {
+	let _clock = crate::clock::mock();
 	for (samples, expected) in [
 		(vec![(Some(882), 0), (Some(4410), 0)], 120),
 		(vec![(Some(441), 0), (Some(4410), -441)], 100),
@@ -3005,7 +3019,7 @@ async fn import_session(chunks: &[Vec<u8>]) -> Imported {
 /// A feed an hour into its own decode timeline publishes that hour verbatim (the `tfdt` a
 /// decoder reads is untouched), and the catalog clock maps its first fragment to the arrival
 /// time, so a playlist names each segment's wall time.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn import_publishes_decode_times_on_an_arrival_clock() {
 	let start = 3_600_000_000;
 	let import = import_session(&[live_session(start, 20)]).await;
@@ -3114,20 +3128,20 @@ async fn join_after(earlier: Earlier, start_us: u64) {
 }
 
 /// A data track registered first fixes the clock; a feed an hour in still lands at now.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_import_joins_a_data_tracks_clock() {
 	join_after(Earlier::Data, 3_600_000_000).await;
 }
 
 /// A capture that took the clock first keeps it; a feed at zero lands on its timeline rather than
 /// stepping it back ten seconds.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_import_joins_a_captures_clock() {
 	join_after(Earlier::Capture, 0).await;
 }
 
 /// A `with_clock` catalog is fixed from the start, so even the first import shifts onto it.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_import_shifts_onto_an_explicit_clock() {
 	let (init, _, _) = bbb_init();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -3152,7 +3166,7 @@ async fn an_import_shifts_onto_an_explicit_clock() {
 
 /// A source whose decode times restart is a new epoch: the import refuses the rewind rather than
 /// re-anchoring it forward, keeping everything published before it.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn import_refuses_a_restart() {
 	let import = import_session(&[live_session(5_000_000, 20), live_session(0, 20)]).await;
 	let err = import.refused.expect("the restart is refused");
@@ -3172,7 +3186,7 @@ async fn import_refuses_a_restart() {
 
 /// The catalog is first published at the first fragment, carrying the clock that fragment
 /// anchors, rather than at the moov on a provisional clock a copy-once reader would keep.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn first_catalog_carries_the_anchored_clock() {
 	let (init, _, _) = bbb_init();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -3199,6 +3213,7 @@ async fn first_catalog_carries_the_anchored_clock() {
 /// A second moov is refused before the first fragment too, while the reservation is still held.
 #[test]
 fn a_second_moov_is_refused() {
+	let _clock = crate::clock::mock();
 	let (init, _, _) = bbb_init();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
@@ -3214,7 +3229,7 @@ fn a_second_moov_is_refused() {
 
 /// A moov with every track deselected releases its reservation at once, since no fragment will
 /// ever anchor. It declares no track, so the catalog stays unpublished until one is listed.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_moov_with_nothing_selected_releases_its_reservation() {
 	let (init, _, _) = bbb_init();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -3244,7 +3259,7 @@ async fn a_moov_with_nothing_selected_releases_its_reservation() {
 
 /// The catalog waits for a selected track's fragment: a deselected track's fragment is skipped,
 /// so it doesn't release the reservation even when it arrives first.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_deselected_fragment_does_not_publish() {
 	use crate::select::{Broadcast, Video};
 
@@ -3269,7 +3284,7 @@ async fn a_deselected_fragment_does_not_publish() {
 /// The importer resolves sample flags the way every CMAF reader does, so a fragment opening on a
 /// sync sample rolls a group even when its flags are left to `tfhd` or `trex`, or say nothing.
 /// The fragments it passes through then decode against its catalog init to the same samples.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn imports_the_sample_defaults_fixtures() {
 	for passthrough in [false, true] {
 		imports_the_sample_defaults_fixtures_in(passthrough).await;
@@ -3359,6 +3374,7 @@ async fn imports_the_sample_defaults_fixtures_in(passthrough: bool) {
 
 #[test]
 fn an_unknown_subtitle_track_does_not_refuse_supported_media() {
+	let _clock = crate::clock::mock();
 	use mp4_atom::{DecodeMaybe, Encode};
 	let mut cursor = std::io::Cursor::new(include_bytes!("test_data/bbb.mp4"));
 	let mut input = Vec::new();
@@ -3492,6 +3508,7 @@ async fn webvtt_samples_become_timed_text_with_source_metadata() {
 
 #[test]
 fn malformed_webvtt_samples_are_refused() {
+	let _clock = crate::clock::mock();
 	let payl = subtitle_box(b"payl", b"hello");
 	let mut duplicate = payl.clone();
 	duplicate.extend_from_slice(&payl);
@@ -3514,6 +3531,7 @@ fn malformed_webvtt_samples_are_refused() {
 
 #[test]
 fn empty_and_multiple_webvtt_cues_are_supported() {
+	let _clock = crate::clock::mock();
 	let cue = subtitle_box(b"vttc", &subtitle_box(b"payl", b"hello"));
 	let mut multiple = cue.clone();
 	multiple.extend(cue);
@@ -3532,6 +3550,7 @@ fn empty_and_multiple_webvtt_cues_are_supported() {
 /// any of its bytes arrive, and later input stays refused.
 #[test]
 fn oversized_text_sample_is_refused_before_staging() {
+	let _clock = crate::clock::mock();
 	let size = super::MAX_HELD_BYTES + 1;
 	let moof = mp4_atom::Moof {
 		mfhd: mp4_atom::Mfhd { sequence_number: 1 },
@@ -3617,6 +3636,7 @@ async fn webvtt_kind_and_lone_cr_terminators() {
 /// A text fragment may not start inside the decode span of the previous fragment's samples.
 #[test]
 fn webvtt_fragment_overlapping_previous_samples_is_refused() {
+	let _clock = crate::clock::mock();
 	let cue = subtitle_box(b"vttc", &subtitle_box(b"payl", b"hello"));
 	for (start, valid) in [(1500, false), (2000, true)] {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -3634,6 +3654,7 @@ fn webvtt_fragment_overlapping_previous_samples_is_refused() {
 #[test]
 #[tracing_test::traced_test]
 fn emsg_metadata_drops_warn_once() {
+	let _clock = crate::clock::mock();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 	let mut import = super::Import::new(broadcast, catalog.reserve());
@@ -3741,6 +3762,7 @@ async fn webvtt_vtta_preserves_comments_in_sample_order() {
 
 #[test]
 fn malformed_webvtt_origins_and_comments_are_refused() {
+	let _clock = crate::clock::mock();
 	let mut duplicate = subtitle_box(b"ctim", b"00:00:10.000");
 	duplicate.extend(subtitle_box(b"ctim", b"00:00:10.000"));
 	duplicate.extend(subtitle_box(b"payl", b"text"));
@@ -3860,6 +3882,7 @@ async fn ttml_follows_a_shifted_source_clock() {
 /// An `stpp` entry naming another XML namespace, or carrying image subsamples, skips only its track.
 #[test]
 fn unsupported_stpp_tracks_are_skipped() {
+	let _clock = crate::clock::mock();
 	for (namespace, mime) in [("urn:example:not-ttml", ""), ("http://www.w3.org/ns/ttml", "image/png")] {
 		let mut input = ttml_init(namespace, mime, 1000);
 		input.extend(webvtt_fragment(0, &[TTML.as_bytes().to_vec()], 1000));
@@ -3875,6 +3898,7 @@ fn unsupported_stpp_tracks_are_skipped() {
 /// A document the profile refuses fails the import instead of publishing as TTML.
 #[test]
 fn ttml_documents_outside_the_profile_are_refused() {
+	let _clock = crate::clock::mock();
 	for document in [
 		r#"<tt xmlns="urn:example:not-ttml"/>"#,
 		r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttp="http://www.w3.org/ns/ttml#parameter" ttp:timeBase="smpte"/>"#,

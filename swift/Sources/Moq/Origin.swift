@@ -236,8 +236,8 @@ public final class OriginConsumer: Sendable {
         Following(try ffi.follow(path: path, identity: identity))
     }
 
-    /// Request a broadcast by path, resolving one stream as soon as it can be
-    /// served through the best announced route covering it: an announced broadcast on this
+    /// Unless pinned, a request waits for covering sessions' initial announcements.
+    /// It resolves one stream through the best route covering the path: a broadcast on this
     /// origin, a route a session announced (served on demand by that session), or a dynamic
     /// handler on the origin, or an error if nothing can serve it. Unlike `follow`, this
     /// does not wait for a future announcement. Pass an `identity` to refuse any other stream.

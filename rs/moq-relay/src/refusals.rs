@@ -7,6 +7,16 @@ use moq_net::{
 	stats::{Registry, Tier},
 };
 
+/// LAN membership puts the proof in the path itself, even on failed admission.
+pub(crate) fn endpoint(request: &moq_auth::Request) -> moq_net::stats::Endpoint {
+	let path = if crate::cluster::Cluster::is_lan_path(&request.path) {
+		"/.cluster"
+	} else {
+		&request.path
+	};
+	moq_net::stats::Endpoint::new(path, request.transport.as_str())
+}
+
 impl From<&auth::Error> for RefusalKind {
 	// Exhaustive on purpose: a new `auth::Error` variant must pick its reason here.
 	fn from(err: &auth::Error) -> Self {
@@ -17,7 +27,7 @@ impl From<&auth::Error> for RefusalKind {
 				_ => RefusalKind::Refused,
 			},
 			auth::Error::Unavailable(_) => RefusalKind::Unavailable,
-			auth::Error::Forbidden(_) => RefusalKind::Forbidden,
+			auth::Error::Forbidden(_) | auth::Error::Unenforced { .. } => RefusalKind::Forbidden,
 			auth::Error::Request(_) => RefusalKind::Request,
 		}
 	}
@@ -53,29 +63,31 @@ impl Refusals {
 			Self::default()
 		}
 	}
-	pub(crate) fn record(&self, reason: RefusalKind) {
+	pub(crate) fn record(&self, reason: RefusalKind, request: &moq_auth::Request) {
 		self.registry
 			.tier(Tier::default())
-			.refuse(moq_net::stats::Refusal::new(Path::empty(), reason));
+			.refuse(moq_net::stats::Refusal::new(Path::empty(), reason).with_endpoint(endpoint(request)));
 	}
-	pub(crate) fn record_auth(&self, err: &auth::Error) {
-		if let auth::Error::Refused(refusal) = err
-			&& self.attributed
-		{
-			// A refusal only counts: one naming a tier or root too long for a path counts
-			// under the default instead.
-			let tier = crate::configured_tier(refusal.tier.clone()).unwrap_or_default();
-			let root = refusal
-				.root
-				.as_deref()
-				.and_then(|root| Path::new(root).ok())
-				.unwrap_or_default();
-			self.registry
-				.tier(tier)
-				.refuse(moq_net::stats::Refusal::new(root, err.into()));
-		} else {
-			self.record(err.into());
+	pub(crate) fn record_auth(&self, err: &auth::Error, request: &moq_auth::Request) {
+		// The decider's root, or a refused grant's own label, names the stats entry.
+		let (tier, label) = match err {
+			auth::Error::Refused(refusal) => (&refusal.tier, &refusal.root),
+			auth::Error::Unenforced { tier, label, .. } => (tier, label),
+			_ => return self.record(err.into(), request),
+		};
+		if !self.attributed {
+			return self.record(err.into(), request);
 		}
+		// A refusal only counts: one naming a tier or label invalid as a path counts
+		// under the default instead.
+		let tier = crate::configured_tier(tier.clone()).unwrap_or_default();
+		let label = label
+			.as_deref()
+			.and_then(|label| Path::new(label).ok())
+			.unwrap_or_default();
+		self.registry
+			.tier(tier)
+			.refuse(moq_net::stats::Refusal::new(label, err.into()).with_endpoint(endpoint(request)));
 	}
 	pub(crate) fn snapshot(&self) -> moq_net::stats::Refusals {
 		let mut counts = moq_net::stats::Refusals::default();
@@ -110,7 +122,7 @@ mod tests {
 					refusal.root = root.map(str::to_owned);
 					refusal.tier = tier.map(str::to_owned);
 					let error = auth::Error::Refused(refusal);
-					refusals.record_auth(&error);
+					refusals.record_auth(&error, &moq_auth::Request::new("test", moq_auth::Transport::Quic, "/"));
 				}
 			}
 		}
@@ -138,7 +150,10 @@ mod tests {
 			let mut refusal = moq_auth::Refusal::default();
 			refusal.root = Some(format!("tenant-{index}"));
 			refusal.tier = Some(format!("tier-{index}"));
-			refusals.record_auth(&auth::Error::Refused(refusal));
+			refusals.record_auth(
+				&auth::Error::Refused(refusal),
+				&moq_auth::Request::new("test", moq_auth::Transport::Quic, "/"),
+			);
 		}
 		assert_eq!(refusals.registry.snapshot().sessions().len(), 1);
 		assert_eq!(refusals.count(RefusalKind::Refused), 64);

@@ -17,8 +17,10 @@ slots, discarded packet spaces free their buffers, and `prev_path` is boxed. In 
 server connection's heap went from 17.8 KB to 6.2 KB and its inline
 `Connection` from 8,240 B to 7,712 B.
 
-What remains is the Initial and Handshake `PacketSpace`s, 800 B each, inline
-in `Conn::spaces` (`rs/kuic/src/connection/mod.rs`) for the connection's whole life. Move them behind a
+What remains is the Initial and Handshake spaces, inline for the connection's
+whole life: each level's `PacketSpace` (368 B) in `Conn::spaces`
+(`rs/kuic/src/connection/mod.rs`), and path 0's `NumberSpace`s (432 B each)
+in `Path::spaces`, the one-path route's `[NumberSpace; 3]`. Move them behind a
 box that is freed once both are discarded. That means auditing the ~90
 `spaces[...]` index sites that can name a discarded space, since any site the
 audit misses becomes a panic a peer can trigger. One way to do it: a `Spaces`
@@ -27,10 +29,9 @@ writes cannot reach one by construction. The audit runs the `fuzz` connection
 target over the state machine before the PR is ready, so a missed site shows
 as a crash there rather than in production.
 
-The connection is now `Conn<R: Route>` (`rs/kuic/src/connection/mod.rs`),
-and the layout test in `rs/kuic/src/connection/route.rs` holds the one-path
-route to a size ceiling, so this change lowers that ceiling to the size it
-measures.
+Measure the production and test layouts before and after the change with
+the command in [Routes](/rs/kuic/README.md#routes). Report the inline
+savings separately from the heap allocations that remain after the handshake.
 
 The maintainer chose (2026-11-28) to do this as its own work after the 0.22.0
 cut, not in #9827 and not dropped.
@@ -45,12 +46,6 @@ The rest of the profile's items stay: the current and next 1-RTT keys
 waits table (entries live only while a waiter is), and `kongest::Lost`
 (only a temporary `Vec` in `detect_lost_packets`; nothing keeps one).
 
-## Waiting
-
-- moq-dev/moq: the `0.22.0` release ships; the maintainer deferred this work past
-  the cut. Check that the cut merged into `release`: `git show
-  origin/release:rs/moq-net/Cargo.toml` reads `version = "0.22.0"` or later.
-
 ## Related
 
-- [kuic's packet-number spaces live on the path](/quest/m3/quic-multipath/number-spaces.md) - splits `spaces.rs` into `PacketSpace` and `NumberSpace`, and [the multipath protocol](/quest/m3/quic-multipath/core.md) then puts per-path spaces behind the route with the handshake pair boxed on path 0: the same seam, so whichever lands second builds on the first's type
+- [kuic moves a negotiated connection onto the many-path route](https://github.com/moq-dev/moq/pull/11208) - puts the many-path route's spaces behind `Route::Spaces` with the handshake pair boxed on path 0 (`NumberSpaces::end_handshake`, which the one-path route leaves a no-op): the same seam, so whichever lands second builds on the first's type

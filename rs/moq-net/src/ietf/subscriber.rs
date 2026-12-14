@@ -684,10 +684,12 @@ impl RangeWriter {
 			Ok(()) => Self::close_group(&mut self.current),
 			Err(err) => {
 				if let Some((_, Some(producer))) = self.current.take() {
-					let _ = match evicted {
-						true => producer.abort_local(err.clone()),
-						false => producer.abort(err.clone()),
-					};
+					match evicted {
+						true => producer.evict(),
+						false => {
+							let _ = producer.abort(err.clone());
+						}
+					}
 				}
 				Err(err)
 			}
@@ -1183,9 +1185,10 @@ pub(super) struct Subscriber {
 	draining: crate::goaway::Draining,
 	// Our grant: a subscription it stops covering is cancelled.
 	auth: crate::auth::Link,
-	// Namespaces the peer may have announced at once (`session::Limits::announces`), and
-	// tracks it lists to us.
+	// Namespaces the peer may have announced at once (`session::Limits::announces`).
 	pub(super) announces: crate::session::Slots,
+	// Tracks SUBSCRIBE_TRACKS lists to us at once (`session::Limits::tracks`).
+	pub(super) tracks: crate::session::Slots,
 	// What SUBSCRIBE_TRACKS lists of the peer's tracks.
 	listings: Lock<tracks::Listings>,
 }
@@ -1298,6 +1301,7 @@ impl Subscriber {
 			draining,
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
+			tracks: Default::default(),
 			listings: Default::default(),
 			validity: Default::default(),
 		}
@@ -2995,7 +2999,7 @@ impl Subscriber {
 			Entry::Vacant(entry) => {
 				// moq-transport carries no identity, so each namespace the peer advertises anew
 				// is a stream of its own, even one it advertised before on this session.
-				route.identity = Some(crate::Identity::minted());
+				route.identity = Some(crate::identity::minted());
 				let adverts = vec![(id, route.clone())];
 				// A late arrival on a dying connection can't take over as primary.
 				route.draining = self.draining.is_set();
@@ -3360,10 +3364,8 @@ impl kio::Task for RunRoute {
 				source.close();
 			}
 
-			let mut this = this.clone();
-			this.validity = handlers.tracks.validity().clone();
 			self.broadcasts
-				.push(RunBroadcast::new(this, requested, source, handlers, route));
+				.push(RunBroadcast::new(this.clone(), requested, source, handlers, route));
 		}
 	}
 }
@@ -3371,7 +3373,7 @@ impl kio::Task for RunRoute {
 /// Serves one minted source's track requests, taken through its `broadcast` handler,
 /// until it closes: its namespace is retracted (`route` closes), the peer stops
 /// selecting its identity, nothing holds it any more, or the session dies.
-struct RunBroadcast {
+pub(super) struct RunBroadcast {
 	datagrams: broadcast::DatagramRequests,
 	this: Subscriber,
 	path: Path,
@@ -3387,13 +3389,14 @@ struct RunBroadcast {
 }
 
 impl RunBroadcast {
-	fn new(
-		this: Subscriber,
+	pub(super) fn new(
+		mut this: Subscriber,
 		path: Path,
 		source: crate::model::broadcast::SourceGuard,
 		handlers: crate::model::broadcast::SourceHandlers,
 		route: Option<kio::Consumer<()>>,
 	) -> Self {
+		this.validity = handlers.tracks.validity().clone();
 		let lister = std::sync::Arc::new(handlers.lister);
 		Self {
 			this,
@@ -3407,6 +3410,11 @@ impl RunBroadcast {
 			listening: None,
 			draining: false,
 		}
+	}
+
+	/// Close this broadcast's source when the session ends.
+	pub(super) fn close_source(&self) {
+		self.source.close();
 	}
 
 	/// The next track requested of the source, or `None` once the session is gone.
@@ -3559,6 +3567,47 @@ impl RunSubscribe {
 			group_fetches: TaskSet::owned(),
 			step: RunStep::Admit(Some(request)),
 		}
+	}
+}
+
+impl Drop for RunSubscribe {
+	fn drop(&mut self) {
+		// Until setup hands the request to State, a session abort cannot find
+		// it there. In particular, opening a stream may still be waiting for credit.
+		let request = match &mut self.step {
+			RunStep::Admit(request) => {
+				let Some(request) = request.take() else { return };
+				request
+			}
+			RunStep::Subscribe(once) => {
+				let target = match std::mem::replace(&mut once.step, OnceStep::Done) {
+					OnceStep::Adopt { target, .. } | OnceStep::Open { target, .. } | OnceStep::Write { target, .. } => {
+						target
+					}
+					_ => return,
+				};
+				let Target::Request(request) = target else { return };
+				request
+			}
+			RunStep::Status(TrackStatus {
+				step: StatusStep::Learn(status),
+				..
+			}) => match std::mem::replace(&mut status.step, LearnStep::Done) {
+				LearnStep::Open { asked, .. }
+				| LearnStep::Response { asked, .. }
+				| LearnStep::Answered { asked, .. }
+				| LearnStep::Fetching { asked, .. } => asked.request,
+				_ => return,
+			},
+			_ => return,
+		};
+		let err = self
+			.this
+			.session
+			.closing()
+			.cause(crate::Version::ietf(self.this.version))
+			.unwrap_or(Error::Session(SessionError::Cancel));
+		request.reject(err);
 	}
 }
 
@@ -4647,7 +4696,8 @@ impl SubscribeOnce {
 			_ => None,
 		};
 		if let Some(staged) = staged {
-			staged.commit();
+			// `track`, a clone, keeps the committed track open.
+			let _ = staged.commit();
 		}
 		{
 			let mut state = this.state.lock();
@@ -6507,10 +6557,12 @@ impl RecvGroup {
 			// The peer reset the stream, the transport failed, or the track went away.
 			Err(err) => {
 				tracing::debug!(%err, group = %producer.key, "group error");
-				let _ = match stream.evicted() {
-					true => producer.abort_local(err),
-					false => producer.abort(err),
-				};
+				match stream.evicted() {
+					true => producer.evict(),
+					false => {
+						let _ = producer.abort(err);
+					}
+				}
 				Ok(())
 			}
 			Ok(Ended::Group) => {
@@ -7120,10 +7172,12 @@ impl RunFill {
 				if let Some((_, _, producer)) = self.head.take() {
 					// The transport evicting the stream here is this side's cache policy, not the
 					// peer's reset.
-					let _ = match stream.evicted() {
-						true => producer.abort_local(err.clone()),
-						false => producer.abort(err.clone()),
-					};
+					match stream.evicted() {
+						true => producer.evict(),
+						false => {
+							let _ = producer.abort(err.clone());
+						}
+					}
 				}
 				Err(err)
 			}
@@ -8417,7 +8471,7 @@ impl FetchPayloadRecv {
 		if let Err(err) = read {
 			// The peer's reset unless the transport evicted the stream here.
 			match stream.evicted() {
-				true => frame.abort_with(err.clone()),
+				true => frame.evict(),
 				false => frame.abort_received(err.clone()),
 			}
 			return Poll::Ready(Err(err));
@@ -8838,7 +8892,7 @@ impl GroupIngest {
 							// generic `Dropped`; the peer's reset unless the transport
 							// evicted the stream here.
 							match reader.evicted() {
-								true => frame.abort_with(err.clone()),
+								true => frame.evict(),
 								false => frame.abort_received(err.clone()),
 							}
 							return Poll::Ready(Err(err));

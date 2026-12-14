@@ -17,6 +17,8 @@ use moq_relay::sim::Net;
 
 use crate::memory;
 
+mod churn;
+
 /// Long enough that only a hang reaches it; simulated time skips straight there.
 const TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -27,35 +29,42 @@ const SETTLE: Duration = Duration::from_secs(5);
 const TENANT: &str = "tenant-a";
 
 /// A lite-07 relay named `name`, dialing `connect`, admitting dials as [`admit`] grants them.
-async fn relay(net: &Net, name: &str, connect: Vec<Peer>) -> cluster::Cluster {
+///
+/// Its stats count what it serves, so a test can read its subscriptions per broadcast with
+/// [`subscriptions`].
+pub(super) async fn relay(net: &Net, name: &str, connect: Vec<Peer>) -> cluster::Cluster {
 	let mut dial = moq_tokio::connect::Config::default();
 	dial.version = vec!["moq-lite-07".parse().unwrap()];
 	let mut options = net.options(name, &[]);
 	options.config.connect = connect;
+	options.stats.enabled = true;
+	options.stats.node = Some(name.to_string());
 	let cluster = memory::start(memory::spawn_cluster(options), dial).await;
 	drop(net.relay(name, &cluster, &admit(name), &shutdown::Observer::disabled()));
 	cluster
 }
 
 /// What a relay grants a dial at each path: `/peer` the whole tree, `/tenant` the tenant's
-/// root, `/team` only its `team` subtree, and `/scoped` the tenant's prefix from the root.
-/// Each is a cluster peer.
+/// root, `/team` only its `team` subtree, and `/scoped` the tenant's prefix from the root,
+/// each as a cluster peer; and `/viewer` the tenant's root as a client.
 fn admit(name: &str) -> moq_relay::auth::Auth {
 	let (auth, mut admissions) = moq_relay::auth::Auth::embedded(name);
 	drop(kio::clock::sim::spawn(async move {
 		let mut leases = Vec::new();
 		while let Some(admission) = admissions.next().await {
 			let prefixes = |prefix: &str| -> moq_auth::Prefixes { [prefix.parse().unwrap()].into_iter().collect() };
-			let (root, prefixes) = match admission.request.path.as_str() {
-				"/peer" => ("", moq_auth::Prefixes::all()),
-				"/tenant" => (TENANT, moq_auth::Prefixes::all()),
-				"/team" => (TENANT, prefixes("team")),
-				"/scoped" => ("", prefixes(TENANT)),
+			let peer = Some(moq_auth::Link::Peer);
+			let (root, prefixes, link) = match admission.request.path.as_str() {
+				"/peer" => ("", moq_auth::Prefixes::all(), peer),
+				"/tenant" => (TENANT, moq_auth::Prefixes::all(), peer),
+				"/team" => (TENANT, prefixes("team"), peer),
+				"/scoped" => ("", prefixes(TENANT), peer),
+				"/viewer" => (TENANT, moq_auth::Prefixes::all(), None),
 				path => panic!("unexpected dial at {path}"),
 			};
 			let mut grant = moq_auth::Grant::new(prefixes.clone(), prefixes);
 			grant.root = Some(root.to_string());
-			grant.link = Some(moq_auth::Link::Peer);
+			grant.link = link;
 			let (lease, consumer) = moq_auth::lease::Producer::new(grant);
 			admission.grant(consumer);
 			leases.push(lease);
@@ -70,18 +79,18 @@ fn at(net: &Net, name: &str, path: &str) -> Peer {
 }
 
 /// A CDN uplink: marked upstream and rooted at the tenant, admitted at `/tenant`.
-fn uplink(net: &Net, cdn: &str) -> Peer {
+pub(super) fn uplink(net: &Net, cdn: &str) -> Peer {
 	at(net, cdn, "tenant").with_upstream(true).with_root(TENANT)
 }
 
 /// A local peer, admitted at `/peer`.
-fn lan(net: &Net, peer: &str) -> Peer {
+pub(super) fn lan(net: &Net, peer: &str) -> Peer {
 	at(net, peer, "peer")
 }
 
 /// A broadcast at `path` on `origin`, writing a group every 100 ms so a reader attaching at
 /// any point gets one. Dropping it ends the broadcast.
-struct Publisher {
+pub(super) struct Publisher {
 	_route: origin::Route,
 	writer: kio::clock::sim::JoinHandle<()>,
 }
@@ -92,7 +101,7 @@ impl Drop for Publisher {
 	}
 }
 
-fn publish(origin: &origin::Producer, path: &str) -> Publisher {
+pub(super) fn publish(origin: &origin::Producer, path: &str) -> Publisher {
 	let route = origin.route(path, Default::default()).expect("publish");
 	let track = route
 		.broadcast()
@@ -197,6 +206,39 @@ async fn routes(origin: &origin::Producer, path: &str) -> bool {
 	kio::clock::sleep(SETTLE).await;
 	let mut changes = origin.consume().routes();
 	std::iter::from_fn(|| changes.try_next()).any(|event| event.announce.prefix.as_str() == path)
+}
+
+/// The subscriptions `cluster` currently serves `path`'s tracks to, over every session.
+pub(super) fn subscriptions(cluster: &cluster::Cluster, path: &str) -> u64 {
+	let mut report = moq_net::stats::Report::default();
+	cluster.stats.report(&mut report, kio::clock::now());
+	report
+		.traffic
+		.iter()
+		.filter(|entry| entry.path.as_str() == path)
+		.map(|entry| entry.publisher.active_subscriptions())
+		.sum()
+}
+
+/// A lite-07 client dialing from `from`, as many viewers as share that host.
+pub(super) fn client(net: &Net, from: &str) -> moq_tokio::Client {
+	let mut config = moq_tokio::connect::Config::default();
+	config.version = vec!["moq-lite-07".parse().unwrap()];
+	net.client(from, config).with_reconnect(false)
+}
+
+/// A session of `client` with `relay` at `/viewer`, landing the routes it learns in `origin`.
+pub(super) async fn viewer(
+	net: &Net,
+	client: &moq_tokio::Client,
+	relay: &str,
+	origin: origin::Producer,
+) -> moq_tokio::Connection {
+	let url = url::Url::parse(&format!("{}viewer", net.url(relay))).unwrap();
+	kio::clock::timeout(TIMEOUT, client.clone().with_subscriber(origin).connect(url))
+		.await
+		.unwrap_or_else(|_| panic!("a viewer never connected to {relay}"))
+		.unwrap_or_else(|err| panic!("a viewer failed to connect to {relay}: {err}"))
 }
 
 /// One outbound session carries the tenant's broadcasts both ways, with no dial into the
@@ -527,5 +569,82 @@ fn a_restarted_local_relay_is_a_new_instance() {
 		);
 		read(&cdn.origin, "tenant-a/cam").await;
 		steady_reader.next().await;
+	});
+}
+
+/// A client keeps its CDN session while it consumes over a better local connection: the CDN
+/// serves the broadcast's track once, to the local relay, and never to the client as well.
+/// The same holds once the client moves onto the local connection mid-read: its direct
+/// subscription at the CDN is released rather than left unused beside the local relay's.
+#[test]
+fn a_retained_cdn_session_leaves_no_duplicate_demand() {
+	memory::run(|| async {
+		let net = Net::new();
+		let cdn = relay(&net, "cdn", vec![]).await;
+		let local = relay(&net, "local", vec![uplink(&net, "cdn")]).await;
+		let _live = publish(&cdn.origin, "tenant-a/live");
+		let _cam = publish(&local.origin, "tenant-a/cam");
+
+		// The CDN session is the fallback: ranked below the local one, though a hop shorter.
+		let client = moq_relay::sim::origin();
+		let fallback = client.clone().with_priority(origin::Priority::new(-1));
+		let dialer = self::client(&net, "client");
+		let cdn_session = viewer(&net, &dialer, "cdn", fallback).await;
+		let mut reader = Reader::new(&client, "live").await;
+		reader.next().await;
+		kio::clock::sleep(SETTLE).await;
+		assert_eq!(subscriptions(&cdn, "tenant-a/live"), 1, "the CDN serves the client");
+		assert_eq!(
+			subscriptions(&local, "tenant-a/live"),
+			0,
+			"nothing reads it locally yet"
+		);
+
+		// The local connection comes up and wins; the reader moves onto it without a restart.
+		let _local_session = viewer(&net, &dialer, "local", client.clone()).await;
+		for _ in 0..(SETTLE.as_millis() / 100) {
+			reader.next().await;
+		}
+		assert!(
+			cdn_session.connected(),
+			"the CDN session closed instead of staying the fallback"
+		);
+		assert_eq!(subscriptions(&local, "tenant-a/live"), 1, "the client reads locally");
+		assert_eq!(
+			subscriptions(&cdn, "tenant-a/live"),
+			1,
+			"the CDN kept the client's direct subscription beside the local relay's"
+		);
+
+		// A second reader on the client joins the local subscription, and a local broadcast
+		// never reaches the CDN as demand at all. Both stay open through the checks, so
+		// demand either briefly opened would still show.
+		let mut second = Reader::new(&client, "live").await;
+		second.next().await;
+		let mut cam = Reader::new(&client, "cam").await;
+		cam.next().await;
+		kio::clock::sleep(SETTLE).await;
+		reader.next().await;
+		second.next().await;
+		cam.next().await;
+		assert!(
+			cdn_session.connected(),
+			"the CDN session closed instead of staying the fallback"
+		);
+		assert_eq!(
+			subscriptions(&local, "tenant-a/live"),
+			1,
+			"a second reader added demand at the local relay"
+		);
+		assert_eq!(
+			subscriptions(&cdn, "tenant-a/live"),
+			1,
+			"a second reader reached the CDN"
+		);
+		assert_eq!(
+			subscriptions(&cdn, "tenant-a/cam"),
+			0,
+			"a local read went through the CDN"
+		);
 	});
 }

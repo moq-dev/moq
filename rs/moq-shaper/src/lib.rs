@@ -34,6 +34,8 @@ use std::{
 
 #[cfg(any(test, feature = "test"))]
 pub mod ingress;
+#[cfg(any(test, feature = "test"))]
+use ingress::Watch;
 
 #[cfg(test)]
 mod mem;
@@ -414,6 +416,9 @@ impl From<Config> for Setup {
 pub struct Counters {
 	/// Datagrams received.
 	pub packets: u64,
+	/// Bytes of the datagrams received: UDP payload, so every transport header above UDP.
+	/// Left out of the text line, which `test/audio-quality` parses.
+	pub bytes: u64,
 	/// Datagrams dropped by `loss`.
 	pub lost: u64,
 	/// Datagrams dropped because the rate limit's queue was full.
@@ -543,6 +548,21 @@ impl Shaper {
 		anyhow::ensure!(profile.rate.is_some(), "an ingress burst needs a rate limit");
 		anyhow::ensure!(options.steps.is_empty(), "an ingress burst needs a fixed rate profile");
 		self.ingress[index].arm()
+	}
+
+	/// Hold every datagram leaving in `direction` until the returned [`ingress::Hold`] drops.
+	///
+	/// Datagrams still arrive and are treated meanwhile; on release, each leaves at its
+	/// departure time, at once if already due, in order. Holding one way while the other
+	/// flows lets a test see what a peer did before it hears the reply, such as a sender
+	/// before the acknowledgments of what it sent.
+	#[cfg(any(test, feature = "test"))]
+	pub fn hold(&self, direction: ingress::Direction) -> ingress::Hold {
+		let index = match direction {
+			ingress::Direction::Up => UP,
+			ingress::Direction::Down => DOWN,
+		};
+		self.ingress[index].gate.hold()
 	}
 
 	/// Take the path down both ways until the returned [`Outage`] drops.
@@ -682,6 +702,7 @@ const DOWN: usize = 1;
 #[derive(Default)]
 struct Tally {
 	packets: AtomicU64,
+	bytes: AtomicU64,
 	lost: AtomicU64,
 	overflowed: AtomicU64,
 	throttled: AtomicU64,
@@ -706,6 +727,7 @@ impl Tally {
 	fn snapshot(&self) -> Counters {
 		Counters {
 			packets: self.packets.load(Ordering::Relaxed),
+			bytes: self.bytes.load(Ordering::Relaxed),
 			lost: self.lost.load(Ordering::Relaxed),
 			overflowed: self.overflowed.load(Ordering::Relaxed),
 			throttled: self.throttled.load(Ordering::Relaxed),
@@ -805,6 +827,7 @@ async fn run(
 			}
 		};
 		let datagram = buf[..size].to_vec();
+		tally[UP].bytes.fetch_add(size as u64, Ordering::Relaxed);
 		let mut up = flow.up.lock().expect("link poisoned");
 		up.push(now, datagram, &flow.upstream, to, &tally[UP]);
 	}
@@ -832,7 +855,11 @@ fn link(
 		_ => (&setup.config.down, &setup.down),
 	};
 	let (queue, queued) = mpsc::unbounded_channel();
-	tasks.spawn(deliver(queued, options.batch, tally.clone(), direction));
+	#[cfg(any(test, feature = "test"))]
+	let gate = ingress[direction].gate.watch();
+	#[cfg(not(any(test, feature = "test")))]
+	let gate = Watch;
+	tasks.spawn(deliver(queued, options.batch, tally.clone(), direction, gate));
 	let stream = 2 * flow + direction as u64;
 	let link = Link::new(profile, options, setup.config.seed, stream, start, queue);
 	#[cfg(any(test, feature = "test"))]
@@ -879,6 +906,7 @@ async fn reply(
 			continue;
 		}
 		let datagram = buf[..size].to_vec();
+		tally[DOWN].bytes.fetch_add(size as u64, Ordering::Relaxed);
 		let mut down = link.lock().expect("link poisoned");
 		down.push(Instant::now(), datagram, &listen, client, &tally[DOWN]);
 	}
@@ -897,13 +925,29 @@ async fn recv(socket: &UdpSocket, buf: &mut [u8]) -> std::io::Result<(usize, Soc
 	}
 }
 
+/// Without the `test` feature, nothing holds a direction.
+#[cfg(not(any(test, feature = "test")))]
+struct Watch;
+
+#[cfg(not(any(test, feature = "test")))]
+impl Watch {
+	fn held(&self) -> bool {
+		false
+	}
+
+	async fn changed(&mut self) {
+		std::future::pending::<()>().await
+	}
+}
+
 /// Send each treated datagram at its departure time, after its batch if the
-/// link has one.
+/// link has one, and not while `gate` holds the direction.
 async fn deliver(
 	mut queue: mpsc::UnboundedReceiver<Parcel>,
 	batch: Option<Batch>,
 	tally: Arc<[Tally; 2]>,
 	direction: usize,
+	mut gate: Watch,
 ) -> anyhow::Result<()> {
 	// Ordered by departure, then by arrival, so ties keep their order.
 	let mut pending = BinaryHeap::<Reverse<(Instant, u64)>>::new();
@@ -913,7 +957,8 @@ async fn deliver(
 	let mut ready = Vec::new();
 
 	loop {
-		let next = pending.peek().map(|Reverse((at, _))| *at);
+		// A held direction waits for its release, not for what is due.
+		let next = pending.peek().filter(|_| !gate.held()).map(|Reverse((at, _))| *at);
 		let wake = next.into_iter().chain(held.closes).min();
 		tokio::select! {
 			item = queue.recv() => {
@@ -924,6 +969,7 @@ async fn deliver(
 					None => ready.push(parcel),
 				}
 			}
+			() = gate.changed() => {}
 			_ = kio::clock::sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() => {
 				// The window closes a batch that never filled.
 				if let Some(closes) = held.closes.filter(|&closes| closes <= Instant::now()) {
@@ -940,7 +986,7 @@ async fn deliver(
 		// Whatever is due leaves now. The timer rounds up to the next
 		// millisecond, which would delay even a datagram given no delay.
 		let now = Instant::now();
-		while let Some(&Reverse((at, id))) = pending.peek() {
+		while let Some(&Reverse((at, id))) = pending.peek().filter(|_| !gate.held()) {
 			if at > now {
 				break;
 			}
@@ -1555,6 +1601,65 @@ mod tests {
 		drop(outage);
 		let got = round_trip(&client, 10).await;
 		assert_eq!(got, (0..10).collect::<Vec<_>>(), "the restored path lost datagrams");
+	}
+
+	/// On the paused clock, which the in-memory sockets keep from moving while a datagram is
+	/// in flight, so a quiet window passes only once everything sent was handled.
+	#[tokio::test(start_paused = true)]
+	async fn a_held_direction_delivers_in_order_on_release() {
+		const TIMEOUT: Duration = Duration::from_secs(10);
+		const QUIET: Duration = Duration::from_millis(50);
+
+		/// The next `count` numbered datagrams.
+		async fn receive(client: &UdpSocket, count: u32) -> Vec<u32> {
+			let mut got = Vec::new();
+			let mut buf = [0u8; 4];
+			for _ in 0..count {
+				kio::clock::timeout(TIMEOUT, client.recv(&mut buf))
+					.await
+					.expect("an echo timed out")
+					.unwrap();
+				got.push(u32::from_be_bytes(buf));
+			}
+			got
+		}
+
+		/// Anything that arrives within [`QUIET`].
+		async fn leaked(client: &UdpSocket) -> Option<u32> {
+			let mut buf = [0u8; 4];
+			let leaked = kio::clock::timeout(QUIET, client.recv(&mut buf)).await.ok()?;
+			leaked.unwrap();
+			Some(u32::from_be_bytes(buf))
+		}
+
+		let (shaper, client) = setup(1, Profile::default(), Profile::default()).await;
+		let hold = shaper.hold(ingress::Direction::Down);
+		for i in 0..10u32 {
+			client.send(&i.to_be_bytes()).await.unwrap();
+		}
+		assert_eq!(leaked(&client).await, None, "a held direction delivered");
+		let stats = shaper.stats();
+		assert_eq!(
+			(stats.up.packets, stats.down.packets),
+			(10, 10),
+			"a hold still treats what arrives: {stats}"
+		);
+
+		// A second hold keeps the direction held past the first's release.
+		let again = shaper.hold(ingress::Direction::Down);
+		drop(hold);
+		assert_eq!(leaked(&client).await, None, "released under a second hold");
+		drop(again);
+		assert_eq!(
+			receive(&client, 10).await,
+			(0..10).collect::<Vec<_>>(),
+			"the release lost or reordered datagrams"
+		);
+		for i in 0..5u32 {
+			client.send(&i.to_be_bytes()).await.unwrap();
+		}
+		assert_eq!(receive(&client, 5).await, (0..5).collect::<Vec<_>>());
+		assert_eq!(leaked(&client).await, None, "the release duplicated datagrams");
 	}
 
 	#[tokio::test(start_paused = true)]

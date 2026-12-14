@@ -18,6 +18,7 @@ connection (its encoder already running) or B's exit: the relay's and the
 player's 300 ms announcement holds, five loopback round trips at QUIC's 1 ms
 timer granularity, one 20 ms Opus frame, the 50 ms playback delay, the
 monitor's 20 ms latency, and two judge windows, since one may straddle the
-switch. Cold start only has a hang guard. The `pulse` rows of the
+switch. Cold start only has a hang guard. Each player must open its audio output
+once: switches reuse it, and a transient backend error must not rebuild it. The `pulse` rows of the
 [audio quality lane](../audio-quality/README.md#native-rows) grade the same
 player on the same device against budgets.

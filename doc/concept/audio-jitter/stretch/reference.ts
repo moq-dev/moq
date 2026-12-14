@@ -20,6 +20,7 @@ const GAIN = 500;
 export interface Inputs {
 	lag: number;
 	depth: number;
+	trough: number;
 	bound: number;
 	read: number;
 }
@@ -40,7 +41,7 @@ function hop(rate: number): number {
 }
 
 /** The decision rule, read straight off the document. */
-export function decide(rate: number, { lag, depth, bound, read }: Inputs): Decision {
+export function decide(rate: number, { lag, depth, trough, bound, read }: Inputs): Decision {
 	if (bound <= 0) return HOLD;
 	const h = hop(rate);
 	const cushion = 2 * h + read;
@@ -50,7 +51,7 @@ export function decide(rate: number, { lag, depth, bound, read }: Inputs): Decis
 	}
 	if (Math.abs(lag) <= least) return HOLD;
 	const pace = Math.min(Math.max((lag * 1000) / (rate * GAIN), -CAP), CAP);
-	if (lag > 0) return { pace, low: least, high: Math.floor(Math.min(lag + least, depth - cushion)), urgent: false };
+	if (lag > 0) return { pace, low: least, high: Math.floor(Math.min(lag + least, trough - cushion)), urgent: false };
 	return { pace, low: Math.ceil(lag - least), high: -least, urgent: false };
 }
 
@@ -102,7 +103,14 @@ export function play(
 					low = Math.max(low, Math.ceil(owed) - h);
 					high = Math.min(high, Math.floor(owed) + h);
 				}
-				shift = search(low, high, sign);
+				// Distances from zero: the near end gives way to a hop short of the far end, no nearer than
+				// half of it or half a hop, and a splice that is not urgent waits until the far end reaches a hop.
+				let near = sign > 0 ? low : -high;
+				const far = sign > 0 ? high : -low;
+				if (near <= far && (decision.urgent || far >= h)) {
+					near = Math.min(near, Math.max(far - h, Math.min(Math.floor(h / 2), Math.ceil(far / 2))));
+					shift = sign > 0 ? search(near, far, sign) : search(-far, -near, sign);
+				}
 				if (shift !== 0) {
 					owed = clamp(owed - shift, -span, span);
 					allowance -= Math.abs(shift);

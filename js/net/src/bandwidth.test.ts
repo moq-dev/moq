@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { Signal } from "@moq/signals";
-import { Allocator, allocate, Plan, Viewers, type Want } from "./bandwidth.ts";
+import { Allocator, allocate, audience, Plan, Viewers, type Want } from "./bandwidth.ts";
+import { hooks } from "./internal.ts";
 import { Producer as TrackProducer } from "./track.ts";
 import { Observed } from "./util/observed.ts";
 
@@ -492,3 +493,144 @@ function settled(): Promise<void> {
 		channel.port2.postMessage(null);
 	});
 }
+
+/** A session allocator dividing `rate`, its audience adopted the way a connection's is. */
+function connection(rate: number | undefined) {
+	const estimate = new Signal<number | undefined>(rate);
+	const allocator = new Allocator(estimate);
+	return { estimate, allocator, audience: audience(allocator) };
+}
+
+test("a connection counts only its own readers", () => {
+	const mine = connection(6_000_000);
+	const theirs = connection(6_000_000);
+
+	const watchedTrack = track(VIDEO);
+	hooks.subscribeIn(watchedTrack, undefined, mine.audience);
+	const watched = mine.allocator.reserve(watchedTrack.demand(), 6_000_000);
+
+	// Read through the other connection only, so it claims nothing from this one.
+	const elsewhereTrack = track(VIDEO);
+	hooks.subscribeIn(elsewhereTrack, undefined, theirs.audience);
+	const elsewhere = mine.allocator.reserve(elsewhereTrack.demand(), 6_000_000);
+
+	expect(watched.peek()).toBe(6_000_000);
+	expect(watched.rate.peek()).toBe(6_000_000);
+	// What it would get back were it read here too.
+	expect(elsewhere.peek()).toBe(3_000_000);
+
+	// A local reader belongs to no connection.
+	elsewhereTrack.subscribe();
+	expect(watched.peek()).toBe(6_000_000);
+
+	hooks.subscribeIn(elsewhereTrack, undefined, mine.audience);
+	expect(watched.peek()).toBe(3_000_000);
+	expect(elsewhere.peek()).toBe(3_000_000);
+
+	mine.allocator.close();
+	theirs.allocator.close();
+});
+
+test("a connection's reader leaving wakes its siblings", async () => {
+	const mine = connection(4_000_000);
+
+	const firstTrack = track(VIDEO);
+	hooks.subscribeIn(firstTrack, undefined, mine.audience);
+	const first = mine.allocator.reserve(firstTrack.demand(), 4_000_000);
+
+	const secondTrack = track(VIDEO);
+	const reader = hooks.subscribeIn(secondTrack, undefined, mine.audience);
+	// A local reader keeps the track wanted after the connection's leaves.
+	secondTrack.subscribe();
+	mine.allocator.reserve(secondTrack.demand(), 4_000_000);
+	expect(first.peek()).toBe(2_000_000);
+
+	const next = first.rate.changed();
+	reader.close();
+	expect(await next).toBe(4_000_000);
+
+	mine.allocator.close();
+});
+
+test("lowest follows the lowest reading connection", async () => {
+	const primary = connection(2_000_000);
+	const backup = connection(5_000_000);
+	const lowest = Allocator.lowest([primary.allocator, backup.allocator]);
+
+	const producer = track(VIDEO);
+	const reservation = lowest.reserve(producer.demand(), 10_000_000);
+	// Read nowhere, it reports the lowest slice it would get back.
+	expect(reservation.peek()).toBe(2_000_000);
+
+	const fromPrimary = hooks.subscribeIn(producer, undefined, primary.audience);
+	hooks.subscribeIn(producer, undefined, backup.audience);
+	expect(reservation.peek()).toBe(2_000_000);
+	expect(reservation.rate.peek()).toBe(2_000_000);
+
+	// The primary's readers left: its slice no longer caps the sender.
+	let next = reservation.rate.changed();
+	fromPrimary.close();
+	expect(await next).toBe(5_000_000);
+	expect(reservation.peek()).toBe(5_000_000);
+
+	next = reservation.rate.changed();
+	hooks.subscribeIn(producer, undefined, primary.audience);
+	expect(await next).toBe(2_000_000);
+
+	// Losing the primary hands the sender the backup's slice rather than stranding it.
+	next = reservation.rate.changed();
+	primary.allocator.close();
+	expect(await next).toBe(5_000_000);
+	expect(reservation.peek()).toBe(5_000_000);
+
+	reservation.close();
+	expect(reservation.peek()).toBeUndefined();
+	expect(backup.allocator.reserve(track(VIDEO).demand(), 1).peek()).toBe(1);
+	backup.allocator.close();
+});
+
+test("lowest holds while its only reader has no estimate", () => {
+	const primary = connection(undefined);
+	const backup = connection(5_000_000);
+	const lowest = Allocator.lowest([primary.allocator, backup.allocator]);
+
+	const producer = track(VIDEO);
+	const reservation = lowest.reserve(producer.demand(), 10_000_000);
+	expect(reservation.peek()).toBe(5_000_000);
+
+	// Not the idle backup's would-be slice: the connection carrying the track has no estimate.
+	hooks.subscribeIn(producer, undefined, primary.audience);
+	expect(reservation.peek()).toBeUndefined();
+
+	reservation.close();
+	primary.allocator.close();
+	backup.allocator.close();
+});
+
+test("lowest claims on every connection and releases them all", () => {
+	const left = connection(4_000_000);
+	const right = connection(4_000_000);
+	// A connection passed twice claims once.
+	const lowest = Allocator.lowest([Allocator.lowest([left.allocator]), right.allocator, left.allocator]);
+
+	const sibling = track(VIDEO);
+	hooks.subscribeIn(sibling, undefined, left.audience);
+	const alone = left.allocator.reserve(sibling.demand(), 4_000_000);
+
+	const producer = track(VIDEO);
+	hooks.subscribeIn(producer, undefined, left.audience);
+	const reservation = lowest.reserve(producer.demand(), 4_000_000);
+	expect(alone.peek()).toBe(2_000_000);
+	expect(reservation.peek()).toBe(2_000_000);
+
+	reservation.update(1_000_000);
+	expect(alone.peek()).toBe(3_000_000);
+	expect(reservation.peek()).toBe(1_000_000);
+
+	reservation.close();
+	expect(alone.peek()).toBe(4_000_000);
+
+	expect(() => Allocator.lowest([{ reserve: () => reservation }])).toThrow(TypeError);
+	left.allocator.close();
+	right.allocator.close();
+});

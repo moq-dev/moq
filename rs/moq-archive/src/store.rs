@@ -32,15 +32,21 @@ impl<T: ObjectStore> Store<T> {
 		&self.prefix
 	}
 
-	/// Write a track's `.info` with `mode`. A create accepts an existing object with the same
-	/// parsed properties, and refuses one in another format version with [`Error::Version`].
-	pub(crate) async fn put_info(&self, track: &str, info: &Info, mode: PutMode) -> Result<()> {
+	/// Write a track's `.info` with `mode`, returning the bytes stored and whether this wrote
+	/// them. A create accepts an existing object with the same parsed properties, and refuses one
+	/// in another format version with [`Error::Version`].
+	pub(crate) async fn put_info(&self, track: &str, info: &Info, mode: PutMode) -> Result<(Bytes, bool)> {
 		let path = self.info_path(track)?;
 		let bytes = info.encode()?;
-		match self.inner.put_opts(&path, PutPayload::from(bytes), mode.into()).await {
-			Ok(_) => Ok(()),
+		match self
+			.inner
+			.put_opts(&path, PutPayload::from(bytes.clone()), mode.into())
+			.await
+		{
+			Ok(_) => Ok((bytes, true)),
 			Err(object_store::Error::AlreadyExists { .. }) => {
-				let existing = Info::decode(&self.get_bytes(&path).await?)?;
+				let stored = self.get_bytes(&path).await?;
+				let existing = Info::decode(&stored)?;
 				if existing.priority != info.priority {
 					return Err(Error::Priority {
 						existing: existing.priority,
@@ -53,7 +59,7 @@ impl<T: ObjectStore> Store<T> {
 						intended: info.timescale,
 					});
 				}
-				Ok(())
+				Ok((stored, false))
 			}
 			Err(err) => Err(err.into()),
 		}

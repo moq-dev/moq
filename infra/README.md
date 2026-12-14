@@ -8,11 +8,12 @@ infrastructure.
 | `infra/apt` | `apt.moq.dev`   | `apt-moq-dev`   | Debian/Ubuntu package repository        |
 | `infra/rpm` | `rpm.moq.dev`   | `rpm-moq-dev`   | Fedora/RHEL package repository          |
 | `infra/moq-sh` | `moq.sh`     |                 | The `moq` installer script              |
-| `infra/mbx` |                 | `mbx-moq-dev` (B2) | Private Rust build cache for CI      |
+| `infra/mbx` |                 | `mbx-moq-dev` (B2) | Retired Rust build cache; CI uses Kixel Quest's shared one |
 | `infra/nix` | `nix.moq.dev`   | `nix-moq-dev`, `nix-ci-moq-dev` (B2) | Nix binary cache   |
 | `infra/corpus` | `corpus.moq.dev` | `corpus-moq-dev`, `corpus-private-moq-dev` | Video-quality corpus |
 | `infra/go`  | `go.moq.dev`    | `go-moq-dev`    | Go module proxy for `moq.dev/moq-ffi`   |
 | `infra/maven` | `maven.moq.dev` | `maven-moq-dev` (B2) | Maven repository for `dev.moq` Kotlin |
+|             | `git.moq.dev`   | `pages-moq-dev` (B2) | Nightly report history behind the GitHub Pages site |
 
 Each worker is a standalone bun package with a `wrangler.jsonc` and a
 small TypeScript handler. The apt, rpm, and go workers proxy GETs out of the R2
@@ -21,8 +22,7 @@ file kind, and the nix worker does the same across its two private Backblaze
 B2 buckets, signing each read. The
 moq.sh worker serves `install.sh` from its bundle at every path, with the
 newest `moq-cli` release filled in as the default version.
-`infra/mbx` has no Worker: CI reaches its Backblaze B2 bucket directly
-through mbx's S3 client. `infra/maven` has none either: Cloudflare proxies its
+`infra/mbx` has no Worker: it only holds the retired `mbx-moq-dev` bucket's lifecycle rules. `infra/maven` has none either: Cloudflare proxies its
 public B2 bucket, rewriting each path onto the bucket's download URL. `infra/corpus` has none either: R2 serves the open bucket on its custom
 domain, and CI reads the private one over S3.
 
@@ -44,12 +44,11 @@ the DNS record on first deploy.
 
 moq.sh also deploys from CI (`.github/workflows/moq-sh.yml`): on a push to
 `release` that touches `infra/moq-sh/`, and after every `moq-cli` release.
-Its `CLOUDFLARE_API_TOKEN` secret has the account-wide Workers Editor role,
-which can update an existing worker but not create one or change its route.
-So the first deploy, and any change to the custom domain, runs by hand under a
-maintainer's `wrangler login`. Whether Editor alone passes wrangler's
-custom-domain check on every deploy is unproven until the first `release`
-run; [the deploy quest](../quest/m3/release/moq-sh-deploy.md) tracks it.
+Its `CLOUDFLARE_API_TOKEN` secret holds account Workers Scripts Write and
+Account Settings Read, plus Workers Routes Write on the `moq.sh` zone, which
+`wrangler deploy` needs to check the custom domain on every deploy. That can
+update the existing worker but not create one, so a new worker's first deploy
+runs by hand under a maintainer's `wrangler login`.
 
 ## Write credentials
 
@@ -63,12 +62,12 @@ names the Environment, and a branch that is not on the list fails to start it.
 | `bot` | `main`, `release`, `moq-ffi-v*` | The moq-bot key (`APP_CLIENT_ID`, `APP_PRIVATE_KEY`) alone |
 | `publish` | `release`, `libmoq-v*`, `moq-cli-v*`, `moq-ffi-v*`, `moq-gst-v*`, `moq-relay-v*` | Registry, signing, and deploy credentials, and the moq-bot key for jobs that also need one of those |
 | `alert` | `main` | `DISCORD_WEBHOOK`, for `alert.yml`'s failure posts |
-| `cache-write` | `main`, binary release tags | The mbx and Nix cache write keys ([below](#bootstrapping-the-rust-build-cache)) |
+| `cache-write` | `main`, binary release tags | The Nix cache write keys ([below](#bootstrapping-the-nix-cache)) |
 | `corpus` | `main` | The private corpus's read key ([below](#bootstrapping-the-video-corpus)) |
 | `npm` | `release` | Nothing; npm's trusted publisher names it |
 | `pypi` | `main`, `release`, `moq-ffi-v*` | Nothing; PyPI's trusted publisher names it |
 | `pub.dev` | `moq-dart-v*`, `moq-ffi-v*` | Nothing; pub.dev's automated publishing names it |
-| `github-pages` | `main` | Nothing |
+| `github-pages` | `main` | The Pages bucket's write key ([below](#the-pages-report-bucket)) |
 
 `workflow_run`, schedule, and default dispatch jobs run as `main`, so no job
 that names `publish` runs that way: a tag's own run calls its publishers as
@@ -79,7 +78,7 @@ the release tags.
 A job that needs only the moq-bot key, such as Dependabot's, names `bot`; the merge queue's
 build holds no secrets, and the queue watcher runs on the maintainer's host, outside Actions. A job that also runs dry on other refs names the Environment
 only when it publishes, as in `environment: ${{ github.ref_type == 'tag' &&
-'publish' || '' }}`. Read-only secrets, such as the mbx read key, stay at the
+'publish' || '' }}`. Read-only secrets stay at the
 repository level, unless what they read is private.
 
 A tag policy only helps if the tag itself is protected, so the `release tags`
@@ -178,90 +177,21 @@ key, one daemon per base: it comments on each PR the queue drops, runs the
 Codex fixer, and re-enqueues the result.
 See [`CONTRIBUTING.md`](../CONTRIBUTING.md#landing-gate) for requesting a landing.
 
-## Bootstrapping the Rust build cache
+## The Rust build cache
 
-`.github/actions/rust-cache` points mbx at the private `mbx-moq-dev` bucket
-in Backblaze B2 (`us-east-005`), namespaced per runner OS and architecture.
-Hosted jobs on `main` write what they compile. The merge queue's self-hosted
-build uses its persistent local store and has no B2 credentials.
-Other hosted jobs, such as Nightly's Gate, only read.
+`.github/actions/rust-cache` points hosted jobs at Kixel Quest's shared public
+mbx bucket (`mbx-public` in Backblaze B2), namespaced per runner OS and
+architecture, through `kixel-ai/quest`'s `setup-mbx` action with `auth: oidc`.
+The job trades its GitHub OIDC token at `kixel.quest` for a short-lived key,
+so a hosted job grants `id-token: write` and this repository holds no cache
+key. Kixel Quest picks the mode: a push or schedule on protected `main` writes,
+and every other run reads, including a dispatch on any branch and every
+`release` run. A job that must not publish, such as Nightly's Gate, passes
+`write: false`. The merge queue's self-hosted build uses its persistent local
+store and needs no key.
 
-The write key is what enforces that: it lives in a GitHub Environment that
-only those refs can deploy to, and each writer job names that Environment only
-when it runs on one of them. mbx on its own trusts only a push to a protected
-branch, which leaves out Nightly's schedule, so the action sets
-`MBX_REMOTE_TRUST_WRITES` for writers and the Environment is the only boundary.
-
-All of this runs once and is done.
-
-1. **Create the bucket** in the B2 web console (Buckets -> Create a Bucket):
-   `mbx-moq-dev`, private, with the default SSE-B2 encryption and no object
-   lock.
-
-2. **Create two application keys** in the console (Application Keys -> Add a
-   New Application Key), both restricted to `mbx-moq-dev`. Each shows its
-   keyID and applicationKey once:
-
-   - `mbx-read`: **Read Only**.
-   - `mbx-write`: **Read and Write**, which also lets it set the bucket's
-     lifecycle rules.
-
-   Then apply `lifecycle.json` with `mbx-write` (or any key that may update
-   the bucket). The console's lifecycle form cannot cancel unfinished large
-   files, so use the recipe. Read the key silently, so it stays out of shell
-   history:
-
-   ```bash
-   read -rp 'keyID: ' B2_APPLICATION_KEY_ID
-   read -rsp 'applicationKey: ' B2_APPLICATION_KEY; echo
-   B2_APPLICATION_KEY_ID=$B2_APPLICATION_KEY_ID B2_APPLICATION_KEY=$B2_APPLICATION_KEY \
-     just infra mbx lifecycle
-   unset B2_APPLICATION_KEY_ID B2_APPLICATION_KEY
-   ```
-
-   `lifecycle.json` hides every object 30 days after upload, deletes hidden
-   versions a day later, and cancels large-file uploads left unfinished for a
-   day. A restore never refreshes an object, so a result still in use
-   expires too; the next writer that misses it compiles and uploads it again.
-   Without conditional writes, a writer that re-uploads an object B2 still
-   holds writes a new version, which restarts its 30 days.
-
-3. **Create the `cache-write` Environment**, deployable from `main` and the
-   protected release tags configured below.
-   A protected-branches policy would admit `release` as
-   well, so name the branches instead:
-
-   ```bash
-   gh api -X PUT repos/moq-dev/moq/environments/cache-write --input - <<'EOF'
-   {"deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true}}
-   EOF
-   gh api -X POST repos/moq-dev/moq/environments/cache-write/deployment-branch-policies \
-     -f name=main -f type=branch
-   ```
-
-   The merge queue's `gh-readonly-queue/{main,release}/*` builds get no policy: they run
-   on the self-hosted runner and never deploy `cache-write`.
-
-4. **Store the keys under the same two names at both levels.** An Environment
-   secret shadows a repository secret of the same name, so writers get the
-   write key and every other job the read key, all through one pair of names.
-   Each key goes straight from the console into its secret, with no other
-   copy: to rotate one, create a new key, replace the secret, then delete the
-   old key.
-
-   ```bash
-   # mbx-write, readable only by jobs in the cache-write Environment
-   gh secret set MBX_B2_ACCESS_KEY_ID --env cache-write --repo moq-dev/moq
-   gh secret set MBX_B2_SECRET_ACCESS_KEY --env cache-write --repo moq-dev/moq
-
-   # mbx-read, for every other job
-   gh secret set MBX_B2_ACCESS_KEY_ID --repo moq-dev/moq
-   gh secret set MBX_B2_SECRET_ACCESS_KEY --repo moq-dev/moq
-   ```
-
-Without the repository secrets, readers warn and build cold. A writer without
-its key fails rather than publish nothing, and so does a key the bucket
-refuses, in any job.
+Nothing here reads the old `mbx-moq-dev` bucket or the `MBX_B2_*` secrets;
+[retire-infra-nix](../quest/0.22.0/ci/retire-infra-nix.md) deletes them.
 
 ## Rotating the signing key
 
@@ -296,8 +226,8 @@ gh workflow run rpm-repo.yml --ref release -f tag=moq-relay-v1.2.3
 
 `nix.moq.dev` serves two buckets as one binary cache. `nix-moq-dev` holds
 released packages, pushed by `release-nix.yml` on a release tag, and never
-expires. `nix-ci-moq-dev` holds the dev shells `cache.yml` pushes after every
-merge to `main`, for x86 Linux, ARM Linux, and ARM macOS. It publishes the full
+expires. `nix-ci-moq-dev` holds the dev shells `cache-warm.yml` pushes after each
+merge to `main` that changes their inputs, for x86 Linux, ARM Linux, and ARM macOS. It publishes the full
 build closure from `nix develop --profile`, uploading only missing paths, plus
 `moq-libav`, its wasm build, and its downloaded sources, which `bun install`
 builds outside the dev shell. An independent x86 Linux job builds and pushes
@@ -320,6 +250,15 @@ commit, the one Smoke pins, therefore substitutes in full while `main` keeps
 merging; older commits' paths still expire. `flake.nix` sets `fallback = true` because
 that expiry can remove a path before one that depends on it.
 
+The dev-shell matrix is its own workflow, `cache-warm.yml`: it runs only for a
+push that changed its inputs (the `paths` list there) or a dispatch, and keeps
+one active and one pending run per runner. The runtime job stays in `cache.yml`
+and runs on every push, so a `cache.yml` run's success still means its runtime
+closures are published. A push that skips the matrix refreshes no dev-shell
+paths, and a refresh restarts only objects already a week old, so after 7 to 14
+days without a change to its inputs they expire; the next such push or a
+dispatch of Cache warm republishes them.
+
 Both buckets live in Backblaze B2's `us-east-005` region. They are private:
 the Worker signs each read (SigV4) with the bucket's read-only key, so nobody
 can list them or download from B2 directly, where egress is billed; egress to
@@ -328,14 +267,19 @@ refresh, and counts the CI bucket's 14 days from the newest; both buckets
 delete a superseded or expired version a day later.
 
 The Worker logs a read B2 answers with a 5xx or 429, or never answers, and
-treats it as a miss: the other bucket can still serve the path, and otherwise
-the 404 is non-cacheable so Nix builds from source. A 401 or 403, a rejected
-key, fails the request; the account sets no storage or download cap (Caps &
-Alerts), which would otherwise also answer 403. Any other refusal, such as a
-key too long, is a plain miss. A body that fails after it starts streaming
-resumes with a ranged read guarded by the first response's etag (a few times,
-then the stream errors), since a reset connection makes Nix disable the whole
-cache for a minute.
+treats it as inconclusive: the other bucket can still serve the path, and
+otherwise the answer is a non-cacheable 503 with `Retry-After`, since Nix
+caches a 404 narinfo as missing for an hour whatever `Cache-Control` says.
+Nix retries the 503 and, with `fallback = true` (which `flake.nix` sets),
+builds from source. A 401 or 403 fails the request only when its S3 code is
+`SignatureDoesNotMatch` or `InvalidAccessKeyId`, a rejected key; B2 answers a
+reached cap (Caps & Alerts) with `AccessDenied`, so any other refusal is
+inconclusive too. Any other answer, such as a key too long, is a plain 404. A
+body that fails after it starts streaming resumes with a ranged read whose
+answer must carry the first response's ETag and continue at the bytes already
+sent (a few times, then the stream errors), since a reset connection makes Nix
+disable the whole cache for a minute. The check replaces `If-Match`, which
+Cloudflare doesn't forward on a Worker's subrequests, failing its signature.
 
 Nix only trusts paths signed by the key in `flake.nix`, so the signing key is
 the trust boundary, not the bucket keys. It lives in the `cache-write`
@@ -383,15 +327,24 @@ done.
    Read and Write key for that bucket in `AWS_ACCESS_KEY_ID` and
    `AWS_SECRET_ACCESS_KEY`; delete the key afterward.
 
-3. **Admit the release tags to `cache-write`**, which the Rust build cache
-   bootstrap created:
+3. **Create the `cache-write` Environment**, deployable from `main` and the
+   release tags. A protected-branches policy would admit `release` as well, so
+   name the branches instead:
 
    ```bash
+   gh api -X PUT repos/moq-dev/moq/environments/cache-write --input - <<'EOF'
+   {"deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true}}
+   EOF
+   gh api -X POST repos/moq-dev/moq/environments/cache-write/deployment-branch-policies \
+     -f name=main -f type=branch
    for tag in 'moq-relay-v*' 'moq-cli-v*' 'libmoq-v*' 'moq-gst-v*'; do
      gh api -X POST repos/moq-dev/moq/environments/cache-write/deployment-branch-policies \
        -f name="$tag" -f type=tag
    done
    ```
+
+   The merge queue's `gh-readonly-queue/{main,release}/*` builds get no policy:
+   they run on the self-hosted runner and never deploy `cache-write`.
 
 4. **Create four application keys** (Application Keys -> Add a New
    Application Key), each allowed one bucket, since the console offers one
@@ -414,7 +367,7 @@ done.
      ```
 
    - `nix-release-write` and `nix-ci-write`, **Read and Write**, for
-     `release-nix.yml` and `cache.yml`:
+     `release-nix.yml`, `cache.yml`, and `cache-warm.yml`:
 
      ```bash
      gh secret set NIX_B2_RELEASE_ACCESS_KEY_ID --env cache-write --repo moq-dev/moq
@@ -486,6 +439,42 @@ All of this runs once and is done, except where marked.
    Cloudflare validates against B2's certificate for the CNAME target. Kixel's `cloudflare-admin-token` holds these
    permissions on moq.dev. (Done 2026-11-29.)
 
+## The Pages report bucket
+
+moq's GitHub Pages site (`git.moq.dev`, served by GitHub) is assembled on each
+deploy from the public `pages-moq-dev` bucket in Backblaze B2's `us-east-005`
+region: `bench/history.json` holds the nightly benchmark history, and
+`site/<directory>/` each report writer's latest render
+(`sh/gh/pages-bucket.sh`, `sh/gh/pages-publish.sh`). Anyone can read it at
+`https://f005.backblazeb2.com/file/pages-moq-dev/<path>`. B2 keeps an
+overwritten or deleted file's old version for 30 days, so a bad night's write
+is recoverable.
+
+All of this ran once (2026-12-12) and is done:
+
+1. **Create the bucket**, Public, with one lifecycle rule deleting a hidden
+   version 30 days after it is superseded:
+
+   ```bash
+   nix run nixpkgs#backblaze-b2 -- bucket create \
+     --lifecycle-rule '{"fileNamePrefix":"","daysFromHidingToDeleting":30,"daysFromUploadingToHiding":null}' \
+     pages-moq-dev allPublic
+   ```
+
+2. **Create its write key** `pages-write` with `listBuckets`, `listFiles`,
+   `readFiles`, `writeFiles`, and `deleteFiles` on `pages-moq-dev` alone (a
+   writer's sync removes files its report no longer writes), from a key holding
+   `writeKeys`, and put it straight into the `github-pages` Environment, which
+   only `main` deploys from, with no other copy:
+
+   ```bash
+   gh secret set PAGES_B2_ACCESS_KEY_ID --env github-pages --repo moq-dev/moq
+   gh secret set PAGES_B2_SECRET_ACCESS_KEY --env github-pages --repo moq-dev/moq
+   ```
+
+   To rotate it, create a new key, replace both secrets, rerun a Pages writer,
+   then delete the old key.
+
 ## Bootstrapping the Go module proxy
 
 `go.moq.dev` serves `moq.dev/moq-ffi` in the GOPROXY protocol out of the
@@ -496,10 +485,7 @@ A 404 is final: nothing falls back past this proxy.
 
 `release-go-ffi.yml` publishes each `moq-ffi-v*` tag with `just go publish-ffi`
 from the `publish` Environment, reusing its `R2_ACCESS_KEY_ID` and
-`R2_SECRET_ACCESS_KEY`. Until the cutover below, it reads moq.dev's go-import
-tag (`just go ffi-origin`) and keeps publishing to the moq-dev/moq-go-ffi git
-mirror. Tags are cut from `release`, so the cutover waits until `release`
-carries the go.moq.dev publisher (`just go ffi-origin`). sum.golang.org pins
+`R2_SECRET_ACCESS_KEY`. The current `mod` tag selects the proxy. sum.golang.org pins
 the first hash it sees for each version, so the upload never replaces an
 object: a rerun skips identical files and fails on different ones.
 
@@ -559,14 +545,9 @@ release in flight between steps 3 and 5.
    answer a cached 404 for such a tag for a while after an earlier lookup;
    rerun `verify` later if it does.
 
-6. **Archive the mirror** once a `moq-ffi` release has published through
-   go.moq.dev (its `Publish to Go module mirror` job runs `Publish to
-   go.moq.dev`). Archiving keeps every tag readable for anyone who imported
-   the old `github.com/moq-dev/moq-go-ffi` path:
-
-   ```bash
-   gh repo archive moq-dev/moq-go-ffi --yes
-   ```
+6. **Mirror archived.** After [v0.22.3 published through go.moq.dev](https://github.com/moq-dev/moq/actions/runs/48706713441/job/149760862970),
+   the maintainer approved archiving [the mirror](https://github.com/moq-dev/moq-go-ffi).
+   Existing tags remain readable for users of `github.com/moq-dev/moq-go-ffi`.
 
 ## Bootstrapping the video corpus
 

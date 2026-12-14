@@ -15,12 +15,16 @@
 //! credit resets the lowest-ranked one it preempts to make room: one in a lower-priority group,
 //! or an older one of its own group, never a tied group's. At most one reset is in flight per
 //! waiting open, since each frees credit only once the peer's MAX_STREAMS arrives.
+//!
+//! Each line counts the opens it admits, so an open that must not wait on credit the peer
+//! never returns can tell a slow return from none: see [`Stall`].
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::Poll;
+use std::time::Duration;
 
 use super::boxed;
 use super::poll::SendOptions;
@@ -113,6 +117,8 @@ struct Line {
 	/// Streams reset to make room whose credit has yet to reach an open, never more than the
 	/// opens waiting: the first this many in line are owed one.
 	resets: usize,
+	/// The opens admitted so far: the peer's credit returning.
+	admitted: u64,
 }
 
 impl Line {
@@ -218,28 +224,32 @@ impl Lines {
 			.map(|(key, stream)| ((stream.rank(), key), stream))
 			.collect();
 		for rank in owed {
-			// An open that cannot preempt the lowest stream finds no lower-priority group open,
-			// which would rank lower, so only its own group's oldest stream is left to check.
-			let candidate = match (open.first_key_value(), rank) {
-				(Some((&(lowest, key), _)), _) if rank.preempts(lowest) => (lowest, key),
-				(Some(_), Rank::Grouped { group, turn, .. }) => {
-					let first = Rank::Grouped {
-						group,
-						turn,
-						stream: i64::MIN,
-					};
-					match open.range((first, 0)..).next() {
-						Some((&(oldest, key), _)) if rank.preempts(oldest) => (oldest, key),
-						_ => continue,
+			loop {
+				// An open that cannot preempt the lowest stream finds no lower-priority group open,
+				// which would rank lower, so only its own group's oldest stream is left to check.
+				let candidate = match (open.first_key_value(), rank) {
+					(Some((&(lowest, key), _)), _) if rank.preempts(lowest) => (lowest, key),
+					(Some(_), Rank::Grouped { group, turn, .. }) => {
+						let first = Rank::Grouped {
+							group,
+							turn,
+							stream: i64::MIN,
+						};
+						match open.range((first, 0)..).next() {
+							Some((&(oldest, key), _)) if rank.preempts(oldest) => (oldest, key),
+							_ => break,
+						}
 					}
+					_ => break,
+				};
+				let ((lowest, key), stream) = open.remove_entry(&candidate).expect("just found");
+				tracing::debug!(?lowest, waiting = ?rank, "reset a lower-ranked stream to make room");
+				if stream.preempt() {
+					self.unlist(key);
+					line.resets += 1;
+					break;
 				}
-				_ => continue,
-			};
-			let ((lowest, key), stream) = open.remove_entry(&candidate).expect("just found");
-			tracing::debug!(?lowest, waiting = ?rank, "reset a lower-ranked stream to make room");
-			stream.preempt();
-			self.unlist(key);
-			line.resets += 1;
+			}
 		}
 	}
 
@@ -277,6 +287,12 @@ pub(crate) struct Open {
 }
 
 impl Open {
+	/// While the last poll left this waiting in line, how many opens its line has admitted.
+	fn admitted(&self) -> Option<u64> {
+		let (lines, dir, _) = self.place.as_ref()?;
+		Some(lines.line(*dir).admitted)
+	}
+
 	/// Poll `open` once this is the most important open waiting for credit in `dir`, ranked by
 	/// `options` as of this poll.
 	pub(super) fn poll<T, E>(
@@ -298,6 +314,9 @@ impl Open {
 					&& let Some(open) = open.take()
 				{
 					if let Poll::Ready(res) = open(waiter) {
+						if res.is_ok() {
+							line.admitted += 1;
+						}
 						return Poll::Ready(took_turn(res, lines, options));
 					}
 					Line::start(lines);
@@ -340,6 +359,7 @@ impl Open {
 		// Whichever open the credit reaches, a reset's credit may be the one it took.
 		if res.is_ok() {
 			line.resets = line.resets.saturating_sub(1);
+			line.admitted += 1;
 		}
 		// Whoever is next may find credit left over, or the same failure.
 		line.leave(key);
@@ -360,6 +380,41 @@ impl Drop for Open {
 		if let Some((lines, dir, key)) = self.place.take() {
 			lines.line(dir).leave(key);
 		}
+	}
+}
+
+/// How long an open waits while its line admits nothing before [`Stall`] takes the peer's
+/// credit as held for good rather than slow to return.
+///
+/// Credit returns about a round trip after a stream ends, and a burst of setups gets it back
+/// in waves as their temporary streams retire, so this spans many round trips.
+pub(crate) const STALL: Duration = Duration::from_secs(5);
+
+/// Watches an open for a peer whose stream credit stopped returning: its line admitted no
+/// open for [`STALL`] while it waited.
+///
+/// The line is checked when the deadline fires, so it gives up between one and two [`STALL`]s
+/// after the line's last admission.
+#[derive(Default)]
+pub(crate) struct Stall {
+	/// The line's admissions as of the deadline, while the open waits.
+	armed: Option<(u64, crate::clock::Deadline)>,
+}
+
+impl Stall {
+	/// Ready once `open`, polled first, has waited [`STALL`] in a line that admitted nothing.
+	pub(crate) fn poll(&mut self, open: &Open, clock: &crate::clock::Deadlines, waiter: &kio::Waiter) -> Poll<()> {
+		let Some(admitted) = open.admitted() else {
+			self.armed = None;
+			return Poll::Pending;
+		};
+		let (seen, deadline) =
+			(self.armed).get_or_insert_with(|| (admitted, crate::clock::Deadline::after(clock, STALL)));
+		if *seen != admitted {
+			*seen = admitted;
+			deadline.set(clock.now().checked_add(STALL));
+		}
+		deadline.poll(waiter)
 	}
 }
 

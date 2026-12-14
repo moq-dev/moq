@@ -231,6 +231,71 @@ async function waitUntil(pred: () => boolean): Promise<void> {
 	throw new Error("timed out waiting for condition");
 }
 
+test("an offline connection leaves a local preview available", () => {
+	const origin = new OriginProducer();
+	const reload = new Reload({ consume: origin });
+	const path = Path.from("preview");
+	const route = origin.route(path);
+	const request = origin.request(path);
+	try {
+		expect(request.active.peek()?.identity).toBe(route.identity);
+	} finally {
+		request.close();
+		route.close();
+		reload.close();
+		origin.close();
+	}
+});
+
+test("a connection that gave up holds discovery open but another session can still serve", async () => {
+	using clock = manual();
+	const url = new URL("https://example.com/");
+	const origin = new OriginProducer();
+	const server = new OriginProducer();
+	const path = Path.from("remote");
+	const route = server.route(path);
+	const pair = createMockTransportPair(Lite.ALPN_06);
+	const accepted = accept(pair.server, url, { publish: server.consume() });
+	stubTransport(function Healthy() {
+		return pair.client;
+	});
+	const props = { url, consume: origin, websocket: { enabled: false } };
+	const healthy = new Reload(props);
+	const watching = origin.routes();
+	present(watching);
+	try {
+		await clock.drive(waitFor(watching.synced, Boolean));
+		stubTransport(function Offline() {
+			const failed = createMockTransportPair(Lite.ALPN_06);
+			failed.server.close({ closeCode: SessionCode.Unauthorized, reason: "unauthorized" });
+			return failed.client;
+		});
+		const offline = new Reload(props);
+		try {
+			await clock.drive(waitFor(offline.error, Boolean));
+			expect(watching.synced.peek()).toBe(false);
+			const missing = origin.request(Path.from("missing"));
+			const request = origin.request(path);
+			expect(await clock.drive(request.broadcast())).toBeDefined();
+			expect(missing.closed.peek()).toBeUndefined();
+			offline.close();
+			await clock.drive(waitFor(watching.synced, Boolean));
+			expect(await clock.drive(missing.closed)).toBeInstanceOf(Error);
+			request.close();
+			missing.close();
+		} finally {
+			offline.close();
+		}
+	} finally {
+		watching.close();
+		healthy.close();
+		origin.close();
+		(await accepted).abort();
+		route.close();
+		server.close();
+	}
+});
+
 test("a follower follows the reconnect on the same handle", async () => {
 	using clock = manual();
 	const url = new URL("https://example.com/");

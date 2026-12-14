@@ -130,6 +130,7 @@ jobs:
       - uses: ./.github/actions/nix
 
       - name: Build
+        # A chained run checks out the moq-ffi tag, which can predate the named dev shells.
         run: nix develop --command just py package
 
       - name: Upload artifacts

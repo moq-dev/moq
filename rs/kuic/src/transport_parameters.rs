@@ -178,6 +178,7 @@ impl TransportParameters {
 			initial_max_stream_data_uni: config.stream_receive_window(),
 			max_udp_payload_size: endpoint_config.max_udp_payload_size,
 			max_idle_timeout: config.max_idle_timeout().unwrap_or(VarInt(0)),
+			max_ack_delay: config.max_ack_delay_millis(),
 			disable_active_migration: server_config.is_some_and(|c| !c.migration),
 			active_connection_id_limit: if cid_gen.cid_len() == 0 {
 				2 // i.e. default, i.e. unsent
@@ -192,6 +193,10 @@ impl TransportParameters {
 			grease_quic_bit: endpoint_config.grease_quic_bit,
 			min_ack_delay: Some(VarInt::from_u64(u64::try_from(TIMER_GRANULARITY.as_micros()).unwrap()).unwrap()),
 			reset_stream_at: config.reset_stream_at,
+			// A path is one more than the largest ID, starting from 0
+			initial_max_path_id: config
+				.max_paths
+				.map(|paths| crate::path::Id(u32::from(paths.get()) - 1)),
 			max_receive_timestamps_per_ack: config.receive_timestamps.map_or(VarInt(0), |max| max.get().into()),
 			grease_transport_parameter: Some(ReservedTransportParameter::random(rng)),
 			write_order: Some({

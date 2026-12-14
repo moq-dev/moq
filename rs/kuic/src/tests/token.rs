@@ -151,8 +151,8 @@ fn stateless_retry() {
 	assert_eq!(pair.server.known_cids(), 0);
 }
 
-#[kio::test]
-async fn retry_token_expired() {
+#[test]
+fn retry_token_expired() {
 	let _guard = subscribe();
 
 	let retry_token_lifetime = Duration::from_secs(1);
@@ -170,7 +170,9 @@ async fn retry_token_expired() {
 	pair.drive_client();
 
 	// to expire retry token
-	kio::clock::sleep(retry_token_lifetime + Duration::from_millis(1)).await;
+	pair.time = pair
+		.time
+		.saturating_add(retry_token_lifetime + Duration::from_millis(1));
 
 	pair.drive();
 	assert_matches!(
@@ -374,8 +376,8 @@ fn use_same_token_twice() {
 	assert_eq!(pair.server.known_cids(), 0);
 }
 
-#[kio::test]
-async fn use_token_expired() {
+#[test]
+fn use_token_expired() {
 	let _guard = subscribe();
 	let lifetime = Duration::from_secs(10000);
 	let mut server_config = server_config();
@@ -411,7 +413,7 @@ async fn use_token_expired() {
 	assert_eq!(pair.server.known_connections(), 0);
 	assert_eq!(pair.server.known_cids(), 0);
 
-	kio::clock::sleep(lifetime + Duration::from_secs(1)).await;
+	pair.time = pair.time.saturating_add(lifetime + Duration::from_secs(1));
 
 	pair.server.handle_incoming = Box::new(|incoming| {
 		assert!(!incoming.remote_address_validated());

@@ -185,6 +185,11 @@ impl Endpoint {
 					}
 				}
 			}
+			ForgetResetToken(path) => {
+				if let Some((remote, token)) = self.held_path_meta(ch, path).and_then(|meta| meta.reset_token.take()) {
+					self.index.connection_reset_tokens.remove(remote, token, (ch, path));
+				}
+			}
 			RetirePath(path) => self.retire_path(ch, path),
 			Draining => {}
 			Drained => {
@@ -455,6 +460,17 @@ impl Endpoint {
 			server_name,
 		} = dial;
 		config.transport.validate()?;
+		// RFC 10069 section 2: multipath needs non-empty connection IDs and per-path packet
+		// protection. A client's receive timestamps go in its ClientHello before it knows whether
+		// the server takes multipath, whose ACKs carry them in a frame this end does not send yet.
+		// The provider is asked last, and only with a path limit, so it derives no keys otherwise.
+		if config.transport.max_paths.is_some()
+			&& (config.transport.receive_timestamps.is_some()
+				|| self.local_cid_generator.cid_len() == 0
+				|| !config.crypto.multipath())
+		{
+			return Err(ConfigError::Multipath.into());
+		}
 		if config
 			.crypto
 			.provider()
@@ -538,7 +554,7 @@ impl Endpoint {
 			});
 		}
 		ConnectionEvent(ConnectionEventInner::Other(Box::new(OtherEvent::NewIdentifiers(
-			path, ids, now,
+			path, ids, now, num,
 		))))
 	}
 
@@ -550,15 +566,20 @@ impl Endpoint {
 
 	/// A local connection ID no path of any connection held, which `reserve` routes unless one
 	/// does, or `None` once the generator's space is nearly held, where finding a free one could
-	/// take arbitrarily long
+	/// take arbitrarily long, or once a bounded search found none free
 	fn unused_cid(
 		&mut self,
 		mut reserve: impl FnMut(&mut ConnectionIndex, ConnectionId) -> bool,
 	) -> Option<ConnectionId> {
+		// A generator that overstates its `entropy_bits` can hold far fewer CIDs than `cids_full`
+		// counts on, so the search is bounded too. An honest one, at most 7/8 held below
+		// `cids_full`, misses all 64 tries with odds under (7/8)^64 (about 2e-4) at that edge,
+		// and far less below it; the caller then issues fewer CIDs or refuses the connection.
+		const MAX_CID_ATTEMPTS: usize = 64;
 		if self.cids_full() {
 			return None;
 		}
-		loop {
+		for _ in 0..MAX_CID_ATTEMPTS {
 			let cid = self.local_cid_generator.generate_cid();
 			if cid.is_empty() {
 				// Zero-length CID; nothing to track
@@ -569,6 +590,7 @@ impl Endpoint {
 				return Some(cid);
 			}
 		}
+		None
 	}
 
 	/// What this end keeps for path `path` of connection `ch`, added for a path it has none for
@@ -830,6 +852,11 @@ impl Endpoint {
 			&mut self.rng,
 		);
 		params.stateless_reset_token = Some(ResetToken::new(&*self.config.reset_key, loc_cid));
+		// RFC 10069 section 2.1 has a client refuse the parameter with its own zero-length
+		// connection ID, so it goes only to a client that can take it
+		if src_cid.is_empty() {
+			params.initial_max_path_id = None;
+		}
 		params.original_dst_cid = Some(incoming.token.orig_dst_cid);
 		params.retry_src_cid = incoming.token.retry_src_cid;
 		let mut pref_addr_cid = None;

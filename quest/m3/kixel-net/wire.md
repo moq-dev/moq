@@ -18,7 +18,3 @@ Steps:
 - Add Rust<->Rust and Rust<->JS interop and codec fuzz tests exercising 0-extra-RTT optimistic stream opening, auth re-grants, `DEAD`/`DRAIN`, and malformed input bounds. Run `just check`, `just drafts check`, and `just test interop --all`.
 
 Public API: `kixel-net` link client/server/service-registration APIs in Rust and `@kixel/net` in JS. Wire: new unpublished `kixel-00-wip` ALPN and protocol draft (wire phase).
-
-## Required
-
-- [Extract kixel-net foundation](/quest/m3/kixel-net/extract.md) - provides the sans-IO `route::Router`, `route::Node`, `Path`, `Identity`, `auth`, and `transport` primitives

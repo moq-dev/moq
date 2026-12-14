@@ -40,7 +40,7 @@ test("cron workflows only alert on scheduled failures", async () => {
 });
 
 test("ordinary CI never subscribes to Discord alerts", () => {
-	for (const name of ["Check", "OBS", "Platform", "Quest"]) {
+	for (const name of ["Check", "Platform", "Quest"]) {
 		expect(watched).not.toContain(name);
 	}
 });
@@ -55,7 +55,7 @@ test("alert coverage excludes CI-only workflows and retains release and nightly 
 			alert: { name: "Alert", on: { workflow_run: { workflows: ["Release", "Nightly"] } } },
 			check: { name: "Check", on: { pull_request: null } },
 			quest: { name: "Quest", on: { push: { branches: ["quest/**"] } } },
-			obs: { name: "OBS", on: { push: { branches: ["main"] } } },
+			platform: { name: "Platform", on: { push: { branches: ["release"] } } },
 			release: { name: "Release", on: { pull_request: null, push: null } },
 			nightly: { name: "Nightly", on: "schedule" },
 		};
@@ -120,7 +120,13 @@ esac
 	}
 };
 
+test("only chained shipping size failures alert", () => {
+	expect(condition({ name: "Shipping sizes", event: "workflow_run", conclusion: "failure" })).toBe(true);
+	expect(condition({ name: "Shipping sizes", event: "workflow_dispatch", conclusion: "failure" })).toBe(false);
+});
+
 test("a failed cron run files no issue", async () => {
+	expect(await fileIssue({ name: "Shipping sizes", event: "workflow_run", ref: "main" }, [])).toEqual([]);
 	expect(await fileIssue({ name: "Nightly", event: "schedule", ref: "main" }, [])).toEqual([]);
 });
 

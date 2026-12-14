@@ -677,7 +677,10 @@ export default class MoqWatch extends HTMLElement {
 	 * once they would sit further than `delay + lookahead` past the playhead. Audio that falls
 	 * behind, as after a stall, catches up by playing faster, and skips onto the clock only past
 	 * the larger of the lookahead and the {@link stretch}. Call `reset()` at each utterance boundary. Not a jitter buffer: live
-	 * streams leave it at zero and tune `delay`.
+	 * streams leave it at zero and tune `delay`. A nonzero lookahead joins audio and video
+	 * `delay + lookahead` behind the newest frame, so a reply written in one burst plays from its
+	 * opening, and asks for them oldest group first, so the opening never arrives after its live edge;
+	 * a relay also serving live viewers at the same priority forwards newest first.
 	 */
 	get lookahead(): Duration {
 		return this.controls.lookahead.peek();

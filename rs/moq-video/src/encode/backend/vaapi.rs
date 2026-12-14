@@ -97,17 +97,17 @@ impl Vaapi {
 			// libva reads a zero ceiling as none at all.
 			return Err(Error::UnsupportedConfig("VA-API cannot hold a QP ceiling of 0".into()));
 		}
-		let mut vaapi = VaapiConfig::new(
-			config.width,
-			config.height,
-			config.framerate.rounded(),
+		let vaapi = VaapiConfig {
+			codec,
+			width: config.width,
+			height: config.height,
+			framerate: config.framerate.rounded(),
 			bitrate,
-			std::num::NonZeroU32::new(interval).unwrap_or(std::num::NonZeroU32::MIN),
-		);
-		vaapi.codec = codec;
-		vaapi.device = vaapi::device(codec, config.device.render());
-		vaapi.color = vaapi::color(color)?;
-		vaapi.qp = min_qp..=max_qp;
+			gop: std::num::NonZeroU32::new(interval).unwrap_or(std::num::NonZeroU32::MIN),
+			qp: min_qp..=max_qp,
+			device: vaapi::device(codec, config.device.render()),
+			color: vaapi::color(color)?,
+		};
 		let encoder = Encoder::new(vaapi).map_err(|e| Error::codec(anyhow::anyhow!("VAAPI encoder init: {e:?}")))?;
 
 		tracing::info!(

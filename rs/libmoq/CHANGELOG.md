@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A metadata reader also reads in start order and reports the groups it skipped as gaps, as a raw reader does.
+
+## [0.22.0](https://github.com/moq-dev/moq/compare/libmoq-v0.6.28...libmoq-v0.22.0) - 2026-12-06
+
 ### Fixed
 
 - A video, audio, or raw track consumer of a rendition whose catalog names a sibling broadcast on a cold on-demand path follows the claim onto the job it started, instead of failing once the job announces.

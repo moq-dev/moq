@@ -53,14 +53,14 @@ All provisional MOQT code points stay outside the Mandatory Track Property range
 | MOQT Setup Options | `0x40B5A` | `SOLICIT` | `draft-lcurley-moq-solicit` |
 | MOQT Setup Options | `0x40B5C` | `HIDDEN` | `draft-lcurley-moq-hidden` |
 | MOQT Message Parameters | `0x40B5E` | `HIDDEN` | `draft-lcurley-moq-hidden` |
-| MOQT Setup Options | `0x40B64` | `ACTIVE_COUNT` | `draft-lcurley-moq-active-count` |
-| MOQT Message Parameters | `0x40B66` | `ACTIVE_COUNT` | `draft-lcurley-moq-active-count` |
+| MOQT Setup Options | `0x40B64` | `NAMESPACE_COUNT` | `draft-lcurley-moq-namespace-count` |
+| MOQT Message Parameters | `0x40B66` | `NAMESPACE_COUNT` | `draft-lcurley-moq-namespace-count` |
 | MOQT Setup Options | `0x40B6A` | `FLATE` | `draft-lcurley-moq-flate` |
 | MOQ Properties (Track) | `0x40B6C` | `COMPRESSION` | `draft-lcurley-moq-flate` |
 | MOQ Properties (Object) | `0x40B6E` | `INFLATED_SIZE` | `draft-lcurley-moq-flate` |
 | MOQ Properties (Track) | `0x40B70` | `ID_TIMESCALE` | `draft-lcurley-moq-timestamp` |
 | MOQ Properties (Object) | `0x40B72` | `TIMESTAMP_TIE` | `draft-lcurley-moq-timestamp` |
-| moq-lite Setup Parameters | `0x49455446` | `IETF` | `draft-lcurley-moq-ietf` |
+| moq-lite Setup Parameters | `0x49455446` | `IETF` | internal relay bridge (reserved, do not reuse) |
 
 ## Contributing
 

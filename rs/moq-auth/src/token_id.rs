@@ -32,6 +32,20 @@ impl TokenId {
 	pub fn encode(&self) -> &str {
 		&self.0
 	}
+
+	/// The token ID as a string slice.
+	pub fn as_str(&self) -> &str {
+		&self.0
+	}
+}
+
+impl std::str::FromStr for TokenId {
+	type Err = TokenIdError;
+
+	/// Validate and create a token ID, as [`decode`](TokenId::decode) does.
+	fn from_str(s: &str) -> Result<Self, Self::Err> {
+		Self::decode(s)
+	}
 }
 
 impl fmt::Display for TokenId {
@@ -88,6 +102,17 @@ pub enum TokenIdError {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn parses_like_decode() {
+		let id: TokenId = "user:42".parse().unwrap();
+		assert_eq!(id.as_str(), "user:42");
+		assert_eq!(id, TokenId::decode("user:42").unwrap());
+		assert_eq!(
+			"a b".parse::<TokenId>().unwrap_err().to_string(),
+			TokenId::decode("a b").unwrap_err().to_string()
+		);
+	}
 
 	#[test]
 	fn bounds() {

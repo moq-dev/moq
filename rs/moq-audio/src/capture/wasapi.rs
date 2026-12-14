@@ -57,12 +57,11 @@ use windows::core::{Interface, PWSTR, implement};
 
 use crate::Error;
 
-use super::{App, Layout, Samples, channel};
+use super::{App, Layout, Samples, channel, unstamped};
 
 /// The format asked of the loopback device when the caller doesn't pin one,
 /// matching ScreenCaptureKit's defaults on macOS.
 const DEFAULT_SAMPLE_RATE: u32 = 48_000;
-const DEFAULT_CHANNELS: u32 = 2;
 
 /// `WAVE_FORMAT_IEEE_FLOAT`, from `mmreg.h`.
 const IEEE_FLOAT: u16 = 3;
@@ -93,7 +92,9 @@ pub(super) enum Target {
 /// One packet read from the loopback device.
 struct Packet {
 	samples: Vec<f32>,
-	captured: Option<Instant>,
+	/// When the first sample was captured, or, if Windows gave no usable stamp, the estimate
+	/// [`place`] makes from when the pass read it.
+	captured: Instant,
 	/// Windows reported a glitch before this packet.
 	gap: bool,
 }
@@ -113,7 +114,7 @@ impl Loopback {
 	pub(super) async fn open(target: Target, sample_rate: Option<u32>, channels: Option<u32>) -> Result<Self, Error> {
 		let layout = Layout {
 			sample_rate: sample_rate.unwrap_or(DEFAULT_SAMPLE_RATE),
-			channels: channels.unwrap_or(DEFAULT_CHANNELS),
+			channels: channels.unwrap_or(super::LOOPBACK_CHANNELS),
 		};
 		let format = wave_format(layout)?;
 
@@ -306,14 +307,13 @@ fn capture(
 		handles.push(process.0);
 	}
 	let clock = Qpc::new()?;
-	let channels = layout.channels as usize;
 
 	loop {
 		// SAFETY: every handle stays open for the duration of the wait.
 		let signalled = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
 		match signalled.0.wrapping_sub(WAIT_OBJECT_0.0) {
 			0 => return Ok(()),
-			1 => stream.drain(channels, &clock, tx)?,
+			1 => stream.drain(layout, &clock, tx)?,
 			2 => return Err(Error::Capture("the captured application exited".into())),
 			_ => {
 				return Err(Error::Capture(format!(
@@ -367,12 +367,14 @@ impl Stream {
 	}
 
 	/// Forward every packet ready now.
-	fn drain(&self, channels: usize, clock: &Qpc, tx: &channel::Sender<Packet>) -> Result<(), Error> {
+	fn drain(&self, layout: Layout, clock: &Qpc, tx: &channel::Sender<Packet>) -> Result<(), Error> {
+		let channels = layout.channels as usize;
+		let mut pass = Vec::new();
 		loop {
 			let frames =
 				unsafe { self.capture.GetNextPacketSize() }.map_err(|err| wasapi_err("read loopback audio", err))?;
 			if frames == 0 {
-				return Ok(());
+				break;
 			}
 
 			let mut data = std::ptr::null_mut();
@@ -387,8 +389,9 @@ impl Stream {
 			}
 			// Both clocks are read together, before the copy, so a preemption while
 			// copying can't skew the stamp.
-			let captured = match flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 {
-				0 => clock.place(qpc, Instant::now()),
+			let now = Instant::now();
+			let stamped = match flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 {
+				0 => clock.place(qpc, now),
 				_ => None,
 			};
 			let len = frames as usize * channels;
@@ -401,16 +404,50 @@ impl Stream {
 				unsafe { std::slice::from_raw_parts(data.cast::<f32>(), len) }.to_vec()
 			};
 			unsafe { self.capture.ReleaseBuffer(frames) }.map_err(|err| wasapi_err("release loopback audio", err))?;
-			let len = samples.len() as u64;
-			tx.push(
-				Packet {
+			pass.push(Read {
+				packet: Packet {
 					samples,
-					captured,
+					captured: now,
 					gap: flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0,
 				},
-				len,
-			);
+				read: now,
+				stamped,
+			});
 		}
+		place(&mut pass, layout);
+		for Read { packet, .. } in pass {
+			let len = packet.samples.len() as u64;
+			tx.push(packet, len);
+		}
+		Ok(())
+	}
+}
+
+/// A packet read in one [`Stream::drain`] pass, before it is placed.
+struct Read {
+	packet: Packet,
+	/// When the packet was read from the device.
+	read: Instant,
+	/// Its capture instant, when Windows gave a usable stamp.
+	stamped: Option<Instant>,
+}
+
+/// Places a pass's packets on the monotonic clock, in read order.
+///
+/// A packet without a usable stamp is placed by [`unstamped`] to end where the next packet
+/// starts, or when it was read if that is earlier. Packets that queued while the thread was
+/// late are then placed one behind another rather than all at the read, so those captured
+/// before an unmute still read as captured before it.
+fn place(pass: &mut [Read], layout: Layout) {
+	let channels = (layout.channels as usize).max(1);
+	let mut next = None;
+	for read in pass.iter_mut().rev() {
+		let frames = read.packet.samples.len() / channels;
+		let captured = read
+			.stamped
+			.unwrap_or_else(|| unstamped(read.read, next, frames, layout.sample_rate));
+		read.packet.captured = captured;
+		next = Some(captured);
 	}
 }
 
@@ -872,6 +909,42 @@ fn wasapi_err(context: &str, err: windows::core::Error) -> Error {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// Packets that queued while the thread was late are placed one behind another, ending
+	/// at the read, so the oldest reads as captured well before it; a stamped one keeps its
+	/// stamp and bounds the packet before it.
+	#[test]
+	fn unstamped_packets_queued_in_one_pass_are_placed_one_behind_another() {
+		let layout = Layout {
+			sample_rate: 48_000,
+			channels: 2,
+		};
+		let read = Instant::now().saturating_add(Duration::from_secs(1));
+		let ten = Duration::from_millis(10);
+		let stamp = read.checked_sub(ten * 3).unwrap();
+		let packet = |stamped| Read {
+			// 10 ms at 48 kHz stereo.
+			packet: Packet {
+				samples: vec![0.0; 960],
+				captured: read,
+				gap: false,
+			},
+			read,
+			stamped,
+		};
+		let mut pass = [packet(None), packet(Some(stamp)), packet(None), packet(None)];
+		place(&mut pass, layout);
+		let captured: Vec<_> = pass.iter().map(|read| read.packet.captured).collect();
+		assert_eq!(
+			captured,
+			[
+				stamp.checked_sub(ten).unwrap(),
+				stamp,
+				read.checked_sub(ten * 2).unwrap(),
+				read.checked_sub(ten).unwrap(),
+			]
+		);
+	}
 
 	fn instance(pid: u32, parent: u32, created: u64) -> Instance {
 		Instance { pid, parent, created }

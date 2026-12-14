@@ -44,4 +44,4 @@ support it.
 
 ## Related
 
-- [Retire the web-transport JS qmux](/quest/m3/release/qmux-js-retire.md) - the old JS qmux publisher
+- [Retire the web-transport JS qmux](/quest/0.22.0/release/qmux-js-retire.md) - the old JS qmux publisher

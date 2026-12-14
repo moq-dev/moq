@@ -828,11 +828,25 @@ fn draining_a_parked_group_does_not_lock_the_backlog() {
 	let waiter = kio::Waiter::noop();
 	assert!(subscriber.poll_recv_group(&waiter).is_pending());
 	subscriber.set_range(..1);
-	let _unrelated = groups[2].handle.state.read();
-	let Poll::Ready(Ok(Some(group))) = subscriber.poll_recv_group(&waiter) else {
-		panic!("group zero is in range")
-	};
-	assert_eq!(group.start, 0);
+	// Held on another thread, so the poll would block on it rather than nest it under this
+	// thread's locks, which the lock-order checker reports.
+	std::thread::scope(|scope| {
+		// Dropped on a failed assert too, so the holder lets go and the scope can join it.
+		let (release, release_rx) = std::sync::mpsc::channel::<()>();
+		let (held_tx, held) = std::sync::mpsc::channel();
+		let unrelated = &groups[2].handle.state;
+		scope.spawn(move || {
+			let _unrelated = unrelated.read();
+			held_tx.send(()).unwrap();
+			let _ = release_rx.recv();
+		});
+		held.recv().unwrap();
+		let Poll::Ready(Ok(Some(group))) = subscriber.poll_recv_group(&waiter) else {
+			panic!("group zero is in range")
+		};
+		assert_eq!(group.start, 0);
+		release.send(()).unwrap();
+	});
 }
 
 #[test]
@@ -2497,7 +2511,7 @@ fn a_taken_shed_drops_the_inflated_frames_a_reader_took() {
 	let (group, plain, ends) = inflated_group(&pool);
 	let billed = plain.bill.size();
 	// Frames 0 and 1 are all that is held of the slices, as after a long group's tail shed.
-	group.handle.state.write().ok().unwrap().shed_frames(2, true);
+	group.handle.state.write().ok().unwrap().shed_frames(2, true, true);
 	group.handle.state.read().pace.took(ends[0]);
 
 	group.handle.shed_taken();
@@ -2666,7 +2680,11 @@ fn reused_encoders_start_independent_group_streams() {
 	drop(reader);
 	assert_eq!(pool.used(), flate::ENCODER_HEAP, "the spare survives a sibling's abort");
 	drop(account);
-	assert_eq!(pool.used(), 0);
+	assert_eq!(
+		pool.used(),
+		flate::ENCODER_HEAP,
+		"the pool, not the track, owns the spare"
+	);
 }
 
 /// A compressed group stores DEFLATE slices, hands plain readers the frames as written
@@ -2753,7 +2771,11 @@ fn compressed_group_stores_slices_and_inflates_once() {
 
 	drop((first, second, raw));
 	drop(group);
-	assert_eq!(pool.used(), 0, "the inflated copy is released with the group");
+	assert_eq!(
+		pool.used(),
+		flate::ENCODER_HEAP,
+		"the inflated copy is released with the group, leaving only the pool's spare encoder"
+	);
 }
 
 /// A compressed successor adopts a failed compressed copy's slices with their inflated
@@ -3168,6 +3190,26 @@ fn a_refused_shared_write_fails_the_group() {
 	}
 }
 
+/// A streamed frame that conflicts with shared content fails the group with the conflict, as a
+/// whole one does, not with the cancel its writer's drop would give.
+#[test]
+fn a_refused_streamed_frame_fails_the_group_with_the_conflict() {
+	let pool = cache::Pool::unbounded();
+	let first = compressed_group(&pool);
+	let mut first = first;
+	first
+		.write_frame(Frame::new(Timestamp::unscaled(0), verbose(0)))
+		.unwrap();
+	let content = first.handle.activate_content().unwrap().unwrap();
+	let copy = compressed_group(&pool);
+	copy.handle.share_content(content);
+	let mut reader = copy.consume();
+	let mut frame = copy.create_frame(untimed(verbose(10).len())).unwrap();
+	frame.write(verbose(10)).unwrap();
+	assert!(matches!(frame.finish(), Err(Error::ProtocolViolation)));
+	assert!(matches!(read_plain(&mut reader), Err(Error::ProtocolViolation)));
+}
+
 /// A received slice that inflates to other than its declared size fails the read.
 #[test]
 fn a_received_size_mismatch_fails_the_read() {
@@ -3503,7 +3545,7 @@ fn inflater_release_guard_charge_follows_its_last_job() {
 	assert_eq!(
 		pool.used(),
 		Flate::RELEASE_HEAP + flate::ENCODER_HEAP,
-		"the job owns its guard, and the account owns its spare"
+		"the job owns its guard, and the pool owns the spare"
 	);
 	assert!(matches!(job.get(0), Err(Error::Stream(StreamError::Evicted))));
 	drop(job);
@@ -3513,5 +3555,9 @@ fn inflater_release_guard_charge_follows_its_last_job() {
 		"clones share one intrinsic charge"
 	);
 	drop(retained);
-	assert_eq!(pool.used(), 0, "the final guard also releases its account's spare");
+	assert_eq!(
+		pool.used(),
+		flate::ENCODER_HEAP,
+		"the final guard releases its charge, and the spare stays pooled for the next group"
+	);
 }

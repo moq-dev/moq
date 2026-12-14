@@ -1776,7 +1776,7 @@ fn datagram_tracks_are_a_namespace_apart() {
 		consumer.datagrams("audio"),
 		Err(Error::Stream(crate::StreamError::NotFound))
 	));
-	producer.create_datagrams("audio", datagram::Info::default()).unwrap();
+	let _ = producer.create_datagrams("audio", datagram::Info::default()).unwrap();
 }
 
 /// A datagram track nothing publishes is asked of a handler, once however many readers

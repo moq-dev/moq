@@ -108,6 +108,25 @@ test("an endpoint does not trim media resumed in a later group", () => {
 	expect(terminal.span({ timestamp: 5_000_000, sampleRate: 48_000, numberOfFrames: 960 }).frames).toBe(960);
 });
 
+test("an end opening a later group starts a fresh codec epoch, reapplying Opus pre-skip", () => {
+	const terminal = new Terminal();
+	terminal.clear(312);
+	update(terminal, frame(0n, 0));
+	expect(update(terminal, end(0n, 20_000))).toBe(false);
+	terminal.span({ timestamp: 0, sampleRate: 48_000, numberOfFrames: 960 });
+
+	// A fresh encoder's sub-frame utterance: its group's end arrives ahead of its packets.
+	expect(terminal.ends(end(1n, 1_010_000))).toBe(true);
+	expect(update(terminal, end(1n, 1_010_000))).toBe(true);
+	expect(terminal.end).toBe(1_010_000);
+	expect(update(terminal, frame(1n, 1_000_000))).toBe(false);
+	const resumed = terminal.span({ timestamp: 1_000_000 - 6_500, sampleRate: 48_000, numberOfFrames: 960 });
+	expect(resumed).toEqual({ timestamp: 1_000_000, frameOffset: 312, frames: 480 });
+
+	// A repeated end for the same group is no new encoder.
+	expect(update(terminal, end(1n, 1_010_000))).toBe(false);
+});
+
 test("a hole preserves a declared endpoint until a later group starts a new timeline", () => {
 	const terminal = new Terminal();
 	update(terminal, frame(0n, 0));

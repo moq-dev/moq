@@ -294,7 +294,7 @@ impl Relay {
 		};
 		// A stream-only relay has no port to advertise; `Config::resolve` refused LAN
 		// discovery for it.
-		let generated = !config.listen.tls.generate.is_empty() || config.listen.tls.identity.is_some();
+		let generated = config.pins_lan_fingerprint();
 		let advertise = addr.map(|addr| {
 			let advertise = crate::cluster::LanAdvertise::new(addr.port());
 			match certificates.fingerprints().into_iter().next() {
@@ -1007,7 +1007,7 @@ fn spawn_connection(
 		.with_id(cluster.next_connection_id())
 		.with_shutdown(shutdown.clone())
 		.with_sessions(sessions.clone());
-	tokio::spawn(conn.run());
+	tokio::spawn(crate::task::boxed(conn.run()));
 }
 
 #[cfg(test)]
@@ -1088,7 +1088,7 @@ mod tests {
 		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		let relay = super::Relay::load(config).await.unwrap().with_signals(false);
 		let ready = relay.ready();
-		let running = tokio::spawn(relay.run());
+		let running = tokio::spawn(crate::task::boxed(relay.run()));
 		let error = format!("{:#}", ready.wait().await.expect_err("no auth refuses startup"));
 		assert!(error.contains("nobody can authenticate"), "{error}");
 		running.await.unwrap().expect_err("run fails with the waiter");

@@ -68,7 +68,10 @@ program clock since its last access unit. Its losses are `resyncs`, bytes
 `discarded` scanning for audio sync, `unconfirmed` frames, `damaged` units,
 `unplaced` units the program clock could not place, the times the stream was
 `refused`, and its shares of `continuityCountError`, `transportError`, and
-`ptsError`. A TS-scrambled packet on a carried stream counts as `refused`.
+`ptsError`. A TS-scrambled packet on a carried stream counts as `refused`. On an
+SI PID's `.si` row, a section failing its CRC-32 counts as `damaged`, and a table
+refused for outgrowing the SI capture's budget as `refused` (only the largest
+table is refused; the other tables and the media carry on).
 
 Every PID but the null PID either takes a route or is counted. A listed stream
 the import cannot carry, such as `0x86` without a SCTE-35 registration, gets a
@@ -90,7 +93,7 @@ fixed limits:
 | `continuityCountError` | 1.4 `Continuity_count_error` |
 | `pmtError` | 1.5 `PMT_error_2` |
 | `transportError` | 2.1 `Transport_error` |
-| `crcError` | 2.2 `CRC_error`, on the PAT and PMT only |
+| `crcError` | 2.2 `CRC_error`, on the PAT and PMT only (SI counts on its `.si` row) |
 | `pcrRepetitionError` | 2.3a `PCR_repetition_error` |
 | `pcrDiscontinuityIndicatorError` | 2.3b `PCR_discontinuity_indicator_error` |
 | `ptsError` | 2.5 `PTS_error` |
@@ -226,8 +229,8 @@ reads every bucket's tracks; scope by bucket with an aggregating reader instead.
 
 A relay with [`roots`](/bin/relay/config#stats) on also gives each root its own
 stats, readable with a grant on that root alone. A session scoped to a root reads
-them at the same `<prefix>/node/<node>` paths, relative to its root, carrying the
-same tracks:
+them at the same `<prefix>/node/<node>` paths, relative to its root. Only the
+node broadcast carries session outcomes. Each root reports counters for
 
 - traffic on the broadcast paths at or under the root, named relative to it, and
 - the sessions and HTTP requests scoped to the root or to a root beneath it.
@@ -248,17 +251,17 @@ publish there, and the top-level node broadcast is the empty root's.
 
 Traffic is split by **tier**, an arbitrary label (a billing class, a region)
 the relay takes from the auth grant, or from `--cluster-tier` for links it
-dials and LAN peers it admits. The default tier's label is empty. Every track
-but a bucket's comes in two encodings:
+dials and LAN peers it admits. The default tier's label is empty.
 
 | Track | Frame keyed by | Entry |
 | --- | --- | --- |
 | `totals.json` | tier | [Totals](#totals) for the whole node |
 | `[<bucket>/]bucket.<epoch>.json` | | [Bucket](#bucket): one bucket's totals, paths, and labels, every tier |
 | `[<label>/]presence.json` | tier | [Presence](#presence): sessions under one stats label |
+| `[<label>/]outcomes.json` | one event | [Session outcomes](#session-outcomes) on the node broadcast |
 | `[<path>/]prefix.json` | tier | [Prefix](#prefix) traffic under one broadcast prefix |
 
-Every track uses the one [encoding](#encoding). `totals.json` always exists.
+`totals.json` always exists.
 
 ### Bucket tracks
 
@@ -296,12 +299,26 @@ for any stats label (`presence.json` for the empty label). The relay answers
 with the label's current sessions and counts from there, holding a label with
 no sessions open at `{}`, and stops producing it once the last subscriber
 leaves. A prefix track works the same way for any broadcast prefix: ask for
-`<path>/prefix.json` (`prefix.json` for the empty prefix). Any other name is
-refused.
+`<path>/prefix.json` (`prefix.json` for the empty prefix).
+
+### Session outcomes
+
+Subscribe to `<label>/outcomes.json` on the node broadcast (`outcomes.json`
+for the empty label) to diagnose a refusal or dropped session as it happens.
+Each record gives the Unix time in milliseconds, the reason, and the requested
+path and transport. A failed session also gives its duration in milliseconds.
+A logical link spanning several dials or an embedder without request metadata
+can have a null endpoint. LAN membership paths appear as `/.cluster`.
+The relay excludes queries and peer addresses.
+
+While subscribed, a label gets up to 32 individual records per publish
+interval. A summary at the interval's end counts additional refusals and
+failures by kind. The cumulative counters include both. A clean close emits
+nothing.
 
 ## Frames
 
-Every frame is a JSON object mapping a key to an entry, except a
+Each counter frame maps keys to entries, except a
 [bucket](#bucket) track's. A track with no entries holds `{}`.
 
 The producer drains its counters every interval (one second by default) and
@@ -311,7 +328,7 @@ bucket track is unlisted; the bucket may return later as a new track instance. A
 frame too large to cache (32 MB) ends its track with a `FRAME_TOO_LARGE` error,
 measured by its uncompressed size, since a reader inflates the whole group.
 
-Every stats track is time-keyed in milliseconds: a group's number is the
+Every counter track is time-keyed in milliseconds: a group's number is the
 wall-clock time, in milliseconds since the MoQ epoch, of the publish that opened
 it, and its first frame (frame 0) is the full snapshot. Publishes are scheduled
 at least an interval apart, even after a late one, so a track opens at most one
@@ -453,6 +470,12 @@ limit: the track then ends with `FRAME_TOO_LARGE` instead of going stale.
 | `datagrams` | Datagrams of datagram tracks delivered. A datagram belongs to no group, so it counts in neither `groups` nor `frames`. |
 | `inflated` | Bytes inflated from compressed groups for plain readers, counted once per group however many share the copy. Not part of `bytes`, which counts payload as stored or sent. |
 | `stale` | Payload skipped because it aged past a subscriber's latency budget, with `bytes`, `frames`, and `groups`. Disjoint from the top-level payload counters. |
+| `drift` | Ingress only: the bytes of each complete frame of a live track with a timescale, by how late it arrived against the track's own best pace over the last 60 seconds: its arrival minus its timestamp, less the lowest such offset in that window. Keys are each bucket's exclusive upper edge, `50ms`, `100ms`, `250ms`, `500ms`, `1s`, `2s`, `5s`, then `inf`; empty buckets are left out. A publisher that sends each frame as it is due stays under `50ms` while its frames' transfer times vary by less than 44 ms over the window: a clock 100 ppm off adds up to 6 ms across it. A frame that takes longer to arrive than the window's quickest, as a large frame does on a constant-rate link or any frame delayed by network jitter, reads late by the difference, and a publisher falling behind climbs further. History, which arrives behind the clock by design, is left out: a fetched group, or a frame of a group older than one whose frames already arrived, as when a viewer reaches back. Untimed tracks are left out too. |
+| `timestamp_regressions` | Ingress only: frames of a live track with a timescale whose timestamp is below the newest of the group before theirs, a timeline gone backwards. Within a group, the relay already refuses a frame below its predecessor. On `moq-lite-07`, where a group is keyed by its start, a group starting before the previous group's start reads as an earlier group, so only an overlap counts. |
+| `stalls` | Ingress only: gaps of more than one second between two complete frames of one publisher's broadcast, on any of its live tracks with a timescale: a publisher that stopped sending, or a frame that took more than a second to arrive. A gap spanning any of the broadcast's tracks' upstream feeds stopping is none, so a viewer pausing a track, or leaving a relay that drops its upstream subscription, reads as no stall. Only a frame of a track sending at least twice a second ends a gap, so a broadcast of sparse tracks alone, such as captions, a data track, or a node's own `.stats` telemetry, counts none. |
+
+`drift`, `timestamp_regressions`, and `stalls` reach the totals, the prefix
+tracks, and each bucket's totals, but not a bucket's per-path rows.
 
 ### Presence
 
@@ -486,11 +509,10 @@ bucket's `paths` count. A changed label moves later presence and bytes; bytes
 before the change remain under the old label. Older readers ignore these fields
 and newer readers default missing fields to zero.
 
-`sent_bytes` counts sent payload once the peer acknowledged it, so payload on a
-stream reset before its acknowledgment, as when a subscriber skips stale groups,
-switches tracks, or leaves, never counts. `transmitted_bytes` counts the same
-payload once it first went out on the wire instead: what a reset discarded after
-it went out still counts, what was still queued in the transport does not, and a
+`sent_bytes` counts acknowledged payload. On native QUIC, a delayed
+acknowledgment can still add to this counter while a stream reset settles.
+Use `transmitted_bytes` to count payload when it first went out on the wire,
+including bytes that never arrive. Queued bytes do not count, and a
 retransmit counts nothing more. Between two readouts, the `wire_tx` delta minus
 the `transmitted_bytes` delta is then transport overhead alone: framing,
 acknowledgments, control, and retransmits. Take deltas, never the absolute
@@ -519,7 +541,7 @@ records its connection's cumulative totals on it, and holds the returned guard.
 Dropping the guard records the final reading.
 `moq-srt` fills one per connection through the `wire` field of its `Import` and
 `Export`: SRT packet bytes, headers and retransmits included, without IP and
-UDP, refreshed every 250 ms, so a connection's last quarter second goes uncounted.
+UDP, refreshed every 250 ms and once more when the connection ends.
 
 A qmux session over TCP, which is every WebSocket session, counts the kernel's
 `TCP_INFO` bytes for its socket. `wire_tx` includes TLS, WebSocket, and qmux
@@ -570,8 +592,12 @@ zero, as they are on most labels, and readers default a missing one to zero.
 They never start a session. `expired` counts a verified credential that expired
 before admission. An auth-server or embedded refusal can name a root from a
 verified credential and an optional tier; that root is the refusal's stats label,
-with an absent tier using the default. A refusal without a verified root counts
-under the empty label, never the dialed path. An embedder can also count a refusal
+with an absent tier using the default. A session granted a bitrate cap its transport
+cannot enforce, such as on WebSocket, counts as `forbidden` under the grant's own
+label and tier; a gateway embedder gets the same label and tier on
+`auth::Error::Unenforced` to count itself. A cap added to an already-admitted
+session ends that session instead. A refusal
+without a verified root counts under the empty label, never the dialed path. An embedder can also count a refusal
 with `stats::Handle::refuse`, under the label and tier it resolved. Older readers
 ignore `expired`; newer readers default a missing counter to zero.
 
@@ -619,7 +645,7 @@ neighbours':
 | `rewritten` | Broadcasts rewritten into the origin behind those changes: every broadcast the relay still claims, once per change. | Each change is costing the relay work in proportion to what lies behind it. Divide by `changed` for the cost of one. |
 | `sent` / `received` | DEAD (a relay-to-relay session closed) and DRAIN (a relay sent GOAWAY) withdrawals, by kind. | Relays restarting or draining. A DRAIN rate without matching DEADs is a drain that never finishes. |
 | `refused` | Refused routes and claims by reason: `path` (a path this relay cannot hold), `scope` (outside the session's root or grant, or what the relay serves), `looped` (the way already crosses this relay, or exceeds the hop limit). | `path` or `looped`: the releases disagree on route content. `scope`: a grant narrower than what the peer announces. |
-| `closed` | Sessions the route layer closed, by kind: `stalled` (the peer stopped reading its route stream), `overrun` (it read too slowly for what changed), `malformed` (it sent what the rule never builds, or broke the stream), `role` (what its role never sends), `unasked` (its stream fell out of step), `other` (such as announcing past the session's cap). | Anything here on a canary that its neighbours lack: the releases disagree on the route wire. `stalled` and `overrun` alone point at an overloaded peer. |
+| `closed` | Sessions the route layer closed, by kind: `stalled` (the peer stopped reading its route stream), `overrun` (no longer counted: a peer that reads slowly is sent what changed as of when it reads), `malformed` (it sent what the rule never builds, or broke the stream), `role` (what its role never sends), `unasked` (its stream fell out of step), `other` (such as announcing past the session's cap). | Anything here on a canary that its neighbours lack: the releases disagree on the route wire. `stalled` alone points at an overloaded peer. |
 
 A route that ended takes its claims with it, so they count as claims ending
 rather than in `rewritten`. On moq-lite-07 a route change updates a broadcast
@@ -645,7 +671,12 @@ defaults a missing field to zero, so it can read an older relay.
 
 ## Encoding
 
-Every stats track is a [moq-json](/lib/rs/moq-json) snapshot track that sets
+Outcome tracks use the [moq-json](/lib/rs/moq-json) stream codec. Each
+nonempty publish interval opens a separate compressed group keyed by its
+start in MoQ milliseconds. Read groups in ascending order and decode each
+frame independently. A late join can replay cached records. Use `at` to filter older events.
+
+Each counter track is a snapshot track that sets
 the track's [compressed](/concept/compression) flag, so a session
 that can signal compression carries it DEFLATEd and every other reads an
 inflated copy. Stats frames change little between ticks, so the deltas and

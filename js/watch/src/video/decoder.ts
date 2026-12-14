@@ -16,9 +16,15 @@ import {
 import { rotateDimensions } from "@moq/video";
 import { base64ToBytes } from "../base64.ts";
 import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback.ts";
-import { type Failure, failureMoved, nextMedia, subscribeMedia } from "../media.ts";
+import { type Failure, failureMoved, mediaOrder, nextMedia, subscribeMedia } from "../media.ts";
 import type { Sync, Track } from "../sync.ts";
-import { type DecoderConfig, hardwareAcceleration, type PlaybackIdentity, playbackIdentity } from "./config.ts";
+import {
+	type DecoderConfig,
+	displayAspect,
+	hardwareAcceleration,
+	type PlaybackIdentity,
+	playbackIdentity,
+} from "./config.ts";
 import { caughtUp, renditionJitter, switchJitter } from "./playhead.ts";
 import { Recovery } from "./recovery.ts";
 import type { Source } from "./source.ts";
@@ -604,9 +610,13 @@ class Rendition {
 	timestamp = new Signal<Duration | undefined>(undefined);
 	frame = new Signal<VideoFrame | undefined>(undefined);
 
-	// The playout delay is where a cold join starts, and the shared max delay how late it may fall.
-	// Its subscription and its consumer take the same delay.
+	// A cold join starts the shared max delay behind the live edge, which is also how late it may fall:
+	// the playout delay when live, and the delay plus the lookahead when buffered, so a reply written in
+	// one burst ahead of its playback starts at its opening. Its subscription and its consumer take the
+	// same delay.
 	#delay: Getter<Container.Delay>;
+	// Oldest first while buffered; an update carries a toggle to the live subscription.
+	#order: Getter<Moq.Track.Order>;
 	#priority: Getter<number>;
 
 	// Network jitter + decode buffer.
@@ -664,7 +674,8 @@ class Rendition {
 		this.stats = props.stats;
 		this.tally = props.tally;
 		this.key = props.key;
-		this.#delay = new Derived([this.sync.out.delay, this.sync.out.maxDelay], (min, max) => ({ min, max }));
+		this.#delay = new Derived([this.sync.out.maxDelay], (max) => ({ min: max, max }));
+		this.#order = new Derived([this.sync.out.buffered], mediaOrder);
 		this.#priority = props.priority;
 		this.#predecessor = props.predecessor;
 
@@ -718,6 +729,7 @@ class Rendition {
 			track: this.name,
 			priority: this.#priority,
 			delay: this.#delay,
+			order: this.#order,
 		});
 		if (!sub) return;
 
@@ -1076,8 +1088,7 @@ class Rendition {
 		decoder.configure({
 			codec: this.#codec,
 			description: this.#description,
-			displayAspectWidth: this.config.displayAspectWidth,
-			displayAspectHeight: this.config.displayAspectHeight,
+			...displayAspect(this.config),
 			optimizeForLatency: this.config.optimizeForLatency,
 			hardwareAcceleration: hardwareAcceleration(this.config),
 			// @ts-expect-error Only supported by Chrome, so the renderer has to flip manually.

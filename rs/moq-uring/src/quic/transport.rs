@@ -34,7 +34,8 @@ pub struct Config {
 	///   stream.
 	/// - 4 MiB of unacknowledged outgoing data, whatever the peer allows.
 	pub limits: Limits,
-	/// The congestion controller each connection runs, BBRv3 by default.
+	/// The congestion controller each connection runs, KBR (BBR v3 with an RTT step-down) by
+	/// default.
 	pub congestion: std::sync::Arc<dyn kongest::Factory + Send + Sync>,
 	/// Probe for a path MTU above the 1200-byte floor every QUIC path carries,
 	/// off by default. A probe the path drops costs only itself, and a path
@@ -54,7 +55,7 @@ impl Default for Config {
 			idle_timeout: Some(std::time::Duration::from_secs(10)),
 			handshake_timeout: kuic::transport::Config::default().handshake_timeout,
 			limits: Limits::default(),
-			congestion: std::sync::Arc::new(kongest::bbr3::Config::default()),
+			congestion: std::sync::Arc::new(kongest::bbr3::Config::kbr()),
 			mtu_discovery: false,
 			qlog: None,
 		}

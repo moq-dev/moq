@@ -20,21 +20,22 @@ default = []
 # The Lite/IETF sessions, runtime-backed helpers, and the generated async wrappers for the
 # poll methods. Off by default: enable it where you connect, accept, or `.await`. The poll
 # methods and explicit-time model drivers stay available without it.
-async = ["dep:futures", "kio/async", "kio/runtime"]
+async = ["dep:futures", "kio/async", "kio/runtime", "kixel-net/async"]
 
 # Exposes the wire codecs to the `fuzz/` harness and the announce, codec, path, varint, frame, canonical storage, live-edge, and standby benches,
 # session views of an origin to the viewers bench, the lite publisher's run loop to the
 # publisher bench, and a lite-07 publisher's frame bounds to the ranges bench, through the
 # `fuzz` module. Its session targets run on kio's simulated clock. Off by default.
-fuzz = ["async", "kio/sim"]
+_fuzz = ["async", "kio/sim", "kixel-net/_fuzz"]
 
 # `Client::with_ietf` and `Server::with_ietf`, which offer the lite-07 `ietf` extension:
 # private to moq-relay's own links. Off by default and left out of docs.rs.
 _relay = []
 
 # `Client::with_solicit` and `Server::with_solicit`, which let a test act as a moq-transport
-# peer without MoQ Solicit. Meant for dev-dependencies. Off by default and left out of docs.rs.
-test-support = []
+# peer without MoQ Solicit, and `group::Finished::evict`, which evicts a group as the cache
+# pool does. Meant for dev-dependencies. Off by default and left out of docs.rs.
+test-support = ["kixel-net/test-support"]
 
 [dependencies]
 arrayvec = "0.7"
@@ -45,6 +46,7 @@ flate2 = { workspace = true, features = ["zlib-rs", "runtime_detection"] }
 futures = { workspace = true, optional = true }
 hashbrown = { workspace = true, features = ["default-hasher"] }
 kio = { workspace = true, features = ["macros"] }
+kixel-net = { workspace = true }
 num_enum = { workspace = true }
 rand = { workspace = true }
 rangemap = { workspace = true }
@@ -55,111 +57,116 @@ tracing = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
-criterion = { package = "bench-harness", path = "../bench-harness" }
-# Runs the group log's deferred frees before the backing bench reads the live heap.
+# Holds a read open so the pool tests see the group log defer its frees, and runs the
+# deferred frees around the `backing` bench's `evicted` calls.
 crossbeam-epoch = "0.9.21"
 futures = { workspace = true }
 # The tests' executor, with simulated time and the installed manual clock.
 kio = { path = "../kio", features = ["manual", "runtime", "sim"] }
+kixel-net = { path = "../kixel-net", default-features = false, features = ["test-support"] }
 # The exhaustive model checker for the state-machine tests.
 kla = { workspace = true }
 # This crate's own doors, for its integration tests and benches.
 moq-net = { path = ".", default-features = false, features = ["_relay", "test-support"] }
 proptest = { workspace = true }
 serde_json = { workspace = true }
+swole = { workspace = true }
 # The benches run on tokio, the session fanout bench across worker threads. test-util
 # (tokio::time::pause/advance) is test-only, so it must not leak into the normal
 # dependency feature set.
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "test-util", "time"] }
 workspace-hack = { path = "../workspace-hack" }
 
-# Thread and process CPU timing in the session benchmark.
-[target.'cfg(unix)'.dev-dependencies]
-libc = { workspace = true }
-
-# Writes the generated fuzzer corpus to disk. Needs the `fuzz` feature, so a default
+# Writes the generated fuzzer corpus to disk. Needs the `_fuzz` feature, so a default
 # `--all-targets` build skips it rather than failing to find the module.
 [[example]]
 name = "fuzz-seeds"
 path = "examples/fuzz-seeds.rs"
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Lands peer claims through the `fuzz` module, as a session does.
 [[bench]]
 name = "origin"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Reaches the crate-private session view of an origin through the `fuzz` module.
 [[bench]]
 name = "viewers"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Reaches the private announce codec through the `fuzz` module.
 [[bench]]
 name = "announce"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
+
+# Reaches a lite-07 session's route layer through the `fuzz` module.
+[[bench]]
+name = "claims"
+harness = false
+required-features = ["_fuzz"]
 
 # Reaches the crate-private session snapshot through the `fuzz` module.
 [[bench]]
 name = "synced"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Reaches the crate-private session interests through the `fuzz` module.
 [[bench]]
 name = "interests"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Reaches the crate-private route layer through the `fuzz` module.
 [[bench]]
 name = "routes"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Reaches the private message codecs through the `fuzz` module.
 [[bench]]
 name = "codec"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Isolates the full fuzz round trip from the message-codec executable.
 [[bench]]
 name = "parameters"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Reaches the private lite codec through the `fuzz` module.
 [[bench]]
 name = "varint"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Reaches the private frame ingest through the `fuzz` module.
 [[bench]]
 name = "frame"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Reaches a lite-07 publisher's frame bounds through the `fuzz` module.
 [[bench]]
 name = "ranges"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
-# Receives frames through the private session reader via the `fuzz` module.
+# Receives frames through the private session reader via the `fuzz` module, and evicts them
+# through `test-support`.
 [[bench]]
 name = "backing"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz", "test-support"]
 
 [[bench]]
 name = "group"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "track"
@@ -177,13 +184,13 @@ harness = false
 [[bench]]
 name = "tail"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Drives the lite publisher's run loop through the `fuzz` module.
 [[bench]]
 name = "publisher"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "priority"
@@ -199,12 +206,12 @@ required-features = ["async"]
 [[bench]]
 name = "stats"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "session"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "refresh"
@@ -214,13 +221,19 @@ harness = false
 [[bench]]
 name = "bandwidth"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
+
+# Replays a fuzz input through the `fuzz` module's session target.
+[[bench]]
+name = "fill"
+harness = false
+required-features = ["_fuzz"]
 
 # Uses the `fuzz` module to observe source selection without public API.
 [[bench]]
 name = "retirement"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "auth"
@@ -239,23 +252,23 @@ harness = false
 [[bench]]
 name = "path"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Uses private weak-index ownership rather than timing deferred log retirement.
 [[bench]]
 name = "canonical"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "edges"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "standby"
 harness = false
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 # Not the workspace's lints: Verus sets the `verus_*` cfgs below when it proves the timestamp
 # arithmetic (see verify-verus/), and `cargo kani` sets `kani` for the proofs. The clippy lints repeat the workspace's.
@@ -265,3 +278,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(verus_only)",
 [lints.clippy]
 # Every suppression says why, so the next lint audit can judge it.
 allow_attributes_without_reason = "warn"
+# A guard held across an `.await` blocks every other task on its lock while this one sleeps,
+# and deadlocks one that takes it on the same thread; clippy.toml names kio's guards.
+await_holding_lock = "deny"
+await_holding_invalid_type = "deny"

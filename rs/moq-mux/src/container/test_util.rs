@@ -34,15 +34,17 @@ impl Live {
 			)
 			.unwrap();
 		insert(&mut catalog, track.name().to_string());
-		let snapshot = catalog.modify(None).unwrap();
-		let kind = if snapshot.video.renditions.contains_key(track.name()) {
+		let kind = if catalog
+			.modify(None)
+			.unwrap()
+			.video
+			.renditions
+			.contains_key(track.name())
+		{
 			crate::container::Kind::Video
-		} else if snapshot.text.renditions.contains_key(track.name()) {
-			crate::container::Kind::Data
 		} else {
 			crate::container::Kind::Audio
 		};
-		drop(snapshot);
 		let format = crate::catalog::hang::Wire::legacy(kind);
 		Self {
 			track: crate::container::Producer::new(track, format),
@@ -59,28 +61,13 @@ impl Live {
 		name: &str,
 		insert: impl FnOnce(&mut crate::catalog::Producer, String),
 	) -> crate::container::Producer<crate::catalog::hang::Wire> {
-		self.add_track_in(
-			name,
-			crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
-			insert,
-		)
-	}
-
-	/// Like [`Self::add_track`], but its frames are written in `wire`, whatever the catalog
-	/// declares: a raw producer under a Legacy entry writes frames with no timestamp prefix.
-	pub(crate) fn add_track_in(
-		&mut self,
-		name: &str,
-		wire: crate::catalog::hang::Wire,
-		insert: impl FnOnce(&mut crate::catalog::Producer, String),
-	) -> crate::container::Producer<crate::catalog::hang::Wire> {
 		let name = self.broadcast.unique_name(name);
 		let track = self
 			.broadcast
 			.create_track(name, hang::container::track_info(hang::catalog::PRIORITY.audio))
 			.unwrap();
 		insert(&mut self.catalog, track.name().to_string());
-		crate::container::Producer::new(track, wire)
+		crate::container::Producer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data))
 	}
 
 	/// One Avc3-shape H.264 rendition (320x240 at 30 fps).
@@ -107,14 +94,6 @@ impl Live {
 		config.container = Container::Legacy;
 		Self::new(".audio", |catalog, name| {
 			catalog.modify(None).unwrap().audio.renditions.insert(name, config);
-		})
-	}
-
-	/// One Legacy text rendition.
-	pub(crate) fn text(mut config: hang::catalog::TextConfig) -> Self {
-		config.container = Container::Legacy;
-		Self::new(".text", |catalog, name| {
-			catalog.modify(None).unwrap().text.renditions.insert(name, config);
 		})
 	}
 

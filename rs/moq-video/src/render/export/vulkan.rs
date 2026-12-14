@@ -673,6 +673,10 @@ mod tests {
 	#[tokio::test]
 	#[ignore = "needs a Vulkan device that exports memory; run by just rs gpu"]
 	async fn vulkan_export_round_trips() {
+		export_round_trips().await;
+	}
+
+	async fn export_round_trips() {
 		let (device, queue) = gpu().await.expect("a GPU adapter");
 		let size = Size::new(64, 32);
 		let mut exporter = Exporter::open(&device, &queue, size, Route::Gpu).unwrap();
@@ -705,52 +709,62 @@ mod tests {
 		assert!(exporter.copy(&source, Timestamp::ZERO).unwrap().is_some());
 	}
 
-	/// NVENC opens on the exported image's GPU, encodes each copy in place, and
-	/// gives every slot back once it has read it, so the pool never grows past
-	/// its depth.
 	#[cfg(feature = "nvidia")]
-	#[tokio::test]
-	#[ignore = "requires a Linux NVIDIA GPU with NVENC; run by just rs gpu"]
-	async fn nvenc_encodes_the_export_in_place() {
-		let instance = wgpu::Instance::default();
-		let adapter = instance
-			.enumerate_adapters(wgpu::Backends::VULKAN)
-			.await
-			.into_iter()
-			.find(|adapter| adapter.get_info().vendor == 0x10de)
-			.expect("an NVIDIA Vulkan adapter");
-		let (device, queue) = super::super::super::request_device(&adapter, &Default::default())
-			.await
-			.unwrap();
-		let size = Size::new(320, 240);
-		let config = crate::encode::Config::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap());
-		let (mut exporter, config, _) = Exporter::new(&device, &queue, &config).await.unwrap();
-		assert_eq!(exporter.route(), Route::Gpu);
-		assert_eq!(config.input, exporter.input());
-		let mut encoder = crate::encode::Encoder::new(&config).unwrap();
-		assert_eq!(encoder.name(), "nvenc");
+	mod nvidia {
+		use super::*;
 
-		let red = texture(&device, &queue, size, [255, 0, 0, 255]);
-		let mut encoded = Vec::new();
-		for index in 0..Exporter::DEPTH as u64 * 4 {
-			let timestamp = Timestamp::from_micros(index * 33_333).unwrap();
-			let pending = exporter.copy(&red, timestamp).unwrap().expect("a slot came back");
-			let frame = pending.wait().unwrap();
-			assert!(matches!(frame.surface, Surface::Vulkan(_)));
-			encoded.extend(encoder.encode_all(&frame).unwrap());
-			drop(frame);
-			let super::super::Slots::Vulkan(export) = &exporter.slots else {
-				unreachable!("checked the route above");
-			};
-			export.settle().await;
-			assert!(
-				export.pool.lock().unwrap().allocated <= 1,
-				"a slot was replaced rather than reused"
-			);
+		#[tokio::test]
+		#[ignore = "requires the NVIDIA Vulkan driver; run just rs nvidia"]
+		async fn exported_memory_round_trips() {
+			export_round_trips().await;
 		}
-		encoded.extend(encoder.flush_all().unwrap());
-		assert_eq!(encoded.len(), Exporter::DEPTH * 4);
-		assert!(encoded[0].keyframe);
+
+		/// NVENC opens on the exported image's GPU, encodes each copy in place, and
+		/// gives every slot back once it has read it, so the pool never grows past
+		/// its depth.
+		#[tokio::test]
+		#[ignore = "requires a Linux NVIDIA GPU with NVENC; run just rs nvidia"]
+		async fn nvenc_encodes_the_export_in_place() {
+			let instance = wgpu::Instance::default();
+			let adapter = instance
+				.enumerate_adapters(wgpu::Backends::VULKAN)
+				.await
+				.into_iter()
+				.find(|adapter| adapter.get_info().vendor == 0x10de)
+				.expect("an NVIDIA Vulkan adapter");
+			let (device, queue) = crate::render::request_device(&adapter, &Default::default())
+				.await
+				.unwrap();
+			let size = Size::new(320, 240);
+			let config = crate::encode::Config::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap());
+			let (mut exporter, config, _) = Exporter::new(&device, &queue, &config).await.unwrap();
+			assert_eq!(exporter.route(), Route::Gpu);
+			assert_eq!(config.input, exporter.input());
+			let mut encoder = crate::encode::Encoder::new(&config).unwrap();
+			assert_eq!(encoder.name(), "nvenc");
+
+			let red = texture(&device, &queue, size, [255, 0, 0, 255]);
+			let mut encoded = Vec::new();
+			for index in 0..Exporter::DEPTH as u64 * 4 {
+				let timestamp = Timestamp::from_micros(index * 33_333).unwrap();
+				let pending = exporter.copy(&red, timestamp).unwrap().expect("a slot came back");
+				let frame = pending.wait().unwrap();
+				assert!(matches!(frame.surface, Surface::Vulkan(_)));
+				encoded.extend(encoder.encode_all(&frame).unwrap());
+				drop(frame);
+				let crate::render::export::Slots::Vulkan(export) = &exporter.slots else {
+					unreachable!("checked the route above");
+				};
+				export.settle().await;
+				assert!(
+					export.pool.lock().unwrap().allocated <= 1,
+					"a slot was replaced rather than reused"
+				);
+			}
+			encoded.extend(encoder.flush_all().unwrap());
+			assert_eq!(encoded.len(), Exporter::DEPTH * 4);
+			assert!(encoded[0].keyframe);
+		}
 	}
 
 	/// Import `image` into `device` as its contract describes, check its ready

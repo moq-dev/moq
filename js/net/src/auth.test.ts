@@ -11,7 +11,9 @@ import {
 	type Requests,
 	Unsupported,
 } from "./auth.ts";
+import { establish } from "./connection/connect.ts";
 import { accept as acceptSession, connect as connectSession, type Session } from "./connection/index.ts";
+import type { Opened } from "./connection/session.ts";
 import { defined } from "./defined.test-util.ts";
 import { SessionCode, SessionError, StreamCode, StreamError, toStreamCode } from "./error.ts";
 import { appendFrame } from "./frame.test-util.ts";
@@ -67,7 +69,7 @@ async function settles(done: () => boolean): Promise<void> {
 }
 
 interface Pair {
-	client: Session;
+	client: Opened;
 	server: Session;
 	transport: MockTransport;
 }
@@ -80,7 +82,7 @@ async function connect(opts: {
 }) {
 	const pair = createMockTransportPair(opts.protocol);
 	const [client, server] = await Promise.all([
-		connectSession({ url, transport: pair.client, publish: opts.publish?.consume(), auth: opts.auth }),
+		establish({ url, transport: pair.client, publish: opts.publish?.consume(), auth: opts.auth }),
 		acceptSession({ transport: pair.server, url, publish: opts.serverPublish?.consume() }),
 	]);
 	return { client, server, transport: pair.client } satisfies Pair;
@@ -482,6 +484,42 @@ describe.each([Lite.ALPN_07])("%s", (protocol) => {
 		// What the session enforced is not revoked by its end.
 		expect(wireOf(client).auth.scope.peek()?.publish.size).toBeGreaterThan(0);
 		server.abort();
+	});
+
+	test.each([
+		["its own handle", undefined],
+		["a shared handle", () => new Handle()],
+	])("a session-gone reset after a grant keeps it for the close to end, on %s", async (_, shared) => {
+		// A browser hears a closing WebTransport session's streams reset with WT_SESSION_GONE,
+		// reported as code 0, before the close itself arrives.
+		const gone = new StreamError(0 as StreamCode, {
+			cause: Object.assign(new Error("session gone"), { source: "stream", streamErrorCode: 0 }),
+		});
+		// Each side presents its own credential: every stream's first reply is real, the next is gone.
+		const original = LiteAuthWire.prototype.read;
+		const replied = new Set<Stream>();
+		const read = spyOn(LiteAuthWire.prototype, "read").mockImplementation(function (
+			this: LiteAuthWire,
+			stream: Stream,
+		) {
+			if (replied.has(stream)) return Promise.reject(gone);
+			replied.add(stream);
+			return original.call(this, stream);
+		});
+		const warned = spyOn(console, "warn").mockImplementation(() => {});
+		const { client, server } = await connect({ publish: new OriginProducer(), protocol, auth: shared?.() });
+		try {
+			await settles(() => replied.size === 2);
+			for (let i = 0; i < 10; i++) await yieldNow();
+			// Not ended as a revocation: a publication is not judged against an emptied grant.
+			expect(wireOf(client).auth.grant.peek()?.publish.size).toBeGreaterThan(0);
+			expect(warned.mock.calls.some(([first]) => first === "auth token ended")).toBe(false);
+		} finally {
+			read.mockRestore();
+			warned.mockRestore();
+			client.abort();
+			server.abort();
+		}
 	});
 
 	test("a request waits for its token and survives union renewal", async () => {
@@ -1120,8 +1158,8 @@ test("a fetch abandoned while its token waits never reaches the wire", async () 
 	}
 });
 
-// The peer refuses a listing its token has not yet authorized, so the request waits for it.
-test("a listing waits for its token before reaching the wire", async () => {
+// The peer would refuse metadata requests before it authorizes the path.
+test("a listing and direct track info wait for their token before reaching the wire", async () => {
 	const origin = new OriginProducer();
 	const broadcastRoute = origin.route(Path.from("room/x"));
 	const broadcast = broadcastRoute.broadcast;
@@ -1138,10 +1176,20 @@ test("a listing waits for its token before reaching the wire", async () => {
 		if (!unanswered) throw new Error("missing token");
 		const opened = transport.sendStreams.bidi.length;
 		const tracks = wireOf(client).consume(Path.from("room/x")).tracks();
+		const direct = client.consumeBroadcast("room/x");
+		const video = direct.track("video");
+		const abort = new AbortController();
+		const abandoned = video.info({ signal: abort.signal });
+		await yieldNow();
+		abort.abort(new Error("left"));
+		await expect(abandoned).rejects.toBe(abort.signal.reason);
+		const info = video.info();
 		for (let i = 0; i < 10; i++) await yieldNow();
 		expect(transport.sendStreams.bidi.length).toBe(opened);
 		const issued = unanswered.accept(grant([], ["room"]));
 		await adding;
+		expect(await info).toBeDefined();
+		direct.close();
 		expect(await tracks.next()).toMatchObject({ kind: "added", name: "video" });
 		expect(await tracks.next()).toEqual({ kind: "synced" });
 		tracks.close();
