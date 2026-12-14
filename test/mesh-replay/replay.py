@@ -94,7 +94,7 @@ class Mesh:
         )
 
     def unreached(self, on: dict[str, str]) -> list[str]:
-        """The relays the first can't reach when each relay runs the build `on` names."""
+        """Live relays unreachable from the first member of `on` on their current builds."""
         links = [link for link in self.active(on).links if link.dialed_on(on[link.dial])]
         seen = {next(iter(on))}
         frontier = list(seen)
@@ -986,7 +986,7 @@ class Run:
     def versions(self) -> dict[str, str]:
         """Each dialed link's version, as its acceptor negotiated it on the newest open session the
         dialer's running process opened there, or `down` when it holds none or is not running. A
-        link its dialer's build does not dial is left out."""
+        link is omitted if either endpoint is outside the mesh or the dialer's build skips it."""
         with self.auth.lock:
             sessions = [e for e in self.auth.events if e["peer"]]
         ended = {e["id"] for e in sessions if e["event"] == "end"}
@@ -1666,7 +1666,7 @@ def version_rows(events: list[dict]) -> list[str]:
     after it, and the links that moved (`-` where the link was not dialed)."""
     out = []
     previous: dict[str, str] = {}
-    for event in events:
+    for index, event in enumerate(events):
         current = event.get("versions", {})
         if current == previous:
             continue
@@ -1679,8 +1679,8 @@ def version_rows(events: list[dict]) -> list[str]:
             if previous.get(name) != current.get(name)
         ]
         summary = ", ".join(f"{version} {n}" for version, n in sorted(counts.items()))
-        # The first row would list every link as moved; its counts say the same.
-        out.append(row([event["name"], summary or "-", "; ".join(moved) if previous else "-"]))
+        # The initial event would list every link as moved; its counts say the same.
+        out.append(row([event["name"], summary or "-", "; ".join(moved) if index else "-"]))
         previous = current
     return out
 

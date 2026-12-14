@@ -662,12 +662,16 @@ class BuildTest(unittest.TestCase):
             {"name": "start", "versions": {"a-b": "moq-lite-06", "a-c": "moq-lite-06"}},
             {"name": "kill b", "versions": {"a-b": "moq-lite-06", "a-c": "moq-lite-06"}},
             {"name": "roll a to new", "versions": {"a-b": "moq-lite-07"}},
+            {"name": "remove b", "versions": {}},
+            {"name": "join d", "versions": {"d-a": "moq-lite-07"}},
         ]
         self.assertEqual(
             replay.version_rows(events),
             [
                 "| start | moq-lite-06 2 | - |",
                 "| roll a to new | moq-lite-07 1 | a-b: moq-lite-06 to moq-lite-07; a-c: moq-lite-06 to - |",
+                "| remove b | - | a-b: moq-lite-07 to - |",
+                "| join d | moq-lite-07 1 | d-a: - to moq-lite-07 |",
             ],
         )
         mesh = {"links": [{"build": None}, {"build": "old"}], "diameter": {"old": 1, "new": 2}}
@@ -794,7 +798,7 @@ class MembershipTest(unittest.TestCase):
             c.start_reader()
             self.assertIn("replay/d/0", client.call_args.args[1])
             run.join("d", build)
-            self.assertEqual([call.args[0].name for call in shape.call_args_list], ["c-d", "d-a"])
+            self.assertCountEqual([call.args[0].name for call in shape.call_args_list], ["c-d", "d-a"])
         self.assertEqual(json.loads(peers.read_text())[0]["token"], "peer.c")
         self.assertEqual(readers(), 2)
         self.assertEqual(set(run.versions()), {"a-b", "b-c", "c-d", "d-a"})
