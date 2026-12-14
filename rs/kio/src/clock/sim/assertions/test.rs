@@ -3,8 +3,8 @@ use super::{super::run_seeded, Assertions};
 /// Hits `"even"` on even seeds and `"odd"` on odd ones, and checks an invariant every run.
 async fn case(seed: u64) {
 	crate::sim_always!(seed < 1000, "seed-bounded", "seed {seed}");
-	crate::sim_sometimes!(seed % 2 == 0, "even");
-	crate::sim_sometimes!(seed % 2 == 1, "odd");
+	crate::sim_sometimes!(seed.is_multiple_of(2), "even");
+	crate::sim_sometimes!(!seed.is_multiple_of(2), "odd");
 	crate::sim_sometimes!("every");
 	// Spawned tasks run on the same thread, so their hits count too.
 	crate::clock::sim::spawn(async { crate::sim_sometimes!("spawned") })

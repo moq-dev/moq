@@ -199,8 +199,8 @@ fn rand_draws_replay() {
 #[test]
 fn case_hits_count_toward_assertions() {
 	let replay = Replay::new(|seed: u64| async move {
-		kio::sim_sometimes!(seed % 2 == 0, "even");
-		kio::sim_sometimes!(seed % 2 == 1, "odd");
+		kio::sim_sometimes!(seed.is_multiple_of(2), "even");
+		kio::sim_sometimes!(!seed.is_multiple_of(2), "odd");
 	});
 	let mut sites = sim::Assertions::new(["even", "odd", "never"]);
 	sites.observe(|| {
