@@ -157,7 +157,9 @@ export class BroadcastCache {
 				validity: !named ? (cached?.selection.validity ?? new Validity()) : undefined,
 			};
 		}
-		return this.#blind.get(path) ?? new Blind();
+		// A same-turn reopen must not share the validity its predecessor's close will retire.
+		const blind = this.#blind.get(path);
+		return blind && this.#live(path, blind) ? blind : new Blind();
 	}
 
 	/**

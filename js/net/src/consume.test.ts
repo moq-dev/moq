@@ -8,6 +8,7 @@ import { WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
 import { hooks } from "./internal.ts";
 import { fresh as mint } from "./mint.ts";
+import { SessionBroadcast } from "./mock.ts";
 import * as Path from "./path.ts";
 
 test("cache identity follows the serving announcement, preserving held tracks", async () => {
@@ -63,6 +64,21 @@ test("withdrawing one interest keeps another interest's explicit identity", () =
 	held.close();
 	same?.close();
 	source.close();
+});
+
+test("a blind consume reopened before close cleanup keeps its own validity and cache entry", async () => {
+	const cache = new BroadcastCache();
+	const path = Path.from("room");
+	const old = cache.insert(path, cache.identity(path), new SessionBroadcast());
+	old.close();
+	const selection = cache.identity(path);
+	const next = cache.insert(path, selection, new SessionBroadcast());
+	await old.closed;
+	const shared = cache.get(path, cache.identity(path));
+	expect(shared?.closed).toBe(next.closed);
+	expect(selection.validity?.signal.aborted).toBe(false);
+	shared?.close();
+	next.close();
 });
 
 test("an announcement lifecycle retires a blind cache without disturbing unrelated paths", () => {
