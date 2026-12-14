@@ -3470,7 +3470,7 @@ function standing(): Error {
 }
 
 function dropped(): Error {
-	return new StreamError(StreamCode.Cancel, { message: "no route serves the track" });
+	return new StreamError(StreamCode.Unroutable, { message: "no route serves the track" });
 }
 
 /** Carries a group across route changes; see the module docs. */
