@@ -2,6 +2,7 @@
 """Tests for the mesh replay's parsing and accounting, which need no relay."""
 
 import importlib.util
+import json
 import sys
 import tempfile
 import threading
@@ -274,7 +275,7 @@ class ReaderReportTest(unittest.TestCase):
             }
         )
         relay = SimpleNamespace(name="a", readout=readout)
-        run = SimpleNamespace(relays={"a": relay})
+        run = SimpleNamespace(relays={"a": relay, "b": SimpleNamespace(readout=replay.ReaderLog(Path("/nonexistent")))})
         # The window ends almost a second after the reader last reported, as every window may.
         report = replay.Run.reader_report(run, 1.0, 6.9, {"c"})
         self.assertEqual(report["all"]["interrupted"], 0)
@@ -574,8 +575,9 @@ class BuildTest(unittest.TestCase):
 
         link = replay.Link("a", "b", None, True, {})
         run = SimpleNamespace(
-            relays={"a": SimpleNamespace(build=dial), "b": SimpleNamespace(build=accept)},
-            mesh=SimpleNamespace(links=[link]),
+            relays={"a": SimpleNamespace(build=dial), "b": SimpleNamespace(build=accept), "c": SimpleNamespace()},
+            mesh=replay.Mesh("test", list("abc"), [link]),
+            dynamic=False,
             shaper_port={link.name: 1},
             auth_port=4,
             log="info",
@@ -611,7 +613,7 @@ class BuildTest(unittest.TestCase):
                 )
                 for name in "abc"
             },
-            mesh=SimpleNamespace(links=links),
+            mesh=replay.Mesh("test", list("abc"), links),
         )
 
         def versions():
@@ -716,12 +718,113 @@ class BuildTest(unittest.TestCase):
         self.assertNotIn("upstream", relay.config(old))
 
 
+class MembershipTest(unittest.TestCase):
+    def test_each_step_must_be_connected_and_live(self):
+        mesh = replay.load_mesh(mesh_file(RING))
+        held = 'held = ["d"]\n'
+        join = '[[events]]\nkind = "join"\nbuild = "old"\nrelays = ["d"]\n'
+        remove = '[[events]]\nkind = "remove"\nrelays = ["d"]\n'
+        for script, error in [
+            ('held = ["b", "d"]', "at startup"),
+            ('held = ["b", "c", "d"]\n' + join.replace('["d"]', '["c", "d"]'), "after join c"),
+            (held + remove.replace('["d"]', '["b", "c"]'), "after remove b"),
+            (join, "not held"),
+            (held + join + remove + join, "not held"),
+            (held + remove, "not live"),
+            (remove + remove, "not live"),
+            (held + join.replace("old", "other"), "build"),
+            (held + join + "times = 2", "repeat"),
+            (held + '[[events]]\nkind = "kill"\nrelay = "d"', "not live"),
+            (remove + '[[events]]\nkind = "reopen-link"\nlink = "d-a"', "reopen-link names"),
+            (remove.replace('["d"]', '["a", "b", "c", "d"]'), "last live"),
+        ]:
+            with self.subTest(script=script), self.assertRaisesRegex(ValueError, error):
+                replay.load_script(mesh_file(script), mesh)
+        roll = '[[events]]\nkind = "roll"\nto = "new"\n'
+        script = replay.load_script(mesh_file(held + roll + join + roll + remove + roll), mesh)
+        self.assertEqual(
+            [e["relays"] for e in script.events if e["kind"] == "roll"], [list("abc"), list("abcd"), list("abc")]
+        )
+
+    def test_join_and_drain_change_only_incident_links_and_live_readers(self):
+        mesh = replay.load_mesh(mesh_file(RING))
+        script = replay.load_script(
+            mesh_file(
+                'held = ["d"]\n[[events]]\nkind = "join"\nbuild = "new"\nrelays = ["d"]\n'
+                '[[events]]\nkind = "remove"\nrelays = ["d"]'
+            ),
+            mesh,
+        )
+        args = SimpleNamespace(
+            dir=tempfile.mkdtemp(dir=SCRATCH.name),
+            broadcasts=1,
+            follow=0,
+            bench="",
+            shaper="",
+            new="",
+            old="",
+            new_versions="",
+            old_versions="",
+            log="info",
+            ports=",".join(map(str, range(1, replay.ports_needed(mesh) + 1))),
+        )
+        auth = SimpleNamespace(lock=threading.Lock(), events=[])
+        with unittest.mock.patch.object(replay, "Auth", return_value=auth):
+            run = replay.Run(args, mesh, script)
+        build = run.builds["new"]
+        for relay in run.relays.values():
+            relay.build = build
+            relay.proc.log.touch()
+        c = run.relays["c"]
+        peers = Path(tomllib.loads(c.config(build))["cluster"]["api"]["url"])
+        self.assertEqual(json.loads(peers.read_text()), [])
+        c.readout.paths = {"replay/d/0": replay.Follow(), "replay/b/0": replay.Follow()}
+
+        def readers():
+            return run.reader_report(0, 1, set())["all"]["readers"]
+
+        self.assertEqual(readers(), 1)
+        self.assertEqual(set(run.versions()), {"a-b", "b-c"})
+        d = run.all_relays["d"]
+        d.start = lambda build: setattr(d, "build", build)
+        with (
+            unittest.mock.patch.object(run, "start_shaper") as shape,
+            unittest.mock.patch.object(replay.Relay, "client") as client,
+        ):
+            c.start_reader()
+            self.assertIn("replay/d/0", client.call_args.args[1])
+            run.join("d", build)
+            self.assertEqual([call.args[0].name for call in shape.call_args_list], ["c-d", "d-a"])
+        self.assertEqual(json.loads(peers.read_text())[0]["token"], "peer.c")
+        self.assertEqual(readers(), 2)
+        self.assertEqual(set(run.versions()), {"a-b", "b-c", "c-d", "d-a"})
+        self.assertIn(d.reader, run.procs())
+        with (
+            unittest.mock.patch.object(d.proc, "end") as end,
+            unittest.mock.patch.object(d.proc, "wait", return_value=0),
+            unittest.mock.patch.object(run, "settle", return_value=(0, 0, [], [])),
+            unittest.mock.patch.object(replay.Proc, "stop", autospec=True) as stop,
+        ):
+            run.run_event(script.events[1])
+            end.assert_called_once_with(replay.signal.SIGTERM)
+            self.assertCountEqual(
+                [call.args[0] for call in stop.call_args_list],
+                [d.reader, d.publisher, run.shapers["c-d"], run.shapers["d-a"]],
+            )
+        self.assertEqual({link["link"] for link in run.events[-1]["links"]}, {"c-d", "d-a"})
+        self.assertEqual(json.loads(peers.read_text()), [])
+        self.assertEqual(readers(), 1)
+        self.assertEqual(set(run.versions()), {"a-b", "b-c"})
+        self.assertNotIn(d.reader, run.procs())
+        self.assertNotIn(run.shapers["d-a"], run.procs())
+
+
 class EventTest(unittest.TestCase):
     def test_a_roll_repeats_its_times(self):
         from types import SimpleNamespace
 
         rolls = []
-        run = SimpleNamespace(roll=lambda to, relays, suffix: rolls.append((to, suffix)))
+        run = SimpleNamespace(drain=lambda to, relays, suffix: rolls.append((to, suffix)))
         replay.Run.run_event(run, {"kind": "roll", "to": "new", "relays": ["a"], "times": 2})
         self.assertEqual(rolls, [("new", " (1/2)"), ("new", " (2/2)")])
 
