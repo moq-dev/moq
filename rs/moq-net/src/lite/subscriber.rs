@@ -60,6 +60,8 @@ pub(super) struct SubscriberConfig {
 	/// Bytes of path the peer's lite-07 claims may name at once
 	/// (`session::Limits::announce_bytes`).
 	pub announce_bytes: crate::session::Slots,
+	/// Tracks the peer's TRACKS listings may hold at once (`session::Limits::tracks`).
+	pub tracks: crate::session::Slots,
 	/// The viewers whose sum the PROBE stream sends as its target.
 	pub viewers: bandwidth::Viewers,
 }
@@ -172,6 +174,8 @@ pub(super) struct Shared {
 	pub(super) announces: crate::session::Slots,
 	/// Bytes of path the peer's lite-07 claims may name at once.
 	announce_bytes: crate::session::Slots,
+	/// Tracks the peer's TRACKS listings may hold at once (`session::Limits::tracks`).
+	tracks: crate::session::Slots,
 	/// The viewers whose sum the PROBE stream sends as its target.
 	pub(super) viewers: bandwidth::Viewers,
 	/// The identities minted for the paths the peer advertises without one, shared by the
@@ -767,6 +771,7 @@ impl Subscriber {
 			auth: config.auth,
 			announces: config.announces,
 			announce_bytes: config.announce_bytes,
+			tracks: config.tracks,
 			viewers: config.viewers,
 			minted: Default::default(),
 		});
@@ -1925,10 +1930,12 @@ impl GroupRecv {
 			}
 			Err(err) => {
 				tracing::debug!(%err, group = %group.key, "group error");
-				let _ = match self.reader.evicted() {
-					true => group.abort_local(err.clone()),
-					false => group.abort(err.clone()),
-				};
+				match self.reader.evicted() {
+					true => group.evict(),
+					false => {
+						let _ = group.abort(err.clone());
+					}
+				}
 				Err(err)
 			}
 		};
@@ -2310,7 +2317,7 @@ impl FrameIngest {
 							// generic `Dropped`; the peer's reset unless the transport
 							// evicted the stream here.
 							match reader.evicted() {
-								true => frame.abort_with(err.clone()),
+								true => frame.evict(),
 								false => frame.abort_received(err.clone()),
 							}
 							return Poll::Ready(Err(err));
@@ -2967,7 +2974,7 @@ struct TracksRecv {
 	open: crate::transport::open::Open,
 	session: Transport,
 	stream: Option<Stream<Transport, Version>>,
-	/// What the peer lists, by kind then name, each holding an `announces` slot: discovery
+	/// What the peer lists, by kind then name, each holding a `tracks` slot: discovery
 	/// state the peer makes us hold.
 	listed: TracksListed,
 	synced: bool,
@@ -3070,7 +3077,7 @@ impl TracksRecv {
 					if listed.contains_key(&name) {
 						return Poll::Ready(Err(Error::ProtocolViolation));
 					}
-					let slot = source.subscriber.announces.acquire()?;
+					let slot = source.subscriber.tracks.acquire()?;
 					match info {
 						lite::Listed::Track(info) => source.lister.add(name.clone(), crate::track::Info::from(info))?,
 						lite::Listed::Datagrams(info) => source.lister.add(name.clone(), datagram::Info::from(info))?,
@@ -5704,13 +5711,12 @@ impl FinishedServe {
 	}
 
 	/// Whole-group fills go on one-shot bounded SUBSCRIBEs (`RangeFills`). On lite-07, frame
-	/// slices / flights go on `SubFillRun` (also one-shot SUBSCRIBE); an older wire has no
-	/// request for part of a group, so it refuses them.
+	/// slices / flights go on `SubFillRun`. Older wires replay suffixes from frame zero.
 	fn take_fill(&mut self, serve: &TrackServe, fill: track::FillGroups) {
 		let Some(serving) = &self.serving else {
 			return;
 		};
-		if whole_groups(&fill) {
+		if whole_groups(&fill) || (!serve.subscriber.version.has_ranges() && replayable(&fill)) {
 			self.range_fills.push(fill);
 		} else if serve.subscriber.version.has_ranges() {
 			let info = FetchInfo::Known(serving.info().clone());
@@ -6799,7 +6805,7 @@ impl ServeLoop {
 	/// Serve a reader's or a fetch's `fill`:
 	/// - On lite-07: whole-group fills ride the active subscription (or one-shot bounded
 	///   SUBSCRIBE) via `range_fills`; frame slices / flights use one-shot SUBSCRIBE (`SubFillRun`).
-	/// - On lite-05/06: whole-group fills ride a subscription of their own via `range_fills`;
+	/// - On lite-05/06: whole groups and suffixes ride a subscription of their own via `range_fills`;
 	///   frame slices and flights wait on the live feed, as there is no FETCH.
 	/// - Before lite-05: wait on the live feed.
 	fn take_fill(&mut self, serve: &TrackServe, fill: track::FillGroups) {
@@ -6815,7 +6821,7 @@ impl ServeLoop {
 				let info = FetchInfo::Known(self.serving.info().clone());
 				self.fetches.push(FillServeRun::new(serve.clone(), fill, info));
 			}
-		} else if serve.subscriber.version.has_track_stream() && whole_groups(&fill) {
+		} else if serve.subscriber.version.has_track_stream() && replayable(&fill) {
 			self.range_fills.push(fill);
 		} else {
 			// Nothing on the wire asks for part of a group: wait for the live feed, which a
@@ -7210,8 +7216,8 @@ impl ServeLoop {
 			//
 			// A lite-07 drop is this subscription's alone: it ends the copy it was delivering, and
 			// a reader still owed the group asks for it afresh. Before lite-07 a drop carries no
-			// code and only ever names staleness, judged under no budget this side can see:
-			// superseded, as it always read. A group a fill still owes is left to the fill's
+			// code. Bare readers see OLD, but a routed reader holding the group can recover.
+			// A group a fill still owes is left to the fill's
 			// recovery, which asks with no max delay: the publisher answers both, and which lands
 			// first must not decide what the reader gets.
 			lite::SubscribeResponse::Drop(dropped) => {
@@ -7925,8 +7931,14 @@ fn spans_groups(fill: &track::FillGroups) -> bool {
 /// Whether `fill` asks for one or more whole groups (not a flight, frame slice, or mid-group
 /// start), so it can union into an active SUBSCRIBE or ride `RangeFills`.
 fn whole_groups(fill: &track::FillGroups) -> bool {
+	fill.start().frame == 0 && replayable(fill)
+}
+
+/// A legacy range can deliver the whole group and let the cursor skip its prefix.
+/// Flights and capped slices require a frame boundary on the wire.
+fn replayable(fill: &track::FillGroups) -> bool {
 	let last = fill.end().saturating_sub(1);
-	!fill.is_flight() && fill.start().frame == 0 && fill.group(last).frame_end().is_none()
+	!fill.is_flight() && fill.group(last).frame_end().is_none()
 }
 
 /// Serves one fill a group at a time, newest first for a descending reader, each with its

@@ -1944,6 +1944,97 @@ test("fill: a dropped lookup places the time by the group below its floor", asyn
 	broadcast.close();
 });
 
+// A time start on an empty track asks its handler from 0 rather than wait for a live group; an
+// open group the handler answers with places it only once its End says where it ends. Mirrors the
+// Rust `an_open_group_answering_an_empty_tracks_time_start_waits_for_its_end`.
+test("fill: an open group answering an empty track's time start waits for its end", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const requests = track.requests();
+	const write = (group: ReturnType<typeof track.appendGroup>, at: number) =>
+		group.writeFrame({ payload: enc.encode(`f${at}`), timestamp: Timestamp.fromMillis(at) });
+	const reader = track.subscribe(fromTime(1700n));
+	const start = () => hooks.servingResolved(reader)[0]?.start;
+	void reader.recvGroup();
+	const fill = defined(await requests.requestedFill());
+	expect([fill.start, fill.floor]).toEqual([1700n, 0n]);
+	const answered = defined(fill.accept(1000n));
+	write(answered, 1000);
+	for (let i = 0; i < 20; i++) await yieldNow();
+	expect(start()).toBeUndefined();
+	answered.finishAt(1400n);
+	fill.close();
+	for (let i = 0; i < 20; i++) await yieldNow();
+	expect(start()).toBe(1400n);
+	reader.close();
+	requests.close();
+	broadcast.close();
+});
+
+test("fill: a time start on an empty finished track needs no answer", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const requests = track.requests();
+	const reader = track.subscribe(fromTime(1700n));
+	const next = reader.recvGroup();
+	const fill = defined(await requests.requestedFill());
+	track.finish();
+	expect(hooks.servingResolved(reader)[0]?.start).toBe(1700n);
+	expect(fill.wanted()).toBeUndefined();
+	expect(await next).toBeUndefined();
+	fill.close();
+	reader.close();
+	requests.close();
+	broadcast.close();
+});
+
+test("fill: a time start keeps its answer when the producer closes before the next poll", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const requests = track.requests();
+	const reader = track.subscribe(fromTime(1700n));
+	const next = reader.recvGroup();
+	const fill = defined(await requests.requestedFill());
+	const group = defined(fill.accept(1000n));
+	group.writeFrame({ payload: enc.encode("frame"), timestamp: Timestamp.fromMillis(1000) });
+	group.finishAt(1400n);
+	fill.close();
+	track.finish();
+	track.close();
+	expect(await next).toBeUndefined();
+	expect(hooks.servingResolved(reader)[0]?.start).toBe(1400n);
+	reader.close();
+	requests.close();
+	broadcast.close();
+});
+
+// A live group placing an empty track's time start before its lookup answers withdraws the lookup,
+// open or not. Mirrors the Rust `a_live_group_places_an_empty_tracks_time_start_first`.
+test("fill: a live group places an empty track's time start first", async () => {
+	// Finished below the time, open with a frame below it, and open starting at it.
+	for (const [key, finished] of [
+		[1000n, true],
+		[1000n, false],
+		[1700n, false],
+	] as const) {
+		const broadcast = new BroadcastProducer();
+		const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+		const requests = track.requests();
+		const reader = track.subscribe(fromTime(1700n));
+		const next = reader.ordered().nextGroup();
+		const fill = defined(await requests.requestedFill());
+		expect(fill.wanted()).toBe(1700n);
+		const live = hooks.createEmpty(track, key);
+		live.writeFrame({ payload: enc.encode(`f${key}`), timestamp: Timestamp.fromMillis(Number(key)) });
+		if (finished) live.finish();
+		expect((await next)?.start).toBe(key);
+		expect(fill.wanted()).toBeUndefined();
+		reader.close();
+		requests.close();
+		broadcast.close();
+	}
+});
+
 // A history handler pacing on its readers writes the group a lookup waits on: the lookup reads it,
 // so neither waits on the other. Mirrors the Rust
 // `a_looked_up_group_is_read_while_its_writer_paces_on_readers`.

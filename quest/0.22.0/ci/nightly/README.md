@@ -714,8 +714,9 @@ New children:
   each time it did, so the cost grew faster than quadratically with retained groups.
 - `Tests (test drill-sensitivity)`: the backpressure drill misses subscriber-leaks-broadcasts (fixed by [moq-dev/moq#11057](https://github.com/moq-dev/moq/pull/11057)),
   bisected to [moq-dev/moq#10595](https://github.com/moq-dev/moq/pull/10595).
-- `Nightly (Rust benchmark tests)`: [an ordered reader waits on an unresolved group](/quest/0.22.0/ci/nightly/receive-windows-unresolved.md)
-  in `benchmark_receive_windows`, a flake that reproduces locally at 0 to 80% depending on the commit.
+- `Nightly (Rust benchmark tests)`: an ordered reader waits on an unresolved group
+  in `benchmark_receive_windows`, a flake that reproduces locally at 0 to 80% depending on the commit
+  (fixed by [moq-dev/moq#11489](https://github.com/moq-dev/moq/pull/11489)).
 - `Nightly (Relay session benchmarks)`: `ietf-relay-delivery` (accepted and quest deleted 2026-12-07 by maintainer: IETF draft-22 only),
   four `moq-transport-22` cells +10.5% to +16.6%; suspect [moq-dev/moq#10632](https://github.com/moq-dev/moq/pull/10632).
 - `Nightly (Rust supplemental benchmarks)` (now `Rust standalone benchmarks`): moq-auth's key lookup, +14.5% (fixed by [moq-dev/moq#11054](https://github.com/moq-dev/moq/pull/11054)).
@@ -786,10 +787,9 @@ scheduled TS [49041014884](https://github.com/moq-dev/moq/actions/runs/490410148
 Release-gating blockers filed in `quest/0/`:
 - [Windows `just` action missing `unzip`](/quest/0/windows-just-unzip.md): culprit [moq-dev/moq#11379](https://github.com/moq-dev/moq/pull/11379), breaking 8 jobs (`platform / Windows`, `libmoq`, `moq-cli`, `moq-relay`, `Release FFI / Shared moq-ffi`, `Release FFI / C++ native input`, `Release FFI / Release Go FFI / Package`, `Release FFI / Release Kotlin FFI / Package`).
 - ARM `vst3.rs` clippy casts and `test_plugins` fixture (fixed by [moq-dev/moq#11518](https://github.com/moq-dev/moq/pull/11518)): culprit [moq-dev/moq#11026](https://github.com/moq-dev/moq/pull/11026), breaking `Gate`, `features / Features (rs features lint)`, and `features / Features (rs features test)` (leaving 11,944/14,881 tests unexecuted).
-- [`kio::order::acquire` unused type parameter under `--release`](/quest/0/kio-order-release-warning.md): culprit [moq-dev/moq#10993](https://github.com/moq-dev/moq/pull/10993), breaking `x11 / SHM and GetImage`.
 - `api-diff` failure on `@moq/net` (fixed; `consumeBroadcast` becomes required in [0.23](/quest/0.23/js-session-consume-broadcast-required.md)): breaking `api-diff / Public API` on `@moq/net`'s `Connection.Session.consumeBroadcast`. The `moq-net` and `moq-tokio` failures were re-exports from other crates, which `sh/api-diff/reexports.py` now verifies against their released shapes; `ClaimShape` and `fuzz::evict` sit behind the private `_fuzz` feature.
 - [`Media (firefox player)` audio sample-rate change stall](/quest/0/media-firefox-sample-rate.md): `audioContext: "suspended"` in `audio-format`.
-- [`TS long recovery` `export error: Lag` panic](/quest/0/ts-long-recovery-lag.md): consecutive scheduled `ts.yml` failures on `long_faults_hold_their_latency` plus missing `Upload failure artifacts` path.
+- `TS long recovery` `export error: Lag` panic (fixed by [moq-dev/moq#11509](https://github.com/moq-dev/moq/pull/11509) and [moq-dev/moq#11511](https://github.com/moq-dev/moq/pull/11511)): consecutive scheduled `ts.yml` failures on `long_faults_hold_their_latency` plus missing `Upload failure artifacts` path.
 
 Owned elsewhere:
 - `platform / macOS`: failed in `Rust cache` on B2 `503 Service Unavailable (SlowDown)`: [mbx-doctor-throttled](/quest/0.22.0/ci/mbx-doctor-throttled.md).

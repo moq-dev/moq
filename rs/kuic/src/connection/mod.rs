@@ -474,6 +474,7 @@ impl<R: Route> Conn<R> {
 	pub fn streams(&mut self) -> Streams<'_> {
 		Streams {
 			state: &mut self.streams,
+			pending: &mut self.spaces[SpaceId::Data].pending,
 			closed: self.state.is_closed(),
 		}
 	}
@@ -500,6 +501,7 @@ impl<R: Route> Conn<R> {
 		if let Some(err) = self.streams.waits.lost() {
 			return Poll::Ready(Err(err.clone()));
 		}
+		self.streams.begin_quiesce(code);
 		// The peer's stalled streams can fill `keep`, so look it up in constant time.
 		let keep: rustc_hash::FxHashSet<StreamId> = keep.iter().copied().collect();
 		let sending = self.streams.sending(&keep);
@@ -536,6 +538,7 @@ impl<R: Route> Conn<R> {
 		allow(dead_code, reason = "only the _quiesce feature calls it")
 	)]
 	fn quiesce_abandon(&mut self, code: VarInt, keep: &[StreamId]) {
+		self.streams.begin_quiesce(code);
 		let quiesced = self.streams.quiesced();
 		self.reset_quiesced(quiesced);
 		let keep: rustc_hash::FxHashSet<StreamId> = keep.iter().copied().collect();
@@ -609,6 +612,7 @@ impl<R: Route> Conn<R> {
 		// A write that blocked on the peer's credit, or the congestion controller, woke this call:
 		// date its wait from here.
 		self.observe_waits(now);
+		self.forget_retired_new_cids();
 		if let Some(conn) = R::many(self) {
 			conn.drop_stale_frames();
 		}
@@ -1752,14 +1756,17 @@ impl<R: Route> Conn<R> {
 	/// the handshake having negotiated multipath, which the many-path route handles
 	pub(crate) fn handle_event(&mut self, event: ConnectionEvent) -> Option<Promote> {
 		use ConnectionEventInner::*;
-		match event.0 {
+		let promote = match event.0 {
 			// The endpoint routes this connection only path 0's datagrams as events of their own
 			Datagram(datagram) => self.handle_datagram(R::ZERO, datagram),
 			Other(event) => {
 				self.handle_other(*event);
 				None
 			}
-		}
+		};
+		// The datagram may have retired connection IDs, or declared lost a packet carrying them
+		self.forget_retired_new_cids();
+		promote
 	}
 
 	/// Handle a datagram whose first packet named a connection ID of `path`
@@ -1984,6 +1991,8 @@ impl<R: Route> Conn<R> {
 				}
 			}
 		}
+		// A loss, or a probe of the packets in flight, may have queued a retired connection ID again
+		self.forget_retired_new_cids();
 		self.observe_waits(now);
 	}
 
@@ -4478,7 +4487,7 @@ impl<R: Route> Conn<R> {
 			);
 			self.migrate(now, path, remote);
 			// Break linkability, if possible
-			self.update_rem_cid(path);
+			self.update_rem_cid(path)?;
 			self.paths[path].spin = false;
 		}
 
@@ -4550,11 +4559,7 @@ impl<R: Route> Conn<R> {
 		let inserted = queue
 			.insert(frame)
 			.map_err(|_| TransportError::CONNECTION_ID_LIMIT_ERROR(""))?;
-		// Every path the connection may keep holds the peer's connection IDs, so may queue as
-		// many retirements
-		let paths = R::many_ref(self)
-			.and_then(Conn::path_limit)
-			.map_or(1, |paths| u64::from(paths.get()));
+		let paths = self.retiring_paths();
 		match inserted {
 			Inserted::Queued => {}
 			Inserted::Advanced { retired, reset_token } => {
@@ -4587,11 +4592,40 @@ impl<R: Route> Conn<R> {
 		{
 			self.spaces[SpaceId::Data]
 				.pending
-				.retire_cids
-				.extend(retired.map(|seq| (R::id(path), seq)));
+				.retire_cids(R::id(path), retired, paths)?;
 			self.set_reset_token(path, reset_token);
 		}
 		Ok(())
+	}
+
+	/// How many paths' worth of retirements of the peer's connection IDs may be queued: every path
+	/// the connection may keep holds the peer's connection IDs, so may queue as many
+	fn retiring_paths(&self) -> u64 {
+		R::many_ref(self)
+			.and_then(Conn::path_limit)
+			.map_or(1, |paths| u64::from(paths.get()))
+	}
+
+	/// Drop the queued NEW_CONNECTION_ID frames of connection IDs the peer has retired, whether it
+	/// retired them before they were sent or a lost packet carrying one queued it again, so the
+	/// queue holds no more than the peer's limit per path once a datagram, timeout, or send is
+	/// handled
+	#[inline]
+	fn forget_retired_new_cids(&mut self) {
+		if !self.spaces[SpaceId::Data].pending.new_cids.is_empty() {
+			self.forget_retired_new_cids_now();
+		}
+	}
+
+	#[cold]
+	#[inline(never)]
+	fn forget_retired_new_cids_now(&mut self) {
+		let cids = &self.cids;
+		self.spaces[SpaceId::Data].pending.new_cids.retain(|issued| {
+			R::path(issued.path)
+				.and_then(|path| cids.get(path))
+				.is_some_and(|cids| cids.local.is_active(issued.sequence))
+		});
 	}
 
 	/// Handle a RETIRE_CONNECTION_ID, or a PATH_RETIRE_CONNECTION_ID, of one of `path`'s
@@ -4775,24 +4809,35 @@ impl<R: Route> Conn<R> {
 		if self.state.is_closed() {
 			return;
 		}
-		self.update_rem_cid(R::data_path(self));
+		let path = R::data_path(self);
+		// Rebinding is this end's doing, so it closes nothing: it switches only while the queue has
+		// room for every retirement a switch makes, at most a queue's worth, and otherwise keeps
+		// the peer's connection ID it sends to
+		if self.spaces[SpaceId::Data].pending.retire_room(self.retiring_paths()) >= CidQueue::LEN as u64 {
+			let switched = self.update_rem_cid(path);
+			debug_assert!(switched.is_ok(), "the queue had room");
+		}
 		self.ping();
 		// The PING and any RETIRE_CONNECTION_ID are due now.
 		self.streams.waits.wake_transmit();
 	}
 
 	/// Switch `path` to a previously unused remote connection ID, if possible
-	fn update_rem_cid(&mut self, path: R::Path) {
+	///
+	/// Fails once the retirements it queues would pass the cap, as when a peer keeps migrating and
+	/// issuing connection IDs while this end cannot send.
+	fn update_rem_cid(&mut self, path: R::Path) -> Result<(), TransportError> {
 		let Some((reset_token, retired)) = self.cids[path].remote.as_mut().and_then(CidQueue::next) else {
-			return;
+			return Ok(());
 		};
 
 		// Retire the current remote CID and any CIDs we had to skip.
+		let paths = self.retiring_paths();
 		self.spaces[SpaceId::Data]
 			.pending
-			.retire_cids
-			.extend(retired.map(|seq| (R::id(path), seq)));
+			.retire_cids(R::id(path), retired, paths)?;
 		self.set_reset_token(path, reset_token);
+		Ok(())
 	}
 
 	/// The stateless reset token of the peer's CID `path` sends to; none once it is abandoned, so
@@ -5073,10 +5118,12 @@ impl<R: Route> Conn<R> {
 
 		// NEW_CONNECTION_ID, and PATH_NEW_CONNECTION_ID for the other paths
 		while let Some(&issued) = space.pending.new_cids.last() {
-			// A path ID spent or abandoned since needs none
+			// A path ID spent or abandoned since needs none, nor a connection ID the peer retired
+			// since a lost packet carrying it queued it again
 			let Some(cids) = R::path(issued.path)
 				.filter(|&path| self.paths.get(path).is_none_or(Path::is_open))
 				.and_then(|path| self.cids.get(path))
+				.filter(|cids| cids.local.is_active(issued.sequence))
 			else {
 				space.pending.new_cids.pop();
 				continue;

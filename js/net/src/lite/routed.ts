@@ -127,12 +127,17 @@ export class Routed {
 	#matching?: ReturnType<typeof overlapping<Scope>>;
 	/** The prefixes asked of the peer. */
 	#asked = new Map<bigint, Asked>();
+	/** The prefixes asked, indexed until #asked next changes. */
+	#askedRegions?: Regions;
 	/** Synced requests surviving the edit, indexed by path and hidden visibility. */
 	#ready = new Map<Path.Valid, boolean>();
 	#desired?: Map<Path.Valid, boolean>;
 	/** Grant certified by the last OK, minus subsequent revocations. */
 	#covered?: Path.Prefixes;
-	#widening: Path.Valid[] = [];
+	/** What the grant shows beyond what #covered certifies, indexed. */
+	#widening = new Regions([]);
+	/** The widening's regions before and after the last grant change: the readers whose SYNCED it can move. */
+	#rewidened: Path.Valid[] = [];
 	#nextPrefix = 0n;
 	/** One edit at a time, from collecting synchronous changes through ANNOUNCE_OK. */
 	#editing?: { kind: "collecting" } | { kind: "sent"; remove: Set<bigint>; add: bigint[]; grant?: Path.Prefixes };
@@ -190,13 +195,17 @@ export class Routed {
 			this.#covered = this.#covered?.intersect(next) ?? next;
 			if (this.#editing?.kind === "sent") this.#editing.grant = this.#editing.grant?.intersect(next) ?? next;
 		}
-		this.#widening = gained(this.#covered, next);
+		const widened = this.#widening.paths;
+		this.#widening = new Regions(gained(this.#covered, next));
+		this.#rewidened = [...widened, ...this.#widening.paths];
+		// Only the prefixes asked and the readers a region the grant now shows overlaps, found by
+		// lookup, so a change elsewhere visits none of them.
 		const regions = gained(granted, next);
-		const overlaps = (prefix: Path.Valid) =>
-			regions.some((region) => Path.hasPrefix(region, prefix) || Path.hasPrefix(prefix, region));
-		if ([...this.#asked.values()].some((asked) => overlaps(asked.path))) this.#regranted = true;
-		for (const [prefix, scope] of this.#scopes) {
-			if (!overlaps(prefix)) continue;
+		if (regions.length === 0) return;
+		this.#askedRegions ??= new Regions(Array.from(this.#asked.values(), (asked) => asked.path));
+		const asked = this.#askedRegions;
+		if (regions.some((region) => asked.touches(region))) this.#regranted = true;
+		for (const scope of this.#touching(regions)) {
 			this.#regranted = true;
 			for (const reader of scope.readers) reader.announced.behind();
 		}
@@ -265,8 +274,12 @@ export class Routed {
 		this.#regrant();
 		if ((changed || previous !== this.#granted) && this.#desired) {
 			if (changed) this.#desired = undefined;
-			// Reconsider deferred SYNCEDs once per burst even if the wire is busy.
-			if (this.#editing?.kind === "sent") queueMicrotask(() => this.#release());
+			// Reconsider deferred SYNCEDs once per burst even if the wire is busy: every reader's
+			// after a demand change, and after a grant change only those its widening moved past.
+			if (this.#editing?.kind === "sent") {
+				const rewidened = changed ? undefined : this.#rewidened;
+				queueMicrotask(() => this.#release(rewidened && this.#touching(rewidened)));
+			}
 		}
 		if (this.#editing) return;
 		if (!changed && !this.#regranted) return;
@@ -298,6 +311,7 @@ export class Routed {
 		for (const { prefix, hidden } of add) {
 			const id = this.#nextPrefix++;
 			this.#asked.set(id, { path: prefix, hidden, state: "pending" });
+			this.#askedRegions = undefined;
 			added.push(id);
 		}
 		this.#editing = { kind: "sent", remove: new Set(remove), add: added, grant: this.#granted };
@@ -316,14 +330,21 @@ export class Routed {
 	#answered(prefix: Path.Valid): boolean {
 		if (this.#finished || this.#silent) return true;
 		if (!this.#ready.size) return false;
-		if (this.#widening.some((region) => Path.hasPrefix(region, prefix) || Path.hasPrefix(prefix, region)))
-			return false;
+		if (this.#widening.touches(prefix)) return false;
 		this.#desired ??= this.#wanted();
 		for (const path of coveringPrefixes(prefix)) {
 			const hidden = this.#desired.get(path);
 			if (hidden !== undefined) return this.#ready.get(path) === hidden;
 		}
 		return false;
+	}
+
+	// The reader scopes at, above, or beneath any of `regions`, each once.
+	#touching(regions: readonly Path.Valid[]): Set<Scope> {
+		this.#matching ??= overlapping(this.#scopes);
+		const scopes = new Set<Scope>();
+		for (const region of regions) for (const scope of this.#matching(region)) scopes.add(scope);
+		return scopes;
 	}
 
 	#release(scopes: Iterable<Scope> = this.#scopes.values()) {
@@ -558,6 +579,7 @@ export class Routed {
 				removed.push(asked.path);
 			}
 			this.#asked.delete(id);
+			this.#askedRegions = undefined;
 		}
 		// Whether a prefix in effect before the edit survives it: the peer's claims within one stay.
 		const survives = [...this.#asked.values()].some((asked) => asked.state !== "pending");
@@ -578,7 +600,7 @@ export class Routed {
 			}
 		}
 		this.#covered = editing.grant;
-		this.#widening = gained(this.#covered, this.#granted);
+		this.#widening = new Regions(gained(this.#covered, this.#granted));
 		// What the readers want may have moved while the peer answered.
 		this.#send();
 	}
@@ -685,6 +707,21 @@ function visible(reader: Reader, path: Path.Valid): boolean {
 function presentedAt(reader: Reader, path: Path.Valid): Path.Valid | undefined {
 	if (Path.hasPrefix(reader.prefix, path)) return path;
 	return Path.hasPrefix(path, reader.prefix) ? reader.prefix : undefined;
+}
+
+/** A set of paths, indexed for whether a path lies at, above, or beneath one, without a scan of them. */
+class Regions {
+	readonly paths: readonly Path.Valid[];
+	readonly #index?: ReturnType<typeof overlapping<object>>;
+
+	constructor(paths: Path.Valid[]) {
+		this.paths = paths;
+		if (paths.length > 0) this.#index = overlapping(new Map(paths.map((path) => [path, {}])));
+	}
+
+	touches(path: Path.Valid): boolean {
+		return this.#index !== undefined && !this.#index(path).next().done;
+	}
 }
 
 // The prefixes holding what the grant `next` shows that `before` did not: each of its prefixes

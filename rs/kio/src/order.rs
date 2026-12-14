@@ -30,7 +30,7 @@ mod unchecked {
 
 	impl Site {
 		#[inline(always)]
-		pub(crate) fn caller() -> Self {
+		pub(crate) fn caller(_ty: &'static str) -> Self {
 			Self
 		}
 	}
@@ -44,7 +44,7 @@ mod unchecked {
 	}
 
 	#[inline(always)]
-	pub(crate) fn acquire<T: ?Sized>(_: &Site) -> Held {
+	pub(crate) fn acquire(_: &Site) -> Held {
 		Held
 	}
 }
@@ -78,14 +78,16 @@ mod checked {
 	/// looked up, so a take hashes nothing.
 	#[derive(Clone)]
 	pub(crate) struct Site {
+		ty: &'static str,
 		at: &'static Location<'static>,
 		class: OnceLock<Class>,
 	}
 
 	impl Site {
 		#[track_caller]
-		pub(crate) fn caller() -> Self {
+		pub(crate) fn caller(ty: &'static str) -> Self {
 			Self {
+				ty,
 				at: Location::caller(),
 				class: OnceLock::new(),
 			}
@@ -244,15 +246,15 @@ mod checked {
 		}
 	}
 
-	/// Record taking a lock guarding a `T` made at `site`, before blocking on it.
-	pub(crate) fn acquire<T: ?Sized>(site: &Site) -> Held {
+	/// Record taking the lock made at `site`, before blocking on it.
+	pub(crate) fn acquire(site: &Site) -> Held {
 		if !enabled() {
 			return Held(None);
 		}
 		let class = *site.class.get_or_init(|| {
 			graph(|graph| {
 				graph.class(Name {
-					ty: std::any::type_name::<T>(),
+					ty: site.ty,
 					site: (site.at.file(), site.at.line(), site.at.column()),
 				})
 			})

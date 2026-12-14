@@ -324,7 +324,7 @@ async fn an_unasked_or_redundant_publish_is_refused() {
 async fn an_over_limit_publish_invites_a_retry() {
 	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
 		let mut h = harness(version);
-		h.subscriber.announces = crate::session::Slots::new(0);
+		h.subscriber.tracks = crate::session::Slots::new(0);
 		let _listing = h.establish().await;
 		let (_, id, body) = h.offer(offered("bcast", "video", 1)).await;
 		assert_eq!(id, ietf::RequestError::ID, "{version}: accepted");
@@ -335,6 +335,18 @@ async fn an_over_limit_publish_invites_a_retry() {
 			crate::auth::RETRY_INITIAL.as_millis() as u64,
 			"{version}"
 		);
+	}
+}
+
+/// Listed tracks draw on their own cap, not the session's announce cap: a peer that may
+/// announce nothing more still lists tracks.
+#[kio::test]
+async fn a_full_announce_cap_still_lists_tracks() {
+	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
+		let mut h = harness(version);
+		h.subscriber.announces = crate::session::Slots::new(0);
+		let _listing = h.establish().await;
+		let _video = h.publish("video", 1).await;
 	}
 }
 

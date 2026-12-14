@@ -399,6 +399,13 @@ export function holeOf(error: Error): Hole {
 	}
 }
 
+/** An untyped drop ended an arriving group. Bare readers see OLD, routed readers can fill. */
+export class LegacyDrop extends StreamError {
+	constructor() {
+		super(StreamCode.Old);
+	}
+}
+
 /** The error a reader waiting on a key given up as `hole` ends with: a key never produced is simply not found. */
 export function holeError(hole: Hole): Error {
 	switch (hole.reason) {
@@ -892,6 +899,8 @@ export interface ResumeSource {
 	window(): Window;
 	/** The reader's ranges covering group `key`, by index, with their budgets; see `hooks.servingCovering`. */
 	covering(key: bigint): [bigint, number][];
+	/** Changes whenever a copy may place one of the reader's ranges; see `hooks.placements`. */
+	readonly placements: Getter<unknown>;
 	/** Whether a time start the serving copy still waits to place holds back a gap; see `hooks.gapHeld`. */
 	gapHeld(at: bigint, end: bigint): boolean;
 	/** The route's subscriber serving the reader now, if any. */
@@ -1395,10 +1404,9 @@ interface Hooks {
 	fillFloorSteps: (subscriber: Subscriber) => number;
 	/**
 	 * Where the subscriber's fill floor walks to now, beside the lowest key above its hand-out floor,
-	 * not handed out, that media time judged alone does not put past its widest budget, and whether a
-	 * group it holds has yet to start, which may stop the walk lower.
+	 * not handed out, that media time judged alone does not put past its widest budget.
 	 */
-	fillFloor: (subscriber: Subscriber) => { walked: bigint; live: bigint; unstarted: boolean };
+	fillFloor: (subscriber: Subscriber) => { walked: bigint; live: bigint };
 	/**
 	 * Ask a route copy's fills for the keys of `unproven` a front's resumed reader owes that its
 	 * track cannot prove skipped, once its feed no longer waits for them, returning those its fills
@@ -1443,6 +1451,12 @@ interface Hooks {
 	 * to its end. Mirrors the Rust `Subscriber::covering`; assigned by `track.ts`.
 	 */
 	servingCovering: (subscriber: Subscriber, key: bigint) => [bigint, number][];
+	/**
+	 * Changes whenever {@link servingCovering} may report other ranges for a group, such as once a
+	 * live join waiting on its upstream's answer is placed. Mirrors the Rust
+	 * `Subscriber::placements`; assigned by `track.ts`.
+	 */
+	placements: (subscriber: Subscriber) => Getter<unknown>;
 	/**
 	 * Where a live join placed at `placed` starts under `budget` milliseconds. A publisher
 	 * passes an unlimited budget so only the serving copy's own bound limits the history it
@@ -1656,7 +1670,7 @@ interface Hooks {
 	 */
 	trackAborted: (subscriber: Subscriber) => Error | undefined;
 	/** The error the subscriber's track gave `key` up with, if it did, and what changes it. */
-	givenUp: (subscriber: Subscriber, key: bigint) => { error?: Error; changed: Getter<unknown>[] };
+	givenUp: (subscriber: Subscriber, key: bigint, lost?: boolean) => { error?: Error; changed: Getter<unknown>[] };
 	/**
 	 * An upstream subscription feeding this copy asks a live join under `budget` milliseconds, before
 	 * it reaches the wire: that upstream may judge a group too old under it from then on. Mirrors
@@ -1701,7 +1715,7 @@ interface Hooks {
 	/** Wake once a subscriber's group cursor may read differently, including when the track declares its end; assigned by `track.ts`. */
 	groupChanged: (subscriber: Subscriber, fn: () => void) => Dispose;
 	/** Read one group for a fetch, bounded by the publisher's max age alone. */
-	asFetch: (subscriber: Subscriber) => void;
+	asFetch: (subscriber: Subscriber, recovering?: boolean) => void;
 	/** Whether a reader beyond one-shot fetches subscribes to this copy. */
 	subscribing: (producer: Producer) => Getter<boolean>;
 	/** The aggregate across every reader, one-shot fetches included: what the wire asks for. */
@@ -1838,6 +1852,7 @@ interface Hooks {
 	 * its source group wanted. Assigned by `group.ts`.
 	 */
 	groupReads: (group: GroupConsumer, reads: boolean) => void;
+	groupMinimum: (group: GroupConsumer) => Timestamp | undefined;
 	groupTimestamp: (group: GroupConsumer) => Timestamp | undefined;
 	groupLatest: (group: GroupConsumer) => Timestamp | undefined;
 	/** Return when a group joined its track at this hop, on the installed clock. */

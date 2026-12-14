@@ -431,6 +431,18 @@ async fn look_up<S: ObjectStore>(
 				serve_group(shared, index, reach, fill, pts, sequence).await;
 				break;
 			}
+			// Nothing fed yet, as on a track asked before its first object: that object may hold
+			// the group containing the time, so wait for it rather than start past it.
+			Search::None if matches!(*reach.read(), Reach::Waiting) => {
+				let fed = reach.wait(|state| match **state {
+					Reach::Waiting => Poll::Pending,
+					_ => Poll::Ready(()),
+				});
+				match future::select(std::pin::pin!(fill.unwanted(pts)), std::pin::pin!(fed)).await {
+					Either::Right((Ok(()), _)) => {}
+					Either::Left(_) | Either::Right((Err(_), _)) => return,
+				}
+			}
 			// The cache holds a newer group at or before it than the archive does.
 			Search::Found(_) | Search::None => {
 				fill.drop_groups(fill.floor()..pts + 1);

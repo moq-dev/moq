@@ -1676,23 +1676,38 @@ impl Subscriber {
 	}
 
 	/// Each requested range's groups and whether it still awaits placement, in one window.
+	/// Returns the [`Self::placements`] it read them at.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn coverage(
 		&mut self,
 		ids: impl Iterator<Item = u64>,
 		visit: impl FnMut(u64, Option<std::ops::RangeInclusive<u64>>, bool),
-	) {
+	) -> u64 {
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
 				cursor.sync();
 				let window = &cursor.filter.window;
-				window.coverage(ids, |id| window.range(id), visit)
+				window.coverage(ids, |id| window.range(id), visit);
+				window.revision()
 			}
 			Inner::Resume(resume, _) => {
 				#[cfg(test)]
 				COVERAGE_SYNCS.set(COVERAGE_SYNCS.get() + 1);
 				resume.coverage(ids, visit)
 			}
+		}
+	}
+
+	/// Changes whenever [`Self::coverage`] may report other groups for a range, such as once a
+	/// live join waiting on its upstream's answer is placed.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn placements(&mut self) -> u64 {
+		match &mut self.inner {
+			Inner::Plain(cursor) => {
+				cursor.sync();
+				cursor.filter.window.revision()
+			}
+			Inner::Resume(resume, _) => resume.placements(),
 		}
 	}
 
