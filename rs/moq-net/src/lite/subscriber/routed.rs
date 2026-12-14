@@ -1223,9 +1223,12 @@ fn filing(origin: &crate::origin::Producer, root: &Path, scope: &crate::Prefixes
 	if !origin.publishable(path) {
 		return Vec::new();
 	}
-	let exact = origin.exact_paths();
+	let covers = |at: &Path| at.strip_prefix(root).is_some_and(|at| scope.matches(at.as_str()));
+	if let Some(filed) = origin.filed_exact(path, covers) {
+		return filed;
+	}
 	let publishable = |prefix: &Path| root.join(prefix).is_ok_and(|prefix| origin.publishable(&prefix));
-	(crate::origin::filed(scope, exact.as_deref(), &relative, publishable).into_iter())
+	(crate::origin::filed(scope, &relative, publishable).into_iter())
 		.filter_map(|(prefix, _)| root.join(&prefix).ok())
 		.collect()
 }

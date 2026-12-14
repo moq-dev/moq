@@ -1948,37 +1948,16 @@ fn nameable(path: &Path) -> Result<(), Error> {
 }
 
 /// Where a claim at the absolute `requested` prefix is filed under `scope`, so each place
-/// serves its whole subtree: the prefix itself when the scope covers it and `exact` admits it,
-/// and otherwise each place beneath it that `publishes` admits, with how many segments beneath
-/// the requested prefix it lies. The places beneath are the scope's prefixes, or, when `exact`
-/// paths limit the scope, those paths, since a listing shows a route only where an exact path
-/// is its prefix. `exact` is in the same space as `scope` and `requested`. Empty when the scope
-/// reaches nothing beneath it.
-pub(crate) fn filed(
-	scope: &Prefixes,
-	exact: Option<&[Path]>,
-	requested: &Path,
-	publishes: impl Fn(&Path) -> bool,
-) -> Vec<(Path, u8)> {
-	let admitted = exact.is_none_or(|exact| exact.contains(requested));
-	if scope.matches(requested.as_str()) && admitted {
+/// serves its whole subtree: the prefix itself when the scope covers it, and otherwise each
+/// of the scope's prefixes beneath it that `publishes` admits, with how many segments
+/// beneath the requested prefix it lies. Empty when the scope reaches nothing beneath it.
+pub(crate) fn filed(scope: &Prefixes, requested: &Path, publishes: impl Fn(&Path) -> bool) -> Vec<(Path, u8)> {
+	if scope.matches(requested.as_str()) {
 		return vec![(requested.clone(), 0)];
 	}
 	// Count segments, not every `/` as the wire limit does: an escaped `/` must not push the
 	// claim's own prefix (`RouteEntry::claimed`) above the requested one.
 	let segments = requested.parts().count();
-	let place = |prefix: &Path| crate::path::wire_depth(prefix) <= Path::MAX_PARTS && publishes(prefix);
-	let below = |prefix: Path| {
-		let below = u8::try_from(prefix.parts().count() - segments).expect("a path has at most 32 segments");
-		(prefix, below)
-	};
-	if let Some(paths) = exact {
-		return (paths.iter())
-			.filter(|path| path.has_prefix(requested) && scope.matches(path.as_str()) && place(path))
-			.cloned()
-			.map(below)
-			.collect();
-	}
 	// The members beneath the requested path sort right after it, so the rest are never read.
 	let beneath = |member: &crate::Prefix| {
 		let mut parts = kixel_net::path::parts(member.as_str());
@@ -1989,8 +1968,13 @@ pub(crate) fn filed(
 	(members[at..].iter().take_while(|member| beneath(member)))
 		// A prefix too long for a path holds nothing a request could name.
 		.filter_map(|prefix| Path::new(prefix.as_str()).ok())
-		.filter(|prefix| prefix.has_prefix(requested) && place(prefix))
-		.map(below)
+		.filter(|prefix| {
+			prefix.has_prefix(requested) && crate::path::wire_depth(prefix) <= Path::MAX_PARTS && publishes(prefix)
+		})
+		.map(|prefix| {
+			let below = u8::try_from(prefix.parts().count() - segments).expect("a path has at most 32 segments");
+			(prefix, below)
+		})
 		.collect()
 }
 
@@ -2361,37 +2345,54 @@ struct OriginScope {
 }
 
 /// The exact paths a handle is limited to, absolute: each reaches itself but nothing beneath
-/// it, unless that is one of them too. `None` for no limit.
+/// it, unless that is one of them too.
 ///
 /// Only local filtering: what a handle asks its peer about and its grants stay prefixes, which
 /// cover every exact path.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Exact(Option<Arc<[Path]>>);
+enum Exact {
+	/// No limit.
+	#[default]
+	Whole,
+	/// Only these paths, sorted and without repeats.
+	Only(Arc<[Path]>),
+}
 
 impl Exact {
 	/// The limit to exactly `paths`, sorted for lookup. `None` when there are none.
 	fn of(mut paths: Vec<Path>) -> Option<Self> {
 		paths.sort_unstable();
 		paths.dedup();
-		(!paths.is_empty()).then(|| Self(Some(paths.into())))
+		Self::sorted(paths)
 	}
 
 	/// The limit to `paths`, already sorted and without repeats, as a filtered limit is. `None`
 	/// when there are none.
 	fn sorted(paths: Vec<Path>) -> Option<Self> {
 		debug_assert!(paths.windows(2).all(|pair| pair[0] < pair[1]), "exact paths unsorted");
-		(!paths.is_empty()).then(|| Self(Some(paths.into())))
+		(!paths.is_empty()).then(|| Self::Only(paths.into()))
+	}
+
+	/// The exact paths, or `None` for no limit.
+	fn paths(&self) -> Option<&[Path]> {
+		match self {
+			Self::Whole => None,
+			Self::Only(paths) => Some(paths),
+		}
 	}
 
 	/// Whether no exact path limits anything.
 	fn is_whole(&self) -> bool {
-		self.0.is_none()
+		matches!(self, Self::Whole)
 	}
 
 	/// This limit kept to `path` alone, one of the exact paths; still no limit if it was none.
 	fn only(&self, path: &Path) -> Self {
 		debug_assert!(self.admits(path), "not an exact path");
-		Self(self.0.as_ref().map(|_| [path.clone()].into()))
+		match self {
+			Self::Whole => Self::Whole,
+			Self::Only(_) => Self::Only([path.clone()].into()),
+		}
 	}
 
 	/// Whether `text` is one of the exact paths.
@@ -2399,34 +2400,64 @@ impl Exact {
 		exact.binary_search_by(|path| path.as_str().cmp(text)).is_ok()
 	}
 
+	/// The exact paths beneath `prefix`, not `prefix` itself.
+	fn beneath<'a>(exact: &'a [Path], prefix: &str) -> impl Iterator<Item = &'a Path> {
+		// Sorted, they are a run starting with `prefix/`, found without building that text.
+		let first = match prefix.is_empty() {
+			true => exact.partition_point(|path| path.is_empty()),
+			false => {
+				let below = || prefix.bytes().chain(std::iter::once(b'/'));
+				exact.partition_point(|path| path.as_str().bytes().lt(below()))
+			}
+		};
+		exact[first..].iter().take_while(move |path| {
+			prefix.is_empty() || (path.as_str().strip_prefix(prefix)).is_some_and(|rest| rest.starts_with('/'))
+		})
+	}
+
 	/// Whether the absolute `path` itself is reachable: one of the exact paths.
 	fn admits(&self, path: &Path) -> bool {
-		self.0.as_deref().is_none_or(|exact| Self::holds(exact, path.as_str()))
+		self.paths().is_none_or(|exact| Self::holds(exact, path.as_str()))
 	}
 
 	/// Whether a route at the absolute `prefix` covers an exact path: one at or beneath it.
 	fn reaches(&self, prefix: &Path) -> bool {
-		let Some(exact) = self.0.as_deref() else {
-			return true;
-		};
-		let prefix = prefix.as_str();
-		if prefix.is_empty() || Self::holds(exact, prefix) {
-			return true;
+		self.paths().is_none_or(|exact| {
+			let prefix = prefix.as_str();
+			Self::holds(exact, prefix) || Self::beneath(exact, prefix).next().is_some()
+		})
+	}
+
+	/// Where a claim at the absolute `requested` prefix is filed within this limit, as [`filed`]
+	/// says for a scope's prefixes: the prefix itself when it is an exact path that `covers`
+	/// admits, and otherwise each exact path beneath it that both `covers` and `publishes` admit,
+	/// since a listing shows a route only where an exact path is its prefix. `None` for no limit.
+	fn filed(
+		&self,
+		requested: &Path,
+		covers: impl Fn(&Path) -> bool,
+		publishes: impl Fn(&Path) -> bool,
+	) -> Option<Vec<(Path, u8)>> {
+		let exact = self.paths()?;
+		if Self::holds(exact, requested.as_str()) && covers(requested) {
+			return Some(vec![(requested.clone(), 0)]);
 		}
-		// Sorted, the paths beneath `prefix` are a run starting with `prefix/`, found without
-		// building that text.
-		let below = || prefix.bytes().chain(std::iter::once(b'/'));
-		let first = exact.partition_point(|path| path.as_str().bytes().lt(below()));
-		exact
-			.get(first)
-			.is_some_and(|path| (path.as_str().strip_prefix(prefix)).is_some_and(|rest| rest.starts_with('/')))
+		let segments = requested.parts().count();
+		let filed = Self::beneath(exact, requested.as_str())
+			.filter(|path| covers(path) && crate::path::wire_depth(path) <= Path::MAX_PARTS && publishes(path))
+			.map(|path| {
+				let below = u8::try_from(path.parts().count() - segments).expect("a path has at most 32 segments");
+				(path.clone(), below)
+			})
+			.collect();
+		Some(filed)
 	}
 
 	/// These limits within `allowed`, further limited to `paths` when given. `None` when no
 	/// exact path is left.
 	fn narrow(&self, allowed: &Prefixes, paths: Option<&[Path]>) -> Option<Self> {
-		let Some(kept) = paths.or(self.0.as_deref()) else {
-			return Some(Self(None));
+		let Some(kept) = paths.or(self.paths()) else {
+			return Some(Self::Whole);
 		};
 		let kept = (kept.iter())
 			.filter(|path| allowed.matches(path.as_str()) && self.admits(path))
@@ -2442,9 +2473,8 @@ impl Exact {
 	/// The exact paths as prefixes: what `allowed` narrows to, so it names no prefix the
 	/// limit left nothing in.
 	fn prefixes(&self) -> Option<Prefixes> {
-		let exact = self.0.as_deref()?;
 		Some(
-			(exact.iter())
+			(self.paths()?.iter())
 				.filter_map(|path| crate::Prefix::all().rooted(path.as_str()).ok())
 				.collect(),
 		)
@@ -2453,8 +2483,8 @@ impl Exact {
 	/// These limits for a cursor reading through `mount`, in the space of its target. `None`
 	/// when no exact path lies at or beneath the mount point.
 	fn through(&self, mount: &Mount) -> Option<Self> {
-		let Some(exact) = self.0.as_deref() else {
-			return Some(Self(None));
+		let Some(exact) = self.paths() else {
+			return Some(Self::Whole);
 		};
 		// A path above the mount point is not the mount's; one at or beneath it resolves there.
 		// All share the mount point, so swapping it for the target keeps them sorted.
@@ -3625,12 +3655,12 @@ impl Producer {
 		self.scope.relative(&self.root)
 	}
 
-	/// The exact paths this producer is limited to, relative to its root, or `None` when no
-	/// exact path limits it.
+	/// Where this producer's exact paths file a claim at the absolute `path`, each place one that
+	/// `covers` admits (see [`Exact::filed`]), or `None` when no exact path limits it.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn exact_paths(&self) -> Option<Vec<Path>> {
-		let exact = self.scope.exact.0.as_deref()?;
-		Some(exact.iter().filter_map(|path| path.strip_prefix(&self.root)).collect())
+	pub(crate) fn filed_exact(&self, path: &Path, covers: impl Fn(&Path) -> bool) -> Option<Vec<Path>> {
+		let filed = (self.scope.exact).filed(path, covers, |at| self.publishable(at))?;
+		Some(filed.into_iter().map(|(at, _)| at).collect())
 	}
 
 	/// Converts a relative path to an absolute path.
@@ -3677,9 +3707,10 @@ impl Announcing {
 			return Err(Error::Stream(crate::StreamError::Unauthorized));
 		}
 		let scope = &producer.scope;
-		let prefixes = filed(&scope.allowed, scope.exact.0.as_deref(), &requested, |prefix| {
-			scope.publishes(prefix)
-		});
+		let publishes = |prefix: &Path| scope.publishes(prefix);
+		let covers = |path: &Path| scope.allowed.matches(path.as_str());
+		let prefixes = (scope.exact.filed(&requested, covers, publishes))
+			.unwrap_or_else(|| filed(&scope.allowed, &requested, publishes));
 		if prefixes.is_empty() {
 			return Err(Error::Stream(crate::StreamError::Unauthorized));
 		}

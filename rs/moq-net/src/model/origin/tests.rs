@@ -2337,7 +2337,7 @@ fn a_filing_counts_an_escaped_slash_as_part_of_its_segment() {
 	scope.insert(r"src/a\/b".parse().unwrap());
 	let requested = Path::new("src").unwrap();
 	assert_eq!(
-		filed(&scope, None, &requested, |_| true),
+		filed(&scope, &requested, |_| true),
 		[(Path::new(r"src/a\/b").unwrap(), 1)]
 	);
 }
@@ -2367,7 +2367,7 @@ fn a_filing_finds_the_members_a_full_scan_does() {
 					.collect(),
 			};
 			assert_eq!(
-				filed(&scope, None, &requested, |_| true),
+				filed(&scope, &requested, |_| true),
 				scanned,
 				"{requested} under {scope:?}"
 			);
@@ -10250,7 +10250,7 @@ proptest::proptest! {
 					_ => Arc::from([]),
 				},
 				exact: match seed[4] / 48 % 3 {
-					0 => Exact(Some(Arc::from([Path::from_static("a/b")]))),
+					0 => Exact::Only(Arc::from([Path::from_static("a/b")])),
 					_ => Exact::default(),
 				},
 				hops,
@@ -11526,9 +11526,9 @@ async fn scope_exact_files_a_claim_between_nested_paths_at_the_deeper_one() {
 /// it serves from there.
 #[test]
 fn a_claim_at_an_exact_path_is_filed_there_alone() {
-	let exact = exact_paths(&["room", "room/a", "room/a/b"]);
+	let exact = Exact::of(exact_paths(&["room", "room/a", "room/a/b"])).unwrap();
 	let filed = |requested: &'static str| {
-		filed(&Prefixes::all(), Some(&exact), &Path::from_static(requested), |_| true)
+		(exact.filed(&Path::from_static(requested), |_| true, |_| true).unwrap())
 			.into_iter()
 			.map(|(path, below)| (path.to_string(), below))
 			.collect::<Vec<_>>()
@@ -11545,6 +11545,43 @@ fn a_claim_at_an_exact_path_is_filed_there_alone() {
 	);
 }
 
+/// Filing within exact paths reads only those beneath the requested path, and finds the same ones
+/// a scan of every exact path does, as does asking whether a path reaches one, over every set of
+/// them drawn from one small tree whose near-sibling names sort between a path and its children.
+#[test]
+fn an_exact_filing_finds_the_paths_a_full_scan_does() {
+	const PATHS: [&str; 10] = ["", "a", "a/b", r"a/b\/c", "a/b/c", "a!", "a!/b", "a0", "b", "b/a"];
+	let scopes = ["", "a", "a/b", "b/a"].map(|prefix| Prefixes::from(prefix.parse::<crate::Prefix>().unwrap()));
+	for picks in 1u32..1 << PATHS.len() {
+		let paths = (PATHS.iter().enumerate())
+			.filter(|(i, _)| picks & (1 << i) != 0)
+			.map(|(_, path)| Path::new(path).unwrap())
+			.collect();
+		let exact = Exact::of(paths).unwrap();
+		let paths = exact.paths().unwrap();
+		for requested in PATHS {
+			let requested = Path::new(requested).unwrap();
+			let reaches = paths.iter().any(|path| path.has_prefix(&requested));
+			assert_eq!(exact.reaches(&requested), reaches, "{requested} in {exact:?}");
+			for scope in &scopes {
+				let covers = |path: &Path| scope.matches(path.as_str());
+				let scanned: Vec<(Path, u8)> = match paths.contains(&requested) && covers(&requested) {
+					true => vec![(requested.clone(), 0)],
+					false => (paths.iter())
+						.filter(|path| path.has_prefix(&requested) && covers(path))
+						.map(|path| {
+							let below = (path.parts().count() - requested.parts().count()) as u8;
+							(path.clone(), below)
+						})
+						.collect(),
+				};
+				let filed = exact.filed(&requested, covers, |_| true).unwrap();
+				assert_eq!(filed, scanned, "{requested} in {exact:?} under {scope:?}");
+			}
+		}
+	}
+}
+
 /// Several exact paths read through a mount stay sorted under its target, so each is found
 /// there; a neighbour of the mount point is not the mount's.
 #[test]
@@ -11557,7 +11594,7 @@ fn exact_paths_stay_sorted_through_a_mount() {
 	let exact = Exact::of(exact_paths(&["m/b", "m-x", "m/a/c", "m", "m/a", "z"])).unwrap();
 	let through = exact.through(&mount).unwrap();
 	assert_eq!(
-		through.0.as_deref().unwrap(),
+		through.paths().unwrap(),
 		exact_paths(&["a/t", "a/t/a", "a/t/a/c", "a/t/b"])
 	);
 	for path in ["a/t", "a/t/a", "a/t/a/c", "a/t/b"] {
