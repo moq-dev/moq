@@ -1060,22 +1060,27 @@ export class Reload {
 	#restart(effect: Effect): void {
 		const wait = this.#backoff();
 		const tick = this.#tick.peek() + 1;
-		const wake = () => {
-			if (this.#wake !== wake) return;
-			this.#wake = undefined;
+		this.#waitOut(effect, wait, () => {
 			this.#deadline = undefined;
 			this.#tick.update((prev) => Math.max(prev, tick));
-		};
-		this.#armWake(effect, wake);
-		effect.timer(wake, wait);
+		});
 	}
 
-	// Register `wake` as the active backoff wakeup until it fires or this run tears down.
-	#armWake(effect: Effect, wake: () => void): void {
+	// Run `due` once `wait` passes, or `woken` once an early wake (`online`, the page becoming
+	// visible) cuts the wait short: whichever comes first, once, and neither after this run
+	// tears down.
+	#waitOut(effect: Effect, wait: Duration, due: () => void, woken: () => void = due): void {
+		const claim = (fire: () => void) => () => {
+			if (this.#wake !== wake) return;
+			this.#wake = undefined;
+			fire();
+		};
+		const wake = claim(woken);
 		this.#wake = wake;
 		effect.cleanup(() => {
 			if (this.#wake === wake) this.#wake = undefined;
 		});
+		effect.timer(claim(due), wait);
 	}
 
 	// The jittered wait before the next attempt, escalating the delay for the one after.
@@ -1102,7 +1107,7 @@ export class Reload {
 		const wait = this.#backoff();
 
 		// No attempt starts once the window has passed: a wait that reaches the deadline gives up
-		// there instead of dialing.
+		// there instead of dialing, unless an early wake dials before it.
 		const deadline = this.#deadline;
 		// A graceful close has no error, so report the timeout itself.
 		const failure = cause === undefined ? new Error("reconnect timed out") : error(cause);
@@ -1117,26 +1122,14 @@ export class Reload {
 		}
 
 		const tick = this.#tick.peek() + 1;
-		const wake = () => {
-			if (this.#wake !== wake) return;
-			this.#wake = undefined;
+		const dial = () => {
 			// Checked again when the wait ends: a timer that fires late, as after the device
 			// slept, must not dial past the window.
 			if (deadline !== null && now().ge(deadline)) return giveUp();
 			this.#tick.update((prev) => Math.max(prev, tick));
 		};
-		this.#armWake(effect, wake);
-
-		if (left !== undefined && wait.ge(left)) {
-			effect.timer(() => {
-				if (this.#wake !== wake) return;
-				this.#wake = undefined;
-				giveUp();
-			}, left);
-			return;
-		}
-
-		effect.timer(wake, wait);
+		if (left !== undefined && wait.ge(left)) this.#waitOut(effect, left, giveUp, dial);
+		else this.#waitOut(effect, wait, dial);
 	}
 
 	#giveUp(cause: Error): void {
