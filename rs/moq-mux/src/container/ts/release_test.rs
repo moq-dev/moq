@@ -1555,12 +1555,52 @@ fn an_overdue_padded_run_keeps_its_byte_time() {
 	}
 }
 
+/// At 940 kb/s each seven-packet datagram spans 1008 ticks. With the wall in the first
+/// PCR wrap, the fixture starts one second (625 packets) into the source clock.
+fn rtp_handoff(data: &[u8], released: &[(Instant, Frame)], split: usize) -> (u16, u16) {
+	let mut packetizer = super::rtp::Packetizer::new(940_000, 7).unwrap();
+	let [before, after] = [&released[..split], &released[split..]].map(|run| {
+		let mut sequences = Vec::new();
+		for (at, frame) in run {
+			packetizer
+				.push(&frame.payload, 0x1ff, *at, kio::clock::Wall::UNIX_EPOCH)
+				.unwrap();
+			while let Some(datagram) = packetizer.pop() {
+				let bytes = datagram.payload;
+				let sequence = u16::from_be_bytes(bytes[2..4].try_into().unwrap());
+				let timestamp = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+				assert_eq!(timestamp, u32::from(sequence) * 1008);
+				assert_eq!(&bytes[8..12], &7_u32.to_be_bytes());
+				// An intact partner must send exactly these bytes under this sequence.
+				let offset = (usize::from(sequence) * 7 - 625) * 188;
+				assert_eq!(&bytes[12..], &data[offset..offset + 7 * 188]);
+				sequences.push(sequence);
+			}
+		}
+		assert!(sequences.windows(2).all(|pair| pair[1] == pair[0] + 1));
+		sequences
+	});
+	(*before.last().unwrap(), *after.first().unwrap())
+}
+
 /// A reader that stalls past half the delay sheds what fell due meanwhile rather than writing it
 /// in a burst once it reads again, and carries on with what is still to come. What it sheds goes
 /// unbilled: the viewer's traffic counts only what went out.
 #[tokio::test(start_paused = true)]
 async fn a_stalled_reader_sheds_what_fell_due_and_bills_what_went_out() {
-	let objects = import(&fixture::assorted(10_000 * fixture::MS, 150, 25)).await.objects;
+	stalled_reader(&fixture::assorted(10_000 * fixture::MS, 150, 25)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rtp_across_a_stalled_reader() {
+	let data = constant_rate(150, 20);
+	let (released, split) = stalled_reader(&data).await;
+	let (before, after) = rtp_handoff(&data, &released, split);
+	assert!(after > before + 1, "shed packets leave a gap: {before} to {after}");
+}
+
+async fn stalled_reader(data: &[u8]) -> (Vec<(Instant, Frame)>, usize) {
+	let objects = import(data).await.objects;
 	let origin = crate::source::produce_origin();
 	let first = objects[0].micros;
 	let _published = republish_route(
@@ -1600,6 +1640,7 @@ async fn a_stalled_reader_sheds_what_fell_due_and_bills_what_went_out() {
 			.unwrap();
 		released.push((Instant::now(), frame));
 	}
+	let split = released.len();
 	kio::clock::sleep(Duration::from_secs(2)).await;
 	let resumed = Instant::now();
 	while let Some(frame) = kio::clock::timeout(STALL, release.next()).await.unwrap().unwrap() {
@@ -1632,6 +1673,7 @@ async fn a_stalled_reader_sheds_what_fell_due_and_bills_what_went_out() {
 		"the output carries on past the cut"
 	);
 	assert_eq!(billed() - catalog, sent.len() as u64, "only what went out is billed");
+	(released, split)
 }
 
 /// A replacement taking the path while the first identity still publishes is acquired while the
@@ -1640,7 +1682,19 @@ async fn a_stalled_reader_sheds_what_fell_due_and_bills_what_went_out() {
 /// acquisition, then goes on from the replacement's group start on a clock of its own.
 #[tokio::test(start_paused = true)]
 async fn a_stitch_keeps_the_old_identity_playing_until_the_replacement_starts_a_group() {
-	let objects = import(&fixture::assorted(10_000 * fixture::MS, 150, 25)).await.objects;
+	warm_stitch(&fixture::assorted(10_000 * fixture::MS, 150, 25)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rtp_across_a_warm_stitch() {
+	let data = constant_rate(150, 20);
+	let (released, split) = warm_stitch(&data).await;
+	let (before, after) = rtp_handoff(&data, &released, split);
+	assert!(after < before, "the replacement rewinds the clock: {before} to {after}");
+}
+
+async fn warm_stitch(data: &[u8]) -> (Vec<(Instant, Frame)>, usize) {
+	let objects = import(data).await.objects;
 	let mut groups: Vec<u64> = objects.iter().map(|object| object.group).collect();
 	groups.dedup();
 	let from = objects.iter().position(|object| object.group == groups[3]).unwrap();
@@ -1714,8 +1768,10 @@ async fn a_stitch_keeps_the_old_identity_playing_until_the_replacement_starts_a_
 	let pauses = released.windows(2).map(|pair| pair[1].0.duration_since(pair[0].0));
 	let pause = pauses.max().unwrap();
 	assert!(pause < Duration::from_millis(500), "the output paused {pause:?}");
+	let split = clocks.iter().position(|clock| *clock != clocks[0]).unwrap();
 	clocks.dedup();
 	assert_eq!(clocks.len(), 2, "a new clock at the seam: {clocks:?}");
+	(released, split)
 }
 
 /// A broadcast that names no passthrough track but carries demultiplexed data or MPEG-2 video

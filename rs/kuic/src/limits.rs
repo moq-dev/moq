@@ -47,7 +47,7 @@ pub struct Limits {
 	/// effective idle timeout (see [`transport::ping_interval`](crate::transport::ping_interval))
 	///
 	/// Set it for a NAT binding that lives shorter than the idle timeout, or to learn sooner that
-	/// a peer went quiet: the peer counts as stale once unheard for twice it. Each QUIC connection
+	/// a peer went quiet: the peer counts as stale once unheard for twice it. Each QUIC or QMux connection
 	/// probes up to an eighth of it early, so idle connections don't probe in lockstep. One no shorter than
 	/// the effective idle timeout could never keep the connection up, so the derived interval
 	/// runs instead. A peer can't drive this one, so unlike the derived interval it has no floor.

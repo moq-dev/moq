@@ -4557,6 +4557,7 @@ dependencies = [
  "futures",
  "json-patch",
  "kio",
+ "kla",
  "moq-json",
  "moq-net",
  "proptest",

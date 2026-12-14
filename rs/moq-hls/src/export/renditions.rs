@@ -538,24 +538,28 @@ impl Producer {
 	/// A player keeps the first master's variants. Wait for every enabled, non-refused
 	/// rendition, since either audio or video can list a segment first.
 	pub(crate) fn poll_advertised(&self, waiter: &kio::Waiter) -> Poll<()> {
-		self.state
-			.poll_ref(waiter, |current| {
-				let advertised = |rendition: &Arc<Rendition>| {
-					rendition.is_enabled() && (self.fanout.lazy || rendition.poll_advertised(waiter).is_ready())
-				};
-				let mut listable = current
-					.renditions
-					.values()
-					.filter(|rendition| rendition.is_enabled() && rendition.poll_refused(waiter).is_pending())
-					.peekable();
-				let ready = if listable.peek().is_some() {
-					listable.all(advertised)
-				} else {
-					current.renditions.values().any(advertised)
-				};
-				if ready { Poll::Ready(()) } else { Poll::Pending }
-			})
-			.map(|_| ())
+		let poll = self.state.poll_ref(waiter, |current| {
+			let (renditions, _) = current.listed();
+			let advertised = |rendition: &Arc<Rendition>| {
+				rendition.is_enabled() && (self.fanout.lazy || rendition.poll_advertised(waiter).is_ready())
+			};
+			let mut listable = renditions
+				.values()
+				.filter(|rendition| rendition.is_enabled() && rendition.poll_refused(waiter).is_pending())
+				.peekable();
+			// A closed catalog can't add a rendition, so an empty or refused final set is settled.
+			let ready = if current.is_closed() || listable.peek().is_some() {
+				listable.all(advertised)
+			} else {
+				renditions.values().any(advertised)
+			};
+			if ready { Poll::Ready(()) } else { Poll::Pending }
+		});
+		match poll {
+			Poll::Ready(Ok(())) => Poll::Ready(()),
+			// Even after catalog closure the pending media window will wake this waiter.
+			Poll::Ready(Err(_)) | Poll::Pending => Poll::Pending,
+		}
 	}
 
 	/// Ready once a catalog was read, or the set closed.

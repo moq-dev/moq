@@ -64,30 +64,6 @@ fn write(pair: &mut Pair, ch: ConnectionHandle, s: StreamId) -> send::Offset {
 	offset
 }
 
-/// Drive the pair to idle while the server reads stream `s` as its data arrives, returning the
-/// bytes read and how the stream ended
-///
-/// A plain RESET_STREAM lets the receiver discard data it has not read yet, so only an
-/// application that keeps reading sees the prefix a peer without RESET_STREAM_AT is sent.
-fn drive_reading(pair: &mut Pair, ch: ConnectionHandle, s: StreamId) -> (Vec<u8>, Ended) {
-	let mut accepted = false;
-	let mut data = Vec::new();
-	loop {
-		let busy = pair.step();
-		accepted = accepted || pair.server_streams(ch).accept(Dir::Uni) == Some(s);
-		if accepted {
-			let (read, end) = read(pair, ch, s);
-			data.extend(read);
-			if end != Ended::Pending {
-				return (data, end);
-			}
-		}
-		if !busy {
-			return (data, Ended::Pending);
-		}
-	}
-}
-
 /// How many RESET_STREAM or RESET_STREAM_AT frames the client has sent
 fn resets_sent(pair: &mut Pair, ch: ConnectionHandle) -> u64 {
 	pair.client_conn_mut(ch).stats().frame_tx.reset_stream
@@ -348,54 +324,31 @@ fn flow_control_blocked() {
 	assert!(!pair.server_conn_mut(server_ch).is_closed());
 }
 
-/// Without RESET_STREAM_AT, the plain RESET_STREAM waits until the peer has acknowledged the data
-/// before the offset, so the peer reads that data before the error.
+/// A plain reset goes in the first flight after reset_at, even if the prefix was lost.
 #[test]
-fn unsupported_holds_reset_until_acked() {
-	let _guard = subscribe();
-	let mut pair = pair(false);
-	let (client_ch, server_ch) = pair.connect();
-
-	let s = pair
-		.client_streams(client_ch)
-		.open(Dir::Uni, Default::default())
-		.unwrap();
-	let offset = write(&mut pair, client_ch, s);
-	pair.client_send(client_ch, s).reset_at(offset, ERROR).unwrap();
-
-	// The first flight carries only the data before the offset
-	pair.drive_client();
-	assert_eq!(resets_sent(&mut pair, client_ch), 0);
-	assert_eq!(
-		drive_reading(&mut pair, server_ch, s),
-		(MSG[..RELIABLE].to_vec(), Ended::Reset(ERROR))
-	);
-	assert_eq!(resets_sent(&mut pair, client_ch), 1);
-	pair.drive();
-	assert_eq!(pair.client_streams(client_ch).send_streams(), 0);
-}
-
-#[test]
-fn unsupported_retransmits_lost_prefix() {
-	let _guard = subscribe();
-	let mut pair = pair(false);
-	let (client_ch, server_ch) = pair.connect();
-
-	let s = pair
-		.client_streams(client_ch)
-		.open(Dir::Uni, Default::default())
-		.unwrap();
-	let offset = write(&mut pair, client_ch, s);
-	lose_client_packets(&mut pair);
-	pair.client_send(client_ch, s).reset_at(offset, ERROR).unwrap();
-
-	assert_eq!(
-		drive_reading(&mut pair, server_ch, s),
-		(MSG[..RELIABLE].to_vec(), Ended::Reset(ERROR))
-	);
-	assert_eq!(resets_sent(&mut pair, client_ch), 1);
-	pair.drive();
-	assert_eq!(pair.client_streams(client_ch).send_streams(), 0);
+fn unsupported_resets_without_sending_or_retransmitting_prefix() {
+	for lost in [false, true] {
+		let _guard = subscribe();
+		let mut pair = pair(false);
+		let (client_ch, server_ch) = pair.connect();
+		let s = pair
+			.client_streams(client_ch)
+			.open(Dir::Uni, Default::default())
+			.unwrap();
+		let offset = write(&mut pair, client_ch, s);
+		if lost {
+			lose_client_packets(&mut pair);
+		}
+		let streams = pair.client_conn_mut(client_ch).stats().frame_tx.stream;
+		pair.client_send(client_ch, s).reset_at(offset, ERROR).unwrap();
+		pair.drive_client();
+		assert_eq!(resets_sent(&mut pair, client_ch), 1);
+		pair.drive();
+		assert_eq!(pair.client_conn_mut(client_ch).stats().frame_tx.stream, streams);
+		assert_eq!(accept(&mut pair, server_ch), s);
+		assert_eq!(read(&mut pair, server_ch, s), (Vec::new(), Ended::Reset(ERROR)));
+		assert_eq!(pair.client_streams(client_ch).send_streams(), 0);
+	}
 }
 
 /// Data the peer already acknowledged needs no wait.
@@ -421,7 +374,7 @@ fn unsupported_resets_at_once_when_acked() {
 	assert_eq!(read(&mut pair, server_ch, s), (Vec::new(), Ended::Reset(ERROR)));
 }
 
-/// A finished stream reset while its reset is held ends in the reset, never as finished.
+/// A finished stream reset before its FIN goes out ends in the reset, never as finished.
 #[test]
 fn unsupported_after_finish() {
 	let _guard = subscribe();
@@ -441,11 +394,9 @@ fn unsupported_after_finish() {
 		Err(send::Error::Closed)
 	);
 
-	assert_eq!(
-		drive_reading(&mut pair, server_ch, s),
-		(MSG[..RELIABLE].to_vec(), Ended::Reset(ERROR))
-	);
 	pair.drive();
+	assert_eq!(accept(&mut pair, server_ch), s);
+	assert_eq!(read(&mut pair, server_ch, s), (Vec::new(), Ended::Reset(ERROR)));
 	assert_eq!(pair.client_streams(client_ch).send_streams(), 0);
 	assert_eq!(pair.client_send(client_ch, s).end(), Ok(Some(send::End::Reset(ERROR))));
 }
@@ -471,9 +422,9 @@ fn unsupported_repeated_reset_is_closed() {
 	assert!(pair.client_send(client_ch, s).reset(ERROR).is_err());
 }
 
-/// A connection closed while a reset is held closes cleanly, without sending it.
+/// A connection closed with a reset queued closes cleanly, without sending it.
 #[test]
-fn unsupported_close_while_held() {
+fn unsupported_close_before_transmit() {
 	let _guard = subscribe();
 	let mut pair = pair(false);
 	let (client_ch, server_ch) = pair.connect();
@@ -494,7 +445,7 @@ fn unsupported_close_while_held() {
 	assert!(pair.server_conn_mut(server_ch).is_closed());
 }
 
-/// The data abandoned past the offset still counts against connection flow control until
+/// All the abandoned data still counts against connection flow control until
 /// the peer learns the final size, and then returns.
 #[test]
 fn unsupported_returns_flow_control() {
@@ -524,11 +475,9 @@ fn unsupported_returns_flow_control() {
 		Poll::Pending
 	);
 
-	assert_eq!(
-		drive_reading(&mut pair, server_ch, s),
-		(MSG[..RELIABLE].to_vec(), Ended::Reset(ERROR))
-	);
 	pair.drive();
+	assert_eq!(accept(&mut pair, server_ch), s);
+	assert_eq!(read(&mut pair, server_ch, s), (Vec::new(), Ended::Reset(ERROR)));
 	assert_eq!(pair.client_send(client_ch, next).write(&mut &MSG[..]), Ok(MSG.len()));
 }
 

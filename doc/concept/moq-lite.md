@@ -152,9 +152,8 @@ as before.
   timeline. A relay drops its copy of the old stream, so a new subscriber never
   sees its cached groups.
 
-The identity and the epoch travel on moq-lite 07, which
-is opt-in. `ANNOUNCE_START` carries the identity and epoch, `ANNOUNCE_UPDATE`
-a higher epoch, and `TRACK`, `TRACKS`, `SUBSCRIBE` and `FETCH` name the identity they
+The identity and the epoch travel on moq-lite 07. `ANNOUNCE_START` carries the identity and epoch, `ANNOUNCE_UPDATE`
+a higher epoch, and `TRACK`, `TRACKS` and `SUBSCRIBE` name the identity they
 pin. A restart onto another identity, or a higher epoch of the same one, is
 advertised before the old one is withdrawn, so the path is never absent. Older
 moq-lite versions and moq-transport carry no identity, so the receiving session
@@ -385,29 +384,14 @@ way, once: evicted again before it is read, it is reported as dropped. A relay m
 moq-lite-07 carries range by range and older wire versions as the single span
 covering them.
 
-A group is addressed by its start: where it starts in the track's timescale,
-or a bare number that grows with each group on a track without one. A time
-start is the group containing that time, the newest starting at or before it,
-and a time end includes the group containing it, so neither waits on a frame.
-A group that ended whole at a declared end contains no time past it: a time
-start in the pause before the next group starts at that next group.
-Older moq-lite versions and moq-transport carry a group ID equal to the start,
-so a time goes upstream as that ID, where a start selects the first group at or
-after it rather than the one containing it. A live join goes to a moq-transport
+[Addressing by time](/concept/time-addressing) explains how to seek to a
+group, declare its end, and interpret group IDs on older connections.
+A live join goes to a moq-transport
 publisher as a join at its latest group. A moq-transport subscriber's relative
 filter or joining FETCH is served for the current or next group and refused
 `NOT_SUPPORTED` for one counting further back, since group IDs here are starts
 and no arithmetic on them counts groups. moq-lite 01 and 02 carry no start, so every
 subscription there starts at the live group.
-
-A group ends one of three ways: finished at the time it ends, so it is whole;
-closed, so every frame written arrives but it may have held more, as when a
-relay stops sending a group that went stale; or aborted with an error. Once
-superseded, a finished group ages in media time from its end. Over moq-lite 07 groups
-never overlap: a group runs from its start to its end, and the time
-between one group's end and the next group's start belongs to no group and is
-reported as skipped, so a reader sees a gap at once. Older versions and
-moq-transport carry no end.
 
 Order only decides what goes first, never what is skipped, so catching up oldest
 first needs a history range, or a live join whose max covers the backlog. When a relay serves subscribers
@@ -432,7 +416,7 @@ doesn't match is refused. No receiver fills in an arrival time, so an untimed
 track is judged by the wall clock alone. Tracks from moq-lite before 05, or from
 moq-transport without an `ID_TIMESCALE`, arrive
 untimed. moq-lite 05 and 06 cannot declare an untimed track, so there it goes
-out as milliseconds, each frame stamped 0; the work-in-progress 07 carries it
+out as milliseconds, each frame stamped 0; 07 carries it
 without a timescale, each frame at its group's start.
 
 A group starts at its first frame's timestamp and is created with that frame,

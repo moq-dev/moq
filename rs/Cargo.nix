@@ -19893,6 +19893,10 @@ rec {
             packageId = "json-patch";
           }
           {
+            name = "kla";
+            packageId = "kla";
+          }
+          {
             name = "moq-json";
             packageId = "moq-json";
             features = [ "async" ];

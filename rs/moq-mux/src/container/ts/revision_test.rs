@@ -1414,7 +1414,7 @@ async fn a_catalog_dropping_the_pmt_pid_cancels_a_waiting_move() {
 	remove(&mut catalog, &name);
 	catalog.modify(None).unwrap().ext.mpegts.program = Some(program(OTHER_AUDIO_PID));
 	live(&mut export, &mut frames, start, &mut tracks, 3_000, 3_500).await;
-	catalog.modify(None).unwrap().ext.mpegts.program = Some(program(0));
+	catalog.modify(None).unwrap().ext.mpegts.program = None;
 	live(&mut export, &mut frames, start, &mut tracks, 3_500, 4_000).await;
 	let _finished = leaving.finish().unwrap();
 	live(&mut export, &mut frames, start, &mut [(&mut audio, 0x21)], 4_000, 6_000).await;

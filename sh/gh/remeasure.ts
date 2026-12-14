@@ -54,42 +54,50 @@ export function keepEvidence(runs: string, dest: string) {
 	}
 }
 
-function run(command: string, args: string[]) {
-	const result = spawnSync(command, args, { stdio: "inherit" });
+type Environment = Record<string, string | undefined>;
+
+type ChildEnvironment = Environment & { HARNESS_RUNS: string; REMEASURE_REPORT: string };
+
+function run(command: string, args: string[], env: ChildEnvironment) {
+	const result = spawnSync(command, args, { stdio: "inherit", env });
 	if (result.error) throw result.error;
 	if (result.status !== 0) throw new Error(`${command} failed: ${result.status ?? result.signal}`);
 }
 
-if (import.meta.main) {
-	const directory = ".tmp/remeasure";
+/** Refresh planned breaks and retain the evidence for the release workflow. */
+export function remeasure(root: string, env: Environment, execute: typeof run) {
+	const directory = resolve(root, ".tmp/remeasure");
 	// Kept runs hold gigabytes of staged binaries, so they live beside the uploaded directory.
-	const runs = resolve(".tmp/remeasure-runs");
+	const runs = resolve(root, ".tmp/remeasure-runs");
 	rmSync(directory, { recursive: true, force: true });
 	rmSync(runs, { recursive: true, force: true });
 	mkdirSync(directory, { recursive: true });
-	process.env.HARNESS_RUNS = runs;
-	process.env.HARNESS_KEEP = "1";
-	process.env.REMEASURE_REPORT = resolve(directory, "report.txt");
+	const childEnv = {
+		...env,
+		HARNESS_RUNS: runs,
+		HARNESS_KEEP: "1",
+		REMEASURE_REPORT: resolve(directory, "report.txt"),
+	};
 	let report = "Measurement skipped: published pins are unchanged.";
-	const file = "test/interop/compat/planned-breaks.json";
+	const file = resolve(root, "test/interop/compat/planned-breaks.json");
 	const before = readFileSync(file, "utf8");
-	run("bun", ["test/interop/compat/resolve.ts", "resolve", `${directory}/versions.json`]);
+	execute("bun", ["test/interop/compat/resolve.ts", "resolve", `${directory}/versions.json`], childEnv);
 	const releases = JSON.parse(readFileSync(`${directory}/versions.json`, "utf8"));
-	if (process.env.REMEASURE_FORCE === "1" || changedPins(JSON.parse(before), releases)) {
+	if (env.REMEASURE_FORCE === "1" || changedPins(JSON.parse(before), releases)) {
 		try {
-			run("just", ["test", "wire-compat", "--remeasure"]);
+			execute("just", ["test", "wire-compat", "--remeasure"], childEnv);
 		} finally {
 			// A failed measurement is when the logs matter most.
 			keepEvidence(runs, `${directory}/logs`);
 			rmSync(runs, { recursive: true, force: true });
 		}
-		report = readFileSync(process.env.REMEASURE_REPORT, "utf8");
+		report = readFileSync(childEnv.REMEASURE_REPORT, "utf8");
 	}
 	const changed = before !== readFileSync(file, "utf8");
-	if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `changed=${changed}\n`);
+	if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `changed=${changed}\n`);
 	const url =
-		process.env.GITHUB_ACTIONS === "true"
-			? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`
+		env.GITHUB_ACTIONS === "true"
+			? `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}`
 			: "local run";
 	writeFileSync(
 		`${directory}/body.md`,
@@ -97,3 +105,5 @@ if (import.meta.main) {
 	);
 	console.log(changed ? "Measured pins changed" : "No planned-break diff");
 }
+
+if (import.meta.main) remeasure(process.cwd(), process.env, run);
