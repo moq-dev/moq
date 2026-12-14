@@ -278,10 +278,17 @@ where
 	/// Each elementary stream's access units and silence on the PCR returned ([`Export::stats`]).
 	liveness: super::import::Liveness,
 }
+
+struct Loss {
+	tracks: Vec<(String, crate::Error)>,
+	since: kio::clock::Instant,
+	timer: std::pin::Pin<Box<kio::clock::Sleep>>,
+}
+
 /// Where a program's input stands.
 enum Feed {
-	/// Reading catalog updates.
-	Live,
+	/// Reading catalog updates, possibly awaiting withdrawal of the last reader.
+	Live(Option<Loss>),
 	/// The publisher ended the catalog.
 	Ended,
 	/// The input stopped ([`Export::retire`]), with why the publisher left if it did, reported
@@ -1702,7 +1709,7 @@ where
 			source,
 			catalog: Some(catalog),
 			cataloged: false,
-			feed: Feed::Live,
+			feed: Feed::Live(None),
 			identity,
 			version: VersionNumber::default(),
 			pat_version: VersionNumber::default(),
@@ -1857,6 +1864,11 @@ where
 		let poll = self.poll_frame(waiter);
 		if poll.is_pending() {
 			self.caught_up = Some(kio::clock::now());
+		} else if matches!(poll, Poll::Ready(Ok(Some(_))))
+			&& let Feed::Live(Some(loss)) = &mut self.program.feed
+		{
+			// Playing buffered output does not spend the follow window.
+			loss.since = kio::clock::now();
 		}
 		poll
 	}
@@ -2034,7 +2046,7 @@ where
 					},
 				);
 				let ended = live && track.read != Read::Live;
-				if let Err(err) = filled.and_then(|lost| lost.map_or(Ok(()), |err| self.survive(&name, err))) {
+				if let Err(err) = filled.and_then(|lost| lost.map_or(Ok(()), |err| self.survive(&name, err, waiter))) {
 					self.leave(err)?;
 				}
 				if ended || matches!(self.program.feed, Feed::Retired(_)) {
@@ -2083,7 +2095,7 @@ where
 			}
 			// SI emission rides media frames, so a snapshot that arrived behind the
 			// last one gets one trailing flush before the stream ends.
-			if !matches!(self.program.feed, Feed::Live) && !self.program.si_flushed {
+			if !matches!(self.program.feed, Feed::Live(_)) && !self.program.si_flushed {
 				self.program.si_flushed = true;
 				if let Some(out) = self.write_si_tail()? {
 					return Poll::Ready(Ok(Some(out)));
@@ -2093,7 +2105,7 @@ where
 
 		let pending_ended = !self.jitter.is_committed()
 			&& self.pending.as_ref().is_some_and(|pending| {
-				let finished = !matches!(pending.feed, Feed::Live)
+				let finished = !matches!(pending.feed, Feed::Live(_))
 					&& (pending.tracks.is_empty() || pending.tracks.values().all(|track| track.read != Read::Live));
 				finished && self.jitter.pending_empty()
 			});
@@ -2107,12 +2119,12 @@ where
 
 		// End of stream once the catalog is closed too: nothing more can appear.
 		if self.pending.is_none()
-			&& !matches!(self.program.feed, Feed::Live)
+			&& !matches!(self.program.feed, Feed::Live(_))
 			&& (drained || self.program.tracks.is_empty())
 		{
 			return Poll::Ready(match &mut self.program.feed {
 				Feed::Retired(left) => left.take().map_or(Ok(None), Err),
-				Feed::Live | Feed::Ended => Ok(None),
+				Feed::Live(_) | Feed::Ended => Ok(None),
 			});
 		}
 
@@ -2259,7 +2271,11 @@ where
 			return Ok(true);
 		}
 		// 1. Drain catalog updates, discovering the track layout.
-		while matches!(self.program.feed, Feed::Live)
+		let loss = match &mut self.program.feed {
+			Feed::Live(loss) => loss.take(),
+			_ => None,
+		};
+		while matches!(self.program.feed, Feed::Live(_))
 			&& let Some(catalog) = self.program.catalog.as_mut()
 		{
 			match catalog.poll_next(waiter)? {
@@ -2279,6 +2295,26 @@ where
 				self.program.held_catalog = Some(snapshot);
 			} else {
 				self.update_catalog(snapshot)?;
+			}
+		}
+
+		// The source edit and the ladder it rebuilds can arrive in separate snapshots.
+		// An intermediate snapshot still naming the failed source settles nothing.
+		if let Some(mut loss) = loss
+			&& !self.program.tracks.values().any(|track| track.read == Read::Live)
+		{
+			loss.tracks.retain(|(name, _)| {
+				self.program
+					.tracks
+					.get(name)
+					.is_some_and(|track| track.cataloged && track.failed())
+			});
+			if !loss.tracks.is_empty() {
+				if matches!(self.program.feed, Feed::Live(_)) && waiter.poll_future(loss.timer.as_mut()).is_pending() {
+					self.program.feed = Feed::Live(Some(loss));
+				} else if let Some((_, err)) = loss.tracks.pop() {
+					return Err(err);
+				}
 			}
 		}
 
@@ -2369,7 +2405,7 @@ where
 		if program.mux_rate_override.is_some()
 			|| program.psi.is_some()
 			|| !program.tracks.is_empty()
-			|| !matches!(program.feed, Feed::Live)
+			|| !matches!(program.feed, Feed::Live(_))
 		{
 			return false;
 		}
@@ -2544,21 +2580,39 @@ where
 				lost.push((name.clone(), err));
 			}
 		}
-		lost.into_iter().try_for_each(|(name, err)| self.survive(&name, err))
+		lost.into_iter()
+			.try_for_each(|(name, err)| self.survive(&name, err, waiter))
 	}
 
 	/// Whether the export outlives the failure of track `name`, which [`Track::fill`] ended.
 	///
 	/// While another track still reads, only that rendition ends: a publisher that loses a
 	/// source, such as a microphone, may list a replacement, which joins like any new rendition.
-	/// With nothing left reading, the failure is the program's, as before.
-	fn survive(&mut self, name: &str, err: crate::Error) -> crate::Result<()> {
-		if !self.program.tracks.values().any(|track| track.read == Read::Live) {
-			return Err(err);
-		}
+	/// The last reader can end before the catalog withdrawing it arrives on its own stream.
+	fn survive(&mut self, name: &str, err: crate::Error, waiter: &kio::Waiter) -> crate::Result<()> {
 		self.program.expected.retain(|key| key.name != name);
 		self.program.expected_changed = true;
 		self.expect_tracks();
+		if !self.program.tracks[name].cataloged {
+			return Ok(());
+		}
+		if !self.program.tracks.values().any(|track| track.read == Read::Live) {
+			let Feed::Live(loss) = &mut self.program.feed else {
+				return Err(err);
+			};
+			// A static catalog may never publish again. Give the update the playout
+			// budget, with one output slot for an unpaced export.
+			let pending = loss.get_or_insert_with(|| Loss {
+				tracks: Vec::new(),
+				since: kio::clock::now(),
+				timer: Box::pin(kio::clock::sleep(self.program.delay.max(PCR_INTERVAL))),
+			});
+			if waiter.poll_future(pending.timer.as_mut()).is_ready() {
+				return Err(err);
+			}
+			pending.tracks.push((name.to_owned(), err));
+			return Ok(());
+		}
 		tracing::warn!(track = name, %err, "rendition failed; the export keeps its other media");
 		Ok(())
 	}
@@ -2719,13 +2773,10 @@ where
 					track.timing.configure(config, name)?;
 				}
 			}
-			// A track that leaves the catalog is read to its own end. A publisher retires a
-			// rendition as its track finishes or drops, and the catalog update races that end
-			// on another stream, so the leaving cannot say which it was. The track's end does:
-			// a finish ends it cleanly, and a drop is the error the export reports. One the PMT
-			// does not list yet is read no further, so a publisher that never ends what it
-			// withdraws leaves nothing behind but what it already sent, which still goes out. A
-			// name that returns before that is gone is the same stream, so it is read on.
+			// A listed track drains to its own end. Once withdrawn, either a finish or a
+			// drop ends it cleanly. One the PMT does not list yet is read no further,
+			// so only its buffered media goes out. A name that returns before that is
+			// gone is the same stream, so it is read on.
 			for (name, track) in self.program.tracks.iter_mut() {
 				track.cataloged = active.contains_key(name);
 				match track.read {
@@ -3303,12 +3354,20 @@ where
 		Ok(self)
 	}
 
+	/// Time already spent awaiting a catalog withdrawal counts toward the follow.
+	pub(super) fn lost_at(&self) -> Option<kio::clock::Instant> {
+		match &self.program.feed {
+			Feed::Live(Some(loss)) => Some(loss.since),
+			_ => None,
+		}
+	}
+
 	/// Why the publisher of the program playing left, while what it buffered still goes out
 	/// before the export reports it ([`Self::leave`]).
 	pub(super) fn departed(&self) -> Option<&crate::Error> {
 		match &self.program.feed {
 			Feed::Retired(left) if self.pending.is_none() => left.as_ref(),
-			Feed::Live | Feed::Ended | Feed::Retired(_) => None,
+			Feed::Live(_) | Feed::Ended | Feed::Retired(_) => None,
 		}
 	}
 
@@ -3427,7 +3486,7 @@ where
 	fn resume(&mut self, catalog: S) -> Result<(), crate::Error> {
 		self.program.catalog = Some(catalog);
 		self.program.cataloged = false;
-		self.program.feed = Feed::Live;
+		self.program.feed = Feed::Live(None);
 		self.program.si_flushed = false;
 		for si in self.program.si.values_mut() {
 			si.track.clear();
