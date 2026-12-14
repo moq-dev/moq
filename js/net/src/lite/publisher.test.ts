@@ -1552,7 +1552,7 @@ test("lite draft-07: a placed join re-ranks in-flight history without an edit", 
 		const stream = sub.quic.sendStreams.uni[0];
 		expect(stream.sendOrder).toBe(sendOrder({ priority: 7 }));
 
-		hooks.answerJoin(sub.track, NO_MAX_DELAY, undefined, 5n, 10_000);
+		hooks.answerJoin(sub.track, 0n, NO_MAX_DELAY, undefined, 5n, 10_000);
 		await clock.advance(Duration.ZERO);
 		expect(stream.sendOrder).toBe(sendOrder({ priority: 2 }));
 	} finally {
@@ -1582,7 +1582,7 @@ test("lite draft-07: a routed placed join re-ranks in-flight history without an 
 		const stream = sub.quic.sendStreams.uni[0];
 		expect(stream.sendOrder).toBe(sendOrder({ priority: 7 }));
 
-		hooks.answerJoin(sub.track, NO_MAX_DELAY, undefined, 5n, 10_000);
+		hooks.answerJoin(sub.track, 0n, NO_MAX_DELAY, undefined, 5n, 10_000);
 		await clock.advance(Duration.ZERO);
 		expect(stream.sendOrder).toBe(sendOrder({ priority: 2 }));
 	} finally {
@@ -2327,7 +2327,7 @@ test("lite draft-07: an edge answered just before the loop parks answers its ran
 			return known;
 		};
 		// Wakes the parked loop with nothing for this subscription.
-		hooks.answerJoin(sub.track, 1_000, undefined, 0n, NO_MAX_DELAY);
+		hooks.answerJoin(sub.track, 0n, 1_000, undefined, 0n, NO_MAX_DELAY);
 		for (let i = 0; i < 10; i++) await flush();
 		if (!answered || !("start" in answered)) throw new Error("expected SUBSCRIBE_START");
 		expect(answered.start.id).toBe(0n);

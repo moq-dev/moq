@@ -1906,6 +1906,44 @@ test("fill: a time past a held group's End looks up a group starting there", asy
 	broadcast.close();
 });
 
+// An ordered read beside an overlapping live join with no max waits on a history range's lookup,
+// and hands out the group it answers, which that join alone would long have given up: the lookup may
+// answer with any group from its floor, so none of them goes stale for the join's budget first, nor
+// on the poll the answer lands. Mirrors the Rust
+// `a_pending_lookup_keeps_its_group_from_an_overlapping_live_join`.
+test("fill: a pending lookup keeps its group from an overlapping live join", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const requests = track.requests();
+	for (const key of [10n, 11n]) {
+		const group = hooks.createEmpty(track, key);
+		group.writeFrame({ payload: enc.encode(`g${key}`), timestamp: Timestamp.fromMillis(Number(key)) });
+		group.finish();
+	}
+	const reader = track.subscribe({
+		ranges: [{ start: { live: { min: Duration.secs(1), max: Duration.ZERO } } }, { start: 5n, end: 7n }],
+	});
+	const next = reader.ordered().nextGroup();
+	let read: bigint | undefined;
+	void next.then((got) => {
+		read = got?.start;
+	});
+	const fill = await requests.requestedFill();
+	if (!fill) throw new Error("no time start");
+	expect([fill.start, fill.floor]).toEqual([5n, 0n]);
+	for (let i = 0; i < 20; i++) await yieldNow();
+	// Waits on the lookup.
+	expect(read).toBeUndefined();
+	const group = defined(fill.accept(5n));
+	group.writeFrame({ payload: enc.encode("g5"), timestamp: Timestamp.fromMillis(5) });
+	group.finish();
+	fill.close();
+	expect((await next)?.start).toBe(5n);
+	reader.close();
+	requests.close();
+	broadcast.close();
+});
+
 // A lookup no group answers from its floor places the time by the span of the group the floor is
 // past, waiting for that group to reach the time. Mirrors the Rust
 // `a_dropped_lookup_places_the_time_by_the_group_below_its_floor`.

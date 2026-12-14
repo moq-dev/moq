@@ -7520,7 +7520,7 @@ async fn lite07_placed_join_leaves_older_history() {
 	write_group(&mut track, 0, 0);
 	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 	assert_eq!(run.children.iter().next().unwrap().policy.priority, 7);
-	track.answer_join(None, None, Some(5), Duration::from_secs(10));
+	track.answer_join(0, None, None, Some(5), Duration::from_secs(10));
 	run.update(lite07_add(
 		&run,
 		&[(0, ranges[0]), (1, ranges[1])],
@@ -7665,7 +7665,7 @@ async fn lite07_a_placed_join_reranks_in_flight_history_without_an_edit() {
 	assert_eq!(log.groups(), [(0, crate::priority::group(7, 0))]);
 
 	woken.0.store(false, Ordering::Relaxed);
-	track.answer_join(None, None, Some(5), Duration::from_secs(10));
+	track.answer_join(0, None, None, Some(5), Duration::from_secs(10));
 	assert!(woken.0.load(Ordering::Relaxed), "the placement wakes the run");
 	while run.poll_step(&mut writer, &waiter).is_ready() {}
 	assert_eq!(
@@ -7708,7 +7708,7 @@ async fn lite07_a_relay_placed_join_reranks_in_flight_history_without_an_edit() 
 	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 	assert_eq!(run.children.iter().next().unwrap().policy.priority, 7);
 
-	routed.copy.answer_join(None, None, Some(5), Duration::from_secs(10));
+	routed.copy.answer_join(0, None, None, Some(5), Duration::from_secs(10));
 	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 	assert_eq!(
 		run.children.iter().next().unwrap().policy.priority,
@@ -7757,7 +7757,7 @@ async fn lite07_a_placed_join_reranks_a_group_waiting_for_credit() {
 	assert!(log.resets().is_empty());
 
 	woken.0.store(false, Ordering::Relaxed);
-	track.answer_join(None, None, Some(5), Duration::from_secs(10));
+	track.answer_join(0, None, None, Some(5), Duration::from_secs(10));
 	assert!(woken.0.load(Ordering::Relaxed), "the placement wakes the run");
 	while run.poll_step(&mut writer, &waiter).is_ready() {}
 	assert_eq!(

@@ -1129,17 +1129,14 @@ impl DropCursor {
 			(Some((old_budget, old)), Some((budget, new))) if old_budget == budget => settling(old, new)?,
 			_ => return None,
 		};
-		// A scan judges a drop at its start within the span, so each one starting where a
-		// stale run newly settles is folded in whole. One wholly outside the span is never
-		// scanned, so only drops reaching into both are candidates.
+		// A scan judges a drop at its start within the span, or at a range's start inside it,
+		// so each one reaching where a stale run newly settles is folded in whole. One wholly
+		// outside the span is never scanned, so only drops reaching into both are candidates.
 		if let Some(settling) = settling {
 			let within = settling.start.max(span.start)..settling.end.min(span.end);
 			if !within.is_empty() {
 				for (run, _) in state.cache_state().drops.map.overlapping(&within) {
-					let start = run.start.max(span.start);
-					if settling.contains(&start) {
-						grown.push(start..run.end.min(span.end));
-					}
+					grown.push(run.start.max(span.start)..run.end.min(span.end));
 				}
 			}
 		}
@@ -1194,14 +1191,15 @@ impl DropCursor {
 			}
 			for (dropped, hole) in state.cache_state().drops.map.overlapping(&changed) {
 				let run = dropped.start.max(changed.start)..dropped.end.min(changed.end);
-				// A received stale run that does not settle this reader is unknown to it.
+				// A received stale run, or the part below where it settles this reader, is unknown
+				// to it.
 				let settled = match drift {
-					Some((budget, coverage)) => settles(budget, coverage, run.start, hole),
-					None => hole.stale_budget().is_none(),
+					Some((budget, coverage)) => settled_from(budget, coverage, &run, hole),
+					None => hole.stale_budget().is_none().then_some(run.start),
 				};
-				if settled {
+				if let Some(start) = settled {
 					record.pending.insert(
-						run,
+						start..run.end,
 						Pending {
 							hole: hole.clone(),
 							received: true,
@@ -3673,11 +3671,17 @@ impl Cursor {
 			}
 			let floor = next.max(self.floor());
 			// One scan for the whole poll, so walking a backlog off stays linear in its size.
-			let drift = ready!(self.poll_drift(&self.servable, waiter))?;
+			let mut drift = ready!(self.poll_drift(&self.servable, waiter))?;
+			let revision = self.filter.revision;
 			self.probe(floor, &drift, waiter);
 			// A time start's lookup the probe took in may have been refused.
 			if let Some(err) = &self.filter.refused {
 				return Poll::Ready(Err(err.clone()));
+			}
+			// An answer the probe took in placed a span under its own range's budget, which the
+			// walk judges its groups by, not the one the window had before.
+			if self.filter.revision != revision {
+				drift = ready!(self.poll_drift(&self.servable, waiter))?;
 			}
 			if let Some(misses) = &mut self.misses {
 				misses.pick_up();

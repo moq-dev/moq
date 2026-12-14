@@ -897,14 +897,15 @@ impl Producer {
 		}
 	}
 
-	/// Record how the upstream publisher answered a range of this lite-07 copy asking the live
-	/// join `min` behind the live edge through `end`: at group `start`, or `None` for nothing
-	/// to deliver, asked under at most `budget`. It replaces the join's earlier answer, and
-	/// places every reader of that join that began waiting before now, within the budget.
-	/// Returns the tick it was recorded at.
+	/// Record how the upstream publisher answered the range `id` of this lite-07 copy asking
+	/// the live join `min` behind the live edge through `end`: at group `start`, or `None` for
+	/// nothing to deliver, asked under at most `budget`. It replaces that range's earlier
+	/// answer, and places every reader of that join that began waiting before now, within the
+	/// budget. Returns the tick it was recorded at.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn answer_join(
 		&self,
+		id: u64,
 		min: Option<Duration>,
 		end: Option<u64>,
 		start: Option<u64>,
@@ -920,23 +921,22 @@ impl Producer {
 			.cache_state_mut()
 			.upstream
 			.join_answers
-			.insert((min, end), JoinAnswer { start, budget, tick });
+			.entry((min, end))
+			.or_default()
+			.insert(id, JoinAnswer { start, budget, tick });
 		// A reader's join waiting on the upstream's answer places now.
 		state.cache_state_mut().upstream.placing += 1;
 		tick
 	}
 
-	/// Forget the answers of the live joins `keep` rejects: no live range asks them, so no
-	/// reader waits on them.
+	/// Forget the answers of the ranges `keep` rejects, by Range ID and the live join each
+	/// answered: no live range asks that join under that ID any more, so its answer is no
+	/// subscriber's to judge.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn retain_joins(&self, keep: impl Fn(Option<Duration>, Option<u64>) -> bool) {
+	pub(crate) fn retain_joins(&self, keep: impl Fn(u64, Option<Duration>, Option<u64>) -> bool) {
 		let stale = |state: &TrackState| {
-			state
-				.cache_state()
-				.upstream
-				.join_answers
-				.keys()
-				.any(|&(min, end)| !keep(min, end))
+			(state.cache_state().upstream.join_answers.iter())
+				.any(|(&(min, end), answers)| answers.keys().any(|&id| !keep(id, min, end)))
 		};
 		if !stale(&self.state.read()) {
 			return;
@@ -946,7 +946,10 @@ impl Producer {
 				.cache_state_mut()
 				.upstream
 				.join_answers
-				.retain(|&(min, end), _| keep(min, end));
+				.retain(|&(min, end), answers| {
+					answers.retain(|&id, _| keep(id, min, end));
+					!answers.is_empty()
+				});
 		}
 	}
 

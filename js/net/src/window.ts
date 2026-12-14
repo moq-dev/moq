@@ -710,9 +710,10 @@ type Span = {
 	waiting: boolean;
 	/** Its range's budget in milliseconds, which the groups it reads get. */
 	budget: number;
-	/** What it counts in the window's groups and missable groups, so taking it out uncounts exactly that. */
+	/** What it counts in the window's groups, missable groups, and budget layers, so taking it out uncounts exactly that. */
 	reads?: Run;
 	asks?: Run;
+	layer?: Run;
 };
 
 /**
@@ -779,7 +780,8 @@ export class Window {
 	#budgets = new Counts<number>();
 	// The non-empty history ranges among the ranges, placed or not.
 	#histories = 0;
-	// The groups the spans read, by the budget of their ranges.
+	// The groups the spans read, or may come to read once a lookup answers, by the budget of their
+	// ranges: see {@link spanLayer}.
 	#layers = new Map<number, Cover>();
 	// {@link budget} as last read, until the budgets, the layers, or the ranges not yet placed move.
 	#budget?: Budget;
@@ -850,7 +852,9 @@ export class Window {
 	/**
 	 * The ranges covering group `key`, by key, each with the budget in milliseconds `rangeOf` its key
 	 * gives, these ranges as given by default: a range not yet placed may cover any group up to its
-	 * end, as in {@link budget}. Mirrors the Rust `Window::covering`.
+	 * end, as in {@link budget}. A range looking its start up covers only the groups it reads, none
+	 * until the answer places it, though its budget already reaches from the floor it asked. Mirrors the
+	 * Rust `Window::coverage`.
 	 */
 	covering(key: bigint, rangeOf = (id: bigint) => this.#ranges.get(id)): [bigint, number][] {
 		const ids: bigint[] = [];
@@ -877,11 +881,11 @@ export class Window {
 		const layers = new Map<number, Cover>();
 		for (const [key, span] of this.#spans) {
 			const range = ranges.get(key);
-			if (!span.reads || range === undefined) continue;
+			if (!span.layer || range === undefined) continue;
 			const budget = rangeBudget(range);
 			const layer = layers.get(budget) ?? new Cover();
 			layers.set(budget, layer);
-			layer.add(span.reads.start, span.reads.end, 1);
+			layer.add(span.layer.start, span.layer.end, 1);
 		}
 		return new Budget({
 			layers: [...layers].map(([budget, cover]) => [budget, cover.runs()] as const),
@@ -1528,11 +1532,12 @@ export class Window {
 	// Hold `span` under `key`, counting the groups it reads and where it starts.
 	#count(key: bigint, span: Span): void {
 		[span.reads, span.asks] = spanReads(span);
-		if (span.reads) {
-			this.#groups.add(span.reads.start, span.reads.end, 1);
+		span.layer = spanLayer(span);
+		if (span.reads) this.#groups.add(span.reads.start, span.reads.end, 1);
+		if (span.layer) {
 			const layer = this.#layers.get(span.budget) ?? new Cover();
 			this.#layers.set(span.budget, layer);
-			layer.add(span.reads.start, span.reads.end, 1);
+			layer.add(span.layer.start, span.layer.end, 1);
 			this.#budget = undefined;
 		}
 		if (span.asks) this.#missable.add(span.asks.start, span.asks.end, 1);
@@ -1545,10 +1550,10 @@ export class Window {
 
 	// Take back what {@link #count} counted for `span`, and take it out of the spans.
 	#uncount(key: bigint, span: Span): void {
-		if (span.reads) {
-			this.#groups.add(span.reads.start, span.reads.end, -1);
+		if (span.reads) this.#groups.add(span.reads.start, span.reads.end, -1);
+		if (span.layer) {
 			const layer = this.#layers.get(span.budget);
-			layer?.add(span.reads.start, span.reads.end, -1);
+			layer?.add(span.layer.start, span.layer.end, -1);
 			if (layer?.lowest() === undefined) this.#layers.delete(span.budget);
 			this.#budget = undefined;
 		}
@@ -1802,6 +1807,17 @@ function spanReads(span: Span): [Run | undefined, Run | undefined] {
 	// time itself being the containing group if it exists.
 	const reach = !span.floored && span.at !== undefined ? span.at : span.start;
 	return [{ start: span.start, end: span.end }, reach < span.end ? { start: reach, end: span.end } : undefined];
+}
+
+// The groups `span`'s budget reaches: those it reads, or while it looks its start up, every group
+// the answer may start it at through its end: any from the floor asked, or the group held just below
+// it, which a lookup finding none from the floor places it at. Judged under a narrower range's budget
+// meanwhile, one of them could be given up as stale before the answer places it. Mirrors the Rust
+// `Span::budgeted`.
+function spanLayer(span: Span): Run | undefined {
+	if (!span.looking) return span.reads;
+	const first = span.looking.floor > 0n ? span.looking.floor - 1n : 0n;
+	return first < span.end ? { start: first, end: span.end } : undefined;
 }
 
 // The times outside sorted, disjoint `runs`, as runs lowest first.

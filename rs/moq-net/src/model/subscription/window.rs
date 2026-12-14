@@ -460,7 +460,8 @@ pub(in crate::model) struct Window {
 	budgets: BTreeMap<Duration, usize>,
 	/// The non-empty history ranges among [`Self::ranges`], placed or not.
 	histories: usize,
-	/// The groups the spans read, by the budget of their ranges.
+	/// The groups the spans read, or may come to read once a lookup answers, by the budget of
+	/// their ranges: see [`Span::layer`].
 	layers: BTreeMap<Duration, Cover>,
 	/// Each non-empty range placed, by key.
 	spans: crate::util::ById<Span>,
@@ -525,10 +526,11 @@ struct Span {
 	/// A time start the groups held can't place yet: the span reads only the groups from
 	/// that time until it can.
 	waiting: bool,
-	/// What it counts in [`Window::groups`] and [`Window::missable`], so taking it out
-	/// uncounts exactly that.
+	/// What it counts in [`Window::groups`], [`Window::missable`], and [`Window::layers`], so
+	/// taking it out uncounts exactly that.
 	groups: Option<ops::RangeInclusive<u64>>,
 	missable: Option<ops::RangeInclusive<u64>>,
+	layer: Option<ops::RangeInclusive<u64>>,
 }
 
 /// A time start being looked up: its time, and the oldest key the group containing it may
@@ -827,7 +829,7 @@ impl Window {
 		}
 		let mut layers: BTreeMap<Duration, Cover> = BTreeMap::new();
 		for (key, span) in self.spans.iter() {
-			if let (Some(run), Some(range)) = (&span.groups, ranges.get(key)) {
+			if let (Some(run), Some(range)) = (&span.layer, ranges.get(key)) {
 				layers.entry(range.budget()).or_default().add(run.clone(), 1);
 			}
 		}
@@ -1474,8 +1476,11 @@ impl Window {
 	fn count(&mut self, key: u64, mut span: Span) {
 		self.revision = self.revision.wrapping_add(1);
 		(span.groups, span.missable) = span.reads();
+		span.layer = span.budgeted();
 		if let Some(run) = &span.groups {
 			self.groups.add(run.clone(), 1);
+		}
+		if let Some(run) = &span.layer {
 			self.layers.entry(span.budget).or_default().add(run.clone(), 1);
 		}
 		if let Some(run) = &span.missable {
@@ -1503,6 +1508,8 @@ impl Window {
 	fn uncount(&mut self, key: u64, span: &Span) {
 		if let Some(run) = &span.groups {
 			self.groups.add(run.clone(), -1);
+		}
+		if let Some(run) = &span.layer {
 			let layer = self.layers.get_mut(&span.budget).expect("a counted layer");
 			layer.add(run.clone(), -1);
 			if layer.is_empty() {
@@ -1560,7 +1567,22 @@ impl Span {
 			waiting: false,
 			groups: None,
 			missable: None,
+			layer: None,
 		}
+	}
+
+	/// The groups its budget reaches: those it reads, or while it looks its start up, every
+	/// group the answer may start it at through its end: any from the floor asked, or the
+	/// group held just below it, which a lookup finding none from the floor places it at.
+	/// Judged under a narrower range's budget meanwhile, one of them could be given up as
+	/// stale before the answer places it.
+	fn budgeted(&self) -> Option<ops::RangeInclusive<u64>> {
+		let Some(looking) = self.looking else {
+			return self.groups.clone();
+		};
+		let last = self.end.map_or(Some(u64::MAX), |end| end.checked_sub(1))?;
+		let first = looking.floor.saturating_sub(1);
+		(first <= last).then_some(first..=last)
 	}
 
 	/// The groups it reads, and those of them a miss may ask for: from its start through its

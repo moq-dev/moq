@@ -581,6 +581,49 @@ fn a_pending_history_range_keeps_what_it_may_cover() {
 	}
 }
 
+/// A history range still looking its time start up keeps every group the answer may place
+/// it at through its end from going stale beside an overlapping live join judged by its
+/// `max`: any from the floor it asked, or the one held just below it, which a lookup
+/// finding none from the floor starts at. The reader must not pass them first.
+#[test]
+fn a_pending_history_lookup_keeps_what_it_may_answer() {
+	let keys = Keys {
+		looks_up: true,
+		join: Some(Join::Group(4000)),
+		..Keys::new([4000, 9000])
+	};
+	let max = Duration::from_millis(100);
+	let join = Range::from(Start::Live {
+		min: Some(Duration::from_secs(5)),
+		max: Some(max),
+	});
+	let history = range(time(8500), time(8800));
+	let ranges: BTreeMap<u64, Range> = [(0, join), (1, history)].into();
+	let mut window = Window::keyed(ranges.clone(), Some(9000), &keys);
+	assert_eq!(window.lookups().collect::<Vec<_>>(), [(8500, 4001)]);
+	for budget in [window.budget(), window.budget_of(&ranges)] {
+		assert_eq!(
+			budget.runs(4000..9001),
+			vec![(4000..8801, Duration::MAX), (8801..9001, max)],
+			"{budget:?}"
+		);
+	}
+	// Its pending lookup ranks no group: it reads none until the answer places it.
+	let mut coverage = Vec::new();
+	window.coverage(
+		[0, 1].into_iter(),
+		|id| ranges.get(&id),
+		|id, groups, unresolved| coverage.push((id, groups.is_some_and(|groups| groups.contains(&6000)), unresolved)),
+	);
+	assert_eq!(coverage, [(0, true, false), (1, false, true)]);
+	// Answered, it keeps only the groups it reads.
+	assert!(window.found(8500, Found::Group(8000), &keys));
+	assert_eq!(
+		window.budget().runs(4000..9001),
+		vec![(4000..8000, max), (8000..8801, Duration::MAX), (8801..9001, max)]
+	);
+}
+
 /// A hop whose copies place its ranges leaves a live join to them, reading everything
 /// meanwhile, and a range with no start reaches back as it would anywhere.
 #[test]

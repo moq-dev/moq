@@ -507,6 +507,62 @@ async fn a_join_answered_before_its_retune_is_probed() {
 	);
 }
 
+/// A wider probe and a narrower demand range asking one live join, both answered in one
+/// burst, each keep their answer: the narrower one processed last places no reader waiting
+/// with the wider max, which only the probe's answer does, while `join_probes` already
+/// counts the probe answered and asks no fresh one. Mirrors the JS
+/// `a narrower answer in the same burst keeps the wider probe's`.
+#[kio::test]
+async fn a_narrower_answer_in_the_same_burst_keeps_the_wider_probes() {
+	let tail = kio::Producer::new(Tail::default());
+	let Sub::Active(mut active) = feed_sub(&tail).await else {
+		unreachable!("feed_sub is active")
+	};
+	let asked = |max: Duration| lite::Range {
+		start: Some(lite::Anchor::Live {
+			min: Some(Duration::ZERO),
+			max: Some(max),
+		}),
+		end: None,
+		..lite::Range::OPEN
+	};
+	let (wide, narrow) = (asked(Duration::from_millis(100)), asked(Duration::ZERO));
+	// The widened probe goes first, then the demand range asking the join under 0 ms.
+	active.live = lite::LiveRanges::new(Version::Lite07, &[wide, narrow]);
+	active.probe_ids = [0].into();
+	let info = track::Info::default().with_timescale(None).with_max_age(None);
+	let serving = track::Producer::new(Arc::new(crate::broadcast::Info::default()), "video", info);
+	serving.received();
+	serving.anchored();
+	serving.answers_joins();
+	let mut reader = serving.subscribe(
+		Subscription::default().with_ranges([track::Range::from(track::Start::Live {
+			min: Some(Duration::ZERO),
+			max: Some(Duration::from_millis(100)),
+		})]),
+	);
+	let since = serving.subscription().unwrap_or_default().joins[0].since;
+	active.starts = [(0, Some(10)), (1, Some(20))].into();
+	active.report_starts(&serving);
+
+	let join = track::JoinAsk {
+		min: Some(Duration::ZERO),
+		end: None,
+		budget: Duration::from_millis(100),
+		since,
+	};
+	let (_, reasked) = join_probes(Some(&active), &[join], &[narrow]);
+	assert!(
+		reasked.is_empty(),
+		"the probe counts as answered, so none is asked afresh"
+	);
+	assert_eq!(
+		reader.resolved_range(0).map(|resolved| resolved.start),
+		Some(10),
+		"placed by the probe's answer"
+	);
+}
+
 /// QUIC does not order streams, so group 2's header can reach the relay before group 1's.
 /// A fetch held for group 1 keeps waiting through the grace and is served when it lands.
 #[kio::test]
@@ -3922,7 +3978,7 @@ async fn a_one_shot_fill_records_old_under_the_smaller_max_age() {
 					max: Some(max),
 				},
 			)]));
-			copy.answer_join(lag, None, Some(4), Duration::MAX);
+			copy.answer_join(0, lag, None, Some(4), Duration::MAX);
 			reader
 		};
 		let judged = bound.map_or(age, |bound| bound.min(age));
@@ -4208,7 +4264,7 @@ async fn an_update_reopens_no_stale_drop() {
 				max: Some(budget),
 			})]),
 		);
-	serving.serving.answer_join(lag, None, Some(0), Duration::MAX);
+	serving.serving.answer_join(0, lag, None, Some(0), Duration::MAX);
 	let waiter = kio::Waiter::noop();
 	let old = |groups: std::ops::Range<u64>, max_age: Duration| {
 		lite::SubscribeResponse::Old(lite::SubscribeOld { groups, max_age })
@@ -4284,7 +4340,7 @@ async fn a_stale_drop_carries_the_cap_it_was_asked_under() {
 			end: Some(3),
 			..Default::default()
 		}]));
-	serving.serving.answer_join(lag, Some(3), Some(0), Duration::MAX);
+	serving.serving.answer_join(0, lag, Some(3), Some(0), Duration::MAX);
 	let old = lite::SubscribeResponse::Old(lite::SubscribeOld {
 		groups: 1..3,
 		max_age: budget,
@@ -4509,7 +4565,7 @@ async fn a_fill_recovery_answers_a_group_the_subscription_drops() {
 						},
 					)]),
 				);
-			serving.serving.answer_join(lag, None, Some(0), Duration::MAX);
+			serving.serving.answer_join(0, lag, None, Some(0), Duration::MAX);
 			let _requests = serving.serving.requests();
 			let mut partial = partial_first.then(|| {
 				serving.serving.consume().fetch_group(
