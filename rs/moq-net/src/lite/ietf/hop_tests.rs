@@ -106,7 +106,7 @@ async fn relayed_state_crosses_while_the_group_is_open() {
 		info.refresh = crate::track::Refresh::default().with_ratio(0);
 		let track_properties = draft22(vec![property(0x40, 3)]);
 		info.properties = track_properties.clone();
-		let track = broadcast.broadcast().create_track("video", info).unwrap();
+		let track = broadcast.broadcast().received_track("video", info).unwrap();
 
 		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 		group
@@ -210,7 +210,7 @@ async fn subscribe_across(values: Vec<Property>) -> Result<(), crate::Error> {
 async fn subscribe_across_info(info: track::Info) -> Result<(), crate::Error> {
 	let upstream = crate::origin::Config::new(std::num::NonZeroU64::new(2).unwrap()).produce();
 	let broadcast = upstream.route("room", crate::origin::RouteOptions::default()).unwrap();
-	let _track = broadcast.broadcast().create_track("video", info).unwrap();
+	let _track = broadcast.broadcast().received_track("video", info).unwrap();
 
 	let (downstream, _sessions) = test_hop(&upstream, "room", [true, true]).await;
 	let broadcast = kio::clock::timeout(TIMEOUT, downstream.consume().request("room", None))
@@ -401,7 +401,7 @@ async fn ietf_timestamps_keep_their_provenance_across_a_hop() {
 			properties: draft22(Vec::new()),
 			..track::Info::timed()
 		};
-		let track = broadcast.broadcast().create_track("video", info).unwrap();
+		let track = broadcast.broadcast().received_track("video", info).unwrap();
 		let head = track.append_group(Frame::new(ts(100), b"frame".to_vec())).unwrap();
 		head.finish().unwrap();
 		let (downstream, sessions) = test_hop(&upstream, "room", offer).await;

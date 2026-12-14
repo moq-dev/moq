@@ -8,6 +8,38 @@ mod kept;
 #[cfg(feature = "async")]
 mod ranked;
 
+#[test]
+fn authored_tracks_discard_the_upstream_properties() {
+	let broadcast = broadcast::Info::default().produce();
+	let mut info = Info::timed();
+	info.properties = Some(Arc::new(crate::model::object::TrackProperties {
+		version: crate::ietf::Version::Draft23,
+		values: Vec::new(),
+	}));
+	let upstream = broadcast.reserve_track("upstream").unwrap().stage(info).commit();
+	assert!(upstream.info().properties.is_some());
+	let edited = upstream.info().clone().with_priority(42);
+
+	// A fill may install provisional metadata before the live track is accepted.
+	let request = broadcast.reserve_track("history").unwrap();
+	let dynamic = request.requests();
+	let _fetch = request.consume().fetch_group(2, None);
+	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&kio::Waiter::noop()) else {
+		panic!("expected a fill");
+	};
+	let _group = fill.accept(2, edited.clone()).unwrap().unwrap();
+	assert!(request.state.read().info.as_ref().unwrap().properties.is_none());
+
+	for track in [
+		broadcast.create_track("new", edited.clone()).unwrap(),
+		broadcast.unique_track(".new", edited.clone()),
+		broadcast.reserve_track("reserved").unwrap().accept(edited),
+	] {
+		assert_eq!(track.info().priority, 42);
+		assert!(track.info().properties.is_none(), "{}", track.name());
+	}
+}
+
 /// Mint a track for tests with a default parent broadcast, since tracks are
 /// normally born from a [`broadcast::Producer`]. `None` is an untimed track with no
 /// publisher max age.
