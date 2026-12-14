@@ -154,7 +154,7 @@ fn cold(case: Case) -> (Case, InMemory) {
 }
 
 #[bench(args = cases(&[1, 4]), setup = cold, items = |c: Case| c.width)]
-fn seek((case, store): (Case, InMemory)) -> Run {
+fn seek((case, store): (Case, InMemory)) -> (broadcast::Producer, Run) {
 	RUNTIME.block_on(async {
 		let (source, mut run) = open(store, true).await;
 		let middle = case.objects / 2;
@@ -165,7 +165,7 @@ fn seek((case, store): (Case, InMemory)) -> Run {
 			}
 		})
 		.await;
-		run
+		(source, run)
 	})
 }
 
