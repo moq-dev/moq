@@ -158,6 +158,18 @@ pub struct Https {
 	#[usage(skip)]
 	#[serde(skip)]
 	pub resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
+
+	/// Answer ACME's TLS-ALPN-01 challenge (RFC 8737) on this listener.
+	///
+	/// A ClientHello offering `acme-tls/1` completes its handshake on the
+	/// certificate the [`resolver`](Self::resolver) picks, under a TLS config that
+	/// offers only that ALPN and never resumes a session, and the connection closes
+	/// once the handshake is done, without reaching the HTTP server. Needs a
+	/// resolver to serve the validation certificate. Not settable from the CLI or a
+	/// config file.
+	#[usage(skip)]
+	#[serde(skip)]
+	pub acme_tls_alpn01: bool,
 }
 
 // The released `Https` and `Config` were unwind safe. A resolver is not
@@ -317,7 +329,8 @@ pub struct Web {
 	health: moq_tokio::accept::Health,
 	http_listener: Option<net::TcpListener>,
 	https_listener: Option<net::TcpListener>,
-	https_tls: Option<(RustlsConfig, moq_tokio::tls::Serve)>,
+	/// The HTTPS listener's TLS, without `tls://`, which [`serve`](Self::serve) adds.
+	https_tls: Option<crate::listener::Tls>,
 	rtmp: rtmp::Handoff,
 	/// Serves `tls://` on the HTTPS listener, when the relay has a listen identity.
 	tls_stream: Option<moq_tokio::tcp::TlsAcceptor>,
@@ -356,13 +369,17 @@ impl Web {
 				("--web-https-key", !https.key.is_empty()),
 				("--web-https-root", !https.root.is_empty()),
 				("web::Https::resolver", https.resolver.is_some()),
+				("web::Https::acme_tls_alpn01", https.acme_tls_alpn01),
 			] {
 				anyhow::ensure!(!set, "{flag} requires --web-https-listen");
 			}
 		}
+		anyhow::ensure!(
+			!https.acme_tls_alpn01 || https.resolver.is_some(),
+			"web::Https::acme_tls_alpn01 needs web::Https::resolver to serve the validation certificate"
+		);
 		if self.https_tls.is_none() && self.config.https.listen.is_some() {
-			let (serve, tls) = build_https_config(&self.config.https)?;
-			self.https_tls = Some((RustlsConfig::from_config(tls), serve));
+			self.https_tls = Some(build_https_tls(&self.config.https)?);
 		}
 		if let Some(listen) = self.config.http.listen
 			&& self.http_listener.is_none()
@@ -534,7 +551,10 @@ impl Web {
 		};
 
 		let https = if let Some(listener) = https_listener {
-			let (rustls_config, serve) = https_tls.expect("HTTPS config was built before binding");
+			let tls = crate::listener::Tls {
+				qmux: tls_stream,
+				..https_tls.expect("HTTPS config was built before binding")
+			};
 			let mut server = crate::listener::server(
 				listener,
 				crate::listener::Config {
@@ -542,16 +562,7 @@ impl Web {
 					timeout: state.timeout,
 					admission: Some(state.shutdown.admission.clone()),
 				},
-				WebAcceptor::tls(
-					crate::listener::Tls {
-						http: rustls_config,
-						serve,
-						qmux: tls_stream,
-					},
-					ws,
-					rtmp,
-					state.clone(),
-				),
+				WebAcceptor::tls(tls, ws, rtmp, state.clone()),
 			)?;
 			server.http_builder().http2().max_concurrent_streams(streams);
 			Some(Box::pin(server.serve(app)))
@@ -616,6 +627,38 @@ async fn get_cors(request: axum::extract::Request, next: axum::middleware::Next)
 		);
 	}
 	response
+}
+
+/// Build the HTTPS listener's TLS: its HTTP config and, for
+/// [`acme_tls_alpn01`](Https::acme_tls_alpn01), a separate config that answers
+/// only the challenge.
+fn build_https_tls(https: &Https) -> anyhow::Result<crate::listener::Tls> {
+	let (serve, http) = build_https_config(https)?;
+	let acme = match https.acme_tls_alpn01 {
+		true => Some(acme_tls_config(&serve)?),
+		false => None,
+	};
+	Ok(crate::listener::Tls {
+		http: RustlsConfig::from_config(http),
+		serve,
+		qmux: None,
+		acme,
+	})
+}
+
+/// The config a TLS-ALPN-01 challenge completes under: the same resolver and
+/// client verifier as HTTPS, offering only `acme-tls/1`.
+///
+/// Resumption is off, so a client holding an HTTPS session cannot resume into
+/// the challenge and skip the certificate the resolver picks for it.
+fn acme_tls_config(serve: &moq_tokio::tls::Serve) -> anyhow::Result<Arc<rustls::ServerConfig>> {
+	let config = serve
+		.config(vec![crate::listener::ACME_TLS_ALPN.to_vec()])
+		.context("failed to build ACME TLS-ALPN-01 config")?;
+	let mut config = Arc::unwrap_or_clone(config);
+	config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+	config.send_tls13_tickets = 0;
+	Ok(Arc::new(config))
 }
 
 /// Load the HTTPS listener's TLS policy and build its [`rustls::ServerConfig`].
@@ -776,6 +819,9 @@ impl<S: Send + 'static> Accept<crate::listener::Accepted, S> for WebAcceptor {
 				crate::listener::Classified::Qmux(stream) => {
 					this.serve_qmux(stream);
 					return Err(std::io::Error::other("handed off a tls:// connection"));
+				}
+				crate::listener::Classified::Acme => {
+					return Err(std::io::Error::other("answered an ACME TLS-ALPN-01 challenge"));
 				}
 			};
 			let tls = stream.tls();
@@ -2048,6 +2094,123 @@ mod tests {
 		assert_eq!(served(config, "moq.pro").await, leaf(&managed_cert));
 	}
 
+	/// The TLS-ALPN-01 challenge completes on the resolver's certificate and closes,
+	/// HTTP on the same listener still reaches the server, and a client holding an
+	/// HTTPS session cannot resume it into the challenge.
+	#[tokio::test]
+	async fn acme_tls_alpn01_answers_the_challenge_only() {
+		kio::clock::host_time(); // real TLS sockets
+		use axum_server::AddrListener;
+		use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+		use tokio::io::AsyncReadExt;
+		/// Counts the handshakes it answers.
+		#[derive(Debug)]
+		struct Counting(Arc<rustls::sign::CertifiedKey>, std::sync::atomic::AtomicUsize);
+		impl rustls::server::ResolvesServerCert for Counting {
+			fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+				self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+				Some(self.0.clone())
+			}
+		}
+
+		let dir = TempDir::new().unwrap();
+		let (ca, cert, key) = make_certs(&dir);
+		let chain = CertificateDer::pem_file_iter(&cert)
+			.unwrap()
+			.collect::<Result<Vec<_>, _>>()
+			.unwrap();
+		let key = PrivateKeyDer::from_pem_file(&key).unwrap();
+		let certified = rustls::sign::CertifiedKey::from_der(chain, key, &moq_tokio::crypto::provider()).unwrap();
+		let resolver = Arc::new(Counting(Arc::new(certified), Default::default()));
+		let https = Https {
+			resolver: Some(resolver.clone()),
+			acme_tls_alpn01: true,
+			..Default::default()
+		};
+		let tls = build_https_tls(&https).unwrap();
+		assert_eq!(
+			tls.http.get_inner().alpn_protocols,
+			vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+			"HTTP never offers the challenge ALPN"
+		);
+
+		let mut roots = rustls::RootCertStore::empty();
+		for cert in CertificateDer::pem_slice_iter(&std::fs::read(ca).unwrap()) {
+			roots.add(cert.unwrap()).unwrap();
+		}
+		// Both clients share one session store, as a browser-like client would.
+		let base = rustls::ClientConfig::builder()
+			.with_root_certificates(roots)
+			.with_no_client_auth();
+		let client = |alpn: &[u8]| {
+			let mut config = base.clone();
+			config.alpn_protocols = vec![alpn.to_vec()];
+			tokio_rustls::TlsConnector::from(Arc::new(config))
+		};
+		let bound = moq_tokio::bind::tcp("127.0.0.1:0".parse().unwrap()).unwrap();
+		let addr = bound.local_addr().unwrap();
+		let listener = crate::listener::Listener::new(bound, moq_tokio::accept::Health::new("https"), None).unwrap();
+		let connect = async |alpn: &'static [u8]| {
+			let ((accepted, _), connected) =
+				tokio::try_join!(listener.accept_stream(), tokio::net::TcpStream::connect(addr)).unwrap();
+			let (classified, client) = tokio::join!(
+				crate::listener::classify(accepted, Some(&tls)),
+				client(alpn).connect("localhost".try_into().unwrap(), connected)
+			);
+			let mut client = client.expect("the handshake completes on the resolver's certificate");
+			assert_eq!(client.get_ref().1.alpn_protocol(), Some(alpn));
+			let kind = client.get_ref().1.handshake_kind();
+			let acme = match classified.unwrap() {
+				crate::listener::Classified::Acme => true,
+				crate::listener::Classified::Http(stream) => {
+					drop(stream);
+					false
+				}
+				_ => panic!("neither the challenge nor HTTP"),
+			};
+			// Reading to the close takes in any session tickets the server sent.
+			let _ = client.read_to_end(&mut Vec::new()).await;
+			(acme, kind)
+		};
+
+		let full = Some(rustls::HandshakeKind::Full);
+		assert_eq!(connect(b"http/1.1").await, (false, full));
+		assert_eq!(
+			connect(b"http/1.1").await,
+			(false, Some(rustls::HandshakeKind::Resumed)),
+			"HTTP resumes, so the next check means something"
+		);
+		let answered = resolver.1.load(std::sync::atomic::Ordering::Relaxed);
+		assert_eq!(connect(b"acme-tls/1").await, (true, full));
+		assert_eq!(
+			resolver.1.load(std::sync::atomic::Ordering::Relaxed),
+			answered + 1,
+			"the challenge asked the resolver"
+		);
+	}
+
+	/// The challenge needs a resolver to serve its validation certificate.
+	#[tokio::test]
+	async fn acme_tls_alpn01_needs_a_resolver() {
+		let dir = TempDir::new().unwrap();
+		let (_, cert, key) = make_certs(&dir);
+		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(&cert).unwrap()).unwrap();
+		let config = Config {
+			https: Https {
+				listen: Some("127.0.0.1:0".parse().unwrap()),
+				cert: vec![cert],
+				key: vec![key],
+				acme_tls_alpn01: true,
+				..Default::default()
+			},
+			..Default::default()
+		};
+		let cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
+		let web = Builder::new(crate::auth::Auth::refuse("test"), cluster, certificates, config).build();
+		let err = web.bind().err().expect("refused").to_string();
+		assert!(err.contains("needs web::Https::resolver"), "{err}");
+	}
+
 	/// A missing or empty root file, no cert pair, or unpaired lists are hard errors,
 	/// never a silently disabled verifier.
 	#[tokio::test]
@@ -2656,13 +2819,14 @@ mod tests {
 		}
 
 		type Set = fn(&mut Https);
-		let cases: [(&str, Set); 4] = [
+		let cases: [(&str, Set); 5] = [
 			("--web-https-cert", |https| https.cert = vec!["cert.pem".into()]),
 			("--web-https-key", |https| https.key = vec!["key.pem".into()]),
 			("--web-https-root", |https| https.root = vec!["ca.pem".into()]),
 			("web::Https::resolver", |https| {
 				https.resolver = Some(Arc::new(NoCertificate))
 			}),
+			("web::Https::acme_tls_alpn01", |https| https.acme_tls_alpn01 = true),
 		];
 		let dir = TempDir::new().unwrap();
 		let (_, cert, _) = make_certs(&dir);
@@ -3279,6 +3443,7 @@ mod tests {
 				http: RustlsConfig::from_config(tls),
 				serve,
 				qmux: None,
+				acme: None,
 			};
 			let acceptor = WebAcceptor::tls(tls, false, rtmp::Handoff::default(), acceptor_state());
 			let ((stream, _service), _client) = socket_step(async {

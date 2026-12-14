@@ -7,12 +7,13 @@
 use std::{
 	io,
 	pin::Pin,
+	sync::Arc,
 	task::{Context, Poll},
 	time::Duration,
 };
 
 use axum_server::tls_rustls::RustlsConfig;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::{LazyConfigAcceptor, server::TlsStream};
 
@@ -20,6 +21,9 @@ use super::Accepted;
 
 /// The RTMP version byte (C0) an RTMP handshake opens with.
 const RTMP_VERSION: u8 = 0x03;
+
+/// The ALPN of ACME's TLS-ALPN-01 challenge (RFC 8737), whose whole exchange is the handshake.
+pub(crate) const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
 
 /// The bound on a TLS handshake, as `axum_server`'s own rustls acceptor sets.
 const TLS_HANDSHAKE: Duration = Duration::from_secs(10);
@@ -30,6 +34,16 @@ pub(crate) enum Classified {
 	Rtmp(Stream),
 	/// `tls://`: its ClientHello offered a moq ALPN, and the handshake negotiated one.
 	Qmux(Box<TlsStream<Accepted>>),
+	/// Its ClientHello offered `acme-tls/1`, and it was closed once the challenge
+	/// handshake completed.
+	Acme,
+}
+
+/// The config a ClientHello picked, which names what the finished handshake is.
+enum Finish {
+	Http,
+	Qmux,
+	Acme,
 }
 
 /// The TLS a listener terminates: HTTP's config, and `tls://`'s when it is served.
@@ -39,6 +53,8 @@ pub(crate) struct Tls {
 	/// The policy behind `http`, which builds each client's identity against its roots.
 	pub(crate) serve: moq_tokio::tls::Serve,
 	pub(crate) qmux: Option<moq_tokio::tcp::TlsAcceptor>,
+	/// Answers ACME's TLS-ALPN-01 challenge, with resumption off, when enabled.
+	pub(crate) acme: Option<Arc<rustls::ServerConfig>>,
 }
 
 /// Classify `accepted`, terminating TLS with `tls` when the listener serves it.
@@ -46,7 +62,8 @@ pub(crate) struct Tls {
 /// A plaintext C0 is RTMP on either listener. On a TLS listener anything else is
 /// handed to rustls, which refuses whatever is not a ClientHello (0x16), so
 /// plaintext HTTP is still refused there. A ClientHello that offers a moq ALPN is
-/// `tls://`, finished with the listen identity. Otherwise a negotiated ALPN names
+/// `tls://`, finished with the listen identity, and one that offers `acme-tls/1`
+/// finishes the challenge handshake and closes. Otherwise a negotiated ALPN names
 /// HTTP; RTMPS clients offer none, so a connection without one is sniffed again
 /// on its first decrypted byte.
 pub(crate) async fn classify(accepted: Accepted, tls: Option<&Tls>) -> io::Result<Classified> {
@@ -67,22 +84,34 @@ pub(crate) async fn classify(accepted: Accepted, tls: Option<&Tls>) -> io::Resul
 
 	let handshake = async {
 		let start = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), accepted).await?;
-		let alpns = start.client_hello().alpn();
+		let hello = start.client_hello();
+		let acme = tls.acme.as_ref().filter(|_| {
+			hello
+				.alpn()
+				.is_some_and(|mut alpns| alpns.any(|alpn| alpn == ACME_TLS_ALPN))
+		});
 		let qmux = tls
 			.qmux
 			.as_ref()
-			.filter(|qmux| alpns.is_some_and(|alpns| qmux.offered(alpns)));
-		let config = match qmux {
-			Some(qmux) => qmux.config(),
-			None => tls.http.get_inner(),
+			.filter(|qmux| hello.alpn().is_some_and(|alpns| qmux.offered(alpns)));
+		let (config, finish) = match (acme, qmux) {
+			(Some(acme), _) => (acme.clone(), Finish::Acme),
+			(None, Some(qmux)) => (qmux.config(), Finish::Qmux),
+			(None, None) => (tls.http.get_inner(), Finish::Http),
 		};
-		Ok::<_, io::Error>((start.into_stream(config).await?, qmux.is_some()))
+		Ok::<_, io::Error>((start.into_stream(config).await?, finish))
 	};
-	let (mut tls, qmux) = kio::clock::timeout(TLS_HANDSHAKE, handshake)
+	let (mut tls, finish) = kio::clock::timeout(TLS_HANDSHAKE, handshake)
 		.await
 		.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-	if qmux {
-		return Ok(Classified::Qmux(Box::new(tls)));
+	match finish {
+		Finish::Http => {}
+		Finish::Qmux => return Ok(Classified::Qmux(Box::new(tls))),
+		Finish::Acme => {
+			// The validator has what it came for. A failed close_notify changes nothing.
+			let _ = kio::clock::timeout(TLS_HANDSHAKE, tls.shutdown()).await;
+			return Ok(Classified::Acme);
+		}
 	}
 	if tls.get_ref().1.alpn_protocol().is_some() {
 		return Ok(Classified::Http(Stream {
