@@ -189,7 +189,7 @@ pub enum Error {
 	Deprecated(crate::cli::Deprecated),
 
 	/// An issuer-independent client certificate policy was combined with CA verification.
-	#[error("any_client_cert cannot be combined with listen.tls.root")]
+	#[error("any_client_cert cannot be combined with root or require")]
 	ConflictingClientRoots,
 }
 
@@ -1519,9 +1519,9 @@ impl Listen {
 	/// QUIC and plain TLS share this policy, including TLS on the HTTPS port.
 	pub(crate) fn client_auth(&self, provider: crypto::Provider) -> Result<ClientAuth> {
 		match (self.root.is_empty(), self.require, self.any_client_cert) {
-			(false, _, true) => Err(Error::ConflictingClientRoots),
+			(false, _, true) | (true, true, true) => Err(Error::ConflictingClientRoots),
 			(false, _, false) => self.client_verifier(provider),
-			(true, true, _) => Err(Error::RequireRoots),
+			(true, true, false) => Err(Error::RequireRoots),
 			(true, false, true) => Ok(ClientAuth {
 				verifier: Some(Arc::new(NoCertificateVerification(provider))),
 				..Default::default()

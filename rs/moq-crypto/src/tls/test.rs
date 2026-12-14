@@ -561,6 +561,7 @@ fn any_client_cert_requires_proof_of_the_leaf_key() {
 	}
 	.build()
 	.unwrap();
+	handshake_kinds(Arc::new(client.clone()), server.clone()).unwrap();
 	// Bypass the normal key-pair check to present the same leaf with a different signer.
 	let other = Identity::generate(["other"]).unwrap();
 	let mismatched = rustls::sign::CertifiedKey::new(identity.key.rustls.cert.clone(), other.key.rustls.key.clone());
@@ -578,7 +579,7 @@ fn any_client_cert_rejects_rooted_policy() {
 	listen.require = true;
 	assert!(matches!(
 		listen.client_auth(crypto::provider()),
-		Err(Error::RequireRoots)
+		Err(Error::ConflictingClientRoots)
 	));
 	listen.require = false;
 	listen.root.push("ca.pem".into());

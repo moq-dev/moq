@@ -1416,8 +1416,8 @@ impl Request {
 	}
 
 	/// Assign the Node ID this peer's routes are attributed to; see
-	/// [`moq_net::server::Handshake::with_peer_node`]. Derive it from [`Self::peer_identity`],
-	/// never from something coarser.
+	/// [`moq_net::server::Handshake::with_peer_node`]. Derive it from the authorized
+	/// [fingerprint](crate::tls::PeerIdentity::fingerprint) of [`Self::peer_identity`].
 	pub fn with_peer_node(mut self, node: moq_net::NodeId) -> Self {
 		*self.handshake = (*self.handshake).with_peer_node(node);
 		self

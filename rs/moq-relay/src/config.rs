@@ -28,6 +28,9 @@ pub struct Config {
 	pub limits: crate::limits::Config,
 
 	/// The QUIC/TLS configuration for the server.
+	///
+	/// With `tls.any_client_cert`, use embedded admissions and authorize only
+	/// the fingerprint. Client names and issuers are untrusted.
 	#[usage(flatten)]
 	#[serde(default)]
 	pub listen: moq_tokio::listen::Config,
@@ -515,6 +518,12 @@ impl Config {
 		self.cluster.check_dials()?;
 		self.cluster.listen.check()?;
 		self.check_lan()?;
+		// External auth treats a presented certificate as CA-verified. Only the
+		// embedder knows to authorize these clients by fingerprint alone.
+		anyhow::ensure!(
+			!self.listen.tls.any_client_cert || self.auth.is_empty(),
+			"listen.tls.any_client_cert requires embedded admission without an auth source"
+		);
 
 		self.quic
 			.max_streams
@@ -1566,6 +1575,15 @@ max_streams = 64
 			assert!(debug.contains(host), "Debug keeps the address {host}: {debug}");
 		}
 		assert_eq!(config.source("auth.url"), Some("--auth-url"));
+	}
+
+	#[test]
+	fn any_client_cert_needs_embedded_admission() {
+		let mut config = Config::default();
+		config.listen.tls.any_client_cert = true;
+		assert!(config.clone().resolve().is_ok());
+		config.auth.url = Some("http://localhost/".parse().unwrap());
+		assert!(config.resolve().is_err());
 	}
 
 	/// Merging a file keeps the TLS settings an embedder set programmatically, which
