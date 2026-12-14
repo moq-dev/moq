@@ -949,4 +949,22 @@ async fn replace_sibling(offline: bool, audio: bool, start: u64) {
 		.unwrap()
 		.unwrap();
 	assert_eq!(Duration::from(delta.time) - first, Duration::from_millis(33));
+
+	// An idle line leaves the shared cutover, but rejoining this publisher still
+	// needs the same mapping and must skip the already played keyframe.
+	if !audio && start == 0 {
+		for enabled in [false, true] {
+			catalog
+				.modify(None)
+				.unwrap()
+				.video
+				.renditions
+				.get_mut("v")
+				.unwrap()
+				.enabled = enabled;
+			idle(&mut writes).await;
+		}
+		replacement.write(frame(start + 266, b"resumed", true)).unwrap();
+		assert_eq!(written(&mut writes).await.as_ref(), b"resumed");
+	}
 }

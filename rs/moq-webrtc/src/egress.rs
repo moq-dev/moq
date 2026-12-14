@@ -369,6 +369,7 @@ struct Target {
 
 /// A subscribed rendition, sent in `format`.
 struct Serving {
+	broadcast: moq_net::broadcast::Consumer,
 	name: String,
 	target: Target,
 	format: Format,
@@ -379,6 +380,7 @@ struct Serving {
 
 /// A catalog pick outlives any one publisher or subscription.
 struct Selection {
+	initial: bool,
 	target: Target,
 	rendition: Rendition,
 	format: Format,
@@ -391,6 +393,7 @@ type Subscribing = std::pin::Pin<Box<dyn Future<Output = Result<Option<Serving>>
 /// furthest playhead, without changing the separation between its first frames.
 type Timelines = watch::Sender<HashMap<Mid, Timeline>>;
 
+#[derive(Clone)]
 struct Timeline {
 	path: moq_net::Path,
 	identity: Option<moq_net::Identity>,
@@ -405,7 +408,12 @@ enum Mapping {
 }
 
 impl Timeline {
-	fn select(lines: &mut HashMap<Mid, Self>, mid: Mid, broadcast: &moq_net::broadcast::Consumer) -> Mapping {
+	fn select(
+		lines: &mut HashMap<Mid, Self>,
+		mid: Mid,
+		broadcast: &moq_net::broadcast::Consumer,
+		previous: Option<&Self>,
+	) -> Mapping {
 		let path = broadcast.info().path.clone();
 		let identity = broadcast.info().identity.clone();
 		let state = if let Some(offset) = lines.values().find_map(|line| match line.state {
@@ -415,6 +423,12 @@ impl Timeline {
 			Mapping::Playing(offset)
 		} else if lines.values().any(|line| line.path == path) {
 			Mapping::Waiting
+		} else if let Some(last) = previous.filter(|last| last.path == path) {
+			if last.identity == identity {
+				last.state
+			} else {
+				Mapping::Waiting
+			}
 		} else {
 			Mapping::Playing(0)
 		};
@@ -499,7 +513,22 @@ impl Pump {
 		});
 	}
 
+	fn withdraw_unserved(&self, serving: Option<&Serving>) {
+		let active = serving.as_ref().is_some_and(|track| {
+			self.timelines
+				.borrow()
+				.get(&self.mid)
+				.is_some_and(|line| line.path == track.broadcast.info().path)
+		});
+		if !active {
+			self.leave();
+		}
+	}
+
 	async fn run(mut self) {
+		// An idle line no longer participates in cutover, but its last publisher
+		// still needs the same shift if the catalog re-enables the line.
+		let mut previous = None;
 		let mut serving: Option<Serving> = None;
 		let mut selection: Option<Selection> = None;
 		let mut subscribing: Option<Subscribing> = None;
@@ -526,6 +555,7 @@ impl Pump {
 						pick.and_then(
 							|(target, rendition, format)| match self.source.follow(rendition.reference()) {
 								Ok(identities) => Some(Selection {
+									initial: true,
 									target,
 									rendition,
 									format,
@@ -552,7 +582,12 @@ impl Pump {
 			}
 
 			// The catalog ended, so nothing new will be picked: serve what is left.
-			if !following && serving.is_none() && next.is_none() && subscribing.is_none() {
+			if !following
+				&& !selection.as_ref().is_some_and(|s| s.initial)
+				&& serving.is_none()
+				&& next.is_none()
+				&& subscribing.is_none()
+			{
 				tracing::debug!(mid = ?self.mid, "egress track ended");
 				return;
 			}
@@ -576,16 +611,17 @@ impl Pump {
 							continue;
 						}
 					};
-					let selected = selection.as_ref().expect("a selected identity");
+					let selected = selection.as_mut().expect("a selected identity");
+					selected.initial = false;
 					let mut mapping = Mapping::Waiting;
 					self.timelines.send_modify(|lines| {
-						mapping = Timeline::select(lines, self.mid, &broadcast);
+						mapping = Timeline::select(lines, self.mid, &broadcast, previous.as_ref());
 					});
 					if matches!(mapping, Mapping::Waiting) {
 						// Freeze this playhead before offering its cutover constraint.
 						serving = None;
 						held = Held::default();
-					} else if serving.as_ref().is_some_and(|s| s.target == selected.target) {
+					} else if serving.as_ref().is_some_and(|s| s.target == selected.target && s.broadcast.is_clone(&broadcast)) {
 						continue;
 					}
 					subscribing = Some(self.subscribe(selected, broadcast, mapping));
@@ -597,11 +633,13 @@ impl Pump {
 							next = Some(track);
 							held.reached = None;
 						}
-						Ok(None) => self.leave(),
+						Ok(None) => {},
 						Err(err) => {
-							self.leave();
 							tracing::warn!(mid = ?self.mid, %err, "egress track subscribe failed");
 						}
+					}
+					if next.is_none() {
+						self.withdraw_unserved(serving.as_ref());
 					}
 				},
 				changed = self.catalog.changed(), if following => match changed {
@@ -629,6 +667,7 @@ impl Pump {
 							}
 						}
 						held = Held::default();
+						previous = self.timelines.borrow().get(&self.mid).cloned();
 						serving = next.take();
 						if !self.write(frame).await {
 							return;
@@ -637,7 +676,7 @@ impl Pump {
 					Some((_, frame)) => held.reached = held.reached.max(Some(frame.timestamp_us)),
 					None => {
 						next = None;
-						self.leave();
+						self.withdraw_unserved(serving.as_ref());
 					}
 				},
 			}
@@ -663,7 +702,7 @@ impl Pump {
 		let after = self.playhead.map(|t| i128::from(t) + i128::from(interval));
 		Box::pin(async move {
 			let name = rendition.name().to_owned();
-			let mut track = rendition.subscribe(broadcast, target.track.clone()).await?;
+			let mut track = rendition.subscribe(broadcast.clone(), target.track.clone()).await?;
 			let (offset, first) = if let Mapping::Playing(offset) = mapping {
 				(offset, None)
 			} else {
@@ -678,6 +717,7 @@ impl Pump {
 				}
 			};
 			Ok(Some(Serving {
+				broadcast,
 				name,
 				target,
 				format,
