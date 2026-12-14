@@ -51,6 +51,7 @@ pub fn normalize(path: &str) -> String {
 		.join("/")
 }
 
+/// Both paths must already be normalized.
 /// `path` with `prefix` and its trailing delimiter removed, or `None` when
 /// `prefix` isn't a segment-aligned prefix of `path`.
 pub(crate) fn strip_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {

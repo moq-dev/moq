@@ -43,8 +43,7 @@ export function signable(root: string): void {
  * Trim leading and trailing unescaped slashes and collapse runs of them to one.
  *
  * For example, `/foo//bar/` becomes `foo/bar`. An escaped `\/` stays inside its segment.
- * This does not validate the result. Use `GrantSchema` for a grant or `Path.from` from
- * `@moq/net` for a connection path.
+ * Use `Path.from` from `@moq/net` to validate the result.
  */
 export function normalize(path: string): string {
 	return parts(path)
@@ -53,6 +52,7 @@ export function normalize(path: string): string {
 }
 
 /**
+ * Both paths must already be normalized.
  * `path` with `prefix` and its trailing delimiter removed, or `undefined` when
  * `prefix` is not a segment-aligned prefix of `path`.
  * @internal
