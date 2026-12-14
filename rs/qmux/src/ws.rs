@@ -63,7 +63,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Upgraded<T> {
 	}
 
 	/// Use `config` for every session setting except the wire-format version
-	/// and application protocol, which the handshake negotiates.
+	/// and application protocol, which the handshake negotiates. QMux does not
+	/// pace traffic, so a send or receive rate cap fails session setup with [`Error::InvalidConfig`].
 	pub fn with_session_config(mut self, config: Config) -> Self {
 		self.session = config;
 		self
@@ -176,12 +177,12 @@ impl Client {
 	}
 
 	/// Use `config` for every session setting except the wire-format version
-	/// and application protocol, which the handshake negotiates.
+	/// and application protocol, which the handshake negotiates. QMux does not
+	/// pace traffic, so a send or receive rate cap fails session setup with [`Error::InvalidConfig`].
 	///
-	/// The WebSocket handshake already settled the protocol, so the session starts
-	/// without awaiting the peer's transport parameters, failing later with
-	/// [`Error::HandshakeTimeout`] if they never arrive. The socket's message and frame
-	/// sizes are held to one record of `config`.
+	/// Establishment waits for the peer's transport parameters and fails with
+	/// [`Error::HandshakeTimeout`] if they never arrive. The socket limits each
+	/// message and frame to one record (one frame on draft-00).
 	pub fn with_session_config(mut self, config: Config) -> Self {
 		self.session = config;
 		self
@@ -347,12 +348,12 @@ impl Server {
 	}
 
 	/// Use `config` for every session setting except the wire-format version
-	/// and application protocol, which the handshake negotiates.
+	/// and application protocol, which the handshake negotiates. QMux does not
+	/// pace traffic, so a send or receive rate cap fails session setup with [`Error::InvalidConfig`].
 	///
-	/// The WebSocket handshake already settled the protocol, so the session starts
-	/// without awaiting the peer's transport parameters, failing later with
-	/// [`Error::HandshakeTimeout`] if they never arrive. The socket's message and frame
-	/// sizes are held to one record of `config`.
+	/// Establishment waits for the peer's transport parameters and fails with
+	/// [`Error::HandshakeTimeout`] if they never arrive. The socket limits each
+	/// message and frame to one record (one frame on draft-00).
 	pub fn with_session_config(mut self, config: Config) -> Self {
 		self.session = config;
 		self
@@ -462,6 +463,9 @@ impl Server {
 			.await
 	}
 }
+
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {
