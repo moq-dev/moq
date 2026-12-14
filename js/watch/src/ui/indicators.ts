@@ -2,7 +2,7 @@ import type { Connection } from "@moq/net";
 import type { Effect, Getter } from "@moq/signals";
 import type { Status } from "../broadcast.ts";
 import type { Player } from "../player.ts";
-import { primary } from "./components/primary.ts";
+import { primary, unsupported } from "./components/primary.ts";
 
 type Input = {
 	url?: URL;
@@ -11,7 +11,6 @@ type Input = {
 	connectionError?: Error;
 	broadcastError?: Error;
 	paused: boolean;
-	videoUnsupported: boolean;
 	codec?: { kind: "video" | "audio"; names: string[] };
 	videoStalled: boolean;
 	audioStalled: boolean;
@@ -31,8 +30,7 @@ function badge({ url, connection, broadcast }: Input): Badge | undefined {
 
 // What a viewer sees. The live badge describes the broadcast and can coexist with the spinner.
 function indicators(input: Input) {
-	const { broadcast, videoStalled, audioStalled, paused, videoUnsupported, codec, connectionError, broadcastError } =
-		input;
+	const { broadcast, videoStalled, audioStalled, paused, codec, connectionError, broadcastError } = input;
 	const online = broadcast === "loading" || broadcast === "live";
 	let unsupported: string | undefined;
 	if (broadcast === "unsupported") unsupported = "Update your player to watch this broadcast";
@@ -51,7 +49,8 @@ function indicators(input: Input) {
 
 	return {
 		badge: badge(input),
-		buffering: online && !paused && !videoUnsupported && (broadcast === "loading" || videoStalled || audioStalled),
+		buffering:
+			online && !paused && codec?.kind !== "video" && (broadcast === "loading" || videoStalled || audioStalled),
 		offline: broadcast === "offline",
 		refused,
 		unsupported,
@@ -70,14 +69,15 @@ type Viewer = Pick<Player, "video" | "audio" | "broadcast"> & {
 export function observeIndicators(parent: Effect, player: Viewer): Indicators {
 	return parent.computed((effect) => {
 		const { video, audio, broadcast, connection, controls } = player;
-		const { kind, catalog, error } = primary(effect, player);
-		const codec =
-			effect.get(error)?.name === "NotSupportedError"
-				? {
-						kind,
-						names: [...new Set(Object.values(effect.get(catalog)?.renditions ?? {}).map((r) => r.codec))],
-					}
-				: undefined;
+		const { kind, source } = primary(effect, player);
+		const codec = unsupported(effect, source)
+			? {
+					kind,
+					names: [
+						...new Set(Object.values(effect.get(source.out.catalog)?.renditions ?? {}).map((r) => r.codec)),
+					],
+				}
+			: undefined;
 		return indicators({
 			url: effect.get(connection.url),
 			connection: effect.get(connection.status),
@@ -85,7 +85,6 @@ export function observeIndicators(parent: Effect, player: Viewer): Indicators {
 			broadcast: effect.get(broadcast.out.status),
 			broadcastError: effect.get(broadcast.out.error),
 			paused: effect.get(controls.paused),
-			videoUnsupported: effect.get(video.source.out.error)?.name === "NotSupportedError",
 			codec,
 			videoStalled: !!effect.get(video.source.out.config) && effect.get(video.out.stalled),
 			// The ring starts stalled and drains when disabled. Only downloaded audio can buffer.

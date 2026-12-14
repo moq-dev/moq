@@ -1,5 +1,6 @@
 import { type Effect, Signal } from "@moq/signals";
 import type MoqWatch from "../../element.ts";
+import { unsupported } from "./primary.ts";
 
 /** Explains why video isn't downloading when the `visible` gate holds it back. */
 export function hiddenIndicator(parent: Effect, watch: MoqWatch): HTMLElement {
@@ -22,7 +23,7 @@ export function hiddenIndicator(parent: Effect, watch: MoqWatch): HTMLElement {
 		const video = effect.get(watch.video.source.out.catalog) !== undefined;
 		const status = effect.get(watch.broadcast.out.status);
 		const online = status === "loading" || status === "live";
-		const supported = effect.get(watch.video.source.out.error)?.name !== "NotSupportedError";
+		const supported = !unsupported(effect, watch.video.source);
 		// `never` is a deliberate choice, not a surprise worth explaining.
 		const chosen = effect.get(watch.controls.video.visible) === "never";
 		const show = gated && playing && video && online && supported && !chosen;

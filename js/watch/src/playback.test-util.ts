@@ -76,7 +76,7 @@ class AudioCodec {
 			sampleRate: RATE,
 			numberOfFrames: (RATE * PACKET) / 1000,
 			numberOfChannels: 1,
-			// The input never falls silent. A silent output quantum is a real gap.
+			// The input never falls silent. Silent output is a real gap.
 			copyTo: (plane: Float32Array) => plane.fill(0.25),
 			close() {},
 		} as unknown as AudioData);
@@ -240,14 +240,14 @@ export function browser(transport: unknown) {
 			return painted;
 		},
 		quantum() {
-			if (!worklet?.output?.connected || worklet.context.state !== "running") return false;
+			if (!worklet?.output?.connected || worklet.context.state !== "running") return;
 			const { context, render, port } = worklet;
 			Reflect.set(globalThis, "currentTime", context.currentTime);
 			output.fill(0);
 			render.process([], [[output]], {});
 			context.currentTime += QUANTUM / RATE;
 			for (const data of render.sent.splice(0)) port.dispatchEvent(new MessageEvent("message", { data }));
-			return worklet.output.gain.value > 0 && output.some((value) => value !== 0);
+			return worklet.output.gain.value > 0 ? output : undefined;
 		},
 		[Symbol.dispose]() {
 			for (const [key, descriptor] of saved) {

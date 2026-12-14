@@ -12,6 +12,7 @@ import { Reload } from "../../net/src/connection/reload.ts";
 import { ALPN_07 } from "../../net/src/lite/version.ts";
 import { createMockTransportPair, type MockTransport, manual } from "../../net/src/mock.ts";
 import { wireOf } from "../../net/src/wire.ts";
+import { QUANTUM } from "./audio/replay.test-util.ts";
 import { defined } from "./defined.test-util.ts";
 import { browser, DECODE, PACKET, QUANTUM_MS, RATE } from "./playback.test-util.ts";
 import { STRETCH } from "./sync.ts";
@@ -178,7 +179,7 @@ async function replay({ duration, latency, arrivals = paced(duration), schedule 
 
 	const frames: (Frame & { publisher: number })[] = [];
 	const display: Display[] = [];
-	const audible: number[] = [];
+	const audible: Span[] = [];
 	const grants: number[] = [];
 	const jitter: number[] = [];
 	signals.watch(player.video.out.jitter, (delay) => {
@@ -250,7 +251,8 @@ async function replay({ duration, latency, arrivals = paced(duration), schedule 
 		// Finish advancing before teardown even if an individual driver fails.
 		const results = await Promise.allSettled([
 			periodic(QUANTUM_MS, (at) => {
-				if (device.quantum()) audible.push(at);
+				const output = device.quantum();
+				if (output) record(audible, samples(at), output);
 			}),
 			periodic(REFRESH, paint),
 			disrupt(),
@@ -348,14 +350,45 @@ function steady(row: Row, from: number, to: number) {
 	continuous(row, from, to);
 }
 
-function continuous(row: Row, from: number, to: number) {
-	const heard = row.audible.filter((at) => at >= from && at <= to);
-	expect(heard.length).toBeGreaterThan(0);
-	// The source is never silent. A missing packet's worth of PCM would be audible.
-	expect(
-		Math.max(...heard.map((at, i) => at - (heard[i - 1] ?? from)), to - heard[heard.length - 1]),
-	).toBeLessThanOrEqual(PACKET);
+// Half-open sample ranges avoid rounding the packet boundary in milliseconds.
+type Span = { start: number; end: number };
+const samples = (ms: number) => Math.round((ms * RATE) / 1000);
+
+function record(audible: Span[], at: number, output: Float32Array) {
+	// A packet spans several quanta, so only the edges can contribute to a packet-sized gap.
+	const first = output.findIndex((value) => value !== 0);
+	if (first < 0) return;
+	const last = output.findLastIndex((value) => value !== 0);
+	audible.push({ start: at + first, end: at + last + 1 });
 }
+
+function continuous({ audible }: Pick<Row, "audible">, from: number, to: number) {
+	let cursor = samples(from);
+	const stop = samples(to);
+	let longest = 0;
+	for (const { start, end } of audible) {
+		if (end <= cursor) continue;
+		if (start >= stop) break;
+		longest = Math.max(longest, start - cursor);
+		cursor = end;
+	}
+	expect(cursor).toBeGreaterThan(samples(from));
+	expect(Math.max(longest, stop - cursor)).toBeLessThan(samples(PACKET));
+}
+
+test("a packet of silence fails at every quantum alignment", () => {
+	function gap(offset: number, length: number) {
+		const pcm = new Float32Array(2 * samples(PACKET)).fill(1);
+		pcm.fill(0, offset, offset + length);
+		const audible: Span[] = [];
+		for (let at = 0; at < pcm.length; at += QUANTUM) record(audible, at, pcm.subarray(at, at + QUANTUM));
+		continuous({ audible }, 0, 2 * PACKET);
+	}
+	for (let offset = 0; offset < QUANTUM; offset++) {
+		gap(offset, samples(PACKET) - 1);
+		expect(() => gap(offset, samples(PACKET))).toThrow();
+	}
+});
 
 function neverFrozenSilently(display: Display[]) {
 	let last: Display | undefined;
@@ -386,16 +419,13 @@ test("a cold viewer paints the first keyframe without waiting for audio", async 
 	for (const frame of arrivals) frame.sound = frame.at >= STRETCH.asMillis();
 	const row = await replay({ duration, arrivals, latency: Duration.millis(LINK) });
 	startup(row);
-	expect(row.frames[0].at).toBeLessThan(row.audible[0]);
+	expect(row.frames[0].at).toBeLessThan((row.audible[0].start * 1000) / RATE);
 	const from = START + STRETCH.asMillis() + DELAY + FRAME;
 	steady(row, from, row.to);
-	// One missed refresh, extra audio lag, or a missing audio packet
-	// should each be visible to its own check.
+	// Catch a missed refresh and extra audio lag independently.
 	expect(() => startup({ ...row, stages: { ...row.stages, rendered: row.frames[0].at + REFRESH } })).toThrow();
 	const late = row.frames.map((f) => ({ ...f, audio: f.timestamp - 2 * FRAME }));
 	expect(() => steady({ ...row, frames: late }, from, row.to)).toThrow();
-	const missing = row.audible.filter((at) => at < GOP / 2 || at >= GOP / 2 + PACKET);
-	expect(() => steady({ ...row, audible: missing }, from, row.to)).toThrow();
 });
 
 const staircase = [
@@ -485,7 +515,7 @@ for (const [name, arrivals, outage, congestion] of [
 		// The tracks follow the clock independently. Allow the blocked interval to cost
 		// its media, then one refill. The stretch can spend 200 ms at 10% plus the
 		// 500 ms trough and gain windows converging before the final steady GOP.
-		const resumed = defined(row.audible.find((at) => at >= clear));
+		const resumed = (defined(row.audible.find(({ start }) => start >= samples(clear))).start * 1000) / RATE;
 		expect(resumed).toBeLessThanOrEqual(clear + DELAY + PACKET);
 		continuous(row, resumed, row.to);
 		steady(row, clear + (congestion === GOP ? DELAY + FRAME : STRETCH.asMillis() / 0.1 + 1000), row.to);
