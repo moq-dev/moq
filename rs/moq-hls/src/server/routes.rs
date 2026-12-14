@@ -374,6 +374,8 @@ fn server_error(err: crate::Error) -> Response {
 
 #[cfg(test)]
 mod tests {
+	mod cold_master;
+
 	use super::*;
 
 	/// A millisecond track: the frames written here carry timestamps. It sets no publisher max
