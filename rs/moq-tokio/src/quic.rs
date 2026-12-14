@@ -15,8 +15,8 @@ use std::time::Duration;
 use crate::cli::Duration as CliDuration;
 
 mod backend;
-pub use backend::Error;
 pub(crate) use backend::{Client, Closer, Options, Server, accept};
+pub use backend::{Dialer, Error};
 pub mod demux;
 
 #[cfg(feature = "test-support")]

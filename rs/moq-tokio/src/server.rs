@@ -669,6 +669,12 @@ impl Server {
 		self.quic.as_ref().map(crate::quic::Server::local_addr)
 	}
 
+	/// Dial from this server's QUIC listening socket, or `None` on a stream-only server;
+	/// see [`crate::quic::Dialer`].
+	pub fn dialer(&self) -> Option<crate::quic::Dialer> {
+		self.quic.as_ref().map(crate::quic::Server::dialer)
+	}
+
 	/// Closes the QUIC connections once this server has been handed away.
 	pub(crate) fn quic_closer(&self) -> Option<crate::quic::Closer> {
 		self.quic.as_ref().map(crate::quic::Server::closer)
@@ -749,6 +755,11 @@ impl Listener {
 	/// port 0, or `None` on a stream-only server, which has no QUIC listener.
 	pub fn local_addr(&self) -> Option<net::SocketAddr> {
 		self.server.local_addr()
+	}
+
+	/// See [`Server::dialer`].
+	pub fn dialer(&self) -> Option<crate::quic::Dialer> {
+		self.server.dialer()
 	}
 
 	/// The address the WebSocket listener from [`Config::websocket`] bound to, if one was set.

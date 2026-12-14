@@ -201,8 +201,8 @@ this one.
 What it leaves to the nightly impaired lane: the relays here are a cluster and
 a relay `Connection` per accepted session, not `Relay::run` built from a
 `Config`, so the binary's config, listener, and cluster wiring run only on real
-sockets. The edge's peer dials share one fixed port, since the simulator cuts a
-path per address pair, so only the impaired lane redials from a fresh port.
+sockets. In both lanes the edge dials and redials from its listener. The
+simulator cuts the path between the two listeners in both directions.
 
 ## Sensitivity
 
