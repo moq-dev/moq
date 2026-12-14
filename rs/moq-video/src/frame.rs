@@ -976,7 +976,11 @@ impl I420 {
 		size.validate(what)?;
 		// `yuv` accepts a last row without its padding but then skips the
 		// final row pair, leaving it black, so insist on whole rows.
-		let needed = stride as usize * size.height as usize;
+		let needed = (stride as usize).checked_mul(size.height as usize).ok_or_else(|| {
+			Error::codec(anyhow::anyhow!(
+				"{what} {size} to I420: stride {stride} is too large to represent"
+			))
+		})?;
 		if pixels.len() < needed {
 			return Err(Error::codec(anyhow::anyhow!(
 				"{what} {size} to I420: {} bytes, need {needed} for stride {stride}",
