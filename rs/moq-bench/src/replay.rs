@@ -14,7 +14,7 @@
 //!   skipped groups of the identity it came from. `from` is when the one before it
 //!   arrived, `missed` how many groups the publisher wrote in between when both came from
 //!   one identity, counted across resubscribes to that identity.
-//! - `status`: every `--report`, each path's state, groups read, and last arrival.
+//! - `status`: every `--report`, each path's state, groups read, and last arrival and production times.
 
 use moq_net::frame::Frame;
 use std::collections::BTreeMap;
@@ -230,7 +230,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 	result
 }
 
-/// Write one single-frame group per `interval`, its frame the group's number.
+/// Write one single-frame group per `interval`, carrying the sequence and Unix production time.
 async fn produce(track: track::Producer, interval: Duration) -> anyhow::Result<()> {
 	let mut ticker = kio::clock::interval(interval);
 	ticker.set_missed_tick_behavior(kio::clock::MissedTickBehavior::Delay);
@@ -241,7 +241,10 @@ async fn produce(track: track::Producer, interval: Duration) -> anyhow::Result<(
 		let start = previous.map_or(millis(), |previous| millis().max(previous + 1));
 		previous = Some(start);
 		let start = moq_net::Timestamp::from_millis(start)?;
-		let group = track.append_group(Frame::new(start, Bytes::copy_from_slice(&sequence.to_be_bytes())))?;
+		let mut payload = [0; 16];
+		payload[..8].copy_from_slice(&sequence.to_be_bytes());
+		payload[8..].copy_from_slice(&millis_wall().to_be_bytes());
+		let group = track.append_group(Frame::new(start, Bytes::copy_from_slice(&payload)))?;
 		group.finish()?;
 	}
 	Ok(())
@@ -350,26 +353,16 @@ async fn read(
 					let Ok(Some(frame)) = frame else {
 						continue;
 					};
-					let sequence = <[u8; 8]>::try_from(frame.payload.as_ref())
-						.map(u64::from_be_bytes)
-						.map_err(|_| anyhow::anyhow!("a replay frame carries an 8-byte group number"))?;
-					let now = millis_wall();
-					// Each identity numbers its groups from its own start, so `missed` compares within one,
-					// and only a group past the newest shows what the publisher wrote in between.
-					let missed = newest
-						.filter(|&newest| sequence > newest)
-						.map(|newest| sequence - newest - 1);
-					let last = {
-						let mut reader = reader.lock().unwrap();
-						reader.groups += 1;
-						reader.last.replace(now)
+					let ([sequence, produced], []) = frame.payload.as_ref().as_chunks::<8>() else {
+						anyhow::bail!("a replay frame carries a sequence and production time (16 bytes)");
 					};
-					if let Some(from) = last
+					let now = millis_wall();
+					let gap_from = reader.lock().unwrap().arrive(newest, u64::from_be_bytes(*sequence), u64::from_be_bytes(*produced), now);
+					if let Some((from, missed)) = gap_from
 						&& (now.saturating_sub(from) > gap || missed.is_some_and(|missed| missed > 0))
 					{
 						out.write(&Line::Gap { path, from, missed })?;
 					}
-					*newest = (*newest).max(Some(sequence));
 				}
 			}
 		}
@@ -387,7 +380,31 @@ struct Reader {
 	groups: u64,
 	/// When the newest group arrived, in Unix milliseconds.
 	last: Option<u64>,
+	/// When the publisher wrote that group, in Unix milliseconds.
+	last_produced: Option<u64>,
 }
+
+impl Reader {
+	/// Return the previous arrival and how many groups this identity skipped.
+	fn arrive(
+		&mut self,
+		newest: &mut Option<u64>,
+		sequence: u64,
+		produced: u64,
+		now: u64,
+	) -> Option<(u64, Option<u64>)> {
+		if newest.is_some_and(|n| sequence <= n) {
+			return None;
+		}
+		let missed = newest.replace(sequence).map(|n| sequence - n - 1);
+		self.groups += 1;
+		self.last_produced = Some(produced);
+		self.last.replace(now).map(|from| (from, missed))
+	}
+}
+
+#[cfg(test)]
+mod test;
 
 #[derive(Serialize)]
 #[serde(tag = "event", rename_all = "lowercase")]
