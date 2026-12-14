@@ -853,17 +853,23 @@ async fn javascript_exhausts(
 	let mut partial = partial_frame(&mut low).await;
 	read_partial(&mut partial, window * 3 / 4).await;
 
-	// Half the window, which only fits once the low frame lets go.
-	commands.write_all(&b"high\n"[..]).await.unwrap();
-	assert_eq!(next_frame(&mut high).await, vec![2u8; window / 2], "{version}");
-	let err = kio::clock::timeout(TIMEOUT, partial.read_chunk())
-		.await
+	// Park the low read before asking for another half-window. Waiting for high first
+	// lets the publisher answer STOP_SENDING with a lite-06 SUBSCRIBE_DROP, which
+	// can settle a subsequent refill as Old instead of exposing the local eviction.
+	let (stopped, sent) = tokio::join!(
+		biased;
+		kio::clock::timeout(TIMEOUT, partial.read_chunk()),
+		commands.write_all(b"high\n"),
+	);
+	sent.unwrap();
+	let err = stopped
 		.expect("stop timed out")
 		.expect_err("the partial frame must be evicted");
 	assert!(
 		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Evicted)),
 		"{version}: {err}"
 	);
+	assert_eq!(next_frame(&mut high).await, vec![2u8; window / 2], "{version}");
 
 	// The session survives, and the low track keeps delivering what fits.
 	commands.write_all(&b"after\n"[..]).await.unwrap();
