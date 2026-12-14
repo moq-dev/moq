@@ -326,7 +326,7 @@
           ]
           # Apple's formatter, so `just swift check` checks formatting off macOS
           # too; the x86_64-linux merge queue is what enforces it. Elsewhere the
-          # check skips: nixpkgs marks the Swift compiler broken on aarch64-linux,
+          # check skips: the formatter is not provisioned on aarch64-linux,
           # and cache.nixos.org stopped carrying a Darwin swift-format, so a Mac
           # would compile the whole Swift toolchain for one formatter; macOS uses
           # Xcode's instead (sh/swift/format.sh).
@@ -459,7 +459,10 @@
 
         quest-cli = quest.packages.${system}.default;
 
-        ffiDeps = cppDeps ++ ktDeps ++ goDeps;
+        # The interop client links the host moq-ffi cdylib with swiftc.
+        # Darwin gets its compiler from Xcode.
+        ffiDeps =
+          cppDeps ++ ktDeps ++ goDeps ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.swift.out;
 
         mkDevShell =
           {
