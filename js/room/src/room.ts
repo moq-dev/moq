@@ -5,24 +5,10 @@
  * @module
  */
 
-import * as Moq from "@moq/net";
-import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import { type Kind, parse } from "./path.ts";
+import type * as Moq from "@moq/net";
+import { type Getter, getter, type Inputs, type Readonlys } from "@moq/signals";
 import { Remote } from "./remote.ts";
-
-class Slot {
-	readonly #aliases = new Set<Moq.Path.Valid>();
-	readonly path = new Signal<Moq.Path.Valid | undefined>(undefined);
-
-	update(event: Moq.Announce.Event) {
-		if (event.kind === "present") this.#aliases.add(event.prefix);
-		else this.#aliases.delete(event.prefix);
-		// Set iteration keeps the current player until its own path disappears.
-		this.path.set(this.#aliases.values().next().value);
-	}
-}
-
-type Slots = Record<Kind, Slot>;
+import { Discovery } from "./roster.ts";
 
 /** Signals the room reads. */
 export type RoomInput = {
@@ -64,98 +50,23 @@ export class Room {
 	/** The wired inputs, read-only. */
 	readonly in: Readonlys<RoomInput>;
 
-	readonly #out = {
-		remotes: new Signal(new Map<Moq.Path.Valid, Remote>()),
-	};
+	readonly #discovery: Discovery<Remote>;
 	/** The derived outputs, read-only. */
-	readonly out: Readonlys<RoomOutput> = this.#out;
-
-	#slots = new Map<Moq.Path.Valid, Slots>();
-	#signals = new Effect();
+	readonly out: Readonlys<RoomOutput>;
 
 	constructor(props?: RoomProps) {
-		this.in = {
-			origin: getter(props?.origin),
-			viewers: getter(props?.viewers),
-			identity: getter(props?.identity),
-			enabled: getter(props?.enabled ?? true),
-			prefix: getter(props?.prefix),
-		};
-
-		this.#signals.run((effect) => {
-			if (!effect.get(this.in.enabled)) return;
-
-			const origin = effect.get(this.in.origin);
-			if (!origin) return;
-			const prefix = effect.get(this.in.prefix) ?? Moq.Path.empty();
-			const announced = origin.announced(prefix);
-			effect.cleanup(() => announced.close());
-
-			let local = this.in.identity.peek();
-			effect.watch(this.in.identity, (next) => {
-				const previous = local;
-				local = next;
-				if (previous) this.#reconcile(previous, next);
-				if (next) this.#reconcile(next, next);
-			});
-			effect.spawn(this.#run.bind(this, announced, prefix, () => local, effect));
-			effect.cleanup(() => {
-				for (const remote of this.#out.remotes.peek().values()) remote.close();
-				this.#out.remotes.set(new Map());
-				this.#slots.clear();
-			});
-		});
-	}
-
-	async #run(
-		announced: Moq.Announce.Consumer,
-		prefix: Moq.Path.Valid,
-		local: () => Moq.Path.Valid | undefined,
-		effect: Effect,
-	): Promise<void> {
-		for (;;) {
-			const update = await effect.race([announced.next()]);
-			if (!update) break;
-
-			// What lies beneath the prefix names the participant.
-			const suffix = Moq.Path.stripPrefix(prefix, update.prefix);
-			if (suffix === null) continue;
-			const parsed = parse(suffix);
-			if (!parsed) continue;
-
-			let slots = this.#slots.get(parsed.identity);
-			if (!slots) {
-				if (update.kind !== "present") continue;
-				slots = { camera: new Slot(), screen: new Slot() };
-				this.#slots.set(parsed.identity, slots);
-			}
-			slots[parsed.kind].update(update);
-			if (!slots.camera.path.peek() && !slots.screen.path.peek()) this.#slots.delete(parsed.identity);
-			this.#reconcile(parsed.identity, local());
-		}
-	}
-
-	#reconcile(identity: Moq.Path.Valid, local: Moq.Path.Valid | undefined) {
-		const slots = this.#slots.get(identity);
-		const remote = this.#out.remotes.peek().get(identity);
-		if (slots && identity !== local) {
-			if (remote) return;
-			const created = new Remote({
-				identity,
-				origin: this.in.origin,
-				viewers: this.in.viewers,
-				camera: slots.camera.path,
-				screen: slots.screen.path,
-			});
-			this.#out.remotes.mutate((remotes) => remotes.set(identity, created));
-		} else if (remote) {
-			remote.close();
-			this.#out.remotes.mutate((remotes) => remotes.delete(identity));
-		}
+		const viewers = getter(props?.viewers);
+		this.#discovery = new Discovery(
+			props,
+			(identity, paths) => new Remote({ identity, origin: this.in.origin, viewers, ...paths }),
+			(remote) => remote.close(),
+		);
+		this.in = { ...this.#discovery.in, viewers };
+		this.out = { remotes: this.#discovery.participants };
 	}
 
 	/** Release this participant's subscriptions and media resources. */
 	close() {
-		this.#signals.close();
+		this.#discovery.close();
 	}
 }
