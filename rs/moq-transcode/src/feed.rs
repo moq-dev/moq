@@ -54,7 +54,8 @@ pub(crate) enum Item {
 	/// frame stays on the GPU for every receiving rung.
 	Frame {
 		frame: Arc<moq_video::Frame>,
-		ready: kio::clock::Instant,
+		/// Cached pictures start no live encode timer.
+		ready: Option<kio::clock::Instant>,
 	},
 	/// The current group ended cleanly, with its exclusive end if known.
 	End(Option<u64>),
@@ -325,8 +326,21 @@ async fn decode_group(
 	subscriber: &moq_net::track::Subscriber,
 	sender: &broadcast::Sender<Item>,
 ) -> Result<bool, Error> {
+	// Freeze the cached prefix at join. A busy live source may never leave the
+	// decoder or a slow rung with an empty queue.
+	let cached = if skips.after.is_none() { group.frame_count() } else { 0 };
+	let mut pending = 0usize;
+	let send = |decoded, pending: &mut usize| {
+		let ready = (*pending == 0).then(kio::clock::now);
+		*pending = pending.saturating_sub(1);
+		let _ = sender.send(Item::Frame {
+			frame: Arc::new(decoded),
+			ready,
+		});
+	};
 	let mut first = true;
 	let complete = loop {
+		let catching_up = group.index() < cached as u64;
 		let read = group.read_frame().await;
 		skips.recheck(subscriber, sender);
 		let wire = match read {
@@ -340,6 +354,10 @@ async fn decode_group(
 			}
 		};
 		for frame in container.decode(wire)? {
+			// A decoder can hold cached pictures until a later input or flush.
+			if catching_up {
+				pending += 1;
+			}
 			let timestamp = frame.timestamp;
 			// The first frame of a group is a keyframe by construction. This drives
 			// the decoder's gating and parameter-set injection; each rung asks its
@@ -349,10 +367,7 @@ async fn decode_group(
 
 			decoder.decode(frame.payload, timestamp, keyframe).await?;
 			while let Some(decoded) = decoder.receive()? {
-				let _ = sender.send(Item::Frame {
-					frame: Arc::new(decoded),
-					ready: kio::clock::now(),
-				});
+				send(decoded, &mut pending);
 			}
 		}
 	};
@@ -362,10 +377,7 @@ async fn decode_group(
 	decoder.flush().await?;
 	if complete {
 		while let Some(decoded) = decoder.receive()? {
-			let _ = sender.send(Item::Frame {
-				frame: Arc::new(decoded),
-				ready: kio::clock::now(),
-			});
+			send(decoded, &mut pending);
 		}
 	} else {
 		while decoder.receive()?.is_some() {}
