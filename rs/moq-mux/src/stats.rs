@@ -40,7 +40,7 @@ impl Sent {
 		self.bitrate.store(bitrate.as_bps(), Relaxed);
 	}
 
-	fn report(&self) -> hang::stats::Rendition {
+	pub(crate) fn report(&self) -> hang::stats::Rendition {
 		let mut report = hang::stats::Rendition::default();
 		report.frames = self.frames.load(Relaxed);
 		report.bytes = self.bytes.load(Relaxed);
@@ -228,6 +228,12 @@ impl<T: Default> Registry<T> {
 			entries.remove(&ended);
 		}
 		entries.entry(name.to_string()).or_default().clone()
+	}
+
+	/// The counters for `name`, if a track has enrolled under it.
+	pub(crate) fn get(&self, name: &str) -> Option<Arc<T>> {
+		let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+		entries.get(name).cloned()
 	}
 
 	/// Read every entry. A track that ended keeps its final counts until the registry fills, as the

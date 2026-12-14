@@ -1204,7 +1204,7 @@ impl<E: CatalogExt> Producer<E> {
 		let member = (role == std::any::TypeId::of::<hang::catalog::VideoConfig>()
 			|| role == std::any::TypeId::of::<hang::catalog::AudioConfig>())
 		.then(|| self.join(interval));
-		let sent = self.sent(rendition.name());
+		let sent = self.counters(rendition.name());
 		let mut producer = crate::container::Producer::with_rendition(track, container, rendition)
 			.with_member(member)
 			.with_bandwidth(self.bandwidth.clone())
@@ -1225,7 +1225,7 @@ impl<E: CatalogExt> Producer<E> {
 		C: crate::container::Container,
 		crate::Error: From<C::Error>,
 	{
-		let sent = self.sent(track.name());
+		let sent = self.counters(track.name());
 		Ok(crate::container::Producer::new(track, container)
 			.with_bandwidth(self.bandwidth.clone())
 			.with_sent(sent))
@@ -1233,8 +1233,14 @@ impl<E: CatalogExt> Producer<E> {
 
 	/// The counters a track writing under catalog key `name` bumps, for one that writes its groups
 	/// by hand rather than through a [`container::Producer`](crate::container::Producer).
-	pub(crate) fn sent(&self, name: &str) -> Arc<crate::stats::Sent> {
+	pub(crate) fn counters(&self, name: &str) -> Arc<crate::stats::Sent> {
 		self.sent.track(name)
+	}
+
+	/// What the media track under catalog key `name` has written, or `None` if no track has
+	/// used that key: the one entry of [`stats`](Self::stats), without building the map.
+	pub fn sent(&self, name: &str) -> Option<hang::stats::Rendition> {
+		self.sent.get(name).map(|sent| sent.report())
 	}
 
 	/// What each media track minted under this catalog has written, keyed by its catalog key: the
@@ -3119,6 +3125,20 @@ mod test {
 				.unwrap();
 		}
 		video
+	}
+
+	/// `sent` reads one track's counters as `stats` reports them, and enrolls no unknown key.
+	#[tokio::test(start_paused = true)]
+	async fn sent_reads_one_tracks_stats() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+		let _video = video0(&mut broadcast, &catalog, &[0, 2_000]);
+
+		let sent = catalog.sent("video0").unwrap();
+		assert_eq!((sent.frames, sent.bytes), (2, 2 * b"keyframe".len() as u64));
+		assert_eq!(Some(sent), catalog.stats().remove("video0"));
+		assert_eq!(catalog.sent("audio0"), None);
+		assert!(!catalog.stats().contains_key("audio0"));
 	}
 
 	/// A hinted track declares its hint, not what it measured, once a window has closed.
