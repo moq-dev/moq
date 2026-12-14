@@ -66,7 +66,7 @@ impl Fixture {
 					send.write_all(&[0x40][..]).await.unwrap();
 					bi.push((send, recv));
 				}
-				// Signal the server once every partial-header stream has been opened and written.
+				// Signal the server once the client has queued every partial-header stream.
 				let mut setup_done = session.open_uni(Default::default()).await.unwrap();
 				setup_done.write_all(&[0xfe][..]).await.unwrap();
 				drop(setup_done.finish());
@@ -178,9 +178,6 @@ impl Fixture {
 				acked.send(()).expect("release client");
 			})
 			.expect("worker");
-		if let Some(client) = self.client.take() {
-			client.join().expect("client thread");
-		}
 	}
 }
 
