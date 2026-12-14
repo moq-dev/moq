@@ -102,12 +102,11 @@ sleeps the host, moving wall time but not the instant, and `sim::attach(&deadlin
 `Deadlines` queue in step until it drops.
 
 Draw jitter and other randomness from `kio::clock::rng()`. Inside the simulator
-it comes from one seed per run, picked at random or set with `KIO_SIM_SEED`. A
-run that panics prints its seed, and rerunning the test with `KIO_SIM_SEED` set to
-that seed replays the simulator's own choices: its schedule, its clock, and
-`rng()`. A sweep that derives each case's seed itself passes it to
-`sim::run_seeded(seed, future)` instead, so one setting replays a case. Outside
-the simulator `rng()` is rand's thread generator.
+it comes from one seed per run, picked at random or set with `KIO_SIM_SEED`.
+On panic, `sim::run` prints the seed. Set `KIO_SIM_SEED` to that value to
+replay the simulator's schedule, clock, and `rng()` draws. A sweep that derives
+its own seeds passes each to `sim::run_seeded(seed, future)` and must report
+the failing seed itself. Outside the simulator `rng()` is rand's thread generator.
 
 The seed alone does not cover the code under test's other randomness: std's
 `HashMap` and `HashSet` iteration order, tokio's `select!` branch order, and
@@ -137,6 +136,31 @@ fails prints a command that replays it in another fresh process. A property test
 that shrinks calls `run` once per candidate, so every shrink step runs fresh too.
 `sim::trace(note)` adds the case's own lines to the schedule the two runs must
 agree on.
+
+### Simulation assertions
+
+`kio::sim_always!(cond, "site")` and `kio::sim_sometimes!(cond, "site")` mark
+invariants and edge cases in library code. With kio's `sim` feature enabled for
+tests and benchmarks, a false `sim_always!` panics naming its site. The run
+fails even if the task catches the panic. A true `sim_sometimes!` records a hit
+inside a simulated run, excluding extra polls by the lost-wakeup probe.
+Without `sim` both macros type-check their arguments and compile to nothing.
+
+A sweep names the sites it must reach, observes its runs, and fails if a refactor
+left one dead:
+
+```rust
+let mut sites = kio::clock::sim::Assertions::new(["retried", "reconnected"]);
+sites.observe(|| {
+    for seed in 0..16 {
+        replay.run(seed, &faults_for(seed)); // or sim::run_seeded(seed, ...)
+    }
+});
+sites.verify(); // panics naming each site no run hit
+```
+
+`observe` counts runs on the calling thread. For each `Replay` case it counts
+one replica's hits after both fresh processes agree.
 
 ## Driving a tokio runtime by hand
 
