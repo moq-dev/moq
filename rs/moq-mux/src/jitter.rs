@@ -819,8 +819,8 @@ impl<K: Ord, T> Acquire<K, T> {
 	/// than that and is not a `step` past when its next was due; and each track's least queued
 	/// frame in the last quarter of what it holds is as far behind its decode time as in the
 	/// first, within a quarter of `step` as jitter and [`PACE`] of the decode time between them;
-	/// and on the steadiest track, within [`PACE`] of the decode time between those two frames
-	/// and a sixteenth of `step`. A backlog a stall released arrives faster than the media, a
+	/// and on the steadiest track, within [`PACE`] and a sixteenth of `step` even counting
+	/// a rise and drain together. A backlog a stall released arrives faster than the media, a
 	/// path narrower than it slower, or in fewer frames than the time it held them, and a frame
 	/// that stalled alone has none behind it. The least of each quarter passes over a keyframe's
 	/// burst, and the jitter over a send-ahead that wanders a little; a drain moves every track,
@@ -858,9 +858,23 @@ impl<K: Ord, T> Acquire<K, T> {
 				if (moved - step / 4) as f64 > span as f64 * PACE {
 					return moving(late, early);
 				}
-				let off = moved as f64 - (late_at - early_at).abs() as f64 * PACE;
+				let mut off = moved as f64 - (late_at - early_at).abs() as f64 * PACE;
+				let mut verdict = moving(late, early);
+				if frames.len() >= 4 {
+					// Matching ends can hide a queue that grew and drained within the hold.
+					// Allow each leg its pace, but share the hold's jitter allowance.
+					let mid = frames.len() / 2;
+					let (second, second_at) = least(&frames[quarter..mid]);
+					let (third, third_at) = least(&frames[mid..frames.len() - quarter]);
+					let rise = (second - early) as f64 - (second_at - early_at).abs() as f64 * PACE;
+					let drain = (third - late) as f64 - (late_at - third_at).abs() as f64 * PACE;
+					if rise > 0.0 && drain > 0.0 && rise + drain > off {
+						off = rise + drain;
+						verdict = Verdict::Stall;
+					}
+				}
 				if steadiest.as_ref().is_none_or(|(steadiest, _)| off < *steadiest) {
-					steadiest = Some((off, moving(late, early)));
+					steadiest = Some((off, verdict));
 				}
 			}
 			let previous = match (&frames[..], &self.opened) {
@@ -2386,6 +2400,8 @@ fn depth(points: &VecDeque<(f64, f64)>, slope: f64, at: f64, now: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+	mod turnaround;
+
 	use super::*;
 
 	const DELAY: Duration = Duration::from_millis(100);
