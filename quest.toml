@@ -247,7 +247,7 @@ run = "python3 test/smoke/runner.test.py"
 [tests.tooling-coverage]
 tier = "pr"
 tags = ["tooling"]
-paths = ["sh/coverage.test.py", "sh/js/install.py", "sh/js/coverage.py", "sh/rs/coverage.sh", "sh/rs/nextest.sh", "js/common/coverage-symbols.ts"]
+paths = ["sh/coverage.test.py", "sh/js/install.py", "sh/js/coverage.py", "sh/rs/coverage.sh", "sh/rs/nextest.sh"]
 run = "python3 sh/coverage.test.py"
 
 [tests.tooling-report]
@@ -305,7 +305,7 @@ run = "python3 bench/profile.test.py"
 [tests.tooling-fanout]
 tier = "pr"
 tags = ["tooling"]
-paths = ["bench/fanout.test.py", "bench/fanout.py", "bench/fanout/"]
+paths = ["bench/fanout.test.py", "bench/fanout.py", "bench/fanout/", "Cargo.toml", "rs/kio/Cargo.toml"]
 run = "python3 bench/fanout.test.py"
 
 [tests.tooling-lock]
@@ -371,8 +371,17 @@ run = "python3 sh/text.test.py"
 [tests.tooling-coverage-tables]
 tier = "pr"
 tags = ["tooling"]
-paths = ["sh/coverage-tables.test.py", "sh/coverage-tables.py"]
-run = "python3 sh/coverage-tables.test.py"
+paths = [
+    "sh/coverage-tables.test.py",
+    "sh/coverage-tables.py",
+    "js/common/coverage-symbols.ts",
+    "sh/js/install.py",
+    "**/package.json",
+    "bun.lock",
+    "js/libav/",
+    "patches/",
+]
+run = "uv run --no-project python sh/js/install.py frozen && python3 sh/coverage-tables.test.py"
 
 [tests.tooling-tlc]
 tier = "pr"
@@ -406,33 +415,7 @@ run = "python3 sh/dispatch-query.test.py"
 [tests.tooling-quest-tasks]
 tier = "pr"
 tags = ["tooling"]
-paths = [
-    "sh/quest-tasks.test.py",
-    "quest.toml",
-    "sh/",
-    "bench/",
-    "test/smoke/",
-    "sdk/",
-    "fuzz/",
-    "js/common/coverage-symbols.ts",
-    "packaging/",
-    ".github/",
-    ".cargo/",
-    ".config/hakari.toml",
-    ".release-plz.toml",
-    "Cargo.toml",
-    "Cargo.lock",
-    "rs/xtask/",
-    "rs/moq-ffi/build.sh",
-    "go/wrapper/",
-    "infra/maven/",
-    "rs/*/Cargo.toml",
-    "rs/*/verify/**/*.cfg",
-    "js/*/bench/",
-    "**/package.json",
-    "bun.lock",
-    "**/justfile",
-]
+# The scope check inspects every tracked path, including newly added files.
 run = "python3 sh/quest-tasks.test.py"
 
 [tests.tooling-test-inventory]
@@ -675,7 +658,11 @@ paths = [
     "sh/gh/nightly.test.py",
     "sh/gh/nightly.sh",
     "sh/parallel_tests.py",
-    "sh/rs/fuzz.sh",
+    "sh/rs/",
+    "rs/justfile",
+    "sh/checks.sh",
+    "bench/lock.sh",
+    "bench/legacy_fuzz.py",
     ".github/workflows/nightly.yml",
     "flake.lock",
     "Cargo.lock",

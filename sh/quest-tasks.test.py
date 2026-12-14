@@ -112,6 +112,9 @@ class QuestTasksTest(unittest.TestCase):
         for command in queue:
             if command.startswith("bun test "):
                 expected.extend(f"bun test {path}" for path in command.split()[2:])
+            elif command == "python3 sh/coverage-tables.test.py":
+                # xtask installs the parser before running the queue inventory.
+                expected.append(f"uv run --no-project python sh/js/install.py frozen && {command}")
             else:
                 expected.append(command)
         self.assertCountEqual([self.tests[name]["run"] for name in self.tooling], expected)
@@ -120,7 +123,7 @@ class QuestTasksTest(unittest.TestCase):
                 test = self.tests[name]
                 script = test["run"].split()[-1].removeprefix("./")
                 self.assertIn(script, self.files)
-                self.assertIn(script, test["paths"])
+                self.assertTrue(self.covers(name, script), script)
 
     def test_every_task_has_a_module(self):
         self.assertEqual(set(self.tests), set(self.tooling) | {task for tasks in MODULES.values() for task in tasks})
