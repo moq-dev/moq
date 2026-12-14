@@ -2026,6 +2026,23 @@ impl<R: Route> Conn<R> {
 					self.qlog
 						.emit_recovery_metrics(p.pto_count, &mut p.data, now, self.orig_rem_cid);
 				}
+				// Only a server's outstanding challenge on a validated address is an MTU
+				// re-check. A client starts a new path free of amplification limits.
+				PathTimer::PathValidation if self.side.is_server() && p.data.validated => {
+					debug!(%path, "full-size path challenge timed out");
+					let min = self.config.min_mtu;
+					p.data.mtud = if self.allow_mtud && self.config.mtu_discovery {
+						mtud::MtuDiscovery::new(min, min, Default::default())
+					} else {
+						mtud::MtuDiscovery::disabled(min, min)
+					};
+					p.data.mtud.on_peer_max_udp_payload_size_received(
+						u16::try_from(self.peer_params.max_udp_payload_size.into_inner()).unwrap_or(u16::MAX),
+					);
+					p.data.congestion.on_mtu_update(p.data.current_mtu());
+					self.datagrams().drop_oversized();
+					self.finish_validation(now, path);
+				}
 				PathTimer::PathValidation => {
 					debug!(%path, "path validation failed");
 					match p.prev.take() {
@@ -4529,9 +4546,8 @@ impl<R: Route> Conn<R> {
 			&& remote == p.data.remote
 		{
 			p.data.validated = true;
-			if let Some((_, prev)) = p.prev.as_deref_mut() {
-				prev.challenge = None;
-			}
+			// Even a short response proves the address. Only the MTU can still fail.
+			p.prev = None;
 			if challenge.short {
 				// RFC 9000 §8.2.1: the address is validated, but the path is not yet shown to carry
 				// `min_mtu`, so validate it again at full size.
@@ -4540,14 +4556,7 @@ impl<R: Route> Conn<R> {
 				p.timers.set(PathTimer::PathValidation, now.saturating_add(3 * pto));
 			} else {
 				trace!(%path, "new path validated");
-				p.timers.stop(PathTimer::PathValidation);
-				p.data.challenge = None;
-				// Kept only to fall back to while this path validates
-				p.prev = None;
-				if let Some(conn) = R::many(self) {
-					conn.report(R::id(path));
-					conn.on_path_up(now, R::id(path));
-				}
+				self.finish_validation(now, path);
 			}
 		} else if let Some((_, prev)) = p.prev.as_deref_mut()
 			&& remote == prev.remote
@@ -4558,6 +4567,16 @@ impl<R: Route> Conn<R> {
 			prev.challenge = None;
 		} else {
 			debug!(token, "ignoring invalid PATH_RESPONSE");
+		}
+	}
+
+	fn finish_validation(&mut self, now: Instant, path: R::Path) {
+		let p = &mut self.paths[path];
+		p.timers.stop(PathTimer::PathValidation);
+		p.data.challenge = None;
+		if let Some(conn) = R::many(self) {
+			conn.report(R::id(path));
+			conn.on_path_up(now, R::id(path));
 		}
 	}
 
@@ -4734,7 +4753,7 @@ impl<R: Route> Conn<R> {
 		// Don't clobber the original path if the previous one hasn't been validated yet. We haven't
 		// updated the remote CID yet, so this captures the one the previous 4-tuple used; a path
 		// the peer's connection IDs have not reached yet has none to fall back with.
-		if prev.challenge.is_none()
+		if prev.validated
 			&& let Some(cid) = self.cids[path].remote.as_ref().map(CidQueue::active)
 		{
 			prev.challenge = Some(Challenge::new(self.rng.random()));

@@ -90,7 +90,8 @@ fn rebind(pair: &mut Pair) -> SocketAddr {
 
 /// Have the client PING every 100 ms for `span` and send nothing else, stepping both ends through
 /// their timers
-fn ping_for(pair: &mut Pair, client_ch: ConnectionHandle, span: Duration) {
+fn ping_for(pair: &mut Pair, client_ch: ConnectionHandle, server_ch: ConnectionHandle, span: Duration) {
+	let before = pair.server_conn_mut(server_ch).stats().frame_rx.path_response;
 	let end = pair.time.saturating_add(span);
 	let mut ping = pair.time;
 	while pair.time < end {
@@ -100,6 +101,12 @@ fn ping_for(pair: &mut Pair, client_ch: ConnectionHandle, span: Duration) {
 		}
 		pair.drive_client();
 		pair.drive_server();
+		// A later PING can mask a fallback by migrating the server right back.
+		let rebound = pair.client.addr;
+		let server = pair.server_conn_mut(server_ch);
+		if server.stats().frame_rx.path_response > before {
+			assert_eq!(server.remote_address(), rebound);
+		}
 		let next = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()).map_or(ping, |next| next.min(ping));
 		pair.time = next.max(pair.time.saturating_add(Duration::from_micros(1))).min(end);
 	}
@@ -135,7 +142,7 @@ fn validates_past_a_collapsed_pacer(many: bool) {
 
 	// Long past the 3 PTOs validation takes before it gives up
 	let rebound = rebind(&mut pair);
-	ping_for(&mut pair, client_ch, Duration::from_secs(3));
+	ping_for(&mut pair, client_ch, server_ch, Duration::from_secs(3));
 	assert!(
 		answered(&mut pair) > before,
 		"no PATH_CHALLENGE reached the rebound client"
@@ -143,7 +150,7 @@ fn validates_past_a_collapsed_pacer(many: bool) {
 	assert_eq!(pair.server_conn_mut(server_ch).remote_address(), rebound);
 
 	held.store(false, Ordering::Relaxed);
-	ping_for(&mut pair, client_ch, Duration::from_secs(1));
+	ping_for(&mut pair, client_ch, server_ch, Duration::from_secs(1));
 	assert_eq!(pair.server_conn_mut(server_ch).remote_address(), rebound);
 	assert_eq!(client_reads(&mut pair, client_ch, s), LEN);
 }
@@ -162,8 +169,7 @@ fn rebinding_validates_past_a_collapsed_pacer_many() {
 /// there to spend the budget the client's PINGs gave: the first packet the client hears at its
 /// new address carries the challenge, and the server's data reaches it there. A cap this slow
 /// still holds the full-size challenge that follows a short validation past its timeout, so the
-/// server keeps falling back (`quest/0.22.0/kuic-short-validation-fallback.md`), and this checks
-/// no address.
+/// server must keep the validated address even when that timer fires.
 fn holds_acks_for_a_capped_challenge(many: bool) {
 	let _guard = subscribe();
 	// The handshake alone overdraws a cap this low, which then holds the server's sends for
@@ -171,14 +177,20 @@ fn holds_acks_for_a_capped_challenge(many: bool) {
 	const RATE: u64 = 200;
 	const LEN: usize = 600;
 	let mut server = server_config();
+	// A port change inherits the old MTU. Keep discovery from raising it after the timeout.
+	server.transport.initial_mtu = 1300;
+	server.transport.mtu_discovery = false;
+	let min_mtu = server.transport.min_mtu;
 	server.transport.limits.send_rate = Some(Rate::BytesPerSecond(NonZeroU64::new(RATE).unwrap()));
 	let (mut pair, client_ch, server_ch) = connected(many, server);
 	let s = server_writes(&mut pair, server_ch, LEN);
 
+	assert!(pair.server_conn_mut(server_ch).current_mtu() > min_mtu);
 	pair.client.capture_inbound_packets = true;
 	pair.client.captured_packets.clear();
 	rebind(&mut pair);
-	ping_for(&mut pair, client_ch, Duration::from_secs(60));
+	ping_for(&mut pair, client_ch, server_ch, Duration::from_secs(60));
+	assert_eq!(pair.server_conn_mut(server_ch).current_mtu(), min_mtu);
 	let first = pair
 		.client
 		.captured_packets
