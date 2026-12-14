@@ -59,7 +59,3 @@ with the other lite-07 subscriber fixes, not under
    Caused by [moq-dev/moq#9686](https://github.com/moq-dev/moq/pull/9686) (found by reviewer)
 
 Public API: none. Wire: none.
-
-## Related
-
-- [Bound JS Tail.#dropped and stop leaked runGroup streams](/quest/0.22.0/js-tail-dropped-bounds-and-cleanup.md) - the subscriber side of lite-07 drop handling

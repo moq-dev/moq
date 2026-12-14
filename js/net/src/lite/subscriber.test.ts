@@ -26,6 +26,7 @@ import * as Identity from "../identity.ts";
 import { hooks } from "../internal.ts";
 import { GRACE } from "../ledger.ts";
 import * as Path from "../path.ts";
+import { Front } from "../resume.ts";
 import { concat, Reader, Writer } from "../stream.ts";
 import { everyRange, withMax } from "../subscription.test-util.ts";
 import { Timestamp } from "../time.ts";
@@ -1927,12 +1928,17 @@ function liteFrame(payload: Uint8Array, sent = payload.byteLength): Promise<Uint
 // A group stream the test feeds by hand, and resets with a code of its choosing.
 function handStream(version: Version) {
 	let controller!: ReadableStreamDefaultController<Uint8Array>;
+	let stopped: Error | undefined;
 	const readable = new ReadableStream<Uint8Array>({
 		start: (c) => {
 			controller = c;
 		},
+		cancel: (reason) => {
+			stopped = fromTransport(reason);
+		},
 	});
 	return {
+		stopped: () => stopped,
 		reader: new Reader(readable, undefined, version),
 		write: (chunk: Uint8Array) => controller.enqueue(chunk),
 		finish: () => controller.close(),
@@ -2218,34 +2224,109 @@ test("lite-06: a group stream still delivering after the end finishes whole", as
 	}
 });
 
-// Lite-07: Firefox reports a reset that lands before the page read the stream's data as a bare
-// TypeError, dropping its code. The group ends with it, as with any other reset; the drop that
-// follows names the reason.
-test("a reset without its code ends the group", async () => {
+// Firefox loses the reset code even after the header. Only the subscription can say why.
+test.each(["before data", "after data", "after our FIN", "no verdict"] as const)(
+	"a code-less reset waits for OLD (%s)",
+	async (order) => {
+		const version = Version.DRAFT_07;
+		const { quic, streams, opened } = fakeSession();
+		const subscriber = new Subscriber(quic, version, toHop(1n));
+		const track = subscriber
+			.consume(Path.from("room"))
+			.track("video")
+			.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
+		try {
+			await opened(0);
+			await answerTrackInfo(streams[0], version, 1000);
+			const request = await opened(1);
+			await request.reading;
+			await respond(request, version, [{ start: answer(version, 0n) }]);
+
+			const first = handStream(version);
+			if (order !== "before data") first.write(await liteFrame(new Uint8Array([1])));
+			const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), first.reader);
+			const group = await track.recvGroup();
+			if (order !== "before data") expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([1]));
+			const lost = new TypeError("Error in input stream");
+			const canShare = () => subscriber.canDeduplicateFetch(Path.from("room"), { id: 0 }, "video", 0n);
+			expect(canShare()).toBe(true);
+			first.error(lost);
+			await running;
+			expect(group?.closed.peek()).toBeUndefined();
+			expect(canShare()).toBe(false);
+			if (order === "no verdict") {
+				await respond(request, version, [{ end: new SubscribeEnd(1n) }], true);
+				await drainReactions();
+				expect(group?.closed.peek()).toBe(lost);
+			} else {
+				if (order === "after our FIN") {
+					await respond(request, version, [{ end: new SubscribeEnd(1n) }]);
+					await request.finished;
+					expect(group?.closed.peek()).toBeUndefined();
+				}
+				await respond(request, version, [{ old: new SubscribeOld({ start: 0n, end: 1n, maxAge: 1000 }) }]);
+				await drainReactions();
+				expect(group?.closed.peek()).toMatchObject({ code: StreamCode.Old });
+			}
+		} finally {
+			track.close();
+			subscriber.close();
+		}
+	},
+);
+
+// The upstream judged the copy at the live edge. A wider routed reader can recover
+// the unread suffix only if the decoded stream's bare reset takes the OLD verdict.
+test("a wider reader recovers a code-less reset after the GROUP header", async () => {
 	const version = Version.DRAFT_07;
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
-	const track = subscriber
-		.consume(Path.from("room"))
-		.track("video")
-		.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
+	const source = subscriber.consume(Path.from("room"));
+	const narrow = source.track("video").subscribe(withMax({ delay: { max: Duration.ZERO } }));
+	const front = new Front();
+	front.serve(source);
 	try {
-		await opened(0);
-		await answerTrackInfo(streams[0], version, 1000);
+		await answerTrackInfo(await opened(0), version, 1000);
 		const request = await opened(1);
 		await request.reading;
 		await respond(request, version, [{ start: answer(version, 0n) }]);
-
+		const wide = front.consumer.track("video").subscribe({ ranges: [{}] });
+		const sentLive = new Reader(request.outbound, undefined, version);
+		expect(await sentLive.u53()).toBe(StreamId.Subscribe);
+		await Subscribe.decode(sentLive, version);
+		const update = await SubscribeUpdate.decode(sentLive, version);
+		expect(update.ranges).toHaveLength(1);
+		await respond(request, version, [{ start: answer(version, 0n, 1n) }]);
 		const first = handStream(version);
+		const header = new Group({ subscribe: 0n, key: 0n });
+		first.write(await Writer.collect(version, (writer) => header.encode(writer, version)));
+		const running = subscriber.runGroup(await Group.decode(first.reader, version), first.reader);
 		first.write(await liteFrame(new Uint8Array([1])));
-		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 3n }), first.reader);
-		const group = await track.recvGroup();
+		const group = await wide.recvGroup();
 		expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([1]));
 		first.error(new TypeError("Error in input stream"));
 		await running;
-		expect(await group?.closed).toBeInstanceOf(Error);
+		const next = group?.readFrame();
+		await respond(request, version, [{ old: new SubscribeOld({ start: 0n, end: 1n, maxAge: 0 }) }]);
+		await drainReactions();
+		expect(streams).toHaveLength(4);
+		await answerTrackInfo(streams[2], version, 1000);
+		const recovery = streams[3];
+		const sent = new Reader(recovery.outbound, undefined, version);
+		expect(await sent.u53()).toBe(StreamId.Subscribe);
+		const ask = await Subscribe.decode(sent, version);
+		expect(ask.ranges?.[0].start).toEqual({ absolute: 0n, frame: 1 });
+		const rest = await deliver(subscriber, recovery, ask.id, 0n, 1);
+		rest.write(new Uint8Array([2, 0, 2])); // Length plus one, timestamp delta, payload.
+		rest.finish();
+		recovery.inbound.close();
+		await rest.running;
+		expect((await next)?.payload).toEqual(new Uint8Array([2]));
+		wide.close();
 	} finally {
-		track.close();
+		narrow.close();
+		front.consumer.close();
+		source.close();
 		subscriber.close();
 	}
 });
@@ -2306,9 +2387,7 @@ test.each(["before", "after", "without", "overtaking", "skip"] as const)(
 // Lite-07: Chromium can lose the reset of a Group Stream it has not handed to the page yet, which
 // leaves the stream open forever. The publisher names every group whose stream it resets without a
 // reliable reset in a drop, which accounts for the group, so the stream holds the subscription's end
-// no longer, before or after its header: the end waits out no timer. A scoped drop gives the group
-// up for now through the track at once; a stale one leaves it arriving until the stream's own
-// end or the original feed closes.
+// no longer, before or after its header. The drop also stops the stream before SUBSCRIBE_END.
 test.each([
 	["stale", "before"],
 	["stale", "after"],
@@ -2347,10 +2426,13 @@ test.each([
 			group = await track.recvGroup();
 			expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([1]));
 			await respond(request, version, [drop]);
-			await drainReactions();
-			if (kind === "final") expect(await group?.closed).toMatchObject({ code: StreamCode.Cancel });
-			else expect(group?.closed.peek()).toBeUndefined();
 		}
+		await drainReactions();
+		const code = kind === "stale" ? StreamCode.Old : StreamCode.Cancel;
+		expect(lost.stopped()).toMatchObject({ code });
+		expect(ended).toBe(true);
+		if (order === "after") expect(group?.closed.peek()).toMatchObject({ code });
+		else expect(hooks.holdsGroup(track, 0n)).toBe(false);
 
 		let fin = false;
 		void request.finished.then(() => {
@@ -2360,14 +2442,8 @@ test.each([
 		await drainReactions();
 		expect(fin).toBe(true);
 
-		// The publisher's FIN ends the original streams while this reader can still recover a
-		// scoped drop from the copy.
 		request.inbound.close();
-		await drainReactions();
-		expect(ended).toBe(true);
 		await running;
-		if (kind === "stale" && order === "after")
-			expect(await group?.closed).toMatchObject({ code: StreamCode.Cancel });
 	} finally {
 		track.close();
 		subscriber.close();
@@ -4151,7 +4227,17 @@ test("a stale drop accounts for its groups for good on lite-07", async () => {
 		track.update(withMax({ priority: 1, delay: { max: Duration.millis(500) } }));
 		await drainReactions();
 		expect(entry.tail.covers(1n, 5n)).toBe(true);
-		// Neither the drop nor the update aborts a group still arriving.
+		// A stream of our subscription parked on another copy stops on OLD without
+		// taking that copy over or aborting it.
+		const other = arrive(5n);
+		const parked = handStream(version);
+		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 5n }), parked.reader);
+		await send(old(5n));
+		expect(parked.stopped()).toMatchObject({ code: StreamCode.Old });
+		await running;
+		expect(other.group.closed.peek()).toBeUndefined();
+		other.group.finish();
+		other.read.done();
 		expect(two.group.closed.peek()).toBeUndefined();
 		expect(three.group.closed.peek()).toBeUndefined();
 		two.read.done();
