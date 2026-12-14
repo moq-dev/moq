@@ -44,7 +44,13 @@ The driver plays every other part:
   gave, so the relay must reset a lower group's stream to make room.
 - **The reader** is a page built from `src/` with Vite, in Playwright's
   Chromium or Firefox. It dials the relay over WebTransport only and subscribes
-  to every track in three tiers. The page never retries a group itself.
+  to every track in three tiers. The live score counts only the original
+  handles, including any automatic recovery. Once all live reads end, the
+  lite-07 tab fetches every group whose read failed, one at a time per track.
+  This includes expired reads because browsers can lose the reset code.
+  A fetch during live delivery can itself lose credit and get a
+  subscription-scoped `SUBSCRIBE_DROP`, which a one-shot fetch reports as
+  `NotFound`. Waiting keeps the fetches out of the live priority contest.
 
   | Tier | Priority | Tracks | Delay budget |
   | --- | --- | --- | --- |
@@ -68,6 +74,8 @@ A cell passes when:
   each group it missed was named in a drop;
 - high and mid each read a larger share of frames than low, and the low tier
   lost some, so the cap bound even if no reset reached the page.
+- On lite-07, at least one group read failed and every such group fetched
+  both original frames in order.
 
 With low at the same priority too, the high tier misses groups past its budget,
 so the run fails.

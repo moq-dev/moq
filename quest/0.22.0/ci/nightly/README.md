@@ -590,7 +590,7 @@ New children (outside m0, by the questline's routing):
 - [the sparse-poll cliff](https://github.com/moq-dev/moq/pull/10388) from [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961), bisected: `track_sparse_poll/timed/4096` from 24.6 ns to 3.5 ms. Its confirm rounds took 7 minutes and pushed `Nightly (Rust bench targets)` past its 55-minute step. Decided (maintainer): ✅ m1 (rejected: m0; m3).
 - Miri through `Prefetch`'s own module: `Tests (rs miri)` timed out, with each of `model::group::`'s 101 tests loading moq-net under Miri for about 60 seconds.
 - the supplemental benchmarks' split ([moq-dev/moq#11048](https://github.com/moq-dev/moq/pull/11048)): timed out two minutes short, a repeat of 11-25.
-- [lite-07 stream-credit fetches](/quest/0.22.0/interop-green/stream-credit-fetch.md): Interop's lite-07 cells in both browsers fetched stopped groups as `NotFound`, new since 11-30's `87254a8bf0`.
+- [lite-07 stream-credit fetches](https://github.com/moq-dev/moq/pull/11742): Interop's lite-07 cells in both browsers fetched stopped groups as `NotFound`, new since 11-30's `87254a8bf0`.
 - [kuic on a reused address](https://github.com/moq-dev/moq/pull/11517) timed out in kuic-to-kuic `handshakecorruption`. Simulation confirmed the server accepts a fresh connection ID during drain. The next seven retained self-pair runs passed.
 
 Owned elsewhere:
@@ -682,7 +682,7 @@ New children:
 Owned elsewhere:
 - `Nightly (OBS TSan)`: the cache probe got six B2 `503 SlowDown`s before any test ran:
   [the typed throttled verdict](/quest/0.22.0/ci/mbx-doctor-throttled.md).
-- Interop's lite-07 stream-credit cells: [stream-credit fetches](/quest/0.22.0/interop-green/stream-credit-fetch.md).
+- Interop's lite-07 stream-credit cells: [stream-credit fetches](https://github.com/moq-dev/moq/pull/11742).
 
 Dropped as a one-night failure (re-check if it repeats): `platform / macOS`'s `just swift check`, where
 uniffi-bindgen's `cargo metadata` could not resolve `static.crates.io`. Passing `--metadata-no-deps` to
@@ -728,7 +728,7 @@ Fixed in [moq-dev/moq#10742](https://github.com/moq-dev/moq/pull/10742): Interop
 left `proxy` off, so it never sent the JS reader the route it learned from the JS publisher.
 
 Owned elsewhere: Interop's lite-07 stream-credit cells, both nights:
-[stream-credit fetches](/quest/0.22.0/interop-green/stream-credit-fetch.md).
+[stream-credit fetches](https://github.com/moq-dev/moq/pull/11742).
 
 Dropped as one-night infrastructure failures (re-check if one repeats): `quic-interop / kuic and ngtcp2`, whose
 hosted runner received a shutdown signal 50 minutes into a 120-minute job after every cell it reached passed. 12-04's
@@ -767,7 +767,7 @@ Owned elsewhere:
   gate-py-readonly quest in [moq-dev/moq#10626](https://github.com/moq-dev/moq/pull/10626), still open.
 - Interop's `relay_fill_javascript` lite-07 `evicted by the copy`: the relay-fill-js-evict quest in
   [moq-dev/moq#10626](https://github.com/moq-dev/moq/pull/10626).
-- Interop's lite-07 stream-credit cells: [stream-credit fetches](/quest/0.22.0/interop-green/stream-credit-fetch.md).
+- Interop's lite-07 stream-credit cells: [stream-credit fetches](https://github.com/moq-dev/moq/pull/11742).
 - `Nightly (Mesh replay (4 relays))` and `Tests (rs render-sw)`: the cache probe failed on B2's `503 SlowDown`
   before any test ran: [the typed throttled verdict](/quest/0.22.0/ci/mbx-doctor-throttled.md).
 
