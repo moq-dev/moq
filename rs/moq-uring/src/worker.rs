@@ -262,8 +262,7 @@ impl Worker {
 		// raised from here on to keep the turn from parking. The swap acquires
 		// a remote wake's store, so the task bits it set before it are seen.
 		self.shared.unpark.word.swap(RUNNING, Ordering::AcqRel);
-		// The debug relay soak tracks this worker separately from Tokio's tasks.
-		#[cfg(debug_assertions)]
+		#[cfg(feature = "_probe")]
 		let previous = self.tasks.len();
 		// Adopt tasks spawned since the last turn (spawning wakes us).
 		let spawns = std::mem::take(&mut *self.shared.spawns.borrow_mut());
@@ -285,9 +284,12 @@ impl Worker {
 		// drained.
 		let passes = self.tasks.poll_passes(waiter, self.passes);
 		self.shared.metrics.passes.add(passes as u64);
-		#[cfg(debug_assertions)]
+		#[cfg(feature = "_probe")]
 		if previous != self.tasks.len() {
-			tracing::debug!(target: "moq_uring::tasks", live = self.tasks.len(), "worker tasks");
+			self.shared
+				.metrics
+				.tasks
+				.store(self.tasks.len() as u64, Ordering::Relaxed);
 		}
 		Ok(None)
 	}
@@ -659,6 +661,8 @@ impl Drop for Worker {
 		let spawns = std::mem::take(&mut *self.shared.spawns.borrow_mut());
 		drop(spawns);
 		self.tasks = kio::Tasks::new();
+		#[cfg(feature = "_probe")]
+		self.shared.metrics.tasks.store(0, Ordering::Relaxed);
 	}
 }
 

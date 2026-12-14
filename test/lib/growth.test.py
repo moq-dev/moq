@@ -100,11 +100,15 @@ class HeapLines(unittest.TestCase):
     def test_reads_colored_tracing_fields(self):
         log = (
             "\x1b[2m2026-11-25T10:00:00Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mmoq_tokio::jemalloc\x1b[0m\x1b[2m:\x1b[0m "
-            "jemalloc heap \x1b[3mallocated\x1b[0m\x1b[2m=\x1b[0m123 \x1b[3mresident\x1b[0m\x1b[2m=\x1b[0m456 tasks=9\n"
+            "jemalloc heap \x1b[3mallocated\x1b[0m\x1b[2m=\x1b[0m123 \x1b[3mresident\x1b[0m\x1b[2m=\x1b[0m456 tasks=9"
+            " worker_tasks=32\n"
             "unrelated line\n"
             "jemalloc heap allocated=7 resident=8\n"
         )
-        self.assertEqual(growth.heap_lines(log), [(123, 456, 9), (7, 8, None)])
+        self.assertEqual(
+            growth.heap_lines(log),
+            [{"allocated": 123, "resident": 456, "tasks": 9, "worker_tasks": 32}, {"allocated": 7, "resident": 8}],
+        )
 
     def test_incremental_log_reading_handles_partial_lines(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -117,7 +121,7 @@ class HeapLines(unittest.TestCase):
             self.assertEqual(proc._read_lines(), "")
             with log.open("a") as f:
                 f.write("ated=100 resident=200 tasks=3\n")
-            self.assertEqual(growth.heap_lines(proc._read_lines()), [(100, 200, 3)])
+            self.assertEqual(growth.heap_lines(proc._read_lines()), [{"allocated": 100, "resident": 200, "tasks": 3}])
             # Nothing new appended: nothing re-read.
             self.assertEqual(proc._read_lines(), "")
 

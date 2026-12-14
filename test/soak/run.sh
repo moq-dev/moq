@@ -16,7 +16,10 @@ if [[ $backend == both ]]; then
     export SOAK_BIN
     status=0
     for runtime in tokio uring; do
-        bash test/soak/run.sh "$runtime" || status=1
+        bash test/soak/run.sh "$runtime" || {
+            status=$?
+            if ((status >= 128)); then exit "$status"; fi
+        }
     done
     exit "$status"
 fi
@@ -44,18 +47,18 @@ if harness_probe "$url/certificate.sha256"; then
     exit 1
 fi
 export TOKIO_WORKER_THREADS=2
-harness_spawn relay "$HARNESS_RUN/relay.log" env RUST_LOG=warn,moq_tokio::jemalloc=info,moq_uring::tasks=debug \
+harness_spawn relay "$HARNESS_RUN/relay.log" env RUST_LOG=warn,moq_tokio::jemalloc=info \
     "MALLOC_CONF=prof:true,prof_active:true,lg_prof_sample:26,prof_prefix:$HARNESS_RUN/relay" \
     "$HARNESS_RUN/bin/moq-relay" test/steady/relay.toml --cache-duration 5s --listen "$addr" --web-http-listen "$addr" "${args[@]}"
 relay=$HARNESS_PID
 harness_ready "$url/certificate.sha256" 30 "$relay"
 harness_endpoint relay "$url"
-bench=("$HARNESS_RUN/bin/moq-bench" --connect "$url" --startup 0s --report 200ms)
+bench=("$HARNESS_RUN/bin/moq-bench" --connect "$url" --connect-websocket-enabled=false --startup 0s --report 200ms)
 harness_spawn churn "$HARNESS_RUN/churn.log" "${bench[@]}" --publishers 2 --connections 6 --output "$HARNESS_RUN/churn.jsonl"
 churn=$HARNESS_PID
 harness_spawn publisher "$HARNESS_RUN/publisher.log" "${bench[@]}" --name late --broadcasts 1 --subscribe 0 --group-size 2
 publisher=$HARNESS_PID
-warmup=20
+warmup=40
 harness_spawn cycles "$HARNESS_RUN/cycles.log" env PYTHONPATH=test/lib python3 test/soak/cycles.py \
     "$HARNESS_RUN" "$relay" "$backend" "$warmup" "${bench[@]}"
 harness_wait "$HARNESS_PID" || {
@@ -68,5 +71,5 @@ for pid in "$relay" "$churn" "$publisher"; do
         exit 1
     fi
 done
-python3 test/lib/growth.py judge "$HARNESS_RUN/samples.jsonl" --warmup "$warmup" --max rss=102400 --max allocated=102400 \
+python3 test/lib/growth.py judge "$HARNESS_RUN/samples.jsonl" --warmup "$warmup" --max rss=65536 --max allocated=12288 \
     --max fds=0 --max tasks=0 "${limits[@]}" --report "$HARNESS_RUN/report.json"

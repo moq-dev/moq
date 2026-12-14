@@ -39,7 +39,7 @@ doc = false
 # network of named relays, and `cluster::Options::sim`, a `moq_tokio::client::Sim`
 # that routes peer dials over in-memory links or binds them on a simulated QUIC host.
 test-support = ["kio/sim", "moq-tokio/test-support"]
-jemalloc = ["moq-tokio/jemalloc"]
+jemalloc = ["moq-tokio/jemalloc", "moq-uring/_probe"]
 
 [dependencies]
 anyhow = { workspace = true, features = ["backtrace"] }

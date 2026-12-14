@@ -20801,7 +20801,10 @@ rec {
           }
         ];
         features = {
-          "jemalloc" = [ "moq-tokio/jemalloc" ];
+          "jemalloc" = [
+            "moq-tokio/jemalloc"
+            "moq-uring/_probe"
+          ];
           "test-support" = [
             "kio/sim"
             "moq-tokio/test-support"

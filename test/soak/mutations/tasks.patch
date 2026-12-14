@@ -1,6 +1,6 @@
---- a/rs/moq-tokio/src/jemalloc.rs
-+++ b/rs/moq-tokio/src/jemalloc.rs
-@@ -103,2 +103,3 @@
- 			report();
-+			tokio::spawn(std::future::pending::<()>());
- 			dump(ready).await;
+--- a/rs/moq-relay/src/connection.rs
++++ b/rs/moq-relay/src/connection.rs
+@@ -355,2 +355,3 @@
+ 		self.closed(result);
++		tokio::spawn(std::future::pending::<()>());
+ 	}

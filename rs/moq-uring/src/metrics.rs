@@ -129,6 +129,8 @@ impl Histogram {
 /// grow and subtracts them when it drops, so the gauges sum every live socket.
 #[derive(Default)]
 pub(crate) struct Counters {
+	#[cfg(feature = "_probe")]
+	pub tasks: AtomicU64,
 	pub rx_datagrams: Counter,
 	pub rx_receives: Counter,
 	pub rx_enobufs: Counter,
@@ -176,6 +178,12 @@ impl Counters {
 pub struct Metrics(Arc<Counters>);
 
 impl Metrics {
+	/// Live local tasks as of the last completed worker turn, for the relay profiler.
+	#[cfg(feature = "_probe")]
+	pub fn tasks(&self) -> u64 {
+		self.0.tasks.load(Ordering::Relaxed)
+	}
+
 	pub(crate) fn counters(&self) -> &Arc<Counters> {
 		&self.0
 	}

@@ -1,6 +1,13 @@
---- a/rs/moq-tokio/src/jemalloc.rs
-+++ b/rs/moq-tokio/src/jemalloc.rs
-@@ -112,2 +112,3 @@
- fn report() {
-+	std::hint::black_box(Box::leak(vec![1u8; 256 * 1024].into_boxed_slice()));
- 	// The counters are a snapshot taken at the last epoch advance.
+--- a/rs/moq-relay/src/connection.rs
++++ b/rs/moq-relay/src/connection.rs
+@@ -339,2 +339,10 @@
+ 	async fn serve(&self, runtime: Option<&tokio::runtime::Handle>, supervision: Supervision) {
++		// SAFETY: anonymous private writable mapping, checked before touching exactly its length.
++		// Keep the pages resident outside jemalloc so only the RSS check can catch this leak.
++		unsafe {
++			let size = 32 * 1024;
++			let ptr = libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
++			assert_ne!(ptr, libc::MAP_FAILED);
++			ptr.cast::<u8>().write_bytes(1, size);
++		}
+ 		match runtime {

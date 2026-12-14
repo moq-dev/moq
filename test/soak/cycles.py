@@ -25,7 +25,7 @@ def main():
     start = time.monotonic()
     groups = messages = 0
     with (run / "samples.jsonl").open("w") as samples:
-        remaining = 10
+        remaining = 40
         while remaining:
             # Wait for actual delivery before stopping the reader. The bench's
             # duration bounds a failed join even if it never reports a group.
@@ -33,6 +33,8 @@ def main():
                 *bench,
                 "--name",
                 "late",
+                "--connections",
+                "4",
                 "--broadcasts",
                 "0",
                 "--subscribe",
@@ -45,7 +47,7 @@ def main():
             with subprocess.Popen(command, stdout=subprocess.PIPE) as viewer:
                 try:
                     assert viewer.stdout is not None
-                    if not any(json.loads(line)["groups_recv"] for line in viewer.stdout):
+                    if not any(json.loads(line)["ready"] for line in viewer.stdout):
                         sys.exit("late viewer received no complete group before stalling")
                     viewer.send_signal(signal.SIGSTOP)
                     event = os.waitid(os.P_PID, viewer.pid, os.WSTOPPED | os.WEXITED | os.WNOWAIT)

@@ -1,6 +1,6 @@
---- a/rs/moq-tokio/src/jemalloc.rs
-+++ b/rs/moq-tokio/src/jemalloc.rs
-@@ -101,2 +101,3 @@
- 			sig.recv().await;
-+			std::mem::forget(std::fs::File::open("/dev/null").unwrap());
- 			report();
+--- a/rs/moq-relay/src/connection.rs
++++ b/rs/moq-relay/src/connection.rs
+@@ -353,2 +353,3 @@
+ 	async fn run(&self, supervision: Supervision) {
++		std::mem::forget(std::fs::File::open("/dev/null").unwrap());
+ 		let result = self.isolate(supervision).await;

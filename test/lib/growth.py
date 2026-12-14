@@ -33,16 +33,16 @@ READY = "jemalloc heap profiling"
 # How long a process may take to start answering SIGUSR1.
 READY_SECONDS = 30
 # The steady harness also accepts older binary overrides without task counts.
-HEAP = re.compile(r"jemalloc heap allocated=(\d+) resident=(\d+)(?: tasks=(\d+))?")
-WORKER = re.compile(r"worker tasks live=(\d+)")
+HEAP = re.compile(r"jemalloc heap allocated=(\d+) resident=(\d+)(?: tasks=(\d+))?(?: worker_tasks=(\d+))?")
 # How long a process may take to log its heap after SIGUSR1; it answers on its runtime, so a
 # busy process takes milliseconds.
 ANSWER_SECONDS = 10
 
 
 def heap_lines(text):
-    """The (allocated, resident, tasks) triples a log holds, in order."""
-    return [(int(a), int(r), int(t) if t else None) for a, r, t in HEAP.findall(ANSI.sub("", text))]
+    """Heap bytes and available runtime task counts from each complete report."""
+    fields = ("allocated", "resident", "tasks", "worker_tasks")
+    return [{key: int(v) for key, v in zip(fields, row) if v} for row in HEAP.findall(ANSI.sub("", text))]
 
 
 def proc_fields(path):
@@ -63,7 +63,6 @@ class Process:
             raise SystemExit(f"error: expected label=pid=log, got {spec!r}")
         self.log = Path(log)
         self.offset = 0
-        self.worker = None
         self.pending = ""
 
     def _read_lines(self):
@@ -82,10 +81,6 @@ class Process:
             self.pending = text
             return ""
         complete, self.pending = text.rsplit("\n", 1)
-        # The soak runs exactly one io_uring worker. It logs each change to its
-        # local task count, independently of the shared Tokio runtime.
-        for live in WORKER.findall(ANSI.sub("", complete)):
-            self.worker = int(live)
         return complete + "\n"
 
     def wait_ready(self):
@@ -136,15 +131,11 @@ class Process:
             time.sleep(0.02)
         if len(answers) != 1:
             raise SystemExit(f"error: {self.label} answered {len(answers)} heap reports to one SIGUSR1")
-        allocated, resident, tasks = answers[0]
         return {
             "label": self.label,
             "rss": rss,
             "fds": fds,
-            **({"tasks": tasks} if tasks is not None else {}),
-            **({"worker_tasks": self.worker} if self.worker is not None else {}),
-            "allocated": allocated,
-            "resident": resident,
+            **answers[0],
             "rchar": int(io["rchar"]),
             "wchar": int(io["wchar"]),
         }
