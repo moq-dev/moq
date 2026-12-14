@@ -1,8 +1,8 @@
 import type { Effect } from "@moq/signals";
-import type MoqWatch from "../../element.ts";
+import type { Indicators } from "../indicators.ts";
 
 /** Shows why the relay refused the connection, or the origin the broadcast, in place of the offline notice. */
-export function refusedIndicator(parent: Effect, watch: MoqWatch): HTMLElement {
+export function refusedIndicator(parent: Effect, indicators: Indicators): HTMLElement {
 	const container = document.createElement("div");
 	container.className = "watch-ui__notice watch-ui__refused-indicator";
 	container.setAttribute("role", "status");
@@ -13,18 +13,9 @@ export function refusedIndicator(parent: Effect, watch: MoqWatch): HTMLElement {
 	container.appendChild(text);
 
 	parent.run((effect) => {
-		// A connection that gave up, as on a refused token, explains more than an older
-		// refusal of the broadcast, which no session is asking about any more.
-		const connection = effect.get(watch.connection.error);
-		const broadcast = effect.get(watch.broadcast.out.error);
-		container.style.display = connection || broadcast ? "" : "none";
-		if (connection) {
-			text.textContent = connection.message ? `Could not connect: ${connection.message}` : "Could not connect";
-		} else if (broadcast) {
-			text.textContent = broadcast.message
-				? `This broadcast was refused: ${broadcast.message}`
-				: "This broadcast was refused";
-		}
+		const value = effect.get(indicators)?.refused;
+		container.style.display = value ? "" : "none";
+		if (value) text.textContent = value;
 	});
 
 	return container;

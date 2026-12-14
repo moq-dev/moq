@@ -1,19 +1,33 @@
 import type { Effect, Getter } from "@moq/signals";
 import type MoqWatch from "../../element.ts";
 
-/** The source that speaks for the broadcast: video, or audio when there is no video rendition. */
-export type Primary = {
-	kind: "video" | "audio";
-	catalog: Getter<{ renditions: Record<string, { codec: string }> } | undefined>;
-	/** Why no rendition can be chosen; a `NotSupportedError` means none can be decoded. */
-	error: Getter<Error | undefined>;
+type Source = {
+	pending: Getter<boolean>;
+	out: {
+		catalog: Getter<{ renditions: Record<string, { codec: string }> } | undefined>;
+		available: Getter<Record<string, unknown>>;
+		error: Getter<Error | undefined>;
+	};
 };
 
-/** Pick the {@link Primary} source, tracking the video catalog so the pick follows it. */
-export function primary(effect: Effect, watch: MoqWatch): Primary {
-	// The reachability filter can leave a video section with no renditions, which counts as no video.
+/** A nonempty catalog can have no playable renditions while probes are still running. */
+export function unsupported(effect: Effect, source: Source): boolean {
+	return (
+		Object.keys(effect.get(source.out.catalog)?.renditions ?? {}).length > 0 &&
+		!effect.get(source.pending) &&
+		Object.keys(effect.get(source.out.available)).length === 0
+	);
+}
+
+/** Video speaks for the broadcast unless the reachability filter left no video renditions. */
+export function primary(
+	effect: Effect,
+	watch: Pick<MoqWatch, "video" | "audio">,
+): {
+	kind: "video" | "audio";
+	source: Source;
+} {
 	const video = effect.get(watch.video.source.out.catalog);
-	const hasVideo = Object.keys(video?.renditions ?? {}).length > 0;
-	const { out } = hasVideo ? watch.video.source : watch.audio.source;
-	return { kind: hasVideo ? "video" : "audio", catalog: out.catalog, error: out.error };
+	const kind = Object.keys(video?.renditions ?? {}).length > 0 ? "video" : "audio";
+	return { kind, source: watch[kind].source };
 }
