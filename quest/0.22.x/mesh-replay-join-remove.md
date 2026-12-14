@@ -17,10 +17,6 @@ Decided 2026-12-09 (maintainer, `/quest-import` of [moq-dev/moq#11195](https://g
 
 Public API: none (test harness only). Wire: none.
 
-## Required
-
-- [Enforce post-restoration reachability and fresh-group delivery in mesh-replay](/quest/0.22.0/mesh-replay-recovery-contract.md) - tighten the recovery oracle before expanding dynamic membership events
-
 ## Closes
 
 - [#11195](https://github.com/moq-dev/moq/issues/11195)
