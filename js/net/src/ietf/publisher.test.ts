@@ -3753,8 +3753,11 @@ test("REQUEST_UPDATE accepts delivery timeouts without changing the subscription
 	}
 });
 
-test("TRACK_PROPERTY_FILTER on a subscription update closes with PROTOCOL_VIOLATION", async () => {
-	const fx = fixture(Version.DRAFT_18);
+test.each([
+	["TRACK_PROPERTY_FILTER", Version.DRAFT_18, 0x29],
+	["FILL_PARAMETERS with trailing bytes", Version.DRAFT_22, 0x23],
+] as const)("%s on a subscription update closes with PROTOCOL_VIOLATION", async (_, version, key) => {
+	const fx = fixture(version);
 	const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI }));
 	const client = await Stream.open(fx.pair.client, { version: fx.version });
 	const server = await Stream.accept(fx.pair.server, fx.version);
@@ -3776,7 +3779,7 @@ test("TRACK_PROPERTY_FILTER on a subscription update closes with PROTOCOL_VIOLAT
 	try {
 		expect(await client.reader.u53()).toBe(SubscribeOk.id);
 		await SubscribeOk.decode(client.reader, fx.version);
-		await client.writer.write(new Uint8Array([0x02, 0, 6, 2, 1, 0x29, 2, 0, 0]));
+		await client.writer.write(new Uint8Array([0x02, 0, 6, 2, 1, key, 2, 0, 0]));
 		const failure = await serving;
 		expect(failure).toBeInstanceOf(ProtocolViolation);
 		expect(Number((failure as ProtocolViolation).code)).toBe(0x03);

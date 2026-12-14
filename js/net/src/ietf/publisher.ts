@@ -706,7 +706,7 @@ export class Publisher {
 				await request.ended;
 				return undefined;
 			}
-			let update: { params: Parameters; requestId: bigint };
+			let update: SubscriptionUpdate;
 			try {
 				update = await this.#decodeUpdate(request, framed);
 			} catch (err) {
@@ -715,7 +715,7 @@ export class Publisher {
 				request.close();
 				return undefined;
 			}
-			this.#applyPublished(msg, update.params);
+			this.#applyPublished(msg, update);
 			if (update.params.forward === true) return { requestId: update.requestId };
 			await Message.write(request.writer, RequestOk.id, new RequestOk(), version);
 		}
@@ -725,7 +725,7 @@ export class Publisher {
 	 * Decode a SUBSCRIBE's REQUEST_UPDATE. One this publisher cannot apply is refused on the
 	 * wire, and the thrown {@link UpdateFailed} ends the subscription.
 	 */
-	async #decodeUpdate(request: RequestStream, framed: Framed): Promise<{ params: Parameters; requestId: bigint }> {
+	async #decodeUpdate(request: RequestStream, framed: Framed): Promise<SubscriptionUpdate> {
 		const version = this.#session.version;
 		if (framed.type !== 0x02)
 			throw new ProtocolViolation(`unexpected message on a subscription: 0x${framed.type.toString(16)}`);
@@ -753,7 +753,12 @@ export class Publisher {
 			params.rangeFilters ||
 			[...params.vars.keys()].some((key) => key !== 0x02n && key !== 0x06n && key !== 0x20n && key !== 0x22n);
 		if (unsupported) throw await refused("not_supported", "REQUEST_UPDATE parameters not supported");
-		return { params, requestId };
+		try {
+			const fill = params.fillParameters ? Filter.decodeFill(params.fillParameters, version) : undefined;
+			return { params, requestId, fill };
+		} catch (err) {
+			throw malformed(err, "FILL_PARAMETERS");
+		}
 	}
 
 	async #forward({
@@ -956,9 +961,8 @@ export class Publisher {
 					const applied = Promise.withResolvers<void>();
 					updating = applied.promise;
 					try {
-						const { params, requestId: ownRequestId } = await this.#decodeUpdate(request, framed).catch(
-							decodeFailed,
-						);
+						const update = await this.#decodeUpdate(request, framed).catch(decodeFailed);
+						const { params, requestId: ownRequestId } = update;
 						// update() replaces every option, so carry the rest over as Rust does.
 						if (params.subscriberPriority !== undefined) {
 							const priority = fromWire(params.subscriberPriority);
@@ -969,9 +973,9 @@ export class Publisher {
 						}
 						// A fill holds one cache view. At most this decoded update waits behind
 						// it; request parsing then backpressures any further fill requests.
-						if (params.fillParameters) await filling;
+						if (update.fill) await filling;
 						const snapshot = liveEdge(track, timescale);
-						this.#applyPublished(msg, params);
+						this.#applyPublished(msg, update);
 						const selected =
 							msg.fill && Filter.isDraft20(version)
 								? fillRange(msg.fill, msg.filter, snapshot.largest)
@@ -1506,7 +1510,7 @@ export class Publisher {
 				// may not have, which leaves the standalone fallback in place, as in Rust.
 				if (marked) streams.terminalSent = delivered === true;
 			} catch (err: unknown) {
-				stream.reset(error(err));
+				stream.reset(servedError(error(err)));
 			} finally {
 				// A closed stream may still have data queued behind its FIN, so it keeps
 				// competing at its rank until the stream settles.
@@ -1609,7 +1613,7 @@ export class Publisher {
 			await new Frame({ endOfTrack: true }).encode(stream, header.flags, version, wireObject);
 			stream.close();
 		} catch (err: unknown) {
-			stream.reset(error(err));
+			stream.reset(servedError(error(err)));
 		}
 	}
 
@@ -1685,7 +1689,7 @@ export class Publisher {
 			// A fill never fails the subscription; its own stream carries the failure.
 			const e = error(err);
 			console.debug(`fill failed, resetting its stream: fill=${requestId} error=${reason(e)}`);
-			stream?.reset(e);
+			stream?.reset(servedError(e));
 		} finally {
 			// Ranked until it settles, like a group stream.
 			if (stream) {
@@ -2458,7 +2462,7 @@ export class Publisher {
 		);
 	}
 
-	#applyPublished(msg: Subscribe, params: Parameters) {
+	#applyPublished(msg: Subscribe, { params, fill }: SubscriptionUpdate) {
 		msg.subscriberPriority = params.subscriberPriority ?? msg.subscriberPriority;
 		msg.groupOrder =
 			params.groupOrder === undefined
@@ -2467,13 +2471,7 @@ export class Publisher {
 					? "ascending"
 					: "descending";
 		msg.filter = params.subscriptionFilter ?? msg.filter;
-		try {
-			msg.fill = params.fillParameters
-				? Filter.decodeFill(params.fillParameters, this.#session.version)
-				: undefined;
-		} catch (err) {
-			throw malformed(err, "FILL_PARAMETERS");
-		}
+		msg.fill = fill;
 	}
 
 	/**
@@ -2946,6 +2944,12 @@ function fillRange(fill: Filter.Fill, subscription: Filter.Filter, largest: Loca
 		end,
 	};
 }
+
+type SubscriptionUpdate = {
+	params: Parameters;
+	requestId: bigint;
+	fill: Filter.Fill | undefined;
+};
 
 class UpdateFailed extends Error {
 	constructor() {
