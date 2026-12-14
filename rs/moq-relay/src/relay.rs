@@ -667,6 +667,9 @@ impl Relay {
 		// before it: an unsupported kernel, a refused ring, or a certificate
 		// identity rustls will not load fails here, and reporting ready first would
 		// release the units depending on a relay that is about to exit.
+		#[cfg(all(uring, feature = "jemalloc"))]
+		let worker_metrics = uring.as_ref().map(crate::uring::Workers::metrics);
+
 		#[cfg(uring)]
 		let mut uring = uring
 			.map(|uring| {
@@ -722,7 +725,16 @@ impl Relay {
 			let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
 		}
 
-		#[cfg(feature = "jemalloc")]
+		#[cfg(all(uring, feature = "jemalloc"))]
+		let jemalloc = async move {
+			match worker_metrics {
+				Some(workers) => {
+					moq_tokio::jemalloc::run_with_workers(|| workers.iter().map(|w| w.tasks()).sum()).await
+				}
+				None => moq_tokio::jemalloc::run().await,
+			}
+		};
+		#[cfg(all(not(uring), feature = "jemalloc"))]
 		let jemalloc = moq_tokio::jemalloc::run();
 		#[cfg(not(feature = "jemalloc"))]
 		let jemalloc = std::future::pending::<anyhow::Result<()>>();

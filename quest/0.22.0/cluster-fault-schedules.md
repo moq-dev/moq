@@ -19,7 +19,7 @@ find the bugs scripted tests miss.
 
 - ✅ m4 (rejected: m1): it cannot start before the relay runs on the sim.
 - ✅ The simulated soak lives here (rejected: only the
-  [real-process soak](/quest/0.22.0/relay-soak.md)): after the schedule ends and
+  [real-process soak](/test/soak/README.md)): after the schedule ends and
   the survivors go quiet, every table (routes, announces, sessions, cached
   groups past their age, streams, timers) returns to its baseline. Hours of
   simulated churn cost seconds, and a leak replays from its seed.

@@ -56,6 +56,8 @@ jobs:
             shell: .#rs
           - recipe: rs uring
             shell: .#rs
+          - recipe: test soak
+            shell: .#rs
           - recipe: test drain
             shell: .#default
           - recipe: test json-properties
@@ -149,6 +151,17 @@ jobs:
         env:
           NEXTEST_PROFILE: ci
           CI_STRICT: 1
+      - name: Check relay soak controls still apply
+        if: matrix.recipe == 'test soak'
+        run: git apply --check test/soak/mutations/*.patch
+      - name: Upload relay soak samples
+        if: ${{ always() && steps.test.outcome != 'success' && matrix.recipe == 'test soak' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: relay-soak
+          path: .tmp/harness/soak-*
+          include-hidden-files: true
+          if-no-files-found: error
       - name: Upload the steady run
         # Its samples, heap dumps, and binaries name the stacks that grew (`jeprof --base`).
         if: ${{ always() && steps.test.outcome != 'success' && matrix.recipe == 'test steady' }}
