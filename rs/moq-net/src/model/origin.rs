@@ -7739,7 +7739,7 @@ impl RouteTable {
 	/// winner. Past that front, or at a root no cursor registered with [`Self::add_root`], the
 	/// routes above are scanned and ranked instead. Epochs and closest ways are judged across
 	/// both, since a claim filed at `root` but shown above it is in the same tier, and the same
-	/// claim, as one filed where it is shown. Allocates nothing.
+	/// claim, as one filed where it is shown. Allocates only to scan past a losing first.
 	fn best_at_root<'a>(
 		&'a self,
 		root: &Path,
@@ -7761,11 +7761,25 @@ impl RouteTable {
 		let best_above = match front {
 			Some(entry) => Some(entry),
 			// The winner, if any, ranks past the front, or no cursor keeps one here.
-			None if rooted.is_none_or(|rooted| rooted.unranked > 0) => (self.ancestors(root))
-				.flat_map(|entries| entries.iter().map(move |entry| (entries, entry)))
-				.filter(|(entries, entry)| entry.live() && judge(entries, entry))
-				.map(|(_, entry)| entry)
-				.min_by_key(|entry| Rooted::key(root, entry)),
+			None if rooted.is_none_or(|rooted| rooted.unranked > 0) => {
+				let above = (self.ancestors(root))
+					.flat_map(|entries| entries.iter().map(move |entry| (entries, entry)))
+					.filter(|(_, entry)| entry.live());
+				// The first ranked usually wins, so judge it alone, allocating nothing; past it,
+				// rank them all and judge in order, as the front would.
+				match above.clone().min_by_key(|(_, entry)| Rooted::key(root, entry)) {
+					None => None,
+					Some((entries, entry)) if judge(entries, entry) => Some(entry),
+					Some(_) => {
+						let mut above: Vec<_> = above
+							.map(|(entries, entry)| (Rooted::key(root, entry), entries, entry))
+							.collect();
+						above.sort_unstable_by_key(|(key, ..)| *key);
+						(above.into_iter().skip(1))
+							.find_map(|(_, entries, entry)| judge(entries, entry).then_some(entry))
+					}
+				}
+			}
 			None => None,
 		};
 		// A route at the root that loses to one above, superseded or standing by, supersedes
