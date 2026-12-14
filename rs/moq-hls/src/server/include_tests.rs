@@ -580,6 +580,15 @@ async fn includes_take_the_roots_grid_and_denied_ones_are_not_advertised() {
 	let prefixes = moq_net::Prefixes::from("room/live".parse::<moq_net::Prefix>().unwrap());
 	let denied = Server::new(origin.consume().scope("", &prefixes).unwrap(), Default::default());
 	master(&denied, "include/", false).await;
+	for (viewer, expected) in [(&server, vec![&child, &root]), (&denied, vec![&root])] {
+		let broadcaster = viewer.broadcaster("room/live").await.unwrap();
+		let (_, sources) = broadcaster.master_playlist_with_sources(None);
+		assert!(sources.is_shareable());
+		assert_eq!(sources.len(), expected.len());
+		assert!(sources.clone().into_iter().eq((&sources).into_iter().cloned()));
+		let ids: Vec<_> = sources.iter().map(|source| source.identity.as_ref().unwrap()).collect();
+		assert_eq!(ids, expected);
+	}
 	for resource in ["media.m3u8", "init.abcd.mp4", "seg/abcd.0.m4s"] {
 		assert_eq!(
 			request(
@@ -671,4 +680,50 @@ async fn a_named_server_lists_no_minted_include() {
 	master(&named, &format!("@{root_url}/video/same"), true).await;
 	kio::clock::sleep(Duration::from_secs(1)).await;
 	master(&named, "include/", false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn included_resources_name_both_catalog_and_referenced_media() {
+	let origin = moq_tokio::origin::spawn();
+	let root = Identity::random();
+	let child = Identity::random();
+	let media = Identity::random();
+	let _parent = publish(&origin, "room/live", &root, &parent_catalog());
+	let mut value = catalog();
+	value.video.renditions.get_mut("same").unwrap().broadcast = Some(moq_net::path::Relative::new("./other").unwrap());
+	let _include = publish(&origin, "room/ladder", &child, &value);
+	let other = publish(&origin, "room/other", &media, &catalog());
+	frames(&other.video, 0);
+	let server = Server::new(origin.consume(), Default::default());
+	let base = format!(
+		"/room/live/@{}/include/rung%2Fa/video/same/@{}",
+		crate::export::token(&root),
+		crate::export::token(&child)
+	);
+	let get = async |resource: &str| {
+		let uri = format!("{base}/{resource}");
+		let response = server
+			.router()
+			.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+			.await
+			.unwrap();
+		assert_eq!(response.status(), StatusCode::OK, "{resource}");
+		let sources = response.extensions().get::<crate::export::Sources>().unwrap();
+		assert!(
+			sources
+				.iter()
+				.map(|s| s.identity.as_ref())
+				.eq([Some(&child), Some(&media)]),
+			"{resource}: {sources:?}"
+		);
+		axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()
+	};
+	let playlist = String::from_utf8(get("media.m3u8").await.to_vec()).unwrap();
+	let init = playlist
+		.lines()
+		.find_map(|line| line.strip_prefix("#EXT-X-MAP:URI=\""))
+		.unwrap()
+		.trim_end_matches('"');
+	get(init).await;
+	get(playlist.lines().find(|line| line.starts_with("seg/")).unwrap()).await;
 }

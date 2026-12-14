@@ -84,6 +84,80 @@ pub use route::{Include, Resource, Route};
 const CATALOG_RETRY_MIN: Duration = Duration::from_millis(250);
 const CATALOG_RETRY_MAX: Duration = Duration::from_secs(5);
 
+/// One bound broadcast, stable across route changes that continue the same stream.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[non_exhaustive]
+pub struct Source {
+	/// Path relative to the resolving origin.
+	pub path: moq_net::Path,
+	/// Stream identity, absent for a standalone broadcast. Do not share anonymous cache entries.
+	pub identity: Option<moq_net::Identity>,
+}
+
+impl Source {
+	fn new(info: &moq_net::broadcast::Info) -> Self {
+		Self {
+			path: info.path.clone(),
+			identity: info.identity.clone(),
+		}
+	}
+}
+
+/// Distinct broadcasts supplying a resource, ordered by path and stream identity.
+///
+/// Masters and DASH manifests name the root catalog and the sources of visible variants.
+/// A media playlist names the owners of its listed segments, or its binding when ended
+/// without segments. Included resources also name the included catalog. A catalog-only
+/// init can name the catalog before its media resolves.
+///
+/// Share a cache entry only when [`is_shareable`](Self::is_shareable) and after authorizing
+/// the route and every source. Key playlists and manifests on the query too, since child
+/// URLs carry it. Omitted variants leave no trace here. Never serve a restricted viewer's
+/// filtered master or manifest to a viewer with broader grants.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct Sources(std::collections::BTreeSet<Source>);
+
+impl Sources {
+	/// Number of distinct bindings.
+	pub fn len(&self) -> usize {
+		self.0.len()
+	}
+
+	/// Whether the resource has no known bindings.
+	pub fn is_empty(&self) -> bool {
+		self.0.is_empty()
+	}
+
+	/// Whether at least one source is known and all have stream identities.
+	/// Callers must still check authorization and variant visibility.
+	pub fn is_shareable(&self) -> bool {
+		!self.is_empty() && self.iter().all(|source| source.identity.is_some())
+	}
+
+	/// Distinct sources in path and identity order.
+	pub fn iter(&self) -> impl ExactSizeIterator<Item = &Source> {
+		self.0.iter()
+	}
+}
+
+impl IntoIterator for Sources {
+	type Item = Source;
+	type IntoIter = std::collections::btree_set::IntoIter<Source>;
+
+	fn into_iter(self) -> Self::IntoIter {
+		self.0.into_iter()
+	}
+}
+
+impl<'a> IntoIterator for &'a Sources {
+	type Item = &'a Source;
+	type IntoIter = std::collections::btree_set::Iter<'a, Source>;
+
+	fn into_iter(self) -> Self::IntoIter {
+		self.0.iter()
+	}
+}
+
 /// Export tuning shared across renditions.
 ///
 /// Construct via [`Config::default`] and set the fields you need, so new options
@@ -427,18 +501,28 @@ impl Broadcaster {
 	/// so an early render may list audio alone, or nothing at all. A disabled rendition (catalog `enabled: false`) is left out until
 	/// it re-enables, while its media playlist keeps serving.
 	pub fn master_playlist(&self, query: Option<&str>) -> String {
-		let (video, audio) = self.variants(query);
-		master::render(&video, &audio)
+		self.master_playlist_with_sources(query).0
 	}
 
-	/// The variants [`master_playlist`](Self::master_playlist) lists.
-	pub(crate) fn variants(&self, query: Option<&str>) -> (Vec<master::VideoVariant>, Vec<master::AudioVariant>) {
+	/// [`master_playlist`](Self::master_playlist) with the catalogs and media its variants use.
+	pub(crate) fn master_playlist_with_sources(&self, query: Option<&str>) -> (String, Sources) {
+		let (video, audio, sources) = self.variants(query);
+		(master::render(&video, &audio), sources)
+	}
+
+	/// The variants [`master_playlist`](Self::master_playlist) lists and their sources.
+	pub(crate) fn variants(
+		&self,
+		query: Option<&str>,
+	) -> (Vec<master::VideoVariant>, Vec<master::AudioVariant>, Sources) {
+		let mut sources = Sources([Source::new(self.broadcast.info())].into());
 		let mut video = Vec::new();
 		let mut audio = Vec::new();
 		for rendition in self.renditions.snapshot() {
 			if !rendition.is_enabled() || !rendition.is_advertised() {
 				continue;
 			}
+			rendition.add_sources(&mut sources);
 			match rendition.kind {
 				Kind::Video => video.push(master::VideoVariant {
 					uri: master::rendition_uri(&self.token, Kind::Video, &rendition.name, query),
@@ -456,11 +540,11 @@ impl Broadcaster {
 			}
 		}
 		if let Some(include) = &self.include {
-			let (extra_video, extra_audio) = include.variants(&self.token, query);
+			let (extra_video, extra_audio) = include.variants(&self.token, query, &mut sources);
 			video.extend(extra_video);
 			audio.extend(extra_audio);
 		}
-		(video, audio)
+		(video, audio, sources)
 	}
 
 	/// The include rendition `at` names, once the catalog is read.
@@ -498,6 +582,12 @@ impl Broadcaster {
 	/// than turning a truncated presentation `static`. A rendition whose own media track failed is
 	/// left out instead, and its [`Rendition`] listings fail.
 	pub fn manifest(&self, query: Option<&str>) -> crate::Result<Option<String>> {
+		Ok(self.manifest_with_sources(query)?.map(|(body, _)| body))
+	}
+
+	/// The manifest and the bindings of representations with a rendered timeline.
+	pub(crate) fn manifest_with_sources(&self, query: Option<&str>) -> crate::Result<Option<(String, Sources)>> {
+		let mut sources = Sources([Source::new(self.broadcast.info())].into());
 		if let Some(err) = self.renditions.failure() {
 			return Err(err);
 		}
@@ -535,6 +625,10 @@ impl Broadcaster {
 				}
 				Err(err) => return Err(err),
 			};
+			// The MPD renderer omits empty timelines, even when their init is ready.
+			if representation.as_ref().is_some_and(|rep| !rep.segments.is_empty()) {
+				rendition.add_sources(&mut sources);
+			}
 			match rendition.kind {
 				Kind::Video => video.extend(representation),
 				Kind::Audio => audio.extend(representation),
@@ -560,7 +654,7 @@ impl Broadcaster {
 			}
 		}
 
-		Ok(Some(mpd::render_manifest(
+		let body = mpd::render_manifest(
 			&mpd::Manifest {
 				identity: self.token.clone(),
 				availability_start,
@@ -571,7 +665,8 @@ impl Broadcaster {
 				audio,
 			},
 			query,
-		)))
+		);
+		Ok(Some((body, sources)))
 	}
 
 	/// Build video inits until one enabled video rendition is listable, or none is left that
@@ -3766,6 +3861,94 @@ mod tests {
 				.unwrap();
 			let track = write_routed_media(&mut media.broadcast().clone(), payload, start_micros);
 			(media, track)
+		}
+	}
+
+	#[test]
+	fn cache_keys_require_known_identities() {
+		let mut sources = Sources::default();
+		assert!(sources.is_empty());
+		assert!(!sources.is_shareable());
+		let mut source = Source {
+			path: moq_net::Path::from_static("live"),
+			identity: Some(moq_net::Identity::random()),
+		};
+		sources.0.insert(source.clone());
+		assert!(sources.is_shareable());
+		let hashed = std::collections::HashSet::from([sources.clone()]);
+		let ordered = std::collections::BTreeSet::from([sources.clone()]);
+		assert!(hashed.contains(&sources));
+		assert!(ordered.contains(&sources));
+		source.identity = None;
+		sources.0.insert(source);
+		assert!(!sources.is_shareable());
+		assert!(!hashed.contains(&sources));
+		assert!(!ordered.contains(&sources));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn catalog_init_precedes_the_sibling_binding() {
+		let test = Sibling::new().await;
+		let (_set, rendition) = export(&test.upstream, &test.config);
+		assert!(rendition.poll_resolved(&kio::Waiter::noop()).is_pending());
+		let hash = rendition.representation().unwrap().unwrap().init;
+		let (_, sources) = rendition.init_with_sources(&hash).await.unwrap().unwrap();
+		assert_eq!(sources.0, [Source::new(test.upstream.broadcast().info())].into());
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn empty_ended_playlist_names_its_binding() {
+		let test = Sibling::new().await;
+		let (_set, rendition) = export(&test.upstream, &video_config());
+		rendition.end();
+		let (body, sources) = rendition.media_playlist_with_sources(None).unwrap().unwrap();
+		assert!(body.contains("#EXT-X-ENDLIST"));
+		assert!(!body.contains("#EXTINF"));
+		assert_eq!(sources.0, [Source::new(test.upstream.broadcast().info())].into());
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn sources_follow_the_listed_rows_across_publisher_replacement() {
+		let mut test = Sibling::new().await;
+		let (old, track) = test.media(b"old publisher", 0);
+		let _old_track = track.finish().unwrap();
+		old.announce().unwrap();
+		let (set, previous) = export(&test.upstream, &test.config);
+		until_finished(&previous).await;
+		let first = Source::new(crate::resolved(&test.origin, "media").await.broadcast().info());
+		assert_eq!(first.path.as_str(), "media");
+		let (_, sources) = previous.playlist_with_sources(None).await.unwrap().unwrap();
+		assert_eq!(sources.0, [first.clone()].into());
+
+		// A fresh catalog at the media path lists its new publisher's local track.
+		old.broadcast().close();
+		let (new, track) = test.media(b"new publisher", 6_000_000);
+		let _new_track = track.finish().unwrap();
+		new.announce().unwrap();
+		let local = crate::resolved(&test.origin, "media").await;
+		let second = Source::new(local.settle().info());
+		assert_eq!(first.path, second.path);
+		assert_ne!(first.identity, second.identity);
+		let mut catalog = joined();
+		catalog.video.renditions.insert("video0".into(), video_config());
+		set.sync(&local, &catalog);
+		let current = set.get(Kind::Video, "video0").unwrap();
+		until_finished(&current).await;
+		let (body, sources) = current.media_playlist_with_sources(None).unwrap().unwrap();
+		assert_eq!(sources.0, [first.clone(), second.clone()].into());
+		for (owner, number, source, payload) in [
+			(&previous, 0, first, b"old publisher"),
+			(&current, 3, second, b"new publisher"),
+		] {
+			assert!(body.contains(&format!("seg/{}.{number}.m4s", owner.tag())), "{body}");
+			let id = segments::Id {
+				generation: None,
+				tag: owner.tag().into(),
+				at: segments::At::Sequence(number),
+			};
+			let (bytes, sources) = current.segment_with_sources(&id).await.unwrap().unwrap();
+			assert!(contains(&bytes, payload));
+			assert_eq!(sources.0, [source].into());
 		}
 	}
 
