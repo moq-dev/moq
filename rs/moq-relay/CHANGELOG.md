@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- WebSocket sessions now accept capped grants and enforce publish and subscribe rates on the upgraded stream, including changes at revalidation. HTTP `/fetch` and `/announced` still refuse capped grants.
 - `Cluster::scope` returns a `cluster::Admitted` for a session the embedder accepts on its own transport, under a lease from `Auth::admit` or `Lease::new`. `Admitted::serve(handshake, registration)` runs it as the relay runs its own accepted sessions: it refuses a dial of the relay itself, applies the session's origins, stats, and limits, clears any origin the `moq_net::Server` set for a direction the session was not admitted for, counts it in the drain, abandons a SETUP reply still pending at the drain deadline, and supervises it. `Admitted::limits` reports its limits.
 - `Cluster::peer_link(Link)` returns the origin handles, session limits, stats, and drain count of a cluster peer link the embedder dials on its own transport, and `PeerLink::drain` drains its session as the relay drains the links it dials. The relay's own dials take theirs from the same place.
 - An embedder that accepts sessions on a transport of its own builds the request with `Auth::request(Transport::Embedded, ..)` and sets `identity` to the peer that transport verified; `Auth::admit` hands both to the auth server or an in-process `Admission` unchanged. `Accepted::with_identity` reports one for a session handed to `Connection::accepted`, and `GET /sessions` lists and filters on it once the connection is built with `with_sessions(relay.sessions().clone())`; `Connection::accepted` does not register a session otherwise.
@@ -24,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `test_config()` returns the `Config` that `test_relay()` starts, and `TestRelay::start(Config)` starts a relay from it, so a test can enable stats and read them through `Relay::stats` without hand-building a relay.
-- QUIC and WebTransport sessions on the tokio and io_uring listeners enforce a grant's bitrate caps: a `publish` cap paces what the relay receives and a `subscribe` cap what it sends. Unions take the highest cap and an uncapped grant lifts it; a re-checked cap reaches the live session. WebSocket sessions enforce the same caps on the upgraded byte stream. HTTP `/fetch` and `/announced` refuse capped grants. Every QUIC session starts with only the SETUP's flow-control credit, opened once admitted.
+- QUIC and WebTransport sessions on the tokio and io_uring listeners enforce a grant's bitrate caps: a `publish` cap paces what the relay receives and a `subscribe` cap what it sends. Unions take the highest cap and an uncapped grant lifts it; a re-checked cap reaches the live session. WebSocket and HTTP refuse a capped grant at connect, in band, and at revalidation. Every QUIC session starts with only the SETUP's flow-control credit, opened once admitted.
 
 ### Changed
 

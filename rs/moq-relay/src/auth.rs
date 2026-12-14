@@ -496,15 +496,6 @@ impl Lease {
 		&self.token
 	}
 
-	/// QMux takes the same window limits as QUIC but refuses rate limits.
-	/// The upgraded stream already holds those through its shared handles.
-	pub(crate) fn quic_caps(&self) -> Caps {
-		match self.pacer {
-			Some(Pacer::Gateway(_)) => Caps::default(),
-			_ => self.caps(),
-		}
-	}
-
 	/// The caps the connection is held to: the union of its live credentials once
 	/// [prepared](Self::preparing), which the connection applies before answering SETUP.
 	pub(crate) fn caps(&self) -> Caps {

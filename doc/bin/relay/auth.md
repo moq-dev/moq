@@ -309,7 +309,11 @@ Older relays refuse a capped role.
 
 QUIC and WebTransport count QUIC overhead and retransmissions. WebSocket counts bytes on
 the upgraded stream, including framing but excluding TLS and TCP overhead.
-TCP can queue more bytes before the publisher feels backpressure.
+Pacing starts at admission. Bytes already buffered during SETUP do not
+count toward the burst. TCP can queue more bytes before the publisher
+feels backpressure. On Linux, setting the send buffer disables autotuning.
+Lifting the cap requests the system maximum, so the kernel buffer limit
+can still constrain throughput on long paths.
 `tls://`, plaintext qmux over TCP, Unix sockets and HTTP `/fetch` and
 `/announced` refuse capped grants.
 

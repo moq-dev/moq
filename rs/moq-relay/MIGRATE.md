@@ -10,7 +10,7 @@ Rolling a cluster across a release also follows the [upgrade guide](https://moq.
 `auth::Granted::{publish, subscribe}` are `moq_auth::Access`, a prefix set (`path`) and an optional `rate` cap, instead of `moq_auth::Patterns`.
 Public rules (`--auth-public`, `--auth-public-publish`, `--auth-public-subscribe`, TOML `public*`) refuse a wildcard at startup: write `anon/**` as `anon`, and `**` as the empty prefix `""`.
 A token or auth-server grant naming `foo/**` or `**` still reads as that prefix.
-A grant may cap a role's bitrate. A QUIC session holds the connection to it through its pacer; a session over any other transport is refused a capped grant rather than served past it.
+A grant may [cap a role's bitrate](https://moq.dev/bin/relay/auth#bitrate-caps). QUIC enforces caps from 0.22.0. Upgrade past 0.22.0 before issuing capped grants over WebSocket, which paces the upgraded stream.
 
 ### Only a cluster link lists hidden routes ([#9055](https://github.com/moq-dev/moq/pull/9055), [#8933](https://github.com/moq-dev/moq/pull/8933))
 

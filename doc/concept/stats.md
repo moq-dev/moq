@@ -593,10 +593,10 @@ They never start a session. `expired` counts a verified credential that expired
 before admission. An auth-server or embedded refusal can name a root from a
 verified credential and an optional tier; that root is the refusal's stats label,
 with an absent tier using the default. A session granted a bitrate cap its transport
-cannot enforce, such as on WebSocket, counts as `forbidden` under the grant's own
+cannot enforce, such as on plaintext QMux over TCP, counts as `forbidden` under the grant's own
 label and tier; a gateway embedder gets the same label and tier on
 `auth::Error::Unenforced` to count itself. A cap added to an already-admitted
-session ends that session instead. A refusal
+session ends it only if the transport cannot enforce the cap. A refusal
 without a verified root counts under the empty label, never the dialed path. An embedder can also count a refusal
 with `stats::Handle::refuse`, under the label and tier it resolved. Older readers
 ignore `expired`; newer readers default a missing counter to zero.
