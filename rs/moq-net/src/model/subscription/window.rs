@@ -464,7 +464,7 @@ pub(in crate::model) struct Window {
 	/// their ranges: see [`Span::layer`].
 	layers: BTreeMap<Duration, Cover>,
 	/// Each non-empty range placed, by key.
-	spans: BTreeMap<u64, Span>,
+	spans: crate::util::ById<Span>,
 	/// The ranges waiting on a first group, by key: a live join with nothing to reach back
 	/// from. Everything is in range meanwhile.
 	pending: BTreeSet<u64>,
@@ -579,7 +579,7 @@ impl Window {
 			budgets: BTreeMap::new(),
 			histories: 0,
 			layers: BTreeMap::new(),
-			spans: BTreeMap::new(),
+			spans: Default::default(),
 			pending: BTreeSet::new(),
 			looking: BTreeSet::new(),
 			waiting: BTreeSet::new(),
@@ -828,7 +828,7 @@ impl Window {
 			return Budget::Uniform(widest);
 		}
 		let mut layers: BTreeMap<Duration, Cover> = BTreeMap::new();
-		for (key, span) in &self.spans {
+		for (key, span) in self.spans.iter() {
 			if let (Some(run), Some(range)) = (&span.layer, ranges.get(key)) {
 				layers.entry(range.budget()).or_default().add(run.clone(), 1);
 			}
@@ -1331,7 +1331,7 @@ impl Window {
 	fn place(&mut self, latest: Option<u64>, holdings: &impl Holdings) {
 		// A live join still waiting keeps the answers it may take.
 		self.reaching.clear();
-		self.spans.clear();
+		self.spans = Default::default();
 		self.pending.clear();
 		self.looking.clear();
 		self.waiting.clear();

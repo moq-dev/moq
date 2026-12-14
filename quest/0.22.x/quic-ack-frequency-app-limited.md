@@ -25,7 +25,3 @@ Check the benefit on live traffic. Chromium 156.0.8078.4 advertised no `min_ack_
 - Maintainer: How should kuic reduce ACKs on application-limited streams while preserving the initial feedback that long paths need?
   - Defer the first request through initial window growth, then use sustained application-limited delivery to permit adaptation (Recommended) - verify the cold-start deadlines and probe response before changing the gate
   - Keep Startup dense throughout - avoids changing discovery and gives up savings on sustained application-limited transfers
-
-## Related
-
-- [Reduce ACK packet count with configurable max_ack_delay and tail-room piggybacking](/quest/0.22.x/quic-ack-packing-and-pto-duplication.md) - cuts standalone ACKs sent by the local receiver

@@ -681,7 +681,8 @@ impl Consumer {
 				mirrored,
 				revision,
 				generation: None,
-				copies: Vec::new(),
+				// A reader normally follows just one route. Each spare slot holds an entire copy.
+				copies: Vec::with_capacity(1),
 				newest: None,
 				skipped: RangeSet::new(),
 				resumed: None,
@@ -690,6 +691,7 @@ impl Consumer {
 				groups: (0, None),
 				capped: kio::WaiterList::new(),
 				groups_read: false,
+				live: Arc::default(),
 				out: Vec::new(),
 				drops: RangeMap::new(),
 				received: RangeSet::new(),
@@ -828,7 +830,7 @@ mod reader;
 mod recover;
 mod subscriber;
 
-use copy::{Below, Copy, Retain, Retains, Span, Sub, copy_failed, raised, route_lost};
+use copy::{Below, Copy, Retain, Retains, Serving, Span, Sub, copy_failed, raised, route_lost};
 pub(super) use fetch::Fetching;
 use fold::{AskedRange, Fold, Mirrored, asked, mirrored_window, split, widens};
 #[cfg(test)]

@@ -2917,8 +2917,8 @@ pub extern "C" fn moq_origin_follow_cancel(task: u32) -> i32 {
 	})
 }
 
-/// Request a broadcast from an origin by path, resolving one publisher identity as soon as it
-/// can be served.
+/// Request a broadcast from an origin by path, resolving one publisher identity.
+/// Unless pinned, the request waits for covering sessions' initial announcements.
 ///
 /// Owns discovery of the path and retries route churn while resolving one publisher identity.
 /// It fails as unroutable once discovery has synced without a covering route, including a

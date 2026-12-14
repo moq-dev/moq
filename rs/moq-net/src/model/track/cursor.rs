@@ -2342,13 +2342,15 @@ impl Cursor {
 		std::mem::take(&mut self.stale)
 	}
 
-	/// The lowest group at or above `from` this read holds unread that `delivered` lacks, past
-	/// any one stale even at the track's max age bound, judged within this read's own window
-	/// and cap: no budget reads one stale there.
+	/// The lowest group at or above `from` this read holds unread, or skipped as stale under a
+	/// budget a wider one reads again, that `delivered` lacks, past any one stale even at the
+	/// track's max age bound, judged within this read's own window and cap: no budget reads one
+	/// stale there.
 	///
 	/// Takes in what arrived since the read last looked first, which it owes as a poll would:
-	/// nothing polls a copy past its reader's budget, yet a widened budget reads the groups
-	/// that landed on it meanwhile. Each arrival is taken in once, however often this asks.
+	/// a widened budget reads the groups that landed on a copy while nothing polled it, as it
+	/// does those a poll under its reader's narrower budget skipped. Each arrival is taken in
+	/// once, however often this asks.
 	pub(super) fn lowest_owed(&mut self, mut from: u64, delivered: &Delivered) -> Option<u64> {
 		self.take_arrivals();
 		let Poll::Ready(Ok(drift)) = self.poll_drift(&self.servable, &kio::Waiter::noop()) else {
@@ -2357,19 +2359,20 @@ impl Cursor {
 		let bound = drift.bound.unwrap_or(Duration::MAX);
 		let state = self.state.read();
 		let mut judge = Judge::new(&state, &drift.edge);
-		while let Some(group) = self.lowest_unread_in(&state, from) {
+		loop {
+			let unread = self.lowest_unread_in(&state, from).map(|group| group.start);
+			let key = unread.into_iter().chain(self.record.skipped.next_from(from)).min()?;
 			// Past the whole run handed out, not each group held in it: a copy replaced
 			// mid-run holds many the serving copy delivered.
-			if delivered.contains(group.start) {
-				from = delivered.gaps(group.start..u64::MAX).next()?.start;
+			if delivered.contains(key) {
+				from = delivered.gaps(key..u64::MAX).next()?.start;
 				continue;
 			}
-			if !judge.is_stale(group.start, bound) {
-				return Some(group.start);
+			if !judge.is_stale(key, bound) {
+				return Some(key);
 			}
-			from = group.start.checked_add(1)?;
+			from = key.checked_add(1)?;
 		}
-		None
 	}
 
 	/// Owe what arrived since the last look; see [`Self::owe_arrivals`], whose answer this
