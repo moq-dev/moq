@@ -104,6 +104,10 @@ const CONTENDED: [(usize, usize); 9] = [
 	(1_024, 240),
 ];
 
+/// `(duplicates, subscribers)` shapes for the contended benches that vary where cursors are
+/// rooted or who the routes serve: few and many routes, against one cursor and a fleet's.
+const SPREAD: [(usize, usize); 4] = [(30, 1), (1_024, 1), (30, 60), (1_024, 60)];
+
 /// [`SHAPES`], named `<publishers>p_<subscribers>s`.
 fn shapes() -> Vec<Case<(usize, usize)>> {
 	cases(SHAPES, |(p, s)| format!("{p}p_{s}s"))
@@ -664,6 +668,11 @@ fn contended() -> Vec<Case<(usize, usize)>> {
 	cases(CONTENDED, |(d, s)| format!("{d}d_{s}s"))
 }
 
+/// [`SPREAD`], named `<duplicates>d_<subscribers>s`.
+fn spread() -> Vec<Case<(usize, usize)>> {
+	cases(SPREAD, |(d, s)| format!("{d}d_{s}s"))
+}
+
 /// `duplicates` peer routes at [`PATH`], and `subscribers` cursors watching it.
 struct Duplicate {
 	cursors: Vec<origin::Routes>,
@@ -672,19 +681,40 @@ struct Duplicate {
 	_driver: origin::Driver,
 	producer: origin::Producer,
 	duplicates: usize,
+	/// The one identity every route serves, if they share one.
+	identity: Option<Identity>,
+}
+
+/// Where a [`Duplicate`]'s cursors are rooted.
+#[derive(Clone, Copy)]
+enum Roots {
+	/// At the table root, which ranks the routes at [`PATH`] in its node's own ranking.
+	Table,
+	/// All at one path beneath [`PATH`], which shows the routes there at its root.
+	Below,
+	/// Each at its own path beneath [`PATH`], as viewers of a pool's paths are.
+	Apart,
 }
 
 fn duplicated(case: Case<(usize, usize)>) -> Duplicate {
-	duplicate(case, "")
+	duplicate(case, Roots::Table, None)
 }
 
-/// [`duplicated`], with each cursor rooted beneath [`PATH`], which shows the routes there at
-/// its root.
 fn duplicated_below(case: Case<(usize, usize)>) -> Duplicate {
-	duplicate(case, &format!("{PATH}/job"))
+	duplicate(case, Roots::Below, None)
 }
 
-fn duplicate(case: Case<(usize, usize)>, root: &str) -> Duplicate {
+fn duplicated_apart(case: Case<(usize, usize)>) -> Duplicate {
+	duplicate(case, Roots::Apart, None)
+}
+
+/// [`duplicated_below`], with every route serving one identity, as a mesh reaches one claim
+/// through each of its neighbors.
+fn duplicated_shared(case: Case<(usize, usize)>) -> Duplicate {
+	duplicate(case, Roots::Below, Some(Identity::random()))
+}
+
+fn duplicate(case: Case<(usize, usize)>, roots: Roots, identity: Option<Identity>) -> Duplicate {
 	let (duplicates, subscribers) = case.of;
 	// No hold, so a call times the ranking rather than the origin batching it.
 	let config = origin::Config::default().with_update_hold(Duration::ZERO);
@@ -697,14 +727,23 @@ fn duplicate(case: Case<(usize, usize)>, root: &str) -> Duplicate {
 			moq_net::fuzz::requests_route(
 				&producer,
 				moq_net::Path::new(PATH).unwrap(),
-				peer_route(peer as u64, INCUMBENT_COST),
+				peer_identity(peer as u64, INCUMBENT_COST, identity.clone()),
 			)
 			.unwrap()
 		})
 		.collect();
-	let rooted = consumer.scope(root, &Prefixes::all()).unwrap();
+	let rooted = |root: String| {
+		(consumer.scope(&root, &Prefixes::all()).unwrap())
+			.with_hidden(true)
+			.covering()
+			.routes()
+	};
 	let mut cursors: Vec<origin::Routes> = (0..subscribers)
-		.map(|_| rooted.clone().with_hidden(true).covering().routes())
+		.map(|i| match roots {
+			Roots::Table => consumer.clone().with_hidden(true).routes(),
+			Roots::Below => rooted(format!("{PATH}/job")),
+			Roots::Apart => rooted(format!("{PATH}/job{i}")),
+		})
 		.collect();
 	for cursor in &mut cursors {
 		while cursor.next().now_or_never().flatten().is_some() {}
@@ -716,6 +755,7 @@ fn duplicate(case: Case<(usize, usize)>, root: &str) -> Duplicate {
 		_driver: driver,
 		producer,
 		duplicates,
+		identity,
 	}
 }
 
@@ -737,7 +777,11 @@ fn announce_duplicate(duplicate: &mut Duplicate) {
 	let handle = moq_net::fuzz::requests_route(
 		&duplicate.producer,
 		moq_net::Path::new(PATH).unwrap(),
-		peer_route(duplicate.duplicates as u64 + 1, INCUMBENT_COST - 1),
+		peer_identity(
+			duplicate.duplicates as u64 + 1,
+			INCUMBENT_COST - 1,
+			duplicate.identity.clone(),
+		),
 	)
 	.unwrap();
 	for cursor in &mut duplicate.cursors {
@@ -753,6 +797,20 @@ fn announce_duplicate(duplicate: &mut Duplicate) {
 /// path of a pool that claims its prefix: each cursor ranks the routes there at its root.
 #[bench(args = contended(), setup = duplicated_below)]
 fn announce_duplicate_below(duplicate: &mut Duplicate) {
+	announce_duplicate(duplicate);
+}
+
+/// [`announce_duplicate_below`] with each cursor rooted at its own path, so no two share
+/// what they rank at their roots.
+#[bench(args = spread(), setup = duplicated_apart)]
+fn announce_duplicate_apart(duplicate: &mut Duplicate) {
+	announce_duplicate(duplicate);
+}
+
+/// [`announce_duplicate_below`] with every route, the arrival too, serving one identity, so
+/// each judges its epoch and closest way among all the others.
+#[bench(args = spread(), setup = duplicated_shared)]
+fn announce_duplicate_shared(duplicate: &mut Duplicate) {
 	announce_duplicate(duplicate);
 }
 
