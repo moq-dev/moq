@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Keep benchmark builds together while unrelated Nightly workloads run independently.
+# Keep benchmark builds together while unrelated weekly workloads run independently.
 set -euo pipefail
 
 usage='usage: just gh nightly rust-test|rust-test-apps|rust-bench|rust-session|rust-track|rust-shared|rust-relay|rust-extra|rust-standalone|rust-uring|js|bindings'
@@ -32,7 +32,7 @@ if [[ -n ${BENCH_BASE:-} ]]; then
         BENCH_BASE=$(bash "$(dirname "${BASH_SOURCE[0]}")/previous-nightly.sh") || exit 1
     fi
     if [[ ${GITHUB_ACTIONS:-} == true ]]; then
-        # Nightly builds and runs the base in a job holding `id-token: write`, whose OIDC token
+        # Weekly builds and runs the base in a job holding `id-token: write`, whose OIDC token
         # Kixel Quest's cache exchanges trust for a protected-`main` run, so only main's reviewed
         # history may run there. Its full checkout already holds that history, so the base
         # resolves without a fetch, which a crafted refspec could aim at origin/main itself.
@@ -240,7 +240,7 @@ case "$1" in
         ;;
     # The binding benchmark's runners at a token budget, so they keep working at this
     # commit; rust2's `just bench-ffi` measures them at its pinned moq revision. Swift
-    # runs on macOS in the Platform workflow.
+    # runs on macOS in a separate Weekly job.
     bindings)
         export MOQ_BENCH_SECONDS=0.05
         MOQ_BENCH_DIR=${BENCH_RESULTS:-$(git rev-parse --show-toplevel)/target/bench/nightly/bindings}

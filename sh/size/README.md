@@ -11,7 +11,8 @@ date and commit. Download those runs' `nightly-size-history` artifacts for
 `sizes.json` and JS metafiles before rebuilding: the release sizes are actual
 uploaded archives, and a local build on another platform is not a replacement.
 
-Shipping sizes reads the triggering Nightly run, so the sizes are the shipping artifacts for every
+Shipping sizes skips runs with failed release producers. It reads the triggering
+Nightly run, so the sizes are the shipping artifacts for every
 release target, Linux `x86_64` and `aarch64` included, without rebuilding them. Any
 retained run works locally too. Each release job's `Build` step durations are
 recorded and summarized but never compared, since hosted build time is noisy.

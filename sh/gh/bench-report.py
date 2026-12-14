@@ -333,7 +333,7 @@ def video_quality(directory):
 
 
 def completed(directory):
-    """Each nightly source that succeeded, as its name, its checked entries, and its paired comparison or None."""
+    """Yield each successful source, its measurements, any paired comparison and any external origin."""
     for source in sorted(directory.glob("bench-*")):
         # Other nightly artifacts share the prefix; only a recorded outcome marks a chart source.
         status = source / "outcome.json"
@@ -362,11 +362,11 @@ def completed(directory):
 
 def prepare(directory, output):
     """Validate every completed source into one night's report.json and its paired comparisons."""
-    entries, comparisons, imported = [], {}, []
+    entries, comparisons, imported = [], {}, {}
     for source, measured, comparison, origin in completed(directory):
         rows = [{**entry, "name": f"{source}/{entry['name']}"} for entry in measured]
         if origin:
-            imported.append({**origin, "entries": rows})
+            imported[source] = {**origin, "entries": rows}
         else:
             entries += rows
         if comparison is not None:
@@ -517,20 +517,17 @@ def store(stored, commit, timestamp, date, entries):
         series["points"][commit] = value(entry["value"])
 
 
+def imports(report):
+    """Read the measurements imported alongside this run's reports."""
+    path = report.with_name("imported.json")
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
 def record(path, report, commit, timestamp, date=None):
-    """Append a night's prepared report.json to the history at its commit."""
+    """Record each source at the commit it measured."""
     stored = load(path)
-    imported = report.with_name("imported.json")
-    if imported.exists():
-        for source in json.loads(imported.read_text()):
-            stamp = datetime.fromisoformat(source["timestamp"])
-            store(
-                stored,
-                source["commit"],
-                source["timestamp"],
-                round(stamp.timestamp() * 1000),
-                checked(source["entries"]),
-            )
+    for source in imports(report).values():
+        store(stored, source["commit"], source["timestamp"], source["date"], checked(source["entries"]))
     entries = json.loads(report.read_text())
     if entries:
         store(stored, commit, timestamp, round(time.time() * 1000) if date is None else date, checked(entries))
@@ -731,12 +728,16 @@ def regressions(path, commit=None, now=None, paired_path=None):
         source = name.split("/", 1)[0]
         if source not in sources or sources[source]["order"] < points[-1]["order"]:
             sources[source] = points[-1]
+    # Only imports selected for this run are current. Without a retained report
+    # the prior measurement stays in history, but cannot trigger a new flag.
+    origins = {name: data["commit"] for name, data in imports(paired_path).items()} if paired_path else {}
+    stale = {name for name, point in sources.items() if point["commit"] != origins.get(name, commit)}
     flagged, sections = [], {source: [] for source in sorted(sources)}
     for name, points in sorted(series.items()):
         source = name.split("/", 1)[0]
         if points[-1]["commit"] != sources[source]["commit"]:
             continue
-        row = {**assess(points), "name": name, "stale": sources[source]["commit"] != commit}
+        row = {**assess(points), "name": name, "stale": source in stale}
         if row["stale"]:
             row.pop("flag", None)
         (flagged if "flag" in row else sections[source]).append(row)
@@ -748,7 +749,7 @@ def regressions(path, commit=None, now=None, paired_path=None):
     for source, rows in sections.items():
         newest = sources[source]
         label = f"{html.escape(source)} ({len(rows)})"
-        if newest["commit"] != commit:
+        if source in stale:
             measured = datetime.fromtimestamp(newest["date"] / 1000, timezone.utc)
             days = math.floor((now - newest["date"] / 1000) / 86400)
             label += (
@@ -773,8 +774,8 @@ td{{font-variant-numeric:tabular-nums}}polyline{{fill:none;stroke:#555}}.worse{{
 <p>Weekly <a href="https://github.com/moq-dev/moq/commit/{commit}">{commit[:9]}</a>, {len(flagged)} flagged
 of {sum(map(len, sections.values())) + len(flagged)} series. Each series compares its newest point with the median
 of its previous {BASELINE}. Red is worse and green is better by more than 10% and 3 times that window's median
-absolute deviation. Grey rows lack history or come from a source that did not finish tonight.
-<a href="https://github.com/moq-dev/moq/blob/main/bench/README.md#nightly-trends">Metrics and local
+absolute deviation. Grey rows lack history or come from a source missing from this run.
+<a href="https://github.com/moq-dev/moq/blob/main/bench/README.md#weekly-trends">Metrics and local
 reproduction</a></p>
 <input id="filter" type="search" placeholder="Filter series">
 {paired_section(paired_path)}{"".join(parts)}
@@ -819,9 +820,9 @@ def root(site):
     (site / "index.html").write_text(
         """<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>MoQ weekly reports</title>
+<title>MoQ reports</title>
 <style>body{font:18px system-ui;max-width:48rem;margin:4rem auto;padding:0 1rem;line-height:1.6}a{color:#066fbb}</style>
-<h1>MoQ weekly reports</h1>
+<h1>MoQ reports</h1>
 <ul>"""
         + "".join(reports)
         + """</ul>

@@ -463,7 +463,8 @@ jobs:
         with:
           name: audio-quality-run
           path: ${{ runner.temp }}/moq-test-runs/
-          retention-days: 7
+          # Seven weekly samples span 42 days.
+          retention-days: 45
           if-no-files-found: ignore
 
   # Encodes and transcodes the video corpus through OpenH264, scores every frame with
