@@ -2364,11 +2364,12 @@ impl<R: Route> Conn<R> {
 
 	fn on_ack_received(
 		&mut self,
-		now: Instant,
+		time: PacketTime,
 		path: R::Path,
 		space: SpaceId,
 		ack: frame::Ack,
 	) -> Result<(), TransportError> {
+		let now = time.now;
 		// An ACK of a path this end holds nothing for, path 0's included, is late, and ignored
 		// (RFC 10069 section 4); one of a path not opened yet acknowledges nothing it sent, which
 		// the check below refuses as for any unsent packet
@@ -2513,7 +2514,9 @@ impl<R: Route> Conn<R> {
 			if self.paths[path].pto_count == 0 || ack_delay <= self.pto(path, space) {
 				let ack_delay = cmp::min(self.ack_frequency.peer_max_ack_delay, ack_delay);
 				let p = &mut self.paths[path];
-				let rtt = now.saturating_duration_since(p.spaces[space].largest_acked_packet_sent);
+				let rtt = time
+					.received
+					.saturating_duration_since(p.spaces[space].largest_acked_packet_sent);
 				p.data.rtt.update(ack_delay, rtt);
 				if p.data.first_packet_after_rtt_sample.is_none() {
 					p.data.first_packet_after_rtt_sample = Some((space, p.spaces[space].next_packet_number));
@@ -3029,13 +3032,14 @@ impl<R: Route> Conn<R> {
 
 	fn on_packet_authenticated(
 		&mut self,
-		now: Instant,
+		time: PacketTime,
 		path: R::Path,
 		space_id: SpaceId,
 		ecn: Option<EcnCodepoint>,
 		packet: Option<u64>,
 		spin: bool,
 	) {
+		let now = time.now;
 		// Only a protected packet is the peer's word: anyone on the path can send a Retry or a
 		// Version Negotiation packet.
 		if packet.is_some() {
@@ -3076,7 +3080,9 @@ impl<R: Route> Conn<R> {
 		let p = &mut self.paths[path];
 		let space = &mut p.spaces[space_id];
 		// The ACK Delay field measures from arrival, so event-loop lag isn't folded into the peer's RTT
-		space.pending_acks.insert_one(packet, self.arrival.unwrap_or(now));
+		space
+			.pending_acks
+			.insert_one(packet, self.arrival.unwrap_or(time.received));
 		if space_id == SpaceId::Data
 			&& let (Some(log), Some(arrival)) = (&mut self.receive_timestamps, self.arrival)
 		{
@@ -3322,9 +3328,16 @@ impl<R: Route> Conn<R> {
 			_ => unreachable!("first packet must be delivered in Handshake state"),
 		}
 
-		self.on_packet_authenticated(now, path, SpaceId::Initial, ecn, Some(packet_number), false);
+		self.on_packet_authenticated(
+			PacketTime::live(now),
+			path,
+			SpaceId::Initial,
+			ecn,
+			Some(packet_number),
+			false,
+		);
 
-		self.process_decrypted_packet(now, path, remote, Some(packet_number), packet.into())?;
+		self.process_decrypted_packet(PacketTime::live(now), path, remote, Some(packet_number), packet.into())?;
 		// The first packet can already close the connection, as a client's close sent before
 		// its first flight reached us, which needs the bookkeeping of any other packet.
 		self.finish_packet(now, path, remote, Ok(()), false, false);
@@ -3650,6 +3663,8 @@ impl<R: Route> Conn<R> {
 							self.recover_crypto_early(now, path, Missing::Theirs);
 						}
 						self.early_1rtt.push(EarlyPacket {
+							received: now,
+							arrival: self.arrival,
 							remote,
 							ecn,
 							number,
@@ -3672,7 +3687,7 @@ impl<R: Route> Conn<R> {
 						return Step::Next;
 					}
 
-					self.process_authenticated_packet(now, path, remote, ecn, number, packet)
+					self.process_authenticated_packet(PacketTime::live(now), path, remote, ecn, number, packet)
 				}
 			}
 		};
@@ -3705,14 +3720,19 @@ impl<R: Route> Conn<R> {
 			let was_closed = self.state.is_closed();
 			let was_drained = self.state.is_drained();
 			// Only path 0 runs during the handshake
+			let arrival = mem::replace(&mut self.arrival, early.arrival);
 			let result = self.process_authenticated_packet(
-				now,
+				PacketTime {
+					now,
+					received: early.received,
+				},
 				R::ZERO,
 				early.remote,
 				early.ecn,
 				Some(early.number),
 				early.packet,
 			);
+			self.arrival = arrival;
 			self.finish_packet(now, R::ZERO, early.remote, result, was_closed, was_drained);
 		}
 	}
@@ -3752,7 +3772,7 @@ impl<R: Route> Conn<R> {
 			rest,
 			was_anti_amplification_blocked,
 		} = promote;
-		// Coalesced packets share the datagram's arrival, as the buffered ones handled with it do
+		// Only packets coalesced with the Finished share its arrival
 		self.arrival = arrival;
 		self.replay_early_1rtt(now);
 		if let Some(data) = rest {
@@ -3768,21 +3788,22 @@ impl<R: Route> Conn<R> {
 	/// Process a packet that has been decrypted and authenticated
 	fn process_authenticated_packet(
 		&mut self,
-		now: Instant,
+		time: PacketTime,
 		path: R::Path,
 		remote: SocketAddr,
 		ecn: Option<EcnCodepoint>,
 		number: Option<u64>,
 		packet: Packet,
 	) -> Result<(), Error> {
+		let now = time.now;
 		if !self.state.is_closed() {
 			let spin = match packet.header {
 				Header::Short { spin, .. } => spin,
 				_ => false,
 			};
-			self.on_packet_authenticated(now, path, packet.header.space(), ecn, number, spin);
+			self.on_packet_authenticated(time, path, packet.header.space(), ecn, number, spin);
 		}
-		let result = self.process_decrypted_packet(now, path, remote, number, packet);
+		let result = self.process_decrypted_packet(time, path, remote, number, packet);
 		// Only a protected packet is the peer's word: anyone on the path can send a Retry or a
 		// Version Negotiation packet. One from another address, such as a probe of a new path,
 		// says nothing of the active one.
@@ -3872,16 +3893,17 @@ impl<R: Route> Conn<R> {
 
 	fn process_decrypted_packet(
 		&mut self,
-		now: Instant,
+		time: PacketTime,
 		path: R::Path,
 		remote: SocketAddr,
 		number: Option<u64>,
 		packet: Packet,
 	) -> Result<(), Error> {
+		let now = time.now;
 		let state = match &mut self.state {
 			State::Established => {
 				match packet.header.space() {
-					SpaceId::Data => self.process_payload(now, path, remote, number.unwrap(), packet)?,
+					SpaceId::Data => self.process_payload(time, path, remote, number.unwrap(), packet)?,
 					_ if packet.header.has_frames() => self.process_early_payload(now, path, packet)?,
 					_ => {
 						trace!("discarding unexpected pre-handshake packet");
@@ -4143,7 +4165,7 @@ impl<R: Route> Conn<R> {
 					self.read_crypto(packet.header.space(), &frame, payload_len)?;
 				}
 				Frame::Ack(ack) if ack.timestamps.is_none() => {
-					self.on_ack_received(now, path, packet.header.space(), ack)?;
+					self.on_ack_received(PacketTime::live(now), path, packet.header.space(), ack)?;
 				}
 				// Per RFC 9000 §12.4 Table 3, only a CONNECTION_CLOSE frame of type 0x1c may
 				// appear in Initial or Handshake packets. An application close (0x1d) falls
@@ -4194,12 +4216,13 @@ impl<R: Route> Conn<R> {
 
 	fn process_payload(
 		&mut self,
-		now: Instant,
+		time: PacketTime,
 		path: R::Path,
 		remote: SocketAddr,
 		number: u64,
 		packet: Packet,
 	) -> Result<(), TransportError> {
+		let now = time.now;
 		let payload = packet.payload.freeze();
 		// Earned before anything this packet carries is charged against the cap, and granted now:
 		// the refill retires the credit deadline, so a later timeout would not grant it.
@@ -4265,7 +4288,7 @@ impl<R: Route> Conn<R> {
 						return Err(TransportError::PROTOCOL_VIOLATION("unexpected receive timestamps"));
 					}
 					// Path 0's, whichever path it came on (RFC 10069 section 2.3)
-					self.on_ack_received(now, R::ZERO, SpaceId::Data, ack)?;
+					self.on_ack_received(time, R::ZERO, SpaceId::Data, ack)?;
 				}
 				Frame::Padding | Frame::Ping => {}
 				Frame::Close(reason) => {
@@ -4463,7 +4486,7 @@ impl<R: Route> Conn<R> {
 						}
 					}
 					let acked = self.path_named(ack.path)?;
-					self.on_ack_received(now, acked, SpaceId::Data, ack.into())?;
+					self.on_ack_received(time, acked, SpaceId::Data, ack.into())?;
 				}
 				Frame::PathAbandon(frame) => {
 					let conn = Self::multipath_conn(R::many(self))?;
@@ -6083,12 +6106,14 @@ impl<R: Route> Conn<R> {
 
 	/// Mark the path as validated, and enqueue NEW_TOKEN frames to be sent as appropriate
 	fn on_path_validated(&mut self, path: R::Path) {
-		self.paths[path].data.validated = true;
+		// Every Handshake packet proves the same address. Issue its tokens only once.
+		if mem::replace(&mut self.paths[path].data.validated, true) {
+			return;
+		}
 		let ConnectionSide::Server { server_config } = &self.side else {
 			return;
 		};
-		let new_tokens = &mut self.spaces[SpaceId::Data as usize].pending.new_tokens;
-		new_tokens.clear();
+		let new_tokens = &mut self.spaces[SpaceId::Data].pending.new_tokens;
 		for _ in 0..server_config.validation_token.sent {
 			new_tokens.push(self.paths[path].data.remote);
 		}
@@ -6673,8 +6698,24 @@ pub(crate) struct Promote {
 	was_anti_amplification_blocked: bool,
 }
 
+/// Recovery and timers run at processing time, but an ACK's round trip ended at receipt,
+/// even when the packet had to wait for the client's Finished.
+#[derive(Clone, Copy)]
+struct PacketTime {
+	now: Instant,
+	received: Instant,
+}
+
+impl PacketTime {
+	fn live(now: Instant) -> Self {
+		Self { now, received: now }
+	}
+}
+
 /// An authenticated 1-RTT packet received before the handshake completed
 struct EarlyPacket {
+	received: Instant,
+	arrival: Option<Instant>,
 	remote: SocketAddr,
 	ecn: Option<EcnCodepoint>,
 	number: u64,
@@ -6825,18 +6866,32 @@ mod tests {
 		// During the handshake an unnumbered packet still counts as progress.
 		let handshake_deadline = conn.timers.get(Timer::Idle);
 		let now = now.saturating_add(later);
-		conn.on_packet_authenticated(now, route::OnlyPath, SpaceId::Initial, None, None, false);
+		conn.on_packet_authenticated(
+			PacketTime::live(now),
+			route::OnlyPath,
+			SpaceId::Initial,
+			None,
+			None,
+			false,
+		);
 		assert!(conn.timers.get(Timer::Idle) > handshake_deadline);
 
 		conn.state = State::Established;
 		conn.idle_timeout = Some(Duration::from_secs(10));
-		conn.on_packet_authenticated(now, route::OnlyPath, SpaceId::Data, None, Some(0), false);
+		conn.on_packet_authenticated(
+			PacketTime::live(now),
+			route::OnlyPath,
+			SpaceId::Data,
+			None,
+			Some(0),
+			false,
+		);
 		let deadline = conn.timers.get(Timer::Idle).unwrap();
 		conn.permit_idle_reset = false;
 
 		// Version Negotiation and Retry go through the receive accounting without a packet number.
 		conn.on_packet_authenticated(
-			now.saturating_add(later),
+			PacketTime::live(now.saturating_add(later)),
 			route::OnlyPath,
 			SpaceId::Initial,
 			None,
