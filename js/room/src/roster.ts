@@ -22,7 +22,13 @@ type Paths = Readonlys<Pick<RemoteInput, Kind>>;
 
 /** Discover remote participants without subscribing to media or metadata. */
 export class Roster {
-	readonly #discovery: Discovery<Paths>;
+	readonly #participants = new Signal(new Map<Moq.Path.Valid, Paths>());
+	readonly #slots = new Map<Moq.Path.Valid, Slots>();
+	readonly #signals = new Effect();
+
+	/** Synchronous membership changes for Room, before signal batching. Undefined clears all remotes. @internal */
+	onchange?: (identity?: Moq.Path.Valid) => void;
+
 	/** Room discovery inputs, including the optional local identity to omit. */
 	readonly in: Readonlys<Omit<RoomInput, "viewers">>;
 	/**
@@ -32,36 +38,9 @@ export class Roster {
 	 */
 	readonly out: {
 		readonly participants: Getter<ReadonlyMap<Moq.Path.Valid, Readonlys<Pick<RemoteInput, Kind>>>>;
-	};
+	} = { participants: this.#participants };
 
 	constructor(props?: Omit<RoomProps, "viewers">) {
-		this.#discovery = new Discovery(props, (_, paths) => paths);
-		this.in = this.#discovery.in;
-		this.out = { participants: this.#discovery.participants };
-	}
-
-	/** Stop discovery and clear the participant map. */
-	close() {
-		this.#discovery.close();
-	}
-}
-
-/** Project each join directly so Room never scans the roster or misses a batched leave and rejoin. @internal */
-export class Discovery<T extends object> {
-	readonly in: Readonlys<Omit<RoomInput, "viewers">>;
-	readonly participants = new Signal(new Map<Moq.Path.Valid, T>());
-	readonly #join: (identity: Moq.Path.Valid, paths: Paths) => T;
-	readonly #leave?: (participant: T) => void;
-	#slots = new Map<Moq.Path.Valid, Slots>();
-	#signals = new Effect();
-
-	constructor(
-		props: Omit<RoomProps, "viewers"> | undefined,
-		join: (identity: Moq.Path.Valid, paths: Paths) => T,
-		leave?: (participant: T) => void,
-	) {
-		this.#join = join;
-		this.#leave = leave;
 		this.in = {
 			origin: getter(props?.origin),
 			identity: getter(props?.identity),
@@ -87,11 +66,9 @@ export class Discovery<T extends object> {
 			});
 			effect.spawn(this.#run.bind(this, announced, prefix, () => local, effect));
 			effect.cleanup(() => {
-				if (leave) {
-					for (const participant of this.participants.peek().values()) leave(participant);
-				}
-				this.participants.set(new Map());
+				this.#participants.set(new Map());
 				this.#slots.clear();
+				this.onchange?.();
 			});
 		});
 	}
@@ -102,9 +79,10 @@ export class Discovery<T extends object> {
 		local: () => Moq.Path.Valid | undefined,
 		effect: Effect,
 	): Promise<void> {
+		const abort = effect.abort;
 		for (;;) {
 			const update = await effect.race([announced.next()]);
-			if (!update) break;
+			if (!update || abort.aborted) break;
 
 			// What lies beneath the prefix names the participant.
 			const suffix = Moq.Path.stripPrefix(prefix, update.prefix);
@@ -126,19 +104,19 @@ export class Discovery<T extends object> {
 
 	#reconcile(identity: Moq.Path.Valid, local: Moq.Path.Valid | undefined) {
 		const slots = this.#slots.get(identity);
-		const participants = this.participants.peek();
+		const present = this.#participants.peek().has(identity);
 		if (slots && identity !== local) {
-			if (participants.has(identity)) return;
-			const created = this.#join(identity, { camera: slots.camera.path, screen: slots.screen.path });
-			this.participants.mutate((map) => map.set(identity, created));
+			if (present) return;
+			const paths = { camera: slots.camera.path, screen: slots.screen.path };
+			this.#participants.mutate((map) => map.set(identity, paths));
 		} else {
-			const previous = participants.get(identity);
-			if (previous === undefined) return;
-			this.#leave?.(previous);
-			this.participants.mutate((map) => map.delete(identity));
+			if (!present) return;
+			this.#participants.mutate((map) => map.delete(identity));
 		}
+		this.onchange?.(identity);
 	}
 
+	/** Stop discovery and clear the participant map. */
 	close() {
 		this.#signals.close();
 	}

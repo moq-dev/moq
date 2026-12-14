@@ -110,3 +110,29 @@ for (const kind of ["camera", "screen"] as const) {
 		}
 	}
 }
+
+test("room closes the old remote and binds fresh paths on origin replacement", async () => {
+	const before = new Net.Origin.Producer();
+	const after = new Net.Origin.Producer();
+	const origin = new Signal(before.consume());
+	const room = new Room({ origin });
+	try {
+		before.route(Net.Path.from("bob/camera"));
+		await room.out.remotes.changed();
+		const old = defined(FakeRemote.created.at(-1));
+		const path = Net.Path.from("bob/camera.hang");
+		after.route(path);
+		origin.set(after.consume());
+		expect((await room.out.remotes.changed()).size).toBe(0);
+		expect(old.closed).toBe(true);
+		await room.out.remotes.changed();
+		const current = defined(FakeRemote.created.at(-1));
+		expect(current.camera.peek()).toBe(path);
+		room.close();
+		expect(current.closed).toBe(true);
+	} finally {
+		room.close();
+		before.close();
+		after.close();
+	}
+});
