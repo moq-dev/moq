@@ -1,5 +1,11 @@
-pub(crate) use moq_mux::estimate::{Target, millis};
+use kio::clock::Instant;
+use moq_mux::estimate::{Mode, Target};
 use std::time::Duration;
+
+pub(crate) fn millis(duration: Duration) -> f64 {
+	duration.as_nanos() as f64 / 1_000_000.0
+}
+
 pub(crate) mod tests {
 	use super::*;
 
@@ -79,22 +85,23 @@ pub(crate) mod tests {
 		for name in CORPUS {
 			let case = case(name);
 			let mut target = Target::new(
-				case.delay.map_or(Duration::ZERO, duration),
-				case.delay.is_none(),
+				case.delay
+					.map_or(Mode::Auto(Duration::ZERO), |delay| Mode::Fixed(duration(delay))),
 				case.advertised.map(duration),
 			);
-			target.set_frame(case.frame);
+			target.set_frame(duration(case.frame));
 
 			let series = case.series();
 			for (index, (&arrival, &media)) in case.arrival.iter().zip(&case.media).enumerate() {
 				if case.ends.contains(&index) {
 					target.end();
 				}
+				let arrival = Instant::ZERO.saturating_add(duration(arrival));
 				match case.skipped.contains(&index) {
 					true => target.backlog(arrival),
-					false => target.observe(arrival, media),
+					false => target.observe(arrival, duration(media)),
 				}
-				let actual = target.millis();
+				let actual = millis(target.delay());
 				assert!(
 					(actual - series[index]).abs() <= 1e-6,
 					"{name}: frame {index} targets {actual}, expected {}",
@@ -111,15 +118,16 @@ pub(crate) mod tests {
 	#[test]
 	fn leaves_the_join_where_it_ended_once_an_interval_measured_the_path() {
 		let case = case("outage");
-		let mut plain = Target::new(Duration::ZERO, true, None);
-		let mut reported = Target::new(Duration::ZERO, true, None);
+		let mut plain = Target::new(Mode::Auto(Duration::ZERO), None);
+		let mut reported = Target::new(Mode::Auto(Duration::ZERO), None);
 		for (&arrival, &media) in case.arrival.iter().zip(&case.media) {
-			plain.observe(arrival, media);
-			reported.observe(arrival, media);
+			let at = Instant::ZERO.saturating_add(duration(arrival));
+			plain.observe(at, duration(media));
+			reported.observe(at, duration(media));
 			if arrival >= case.arrival[0] + 500.0 {
-				reported.backlog(arrival);
+				reported.backlog(at);
 			}
-			assert_eq!(reported.millis(), plain.millis());
+			assert_eq!(reported.delay(), plain.delay());
 		}
 	}
 }

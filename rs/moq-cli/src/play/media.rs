@@ -17,7 +17,7 @@ use super::playback::{Half, Kind, Playback, Running, Switch, Track, joined};
 use super::timeline::Playhead;
 use super::video::{Picture, Video};
 use super::window::Event;
-use moq_mux::estimate::Target;
+use moq_mux::estimate::{Mode, Target};
 use moq_mux::sync::Producer as Presentation;
 
 /// How much longer than the speaker holds to wait for it to drain. A device that
@@ -710,7 +710,7 @@ impl<O: Output> Media<O> {
 				// Nothing older than the playhead is worth presenting, so the delay
 				// doubles as the staleness budget on the wire.
 				let fixed = self.args.fixed_delay();
-				let mut target = Target::video(fixed.unwrap_or_default(), fixed.is_none(), &config);
+				let mut target = Target::video(fixed.map_or(Mode::Auto(Duration::ZERO), Mode::Fixed), &config);
 				if let Some((path, outgoing)) = previous
 					&& path.same_broadcast(&reference)
 				{

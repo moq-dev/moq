@@ -16,7 +16,7 @@ use super::{Rejected, Submitted};
 use crate::resample::{Remix, Resampler};
 use crate::{Activity, Error, Format, Frame, Layout};
 pub use moq_mux::container::Delay;
-use moq_mux::estimate::Target;
+use moq_mux::estimate::{Mode, Target};
 
 /// The most lost media concealed per gap; the rest is a [`Read::Gap`]. libopus CELT turns to
 /// noise past five lost packets (100 ms at 20 ms), still about -20 dB below the speech it
@@ -336,7 +336,13 @@ impl Consumer {
 
 		let name = name.into();
 		let warmup = catalog.warmup.unwrap_or_default().min(moq_mux::container::DELAY_MAX);
-		let target = Target::new(options.delay.min.unwrap_or_default(), options.estimate, catalog.jitter);
+		let delay = options.delay.min.unwrap_or_default();
+		let mode = if options.estimate {
+			Mode::Auto(delay)
+		} else {
+			Mode::Fixed(delay)
+		};
+		let target = Target::new(mode, catalog.jitter);
 		// The subscription states the playout delay as its min from the start, the estimate's cold
 		// start included, so a live join reaches back by it (see `next`).
 		let stated = target.delay();
@@ -912,8 +918,8 @@ impl Consumer {
 		let covered = decoded.len() / self.decoder.layout().channels() as usize + trimmed;
 		// Concealment is the same length as the packet before it, and primes nothing.
 		if covered > 0 && !concealed {
-			self.target.set_frame(covered as f64 * 1000.0 / rate as f64);
 			self.frame = Duration::from_secs_f64(covered as f64 / rate as f64);
+			self.target.set_frame(self.frame);
 			self.primed = self.primed.saturating_add(self.frame).min(self.warmup);
 		}
 		if let Some(end) = self.end {
@@ -4307,14 +4313,17 @@ mod tests {
 		assert_eq!(delivered, PACED + 300);
 
 		// Every packet observed: the estimator fed the same arrivals directly, after each one.
-		let mut target = crate::jitter::Target::new(Duration::ZERO, true, None);
-		target.set_frame(20.0);
+		let mut target = Target::new(Mode::Auto(Duration::ZERO), None);
+		target.set_frame(Duration::from_millis(20));
 		let mut direct = Vec::new();
 		let events = flushes();
 		for (index, &(at, media)) in events.iter().enumerate() {
-			target.observe(at as f64, media as f64);
+			target.observe(
+				Instant::ZERO.saturating_add(Duration::from_millis(at)),
+				Duration::from_millis(media),
+			);
 			if events.get(index + 1).is_none_or(|next| next.0 != at) {
-				direct.push(target.millis());
+				direct.push(crate::jitter::millis(target.delay()));
 			}
 		}
 		assert_eq!(series, direct);

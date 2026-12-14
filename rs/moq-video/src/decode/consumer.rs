@@ -1,6 +1,6 @@
 //! Subscribe to an encoded H.264, H.265, or AV1 track and emit decoded frames.
 
-use moq_mux::estimate::Target;
+use moq_mux::estimate::{Mode, Target};
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -419,7 +419,13 @@ impl Reader {
 		// A live join, the range a stated min delay places, starts that far behind each hop's live
 		// edge, never at what an ended feed left cached, so it names no stale group that would ask
 		// the publisher to rewind for everyone reading.
-		let target = Target::video(options.delay.min.unwrap_or_default(), options.estimate, catalog);
+		let delay = options.delay.min.unwrap_or_default();
+		let mode = if options.estimate {
+			Mode::Auto(delay)
+		} else {
+			Mode::Fixed(delay)
+		};
+		let target = Target::video(mode, catalog);
 		let delay = target.delay();
 		let stated = options
 			.delay

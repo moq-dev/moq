@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use kio::clock::Instant;
 use moq_mux::container::{Frame, Read};
-use moq_mux::estimate::Target;
+use moq_mux::estimate::{Mode, Target};
 
 use super::buffer::Buffer;
 use super::output::Output;
@@ -173,7 +173,7 @@ impl<O: Output> Video<O> {
 	/// Play `track` through `decoder`.
 	#[cfg(test)]
 	pub async fn run<D: Decoder>(self, track: Track, decoder: D) -> anyhow::Result<()> {
-		let target = Target::new(self.min_delay, false, None);
+		let target = Target::new(Mode::Fixed(self.min_delay), None);
 		self.resume(None, track, decoder, kio::Lock::new(target)).await
 	}
 
@@ -203,7 +203,7 @@ impl<O: Output> Video<O> {
 		let role = self.presentation.track(moq_mux::container::Kind::Video);
 		let receive = async {
 			let mut encoder = self.delay.clone();
-			let auto = matches!(*estimate.lock(), Target::Auto(_));
+			let auto = estimate.lock().is_auto();
 			// The receiver can drain several pictures in one turn before the
 			// decoder runs. Keep its decode lead locally so a short target
 			// cannot evict their keyframe. The wire still follows the clock.
@@ -699,9 +699,10 @@ pub(super) mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn a_short_auto_target_keeps_a_burst_decodable() {
-		let mut target = Target::new(Duration::ZERO, true, None);
+		let mut target = Target::new(Mode::Auto(Duration::ZERO), None);
 		for i in 0..500 {
-			target.observe(i as f64 * 16.0, i as f64 * 16.0);
+			let media = Duration::from_millis(i * 16);
+			target.observe(Instant::ZERO.saturating_add(media), media);
 		}
 		let delay = target.delay();
 		assert_eq!(delay, Duration::from_millis(20));
@@ -786,7 +787,7 @@ pub(super) mod tests {
 			None,
 			track_consumer,
 			Buffered::default(),
-			kio::Lock::new(Target::new(Duration::ZERO, true, None)),
+			kio::Lock::new(Target::new(Mode::Auto(Duration::ZERO), None)),
 		));
 		producer.write(frame(0, true)).unwrap();
 		settle().await;

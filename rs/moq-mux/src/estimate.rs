@@ -1,4 +1,4 @@
-//! Internal playout target shared by the native decoders and player through `_estimate`.
+//! Playout delay targets for audio and video tracks.
 //!
 //! Implements the algorithm in `doc/concept/audio-jitter.md`, which is normative:
 //! the browser's `@moq/hang` implements the same page, and the conformance corpus
@@ -6,7 +6,7 @@
 //! (`underrun_optimizer`, `histogram`, and `packet_arrival_history`), implemented
 //! from that description rather than from its source.
 //!
-//! Every value is `f64` milliseconds, evaluated in the order the page writes it,
+//! Internal arrival and media times are `f64` milliseconds, evaluated in the order the page writes it,
 //! so both languages produce bit-identical targets from the same trace.
 
 use crate::container::{Consumer, Container, Read};
@@ -46,30 +46,47 @@ const IDLE_MAX: f64 = 1024.0;
 /// above the 2 s window of any real track (a 1000 fps track holds 2000).
 const MAX_HISTORY: usize = 8192;
 
-/// The playout target, fixed or estimated.
-pub enum Target {
-	/// An explicit delay, taken literally: no floor, no frame term, no estimate.
+/// How a track chooses its playout delay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Mode {
+	/// Use this delay exactly, ignoring arrivals, frame duration and catalog hints.
 	Fixed(Duration),
-	/// Measured from arrivals.
+	/// Estimate from arrivals with this minimum before adding the codec frame duration.
+	Auto(Duration),
+}
+
+/// A track's current delay and arrival history.
+pub struct Target(State);
+
+enum State {
+	Fixed(Duration),
 	Auto(Box<Estimator>),
 }
 
 impl Target {
-	/// Video has no extra decoded frame term. Absent a flush span, hold one frame.
-	pub fn video(delay: Duration, estimate: bool, catalog: &hang::catalog::VideoConfig) -> Self {
+	/// Start a track with the publisher's optional jitter floor.
+	pub fn new(mode: Mode, advertised: Option<Duration>) -> Self {
+		Self(match mode {
+			Mode::Fixed(delay) => State::Fixed(delay),
+			Mode::Auto(min) => State::Auto(Box::new(Estimator::new(advertised.unwrap_or_default().max(min)))),
+		})
+	}
+
+	/// Start a video track using the catalog jitter floor or, if absent, one frame interval.
+	pub fn video(mode: Mode, catalog: &hang::catalog::VideoConfig) -> Self {
 		let floor = catalog.jitter.or_else(|| {
 			catalog
 				.framerate
 				.filter(|fps| fps.is_finite() && *fps > 0.0)
 				.map(|fps| Duration::from_millis((1000.0 / fps).ceil() as u64))
 		});
-		Self::new(delay, estimate, floor)
+		Self::new(mode, floor)
 	}
 
-	/// Seed a replacement on the same path without sharing its media timeline or floor.
-	/// The old rendition keeps playing while a candidate opens, so leave it untouched.
+	/// Seed a fresh replacement on the same path without sharing its media timeline or floor.
 	pub fn continue_from(&mut self, previous: &Self) {
-		let (Self::Auto(next), Self::Auto(old)) = (self, previous) else {
+		let (State::Auto(next), State::Auto(old)) = (&mut self.0, &previous.0) else {
 			return;
 		};
 		next.histogram = old.histogram;
@@ -94,17 +111,17 @@ impl Target {
 
 	/// The playout target, without the encoder offset.
 	pub fn delay(&self) -> Duration {
-		match self {
-			Self::Fixed(delay) => *delay,
-			Self::Auto(estimator) => Duration::try_from_secs_f64(estimator.target() / 1000.0).unwrap_or(Duration::MAX),
+		match &self.0 {
+			State::Fixed(delay) => *delay,
+			State::Auto(estimator) => estimator.target(),
 		}
 	}
 
 	/// Include the rendition offset only when measuring, bounded by the sink capacity.
 	pub fn playout(&self, offset: Option<Duration>) -> Duration {
-		match self {
-			Self::Fixed(delay) => *delay,
-			Self::Auto(_) => self
+		match &self.0 {
+			State::Fixed(delay) => *delay,
+			State::Auto(_) => self
 				.delay()
 				.saturating_add(offset.unwrap_or_default())
 				.min(crate::container::DELAY_MAX),
@@ -114,7 +131,9 @@ impl Target {
 	/// Observe every read before trimming or decoding, returning its cache arrival.
 	pub fn read<F: Container>(&mut self, track: &Consumer<F>, read: &Read) -> Instant {
 		let landed = track.arrival().unwrap_or_else(Instant::now);
-		let Self::Auto(estimator) = self else { return landed };
+		let State::Auto(estimator) = &mut self.0 else {
+			return landed;
+		};
 		// An end can precede its own group's final packets. Only a later group
 		// or a loss puts the declared silence between two observations.
 		match read {
@@ -128,69 +147,55 @@ impl Target {
 		}
 		// Skipped backlog still extends the join even though we never read it.
 		if let Some(backlog) = track.backlog() {
-			estimator.backlog(millis(backlog.duration_since(estimator.epoch)));
+			estimator.backlog(backlog);
 		}
 		if let Read::Frame { frame, .. } = read
 			&& let Some(scale) = frame.timestamp.scale()
 		{
-			let arrival = millis(landed.duration_since(estimator.epoch));
+			// Preserve fractional ticks until the histogram chooses a bucket.
 			let media = frame.timestamp.value() as f64 * 1000.0 / scale.as_u64() as f64;
-			estimator.observe(arrival, media);
+			estimator.observe(landed, media);
 		}
 		landed
 	}
 
-	/// The estimator floored at `delay` and `advertised` when `estimate`, otherwise `delay` fixed.
-	pub fn new(delay: Duration, estimate: bool, advertised: Option<Duration>) -> Self {
-		match estimate {
-			false => Self::Fixed(delay),
-			true => Self::Auto(Box::new(Estimator::new(millis(
-				advertised.unwrap_or_default().max(delay),
-			)))),
+	/// Whether arrival measurements adjust the delay.
+	pub fn is_auto(&self) -> bool {
+		matches!(self.0, State::Auto(_))
+	}
+
+	/// Observe a frame's cache arrival and presentation time on the media timeline.
+	pub fn observe(&mut self, arrival: Instant, media: Duration) {
+		if let State::Auto(estimator) = &mut self.0 {
+			estimator.observe(arrival, millis(media));
 		}
 	}
 
-	/// Fold one frame's arrival into the estimate. A fixed target ignores it.
-	pub fn observe(&mut self, arrival: f64, media: f64) {
-		if let Self::Auto(estimator) = self {
-			estimator.observe(arrival, media);
-		}
-	}
-
-	/// Mark a declared end between the previous observation and the next. A fixed target ignores it.
+	/// Mark a declared silence immediately before the next observation.
 	pub fn end(&mut self) {
-		if let Self::Auto(estimator) = self {
+		if let State::Auto(estimator) = &mut self.0 {
 			estimator.end();
 		}
 	}
 
-	/// A frame produced before the subscription, which arrived at `arrival` but was
-	/// skipped unread. A fixed target ignores it.
-	pub fn backlog(&mut self, arrival: f64) {
-		if let Self::Auto(estimator) = self {
+	/// Include a skipped pre-subscription frame's arrival in the initial backlog.
+	pub fn backlog(&mut self, arrival: Instant) {
+		if let State::Auto(estimator) = &mut self.0 {
 			estimator.backlog(arrival);
 		}
 	}
 
-	/// Set the codec's frame duration, the term added on top of the measurement.
-	pub fn set_frame(&mut self, frame: f64) {
-		if let Self::Auto(estimator) = self {
+	/// Set the codec frame duration added to the automatic target.
+	pub fn set_frame(&mut self, frame: Duration) {
+		if let State::Auto(estimator) = &mut self.0 {
 			estimator.frame = frame;
-		}
-	}
-
-	/// The target in milliseconds.
-	pub fn millis(&self) -> f64 {
-		match self {
-			Self::Fixed(delay) => millis(*delay),
-			Self::Auto(estimator) => estimator.target(),
 		}
 	}
 }
 
 /// A duration in `f64` milliseconds, exact for any whole number of nanoseconds
 /// below 2^53, which dividing the seconds by a thousandth would not be.
-pub fn millis(duration: Duration) -> f64 {
+fn millis(duration: Duration) -> f64 {
 	duration.as_nanos() as f64 / 1_000_000.0
 }
 
@@ -363,13 +368,13 @@ struct Stall {
 }
 
 /// Estimates the playout target from arrival timing alone.
-pub struct Estimator {
-	epoch: Instant,
+struct Estimator {
+	epoch: Option<Instant>,
 	declared: Option<u64>,
 	/// The codec's frame duration, never learned from observed timestamps.
-	frame: f64,
+	frame: Duration,
 	/// The publisher's advertised flush span, a floor on the measured term.
-	advertised: f64,
+	advertised: Duration,
 
 	/// Arrivals still inside the reference window, in media order.
 	history: History,
@@ -408,11 +413,11 @@ pub struct Estimator {
 }
 
 impl Estimator {
-	fn new(advertised: f64) -> Self {
+	fn new(advertised: Duration) -> Self {
 		Self {
-			epoch: Instant::now(),
+			epoch: None,
 			declared: None,
-			frame: 0.0,
+			frame: Duration::ZERO,
 			advertised,
 			history: History::default(),
 			newest: f64::NEG_INFINITY,
@@ -433,7 +438,18 @@ impl Estimator {
 		}
 	}
 
-	fn observe(&mut self, arrival: f64, media: f64) {
+	fn elapsed(&mut self, arrival: Instant) -> f64 {
+		let epoch = *self.epoch.get_or_insert(arrival);
+		// Newest-first replay can deliver a cached arrival from before the first read.
+		if arrival < epoch {
+			-millis(epoch - arrival)
+		} else {
+			millis(arrival - epoch)
+		}
+	}
+
+	fn observe(&mut self, arrival: Instant, media: f64) {
+		let arrival = self.elapsed(arrival);
 		// A reordered arrival is measured but never joins the window: it arrived after a
 		// newer frame, so it is never the fastest, and nothing later is measured against it.
 		if media > self.newest {
@@ -582,7 +598,8 @@ impl Estimator {
 
 	/// A frame produced before the subscription, skipped unread, so the join lasts
 	/// until it arrived as if it had been observed.
-	fn backlog(&mut self, arrival: f64) {
+	fn backlog(&mut self, arrival: Instant) {
+		let arrival = self.elapsed(arrival);
 		// Before any observation the join has not started, and lasts at least until this once it
 		// does. Once an interval measured the path the join is over, and a skip is an outage's.
 		if self.open {
@@ -601,7 +618,7 @@ impl Estimator {
 		}
 	}
 
-	fn target(&self) -> f64 {
+	fn target(&self) -> Duration {
 		let mut cumulative = 0.0;
 		let mut measured = BUCKETS as f64 * BUCKET;
 		for (i, weight) in self.histogram.iter().enumerate() {
@@ -612,7 +629,9 @@ impl Estimator {
 			}
 		}
 
-		measured.max(self.advertised) + self.frame
+		Duration::from_millis(measured as u64)
+			.max(self.advertised)
+			.saturating_add(self.frame)
 	}
 
 	// Evidence decays by `FORGET` and the prior holds the rest, of which an observation
