@@ -270,5 +270,14 @@ export type RoomOutput = {
 
 export type RoomProps = Inputs<RoomInput>;
 
+export class Roster {
+	constructor(props?: Omit<RoomProps, "viewers">);
+	close(): void;
+	readonly in: Readonlys<Omit<RoomInput, "viewers">>;
+	readonly out: {
+		readonly participants: Getter<ReadonlyMap<Path.Valid, Readonlys<Pick<RemoteInput, Paths.Kind>>>>;
+	};
+}
+
 export function claims(room: string, identity: string): Claims;
 ```
