@@ -3086,6 +3086,14 @@ impl Cursor {
 					return false;
 				}
 			};
+			// A live join may have judged this key before the lookup filled it. Backfill
+			// never enters the arrival walk, so let the miss probe find the new cache hit.
+			if let Found::Group(key) = found
+				&& !self.record.delivered.contains(key)
+				&& let Some(misses) = &mut self.misses
+			{
+				misses.reopen(key..key.saturating_add(1));
+			}
 			let state = self.state.read();
 			*moved |= self.filter.window.found(lookup.time, found, &*state);
 			again |= self.filter.window.lookups().any(|(time, _)| time == lookup.time);
@@ -3283,8 +3291,9 @@ impl Cursor {
 			self.admit();
 
 			// One scan for the whole poll, so walking a backlog off stays linear in its size.
-			let drift = ready!(self.poll_drift(&self.servable, waiter))?;
+			let mut drift = ready!(self.poll_drift(&self.servable, waiter))?;
 			self.reoffer(&drift.budget);
+			let revision = self.filter.revision;
 			self.probe(self.floor(), &drift, waiter);
 			// A time start's lookup the probe took in may have been refused.
 			if let Some(err) = &self.filter.refused {
@@ -3293,6 +3302,11 @@ impl Cursor {
 			// Or answered, moving the window over groups the walk passed while it read nothing,
 			// which nothing wakes it for once the window settles.
 			self.admit();
+			// An answer can change the budget even where the live join already admitted a group.
+			if self.filter.revision != revision {
+				drift = ready!(self.poll_drift(&self.servable, waiter))?;
+				self.reoffer(&drift.budget);
+			}
 			if let Some(misses) = &mut self.misses {
 				misses.pick_up();
 			}
