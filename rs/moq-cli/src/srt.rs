@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::Context;
-use moq_srt::{Export, Import, Reject, Request, Server};
+use moq_srt::{Export, Import, Passphrase, Reject, Request, Server};
 use moq_tokio::RedactedUrl;
 use url::Url;
 
@@ -26,10 +26,37 @@ pub struct Args {
 	#[usage(name = "srt-listen", long = "listen", value_name = "ADDR", group = "srt-mode")]
 	pub listen: Option<SocketAddr>,
 
+	/// Encrypt SRT with a shared passphrase (10 to 79 bytes).
+	#[usage(long, env = "MOQ_SRT_PASSPHRASE")]
+	pub passphrase: Option<Passphrase>,
+
 	/// Requested SRT latency in both directions. Export uses the larger of this and
 	/// the receiver's requested latency, with a one-second minimum.
 	#[usage(long, default = "500ms")]
 	pub latency: moq_tokio::cli::Duration,
+}
+
+impl Args {
+	/// Resolve the query before starting any stage, even ones preceding this dial.
+	pub fn resolve_passphrase(&mut self) -> anyhow::Result<()> {
+		// Usage treats a non-Unicode environment value as absent. Never let that select plaintext.
+		anyhow::ensure!(
+			std::env::var_os("MOQ_SRT_PASSPHRASE").is_none_or(|value| value.to_str().is_some()),
+			"MOQ_SRT_PASSPHRASE must be valid UTF-8"
+		);
+		if let Some(url) = &self.connect {
+			for (key, value) in url.query_pairs() {
+				if key == "passphrase" {
+					anyhow::ensure!(
+						self.passphrase.is_none(),
+						"set the SRT passphrase only once via --passphrase, MOQ_SRT_PASSPHRASE or the URL"
+					);
+					self.passphrase = Some(value.parse()?);
+				}
+			}
+		}
+		Ok(())
+	}
 }
 
 /// SRT import args: the endpoint, plus which programs of a multiplex to publish.
@@ -100,15 +127,11 @@ fn suggest_program(err: moq_srt::Error) -> anyhow::Error {
 }
 
 /// Accept incoming SRT publishes into the Origin as `target.name`; reject requests (import).
-pub async fn listen_import(
-	target: ImportTarget,
-	addr: SocketAddr,
-	latency: Duration,
-	program: Option<moq_srt::Program>,
-) -> anyhow::Result<()> {
+pub async fn listen_import(target: ImportTarget, addr: SocketAddr, args: ImportArgs) -> anyhow::Result<()> {
+	let program = args.program();
 	let ImportTarget { origin, name, ingest } = target;
 	let name = moq_net::Path::new(&name)?;
-	let mut server = Server::bind(addr, config(latency)).await?;
+	let mut server = Server::bind(addr, config(args.endpoint.latency.into())).await?;
 	tracing::info!(%addr, %name, "SRT listening (import)");
 	notify_ready();
 
@@ -118,10 +141,12 @@ pub async fn listen_import(
 				let origin = origin.clone();
 				let name = name.clone();
 				let ingest = ingest.clone();
+				let passphrase = args.endpoint.passphrase.clone();
 				tokio::spawn(async move {
 					let mut import = Import::new(&origin, name.clone());
 					import.ingest = ingest;
 					import.program = program;
+					import.passphrase = passphrase;
 					if let Err(err) = publish.accept(import).await {
 						let err = suggest_program(err);
 						tracing::warn!(%name, err = format!("{err:#}"), "SRT ingest ended with error");
@@ -158,10 +183,12 @@ pub async fn listen_export(
 			Request::Play(play) => {
 				let origin = origin.clone();
 				let name = name.clone();
+				let passphrase = args.endpoint.passphrase.clone();
 				tokio::spawn(async move {
 					let mut export = Export::new(&origin, name.clone());
 					export.follow = follow;
 					export.stitch = stitch;
+					export.passphrase = passphrase;
 					if let Err(err) = play.accept(export).await {
 						tracing::warn!(%name, %err, "SRT request ended with error");
 					}
@@ -180,21 +207,17 @@ pub async fn listen_export(
 }
 
 /// Dial a remote SRT server and pull its stream into the Origin under `target.name` (import).
-pub async fn connect_import(
-	target: ImportTarget,
-	url: Url,
-	latency: Duration,
-	program: Option<moq_srt::Program>,
-) -> anyhow::Result<()> {
+pub async fn connect_import(target: ImportTarget, url: Url, args: ImportArgs) -> anyhow::Result<()> {
 	let (addr, resource) = parse_url(&url).await?;
 	let name = moq_net::Path::new(&target.name)?;
 	tracing::info!(url = %RedactedUrl::new(&url), %name, "SRT client pulling");
 	notify_ready();
 
-	let client = moq_srt::Client::new(addr, resource, config(latency)).map_err(suggest_program)?;
+	let client = moq_srt::Client::new(addr, resource, config(args.endpoint.latency.into())).map_err(suggest_program)?;
 	let mut import = Import::new(&target.origin, name);
 	import.ingest = target.ingest;
-	import.program = program;
+	import.program = args.program();
+	import.passphrase = args.endpoint.passphrase;
 	client.pull(import).await.map_err(suggest_program)
 }
 
@@ -214,15 +237,22 @@ pub async fn connect_export(
 	let mut export = Export::new(&origin, name);
 	export.follow = args.follow.into();
 	export.stitch = args.stitch;
+	export.passphrase = args.endpoint.passphrase;
 	Ok(client.publish(export).await?)
 }
 
 /// Parse `srt://host:port?streamid=<resource>` into a resolved address and resource.
 /// The resource falls back to the URL path when `streamid` is absent.
 async fn parse_url(url: &Url) -> anyhow::Result<(SocketAddr, String)> {
-	anyhow::ensure!(url.scheme() == "srt", "srt url must use the srt scheme: {url}");
+	anyhow::ensure!(
+		url.scheme() == "srt",
+		"srt url must use the srt scheme: {}",
+		RedactedUrl::new(url)
+	);
 
-	let host = url.host_str().with_context(|| format!("srt url missing host: {url}"))?;
+	let host = url
+		.host_str()
+		.with_context(|| format!("srt url missing host: {}", RedactedUrl::new(url)))?;
 	let port = url.port().context("srt url must include a port: srt://host:port")?;
 	let addr = tokio::net::lookup_host((host, port))
 		.await?
@@ -240,54 +270,4 @@ async fn parse_url(url: &Url) -> anyhow::Result<(SocketAddr, String)> {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	// Numeric hosts resolve without touching DNS, so these stay offline.
-	async fn parse(url: &str) -> anyhow::Result<(SocketAddr, String)> {
-		parse_url(&Url::parse(url).unwrap()).await
-	}
-
-	#[tokio::test]
-	async fn resource_from_streamid() {
-		let (addr, resource) = parse("srt://127.0.0.1:9000?streamid=live/cam").await.unwrap();
-		assert_eq!(addr.port(), 9000);
-		assert_eq!(resource, "live/cam");
-	}
-
-	#[tokio::test]
-	async fn resource_from_path() {
-		let (_, resource) = parse("srt://127.0.0.1:9000/live/cam").await.unwrap();
-		assert_eq!(resource, "live/cam");
-	}
-
-	#[tokio::test]
-	async fn rejects_non_srt_scheme() {
-		assert!(parse("udp://127.0.0.1:9000").await.is_err());
-	}
-
-	/// A multiplex refusal names the flag that resolves it; other errors pass through unchanged.
-	#[test]
-	fn a_multiplex_suggests_the_program_flag() {
-		let _clock =
-			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
-		let mut import = moq_mux::container::ts::Import::new(broadcast, catalog.reserve());
-		let refused = import
-			.decode_at(&crate::publish::tests::two_programs(), None)
-			.unwrap_err();
-		let err = suggest_program(moq_srt::Error::Mux(refused.into()));
-		let err = format!("{err:#}");
-		assert!(err.contains("--program") && err.contains("programs (1, 2)"), "{err}");
-
-		let err = format!("{:#}", suggest_program(moq_srt::Error::InvalidResource("a=b".into())));
-		assert!(!err.contains("--program"), "{err}");
-	}
-
-	#[tokio::test]
-	async fn requires_port_and_resource() {
-		assert!(parse("srt://127.0.0.1").await.is_err());
-		assert!(parse("srt://127.0.0.1:9000").await.is_err());
-	}
-}
+mod test;

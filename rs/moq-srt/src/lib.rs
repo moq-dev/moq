@@ -55,3 +55,6 @@ pub use error::{Error, Refused, Result};
 pub use passphrase::Passphrase;
 pub use server::{Config, Export, Import, Play, Played, Publish, Published, Reject, Request, Server};
 pub use ts::Program;
+
+#[cfg(test)]
+mod libsrt;

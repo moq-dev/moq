@@ -26,6 +26,13 @@ ffplay srt://localhost:9000
 moq --connect https://relay.example.com/anon --broadcast event.hang import srt --connect 'srt://encoder.example.com:9000?streamid=live/cam'
 ```
 
+For AES encryption, set `MOQ_SRT_PASSPHRASE` to a shared UTF-8 passphrase
+of 10 to 79 bytes. It applies to every SRT stage and keeps the secret out
+of shell history and process listings. A listener requires the same value
+from every caller. For separate passphrases, use `--passphrase` per stage.
+A dial also accepts `?passphrase=…` in its SRT `--connect` URL, which
+conflicts with the flag or environment variable.
+
 Each connection publishes under a fresh
 [identity](/concept/moq-lite#publisher-identities), so an encoder that reconnects
 while its stale connection is still open replaces it once the new feed has

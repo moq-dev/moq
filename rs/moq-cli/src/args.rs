@@ -294,6 +294,23 @@ impl Invocation {
 			));
 		}
 
+		for stage in &mut stages {
+			let endpoint = match stage {
+				Command::Import(Import {
+					source: ImportSource::Srt(args),
+					..
+				}) => &mut args.endpoint,
+				Command::Export(Export {
+					sink: ExportSink::Srt(args),
+					..
+				}) => &mut args.endpoint,
+				_ => continue,
+			};
+			endpoint
+				.resolve_passphrase()
+				.map_err(|err| ParseError::new(ParseErrorKind::ValueValidation, format!("error: {err}\n")))?;
+		}
+
 		Ok(Self {
 			log: cli.log,
 			moq: cli.moq,
@@ -466,8 +483,14 @@ fn parse_error(
 	spec: &usage_rs::argv::spec::Spec<'_>,
 	root: &usage_rs::Command<'_>,
 	argv: &[&OsStr],
-	err: usage_rs::Error<'_, '_>,
+	mut err: usage_rs::Error<'_, '_>,
 ) -> ParseError {
+	// Usage echoes a failed conversion's input, including secrets in malformed URLs.
+	if let usage_rs::Error::InvalidValue(value) = &mut err
+		&& matches!(value.name, "passphrase" | "srt-connect")
+	{
+		value.value = "[redacted]".into();
+	}
 	let kind = match &err {
 		usage_rs::Error::Help { .. } | usage_rs::Error::HelpAll { .. } => ParseErrorKind::DisplayHelp,
 		usage_rs::Error::Version { .. } => ParseErrorKind::DisplayVersion,
