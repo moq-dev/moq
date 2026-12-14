@@ -16,10 +16,14 @@ import {
 	error,
 	NotFound,
 	ProtocolViolation,
+	peerEnded,
 	reason,
+	SessionCode,
+	SessionError,
 	StreamCode,
 	StreamError,
 	servedError,
+	sessionClosed,
 	TimestampMismatch,
 	toStreamCode,
 	unauthorized,
@@ -1287,6 +1291,14 @@ export class Publisher {
 		}
 	}
 
+	#isCancel(err: unknown): boolean {
+		if (err instanceof SessionError) return err.code === SessionCode.Cancel;
+		if (err instanceof StreamError && (err.code === StreamCode.Cancel || err.code === StreamCode.SessionClosed))
+			return true;
+		// Native WebTransport can report session loss as an uncoded stream reset.
+		return sessionClosed(err) || peerEnded(this.#quic, err);
+	}
+
 	async #serveSubscribe(
 		msg: Subscribe,
 		stream: Stream,
@@ -1623,7 +1635,7 @@ export class Publisher {
 			// The served track's error, such as a malformed group upstream, ends only this
 			// subscription: its decoder (`SubscriptionControls`) closes the session for its own input.
 			const e = servedError(error(err));
-			if (e === cancel) console.debug(`publish cancelled: broadcast=${msg.broadcast} track=${track.name}`);
+			if (this.#isCancel(e)) console.debug(`publish cancelled: broadcast=${msg.broadcast} track=${track.name}`);
 			else console.warn(`publish error: broadcast=${msg.broadcast} track=${track.name} error=${reason(e)}`);
 			track.close(e);
 			legacy?.close(e);
@@ -3461,7 +3473,8 @@ export class Publisher {
 			}
 		} catch (err: unknown) {
 			closeViolation(this.#quic, err);
-			console.warn("probe stream error", err);
+			if (this.#isCancel(err)) console.debug("probe stream error", err);
+			else console.warn("probe stream error", err);
 		} finally {
 			stream.close();
 			await reading;

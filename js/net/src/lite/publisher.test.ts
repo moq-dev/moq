@@ -7,7 +7,15 @@ import { Producer as BroadcastProducer } from "../broadcast.ts";
 import { askedFirst } from "../claim.test-util.ts";
 import { accept as acceptSession, connect as connectSession } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
-import { fromTransport, ProtocolViolation, SessionCode, StreamCode, StreamError, toStreamCode } from "../error.ts";
+import {
+	fromTransport,
+	ProtocolViolation,
+	SessionCode,
+	SessionError,
+	StreamCode,
+	StreamError,
+	toStreamCode,
+} from "../error.ts";
 import { Consumer as GroupConsumer, type Producer as GroupProducer } from "../group.ts";
 import { randomHop } from "../hop.ts";
 import * as Identity from "../identity.ts";
@@ -3295,6 +3303,57 @@ test("lite draft-05: a peer FIN interrupts a blocked SUBSCRIBE_START", async () 
 		// Also unwinds the old behavior when this regression fails.
 		sub.release();
 		await sub.close();
+	}
+});
+
+test.each([
+	["remote Cancel", Object.assign(new Error(), { source: "stream", streamErrorCode: StreamCode.Cancel }), true],
+	["closed session", new StreamError(StreamCode.SessionClosed), true],
+	["session Cancel", new SessionError(SessionCode.Cancel), true],
+	["transport teardown", Object.assign(new Error(), { source: "session" }), true],
+	["uncoded reset", Object.assign(new Error(), { source: "stream", streamErrorCode: null }), true],
+	["delivery timeout", new StreamError(StreamCode.DeliveryTimeout), false],
+	["session failure", new SessionError(SessionCode.Internal), false],
+	["write failure", new Error("write failed"), false],
+] as const)("publisher log level for %s", async (_, failure, cancelled) => {
+	const sub = await servedSubscription({ startGroup: 0n, gated: true });
+	const warn = spyOn(console, "warn").mockImplementation(() => {});
+	const debug = spyOn(console, "debug").mockImplementation(() => {});
+	try {
+		sub.serve(0n);
+		await sub.parked;
+		sub.release(failure);
+		await sub.serving;
+		expect(warn).toHaveBeenCalledTimes(cancelled ? 0 : 1);
+		if (cancelled) expect(debug).toHaveBeenCalledWith(expect.stringContaining("publish cancelled"));
+		else expect(warn).toHaveBeenCalledWith(expect.stringContaining("publish error"));
+	} finally {
+		warn.mockRestore();
+		debug.mockRestore();
+		await sub.close();
+	}
+});
+
+test("publisher logs a reset probe at debug", async () => {
+	const version = Version.DRAFT_05;
+	const pair = createMockTransportPair(ALPN_05, { stats: { smoothedRtt: 12 } });
+	const publisher = new Publisher(pair.server, version, randomHop());
+	const client = await Stream.open(pair.client, { version });
+	const server = defined(await Stream.accept(pair.server, version));
+	const warn = spyOn(console, "warn").mockImplementation(() => {});
+	const debug = spyOn(console, "debug").mockImplementation(() => {});
+	try {
+		const serving = publisher.runProbe(server);
+		client.writer.reset(new StreamError(StreamCode.Cancel));
+		await serving;
+		expect(warn).not.toHaveBeenCalled();
+		expect(debug).toHaveBeenCalledWith("probe stream error", expect.any(StreamError));
+	} finally {
+		warn.mockRestore();
+		debug.mockRestore();
+		client.close();
+		publisher.close();
+		pair.client.close();
 	}
 });
 
