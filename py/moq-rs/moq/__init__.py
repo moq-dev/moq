@@ -48,6 +48,7 @@ from .session import (
     Reservation,
     Session,
     Tokens,
+    TokenWatch,
     Viewer,
     Viewers,
 )
@@ -88,7 +89,6 @@ from .types import (
     Timestamp,
     TokenStatus,
     TokenVerdict,
-    TokenWatch,
     TrackInfo,
     TrackRefresh,
     WebSocketConfig,

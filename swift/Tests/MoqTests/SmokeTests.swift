@@ -321,15 +321,16 @@ final class SmokeTests: XCTestCase {
         XCTAssertEqual(setup.status().grant, everything)
         setup.cancel()
         do {
-            _ = try await setup.changed()
+            _ = try await setup.next()
             XCTFail("expected cancellation")
         } catch MoqError.Cancelled {}
         XCTAssertEqual(setup.status().grant, everything)
 
         let idle = try tokens.watch("idle")
+        guard case .pending = try await idle.next().verdict else { return XCTFail("expected pending") }
         session.cancel(code: 0)
         do {
-            _ = try await idle.changed()
+            _ = try await idle.next()
             XCTFail("expected shutdown")
         } catch MoqError.Closed {}
         let end = try await updates.next()

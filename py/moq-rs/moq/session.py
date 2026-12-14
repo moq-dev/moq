@@ -14,16 +14,18 @@ from moq_ffi import (
     MoqReservation,
     MoqSession,
     MoqTokens,
+    MoqTokenWatch,
     MoqViewer,
     MoqViewers,
 )
 
 from ._records import _strs
+from ._stream import _Stream
 from .errors import is_shutdown
 from .origin import OriginConsumer, OriginProducer
 from .publish import TrackDemand
 from .subscribe import BroadcastConsumer
-from .types import ConnectionState, ConnectionStats, Grant, RateTarget, TokenWatch
+from .types import ConnectionState, ConnectionStats, Grant, RateTarget, TokenStatus
 
 
 class Session:
@@ -247,6 +249,36 @@ class Credential:
     def cancel(self) -> None:
         """Release the credential now: withdrawn at once unless a route or claim still
         names it, and every :meth:`answered` call raises ``moq.Error.Cancelled``."""
+        self._inner.cancel()
+
+
+class TokenWatch(_Stream[TokenStatus]):
+    """Iterate over one token's current status and changes until shutdown.
+
+    Use as an async context manager to cancel the watch on exit.
+    """
+
+    def __init__(self, inner: MoqTokenWatch) -> None:
+        self._inner = inner
+
+    def status(self) -> TokenStatus:
+        """Read the current status without consuming a change, even after cancellation."""
+        return TokenStatus._from_ffi(self._inner.status())
+
+    async def next(self) -> TokenStatus:
+        """Return the current status on the first call, then wait for changes. Refusals arrive as values."""
+        return TokenStatus._from_ffi(await self._inner.next())
+
+    async def _next(self) -> TokenStatus | None:
+        try:
+            return await self.next()
+        except Exception as err:
+            if is_shutdown(err):
+                return None
+            raise
+
+    def cancel(self) -> None:
+        """End current and future waits without withdrawing the token."""
         self._inner.cancel()
 
 

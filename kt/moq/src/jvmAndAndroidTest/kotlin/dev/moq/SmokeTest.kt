@@ -64,7 +64,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeoutOrNull
@@ -1452,10 +1451,7 @@ class SmokeTest {
                     val setup = tokens.watch("setup")
                     val extra = tokens.watch("extra")
                     val late = tokens.watch("extra")
-                    val updates =
-                        async(start = CoroutineStart.UNDISPATCHED) {
-                            extra.updates().take(2).toList()
-                        }
+                    assertIs<TokenVerdictPending>(extra.next().verdict)
                     assertIs<TokenVerdictPending>(extra.status().verdict)
                     assertNull(extra.status().grant)
                     tokens.set(listOf("setup", "extra"))
@@ -1463,18 +1459,17 @@ class SmokeTest {
                     assertEquals(everything, moq.grants().grant())
                     assertIs<TokenVerdictGranted>(setup.status().verdict)
                     setup.cancel()
-                    assertFailsWith<MoqException.Cancelled> { setup.changed() }
+                    assertFailsWith<MoqException.Cancelled> { setup.next() }
                     assertEquals(everything, setup.status().grant)
-                    val statuses = updates.await()
+                    val status = extra.updates().first()
                     val idle = tokens.watch("idle")
+                    assertIs<TokenVerdictPending>(idle.next().verdict)
                     moq.session.cancel(0u)
-                    assertFailsWith<MoqException.Closed> { idle.changed() }
-                    assertIs<TokenVerdictPending>(idle.updates().toList().single().verdict)
+                    assertFailsWith<MoqException.Closed> { idle.next() }
                     assertIs<TokenVerdictRefused>(late.updates().toList().single().verdict)
-                    assertIs<TokenVerdictPending>(statuses.first().verdict)
-                    val denied = assertIs<TokenVerdictRefused>(statuses.last().verdict)
+                    val denied = assertIs<TokenVerdictRefused>(status.verdict)
                     assertIs<MoqException.Unsupported>(denied.error)
-                    assertNull(statuses.last().grant)
+                    assertNull(status.grant)
                     session.cancel(0u)
                 }
             }

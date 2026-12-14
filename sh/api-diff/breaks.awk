@@ -64,7 +64,7 @@ function records(side,   i, j, prefix, body, scope, start, record) {
         body = substr(lines[i], 2)
         if (body == "namespace moq {") scope = 1
         else if (!scope) continue
-        else if (body ~ /^#/) scope = 0
+        else if (body ~ /^#/) scope = 0  # Stop guessing namespace depth across conditional compilation.
         else if (body ~ /^namespace /) scope++
         else if (body == "}") scope--
         if (scope == 1 && prefix == side && body ~ /^struct [a-zA-Z0-9_]+ \{$/) {

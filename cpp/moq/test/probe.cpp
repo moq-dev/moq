@@ -492,15 +492,16 @@ int main(int argc, char **argv)
 	CHECK(!empty && std::holds_alternative<moq::Error::kConfig>(empty.error().get_variant()));
 	auto setup = ok(tokens->watch("setup"), "watch setup");
 	auto extra = ok(tokens->watch("extra"), "watch extra");
-	auto initial_status = extra->status();
+	auto late = ok(tokens->watch("extra"), "watch late");
+	auto initial_status = ok(extra->next().get(), "initial status");
 	CHECK(std::holds_alternative<moq::TokenVerdict::kPending>(initial_status.verdict.get_variant()) &&
 	      !initial_status.grant);
 	ok(tokens->set({"setup", "extra"}), "set tokens");
-	auto denied = ok(extra->changed().get(), "extra verdict");
+	auto denied = ok(extra->next().get(), "extra verdict");
 	const auto *reason = std::get_if<moq::TokenVerdict::kRefused>(&denied.verdict.get_variant());
 	CHECK(reason && std::holds_alternative<moq::Error::kUnsupported>(reason->error.get_variant()) && !denied.grant);
 	setup->cancel();
-	auto cancelled = setup->changed().get();
+	auto cancelled = setup->next().get();
 	CHECK(!cancelled && std::holds_alternative<moq::Error::kCancelled>(cancelled.error().get_variant()));
 	auto granted = setup->status();
 	CHECK(std::holds_alternative<moq::TokenVerdict::kGranted>(granted.verdict.get_variant()) && granted.grant);
@@ -592,9 +593,10 @@ int main(int argc, char **argv)
 	CHECK(std::holds_alternative<moq::Error::kCancelled>(refused.error().get_variant()));
 
 	ok(broadcast->close(), "broadcast close");
-	auto idle = ok(tokens->watch("idle"), "watch idle");
+	auto delayed = ok(late->next().get(), "late verdict");
+	CHECK(std::holds_alternative<moq::TokenVerdict::kRefused>(delayed.verdict.get_variant()));
 	session->cancel(0);
-	auto shutdown = idle->changed().get();
+	auto shutdown = late->next().get();
 	CHECK(!shutdown && std::holds_alternative<moq::Error::kClosed>(shutdown.error().get_variant()));
 	served->cancel(0);
 	server->cancel();

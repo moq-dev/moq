@@ -295,7 +295,7 @@ func tokenStatusFromFFI(status ffi.MoqTokenStatus) TokenStatus {
 		verdict = TokenVerdictGranted{}
 	case ffi.MoqTokenVerdictRefused:
 		verdict = TokenVerdictRefused{Error: v.Error}
-	case ffi.MoqTokenVerdictUnknown:
+	default:
 		verdict = TokenVerdictUnknown{}
 	}
 	return TokenStatus{Verdict: verdict, Grant: grantFromFFI(status.Grant)}
@@ -311,16 +311,14 @@ func (w *TokenWatch) Status() TokenStatus {
 	return tokenStatusFromFFI(w.inner.Status())
 }
 
-// Read starts a change loop with the current status, consuming changes up to this snapshot.
-func (w *TokenWatch) Read() TokenStatus {
-	return tokenStatusFromFFI(w.inner.Read())
-}
-
-// Changed waits for a change since creation, Read or the previous change.
+// Next returns the current status on the first call, then waits for changes.
 // A refusal arrives in the status. Cancelling ctx ends only this call.
-func (w *TokenWatch) Changed(ctx context.Context) (TokenStatus, error) {
-	status, err := bridge.Call(ctx, nil, w.inner.Changed)
-	return tokenStatusFromFFI(status), err
+func (w *TokenWatch) Next(ctx context.Context) (TokenStatus, error) {
+	status, err := bridge.Call(ctx, nil, w.inner.Next)
+	if err != nil {
+		return TokenStatus{}, err
+	}
+	return tokenStatusFromFFI(status), nil
 }
 
 // Cancel ends current and future waits without withdrawing the token.
