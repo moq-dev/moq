@@ -790,7 +790,7 @@ impl Subscriber {
 		}
 	}
 
-	/// The recorded session end, or cancellation when the dispatcher was dropped.
+	/// The recorded session end, or stream cancellation for a run dropped mid-session.
 	fn end_reason(&self) -> Error {
 		self.ended
 			.lock()
@@ -1243,13 +1243,14 @@ pub(super) struct SubscriberDriver {
 	/// session's one Announce Stream in place of `announces`. Parked in its own task set so
 	/// idle group/frame polls skip the route stream's channel polls and flushes.
 	routes: Option<(kio::Tasks<route_stream::RouteStream>, kio::TaskKey)>,
+	/// Drop the sources after active subscription cleanup but before the group receivers:
+	/// each lingering copy must end its open groups before their receivers cancel them.
+	sources: kio::Tasks<SourceServe>,
 	uni: UniAccept,
 	/// PROBE feedback; finishes quietly when unsupported or given up on.
 	bandwidth: Option<RecvBandwidth>,
 	/// Datagram receive; inert on a version or transport without datagrams.
 	datagrams: Option<DatagramRecv>,
-	/// One machine per minted source, serving the origin's track requests.
-	sources: kio::Tasks<SourceServe>,
 }
 
 impl SubscriberDriver {

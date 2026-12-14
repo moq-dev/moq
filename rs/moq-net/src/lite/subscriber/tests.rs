@@ -5707,21 +5707,26 @@ async fn an_in_flight_track_info_keeps_its_identity() {
 	}
 }
 
+fn track_info_bytes(version: Version) -> Vec<u8> {
+	let mut info = Vec::new();
+	lite::TrackInfo {
+		refresh: crate::track::Refresh::default(),
+		priority: 0,
+		max_age: Some(Duration::from_secs(1)),
+		timescale: Some(Timescale::MILLI),
+		compression: crate::track::Compression::None,
+	}
+	.encode(&mut crate::coding::Encoder::new(&mut info, version.into()), version)
+	.unwrap();
+	info
+}
+
 /// Accepting the TRACK_INFO sends no SUBSCRIBE_UPDATE, even when the publisher keeps
 /// groups for less than the subscriber waits: the publisher applies its own max age.
 #[kio::test]
 async fn accepting_track_info_sends_no_subscribe_update() {
 	for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
-		let mut info = Vec::new();
-		lite::TrackInfo {
-			refresh: crate::track::Refresh::default(),
-			priority: 0,
-			max_age: Some(Duration::from_secs(1)),
-			timescale: Some(Timescale::MILLI),
-			compression: crate::track::Compression::None,
-		}
-		.encode(&mut crate::coding::Encoder::new(&mut info, version.into()), version)
-		.unwrap();
+		let info = track_info_bytes(version);
 		let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![info, Vec::new()]);
 		let subscriber = pipelining(crate::driver::Transport::new(session.clone()), version);
 		let wait = Duration::from_secs(10);
@@ -5914,30 +5919,32 @@ async fn an_idle_cancel_owes_the_group_no_parked_stream_took() {
 	);
 }
 
+fn open_group_bytes(key: u64, payload: u8) -> Vec<u8> {
+	let version = Version::Lite07;
+	let mut bytes = Vec::new();
+	let mut w = crate::coding::Encoder::new(&mut bytes, version.into());
+	lite::DataType::Group.encode(&mut w, version).unwrap();
+	lite::Group {
+		subscribe: 0,
+		key,
+		frame_start: 0,
+	}
+	.encode(&mut w, version)
+	.unwrap();
+	// A one-byte payload's length plus one: frame 0 carries no delta, sitting at the
+	// group's key.
+	w.varint(2).unwrap();
+	w.u8(payload);
+	bytes
+}
+
 /// A group stream that beats its subscription's TRACK_INFO waits after its header,
 /// unread, and the accept opens the groups that waited in the order they arrived.
 #[kio::test]
 async fn a_group_that_beats_its_track_info_waits_for_it() {
 	let version = Version::Lite07;
-	let group = |key: u64, payload: u8| {
-		let mut bytes = Vec::new();
-		let mut w = crate::coding::Encoder::new(&mut bytes, version.into());
-		lite::DataType::Group.encode(&mut w, version).unwrap();
-		lite::Group {
-			subscribe: 0,
-			key,
-			frame_start: 0,
-		}
-		.encode(&mut w, version)
-		.unwrap();
-		// A one-byte payload's length plus one: frame 0 carries no delta, sitting at the
-		// group's key.
-		w.varint(2).unwrap();
-		w.u8(payload);
-		bytes
-	};
 	let session = crate::lite::test_transport::ScriptedSession::eof(Vec::new())
-		.with_incoming_unis(vec![group(3, 30), group(2, 20)]);
+		.with_incoming_unis(vec![open_group_bytes(3, 30), open_group_bytes(2, 20)]);
 	let subscriber = pipelining(crate::driver::Transport::new(session.clone()), version);
 	subscriber
 		.subscribes
@@ -6203,42 +6210,31 @@ async fn the_session_end_closes_its_sources_before_its_subscriptions() {
 async fn dropping_the_driver_ends_an_unsubscribed_copy() {
 	for reason in [None, Some(crate::SessionError::Unauthorized)] {
 		let waiter = kio::Waiter::noop();
-		let open = kio::Producer::new(true);
-		let session = SinkSession::gated_bi(open.consume());
-		let (mut source, _consumer, _route) = listed_source(session, crate::auth::Link::new(false), Default::default());
+		let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![
+			track_info_bytes(Version::Lite07),
+			Vec::new(),
+		]);
+		let (source, consumer, _route) =
+			listed_source(session.clone(), crate::auth::Link::new(false), Default::default());
 		let subscriber = source.subscriber.clone();
 		let mut driver = SubscriberDriver::new(subscriber.clone(), Vec::new(), false, route_stream::Publish::idle());
-		let serve = TrackServe {
-			validity: Default::default(),
-			route: None,
-			source: None,
-			subscriber: subscriber.clone(),
-			path: Path::from_static("room"),
-			identity: None,
-			node: None,
-			name: "video".into(),
-			meta: false,
-		};
-		let broadcast = crate::broadcast::Info::new().produce();
-		let mut serving = ServeLoop::new(&serve, broadcast.reserve_track("video").unwrap(), Default::default());
-		let mut subscription = serving
-			.serving
-			.subscribe(Subscription::default().with_ranges([track::Range::groups(0..)]));
-		assert!(serving.poll(&serve, &waiter).is_pending());
-		assert_eq!(subscriber.subscribes.lock().len(), 1);
-		let _group = serving.serving.append_next().unwrap();
-		let mut reader = subscription.assert_group();
-		drop(subscription);
-		assert!(serving.poll(&serve, &waiter).is_pending());
-		assert!(subscriber.subscribes.lock().is_empty());
-		source.tracks.push(TrackServeRun {
-			gate: serve.gate(),
-			serve,
-			state: TrackRunState::Serve(serving),
-			datagrams: None,
-			finished: None,
-		});
 		driver.sources.push(source);
+		let mut waiting = consumer
+			.track("video")
+			.unwrap()
+			.subscribe(Subscription::default().with_ranges([track::Range::groups(0..)]));
+		assert!((&mut waiting).now_or_never().is_none());
+		assert!(driver.sources.poll(&waiter).is_pending());
+		let mut subscription = waiting.now_or_never().expect("accepted").unwrap();
+		assert_eq!(subscriber.subscribes.lock().len(), 1);
+		session.push_incoming_uni(open_group_bytes(0, 7));
+		assert!(driver.uni.poll(&waiter).is_pending());
+		let mut reader = subscription.assert_group();
+		assert_eq!(reader.read_frame().await.unwrap().unwrap().payload.as_ref(), &[7]);
+		drop(subscription);
+		assert!(driver.sources.poll(&waiter).is_pending());
+		assert!(subscriber.subscribes.lock().is_empty());
+		assert!(reader.poll_read_frame(&waiter).is_pending());
 		if let Some(reason) = &reason {
 			driver.abort(&Error::Session(reason.clone()));
 		}
@@ -6255,13 +6251,13 @@ async fn dropping_the_driver_ends_an_unsubscribed_copy() {
 /// A lite-07 source of `room` over `session`, a consumer to list it through, and the
 /// route that keeps it served.
 fn listed_source(
-	session: SinkSession,
+	session: impl crate::transport::poll::Boxable,
 	auth: crate::auth::Link,
 	validity: crate::model::broadcast::RequestValidity,
 ) -> (SourceServe, crate::broadcast::Consumer, kio::Producer<()>) {
 	let subscriber = Subscriber::new(SubscriberConfig {
 		runtime: crate::clock::sim(),
-		session: crate::driver::Transport::new(session.clone()),
+		session: crate::driver::Transport::new(session),
 		origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 		recv_bandwidth: None,
 		version: Version::Lite07,
