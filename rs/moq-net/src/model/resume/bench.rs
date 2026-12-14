@@ -52,6 +52,8 @@ impl SkipSwitch {
 					reader.poll_recv_group(&kio::Waiter::noop()),
 					Poll::Ready(Ok(Some(_)))
 				));
+				// A live relay is already polling for drops when its upstream switches.
+				assert!(reader.poll_drop(&kio::Waiter::noop()).is_pending());
 				reader
 			})
 			.collect();
