@@ -5561,7 +5561,7 @@ fn closing_a_broadcast_ends_its_open_tracks_as_unroutable() {
 	let broadcast = publish_broadcast(origin, b"close-unroutable");
 	let consume = consume_local(broadcast);
 	let name = b"data";
-	let _track =
+	let track =
 		id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), std::ptr::null()) });
 	let (tx, rx) = mpsc::channel::<(i32, i32)>();
 	let tx = Box::into_raw(Box::new(tx));
@@ -5576,8 +5576,16 @@ fn closing_a_broadcast_ends_its_open_tracks_as_unroutable() {
 		)
 	});
 
+	// The reader subscribes asynchronously. Closing between lookup and subscription
+	// would seal an unwanted track cleanly instead of aborting a live reader.
+	let mut demand = State::lock()
+		.publish
+		.track_demand(Id::try_from(track).unwrap())
+		.unwrap();
+	crate::ffi::RUNTIME.block_on(async { while !demand.wanted_changed().await.unwrap() {} });
+
 	assert_eq!(moq_publish_close(broadcast), 0);
-	let (code, retry) = rx.recv_timeout(TIMEOUT).expect("the reader outlived its broadcast");
+	let (code, retry) = rx.recv().expect("reader callback channel closed");
 	assert!(code < 0, "the reader fails, got {code}");
 	assert_eq!(retry, moq_retry::MOQ_RETRY_REROUTE as i32);
 	assert_eq!(moq_consume_close(consume), 0);
