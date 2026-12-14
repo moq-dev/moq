@@ -1619,9 +1619,10 @@ it("buffered video holds its poster until its own span reaches the floor", async
 	const group = hooks.createEmpty(playback.track, 0n);
 	try {
 		group.writeFrame(legacyFrame(Duration.micros(0)));
-		group.writeFrame(legacyFrame(Duration.micros(40_000)));
 		await waitFor(playback.decoder.out.frame, (value) => value?.timestamp === 0);
 		expect(playback.decoder.out.frame.peek()?.timestamp).toBe(0);
+		expect(playback.sync.playing.peek()).toBe(false);
+		group.writeFrame(legacyFrame(Duration.micros(40_000)));
 		await clock.advance(500);
 		expect(playback.decoder.out.frame.peek()?.timestamp).toBe(0);
 		group.writeFrame(legacyFrame(Duration.micros(100_000)));
