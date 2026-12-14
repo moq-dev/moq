@@ -853,7 +853,8 @@ async fn javascript_exhausts(
 	let mut partial = partial_frame(&mut low).await;
 	read_partial(&mut partial, window * 3 / 4).await;
 
-	// Park the low read before asking for another half-window. Waiting for high first
+	// On the current-thread runtime the driver wakes this read before the next I/O
+	// turn. Park it before asking for another half-window. Waiting for high first
 	// lets the publisher answer STOP_SENDING with a lite-06 SUBSCRIBE_DROP, which
 	// can settle a subsequent refill as Old instead of exposing the local eviction.
 	let (stopped, sent) = tokio::join!(
