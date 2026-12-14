@@ -8,9 +8,10 @@ import { Manual } from "@moq/clock/test";
 import { accept, connect, type Session } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
 import * as Ietf from "./ietf/index.ts";
+import { RequestOk } from "./ietf/request.ts";
 import { SubscribeUpdate } from "./ietf/subscribe.ts";
 import * as Lite from "./lite/index.ts";
-import { createMockTransportPair, type MockTransport } from "./mock.ts";
+import { createMockTransportPair, type MockTransport, settlesWithin } from "./mock.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { Writer } from "./stream.ts";
@@ -26,9 +27,13 @@ const LOW = -100;
 const HIGH = 100;
 
 // Dial a session that consumes what `origin` serves.
-async function session(protocol: string, origin: OriginProducer): Promise<[Session, Session]> {
+async function session(
+	protocol: string,
+	origin: OriginProducer,
+	ack?: { hold?: Promise<void> },
+): Promise<[Session, Session]> {
 	const pair = createMockTransportPair(protocol);
-	lateAcks(pair.client);
+	lateAcks(pair.client, ack);
 	return Promise.all([
 		connect({ url, transport: pair.client }),
 		accept({ transport: pair.server, url, publish: origin.consume() }),
@@ -37,14 +42,16 @@ async function session(protocol: string, origin: OriginProducer): Promise<[Sessi
 
 // Acknowledge each write on the client's bidirectional streams a task late, after the peer
 // can already have answered it, as a real send stream may.
-function lateAcks(transport: MockTransport) {
+function lateAcks(transport: MockTransport, ack?: { hold?: Promise<void> }) {
 	const create = transport.createBidirectionalStream.bind(transport);
 	transport.createBidirectionalStream = async (options) => {
 		const stream = await create(options);
 		const inner = stream.writable.getWriter();
 		const writable = new WritableStream<Uint8Array>({
 			async write(chunk) {
+				const hold = ack?.hold;
 				await inner.write(chunk);
+				if (hold !== undefined) await hold;
 				await yieldNow();
 			},
 			close: () => inner.close(),
@@ -105,27 +112,35 @@ test.each(Object.values(Ietf.ALPN))("%s ends a subscription mid-update without a
 	const broadcastRoute = origin.route(path);
 	const broadcast = broadcastRoute.broadcast;
 	const video = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
-	const [client, server] = await session(protocol, origin);
-	let closed: Error | null | undefined;
-	void client.closed.then((err) => {
-		closed = err;
+	// Keep the final update write in flight until the subscriber has decoded both answers.
+	// Otherwise its local close can cancel the reader before the second answer arrives.
+	const drained = Promise.withResolvers<void>();
+	let replies = 0;
+	const decode = RequestOk.decode;
+	const answers = spyOn(RequestOk, "decode").mockImplementation(async (...args) => {
+		const reply = await decode(...args);
+		if (++replies === 2) drained.resolve();
+		return reply;
 	});
+	const ack: { hold?: Promise<void> } = {};
+	const [client, server] = await session(protocol, origin, ack);
 	try {
 		const remote = wireOf(client).consume(path);
 		const low = remote.track("video").subscribe(everyRange({}, { priority: LOW }));
 		await priority(video, LOW);
 		const high = remote.track("video").subscribe(everyRange({}, { priority: HIGH }));
 		await priority(video, HIGH);
+		ack.hold = drained.promise;
 		high.close();
 		await priority(video, LOW);
 		// The publisher has read the update and is answering it as the subscription ends.
 		low.close();
+		await drained.promise;
 		while (video.subscription.peek() !== undefined) await video.subscription.changed();
-		// Each hop is a task or two away, so this lets the subscriber read all the publisher wrote.
-		for (let i = 0; i < 20; i++) await yieldNow();
-		expect(closed).toBeUndefined();
+		expect(await settlesWithin(client.closed, clock)).toBe(false);
 		remote.close();
 	} finally {
+		answers.mockRestore();
 		yielding.mockRestore();
 		broadcast.close();
 		client.abort();
