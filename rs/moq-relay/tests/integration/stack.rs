@@ -4,7 +4,9 @@
 
 use moq_relay::{Config, Relay};
 
-async fn load_and_run(clients: tokio::runtime::Handle) {
+async fn load_and_run(
+	started: tokio::sync::oneshot::Sender<(moq_relay::Ready, moq_relay::shutdown::Trigger, url::Url)>,
+) {
 	// Process-wide: another test in this binary may have installed it first.
 	moq_tokio::crypto::install_default();
 	let mut config = Config::default();
@@ -19,38 +21,32 @@ async fn load_and_run(clients: tokio::runtime::Handle) {
 	let ready = relay.ready();
 	let trigger = relay.shutdown_trigger().clone();
 	let url: url::Url = format!("https://{}/", relay.quic_addr().unwrap()).parse().unwrap();
-	let connected = clients.spawn(async move {
-		ready.wait().await.expect("relay ready");
-		let path = crate::smoke::path_round_trip(crate::smoke::newest_lite_version(), url.clone(), url, "test").await;
-		assert_eq!(path, "test");
-	});
-	let (result, ()) = tokio::join!(relay.run(), async {
-		connected.await.expect("clients failed");
-		trigger.start();
-	});
-	result.expect("run relay");
+	started
+		.send((ready, trigger, url))
+		.unwrap_or_else(|_| panic!("clients stopped"));
+	relay.run().await.expect("run relay");
 }
 
-#[test]
-fn debug_relay_load_and_run_fit_windows_stack() {
+#[tokio::test]
+async fn debug_relay_load_and_run_fit_windows_stack() {
 	kio::clock::host_time();
 	// Keep both client handshakes off the stack under test.
-	let clients = tokio::runtime::Builder::new_multi_thread()
-		.worker_threads(1)
-		.enable_all()
-		.build()
-		.unwrap();
-	let handle = clients.handle().clone();
-	std::thread::Builder::new()
+	let (started, clients) = tokio::sync::oneshot::channel();
+	let relay = std::thread::Builder::new()
 		.stack_size(1024 * 1024)
 		.spawn(move || {
 			tokio::runtime::Builder::new_current_thread()
 				.enable_all()
 				.build()
 				.expect("runtime")
-				.block_on(load_and_run(handle));
+				.block_on(load_and_run(started));
 		})
-		.expect("spawn small-stack thread")
-		.join()
-		.expect("relay panicked");
+		.expect("spawn small-stack thread");
+
+	let (ready, trigger, url) = clients.await.expect("load relay");
+	ready.wait().await.expect("relay ready");
+	let path = crate::smoke::path_round_trip(crate::smoke::newest_lite_version(), url.clone(), url, "test").await;
+	trigger.start();
+	relay.join().expect("relay panicked");
+	assert_eq!(path, "test");
 }
