@@ -1092,6 +1092,7 @@ fn build_mdia(timescale: u32, handler: &[u8; 4], is_video: bool, sample_entry: m
 				stsd: mp4_atom::Stsd {
 					codecs: vec![sample_entry],
 				},
+				stco: Some(mp4_atom::Stco::default()),
 				..Default::default()
 			},
 			..Default::default()

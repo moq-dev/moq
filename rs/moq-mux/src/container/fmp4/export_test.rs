@@ -1109,6 +1109,26 @@ fn live_av() -> (Live, crate::container::Producer<crate::catalog::hang::Wire>) {
 	(live, audio)
 }
 
+#[tokio::test(start_paused = true)]
+async fn synthesized_init_has_empty_chunk_offsets() {
+	use mp4_atom::Decode;
+
+	let (mut live, mut audio) = live_av();
+	live.track.write(video_frame(0, true)).unwrap();
+	audio.write(raw_frame(0, &[0x08, 0xaa], true)).unwrap();
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
+	let init = chunk_now(&mut exporter).await.init().expect("init");
+	let mut data = init.as_ref();
+	mp4_atom::Ftyp::decode(&mut data).unwrap();
+	let moov = mp4_atom::Moov::decode(&mut data).unwrap();
+	assert_eq!(moov.trak.len(), 2);
+	for trak in moov.trak {
+		let stbl = trak.mdia.minf.stbl;
+		assert!(stbl.stco.expect("missing stco").entries.is_empty());
+		assert!(stbl.co64.is_none());
+	}
+}
+
 /// Three GOPs of three 30 fps frames and twelve 20 ms Opus packets cut into groups of
 /// `group` packets, exported whole: the `(track, samples)` of every fragment, with the
 /// init's `(video, audio)` track ids.
