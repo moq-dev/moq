@@ -34,6 +34,7 @@ use crate::util::Idle;
 use rangemap::{RangeInclusiveSet, RangeMap, RangeSet};
 
 use super::super::delivered::Delivered;
+use super::super::record::{Beside, Record};
 use super::super::subscription::{Budget, Cover};
 pub(super) use super::fill::Asking;
 use super::fill::{Ask, FillState, Join};
@@ -2286,10 +2287,37 @@ impl Misses {
 		}
 	}
 
-	/// Take the track's drops that settle `hole` for this reader as its own verdicts: the
-	/// track sheds its drop set under pool pressure, which must not reopen what this reader
-	/// already gave up. Only its record's fold forgets them. The drop poll names them, so
-	/// nothing is reported here.
+	/// A reporting reader borrows the track's answer until it reports it. Use the
+	/// same forgotten spans as `judge`, even if a queue-only poll or a record fold
+	/// already cleared the received pending run. A fill's own answer still stands.
+	pub fn reopen_unreported(&mut self, state: &TrackState, record: &Record) {
+		let drops = &state.cache_state().drops;
+		if self.forgotten == drops.forgotten.revision || self.given_up.is_empty() {
+			return;
+		}
+		for run in drops.forgotten.since(self.forgotten).0 {
+			// Older spans coalesce across runs the track still holds.
+			for gap in drops.map.gaps(&run) {
+				if self.given_up.overlapping(&gap).next().is_none() {
+					continue;
+				}
+				let mut open = record.untold(gap.clone());
+				for (range, pending) in record.pending.overlapping(&gap) {
+					if !pending.received {
+						open.remove(range.clone());
+					}
+				}
+				for range in open.iter() {
+					// Keep judged intact: judge revisits just these candidates below.
+					self.forget(range.clone());
+				}
+			}
+		}
+	}
+
+	/// Adopt the track's verdicts that settle `hole` so reclaiming them cannot reopen
+	/// what this reader already gave up. The drop poll reports them from the track,
+	/// so a reporting reader cannot count adoption alone as a report when folding.
 	fn adopt_drops(&mut self, state: &TrackState, hole: ops::Range<u64>, drift: &Drift) {
 		let mut adopted = false;
 		for (run, gone) in state.cache_state().drops.map.overlapping(&hole) {
@@ -2885,7 +2913,7 @@ fn clip(run: ops::Range<u64>, from: u64, admitted: &RangeInclusiveSet<u64>) -> V
 
 /// The misses a reader gave up, billed with its record and forgotten where it folds: it
 /// settled those keys, so never asks a fill for them again.
-impl super::super::record::Beside for Misses {
+impl Beside for Misses {
 	fn runs(&self) -> u64 {
 		(self.given_up.len() + self.skipped.len() + self.stale.len() + self.unasked.len() + self.lapsed.len()) as u64
 	}

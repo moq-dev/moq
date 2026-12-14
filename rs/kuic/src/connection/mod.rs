@@ -2238,6 +2238,27 @@ impl<R: Route> Conn<R> {
 		});
 	}
 
+	pub fn set_congestion(&mut self, now: Instant, factory: Arc<dyn congestion::Factory + Send + Sync>) {
+		// Paths opened or migrated to later build from the config too.
+		Arc::make_mut(&mut self.config).congestion = factory;
+		let config = &self.config;
+		let rng = &mut self.rng;
+		let ack_frequency = &self.ack_frequency;
+		let target = self.bandwidth_probe.target();
+		self.paths.for_each_mut(|p| {
+			p.rebuild_congestion(now, || rng.random(), config);
+			ack_frequency.sync_controller(&mut p.data);
+			bandwidth_probe::report_target(&mut *p.data.congestion, target);
+			if let Some((_, prev)) = p.prev.as_deref_mut() {
+				ack_frequency.sync_controller(prev);
+				bandwidth_probe::report_target(&mut *prev.congestion, target);
+			}
+		});
+		self.bandwidth_probe.restart();
+		// The new window and pacer may allow what the old ones held back.
+		self.streams.waits.wake_transmit();
+	}
+
 	#[cfg(test)]
 	pub(crate) fn path_changed(&mut self, now: Instant) {
 		let path = R::data_path(self);
@@ -2465,8 +2486,10 @@ impl<R: Route> Conn<R> {
 				ack_eliciting_acked |= info.ack_eliciting;
 				let this_path = info.path_generation == self.paths[path].data.generation();
 				ecn_acked += u64::from(info.ecn && this_path);
-				if info.ecn && !this_path {
-					self.paths[path].spaces[space].on_prior_path_acked(ack.ecn);
+				let numbers = &mut self.paths[path].spaces[space];
+				// One an earlier path or controller sent may carry a mark that isn't this one's
+				if info.ecn && (!this_path || packet < numbers.controller_since) {
+					numbers.on_prior_path_acked(ack.ecn);
 				}
 
 				// Notify MTU discovery that a packet was acked, because it might be an MTU probe. One
@@ -6423,7 +6446,9 @@ fn detect_lost_packets(cx: LossContext<'_>) -> bool {
 			} else {
 				lost_packets.push(packet);
 				size_of_lost_packets += info.size as u64;
-				if info.ack_eliciting && due_to_ack {
+				// A packet sent before a swap, its stamp cleared, takes no part: the controller
+				// swapped in hears nothing of a blackout that began before it
+				if info.ack_eliciting && due_to_ack && info.congestion.is_some() {
 					match persistent_congestion_start {
 						// Two ACK-eliciting packets lost more than congestion_period apart, with no
 						// ACKed packets in between

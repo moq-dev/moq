@@ -8,7 +8,7 @@
 # every cache, the second reruns unchanged), then restores the files. Run it
 # through `quest gate` on a clean tree; it prints one row per run: the variant,
 # scenario, run, and the wall and child CPU seconds sh/dispatch.sh reports.
-# Scenarios: docs (a Markdown page and a shell script), js, go, cpp.
+# Scenarios: docs (a Markdown page and a shell script), script (sh/text.sh only), js, go, cpp.
 set -euo pipefail
 
 ref=${1:?usage: bench/check-cache.sh REF [SCENARIO...]}
@@ -26,6 +26,7 @@ git show "$ref:sh/dispatch.sh" >"$scratch/before.sh"
 cp sh/dispatch.sh "$scratch/after.sh"
 
 declare -A edits=(
+    [script]="sh/text.sh"
     [docs]="CONTRIBUTING.md sh/text.sh"
     [js]="js/signals/src/index.ts"
     [go]="go/wrapper/doc.go"

@@ -10,6 +10,7 @@
 
 #![cfg(target_os = "linux")]
 
+mod congestion;
 mod credit;
 mod echo;
 mod ecn;

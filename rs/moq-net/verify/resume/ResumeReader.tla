@@ -336,8 +336,9 @@ Known(r) == r.kept \cup UNION {{g \in trk[r.copies[i].t].skp : g < End(r.copies[
 \* group the reader lacks under its cap, "keep" while it backs a group being
 \* read, else "no". A group any copy the reader holds declared skipped is
 \* waited for on none, whether or not this copy may still land it. The hour's
-\* budget never passes, so neither `since` (from the serving copy's edge or
-\* `Reader::drained`) nor `expired` is modelled.
+\* budget never passes, so neither `since` (from `Reader::drained` or a
+\* backfill) nor the serving copy's staleness verdict (`Copy::expired`) is
+\* modelled.
 Retains(c, dlv, known) ==
     LET backs(g) == g \in Landed(c.t)
                     \/ MayLand(c.t, g, g + 1, c.floor # None /\ c.floor <= g, {})

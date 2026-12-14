@@ -11,6 +11,8 @@ pub(crate) mod ac3;
 /// Annex B NAL unit framing and conversion.
 pub mod annexb;
 pub mod av1;
+mod bits;
+pub use bits::BitWriter;
 pub(crate) mod cea608;
 pub(crate) mod color;
 pub(crate) mod eac3;

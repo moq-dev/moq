@@ -512,6 +512,20 @@ impl Connection {
 		route!(&mut self.inner, c => c.set_probe_target(bytes_per_second))
 	}
 
+	/// Run congestion control with controllers `factory` builds, from `now` on
+	///
+	/// Each path, and each address a path still keeps from before a migration, gets a controller
+	/// built from what it measured (smoothed RTT and current MTU) with fresh delivery counters,
+	/// told the probe target and the ACK-frequency parameters in force. Paths opened or migrated
+	/// to later build from `factory` too. A new controller hears nothing of the packets sent
+	/// before it: their acknowledgements, losses, CE marks, and spurious losses go unreported,
+	/// and count toward no persistent congestion, though they still count in flight until
+	/// resolved. Whether the connection probes for bandwidth ([`Self::bandwidth_probes`]) follows
+	/// the new controller, and an attempt to reach the probe target starts over.
+	pub fn set_congestion(&mut self, now: Instant, factory: Arc<dyn congestion::Factory + Send + Sync>) {
+		route!(&mut self.inner, c => c.set_congestion(now, factory))
+	}
+
 	/// Resets path-specific settings.
 	///
 	/// This will force-reset several subsystems related to a specific network path.

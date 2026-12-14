@@ -426,6 +426,7 @@ mod tests {
 		endpoint::ConnectionMeta,
 	};
 
+	/// The one-path route adds no storage to the connection or its path.
 	#[test]
 	fn one_path_layout() {
 		println!("test Connection: {} B", size_of::<Connection>());

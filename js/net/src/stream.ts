@@ -234,9 +234,13 @@ export class Stream {
 	 */
 	static async tryOpen(
 		quic: WebTransport,
-		options: OpenOptions & { signal: AbortSignal },
+		options: OpenOptions & {
+			signal: AbortSignal;
+			/** Fail with `StreamCredit` once the peer stops returning stream credit. */
+			stall?: boolean;
+		},
 	): Promise<Stream | undefined> {
-		const opened = await lines(quic).bi.open(options.sendOrder ?? 0, options.signal);
+		const opened = await lines(quic).bi.open(options.sendOrder ?? 0, options.signal, options.stall);
 		return opened && new Stream({ readable: opened.readable, writable: opened.writable, version: options.version });
 	}
 

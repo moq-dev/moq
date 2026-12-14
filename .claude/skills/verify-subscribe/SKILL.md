@@ -39,7 +39,7 @@ Follow `rs/moq-net/verify/README.md`. Replay accounting paths in `lite/publisher
 
 ### SubscribeAccounting.tla
 
-Sync commit: `a584b6176bdef5733558df3571958f64585d200f`. Run `git log a584b6176b.. -- rs/moq-net/src/lite/publisher.rs rs/moq-net/src/lite/subscriber.rs rs/moq-net/src/tail.rs rs/moq-net/src/model/track.rs rs/moq-net/src/model/track rs/moq-net/src/model/record.rs rs/moq-net/src/model/group.rs rs/moq-net/src/transport/boxed.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
+Sync commit: `bb2b7f8d4f98f9711d77673cb8e735b4fab16917`. Run `git log bb2b7f8d4f.. -- rs/moq-net/src/lite/publisher.rs rs/moq-net/src/lite/subscriber.rs rs/moq-net/src/tail.rs rs/moq-net/src/model/track.rs rs/moq-net/src/model/track rs/moq-net/src/model/record.rs rs/moq-net/src/model/group.rs rs/moq-net/src/transport/boxed.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
 
 | Code | Model |
 | --- | --- |
@@ -49,7 +49,7 @@ Sync commit: `a584b6176bdef5733558df3571958f64585d200f`. Run `git log a584b6176b
 | `rs/moq-net/src/lite/publisher.rs` `poll_forward_drop`, `forward_range`, `drop_range`, `hole`; `rs/moq-net/src/model/record.rs` `Record::report`, `tell`, `untold` | `CursorGiveUp`, `Span` |
 | `rs/moq-net/src/lite/publisher.rs` `TrackRun::poll_step` (outcomes, `GroupOutcomes::whole`, `GroupOutcomes::cut`) | `PubOutcomes`, `CutSkip` |
 | `rs/moq-net/src/lite/publisher.rs` `GroupServe::poll_serve` (`Serve`, `Closed`), `buffer_group_end`, `settle_failed`, `settle_reset`, `accounts`, `poll_given_up`, `GroupContext::reliable_reset`; `rs/moq-net/src/transport/boxed.rs` `Held::reset`, `ListedState::preempted`; `rs/moq-net/src/model/group.rs` `Producer::skip` | `StreamHold`, `StreamFin`, `StreamFail`, `StreamAck`, `SubStop`, `Kept` |
-| `rs/moq-net/src/model/record.rs` `Record::fold` | `PubFold`, `folded` |
+| `rs/moq-net/src/model/record.rs` `Record::fold`, `Record::final_end` | `PubFold` excludes pending starts. `CursorGiveUp` reports a verdict in the same step. Adopting an unreported verdict alone leaves the start pending. |
 | `rs/moq-net/src/lite/subscriber.rs` `TrackEntry::open`, `reopen`, `place`; `GroupRecv::poll_serve` (a GROUP_END's span), `UniServe::abort`; `rs/moq-net/src/model/group.rs` `Handle::abort_received` | `SubHeader`, `SubFin`, `SubReset`, `SubStop` |
 | `rs/moq-net/src/lite/subscriber.rs` `ServeLoop::apply_response` (`Drop`, `Skip`, `Old`) | `OnDrop`, `OnSkip`, `OnOld`, `SubRecv` |
 | `rs/moq-net/src/tail.rs` `Reading::open`, `Reading::account`, `Tail::account`, `Tail::proven` | `acct` |
@@ -94,6 +94,6 @@ TLC broke a rule when the code lacked any of these:
 
 ## Not covered
 
-SubscribeAccounting.tla also leaves out probe ranges (`Kind::Probe`), relay head fetches (`fetches_from`, a free choice here), `shed_edge` (stood in by `Evict`), the ledger's `MAX_RUNS` cap, `Steer` and preempt choice, SUBSCRIBE_END (`drop_unserved`), the Subscribe Stream's FIN and cancellation, session close, versions before lite-07, relays forwarding drops, datagrams, copy readers (`poll_drop`), FETCH, `FrameIngest::try_drain_end`, `Open::Duplicate`, and lite-05/06 keying (`Rekey`).
+SubscribeAccounting.tla also leaves out probe ranges (`Kind::Probe`), relay head fetches (`fetches_from`, a free choice here), `shed_edge` (stood in by `Evict`), the ledger's `MAX_RUNS` cap, drop-set trimming and idle expiry, the separate `Misses::given_up` storage, `Steer` and preempt choice, SUBSCRIBE_END (`drop_unserved`), the Subscribe Stream's FIN and cancellation, session close, versions before lite-07, relays forwarding drops, datagrams, copy readers (`poll_drop`), FETCH, `FrameIngest::try_drain_end`, `Open::Duplicate`, and lite-05/06 keying (`Rekey`).
 
 SubscribeDedup.tla also leaves out time starts, lags, placed joins (and with them the groups in flight a placement re-ranks, which SendCredit.tla's `Age` covers), probes, retunes, readers judging staleness on their own clock, `settles`' extra conditions, `max_age_bound`, fills riding the subscription (`FillAsk::merge`), relay chains, the Subscribe Stream's FIN, and readers rejoining: each reader joins at most once, so a recovery's refusal never clears for it as `forget_answered` clears it for a later request.
