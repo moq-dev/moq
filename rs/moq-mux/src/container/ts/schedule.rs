@@ -1709,6 +1709,11 @@ impl Schedule {
 		Some((index, index + 1))
 	}
 
+	/// Whether all slots before the slot containing `nanos` have been laid.
+	pub fn laid_until(&self, nanos: u128) -> bool {
+		self.next.is_some_and(|next| next >= slot(nanos))
+	}
+
 	pub fn rate(&self) -> Option<u64> {
 		self.pace.map(|pace| pace.rate)
 	}

@@ -1294,7 +1294,7 @@ async fn export_decodes_where_the_source_did() {
 /// A broadcast of one H.264 rendition declaring `reorder`, with a group of `stamps` (ms, in
 /// decode order) for each entry, exported as a recording.
 /// The producers stay alive with the export, so it reads the retained tracks.
-async fn export_declared(reorder: u8, groups: &[&[u64]]) -> (Export<crate::catalog::Consumer>, impl Sized) {
+pub(super) async fn export_declared(reorder: u8, groups: &[&[u64]]) -> (Export<crate::catalog::Consumer>, impl Sized) {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
 	let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
@@ -13230,14 +13230,11 @@ async fn an_ffmpeg_audio_source_exports_at_its_recorded_rate() {
 	assert!(Clocked::of(&ts).rate() > Clocked::of(data).rate() + crate::container::ts::schedule::PACKET);
 }
 
-/// An FFmpeg TS of audio alone whose rate the import measures only after the export's tables, while
-/// its clock is still acquired, keeps its audio on time at the rate with any delay that carries the
-/// source: the send-ahead the rate needs grows before anything is due, since the anchor then gives
-/// the track sent latest the delay. A delay shorter than the source's PES packing drops frames at any
-/// rate, so it is not swept; at 300 ms, `eac3` still drops a frame the given rate keeps
-/// (`quest/0.22.0/ts-export-audio-rate.md`).
+/// The input and output PES cadences drift across each other. At short delays even
+/// one shared release key can cost a frame when the rate arrives after the anchor.
+/// Longer delays cover learning the rate during acquisition.
 #[tokio::test(start_paused = true)]
-async fn an_ffmpeg_audio_source_measured_while_its_clock_is_acquired_keeps_its_audio_on_time() {
+async fn an_ffmpeg_audio_source_keeps_its_audio_when_the_rate_arrives() {
 	for (name, data) in [
 		("aac", &include_bytes!("test_data/ffmpeg_aac.ts")[..]),
 		("aac_pulse", include_bytes!("test_data/ffmpeg_aac_pulse.ts")),
@@ -13247,7 +13244,7 @@ async fn an_ffmpeg_audio_source_measured_while_its_clock_is_acquired_keeps_its_a
 		("opus", include_bytes!("test_data/ffmpeg_opus.ts")),
 	] {
 		let recorded = Clocked::of(data).rate();
-		for delay in [500, 2000, 3000].map(Duration::from_millis) {
+		for delay in [200, 225, 300, 375, 500, 2000, 3000].map(Duration::from_millis) {
 			let (ts, dropped) = paced_export(data, Rate::Measured, delay).await;
 			assert_eq!(dropped, 0, "{name}, {delay:?}: every frame made its deadline");
 			let out = Clocked::of(&ts).rate();

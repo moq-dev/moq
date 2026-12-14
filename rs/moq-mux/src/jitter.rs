@@ -2306,6 +2306,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// The least time a frame arrived before its deadline, in seconds: [`Self::margin`], or before
 	/// a second has passed, so far. `None` until a frame has a deadline, so while the clock is
 	/// still acquired, which anchors it on whatever the frames hold by then.
+	#[cfg(test)]
 	pub fn spare_seen(&self) -> Option<f64> {
 		self.margin().or(self.spare.map(|(_, spare)| spare))
 	}
