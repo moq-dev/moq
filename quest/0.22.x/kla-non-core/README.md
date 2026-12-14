@@ -23,5 +23,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [Prove core implicit invariants and retire Rust TLA+ models](/quest/0.22.0/formal-invariants/README.md) - core protocol, transport, runtime, and relay `kla` proofs
-- [Prove moq-archive crash and object-store fault consistency with kla](/quest/0.22.x/archive-crash-kla.md) - sibling non-core `kla` proof for `moq-archive`
 - [Prove post-exporter moq-ffi cancellation and demand-release invariants with kla and Kani](/quest/0.24/ffi-lifecycle-proofs.md) - sibling post-exporter FFI `kla` proof

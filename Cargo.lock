@@ -4178,6 +4178,7 @@ dependencies = [
  "bytes",
  "futures",
  "kio",
+ "kla",
  "moq-crypto",
  "moq-net",
  "object_store",

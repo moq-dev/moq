@@ -1,0 +1,261 @@
+//! One track, a fixed atomic write order and a monotone LIST prefix. A lost
+//! response is a crash after the write, a refused PUT a crash before it.
+//! The host restarts failed runs and reopens failed readers. After the track
+//! end commits the source never continues it (that would revoke the end).
+use super::{Config, Held, Seal, resume, seal, track};
+use crate::layout::{self, At, End};
+use kla::{Disabled, Explore, Fair, Machine, Property};
+use object_store::path::Path;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Prefix {
+	Empty,
+	Info,
+	Media,
+	TrackEnd,
+	BroadcastEnd,
+}
+
+impl Prefix {
+	fn advance(self) -> Self {
+		match self {
+			Self::Empty => Self::Info,
+			Self::Info => Self::Media,
+			Self::Media => Self::TrackEnd,
+			Self::TrackEnd => Self::BroadcastEnd,
+			Self::BroadcastEnd => unreachable!(),
+		}
+	}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Reader {
+	Closed,
+	Following,
+	Ended(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Step {
+	Write,
+	Publish,
+	Crash,
+	Restart(bool),
+	ReadError,
+	Open,
+	Refresh,
+	Heal,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Archive {
+	durable: Prefix,
+	listed: Prefix,
+	running: bool,
+	reader: Reader,
+	healthy: bool,
+	// Actual stored position and the first position committed before a crash.
+	end: Option<u64>,
+	original: Option<u64>,
+	assumption: Assumption,
+	media: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Assumption {
+	Normal,
+	Overwrite,
+	HiddenMedia,
+}
+
+impl Archive {
+	fn marker(&self) -> Option<End> {
+		if self.listed < Prefix::TrackEnd {
+			return None;
+		}
+		let bytes = End::Finish(At {
+			group: self.end.unwrap(),
+			frame: 0,
+		})
+		.encode()
+		.unwrap();
+		Some(End::decode(&bytes).unwrap())
+	}
+}
+
+impl Machine for Archive {
+	type Event = Step;
+	type Output = ();
+
+	fn step(&mut self, event: Step, _: &mut Vec<()>) -> Result<(), Disabled> {
+		use Prefix::*;
+		match event {
+			Step::Write if self.running && self.durable < BroadcastEnd => {
+				self.durable = self.durable.advance();
+				if self.durable == Media {
+					self.media = true;
+				}
+				if self.durable == TrackEnd {
+					self.end = Some(5);
+				}
+			}
+			Step::Publish if self.listed < self.durable => {
+				self.listed = if !self.media && self.listed == Info {
+					TrackEnd
+				} else {
+					self.listed.advance()
+				};
+			}
+			Step::Crash if !self.healthy && self.running && self.durable < BroadcastEnd => {
+				self.running = false;
+				if self.durable == TrackEnd && self.original.is_none() {
+					self.original = self.end;
+				}
+			}
+			Step::Restart(finish) if !self.running => {
+				// Before a clean track end the source may resume recording.
+				// A finishing host instead seals exactly the listed media.
+				if self.listed == BroadcastEnd || (finish && self.listed == Empty) {
+					return Err(Disabled);
+				}
+				if finish || self.durable >= TrackEnd {
+					match seal(finish, self.marker()) {
+						Seal::Wait => return Err(Disabled),
+						Seal::Preserve => {}
+						Seal::Finish => {
+							let hidden = self.durable == Media && self.listed < Media;
+							if hidden && self.assumption != Assumption::HiddenMedia {
+								return Err(Disabled);
+							}
+							let reached = if self.media && self.listed >= Media { 4 } else { 0 };
+							let held = Held {
+								end: None,
+								reached: moq_net::track::Position::group(reached),
+							};
+							let (End::Finish(at), mode) = held.marker(finish, &Config::default()).unwrap();
+							if mode == object_store::PutMode::Create
+								&& self.assumption != Assumption::Overwrite
+								&& self.end.is_some_and(|end| end != at.group)
+							{
+								return Err(Disabled);
+							}
+							self.end = Some(at.group);
+							self.durable = TrackEnd;
+						}
+					}
+				}
+				self.running = true;
+			}
+			Step::ReadError if !self.healthy && self.reader == Reader::Following => self.reader = Reader::Closed,
+			Step::Open if self.reader == Reader::Closed && self.listed >= Info => self.reader = Reader::Following,
+			Step::Refresh if self.reader == Reader::Following => {
+				let end = crate::consumer::replay_end(self.listed == BroadcastEnd, self.marker());
+				if let Some(End::Finish(at)) = end {
+					self.reader = Reader::Ended(at.group);
+				}
+			}
+			Step::Heal if !self.healthy => self.healthy = true,
+			_ => return Err(Disabled),
+		}
+		Ok(())
+	}
+
+	fn invariant(&self) -> Result<(), &'static str> {
+		if let Reader::Ended(group) = self.reader
+			&& (self.listed != Prefix::BroadcastEnd || Some(group) != self.end)
+		{
+			return Err("NoInventedContent");
+		}
+		if self.media && self.end.is_some_and(|end| end < 4) && self.original.is_none() {
+			return Err("EndCoversMedia");
+		}
+		Ok(())
+	}
+}
+
+impl Explore for Archive {
+	fn events(&self, out: &mut Vec<Step>) {
+		use Step::*;
+		out.extend([
+			Write,
+			Publish,
+			Crash,
+			Restart(false),
+			Restart(true),
+			ReadError,
+			Open,
+			Refresh,
+			Heal,
+		]);
+	}
+	fn quiet(&self) -> Result<(), &'static str> {
+		Ok(())
+	}
+}
+
+impl Fair for Archive {
+	type Class = Step;
+	fn fairness(&self, step: &Step) -> Option<Step> {
+		(!matches!(step, Step::Crash | Step::ReadError)).then_some(*step)
+	}
+	fn strong(_: &Step) -> bool {
+		false
+	}
+}
+
+#[test]
+fn committed_end_survives_crash() {
+	let check = |assumption| {
+		kla::checker(Archive {
+			durable: Prefix::Empty,
+			listed: Prefix::Empty,
+			running: true,
+			reader: Reader::Closed,
+			healthy: false,
+			assumption,
+			media: false,
+			end: None,
+			original: None,
+		})
+		.exact()
+		.live(&[Property::leads_to(
+			"CommittedEndPreserved",
+			|s: &Archive| s.original.is_some(),
+			|s| matches!(s.reader, Reader::Ended(group) if Some(group) == s.original),
+		)])
+		.map_err(Box::new)
+	};
+	check(Assumption::Normal).unwrap();
+	let kla::Error::Violation(hidden) = *check(Assumption::HiddenMedia).unwrap_err() else {
+		panic!("missed hidden media")
+	};
+	assert_eq!(hidden.rule, "EndCoversMedia");
+	let kla::Error::Violation(v) = *check(Assumption::Overwrite).unwrap_err() else {
+		panic!("missed lost end")
+	};
+	assert_eq!(v.rule, "CommittedEndPreserved");
+	assert!(v.cycle.is_some());
+}
+
+#[test]
+fn lifecycle_and_dvr_restart() {
+	for end in [false, true] {
+		for media in [false, true] {
+			match resume::expired(Path::from("t/.info"), media, end) {
+				resume::Resumed::Expired(path) => assert!(media && path == Path::from("t/.info")),
+				resume::Resumed::Gone { stored_end, next_skip } => {
+					assert!(!media && stored_end == end && next_skip == 0)
+				}
+				resume::Resumed::Held(_) => panic!("served expired metadata"),
+			}
+		}
+	}
+	// Crash after any subset of eligible deletions, including no deletions.
+	for mask in 0..8 {
+		let records: Vec<_> = (0..3)
+			.filter(|&seq| mask & (1 << seq) == 0 || !track::superseded(seq, 3))
+			.map(|seq| (seq, Path::from(layout::skip_name(seq).unwrap())))
+			.collect();
+		assert_eq!(resume::next_skip(&records).unwrap(), 3);
+	}
+}

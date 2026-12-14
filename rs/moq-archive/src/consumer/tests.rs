@@ -2266,3 +2266,210 @@ async fn a_finished_replay_settles_past_a_dropped_newest_group() {
 		);
 	}
 }
+
+#[tokio::test(start_paused = true)]
+async fn retention_racing_refresh_keeps_following() {
+	for started in [false, true] {
+		let archive = Archive::new();
+		archive.track("t", 0, false).await;
+		if started {
+			archive.object_v3("t", groups(&[0]), vec![]).await;
+		}
+		let broadcast = broadcast::Info::new().produce();
+		let mut consumer = Consumer::open(archive.store.clone(), broadcast.clone(), Config::default())
+			.await
+			.unwrap();
+		archive.object_v3("t", groups(&[1]), vec![]).await;
+		let gate = archive.store.inner().stall_gets("rec/t/");
+		let mut pending = Box::pin(refresh(
+			consumer.shared.clone(),
+			consumer.snapshots(),
+			HashSet::new(),
+			false,
+		));
+		assert!(futures::poll!(&mut pending).is_pending());
+		archive.prune("t", 1).await;
+		gate.add_permits(4);
+		consumer.apply(pending.await.unwrap()).unwrap();
+		archive.object_v3("t", groups(&[2]), vec![]).await;
+		archive.end("t", End::Finish(At { group: 3, frame: 0 })).await;
+		archive.complete().await;
+		let next = refresh(consumer.shared.clone(), consumer.snapshots(), HashSet::new(), false)
+			.await
+			.unwrap();
+		consumer.apply(next).unwrap();
+		assert_eq!(consumer.tracks["t"].index.lock().unwrap().newest().unwrap().0, (2, 0));
+		let _run = tokio::spawn(consumer.run());
+		assert_eq!(fetch(&broadcast, "t", 2).await.unwrap(), expected(false, 2, 0..1));
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_deletes_fail_until_confirmation_catches_up() {
+	for deny in [false, true] {
+		let archive = Archive::new();
+		archive.track("t", 0, false).await;
+		archive.object_v3("t", groups(&[0]), vec![]).await;
+		archive.skip_record("t", 0, std::iter::once(1..2).collect()).await;
+		let mock = archive.store.inner();
+		if deny {
+			mock.deny_missing();
+		}
+		let dir = archive.dir("t");
+		let skips = layout::track_skips_dir(archive.store.prefix(), "t").unwrap();
+		let index = Mutex::new(Index::new(dir.clone(), skips.clone(), &Info::new(0, None).unwrap()).unwrap());
+		index::refresh(mock, &index, false).await.unwrap();
+		mock.snapshot().await;
+		archive.prune("t", 0).await;
+		mock.delete(&crate::path::push(&dir, layout::TRACK_INFO).unwrap())
+			.await
+			.unwrap();
+		mock.delete(&crate::path::push(&skips, &layout::skip_name(0).unwrap()).unwrap())
+			.await
+			.unwrap();
+		assert!(
+			mock.list_with_delimiter(Some(archive.store.prefix()))
+				.await
+				.unwrap()
+				.common_prefixes
+				.contains(&dir)
+		);
+		assert!(index::info(mock, &dir, false).await.is_err());
+		assert!(index::refresh_skips(mock, &index).await.is_err());
+		assert!(!index::pruned(mock, &index, (0, 0)).await.unwrap());
+		assert_eq!(index.lock().unwrap().len(), 1);
+		mock.catch_up();
+		assert!(index::info(mock, &dir, false).await.unwrap().is_none());
+		assert!(index::refresh_skips(mock, &index).await.unwrap().is_empty());
+		assert!(index::pruned(mock, &index, (0, 0)).await.unwrap());
+		assert_eq!(index.lock().unwrap().len(), 0);
+		mock.take();
+		mock.fail_delimiter();
+		let broadcast = broadcast::Info::new().produce();
+		assert!(
+			Consumer::open(archive.store.clone(), broadcast, Config::default())
+				.await
+				.is_err()
+		);
+		assert!(mock.take().contains(&Op::Delimiter("rec".into())));
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_relist_still_expires_skip_records() {
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	for seq in [0, 2] {
+		archive.object_v3("t", groups(&[seq]), vec![]).await;
+	}
+	archive.skip_record("t", 0, std::iter::once(1..2).collect()).await;
+	let mock = archive.store.inner();
+	let skips = layout::track_skips_dir(archive.store.prefix(), "t").unwrap();
+	let index = Mutex::new(Index::new(archive.dir("t"), skips.clone(), &Info::new(0, None).unwrap()).unwrap());
+	index::refresh(mock, &index, false).await.unwrap();
+	index::refresh_skips(mock, &index).await.unwrap();
+	archive.prune("t", 2).await;
+	mock.delete(&crate::path::push(&skips, &layout::skip_name(0).unwrap()).unwrap())
+		.await
+		.unwrap();
+	mock.stall_offset(crate::path::push(&archive.dir("t"), layout::TRACK_INFO).unwrap());
+	assert!(index::pruned(mock, &index, (2, 0)).now_or_never().is_none());
+	assert_eq!(index.lock().unwrap().len(), 1);
+	index::refresh_skips(mock, &index).await.unwrap();
+	assert!(index.lock().unwrap().skips.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_replay_reselects_the_newest_survivor() {
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	for i in [3, 8] {
+		archive.object_v3("t", groups(&[i]), vec![]).await;
+	}
+	archive.complete().await;
+	let gate = archive.store.inner().stall_gets("0000000000000000008-");
+	let broadcast = broadcast::Info::new().produce();
+	let mut open = Box::pin(Consumer::open(
+		archive.store.clone(),
+		broadcast.clone(),
+		Config::default(),
+	));
+	assert!(futures::poll!(&mut open).is_pending());
+	archive.prune("t", 8).await;
+	gate.add_permits(1);
+	let _run = tokio::spawn(open.await.unwrap().run());
+	assert_eq!(fetch(&broadcast, "t", 3).await.unwrap(), expected(false, 3, 0..1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn losing_a_continuation_aborts_only_that_group() {
+	for more in [false, true] {
+		let archive = Archive::new();
+		archive.track("t", 0, false).await;
+		archive.object("t", 0, groups(&[0])).await;
+		let broadcast = broadcast::Info::new().produce();
+		let mut consumer = Consumer::open(archive.store.clone(), broadcast.clone(), Config::default())
+			.await
+			.unwrap();
+		let mut reader = subscribe(&broadcast, "t").await;
+		let mut group = reader.next_group().await.unwrap().unwrap();
+		assert!(group.read_frame().await.unwrap().is_some());
+		archive.object("t", 1, vec![frames(false, 0, 1..2)]).await;
+		if more {
+			archive.object("t", 2, vec![frames(false, 0, 2..3)]).await;
+		}
+		archive.object("t", 0, groups(&[1])).await;
+		archive.complete().await;
+		let key = layout::Start { group: 0, frame: 1 }.name().unwrap();
+		let gate = archive.store.inner().stall_gets(&key);
+		let mut pending = Box::pin(refresh(
+			consumer.shared.clone(),
+			consumer.snapshots(),
+			HashSet::new(),
+			false,
+		));
+		assert!(futures::poll!(&mut pending).is_pending());
+		archive.store.inner().delete(&archive.dir("t").join(key)).await.unwrap();
+		gate.add_permits(1);
+		consumer.apply(pending.await.unwrap()).unwrap();
+		let _run = tokio::spawn(consumer.run());
+		assert!(group.read_frame().await.is_err());
+		assert_eq!(fetch(&broadcast, "t", 1).await.unwrap(), expected(false, 1, 0..1));
+		not_found(fetch(&broadcast, "t", 0).await);
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fill_can_confirm_a_missing_continuation_before_the_live_cursor() {
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	for sequence in [0, 1] {
+		archive.object("t", 0, groups(&[sequence])).await;
+	}
+	let broadcast = broadcast::Info::new().produce();
+	let mut consumer = Consumer::open(archive.store.clone(), broadcast.clone(), Config::default())
+		.await
+		.unwrap();
+	let track = broadcast.consume().track("t").unwrap();
+	let mut reader = track
+		.subscribe(Subscription::default().with_ranges([from(1).with_order(Order::Ascending)]))
+		.await
+		.unwrap()
+		.ordered();
+	let mut group = reader.next_group().await.unwrap().unwrap();
+	assert!(group.read_frame().await.unwrap().is_some());
+	let index = &consumer.tracks["t"].index;
+	archive.object("t", 1, vec![frames(false, 1, 1..2)]).await;
+	archive.prune("t", 0).await;
+	// A fill's reconciliation sees the new continuation without advancing the feed.
+	assert!(index::pruned(archive.store.inner(), index, (0, 0)).await.unwrap());
+	let path = index.lock().unwrap().newest().unwrap().1;
+	archive.store.inner().delete(&path).await.unwrap();
+	assert!(index::pruned(archive.store.inner(), index, (1, 1)).await.unwrap());
+	archive.complete().await;
+	let last = refresh(consumer.shared.clone(), consumer.snapshots(), HashSet::new(), false)
+		.await
+		.unwrap();
+	consumer.apply(last).unwrap();
+	assert!(group.read_frame().await.is_err());
+}

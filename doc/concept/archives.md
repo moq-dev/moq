@@ -75,9 +75,10 @@ Objects coalesce content by duration, using media time for timed tracks and
 wall time for untimed ones. A flush deadline also stores idle tracks, splitting
 long groups between frames when needed. Groups, frame positions, timestamps,
 and payloads survive storage.
-Run one recorder per prefix. The recorder writes `.info` and data objects
-create-only (`If-None-Match: *` on S3), so a write that would replace a `.info`
-or data object with different content fails instead.
+Run one recorder per prefix. Before restarting, ensure LIST sees the previous
+recorder's writes. A finishing recorder infers the end from the media it can see.
+The recorder writes `.info`, data objects and inferred ends
+create-only (`If-None-Match: *` on S3), so a collision with different content fails.
 A store without conditional create, such as Backblaze B2, refuses those writes:
 there, a Rust host that guarantees each prefix has only one recorder at a time,
 with every write of an earlier one settled, sets `producer::Config::exclusive`,

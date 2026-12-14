@@ -17698,6 +17698,10 @@ rec {
             features = [ "manual" ];
           }
           {
+            name = "kla";
+            packageId = "kla";
+          }
+          {
             name = "moq-crypto";
             packageId = "moq-crypto";
             usesDefaultFeatures = false;

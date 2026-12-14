@@ -34,11 +34,15 @@ pub(super) struct Listed {
 /// directory is listed again once the objects added since its last whole listing outnumber the
 /// ones that listing found, and whenever a read finds one gone. The index then holds at most
 /// about twice what the store retains, for one listed key per added object.
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq, Hash))]
 pub(super) struct Index {
 	pub dir: Path,
 	pub timescale: Option<Timescale>,
 	/// Each object's key. A group's sequence is its start, so these sort by time too.
 	objects: BTreeMap<Start, Path>,
+	/// A retained object's final group whose continuation was pruned. At
+	/// most one such group per object, forgotten with the object itself.
+	torn: BTreeMap<Start, u64>,
 	/// `.info`, which a listing of the whole directory starts after.
 	origin: Path,
 	/// The newest key the live feed took, which the next listing starts after.
@@ -79,6 +83,7 @@ impl Index {
 			lost: SkipSet::default(),
 			timescale: info.timescale,
 			objects: BTreeMap::new(),
+			torn: BTreeMap::new(),
 			cursor: origin.clone(),
 			origin,
 			known: None,
@@ -118,16 +123,44 @@ impl Index {
 	/// indexed before it began, that it no longer holds, since the store pruned them, and add
 	/// the newer ones. The cursor stays, so the live feed still takes the new ones.
 	fn reconcile(&mut self, through: Option<Start>, found: &[Listing]) {
+		let mut previous = None;
 		let before = self.objects.len();
 		self.objects.retain(|start, _| {
-			Some(*start) > through || found.binary_search_by_key(start, |(start, _)| *start).is_ok()
+			let keep = Some(*start) > through || found.binary_search_by_key(start, |(start, _)| *start).is_ok();
+			if keep {
+				previous = Some(*start);
+			} else {
+				self.torn.remove(start);
+				if start.1 != 0
+					&& let Some(key) = previous
+				{
+					self.torn.entry(key).or_insert(start.0);
+				}
+			}
+			keep
 		});
-		if self.objects.len() < before {
+		let dropped = self.objects.len() < before;
+		self.add(found);
+		if dropped {
 			self.dropped();
 		}
-		self.add(found);
 		self.listed = self.objects.len();
 		self.added = 0;
+	}
+
+	/// Publish all consequences before a second, cancellable listing.
+	fn remove(&mut self, failed: Start) -> bool {
+		if self.objects.remove(&failed).is_none() {
+			return false;
+		}
+		self.torn.remove(&failed);
+		if failed.1 != 0
+			&& let Some((&key, _)) = self.objects.range(..failed).next_back()
+		{
+			self.torn.entry(key).or_insert(failed.0);
+		}
+		self.dropped();
+		true
 	}
 
 	/// Note that objects were dropped as pruned.
@@ -138,6 +171,10 @@ impl Index {
 		// kept that covers them only that late is passed over, which keeps the set bounded.
 		let oldest = self.objects.first_key_value().map_or(0, |(start, _)| start.0);
 		self.lost.remove(0..oldest);
+	}
+
+	pub fn torn(&self, start: Start) -> Option<u64> {
+		self.torn.get(&start).copied()
 	}
 
 	/// The newest object, which holds the newest stored sequence.
@@ -232,6 +269,32 @@ pub(super) async fn refresh<S: ObjectStore>(store: &S, index: &Mutex<Index>, end
 	Ok(listed)
 }
 
+/// Only exhaustion proves absence. A matching key wins immediately, even on an
+/// unordered stream that might fail later.
+fn confirmation(path: &Path, next: Option<&Path>) -> Option<bool> {
+	match next {
+		None => Some(true),
+		Some(key) if key == path => Some(false),
+		Some(_) => None,
+	}
+}
+
+async fn missing(
+	mut listing: futures::stream::BoxStream<'_, object_store::Result<ObjectMeta>>,
+	path: &Path,
+	mut collect: Option<&mut Vec<ObjectMeta>>,
+) -> Result<bool> {
+	loop {
+		let next = listing.try_next().await?;
+		if let Some(gone) = confirmation(path, next.as_ref().map(|meta| &meta.location)) {
+			return Ok(gone);
+		}
+		if let (Some(metas), Some(meta)) = (&mut collect, next) {
+			metas.push(meta);
+		}
+	}
+}
+
 /// Take in the skip-only records new since `index`'s skip cursor, in write order, and return the
 /// runs they turn skipped among the keys [`Index::lost`] holds. After objects were pruned, the
 /// listing covers the whole directory, dropping the runs of each record retention deleted too.
@@ -285,11 +348,8 @@ pub(super) async fn refresh_skips<S: ObjectStore>(store: &S, index: &Mutex<Index
 		let record = match store.get(&path).await {
 			Ok(got) => SkipRecord::decode(got.bytes().await?)?,
 			Err(err) => {
-				let mut listing = store.list(Some(&dir));
-				while let Some(meta) = listing.try_next().await? {
-					if meta.location == path {
-						return Err(err.into());
-					}
+				if !missing(store.list(Some(&dir)), &path, None).await? {
+					return Err(err.into());
 				}
 				// Retention deleted it since it was listed.
 				continue;
@@ -342,13 +402,10 @@ pub(super) async fn pruned<S: ObjectStore>(store: &S, index: &Mutex<Index>, fail
 		)
 	};
 	// Object stores promise no listing order, so only the listing's end shows it gone.
-	let mut listing = store.list_with_offset(Some(&dir), &offset);
+	let listing = store.list_with_offset(Some(&dir), &offset);
 	let mut metas = Vec::new();
-	while let Some(meta) = listing.try_next().await? {
-		if meta.location == path {
-			return Ok(false);
-		}
-		metas.push(meta);
+	if !missing(listing, &path, (offset == origin).then_some(&mut metas)).await? {
+		return Ok(false);
 	}
 
 	let (listed, through) = match offset == origin {
@@ -356,7 +413,7 @@ pub(super) async fn pruned<S: ObjectStore>(store: &S, index: &Mutex<Index>, fail
 		false => {
 			let through = {
 				let mut index = index.lock().unwrap();
-				if index.objects.remove(&failed).is_none() {
+				if !index.remove(failed) {
 					return Ok(true);
 				}
 				index.known
@@ -368,8 +425,6 @@ pub(super) async fn pruned<S: ObjectStore>(store: &S, index: &Mutex<Index>, fail
 		}
 	};
 	let mut index = index.lock().unwrap();
-	index.objects.remove(&failed);
-	index.dropped();
 	match listed {
 		Ok(objects) => index.reconcile(through, &objects),
 		// It is gone either way; the next read that finds another gone lists again.
@@ -386,7 +441,7 @@ pub(super) async fn list<S: ObjectStore>(store: &S, dir: &Path, cursor: &Path, e
 	let metas: Vec<_> = store.list_with_offset(Some(dir), cursor).try_collect().await?;
 	let (objects, end_path) = parse(dir, metas)?;
 	let mut listed = Listed { objects, end: None };
-	if end && let Some(path) = end_path {
+	if let Some(path) = super::replay_end(end, end_path) {
 		// The producer writes every clean `end` before the broadcast's `.end`, so a track without
 		// one stopped without finishing.
 		listed.end = Some(End::decode(&store.get(&path).await?.bytes().await?)?);
@@ -430,14 +485,14 @@ pub(super) async fn info<S: ObjectStore>(store: &S, dir: &Path, expired: bool) -
 		Ok(got) => got,
 		Err(_) if expired => return Ok(None),
 		Err(err) => {
-			let mut listing = store.list(Some(dir));
-			while let Some(meta) = listing.try_next().await? {
-				if meta.location == path {
-					return Err(err.into());
-				}
+			if !missing(store.list(Some(dir)), &path, None).await? {
+				return Err(err.into());
 			}
 			return Ok(None);
 		}
 	};
 	Ok(Some(Info::decode(&got.bytes().await?)?))
 }
+
+#[cfg(test)]
+mod model;
