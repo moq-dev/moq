@@ -83,6 +83,7 @@ import {
 	settles,
 	skipHole,
 	staleHole,
+	subtractRuns,
 	type Within,
 } from "./internal.ts";
 import { grace } from "./ledger.ts";
@@ -682,7 +683,7 @@ class Reader implements ResumeSource {
 	#declared?: track.Position;
 	/** The subscriber's record of groups handed out, as the last read passed it. */
 	#delivered = new Delivered();
-	/** Runs the serving copy gave up and the reader has yet to report; see {@link #tryDrop}. */
+	/** Runs the serving copy gave up and the reader has yet to report; see {@link #takeDrops}. */
 	#drops: DropRun[] = [];
 	/** The route's {@link Skips} revision {@link trySkip} last folded in. */
 	#skipsSeen = 0;
@@ -1637,7 +1638,7 @@ class Reader implements ResumeSource {
 		this.#reopen();
 		this.#backfillGaps(delivered);
 		if (dispositions) {
-			const dropped = this.#tryDrop(delivered);
+			const [dropped] = this.#takeDrops(delivered);
 			if (dropped) return dropped;
 		}
 		// The first group any copy holds next: the lowest for an ordered read, else the first in
@@ -1671,7 +1672,7 @@ class Reader implements ResumeSource {
 			}
 			const recv = this.#take(next, ordered, dispositions, admit);
 			if (recv.kind === "drop") {
-				const dropped = this.#tryDrop(delivered);
+				const [dropped] = this.#takeDrops(delivered);
 				if (dropped) return dropped;
 				continue;
 			}
@@ -1713,7 +1714,7 @@ class Reader implements ResumeSource {
 				}
 				const recv = this.#take(copy, ordered, dispositions, admit);
 				if (recv.kind === "drop") {
-					const dropped = this.#tryDrop(delivered);
+					const [dropped] = this.#takeDrops(delivered);
 					if (dropped) return dropped;
 					continue;
 				}
@@ -1772,7 +1773,7 @@ class Reader implements ResumeSource {
 		}
 		// A copy that ran out or was let go no longer holds back a drop.
 		if (dispositions) {
-			const dropped = this.#tryDrop(delivered);
+			const [dropped] = this.#takeDrops(delivered);
 			if (dropped) return dropped;
 		}
 		const generation = this.route.generation;
@@ -1915,11 +1916,11 @@ class Reader implements ResumeSource {
 		return givenUp;
 	}
 
-	tryDrop(delivered: Delivered, passing?: bigint): (Recv & { kind: "drop" }) | undefined {
+	takeDrops(delivered: Delivered, passing?: bigint): (Recv & { kind: "drop" })[] {
 		this.#delivered = delivered;
 		this.sync();
 		this.#learnEnd();
-		return this.#tryDrop(delivered, passing);
+		return this.#takeDrops(delivered, passing);
 	}
 
 	/**
@@ -1928,8 +1929,8 @@ class Reader implements ResumeSource {
 	 * is under its bound, so a run there waits until that copy no longer feeds. Mirrors the
 	 * Rust `Reader::poll_drop`.
 	 */
-	#tryDrop(delivered: Delivered, passing = 0n): (Recv & { kind: "drop" }) | undefined {
-		if (this.#closed) return undefined;
+	#takeDrops(delivered: Delivered, passing?: bigint): (Recv & { kind: "drop" })[] {
+		if (this.#closed) return [];
 		// Below what the reader handed out or passed, no copy's drop is reported, so each copy's
 		// record folds there, even one that hands out nothing while the reader returns gaps.
 		const at = delivered.runEnd(0n) ?? 0n;
@@ -1938,32 +1939,38 @@ class Reader implements ResumeSource {
 		if (serving) {
 			// A received stale run queued here that a new upstream subscription superseded since is
 			// unknown again: the copy no longer holds it.
-			for (const run of this.#drops) {
-				if (!run.received) continue;
-				const held = hooks.staleHeld(serving.sub, run.start, run.end);
-				for (const gap of runGaps(held, run.start, run.end))
-					this.#drops = removeRun(this.#drops, gap.start, gap.end);
-			}
+			this.#drops = this.#drops.flatMap((run) =>
+				run.received
+					? hooks.staleHeld(serving.sub, run.start, run.end).map((span) => ({ ...run, ...span }))
+					: [run],
+			);
 			this.#collectDrops(serving);
 		}
 		this.#drops = this.#drops.filter((run) => !delivered.covers(run.start, run.end));
 		const cursor = this.#shell.cursor.peek();
 		const feeding = this.#feeding(serving);
-		for (const run of this.#drops) {
+		const taken: (Recv & { kind: "drop" })[] = [];
+		// Only an ordered drain commits the entire batch. Between separate polls a new
+		// route may still supply a group or supersede a stale verdict.
+		runs: for (const run of this.#drops) {
 			const end = min(run.end, cursor.end ?? run.end);
+			const { reason, maxAge } = run;
 			for (const gap of delivered.gaps(max(run.start, cursor.start), end)) {
-				const [open] =
-					gap.start < passing
-						? [{ start: gap.start, end: min(gap.end, passing) }]
-						: runGaps(feeding, gap.start, gap.end);
-				if (open) {
-					// Report once without marking it delivered: a late fill may still land.
-					this.#drops = removeRun(this.#drops, open.start, open.end);
-					return { kind: "drop", ...open, reason: run.reason, maxAge: run.maxAge };
+				let start = gap.start;
+				if (passing !== undefined && start < passing) {
+					const below = min(gap.end, passing);
+					taken.push({ kind: "drop", start, end: below, reason, maxAge });
+					start = below;
+				}
+				for (const open of runGaps(feeding, start, gap.end)) {
+					taken.push({ kind: "drop", ...open, reason, maxAge });
+					if (passing === undefined) break runs;
 				}
 			}
 		}
-		return undefined;
+		// Report once without marking it delivered: a late fill may still land.
+		if (taken.length) this.#drops = subtractRuns(this.#drops, taken);
+		return taken;
 	}
 
 	// The groups a copy other than `serving` may still deliver, whose drops wait on it.
@@ -1981,7 +1988,7 @@ class Reader implements ResumeSource {
 
 	/**
 	 * The first run of `[start, end)` that settles the reader, that no copy may still deliver and
-	 * the reader has not been handed, as `trySkip` and `#tryDrop` would report it: a skip this
+	 * the reader has not been handed, as `trySkip` and `#takeDrops` would report it: a skip this
 	 * reader kept from a copy it let go, or the serving copy's drop. Mirrors the Rust
 	 * `Reader::next_settled_drop`.
 	 */
@@ -2063,6 +2070,7 @@ class Reader implements ResumeSource {
 			const run = this.#dropRun(serving, dropped);
 			if (run) runs.push(run);
 		}
+		if (!runs.length) return;
 		runs.sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
 		this.#drops = insertDrops(this.#drops, runs);
 	}

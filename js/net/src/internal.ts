@@ -823,10 +823,10 @@ export interface ResumeSource {
 	 */
 	tryGroup(ordered: boolean, delivered: Delivered, dispositions: boolean, admit?: bigint): Recv;
 	/**
-	 * The next run no copy may still deliver, reported once as a `drop`, without taking a group.
+	 * Take one drop, or all reportable drops for an ordered drain with a passing boundary.
 	 * Below `passing`, which a key-order read is about to pass, no copy can deliver one later.
 	 */
-	tryDrop(delivered: Delivered, passing?: bigint): (Recv & { kind: "drop" }) | undefined;
+	takeDrops(delivered: Delivered, passing?: bigint): (Recv & { kind: "drop" })[];
 	/**
 	 * The next skip any copy of the track declared, one the front served before too, that `report`
 	 * has yet to report, as it reports it.

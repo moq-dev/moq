@@ -21,7 +21,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#10497](https://github.com/moq-dev/moq/issues/10497)
-
-## Related
-
-- [A JS reader drains a burst of drop runs in one pass](/quest/0.22.0/js-drop-drain-linear.md) - touches the same drop queue
