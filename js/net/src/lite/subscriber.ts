@@ -3621,6 +3621,9 @@ export class Subscriber {
 	 * @internal
 	 */
 	async runGroup(group: GroupMessage, stream: Reader) {
+		if (group.key === RESERVED)
+			throw new StreamError(StreamCode.MalformedTrack, { message: "reserved Group Start" });
+
 		// One that beats its subscription's TRACK_INFO waits for it unread, which flow control
 		// bounds. Waiters resume in the order they arrived.
 		const entry = this.#subscribes.get(group.subscribe) ?? (await this.#pending.get(group.subscribe));

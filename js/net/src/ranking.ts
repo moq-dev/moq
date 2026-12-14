@@ -150,11 +150,6 @@ export class Ranking<K> {
 		return this.#identities.keys();
 	}
 
-	/** Whether a route carries `identity`. */
-	carries(identity: Identity.Valid | undefined): boolean {
-		return this.#identities.has(identity);
-	}
-
 	/** The candidates of this identity that can win at `path`. */
 	*of(identity: Identity.Valid | undefined, path: Path.Valid): Generator<Row<K>> {
 		const own = this.#identities.get(identity);
