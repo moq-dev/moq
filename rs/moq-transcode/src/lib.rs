@@ -298,6 +298,7 @@ impl Moving {
 
 #[cfg(test)]
 mod tests {
+	mod export;
 	#[cfg(not(target_os = "linux"))]
 	mod hardware;
 	#[cfg(all(target_os = "linux", feature = "nvidia"))]
