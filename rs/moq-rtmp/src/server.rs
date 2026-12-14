@@ -996,7 +996,7 @@ impl<S: Stream> Live<S> {
 						self.ready = Some(Ready::Message(Message::new(MessageKind::Data, data, timestamp.value)));
 					}
 					ServerSessionEvent::PublishStreamFinished { .. } => self.ready = Some(Ready::Unpublished),
-					other => tracing::trace!(%peer, ?other, "ignoring RTMP event"),
+					other => tracing::trace!(%peer, kind = event_kind(&other), "ignoring RTMP event"),
 				},
 				Some(ServerSessionResult::UnhandleableMessageReceived(_)) => {
 					tracing::trace!(%peer, "ignoring unhandleable RTMP message");
@@ -1568,6 +1568,24 @@ fn trim_app(mut app: String) -> String {
 	app
 }
 
+// Event fields can contain credentials and media. Only log static variant names.
+fn event_kind(event: &ServerSessionEvent) -> &'static str {
+	match event {
+		ServerSessionEvent::ConnectionRequested { .. } => "ConnectionRequested",
+		ServerSessionEvent::PublishStreamRequested { .. } => "PublishStreamRequested",
+		ServerSessionEvent::PublishStreamFinished { .. } => "PublishStreamFinished",
+		ServerSessionEvent::DataReceived { .. } => "DataReceived",
+		ServerSessionEvent::AudioDataReceived { .. } => "AudioDataReceived",
+		ServerSessionEvent::VideoDataReceived { .. } => "VideoDataReceived",
+		ServerSessionEvent::UnhandleableAmf0Command { .. } => "UnhandleableAmf0Command",
+		ServerSessionEvent::UnhandleableAmf0Data { .. } => "UnhandleableAmf0Data",
+		ServerSessionEvent::PlayStreamRequested { .. } => "PlayStreamRequested",
+		ServerSessionEvent::PlayStreamFinished { .. } => "PlayStreamFinished",
+		ServerSessionEvent::AcknowledgementReceived { .. } => "AcknowledgementReceived",
+		ServerSessionEvent::PingResponseReceived { .. } => "PingResponseReceived",
+	}
+}
+
 /// Run one connection's handshake and connect exchange, returning a [`Request`]
 /// once the client issues `publish` or `play` (or `None` if it disconnects first).
 async fn accept_until_request<S: Stream>(mut stream: S, peer: SocketAddr) -> anyhow::Result<Option<Request<S>>> {
@@ -1663,7 +1681,9 @@ async fn accept_until_request<S: Stream>(mut stream: S, peer: SocketAddr) -> any
 							capabilities: client_capabilities.clone(),
 						})));
 					}
-					other => tracing::trace!(%peer, ?other, "ignoring RTMP event before publish/play"),
+					other => {
+						tracing::trace!(%peer, kind = event_kind(&other), "ignoring RTMP event before publish/play")
+					}
 				},
 				ServerSessionResult::UnhandleableMessageReceived(_) => {
 					tracing::trace!(%peer, "ignoring unhandleable RTMP message");
@@ -1755,7 +1775,7 @@ async fn pump<S: Stream, R: Stream>(
 						None
 					}
 					other => {
-						tracing::trace!(%peer, ?other, "ignoring RTMP event");
+						tracing::trace!(%peer, kind = event_kind(&other), "ignoring RTMP event");
 						None
 					}
 				},
@@ -1899,7 +1919,7 @@ async fn flush_play_work<W: AsyncWrite + Unpin>(
 				return Ok(true);
 			}
 			ServerSessionResult::RaisedEvent(other) => {
-				tracing::trace!(%peer, ?other, "ignoring RTMP event during play")
+				tracing::trace!(%peer, kind = event_kind(&other), "ignoring RTMP event during play")
 			}
 			ServerSessionResult::UnhandleableMessageReceived(_) => {}
 		}
@@ -2499,11 +2519,11 @@ mod tests {
 			.unwrap();
 	}
 
-	/// Encoders carry tokens in `app` and `tcUrl` (OBS's Server field takes a full URL), so no
-	/// log event may repeat either, whether in the query, the path, or the userinfo.
+	/// Encoders carry tokens in `app`, `tcUrl`, and the stream key, so no
+	/// log event may repeat them, whether in the query, the path, or the userinfo.
 	#[tokio::test(start_paused = true)]
 	#[tracing_test::traced_test]
-	async fn connect_logs_leak_no_credentials() {
+	async fn connect_and_ignored_event_logs_leak_no_credentials() {
 		const SECRET: &str = "s3cr3t-tok3n";
 
 		let (client, server) = tokio::io::duplex(64 * 1024);
@@ -2530,9 +2550,16 @@ mod tests {
 						ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => work
 							.push_back(
 								session
-									.request_publishing("cam0".to_string(), PublishMode::Live)
+									.request_publishing(format!("private-camera?jwt={SECRET}"), PublishMode::Live)
 									.unwrap(),
 							),
+						ClientSessionResult::RaisedEvent(ClientSessionEvent::PublishRequestAccepted) => {
+							stream
+								.write_all(&session.stop_publishing().unwrap().bytes)
+								.await
+								.unwrap();
+							return;
+						}
 						_ => {}
 					}
 				}
@@ -2547,13 +2574,24 @@ mod tests {
 			let Some(Request::Publish(publish)) = Request::handshake(server, peer).await.unwrap() else {
 				panic!("expected a publish request");
 			};
-			drop(publish.open().await.unwrap());
+			let mut published = publish.open().await.unwrap();
+			let State::Live(live) = &mut published.state else {
+				panic!("expected a live publish");
+			};
+			// Route the client's key-bearing teardown through the playback loop, where it is ignored.
+			let mut bytes = Vec::new();
+			live.stream.read_to_end(&mut bytes).await.unwrap();
+			live.work.extend(live.session.handle_input(&bytes).unwrap());
+			flush_play_work(&mut live.work, &mut live.stream, peer).await.unwrap();
 		};
 		tokio::join!(client, server);
 
 		assert!(logs_contain("rtmp connect"), "the connect event never logged");
 		assert!(logs_contain("rtmp publish opened"), "the publish event never logged");
 		assert!(logs_contain("ingest.test"), "the dialed host should still be logged");
+		assert!(logs_contain("ignoring RTMP event during play"));
+		assert!(logs_contain("PublishStreamFinished"));
+		assert!(!logs_contain("private-camera"));
 		assert!(!logs_contain(SECRET), "a credential reached the logs");
 	}
 
