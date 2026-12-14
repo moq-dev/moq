@@ -1,20 +1,3 @@
-/**
- * Segment-aware root matching, mirroring `@moq/net`'s path module.
- *
- * A token's root and a connection's path are literal paths, so overlapping them is
- * prefix arithmetic; everything beneath is a prefix from `@moq/net/prefix`, an entrypoint
- * that does not load the networking stack. The normalization and boundary rules must stay identical to the Rust
- * `moq-auth` crate's `path` module, which mints and checks the same tokens. Minting
- * checks a root with {@link signable} instead, so a token never names a path no peer
- * can spell.
- *
- * Every function below but {@link validate} and {@link signable} assumes its arguments are
- * already {@link normalize}d.
- *
- * @internal
- * @module
- */
-
 import { parts } from "@moq/net/prefix";
 
 /** The most UTF-8 bytes a path may hold, matching `@moq/net`'s path limit. */
@@ -26,6 +9,7 @@ const utf8 = new TextEncoder();
  * Throw on a root longer than 4096 bytes, with a lone surrogate, with a `\` before anything but
  * `\` or `/`, or with a leading, trailing, or doubled `/` no `\` escapes. Parsing a key's scope
  * checks this, so keys minted before {@link signable} tightened it still load.
+ * @internal
  */
 export function validate(root: string): void {
 	const invalid = (reason: string) => new Error(`invalid root ${JSON.stringify(root)} ${reason}`);
@@ -41,6 +25,7 @@ export function validate(root: string): void {
 /**
  * Throw on a root `@moq/net`'s `Path.from` refuses, so a token or key scope is never minted for
  * a root no session can dial.
+ * @internal
  */
 export function signable(root: string): void {
 	validate(root);
@@ -55,9 +40,11 @@ export function signable(root: string): void {
 }
 
 /**
- * Trim leading and trailing slashes and collapse consecutive ones, so all slashes
- * are implicit at boundaries and `/foo//bar/` is the same path as `foo/bar`. An escaped
- * `/` is part of its segment, so it stays.
+ * Trim leading and trailing unescaped slashes and collapse runs of them to one.
+ *
+ * For example, `/foo//bar/` becomes `foo/bar`. An escaped `\/` stays inside its segment.
+ * This does not validate the result. Use `GrantSchema` for a grant or `Path.from` from
+ * `@moq/net` for a connection path.
  */
 export function normalize(path: string): string {
 	return parts(path)
@@ -68,6 +55,7 @@ export function normalize(path: string): string {
 /**
  * `path` with `prefix` and its trailing delimiter removed, or `undefined` when
  * `prefix` is not a segment-aligned prefix of `path`.
+ * @internal
  */
 export function stripPrefix(path: string, prefix: string): string | undefined {
 	if (prefix === "") return path;
