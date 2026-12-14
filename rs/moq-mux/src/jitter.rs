@@ -2399,10 +2399,11 @@ fn depth(points: &VecDeque<(f64, f64)>, slope: f64, at: f64, now: f64) -> f64 {
 }
 
 #[cfg(test)]
-#[path = "jitter/tests"]
-mod tests {
-	mod turnaround;
+#[path = "jitter/turnaround.rs"]
+mod turnaround;
 
+#[cfg(test)]
+mod tests {
 	use super::*;
 
 	const DELAY: Duration = Duration::from_millis(100);
@@ -4068,7 +4069,7 @@ mod tests {
 	}
 
 	/// What [`lagged`] saw.
-	struct Lagged {
+	pub(super) struct Lagged {
 		err: Option<Error>,
 		dropped: u64,
 		/// The source's rate the buffer measured at the end.
@@ -4122,7 +4123,7 @@ mod tests {
 	}
 
 	/// [`stepped`], through a buffer holding `delay`, with `fps` frames a second of each track.
-	async fn paced(
+	pub(super) async fn paced(
 		delay: Duration,
 		fps: f64,
 		ppm: f64,
@@ -4770,7 +4771,7 @@ mod tests {
 	/// Asserts `run` neither failed nor went out of order, ended on generation `last`, and
 	/// dropped at most `dropped` frames, letting go of every other but what is still within
 	/// `held` at the end.
-	fn assert_recovered(run: &Lagged, held: Duration, fps: f64, last: u64, dropped: u64, case: &str) {
+	pub(super) fn assert_recovered(run: &Lagged, held: Duration, fps: f64, last: u64, dropped: u64, case: &str) {
 		assert!(run.err.is_none(), "{case}: {:?}", run.err);
 		assert!(run.dropped <= dropped, "{case}: {} dropped", run.dropped);
 		assert!(run.out.is_sorted(), "{case}: a generation went out after the next");
