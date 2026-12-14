@@ -6,7 +6,7 @@ fn ordered_span_yields() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let info = moq_net::track::Info::default()
 			.with_timescale(moq_net::Timescale::MILLI)
-			.with_max_age(None);
+			.with_max_age(hang::container::MAX_AGE);
 		let track = broadcast.create_track("video", info).unwrap();
 		let last = 4097;
 		for start in 0..=last {
