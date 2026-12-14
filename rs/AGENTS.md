@@ -21,6 +21,7 @@ The `/rs` Cargo workspace. Generic Rust rules live in `quest context rust`.
 
 # MoQ-Specific Conventions & Testing
 
+- Never hardcode struct byte budgets (`size_of::<T>() <= N` or `== N`). They break unrelated PRs. Keep only structural zero-overhead checks such as `size_of::<OnlyPath>() == 0` or `size_of::<A>() == size_of::<B>()`.
 - Flushing, cutting, and expiry advance on `max(wall clock, pts)` through a timer (peer timestamps are untrusted and sparse tracks may stall).
 - Apply `#[non_exhaustive]` to returned event/item types (including struct variants) as well as extensible enums/configs.
 - Renamed flags/env vars stay as hidden args reported via `deprecated()` into `moq_tokio::cli::Deprecated` (failing startup naming the replacement).

@@ -1907,6 +1907,39 @@ async fn connect_self(endpoint: &Endpoint) -> (Connection, Connection) {
 	.unwrap()
 }
 
+/// Whether a connection offers moq-net its probe target follows the controller `set_congestion`
+/// swaps in, and every offer is the one target, so a session holding it keeps steering the
+/// connection across swaps
+#[tokio::test]
+async fn probe_follows_set_congestion() {
+	let _guard = subscribe();
+	let endpoint = endpoint();
+	let (conn, server) = connect_self(&endpoint).await;
+	// kuic's default, BBR3, probes for bandwidth.
+	let probe = conn.probe().expect("BBR3 probes");
+	let target = moq_net::bandwidth::Rate::from_bps(8_000_000);
+	probe.set_target(target);
+
+	conn.set_congestion(Arc::new(kongest::cubic::Config::default()));
+	assert!(conn.probe().is_none(), "CUBIC never probes");
+	assert!(conn.stats().path.cwnd < u64::MAX);
+
+	conn.set_congestion(Arc::new(kongest::bbr3::Config::default()));
+	let probe = conn.probe().expect("BBR3 probes again");
+	assert_eq!(probe.target(), target, "one target across swaps");
+
+	// The swapped-in controller carries the connection.
+	let mut send = conn.open_uni(Default::default()).await.unwrap();
+	send.write_all(&[0xab_u8; 64 * 1024][..]).await.unwrap();
+	drop(send.finish());
+	let mut recv = server.accept_uni().await.unwrap();
+	let data = timeout(Duration::from_secs(10), recv.read_to_end(usize::MAX))
+		.await
+		.expect("timed out")
+		.unwrap();
+	assert_eq!(data.len(), 64 * 1024);
+}
+
 /// Wait until the peer's STOP_SENDING has been processed
 async fn stop_sending_received(conn: &Connection) {
 	timeout(Duration::from_secs(10), async {

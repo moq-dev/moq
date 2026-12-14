@@ -421,24 +421,11 @@ impl<T> Paths<PathId, T> for PathMap<T> {
 #[cfg(all(test, target_pointer_width = "64"))]
 mod tests {
 	use super::*;
-	use crate::{
-		connection::{Conn, Connection, paths::PathData, spaces::SentPacket},
-		endpoint::ConnectionMeta,
-	};
+	use crate::connection::{Conn, Connection, paths::PathData};
 
-	/// The one-path route's records stay within the budgets they had before routes, so a route
-	/// added later cannot grow what every connection holds unnoticed: raising one is a measured
-	/// decision. The ceilings are the test layout's, where `StreamsState::scans` adds 16 B that
-	/// padding may hide: a connection is 7,664 B here and in a production build, which this test
-	/// cannot see and `tests/layout.rs` holds, so a field added to the connection is measured in
-	/// both. The path holds its 56 B `kongest::Delivery` counters, which moved out of BBR3's boxed
-	/// state (1,344 B to 1,296 B).
+	/// The one-path route adds no storage to the connection or its path.
 	#[test]
 	fn one_path_layout() {
-		assert!(size_of::<Conn<One>>() <= 7664);
-		assert!(size_of::<PathData>() <= 568);
-		assert!(size_of::<SentPacket>() <= 128);
-		assert!(size_of::<ConnectionMeta>() <= 168);
 		// The drivers hold `Connection` by value, so it is no larger than its route.
 		assert_eq!(size_of::<Connection>(), size_of::<Conn<One>>());
 		// A one-path connection names its path with a one-value type, so its map holds just one.

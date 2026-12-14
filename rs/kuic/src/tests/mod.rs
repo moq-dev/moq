@@ -60,6 +60,7 @@ mod receive_ts;
 mod reset_stream_at;
 mod retired_cids;
 mod scream;
+mod set_congestion;
 mod sim;
 mod token;
 mod waits;
