@@ -432,6 +432,32 @@
 		"video": ["ok", "probe"]
 	},
 	{
+		"name": "VP9 limited range",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "vp09.02.10.10.01.09.16.09.00"
+					}
+				}
+			}
+		},
+		"video": ["probe"]
+	},
+	{
+		"name": "VP9 invalid full range flag",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "vp09.02.10.10.01.09.16.09.02"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
 		"name": "video codec 'vp09.0.10.8'",
 		"catalog": {
 			"video": {
@@ -838,6 +864,70 @@
 			}
 		},
 		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "PCM exact bitrate",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"probe": {
+						"codec": "pcm",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"bitrate": 3072000
+					}
+				}
+			}
+		},
+		"audio": ["probe"]
+	},
+	{
+		"name": "PCM mismatched bitrate",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"probe": {
+						"codec": "pcm",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"bitrate": 3071999
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "PCM empty description",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"probe": {
+						"codec": "pcm",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"description": ""
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "PCM bitrate overflows u64",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"probe": {
+						"codec": "pcm",
+						"sampleRate": 1073741824,
+						"numberOfChannels": 536870912,
+						"bitrate": 0
+					}
+				}
+			}
+		},
+		"refused": true
 	},
 	{
 		"name": "audio codec 'pcm'",
