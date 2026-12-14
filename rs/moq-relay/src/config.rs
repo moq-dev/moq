@@ -389,6 +389,7 @@ struct Programmatic {
 	require: bool,
 	resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
 	https_resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
+	acme_tls_alpn01: bool,
 	listen_implementation: Option<String>,
 	connect_implementation: Option<String>,
 	healthy: Option<moq_tokio::cli::Duration>,
@@ -408,6 +409,7 @@ impl Programmatic {
 			require: tls.require,
 			resolver: tls.resolver.clone(),
 			https_resolver: config.web.https.resolver.clone(),
+			acme_tls_alpn01: config.web.https.acme_tls_alpn01,
 			listen_implementation: config.listen.implementation.clone(),
 			connect_implementation: config.connect.implementation.clone(),
 			healthy: config.connect.backoff.healthy,
@@ -427,6 +429,7 @@ impl Programmatic {
 		tls.require = self.require;
 		tls.resolver = self.resolver;
 		config.web.https.resolver = self.https_resolver;
+		config.web.https.acme_tls_alpn01 = self.acme_tls_alpn01;
 		config.connect.tls.identity = self.connect_identity;
 		config.listen.implementation = self.listen_implementation;
 		config.connect.implementation = self.connect_implementation;
@@ -1583,6 +1586,7 @@ max_streams = 64
 		config.listen.tls.require = true;
 		config.listen.tls.resolver = Some(resolver.clone());
 		config.web.https.resolver = Some(resolver.clone());
+		config.web.https.acme_tls_alpn01 = true;
 
 		let file = toml::from_str::<toml::Value>("[cluster]\nmax_hops = 7\n").unwrap();
 		let source = moq_tokio::cli::FileSource {
@@ -1602,6 +1606,7 @@ max_streams = 64
 		assert!(tls.resolver.as_ref().is_some_and(|kept| Arc::ptr_eq(kept, &resolver)));
 		let https = config.web.https.resolver.as_ref();
 		assert!(https.is_some_and(|kept| Arc::ptr_eq(kept, &resolver)));
+		assert!(config.web.https.acme_tls_alpn01);
 		let connect = config.connect.tls.identity.as_ref();
 		assert_eq!(
 			connect.map(|identity| identity.fingerprint()),
