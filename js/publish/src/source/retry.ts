@@ -61,8 +61,11 @@ export class Retry {
 
 		const wait = state.wait;
 		if (wait !== undefined) {
-			this.#state = { ...state, wait: undefined };
-			effect.timer(() => this.#rerun.update((rerun) => rerun + 1), Duration.millis(wait));
+			effect.timer(() => {
+				if (this.#state !== state) return;
+				this.#state = { ...state, wait: undefined };
+				this.#rerun.update((rerun) => rerun + 1);
+			}, Duration.millis(wait));
 			return false;
 		}
 
@@ -123,6 +126,11 @@ export class Retry {
 		effect.event(track, "ended", () => this.ended());
 	}
 
+	/** A manual retry may interrupt backoff or revive a spent budget, but never cancel an open request. */
+	get waiting(): boolean {
+		return this.#state.kind === "spent" || this.#state.wait !== undefined;
+	}
+
 	/** Refund the budget, because something changed that makes another attempt worth trying. */
 	refund(): void {
 		const state = this.#state;
@@ -136,7 +144,7 @@ export class Retry {
 // Where a capture's budget stands. Its cause is kept only once spent, so a retry stays quiet.
 type State =
 	// Attempts allowed: the failures so far, the next backoff, and the pause the next attempt still
-	// owes, set by `failed` and paid by `begin`.
+	// owes, set by `failed` and cleared when the timer fires.
 	| { kind: "trying"; failures: number; delay: number; wait?: DOMHighResTimeStamp }
 	// Out of budget until the settings, device list, or permission change.
 	| { kind: "spent"; error: Error };
