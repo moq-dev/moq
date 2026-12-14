@@ -3093,6 +3093,7 @@ export class Publisher {
 					if (reason) throw reason;
 					return;
 				}
+				if (hooks.datagramExpired(track, next)) continue;
 				// Counted as it is handed over, since the end may settle while the write is pending.
 				if (!hasDatagramTracks(this.version)) options.sent?.record(sequence);
 				await writer.write(body);

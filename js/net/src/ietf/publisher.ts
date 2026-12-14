@@ -1284,6 +1284,7 @@ export class Publisher {
 				// A paused subscription must release its consumer even when transport writes stall.
 				await race([sender.writer.ready, left]);
 				if (left.peek() !== undefined) return;
+				if (hooks.datagramExpired(datagrams, next)) continue;
 				await race([sender.writer.write(body), left]);
 				if (left.peek() !== undefined) return;
 			}

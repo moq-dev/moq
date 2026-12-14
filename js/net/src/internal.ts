@@ -1048,7 +1048,9 @@ interface Hooks {
 	/** The next datagram with the key a legacy hop delivered it under, if one did. */
 	recvDatagramWire: (
 		consumer: datagram.Consumer,
-	) => Promise<{ datagram: datagram.Datagram; wire?: bigint } | undefined>;
+	) => Promise<{ datagram: datagram.Datagram; wire?: bigint; written: Instant } | undefined>;
+	/** Recheck a dequeued datagram on its track's clock after transport backpressure. */
+	datagramExpired: (consumer: datagram.Consumer, entry: { written: Instant }) => boolean;
 	/** Follow this consumer's subscriber priority for transport scheduling. */
 	datagramPriority: (consumer: datagram.Consumer) => Getter<number>;
 	/** Forward data carried by an existing stream without contributing another subscription's demand. */
