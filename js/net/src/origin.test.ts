@@ -4047,6 +4047,64 @@ test("a reader rooted beneath an exact path is never shown its handle's claim", 
 	}
 });
 
+// Wherever a claim from an exact handle is filed, a listing and what a peer is shown present it at
+// the paths a request reaches it at, and nowhere else. Mirrors the Rust
+// `scope_exact_claims_are_listed_where_requests_reach_them`.
+test("a claim from an exact scope is shown where requests reach it", async () => {
+	const lists = [["room"], ["room", "room/a/b"], ["room/a/b"], ["room", "room/a", "room/a/b"]];
+	const roots = ["room", "room/x", "room/a", "room/a/x", "room/a/b", "room/a/b/c"];
+	for (const exact of lists) {
+		for (const prefix of ["", "room", "room/a", "room/a/b"]) {
+			if (!exact.some((path) => Path.hasPrefix(Path.from(prefix), Path.from(path)))) continue;
+			for (const broader of [true, false]) {
+				const origin = new Producer();
+				const broad = broader ? origin.claim(Path.empty()) : undefined;
+				const at = (path: string) => Path.join(Path.from("t"), Path.from(path));
+				const own = origin
+					.scopeExact(
+						Path.from("t"),
+						exact.map((path) => Path.from(path)),
+					)
+					.claim(Path.from(prefix));
+				for (const root of roots) {
+					const serves = exact.includes(root) && Path.hasPrefix(Path.from(prefix), Path.from(root));
+					// The broader claim sits above `t`, so the handle's own always leads where it serves.
+					const expected = serves ? own.identity : broad?.identity;
+					const note = { exact, prefix, broader, root };
+					const reached = wireOf(origin.consume()).routes(at(root));
+					expect({ ...note, reached }).toEqual({ ...note, reached: expected !== undefined });
+
+					const rooted = origin.scope(at(root), Path.Prefixes.all());
+					const view = await announcedView(rooted, Path.empty(), { covering: true });
+					expect({ ...note, listed: view.peek().get(Path.empty())?.identity }).toEqual({
+						...note,
+						listed: expected,
+					});
+					await view.close();
+
+					// A peer asking there, through a handle rooted there, above it, or at the origin's root.
+					for (const above of ["", "t", "t/room", "t/room/a"]) {
+						const asked = Path.stripPrefix(Path.from(above), at(root));
+						if (asked === null) continue;
+						const { advertised, root: from } = wireOf(
+							origin.scope(Path.from(above), Path.Prefixes.all()).consume(),
+						);
+						const told = presented(asked, advertised.peek() ?? new Map(), () => true, { root: from });
+						expect({ ...note, above, told: told.get(Path.empty())?.route.identity }).toEqual({
+							...note,
+							above,
+							told: expected,
+						});
+					}
+				}
+				own.close();
+				broad?.close();
+				origin.close();
+			}
+		}
+	}
+});
+
 // Nothing covers the root, so what lies beneath it is all a listing made then shows.
 test("a listing rooted beneath only a broadcast from an exact scope shows what lies beneath its root", async () => {
 	const origin = new Producer();

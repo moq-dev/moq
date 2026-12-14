@@ -40,6 +40,7 @@ import { closeUnwanted } from "./util/announce.ts";
 import {
 	type Advertised,
 	type Advertisements,
+	type Exactly,
 	type InterestListener,
 	registerWire,
 	type Served,
@@ -260,7 +261,9 @@ class Scope {
 			if (above && !Path.hasPrefix(path, this.root)) continue;
 			// A route serves the whole subtree it is filed at, so it may serve this scope when the two overlap.
 			if (!this.overlaps(path)) continue;
-			const visible = above ? claiming(candidates, path, this.root) : candidates;
+			// One limited to exact paths stays while it serves the root or a path beneath it, which a
+			// peer may ask for: whoever reads this row keeps those that serve the path asked for.
+			const visible = above ? candidates.filter(({ only }) => only?.reaches(this.root) ?? true) : candidates;
 			if (visible.length === 0) continue;
 			if (!above) {
 				out.set(relative, visible);
@@ -695,8 +698,8 @@ function nameable(path: Path.Valid): void {
 interface Created {
 	producer: broadcast.Producer;
 	front: broadcast.Consumer;
-	/** Whether its handle is limited to exact paths, so it shadows nothing beneath its own. */
-	limited: boolean;
+	/** Its own path, when its handle is limited to exact paths: it shadows nothing beneath it. */
+	only?: Exactly;
 }
 
 // End a created broadcast the origin no longer routes. Consumer handles never end a produced
@@ -796,7 +799,7 @@ class OriginState {
 				ref: entry.ref,
 				route: entry.route.peek(),
 				exact: false,
-				limited: entry.scope.exact !== undefined,
+				only: entry.scope.exact && entry.scope,
 				lost: () => entry.lost,
 			});
 		}
@@ -806,7 +809,7 @@ class OriginState {
 				ref: front,
 				route: this.advertisedLocal.peek().get(path) ?? WireRoute.default,
 				exact: true,
-				limited: this.created.get(path)?.limited,
+				only: this.created.get(path)?.only,
 			});
 		}
 		// Stable, so equal routes keep the table's newest-first order.
@@ -1578,7 +1581,7 @@ class OriginState {
 			}
 			// One from a handle limited to exact paths claims nothing beneath its own, as in Rust's
 			// `RouteEntry::authorizes`.
-			const front = depth < exact && !this.created.get(prefix)?.limited ? local.get(prefix) : undefined;
+			const front = depth < exact && !this.created.get(prefix)?.only ? local.get(prefix) : undefined;
 			const route = front && advertised.get(prefix);
 			if (front && route && !skip?.(front, route))
 				filed.push({ prefix, depth, order, arrival: arrival(front), candidate: front, route });
@@ -2025,7 +2028,11 @@ export class Producer implements Table {
 		const front = producer.consume();
 		const announced = () => this.#state.local.peek().get(path) === front;
 		const retract = () => this.#retractExact(path, front);
-		const entry = { producer, front, limited: this.#scope.exact !== undefined };
+		const only = this.#scope.exact && {
+			admits: (at: Path.Valid) => at === path,
+			reaches: (prefix: Path.Valid) => Path.hasPrefix(prefix, path),
+		};
+		const entry = { producer, front, only };
 		const previous = created.get(path);
 		created.set(path, entry);
 		if (previous) {
@@ -3283,7 +3290,7 @@ export class Consumer implements Reader {
 					const relative = key(path);
 					if (relative === undefined) continue;
 					if (relative === Path.empty()) {
-						const claims = claiming(candidates, path, root);
+						const claims = claiming(candidates, root);
 						if (claims.length === 0) continue;
 						// Hold the empty path's place in the order the snapshot lists its first claim.
 						if (atRoot.length === 0) next.set(Path.empty(), present(claims[0]));
@@ -3308,7 +3315,7 @@ export class Consumer implements Reader {
 				const atRoot: Filed<Candidate>[] = [];
 				for (const prefix of coveringPrefixes(root)) {
 					const candidates = snapshot.get(prefix);
-					if (candidates && seen(prefix)) file(atRoot, prefix, claiming(candidates, prefix, root));
+					if (candidates && seen(prefix)) file(atRoot, prefix, claiming(candidates, root));
 				}
 				return best(atRoot);
 			},

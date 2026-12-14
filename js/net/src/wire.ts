@@ -152,6 +152,14 @@ export interface OriginConsumer {
 	readonly root: Path.Valid;
 }
 
+/** The absolute paths an advertisement from a handle limited to exact paths serves. */
+export interface Exactly {
+	/** Whether the absolute `path` is one of them. */
+	admits(path: Path.Valid): boolean;
+	/** Whether one of them lies at or beneath the absolute `prefix`. */
+	reaches(prefix: Path.Valid): boolean;
+}
+
 /** One originated advertisement exposed to the publishing wire. */
 export interface Advertised {
 	readonly ref: object;
@@ -160,8 +168,8 @@ export interface Advertised {
 	readonly filed?: Path.Valid;
 	/** Whether it is a broadcast published here, which serves only the path it is filed at. */
 	readonly exact?: boolean;
-	/** Whether its handle is limited to exact paths, so it claims nothing beneath the path it is filed at. */
-	readonly limited?: boolean;
+	/** The only paths it serves, when its handle is limited to exact paths; unset for all it covers. */
+	readonly only?: Exactly;
 	/** Its place, newest first, among the claims filed with it; unset when that is its place in its row. */
 	readonly order?: number;
 }

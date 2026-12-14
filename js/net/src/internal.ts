@@ -100,16 +100,12 @@ export function hiddenBelow(prefix: Path.Valid, path: Path.Valid): boolean {
 }
 
 /**
- * Those of the `candidates` filed at `path` that claim `at`, a path at or beneath it: one whose
- * handle is limited to exact paths claims nothing beneath where it is filed.
+ * Those of the `candidates` that serve the absolute path `at`, at or beneath where they are filed:
+ * one whose handle is limited to exact paths serves only those.
  */
-export function claiming<T extends Advertised>(
-	candidates: readonly T[],
-	path: Path.Valid,
-	at: Path.Valid,
-): readonly T[] {
-	if (path === at || !candidates.some((candidate) => candidate.limited)) return candidates;
-	return candidates.filter((candidate) => !candidate.limited);
+export function claiming<T extends Advertised>(candidates: readonly T[], at: Path.Valid): readonly T[] {
+	if (candidates.every(({ only }) => only?.admits(at) ?? true)) return candidates;
+	return candidates.filter(({ only }) => only?.admits(at) ?? true);
 }
 
 /**
@@ -144,7 +140,7 @@ export function presented(
 		if (!carries(covered)) continue;
 		if (Path.hasPrefix(covered, prefix)) {
 			const depth = Path.parts(covered).length;
-			claiming(candidates, covered, prefix).forEach((candidate, order) => {
+			claiming(candidates, at).forEach((candidate, order) => {
 				if (!shows(candidate, prefix)) return;
 				// Hold the empty suffix's place in the order the table lists its first claim.
 				if (covering.length === 0) out.set(Path.empty(), candidate);

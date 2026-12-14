@@ -5611,6 +5611,54 @@ test.each([Version.DRAFT_05, Version.DRAFT_06])(
 	},
 );
 
+// Claimed at `room` itself, the claim is filed there alone, yet it serves `room/a/b` too.
+test.each([Version.DRAFT_05, Version.DRAFT_06])(
+	"a claim from an exact scope is shown at each exact path it serves (version %s)",
+	async (version) => {
+		using clock = manual();
+		for (const [root, asked, told] of [
+			["", "room/a/b", true],
+			["room/a", "b", true],
+			["", "room", true],
+			["", "room/a/x", false],
+			["room/a", "x", false],
+		] as const) {
+			const pair = createMockTransportPair(version === Version.DRAFT_06 ? ALPN_06 : ALPN_05);
+			const origin = new OriginProducer();
+			const claim = origin
+				.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")])
+				.claim(Path.from("room"));
+			const served = origin.scope(Path.from(root), Path.Prefixes.all());
+			const publisher = new Publisher(pair.server, version, randomHop(), served.consume());
+			const messages = new TransformStream<Uint8Array, Uint8Array>(undefined, undefined, { highWaterMark: 64 });
+			const stream = new Stream({
+				version,
+				readable: new ReadableStream<Uint8Array>(),
+				writable: messages.writable,
+			});
+			const reader = messages.readable.getReader();
+			let written = 0;
+			void (async () => {
+				for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read())
+					written += chunk.value.length;
+			})();
+			const running = publisher.runAnnounce(new AnnounceRequest(Path.from(asked)), stream);
+			await clock.advance(Duration.ZERO);
+			const before = written;
+			// Withdrawing the claim writes its end, so only a peer that was told of it hears more.
+			claim.close();
+			await clock.advance(Duration.millis(1000));
+			expect([root, asked, written > before]).toEqual([root, asked, told]);
+			stream.close();
+			await running;
+			publisher.close();
+			origin.close();
+			pair.client.close();
+			pair.server.close();
+		}
+	},
+);
+
 // A broadcast from an exact scope claims nothing beneath its own path, so a peer asking there is
 // shown the broader claim its request resolves to.
 test("a lite-07 answer beneath a broadcast from an exact scope shows the broader claim", async () => {
@@ -5631,6 +5679,36 @@ test("a lite-07 answer beneath a broadcast from an exact scope shows the broader
 			expect(await next()).toEqual({ status: "synced", prefix: 0n });
 		} finally {
 			room.close();
+			claim.close();
+			close();
+			origin.close();
+		}
+	}
+});
+
+// Claimed at `room` itself, the claim is filed there alone, yet it serves `room/a/b` too.
+test("a lite-07 answer shows a claim from an exact scope at each exact path it serves", async () => {
+	for (const [root, asked, shown] of [
+		["", "room/a/b", true],
+		["room/a", "b", true],
+		["room/a/b", "", true],
+		["", "room", true],
+		["", "room/a/x", false],
+		["room/a", "x", false],
+	] as const) {
+		const origin = new OriginProducer();
+		const claim = origin
+			.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")])
+			.claim(Path.from("room"));
+		const served = origin.scope(Path.from(root), Path.Prefixes.all());
+		const { next, ok, close } = routedAnswer(served, undefined, Path.from(asked));
+		try {
+			await ok();
+			if (shown) {
+				expect(await next()).toMatchObject({ status: "start", suffix: asked, identity: claim.identity });
+			}
+			expect(await next()).toEqual({ status: "synced", prefix: 0n });
+		} finally {
 			claim.close();
 			close();
 			origin.close();

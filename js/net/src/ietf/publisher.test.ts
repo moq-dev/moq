@@ -1473,6 +1473,87 @@ test("a covering route's claim is compared relative to the served root", async (
 });
 
 /**
+ * Claimed at `room` itself through a scope of exactly `room` and `room/a/b`, the claim is filed
+ * at `room` alone, yet a subscription at either hears it, and one at any other path does not.
+ */
+test("a subscription hears a claim from an exact scope at each exact path it serves", async () => {
+	for (const [root, asked, told] of [
+		["", "room/a/b", true],
+		["room/a", "b", true],
+		["", "room", true],
+		["", "room/a/x", false],
+		["room/a", "x", false],
+	] as const) {
+		const pair = createMockTransportPair(ALPN.DRAFT_18);
+		const origin = new OriginProducer();
+		const claim = origin
+			.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")])
+			.claim(Path.from("room"));
+		const pub = new Publisher({
+			quic: pair.server,
+			session: new NativeSession(pair.server, VERSION, true),
+			publish: origin.scope(Path.from(root), Path.Prefixes.all()).consume(),
+			requiresSolicitation: true,
+		});
+		const subscription = await Stream.open(pair.client, { version: VERSION });
+		const accepted = await Stream.accept(pair.server, VERSION);
+		if (!accepted) throw new Error("the subscription stream was never accepted");
+		void pub.runSubscribeNamespace(
+			new SubscribeNamespace({ requestId: 0n, namespace: Path.from(asked) }),
+			accepted,
+		);
+		expect(await subscription.reader.u53()).toBe(RequestOk.id);
+		await RequestOk.decode(subscription.reader, VERSION);
+
+		// A broadcast beneath the prefix follows, so a subscription told nothing hears it first.
+		publish(origin, Path.join(Path.join(Path.from(root), Path.from(asked)), Path.from("cam")));
+		expect(await subscription.reader.u53()).toBe(SubscribeNamespaceEntry.id);
+		const { suffix } = await SubscribeNamespaceEntry.decode(subscription.reader, VERSION);
+		expect([root, asked, suffix]).toEqual([root, asked, told ? Path.empty() : Path.from("cam")]);
+		claim.close();
+		subscription.close();
+		origin.close();
+	}
+});
+
+/**
+ * Unsolicited, a served root is advertised by the claim a request for it takes: not by one from
+ * an exact scope that serves only a path beneath the root.
+ */
+test("a served root is not advertised by a claim that serves only a path beneath it", async () => {
+	for (const [root, own] of [
+		["room/a/b", true],
+		["room/a", false],
+	] as const) {
+		const pair = createMockTransportPair(ALPN.DRAFT_18);
+		const origin = new OriginProducer();
+		const broad = origin.claim(Path.empty());
+		const claim = origin
+			.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")])
+			.claim(Path.from("room"));
+		const served = origin.scope(Path.from(root), Path.Prefixes.all()).consume();
+		const pub = new Publisher({
+			quic: pair.server,
+			session: new NativeSession(pair.server, VERSION, true),
+			publish: served,
+			requiresSolicitation: false,
+		});
+		void pub.runPublishNamespaces();
+		const first = await nextStream(pair.client);
+		expect(await readPublishNamespace(first)).toBe(Path.empty());
+		await acceptPublishNamespace(first);
+		// Withdrawn, the claim that was advertised ends its stream; the other leaves it open.
+		const ended = first.reader.closed.then(() => true);
+		(own ? broad : claim).close();
+		for (let i = 0; i < 20; i++) await yieldNow();
+		expect([root, await Promise.race([ended, yieldNow().then(() => false)])]).toEqual([root, false]);
+		origin.close();
+		pair.client.close();
+		pair.server.close();
+	}
+});
+
+/**
  * A peer that refuses an advertisement with a retry interval of 0 is asking not to be
  * offered it again, and a relay says the same when another session only still holds the
  * name. So the offer comes back, but slowly: after 5 s and not before, on a wait that

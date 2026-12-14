@@ -11163,6 +11163,57 @@ async fn scope_exact_claim_leaves_a_listing_rooted_beneath_it_to_a_broader_claim
 	}
 }
 
+/// Wherever a claim from an exact handle is filed, a listing presents it at and beneath every
+/// path as a request there resolves: at an exact path it covers, and nowhere else.
+#[kio::test]
+async fn scope_exact_claims_are_listed_where_requests_reach_them() {
+	let lists: [&[&'static str]; 4] = [
+		&["room"],
+		&["room", "room/a/b"],
+		&["room/a/b"],
+		&["room", "room/a", "room/a/b"],
+	];
+	let roots = ["room", "room/x", "room/a", "room/a/x", "room/a/b", "room/a/b/c"];
+	for exact in lists {
+		for prefix in ["", "room", "room/a", "room/a/b"] {
+			for broader in [true, false] {
+				let producer = origin(1).produce();
+				let broad = broader.then(|| producer.claim("", RouteOptions::default()).unwrap());
+				let handle = producer.scope_exact("", &exact_paths(exact)).unwrap();
+				let Ok(own) = handle.claim(prefix, RouteOptions::default()) else {
+					assert!(
+						!exact
+							.iter()
+							.any(|path| Path::from_static(path).has_prefix(&Path::from_static(prefix)))
+					);
+					continue;
+				};
+				for root in roots {
+					let case = format!("exact {exact:?}, claim {prefix:?}, broader {broader}, root {root}");
+					let serves =
+						exact.contains(&root) && Path::from_static(root).has_prefix(&Path::from_static(prefix));
+					let expected: Vec<_> = match serves && (!broader || !prefix.is_empty()) {
+						true => vec![own.identity()],
+						false if serves => vec![own.identity(), broad.as_ref().unwrap().identity()],
+						false => broad.iter().map(|claim| claim.identity()).collect(),
+					};
+					let rooted = producer.consume().scope(root, &Prefixes::all()).unwrap();
+					let mut routes = rooted.covering().routes();
+					let mut shown = Vec::new();
+					while let Ok(event) = kio::clock::timeout(Duration::from_millis(10), routes.next()).await {
+						let event = event.unwrap();
+						if event.announce.prefix.is_empty() {
+							shown.push(event.announce.route.identity().clone());
+						}
+					}
+					assert_eq!(shown.len(), usize::from(!expected.is_empty()), "{case}");
+					assert!(shown.iter().all(|identity| expected.contains(identity)), "{case}");
+				}
+			}
+		}
+	}
+}
+
 /// A producer limited to exact paths publishes only at them, and a claim it makes serves only
 /// them, wherever it is filed.
 #[kio::test]
