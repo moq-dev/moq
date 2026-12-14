@@ -379,6 +379,8 @@ export class Reload {
 	#establishedHref: string | undefined;
 
 	#tick = new Signal(0);
+	// Wakes a pending retry backoff timer early (e.g. on browser `online` or becoming visible).
+	#wake: (() => void) | undefined;
 
 	// True after the browser freezes or hides the page until it visibly resumes.
 	#suspended = new Signal(false);
@@ -449,8 +451,25 @@ export class Reload {
 			this.#suspension.event(win, "pagehide", () => this.#suspended.set(true));
 			this.#suspension.event(win, "pageshow", () => this.#suspended.set(false));
 			this.#suspension.event(win, "unload", () => this.#suspended.set(true));
-			this.#suspension.event(doc, "visibilitychange", () => {
-				if (!doc.hidden) this.#suspended.set(false);
+			// Mobile browsers freeze backgrounded tabs via Page Lifecycle `freeze` / `resume`
+			// rather than `pagehide` / `pageshow`. `resume` fires while transitioning from frozen
+			// to hidden (`doc.hidden` is still true), followed by `visibilitychange` when visible,
+			// so only resume once visible; a tab unfrozen briefly in the background stays suspended.
+			this.#suspension.event(doc, "freeze", () => this.#suspended.set(true));
+			const resume = () => {
+				if (!doc.hidden) {
+					this.#suspended.set(false);
+					this.#wake?.();
+				}
+			};
+			this.#suspension.event(doc, "resume", resume);
+			this.#suspension.event(doc, "visibilitychange", resume);
+			// Wake a pending retry backoff promptly when the browser regains network connectivity,
+			// resetting the escalated delay while keeping the retry deadline intact.
+			this.#signals.event(win, "online", () => {
+				if (!this.#wake) return;
+				this.#delay = undefined;
+				this.#wake();
 			});
 			// Nothing would run to finish a drain begun before the page went away either.
 			this.#suspension.run((effect) => {
@@ -1041,10 +1060,22 @@ export class Reload {
 	#restart(effect: Effect): void {
 		const wait = this.#backoff();
 		const tick = this.#tick.peek() + 1;
-		effect.timer(() => {
+		const wake = () => {
+			if (this.#wake !== wake) return;
+			this.#wake = undefined;
 			this.#deadline = undefined;
 			this.#tick.update((prev) => Math.max(prev, tick));
-		}, wait);
+		};
+		this.#armWake(effect, wake);
+		effect.timer(wake, wait);
+	}
+
+	// Register `wake` as the active backoff wakeup until it fires or this run tears down.
+	#armWake(effect: Effect, wake: () => void): void {
+		this.#wake = wake;
+		effect.cleanup(() => {
+			if (this.#wake === wake) this.#wake = undefined;
+		});
 	}
 
 	// The jittered wait before the next attempt, escalating the delay for the one after.
@@ -1080,19 +1111,32 @@ export class Reload {
 			this.#giveUp(failure);
 		};
 		const left = deadline === null ? undefined : deadline.since(at);
-		if (left !== undefined && wait.ge(left)) {
-			if (!left.isZero()) effect.timer(giveUp, left);
-			else giveUp();
+		if (left?.isZero()) {
+			giveUp();
 			return;
 		}
 
 		const tick = this.#tick.peek() + 1;
-		effect.timer(() => {
+		const wake = () => {
+			if (this.#wake !== wake) return;
+			this.#wake = undefined;
 			// Checked again when the wait ends: a timer that fires late, as after the device
 			// slept, must not dial past the window.
 			if (deadline !== null && now().ge(deadline)) return giveUp();
 			this.#tick.update((prev) => Math.max(prev, tick));
-		}, wait);
+		};
+		this.#armWake(effect, wake);
+
+		if (left !== undefined && wait.ge(left)) {
+			effect.timer(() => {
+				if (this.#wake !== wake) return;
+				this.#wake = undefined;
+				giveUp();
+			}, left);
+			return;
+		}
+
+		effect.timer(wake, wait);
 	}
 
 	#giveUp(cause: Error): void {
