@@ -57,6 +57,8 @@ type CacheEntry = { consumer: broadcast.Consumer; selection: Selection };
 /** Consumed broadcasts shared only within the selected serving identity. @internal */
 export class BroadcastCache {
 	#cache = new Map<Path.Valid, Map<Identity.Valid | object, CacheEntry>>();
+	// Older epochs still held by readers follow validity changes but never answer a cache hit.
+	#displaced = new Map<Path.Valid, Set<CacheEntry>>();
 	#announced = new Map<Path.Valid, Map<object, Advertised>>();
 	#blind = new Map<Path.Valid, Blind>();
 	#blindPrefixes = new Map<Path.Valid, Set<Path.Valid>>();
@@ -202,6 +204,15 @@ export class BroadcastCache {
 			this.#ranked.set(path, fresh);
 		}
 		this.#unranked = undefined;
+		const previous = entries.get(key);
+		if (previous?.selection.validity && previous.consumer.closed.peek() === undefined) {
+			let held = this.#displaced.get(path);
+			if (!held) {
+				held = new Set();
+				this.#displaced.set(path, held);
+			}
+			held.add(previous);
+		}
 		entries.set(key, entry);
 		for (const prefix of coveringPrefixes(path)) {
 			let paths = this.#paths.get(prefix);
@@ -224,10 +235,14 @@ export class BroadcastCache {
 		}
 		void consumer.closed.then(() => {
 			identity.validity?.update(false);
-			if (entries.get(key) !== entry) return;
-			entries.delete(key);
-			if (entries.size === 0 && this.#cache.get(path) === entries) this.#forgetPath(path);
+			if (entries.get(key) === entry) entries.delete(key);
+			else {
+				const held = this.#displaced.get(path);
+				held?.delete(entry);
+				if (held?.size === 0) this.#displaced.delete(path);
+			}
 			if (this.#blind.get(path) === identity) this.#forgetBlind(path);
+			else this.#forgetPath(path);
 		});
 		return consumer;
 	}
@@ -237,9 +252,8 @@ export class BroadcastCache {
 		if (!blind) return;
 		blind.validity.update(false);
 		this.#blind.delete(path);
-		const entries = this.#cache.get(path);
-		entries?.delete(blind.ref);
-		if (entries?.size === 0) this.#forgetPath(path);
+		this.#cache.get(path)?.delete(blind.ref);
+		this.#forgetPath(path);
 		for (const prefix of coveringPrefixes(path)) {
 			const paths = this.#blindPrefixes.get(prefix);
 			paths?.delete(path);
@@ -248,6 +262,7 @@ export class BroadcastCache {
 	}
 
 	#forgetPath(path: Path.Valid): void {
+		if (this.#cache.get(path)?.size || this.#displaced.has(path)) return;
 		this.#cache.delete(path);
 		this.#ranked.delete(path);
 		for (const prefix of coveringPrefixes(path)) {
@@ -272,9 +287,12 @@ export class BroadcastCache {
 
 	#check(path: Path.Valid): void {
 		const selected = this.identity(path);
-		for (const entry of this.#cache.get(path)?.values() ?? []) {
-			const same = sameIdentity(entry.selection, selected);
-			entry.selection.validity?.update(same, !same && !(selected instanceof Blind));
+		for (const entries of [this.#cache.get(path)?.values(), this.#displaced.get(path)]) {
+			if (!entries) continue;
+			for (const { selection } of entries) {
+				const same = sameIdentity(selection, selected);
+				selection.validity?.update(same, !same && !(selected instanceof Blind));
+			}
 		}
 	}
 }

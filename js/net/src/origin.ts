@@ -3476,29 +3476,39 @@ export class Consumer implements Reader {
 						signal?.throwIfAborted();
 						// The route may name another identity by the time its handler answers.
 						if (identity !== undefined && entry.route.peek().identity !== identity) throw unroutable();
-						const served = server.served.get(path);
-						if (served && served.closed.peek() === undefined) return served;
-						const rejected = server.rejected.get(path);
-						if (rejected) {
-							throw rejected;
-						}
+						const local = this.#local(path, identity);
+						const winner = this.#state.bestEntry(path, unservable(identity));
 						const closed = server.closed.peek();
-						if (closed !== undefined) {
+						if (closed !== undefined && !local && !winner) {
 							if (closed) throw closed;
 							return undefined;
 						}
 						// Released by an identity change, which also dropped this pass's count: ask again.
 						if (server.resets !== resets) break;
-						if (!server.pending.has(path)) {
-							// Released by a job's exact route, a stream of its own: a peer naming no
-							// identity subscribes again once that route's announcement reaches it, and
-							// one pinned to the claim's identity is refused, unless the job carries it.
+						const served = server.served.get(path);
+						const live = served?.closed.peek() === undefined ? served : undefined;
+						const rejected = server.rejected.get(path);
+						if (!live && !rejected && !server.pending.has(path)) {
+							// A job released this request without answering it. An unpinned peer must
+							// subscribe again once the job's own announcement reaches it.
 							if (identity === undefined) return undefined;
-							const job = this.#local(path, identity);
-							if (job) return job;
+							if (local) return local;
 							throw unroutable();
 						}
-						await race([Signal.race(server.settled, server.closed), cancelled]);
+						// Even an answer or refusal delivered this turn belongs to the old winner.
+						if (local || winner !== entry) break;
+						if (live) return live;
+						if (rejected) throw rejected;
+						await race([
+							Signal.race(
+								server.settled,
+								server.closed,
+								this.#state.routes,
+								this.#state.local,
+								this.#state.advertisedLocal,
+							),
+							cancelled,
+						]);
 					}
 				} finally {
 					release?.();

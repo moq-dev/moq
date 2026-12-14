@@ -7,6 +7,7 @@ import { StreamCode, StreamError } from "./error.ts";
 import { WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
 import { hooks } from "./internal.ts";
+import { fresh as mint } from "./mint.ts";
 import * as Path from "./path.ts";
 
 test("cache identity follows the serving announcement, preserving held tracks", async () => {
@@ -243,6 +244,35 @@ test("a cached broadcast is reused only within the epoch it was consumed through
 	for (const consumer of [held, fresh, shared]) consumer?.close();
 	source.close();
 	replacement.close();
+});
+
+test("a held minted epoch still loses validity after its replacement closes", async () => {
+	const cache = new BroadcastCache();
+	const path = Path.from("room/job");
+	const prefix = Path.from("room");
+	const owner = {};
+	const identity = mint();
+	cache.announce(prefix, owner, { ...WireRoute.default, identity, epoch: 1n });
+	const first = new Producer();
+	const selection = cache.identity(path);
+	const validity = defined(selection.validity);
+	const held = cache.insert(path, selection, first.consume());
+	cache.announce(prefix, owner, { ...WireRoute.default, identity, epoch: 2n });
+	const second = new Producer();
+	const newer = cache.insert(path, cache.identity(path), second.consume());
+	second.close();
+	await newer.closed;
+	expect(validity.signal.aborted).toBe(false);
+	cache.announce(prefix, owner, { ...WireRoute.default, identity: mint() });
+	expect(validity.signal.aborted).toBe(true);
+	expect(validity.answering.aborted).toBe(true);
+	first.close();
+	await held.closed;
+	// A closed entry no longer follows the path when its identity comes back.
+	cache.announce(prefix, owner, { ...WireRoute.default, identity, epoch: 1n });
+	expect(validity.signal.aborted).toBe(true);
+	newer.close();
+	held.close();
 });
 
 test("a cached path's pick, kept up to date by each announce and withdraw, matches one ranked afresh", () => {

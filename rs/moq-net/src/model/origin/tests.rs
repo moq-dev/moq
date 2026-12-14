@@ -4479,7 +4479,7 @@ fn a_request_after_a_gap_skips_the_front_already_ending() {
 			.clone();
 		let request = kio::Producer::new(PendingFront {
 			resolved: None,
-			epoch: 0,
+			epoch: Some(0),
 			selected,
 			refused: false,
 		});
@@ -7108,6 +7108,39 @@ async fn a_superseded_epoch_never_answers_a_fresh_request() {
 		result.unwrap(),
 		Err(Error::Stream(crate::StreamError::Unroutable))
 	));
+}
+
+/// The closed source's claim still wins for a newcomer. Only the held front has
+/// ruled it out and asked the older epoch to take over.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_front_between_epochs_never_admits_a_fresh_request() {
+	let producer = Config {
+		update_hold: Duration::ZERO,
+		..Config::from(origin(1))
+	}
+	.produce();
+	let consumer = producer.consume();
+	let older = producer.forward("src", epoch_claim(1, 10, 0)).unwrap();
+	let newer = producer.forward("src", epoch_claim(2, 11, 0)).unwrap();
+	let pending = consumer.request("src/a", None);
+	let source = broadcast::Info::new().produce();
+	queued(&newer).await.serve(&source);
+	let held = pending.await.unwrap();
+
+	source.close();
+	let fallback = queued(&older).await;
+	let mut fresh = Box::pin(consumer.request("src/a", None));
+	assert!((&mut fresh).now_or_never().is_none(), "joined a detached front");
+	let asked = queued(&newer).await;
+	let replacement = broadcast::Info::new().produce();
+	fallback.serve(&replacement);
+	asked.reject(Error::Stream(crate::StreamError::Unroutable));
+	assert!(matches!(
+		fresh.await,
+		Err(Error::Stream(crate::StreamError::Unroutable))
+	));
+	assert!(!held.is_closed());
 }
 
 /// An older epoch's answer to a request in flight when the newer epoch won never
