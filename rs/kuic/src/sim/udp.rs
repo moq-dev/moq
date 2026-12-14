@@ -8,11 +8,12 @@ use std::{
 	fmt, io,
 	net::SocketAddr,
 	sync::{Arc, Mutex},
-	task::{Context, Poll, Waker},
+	task::Poll,
 };
 
 /// Totals across all directions, including paths without a bottleneck.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct Totals {
 	/// UDP payload bytes offered to paths, including packets subsequently dropped.
 	pub wire_bytes: u64,
@@ -52,12 +53,13 @@ const EPHEMERAL: u16 = 49152;
 struct Bound {
 	/// Datagrams that arrived and await a receive, in arrival order
 	inbound: VecDeque<Datagram>,
-	/// The endpoint waiting for the next arrival
-	waker: Option<Waker>,
+	/// Receivers waiting for the next arrival
+	receivers: kio::WaiterList,
 }
 
 /// A received UDP datagram.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Datagram {
 	/// Sender address.
 	pub from: SocketAddr,
@@ -127,11 +129,9 @@ impl Network {
 			return;
 		};
 		host.inbound.push_back(datagram);
-		let waker = host.waker.take();
+		let mut receivers = host.receivers.take();
 		drop(state);
-		if let Some(waker) = waker {
-			waker.wake();
-		}
+		receivers.wake();
 	}
 }
 
@@ -189,19 +189,15 @@ impl Socket {
 		arrivals
 	}
 
-	/// Receive the next datagram. Only one receiver may wait at a time.
-	pub async fn recv(&self) -> Datagram {
-		std::future::poll_fn(|cx| self.poll_recv(cx)).await
-	}
-
-	/// Poll for one datagram in arrival order.
-	pub fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Datagram> {
+	/// Receive the next datagram in arrival order.
+	#[kio::wrapper]
+	pub fn poll_recv(&self, waiter: &kio::Waiter) -> Poll<Datagram> {
 		let mut state = self.network.0.lock().unwrap();
 		let host = state.hosts.get_mut(&self.addr).expect("bound until dropped");
 		if let Some(datagram) = host.inbound.pop_front() {
 			return Poll::Ready(datagram);
 		}
-		host.waker = Some(cx.waker().clone());
+		waiter.register(&mut host.receivers);
 		Poll::Pending
 	}
 }

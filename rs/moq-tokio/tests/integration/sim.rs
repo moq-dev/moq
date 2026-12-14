@@ -522,13 +522,9 @@ fn mixed_udp_replay() {
 				assert_eq!(packet.contents, [0x80, n]);
 				trace.push(kio::clock::now() - start);
 			}
-			assert_eq!(
-				udp.totals(),
-				udp::Totals {
-					wire_bytes: 16,
-					queue_drops: 0
-				}
-			);
+			let totals = udp.totals();
+			assert_eq!(totals.wire_bytes, 16);
+			assert_eq!(totals.queue_drops, 0);
 			let connect = dialer.connect(&client, listener.local_addr(), "localhost").unwrap();
 			let accept = async { listener.accept().await.unwrap().accept().unwrap().await.unwrap() };
 			let (sender, _receiver) = futures::join!(connect, accept);

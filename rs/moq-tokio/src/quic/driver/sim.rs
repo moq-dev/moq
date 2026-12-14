@@ -29,10 +29,7 @@ use std::{
 
 /// QUIC endpoints sharing one observer on a UDP network.
 #[derive(Clone, Debug)]
-pub struct Network {
-	udp: udp::Network,
-	rules: Arc<Mutex<Rules>>,
-}
+pub struct Network(udp::Network, Arc<Mutex<Rules>>);
 
 impl Network {
 	/// Create a seeded network for QUIC.
@@ -42,10 +39,7 @@ impl Network {
 
 	/// Run QUIC alongside raw sockets on this network.
 	pub fn from_udp(udp: udp::Network) -> Self {
-		Self {
-			udp,
-			rules: Default::default(),
-		}
+		Self(udp, Default::default())
 	}
 
 	/// The machine at `ip`, which binds its endpoints' sockets on this network
@@ -63,8 +57,9 @@ impl Network {
 	/// If `addr` is already bound.
 	pub fn bind(&self, addr: SocketAddr) -> Socket {
 		Socket {
-			udp: self.udp.bind(addr).unwrap_or_else(|e| panic!("{addr}: {e}")),
-			rules: self.rules.clone(),
+			udp: self.0.bind(addr).unwrap_or_else(|e| panic!("{addr}: {e}")),
+			rules: self.1.clone(),
+			park: Default::default(),
 		}
 	}
 
@@ -74,13 +69,13 @@ impl Network {
 		addr: SocketAddr,
 		mut config: super::endpoint::Config,
 	) -> Result<super::endpoint::Endpoint, super::endpoint::Error> {
-		config.rng_seed.get_or_insert_with(|| self.udp.endpoint_seed());
+		config.rng_seed.get_or_insert_with(|| self.0.endpoint_seed());
 		super::endpoint::Endpoint::new(config, self.bind(addr))
 	}
 
 	/// Run `f` on the path from `from` to `to`, to set its impairments or read its queue's stats
 	pub fn path<R>(&self, from: SocketAddr, to: SocketAddr, f: impl FnOnce(&mut Path) -> R) -> R {
-		self.udp.path(from, to, f)
+		self.0.path(from, to, f)
 	}
 }
 
@@ -104,13 +99,14 @@ impl Host {
 
 	/// Bind `port`, or a free ephemeral one for 0, and draw a seed for the endpoint using it
 	pub(crate) fn bind(&self, port: u16) -> io::Result<(Socket, [u8; 32])> {
-		let udp = self.network.udp.bind(SocketAddr::new(self.ip, port))?;
+		let udp = self.network.0.bind(SocketAddr::new(self.ip, port))?;
 		Ok((
 			Socket {
 				udp,
-				rules: self.network.rules.clone(),
+				rules: self.network.1.clone(),
+				park: Default::default(),
 			},
-			self.network.udp.endpoint_seed(),
+			self.network.0.endpoint_seed(),
 		))
 	}
 }
@@ -119,6 +115,7 @@ impl Host {
 #[derive(Debug)]
 pub struct Socket {
 	udp: udp::Socket,
+	park: Mutex<kio::Park>,
 	rules: Arc<Mutex<Rules>>,
 }
 
@@ -129,9 +126,11 @@ impl AsyncUdpSocket for Socket {
 		bufs: &mut [IoSliceMut<'_>],
 		meta: &mut [RecvMeta],
 	) -> Poll<io::Result<usize>> {
+		let mut park = self.park.lock().unwrap();
+		let waiter = park.hold(cx);
 		let mut received = 0;
 		for (buf, meta) in bufs.iter_mut().zip(meta.iter_mut()) {
-			let Poll::Ready(datagram) = self.udp.poll_recv(cx) else {
+			let Poll::Ready(datagram) = self.udp.poll_recv(waiter) else {
 				break;
 			};
 			let len = datagram.contents.len().min(buf.len());
