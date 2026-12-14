@@ -1273,6 +1273,17 @@ struct Encoded {
 	ready: Option<Instant>,
 }
 
+/// Per-listener startup work that must not be charged to live input.
+#[derive(Default)]
+enum Startup {
+	#[default]
+	Opening,
+	/// Ignore pictures already queued when the encoder finished the cached prefix.
+	Draining(Instant),
+	/// Queue delay inherited from those ignored pictures, shrinking as the rung catches up.
+	Live { inherited: std::time::Duration },
+}
+
 /// A rung's encoder, opened from the first frame it is handed: it writes that
 /// frame's color space into the bitstream, so it cannot open before one exists.
 ///
@@ -1285,8 +1296,7 @@ struct Encoder {
 	open: Option<(moq_video::encode::Sink, moq_video::Color)>,
 	/// The tail of encoders closed by a switch, received ahead of the open one's output.
 	tail: VecDeque<Encoded>,
-	/// When the first encode and the cached prefix finished for this listener.
-	steady_since: Option<Instant>,
+	startup: Startup,
 	/// Pending input times, matched by presentation timestamp because an encoder can buffer,
 	/// reorder, or skip pictures. Kept only as far back as the live feed can buffer a rung.
 	timing: VecDeque<(moq_net::Timestamp, Option<Instant>)>,
@@ -1324,12 +1334,26 @@ impl Encoder {
 		frame: impl Into<Arc<moq_video::Frame>>,
 		ready: Option<Instant>,
 	) -> Result<(), Error> {
-		let sample = ready.filter(|time| self.steady_since.is_some_and(|start| *time >= start));
-		self.encode(rung, frame, sample).await?;
-		if self.steady_since.is_none() || ready.is_none() {
-			self.steady_since = Some(Instant::now());
-		}
-		Ok(())
+		let sample = match (&self.startup, ready) {
+			(Startup::Opening, _) | (_, None) => {
+				self.encode(rung, frame, None).await?;
+				self.startup = Startup::Draining(Instant::now());
+				return Ok(());
+			}
+			(Startup::Draining(start), Some(time)) if time < *start => None,
+			(phase, Some(time)) => {
+				// The first eligible picture can still wait behind pre-open work.
+				// Discount only that much queueing, never a later increase.
+				let queued = time.elapsed();
+				let inherited = match phase {
+					Startup::Live { inherited } => queued.min(*inherited),
+					_ => queued,
+				};
+				self.startup = Startup::Live { inherited };
+				Some(time.saturating_add(inherited))
+			}
+		};
+		self.encode(rung, frame, sample).await
 	}
 
 	/// Encode one frame, at any size, reopening first if its space changed.
@@ -2389,7 +2413,6 @@ mod tests {
 	}
 
 	#[tokio::test]
-	#[cfg(feature = "openh264")]
 	async fn live_lateness_counts_backlog_after_open() {
 		use std::time::Duration;
 
@@ -2417,6 +2440,10 @@ mod tests {
 			} else {
 				queued.saturating_add(Duration::from_millis(1001 + index))
 			};
+			// Draining the second pre-open picture leaves 300 ms of inherited delay.
+			if index == 2 {
+				clock.advance(Duration::from_millis(300)).unwrap();
+			}
 			clock.advance(Duration::from_millis(2)).unwrap();
 			encoder.encode_live(&rung, frame, Some(ready)).await.unwrap();
 			drain(&mut group, &active, &mut encoder).unwrap();
@@ -2428,7 +2455,7 @@ mod tests {
 		encoder.flush().await.unwrap();
 		drain(&mut group, &active, &mut encoder).unwrap();
 		assert_eq!(rung.rendition.frames(), 12);
-		assert_eq!(rung.rendition.lateness().p99(), Some(Duration::from_millis(12)));
+		assert_eq!(rung.rendition.lateness().p99(), Some(Duration::from_millis(10)));
 	}
 
 	/// A source switching color space mid-stream (an SDR insert in an HDR

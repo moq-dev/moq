@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use hang::catalog::VideoConfig;
 use moq_mux::container::Container as _;
+use moq_net::track::Position;
 use tokio::sync::broadcast;
 
 use crate::Error;
@@ -224,6 +225,7 @@ async fn decode(inner: &Inner, sender: &broadcast::Sender<Item>) -> Result<(), E
 	let mut subscriber = inner.broadcast.track(&inner.name)?.subscribe(subscription).await?;
 
 	let mut skips = Skips::default();
+	let mut join = None;
 	// A skip recording wakes this read, so one landing while the source pauses is named then.
 	// Asked after the read registers, so a skip recorded just before that is seen here instead.
 	while let Some(mut group) = kio::wait(|waiter| {
@@ -233,6 +235,15 @@ async fn decode(inner: &Inner, sender: &broadcast::Sender<Item>) -> Result<(), E
 	})
 	.await?
 	{
+		// Freeze the source's live edge once. A relay may still be sending the
+		// cached prefix, even across groups, when our first group becomes readable.
+		let edge = *join.get_or_insert_with(|| {
+			let local = Position::new(group.start, group.frame_count().saturating_sub(1) as u64);
+			match subscriber.poll_largest(&kio::Waiter::noop()) {
+				std::task::Poll::Ready(Some(reported)) => reported.max(local),
+				_ => local,
+			}
+		});
 		let sink = match &mut decoder {
 			Some(sink) => sink,
 			None => decoder.insert(moq_video::decode::Sink::open(&inner.config, &inner.decoder).await?),
@@ -245,7 +256,7 @@ async fn decode(inner: &Inner, sender: &broadcast::Sender<Item>) -> Result<(), E
 
 		// A lost group is never finished short, and every rung hears of it now
 		// rather than at a next group that may never come.
-		let item = match decode_group(&container, sink, &mut group, &mut skips, &subscriber, sender).await {
+		let item = match decode_group(&container, sink, &mut group, edge, &mut skips, &subscriber, sender).await {
 			Ok(true) => Item::End(group.end()),
 			Ok(false) => Item::Lost,
 			// A corrupt packet costs its own group, not every rung's track: each group decodes
@@ -322,13 +333,11 @@ async fn decode_group(
 	container: &moq_mux::catalog::hang::Wire,
 	decoder: &mut moq_video::decode::Sink,
 	group: &mut moq_net::group::Consumer,
+	edge: Position,
 	skips: &mut Skips,
 	subscriber: &moq_net::track::Subscriber,
 	sender: &broadcast::Sender<Item>,
 ) -> Result<bool, Error> {
-	// Freeze the cached prefix at join. A busy live source may never leave the
-	// decoder or a slow rung with an empty queue.
-	let cached = if skips.after.is_none() { group.frame_count() } else { 0 };
 	let mut pending = 0usize;
 	let send = |decoded, pending: &mut usize| {
 		let ready = (*pending == 0).then(kio::clock::now);
@@ -340,7 +349,7 @@ async fn decode_group(
 	};
 	let mut first = true;
 	let complete = loop {
-		let catching_up = group.index() < cached as u64;
+		let catching_up = Position::new(group.start, group.index()) <= edge;
 		let read = group.read_frame().await;
 		skips.recheck(subscriber, sender);
 		let wire = match read {
@@ -426,6 +435,48 @@ mod tests {
 				Item::Lost => return (key, frames, false),
 				Item::Skip(_) | Item::Group(_) | Item::Finished => panic!("group {key} never ended"),
 			}
+		}
+	}
+
+	#[tokio::test]
+	async fn the_reported_join_can_be_ahead_of_local_frames() {
+		let source = moq_net::broadcast::Info::default().produce();
+		let track = source
+			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let mut pictures = frames(0, 5);
+		let rest = pictures.split_off(1);
+		let mut writer = media_group(&track, Open::Append, pictures);
+		let mut group = writer.consume();
+		let subscriber = track.subscribe(None);
+		let feed = feed(&source);
+		let inner = &feed.inner;
+		let container = moq_mux::catalog::hang::Wire::try_from(&inner.config).unwrap();
+		let mut decoder = moq_video::decode::Sink::open(&inner.config, &inner.decoder)
+			.await
+			.unwrap();
+		let (sender, mut receiver) = broadcast::channel(CAPACITY);
+		let mut skips = Skips::default();
+		// The publisher reported frame 2, but only frame 0 has arrived here.
+		let decoding = decode_group(
+			&container,
+			&mut decoder,
+			&mut group,
+			Position::new(0, 2),
+			&mut skips,
+			&subscriber,
+			&sender,
+		);
+		tokio::pin!(decoding);
+		assert!(futures::poll!(&mut decoding).is_pending());
+		extend(&mut writer, rest);
+		writer.finish().unwrap();
+		assert!(decoding.await.unwrap());
+		for index in 0..5 {
+			let Item::Frame { ready, .. } = receiver.try_recv().unwrap() else {
+				panic!("expected picture")
+			};
+			assert_eq!(ready.is_some(), index > 2);
 		}
 	}
 

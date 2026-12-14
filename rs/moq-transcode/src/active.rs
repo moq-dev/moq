@@ -145,8 +145,9 @@ impl Rendition {
 
 	/// Steady-state live encode time from decoded picture availability to output on the track.
 	///
-	/// Includes time queued behind other live pictures. Excludes on-demand fetches, initial
-	/// encoder startup, cached catch-up and pictures queued during that work. These still
+	/// Includes time queued behind other live pictures, discounting any remaining startup delay.
+	/// Excludes on-demand fetches, initial encoder startup, cached catch-up and pictures
+	/// queued during that work. These still
 	/// count toward [`Self::frames`] and [`Self::bytes`].
 	/// Snapshots stay readable while idle and never create demand for the rendition.
 	/// An output with no unambiguous pending input timestamp contributes no sample.
