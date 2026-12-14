@@ -614,7 +614,7 @@ export class Subscriber {
 		// Refuse a prefix no request can carry before any reader registers for it.
 		Path.Prefix.parse(prefix);
 		Path.encode(prefix);
-		const announced = new announce.Producer();
+		const announced = new announce.Producer(this.#routed ? options : undefined);
 		// The wire speaks announce interest by prefix, and echoes suffixes beneath it.
 		const consumer = announced.consume();
 		// The last reader leaving ends the stream, which cancels the request.
@@ -984,7 +984,7 @@ export class Subscriber {
 					advertised.set(path, { live: true, route });
 					this.#consumes.announce(path, announced, route, true);
 					console.debug(`announced: broadcast=${path} restart=true identity=${identity} epoch=${epoch}`);
-					announced.append({ prefix: path, kind: "restart", route });
+					announced.append({ prefix: path, kind: "restart", route, old: previous.route, lost: false });
 					continue;
 				}
 
