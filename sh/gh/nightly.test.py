@@ -301,6 +301,29 @@ class NightlyTest(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual({base for base, _ in self.swole}, {parent})
+
+            # Only historical Nightly used the supplemental job for HLS. Once Weekly
+            # runs gateways, use its own baseline even when supplemental ran later.
+            def workload(name):
+                step = {"name": "Run workload", "conclusion": "success"}
+                return json.dumps({"jobs": [{"name": f"Nightly ({name})", "steps": [step]}]})
+
+            gateway = "Rust gateway benchmarks"
+            supplemental = "Rust supplemental benchmarks"
+            for prior, expected in (([], head), (weekly, parent)):
+                result, calls = self.run_group(
+                    "rust-gateways",
+                    cwd=repo,
+                    BENCH_BASE="previous-nightly",
+                    BENCH_JOB=gateway,
+                    NIGHTLY_RUNS=json.dumps([{"databaseId": 4, "headSha": head}]),
+                    WEEKLY_RUNS=json.dumps(prior),
+                    SKIPPED_JOBS=workload(supplemental),
+                    BENCH_JOBS=workload(gateway),
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([base for base, _ in self.swole], [expected])
+                self.assertEqual(self.swole_cargo(calls), [["--locked", "-p", "moq-hls", "--bench", "hls_export"]])
             # A named revision reaches swole as its commit.
             result, _ = self.run_group("rust-uring", cwd=repo, BENCH_BASE="HEAD~1")
             self.assertEqual(result.returncode, 0, result.stderr)

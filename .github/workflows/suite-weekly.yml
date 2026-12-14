@@ -85,6 +85,13 @@ jobs:
             artifact-path: target/bench/nightly/rust-relay
             benchmark: true
             paired: true
+          - name: Rust gateway benchmarks
+            recipe: gh nightly rust-gateways
+            shell: .#rs
+            artifact: bench-rust-gateways
+            artifact-path: target/bench/nightly/rust-gateways
+            benchmark: true
+            paired: true
           - name: Rust supplemental benchmarks
             recipe: gh nightly rust-extra
             shell: .#rs
