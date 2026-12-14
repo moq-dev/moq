@@ -509,8 +509,9 @@ outside its bound, and 2, with the cause and no table, when it refuses a number.
 
 1. **Instructions**, always: `sh/rs/instructions.sh compare <base> --package
    kuic` counts every row of the `endpoint`, `receive`, `sent_packets`, and
-   `streams` targets under Callgrind, without `mbx`. A row may cost at most 1%
-   more than its base. A row of a bench that runs no connection code
+   `streams` targets under Callgrind, without `mbx`. A row has no bound
+   against its base: the table marks each row that rose, for the PR to
+   explain (`rs/kuic/AGENTS.md`), and fails none of them. A row of a bench that runs no connection code
    (`schedule/*`, `sent_packets/*`) may not move at all unless the change
    touched the sources it measures or what builds every bench (`Cargo.lock`,
    the root or kuic's `Cargo.toml`, the toolchain, `flake.lock`, or
@@ -1117,11 +1118,9 @@ The Instructions workflow counts each deterministic bench's instructions every
 night on `main`, under stock Valgrind on a hosted runner, through
 [swole](https://github.com/kixel-ai/swole). Each
 benchmark runs alone in its own Valgrind process and counts once, so a change of
-a few percent shows without pairing. Some counts still move
-between runs of the same code: some benches read the wall clock and follow the
-host's load, by up to 32%, and some shift with the checkout's path
-([quest](/quest/0.22.0/repeatable-instruction-counts.md)). CI counts one benchmark
-at a time (`--jobs 1`), so a bisect step counts under the nightly's load. Beside
+a few percent shows without pairing. swole pins each counted process's randomness
+and clock and launches it from constant-length paths, so the same code counts the
+same at any `--jobs`, host load, or checkout path. Beside
 each count, swole writes its estimated cycles, which weigh Callgrind's simulated
 cache misses and branch mispredicts. A count sees no syscall's kernel work, and
 holds whatever another thread ran beside the call, which swole counts five
@@ -1143,8 +1142,9 @@ crypto, with pair teardown outside the count. The `endpoint_tls` rows are the
 only ones on real TLS, the process's rustls provider: 16 handshakes, and 1 MiB
 of full 1-RTT packets on a connection warmed past its first key update.
 `just bench-kuic count` compares the full counted `endpoint`, `receive`,
-`sent_packets`, and `streams` targets, including `connection_blocked`, against
-the PR's merge-base with `main` (see [kuic](#kuic)).
+`sent_packets`, and `streams` targets, including `connection_blocked` and
+`send_write_grouped`'s window writes on a send-grouped stream, against the PR's
+merge-base with `main` (see [kuic](#kuic)).
 
 Each count's measure names the environment it ran in, such as `instructions
 (x86_64-9d154cd7ab99)` and `estimated cycles (x86_64-9d154cd7ab99)`: Valgrind's
@@ -1152,12 +1152,7 @@ simulated CPU, glibc's tunables, the Valgrind version, the library swole preload
 into each counted process to pin its randomness and clock, and the cache and
 branch simulation with its cycle model, which swole's flake input pins. Counts
 compare only within one fingerprint, and a bump that moves any of them starts
-new series. A matching fingerprint reproduces CI's counts only when the
-bench executables' directory is as long as CI's: some counts follow that
-path's length, which still lands on the heap
-([kixel-ai/swole#121](https://github.com/kixel-ai/swole/issues/121)). To
-reproduce a nightly count, set `CARGO_TARGET_DIR` to an absolute path of 32
-characters, as long as `/home/runner/work/moq/moq/target`. On x86-64 Linux:
+new series. A matching fingerprint reproduces CI's counts exactly. On x86-64 Linux:
 
 ```bash
 nix develop --command just rs instructions fingerprint
@@ -1173,10 +1168,8 @@ names the missing ones on stderr and in a GitHub Actions job summary, failing
 only when the commit has none of them. `compare` counts the base and the working tree from one
 worktree under `~/.cache/swole`, so a path the build compiles in moves
 neither side, and selects each side's packages and targets from what that side
-has, so a package or target only one side has reads as added or removed. Both
-sides' executables share one path, so a change it reports repeats at any
-`--jobs`, though its counts match a nightly's only as above. It keeps the worktree and its build for
-the next compare; delete the directory, then `git worktree prune`, to reclaim
+has, so a package or target only one side has reads as added or removed. It
+keeps the worktree and its build for the next compare; delete the directory, then `git worktree prune`, to reclaim
 them.
 
 ### Kixel Quest

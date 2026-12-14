@@ -199,6 +199,8 @@ impl kio::Task for Fetching {
 						news,
 						recovering: false,
 						judged: false,
+						priority: self.options.options.priority,
+						attempts: None,
 						excusing: false,
 						live: Arc::default(),
 						stale_under: None,

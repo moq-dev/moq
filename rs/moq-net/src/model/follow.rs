@@ -54,6 +54,17 @@ impl Follow {
 		self.announced.poll_synced(waiter)
 	}
 
+	/// Whether every source feeding this follower has delivered its initial set to the
+	/// origin, read or not: a lookup then ranks every route they announced.
+	pub fn sources_synced(&self) -> bool {
+		self.announced.sources_synced()
+	}
+
+	/// Poll until [`Self::sources_synced`], registering `waiter` until then.
+	pub fn poll_sources_synced(&self, waiter: &kio::Waiter) -> Poll<()> {
+		self.announced.poll_sources_synced(waiter)
+	}
+
 	/// The route serving the path, which is the one a request resolves.
 	fn serving(&self) -> Option<&Announce> {
 		self.serving.as_ref()

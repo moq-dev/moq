@@ -2,7 +2,7 @@
 
 //! A relay's cache trusts the publisher's max age: a group it holds is served without asking
 //! upstream while the max age says it is fresh. One it cannot judge, held with neither a
-//! successor, a timed end, nor a live feed that would bring either, expires by its arrival
+//! successor nor a live feed that would bring one, expires by its arrival
 //! at the relay into a miss, which asks upstream and gets the publisher's current verdict. A
 //! relay fed live judges by the feed instead and asks nothing. Both for `fetch_group` and for
 //! a bounded subscription.
@@ -101,7 +101,7 @@ impl Fixture {
 	}
 
 	/// Write group `key`, finished whole at the next key: its GROUP_END span lets a relay
-	/// resolve a bounded read's time start to it, and ages it without a successor.
+	/// resolve a bounded read's time start to it.
 	fn write_whole(&self, key: u64) {
 		self.append(key).finish_at(key + 1).unwrap();
 	}
@@ -191,10 +191,8 @@ async fn each(read: Read, case: impl AsyncFn(Read, Version) + Copy + Send + 'sta
 /// extends its life past the max age. Once that passes, the relay answers as the publisher now
 /// does, which a cold relay shows.
 ///
-/// A fetch of a group with no timed end expires it by its arrival at the relay, which then asks
-/// upstream again. A bounded read's time start resolves at the relay only inside a held group's
-/// GROUP_END span, which also proves the group old once the max age passes its end, so the
-/// relay refuses it without asking.
+/// A GROUP_END span places a bounded time start, but cannot tell the relay whether
+/// the publisher moved on. Like a fetch, an unfed range must ask again past max age.
 async fn fresh(read_: Read, version: Version) {
 	let fixture = Fixture::new(version, Duration::from_secs(10)).await;
 	for key in 0..2 {
@@ -229,12 +227,7 @@ async fn fresh(read_: Read, version: Version) {
 		cold,
 		"{version}: the cache changed the answer"
 	);
-	let asks_again = matches!(read_, Read::Fetch);
-	assert_eq!(
-		fixture.asks().await > asked,
-		asks_again,
-		"{version}: asks again past the max age"
-	);
+	assert!(fixture.asks().await > asked, "{version}: asks again past the max age");
 }
 
 #[kio::test]

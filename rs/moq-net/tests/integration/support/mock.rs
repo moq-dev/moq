@@ -55,6 +55,8 @@ struct Line {
 /// State shared by both sides of a pair.
 #[derive(Default)]
 struct Conn {
+	/// Dense benchmarks check received snapshots directly and need no stream history.
+	skip_history: AtomicBool,
 	finishes: AtomicUsize,
 	blocked_writes: kio::Shared<usize>,
 	hold_fins: AtomicBool,
@@ -369,24 +371,26 @@ impl MockChunks {
 
 	/// The next whole chunk, FIN, or error, once it has arrived.
 	fn poll_event(&mut self, waiter: &kio::Waiter) -> Poll<Event> {
-		if let Some(split) = &self.line.split
-			&& self.chunks > 0
-			&& split
-				.poll(waiter, |released| match **released {
-					true => Poll::Ready(()),
-					false => Poll::Pending,
-				})
-				.is_pending()
-		{
-			return Poll::Pending;
-		}
+		let held = self.line.split.as_ref().is_some_and(|split| {
+			self.chunks > 0
+				&& split
+					.poll(waiter, |released| match **released {
+						true => Poll::Ready(()),
+						false => Poll::Pending,
+					})
+					.is_pending()
+		});
 
 		if self.flight.is_none() {
 			let Some(inner) = self.inner.as_mut() else {
 				return Poll::Ready(Err(memory::Error::Closed));
 			};
-			// Below the buffering, so each event is one whole message the writer sent.
-			let event = ready!(poll::Chunks::poll_read_chunk(inner.get_mut(), waiter, usize::MAX));
+			let event = match held {
+				// The held rest never arrives, but a reset or the connection's close still does.
+				true => Err(ready!(poll::RecvStream::poll_reset(inner, waiter))),
+				// Below the buffering, so each event is one whole message the writer sent.
+				false => ready!(poll::Chunks::poll_read_chunk(inner.get_mut(), waiter, usize::MAX)),
+			};
 			let arrival = match &event {
 				Err(memory::Error::Reset(_)) => self.line.reset.lock().unwrap().take(),
 				Ok(_) => self.line.arrivals.lock().unwrap().pop_front(),
@@ -613,7 +617,9 @@ impl poll::Session for MockSession {
 		let mut send = self.send(send, forward);
 		poll::SendStream::set_priority(&mut send, options.priority);
 		send.withhold_fin = Some(self.side.withhold_bidi_fins.clone());
-		send.first_byte = Some(self.side.bidi_types.clone());
+		if !self.side.conn.skip_history.load(Ordering::Relaxed) {
+			send.first_byte = Some(self.side.bidi_types.clone());
+		}
 		Poll::Ready(Ok((send, self.recv(recv, back))))
 	}
 
@@ -640,9 +646,11 @@ impl poll::Session for MockSession {
 		let mut send = self.send(send, line);
 		poll::SendStream::set_priority(&mut send, options.priority);
 		send.ack = send.line.held;
-		let log = Arc::new(Mutex::new(Vec::new()));
-		self.side.uni_writes.lock().unwrap().push(log.clone());
-		send.log = Some(log);
+		if !self.side.conn.skip_history.load(Ordering::Relaxed) {
+			let log = Arc::new(Mutex::new(Vec::new()));
+			self.side.uni_writes.lock().unwrap().push(log.clone());
+			send.log = Some(log);
+		}
 		Poll::Ready(Ok(send))
 	}
 
@@ -731,6 +739,11 @@ impl poll::Session for MockSession {
 
 #[allow(dead_code, reason = "only some test binaries steer delivery")]
 impl MockSession {
+	/// Stop saving bytes and stream types for new streams in either direction.
+	pub fn stop_recording(&self) {
+		self.side.conn.skip_history.store(true, Ordering::Relaxed);
+	}
+
 	/// Writes that parked on the in-memory stream's byte window.
 	pub fn blocked_writes(&self) -> usize {
 		*self.side.conn.blocked_writes.read()
@@ -943,7 +956,7 @@ impl MockSession {
 	/// Deliver only the first write of each uni stream this side opens from now on, holding
 	/// the rest until [`Self::release_split`]. A group stream's first write is its header,
 	/// so the header lands before the group's first frame, as QUIC may split them across
-	/// packets.
+	/// packets. A reset or the connection's close still ends the stream.
 	pub fn split_unis(&self) {
 		*self.side.out.split.lock().unwrap() = Some(Arc::default());
 	}

@@ -387,7 +387,10 @@ impl<R: Route> Conn<R> {
 			authentication_failures: 0,
 			early_1rtt: Vec::new(),
 
-			ack_frequency: AckFrequencyState::new(get_max_ack_delay(&TransportParameters::default())),
+			ack_frequency: AckFrequencyState::new(
+				get_max_ack_delay(&TransportParameters::default()),
+				config.local_max_ack_delay(),
+			),
 
 			early_crypto_sent: None,
 
@@ -2644,7 +2647,7 @@ impl<R: Route> Conn<R> {
 			return;
 		}
 
-		let Some((_, space)) = self.pto_time_and_space(now, path) else {
+		let Some((due, space)) = self.pto_time_and_space(now, path) else {
 			error!("PTO expired while unset");
 			return;
 		};
@@ -2685,7 +2688,7 @@ impl<R: Route> Conn<R> {
 		if matches!(count, 1 | 2)
 			&& let Some(conn) = R::many(self)
 		{
-			conn.on_pto(R::id(path), count);
+			conn.on_pto(R::id(path), count, due);
 		}
 		// After `on_pto`, whose verdict on the first decides what the next one counts from
 		self.set_loss_detection_timer(now, path);
@@ -3039,7 +3042,8 @@ impl<R: Route> Conn<R> {
 		}
 		let p = &mut self.paths[path];
 		let space = &mut p.spaces[space_id];
-		space.pending_acks.insert_one(packet, now);
+		// The ACK Delay field measures from arrival, so event-loop lag isn't folded into the peer's RTT
+		space.pending_acks.insert_one(packet, self.arrival.unwrap_or(now));
 		if space_id == SpaceId::Data
 			&& let (Some(log), Some(arrival)) = (&mut self.receive_timestamps, self.arrival)
 		{
@@ -4993,10 +4997,33 @@ impl<R: Route> Conn<R> {
 		// Only 1-RTT ACKs carry receive timestamps, and the Data space sends no 0-RTT ACK
 		let timestamps = self.receive_timestamps.as_mut().filter(|_| space_id == SpaceId::Data);
 
-		// ACK, its receive timestamps leaving half the room to the frames that follow
+		// ACK, its receive timestamps leaving half the room to the frames that follow. One not yet
+		// due goes too once half the delay has passed, if it leaves room for the first frame
+		// scheduled behind it: STREAM frames fill a packet to its end, so it would otherwise wait
+		// out the delay and go alone, but a DATAGRAM it displaced would leave this packet only the
+		// ACK and a PING. It goes below the Ack-Eliciting Threshold too, as riding a packet sent
+		// anyway costs the peer less than the packet of its own it saves.
 		let acks_start = buf.len();
-		if numbers.pending_acks.can_send() {
-			let reserve = if ack_eliciting { (max_size - buf.len()) / 2 } else { 0 };
+		let acks_end = if numbers.pending_acks.can_send() {
+			Some(max_size)
+		} else if space_id == SpaceId::Data
+			&& ack_eliciting
+			&& numbers
+				.pending_acks
+				.held_since(now, self.ack_frequency.max_ack_delay / 2)
+			&& numbers.pending_acks.can_send_with_other_frames()
+		{
+			let behind = self
+				.streams
+				.next_datagram()
+				.unwrap_or(0)
+				.max(frame::Stream::SIZE_BOUND + 1);
+			max_size.checked_sub(behind).filter(|&end| end > buf.len())
+		} else {
+			None
+		};
+		if let Some(acks_end) = acks_end {
+			let reserve = if ack_eliciting { (acks_end - buf.len()) / 2 } else { 0 };
 			Self::try_populate_acks(
 				now,
 				Self::ack_path(path, space_id),
@@ -5006,7 +5033,7 @@ impl<R: Route> Conn<R> {
 				numbers,
 				buf,
 				&mut self.stats.frame_tx,
-				max_size,
+				acks_end,
 				reserve,
 				// A packet of ACKs alone has nothing else to carry
 				space_id == SpaceId::Data && !ack_eliciting,
@@ -5673,6 +5700,12 @@ impl<R: Route> Conn<R> {
 	#[cfg(test)]
 	pub(crate) fn set_reordering(&mut self, packets: u32) {
 		self.paths[R::ZERO].data.reordering = packets;
+	}
+
+	/// The `max_ack_delay` transport parameter the peer advertised
+	#[cfg(test)]
+	pub(crate) fn peer_max_ack_delay(&self) -> VarInt {
+		self.peer_params.max_ack_delay
 	}
 
 	#[cfg(test)]

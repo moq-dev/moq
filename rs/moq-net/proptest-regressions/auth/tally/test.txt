@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc d7567070e0fcba594166516a7edccf01ececb662e0ee5605ff00869a4038bbdb # shrinks to steps = [(0, Some(Grant { publish: Prefixes([]), subscribe: Prefixes([""]), expires: Some(Wall(1s since 1970)) })), (1, Some(Grant { publish: Prefixes([]), subscribe: Prefixes(["a"]), expires: None }))]
