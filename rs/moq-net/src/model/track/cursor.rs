@@ -1560,13 +1560,19 @@ impl Cursor {
 	/// and count the time starts it still waits on in the demand's asks. Returns whether the
 	/// window moved.
 	pub(super) fn sync(&mut self) -> bool {
+		let moved = self.sync_placements();
+		self.ask();
+		moved
+	}
+
+	/// Settle placements, invalidating old refusals before the new asks are counted.
+	pub(super) fn sync_placements(&mut self) -> bool {
 		let resolved = self.filter.resolved;
 		let moved = self.sync_window();
 		// Ranges resolved afresh ask afresh, even before the reads took an earlier refusal.
 		if self.filter.resolved != resolved {
 			self.asked.forget_refused();
 		}
-		self.ask();
 		moved
 	}
 

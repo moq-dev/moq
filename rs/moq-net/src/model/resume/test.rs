@@ -609,6 +609,14 @@ async fn a_routed_reader_places_a_range_past_one_still_waiting() {
 			})
 		]
 	);
+
+	// Once the initial snapshot is consumed, only the copy's new placement reaches the front.
+	assert!(floored.take_changes().is_none());
+	assert_eq!(floored.take_changes(), Some(BTreeSet::new()));
+	serving.time_starts([(500, Some(400))]);
+	assert_eq!(floored.take_changes(), Some(BTreeSet::from([0])));
+	assert_eq!(floored.resolved_range(0).unwrap().start, 400);
+	assert_eq!(floored.take_changes(), Some(BTreeSet::new()));
 }
 
 /// A switch asks the next copy for a live join the serving copy placed as that join,

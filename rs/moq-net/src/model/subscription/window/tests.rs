@@ -167,6 +167,8 @@ proptest::proptest! {
 		};
 		let mut fast = Window::new(&ranges, None, &keys);
 		let mut full = Window::new(&ranges, None, &Blind(&keys));
+		let mut placed = fast.resolved_by_key();
+		assert!(fast.take_changes().is_none());
 		for (op, value) in ops {
 			let latest = keys.held.last().copied();
 			match op {
@@ -190,6 +192,7 @@ proptest::proptest! {
 					let added = [(next_key, range(time(value), None))];
 					next_key += 1;
 					let retired = [value % next_key];
+					placed.remove(&retired[0]);
 					fast.edit(retired, &added, latest, &keys);
 					full.edit(retired, &added, latest, &Blind(&keys));
 				}
@@ -199,6 +202,17 @@ proptest::proptest! {
 			let latest = keys.held.last().copied();
 			fast.settle(latest, &keys);
 			full.settle(latest, &Blind(&keys));
+			// A publisher revisiting only changed IDs must see every placement.
+			match fast.take_changes() {
+				None => placed = fast.resolved_by_key(),
+				Some(ids) => for id in ids {
+					placed.remove(&id);
+					if let Some(start) = fast.resolved_key(id) {
+						placed.insert(id, start);
+					}
+				},
+			}
+			proptest::prop_assert_eq!(&placed, &full.resolved_by_key());
 			proptest::prop_assert_eq!(seen(&fast), seen(&full));
 			proptest::prop_assert_eq!(unplaced_times(&fast), unplaced_by_scan(&fast));
 			proptest::prop_assert_eq!(unplaced_times(&full), unplaced_by_scan(&full));
@@ -971,4 +985,16 @@ fn a_time_start_before_any_group_looks_up_while_it_waits() {
 			"abandoned: {abandoned}"
 		);
 	}
+}
+
+#[test]
+fn a_placement_leaves_unrelated_waiters_asleep() {
+	let mut keys = Keys::default();
+	let mut window = Window::keyed((1..=512).map(|id| (id, range(time(id), None))), None, &keys);
+	assert!(window.take_changes().is_none());
+	keys.dropped = 2;
+	window.settle(None, &keys);
+	assert_eq!(window.take_changes(), Some(BTreeSet::from([1])));
+	window.settle(None, &keys);
+	assert_eq!(window.take_changes(), Some(BTreeSet::new()));
 }

@@ -423,6 +423,14 @@ impl Subscriber {
 		}
 	}
 
+	/// Range placements to check since the last call, or all after a rebuild.
+	/// Only the owner (a publisher or the parent reader of a copy) drains these IDs.
+	pub(in super::super) fn take_changes(&mut self) -> Option<BTreeSet<u64>> {
+		let mut reader = self.reader();
+		reader.window();
+		reader.window.take_changes()
+	}
+
 	/// The reader's ranges keyed in `keys` resolved; see [`track::Subscriber::resolved_keys`].
 	pub(in super::super) fn resolved_keys(&self, keys: impl IntoIterator<Item = u64>) -> Vec<Option<Resolved>> {
 		let mut reader = self.reader();
