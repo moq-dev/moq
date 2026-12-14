@@ -99,7 +99,7 @@ kodecs-opus = { workspace = true }
 libc = { workspace = true, optional = true }
 # Loads VST3 modules, for the out-of-process plugin host only.
 libloading = { workspace = true, optional = true }
-moq-mux = { workspace = true, features = ["async"] }
+moq-mux = { workspace = true, features = ["async", "_estimate"] }
 moq-net = { workspace = true }
 # RNNoise noise suppression for the filter chain, a recurrent network trained
 # on recorded noise, behind sonora's statistical suppressor. Without the

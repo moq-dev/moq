@@ -17838,7 +17838,10 @@ rec {
           {
             name = "moq-mux";
             packageId = "moq-mux";
-            features = [ "async" ];
+            features = [
+              "async"
+              "_estimate"
+            ];
           }
           {
             name = "moq-net";
@@ -18926,6 +18929,7 @@ rec {
             "moq-audio?/pipewire"
           ];
           "play" = [
+            "moq-mux/_estimate"
             "dep:moq-video"
             "moq-video/render"
             "dep:moq-audio"
@@ -20186,6 +20190,7 @@ rec {
           ];
         };
         resolvedDefaultFeatures = [
+          "_estimate"
           "_fuzz"
           "async"
           "default"
@@ -22219,7 +22224,10 @@ rec {
           {
             name = "moq-mux";
             packageId = "moq-mux";
-            features = [ "async" ];
+            features = [
+              "async"
+              "_estimate"
+            ];
           }
           {
             name = "moq-net";

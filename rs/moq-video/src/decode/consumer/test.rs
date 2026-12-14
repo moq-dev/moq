@@ -1,4 +1,3 @@
-
 #![cfg_attr(
 	not(feature = "openh264"),
 	allow(dead_code, unused_imports, reason = "only the `openh264` feature uses it")

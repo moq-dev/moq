@@ -23,6 +23,8 @@ async = ["kio/async", "moq-net/async"]
 # Exposes the media parsers' fuzz target bodies and seeds to the `fuzz/` harness through the
 # `fuzz` module. Off by default.
 _fuzz = []
+# Shared by the native playout crates. Kept out of the supported mux API.
+_estimate = []
 
 [dependencies]
 base64 = { workspace = true }

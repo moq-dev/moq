@@ -1,4 +1,4 @@
-//! The playout target, sized from arrival timing.
+//! Internal playout target shared by the native decoders and player through `_estimate`.
 //!
 //! Implements the algorithm in `doc/concept/audio-jitter.md`, which is normative:
 //! the browser's `@moq/hang` implements the same page, and the conformance corpus

@@ -48,7 +48,7 @@ mod clock;
 pub mod codec;
 pub mod container;
 mod error;
-#[doc(hidden)]
+#[cfg(any(test, feature = "_estimate"))]
 pub mod estimate;
 pub mod follow;
 #[cfg(any(test, feature = "_fuzz"))]
