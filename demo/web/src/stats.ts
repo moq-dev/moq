@@ -1,7 +1,7 @@
 /**
  * MoQ relay stats dashboard.
  *
- * Every relay node that enables `[stats]` publishes a broadcast at
+ * Every relay node with full stats publishing advertises a broadcast at
  * `.stats/node/<node>` carrying JSON tracks that snapshot current activity. We
  * auto-discover all of those nodes (announcements under `.stats/node`), so this
  * works for a single relay and for a cluster alike, then aggregate each node and

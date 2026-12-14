@@ -5,14 +5,14 @@ description: The stats broadcasts a relay publishes, their tracks, and their JSO
 
 # Stats
 
-A relay publishes its traffic counters as ordinary MoQ broadcasts, so any
+In full mode a relay publishes traffic counters as MoQ broadcasts, so any
 subscriber can read them: a dashboard, a billing meter, an aggregator in
 another region. This page is the wire contract for those broadcasts, enough to
 read them in any language. [`moq-stats`](https://docs.rs/moq-stats) is the Rust
 producer and consumer, [`js/stats`](https://github.com/moq-dev/moq/tree/main/js/stats)
 an unpublished JavaScript consumer (node discovery, typed frames, and bucket runs
-followed through the track listing), and the relay's [`[stats]`](/bin/relay/config#stats)
-section turns it on.
+followed through the track listing). [Aggregate mode](/bin/relay/config#stats)
+exposes only internal [metrics](/bin/relay/http#get-metrics).
 
 ## Media reports
 

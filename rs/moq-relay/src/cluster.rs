@@ -1721,7 +1721,7 @@ pub struct Cluster {
 	/// [`stats::Registry::tier`](moq_net::stats::Registry::tier) at acceptance time
 	/// (the default tier unless configured otherwise, or any label the auth API
 	/// returns) so traffic classes land in separate counter sets. A disabled
-	/// (no-op) registry unless [`Options::stats`] enabled publishing.
+	/// (no-op) registry unless [`Options::stats`] enabled collection.
 	pub stats: moq_net::stats::Registry,
 
 	pub(crate) shared: Arc<Shared>,

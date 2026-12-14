@@ -332,9 +332,9 @@ pub struct Outcomes {
 }
 
 impl Registry {
-	/// Hold a label's outcomes until the receiver drops. Disabled registries return none.
+	/// Hold a label's outcomes until the receiver drops. Only full registries retain outcomes.
 	pub fn outcomes(&self, label: impl Into<Path>) -> Option<Outcomes> {
-		let listeners = self.shared.as_ref()?.outcomes.clone();
+		let listeners = self.full()?.outcomes.clone();
 		let label = label.into();
 		let pending = Lock::default();
 		listeners.lock().entry(label.clone()).or_default().push(pending.clone());
@@ -346,7 +346,7 @@ impl Registry {
 	}
 
 	pub(super) fn emit(&self, label: &Path, event: impl FnOnce(u64) -> Outcome) {
-		let Some(shared) = &self.shared else { return };
+		let Some(shared) = self.full() else { return };
 		let _hold = kio::hold();
 		let listeners = shared.outcomes.lock();
 		let Some(readers) = listeners.get(label) else { return };

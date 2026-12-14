@@ -25,9 +25,9 @@ curl http://localhost:4443/fetch/demo/bbb.hang/catalog.json
 `moq announced` and `moq fetch` answer the same questions over MoQ; see
 [Inspect a relay](/bin/inspect).
 
-With [stats](/concept/stats) enabled, `/fetch` and `/announced` count as requests
-on the token's tier and root. Fetched payload counts against its broadcast path;
-neither endpoint counts as a connected session. Both endpoints return private,
+[Aggregate mode](/bin/relay/config#stats) counts `/fetch` and `/announced` as
+requests in node totals. Full mode also attributes requests to the token's tier
+and root and fetched payload to its broadcast path. Neither opens a session. Both endpoints return private,
 non-cacheable responses. `/fetch` serves binary data, so save it to a file or
 parse it as the track's format.
 
@@ -55,8 +55,9 @@ groups, announces, subscriptions, and viewers split by `tier` and `role`;
 requests and sessions by `tier`; and accept-loop counters per TCP listener. Payload counters accumulate for the
 node's lifetime and leave out the stats feed's own traffic. Every counter fed by
 sessions and requests, through the wire and control bytes below, counts only
-while [stats](/bin/relay/config#stats) are enabled. Host CPU and memory belong
-to a node exporter.
+when [stats](/bin/relay/config#stats) are collected. Aggregate mode combines
+all tiers under `tier=""`. Full mode keeps tiers separate. Host CPU and memory
+belong to a node exporter.
 
 `moq_relay_inflated_bytes_total` counts the bytes the relay inflated from
 [compressed tracks](/concept/compression) for readers that cannot carry

@@ -498,16 +498,20 @@ defaults that is two streams per client session and eight per peer link.
 
 ```toml
 [stats]
-enabled = true
+mode = "full"                        # Also selected by enabled = true.
 prefix = ".stats"                    # The broadcast appears at <prefix>/node/<node>.
 interval = "1s"                      # Time between snapshots. Default.
-node = "sjc/1"                       # Required with stats enabled on a clustered relay, so nodes do not overwrite each other.
+node = "sjc/1"                       # Required for clustered publishing.
 depth = 1                            # One bucket track per first N path segments (per tenant).
 linger = "5m"                        # Keep an empty bucket's track listed this long. Default.
 roots = true                         # Also give each root its own stats under <root>/<prefix>. Default false.
 ```
 
-Each node publishes its traffic and session counters as MoQ tracks, split by a
+For node totals on the internal [`/metrics`](./http#get-metrics) endpoint alone,
+set `mode = "aggregate"` (`--stats-mode=aggregate`). It combines all tiers under
+the empty label and publishes no broadcast. Omit `enabled` and `roots` in this mode.
+
+In full mode each node publishes its traffic and session counters as MoQ tracks, split by a
 **tier** label from the auth server's grant (`--cluster-tier` for links this
 relay dials and LAN peers it admits), which is what makes billing per customer or per region possible.
 Each run announces under a fresh [identity](/concept/moq-lite#publisher-identities),

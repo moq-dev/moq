@@ -163,10 +163,10 @@
 //! [`Registry::report`] refills a caller-owned [`Report`] with the current
 //! per-broadcast detail and prunes
 //! entries no longer referenced by any guard, so a publisher draining the
-//! registry on an interval keeps it bounded. A registry that is never
+//! registry on an interval keeps it bounded. A full registry that is never
 //! drained accumulates one entry per broadcast path ever seen; call
 //! [`Registry::report`] periodically if you enable a registry without
-//! attaching a publisher. [`Registry::snapshot`] never prunes.
+//! attaching a publisher, or use [`Registry::aggregate`] for node totals alone. [`Registry::snapshot`] never prunes.
 //!
 //! # Snapshot atomicity
 //!
@@ -205,7 +205,11 @@ use std::{
 use kio::Lock;
 use serde::{Deserialize, Serialize};
 
-use crate::{Path, Prefix, Prefixes, Timestamp, clock::Instant, util::SendCell};
+use crate::{
+	Path, Prefix, Prefixes, Timestamp,
+	clock::Instant,
+	util::{SendCell, shrink},
+};
 
 mod outcomes;
 mod routes;
@@ -391,6 +395,9 @@ struct SessionCounters {
 	sessions_refused: RefusalCounters,
 	sessions_failed: FailureCounters,
 	requests: AtomicU64,
+	// Requests have no activity window. Count them directly without contending
+	// with the live session walk or waiting for a long HTTP response to end.
+	request_payload: PayloadCounters,
 	sessions_started: AtomicU64,
 	sessions_ended: AtomicU64,
 	announces_peak: AtomicU64,
@@ -425,6 +432,7 @@ impl SessionCounters {
 			let (payload, activity) = bytes.read(now);
 			(payload, activity, bytes.live.is_empty())
 		};
+		let payload = payload.add(self.request_payload.load());
 		let routes = self.routes.snapshot();
 		let mut presence = Presence {
 			sessions_refused: self.sessions_refused.snapshot(),
@@ -503,7 +511,7 @@ impl Payload {
 /// A session recording on a row, and its byte counters when it arrived there.
 #[derive(Debug)]
 struct Arrival {
-	traffic: Arc<SessionTraffic>,
+	traffic: Weak<PayloadCounters>,
 	start: Payload,
 	sample: Sample,
 }
@@ -519,33 +527,32 @@ struct Sample {
 }
 
 impl SessionBytes {
-	/// The key a session's arrival lives under. The arrival holds the `Arc`, so no other
-	/// session can reuse the address while it is here.
-	fn key(traffic: &Arc<SessionTraffic>) -> usize {
-		Arc::as_ptr(traffic) as usize
-	}
-
-	/// Count `traffic` here from `start` on, continuing `sample`.
-	fn join(&mut self, traffic: Arc<SessionTraffic>, start: Payload, sample: Sample) {
-		self.live
-			.insert(Self::key(&traffic), Arrival { traffic, start, sample });
+	fn join(&mut self, traffic: &Arc<PayloadCounters>, start: Payload, sample: Sample) {
+		self.live.insert(
+			Arc::as_ptr(traffic) as usize,
+			Arrival {
+				traffic: Arc::downgrade(traffic),
+				start,
+				sample,
+			},
+		);
 	}
 
 	/// Stop counting `traffic` here, keeping what it recorded so far, and return the
 	/// counters at that cut, where a concurrent write lands on one side of the single
 	/// load, with the session's sample for its next row.
-	fn leave(&mut self, traffic: &Arc<SessionTraffic>) -> (Payload, Sample) {
+	fn leave(&mut self, traffic: &Arc<PayloadCounters>) -> (Payload, Sample) {
 		let cut = traffic.load();
 		let arrival = self
 			.live
-			.remove(&Self::key(traffic))
+			.remove(&(Arc::as_ptr(traffic) as usize))
 			.expect("a session is live on its current row");
+		shrink(&mut self.live);
 		self.folded = self.folded.add(cut.since(arrival.start));
 		(cut, arrival.sample)
 	}
 
 	/// The row's payload totals and its connected sessions' [`Activity`] at `now`.
-	/// Folds in each session that no handle can write through anymore, since its count is final.
 	///
 	/// Every readout samples each session, so how precisely a move is dated depends on
 	/// how often the registry is read, by anyone.
@@ -553,33 +560,24 @@ impl SessionBytes {
 		let Self { folded, live } = self;
 		let mut live_total = Payload::default();
 		let mut activity = Activity::default();
-		live.retain(|_, arrival| {
-			// No Weak<SessionTraffic> exists, so a unique arrival cannot gain another writer.
-			let ended = Arc::strong_count(&arrival.traffic) == 1;
-			if ended {
-				// Pair with the last writer's Arc drop before loading its final relaxed counters.
-				fence(Ordering::Acquire);
-			}
-			let current = arrival.traffic.load();
+		for arrival in live.values_mut() {
+			// The last meter removes this entry under this lock before dropping its counters.
+			let traffic = arrival.traffic.upgrade().expect("registered payload");
+			let current = traffic.load();
 			let sample = &mut arrival.sample;
 			// Activity follows delivered payload, not first transmissions.
 			if (current.sent, current.received) != (sample.seen.sent, sample.seen.received) {
 				sample.moved = Some(now);
 			}
 			sample.seen = current;
-			if arrival.traffic.connected.load(Ordering::Relaxed) {
+			if traffic.connected.load(Ordering::Relaxed) {
 				match sample.moved {
 					Some(moved) if now.saturating_duration_since(moved) < Activity::WINDOW => activity.active += 1,
 					_ => activity.idle += 1,
 				}
 			}
-			let delta = current.since(arrival.start);
-			match ended {
-				true => *folded = folded.add(delta),
-				false => live_total = live_total.add(delta),
-			}
-			!ended
-		});
+			live_total = live_total.add(current.since(arrival.start));
+		}
 		(folded.add(live_total), activity)
 	}
 }
@@ -1037,9 +1035,9 @@ impl Message {
 /// by [`Registry::snapshot`].
 ///
 /// Every counter is summed across all broadcasts the registry is tracking and
-/// split by tier and role, plus per-tier connected-session presence. One entry
-/// per tier that recorded any traffic or session, keyed by the tier's label (so
-/// an idle tier is simply absent). Intended for a scrape / `/metrics`-style
+/// split by tier and role, plus per-tier connected-session presence. Full registries
+/// include tiers that recorded traffic or sessions. Aggregate registries always
+/// include the default tier, even when idle. Intended for a scrape / `/metrics`-style
 /// endpoint where per-broadcast cardinality is unwanted; use
 /// [`Registry::report`] for the per-broadcast breakdown. A disabled registry
 /// yields no rows.
@@ -1265,11 +1263,27 @@ pub struct Registry {
 	exclude_rooted: Prefixes,
 	/// Whether sessions keep their egress tracks apart; see [`Config::tracks`].
 	tracks: bool,
-	/// `None` for a disabled registry: bumps are dropped and nothing is tracked.
-	shared: Option<Arc<Shared>>,
+	storage: Storage,
+}
+
+type Sources = Lock<HashMap<usize, Weak<WireInner>>>;
+
+#[derive(Clone)]
+enum Storage {
+	Disabled,
+	Aggregate(Arc<Aggregate>),
+	Full(Arc<Shared>),
+}
+
+#[derive(Default)]
+struct Aggregate {
+	traffic: Arc<TierCounters>,
+	sessions: Arc<SessionCounters>,
+	wire: Sources,
 }
 
 /// State shared by every clone of a [`Registry`].
+#[derive(Default)]
 struct Shared {
 	/// Completed entries folded by tier before pruning. Lock before either map
 	/// so a snapshot sees each entry either here or live, never both or neither.
@@ -1281,7 +1295,7 @@ struct Shared {
 	/// presence tracks. A tier's inner map is
 	/// created the first time a session records under it.
 	sessions: Lock<HashMap<Tier, HashMap<SessionKey, Arc<SessionCounters>>>>,
-	wire: Lock<Vec<Weak<WireInner>>>,
+	wire: Sources,
 }
 
 /// The `(root, label)` a tier's session gauges are keyed by.
@@ -1326,22 +1340,36 @@ struct TierCounters {
 impl Registry {
 	/// Build an enabled registry from `config`.
 	pub fn new(config: Config) -> Self {
-		let Config {
-			exclude,
-			exclude_rooted,
-			tracks,
-		} = config;
+		Self::with_storage(config, Storage::Full(Arc::default()))
+	}
+
+	fn with_storage(config: Config, storage: Storage) -> Self {
 		Self {
-			exclude,
-			exclude_rooted,
-			tracks,
-			shared: Some(Arc::new(Shared {
-				retired: Lock::default(),
-				outcomes: Default::default(),
-				entries: Lock::default(),
-				sessions: Default::default(),
-				wire: Lock::default(),
-			})),
+			exclude: config.exclude,
+			exclude_rooted: config.exclude_rooted,
+			tracks: config.tracks,
+			storage,
+		}
+	}
+
+	/// Collect node totals under the default tier without retaining path, label or tier history.
+	/// Only live sessions and their meters need storage. No publisher or periodic drain is required.
+	pub fn aggregate(config: Config) -> Self {
+		Self::with_storage(config, Storage::Aggregate(Arc::default()))
+	}
+
+	fn full(&self) -> Option<&Arc<Shared>> {
+		match &self.storage {
+			Storage::Full(shared) => Some(shared),
+			_ => None,
+		}
+	}
+
+	fn sources(&self) -> Option<&Sources> {
+		match &self.storage {
+			Storage::Disabled => None,
+			Storage::Full(shared) => Some(&shared.wire),
+			Storage::Aggregate(shared) => Some(&shared.wire),
 		}
 	}
 
@@ -1351,20 +1379,20 @@ impl Registry {
 			exclude: Prefixes::new(),
 			exclude_rooted: Prefixes::new(),
 			tracks: false,
-			shared: None,
+			storage: Storage::Disabled,
 		}
 	}
 
 	/// Whether this registry collects counters.
 	pub fn is_enabled(&self) -> bool {
-		self.shared.is_some()
+		!matches!(self.storage, Storage::Disabled)
 	}
 
 	/// The shared state, panicking for a disabled registry. Tests build enabled
 	/// registries so this is always present.
 	#[cfg(test)]
 	fn shared(&self) -> &Arc<Shared> {
-		self.shared.as_ref().expect("enabled stats registry")
+		self.full().expect("full stats registry")
 	}
 
 	/// Returns a tier-scoped handle. Bumps through this handle land in the
@@ -1382,10 +1410,10 @@ impl Registry {
 	#[cfg(any(test, feature = "_fuzz"))]
 	#[cfg(feature = "async")]
 	pub(crate) fn bump_publisher_bytes(&self, path: impl Into<Path>, tier: &Tier, n: u64) {
-		let Some(entry) = self.entry(path, &Path::empty()) else {
+		let Some(entry) = self.entry(path, &Path::empty(), tier) else {
 			return;
 		};
-		entry.tier(tier).publisher.bytes.fetch_add(n, Ordering::Relaxed);
+		entry.publisher.bytes.fetch_add(n, Ordering::Relaxed);
 	}
 
 	/// Resolve the pre-label payload meter used as the stats write benchmark's baseline.
@@ -1393,7 +1421,7 @@ impl Registry {
 	#[cfg(feature = "async")]
 	pub(crate) fn publisher_meter(&self, path: impl Into<Path>, tier: &Tier) -> Meter {
 		Meter {
-			counters: self.entry(path, &Path::empty()).map(|entry| entry.tier(tier)),
+			counters: self.entry(path, &Path::empty(), tier),
 			account: None,
 			side: Side::Publisher,
 			delegated: false,
@@ -1402,9 +1430,11 @@ impl Registry {
 	}
 
 	/// The counters for `path`, as a session scoped to `root` counts it.
-	fn entry(&self, path: impl Into<Path>, root: &Path) -> Option<Arc<BroadcastEntry>> {
+	fn entry(&self, path: impl Into<Path>, root: &Path, tier: &Tier) -> Option<Arc<TierCounters>> {
 		// A disabled registry never allocates state.
-		let shared = self.shared.as_ref()?;
+		if !self.is_enabled() {
+			return None;
+		}
 		let path: Path = path.into();
 		// Skip excluded paths (our own stats broadcasts and any sibling category
 		// under the same prefix) so serving a stats broadcast doesn't generate
@@ -1418,20 +1448,29 @@ impl Registry {
 		{
 			return None;
 		}
-		let mut entries = shared.entries.lock();
-		Some(
-			entries
-				.entry(path)
-				.or_insert_with(|| Arc::new(BroadcastEntry::new()))
-				.clone(),
-		)
+		let shared = match &self.storage {
+			Storage::Disabled => return None,
+			Storage::Aggregate(total) => return Some(total.traffic.clone()),
+			Storage::Full(shared) => shared,
+		};
+		let entry = shared
+			.entries
+			.lock()
+			.entry(path)
+			.or_insert_with(|| Arc::new(BroadcastEntry::new()))
+			.clone();
+		Some(entry.tier(tier))
 	}
 
 	/// Get-or-create the session gauge for `label` under `root` on `tier`. `None`
 	/// for a disabled registry. Unlike [`Self::entry`], labels key sessions rather
 	/// than broadcasts, so no cycle-breaking filter is needed.
 	fn session_counters(&self, tier: &Tier, root: &Path, label: &Path) -> Option<Arc<SessionCounters>> {
-		let shared = self.shared.as_ref()?;
+		let shared = match &self.storage {
+			Storage::Disabled => return None,
+			Storage::Aggregate(total) => return Some(total.sessions.clone()),
+			Storage::Full(shared) => shared,
+		};
 		let mut sessions = shared.sessions.lock();
 		Some(
 			sessions
@@ -1457,8 +1496,20 @@ impl Registry {
 
 	fn snapshot_at(&self, now: Instant) -> Snapshot {
 		self.collect_wire();
-		let Some(shared) = self.shared.as_ref() else {
-			return Snapshot::default();
+		let shared = match &self.storage {
+			Storage::Disabled => return Snapshot::default(),
+			Storage::Aggregate(total) => {
+				let mut snap = Snapshot::default();
+				let (presence, activity, _) = total.sessions.snapshot(now);
+				snap.sessions.insert(Tier::default(), presence);
+				snap.activity.insert(Tier::default(), activity);
+				total.sessions.control(snap.control.entry(Tier::default()).or_default());
+				let traffic = snap.traffic.entry(Tier::default()).or_default();
+				traffic[Role::Publisher.idx()] = total.traffic.publisher.snapshot();
+				traffic[Role::Subscriber.idx()] = total.traffic.subscriber.snapshot();
+				return snap;
+			}
+			Storage::Full(shared) => shared,
 		};
 		let retired = shared.retired.lock();
 		let mut snap = retired.clone();
@@ -1502,17 +1553,15 @@ impl Registry {
 	/// their final readout, which is marked `closed`, so a publisher draining on
 	/// an interval sees the closing readout exactly once. A pruned path that
 	/// sees traffic again restarts from zero; see the module docs on counter
-	/// resets. Leaves the report empty for a disabled registry.
+	/// resets. Leaves the report empty for disabled and aggregate registries.
 	///
 	/// `now` is the drain's time, usually [`Instant::now`], which dates each
 	/// session's activity window.
 	pub fn report(&self, report: &mut Report, now: Instant) {
-		self.collect_wire();
 		report.traffic.clear();
 		report.sessions.clear();
-		let Some(shared) = self.shared.as_ref() else {
-			return;
-		};
+		let Some(shared) = self.full() else { return };
+		self.collect_wire();
 		let mut retired = shared.retired.lock();
 		// Each readout decides its prune first. Counters only the map holds can't
 		// be reached by any guard (a new one needs the map lock held here), so
@@ -1551,6 +1600,11 @@ impl Registry {
 				// Nothing can join a row only the map holds (that needs the lock held here),
 				// but a meter outliving its session still writes until its last clone drops.
 				let unheld = Arc::strong_count(counters) == 1;
+				if unheld {
+					// Pair with the last writer's Arc release before retiring its relaxed
+					// request counters. Requests never take the live-session lock.
+					fence(Ordering::Acquire);
+				}
 				let (presence, _, empty) = counters.snapshot(now);
 				let closed = unheld && empty;
 				report.sessions.push(SessionEntry {
@@ -1572,14 +1626,9 @@ impl Registry {
 
 	/// Sample each source once before taking the counter maps, independently of held tracks.
 	fn collect_wire(&self) {
-		let Some(shared) = &self.shared else { return };
-		// A sourced sample makes a syscall, so sample outside the lock each new connection takes.
-		// A closed source samples nothing; its entry goes once its guard drops.
-		let live: Vec<_> = {
-			let mut wire = shared.wire.lock();
-			wire.retain(|source| source.strong_count() > 0);
-			wire.iter().filter_map(Weak::upgrade).collect()
-		};
+		let Some(sources) = self.sources() else { return };
+		// A sourced sample makes a syscall, so sample outside the registration lock.
+		let live: Vec<_> = sources.lock().values().filter_map(Weak::upgrade).collect();
 		for source in live {
 			source.sample(false);
 		}
@@ -1721,17 +1770,34 @@ impl Handle {
 				}
 			}
 		}
+		let payload = presence
+			.as_ref()
+			.filter(|_| matches!(context, Context::Session))
+			.map(|row| {
+				let payload = Arc::new(PayloadCounters {
+					connected: AtomicBool::new(true),
+					..Default::default()
+				});
+				row.bytes().join(
+					&payload,
+					Payload::default(),
+					Sample {
+						seen: Payload::default(),
+						moved: None,
+					},
+				);
+				payload
+			});
 		let traffic = Arc::new(SessionTraffic {
-			connected: AtomicBool::new(matches!(context, Context::Session)),
-			..Default::default()
+			current: Mutex::new(Current {
+				failure: None,
+				tier: self.tier.clone(),
+				label,
+				presence,
+			}),
+			payload,
+			wired: AtomicBool::new(false),
 		});
-		if let Some(presence) = &presence {
-			let sample = Sample {
-				seen: Payload::default(),
-				moved: None,
-			};
-			presence.bytes().join(traffic.clone(), Payload::default(), sample);
-		}
 		Session {
 			inner: Some(SendCell::new(Arc::new(SessionInner {
 				registry: self.stats.clone(),
@@ -1739,14 +1805,8 @@ impl Handle {
 				started,
 				root,
 				connected: matches!(context, Context::Session),
-				current: Mutex::new(Current {
-					failure: None,
-					tier: self.tier.clone(),
-					label,
-					presence,
-				}),
 				account: Arc::new(Account {
-					traffic: traffic.clone(),
+					traffic: SendCell::new(traffic.clone()),
 					track: None,
 				}),
 				traffic,
@@ -1808,7 +1868,12 @@ const WIRE: [fn(&crate::transport::Wire) -> u64; Presence::WIRE_FIELDS] = [
 
 impl WireInner {
 	fn sample(&self, close: bool) -> bool {
-		let current = self.session.current.lock().unwrap_or_else(PoisonError::into_inner);
+		let current = self
+			.session
+			.traffic
+			.current
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner);
 		self.sample_on(&current, close)
 	}
 
@@ -1839,6 +1904,11 @@ impl Drop for Wire {
 	fn drop(&mut self) {
 		if let Some(inner) = &self.inner {
 			inner.sample(true);
+			if let Some(sources) = inner.session.registry.sources() {
+				let mut wire = sources.lock();
+				wire.remove(&(Arc::as_ptr(inner) as usize));
+				shrink(&mut *wire);
+			}
 		}
 	}
 }
@@ -1915,8 +1985,6 @@ struct SessionInner {
 	registry: Registry,
 	/// The origin root the session is scoped to; a retag keeps it.
 	root: Path,
-	/// The current tier, label, and presence gauge, swapped together by [`Session::retag`].
-	current: Mutex<Current>,
 	/// This session's payload bytes, shared with the meters it hands out.
 	traffic: Arc<SessionTraffic>,
 	/// What meters not narrowed to an egress track count toward.
@@ -1946,21 +2014,49 @@ struct Current {
 	presence: Option<Arc<SessionCounters>>,
 }
 
-/// One session's payload bytes. Its meters write here, never to a shared row, so a
-/// meter handed out before a retag still counts toward the session's current label.
-#[derive(Default, Debug)]
+/// Meters retain the current row across retags and after disconnect. The payload
+/// allocation stays alive until its registration is removed, even during the last drop.
 struct SessionTraffic {
+	current: Mutex<Current>,
+	// Requests need no activity sampling and write directly to their current row.
+	payload: Option<Arc<PayloadCounters>>,
+	wired: AtomicBool,
+}
+
+impl SessionTraffic {
+	fn record(&self, bump: impl FnOnce(&PayloadCounters)) {
+		if let Some(payload) = &self.payload {
+			bump(payload);
+		} else {
+			// Only this request can retag its meters. Other requests and scrapes
+			// share the atomics, never this lock.
+			let current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+			if let Some(row) = &current.presence {
+				bump(&row.request_payload);
+			}
+		}
+	}
+}
+
+impl Drop for SessionTraffic {
+	fn drop(&mut self) {
+		let current = self.current.get_mut().unwrap_or_else(PoisonError::into_inner);
+		if let (Some(row), Some(payload)) = (&current.presence, &self.payload) {
+			row.bytes().leave(payload);
+		}
+	}
+}
+
+#[derive(Default, Debug)]
+struct PayloadCounters {
 	sent: AtomicU64,
 	received: AtomicU64,
 	transmitted: AtomicU64,
 	/// A connected session that has not ended: its [`Activity`] counts. Requests never set it.
 	connected: AtomicBool,
-	/// A wire counter reports this context's `wire_tx`, so `transmitted` pairs with it. Payload
-	/// with no wire behind it, such as an HTTP request's, never counts as transmitted.
-	wired: AtomicBool,
 }
 
-impl SessionTraffic {
+impl PayloadCounters {
 	fn load(&self) -> Payload {
 		Payload {
 			sent: self.sent.load(Ordering::Relaxed),
@@ -2004,7 +2100,9 @@ impl hashbrown::Equivalent<TrackKey> for TrackRef<'_> {
 /// What a [`Meter`] counts its session's payload toward: the session's totals and, once
 /// [`Scope::track`] narrowed it, one egress track's. One pointer, so a group's meter stays small.
 struct Account {
-	traffic: Arc<SessionTraffic>,
+	// A meter reaches the whole current session row. Prove it Send here once
+	// so downstream futures carrying meters stay within rustc's recursion limit.
+	traffic: SendCell<Arc<SessionTraffic>>,
 	track: Option<Carried>,
 }
 
@@ -2063,7 +2161,7 @@ impl Session {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn control(&self, class: Message, bytes: usize, received: bool) {
 		let Some(inner) = &self.inner else { return };
-		let current = inner.current.lock().unwrap_or_else(PoisonError::into_inner);
+		let current = inner.traffic.current.lock().unwrap_or_else(PoisonError::into_inner);
 		if let Some(counters) = &current.presence {
 			let counters = &counters.control[class as usize];
 			counters[usize::from(received)].fetch_add(bytes as u64, Ordering::Relaxed);
@@ -2076,7 +2174,7 @@ impl Session {
 		let Some(inner) = &self.inner else {
 			return Wire::default();
 		};
-		let Some(shared) = &inner.registry.shared else {
+		let Some(sources) = inner.registry.sources() else {
 			return Wire::default();
 		};
 		inner.traffic.wired.store(true, Ordering::Relaxed);
@@ -2085,12 +2183,15 @@ impl Session {
 			counters,
 			last: Mutex::new(WireState::default()),
 		});
-		{
+		// Aggregate retags never change rows, so only full registries need a second index.
+		if inner.registry.full().is_some() {
 			let mut wire = inner.wire.lock().unwrap_or_else(PoisonError::into_inner);
 			wire.retain(|source| source.strong_count() > 0);
 			wire.push(Arc::downgrade(&source));
 		}
-		shared.wire.lock().push(Arc::downgrade(&source));
+		sources
+			.lock()
+			.insert(Arc::as_ptr(&source) as usize, Arc::downgrade(&source));
 		Wire { inner: Some(source) }
 	}
 
@@ -2141,15 +2242,26 @@ impl Session {
 		if !inner.connected {
 			return;
 		}
-		inner.current.lock().unwrap_or_else(PoisonError::into_inner).failure = Failure::of(err);
+		inner
+			.traffic
+			.current
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.failure = Failure::of(err);
 	}
 
 	/// Record later traffic and session presence under `(tier, label)`; a request stays counted where admitted.
 	pub fn retag(&self, tier: Tier, label: impl Into<Path>) {
 		let Some(inner) = &self.inner else { return };
 		let label = label.into();
-		let mut current = inner.current.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut current = inner.traffic.current.lock().unwrap_or_else(PoisonError::into_inner);
 		if current.tier == tier && current.label == label {
+			return;
+		}
+		let presence = inner.registry.session_counters(&tier, &inner.root, &label);
+		if let (Some(old), Some(new)) = (&current.presence, &presence)
+			&& Arc::ptr_eq(old, new)
+		{
 			return;
 		}
 		inner
@@ -2160,17 +2272,9 @@ impl Session {
 				let Some(source) = source.upgrade() else { return false };
 				source.sample_on(&current, false)
 			});
-		let presence = inner.registry.session_counters(&tier, &inner.root, &label);
-		// Bytes before the cut stay on the old row; later ones, through any meter, go to the new.
-		let (cut, sample) = match &current.presence {
-			Some(old) => old.bytes().leave(&inner.traffic),
-			None => {
-				let cut = inner.traffic.load();
-				(cut, Sample { seen: cut, moved: None })
-			}
-		};
-		if let Some(presence) = &presence {
-			presence.bytes().join(inner.traffic.clone(), cut, sample);
+		if let (Some(old), Some(new), Some(payload)) = (&current.presence, &presence, &inner.traffic.payload) {
+			let (cut, sample) = old.bytes().leave(payload);
+			new.bytes().join(payload, cut, sample);
 		}
 		if inner.connected
 			&& let Some(presence) = &presence
@@ -2214,7 +2318,7 @@ impl Session {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn hold(&self, cap: Cap, held: u64) {
 		let Some(inner) = &self.inner else { return };
-		let current = inner.current.lock().unwrap_or_else(PoisonError::into_inner);
+		let current = inner.traffic.current.lock().unwrap_or_else(PoisonError::into_inner);
 		let Some(presence) = &current.presence else { return };
 		presence.peak(cap).fetch_max(held, Ordering::Relaxed);
 	}
@@ -2254,7 +2358,7 @@ impl Session {
 
 	fn routes(&self, bump: impl FnOnce(&RouteCounters)) {
 		let Some(inner) = &self.inner else { return };
-		let current = inner.current.lock().unwrap_or_else(PoisonError::into_inner);
+		let current = inner.traffic.current.lock().unwrap_or_else(PoisonError::into_inner);
 		let Some(presence) = &current.presence else { return };
 		bump(&presence.routes);
 	}
@@ -2318,6 +2422,7 @@ impl Session {
 		if viewer.subscriptions == 0
 			&& let Some(viewer) = viewers.remove(path)
 		{
+			shrink(&mut *viewers);
 			// Release pairs with the readout's Acquire load of `broadcasts_ended`.
 			viewer
 				.counters
@@ -2333,12 +2438,12 @@ impl SessionInner {
 	/// generation they were resolved at.
 	fn resolve(&self, path: &Path) -> Resolved {
 		let (generation, tier) = {
-			let current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+			let current = self.traffic.current.lock().unwrap_or_else(PoisonError::into_inner);
 			(self.generation.load(Ordering::Relaxed), current.tier.clone())
 		};
 		Resolved {
 			generation,
-			counters: self.registry.entry(path, &self.root).map(|entry| entry.tier(&tier)),
+			counters: self.registry.entry(path, &self.root, &tier),
 		}
 	}
 
@@ -2354,7 +2459,7 @@ impl SessionInner {
 			name: name.into(),
 		};
 		let account = Arc::new(Account {
-			traffic: self.traffic.clone(),
+			traffic: SendCell::new(self.traffic.clone()),
 			track: Some(Carried {
 				tracks: SendCell::new(Arc::downgrade(tracks)),
 				key: key.clone(),
@@ -2374,8 +2479,10 @@ impl SessionInner {
 impl Drop for SessionInner {
 	fn drop(&mut self) {
 		// Meters may outlive the session; the ended session is neither idle nor active.
-		self.traffic.connected.store(false, Ordering::Relaxed);
-		let current = self.current.get_mut().expect("stats session poisoned");
+		if let Some(payload) = &self.traffic.payload {
+			payload.connected.store(false, Ordering::Relaxed);
+		}
+		let current = self.traffic.current.lock().unwrap_or_else(PoisonError::into_inner);
 		if self.connected
 			&& let Some(presence) = &current.presence
 		{
@@ -2618,11 +2725,13 @@ impl Meter {
 	/// Count `n` payload bytes the session sent or received.
 	fn session_bytes(&self, n: u64) {
 		if let Some(account) = &self.account {
-			match self.side {
-				Side::Publisher => &account.traffic.sent,
-				Side::Subscriber => &account.traffic.received,
-			}
-			.fetch_add(n, Ordering::Relaxed);
+			account.traffic.record(|payload| {
+				match self.side {
+					Side::Publisher => &payload.sent,
+					Side::Subscriber => &payload.received,
+				}
+				.fetch_add(n, Ordering::Relaxed);
+			});
 		}
 	}
 
@@ -2634,7 +2743,9 @@ impl Meter {
 		if let Some(account) = &self.account
 			&& account.traffic.wired.load(Ordering::Relaxed)
 		{
-			account.traffic.transmitted.fetch_add(n, Ordering::Relaxed);
+			account.traffic.record(|payload| {
+				payload.transmitted.fetch_add(n, Ordering::Relaxed);
+			});
 		}
 	}
 }
@@ -3014,21 +3125,29 @@ impl Scope {
 	/// length again. Used for egress announce-stream events and ingress
 	/// route-transition (un)announces.
 	pub(crate) fn announce(&self) -> Announce {
+		let detailed = self
+			.session
+			.inner
+			.as_ref()
+			.is_some_and(|inner| inner.registry.full().is_some());
 		let len = self.path.as_str().len() as u64;
 		let counters = self.counters();
 		if let Some(counters) = &counters {
 			let counters = self.side.counters(counters);
-			let mut held = counters.held.lock().unwrap_or_else(PoisonError::into_inner);
+			let mut held = detailed.then(|| counters.held.lock().unwrap_or_else(PoisonError::into_inner));
 			counters.announces_started.fetch_add(1, Ordering::Relaxed);
 			counters.announced_bytes.fetch_add(len, Ordering::Relaxed);
-			if held.count == 0 {
-				// Wall time, not an instant mapped onto it: readers compare starts across
-				// nodes, and a mapping drifts by any suspend or clock step since it was fixed.
-				held.since = Some(kio::clock::wall());
+			if let Some(held) = &mut held {
+				if held.count == 0 {
+					// Wall time, not an instant mapped onto it: readers compare starts across
+					// nodes, and a mapping drifts by any suspend or clock step since it was fixed.
+					held.since = Some(kio::clock::wall());
+				}
+				held.count += 1;
 			}
-			held.count += 1;
 		}
 		Announce {
+			detailed,
 			counters,
 			side: self.side,
 			len,
@@ -3095,6 +3214,7 @@ impl Drop for Reading {
 /// RAII guard for one announce lifetime. See [`Scope::announce`].
 #[must_use = "drop the guard to record the unannounce"]
 pub(crate) struct Announce {
+	detailed: bool,
 	counters: Option<Arc<TierCounters>>,
 	side: Side,
 	len: u64,
@@ -3105,10 +3225,14 @@ impl Drop for Announce {
 		if let Some(counters) = &self.counters {
 			let counters = self.side.counters(counters);
 			counters.announced_bytes.fetch_add(self.len, Ordering::Relaxed);
-			let mut held = counters.held.lock().unwrap_or_else(PoisonError::into_inner);
-			held.count -= 1;
-			if held.count == 0 {
-				held.since = None;
+			let mut held = self
+				.detailed
+				.then(|| counters.held.lock().unwrap_or_else(PoisonError::into_inner));
+			if let Some(held) = &mut held {
+				held.count -= 1;
+				if held.count == 0 {
+					held.since = None;
+				}
 			}
 			// Release pairs with the readout's Acquire load of `announces_ended`.
 			counters.announces_ended.fetch_add(1, Ordering::Release);

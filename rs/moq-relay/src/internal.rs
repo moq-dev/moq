@@ -1900,10 +1900,29 @@ mod tests {
 	/// value, summed across broadcasts.
 	#[tokio::test(start_paused = true)]
 	async fn metrics_render_exposition() {
-		use moq_net::Timestamp;
-		use moq_net::stats::{Registry, Tier};
+		let body = media_exposition(moq_net::stats::Registry::new(Default::default())).await;
+		assert!(body.contains("moq_relay_bytes_total{tier=\"region/sjc\",role=\"subscriber\"} 56"));
+		assert!(body.contains("moq_relay_sessions_opened_total{tier=\"\"} 1"));
+	}
 
-		let stats = Registry::new(Default::default());
+	#[tokio::test(start_paused = true)]
+	async fn aggregate_exposition_without_a_publisher() {
+		let config = crate::stats::Config {
+			mode: Some(crate::stats::Mode::Aggregate),
+			..Default::default()
+		};
+		assert!(config.reserved().unwrap().is_none());
+		let (producer, publisher) = config.build(moq_tokio::origin::spawn()).unwrap();
+		assert!(publisher.is_none());
+		let body = media_exposition(producer.registry().clone()).await;
+		assert!(!body.contains("region/sjc"));
+		assert!(body.contains("moq_relay_bytes_total{tier=\"\",role=\"subscriber\"} 56"));
+		assert!(body.contains("moq_relay_sessions_opened_total{tier=\"\"} 2"));
+	}
+
+	async fn media_exposition(stats: moq_net::stats::Registry) -> String {
+		use moq_net::Timestamp;
+		use moq_net::stats::Tier;
 
 		// Default-tier egress: an untagged local publisher writes, a tagged egress
 		// consumer reads it out, so publisher `bytes` advance on the default tier.
@@ -1991,10 +2010,6 @@ mod tests {
 			"default-tier egress bytes (empty tier label):\n{body}"
 		);
 		assert!(
-			body.contains("moq_relay_bytes_total{tier=\"region/sjc\",role=\"subscriber\"} 56"),
-			"named tier gets its own row:\n{body}"
-		);
-		assert!(
 			body.contains("moq_relay_stale_bytes_total{tier=\"\",role=\"publisher\"} 46"),
 			"stale egress bytes:\n{body}"
 		);
@@ -2006,10 +2021,7 @@ mod tests {
 			body.contains("moq_relay_stale_groups_total{tier=\"\",role=\"publisher\"} 1"),
 			"stale egress groups:\n{body}"
 		);
-		assert!(
-			body.contains("moq_relay_sessions_opened_total{tier=\"\"} 1"),
-			"session presence:\n{body}"
-		);
+		body
 	}
 
 	/// Two plain egress sessions reading one compressed group share a single inflate.
