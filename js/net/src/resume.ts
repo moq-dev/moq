@@ -3479,7 +3479,7 @@ class Recover implements GroupRecover {
 	readonly key: bigint;
 	/** The copy being read, whose subscription this group keeps alive while it is read. */
 	#copy?: Copy;
-	/** The route generation when `#copy` was acquired; kept separate because `Reader.sync` updates `copy.generation` in place on switch-back. */
+	/** The generation this read has answered through. A switch-back can update `copy.generation` in place. */
 	#generation: number;
 	/**
 	 * The group being read came from the reader's own fetch, judged under the reader's own terms, or
@@ -3638,7 +3638,19 @@ class Recover implements GroupRecover {
 			if (failed) {
 				const held = reader.holding(this.key, current)[0];
 				const cached = held && hooks.cachedGroup(held.sub, this.key, index);
-				if (cached) return this.#replacement(cached, held);
+				if (cached) {
+					// A settled cache hit that continues past the failure needn't ask the
+					// failed subscription again at FIN. A live subscription may still fetch
+					// a capped tail, and a lost cache route may itself have closed short.
+					const frames = hooks.groupSettledFrames(cached);
+					const answered =
+						held.generation < this.#generation &&
+						frames !== undefined &&
+						frames > index &&
+						copyFailed(current) &&
+						!routeLost(held);
+					return this.#replacement(cached, held, false, answered ? this.#generation : held.generation);
+				}
 				// A verdict would repeat from the route that gave it.
 				if (generation === this.#generation && !this.#undelivered(failed, current)) throw failed;
 			}
@@ -3736,10 +3748,9 @@ class Recover implements GroupRecover {
 		}
 	}
 
-	#replacement(group: GroupConsumer, copy: Copy, fetched = false): Replacement {
-		// Capture the route generation at selection time: `Reader.sync` may rewrite
-		// `copy.generation` in place on a switch-back before `adopt` runs.
-		const generation = copy.generation;
+	// Capture the generation at selection time: `Reader.sync` may rewrite
+	// `copy.generation` in place on a switch-back before `adopt` runs.
+	#replacement(group: GroupConsumer, copy: Copy, fetched = false, generation = copy.generation): Replacement {
 		return {
 			group,
 			expiry: hooks.staleAt(copy.sub, this.key, undefined, this.#reader.within),
