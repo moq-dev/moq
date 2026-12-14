@@ -71,6 +71,7 @@ impl<T> Producer<T> {
 	}
 
 	/// Create a new [`Consumer`] that shares this producer's state.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn consume(&self) -> Consumer<T> {
 		consumer::consume(&self.state, &self.counts)
 	}
@@ -102,6 +103,7 @@ impl<T> Producer<T> {
 	/// Pair it with [`ProducerPassive::try_consume`], which refuses to mint a consumer for
 	/// a closed channel: between the two, a consumer either exists in time to
 	/// decline the teardown or is never handed out at all.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn write_unwanted(&self) -> Unwanted<'_, T> {
 		let state = self.state.read();
 		if state.is_closed() {
@@ -122,6 +124,7 @@ impl<T> Producer<T> {
 	/// Close the channel, notifying all consumers, or [`Closed`] if it already was.
 	///
 	/// Returns no guard, so a caller can't hold the lock by keeping the result.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn close(&self) -> Result<(), Closed> {
 		self.write().map_err(|_| Closed)?.close();
 		Ok(())
@@ -131,6 +134,7 @@ impl<T> Producer<T> {
 	///
 	/// Returns `Ok(Mut)` if the channel is open, or `Err(Ref)` with
 	/// read-only access if closed. Only locks once.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn write(&self) -> Result<Mut<'_, T>, Ref<'_, T>> {
 		let state = self.state.read();
 		if state.is_closed() {
@@ -153,7 +157,7 @@ impl<T> Producer<T> {
 	/// while pending.
 	///
 	/// Returns `Poll::Ready(Err(`[`Ref`]`))` if the channel is closed.
-	#[cfg_attr(feature = "sim", track_caller)]
+	#[cfg_attr(any(debug_assertions, feature = "sim"), track_caller)]
 	pub fn poll<F>(&self, waiter: &Waiter, f: F) -> Poll<Result<Mut<'_, T>, Ref<'_, T>>>
 	where
 		F: FnOnce(&Ref<'_, T>) -> Poll<()>,
@@ -182,7 +186,7 @@ impl<T> Producer<T> {
 	/// [`Mut`], so it never flags the state modified and never wakes consumers.
 	/// Use it to wait on a read condition from the producer side without creating
 	/// a [`Consumer`].
-	#[cfg_attr(feature = "sim", track_caller)]
+	#[cfg_attr(any(debug_assertions, feature = "sim"), track_caller)]
 	pub fn poll_ref<F, R>(&self, waiter: &Waiter, f: F) -> Poll<Result<R, Ref<'_, T>>>
 	where
 		F: FnOnce(&Ref<'_, T>) -> Poll<R>,
@@ -235,6 +239,7 @@ impl<T> Producer<T> {
 	}
 
 	/// Get read-only access to the shared state.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn read(&self) -> Ref<'_, T> {
 		self.state.read()
 	}
