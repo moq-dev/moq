@@ -476,6 +476,9 @@ impl Consumer {
 		live: &Arc<Live>,
 		waiter: &kio::Waiter,
 	) -> Poll<Duration> {
+		if let Some(serving) = self.serving() {
+			return serving.poll_stale(key, budget, within, live, waiter);
+		}
 		let servable = Servable::within(within, live);
 		self.with_state(|state| {
 			let Some(state) = state else {

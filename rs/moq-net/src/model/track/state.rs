@@ -2273,11 +2273,13 @@ impl TrackState {
 		else {
 			return false;
 		};
-		if let Some(deadline) = arrived.checked_add(budget) {
-			wall(deadline);
-		}
+		// A blocked publisher can keep polling an expired cap while earlier groups
+		// are fresh. Rearming a past deadline would wake it on every pool pass.
 		if self.aged(arrived, budget) {
 			return true;
+		}
+		if let Some(deadline) = arrived.checked_add(budget) {
+			wall(deadline);
 		}
 		// A scale-less track ages by arrival alone.
 		if self.timescale().is_none() {
