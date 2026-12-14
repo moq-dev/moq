@@ -420,7 +420,7 @@ impl Reader {
 					for (key, (range, since)) in ranges {
 						mirrored.insert(key, range, since);
 					}
-					self.window = mirrored_window(&self.mirrored);
+					self.window.replace(mirrored_window(&self.mirrored));
 					// The serving copy's resume point may cut off groups the new ranges cover,
 					// judged by the reader's window.
 					self.resumed = Some(Resumed::Ranges(self.mirrored.ranges.keys().copied().collect()));
@@ -1219,6 +1219,8 @@ impl Reader {
 			news: None,
 			recovering: false,
 			judged: false,
+			priority: track::Policy::of(self.mirrored.ranges.values()).priority,
+			attempts: None,
 			excusing: false,
 			live: Arc::default(),
 			stale_under: None,

@@ -27,7 +27,6 @@ restarts under the new name), and add `"moq-net track"` to `targets` in
 <file>` naming a few `track_fetch_budgets` cells, and time the whole target
 under it, since its setups run seconds and the Instructions job counts one
 benchmark at a time inside 120 minutes. The benches that read the wall clock
-(`WallInstant`) count like the other targets that do
-([repeatable counts](/quest/0.22.0/repeatable-instruction-counts.md)).
+(`WallInstant`) count like the other targets that do.
 
 Public API: none. Wire: none.

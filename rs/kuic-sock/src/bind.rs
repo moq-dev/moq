@@ -135,16 +135,19 @@ pub fn udp(options: Udp) -> io::Result<UdpSocket> {
 /// macOS picks a dual-stack ephemeral port checking only IPv6 sockets, so it can hand out
 /// a port an IPv4 socket already holds as `127.0.0.1`, which then receives all the IPv4
 /// traffic meant for this one. An explicit port is checked against both families, so let
-/// an IPv4 probe of the same type pick it and claim it here. Another socket can take the
-/// port in between, so draw a few times before giving up. The probe and `socket` must not
-/// set `SO_REUSEADDR`, which narrows the BSD conflict check to the exact address.
+/// an IPv4 probe of the same type pick it and claim it here. The probe can't see IPv6
+/// holders, and macOS hands out TCP ports in sequence, so other sockets can hold a long
+/// run of the ports it offers next: keep drawing until the probe repeats a port, which a
+/// sequential allocator only does once it has offered the whole range. The probe and
+/// `socket` must not set `SO_REUSEADDR`, which narrows the BSD conflict check to the exact
+/// address.
 fn bind_socket(socket: &Socket, addr: SocketAddr) -> io::Result<()> {
 	let mut addr = match addr {
 		SocketAddr::V6(addr) if addr.port() == 0 && socket.only_v6().is_ok_and(|only| !only) => addr,
 		_ => return socket.bind(&addr.into()),
 	};
 	let ipv4 = addr.ip().to_ipv4_mapped().unwrap_or(Ipv4Addr::UNSPECIFIED);
-	let mut attempts = 8;
+	let mut taken = std::collections::HashSet::new();
 	loop {
 		let probe = Socket::new(Domain::IPV4, socket.r#type()?, None)?;
 		probe.bind(&SocketAddrV4::new(ipv4, 0).into())?;
@@ -152,7 +155,7 @@ fn bind_socket(socket: &Socket, addr: SocketAddr) -> io::Result<()> {
 		drop(probe);
 		addr.set_port(probed.port());
 		match socket.bind(&addr.into()) {
-			Err(err) if err.kind() == io::ErrorKind::AddrInUse && attempts > 1 => attempts -= 1,
+			Err(err) if err.kind() == io::ErrorKind::AddrInUse && taken.insert(probed.port()) => {}
 			result => return result,
 		}
 	}
@@ -566,6 +569,36 @@ mod tests {
 		};
 		let socket = Socket::from(listener);
 		assert!(!socket.only_v6().unwrap(), "IPv6 listener should be dual-stack");
+	}
+
+	/// A dual-stack ephemeral port must be free on the IPv6 side too. macOS hands out TCP
+	/// ephemeral ports in sequence, so other processes' IPv6-only sockets can hold a long
+	/// run of the ports an IPv4-only picker draws next. Hold such a run just ahead of the
+	/// allocator and bind across it.
+	#[test]
+	fn tcp_dual_stack_ephemeral_port_skips_ipv6_holders() {
+		let cursor = TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
+		let mut holders = Vec::new();
+		for port in (cursor..=u16::MAX).skip(1).take(64) {
+			let socket = match Socket::new(Domain::IPV6, Type::STREAM, None) {
+				Ok(socket) => socket,
+				Err(err) if skip_if_no_ipv6(&err) => return,
+				Err(err) => panic!("failed to create IPv6 socket: {err}"),
+			};
+			socket.set_only_v6(true).unwrap();
+			let addr = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
+			// Another process may already hold the port, which blocks it just as well.
+			if socket.bind(&addr.into()).is_ok() {
+				holders.push(socket);
+			}
+		}
+
+		if let Err(err) = tcp("[::]:0".parse().unwrap()) {
+			panic!(
+				"failed to bind IPv6 TCP listener past {} IPv6 holders: {err}",
+				holders.len()
+			);
+		}
 	}
 
 	/// The TCP twin of `udp_dual_stack_ephemeral_port_is_free_for_ipv4`: a listener

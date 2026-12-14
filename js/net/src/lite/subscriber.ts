@@ -74,7 +74,7 @@ import {
 	wireRanges,
 	wireSpan,
 } from "../window.ts";
-import { overrideBroadcastWire, wireOf } from "../wire.ts";
+import { type FetchOptions, overrideBroadcastWire, wireOf } from "../wire.ts";
 import {
 	type AnnounceBroadcast,
 	AnnounceHistory,
@@ -2231,7 +2231,7 @@ export class Subscriber {
 		broadcast: Path.Valid,
 		track: string,
 		key: bigint,
-		options: track.FetchGroupOptions = {},
+		options: FetchOptions = {},
 		consumed: Consumed = {},
 	): Promise<netGroup.Consumer> {
 		// On lite-05/06 a FIN unsubscribes, so the one-shot request would be cancelled at once.
@@ -2248,13 +2248,15 @@ export class Subscriber {
 		// cancelled once the last one leaves.
 		// A minted identity is an object, which JSON prints as {}, so key on its text and flag.
 		const pin = identity === undefined ? null : [Identity.text(identity), Identity.isMinted(identity)];
-		const slot = JSON.stringify([consumed.id, broadcast, pin, track, String(key)]);
+		const frameStart = options.frameStart ?? 0;
+		const slot = JSON.stringify([consumed.id, broadcast, pin, track, String(key), frameStart]);
 		let entry = this.#fetches.get(slot);
 		let consumer: netGroup.Consumer;
 		if (entry && entry.group.closed.peek() === undefined) {
 			consumer = entry.group.mirror();
 		} else {
 			const group = new netGroup.Producer(key);
+			hooks.startGroup(group, frameStart);
 			consumer = group.mirror();
 			entry = {
 				group,
@@ -2277,7 +2279,7 @@ export class Subscriber {
 
 	// Lite-07: one-shot bounded SUBSCRIBE([Position(key, frame), Position(key + 1, 0))) + immediate
 	// subscriber FIN alongside TRACK (1 RTT), delivering the incoming uni Group Stream directly
-	// into `group`, from the frame it starts at: 0 for a fetch, the riders' for a flight.
+	// into `group`, from the frame it starts at: the first missing frame for a recovery or flight.
 	async #runFetchSubscribe(
 		broadcast: Path.Valid,
 		consumed: Consumed,
@@ -3046,12 +3048,8 @@ export class Subscriber {
 						hooks.dropTrackGroups(entry.track, given.start, given.end, hole);
 					refusal = stale(new StreamError(StreamCode.Old));
 				} else if (!hasSkip(this.version)) {
-					// Before lite-07 a drop carries no code and only ever names staleness, judged under no
-					// budget this side can see: superseded, as it always read. A group a fill still owes
-					// is left to the fill's recovery, which asks with no max delay: the publisher answers
-					// both, and which lands first must not decide what the reader gets. Mirrors the Rust
-					// `ServeLoop::apply_response`.
-					// Before lite-05 nothing recovers a fill, so the drop is recorded for it too.
+					// An untyped drop ends an arriving group as OLD. A routed reader
+					// holding it can recover. Leave independent fills to their own answer.
 					const owed = hasTrackStream(this.version) ? hooks.fillsOwe(entry.track, start, end) : [];
 					for (const given of runGaps(owed, start, end))
 						hooks.dropTrackGroups(entry.track, given.start, given.end, { reason: "old" });

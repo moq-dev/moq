@@ -55,6 +55,8 @@ struct Line {
 /// State shared by both sides of a pair.
 #[derive(Default)]
 struct Conn {
+	/// Dense benchmarks check received snapshots directly and need no stream history.
+	skip_history: AtomicBool,
 	finishes: AtomicUsize,
 	blocked_writes: kio::Shared<usize>,
 	hold_fins: AtomicBool,
@@ -613,7 +615,9 @@ impl poll::Session for MockSession {
 		let mut send = self.send(send, forward);
 		poll::SendStream::set_priority(&mut send, options.priority);
 		send.withhold_fin = Some(self.side.withhold_bidi_fins.clone());
-		send.first_byte = Some(self.side.bidi_types.clone());
+		if !self.side.conn.skip_history.load(Ordering::Relaxed) {
+			send.first_byte = Some(self.side.bidi_types.clone());
+		}
 		Poll::Ready(Ok((send, self.recv(recv, back))))
 	}
 
@@ -640,9 +644,11 @@ impl poll::Session for MockSession {
 		let mut send = self.send(send, line);
 		poll::SendStream::set_priority(&mut send, options.priority);
 		send.ack = send.line.held;
-		let log = Arc::new(Mutex::new(Vec::new()));
-		self.side.uni_writes.lock().unwrap().push(log.clone());
-		send.log = Some(log);
+		if !self.side.conn.skip_history.load(Ordering::Relaxed) {
+			let log = Arc::new(Mutex::new(Vec::new()));
+			self.side.uni_writes.lock().unwrap().push(log.clone());
+			send.log = Some(log);
+		}
 		Poll::Ready(Ok(send))
 	}
 
@@ -731,6 +737,11 @@ impl poll::Session for MockSession {
 
 #[allow(dead_code, reason = "only some test binaries steer delivery")]
 impl MockSession {
+	/// Stop saving bytes and stream types for new streams in either direction.
+	pub fn stop_recording(&self) {
+		self.side.conn.skip_history.store(true, Ordering::Relaxed);
+	}
+
 	/// Writes that parked on the in-memory stream's byte window.
 	pub fn blocked_writes(&self) -> usize {
 		*self.side.conn.blocked_writes.read()

@@ -271,16 +271,12 @@ pub enum Start {
 		///
 		/// # How staleness is measured
 		///
-		/// By two clocks, and a group is stale once either reaches the budget. Both start at
-		/// its immediate servable successor, so the newest group is stale only once it finished
-		/// whole and the wall clock passed its arrival plus its span by the budget: the last group
-		/// of a paused or finished track ages out too.
+		/// A superseded group is stale once either clock reaches the budget.
+		/// The latest group never ages, even after it finishes.
 		///
-		/// In presentation time, a group is measured by its *reach*, where its successor
-		/// begins, against the newest frame of the latest group: it cannot present past its
-		/// successor, so once everything it could still hold falls outside the budget it is
-		/// provably useless. The candidate needs no timestamp of its own, so an empty or
-		/// stalled group is bounded by its stamped successor the same way.
+		/// Presentation time measures how far a whole group's end trails the newest
+		/// frame of the latest nonempty group. For any other group or a hole, the
+		/// lowest known frame timestamp in any higher group bounds it instead.
 		///
 		/// In wall-clock time, a group is measured by how long ago its successor arrived at
 		/// this hop. That bounds what media time can't: a peer whose timestamps stop
