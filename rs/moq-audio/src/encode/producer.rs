@@ -149,6 +149,11 @@ pub struct Producer {
 	activity: Activity,
 	/// Whether a voice encode declared the end of speech, and drops packets until it resumes.
 	silent: bool,
+	/// Packets published through [`publish`](Self::publish), and their payload bytes.
+	#[cfg(feature = "capture")]
+	pub(super) packets: u64,
+	#[cfg(feature = "capture")]
+	pub(super) bytes: u64,
 }
 
 type Mux = moq_mux::container::Producer<moq_mux::container::legacy::Wire, hang::catalog::AudioConfig>;
@@ -319,6 +324,10 @@ impl Reserved {
 			decoder_boundary: true,
 			activity: Activity::Active,
 			silent: false,
+			#[cfg(feature = "capture")]
+			packets: 0,
+			#[cfg(feature = "capture")]
+			bytes: 0,
 		}
 	}
 }
@@ -953,8 +962,15 @@ impl Producer {
 		if keyframe {
 			self.grouped = 0;
 		}
+		#[cfg(feature = "capture")]
+		let bytes = encoded.payload.len() as u64;
 		let mux_frame = MuxFrame::new(stamp.start, encoded.payload).with_keyframe(keyframe);
 		self.track.live()?.write(mux_frame)?;
+		#[cfg(feature = "capture")]
+		{
+			self.packets += 1;
+			self.bytes += bytes;
+		}
 		self.published = Some(stamp.end);
 		self.grouped += self.encoder.frame_size() as u64;
 		// Cut as soon as the group is long enough rather than when the next packet arrives, so

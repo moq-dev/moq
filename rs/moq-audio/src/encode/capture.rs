@@ -74,7 +74,7 @@ pub enum Status {
 	/// The source failed, or the driver ended with a conversion, encoding, or
 	/// publishing error. Either drops the track unfinished, discarding any retained history.
 	Failed(Error),
-	/// The MoQ track ended, so the driver has stopped.
+	/// The MoQ track ended, or [`Publication::finish`] ended it, so the driver has stopped.
 	Ended,
 	/// The [`Driver`] or its [`run`](Driver::run) future was dropped before it
 	/// finished, dropping the track unfinished.
@@ -112,6 +112,40 @@ impl State {
 	}
 }
 
+/// What a capture publication has encoded, cumulative for its life.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Stats {
+	/// Capture buffers written to the encoder.
+	pub buffers: u64,
+	/// Interleaved samples the capture lost before the encoder read them, while unmuted.
+	pub lost_samples: u64,
+	/// The newest buffer written to the encoder, once one was.
+	pub last: Option<Timing>,
+}
+
+/// When a single capture buffer was captured, written to the encoder and published.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Timing {
+	/// When its first sample was captured, as the source estimated it.
+	pub captured: Instant,
+	/// Its media timestamp on the catalog clock.
+	pub timestamp: moq_net::Timestamp,
+	/// Interleaved samples it holds.
+	pub samples: usize,
+	/// When the driver handed it to the encoder.
+	pub written: Instant,
+	/// When the encoder returned, having published the packets it completed.
+	pub encoded: Instant,
+	/// Packets it completed, zero while on-demand history is retained.
+	pub packets: u64,
+	/// Payload bytes of those packets.
+	pub bytes: u64,
+	/// Whether it starts a new timeline: the first buffer, or the first after a loss or a mute.
+	pub discontinuity: bool,
+}
+
 #[derive(Clone, Debug)]
 struct Published {
 	state: State,
@@ -144,11 +178,16 @@ pub fn publish_capture<E: CatalogExt>(
 	});
 	let level = kio::Producer::new(Level::default());
 	let muted = kio::Producer::new(Mute::default());
+	let stats = kio::Producer::new(Stats::default());
+	let finish = kio::Producer::new(false);
 	let publication = Publication {
 		state: state.consume(),
 		level: level.consume(),
+		stats: stats.consume(),
 		muted: muted.clone(),
+		finish: finish.clone(),
 		observed: 0,
+		written: 0,
 		track_name,
 	};
 	let driver = Driver {
@@ -160,6 +199,8 @@ pub fn publish_capture<E: CatalogExt>(
 		clock,
 		state,
 		level,
+		stats,
+		finish: finish.consume(),
 		muting: Muting {
 			requested: muted.consume(),
 			applied: Mute::default(),
@@ -168,15 +209,19 @@ pub fn publish_capture<E: CatalogExt>(
 	Ok((publication, driver))
 }
 
-/// A handle that observes and mutes a capture publication.
+/// A handle that observes, mutes and finishes a capture publication.
 ///
 /// Clones observe and mute the same MoQ track. Dropping it changes nothing: the
 /// [`Driver`] owns the publication, and a mute stays as the last handle set it.
 pub struct Publication {
 	state: kio::Consumer<Published>,
 	level: kio::Consumer<Level>,
+	stats: kio::Consumer<Stats>,
 	muted: kio::Producer<Mute>,
+	finish: kio::Producer<bool>,
 	observed: u64,
+	/// The [`Stats::buffers`] that [`stats_changed`](Self::stats_changed) last returned.
+	written: u64,
 	track_name: Arc<str>,
 }
 
@@ -185,8 +230,11 @@ impl Clone for Publication {
 		Self {
 			state: self.state.clone(),
 			level: self.level.clone(),
+			stats: self.stats.clone(),
 			muted: self.muted.clone(),
+			finish: self.finish.clone(),
 			observed: self.state.read().revision,
+			written: self.stats.read().buffers,
 			track_name: self.track_name.clone(),
 		}
 	}
@@ -262,6 +310,44 @@ impl Publication {
 		self.muted.read().muted
 	}
 
+	/// What the publication has encoded so far.
+	///
+	/// Updated after every buffer written to the encoder, on a channel of its own like
+	/// [`level`](Self::level), so it wakes no [`changed`](Self::changed) waiter.
+	pub fn stats(&self) -> Stats {
+		*self.stats.read()
+	}
+
+	/// Wait for a buffer written to the encoder since the last call, or return `None` after the
+	/// driver exits.
+	///
+	/// A caller that falls behind sees only the newest [`Stats::last`], and tells how many
+	/// buffers it missed from [`Stats::buffers`].
+	pub async fn stats_changed(&mut self) -> Option<Stats> {
+		let written = self.written;
+		let stats = self
+			.stats
+			.wait(move |stats| match stats.buffers != written {
+				true => Poll::Ready(**stats),
+				false => Poll::Pending,
+			})
+			.await
+			.ok()?;
+		self.written = stats.buffers;
+		Some(stats)
+	}
+
+	/// End the track cleanly, so subscribers read its end rather than an error.
+	///
+	/// The [`Driver`] ends the track as it does once the track closes: [`run`](Driver::run)
+	/// returns `Ok` and the status becomes [`Status::Ended`]. Buffers the capture still holds are
+	/// not encoded, and a finish set before the driver runs publishes nothing.
+	pub fn finish(&self) {
+		if let Ok(mut finish) = self.finish.write() {
+			*finish = true;
+		}
+	}
+
 	/// Wait for a lifecycle change, or return `None` after the driver exits.
 	///
 	/// Only [`State`] transitions wake this; a level change does not.
@@ -308,6 +394,8 @@ pub struct Driver {
 	clock: moq_mux::Clock,
 	state: kio::Producer<Published>,
 	level: kio::Producer<Level>,
+	stats: kio::Producer<Stats>,
+	finish: kio::Consumer<bool>,
 	muting: Muting,
 }
 
@@ -330,14 +418,15 @@ impl Drop for Driver {
 
 /// Why [`Driver::drive`] stopped without an encoding or publishing error.
 enum End {
-	/// The track closed.
+	/// The track closed, or the publication finished.
 	Closed,
 	/// The source failed.
 	Failed(Error),
 }
 
 impl Driver {
-	/// Encode until the track closes or the source fails, then end the track.
+	/// Encode until the track closes, the publication finishes or the source fails, then end
+	/// the track.
 	///
 	/// A source failure drops the track unfinished, discarding any retained history, and returns
 	/// the failure.
@@ -395,7 +484,11 @@ impl Driver {
 		};
 		let reader = &mut self.capture;
 		let muting = &mut self.muting;
+		let finish = &self.finish;
+		let stats = &self.stats;
 		let mut lost_remainder = 0;
+		// Whether the next buffer written starts a new timeline.
+		let mut restart = true;
 		// Whether a mute ended the audio since the last buffer published, so a loss reported now
 		// falls inside the end it declared rather than in published audio.
 		let mut paused = false;
@@ -404,6 +497,11 @@ impl Driver {
 			tokio::select! {
 				biased;
 				_ = track.closed() => return Ok(End::Closed),
+				// A closed channel means every handle is gone, which finishes nothing.
+				Ok(()) = finish.wait(|requested| match **requested {
+					true => Poll::Ready(()),
+					false => Poll::Pending,
+				}) => return Ok(End::Closed),
 				// Ahead of the read, so a buffer waiting when the mute lands is not published.
 				ended = muting.changed() => if ended {
 					producer.discontinuity()?;
@@ -423,10 +521,14 @@ impl Driver {
 					// first buffer published after it.
 					let muted = muting.skips(samples.captured);
 					paused |= muted;
+					restart |= paused || samples.gap;
 					// While muted nothing is published to lose, and the mute already dropped the anchor.
 					if samples.gap && !muted {
 						if !paused {
 							producer.report_capture_loss(reader.dropped_samples(), &mut lost_remainder);
+							if let Ok(mut stats) = stats.write() {
+								stats.lost_samples += reader.dropped_samples();
+							}
 						}
 						producer.reanchor();
 					}
@@ -436,7 +538,23 @@ impl Driver {
 					if muted { continue; }
 					paused = false;
 					let timestamp = stamp(&retention.clock, samples.captured)?;
-					producer.write(&frame(&samples.data, timestamp)?)?;
+					let frame = frame(&samples.data, timestamp)?;
+					let (packets, bytes) = (producer.packets, producer.bytes);
+					let written = Instant::now();
+					producer.write(&frame)?;
+					if let Ok(mut stats) = stats.write() {
+						stats.buffers += 1;
+						stats.last = Some(Timing {
+							captured: samples.captured,
+							timestamp: frame.timestamp,
+							samples: samples.data.len(),
+							written,
+							encoded: Instant::now(),
+							packets: producer.packets - packets,
+							bytes: producer.bytes - bytes,
+							discontinuity: std::mem::take(&mut restart),
+						});
+					}
 				}
 				changed = retention.changed(producer) => changed?,
 			}
@@ -1133,6 +1251,107 @@ mod tests {
 		assert!(matches!(state.status(), Status::Cancelled));
 		assert!(publication.changed().await.is_none());
 		assert!(publication.is_finished());
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn finishing_ends_the_track_for_its_subscribers() {
+		tokio::task::LocalSet::new()
+			.run_until(async {
+				let Fixture {
+					capture,
+					samples,
+					publication,
+					driver,
+					broadcast,
+					catalog: _catalog,
+					epoch,
+				} = fixture(false);
+				let mut observer = capture.consume();
+				let capture_task = tokio::task::spawn_local(capture.run());
+				let encode_task = tokio::spawn(driver.run());
+				let mut track = subscribe(&broadcast, MAX).await;
+
+				push(&samples, &mut observer, epoch, Duration::from_millis(100), 0.25).await;
+				packet(&mut track).await;
+				publication.finish();
+				encode_task.await.unwrap().unwrap();
+				assert!(matches!(publication.state().status(), Status::Ended));
+				assert!(publication.is_finished());
+				while track.read().await.unwrap().is_some() {}
+
+				capture_task.abort();
+				assert!(capture_task.await.unwrap_err().is_cancelled());
+			})
+			.await;
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn stats_time_each_buffer_written_and_count_losses_outside_a_mute() {
+		tokio::task::LocalSet::new()
+			.run_until(async {
+				let Fixture {
+					capture,
+					samples,
+					mut publication,
+					driver,
+					broadcast,
+					catalog: _catalog,
+					epoch,
+				} = fixture(false);
+				let mut observer = capture.consume();
+				let capture_task = tokio::task::spawn_local(capture.run());
+				let encode_task = tokio::spawn(driver.run());
+				let mut track = subscribe(&broadcast, MAX).await;
+				let ms = Duration::from_millis;
+
+				push(&samples, &mut observer, epoch, ms(100), 0.25).await;
+				let frame = packet(&mut track).await;
+				let stats = publication.stats_changed().await.unwrap();
+				let last = stats.last.unwrap();
+				assert_eq!((stats.buffers, stats.lost_samples), (1, 0));
+				assert_eq!(last.captured, epoch.saturating_add(ms(100)));
+				assert_eq!(last.timestamp.as_micros().unwrap(), 100_000);
+				assert_eq!(last.samples, 1920);
+				assert_eq!((last.packets, last.bytes), (1, frame.payload.len() as u64));
+				assert!(last.discontinuity);
+				assert!(last.captured <= last.written && last.written <= last.encoded);
+
+				push(&samples, &mut observer, epoch, ms(120), 0.25).await;
+				let stats = publication.stats_changed().await.unwrap();
+				assert_eq!(stats.buffers, 2);
+				assert!(!stats.last.unwrap().discontinuity);
+
+				publication.set_muted(true);
+				let mut block = Samples::plain(vec![0.5; 1920], true, 96_000);
+				block.captured = epoch.saturating_add(ms(140));
+				samples.try_push(Ok(block)).unwrap();
+				observer.read().await.unwrap();
+				measured(&publication, 0.5).await;
+				assert_eq!(publication.stats(), stats);
+
+				unmute(&publication, epoch, ms(2_000)).await;
+				let mut block = Samples::plain(vec![0.75; 1920], true, 96_000);
+				block.captured = epoch.saturating_add(ms(2_000));
+				samples.try_push(Ok(block)).unwrap();
+				observer.read().await.unwrap();
+				let stats = publication.stats_changed().await.unwrap();
+				assert_eq!((stats.buffers, stats.lost_samples), (3, 0));
+				assert!(stats.last.unwrap().discontinuity);
+
+				let mut block = Samples::plain(vec![0.75; 1920], true, 4_800);
+				block.captured = epoch.saturating_add(ms(2_070));
+				samples.try_push(Ok(block)).unwrap();
+				observer.read().await.unwrap();
+				let stats = publication.stats_changed().await.unwrap();
+				assert_eq!((stats.buffers, stats.lost_samples), (4, 4_800));
+				assert!(stats.last.unwrap().discontinuity);
+
+				encode_task.abort();
+				assert!(encode_task.await.unwrap_err().is_cancelled());
+				capture_task.abort();
+				assert!(capture_task.await.unwrap_err().is_cancelled());
+			})
+			.await;
 	}
 
 	/// A mute ends the published audio without ending the track: the subscriber stays, reads an
