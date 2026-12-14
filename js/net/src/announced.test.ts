@@ -60,6 +60,7 @@ test("a restart after a read survives a pending reprice", async () => {
 	const prefix = p("a");
 	const first = wireOf(origin).receive(prefix);
 	const held = await routes.next();
+	if (!held) throw new Error("expected an initial route");
 	first.close();
 	const next = wireOf(origin).receive(prefix);
 	await yieldNow();
@@ -67,7 +68,7 @@ test("a restart after a read survives a pending reprice", async () => {
 	await yieldNow();
 	const event = await routes.next();
 	expect(event).toMatchObject({ prefix, kind: "restart", route: { cost: 3n } });
-	expect(event?.route.identity).not.toBe(held?.route.identity);
+	expect(event?.route.identity).not.toBe(held.route.identity);
 	routes.close();
 	origin.close();
 });
@@ -78,12 +79,13 @@ test("withdrawing an unread takeover retracts the lost identity offline", async 
 	const prefix = p("a");
 	const first = wireOf(origin).receive(prefix);
 	const held = await routes.next();
+	if (!held) throw new Error("expected an initial route");
 	first.close();
 	const next = wireOf(origin).receive(prefix);
 	await yieldNow();
 	wireOf(next).end();
 	await yieldNow();
-	expect(await routes.next()).toEqual({ prefix, kind: "offline", route: held?.route });
+	expect(await routes.next()).toEqual({ prefix, kind: "offline", route: held.route });
 	routes.close();
 	origin.close();
 });
