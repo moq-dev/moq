@@ -850,6 +850,38 @@ fn presented(consumer: origin::Consumer, prefix: &str) -> Vec<(String, u64)> {
 	shown
 }
 
+/// A claim filed at nested exact paths stays shown at the deeper one when a broadcast takes the
+/// path above it, whether the node heard of the claim before or after, and leaves with the claim.
+#[test]
+fn a_claim_taken_over_at_one_exact_path_stays_at_the_one_beneath() {
+	for early in [false, true] {
+		let origin = Hop::new(1).unwrap().produce();
+		let exact = origin.scope_exact("", &[path("room"), path("room/a/b")]).unwrap();
+		let claim = exact.announce("", origin::RouteInfo::new()).unwrap();
+		if early {
+			origin.route_node();
+		}
+		// A claim lost at `room` waits out the debounce there, unavailable, so only the paths count.
+		let shown = || {
+			origin.route_node();
+			let mut paths: Vec<_> = (presented(origin.consume(), "").into_iter().map(|(path, _)| path)).collect();
+			paths.dedup();
+			paths
+		};
+		let room = origin.route("room", origin::RouteOptions::default()).unwrap();
+		for _ in 0..2 {
+			assert_eq!(shown(), ["room", "room/a/b"], "early {early}: published");
+			room.withdraw();
+			assert_eq!(shown(), ["room", "room/a/b"], "early {early}: withdrawn");
+			room.announce().unwrap();
+		}
+		drop(claim);
+		assert_eq!(shown(), ["room"], "early {early}: claim dropped");
+		room.withdraw();
+		assert!(shown().is_empty(), "early {early}: all gone");
+	}
+}
+
 /// A producer granted `a/b` that claims `a` is shown at `a/b`, one segment above it, and only
 /// within `a/b`: a peer asking beside it is shown nothing a request would fail Unroutable on.
 #[test]

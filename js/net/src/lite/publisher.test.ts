@@ -5521,6 +5521,49 @@ test("a lite-07 answer through an exact scope shows no claim beneath its paths",
 	}
 });
 
+// Mirrors the Rust `a_claim_taken_over_at_one_exact_path_stays_at_the_one_beneath`.
+test("a lite-07 answer keeps a claim beneath the exact path a broadcast takes from it", async () => {
+	for (const early of [false, true]) {
+		const origin = new OriginProducer();
+		const claim = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]).claim(Path.empty());
+		const room = early ? undefined : origin.route(Path.from("room"));
+		const { next, ok, close } = routedAnswer(origin);
+		// The paths shown once `until` is told; each start takes the next id.
+		const starts: string[] = [];
+		const ended = new Set<number>();
+		const shown = async (until: string) => {
+			for (;;) {
+				const msg = await next();
+				if (msg.status === "start") starts.push(msg.suffix);
+				if (msg.status === "endedId") ended.add(Number(msg.id));
+				if (msg.status === until || (msg.status === "start" && msg.suffix === until)) break;
+			}
+			return [...new Set(starts.filter((_, id) => !ended.has(id)))]
+				.filter((path) => path.startsWith("room"))
+				.sort();
+		};
+		try {
+			await ok();
+			expect(await shown("synced")).toEqual(["room", "room/a/b"]);
+			const route = room ?? origin.route(Path.from("room"));
+			publish(origin, Path.from("published"));
+			expect(await shown("published")).toEqual(["room", "room/a/b"]);
+			route.withdraw();
+			publish(origin, Path.from("withdrawn"));
+			expect(await shown("withdrawn")).toEqual(["room", "room/a/b"]);
+			route.announce();
+			publish(origin, Path.from("again"));
+			expect(await shown("again")).toEqual(["room", "room/a/b"]);
+			claim.close();
+			publish(origin, Path.from("dropped"));
+			expect(await shown("dropped")).toEqual(["room"]);
+		} finally {
+			close();
+			origin.close();
+		}
+	}
+});
+
 // Of claims filed at one grant, the most specific one is shown wherever they meet, however cheap
 // or deep the broader one is filed, as a request there resolves.
 test("a lite-07 answer shows the most specific of the claims filed at a grant", async () => {

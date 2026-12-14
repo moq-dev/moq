@@ -4581,13 +4581,16 @@ struct OwnClaims {
 	here: Routes,
 	/// The claim fed at each prefix: its identity, and whether another node announced it.
 	best: HashMap<Path, (Identity, crate::route::node::Claim, bool)>,
+	/// Where in [`Self::best`] each identity's claims filed beneath the prefix they claim are.
+	lowered: HashMap<Identity, BTreeSet<Path>>,
 	/// The identity at each prefix that a route not learned upstream serves.
 	unmarked: HashMap<Path, Identity>,
 	/// The identity at each prefix that a route in the local view serves.
 	entered: HashMap<Path, Identity>,
 	/// Claims that left since the last feed, told after it: a successor at the same
 	/// prefix must reach the node first, or a peer reading the two apart sees an end.
-	gone: BTreeMap<crate::route::node::Broadcast, crate::route::node::Change>,
+	/// Each with the claim it was and whether it ended rather than went offline.
+	gone: BTreeMap<crate::route::node::Broadcast, (crate::route::node::Claim, bool)>,
 	/// Whether the origin forwards. One that does not tells no peer a claim it learned.
 	proxy: bool,
 	node: crate::route::Node,
@@ -4719,19 +4722,16 @@ impl OwnClaims {
 	/// The best route at a prefix changed: the prefix whose claim is to be fed again, if
 	/// one is left there.
 	fn apply(&mut self, event: RouteEvent, lost: bool) -> Option<Path> {
-		use crate::route::node::{Attr, Change, Claim};
+		use crate::route::node::{Attr, Claim};
 		let announce = match event {
 			RouteEvent {
 				kind: RouteKind::Start | RouteKind::Update | RouteKind::Restart,
 				announce,
 			} => announce,
 			RouteEvent { kind, announce } => {
-				if let Some((identity, ..)) = self.best.remove(&announce.prefix) {
-					let change = match kind {
-						RouteKind::End => Change::Ended,
-						_ => Change::Lost,
-					};
-					self.gone.insert((announce.prefix, identity), change);
+				if let Some((identity, claim, _)) = self.best.remove(&announce.prefix) {
+					let ended = matches!(kind, RouteKind::End);
+					self.leave(announce.prefix, identity, claim, ended);
 				}
 				return None;
 			}
@@ -4760,6 +4760,9 @@ impl OwnClaims {
 			chain: route.hops.iter().map(|hop| hop.id()).filter(|id| *id != 0).collect(),
 			marked: false,
 		};
+		if claim.item.above > 0 {
+			(self.lowered.entry(identity.clone()).or_default()).insert(announce.prefix.clone());
+		}
 		let was = self
 			.best
 			.insert(announce.prefix.clone(), (identity.clone(), claim, learned));
@@ -4767,14 +4770,39 @@ impl OwnClaims {
 		// Preserve explicit ends (`Change::Ended`) when the old publisher withdrew, and
 		// send `Change::Lost` when the old identity went offline (including dominance
 		// suppression) so it never poisons `withdrawn` holds on failover.
-		if let Some((was, ..)) = was.filter(|(was, ..)| *was != identity) {
-			let change = match lost {
-				true => Change::Lost,
-				false => Change::Ended,
-			};
-			self.gone.insert((announce.prefix.clone(), was), change);
+		if let Some((was, claim, _)) = was.filter(|(was, ..)| *was != identity) {
+			self.leave(announce.prefix.clone(), was, claim, !lost);
 		}
 		Some(announce.prefix)
+	}
+
+	/// The `claim` of `identity` left `prefix`, `ended` unless the prefix only went offline.
+	fn leave(&mut self, prefix: Path, identity: Identity, claim: crate::route::node::Claim, ended: bool) {
+		if let Some(filed) = self.lowered.get_mut(&identity) {
+			filed.remove(&prefix);
+			if filed.is_empty() {
+				self.lowered.remove(&identity);
+			}
+		}
+		self.gone.insert((prefix, identity), (claim, ended));
+	}
+
+	/// Whether `claim` of `identity`, which left `prefix`, still stands beneath it: filed at
+	/// nested exact paths (see [`Producer::scope_exact`]), it can lose one to another route and
+	/// keep the next.
+	fn stands_beneath(&self, prefix: &Path, identity: &Identity, claim: &crate::route::node::Claim) -> bool {
+		// The same claim names the same prefix, so it lies further above by as much as it is
+		// filed deeper.
+		let claimed =
+			|at: &Path, claim: &crate::route::node::Claim| (at.parts().count() as u64).checked_sub(claim.item.above);
+		let Some(filed) = self.lowered.get(identity).filter(|_| claim.item.above > 0) else {
+			return false;
+		};
+		crate::route::within_set(filed, prefix).any(|at| {
+			(self.best.get(at)).is_some_and(|(_, standing, _)| {
+				claimed(at, standing) == claimed(prefix, claim) && standing.chain.first() == claim.chain.first()
+			})
+		})
 	}
 
 	/// Feed the node the claim at each of `prefixes`, marked unless a route not learned
@@ -4796,10 +4824,16 @@ impl OwnClaims {
 			let change = crate::route::node::Change::Live(claim.clone());
 			batch.push((filing, (prefix, identity.clone()), change));
 		}
-		for ((prefix, identity), change) in std::mem::take(&mut self.gone) {
+		for ((prefix, identity), (claim, ended)) in std::mem::take(&mut self.gone) {
 			if self.best.get(&prefix).is_some_and(|(best, ..)| *best == identity) {
 				continue;
 			}
+			// An end takes every copy of the claim beneath it along, so one that still stands
+			// there is only lost here.
+			let change = match ended && !self.stands_beneath(&prefix, &identity, &claim) {
+				true => crate::route::node::Change::Ended,
+				false => crate::route::node::Change::Lost,
+			};
 			batch.push((Default::default(), (prefix, identity), change));
 		}
 		if !batch.is_empty() {
@@ -9345,6 +9379,7 @@ impl Consumer {
 			downstream: own(true, false).routes(),
 			here: own(false, true).routes(),
 			best: HashMap::new(),
+			lowered: HashMap::new(),
 			unmarked: HashMap::new(),
 			entered: HashMap::new(),
 			gone: BTreeMap::new(),

@@ -167,6 +167,39 @@ async fn nested(version: &str) {
 	drop(claim);
 }
 
+/// The source's claim through a handle limited to exact `room` and `room/a/b` stays listed at
+/// `room/a/b`, one and two hops away, when the source publishes `room` after they connected, and
+/// withdraws and announces it again; it leaves with the claim.
+async fn taken_over(version: &str) {
+	let version: Version = version.parse().unwrap();
+	let source = produce_origin(1);
+	let relay = produce_origin(2);
+	let viewer = produce_origin(3);
+	let nested = vec![Path::new("room").unwrap(), Path::new("room/a/b").unwrap()];
+	let exact = source.scope_exact("", &nested).unwrap();
+	let claim = exact.claim("", origin::RouteOptions::default()).unwrap();
+	let _inbound = link(version, source.consume(), &relay).await;
+	let _outbound = link(version, relay.consume(), &viewer).await;
+	let listed = async |step: &str, expected: &[&str]| {
+		// Past the debounce a lost claim waits out.
+		kio::clock::sleep(Duration::from_secs(2)).await;
+		for origin in [&relay, &viewer] {
+			let listed = listed(&mut origin.consume().routes()).await;
+			assert_eq!(listed, expected, "{version}: {step}");
+		}
+	};
+
+	listed("claimed", &["room", "room/a/b"]).await;
+	let (room, _track) = publish(&source, "room");
+	listed("published", &["room", "room/a/b"]).await;
+	room.withdraw();
+	listed("withdrawn", &["room", "room/a/b"]).await;
+	room.announce().unwrap();
+	listed("announced again", &["room", "room/a/b"]).await;
+	drop(claim);
+	listed("claim dropped", &["room"]).await;
+}
+
 /// A relay takes a peer's claim between two nested exact paths of its handle, and the next hop
 /// learns it at the deeper exact path, not where the peer made it.
 async fn nested_relayed(first: &str, second: &str) {
@@ -298,6 +331,11 @@ exact_tests! {
 	subscribed_ietf23: subscribed("moq-transport-23"),
 	nested_ietf18: nested("moq-transport-18"),
 	nested_ietf23: nested("moq-transport-23"),
+	taken_over_lite06: taken_over("moq-lite-06"),
+	taken_over_lite07: taken_over("moq-lite-07"),
+	taken_over_ietf18: taken_over("moq-transport-18"),
+	taken_over_ietf22: taken_over("moq-transport-22"),
+	taken_over_ietf23: taken_over("moq-transport-23"),
 	falls_through_lite06: falls_through("moq-lite-06"),
 	falls_through_ietf18: falls_through("moq-transport-18"),
 	falls_through_ietf22: falls_through("moq-transport-22"),
