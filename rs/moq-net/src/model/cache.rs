@@ -1786,7 +1786,7 @@ impl Track {
 	/// The live edge billed more: queue it again, at the age it had, if a reclaim took its
 	/// entry.
 	fn edge_grew(self: &Arc<Self>) {
-		if !self.queued.swap(true, Ordering::Relaxed) {
+		if self.edges.bounded() && !self.queued.swap(true, Ordering::Relaxed) {
 			self.edges.queue(self);
 		}
 	}
@@ -2682,6 +2682,11 @@ impl Access {
 
 	/// Advance to `target` if it is newer, returning the previous stamp.
 	fn bump(&self, target: u64) -> u64 {
+		// Most frames share a tick. Avoid a write to the stamp readers share.
+		let current = self.get();
+		if current >= target {
+			return current;
+		}
 		// `fetch_max` keeps the stamp monotone, and its prior value makes the
 		// paired mean update exact even for back-to-back accesses.
 		self.stamp.fetch_max(target, Ordering::Relaxed)

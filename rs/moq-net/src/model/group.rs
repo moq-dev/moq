@@ -5764,6 +5764,7 @@ impl Consumer {
 	/// The gate is set up once a read parks twice in a row, as it does for a task that polls
 	/// it whenever another reader wakes, and arms on the read after: a group read whose next
 	/// poll is its own wake, as one task per group has it, never pays for one.
+	#[inline]
 	fn poll_read_as<T>(
 		&mut self,
 		waiter: &kio::Waiter,
@@ -5774,6 +5775,14 @@ impl Consumer {
 		if let Some(frame) = self.take_prefetched(take) {
 			return Poll::Ready(Ok(Some(frame)));
 		}
+		self.poll_refill(waiter, take)
+	}
+
+	fn poll_refill<T>(
+		&mut self,
+		waiter: &kio::Waiter,
+		take: impl Fn(&mut Prefetch) -> Option<T> + Copy,
+	) -> Poll<Result<Option<T>>> {
 		if Idle::parked(&self.idle, (), waiter) {
 			return Poll::Pending;
 		}
