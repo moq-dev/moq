@@ -174,9 +174,9 @@ pub enum Error {
 		websocket: Arc<Error>,
 	},
 
-	/// A client CA was configured on a server with no QUIC or `tls://` listener to verify it.
+	/// Client authentication was configured without a QUIC or `tls://` listener.
 	#[error(
-		"mTLS (--listen-tls-root) needs a QUIC listener (--listen) or a TLS TCP listener (--listen-tcp-tls); the plaintext TCP and Unix listeners never ask for a client certificate"
+		"mTLS needs a QUIC listener (--listen) or a TLS TCP listener (--listen-tcp-tls); the plaintext TCP and Unix listeners never ask for a client certificate"
 	)]
 	MtlsUnsupported,
 

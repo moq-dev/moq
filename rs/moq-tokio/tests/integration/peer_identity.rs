@@ -213,3 +213,42 @@ async fn an_unauthenticated_dial_reports_no_server() {
 		);
 	}
 }
+
+/// One listener admits anonymous clients and reports only a presented client's leaf.
+#[tokio::test]
+async fn any_client_cert_reports_the_dialers_fingerprint() {
+	kio::clock::host_time(); // real sockets
+	let mut listen = moq_tokio::listen::Config::default();
+	listen.bind = Some("127.0.0.1:0".parse().unwrap());
+	listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	listen.tcp.tls = Some(true);
+	listen.tls.generate = vec!["localhost".into()];
+	listen.tls.any_client_cert = true;
+	let mut server = listen.init(Default::default()).unwrap().listen().await.unwrap();
+	let quic = server.local_addr().unwrap().port();
+	let tcp = server.tcp_local_addr().unwrap().port();
+
+	for identity in [Some(moq_tokio::tls::Identity::generate(["client"]).unwrap()), None] {
+		let expected = identity.as_ref().map(|id| id.fingerprint().to_owned());
+		let mut connect = moq_tokio::connect::Config::default();
+		connect.tls.insecure = Some(true);
+		connect.tls.identity = identity;
+		let client = connect.init(Default::default()).unwrap();
+		for url in [
+			format!("moqt://127.0.0.1:{quic}/"),
+			format!("https://127.0.0.1:{quic}/"),
+			format!("tls://127.0.0.1:{tcp}/"),
+		] {
+			let accept = async {
+				let request = server.accept().await.unwrap();
+				assert_eq!(
+					request.peer_identity().map(|peer| peer.fingerprint().unwrap()),
+					expected,
+					"{url}"
+				);
+				request.ok().await.unwrap()
+			};
+			let (_session, _connection) = tokio::join!(accept, dial(&client, url.clone()));
+		}
+	}
+}

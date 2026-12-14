@@ -569,6 +569,50 @@ fn client_auth_is_off_until_configured() {
 	assert!(matches!(require.client_auth(provider), Err(Error::RequireRoots)));
 }
 
+#[test]
+fn any_client_cert_requires_proof_of_the_leaf_key() {
+	let listen = Listen {
+		generate: vec!["localhost".into()],
+		any_client_cert: true,
+		..Default::default()
+	};
+	let server = listen.load().unwrap().config(Vec::new()).unwrap();
+	let identity = Identity::generate(["client"]).unwrap();
+	let mut client = Connect {
+		insecure: Some(true),
+		identity: Some(identity.clone()),
+		..Default::default()
+	}
+	.build()
+	.unwrap();
+	handshake_kinds(Arc::new(client.clone()), server.clone()).unwrap();
+	// Bypass the normal key-pair check to present the same leaf with a different signer.
+	let other = Identity::generate(["other"]).unwrap();
+	let mismatched = rustls::sign::CertifiedKey::new(identity.key.rustls.cert.clone(), other.key.rustls.key.clone());
+	client.client_auth_cert_resolver = Arc::new(IdentityResolver(Arc::new(mismatched)));
+	assert!(handshake_kinds(Arc::new(client), server).is_err());
+}
+
+#[test]
+fn any_client_cert_rejects_rooted_policy() {
+	let mut listen = Listen {
+		any_client_cert: true,
+		..Default::default()
+	};
+	assert!(listen.configured());
+	listen.require = true;
+	assert!(matches!(
+		listen.client_auth(crypto::provider()),
+		Err(Error::ConflictingClientRoots)
+	));
+	listen.require = false;
+	listen.root.push("ca.pem".into());
+	assert!(matches!(
+		listen.client_auth(crypto::provider()),
+		Err(Error::ConflictingClientRoots)
+	));
+}
+
 /// A plain-TLS embedder receives a working config from the shared identity.
 #[test]
 fn served_config_handshakes() {

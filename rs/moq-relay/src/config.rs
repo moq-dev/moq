@@ -28,6 +28,9 @@ pub struct Config {
 	pub limits: crate::limits::Config,
 
 	/// The QUIC/TLS configuration for the server.
+	///
+	/// With `tls.any_client_cert`, use embedded admissions and authorize only
+	/// the fingerprint. Client names and issuers are untrusted.
 	#[usage(flatten)]
 	#[serde(default)]
 	pub listen: moq_tokio::listen::Config,
@@ -386,6 +389,7 @@ impl Config {
 struct Programmatic {
 	identity: Option<moq_tokio::tls::Identity>,
 	connect_identity: Option<moq_tokio::tls::Identity>,
+	any_client_cert: bool,
 	require: bool,
 	resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
 	https_resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
@@ -406,6 +410,7 @@ impl Programmatic {
 		Self {
 			identity: tls.identity.clone(),
 			connect_identity: config.connect.tls.identity.clone(),
+			any_client_cert: tls.any_client_cert,
 			require: tls.require,
 			resolver: tls.resolver.clone(),
 			https_resolver: config.web.https.resolver.clone(),
@@ -426,6 +431,7 @@ impl Programmatic {
 	fn restore(self, config: &mut Config) {
 		let tls = &mut config.listen.tls;
 		tls.identity = self.identity;
+		tls.any_client_cert = self.any_client_cert;
 		tls.require = self.require;
 		tls.resolver = self.resolver;
 		config.web.https.resolver = self.https_resolver;
@@ -516,6 +522,12 @@ impl Config {
 		self.cluster.check_dials()?;
 		self.cluster.listen.check()?;
 		self.check_lan()?;
+		// External auth treats a presented certificate as CA-verified. Only the
+		// embedder knows to authorize these clients by fingerprint alone.
+		anyhow::ensure!(
+			!self.listen.tls.any_client_cert || self.auth.is_empty(),
+			"listen.tls.any_client_cert requires embedded admission without an auth source"
+		);
 
 		self.quic
 			.max_streams
@@ -1610,6 +1622,15 @@ max_streams = 64
 		assert_eq!(config.source("auth.url"), Some("--auth-url"));
 	}
 
+	#[test]
+	fn any_client_cert_needs_embedded_admission() {
+		let mut config = Config::default();
+		config.listen.tls.any_client_cert = true;
+		assert!(config.clone().resolve().is_ok());
+		config.auth.url = Some("http://localhost/".parse().unwrap());
+		assert!(config.resolve().is_err());
+	}
+
 	/// Merging a file keeps the TLS settings an embedder set programmatically, which
 	/// the file's TOML round trip would otherwise reset.
 	#[test]
@@ -1625,6 +1646,7 @@ max_streams = 64
 		config.listen.tls.identity = Some(identity.clone());
 		let outbound = moq_tokio::tls::Identity::generate(["peer.test"]).unwrap();
 		config.connect.tls.identity = Some(outbound.clone());
+		config.listen.tls.any_client_cert = true;
 		config.listen.tls.require = true;
 		config.listen.tls.resolver = Some(resolver.clone());
 		config.web.https.resolver = Some(resolver.clone());
@@ -1644,6 +1666,7 @@ max_streams = 64
 			tls.identity.as_ref().map(|identity| identity.fingerprint()),
 			Some(identity.fingerprint())
 		);
+		assert!(tls.any_client_cert);
 		assert!(tls.require);
 		assert!(tls.resolver.as_ref().is_some_and(|kept| Arc::ptr_eq(kept, &resolver)));
 		let https = config.web.https.resolver.as_ref();

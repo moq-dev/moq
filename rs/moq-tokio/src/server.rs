@@ -334,10 +334,10 @@ impl Server {
 
 		// The QUIC backend and a `tls://` listener verify client certificates; the
 		// other qmux listeners (plaintext tcp/unix/websocket) never ask for one, so a
-		// server with neither would ignore the CA. A caller opening
+		// server with neither would ignore client authentication. A caller opening
 		// only the streams owns QUIC elsewhere.
 		let tcp_tls = build_streams && config.tcp.bind.is_some() && config.tcp.tls == Some(true);
-		let client_auth = !config.tls.root.is_empty();
+		let client_auth = !config.tls.root.is_empty() || config.tls.any_client_cert;
 		if parts.quic() && !build_quic && !tcp_tls && client_auth {
 			return Err(Error::MtlsUnsupported);
 		}
@@ -1202,7 +1202,7 @@ pub(crate) struct Incoming {
 	/// `tls://`, the CONNECT authority on WebTransport. `None` on the plaintext stream
 	/// bindings.
 	pub authority: Option<String>,
-	/// The peer's validated mTLS identity, captured at the transport handshake (before
+	/// The peer's mTLS identity, captured at the transport handshake (before
 	/// the MoQ SETUP), when the backend supports it.
 	pub identity: Option<crate::tls::PeerIdentity>,
 	/// When the whole accept must finish; see [`moq_net::Server::deadline`].
@@ -1430,8 +1430,8 @@ impl Request {
 	}
 
 	/// Assign the Node ID this peer's routes are attributed to; see
-	/// [`moq_net::server::Handshake::with_peer_node`]. Derive it from [`Self::peer_identity`],
-	/// never from something coarser.
+	/// [`moq_net::server::Handshake::with_peer_node`]. Derive it from the authorized
+	/// [fingerprint](crate::tls::PeerIdentity::fingerprint) of [`Self::peer_identity`].
 	pub fn with_peer_node(mut self, node: moq_net::NodeId) -> Self {
 		*self.handshake = (*self.handshake).with_peer_node(node);
 		self
@@ -1691,13 +1691,11 @@ impl Request {
 		self.handshake.token()
 	}
 
-	/// The client certificate chain the peer presented, if any, validated
-	/// against a configured [`crate::tls::Listen::root`] during the handshake.
+	/// The client certificate chain presented during the QUIC or `tls://` handshake, if any.
 	///
-	/// Captured at the transport handshake (before the SETUP). The QUIC backend and the
-	/// `tls://` TCP listener support mTLS; other transports always return `None`. Use it to grant
-	/// elevated access or to close the session once the certificate expires (see
-	/// [`crate::tls::PeerIdentity::expiry`]).
+	/// With [`crate::tls::Listen::root`], TLS validates the chain against the configured CAs.
+	/// With [`crate::tls::Listen::any_client_cert`], only possession of the leaf key is proven.
+	/// Check the fingerprint before granting access. Anyone can claim a name or issuer.
 	pub fn peer_identity(&self) -> Option<crate::tls::PeerIdentity> {
 		self.incoming.identity.clone()
 	}
