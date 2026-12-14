@@ -795,8 +795,10 @@ impl Relay {
 				if idle {
 					return std::future::pending().await;
 				}
+				// Keep the large accept loop out of the select! poll frame on the Windows main
+				// stack. One allocation covers the listener's lifetime.
 				let served = tokio::select! {
-					res = serve_listening(server, cluster, auth, shutdown, sessions) => Some(res),
+					res = Box::pin(serve_listening(server, cluster, auth, shutdown, sessions)) => Some(res),
 					true = handed_set(&mut handed) => None,
 				};
 				match served {

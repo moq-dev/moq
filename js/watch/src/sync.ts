@@ -42,9 +42,10 @@ export type SyncInput = {
 	 * finite, so worst case the audio ring drops its oldest samples rather than exhausting memory.
 	 * With a nonzero lookahead, the first video
 	 * frame is a poster until every enabled media track holds the resolved delay; `lookahead` is
-	 * the most held ahead, not the amount required to start. Media subscriptions then join
+	 * the most held ahead, not the amount required to start. Cold subscriptions then join
 	 * `delay + lookahead` behind the newest frame and ask for their groups oldest first, where live
 	 * playback joins `delay` behind it and asks newest first to skip a backlog after a stall.
+	 * Buffered video switches seek to the playhead when the replacement track is timed.
 	 */
 	lookahead: Getter<Duration>;
 

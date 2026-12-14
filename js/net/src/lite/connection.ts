@@ -463,7 +463,7 @@ export class Connection implements Session {
 		return announce.list(this.#subscriber.routes(prefix, options));
 	}
 
-	/** Every route change at or beneath `prefix`, for code that forwards routes. @internal */
+	/** Coalesced route changes at or beneath `prefix`, for code that forwards routes. @internal */
 	routes(prefix?: Path.Valid, options?: announce.RouteOptions): announce.Routes {
 		return this.#subscriber.routes(prefix, options);
 	}

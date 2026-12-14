@@ -293,6 +293,12 @@ pub(crate) fn understood(id: u64) -> bool {
 /// within the [`MAX_PROPERTIES`] a message may carry.
 pub(crate) const MAX_FORWARDED: usize = MAX_PROPERTIES as usize - UNDERSTOOD.len();
 
+/// Leave room for SUBSCRIBE_OK's alias, parameter count, LARGEST_OBJECT key, length
+/// and two IDs (TRACK_STATUS_OK omits the alias), plus a key and integer per restatement.
+/// All drafts use the same varints. Inserting keys can only shrink existing deltas.
+pub(crate) const MAX_FORWARDED_BYTES: usize =
+	super::message::MAX_CONTROL_MESSAGE_SIZE - (6 + 2 * UNDERSTOOD.len()) * crate::coding::varint::MAX_LEN;
+
 /// Check a Track Properties' Immutable Properties `block` from a `version` publisher, as
 /// [`Properties::decode`] does.
 pub(crate) fn check_immutable(block: &[u8], version: Version) -> Result<(), DecodeError> {
@@ -371,7 +377,7 @@ impl TrackProperties {
 		if self.values.len() > MAX_FORWARDED {
 			return Some(Refused::Unsupported);
 		}
-		// Nor could a relay hop carry them in one message.
+		// They must fit both a relay hop and the replies it serves.
 		if !crate::lite::ietf::fits(self) {
 			return Some(Refused::Unsupported);
 		}

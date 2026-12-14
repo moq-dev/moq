@@ -173,6 +173,12 @@ class GroupState {
 		this.start = start;
 	}
 
+	discard(): void {
+		this.cacheBytes = 0;
+		this.flate = undefined;
+		this.frames.set(new Queue());
+	}
+
 	get pendingHeader() {
 		if (!this.flate || this.closed.peek() !== undefined) return undefined;
 		const open = this.open.peek();
@@ -1040,10 +1046,9 @@ export class Producer {
 	}
 
 	/**
-	 * Gives the group up for now, as dropping a Rust `group::Producer` unfinished does: readers that
-	 * have not drained it end with `StreamCode.Cancel`, and the track lets it go as it would an
-	 * evicted group, so a reader that still wants it asks a fill for it again, though an end declared
-	 * above it settles clean only once the group is created again whole, skipped, or dropped. A no-op
+	 * Gives the group up for now. Readers can drain buffered frames before they end with
+	 * `StreamCode.Cancel`. The track releases the group so a reader can request it again. A declared
+	 * end above it settles cleanly only once the group is recreated whole, skipped, or dropped. A no-op
 	 * once the group finished, aborted, or skipped. Mirrors the Rust `group::Producer::abort`.
 	 */
 	abort(): void {
@@ -1051,7 +1056,7 @@ export class Producer {
 	}
 
 	/**
-	 * Declares that the group will never exist: readers that have not drained it end with
+	 * Declares that the group will never exist. Unread frames are discarded, readers end with
 	 * `StreamCode.Skip`, and its track records the key skipped for good, refusing to create it again,
 	 * which a relay forwards. A no-op once the group finished, aborted, or skipped. Mirrors the Rust
 	 * `group::Producer::skip`.
@@ -1070,7 +1075,8 @@ export class Producer {
 			outcome ??= new Error("group finished while a frame was being written");
 			if (open.kind === "plain") cut = open.frame;
 		}
-		const held = outcome !== null && this.#holds > 0;
+		const skipped = outcome instanceof StreamError && outcome.code === StreamCode.Skip;
+		const held = !skipped && outcome !== null && this.#holds > 0;
 		// A held copy's duplicate continues each mirror from the frame it reached, so a mirror
 		// drops the frame cut short before its reader takes it. One whose reader took it lost it.
 		if (held && cut) {
@@ -1086,6 +1092,12 @@ export class Producer {
 		}
 		cut?.done.set(outcome);
 		this.#state.flate?.finish();
+		if (skipped) {
+			// A skip retracts the prefix too, including on a copy held for recovery.
+			this.#starts = new Queue();
+			this.#state.discard();
+			for (const mirror of this.#mirrors?.keys() ?? []) mirror.discard();
+		}
 		this.#state.closed.set(outcome);
 
 		if (!held) this.#failHeld();

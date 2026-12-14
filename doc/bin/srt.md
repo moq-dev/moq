@@ -52,10 +52,12 @@ passthrough mode.
 moq --connect https://relay.example.com/anon --broadcast event.hang import srt --listen '[::]:9000' --program all
 ```
 
-`--latency` (default 500 ms) sets the SRT receive buffer and doubles as the
-export's delay, like `export ts --delay` in the [CLI](/bin/cli#export), but no
-less than that flag's 1 s default: the send-ahead that fills a receiver's
-buffers comes out of the delay. A frame arriving later than that is dropped. A `--connect` URL needs a
+SRT export uses the larger of `--latency` (default 500 ms) and the receiver's
+requested latency, with a 1 s minimum like [`export ts --delay`](/bin/cli#export).
+To reduce delay, check both settings. The muxer uses part of this delay to fill
+the receiver's buffers and drops late frames.
+
+A `--connect` URL needs a
 `streamid` query or a path; a listener bridges one `--broadcast` and ignores
 the stream id it is offered. The library is [`moq-srt`](https://docs.rs/moq-srt).
 

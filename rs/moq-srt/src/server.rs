@@ -76,9 +76,8 @@ const DEFAULT_LATENCY: Duration = Duration::from_millis(500);
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Config {
-	/// SRT receive latency, negotiated at handshake time: the buffer that trades delay
-	/// for loss recovery. 500 ms by default. It doubles as the MPEG-TS egress delay,
-	/// for a [`Play`] or a client's publish, but no less than a second.
+	/// Requested SRT latency in both directions, 500 ms by default. The larger of this
+	/// and the peer's receive latency sets the MPEG-TS export delay, with a one-second floor.
 	pub latency: Duration,
 }
 
@@ -215,9 +214,6 @@ async fn record(mut reports: impl Stream<Item = SocketStatistics> + Unpin, wire:
 /// caller can authorize (and pick the broadcast path) before any media flows.
 pub struct Server {
 	listener: Listener,
-	/// The configured SRT receive latency, reused as the egress delay (at least a
-	/// second) on each [`Play`] (see [`crate::ts::Subscriber::new`]).
-	latency: Duration,
 }
 
 impl Server {
@@ -226,7 +222,7 @@ impl Server {
 	pub async fn bind(addr: SocketAddr, config: Config) -> Result<Self> {
 		let Config { latency } = config;
 		let listener = Listener::bind(addr, options(latency)).await?;
-		Ok(Self { listener, latency })
+		Ok(Self { listener })
 	}
 
 	/// The address the listener is bound to, with any `:0` port resolved.
@@ -257,7 +253,6 @@ impl Server {
 				resource,
 				stream_id,
 				peer,
-				latency: self.latency,
 			};
 
 			// `m=request` reads a broadcast out; everything else publishes one in.
@@ -282,8 +277,6 @@ struct Pending {
 	/// fields out of it (e.g. a token in `u=` or a custom key).
 	stream_id: Option<String>,
 	peer: SocketAddr,
-	/// The SRT receive latency, reused as the egress delay (at least a second) on a play.
-	latency: Duration,
 }
 
 impl Pending {
@@ -499,12 +492,11 @@ impl Play {
 	/// [`Error::Refused`](crate::Error::Refused) when its encryption does not match. Then [`Played::serve`] the
 	/// session, or drop the handle to close it.
 	pub async fn handshake(self, passphrase: Option<&Passphrase>) -> Result<Played> {
-		let (peer, latency) = (self.0.peer, self.0.latency);
+		let peer = self.0.peer;
 		let socket = self.0.accept(passphrase, MediaDirection::Send).await?;
 		Ok(Played {
 			socket,
 			peer,
-			latency,
 			encrypted: passphrase.is_some(),
 		})
 	}
@@ -529,8 +521,6 @@ impl Play {
 pub struct Played {
 	socket: Connection,
 	peer: SocketAddr,
-	/// The SRT receive latency, reused as the egress delay (at least a second).
-	latency: Duration,
 	encrypted: bool,
 }
 
@@ -547,14 +537,13 @@ impl Played {
 		let Self {
 			socket,
 			peer,
-			latency,
 			encrypted,
 		} = self;
 		let tracking = track(&socket, export.wire.clone());
 		let send_latency = socket.settings().send_tsbpd_latency;
 		tracing::info!(%peer, path = %export.broadcast, ?send_latency, encrypted, "SRT play accepted");
 		let options = crate::ts::Options {
-			latency,
+			latency: send_latency,
 			follow: export.follow,
 			stitch: export.stitch,
 		};

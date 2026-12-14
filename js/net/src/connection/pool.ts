@@ -401,15 +401,15 @@ export class Connection {
 
 	/**
 	 * Subscribe to broadcast announcements at or beneath `prefix`, spanning reconnects
-	 * and URL switches: a switch retracts everything from
-	 * the old relay's origin, then the new one's arrivals stream in.
+	 * and URL switches. For each path, a switch retracts the old relay's announcement
+	 * before reporting the new one's.
 	 */
 	announced(prefix: Path.Valid = Path.empty(), options?: Announce.Options): Announce.Consumer {
 		return list(this.routes(prefix, options));
 	}
 
 	/**
-	 * Every route change at or beneath `prefix`, spanning reconnects like {@link announced}.
+	 * Coalesced route changes at or beneath `prefix`, spanning reconnects like {@link announced}.
 	 *
 	 * @internal
 	 */

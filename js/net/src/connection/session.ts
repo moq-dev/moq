@@ -67,7 +67,7 @@ export interface Session {
 	 */
 	announced(prefix?: Path.Valid, options?: announce.Options): announce.Consumer;
 
-	/** Every route change at or beneath `prefix`, for code that forwards routes. @internal */
+	/** Coalesced route changes at or beneath `prefix`, for code that forwards routes. @internal */
 	routes(prefix?: Path.Valid, options?: RouteOptions): Routes;
 
 	/**

@@ -30,7 +30,8 @@ pub struct Args {
 	#[usage(long, env = "MOQ_SRT_PASSPHRASE")]
 	pub passphrase: Option<Passphrase>,
 
-	/// SRT receive latency: the buffering delay traded for loss-recovery headroom.
+	/// Requested SRT latency in both directions. Export uses the larger of this and
+	/// the receiver's requested latency, with a one-second minimum.
 	#[usage(long, default = "500ms")]
 	pub latency: moq_tokio::cli::Duration,
 }

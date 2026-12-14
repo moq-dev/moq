@@ -37,8 +37,7 @@ pub struct Client {
 	publish: StreamId,
 	/// The stream id [`pull`](Self::pull) sends.
 	request: StreamId,
-	/// The SRT receive latency, which [`publish`](Self::publish) also uses as the MPEG-TS
-	/// release delay, but no less than a second.
+	/// The latency to request when dialing.
 	latency: Duration,
 }
 
@@ -72,7 +71,7 @@ impl Client {
 		let socket = self.call(Mode::Publish, export.passphrase.as_ref()).await?;
 		let tracking = track(&socket, export.wire.clone());
 		let options = crate::ts::Options {
-			latency: self.latency,
+			latency: socket.settings().send_tsbpd_latency,
 			follow: export.follow,
 			stitch: export.stitch,
 		};
