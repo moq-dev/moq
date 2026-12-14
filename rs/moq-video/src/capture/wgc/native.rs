@@ -48,7 +48,7 @@ const WINDOW_POLL: Duration = Duration::from_millis(250);
 
 pub(in crate::capture) async fn open(config: &Config) -> Result<Stream, Error> {
 	let rate = framerate(config);
-	let chan = FrameChannel::repeating(interval(rate));
+	let chan = FrameChannel::repeating(rate.interval());
 	let signal = Arc::new(Signal::default());
 	let label = config.source.label();
 	let handle = std::thread::Builder::new()
@@ -103,10 +103,6 @@ fn scaled(config: &Config, native: Size) -> Option<Size> {
 		config.width.map_or(native.width, |width| width.max(2)),
 		config.height.map_or(native.height, |height| height.max(2)),
 	))
-}
-
-fn interval(rate: FrameRate) -> Duration {
-	Duration::from_nanos(1_000_000_000 * u64::from(rate.denominator()) / u64::from(rate.numerator()))
 }
 
 struct Guard {
@@ -314,10 +310,12 @@ impl Capture {
 			.StartCapture()
 			.map_err(|e| error("start WGC", e))?;
 		let mut startup = Startup::new(Instant::now());
-		let interval = interval(framerate(config));
+		let interval = framerate(config).interval();
 		let mut opened = None;
 		let mut settle = None;
 		let mut pending: Option<Captured> = None;
+		// Limit GPU conversions even when the desktop changes every refresh.
+		// The channel enforces delivery spacing across both changes and repeats.
 		let mut pace = Pace::new(interval, Instant::now());
 		loop {
 			let resize_deadline = settle.as_ref().and_then(Settle::deadline);

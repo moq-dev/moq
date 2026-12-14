@@ -1,4 +1,4 @@
-//! An endpoint for the [QUIC Interop Runner](https://github.com/quic-interop/quic-interop-runner),
+//! An endpoint for the [QUIC interop tests](https://github.com/moq-dev/moq/tree/main/test/quic-interop),
 //! serving and fetching files over `hq-interop` (HTTP/0.9) on [`moq_tokio::quic::driver`].
 //!
 //! The runner's container sets `ROLE`, `TESTCASE`, `REQUESTS`, and `SSLKEYLOGFILE`, mounts the

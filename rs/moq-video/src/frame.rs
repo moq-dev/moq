@@ -916,14 +916,17 @@ impl I420 {
 	/// The bring-your-own-pixels entry point for an image you rendered or decoded
 	/// yourself: wrap the result in [`Surface::I420`] and a [`Frame`] to encode it.
 	/// `stride` is the source row pitch in bytes, at least `width * 3`, so a
-	/// buffer with padded rows (a GPU readback) converts in place. `rgb` must
+	/// GPU readback can keep its row padding. `rgb` must
 	/// hold `stride * height` bytes, padding of the last row included. Both
 	/// dimensions must be even and non-zero, so a caller rendering at an odd
 	/// size (a resizable window) crops or pads to an even one first.
 	///
-	/// `color`'s matrix and range pick the conversion and the whole value labels
-	/// the result, which an encoder writes into the bitstream, so the samples and
-	/// their label cannot disagree. [`Color::infer`] picks the matrix by
+	/// The matrix and range in `color` determine the conversion. The frame carries
+	/// the full color label. If it differs from [`Color::infer`] for the encoder
+	/// size, set [`Config::color`](crate::encode::Config::color) to `Some(color)`
+	/// before opening the encoder or encoding fails with [`Error::ColorMismatch`].
+	///
+	/// [`Color::infer`] picks the matrix by
 	/// resolution, as [`Surface::rgba`] does, but labels standard-definition
 	/// frames with BT.601 primaries. sRGB content has BT.709 primaries at any
 	/// size, so pass [`Color::BT709`] for it, or

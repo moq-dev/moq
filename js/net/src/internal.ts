@@ -1048,15 +1048,19 @@ interface Hooks {
 	/** The next datagram with the key a legacy hop delivered it under, if one did. */
 	recvDatagramWire: (
 		consumer: datagram.Consumer,
-	) => Promise<{ datagram: datagram.Datagram; wire?: bigint } | undefined>;
+	) => Promise<{ datagram: datagram.Datagram; wire?: bigint; written: Instant } | undefined>;
+	/** Recheck a dequeued datagram on its track's clock after transport backpressure. */
+	datagramExpired: (consumer: datagram.Consumer, entry: { written: Instant }) => boolean;
 	/** Follow this consumer's subscriber priority for transport scheduling. */
 	datagramPriority: (consumer: datagram.Consumer) => Getter<number>;
 	/** Forward data carried by an existing stream without contributing another subscription's demand. */
 	observeDatagrams: (producer: datagram.Producer) => datagram.Consumer;
 	/** A track producer whose info waits on a request's acceptance or the wire, which only {@link Producer.accept} commits. */
-	pendingTrack: (name: string) => Producer;
+	pendingTrack: (name: string, broadcastClosed?: GetPromise<null>) => Producer;
 	/** A datagram producer awaiting a request's acceptance, which only {@link datagram.Request.accept} completes. */
 	pendingDatagrams: (name: string) => datagram.Producer;
+	/** Associate a datagram producer with the broadcast whose closure makes it unroutable. */
+	bindDatagrams: (producer: datagram.Producer, broadcastClosed: GetPromise<null>) => void;
 	/** Settles once this consumer is closed, the end of whatever request it serves. */
 	datagramClosed: (consumer: datagram.Consumer) => GetPromise<Error | null>;
 	/** Whether two consumers read the same datagram track. */

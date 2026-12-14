@@ -2,7 +2,7 @@
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { relative, resolve } from "node:path";
-import { changedPins, keepEvidence } from "./remeasure";
+import { changedPins, keepEvidence, remeasure } from "./remeasure";
 
 test("only packages pinned by a break trigger measurement", () => {
 	const breaks = { draft: { releases: { cli: "1", relay: "2" } } };
@@ -122,40 +122,31 @@ test("later publications update one PR and request landing on its new head", asy
 test("generated PR preserves the resolver report and credits the workflow", () => {
 	mkdirSync(".tmp", { recursive: true });
 	const directory = mkdtempSync(resolve(".tmp/remeasure-test-"));
-	const script = resolve("sh/gh/remeasure.ts");
 	const report =
 		"draft: still fails in 1 of 2 cells; re-pinned\n  session/lite-07/current/released\nold: no longer fails in 3 cells; deleted\n";
 	try {
 		mkdirSync(`${directory}/test/interop/compat`, { recursive: true });
-		mkdirSync(`${directory}/bin`);
-		writeFileSync(
-			`${directory}/test/interop/compat/planned-breaks.json`,
-			JSON.stringify({ draft: { releases: { cli: "1" } } }),
-		);
-		writeFileSync(`${directory}/bin/bun`, `#!/bin/sh\nprintf '{"cli":"2"}\\n' > "$3"\n`, { mode: 0o755 });
-		writeFileSync(
-			`${directory}/bin/just`,
-			`#!/bin/sh
-cat > "$REMEASURE_REPORT" <<'REPORT'
-${report}REPORT
-printf '{}\\n' > test/interop/compat/planned-breaks.json
-`,
-			{ mode: 0o755 },
-		);
-		const result = Bun.spawnSync([process.execPath, script], {
-			cwd: directory,
-			env: {
-				...process.env,
-				PATH: `${directory}/bin:${process.env.PATH}`,
+		const pins = `${directory}/test/interop/compat/planned-breaks.json`;
+		writeFileSync(pins, JSON.stringify({ draft: { releases: { cli: "1" } } }));
+		remeasure(
+			directory,
+			{
 				GITHUB_ACTIONS: "true",
 				GITHUB_SERVER_URL: "https://github.com",
 				GITHUB_REPOSITORY: "moq-dev/moq",
 				GITHUB_RUN_ID: "123",
 				GITHUB_OUTPUT: `${directory}/output`,
-				REMEASURE_FORCE: "",
 			},
-		});
-		expect(result.exitCode).toBe(0);
+			(command, args, env) => {
+				if (command === "bun") {
+					writeFileSync(args[2], '{"cli":"2"}');
+					return;
+				}
+				expect([command, ...args]).toEqual(["just", "test", "wire-compat", "--remeasure"]);
+				writeFileSync(env.REMEASURE_REPORT, report);
+				writeFileSync(pins, "{}");
+			},
+		);
 		const body = readFileSync(`${directory}/.tmp/remeasure/body.md`, "utf8");
 		expect(body).toContain(report.trimEnd());
 		expect(body).toContain("https://github.com/moq-dev/moq/actions/runs/123");
@@ -177,24 +168,21 @@ test("a failed measurement still uploads its logs and none of its binaries", asy
 	const directory = mkdtempSync(resolve(".tmp/remeasure-test-"));
 	try {
 		mkdirSync(`${directory}/test/interop/compat`, { recursive: true });
-		mkdirSync(`${directory}/bin`);
 		writeFileSync(`${directory}/test/interop/compat/planned-breaks.json`, "{}");
-		writeFileSync(`${directory}/bin/bun`, `#!/bin/sh\nprintf '{}\\n' > "$3"\n`, { mode: 0o755 });
-		writeFileSync(
-			`${directory}/bin/just`,
-			`#!/bin/sh
-mkdir -p "$HARNESS_RUNS/interop-x/bin"
-echo failed > "$HARNESS_RUNS/interop-x/sub.log"
-echo binary > "$HARNESS_RUNS/interop-x/bin/moq"
-exit 1
-`,
-			{ mode: 0o755 },
-		);
-		const result = Bun.spawnSync([process.execPath, resolve("sh/gh/remeasure.ts")], {
-			cwd: directory,
-			env: { ...process.env, PATH: `${directory}/bin:${process.env.PATH}`, REMEASURE_FORCE: "1" },
-		});
-		expect(result.exitCode).not.toBe(0);
+		const failure = new Error("measurement failed");
+		expect(() =>
+			remeasure(directory, { REMEASURE_FORCE: "1" }, (command, args, env) => {
+				if (command === "bun") {
+					writeFileSync(args[2], "{}");
+					return;
+				}
+				const run = `${env.HARNESS_RUNS}/interop-x`;
+				mkdirSync(`${run}/bin`, { recursive: true });
+				writeFileSync(`${run}/sub.log`, "failed\n");
+				writeFileSync(`${run}/bin/moq`, "binary");
+				throw failure;
+			}),
+		).toThrow(failure);
 		expect(readFileSync(`${directory}/.tmp/remeasure/logs/interop-x/sub.log`, "utf8")).toBe("failed\n");
 		expect(existsSync(`${directory}/.tmp/remeasure/logs/interop-x/bin`)).toBe(false);
 		expect(existsSync(`${directory}/.tmp/remeasure-runs`)).toBe(false);

@@ -269,6 +269,16 @@ impl crate::catalog::Entry for AudioConfig {
 		if self.channel_count == 0 {
 			return Err(crate::Error::Zero("numberOfChannels"));
 		}
+		if self.codec == AudioCodec::Pcm {
+			if self.description.is_some() {
+				return Err(crate::Error::InvalidCodec);
+			}
+			if let Some(bitrate) = self.bitrate
+				&& u128::from(bitrate) != u128::from(self.sample_rate) * u128::from(self.channel_count) * 32
+			{
+				return Err(crate::Error::InvalidCodec);
+			}
+		}
 		if let Some(layout) = &self.layout {
 			layout.check(self.channel_count)?;
 		}

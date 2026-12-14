@@ -1,6 +1,6 @@
 # @moq/msf
 
-Zod schemas and helpers for the [MSF (MOQT Streaming Format)](https://datatracker.ietf.org/doc/draft-ietf-moq-streaming-format/) catalog.
+Zod schemas and helpers for the [MSF (MOQT Streaming Format)](https://datatracker.ietf.org/doc/draft-ietf-moq-msf/) catalog.
 
 This package provides types for decoding the MSF catalog track delivered over `moq-lite`. It is consumed by `@moq/watch` when the player is configured with `catalogFormat: "msf"`.
 
@@ -15,7 +15,7 @@ npm add @moq/msf
 ```typescript
 import * as Msf from "@moq/msf";
 
-// Fetch and decode a catalog from a moq-lite track
+// Read one catalog update from an ordered track reader (Moq.Track.Ordered).
 const catalog = await Msf.fetch(track);
 if (catalog) {
 	for (const t of catalog.tracks) {

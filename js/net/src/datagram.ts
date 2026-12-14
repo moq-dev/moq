@@ -69,7 +69,7 @@ function cost(stored: Stored): number {
 	return stored.datagram.payload.byteLength + ENTRY_COST;
 }
 
-function expired(stored: Stored, at: Instant): boolean {
+function expired(stored: Pick<Stored, "written">, at: Instant): boolean {
 	return at.since(stored.written).gt(MAX_AGE);
 }
 
@@ -158,6 +158,7 @@ export class Producer {
 	/** The track's name within its broadcast. */
 	readonly name: string;
 	#state = new State();
+	#broadcastClosed?: GetPromise<null>;
 
 	/** A track named `name` with these publisher properties; an omitted one takes its default. */
 	constructor(name: string, properties: Partial<Info>) {
@@ -168,6 +169,9 @@ export class Producer {
 
 	static {
 		hooks.pendingDatagrams = (name) => new Producer(name, PENDING);
+		hooks.bindDatagrams = (producer, broadcastClosed) => {
+			producer.#broadcastClosed = broadcastClosed;
+		};
 		accept = (producer, properties) => producer.#accept(properties);
 		push = (state, datagram, wire) => {
 			const closed = state.closed.peek();
@@ -257,13 +261,12 @@ export class Producer {
 	}
 
 	/**
-	 * Release this producer, discarding buffered datagrams unless it finished: consumers then end
-	 * with a `Cancel` {@link StreamError}. Idempotent. Mirrors a dropped Rust `datagram::Producer`.
+	 * Release this producer. Unless it finished, discard buffered datagrams and end reads
+	 * with an `Unroutable` {@link StreamError} if the broadcast closed first, or `Cancel` otherwise.
 	 */
 	close(): void {
-		this.#state.end(
-			new StreamError(StreamCode.Cancel, { message: `datagram track ${this.name} closed without finish` }),
-		);
+		const code = this.#broadcastClosed?.peek() === null ? StreamCode.Unroutable : StreamCode.Cancel;
+		this.#state.end(new StreamError(code, { message: `datagram track ${this.name} closed without finish` }));
 	}
 }
 
@@ -329,6 +332,7 @@ export class Consumer {
 	static {
 		consume = (name, state, cursor, priority) => new Consumer(name, state, cursor, priority);
 		hooks.recvDatagramWire = (consumer) => consumer.#next();
+		hooks.datagramExpired = (consumer, entry) => expired(entry, consumer.#state.clock.now());
 		hooks.datagramPriority = (consumer) => consumer.#priority;
 		hooks.datagramClosed = (consumer) => consumer.#closed;
 		hooks.datagramSameTrack = (a, b) => a.#state === b.#state;
@@ -368,7 +372,7 @@ export class Consumer {
 		return (await this.#next())?.datagram;
 	}
 
-	async #next(): Promise<Pick<Stored, "datagram" | "wire"> | undefined> {
+	async #next(): Promise<Pick<Stored, "datagram" | "wire" | "written"> | undefined> {
 		for (;;) {
 			const local = this.#closed.peek();
 			if (local !== undefined) {
@@ -398,7 +402,11 @@ export class Consumer {
 				// The buffered entry is shared by every reader and charged to the byte bound, so
 				// each reader gets its own envelope and payload to change as it likes.
 				const { timestamp, payload } = stored.datagram;
-				return { datagram: { timestamp, payload: payload.slice() }, wire: stored.wire };
+				return {
+					datagram: { timestamp, payload: payload.slice() },
+					wire: stored.wire,
+					written: stored.written,
+				};
 			}
 			if (closed !== undefined) return;
 			await Signal.race(state.changed, state.closed, this.#closed);

@@ -533,10 +533,12 @@ export class Routed {
 		for (const [key, next] of now) {
 			const was = prev.get(key);
 			if (was && routesEqual(was, next)) continue;
-			const restart = !!was && (was.identity !== next.identity || was.epoch !== next.epoch);
-			const kind = !was ? "start" : restart ? "restart" : "update";
-			console.debug(`announced: broadcast=${path} ${kind} identity=${next.identity}`);
-			announced.append({ prefix: path, kind, route: next });
+			const event: announce.RouteEvent =
+				was && (was.identity !== next.identity || was.epoch !== next.epoch)
+					? { prefix: path, kind: "restart", route: next, old: was, lost }
+					: { prefix: path, kind: was ? "update" : "start", route: next };
+			console.debug(`announced: broadcast=${path} ${event.kind} identity=${next.identity}`);
+			announced.append(event);
 		}
 		for (const [key, was] of scoped ? [[only, prev.get(only)] as const] : prev) {
 			if (!was || now.has(key)) continue;

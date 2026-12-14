@@ -127,8 +127,11 @@ holding the pixels) and returns `encode::Encoded`s: one whole access unit each,
 carrying the timestamp of the picture it was encoded from and whether it is a
 keyframe, forced by `cut()` or on the join cadence. The timestamp matters for a
 backend that buffers, which hands back an earlier frame's access unit while a
-later one goes in, and for the tail `finish()` drains. Bring your own pixels with
-`Surface::rgba(...)`, or feed a frame straight from capture or `decode`.
+later one goes in, and for the tail `finish()` drains. Feed frames from capture or `decode`, or use
+`Surface::rgba` for tightly packed RGBA. For padded rows or explicit color,
+wrap the result of `I420::from_rgb`, `I420::from_rgba`, or `I420::from_bgra` in
+`Surface::I420`. Set `Config::color` to `Some(color)` before opening the encoder
+if the chosen color differs from `Color::infer` for the encoder size.
 
 Group boundaries are automatic: `Config::join` is the time between join points
 (a keyframe every two seconds by default, rounded to whole frames, and a join of

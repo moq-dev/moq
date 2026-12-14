@@ -110,6 +110,9 @@ pub(super) struct Misses {
 	lapsed: RangeSet<u64>,
 	/// Answered by a fill and cached, not handed out yet.
 	filled: BTreeSet<u64>,
+	/// The span of what `filled` took in since `take_added` last asked, which a ranked
+	/// read has yet to judge.
+	added: Option<ops::RangeInclusive<u64>>,
 	/// What each join's fill answered that a drop poll took in, told to the fill only once a
 	/// read picks it up (see [`Self::pick_up`]).
 	picked: BTreeMap<u64, RangeSet<u64>>,
@@ -138,7 +141,7 @@ pub(super) struct Misses {
 	inbox: Option<Inbox>,
 	/// The track's eviction count this reader last emptied its inbox at.
 	evictions: u64,
-	/// The last key of the highest received stale run above the newest group that this
+	/// The highest key above the newest group in a received stale run that this
 	/// reader cannot trust, as of [`Self::unknown_at`]; see [`Self::unknown`].
 	unknown: Option<u64>,
 	/// The drops revision, budget, and coverage [`Self::unknown`] was found under: while the
@@ -541,7 +544,22 @@ impl Misses {
 	/// Offer `key`, a fill's answer still cached, again: a widened budget owes it once more, or
 	/// a read handed it back unread.
 	pub fn refill(&mut self, key: u64) {
-		self.filled.insert(key);
+		self.fill(key..=key);
+	}
+
+	/// Take `keys`, held in the cache, as answered.
+	fn fill(&mut self, keys: ops::RangeInclusive<u64>) {
+		self.filled.extend(keys.clone());
+		self.added = Some(match self.added.take() {
+			Some(added) => (*added.start()).min(*keys.start())..=(*added.end()).max(*keys.end()),
+			None => keys,
+		});
+	}
+
+	/// The span of the keys answered since the last call, if any were.
+	#[cfg(feature = "async")]
+	pub fn take_added(&mut self) -> Option<ops::RangeInclusive<u64>> {
+		self.added.take()
 	}
 
 	/// Take `key` as handed out, if a fill answered it.
@@ -807,7 +825,7 @@ impl Misses {
 						}
 						for (&key, slot) in state.cache_state().lookup.range(groups) {
 							if slot.serves_end() {
-								self.filled.insert(key);
+								self.fill(key..=key);
 								taken.remove(key..key + 1);
 							}
 						}
@@ -952,7 +970,7 @@ impl Misses {
 		}
 	}
 
-	/// The last key of the highest received stale run above the newest group that `drift`
+	/// The highest key above the newest group in a received stale run that `drift`
 	/// does not settle. While the terms hold and the run it found still stands, only the runs
 	/// changed since are looked at, so a drop costs each reader the runs it touches.
 	fn unknown(&mut self, state: &TrackState, drift: &Drift) -> Option<u64> {
@@ -972,7 +990,11 @@ impl Misses {
 			self.unknown = None;
 			return None;
 		}
-		let unsettled = |run: &ops::Range<u64>, hole| above(run) && !drift.settles(run.start, hole);
+		let unsettled = |run: &ops::Range<u64>, hole| {
+			let end = super::settled_from(&drift.budget, &drift.coverage, run, hole).unwrap_or(run.end);
+			let prefix = run.start..end;
+			(!prefix.is_empty() && above(&prefix)).then(|| end - 1)
+		};
 		let revision = state.cache_state().drops.changes.revision();
 		if self.unknown.is_none()
 			&& self.unknown_at.as_ref().is_some_and(|(seen, budget, coverage)| {
@@ -994,7 +1016,7 @@ impl Misses {
 						.drops
 						.map
 						.get_key_value(&top)
-						.is_some_and(|(run, hole)| unsettled(run, hole))
+						.is_some_and(|(run, hole)| unsettled(run, hole) == Some(top))
 				})
 			});
 		self.unknown = match since {
@@ -1002,9 +1024,7 @@ impl Misses {
 				let mut unknown = self.unknown;
 				for changed in state.cache_state().drops.changes.since(seen) {
 					for (run, hole) in state.cache_state().drops.map.overlapping(&changed) {
-						if unsettled(run, hole) {
-							unknown = unknown.max(Some(run.end - 1));
-						}
+						unknown = unknown.max(unsettled(run, hole));
 					}
 				}
 				unknown
@@ -1016,8 +1036,7 @@ impl Misses {
 				.iter()
 				.rev()
 				.take_while(|(run, _)| above(run))
-				.find(|(run, hole)| !drift.settles(run.start, hole))
-				.map(|(run, _)| run.end - 1),
+				.find_map(|(run, hole)| unsettled(run, hole)),
 		};
 		self.unknown_at = Some((revision, drift.budget.clone(), drift.coverage.clone()));
 		self.unknown
@@ -1461,8 +1480,8 @@ impl Misses {
 			// reaches it: this reader takes it as filled, as it would its own fill's answer,
 			// even while the live feed may still deliver the group, so a warm cache serves
 			// what a cold one fills. A live copy landing later is the same group handed out.
-			for held in backfill(state, run.clone()).iter() {
-				self.filled.extend(held.clone());
+			for held in backfill(state, run.clone()).iter().filter(|held| !held.is_empty()) {
+				self.fill(held.start..=held.end - 1);
 			}
 			for hole in holes(state, run.clone()).into_iter().flat_map(|hole| taken.gaps(hole)) {
 				self.adopt_drops(state, hole.clone(), drift);

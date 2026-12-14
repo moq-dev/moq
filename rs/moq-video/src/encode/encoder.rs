@@ -408,15 +408,13 @@ pub struct Config {
 	/// backend's own floor and no ceiling; see [`Qp`].
 	pub qp: Qp,
 	/// The color space of the input frames, written into the bitstream's VUI so a
-	/// decoder doesn't have to guess. `None` uses [`Color::infer`], which is both
-	/// what the crate's own RGB conversions produce and what a player falls back
-	/// to, so leaving it unset keeps the pixels and the label in agreement.
+	/// decoder doesn't have to guess. `None` uses [`Color::infer`] for the encoder
+	/// size, as [`Surface::rgba`](crate::Surface::rgba) does for its input size.
 	///
-	/// Set it to the first frame's [`Surface::color`](crate::Surface::color)
-	/// when that is known: a decoded or resized frame keeps its source's space,
-	/// which need not be the one this size infers. [`Encoder::encode`] refuses a
-	/// frame labelled differently with [`Error::ColorMismatch`] rather than
-	/// mislabel it.
+	/// Before opening the encoder, set this to the first frame's
+	/// [`Surface::color`](crate::Surface::color) when known. Decoded, resized,
+	/// or explicitly converted frames can carry a different color space.
+	/// [`Encoder::encode`] rejects a mismatched label with [`Error::ColorMismatch`].
 	pub color: Option<Color>,
 	/// Scale frames that arrive at another size to the encoded size, rather than
 	/// refusing them. `None` (the default) refuses them.
@@ -581,10 +579,7 @@ impl Config {
 		Ok(rendition)
 	}
 
-	/// Resolved input color space: explicit override, or the size-based guess
-	/// every player makes for an untagged stream. Backends write this into the
-	/// VUI; the crate's RGB conversions pick the same answer for the same size,
-	/// so the samples match what the bitstream claims.
+	/// The color space backends write into the VUI and expect on input frames.
 	pub(crate) fn resolved_color(&self) -> Color {
 		self.color.unwrap_or_else(|| Color::infer(self.size()))
 	}

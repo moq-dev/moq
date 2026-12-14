@@ -100,8 +100,9 @@ the pipeline runs, whatever ends each session. Before then it reports `failed` a
 error instead of retrying: a first connect that reaches no relay, or a session the relay
 refuses, such as for a rejected token.
 Both elements accept the same connection properties. `connect-version` is a
-comma-separated list, matching the CLI's repeatable `--connect-version`.
-Unknown versions fail startup. Set `connect-idle-timeout=10s` or another duration
+comma-separated list in preference order, matching the CLI's repeatable
+`--connect-version`. Both offer every stable version by default. Unknown
+versions fail startup. Set `connect-idle-timeout=10s` or another duration
 with a unit to use the same idle timeout for QUIC and WebSocket. Use `connect-idle-timeout=none`
 to disable the local timeout. Omit the property to use the transport defaults
 (10 s for QUIC, 30 s for WebSocket). GObject reads it back as a string or null.
@@ -209,10 +210,9 @@ redialed, whatever its code, and a refused redial is retried like any other
 failure. A refused path or catalog, malformed input or catalog, or a catalog its
 publisher ended with an application code posts an error. A media track its
 publisher ended with an application code logs a warning and leaves its pad idle;
-it posts no error. Properties: `url`,
-`broadcast`, `max-delay`, `connect-version` (comma-separated protocol versions to offer, most
-preferred first; every stable version by default), `connect-tls-insecure`,
-`connect-idle-timeout`, `quic-ping-interval`, and `quic-keylog`.
+it posts no error. Set `url` and `broadcast` as for [moqsink](#moqsink).
+Both elements share the connection properties listed there, including
+`connect-websocket-enabled`.
 
 `max-delay` is how many milliseconds (default 1000) a group may trail the live
 edge before every pad skips it. Raise it to ride out a stalled pipeline or a

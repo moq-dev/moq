@@ -339,7 +339,7 @@ impl Rendition {
 /// last frame went out and the transport would drop that unread tail.
 const MAX_DELAY: Duration = Duration::from_millis(100);
 
-/// Subscribe to a rendition's track with the [`MAX_DELAY`] budget, resolving its
+/// Join the latest group and allow [`MAX_DELAY`] for superseded groups, resolving the
 /// cross-broadcast reference (the catalog `broadcast` field).
 async fn subscribe_live(
 	source: &moq_mux::Source,
@@ -348,7 +348,7 @@ async fn subscribe_live(
 ) -> Result<moq_net::track::Subscriber> {
 	let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 		moq_net::track::Start::Live {
-			min: Some(MAX_DELAY),
+			min: Some(Duration::ZERO),
 			max: Some(MAX_DELAY),
 		},
 	)]);
@@ -641,6 +641,8 @@ pub fn dispatch(rtc: &mut str0m::Rtc, request: WriteRequest, wallclock: Instant)
 
 #[cfg(test)]
 mod tests {
+	mod live;
+
 	/// Build an origin producer, spawning its driver on the ambient runtime.
 	fn produce_origin() -> moq_net::origin::Producer {
 		let (producer, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
