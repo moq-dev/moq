@@ -355,6 +355,16 @@ class SmokeTest {
     }
 
     @Test
+    fun `ending a broadcast completes its fill flow`() = runTest {
+        BroadcastProducer().use { broadcast ->
+            val track = broadcast.publishTrack("events", null)
+            val requests = track.requests()
+            broadcast.end()
+            assertEquals(emptyList(), requests.requestedFills().toList())
+        }
+    }
+
+    @Test
     fun `a finished catalog leaves the broadcast up until it ends`() {
         BroadcastProducer().use { broadcast ->
             val catalog = CatalogProducer(broadcast)

@@ -111,6 +111,14 @@ def h264_init() -> bytes:
     return sps + pps
 
 
+async def test_broadcast_close_ends_fill_iteration():
+    broadcast = moq.BroadcastProducer()
+    track = broadcast.publish_track("events")
+    requests = track.requests()
+    broadcast.close()
+    assert [fill async for fill in requests] == []
+
+
 async def test_fetch_of_a_dropped_group_is_not_found():
     broadcast = moq.BroadcastProducer()
     track = broadcast.publish_track("events")

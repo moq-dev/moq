@@ -6025,15 +6025,25 @@ async fn closing_a_broadcast_ends_its_open_tracks() {
 	assert!(matches!(media.finish(), Err(MoqError::Closed)));
 }
 
-/// Closing the broadcast cancels its tracks' fill handlers, and the track closes with it.
+/// Broadcast close ends pending and future fill calls cleanly. Explicit cancellation stays terminal.
 #[tokio::test(start_paused = true)]
-async fn closing_a_broadcast_cancels_its_fill_handlers() {
+async fn closing_a_broadcast_ends_its_fill_handlers() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let track = broadcast.publish_track("filled".into(), Some(timed_info())).unwrap();
 	let requests = track.requests().unwrap();
 	let mut demand = track.track_demand().unwrap();
+	let cancelled = track.requests().unwrap();
+	cancelled.cancel();
+	let mut pending = std::pin::pin!(requests.requested_fill());
+	assert!(
+		std::future::poll_fn(|cx| std::task::Poll::Ready(pending.as_mut().poll(cx)))
+			.await
+			.is_pending()
+	);
 	broadcast.close().unwrap();
-	assert!(matches!(requests.requested_fill().await, Err(MoqError::Cancelled)));
+	assert!(pending.await.unwrap().is_none());
+	assert!(requests.requested_fill().await.unwrap().is_none());
+	assert!(matches!(cancelled.requested_fill().await, Err(MoqError::Cancelled)));
 	assert!(matches!(track.requests(), Err(MoqError::Closed)));
 	let closed = kio::clock::timeout(TIMEOUT, async { while demand.wanted_changed().await.is_ok() {} });
 	closed.await.expect("the track stayed open");
@@ -6041,7 +6051,7 @@ async fn closing_a_broadcast_cancels_its_fill_handlers() {
 
 /// A held fill handler keeps no track open: closing the producer unfinished ends the track for its
 /// readers, and `requested_fill` returns `None`, so a fill loop exits. A finished track lives on
-/// in its broadcast, whose close cancels the handler (see above).
+/// in its broadcast, whose close ends the handler (see above).
 #[tokio::test(start_paused = true)]
 async fn a_held_fill_handler_keeps_no_track_open() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
