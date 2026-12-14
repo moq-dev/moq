@@ -244,6 +244,9 @@ def check(root, config, held=None):
             errors.append(f"{p.ecosystem} {p.name}: {p.current} must join {minor}.x")
         if p.ecosystem in ("npm", "python") and lock_version(root, p) != p.current:
             errors.append(f"{p.name}: lockfile version differs from {p.current}")
+    pin = (root / "cpp/moq/FFI_VERSION").read_text().strip()
+    if pin and (not re.fullmatch(SEMVER, pin) or not pin.startswith(f"{minor}.")):
+        errors.append(f"cpp/moq/FFI_VERSION: {pin!r} must use {minor}.x")
     for path, pattern, template in FFI_REQUIREMENTS:
         requirement = captured((root / path).read_text(), pattern)
         expected = template.format(version="VERSION", next_minor=int(minor.split(".")[1]) + 1)
@@ -302,6 +305,10 @@ def bump(root, config, target):
         path = root / path
         requirement = template.format(version=target, next_minor=minor + 1)
         edits[path] = replace(edits.get(path, path.read_text()), pattern, requirement)
+    # The new minor's native archives cannot exist until after the cut.
+    if config["minor"] != f"{major}.{minor}":
+        edits[root / "cpp/moq/FFI_VERSION"] = ""
+        edits[root / "cpp/moq/FFI_SHA256.json"] = "{}\n"
     with restoring(root, metadata, edits) as changelogs:
         set_rust(root, [p.name for p in selected if p.ecosystem == "rust"], target, changelogs)
         for path, text in edits.items():
