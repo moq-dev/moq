@@ -20,6 +20,9 @@ PRs into `release` land through its merge queue as merge commits, so a cut keeps
 
 # PRs
 
+If you're an outside contributor proposing a new feature or a change to the public API or wire format, please [open an issue](https://github.com/moq-dev/moq/issues/new) first so we can discuss the approach.
+For bug fixes or work already tracked in [`quest/`](quest/), you can open a PR directly.
+
 Keep the body short and structured, not narrated.
 Have at least these sections:
 
@@ -58,6 +61,9 @@ Especially bug reports; dive deep into the root issue before proposing a solutio
 
 GitHub issues are the public front door for brainstorming.
 Prefer a quest for work needing durable scope or coordination.
+
+If you're an outside contributor using AI, please [open an issue first](#prs) for a new feature or a change to the public API or wire format.
+Bug fixes and work tracked in `quest/` can go straight to a PR.
 
 # Reviews
 

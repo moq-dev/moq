@@ -154,7 +154,11 @@ npx -y skills add moq-dev/moq --yes
 
 **Stability**: `release` is the stable branch that gets published; `main` is the development trunk where breaking API changes land between releases. Every package follows [semver](https://semver.org) (a breaking API change bumps the first nonzero version number, e.g. `1.2.0` to `2.0.0` or `0.3.1` to `0.4.0`), and breaking wire changes are rare. See [Upgrade](https://doc.moq.dev/setup/upgrade) for migration guides.
 
-**Contributing**: Contributions are welcome, and AI-assisted issues, pull requests, reviews, and comments are encouraged; see [CONTRIBUTING.md](CONTRIBUTING.md#ai). Run commands inside `nix develop` so tool versions match CI:
+**Contributing**: Contributions are welcome, including [AI-assisted work](CONTRIBUTING.md#ai).
+Outside contributors can open a PR directly for bug fixes or work tracked in [`quest/`](quest/).
+Otherwise, please [open an issue](https://github.com/moq-dev/moq/issues/new) first for new features or changes to the public API or wire format.
+
+Run commands inside `nix develop` so tool versions match CI:
 
 ```sh
 just --list      # see all available commands
