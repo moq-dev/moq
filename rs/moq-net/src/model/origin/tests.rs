@@ -11008,6 +11008,37 @@ fn scanned_best_at_root(
 		.map(|entry| entry.id)
 }
 
+/// One higher epoch filed last supersedes every cheaper copy, including a whole root front.
+/// More stale copies must not make us check the winner's visibility once per copy.
+#[test]
+fn root_superseded_copies() {
+	let prefix = Path::from_static("room");
+	let root = Path::from_static("room/job");
+	let checks = |copies: u64, registered: bool| {
+		let mut table = RouteTable::default();
+		for id in 0..=copies {
+			let epoch = u8::from(id == copies);
+			table.insert(ranked_entry(&prefix, id, [0, epoch, 1 + epoch, 0, 0, 0, 1, 1]));
+		}
+		if registered {
+			table.add_root(&root);
+		}
+		let checks = std::cell::Cell::new(0);
+		let winner = table.best_at_root(&root, false, |_, entry| {
+			if entry.epoch == 1 {
+				checks.set(checks.get() + 1);
+			}
+			entry.live()
+		});
+		assert_eq!(winner.map(|entry| entry.id), Some(copies));
+		checks.get()
+	};
+	for registered in [false, true] {
+		let front = Rooted::DEPTH as u64;
+		assert_eq!(checks(front * 2, registered), checks(front * 4, registered));
+	}
+}
+
 /// A route for [`rooted_ranking_matches_a_full_scan`]: [`ranked_entry`] at one of the prefixes
 /// covering `a/b` (or beneath it), some serving, some lite-06 transit or local, some excluding
 /// the root.

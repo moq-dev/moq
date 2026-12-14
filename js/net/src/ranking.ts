@@ -1,6 +1,6 @@
 import type { WireRoute } from "./hop.ts";
 import type * as Identity from "./identity.ts";
-import { compareRoutes, routeHops, routeKey } from "./internal.ts";
+import { compareRoutes, coveringPrefixes, routeHops, routeKey } from "./internal.ts";
 import type * as Path from "./path.ts";
 import { Sorted } from "./util/sorted.ts";
 
@@ -22,10 +22,43 @@ interface Row<K> extends Filing {
 	readonly hash: bigint;
 }
 
+// Within one identity only the highest epoch of the most specific tier competes.
+function compareOwn<K>(a: Row<K>, b: Row<K>): number {
+	return b.specificity - a.specificity || Number((b.route.epoch ?? 0n) - (a.route.epoch ?? 0n)) || compare(a, b);
+}
+
+// Only needed when multiple advertisements carry one identity at one filing.
+// Beneath that filing, all claims of the identity hash alike and so do all non-claims.
+// Keep one winner of each kind, since their relative hash depends on the reader's path.
+class Copies<K> {
+	readonly here = new Sorted<Row<K>, Row<K>>((row) => row, compareOwn);
+	readonly claims = new Sorted<Row<K>, Row<K>>((row) => row, compareOwn);
+	// Full ties between non-claims go to the oldest beneath the filing.
+	readonly others = new Sorted<Row<K>, Row<K>>(
+		(row) => row,
+		(a, b) =>
+			b.specificity - a.specificity ||
+			Number((b.route.epoch ?? 0n) - (a.route.epoch ?? 0n)) ||
+			compareRoutes(a.route, b.route) ||
+			routeHops(a.route) - routeHops(b.route) ||
+			a.arrival - b.arrival,
+	);
+
+	add(row: Row<K>) {
+		this.here.insert(row);
+		(row.route.claimed ? this.claims : this.others).insert(row);
+	}
+
+	delete(row: Row<K>) {
+		this.here.delete(row);
+		(row.route.claimed ? this.claims : this.others).delete(row);
+	}
+}
+
 /**
  * The routes covering one path, kept in the order {@link bestOfTier} ranks them, so that a route
  * arriving, changing, or leaving costs a log factor in the routes held, and the best one is read
- * off the front, skipping only what an identity's higher epoch supersedes.
+ * off the front. Each identity competes through its best eligible route.
  *
  * Every arrival is distinct, so the order is total. It departs from {@link bestOfTier} only
  * where that one is not an order: on a 64-bit hash collision between a lite-07 claim and a
@@ -37,9 +70,7 @@ export class Ranking<K> {
 	readonly path: Path.Valid;
 	readonly #rows = new Map<K, Row<K>>();
 	readonly #sorted: Sorted<Row<K>, Row<K>>;
-	readonly #identities = new Map<Identity.Valid | undefined, Set<Row<K>>>();
-	// Each identity's rows above epoch 0: only those can supersede another.
-	readonly #raised = new Map<Identity.Valid | undefined, Set<Row<K>>>();
+	readonly #identities = new Map<Identity.Valid | undefined, Row<K> | Copies<K>>();
 
 	constructor(path: Path.Valid) {
 		this.path = path;
@@ -61,30 +92,25 @@ export class Ranking<K> {
 	 */
 	set(key: K, filing: Filing): void {
 		const old = this.#rows.get(key);
-		const keep = old && old.arrival === filing.arrival && old.route.identity === filing.route.identity;
-		if (old) {
-			this.#sorted.delete(old);
-			remove(this.#raised, old);
-			if (!keep) remove(this.#identities, old);
-		}
-		const exact = filing.prefix === this.path;
-		const row: Row<K> = {
-			...filing,
-			key,
-			specificity: filing.depth - Number(filing.route.above ?? 0n),
-			exact,
-			hash: exact ? 0n : routeKey(this.path, filing.route),
-		};
+		const identity = filing.route.identity;
+		if (old) this.#remove(old, old.arrival === filing.arrival && old.route.identity === identity);
+		const row = rank(this.path, key, filing);
 		this.#rows.set(key, row);
-		this.#sorted.insert(row);
-		const own = keep && this.#identities.get(old.route.identity);
-		if (own) {
-			own.delete(old);
-			own.add(row);
-		} else {
-			add(this.#identities, row);
+		const own = this.#identities.get(identity);
+		if (!own || own === old) {
+			this.#identities.set(identity, row);
+			this.#sorted.insert(row);
+			return;
 		}
-		if ((row.route.epoch ?? 0n) > 0n) add(this.#raised, row);
+		const copies = own instanceof Copies ? own : new Copies<K>();
+		if (!(own instanceof Copies)) {
+			copies.add(own);
+			this.#identities.set(identity, copies);
+		}
+		const first = copies.here.first();
+		if (first) this.#sorted.delete(first);
+		copies.add(row);
+		this.#sorted.insert(copies.here.first() ?? row);
 	}
 
 	/** Drop the route `key`, if held. */
@@ -92,25 +118,31 @@ export class Ranking<K> {
 		const row = this.#rows.get(key);
 		if (!row) return;
 		this.#rows.delete(key);
-		this.#sorted.delete(row);
-		remove(this.#identities, row);
-		remove(this.#raised, row);
+		this.#remove(row, false);
+	}
+
+	#remove(row: Row<K>, keep: boolean) {
+		const identity = row.route.identity;
+		const own = this.#identities.get(identity);
+		if (own instanceof Copies) {
+			const first = own.here.first();
+			if (first) this.#sorted.delete(first);
+			own.delete(row);
+			const next = own.here.first();
+			if (next) {
+				if (own.here.size === 1) this.#identities.set(identity, next);
+				this.#sorted.insert(next);
+				return;
+			}
+		} else {
+			this.#sorted.delete(row);
+		}
+		if (!keep) this.#identities.delete(identity);
 	}
 
 	/** The best route, as {@link bestOfTier} picks it among every route held. */
 	best(): (Filing & { readonly key: K }) | undefined {
-		const first = this.#sorted.first();
-		if (!first) return undefined;
-		// The first of the most specific tier that no route of its identity supersedes there, which
-		// precedes every less specific route: an identity's highest epoch in a tier is never
-		// superseded in it.
-		for (const row of this.#sorted.from(first)) if (!this.#superseded(row)) return row;
-		return undefined;
-	}
-
-	/** Every route held, in no particular order. */
-	*rows(): Generator<Filing & { readonly key: K }> {
-		yield* this.#rows.values();
+		return this.#sorted.first();
 	}
 
 	/** The identities its routes carry, oldest first: by when each was filed, or last arrived anew. */
@@ -123,18 +155,105 @@ export class Ranking<K> {
 		return this.#identities.has(identity);
 	}
 
-	/** The routes carrying `identity`. */
-	of(identity: Identity.Valid | undefined): Iterable<Filing & { readonly key: K }> {
-		return this.#identities.get(identity) ?? [];
+	/** The candidates of this identity that can win at `path`. */
+	*of(identity: Identity.Valid | undefined, path: Path.Valid): Generator<Row<K>> {
+		const own = this.#identities.get(identity);
+		if (!own) return;
+		if (!(own instanceof Copies)) {
+			yield own;
+		} else if (path === this.path) {
+			const first = own.here.first();
+			if (first) yield first;
+		} else {
+			const claim = own.claims.first();
+			const other = own.others.first();
+			if (claim) yield claim;
+			if (other) yield other;
+		}
+	}
+}
+
+function rank<K>(path: Path.Valid, key: K, filing: Filing): Row<K> {
+	const exact = filing.prefix === path;
+	return {
+		...filing,
+		key,
+		specificity: filing.depth - Number(filing.route.above ?? 0n),
+		exact,
+		hash: exact ? 0n : routeKey(path, filing.route),
+	};
+}
+
+// As in Rust's Rooted, a path keeps only a short sorted prefix. The limit affects how
+// often a departure needs a refill, never which route wins.
+const DEPTH = 16;
+
+/**
+ * The best identities covering one path. The full indexes live once per filing, shared
+ * by every path beneath it. A change can only move its own identity's candidate.
+ * @internal
+ */
+export class Front<K> {
+	readonly path: Path.Valid;
+	readonly #prefixes: Path.Valid[];
+	readonly #filed: ReadonlyMap<Path.Valid, Ranking<K>>;
+	readonly #rows: Row<K>[] = [];
+	// While truncated, every omitted candidate ranks behind every retained one.
+	#truncated = true;
+
+	constructor(path: Path.Valid, filed: ReadonlyMap<Path.Valid, Ranking<K>>) {
+		this.path = path;
+		this.#prefixes = [...coveringPrefixes(path)];
+		this.#filed = filed;
 	}
 
-	// Whether a route of the same identity and tier carries a higher epoch.
-	#superseded(row: Row<K>): boolean {
-		const epoch = row.route.epoch ?? 0n;
-		for (const other of this.#raised.get(row.route.identity) ?? []) {
-			if (other.specificity === row.specificity && (other.route.epoch ?? 0n) > epoch) return true;
+	/** How many candidates this path retains. */
+	get size(): number {
+		return this.#rows.length;
+	}
+
+	/** Reconsider just this identity after its filing changed. */
+	update(identity: Identity.Valid | undefined): void {
+		if (this.#truncated && !this.size) return; // Next best() rebuilds.
+		const i = this.#rows.findIndex((row) => row.route.identity === identity);
+		if (i >= 0) this.#rows.splice(i, 1);
+		this.#insert(identity);
+	}
+
+	/** The best route, refilling only when the last known candidate has left. */
+	best(): (Filing & { readonly key: K }) | undefined {
+		if (this.#truncated && !this.size) {
+			this.#truncated = false;
+			const identities = new Set<Identity.Valid | undefined>();
+			for (const at of this.#prefixes) {
+				for (const id of this.#filed.get(at)?.identities() ?? []) identities.add(id);
+			}
+			for (const id of identities) this.#insert(id);
 		}
-		return false;
+		return this.#rows[0];
+	}
+
+	#insert(identity: Identity.Valid | undefined): void {
+		// Within one identity, specificity comes first, then epoch within that tier.
+		// Only the winner competes with the other identities, irrespective of epoch.
+		let best: Row<K> | undefined;
+		for (const at of this.#prefixes) {
+			for (const filing of this.#filed.get(at)?.of(identity, this.path) ?? []) {
+				const row = at === this.path ? filing : rank(this.path, filing.key, filing);
+				if (!best || compareOwn(row, best) < 0) best = row;
+			}
+		}
+		if (!best) return;
+		const rows = this.#rows;
+		let i = rows.length;
+		while (i > 0 && compare(best, rows[i - 1]) < 0) i--;
+		// After a departure, an omitted route could beat a new tail.
+		if (this.#truncated && i === rows.length) return;
+		rows.splice(i, 0, best);
+		if (rows.length > DEPTH) {
+			rows.pop();
+			this.#truncated = true;
+		}
 	}
 }
 
@@ -152,18 +271,4 @@ function compare<K>(a: Row<K>, b: Row<K>): number {
 	const held = Number(!a.route.claimed) - Number(!b.route.claimed);
 	if (held !== 0) return held;
 	return a.route.claimed ? b.arrival - a.arrival : a.arrival - b.arrival;
-}
-
-function add<V extends { readonly route: WireRoute }>(index: Map<Identity.Valid | undefined, Set<V>>, value: V) {
-	const identity = value.route.identity;
-	const set = index.get(identity);
-	if (set) set.add(value);
-	else index.set(identity, new Set([value]));
-}
-
-function remove<V extends { readonly route: WireRoute }>(index: Map<Identity.Valid | undefined, Set<V>>, value: V) {
-	const identity = value.route.identity;
-	const set = index.get(identity);
-	if (!set?.delete(value)) return;
-	if (set.size === 0) index.delete(identity);
 }

@@ -7001,114 +7001,53 @@ impl Entries {
 		self.hops.contains_key(peer) || self.vias.contains_key(peer)
 	}
 
-	/// The best route `visible` admits, as a cursor presenting this prefix ranks them: the
-	/// first in [`Self::ranking`] order that no route of its identity supersedes and that is
-	/// no standby to its showing's closest way (see [`Epochs`] and [`Closest`]), among the
-	/// routes `visible` admits. Only `node.is_none()` routes when `own` (`NodeFilter::Own`), so such a cursor
-	/// never walks stacked lite-07 claims. Walks only the routes ranked above it, and scans each
-	/// one's identity once however many of its routes rank.
-	fn best(&self, own: bool, visible: impl Fn(&RouteEntry) -> bool) -> Option<&RouteEntry> {
-		let ranked = match own {
-			true => &self.own_ranked,
-			false => &self.ranked,
-		};
-		let mut ranked = (ranked.iter())
+	/// Live routes in [`Self::ranking`] order. An own-only cursor skips stacked peer claims.
+	fn ordered(&self, own: bool) -> impl Iterator<Item = &RouteEntry> {
+		let ranked = if own { &self.own_ranked } else { &self.ranked };
+		ranked
+			.iter()
 			.filter_map(|(_, _, (_, _, Reverse(id)))| self.by_id.get(id))
-			.filter(|entry| visible(entry));
-		// The first candidate usually wins, so check it in place, allocating nothing.
-		let first = ranked.next()?;
-		if self.wins(first, &visible) {
-			return Some(first);
-		}
-		// Past it, scan each identity once however many of its routes rank.
-		let mut showings: HashMap<&Identity, Showing<'_>> = HashMap::new();
-		ranked.find(|entry| {
-			let showing =
-				(showings.entry(&entry.identity)).or_insert_with(|| Showing::new(self.of(&entry.identity), &visible));
-			showing.wins(entry)
-		})
 	}
 
-	/// Whether the visible `entry` wins among its identity's routes: no route supersedes it,
-	/// and it is no standby to its showing's closest way.
-	fn wins(&self, entry: &RouteEntry, visible: &impl Fn(&RouteEntry) -> bool) -> bool {
-		wins(entry, std::iter::once(self), &|_: &Entries, other: &RouteEntry| {
-			visible(other)
+	/// The best visible route presenting this prefix, judged among routes filed here alone.
+	fn best(&self, own: bool, visible: impl Fn(&RouteEntry) -> bool) -> Option<&RouteEntry> {
+		let mut showings = HashMap::new();
+		self.ordered(own).find(|entry| {
+			visible(entry) && wins(entry, std::iter::once(self), &|_, other| visible(other), &mut showings)
 		})
 	}
 }
 
-/// Whether `entry` wins among its identity's routes at `nodes`, of which only those `visible`
-/// admits count: none supersedes it on its claim (see [`Epochs`]), and it is no standby to a
-/// closest way among them that nothing supersedes (see [`Closest`]). A route at its identity's
-/// newest epoch is superseded by none, which spares a scan of every route a mesh reaches one
-/// claim through. `visible` is asked last, of only the routes that would otherwise decide: it
-/// walks paths.
+/// The newest epoch per claim and the closest ways of one identity's visible routes.
+struct Showing<'a> {
+	epochs: Epochs<'a>,
+	closest: Closest<'a>,
+}
+
+/// Whether the visible `entry` wins among its identity's routes across `nodes`. Most candidates
+/// are at the newest epoch and no standby, so need no scan or allocation. Otherwise share the
+/// scan across every copy, including those ranked past a cursor root's front.
 fn wins<'a>(
-	entry: &RouteEntry,
+	entry: &'a RouteEntry,
 	nodes: impl Iterator<Item = &'a Entries> + Clone,
 	visible: &impl Fn(&Entries, &RouteEntry) -> bool,
+	showings: &mut HashMap<&'a Identity, Showing<'a>>,
 ) -> bool {
-	let newest = (nodes.clone())
-		.filter_map(|entries| entries.newest(&entry.identity))
-		.max();
-	let routes = nodes.flat_map(|entries| entries.of(&entry.identity).map(move |other| (entries, other)));
-	let superseded = |entry: &RouteEntry| {
-		newest.is_some_and(|newest| newest > entry.epoch)
-			&& (routes.clone()).any(|(entries, other)| {
-				other.epoch > entry.epoch && other.claimed() == entry.claimed() && visible(entries, other)
-			})
-	};
 	let standby = entry.node.is_some() && !entry.lane.primary;
-	!superseded(entry)
-		&& (!standby
-			|| !routes.clone().any(|(entries, other)| {
-				other.node.is_some()
-					&& other.lane.primary
-					&& other.lane.lifecycle == entry.lane.lifecycle
-					&& visible(entries, other)
-					&& !superseded(other)
-			}))
-}
-
-/// What [`Entries::best`] needs of one identity's visible routes.
-struct Showing<'a> {
-	/// The newest epoch of each claimed prefix.
-	newest: HashMap<&'a str, u64>,
-	/// The lifecycles with a primary route nothing supersedes.
-	primaries: HashSet<u64>,
-}
-
-impl<'a> Showing<'a> {
-	fn new(routes: impl Iterator<Item = &'a RouteEntry> + Clone, visible: impl Fn(&RouteEntry) -> bool) -> Self {
-		let mut newest = HashMap::new();
-		for route in routes.clone().filter(|route| visible(route)) {
-			let epoch = newest.entry(route.claimed()).or_insert(route.epoch);
-			*epoch = (*epoch).max(route.epoch);
-		}
-		let mut showing = Self {
-			newest,
-			primaries: HashSet::new(),
-		};
-		let primaries = routes
-			.filter(|route| route.node.is_some() && route.lane.primary && visible(route) && !showing.superseded(route))
-			.map(|route| route.lane.lifecycle)
-			.collect();
-		showing.primaries = primaries;
-		showing
+	if !standby
+		&& !nodes
+			.clone()
+			.any(|entries| entries.newest(&entry.identity).is_some_and(|epoch| epoch > entry.epoch))
+	{
+		return true;
 	}
-
-	fn superseded(&self, entry: &RouteEntry) -> bool {
-		self.newest
-			.get(entry.claimed())
-			.is_some_and(|newest| *newest > entry.epoch)
-	}
-
-	/// [`Entries::wins`], from what this identity's scan kept.
-	fn wins(&self, entry: &RouteEntry) -> bool {
-		let standby = entry.node.is_some() && !entry.lane.primary;
-		!self.superseded(entry) && (!standby || !self.primaries.contains(&entry.lane.lifecycle))
-	}
+	let showing = showings.entry(&entry.identity).or_insert_with(|| {
+		let routes = nodes.flat_map(|entries| entries.of(&entry.identity).filter(move |other| visible(entries, other)));
+		let epochs = Epochs::of(routes.clone());
+		let closest = Closest::of(routes.filter(|other| !epochs.superseded(other)));
+		Showing { epochs, closest }
+	});
+	!showing.epochs.superseded(entry) && !showing.closest.standby(entry)
 }
 
 /// What a [`Watch`] observes: bumped by every change to a route covering its
@@ -7639,9 +7578,7 @@ impl RouteTable {
 	/// covering `path`, however many others a peer stacks there.
 	///
 	/// Judged as [`Self::best_at_root`] judges one identity: its epochs and closest ways across
-	/// every filing, then the most specific claim and [`route_order`]. That walk judges the ones
-	/// filed at `path` at its node alone too, which rejects none this keeps, since those are a
-	/// subset of the same routes.
+	/// every filing, then the most specific claim and [`route_order`].
 	fn best_of(
 		&self,
 		path: &Path,
@@ -7739,7 +7676,7 @@ impl RouteTable {
 	/// winner. Past that front, or at a root no cursor registered with [`Self::add_root`], the
 	/// routes above are scanned and ranked instead. Epochs and closest ways are judged across
 	/// both, since a claim filed at `root` but shown above it is in the same tier, and the same
-	/// claim, as one filed where it is shown. Allocates only to scan past a losing first.
+	/// claim, as one filed where it is shown.
 	fn best_at_root<'a>(
 		&'a self,
 		root: &Path,
@@ -7747,8 +7684,9 @@ impl RouteTable {
 		visible: impl Fn(&Entries, &RouteEntry) -> bool,
 	) -> Option<&'a RouteEntry> {
 		let visible = &visible;
-		let judge = |entries: &Entries, entry: &RouteEntry| {
-			visible(entries, entry) && wins(entry, self.shown(root, &entry.identity), visible)
+		let mut showings = HashMap::new();
+		let mut judge = |entries: &Entries, entry: &'a RouteEntry| {
+			visible(entries, entry) && wins(entry, self.nodes(root), visible, &mut showings)
 		};
 		let at = self.root.find(root.parts());
 		let rooted = at.and_then(|node| node.rooted.as_deref());
@@ -7765,7 +7703,7 @@ impl RouteTable {
 				let above = (self.ancestors(root))
 					.flat_map(|entries| entries.iter().map(move |entry| (entries, entry)))
 					.filter(|(_, entry)| entry.live());
-				// The first ranked usually wins, so judge it alone, allocating nothing; past it,
+				// The first ranked usually wins, so judge it alone. Past it,
 				// rank them all and judge in order, as the front would.
 				match above.clone().min_by_key(|(_, entry)| Rooted::key(root, entry)) {
 					None => None,
@@ -7782,11 +7720,9 @@ impl RouteTable {
 			}
 			None => None,
 		};
-		// A route at the root that loses to one above, superseded or standing by, supersedes
-		// and stands for nothing the routes judged with it do not, so it ranks as if hidden.
 		let best_at = at.and_then(|node| {
 			let entries = &node.entries;
-			entries.best(own, |entry| judge(entries, entry))
+			entries.ordered(own).find(|entry| judge(entries, entry))
 		});
 		best_above
 			.into_iter()
@@ -7805,17 +7741,6 @@ impl RouteTable {
 			next = node.children.get(parts.next()?);
 			Some(&node.entries)
 		})
-	}
-
-	/// The nodes whose routes of `identity` a root row at `root` judges together, epochs and
-	/// closest ways: those above it, and when any files the identity, the root's too. The routes
-	/// at the root of an identity filed nowhere above are judged there alone.
-	fn shown<'b>(&'b self, root: &Path, identity: &Identity) -> impl Iterator<Item = &'b Entries> + Clone {
-		let filed = self
-			.ancestors(root)
-			.any(|entries| entries.identities.contains_key(identity));
-		let at = self.node(root).filter(|_| filed);
-		self.ancestors(root).chain(at)
 	}
 
 	/// Whether the live route `id` still covers `path`.

@@ -20,7 +20,7 @@ import { Cost, routesEqual, WireRoute } from "../hop.ts";
 import type * as Identity from "../identity.ts";
 import { arrival, bestOfTier, coveringPrefixes, type Filed, hiddenBelow, overlapping } from "../internal.ts";
 import * as Path from "../path.ts";
-import { type Filing, Ranking } from "../ranking.ts";
+import { type Filing, Front, Ranking } from "../ranking.ts";
 import { SlotMap, type Slots } from "../util/limits.ts";
 import {
 	type Add,
@@ -80,7 +80,7 @@ interface Scope {
 	hidden: number;
 	/** The claims shown at the prefix itself: each filed at or above it, ranked as a consume of
 	 * the prefix ranks them. */
-	root: Ranking<bigint>;
+	root?: { front: Front<bigint>; readers: number };
 }
 
 /** A prefix this session asked the peer for, by its Prefix ID. */
@@ -165,22 +165,28 @@ export class Routed {
 		this.#session = session;
 		this.#claims = new SlotMap(session.slots);
 		// A draining peer ranks its claims last from the GOAWAY itself.
-		this.#stopDrain = session.goaway?.changed(() => {
-			if (this.#closing) return;
-			// As one change, so a path its claims cover never passes through another route: every
-			// claim re-ranked before any reader of a path they share is told.
-			session.consumes.batch(() => {
-				const touched = new Set<Path.Valid>();
-				for (const [id, live] of this.#claims) {
-					const path = this.#file(id, live, false);
-					if (path !== undefined) touched.add(path);
-				}
-				for (const path of touched) this.#touch(path, false);
-			});
-		});
+		this.#stopDrain = session.goaway?.changed(() => this.#drain());
 		this.#granted = session.grant?.peek()?.subscribe;
 		this.#covered = this.#granted;
 		this.#stopGrant = session.grant?.subscribe(() => this.#ask(false));
+	}
+
+	// A GOAWAY subscriber can attach a reader before the changed() waiter runs.
+	// Apply the same batch once, before replay can observe stale ordering.
+	#drain(): void {
+		if (this.#closing || !this.#stopDrain || this.#session.goaway?.peek() === undefined) return;
+		this.#stopDrain();
+		this.#stopDrain = undefined;
+		// As one change, so a path its claims cover never passes through another route: every
+		// claim re-ranked before any reader of a path they share is told.
+		this.#session.consumes.batch(() => {
+			const touched = new Set<Path.Valid>();
+			for (const [id, live] of this.#claims) {
+				const path = this.#file(id, live, false);
+				if (path !== undefined) touched.add(path);
+			}
+			for (const path of touched) this.#touch(path, false);
+		});
 	}
 
 	// Note a grant change, read as it is set rather than when its listeners run, so a reader
@@ -219,17 +225,18 @@ export class Routed {
 			announced.close();
 			return;
 		}
+		this.#drain();
 		const reader: Reader = { ...request, announced, reported: new Map() };
 		const { prefix, hidden } = request;
 		let scope = this.#scopes.get(prefix);
 		if (!scope) {
-			const root = new Ranking<bigint>(prefix);
-			for (const at of coveringPrefixes(prefix)) {
-				for (const row of this.#byPath.get(at)?.rows() ?? []) root.set(row.key, row);
-			}
-			scope = { prefix, readers: new Set(), hidden: 0, root };
+			scope = { prefix, readers: new Set(), hidden: 0 };
 			this.#scopes.set(prefix, scope);
 			this.#matching = undefined;
+		}
+		if (!reader.claims) {
+			scope.root ??= { front: new Front(prefix, this.#byPath), readers: 0 };
+			scope.root.readers++;
 		}
 		scope.readers.add(reader);
 		if (hidden) scope.hidden++;
@@ -245,6 +252,7 @@ export class Routed {
 		void race([announced.closed]).then(() => {
 			if (this.#closing) return;
 			scope.readers.delete(reader);
+			if (!reader.claims && scope.root && --scope.root.readers === 0) scope.root = undefined;
 			if (hidden) scope.hidden--;
 			if (scope.readers.size === 0) {
 				this.#scopes.delete(prefix);
@@ -454,13 +462,15 @@ export class Routed {
 			filed.set(id, filing);
 			// Shown too at the root of each reader the path covers.
 			for (const scope of this.#matching(path)) {
-				if (Path.hasPrefix(path, scope.prefix)) scope.root.set(id, filing);
+				if (Path.hasPrefix(path, scope.prefix)) scope.root?.front.update(live.identity);
 			}
 			consumes.announce(path, live.owner, route, restart);
 		} else if (was) {
 			filed?.delete(id);
 			if (filed?.size === 0) this.#byPath.delete(path);
-			for (const scope of this.#matching(path)) scope.root.delete(id);
+			for (const scope of this.#matching(path)) {
+				if (Path.hasPrefix(path, scope.prefix)) scope.root?.front.update(live.identity);
+			}
 			consumes.withdraw(path, live.owner);
 		} else {
 			return;
@@ -496,7 +506,7 @@ export class Routed {
 		const now = new Map<Identity.Valid | undefined, WireRoute>();
 		if (visible(reader, path)) {
 			if (!reader.claims) {
-				const best = (root ? this.#scopes.get(path)?.root : this.#byPath.get(path))?.best();
+				const best = (root ? this.#scopes.get(path)?.root?.front : this.#byPath.get(path))?.best();
 				if (best) now.set(undefined, this.#presented(best, path));
 			} else {
 				const identities = scoped
@@ -506,7 +516,7 @@ export class Routed {
 				for (const identity of identities) {
 					const own: Filed<Filing & { key: bigint }>[] = [];
 					for (const at of filings) {
-						for (const row of this.#byPath.get(at)?.of(identity) ?? []) {
+						for (const row of this.#byPath.get(at)?.of(identity, path) ?? []) {
 							// Newest first at each filing, as mostSpecific numbers them.
 							own.push({ ...row, order: -row.arrival, candidate: row });
 						}

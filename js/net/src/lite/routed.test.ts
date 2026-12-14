@@ -73,22 +73,56 @@ function attach(routed: Routed, request: Request) {
 	return { producer, view, told };
 }
 
+function session() {
+	const goaway = new Once<Goaway>();
+	const routed = new Routed({
+		quic: { close: () => {} } as unknown as WebTransport,
+		version: Version.DRAFT_07,
+		consumes: new BroadcastCache(),
+		slots: new Slots(1000, { reason: "announces" }),
+		bytes: new Slots(1_000_000, { reason: "bytes" }),
+		drained: (route) => (goaway.peek() ? { ...route, draining: true } : route),
+		cost: async () => Cost.zero + 1n,
+		priority: 127,
+		goaway,
+		send: async () => {},
+	});
+	return { routed, goaway };
+}
+
+test("a reader attached by a GOAWAY listener starts with the draining winner", async () => {
+	const { routed, goaway } = session();
+	const prefix = Path.from("a/b");
+	const request = { prefix, hidden: false, covering: true, claims: false };
+	const early = attach(routed, request);
+	await routed.receive({
+		status: "start",
+		suffix: prefix,
+		identity: names[0],
+		claim: { ...ownClaim(0n, 1n), draining: true },
+	});
+	await routed.receive({
+		status: "start",
+		suffix: Path.from("a"),
+		identity: names[1],
+		claim: { ...ownClaim(0n), cost: 1n },
+	});
+	expect(early.view.get(prefix)?.identity).toBe(names[1]);
+	const during: ReturnType<typeof attach>[] = [];
+	const stop = goaway.subscribe(() => during.push(attach(routed, request)));
+	goaway.set({} as Goaway);
+	await yieldNow();
+	stop();
+	expect(during[0].told).toEqual([prefix]);
+	expect(during[0].view.get(prefix)?.identity).toBe(names[0]);
+	expect(during[0].view).toEqual(early.view);
+	routed.close();
+});
+
 test("readers told claim by claim hold what a reader attached afterwards is told", async () => {
 	await fc.assert(
 		fc.asyncProperty(fc.array(op, { minLength: 10, maxLength: 60 }), async (ops) => {
-			const goaway = new Once<Goaway>();
-			const routed = new Routed({
-				quic: { close: () => {} } as unknown as WebTransport,
-				version: Version.DRAFT_07,
-				consumes: new BroadcastCache(),
-				slots: new Slots(1000, { reason: "announces" }),
-				bytes: new Slots(1_000_000, { reason: "bytes" }),
-				drained: (route) => (goaway.peek() ? { ...route, draining: true } : route),
-				cost: async () => Cost.zero + 1n,
-				priority: 127,
-				goaway,
-				send: async () => {},
-			});
+			const { routed, goaway } = session();
 			const early = requests.map((request) => attach(routed, request));
 			// The claims live, by Announce ID: its path and identity, its run's claim, and while it is
 			// shown (told available on its run), the order it was shown or last restarted in.

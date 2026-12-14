@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
 import fc from "fast-check";
-import type { Cost, WireRoute } from "./hop.ts";
+import { type Cost, WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
 import { bestOfTier, coveringPrefixes, type Filed } from "./internal.ts";
 import * as Path from "./path.ts";
-import { type Filing, Ranking } from "./ranking.ts";
+import { type Filing, Front, Ranking } from "./ranking.ts";
 
 const path = Path.from("a/b/c");
 const prefixes = [...coveringPrefixes(path)];
@@ -58,6 +58,8 @@ test("picks what a full bestOfTier pick does, and keeps identities in filing ord
 	fc.assert(
 		fc.property(fc.array(op, { minLength: 20, maxLength: 80 }), (ops) => {
 			const ranking = new Ranking<number>(path);
+			const filed = new Map(prefixes.map((at) => [at, new Ranking<number>(at)]));
+			const front = new Front(path, filed);
 			const held = new Map<number, Filing>();
 			// The identities in the order a reader is replayed them: first filed, kept while held, and moved
 			// last when the only route holding one arrives anew.
@@ -67,6 +69,8 @@ test("picks what a full bestOfTier pick does, and keeps identities in filing ord
 			const file = (key: number, filing: Filing) => {
 				held.set(key, filing);
 				ranking.set(key, filing);
+				filed.get(filing.prefix)?.set(key, filing);
+				front.update(filing.route.identity);
 			};
 			for (const op of ops) {
 				const keys = [...held.keys()];
@@ -114,16 +118,64 @@ test("picks what a full bestOfTier pick does, and keeps identities in filing ord
 							held.delete(key);
 							ranking.delete(key);
 							const identity = was?.route.identity;
+							if (was) filed.get(was.prefix)?.delete(key);
+							front.update(identity);
 							if (![...held.values()].some((filing) => filing.route.identity === identity))
 								order.splice(order.indexOf(identity), 1);
 						}
 						break;
 				}
-				expect(ranking.best()?.key).toBe(oracle(held));
+				const winner = oracle(held);
+				expect(ranking.best()?.key).toBe(winner);
+				expect(front.best()?.key).toBe(winner);
 				expect(ranking.size).toBe(held.size);
 				expect([...ranking.identities()]).toEqual(order);
 			}
 		}),
 		{ numRuns: 500 },
 	);
+});
+
+test("a bounded front refills from every covering filing as winners leave", () => {
+	const filed = new Map(prefixes.map((at) => [at, new Ranking<number>(at)]));
+	const held = new Map<number, Filing>();
+	const front = new Front(path, filed);
+	const check = () => {
+		const expected = oracle(held);
+		expect(front.best()?.key).toBe(expected);
+		expect(front.size).toBeLessThanOrEqual(16);
+		return expected;
+	};
+	check();
+	for (let key = 0; key < 128; key++) {
+		const prefix = prefixes[key % prefixes.length];
+		const depth = Path.parts(prefix).length;
+		const identity = Identity.parse(`pool-${key % 61}`);
+		const filing = {
+			prefix,
+			depth,
+			arrival: key,
+			route: {
+				...WireRoute.default,
+				identity,
+				above: BigInt(depth),
+				epoch: BigInt(Math.floor(key / 61)),
+				claimed: true,
+				cost: BigInt(key % 7),
+			},
+		};
+		held.set(key, filing);
+		filed.get(prefix)?.set(key, filing);
+		front.update(identity);
+		check();
+	}
+	while (held.size) {
+		const key = check();
+		const winner = key === undefined ? undefined : held.get(key);
+		if (key === undefined || !winner) throw new Error("missing winner");
+		held.delete(key);
+		filed.get(winner.prefix)?.delete(key);
+		front.update(winner.route.identity);
+	}
+	check();
 });

@@ -4,7 +4,7 @@ import type { WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
 import { arrival, coveringPrefixes, mostSpecific } from "./internal.ts";
 import * as Path from "./path.ts";
-import { Ranking } from "./ranking.ts";
+import { Front, Ranking } from "./ranking.ts";
 import { type Served, sameIdentity } from "./wire.ts";
 
 // Unroutable, as in Rust: the identity going away is an end, not a failure.
@@ -61,12 +61,10 @@ export class BroadcastCache {
 	#blind = new Map<Path.Valid, Blind>();
 	#blindPrefixes = new Map<Path.Valid, Set<Path.Valid>>();
 	#paths = new Map<Path.Valid, Set<Path.Valid>>();
-	// Each cached path's advertisements, by ref, ranked as identity() picks among them, so an
-	// announce or withdraw costs each cached path beneath it a log factor in what it holds.
-	#ranked = new Map<Path.Valid, Ranking<object>>();
-	// The ranking identity() last built for a path not cached, which the insert() caching that
-	// path takes over unless an advertisement changes first.
-	#unranked?: Ranking<object>;
+	// One full index per filing, with only a bounded front per cached path.
+	#filed = new Map<Path.Valid, Ranking<object>>();
+	#ranked = new Map<Path.Valid, Front<object>>();
+	#unranked?: Front<object>;
 	// The prefixes a batch changed, rechecked once it ends.
 	#batched?: Set<Path.Valid>;
 
@@ -107,10 +105,17 @@ export class BroadcastCache {
 		const filing = { prefix: path, depth: Path.parts(path).length, arrival: arrival(ref), route };
 		if (!previous || restart) entries.delete(owner);
 		entries.set(owner, { ref, route });
+		let filed = this.#filed.get(path);
+		if (!filed) {
+			filed = new Ranking(path);
+			this.#filed.set(path, filed);
+		}
+		if (previous && restart) filed.delete(previous.ref);
+		filed.set(ref, filing);
 		for (const cached of this.#paths.get(path) ?? []) {
 			const ranking = this.#ranked.get(cached);
-			if (previous) ranking?.delete(previous.ref);
-			ranking?.set(ref, filing);
+			if (previous && previous.route.identity !== route.identity) ranking?.update(previous.route.identity);
+			ranking?.update(route.identity);
 		}
 		this.#update(path);
 	}
@@ -122,7 +127,12 @@ export class BroadcastCache {
 		const previous = entries?.get(owner);
 		entries?.delete(owner);
 		if (entries?.size === 0) this.#announced.delete(path);
-		if (previous) for (const cached of this.#paths.get(path) ?? []) this.#ranked.get(cached)?.delete(previous.ref);
+		if (previous) {
+			const filed = this.#filed.get(path);
+			filed?.delete(previous.ref);
+			if (!filed?.size) this.#filed.delete(path);
+			for (const cached of this.#paths.get(path) ?? []) this.#ranked.get(cached)?.update(previous.route.identity);
+		}
 		this.#update(path);
 	}
 
@@ -130,7 +140,7 @@ export class BroadcastCache {
 	identity(path: Path.Valid): Selection {
 		let ranking = this.#ranked.get(path);
 		if (!ranking) {
-			ranking = this.#rank(path);
+			ranking = new Front(path, this.#filed);
 			this.#unranked = ranking;
 		}
 		const ranked = ranking.best();
@@ -188,7 +198,7 @@ export class BroadcastCache {
 		const key = identity.route.identity ?? identity.ref;
 		const entry = { consumer, selection: identity };
 		if (!this.#ranked.has(path)) {
-			const fresh = this.#unranked?.path === path ? this.#unranked : this.#rank(path);
+			const fresh = this.#unranked?.path === path ? this.#unranked : new Front(path, this.#filed);
 			this.#ranked.set(path, fresh);
 		}
 		this.#unranked = undefined;
@@ -245,18 +255,6 @@ export class BroadcastCache {
 			paths?.delete(path);
 			if (paths?.size === 0) this.#paths.delete(prefix);
 		}
-	}
-
-	// The advertisements covering `path`, ranked.
-	#rank(path: Path.Valid): Ranking<object> {
-		const ranking = new Ranking<object>(path);
-		for (const prefix of coveringPrefixes(path)) {
-			const depth = Path.parts(prefix).length;
-			for (const { ref, route } of this.#announced.get(prefix)?.values() ?? []) {
-				ranking.set(ref, { prefix, depth, arrival: arrival(ref), route });
-			}
-		}
-		return ranking;
 	}
 
 	// The advertisements at `prefix`, oldest first.
