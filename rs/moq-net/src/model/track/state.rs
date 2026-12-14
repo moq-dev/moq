@@ -2132,18 +2132,18 @@ impl TrackState {
 	}
 
 	/// The first drop of `run` this track holds that settles a reader within `budget` reading
-	/// `coverage`, with why: a stale one only as [`settles`] judges it at the drop's own start
-	/// within `run`, not at a later range's start inside it as the reader's drop scan also does.
+	/// `coverage`, with why. Clip stale runs to the suffix the reader's drop scan reports.
 	pub(super) fn next_settled_drop(
 		&self,
 		run: ops::Range<u64>,
 		budget: &Budget,
 		coverage: &Coverage,
 	) -> Option<(ops::Range<u64>, Hole)> {
-		(self.cache_state().drops.map.overlapping(&run))
-			.map(|(held, hole)| (held.start.max(run.start)..held.end.min(run.end), hole))
-			.find(|(held, hole)| settles(budget, coverage, held.start, hole))
-			.map(|(held, hole)| (held, hole.clone()))
+		(self.cache_state().drops.map.overlapping(&run)).find_map(|(held, hole)| {
+			let part = held.start.max(run.start)..held.end.min(run.end);
+			let start = settled_from(budget, coverage, &part, hole)?;
+			Some((start..part.end, hole.clone()))
+		})
 	}
 
 	/// A finite subscription cannot admit a cache whose reach its resumed feed cannot
