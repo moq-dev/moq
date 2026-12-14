@@ -810,7 +810,7 @@ fn respond(transmit: kuic::Transmit, response_buffer: &[u8], slot: &Slot) {
 }
 
 #[inline]
-fn proto_ecn(ecn: kuic_sock::udp::EcnCodepoint) -> kuic::EcnCodepoint {
+pub(super) fn proto_ecn(ecn: kuic_sock::udp::EcnCodepoint) -> kuic::EcnCodepoint {
 	match ecn {
 		kuic_sock::udp::EcnCodepoint::Ect0 => kuic::EcnCodepoint::Ect0,
 		kuic_sock::udp::EcnCodepoint::Ect1 => kuic::EcnCodepoint::Ect1,

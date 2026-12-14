@@ -6,7 +6,7 @@
 //! checks that the queue overflowed, so the loss came from the sender filling it.
 
 use moq_net::frame::Frame;
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, time::Duration};
 
 use kio::clock::Instant;
 use moq_net::{Timescale, Timestamp, Version, origin, track};
@@ -239,37 +239,8 @@ pub(super) fn endpoint(seed: u64, host: u8) -> driver::endpoint::Config {
 }
 
 /// A self-signed certificate for `localhost`, and the configs that serve and trust it with `alpn`
-pub(super) fn tls(alpn: &str) -> (driver::server::Config, driver::client::Config) {
-	let _ = rind_rustls::default_provider().install_default();
-	let rcgen::CertifiedKey { cert, signing_key } = (|| -> std::result::Result<_, rcgen::Error> {
-		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-		let mut params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
-		params.serial_number = Some(1u64.into());
-		let cert = params.self_signed(&signing_key)?;
-		Ok(rcgen::CertifiedKey { cert, signing_key })
-	})()
-	.unwrap();
-	let key = rustls::pki_types::PrivateKeyDer::Pkcs8(signing_key.serialize_der().into());
-	let alpn = vec![alpn.as_bytes().to_vec()];
-
-	let mut server = rustls::ServerConfig::builder()
-		.with_no_client_auth()
-		.with_single_cert(vec![cert.der().clone()], key)
-		.unwrap();
-	server.alpn_protocols = alpn.clone();
-
-	let mut roots = rustls::RootCertStore::empty();
-	roots.add(cert.der().clone()).unwrap();
-	let mut client = rustls::ClientConfig::builder()
-		.with_root_certificates(roots)
-		.with_no_client_auth();
-	client.alpn_protocols = alpn;
-
-	(
-		driver::server::Config::new(Arc::new(server)),
-		driver::client::Config::new(Arc::new(client)),
-	)
-}
+mod tls;
+pub(super) use tls::tls;
 
 pub(super) fn origin_producer() -> origin::Producer {
 	let (origin, driver) = origin::Producer::new(origin::Config::default());
@@ -520,6 +491,70 @@ fn stale_routes_drain() {
 			assert_eq!(client.liveness(), Some(Liveness::Live), "{version}");
 		});
 	}
+}
+
+#[test]
+fn mixed_udp_replay() {
+	use kuic::sim::udp;
+	let run = |seed| {
+		kio::clock::sim::run_seeded(seed, async move {
+			let udp = udp::Network::new(seed);
+			let quic = Network::from_udp(udp.clone());
+			let a = udp.bind(CLIENT).unwrap();
+			let b = udp.bind(SERVER).unwrap();
+			let (server, client) = tls("moq-lite-07");
+			let listener = quic
+				.endpoint(
+					SocketAddr::new(SERVER.ip(), 0),
+					driver::endpoint::Config::default().with_server(server),
+				)
+				.unwrap();
+			let dialer = quic
+				.endpoint(SocketAddr::new(CLIENT.ip(), 0), Default::default())
+				.unwrap();
+			let mut trace = Vec::new();
+			udp.path(CLIENT, SERVER, |path| path.link.jitter = Duration::from_millis(5));
+			for n in 0..8 {
+				let start = kio::clock::now();
+				a.send(SERVER, None, &[0x80, n]);
+				let packet = b.recv().await;
+				assert_eq!(packet.from, CLIENT);
+				assert_eq!(packet.contents, [0x80, n]);
+				trace.push(kio::clock::now() - start);
+			}
+			let totals = udp.totals();
+			assert_eq!(totals.wire_bytes, 16);
+			assert_eq!(totals.queue_drops, 0);
+			let connect = dialer.connect(&client, listener.local_addr(), "localhost").unwrap();
+			let accept = async { listener.accept().await.unwrap().accept().unwrap().await.unwrap() };
+			let (sender, _receiver) = futures::join!(connect, accept);
+			let _sender = sender.unwrap();
+			assert!(udp.totals().wire_bytes > 16);
+			a.send(SERVER, None, &[0x80]);
+			assert_eq!(b.recv().await.contents, [0x80]);
+			trace
+		})
+	};
+	assert_eq!(run(7), run(7));
+	assert_ne!(run(7), run(8));
+}
+
+#[test]
+#[should_panic(expected = "RFC 9000 §17.2")]
+fn quic_observer_rejects_truncated_header() {
+	use driver::endpoint::AsyncUdpSocket;
+	kio::clock::sim::run_seeded(7, async {
+		Network::new(7)
+			.bind(CLIENT)
+			.try_send(&kuic_sock::udp::Transmit {
+				destination: SERVER,
+				contents: &[0x80],
+				ecn: None,
+				segment_size: None,
+				src_ip: None,
+			})
+			.unwrap();
+	});
 }
 
 /// A subscription whose WebTransport session dies under it ends with the session's cause: a

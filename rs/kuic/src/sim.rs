@@ -11,6 +11,7 @@ use rand::{RngExt, rngs::StdRng};
 use crate::{Duration, Instant};
 
 mod rules;
+pub mod udp;
 
 pub use rules::{Rules, Violation};
 

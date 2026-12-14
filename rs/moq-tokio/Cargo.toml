@@ -103,6 +103,7 @@ chrono = "0.4"
 # be driven with synthetic daemon events.
 flume = "0.12"
 kio = { path = "../kio", features = ["manual", "sim"] }
+kuic = { path = "../kuic", default-features = false, features = ["_fuzz"] }
 # A bufferbloated path for the receive-credit tests and benchmark, and held acknowledgments
 # for the track stats test.
 moq-shaper = { path = "../moq-shaper", features = ["test"] }
@@ -134,6 +135,11 @@ workspace-hack = { path = "../workspace-hack" }
 # Stream fanout through the driver on localhost, swept over streams per connection.
 [[bench]]
 name = "fanout"
+harness = false
+
+# Seeded UDP simulation workloads over QUIC and raw sockets.
+[[bench]]
+name = "simulation"
 harness = false
 
 # Accept bursts, Happy Eyeballs, and GOAWAY handover on kio's simulator.
