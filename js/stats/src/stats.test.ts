@@ -234,3 +234,47 @@ test("outcomes preserve distinct records across groups", async () => {
 	reader.close();
 	origin.close();
 });
+
+test("a slow bucket reader drains every listed run before the listing error", async () => {
+	const origin = new Origin.Producer();
+	const broadcast = origin.route(Path.from(".stats/node/a")).broadcast;
+	const consumer = broadcast.consume();
+	const tracks = consumer.tracks();
+	consumer.tracks = () => tracks;
+	const next = tracks.next.bind(tracks);
+	const failure = new Error("listing failed");
+	// Fail the listing after it has reported the queued runs' finishes.
+	let failed = false;
+	tracks.next = async () => {
+		if (failed) throw failure;
+		const event = await next();
+		failed = event?.kind === "finished" && event.name === "bucket.three.json";
+		return event;
+	};
+	const bucket = new Consumer(consumer).bucket("");
+	const first = publish(broadcast, "bucket.one.json");
+	first.update({ epoch: "one" }, key());
+	expect(await bucket.next()).toMatchObject({ kind: "frame", frame: { epoch: "one" } });
+	const second = publish(broadcast, "bucket.two.json");
+	const third = publish(broadcast, "bucket.three.json");
+	const pending = bucket.next();
+	// Let the reader discover both additions before the listing can coalesce them away.
+	await yieldNow();
+	for (const [run, epoch] of [
+		[second, "two"],
+		[third, "three"],
+	] as const) {
+		run.update({ epoch, tiers: { "": {} } }, key());
+		run.finish();
+	}
+	await yieldNow();
+	first.update({ epoch: "one", tiers: { "": {} } }, key());
+	first.finish();
+	expect(await pending).toMatchObject({ kind: "frame", frame: { epoch: "one", tiers: { "": {} } } });
+	for (const epoch of ["two", "three"]) {
+		expect(await bucket.next()).toMatchObject({ kind: "frame", frame: { epoch, tiers: { "": {} } } });
+	}
+	await expect(bucket.next()).rejects.toBe(failure);
+	expect(await bucket.next()).toBeUndefined();
+	origin.close();
+});

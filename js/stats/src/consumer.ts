@@ -97,6 +97,12 @@ export type BucketUpdate = { kind: "frame"; frame: BucketFrame } | { kind: "ende
 type Listed = { listed: Broadcast.TracksEvent | undefined } | { listingFailed: unknown };
 type Read = { read: Timed<BucketFrame> | undefined } | { readFailed: unknown };
 
+type Listing =
+	| { kind: "live"; tracks: Broadcast.Tracks; pending?: Promise<Listed> }
+	| { kind: "ended" }
+	| { kind: "failed"; error: unknown }
+	| { kind: "closed" };
+
 interface Run {
 	name: string;
 	reader: Json.Snapshot.Consumer<BucketFrame>;
@@ -111,17 +117,15 @@ interface Run {
 export class BucketReader {
 	#broadcast: Broadcast.Consumer;
 	#bucket: string;
-	#tracks: Broadcast.Tracks;
-	// Reads that lost a race stay pending and are taken up by the next call, so nothing is dropped.
-	#listing?: Promise<Listed>;
+	#listing: Listing;
+	#queued = new Set<string>();
 	#run?: Run;
-	#closed = false;
 	#reading: Promise<unknown> = Promise.resolve();
 
 	private constructor(broadcast: Broadcast.Consumer, bucket: string) {
 		this.#broadcast = broadcast;
 		this.#bucket = bucket;
-		this.#tracks = broadcast.tracks();
+		this.#listing = { kind: "live", tracks: broadcast.tracks() };
 	}
 
 	static {
@@ -130,9 +134,8 @@ export class BucketReader {
 
 	/**
 	 * The current run's newest frame, `ended` once that run ends with no newer one listed, or
-	 * `undefined` once the broadcast ends. Throws when a run's track fails, such as a frame too
-	 * large to cache, and the next call waits for a newer run; throws when the listing fails, which
-	 * closes the reader.
+	 * `undefined` once the broadcast ends. A run error ends just that run. A listing error
+	 * closes the reader after the current and queued runs have drained.
 	 */
 	next(): Promise<BucketUpdate | undefined> {
 		// Calls run one at a time, since each one advances the shared listing and run.
@@ -143,11 +146,18 @@ export class BucketReader {
 
 	async #next(): Promise<BucketUpdate | undefined> {
 		for (;;) {
-			if (this.#closed) return undefined;
-			this.#listing ??= this.#tracks.next().then(
-				(listed) => ({ listed }),
-				(listingFailed: unknown) => ({ listingFailed }),
-			);
+			const listing = this.#listing;
+			if (listing.kind === "closed") return undefined;
+			if (!this.#run) {
+				const name = this.#queued.values().next().value;
+				if (name !== undefined) {
+					this.#queued.delete(name);
+					const track = this.#broadcast.track(name);
+					this.#run = { name, reader: new Json.Snapshot.Consumer({ track, schema: BucketFrameSchema }) };
+				}
+			}
+
+			// Keep each losing read for the next race, including the last read of a finished track.
 			const run = this.#run;
 			if (run) {
 				run.pending ??= run.reader.latest().then(
@@ -155,61 +165,64 @@ export class BucketReader {
 					(readFailed: unknown) => ({ readFailed }),
 				);
 			}
-
-			const result: Listed | Read = await (run?.pending ? race([this.#listing, run.pending]) : this.#listing);
-			if (this.#closed) return undefined;
-
-			if ("readFailed" in result || "read" in result) {
-				if (!run || this.#run !== run) continue;
-				run.pending = undefined;
-				if ("readFailed" in result) {
-					this.#end(run);
-					throw result.readFailed;
-				}
-				if (result.read) return { kind: "frame", frame: result.read.value };
-				// The run's track ended.
-				this.#end(run);
-				return { kind: "ended" };
-			}
-
-			this.#listing = undefined;
-			if ("listingFailed" in result) {
+			let result: Listed | Read;
+			if (listing.kind === "live") {
+				listing.pending ??= listing.tracks.next().then(
+					(listed) => ({ listed }),
+					(listingFailed: unknown) => ({ listingFailed }),
+				);
+				result = await (run?.pending ? race([listing.pending, run.pending]) : listing.pending);
+			} else if (run?.pending) {
+				result = await run.pending;
+			} else {
 				this.close();
-				throw result.listingFailed;
-			}
-			const event = result.listed;
-			if (!event) {
-				this.close();
+				if (listing.kind === "failed") throw listing.error;
 				return undefined;
 			}
-			// Buckets are tracks of groups, so a datagram track of the same name is not one.
-			if (event.kind === "synced" || event.type === "datagrams") continue;
-			if (event.kind === "added" && parseBucketTrack(event.name)?.bucket === this.#bucket) {
-				// A newer run supersedes the current one.
-				if (this.#run) this.#end(this.#run);
-				const track = this.#broadcast.track(event.name);
-				this.#run = {
-					name: event.name,
-					reader: new Json.Snapshot.Consumer({ track, schema: BucketFrameSchema }),
-				};
-			} else if (event.kind === "removed" && event.name === this.#run?.name) {
-				this.#end(this.#run);
-				return { kind: "ended" };
+			if (this.#listing !== listing) return undefined;
+
+			if ("listingFailed" in result || "listed" in result) {
+				if (listing.kind !== "live") continue;
+				listing.pending = undefined;
+				if ("listingFailed" in result || !result.listed) {
+					listing.tracks.close();
+					this.#listing =
+						"listingFailed" in result ? { kind: "failed", error: result.listingFailed } : { kind: "ended" };
+					continue;
+				}
+				const event = result.listed;
+				if (event.kind === "synced" || event.type === "datagrams") continue;
+				if (event.kind === "added" && parseBucketTrack(event.name)?.bucket === this.#bucket) {
+					this.#queued.add(event.name);
+				} else if (event.kind === "removed") {
+					this.#queued.delete(event.name);
+					if (run?.name === event.name) {
+						this.#end(run);
+						if (!this.#queued.size) return { kind: "ended" };
+					}
+				}
+				continue;
 			}
-			// A finished run is left to its reader, which yields its final frames before it ends.
+
+			if (!run) continue;
+			run.pending = undefined;
+			if ("read" in result && result.read) return { kind: "frame", frame: result.read.value };
+			this.#end(run);
+			if ("readFailed" in result) throw result.readFailed;
+			if (!this.#queued.size && listing.kind === "live") return { kind: "ended" };
 		}
 	}
 
 	#end(run: Run): void {
 		run.reader.close();
-		if (this.#run === run) this.#run = undefined;
+		this.#run = undefined;
 	}
 
 	/** Stop reading. Idempotent. */
 	close(): void {
-		if (this.#closed) return;
-		this.#closed = true;
-		this.#tracks.close();
+		if (this.#listing.kind === "live") this.#listing.tracks.close();
+		this.#listing = { kind: "closed" };
+		this.#queued.clear();
 		if (this.#run) this.#end(this.#run);
 	}
 }
