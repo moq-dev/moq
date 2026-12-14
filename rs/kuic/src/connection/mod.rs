@@ -436,7 +436,12 @@ impl<R: Route> Conn<R> {
 	pub fn poll_timeout(&self) -> Option<Instant> {
 		let credit = match self.state.is_closed() {
 			true => None,
-			false => self.streams.receive_rate_deadline(),
+			false => self
+				.streams
+				.receive_rate_deadline()
+				.into_iter()
+				.chain(self.streams.grant_deadline())
+				.min(),
 		};
 		let paths = self
 			.paths
@@ -614,6 +619,7 @@ impl<R: Route> Conn<R> {
 		assert!(max_datagrams != 0);
 		// A write that blocked on the peer's credit, or the congestion controller, woke this call:
 		// date its wait from here.
+		self.streams.settle_grants(now, self.state.is_closed());
 		self.observe_waits(now);
 		self.forget_retired_new_cids();
 		if let Some(conn) = R::many(self) {
@@ -1996,6 +2002,7 @@ impl<R: Route> Conn<R> {
 		}
 		// A loss, or a probe of the packets in flight, may have queued a retired connection ID again
 		self.forget_retired_new_cids();
+		self.streams.settle_grants(now, self.state.is_closed());
 		self.observe_waits(now);
 	}
 

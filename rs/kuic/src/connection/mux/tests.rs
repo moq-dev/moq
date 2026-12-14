@@ -1270,3 +1270,34 @@ fn waits_drain_then_fail() {
 		Poll::Ready(Err(recv::Error::ConnectionLost))
 	));
 }
+
+/// After MAX_DATA arrives there need be no more traffic to reclaim a dead writer's grant.
+#[test]
+fn late_writer_reclaims_idle_grant() {
+	let mut cfg = config(Version::QMux02);
+	cfg.limits.receive_window = NonZeroU64::new(1024);
+	let mut pair = Pair::new(cfg);
+	let c = &mut pair.client;
+	let first = c.streams().open(Dir::Uni, Default::default()).unwrap();
+	let late = c.streams().open(Dir::Uni, Default::default()).unwrap();
+	let bytes = [1; 1024];
+	c.send_stream(first).write(&mut &bytes[..]).unwrap();
+	let dead = Counter::new();
+	assert!(c.send_stream(first).poll_write(&dead, &mut &bytes[..]).is_pending());
+	pair.drive();
+	read_all(&mut pair.server, first);
+	pair.drive();
+	assert_eq!(dead.wakes(), 1);
+	let c = &mut pair.client;
+	let idle = c.poll_timeout();
+	let driver = Counter::new();
+	assert!(c.poll_transmit(&driver, pair.now).is_pending());
+	let writer = Counter::new();
+	assert!(c.send_stream(late).poll_write(&writer, &mut &bytes[..]).is_pending());
+	assert_eq!(driver.wakes(), 1);
+	let expiry = c.poll_timeout().unwrap();
+	assert!(idle.is_none_or(|at| expiry < at));
+	c.handle_timeout(expiry);
+	assert_eq!(writer.wakes(), 1);
+	assert_eq!(c.send_stream(late).write(&mut &bytes[..]).unwrap(), bytes.len());
+}

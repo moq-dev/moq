@@ -743,7 +743,7 @@ impl StreamsState {
 		if waiting {
 			self.waits.wake(id, Wait::Acked);
 		}
-		self.pass_credit();
+		self.distribute();
 		Ok(reset)
 	}
 
@@ -1349,7 +1349,7 @@ impl StreamsState {
 	/// Handle increase to connection-level flow control limit
 	pub(crate) fn received_max_data(&mut self, n: VarInt) {
 		self.max_data = self.max_data.max(n.into());
-		self.unblock();
+		self.distribute();
 	}
 
 	pub(crate) fn received_max_stream_data(&mut self, id: StreamId, offset: u64) -> Result<(), TransportError> {
@@ -1383,7 +1383,7 @@ impl StreamsState {
 		if self.waits.is_waiting(id, Wait::Write) {
 			self.admission.wait(id, &mut stream.blocked, rank, demand);
 		}
-		self.pass_credit();
+		self.distribute();
 	}
 
 	/// Whether the local send buffer prevents the application from writing more data.
@@ -1398,33 +1398,50 @@ impl StreamsState {
 			.min(self.send_window.saturating_sub(self.buffered_data))
 	}
 
-	/// Hand credit to the writers blocked on the connection window, once it has room
-	///
-	/// Called once per credit event: the peer raising `MAX_DATA`, the send window changing, or an
-	/// ACK batch freeing some of it. Each first revokes grants their writers left unpolled since
-	/// the event before, so a grant always outlives the next event.
-	pub(super) fn unblock(&mut self) {
-		self.admission.age();
-		self.pass_credit();
+	/// Only transmit and timeout drives have a fresh clock. A datagram may have waited in the
+	/// endpoint queue longer than the entire scheduling allowance before it woke the writer.
+	pub(crate) fn settle_grants(&mut self, now: Instant, closed: bool) {
+		if !self.admission.is_idle() && !closed && self.admission.settle(now) {
+			self.distribute();
+			// Credit handed on by expiry gets a full turn of its own.
+			self.admission.settle(now);
+		}
+	}
+
+	/// A dead grant can be the only thing holding up a connection with no more packets due.
+	pub(crate) fn grant_deadline(&self) -> Option<Instant> {
+		self.admission.deadline()
 	}
 
 	/// End a batch of acknowledgements, such as one ACK frame's: one credit event however many
 	/// STREAM frames it acknowledged, granting what they freed at once, top-down
 	pub(crate) fn end_ack_batch(&mut self) {
 		if std::mem::take(&mut self.credit_freed) {
-			self.unblock();
+			self.distribute();
+		}
+	}
+
+	/// Application calls can create a grant outside the driver, even without queuing a transmit.
+	pub(super) fn pass_credit(&mut self) {
+		if self.admission.is_empty() {
+			return;
+		}
+		let armed = self.grant_deadline().is_some();
+		self.grant_waiting();
+		if !armed && self.grant_deadline().is_some() {
+			self.waits.wake_timer();
 		}
 	}
 
 	/// Grant the credit nobody holds to the waiting writers, highest rank first, waking each
 	#[inline]
-	pub(super) fn pass_credit(&mut self) {
+	fn distribute(&mut self) {
 		if !self.admission.is_empty() {
 			self.grant_waiting();
 		}
 	}
 
-	/// [`Self::pass_credit`] once a writer waits
+	/// [`Self::distribute`] once a writer waits
 	///
 	/// Stops at the first writer the headroom above it leaves nothing, since every writer behind
 	/// it keeps at least as much.
@@ -1623,7 +1640,7 @@ impl StreamsState {
 
 	pub(crate) fn set_send_window(&mut self, send_window: u64) {
 		self.send_window = send_window;
-		self.unblock();
+		self.pass_credit();
 	}
 
 	/// The connection receive window now in force.

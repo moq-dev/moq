@@ -348,7 +348,7 @@ impl<T: Transport> Run<T> {
 		}
 		let drained = state.conn.is_drained();
 		waiter.register(&mut state.deadline_changed);
-		let deadline = state.conn.poll_timeout();
+		let mut deadline = state.conn.poll_timeout();
 		let credit = state.conn.send_credit_stats();
 		let held = state.conn.credit_stats().held;
 		drop(state);
@@ -374,6 +374,8 @@ impl<T: Transport> Run<T> {
 			for _ in 0..std::mem::take(&mut self.unconfirmed) {
 				state.conn.transmitted();
 			}
+			// A flush can grant send-window credit after the last transmit poll.
+			deadline = state.conn.poll_timeout();
 		}
 		// Count only what reached the socket: the transport may hold records until its flush
 		// finishes, which then steps the driver again to publish them.
