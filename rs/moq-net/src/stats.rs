@@ -198,7 +198,7 @@ use std::{
 	fmt,
 	sync::{
 		Arc, Mutex, MutexGuard, PoisonError, Weak,
-		atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+		atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence},
 	},
 };
 
@@ -1600,6 +1600,11 @@ impl Registry {
 				// Nothing can join a row only the map holds (that needs the lock held here),
 				// but a meter outliving its session still writes until its last clone drops.
 				let unheld = Arc::strong_count(counters) == 1;
+				if unheld {
+					// Pair with the last writer's Arc release before retiring its relaxed
+					// request counters. Requests never take the live-session lock.
+					fence(Ordering::Acquire);
+				}
 				let (presence, _, empty) = counters.snapshot(now);
 				let closed = unheld && empty;
 				report.sessions.push(SessionEntry {
