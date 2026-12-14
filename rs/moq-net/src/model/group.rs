@@ -2481,7 +2481,8 @@ impl Producer {
 			.then(|| Box::new(Flate::new(Arc::new(Plain::new(charge.extra())), charge.extra())));
 		let log = kio::log::Writer::default();
 		let log_reader = log.reader();
-		let pace = Arc::new(Pace::default());
+		let refly = flate.is_none() && !meta && cache.reflyable();
+		let pace = Arc::new(Pace::new(cache.report(&charge, refly)));
 		let group_state = GroupState {
 			content: None,
 			log,
@@ -2512,9 +2513,6 @@ impl Producer {
 			#[cfg(feature = "async")]
 			timed_last: Mutex::new(None),
 		};
-		if let Some(report) = cache.report(&group_state.charge, group_state.reflies()) {
-			pace.report(report);
-		}
 		let state = kio::Producer::new(group_state);
 		let alive = Arc::new(Alive {
 			fall: AtomicU8::new(Fall::Live as u8),

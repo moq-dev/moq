@@ -21,7 +21,7 @@
 //! shed what all of its readers took (behind the slowest) before what only the fastest did.
 
 use std::sync::{
-	Arc, Mutex, OnceLock, PoisonError, Weak,
+	Arc, Mutex, PoisonError, Weak,
 	atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::task::Waker;
@@ -68,7 +68,7 @@ pub(super) struct Pace {
 	writer: Mutex<Option<Waker>>,
 	// Told when the fastest reader takes a frame the copy still holds, for the session
 	// live-edge budget and the pool's unread window.
-	report: OnceLock<cache::Report>,
+	report: Option<cache::Report>,
 	// Where each cursor of the copy reads next, and the slowest as a shed last found it.
 	readers: Mutex<Readers>,
 	// Set when a cursor joins, moves, or leaves, so the next shed looks for the slowest again
@@ -87,7 +87,7 @@ impl Default for Pace {
 			front: AtomicU64::default(),
 			parked: AtomicBool::default(),
 			writer: Mutex::default(),
-			report: OnceLock::default(),
+			report: None,
 			readers: Mutex::default(),
 			moved: AtomicBool::default(),
 			window: AtomicU64::new(AHEAD),
@@ -148,7 +148,7 @@ impl Pace {
 		}
 		cursors.push(Arc::downgrade(&reading));
 		self.moved.store(true, Ordering::Relaxed);
-		if let Some(report) = self.report.get() {
+		if let Some(report) = &self.report {
 			report.update(|window| {
 				window.readers += 1;
 				self.snapshot(window);
@@ -170,7 +170,7 @@ impl Pace {
 	/// already under way, which then leaves the next to look again.
 	pub fn leave(&self, reading: &Reading) {
 		reading.0.gone.store(true, Ordering::SeqCst);
-		if let Some(report) = self.report.get() {
+		if let Some(report) = &self.report {
 			report.update(|w| w.readers -= 1);
 		}
 		self.moved.store(true, Ordering::SeqCst);
@@ -211,28 +211,32 @@ impl Pace {
 	}
 
 	/// A reader took the frame ending at `end`, and every frame before it.
+	#[inline]
 	pub fn took(&self, end: u64) {
 		// The common case, a reader trailing the fastest one, writes nothing.
-		if self.read.load(Ordering::Relaxed) >= end {
+		let prior = self.read.load(Ordering::Relaxed);
+		if prior >= end {
 			return;
 		}
 		// SeqCst pairs with `park`: either this sees the writer parked, or it sees the read.
-		let prior = self.read.fetch_max(end, Ordering::SeqCst);
+		self.read.fetch_max(end, Ordering::SeqCst);
 		self.wake();
-		if let Some(report) = self.report.get()
+		if let Some(report) = &self.report
 			&& end > self.front.load(Ordering::SeqCst)
 		{
 			if Self::sample(prior, end) {
-				report.update(|window| self.snapshot(window));
+				self.flush_window();
 			}
 			report.took();
 		}
 	}
 
-	/// Report reader progress through `report`, so the copy's session, past its live-edge
-	/// budget, visits only the edges with taken frames to shed.
-	pub fn report(&self, report: cache::Report) {
-		let _ = self.report.set(report);
+	/// Install the copy's progress sink before any cursor can join.
+	pub fn new(report: Option<cache::Report>) -> Self {
+		Self {
+			report,
+			..Self::default()
+		}
 	}
 
 	/// Report the taken frames the copy still holds again, as a frame read does: a shed that
@@ -241,7 +245,7 @@ impl Pace {
 		// SeqCst pairs with the fence a reclaim's shed takes: either that shed sees what made
 		// the frames sheddable, or this sees the track unlisted.
 		std::sync::atomic::fence(Ordering::SeqCst);
-		if let Some(report) = self.report.get()
+		if let Some(report) = &self.report
 			&& self.read() > self.front.load(Ordering::SeqCst)
 		{
 			report.took();
@@ -253,7 +257,7 @@ impl Pace {
 	pub fn retake_inflated(&self) {
 		// SeqCst pairs with the fence a reclaim's shed takes, as [`Self::retake`] does.
 		std::sync::atomic::fence(Ordering::SeqCst);
-		if let Some(report) = self.report.get() {
+		if let Some(report) = &self.report {
 			report.took();
 		}
 	}
@@ -264,7 +268,7 @@ impl Pace {
 	pub fn decoded(&self) {
 		// SeqCst pairs with the fence a reclaim's shed takes, as [`Self::retake`] does.
 		std::sync::atomic::fence(Ordering::SeqCst);
-		if let Some(report) = self.report.get() {
+		if let Some(report) = &self.report {
 			report.decoded();
 		}
 	}
@@ -305,8 +309,9 @@ impl Pace {
 	}
 
 	/// Flush any partial batch at the end of a copy.
+	#[inline(never)]
 	pub fn flush_window(&self) {
-		if let Some(report) = self.report.get() {
+		if let Some(report) = &self.report {
 			report.update(|window| self.snapshot(window));
 		}
 	}
@@ -318,7 +323,7 @@ impl Pace {
 		let prior = self.written();
 		let end = prior + cost;
 		self.written.store(end, Ordering::Release);
-		if Self::sample(prior, end) {
+		if self.report.is_some() && Self::sample(prior, end) {
 			self.flush_window();
 		}
 		end
@@ -329,7 +334,9 @@ impl Pace {
 	pub fn shed(&self, end: u64) {
 		// SeqCst pairs with `park`, as a read does.
 		self.front.fetch_max(end, Ordering::SeqCst);
-		self.flush_window();
+		if end > self.read() {
+			self.flush_window();
+		}
 		self.wake();
 	}
 
