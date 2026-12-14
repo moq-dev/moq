@@ -313,9 +313,10 @@ impl Stream<'_> {
 	/// an eviction fails it. Recording the `want` lets a connection window every reader is
 	/// waiting on be recovered by evicting the stream ranked lowest by [`Self::set_priority()`].
 	/// Bytes that arrived stay leasable after the connection is lost, and only then does this fail
-	/// with [`Error::ConnectionLost`]. Fails with the peer's [`Error::Reset`] once the stream was
-	/// reset and fewer than `want` bytes are left before it; a failure with none left frees the
-	/// stream, as releasing a consumed FIN lease does.
+	/// with [`Error::ConnectionLost`]. Once the stream was reset with fewer than `want` bytes left
+	/// before it, fails with the peer's [`Error::Truncated`] while some are left, which a smaller
+	/// lease still takes, and with [`Error::Reset`] once none are, which frees the stream as
+	/// releasing a consumed FIN lease does.
 	///
 	/// Nothing is evicted while the peer has connection credit left, so while the leased and
 	/// unread bytes of every stream together stay below the connection receive window. A receiver
@@ -413,7 +414,7 @@ impl Stream<'_> {
 				// a smaller one can still take the rest.
 				if lease.len > 0 {
 					self.state.unlooked.remove(&self.id);
-					return (Some(Err(Error::Reset(code))), false);
+					return (Some(Err(Error::Truncated(code))), false);
 				}
 				let recv = self.state.recv.remove(&self.id).flatten().expect("filled above");
 				let credit = self.state.stream_recv_freed(self.id, recv);
