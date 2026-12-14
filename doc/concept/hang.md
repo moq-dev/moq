@@ -130,9 +130,9 @@ by image type and size. Each group contains one complete image.
 }
 ```
 
-In Rust, feed the latest captured or decoded frame to one
-`moq_video::thumbnail::Producer` per rendition. Use a surface that supports
-`Surface::to_rgba`. GPU-only surfaces without CPU readback cannot be encoded.
+In Rust, use one `moq_video::thumbnail::Producer` per rendition. Call
+`update` with each captured or decoded frame and drive `refresh` alongside
+capture. The surface must support CPU readback through `Surface::to_rgba`.
 
 The first live reader triggers the first encode. Later joins and
 [`refresh()` requests](/concept/moq-lite#refresh) share the next encode once

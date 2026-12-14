@@ -2,7 +2,6 @@ use super::*;
 use crate::Surface;
 use futures::poll;
 use moq_mux::catalog::{CatalogFormat, Stream as _};
-use moq_net::Timestamp;
 
 fn picture(pixel: [u8; 4]) -> Arc<Frame> {
 	let size = Size::new(16, 12);
@@ -11,20 +10,9 @@ fn picture(pixel: [u8; 4]) -> Arc<Frame> {
 	Arc::new(Frame::new(Timestamp::from_secs(999).unwrap(), surface))
 }
 
-async fn still(
-	run: &mut std::pin::Pin<Box<impl Future<Output = Result<(), Error>>>>,
-	reader: &mut moq_net::track::Subscriber,
-	at: Timestamp,
-) -> bytes::Bytes {
-	let mut group = kio::wait(|waiter| {
-		if let Poll::Ready(result) = waiter.poll_future(run.as_mut()) {
-			panic!("thumbnail producer ended early: {result:?}");
-		}
-		reader.poll_recv_group(waiter)
-	})
-	.await
-	.unwrap()
-	.unwrap();
+async fn still(producer: &mut Producer, reader: &mut moq_net::track::Subscriber, at: Timestamp) -> bytes::Bytes {
+	producer.refresh().await.unwrap();
+	let mut group = reader.recv_group().await.unwrap().unwrap();
 	let frame = group.read_frame().await.unwrap().unwrap();
 	assert_eq!(group.start, at.value());
 	assert_eq!(frame.timestamp, at);
@@ -50,9 +38,9 @@ async fn refresh_samples_the_latest_picture_on_the_catalog_clock() {
 	let catalog = moq_mux::catalog::Producer::<()>::new(&mut broadcast, Default::default()).unwrap();
 	let interval = Duration::from_secs(2);
 	let red = picture([255, 0, 0, 255]);
-	let frames = kio::Producer::new(Some(red.clone()));
-	let options = Options::new("image/png", red.size(), interval);
-	let producer = Producer::new(&broadcast, &catalog, options).await.unwrap();
+
+	let options = Options::new(Format::Png, red.size(), interval);
+	let mut producer = Producer::new(&broadcast, &catalog, options).unwrap();
 	let name = producer.name().to_owned();
 	let viewer = broadcast.consume();
 	let mut catalogs = moq_mux::catalog::Consumer::<()>::new(&viewer, CatalogFormat::Hang)
@@ -65,16 +53,19 @@ async fn refresh_samples_the_latest_picture_on_the_catalog_clock() {
 	);
 	assert_eq!(root.sync.clock, catalog.clock().wall());
 
-	let mut run = Box::pin(producer.run(frames.consume()));
-	assert!(poll!(&mut run).is_pending());
+	producer.update(red.clone());
+	let demand = producer.demand();
+	assert!(!demand.wanted());
+	assert!(poll!(std::pin::pin!(producer.refresh())).is_pending());
 	clock.advance(Duration::from_millis(1)).unwrap();
 	let mut reader = viewer.track(&name).unwrap().subscribe(None).await.unwrap();
+	assert!(demand.wanted());
 	assert_eq!(reader.info().refresh.interval, Some(interval));
 	assert!(
 		reader.poll_recv_group(&kio::Waiter::noop()).is_pending(),
 		"encoded before the first reader"
 	);
-	let first = still(&mut run, &mut reader, catalog.clock().now()).await;
+	let first = still(&mut producer, &mut reader, catalog.clock().now()).await;
 	assert_eq!(
 		png_pixels(&first),
 		red.surface.to_rgba(&Default::default()).unwrap().data()
@@ -84,26 +75,25 @@ async fn refresh_samples_the_latest_picture_on_the_catalog_clock() {
 	let _refresh = reader.refresh();
 	let _again = reader.refresh();
 	clock.advance(interval).unwrap();
-	let same = still(&mut run, &mut reader, catalog.clock().now()).await;
+	let same = still(&mut producer, &mut reader, catalog.clock().now()).await;
 	assert_eq!(png_pixels(&same), png_pixels(&first));
 
 	// A second live join requests a new sample after the interval. Intermediate
 	// pictures are replaced even while the request waits.
 	let _late = viewer.track(&name).unwrap().subscribe(None).await.unwrap();
-	*frames.write().ok().unwrap() = Some(picture([0, 255, 0, 255]));
+	producer.update(picture([0, 255, 0, 255]));
 	clock.advance(interval / 2).unwrap();
-	assert!(poll!(&mut run).is_pending());
+	assert!(poll!(std::pin::pin!(producer.refresh())).is_pending());
 	assert!(reader.poll_recv_group(&kio::Waiter::noop()).is_pending());
 	let blue = picture([0, 0, 255, 255]);
-	*frames.write().ok().unwrap() = Some(blue.clone());
+	producer.update(blue.clone());
 	clock.advance(interval / 2).unwrap();
-	let last = still(&mut run, &mut reader, catalog.clock().now()).await;
+	let last = still(&mut producer, &mut reader, catalog.clock().now()).await;
 	assert_eq!(
 		png_pixels(&last),
 		blue.surface.to_rgba(&Default::default()).unwrap().data()
 	);
-	drop(frames);
-	run.await.unwrap();
+	drop(producer.finish().unwrap());
 	assert!(reader.recv_group().await.unwrap().is_none());
 	assert!(catalog.snapshot().thumbnail.is_empty());
 }
@@ -113,40 +103,39 @@ async fn independent_renditions_wait_for_the_first_frame_and_advance_on_same_tic
 	let _clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::<()>::new(&mut broadcast, Default::default()).unwrap();
-	let frames = kio::Producer::new(None);
-	let full = Producer::new(
+
+	let mut full = Producer::new(
 		&broadcast,
 		&catalog,
-		Options::new("image/png", Size::new(16, 12), Duration::ZERO),
+		Options::new(Format::Png, Size::new(16, 12), Duration::ZERO),
 	)
-	.await
 	.unwrap();
-	let small = Producer::new(
+	let mut small = Producer::new(
 		&broadcast,
 		&catalog,
-		Options::new("image/jpeg", Size::new(9, 7), Duration::ZERO),
+		Options::new(Format::Jpeg, Size::new(9, 7), Duration::ZERO),
 	)
-	.await
 	.unwrap();
 	assert_eq!(catalog.snapshot().thumbnail.renditions.len(), 2);
 	let viewer = broadcast.consume();
 	let mut reader = viewer.track(small.name()).unwrap().subscribe(None).await.unwrap();
-	let mut run = Box::pin(small.run(frames.consume()));
-	assert!(poll!(&mut run).is_pending());
+
+	assert!(poll!(std::pin::pin!(small.refresh())).is_pending());
 	assert!(reader.poll_recv_group(&kio::Waiter::noop()).is_pending());
 	let full_name = full.name().to_owned();
-	let mut full_run = Box::pin(full.run(frames.consume()));
-	*frames.write().ok().unwrap() = Some(picture([255, 0, 0, 255]));
+	let red = picture([255, 0, 0, 255]);
+	small.update(red.clone());
+	full.update(red);
 	let at = catalog.clock().now();
-	let jpeg = still(&mut run, &mut reader, at).await;
+	let jpeg = still(&mut small, &mut reader, at).await;
 	let mut decoder = zune_jpeg::JpegDecoder::new(zune_jpeg::zune_core::bytestream::ZCursor::new(&jpeg));
 	let rgb = decoder.decode().unwrap();
 	assert_eq!(decoder.dimensions(), Some((9, 7)));
 	assert!(rgb.as_chunks::<3>().0.iter().all(|p| p[0] > p[1] && p[0] > p[2]));
-	assert!(poll!(&mut full_run).is_pending());
+	assert!(poll!(std::pin::pin!(full.refresh())).is_pending());
 	let mut other = viewer.track(&full_name).unwrap().subscribe(None).await.unwrap();
 	assert!(other.poll_recv_group(&kio::Waiter::noop()).is_pending());
-	let image = still(&mut full_run, &mut other, at).await;
+	let image = still(&mut full, &mut other, at).await;
 	assert_eq!(
 		png_pixels(&image),
 		picture([255, 0, 0, 255])
@@ -155,18 +144,30 @@ async fn independent_renditions_wait_for_the_first_frame_and_advance_on_same_tic
 			.unwrap()
 			.data()
 	);
-	let _refresh = reader.refresh();
-	*frames.write().ok().unwrap() = Some(picture([0, 0, 255, 255]));
+	let finished = full.finish().unwrap();
+	assert_eq!(finished.demand().name(), full_name);
+	assert!(other.recv_group().await.unwrap().is_none());
+	assert_eq!(catalog.snapshot().thumbnail.renditions.len(), 2);
+	drop(finished);
+	assert_eq!(catalog.snapshot().thumbnail.renditions.len(), 1);
+	// On an empty track the join already asks for the first group, so refresh()
+	// returns immediately. Keep a prior group to exercise an actual request ticket
+	// while the producer is waiting for input.
+	small.latest = None;
+	let mut request = reader.refresh();
+	assert!(poll!(&mut request).is_pending());
+	assert!(poll!(std::pin::pin!(small.refresh())).is_pending());
+	assert!(poll!(&mut request).is_pending());
+	small.update(picture([0, 0, 255, 255]));
 	let next = still(
-		&mut run,
+		&mut small,
 		&mut reader,
 		at.checked_add(Timestamp::from_micros(1).unwrap()).unwrap(),
 	)
 	.await;
+	request.await.unwrap();
 	assert_ne!(next, jpeg);
-	drop(frames);
-	run.await.unwrap();
-	full_run.await.unwrap();
+	drop(small.finish().unwrap());
 	assert!(catalog.snapshot().thumbnail.is_empty());
 }
 
@@ -174,19 +175,79 @@ async fn independent_renditions_wait_for_the_first_frame_and_advance_on_same_tic
 async fn unsupported_renditions_are_refused_before_publication() {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::<()>::new(&mut broadcast, Default::default()).unwrap();
-	for (mime, size) in [
-		("image/avif", Size::new(16, 12)),
-		("image/jpeg", Size::new(65536, 1)),
-		("image/png", Size::new(0, 12)),
-		("image/png", Size::new(u32::MAX, u32::MAX)),
+	assert!("image/avif".parse::<Format>().is_err());
+	for format in [Format::Png, Format::Jpeg] {
+		assert_eq!(format.to_string().parse::<Format>().unwrap(), format);
+	}
+	for (format, size) in [
+		(Format::Jpeg, Size::new(65536, 1)),
+		(Format::Png, Size::new(0, 12)),
+		(Format::Png, Size::new(u32::MAX, u32::MAX)),
 	] {
-		let mut options = Options::new(mime, size, Duration::ZERO);
+		let mut options = Options::new(format, size, Duration::ZERO);
 		options.track = Some("still".into());
-		assert!(Producer::new(&broadcast, &catalog, options).await.is_err());
+		assert!(Producer::new(&broadcast, &catalog, options).is_err());
 		assert!(catalog.snapshot().thumbnail.is_empty());
 	}
-	let mut options = Options::new("image/png", Size::new(16, 12), Duration::ZERO);
+	let mut options = Options::new(Format::Png, Size::new(16, 12), Duration::ZERO);
 	options.track = Some("still".into());
-	let producer = Producer::new(&broadcast, &catalog, options).await.unwrap();
+	let producer = Producer::new(&broadcast, &catalog, options).unwrap();
 	assert_eq!(producer.name(), "still");
+}
+
+#[tokio::test(start_paused = true)]
+async fn closure_wakes_refresh_before_the_first_picture() {
+	let _clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = moq_mux::catalog::Producer::<()>::new(&mut broadcast, Default::default()).unwrap();
+	let mut producer = Producer::new(
+		&broadcast,
+		&catalog,
+		Options::new(Format::Png, Size::new(16, 12), Duration::ZERO),
+	)
+	.unwrap();
+	let mut track = Some(producer.track.track().clone());
+	let result = kio::wait(|waiter| {
+		let result = producer.poll_refresh(waiter);
+		if let Some(track) = track.take() {
+			assert!(result.is_pending());
+			drop(track.finish().unwrap());
+		}
+		result
+	})
+	.await;
+	assert!(result.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_refresh_keeps_the_in_flight_sample() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = moq_mux::catalog::Producer::<()>::new(&mut broadcast, Default::default()).unwrap();
+	let mut producer = Producer::new(
+		&broadcast,
+		&catalog,
+		Options::new(Format::Png, Size::new(16, 12), Duration::ZERO),
+	)
+	.unwrap();
+	let mut reader = producer.track.track().subscribe(None);
+	let red = picture([255, 0, 0, 255]);
+	producer.update(red.clone());
+	// Control completion explicitly so cancellation cannot race a fast encoder.
+	let timestamp = producer.track.timestamp(None).unwrap();
+	let reply = kio::Producer::new(None);
+	producer.state = State::Encoding {
+		timestamp,
+		result: reply.consume(),
+	};
+	assert!(poll!(std::pin::pin!(producer.refresh())).is_pending());
+	clock.advance(Duration::from_secs(1)).unwrap();
+	producer.update(picture([0, 0, 255, 255]));
+	*reply.write().ok().unwrap() = Some(Ok(producer.encoder.encode(&red).unwrap()));
+	drop(reply);
+	let bytes = still(&mut producer, &mut reader, timestamp).await;
+	assert_eq!(
+		png_pixels(&bytes),
+		red.surface.to_rgba(&Default::default()).unwrap().data()
+	);
 }
