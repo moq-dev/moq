@@ -12,7 +12,7 @@ import { wireOf } from "../wire.ts";
 import { webTransportDialed } from "./browser.ts";
 import { type ConnectProps, establish, normalizeVersions, Reached, reachable, refusedCredential } from "./connect.ts";
 import { type Answer, Dials } from "./dials.ts";
-import { parse } from "./endpoint.ts";
+import { isLocal, parse } from "./endpoint.ts";
 import { DISCOVERY_REMOVED } from "./forward.ts";
 import { DEFAULT_HANDOVER, dialed, type Goaway, type Handover, handover, pinnedTransport, target } from "./goaway.ts";
 import { checkCost, connectTimeout } from "./handshake.ts";
@@ -65,8 +65,11 @@ type Signed = { tokens: readonly string[]; left: Duration | null } | Extract<Ans
  * wait out this backoff and count against the timeout.
  *
  * In a browser, a page hidden with `pagehide` or frozen in the background ends its sessions
- * and stops retrying until it is visible again, keeping a URL that gave up stopped. A wait in
- * progress ends early when the browser comes back `online`, which also resets the delay to
+ * and stops retrying until it is visible again, keeping a URL that gave up stopped. While the
+ * page is hidden without being frozen, retries cap at 30 s unless {@link Backoff.max} is set,
+ * and non-local URLs pause retries while `navigator.onLine` is `false` so background/offline
+ * outages do not burn the browser's WebTransport handshake throttle. A wait in progress ends
+ * early when the browser comes back `online`, which also resets the delay to
  * {@link Backoff.initial}, or when the page becomes visible; an in-flight dial started before
  * `online` or while hidden restarts promptly too. The timeout still applies in every case.
  */
@@ -163,6 +166,13 @@ const DEFAULT_BACKOFF: Required<Backoff> = {
 };
 
 /**
+ * Default backoff ceiling while `document.hidden` is true, so backgrounded/Doze outages do not
+ * hammer `new WebTransport` every 5 s and trip Chromium's per-renderer handshake throttle.
+ * Only used when the caller leaves {@link Backoff.max} unset; returning to visible wakes early.
+ */
+const HIDDEN_BACKOFF_MAX = Duration.secs(30);
+
+/**
  * {@link Backoff} resolved against its defaults, with the same meaning as moq-tokio's
  * backoff. Throws a RangeError for a value that has none.
  *
@@ -173,6 +183,7 @@ function pacing(backoff: Backoff) {
 	const initial = backoff.initial ?? DEFAULT_BACKOFF.initial;
 	// `null` means no bound, so only `undefined` takes the default.
 	const cap = backoff.max === undefined ? DEFAULT_BACKOFF.max : backoff.max;
+	const hiddenCap = backoff.max === undefined ? HIDDEN_BACKOFF_MAX : cap;
 	const multiplier = backoff.multiplier ?? DEFAULT_BACKOFF.multiplier;
 	if (!Number.isFinite(multiplier)) throw new RangeError(`invalid backoff.multiplier: ${multiplier}`);
 	// Zero would count every session as healthy, resetting the retry window forever under a
@@ -191,9 +202,14 @@ function pacing(backoff: Backoff) {
 		// capped delay already redials no faster than the backoff would allow. Uncapped, the
 		// healthy bar is the only rate the config names.
 		settled: cap ?? healthy,
+		/** The active ceiling for the page's visibility state. */
+		limit(hidden: boolean): Duration | null {
+			return hidden ? hiddenCap : cap;
+		},
 		/** The delay after one that waited `delay`. */
-		next(delay: Duration): Duration {
-			const next = Math.min(delay.asNanos() * growth, cap?.asNanos() ?? Number.POSITIVE_INFINITY);
+		next(delay: Duration, hidden = false): Duration {
+			const limit = hidden ? hiddenCap : cap;
+			const next = Math.min(delay.asNanos() * growth, limit?.asNanos() ?? Number.POSITIVE_INFINITY);
 			// Saturates, as Rust's Duration does, rather than overflowing the wait.
 			return Number.isFinite(next) ? Duration.nanos(next) : delay;
 		},
@@ -387,7 +403,7 @@ export class Reload {
 
 	#tick = new Signal(0);
 	// Wakes a pending retry backoff timer early (e.g. on browser `online` or becoming visible).
-	#wake: (() => void) | undefined;
+	#wake: ((source: "visible" | "online") => void) | undefined;
 
 	// True after the browser freezes or hides the page until it visibly resumes.
 	#suspended = new Signal(false);
@@ -471,7 +487,7 @@ export class Reload {
 					return;
 				}
 				this.#suspended.set(false);
-				if (this.#wake) this.#wake();
+				if (this.#wake) this.#wake("visible");
 				else this.#redial(true);
 			};
 			this.#suspension.event(doc, "resume", resume);
@@ -482,7 +498,7 @@ export class Reload {
 			this.#signals.event(win, "online", () => {
 				if (this.#wake) {
 					this.#delay = undefined;
-					this.#wake();
+					this.#wake("online");
 				} else {
 					this.#redial(false, true);
 				}
@@ -1092,29 +1108,44 @@ export class Reload {
 		});
 	}
 
-	// Run `due` once `wait` passes, or `woken` once an early wake (`online`, the page becoming
-	// visible) cuts the wait short: whichever comes first, once, and neither after this run
-	// tears down.
-	#waitOut(effect: Effect, wait: Duration, due: () => void, woken: () => void = due): void {
+	// Run `due` once `wait` passes (when non-null), or `woken` once an early wake (`online`,
+	// the page becoming visible) cuts the wait short: whichever comes first, once, and neither
+	// after this run tears down.
+	#waitOut(
+		effect: Effect,
+		wait: Duration | null,
+		due: () => void,
+		woken: () => void = due,
+		onlyWhenOnline = false,
+	): void {
 		const claim = (fire: () => void) => () => {
 			if (this.#wake !== wake) return;
 			this.#wake = undefined;
 			fire();
 		};
-		const wake = claim(woken);
+		const runWoken = claim(woken);
+		const wake = (source: "visible" | "online") => {
+			// While paused for an offline browser, tab switches don't wake a doomed dial
+			// unless the browser has come back online without firing `online`.
+			if (onlyWhenOnline && source === "visible" && globalThis.navigator?.onLine === false) return;
+			runWoken();
+		};
 		this.#wake = wake;
 		effect.cleanup(() => {
 			if (this.#wake === wake) this.#wake = undefined;
 		});
-		effect.timer(claim(due), wait);
+		if (wait !== null) effect.timer(claim(due), wait);
 	}
 
 	// The jittered wait before the next attempt, escalating the delay for the one after.
 	// Equal jitter, so a fleet of tabs knocked offline together doesn't reconnect on the same tick.
 	#backoff(): Duration {
-		this.#delay ??= this.#pacing.initial;
-		const wait = this.#delay.mul(0.5 + Math.random() / 2);
-		this.#delay = this.#pacing.next(this.#delay);
+		const hidden = Boolean(globalThis.document?.hidden);
+		const limit = this.#pacing.limit(hidden);
+		const current = this.#delay ?? this.#pacing.initial;
+		const bounded = limit === null ? current : current.min(limit);
+		const wait = bounded.mul(0.5 + Math.random() / 2);
+		this.#delay = this.#pacing.next(bounded, hidden);
 		return wait;
 	}
 
@@ -1130,7 +1161,6 @@ export class Reload {
 		const at = now();
 		// A healthy session's end starts the window here.
 		this.#deadline ??= this.#window(at);
-		const wait = this.#backoff();
 
 		// No attempt starts once the window has passed: a wait that reaches the deadline gives up
 		// there instead of dialing, unless an early wake dials before it.
@@ -1154,6 +1184,18 @@ export class Reload {
 			if (deadline !== null && now().ge(deadline)) return giveUp();
 			this.#tick.update((prev) => Math.max(prev, tick));
 		};
+
+		// While the browser reports no network interface, wait for `online` instead of burning
+		// WebTransport throttle slots against a known-offline stack. Local/loopback endpoints
+		// stay retryable since they can still answer while offline.
+		const nextUrl = this.#redirect.peek() ?? (this.#sequence ? new URL(this.#sequence.href) : undefined);
+		if (browserOffline(nextUrl)) {
+			if (left !== undefined) this.#waitOut(effect, left, giveUp, dial, true);
+			else this.#waitOut(effect, null, dial, dial, true);
+			return;
+		}
+
+		const wait = this.#backoff();
 		if (left !== undefined && wait.ge(left)) this.#waitOut(effect, left, giveUp, dial);
 		else this.#waitOut(effect, wait, dial);
 	}
@@ -1275,6 +1317,20 @@ export function pumpAnnounced(effect: Effect, upstream: Announce.Routes, produce
 			}
 		}
 	});
+}
+
+/**
+ * Whether the browser currently reports no network interface (`navigator.onLine === false`) and
+ * `url` names a non-local endpoint. Local/loopback endpoints stay retryable while offline.
+ */
+function browserOffline(url: URL | undefined): boolean {
+	if (typeof globalThis.window === "undefined" || typeof globalThis.document === "undefined") return false;
+	if (globalThis.navigator?.onLine !== false || url === undefined) return false;
+	try {
+		return !isLocal(parse(url));
+	} catch {
+		return false;
+	}
 }
 
 /**

@@ -1084,6 +1084,54 @@ test("a hedge that opens after the first dial failed still wins", async () => {
 	}
 });
 
+test("a WebTransport dial is not hedged while the page is hidden", async () => {
+	using clock = manual();
+	const previousDocument = globalThis.document;
+	const doc = { hidden: true };
+	Object.assign(globalThis, { document: doc });
+	const plan = webTransportPlan(clock, () => "hang");
+	const controller = new AbortController();
+	try {
+		const attempt = track(connect(url, { websocket: { enabled: false }, signal: controller.signal }));
+		await clock.advance(Duration.millis(2_000));
+		expect(plan.dials.map((dial) => dial.at)).toEqual([0]);
+
+		controller.abort();
+		await settle();
+		expect(attempt.outcome()).toBeDefined();
+		expect(plan.dials.map((dial) => dial.closes)).toEqual([1]);
+	} finally {
+		plan.restore();
+		Object.assign(globalThis, { document: previousDocument });
+	}
+});
+
+test("a WebTransport dial is not hedged if the page hides before the hedge timer elapses", async () => {
+	using clock = manual();
+	const previousDocument = globalThis.document;
+	const doc = { hidden: false };
+	Object.assign(globalThis, { document: doc });
+	const plan = webTransportPlan(clock, () => "hang");
+	const controller = new AbortController();
+	try {
+		const attempt = track(connect(url, { websocket: { enabled: false }, signal: controller.signal }));
+		await clock.advance(Duration.millis(400));
+		expect(plan.dials.length).toBe(1);
+
+		doc.hidden = true;
+		await clock.advance(Duration.millis(1_000));
+		expect(plan.dials.map((dial) => dial.at)).toEqual([0]);
+
+		controller.abort();
+		await settle();
+		expect(attempt.outcome()).toBeDefined();
+		expect(plan.dials.map((dial) => dial.closes)).toEqual([1]);
+	} finally {
+		plan.restore();
+		Object.assign(globalThis, { document: previousDocument });
+	}
+});
+
 test("when the WebSocket wins, every WebTransport dial is closed", async () => {
 	using clock = manual();
 	const plan = webTransportPlan(clock, () => "hang");

@@ -814,7 +814,8 @@ function closeLosers(contenders: Promise<WebTransport | Qmux | undefined>[], win
  * its own, only by the attempt's `timeout`: the browser's handshake timer
  * tells a silent dial from a slow one, which script cannot, and every dial the browser fails
  * or abandons counts against its WebTransport throttle. A first dial that fails outright is
- * not hedged; that is left to the caller's retry.
+ * not hedged; that is left to the caller's retry. Hedging is also skipped while the page is
+ * hidden so background/sleep outages do not double failed handshakes against that throttle.
  */
 async function hedgeWebTransport(
 	url: URL,
@@ -828,13 +829,14 @@ async function hedgeWebTransport(
 	if (!target) return undefined;
 
 	const first = dialWebTransport(target, cancel);
+	if (globalThis.document?.hidden) return first;
 
 	// The first dial opening, failing, or being cancelled settles this before the delay does.
 	const hedge = await timeout(WEBTRANSPORT_HEDGE, first).then(
 		() => false,
 		(err: unknown) => err instanceof Elapsed,
 	);
-	if (!hedge) return first;
+	if (!hedge || globalThis.document?.hidden) return first;
 	console.debug(show(parse(url)), `WebTransport not open after ${WEBTRANSPORT_HEDGE}; dialing a second`);
 
 	const dials = [first, dialWebTransport(target, cancel)];
