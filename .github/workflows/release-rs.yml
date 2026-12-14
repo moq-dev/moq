@@ -117,7 +117,7 @@ jobs:
           git checkout --detach FETCH_HEAD
           # The release-plz branch can predate the named dev shells.
           nix develop --command just rs cargo-nix
-          nix develop --command python3 sh/version.py sync-locks
+          nix develop --command just version sync-locks
           git add -u -- rs/Cargo.nix rs/crate-hashes.json '*/Cargo.lock'
           if git diff --cached --quiet; then
             echo "Nix plan and standalone lockfiles are current."
