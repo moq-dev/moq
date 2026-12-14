@@ -1470,7 +1470,7 @@ pub(super) struct Track {
 	declared: AtomicBool,
 
 	// A failed successor can restart the clock below it without taking the track's write lock.
-	loosened: AtomicU64,
+	loosened: Mutex<Changes>,
 
 	// What the frames this track's groups are still receiving may allocate up front,
 	// shared with every track minted from the same origin handle.
@@ -1545,6 +1545,15 @@ impl Largest {
 		}
 		self.position = Some(position);
 	}
+}
+
+/// Recent changes that can undo a ranked verdict. Keep a small batch inline so a
+/// relay can receive several streams between picks without storing a log per reader.
+/// A reader further behind simply judges its backlog again.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Changes {
+	pub(super) count: usize,
+	pub(super) keys: [u64; 8],
 }
 
 impl Track {
@@ -1679,7 +1688,7 @@ impl Track {
 			frames,
 			edges,
 			moves: AtomicU64::new(0),
-			loosened: AtomicU64::new(0),
+			loosened: Mutex::default(),
 			seq: AtomicU64::new(0),
 			subscriber: AtomicI8::new(i8::MIN),
 			publisher: AtomicI8::new(0),
@@ -1875,16 +1884,18 @@ impl Track {
 		self.moves.load(Ordering::Relaxed) == moves
 	}
 
-	/// Count a group of this track failing. Release
-	/// pairs with `loosened`: a reader that sees the count sees the change.
-	pub(super) fn group_loosened(&self) {
-		self.loosened.fetch_add(1, Ordering::Release);
+	/// Remember a key whose arrival, failure or removal can soften a ranked verdict.
+	pub(super) fn group_loosened(&self, key: u64) {
+		let mut changes = self.loosened.lock().unwrap_or_else(PoisonError::into_inner);
+		let at = changes.count % changes.keys.len();
+		changes.keys[at] = key;
+		changes.count = changes.count.wrapping_add(1);
 	}
 
-	/// How many of this track's groups failed so far.
+	/// Snapshot before judging, never holding this lock while consulting a group.
 	#[cfg(feature = "async")]
-	pub(super) fn loosened(&self) -> u64 {
-		self.loosened.load(Ordering::Acquire)
+	pub(super) fn changes(&self) -> Changes {
+		*self.loosened.lock().unwrap_or_else(PoisonError::into_inner)
 	}
 
 	/// The track's reads parked on their drift budget.

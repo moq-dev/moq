@@ -875,10 +875,6 @@ struct CacheState {
 	// and fetched heads joining a live group, which may give it a start. Neither is in the
 	// arrival ledger, so a time end parked on a gap looks again.
 	fetched: u64,
-	// Bumped as a live group lands at or below the newest one, replaces a live copy, gains a
-	// fetched head, or leaves without a departure. Each can change a successor or unread key, which
-	// softens the stale verdicts a ranked read passes over (see [`Proven`]).
-	reshaped: u64,
 	// Bumped as each group is cached, stamped on its slot: a reader judged a slot cached
 	// only if it was cached by the count the reader last judged at.
 	cached: u64,

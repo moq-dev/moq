@@ -24,10 +24,6 @@ pub(super) struct Proven {
 	judged: BTreeMap<Duration, Judged>,
 	/// What the runs were judged against, `None` before the first read.
 	basis: Option<Basis>,
-	/// The newest group found stale since the runs were last cleared.
-	newest: Option<u64>,
-	/// Whether [`Self::newest`] has a successor: until it does, the next landing gives it one.
-	bounded: bool,
 }
 
 /// The runs proven stale under one budget.
@@ -41,15 +37,8 @@ struct Judged {
 /// What a stale verdict rests on beyond the clock: a group's successors, the edge, and which
 /// groups a read takes.
 pub(super) struct Basis {
-	/// `cache::Track::loosened`: a successor failing hands the clock of the
-	/// group below it to a later one.
-	pub(super) loosened: u64,
-	/// `TrackState::reshaped`: a late arrival or an unrecorded eviction can restart the clock
-	/// of the groups under it, and a fetched head makes an unread group of one that was not.
-	pub(super) reshaped: u64,
-	/// How many groups landed in all, which counts only while the newest group proven stale
-	/// has no successor.
-	pub(super) landed: usize,
+	/// Position in the track's recent changes when these runs were judged.
+	pub(super) changed: usize,
 	/// The groups that count as successors and edges.
 	pub(super) servable: Servable,
 	/// The floor below which a finite budget finds every group stale.
@@ -63,13 +52,9 @@ pub(super) struct Basis {
 }
 
 impl Basis {
-	/// Whether every verdict judged against `self` still holds against `now`, given whether
-	/// the newest group proven stale was `bounded` by a successor.
-	fn holds(&self, now: &Self, bounded: bool) -> bool {
-		self.loosened == now.loosened
-			&& self.reshaped == now.reshaped
-			&& (bounded || self.landed == now.landed)
-			&& same(&self.servable, &now.servable)
+	/// Whether the window and edges still support the same verdicts.
+	fn holds(&self, now: &Self) -> bool {
+		same(&self.servable, &now.servable)
 			&& self.floor == now.floor
 			&& self.owed == now.owed
 			&& ahead(self.edge, now.edge)
@@ -96,14 +81,25 @@ fn ahead(then: Option<PresentationEdge>, now: Option<PresentationEdge>) -> bool 
 }
 
 impl Proven {
-	/// Judge against `basis` from now on, forgetting every run when it undoes a verdict.
-	pub(super) fn rebase(&mut self, basis: Basis) {
-		if self
-			.basis
-			.as_ref()
-			.is_some_and(|then| !then.holds(&basis, self.bounded))
-		{
-			self.clear();
+	/// A new successor can restart the wall clock below it. A failed one can also
+	/// remove a timestamp across empty groups. A preceding stamped group bounds
+	/// both effects, provided the reader serves it too.
+	pub(super) fn rebase(&mut self, state: &super::TrackState, basis: Basis, changes: super::cache::Changes) {
+		if let Some(then) = &self.basis {
+			let from = then.changed;
+			if !then.holds(&basis) || from > changes.count || changes.count - from > changes.keys.len() {
+				self.clear();
+			} else {
+				for n in from..changes.count {
+					let key = changes.keys[n % changes.keys.len()];
+					let below = state.live(..key).next_back().filter(|(k, slot)| {
+						basis.servable.contains(**k)
+							&& slot.succeeds() && (state.timescale().is_none()
+							|| (slot.group.is_started() && state.started_at(slot).is_some()))
+					});
+					self.forget(below.map_or(0, |(&k, _)| k)..=key);
+				}
+			}
 		}
 		for judged in self.judged.values_mut() {
 			judged.used = false;
@@ -118,16 +114,9 @@ impl Proven {
 		&mut judged.runs
 	}
 
-	/// End a read that found `stale` the newest group stale, if any: keep only the runs of the
-	/// budgets its ranges judged under, and settle what the next read checks of the landings,
-	/// `successor` saying whether the group at a key has one.
-	pub(super) fn settle(&mut self, stale: Option<u64>, successor: impl FnOnce(u64) -> bool) {
+	/// Drop proofs for budgets no range judged under this time.
+	pub(super) fn settle(&mut self) {
 		self.judged.retain(|_, judged| judged.used && !judged.runs.is_empty());
-		self.newest = match self.judged.is_empty() {
-			true => None,
-			false => self.newest.max(stale),
-		};
-		self.bounded = self.newest.is_none_or(successor);
 	}
 
 	/// Judge `keys` again: a group there is unread anew.
@@ -140,6 +129,6 @@ impl Proven {
 	/// Judge every key again.
 	pub(super) fn clear(&mut self) {
 		self.judged.clear();
-		self.newest = None;
+		self.basis = None;
 	}
 }

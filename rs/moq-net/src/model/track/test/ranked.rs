@@ -69,6 +69,30 @@ async fn a_ranked_drain_judges_a_stale_backlog_once() {
 	);
 }
 
+/// A relay receiving older history and resets while draining a stale backlog must not
+/// rescan the backlog for each stream.
+#[kio::test]
+async fn a_ranked_drain_skips_stale_groups_above_late_history() {
+	const BACKLOG: u64 = 128;
+	let producer = track_producer("test", Info::timed());
+	let mut subscriber = live_over_history(&producer);
+	for key in BACKLOG..2 * BACKLOG {
+		write_group(&producer, key);
+	}
+	assert_eq!(ranked(&mut subscriber), Some(2 * BACKLOG - 1));
+	kio::clock::sim::advance(Duration::from_secs(2)).await;
+	write_group(&producer, 2 * BACKLOG);
+	assert_eq!(ranked(&mut subscriber), Some(2 * BACKLOG));
+	cursor::JUDGED.set(0);
+	for key in 0..BACKLOG {
+		let group = producer.create_empty(group::Info { start: key }).unwrap();
+		assert_eq!(ranked(&mut subscriber), Some(key));
+		group.abort();
+	}
+	let judged = cursor::JUDGED.get();
+	assert!(judged <= 4 * BACKLOG as usize, "judged {judged} verdicts");
+}
+
 /// A group landing late inside a stretch the live join found stale restarts the clock of the
 /// group below it, which the live join wants again.
 #[kio::test]

@@ -2109,30 +2109,23 @@ impl Cursor {
 		let state = self.state.read();
 		let owed = state.serves_bounded(&self.filter.window);
 		let mut proven = std::mem::take(&mut self.filter.proven);
-		proven.rebase(Basis {
-			loosened: self.cache.loosened(),
-			reshaped: state.reshaped(),
-			landed: state.cache_state().next_arrival,
-			servable: drift.edge.servable.clone(),
-			floor: state.cache_state().upstream.live_floor,
-			owed,
-			edge: drift.edge.presentation(&state),
-			whole: *drift.edge.whole.0.get_or_init(|| state.live_edge(&Servable::ALL)),
-		});
-		let mut stale = None;
+		let changes = self.cache.changes();
+		proven.rebase(
+			&state,
+			Basis {
+				changed: changes.count,
+				servable: drift.edge.servable.clone(),
+				floor: state.cache_state().upstream.live_floor,
+				owed,
+				edge: drift.edge.presentation(&state),
+				whole: *drift.edge.whole.0.get_or_init(|| state.live_edge(&Servable::ALL)),
+			},
+			changes,
+		);
 		let best = self.rank_unread(&state, drift, |budget, run, ascending, wants| {
-			let judge = |key: u64| {
-				#[cfg(test)]
-				JUDGED.set(JUDGED.get() + 1);
-				let wanted = wants(key);
-				if !wanted {
-					stale = stale.max(Some(key));
-				}
-				wanted
-			};
-			self.first_fresh(&state, owed, run, ascending, proven.under(budget), judge)
+			self.first_fresh(&state, owed, run, ascending, proven.under(budget), wants)
 		});
-		proven.settle(stale, |key| state.arrival(key, &drift.edge.servable).is_some());
+		proven.settle();
 		// Every verdict passed over must still stand: judged afresh, the pick is the same. Only on
 		// the unit tests' frozen or simulated clock: on a live one a group can age, or a writer
 		// abort or start one, between the two scans.
@@ -2198,6 +2191,8 @@ impl Cursor {
 	) -> Option<(u64, Taken)> {
 		let mut refused = None;
 		let mut wants = |key: u64| {
+			#[cfg(test)]
+			JUDGED.set(JUDGED.get() + 1);
 			let wanted = wants(key);
 			if !wanted {
 				refused = refused.max(Some(key));
