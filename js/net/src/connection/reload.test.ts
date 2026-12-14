@@ -1738,6 +1738,10 @@ test("a WebSocket fallback returns to WebTransport once it is reachable", async 
 			await clock.advance(Duration.millis(100));
 		}
 		expect(reload.established.peek()?.transport).toBe("websocket");
+		expect(await reload.established.peek()?.stats()).toMatchObject({
+			creditStalls: 0,
+			creditStalled: Duration.ZERO,
+		});
 		const fallback = sessions[0];
 		if (!fallback) throw new Error("no fallback session");
 

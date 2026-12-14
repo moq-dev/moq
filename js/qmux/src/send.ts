@@ -40,8 +40,9 @@ export class SendHalf {
 	async claim(desired: bigint, conn: Credit, signal: AbortSignal): Promise<bigint> {
 		const ended = AbortSignal.any([signal, this.#reset.signal]);
 		for (;;) {
-			await this.credit.wait(ended);
+			// Like kuic, count a connection stall even if stream credit is also exhausted.
 			await conn.wait(ended);
+			await this.credit.wait(ended);
 			ended.throwIfAborted();
 			// Another stream may have spent the connection credit while this waited.
 			const stream = this.credit.available;

@@ -704,10 +704,8 @@ function unsupported(what: string): StreamError {
  *
  * `Report` claims we can measure and periodically report, so it is only truthful
  * when a metric this version can carry actually exists. The qmux/WebSocket fallback
- * implements no `getStats()` at all, and even a transport that has one may report
- * neither figure. Advertising `Report` and then holding the subscriber's PROBE
- * stream open with nothing to send is the state this avoids; the subscriber's own
- * gate then skips a stream it could not use.
+ * reports only send-credit stalls, which PROBE cannot carry. Without a reportable
+ * metric the subscriber can skip opening a stream that would sit idle.
  *
  * Mirrors `ProbeLevel::detect` in `moq-net`, including its limitation: a metric
  * that only appears after SETUP reads as unsupported here.

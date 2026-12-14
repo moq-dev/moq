@@ -14,7 +14,7 @@ import { transportOf } from "./transport.ts";
  * a caller computing a rate wants to choose its own sampling instants. Snapshot twice
  * and divide by the interval you measured.
  *
- * Every field is optional. The qmux/WebSocket fallback reports nothing; see
+ * Every field is optional. The qmux/WebSocket fallback reports only send-credit stalls. See
  * {@link Probe} for what the peer measures.
  *
  * The field names match Rust's `moq_net::session::Stats` but the counters keep each
@@ -34,6 +34,12 @@ export interface Stats {
 
 	/** Estimated send bandwidth from the congestion controller, in bits per second. */
 	estimatedSendRate?: number;
+
+	/** Times a write blocked on exhausted connection credit (MAX_DATA), including a current wait. */
+	creditStalls?: number;
+
+	/** Cumulative time blocked on MAX_DATA across all streams, counting overlapping waits once. */
+	creditStalled?: Duration;
 
 	/** Total bytes sent on streams and datagrams, excluding retransmissions and QUIC overhead. */
 	bytesSent?: number;
@@ -91,12 +97,12 @@ export interface Probe {
 }
 
 /**
- * The subset of the W3C `WebTransportConnectionStats` dictionary we consume.
+ * The W3C `WebTransportConnectionStats` fields we consume and QMux send-credit counters.
  * `getStats()` is not in TypeScript's DOM lib yet, so it is declared here.
  *
  * @internal
  */
-export interface TransportStats {
+export interface TransportStats extends Pick<Stats, "creditStalls" | "creditStalled"> {
 	smoothedRtt?: number;
 	estimatedSendRate?: number | null;
 	bytesSent?: number;
@@ -160,6 +166,8 @@ export async function transportStats(
 		return {
 			rtt: stats.smoothedRtt !== undefined ? Duration.millis(stats.smoothedRtt) : undefined,
 			estimatedSendRate: stats.estimatedSendRate ?? undefined,
+			creditStalls: stats.creditStalls,
+			creditStalled: stats.creditStalled,
 			bytesSent: stats.bytesSent,
 			bytesReceived: stats.bytesReceived,
 			bytesLost: stats.bytesLost,

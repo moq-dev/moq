@@ -1,5 +1,5 @@
 import { Duration, Elapsed, Instant, now, sleepUntil, timeout } from "@moq/clock";
-import { Credit, StreamLimit, Window } from "./credit.ts";
+import { Credit, SendCreditStats, StreamLimit, Window } from "./credit.ts";
 import {
 	resetCode,
 	SessionError,
@@ -794,8 +794,9 @@ export class Session {
 	// create that refuses to wait judges the peer's real limit, not the zero placeholder.
 	#paramsSettled = Promise.withResolvers<void>();
 
+	readonly #creditStats = new SendCreditStats();
 	// Peer credit is unavailable until its transport parameters arrive.
-	#connCredit = new Credit(0n);
+	#connCredit = new Credit(0n, this.#creditStats);
 
 	// The connection receive window (MAX_DATA), which every peer byte charges.
 	#recvData: Window;
@@ -1068,7 +1069,7 @@ export class Session {
 		this.#connCredit.close();
 		this.#bidiStreamCredit.close();
 		this.#uniStreamCredit.close();
-		this.#connCredit = new Credit(0n);
+		this.#connCredit = new Credit(0n, this.#creditStats);
 		this.#bidiStreamCredit = new Credit(0n);
 		this.#uniStreamCredit = new Credit(0n);
 		// Our own idle deadline applies until the peer's parameters arrive, counted from the
@@ -2080,9 +2081,9 @@ export class Session {
 		return "reliable-only" as const;
 	}
 
-	/** Reports no counters: the WebSocket exposes none. `datagrams` is required by the W3C dictionary. */
+	/** Cumulative MAX_DATA stalls and their duration, including an ongoing wait. `datagrams` is required by the W3C dictionary. */
 	async getStats() {
-		return { datagrams: {} };
+		return { datagrams: {}, ...this.#creditStats.snapshot() };
 	}
 }
 
