@@ -8,7 +8,7 @@
 
 Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-0.22 design-gate audit): ✅ fix in `m3` (rejected: leaving extra dial tokens leaking and Rust/JS diverging).
 
-Decided 2026-12-13 (via `/quest-run`, acting on the maintainer's standing permission while away after `quest advise`): ✅ isolate extra dial tokens to that dial's session in **both** Rust and JS (JS has the exact same leak in `js/net/src/connection/dials.ts`), make Rust `Tokens::set` a patch-safe no-op when `Dials` is configured (matching JS `Reload`, avoiding a `0.22.0` breaking `Result` return), and drop the speculative Rust `Dial` cancellation signal (rejected: breaking `Result` error on `Tokens::set`; adding an unrequested cancellation signal to `0.22.0`).
+Decided 2026-12-13 (maintainer, [moq-dev/moq#11626](https://github.com/moq-dev/moq/pull/11626#issuecomment-7684592679)): ✅ isolate extra dial tokens to that dial's session in **both** Rust and JS (JS has the exact same leak in `js/net/src/connection/dials.ts`), make Rust `Tokens::set` a patch-safe no-op when `Dials` is configured (matching JS `Reload`, avoiding a `0.22.0` breaking `Result` return), and drop the speculative Rust `Dial` cancellation signal (rejected: breaking `Result` error on `Tokens::set`; adding an unrequested cancellation signal to `0.22.0`).
 
 Caused by [moq-dev/moq#9515](https://github.com/moq-dev/moq/pull/9515) (7 rounds, 5 API/behavioral choices finalized under `afk merge`, where a Sonnet second reviewer scored 9/10 in round 2 without reading the new diff).
 
@@ -25,6 +25,6 @@ Tests: Rust and JS unit/integration tests verifying:
 - a successor dial never inherits a prior dial's extra or retiring tokens;
 - a failed dial's extra tokens leave a draining predecessor untouched;
 - `answered()` / `watch()` still observe signed extra tokens (including when URL carries `?jwt=`);
-- calling `Tokens::set` (Rust) / mutating `Reload.tokens` (JS) when `Dials` is configured is a no-op.
+- calling `Tokens::set` in Rust when `Dials` is configured is a no-op, and JS enforces `Connection` mutual exclusion while `Reload`'s presentation guard ignores token updates when `Dials` is configured.
 
 Public API: none (behavioral alignment). Wire: none.
