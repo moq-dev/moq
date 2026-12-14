@@ -24,6 +24,7 @@ pub(super) const MAX_INDEX: u64 = (1 << 53) - 1;
 /// Build from [`Default`] and override fields (the struct is `#[non_exhaustive]`, so new options
 /// stay additive), or chain the `with_*` setters.
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
 #[non_exhaustive]
 pub struct Config {
 	/// Whether edits ride as push and pop ops in the open group.
@@ -42,6 +43,7 @@ pub struct Config {
 	/// `None` (the default) repeats the complete window. A bound keeps checkpoints finite for an
 	/// unbounded window: readers following every group retain earlier records, while one joining a
 	/// later group receives [`Event::Skip`](super::Event::Skip) for the omitted prefix.
+	#[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
 	pub checkpoint_records: Option<NonZeroUsize>,
 }
 
