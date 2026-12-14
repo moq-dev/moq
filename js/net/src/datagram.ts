@@ -158,6 +158,7 @@ export class Producer {
 	/** The track's name within its broadcast. */
 	readonly name: string;
 	#state = new State();
+	#broadcastClosed?: GetPromise<null>;
 
 	/** A track named `name` with these publisher properties; an omitted one takes its default. */
 	constructor(name: string, properties: Partial<Info>) {
@@ -168,6 +169,9 @@ export class Producer {
 
 	static {
 		hooks.pendingDatagrams = (name) => new Producer(name, PENDING);
+		hooks.bindDatagrams = (producer, broadcastClosed) => {
+			producer.#broadcastClosed = broadcastClosed;
+		};
 		accept = (producer, properties) => producer.#accept(properties);
 		push = (state, datagram, wire) => {
 			const closed = state.closed.peek();
@@ -257,13 +261,12 @@ export class Producer {
 	}
 
 	/**
-	 * Release this producer, discarding buffered datagrams unless it finished: consumers then end
-	 * with a `Cancel` {@link StreamError}. Idempotent. Mirrors a dropped Rust `datagram::Producer`.
+	 * Release this producer. Unless it finished, discard buffered datagrams and end reads
+	 * with an `Unroutable` {@link StreamError} if the broadcast closed first, or `Cancel` otherwise.
 	 */
 	close(): void {
-		this.#state.end(
-			new StreamError(StreamCode.Cancel, { message: `datagram track ${this.name} closed without finish` }),
-		);
+		const code = this.#broadcastClosed?.peek() === null ? StreamCode.Unroutable : StreamCode.Cancel;
+		this.#state.end(new StreamError(code, { message: `datagram track ${this.name} closed without finish` }));
 	}
 }
 

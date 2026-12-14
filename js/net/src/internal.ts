@@ -1059,6 +1059,8 @@ interface Hooks {
 	pendingTrack: (name: string, broadcastClosed?: GetPromise<null>) => Producer;
 	/** A datagram producer awaiting a request's acceptance, which only {@link datagram.Request.accept} completes. */
 	pendingDatagrams: (name: string) => datagram.Producer;
+	/** Associate a datagram producer with the broadcast whose closure makes it unroutable. */
+	bindDatagrams: (producer: datagram.Producer, broadcastClosed: GetPromise<null>) => void;
 	/** Settles once this consumer is closed, the end of whatever request it serves. */
 	datagramClosed: (consumer: datagram.Consumer) => GetPromise<Error | null>;
 	/** Whether two consumers read the same datagram track. */
