@@ -1,5 +1,5 @@
 @echo off
-setlocal enabledelayedexpansion
+setlocal DisableDelayedExpansion
 REM ---------------------------------------------------------------------------
 REM MoQ developer setup for Windows.
 REM
@@ -56,7 +56,7 @@ where rustup >nul 2>nul && ( rustup default stable & rustup update stable ) || e
 
 echo.
 echo === Installing JS dependencies ^(bun install^) ===
-where bun >nul 2>nul && where uv >nul 2>nul && uv run --no-project python sh/js/install.py update || echo NOTE: bun or uv not on PATH yet. Reopen your terminal, then run: just js install update
+where bun >nul 2>nul && where uv >nul 2>nul && uv run --no-project python "%~dp0js\install.py" update || echo NOTE: bun or uv not on PATH yet. Reopen your terminal, then run: just js install update
 
 echo.
 echo === Done ===
