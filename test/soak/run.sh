@@ -28,7 +28,10 @@ case "$backend" in
         args=(--runtime-workers 1 --runtime-io-uring)
         limits=(--max worker_tasks=0)
         ;;
-    *) echo "expected tokio, uring or both" >&2; exit 2 ;;
+    *)
+        echo "expected tokio, uring or both" >&2
+        exit 2
+        ;;
 esac
 harness_begin soak "just test soak $backend"
 harness_stage bin/moq-relay "${RELAY_BIN:-$SOAK_BIN/moq-relay}"
@@ -55,7 +58,10 @@ publisher=$HARNESS_PID
 warmup=20
 harness_spawn cycles "$HARNESS_RUN/cycles.log" env PYTHONPATH=test/lib python3 test/soak/cycles.py \
     "$HARNESS_RUN" "$relay" "$backend" "$warmup" "${bench[@]}"
-harness_wait "$HARNESS_PID" || { tail -40 "$HARNESS_RUN/cycles.log" >&2; exit 1; }
+harness_wait "$HARNESS_PID" || {
+    tail -40 "$HARNESS_RUN/cycles.log" >&2
+    exit 1
+}
 for pid in "$relay" "$churn" "$publisher"; do
     if harness_exited "$pid"; then
         echo "process $pid exited during soak" >&2
