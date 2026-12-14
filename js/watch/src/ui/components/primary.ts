@@ -10,7 +10,7 @@ export type Primary = {
 };
 
 /** Pick the {@link Primary} source, tracking the video catalog so the pick follows it. */
-export function primary(effect: Effect, watch: MoqWatch): Primary {
+export function primary(effect: Effect, watch: Pick<MoqWatch, "video" | "audio">): Primary {
 	// The reachability filter can leave a video section with no renditions, which counts as no video.
 	const video = effect.get(watch.video.source.out.catalog);
 	const hasVideo = Object.keys(video?.renditions ?? {}).length > 0;

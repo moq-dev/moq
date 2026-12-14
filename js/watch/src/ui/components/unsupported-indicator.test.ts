@@ -3,6 +3,7 @@ import { yieldNow } from "@moq/clock";
 import { Effect, Signal } from "@moq/signals";
 import type MoqWatch from "../../element.ts";
 import { waitFor } from "../../wait-for.test-util.ts";
+import { observeIndicators } from "../indicators.ts";
 import { unsupportedIndicator } from "./unsupported-indicator.ts";
 
 const unsupported = () => new DOMException("no supported renditions", "NotSupportedError");
@@ -26,14 +27,16 @@ test("reports unsupported audio only when the broadcast has no video", async () 
 		error: new Signal<Error | undefined>(undefined),
 	};
 	const watch = {
-		broadcast: { out: { status: new Signal("live") } },
-		video: { source: { out: video } },
-		audio: { source: { out: audio } },
+		connection: { url: new Signal(undefined), status: new Signal("connected"), error: new Signal(undefined) },
+		controls: { paused: new Signal(false) },
+		broadcast: { out: { status: new Signal("live"), error: new Signal(undefined) } },
+		video: { source: { out: { ...video, config: new Signal(undefined) } } },
+		audio: { in: { enabled: new Signal(false) }, source: { out: audio } },
 	} as unknown as MoqWatch;
 
 	const effect = new Effect();
 	try {
-		unsupportedIndicator(effect, watch);
+		unsupportedIndicator(effect, observeIndicators(effect, watch, watch.connection, watch.controls));
 		await waitFor(
 			() => container.style.display === "none",
 			(value) => value,

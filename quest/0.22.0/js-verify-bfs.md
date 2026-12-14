@@ -32,4 +32,3 @@ Public API: none (pure reducers are internal modules). Wire: none.
 ## Related
 
 - [Formal invariants](/quest/0.22.0/formal-invariants/README.md) - Rust `kla` migration retiring `rs/moq-net/verify/*.tla`
-- [Deterministic A/V, ABR, and failover UX replay gate in just ci](/quest/0.22.0/watch-av-replay-gate.md) - complements exhaustive finite-state checks with trace-driven A/V and ABR replays

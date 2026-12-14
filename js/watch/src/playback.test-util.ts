@@ -1,0 +1,254 @@
+/** Browser boundaries for a Manual-clock Player. No playout, selection or buffering policy lives here. */
+import { Duration, Instant, now, sleep } from "@moq/clock";
+import type { Message } from "./audio/render.ts";
+import { Render } from "./audio/render-worklet.test-util.ts";
+import { QUANTUM } from "./audio/replay.test-util.ts";
+
+export const RATE = 48_000;
+export const PACKET = 20;
+export const DECODE = 4;
+export const QUANTUM_MS = (QUANTUM * 1000) / RATE;
+
+class FakeContext extends EventTarget {
+	state: AudioContextState = "running";
+	readonly destination = {};
+	currentTime = 0;
+	readonly baseLatency = 0;
+	readonly outputLatency = 0;
+	readonly sampleRate = RATE;
+	readonly audioWorklet = { addModule: async () => {} };
+	getOutputTimestamp() {
+		return { contextTime: this.currentTime, performanceTime: now().since(Instant.ZERO).asMillis() };
+	}
+	async suspend() {
+		this.state = "suspended";
+		this.dispatchEvent(new Event("statechange"));
+	}
+	async resume() {
+		this.state = "running";
+		this.dispatchEvent(new Event("statechange"));
+	}
+	async close() {
+		this.state = "closed";
+	}
+}
+
+class FakeGain {
+	readonly context: FakeContext;
+	connected = false;
+	readonly gain = {
+		value: 1,
+		linearRampToValueAtTime(value: number) {
+			this.value = value;
+		},
+		setValueAtTime(value: number) {
+			this.value = value;
+		},
+		cancelScheduledValues() {},
+	};
+	constructor(context: FakeContext, options: GainOptions) {
+		this.context = context;
+		this.gain.value = options.gain ?? 1;
+	}
+	connect(destination: object) {
+		this.connected = destination === this.context.destination;
+	}
+	disconnect() {
+		this.connected = false;
+	}
+}
+
+class AudioCodec {
+	static async isConfigSupported(config: AudioDecoderConfig) {
+		return { supported: true, config };
+	}
+	readonly init: AudioDecoderInit;
+	constructor(init: AudioDecoderInit) {
+		this.init = init;
+	}
+	configure() {}
+	reset() {}
+	async flush() {}
+	close() {}
+	decode({ timestamp }: EncodedAudioChunkInit) {
+		this.init.output({
+			timestamp,
+			sampleRate: RATE,
+			numberOfFrames: (RATE * PACKET) / 1000,
+			numberOfChannels: 1,
+			// The input never falls silent. A silent output quantum is a real gap.
+			copyTo: (plane: Float32Array) => plane.fill(0.25),
+			close() {},
+		} as unknown as AudioData);
+	}
+}
+
+class Chunk {
+	constructor(init: EncodedAudioChunkInit | EncodedVideoChunkInit) {
+		Object.assign(this, init);
+	}
+}
+
+/** Height identifies the rendition. The publisher tag survives even a rewind to identical PTS. */
+class Picture {
+	readonly timestamp: number;
+	readonly displayWidth: number;
+	readonly displayHeight: number;
+	readonly publisher: number;
+	constructor(timestamp: number, height: number, publisher: number) {
+		this.timestamp = timestamp;
+		this.displayWidth = (height * 16) / 9;
+		this.displayHeight = height;
+		this.publisher = publisher;
+	}
+	clone() {
+		return new Picture(this.timestamp, this.displayHeight, this.publisher);
+	}
+	close() {}
+}
+
+/** Install WebCodecs, canvas refresh and the two ends of the real render processor's port. */
+export function browser(transport: unknown) {
+	const callbacks = new Map<number, FrameRequestCallback>();
+	let id = 0;
+	let worklet: FakeWorklet | undefined;
+	let decoded: Instant | undefined;
+	let readings = 0;
+	let painted: Picture | undefined;
+
+	class FakeWorklet {
+		readonly context: FakeContext;
+		output?: FakeGain;
+		readonly render = new Render();
+		readonly port = Object.assign(new EventTarget(), {
+			start() {},
+			postMessage: (data: Message) => {
+				if (data.type === "clock" && data.timestamp !== undefined) readings++;
+				this.render.port.onmessage?.({ data } as MessageEvent<Message>);
+			},
+		});
+		constructor(context: FakeContext) {
+			this.context = context;
+		}
+		connect(output: FakeGain) {
+			this.output = output;
+			worklet = this;
+		}
+		disconnect() {
+			if (worklet === this) worklet = undefined;
+		}
+	}
+
+	class VideoCodec {
+		static async isConfigSupported(config: VideoDecoderConfig) {
+			return { supported: true, config };
+		}
+		readonly init: VideoDecoderInit;
+		state: CodecState = "unconfigured";
+		#pending = new AbortController();
+		#publisher?: number;
+		constructor(init: VideoDecoderInit) {
+			this.init = init;
+		}
+		configure() {
+			this.state = "configured";
+		}
+		reset() {
+			this.#pending.abort();
+			this.#pending = new AbortController();
+			this.#publisher = undefined;
+			this.state = "unconfigured";
+		}
+		close() {
+			this.reset();
+			this.state = "closed";
+		}
+		decode({ type, data, timestamp }: EncodedVideoChunkInit) {
+			const [height, publisher, key] = data as Uint8Array;
+			if (this.state !== "configured" || (type === "key") !== !!key || (!key && this.#publisher !== publisher))
+				throw new Error("unprimed video decoder");
+			this.#publisher = publisher;
+			const { signal } = this.#pending;
+			void sleep(Duration.millis(DECODE), { signal }).then(
+				() => {
+					if (signal.aborted) return;
+					decoded ??= now();
+					this.init.output(new Picture(timestamp, height * 10, publisher) as unknown as VideoFrame);
+				},
+				() => {},
+			);
+		}
+	}
+
+	const canvas = {
+		getContext: () => ({
+			canvas,
+			save() {},
+			restore() {},
+			setTransform() {},
+			fillRect() {
+				painted = undefined;
+			},
+			drawImage(frame: Picture) {
+				painted = frame;
+			},
+		}),
+	};
+
+	const globals = {
+		AudioContext: FakeContext,
+		AudioWorkletNode: FakeWorklet,
+		GainNode: FakeGain,
+		AudioEncoder: class {},
+		AudioDecoder: AudioCodec,
+		VideoDecoder: VideoCodec,
+		EncodedAudioChunk: Chunk,
+		EncodedVideoChunk: Chunk,
+		WebTransport: transport,
+		currentTime: 0,
+		document: new EventTarget(),
+		requestAnimationFrame(fn: FrameRequestCallback) {
+			callbacks.set(++id, fn);
+			return id;
+		},
+		cancelAnimationFrame(key: number) {
+			callbacks.delete(key);
+		},
+	};
+	const saved = Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
+	for (const [key, value] of Object.entries(globals))
+		Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+
+	const output = new Float32Array(QUANTUM);
+	return {
+		canvas: canvas as unknown as HTMLCanvasElement,
+		get decoded() {
+			return decoded;
+		},
+		get readings() {
+			return readings;
+		},
+		paint() {
+			const pending = [...callbacks.values()];
+			callbacks.clear();
+			for (const fn of pending) fn(now().since(Instant.ZERO).asMillis());
+			return painted;
+		},
+		quantum() {
+			if (!worklet?.output?.connected || worklet.context.state !== "running") return false;
+			const { context, render, port } = worklet;
+			Reflect.set(globalThis, "currentTime", context.currentTime);
+			output.fill(0);
+			render.process([], [[output]], {});
+			context.currentTime += QUANTUM / RATE;
+			for (const data of render.sent.splice(0)) port.dispatchEvent(new MessageEvent("message", { data }));
+			return worklet.output.gain.value > 0 && output.some((value) => value !== 0);
+		},
+		[Symbol.dispose]() {
+			for (const [key, descriptor] of saved) {
+				if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+				else Reflect.deleteProperty(globalThis, key);
+			}
+		},
+	};
+}
