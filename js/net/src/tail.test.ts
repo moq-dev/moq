@@ -4,6 +4,7 @@ import { Manual } from "@moq/clock/test";
 import { Once } from "@moq/signals";
 import { accept, connect } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
+import { StreamCode } from "./error.ts";
 import * as Ietf from "./ietf/index.ts";
 import { NO_MAX_DELAY } from "./internal.ts";
 import { MAX_RUNS, GRACE as TAIL_GRACE_MS } from "./ledger.ts";
@@ -433,4 +434,22 @@ test("a proven tail that lost proof still drains what lies above what it forgot"
 	await draining;
 	expect(t.lost([{ start: 2n, end: 6n }])).toBe(true);
 	expect(t.accounted(2n, 6n)).toEqual([{ start: 3n, end: 6n }]);
+});
+
+// A gap below newer drops still holds an earlier range open. A drop can beat its header by
+// the whole lifetime of the subscription, even when every intervening key is accounted for.
+test("a live range retains its drop past the run limit", () => {
+	const tail = new Tail({ grace: () => undefined, proven: true });
+	tail.drop(1n, 3n, StreamCode.Old);
+	for (let i = 0n; i <= BigInt(MAX_RUNS); i++) {
+		const key = 4n + 2n * i;
+		tail.account(key - 1n, key);
+		tail.drop(key, key + 1n, StreamCode.Cancel);
+	}
+	expect(tail.dropped(2n)).toBe(StreamCode.Old);
+	expect(tail.dropped(0n)).toBeUndefined();
+	expect(tail.dropped(4n + 2n * BigInt(MAX_RUNS))).toBe(StreamCode.Cancel);
+	tail.prune(3n);
+	expect(tail.dropped(2n)).toBe(StreamCode.Cancel);
+	expect(tail.dropped(0n)).toBeUndefined();
 });

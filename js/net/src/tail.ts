@@ -1,6 +1,8 @@
 import { type Duration, type Instant, now, sleep } from "@moq/clock";
 import { type GetPromise, type Getter, Signal } from "@moq/signals";
-import { insertRun, type Run, runGaps, runsFrom } from "./internal.ts";
+import { Runs } from "./drops.ts";
+import { StreamCode } from "./error.ts";
+import { type Run, runGaps } from "./internal.ts";
 import { GRACE, Ledger, MAX_RUNS } from "./ledger.ts";
 import { max, min } from "./util/key.ts";
 
@@ -67,9 +69,10 @@ export class Tail {
 	#first: bigint | undefined;
 	#changed = new Signal(0);
 	#grace: () => Duration | undefined;
-	// Keys a drop named, so a stream whose header the drop overtook can be told from one
-	// whose gap the grace gave up on.
-	#dropped: Run[] = [];
+	// Verdicts for headers still in flight. Adjacent drops with the same code cost one run.
+	#dropped = new Runs<Run & { code: StreamCode }>((a, b) => a.code === b.code);
+	// Where a verdict may have been retired. The ledger still distinguishes spent keys from gaps.
+	#retired?: Run;
 
 	constructor(options: TailOptions = {}) {
 		this.#grace = options.grace ?? (() => GRACE);
@@ -78,7 +81,8 @@ export class Tail {
 
 	/** Release what the tail keeps beside its ledger, once its subscription ended. */
 	close(): void {
-		this.#dropped = [];
+		this.#dropped.set(0n, this.#dropped.all.at(-1)?.end ?? 0n);
+		this.#retired = undefined;
 		this.#held.clear();
 	}
 
@@ -183,17 +187,39 @@ export class Tail {
 		this.#account(start, end);
 	}
 
-	/** Record `[start, end)` as given up by a drop, accounting for it. */
-	drop(start: bigint, end: bigint): void {
-		insertRun(this.#dropped, start, end);
-		while (this.#dropped.length > MAX_RUNS) this.#dropped.shift();
+	/** Record the verdict for a stream the drop may have overtaken. */
+	drop(start: bigint, end: bigint, code: StreamCode): void {
+		this.#dropped.set(start, end, { start, end, code });
 		this.#account(start, end);
+		// Sparse hostile input can exhaust the budget even inside one live range. Preserve
+		// the lowest outstanding runs, refusing spent keys beyond them via the ledger.
+		const excess = this.#dropped.all[MAX_RUNS];
+		if (excess) this.#retire(excess.start, this.#dropped.all[this.#dropped.size - 1].end);
 	}
 
-	/** Whether a drop named `key`. */
-	dropped(key: bigint): boolean {
-		const run = this.#dropped[runsFrom(this.#dropped, key)];
-		return run !== undefined && run.start <= key;
+	/** Forget precise verdicts only below every live range, including fills and probes. */
+	prune(floor: bigint): void {
+		if (this.#dropped.size && this.#dropped.all[0].start < floor) this.#retire(0n, floor);
+	}
+
+	#retire(start: bigint, end: bigint): void {
+		this.#dropped.set(start, end);
+		this.#retired = { start: min(this.#retired?.start ?? start, start), end: max(this.#retired?.end ?? end, end) };
+	}
+
+	/** Stop an overtaken header with its verdict. A spent key can never reopen on this subscription. */
+	dropped(key: bigint): StreamCode | undefined {
+		const run = this.#dropped.at(key);
+		if (run) return run.code;
+		const retired = this.#retired;
+		if (
+			retired &&
+			retired.start <= key &&
+			key < retired.end &&
+			(key < (this.#ledger.forgotten ?? 0n) || this.covers(key, key + 1n))
+		)
+			return StreamCode.Cancel;
+		return undefined;
 	}
 
 	/** Restart the age of every gap reaching into `[start, end)`, which the demand newly asks for. */
