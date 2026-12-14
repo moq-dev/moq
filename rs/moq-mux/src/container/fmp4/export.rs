@@ -1467,9 +1467,9 @@ fn should_flush(buffer: &Buffer, frame: &Frame, fragment_duration: Option<Durati
 /// consuming the next `mfhd` sequence number of the file.
 ///
 /// A run that opens a GOP (and every audio run) anchors its `tfdt` at its first frame's
-/// presentation time, which re-syncs the decode timeline after a gap the durations did not
-/// cover. A run cut inside a GOP continues the timeline where the track's previous fragment
-/// ended, so decode times never step back however the GOP is reordered.
+/// presentation time to preserve gaps, but never before the previous decode end. A sample
+/// timed by its cadence can run past the next keyframe's presentation time. Inside a GOP
+/// always continue from the previous end, even when a reference frame presents later.
 fn encode_fragment(
 	track: &mut Fmp4Track,
 	sequence_number: &mut u32,
@@ -1482,7 +1482,7 @@ fn encode_fragment(
 	let timescale = moq_net::Timescale::new(track.timescale)?;
 	let base_dts = match track.decode_end {
 		Some(end) if !opens_gop => end,
-		_ => super::base_ticks(first, timescale)?,
+		end => super::base_ticks(first, timescale)?.max(end.unwrap_or_default()),
 	};
 	let info = crate::container::fmp4::FragmentInfo {
 		track_id: track.track_id,
@@ -1787,6 +1787,36 @@ mod tests {
 	use bytes::Bytes;
 
 	use super::*;
+	use crate::container::test_util::{Live, video_frame};
+
+	/// A well-formed source cannot publish overlapping groups. Inject the malformed batch
+	/// where the exporter sees it, before any adjustment to its decode time.
+	#[tokio::test(start_paused = true)]
+	async fn a_keyframe_before_the_latest_presentation_is_refused() {
+		let live = Live::avc3();
+		let mut export = Export::new(live.source().await, live.catalog_stream().await);
+		export.update_catalog(&live.catalog.snapshot()).unwrap();
+		let name = live.track.name();
+		let track = export.tracks.get_mut(name).unwrap();
+		let mut sequence = 0;
+		let mut emit = |frames| {
+			emit_fragment(
+				name,
+				track,
+				&mut sequence,
+				Batch {
+					frames,
+					independent: true,
+				},
+				None,
+			)
+		};
+		emit(vec![video_frame(0, true), video_frame(40_000, false)]).unwrap();
+		assert!(matches!(
+			emit(vec![video_frame(30_000, true)]),
+			Err(crate::Error::Cmaf(Error::TrackRewound { .. }))
+		));
+	}
 
 	fn ts(micros: u64) -> Timestamp {
 		Timestamp::from_micros(micros).unwrap()

@@ -1158,10 +1158,9 @@ struct Timeline {
 
 impl Timeline {
 	fn new(id: u32, trak: &mp4_atom::Trak, track: &Written) -> Result<Self> {
-		// Each fragment's decode time is its first sample's presentation time, so fragments
-		// shorter than a GOP of reordered video step back and forth. Decode on one clock that
-		// a sync sample moves ahead to its fragment's time, which keeps a real gap, and keep
-		// every presentation time by recomputing the composition offsets against it.
+		// Older fragments can anchor at a reordered sample's presentation time. Continue
+		// one decode clock across them, preserving forward gaps at sync samples and
+		// recomputing composition offsets to keep every presentation time.
 		let mut decode_times: Vec<u64> = Vec::with_capacity(track.samples.len());
 		let mut presentations: Vec<i128> = Vec::with_capacity(track.samples.len());
 		let mut clock: Option<u64> = None;
