@@ -48,6 +48,13 @@ runner-userns:
 runner-vm:
     bash sh/local.sh nix build --no-link .#legacyPackages.x86_64-linux.runner-vm.github-runner-vm .#legacyPackages.x86_64-linux.runner-vm.github-runner-vm-image .#legacyPackages.x86_64-linux.runner-vm.github-runner-vm-config --print-build-logs
 
+# Check the tools visible to bash steps after the just composite action.
+action-smoke:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just --version
+    jq -rn '"a", "b"' | od -An -c | tr -d ' \n' | grep -Fx 'a\nb\n'
+
 # Lint GitHub Actions workflows, their security, their alert coverage, that every step runs a recipe, that every opt-in test has a caller, that every benchmark test Nightly filters on still exists in the Rust sources, and that the gate's Rust scope covers every file the Rust sources read outside rs/.
 check:
     sh/xtask jobs check

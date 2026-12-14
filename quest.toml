@@ -623,6 +623,12 @@ tags = ["tooling"]
 paths = ["sh/rs/arch.test.py", "sh/rs/arch.py", "Cargo.toml", "Cargo.lock", "rs/", ".cargo/"]
 run = "python3 sh/rs/arch.test.py"
 
+[tests.tooling-c-char]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/rs/c_char.test.py", "sh/rs/c_char.py", "sh/rs/spawn.py"]
+run = "python3 sh/rs/c_char.test.py"
+
 [tests.tooling-spawn]
 tier = "pr"
 tags = ["tooling"]

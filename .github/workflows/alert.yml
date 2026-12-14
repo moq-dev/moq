@@ -15,6 +15,7 @@ on:
     # workflows only, avoiding a skipped Alert run on every CI completion.
     # `just gh check` enforces coverage and the exclusions in alert.sh.
     workflows:
+      - Action smoke
       - apt-repo
       - Cache
       - Cache warm
@@ -119,7 +120,7 @@ jobs:
       # Runs even when Discord rejects the post, so a dead webhook can't also
       # drop the issue.
       - name: File an issue
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && github.event.workflow_run.name != 'Action smoke' }}
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_NAME: ${{ github.event.workflow_run.name }}
