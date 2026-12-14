@@ -28,7 +28,11 @@ impl Client {
 		// unless the host already chose a provider.
 		moq_crypto::provider::install_default();
 		Ok(Self {
-			http: reqwest::Client::builder().build().map_err(crate::Error::http)?,
+			// A redirect's Referer would expose the dialed query token to the next origin.
+			http: reqwest::Client::builder()
+				.referer(false)
+				.build()
+				.map_err(crate::Error::http)?,
 		})
 	}
 
@@ -56,7 +60,7 @@ impl Client {
 	///
 	/// It stays on that publisher identity, and fails once the identity's route dies. A
 	/// broadcast that ends cleanly closes the peer connection once its last frames are sent,
-	/// then sends a `DELETE` to the WHIP session resource.
+	/// then sends a `DELETE` if the WHIP server supplied a resource on its origin.
 	/// The source's origin resolves a rendition whose catalog `broadcast` field references
 	/// a sibling broadcast.
 	pub async fn publish(&self, url: Url, source: moq_mux::Source) -> crate::Result<()> {

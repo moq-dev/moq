@@ -22,8 +22,29 @@ async fn pull_keeps_the_unread_tail() {
 	http.abort();
 }
 
+#[derive(Clone, Copy)]
+enum Endpoint {
+	Direct,
+	MissingLocation,
+	Redirect,
+}
+
 #[tokio::test]
 async fn publish_deletes_the_resource_and_close_notify_alone_lingers() {
+	publish_to(Endpoint::Direct).await;
+}
+
+#[tokio::test]
+async fn publish_without_location_closes_cleanly_without_delete() {
+	publish_to(Endpoint::MissingLocation).await;
+}
+
+#[tokio::test]
+async fn publish_resolves_location_after_redirect_without_forwarding_credentials() {
+	publish_to(Endpoint::Redirect).await;
+}
+
+async fn publish_to(endpoint: Endpoint) {
 	kio::clock::host_time();
 	let origin = moq_tokio::origin::spawn();
 	let (_route, mut bridge, mut catalog) = publish_opus(&origin, moq_net::Identity::random());
@@ -42,15 +63,42 @@ async fn publish_deletes_the_resource_and_close_notify_alone_lingers() {
 				let tx = tx.clone();
 				async move {
 					if req.method() == axum::http::Method::DELETE {
-						tx.send(req.uri().clone()).await.unwrap();
+						tx.send((req.uri().clone(), req.headers().clone())).await.unwrap();
 						return axum::response::Response::default();
 					}
-					next.run(req).await
+					if matches!(endpoint, Endpoint::Redirect) {
+						assert!(!req.headers().contains_key(axum::http::header::REFERER));
+						assert!(!req.headers().contains_key(axum::http::header::AUTHORIZATION));
+					}
+					let mut response = next.run(req).await;
+					match endpoint {
+						Endpoint::Direct => {}
+						Endpoint::MissingLocation => {
+							response.headers_mut().remove(axum::http::header::LOCATION);
+						}
+						Endpoint::Redirect => {
+							response
+								.headers_mut()
+								.insert(axum::http::header::LOCATION, "session".parse().unwrap());
+						}
+					}
+					response
 				}
 			},
 		));
 	let (address, http) = serve(app).await;
-	let url = format!("http://{address}/whip/live?jwt=a%2Bb").parse().unwrap();
+	let (url, redirect) = if matches!(endpoint, Endpoint::Redirect) {
+		let target = format!("http://{address}/whip/live");
+		let app = Router::new().route(
+			"/start",
+			axum::routing::post(async move || axum::response::Redirect::temporary(&target)),
+		);
+		let (entry, redirect) = serve(app).await;
+		(format!("http://user:pass@{entry}/start?jwt=a%2Bb"), Some(redirect))
+	} else {
+		(format!("http://user:pass@{address}/whip/live?jwt=a%2Bb"), None)
+	};
+	let url = url.parse().unwrap();
 	let source = origin.consume();
 	let broadcast = source.request("source", None).await.unwrap();
 	let push = tokio::spawn(async move {
@@ -73,10 +121,22 @@ async fn publish_deletes_the_resource_and_close_notify_alone_lingers() {
 	let _finished = bridge.finish().unwrap();
 	catalog.finish().unwrap();
 	push.await.unwrap().unwrap();
-	let uri = deletes.try_recv().expect("DELETE before publish returns");
-	assert_eq!(uri.query(), Some("jwt=a%2Bb"));
-	let id = uri.path().strip_prefix("/whip/live/").unwrap();
-	assert!(uuid::Uuid::parse_str(id).is_ok());
+	match endpoint {
+		Endpoint::Direct => {
+			let (uri, headers) = deletes.try_recv().expect("DELETE before publish returns");
+			assert_eq!(headers[axum::http::header::AUTHORIZATION], "Basic dXNlcjpwYXNz");
+			assert_eq!(uri.query(), Some("jwt=a%2Bb"));
+			let id = uri.path().strip_prefix("/whip/live/").unwrap();
+			assert!(uuid::Uuid::parse_str(id).is_ok());
+		}
+		Endpoint::MissingLocation => assert!(deletes.try_recv().is_err()),
+		Endpoint::Redirect => {
+			let (uri, headers) = deletes.try_recv().expect("DELETE at the redirected endpoint");
+			assert_eq!(uri, "/whip/session");
+			assert!(!headers.contains_key(axum::http::header::AUTHORIZATION));
+			redirect.unwrap().abort();
+		}
+	}
 	assert_eq!(fresh(&mut played, Some(OPUS_PACKET)).await.as_deref(), Some(NEW_PACKET));
 	assert_eq!(played.played().await, None);
 	let late = consumer.request("live", None).await.unwrap();

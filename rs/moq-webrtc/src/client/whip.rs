@@ -7,8 +7,6 @@
 //! bitstream / RTP packetization is identical to the WHEP server path, so
 //! most of the work lives in the crate-private egress source.
 
-use std::sync::Arc;
-
 use str0m::{
 	Candidate,
 	change::SdpAnswer,
@@ -65,18 +63,14 @@ pub(crate) async fn dial(client: &Client, url: Url, source: moq_mux::Source) -> 
 		return Err(Error::HttpStatus(res.status().as_u16()));
 	}
 
-	// Only the dialed origin can authorize a DELETE carrying its credentials.
-	let mut resource = res
+	// A redirect can move the session. Only delete resources on the answering origin.
+	let resource = res
 		.headers()
 		.get(reqwest::header::LOCATION)
 		.and_then(|value| value.to_str().ok())
-		.filter(|value| !value.trim().is_empty())
-		.and_then(|location| url.join(location).ok())
-		.filter(|resource| resource.origin() == url.origin() && res.url().origin() == url.origin())
-		.ok_or_else(|| Error::Http(Arc::new(std::io::Error::other("expected a same-origin WHIP Location"))))?;
-	if resource.query().is_none() {
-		resource.set_query(url.query());
-	}
+		.filter(|value| !value.trim().is_empty() && !value.trim_start().starts_with('#'))
+		.and_then(|location| res.url().join(location).ok())
+		.filter(|resource| resource.scheme() == res.url().scheme() && resource.origin() == res.url().origin());
 
 	let body = res.text().await.map_err(crate::Error::http)?;
 	let answer = SdpAnswer::from_sdp_string(&body).map_err(|err| Error::InvalidSdp(err.to_string()))?;
@@ -90,6 +84,21 @@ pub(crate) async fn dial(client: &Client, url: Url, source: moq_mux::Source) -> 
 		session.open_media(mid)?;
 	}
 	session::end("whip client", session.run().await)?;
+
+	// Some servers rely solely on the DTLS close_notify sent by the session.
+	let Some(mut resource) = resource else {
+		return Ok(());
+	};
+	if resource.origin() == url.origin() {
+		if resource.query().is_none() {
+			resource.set_query(url.query());
+		}
+		// reqwest extracts URL userinfo into Authorization before sending the POST.
+		if resource.username().is_empty() && resource.password().is_none() {
+			resource.set_username(url.username()).expect("HTTP URL has a host");
+			resource.set_password(url.password()).expect("HTTP URL has a host");
+		}
+	}
 
 	// Do not follow a redirect that could replay the DELETE against another origin.
 	let res = reqwest::Client::builder()
