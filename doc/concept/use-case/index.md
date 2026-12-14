@@ -5,9 +5,8 @@ description: Where MoQ fits, compared with what it replaces
 
 # Use Cases
 
-One protocol covers contribution, distribution, conferencing, and data. That
-is the point: sharing an implementation across all four is where the economies
-of scale come from.
+The same relay can carry a studio feed, a video call, and bids at a live
+auction. Each viewer chooses which tracks to receive and how much to buffer.
 
 | Use case | Replaces | Why MoQ fits |
 | --- | --- | --- |

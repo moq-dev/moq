@@ -33,8 +33,9 @@ fans it out to the viewers who asked for it.
 A bidder can publish bids on a separate data track over the same MoQ
 session if they have permission to publish. Give each bidder their own
 broadcast that only the auction service can read, or keep bids on your
-existing bidding API. Have the service acknowledge each bid and publish
-the new price once it accepts one.
+existing bidding API. Acknowledge each bid on a private return
+track or in the API response. Publish the new price to everyone when the
+service accepts a bid.
 
 ## Who beat the clock?
 
