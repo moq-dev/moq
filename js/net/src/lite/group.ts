@@ -10,6 +10,7 @@ import { toNumber } from "../util/bigint.ts";
 import { isDecodeError } from "../util/decode_error.ts";
 import { RESERVED } from "../util/key.ts";
 import * as Message from "./message.ts";
+import { DataType } from "./stream.ts";
 import { hasFrameBounds, type Version } from "./version.ts";
 
 export class Group {
@@ -59,6 +60,11 @@ export class Group {
 
 	async encode(w: Writer, version: Version): Promise<void> {
 		return Message.encode(w, (w) => this.#encode(w, version));
+	}
+
+	/** Write the stream type and length-prefixed GROUP together. */
+	encodeStream(w: Writer, version: Version): Promise<void> {
+		return Message.encode(w, (w) => this.#encode(w, version), { id: DataType.Group });
 	}
 
 	static async decode(r: Reader, version: Version): Promise<Group> {

@@ -780,7 +780,8 @@ within each round, with the starting variant rotated, after one warmup round
   it open (`webtransport`, and `disabled` without a fallback), or refuse only each
   URL's first dial and then race twice more with it open (`sticky`). The refusal
   throws from the page's `WebTransport` constructor, as a blocked network fails,
-  so the WebSocket head start still runs. Each sample reports dial latency per
+  so the first fallback waits 200 ms. A WebSocket win skips that wait for the
+  same host and port for five minutes or until QUIC wins. Each sample reports dial latency per
   reconnect and the WebSocket win fraction. After the pool's linger and a forced
   collection, a heap snapshot counts the flat strings still holding the run's URL
   marker, with their V8 object bytes and characters. A forced arm's winner is

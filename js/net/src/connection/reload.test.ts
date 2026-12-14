@@ -1885,9 +1885,7 @@ test("a redirect from the draining WebSocket fallback outlives a replacement tha
 	}
 });
 
-// A WebSocket win is provisional: once the session it carried ends, the redial gives
-// WebTransport its head start again, since the outage that lost the race may be over.
-test("a WebSocket session ending restores WebTransport's head start", async () => {
+test("a WebSocket win survives the session ending for an immediate redial", async () => {
 	using clock = manual();
 	const originalWebTransport = globalThis.WebTransport;
 	const originalStream = (globalThis as { WebSocketStream?: unknown }).WebSocketStream;
@@ -1922,7 +1920,7 @@ test("a WebSocket session ending restores WebTransport's head start", async () =
 		}
 		const redial = dials[1];
 		if (redial === undefined) throw new Error("never redialed the fallback");
-		expect(redial.since(ended).ge(Duration.millis(500))).toBe(true);
+		expect(redial.since(ended)).toEqual(Duration.ZERO);
 	} finally {
 		reload.close();
 		for (const server of servers) (await server.catch(() => undefined))?.abort();

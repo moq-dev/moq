@@ -74,9 +74,9 @@ route.announce();
 Examples:
 [`js/net/examples/`](https://github.com/moq-dev/moq/tree/main/js/net/examples).
 Runs in the browser and, over WebSocket, in Node, Bun, and Deno; see
-[server-side](/lib/js/#server-side). The WebSocket fallback and the moq-transport stack load
-on demand as separate chunks, so a moq-lite session WebTransport wins within its head start
-never downloads them.
+[server-side](/lib/js/#server-side). With WebSocket fallback enabled, the browser loads
+QMux while WebTransport connects. Disable fallback to skip that download.
+The moq-transport stack loads separately when negotiated.
 Grant prefixes and discovery scopes are on the
 [concept page](/concept/moq-lite#grants-and-listings).
 

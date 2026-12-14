@@ -21,7 +21,3 @@ Work items (report before/after `js/qmux/bench/` numbers):
    - Benchmark `DEFAULT_SEND_BUFFER_SIZE` (`64 KiB` local `WebSocket.bufferedAmount` high-water mark in `js/qmux/src/session.ts:544`) for Safari/WebSocket upload throughput vs `sendOrder` preemption latency under bufferbloat, and raise it (e.g. to `256 KiB`-`1 MiB`, or pass a tuned default from `js/net/src/connection/connect.ts:630-642`) only if measurements show the current `64 KiB` threshold limits upload throughput.
 
 Public API: none. Wire: none (multi-frame records and credit cadence are standard `qmux-01/02`).
-
-## Related
-
-- [Cut JS WebSocket fallback delay, serialized getStats(), and uncoalesced stream writes](/quest/0.22.x/js-connect-and-write-latency.md) - companion JS connection startup and stream write latency work
