@@ -70,7 +70,7 @@ pub struct Config {
 	///
 	/// A root's view carries the traffic on paths at or under the root, named
 	/// relative to it, and the sessions scoped to the root or beneath it, in the
-	/// same tracks as the node's broadcast, bucketed where the node's are: by the
+	/// same counter tracks as the node's broadcast, bucketed where the node's are: by the
 	/// leading [`Self::depth`] segments of the full path. It is announced while a session scoped
 	/// to exactly that root is counted, plus the [`Self::linger`], and a root
 	/// returning after that is a new broadcast. The registry also stops counting
@@ -331,7 +331,15 @@ impl Running {
 		loop {
 			// Scheduled instants are at least an interval apart, even after a late tick,
 			// so each drain gets an interval of its own to open its groups in.
-			let scheduled = ready!(self.ticker.poll_tick(&mut waiter.context()));
+			let tick = self.ticker.poll_tick(&mut waiter.context());
+			self.drain.node.outcomes.retain(|label, track| {
+				if let Err(error) = track.publish(waiter, tick.is_ready()) {
+					tracing::warn!(%error, %label, "failed to publish session outcome");
+					return false;
+				}
+				true
+			});
+			let scheduled = ready!(tick);
 			if self.weak.upgrade().is_none() {
 				return Poll::Ready(());
 			}
@@ -409,7 +417,8 @@ impl Drain {
 		let advertised = advertised_path(&task.prefix, task.node.as_ref())
 			.inspect_err(|err| tracing::warn!(%err, "stats: node path too long"))
 			.ok()?;
-		let node = NodePublisher::create(&task, &advertised)?;
+		let mut node = NodePublisher::create(&task, &advertised)?;
+		node.outcome_registry = Some(task.registry.clone());
 		let now = kio::clock::now();
 		Some(Self {
 			task,
@@ -843,6 +852,48 @@ impl RootView {
 	}
 }
 
+/// One independent stream per nonempty interval. The group's key is the
+/// interval start, so re-subscribing can never reuse an earlier hold's keys.
+struct OutcomeTrack {
+	receiver: moq_net::stats::Outcomes,
+	track: track::Producer,
+	group: Option<moq_net::group::Producer>,
+	at: moq_net::Timestamp,
+	first: bool,
+}
+
+impl OutcomeTrack {
+	fn publish(&mut self, waiter: &kio::Waiter, boundary: bool) -> moq_json::Result<()> {
+		while let Poll::Ready(event) = self.receiver.poll_next(waiter) {
+			self.write(&event)?;
+		}
+		if boundary {
+			if let Some(summary) = self.receiver.flush() {
+				self.write(&summary)?;
+			}
+			if let Some(group) = self.group.take() {
+				group.finish()?;
+			}
+		}
+		Ok(())
+	}
+
+	fn write(&mut self, event: &crate::Outcome) -> moq_json::Result<()> {
+		let payload = moq_json::stream::Encoder::new(Default::default()).encode(event)?;
+		let frame = moq_net::frame::Frame::new(self.at, payload);
+		if let Some(group) = &mut self.group {
+			group.write_frame(frame)?;
+		} else {
+			if self.first {
+				self.track.requests().drop_groups(0..self.at.value())?;
+				self.first = false;
+			}
+			self.group = Some(self.track.append_group(frame)?);
+		}
+		Ok(())
+	}
+}
+
 /// The node's stats broadcast and its change-detection state.
 struct NodePublisher {
 	/// The node's route, which owns its broadcast.
@@ -855,6 +906,9 @@ struct NodePublisher {
 	totals: TotalsTrack,
 	/// Held presence tracks, keyed by stats label.
 	presence: HashMap<Path, PresenceTrack>,
+	// Only the node sees dialed paths. An aliased grant can name an unrelated root.
+	outcome_registry: Option<Registry>,
+	outcomes: HashMap<Path, OutcomeTrack>,
 	/// Held prefix tracks, keyed by broadcast prefix. A `String` key, so a
 	/// drain looks each row's ancestors up by `&str` without allocating.
 	prefixes: HashMap<String, PrefixTrack>,
@@ -1323,6 +1377,8 @@ impl NodePublisher {
 			local: HashMap::new(),
 			totals,
 			presence: HashMap::new(),
+			outcome_registry: None,
+			outcomes: HashMap::new(),
 			prefixes: HashMap::new(),
 			buckets,
 			retired: HashMap::new(),
@@ -1451,7 +1507,7 @@ impl NodePublisher {
 		});
 	}
 
-	/// Serve consumer requests for presence and prefix tracks.
+	/// Serve requests for outcomes, presence and prefix tracks.
 	///
 	/// A presence track is held only while requested, for any stats label, and
 	/// answered at once with the label's current counters from `report`. It is
@@ -1462,6 +1518,13 @@ impl NodePublisher {
 	fn serve_requests(&mut self, report: &Report, tick: u64, stamp: Stamp) {
 		// Drop the unwanted before adopting, so a reader that joined as one dropped is
 		// served again by this very drain.
+		self.outcomes.retain(|_, track| {
+			if !track.track.demand().wanted() {
+				return false;
+			}
+			track.at = stamp.timestamp;
+			true
+		});
 		self.retired.clear();
 		let presence = self.presence.extract_if(|_, track| track.output.unwanted());
 		let released = presence.map(|(_, track)| (track.name, track.output.snapshot.largest));
@@ -1476,6 +1539,27 @@ impl NodePublisher {
 		let mut paths: HashMap<Path, track::Request> = HashMap::new();
 		let noop = kio::Waiter::noop();
 		while let Poll::Ready(Ok(request)) = self.dynamic.poll_requested_track(&noop) {
+			if let Some(registry) = &self.outcome_registry
+				&& let Some(label) = crate::parse_keyed_track(request.name(), crate::OUTCOMES)
+			{
+				self.outcomes.entry(label.clone()).or_insert_with(|| {
+					let receiver = registry.outcomes(label).expect("enabled stats registry");
+					let track = request.accept(
+						track::Info::default()
+							.with_timescale(moq_net::Timescale::MILLI)
+							.with_compression(track::Compression::Deflate)
+							.with_max_age(None),
+					);
+					OutcomeTrack {
+						receiver,
+						track,
+						group: None,
+						at: stamp.timestamp,
+						first: true,
+					}
+				});
+				continue;
+			}
 			let keyed = match parse_presence_track(request.name()) {
 				Some(label) => Some((&mut labels, label)),
 				None => parse_prefix_track(request.name())
@@ -1584,6 +1668,12 @@ impl Drop for NodePublisher {
 		}
 		for (_, track) in self.buckets.drain() {
 			track.finish();
+		}
+		for (_, track) in self.outcomes.drain() {
+			if let Some(group) = track.group {
+				let _ = group.finish();
+			}
+			let _ = track.track.finish();
 		}
 		self.route.broadcast().close();
 	}
@@ -3016,6 +3106,59 @@ mod tests {
 		);
 		drive_tick().await;
 		reader
+	}
+
+	/// Compare the actual JSON record bytes with the same flood sent individually.
+	#[tokio::test(start_paused = true)]
+	async fn outcome_flood_matches_counters() {
+		use futures::FutureExt;
+		use moq_net::stats::{Endpoint, Outcome, Refusal, RefusalKind};
+		let (producer, origin) = test_producer(None);
+		drive_tick().await;
+		let (_, broadcast) = announced(&origin).await;
+		let label = Path::from_static("acme");
+		let mut reader = crate::Consumer::new(broadcast).outcomes(&label).unwrap();
+		drive_tick().await;
+		let handle = producer.registry().tier(Tier::default());
+		let endpoint = Endpoint::new("/live", "quic");
+		let refused = Refusal::new(&label, RefusalKind::Forbidden).with_endpoint(endpoint.clone());
+		handle.refuse(Refusal::new(Path::empty(), RefusalKind::Expired));
+		for _ in 0..10_000 {
+			handle.refuse(refused.clone());
+		}
+		let mut codec = moq_json::stream::Encoder::new(Default::default());
+		let mut bytes = 0;
+		let mut unbounded = 0;
+		for _ in 0..32 {
+			let event = reader.next().await.unwrap().unwrap();
+			assert!(
+				matches!(&event, Outcome::Refused { reason: RefusalKind::Forbidden, endpoint: Some(got), .. } if got == &endpoint)
+			);
+			let size = codec.encode(&event).unwrap().len();
+			bytes += size;
+			unbounded = size * 10_000;
+		}
+		assert!(reader.next().now_or_never().is_none());
+		drive_tick().await;
+		let summary = reader.next().await.unwrap().unwrap();
+		bytes += codec.encode(&summary).unwrap().len();
+		let Outcome::Summary { refused: counts, .. } = summary else {
+			panic!("expected overflow")
+		};
+		let total = producer.registry().snapshot().sessions()[0]
+			.1
+			.sessions_refused
+			.forbidden;
+		assert_eq!(total, 10_000);
+		assert_eq!(counts.forbidden + 32, total);
+		assert_eq!(counts.expired, 0);
+		eprintln!("10,000 refusals: {bytes} bytes bounded, {} bytes unbounded", unbounded);
+		assert!(bytes < unbounded);
+		handle.refuse(refused);
+		assert!(matches!(reader.next().await.unwrap(), Some(Outcome::Refused { .. })));
+		assert!(reader.next().now_or_never().is_none());
+		drop(producer);
+		assert_eq!(reader.next().await.unwrap(), None);
 	}
 
 	/// A held presence track is cumulative from when it was first held: it

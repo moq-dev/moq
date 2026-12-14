@@ -327,8 +327,26 @@ assert.deepEqual(Object.keys(platform.jobs).sort(), ["macos", "windows"]);
 assert.equal(nightly.jobs.platform.uses, "./.github/workflows/platform.yml");
 assert.deepEqual(platform.on.push.branches, ["release"]);
 
-// Nightly covers what the merge queue skips.
-for (const name of ["x11", "android", "cpp", "oss-scanner", "runner-vm", "features"]) {
+// Only release checks can turn Nightly red.
+const signal = await workflow("nightly-signal");
+const weekly = await workflow("weekly");
+for (const name of ["oss-scanner", "runner-vm", "quic-interop", "ietf-conformance", "kani"]) {
+	assert.ok(signal.jobs[name]);
+	assert.equal(nightly.jobs[name], undefined);
+}
+assert.equal(signal.jobs.android.with.emulator, true);
+assert.equal(nightly.jobs.android.with?.emulator ?? false, false);
+assert.equal(nightly.jobs["release-moq-sh"].with["dry-run"], true);
+assert.equal(nightly.jobs.tests.with.weekly, false);
+assert.equal(weekly.jobs.tests.with.weekly, true);
+const suites = await workflow("suite-tests");
+const recipes = (job: string) =>
+	suites.jobs[job].strategy.matrix.include.map((lane: { recipe: string }) => lane.recipe);
+const slow = ["rs miri", "rs miri-seeds", "test drill-sensitivity", "test route-bench", "test steady"];
+assert.deepEqual(recipes("weekly").sort(), slow);
+assert.ok(recipes("tests").includes("rs uring"));
+assert.ok(slow.every((recipe) => !recipes("tests").includes(recipe)));
+for (const name of ["x11", "android", "cpp", "features"]) {
 	assert.ok(
 		Object.values(nightly.jobs).some(
 			(job) => (job as { uses?: string }).uses === `./.github/workflows/${name}.yml`,

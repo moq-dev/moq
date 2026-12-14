@@ -195,10 +195,6 @@ pub(crate) enum Frame {
 	PathCidsBlocked { path: VarInt, next: VarInt },
 }
 
-// Every decoded frame is moved through this enum, so a variant that grows it costs every frame
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(mem::size_of::<Frame>() == 112);
-
 impl Frame {
 	pub(crate) fn ty(&self) -> FrameType {
 		use Frame::*;

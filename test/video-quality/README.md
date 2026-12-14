@@ -4,14 +4,13 @@ Encodes and transcodes each corpus clip through `moq-video` and `moq-transcode`,
 scores every output frame with [VMAF](https://github.com/Netflix/vmaf) against
 its source, and grades each row: a mean or minimum VMAF below the row's floor,
 or a GoP boundary that pops past its ceiling, fails it. A regression in an
-encoder's quality or a new pop at a keyframe then turns the nightly red rather
-than arriving as a viewer's bug report.
+encoder's quality or a new pop at a keyframe then fails the weekly run.
 
 ```bash
 just test video-quality                                     # every clip, encoder and transcode rows
 just test video-quality --list                              # what it would run
 just test video-quality --clips screen,zoom --kinds encode  # a narrower run
-just test video-quality --enforce --host ubuntu-24.04-arm   # fail on that host's budgets, as nightly does
+just test video-quality --enforce --host ubuntu-24.04-arm   # fail on that host's budgets, as Weekly does
 HARNESS_KEEP=1 just test video-quality                      # keep the per-frame reports and plots
 ```
 
@@ -89,7 +88,7 @@ cd infra/corpus && bun wrangler r2 object put corpus-moq-dev/sintel-face.mkv --f
 
 `--prepare` seeks, crops, and writes FFV1 with bit-exact flags, so the same
 upstream file and the dev shell's FFmpeg reproduce the same bytes. Check a
-clip's license before listing it, keep it short (nightly CPU time is a budget),
+clip's license before listing it, keep it short (weekly CPU time is a budget),
 and leave the source's own logos out.
 
 ## Report
@@ -135,9 +134,9 @@ rounded down to 0.1, and each ceiling is the worst run's ratio times 1.1 plus
 deterministic, so the floors sit close to what was measured. The note in the
 file records where each host's numbers came from.
 
-## Nightly
+## Weekly
 
-The `Video quality` job in `.github/workflows/nightly.yml` runs every row on
+The `Video quality` job in `.github/workflows/suite-weekly.yml` runs every row on
 `ubuntu-24.04-arm` under `--enforce`. On `main` it runs in the `corpus`
 Environment, which admits only `main`, first reads `probe.txt` from the private
 bucket, and includes the private clips; a dispatch on another branch gets no

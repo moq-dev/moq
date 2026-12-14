@@ -388,6 +388,9 @@ export namespace Errors {
 		constructor(code: StreamCode, options?: Errors.StreamOptions);
 		readonly code: StreamCode;
 	}
+	export class StreamCredit extends Error {
+		constructor();
+	}
 	export interface StreamOptions {
 		cause?: unknown;
 		message?: string;

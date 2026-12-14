@@ -800,7 +800,7 @@ On [moq-dev/moq#11512](https://github.com/moq-dev/moq/pull/11512), Firefox follo
 Owned elsewhere:
 - `platform / macOS`: failed in `Rust cache` on B2 `503 Service Unavailable (SlowDown)`: [mbx-doctor-throttled](/quest/0.22.0/ci/mbx-doctor-throttled.md).
 
-Signal-only failures in run `49036477014` (not release blockers; separated by [nightly-split-signal](/quest/0.22.0/ci/nightly-split-signal.md)):
+Signal-only failures in run `49036477014` (not release blockers; separated by [the workflow split](https://github.com/moq-dev/moq/pull/11622)):
 - 8 benchmark jobs (`Rust bench targets`, `Rust shared bench targets`, `Relay session benchmarks`, `Rust benchmark tests`, `moq-net session benchmarks`, `moq-net track benchmarks`, `Rust supplemental benchmarks`, `Binding benchmark runners`), partially covered by open children in this epic and B2/release-build issues; re-triage after the `kio` release warning and `nightly-split-signal` land.
 - 5 `quic-interop` peers (`kuic`, `ngtcp2`, `quiche`, `quic-go`, `quinn`): [restore the runner fetch](/quest/0.22.0/ci/nightly/quic-interop-runner.md).
 - 2 time-based audits (`Nightly (Audit)` and `Nightly (Go audit)`).
