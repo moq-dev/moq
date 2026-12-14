@@ -27,7 +27,9 @@ async fn gateway_admission_scopes_origins_and_revoke_stops_work() {
 	request.role = Some(Role::Publisher);
 	let admitted = cluster.admit(&auth, request).await.unwrap();
 	assert_eq!(admitted.lease.granted().root.as_str(), "canonical");
-	assert_eq!(admitted.publisher.as_ref().unwrap().allowed(), prefixes(&["media"]));
+	// The origin opens the whole root; the session checks each request against the grant.
+	assert_eq!(admitted.lease.granted().publish.path, prefixes(&["media"]));
+	assert!(admitted.publisher.is_some(), "publisher gateway publishes");
 	assert!(
 		admitted.subscriber.is_none(),
 		"publisher-only gateway must not subscribe"

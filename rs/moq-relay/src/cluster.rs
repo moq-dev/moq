@@ -2119,39 +2119,14 @@ impl Cluster {
 	) -> Result<Admitted, auth::Error> {
 		let result = async {
 			let lease = auth.admit_paced(request.clone(), pacer).await?;
-			self.scope_session(lease, &request)
+			self.scope(lease, &request)
 		}
 		.await;
 		result.inspect_err(|err| self.shared.refusals.record_auth(err, &request))
 	}
 
-	pub(crate) fn scope_session(
-		&self,
-		lease: auth::Lease,
-		request: &moq_auth::Request,
-	) -> Result<Admitted, auth::Error> {
-		let mut admitted = self.scope(lease, request)?;
-		let mut bound = admitted.lease.granted().clone();
-		bound.publish.path = moq_net::Prefixes::all();
-		bound.subscribe.path = moq_net::Prefixes::all();
-		if request.role != Some(moq_auth::Role::Subscriber) {
-			admitted.publisher = self
-				.publisher(&bound)
-				.map(|origin| origin.with_stats(admitted.stats.clone()));
-		}
-		if request.role != Some(moq_auth::Role::Publisher) {
-			admitted.subscriber = self.subscriber(&bound).map(|origin| {
-				origin
-					.consume()
-					.with_hidden(bound.link.is_some())
-					.with_stats(admitted.stats.clone())
-			});
-		}
-		Ok(admitted)
-	}
-
 	/// Returns the origin handles, stats, and limits for a session accepted under
-	/// `lease`, scoped to its grant and to the SETUP role in `request`.
+	/// `lease`, scoped to its root and to the SETUP role in `request`.
 	///
 	/// For a session the embedder accepts itself, such as one on a transport the
 	/// relay has no listener for: take the lease from [`auth::Auth::admit`], or from
@@ -2159,25 +2134,22 @@ impl Cluster {
 	/// for a cluster peer it authenticated, then run the session with
 	/// [`Admitted::serve`].
 	///
-	/// The origins are fixed to the admitted grant. The relay's own listeners widen
-	/// them to every path instead, leaving each request to the session's check against
-	/// its live grant, so an in-band AUTH can widen what the session reaches. An
-	/// embedder's session is checked the same way, but its fixed origins bound it: a
-	/// re-check or in-band AUTH narrows what it reaches in place, and a grant wider than
-	/// the admitted one takes a new session.
+	/// The origins open every path under the grant's root, as the relay's own
+	/// listeners do, and each request is checked against the session's live grant. A
+	/// re-check or in-band AUTH that narrows or widens the grant applies in place.
 	///
 	/// Fails with [`auth::Error::Forbidden`] when the grant allows neither the role
 	/// `request` asks for nor, without one, either direction.
 	pub fn scope(&self, lease: auth::Lease, request: &moq_auth::Request) -> Result<Admitted, auth::Error> {
 		let token = lease.granted();
-		let publisher = self.publisher(token);
-		let subscriber = self.subscriber(token);
+		let publish = self.publisher(token).map(|origin| origin.allowed());
+		let subscribe = self.subscriber(token).map(|origin| origin.allowed());
 		let allowed = match request.role {
-			Some(moq_auth::Role::Publisher) => publisher.is_some(),
-			Some(moq_auth::Role::Subscriber) => subscriber.is_some(),
+			Some(moq_auth::Role::Publisher) => publish.is_some(),
+			Some(moq_auth::Role::Subscriber) => subscribe.is_some(),
 			// A direction this relay does not know admits nothing.
 			Some(_) => false,
-			None => publisher.is_some() || subscriber.is_some(),
+			None => publish.is_some() || subscribe.is_some(),
 		};
 		if !allowed {
 			let wanted = match request.role {
@@ -2198,12 +2170,16 @@ impl Cluster {
 				.with_endpoint(crate::refusals::endpoint(request)),
 		);
 		tracing::info!(transport = %request.transport, ?request.role, tier = %token.tier, root = ?token.root,
-			publish = ?publisher.as_ref().map(origin::Producer::allowed),
-			subscribe = ?subscriber.as_ref().map(origin::Producer::allowed),
-			"session accepted");
+			?publish, ?subscribe, "session accepted");
+
+		// The session's own check against its live grant bounds each request, so the
+		// origins stay open to the whole root.
+		let mut bound = token.clone();
+		bound.publish.path = moq_net::Prefixes::all();
+		bound.subscribe.path = moq_net::Prefixes::all();
 		let publisher = match request.role {
 			Some(moq_auth::Role::Subscriber) => None,
-			_ => publisher.map(|origin| origin.with_stats(stats.clone())),
+			_ => self.publisher(&bound).map(|origin| origin.with_stats(stats.clone())),
 		};
 		// A cluster peer (a `peer` grant, which the LAN credential also gets) discovers
 		// hidden routes whether or not it asks. A peer that predates the hidden opt-in
@@ -2213,10 +2189,10 @@ impl Cluster {
 		// TODO: drop the exemption once deployed peers all opt in.
 		let subscriber = match request.role {
 			Some(moq_auth::Role::Publisher) => None,
-			_ => subscriber.map(|origin| {
+			_ => self.subscriber(&bound).map(|origin| {
 				origin
 					.consume()
-					.with_hidden(token.link.is_some())
+					.with_hidden(bound.link.is_some())
 					.with_stats(stats.clone())
 			}),
 		};
@@ -3503,7 +3479,7 @@ mod tests {
 	}
 
 	/// A verified certificate is a fact for the auth server: only a `peer` grant
-	/// discovers hidden routes without asking, on both scoping paths.
+	/// discovers hidden routes without asking.
 	#[tokio::test]
 	async fn only_a_peer_grant_discovers_hidden_routes() {
 		let cluster = new_cluster(Config::default()).expect("cluster");
@@ -3519,23 +3495,17 @@ mod tests {
 			peer
 		});
 		for peer in [false, true] {
-			for session in [false, true] {
-				let mut grant = moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
-				grant.link = peer.then_some(moq_auth::Link::Peer);
-				let lease = auth::Lease::new("/", moq_auth::lease::Consumer::fixed(grant)).unwrap();
-				let admitted = match session {
-					true => cluster.scope_session(lease, &request),
-					false => cluster.scope(lease, &request),
-				}
-				.expect("admitted");
-				let mut announced = admitted.subscriber.expect("subscribe grant").routes();
-				let mut seen = Vec::new();
-				while let Some(route) = try_next_announced(&mut announced) {
-					seen.push(route.prefix.to_string());
-				}
-				let expected: &[&str] = if peer { &[".stats/node", "room"] } else { &["room"] };
-				assert_eq!(seen, expected, "peer={peer}, session={session}");
+			let mut grant = moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
+			grant.link = peer.then_some(moq_auth::Link::Peer);
+			let lease = auth::Lease::new("/", moq_auth::lease::Consumer::fixed(grant)).unwrap();
+			let admitted = cluster.scope(lease, &request).expect("admitted");
+			let mut announced = admitted.subscriber.expect("subscribe grant").routes();
+			let mut seen = Vec::new();
+			while let Some(route) = try_next_announced(&mut announced) {
+				seen.push(route.prefix.to_string());
 			}
+			let expected: &[&str] = if peer { &[".stats/node", "room"] } else { &["room"] };
+			assert_eq!(seen, expected, "peer={peer}");
 		}
 	}
 

@@ -61,7 +61,8 @@ impl Node {
 		let mut grant = moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
 		grant.link = granted;
 		let server = moq_net::Server::new().with_versions(newest().into());
-		self.serve(link, grant, None, server).0
+		self.serve(link, moq_auth::lease::Consumer::fixed(grant), None, server)
+			.0
 	}
 
 	/// Accepts `link` from `server` under `grant`, as an embedder does: a lease,
@@ -70,14 +71,14 @@ impl Node {
 	fn serve(
 		&self,
 		link: memory::Session,
-		grant: moq_auth::Grant,
+		grant: moq_auth::lease::Consumer,
 		role: Option<moq_auth::Role>,
 		server: moq_net::Server,
 	) -> (
 		moq_net::session::Limits,
 		kio::clock::sim::JoinHandle<anyhow::Result<()>>,
 	) {
-		let lease = auth::Lease::new("/", moq_auth::lease::Consumer::fixed(grant)).expect("lease");
+		let lease = auth::Lease::new("/", grant).expect("lease");
 		let mut request = moq_auth::Request::new("embedder", moq_auth::Transport::Quic, "/");
 		request.role = role;
 		let admitted = self.cluster.scope(lease, &request).expect("scoped");
@@ -326,7 +327,7 @@ async fn a_publisher_reads_nothing_through_a_default_origin() {
 		let server = moq_net::Server::new()
 			.with_versions(version.into())
 			.with_publisher(&default);
-		let (_, _served) = relay.serve(accepting, grant, role, server);
+		let (_, _served) = relay.serve(accepting, moq_auth::lease::Consumer::fixed(grant), role, server);
 
 		let mine = moq_relay::sim::origin();
 		let _mine = mine
@@ -378,7 +379,7 @@ async fn a_subscriber_publishes_nothing_through_a_default_origin() {
 		let server = moq_net::Server::new()
 			.with_versions(version.into())
 			.with_subscriber(default.clone());
-		let (_, _served) = relay.serve(accepting, grant, role, server);
+		let (_, _served) = relay.serve(accepting, moq_auth::lease::Consumer::fixed(grant), role, server);
 
 		let mine = moq_relay::sim::origin();
 		let _mine = mine
@@ -565,4 +566,215 @@ async fn a_stalled_setup_reply_ends_at_the_drain_deadline() {
 	assert!(started.elapsed() >= DRAIN, "drained before the deadline");
 	let served = served.await.expect("serve task");
 	assert!(served.is_err(), "a stalled reply was answered");
+}
+
+/// A grant of `publish` and `subscribe`, relative to the root.
+fn grant(publish: &str, subscribe: &str) -> moq_auth::Grant {
+	let prefix = |prefix: &str| prefix.parse::<moq_auth::Prefix>().unwrap();
+	moq_auth::Grant::new(prefix(publish), prefix(subscribe))
+}
+
+/// Waits until `seen` holds `path` as `active`, or panics after [`TIMEOUT`].
+async fn recorded(seen: &Mutex<Vec<(String, bool)>>, path: &str, active: bool) {
+	kio::clock::timeout(TIMEOUT, async {
+		while !seen.lock().unwrap().contains(&(path.to_string(), active)) {
+			kio::clock::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.unwrap_or_else(|_| panic!("{path} never went active={active}: {:?}", seen.lock().unwrap()));
+}
+
+/// Whether `path`'s latest record in `seen` is active.
+fn active(seen: &Mutex<Vec<(String, bool)>>, path: &str) -> bool {
+	let seen = seen.lock().unwrap();
+	seen.iter()
+		.rev()
+		.find(|(seen, _)| seen == path)
+		.is_some_and(|(_, active)| *active)
+}
+
+/// An embedder's session admitted on a grant its lease producer changes. The relay
+/// carries `room/a/cam` and `room/b/cam`, each with one group, and the client publishes
+/// what [`publish`](Self::publish) adds.
+struct Live {
+	_relay: Node,
+	/// The routes the relay learned from the session.
+	learned: Arc<Mutex<Vec<(String, bool)>>>,
+	/// The routes the session learned from the relay.
+	seen: Arc<Mutex<Vec<(String, bool)>>>,
+	/// What the client publishes through the session.
+	mine: moq_net::origin::Producer,
+	/// What the client reads through the session.
+	read: moq_net::origin::Consumer,
+	_session: moq_net::Session,
+	_served: kio::clock::sim::JoinHandle<anyhow::Result<()>>,
+	routes: Vec<moq_net::origin::Route>,
+	_tracks: Vec<moq_net::track::Producer>,
+}
+
+impl Live {
+	async fn new(version: moq_net::Version, admitted: moq_auth::Grant) -> (Self, moq_auth::lease::Producer) {
+		let relay = Node::new();
+		let learned = learned(&relay);
+		let mut routes = Vec::new();
+		let mut tracks = Vec::new();
+		for path in ["room/a/cam", "room/b/cam"] {
+			let route = relay.publish(path);
+			let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
+			let track = route.broadcast().create_track("video", info).expect("create track");
+			let group = track
+				.append_group(Frame::new(moq_net::Timestamp::from_millis(0).unwrap(), path.as_bytes()))
+				.expect("append group");
+			group.finish().expect("finish group");
+			routes.push(route);
+			tracks.push(track);
+		}
+		let (producer, consumer) = moq_auth::lease::Producer::new(admitted);
+
+		let mut config = memory::Config::default();
+		config.protocol = Some(version.alpn().to_string());
+		let (dialing, accepting) = memory::pair(config);
+		let server = moq_net::Server::new().with_versions(version.into());
+		let (_, served) = relay.serve(accepting, consumer, None, server);
+
+		let mine = moq_relay::sim::origin();
+		let received = moq_relay::sim::origin();
+		let seen = record(received.consume().with_hidden(true).routes());
+		let (session, driver) = moq_net::Client::new()
+			.with_versions(version.into())
+			.with_publisher(mine.consume())
+			.with_subscriber(received.clone())
+			.connect(moq_net::clock::Instant::now(), dialing)
+			.await
+			.expect("connect");
+		drop(kio::clock::sim::spawn(moq_net::clock::run(driver)));
+		let live = Self {
+			_relay: relay,
+			learned,
+			seen,
+			mine,
+			read: received.consume(),
+			_session: session,
+			_served: served,
+			routes,
+			_tracks: tracks,
+		};
+		(live, producer)
+	}
+
+	/// Publishes `room/<under>/up` from the client.
+	fn publish(&mut self, under: &str) {
+		let path = format!("room/{under}/up");
+		let route = self.mine.route(path.as_str(), moq_net::origin::RouteOptions::default());
+		self.routes.push(route.expect("create broadcast"));
+	}
+
+	/// Asserts the session reaches `room/<under>`: the relay learns `room/<under>/up`
+	/// from it, and the client reads the group of `room/<under>/cam`.
+	async fn reaches(&self, under: &str) {
+		recorded(&self.learned, &format!("room/{under}/up"), true).await;
+		let path = format!("room/{under}/cam");
+		recorded(&self.seen, &path, true).await;
+		let broadcast = kio::clock::timeout(TIMEOUT, self.read.request(path.as_str(), None))
+			.await
+			.expect("request timeout")
+			.unwrap_or_else(|err| panic!("{path} refused: {err:?}"));
+		let mut sub = broadcast.track("video").unwrap().subscribe(None).await.unwrap();
+		let mut group = kio::clock::timeout(TIMEOUT, sub.recv_group())
+			.await
+			.expect("group timeout")
+			.unwrap()
+			.expect("a group");
+		let frame = group.read_frame().await.unwrap().unwrap();
+		assert_eq!(frame.payload, path.as_bytes());
+	}
+
+	/// Asserts, a second after any change, that the session does not reach
+	/// `room/<under>`: the relay holds no route from it there, the client sees none,
+	/// and the client reads nothing of `room/<under>/cam` when it asks.
+	async fn misses(&self, under: &str) {
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		let up = format!("room/{under}/up");
+		let cam = format!("room/{under}/cam");
+		assert!(!active(&self.learned, &up), "the relay holds {up}");
+		assert!(!active(&self.seen, &cam), "the client sees {cam}");
+		let requested = kio::clock::timeout(TIMEOUT, self.read.request(cam.as_str(), None))
+			.await
+			.expect("request timeout");
+		if let Ok(broadcast) = requested {
+			let mut sub = broadcast.track("video").unwrap().subscribe(None).await.unwrap();
+			let got = kio::clock::timeout(TIMEOUT, sub.recv_group())
+				.await
+				.expect("group timeout");
+			assert!(!matches!(got, Ok(Some(_))), "the client read {cam}");
+		}
+	}
+}
+
+/// The versions the embedder tests run: moq-lite with and without in-band AUTH, and
+/// moq-transport.
+fn versions() -> [moq_net::Version; 4] {
+	["moq-lite-07", "moq-lite-06", "moq-lite-05", "moq-transport-22"].map(|version| version.parse().unwrap())
+}
+
+/// A re-check that widens an embedder's grant applies in place, as an in-band AUTH
+/// does on the relay's own listeners: the session publishes and reads the new path
+/// without reconnecting.
+#[kio::test]
+async fn a_widened_grant_applies_to_an_embedder_session_in_place() {
+	for version in versions() {
+		let (mut live, producer) = Live::new(version, grant("room/a", "room/a")).await;
+		live.publish("a");
+		live.reaches("a").await;
+		live.misses("b").await;
+
+		producer.update(grant("room", "room"));
+		live.publish("b");
+		live.reaches("b").await;
+		live.reaches("a").await;
+	}
+}
+
+/// A re-check that narrows an embedder's grant withdraws what it no longer covers in
+/// place, and keeps the rest.
+#[kio::test]
+async fn a_narrowed_grant_applies_to_an_embedder_session_in_place() {
+	for version in versions() {
+		let (mut live, producer) = Live::new(version, grant("room", "room")).await;
+		live.publish("a");
+		live.publish("b");
+		live.reaches("a").await;
+		live.reaches("b").await;
+
+		producer.update(grant("room/a", "room/a"));
+		recorded(&live.learned, "room/b/up", false).await;
+		recorded(&live.seen, "room/b/cam", false).await;
+		live.misses("b").await;
+		live.reaches("a").await;
+	}
+}
+
+/// An embedder's session reaches nothing outside its live grant, though its origins
+/// open the whole root: the relay takes no announce from it there, offers it none,
+/// and serves it no subscription. A client that knows its grant (moq-lite-07) never
+/// announces outside it, so only the others try.
+#[kio::test]
+async fn an_embedder_session_reaches_nothing_outside_its_grant() {
+	for version in versions() {
+		let (mut live, producer) = Live::new(version, grant("room/a", "room/a")).await;
+		live.publish("a");
+		if version.to_string() != "moq-lite-07" {
+			live.publish("b");
+		}
+		live.reaches("a").await;
+		live.misses("b").await;
+
+		// A re-check to a disjoint grant moves the session rather than adding to it.
+		producer.update(grant("room/b", "room/b"));
+		live.publish("b");
+		recorded(&live.learned, "room/a/up", false).await;
+		live.reaches("b").await;
+		live.misses("a").await;
+	}
 }
