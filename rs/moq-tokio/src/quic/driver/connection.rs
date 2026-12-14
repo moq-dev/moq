@@ -55,14 +55,9 @@ impl Connecting {
 		slot: Arc<Slot>,
 		runtime: &crate::runtime::Spawner,
 	) -> Self {
-		let shared = Shared {
-			probe: conn.bandwidth_probes().then(moq_net::transport::Probe::new),
-			..Shared::default()
-		};
-
 		let conn = ConnectionRef(Arc::new(ConnectionInner {
 			state: Mutex::new(State::new(conn, handle, endpoint_events, conn_events, slot)),
-			shared,
+			shared: Shared::default(),
 		}));
 
 		let driver = ConnectionDriver::new(conn.clone());
@@ -207,10 +202,10 @@ impl Future for ConnectionDriver {
 			return Poll::Ready(Ok(()));
 		}
 		// A new target waits for the next poll: probing only resends data in flight, so it has
-		// nothing to send until a write or an ACK polls anyway.
-		if let Some(probe) = &this.conn.shared.probe {
-			conn.inner.set_probe_target(probe.target().as_bps() / 8);
-		}
+		// nothing to send until a write or an ACK polls anyway. A controller that never probes
+		// ignores it.
+		conn.inner
+			.set_probe_target(this.conn.shared.probe.target().as_bps() / 8);
 		let mut keep_going = conn.drive_transmit(waiter, cx).inspect_err(|_| {
 			// Transmit failed, so close the connection and clean state before returning the error.
 			if !conn.inner.is_closed() {
@@ -623,9 +618,10 @@ impl Connection {
 		self.0.shared.wire.clone()
 	}
 
-	/// The target the driver probes up to, or `None` when the congestion controller cannot probe.
+	/// The target the driver probes up to, or `None` while the congestion controller cannot probe.
 	pub(crate) fn probe(&self) -> Option<moq_net::transport::Probe> {
-		self.0.shared.probe.clone()
+		let probes = self.0.state.lock().inner.bandwidth_probes();
+		probes.then(|| self.0.shared.probe.clone())
 	}
 
 	/// Parameters negotiated during the handshake
@@ -656,6 +652,16 @@ impl Connection {
 	/// See [`kuic::connection::Connection::set_limits`]
 	pub fn set_limits(&self, limits: kuic::Limits) -> Result<(), kuic::LimitsError> {
 		self.0.state.lock().inner.set_limits(limits)
+	}
+
+	/// Run congestion control with controllers `factory` builds from now on; see
+	/// [`kuic::connection::Connection::set_congestion`]
+	///
+	/// moq-net reads whether the connection probes once, when a session starts: a swap after
+	/// that leaves the probe level the session advertised unchanged, though kuic ignores the
+	/// peer's probe target under a controller that doesn't probe.
+	pub fn set_congestion(&self, factory: Arc<dyn kongest::Factory + Send + Sync>) {
+		self.0.state.lock().inner.set_congestion(Instant::now(), factory);
 	}
 
 	/// See [`kuic::connection::Connection::poll_stale`]
@@ -749,8 +755,9 @@ pub(crate) struct Shared {
 	ref_count: AtomicUsize,
 	/// Refreshed by every driver poll, so readers never wake the driver to sample.
 	wire: moq_net::transport::Wire,
-	/// The session's probe target, read by every driver poll
-	probe: Option<moq_net::transport::Probe>,
+	/// The session's probe target, read by every driver poll and offered to moq-net while the
+	/// congestion controller probes
+	probe: moq_net::transport::Probe,
 }
 
 pub(crate) struct State {

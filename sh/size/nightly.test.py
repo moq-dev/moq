@@ -24,7 +24,7 @@ class History(unittest.TestCase):
 import json, pathlib, sys
 args = sys.argv[1:]
 if args[:2] == ['run', 'list']:
-    print('2\\n1')
+    print('2' if args[args.index('--workflow') + 1] == 'sizes.yml' else '1')
 elif args[0] == 'api':
     print('artifact')
 elif args[:2] == ['run', 'download']:

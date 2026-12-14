@@ -79,7 +79,7 @@ issue() {
     : "${RUN_EVENT:?RUN_EVENT is required}"
     : "${RUN_REF:?RUN_REF is required}"
 
-    if [[ "$RUN_EVENT" == schedule ]]; then
+    if [[ "$RUN_EVENT" == schedule || "$RUN_NAME" == "Shipping sizes" ]]; then
         echo "$RUN_NAME is a cron run; no issue filed"
         return 0
     fi
@@ -166,7 +166,7 @@ const files = (await Bun.stdin.text()).split("\n").filter(Boolean);
 const UNWATCHED = new Set(["pull_request", "pull_request_target", "merge_group", "workflow_call"]);
 // These workflows validate branches or run an agent on request; none publishes.
 // A Queue (pull request) dispatch only reports the skipped merge queue context on a branch head.
-// QUIC interop runs on a schedule only as a call from Nightly, which alerts as Nightly.
+// QUIC interop runs on a schedule only as a call from Nightly signal.
 const CI_ONLY = new Set(["Platform", "QUIC interop", "Quest", "Queue (pull request)", "Runner VM"]);
 const names = [];
 for (const file of files) {

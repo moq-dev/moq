@@ -340,6 +340,20 @@ impl Client {
 		self
 	}
 
+	/// Run congestion control on every QUIC connection this client dials with `congestion`, in
+	/// place of the `[quic] congestion_control` it was built with.
+	///
+	/// Each clone keeps its own choice. Every dial of this client starts on it from its first
+	/// packet: each Happy Eyeballs attempt, each redial, and each dial a GOAWAY sends it on.
+	/// Does nothing to qmux dials (WebSocket, `tcp://`, `tls://`, `unix://`), which have no
+	/// congestion control of their own.
+	pub fn with_congestion(mut self, congestion: crate::quic::CongestionControl) -> Self {
+		if let Some(quic) = &mut self.quic {
+			quic.transport.congestion = congestion.into();
+		}
+		self
+	}
+
 	/// Override whether this client redials after a session drop.
 	///
 	/// Defaults to true. Each clone can choose its own reconnect policy.

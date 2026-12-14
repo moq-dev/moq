@@ -60,6 +60,7 @@ import {
 	type SkipsSeenState,
 	type StagedTrack,
 	sameHole,
+	settledFrom,
 	settles,
 	skipHole,
 	staleHole,
@@ -1246,8 +1247,8 @@ function reached(key: bigint, time: bigint, end: bigint | undefined): bigint {
 let timeAnchors: (producer: Producer) => {
 	atKeys: boolean;
 	starts: ReadonlyMap<bigint, TimeStart>;
-	/** How the publisher answered the newest range asking each live join, by {@link joinKey}. */
-	joins: ReadonlyMap<string, JoinAnswer>;
+	/** How the publisher answered each range asking a live join, by {@link joinKey}, then Range ID. */
+	joins: ReadonlyMap<string, ReadonlyMap<bigint, JoinAnswer>>;
 	/**
 	 * Whether a reader's live join places only where the publisher answered a range asking it: a
 	 * lite-07 copy, whose ranges carry each join, until its end is declared. See `hooks.answersJoins`.
@@ -1260,8 +1261,8 @@ let timeAnchors: (producer: Producer) => {
 };
 
 /**
- * How a received lite-07 copy's publisher answered the newest range asking one live join. Mirrors
- * the Rust `JoinAnswer`.
+ * How a received lite-07 copy's publisher answered one range asking a live join. Mirrors the Rust
+ * `JoinAnswer`.
  */
 type JoinAnswer = {
 	/** The group the join starts at, undefined for nothing to deliver. */
@@ -1622,11 +1623,12 @@ export class Producer {
 	// Where the upstream publisher started each of a lite-07 copy's live wire ranges, by the time
 	// it asked from. Mirrors the Rust `TrackState::time_starts`.
 	#timeStarts = new Map<bigint, TimeStart>();
-	// How the upstream publisher answered the newest of a lite-07 copy's live wire ranges asking each
-	// live join, by `joinKey`: only that answer places a reader's join, the live edge being the
-	// upstream's. Holds only the joins its live ranges still ask. Mirrors the Rust
+	// How the upstream publisher answered each of a lite-07 copy's live wire ranges asking a live join,
+	// by `joinKey`, then the range's Range ID: only those answers place a reader's join, the live edge
+	// being the upstream's. Ranges asking one join under different maxes answer for different readers,
+	// so none replaces another's. Holds only the live ranges still asking. Mirrors the Rust
 	// `TrackState::join_answers`.
-	#joinAnswers = new Map<string, JoinAnswer>();
+	#joinAnswers = new Map<string, Map<bigint, JoinAnswer>>();
 	// Whether a reader's live join places only where `#joinAnswers` does: a lite-07 copy, whose wire's
 	// ranges carry each join and report where each starts. Another copy measures the join from the
 	// groups it holds. Mirrors the Rust `TrackState::answers_joins`.
@@ -2177,21 +2179,26 @@ export class Producer {
 			producer.#answersJoins = true;
 			producer.#placing++;
 		};
-		hooks.answerJoin = (producer, min, end, start, budget) => {
+		hooks.answerJoin = (producer, id, min, end, start, budget) => {
 			// Every range added before now within `budget` takes this answer.
 			const tick = answered();
-			producer.#joinAnswers.set(joinKey(min, end), { start, budget, tick });
+			const key = joinKey(min, end);
+			const answers = producer.#joinAnswers.get(key) ?? new Map<bigint, JoinAnswer>();
+			producer.#joinAnswers.set(key, answers);
+			answers.set(id, { start, budget, tick });
 			producer.#placing++;
 			// A reader's join waiting on the upstream's answer places now.
 			for (const state of [producer.#state, ...producer.#sinks]) state.startChanged.update((rev) => rev + 1);
 			return tick;
 		};
 		hooks.retainJoins = (producer, keep) => {
-			for (const key of producer.#joinAnswers.keys()) {
+			for (const [key, answers] of producer.#joinAnswers) {
 				// The key's parts as `joinKey` writes them.
 				const [min, end] = key.split(":");
 				const lag = min === "null" ? null : Number(min);
-				if (!keep(lag, end === "" ? undefined : BigInt(end))) producer.#joinAnswers.delete(key);
+				const through = end === "" ? undefined : BigInt(end);
+				for (const id of answers.keys()) if (!keep(id, lag, through)) answers.delete(id);
+				if (answers.size === 0) producer.#joinAnswers.delete(key);
 			}
 		};
 		hooks.producerLargest = (producer) => producer.#state.largest;
@@ -4794,8 +4801,8 @@ export class Subscriber {
 	}
 
 	// The first drop of `[start, end)` this track holds that settles this reader, with why, which a
-	// start lowered to it owes once untold: a stale one only under the budget and coverage its drop
-	// scan judges by. A front's reader reads a skip it kept or its serving copy's drop, less what
+	// start lowered to it owes once untold: a stale one only as `settles` judges it at the drop's own
+	// start within the run, not at a later range's start inside it as the drop scan also does. A front's reader reads a skip it kept or its serving copy's drop, less what
 	// another copy may still deliver. Looked up one at a time, so a caller walking a long history
 	// holds none of it. Mirrors the Rust `Subscriber::next_settled_drop`.
 	#nextSettledDrop(start: bigint, end: bigint): DropRun | undefined | "pending" {
@@ -5350,13 +5357,17 @@ export class Subscriber {
 		// join, recorded after the reader's range was added: the live edge is the upstream's, which no
 		// group held here measures. Mirrors the Rust `Holdings::answers_joins for TrackState`.
 		const answers = anchors.answersJoins;
-		// The upstream's answer to a live join, recorded after the reader's range was added, under a
-		// budget at least as wide as the reader's. Mirrors the Rust `TrackState::join_answer`.
-		// The upstream's answer to a live join, recorded after `since` under a budget at least as wide
-		// as the reader's: a start past groups a narrower max expired would skip groups it still wants.
+		// The upstream's newest answer to a live join recorded after `since` under a budget at least as
+		// wide as the reader's, from any range asking it that `joinProbes` judges answered for the
+		// reader: a start past groups a narrower max expired would skip groups it still wants. Mirrors
+		// the Rust `TrackState::join_answer`.
 		const joinAnswer = (min: Duration | null, end: bigint | undefined, budget: number, since: number) => {
-			const answer = anchors.joins.get(joinKey(min && Math.ceil(min.asMillis()), end));
-			return answer && answer.tick > since && budget <= answer.budget ? answer : undefined;
+			let newest: JoinAnswer | undefined;
+			for (const answer of anchors.joins.get(joinKey(min && Math.ceil(min.asMillis()), end))?.values() ?? []) {
+				if (answer.tick > since && budget <= answer.budget && (!newest || answer.tick > newest.tick))
+					newest = answer;
+			}
+			return newest;
 		};
 		// The times from `from` on that the drops from there leave open.
 		const uncovered = (from: bigint): Run | undefined => {
@@ -7686,9 +7697,10 @@ export class Subscriber {
 				// Judged from where it meets this cursor's span, as Rust clips it.
 				const run = { ...dropped, start: max(dropped.start, from), end: min(dropped.end, to) };
 				if (run.start >= run.end) continue;
-				// A received stale run that does not settle this reader is unknown to it.
-				if (!settles(run, budget, coverage)) continue;
-				received.push({ ...run, received: true });
+				// A received stale run, or the part below where it settles this reader, is unknown to it.
+				const settled = settledFrom(run, budget, coverage);
+				if (settled === undefined) continue;
+				received.push({ ...run, start: settled, received: true });
 			}
 			// Sorted and disjoint: the settling drops and the refusals they leave never overlap.
 			this.#pending = insertDrops(this.#pending, received);

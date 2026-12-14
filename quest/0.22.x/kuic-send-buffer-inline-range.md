@@ -19,11 +19,11 @@ Current waste verified in tree:
 
 Implementation guidance:
 1. **In-order prefix fast path (`rs/kuic/src/connection/send_buffer.rs`)**: In `SendBuffer::ack`, take the fast path only when `range.start == base_offset && self.acks.is_empty()` (avoiding stranding overlapping ranges in `self.acks` below the advanced base), advancing `unacked_segments` directly without touching `self.acks`. Also skip `self.retransmits.remove(...)` when `self.retransmits.is_empty()`.
-2. **Inline-first `RangeSet` (`rs/kuic/src/range_set/`)**: Back `RangeSet` with an enum whose small variant stores inline sorted disjoint `Range<u64>` entries, promoting to `BTreeMap<u64, u64>` past capacity (preserving worst-case `O(log n)` under adversarial gap attacks) and demoting back when empty/small. Choose the inline capacity and demotion threshold from measured layout, starting with 1 inline range (16 B vs `BTreeMap`'s 24 B): `StreamsState.skipped: [RangeSet; 2]` (`rs/kuic/src/connection/streams/state.rs:139`) sits inline inside `Connection`, which already sits near its 7,664-byte budget (`rs/kuic/src/connection/route.rs:438`, `rs/kuic/tests/layout.rs:9`), and add a size assertion for `Send` as well so per-stream size stays bounded.
+2. **Inline-first `RangeSet` (`rs/kuic/src/range_set/`)**: Back `RangeSet` with an enum whose small variant stores inline sorted disjoint `Range<u64>` entries, promoting to `BTreeMap<u64, u64>` past capacity (preserving worst-case `O(log n)` under adversarial gap attacks) and demoting back when empty/small. Choose the inline capacity and demotion threshold from measured layout, starting with 1 inline range (16 B vs `BTreeMap`'s 24 B): `StreamsState.skipped: [RangeSet; 2]` (`rs/kuic/src/connection/streams/state.rs:139`) sits inline inside `Connection`. Measure both connection layouts as described in [Routes](/rs/kuic/README.md#routes), and report the per-stream size of `Send` as well.
 3. **Verification**:
    - Existing `common_set_tests!` differential tests against `RefRangeSet` in `rs/kuic/src/range_set/tests.rs` plus proptest covering promotion/demotion boundaries.
    - Regression test proving an in-order write+ack stream lifecycle performs zero `RangeSet` heap allocations (and fails on the old `SendBuffer::ack`).
-   - Before/after `just bench-kuic count` (confirming instruction reduction on stream write/ack benches and no regression above 1% on unnegotiated paths) and `cargo test -p kuic`.
+   - Before/after `just bench-kuic count` (check the instruction savings on stream write/ack benches and explain any increases) and `cargo test -p kuic`.
 
 Public API: none. Wire: none.
 

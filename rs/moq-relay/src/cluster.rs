@@ -2142,7 +2142,7 @@ impl Cluster {
 			self.scope(lease, &request)
 		}
 		.await;
-		result.inspect_err(|err| self.shared.refusals.record_auth(err))
+		result.inspect_err(|err| self.shared.refusals.record_auth(err, &request))
 	}
 
 	/// Network sessions enforce changing grants in AUTH, within a fixed root and SETUP role.
@@ -2157,7 +2157,7 @@ impl Cluster {
 			self.scope_session(lease, &request)
 		}
 		.await;
-		result.inspect_err(|err| self.shared.refusals.record_auth(err))
+		result.inspect_err(|err| self.shared.refusals.record_auth(err, &request))
 	}
 
 	pub(crate) fn scope_session(
@@ -2227,10 +2227,11 @@ impl Cluster {
 			)));
 		}
 
-		let stats = self
-			.stats
-			.tier(token.tier.clone())
-			.session(moq_net::stats::SessionInfo::new(&token.label).with_root(token.root.clone()));
+		let stats = self.stats.tier(token.tier.clone()).session(
+			moq_net::stats::SessionInfo::new(&token.label)
+				.with_root(token.root.clone())
+				.with_endpoint(crate::refusals::endpoint(request)),
+		);
 		tracing::info!(transport = %request.transport, ?request.role, tier = %token.tier, root = ?token.root,
 			publish = ?publisher.as_ref().map(origin::Producer::allowed),
 			subscribe = ?subscriber.as_ref().map(origin::Producer::allowed),

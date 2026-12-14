@@ -73,11 +73,13 @@ Guidance, for the implementer to confirm against the tree:
   2026-12-07 (maintainer, `/quest-plan` backlog audit): ✅ suppress `0`
   filing only for the specific rows and instruction increases covered by an
   accepted cost decision posted by a write-access maintainer (in a PR review or
-  comment, never plain PR body text; this decision's own rule, refining `rs/kuic/AGENTS.md:11`'s "accepted by a maintainer on the PR");
+  comment, never plain PR body text; only for exceptions to an explicit bound);
   any row over the bound beyond its accepted allowance, or any unaccepted row,
   still fails the workflow and files a `0` quest (rejected: skipping
   the whole landing on any acceptance marker; filing `0` even on
-  already-accepted rows).
+  already-accepted rows). The [later decision](https://github.com/moq-dev/moq/pull/11562#issuecomment-7687188303)
+  requires measuring and explaining ordinary increases without separate
+  approval. An increase alone never blocks a merge.
 - **One quest per regression.** The batch count later counts the same
   range. It skips kuic's rows for landings the landing count already
   judged (passed, filed, or accepted), so an accepted regression whose
@@ -101,7 +103,7 @@ Public API: none. Wire: none.
 
 ## Waiting
 
-- Maintainer: kuic's 1% per-row instruction budget is gone (moq-dev/moq#11565: every row that rose is explained on its PR, and a cost that is the point is accepted there). What should this post-merge landing count flag for rows with every opt-in extension unnegotiated, which no longer have a bound?
+- Maintainer: kuic's 1% per-row instruction budget is gone (moq-dev/moq#11565: each increase is measured and explained on its PR). What should this post-merge landing count flag for rows with every opt-in extension unnegotiated, which no longer have a bound?
   - Post the landing's risen rows on its PR, and file a `0` quest only for a control row that moved or a negotiated row over its budget (Recommended) - matches the per-PR rule, which explains rises rather than bounding them
   - File a `0` quest for a row that rose beyond the figure its PR's `## Validation` recorded - catches a landing that differs from what was reviewed, but needs the count to parse PR bodies
   - Keep a landing-only per-row bound that files a `0` quest - restores, post-merge only, the fixed threshold the maintainer removed as arbitrary

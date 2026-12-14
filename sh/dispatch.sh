@@ -99,7 +99,7 @@ fi
 #                   diff, its tools, or the environment, changed since (see
 #                   memo_key). It is for modules that cost minutes even on a
 #                   rerun: Rust's tests, its builds once mbx evicts an idle
-#                   worktree's target directory, and the tooling tests.
+#                   worktree's target directory.
 #   full='...'      A lint that reads one file at a time checks only the
 #                   changed files its pattern matches, unless a path matching
 #                   this pattern changed, such as its config, its runner, or the
@@ -277,13 +277,10 @@ module gh '' \
 # `just gh test`, the repository tooling tests, follow what they run and read,
 # including the selectors under sh/, the release-plz configuration, the nfpm
 # configs, the Cargo and Bun workspace manifests and lockfiles, and the flake
-# that pins their tools. Its check that Nightly's benchmark tests exist greps all of rs/, so it
-# runs in `gh check` instead. A diff runs the tests sh/gh/tooling-tests.py
-# picks for it; Nightly's full gate runs them all whatever changed. Locally,
-# a run of every test is quest.toml's tooling task, and a diff's own picks,
-# which depend on the diff rather than on files a task can name, are a memo.
+# that pins their tools. Local checks let Quest select and cache individual
+# tests. The merge queue and host toolchains keep the uncached xtask runner.
 module tooling '^(rs/xtask/|sdk/|quest\.toml$|sh/|fuzz/|js/common/coverage-symbols\.ts$|bench/|test/smoke/|packaging/|\.github/|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|rs/moq-ffi/build\.sh$|go/wrapper/|infra/maven/|rs/[^/]+/(Cargo\.toml|verify/.*\.cfg)$|js/[^/]+/(bench/|package\.json$)|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
-    tools='bun python3 uv cargo release-plz clippy-driver dpkg-deb nfpm rpm' compiles=check memo flake=swole
+    tools='bun python3 uv cargo release-plz clippy-driver dpkg-deb nfpm rpm shellcheck shfmt' compiles=check flake=swole
 # The drill mutations patch Rust source, so a Rust change can move the code
 # they target. Only nightly runs the drills; this catches a stale patch.
 module drill '^(rs/|test/drill/)'
@@ -518,8 +515,7 @@ cached() {
 # Run quest.toml's tasks over the same diff, or every unit under --all.
 # CHECK_RERUN=1 runs them whatever passed before.
 task() {
-    local each args=()
-    for each; do args+=(--only "$each"); done
+    local args=("$@")
     [[ -z "${CHECK_RERUN:-}" ]] || args+=(--no-cache)
     if [[ -n "$all" ]]; then
         run bash sh/quest.sh test "${args[@]}" --all
@@ -537,17 +533,17 @@ step() {
     case "$1:$2" in
         check:biome | check:markdown | check:toml | check:nix | check:justfile | check:shell)
             if cached && whole "$2"; then
-                task "$2"
+                task --only "$2"
                 return
             fi
             ;;
     esac
     case "$1:$2" in
         check:js)
-            if cached; then task js-check js-doc; else run just js check-changed "$js_list"; fi
+            if cached; then task --only js-check --only js-doc; else run just js check-changed "$js_list"; fi
             ;;
         check:go | check:c | check:cpp)
-            if cached; then task "$2"; else run just "$2" check; fi
+            if cached; then task --only "$2"; else run just "$2" check; fi
             ;;
         check:workers) run just js workers ;;
         check:dead_code) run just js dead-code ;;
@@ -563,8 +559,7 @@ step() {
             ;;
         check:quest) run bash sh/quest.sh check ;;
         check:tooling)
-            # A diff runs the tests sh/gh/tooling-tests.py picks for it directly.
-            if cached && [[ -n "$all" ]]; then task tooling; else run just gh test "$tooling_list"; fi
+            if cached; then task --tag tooling; else run just gh test "$tooling_list"; fi
             ;;
         check:audio_quality) run just test audio-quality --replays --enforce ;;
         check:video_quality) run python3 test/video-quality/analyze.test.py ;;
@@ -612,7 +607,7 @@ step() {
             ;;
         test:rs) run just rs test-changed "$rs_list" ;;
         test:js)
-            if cached; then task js-test; else run just js test-changed "$js_list"; fi
+            if cached; then task --only js-test; else run just js test-changed "$js_list"; fi
             ;;
         # A check's own build already installed the test features.
         test:py) if [[ "$verb" == check ]]; then run just py pytest; else run just py test; fi ;;

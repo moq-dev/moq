@@ -123,11 +123,13 @@ impl TrackState {
 		budget: Duration,
 		since: u64,
 	) -> Option<&JoinAnswer> {
-		let answer = self.cache_state().upstream.join_answers.get(&(min, end))?;
+		let answers = self.cache_state().upstream.join_answers.get(&(min, end))?;
 		// Judged as asked: the copy asks a join capped by its cache ceiling, so a reader wanting
 		// more is still placed by an answer to that cap. Nothing wider is ever asked.
 		let budget = clamp_max_delay(budget, self.demand_bound());
-		(answer.tick > since && budget <= answer.budget).then_some(answer)
+		(answers.values())
+			.filter(|answer| answer.tick > since && budget <= answer.budget)
+			.max_by_key(|answer| answer.tick)
 	}
 
 	/// Whether only its upstream's answer places a reader's live join here: a lite-07 copy
@@ -2130,8 +2132,8 @@ impl TrackState {
 	}
 
 	/// The first drop of `run` this track holds that settles a reader within `budget` reading
-	/// `coverage`, with why: a stale one only as [`settles`] judges it, as the reader's drop
-	/// scan does.
+	/// `coverage`, with why: a stale one only as [`settles`] judges it at the drop's own start
+	/// within `run`, not at a later range's start inside it as the reader's drop scan also does.
 	pub(super) fn next_settled_drop(
 		&self,
 		run: ops::Range<u64>,

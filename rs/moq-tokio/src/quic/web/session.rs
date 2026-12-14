@@ -2145,11 +2145,9 @@ mod tests {
 		drop(recv);
 
 		let stopped = |mut send: SendStream| async move {
-			loop {
-				if let Err(err) = send.write(&mut &b"more"[..]).await {
-					return err;
-				}
-			}
+			// Ready writes can monopolize the runtime the driver needs to receive STOP_SENDING.
+			assert_eq!(send.closed().await.unwrap(), Some(0));
+			send.write(&mut &b"more"[..]).await.unwrap_err()
 		};
 		let (uni, bi) = kio::clock::timeout(Duration::from_secs(10), async {
 			tokio::join!(stopped(uni), stopped(bi))

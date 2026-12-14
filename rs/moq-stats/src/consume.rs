@@ -39,6 +39,24 @@ impl Consumer {
 		})
 	}
 
+	/// Subscribe to each outcome for this label, including overflow summaries.
+	pub fn outcomes(&self, label: impl Into<Path>) -> Result<OutcomeConsumer> {
+		use moq_net::track::{Order, Range, Start, Subscription};
+		let range = Range::from(Start::Live {
+			min: Some(std::time::Duration::ZERO),
+			max: None,
+		})
+		.with_order(Order::Ascending);
+		let track = self.broadcast.track(&crate::outcomes_track(label))?;
+		Ok(OutcomeConsumer {
+			state: OutcomeState::Joining(
+				track
+					.subscribe(Subscription::default().with_ranges([range]))
+					.into_inner(),
+			),
+		})
+	}
+
 	/// Subscribe to the prefix track for broadcast prefix `path`; see
 	/// [`Self::totals`].
 	pub fn prefix(&self, path: impl Into<Path>) -> Result<PrefixConsumer> {
@@ -74,6 +92,42 @@ fn reader<T: DeserializeOwned>(broadcast: &broadcast::Consumer, name: &str) -> R
 		track,
 		Default::default(),
 	))))
+}
+
+/// A live reader over one label's outcome groups.
+pub struct OutcomeConsumer {
+	state: OutcomeState,
+}
+enum OutcomeState {
+	Joining(moq_net::track::Subscribing),
+	Reading(Box<moq_net::track::Ordered>, Option<moq_net::group::Consumer>),
+}
+impl OutcomeConsumer {
+	/// Read the next outcome in group and frame order, or none at the end.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<crate::Outcome>>> {
+		loop {
+			match &mut self.state {
+				OutcomeState::Joining(join) => {
+					self.state = OutcomeState::Reading(Box::new(ready!(join.poll_ok(waiter))?.ordered()), None)
+				}
+				OutcomeState::Reading(track, group) => {
+					if let Some(current) = group {
+						if let Some(frame) = ready!(current.poll_read_frame(waiter))? {
+							return Poll::Ready(Ok(Some(
+								moq_json::stream::Decoder::new(Default::default()).decode(&frame.payload)?,
+							)));
+						}
+						*group = None;
+					}
+					*group = ready!(track.poll_next_group(waiter))?;
+					if group.is_none() {
+						return Poll::Ready(Ok(None));
+					}
+				}
+			}
+		}
+	}
 }
 
 /// A snapshot reader yielding only the latest value.

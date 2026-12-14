@@ -1,0 +1,26 @@
+name: Kani
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  kani:
+    name: Kani proofs
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/nix
+      # Pinned: a Kani release changes what its codegen accepts.
+      - name: Install Kani
+        run: |
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+      - name: Prove
+        run: nix develop .#rs --command just rs kani

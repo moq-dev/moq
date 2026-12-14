@@ -40,7 +40,7 @@ arguments through. Without Cargo arguments, `bench/targets.py` selects every ben
 target in the workspace by name, with the features each requires, from both sides'
 manifests when there is a base, so a target only the base has reads as removed:
 Cargo's own defaults would leave out `moq-gst` (outside the default members) and
-every target behind `required-features`, most of moq-net's among them. The Nightly groups split the same targets into jobs:
+every target behind `required-features`, most of moq-net's among them. The Weekly groups split the same targets into jobs:
 `BENCH_BASE=<commit> just gh nightly <group>` pairs one group with a commit. A
 benchmark is named by its file, module, function, and argument, such as
 `rs/moq-net/benches/varint.rs::lite_varint::encode[Video/moq-lite-07]`; `--benchmarks <file>` times
@@ -101,7 +101,7 @@ stats and admit all benchmark paths using embedded auth. The dash viewer gets a
 peer grant to discover hidden stats routes on protocols without hidden opt-in. The announcement limit
 uses the existing peer limit so the large broadcast sweeps exercise routing
 rather than ordinary-client admission caps. These settings are benchmark-only.
-The relay target has its own Nightly leg.
+The relay target has its own Weekly leg.
 
 Timing excludes setup and cache-clock advancement; swole reports the user and
 system CPU time beside each time. Constrained
@@ -136,7 +136,7 @@ nix develop --command just rs test -p moq-tokio --release -E 'test(benchmark_dat
 
 It reports offered and lost datagrams, bottleneck queue drops, QUIC DATAGRAM frames
 that delivered no datagram, reordered arrivals and append-to-receive latency per viewer, and fails if the loopback
-viewer loses any. It runs nightly.
+viewer loses any. It runs weekly.
 
 Native transport allocation cost is measured through moq-net's real poll interface,
 including QUIC opens, writes, receive leases and FINs, on long-lived loopback connections:
@@ -148,7 +148,7 @@ nix develop --command just bench -- -p moq-tokio --bench fanout
 swole counts each call's allocations and allocated bytes beside its time; setup
 and teardown stay outside them. All QUIC tasks run on the benchmark's
 current-thread runtime. Payload size and streams per batch vary independently.
-Every delivered payload is compared byte for byte. It runs nightly.
+Every delivered payload is compared byte for byte. It runs weekly.
 
 moq-tokio's `Client` and `Server` dial and accept end to end on kio's simulator, each call
 one seeded run over simulated hosts with no sockets or host clock:
@@ -162,12 +162,12 @@ nix develop --command just bench -- -p moq-tokio --bench tokio_connect
 the race starts the last attempt on its stagger; `goaway` redirects a publisher serving
 live tracks to a second server, swept over tracks, and waits for the first to drain.
 Every session closes before the call returns, so `retained_bytes` reads what a
-closed session leaks. It runs nightly.
+closed session leaks. It runs weekly.
 
 The io\_uring `web_headers` target varies stalled partial headers independently of ready uni/bi
-streams. It then completes every fragmented header and checks its payload and FIN, so a busy
-peer cannot hide a parser or stream-credit failure behind fast ready streams. It runs in the
-nightly io\_uring leg:
+streams. The shared integration test also completes every fragmented header and checks its payload
+and FIN, so a busy peer cannot hide a parser or stream-credit failure behind fast ready streams. It
+runs in the weekly io\_uring leg:
 
 ```bash
 nix develop --command just bench -- -p moq-uring --bench web_headers
@@ -277,7 +277,7 @@ tables and receive backings, per session. The shared source payload and runtime
 are excluded. This measures retained allocations, not RSS; allocator counters
 also run during timing. Every call reads and checks all payload bytes, returns
 lease credit, and fills each stream again. Throughput counts delivered payload
-once. Nightly's standalone Rust benchmark leg records the series and keeps the
+once. Weekly's standalone Rust benchmark leg records the series and keeps the
 memory output with its raw results. The broader MoQ session transport
 and version sweep remains in [its quest](/quest/parked/bench-transport-sweep.md).
 
@@ -297,7 +297,7 @@ CPUs the run may use.
 worker, sweeping 1 or 16 connections against 64 B or 256 KiB replies. It
 records the worker's turns, passes, enters and received datagrams per round as
 swole counters (`worker_turns`, `worker_passes`, `worker_enters`,
-`worker_rx_datagrams`), which swole reports beside each time. The existing nightly `rust-shared` group runs these cases.
+`worker_rx_datagrams`), which swole reports beside each time. The weekly `rust-shared` group runs these cases.
 
 ```bash
 nix develop --command just bench -- -p moq-uring --bench worker_turns
@@ -731,9 +731,9 @@ The binding benchmark itself lives in
 [rust2](https://github.com/kixel-ai/rust2/blob/main/bench/ffi/README.md), with
 the UniFFI fork whose changes it measures: its `just bench-ffi` runs these
 runners nightly at a pinned moq revision, against the fork, and reports each
-wrapper's ratio to Rust. So that they keep working here, moq's Nightly runs every
+wrapper's ratio to Rust. So that they keep working here, moq's Weekly workflow runs every
 runner at a token budget without measuring it: `just gh nightly bindings` on
-Linux, and `just swift bench` in the macOS Platform job.
+Linux, and `just swift bench` in a separate macOS job.
 
 ## Browser
 
@@ -839,7 +839,7 @@ dial that fails or a forced racing arm won by the other transport, a stats
 window whose reservations hold more or fewer send-rate slices than the transport
 can give (every one over WebTransport with `getStats()`, none over qmux or
 without it), a resume cycle that never gets its slice, or an unavailable CPU
-clock fail the run; timing never does. The nightly runs
+clock fail the run; timing never does. Weekly runs
 `--smoke`, whose racing sweep runs every mode and a rotated query at 4 URLs x 2
 reconnects x 64 characters, and keeps its run directory as the `bench-browser`
 artifact. `consoles.jsonl` beside `report.json` retains page console messages and
@@ -901,7 +901,7 @@ joining the cache and replaying every retained group; `append` rows time each of
 backlog for reverse and shuffled orders. `max_us` is the slowest single operation,
 the longest the event loop was held. An untimed pass first prints each shape's
 `Array.prototype.sort` calls, elements and comparator visits, ahead of the timing
-header so the nightly report keeps only timings as series. Every subscriber then
+header so the weekly report keeps only timings as series. Every subscriber then
 drains, requiring each sequence once, ascending, with its payload. Each shape then
 closes its readers and track and advances its own manual clock past cache expiry,
 outside timing, so completed shapes cannot accumulate through prune timers.
@@ -926,7 +926,7 @@ route hold, from Chromium's precise memory info; `serve_us` and
 stack conservatively, so the fixture refuses to run there.
 
 The browser smoke lane preserves one measured round of all seven fixtures, and drift,
-ledger, bandwidth, replay and buffered also run in the nightly JS benchmark leg. Timing is
+ledger, bandwidth, replay and buffered also run in the weekly JS benchmark leg. Timing is
 observational, with the A/A spread showing the host's noise floor.
 
 ## Prefix and container coverage
@@ -937,7 +937,7 @@ size up to a whole `AUTH_OK`) and `moq-mux`'s
 `containers` (CMAF and Annex-B import/export). Container cases vary frame count
 and payload size; CMAF also varies track count, with rates in frames.
 Fixture generation, publisher setup and destruction stay outside timing.
-Nightly times `prefixes` in the `rust-bench` group and `containers` in `rust-shared`.
+Weekly times `prefixes` in the `rust-bench` group and `containers` in `rust-shared`.
 
 ## Auth verification
 
@@ -963,14 +963,14 @@ puts the verification in scale.
 
 Validity checks read a manual clock, so every run decides alike. Set
 `VERIFY_FIXTURE` to a directory to reuse its keys and tokens across runs. It runs
-nightly in the `rust-standalone` group.
+weekly in the `rust-standalone` group.
 
-## Nightly trends
+## Weekly trends
 
-<https://git.moq.dev/bench/> is one static table of every nightly series,
-linked from the [nightly reports](https://git.moq.dev/) root with every other
+<https://git.moq.dev/bench/> is one static table of every weekly series,
+linked from the [reports](https://git.moq.dev/) root with every other
 report. Each row shows the newest value, its baseline, the change, and a
-sparkline of the last 30 nightly points. The baseline is the median of the
+sparkline of the last 30 points. The baseline is the median of the
 previous 7 points. A change beyond both 10% of the baseline and 3 times those
 points' median absolute deviation is flagged, so each series' own noise sets its
 bar: red is worse and green is better, by the series' direction (time, CPU,
@@ -980,11 +980,11 @@ filter. A series with fewer than 8 points is grey.
 
 A failed or cancelled source records no point, so its section is grey and
 marked stale with the date and commit of its last measurement; it is never
-flagged as tonight's result. A series missing from its source's newest run was
+flagged as a new result. A series missing from its source's newest run was
 retired and leaves the table. Re-runs of the same commit collapse to the latest
 point.
 
-The Nightly workflow keeps history in the public `pages-moq-dev` Backblaze B2
+The Weekly workflow keeps history in the public `pages-moq-dev` Backblaze B2
 bucket (`sh/gh/pages-bucket.sh`) as `bench/history.json`: each recorded commit
 once, by ID, and each series' values across the commits it spans. The publisher
 runs only on `main`, serializes history writes, renders the table from that
@@ -1014,17 +1014,16 @@ The table includes these measurements:
   path prints only `# benchmark skipped: REASON`; the report omits that capability
   skip while rejecting an empty table or missing measurements.
 - Shipping sizes, in bytes: the release artifacts and JS
-  bundles the [size report](../sh/size/README.md) measures, recorded even on a
-  night its growth check fails. Release build times stay out.
+  bundles the [size report](../sh/size/README.md) measures, imported from the latest completed measurement
+  at its original commit, even when its growth check fails. Release build times stay out.
 - Video quality, from the [video-quality harness](../test/video-quality/README.md):
   each row's mean and minimum VMAF (unit `vmaf`, higher is better) and its worst
-  GoP pop ratio (`x`, lower is better), recorded even on a night a budget breach
-  fails the job.
+  GoP pop ratio (`x`, lower is better), recorded even when a budget breach fails the job.
 
 Hosted runners vary across nights, so a trend flag prompts a look at the paired
 comparison rather than proving a regression.
 Malformed, empty, nonfinite, or duplicate measurements fail validation. The
-nightly artifacts retain the reports, raw JS output, nextest JUnit reports, and
+weekly artifacts retain the reports, raw JS output, nextest JUnit reports, and
 each swole run's `--report` JSON, with every measure it took (CPU time, page
 faults, context switches, and the perf counters the runner allows), for 45 days. Relay load, audio
 quality, and the binding runners (measured in rust2, above) do not enter the
@@ -1041,7 +1040,7 @@ nix develop --command just gh benchmark-report index .tmp/pages/history.json .tm
 ```
 
 Then open `.tmp/pages/bench/index.html`. Without `--commit`, the newest
-recorded commit counts as tonight's. Reproduce the measurements locally:
+recorded commit counts as current. Reproduce the measurements locally:
 
 ```bash
 nix develop --command just gh nightly rust-bench
@@ -1071,21 +1070,21 @@ the table requires no new renderer or history file. A source's `paired.json`, as
 
 ### Paired comparison
 
-Each Nightly's Rust bench groups (`rust-bench`, `rust-session`, `rust-track`,
-`rust-shared`, `rust-relay`, `rust-extra`, `rust-standalone` and `rust-uring`) run `swole bench` paired with the previous
-scheduled Nightly's commit, on the same runner, so night-to-night runner
+Weekly's Rust bench groups (`rust-bench`, `rust-session`, `rust-track`,
+`rust-shared`, `rust-relay`, `rust-extra`, `rust-standalone` and `rust-uring`) run `swole bench` paired with the last
+scheduled commit that ran that group, on the same runner, so week-to-week runner
 variance drops out. swole builds the base in its own worktree, then times each
 benchmark both sides have in two processes alive together, alternating which
 side samples first in each pair. A change is the median of the pairs' ratios
 (head/base) with a 95% interval from the order statistics around it. A
 benchmark whose whole interval is more than 10% slower is a regression and
-fails its job after the upload, so the Alert workflow posts the failed Nightly;
+fails its job after the upload, so the Alert workflow reports the failed Weekly run;
 one whose whole interval is more than 10% faster is listed as faster, and the
 rest as unchanged. A benchmark only one side has is reported as new or
 removed, as is every benchmark of a base target from before swole's harness
 written with Criterion, which swole times as none. A base target that runs
 neither harness, such as one with a plain `main`, fails its pair. When a pair
-fails, as when the base cannot build or run, its head is timed alone: the night
+fails, as when the base cannot build or run, its head is timed alone: the run
 keeps its trend points, the comparison lists those benchmarks as unpaired, and
 the gate fails the job after the upload. A head that fails alone too fails the
 job without a report.
@@ -1094,18 +1093,20 @@ Pairing cancels load common to both samples of a pair, but not load that slows
 one side more, which a hosted runner's neighbors can; the 10% bar leaves room
 for that until A/A runs on the hosted runner measure how far it reaches.
 
-The table page shows tonight's comparison above the trend: regressions,
+The table page shows the latest comparison above the trend: regressions,
 faster benchmarks, those measured on one side only, and the rest.
-`bench/paired.json` on the site holds every benchmark. A dispatched Nightly's
+`bench/paired.json` on the site holds every benchmark. A dispatched Weekly run's
 `bench-base` input compares against another revision in `main`'s history (the
 job refuses any other, since it holds an OIDC token); its own commit on `main`
 gives an A/A run.
 
 Reproduce a paired group locally against any revision; `previous-nightly`
-resolves the last scheduled Nightly's commit through `gh`:
+uses `gh` to find the last scheduled Weekly run that reached the group's workload.
+It also checks historical Nightly runs during the transition. Set `BENCH_JOB` to
+the group name in `.github/workflows/suite-weekly.yml`.
 
 ```bash
-nix develop --command env BENCH_BASE=previous-nightly just gh nightly rust-bench
+nix develop --command env BENCH_JOB='Rust bench targets' BENCH_BASE=previous-nightly just gh nightly rust-bench
 nix develop --command just gh benchmark-report gate target/bench/nightly/rust-bench
 ```
 
@@ -1125,7 +1126,7 @@ each count, swole writes its estimated cycles, which weigh Callgrind's simulated
 cache misses and branch mispredicts. A count sees no syscall's kernel work, and
 holds whatever another thread ran beside the call, which swole counts five
 times to take the median, so `sh/rs/instructions.sh` selects only
-single-threaded targets without I/O, and Nightly keeps timing every bench.
+single-threaded targets without I/O, and Weekly keeps timing every bench.
 Nothing gates on it.
 
 Instruction builds bypass the `mbx` Cargo shim, including both sides of a
@@ -1174,7 +1175,7 @@ them.
 
 ### Kixel Quest
 
-The Instructions workflow and Nightly upload what they measured as
+The Instructions and Weekly workflows upload what they measured as
 `kixel-metrics` artifacts, which [Kixel Quest](https://kixel.quest) reads when
 the run finishes and turns a regression into an investigation quest in
 `quest/0/`. It bisects one to the landing that caused it by dispatching the
@@ -1183,11 +1184,11 @@ Instructions workflow on a `kixel-bisect/<run>/<commit>` branch, with its
 those. A step at a commit lacking some suspects counts the rest
 (`--allow-missing`), and Kixel Quest reads the missing ones as skipped there,
 not clean. The Instructions workflow uploads swole's `metrics.json`, which
-swole checks against Kixel Quest's limits as it writes it; Nightly reports
+swole checks against Kixel Quest's limits as it writes it; Weekly reports
 every successful source's report, without its `bench-*` prefix, and each paired
 comparison's base as a second observation of that commit (`just gh
 benchmark-report nightly-metrics`). A benchmark CSV column becomes a measure of
-its row. Kixel Quest reads at most 8 MiB of each metrics file, and a full Nightly
+its row. Kixel Quest reads at most 8 MiB of each metrics file, and a full Weekly run
 writes about 0.87 MiB, so the step fails rather than upload more.
 
 ## JS edit loop

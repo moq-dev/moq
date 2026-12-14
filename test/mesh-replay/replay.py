@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import heapq
 import json
 import os
 import re
@@ -96,6 +97,33 @@ class Mesh:
                     seen.add(link.other(relay))
                     frontier.append(link.other(relay))
         return [relay for relay in self.relays if relay not in seen]
+
+    def reachable(self, source: str, on: dict[str, str]) -> set[str]:
+        """Where a source can announce through live relays on their current builds."""
+        # kixel_net::route::relay::order ranks settled routes by cost, then prefers
+        # unmarked. Every link costs at least one, so the first offer popped for a
+        # relay wins. Only that offer propagates (offer_for), even across a detour.
+        reached = set()
+        offers = [(0, False, source)]
+        while offers:
+            cost, marked, relay = heapq.heappop(offers)
+            if relay in reached:
+                continue
+            reached.add(relay)
+            for link in self.links:
+                if not link.touches(relay) or link.other(relay) not in on:
+                    continue
+                build = on[link.dial]
+                if not link.dialed_on(build):
+                    continue
+                # The dialer marks imports from upstream and withholds marked exports.
+                upstream = link.upstream and build == "new"
+                if marked and upstream and relay == link.dial:
+                    continue
+                price = cost + (link.cost_on(build) or 1)
+                imported = marked or (upstream and relay == link.accept)
+                heapq.heappush(offers, (price, imported, link.other(relay)))
+        return reached
 
     def builds(self) -> list[str | None]:
         """The builds whose graphs differ: old and new when a link names one, else just None."""
@@ -275,8 +303,10 @@ def load_script(path: Path, mesh: Mesh) -> Script:
         if "build" in item:
             if item["build"] not in {"old", "new"}:
                 raise ValueError(f"{path}: known `build` must be 'old' or 'new', got {item['build']!r}")
-            if item["check"] != "unfed":
-                raise ValueError(f"{path}: known `build` applies only to `unfed` checks, got {item['check']!r}")
+            if item["check"] not in {"unfed", "unrouted"}:
+                raise ValueError(
+                    f"{path}: known `build` applies only to `unfed` and `unrouted` checks, got {item['check']!r}"
+                )
     return Script(
         start=start,
         quiet=seconds(doc.get("quiet", "3s"), "quiet"),
@@ -409,6 +439,7 @@ class Follow:
     online: bool = False
     groups: int = 0
     last: float | None = None
+    last_produced: float | None = None
     gaps: list[tuple[float, float, int | None]] = field(default_factory=list)
     # Why the track of the broadcast handed out last ended, while nothing replaced it yet.
     ended: str | None = None
@@ -448,6 +479,7 @@ class ReaderLog:
                 path.online = state["online"]
                 path.groups = state["groups"]
                 path.last = None if state["last"] is None else state["last"] / 1000
+                path.last_produced = None if state["last_produced"] is None else state["last_produced"] / 1000
             return
         path = self.paths.setdefault(line["path"], Follow())
         if event == "gap":
@@ -923,7 +955,7 @@ class Run:
         start = time.time()
         print(f"[{time.strftime('%H:%M:%S')}] {name}", flush=True)
         restored = apply()
-        quiet_at, fed_at, unfed, unrouted = self.settle(restored, self.baseline(kind))
+        quiet_at, fed_at, unfed, unrouted = self.settle(restored)
         end = time.time()
         after = self.snapshot()
         links_after = self.link_bytes()
@@ -989,25 +1021,15 @@ class Run:
         self.events.append(report)
         return report
 
-    def baseline(self, kind: str) -> bool:
-        """Whether every reader must have a route: at the start, before any fault, unless an
-        upstream mark its dialer's build applies (the new build's only) may hide one."""
-        return kind == "start" and not any(
-            link.upstream and getattr(self.relays[link.dial].build, "name", None) == "new" for link in self.mesh.links
-        )
-
-    def settle(self, restored: float, routed: bool) -> tuple[float | None, float | None, list[dict], list[dict]]:
-        """Wait, up to `settle`, until every link its dialer's build dials holds a session, no route or
-        announce counter moved for `quiet`, and every reader with a route or a follow online is
-        reading, and with `routed`, every reader has a route. Returns when each happened, or None,
-        and who was not."""
+    def settle(self, restored: float) -> tuple[float | None, float | None, list[dict], list[dict]]:
+        """Wait for quiet, links, expected routes and fresh reads, up to the settle deadline."""
         deadline = restored + self.script.settle
         quiet_at = fed_at = linked_at = None
         first = True
         while True:
             now = time.time()
             unfed, unrouted = self.hungry(now, restored)
-            if unfed or (routed and unrouted):
+            if unfed or unrouted:
                 fed_at = None
             elif fed_at is None:
                 fed_at = now
@@ -1072,35 +1094,34 @@ class Run:
         }
 
     def hungry(self, now: float, restored: float) -> tuple[list[dict], list[dict]]:
-        """Readers whose relay shows their live broadcast, or whose follow holds it online, but who
-        read nothing since `restored` or for `stall`, and readers whose live broadcast their relay
-        does not show."""
-        live = {relay.name for relay in self.relays.values() if relay.proc.alive}
-        publishing = {relay.name for relay in self.relays.values() if relay.publisher.alive}
+        """Check routes to all reachable live broadcasts and fresh reads on the followed subset."""
+        on = {r.name: r.build.name for r in self.relays.values() if r.proc.alive and r.build is not None}
+        destinations = {
+            r.name: self.mesh.reachable(r.name, on) for r in self.relays.values() if r.name in on and r.publisher.alive
+        }
         unfed, unrouted = [], []
         self.readers()
         for relay in self.relays.values():
-            if relay.name not in live:
+            if relay.name not in on:
                 continue
-            # None when the relay did not answer: its readers are then judged by their follows alone.
-            shows = relay.announced()
-            # Every path the reader was told to follow, so one it never reported counts too, and
-            # every live broadcast for the route, followed or not.
-            for other in self.relays.values():
-                if other is relay or other.name not in publishing or other.name not in live:
+            shows = relay.announced() or set()
+            for source, readers in destinations.items():
+                if source == relay.name or relay.name not in readers:
                     continue
+                other = self.relays[source]
                 followed = set(other.followed())
                 for path in other.paths():
-                    state = relay.readout.paths.get(path) or Follow()
-                    shown = shows is not None and path in shows
-                    if shows is not None and not shown:
-                        unrouted.append({"reader": relay.name, "path": path})
-                    # A follow online was handed a broadcast to read, so it must read whatever its
-                    # relay shows: otherwise a stall the relay stopped showing, or a relay that stopped
-                    # answering, would hide from every later event until the reader recovered.
-                    if path not in followed or not (shown or state.online):
+                    if path not in shows:
+                        unrouted.append({"reader": relay.name, "path": path, "build": on[relay.name]})
+                    if path not in followed:
                         continue
-                    if state.last is None or state.last < restored or now - state.last > self.script.stall:
+                    state = relay.readout.paths.get(path) or Follow()
+                    if (
+                        state.last_produced is None
+                        or state.last_produced < restored
+                        or state.last is None
+                        or now - state.last > self.script.stall
+                    ):
                         item = {
                             "reader": relay.name,
                             "path": path,
@@ -1111,15 +1132,14 @@ class Run:
                             "ended": state.ended,
                             # Its last read as of this observation, which a strand begins from.
                             "last": state.last,
+                            "last_produced": state.last_produced,
+                            "build": on[relay.name],
                         }
-                        build = getattr(relay, "build", None)
-                        if build is not None:
-                            item["build"] = build.name
                         unfed.append(item)
         return unfed, unrouted
 
     def check(self, report: dict, unfed: list[dict], unrouted: list[dict]) -> None:
-        """Record each reader with a route or a follow online left unfed, and each broadcast shown with no source."""
+        """Record missing routes, unfed readers, stale announcements and process deaths."""
         publishing = {relay.name for relay in self.relays.values() if relay.publisher.alive}
         shown = []
         for relay in self.relays.values():
@@ -1130,9 +1150,11 @@ class Run:
         report["unrouted"] = len(unrouted)
         if unrouted:
             report["unrouted_detail"] = unrouted[:20]
-            # A baseline with a reader left unrouted tests nothing behind it.
-            if self.baseline(report["kind"]):
-                self.violation(report, "unrouted", unrouted)
+            by_build = {}
+            for item in unrouted:
+                by_build.setdefault(item["build"], []).append(item)
+            for items in by_build.values():
+                self.violation(report, "unrouted", items)
 
         # A reader still unfed from an earlier event, having read nothing since, is that event's
         # strand: it keeps that event's known entry rather than failing every later event again.
@@ -1456,8 +1478,8 @@ COLUMNS = (
 NOTE = (
     "Quiet is how long after the fault ended until the later of the last route or announce message "
     "and every dialed link's return, once those links were up and nothing more moved for the script's quiet window, "
-    "and Fed until every reader whose relay shows its live broadcast, or whose follow holds it "
-    "online, read a group sent after the fault; `-` never settled. Message counts are "
+    "and Fed until every expected route was visible and every expected follow had read a group "
+    "produced since restoration without stalling. A dash means it never settled. Message counts are "
     "summed over every relay's sent side. Link bytes are every UDP payload byte the links' shapers "
     "received either way while up, dropped datagrams too, QUIC's framing and retransmissions included, so "
     "the media readers pull through the event too. Route counts "

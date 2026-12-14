@@ -510,7 +510,11 @@ impl Driver {
 				self.session.abort(err, SessionError::Internal.to_code(), "");
 			}
 			Err(err) => {
-				tracing::warn!(%err, "session error");
+				if self.session.closing().is_local() {
+					tracing::info!("session closed");
+				} else {
+					tracing::warn!(%err, "session error");
+				}
 				self.session.abort(
 					err,
 					crate::lite::error::to_session_code(&SessionError::from(err)),

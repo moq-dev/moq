@@ -1358,6 +1358,8 @@ pub struct Request {
 	under: Under,
 	/// What [`Request::ok`] applies to the connection before answering SETUP.
 	quic_limits: kuic::Limits,
+	/// The congestion control [`Request::ok`] switches a QUIC connection to, if any.
+	congestion: Option<crate::quic::CongestionControl>,
 }
 
 impl Request {
@@ -1378,6 +1380,7 @@ impl Request {
 			handshake: Box::new(handshake),
 			under,
 			quic_limits: Default::default(),
+			congestion: None,
 		})
 	}
 
@@ -1467,6 +1470,20 @@ impl Request {
 		Ok(self)
 	}
 
+	/// Run this connection's congestion control with `congestion` in place of the listener's
+	/// `[quic] congestion_control`, from when [`Self::ok`] accepts it, replacing any set before.
+	///
+	/// The connection ran the listener's controller through its handshake, so the new one starts
+	/// from the RTT and MTU measured there and hears nothing of the packets sent before it. The
+	/// session sees the new controller from its first message: whether it can probe for
+	/// bandwidth decides the probe level its SETUP reply advertises. Paths the connection opens
+	/// or migrates to later build from `congestion` too. Does nothing on a transport without
+	/// congestion control of its own (qmux streams: WebSocket, `tcp://`, `tls://`, `unix://`).
+	pub fn with_congestion(mut self, congestion: crate::quic::CongestionControl) -> Self {
+		self.congestion = Some(congestion);
+		self
+	}
+
 	/// Resolve once the accept deadline passes, having refused the session with the timeout
 	/// code; never, without a deadline. See [`moq_net::server::Handshake::poll_expired`].
 	///
@@ -1503,7 +1520,13 @@ impl Request {
 		match &self.under {
 			#[cfg(test)]
 			Under::Opaque => {}
-			Under::Quic(quic) => quic.set_limits(limits).expect("validated by with_quic_limits"),
+			Under::Quic(quic) => {
+				quic.set_limits(limits).expect("validated by with_quic_limits");
+				// Before SETUP, so moq-net reads the new controller's probing.
+				if let Some(congestion) = self.congestion.clone() {
+					quic.set_congestion(congestion.into());
+				}
+			}
 			Under::Qmux(qmux) => {
 				if let Err(err) = qmux.set_limits(limits) {
 					self.handshake.close(moq_net::SessionError::Internal.into());
@@ -2151,6 +2174,7 @@ mod tests {
 				handshake: Box::new(handshake),
 				under: Under::Opaque,
 				quic_limits: Default::default(),
+				congestion: None,
 			};
 			(request, client)
 		});

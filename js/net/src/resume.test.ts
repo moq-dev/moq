@@ -1964,7 +1964,7 @@ test("a front's reader places a live join from an answer its copy recorded befor
 		a.close();
 	});
 	// The copy's upstream answered the join after the reader added it, before any copy asked.
-	hooks.answerJoin(ta.producer, 0, undefined, 3n, NO_MAX_DELAY);
+	hooks.answerJoin(ta.producer, 0n, 0, undefined, 3n, NO_MAX_DELAY);
 	front.serve(a.consume());
 	await settle();
 	await settle();

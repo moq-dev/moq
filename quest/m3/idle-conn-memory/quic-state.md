@@ -29,10 +29,9 @@ writes cannot reach one by construction. The audit runs the `fuzz` connection
 target over the state machine before the PR is ready, so a missed site shows
 as a crash there rather than in production.
 
-The connection is now `Conn<R: Route>` (`rs/kuic/src/connection/mod.rs`),
-and the layout test in `rs/kuic/src/connection/route.rs` holds the one-path
-route to a size ceiling, so this change lowers that ceiling to the size it
-measures.
+Measure the production and test layouts before and after the change with
+the command in [Routes](/rs/kuic/README.md#routes). Report the inline
+savings separately from the heap allocations that remain after the handshake.
 
 The maintainer chose (2026-11-28) to do this as its own work after the 0.22.0
 cut, not in #9827 and not dropped.

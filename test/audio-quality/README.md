@@ -23,7 +23,7 @@ just test audio-quality --av --duration 85                     # audio beside a 
 The matrix is runtime x codec x profile: 14 browser rows and 14 [native rows](#native-rows), about 35
 minutes, plus 6 [replay rows](#traces) of recorded arrivals. `--profiles`, `--runtimes`, and `--codecs` take comma-separated
 lists; `--seed` replays a given impairment. The table prints either way, and only `--enforce` (which
-the nightly job passes) turns a breach into a failed run.
+the weekly job passes) turns a breach into a failed run.
 
 ## Rows
 
@@ -152,7 +152,7 @@ the advertised height nearest its own. From those (`src/video.ts`):
   rungs it walks.
 
 A rate change before the graded window voids the row, since nothing measured what it did. The
-nightly job runs these rows reporting only: `budgets.json` has no A/V row until seven nights have
+weekly job runs these rows reporting only. `budgets.json` has no A/V row until seven scheduled runs have
 measured one by its note's rule, and an A/V row with no budget would fail an enforced run.
 
 ## Diagnosing live rows
@@ -169,7 +169,7 @@ decoder asks, not the target), so it adds no upstream subscription demand and st
 the target.
 Groups drain concurrently, so an earlier stalled group cannot hide a later arrival. Capture
 errors void the row. Capture adds local decoding and recording work; it is off by default and
-on in nightly so a run preserves the inputs for diagnosis. It also records native main-thread
+on in Weekly so a run preserves the inputs for diagnosis. It also records native main-thread
 long tasks in `<tag>.longtasks.json`, on the same viewer clock. `--trace` implies capture and adds a
 Chromium GC timeline in `<tag>.trace.json` and sampled CPU profile in `<tag>.profile.json`.
 Tracing can perturb playback; compare it with a separate
@@ -436,9 +436,10 @@ unmeasured, a void row, or a row with no budget. Tightening a ceiling is a visib
 one needs a reason in review. The file's `note` says how the current ceilings were measured: the
 browser and native rows come from seven clean scheduled nightly runs, not a developer machine.
 
-The nightly `Audio quality` job runs the browser rows under `--enforce` and the native rows reporting
+The weekly `Audio quality` job runs the browser rows under `--enforce` and the native rows reporting
 only, until native congestion's A/V lag p95 and native Opus step's return to the clock hold their
-ceilings on every night, as the budget note records. It keeps every run directory for a week as the `audio-quality-run` artifact: each process's log, the shaper's counters, every row's raw
+ceilings on every run, as the budget note records. It keeps every run directory for 45 days as the
+`audio-quality-run` artifact, including each process's log, the shaper's counters, every row's raw
 samples and summary. The
 replays run under `--enforce` in `just ci` on every diff that touches the player's packages
 (`js/watch`, `js/hang`, `js/net`, `js/signals`, `js/clock`) or the harness (`test/audio-quality`,

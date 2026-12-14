@@ -304,6 +304,20 @@ export class RefusedRedirect extends Error {
 }
 
 /**
+ * A lite-07 subscription could not open its streams: the peer stopped returning bidirectional
+ * stream credit, which its open subscriptions hold. Other versions wait. Mirrors the Rust
+ * `Error::StreamCredit`.
+ *
+ * @public
+ */
+export class StreamCredit extends Error {
+	constructor() {
+		super("insufficient bidirectional stream credit");
+		this.name = "StreamCredit";
+	}
+}
+
+/**
  * The dial and the MoQ handshake together outlived the connect's `timeout` option.
  *
  * A caller can retry it. Mirrors the Rust `Error::ConnectTimeout`.

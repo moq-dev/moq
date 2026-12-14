@@ -1,10 +1,10 @@
 //! The cost of ready stream headers against independently stalled headers.
 
 #[cfg(target_os = "linux")]
-use std::{fmt, time::Duration};
+use std::fmt;
 
 #[cfg(target_os = "linux")]
-use swole::{Iterations, bench};
+use swole::bench;
 
 #[cfg(target_os = "linux")]
 #[path = "../tests/integration/web_headers.rs"]
@@ -36,11 +36,16 @@ fn cases() -> Vec<Case> {
 		.collect()
 }
 
-/// Times only the served rounds: the fixture is built for how many it serves.
 #[cfg(target_os = "linux")]
-#[bench(args = cases(), items = |case: Case| 2 * case.ready)]
-fn web_headers(case: Case, iterations: Iterations) -> Duration {
-	headers::run(case.pending, case.ready, iterations.get())
+fn fixture(case: Case) -> headers::Fixture {
+	headers::Fixture::new(case.pending, case.ready)
+}
+
+/// Times only the served rounds: the worker, certificates, and pending headers are built in setup.
+#[cfg(target_os = "linux")]
+#[bench(args = cases(), setup = fixture, items = |case: Case| 2 * case.ready)]
+fn web_headers(fixture: &mut headers::Fixture) {
+	fixture.round();
 }
 
 fn main() {

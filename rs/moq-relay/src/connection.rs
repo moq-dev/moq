@@ -187,11 +187,12 @@ impl<R: Incoming> Serving<R> {
 			);
 		}
 		let shared = request.shared().cloned();
+		let admission = std::sync::Arc::new(request.admission(&lifecycle.auth));
 		let admit = {
-			let admission = request.admission(&lifecycle.auth);
+			let admission = admission.clone();
 			let pacer = request.pacer();
 			let lifecycle = lifecycle.clone();
-			async move { lifecycle.admit(admission, pacer).await }
+			async move { lifecycle.admit(&admission, pacer).await }
 		};
 		// Abandoned at the drain deadline, so the deadline bounds this task and its
 		// socket like it bounds a session, and at the handshake deadline, so a peer
@@ -201,7 +202,7 @@ impl<R: Incoming> Serving<R> {
 			biased;
 			admitted = Box::pin(lifecycle.on(shared.as_ref(), admit)) => admitted?,
 			() = request.expired() => {
-				lifecycle.cluster.shared.refusals.record(RefusalKind::Unavailable);
+				lifecycle.cluster.shared.refusals.record(RefusalKind::Unavailable, &admission);
 				return Err(anyhow::Error::new(moq_net::Error::Timeout).context("admission timed out"));
 			}
 		};
@@ -421,7 +422,7 @@ impl Lifecycle {
 	/// refusing a capped grant without one.
 	async fn admit(
 		&self,
-		request: moq_auth::Request,
+		request: &moq_auth::Request,
 		pacer: Option<auth::Pacer>,
 	) -> Result<(cluster::Admitted, Option<crate::session::Registration>), Rejection> {
 		self.span.record("session", &request.id);
@@ -435,14 +436,14 @@ impl Lifecycle {
 		if let Err(err) = &admitted
 			&& let Some(refusal) = err.refusal
 		{
-			self.cluster.shared.refusals.record(refusal);
+			self.cluster.shared.refusals.record(refusal, request);
 		}
 		admitted
 	}
 
 	async fn authorize(
 		&self,
-		request: moq_auth::Request,
+		request: &moq_auth::Request,
 		pacer: Option<auth::Pacer>,
 	) -> Result<(cluster::Admitted, Option<crate::session::Registration>), Rejection> {
 		if cluster::Cluster::is_lan_path(&request.path) {
@@ -457,7 +458,7 @@ impl Lifecycle {
 				Some(true) => {
 					tracing::info!("accepted LAN peer");
 					let lease = self.auth.admit_fixed("/", self.cluster.lan_peer_grant());
-					return Ok((self.cluster.scope_lan(lease, &request)?, None));
+					return Ok((self.cluster.scope_lan(lease, request)?, None));
 				}
 				Some(false) => {
 					return Err(Rejection {
@@ -488,7 +489,10 @@ impl Lifecycle {
 				error.refusal = None;
 				error
 			})?;
-		let registration = self.sessions.as_ref().map(|sessions| sessions.register(request));
+		let registration = self
+			.sessions
+			.as_ref()
+			.map(|sessions| sessions.register(request.clone()));
 		Ok((admitted, registration))
 	}
 }
