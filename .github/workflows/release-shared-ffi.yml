@@ -11,8 +11,10 @@ on:
 permissions:
   contents: read
 
+# Separate tags so a third release cannot evict a pending one. Publishers
+# that update shared state queue their writes across versions.
 concurrency:
-  group: release-shared-ffi-${{ github.ref_type == 'tag' && 'publish' || github.ref }}
+  group: release-shared-ffi-${{ github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
