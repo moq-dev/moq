@@ -1107,6 +1107,31 @@ async fn a_failed_put_fails_the_recording() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_failed_track_end_leaves_the_media_unsealed_for_restart() {
+	let store = store();
+	let interrupted = Store::new(store.inner().fork(), "rec");
+	interrupted.inner().fail_puts("video/end");
+	let broadcast = broadcast::Info::new().produce();
+	let mut video = broadcast.create_track("video", timed()).unwrap();
+	let task = spawn(&interrupted, &broadcast, config());
+	while video.subscription_changed().await.unwrap().is_none() {}
+	group(&video, &[(0, "a"), (100, "b")]);
+	video.finish_at(Position::new(0, 2)).unwrap();
+	broadcast.close();
+	assert!(task.await.unwrap().is_err());
+	assert_eq!(puts(&interrupted.inner().take(), "video/end"), 1);
+	assert!(!complete(&store).await);
+
+	// With the source gone, a fresh recorder can seal only what reached storage.
+	let (finisher, task) = spawn_finishable(&store, &broadcast, config());
+	finisher.finish();
+	finished(task).await;
+	assert!(complete(&store).await);
+	assert_eq!(end(&store, "video").await, Some(End::Finish(At { group: 0, frame: 2 })));
+	assert_eq!(stored_frames(&store, "video").await, ["0/a", "100/b"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_failed_resume_listing_writes_nothing() {
 	let store = store();
 	store
