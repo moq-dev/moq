@@ -423,7 +423,7 @@ fn removed_buffer_retires_its_leases() {
 		geo_tx: None,
 		generation: 1,
 		dmabuf_modifier: None,
-		terminal: None,
+		output: Output::Starting,
 	};
 	let buffer = std::ptr::dangling_mut::<pw::sys::pw_buffer>();
 	let lease = Lease {

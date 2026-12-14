@@ -47,7 +47,7 @@ impl<T: Clone + PartialEq> Settle<T> {
 	}
 
 	/// Wake an event-driven source even if its final resized frame was static.
-	#[cfg(any(target_os = "windows", test))]
+	#[cfg(any(target_os = "windows", all(target_os = "linux", feature = "pipewire"), test))]
 	pub fn deadline(&self) -> Option<Instant> {
 		self.pending.as_ref().map(|(_, since)| since.saturating_add(HOLD))
 	}
