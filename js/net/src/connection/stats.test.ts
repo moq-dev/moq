@@ -148,6 +148,26 @@ for (const kind of kinds) {
 	}
 }
 
+test("lite opens SETUP during inspection and shares its only sample", async () => {
+	const pair = createMockTransportPair(Lite.ALPN_06);
+	const sample = Promise.withResolvers<Awaited<ReturnType<typeof pair.client.getStats>>>();
+	const stats = spyOn(pair.client, "getStats").mockImplementation(() => sample.promise);
+	const open = spyOn(pair.client, "createUnidirectionalStream");
+	const url = new URL("https://example.com/");
+	const pending = connect(url, { transport: pair.client });
+	await yieldNow();
+	const opened = open.mock.calls.length;
+	sample.resolve({ datagrams: {}, smoothedRtt: 12 });
+	const client = await pending;
+	try {
+		await yieldNow();
+		expect(stats).toHaveBeenCalledTimes(1);
+		expect(opened).toBeGreaterThan(0);
+	} finally {
+		client.abort();
+	}
+});
+
 // Safari's stub getStats() reports a 0 RTT: decided once at setup, it reads as no getStats().
 test("a session whose getStats reports a 0 RTT at setup is treated as having none", async () => {
 	const pair = createMockTransportPair(Lite.ALPN_06, { stats: { smoothedRtt: 0, bytesSent: 0 } });

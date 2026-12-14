@@ -889,6 +889,14 @@ export class Writer implements OpenStream {
 		return this.write(encodeTo(this.#scratch, hi, lo, this.version));
 	}
 
+	/** Save a transport write for small frames without copying large video payloads. */
+	async frame(header: Uint8Array, payload?: Uint8Array) {
+		if (!payload?.length) return this.write(header);
+		if (payload.length <= 16 * 1024) return this.write(concat([header, payload]));
+		await this.write(header);
+		await this.write(payload);
+	}
+
 	async write(v: Uint8Array) {
 		// Yield before handing the bytes over, so a write still pending is one the transport has
 		// not taken: a caller racing it against the peer's end never abandons bytes already sent.

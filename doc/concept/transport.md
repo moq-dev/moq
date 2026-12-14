@@ -71,12 +71,11 @@ instead. QMux negotiates the timeout and carries the probe only on drafts 01
 and later: on a `qmux-00` session `@moq/net` runs no idle timer, `moq-tokio`
 pings at the WebSocket layer instead, and neither reports the peer stale.
 
-QUIC gets a head start in the race: 500 ms in `@moq/net` and 200 ms in
-`moq-tokio`. Once WebSocket wins against a server, identified by the host and
-port the fallback dials, later connects to that server race both transports at
-once. The path and query, including a rotating `?jwt=` token, don't matter. A
-QUIC win or probe against that server restores the head start, and so does the
-end of the WebSocket session that won, so a redial after an outage prefers QUIC.
+QUIC gets a 200 ms head start. Once WebSocket wins, later connects to the
+same fallback host and port race both transports at once, even if the path or
+token changes. A QUIC win or successful probe restores the head start.
+`@moq/net` remembers a WebSocket win for five minutes across reconnects.
+`moq-tokio` forgets it when the winning session ends.
 
 ## Raw QUIC (native)
 

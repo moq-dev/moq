@@ -9,7 +9,7 @@ import { DirectBroadcasts } from "../connection/direct.ts";
 import type { Goaway as Received } from "../connection/goaway.ts";
 import type { Liveness } from "../connection/liveness.ts";
 import type { Session } from "../connection/session.ts";
-import { detect, type Probe, type Stats, statsOf, type TransportStats, transportStats } from "../connection/stats.ts";
+import { detect, inspect, type Probe, type Stats, type TransportStats, transportStats } from "../connection/stats.ts";
 import { type Transport, transportOf } from "../connection/transport.ts";
 import {
 	closeError,
@@ -493,10 +493,11 @@ export class Connection implements Session {
 	// (lite-06 removed ANNOUNCE_REQUEST's exclude_hop for it). Lite-07 sends none: only a node
 	// that forwards declares a Node ID.
 	async #sendSetup(): Promise<void> {
+		const sample = lines(this.#quic).initial ?? inspect(this.#quic);
 		const writer = await Writer.open(this.#quic, { version: this.#version });
 		try {
 			await writer.u53(DataType.Setup);
-			const probe = await probeLevel(this.#quic, this.#version);
+			const probe = probeLevel(await sample, this.#version);
 			await new Setup({
 				probe,
 				cost: this.#cost,
@@ -711,18 +712,8 @@ function unsupported(what: string): StreamError {
  *
  * @internal
  */
-export async function probeLevel(quic: WebTransport, version: Version): Promise<ProbeLevel> {
-	const getStats = statsOf(quic);
-	if (!getStats) return ProbeLevel.None;
-
-	// A transport that can't answer tells us nothing, which is itself an answer.
-	let stats: TransportStats;
-	try {
-		stats = await getStats();
-	} catch {
-		return ProbeLevel.None;
-	}
-
+export function probeLevel(stats: TransportStats | undefined, version: Version): ProbeLevel {
+	if (!stats) return ProbeLevel.None;
 	const rtt = hasProbeRtt(version) ? stats.smoothedRtt : undefined;
 	return probeBitrate(stats.estimatedSendRate) !== undefined || rtt != null ? ProbeLevel.Report : ProbeLevel.None;
 }

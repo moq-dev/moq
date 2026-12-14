@@ -972,6 +972,33 @@ test("lite-07 SUBSCRIBE_START names each resolved range start", async () => {
 	}
 });
 
+test("one write for GROUP and one per small frame, keeping large payloads separate", async () => {
+	const frames = ["hello", "a".repeat(16 * 1024), "b".repeat(16 * 1024 + 1)];
+	const sub = await servedSubscription({ version: Version.DRAFT_06, startGroup: 0n, frames });
+	const writes: Uint8Array[] = [];
+	const open = sub.quic.createUnidirectionalStream.bind(sub.quic);
+	sub.quic.createUnidirectionalStream = async (options) => {
+		const inner = (await open(options)).getWriter();
+		return new WritableStream<Uint8Array>({
+			write(chunk) {
+				writes.push(chunk.slice());
+				return inner.write(chunk);
+			},
+			close: () => inner.close(),
+			abort: (reason) => inner.abort(reason),
+		});
+	};
+	try {
+		sub.serve(0n);
+		expect((await sub.servedGroup())?.payloads).toEqual(frames);
+		expect(writes).toHaveLength(5);
+		expect(writes[0].length).toBe(await headerSize(Version.DRAFT_06, 0n));
+		expect(writes[4].length).toBe(16 * 1024 + 1);
+	} finally {
+		await sub.close();
+	}
+});
+
 // A group whose stream the session reset to make room is a final drop on every version over a
 // browser's WebTransport, whose reset may lose the header: the publisher names it in SUBSCRIBE_DROP
 // with TOO_FAR_BEHIND and opens no second stream for it.

@@ -1087,12 +1087,12 @@ test("a hedge that opens after the first dial failed still wins", async () => {
 test("when the WebSocket wins, every WebTransport dial is closed", async () => {
 	using clock = manual();
 	const plan = webTransportPlan(clock, () => "hang");
-	// The WebSocket dials after its 500 ms head start, with the hedge, and opens 100 ms later.
+	// The WebSocket dials after 200 ms and opens after the hedge starts.
 	const native = globalThis as { WebSocketStream?: unknown };
 	const originalStream = native.WebSocketStream;
 	native.WebSocketStream = class {
 		url: string;
-		opened = sleep(Duration.millis(100)).then(qmuxStreams);
+		opened = sleep(Duration.millis(400)).then(qmuxStreams);
 		closed = new Promise(() => {});
 		constructor(url: string) {
 			this.url = url;
@@ -1282,17 +1282,17 @@ function webSocketPlan(clock: Manual, plan: (dial: number) => WebSocketDial) {
 	};
 }
 
-test("a WebSocket dial still unopened after 10 s is closed and dialed again", async () => {
+test("a WebSocket dial still unopened after 2 s is closed and dialed again", async () => {
 	using clock = manual();
 	const plan = webSocketPlan(clock, (dial) => (dial === 0 ? "hang" : "open"));
 	const controller = new AbortController();
 	try {
 		const pending = connect(websocketUrl, { signal: controller.signal });
-		await clock.advance(Duration.millis(9_999));
+		await clock.advance(Duration.millis(1_999));
 		expect(plan.dials.length).toBe(1);
 
 		await clock.advance(Duration.millis(1));
-		expect(plan.dials.map((dial) => dial.at)).toEqual([0, 10_000]);
+		expect(plan.dials.map((dial) => dial.at)).toEqual([0, 2_000]);
 		// The session flushes its close for 100 ms before closing the socket.
 		await clock.advance(Duration.millis(100));
 		expect(plan.dials.map((dial) => dial.closes)).toEqual([1, 0]);
@@ -1312,8 +1312,8 @@ test("each WebSocket redial within an attempt waits twice as long", async () => 
 	try {
 		const pending = connect(websocketUrl, { timeout: null, signal: controller.signal });
 		await clock.advance(Duration.millis(75_000));
-		expect(plan.dials.map((dial) => dial.at)).toEqual([0, 10_000, 30_000, 70_000]);
-		expect(plan.dials.map((dial) => dial.closes)).toEqual([1, 1, 1, 0]);
+		expect(plan.dials.map((dial) => dial.at)).toEqual([0, 2_000, 6_000, 14_000, 30_000, 60_000]);
+		expect(plan.dials.map((dial) => dial.closes)).toEqual([1, 1, 1, 1, 1, 0]);
 
 		controller.abort();
 		await pending.catch(() => undefined);
@@ -1336,9 +1336,9 @@ test("a WebSocket dial that fails outright is not redialed", async () => {
 	}
 });
 
-test("a WebSocket dial that opens within 10 s is not redialed", async () => {
+test("a WebSocket dial that opens within 2 s is not redialed", async () => {
 	using clock = manual();
-	const plan = webSocketPlan(clock, () => ({ openAfter: Duration.millis(5_000) }));
+	const plan = webSocketPlan(clock, () => ({ openAfter: Duration.millis(1_000) }));
 	const controller = new AbortController();
 	try {
 		const pending = connect(websocketUrl, { signal: controller.signal });
@@ -1352,7 +1352,7 @@ test("a WebSocket dial that opens within 10 s is not redialed", async () => {
 	}
 });
 
-test("with the default timeout, a silent WebSocket is redialed once and the attempt then times out", async () => {
+test("with the default timeout, a silent WebSocket is redialed and the attempt then times out", async () => {
 	using clock = manual();
 	const plan = webSocketPlan(clock, () => "hang");
 	try {
@@ -1360,8 +1360,8 @@ test("with the default timeout, a silent WebSocket is redialed once and the atte
 		await clock.advance(Duration.millis(30_100));
 		await settle();
 		expect(attempt.outcome()).toBeInstanceOf(ConnectTimeout);
-		expect(plan.dials.map((dial) => dial.at)).toEqual([0, 10_000]);
-		expect(plan.dials.map((dial) => dial.closes)).toEqual([1, 1]);
+		expect(plan.dials.map((dial) => dial.at)).toEqual([0, 2_000, 6_000, 14_000]);
+		expect(plan.dials.map((dial) => dial.closes)).toEqual([1, 1, 1, 1]);
 	} finally {
 		plan.restore();
 	}
@@ -1399,33 +1399,41 @@ async function raceOnce(
 test("a WebSocket win skips the head start for any path or query on that host and port", async () => {
 	using clock = manual();
 	const at = (path: string) => new URL(path, "https://preferred.example.com");
-	expect(await raceOnce(clock, at("/a?jwt=one"), "hang", "open")).toEqual([500]);
+	expect(await raceOnce(clock, at("/a?jwt=one"), "hang", "open")).toEqual([200]);
 	// Another path and a rotated token reach the same server.
 	expect(await raceOnce(clock, at("/b?jwt=two"), "hang", "open")).toEqual([0]);
 	expect(await raceOnce(clock, at("https://preferred.example.com:443/c"), "hang", "open")).toEqual([0]);
 	// Another port is another server.
-	expect(await raceOnce(clock, at("https://preferred.example.com:4443/a"), "hang", "open")).toEqual([500]);
+	expect(await raceOnce(clock, at("https://preferred.example.com:4443/a"), "hang", "open")).toEqual([200]);
 });
 
 test("the WebSocket preference is keyed by the server the fallback dials", async () => {
 	using clock = manual();
 	const websocket = { url: new URL("https://fallback.example.com/ws") };
 	const primary = new URL("https://primary.example.com/");
-	expect(await raceOnce(clock, primary, "hang", "open", { websocket })).toEqual([500]);
+	expect(await raceOnce(clock, primary, "hang", "open", { websocket })).toEqual([200]);
 	// Another WebTransport server with the same fallback skips the head start.
 	const secondary = new URL("https://secondary.example.com/");
 	expect(await raceOnce(clock, secondary, "hang", "open", { websocket })).toEqual([0]);
 	// Without the fallback URL, the WebSocket dials the primary, which never lost a race.
-	expect(await raceOnce(clock, primary, "hang", "open")).toEqual([500]);
+	expect(await raceOnce(clock, primary, "hang", "open")).toEqual([200]);
+});
+
+test("a WebSocket win expires five minutes after the race", async () => {
+	using clock = manual();
+	const target = new URL("https://expired.example.com/");
+	expect(await raceOnce(clock, target, "hang", "open")).toEqual([200]);
+	await clock.advance(Duration.secs(300));
+	expect(await raceOnce(clock, target, "hang", "open")).toEqual([200]);
 });
 
 test("a WebTransport win restores the head start", async () => {
 	using clock = manual();
 	const target = new URL("https://recovered.example.com/");
-	expect(await raceOnce(clock, target, "hang", "open")).toEqual([500]);
+	expect(await raceOnce(clock, target, "hang", "open")).toEqual([200]);
 	// WebSocket won last, so it dials at once, but WebTransport opens first and wins.
 	expect(await raceOnce(clock, target, { openWhen: sleep(Duration.millis(100)) }, "hang")).toEqual([0]);
-	expect(await raceOnce(clock, target, "hang", "open")).toEqual([500]);
+	expect(await raceOnce(clock, target, "hang", "open")).toEqual([200]);
 });
 
 test("a moq-transport dial's requests carry SETUP's token, unless a Dials signer made it", () => {

@@ -3207,10 +3207,7 @@ export class Publisher {
 			// follows it too rather than keeping a stale rank until it finishes.
 			priority.add(stream, group.start, startFrame, ranking);
 
-			await write(async () => {
-				await stream.u53(0); // stream type
-				await msg.encode(stream, this.version);
-			});
+			await write(() => msg.encodeStream(stream, this.version));
 			if (hasReliableReset(this.version)) held = stream.hold();
 
 			// Lite-07 omits frame 0's delta, since the group starts at it, counts a later stream's first
@@ -3320,9 +3317,8 @@ export class Publisher {
 				const payload = options.meta || chunks ? undefined : read.frame.payload;
 				// One budget race covers the frame's header and payload.
 				await write(async () => {
-					await stream.write(header);
+					await stream.frame(header, payload);
 					if (chunks) await sendPayload(chunks, (chunk) => stream.write(chunk), stream.closed);
-					else if (payload && payload.length > 0) await stream.write(payload);
 				});
 			}
 
