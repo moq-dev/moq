@@ -8,8 +8,8 @@ their given order: a changed test, and for a changed script, its sibling tests
 (`DIR/NAME.test.*` for `DIR/NAME.*`) and every test naming it by file name
 (or, for a Python module, importing it). Any other change, such as a manifest,
 lockfile, workflow, config, or a script no test names, runs every test, since
-what a test reads beyond the scripts it names is listed nowhere. A script that
-reaches a test only through another script is left to Nightly's full run.
+the queue doesn't consult quest.toml's per-test paths. A script that reaches
+a test only through another script is left to Nightly's full run.
 """
 
 import re
