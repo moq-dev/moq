@@ -1,16 +1,17 @@
 //! The skips a front's route copies declared, kept for its logical track.
 //!
 //! Every route copy of a front shares one identity, so a skip ("never produced") any copy
-//! declared is a fact of the logical track itself: no route will deliver that group. A reader
-//! keeps each skip a copy declared here before it stops holding that copy, so neither a route
-//! switch nor a reader joining later turns one into a group nobody accounts for, which a relay
-//! would otherwise name not found once the track ends.
+//! declared is a fact of the logical track itself: no route will deliver that group. The front
+//! keeps the outgoing copy's skips on a switch and readers add later ones as they let go.
+//! A reader joining later shares the same record.
 //!
 //! Billed to the logical track's pool, and paid for out of itself as a track pays the debt its
 //! writes accrue: the lowest runs go first, but never the runs a harvest just learned, whose
 //! debt waits for the next harvest instead. A pool at capacity is a relay's normal state, so
 //! paying at once would shed exactly the skips a switch just kept. A run shed is unknown again,
 //! never absent, so a reader that reaches it asks upstream (see `resume::Reader::accounts`).
+//! Sharing a revision cursor means another reader polling the same unchanged copy won't
+//! immediately add the shed runs back.
 
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -126,9 +127,12 @@ impl Skips {
 	pub(super) fn since(&self, seen: &mut u64, all: bool, span: &Range<u64>, waiter: &kio::Waiter) -> RangeSet<u64> {
 		let mut state = self.lock();
 		waiter.register(&mut state.changed);
-		let found = match all {
+		if !all && *seen == state.changes.revision() {
+			return RangeSet::new();
+		}
+		// A reader already parked before the first harvest also needs just its span.
+		let found = match all || *seen == 0 {
 			true => clip(&state.runs, span),
-			false if *seen == state.changes.revision() => return RangeSet::new(),
 			false => (state.changes.since(*seen))
 				.map(|run| run.start.max(span.start)..run.end.min(span.end))
 				.filter(|run| !run.is_empty())

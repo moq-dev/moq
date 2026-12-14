@@ -72,8 +72,7 @@ use super::subscription::{
 use super::track::Failure;
 use crate::ledger;
 
-/// One cursor per generation, shared by the front, its readers and their backfills.
-/// Replaced copies keep the cursor until the last reader lets go, without a route history.
+/// Shared by the front, its readers and their backfills until the last copy lets go.
 #[derive(Default)]
 struct Harvest(Mutex<Harvested>);
 
@@ -81,9 +80,20 @@ struct Harvest(Mutex<Harvested>);
 struct Harvested {
 	below: u64,
 	seen: track::SkipsSeen,
+	// A backfill can close while its generation still serves. Keep its full scan
+	// independent so later live skips above the floor stay out of the logical cache.
+	released: track::SkipsSeen,
 }
 
 impl Harvest {
+	fn release(&self, track: &track::Consumer, skips: &Skips) {
+		let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+		let runs = track.skips_since(&mut held.released, u64::MAX, &kio::Waiter::noop());
+		if !runs.is_empty() {
+			skips.learn(&runs);
+		}
+	}
+
 	fn keep(&self, track: &track::Consumer, skips: &Skips, below: u64, waiter: &kio::Waiter) {
 		let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
 		let below = held.below.max(below);
@@ -415,7 +425,7 @@ impl Producer {
 			}
 		}
 		if let Some((track, harvest)) = outgoing {
-			harvest.keep(&track, &self.skips, u64::MAX, &kio::Waiter::noop());
+			harvest.release(&track, &self.skips);
 		}
 		let readers = {
 			let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);

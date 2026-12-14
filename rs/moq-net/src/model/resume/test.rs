@@ -2016,6 +2016,15 @@ fn a_skip_below_the_serving_copys_floor_reaches_its_reader() {
 	}
 	skips.sort_by_key(|run| run.start);
 	assert_eq!(skips, [1..3, 4..6]);
+
+	// Releasing the backfill must not make every subsequent live skip consume the
+	// logical track's skip budget. The serving subscription reports those directly.
+	drop(held);
+	write(&b, 0);
+	drop(drain(&mut sub, false));
+	b.skip_groups(7..9);
+	assert!(matches!(sub.poll_drop(&fresh()), Poll::Ready((run, track::Hole::Skip)) if run == (7..9)));
+	assert_eq!(routes.skips.hole_end(7), None);
 }
 
 /// As [`a_skip_below_the_serving_copys_floor_reaches_its_reader`], with the serving copy

@@ -332,7 +332,10 @@ class Route {
 	readonly skips = new Skips();
 	// A generation can have several underlying tracks, e.g. when a failed subscription is
 	// renewed. Share revisions only between readers of the same history, even after replacement.
-	#harvest = new WeakMap<object, { generation: number; below: bigint; seen: SkipsSeenState }>();
+	#harvest = new WeakMap<
+		object,
+		{ generation: number; below: bigint; seen: SkipsSeenState; released: SkipsSeenState }
+	>();
 	/** Called once the last reader leaves. */
 	idle: () => void = () => {};
 	/** Called once a reader subscribes a copy, or moves one onto a new source. */
@@ -355,12 +358,19 @@ class Route {
 	}
 
 	/** Keep skips below the largest resume floor, or the whole history on replacement and close. */
-	keepSkips(copy: Copy, floor = UNBOUNDED): void {
+	keepSkips(copy: Copy, floor?: bigint): void {
 		const source = hooks.skipSource(copy.sub);
 		let held = this.#harvest.get(source);
 		if (!held || held.generation < copy.generation) {
-			held = { generation: copy.generation, below: 0n, seen: { revision: 0 } };
+			held = { generation: copy.generation, below: 0n, seen: { revision: 0 }, released: { revision: 0 } };
 			this.#harvest.set(source, held);
+		}
+		// Closing a backfill or an older subscription to this source must not widen the
+		// serving copy's floor. Share a separate cursor across all full scans.
+		if (floor === undefined) {
+			const runs = hooks.skipsSince(copy.sub, held.released, UNBOUNDED);
+			if (runs.length) this.skips.learn(runs);
+			return;
 		}
 		const below = max(held.below, floor);
 		// The first revision scan covers the prefix. A wider reader also needs older skips

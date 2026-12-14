@@ -110,7 +110,7 @@ pub(super) enum Below {
 impl Copy {
 	/// Include late skips outside the cap, sharing the outgoing scan with every reader.
 	pub(super) fn keep_skips(&self, skips: &Skips) {
-		self.harvest.keep(&self.track, skips, u64::MAX, &kio::Waiter::noop());
+		self.harvest.release(&self.track, skips);
 	}
 
 	/// The parts of `groups` under this copy's bound that its publisher declared skipped:
