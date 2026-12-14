@@ -1229,7 +1229,7 @@ pub(crate) enum Under {
 }
 
 impl Incoming {
-	/// A TCP session's facts. On `tls://` these are the SNI, and the client
+	/// A TCP session's facts. On `tls://` these are the ALPN, SNI, and client
 	/// certificate the verifier of `tls` already accepted.
 	pub(crate) fn tcp(
 		session: &qmux::Session,
@@ -1239,6 +1239,13 @@ impl Incoming {
 		deadline: Option<kio::clock::Instant>,
 		active: kuic_sock::admission::Admitted,
 	) -> Self {
+		// QMux splits the rustls ALPN at the version prefix. Plain TCP negotiates
+		// its application protocol in-band and has no ALPN.
+		let alpn = tls.and_then(|_| {
+			session
+				.protocol()
+				.map(|protocol| format!("{}{protocol}", session.version().prefix()))
+		});
 		let server_name = session.server_name().map(str::to_owned);
 		let identity = tls
 			.zip(session.peer_certificates())
@@ -1250,7 +1257,7 @@ impl Incoming {
 				remote,
 				local,
 				server_name: server_name.clone(),
-				..Default::default()
+				alpn,
 			},
 			// Like raw QUIC, the SNI is the only authority a `tls://` client offers.
 			authority: server_name,
@@ -1258,12 +1265,6 @@ impl Incoming {
 			deadline,
 			active,
 		}
-	}
-
-	/// Report the ALPN the connection's TLS handshake negotiated.
-	pub(crate) fn with_alpn(mut self, alpn: Option<String>) -> Self {
-		self.link.alpn = alpn;
-		self
 	}
 }
 
@@ -1294,8 +1295,8 @@ pub(crate) struct Accepted<S> {
 }
 
 /// What the transport knows about an accepted session's link, reported to whoever
-/// authorizes it. Every field is optional: a unix socket has no addresses, and a qmux
-/// stream negotiates no ALPN.
+/// authorizes it. Every field is optional: a Unix socket has no IP addresses, and
+/// plaintext `tcp://` negotiates no ALPN.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Link {
@@ -1305,7 +1306,7 @@ pub struct Link {
 	pub local: Option<net::SocketAddr>,
 	/// The SNI the client presented, when the transport carried TLS.
 	pub server_name: Option<String>,
-	/// The negotiated application protocol: the TLS ALPN on raw QUIC, the chosen
+	/// The negotiated application protocol: the TLS ALPN on raw QUIC and `tls://`, the chosen
 	/// sub-protocol on WebTransport and WebSocket.
 	pub alpn: Option<String>,
 }
@@ -1758,6 +1759,7 @@ mod tests {
 			.expect("accept timeout")
 			.expect("accept");
 
+		assert_eq!(request.link().alpn, None);
 		let window = request.qmux_window();
 		assert_eq!(
 			window.connection,

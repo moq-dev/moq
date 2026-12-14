@@ -39,5 +39,5 @@ Public API: none expected. Wire: none.
 
 ## Related
 
-- [moq-hls include lookups](/quest/0.22.0/ci/nightly/hls-include-lookup.md) - the
+- [moq-dev/moq#11613](https://github.com/moq-dev/moq/pull/11613) - fixed the
   12-03 `lookup` regression in the same bench

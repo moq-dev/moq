@@ -421,11 +421,19 @@ impl<T> Paths<PathId, T> for PathMap<T> {
 #[cfg(all(test, target_pointer_width = "64"))]
 mod tests {
 	use super::*;
-	use crate::connection::{Conn, Connection, paths::PathData};
+	use crate::{
+		connection::{Conn, Connection, paths::PathData, spaces::SentPacket},
+		endpoint::ConnectionMeta,
+	};
 
 	/// The one-path route adds no storage to the connection or its path.
 	#[test]
 	fn one_path_layout() {
+		println!("test Connection: {} B", size_of::<Connection>());
+		println!("PathData: {} B", size_of::<PathData>());
+		println!("SentPacket: {} B", size_of::<SentPacket>());
+		println!("ConnectionMeta: {} B", size_of::<ConnectionMeta>());
+
 		// The drivers hold `Connection` by value, so it is no larger than its route.
 		assert_eq!(size_of::<Connection>(), size_of::<Conn<One>>());
 		// A one-path connection names its path with a one-value type, so its map holds just one.

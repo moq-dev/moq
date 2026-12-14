@@ -625,7 +625,7 @@ async fn relay_passthrough_via(
 	let broadcast = origin.route("room", crate::origin::RouteOptions::default()).unwrap();
 	let track = broadcast
 		.broadcast()
-		.create_track(
+		.received_track(
 			"video",
 			accepted_info(
 				&ietf::Properties {
@@ -1636,11 +1636,22 @@ async fn an_empty_tail_finishes_the_filled_group() {
 /// on the fill, rather than cached as a whole group starting at its first object.
 #[kio::test]
 async fn a_headless_tail_after_the_fill_settles_is_dropped() {
+	headless_tail_after_fill(tail_stream(KEY, 2, &[b"tail-2"])).await;
+}
+
+#[kio::test]
+async fn an_empty_headless_tail_after_the_fill_settles_is_dropped() {
+	for first in [false, true] {
+		headless_tail_after_fill(subgroup_stream(KEY, first, 2, &[])).await;
+	}
+}
+
+async fn headless_tail_after_fill(tail: Vec<u8>) {
 	let h = Harness::new(
 		Fill::Serving(Some(Timescale::MICRO)),
 		vec![
 			fill_stream_for::<&[u8]>(REQUEST, &[]),
-			tail_stream(KEY, 2, &[b"tail-2"]),
+			tail,
 			tail_stream(KEY + 1, 0, &[b"next-0"]),
 		],
 	)
@@ -1664,11 +1675,22 @@ async fn a_headless_tail_after_the_fill_settles_is_dropped() {
 /// ends without the head.
 #[kio::test]
 async fn a_headless_tail_before_the_fill_settles_is_dropped() {
+	headless_tail_before_fill(tail_stream(KEY, 2, &[b"tail-2"])).await;
+}
+
+#[kio::test]
+async fn an_empty_headless_tail_before_the_fill_settles_is_dropped() {
+	for first in [false, true] {
+		headless_tail_before_fill(subgroup_stream(KEY, first, 2, &[])).await;
+	}
+}
+
+async fn headless_tail_before_fill(tail: Vec<u8>) {
 	let h = Harness::new(
 		Fill::Serving(Some(Timescale::MICRO)),
 		vec![
 			fill_stream_for::<&[u8]>(REQUEST, &[]),
-			tail_stream(KEY, 2, &[b"tail-2"]),
+			tail,
 			tail_stream(KEY + 1, 0, &[b"next-0"]),
 		],
 	)

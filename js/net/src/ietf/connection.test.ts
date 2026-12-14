@@ -12,6 +12,7 @@ import { wireOf } from "../wire.ts";
 import { Connection } from "./connection.ts";
 import { IetfSessionCode } from "./error.ts";
 import { Fetch, type FetchType } from "./fetch.ts";
+import { GoAway } from "./goaway.ts";
 import * as Message from "./message.ts";
 import * as Namespace from "./namespace.ts";
 import { Group } from "./object.ts";
@@ -20,9 +21,56 @@ import { Setup } from "./setup.ts";
 import { SetupOption, SetupOptions } from "./setup_options.ts";
 import { SubscribeOk } from "./subscribe.ts";
 import { SUBSCRIBE_TRACKS_ID, SubscribeNamespace, SubscribeNamespaceEntry } from "./subscribe_namespace.ts";
+import { TrackStatusRequest } from "./track.ts";
 import { ALPN, type IetfVersion, Version } from "./version.ts";
 
 const PADDING = 0x132b3e28n;
+
+for (const [version, alpn] of [
+	[Version.DRAFT_18, ALPN.DRAFT_18],
+	[Version.DRAFT_20, ALPN.DRAFT_20],
+	[Version.DRAFT_22, ALPN.DRAFT_22],
+	[Version.DRAFT_23, ALPN.DRAFT_23],
+] as const) {
+	test(`leaving sends an empty-URI GOAWAY on the client SETUP stream on ${alpn}`, async () => {
+		const pair = createMockTransportPair(alpn);
+		const [server, client] = await Promise.all([
+			exchangeSetup(pair.server, version, "test", { client: false }),
+			exchangeSetup(pair.client, version, "test", { client: true }),
+		]);
+		const connection = new Connection({
+			url: new URL("https://example.com"),
+			quic: pair.client,
+			control: client.control,
+			version,
+			client: true,
+		});
+		try {
+			const status = async (requestId: bigint) => {
+				const stream = await Stream.open(pair.server, { version });
+				const request = new TrackStatusRequest({
+					requestId,
+					trackNamespace: Path.from("room"),
+					trackName: "video",
+				});
+				await Message.write(stream.writer, TrackStatusRequest.id, request, version);
+				expect(await stream.reader.u53()).toBe(RequestError.id);
+				return RequestError.decode(stream.reader, version);
+			};
+			if (version === Version.DRAFT_18) await status(3n);
+			wireOf(connection).leave();
+			const reader = server.control.reader;
+			expect(await reader.u53()).toBe(GoAway.id);
+			const msg = await GoAway.decode(reader, version);
+			expect(msg.newSessionUri).toBe("");
+			expect(msg.timeout).toBe(0n);
+			expect(msg.requestId).toBe(version === Version.DRAFT_18 ? 5n : undefined);
+			if (version === Version.DRAFT_18) expect((await status(5n)).errorCode).toBe(0x6);
+		} finally {
+			connection.abort();
+		}
+	});
+}
 
 /** A server-side session over `version`, and a client uni stream that sends only `type`. */
 async function openUni(

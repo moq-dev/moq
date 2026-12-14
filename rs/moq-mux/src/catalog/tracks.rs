@@ -362,7 +362,10 @@ impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::AudioConfig {
 	}
 	fn set_estimate(&mut self, estimate: Estimate) {
 		self.jitter = estimate.jitter;
-		self.bitrate = estimate.bitrate;
+		// Gaps change measured throughput, but PCM bitrate is fixed by the sample format.
+		if self.codec != hang::catalog::AudioCodec::Pcm {
+			self.bitrate = estimate.bitrate;
+		}
 		self.delay = estimate.delay;
 	}
 }

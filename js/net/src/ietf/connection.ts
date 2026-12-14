@@ -21,7 +21,7 @@ import { withTimeout } from "../util/timeout.ts";
 import { Budget } from "../util/yield.ts";
 import { registerWire } from "../wire.ts";
 import * as Cluster from "./cluster.ts";
-import type { RequestKind } from "./error.ts";
+import { IetfSessionCode, type RequestKind } from "./error.ts";
 import { Fetch, FetchHeader } from "./fetch.ts";
 import { GoAway } from "./goaway.ts";
 import * as Message from "./message.ts";
@@ -36,7 +36,7 @@ import { SUBSCRIBE_TRACKS_ID, SubscribeNamespace } from "./subscribe_namespace.t
 import { Subscriber } from "./subscriber.ts";
 import { MalformedAuthToken } from "./token.ts";
 import { TrackStatusRequest } from "./track.ts";
-import { type IetfVersion, versionName } from "./version.ts";
+import { type IetfVersion, Version, versionName } from "./version.ts";
 
 /** Shared by every session, so many reading GOAWAYs at once still yield. */
 const goawayBudget = new Budget();
@@ -90,6 +90,9 @@ export class Connection implements Session {
 	// Whether this side opened the session. Only a server may name a redirect, and only
 	// the dialing side fails loud on a publication its grant does not cover.
 	#client: boolean;
+
+	// Draft 18's client GOAWAY names the first odd ID past the server's requests.
+	#nextServerId = 1n;
 
 	// Opens request streams and allocates request IDs.
 	#session: NativeSession;
@@ -217,7 +220,6 @@ export class Connection implements Session {
 			(info) => this.#closed.set(fromClose(info)),
 			(err: unknown) => this.#closed.set(error(err)),
 		);
-		this.#client = client;
 
 		this.#auth.violated.subscribe((err) => {
 			if (err) this.#violated(err);
@@ -250,9 +252,18 @@ export class Connection implements Session {
 			consume: (path) => this.#subscriber.consume(path),
 			// SOLICIT only governs unsolicited advertisements.
 			exclusive: true,
-			// Drained locally only: this compatibility layer sends no client GOAWAY.
 			leave: () => {
-				if (this.#phase.kind === "open") this.#phase = { kind: "leaving" };
+				if (this.#phase.kind !== "open") return;
+				this.#phase = { kind: "leaving" };
+				if (!client) return;
+				const msg = new GoAway({
+					newSessionUri: "",
+					requestId: version === Version.DRAFT_18 ? this.#nextServerId : undefined,
+				});
+				// The session may close before the peer reads the drain signal.
+				Message.write(control.writer, GoAway.id, msg, version).catch((err: unknown) =>
+					console.debug("failed to send GOAWAY:", err),
+				);
 			},
 			auth: this.#auth,
 		});
@@ -355,7 +366,7 @@ export class Connection implements Session {
 		return announce.list(this.#subscriber.routes(prefix, options));
 	}
 
-	/** Every route change at or beneath `prefix`, for code that forwards routes. @internal */
+	/** Coalesced route changes at or beneath `prefix`, for code that forwards routes. @internal */
 	routes(prefix?: Path.Valid, options?: announce.Options): announce.Routes {
 		return this.#subscriber.routes(prefix, options);
 	}
@@ -468,6 +479,18 @@ export class Connection implements Session {
 			if (!(err instanceof MalformedAuthToken) || err.requestId === undefined) throw malformed(err, kind);
 			await this.#refuseToken(stream, kind);
 			return undefined;
+		}
+		if (this.#client && this.#session.version === Version.DRAFT_18) {
+			if (msg.requestId % 2n !== 1n || msg.requestId >= 1n << 62n) {
+				throw new ProtocolViolation("invalid server request ID", { code: IetfSessionCode.InvalidRequestId });
+			}
+			// A reordered request below the advertised cutoff can still finish.
+			if (msg.requestId < this.#nextServerId) return msg;
+			if (this.#phase.kind !== "open") {
+				await refuse(stream, this.#session.version, kind, { condition: "going_away", reasonPhrase: "leaving" });
+				return undefined;
+			}
+			this.#nextServerId = msg.requestId + 2n;
 		}
 		return msg;
 	}

@@ -165,9 +165,9 @@ Every session closes before the call returns, so `retained_bytes` reads what a
 closed session leaks. It runs weekly.
 
 The io\_uring `web_headers` target varies stalled partial headers independently of ready uni/bi
-streams. It then completes every fragmented header and checks its payload and FIN, so a busy
-peer cannot hide a parser or stream-credit failure behind fast ready streams. It runs in the
-weekly io\_uring leg:
+streams. The shared integration test also completes every fragmented header and checks its payload
+and FIN, so a busy peer cannot hide a parser or stream-credit failure behind fast ready streams. It
+runs in the weekly io\_uring leg:
 
 ```bash
 nix develop --command just bench -- -p moq-uring --bench web_headers
