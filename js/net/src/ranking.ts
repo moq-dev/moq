@@ -16,10 +16,10 @@ interface Row<K> extends Filing {
 	readonly key: K;
 	/** Its depth less how far above its filing it was made: only the most specific compete. */
 	readonly specificity: number;
-	/** Filed at the ranked path itself, which skips the hash. */
-	readonly exact: boolean;
-	/** The hash it ranks by beneath the ranked path, keyed on that path. */
-	readonly hash: bigint;
+	/** The path that breaks ties for a covering filing, absent for an exact match. */
+	readonly below?: Path.Valid;
+	/** Computed only for a tie beneath the filing. */
+	hash?: bigint;
 }
 
 // Within one identity only the highest epoch of the most specific tier competes.
@@ -174,13 +174,14 @@ export class Ranking<K> {
 }
 
 function rank<K>(path: Path.Valid, key: K, filing: Filing): Row<K> {
-	const exact = filing.prefix === path;
 	return {
-		...filing,
+		prefix: filing.prefix,
+		depth: filing.depth,
+		arrival: filing.arrival,
+		route: filing.route,
 		key,
 		specificity: filing.depth - Number(filing.route.above ?? 0n),
-		exact,
-		hash: exact ? 0n : routeKey(path, filing.route),
+		below: filing.prefix === path ? undefined : path,
 	};
 }
 
@@ -223,6 +224,10 @@ export class Front<K> {
 	/** The best route, refilling only when the last known candidate has left. */
 	best(): (Filing & { readonly key: K }) | undefined {
 		if (this.#truncated && !this.size) {
+			// An exact claim at its own depth outranks every ancestor. Leave the front
+			// unbuilt until a withdrawal or a change of Above makes them compete.
+			const exact = this.#filed.get(this.path)?.best();
+			if (exact && (exact.route.above ?? 0n) === 0n) return exact;
 			this.#truncated = false;
 			const identities = new Set<Identity.Valid | undefined>();
 			for (const at of this.#prefixes) {
@@ -265,8 +270,10 @@ function compare<K>(a: Row<K>, b: Row<K>): number {
 		b.specificity - a.specificity ||
 		compareRoutes(a.route, b.route) ||
 		routeHops(a.route) - routeHops(b.route) ||
-		Number(b.exact) - Number(a.exact);
-	if (order !== 0 || a.exact) return order || b.arrival - a.arrival;
+		Number(b.below === undefined) - Number(a.below === undefined);
+	if (order !== 0 || a.below === undefined || b.below === undefined) return order || b.arrival - a.arrival;
+	a.hash ??= routeKey(a.below, a.route);
+	b.hash ??= routeKey(b.below, b.route);
 	if (a.hash !== b.hash) return a.hash < b.hash ? -1 : 1;
 	const held = Number(!a.route.claimed) - Number(!b.route.claimed);
 	if (held !== 0) return held;
