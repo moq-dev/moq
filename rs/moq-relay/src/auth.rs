@@ -195,7 +195,7 @@ pub enum Error {
 	Request(String),
 
 	/// The grant caps a bitrate that nothing under this session's transport enforces, such
-	/// as on WebSocket or a gateway without that direction's limit. Carries the grant's stats
+	/// as on HTTP or a gateway without that direction's limit. Carries the grant's stats
 	/// `label` and `tier` so the refusal is attributed to the credential that asked.
 	#[error("{reason}")]
 	#[non_exhaustive]
@@ -494,6 +494,15 @@ impl Lease {
 	/// the latest re-check that resized it.
 	pub fn granted(&self) -> &Granted {
 		&self.token
+	}
+
+	/// QMux takes the same window limits as QUIC but refuses rate limits.
+	/// The upgraded stream already holds those through its shared handles.
+	pub(crate) fn quic_caps(&self) -> Caps {
+		match self.pacer {
+			Some(Pacer::Gateway(_)) => Caps::default(),
+			_ => self.caps(),
+		}
 	}
 
 	/// The caps the connection is held to: the union of its live credentials once

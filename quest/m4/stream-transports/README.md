@@ -147,7 +147,3 @@ Decided 2026-10-31 (maintainer), in
 - **The longer bench is accepted.** The relay phase grew from 2 cases to 11,
   about 15 minutes against a base at 3 rounds; the transport argument narrows a
   run when that matters.
-
-## Related
-
-- [WebSocket rate caps](/quest/0.22.x/rate-websocket.md) - its IO wrapper sits under the protocol, on the socket the driver now owns

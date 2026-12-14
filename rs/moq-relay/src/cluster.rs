@@ -2000,7 +2000,7 @@ impl Cluster {
 			true => self.shared.peer_quic.limits(),
 			false => kuic::Limits::default(),
 		};
-		let caps = lease.caps().limits();
+		let caps = lease.quic_caps().limits();
 		limits.receive_rate = caps.receive_rate;
 		limits.send_rate = caps.send_rate;
 		limits

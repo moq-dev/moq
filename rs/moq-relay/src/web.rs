@@ -1238,6 +1238,8 @@ impl IntoResponse for ServeGroup {
 
 #[cfg(test)]
 mod tests {
+	#[cfg(unix)]
+	mod caps;
 	use super::*;
 	use moq_net::frame::Frame;
 
