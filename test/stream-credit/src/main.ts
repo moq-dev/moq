@@ -2,8 +2,8 @@
  * The browser reader: one WebTransport session to the relay, subscribed to every track of the
  * broadcast at its tier's priority, reading each group's frames as they arrive.
  *
- * The driver calls {@link Window.subscribe} first, publishes once it resolves, then waits on
- * {@link Window.report} for every subscription to end.
+ * The driver calls {@link Window.subscribe} first, publishes once it resolves, then waits for
+ * {@link Window.drained} before checking explicit fetches with {@link Window.report}.
  *
  * @module
  */
@@ -14,14 +14,15 @@ declare global {
 	interface Window {
 		/** Dial `plan.url` and subscribe to every track, resolving once each subscription is live. */
 		subscribe(plan: Plan): Promise<void>;
-		/** Resolve once every subscription ended, with what each one read. */
+		/** Resolve when all live reads have ended. */
+		drained(): Promise<void>;
+		/** Fetch interrupted groups on lite-07 and close the session. */
 		report(): Promise<Report>;
 		/** What each subscription still reading has read so far. */
 		pending(): Received[];
 	}
 }
 
-let reading: Promise<Report> | undefined;
 // Each subscription's reads so far, filled in as they happen.
 const progress: Received[] = [];
 
@@ -57,17 +58,35 @@ window.subscribe = async (plan) => {
 	await Promise.all(subscribers.map((subscriber) => subscriber.info()));
 
 	const started = performance.now();
-	reading = (async () => {
-		const tracks = await Promise.all(plan.tracks.map((track, i) => read(track, subscribers[i], started)));
+	const reading = Promise.all(plan.tracks.map((track, i) => read(track, subscribers[i], started)));
+	window.drained = async () => {
+		await reading;
+	};
+	window.report = async () => {
+		const tracks = await reading;
+		// A one-shot fetch can itself lose credit to live traffic. Once the live reads
+		// drain, check each interrupted group independently, one fetch at a time per track.
+		if (plan.version === "moq-lite-07") {
+			await Promise.all(
+				tracks.map(async (track, i) => {
+					for (const entry of track.groups) {
+						if (entry.error === undefined) continue;
+						const frames: string[] = [];
+						try {
+							const group = await consumers[i].fetchGroup(BigInt(entry.sequence));
+							await readFrames(group, frames);
+							entry.fetched = frames;
+						} catch (err) {
+							entry.fetched = String(err);
+						}
+					}
+				}),
+			);
+		}
 		const closed = connection.closed;
 		await connection.close();
 		return { version: connection.version, tracks, closed: String((await closed) ?? "") || null };
-	})();
-};
-
-window.report = () => {
-	if (!reading) throw new Error("subscribe first");
-	return reading;
+	};
 };
 
 window.pending = () => progress.filter((received) => received.at === undefined);
@@ -88,13 +107,7 @@ async function read(track: Track, subscriber: Moq.Track.Subscriber, started: num
 			frames.push(
 				(async () => {
 					try {
-						for (;;) {
-							const frame = await group
-								.readFrame()
-								.then((frame) => frame && new TextDecoder().decode(frame.payload));
-							if (frame === undefined) break;
-							entry.frames.push(frame);
-						}
+						await readFrames(group, entry.frames);
 						entry.at = performance.now() - started;
 					} catch (err) {
 						entry.error = String(err);
@@ -108,4 +121,13 @@ async function read(track: Track, subscriber: Moq.Track.Subscriber, started: num
 	await Promise.all(frames);
 	received.at = performance.now() - started;
 	return received;
+}
+
+async function readFrames(group: Moq.Group.Consumer, frames: string[]) {
+	const decoder = new TextDecoder();
+	for (;;) {
+		const frame = await group.readFrame();
+		if (!frame) return;
+		frames.push(decoder.decode(frame.payload));
+	}
 }
