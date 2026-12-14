@@ -3479,8 +3479,10 @@ class Recover implements GroupRecover {
 	readonly key: bigint;
 	/** The copy being read, whose subscription this group keeps alive while it is read. */
 	#copy?: Copy;
-	/** The generation this read has answered through. A switch-back can update `copy.generation` in place. */
+	/** The generation acquired by this read. A switch-back can update `copy.generation` in place. */
 	#generation: number;
+	/** The failed generation whose group this older cache is continuing. */
+	#failedGeneration?: number;
 	/**
 	 * The group being read came from the reader's own fetch, judged under the reader's own terms, or
 	 * from looking past a copy's too-old verdict once already: its own too old stands, which bounds
@@ -3638,19 +3640,7 @@ class Recover implements GroupRecover {
 			if (failed) {
 				const held = reader.holding(this.key, current)[0];
 				const cached = held && hooks.cachedGroup(held.sub, this.key, index);
-				if (cached) {
-					// A settled cache hit that continues past the failure needn't ask the
-					// failed subscription again at FIN. A live subscription may still fetch
-					// a capped tail, and a lost cache route may itself have closed short.
-					const frames = hooks.groupSettledFrames(cached);
-					const answered =
-						held.generation < this.#generation &&
-						frames !== undefined &&
-						frames > index &&
-						copyFailed(current) &&
-						!routeLost(held);
-					return this.#replacement(cached, held, false, answered ? this.#generation : held.generation);
-				}
+				if (cached) return this.#replacement(cached, held);
 				// A verdict would repeat from the route that gave it.
 				if (generation === this.#generation && !this.#undelivered(failed, current)) throw failed;
 			}
@@ -3674,7 +3664,12 @@ class Recover implements GroupRecover {
 				if (closed && (!routeLost(current) || route.concluded)) throw standing();
 				// Nothing serves: a failed copy waits for a route, unless none will come.
 				if (failed && route.concluded) throw failed;
-			} else if (closed && generation === this.#generation) {
+			} else if (
+				closed &&
+				(generation === this.#generation || (generation === this.#failedGeneration && copyFailed(serving)))
+			) {
+				// A reset can precede the subscription failure. Judge it at FIN, and again
+				// if the subscription fails while this read waits for a continuation.
 				// It serves on with no front to replace it, so its close stands, unless its route
 				// failed or the front stages the copy to replace it: then that one may hold more.
 				if ((!routeLost(current) && !route.staged) || route.concluded) throw standing();
@@ -3748,9 +3743,10 @@ class Recover implements GroupRecover {
 		}
 	}
 
-	// Capture the generation at selection time: `Reader.sync` may rewrite
-	// `copy.generation` in place on a switch-back before `adopt` runs.
-	#replacement(group: GroupConsumer, copy: Copy, fetched = false, generation = copy.generation): Replacement {
+	#replacement(group: GroupConsumer, copy: Copy, fetched = false): Replacement {
+		// Capture the route generation at selection time: `Reader.sync` may rewrite
+		// `copy.generation` in place on a switch-back before `adopt` runs.
+		const generation = copy.generation;
 		return {
 			group,
 			expiry: hooks.staleAt(copy.sub, this.key, undefined, this.#reader.within),
@@ -3764,6 +3760,8 @@ class Recover implements GroupRecover {
 				if (!fetched) copy.delivered = true;
 				this.#release();
 				this.#copy = copy;
+				// Only a failure moves the read backwards onto a replaced copy's cache.
+				this.#failedGeneration = generation < this.#generation ? this.#generation : undefined;
 				this.#generation = generation;
 				this.#judged = fetched || this.#excusing;
 				this.#excusing = false;
