@@ -38,6 +38,11 @@ pub struct Args {
 impl Args {
 	/// Resolve the query before starting any stage, even ones preceding this dial.
 	pub fn resolve_passphrase(&mut self) -> anyhow::Result<()> {
+		// Usage treats a non-Unicode environment value as absent. Never let that select plaintext.
+		anyhow::ensure!(
+			std::env::var_os("MOQ_SRT_PASSPHRASE").is_none_or(|value| value.to_str().is_some()),
+			"MOQ_SRT_PASSPHRASE must be valid UTF-8"
+		);
 		if let Some(url) = &self.connect {
 			for (key, value) in url.query_pairs() {
 				if key == "passphrase" {

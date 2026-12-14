@@ -52,6 +52,9 @@ async fn requires_port_and_resource() {
 
 #[test]
 fn passphrase_sources() {
+	if !test_env::Env::without(&["MOQ_SRT_PASSPHRASE"]).isolate() {
+		return;
+	}
 	use crate::args::{Command, ExportSink, ImportSource, Invocation};
 	let cli = Invocation::try_parse_from([
 		"moq",
@@ -84,6 +87,9 @@ fn passphrase_sources() {
 
 #[test]
 fn invalid_passphrases_do_not_echo_secrets() {
+	if !test_env::Env::without(&["MOQ_SRT_PASSPHRASE"]).isolate() {
+		return;
+	}
 	for args in [
 		vec!["--listen", "[::]:9000", "--passphrase", "secret"],
 		vec!["--connect", "srt://localhost:9000/live?passphrase=secret"],
@@ -123,6 +129,23 @@ fn environment_passphrase_conflicts_with_query() {
 	])
 	.err()
 	.expect("two passphrases");
+	assert!(err.to_string().contains("MOQ_SRT_PASSPHRASE"), "{err}");
+	assert!(!err.to_string().contains("secret"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_environment_cannot_disable_encryption() {
+	use std::os::unix::ffi::OsStrExt;
+	if !test_env::Env::default()
+		.set("MOQ_SRT_PASSPHRASE", std::ffi::OsStr::from_bytes(b"shared-secret\xff"))
+		.isolate()
+	{
+		return;
+	}
+	let err = crate::args::Invocation::try_parse_from(["moq", "import", "srt", "--listen", "[::]:9000"])
+		.err()
+		.expect("invalid environment must not select plaintext");
 	assert!(err.to_string().contains("MOQ_SRT_PASSPHRASE"), "{err}");
 	assert!(!err.to_string().contains("secret"), "{err}");
 }
