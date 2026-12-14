@@ -35,8 +35,10 @@ async fn check_master(state: Catalog) {
 				hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2),
 			)
 			.unwrap();
-		audio.write(vp8_frame(0, true)).unwrap();
-		audio.cut(None).unwrap();
+		if !matches!(state, Catalog::Live) {
+			audio.write(vp8_frame(0, true)).unwrap();
+			audio.cut(None).unwrap();
+		}
 		write_three_gops(&mut video);
 
 		let broadcaster = Broadcaster::spawned(crate::resolved(&origin, "live").await, Default::default());
@@ -71,6 +73,12 @@ async fn check_master(state: Catalog) {
 
 		if refuse {
 			rendition.fail(crate::Error::Moq(moq_net::Error::Dropped));
+		} else if matches!(state, Catalog::Live) {
+			for micros in [0, 2_000_000, 4_000_000] {
+				let keyframe = audio.needs_keyframe();
+				audio.write(vp8_frame(micros, keyframe)).unwrap();
+				audio.cut(None).unwrap();
+			}
 		} else {
 			// The recording's final audio group is indexed before its track end arrives.
 			drop(track.finish().unwrap());
