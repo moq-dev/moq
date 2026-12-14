@@ -80,11 +80,11 @@ impl Kind {
 const FEED_MAX_DELAY: Duration = Duration::from_secs(30);
 
 fn feed_range() -> moq_net::track::Range {
-	moq_net::track::Start::Live {
+	moq_net::track::Range::from(moq_net::track::Start::Live {
 		min: Some(FEED_MAX_DELAY),
 		max: Some(FEED_MAX_DELAY),
-	}
-	.into()
+	})
+	.with_order(moq_net::track::Order::Ascending)
 }
 
 /// A built init segment, with the content hash that versions its URL (`init.{hash}.mp4`).
