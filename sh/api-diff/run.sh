@@ -136,7 +136,7 @@ rust() {
     # substitution's failure would not stop the run and would leave crates unchecked.
     local packages
     packages=$(cargo metadata --locked --no-deps --format-version 1 |
-        jq -r '.packages[] | select(.publish != []) |
+        jq --binary -r '.packages[] | select(.publish != []) |
             "\(.name) \([.targets[].kind[]] | unique | join(",")) \([.targets[] | select(.kind | index("lib") or index("rlib")) | .name][0] // "-") \([.features | keys[] | select(startswith("_"))] | tojson) \([.features | keys[] | select(startswith("_") | not)] | tojson) \(.id)"')
     while read -r name kinds lib private public id; do
         # A binary or a C library has no Rust API; libmoq and moq-ffi are diffed as FFI.
@@ -146,7 +146,7 @@ rust() {
         if [[ $private == "[]" ]]; then
             source_features[$lib]=--all-features
         else
-            source_features[$lib]=--features=$(jq -r 'join(",")' <<<"$public")
+            source_features[$lib]=--features=$(jq --binary -r 'join(",")' <<<"$public")
         fi
         wanted rust "$name" || continue
         # The sparse index shards names by length: 3/k/kio, ha/ng/hang.
@@ -170,17 +170,17 @@ rust() {
                 ;;
         esac
         # The highest release that is neither yanked nor a pre-release, and its features.
-        version=$(jq -rs '[.[] | select((.yanked | not) and (.vers | contains("-") | not))]
+        version=$(jq --binary -rs '[.[] | select((.yanked | not) and (.vers | contains("-") | not))]
             | max_by(.vers | split(".") | map(tonumber)) | .vers' "$index")
-        features=$(jq -cs --arg v "$version" --argjson private "$private" --argjson public "$public" '.[] | select(.vers == $v)
+        features=$(jq --binary -cs --arg v "$version" --argjson private "$private" --argjson public "$public" '.[] | select(.vers == $v)
             | (.features // {}) + (.features2 // {}) | keys
             | map(select(. as $f | ($private | index(["_" + $f]) | not) or ($public | index([$f]))))' "$index")
         printf '%s = { version = "=%s", features = %s }\n' "$name" "$version" "$features" >>"$manifest"
         # Either side's, so deleting a crate's last private feature still diffs it alone.
         # It stays out of the shared builds, which would document it only to be overwritten.
-        if [[ $private != "[]" || $(jq 'any(.[]; startswith("_"))' <<<"$features") == true ]]; then
-            isolated[${#crates[@]}]=$(jq -r 'join(",")' <<<"$public")
-            isolated_released[${#crates[@]}]=$(jq -c 'map(select(startswith("_") | not))' <<<"$features")
+        if [[ $private != "[]" || $(jq --binary 'any(.[]; startswith("_"))' <<<"$features") == true ]]; then
+            isolated[${#crates[@]}]=$(jq --binary -r 'join(",")' <<<"$public")
+            isolated_released[${#crates[@]}]=$(jq --binary -c 'map(select(startswith("_") | not))' <<<"$features")
         else
             current+=(-p "$id")
         fi
@@ -194,7 +194,7 @@ rust() {
     # would. A release without a library, or with another name for it, shows here.
     local metadata
     metadata=$(cargo metadata --manifest-path "$manifest" --format-version 1)
-    packages=$(jq -r '.packages[] | select(.source != null) |
+    packages=$(jq --binary -r '.packages[] | select(.source != null) |
         "\(.name) \(.version) \([.targets[] | select(.kind | index("lib") or index("rlib")) | .name][0] // "-")"' <<<"$metadata")
     while read -r name version lib; do
         released["$name $version"]=$lib
@@ -209,7 +209,7 @@ rust() {
     done
 
     export RUSTC_BOOTSTRAP=1 RUSTDOCFLAGS="-Z unstable-options --output-format json"
-    target=$(cargo metadata --locked --no-deps --format-version 1 | jq -r .target_directory)
+    target=$(cargo metadata --locked --no-deps --format-version 1 | jq --binary -r .target_directory)
     # Without a `-p`, Cargo would document every default member.
     if ((${#current[@]})); then
         cargo doc --locked --no-deps --all-features "${current[@]}"
@@ -363,8 +363,8 @@ js() {
     local -A js_dirs=() js_versions=()
     local published='.scripts.release and (.private | not)' manifests
     for manifest in js/*/package.json; do
-        jq -e "$published" "$manifest" >/dev/null || continue
-        name=$(jq -r .name "$manifest")
+        jq --binary -e "$published" "$manifest" >/dev/null || continue
+        name=$(jq --binary -r .name "$manifest")
         js_dirs[$name]=${manifest%/package.json}
         js_versions[$name]=-
     done
@@ -376,13 +376,13 @@ js() {
     while read -r manifest; do
         [[ -n "$manifest" ]] || continue
         entry=$(git show "$base:$manifest")
-        jq -e "$published" <<<"$entry" >/dev/null || continue
-        name=$(jq -r .name <<<"$entry")
+        jq --binary -e "$published" <<<"$entry" >/dev/null || continue
+        name=$(jq --binary -r .name <<<"$entry")
         if [[ -n "${moved[$name]:-}" ]]; then
             echo "api-diff: $name moved to ${moved[$name]}; skipped" >&2
             continue
         fi
-        js_versions[$name]=$(jq -r .version <<<"$entry")
+        js_versions[$name]=$(jq --binary -r .version <<<"$entry")
     done <<<"$manifests"
     # Sorted, since an associative array iterates in hash order and the report's rows should not shuffle.
     while read -r name; do
