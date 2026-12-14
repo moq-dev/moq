@@ -618,7 +618,7 @@ async function dialRace(
 	const cancel = Promise.race([raced, abort]);
 
 	const webtransport = webTransportDialed(props.webtransport)
-		? hedgeWebTransport(url, cancel, offered.alpns, props.webtransport)
+		? hedgeWebTransport(url, cancel, offered.alpns, props.webtransport, props.signal)
 		: undefined;
 
 	// Give QUIC a head start to connect before trying WebSocket, unless WebSocket won the last race
@@ -814,14 +814,17 @@ function closeLosers(contenders: Promise<WebTransport | Qmux | undefined>[], win
  * its own, only by the attempt's `timeout`: the browser's handshake timer
  * tells a silent dial from a slow one, which script cannot, and every dial the browser fails
  * or abandons counts against its WebTransport throttle. A first dial that fails outright is
- * not hedged; that is left to the caller's retry. Hedging is also skipped while the page is
- * hidden so background/sleep outages do not double failed handshakes against that throttle.
+ * not hedged; that is left to the caller's retry. While the page is hidden or
+ * `navigator.onLine` is `false`, the hedge waits until the page is visible and online (unless
+ * the first dial settles or is cancelled first) so background/offline outages do not double
+ * failed handshakes against that throttle.
  */
 async function hedgeWebTransport(
 	url: URL,
 	cancel: Promise<void>,
 	alpns: string[],
 	options?: WebTransportProps,
+	signal?: AbortSignal,
 ): Promise<WebTransport | undefined> {
 	// Resolve pins (and fetch an http:// fingerprint) once, before the hedge delay starts, so a slow
 	// fingerprint fetch can't start a second dial and both dials share the one fetch.
@@ -829,14 +832,13 @@ async function hedgeWebTransport(
 	if (!target) return undefined;
 
 	const first = dialWebTransport(target, cancel);
-	if (globalThis.document?.hidden) return first;
 
 	// The first dial opening, failing, or being cancelled settles this before the delay does.
 	const hedge = await timeout(WEBTRANSPORT_HEDGE, first).then(
 		() => false,
 		(err: unknown) => err instanceof Elapsed,
 	);
-	if (!hedge || globalThis.document?.hidden) return first;
+	if (!hedge || !(await waitForHedgeWindow(first, cancel)) || signal?.aborted) return first;
 	console.debug(show(parse(url)), `WebTransport not open after ${WEBTRANSPORT_HEDGE}; dialing a second`);
 
 	const dials = [first, dialWebTransport(target, cancel)];
@@ -848,6 +850,48 @@ async function hedgeWebTransport(
 		// Both failed. Report the first dial's reason, as when there is no hedge, so `no transport
 		// connected` keeps one reason per transport; a browser words every handshake failure alike.
 		throw (err as AggregateError).errors[0];
+	}
+}
+
+/** Whether the browser is hidden or offline, so a hedged second dial should wait. */
+function deferHedge(): boolean {
+	return Boolean(globalThis.document?.hidden) || globalThis.navigator?.onLine === false;
+}
+
+/**
+ * Wait until hedging is allowed (visible and not offline), or until `first` settles or `cancel`
+ * fires first. Cleans up browser event listeners before returning.
+ */
+async function waitForHedgeWindow(first: Promise<WebTransport | undefined>, cancel: Promise<void>): Promise<boolean> {
+	if (!deferHedge()) return true;
+	const doc = globalThis.document;
+	const win = globalThis.window;
+	const listenDoc = typeof doc?.addEventListener === "function";
+	const listenWin = typeof win?.addEventListener === "function";
+	if (!listenDoc && !listenWin) return false;
+
+	const listening = new AbortController();
+	try {
+		return await new Promise<boolean>((resolve) => {
+			let settled = false;
+			const finish = (value: boolean) => {
+				if (settled) return;
+				settled = true;
+				resolve(value);
+			};
+			const onEvent = () => {
+				if (!deferHedge()) finish(true);
+			};
+			if (listenDoc) doc.addEventListener("visibilitychange", onEvent, { signal: listening.signal });
+			if (listenWin) win.addEventListener("online", onEvent, { signal: listening.signal });
+			void first.then(
+				() => finish(false),
+				() => finish(false),
+			);
+			void cancel.then(() => finish(false));
+		});
+	} finally {
+		listening.abort();
 	}
 }
 
