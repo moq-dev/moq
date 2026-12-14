@@ -583,6 +583,9 @@ async fn includes_take_the_roots_grid_and_denied_ones_are_not_advertised() {
 	for (viewer, expected) in [(&server, vec![&child, &root]), (&denied, vec![&root])] {
 		let broadcaster = viewer.broadcaster("room/live").await.unwrap();
 		let (_, sources) = broadcaster.master_playlist_with_sources(None);
+		assert!(sources.is_shareable());
+		assert_eq!(sources.len(), expected.len());
+		assert!(sources.clone().into_iter().eq((&sources).into_iter().cloned()));
 		let ids: Vec<_> = sources.iter().map(|source| source.identity.as_ref().unwrap()).collect();
 		assert_eq!(ids, expected);
 	}

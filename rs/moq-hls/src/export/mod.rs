@@ -103,16 +103,55 @@ impl Source {
 	}
 }
 
-/// Broadcasts supplying a resource. Authorize the viewer against each before serving a cache hit.
-/// A master names its root catalog and each listed variant’s catalog and media binding,
-/// a media playlist the distinct owners of its listed segments,
-/// and a media segment its one owner. An empty playlist has no segment sources.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Distinct broadcasts supplying a resource, ordered by path and stream identity.
+///
+/// Masters and DASH manifests name the root catalog and the sources of visible variants.
+/// A media playlist names the owners of its listed segments, or its binding when ended
+/// without segments. A catalog-only init can name the catalog before its media resolves.
+///
+/// Share a cache entry only when [`is_shareable`](Self::is_shareable) and after authorizing
+/// every source. Omitted variants leave no trace here. Never serve a restricted viewer's
+/// filtered master or manifest to a viewer with broader grants.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct Sources(std::collections::BTreeSet<Source>);
 
 impl Sources {
+	/// Number of distinct bindings.
+	pub fn len(&self) -> usize {
+		self.0.len()
+	}
+
+	/// Whether the resource has no known bindings.
+	pub fn is_empty(&self) -> bool {
+		self.0.is_empty()
+	}
+
+	/// Whether at least one source is known and all have stream identities.
+	/// Callers must still check authorization and variant visibility.
+	pub fn is_shareable(&self) -> bool {
+		!self.is_empty() && self.iter().all(|source| source.identity.is_some())
+	}
+
 	/// Distinct sources in path and identity order.
 	pub fn iter(&self) -> impl ExactSizeIterator<Item = &Source> {
+		self.0.iter()
+	}
+}
+
+impl IntoIterator for Sources {
+	type Item = Source;
+	type IntoIter = std::collections::btree_set::IntoIter<Source>;
+
+	fn into_iter(self) -> Self::IntoIter {
+		self.0.into_iter()
+	}
+}
+
+impl<'a> IntoIterator for &'a Sources {
+	type Item = &'a Source;
+	type IntoIter = std::collections::btree_set::Iter<'a, Source>;
+
+	fn into_iter(self) -> Self::IntoIter {
 		self.0.iter()
 	}
 }
@@ -407,7 +446,7 @@ impl Broadcaster {
 	}
 
 	/// [`master_playlist`](Self::master_playlist) with the catalogs and media its variants use.
-	pub fn master_playlist_with_sources(&self, query: Option<&str>) -> (String, Sources) {
+	pub(crate) fn master_playlist_with_sources(&self, query: Option<&str>) -> (String, Sources) {
 		let (video, audio, sources) = self.variants(query);
 		(master::render(&video, &audio), sources)
 	}
@@ -484,6 +523,12 @@ impl Broadcaster {
 	/// than turning a truncated presentation `static`. A rendition whose own media track failed is
 	/// left out instead, and its [`Rendition`] listings fail.
 	pub fn manifest(&self, query: Option<&str>) -> crate::Result<Option<String>> {
+		Ok(self.manifest_with_sources(query)?.map(|(body, _)| body))
+	}
+
+	/// The manifest and the bindings of representations with a rendered timeline.
+	pub(crate) fn manifest_with_sources(&self, query: Option<&str>) -> crate::Result<Option<(String, Sources)>> {
+		let mut sources = Sources([Source::new(self.broadcast.info())].into());
 		if let Some(err) = self.renditions.failure() {
 			return Err(err);
 		}
@@ -521,6 +566,10 @@ impl Broadcaster {
 				}
 				Err(err) => return Err(err),
 			};
+			// The MPD renderer omits empty timelines, even when their init is ready.
+			if representation.as_ref().is_some_and(|rep| !rep.segments.is_empty()) {
+				sources.0.extend(rendition.source());
+			}
 			match rendition.kind {
 				Kind::Video => video.extend(representation),
 				Kind::Audio => audio.extend(representation),
@@ -546,7 +595,7 @@ impl Broadcaster {
 			}
 		}
 
-		Ok(Some(mpd::render_manifest(
+		let body = mpd::render_manifest(
 			&mpd::Manifest {
 				identity: self.token.clone(),
 				availability_start,
@@ -557,7 +606,8 @@ impl Broadcaster {
 				audio,
 			},
 			query,
-		)))
+		);
+		Ok(Some((body, sources)))
 	}
 
 	/// Build video inits until one enabled video rendition is listable, or none is left that
@@ -3702,6 +3752,49 @@ mod tests {
 			let track = write_routed_media(&mut media.broadcast().clone(), payload, start_micros);
 			(media, track)
 		}
+	}
+
+	#[test]
+	fn cache_keys_require_known_identities() {
+		let mut sources = Sources::default();
+		assert!(sources.is_empty());
+		assert!(!sources.is_shareable());
+		let mut source = Source {
+			path: moq_net::Path::from_static("live"),
+			identity: Some(moq_net::Identity::random()),
+		};
+		sources.0.insert(source.clone());
+		assert!(sources.is_shareable());
+		let hashed = std::collections::HashSet::from([sources.clone()]);
+		let ordered = std::collections::BTreeSet::from([sources.clone()]);
+		assert!(hashed.contains(&sources));
+		assert!(ordered.contains(&sources));
+		source.identity = None;
+		sources.0.insert(source);
+		assert!(!sources.is_shareable());
+		assert!(!hashed.contains(&sources));
+		assert!(!ordered.contains(&sources));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn catalog_init_precedes_the_sibling_binding() {
+		let test = Sibling::new().await;
+		let (_set, rendition) = export(&test.upstream, &test.config);
+		assert!(rendition.source().is_none());
+		let hash = rendition.representation().unwrap().unwrap().init;
+		let (_, sources) = rendition.init_with_sources(&hash).await.unwrap().unwrap();
+		assert_eq!(sources.0, [Source::new(test.upstream.broadcast().info())].into());
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn empty_ended_playlist_names_its_binding() {
+		let test = Sibling::new().await;
+		let (_set, rendition) = export(&test.upstream, &video_config());
+		rendition.end();
+		let (body, sources) = rendition.media_playlist_with_sources(None).unwrap().unwrap();
+		assert!(body.contains("#EXT-X-ENDLIST"));
+		assert!(!body.contains("#EXTINF"));
+		assert_eq!(sources.0, [Source::new(test.upstream.broadcast().info())].into());
 	}
 
 	#[tokio::test(start_paused = true)]

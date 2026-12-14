@@ -133,6 +133,7 @@ enum Config {
 /// The broadcast serving this rendition's media. A sibling that ends ends the rendition: it is
 /// never rebound onto whatever serves the path next.
 struct Media {
+	catalog: Source,
 	lazy: bool,
 	handle: Mutex<Handle>,
 	track: String,
@@ -259,6 +260,7 @@ impl Media {
 			let _ = handle.poll_capture(track, &kio::Waiter::noop());
 		}
 		Ok(Self {
+			catalog: Source::new(source.broadcast().info()),
 			lazy,
 			handle: Mutex::new(handle),
 			track: track.to_string(),
@@ -311,6 +313,11 @@ impl Media {
 			Poll::Ready(Ok(broadcast)) => Some(Source::new(broadcast.info())),
 			_ => None,
 		}
+	}
+
+	// A catalog description can produce the init before a sibling binding settles.
+	fn init_sources(&self) -> Sources {
+		Sources([self.source().unwrap_or_else(|| self.catalog.clone())].into())
 	}
 
 	fn sources(&self) -> Sources {
@@ -1311,7 +1318,7 @@ impl Rendition {
 	}
 
 	/// [`media_playlist`](Self::media_playlist) and the sources from the same window snapshot.
-	pub fn media_playlist_with_sources(&self, query: Option<&str>) -> Result<Option<(String, Sources)>> {
+	pub(crate) fn media_playlist_with_sources(&self, query: Option<&str>) -> Result<Option<(String, Sources)>> {
 		// Read the run before the rows (see `restart`).
 		let run = self.run();
 		let (snapshot, sources) = self.snapshot_as(run.generation.clone())?;
@@ -1348,7 +1355,7 @@ impl Rendition {
 	}
 
 	/// [`playlist`](Self::playlist) and the sources from the rendered window.
-	pub async fn playlist_with_sources(&self, query: Option<&str>) -> Result<Option<(String, Sources)>> {
+	pub(crate) async fn playlist_with_sources(&self, query: Option<&str>) -> Result<Option<(String, Sources)>> {
 		let mut playlist = Playlist::Start;
 		kio::wait(|waiter| playlist.poll(self, waiter, query)).await
 	}
@@ -1379,7 +1386,7 @@ impl Rendition {
 		for rows in inherited.chunk_by(|a, b| Arc::ptr_eq(&a.0, &b.0)) {
 			sources.0.extend(rows[0].0.source());
 		}
-		if !window.segments.is_empty() {
+		if !window.segments.is_empty() || (finished && inherited.is_empty()) {
 			sources.0.extend(self.source());
 		}
 		Ok((
@@ -1635,8 +1642,8 @@ impl Rendition {
 		Ok(self.init_with_sources(hash).await?.map(|(body, _)| body))
 	}
 
-	/// [`init`](Self::init) and its binding, empty for a catalog-only init before media resolves.
-	pub async fn init_with_sources(&self, hash: &str) -> Result<Option<(Bytes, Sources)>> {
+	/// [`init`](Self::init) and its media binding or, while unresolved, its catalog.
+	pub(crate) async fn init_with_sources(&self, hash: &str) -> Result<Option<(Bytes, Sources)>> {
 		// A predecessor's segments still listed map its init, which was built before any playlist
 		// listed them (see `media_playlist`), so it is served without building this identity's.
 		// Only the identity supplying the bytes is authorized: a denied one leaves them to this
@@ -1645,14 +1652,14 @@ impl Rendition {
 			if let Some(init) = rendition.built_init(&rendition.run()).filter(|init| init.hash == hash)
 				&& rendition.authorize().is_ok()
 			{
-				return Ok(Some((init.bytes.clone(), rendition.media.sources())));
+				return Ok(Some((init.bytes.clone(), rendition.media.init_sources())));
 			}
 		}
 		let mut load = LoadInit::default();
 		let init = kio::wait(|waiter| load.poll(self, waiter)).await?;
 		Ok(init
 			.filter(|init| init.hash == hash)
-			.map(|init| (init.bytes.clone(), self.media.sources())))
+			.map(|init| (init.bytes.clone(), self.media.init_sources())))
 	}
 
 	/// The current CMAF init segment, whatever its hash, built on first request and cached.
@@ -1753,7 +1760,7 @@ impl Rendition {
 	}
 
 	/// [`segment`](Self::segment) and the source of the groups muxed into it.
-	pub async fn segment_with_sources(self: &Arc<Self>, id: &segments::Id) -> Result<Option<(Bytes, Sources)>> {
+	pub(crate) async fn segment_with_sources(self: &Arc<Self>, id: &segments::Id) -> Result<Option<(Bytes, Sources)>> {
 		// A predecessor's segments still listed, its cut among them, are muxed under its config. A
 		// config that returns gets its tag back, but the identities' segment numbers never overlap.
 		let owner = self

@@ -71,8 +71,9 @@ impl Server {
 	/// [`router`](Self::router), for an embedder that parses and authorizes the request
 	/// itself.
 	///
-	/// Successful HLS playlists and CMAF resources carry [`Sources`] in the response extensions.
-	/// These cache keys never replace viewer authorization.
+	/// Every 200 OK response carries [`Sources`] in its extensions. Share a cache entry only
+	/// when [`Sources::is_shareable`] and after authorizing each source. A filtered master or
+	/// DASH manifest lists only visible sources, so never reuse it for a viewer with broader grants.
 	///
 	/// A refusal answers `no-store` with a short plain-text reason. Init and segment bytes
 	/// answer `public` for the playlist window; an embedder whose cache keys differ restamps
@@ -141,7 +142,7 @@ async fn manifest_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response
 	// A player keeps the adaptation sets of the first manifest it loads, so wait for one video
 	// init rather than every init: a stuck rendition never holds a sibling that can play.
 	let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.video_init()).await;
-	match broadcaster.manifest(query) {
+	match broadcaster.manifest_with_sources(query) {
 		Ok(Some(manifest)) => mpd(manifest),
 		Ok(None) => refused(StatusCode::NOT_FOUND, NO_RENDITIONS),
 		Err(err) => server_error(err),
@@ -327,9 +328,14 @@ fn m3u8((body, sources): (String, Sources)) -> Response {
 		.into_response()
 }
 
-fn mpd(body: String) -> Response {
+fn mpd((body, sources): (String, Sources)) -> Response {
 	// Like the playlists: the manifest mutates as the live edge advances.
-	([(header::CONTENT_TYPE, MPD), (header::CACHE_CONTROL, "no-cache")], body).into_response()
+	(
+		axum::Extension(sources),
+		[(header::CONTENT_TYPE, MPD), (header::CACHE_CONTROL, "no-cache")],
+		body,
+	)
+		.into_response()
 }
 
 fn media_result(result: crate::Result<Option<(Bytes, Sources)>>, server: &Server, missing: &'static str) -> Response {
@@ -918,6 +924,7 @@ mod tests {
 
 		for uri in [
 			"/live/master.m3u8".to_string(),
+			"/live/manifest.mpd".to_string(),
 			format!("/live/@{AT}/video/video0/{init}"),
 			format!("/live/@{AT}/video/video0/seg/run-1.523b5cf0.0.m4s"),
 		] {
@@ -1021,14 +1028,13 @@ mod tests {
 		}
 		let master = oneshot(app.clone(), "/room/live/master.m3u8").await;
 		assert_eq!(master.status(), StatusCode::OK);
-		let paths: Vec<_> = master
-			.extensions()
-			.get::<Sources>()
-			.unwrap()
-			.iter()
-			.map(|s| s.path.as_str())
-			.collect();
-		assert_eq!(paths, ["room/live", "room/source"]);
+		let manifest = oneshot(app.clone(), "/room/live/manifest.mpd").await;
+		assert_eq!(manifest.status(), StatusCode::OK);
+		for response in [&master, &manifest] {
+			let sources = response.extensions().get::<Sources>().unwrap();
+			let paths: Vec<_> = sources.iter().map(|s| s.path.as_str()).collect();
+			assert_eq!(paths, ["room/live", "room/source"]);
+		}
 		let master = axum::body::to_bytes(master.into_body(), usize::MAX).await.unwrap();
 		let master = String::from_utf8(master.to_vec()).unwrap();
 		assert!(master.contains("video/video0/"));
