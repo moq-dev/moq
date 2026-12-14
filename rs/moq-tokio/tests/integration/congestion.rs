@@ -135,12 +135,15 @@ async fn client_congestion_survives_reconnects() {
 	let counts = Arc::new(Counts::default());
 	let plain = client();
 	let chosen = plain.clone().with_congestion(counting(&counts));
-	let _connection = chosen.connect(url("/"));
-
-	let first = kio::clock::timeout(TIMEOUT, sessions.recv())
-		.await
-		.expect("accept timed out")
-		.expect("server stopped");
+	// Request::ok only queues the SETUP answer. Aborting before the client receives it
+	// fails the initial dial, which never reconnects.
+	let (_connection, first) = kio::clock::timeout(TIMEOUT, async {
+		let connection = chosen.connect(url("/")).await.expect("first dial");
+		let first = sessions.recv().await.expect("server stopped");
+		(connection, first)
+	})
+	.await
+	.expect("accept timed out");
 	let built = counts.built.load(Ordering::Relaxed);
 	assert!(built >= 1, "the first dial runs the chosen controller");
 	assert!(counts.sent.load(Ordering::Relaxed) > 0, "from its first packet");
