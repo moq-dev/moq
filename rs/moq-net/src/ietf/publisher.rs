@@ -1483,7 +1483,7 @@ impl SubscribeRequest {
 		let joined = match (filter, largest) {
 			(Filter::NextObject, Some(largest)) => {
 				// A lookup by name can resolve to nothing once the producer drops.
-				let cache = serve.track.metered_track();
+				let cache = serve.track.serving_copy();
 				Joined::Group {
 					end: Location {
 						group: largest.group,
