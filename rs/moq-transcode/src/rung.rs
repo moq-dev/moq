@@ -1378,9 +1378,7 @@ impl Encoder {
 		};
 		let timestamp = frame.timestamp;
 		sink.encode(frame).await?;
-		if let Some(ready) = ready {
-			self.remember(timestamp, ready);
-		}
+		self.remember(timestamp, ready);
 		Ok(())
 	}
 
@@ -1416,8 +1414,7 @@ impl Encoder {
 		Ok(())
 	}
 
-	fn remember(&mut self, timestamp: moq_net::Timestamp, ready: Instant) {
-		let mut ready = Some(ready);
+	fn remember(&mut self, timestamp: moq_net::Timestamp, mut ready: Option<Instant>) {
 		// A codec can skip either picture. Timing stays usable if every candidate was ready together.
 		if self
 			.timing
@@ -1470,12 +1467,17 @@ mod tests {
 		let encoded = |timestamp| moq_video::encode::Encoded::new(timestamp, Bytes::new(), false);
 
 		let mut encoder = Encoder::default();
-		encoder.remember(duplicate, first);
-		encoder.remember(other, second);
-		encoder.remember(duplicate, third);
+		encoder.remember(duplicate, Some(first));
+		encoder.remember(other, Some(second));
+		encoder.remember(duplicate, Some(third));
 		assert_eq!(encoder.stamp(encoded(other)).ready, Some(second));
 		// Only one of the two pictures made it through. We cannot tell which.
 		assert_eq!(encoder.stamp(encoded(duplicate)).ready, None);
+
+		// A buffered catch-up picture can share a timestamp with the first live one.
+		encoder.remember(other, None);
+		encoder.remember(other, Some(third));
+		assert_eq!(encoder.stamp(encoded(other)).ready, None);
 	}
 
 	#[test]
@@ -1483,8 +1485,8 @@ mod tests {
 		let timestamp = moq_net::Timestamp::from_millis(20).unwrap();
 		let ready = Instant::ZERO;
 		let mut encoder = Encoder::default();
-		encoder.remember(timestamp, ready);
-		encoder.remember(timestamp, ready);
+		encoder.remember(timestamp, Some(ready));
+		encoder.remember(timestamp, Some(ready));
 		for _ in 0..2 {
 			let output = moq_video::encode::Encoded::new(timestamp, Bytes::new(), false);
 			assert_eq!(encoder.stamp(output).ready, Some(ready));
