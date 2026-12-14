@@ -227,7 +227,7 @@ class SelectionTest(unittest.TestCase):
             set(self.plan(["js/view/src/index.ts"])["packages"]), {"@example/core", "@example/view", "docs"}
         )
 
-    def calls(self, paths, action="check", github_actions=False, failing=()):
+    def calls(self, paths, action="check", github_actions=False, failing=(), units=None):
         calls = []
         self.configurations = []
 
@@ -261,7 +261,7 @@ class SelectionTest(unittest.TestCase):
             patch.object(selector.subprocess, "run", side_effect=invoke),
             patch.object(selector.subprocess, "Popen", side_effect=script),
         ):
-            selector.run(action, self.plan(paths))
+            selector.run(action, selector.selection(self.root, paths, units=units))
         return calls
 
     def test_node_loads_published_tsc_builds_with_their_dependencies_built(self):
@@ -337,7 +337,7 @@ class SelectionTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "^js: test failed in browser docs$"):
             self.calls(None, "test", failing={("test", "test/browser"), ("test", "doc")})
 
-    def test_local_site_build_is_skipped_while_its_inputs_and_declarations_match(self):
+    def site_workspace(self):
         self.packages["doc"]["name"] = selector.SITE
         self.packages["doc/api"] = {
             "name": selector.SITE_REFERENCE,
@@ -352,6 +352,10 @@ class SelectionTest(unittest.TestCase):
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             (self.root / path).write_text(body)
         subprocess.run(["git", "init", "--quiet", str(self.root)], check=True)
+        (self.root / ".gitignore").write_text("dist/\n")
+
+    def test_local_site_build_is_skipped_while_its_inputs_and_declarations_match(self):
+        self.site_workspace()
         build = ["bun", "run", "build", "doc"]
 
         def builds(paths, **kwargs):
@@ -380,6 +384,30 @@ class SelectionTest(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 selector.run("check", self.plan(["doc/index.md"]))
         self.assertTrue(builds(["doc/index.md"]))
+
+    def test_split_site_check_only_trusts_builds_from_this_dispatch(self):
+        self.site_workspace()
+        source = self.root / "js/core/src/index.ts"
+        declaration = self.root / "js/core/dist/index.d.ts"
+
+        def builds(*units):
+            with tempfile.TemporaryDirectory() as scratch, patch.dict(os.environ, TMPDIR=scratch):
+                (Path(scratch) / "moq-js-built").touch()
+                for unit in units:
+                    self.calls(None, units=[unit])
+                return ["bun", "run", "build", "doc"] in self.calls(None, units=[selector.SITE])
+
+        self.assertTrue(builds("@example/core", "@example/view"))
+        source.write_text("export const a = 1; // internal")
+        self.assertFalse(builds("@example/core", "@example/view"))
+        declaration.write_text("export declare const a = 2;")
+        self.assertTrue(builds("@example/core"))
+        self.assertTrue(builds("@example/view"))
+        source.write_text("export const a = 3;")
+        self.assertTrue(builds("@example/view"))
+        declaration.unlink()
+        source.write_text("export const a = 4;")
+        self.assertTrue(builds())
 
     def test_empty_selection_runs_nothing(self):
         self.assertEqual(self.calls([]), [])
