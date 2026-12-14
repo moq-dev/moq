@@ -2726,7 +2726,7 @@ export class Consumer implements Reader {
 	 * job's route announces: read an on-demand job across a session with {@link follow}.
 	 */
 	request(path: Path.Valid, options: RequestOptions = {}): Requesting {
-		return this.#resolve(path, options.identity, "request");
+		return this.#resolve(path, options.identity);
 	}
 
 	/**
@@ -2754,11 +2754,8 @@ export class Consumer implements Reader {
 		const active = new Signal<broadcast.Consumer | undefined>(undefined);
 		const closed = new Once<Error | null>();
 		let current: Requesting | undefined;
-		let mode: "follow" | "takeover" = "follow";
-		const publish = (value: broadcast.Consumer | undefined) => {
-			if (value) mode = "takeover";
-			active.set(value);
-		};
+		// Once discovery has settled, keep following live even across a gap or a new session.
+		const follower = { synced: false };
 		let subscriptions: Dispose[] = [];
 		let disposed = false;
 		const release = () => {
@@ -2808,14 +2805,14 @@ export class Consumer implements Reader {
 			}
 			release();
 			current = next;
-			publish(value);
+			active.set(value);
 			if (!next) return;
-			subscriptions.push(next.active.subscribe(publish));
+			subscriptions.push(next.active.subscribe((value) => active.set(value)));
 			subscriptions.push(next.closed.subscribe((error) => ended(error, next)));
 			ended(next.closed.peek(), next);
 		};
 		try {
-			replace(this.#resolve(path, identity, mode));
+			replace(this.#resolve(path, identity, follower));
 		} catch (error) {
 			finish(error instanceof Error ? error : new Error(String(error)));
 			throw error;
@@ -2834,9 +2831,9 @@ export class Consumer implements Reader {
 			const same = previous && next && sameIdentity(previous, next);
 			previous = next;
 			if (!next) {
-				if (had) replace(this.#resolve(path, identity, mode));
+				if (had) replace(this.#resolve(path, identity, follower));
 			} else if (!same || !current || current.closed.peek() !== undefined)
-				replace(this.#resolve(path, identity, mode));
+				replace(this.#resolve(path, identity, follower));
 		};
 		if (!disposed) {
 			unwatch = watched.version.subscribe(changed);
@@ -2848,12 +2845,8 @@ export class Consumer implements Reader {
 
 	// One resolution of `path`. A follower's (`announced`) takes only an announced front and
 	// never reports absence: {@link follow} retries it on the next identity instead.
-	#resolve(
-		path: Path.Valid,
-		identity: Identity.Valid | undefined,
-		mode: "request" | "follow" | "takeover",
-	): Requesting {
-		const announced = mode !== "request";
+	#resolve(path: Path.Valid, identity: Identity.Valid | undefined, follower?: { synced: boolean }): Requesting {
+		const announced = follower !== undefined;
 		const relative = path;
 		path = this.#scope.path(path);
 		nameable(path);
@@ -2865,8 +2858,11 @@ export class Consumer implements Reader {
 
 		// Opening interest can synchronously start a covering snapshot.
 		const unwatch = this.#state.watch([path]);
-		const join = () => this.#join({ relative, path, identity, announced, closed, unwatch });
-		if (mode === "takeover" || identity !== undefined || this.#state.sourcesSynced(path)) return join();
+		const join = () => {
+			if (follower) follower.synced = true;
+			return this.#join({ relative, path, identity, announced, closed, unwatch });
+		};
+		if (follower?.synced || identity !== undefined || this.#state.sourcesSynced(path)) return join();
 
 		const active = new Signal<broadcast.Consumer | undefined>(undefined);
 		let waiting = this.#state.waiting.get(path);
