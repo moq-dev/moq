@@ -131,9 +131,13 @@ fn lite_record(data: &[u8], v: lite::Version, kind: u8) -> Record {
 		}};
 		($ty:ty,"Setup",$v:expr) => {
 			observe::<$ty, _>(data, $v, "Setup", Comparison::Exact, |s| {
-				let changed = s.node.take().is_some() || s.ietf;
+				let empty = s.implementation.as_deref() == Some("");
+				if empty {
+					s.implementation = None;
+				}
+				let changed = s.node.take().is_some() || s.ietf || empty;
 				s.ietf = false;
-				changed.then_some("node/ietf")
+				changed.then_some("node/ietf/empty implementation")
 			})
 		};
 		($ty:ty,$name:tt,$v:expr) => {{
@@ -143,10 +147,31 @@ fn lite_record(data: &[u8], v: lite::Version, kind: u8) -> Record {
 				"AnnounceBroadcast" if lite::AnnounceBroadcast::routing(data, v) => Comparison::Routing,
 				_ => Comparison::Exact,
 			};
-			observe::<$ty, _>(data, $v, $name, comparison, |s| compat!(s, $name))
+			observe::<$ty, _>(data, $v, $name, comparison, |s| endpoint!(s, $name))
 		}};
 	}
-	macro_rules! compat {
+	macro_rules! endpoint {
+		($s:ident,"Track") => {
+			$s.node.take().map(|_| "forwarding node")
+		};
+		($s:ident,"Tracks") => {
+			$s.node.take().map(|_| "forwarding node")
+		};
+		($s:ident,"Datagrams") => {
+			$s.node.take().map(|_| "forwarding node")
+		};
+		($s:ident,"Subscribe") => {
+			$s.node.take().map(|_| "forwarding node")
+		};
+		($s:ident,"AnnounceBroadcast") => {
+			match $s {
+				lite::AnnounceBroadcast::Ended { hops, .. } if !hops.is_empty() => {
+					*hops = Hops::new();
+					Some("retired hops")
+				}
+				_ => None,
+			}
+		};
 		($s:ident,"ClientSetup") => {
 			parameters(&mut $s.parameters)
 		};
@@ -213,9 +238,10 @@ fn ietf_record(data: &[u8], v: ietf::Version, kind: u8) -> Record {
 		($s:ident,"Parameters") => {
 			$s.endpoint_options().then_some("repeated unknown setup options")
 		};
-		($s:ident,"Subscribe") => {
-			token!($s)
-		};
+		($s:ident,"Subscribe") => {{
+			let auth = token!($s);
+			$s.new_group.take().map(|_| "new group request").or(auth)
+		}};
 		($s:ident,"SubscribeUpdate") => {
 			token!($s)
 		};

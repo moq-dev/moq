@@ -3,6 +3,7 @@ import type * as Identity from "../identity.ts";
 import * as Path from "../path.ts";
 import type { Reader, Writer } from "../stream.ts";
 import { Timescale } from "../time.ts";
+import { toNumber } from "../util/bigint.ts";
 import { decodeNode, decodePin, encodeNode, encodePin } from "./identity.ts";
 import * as Message from "./message.ts";
 import { fromWire, toWire } from "./priority.ts";
@@ -161,9 +162,7 @@ export class TrackInfo {
 			: encoded === 0n
 				? undefined
 				: encoded - 1n;
-		if (age !== undefined && age > BigInt(Number.MAX_SAFE_INTEGER))
-			throw new RangeError("maxAge exceeds safe milliseconds");
-		const maxAge = age === undefined ? undefined : Number(age);
+		const maxAge = age === undefined ? undefined : toNumber(age);
 		// Lite-05/06 have no untimed encoding, so zero is malformed there. Their timestamps are
 		// dropped on receipt, so a copy is scale-less whatever the wire declares.
 		const scale = await r.u53();
@@ -171,15 +170,14 @@ export class TrackInfo {
 		const timescale = legacy ? undefined : declared;
 		const refresh = hasRefresh(version) ? (await r.u53()) - 1 : undefined;
 		const interval = hasRefresh(version) ? (await r.u62()) - 1n : -1n;
-		if (interval > BigInt(Number.MAX_SAFE_INTEGER))
-			throw new RangeError("refreshInterval exceeds safe milliseconds");
+
 		const compress = hasCompression(version) ? await decodeCompression(r) : false;
 		return new TrackInfo({
 			priority,
 			maxAge,
 			timescale,
 			refresh: refresh === -1 ? undefined : refresh,
-			refreshInterval: interval === -1n ? undefined : Number(interval),
+			refreshInterval: interval === -1n ? undefined : toNumber(interval),
 			compress,
 		});
 	}

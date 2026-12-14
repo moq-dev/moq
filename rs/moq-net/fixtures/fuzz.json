@@ -1,0 +1,280 @@
+[
+	{
+		"target": "lite",
+		"selector": [
+			6,
+			21
+		],
+		"observation": {
+			"target": "wire",
+			"version": "moq-lite-07",
+			"message": "Tracks",
+			"hex": "050000000100",
+			"integers": "u53",
+			"comparison": {
+				"projected": {
+					"field": "forwarding node",
+					"hex": "0400000000"
+				}
+			},
+			"result": {
+				"consumed": 6,
+				"reencoded": "050000000100"
+			}
+		}
+	},
+	{
+		"target": "lite",
+		"selector": [
+			2,
+			5
+		],
+		"observation": {
+			"target": "wire",
+			"version": "moq-lite-03",
+			"message": "AnnounceBroadcast",
+			"hex": "03000001",
+			"integers": "u53",
+			"comparison": {
+				"projected": {
+					"field": "retired hops",
+					"hex": "03000000"
+				}
+			},
+			"result": {
+				"consumed": 4,
+				"reencoded": "03000001"
+			}
+		}
+	},
+	{
+		"target": "lite",
+		"selector": [
+			6,
+			0
+		],
+		"observation": {
+			"target": "wire",
+			"version": "moq-lite-07",
+			"message": "Setup",
+			"hex": "03010600",
+			"integers": "u53",
+			"comparison": {
+				"projected": {
+					"field": "node/ietf/empty implementation",
+					"hex": "0100"
+				}
+			},
+			"result": {
+				"consumed": 4,
+				"reencoded": "03010600"
+			}
+		}
+	},
+	{
+		"target": "lite",
+		"selector": [
+			6,
+			16
+		],
+		"observation": {
+			"target": "wire",
+			"version": "moq-lite-07",
+			"message": "TrackInfo",
+			"hex": "0e00ffffffffffffffffff00000000",
+			"integers": "u53",
+			"comparison": "exact",
+			"result": {
+				"consumed": 15,
+				"reencoded": "0e00ffffffffffffffffff00000000"
+			}
+		}
+	},
+	{
+		"target": "lite",
+		"selector": [
+			2,
+			27
+		],
+		"observation": {
+			"target": "wire",
+			"version": "moq-lite-03",
+			"message": "ClientSetup",
+			"hex": "20000100",
+			"integers": "u53",
+			"comparison": "exact",
+			"result": null
+		}
+	},
+	{
+		"target": "ietf",
+		"selector": [
+			0,
+			17
+		],
+		"observation": {
+			"target": "wire",
+			"version": "moq-transport-18",
+			"message": "RequestOk",
+			"hex": "0003010801",
+			"integers": "u53",
+			"comparison": "exact",
+			"result": {
+				"consumed": 5,
+				"reencoded": "000100"
+			}
+		}
+	},
+	{
+		"target": "ietf",
+		"selector": [
+			2,
+			20
+		],
+		"observation": {
+			"target": "wire",
+			"version": "moq-transport-22",
+			"message": "Parameters",
+			"hex": "08010002",
+			"integers": "u53",
+			"comparison": "exact",
+			"result": null
+		}
+	},
+	{
+		"target": "ietf",
+		"selector": [
+			2,
+			20
+		],
+		"observation": {
+			"target": "wire",
+			"version": "moq-transport-22",
+			"message": "Parameters",
+			"hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+			"integers": "u53",
+			"comparison": "exact",
+			"result": null
+		}
+	},
+	{
+		"target": "ietf",
+		"selector": [
+			2,
+			20
+		],
+		"observation": {
+			"target": "wire",
+			"version": "moq-transport-22",
+			"message": "Parameters",
+			"hex": "ffffffffffffffffff000100",
+			"integers": "u53",
+			"comparison": "exact",
+			"result": null
+		}
+	},
+	{
+		"target": "ietf",
+		"selector": [
+			2,
+			20
+		],
+		"observation": {
+			"target": "wire",
+			"version": "moq-transport-22",
+			"message": "Parameters",
+			"hex": "c40b6a010002",
+			"integers": "u53",
+			"comparison": "exact",
+			"result": null
+		}
+	},
+	{
+		"target": "ietf",
+		"selector": [
+			2,
+			13
+		],
+		"observation": {
+			"target": "wire",
+			"version": "moq-transport-22",
+			"message": "SubscribeUpdate",
+			"hex": "000400010201",
+			"integers": "u53",
+			"comparison": "exact",
+			"result": {
+				"consumed": 6,
+				"reencoded": "00020000"
+			}
+		}
+	},
+	{
+		"target": "ietf",
+		"selector": [
+			2,
+			7
+		],
+		"observation": {
+			"target": "wire",
+			"version": "moq-transport-22",
+			"message": "Publish",
+			"hex": "000700000000010201",
+			"integers": "u53",
+			"comparison": "exact",
+			"result": {
+				"consumed": 9,
+				"reencoded": "000700000000011001"
+			}
+		}
+	},
+	{
+		"target": "ietf",
+		"selector": [
+			2,
+			11
+		],
+		"observation": {
+			"target": "wire",
+			"version": "moq-transport-22",
+			"message": "Subscribe",
+			"hex": "0006000000013201",
+			"integers": "u53",
+			"comparison": {
+				"projected": {
+					"field": "new group request",
+					"hex": "000a00000003100110800202"
+				}
+			},
+			"result": {
+				"consumed": 8,
+				"reencoded": "000c000000041001108002021001"
+			}
+		}
+	},
+	{
+		"target": "path",
+		"selector": [],
+		"observation": {
+			"target": "path",
+			"hex": "5c2f5c2f5c2f5c2f5c2f5c2f5c2f5c2f5c2f5c2f5c2f5c2f5c2f5c2f5c2f5c2f5c2f5c2f5c2f5c2f5c2f5c2f5c2f5c2f5c2f5c2f5c2f5c2f5c2f5c2f5c2f5c2f61",
+			"paths": {
+				"target": "\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/a",
+				"base": "",
+				"operations": {
+					"parts": [
+						"\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/a"
+					],
+					"hidden": false,
+					"prefix": true,
+					"stripped": "\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/a",
+					"joined": "\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/a",
+					"relative": "\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/a",
+					"resolved": "\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/a",
+					"checked": "\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/\\/a",
+					"lite": null,
+					"namespace": "01212f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f61"
+				}
+			}
+		}
+	}
+]

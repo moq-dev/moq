@@ -171,7 +171,7 @@ const ietf: Record<string, Decode<Ietf>> = {
 	FetchOk: codec(FetchOk),
 	FetchHeader: async (r, v) => {
 		const m = await FetchHeader.decode(r, v);
-		return (w) => w.u62(m.requestId);
+		return async (w) => w.write((await Writer.collect(v, (b) => m.encode(b, v))).subarray(1));
 	},
 	FetchType: async (r) => {
 		const m = await decodeFetchType(r);
@@ -295,6 +295,13 @@ async function announce(bytes: Uint8Array) {
 	}
 	return { events, consumed };
 }
+function parsePath(text: string) {
+	try {
+		return Path.from(text);
+	} catch {
+		return null;
+	}
+}
 async function paths(bytes: Uint8Array) {
 	let text: string;
 	try {
@@ -303,8 +310,8 @@ async function paths(bytes: Uint8Array) {
 		return null;
 	}
 	const n = text.indexOf("\n");
-	const target = Path.tryDecode(n < 0 ? text : text.slice(0, n)) ?? null,
-		base = Path.tryDecode(n < 0 ? "" : text.slice(n + 1)) ?? null;
+	const target = parsePath(n < 0 ? text : text.slice(0, n)),
+		base = parsePath(n < 0 ? "" : text.slice(n + 1));
 	if (target === null || base === null) return { target, base, operations: null };
 	const parts = Path.parts(target),
 		rel = Path.normalizeRelative(base);
@@ -326,7 +333,10 @@ async function paths(bytes: Uint8Array) {
 			relative: Path.relative(target, base) ?? null,
 			resolved,
 			checked: Path.tryResolve(target, rel) ?? null,
-			lite: hex(await Writer.collect(Version.DRAFT_05, (w) => w.string(Path.encode(target)))),
+			lite:
+				Path.check(target) !== undefined
+					? null
+					: hex(await Writer.collect(Version.DRAFT_05, (w) => w.string(Path.encode(target)))),
 			namespace: hex(await Writer.collect(Ietf.DRAFT_22, (w) => Namespace.encode(w, target))),
 		},
 	};
@@ -355,6 +365,14 @@ const fixtures = (await Bun.file(
 ).json()) as (Wire & { name: string })[];
 test("the corpus has cases", () => expect(fixtures.length).toBeGreaterThan(0));
 for (const c of fixtures) test(c.name, () => replay(c, true));
+const regressions = (await Bun.file(new URL("../../../../rs/moq-net/fixtures/fuzz.json", import.meta.url)).json()) as {
+	observation: Observation;
+}[];
+for (const { observation } of regressions) {
+	const name = observation.target === "wire" ? observation.message : observation.target;
+	test(`fuzz regression ${name}: ${observation.hex.slice(0, 32)}`, () => replay(observation));
+}
+
 const corpus = Bun.env.MOQ_CORPUS;
 if (corpus)
 	test("Rust wire corpus", async () => {

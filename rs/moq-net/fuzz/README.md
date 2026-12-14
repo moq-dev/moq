@@ -49,7 +49,9 @@ Announcement records compare resolved events through the last valid endpoint mes
 Path records compare UTF-8, both spellings, operations and the lite and namespace bytes.
 The other moq-net targets exercise incremental ingest, request stream state, or full
 sessions (`ingest`, `request`, `session_lite`, `session_ietf`), without a matching JS
-single-input codec. Commit wire disagreements as named cases in `../fixtures/lite.json`.
+single-input codec. Commit a disagreement in `../fixtures/fuzz.json` with its target, selector bytes
+and the printed observation. Both languages replay those records. Complete messages
+with a specific budget or version selection go in `../fixtures/lite.json`.
 
 ## How it fits together
 

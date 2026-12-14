@@ -549,6 +549,17 @@ export class Parameters {
 		}
 
 		unique(params.#tokens);
+		// Check duplicates before dropping parameters the session ignores. In particular,
+		// decoding then encoding an answer must not restate a peer's expiry or timeouts.
+		if (message === "request-ok" || message === "publish") params.vars.delete(MSG_PARAM_EXPIRES);
+		if (message === "subscribe-update" || message === "publish") {
+			params.vars.delete(MSG_PARAM_DELIVERY_TIMEOUT);
+			params.vars.delete(MSG_PARAM_SUBGROUP_DELIVERY_TIMEOUT);
+		}
+		if (message === "publish") {
+			params.vars.delete(MSG_PARAM_SUBSCRIBE_TRACKS_ID);
+			params.bytes.delete(MSG_PARAM_FILL_PARAMETERS);
+		}
 		return params;
 	}
 }

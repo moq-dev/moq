@@ -10,9 +10,9 @@ struct Case {
 	version: crate::Version,
 	message: Message,
 	hex: String,
-	/// `announce_init`: the announce slots left, unbounded when absent.
+	/// `AnnounceInit`: the announce slots left, unbounded when absent.
 	budget: Option<usize>,
-	/// `client_setup`: the one version the server accepts.
+	/// `ClientSetup`: the one version the server accepts.
 	server: Option<crate::Version>,
 	target: Target,
 	comparison: Comparison,
