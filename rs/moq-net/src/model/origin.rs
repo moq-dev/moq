@@ -4859,7 +4859,7 @@ impl Logical {
 		if let Self::Requested(_) = self
 			&& let Self::Requested(request) = std::mem::replace(self, Self::Ended)
 		{
-			*self = Self::Accepted(request.accept(info));
+			*self = Self::Accepted(request.stage(info).commit());
 		}
 	}
 
