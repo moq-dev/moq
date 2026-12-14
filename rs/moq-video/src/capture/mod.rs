@@ -22,16 +22,9 @@ mod channel;
 use channel::FrameChannel;
 
 /// Type-erased keep-alive for a capture backend, dropped to release the device.
-///
-/// `Send` off Apple platforms (the backend is a pump-thread guard: an `Arc` stop
-/// flag plus a `JoinHandle`), which keeps
-/// [`publish_capture`](crate::encode::publish_capture) `Send` so a server can
-/// `tokio::spawn` it. On macOS and iOS the backend is the objc
-/// `AVCaptureSession` (plus its delegate), which is `!Send`, so that platform's
-/// capture future is `!Send` too.
-#[cfg(not(apple))]
+#[cfg(not(target_os = "ios"))]
 type Keepalive = Box<dyn std::any::Any + Send>;
-#[cfg(apple)]
+#[cfg(target_os = "ios")]
 type Keepalive = Box<dyn std::any::Any>;
 
 #[cfg(apple_capture)]
@@ -806,6 +799,14 @@ pub async fn apps() -> Result<Vec<App>, Error> {
 	{
 		Err(Error::Unsupported("listing applications".to_string()))
 	}
+}
+
+#[cfg(not(target_os = "ios"))]
+#[expect(dead_code, reason = "compile-time Send assertions")]
+fn assert_capture_send(config: &Config, stream: Stream) {
+	fn is_send<T: Send>(_: &T) {}
+	is_send(&open(config));
+	is_send(&stream);
 }
 
 /// Listing futures must stay spawnable on a multi-threaded runtime on every backend.
