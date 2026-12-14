@@ -40,6 +40,27 @@ fn publish(origin: &origin::Producer, path: &str) -> (origin::Route, track::Prod
 	(route, track)
 }
 
+/// Serve every request under `claim` a broadcast whose `video` track carries `claimed`, until the
+/// returned task is aborted, which drops the claim.
+fn serve(claim: origin::Claim) -> kio::clock::sim::JoinHandle<()> {
+	kio::clock::sim::spawn(async move {
+		let mut served = Vec::new();
+		while let Some(request) = claim.requested().await {
+			let broadcast = moq_net::broadcast::Info::new().produce();
+			let track = broadcast
+				.create_track(
+					"video",
+					track::Info::default().with_timescale(moq_net::Timescale::MILLI),
+				)
+				.unwrap();
+			let group = track.append_next(b"claimed".to_vec()).unwrap();
+			group.finish().unwrap();
+			request.serve(&broadcast);
+			served.push((broadcast, track));
+		}
+	})
+}
+
 fn room() -> Vec<Path> {
 	vec![Path::new("room").unwrap()]
 }
@@ -169,7 +190,7 @@ async fn nested(version: &str) {
 
 /// The source's claim through a handle limited to exact `room` and `room/a/b` stays listed at
 /// `room/a/b`, one and two hops away, when the source publishes `room` after they connected, and
-/// withdraws and announces it again; it leaves with the claim.
+/// withdraws and announces it again, and serves both paths in between; it leaves with the claim.
 async fn taken_over(version: &str) {
 	let version: Version = version.parse().unwrap();
 	let source = produce_origin(1);
@@ -177,7 +198,7 @@ async fn taken_over(version: &str) {
 	let viewer = produce_origin(3);
 	let nested = vec![Path::new("room").unwrap(), Path::new("room/a/b").unwrap()];
 	let exact = source.scope_exact("", &nested).unwrap();
-	let claim = exact.claim("", origin::RouteOptions::default()).unwrap();
+	let claim = serve(exact.claim("", origin::RouteOptions::default()).unwrap());
 	let _inbound = link(version, source.consume(), &relay).await;
 	let _outbound = link(version, relay.consume(), &viewer).await;
 	let listed = async |step: &str, expected: &[&str]| {
@@ -191,12 +212,23 @@ async fn taken_over(version: &str) {
 
 	listed("claimed", &["room", "room/a/b"]).await;
 	let (room, _track) = publish(&source, "room");
+	// The path goes to the broadcast at once, not after the lost claim's debounce.
+	kio::clock::sleep(Duration::from_millis(100)).await;
+	for origin in [&viewer, &relay] {
+		let read = kio::clock::timeout(Duration::from_millis(500), watch(origin, "room")).await;
+		assert_eq!(read.expect("the broadcast waited"), "room", "{version}");
+	}
 	listed("published", &["room", "room/a/b"]).await;
 	room.withdraw();
 	listed("withdrawn", &["room", "room/a/b"]).await;
+	for origin in [&viewer, &relay] {
+		for path in ["room", "room/a/b"] {
+			assert_eq!(read(origin, path).await.unwrap(), "claimed", "{version}: {path}");
+		}
+	}
 	room.announce().unwrap();
 	listed("announced again", &["room", "room/a/b"]).await;
-	drop(claim);
+	claim.abort();
 	listed("claim dropped", &["room"]).await;
 }
 
@@ -228,22 +260,7 @@ async fn falls_through(version: &str) {
 	let relay = produce_origin(2);
 	let viewer = produce_origin(3);
 	let claim = source.claim("", origin::RouteOptions::default()).unwrap();
-	let _serving = kio::clock::sim::spawn(async move {
-		let mut served = Vec::new();
-		while let Some(request) = claim.requested().await {
-			let broadcast = moq_net::broadcast::Info::new().produce();
-			let track = broadcast
-				.create_track(
-					"video",
-					track::Info::default().with_timescale(moq_net::Timescale::MILLI),
-				)
-				.unwrap();
-			let group = track.append_next(b"claimed".to_vec()).unwrap();
-			group.finish().unwrap();
-			request.serve(&broadcast);
-			served.push((broadcast, track));
-		}
-	});
+	let _serving = serve(claim);
 	let nested = vec![Path::new("room").unwrap(), Path::new("room/a/b").unwrap()];
 	let exact = source.scope_exact("", &nested).unwrap();
 	let _room = publish(&exact, "room");

@@ -882,6 +882,87 @@ fn a_claim_taken_over_at_one_exact_path_stays_at_the_one_beneath() {
 	}
 }
 
+/// The same for a claim of the path itself, kept beneath it by another handle of its identity, at
+/// whichever epoch each is.
+#[test]
+fn a_claim_taken_over_at_its_own_path_stays_at_the_one_beneath() {
+	for early in [false, true] {
+		for (above, below) in [(0, 0), (1, 0), (0, 1)] {
+			let origin = Hop::new(1).unwrap().produce();
+			let identity = Identity::random();
+			let info = |epoch| origin::RouteInfo::new().with_identity(identity.clone(), epoch);
+			let _room = origin.announce("room", info(above)).unwrap();
+			let beneath = origin.scope("", &prefixes(&["room/a/b"])).unwrap();
+			let _beneath = beneath.announce("room", info(below)).unwrap();
+			if early {
+				origin.route_node();
+			}
+			let _taken = origin.route("room", origin::RouteOptions::default()).unwrap();
+			origin.route_node();
+			let shown = presented(origin.consume(), "");
+			assert!(
+				shown.contains(&("room/a/b".to_string(), 2)),
+				"early {early}, epochs {above} and {below}: {shown:?}"
+			);
+		}
+	}
+}
+
+/// A claim its publisher ends is ended at once, though another handle of its identity still has
+/// one filed beneath it: only another route taking the path makes it lost.
+#[test]
+fn a_claim_its_publisher_ends_never_waits_for_one_beneath() {
+	let origin = Hop::new(1).unwrap().produce();
+	let info = origin::RouteInfo::new().with_identity(Identity::random(), 0);
+	let room = origin.announce("room", info.clone()).unwrap();
+	let beneath = origin.scope("", &prefixes(&["room/a/b"])).unwrap();
+	let _beneath = beneath.announce("room", info).unwrap();
+	origin.route_node();
+	drop(room);
+	origin.route_node();
+	let shown = presented(origin.consume(), "");
+	assert!(!shown.iter().any(|(path, _)| path == "room"), "{shown:?}");
+}
+
+/// A claim another route takes a path from ends there at once, rather than waiting out the
+/// debounce of a lost one, unless it was filed beneath that path and still stands there.
+#[test]
+fn a_claim_taken_over_ends_at_once_with_nothing_filed_beneath() {
+	let shown = |origin: &origin::Producer| {
+		origin.route_node();
+		presented(origin.consume(), "")
+	};
+	let at = |path: &str, above| (path.to_string(), above);
+
+	// Filed beside the path taken, not beneath it.
+	let origin = Hop::new(1).unwrap().produce();
+	let exact = origin.scope_exact("", &[path("lobby"), path("room")]).unwrap();
+	let _claim = exact.announce("", origin::RouteInfo::new()).unwrap();
+	assert_eq!(shown(&origin), [at("lobby", 1), at("room", 1)]);
+	let _room = origin.route("room", origin::RouteOptions::default()).unwrap();
+	assert_eq!(shown(&origin), [at("lobby", 1), at("room", 0)]);
+
+	// Filed beneath it once, but taken from there before.
+	let origin = Hop::new(1).unwrap().produce();
+	let exact = origin.scope_exact("", &[path("room"), path("room/a/b")]).unwrap();
+	let _claim = exact.announce("", origin::RouteInfo::new()).unwrap();
+	assert_eq!(shown(&origin), [at("room", 1), at("room/a/b", 3)]);
+	let _beneath = origin.route("room/a/b", origin::RouteOptions::default()).unwrap();
+	assert_eq!(shown(&origin), [at("room", 1), at("room/a/b", 0)]);
+	let _room = origin.route("room", origin::RouteOptions::default()).unwrap();
+	assert_eq!(shown(&origin), [at("room", 0), at("room/a/b", 0)]);
+
+	// A claim of its own beneath it, which an end at the path never reaches.
+	let origin = Hop::new(1).unwrap().produce();
+	let info = origin::RouteInfo::new().with_identity(Identity::random(), 0);
+	let wide = origin.scope("", &prefixes(&["room"])).unwrap();
+	let _claim = wide.announce("", info.clone()).unwrap();
+	let _own = origin.announce("room/a/b", info).unwrap();
+	assert_eq!(shown(&origin), [at("room", 1), at("room/a/b", 0)]);
+	let _room = origin.route("room", origin::RouteOptions::default()).unwrap();
+	assert_eq!(shown(&origin), [at("room", 0), at("room/a/b", 0)]);
+}
+
 /// A producer granted `a/b` that claims `a` is shown at `a/b`, one segment above it, and only
 /// within `a/b`: a peer asking beside it is shown nothing a request would fail Unroutable on.
 #[test]
