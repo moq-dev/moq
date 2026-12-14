@@ -2670,6 +2670,9 @@ mod tests {
 		config.backend = moq_video::encode::Backend::Software;
 		config.join = Duration::from_secs(4);
 		let mut encoder = moq_video::encode::Encoder::new(&config).unwrap();
+		// All pictures land together. Opening the decoder can advance paused
+		// time, but the schedule is anchored to the cache arrival.
+		let landed = Instant::now();
 		for index in 0..=60 {
 			let surface = moq_video::Surface::rgba(&vec![128; 64 * 64 * 4], moq_video::Size::new(64, 64)).unwrap();
 			let frame = moq_video::Frame::new(moq_net::Timestamp::from_millis(index * 33).unwrap(), surface);
@@ -2709,7 +2712,7 @@ mod tests {
 		let track = moq_mux::container::Consumer::new(subscriber, Wire::try_from(&catalog).unwrap());
 		let recorder = Recorder::default();
 		let media = media(&origin, delay, recorder.clone());
-		let now = Instant::now();
+		let clock = media.presentation.consume();
 		let last = moq_net::Timestamp::from_millis(60 * 33).unwrap();
 		let task = tokio::spawn(
 			Video {
@@ -2724,20 +2727,16 @@ mod tests {
 			}
 			.run(track, decoder),
 		);
-		loop {
-			tokio::task::yield_now().await;
-			if media.video.lock().unwrap().len() == 30
-				|| media.presentation.due(last) == Some(now.saturating_add(delay))
-			{
-				break;
-			}
+		let mut schedule = clock.schedule();
+		while schedule.due(last) != Some(landed.saturating_add(delay)) {
+			schedule = clock.changed(schedule).await;
 		}
-		let due = media.presentation.due(last);
+		let due = schedule.due(last);
 		task.abort();
 		let _ = task.await;
 		assert_eq!(
 			due,
-			Some(now.saturating_add(delay)),
+			Some(landed.saturating_add(delay)),
 			"the decoder did not observe the live edge"
 		);
 		assert!(recorder.present(&media).is_none(), "nothing is due before its delay");
