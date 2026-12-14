@@ -15817,7 +15817,12 @@ rec {
         crateName = "kodecs-srt";
         version = "0.5.0";
         edition = "2024";
-        sha256 = "023986cpansik4drwg3ss1yx9v2g90nrrxqhd8b6d9xdq2brbg3h";
+        workspace_member = null;
+        src = pkgs.fetchgit {
+          url = "https://github.com/moq-dev/kodecs";
+          rev = "9b504206ee12c10a20f43efd3e5c26f11ccb7e18";
+          sha256 = "0jbv09isqqvzyfk0r0j3856zsw0jjfg0cjhmbvpig84ak51076z6";
+        };
         libName = "kodecs_srt";
         authors = [
           "Luke Curley <kixelated@gmail.com>"

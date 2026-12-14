@@ -339,3 +339,6 @@ strip = "none"
 [profile.release-with-debug.package.moq-ffi]
 strip = "none"
 
+# Until kodecs-srt 0.5.1 (moq-dev/kodecs#344) publishes moq-dev/kodecs#225; drop before landing.
+[patch.crates-io]
+kodecs-srt = { git = "https://github.com/moq-dev/kodecs", rev = "9b504206ee12c10a20f43efd3e5c26f11ccb7e18" }
