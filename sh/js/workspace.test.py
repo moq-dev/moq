@@ -84,7 +84,6 @@ class SelectionTest(unittest.TestCase):
                 GITHUB_ACTIONS="true",
                 PATH=f"{tools}:{os.environ['PATH']}",
                 ALLOW_HOST_TOOLCHAIN="1",
-                DEV_SHELL_QUEST=str(tools / "quest"),
                 SELECT_CALLS=str(calls),
             )
         for script in ("shell.sh", "large-files.sh", "text.sh"):

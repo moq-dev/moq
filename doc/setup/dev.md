@@ -61,9 +61,8 @@ bindings, and the repository lints over every file run as the tasks
 through `quest test`, which skips a task or JS package whose inputs match a pass
 recorded on this host. `CHECK_RERUN=1 just check` runs them anyway.
 
-Repository gates and quest checks use the dev shell’s quest executable through
-`sh/quest.sh`, reporting its path. Enter this checkout’s dev shell to use its pin. Use
-`bash sh/quest.sh review --base origin/main` for a local review with that build,
+Repository gates and checks use `quest` on `PATH`. Install [Quest](https://github.com/kixel-ai/quest/blob/main/SETUP.md) before entering the dev shell. Use
+`bash sh/quest.sh review --base origin/main` for a local review,
 or `bash sh/quest.sh gate COMMAND [ARGS...]` to admit a standalone build.
 Outside the dev shell, explicit host toolchains (`ALLOW_HOST_TOOLCHAIN=1`, or Windows without Nix)
 report the selected quest executable and version alongside the repository pin;
