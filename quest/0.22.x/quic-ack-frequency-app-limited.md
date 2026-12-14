@@ -20,8 +20,4 @@ At 200 ms all misses came from the first 667 ms of writes, with no loss. From th
 
 Check the benefit on live traffic. Chromium 156.0.8078.4 advertised no `min_ack_delay` in 15 sent parameter records across six NetLogs, so it cannot receive these requests. In the ungated loopback test with 64 native viewers, the relay received 3932.6 to 3839.9 ACKs/s at 8 Mbit/s each and 1924.7 to 1920.4 at 2 Mbit/s. At the lower rate batching already yields about one ACK per frame.
 
-## Waiting
-
-- Maintainer: How should kuic reduce ACKs on application-limited streams while preserving the initial feedback that long paths need?
-  - Defer the first request through initial window growth, then use sustained application-limited delivery to permit adaptation (Recommended) - verify the cold-start deadlines and probe response before changing the gate
-  - Keep Startup dense throughout - avoids changing discovery and gives up savings on sustained application-limited transfers
+Decided 2026-12-13 (maintainer, `/quest-run`): ✅ defer the first `ACK_FREQUENCY` request through initial window growth, then use sustained application-limited delivery to permit adaptation, verifying cold-start deadlines and probe response before changing the gate (rejected: keeping Startup dense throughout).
