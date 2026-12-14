@@ -1,7 +1,7 @@
 # Migrating moq-relay
 
 How to update your code, invocation, and config for each breaking change, newest first.
-Rolling a cluster across a release also follows the [upgrade guide](https://moq.dev/setup/upgrade).
+Rolling a cluster across a release also follows the [upgrade guide](https://doc.moq.dev/setup/upgrade).
 
 ## 0.17 -> 0.22
 
@@ -394,7 +394,7 @@ Environment variables follow the flag (`MOQ_SERVER_BIND` is `MOQ_LISTEN`), and a
 
 The relay asks an auth server per session (`--auth-url`) or applies a static grant (`--auth-public`); exactly one is required.
 `--auth-key`, `--auth-key-dir`, `--auth-api`, `--auth-api-mode`, `--auth-public-api`, `--auth-domain`, `--auth-mtls-tier`, and `--auth-tls-*` are gone: run `moq auth serve --key-dir ...` beside the relay and point `--auth-url` at it.
-The flag-by-flag mapping is in [Migrating from the relay flags](https://moq.dev/bin/relay/auth#migrating-from-the-relay-flags).
+The flag-by-flag mapping is in [Migrating from the relay flags](https://doc.moq.dev/bin/relay/auth#migrating-from-the-relay-flags).
 A verified client certificate admits nothing on its own; the auth server grants it.
 
 ```bash

@@ -257,8 +257,8 @@ impl Config {
 
 /// Server for accepting MoQ connections.
 ///
-/// Accepts QUIC (and optionally WebSocket), plus plaintext qmux over TCP
-/// (`--listen-tcp-bind`) and Unix sockets (`--listen-unix-bind`). Create via
+/// Accepts QUIC and optionally WebSocket, plus QMux over TCP (`--listen-tcp-bind`,
+/// with TLS if `--listen-tcp-tls` is set) or plaintext Unix sockets (`--listen-unix-bind`). Create via
 /// [`crate::listen::Config::init`] or [`Config::init`].
 pub struct Server {
 	admission: kuic_sock::admission::Admission,
@@ -704,8 +704,8 @@ pub struct Listener {
 }
 
 impl Listener {
-	/// Returns the next partially established session, across every configured
-	/// transport (QUIC, WebSocket, and plaintext qmux over TCP/Unix).
+	/// Returns the next partially established session across all transports
+	/// configured on the [`Server`].
 	///
 	/// This returns a [Request] instead of a session so the connection can be
 	/// rejected early on an invalid path or missing auth. Call [Request::ok] or

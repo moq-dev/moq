@@ -190,7 +190,7 @@ export default {
 		}
 
 		if (!key) {
-			return new Response("MoQ Nix binary cache. See https://moq.dev/setup/install for usage.\n", {
+			return new Response("MoQ Nix binary cache. See https://doc.moq.dev/setup/install for usage.\n", {
 				headers: { "Content-Type": "text/plain; charset=utf-8" },
 			});
 		}
