@@ -796,6 +796,7 @@ class OriginState {
 				ref: entry.ref,
 				route: entry.route.peek(),
 				exact: false,
+				limited: entry.scope.exact !== undefined,
 				lost: () => entry.lost,
 			});
 		}

@@ -11139,6 +11139,30 @@ async fn scope_exact_broadcast_leaves_a_listing_rooted_beneath_it_to_a_broader_c
 	}
 }
 
+/// The same beneath an exact path for the claim of its handle: it serves nothing there, so a
+/// listing rooted there presents a broader claim, or nothing.
+#[kio::test]
+async fn scope_exact_claim_leaves_a_listing_rooted_beneath_it_to_a_broader_claim() {
+	for broader in [true, false] {
+		let producer = origin(1).produce();
+		let claim = broader.then(|| producer.claim("", RouteOptions::default()).unwrap());
+		let exact = producer.scope_exact("", &exact_paths(&["room", "room/a/b"])).unwrap();
+		let _own = exact.claim("", RouteOptions::default()).unwrap();
+		let rooted = producer.consume().scope("room/a/x", &Prefixes::all()).unwrap();
+		let mut routes = rooted.covering().routes();
+		match claim {
+			Some(claim) => {
+				let event = routes.expect_next().await;
+				assert_eq!(*event.announce.route.identity(), claim.identity());
+			}
+			None => {
+				let next = kio::clock::timeout(Duration::from_secs(1), routes.next()).await;
+				assert!(next.is_err(), "{next:?}");
+			}
+		}
+	}
+}
+
 /// A producer limited to exact paths publishes only at them, and a claim it makes serves only
 /// them, wherever it is filed.
 #[kio::test]

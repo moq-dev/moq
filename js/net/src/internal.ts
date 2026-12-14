@@ -100,8 +100,8 @@ export function hiddenBelow(prefix: Path.Valid, path: Path.Valid): boolean {
 }
 
 /**
- * Those of the `candidates` filed at `path` that claim `at`, a path at or beneath it: a broadcast
- * whose handle is limited to exact paths claims nothing beneath its own.
+ * Those of the `candidates` filed at `path` that claim `at`, a path at or beneath it: one whose
+ * handle is limited to exact paths claims nothing beneath where it is filed.
  */
 export function claiming<T extends Advertised>(
 	candidates: readonly T[],
