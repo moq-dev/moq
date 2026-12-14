@@ -3165,8 +3165,14 @@ impl InitRead {
 	reason = "one per segment request, and the reading variant is the working state"
 )]
 enum Span {
-	Subscribing { pending: moq_net::track::Subscribing },
-	Reading(moq_net::track::Ordered),
+	Subscribing {
+		pending: moq_net::track::Subscribing,
+	},
+	Reading {
+		ordered: moq_net::track::Ordered,
+		// One budget covers both skipped items and consecutive groups read by Fetch.
+		budget: kio::coop::Budget,
+	},
 }
 
 impl Span {
@@ -3185,15 +3191,19 @@ impl Span {
 		if let Self::Subscribing { pending } = self {
 			match ready!(pending.poll_ok(waiter)) {
 				Ok(subscriber) => {
-					*self = Self::Reading(subscriber.ordered());
+					*self = Self::Reading {
+						ordered: subscriber.ordered(),
+						budget: kio::coop::Budget::new(32),
+					};
 				}
 				Err(err) => return Poll::Ready(unservable(err)),
 			}
 		}
-		let Self::Reading(ordered) = self else {
+		let Self::Reading { ordered, budget } = self else {
 			unreachable!("subscribed above");
 		};
 		loop {
+			ready!(budget.poll_yield(waiter));
 			let item = match ready!(ordered.poll_next_item(waiter)) {
 				Ok(item) => item,
 				Err(err) => return Poll::Ready(unservable(err)),
@@ -3430,6 +3440,9 @@ fn net_errors(err: &moq_mux::Error) -> impl Iterator<Item = &moq_net::Error> {
 	std::iter::successors(Some(err as &(dyn std::error::Error + 'static)), |err| err.source())
 		.filter_map(|err| err.downcast_ref::<moq_net::Error>())
 }
+#[cfg(test)]
+mod test;
+
 #[cfg(test)]
 mod tests {
 	use super::*;
