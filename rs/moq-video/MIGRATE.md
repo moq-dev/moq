@@ -62,7 +62,7 @@ while let Some(encoded) = encoder.receive()? { /* .. */ }
 
 ### `decode::Options::max_age` is `delay` ([#4917](https://github.com/moq-dev/moq/pull/4917), [#7311](https://github.com/moq-dev/moq/pull/7311))
 
-`decode::Options::max_age: Duration` is `delay: decode::Delay` (`moq_mux::container::Delay`). Replace `max_age: d` with `delay: Delay { min: Some(playout), max: Some(d) }`: `min` floors the estimated playout delay (set `estimate = false` to fix it), and `max` (`None` for no limit) is the old max age. `decode::Consumer::max_delay()` and `set_max_delay()` read and move it while reading.
+`decode::Options::max_age: Duration` is `delay: decode::Delay` (`moq_mux::container::Delay`). Replace `max_age: d` with `delay: Delay { min: Some(playout), max: Some(d) }`: `min` is your playout delay, where a cold join starts, and `max` (`None` for no limit) is the old max age. `decode::Consumer::max_delay()` and `set_max_delay()` read and move it while reading.
 
 ### Decoded reads carry gaps and encoder ends ([#6475](https://github.com/moq-dev/moq/pull/6475))
 
