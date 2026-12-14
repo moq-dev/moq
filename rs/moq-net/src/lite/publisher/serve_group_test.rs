@@ -6859,6 +6859,28 @@ async fn the_start_names_past_the_upstream_dropped_range() {
 	}
 }
 
+/// An explicit start can release a drop without a group, but only once the feed answers.
+#[kio::test]
+async fn held_drops_wait_for_the_feed_start() {
+	for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
+		let mut track = track_producer("test");
+		track.request_start(Some(1)).unwrap();
+		let bounds = Bounds::new(&[lite::Range::span(Some(1), 0, None, None)], None);
+		let subscriber = track.subscribe(bounds.groups());
+		let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
+		asked(&mut run, &bounds.ranges);
+		track.drop_groups(1..3);
+		settle_run(&mut run, &mut writer).await;
+		assert_eq!(run.answer.resolved(), None, "{version}");
+		assert!(drops(&mut writer, &log, version).await.is_empty());
+
+		track.start_resolved(1).unwrap();
+		settle_run(&mut run, &mut writer).await;
+		assert_eq!(run.answer.resolved(), Some(1), "{version}");
+		assert_eq!(drops(&mut writer, &log, version).await, [(1, 2)], "{version}");
+	}
+}
+
 /// A range given up before the start resolves, but above it, is still named promptly.
 #[kio::test]
 async fn a_range_skipped_above_the_start_is_dropped() {

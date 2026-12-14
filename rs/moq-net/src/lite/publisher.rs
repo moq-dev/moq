@@ -5708,7 +5708,7 @@ impl TrackRun {
 						match final_key(fin) {
 							0 => self.answer_empty(),
 							fin => {
-								self.resolve_held(fin, writer)?;
+								self.resolve_held(Some(fin), writer)?;
 								answered = true;
 							}
 						}
@@ -5752,9 +5752,28 @@ impl TrackRun {
 		// its start: answer it now, with the drops held for that start, so the subscriber
 		// learns every group's fate without a FIN.
 		if self.unservable() {
-			self.resolve_held(self.floor, writer)?;
+			self.resolve_held(Some(self.floor), writer)?;
 			// No group can resolve a range still waiting either.
 			self.report_started(true, writer, waiter)?;
+			return Poll::Ready(Ok(ControlFlow::Continue(())));
+		}
+		// An open track may have only drops. Once the feed and edge are known, name
+		// them after a proven start, without waiting for a group that may never come.
+		let held = match &self.answer {
+			Answer::Single(Single::Waiting {
+				first: None, skipped, ..
+			})
+			| Answer::Ranges(Ranges {
+				delivery: Delivery::Unresolved { served: None, skipped },
+				..
+			}) => !skipped.is_empty(),
+			_ => false,
+		};
+		if held
+			&& self.track.poll_start(waiter).is_ready()
+			&& self.largest(waiter) != lite::Edge::Unknown
+			&& self.resolve_held(None, writer)?
+		{
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
 		// One-shot bounded SUBSCRIBE (subscriber already FINed): close cleanly once every
@@ -6268,16 +6287,19 @@ impl TrackRun {
 	}
 
 	/// Resolve a start no group resolved: the lowest range start the cursor resolves, or
-	/// `none` when no range starts anywhere, never above a group lite-07 already served while
-	/// delivery was unresolved, as [`Self::start`] does.
+	/// the explicit pre-07 floor. Without either, wait unless the caller supplies a fallback.
+	/// As in [`Self::start`], never start above a group lite-07 already served.
 	fn resolve_held(
 		&mut self,
-		none: u64,
+		fallback: Option<u64>,
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
-	) -> Result<(), Error> {
+	) -> Result<bool, Error> {
 		let start = match self.ctx.version.has_ranges() {
 			true => self.starts(self.floor).into_iter().filter_map(|(_, start)| start).min(),
-			false => None,
+			false => self.requested.start(),
+		};
+		let Some(start) = start.or(fallback) else {
+			return Ok(false);
 		};
 		let served = match &self.answer {
 			Answer::Ranges(Ranges {
@@ -6286,8 +6308,8 @@ impl TrackRun {
 			}) => *served,
 			_ => None,
 		};
-		let start = start.unwrap_or(none);
-		self.resolve(served.map_or(start, |served| served.min(start)), writer)
+		self.resolve(served.map_or(start, |served| served.min(start)), writer)?;
+		Ok(true)
 	}
 
 	/// Lite-07, on a track known to have no group yet: answer each range starting at the oldest
@@ -6676,11 +6698,13 @@ impl CoverageBench {
 			})
 			.collect();
 		let bounds = Bounds::new(&wire, None);
-		let track = track::Producer::new(
+		let mut track = track::Producer::new(
 			Arc::new(crate::broadcast::Info::default()),
 			"bench",
 			track::Info::default(),
 		);
+		// Keep the feed start pending so partial coverage still exercises held drops.
+		track.request_start(Some(0)).unwrap();
 		let subscriber = track.subscribe(bounds.groups());
 		let steer = kio::Producer::new(Steer::default());
 		let ctx = Subscription {

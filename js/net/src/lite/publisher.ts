@@ -1883,24 +1883,8 @@ export class Publisher {
 			return start;
 		};
 
-		// Resolve delivery at `from`, `position` the newest this hop saw, then name the groups given up
-		// above it while it was held back. Before lite-07 the one start answers the subscription. On
-		// lite-07 each of the SUBSCRIBE's ranges resolved there is answered now; one still waiting, or
-		// one following the live edge before this hop knows where it is, is answered later by
-		// `reportStarted`, and the drops given up meanwhile wait for the first answer. The only way out
-		// of an unresolved answer, so none leaves its held drops unsent. Mirrors the Rust
-		// `TrackRun::resolve`.
-		const resolveStart = async (from: bigint, position: track.Position | undefined): Promise<boolean> => {
-			if (answer.kind === "waiting") {
-				const { skipped } = answer;
-				answer = { kind: "started", from };
-				if (!(await sendStart(new SubscribeStart({ id: 0n, start: from, largest: "unknown" })))) return false;
-				return nameSkipped(from, skipped);
-			}
-			if (answer.kind !== "unresolved") throw new Error(`delivery resolves once, not when ${answer.kind}`);
-			const { skipped } = answer;
-			answer = { kind: "withheld", from, held: [] };
-			const largest = edge(position);
+		// The initial ranges this hop can answer at a delivery start, as in TrackRun::starts.
+		const starts = function* (from: bigint, largest: Edge) {
 			const ids = [...unstarted.keys()].filter((id) => id < initial && controls.holds(id));
 			const resolution = hooks.servingResolvedKeys(track, ids);
 			// A range reaching back to the oldest group, on a copy placing each range as its upstream
@@ -1920,8 +1904,30 @@ export class Publisher {
 				const start = joins
 					? hooks.joinStart(track, range.start, NO_MAX_DELAY)
 					: historyStart(ask, range, from);
+				yield { id, at: range.end === undefined || range.end > start ? start : undefined };
+			}
+		};
+
+		// Resolve delivery at `from`, `position` the newest this hop saw, then name the groups given up
+		// above it while it was held back. Before lite-07 the one start answers the subscription. On
+		// lite-07 each of the SUBSCRIBE's ranges resolved there is answered now; one still waiting, or
+		// one following the live edge before this hop knows where it is, is answered later by
+		// `reportStarted`, and the drops given up meanwhile wait for the first answer. The only way out
+		// of an unresolved answer, so none leaves its held drops unsent. Mirrors the Rust
+		// `TrackRun::resolve`.
+		const resolveStart = async (from: bigint, position: track.Position | undefined): Promise<boolean> => {
+			if (answer.kind === "waiting") {
+				const { skipped } = answer;
+				answer = { kind: "started", from };
+				if (!(await sendStart(new SubscribeStart({ id: 0n, start: from, largest: "unknown" })))) return false;
+				return nameSkipped(from, skipped);
+			}
+			if (answer.kind !== "unresolved") throw new Error(`delivery resolves once, not when ${answer.kind}`);
+			const { skipped } = answer;
+			answer = { kind: "withheld", from, held: [] };
+			const largest = edge(position);
+			for (const { id, at } of starts(from, largest)) {
 				unstarted.delete(id);
-				const at = range.end === undefined || range.end > start ? start : undefined;
 				if (at !== undefined) lowerFrom(at);
 				if (!(await sendStart(new SubscribeStart({ id, start: at, largest })))) return false;
 			}
@@ -2505,6 +2511,26 @@ export class Publisher {
 							const empty = await resolveEmpty();
 							if (empty === false) return false;
 							if (empty) continue;
+						}
+						// An open track may have only drops. Wait for the feed, edge and a proven
+						// start before naming them, even on a relay with drops already cached.
+						if (
+							((answer.kind === "unresolved" && answer.served === undefined) ||
+								(answer.kind === "waiting" && bounds.startGroup !== undefined)) &&
+							answer.skipped.size > 0 &&
+							hooks.sourceStart(track) !== "pending" &&
+							edge(largest) !== "unknown"
+						) {
+							let from = answer.kind === "waiting" ? bounds.startGroup : undefined;
+							if (answer.kind === "unresolved") {
+								for (const { at } of starts(floor, edge(largest))) {
+									if (at !== undefined) from = min(from ?? at, at);
+								}
+							}
+							if (from !== undefined) {
+								if (!(await resolveStart(from, largest))) return false;
+								continue;
+							}
 						}
 						// Lite-07 SUBSCRIBE + FIN: once every bounded range is resolved,
 						// accounted for, and every group stream has finished, close cleanly.

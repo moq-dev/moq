@@ -1129,17 +1129,6 @@ mod parity {
 				join: None,
 			};
 			let grouped = (before.iter()).any(|step| matches!(step, Step::Append(_) | Step::Create(_)));
-			// Known divergence: an open track whose only progress is its own drop, with a fill
-			// handler. Its own readers ask the history below the drop, but a cold copy's start
-			// stays pending, since the publisher resolves no `SUBSCRIBE_START` from a drop
-			// (moq-dev/moq#10214, quest/0.22.0/own-drop-subscribe-start.md).
-			let steps = || before.iter().chain(&after);
-			if !steps().any(|step| matches!(step, Step::Append(_) | Step::Create(_) | Step::Finish))
-				&& steps().any(|step| matches!(step, Step::DropGroups(..)))
-				&& steps().any(|step| matches!(step, Step::Drop | Step::Refuse | Step::Ignore))
-			{
-				return Vec::new();
-			}
 			let warm = self.warm;
 			// The warm reader reads the newest group, so it needs one.
 			if warm && !grouped {
