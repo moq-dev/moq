@@ -919,7 +919,7 @@ fn send_group(&self, _priority: i64) -> Option<Ungrouped> { None }
 
 ### Custom send streams mint offsets and reset at one ([#8739](https://github.com/moq-dev/moq/pull/8739), [#8845](https://github.com/moq-dev/moq/pull/8845), [#9565](https://github.com/moq-dev/moq/pull/9565))
 
-A `transport::poll::SendStream` implementation declares `type Offset` and implements `offset()`, the position just past every byte written, and the required `reset_at(&offset, code)`. Preserve the prefix when `reliable_reset()` is true. Otherwise a plain reset can go out immediately, and moq-lite-07 names the dropped group in `SUBSCRIBE_DROP`.
+A `transport::poll::SendStream` implementation declares `type Offset` and implements `offset()`, the position just past every byte written, and the required `reset_at(&offset, code)`: deliver every byte before `offset`, then reset (RESET\_STREAM\_AT), or hold a plain reset until those bytes are acknowledged. A transport that can do neither still keeps the bytes before `offset`: calling `reset` instead loses a moq-lite-07 group's header.
 `poll_acked(waiter, &offset)` reports when those bytes reached the peer; its default, for a transport that cannot see acknowledgments, is ready at once.
 A `transport::poll::Session` whose `reset_at` survives to the peer's reader (raw QUIC with RESET\_STREAM\_AT negotiated) returns `true` from `reliable_reset`, which defaults to `false`. A wrapper around another transport forwards both.
 `Boxable` also requires `Offset: Send + Sync`.
@@ -927,7 +927,7 @@ A `transport::poll::Session` whose `reset_at` survives to the peer's reader (raw
 ```rust
 type Offset = u64; // bytes written so far
 fn offset(&self) -> u64 { self.written }
-// Deliver the prefix before the error if the session promises reliable resets.
+// Deliver every byte before `offset`, then reset: never a plain `reset` that drops them.
 fn reset_at(&mut self, offset: &u64, code: u32) { ... }
 ```
 
