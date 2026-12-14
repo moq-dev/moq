@@ -549,7 +549,7 @@ class TokenWatch(_Stream[TokenStatus]):
         return TokenStatus._from_ffi(self._inner.status())
 
     async def changed(self) -> TokenStatus:
-        """Wait for the next change since creation or the previous change. Refusals arrive as values."""
+        """Wait for a change since creation, iteration start or the previous change. Refusals arrive as values."""
         return TokenStatus._from_ffi(await self._inner.changed())
 
     async def _next(self) -> TokenStatus | None:

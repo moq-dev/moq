@@ -311,8 +311,13 @@ func (w *TokenWatch) Status() TokenStatus {
 	return tokenStatusFromFFI(w.inner.Status())
 }
 
-// Changed waits for a change since creation or the previous change. A refusal
-// arrives in the status. Cancelling ctx ends only this call.
+// Read starts a change loop with the current status, consuming changes up to this snapshot.
+func (w *TokenWatch) Read() TokenStatus {
+	return tokenStatusFromFFI(w.inner.Read())
+}
+
+// Changed waits for a change since creation, Read or the previous change.
+// A refusal arrives in the status. Cancelling ctx ends only this call.
 func (w *TokenWatch) Changed(ctx context.Context) (TokenStatus, error) {
 	status, err := bridge.Call(ctx, nil, w.inner.Changed)
 	return tokenStatusFromFFI(status), err

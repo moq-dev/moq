@@ -103,6 +103,10 @@ func TestSessionAuthReadsTheGrant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	late, err := tokens.Watch("extra")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got := extra.Status(); got.Verdict != (moq.TokenVerdictPending{}) || got.Grant != nil {
 		t.Fatalf("unconfigured token = %+v", got)
 	}
@@ -129,13 +133,13 @@ func TestSessionAuthReadsTheGrant(t *testing.T) {
 	if got := grants.Grant(); got == nil || !reflect.DeepEqual(*got, everything) {
 		t.Fatalf("grant after a refusal = %+v", got)
 	}
-	idle, err := tokens.Watch("idle")
-	if err != nil {
-		t.Fatal(err)
+	// Start the loop after the answer. Changed must not repeat that refusal.
+	if _, ok := late.Read().Verdict.(moq.TokenVerdictRefused); !ok {
+		t.Fatal("expected the current refusal")
 	}
 	client.Session().Cancel(0)
-	if _, err := idle.Changed(ctx); !errors.Is(err, moq.ErrClosed) {
-		t.Fatalf("closed watch: %v", err)
+	if got, err := late.Changed(ctx); !errors.Is(err, moq.ErrClosed) {
+		t.Fatalf("closed watch: %+v, %v", got, err)
 	}
 }
 
