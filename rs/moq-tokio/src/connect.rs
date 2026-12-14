@@ -773,7 +773,7 @@ pub struct Target {
 	pub(crate) connect: Option<Url>,
 }
 
-/// Prints each URL as its [`Endpoint`]: binaries trace their whole parsed config, and
+/// Prints each URL as only its scheme, host, and port: binaries trace their whole parsed config, and
 /// a dial URL carries credentials in its userinfo, path, and query.
 impl std::fmt::Debug for Target {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
