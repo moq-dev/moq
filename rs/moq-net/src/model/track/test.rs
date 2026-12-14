@@ -27180,6 +27180,76 @@ fn joiners_within_reach_share_one_flight() {
 	);
 }
 
+/// The fastest cursor releases the window once. A consumer pin replaces it, and
+/// demotion releases it even if a reader remains.
+#[test]
+#[cfg(feature = "async")]
+fn unread_window_follows_the_fastest_reader() {
+	let (pool, producer) = pooled(4 * 1024 * 1024);
+	let _requests = producer.requests().partial_groups();
+	let mut live = producer.append_next().unwrap();
+	let mut fast = live.consume();
+	let mut slow = fast.clone();
+	let fixed = pool.pinned();
+	write_numbered(&mut live, 0..2, None);
+	assert!(pool.pinned() >= fixed + 2 * numbered(0).len() as u64);
+	// Take a single frame without prefetching the second.
+	assert!(matches!(
+		fast.poll_next_frame(&kio::Waiter::noop()),
+		Poll::Ready(Ok(Some(_)))
+	));
+	let one = pool.pinned();
+	assert!(one >= fixed + numbered(1).len() as u64);
+	assert!(matches!(
+		slow.poll_next_frame(&kio::Waiter::noop()),
+		Poll::Ready(Ok(Some(_)))
+	));
+	assert_eq!(pool.pinned(), one);
+	live.handle().cache_mark(cache::Mark::Pinned, true);
+	assert_eq!(pool.pinned(), live.handle().cache_size());
+	live.handle().cache_mark(cache::Mark::Pinned, false);
+	assert_eq!(pool.pinned(), one);
+	assert_eq!(read_numbered(&mut fast), Some(1));
+	assert_eq!(pool.pinned(), fixed);
+	write_numbered(&mut live, 2..3, None);
+	let _next = producer.append_next().unwrap();
+	assert_eq!(pool.pinned(), fixed);
+}
+
+/// Only the last delivery to shed a canonical frame frees its payload.
+#[test]
+#[cfg(feature = "async")]
+fn shed_credits_canonical_payload_once() {
+	let (pool, producer) = pooled(4 * 1024 * 1024);
+	let mut live = producer.append_next().unwrap();
+
+	let handle = live.handle();
+	let content = handle.activate_content().unwrap().unwrap();
+	let empty = content.cost();
+	write_numbered(&mut live, 0..3, None);
+	let mut other = group::Producer::new(
+		group::Info { start: live.start },
+		Info::default(),
+		producer.state.read().cache.clone(),
+	);
+	other.handle().share_content(content.clone());
+	write_numbered(&mut other, 0..2, None);
+	let payload = numbered(0).len() as u64;
+	let before = pool.used();
+	let freed = other.handle().shed(payload, payload);
+	assert!(freed < payload);
+	assert_eq!(freed, before - pool.used());
+	let before = pool.used();
+	assert_eq!(handle.shed(payload - 1, payload), 0);
+	assert_eq!(pool.used(), before);
+	let freed = handle.shed(2 * payload, payload);
+	assert!(freed >= payload);
+	assert_eq!(freed, before - pool.used());
+	other.handle().shed_all();
+	handle.shed_all();
+	assert_eq!(content.cost(), empty, "the last release frees the weak index too");
+}
+
 /// A flight sheds its front under pool debt like the copy it replays, so a pool far
 /// smaller than one tail holds a live group and its flight near the pool.
 #[test]
@@ -27202,13 +27272,14 @@ fn pool_debt_sheds_a_flight() {
 	let mut live = producer.append_next().unwrap();
 	let mut late = live.consume();
 	// Past the live tail: what the late reader has yet to take within a pacing window stays
-	// under pool debt, but not the front a writer that never paced left past it, nor the
-	// warm head once that window alone overflows the pool.
+	// under pool debt, but not the front a writer that never paced left past it, and the
+	// warm head survives even when the window alone overflows the pool.
 	for index in 0..3_000 {
 		live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(index)))
 			.unwrap();
 	}
-	let warm = read_front(&mut late);
+	assert!(pool.pinned() > POOL, "unread window: {}", pool.pinned());
+	let warm = read_warm(&mut late);
 	let mut flight = asked(&requests)
 		.expect("a flight")
 		.accept(0, None)
@@ -27226,6 +27297,8 @@ fn pool_debt_sheds_a_flight() {
 			assert!(pool.used() < 2 * POOL, "frame {index}: {} bytes held", pool.used());
 		}
 	}
+	assert!(pool.used().abs_diff(POOL) < group::WARM, "{} bytes held", pool.used());
+	assert_eq!(live.handle().warm(), warm as usize);
 }
 
 /// A reader waiting on the flight it asked for still goes stale: its budget gives up on

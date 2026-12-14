@@ -531,12 +531,20 @@ struct Identity {
 	key: group::ContentKey,
 }
 
+impl FrameContent {
+	fn forget(&mut self, original: *const Self) -> u64 {
+		let Some(identity) = self.identity.take() else { return 0 };
+		let charge = self.bill.get().map_or(0, cache::Extra::size);
+		identity
+			.owner
+			.forget_frame(identity.key, |row| row.0.as_ptr() == original, charge);
+		charge
+	}
+}
+
 impl Drop for FrameContent {
 	fn drop(&mut self) {
-		if let Some(identity) = self.identity.get() {
-			let charge = self.bill.get().map_or(0, cache::Extra::size);
-			identity.owner.forget_frame(identity.key, |row| row.is(self), charge);
-		}
+		self.forget(std::ptr::from_ref(self));
 	}
 }
 
@@ -550,13 +558,20 @@ impl SharedWeak {
 	pub(super) fn upgrade(&self) -> Option<Shared> {
 		self.0.upgrade().map(Shared)
 	}
-	/// Whether this is a handle on `content`.
-	fn is(&self, content: &FrameContent) -> bool {
-		std::ptr::eq(self.0.as_ptr(), content)
-	}
 }
 
 impl Shared {
+	/// Credit a shed only if this delivery actually released the canonical bill.
+	pub(super) fn release(self) -> u64 {
+		// into_inner moves the frame. Keep the original allocation alive and remove
+		// its row here, since Drop can no longer identify it by its address.
+		let original = self.downgrade();
+		let Some(mut frame) = Arc::into_inner(self.0) else {
+			return 0;
+		};
+		frame.forget(original.0.as_ptr())
+	}
+
 	pub(super) fn from_payload(payload: Payload) -> Self {
 		let size = payload.len();
 		Self(Arc::new(FrameContent {

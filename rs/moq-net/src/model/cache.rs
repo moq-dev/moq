@@ -355,7 +355,8 @@ impl Pool {
 	}
 
 	/// The part of [`Self::used`] pressure never evicts while its tracks live: every live
-	/// track's newest group, the spare encoders, floors while they are protected, and
+	/// track's fixed edge costs, finished non-reflyable edges, unread reflyable windows,
+	/// spare encoders, floors while they are protected, and
 	/// consumer [`Pin`]s.
 	pub fn pinned(&self) -> u64 {
 		match self.floors_fit() {
@@ -1381,9 +1382,13 @@ pub(super) struct Report {
 }
 
 impl Report {
+	pub(super) fn update(&self, change: impl FnOnce(&mut Window)) {
+		self.footprint.update_window(&self.track, change);
+	}
+
 	/// A reader took a frame the group still holds.
 	pub(super) fn took(&self) {
-		if self.footprint.slot() {
+		if self.track.edges.bounded() && self.footprint.slot() {
 			self.track.took();
 		}
 	}
@@ -1401,7 +1406,7 @@ impl Report {
 /// Gross bytes a track writes before a frame write settles its eviction debt itself,
 /// so a track appending frames to open groups (never inserting another group) still
 /// pays. Coarse: the cost is one track-state lock per threshold crossing.
-const WRITE_CHARGE_THRESHOLD: u64 = 256 * 1024;
+pub(super) const WRITE_CHARGE_THRESHOLD: u64 = 256 * 1024;
 
 /// Maximum cadence for write-driven expiry scans, in the pool's coarse ticks.
 ///
@@ -1805,7 +1810,7 @@ impl Track {
 	/// The live edge billed more: queue it again, at the age it had, if a reclaim took its
 	/// entry.
 	fn edge_grew(self: &Arc<Self>) {
-		if !self.queued.swap(true, Ordering::Relaxed) {
+		if self.edges.bounded() && !self.queued.swap(true, Ordering::Relaxed) {
 			self.edges.queue(self);
 		}
 	}
@@ -1934,17 +1939,20 @@ impl Track {
 		}
 	}
 
-	/// Charge a new group's fixed overhead, returning its [`Charge`].
-	/// How a group's reader progress reaches this track's session, `None` while it has no
-	/// live-edge budget to shed taken frames toward.
-	pub(super) fn report(self: &Arc<Self>, charge: &Charge) -> Option<Report> {
-		self.edges.budget.as_ref()?;
+	/// Observe reader progress only for session budgets or reflyable windows.
+	pub(super) fn report(self: &Arc<Self>, charge: &Charge, refly: bool) -> Option<Report> {
+		if refly {
+			charge.footprint.refly(self);
+		} else {
+			self.edges.budget.as_ref()?;
+		}
 		Some(Report {
 			track: self.clone(),
 			footprint: charge.footprint.clone(),
 		})
 	}
 
+	/// Charge a new group's fixed overhead, returning its [`Charge`].
 	pub(super) fn charge(self: &Arc<Self>) -> Charge {
 		self.pool.add(ENTRY_OVERHEAD);
 		self.written.fetch_add(ENTRY_OVERHEAD, Ordering::Relaxed);
@@ -1959,6 +1967,7 @@ impl Track {
 				content: AtomicU64::new(0),
 				fixed: AtomicU64::new(ENTRY_OVERHEAD),
 				slot: AtomicBool::new(false),
+				window: OnceLock::new(),
 			}),
 			content: 0,
 			whole: false,
@@ -2342,6 +2351,19 @@ impl Part {
 	}
 }
 
+/// Only the fastest reader advances the protected front. Serialize its progress with
+/// appends, cursor churn and mark changes, so racing updates cannot publish stale deltas.
+#[derive(Default)]
+pub(super) struct Window {
+	pub readers: usize,
+	released: u64,
+	pub written: u64,
+	pub front: u64,
+	billed: u64,
+	// A hold or floating floor already counts these bytes until the window takes them.
+	displaced: Option<Class>,
+}
+
 /// The bytes one cached group bills, across its [`Charge`] and the [`Extra`]s it hands out
 /// (shared content, inflated copies, codec state), and whether they are its track's live
 /// edge, which its session's [`Edges`] bill and the [`Pool`] pins.
@@ -2360,9 +2382,42 @@ pub(super) struct Footprint {
 	// Whether this copy is itself its track's cached live edge, not billed for a sibling that
 	// is. Atomic so a reader's progress can check it outside the group's lock.
 	slot: AtomicBool,
+	window: OnceLock<Box<Mutex<Window>>>,
 }
 
 impl Footprint {
+	fn update_window(&self, track: &Track, change: impl FnOnce(&mut Window)) {
+		let Some(window) = self.window.get() else { return };
+		let mut window = window.lock().unwrap_or_else(PoisonError::into_inner);
+		let was_reading = window.readers > 0;
+		change(&mut window);
+		if window.readers > 0 {
+			window.released = 0;
+		} else if was_reading {
+			window.released = window.billed;
+		}
+		let class = Part::Content.class(self.content.load(Ordering::Relaxed), track.edges.bounded());
+		let bytes = if self.slot() && window.readers > 0 && class != Class::Pinned {
+			window.written.saturating_sub(window.front).min(super::pace::AHEAD)
+		} else {
+			0
+		};
+		let displaced = (bytes > 0 && class != Class::Free).then_some(class);
+		if bytes != window.billed || displaced != window.displaced {
+			if let Some(old) = window.displaced {
+				track.pool.count(old, window.billed, true);
+			}
+			if let Some(new) = displaced {
+				track.pool.count(new, bytes, false);
+			}
+			track
+				.pool
+				.count(Class::Pinned, bytes.abs_diff(window.billed), bytes > window.billed);
+			window.billed = bytes;
+			window.displaced = displaced;
+		}
+	}
+
 	/// Whether this copy is itself its track's cached live edge.
 	fn slot(&self) -> bool {
 		self.slot.load(Ordering::Relaxed)
@@ -2419,9 +2474,10 @@ impl Footprint {
 		self.flag_part(track, Part::Content, FINAL, true);
 	}
 
-	/// A flight refills what this copy sheds, so its content is never pinned.
+	/// A flight refills what this copy sheds, so its content is pinned only within the unread window.
 	fn refly(&self, track: &Track) {
 		self.flag_part(track, Part::Content, REFLY, true);
+		self.window.get_or_init(Default::default);
 	}
 
 	fn promote(&self, track: &Track) {
@@ -2435,6 +2491,7 @@ impl Footprint {
 	/// Count every byte as `mark` says, or stop.
 	fn mark(&self, track: &Track, mark: Mark, on: bool) {
 		self.flag(track, mark.flag(), on);
+		self.update_window(track, |_| {});
 	}
 
 	/// Set or clear `flag` on both counts, moving their bytes between the session's edges and
@@ -2662,6 +2719,11 @@ impl Access {
 
 	/// Advance to `target` if it is newer, returning the previous stamp.
 	fn bump(&self, target: u64) -> u64 {
+		// Most frames share a tick. Avoid a write to the stamp readers share.
+		let current = self.get();
+		if current >= target {
+			return current;
+		}
 		// `fetch_max` keeps the stamp monotone, and its prior value makes the
 		// paired mean update exact even for back-to-back accesses.
 		self.stamp.fetch_max(target, Ordering::Relaxed)
@@ -2783,8 +2845,9 @@ impl Charge {
 	pub(super) fn leave_edge(&mut self) {
 		if let Some(track) = &self.track {
 			self.footprint.demote(track);
+			self.footprint.slot.store(false, Ordering::Relaxed);
+			self.footprint.update_window(track, |_| {});
 		}
-		self.footprint.slot.store(false, Ordering::Relaxed);
 	}
 
 	/// Bill the group, its extras included, to its session's [`Edges`] as its track's cached
@@ -2796,6 +2859,7 @@ impl Charge {
 		{
 			self.footprint.promote(track);
 			self.footprint.slot.store(true, Ordering::Relaxed);
+			self.footprint.update_window(track, |_| {});
 		}
 	}
 
@@ -2844,13 +2908,32 @@ impl Charge {
 		self.whole |= whole;
 	}
 
-	/// A flight refills what this copy sheds, as its track's handlers do for a plain group: its
-	/// content is evictable by tier even once it is a whole live edge, never pinned. Set as the
-	/// copy is created; a track gaining such a handler later leaves its older copies pinned.
-	pub(super) fn refly(&self) {
-		if let Some(track) = &self.track {
-			self.footprint.refly(track);
-		}
+	/// A window its last reader left becomes reclaimable all at once. Let the next
+	/// payment shed up to that much of this copy, but only toward actual pool excess.
+	pub(super) fn released_window(&self) -> u64 {
+		let Some(window) = self.footprint.window.get() else {
+			return 0;
+		};
+		let released = std::mem::take(&mut window.lock().unwrap_or_else(PoisonError::into_inner).released);
+		released.min(
+			self.track
+				.as_ref()
+				.and_then(|track| track.pool.excess())
+				.unwrap_or_default(),
+		)
+	}
+
+	/// Dropping a warm head cannot bring a window that alone exceeds capacity back under it.
+	pub(super) fn window_over_capacity(&self) -> bool {
+		self.track
+			.as_ref()
+			.and_then(|track| track.pool.capacity())
+			.is_some_and(|capacity| {
+				self.footprint
+					.window
+					.get()
+					.is_some_and(|window| window.lock().unwrap_or_else(PoisonError::into_inner).billed > capacity)
+			})
 	}
 
 	/// Whether this copy finished the whole group.
