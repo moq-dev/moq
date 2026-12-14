@@ -1259,6 +1259,7 @@ pub(crate) fn peer(identity: &moq_tokio::tls::PeerIdentity) -> Option<moq_auth::
 		let mut peer = moq_auth::Peer::new(identity.name().unwrap_or_else(|| fingerprint.clone()), fingerprint);
 		peer.chain = chain;
 		peer.expires = identity.expiry();
+		peer.serial = identity.serial();
 		peer.issuer = identity.issuer().unwrap_or_default();
 		peer
 	})

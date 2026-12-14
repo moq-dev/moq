@@ -1437,6 +1437,19 @@ async fn a_certificate_admits_only_what_the_server_grants() {
 			.expect("client init")
 			.with_reconnect(false)
 	};
+	// Inspect the connect request as received by an HTTP auth server.
+	let script = Script::new(grant(Duration::from_secs(3600)));
+	let (addr, relay) = spawn_quic_relay(build_auth(script.spawn().await), Some(root.clone())).await;
+	let url: url::Url = format!("moql://127.0.0.1:{}/room", addr.port()).parse().unwrap();
+	let session = mtls_client().connect(url).await.unwrap();
+	{
+		let seen = script.seen.lock().unwrap();
+		let connect = seen.iter().find(|r| r.event == Event::Connect).unwrap();
+		assert_eq!(connect.tls.as_ref().unwrap().serial.as_deref(), Some("abcd"));
+	}
+	drop(session);
+	relay.abort();
+
 	// No grant for certificates: refused, over QUIC with a certificate and over
 	// WebSocket without one.
 	let none = serve(policy(moq_auth::Permissions::default())).await;

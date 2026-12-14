@@ -118,6 +118,8 @@ export const PeerSchema = z.object({
 	expires: z.optional(UnixSecondsSchema),
 	/** The issuer's distinguished name. */
 	issuer: z.string(),
+	/** Leaf certificate serial in lowercase hex without leading zeros, or "0" for zero. */
+	serial: z.optional(z.string()),
 });
 /** A value parsed by {@link PeerSchema}. */
 export type Peer = z.infer<typeof PeerSchema>;
