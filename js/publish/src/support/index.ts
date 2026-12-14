@@ -7,6 +7,7 @@
 
 import { Connection } from "@moq/net";
 import type { Level } from "@moq/ui";
+import { H264 } from "../video/probe.ts";
 import { workerSupported } from "../video/processor.ts";
 import { probe } from "./video.ts";
 
@@ -53,7 +54,6 @@ const CODECS = {
 	aac: "mp4a.40.2",
 	opus: "opus",
 	av1: "av01.0.08M.08",
-	h264: "avc1.640028",
 	h265: "hev1.1.6.L93.B0",
 	vp9: "vp09.00.10.08",
 	vp8: "vp8",
@@ -98,7 +98,7 @@ export async function isSupported(): Promise<Full> {
 			encoding:
 				typeof VideoEncoder !== "undefined"
 					? {
-							h264: await probe(CODECS.h264),
+							h264: await probe(...H264),
 							h265: await probe(CODECS.h265),
 							vp8: await probe(CODECS.vp8),
 							vp9: await probe(CODECS.vp9),
