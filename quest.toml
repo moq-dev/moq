@@ -28,6 +28,7 @@ inputs = [
     "bun.lock",
     "biome.jsonc",
     "drafts/",
+    "skills/",
     "js/common/",
     "js/justfile",
     "js/tsconfig.json",
@@ -77,6 +78,7 @@ inputs = [
     "bun.lock",
     "biome.jsonc",
     "drafts/",
+    "skills/",
     "js/common/",
     "js/justfile",
     "js/tsconfig.json",
@@ -126,6 +128,7 @@ paths = [
     "doc/",
     "js/",
     "drafts/",
+    "skills/",
     "py/",
     "bench/browser/",
     "demo/boy/",
@@ -647,6 +650,7 @@ paths = [
     "**/package.json",
     "rs/**/*.json",
     "drafts/",
+    "skills/",
     "biome.jsonc",
 ]
 run = "python3 sh/js/workspace.test.py"

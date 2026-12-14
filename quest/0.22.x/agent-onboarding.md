@@ -35,7 +35,3 @@ also trimming the whole root `AGENTS.md`; leaving `AGENTS.md` unchanged).
   can hit another session's relay.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [doc.moq.dev agent resources](/quest/0.22.x/doc-agent-ready.md) - publishes the same skill

@@ -26,7 +26,7 @@ The agent will fetch the instructions and install the [MoQ skill](https://github
 Prefer to run it yourself? The skill installs with the [skills CLI](https://github.com/vercel-labs/skills), which supports Claude Code, Cursor, Codex, OpenCode, Windsurf, GitHub Copilot, and more:
 
 ```bash
-npx -y skills add moq-dev/moq --yes
+npx -y skills add https://doc.moq.dev --yes
 ```
 
 Add `--global` for a user-level install, or `-a <agent>` to target a specific agent.
@@ -59,7 +59,7 @@ binding, or draft updates.
 
 ## Reading the Docs
 
-Every page on this site is also served as plain markdown: drop any trailing `/` and append `.md`, so `/bin/relay/` becomes `/bin/relay.md` and `/lib/js/watch` becomes `/lib/js/watch.md`. [`/llms.txt`](/llms.txt) indexes every page with a one-line description, and [`/llms-full.txt`](/llms-full.txt) bundles them all into one file, following the [llms.txt](https://llmstxt.org) convention.
+Request `Accept: text/markdown` for the docs index at `/` or a page’s Markdown copy. The Python API reference is HTML only. For a direct Markdown link, drop any trailing `/` and append `.md`, so `/bin/relay/` becomes `/bin/relay.md` and `/lib/js/watch` becomes `/lib/js/watch.md`. [`/llms.txt`](/llms.txt) indexes every page with a one-line description, and [`/llms-full.txt`](/llms-full.txt) bundles them all into one file, following the [llms.txt](https://llmstxt.org) convention.
 
 Start with the index and fetch only the relevant pages. Use the full bundle
 when the task needs a view across the whole project. The pages link onward to
