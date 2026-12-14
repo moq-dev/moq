@@ -129,7 +129,7 @@ test("the badge says CONNECTING or DISCONNECTED in place of OFFLINE, and a refus
 	const effect = new Effect();
 	type Made = (typeof made)[number];
 	try {
-		const indicators = observeIndicators(effect, watch, watch.connection, watch.controls);
+		const indicators = observeIndicators(effect, watch);
 		const badge = liveBadge(effect, watch, {
 			indicators,
 			tab: new Signal<Tab>("latency"),

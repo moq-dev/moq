@@ -158,7 +158,13 @@ async function replay({ duration, latency, arrivals = paced(duration), schedule 
 		video: { canvas: device.canvas, backend: "2d", visible: "always" },
 	});
 	const signals = new Effect();
-	const indicators = observeIndicators(signals, player, reload, player.in);
+	const indicators = observeIndicators(signals, {
+		video: player.video,
+		audio: player.audio,
+		broadcast: player.broadcast,
+		connection: reload,
+		controls: player.in,
+	});
 	const stamps: { connected?: number; catalog?: number; group?: number } = {};
 	signals.watch(reload.status, (status) => {
 		if (status === "connected") stamps.connected ??= elapsed();

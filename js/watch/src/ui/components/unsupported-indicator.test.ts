@@ -36,7 +36,7 @@ test("reports unsupported audio only when the broadcast has no video", async () 
 
 	const effect = new Effect();
 	try {
-		unsupportedIndicator(effect, observeIndicators(effect, watch, watch.connection, watch.controls));
+		unsupportedIndicator(effect, observeIndicators(effect, watch));
 		await waitFor(
 			() => container.style.display === "none",
 			(value) => value,

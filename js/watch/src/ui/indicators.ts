@@ -59,15 +59,15 @@ function indicators(input: Input) {
 /** The shared status of the center notices and live badge. */
 export type Indicators = Getter<ReturnType<typeof indicators> | undefined>;
 
+type Viewer = Pick<Player, "video" | "audio" | "broadcast"> & {
+	connection: Pick<Connection, "status" | "url" | "error">;
+	controls: Pick<Player["in"], "paused" | "delay">;
+};
+
 /** Follow the same player and connection signals in the custom element and headless playback. */
-export function observeIndicators(
-	parent: Effect,
-	player: Pick<Player, "video" | "audio" | "broadcast">,
-	connection: Pick<Connection, "status" | "url" | "error">,
-	controls: Pick<Player["in"], "paused" | "delay">,
-): Indicators {
+export function observeIndicators(parent: Effect, player: Viewer): Indicators {
 	return parent.computed((effect) => {
-		const { video, audio, broadcast } = player;
+		const { video, audio, broadcast, connection, controls } = player;
 		const { kind, catalog, error } = primary(effect, player);
 		const codec =
 			effect.get(error)?.name === "NotSupportedError"

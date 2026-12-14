@@ -8,7 +8,7 @@ can hit.
 
 `Watch.tla` follows one `<moq-watch>` through the relay connection (`@moq/net`'s reconnect
 loop), the publisher going live, stopping, or finishing cleanly and lingering, the catalog, the media, and pause. What the screen
-shows is derived as `src/ui/components` derives it: the OFFLINE notice, the buffering spinner,
+shows follows `src/ui/indicators.ts` for the OFFLINE notice, the buffering spinner,
 the unsupported notice, the refusal notice, and the status badge.
 
 | Rule | Holds when | Today |
@@ -18,7 +18,8 @@ the unsupported notice, the refusal notice, and the status badge.
 | `RefusalIsExplained` | A viewer the relay refused is told so. | Holds: the refusal notice shows the connection's error. |
 | `FinishNeverStalls` | A broadcast whose publisher stopped cleanly never freezes its last picture under the spinner. | Holds: the decoders read the track's finish as its end, and the broadcast reads OFFLINE once the tail played, while it still lingers for late subscribers. |
 
-`src/offline.test.ts` replays both paths.
+`src/offline.test.ts` replays offline and refusal states. `src/playback.test.ts` checks the
+indicators against the pictures a viewer sees through stalls, reconnects and publisher restarts.
 
 ## Relay failover
 
@@ -47,7 +48,7 @@ through `a redirected connection falls back to the configured URL once its targe
 | `js/watch/src/broadcast.ts` `Broadcast.#runBroadcast`, `Broadcast.#runStatus`, `Broadcast.#runCatalog` | `Initial`, `Start`, `Stop`, `Finish`, `Expire`, `CatalogArrives` (Watch); `Initial`, `Reroute`, `PathLost`, `PathBack` (Failover) |
 | `js/hang/src/catalog/version.ts` `UnsupportedVersion` | `CatalogTooNew` |
 | `js/watch/src/player.ts` `Player.#tail` | `TailPlayed`, `Stall` |
-| `js/watch/src/ui/components/buffering-indicator.ts` `bufferingIndicator` `js/watch/src/ui/components/offline-indicator.ts` `offlineIndicator` `js/watch/src/ui/components/unsupported-indicator.ts` `unsupportedIndicator` `js/watch/src/ui/components/refused-indicator.ts` `refusedIndicator` `js/watch/src/ui/components/live-badge.ts` `liveBadge` | `Spinner`, `OfflineShown`, `UpdateShown`, `RefusedShown`, `BadgeShown`, `ConnectionShown` |
+| `js/watch/src/ui/indicators.ts` `observeIndicators` `indicators` `badge` | `Spinner`, `OfflineShown`, `UpdateShown`, `RefusedShown`, `BadgeShown`, `ConnectionShown` |
 
 ## Run
 

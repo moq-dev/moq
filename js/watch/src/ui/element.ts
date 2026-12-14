@@ -84,7 +84,7 @@ export default class MoqWatchUi extends HTMLElement {
 		if (!watch) return;
 
 		const state: UiState = {
-			indicators: observeIndicators(effect, watch, watch.connection, watch.controls),
+			indicators: observeIndicators(effect, watch),
 			chrome: new Signal(true),
 			panel: new Signal(false),
 			tab: new Signal<Tab>("quality"),
