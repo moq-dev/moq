@@ -10,8 +10,9 @@ its readers.
 The route simulator, its sweeps, and the route audit
 (`rs/moq-net/tests/integration/route_audit/`) run the same failures on mock sessions
 and mocked time; the drills (`test/drill/`) inject one fault into a relay or a pair.
-This is the only place a mesh runs with releases mixed: mid-roll, two new relays
-speak moq-lite-07 to each other and lite-06 to an old one, so one route crosses both.
+Mid-roll, a route can cross both released and checkout relays. To exercise both
+moq-lite-07 and lite-06 on that route, pass `--old-versions moq-lite-06` with a
+release that supports it.
 
 ```bash
 just test mesh-replay                          # the nightly mesh and script, 4 broadcasts per relay

@@ -52,7 +52,6 @@ mod runtime_workers;
 mod session_revalidate;
 mod shutdown_signal;
 mod smoke;
-#[cfg(feature = "test-support")]
 mod stack;
 #[cfg(feature = "test-support")]
 mod stalled_reader;

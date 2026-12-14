@@ -166,7 +166,7 @@ case "$1" in
         swole net-session -p moq-net --features moq-net/_fuzz --bench session
         ;;
     rust-track)
-        swole net-track -p moq-net --features moq-net/_fuzz --bench track
+        swole net-track -p moq-net --features moq-net/_fuzz --bench track --bench contended
         ;;
     rust-shared)
         # One invocation unifies this release build instead of rebuilding shared crates
