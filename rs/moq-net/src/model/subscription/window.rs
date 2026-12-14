@@ -501,6 +501,9 @@ pub(in crate::model) struct Window {
 	/// Moves each time a span is placed, so a reader of [`Self::coverage`] knows when to look
 	/// again: see [`Self::revision`].
 	revision: u64,
+	/// Range IDs whose placement may have changed since the publisher last checked.
+	/// None until watched or after a full rebuild, when every ID needs checking.
+	changed: Option<BTreeSet<u64>>,
 }
 
 /// One non-empty range, resolved.
@@ -591,6 +594,7 @@ impl Window {
 			unnamed: 0,
 			reached_back: BTreeSet::new(),
 			revision: 0,
+			changed: None,
 		};
 		for range in ranges.values() {
 			window.count_budget(range);
@@ -667,6 +671,9 @@ impl Window {
 			}
 			self.retire(key);
 			self.ranges.insert(key, range);
+			if let Some(changed) = &mut self.changed {
+				changed.insert(key);
+			}
 			self.count_budget(&range);
 			if range.join().is_some() || matches!(range.start, Start::Time(_)) {
 				let join = joining(key);
@@ -809,6 +816,12 @@ impl Window {
 		self.revision
 	}
 
+	/// Drain placement changes for this window's subscriber. A fresh window has no baseline.
+	#[cfg(any(test, feature = "async"))]
+	pub fn take_changes(&mut self) -> Option<BTreeSet<u64>> {
+		self.changed.replace(BTreeSet::new())
+	}
+
 	/// Take `next`'s ranges and placements in place of these, moving [`Self::revision`] on
 	/// from this window's rather than restarting it.
 	pub fn replace(&mut self, next: Window) {
@@ -844,6 +857,9 @@ impl Window {
 			return;
 		};
 		self.uncount_budget(&range);
+		if let Some(changed) = &mut self.changed {
+			changed.remove(&key);
+		}
 		self.pending.remove(&key);
 		self.reaching.remove(&key);
 		self.joining.remove(&key);
@@ -1328,6 +1344,7 @@ impl Window {
 	/// Resolve every range again from scratch.
 	fn place(&mut self, latest: Option<u64>, holdings: &impl Holdings) {
 		// A live join still waiting keeps the answers it may take.
+		self.changed = None;
 		self.reaching.clear();
 		self.spans = Default::default();
 		self.pending.clear();
@@ -1473,6 +1490,9 @@ impl Window {
 	/// Hold `span` under `key`, counting the groups it reads and where it starts.
 	fn count(&mut self, key: u64, mut span: Span) {
 		self.revision = self.revision.wrapping_add(1);
+		if let Some(changed) = &mut self.changed {
+			changed.insert(key);
+		}
 		(span.groups, span.missable) = span.reads();
 		if let Some(run) = &span.groups {
 			self.groups.add(run.clone(), 1);

@@ -1495,6 +1495,18 @@ impl Subscriber {
 		Some(start?.max(self.bounds().start))
 	}
 
+	/// Range placements to check since the last call, or all after a rebuild.
+	#[cfg(feature = "async")]
+	pub(crate) fn take_changes(&mut self) -> Option<BTreeSet<u64>> {
+		match &mut self.inner {
+			Inner::Plain(cursor) => {
+				cursor.sync();
+				cursor.filter.window.take_changes()
+			}
+			Inner::Resume(resume, _) => resume.take_changes(),
+		}
+	}
+
 	/// Each of this subscriber's ranges keyed in `keys` as resolved here, in that order: its
 	/// first group and exclusive end, `None` while open, or `None` for one whose start still
 	/// waits on the live feed or a lookup, or that isn't held. One empty as given, or that only
