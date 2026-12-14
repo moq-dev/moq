@@ -78,7 +78,7 @@ impl<O: Output> Media<O> {
 
 					// Another identity's timeline is its own, so nothing of the old one carries over.
 					drop(playing.take());
-					self.presentation = self.presentation.reset(self.args.video_delay());
+					self.presentation = self.presentation.reset(self.args.fixed_delay().unwrap_or_default());
 					self.playhead = self.playhead.clone().reset();
 					self.video.lock().unwrap().clear();
 					self.drained.notify_one();
@@ -272,8 +272,8 @@ impl<O: Output> Media<O> {
 									frames: self.video.clone(),
 									changed: self.drained.clone(),
 									output: self.output.clone(),
-									max_delay: self.args.video_delay(),
-									min_delay: self.args.video_delay(),
+									max_delay: self.args.fixed_delay().unwrap_or_default(),
+									min_delay: self.args.fixed_delay().unwrap_or_default(),
 									delay: held,
 								};
 								let (stop, mut stopped) = tokio::sync::oneshot::channel();
@@ -296,7 +296,7 @@ impl<O: Output> Media<O> {
 										clock = clock.lock_owned() => clock,
 										_ = &mut stopped => return (Kind::Video, task, Ok((false, None))),
 									};
-									let result = until_stopped(player.resume(Some(first), track, decoder), stopped).await;
+									let result = until_stopped(player.resume(Some(first), track, decoder, ready.target), stopped).await;
 									// Its hold on the video clock went with `resume`.
 									drop(clock);
 									(Kind::Video, task, result.map(|(finished, _)| (finished, None)))
@@ -696,9 +696,12 @@ impl<O: Output> Media<O> {
 				let decoder = moq_video::decode::Sink::open(&config, &decode).await?;
 				// Nothing older than the playhead is worth presenting, so the delay
 				// doubles as the staleness budget on the wire.
+				let fixed = self.args.fixed_delay();
+				let mut target = moq_mux::estimate::Target::video(fixed.unwrap_or_default(), fixed.is_none(), &config);
+				let initial = target.playout(config.delay);
 				let delay = moq_mux::container::Delay {
-					min: Some(self.args.video_delay()),
-					max: Some(self.args.video_delay()),
+					min: Some(initial),
+					max: Some(initial),
 				};
 				let playout = moq_mux::container::Playout::new(delay, Duration::ZERO);
 				// The whole delay from the first request, so a cold join never states a
@@ -726,6 +729,7 @@ impl<O: Output> Media<O> {
 				let mut stopped = None;
 				let first = loop {
 					let read = track.read().await?.context("the track ended before its first frame")?;
+					target.read(&track, &read);
 					match &read {
 						moq_mux::container::Read::Frame { group, .. } if stopped != Some(*group) => break read,
 						moq_mux::container::Read::End { group, .. } => stopped = Some(*group),
@@ -733,6 +737,7 @@ impl<O: Output> Media<O> {
 					}
 				};
 				Ok(VideoReady {
+					target,
 					shape: video.orientation(&config),
 					name,
 					reference,
@@ -974,6 +979,7 @@ struct Opened<T> {
 
 /// A video rendition subscribed, answering, and with its decoder open, ready to play.
 struct VideoReady {
+	target: moq_mux::estimate::Target,
 	name: String,
 	/// How it is shown.
 	shape: Option<Orientation>,

@@ -1104,6 +1104,8 @@ pub unsafe extern "C" fn moq_decode_video(
 		let catalog = ffi::parse_id(catalog)?;
 
 		let mut options = moq_video::decode::Options::new();
+		// This binding exposes only an explicit playout delay.
+		options.estimate = false;
 		options.start = start;
 		options.delay = raw.delay.into();
 		// A caller taking packed pixels lets a backend that can decode straight to the CPU do
