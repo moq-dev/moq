@@ -688,7 +688,7 @@ interface Created {
 	producer: broadcast.Producer;
 	front: broadcast.Consumer;
 	/** Whether its handle is limited to exact paths, so it shadows nothing beneath its own. */
-	exact: boolean;
+	limited: boolean;
 }
 
 // End a created broadcast the origin no longer routes. Consumer handles never end a produced
@@ -1568,7 +1568,7 @@ class OriginState {
 			}
 			// One from a handle limited to exact paths claims nothing beneath its own, as in Rust's
 			// `RouteEntry::authorizes`.
-			const front = depth < exact && !this.created.get(prefix)?.exact ? local.get(prefix) : undefined;
+			const front = depth < exact && !this.created.get(prefix)?.limited ? local.get(prefix) : undefined;
 			const route = front && advertised.get(prefix);
 			if (front && route && !skip?.(front, route))
 				filed.push({ prefix, depth, order, arrival: arrival(front), candidate: front, route });
@@ -2015,7 +2015,7 @@ export class Producer implements Table {
 		const front = producer.consume();
 		const announced = () => this.#state.local.peek().get(path) === front;
 		const retract = () => this.#retractExact(path, front);
-		const entry = { producer, front, exact: this.#scope.exact !== undefined };
+		const entry = { producer, front, limited: this.#scope.exact !== undefined };
 		const previous = created.get(path);
 		created.set(path, entry);
 		if (previous) {
