@@ -382,9 +382,11 @@ it("plays an advertised flush span past the decoded floor at its delay without a
 		delay = quantum.delay;
 	}
 	expect(delay).toBe(5020);
-	// The first frame arrived 30 ms late, so it plays the target after its own capture plus that.
-	expect(start).toBeGreaterThanOrEqual(5020);
-	expect(start).toBeLessThan(5040);
+	// The first arrival anchors media zero at 30 ms. The signed audio clock keeps the
+	// opening silent until its turn, reported at the end of that render quantum.
+	const due = 30 + delay;
+	expect(start).toBeGreaterThanOrEqual(due);
+	expect(start).toBeLessThan(due + (QUANTUM * 1000) / RATE);
 	expect(short).toBe(0);
 	// Then onto the shared clock, which counts that lateness too.
 	expect(Math.abs(lag)).toBeLessThanOrEqual(HOP);

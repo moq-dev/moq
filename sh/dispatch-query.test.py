@@ -390,6 +390,7 @@ class QueryTests(unittest.TestCase):
     def test_python_demos_follow_the_moq_wrapper_they_type_check_against(self):
         for path, checked in (
             ("py/moq-rs/moq/__init__.py", {"carla check", "voice check"}),
+            ("demo/python/python.sh", {"carla check", "voice check"}),
             ("demo/voice/moq_voice_demo/main.py", {"voice check"}),
             ("py/moq-ffi/README.md", set()),
         ):

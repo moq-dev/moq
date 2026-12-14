@@ -934,10 +934,19 @@ impl Answer {
 		}
 	}
 
+	/// A later grant can retire a snapshot before its internal SYNCED. Wait for
+	/// the replacement reads before ending stale claims or certifying a prefix.
+	fn pending_grant(&self) -> bool {
+		self.markers.iter().any(|marker| matches!(marker, Marker::Grant { .. }))
+	}
+
 	/// All a grant change reads is in: bring every claim in line with it, then send each
 	/// SYNCED held back for it.
 	fn settle(&mut self, writer: &mut Writer) -> Result<(), Error> {
 		self.regranting = None;
+		if self.pending_grant() {
+			return Ok(());
+		}
 		self.resync(writer)?;
 		let ready: Vec<u64> = (self.unsynced.iter())
 			.filter(|id| self.prefixes.get(id).is_some_and(|prefix| prefix.waiting == 0))
@@ -961,7 +970,7 @@ impl Answer {
 	/// `keys` of those answering the prefix with Prefix ID `id` sent their initial set:
 	/// SYNCED goes out once every one has, and no grant change is still reading.
 	fn synced(&mut self, writer: &mut Writer, id: u64, keys: usize) -> Result<(), Error> {
-		let regranting = self.regranting.is_some();
+		let regranting = self.regranting.is_some() || self.pending_grant();
 		let Some(prefix) = self.prefixes.get_mut(&id).filter(|prefix| !prefix.synced) else {
 			return Ok(());
 		};

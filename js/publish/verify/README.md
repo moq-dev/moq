@@ -21,7 +21,7 @@ FAILED once the reopen budget runs out.
 
 | Code | Model |
 | --- | --- |
-| `js/publish/src/source/camera.ts` `Camera.#run`, `Camera.#retry` `js/publish/src/source/retry.ts` `Retry.LIMIT`, `Retry.failed`, `Retry.spent` | `Choose`, `Grant`, `Deny`, `Lost`, `Reopened`, `Spent`, `Stop` |
+| `js/publish/src/source/camera.ts` `Camera.#run`, `Camera.#retry`, `Camera.retry` `js/publish/src/source/retry.ts` `Retry.LIMIT`, `Retry.failed`, `Retry.spent`, `Retry.refund` | `Choose`, `Grant`, `Deny`, `Lost`, `Reopened`, `Spent`, `Retry`, `Stop` |
 | `js/publish/src/video/encoder.ts` `Encoder.settled` `js/publish/src/audio/encoder.ts` `Encoder.settled` | `Settle` |
 | `js/publish/src/announce.ts` `run` | `Gate`, `Spent` |
 | `js/net/src/connection/reload.ts` `Reload.#connect` | `Connect`, `Drop` |

@@ -147,7 +147,7 @@ impl Stream {
 		self.0.reset(None, error_code);
 	}
 
-	/// Close the send stream immediately, but still deliver the data before `offset`.
+	/// Reset immediately, keeping the bytes before `offset` only with RESET_STREAM_AT.
 	///
 	/// See [`kuic::send::Stream::reset_at`].
 	///

@@ -1,0 +1,11 @@
+[
+	{
+		"name": "Restate a special key before resetting to null",
+		"deltas": true,
+		"steps": [
+			{ "value": { "__proto__": null }, "reset": false, "restate": false },
+			{ "value": { "__proto__": 1 }, "reset": false, "restate": true },
+			{ "value": null, "reset": true, "restate": false }
+		]
+	}
+]

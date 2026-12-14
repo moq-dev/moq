@@ -4427,10 +4427,8 @@ mod tests {
 		server
 	}
 
-	/// Without RESET_STREAM_AT the reset is held until the prefix is acknowledged, and only the
-	/// prefix keeps counting against the send window meanwhile.
 	#[test]
-	fn held_reset_waits_for_prefix_ack() {
+	fn plain_reset_at_releases_prefix_immediately() {
 		let mut server = server_with_reset_stream_at(false);
 		let mut pending = Retransmits::default();
 		let id = Streams {
@@ -4450,16 +4448,12 @@ mod tests {
 		let mut buf = Vec::new();
 		let sent = written(stream.state, &mut buf, 0..100, true);
 		stream.reset_at(stream.offset().rewind(4), 7u32.into()).unwrap();
-		assert!(pending.reset_stream.is_empty());
-		assert_eq!(server.buffered_data, 4);
-
-		// The prefix is lost and resent, without what followed it
-		server.retransmit(sent[0].clone());
-		buf.clear();
-		let resent = written(&mut server, &mut buf, 0..100, true);
-		assert_eq!(resent[0].offsets, 0..4);
-		assert_eq!(server.received_ack_of(resent[0].clone()), Some(4));
 		assert_eq!(server.buffered_data, 0);
+		assert_eq!(pending.reset_stream.as_slice(), &[(id, 0)]);
+
+		// Loss cannot put the abandoned prefix back on the schedule.
+		server.retransmit(sent[0].clone());
+		assert!(!server.can_send_stream_data());
 
 		// The plain RESET_STREAM still names the full final size
 		let send = server.send[&id].as_ref().unwrap();
@@ -4468,7 +4462,7 @@ mod tests {
 		assert_eq!(frame.final_offset, VarInt(11));
 
 		// The stream goes once the reset is acknowledged
-		server.reset_acked(id, 4);
+		server.reset_acked(id, 0);
 		assert_eq!(server.send_streams, 0);
 	}
 
@@ -4548,7 +4542,7 @@ mod tests {
 	}
 
 	/// A peer that asks us to stop sending will not read the prefix a reset still delivers, so
-	/// a held RESET_STREAM goes at once and a RESET_STREAM_AT is replaced by a zero-sized reset.
+	/// only a RESET_STREAM_AT needs a zero-sized replacement.
 	#[test]
 	fn stop_sending_abandons_reliable_prefix() {
 		for reset_stream_at in [false, true] {
@@ -4569,9 +4563,12 @@ mod tests {
 			};
 			stream.write(&mut &b"hello world"[..]).unwrap();
 			stream.reset_at(stream.offset().rewind(4), 7u32.into()).unwrap();
-			assert_eq!(pending.reset_stream.is_empty(), !reset_stream_at);
+			assert_eq!(pending.reset_stream, [(id, if reset_stream_at { 4 } else { 0 })]);
 
-			assert_eq!(server.received_stop_sending(id, 9u32.into()), Ok(Some(0)));
+			assert_eq!(
+				server.received_stop_sending(id, 9u32.into()),
+				Ok(reset_stream_at.then_some(0))
+			);
 			assert_eq!(server.buffered_data, 0);
 			assert!(!server.can_send_stream_data());
 			let send = server.send[&id].as_ref().unwrap();
@@ -4585,7 +4582,7 @@ mod tests {
 	}
 
 	#[test]
-	fn reset_at_retains_prefix_until_acked() {
+	fn negotiated_reset_at_retransmits_only_the_prefix() {
 		let mut server = reset_at_server();
 		let mut pending = Retransmits::default();
 		let id = Streams {

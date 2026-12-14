@@ -44,7 +44,7 @@ broadcast.
 let mut config = moq_transcode::Config::default();
 // The derivative is announced at `<source>/transcode.hang`, so the source
 // renditions are referenced through its parent.
-config.source = Some(moq_net::path::Relative::new("."));
+config.source = Some(moq_net::path::Relative::new(".")?);
 
 // Dropping the route withdraws the derivative, so hold it while the transcoder runs.
 let route = origin.route(format!("{path}/transcode.hang"), RouteOptions::default())?;

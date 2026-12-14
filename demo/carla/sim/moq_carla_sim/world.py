@@ -578,6 +578,14 @@ class Clock:
         self._holds_lock = threading.Lock()
         self._wanted = threading.Event()
         self._wanted.set()
+        # Holds change on the event loop. Wake telemetry there alongside the tick thread.
+        self._running = asyncio.Event()
+        self._running.set()
+
+    async def wait_running(self) -> None:
+        """Wait until a holder needs the world to step."""
+        while not self.running:
+            await self._running.wait()
 
     @property
     def running(self) -> bool:
@@ -589,6 +597,7 @@ class Clock:
         with self._holds_lock:
             self._holds.add(reason)
             self._wanted.set()
+            self._running.set()
 
     def release(self, reason: str) -> None:
         """Drop one hold, parking the world once the last one goes. Idempotent."""
@@ -596,6 +605,7 @@ class Clock:
             self._holds.discard(reason)
             if not self._holds:
                 self._wanted.clear()
+                self._running.clear()
 
     def start(self) -> None:
         self._failure_loop = asyncio.get_running_loop()

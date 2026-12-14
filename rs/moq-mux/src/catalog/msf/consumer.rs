@@ -311,6 +311,14 @@ fn video_config_from_msf(track: &moq_msf::Track, init_cache: &mut InitDataCache)
 		codec: codec_str.to_string(),
 	})?;
 
+	if track.width == Some(0)
+		|| track.height == Some(0)
+		|| track.framerate.is_some_and(|fps| !fps.is_finite() || fps < 0.0)
+	{
+		tracing::warn!(track = %track.name, "invalid MSF video dimensions or frame rate");
+		return Err(Error::ParseFrame.into());
+	}
+
 	let mut config = VideoConfig::new(codec);
 	config.description = match &container {
 		Container::Cmaf { init } => cmaf_video_description(track, init, &config.codec)?,
@@ -319,7 +327,7 @@ fn video_config_from_msf(track: &moq_msf::Track, init_cache: &mut InitDataCache)
 	config.coded_width = track.width;
 	config.coded_height = track.height;
 	config.bitrate = track.bitrate;
-	config.framerate = track.framerate;
+	config.framerate = track.framerate.filter(|fps| *fps != 0.0);
 	config.container = container;
 	config.jitter = track.jitter;
 	config.delay = track.delay;
@@ -356,6 +364,11 @@ fn audio_config_from_msf(track: &moq_msf::Track, init_cache: &mut InitDataCache)
 			)
 		}
 	};
+
+	if sample_rate == 0 || channel_count == 0 {
+		tracing::warn!(track = %track.name, "invalid MSF audio sample rate or channel count");
+		return Err(Error::ParseFrame.into());
+	}
 
 	let mut config = AudioConfig::new(codec, sample_rate, channel_count);
 	config.lang = track.lang.clone();
@@ -547,6 +560,8 @@ fn derive_from_cmaf_moov(track: &moq_msf::Track, init: bytes::Bytes) -> Result<D
 
 #[cfg(test)]
 mod test {
+	mod rendition;
+
 	#[test]
 	fn received_metadata_is_bounded() {
 		let track = moq_msf::Track::new("video", moq_msf::Packaging::Cmaf);

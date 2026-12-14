@@ -1,7 +1,7 @@
 import { Duration, type Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
-import type * as Moq from "@moq/net";
+import * as Moq from "@moq/net";
 import {
 	type Computed,
 	Derived,
@@ -227,7 +227,14 @@ export class Decoder {
 			const complete = finish !== undefined || effect.get(active.complete);
 			return { ...startupSpan(ranges, timestamp), complete };
 		});
-		this.#clock = this.sync.track({ target, startup });
+		this.#clock = this.sync.track({
+			target,
+			startup,
+			active: () => {
+				const active = this.#active.peek();
+				return active?.consumer ? { path: active.broadcast.path, consumer: active.consumer } : undefined;
+			},
+		});
 		this.#signals.cleanup(() => this.#clock.close());
 		this.#identity = this.#signals.computed((effect) => {
 			const config = effect.get(this.source.out.config);
@@ -365,6 +372,10 @@ export class Decoder {
 			catalog: broadcast.out.catalog,
 			priority: this.in.priority,
 			predecessor,
+			playhead:
+				predecessor && outgoing?.broadcast.closed === active.closed && this.sync.out.buffered.peek()
+					? this.sync.now()
+					: undefined,
 		});
 		this.#selection.set({ kind: "selected", rendition });
 		// Whether the rendition is still waiting to replace the active one: neither promoted nor failed.
@@ -584,6 +595,8 @@ interface RenditionProps {
 	// The consumer of the rendition on screen when this one was selected from the same path, whose
 	// arrival estimate it continues.
 	predecessor?: Container.Consumer;
+	// Only an active switch within this timeline can seek. A retired consumer carries jitter alone.
+	playhead?: Duration;
 
 	stats: Signal<Stats | undefined>;
 	// The rendition's feedback counters, under `key`: its ID in the catalog it was selected from.
@@ -659,6 +672,7 @@ class Rendition {
 	// is only held until the first one opens.
 	consumer?: Container.Consumer;
 	#predecessor?: Container.Consumer;
+	#seekGroup?: Once<bigint>;
 
 	#signals = new Effect();
 
@@ -679,7 +693,8 @@ class Rendition {
 		this.#priority = props.priority;
 		this.#predecessor = props.predecessor;
 
-		this.#signals.run(this.#run.bind(this));
+		const playhead = props.playhead;
+		this.#signals.run((effect) => this.#spawn(effect, () => this.#run(effect, playhead)));
 	}
 
 	// Count into this rendition's feedback and the decoder's running totals.
@@ -711,7 +726,7 @@ class Rendition {
 		const consumer = new Container.Consumer(sub, {
 			format,
 			delay: this.#delay,
-			predecessor: this.consumer ?? this.#predecessor,
+			predecessor: this.consumer ?? this.#predecessor ?? this.clock.predecessor(this.broadcast.path),
 		});
 		effect.cleanup(() => consumer.close());
 		this.consumer = consumer;
@@ -723,8 +738,25 @@ class Rendition {
 		return consumer;
 	}
 
-	#run(effect: Effect): void {
+	async #run(effect: Effect, playhead?: Duration): Promise<void> {
+		// The serving hop can be several groups ahead of the outgoing reader during a burst.
+		// Only an absolute time places both renditions at the same picture. Older peers may
+		// have no track info, in which case keep the ordinary live join.
+		let seek: { time: bigint; group: Once<bigint> } | undefined;
+		if (playhead) {
+			const info = await this.broadcast
+				.track(this.name)
+				.info({ signal: effect.abort })
+				.catch(() => undefined);
+			if (effect.abort.aborted) return;
+			if (info?.timescale) {
+				const at = Moq.Time.Timestamp.fromMicros(playhead.asMicros());
+				seek = { time: BigInt(Moq.Time.floorAt(at, info.timescale)), group: new Once() };
+			}
+		}
+		this.#seekGroup = seek?.group;
 		const sub = subscribeMedia(effect, {
+			seek,
 			broadcast: this.broadcast,
 			track: this.name,
 			priority: this.#priority,
@@ -744,10 +776,10 @@ class Rendition {
 					this.#count({ decoded: 1 });
 					const timestamp = Duration.micros(frame.timestamp);
 					const generation = this.#generation;
-					if (this.#late(timestamp)) {
-						// Late frame, don't render it.
+					// Decode the group's preroll for references, but never promote it through
+					// the normal handoff slack before the switch point.
+					if ((generation === 0 && seek && playhead && timestamp.lt(playhead)) || this.#late(timestamp))
 						return;
-					}
 
 					if (this.first.peek() === undefined) this.first.set(timestamp);
 
@@ -793,10 +825,8 @@ class Rendition {
 		});
 
 		// Input processing - depends on container type
-		this.#spawn(effect, async () => {
-			if (this.config.container.kind === "cmaf") await this.#runCmaf(effect, sub, decoder);
-			else await this.#runLegacy(effect, sub, decoder);
-		});
+		if (this.config.container.kind === "cmaf") await this.#runCmaf(effect, sub, decoder);
+		else await this.#runLegacy(effect, sub, decoder);
 	}
 
 	// Run `task` for this track. A setup, read, or decode failure that is not its cancellation is
@@ -1001,6 +1031,10 @@ class Rendition {
 	// whose tail a zero max delay gave up on. Only a declared end followed by a later group establishes
 	// another timeline; a marker from older history cannot end live media.
 	#onRead(read: Container.Read, latest: bigint | undefined): void {
+		if (this.#seekGroup && read.kind !== "gap") {
+			this.#seekGroup.set(read.group);
+			this.#seekGroup = undefined;
+		}
 		if (read.kind === "gap") {
 			if (latest !== undefined) this.#holed = true;
 		} else if (read.kind === "end") {

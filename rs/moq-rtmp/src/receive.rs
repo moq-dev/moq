@@ -21,9 +21,12 @@ const READ_INTERVAL: Duration = Duration::from_millis(10);
 /// The cap bounds bytes read from the socket. TCP manages its own receive queue
 /// and applies backpressure to the sender as that queue fills.
 ///
-/// Wrap the socket before any TLS layer so the cap includes TLS overhead. Start the
-/// limit uncapped for the handshake and set it after authorizing a publisher.
-pub(crate) struct Receive {
+/// Wrap the socket before TLS so the cap includes TLS overhead, then pass the
+/// resulting stream to [`Request::handshake`](crate::Request::handshake).
+/// Start with an uncapped [`moq_net::bandwidth::Limit`] and pass a clone in
+/// `moq_relay::auth::Limits::publish` to `Lease::gateway` so admission and
+/// revalidation update the same connection.
+pub struct Receive {
 	stream: TcpStream,
 	limit: Limit,
 	park: kio::Park,
@@ -33,7 +36,7 @@ pub(crate) struct Receive {
 
 impl Receive {
 	/// Wrap an accepted TCP stream with the receive limit the transport will enforce.
-	pub(crate) fn new(stream: TcpStream, mut limit: Limit) -> Self {
+	pub fn new(stream: TcpStream, mut limit: Limit) -> Self {
 		let bucket = limit.get().map(|cap| Bucket::new(cap, clock::now(), None));
 		Self {
 			stream,
