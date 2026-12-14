@@ -11233,6 +11233,70 @@ async fn demand_cancelled_before_free_leaves_the_change() {
 	drop(consumer);
 }
 
+/// The decoder resolves native PCM from the codec configuration before the first read.
+#[tokio::test]
+async fn audio_resolved_format() {
+	use crate::audio::*;
+	for (bytes, channels) in [
+		(
+			include_bytes!("../../moq-audio/src/decode/test_data/opus-speech.mp4").as_slice(),
+			1,
+		),
+		(
+			include_bytes!("../../moq-audio/src/decode/test_data/aac-48000-stereo.mp4").as_slice(),
+			2,
+		),
+		#[cfg(any(target_os = "macos", target_os = "windows"))]
+		(
+			include_bytes!("../../moq-audio/src/decode/test_data/aac-he-v1.mp4").as_slice(),
+			2,
+		),
+		#[cfg(any(target_os = "macos", target_os = "windows"))]
+		(
+			include_bytes!("../../moq-audio/src/decode/test_data/aac-he-v2.mp4").as_slice(),
+			2,
+		),
+	] {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = MoqBroadcastConsumer::new(broadcast.consume());
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut importer = moq_mux::container::fmp4::Import::new(broadcast, catalog.reserve());
+		importer.decode(bytes).unwrap();
+		let _source = importer.finish().unwrap();
+		let catalogs = MoqMediaCatalogConsumer::subscribe(&consumer, Duration::ZERO)
+			.await
+			.unwrap();
+		let snapshot = catalogs.next().await.unwrap().unwrap();
+		let (id, mut rendition) = snapshot.audio.into_iter().next().unwrap();
+		rendition.sample_rate = 32_000;
+		rendition.channel_count = 1;
+		for (rate, count) in [(None, None), (Some(24_000), Some(1))] {
+			let decoder = MoqAudioConsumer::subscribe(
+				&consumer,
+				MoqAudioTrackConfig {
+					id: id.clone(),
+					rendition: rendition.clone(),
+					output: MoqAudioDecoderOutput {
+						sample_rate: rate,
+						channels: count,
+						delay: Some(MoqDelay { min: None, max: None }),
+						..audio_output()
+					},
+				},
+			)
+			.await
+			.unwrap();
+			assert_eq!(decoder.sample_rate(), rate.unwrap_or(48_000), "{}", rendition.codec);
+			assert_eq!(decoder.channels(), count.unwrap_or(channels), "{}", rendition.codec);
+			assert!(matches!(
+				decoder.next().await.unwrap(),
+				Some(MoqAudioRead::Frame { .. })
+			));
+			decoder.cancel();
+		}
+	}
+}
+
 /// Setup, rather than the first packet, decides whether a rendition is usable.
 #[tokio::test]
 async fn audio_subscribe_configuration_boundary() {

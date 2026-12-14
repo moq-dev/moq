@@ -1888,6 +1888,7 @@ async def test_audio_consumer_reports_its_playout_delay():
 
     fixed = await moq.audio.Consumer.subscribe(broadcast_consumer, "mic", rendition, output(timedelta(milliseconds=80)))
     estimated = await moq.audio.Consumer.subscribe(broadcast_consumer, "mic", rendition, output(None))
+    assert (fixed.sample_rate, fixed.channels) == (48_000, 1)
     assert fixed.delay == timedelta(milliseconds=80)
     initial = estimated.delay
 
