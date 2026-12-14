@@ -36,13 +36,3 @@ kind = "end-source"
 [[events]]
 kind = "roll"
 to = "old"
-
-# Mid-roll, a relay still on the release ends a front at its session's close rather than wait
-# for the detour, leaving a follow holding a track that ended. The fix shipped in 0.22.0, so this
-# entry is likely stale.
-[[known]]
-check = "unfed"
-kind = "stuck"
-event = "roll"
-build = "old"
-quest = "/quest/0.22.0/mesh-replay-stale-known.md"

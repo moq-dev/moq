@@ -2228,7 +2228,8 @@ impl Routed {
 		let routes = super::super::resume::Producer::new();
 		let logical = Request::new(broadcast.clone(), name)
 			.routes(routes.consume())
-			.accept(info.clone());
+			.stage(info.clone())
+			.commit();
 		let copy = Producer::new(broadcast, name, info);
 		routes.serve(copy.consume());
 		Self { logical, copy, routes }

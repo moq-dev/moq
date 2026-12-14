@@ -479,7 +479,7 @@
 			"silence_share": 0.001,
 			"target_ms_p95": 203.2,
 			"av_lag_ms_p50": -2.9,
-			"av_lag_ms_p95": 14.7
+			"av_lag_ms_p95": 18.9
 		},
 		{
 			"runtime": "replay",

@@ -91,10 +91,10 @@ test("rejects a zero dimension, sample rate, or channel count, or a negative fra
 		{ ...video, height: 0 },
 		{ ...video, framerate: -1 },
 		{ ...video, framerate: Number.POSITIVE_INFINITY },
-		{ ...audio, samplerate: 0 },
-		{ ...audio, channelConfig: "0" },
+		{ ...audio, samplerate: 0, channelConfig: "2" },
+		{ ...audio, samplerate: 48000, channelConfig: "0" },
 	]) {
-		expect(() => toHang({ tracks: [bad] })).toThrow("must be positive");
+		expect(() => toHang({ tracks: [{ ...video, name: "valid" }, bad] })).toThrow("must be positive");
 	}
 
 	// A fractional frame rate is fine, a zero one is no hint, a signed count is a count, and a

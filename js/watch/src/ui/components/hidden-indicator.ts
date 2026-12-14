@@ -29,11 +29,9 @@ export function hiddenIndicator(parent: Effect, watch: MoqWatch): HTMLElement {
 		container.style.display = show ? "" : "none";
 		if (!show) return;
 
-		if (effect.get(hidden)) {
-			text.textContent = 'Video paused while the tab is hidden. Set visible="always" to keep downloading.';
-		} else {
-			text.textContent = 'Video paused while off-screen. Set visible="always" to keep downloading.';
-		}
+		text.textContent = effect.get(hidden)
+			? "Video paused while the tab is hidden."
+			: "Video paused while off-screen.";
 	});
 
 	return container;

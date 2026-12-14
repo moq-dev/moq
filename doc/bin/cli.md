@@ -520,13 +520,14 @@ MoQ process and `moq-relay` on the LAN, with no other configuration. Without
 `--cluster-lan-secret`, anyone who can reach the listener joins, so leave it
 unset only on networks you trust. `--cluster-connect` is a MoQ side on its own,
 so it needs no `--connect`. `--connect-token` goes only to `--connect`, never to
-a cluster peer: give those `--cluster-token`. WAN cluster dials (`--cluster-connect`,
-`--cluster-api-url`) bind `--connect-bind`'s address. On port 0, each cluster
-session takes its own ephemeral port, so a redial leaves from a fresh one. A
-fixed port pins every WAN cluster dial to it, while LAN dials still take
-ephemeral ports. `--connect` binds it too, so a fixed `--connect-bind` port with
-both `--connect` and a WAN cluster peer is refused at startup: use port 0, or drop
-`--connect` (unset `MOQ_CONNECT` if it supplies the URL).
+a cluster peer: give those `--cluster-token`. Cluster QUIC dials leave from the
+listening socket (`--listen`, or the `--cluster-lan` listener), so a peer sees
+them come from the address it reaches this process at, and `--connect-bind` is
+refused beside them. With no listener, WAN cluster dials (`--cluster-connect`,
+`--cluster-api-url`) share a client on `--connect-bind`'s address. `--connect`
+binds it too, so a fixed `--connect-bind` port with both `--connect` and a WAN
+cluster peer is refused at startup: use port 0, or drop `--connect` (unset
+`MOQ_CONNECT` if it supplies the URL).
 
 ## Auth
 

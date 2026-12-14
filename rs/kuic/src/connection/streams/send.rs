@@ -167,7 +167,7 @@ impl Send {
 		(held == Held::Sent).then_some(reliable_size)
 	}
 
-	/// Release a held RESET_STREAM once all the data it holds for has been acknowledged, returning
+	/// Release a held RESET_STREAM_AT once the ordered transport takes its prefix, returning
 	/// its Reliable Size
 	pub(super) fn take_held_reset(&mut self) -> Option<u64> {
 		let SendState::ResetSent {
@@ -392,8 +392,7 @@ pub(super) enum SendState {
 	},
 	/// Reset by the application, while data below `reliable_size` is still delivered
 	///
-	/// The peer gets RESET_STREAM_AT, or, without it, a RESET_STREAM `held` until it has
-	/// acknowledged that data.
+	/// QMux holds RESET_STREAM_AT until its ordered transport takes the prefix.
 	ResetSent {
 		final_size: u64,
 		reliable_size: u64,
@@ -409,7 +408,7 @@ pub(super) enum SendState {
 pub(super) enum Held {
 	/// It went out
 	Sent,
-	/// Until the peer, which lacks RESET_STREAM_AT, acknowledged the data below the Reliable Size
+	/// Until the ordered transport takes the data below the Reliable Size
 	UntilAcked,
 	/// Until the quiesce that stopped the stream sends every reset together
 	UntilQuiesced,
@@ -836,16 +835,11 @@ impl<'a> Stream<'a> {
 		}
 	}
 
-	/// Abandon the stream, but still deliver the bytes before `offset`
+	/// Abandon the stream, keeping the prefix before `offset` only with RESET_STREAM_AT.
 	///
-	/// Nothing past `offset` is sent or retransmitted. A peer that accepts RESET_STREAM_AT gets
-	/// it at once, or on QMux once the data before `offset` went out ahead of it, and reads the
-	/// data before the error. Otherwise the data keeps being
-	/// retransmitted, and a plain RESET_STREAM follows once the peer has acknowledged all of it, a
-	/// round trip later. An acknowledgment only means the peer's QUIC stack holds the data:
-	/// RFC 9000 lets it discard data its application has not read yet on RESET_STREAM, so this
-	/// only reliably delivers data the peer parses on arrival, like a WebTransport stream header.
-	/// A peer that asked us to stop sending gets the reset at once, without the data.
+	/// A peer that accepts RESET_STREAM_AT reads the prefix before the error. QMux sends
+	/// the prefix ahead of the reset. Without the extension, or after STOP_SENDING, this
+	/// sends a plain RESET_STREAM immediately and discards all buffered data.
 	///
 	/// Fails with [`Error::Closed`] if the stream was already reset or is gone.
 	///
@@ -881,7 +875,9 @@ impl<'a> Stream<'a> {
 			// A quiesce stopped the writer so what it wrote reaches the peer, whatever the
 			// writer's own reset asks.
 			Some(Stop::Quiesce(_)) => stream.offset(),
-			None => offset,
+			// A plain RESET_STREAM lets the peer discard even acknowledged bytes.
+			None if self.state.peer_reset_stream_at => offset,
+			None => 0,
 		};
 
 		// Restore the portion of the send window consumed by the data that we aren't about to

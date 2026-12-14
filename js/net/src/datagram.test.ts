@@ -226,6 +226,48 @@ test("closing a datagram producer cancels its reads unless it finished", async (
 	expect(finished.closed.peek()).toBeNull();
 });
 
+test("closing the broadcast before its datagram producers sends readers to another route", async () => {
+	const broadcast = new Broadcast.Producer();
+	const consumer = broadcast.consume();
+	const direct = defined(broadcast.createDatagrams("direct"));
+	const reader = consumer.datagrams("direct");
+	const pending = wireOf(consumer).requestedDatagrams();
+	const requested = consumer.datagrams("requested");
+	const accepted = defined(await pending).accept();
+
+	broadcast.close();
+	direct.close();
+	accepted.close();
+	await expect(reader.recv()).rejects.toMatchObject({ code: StreamCode.Unroutable });
+	await expect(requested.recv()).rejects.toMatchObject({ code: StreamCode.Unroutable });
+	reader.close();
+	requested.close();
+	consumer.close();
+});
+
+test("closing a datagram producer before its broadcast keeps the cancellation", async () => {
+	const broadcast = new Broadcast.Producer();
+	const track = defined(broadcast.createDatagrams("test"));
+	const reader = track.consume();
+	track.close();
+	broadcast.close();
+	await expect(reader.recv()).rejects.toMatchObject({ code: StreamCode.Cancel });
+	reader.close();
+});
+
+test("finished datagrams drain after the broadcast and producer close", async () => {
+	const broadcast = new Broadcast.Producer();
+	const track = defined(broadcast.createDatagrams("test"));
+	const reader = track.consume();
+	track.write({ timestamp: seq(0n), payload: Uint8Array.of(1) });
+	track.finish();
+	broadcast.close();
+	track.close();
+	expect((await reader.recv())?.payload).toEqual(Uint8Array.of(1));
+	expect(await reader.recv()).toBeUndefined();
+	reader.close();
+});
+
 test("each datagram reader owns its copy, and edits never reach the shared byte bound", async () => {
 	const track = new Datagram.Producer("test", {});
 	const first = track.consume();

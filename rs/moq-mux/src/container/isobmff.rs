@@ -432,19 +432,14 @@ fn captioned(trak: &mp4_atom::Trak) -> Option<(usize, crate::codec::cea608::Code
 	use crate::codec::cea608::Codec;
 	match trak.mdia.minf.stbl.stsd.codecs.as_slice() {
 		[mp4_atom::Codec::Avc1(mp4_atom::Avc1 { avcc, .. }) | mp4_atom::Codec::Avc3(mp4_atom::Avc3 { avcc, .. })] => {
-			let reorder = avcc
-				.sequence_parameter_sets
-				.iter()
-				.filter_map(|sps| (Codec::H264.reorder)(sps))
-				.max();
+			let reorder = Codec::H264.record_depth(&avcc.sequence_parameter_sets);
 			Some((avcc.length_size as usize, Codec::H264, reorder))
 		}
 		[mp4_atom::Codec::Hev1(mp4_atom::Hev1 { hvcc, .. }) | mp4_atom::Codec::Hvc1(mp4_atom::Hvc1 { hvcc, .. })] => {
-			let reorder = (hvcc.arrays.iter())
+			let sets = (hvcc.arrays.iter())
 				.filter(|array| array.nal_unit_type == 33)
-				.flat_map(|array| &array.nalus)
-				.filter_map(|sps| (Codec::H265.reorder)(sps))
-				.max();
+				.flat_map(|array| &array.nalus);
+			let reorder = Codec::H265.record_depth(sets);
 			Some((hvcc.length_size_minus_one as usize + 1, Codec::H265, reorder))
 		}
 		_ => None,

@@ -7,10 +7,10 @@ persistent-object edits, including nested nulls, empty objects, added and
 removed keys, type changes, arrays, non-object roots, and prototype-named keys.
 They route every emitted frame through the Decoder, commit it, and compare the
 reconstructed JSON after every update, including updates that emit nothing.
-Each sequence varies the delta ratio and explicit encoder resets.
+Snapshot sequences vary whether deltas are enabled and when the encoder resets or restates a value.
 
-Window traces contain pushes, clamped pops, explicit resets, op
-ratios, and optional checkpoint bounds. A separate unbounded logical window
+Window traces contain pushes, clamped pops, resets, and restatements. They vary
+whether ops are enabled and optionally bound checkpoint size. A separate unbounded logical window
 checks the exact push, pop, and skip events for readers following every group,
 joining late, or dropping whole groups. The model never reads the encoder's
 checkpoint suffix. It also checks that following readers retain the complete
@@ -32,11 +32,13 @@ integers in the same range. The libraries print the shrunk input, including its
 configuration, and fast-check also prints a replay path. Matching seeds do not
 mean matching generated sequences across the languages.
 
-A failure's fix keeps the minimized case: use the shared
-`rs/moq-json/tests/vectors.json` when it reduces to a value pair; otherwise add a
-codec sequence regression with its delta ratio and reset steps.
-Do not replace the failing seed or weaken the property.
+To keep a minimized failure, paste the JSON line printed by either runner into
+the matching array and give the case a descriptive name.
 
-Window failures retain the minimized configuration, edits, reset flags, join
-choice, and whole-group drop flags in a sequence regression. A shared frame
-regression belongs in `rs/moq-json/tests/window-vectors.json`.
+- [Snapshot histories](../vectors/json/snapshot-regressions.json) include the delta setting, values, resets, and restatements.
+- [Window histories](../vectors/json/window-regressions.json) include the configuration, edits, resets, group drops, and join point.
+
+Both suites replay every saved history regardless of seed. Keep the failing
+seed and property intact. Use [snapshot vectors](../rs/moq-json/tests/vectors.json)
+for single value pairs and [window vectors](../rs/moq-json/tests/window-vectors.json)
+for individual frames.

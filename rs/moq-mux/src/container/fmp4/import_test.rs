@@ -4811,6 +4811,15 @@ async fn captions_survive_negative_composition_offsets() {
 /// tick, decoded in order and presenting at `presented` ticks plus `delay`, and check every caption
 /// arrives in presentation order, unwrapped and passed through.
 async fn field_coded_captions_keep_every_caption(presented: &[u64], delay: u64) {
+	check_field_captions(
+		&avc1_init(crate::codec::h264::fixtures::SPS_FIELD, None),
+		presented,
+		delay,
+	)
+	.await;
+}
+
+async fn check_field_captions(init: &[u8], presented: &[u64], delay: u64) {
 	const NON_SYNC: u32 = 0x0001_0000;
 	const TICK: u64 = 3000;
 	let samples: Vec<_> = (presented.iter().enumerate())
@@ -4836,9 +4845,7 @@ async fn field_coded_captions_keep_every_caption(presented: &[u64], delay: u64) 
 		let consumer = broadcast.consume();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 		let mut importer = super::Import::new(broadcast, catalog.reserve()).with_cmaf(passthrough);
-		importer
-			.decode(&avc1_init(crate::codec::h264::fixtures::SPS_FIELD, None))
-			.unwrap();
+		importer.decode(init).unwrap();
 		importer.decode(&signed_fragment(1, 0, TICK, &samples)).unwrap();
 		let _finished = importer.finish().unwrap();
 		let snapshot = catalog.snapshot();
@@ -4851,6 +4858,20 @@ async fn field_coded_captions_keep_every_caption(presented: &[u64], delay: u64) 
 		want.sort();
 		assert_eq!(got, want, "passthrough {passthrough}");
 	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn mixed_sps_record_keeps_late_captions() {
+	use crate::codec::h264::fixtures::{SPS_FIELD, SPS_PYRAMID};
+	let (ftyp, mut moov) = decode_init(&avc1_init(SPS_PYRAMID, None));
+	let mp4_atom::Codec::Avc1(entry) = &mut moov.trak[0].mdia.minf.stbl.stsd.codecs[0] else {
+		panic!()
+	};
+	entry.avcc.sequence_parameter_sets.push(SPS_FIELD.to_vec());
+	let mut init = Vec::new();
+	ftyp.encode(&mut init).unwrap();
+	moov.encode(&mut init).unwrap();
+	check_field_captions(&init, &[0, 2, 3, 4, 1], 3).await;
 }
 
 /// A sample whose decode time equals its presentation time still has one to wait on, so a

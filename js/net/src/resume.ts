@@ -2078,7 +2078,7 @@ class Reader implements ResumeSource {
 		// A copy failing is no verdict: another route or a fill may still deliver the group, and one
 		// it failed while buffered is handed out to continue through its recovery. Only a skip it
 		// failed with, or a stale verdict, says anything of the track.
-		if (dropped.failed && dropped.reason === "drop") return undefined;
+		if (dropped.reason === "drop" && (dropped.failed || copyFailed(serving))) return undefined;
 		if (dropped.start >= dropped.end) return undefined;
 		// A stale run the copy holds came from its upstream, which a new subscription may supersede.
 		const received =
