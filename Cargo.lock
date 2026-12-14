@@ -2162,6 +2162,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fdeflate"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e6853b52649d4ac5c0bd02320cddc5ba956bdb407c4b75a2c6b75bf51500f8c"
+dependencies = [
+ "simd-adler32",
+]
+
+[[package]]
 name = "fiat-crypto"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3488,6 +3497,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "jpeg-encoder"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6"
+
+[[package]]
 name = "js-sys"
 version = "0.3.106"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4125,6 +4140,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
 dependencies = [
  "adler2",
+ "simd-adler32",
 ]
 
 [[package]]
@@ -4966,6 +4982,7 @@ dependencies = [
  "fast_image_resize",
  "futures",
  "hang",
+ "jpeg-encoder",
  "kio",
  "kodecs-h264",
  "kodecs-h265",
@@ -4995,6 +5012,7 @@ dependencies = [
  "openh264",
  "openh264-sys2",
  "pipewire",
+ "png",
  "pollster",
  "swole",
  "sync_wrapper",
@@ -6326,6 +6344,19 @@ name = "plain"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
+
+[[package]]
+name = "png"
+version = "0.18.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60769b8b31b2a9f263dae2776c37b1b28ae246943cf719eb6946a1db05128a61"
+dependencies = [
+ "bitflags 2.13.2",
+ "crc32fast",
+ "fdeflate",
+ "flate2",
+ "miniz_oxide 0.8.9",
+]
 
 [[package]]
 name = "polling"
@@ -10449,6 +10480,7 @@ dependencies = [
  "clap",
  "clap_builder",
  "const-oid",
+ "crc32fast",
  "crossbeam-utils",
  "crypto-common 0.1.7",
  "der",
@@ -10488,6 +10520,7 @@ dependencies = [
  "log",
  "md-5 0.11.0",
  "memchr",
+ "miniz_oxide 0.8.9",
  "mio",
  "nom 7.1.3",
  "nom 8.0.0",
@@ -10531,6 +10564,7 @@ dependencies = [
  "serde_spanned 1.1.3",
  "serde_with",
  "signature",
+ "simd-adler32",
  "siphasher",
  "slab",
  "smallvec",

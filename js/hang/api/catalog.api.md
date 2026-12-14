@@ -470,6 +470,15 @@ export const RootSchema: ZodMiniObject<{
 			track?: string | undefined;
 		}>, Record<string, unknown>>>;
 	}, $strip>>;
+	thumbnail: ZodMiniOptional<ZodMiniObject<{
+		renditions: ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, {
+			broadcast?: RelativeBroadcast | undefined;
+			height: U53;
+			mime: string;
+			track?: string | undefined;
+			width: U53;
+		}>, Record<string, unknown>>>;
+	}, $strip>>;
 	version: ZodMiniOptional<ZodMiniNumber<number>>;
 	video: ZodMiniOptional<ZodMiniObject<{
 		display: ZodMiniOptional<ZodMiniObject<{
@@ -568,6 +577,7 @@ export interface Skipped {
 	include: Record<string, number>;
 	json: Record<string, number>;
 	text: Record<string, number>;
+	thumbnail?: Record<string, number>;
 	version: number;
 	video: Record<string, number>;
 }
@@ -654,6 +664,28 @@ export const TextSchema: ZodMiniObject<{
 		lang?: string | undefined;
 		role: string;
 		track?: string | undefined;
+	}>, Record<string, unknown>>>;
+}, $strip>;
+
+export type Thumbnail = infer<typeof ThumbnailSchema>;
+
+export type ThumbnailConfig = infer<typeof ThumbnailConfigSchema>;
+
+export const ThumbnailConfigSchema: ZodMiniObject<{
+	broadcast: ZodMiniOptional<ZodMiniType<RelativeBroadcast, string, $ZodTypeInternals<RelativeBroadcast, string>>>;
+	height: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
+	mime: ZodMiniString<string>;
+	track: ZodMiniOptional<ZodMiniString<string>>;
+	width: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
+}, $strip>;
+
+export const ThumbnailSchema: ZodMiniObject<{
+	renditions: ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, {
+		broadcast?: RelativeBroadcast | undefined;
+		height: U53;
+		mime: string;
+		track?: string | undefined;
+		width: U53;
 	}>, Record<string, unknown>>>;
 }, $strip>;
 

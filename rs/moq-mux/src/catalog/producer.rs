@@ -97,6 +97,7 @@ impl<E: CatalogExt> State<E> {
 		catalog.video.enabled().next().is_some()
 			|| catalog.audio.enabled().next().is_some()
 			|| !catalog.text.renditions.is_empty()
+			|| !catalog.thumbnail.is_empty()
 			|| !catalog.json.tracks.is_empty()
 			|| !catalog.binary.tracks.is_empty()
 			|| self.ext_tracks.as_ref().is_some_and(|lists| lists(&mut catalog.ext))
@@ -1735,9 +1736,7 @@ impl<E: CatalogExt> DerefMut for Guard<'_, E> {
 impl Guard<'_, Extra> {
 	/// Set (or replace) a top-level application catalog section, republished on drop.
 	///
-	/// Errors if `name` is a HANG root (`video`, `audio`, `sync`, `text`, `json`, `binary`,
-	/// `stats`, `echo`, `include`, or the retired `archive`, `clock`, `media`, and `timeline`) or an
-	/// MSF root (`version`, `generatedAt`, `isComplete`, `tracks`, or `initDataList`).
+	/// [`Extra::set`] rejects reserved Hang and MSF root names, including retired sections.
 	pub fn set_section(&mut self, name: impl Into<String>, value: serde_json::Value) -> crate::Result<()> {
 		self.save();
 		self.state.catalog.ext.set(name, value)?;

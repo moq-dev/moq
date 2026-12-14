@@ -131,6 +131,8 @@ bytes = { workspace = true }
 fast_image_resize = "6"
 # Catalog types (VideoConfig / VideoCodec) the decode consumer reads.
 hang = { workspace = true }
+# Pure Rust still encoders for thumbnail tracks. No platform image libraries.
+jpeg-encoder = "0.7.1"
 kio = { workspace = true, features = ["runtime"] }
 # Reading the color space an H.264 SPS signals, to label decoded pictures
 # whose backend does not, and the SPS openh264's output order relabels.
@@ -151,6 +153,7 @@ openh264 = { version = "0.9.8", optional = true }
 # features it needs; cargo unifies this on the same version it depends on, so the
 # raw API types stay identical.
 openh264-sys2 = { version = "0.9.8", default-features = false, optional = true }
+png = "0.18.1"
 # Keeps `decode::Consumer` `Sync` around a `!Sync` reader it reaches only through `&mut self`.
 # Already in the workspace graph via axum, reqwest, and tower.
 sync_wrapper = "1.0.2"
@@ -344,6 +347,8 @@ test-env = { path = "../test-env" }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
+# Decode published JPEG thumbnails independently of the encoder.
+zune-jpeg = "0.5"
 
 # A static library the SwiftUI shell beside it calls, since iOS capture needs
 # an app; empty off iOS. `examples/ios-capture/run.sh` builds and launches it.

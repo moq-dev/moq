@@ -89,6 +89,9 @@ pub(crate) enum Teardown {
 	Detach,
 }
 
+/// The result of a single [`Worker::request`].
+pub(crate) type Reply<T> = oneshot::Sender<Result<T, Error>>;
+
 /// A codec running on its own thread, and the channel to it.
 ///
 /// `R` is the request type the codec's serve loop matches on, and `I` what the
@@ -161,10 +164,7 @@ impl<R: Send + 'static, I: Send + 'static> Worker<R, I> {
 	/// advances the codec, but its reply lands in a dropped receiver. Letting the
 	/// next call proceed would produce a stream quietly missing whatever that
 	/// request produced, so the worker refuses instead.
-	pub(crate) async fn request<T>(
-		&mut self,
-		build: impl FnOnce(oneshot::Sender<Result<T, Error>>) -> R,
-	) -> Result<T, Error> {
+	pub(crate) async fn request<T>(&mut self, build: impl FnOnce(Reply<T>) -> R) -> Result<T, Error> {
 		if self.abandoned {
 			return Err(abandoned());
 		}

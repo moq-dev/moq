@@ -11,9 +11,10 @@ import { IncludeSchema } from "./include.ts";
 import { JsonSchema } from "./json.ts";
 import type { RelativeBroadcast } from "./path.ts";
 import { PRIORITY } from "./priority.ts";
-import { renditions, SKIPPED } from "./section.ts";
+import { countSchema, renditions, SKIPPED } from "./section.ts";
 import { StatsSchema } from "./stats.ts";
 import { TextSchema } from "./text.ts";
+import { ThumbnailSchema } from "./thumbnail.ts";
 import { TimelineSchema } from "./timeline.ts";
 import { track } from "./track.ts";
 import { UnsupportedVersion, VERSION, VersionSchema } from "./version.ts";
@@ -43,7 +44,7 @@ const RootVersionSchema = VersionSchema.check(
 /**
  * The root catalog: the base sections every hang broadcast carries.
  *
- * The media sections are `video`, `audio`, and `text`, alongside `sync`, the broadcast's timeline:
+ * The media sections are `video`, `audio`, `text`, and `thumbnail`, alongside `sync`, the broadcast's timeline:
  * its `clock` (the one wall-clock mapping) and its join `interval`. `json` and `binary` list application data tracks that aren't media. A section is omitted
  * when it holds no tracks. `stats` names the publisher's media snapshot track, `echo`
  * solicits viewer feedback under a relative broadcast prefix, and `include` lists whole
@@ -74,6 +75,7 @@ export const RootSchema = z.looseObject({
 	stats: z.optional(StatsSchema),
 	echo: z.optional(EchoSchema),
 	text: z.optional(TextSchema),
+	thumbnail: z.optional(ThumbnailSchema),
 	json: z.optional(JsonSchema),
 	binary: z.optional(BinarySchema),
 	include: z.optional(renditions(IncludeSchema, "include")),
@@ -93,6 +95,8 @@ export interface Skipped {
 	audio: Record<string, number>;
 	/** Skipped text renditions. */
 	text: Record<string, number>;
+	/** Skipped still image renditions. */
+	thumbnail?: Record<string, number>;
 	/** Skipped JSON tracks. */
 	json: Record<string, number>;
 	/** Skipped binary tracks. */
@@ -115,6 +119,7 @@ export function skipped(root: Root): Skipped | undefined {
 		video: of(root.video?.renditions),
 		audio: of(root.audio?.renditions),
 		text: of(root.text?.renditions),
+		thumbnail: of(root.thumbnail?.renditions),
 		json: of(root.json?.tracks),
 		binary: of(root.binary?.tracks),
 		include: of(root.include),
@@ -211,6 +216,16 @@ export function encode(root: Root): Root {
 		value.audio = { ...value.audio, renditions: versioned(unwrapped(value.audio.renditions), entryVersion) };
 	if (value.text)
 		value.text = { ...value.text, renditions: versioned(unwrapped(value.text.renditions), entryVersion) };
+	if (value.thumbnail) {
+		const renditions = versioned(value.thumbnail.renditions, (id, entry) => {
+			// A hand-built u53 can be zero or wider than a pixel dimension.
+			countSchema.parse(entry.width);
+			countSchema.parse(entry.height);
+			return entryVersion(id, entry);
+		});
+		if (Object.keys(renditions).length) value.thumbnail = { ...value.thumbnail, renditions };
+		else delete value.thumbnail;
+	}
 	if (value.json) value.json = { ...value.json, tracks: versioned(value.json.tracks, entryVersion) };
 	if (value.binary) value.binary = { ...value.binary, tracks: versioned(value.binary.tracks, entryVersion) };
 	if (value.include) value.include = versioned(value.include, () => undefined);
@@ -237,6 +252,7 @@ export function checkResolvable(root: Root, base: Moq.Path.Valid): Root {
 		root.video?.renditions,
 		root.audio?.renditions,
 		root.text?.renditions,
+		root.thumbnail?.renditions,
 		root.json?.tracks,
 		root.binary?.tracks,
 		root.include,
