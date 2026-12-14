@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import fc from "fast-check";
 import { Producer } from "./broadcast.ts";
 import { BroadcastCache } from "./consume.ts";
 import { defined } from "./defined.test-util.ts";
@@ -242,4 +243,65 @@ test("a cached broadcast is reused only within the epoch it was consumed through
 	for (const consumer of [held, fresh, shared]) consumer?.close();
 	source.close();
 	replacement.close();
+});
+
+test("a cached path's pick, kept up to date by each announce and withdraw, matches one ranked afresh", () => {
+	const path = Path.from("a/b/c");
+	const prefixes = ["a/b/c", "a/b", "a", "", "a/x"].map((prefix) => Path.from(prefix));
+	const identities = [undefined, Identity.parse("x"), Identity.parse("y")];
+	const route = fc.record({
+		identity: fc.constantFrom(...identities),
+		epoch: fc.constantFrom(0n, 0n, 1n),
+		cost: fc.constantFrom(0n, 0n, 1n),
+		claimed: fc.boolean(),
+		above: fc.constantFrom(0n, 0n, 1n),
+		draining: fc.constantFrom(false, false, true),
+	});
+	const op = fc.record({
+		prefix: fc.nat(prefixes.length - 1),
+		owner: fc.nat(2),
+		withdraw: fc.boolean(),
+		restart: fc.boolean(),
+		// Whether a third cache, not yet holding the path, picks it before this change and caches
+		// it after, as a consume racing an announcement does.
+		late: fc.boolean(),
+		route,
+	});
+	fc.assert(
+		fc.property(fc.array(op, { minLength: 10, maxLength: 60 }), (ops) => {
+			const owners = [{}, {}, {}];
+			// One cache holds a consume of the path, so each change updates its ranking in place;
+			// the other holds none, so each pick ranks every announcement afresh.
+			const cached = new BroadcastCache();
+			const fresh = new BroadcastCache();
+			const late = new BroadcastCache();
+			let caught = false;
+			const source = new Producer();
+			// Pinned rather than blind, so no announcement lets it go.
+			cached.insert(path, cached.pinned(path, Identity.parse("held")), source.consume());
+			// A blind pick is a fresh object each time: no announcement won.
+			const pick = (cache: BroadcastCache) => {
+				const { route } = cache.identity(path);
+				return "hops" in route ? route : undefined;
+			};
+			for (const { prefix, owner, withdraw, restart, late: catching, route } of ops) {
+				// One object for all, so a pick names which announcement won.
+				const announced = { ...WireRoute.default, ...route };
+				const catches = catching && !caught;
+				if (catches) late.identity(path);
+				for (const cache of [cached, fresh, late]) {
+					if (withdraw) cache.withdraw(prefixes[prefix], owners[owner]);
+					else cache.announce(prefixes[prefix], owners[owner], announced, restart);
+				}
+				if (catches) {
+					late.insert(path, late.pinned(path, Identity.parse("held")), source.consume());
+					caught = true;
+				}
+				expect(pick(cached)).toBe(pick(fresh));
+				if (caught) expect(pick(late)).toBe(pick(fresh));
+			}
+			source.close();
+		}),
+		{ numRuns: 300 },
+	);
 });
