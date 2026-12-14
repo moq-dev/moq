@@ -21,6 +21,21 @@ ffi = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ffi)
 
 
+class ReleasePin(unittest.TestCase):
+    def test_checked_in_archives(self):
+        package = REPO / "cpp/moq"
+        release = (package / "FFI_VERSION").read_text().strip()
+        hashes = json.loads((package / "FFI_SHA256.json").read_text())
+        if not release:
+            self.assertEqual(hashes, {})
+            return
+        self.assertRegex(release, r"^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}$")
+        self.assertIsInstance(hashes, dict)
+        self.assertEqual(set(hashes), {ffi.name(release, target) + ".tar.gz" for target in ffi.TARGETS})
+        for digest in hashes.values():
+            self.assertRegex(digest, r"^[0-9a-f]{64}\Z")
+
+
 class Inputs(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

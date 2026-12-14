@@ -266,6 +266,17 @@ class Versions(unittest.TestCase):
             self.assertIn("lockfile version differs", self.check(ok=False).stderr)
             self.write(path, text)
 
+    def test_native_pin_tracks_shared_minor(self):
+        self.write("cpp/moq/FFI_VERSION", "0.21.3\n")
+        self.write("cpp/moq/FFI_SHA256.json", '{"old": "hash"}\n')
+        self.cut()
+        self.assertEqual((self.root / "cpp/moq/FFI_VERSION").read_text(), "")
+        self.assertEqual(json.loads((self.root / "cpp/moq/FFI_SHA256.json").read_text()), {})
+        self.write("cpp/moq/FFI_VERSION", "0.22.3\n")
+        self.check()
+        self.write("cpp/moq/FFI_VERSION", "0.21.3\n")
+        self.assertIn("FFI_VERSION", self.check(ok=False).stderr)
+
     def test_ffi_constraints_advance_and_reject_stale_ranges(self):
         self.cut()
         for path, pattern, template in module.FFI_REQUIREMENTS:

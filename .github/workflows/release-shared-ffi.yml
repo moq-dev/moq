@@ -1,6 +1,6 @@
 name: Release FFI
 
-# Default-feature libraries are identical across Go, Kotlin, Swift and C++: build
+# Default-feature libraries are identical across Go, Kotlin, Swift, C and C++: build
 # each target once, then preserve each package's own artifacts and publishers.
 on:
   push:
@@ -120,7 +120,9 @@ jobs:
         run: just cpp ffi stage --version "$VERSION" --target "$TARGET" --library native-library --output native-input
       - name: Check installed consumers
         shell: bash
-        run: just cpp check --ffi-dir "$GITHUB_WORKSPACE/native-input"
+        run: |
+          just cpp check --ffi-dir "$GITHUB_WORKSPACE/native-input"
+          just c check --ffi-dir "$GITHUB_WORKSPACE/native-input"
       - name: Archive validated input
         run: just cpp ffi archive --directory native-input --output native-dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
