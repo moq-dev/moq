@@ -6544,6 +6544,17 @@ impl Rooted {
 	}
 }
 
+/// One identity's routes at a prefix, and their newest epoch, so a route at it is known
+/// unsuperseded without a scan of the others.
+#[derive(Default)]
+struct Identified {
+	ids: BTreeSet<u64>,
+	/// The newest epoch among the routes, live or not.
+	newest: u64,
+	/// How many routes hold [`Self::newest`].
+	at_newest: usize,
+}
+
 /// The routes announced at one prefix, indexed so that a route arriving, changing, or
 /// leaving costs work in what it changes, never in every route held there: a peer may
 /// stack as many claims at one path as its announce cap allows.
@@ -6559,10 +6570,7 @@ struct Entries {
 	own_ranked: BTreeSet<Ranking>,
 	/// Every route by identity: the epochs and closest ways that rank a route are among
 	/// its identity's.
-	identities: HashMap<Identity, BTreeSet<u64>>,
-	/// How many routes of each identity hold each epoch, so a route at its identity's newest
-	/// is known unsuperseded without a scan of the others.
-	epochs: HashMap<Identity, BTreeMap<u64, usize>>,
+	identities: HashMap<Identity, Identified>,
 	/// The live routes by the last hop of their chain: the peer they came from.
 	senders: HashMap<Hop, BTreeSet<u64>>,
 	/// Every route by each hop of its chain: the ones a withdrawal through a hop marks stale.
@@ -6798,13 +6806,16 @@ impl Entries {
 				self.senders.entry(*sender).or_default().insert(entry.id);
 			}
 		}
-		self.identities
-			.entry(entry.identity.clone())
-			.or_default()
-			.insert(entry.id);
-		*(self.epochs.entry(entry.identity.clone()).or_default())
-			.entry(entry.epoch)
-			.or_default() += 1;
+		let identified = self.identities.entry(entry.identity.clone()).or_default();
+		identified.ids.insert(entry.id);
+		match entry.epoch.cmp(&identified.newest) {
+			std::cmp::Ordering::Greater => {
+				identified.newest = entry.epoch;
+				identified.at_newest = 1;
+			}
+			std::cmp::Ordering::Equal => identified.at_newest += 1,
+			std::cmp::Ordering::Less => {}
+		}
 		for hop in entry.hops.iter() {
 			self.hops.entry(*hop).or_default().insert(entry.id);
 		}
@@ -6840,16 +6851,22 @@ impl Entries {
 				take(&mut self.senders, sender, entry.id);
 			}
 		}
-		take(&mut self.identities, &entry.identity, entry.id);
-		if let Some(epochs) = self.epochs.get_mut(&entry.identity) {
-			if let Some(count) = epochs.get_mut(&entry.epoch) {
-				*count -= 1;
-				if *count == 0 {
-					epochs.remove(&entry.epoch);
+		if let Some(identified) = self.identities.get_mut(&entry.identity) {
+			identified.ids.remove(&entry.id);
+			if identified.ids.is_empty() {
+				self.identities.remove(&entry.identity);
+			} else if entry.epoch == identified.newest {
+				identified.at_newest -= 1;
+				// The last at the newest epoch left: rank the rest, which it superseded, afresh.
+				if identified.at_newest == 0 {
+					let epochs = identified
+						.ids
+						.iter()
+						.filter_map(|id| self.by_id.get(id))
+						.map(|other| other.epoch);
+					identified.newest = epochs.clone().max().unwrap_or_default();
+					identified.at_newest = epochs.filter(|epoch| *epoch == identified.newest).count();
 				}
-			}
-			if epochs.is_empty() {
-				self.epochs.remove(&entry.identity);
 			}
 		}
 		for hop in entry.hops.iter() {
@@ -6952,12 +6969,17 @@ impl Entries {
 
 	/// The newest epoch among the routes of `identity`, live or not.
 	fn newest(&self, identity: &Identity) -> Option<u64> {
-		Some(*self.epochs.get(identity)?.last_key_value()?.0)
+		self.identities.get(identity).map(|identified| identified.newest)
 	}
 
 	/// The routes of `identity`.
 	fn of(&self, identity: &Identity) -> impl Iterator<Item = &RouteEntry> + Clone {
-		(self.identities.get(identity).into_iter().flatten()).filter_map(|id| self.by_id.get(id))
+		(self
+			.identities
+			.get(identity)
+			.into_iter()
+			.flat_map(|identified| &identified.ids))
+		.filter_map(|id| self.by_id.get(id))
 	}
 
 	/// The ids of the routes whose chain passes through `hop`.
@@ -7717,7 +7739,7 @@ impl RouteTable {
 	/// winner. Past that front, or at a root no cursor registered with [`Self::add_root`], the
 	/// routes above are scanned and ranked instead. Epochs and closest ways are judged across
 	/// both, since a claim filed at `root` but shown above it is in the same tier, and the same
-	/// claim, as one filed where it is shown. Allocates only to scan.
+	/// claim, as one filed where it is shown. Allocates nothing.
 	fn best_at_root<'a>(
 		&'a self,
 		root: &Path,
@@ -7739,15 +7761,11 @@ impl RouteTable {
 		let best_above = match front {
 			Some(entry) => Some(entry),
 			// The winner, if any, ranks past the front, or no cursor keeps one here.
-			None if rooted.is_none_or(|rooted| rooted.unranked > 0) => {
-				let mut above: Vec<_> = (self.ancestors(root))
-					.flat_map(|entries| entries.iter().map(move |entry| (entries, entry)))
-					.filter(|(_, entry)| entry.live())
-					.map(|(entries, entry)| (Rooted::key(root, entry), entries, entry))
-					.collect();
-				above.sort_unstable_by_key(|(key, ..)| *key);
-				(above.into_iter()).find_map(|(_, entries, entry)| judge(entries, entry).then_some(entry))
-			}
+			None if rooted.is_none_or(|rooted| rooted.unranked > 0) => (self.ancestors(root))
+				.flat_map(|entries| entries.iter().map(move |entry| (entries, entry)))
+				.filter(|(entries, entry)| entry.live() && judge(entries, entry))
+				.map(|(_, entry)| entry)
+				.min_by_key(|entry| Rooted::key(root, entry)),
 			None => None,
 		};
 		// A route at the root that loses to one above, superseded or standing by, supersedes

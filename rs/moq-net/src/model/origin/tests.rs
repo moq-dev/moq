@@ -10164,8 +10164,14 @@ proptest::proptest! {
 			// The indexes hold exactly what the routes do.
 			let live = entries.iter().filter(|entry| entry.live()).count();
 			proptest::prop_assert_eq!(entries.ranked.len(), live);
-			let identified: usize = entries.identities.values().map(BTreeSet::len).sum();
+			let identified: usize = entries.identities.values().map(|identified| identified.ids.len()).sum();
 			proptest::prop_assert_eq!(identified, entries.iter().count());
+			for (identity, identified) in &entries.identities {
+				let newest = entries.of(identity).map(|entry| entry.epoch).max();
+				proptest::prop_assert_eq!(Some(identified.newest), newest);
+				let at_newest = entries.of(identity).filter(|entry| Some(entry.epoch) == newest).count();
+				proptest::prop_assert_eq!(identified.at_newest, at_newest);
+			}
 			let legacy_peer = entries
 				.iter()
 				.filter(|entry| entry.node.is_none() && entry.link != Link::Local && entry.link != Link::Upstream)
