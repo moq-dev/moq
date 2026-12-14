@@ -43,10 +43,12 @@ use super::channel::FrameChannel;
 use super::mode::Request;
 use super::portal;
 use super::pump::Geometry;
+use super::settle::{Settle, Settled};
 use super::{Config, Stream};
 use crate::color::{Primaries, Range};
 use crate::frame::{DmaBuf, DmaBufFrame, DmaBufLayout, DmaBufPlane, DrmFormat, I420, Surface, wait_dma_buf_readable};
 use crate::{Color, Error, Size};
+use kio::clock::Instant;
 
 const DEFAULT_FRAMERATE: u32 = 30;
 // libspa 0.10 omits this flag from its safe wrapper, but exposes the raw bits.
@@ -146,7 +148,7 @@ async fn start(config: &Config, capture: Capture, session: Option<SessionGuard>)
 				geo_tx: Some(geo_tx),
 				generation: 0,
 				dmabuf_modifier: None,
-				terminal: None,
+				output: Output::Starting,
 			}));
 			if let Err(e) = run_loop(CaptureLoop {
 				capture,
@@ -364,8 +366,13 @@ struct State {
 	generation: u64,
 	/// Explicit DRM modifier from the negotiated DMA-BUF format.
 	dmabuf_modifier: Option<u64>,
-	/// Why a live stream ended, if it was not an intentional restart or teardown.
-	terminal: Option<Error>,
+	output: Output,
+}
+
+enum Output {
+	Starting,
+	Streaming(Settle<(u32, u32)>),
+	Ended(Option<Error>),
 }
 
 impl State {
@@ -846,7 +853,6 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 	let _listener = stream
 		.add_local_listener::<()>()
 		.state_changed({
-			let mainloop = mainloop.downgrade();
 			let state = state.clone();
 			move |_, _, _, new| {
 				// Error is fatal; Unconnected after setup means the user stopped
@@ -865,21 +871,17 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 					if let Some(selection) = &selection {
 						selection.replace_restore(None);
 					}
-					state.borrow_mut().terminal = Some(Error::SourceUnavailable(match &new {
+					state.borrow_mut().output = Output::Ended(Some(Error::SourceUnavailable(match &new {
 						pw::stream::StreamState::Error(error) => format!("PipeWire stream failed: {error}"),
 						_ => format!("the selected {} is no longer available", role.to_lowercase()),
-					}));
+					})));
 					tracing::debug!(?kind, state = ?new, "capture stream ended");
-					if let Some(mainloop) = mainloop.upgrade() {
-						mainloop.quit();
-					}
 				}
 			}
 		})
 		.param_changed({
 			let state = state.clone();
 			let chan = chan.clone();
-			let mainloop = mainloop.downgrade();
 			move |stream, _, id, param| {
 				let Some(param) = param else { return };
 				if id != spa::param::ParamType::Format.as_raw() {
@@ -960,10 +962,7 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 							Some(tx) => drop(tx.send(Err(e))),
 							None => {
 								tracing::warn!(error = %e, "unsupported pipewire video color space");
-								state.terminal = Some(e);
-								if let Some(mainloop) = mainloop.upgrade() {
-									mainloop.quit();
-								}
+								state.output = Output::Ended(Some(e));
 							}
 						}
 						return;
@@ -987,29 +986,14 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 					// The encoder's geometry and VUI are fixed when it opens. End the
 					// stream so the encode loop reopens it with the new format.
 					tracing::info!(width, height, ?color, "capture format changed; restarting the stream");
-					if let Some(mainloop) = mainloop.upgrade() {
-						mainloop.quit();
-					}
+					state.output = Output::Ended(None);
 				}
 			}
 		})
 		.process({
 			let state = state.clone();
 			let chan = chan.clone();
-			let restart = mainloop.downgrade();
-			let mainloop = mainloop.downgrade();
 			let return_tx = return_tx.clone();
-			let mut output_size = None;
-			let mut publish = move |surface: Surface| {
-				let dimensions = (surface.width(), surface.height());
-				if *output_size.get_or_insert(dimensions) == dimensions {
-					chan.push(surface);
-				} else if let Some(mainloop) = restart.upgrade() {
-					// As on format renegotiation, reopen the encoder at the new size.
-					chan.forget();
-					mainloop.quit();
-				}
-			};
 			move |stream, _| {
 				let mut state = state.borrow_mut();
 				let Some((width, height)) = state.geometry else { return };
@@ -1071,13 +1055,27 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 						..layout
 					};
 					let Some(cropped) = crop::apply(full, state.format.format(), region) else {
-						tracing::warn!("invalid PipeWire video crop");
+						state.output =
+							Output::Ended(Some(Error::SourceUnavailable("invalid PipeWire video crop".into())));
 						return;
 					};
 					cropped
 				} else {
 					(0, layout)
 				};
+				let dimensions = (layout.width, layout.height);
+				match &mut state.output {
+					Output::Starting => state.output = Output::Streaming(Settle::new(dimensions)),
+					Output::Streaming(settle) => match settle.observe(&dimensions, Instant::now()) {
+						Settled::Open => {}
+						Settled::Waiting => return,
+						Settled::Changed => {
+							state.output = Output::Ended(None);
+							return;
+						}
+					},
+					Output::Ended(_) => return,
+				}
 				// A JPEG spans its chunk, whatever its layout would suggest. An
 				// empty one carries no frame.
 				let required = match state.format.format() {
@@ -1125,6 +1123,28 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 						}
 					};
 					let Some(offset) = offset.checked_add(skip) else { return };
+					let lease = buffer.lease(state.generation);
+					let inner = Arc::new(PipeWireDmaBuf {
+						fd,
+						return_tx: return_tx.clone(),
+						lease,
+						map_offset,
+						allocation_size,
+						data_offset: offset,
+						layout,
+						format,
+						modifier,
+						color,
+					});
+					// A shifted plane can violate GPU import alignment even when
+					// every visible byte fits. Only export the producer's origin.
+					if skip != 0 {
+						match inner.download_i420() {
+							Ok(frame) => chan.push(Surface::I420(frame)),
+							Err(error) => state.output = Output::Ended(Some(error)),
+						}
+						return;
+					}
 					let Some(base) = u32::try_from(offset)
 						.ok()
 						.and_then(|offset| map_offset.checked_add(offset))
@@ -1148,19 +1168,6 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 					} else {
 						vec![DmaBufPlane::new(base, layout.stride)]
 					};
-					let lease = buffer.lease(state.generation);
-					let inner = Arc::new(PipeWireDmaBuf {
-						fd,
-						return_tx: return_tx.clone(),
-						lease,
-						map_offset,
-						allocation_size,
-						data_offset: offset,
-						layout,
-						format,
-						modifier,
-						color,
-					});
 					match DmaBuf::adopt(
 						DmaBufLayout {
 							format,
@@ -1171,7 +1178,7 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 						},
 						inner,
 					) {
-						Ok(frame) => publish(Surface::DmaBuf(frame)),
+						Ok(frame) => chan.push(Surface::DmaBuf(frame)),
 						Err(e) => tracing::warn!(error = %e, "invalid PipeWire DMA-BUF"),
 					}
 					return;
@@ -1205,12 +1212,9 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 				// representation this stream cannot read.
 				let Some(bytes) = data.data() else {
 					tracing::warn!("pipewire buffer is not CPU-mapped; stopping capture");
-					state.terminal = Some(Error::SourceUnavailable(
+					state.output = Output::Ended(Some(Error::SourceUnavailable(
 						"PipeWire buffer is not CPU-mapped".to_string(),
-					));
-					if let Some(mainloop) = mainloop.upgrade() {
-						mainloop.quit();
-					}
+					)));
 					return;
 				};
 				let Some(allocation) = bytes.get(..allocation_size) else {
@@ -1261,14 +1265,11 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 				};
 				match converted {
 					Ok(None) => {}
-					Ok(Some(i420)) => publish(Surface::I420(i420)),
+					Ok(Some(i420)) => chan.push(Surface::I420(i420)),
 					Err(e) => {
 						// Persistent (bad format), not per-frame; stop rather than spam.
 						tracing::warn!(?kind, error = %e, "frame conversion failed; stopping capture");
-						state.terminal = Some(e);
-						if let Some(mainloop) = mainloop.upgrade() {
-							mainloop.quit();
-						}
+						state.output = Output::Ended(Some(e));
 					}
 				}
 			}
@@ -1288,7 +1289,6 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 	let _node_listener = registry
 		.add_listener_local()
 		.global_remove({
-			let mainloop = mainloop.downgrade();
 			let state = state.clone();
 			move |id| {
 				if id != node_id {
@@ -1298,14 +1298,11 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 				if let Some(selection) = &removed_selection {
 					selection.replace_restore(None);
 				}
-				state.borrow_mut().terminal = Some(Error::SourceUnavailable(format!(
+				state.borrow_mut().output = Output::Ended(Some(Error::SourceUnavailable(format!(
 					"the selected {} is no longer available",
 					role.to_lowercase()
-				)));
+				))));
 				tracing::debug!(?kind, node = id, "capture node removed");
-				if let Some(mainloop) = mainloop.upgrade() {
-					mainloop.quit();
-				}
 			}
 		})
 		.register();
@@ -1328,21 +1325,33 @@ fn run_loop(args: CaptureLoop) -> Result<(), Error> {
 		)
 		.map_err(|e| err("pipewire stream connect", e))?;
 
-	// Quit when the Stream drops.
 	let _quit = quit_rx.attach(mainloop.loop_(), {
-		let mainloop = mainloop.downgrade();
-		move |_| {
-			if let Some(mainloop) = mainloop.upgrade() {
-				mainloop.quit();
-			}
-		}
+		let state = state.clone();
+		move |_| state.borrow_mut().output = Output::Ended(None)
 	});
 
-	mainloop.run();
-	let terminal = state.borrow_mut().terminal.take();
-	match terminal {
-		Some(error) => Err(error),
-		None => Ok(()),
+	// Wait for PipeWire events or the resize deadline. A static window may
+	// never send another frame after the user releases the edge.
+	loop {
+		let deadline = match &mut state.borrow_mut().output {
+			Output::Starting => None,
+			Output::Streaming(settle) => settle.deadline(),
+			Output::Ended(error) => return error.take().map_or(Ok(()), Err),
+		};
+		let timeout = if let Some(deadline) = deadline {
+			let left = deadline - Instant::now();
+			if left.is_zero() {
+				return Ok(());
+			}
+			// PipeWire truncates the timeout to whole milliseconds.
+			pw::loop_::Timeout::Finite(left.max(Duration::from_millis(1)))
+		} else {
+			pw::loop_::Timeout::Infinite
+		};
+		let result = mainloop.loop_().iterate(timeout);
+		if result < 0 && result != -libc::EINTR {
+			return Err(err("PipeWire loop", std::io::Error::from_raw_os_error(-result)));
+		}
 	}
 }
 
@@ -1562,9 +1571,8 @@ enum Picture {
 	Jpeg(Vec<u8>),
 }
 
-/// Convert one strided frame to tightly-packed I420.
-// yuv processes pairs of complete strides. A crop ending on the last source
-// row can leave the last stride short even when every visible pixel is present.
+/// yuv processes pairs of complete strides. A crop ending on the last source
+/// row can leave the last stride short even when every visible pixel is present.
 fn packed_rgb(
 	bytes: &[u8],
 	layout: FrameLayout,
@@ -1586,6 +1594,7 @@ fn packed_rgb(
 	convert(&packed, width, size)
 }
 
+/// Convert one strided frame to tightly-packed I420.
 fn convert(format: VideoFormat, bytes: &[u8], layout: FrameLayout, color: Option<Color>) -> Result<I420, Error> {
 	match format {
 		VideoFormat::NV12 | VideoFormat::YUY2 => {
@@ -2200,7 +2209,7 @@ mod tests {
 			geo_tx: None,
 			generation: 1,
 			dmabuf_modifier: None,
-			terminal: None,
+			output: Output::Starting,
 		};
 		let buffer = std::ptr::dangling_mut::<pw::sys::pw_buffer>();
 		let lease = Lease {
