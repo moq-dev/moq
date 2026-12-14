@@ -906,7 +906,7 @@ async function browserFor(role: Role, args: string[] = []): Promise<Browser> {
 	const engine = role === "publisher" ? publisherEngine : playerEngine;
 	console.error(`=== launching ${engine} ${role} ===`);
 	// Chromium barely advances on the private PulseAudio sink interop.sh starts for Firefox on
-	// Linux. Elsewhere keep the device clock. Headless Playwright already passes --mute-audio.
+	// Linux. Elsewhere leave output at its default. Headless Playwright already passes --mute-audio.
 	const output = process.platform === "linux" ? ["--disable-audio-output"] : [];
 	const browser = await launch(
 		engine === "chromium" ? ["--autoplay-policy=document-user-activation-required", ...output, ...args] : [],
