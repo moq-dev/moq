@@ -3,7 +3,7 @@
 //! [`Connect`] (`--connect-tls-*`) picks who to trust: system roots, custom roots,
 //! a pinned SHA-256 fingerprint, or nothing at all. [`Listen`] (`--listen-tls-*`)
 //! supplies the certificate chain to serve, loaded from disk or self-signed on
-//! startup, and optionally the roots that authenticate mTLS clients.
+//! startup, and chooses whether to request client certificates.
 //!
 //! With the `watch` feature, certificates, keys, and custom root CAs loaded from disk are
 //! hot reloaded for new handshakes, and `Watcher` watches other files the same way;
@@ -187,6 +187,10 @@ pub enum Error {
 	/// payload is the migration to print.
 	#[error("{0}")]
 	Deprecated(crate::cli::Deprecated),
+
+	/// An issuer-independent client certificate policy was combined with CA verification.
+	#[error("any_client_cert cannot be combined with listen.tls.root")]
+	ConflictingClientRoots,
 }
 
 impl From<rcgen::Error> for Error {
@@ -1318,11 +1322,21 @@ pub struct Listen {
 	///
 	/// For an embedder that obtains some or all of its certificates itself, such as
 	/// from an ACME CA. A resolver alone is enough to serve. Client authentication
-	/// still follows [`root`](Self::root), and fingerprints cover only the loaded
+	/// still follows the listener policy. Fingerprints cover only the loaded
 	/// certificates, never the resolver's. Not settable from the CLI or a config file.
 	#[usage(skip)]
 	#[serde(skip)]
 	pub resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
+
+	/// Request an optional client certificate from any issuer, including self-signed.
+	///
+	/// TLS verifies possession of the leaf key only. Authorize the peer by its
+	/// [fingerprint](PeerIdentity::fingerprint), never by the presence of a
+	/// certificate, its name or its issuer. Incompatible with [root](Self::root)
+	/// and [require](Self::require). Only settable in memory.
+	#[usage(skip)]
+	#[serde(skip)]
+	pub any_client_cert: bool,
 
 	/// Refuse a client that presents no certificate chaining to [`root`](Self::root),
 	/// instead of admitting it unauthenticated. Needs `root`.
@@ -1435,6 +1449,7 @@ impl Listen {
 			|| !self.key.is_empty()
 			|| !self.generate.is_empty()
 			|| !self.root.is_empty()
+			|| self.any_client_cert
 			|| self.require
 			|| self.identity.is_some()
 			|| self.resolver.is_some()
@@ -1501,14 +1516,17 @@ impl Listen {
 	/// The client-certificate policy for this listener, or `None` to ask for no
 	/// certificate at all, with the roots it verifies against.
 	///
-	/// The one place the TLS listeners agree on what mTLS means here, so a new
-	/// mode lands once rather than in each of them: CA-rooted
-	/// [`root`](Self::root), optional unless [`require`](Self::require), else nothing.
+	/// QUIC and plain TLS share this policy, including TLS on the HTTPS port.
 	pub(crate) fn client_auth(&self, provider: crypto::Provider) -> Result<ClientAuth> {
-		match (self.root.is_empty(), self.require) {
-			(true, false) => Ok(ClientAuth::default()),
-			(true, true) => Err(Error::RequireRoots),
-			(false, _) => self.client_verifier(provider),
+		match (self.root.is_empty(), self.require, self.any_client_cert) {
+			(false, _, true) => Err(Error::ConflictingClientRoots),
+			(false, _, false) => self.client_verifier(provider),
+			(true, true, _) => Err(Error::RequireRoots),
+			(true, false, true) => Ok(ClientAuth {
+				verifier: Some(Arc::new(NoCertificateVerification(provider))),
+				..Default::default()
+			}),
+			(true, false, false) => Ok(ClientAuth::default()),
 		}
 	}
 
@@ -1562,7 +1580,7 @@ impl Listen {
 	/// RTMPS or HTTPS listener fronting the QUIC endpoint, reusing the same
 	/// certificate handling the QUIC listeners use: the [`resolver`](Self::resolver)
 	/// first, then on-disk `cert`/`key` pairs, `generate` self-signed certs, and the
-	/// in-memory `identity`, with optional mTLS `root` client CAs.
+	/// in-memory `identity`, with the same client certificate policy.
 	///
 	/// `alpn` sets the advertised ALPN protocols (e.g.
 	/// `vec![b"h2".to_vec(), b"http/1.1".to_vec()]`); pass an empty list for a
@@ -1711,10 +1729,10 @@ impl Serve {
 	}
 }
 
-/// A peer's validated certificate chain from a TLS handshake.
+/// A peer's certificate chain from a TLS handshake.
 ///
 /// Returned by MoQ's `server::Request::peer_identity` when a client presented a
-/// certificate that chained to a configured [`Listen::root`], and by MoQ's
+/// certificate under [`Listen::root`] or [`Listen::any_client_cert`], and by MoQ's
 /// `Connection::peer_identity` for the server a dial verified. Built for a
 /// listener outside this crate by [`Serve::peer`], and for a dialer by [`Connect::peer`]. Owns the chain (leaf first) so
 /// callers can inspect it, e.g. [`expiry`](Self::expiry).
@@ -1735,7 +1753,7 @@ impl PeerIdentity {
 		}
 	}
 
-	/// The validated certificate chain, leaf first.
+	/// The presented certificate chain, leaf first.
 	///
 	/// Exposes [`rustls::pki_types::CertificateDer`] directly (already part of
 	/// this crate's public API via the `rustls` re-export), so a major `rustls`
@@ -2103,6 +2121,49 @@ impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
 
 	fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
 		self.0.signature_verification_algorithms.supported_schemes()
+	}
+}
+
+// Skip issuer checks in either direction, but always verify CertificateVerify
+// with the presented leaf key and the negotiated signature scheme.
+impl rustls::server::danger::ClientCertVerifier for NoCertificateVerification {
+	fn client_auth_mandatory(&self) -> bool {
+		false
+	}
+
+	fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+		&[]
+	}
+
+	fn verify_client_cert(
+		&self,
+		_end_entity: &CertificateDer<'_>,
+		_intermediates: &[CertificateDer<'_>],
+		_now: UnixTime,
+	) -> std::result::Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+		Ok(rustls::server::danger::ClientCertVerified::assertion())
+	}
+
+	fn verify_tls12_signature(
+		&self,
+		message: &[u8],
+		cert: &CertificateDer<'_>,
+		dss: &rustls::DigitallySignedStruct,
+	) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+		rustls::client::danger::ServerCertVerifier::verify_tls12_signature(self, message, cert, dss)
+	}
+
+	fn verify_tls13_signature(
+		&self,
+		message: &[u8],
+		cert: &CertificateDer<'_>,
+		dss: &rustls::DigitallySignedStruct,
+	) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+		rustls::client::danger::ServerCertVerifier::verify_tls13_signature(self, message, cert, dss)
+	}
+
+	fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+		rustls::client::danger::ServerCertVerifier::supported_verify_schemes(self)
 	}
 }
 

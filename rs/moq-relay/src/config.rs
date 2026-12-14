@@ -386,6 +386,7 @@ impl Config {
 struct Programmatic {
 	identity: Option<moq_tokio::tls::Identity>,
 	connect_identity: Option<moq_tokio::tls::Identity>,
+	any_client_cert: bool,
 	require: bool,
 	resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
 	https_resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
@@ -405,6 +406,7 @@ impl Programmatic {
 		Self {
 			identity: tls.identity.clone(),
 			connect_identity: config.connect.tls.identity.clone(),
+			any_client_cert: tls.any_client_cert,
 			require: tls.require,
 			resolver: tls.resolver.clone(),
 			https_resolver: config.web.https.resolver.clone(),
@@ -424,6 +426,7 @@ impl Programmatic {
 	fn restore(self, config: &mut Config) {
 		let tls = &mut config.listen.tls;
 		tls.identity = self.identity;
+		tls.any_client_cert = self.any_client_cert;
 		tls.require = self.require;
 		tls.resolver = self.resolver;
 		config.web.https.resolver = self.https_resolver;
@@ -1580,6 +1583,7 @@ max_streams = 64
 		config.listen.tls.identity = Some(identity.clone());
 		let outbound = moq_tokio::tls::Identity::generate(["peer.test"]).unwrap();
 		config.connect.tls.identity = Some(outbound.clone());
+		config.listen.tls.any_client_cert = true;
 		config.listen.tls.require = true;
 		config.listen.tls.resolver = Some(resolver.clone());
 		config.web.https.resolver = Some(resolver.clone());
@@ -1598,6 +1602,7 @@ max_streams = 64
 			tls.identity.as_ref().map(|identity| identity.fingerprint()),
 			Some(identity.fingerprint())
 		);
+		assert!(tls.any_client_cert);
 		assert!(tls.require);
 		assert!(tls.resolver.as_ref().is_some_and(|kept| Arc::ptr_eq(kept, &resolver)));
 		let https = config.web.https.resolver.as_ref();
