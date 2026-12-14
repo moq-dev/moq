@@ -186,7 +186,12 @@ type Read = Container.Read;
 function manualAt(ms: number) {
 	const clock = new Manual();
 	clock.jump(Duration.millis(ms));
-	return { advance: (by: number) => clock.advance(Duration.millis(by)), installed: clock.install() };
+	const installed = clock.install();
+	return {
+		advance: (by: number) => clock.advance(Duration.millis(by)),
+		installed,
+		[Symbol.dispose]: installed.close,
+	};
 }
 function sample(group: bigint, timestamp: number, keyframe = true): Read {
 	return {
@@ -995,7 +1000,7 @@ for (const kind of ["legacy", "cmaf"] as const) {
 	}
 
 	it(`reports the outgoing ${kind} decoder failing during a rendition handover`, async () => {
-		const clock = manualAt(1000);
+		using _clock = manualAt(1000);
 		const playback = await guardedPlayback(kind, [sample(1n, 100_000)]);
 		try {
 			expect(playback.decoder.out.timestamp.peek()).toEqual(Duration.millis(100));
@@ -1015,12 +1020,11 @@ for (const kind of ["legacy", "cmaf"] as const) {
 			expect(playback.codecs.peek()).toBe(3);
 		} finally {
 			playback.close();
-			clock.installed.close();
 		}
 	});
 
 	it(`clears an outgoing ${kind} failure once the source changes before the replacement plays`, async () => {
-		const clock = manualAt(1000);
+		using _clock = manualAt(1000);
 		const playback = await guardedPlayback(kind, [sample(1n, 100_000)]);
 		try {
 			playback.switchRendition();
@@ -1034,12 +1038,11 @@ for (const kind of ["legacy", "cmaf"] as const) {
 			expect(playback.decoder.out.error.peek()).toBeUndefined();
 		} finally {
 			playback.close();
-			clock.installed.close();
 		}
 	});
 
 	it(`keeps a failed pending ${kind} rendition out of the active slot`, async () => {
-		const clock = manualAt(1000);
+		using _clock = manualAt(1000);
 		const playback = await guardedPlayback(kind, [sample(1n, 100_000)]);
 		try {
 			playback.switchRendition();
@@ -1068,7 +1071,6 @@ for (const kind of ["legacy", "cmaf"] as const) {
 			expect(playback.codecs.peek()).toBe(2);
 		} finally {
 			playback.close();
-			clock.installed.close();
 		}
 	});
 }
