@@ -243,6 +243,8 @@ void audio_roundtrip()
 	decoded.delay = moq::Delay{std::chrono::seconds(0), std::chrono::seconds(30)};
 	auto consumer = ok(moq::AudioConsumer::subscribe(receiver, {"tone", snapshot->audio.at("tone"), decoded}).get(),
 			   "audio consumer");
+	CHECK(consumer->sample_rate() == 48000);
+	CHECK(consumer->channels() == 2);
 	for (size_t packet = 0; packet < 8; packet++) {
 		std::vector<uint8_t> data(960 * 2 * sizeof(float));
 		for (size_t sample = 0; sample < 960; sample++) {

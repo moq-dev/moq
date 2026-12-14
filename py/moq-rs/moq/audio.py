@@ -201,9 +201,10 @@ class Consumer(_Stream[Read]):
     """Async iterator of decoded PCM :class:`Frame` reads, and the :class:`Gap` and
     :class:`End` breaks between them. Construct with :meth:`subscribe`.
 
-    The layout is fixed by the :class:`DecoderOutput` passed at subscribe time;
-    each frame's ``data`` is raw bytes in that format. Restart playback after a
-    gap or an end, since what follows does not continue what came before.
+    Each frame's ``data`` uses the requested :attr:`DecoderOutput.format` at the
+    resolved :attr:`sample_rate` and :attr:`channels`. The channel count alone
+    cannot identify native speaker positions. Restart playback after a gap
+    or an end, since what follows does not continue what came before.
     """
 
     @classmethod
@@ -230,6 +231,16 @@ class Consumer(_Stream[Read]):
         if isinstance(value, MoqAudioRead.UNKNOWN):
             return Unknown()
         raise TypeError(f"unknown audio read: {value!r}")
+
+    @property
+    def sample_rate(self) -> int:
+        """Delivered PCM sample rate in Hz after resampling."""
+        return self._inner.sample_rate()
+
+    @property
+    def channels(self) -> int:
+        """Delivered PCM channel count after remixing."""
+        return self._inner.channels()
 
     @property
     def delay(self) -> timedelta:

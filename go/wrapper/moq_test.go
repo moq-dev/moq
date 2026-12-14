@@ -373,6 +373,9 @@ func TestAudioConsumerDelay(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer estimated.Cancel()
+	if fixed.SampleRate() != 48000 || fixed.Channels() != 1 {
+		t.Fatalf("decoded PCM = %d Hz, %d channels, want 48000 Hz mono", fixed.SampleRate(), fixed.Channels())
+	}
 	if got := fixed.Delay(); got != fixedDelay {
 		t.Fatalf("fixed delay = %v, want %v", got, fixedDelay)
 	}
