@@ -417,6 +417,19 @@ async fn arriving_head(producer: &Producer) -> (group::Producer, group::Producer
 	(live, head)
 }
 
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_received_drop_ends_its_live_writer_while_a_fetched_head_serves() {
+	let producer = track_producer("test", Info::timed());
+	let (live, head) = arriving_head(&producer).await;
+
+	producer.drop_received(0..1, vec![live.handle()]);
+	assert!(live.handle().is_aborted());
+	assert!(!head.handle().is_aborted());
+	head.finish().unwrap();
+	assert_eq!(producer.subscribe(None).assert_group().start, 0);
+}
+
 /// A live copy that finished wins over a final drop for good, even while a fetched head
 /// still fills, and even once both copies are gone.
 #[kio::test]

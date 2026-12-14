@@ -2468,10 +2468,14 @@ export class Subscriber {
 						// lite-07 reads, is old.
 						const stale = "old" in resp || ("drop" in resp && !hasSkip(this.version));
 						refused ??= stale ? new StreamError(StreamCode.Old) : new NotFound(`group ${key}`);
-						// The publisher gave up the group: a stream it opened ends with this reason,
+						// A skip refuses an unopened fetch as missing, but retracts an open stream
 						// even where the browser lost its reset. One received whole stays whole.
 						target.dropped ??= refused;
-						if (target.taken) hooks.abortGroup(target.producer, refused);
+						if (target.taken)
+							hooks.abortGroup(
+								target.producer,
+								"skip" in resp ? new StreamError(StreamCode.Skip) : refused,
+							);
 					}
 				} else if ("end" in resp) {
 					if (ended) throw new ProtocolViolation("duplicate SUBSCRIBE_END");

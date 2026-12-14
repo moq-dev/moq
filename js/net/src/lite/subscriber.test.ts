@@ -2253,8 +2253,8 @@ test("a reset without its code ends the group", async () => {
 // the reset's code, the drop the publisher names the group in ends it as not found here, before or
 // after the reset lands; when Chromium loses the reset itself, the drop ends the stream, even one
 // whose header the drop overtook.
-test.each(["before", "after", "without", "overtaking"] as const)(
-	"a fetch whose reset lost its code ends as not found by its drop (drop %s the reset)",
+test.each(["before", "after", "without", "overtaking", "skip"] as const)(
+	"a fetch whose reset lost its code ends with the control verdict (%s)",
 	async (order) => {
 		const version = Version.DRAFT_07;
 		const { quic, streams, opened } = fakeSession();
@@ -2267,7 +2267,8 @@ test.each(["before", "after", "without", "overtaking"] as const)(
 			await request.reading;
 			await respond(request, version, [{ start: answer(version, 0n) }]);
 
-			const drop = { drop: new SubscribeDrop({ start: 0n, end: 1n }) };
+			const range = { start: 0n, end: 1n };
+			const drop = order === "skip" ? { skip: new SubscribeSkip(range) } : { drop: new SubscribeDrop(range) };
 			if (order === "overtaking") {
 				await respond(request, version, [drop]);
 				await drainReactions();
@@ -2285,11 +2286,15 @@ test.each(["before", "after", "without", "overtaking"] as const)(
 			expect((await group.readFrame())?.payload).toEqual(new Uint8Array([1]));
 
 			if (order !== "after") await respond(request, version, [drop]);
-			if (order !== "without") stream.error(new TypeError("Error in input stream"));
-			if (order !== "without") await running;
+			if (order !== "without" && order !== "skip") {
+				stream.error(new TypeError("Error in input stream"));
+				await running;
+			}
 			if (order === "after") await respond(request, version, [drop]);
 			request.inbound.close();
-			expect(await group.closed).toMatchObject({ code: StreamCode.NotFound });
+			expect(await group.closed).toMatchObject({
+				code: order === "skip" ? StreamCode.Skip : StreamCode.NotFound,
+			});
 			await running;
 		} finally {
 			subscriber.close();
