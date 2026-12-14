@@ -12,6 +12,7 @@ import styles from "../../../../../js/watch/src/ui/styles/index.css?inline";
 
 const paused = new Signal(false);
 const video = new URL(location.href).searchParams.has("video");
+const hd = { codec: "avc1.42E01E" };
 // Only the dependencies read by these three components are needed. Own the signals here so
 // the test can hold either stall indefinitely without audio devices, networking, or timers.
 const watch = {
@@ -28,9 +29,11 @@ const watch = {
 	},
 	video: {
 		source: {
+			pending: new Signal(false),
 			out: {
-				catalog: new Signal({ renditions: { hd: { codec: "avc1.42E01E" } } }),
-				config: new Signal({ codec: "avc1.42E01E" }),
+				catalog: new Signal({ renditions: { hd } }),
+				available: new Signal({ hd }),
+				config: new Signal(hd),
 				error: new Signal(undefined),
 			},
 		},
