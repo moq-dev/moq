@@ -30,7 +30,7 @@ const CHECKS: usize = 64;
 /// Why an [`Agent`] stopped.
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum Error {
-	/// The peer disconnected, str0m closed the connection, or the inbound queue ended.
+	/// str0m finished draining the connection.
 	#[error("peer connection closed")]
 	Closed,
 
@@ -152,8 +152,7 @@ impl Agent {
 		self.closing = true;
 	}
 
-	/// Drive the connection until str0m surfaces an [`Event`]. ICE disconnection is
-	/// reported as [`Error::Closed`] instead.
+	/// Drive the connection until str0m surfaces an [`Event`]. Losing ICE consent fails the session.
 	///
 	/// Cancel safe: the connection is always drained between calls, and a datagram
 	/// the socket could not take yet is kept and sent first on the next call.
@@ -208,7 +207,7 @@ impl Agent {
 					packet = self.inbound.packets.recv() => {
 						let Some(packet) = packet else {
 							// Every sender dropped: nothing more will arrive.
-							self.fail(Error::Closed);
+							self.fail(Error::Rtc("media socket closed".into()));
 							continue;
 						};
 						self.receive(packet);
@@ -275,7 +274,7 @@ impl Agent {
 					if let str0m::Event::IceConnectionStateChange(state) = &event {
 						tracing::debug!(?state, "ice state");
 						if *state == IceConnectionState::Disconnected {
-							return self.fail(Error::Closed);
+							return self.fail(Error::Rtc("ICE disconnected".into()));
 						}
 						if state.is_connected() {
 							// Take each claimed address the peer proved it is at.

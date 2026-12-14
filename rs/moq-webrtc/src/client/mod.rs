@@ -28,7 +28,11 @@ impl Client {
 		// unless the host already chose a provider.
 		moq_crypto::provider::install_default();
 		Ok(Self {
-			http: reqwest::Client::builder().build().map_err(crate::Error::http)?,
+			// A redirect's Referer would expose the dialed query token to the next origin.
+			http: reqwest::Client::builder()
+				.referer(false)
+				.build()
+				.map_err(crate::Error::http)?,
 		})
 	}
 
@@ -39,9 +43,9 @@ impl Client {
 	/// `client pull`: ingest a remote WHEP feed into `broadcast`, publishing its renditions
 	/// on `catalog`, until the session ends.
 	///
-	/// The catalog gets its first update once the session negotiates a track. The caller owns
-	/// the broadcast and catalog, so its announcement, any linger after the end, and ending the
-	/// catalog are the caller's too. Any end, clean or not, drops every media track unfinished.
+	/// The catalog gets its first update once the session negotiates a track. A clean peer close
+	/// finishes the media tracks and catalog so readers can drain them. The caller owns
+	/// the broadcast and its announcement. A lost connection drops the tracks unfinished.
 	pub async fn pull(
 		&self,
 		url: Url,
@@ -56,7 +60,7 @@ impl Client {
 	///
 	/// It stays on that publisher identity, and fails once the identity's route dies. A
 	/// broadcast that ends cleanly closes the peer connection once its last frames are sent,
-	/// and ends `Ok`.
+	/// then sends a `DELETE` if the WHIP server supplied a resource on its origin.
 	/// The source's origin resolves a rendition whose catalog `broadcast` field references
 	/// a sibling broadcast.
 	pub async fn publish(&self, url: Url, source: moq_mux::Source) -> crate::Result<()> {
