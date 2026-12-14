@@ -1469,6 +1469,9 @@ pub(super) struct Track {
 	// so a reader looking for one skips that lock until there is one to read.
 	declared: AtomicBool,
 
+	// A failed successor can restart the clock below it without taking the track's write lock.
+	loosened: Mutex<Changes>,
+
 	// What the frames this track's groups are still receiving may allocate up front,
 	// shared with every track minted from the same origin handle.
 	frames: super::frame::Budget,
@@ -1542,6 +1545,15 @@ impl Largest {
 		}
 		self.position = Some(position);
 	}
+}
+
+/// Recent changes that can undo a ranked verdict. Keep a small batch inline so a
+/// relay can receive several streams between picks without storing a log per reader.
+/// A reader further behind simply judges its backlog again.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Changes {
+	pub(super) count: usize,
+	pub(super) keys: [u64; 8],
 }
 
 impl Track {
@@ -1676,6 +1688,7 @@ impl Track {
 			frames,
 			edges,
 			moves: AtomicU64::new(0),
+			loosened: Mutex::default(),
 			seq: AtomicU64::new(0),
 			subscriber: AtomicI8::new(i8::MIN),
 			publisher: AtomicI8::new(0),
@@ -1869,6 +1882,20 @@ impl Track {
 	/// Whether the live edge is still the one its `moves`th move queued.
 	pub(super) fn edge_is(&self, moves: u64) -> bool {
 		self.moves.load(Ordering::Relaxed) == moves
+	}
+
+	/// Remember a key whose arrival, failure or removal can soften a ranked verdict.
+	pub(super) fn group_loosened(&self, key: u64) {
+		let mut changes = self.loosened.lock().unwrap_or_else(PoisonError::into_inner);
+		let at = changes.count % changes.keys.len();
+		changes.keys[at] = key;
+		changes.count = changes.count.wrapping_add(1);
+	}
+
+	/// Snapshot before judging, never holding this lock while consulting a group.
+	#[cfg(feature = "async")]
+	pub(super) fn changes(&self) -> Changes {
+		*self.loosened.lock().unwrap_or_else(PoisonError::into_inner)
 	}
 
 	/// The track's reads parked on their drift budget.

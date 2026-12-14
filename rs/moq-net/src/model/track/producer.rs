@@ -2228,7 +2228,8 @@ impl Routed {
 		let routes = super::super::resume::Producer::new();
 		let logical = Request::new(broadcast.clone(), name)
 			.routes(routes.consume())
-			.accept(info.clone());
+			.stage(info.clone())
+			.commit();
 		let copy = Producer::new(broadcast, name, info);
 		routes.serve(copy.consume());
 		Self { logical, copy, routes }
@@ -2903,5 +2904,58 @@ impl ArrivalRead<'_> {
 			}
 		}
 		gone
+	}
+}
+
+/// A live join newest first over the whole history oldest first, reading by rank a backlog of
+/// groups a second apart that the live join finds stale, for the `publisher` bench: each read
+/// hands out the oldest by the history, so a live join judging the backlog afresh on every read
+/// shows up as a slope over it.
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+pub(crate) struct RankedBench {
+	_producer: Producer,
+	subscriber: Subscriber,
+	/// The groups left for the history.
+	stale: u64,
+}
+
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+impl RankedBench {
+	/// `backlog` groups, of which the live join reads the newest two.
+	pub(crate) fn new(backlog: u64) -> Self {
+		use crate::{Timestamp, frame::Frame};
+		let producer = Producer::new(Arc::new(crate::broadcast::Info::default()), "bench", Info::timed());
+		let live = Range::from(Start::within(Duration::from_secs(1))).with_priority(9);
+		let history = Range::ALL.with_priority(1).with_order(Order::Ascending);
+		let subscriber = producer.subscribe(Subscription::default().with_ranges([live, history]));
+		for key in 0..backlog {
+			let mut group = producer.create_empty(crate::group::Info { start: key }).unwrap();
+			let at = Timestamp::from_millis(key * 1000).unwrap();
+			group.write_frame(Frame::new(at, &b"x"[..])).unwrap();
+			group.finish().unwrap();
+		}
+		let mut bench = Self {
+			_producer: producer,
+			subscriber,
+			stale: backlog.saturating_sub(2),
+		};
+		for _ in 0..backlog.min(2) {
+			bench.read();
+		}
+		bench
+	}
+
+	/// Hand out the whole stale backlog.
+	pub(crate) fn drain(&mut self) {
+		for _ in 0..self.stale {
+			self.read();
+		}
+	}
+
+	fn read(&mut self) {
+		let std::task::Poll::Ready(Ok(Some(_))) = self.subscriber.poll_recv_group_above(None, &kio::Waiter::noop())
+		else {
+			panic!("a group is unread");
+		};
 	}
 }

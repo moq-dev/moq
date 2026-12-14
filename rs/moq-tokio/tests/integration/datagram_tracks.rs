@@ -1,7 +1,7 @@
 //! Datagram tracks between Rust and JavaScript on lite-07, direct and through a Rust relay.
 //!
-//! QMux on WebSocket carries the datagrams in order, so every one written after the
-//! subscriber's answer must arrive. Broadcast `dg` holds a timed and an untimed datagram
+//! QMux on WebSocket delivers reliably. Both peers freeze media time so a scheduling
+//! delay cannot expire a buffered datagram. Broadcast `dg` holds a timed and an untimed datagram
 //! track, and a stream track sharing the timed one's name, which must stay independent of
 //! it. The JavaScript end is `test/datagram-tracks/client.ts`, which holds the same
 //! expectations; it needs Bun, so the interop workflow runs this.
@@ -243,10 +243,15 @@ async fn run(relay: bool, js_publishes: bool) {
 
 #[tokio::test]
 #[ignore = "requires Bun; run by just test js-peers in the interop workflow"]
+#[expect(
+	clippy::disallowed_methods,
+	reason = "the socket watchdog uses host time while the media clock stays frozen"
+)]
 async fn datagram_tracks_javascript() {
+	kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	for relay in [false, true] {
 		for js_publishes in [false, true] {
-			kio::clock::timeout(TIMEOUT, run(relay, js_publishes))
+			tokio::time::timeout(TIMEOUT, run(relay, js_publishes))
 				.await
 				.unwrap_or_else(|_| panic!("timed out: relay {relay}, JS publishes {js_publishes}"));
 		}

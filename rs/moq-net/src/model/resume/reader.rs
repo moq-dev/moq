@@ -193,7 +193,7 @@ impl Reader {
 	/// The reader's ranges resolved, a live join as the first ready copy to answer for them
 	/// placed it, whatever its failover cap: that bounds what the copy delivers, not where the
 	/// ranges resolve. Kept once resolved, past that copy being let go. Pending while a live
-	/// join waits on a copy to place it. Costs the ranges still unsettled.
+	/// join waits on a copy to place it. After the first check only changed placements need another look.
 	pub(super) fn window(&mut self) -> &Window {
 		if self.window.is_settled() {
 			return &self.window;
@@ -214,7 +214,18 @@ impl Reader {
 			let Sub::Ready(sub) = &mut copy.sub else {
 				continue;
 			};
-			let keys = self.window.unsettled();
+			// Each copy has its own subscriber. Its first snapshot (or a full replacement)
+			// may place any pending range. Later changes cannot move an existing answer.
+			let keys = match sub.take_changes() {
+				None => self.window.unsettled(),
+				Some(mut keys) => {
+					keys.retain(|&key| self.window.resolved_key(key).is_none());
+					keys
+				}
+			};
+			if keys.is_empty() {
+				continue;
+			}
 			let mirrored = &self.mirrored;
 			// A failover cap at or below where a range starts empties the copy's range, which
 			// then says nothing of where the reader's own range starts. One at or below where
@@ -261,22 +272,8 @@ impl Reader {
 	/// whose start still waits leaves the rest placed, so a publisher names their starts.
 	pub(super) fn resolve(&mut self, resolved: &BTreeMap<u64, Resolved>) {
 		let (mut placed, mut reached) = (Vec::new(), Vec::new());
-		for key in self.window.unsettled() {
+		for (&key, &resolved) in resolved {
 			let Some(range) = self.mirrored.ranges.get(&key).copied() else {
-				continue;
-			};
-			// A time past 0, or a live join, which only a copy can place.
-			let waits = match range.start {
-				track::Start::Time(start) => start != 0,
-				track::Start::Live { .. } => true,
-				track::Start::Oldest => false,
-			};
-			let Some(resolved) = resolved.get(&key).copied() else {
-				if !range.is_empty() && waits {
-					continue;
-				}
-				// Placed as it is: nothing of it waits on a copy.
-				placed.push((key, range));
 				continue;
 			};
 			let end = match (range.end, resolved.end) {
@@ -291,14 +288,13 @@ impl Reader {
 			};
 			// One that reached back to the oldest group still does, as on a plain reader. A time
 			// start keeps its time, which a replaced copy may still place: see [`Copy::retains`].
-			let start = match (waits || range.time().is_some(), resolved.floored) {
-				(true, true) => track::Start::Time(resolved.start),
-				(true, false) if range.time().is_some() => {
+			let start = match resolved.floored {
+				true => track::Start::Time(resolved.start),
+				false if range.time().is_some() => {
 					reached.push((key, track::Range { end, ..range }));
 					continue;
 				}
-				(true, false) => track::Start::Oldest,
-				(false, _) => range.start,
+				false => track::Start::Oldest,
 			};
 			placed.push((key, track::Range { start, end, ..range }));
 		}

@@ -139,7 +139,7 @@ pub fn object_group(frames: usize, properties: bool) -> (broadcast::Producer, tr
 		}),
 		..Default::default()
 	};
-	let track = broadcast.create_track("objects", info).unwrap();
+	let track = broadcast.received_track("objects", info).unwrap();
 	let mut group = track.append_next().unwrap();
 	let payload = Bytes::from_static(&[0; 64]);
 	for id in 0..frames {
@@ -254,6 +254,21 @@ impl LiveEdges {
 	/// Write a `frame`-byte frame to the written edge and read it.
 	pub fn write(&mut self) {
 		self.0.write()
+	}
+}
+
+/// A ranked read draining a backlog stale for its live join, for the publisher bench.
+pub struct RankedDrain(crate::model::track::RankedBench);
+
+impl RankedDrain {
+	/// A backlog of `backlog` groups, all but the newest two stale for the live join.
+	pub fn new(backlog: u64) -> Self {
+		Self(crate::model::track::RankedBench::new(backlog))
+	}
+
+	/// Hand out every stale group by rank.
+	pub fn drain(&mut self) {
+		self.0.drain()
 	}
 }
 
