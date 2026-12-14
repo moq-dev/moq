@@ -13,7 +13,7 @@ use axum::routing::get;
 use bytes::Bytes;
 
 use super::{Server, Unserved, Visit};
-use crate::export::{Broadcaster, Kind, Rendition, Resource, Route, segments};
+use crate::export::{Broadcaster, Kind, Rendition, Resource, Route, Sources, segments};
 
 const M3U8: &str = "application/vnd.apple.mpegurl";
 const MPD: &str = "application/dash+xml";
@@ -71,6 +71,9 @@ impl Server {
 	/// [`router`](Self::router), for an embedder that parses and authorizes the request
 	/// itself.
 	///
+	/// Successful HLS playlists and CMAF resources carry [`Sources`] in the response extensions.
+	/// These cache keys never replace viewer authorization.
+	///
 	/// A refusal answers `no-store` with a short plain-text reason. Init and segment bytes
 	/// answer `public` for the playlist window; an embedder whose cache keys differ restamps
 	/// `Cache-Control`.
@@ -115,7 +118,10 @@ async fn master_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response {
 	if video.is_empty() && audio.is_empty() {
 		return refused(StatusCode::NOT_FOUND, NO_RENDITIONS);
 	}
-	m3u8(crate::export::master::render(&video, &audio))
+	m3u8((
+		crate::export::master::render(&video, &audio),
+		Sources([broadcaster.source()].into()),
+	))
 }
 
 async fn manifest(server: &Server, broadcast: &str, query: Option<&str>, live: bool) -> Response {
@@ -161,14 +167,14 @@ async fn media_of(rendition: &Arc<Rendition>, query: Option<&str>) -> Response {
 		// first segment can take longer than `READY_TIMEOUT`, and a 404 then would tell the player
 		// the rendition is missing while it is still starting. The wait ends with the client's
 		// connection, which drops the demand with it.
-		let response = match rendition.playlist(query).await {
+		let response = match rendition.playlist_with_sources(query).await {
 			Ok(Some(playlist)) => m3u8(playlist),
 			Ok(None) => refused(StatusCode::NOT_FOUND, NOT_PLAYABLE),
 			Err(err) => server_error(err),
 		};
 		return demanded(response, demand);
 	}
-	match kio::clock::timeout(READY_TIMEOUT, rendition.playlist(query)).await {
+	match kio::clock::timeout(READY_TIMEOUT, rendition.playlist_with_sources(query)).await {
 		Ok(Ok(Some(playlist))) => m3u8(playlist),
 		Ok(Ok(None)) | Err(_) => refused(StatusCode::NOT_FOUND, NOT_PLAYABLE),
 		Ok(Err(err)) => server_error(err),
@@ -182,7 +188,11 @@ async fn init(server: &Server, at: At<'_>, hash: &str) -> Response {
 		Err(refusal) => return refusal.response(),
 	};
 	let demand = rendition.demand();
-	let response = media_result(rendition.init(hash).await, server, "init segment not available");
+	let response = media_result(
+		rendition.init_with_sources(hash).await,
+		server,
+		"init segment not available",
+	);
 	let response = visit.answer(response);
 	if rendition.is_lazy() {
 		demanded(response, demand)
@@ -202,7 +212,7 @@ async fn segment(server: &Server, at: At<'_>, id: &segments::Id) -> Response {
 	// moment rather than answering a spurious 404.
 	let _ = kio::clock::timeout(READY_TIMEOUT, rendition.indexed(id)).await;
 	let response = visit.answer(media_result(
-		rendition.segment(id).await,
+		rendition.segment_with_sources(id).await,
 		server,
 		"segment not available",
 	));
@@ -310,9 +320,10 @@ async fn rendition_for(server: &Server, at: At<'_>) -> Result<(Visit, Arc<Rendit
 	Ok((visit, rendition))
 }
 
-fn m3u8(body: String) -> Response {
+fn m3u8((body, sources): (String, Sources)) -> Response {
 	// Playlists mutate as the live edge advances, so they must not be cached.
 	(
+		axum::Extension(sources),
 		[(header::CONTENT_TYPE, M3U8), (header::CACHE_CONTROL, "no-cache")],
 		body,
 	)
@@ -324,9 +335,9 @@ fn mpd(body: String) -> Response {
 	([(header::CONTENT_TYPE, MPD), (header::CACHE_CONTROL, "no-cache")], body).into_response()
 }
 
-fn media_result(result: crate::Result<Option<Bytes>>, server: &Server, missing: &'static str) -> Response {
+fn media_result(result: crate::Result<Option<(Bytes, Sources)>>, server: &Server, missing: &'static str) -> Response {
 	match result {
-		Ok(Some(bytes)) => media_bytes(bytes, server),
+		Ok(Some((bytes, sources))) => (axum::Extension(sources), media_bytes(bytes, server)).into_response(),
 		Ok(None) => refused(StatusCode::NOT_FOUND, missing),
 		Err(err) => server_error(err),
 	}
@@ -893,6 +904,14 @@ mod tests {
 		broadcaster.set_generation(Some("run-1")).unwrap();
 
 		let response = oneshot(app.clone(), &format!("/live/@{AT}/video/video0/media.m3u8")).await;
+		let expected = Sources(
+			[crate::export::Source {
+				path: moq_net::Path::from_static("live"),
+				identity: Some(RUN.parse().unwrap()),
+			}]
+			.into(),
+		);
+		assert_eq!(response.extensions().get::<Sources>(), Some(&expected));
 		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
 		let playlist = String::from_utf8(body.to_vec()).unwrap();
 		assert!(playlist.contains("\nseg/run-1.523b5cf0.0.m4s\n"), "{playlist}");
@@ -903,10 +922,15 @@ mod tests {
 			.strip_suffix('"')
 			.unwrap();
 
-		assert_eq!(
-			status(&app, &format!("/live/@{AT}/video/video0/{init}")).await,
-			StatusCode::OK
-		);
+		for uri in [
+			"/live/master.m3u8".to_string(),
+			format!("/live/@{AT}/video/video0/{init}"),
+			format!("/live/@{AT}/video/video0/seg/run-1.523b5cf0.0.m4s"),
+		] {
+			let response = oneshot(app.clone(), &uri).await;
+			assert_eq!(response.status(), StatusCode::OK, "{uri}");
+			assert_eq!(response.extensions().get::<Sources>(), Some(&expected), "{uri}");
+		}
 		assert_eq!(
 			status(&app, &format!("/live/@{AT}/video/video0/init.mp4")).await,
 			StatusCode::NOT_FOUND
@@ -916,10 +940,6 @@ mod tests {
 			StatusCode::NOT_FOUND
 		);
 
-		assert_eq!(
-			status(&app, &format!("/live/@{AT}/video/video0/seg/run-1.523b5cf0.0.m4s")).await,
-			StatusCode::OK
-		);
 		assert_eq!(
 			status(&app, &format!("/live/@{AT}/video/video0/seg/run-1.523b5cf0.t0.m4s")).await,
 			StatusCode::OK

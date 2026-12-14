@@ -84,6 +84,31 @@ pub use route::{Include, Resource, Route};
 const CATALOG_RETRY_MIN: Duration = Duration::from_millis(250);
 const CATALOG_RETRY_MAX: Duration = Duration::from_secs(5);
 
+/// One bound broadcast, stable across route changes that continue the same stream.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[non_exhaustive]
+pub struct Source {
+	/// Path relative to the resolving origin.
+	pub path: moq_net::Path,
+	/// Stream identity, absent for a standalone broadcast. Do not share anonymous cache entries.
+	pub identity: Option<moq_net::Identity>,
+}
+
+impl Source {
+	fn new(info: &moq_net::broadcast::Info) -> Self {
+		Self {
+			path: info.path.clone(),
+			identity: info.identity.clone(),
+		}
+	}
+}
+
+/// Broadcasts supplying a resource. Authorize the viewer against each before serving a cache hit.
+/// A master names its catalog, a media playlist the distinct owners of its listed segments,
+/// and a media segment its one owner. An empty playlist has no segment sources.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Sources(pub std::collections::BTreeSet<Source>);
+
 /// Export tuning shared across renditions.
 ///
 /// Construct via [`Config::default`] and set the fields you need, so new options
@@ -372,6 +397,11 @@ impl Broadcaster {
 	pub fn master_playlist(&self, query: Option<&str>) -> String {
 		let (video, audio) = self.variants(query);
 		master::render(&video, &audio)
+	}
+
+	/// The catalog broadcast supplying this master playlist.
+	pub fn source(&self) -> Source {
+		Source::new(self.broadcast.info())
 	}
 
 	/// The variants [`master_playlist`](Self::master_playlist) lists.
@@ -3658,6 +3688,51 @@ mod tests {
 				.unwrap();
 			let track = write_routed_media(&mut media.broadcast().clone(), payload, start_micros);
 			(media, track)
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn sources_follow_the_listed_rows_across_publisher_replacement() {
+		let mut test = Sibling::new().await;
+		let (old, track) = test.media(b"old publisher", 0);
+		let _old_track = track.finish().unwrap();
+		old.announce().unwrap();
+		let (set, previous) = export(&test.upstream, &test.config);
+		until_finished(&previous).await;
+		let first = Source::new(crate::resolved(&test.origin, "media").await.broadcast().info());
+		assert_eq!(first.path.as_str(), "media");
+		let (_, sources) = previous.playlist_with_sources(None).await.unwrap().unwrap();
+		assert_eq!(sources.0, [first.clone()].into());
+
+		// A fresh catalog at the media path lists its new publisher's local track.
+		old.broadcast().close();
+		let (new, track) = test.media(b"new publisher", 6_000_000);
+		let _new_track = track.finish().unwrap();
+		new.announce().unwrap();
+		let local = crate::resolved(&test.origin, "media").await;
+		let second = Source::new(local.settle().info());
+		assert_eq!(first.path, second.path);
+		assert_ne!(first.identity, second.identity);
+		let mut catalog = joined();
+		catalog.video.renditions.insert("video0".into(), video_config());
+		set.sync(&local, &catalog);
+		let current = set.get(Kind::Video, "video0").unwrap();
+		until_finished(&current).await;
+		let (body, sources) = current.media_playlist_with_sources(None).unwrap().unwrap();
+		assert_eq!(sources.0, [first.clone(), second.clone()].into());
+		for (owner, number, source, payload) in [
+			(&previous, 0, first, b"old publisher"),
+			(&current, 3, second, b"new publisher"),
+		] {
+			assert!(body.contains(&format!("seg/{}.{number}.m4s", owner.tag())), "{body}");
+			let id = segments::Id {
+				generation: None,
+				tag: owner.tag().into(),
+				at: segments::At::Sequence(number),
+			};
+			let (bytes, sources) = current.segment_with_sources(&id).await.unwrap().unwrap();
+			assert!(contains(&bytes, payload));
+			assert_eq!(sources.0, [source].into());
 		}
 	}
 
