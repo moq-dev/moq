@@ -3,6 +3,7 @@ The `/rs` Cargo workspace. Generic Rust rules live in `quest context rust`.
 # Crates
 
 - A crate does one thing: component crates are `moq-<component>` (`hang` is the exception).
+- Never re-export or name types from third-party dependencies that frequently make breaking changes (such as `ndk` and `web_transport_proto`) in public APIs. Define our own types instead. First-party crates in this repository, including `kio`, `kuic`, and `kongest`, are exempt.
 - `kuic` (our quinn fork) is the only QUIC stack we develop (also powers qmux and WebTransport). Don't add or deepen deps on `web-transport`, `noq`, or `quinn`.
 - kuic runs `kio` and `kongest` per packet, so a change to either that kuic can run is measured under `kuic/AGENTS.md`'s Performance rule.
 - `moq-cli` builds the `moq` binary and owns the CLI surface for gateway crates.
