@@ -13,7 +13,7 @@ Guidance:
 - Unify the send-readiness check in `rs/kuic/src/connection/multipath.rs` (`Conn::sends_on`, extended to require a peer connection ID for the path) and have both the transmit loop (`transmit_on`) and path timer arming read it so the hold and the clocks cannot disagree.
 - Keep a path that cannot send yet in `State::Validating` without arming `PathTimer::PathValidation`, idle, or keep-alive timers in `insert_path`; arm them when `HANDSHAKE_DONE` confirms the handshake or the peer's first connection ID for the path arrives, whichever comes last.
 - Add regression tests in `rs/kuic/src/tests/path_lifecycle.rs` covering (a) `HANDSHAKE_DONE` lost several times while an opened path waits and (b) the peer's `PATH_NEW_CONNECTION_ID` arriving seconds after `open_path`, verifying the path validates either way and existing `open_path_once_connected` and `open_path_before_its_connection_id` still pass.
-- Follow `rs/kuic/AGENTS.md`: run `just rs kuic-many` and `nix develop --command just bench-kuic count`, verifying one-path rows stay within 1% and negotiated rows stay within budget.
+- Follow `rs/kuic/AGENTS.md`: run `just rs kuic-many` and `nix develop --command just bench-kuic count`, explaining every one-path row that rose and verifying negotiated rows stay within budget.
 
 Public API: none. Wire: none.
 

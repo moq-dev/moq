@@ -42,9 +42,12 @@ Guidance, for the implementer to confirm against the tree:
 - **Count** with `just bench-kuic count --base <parent>`, the command's
   instruction half and its bounds (`bench/README.md`, kuic), head against the landing's parent
   (`HEAD^` of the squash commit), so the rule, the author's run, and this
-  count agree by construction. No row more than 1% over with every
-  opt-in, off-by-default extension unnegotiated; control rows unmoved unless the
-  landing touched their code.
+  count agree by construction. Control rows unmoved unless the landing
+  touched their code, and negotiated rows within their budgets. A row with
+  every opt-in extension unnegotiated has no bound against its base since
+  the maintainer removed kuic's 1% per-row budget
+  ([moq-dev/moq#11565](https://github.com/moq-dev/moq/pull/11565#issuecomment-7676555344));
+  what the landing count flags for those rows is under `## Waiting`.
 - **Where it runs.** Decided 2026-12-07 (maintainer, `/quest-plan` backlog
   audit): ✅ run on the generic `public` runner pool (per
   [ci/README.md](/quest/0.22.0/ci/README.md)'s 2026-12-06 rule banning per-repo
@@ -70,11 +73,13 @@ Guidance, for the implementer to confirm against the tree:
   2026-12-07 (maintainer, `/quest-plan` backlog audit): ✅ suppress `0`
   filing only for the specific rows and instruction increases covered by an
   accepted cost decision posted by a write-access maintainer (in a PR review or
-  comment, never plain PR body text; this decision's own rule, refining `rs/kuic/AGENTS.md:11`'s "accepted by a maintainer on the PR");
+  comment, never plain PR body text; only for exceptions to an explicit bound);
   any row over the bound beyond its accepted allowance, or any unaccepted row,
   still fails the workflow and files a `0` quest (rejected: skipping
   the whole landing on any acceptance marker; filing `0` even on
-  already-accepted rows).
+  already-accepted rows). The [later decision](https://github.com/moq-dev/moq/pull/11562#issuecomment-7687188303)
+  requires measuring and explaining ordinary increases without separate
+  approval. An increase alone never blocks a merge.
 - **One quest per regression.** The batch count later counts the same
   range. It skips kuic's rows for landings the landing count already
   judged (passed, filed, or accepted), so an accepted regression whose
@@ -87,7 +92,7 @@ Guidance, for the implementer to confirm against the tree:
 - **Hardware stays out.** Byte-identical copies of one bench binary differ
   by up to about 9% in cycles per instruction from page placement
   ([finding](https://github.com/moq-dev/moq/pull/10021#issuecomment-7297240993)),
-  far above the 1% bound.
+  far above the fractions of a percent the exact count resolves.
 
 Verify on the real surface: land a scratch change that adds a loop to one
 counted kuic row and check its `0` quest names that PR within minutes, then
@@ -96,3 +101,9 @@ the trigger runs nothing.
 
 Public API: none. Wire: none.
 
+## Waiting
+
+- Maintainer: kuic's 1% per-row instruction budget is gone (moq-dev/moq#11565: each increase is measured and explained on its PR). What should this post-merge landing count flag for rows with every opt-in extension unnegotiated, which no longer have a bound?
+  - Post the landing's risen rows on its PR, and file a `0` quest only for a control row that moved or a negotiated row over its budget (Recommended) - matches the per-PR rule, which explains rises rather than bounding them
+  - File a `0` quest for a row that rose beyond the figure its PR's `## Validation` recorded - catches a landing that differs from what was reviewed, but needs the count to parse PR bodies
+  - Keep a landing-only per-row bound that files a `0` quest - restores, post-merge only, the fixed threshold the maintainer removed as arbitrary

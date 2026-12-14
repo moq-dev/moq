@@ -23,6 +23,5 @@ Public API: none (internal/benchmark counters and `moq-bench` JSONL fields only)
 
 ## Related
 
-- [Fewer ACKs and tail-room piggybacking](/quest/0.22.x/quic-ack-packing-and-pto-duplication.md) - directly lowers ACK and total packet counts
 - [Audience-scale simulation](/quest/m4/scale-sim/README.md) - consumes per-viewer packet counts
 - [Cross-connection `sendmmsg` batching in `moq-tokio`](/quest/m4/tokio-sendmmsg-batch.md) - directly raises `datagrams / ios`
