@@ -1,5 +1,5 @@
 import { expect, it } from "bun:test";
-import { yieldNow } from "@moq/clock";
+import { Duration, yieldNow } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Json from "@moq/json";
 import { Identity, Origin, Path, Time, type Track } from "@moq/net";
@@ -8,6 +8,8 @@ import { key } from "../../json/src/key.test-util.ts";
 import { wireOf } from "../../net/src/wire.ts";
 import { Broadcast } from "./broadcast.ts";
 import { defined } from "./defined.test-util.ts";
+import { Sync } from "./sync.ts";
+import * as Text from "./text/index.ts";
 import { Source } from "./video/source.ts";
 import { waitFor } from "./wait-for.test-util.ts";
 import { stubSupport } from "./webcodecs.test-util.ts";
@@ -554,6 +556,122 @@ it("takes a missing section's display settings from the include whose renditions
 		parent.close();
 		first.close();
 		second.close();
+		origin.close();
+	}
+});
+
+const caption = Catalog.TextConfigSchema.parse({ format: "vtt", container: { kind: "raw" } });
+
+it("keeps root text IDs and lists each included caption track once", async () => {
+	const origin = new Origin.Producer();
+	publish(origin, "room/main.hang");
+	const extra = publish(origin, "room/extra.hang");
+	new Json.Snapshot.Producer<Catalog.Root>({
+		track: defined(extra.createTrack(Catalog.TRACK)),
+		deltas: false,
+	}).update(
+		Catalog.RootSchema.parse({
+			text: { renditions: { en: caption, fr: caption, es: caption, alias: { ...caption, track: "es" } } },
+		}),
+		key(),
+	);
+	const root = Catalog.RootSchema.parse({
+		// A video ID doesn't reserve the same name in the captions picker.
+		video: { renditions: { "extra/es": video("vp8") } },
+		text: {
+			renditions: {
+				"extra/en": { ...caption, track: "own" },
+				french: { ...caption, broadcast: "./extra.hang", track: "fr" },
+			},
+		},
+		include: { extra: { broadcast: "./extra.hang" } },
+	});
+	const parent = new Broadcast({ origin, name: Path.from("room/main.hang"), catalogFormat: "manual", catalog: root });
+	try {
+		const catalog = await waitFor(parent.out.catalog, (value) => !!value?.text?.renditions["extra/es"]);
+		expect(catalog?.text?.renditions).toEqual({
+			...root.text?.renditions,
+			"extra/es": { ...caption, broadcast: "extra.hang", track: "es" },
+		});
+	} finally {
+		parent.close();
+		extra.close();
+		origin.close();
+	}
+});
+
+it("renders a selected transcript from an include when the root has no text", async () => {
+	const origin = new Origin.Producer();
+	publish(origin, "room/main.hang");
+	const extra = publish(origin, "room/extra.hang");
+	const speech = defined(extra.createTrack("speech", { timescale: Time.Timescale.MILLI }));
+	new Json.Snapshot.Producer<Catalog.Root>({
+		track: defined(extra.createTrack(Catalog.TRACK)),
+		deltas: false,
+	}).update(
+		Catalog.RootSchema.parse({
+			text: { renditions: { en: { ...caption, format: "transcript", track: "speech" } } },
+		}),
+		key(),
+	);
+	const broadcast = new Broadcast({
+		origin,
+		name: Path.from("room/main.hang"),
+		catalogFormat: "manual",
+		catalog: Catalog.RootSchema.parse({ include: { extra: { broadcast: "./extra.hang" } } }),
+	});
+	const target = new Signal<string | undefined>(undefined);
+	const source = new Text.Source({ broadcast, target });
+	const sync = new Sync();
+	sync.now = () => Duration.millis(500);
+
+	// Supply only the DOM operations the transcript overlay uses and drive one animation frame.
+	const nodes: { data: string }[] = [];
+	const element = () => ({ style: {}, append: () => {}, appendChild: () => {}, remove: () => {} });
+	let paint: FrameRequestCallback | undefined;
+	const globals = ["document", "requestAnimationFrame", "cancelAnimationFrame"].map(
+		(name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
+	);
+	Object.assign(globalThis, {
+		document: {
+			createElement: element,
+			createTextNode: (data: string) => {
+				const node = { data };
+				nodes.push(node);
+				return node;
+			},
+		},
+		requestAnimationFrame: (callback: FrameRequestCallback) => {
+			paint = callback;
+			return 1;
+		},
+		cancelAnimationFrame: () => {
+			paint = undefined;
+		},
+	});
+	const renderer = new Text.Renderer({ source, sync, container: element() as unknown as HTMLElement });
+	try {
+		await waitFor(source.out.available, (value) => !!value["extra/en"]);
+		expect(speech.demand().wanted.peek()).toBe(false);
+		target.set("extra/en");
+		await waitFor(speech.demand().wanted, Boolean);
+		speech.writeFrame({
+			timestamp: Time.Timestamp.fromMillis(0),
+			payload: new TextEncoder().encode(JSON.stringify({ id: 0, start: 0, end: 1, text: "Hello", final: true })),
+		});
+		await yieldNow();
+		defined(paint)(0);
+		expect(nodes.map((node) => node.data).join("")).toBe("Hello");
+	} finally {
+		renderer.close();
+		for (const [name, descriptor] of globals) {
+			if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+			else Reflect.deleteProperty(globalThis, name);
+		}
+		source.close();
+		sync.close();
+		broadcast.close();
+		extra.close();
 		origin.close();
 	}
 });
