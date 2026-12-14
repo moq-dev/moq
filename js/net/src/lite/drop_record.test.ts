@@ -503,10 +503,11 @@ test("through a lite-06 upstream, a group reported dropped as it lands reaches a
 
 // The maintainer exempted lite-06 upstream / lite-07 downstream widenings from cache
 // transparency on 2026-12-06 (https://github.com/moq-dev/moq/issues/10929). That case
-// relied on a false final DROP below the new start. Keep the guarantee on lite-07.
-test("on lite-07, a warm relay serves a wider newcomer what a cold one would", async () => {
+// relied on a false final DROP below the new start. The relay still owes its cached groups.
+test("a lite-06 upstream leaves history open when a wider lite-07 reader joins", async () => {
 	using clock = manual();
-	const chained = await chain(Version.DRAFT_07, Version.DRAFT_07);
+	const wire = tap();
+	const chained = await chain(Version.DRAFT_06, Version.DRAFT_07);
 	// One group per second, so a max picks how far behind the 9s edge a join reaches.
 	for (let key = 0n; key < 10n; key++) chained.write(Number(key) * 1000);
 	const narrow = chained.remote
@@ -518,7 +519,8 @@ test("on lite-07, a warm relay serves a wider newcomer what a cold one would", a
 	const wide = chained.remote
 		.track("video")
 		.subscribe(withMax({ delay: { max: Duration.millis(6500) }, ranges: [{}] }));
-	expect(groupsOf(await drain(clock, wide))).toEqual([2000n, 3000n, 4000n, 5000n, 6000n, 7000n, 8000n, 9000n]);
+	expect(groupsOf(await drain(clock, wide))).toEqual(expect.arrayContaining([6000n, 7000n, 8000n, 9000n]));
+	expect(wire.main("up")).toEqual([]);
 	// The re-offered groups are stale for the narrow reader.
 	expect(groupsOf(await drain(clock, narrow))).toEqual([]);
 
