@@ -264,12 +264,28 @@ async fn a_declared_zero_chain_is_not_advertised_back() {
 
 #[kio::test]
 async fn revoking_a_counted_namespace_during_ok_flush_resets_the_request() {
+	check_counted_revocation(0).await;
+}
+
+#[kio::test]
+async fn revoking_a_counted_namespace_after_ok_resets_before_resuming() {
+	check_counted_revocation(1).await;
+}
+
+async fn check_counted_revocation(allowed_writes: usize) {
+	use crate::lite::test_transport::{Log, PendingRecv, SinkSend};
+	use crate::transport::boxed::{RecvStream, SendStream};
+
 	let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let _cam = origin.announce("private-cam", crate::origin::RouteInfo::new()).unwrap();
 	settle().await;
-	let writes = kio::Producer::new(false);
-	let session = SinkSession::gated_bi(writes.consume());
-	let log = session.log.clone();
+	let writes = kio::Producer::new(allowed_writes);
+	let log = Log::default();
+	let send = SinkSend::stepped(log.clone(), writes.consume());
+	let stream = Stream {
+		writer: crate::coding::Writer::new(SendStream::new(send), Version::Draft18),
+		reader: crate::coding::Reader::new(RecvStream::new(PendingRecv), Version::Draft18),
+	};
 	let setup = peer::PeerSetup::default();
 	setup.set(peer::Peer {
 		active_count: true,
@@ -278,8 +294,7 @@ async fn revoking_a_counted_namespace_during_ok_flush_resets_the_request() {
 	let auth = crate::auth::Link::new(false);
 	let handle = auth.handle();
 	handle.authorize(&crate::auth::Grant::all());
-	let transport = crate::driver::Transport::new(session);
-	let stream = Stream::open(&transport, Version::Draft18).await.unwrap();
+	let transport = crate::driver::Transport::new(SinkSession::default());
 	let publisher = Publisher::new(
 		crate::clock::sim(),
 		transport,
@@ -298,8 +313,9 @@ async fn revoking_a_counted_namespace_during_ok_flush_resets_the_request() {
 	};
 	let mut run = std::pin::pin!(publisher.run_subscribe_namespace_stream(stream, msg));
 	assert!(futures::poll!(run.as_mut()).is_pending());
+	assert_eq!(log.writes.lock().unwrap().is_empty(), allowed_writes == 0);
 	handle.authorize(&crate::auth::Grant::default());
-	*writes.write().ok().unwrap() = true;
+	*writes.write().ok().unwrap() = 3;
 	assert!(futures::poll!(run.as_mut()).is_ready());
 	assert_eq!(log.resets().len(), 1);
 	let bytes = log.writes.lock().unwrap();

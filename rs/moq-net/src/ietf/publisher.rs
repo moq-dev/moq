@@ -5740,6 +5740,11 @@ enum ForwardState {
 	Start,
 	/// Waiting on the peer's SETUP, which says which extensions an advertisement carries.
 	Setup,
+	/// Keep at most one counted name buffered so a stalled write can recheck its grant.
+	Counted {
+		routes: std::vec::IntoIter<crate::announce::Announce>,
+		pending: Option<crate::Path>,
+	},
 	/// Streaming updates (origin route (un)announces), until the peer closes its side.
 	Run,
 	/// The origin is gone and everything is withdrawn: finish the stream and wait for
@@ -5794,22 +5799,33 @@ impl ForwardNamespaces {
 						// epoch so poll_event reconciles even the routes we skipped.
 						ns.permit = initial.permit;
 						ns.epoch = initial.epoch;
-						for update in initial.routes {
-							let path = self.prefix.rejoin(&update.prefix);
-							if ns.permitted(&path)
-								&& !publisher.permit_now(ns.gate.as_ref()).0.matches(path.as_str())
-								&& publisher.select(&update.route, &ns.peer).wanted()
-							{
-								// Skipping a counted name would leave the peer waiting forever.
-								return Poll::Ready(Err(Error::Stream(StreamError::Unauthorized)));
-							}
-							// Counted names always ride this request inline.
-							publisher.apply_update(ns, &self.prefix, update, true)?;
-						}
+						self.state = ForwardState::Counted {
+							routes: initial.routes.into_iter(),
+							pending: None,
+						};
 					} else {
 						(ns.permit, ns.epoch) = publisher.permit_now(ns.gate.as_ref());
+						self.state = ForwardState::Run;
 					}
-					self.state = ForwardState::Run;
+				}
+				ForwardState::Counted { routes, pending } => {
+					if let Some(path) = pending {
+						// Skipping a revoked name would leave the peer waiting for the advertised count.
+						if !publisher.permit_now(ns.gate.as_ref()).0.matches(path.as_str()) {
+							return Poll::Ready(Err(Error::Stream(StreamError::Unauthorized)));
+						}
+						ready!(ns.target.stream().expect("inline count").writer.poll_flush(waiter))?;
+						*pending = None;
+					}
+					let Some(update) = routes.next() else {
+						self.state = ForwardState::Run;
+						continue;
+					};
+					let path = self.prefix.rejoin(&update.prefix);
+					publisher.apply_update(ns, &self.prefix, update, true)?;
+					if !ns.target.stream().expect("inline count").writer.is_flushed() {
+						*pending = Some(path);
+					}
 				}
 				ForwardState::Run => {
 					if let Some(res) = ready!(self.poll_run(waiter, publisher, ns))? {
