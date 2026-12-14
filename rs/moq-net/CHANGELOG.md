@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.3](https://github.com/moq-dev/moq/compare/moq-net-v0.22.2...moq-net-v0.22.3) - 2026-12-13
+
+### Fixed
+
+- *(kuic,net)* backport prioritized send admission ([#11411](https://github.com/moq-dev/moq/pull/11411)) and state-bounded route outbox ([#11413](https://github.com/moq-dev/moq/pull/11413))
+
 ## [0.22.2](https://github.com/moq-dev/moq/compare/moq-net-v0.22.1...moq-net-v0.22.2) - 2026-12-11
 
 ### Added

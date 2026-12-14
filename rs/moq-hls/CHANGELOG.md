@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.4](https://github.com/moq-dev/moq/compare/moq-hls-v0.22.3...moq-hls-v0.22.4) - 2026-12-13
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
 ## [0.22.3](https://github.com/moq-dev/moq/compare/moq-hls-v0.22.2...moq-hls-v0.22.3) - 2026-12-11
 
 ### Other
