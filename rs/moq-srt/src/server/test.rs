@@ -1031,3 +1031,26 @@ async fn an_unsupported_extension_is_refused_and_the_listener_keeps_serving() {
 	accepted.expect("the listener stopped serving");
 	caller.expect("a plain caller connects");
 }
+
+#[tokio::test]
+async fn accept_libsrt() {
+	use crate::libsrt::{cases, receive, sender};
+	let mut server = loopback().await;
+	for (options, local, rejection) in cases("passphrase=shared-secret&pbkeylen=32") {
+		let mut peer = sender(server.local_addr(), "caller", options).await;
+		let Some(Request::Publish(publish)) = kio::clock::timeout(Duration::from_secs(5), server.accept())
+			.await
+			.unwrap()
+		else {
+			panic!("expected a publish")
+		};
+		let result = publish.handshake(local.as_ref()).await.map(|p| p.socket);
+		if let Some(reason) = rejection {
+			assert_eq!(refused(result), reason);
+			assert!(!peer.wait().await.unwrap().success());
+		} else {
+			receive(result.unwrap()).await;
+			peer.kill().await.unwrap();
+		}
+	}
+}

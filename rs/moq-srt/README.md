@@ -68,6 +68,11 @@ and so is an encrypted caller accepted without one, each with libsrt's reason
 and a typed `Error::Refused`; the listener keeps serving everyone else. `Client`
 encrypts its call with the same fields.
 
+For `moq import srt` and `moq export srt`, set `MOQ_SRT_PASSPHRASE` or pass
+`--passphrase`. A listener uses one passphrase for all callers. A dial can
+instead take `?passphrase=…` in its SRT `--connect` URL. Prefer the environment
+variable to keep the passphrase out of command arguments.
+
 `accept` runs the handshake and the session in one future. To admit, meter, or
 log only sessions whose handshake succeeded, split it:
 

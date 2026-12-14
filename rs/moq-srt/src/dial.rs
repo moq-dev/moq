@@ -371,3 +371,6 @@ mod tests {
 		assert!(matches!(err, crate::Error::InvalidResource(_)), "{err}");
 	}
 }
+
+#[cfg(test)]
+mod libsrt;

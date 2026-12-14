@@ -881,13 +881,11 @@ fn spawn_import(
 				}
 			}
 			ImportSource::Srt(srt) => {
-				let program = srt.program();
-				let srt = srt.endpoint;
-				if let Some(addr) = srt.listen {
+				if let Some(addr) = srt.endpoint.listen {
 					let name = require_broadcast(name, "import srt --listen")?;
-					tasks.spawn(srt::listen_import(target(name), addr, srt.latency.into(), program));
-				} else if let Some(url) = srt.connect {
-					tasks.spawn(srt::connect_import(target(name), url, srt.latency.into(), program));
+					tasks.spawn(srt::listen_import(target(name), addr, srt));
+				} else if let Some(url) = srt.endpoint.connect.clone() {
+					tasks.spawn(srt::connect_import(target(name), url, srt));
 				}
 			}
 			ImportSource::Rtsp(rtsp) => {
