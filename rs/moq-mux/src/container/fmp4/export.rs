@@ -1467,9 +1467,9 @@ fn should_flush(buffer: &Buffer, frame: &Frame, fragment_duration: Option<Durati
 /// consuming the next `mfhd` sequence number of the file.
 ///
 /// A run that opens a GOP (and every audio run) anchors its `tfdt` at its first frame's
-/// presentation time, which re-syncs the decode timeline after a gap the durations did not
-/// cover. A run cut inside a GOP continues the timeline where the track's previous fragment
-/// ended, so decode times never step back however the GOP is reordered.
+/// presentation time to preserve gaps, but never before the previous decode end. A sample
+/// timed by its cadence can run past the next keyframe's presentation time. Inside a GOP
+/// always continue from the previous end, even when a reference frame presents later.
 fn encode_fragment(
 	track: &mut Fmp4Track,
 	sequence_number: &mut u32,
@@ -1482,7 +1482,7 @@ fn encode_fragment(
 	let timescale = moq_net::Timescale::new(track.timescale)?;
 	let base_dts = match track.decode_end {
 		Some(end) if !opens_gop => end,
-		_ => super::base_ticks(first, timescale)?,
+		end => super::base_ticks(first, timescale)?.max(end.unwrap_or_default()),
 	};
 	let info = crate::container::fmp4::FragmentInfo {
 		track_id: track.track_id,
@@ -1781,6 +1781,9 @@ fn parse_timescale_from_init(init: &[u8]) -> Result<u64> {
 	}
 	Err(Error::NoMoov.into())
 }
+
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {
