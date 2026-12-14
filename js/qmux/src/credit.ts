@@ -38,7 +38,7 @@ export class SendCreditStats {
 		this.#since = undefined;
 	}
 
-	snapshot() {
+	snapshot(): { creditStalls?: number; creditStalled?: Duration } {
 		return {
 			creditStalls: this.#count,
 			creditStalled: this.#since ? this.#total.add(now().since(this.#since)) : this.#total,
