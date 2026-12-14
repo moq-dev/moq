@@ -14,6 +14,8 @@ The same checker also explains the timeouts. On 2026-12-11, during [moq-dev/moq#
 
 More evidence from [moq-dev/moq#11318](https://github.com/moq-dev/moq/pull/11318) (also [moq-dev/moq#11365](https://github.com/moq-dev/moq/issues/11365)): at `c45ee73a81`, `KIO_DENY_HOST_TIMERS=1 KIO_LOCK_ORDER=1 bash sh/rs/nextest.sh cargo nextest run --locked --tests -p moq-cli --test integration` (on `main` after `#11311`, drop `--test integration`, e.g. `-p moq-cli -E 'test(report::a_late_sink_reads_the_final_report)'`) failed `report::a_late_sink_reads_the_final_report` in 2 of 4 runs on a loaded macOS host and passed 5 of 5 alone. It fails at `the final report` (`rs/moq-cli/src/integration/report.rs:245`): the late sink logs `Error: unroutable` after `session error err=no error` before reading the import's final report, so also check whether the relay drops the import's broadcast when its publisher session closes before the sink subscribes, and whether `a_late_sink_reads_the_final_report` (`rs/moq-cli/src/integration/report.rs:223`) should stop racing a fixed 10 s wall-clock `--linger` under load. One loaded `just check` run also saw the `moq` child of `rtsp::every_rtsp_session_is_a_fresh_broadcast` exit with SIGSEGV (not reproduced in 20 later runs), likely the same crash.
 
+It has grown: on 2026-12-13, during [moq-dev/moq#11577](https://github.com/moq-dev/moq/pull/11577) (which changes no `moq-cli` code), one `NEXTEST_NO_FAIL_FAST=1 just check` on macOS failed 103 `moq-cli` tests, nearly all SIGSEGV at about 0.14 s, including pure unit tests such as `play::video::tests::*`, while `-p moq-cli` without `KIO_LOCK_ORDER=1` passed 257 of 257.
+
 ## Closes
 
 - [#11365](https://github.com/moq-dev/moq/issues/11365)

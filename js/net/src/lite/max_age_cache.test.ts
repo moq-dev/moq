@@ -1,6 +1,6 @@
 // A copy's cache trusts the publisher's max age: a group it holds is served without asking upstream
-// while the max age says it is fresh. One it cannot judge, held with neither a successor, a timed
-// end, nor a live feed that would bring either, expires by its arrival at the copy into a miss,
+// while the max age says it is fresh. One it cannot judge, held with neither a successor nor a live
+// feed that would bring one, expires by its arrival at the copy into a miss, whole or not,
 // which asks upstream and gets the publisher's current verdict. A copy fed live judges by the feed
 // instead and asks nothing. Both for `fetchGroup` and for a bounded subscription. Mirrors the Rust
 // `max_age_cache` integration tests.
@@ -49,9 +49,15 @@ async function fixture(maxAge: Duration) {
 	return {
 		warm: warm.remote,
 		cold: cold.remote,
-		// Write group `key`, finished with no timed end: nothing but a successor judges its age.
-		write(key: bigint) {
-			track.appendGroup({ payload: new Uint8Array([1]), timestamp: Timestamp.fromMillis(Number(key)) }).finish();
+		// Write group `key`, finished with no timed end, or `whole` with one: either way only a
+		// successor judges its age.
+		write(key: bigint, whole = false) {
+			const group = track.appendGroup({
+				payload: new Uint8Array([1]),
+				timestamp: Timestamp.fromMillis(Number(key)),
+			});
+			if (whole) group.finishAt(key + 1n);
+			else group.finish();
 		},
 		// Every TRACK, SUBSCRIBE, and fill the warm session sends opens a bidi stream of its own.
 		asks: () => warm.pair.client.sendStreams.bidi.length,
@@ -120,26 +126,29 @@ async function hold(f: Awaited<ReturnType<typeof fixture>>): Promise<Subscriber>
 // often it is read, though the publisher already holds its successor: a hit never extends its life
 // past the max age. Once that passes, the copy asks upstream and answers as the publisher now does,
 // which a cold session shows.
-test.each<Read>(READS)("a fresh %s is served from cache until its max age", async (kind) => {
-	await run(Duration.millis(10_000), async (f, clock) => {
-		f.write(0n);
-		f.write(1n);
-		const held = await hold(f);
-		const asked = f.asks();
-		for (let i = 0; i < 3; i++) {
-			await clock.advance(Duration.millis(3_000));
-			expect(await read(kind, f.warm, 0n)).toEqual([0n]);
-		}
-		expect(f.asks()).toBe(asked);
+test.each(READS.flatMap((kind) => [false, true].map((whole) => [kind, whole] as const)))(
+	"a fresh %s (whole: %p) is served from cache until its max age",
+	async (kind, whole) => {
+		await run(Duration.millis(10_000), async (f, clock) => {
+			f.write(0n, whole);
+			f.write(1n, whole);
+			const held = await hold(f);
+			const asked = f.asks();
+			for (let i = 0; i < 3; i++) {
+				await clock.advance(Duration.millis(3_000));
+				expect(await read(kind, f.warm, 0n)).toEqual([0n]);
+			}
+			expect(f.asks()).toBe(asked);
 
-		await clock.advance(Duration.millis(2_000));
-		const cold = await read(kind, f.cold, 0n);
-		expect(cold).not.toEqual([0n]);
-		expect(await read(kind, f.warm, 0n)).toEqual(cold);
-		expect(f.asks()).toBeGreaterThan(asked);
-		held.close();
-	});
-});
+			await clock.advance(Duration.millis(2_000));
+			const cold = await read(kind, f.cold, 0n);
+			expect(cold).not.toEqual([0n]);
+			expect(await read(kind, f.warm, 0n)).toEqual(cold);
+			expect(f.asks()).toBeGreaterThan(asked);
+			held.close();
+		});
+	},
+);
 
 // Under a max age of zero, a held group the copy cannot judge is past it at once: each read asks
 // upstream, so once the publisher moved on, the copy answers as a cold session does.

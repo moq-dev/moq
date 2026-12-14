@@ -14,7 +14,3 @@ Decided 2026-11-28 (maintainer): ✅ m3, shipped as a patch after the lite-07 cu
 - Measure with the track benches before and after, swept over backlog size.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [Re-rank in-flight groups when a relay places a provisional live join](/quest/0.22.x/inflight-placement-rank.md) - the other ranked-scheduling follow-up from the same PR

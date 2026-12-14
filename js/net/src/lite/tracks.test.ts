@@ -293,9 +293,9 @@ test("a peer's malformed listing closes the session", async () => {
 	}
 });
 
-test("a listing past the announces cap is reset, and the session stays", async () => {
+test("a listing past the tracks cap is reset, and the session stays", async () => {
 	const cap = 3;
-	const { subscriber, listed, closing } = handPlayed({ limits: { ...LIMITS, announces: cap } });
+	const { subscriber, listed, closing } = handPlayed({ limits: { ...LIMITS, tracks: cap } });
 	const tracks = subscriber.consume(Path.from("room")).tracks();
 	const peer = await listed();
 	// Read in step: the reset withdraws whatever adds are still unread.
@@ -317,6 +317,18 @@ test("a listing past the announces cap is reset, and the session stays", async (
 	again.close();
 });
 
+test("a listing draws on the tracks cap, not the announces cap", async () => {
+	const { subscriber, listed, closing } = handPlayed({ limits: { ...LIMITS, announces: 0 } });
+	const tracks = subscriber.consume(Path.from("room")).tracks();
+	const peer = await listed();
+	for (let i = 0; i < 3; i++) await peer.send({ kind: "added", name: `t${i}`, type: "track", info });
+	await peer.send({ kind: "synced" });
+	for (let i = 0; i < 3; i++) expect(await next(tracks)).toBe(`+t${i}`);
+	expect(await next(tracks)).toBe("synced");
+	expect(closing).not.toHaveBeenCalled();
+	tracks.close();
+});
+
 // The budget's CPU slice is stubbed to pass on every check, so the yield does not depend on load
 // and a short flood still spans many slices.
 // biome-ignore lint/style/noRestrictedGlobals: stubs the host CPU clock the budget reads.
@@ -328,7 +340,7 @@ test("a flood of a peer's listing churn yields to the host's tasks", async () =>
 	const { subscriber, listed } = handPlayed();
 	const tracks = subscriber.consume(Path.from("room")).tracks();
 	const peer = await listed();
-	// Churn of one name never reaches the announces cap, so only the budget bounds it.
+	// Churn of one name never reaches the tracks cap, so only the budget bounds it.
 	const flood = await bytes(async (w) => {
 		await encodeTracksEvent(w, { kind: "added", name: "first", type: "track", info }, version);
 		for (let i = 0; i < 1024; i++) {

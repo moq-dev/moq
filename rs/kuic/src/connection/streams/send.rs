@@ -307,8 +307,8 @@ impl Send {
 	/// Whether the peer acknowledged everything before `offset`, noting to report it if not
 	pub(super) fn acked(&mut self, offset: u64) -> Result<bool, Error> {
 		// An acknowledgment no longer means the peer reads the data
-		if self.peer_stopped() {
-			return Err(Error::Closed);
+		if let Some(Stop::Peer(code)) = self.stopped {
+			return Err(Error::Stopped(code));
 		}
 		// Includes data acknowledged before a reset truncated it
 		if offset <= self.acked_len() {
@@ -796,11 +796,15 @@ impl<'a> Stream<'a> {
 			None => match self.state.ends.get(&self.id) {
 				Some((End::Finished, ..)) => Ok(true),
 				Some((End::Reset(_), acked, _)) if offset <= *acked => Ok(true),
-				_ => Err(Error::Closed),
+				_ => Err(self.gone()),
 			},
 		};
 		match acked {
-			Ok(false) if self.closed => Err(Error::Closed),
+			// A stream already stopped keeps reporting its stop, as writes do.
+			Ok(false) if self.closed => Err(match self.stopped() {
+				Ok(Some(code)) => Error::Stopped(code),
+				_ => Error::Closed,
+			}),
 			acked => acked,
 		}
 	}
@@ -811,9 +815,12 @@ impl<'a> Stream<'a> {
 	/// application read it. Pending registers `waiter` until the answer changes. The stream holds
 	/// only its lowest waiting offset, so every waiter on it polls again then.
 	///
-	/// Fails with [`Error::Closed`] once the peer will never acknowledge it, or no longer reads
-	/// it: a reset dropped the data before `offset`, the peer sent STOP_SENDING, or the stream
-	/// was released. Fails with [`Error::ConnectionLost`] instead once the connection is lost.
+	/// Fails with the code of the peer's STOP_SENDING as [`Error::Stopped`] once it no longer
+	/// reads the stream, even for bytes it acknowledged, and with [`Error::Closed`] once it will
+	/// never acknowledge them: a reset dropped the data before `offset`, or the stream was
+	/// released. Fails with [`Error::ConnectionLost`] instead once the connection is lost. A
+	/// stream stopped by a quiesce keeps answering for what the peer acknowledged while its state
+	/// lives, and otherwise fails with the quiesce's code as [`Error::Stopped`], as writes do.
 	///
 	/// # Panics
 	/// - when `offset` came from another stream

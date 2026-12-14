@@ -923,6 +923,24 @@ pub mod poll {
 			Poll::Ready(Ok(size))
 		}
 
+		/// Write like [`Self::poll_write_buf`], finishing as soon as the buffer drains.
+		/// An empty buffer sends FIN immediately. Retry partial writes with the remainder.
+		fn poll_write_buf_fin<B: Buf>(
+			&mut self,
+			waiter: &kio::Waiter,
+			buf: &mut B,
+		) -> Poll<Result<usize, Self::Error>> {
+			let n = if buf.has_remaining() {
+				ready!(self.poll_write_buf(waiter, buf))?
+			} else {
+				0
+			};
+			if !buf.has_remaining() {
+				self.finish()?;
+			}
+			Poll::Ready(Ok(n))
+		}
+
 		/// Set the priority within the stream's send group, or session-wide when ungrouped.
 		///
 		/// Streams with higher values will be sent first, but are not guaranteed to

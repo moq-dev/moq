@@ -426,10 +426,23 @@ fn stop_sending_fails() {
 	assert_eq!(waiter.wakes(), 1);
 	assert_eq!(
 		poll_acked(&mut pair, client_ch, s, &waiter, before),
-		Poll::Ready(Err(send::Error::Closed))
+		Poll::Ready(Err(send::Error::Stopped(VarInt(7))))
 	);
 	for offset in [before, after] {
-		assert_eq!(acked(&mut pair, client_ch, s, offset), Err(send::Error::Closed));
+		assert_eq!(
+			acked(&mut pair, client_ch, s, offset),
+			Err(send::Error::Stopped(VarInt(7)))
+		);
+	}
+
+	// The stop is kept after the echoed reset frees the stream's state.
+	pair.client_send(client_ch, s).reset(VarInt(7)).unwrap();
+	pair.drive();
+	for offset in [before, after] {
+		assert_eq!(
+			acked(&mut pair, client_ch, s, offset),
+			Err(send::Error::Stopped(VarInt(7)))
+		);
 	}
 }
 

@@ -40,10 +40,7 @@ impl Connecting {
 		Ok(Self { request, send, recv })
 	}
 
-	// Called by the server to send a response to the client and establish the session.
-	pub async fn respond(mut self, response: impl Into<ConnectResponse>) -> Result<Connected, super::Error> {
-		let response = response.into();
-
+	fn validate(&self, response: &ConnectResponse) -> Result<(), super::Error> {
 		// Validate that our protocol was in the client's request.
 		if let Some(protocol) = &response.protocol
 			&& !self.request.protocols.contains(protocol)
@@ -51,6 +48,14 @@ impl Connecting {
 			return Err(super::HandshakeError::Protocol(protocol.clone()).into());
 		}
 
+		Ok(())
+	}
+
+	// Called by the server to send a response to the client and establish the session.
+	pub async fn respond(mut self, response: impl Into<ConnectResponse>) -> Result<Connected, super::Error> {
+		let response = response.into();
+
+		self.validate(&response)?;
 		tracing::debug!(?response, "sending CONNECT response");
 		response
 			.to_proto()
@@ -72,8 +77,10 @@ impl Connecting {
 		self,
 		response: ConnectResponse,
 	) -> Result<(crate::quic::driver::send::Finished, crate::quic::driver::recv::Stream), super::Error> {
-		let connect = self.respond(response).await?;
-		Ok((connect.send.finish(), connect.recv))
+		self.validate(&response)?;
+		let mut buf = Vec::new();
+		response.to_proto().encode(&mut buf).map_err(super::Error::connect)?;
+		Ok((self.send.finish_with(&buf[..]).await?, self.recv))
 	}
 }
 
