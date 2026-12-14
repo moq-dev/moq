@@ -4,4 +4,5 @@
 //! dependencies again, so add new integration tests here as a module.
 
 mod no_proxy;
+mod normalize;
 mod released_token;

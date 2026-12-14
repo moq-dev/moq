@@ -130,6 +130,7 @@ export default defineConfig({
 						{ text: "Overview", link: "/concept/" },
 						{ text: "Transport", link: "/concept/transport" },
 						{ text: "moq-lite", link: "/concept/moq-lite" },
+						{ text: "Addressing by time", link: "/concept/time-addressing" },
 						{ text: "Identity and recovery", link: "/concept/identity" },
 						{ text: "hang", link: "/concept/hang" },
 						{ text: "Archives", link: "/concept/archives" },

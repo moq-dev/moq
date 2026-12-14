@@ -69,7 +69,7 @@ pub(crate) fn include_uri(
 	uri
 }
 
-fn quoted_string(value: &str) -> String {
+pub(super) fn quoted_string(value: &str) -> String {
 	let mut quoted = String::with_capacity(value.len());
 	for character in value.chars() {
 		// `is_control` spans C0, DEL, and C1 (U+0080..=U+009F), all forbidden in a playlist.

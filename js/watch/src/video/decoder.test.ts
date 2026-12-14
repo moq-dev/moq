@@ -1619,9 +1619,10 @@ it("buffered video holds its poster until its own span reaches the floor", async
 	const group = hooks.createEmpty(playback.track, 0n);
 	try {
 		group.writeFrame(legacyFrame(Duration.micros(0)));
-		group.writeFrame(legacyFrame(Duration.micros(40_000)));
 		await waitFor(playback.decoder.out.frame, (value) => value?.timestamp === 0);
 		expect(playback.decoder.out.frame.peek()?.timestamp).toBe(0);
+		expect(playback.sync.playing.peek()).toBe(false);
+		group.writeFrame(legacyFrame(Duration.micros(40_000)));
 		await clock.advance(500);
 		expect(playback.decoder.out.frame.peek()?.timestamp).toBe(0);
 		group.writeFrame(legacyFrame(Duration.micros(100_000)));
@@ -1653,6 +1654,52 @@ it("buffered video joins a reply written in one burst from its opening", async (
 			(count) => count === 10,
 		);
 		expect(playback.submitted).toEqual(Array.from({ length: 10 }, (_, i) => i * 100_000));
+	} finally {
+		playback.close();
+		clock.installed.close();
+	}
+});
+
+it("buffered video switches inside the playhead group while the serving hop is ahead", async () => {
+	const clock = manualAt(0);
+	const burst = (track: Moq.Track.Producer, end: number) => {
+		for (let ms = 0; ms < end; ms += 100) {
+			const group = track.appendGroup(legacyFrame(Duration.millis(ms)));
+			group.writeFrame(legacyFrame(Duration.millis(ms + 50)));
+			group.finishAt(BigInt(ms + 100));
+		}
+	};
+	const playback = await guardedPlayback("legacy", [], [], true, 1000, {
+		fields: { interlaced: false },
+		prefill: (track) => burst(track, 600),
+	});
+	try {
+		const replacement = defined(
+			playback.producer.createTrack("replacement", {
+				timescale: Moq.Time.Timescale.MILLI,
+				maxAge: Container.MAX_AGE,
+			}),
+		);
+		burst(replacement, 1000);
+		await waitFor(
+			() => playback.submitted.at(-1),
+			(last) => last === 550_000,
+		);
+		await clock.advance(375);
+		expect(playback.sync.now()?.asMillis()).toBe(375);
+		expect(playback.decoder.out.timestamp.peek()?.asMillis()).toBe(350);
+
+		playback.switchRendition("replacement", { interlaced: true });
+		await clock.advance(0);
+		// The live edge would give us the opening, or skip ahead if we used the outgoing lag.
+		expect(playback.decoded.at(-1)?.[0]).toBe(300_000);
+		expect(playback.decoder.out.interlaced.peek()).toBe(false);
+		expect(playback.decoder.out.timestamp.peek()?.asMillis()).toBe(350);
+		for (let ms = 400; ms < 1000; ms += 50) {
+			await clock.advance(ms === 400 ? 25 : 50);
+			expect(playback.decoder.out.interlaced.peek()).toBe(true);
+			expect(playback.decoder.out.timestamp.peek()?.asMillis()).toBe(ms);
+		}
 	} finally {
 		playback.close();
 		clock.installed.close();

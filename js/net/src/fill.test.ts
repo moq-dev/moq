@@ -1944,6 +1944,47 @@ test("fill: a pending lookup keeps its group from an overlapping live join", asy
 	broadcast.close();
 });
 
+// With no limit the live join has already walked past the hole. With zero budget the
+// lookup protects 2 only until 5 answers, so the same read must skip 2.
+for (const { max, first, live } of [
+	{ max: null, first: 10n, live: [10n, 11n] },
+	{ max: Duration.ZERO, first: 2n, live: [] },
+]) {
+	test(`fill: unordered history beside a live join with max ${max}`, async () => {
+		const broadcast = new BroadcastProducer();
+		const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+		const requests = track.requests();
+		for (const key of [first, 11n]) {
+			const group = hooks.createEmpty(track, key);
+			group.writeFrame({ payload: enc.encode(`g${key}`), timestamp: Timestamp.fromMillis(Number(key)) });
+			group.finish();
+		}
+		const reader = track.subscribe(
+			everyRange(
+				{
+					ranges: [{ start: { live: { min: Duration.secs(1), max } } }, { start: 5n, end: 7n }],
+				},
+				{ order: "ascending" },
+			),
+		);
+		for (const key of live) expect(reader.tryRecvGroup()?.start).toBe(key);
+		if (live.length > 0) expect(reader.tryRecvGroup()).toBeUndefined();
+		expect(hooks.servingResolved(reader)[1]).toBeUndefined();
+		const fill = defined(await requests.requestedFill());
+		expect(fill.start).toBe(5n);
+		const group = defined(fill.accept(5n));
+		group.writeFrame({ payload: enc.encode("g5"), timestamp: Timestamp.fromMillis(5) });
+		group.finish();
+		fill.close();
+		expect(reader.tryRecvGroup()?.start).toBe(5n);
+		expect(hooks.servingResolved(reader)[1]?.start).toBe(5n);
+		if (live.length > 0) expect(reader.tryRecvGroup()).toBeUndefined();
+		reader.close();
+		requests.close();
+		broadcast.close();
+	});
+}
+
 // A lookup no group answers from its floor places the time by the span of the group the floor is
 // past, waiting for that group to reach the time. Mirrors the Rust
 // `a_dropped_lookup_places_the_time_by_the_group_below_its_floor`.

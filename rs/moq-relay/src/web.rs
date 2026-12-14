@@ -911,7 +911,6 @@ async fn serve_fingerprint(State(state): State<Arc<WebState>>) -> Response {
 	// certificate at the handshake.
 	match state.certificates.fingerprints().into_iter().next() {
 		Some(fingerprint) => fingerprint.into_response(),
-		// A stream-only relay has no certificate to pin.
 		None => (StatusCode::NOT_FOUND, "no certificate\n").into_response(),
 	}
 }

@@ -23,7 +23,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// doesn't break this test independently of the production negotiation.
 /// We filter on the `moq-lite-` prefix specifically; the relay smoke test
 /// is asserting lite behavior, not IETF moqt drafts.
-fn newest_lite_version() -> moq_net::Version {
+pub(super) fn newest_lite_version() -> moq_net::Version {
 	moq_net::ALPNS
 		.iter()
 		.copied()
@@ -764,11 +764,16 @@ fn path_versions() -> Vec<moq_net::Version> {
 }
 
 /// Publisher and subscriber (both pinned to `version`) that announce/observe
-/// `broadcast` over the internal listener at `pub_url` / `sub_url`. Returns the
+/// `broadcast` at `pub_url` / `sub_url`. Returns the
 /// path the subscriber sees the publisher's broadcast announced at, proving
 /// whether the request path reached the server (it scopes the publisher's grant
 /// to that root).
-async fn path_round_trip(version: moq_net::Version, pub_url: url::Url, sub_url: url::Url, broadcast: &str) -> String {
+pub(super) async fn path_round_trip(
+	version: moq_net::Version,
+	pub_url: url::Url,
+	sub_url: url::Url,
+	broadcast: &str,
+) -> String {
 	let pub_origin = moq_tokio::origin::spawn();
 	let bc = pub_origin
 		.route(broadcast, moq_net::origin::RouteOptions::default())

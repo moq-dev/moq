@@ -376,3 +376,21 @@ test("a paused decoder holds its picture until its broadcast is disabled", async
 		await page.close();
 	}
 }, 30_000);
+
+test("a player starting paused paints its poster before buffering and stops downloading", async () => {
+	const page = await open();
+	try {
+		await page.evaluate(() => window.startPoster(false, true, true));
+		await page.evaluate(() => window.poster.push(0));
+		await page.waitForFunction(() => window.poster.state().color === "red" && !window.poster.state().downloading);
+		expect(await page.evaluate(() => window.poster.state())).toMatchObject({
+			timestamp: 0,
+			color: "red",
+			paused: true,
+			downloading: false,
+		});
+	} finally {
+		await page.evaluate(() => window.poster?.close());
+		await page.close();
+	}
+}, 30_000);

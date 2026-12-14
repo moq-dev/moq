@@ -142,6 +142,11 @@ export class Microphone {
 		});
 	}
 
+	/** Retry a failed capture immediately with a fresh budget. */
+	retry(): void {
+		if (this.#retry.waiting && !this.#signals.abort.aborted && this.in.enabled.peek()) this.#retry.refund();
+	}
+
 	/** Stop the capture and release the device. */
 	close() {
 		this.#signals.close();

@@ -119,6 +119,7 @@ impl<T> Channel<T> {
 	/// Poisoning is ignored: a panic while the lock is held must not cascade into every
 	/// other handle sharing this state, or into a double panic (and an abort) from a
 	/// `Drop` that locks it.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn read(&self) -> Ref<'_, T> {
 		let held = order::acquire(&self.site);
 		Ref {
@@ -145,7 +146,7 @@ impl<T> Channel<T> {
 	/// Run a read-only predicate under the value lock, registering `waiter` for the next
 	/// change while it is pending, or handing back the guard once the channel closed.
 	#[inline]
-	#[cfg_attr(feature = "sim", track_caller)]
+	#[cfg_attr(any(debug_assertions, feature = "sim"), track_caller)]
 	pub fn poll<F, R>(&self, waiter: &Waiter, f: F) -> Poll<Result<R, Ref<'_, T>>>
 	where
 		F: FnOnce(&Ref<'_, T>) -> Poll<R>,
@@ -156,7 +157,7 @@ impl<T> Channel<T> {
 	/// [`poll`](Self::poll), storing in `judged` the version `f` was pending at, an open
 	/// one, so [`repoll`](Self::repoll) can tell nothing changed since. Left alone when
 	/// `f` is ready or the channel closed.
-	#[cfg_attr(feature = "sim", track_caller)]
+	#[cfg_attr(any(debug_assertions, feature = "sim"), track_caller)]
 	pub fn poll_judged<F, R>(&self, waiter: &Waiter, f: F, judged: &mut u64) -> Poll<Result<R, Ref<'_, T>>>
 	where
 		F: FnOnce(&Ref<'_, T>) -> Poll<R>,

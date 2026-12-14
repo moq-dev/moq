@@ -2,8 +2,6 @@
 
 use std::borrow::Cow;
 
-use num_enum::{IntoPrimitive, TryFromPrimitive};
-
 use crate::{
 	Path,
 	coding::*,
@@ -109,28 +107,6 @@ impl<'a> Message<'a> for TrackStatusOk {
 		let properties = Properties::decode(r, version)?;
 
 		Ok(Self { largest, properties })
-	}
-}
-
-#[derive(Clone, Copy, Debug, TryFromPrimitive, IntoPrimitive)]
-#[repr(u64)]
-pub enum TrackStatusCode {
-	InProgress = 0x00,
-	NotFound = 0x01,
-	NotAuthorized = 0x02,
-	Ended = 0x03,
-}
-
-impl Encode<Version> for TrackStatusCode {
-	fn encode(&self, w: &mut Encoder<'_>, _: Version) -> Result<(), EncodeError> {
-		w.varint(u64::from(*self))?;
-		Ok(())
-	}
-}
-
-impl<'a> Decode<'a, Version> for TrackStatusCode {
-	fn decode(r: &mut Decoder<'a>, _: Version) -> Result<Self, DecodeError> {
-		Self::try_from(r.varint()?).map_err(|_| DecodeError::InvalidValue)
 	}
 }
 

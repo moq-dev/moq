@@ -189,7 +189,7 @@ const MIN_DELAY: Duration = Duration::from_secs(1);
 /// How an egress treats its broadcast ending or being replaced.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Options {
-	/// The muxer's delay, at least [`MIN_DELAY`] ([`Subscriber::new`]).
+	/// The negotiated SRT send latency, floored at [`MIN_DELAY`] by [`Subscriber::new`].
 	pub latency: Duration,
 	/// How long to wait for the broadcast to come back once it ends.
 	pub follow: Duration,
@@ -216,10 +216,7 @@ impl Subscriber {
 	///
 	/// `options.latency` is the muxer's delay, but no less than [`MIN_DELAY`]: the output runs
 	/// that far behind the source, a frame arriving later is dropped, and a stalled group is
-	/// skipped once it falls that far behind the newest content. We reuse the locally configured SRT receive latency for
-	/// it, the same budget an SRT hop gives a packet. It's the configured value,
-	/// not the one the handshake negotiated, so a peer that requests a higher
-	/// receive latency gets a larger actual buffer than this delay.
+	/// skipped once it falls that far behind the newest content.
 	///
 	/// Returns `Ok(None)` if the broadcast can never be served (path outside the
 	/// consumer's scope, or the origin closed). Otherwise waits for the broadcast

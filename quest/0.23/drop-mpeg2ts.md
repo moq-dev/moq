@@ -13,7 +13,7 @@ Non-goals: changing any runtime MPEG-TS behavior (internal usage already moved t
 In `0.23` (`phase = "breaking"`):
 1. Delete `impl From<mpeg2ts::Error> for Error` from `rs/moq-mux/src/container/ts/error.rs`.
 2. Remove `mpeg2ts` from `rs/moq-mux/Cargo.toml`, regenerate `Cargo.lock` and `rs/Cargo.nix`, and verify `mpeg2ts` no longer appears in the workspace dependency graph.
-3. Document the removed `From<mpeg2ts::Error>` impl in `BREAKING.md` / `rs/moq-mux/MIGRATE.md`.
+3. Document the removed `From<mpeg2ts::Error>` impl in the PR’s `## Impact` section for the 0.23 cut’s `rs/moq-mux/MIGRATE.md`.
 
 Public API: breaking (removes `impl From<mpeg2ts::Error> for moq_mux::container::ts::Error`). Wire: none.
 

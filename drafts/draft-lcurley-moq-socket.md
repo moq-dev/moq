@@ -182,10 +182,12 @@ Dialer A (.client/A)                            Acceptor B (.server/B/I)
 5. **Open:** Each endpoint writes to its own track as soon as it serves it, and reads from the peer's track once its subscription is answered.
 
 Subscribing with `Start = None` (or earliest object in {{moqt}}) lets each side answer an empty Track immediately (`SUBSCRIBE_START(Empty)` in {{moql}}, `SUBSCRIBE_OK` in {{moqt}}) without writing a placeholder Group before application data arrives.
+An empty answer establishes the subscription without determining the initial Group ID or signaling EOF.
 
 ## Cancellation and Retries
 
 If the dialer cancels its `SUBSCRIBE` before acceptance, the acceptor abandons the pending dial and cancels its callback `SUBSCRIBE`.
+If the dialer observes the acceptor cancel its callback before the acceptor answers the dialer's `SUBSCRIBE`, the dialer abandons the dial, cancels its outstanding `SUBSCRIBE`, and stops serving `T`.
 If the dial fails as unroutable before `B` requests `A`'s half, `A` MAY retry with a freshly minted `<session>` once `B` advertises an incarnation.
 
 Once a session is rejected or either half is reset, endpoints MUST signal it with an application error code that relays do not retry; a clean half-close ([TCP](#tcp)) is not a reset.
@@ -226,7 +228,11 @@ A reliable, ordered byte stream with TCP semantics {{RFC9293}} maps onto a sessi
 - **Subscription:** Both sides subscribe reliably from the start of the track, and publish and subscribe without age-based expiration, so late Groups are waited for rather than skipped.
 - **Groups:** Each half carries one long-lived Group for the life of the connection, or rolling Groups ([Traversing Uncooperative Relays](#uncooperative)).
   The initial Group ID SHOULD be chosen randomly (for example a uniform 32-bit integer), and each later Group takes the next consecutive Group ID.
+  The initial Group is the lowest Group ID published, regardless of arrival order.
   Readers read Groups in ascending Group ID order whatever order they arrive in, each through its end marker before the next.
+- **Initial Group in {{moql}} with `SUBSCRIBE_SKIP`:** As soon as the writer opens the initial Group, it sends `SUBSCRIBE_SKIP` for any lower IDs still in range.
+  The reader waits for Range Start and any leading `SUBSCRIBE_SKIP` spans to account for all lower IDs before delivering bytes.
+  A leading `SUBSCRIBE_DROP` or `SUBSCRIBE_OLD` resets the connection because it could hide a lost initial Group.
 - **Frames:** Each non-empty write produces one Frame.
   Writes larger than a bounded maximum frame size `MAX_FRAME` (64 KiB is a practical default matching typical socket copy buffers) MUST be split into multiple frames to limit per-frame serialization latency and relay cache slot granularity.
   Readers SHOULD return bytes as chunks of a frame arrive rather than buffering an entire frame.
@@ -239,7 +245,8 @@ Group end marker:
   A Group that ends without its marker, and a Group ID at or after the initial Group skipped or dropped before the Track's end, are a connection reset.
 
 Clean half-close (FIN):
-: To shut down its write half, an endpoint writes its current Group's end marker, ends the Group, and finishes the Track cleanly.
+: A writer ends its current Group with its end marker and finishes the Track cleanly.
+  Before the first write, it simply finishes the empty Track without opening a Group (`SUBSCRIBE_END` with Group `0` in {{moql}}).
   The peer reports EOF only once the Track has ended cleanly and it has read every Group from the initial Group up to the Track's end through its end marker; the end of a Group alone is never EOF.
   The reverse half remains open.
 
@@ -262,6 +269,8 @@ End-to-end backpressure emerges without wire changes when every relay along the 
 
 - Each hop stops reading from an upstream Group stream once buffered bytes ahead of its fastest reader reach one pacing window (bounded by the transport's stream receive window).
   To prevent paused Group streams from starving other streams of QUIC connection receive credit, the hop bounds the total connection credit held by paused streams (for example half of the connection receive window) and prioritizes the earliest unread Group so later Groups cannot starve the one the reader is waiting on.
+- With rolling Groups, each hop also bounds unread bytes across the entire Track, including finished Groups, and reserves room for the earliest unread Group.
+  A per-Group window alone lets a stalled reader accumulate a window for every new Group.
 - For a 1-to-1 socket track there is only one reader, so "fastest reader" is that reader.
 - Backpressure therefore propagates hop by hop back to the sender, which pauses writes until the peer drains its stream.
 
@@ -282,7 +291,7 @@ To keep 1-to-1 flows lightweight without hurting media mid-group joins:
 
 A generic relay may enforce a hard per-group size cap, aborting a multi-gigabyte single group with `GROUP_TOO_LARGE`.
 Rolling Groups meet such caps: instead of one Group for the entire connection, the writer ends the current Group with its end marker and opens the next consecutive Group ID after every N bytes (for example 1 MiB).
-Relays that only evict whole Groups can then also reclaim finished segments.
+Relays that only evict whole Groups can then reclaim finished Groups once the reader has consumed them.
 
 Rolling Groups do not make a relay retain unread data: one that reads ahead of its reader can still evict or expire an unread Group even when every Group fits the cap.
 The reader then sees a missing or truncated Group and resets the connection ([Half-Close](#tcp)), so byte streams still need relays that pace as described in [Hop-by-Hop QUIC Backpressure](#backpressure).
