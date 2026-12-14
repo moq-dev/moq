@@ -3,16 +3,10 @@ import * as DOM from "@moq/ui/dom";
 import type MoqPublish from "../../element.ts";
 import type { SourceType } from "../../element.ts";
 import type * as Source from "../../source/index.ts";
-import { ban, camera, file, icon, microphone, screen } from "../icons.ts";
+import { ban, camera, file, icon, microphone } from "../icons.ts";
+import { sourceOptions } from "./center.ts";
 
 type SourceValue = SourceType | undefined;
-
-const OPTIONS: { id: SourceValue; label: string; svg: string }[] = [
-	{ id: "camera", label: "Camera", svg: camera },
-	{ id: "screen", label: "Screen", svg: screen },
-	{ id: "file", label: "File", svg: file },
-	{ id: undefined, label: "Off", svg: ban },
-];
 
 function select(publish: MoqPublish, id: SourceValue) {
 	if (id === undefined) {
@@ -28,7 +22,8 @@ function select(publish: MoqPublish, id: SourceValue) {
 
 function sourceGrid(parent: Effect, publish: MoqPublish): HTMLElement {
 	const grid = DOM.create("div", { className: "source-grid" });
-	const buttons = OPTIONS.map((opt) => {
+	const options = [...sourceOptions(), { id: undefined, label: "Off", svg: ban }];
+	const buttons = options.map((opt) => {
 		const button = DOM.create("button", { className: "source-opt", type: "button" });
 		button.append(icon(opt.svg), DOM.create("span", {}, opt.label));
 		parent.event(button, "click", () => select(publish, opt.id));
