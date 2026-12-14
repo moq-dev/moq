@@ -59,7 +59,8 @@ test("picks what a full bestOfTier pick does, and keeps identities in filing ord
 		fc.property(fc.array(op, { minLength: 20, maxLength: 80 }), (ops) => {
 			const ranking = new Ranking<number>(path);
 			const held = new Map<number, Filing>();
-			// The identities in the order a reader is replayed them: first filed, kept while held.
+			// The identities in the order a reader is replayed them: first filed, kept while held, and moved
+			// last when the only route holding one arrives anew.
 			const order: (Identity.Valid | undefined)[] = [];
 			let next = 0;
 			let arrival = 0;
@@ -86,12 +87,23 @@ test("picks what a full bestOfTier pick does, and keeps identities in filing ord
 							});
 						break;
 					case "restart":
-						if (was && key !== undefined)
+						if (was && key !== undefined) {
+							// Arriving anew, its identity moves last unless another of its routes holds its place.
+							const identity = was.route.identity;
+							if (
+								![...held].some(
+									([other, filing]) => other !== key && filing.route.identity === identity,
+								)
+							) {
+								order.splice(order.indexOf(identity), 1);
+								order.push(identity);
+							}
 							file(key, {
 								...was,
 								arrival: arrival++,
 								route: { ...was.route, epoch: (was.route.epoch ?? 0n) + 1n },
 							});
+						}
 						break;
 					case "drain":
 						if (was && key !== undefined)

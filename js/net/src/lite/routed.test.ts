@@ -91,14 +91,15 @@ test("readers told claim by claim hold what a reader attached afterwards is told
 			});
 			const early = requests.map((request) => attach(routed, request));
 			// The claims live, by Announce ID: its path and identity, its run's claim, and while it is
-			// shown (told available on its run), the order it was shown in.
+			// shown (told available on its run), the order it was shown or last restarted in.
 			type Held = { path: Path.Valid; identity: Identity.Valid; claim: Claim; shown?: number };
 			const live = new Map<bigint, Held>();
 			let next = 0n;
 			let showing = 0;
-			const show = (held: Held, taken: boolean) => {
+			// A claim shown anew or restarted is shown last, as the newest; a re-price keeps its place.
+			const show = (held: Held, taken: boolean, restart = false) => {
 				if (!taken) held.shown = undefined;
-				else held.shown ??= showing++;
+				else if (restart || held.shown === undefined) held.shown = showing++;
 			};
 			for (const op of ops) {
 				const ids = [...live.keys()];
@@ -122,7 +123,12 @@ test("readers told claim by claim hold what a reader attached afterwards is told
 						await routed.receive({ status: "change", id, claim: op.claim });
 						// Availability counts only on a run already held: another run is shown once told.
 						const run = held.claim.epoch !== op.claim.epoch || held.claim.above !== op.claim.above;
-						show(held, run ? !op.claim.unavailable : held.shown !== undefined || !op.claim.unavailable);
+						const restart = held.claim.epoch !== op.claim.epoch;
+						show(
+							held,
+							run ? !op.claim.unavailable : held.shown !== undefined || !op.claim.unavailable,
+							restart,
+						);
 						held.claim = op.claim;
 						break;
 					}
@@ -153,7 +159,7 @@ test("readers told claim by claim hold what a reader attached afterwards is told
 			const late = requests.map((request) => attach(routed, request));
 			for (const [i, { view }] of early.entries()) expect(view).toEqual(late[i].view);
 			// A late reader is replayed each path's identities as the peer showed their claims: by
-			// filing, then in the order each claim was shown, so a cache they are forwarded to ties alike.
+			// filing, then in the order each claim was shown or restarted, so a cache they are forwarded to ties alike.
 			const shown = [...live.values()]
 				.filter((held) => held.shown !== undefined)
 				.sort((a, b) => (a.shown ?? 0) - (b.shown ?? 0));
