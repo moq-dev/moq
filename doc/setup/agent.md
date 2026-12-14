@@ -59,7 +59,7 @@ binding, or draft updates.
 
 ## Reading the Docs
 
-Request `Accept: text/markdown` for the docs index at `/` or a page’s Markdown copy. The Python API reference is HTML only. For a direct Markdown link, drop any trailing `/` and append `.md`, so `/bin/relay/` becomes `/bin/relay.md` and `/lib/js/watch` becomes `/lib/js/watch.md`. [`/llms.txt`](/llms.txt) indexes every page with a one-line description, and [`/llms-full.txt`](/llms-full.txt) bundles them all into one file, following the [llms.txt](https://llmstxt.org) convention.
+Request `Accept: text/markdown` for the docs index at `/` or a page’s Markdown copy. The Python API reference is HTML only. For a direct Markdown link, use `/index.md` for the home page. For other pages, drop any trailing `/` and append `.md`, so `/bin/relay/` becomes `/bin/relay.md` and `/lib/js/watch` becomes `/lib/js/watch.md`. [`/llms.txt`](/llms.txt) indexes every page with a one-line description, and [`/llms-full.txt`](/llms-full.txt) bundles them all into one file, following the [llms.txt](https://llmstxt.org) convention.
 
 Start with the index and fetch only the relevant pages. Use the full bundle
 when the task needs a view across the whole project. The pages link onward to

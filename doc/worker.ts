@@ -102,7 +102,7 @@ export function prefersMarkdown(accept: string): boolean {
 
 // The Markdown twin the site builds for a page, or undefined for anything that is not a page.
 function twin(pathname: string): string | undefined {
-	// Sphinx emits HTML after the Markdown plugin runs.
+	// The error page and the Sphinx-built Python reference have no Markdown copy.
 	if (pathname === "/404" || pathname === "/404.html" || pathname.startsWith("/lib/py/api/")) return undefined;
 	if (pathname === "/") return "/index.md";
 	if (pathname.endsWith("/")) return `${pathname.slice(0, -1)}.md`;
