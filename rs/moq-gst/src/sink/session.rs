@@ -338,10 +338,12 @@ impl Session {
 		let _rt = RUNTIME.enter();
 		let route = self
 			.origin
-			.route(&self.broadcast, moq_net::origin::RouteOptions::default())?;
-		gst::info!(CAT, "publishing {} under identity {}", self.broadcast, route.identity());
+			.route(&self.broadcast, moq_net::origin::RouteOptions::hidden())?;
 		let catalog =
 			moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), moq_mux::catalog::Config::default())?;
+		// A connected viewer can request the catalog as soon as the route is visible.
+		route.announce()?;
+		gst::info!(CAT, "publishing {} under identity {}", self.broadcast, route.identity());
 		Ok((route, catalog))
 	}
 
