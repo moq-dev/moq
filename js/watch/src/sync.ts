@@ -481,6 +481,7 @@ export class Track {
 			const active = part.props.active?.();
 			if (active?.path === path) return active.consumer;
 		}
+		return undefined;
 	}
 
 	/** Fold a received frame into the clock and report whether it arrived too late for its turn. */
