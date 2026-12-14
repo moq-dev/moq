@@ -590,8 +590,15 @@ mod test {
 
 	#[test]
 	fn namespace_must_be_expressible_as_a_relative_broadcast() {
-		let base = moq_net::Path::from_static("room/catalog");
-		for (namespace, expected) in [("room/catalog", None), ("", Some(".."))] {
+		for (path, namespace, expected) in [
+			("room/catalog", "room/catalog", None),
+			("room/catalog", "x/room/catalog", None),
+			("room/catalog", "catalog", Some("../catalog")),
+			("room/catalog", "", Some("..")),
+			("composition/composition", "composition", Some(".")),
+			("anon/anon", "anon", Some(".")),
+		] {
+			let base = moq_net::Path::from_static(path);
 			let mut track = moq_msf::Track::new("video", moq_msf::Packaging::Loc);
 			track.namespace = Some(namespace.into());
 			track.role = Some(moq_msf::Role::Video);
@@ -605,15 +612,7 @@ mod test {
 				expected
 			);
 		}
-		// A namespace aligned with the catalog's tail is the catalog seen from another root.
-		for namespace in ["catalog", "x/room/catalog"] {
-			let mut track = moq_msf::Track::new("video", moq_msf::Packaging::Loc);
-			track.namespace = Some(namespace.into());
-			track.role = Some(moq_msf::Role::Video);
-			track.codec = Some("vp8".into());
-			let catalog = from_msf(&moq_msf::Catalog::<()>::new(vec![track]), &base).unwrap();
-			assert!(catalog.video.renditions["video"].broadcast.is_none(), "{namespace}");
-		}
+		let base = moq_net::Path::from_static("room/catalog");
 		for namespace in ["room/..", "room//left", "/room/left", "room/left/"] {
 			let mut track = moq_msf::Track::new("video", moq_msf::Packaging::Loc);
 			track.namespace = Some(namespace.into());
@@ -625,11 +624,11 @@ mod test {
 	}
 
 	/// Example 1 from draft-ietf-moq-msf-00 repeats the publisher's full namespace on every
-	/// track. A subscriber under a different root still reads both tracks from the catalog's
-	/// own broadcast instead of a path it cannot see. The example's truncated AV1 codec string
+	/// track. A subscriber with an extra mount prefix resolves that namespace from its own
+	/// connection root. The example's truncated AV1 codec string
 	/// omits fields the AV1 codecs parameter requires all or none of, so it is shortened here.
 	#[test]
-	fn draft_namespace_is_the_catalog_from_any_root() {
+	fn draft_namespace_is_absolute_under_a_subscriber_mount() {
 		let msf = moq_msf::Catalog::<()>::from_str(
 			r#"{
 			"version": 1,
@@ -647,13 +646,21 @@ mod test {
 		.unwrap();
 		for base in [
 			"conference.example.com/conference123/alice",
-			"anon/conference.example.com/conference123/alice",
 			"conference123/alice",
 			"alice",
 		] {
 			let catalog = from_msf(&msf, &moq_net::Path::new(base).unwrap()).unwrap();
 			assert!(catalog.video.renditions["1080p-video"].broadcast.is_none(), "{base}");
 			assert!(catalog.audio.renditions["audio"].broadcast.is_none(), "{base}");
+		}
+		let base = moq_net::Path::from_static("anon/conference.example.com/conference123/alice");
+		let catalog = from_msf(&msf, &base).unwrap();
+		for reference in [
+			&catalog.video.renditions["1080p-video"].broadcast,
+			&catalog.audio.renditions["audio"].broadcast,
+		] {
+			let target = base.try_resolve(reference.as_ref().unwrap()).unwrap();
+			assert_eq!(target.as_str(), "conference.example.com/conference123/alice");
 		}
 	}
 

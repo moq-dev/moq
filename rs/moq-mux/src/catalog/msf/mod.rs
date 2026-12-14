@@ -15,16 +15,15 @@ pub(crate) use consumer::from_msf;
 
 /// Whether an MSF `namespace` names the catalog's own broadcast at `base`.
 ///
-/// MSF namespaces are absolute, but each side sees paths under its own connection root. Draft
-/// catalogs repeat the publisher's full namespace on every track, so a namespace that matches
-/// the catalog's path on whole trailing segments is the catalog seen from a different root.
+/// A publisher may repeat the full catalog namespace when the subscriber sees only its tail.
+/// A shorter namespace can name a parent broadcast, so resolve it from the connection root.
 pub(crate) fn names_catalog(namespace: &moq_net::Path, base: &moq_net::Path) -> bool {
 	if namespace == base {
 		return true;
 	}
 	let namespace: Vec<_> = namespace.parts().collect();
 	let base: Vec<_> = base.parts().collect();
-	!namespace.is_empty() && !base.is_empty() && (namespace.ends_with(&base) || base.ends_with(&namespace))
+	!base.is_empty() && namespace.ends_with(&base)
 }
 
 /// MSF catalog decoding errors.

@@ -1840,7 +1840,10 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 				};
 				if target == *base {
 					None
-				} else if crate::catalog::msf::names_catalog(&target, base) {
+				} else if super::msf::names_catalog(&target, base)
+					// Older readers also treat shorter suffixes as self. Remove once moq-mux and @moq/watch ship.
+					|| super::msf::names_catalog(base, &target)
+				{
 					tracing::error!(rendition = id, %rel, %base, "MSF readers would take this namespace as the catalog's own");
 					return None;
 				} else {
@@ -2232,19 +2235,24 @@ mod test {
 		}
 	}
 
-	/// A reader takes a namespace aligned with the catalog's tail as the catalog itself, so a
-	/// reference to such a broadcast is refused rather than read from the catalog's broadcast.
 	#[test]
-	fn msf_refuses_references_readers_would_take_as_the_catalog() {
-		let base = moq_net::Path::from_static("room/catalog");
-		for reference in ["../catalog", "./catalog/room/catalog"] {
-			let mut catalog = hang::Catalog::<()>::default();
+	fn msf_omits_self_namespace_and_refuses_ambiguous_references() {
+		let base = moq_net::Path::from_static("composition/composition");
+		let mut catalog = hang::Catalog::<()>::default();
+		for (id, reference) in [
+			("self", "composition"),
+			("parent", "."),
+			("longer", "guest/composition/composition"),
+		] {
 			let mut config = VideoConfig::new(hang::catalog::VideoCodec::VP8);
 			config.container = Container::Loc;
 			config.broadcast = Some(moq_net::path::Relative::new(reference).unwrap());
-			catalog.video.renditions.insert("video".into(), config);
-			assert!(to_msf_media::<()>(&catalog, &base).tracks.is_empty(), "{reference}");
+			catalog.video.renditions.insert(id.into(), config);
 		}
+		let msf = to_msf_media::<()>(&catalog, &base);
+		assert_eq!(msf.tracks.len(), 1);
+		assert_eq!(msf.tracks[0].name, "self");
+		assert_eq!(msf.tracks[0].namespace, None);
 	}
 
 	/// MSF names a track by namespace and name, but a reader keys renditions by name alone, so
