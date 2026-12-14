@@ -1217,36 +1217,41 @@ mod tests {
 		assert!(source.broadcast().is_clone(&first));
 	}
 
-	/// A sibling resolves through the session that announces it, even while another lazily
-	/// discovering session on the origin never answers its announce request.
+	/// A pin can use the healthy session immediately. A sibling's first lookup ranks all
+	/// covering routes, so it waits until the stalled session disconnects.
 	#[tokio::test(start_paused = true)]
-	async fn a_stalled_session_does_not_hold_up_a_sibling() {
+	async fn a_sibling_waits_for_covering_sessions() {
 		use crate::container::test_util::Link;
 
 		let healthy = produce_origin();
-		let _catalog = healthy.route("a/pub", Default::default()).unwrap();
+		let catalog_route = healthy.route("a/pub", Default::default()).unwrap();
 		let _sibling = healthy.route("a/source", Default::default()).unwrap();
 		let stalled = produce_origin();
 		let subscriber = produce_origin();
 		let _healthy = Link::lazy(&healthy, &subscriber, true).await;
-		let _stalled = Link::lazy(&stalled, &subscriber, false).await;
+		let stalled_link = Link::lazy(&stalled, &subscriber, false).await;
 
 		let timeout = std::time::Duration::from_secs(5);
 		let consumer = subscriber.consume();
-		let catalog = kio::clock::timeout(timeout, consumer.follow("a/pub", None).unwrap().available())
-			.await
-			.expect("the catalog resolves")
-			.unwrap()
-			.unwrap();
+		let catalog = kio::clock::timeout(
+			timeout,
+			consumer.follow("a/pub", catalog_route.identity()).unwrap().available(),
+		)
+		.await
+		.expect("the catalog resolves")
+		.unwrap()
+		.unwrap();
 		let source = Source::new(consumer, catalog);
-		let sibling = kio::clock::timeout(timeout, source.resolve(Some(&Relative::new("./source").unwrap())))
+		let sibling = source.bind(Some(&Relative::new("./source").unwrap())).unwrap();
+		assert!(kio::clock::timeout(timeout, sibling.broadcast()).await.is_err());
+		drop(stalled_link);
+		let sibling = kio::clock::timeout(timeout, sibling.broadcast())
 			.await
-			.expect("the sibling resolves without the stalled session")
+			.expect("the sibling resolves once the stalled session leaves")
 			.unwrap();
 		assert!(!sibling.is_closed());
 
-		// Nothing serves a later sibling yet and the stalled session never syncs, so its
-		// lookup keeps waiting rather than failing, and resolves once it is published.
+		// A sibling absent at sync still resolves once it is published.
 		let binding = source.bind(Some(&Relative::new("./late").unwrap())).unwrap();
 		settle().await;
 		assert!(binding.poll_broadcast(&kio::Waiter::noop()).is_pending());
