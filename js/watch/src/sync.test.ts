@@ -645,6 +645,25 @@ describe("tracks", () => {
 		sync.close();
 	});
 
+	it("keeps audio in charge until it resets when video follows a delay step within the lookahead", async () => {
+		const sync = new Sync({ delay: Duration.millis(100), lookahead: Duration.millis(1000) });
+		const audio = sync.track({ target: target() });
+		const video = sync.track({ target: target() });
+		await waitFor(sync.out.maxDelay, (value) => value.eq(Duration.millis(1100)));
+
+		// Video leads audio by 500 ms, within the lookahead, so audio still owns the clock.
+		audio.received(Duration.ZERO, at(1000));
+		video.received(Duration.millis(500), at(1000));
+		// A full window of later arrivals shrinks video's lead to 300 ms.
+		video.received(Duration.millis(2300), at(3000));
+		video.received(Duration.millis(4300), at(5000));
+		expect(sync.now()).toEqual(Duration.millis(3900));
+
+		audio.reset();
+		expect(sync.now()).toEqual(Duration.millis(4200));
+		sync.close();
+	});
+
 	it("keeps the playhead where buffered startup put it when the owner leaves", async () => {
 		const sync = new Sync({ delay: Duration.millis(100), lookahead: Duration.millis(1000) });
 		const audioSpan = new Signal<{ start: Duration; end: Duration } | null>(null);
