@@ -2399,6 +2399,7 @@ fn depth(points: &VecDeque<(f64, f64)>, slope: f64, at: f64, now: f64) -> f64 {
 }
 
 #[cfg(test)]
+#[path = "jitter/tests"]
 mod tests {
 	mod turnaround;
 
