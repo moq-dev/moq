@@ -383,17 +383,17 @@ impl WaiterList {
 /// The wakes this thread holds back, and how many [`Hold`]s are open.
 struct Held {
 	depth: usize,
-	wakers: Vec<Weak<Waker>>,
+	wakers: SmallVec<[Weak<Waker>; 1]>,
 	// Wakes made by [`wake`], which owns its waker rather than a list's registration.
-	owned: Vec<Waker>,
+	owned: SmallVec<[Waker; 1]>,
 }
 
 thread_local! {
 	static HELD: std::cell::RefCell<Held> = const {
 		std::cell::RefCell::new(Held {
 			depth: 0,
-			wakers: Vec::new(),
-			owned: Vec::new(),
+			wakers: SmallVec::new_const(),
+			owned: SmallVec::new_const(),
 		})
 	};
 }
