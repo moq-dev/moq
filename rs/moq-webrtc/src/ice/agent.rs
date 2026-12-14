@@ -306,6 +306,12 @@ impl Agent {
 	}
 
 	fn receive(&mut self, data: &[u8], src: SocketAddr) {
+		// On a reused address the previous session can still send an encrypted
+		// ACK. Until a Hello selects the version, dimpl cannot decrypt a DTLS
+		// 1.3 unified record (RFC 9147 §4.1) and mistakes it for the first response.
+		if matches!(data.first(), Some(32..=63)) && self.rtc.direct_api().dtls_protocol_version().is_none() {
+			return;
+		}
 		let local = pick_local(&self.locals, src);
 		// Anything can arrive on a public socket, so a datagram that is not STUN,
 		// DTLS, or RTP is noise, not a failure.
