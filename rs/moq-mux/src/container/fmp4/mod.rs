@@ -78,7 +78,7 @@ pub(crate) const MAX_TRACKS: usize = 256;
 #[cfg(test)]
 mod export_test;
 #[cfg(test)]
-mod import_test;
+pub(super) mod import_test;
 
 use std::time::Duration;
 

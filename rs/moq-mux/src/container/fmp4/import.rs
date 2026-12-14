@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use super::{Error, Kind, edit::Edit, sample};
 use crate::Result;
 use crate::catalog::Estimator;
+use crate::container::isobmff::Captioned;
 use crate::container::producer::{Streamed, finish_group};
 
 /// Imports fragmented MP4 (fMP4/CMAF) into a MoQ broadcast.
@@ -97,33 +98,6 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 
 	// A rejoin or discontinuity waiting for the fragment still publishing.
 	deferred: Deferred,
-}
-
-/// The CEA-608 captions an H.264 or H.265 track's SEI carries, published as `cea608` text tracks
-/// while the SEI stays in the video.
-struct Captioned {
-	scanner: crate::codec::cea608::Scanner,
-	captions: crate::container::captions::Captions,
-}
-
-/// The NAL length size, shape, and declared reorder depth of a track whose SEI can carry CEA-608
-/// captions.
-fn captioned(trak: &Trak) -> Option<(usize, crate::codec::cea608::Codec, Option<u8>)> {
-	use crate::codec::cea608::Codec;
-	match trak.mdia.minf.stbl.stsd.codecs.as_slice() {
-		[mp4_atom::Codec::Avc1(mp4_atom::Avc1 { avcc, .. }) | mp4_atom::Codec::Avc3(mp4_atom::Avc3 { avcc, .. })] => {
-			let reorder = Codec::H264.record_depth(&avcc.sequence_parameter_sets);
-			Some((avcc.length_size as usize, Codec::H264, reorder))
-		}
-		[mp4_atom::Codec::Hev1(mp4_atom::Hev1 { hvcc, .. }) | mp4_atom::Codec::Hvc1(mp4_atom::Hvc1 { hvcc, .. })] => {
-			let sets = (hvcc.arrays.iter())
-				.filter(|array| array.nal_unit_type == 33)
-				.flat_map(|array| &array.nalus);
-			let reorder = Codec::H265.record_depth(sets);
-			Some((hvcc.length_size_minus_one as usize + 1, Codec::H265, reorder))
-		}
-		_ => None,
-	}
 }
 
 /// The catalog entry for one passthrough track, whichever section it lives in.
@@ -758,21 +732,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				false => self.init_unwrap(trak, &moov, &reserved, kind)?,
 			};
 
-			let captions =
-				(kind == Kind::Video)
-					.then(|| captioned(trak))
-					.flatten()
-					.map(|(length_size, codec, reorder)| {
-						Box::new(Captioned {
-							scanner: crate::codec::cea608::Scanner::new(length_size, codec),
-							captions: {
-								let mut captions =
-									crate::container::captions::Captions::new(self.catalog.clone(), codec);
-								captions.declare(reorder);
-								captions
-							},
-						})
-					});
+			let captions = match kind {
+				Kind::Video => Captioned::new(trak, &self.catalog),
+				_ => None,
+			};
 
 			self.tracks.insert(
 				track_id,

@@ -4487,7 +4487,7 @@ async fn declared_boundaries_do_not_split_passthrough_fragments() {
 
 /// A moof of one traf on track 1, each sample lasting `tick` and carrying its own payload, followed
 /// by its mdat.
-fn payload_fragment(dts: u64, tick: u64, samples: &[(u64, u32, &[u8])]) -> Vec<u8> {
+pub(in crate::container) fn payload_fragment(dts: u64, tick: u64, samples: &[(u64, u32, &[u8])]) -> Vec<u8> {
 	let samples: Vec<_> = samples
 		.iter()
 		.map(|&(cts, flags, payload)| (cts as i64, flags, payload))

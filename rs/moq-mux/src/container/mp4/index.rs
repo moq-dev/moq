@@ -508,6 +508,8 @@ pub(super) struct Raw {
 
 /// One audio or video track a `moov` declares, with the samples its tables and fragments list.
 pub(super) struct Declared {
+	/// Position in the original moov, including skipped tracks.
+	pub index: usize,
 	pub id: u32,
 	pub config: Config,
 	pub timescale: moq_net::Timescale,
@@ -629,6 +631,7 @@ pub(super) fn declare(
 		let defaults = sample::Defaults::from_moov(moov, id);
 		let table = Table::new(&mut moov.trak[index].mdia.minf.stbl, allowance, layout.is_none(), audio)?;
 		tracks.push(Declared {
+			index,
 			id,
 			config,
 			timescale,

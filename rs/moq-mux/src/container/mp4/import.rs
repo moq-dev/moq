@@ -12,7 +12,7 @@ use crate::Result;
 use crate::catalog::hang::CatalogExt;
 use crate::container::Frame;
 use crate::container::fmp4;
-use crate::container::isobmff::Error;
+use crate::container::isobmff::{Captioned, Error};
 
 /// Imports an MP4, fed in chunks split anywhere, into a MoQ broadcast.
 ///
@@ -21,7 +21,8 @@ use crate::container::isobmff::Error;
 /// [`Sample`] describes. The tracks, samples, and times are those a [`Reader`](super::Reader)
 /// indexes, and a track it skips is skipped here too. A fragmented file publishes the samples its
 /// `moov` lists, as ffmpeg's `frag_keyframe` without `empty_moov` writes them, then each
-/// fragment's.
+/// fragment's. H.264 and H.265 video keeps its SEI and also publishes each embedded CEA-608
+/// channel as a text track in presentation order.
 ///
 /// A regular MP4 says where its samples lie only in its `moov`. With the `moov` first, as a file
 /// written for streaming has it, each sample publishes as it arrives and the import holds no more
@@ -275,7 +276,10 @@ const AUDIO_GROUP: std::time::Duration = std::time::Duration::from_secs(1);
 const AUDIO_GROUP_FRAMES: u32 = 8;
 
 enum Media {
-	Video(crate::container::Producer<crate::catalog::hang::Wire, VideoConfig>),
+	Video(
+		crate::container::Producer<crate::catalog::hang::Wire, VideoConfig>,
+		Option<Box<Captioned>>,
+	),
 	Audio(crate::container::Producer<crate::catalog::hang::Wire, AudioConfig>),
 }
 
@@ -283,7 +287,7 @@ impl Media {
 	/// Whether no group is open, so the next frame opens one.
 	fn needs_keyframe(&self) -> bool {
 		match self {
-			Self::Video(track) => track.needs_keyframe(),
+			Self::Video(track, _) => track.needs_keyframe(),
 			Self::Audio(track) => track.needs_keyframe(),
 		}
 	}
@@ -291,21 +295,19 @@ impl Media {
 	/// Record a frame's reorder delay, which the catalog's jitter covers.
 	fn reorder(&mut self, delay: std::time::Duration) {
 		match self {
-			Self::Video(track) => track.reorder(delay),
+			Self::Video(track, _) => track.reorder(delay),
 			Self::Audio(track) => track.reorder(delay),
-		}
-	}
-
-	fn write(&mut self, frame: Frame) -> Result<()> {
-		match self {
-			Self::Video(track) => track.write(frame),
-			Self::Audio(track) => track.write(frame),
 		}
 	}
 
 	fn end(&mut self) -> Result<()> {
 		match self {
-			Self::Video(track) => track.end(),
+			Self::Video(track, captions) => {
+				if let Some(source) = captions {
+					source.captions.end();
+				}
+				track.end()
+			}
 			Self::Audio(track) => track.end(),
 		}
 	}
@@ -450,7 +452,10 @@ impl<E: CatalogExt> Import<E> {
 			let output = self.broadcast.unique_track(suffix, self.catalog.track_info(priority));
 			let wire = crate::catalog::hang::Wire::new(&Container::Legacy, kind)?;
 			let media = match declared.config.clone() {
-				Config::Video(config) => Media::Video(reserved.video(output, wire, config)?),
+				Config::Video(config) => Media::Video(
+					reserved.video(output, wire, config)?,
+					Captioned::new(&moov.atom.trak[declared.index], &self.catalog),
+				),
 				Config::Audio(config) => Media::Audio(reserved.audio(output, wire, config)?),
 			};
 			let mut output = Output {
@@ -581,7 +586,7 @@ impl<E: CatalogExt> Import<E> {
 				duration => Some(Timestamp::new(u64::from(duration), timescale)?),
 			};
 			let keyframe = match (&track.media, file.video) {
-				(Media::Video(_), _) => sample.keyframe,
+				(Media::Video(..), _) => sample.keyframe,
 				(Media::Audio(_), video) => {
 					// The video keyframe the sample follows, `None` before the video's first one or in a
 					// file without video, and whether no video queued or listed presents after it.
@@ -656,13 +661,31 @@ impl<E: CatalogExt> Import<E> {
 			{
 				track.media.reorder(Timestamp::new(delay, timescale)?.try_into()?);
 			}
-			track.media.write(Frame {
+			let frame = Frame {
 				timestamp,
 				decode: None,
 				duration,
 				payload,
 				keyframe,
-			})?;
+			};
+			match &mut track.media {
+				Media::Audio(output) => output.write(frame)?,
+				Media::Video(output, captions) => {
+					if let Some(source) = captions {
+						source.scanner.push(&frame.payload);
+					}
+					output.write(frame)?;
+					if let Some(source) = captions {
+						// An edit can place the first decode before the start of the timeline.
+						let decode = Timestamp::new(sample.dts.max(0) as u64, timescale)
+							.ok()
+							.and_then(|dts| self.timebase.shift(dts).ok());
+						source
+							.captions
+							.push(timestamp, decode, keyframe, source.scanner.finish());
+					}
+				}
+			}
 		}
 		file.trim();
 		Ok(())
@@ -980,6 +1003,7 @@ impl<E: CatalogExt> Drop for Import<E> {
 
 #[cfg(test)]
 mod tests {
+	mod captions;
 	use std::io::Cursor;
 
 	use mp4_atom::Encode;
