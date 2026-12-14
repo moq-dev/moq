@@ -12,11 +12,20 @@ a fresh identity per session.
 
 ## Library
 
-`Client::pull` ingests exactly one session into a broadcast and catalog you
-supply, and never reconnects. It returns `End::Closed` when the server ends the
-session and `End::Jumped` when the session's RTP time jumps, finishing its
-tracks either way, or an error after aborting them. Dropping the future stops
-the session and finishes its tracks.
+By default, `Client::pull` ingests one continuous session into a broadcast
+and catalog you supply. Set `config.on_demand = true` before constructing the
+client to let a camera idle between viewers. The initial pull learns the
+catalog, including each video's first keyframe. When the last media reader
+leaves, the client sends TEARDOWN and keeps the catalog available. A relay
+reading only the catalog costs no camera traffic.
+
+Demand for any media track starts a new RTSP session on the original tracks.
+Video resumes at a fresh keyframe on the catalog clock. With video present,
+audio waits for the first video keyframe. The client returns `End::Jumped` if
+the streams or decoder parameters change in on-demand mode, or if a running
+session's RTP timeline jumps. A server close returns `End::Closed`. The client
+never retries failures. Dropping the future stops the pull and finishes its
+tracks.
 
 A broadcast name always means the same content, so a restarted timeline must
 not continue the old broadcast: finish it and publish a fresh one under a new
