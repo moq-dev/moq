@@ -491,6 +491,14 @@ impl Server {
 			}
 			None => None,
 		};
+		// Boxed so the cold path's large state stays off the hot path, whose future every request
+		// builds and moves through each layer of its handler.
+		Box::pin(self.resolve(name, lingering)).await
+	}
+
+	/// Resolve whatever serves `name` now and follow it, falling back to `lingering`, the ended
+	/// tail of an unsettled follower.
+	async fn resolve(&self, name: &str, lingering: Option<Leased>) -> Result<Leased, Unserved> {
 		let unserved = |unserved| lingering.ok_or(unserved);
 
 		let identities = match self.inner.origin.follow(name, None) {
