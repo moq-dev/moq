@@ -618,8 +618,7 @@ impl AuthServe {
 				let msg = match ready!(stream.reader.poll_recv::<lite::Auth>(waiter)) {
 					Received::Message(msg) => msg,
 					Received::Reset(err, _) => return Poll::Ready(Err(err)),
-					Received::Ended => return Poll::Ready(Ok(())),
-					Received::Truncated(_) | Received::Malformed(_) => {
+					Received::Ended | Received::Truncated(_) | Received::Malformed(_) => {
 						return Poll::Ready(Err(self.shared.auth_violation()));
 					}
 				};
@@ -999,7 +998,7 @@ impl AnnounceServe {
 		// Reading the ANNOUNCE_REQUEST.
 		let interest = wait!(Decode => {
 			let stream = self.stream.as_mut().expect("stream present");
-			stream.reader.poll_recv::<lite::AnnounceRequest>(waiter).map(|msg|msg.required(&self.shared.session))
+			stream.reader.poll_recv::<lite::AnnounceRequest>(waiter).map(|msg| msg.announce().required(&self.shared.session))
 		})?;
 		let prefix: crate::Path = interest.prefix.clone();
 		// The identity whose routes we filter out. Lite-04/05 carry it per

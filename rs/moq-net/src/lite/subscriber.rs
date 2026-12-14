@@ -2782,7 +2782,7 @@ impl AnnouncePrefix {
 
 		// Lite05+: reading the publisher's ANNOUNCE_OK.
 		let ok = wait!(ReadOk => match self.subscriber.version.has_announce_ok() {
-			true => stream.reader.poll_recv::<lite::AnnounceOk>(waiter).map(|msg| msg.required(&self.subscriber.session)).map_ok(Some),
+			true => stream.reader.poll_recv::<lite::AnnounceOk>(waiter).map(|msg| msg.announce().required(&self.subscriber.session)).map_ok(Some),
 			false => Poll::Ready(Ok(None)),
 		})?;
 		// The publisher reports its own origin id, which we stamp onto every received
@@ -2821,7 +2821,7 @@ impl AnnouncePrefix {
 				let budget = run.announced.slots.available();
 				stream
 					.reader
-					.poll_recv_with(waiter, |r| lite::AnnounceInit::decode_within(r, *version, budget)).map(|msg| msg.required(&self.subscriber.session))
+					.poll_recv_with(waiter, |r| lite::AnnounceInit::decode_within(r, *version, budget)).map(|msg| msg.announce().required(&self.subscriber.session))
 					.map_ok(Some)
 			}
 			_ => Poll::Ready(Ok(None)),
@@ -2868,7 +2868,7 @@ impl AnnouncePrefix {
 			// ends Pending, so the routes below are still served this turn.
 			let mut budget = kio::coop::Budget::new(32);
 			while budget.poll_yield(waiter).is_ready() {
-				match stream.reader.poll_recv::<lite::AnnounceBroadcast>(waiter).map(|msg| msg.optional(&self.subscriber.session)) {
+				match stream.reader.poll_recv::<lite::AnnounceBroadcast>(waiter).map(|msg| msg.announce().optional(&self.subscriber.session)) {
 					Poll::Ready(Ok(Some(announce))) => {
 						if run.initial > 0 {
 							match announce {
@@ -5748,11 +5748,13 @@ impl FinishedServe {
 			}
 			let _ = self.fetches.poll(waiter);
 			let read = crate::util::poll_unwanted(&mut self.demand, waiter).is_pending();
-			// Recovery closes the session where it detects a violation.
-			if self.range_fills.poll(serve, serving, None, read, waiter).is_err()
-				|| self.probe(serve, read, waiter).is_err()
-			{
-				return Poll::Ready(());
+			// Recovery closes the session on a violation. Keep the copy until the
+			// close below supplies its reason, even if a recovery failed locally.
+			if let Err(err) = self.range_fills.poll(serve, serving, None, read, waiter) {
+				tracing::debug!(%err,"finished track recovery ended");
+			}
+			if let Err(err) = self.probe(serve, read, waiter) {
+				tracing::debug!(%err,"finished track probe ended");
 			}
 			if self.serving.is_none() {
 				return Poll::Ready(());
@@ -7011,7 +7013,10 @@ impl ServeLoop {
 			|| (start.largest == lite::Edge::Unknown && range.is_some_and(|range| range.follows_live()))
 		{
 			tracing::warn!(track = %serve.name, id, "unexpected subscribe start");
-			return Err(protocol_violation(&serve.subscriber.session, Error::ProtocolViolation));
+			return Err(protocol_violation(
+				&serve.subscriber.session,
+				"unexpected SUBSCRIBE_START",
+			));
 		}
 		// One retired since is owed nothing.
 		if range.is_none() {
@@ -7104,7 +7109,7 @@ impl ServeLoop {
 			lite::SubscribeResponse::End(end) => {
 				if active.end.is_some() {
 					tracing::warn!(track = %serve.name, group = end.group, "duplicate subscribe finish");
-					return Err(protocol_violation(&serve.subscriber.session, Error::ProtocolViolation));
+					return Err(protocol_violation(&serve.subscriber.session, "duplicate SUBSCRIBE_END"));
 				}
 				// Lower groups may still be on the wire, behind a higher
 				// one, so the end holds readers at a hole until it fills or
@@ -7119,7 +7124,10 @@ impl ServeLoop {
 					&& let Err(err) = self.serving.finish_at(Position::group(end.group))
 				{
 					tracing::warn!(track = %serve.name, group = end.group, %err, "subscribe end below a received group");
-					return Err(protocol_violation(&serve.subscriber.session, Error::ProtocolViolation));
+					return Err(protocol_violation(
+						&serve.subscriber.session,
+						"SUBSCRIBE_END below a received group",
+					));
 				}
 				active.end = Some(end.clone());
 				// Lite-07 keeps the stream open past it, so its tail starts now rather
@@ -7829,7 +7837,7 @@ impl ServeLoop {
 									if serve.subscriber.version.has_track_stream() && active.end.is_none() {
 										return Poll::Ready(ServeEnd::GiveBack(protocol_violation(
 											&serve.subscriber.session,
-											Error::ProtocolViolation,
+											"missing SUBSCRIBE_END",
 										)));
 									}
 									tracing::debug!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, "subscribe complete");
@@ -7851,7 +7859,7 @@ impl ServeLoop {
 									tracing::warn!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, %err, "subscribe error");
 									return Poll::Ready(ServeEnd::GiveBack(protocol_violation(
 										&serve.subscriber.session,
-										Error::ProtocolViolation,
+										err,
 									)));
 								}
 								Recv::Reset(err, _) | Recv::Truncated(err) => {
@@ -8432,7 +8440,7 @@ impl kio::Task for SubFillRun {
 							tracing::warn!(?msg, "unexpected subscribe fill response");
 							self.finish_err(protocol_violation(
 								&self.serve.subscriber.session,
-								Error::ProtocolViolation,
+								"unexpected subscribe fill response",
 							));
 							return Poll::Ready(());
 						}
@@ -8459,10 +8467,7 @@ impl kio::Task for SubFillRun {
 						}
 						Recv::Malformed(err) => {
 							tracing::warn!(%err, "malformed subscribe fill response");
-							self.finish_err(protocol_violation(
-								&self.serve.subscriber.session,
-								Error::ProtocolViolation,
-							));
+							self.finish_err(protocol_violation(&self.serve.subscriber.session, err));
 							return Poll::Ready(());
 						}
 						Recv::Reset(err, _) | Recv::Truncated(err) => {

@@ -2709,18 +2709,15 @@ async fn control_request_ends() {
 	}
 	.encode_bytes(v)
 	.unwrap();
-	// A type has no invalid complete encoding. Only a truncated varint is malformed.
-	for (script, close, violation) in [
-		(vec![], Close::Fin, false),
-		(vec![], Close::ResetStream(StreamError::Cancel.to_code()), false),
-		(vec![0x80], Close::Fin, true),
+	// A type has no invalid complete encoding. An incomplete varint cuts only this stream.
+	for (script, close) in [
+		(vec![], Close::Fin),
+		(vec![], Close::ResetStream(StreamError::Cancel.to_code())),
+		(vec![0x80], Close::Fin),
 	] {
 		let session = ScriptedSession::new(script);
 		session.close(close);
-		assert_eq!(
-			dispatch(session, v).await,
-			violation.then(|| SessionError::ProtocolViolation.to_code())
-		);
+		assert_eq!(dispatch(session, v).await, None);
 	}
 	for (version, kind, request) in [
 		(v, Auth, &[][..]),
@@ -2734,6 +2731,15 @@ async fn control_request_ends() {
 		(old, Announce, &announce),
 		(v, Auth, &auth),
 	] {
+		if request.is_empty() {
+			let mut script = kind.encode_bytes(version).unwrap().to_vec();
+			script.extend_from_slice(&[2, 1]);
+			assert_eq!(
+				dispatch(ScriptedSession::eof(script), version).await,
+				matches!(kind, Announce | Auth).then(|| SessionError::ProtocolViolation.to_code()),
+				"truncated {kind:?}"
+			);
+		}
 		for close in [
 			Some(Close::Fin),
 			Some(Close::ResetStream(StreamError::Internal.to_code())),
@@ -2750,7 +2756,8 @@ async fn control_request_ends() {
 			}
 			assert_eq!(
 				dispatch(session, version).await,
-				close.is_none().then(|| SessionError::ProtocolViolation.to_code()),
+				(close.is_none() || (matches!(close, Some(Close::Fin)) && kind == Auth && request.is_empty()))
+					.then(|| SessionError::ProtocolViolation.to_code()),
 				"{kind:?} {close:?} {request:?}"
 			);
 		}

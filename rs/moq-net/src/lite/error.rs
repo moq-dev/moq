@@ -14,23 +14,31 @@ pub(crate) fn to_session_code(error: &SessionError) -> u32 {
 	}
 }
 
-/// Child tasks do not propagate their errors to the driver.
+/// Close the session at the violation and return the same verdict to the task.
 #[cfg(feature = "async")]
 pub(super) fn protocol_violation(session: &crate::driver::Transport, reason: impl std::fmt::Display) -> Error {
 	use crate::transport::poll::Session as _;
+	tracing::warn!(%reason, "MoQ Lite protocol violation");
 	session.close(SessionError::ProtocolViolation.to_code(), &reason.to_string());
 	Error::ProtocolViolation
 }
 
 #[cfg(feature = "async")]
 impl<T> crate::coding::Recv<T> {
-	/// A control stream may finish between messages, but never inside one.
+	/// A truncated Announce Stream loses routing state and ends the session.
+	pub(super) fn announce(self) -> Self {
+		match self {
+			Self::Truncated(_) => Self::Malformed(crate::DecodeError::Short),
+			other => other,
+		}
+	}
+
+	/// Outside Setup, Announce and Auth, a partial FIN cuts only this stream.
 	pub(in crate::lite) fn optional(self, session: &crate::driver::Transport) -> Result<Option<T>, Error> {
 		match self {
 			Self::Message(msg) => Ok(Some(msg)),
 			Self::Ended => Ok(None),
-			Self::Reset(err, _) => Err(err),
-			Self::Truncated(err) => Err(protocol_violation(session, err)),
+			Self::Reset(err, _) | Self::Truncated(err) => Err(err),
 			Self::Malformed(err) => Err(protocol_violation(session, err)),
 		}
 	}

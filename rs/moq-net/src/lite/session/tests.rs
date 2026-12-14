@@ -593,7 +593,8 @@ async fn clients_never_emit_a_goaway_redirect() {
 
 #[kio::test]
 async fn a_finished_grant_is_not_presented_again() {
-	let session = ScriptedSession::per_stream_eof(vec![empty_grant(Version::Lite07)]);
+	let grant = empty_grant(Version::Lite07);
+	let session = ScriptedSession::per_stream_eof(vec![grant.clone(), grant]);
 	let log = session.log.clone();
 	let _token = present_on_shared_handle(session).await;
 	assert_eq!(

@@ -40,7 +40,11 @@ Sites, with recommendations (re-grep each on the head):
   `Served::status`'s `Unauthorized` match. Report the case where it is
   detected, as `coding::Recv` does; the ietf layer is a low-effort
   compatibility layer, so prefer deleting the distinction where the session
-  can just close.
+  can just close. Include `ietf/session.rs`'s `control_stream_error` from
+  [the Lite reader migration](https://github.com/moq-dev/moq/pull/11830).
+  `ReadGoaways` can use `poll_recv_with` and `poll_recv`, but the classifier
+  also handles SETUP writes and flushes. Preserve the mandatory control
+  stream lifetime across both directions and pass session closes through.
 - moq-ffi and libmoq match `moq_net::Error::{Closed, Dropped, Cancel}`
   to mean a clean end. Where a moq-net poll reports a clean
   end as an error, it returns `Ok(None)` instead; that part is breaking in
