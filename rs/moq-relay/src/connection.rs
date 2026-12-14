@@ -214,7 +214,7 @@ impl<R: Incoming> Serving<R> {
 			}
 		};
 
-		answer(request, admitted, registration, Some(&lifecycle)).await
+		answer(request, admitted, registration, Some(&lifecycle), &lifecycle.shutdown).await
 	}
 }
 
@@ -222,18 +222,18 @@ impl<R: Incoming> Serving<R> {
 /// have a lifecycle, which supplies their transport limits, runtime and drain.
 pub(crate) async fn answer<R: Incoming>(
 	request: R,
-	admitted: cluster::Admitted,
+	admitted: cluster::Scoped,
 	registration: Option<crate::session::Registration>,
 	lifecycle: Option<&Lifecycle>,
+	shutdown: &crate::shutdown::Observer,
 ) -> anyhow::Result<Supervision> {
 	let transport = lifecycle.map(|_| request.transport());
-	let cluster::Admitted {
+	let cluster::Scoped {
 		lease,
 		publisher,
 		subscriber,
 		stats,
 		limits,
-		shutdown,
 		..
 	} = admitted;
 
@@ -262,7 +262,6 @@ pub(crate) async fn answer<R: Incoming>(
 		None => request,
 	};
 	// Count the session before SETUP OK and bound the reply by the same drain.
-	let shutdown = lifecycle.map_or(&shutdown, |owner| &owner.shutdown);
 	let serving = shutdown.serve();
 	let reply = if let Some(owner) = lifecycle {
 		// An io_uring worker needs the shared runtime to wait for expiry.
@@ -441,7 +440,7 @@ impl Lifecycle {
 		&self,
 		request: &moq_auth::Request,
 		pacer: Option<auth::Pacer>,
-	) -> Result<(cluster::Admitted, Option<crate::session::Registration>), Rejection> {
+	) -> Result<(cluster::Scoped, Option<crate::session::Registration>), Rejection> {
 		self.span.record("session", &request.id);
 		// Peer-controlled, so recorded escaped rather than displayed raw.
 		if let Some(implementation) = &request.implementation {
@@ -462,7 +461,7 @@ impl Lifecycle {
 		&self,
 		request: &moq_auth::Request,
 		pacer: Option<auth::Pacer>,
-	) -> Result<(cluster::Admitted, Option<crate::session::Registration>), Rejection> {
+	) -> Result<(cluster::Scoped, Option<crate::session::Registration>), Rejection> {
 		if cluster::Cluster::is_lan_path(&request.path) {
 			let Some(presented) = cluster::Cluster::lan_credential(&request.path) else {
 				return Err(Rejection {
