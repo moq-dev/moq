@@ -687,6 +687,8 @@ function nameable(path: Path.Valid): void {
 interface Created {
 	producer: broadcast.Producer;
 	front: broadcast.Consumer;
+	/** Whether its handle is limited to exact paths, so it shadows nothing beneath its own. */
+	exact: boolean;
 }
 
 // End a created broadcast the origin no longer routes. Consumer handles never end a produced
@@ -1538,7 +1540,8 @@ class OriginState {
 	 * The best route entry among the most specific claims covering `path`, ignoring skipped ones.
 	 * An announced local broadcast published above `path` is one of those claims: it serves only
 	 * its own path, so a tier-mate that serves `path` outranks it, but it still supersedes an older
-	 * epoch of its identity and shadows broader claims, and undefined means it won. The local
+	 * epoch of its identity and shadows broader claims, and undefined means it won. One published
+	 * through {@link Producer.scopeExact} is no claim on what lies beneath it at all. The local
 	 * broadcast at `path` itself competes through {@link localWins}. Mirrors
 	 * `RouteTable::best_route` in rs/moq-net.
 	 */
@@ -1563,7 +1566,9 @@ class OriginState {
 					route,
 				});
 			}
-			const front = depth < exact ? local.get(prefix) : undefined;
+			// One from a handle limited to exact paths claims nothing beneath its own, as in Rust's
+			// `RouteEntry::authorizes`.
+			const front = depth < exact && !this.created.get(prefix)?.exact ? local.get(prefix) : undefined;
 			const route = front && advertised.get(prefix);
 			if (front && route && !skip?.(front, route))
 				filed.push({ prefix, depth, order, arrival: arrival(front), candidate: front, route });
@@ -2010,7 +2015,7 @@ export class Producer implements Table {
 		const front = producer.consume();
 		const announced = () => this.#state.local.peek().get(path) === front;
 		const retract = () => this.#retractExact(path, front);
-		const entry = { producer, front };
+		const entry = { producer, front, exact: this.#scope.exact !== undefined };
 		const previous = created.get(path);
 		created.set(path, entry);
 		if (previous) {

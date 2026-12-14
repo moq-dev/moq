@@ -225,6 +225,8 @@ that handle, not to the wire: a session through it still asks its peer about,
 and grants, the prefixes naming those paths, and the handle drops whatever lies
 beneath them. A claim through the handle is announced at its own prefix when
 that is one of the exact paths, and otherwise at each exact path beneath it.
+Unlike any other broadcast, one published through the handle leaves the paths
+beneath it to a broader claim.
 
 A listing names the prefixes to watch, the same way a grant does, and a
 consumer narrows it to any subset locally. There is no wildcard, and no path

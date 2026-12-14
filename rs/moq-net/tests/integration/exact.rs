@@ -186,6 +186,44 @@ async fn nested_relayed(first: &str, second: &str) {
 	drop(claim);
 }
 
+/// The source publishes `room` through a handle limited to exact `room` and `room/a/b`, beside a
+/// claim of everything: a viewer one or two hops away reads `room/a/b` from that claim. Not on
+/// moq-lite-07, where the viewer asks for the identity of the `room` it was shown.
+async fn falls_through(version: &str) {
+	let version: Version = version.parse().unwrap();
+	let source = produce_origin(1);
+	let relay = produce_origin(2);
+	let viewer = produce_origin(3);
+	let claim = source.claim("", origin::RouteOptions::default()).unwrap();
+	let _serving = kio::clock::sim::spawn(async move {
+		let mut served = Vec::new();
+		while let Some(request) = claim.requested().await {
+			let broadcast = moq_net::broadcast::Info::new().produce();
+			let track = broadcast
+				.create_track(
+					"video",
+					track::Info::default().with_timescale(moq_net::Timescale::MILLI),
+				)
+				.unwrap();
+			let group = track.append_next(b"claimed".to_vec()).unwrap();
+			group.finish().unwrap();
+			request.serve(&broadcast);
+			served.push((broadcast, track));
+		}
+	});
+	let nested = vec![Path::new("room").unwrap(), Path::new("room/a/b").unwrap()];
+	let exact = source.scope_exact("", &nested).unwrap();
+	let _room = publish(&exact, "room");
+	let _inbound = link(version, source.consume(), &relay).await;
+	let _outbound = link(version, relay.consume(), &viewer).await;
+	kio::clock::sleep(Duration::from_millis(500)).await;
+
+	for origin in [&viewer, &relay] {
+		assert_eq!(watch(origin, "room").await, "room", "{version}");
+		assert_eq!(read(origin, "room/a/b").await.unwrap(), "claimed", "{version}");
+	}
+}
+
 /// The viewer reads through a relay that takes the source through a handle limited to exact
 /// `room`, each hop on its own version.
 async fn relayed(first: &str, second: &str) {
@@ -260,6 +298,10 @@ exact_tests! {
 	subscribed_ietf23: subscribed("moq-transport-23"),
 	nested_ietf18: nested("moq-transport-18"),
 	nested_ietf23: nested("moq-transport-23"),
+	falls_through_lite06: falls_through("moq-lite-06"),
+	falls_through_ietf18: falls_through("moq-transport-18"),
+	falls_through_ietf22: falls_through("moq-transport-22"),
+	falls_through_ietf23: falls_through("moq-transport-23"),
 	relayed_lite07_lite07: relayed("moq-lite-07", "moq-lite-07"),
 	relayed_lite07_ietf22: relayed("moq-lite-07", "moq-transport-22"),
 	relayed_ietf18_lite06: relayed("moq-transport-18", "moq-lite-06"),

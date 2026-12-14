@@ -2388,6 +2388,12 @@ impl Exact {
 		self.0.is_none()
 	}
 
+	/// This limit kept to `path` alone, one of the exact paths; still no limit if it was none.
+	fn only(&self, path: &Path) -> Self {
+		debug_assert!(self.admits(path), "not an exact path");
+		Self(self.0.as_ref().map(|_| [path.clone()].into()))
+	}
+
 	/// Whether `text` is one of the exact paths.
 	fn holds(exact: &[Path], text: &str) -> bool {
 		exact.binary_search_by(|path| path.as_str().cmp(text)).is_ok()
@@ -3154,10 +3160,9 @@ impl Producer {
 			prefixes: vec![(full.clone(), 0)],
 			excluded: self.scope.excluded.clone(),
 			hidden: self.scope.hidden.clone(),
-			// The broadcast's own path is one of the exact paths. Keeping the limit leaves it no
-			// claim on the paths beneath it, so a request there falls through to a broader route,
-			// as for a claim from this handle.
-			exact: self.scope.exact.clone(),
+			// Limited to the broadcast's own path, the only one it serves, so a request beneath
+			// falls through to a broader route, as for a claim from this handle.
+			exact: self.scope.exact.only(&full),
 			local: true,
 			link: self.link,
 			priority: Priority::default(),

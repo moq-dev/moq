@@ -11080,6 +11080,41 @@ async fn scope_exact_broadcast_lets_paths_beneath_it_fall_through() {
 	);
 }
 
+/// A broadcast serves only its own path, so it shadows none of its handle's other exact paths
+/// either: a request for one beneath it falls through to a broader claim.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn scope_exact_broadcast_lets_nested_exact_paths_fall_through() {
+	let producer = origin(1).produce();
+	let server = producer.forward("", RouteInfo::new()).unwrap();
+	let exact = producer.scope_exact("", &exact_paths(&["room", "room/a/b"])).unwrap();
+	let _room = exact.route("room", RouteOptions::default()).unwrap();
+	let consumer = producer.consume();
+
+	for path in ["room/a/b", "room/a", "room/a/b/c"] {
+		let through = consumer.request(path, None);
+		let request = queued(&server).await;
+		assert_eq!(request.path().as_str(), path);
+		let source = broadcast::Info::new().produce();
+		request.serve(&source);
+		through.await.expect("resolves");
+	}
+
+	// The handle still publishes at the nested path itself, which then wins there.
+	let _nested = exact.route("room/a/b", RouteOptions::default()).unwrap();
+	let table = producer.shared.read();
+	let best = table.best_route(
+		&Path::from_static("room/a/b"),
+		Horizon::default(),
+		&HashSet::new(),
+		|_| true,
+	);
+	assert!(
+		best.is_some_and(|entry| entry.source.is_some()),
+		"room/a/b is the broadcast's"
+	);
+}
+
 /// A producer limited to exact paths publishes only at them, and a claim it makes serves only
 /// them, wherever it is filed.
 #[kio::test]

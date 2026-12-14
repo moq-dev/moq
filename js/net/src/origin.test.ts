@@ -3943,6 +3943,62 @@ test("an exact scope reaches its paths but nothing beneath them", async () => {
 	origin.close();
 });
 
+// Mirrors the Rust `scope_exact_broadcast_lets_paths_beneath_it_fall_through` and
+// `scope_exact_broadcast_lets_nested_exact_paths_fall_through`.
+test("a broadcast from an exact scope lets paths beneath it fall through", async () => {
+	const origin = new Producer();
+	const answer = new BroadcastProducer();
+	const unserve = serve(origin, Path.empty(), () => answer.consume());
+	const exact = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
+	const route = exact.route(Path.from("room"));
+	const room = route.broadcast;
+	const reads = async (path: string) => (await routed(origin.consume(), Path.from(path))) !== undefined;
+
+	for (const path of ["room/x", "room/a", "room/a/b", "room/a/b/c"])
+		expect([path, await reads(path)]).toEqual([path, true]);
+	expect(wireOf(origin.consume()).local(Path.from("room"))).toBeDefined();
+
+	// Withdrawn and announced again, it still shadows nothing beneath it.
+	route.withdraw();
+	route.announce();
+	expect(await reads("room/y")).toBe(true);
+	room.close();
+
+	// Published again without the limit, it shadows what is beneath it, as any broadcast does.
+	const whole = publish(origin, Path.from("room"));
+	expect(await reads("room/z")).toBe(false);
+	// And back through the exact scope, it no longer does.
+	const again = publish(exact, Path.from("room"));
+	expect(await reads("room/z")).toBe(true);
+
+	again.close();
+	whole.close();
+	unserve();
+	answer.close();
+	origin.close();
+});
+
+// Mirrors the Rust `falls_through` integration tests, on the side a session serves a peer from.
+test("a peer reads past a broadcast from an exact scope through a broader claim", async () => {
+	const origin = new Producer();
+	const answer = new BroadcastProducer();
+	const claim = origin.claim(Path.empty());
+	void (async () => {
+		for await (const request of claim.requested()) request.serve(answer.consume());
+	})();
+	const exact = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
+	const room = publish(exact, Path.from("room"));
+	const wire = wireOf(origin.consume());
+
+	expect(wire.local(Path.from("room"))).toBeDefined();
+	for (const path of ["room/x", "room/a/b"]) expect(await wire.demand(Path.from(path))).toBeDefined();
+
+	room.close();
+	claim.close();
+	answer.close();
+	origin.close();
+});
+
 // Mirrors the Rust `scope_exact_only_narrows`.
 test("an exact scope only narrows", () => {
 	const origin = new Producer();
