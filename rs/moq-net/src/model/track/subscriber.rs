@@ -1496,11 +1496,15 @@ impl Subscriber {
 	}
 
 	/// Range placements to check since the last call, or all after a rebuild.
-	#[cfg(feature = "async")]
+	/// Only the owner (a publisher or the parent reader of a copy) drains these IDs.
 	pub(crate) fn take_changes(&mut self) -> Option<BTreeSet<u64>> {
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
-				cursor.sync();
+				// A placement check alone need not recount every upstream ask. Reads still
+				// check refusals and the serving copy's policy on every sync.
+				if cursor.sync_placements() {
+					cursor.ask();
+				}
 				cursor.filter.window.take_changes()
 			}
 			Inner::Resume(resume, _) => resume.take_changes(),

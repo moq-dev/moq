@@ -817,7 +817,7 @@ impl Window {
 	}
 
 	/// Drain placement changes for this window's subscriber. A fresh window has no baseline.
-	#[cfg(any(test, feature = "async"))]
+	/// Only the owner (a publisher or the parent reader of a copy) drains these IDs.
 	pub fn take_changes(&mut self) -> Option<BTreeSet<u64>> {
 		self.changed.replace(BTreeSet::new())
 	}

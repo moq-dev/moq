@@ -424,8 +424,8 @@ impl Subscriber {
 	}
 
 	/// Range placements to check since the last call, or all after a rebuild.
-	#[cfg(feature = "async")]
-	pub(crate) fn take_changes(&mut self) -> Option<BTreeSet<u64>> {
+	/// Only the owner (a publisher or the parent reader of a copy) drains these IDs.
+	pub(in super::super) fn take_changes(&mut self) -> Option<BTreeSet<u64>> {
 		let mut reader = self.reader();
 		reader.window();
 		reader.window.take_changes()
