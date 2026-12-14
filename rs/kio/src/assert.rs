@@ -7,12 +7,13 @@
 //! type-checks their arguments, so a call site neither breaks nor leaves its variables
 //! unused, and compiles to nothing.
 
-/// Assert `cond` holds in every test build with kio's `sim` feature, naming `site`.
+/// Assert `cond` holds whenever kio's `sim` feature is enabled, naming `site`.
 ///
 /// Panics at the call site with `site`, the condition, and any further `format!` arguments
-/// when `cond` is false, so a simulated run prints its seed and a
-/// [`Replay`](crate::clock::sim::Replay) case the command that replays it. Checked inside
-/// and outside simulated runs alike.
+/// when `cond` is false. A simulated run fails even if the task catches the panic.
+/// [`run`](crate::clock::sim::run) prints its seed and a [`Replay`](crate::clock::sim::Replay)
+/// case prints the replay command. Outside a run, the caller must propagate the panic
+/// (for example by checking a spawned task's result) for the test to fail.
 ///
 /// Without `sim`, as in production builds, it type-checks its arguments and compiles to
 /// nothing.
@@ -27,22 +28,25 @@ macro_rules! sim_always {
 	($cond:expr, $site:expr $(,)?) => {
 		if !$cond {
 			let site: &'static str = $site;
-			::core::panic!("kio::sim_always!({site:?}) failed: {}", ::core::stringify!($cond))
+			$crate::clock::sim::fail(::core::format_args!(
+				"kio::sim_always!({site:?}) failed: {}",
+				::core::stringify!($cond)
+			))
 		}
 	};
 	($cond:expr, $site:expr, $($arg:tt)+) => {
 		if !$cond {
 			let site: &'static str = $site;
-			::core::panic!(
+			$crate::clock::sim::fail(::core::format_args!(
 				"kio::sim_always!({site:?}) failed: {}: {}",
 				::core::stringify!($cond),
 				::core::format_args!($($arg)+)
-			)
+			))
 		}
 	};
 }
 
-/// Assert `cond` holds in every test build with kio's `sim` feature, naming `site`.
+/// Assert `cond` holds whenever kio's `sim` feature is enabled, naming `site`.
 ///
 /// Without `sim`, as in this build, it type-checks its arguments and compiles to nothing.
 #[cfg(not(feature = "sim"))]
@@ -50,13 +54,13 @@ macro_rules! sim_always {
 macro_rules! sim_always {
 	($cond:expr, $site:expr $(,)?) => {
 		if false {
-			let _: bool = $cond;
+			let _: bool = !$cond;
 			let _: &'static str = $site;
 		}
 	};
 	($cond:expr, $site:expr, $($arg:tt)+) => {
 		if false {
-			let _: bool = $cond;
+			let _: bool = !$cond;
 			let _: &'static str = $site;
 			let _ = ::core::format_args!($($arg)+);
 		}
@@ -68,7 +72,7 @@ macro_rules! sim_always {
 /// no run reached it.
 ///
 /// Mark the edge cases and recovery branches a fault test exists to exercise. Outside a
-/// simulated run, or a test that observes none, a hit counts for nothing.
+/// simulated run, during a probe re-poll, or without an observer, a hit counts for nothing.
 ///
 /// Without kio's `sim` feature, as in production builds, it type-checks its arguments and
 /// compiles to nothing.
@@ -110,3 +114,12 @@ macro_rules! sim_sometimes {
 		}
 	};
 }
+
+// Tests unify in `sim` via dev-dependencies. Check every disabled arm in plain builds too.
+#[cfg(not(feature = "sim"))]
+const _: fn(&bool) = |condition| {
+	sim_always!(condition, "plain");
+	sim_always!(condition, "message", "{condition}");
+	sim_sometimes!(*condition, "conditional");
+	sim_sometimes!("unconditional");
+};

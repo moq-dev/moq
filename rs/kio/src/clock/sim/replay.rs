@@ -340,21 +340,8 @@ where
 			self.test,
 			kept.display()
 		);
-		let output = serde_json::from_slice(&read(&output)).unwrap_or_else(|err| {
-			panic!(
-				"kio::clock::sim::Replay: read the case's output from {}: {err}; its files are kept in {}; replay it \
-				 with\n{command}",
-				a.display(),
-				kept.display()
-			)
-		});
-		let hits: Hits = serde_json::from_slice(&read(&a.join(HITS))).unwrap_or_else(|err| {
-			panic!(
-				"kio::clock::sim::Replay: read the case's hits from {}: {err}; its files are kept in {}",
-				a.display(),
-				kept.display()
-			)
-		});
+		let output = read_result(&output, &kept, &command);
+		let hits: Hits = read_result(&a.join(HITS), &kept, &command);
 		super::assertions::merge(hits.iter().map(|(site, count)| (site.as_str(), *count)));
 		std::fs::remove_dir_all(&kept).unwrap_or_else(|err| panic!("remove {}: {err}", kept.display()));
 		output
@@ -531,6 +518,18 @@ fn outcome(success: bool) -> &'static str {
 		true => "passed",
 		false => "failed",
 	}
+}
+
+fn read_result<T: DeserializeOwned>(path: &Path, kept: &Path, command: &str) -> T {
+	std::fs::read(path)
+		.and_then(|bytes| serde_json::from_slice(&bytes).map_err(Into::into))
+		.unwrap_or_else(|err| {
+			panic!(
+				"kio::clock::sim::Replay: read {}: {err}; its files are kept in {}; replay it with\n{command}",
+				path.display(),
+				kept.display()
+			)
+		})
 }
 
 fn read(path: &Path) -> Vec<u8> {

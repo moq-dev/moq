@@ -1,4 +1,7 @@
-use super::{super::run_seeded, Assertions};
+use super::{
+	super::{Config, idle, run_seeded, run_with},
+	Assertions,
+};
 
 /// Hits `"even"` on even seeds and `"odd"` on odd ones, and checks an invariant every run.
 async fn case(seed: u64) {
@@ -63,4 +66,50 @@ fn always_panics_with_its_site() {
 		failure.contains(r#"kio::sim_always!("seed-bounded") failed: seed < 1000: seed 2000"#),
 		"{failure}"
 	);
+}
+
+#[test]
+fn caught_panics_still_fail_the_run_with_the_first_invariant() {
+	let failure = std::panic::catch_unwind(|| {
+		run_seeded(0, async {
+			for site in ["first", "second"] {
+				std::panic::catch_unwind(|| crate::sim_always!(false, site, "in task"))
+					.expect_err("the assertion panics immediately");
+			}
+		});
+	})
+	.expect_err("catching an invariant failure must not let the run pass");
+	let failure = failure.downcast_ref::<String>().expect("a formatted panic");
+	assert!(
+		failure.contains(r#"kio::sim_always!("first") failed: false: in task"#),
+		"{failure}"
+	);
+	assert!(failure.contains(file!()), "{failure}");
+	run_seeded(1, async {});
+}
+
+#[test]
+fn extra_probe_polls_do_not_count_as_hits() {
+	let mut sites = Assertions::default();
+	let mut polls = 0;
+	sites.observe(|| {
+		run_with(
+			0,
+			Config {
+				probe: true,
+				..Config::default()
+			},
+			async {
+				let mut settled = std::pin::pin!(idle());
+				std::future::poll_fn(|cx| {
+					polls += 1;
+					crate::sim_sometimes!("polled");
+					settled.as_mut().poll(cx)
+				})
+				.await;
+			},
+		);
+	});
+	assert_eq!(polls, 3);
+	assert_eq!(sites.hits("polled"), 2);
 }

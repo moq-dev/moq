@@ -231,10 +231,16 @@ fn hits_from_an_unseeded_thread_diverge() {
 	);
 }
 
-/// A broken `sim_always!` fails its case, naming the site and the seed that replays it.
+/// Even a task that catches the panic fails its case, naming the site and the replay seed.
 #[test]
 fn a_broken_always_fails_its_case() {
-	let replay = Replay::new(|seed: u64| async move { kio::sim_always!(seed != 3, "not-three") });
+	let replay = Replay::new(|seed: u64| async move {
+		sim::spawn(async move {
+			let _ = std::panic::catch_unwind(|| kio::sim_always!(seed != 3, "not-three"));
+		})
+		.await
+		.unwrap();
+	});
 	replay.run(2, &2);
 	let (failure, kept) = failure(|| {
 		replay.run(3, &3);

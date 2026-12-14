@@ -1,5 +1,4 @@
-//! Reachability for [`sim_sometimes!`](crate::sim_sometimes): sites a sweep must reach, and the
-//! hits its simulated runs recorded, in this process or in [`Replay`](super::Replay)'s.
+//! Invariants and reachability across simulated runs and [`Replay`](super::Replay) cases.
 
 use std::{
 	cell::RefCell,
@@ -14,10 +13,24 @@ thread_local! {
 	static OBSERVED: RefCell<Option<Hits>> = const { RefCell::new(None) };
 }
 
-/// Record a hit for `site` when the calling thread is inside a simulated run, for an
-/// [`Assertions`] observing it; [`sim_sometimes!`](crate::sim_sometimes) expands to this.
+/// Panic at the caller and fail the current run even if the panic is caught.
+///
+/// [`sim_always!`](crate::sim_always) calls this when its condition is false.
+#[cold]
+#[track_caller]
+pub fn fail(message: std::fmt::Arguments<'_>) -> ! {
+	let message = message.to_string();
+	if let Some(runtime) = super::current() {
+		let location = std::panic::Location::caller();
+		runtime.failure.get_or_init(|| format!("{message} at {location}"));
+	}
+	panic!("{message}");
+}
+
+/// Record a hit for [`Assertions`] on the run's thread, excluding probe re-polls.
+/// [`sim_sometimes!`](crate::sim_sometimes) expands to this.
 pub fn hit(site: &'static str) {
-	if super::is_running() {
+	if super::is_running() && !super::probing() {
 		merge([(site, 1)]);
 	}
 }
@@ -41,19 +54,24 @@ pub(super) fn merge<'a>(hits: impl IntoIterator<Item = (&'a str, u64)>) {
 /// [`Assertions::observe`] sees them too, even when `f` panics.
 pub(super) fn collect<R>(f: impl FnOnce() -> R) -> (R, Hits) {
 	/// Puts the enclosing observation back, adding this one's hits to it.
-	struct Restore(Option<Option<Hits>>);
+	struct Restore<'a> {
+		outer: Option<Hits>,
+		hits: &'a mut Hits,
+	}
 
-	impl Drop for Restore {
+	impl Drop for Restore<'_> {
 		fn drop(&mut self) {
-			let outer = self.0.take().expect("restored once");
-			let inner = OBSERVED.replace(outer).unwrap_or_default();
-			merge(inner.iter().map(|(site, count)| (site.as_str(), *count)));
+			*self.hits = OBSERVED.replace(self.outer.take()).unwrap_or_default();
+			merge(self.hits.iter().map(|(site, count)| (site.as_str(), *count)));
 		}
 	}
 
-	let restore = Restore(Some(OBSERVED.replace(Some(Hits::new()))));
+	let mut hits = Hits::new();
+	let restore = Restore {
+		outer: OBSERVED.replace(Some(Hits::new())),
+		hits: &mut hits,
+	};
 	let output = f();
-	let hits = OBSERVED.with_borrow(|observed| observed.clone().unwrap_or_default());
 	drop(restore);
 	(output, hits)
 }
@@ -92,6 +110,9 @@ impl Assertions {
 	}
 
 	/// Run `f`, counting the hits of every simulated run it makes on this thread.
+	///
+	/// In-process hits count even if `f` catches a run's panic. Only passing
+	/// [`Replay`](super::Replay) cases return hits to this thread.
 	pub fn observe<R>(&mut self, f: impl FnOnce() -> R) -> R {
 		let (output, hits) = collect(f);
 		for (site, count) in hits {
@@ -120,7 +141,7 @@ impl Assertions {
 			.collect();
 		assert!(
 			missed.is_empty(),
-			"kio::clock::sim::Assertions: no simulated run hit {missed:?}"
+			"kio::clock::sim::Assertions: no simulated run on the observing thread hit {missed:?}"
 		);
 	}
 }
