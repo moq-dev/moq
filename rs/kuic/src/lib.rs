@@ -19,7 +19,6 @@ use std::{
 
 mod cid_queue;
 mod coding;
-mod constant_time;
 mod entropy;
 #[cfg(any(test, feature = "_fuzz"))]
 pub mod fuzz;

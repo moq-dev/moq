@@ -36,7 +36,9 @@ pub(super) fn unprotect_header(
 
 	let packet = partial_decode.data();
 	let stateless_reset = packet.len() >= RESET_TOKEN_SIZE + 5
-		&& stateless_reset_token.as_deref() == Some(&packet[packet.len() - RESET_TOKEN_SIZE..]);
+		&& stateless_reset_token.is_some_and(|token| {
+			rind::constant_time::verify(&token, &packet[packet.len() - RESET_TOKEN_SIZE..]).is_ok()
+		});
 
 	match partial_decode.finish(header_crypto) {
 		Ok(packet) => Some(UnprotectHeaderResult {
