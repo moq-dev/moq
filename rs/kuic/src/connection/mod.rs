@@ -626,6 +626,10 @@ impl<R: Route> Conn<R> {
 				self.owing_path(data, None).is_none(),
 				"a path owes frames nothing flagged"
 			);
+			// If the last usable path was abandoned, data may be waiting for a CID.
+			if data != R::ZERO && !self.sends_on(data) {
+				return None;
+			}
 			let transmit = self.transmit_on::<true>(now, data, max_datagrams, buf)?;
 			return Some((transmit, R::local_handle(self, data)));
 		}
@@ -669,8 +673,11 @@ impl<R: Route> Conn<R> {
 			}
 			next = self.owing_path(data, Some(path));
 		}
-		let transmit = self.transmit_on::<true>(now, data, max_datagrams, buf)?;
-		Some((transmit, R::local_handle(self, data)))
+		let transmit = match self.sends_on(data) {
+			true => self.transmit_on::<true>(now, data, max_datagrams, buf),
+			false => None,
+		};
+		Some((transmit?, R::local_handle(self, data)))
 	}
 
 	/// The lowest path above `above`, or of all without it, besides `data`, that may send and owes
@@ -702,10 +709,6 @@ impl<R: Route> Conn<R> {
 		max_datagrams: usize,
 		buf: &mut Vec<u8>,
 	) -> Option<Transmit> {
-		// If the last usable path was abandoned, data may be waiting for a CID.
-		if DATA && path != R::ZERO && !self.sends_on(path) {
-			return None;
-		}
 		debug_assert!(self.sends_on(path), "{path} may not send");
 		let max_datagrams = match self.config.segmentation_offload {
 			false => 1,
@@ -3128,22 +3131,26 @@ impl<R: Route> Conn<R> {
 		};
 		let connection = self.heard;
 		let after = self.keep_alive_jitter.probe_after(interval);
-		let arm = |p: &mut Path<R>| {
+		let arm = |conn: &mut Self, path| {
+			if path != R::ZERO && !conn.sends_on(path) {
+				return;
+			}
+			let p = &mut conn.paths[path];
 			// A deadline too far out to represent never fires.
-			match p.route.heard(connection).checked_add(after) {
+			match p.route.heard(connection).checked_add(after).filter(|_| p.is_open()) {
 				Some(at) => p.timers.set(PathTimer::KeepAlive, at),
 				None => p.timers.stop(PathTimer::KeepAlive),
 			}
 		};
-		let mut next = Some(heard.unwrap_or_else(|| self.paths.lowest()));
-		while let Some(path) = next {
-			if self.sends_on(path) {
-				arm(&mut self.paths[path]);
+		match heard {
+			Some(path) => arm(self, path),
+			None => {
+				let mut next = Some(self.paths.lowest());
+				while let Some(path) = next {
+					arm(self, path);
+					next = self.paths.after(path);
+				}
 			}
-			if heard.is_some() {
-				break;
-			}
-			next = self.paths.after(path);
 		}
 		match self.heard.checked_add(keep_alive::stale_after(interval)) {
 			Some(at) if !self.stale => self.timers.set(Timer::Stale, at),
@@ -3473,11 +3480,7 @@ impl<R: Route> Conn<R> {
 		if space_id == SpaceId::Handshake
 			&& let Some(conn) = R::many(self)
 		{
-			let mut path = PathId::ZERO;
-			while let Some(id) = conn.paths.after(path) {
-				conn.start_path(now, id);
-				path = id;
-			}
+			conn.route.others_owe = true;
 			conn.on_path_up(now, PathId::ZERO);
 		}
 	}
@@ -4420,6 +4423,13 @@ impl<R: Route> Conn<R> {
 					}
 					if self.spaces[SpaceId::Handshake].crypto.is_some() {
 						self.discard_space(now, SpaceId::Handshake);
+						if let Some(conn) = R::many(self) {
+							let mut path = PathId::ZERO;
+							while let Some(id) = conn.paths.after(path) {
+								conn.start_path(now, id);
+								path = id;
+							}
+						}
 					}
 					self.streams.waits.confirmed();
 					// A path opened before now may send at last (`Self::sends_on`)

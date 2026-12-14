@@ -933,7 +933,7 @@ impl Conn<Many> {
 		Path::new(data, Spaces::new(now), packet_number_filter, ManyPath::new(now))
 	}
 
-	/// Add path `id`, still validating, which gives up after three probe timeouts
+	/// Add path `id`, whose three probe timeouts start only once it can send
 	///
 	/// Its ID had one connection ID of this end's while unopened, which [`Self::issue_path_cids`]
 	/// asked for, or two while a rotation replaces it; it gets the rest the peer allows now (RFC
@@ -1304,7 +1304,7 @@ impl Conn<Many> {
 	/// opens.
 	#[inline]
 	pub(super) fn reset_path_idle(&mut self, now: Instant, path: PathId) {
-		if self.paths.len() > 1 && self.sends_on(path) {
+		if self.paths.len() > 1 && (path == PathId::ZERO || self.sends_on(path)) {
 			self.restart_path_idle(now, path);
 		}
 	}
