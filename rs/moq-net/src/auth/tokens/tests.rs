@@ -174,6 +174,9 @@ fn signed_extras_stay_on_their_session_across_failed_and_successful_handovers() 
 	let old = open_extra(&first.link, "old");
 	first.link.granted(old, Grant::all());
 	ok(&set);
+	// A clone used by an unsigned reconnect must not replay either signed value.
+	let unsigned = set.preview(&"moqt://relay.example.com/".parse().unwrap());
+	assert!(unsigned.token.is_none());
 	let (goaway, _protocol) = crate::goaway::Handle::new(false);
 	goaway.send(crate::goaway::Goaway::new()).unwrap();
 	first.link.drain_with(std::sync::Arc::new(goaway));

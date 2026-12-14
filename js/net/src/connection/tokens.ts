@@ -1,6 +1,6 @@
 import { type Getter, Signal } from "@moq/signals";
 import { type Grant, type Handle, Unsupported } from "../auth.ts";
-import { ending, type Pending } from "../auth_session.ts";
+import { AuthSession, ending, type Pending } from "../auth_session.ts";
 import { error } from "../error.ts";
 import { wireOf } from "../wire.ts";
 import type { Session } from "./session.ts";
@@ -143,13 +143,13 @@ interface Entry {
  * @internal
  */
 export class Held {
-	#handle: Pick<Handle, "present">;
+	#handle: Handle | AuthSession;
 	#credential: Presentation;
 	#entries = new Map<string, Entry>();
 	#retiring: [string, Entry][] = [];
 	#changed = new Signal(0);
 
-	constructor(handle: Pick<Handle, "present">, credential: Presentation) {
+	constructor(handle: Handle | AuthSession, credential: Presentation) {
 		this.#handle = handle;
 		this.#credential = credential;
 	}
@@ -258,7 +258,7 @@ export class Held {
 			});
 		// Withdrawn by us, it ends with no verdict of the peer's.
 		void auth.closed.then((end) => {
-			if (entry.withdrawn) return;
+			if (entry.withdrawn || (end === null && this.#handle instanceof AuthSession)) return;
 			entry.end = end ?? new Error("the peer ended the token");
 			this.#changed.update((n) => n + 1);
 		});

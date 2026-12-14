@@ -23,6 +23,9 @@ pub use kixel_net::auth::{EmptyToken, Token};
 /// whose [`Attempt::client`](crate::reconnect::Attempt::client) builds each session on
 /// [`handle`](Self::handle); aborting the handle ends the policy.
 ///
+/// With [per-dial signing](crate::Reconnect::with_dials), each set belongs only to the
+/// session it was signed for. Clones observe the latest dial's set.
+///
 /// Cheap to clone; every clone shares one set.
 #[derive(Clone)]
 pub struct Tokens {
@@ -57,6 +60,7 @@ impl Tokens {
 		let mut state = self.handle.state.lock();
 		let configured = state.configured.as_mut().expect("built by Tokens::new");
 		configured.driven = true;
+		configured.tokens.clear();
 		let held = std::mem::take(&mut configured.held);
 		let retiring = std::mem::take(&mut configured.retiring);
 		for (_, id) in held.into_iter().chain(retiring) {
@@ -101,7 +105,9 @@ impl Tokens {
 	///
 	/// A token the set kept, the connection credential included, counts only once the peer
 	/// refuses it. Nothing is re-checked after the answer: a later revocation, or a new
-	/// session that refuses a token an earlier one granted, does not change it.
+	/// session that refuses a token an earlier one granted, does not change it. With
+	/// [per-dial signing](crate::Reconnect::with_dials), each dial starts a fresh verdict
+	/// even when the signer repeats the same values.
 	///
 	/// # Errors
 	///
@@ -168,8 +174,7 @@ impl Tokens {
 		}
 	}
 
-	/// Make `dial` the latest, holding every token but its connection credential in band on the
-	/// session it builds.
+	/// Make `dial` the latest. Fixed extras are held here, signed extras on the new link alone.
 	pub(crate) fn commit(&self, dial: &Dial) {
 		let mut state = self.handle.state.lock();
 		// The verdict so far belongs to the set being replaced, so it is recorded first.
@@ -177,7 +182,6 @@ impl Tokens {
 		let configured = state.configured.as_mut().expect("built by Tokens::new");
 		if let Some(tokens) = &dial.signed {
 			// Even repeated values are new presentations on a different session.
-			configured.tokens.clone_from(tokens);
 			configured.fresh = dedup(tokens);
 			configured.answer = None;
 		}
@@ -231,6 +235,7 @@ impl Tokens {
 #[derive(Default)]
 pub(super) struct Configured {
 	driven: bool,
+	/// Only fixed credentials may be reused by a later unsigned dial.
 	tokens: Vec<Token>,
 	/// The latest dial's connection credential, never also held in band. `None` before the
 	/// first dial.
@@ -266,7 +271,8 @@ impl Configured {
 	/// The latest dial's connection credential, when the tokens still name it.
 	fn named(&self) -> Option<&str> {
 		let connection = self.dialed.as_ref()?.as_deref()?;
-		self.tokens
+		let tokens = if self.driven { &self.fresh } else { &self.tokens };
+		tokens
 			.iter()
 			.any(|token| token.as_str() == connection)
 			.then_some(connection)

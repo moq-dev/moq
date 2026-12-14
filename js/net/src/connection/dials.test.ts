@@ -365,3 +365,23 @@ test("a failed handover leaves the predecessor's signed extras alone", async () 
 		dials.close();
 	}
 });
+
+test("losing the session clears a signed grant without revoking it", async () => {
+	using clock = manual();
+	const served = relay();
+	const dials = new Dials();
+	const reload = new Reload({ url: URL_, websocket: { enabled: false }, tokens: dials, backoff: BACKOFF });
+	try {
+		(await clock.drive(dials.next()))?.present(["first", "extra"]);
+		await clock.drive(waitFor(reload.status, (status) => status === "connected"));
+		await clock.drive(reload.answered());
+		const watch = reload.watch("extra");
+		expect(watch.peek().grant).toEqual(GRANT);
+		served[0].server.close({ closeCode: 0, reason: "restart" });
+		await clock.drive(waitFor(reload.established, (session) => session === undefined));
+		expect(watch.peek()).toEqual({ verdict: null, grant: undefined });
+	} finally {
+		reload.close();
+		dials.close();
+	}
+});
