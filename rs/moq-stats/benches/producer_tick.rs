@@ -481,7 +481,7 @@ fn media(case: Fanout) -> Media {
 	let (origin, driver) = origin::Producer::new(origin::Config::default());
 	let registry = match case.mode {
 		Mode::Off => stats::Registry::disabled(),
-		Mode::Aggregate => stats::Registry::aggregate(),
+		Mode::Aggregate => stats::Registry::aggregate(Default::default()),
 		Mode::Full => stats::Registry::new(stats::Config::new()),
 	};
 	let mut workers: Vec<Vec<_>> = (0..case.workers).map(|_| Vec::new()).collect();

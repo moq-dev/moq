@@ -395,6 +395,9 @@ struct SessionCounters {
 	sessions_refused: RefusalCounters,
 	sessions_failed: FailureCounters,
 	requests: AtomicU64,
+	// Requests have no activity window. Count them directly without contending
+	// with the live session walk or waiting for a long HTTP response to end.
+	request_payload: PayloadCounters,
 	sessions_started: AtomicU64,
 	sessions_ended: AtomicU64,
 	announces_peak: AtomicU64,
@@ -429,6 +432,7 @@ impl SessionCounters {
 			let (payload, activity) = bytes.read(now);
 			(payload, activity, bytes.live.is_empty())
 		};
+		let payload = payload.add(self.request_payload.load());
 		let routes = self.routes.snapshot();
 		let mut presence = Presence {
 			sessions_refused: self.sessions_refused.snapshot(),
@@ -1031,9 +1035,9 @@ impl Message {
 /// by [`Registry::snapshot`].
 ///
 /// Every counter is summed across all broadcasts the registry is tracking and
-/// split by tier and role, plus per-tier connected-session presence. One entry
-/// per tier that recorded any traffic or session, keyed by the tier's label (so
-/// an idle tier is simply absent). Intended for a scrape / `/metrics`-style
+/// split by tier and role, plus per-tier connected-session presence. Full registries
+/// include tiers that recorded traffic or sessions. Aggregate registries always
+/// include the default tier, even when idle. Intended for a scrape / `/metrics`-style
 /// endpoint where per-broadcast cardinality is unwanted; use
 /// [`Registry::report`] for the per-broadcast breakdown. A disabled registry
 /// yields no rows.
@@ -1279,6 +1283,7 @@ struct Aggregate {
 }
 
 /// State shared by every clone of a [`Registry`].
+#[derive(Default)]
 struct Shared {
 	/// Completed entries folded by tier before pruning. Lock before either map
 	/// so a snapshot sees each entry either here or live, never both or neither.
@@ -1335,32 +1340,22 @@ struct TierCounters {
 impl Registry {
 	/// Build an enabled registry from `config`.
 	pub fn new(config: Config) -> Self {
-		let Config {
-			exclude,
-			exclude_rooted,
-			tracks,
-		} = config;
+		Self::with_storage(config, Storage::Full(Arc::default()))
+	}
+
+	fn with_storage(config: Config, storage: Storage) -> Self {
 		Self {
-			exclude,
-			exclude_rooted,
-			tracks,
-			storage: Storage::Full(Arc::new(Shared {
-				retired: Lock::default(),
-				outcomes: Default::default(),
-				entries: Lock::default(),
-				sessions: Default::default(),
-				wire: Lock::default(),
-			})),
+			exclude: config.exclude,
+			exclude_rooted: config.exclude_rooted,
+			tracks: config.tracks,
+			storage,
 		}
 	}
 
 	/// Collect node totals under the default tier without retaining path, label or tier history.
 	/// Only live sessions and their meters need storage. No publisher or periodic drain is required.
-	pub fn aggregate() -> Self {
-		Self {
-			storage: Storage::Aggregate(Arc::default()),
-			..Self::disabled()
-		}
+	pub fn aggregate(config: Config) -> Self {
+		Self::with_storage(config, Storage::Aggregate(Arc::default()))
 	}
 
 	fn full(&self) -> Option<&Arc<Shared>> {
@@ -1437,11 +1432,9 @@ impl Registry {
 	/// The counters for `path`, as a session scoped to `root` counts it.
 	fn entry(&self, path: impl Into<Path>, root: &Path, tier: &Tier) -> Option<Arc<TierCounters>> {
 		// A disabled registry never allocates state.
-		let shared = match &self.storage {
-			Storage::Disabled => return None,
-			Storage::Aggregate(total) => return Some(total.traffic.clone()),
-			Storage::Full(shared) => shared,
-		};
+		if !self.is_enabled() {
+			return None;
+		}
 		let path: Path = path.into();
 		// Skip excluded paths (our own stats broadcasts and any sibling category
 		// under the same prefix) so serving a stats broadcast doesn't generate
@@ -1455,6 +1448,11 @@ impl Registry {
 		{
 			return None;
 		}
+		let shared = match &self.storage {
+			Storage::Disabled => return None,
+			Storage::Aggregate(total) => return Some(total.traffic.clone()),
+			Storage::Full(shared) => shared,
+		};
 		let entry = shared
 			.entries
 			.lock()
@@ -2021,10 +2019,16 @@ struct SessionTraffic {
 }
 
 impl SessionTraffic {
-	fn request_bytes(&self, bump: impl FnOnce(&mut Payload)) {
-		let current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
-		if let Some(row) = &current.presence {
-			bump(&mut row.bytes().folded);
+	fn record(&self, bump: impl FnOnce(&PayloadCounters)) {
+		if let Some(payload) = &self.payload {
+			bump(payload);
+		} else {
+			// Only this request can retag its meters. Other requests and scrapes
+			// share the atomics, never this lock.
+			let current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+			if let Some(row) = &current.presence {
+				bump(&row.request_payload);
+			}
 		}
 	}
 }
@@ -2716,18 +2720,13 @@ impl Meter {
 	/// Count `n` payload bytes the session sent or received.
 	fn session_bytes(&self, n: u64) {
 		if let Some(account) = &self.account {
-			if let Some(payload) = &account.traffic.payload {
+			account.traffic.record(|payload| {
 				match self.side {
 					Side::Publisher => &payload.sent,
 					Side::Subscriber => &payload.received,
 				}
 				.fetch_add(n, Ordering::Relaxed);
-			} else {
-				account.traffic.request_bytes(|p| match self.side {
-					Side::Publisher => p.sent += n,
-					Side::Subscriber => p.received += n,
-				});
-			}
+			});
 		}
 	}
 
@@ -2739,11 +2738,9 @@ impl Meter {
 		if let Some(account) = &self.account
 			&& account.traffic.wired.load(Ordering::Relaxed)
 		{
-			if let Some(payload) = &account.traffic.payload {
+			account.traffic.record(|payload| {
 				payload.transmitted.fetch_add(n, Ordering::Relaxed);
-			} else {
-				account.traffic.request_bytes(|p| p.transmitted += n);
-			}
+			});
 		}
 	}
 }

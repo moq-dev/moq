@@ -2,7 +2,7 @@
 
 ## Goal
 
-Operators can discover the private metrics mode introduced in [the relay change](https://github.com/moq-dev/moq/pull/11832).
+The maintainer verifies on a live relay and promotes the aggregate metrics mode introduced in [the relay change](https://github.com/moq-dev/moq/pull/11832).
 
 ## Plan
 

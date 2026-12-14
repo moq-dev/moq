@@ -54,7 +54,7 @@ pub struct Config {
 	)]
 	pub enabled: bool,
 
-	/// Top-level path under which stats broadcasts are published. Defaults
+	/// Stats broadcast prefix, excluded from media totals in both collection modes. Defaults
 	/// to `.stats`. Future stats categories (e.g. host-level node stats)
 	/// will share the same prefix.
 	#[usage(
@@ -154,6 +154,9 @@ impl Config {
 	/// Run by both `Config::resolve` and [`Cluster::new`](crate::cluster::Cluster::new),
 	/// which embedders call directly.
 	pub(crate) fn check(&self, cluster: &crate::cluster::Config) -> anyhow::Result<()> {
+		if self.mode() != Mode::Off {
+			self.prefix()?;
+		}
 		if self.mode() != Mode::Full {
 			anyhow::ensure!(
 				!self.enabled,
@@ -165,8 +168,6 @@ impl Config {
 			);
 			return Ok(());
 		}
-		// Stats exclude their own reads by prefix, and a prefix refuses `*`.
-		self.prefix.parse::<moq_net::Prefix>().context("invalid stats.prefix")?;
 		// A malformed node was set, so it gets its own error rather than the missing-flag one.
 		let node = self
 			.node
@@ -182,6 +183,12 @@ impl Config {
 			"Publishing stats on a clustered relay requires --stats-node, so each node publishes its own stats"
 		);
 		Ok(())
+	}
+
+	fn prefix(&self) -> anyhow::Result<moq_net::Prefix> {
+		let prefix: moq_net::Prefix = self.prefix.parse().context("invalid stats.prefix")?;
+		anyhow::ensure!(!prefix.is_empty(), "stats.prefix must not be empty");
+		Ok(prefix)
 	}
 
 	/// The prefix stats publish under, reserved for the relay's own publisher, and
@@ -207,17 +214,18 @@ impl Config {
 		&self,
 		origin: origin::Producer,
 	) -> anyhow::Result<(moq_stats::Producer, Option<moq_stats::Publisher>)> {
-		match self.mode() {
-			Mode::Off => return Ok((moq_stats::Producer::disabled(), None)),
-			Mode::Aggregate => {
-				return Ok((
-					moq_stats::Producer::from_registry(moq_net::stats::Registry::aggregate()),
-					None,
-				));
-			}
-			Mode::Full => {}
+		if self.mode() == Mode::Off {
+			return Ok((moq_stats::Producer::disabled(), None));
 		}
-		let prefix: moq_net::Prefix = self.prefix.parse().context("invalid stats.prefix")?;
+		let prefix = self.prefix()?;
+		if self.mode() == Mode::Aggregate {
+			// Other nodes may publish stats even when this node only collects them.
+			let config = moq_net::stats::Config::new().with_exclude(prefix);
+			return Ok((
+				moq_stats::Producer::from_registry(moq_net::stats::Registry::aggregate(config)),
+				None,
+			));
+		}
 		let interval = self.interval();
 		// Checked here too, so the error names the config key.
 		anyhow::ensure!(

@@ -55,8 +55,9 @@ groups, announces, subscriptions, and viewers split by `tier` and `role`;
 requests and sessions by `tier`; and accept-loop counters per TCP listener. Payload counters accumulate for the
 node's lifetime and leave out the stats feed's own traffic. Every counter fed by
 sessions and requests, through the wire and control bytes below, counts only
-while [stats](/bin/relay/config#stats) are enabled. Host CPU and memory belong
-to a node exporter.
+when [stats](/bin/relay/config#stats) are collected. Aggregate mode combines
+all tiers under `tier=""`. Full mode keeps tiers separate. Host CPU and memory
+belong to a node exporter.
 
 `moq_relay_inflated_bytes_total` counts the bytes the relay inflated from
 [compressed tracks](/concept/compression) for readers that cannot carry

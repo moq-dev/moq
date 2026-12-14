@@ -43,7 +43,7 @@ pub(crate) struct Refusals {
 impl Default for Refusals {
 	fn default() -> Self {
 		Self {
-			registry: Registry::aggregate(),
+			registry: Registry::aggregate(Default::default()),
 		}
 	}
 }

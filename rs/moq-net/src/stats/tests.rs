@@ -1589,7 +1589,7 @@ async fn announced_holds_the_start_while_any_guard_does() {
 
 #[test]
 fn aggregate_reclaims_churn_without_a_scrape() {
-	let registry = Registry::aggregate();
+	let registry = Registry::aggregate(Config::new().with_exclude(".stats".parse().unwrap()));
 	let Storage::Aggregate(total) = &registry.storage else {
 		unreachable!()
 	};
@@ -1601,6 +1601,7 @@ fn aggregate_reclaims_churn_without_a_scrape() {
 		let info = || SessionInfo::new(path.clone()).with_root(path.clone());
 		let session = handle.session(info());
 		let wire = session.wire(counters(3, 4));
+		session.egress(Path::from_static(".stats/node/peer")).meter().bytes(13);
 		session.route_changed(2);
 		session.control(Message::Session, 5, false);
 		session.retag(Tier::default(), Path::empty());
