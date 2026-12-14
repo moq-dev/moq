@@ -454,8 +454,17 @@ impl TrackState {
 			.insert(key, start);
 	}
 
-	/// Take group `key` out of the cache, raising the eviction watermark to its start.
+	/// Remove a group without keeping its successor clock in a departure record.
 	pub(super) fn uncache(&mut self, key: u64) -> Option<Slot> {
+		let slot = self.take_slot(key)?;
+		if slot.succeeds() {
+			self.cache.group_loosened(key);
+		}
+		Some(slot)
+	}
+
+	/// Take group `key` out of the cache, raising the eviction watermark to its start.
+	fn take_slot(&mut self, key: u64) -> Option<Slot> {
 		// Judged while the slot still shows whether a copy of it finished.
 		self.retire_cut();
 		let slot = self.remove_slot(key)?;
@@ -527,7 +536,7 @@ impl TrackState {
 	/// [`Self::uncache`] a servable group without failing it, recording it for the readers that
 	/// judged it cached to judge again: a reader holding it reads on.
 	fn let_go(&mut self, key: u64) -> Slot {
-		let slot = self.uncache(key).expect("a cached group");
+		let slot = self.take_slot(key).expect("a cached group");
 		self.depart(key, &slot);
 		if let Some(end) = slot.end()
 			&& let Some(from) = key.checked_add(1)
@@ -618,6 +627,10 @@ impl TrackState {
 	/// start known among them, since any higher frame bounds the groups below.
 	pub(super) fn depart(&mut self, key: u64, slot: &Slot) {
 		if !slot.is_shown() {
+			// A header starts the clock below it even when it leaves before its first frame.
+			if slot.succeeds() {
+				self.cache.group_loosened(key);
+			}
 			return;
 		}
 		if let Some(latest) = slot.group.latest()
@@ -2883,8 +2896,15 @@ impl TrackState {
 			}
 			self.bill_lost();
 		}
+		let cache = self.cache.clone();
 		let c = self.cache_state_mut();
-		c.lookup.retain(|_, slot| slot.copies().any(group::Handle::is_finished));
+		c.lookup.retain(|&key, slot| {
+			let keep = slot.copies().any(group::Handle::is_finished);
+			if !keep && slot.succeeds() {
+				cache.group_loosened(key);
+			}
+			keep
+		});
 		let lookup = &c.lookup;
 		c.visible.retain(|key| lookup.contains_key(key));
 		c.bounds
@@ -3208,6 +3228,9 @@ impl TrackState {
 			if let Feed::Live { first, .. } = &mut self.cache_state_mut().upstream.feed {
 				first.get_or_insert(key);
 			}
+			if self.cache_state().newest_produced.is_some_and(|newest| key <= newest) {
+				self.cache.group_loosened(key);
+			}
 			self.cache_state_mut().newest_produced = self.cache_state().newest_produced.max(Some(key));
 		}
 		if self.protects(key) {
@@ -3257,6 +3280,9 @@ impl TrackState {
 				head: None,
 			},
 		);
+		if !visible && replaced.as_ref().is_some_and(|slot| slot.visible) {
+			self.cache.group_loosened(key);
+		}
 		match visible {
 			true => {
 				// Held again, so it is no longer gone.
@@ -4962,7 +4988,9 @@ impl TrackState {
 					true => group.handle().cache_promote(),
 					false => group.handle().cache_demote(),
 				}
-				if let Some(head) = slot.head.replace(Box::new(group.handle())) {
+				let head = slot.head.replace(Box::new(group.handle()));
+				self.cache.group_loosened(key);
+				if let Some(head) = head {
 					head.cache_leave_edge();
 					// Detached, nothing would clear its marks later.
 					for mark in cache::Mark::ALL {

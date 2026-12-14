@@ -1064,6 +1064,11 @@ mod flight;
 mod ordered;
 mod producer;
 mod production;
+#[cfg_attr(
+	not(feature = "async"),
+	expect(dead_code, reason = "only ranked reads consult the memo")
+)]
+mod proven;
 mod slot;
 mod state;
 mod subscriber;
@@ -1074,6 +1079,9 @@ use drops::Drops;
 pub(super) use drops::MAX_FINAL_RUNS;
 use eviction::Eviction;
 use production::Production;
+#[cfg(feature = "async")]
+use proven::Basis;
+use proven::Proven;
 use upstream::Upstream;
 
 pub use consumer::{Consumer, Fetching, Resolving, Subscribing};
@@ -1108,7 +1116,7 @@ use producer::{
 pub use producer::{Demand, Finished, Producer, Requests};
 pub(super) use producer::{DemandState, TrackWeak};
 #[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
-pub(crate) use producer::{EdgesBench, JoinBench};
+pub(crate) use producer::{EdgesBench, JoinBench, RankedBench};
 pub(super) use slot::{BORN_OVERHEAD, CACHE_OVERHEAD, RUN_OVERHEAD};
 use slot::{Lent, Slot, reached};
 pub use subscriber::{Control, Refreshing, Request, Subscriber};
