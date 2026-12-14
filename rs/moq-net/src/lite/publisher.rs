@@ -5558,7 +5558,8 @@ impl TrackRun {
 			if admit == Admit::Best {
 				self.gave_way = false;
 			}
-			if self.cursor.examined() || forwarded {
+			let reranked = self.cursor.take_rerank();
+			if reranked || forwarded {
 				return Poll::Ready(Ok(ControlFlow::Continue(())));
 			}
 		}
@@ -5637,7 +5638,7 @@ impl TrackRun {
 					}
 				}
 				Recv::Finished => {
-					let reranked = self.cursor.examined();
+					let reranked = self.cursor.take_rerank();
 					// A group waiting for credit is still in flight too. One whose open this pass
 					// skipped to re-rank it gets that open now, since nothing is left to outrank it.
 					if !self.children.is_empty() || self.opening.is_some() {

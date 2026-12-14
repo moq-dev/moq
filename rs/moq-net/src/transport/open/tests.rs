@@ -439,3 +439,28 @@ fn failed_reset_does_not_spend_the_opens_claim() {
 	room.confirmed();
 	assert_eq!(line.resets, 1);
 }
+
+/// An executor can drop a task after catching a transport panic. Even a newly joined
+/// head must still give up its place and let the displaced open ask for credit.
+#[test]
+fn unwinding_a_transport_poll_releases_the_head() {
+	let lines = Arc::new(Lines::default());
+	let credit = Mutex::new(Credit::default());
+	let mut next = Opener::new(1);
+	assert!(!next.poll(&lines, &credit));
+	let mut head = Open::default();
+	let options = SendOptions {
+		group: None,
+		priority: 2,
+	};
+	let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		head.poll::<(), ()>(&lines, Dir::Uni, &kio::Waiter::noop(), &options, |_| {
+			panic!("transport")
+		})
+	}));
+	assert!(result.is_err());
+	drop(head);
+	assert!(next.woken());
+	credit.lock().unwrap().grant(1);
+	assert!(next.poll(&lines, &credit));
+}

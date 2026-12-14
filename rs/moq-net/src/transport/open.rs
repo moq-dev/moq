@@ -240,10 +240,6 @@ impl StateMachine {
 		}
 	}
 
-	fn pending(&mut self, place: Option<Key>, rank: Rank) -> Key {
-		place.unwrap_or_else(|| self.line.join(rank))
-	}
-
 	/// Complete, fail or cancel. Return the next open to wake, if any.
 	fn leave(&mut self, place: Option<Key>, opened: bool) -> Option<Key> {
 		if opened {
@@ -417,29 +413,37 @@ impl Open {
 			debug_assert!(Arc::ptr_eq(&owner, lines) && direction == dir);
 			key
 		});
-		let key = match driver.state.request(place, rank) {
-			Request::Ask(place) => match open(waiter) {
-				Poll::Ready(result) => {
+		let request = driver.state.request(place, rank);
+		let mut register = |driver: &mut Driver, key: Key| {
+			self.place = Some((lines.clone(), dir, key));
+			driver.waiters.entry(key.arrival).or_default().register(waiter);
+		};
+		match request {
+			Request::Ask(place) => {
+				// A transport can unwind. Give Drop ownership before calling it so a
+				// cancelled task cannot strand an unowned head in the shared queue.
+				if let Some(key) = place {
+					register(&mut driver, key);
+				}
+				if let Poll::Ready(result) = open(waiter) {
+					self.place = None;
 					driver.leave(place, result.is_ok());
 					if let (Ok(_), Some(group)) = (&result, options.group) {
 						group.take_turn(lines.next_turn());
 					}
 					return Poll::Ready(result);
 				}
-				Poll::Pending => {
-					if place.is_none() {
-						Driver::start(lines);
-					}
-					driver.state.pending(place, rank)
+				if place.is_none() {
+					Driver::start(lines);
+					let key = driver.state.line.join(rank);
+					register(&mut driver, key);
 				}
-			},
-			Request::Wait { key, wake } => {
-				driver.wake(wake);
-				key
 			}
-		};
-		self.place = Some((lines.clone(), dir, key));
-		driver.waiters.entry(key.arrival).or_default().register(waiter);
+			Request::Wait { key, wake } => {
+				register(&mut driver, key);
+				driver.wake(wake);
+			}
+		}
 		if dir == Dir::Uni {
 			lines.make_room(&mut driver.state.line);
 		}

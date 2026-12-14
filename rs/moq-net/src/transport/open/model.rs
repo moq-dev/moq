@@ -153,7 +153,7 @@ impl<const S: usize, const G: usize> World<S, G> {
 			}
 			Request::Ask(place) => {
 				self.subs[s].asked = true;
-				self.state.pending(place, rank)
+				place.unwrap_or_else(|| self.state.line.join(rank))
 			}
 			Request::Wait { key, wake } => {
 				self.wake(wake);
@@ -217,7 +217,7 @@ impl<const S: usize, const G: usize> World<S, G> {
 				.filter(|&j| self.rank(s, j) > rank),
 		};
 		let Some(k) = next else {
-			self.subs[s].cursor.examined();
+			self.subs[s].cursor.take_rerank();
 			if *self == before {
 				self.subs[s].awake = false;
 			}

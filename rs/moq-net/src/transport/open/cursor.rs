@@ -15,9 +15,13 @@ pub(crate) enum Cursor {
 /// Which groups a run's cursor may hand out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Admit {
+	/// The waiting group can make room. Leave the backlog cached.
 	None,
+	/// Use the subscription's normal group order.
 	All,
+	/// Refill by rank after a give-back or when policies differ between ranges.
 	Best,
+	/// Take the best cached group only if it outranks the stuck open.
 	Above(track::Rank),
 }
 
@@ -46,13 +50,13 @@ impl Cursor {
 	}
 
 	/// A completed pass after a rank change must immediately retry the open.
-	pub(crate) fn examined(&mut self) -> bool {
+	pub(crate) fn take_rerank(&mut self) -> bool {
 		std::mem::take(self) == Self::Rerank
 	}
 
 	/// On taking a group, give back the old one before installing its replacement.
 	pub(crate) fn take<T>(&mut self, waiting: &mut Option<T>) -> Option<T> {
-		self.examined();
+		self.take_rerank();
 		waiting.take()
 	}
 }
