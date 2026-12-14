@@ -10,7 +10,7 @@ use moq_net::{Timescale, Timestamp, group, track};
 use object_store::ObjectStore;
 
 use super::Shared;
-use super::index::{self, Index, Start};
+use super::index::{Index, Start};
 use crate::layout::{At, End, Entry, Frame, Object, SkipSet};
 use crate::{Error, Info, Result};
 
@@ -303,7 +303,7 @@ impl Live {
 }
 
 /// How the keys of a hole, a run the archive holds no group for, read.
-enum Hole {
+pub(super) enum Hole {
 	/// Every object bounding it is version 3, which records each skip the source declared: the
 	/// recorded runs read as skipped, and the rest, which the source never said it skipped, as
 	/// not found.
@@ -321,7 +321,12 @@ impl Hole {
 	/// with the track's skip-only runs `index` holds, which also keeps the keys read as not found
 	/// for a record listed later to turn skipped. A hole below the oldest stored object has no
 	/// `lower`, and one past the newest, up to the end, has no `upper`.
-	fn new(range: ops::Range<u64>, lower: Option<&Object>, upper: Option<&Object>, index: &mut Index) -> Self {
+	pub(super) fn new(
+		range: ops::Range<u64>,
+		lower: Option<&Object>,
+		upper: Option<&Object>,
+		index: &mut Index,
+	) -> Self {
 		let bounds = [lower, upper];
 		let recorded =
 			bounds.iter().any(Option::is_some) && bounds.iter().flatten().all(|object| object.skips.is_some());
@@ -517,16 +522,14 @@ async fn load<S: ObjectStore>(
 	path: &object_store::path::Path,
 	timed: bool,
 ) -> std::result::Result<Arc<Object>, Read> {
-	let err = match super::object(shared, path, start, timed).await {
-		Ok(object) => return Ok(object),
-		Err(err) => err,
-	};
-	match index::pruned(shared.store.inner(), index, start).await {
-		Ok(true) => return Err(Read::Missing),
-		Ok(false) => tracing::warn!(%path, %err, "archived object is unavailable"),
-		Err(list) => tracing::warn!(%path, %err, %list, "archived object is unavailable to read or list"),
+	match super::object(shared, index, path, start, timed).await {
+		Ok(Some(object)) => Ok(object),
+		Ok(None) => Err(Read::Missing),
+		Err(err) => {
+			tracing::warn!(%path, %err, "archived object is unavailable");
+			Err(Read::Failed)
+		}
 	}
-	Err(Read::Failed)
 }
 
 /// Answer `fill`'s `key` with group `sequence` from the objects holding it, drop the run of

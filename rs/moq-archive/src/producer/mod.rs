@@ -28,6 +28,8 @@
 //! # }
 //! ```
 
+#[cfg(test)]
+mod model;
 mod resume;
 mod track;
 
@@ -72,7 +74,8 @@ pub struct Config {
 	///
 	/// For stores without conditional create, such as Backblaze B2, which refuses
 	/// `If-None-Match: *`. The promise covers every other process, including an earlier run on the
-	/// same prefix: every PUT it issued must have settled, so use a fresh prefix when one's outcome
+	/// same prefix: every PUT it issued must have settled and be visible to LIST on restart,
+	/// so use a fresh prefix when one's outcome
 	/// is unknown. It also needs a store that keeps keys differing only in case apart. A second
 	/// writer is then not detected as [`Error::Conflict`], and may silently replace objects. Off by
 	/// default.
@@ -395,12 +398,12 @@ impl<S: ObjectStore> Producer<S> {
 				continue;
 			};
 			holds = true;
-			match (finished, track.end.is_some()) {
+			match seal(finished, track.end) {
 				// An end an earlier run stored stays as it is.
-				(_, true) => {}
+				Seal::Preserve => {}
 				// The host declared the archive done, so a track that may have dropped mid-run ends
 				// where it stopped, as a recorder that never ran leaves it.
-				(true, false) => {
+				Seal::Finish => {
 					let queue = kio::Queue::new();
 					queue.close();
 					let recorded =
@@ -409,7 +412,7 @@ impl<S: ObjectStore> Producer<S> {
 				}
 				// A stored track never listed again may still grow: without an `end`, it may have
 				// dropped or its recorder may have stopped mid-run.
-				(false, false) => complete = false,
+				Seal::Wait => complete = false,
 			}
 		}
 
@@ -418,13 +421,12 @@ impl<S: ObjectStore> Producer<S> {
 			return Ok(());
 		}
 		for (name, track) in &held {
-			let end = match finished {
-				true => Some(track.end.unwrap_or(End::Finish(track.reached.into()))),
-				false => track.end,
-			};
-			if let Some(end) = end {
+			if let Some((end, mode)) = track.marker(finished, &shared.config) {
 				let path = push(&layout::track_dir(store.prefix(), name)?, layout::TRACK_END)?;
-				store.inner().put(&path, PutPayload::from(end.encode()?)).await?;
+				store
+					.inner()
+					.put_opts(&path, PutPayload::from(end.encode()?), mode.into())
+					.await?;
 			}
 		}
 		if complete {
@@ -432,6 +434,33 @@ impl<S: ObjectStore> Producer<S> {
 			store.inner().put(&path, PutPayload::new()).await?;
 		}
 		Ok(())
+	}
+}
+
+impl Held {
+	fn marker(&self, finished: bool, config: &Config) -> Option<(End, PutMode)> {
+		match self.end {
+			Some(end) => Some((end, PutMode::Overwrite)),
+			// A stale resume listing can hide a durable end. Conditional creation
+			// protects it from a position inferred from only the visible media.
+			None if finished => Some((End::Finish(self.reached.into()), config.put_mode())),
+			None => None,
+		}
+	}
+}
+
+/// What a restart owes a stored track that the source did not continue.
+enum Seal {
+	Preserve,
+	Finish,
+	Wait,
+}
+
+fn seal(finished: bool, end: Option<End>) -> Seal {
+	match end {
+		Some(_) => Seal::Preserve,
+		None if finished => Seal::Finish,
+		None => Seal::Wait,
 	}
 }
 

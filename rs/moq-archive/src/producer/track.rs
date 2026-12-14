@@ -119,6 +119,10 @@ struct SupersededMedia {
 	path: Path,
 }
 
+pub(super) fn superseded(seq: u64, next_skip: u64) -> bool {
+	seq + 1 < next_skip
+}
+
 struct RetainedSkip {
 	seq: u64,
 	/// Highest skipped key in this record (`run.end - 1` of its last run).
@@ -884,7 +888,7 @@ impl<S: ObjectStore> Track<S> {
 		let skip = self
 			.retained_skips
 			.iter()
-			.filter(|skip| skip.seq + 1 < self.next_skip)
+			.filter(|skip| superseded(skip.seq, self.next_skip))
 			.filter_map(|skip| skip.superseded_at)
 			.map(|at| at.saturating_add(dvr.window).saturating_add(dvr.grace))
 			.min();
@@ -916,7 +920,7 @@ impl<S: ObjectStore> Track<S> {
 		let next_skip = self.next_skip;
 		let mut i = 0;
 		while i < self.retained_skips.len() {
-			let due = self.retained_skips[i].seq + 1 < next_skip
+			let due = superseded(self.retained_skips[i].seq, next_skip)
 				&& self.retained_skips[i]
 					.superseded_at
 					.is_some_and(|at| at.saturating_add(retention) <= now);

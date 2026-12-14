@@ -343,6 +343,11 @@ impl<S: ObjectStore> Consumer<S> {
 	}
 }
 
+/// A track marker can be revoked on continuation until the broadcast seals.
+pub(crate) fn replay_end<T>(sealed: bool, marker: Option<T>) -> Option<T> {
+	marker.filter(|_| sealed)
+}
+
 /// List the prefix for added tracks and `.end`, then each track after its newest key, and GET
 /// what each track's live feed takes next. `expired` names the tracks already confirmed to have
 /// lost their `.info`.
@@ -415,14 +420,18 @@ async fn refresh<S: ObjectStore>(
 				let Some((start, path)) = track.index.lock().unwrap().newest() else {
 					continue;
 				};
-				let newest = object(&shared, &path, start, timed).await?;
+				let Some(newest) = object(&shared, &track.index, &path, start, timed).await? else {
+					continue;
+				};
 				let sequence = newest.entries.last().ok_or(Error::Empty)?.sequence;
 				(track.index.lock().unwrap().holding(sequence, 0).0, sequence)
 			}
 		};
 		let mut fetched = Vec::with_capacity(objects.len());
 		for (start, path) in objects {
-			fetched.push(object(&shared, &path, start, timed).await?);
+			if let Some(object) = object(&shared, &track.index, &path, start, timed).await? {
+				fetched.push(object);
+			}
 		}
 		if !fetched.is_empty() {
 			refreshed.pushes.push((track.name, fetched, from));
@@ -433,8 +442,15 @@ async fn refresh<S: ObjectStore>(
 }
 
 /// The object at `path`, from the cache or one GET, checked against the key it is listed under.
-async fn object<S: ObjectStore>(shared: &Shared<S>, path: &Path, start: Start, timed: bool) -> Result<Arc<Object>> {
-	shared
+/// Only a confirming listing turns an unavailable object into a retention gap.
+async fn object<S: ObjectStore>(
+	shared: &Shared<S>,
+	index: &Mutex<Index>,
+	path: &Path,
+	start: Start,
+	timed: bool,
+) -> Result<Option<Arc<Object>>> {
+	let result = shared
 		.cache
 		.get_or_insert_async(path, async {
 			let bytes = shared.store.inner().get(path).await?.bytes().await?;
@@ -445,7 +461,17 @@ async fn object<S: ObjectStore>(shared: &Shared<S>, path: &Path, start: Start, t
 			}
 			Ok(Arc::new(object))
 		})
-		.await
+		.await;
+	match result {
+		Ok(object) => Ok(Some(object)),
+		Err(err) => {
+			if index::pruned(shared.store.inner(), index, start).await? {
+				Ok(None)
+			} else {
+				Err(err)
+			}
+		}
+	}
 }
 
 /// Adapt a boxed future into a [`kio::Tasks`] task.

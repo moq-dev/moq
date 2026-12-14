@@ -2266,3 +2266,109 @@ async fn a_finished_replay_settles_past_a_dropped_newest_group() {
 		);
 	}
 }
+
+#[tokio::test(start_paused = true)]
+async fn retention_racing_refresh_keeps_following() {
+	for started in [false, true] {
+		let archive = Archive::new();
+		archive.track("t", 0, false).await;
+		if started {
+			archive.object_v3("t", groups(&[0]), vec![]).await;
+		}
+		let broadcast = broadcast::Info::new().produce();
+		let mut consumer = Consumer::open(archive.store.clone(), broadcast.clone(), Config::default())
+			.await
+			.unwrap();
+		archive.object_v3("t", groups(&[1]), vec![]).await;
+		let gate = archive.store.inner().stall_gets("rec/t/");
+		let mut pending = Box::pin(refresh(
+			consumer.shared.clone(),
+			consumer.snapshots(),
+			HashSet::new(),
+			false,
+		));
+		assert!(futures::poll!(&mut pending).is_pending());
+		archive.prune("t", 1).await;
+		gate.add_permits(4);
+		consumer.apply(pending.await.unwrap()).unwrap();
+		archive.object_v3("t", groups(&[2]), vec![]).await;
+		archive.end("t", End::Finish(At { group: 3, frame: 0 })).await;
+		archive.complete().await;
+		let next = refresh(consumer.shared.clone(), consumer.snapshots(), HashSet::new(), false)
+			.await
+			.unwrap();
+		consumer.apply(next).unwrap();
+		assert_eq!(consumer.tracks["t"].index.lock().unwrap().newest().unwrap().0, (2, 0));
+		let _run = tokio::spawn(consumer.run());
+		assert_eq!(fetch(&broadcast, "t", 2).await.unwrap(), expected(false, 2, 0..1));
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_deletes_fail_until_confirmation_catches_up() {
+	for deny in [false, true] {
+		let archive = Archive::new();
+		archive.track("t", 0, false).await;
+		archive.object_v3("t", groups(&[0]), vec![]).await;
+		archive.skip_record("t", 0, std::iter::once(1..2).collect()).await;
+		let mock = archive.store.inner();
+		if deny {
+			mock.deny_missing();
+		}
+		let dir = archive.dir("t");
+		let skips = layout::track_skips_dir(archive.store.prefix(), "t").unwrap();
+		let index = Mutex::new(Index::new(dir.clone(), skips.clone(), &Info::new(0, None).unwrap()).unwrap());
+		index::refresh(mock, &index, false).await.unwrap();
+		mock.snapshot().await;
+		archive.prune("t", 0).await;
+		mock.delete(&crate::path::push(&dir, layout::TRACK_INFO).unwrap())
+			.await
+			.unwrap();
+		mock.delete(&crate::path::push(&skips, &layout::skip_name(0).unwrap()).unwrap())
+			.await
+			.unwrap();
+		assert!(
+			mock.list_with_delimiter(Some(archive.store.prefix()))
+				.await
+				.unwrap()
+				.common_prefixes
+				.contains(&dir)
+		);
+		assert!(index::info(mock, &dir, false).await.is_err());
+		assert!(index::refresh_skips(mock, &index).await.is_err());
+		assert!(!index::pruned(mock, &index, (0, 0)).await.unwrap());
+		assert_eq!(index.lock().unwrap().len(), 1);
+		mock.catch_up();
+		assert!(index::info(mock, &dir, false).await.unwrap().is_none());
+		assert!(index::refresh_skips(mock, &index).await.unwrap().is_empty());
+		assert!(index::pruned(mock, &index, (0, 0)).await.unwrap());
+		assert_eq!(index.lock().unwrap().len(), 0);
+		mock.fail_lists();
+		assert!(mock.list_with_delimiter(Some(archive.store.prefix())).await.is_err());
+		assert!(mock.take().contains(&Op::Delimiter("rec".into())));
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_relist_still_expires_skip_records() {
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	for seq in [0, 2] {
+		archive.object_v3("t", groups(&[seq]), vec![]).await;
+	}
+	archive.skip_record("t", 0, std::iter::once(1..2).collect()).await;
+	let mock = archive.store.inner();
+	let skips = layout::track_skips_dir(archive.store.prefix(), "t").unwrap();
+	let index = Mutex::new(Index::new(archive.dir("t"), skips.clone(), &Info::new(0, None).unwrap()).unwrap());
+	index::refresh(mock, &index, false).await.unwrap();
+	index::refresh_skips(mock, &index).await.unwrap();
+	archive.prune("t", 2).await;
+	mock.delete(&crate::path::push(&skips, &layout::skip_name(0).unwrap()).unwrap())
+		.await
+		.unwrap();
+	mock.stall_offset(crate::path::push(&archive.dir("t"), layout::TRACK_INFO).unwrap());
+	assert!(index::pruned(mock, &index, (2, 0)).now_or_never().is_none());
+	assert_eq!(index.lock().unwrap().len(), 1);
+	index::refresh_skips(mock, &index).await.unwrap();
+	assert!(index.lock().unwrap().skips.is_empty());
+}

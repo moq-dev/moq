@@ -106,9 +106,7 @@ pub(super) async fn load<S: ObjectStore>(store: &Store<S>, dvr: bool) -> Result<
 		}
 		for (name, mut records) in by_track {
 			records.sort();
-			let next_skip = records
-				.last()
-				.map_or(Ok(0), |(seq, _)| seq.checked_add(1).ok_or(Error::Overflow))?;
+			let next_skip = next_skip(&records)?;
 			match tracks.get_mut(&name) {
 				Some(Resumed::Held(track)) => {
 					track.next_skip = next_skip;
@@ -140,6 +138,35 @@ pub(super) async fn load<S: ObjectStore>(store: &Store<S>, dvr: bool) -> Result<
 	}
 
 	Ok(Some(tracks))
+}
+
+pub(super) fn next_skip(records: &[(u64, Path)]) -> Result<u64> {
+	records
+		.last()
+		.map_or(Ok(0), |(seq, _)| seq.checked_add(1).ok_or(Error::Overflow))
+}
+
+/// Classify the listed keys before reading media. Without metadata, even an
+/// undecodable stale end must not prevent recovery of an otherwise empty track.
+pub(super) fn classify(info_path: Path, info: Option<(Info, Bytes)>, media: bool, stored_end: bool) -> Resumed {
+	match info {
+		None if media => Resumed::Expired(info_path),
+		None => Resumed::Gone {
+			stored_end,
+			next_skip: 0,
+		},
+		Some((info, info_bytes)) => Resumed::Held(Stored {
+			info,
+			info_bytes,
+			superseded: Vec::new(),
+			newest: Vec::new(),
+			skips: Vec::new(),
+			next: None,
+			flushed_high: None,
+			next_skip: 0,
+			end: None,
+		}),
+	}
 }
 
 async fn load_track<S: ObjectStore>(store: &Store<S>, dir: &Path) -> Result<Resumed> {
@@ -174,25 +201,19 @@ async fn load_track<S: ObjectStore>(store: &Store<S>, dir: &Path) -> Result<Resu
 			Name::Object(start) => objects.push((start, entry.location)),
 		}
 	}
-	let Some((info, info_bytes)) = info else {
-		return Ok(match objects.is_empty() {
-			true => Resumed::Gone {
-				stored_end: end_path.is_some(),
-				next_skip: 0,
-			},
-			false => Resumed::Expired(info_path),
-		});
+	let resumed = classify(info_path, info, !objects.is_empty(), end_path.is_some());
+	let Resumed::Held(mut track) = resumed else {
+		return Ok(resumed);
 	};
-	let timed = info.timescale.is_some();
-	let end = match end_path {
+	let timed = track.info.timescale.is_some();
+	track.end = match end_path {
 		Some(path) => Some(End::decode(&store.inner().get(&path).await?.bytes().await?)?),
 		None => None,
 	};
 	objects.sort();
 
 	let mut retained = 0;
-	let mut flushed_high = None;
-	let next = match objects.last() {
+	track.next = match objects.last() {
 		Some((start, path)) => {
 			let object = Object::decode(store.inner().get(path).await?.bytes().await?, timed)?;
 			if object.start()? != *start {
@@ -200,23 +221,14 @@ async fn load_track<S: ObjectStore>(store: &Store<S>, dir: &Path) -> Result<Resu
 			}
 			// An end-only object is written immediately after the media it closes.
 			retained = if object.is_end_only() { 2 } else { 1 };
-			flushed_high = object.entries.last().map(|entry| entry.sequence);
+			track.flushed_high = object.entries.last().map(|entry| entry.sequence);
 			Some(object.next()?)
 		}
 		None => None,
 	};
 
 	let newest = objects.split_off(objects.len().saturating_sub(retained));
-	let superseded = objects.into_iter().map(|(start, path)| (start.group, path)).collect();
-	Ok(Resumed::Held(Stored {
-		info,
-		info_bytes,
-		superseded,
-		newest: newest.into_iter().map(|(_, path)| path).collect(),
-		skips: Vec::new(),
-		next,
-		flushed_high,
-		next_skip: 0,
-		end,
-	}))
+	track.superseded = objects.into_iter().map(|(start, path)| (start.group, path)).collect();
+	track.newest = newest.into_iter().map(|(_, path)| path).collect();
+	Ok(Resumed::Held(track))
 }
