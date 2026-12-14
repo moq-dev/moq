@@ -2,7 +2,6 @@ use super::*;
 
 #[tokio::test(start_paused = true)]
 async fn joins_at_the_latest_keyframe() {
-	let origin = produce_origin();
 	let broadcast = moq_net::broadcast::Info::new().produce();
 	let info = moq_net::track::Info::default()
 		.with_timescale(moq_net::Timescale::MILLI)
@@ -16,7 +15,13 @@ async fn joins_at_the_latest_keyframe() {
 			.unwrap();
 	}
 
-	let source = moq_mux::Source::new(origin.consume(), broadcast.consume());
-	let mut groups = subscribe_live(&source, None, "video").await.unwrap().ordered();
+	let mut groups = broadcast
+		.consume()
+		.track("video")
+		.unwrap()
+		.subscribe(live())
+		.await
+		.unwrap()
+		.ordered();
 	assert_eq!(groups.next_group().await.unwrap().unwrap().start, 50);
 }
