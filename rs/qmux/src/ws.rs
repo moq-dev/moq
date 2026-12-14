@@ -182,7 +182,7 @@ impl Client {
 	///
 	/// Establishment waits for the peer's transport parameters and fails with
 	/// [`Error::HandshakeTimeout`] if they never arrive. The socket limits each
-	/// message and frame to one record (one frame on draft-00).
+	/// message and frame to the larger of `config.max_record_size` and 16 KiB.
 	pub fn with_session_config(mut self, config: Config) -> Self {
 		self.session = config;
 		self
@@ -353,7 +353,7 @@ impl Server {
 	///
 	/// Establishment waits for the peer's transport parameters and fails with
 	/// [`Error::HandshakeTimeout`] if they never arrive. The socket limits each
-	/// message and frame to one record (one frame on draft-00).
+	/// message and frame to the larger of `config.max_record_size` and 16 KiB.
 	pub fn with_session_config(mut self, config: Config) -> Self {
 		self.session = config;
 		self
