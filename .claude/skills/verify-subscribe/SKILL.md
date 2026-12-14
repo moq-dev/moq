@@ -39,7 +39,7 @@ Follow `rs/moq-net/verify/README.md`. Replay accounting paths in `lite/publisher
 
 ### SubscribeAccounting.tla
 
-Sync commit: `bb2b7f8d4f98f9711d77673cb8e735b4fab16917`. Run `git log bb2b7f8d4f.. -- rs/moq-net/src/lite/publisher.rs rs/moq-net/src/lite/subscriber.rs rs/moq-net/src/tail.rs rs/moq-net/src/model/track.rs rs/moq-net/src/model/track rs/moq-net/src/model/record.rs rs/moq-net/src/model/group.rs rs/moq-net/src/transport/boxed.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
+Sync commit: `c0af53fd1a6cb49e5f54b5ab7a8c091c2f4c5c02`. Run `git log c0af53fd1a.. -- rs/moq-net/src/lite/publisher.rs rs/moq-net/src/lite/subscriber.rs rs/moq-net/src/tail.rs rs/moq-net/src/model/track.rs rs/moq-net/src/model/track rs/moq-net/src/model/record.rs rs/moq-net/src/model/group.rs rs/moq-net/src/transport/boxed.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
 
 | Code | Model |
 | --- | --- |

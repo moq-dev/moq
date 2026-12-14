@@ -430,3 +430,6 @@ mod timestamps {
 		assert!(matches!(consumer.poll_latest(&waiter), Poll::Ready(Ok(None))));
 	}
 }
+
+#[cfg(test)]
+mod rollover;
