@@ -193,7 +193,7 @@ case "$1" in
             --bench producer --bench archive_consumer --bench play_buffer --bench jitter --bench sync --bench decode_clock --bench ts_programs --bench ts_video \
             --bench admission --bench bus --bench batches --bench parameter_sets --bench sent_packets --bench demux --bench receive_bursts --bench ladder --bench fanout --bench tokio_connect --bench include \
             --bench crypto --bench frames --bench mux --bench dos \
-            --bench openh264
+            --bench openh264 --bench convert
         swole audio-capture -p moq-audio --features capture --bench capture
         ;;
     # qmux and moq-auth are selected by manifest, which swole finds in the base's worktree
