@@ -128,6 +128,7 @@ impl Skips {
 		waiter.register(&mut state.changed);
 		let found = match all {
 			true => clip(&state.runs, span),
+			false if *seen == state.changes.revision() => return RangeSet::new(),
 			false => (state.changes.since(*seen))
 				.map(|run| run.start.max(span.start)..run.end.min(span.end))
 				.filter(|run| !run.is_empty())

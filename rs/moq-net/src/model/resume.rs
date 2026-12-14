@@ -45,9 +45,9 @@
 //! former serving copy gave up and the reader had yet to report.
 //!
 //! A skip is the content's own, which every copy of the identity shares, so it outlives the copy
-//! that declared it: a reader keeps every skip of a copy it replaces or lets go of in the logical
-//! track's [`Skips`], which every reader reports and answers cache queries from, one joining
-//! later too.
+//! that declared it: the front keeps the outgoing copy's skips and readers add any later ones
+//! as they let go. Every reader reports and answers cache queries from the logical track's
+//! [`Skips`], one joining later too.
 
 use rangemap::{RangeMap, RangeSet};
 
@@ -72,11 +72,44 @@ use super::subscription::{
 use super::track::Failure;
 use crate::ledger;
 
+/// One cursor per generation, shared by the front, its readers and their backfills.
+/// Replaced copies keep the cursor until the last reader lets go, without a route history.
+#[derive(Default)]
+struct Harvest(Mutex<Harvested>);
+
+#[derive(Default)]
+struct Harvested {
+	below: u64,
+	seen: track::SkipsSeen,
+}
+
+impl Harvest {
+	fn keep(&self, track: &track::Consumer, skips: &Skips, below: u64, waiter: &kio::Waiter) {
+		let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+		let below = held.below.max(below);
+		// The first revision scan covers the whole prefix. A wider reader also needs older
+		// revisions in just the newly exposed span. Read it first so a racing skip is in
+		// that snapshot or the revision scan (possibly both).
+		let extra = (0 < held.below && held.below < below).then(|| track.skipped_in(held.below..below, waiter));
+		// Even at the latest revision, park each reader independently of who scanned first.
+		let mut runs = track.skips_since(&mut held.seen, below, waiter);
+		if let Some(extra) = extra {
+			runs.extend(extra);
+		}
+		if !runs.is_empty() {
+			skips.learn(&runs);
+		}
+		held.below = below;
+	}
+}
+
 /// What the front says about a logical track: the copy to read now, and how it ended.
 #[derive(Default)]
 struct Route {
 	/// Bumped whenever `copy` changes, so a reader can tell a replacement apart.
 	generation: u64,
+	/// Shared by every copy of this generation.
+	harvest: Arc<Harvest>,
 	/// The serving route's copy; `None` while nobody reads the track, between routes, or
 	/// once the front let go.
 	copy: Option<track::Consumer>,
@@ -134,6 +167,7 @@ enum Phase {
 	/// fetches still holding the track, so they move off a route that dies.
 	Finished {
 		last: (u64, Option<track::Consumer>),
+		harvest: Arc<Harvest>,
 		routed: bool,
 	},
 	/// The front failed the track for good.
@@ -369,13 +403,20 @@ impl Producer {
 		let mut outgoing = None;
 		if let Ok(mut route) = self.state.write() {
 			route.generation += 1;
-			outgoing = route.copy.replace(copy).or(route.parked.take());
+			let harvest = std::mem::take(&mut route.harvest);
+			outgoing = route
+				.copy
+				.replace(copy)
+				.or(route.parked.take())
+				.map(|track| (track, harvest));
 			route.spliced = stage;
 			if stage.is_some() && route.staged.as_ref().map(|(id, _)| *id) == stage {
 				route.staged = None;
 			}
 		}
-		self.keep_skips(outgoing);
+		if let Some((track, harvest)) = outgoing {
+			harvest.keep(&track, &self.skips, u64::MAX, &kio::Waiter::noop());
+		}
 		let readers = {
 			let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
 			readers.retain(|reader| reader.strong_count() > 0);
@@ -418,9 +459,7 @@ impl Producer {
 		self.keep_skips(parked);
 	}
 
-	/// Keep the skips `copy` declared, as the front lets go of it. The front does this for every
-	/// copy it serves, so a reader leaves the serving one to it. A reader may still hold a copy
-	/// let go of here, as a replaced one, and keeps what it declares later as it lets go too.
+	/// Keep even the skips a parked or released copy may lose before another reader comes.
 	fn keep_skips(&self, copy: Option<track::Consumer>) {
 		if let Some(copy) = copy {
 			self.skips.learn(&copy.skips());
@@ -447,6 +486,7 @@ impl Producer {
 			route.phase = match result {
 				Ok(()) => Phase::Finished {
 					last: (route.generation, route.copy.clone()),
+					harvest: route.harvest.clone(),
 					routed: !matches!(route.phase, Phase::Concluded),
 				},
 				Err(err) => Phase::Failed(err),
@@ -699,7 +739,6 @@ impl Consumer {
 				skips_seen: 0,
 				skips_view: None,
 				skips_queued: RangeSet::new(),
-				floor_skips: None,
 				declared: None,
 			})
 		});

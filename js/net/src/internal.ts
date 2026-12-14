@@ -663,7 +663,7 @@ export interface Within {
 /** Revision cursor for incremental skip reading across plain and nested front copies. */
 export interface SkipsSeenState {
 	revision: number;
-	copies?: WeakMap<Subscriber, SkipsSeenState>;
+	copies?: WeakMap<object, SkipsSeenState>;
 }
 
 /** Shared opt-in skip-run cursor passed from `Subscriber` into `ResumeSource.trySkipRun`. */
@@ -811,6 +811,8 @@ export interface Land {
  * buffer of its own. Implemented by `resume.ts`, the counterpart of the Rust `Inner::Resume`.
  */
 export interface ResumeSource {
+	/** Shared identity of the front's skip history across its subscribers. */
+	readonly route: object;
 	/** Observe a serving copy's abort, including delivery failures a resumable reader waits past. */
 	watchError(fn: (error: Error) => void): Dispose;
 	/** Ask the serving copy for a new group as `ask`, a request nobody withdraws. */
@@ -1587,6 +1589,8 @@ interface Hooks {
 	 * `track::Consumer::skipped_in`.
 	 */
 	skippedIn: (subscriber: Subscriber, start: bigint, end: bigint) => Run[];
+	/** The shared revision source, a plain track's drops or a nested front's route. */
+	skipSource: (subscriber: Subscriber) => object;
 	/**
 	 * The declared skip runs below `below` that changed since `seen`, advancing `seen`.
 	 * Mirrors the Rust `track::Consumer::skips_since`.

@@ -8634,6 +8634,101 @@ test("a lowered start waits on a route yet to serve", async () => {
 	expect(settled).toEqual([[1n, 2n]]);
 });
 
+function floorSwitch(nested = false) {
+	const front = new Front();
+	const source = (inner?: Front) => {
+		const broadcast = new BroadcastProducer();
+		defer(() => broadcast.close());
+		const track = copy(broadcast);
+		if (inner) {
+			defer(() => inner.consumer.close());
+			inner.serve(broadcast.consume());
+		}
+		return { ...track, serve: () => front.serve(inner?.consumer ?? broadcast.consume()) };
+	};
+	const a = source();
+	const b = source(nested ? new Front() : undefined);
+	const c = source();
+	defer(() => front.consumer.close());
+	const read = () => {
+		const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
+		defer(() => sub.close());
+		return sub;
+	};
+	a.serve();
+	a.write(0n);
+	a.write(6n);
+	b.write(6n);
+	return { a, b, c, read };
+}
+
+for (const nested of [false, true]) {
+	test(`floor skips wake the remaining reader on the live ${nested ? "nested" : "plain"} copy`, async () => {
+		const { b, read } = floorSwitch(nested);
+		const first = read();
+		const other = read();
+		await settle();
+		for (const reader of [first, other]) expect(drain(reader).sort()).toEqual([0n, 6n]);
+		b.serve();
+		await settle();
+		hooks.skipTrackGroups(b.producer, 1n, 3n);
+		for (const reader of [first, other])
+			expect(hooks.tryDrop(reader)).toMatchObject({ reason: "skip", start: 1n, end: 3n });
+		first.close();
+		await settle();
+		expect(hooks.tryDrop(other)).toBeUndefined();
+		let woke = false;
+		const dispose = hooks.groupChanged(other, () => {
+			woke = true;
+		});
+		defer(dispose);
+		hooks.skipTrackGroups(b.producer, 4n, 6n);
+		await settle();
+		expect(woke).toBe(true);
+		expect(hooks.tryDrop(other)).toMatchObject({ reason: "skip", start: 4n, end: 6n });
+	});
+}
+
+test("floor skips follow the larger boundary on the same generation", async () => {
+	const { a, b, c, read } = floorSwitch();
+	const high = read();
+	await settle();
+	const held = defined(high.tryRecvGroup());
+	defer(() => held.close());
+	b.serve();
+	await settle();
+	const low = read();
+	await settle();
+	expect(drain(low)).toEqual([6n]);
+	a.write(10n);
+	c.write(10n);
+	hooks.skipTrackGroups(c.producer, 1n, 3n);
+	hooks.skipTrackGroups(c.producer, 7n, 9n);
+	c.serve();
+	await settle();
+	expect(hooks.tryDrop(low)).toMatchObject({ reason: "skip", start: 1n, end: 3n });
+	expect(hooks.tryDrop(high)).toMatchObject({ reason: "skip", start: 1n, end: 3n });
+	expect(hooks.tryDrop(high)).toMatchObject({ reason: "skip", start: 7n, end: 9n });
+});
+
+test("floor skips reach a promoted fill", async () => {
+	const { b, c, read } = floorSwitch();
+	const sub = read();
+	await settle();
+	expect(drain(sub).sort()).toEqual([0n, 6n]);
+	b.serve();
+	await settle();
+	expect(drain(sub)).toEqual([]);
+	c.write(7n);
+	c.serve();
+	await settle();
+	expect(drain(sub)).toEqual([7n]);
+	b.serve();
+	await settle();
+	hooks.skipTrackGroups(b.producer, 1n, 3n);
+	expect(hooks.tryDrop(sub)).toMatchObject({ reason: "skip", start: 1n, end: 3n });
+});
+
 /**
  * A reader that read a copy's groups around a skip that copy's publisher declared is told of that
  * skip after the front switched routes, as a reader of the copy alone is. Mirrors the Rust
