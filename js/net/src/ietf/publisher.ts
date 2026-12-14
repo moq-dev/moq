@@ -19,6 +19,7 @@ import {
 	SessionError,
 	StreamCode,
 	StreamError,
+	servedError,
 	unauthorized,
 } from "../error.ts";
 import type * as group from "../group.ts";
@@ -790,6 +791,13 @@ export class Publisher {
 		// Assigned once forwarding starts. An early pause returns before that, and the finally
 		// still waits so a task begun on another path cannot outlive the subscription.
 		let datagramTask: Promise<void> = Promise.resolve();
+		// Only violations decoding this request's frames and updates close the session. A served
+		// track can carry a violation from an entirely different session.
+		let violation: ProtocolViolation | undefined;
+		const decodeFailed = (err: unknown): never => {
+			if (err instanceof ProtocolViolation) violation = err;
+			throw err;
+		};
 		try {
 			// The model ranks higher-first, the IETF wire lower-first. Every group this
 			// subscription serves carries the same publisher priority, which is what lets a
@@ -941,14 +949,16 @@ export class Publisher {
 
 			const updates = (async () => {
 				for (;;) {
-					const framed = await request.next();
+					const framed = await request.next().catch(decodeFailed);
 					// The requester sent its last message, which ends the request only where FIN cancels.
 					if (framed === undefined) return request.ended;
 					// A drained track waits this out, decode included, since the update may reopen its range.
 					const applied = Promise.withResolvers<void>();
 					updating = applied.promise;
 					try {
-						const { params, requestId: ownRequestId } = await this.#decodeUpdate(request, framed);
+						const { params, requestId: ownRequestId } = await this.#decodeUpdate(request, framed).catch(
+							decodeFailed,
+						);
 						// update() replaces every option, so carry the rest over as Rust does.
 						if (params.subscriberPriority !== undefined) {
 							const priority = fromWire(params.subscriberPriority);
@@ -1102,7 +1112,7 @@ export class Publisher {
 				}
 				ended = end === served;
 			} catch (err: unknown) {
-				publishError = error(err);
+				publishError = servedError(error(err));
 				// Stop forwarding at once: a pause answers only after every data stream closed.
 				if (publishError instanceof Paused) {
 					unsubscribe();
@@ -1111,11 +1121,9 @@ export class Publisher {
 			} finally {
 				watch.dispose();
 			}
-			// An update that broke the protocol, such as one whose AUTHORIZATION TOKEN names an
-			// alias, closes the session: the connection answers a thrown violation with its code.
 			if (publishError || !ended) unsubscribe();
 			await filling;
-			if (publishError instanceof ProtocolViolation) throw publishError;
+			if (violation) throw violation;
 
 			// PUBLISH_DONE waits until every stream this subscription will open is closed, as
 			// the draft requires, so its count is final. The subscriber leaving cancels the
@@ -1212,8 +1220,8 @@ export class Publisher {
 			finished = true;
 			request.close();
 		} catch (err: unknown) {
-			if (err instanceof ProtocolViolation) throw err;
-			const e = error(err);
+			if (violation) throw violation;
+			const e = servedError(error(err));
 			console.warn(`publish error: broadcast=${name} track=${track.name} error=${reason(e)}`);
 			request.abort(e);
 		} finally {
