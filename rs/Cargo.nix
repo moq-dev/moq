@@ -20640,6 +20640,10 @@ rec {
             ];
           }
           {
+            name = "socket2";
+            packageId = "socket2 0.6.5";
+          }
+          {
             name = "sysinfo";
             packageId = "sysinfo";
             usesDefaultFeatures = false;

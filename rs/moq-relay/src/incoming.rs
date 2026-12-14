@@ -127,7 +127,12 @@ impl Incoming for moq_tokio::server::Request {
 		}))
 	}
 
-	fn with_quic_limits(self, limits: kuic::Limits) -> anyhow::Result<Self> {
+	fn with_quic_limits(self, mut limits: kuic::Limits) -> anyhow::Result<Self> {
+		// QMux takes window and stream limits, but only the upgraded IO paces.
+		if matches!(self.transport(), moq_tokio::Transport::WebSocket) {
+			limits.receive_rate = None;
+			limits.send_rate = None;
+		}
 		Ok(moq_tokio::server::Request::with_quic_limits(self, limits)?)
 	}
 

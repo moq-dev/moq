@@ -56,6 +56,18 @@ impl Connection {
 		Self(Request::Tokio(Serving::new(request, cluster, auth)))
 	}
 
+	/// The upgraded stream owns the WebSocket limits outside the transport request.
+	pub(crate) fn websocket(
+		request: moq_tokio::server::Request,
+		cluster: cluster::Cluster,
+		auth: auth::Auth,
+		pacer: auth::Pacer,
+	) -> Self {
+		let mut serving = Serving::new(request, cluster, auth);
+		serving.pacer = Some(pacer);
+		Self(Request::Tokio(serving))
+	}
+
 	/// Wrap an in-memory accepted session, as [`new`](Self::new) does a moq-tokio request.
 	#[cfg(feature = "test-support")]
 	pub fn accepted(request: crate::incoming::Accepted, cluster: cluster::Cluster, auth: auth::Auth) -> Self {
@@ -116,6 +128,7 @@ fn run_tokio(serving: Serving<moq_tokio::server::Request>) -> impl std::future::
 /// A [`Connection`] over any [`Incoming`] request, including an io_uring worker's.
 pub(crate) struct Serving<R: Incoming> {
 	request: R,
+	pacer: Option<auth::Pacer>,
 	lifecycle: Lifecycle,
 }
 
@@ -137,6 +150,7 @@ impl<R: Incoming> Serving<R> {
 	pub(crate) fn new(request: R, cluster: cluster::Cluster, auth: auth::Auth) -> Self {
 		Self {
 			lifecycle: Lifecycle::new(cluster, auth, request.remote()),
+			pacer: request.pacer(),
 			request,
 		}
 	}
@@ -166,14 +180,18 @@ impl<R: Incoming> Serving<R> {
 		Option<tokio::runtime::Handle>,
 		Pin<Box<impl std::future::Future<Output = anyhow::Result<Supervision>>>>,
 	) {
-		let Self { request, lifecycle } = self;
+		let Self {
+			request,
+			lifecycle,
+			pacer,
+		} = self;
 		let shared = request.shared().cloned();
-		let start = Box::pin(Self::start(request, lifecycle.clone()));
+		let start = Box::pin(Self::start(request, lifecycle.clone(), pacer));
 		(lifecycle, shared, start)
 	}
 
 	/// Admit the request and answer its SETUP, returning the session's supervision.
-	async fn start(mut request: R, lifecycle: Lifecycle) -> anyhow::Result<Supervision> {
+	async fn start(mut request: R, lifecycle: Lifecycle, pacer: Option<auth::Pacer>) -> anyhow::Result<Supervision> {
 		// Only this relay's origin holds its identity, so a session declaring it is this
 		// relay dialing itself under a spelling its self filter missed. Every route
 		// from it would be dropped as reflected, so refuse it rather than serve it.
@@ -190,7 +208,6 @@ impl<R: Incoming> Serving<R> {
 		let admission = std::sync::Arc::new(request.admission(&lifecycle.auth));
 		let admit = {
 			let admission = admission.clone();
-			let pacer = request.pacer();
 			let lifecycle = lifecycle.clone();
 			async move { lifecycle.admit(&admission, pacer).await }
 		};

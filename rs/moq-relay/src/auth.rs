@@ -195,7 +195,7 @@ pub enum Error {
 	Request(String),
 
 	/// The grant caps a bitrate that nothing under this session's transport enforces, such
-	/// as on WebSocket or a gateway without that direction's limit. Carries the grant's stats
+	/// as on HTTP or a gateway without that direction's limit. Carries the grant's stats
 	/// `label` and `tier` so the refusal is attributed to the credential that asked.
 	#[error("{reason}")]
 	#[non_exhaustive]
