@@ -37,6 +37,7 @@ watched at 100 ms by one viewer and 10 s by another.
 
 - [Transport](/concept/transport): why QUIC, and the WebTransport, WebSocket, and raw QUIC paths onto it.
 - [moq-lite](/concept/moq-lite): the pub/sub protocol, discovery, path patterns, subscriptions, and congestion behavior.
+- [Addressing by time](/concept/time-addressing) explains how to seek, read one group, and publish a timeline.
 - [Identity and recovery](/concept/identity): choosing stream identities, following restarts, and answering work on demand without mixing streams.
 - [hang](/concept/hang): the media catalog, containers, encryption, and how to extend both.
 - [Archives](/concept/archives): record listed tracks into object storage and serve them back from a host.

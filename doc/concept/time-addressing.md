@@ -41,12 +41,16 @@ priority and order, so you can give live video higher priority while reading
 history oldest first. Order chooses among pending groups. Separate streams
 can still arrive out of order.
 
-If you already know the exact group, moq-lite 07 uses a bounded `SUBSCRIBE`
-in place of `FETCH`. A wire **Position** pairs a group start with a zero-based
-frame index. From `(4000, 0)` up to but excluding `(4001, 0)` selects only
-group `4000`, even though no group starts at `4001`. From `(4000, 3)` to
-`(4000, 6)` selects frames 3 through 5. A position never searches backward
-for a containing group.
+## Read one exact group
+
+When you know the start, use `track.fetch_group(4000, None).await` in
+[Rust](/lib/rs/moq-net) or `await track.fetchGroup(4000n)` in
+[JavaScript](/lib/js/net). Asking for group `4500` this way never returns
+group `4000`, even when it contains that time.
+
+On the wire, [moq-lite 07](/draft/moq-lite#positions) uses a bounded
+`SUBSCRIBE` instead of `FETCH`. Its Position anchors pair a group start
+with a frame index, so recovery can also resume at the first missing frame.
 
 ## Publish a timeline
 
@@ -68,8 +72,10 @@ How you end the group tells readers what they can reuse.
 
 In the example, `GROUP_END` accounts for the span from `4000` up to `5500`.
 The publisher declares the pause from `5500` up to `6000` with
-`SUBSCRIBE_SKIP`. Seeing `6000` arrive alone proves no gap. A relay that
-cannot place a seek from its cache asks upstream and waits for the answer.
+`SUBSCRIBE_SKIP`. Group `6000` can arrive before an earlier group, so its
+arrival alone cannot tell you whether anything starts in that interval.
+A relay that cannot place a seek from its cache asks upstream and waits for
+the answer.
 
 ## Restart a publisher
 
