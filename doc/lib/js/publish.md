@@ -88,11 +88,11 @@ HLS record tracks keep `@moq/net`'s zero default, since a viewer needs only
 their newest group. Capture stays open. Disabling an audio encoder keeps what it retained: a
 subscriber still gets that history, and it expires on its own. Players skip a
 disabled rendition, so that history reaches only subscribers that ask for the
-track directly. The codec stays configured across the disable, so re-enabling
-resumes at once. To pause audio that comes back, such as push-to-talk, set the
-encoder's `muted` instead: it sends nothing, keeps the rendition enabled, and
-marks where each utterance ends, so listeners stay subscribed and treat the gap
-as intentional silence.
+track directly. For push-to-talk, set the encoder's `muted` instead. It marks
+the end of each utterance and keeps listeners subscribed through the silence.
+Use Opus for immediate resume. AAC restarts at each mute, disable, or capture
+gap and discards its buffered lookahead, which can clip the last few dozen
+milliseconds before the break.
 
 A `voice` source, which the microphone is, does the same on its own while its
 talker is silent. Each frame is scored as libopus scores it for DTX at the
