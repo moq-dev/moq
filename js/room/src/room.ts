@@ -10,8 +10,19 @@ import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from
 import { type Kind, parse } from "./path.ts";
 import { Remote } from "./remote.ts";
 
-// The announced broadcasts Room feeds one Remote.
-type Slots = Record<Kind, Signal<Moq.Path.Valid | undefined>>;
+class Slot {
+	readonly #aliases = new Set<Moq.Path.Valid>();
+	readonly path = new Signal<Moq.Path.Valid | undefined>(undefined);
+
+	update(event: Moq.Announce.Event) {
+		if (event.kind === "present") this.#aliases.add(event.prefix);
+		else this.#aliases.delete(event.prefix);
+		// Set iteration keeps the current player until its own path disappears.
+		this.path.set(this.#aliases.values().next().value);
+	}
+}
+
+type Slots = Record<Kind, Slot>;
 
 /** Signals the room reads. */
 export type RoomInput = {
@@ -115,14 +126,11 @@ export class Room {
 			let slots = this.#slots.get(parsed.identity);
 			if (!slots) {
 				if (update.kind !== "present") continue;
-				slots = {
-					camera: new Signal<Moq.Path.Valid | undefined>(undefined),
-					screen: new Signal<Moq.Path.Valid | undefined>(undefined),
-				};
+				slots = { camera: new Slot(), screen: new Slot() };
 				this.#slots.set(parsed.identity, slots);
 			}
-			slots[parsed.kind].set(update.kind === "present" ? update.prefix : undefined);
-			if (!slots.camera.peek() && !slots.screen.peek()) this.#slots.delete(parsed.identity);
+			slots[parsed.kind].update(update);
+			if (!slots.camera.path.peek() && !slots.screen.path.peek()) this.#slots.delete(parsed.identity);
 			this.#reconcile(parsed.identity, local());
 		}
 	}
@@ -132,7 +140,13 @@ export class Room {
 		const remote = this.#out.remotes.peek().get(identity);
 		if (slots && identity !== local) {
 			if (remote) return;
-			const created = new Remote({ identity, origin: this.in.origin, viewers: this.in.viewers, ...slots });
+			const created = new Remote({
+				identity,
+				origin: this.in.origin,
+				viewers: this.in.viewers,
+				camera: slots.camera.path,
+				screen: slots.screen.path,
+			});
 			this.#out.remotes.mutate((remotes) => remotes.set(identity, created));
 		} else if (remote) {
 			remote.close();
