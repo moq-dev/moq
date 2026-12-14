@@ -43,8 +43,11 @@ What still holds from that plan:
   line is answered rejected. str0m 0.25 has no setting for it, so
   moq-webrtc's `sdp.rs` takes the section out of the offer and puts it back
   rejected in the answer; str0m still compiles sctp-proto in.
-- **DTLS 1.2** is what every browser negotiates today; moq-webrtc pins it
-  in `session::rtc_config`, str0m 0.25's default.
+- **DTLS** negotiates 1.3 with capable peers and falls back to 1.2.
+  On a reused address, an encrypted ACK from the old session can arrive
+  before the new ServerHello. Remove the guard in `Agent::receive` once
+  dimpl's auto mode discards such records during version selection
+  ([moq-dev/moq#11667](https://github.com/moq-dev/moq/pull/11667)).
 
 What changes for the four fixes: each is first tried through str0m's public
 API. One that needs a change inside str0m becomes an upstream report, filed
