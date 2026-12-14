@@ -12,12 +12,13 @@
 //! and each claimant's claims as of its latest floor. A route withdrawn and offered again
 //! is ended first, so the peer drops its copy as the router assumed. A claim that started
 //! and went while queued is never sent. Markers (`Edited`, `Synced`) are never moved:
-//! what was queued before one goes before it. Within that, a closed session (`Dead`) goes
+//! edits retire unsent snapshots, but surviving changes stay on their side of each marker.
+//! Within that, a closed session (`Dead`) goes
 //! before changes to routes it names, while they stand at the peer. Send each origin's complete delta
 //! at its latest floor, ordering replacements at a path before withdrawals. Only a cycle
 //! of moves can force a gap after coalescing, since no origin in the cycle can go first
 //! without withdrawing a claim. For endpoint or scoped announcements, withdrawals make
-//! room first, unless what arrives at its path stands in for it.
+//! room first. A different identity at the same path can stand in for one that goes.
 //!
 //! A peer that keeps up never meets any of that: what the router queues waits as queued
 //! while the outbox holds nothing coalesced, until a later flush brings it past [`RAW`]
@@ -33,7 +34,7 @@ use crate::Path;
 use super::{Broadcast, Change, Claim, Msg, Output};
 use crate::route::{
 	Rev,
-	relay::{Edit, Hop, NodeName, Offer, Queued, precedence},
+	relay::{Clear, Edit, Hop, NodeName, Offer, Queued, precedence},
 };
 
 /// How many changes later flushes may add to what waits as queued before the outbox
@@ -270,7 +271,7 @@ impl Epoch {
 		}
 		// Free every unrelated slot before starting replacements.
 		while let Some((broadcast, change)) = self.depart.pop_first() {
-			if self.replacement(&broadcast).is_some() {
+			if !self.arrive.contains_key(&broadcast) && self.replacement(&broadcast).is_some() {
 				self.replaced.insert(broadcast, change);
 				continue;
 			}
@@ -534,7 +535,9 @@ impl Outbox {
 		// The peer read nearly everything before this flush: what it reads next is this, as
 		// queued.
 		let weight = weight(&queued.msg);
-		let room = self.raw.is_empty() || self.flush == flush || self.weight + weight <= RAW;
+		let room = self.raw.is_empty()
+			|| (self.flush == flush && matches!(queued.clear, Clear::None))
+			|| self.weight + weight <= RAW;
 		if !eager && self.epochs.is_empty() && room {
 			self.flush = flush;
 			self.weight += weight;
@@ -550,10 +553,10 @@ impl Outbox {
 	}
 
 	fn queue(&mut self, queued: Queued<crate::Identity, super::Attr>) {
-		let Queued { msg, existed, cleared } = queued;
+		let Queued { msg, existed, clear } = queued;
 		match msg {
 			Msg::Ask(edit) => self.asks.push_back(edit),
-			Msg::Edited => self.mark(Marker::Edited { cleared }),
+			Msg::Edited => self.edited(clear),
 			Msg::Synced(prefix) => self.mark(Marker::Synced(prefix)),
 			Msg::Route { origin, offer } => self.route(origin, offer, existed.at(0)),
 			Msg::Claims { origin, changes, floor } => {
@@ -604,6 +607,39 @@ impl Outbox {
 				}
 			}
 		}
+	}
+
+	/// An edit drops these reads at both ends, even if a snapshot was only partly sent.
+	/// Keep each response, joining adjacent marker queues as their deltas disappear.
+	fn edited(&mut self, clear: Clear) {
+		let removed = match clear {
+			Clear::None => return self.mark(Marker::Edited { cleared: false }),
+			Clear::Routes => None,
+			Clear::Prefixes(paths) => Some(paths.into_iter().collect()),
+		};
+		for mut epoch in std::mem::take(&mut self.epochs) {
+			if let Some(paths) = &removed {
+				let keep = |(path, _): &Broadcast| !crate::route::within_any(path, paths);
+				epoch.arrive.retain(|key, _| keep(key));
+				epoch.depart.retain(|key, _| keep(key));
+				epoch.replaced.retain(|key, _| keep(key));
+			} else {
+				epoch = Epoch {
+					markers: epoch.markers,
+					..Epoch::default()
+				};
+			}
+			if epoch.is_empty()
+				&& let Some(previous) = self.epochs.back_mut()
+			{
+				previous.markers.append(&mut epoch.markers);
+			} else {
+				self.epochs.push_back(epoch);
+			}
+		}
+		self.mark(Marker::Edited {
+			cleared: removed.is_none(),
+		});
 	}
 
 	fn mark(&mut self, marker: Marker) {
@@ -680,9 +716,9 @@ impl Outbox {
 
 	/// The next message, and whether it is an `Edited` at which both sides drop every route.
 	fn take(&mut self) -> Option<(Msg, bool)> {
-		if let Some(Queued { msg, cleared, .. }) = self.raw.pop_front() {
+		if let Some(Queued { msg, clear, .. }) = self.raw.pop_front() {
 			self.weight -= weight(&msg);
-			return Some((msg, cleared));
+			return Some((msg, matches!(clear, Clear::Routes)));
 		}
 		while let Some(epoch) = self.epochs.front_mut() {
 			if let Some(msg) = epoch.next(&self.wire) {
@@ -775,11 +811,8 @@ impl Epoch {
 		match change {
 			Change::Live(claim) => {
 				let was = self.arrive.remove(&broadcast);
-				let departed = self.depart.remove(&broadcast);
-				let held = match departed {
-					Some(_) => true,
-					None => was.as_ref().map_or(existed, |was| was.held),
-				};
+				// A held claim's withdrawal must precede its restart, even at the same path.
+				let held = self.depart.contains_key(&broadcast) || was.as_ref().map_or(existed, |was| was.held);
 				// The run as it was available, if this turns it unavailable.
 				let run = |was: &Claim| precedence(&was.item) == precedence(&claim.item);
 				let taken = (was.filter(|_| claim.unavailable))
