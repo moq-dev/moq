@@ -67,7 +67,8 @@ type Signed = { tokens: readonly string[]; left: Duration | null } | Extract<Ans
  * In a browser, a page hidden with `pagehide` or frozen in the background ends its sessions
  * and stops retrying until it is visible again, keeping a URL that gave up stopped. A wait in
  * progress ends early when the browser comes back `online`, which also resets the delay to
- * {@link Backoff.initial}, or when the page becomes visible; the timeout still applies.
+ * {@link Backoff.initial}, or when the page becomes visible; an in-flight dial started before
+ * `online` or while hidden restarts promptly too. The timeout still applies in every case.
  */
 export type Backoff = {
 	/** The delay before reconnecting (default: 1000ms; zero retries at once). */
@@ -364,8 +365,9 @@ export class Reload {
 	// outlives the capped delay, or a new sequence starts.
 	#redirects = new Redirects();
 
-	// Whether a run is dialing: from its start until each connect attempt settles.
-	#dialing = false;
+	// Whether a run is dialing: from its start until each connect attempt settles, tracking
+	// whether the dial ran while the page was hidden (and may have been blackholed by OS sleep).
+	#dialing: false | "visible" | "hidden" = false;
 
 	// The current wait between attempts, doubling per failure; undefined until the first one.
 	#delay: Duration | undefined;
@@ -462,19 +464,28 @@ export class Reload {
 			// so only resume once visible; a tab unfrozen briefly in the background stays suspended.
 			this.#suspension.event(doc, "freeze", () => this.#suspended.set(true));
 			const resume = () => {
-				if (!doc.hidden) {
-					this.#suspended.set(false);
-					this.#wake?.();
+				if (doc.hidden) {
+					// A dial already in flight when the page goes to the background may get
+					// blackholed by OS sleep/Doze, so mark it eligible for restart on return.
+					if (this.#dialing === "visible") this.#dialing = "hidden";
+					return;
 				}
+				this.#suspended.set(false);
+				if (this.#wake) this.#wake();
+				else this.#redial(true);
 			};
 			this.#suspension.event(doc, "resume", resume);
 			this.#suspension.event(doc, "visibilitychange", resume);
-			// Wake a pending retry backoff promptly when the browser regains network connectivity,
-			// resetting the escalated delay while keeping the retry deadline intact.
+			// Wake a pending retry backoff or restart a stale in-flight dial when the browser
+			// regains network connectivity, resetting the escalated delay while keeping the retry
+			// deadline intact.
 			this.#signals.event(win, "online", () => {
-				if (!this.#wake) return;
-				this.#delay = undefined;
-				this.#wake();
+				if (this.#wake) {
+					this.#delay = undefined;
+					this.#wake();
+				} else {
+					this.#redial(false, true);
+				}
 			});
 			// Nothing would run to finish a drain begun before the page went away either.
 			this.#suspension.run((effect) => {
@@ -1004,8 +1015,18 @@ export class Reload {
 	}
 
 	#setDialing(dialing: boolean): void {
-		this.#dialing = dialing;
+		this.#dialing = dialing ? (globalThis.document?.hidden ? "hidden" : "visible") : false;
 		this.#report();
+	}
+
+	// Restart an in-flight dial that may have been blackholed while the page was hidden or offline,
+	// without starting a new attempt once the retry window has expired.
+	#redial(onlyHidden: boolean, resetDelay = false): void {
+		if (!this.#dialing || (onlyHidden && this.#dialing !== "hidden")) return;
+		if (this.#suspended.peek() || this.#sequence?.state !== "running") return;
+		if (this.#deadline !== undefined && this.#deadline !== null && now().ge(this.#deadline)) return;
+		if (resetDelay) this.#delay = undefined;
+		this.#tick.update((prev) => prev + 1);
 	}
 
 	// The one derivation of status: serving, else dialing, else neither. A drained predecessor

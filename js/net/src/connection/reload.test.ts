@@ -2334,3 +2334,143 @@ test("close removes all browser lifecycle and online listeners", () => {
 	reload.close();
 	expect(registered.every((r) => r.signal?.aborted === true)).toBe(true);
 });
+
+test("visibilitychange restarts an in-flight dial that ran while hidden without disturbing a foreground dial", async () => {
+	const { doc } = stubPage();
+	using clock = manual();
+	const url = new URL("https://example.com/");
+	const dials = new Signal(0);
+	let aborts = 0;
+	const servers: Promise<Session>[] = [];
+	let hang = true;
+
+	stubTransport(function StubWebTransport() {
+		dials.update((n) => n + 1);
+		if (hang) {
+			return {
+				ready: new Promise<void>(() => {}),
+				closed: new Promise<void>(() => {}),
+				close() {
+					aborts++;
+				},
+			};
+		}
+		const pair = createMockTransportPair(Lite.ALPN_06);
+		servers.push(accept(pair.server, url));
+		return pair.client;
+	});
+
+	const reload = new Reload({
+		enabled: true,
+		url,
+		websocket: { enabled: false },
+		backoff: { initial: Duration.millis(100), multiplier: 1, max: Duration.millis(100), timeout: null },
+	});
+	try {
+		await clock.drive(waitFor(dials, (n) => n === 1));
+		await settle();
+
+		// A visible dial that never went to the background is left alone on visibilitychange.
+		doc.dispatchEvent(new Event("visibilitychange"));
+		await settle();
+		expect(dials.peek()).toBe(1);
+		expect(aborts).toBe(0);
+
+		// Once that in-flight dial goes through hidden -> visible, it is aborted and restarted.
+		doc.hidden = true;
+		doc.dispatchEvent(new Event("visibilitychange"));
+		hang = false;
+		doc.hidden = false;
+		doc.dispatchEvent(new Event("visibilitychange"));
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		expect(aborts).toBe(1);
+		expect(dials.peek()).toBe(2);
+
+		// A dial that starts while hidden (e.g. during Android Doze) also restarts on return.
+		await clock.advance(Duration.millis(1000));
+		doc.hidden = true;
+		doc.dispatchEvent(new Event("visibilitychange"));
+		hang = true;
+		(await servers[0])?.abort();
+		await clock.drive(waitFor(reload.established, (session) => session === undefined));
+		await clock.advance(Duration.millis(200));
+		await clock.drive(waitFor(dials, (n) => n === 3));
+
+		hang = false;
+		doc.hidden = false;
+		doc.dispatchEvent(new Event("visibilitychange"));
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		expect(aborts).toBe(2);
+		expect(dials.peek()).toBe(4);
+	} finally {
+		reload.close();
+		for (const server of servers) (await server.catch(() => undefined))?.abort();
+	}
+});
+
+test("online restarts a hanging in-flight dial within the retry window and respects the deadline", async () => {
+	const { win } = stubPage();
+	using clock = manual();
+	const url = new URL("https://example.com/");
+	const dials = new Signal(0);
+	let aborts = 0;
+	const servers: Promise<Session>[] = [];
+	let hang = false;
+
+	stubTransport(function StubWebTransport() {
+		dials.update((n) => n + 1);
+		if (hang) {
+			return {
+				ready: new Promise<void>(() => {}),
+				closed: new Promise<void>(() => {}),
+				close() {
+					aborts++;
+				},
+			};
+		}
+		const pair = createMockTransportPair(Lite.ALPN_06);
+		servers.push(accept(pair.server, url));
+		return pair.client;
+	});
+	spyOn(console, "warn").mockImplementation(() => {});
+
+	const reload = new Reload({
+		enabled: true,
+		url,
+		websocket: { enabled: false },
+		backoff: {
+			initial: Duration.millis(100),
+			multiplier: 1,
+			max: Duration.millis(100),
+			healthy: Duration.millis(1000),
+			timeout: Duration.millis(5000),
+		},
+	});
+	try {
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		await clock.advance(Duration.millis(1000));
+
+		// Drop the healthy session; attempt 2 hangs on a blackholed socket.
+		hang = true;
+		(await servers[0])?.abort();
+		await clock.drive(waitFor(reload.established, (session) => session === undefined));
+		await clock.advance(Duration.millis(200));
+		await clock.drive(waitFor(dials, (n) => n === 2));
+
+		// Online before the 5s retry deadline aborts the hanging dial and starts attempt 3.
+		await clock.advance(Duration.millis(100));
+		win.dispatchEvent(new Event("online"));
+		await clock.drive(waitFor(dials, (n) => n === 3));
+		expect(aborts).toBe(1);
+
+		// Once past the 5s retry deadline, online does not start another dial.
+		await clock.advance(Duration.millis(5000));
+		const afterDeadline = dials.peek();
+		win.dispatchEvent(new Event("online"));
+		await settle();
+		expect(dials.peek()).toBe(afterDeadline);
+	} finally {
+		reload.close();
+		for (const server of servers) (await server.catch(() => undefined))?.abort();
+	}
+});
