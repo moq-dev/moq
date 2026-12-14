@@ -2573,7 +2573,7 @@ async fn a_request_naming_no_node_pins_a_local_identity_the_router_never_heard()
 	);
 }
 
-/// The router picks a tier's claimant whatever the asker, so its pick may lead only back
+/// The router's closest admitted claimant may lead only back
 /// through the peer asking while another claimant serves: a request naming no node from
 /// that peer finds no blocked tier, and the origin's lookup, which excludes routes through
 /// the peer, takes the other claimant.
@@ -2645,6 +2645,8 @@ async fn a_request_naming_no_node_takes_another_claimant_than_one_behind_its_pee
 	// The cheaper claimant is reached only through the peer asking.
 	let asker = node.connect(probe.shared.peer_setup.tag(), routing(7)).unwrap();
 	claims(&asker, 9, 7, 1);
+	let tag = probe.shared.peer_setup.tag();
+	assert!(node.blocks_for(tag, &room), "the only way leads back to the asker");
 	let other = node.connect(crate::lite::session_tag(), routing(8)).unwrap();
 	claims(&other, 5, 8, 50);
 	// The other claimant's route, as the session reaching it lands it in the origin.
@@ -2657,7 +2659,6 @@ async fn a_request_naming_no_node_takes_another_claimant_than_one_behind_its_pee
 	let _other = origin.forward("src", info).unwrap();
 
 	let waiter = kio::Waiter::noop();
-	let tag = probe.shared.peer_setup.tag();
 	assert_eq!(node.poll_forward(tag, None, &room, &waiter), Poll::Ready(None));
 	assert!(!node.blocks(&room), "the tier holds an available claim");
 	let filtered = probe.shared.poll_node_filter(
