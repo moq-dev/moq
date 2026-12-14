@@ -262,6 +262,13 @@ jobs:
         uses: ./.github/actions/rust-cache
         with:
           write: false
+      - name: Install locked Quest
+        run: |
+          rev=$(jq -er '.nodes[.nodes.root.inputs.quest].locked.rev' flake.lock)
+          echo "Quest revision $rev"
+          nix build --out-link "$RUNNER_TEMP/quest" "github:kixel-ai/quest/$rev"
+          "$RUNNER_TEMP/quest/bin/quest" --version
+          echo "$RUNNER_TEMP/quest/bin" >> "$GITHUB_PATH"
       - name: Check every package
         # exec, so a cancel reaches the dispatcher (see queue-build.yml).
         run: exec nix develop --command just gate
