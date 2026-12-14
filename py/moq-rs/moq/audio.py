@@ -201,9 +201,10 @@ class Consumer(_Stream[Read]):
     """Async iterator of decoded PCM :class:`Frame` reads, and the :class:`Gap` and
     :class:`End` breaks between them. Construct with :meth:`subscribe`.
 
-    Read :attr:`sample_rate` and :attr:`channels` for the resolved PCM layout;
-    each frame's ``data`` is raw bytes in that format. Restart playback after a
-    gap or an end, since what follows does not continue what came before.
+    Each frame's ``data`` uses the requested :attr:`DecoderOutput.format` at the
+    resolved :attr:`sample_rate` and :attr:`channels`. The channel count alone
+    cannot identify native speaker positions. Restart playback after a gap
+    or an end, since what follows does not continue what came before.
     """
 
     @classmethod

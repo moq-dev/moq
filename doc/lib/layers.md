@@ -91,7 +91,7 @@ Opaque bytes go on a raw net track.
 Use `Producer` to publish PCM, `Consumer` to decode it, or `Encoder` for encoding alone.
 For playback, read the sample rate and channel count from the consumer
 (`moq_decode_audio_read_format` on a delivered read in libmoq).
-The decoder's native PCM can differ from the catalog.
+When you leave the rate or channel count unset, the decoder's native value can differ from the catalog.
 
 | Language | Module | Example |
 | --- | --- | --- |
