@@ -340,6 +340,12 @@ impl Default for Info {
 }
 
 impl Info {
+	/// A new publisher owns its metadata. An edited clone cannot restate its source's seals.
+	pub(super) fn authored(mut self) -> Self {
+		self.properties = None;
+		self
+	}
+
 	/// Set the per-frame timestamp scale, or `None` for an untimed track, returning `self`
 	/// for chaining.
 	///

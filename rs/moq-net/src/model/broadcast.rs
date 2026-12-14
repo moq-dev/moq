@@ -383,7 +383,7 @@ impl Producer {
 		// Fulfilling a pending request wakes its readers, who may be polled inline and look this
 		// broadcast up again: hold the wakes until the lock drops.
 		let _hold = kio::hold();
-		let (name, info) = (name.into(), info.into().unwrap_or_default());
+		let (name, info) = (name.into(), info.into().unwrap_or_default().authored());
 		let mut state = self.state.lock();
 		// A queued renewal this info would change is answered as its handler would answer it,
 		// ending the readers that hold the old info. Under the lock, so the name passes straight
@@ -550,7 +550,7 @@ impl Producer {
 		let mut state = self.state.lock();
 		let name = state.unique_name(suffix);
 		// Minted under the same lock, so no live track can hold the name.
-		self.insert_created(state, name.into(), info.into().unwrap_or_default())
+		self.insert_created(state, name.into(), info.into().unwrap_or_default().authored())
 			.expect("a minted name is free")
 	}
 

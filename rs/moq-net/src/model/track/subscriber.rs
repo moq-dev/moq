@@ -2942,7 +2942,7 @@ impl Request {
 	/// already aborted, or is aborted that way, the returned [`Producer`] is inert: writes
 	/// fail with the abort error, as if it had been aborted immediately after accepting.
 	pub fn accept(self, info: impl Into<Option<Info>>) -> Producer {
-		self.stage(info).commit()
+		self.stage(info.into().unwrap_or_default().authored()).commit()
 	}
 
 	/// Mint the track's [`Producer`] without resolving any subscriber yet, so content

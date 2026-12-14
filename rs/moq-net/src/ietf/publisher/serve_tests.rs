@@ -73,7 +73,12 @@ fn serve_track(version: Version, info: crate::track::Info) -> Serve {
 fn serve_session(version: Version, info: crate::track::Info, session: ScriptedSession) -> Serve {
 	let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let broadcast = origin.route("room", crate::origin::RouteOptions::default()).unwrap();
-	let track = broadcast.broadcast().create_track("video", info).unwrap();
+	let track = broadcast
+		.broadcast()
+		.reserve_track("video")
+		.unwrap()
+		.stage(info)
+		.commit();
 
 	let log = session.log.clone();
 
@@ -5558,7 +5563,12 @@ async fn immutable_track_properties_keep_their_encoding() {
 async fn across_a_hop(info: track::Info) -> track::Info {
 	let upstream = crate::origin::Config::new(std::num::NonZeroU64::new(2).unwrap()).produce();
 	let broadcast = upstream.route("room", crate::origin::RouteOptions::default()).unwrap();
-	let _track = broadcast.broadcast().create_track("video", info).unwrap();
+	let _track = broadcast
+		.broadcast()
+		.reserve_track("video")
+		.unwrap()
+		.stage(info)
+		.commit();
 	let (downstream, _sessions) = crate::lite::ietf::test_hop(&upstream, "room", [true, true]).await;
 	let broadcast = downstream.consume().request("room", None).await.unwrap();
 	broadcast.track("video").unwrap().info().await.unwrap()
