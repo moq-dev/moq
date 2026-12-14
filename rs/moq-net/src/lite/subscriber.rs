@@ -3958,7 +3958,7 @@ impl SubStream {
 						let budget = asked.min(crate::track::budget(max));
 						// Kept with it, so a retune wider after it lands still finds the answer narrower.
 						self.join_budgets.insert(id, budget);
-						entry.insert(serving.answer_join(min, through(range.end), start, budget));
+						entry.insert(serving.answer_join(id, min, through(range.end), start, budget));
 					}
 					continue;
 				}
@@ -3982,7 +3982,7 @@ impl SubStream {
 		}
 		serving.time_starts(times);
 		let live = &self.live;
-		serving.retain_joins(|min, end| live.iter().any(|(_, range)| wire_join(range) == Some((min, end))));
+		serving.retain_joins(|id, min, end| live.get(id).is_some_and(|range| wire_join(range) == Some((min, end))));
 	}
 
 	/// Declare on the copy where the live feed starts, by [`Self::feed_start`], so a reader
@@ -7882,7 +7882,11 @@ impl ServeLoop {
 									let Sub::Active(active) = &mut self.sub else {
 										break;
 									};
-									tracing::warn!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, %err, "subscribe error");
+									if serve.subscriber.session.closing().is_local() {
+										tracing::info!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, "subscription closed");
+									} else {
+										tracing::warn!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, %err, "subscribe error");
+									}
 									self.mode = ServeMode::Failed {
 										err,
 										tail: active.tail.consume(),

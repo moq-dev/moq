@@ -1804,6 +1804,7 @@ pub(crate) struct StatsPaths {
 /// An accepted session admitted with its lease, scoped origins, stats, and limits,
 /// from [`Cluster::scope`]. Run the session with [`serve`](Self::serve).
 pub struct Admitted {
+	transport: moq_auth::Transport,
 	/// The live authorization that must be held for the session's lifetime.
 	pub(crate) lease: auth::Lease,
 	/// Where an admitted publisher writes its broadcasts.
@@ -1841,61 +1842,25 @@ impl Admitted {
 	/// [`Registry::register`](crate::session::Registry::register) to have a push on the
 	/// internal listener re-check it, or `None` for a session not in that table.
 	pub async fn serve(
-		self,
+		mut self,
 		handshake: moq_net::server::Handshake,
 		registration: Option<crate::session::Registration>,
 	) -> anyhow::Result<()> {
-		let Self {
-			lease,
-			publisher,
-			subscriber,
-			stats,
-			limits,
-			shutdown,
-			own_node,
-		} = self;
-		if let Some(id) = handshake.declared_node().filter(|id| *id == own_node) {
+		if let Some(id) = handshake.declared_node().filter(|id| *id == self.own_node) {
 			handshake.close(moq_net::SessionError::Internal.into());
 			anyhow::bail!("refused a session declaring this relay's own identity {id}");
 		}
 
-		// The SETUP's role narrows the session as the request's role did in `scope`, which
-		// an embedder may have called before it read the SETUP.
-		let role = handshake.role();
-		let subscriber = subscriber.filter(|_| role != Some(moq_net::setup::Role::Publisher));
-		let publisher = publisher.filter(|_| role != Some(moq_net::setup::Role::Subscriber));
-		// A relay subscribes to what its client publishes, and publishes what it reads.
-		let handshake = handshake.with_stats(stats).with_limits(limits);
-		let handshake = match subscriber {
-			Some(subscriber) => handshake.with_publisher(subscriber),
-			None => handshake.without_publisher(),
-		};
-		let mut handshake = match publisher {
-			Some(publisher) => handshake.with_subscriber(publisher),
-			None => handshake.without_subscriber(),
-		};
-		// A grant that no longer holds is refused, so the session records why it ended.
-		let lease = match lease.preparing(handshake.auth(), handshake.requests(), handshake.role()) {
-			Ok(lease) => lease,
-			Err(err) => {
-				handshake.close(moq_net::SessionError::from(&err).into());
-				return Err(err.into());
-			}
-		};
-		// Counted before the reply, and the reply bounded by the deadline, so a peer
-		// stalling it neither slips past the drain nor holds it open.
-		let serving = shutdown.serve();
-		let Some(reply) = shutdown.until_deadline(handshake.ok()).await else {
-			anyhow::bail!("the SETUP reply was still pending at the drain deadline");
-		};
-		let (session, driver) = reply?;
-		// Joined, so the driver runs for as long as the session is supervised.
-		let (result, _) = futures::future::join(
-			crate::supervise(session, lease, serving, registration),
-			moq_net::clock::run(driver),
-		)
-		.await;
-		result
+		// An embedder may have called scope before it read the SETUP.
+		match handshake.role() {
+			Some(moq_net::setup::Role::Publisher) => self.subscriber = None,
+			Some(moq_net::setup::Role::Subscriber) => self.publisher = None,
+			_ => {}
+		}
+		let request = crate::incoming::Accepted::new(handshake, self.transport);
+		crate::connection::answer(request, self, registration, None)
+			.await?
+			.await
 	}
 }
 
@@ -2254,6 +2219,7 @@ impl Cluster {
 			}),
 		};
 		Ok(Admitted {
+			transport: request.transport,
 			limits: self.limits(&lease),
 			lease: lease.with_stats(stats.clone()),
 			publisher,

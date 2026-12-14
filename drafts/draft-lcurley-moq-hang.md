@@ -187,7 +187,9 @@ The value is a relative path spelled per {{moql}} (no leading, trailing, or doub
 
 Publishers MUST NOT emit absolute paths or references escaping above the consumer's authorized root; consumers MUST reject any catalog containing one.
 
-An MSF {{moqmsf}} gateway maps the resolved path to absolute `namespace` (and derives a relative `broadcast` on import, treating an absent `namespace` or one matching the catalog path's trailing segments as the catalog broadcast itself).
+An MSF {{moqmsf}} gateway maps the resolved path to an absolute `namespace` and derives a relative `broadcast` on import.
+An absent `namespace`, an exact match, or a namespace ending in the entire nonempty catalog path on segment boundaries names the catalog broadcast.
+The gateway resolves all other namespaces from its connection root, so importing `composition` from `composition/composition` yields `.`.
 A gateway MUST preserve the namespace/track pair or refuse the rendition, never substituting the catalog broadcast for an unrepresentable reference.
 
 Within one Identity {{moql}} of the catalog broadcast, a consumer reads each referenced path from the first broadcast resolved there (keeping catalog and renditions aligned across replacements), or MAY follow that path's announcements, restarting the rendition on each Identity that serves it.
@@ -637,6 +639,7 @@ This document has no IANA actions.
 - Added an optional `track` field to video, audio, text, `json`, and `binary` entries naming the track in its broadcast; the entry's key is its ID and names the track when `track` is absent. A consumer MUST reject a catalog using one ID for both a video and an audio rendition.
 - A `broadcast` reference and an echo `path` are spelled like a path: one with an empty segment or a lone `\` refuses the catalog instead of collapsing.
 - Specified conversion between relative broadcast references and MSF track namespaces without changing track identity.
+- MSF import resolves shorter namespaces from the connection root even when they match the end of the catalog path.
 - Fixed a track's identity for its name ({{identity}}), including `format` and `container` for text renditions. Other fields update in place within their own rules.
 - A malformed audio or video rendition ({{malformed}}) refuses the catalog.
 - Added the `transcript` text format ({{transcript}}).

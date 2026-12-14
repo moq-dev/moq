@@ -763,7 +763,7 @@ pub(crate) enum SourceStart {
 	Empty,
 }
 
-/// How a received lite-07 copy's publisher answered the newest range asking one live join.
+/// How a received lite-07 copy's publisher answered one range asking a live join.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct JoinAnswer {
 	/// The group the join starts at, `None` for nothing to deliver.
@@ -1064,6 +1064,11 @@ mod flight;
 mod ordered;
 mod producer;
 mod production;
+#[cfg_attr(
+	not(feature = "async"),
+	expect(dead_code, reason = "only ranked reads consult the memo")
+)]
+mod proven;
 mod slot;
 mod state;
 mod subscriber;
@@ -1074,6 +1079,9 @@ use drops::Drops;
 pub(super) use drops::MAX_FINAL_RUNS;
 use eviction::Eviction;
 use production::Production;
+#[cfg(feature = "async")]
+use proven::Basis;
+use proven::Proven;
 use upstream::Upstream;
 
 pub use consumer::{Consumer, Fetching, Resolving, Subscribing};
@@ -1087,7 +1095,9 @@ pub(crate) use cursor::{Pick, Rank};
 #[cfg(test)]
 use cursor::{Walked, below};
 pub(super) use expiry::{Coverage, settles};
-use expiry::{Drift, FetchExpiry, GroupExpiry, Reading, Stale, Successor, Successors, Superseded, settling};
+use expiry::{
+	Drift, FetchExpiry, GroupExpiry, Reading, Stale, Successor, Successors, Superseded, settled_from, settling,
+};
 use flight::{Admit, OpenGroups, commit_abort, is_stale, largest_ended, largest_live, poll_largest};
 pub(super) use flight::{
 	Board, Boarding, Bounds, Deferred, Failure, Refly, board, first_open, flies, flight_failed, hand_over, successor,
@@ -1106,7 +1116,7 @@ use producer::{
 pub use producer::{Demand, Finished, Producer, Requests};
 pub(super) use producer::{DemandState, TrackWeak};
 #[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
-pub(crate) use producer::{EdgesBench, JoinBench};
+pub(crate) use producer::{EdgesBench, JoinBench, RankedBench};
 pub(super) use slot::{BORN_OVERHEAD, CACHE_OVERHEAD, RUN_OVERHEAD};
 use slot::{Lent, Slot, reached};
 pub use subscriber::{Control, Refreshing, Request, Subscriber};

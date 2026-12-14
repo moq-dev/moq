@@ -460,7 +460,8 @@ pub(in crate::model) struct Window {
 	budgets: BTreeMap<Duration, usize>,
 	/// The non-empty history ranges among [`Self::ranges`], placed or not.
 	histories: usize,
-	/// The groups the spans read, by the budget of their ranges.
+	/// The groups the spans read, or may come to read once a lookup answers, by the budget of
+	/// their ranges: see [`Span::layer`].
 	layers: BTreeMap<Duration, Cover>,
 	/// Each non-empty range placed, by key.
 	spans: crate::util::ById<Span>,
@@ -501,6 +502,9 @@ pub(in crate::model) struct Window {
 	/// Moves each time a span is placed, so a reader of [`Self::coverage`] knows when to look
 	/// again: see [`Self::revision`].
 	revision: u64,
+	/// Range IDs whose placement may have changed since the publisher last checked.
+	/// None until watched or after a full rebuild, when every ID needs checking.
+	changed: Option<BTreeSet<u64>>,
 }
 
 /// One non-empty range, resolved.
@@ -525,10 +529,11 @@ struct Span {
 	/// A time start the groups held can't place yet: the span reads only the groups from
 	/// that time until it can.
 	waiting: bool,
-	/// What it counts in [`Window::groups`] and [`Window::missable`], so taking it out
-	/// uncounts exactly that.
+	/// What it counts in [`Window::groups`], [`Window::missable`], and [`Window::layers`], so
+	/// taking it out uncounts exactly that.
 	groups: Option<ops::RangeInclusive<u64>>,
 	missable: Option<ops::RangeInclusive<u64>>,
+	layer: Option<ops::RangeInclusive<u64>>,
 }
 
 /// A time start being looked up: its time, and the oldest key the group containing it may
@@ -591,6 +596,7 @@ impl Window {
 			unnamed: 0,
 			reached_back: BTreeSet::new(),
 			revision: 0,
+			changed: None,
 		};
 		for range in ranges.values() {
 			window.count_budget(range);
@@ -667,6 +673,9 @@ impl Window {
 			}
 			self.retire(key);
 			self.ranges.insert(key, range);
+			if let Some(changed) = &mut self.changed {
+				changed.insert(key);
+			}
 			self.count_budget(&range);
 			if range.join().is_some() || matches!(range.start, Start::Time(_)) {
 				let join = joining(key);
@@ -809,6 +818,12 @@ impl Window {
 		self.revision
 	}
 
+	/// Drain placement changes for this window's subscriber. A fresh window has no baseline.
+	/// Only the owner (a publisher or the parent reader of a copy) drains these IDs.
+	pub fn take_changes(&mut self) -> Option<BTreeSet<u64>> {
+		self.changed.replace(BTreeSet::new())
+	}
+
 	/// Take `next`'s ranges and placements in place of these, moving [`Self::revision`] on
 	/// from this window's rather than restarting it.
 	pub fn replace(&mut self, next: Window) {
@@ -827,7 +842,7 @@ impl Window {
 		}
 		let mut layers: BTreeMap<Duration, Cover> = BTreeMap::new();
 		for (key, span) in self.spans.iter() {
-			if let (Some(run), Some(range)) = (&span.groups, ranges.get(key)) {
+			if let (Some(run), Some(range)) = (&span.layer, ranges.get(key)) {
 				layers.entry(range.budget()).or_default().add(run.clone(), 1);
 			}
 		}
@@ -844,6 +859,9 @@ impl Window {
 			return;
 		};
 		self.uncount_budget(&range);
+		if let Some(changed) = &mut self.changed {
+			changed.remove(&key);
+		}
 		self.pending.remove(&key);
 		self.reaching.remove(&key);
 		self.joining.remove(&key);
@@ -1328,6 +1346,7 @@ impl Window {
 	/// Resolve every range again from scratch.
 	fn place(&mut self, latest: Option<u64>, holdings: &impl Holdings) {
 		// A live join still waiting keeps the answers it may take.
+		self.changed = None;
 		self.reaching.clear();
 		self.spans = Default::default();
 		self.pending.clear();
@@ -1473,9 +1492,15 @@ impl Window {
 	/// Hold `span` under `key`, counting the groups it reads and where it starts.
 	fn count(&mut self, key: u64, mut span: Span) {
 		self.revision = self.revision.wrapping_add(1);
+		if let Some(changed) = &mut self.changed {
+			changed.insert(key);
+		}
 		(span.groups, span.missable) = span.reads();
+		span.layer = span.budgeted();
 		if let Some(run) = &span.groups {
 			self.groups.add(run.clone(), 1);
+		}
+		if let Some(run) = &span.layer {
 			self.layers.entry(span.budget).or_default().add(run.clone(), 1);
 		}
 		if let Some(run) = &span.missable {
@@ -1503,6 +1528,8 @@ impl Window {
 	fn uncount(&mut self, key: u64, span: &Span) {
 		if let Some(run) = &span.groups {
 			self.groups.add(run.clone(), -1);
+		}
+		if let Some(run) = &span.layer {
 			let layer = self.layers.get_mut(&span.budget).expect("a counted layer");
 			layer.add(run.clone(), -1);
 			if layer.is_empty() {
@@ -1560,7 +1587,22 @@ impl Span {
 			waiting: false,
 			groups: None,
 			missable: None,
+			layer: None,
 		}
+	}
+
+	/// The groups its budget reaches: those it reads, or while it looks its start up, every
+	/// group the answer may start it at through its end: any from the floor asked, or the
+	/// group held just below it, which a lookup finding none from the floor places it at.
+	/// Judged under a narrower range's budget meanwhile, one of them could be given up as
+	/// stale before the answer places it.
+	fn budgeted(&self) -> Option<ops::RangeInclusive<u64>> {
+		let Some(looking) = self.looking else {
+			return self.groups.clone();
+		};
+		let last = self.end.map_or(Some(u64::MAX), |end| end.checked_sub(1))?;
+		let first = looking.floor.saturating_sub(1);
+		(first <= last).then_some(first..=last)
 	}
 
 	/// The groups it reads, and those of them a miss may ask for: from its start through its

@@ -12,4 +12,3 @@ Measure the end-to-end cost of a one-range edit or retune after the demand, rank
 ## Required
 
 - [Bound the ranked pick per read across a lite-07 subscription's ranges](/quest/0.22.0/lite07-ranked-pick-cost.md) - avoid rescanning the cursor on each read
-- [Stop a lite-07 run loop walking every waiting range per poll](/quest/0.22.0/lite07-waiting-ranges-poll.md) - bound the work of reporting starts

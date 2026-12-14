@@ -3493,7 +3493,7 @@ export class Subscriber {
 					const budget = Math.min(entry.joinBudgets.get(id) ?? NO_MAX_DELAY, wireBudget(max));
 					// Kept with it, so a retune wider after it lands still finds the answer narrower.
 					entry.joinBudgets.set(id, budget);
-					entry.joinTicks.set(id, hooks.answerJoin(entry.track, min, through(range.end), at, budget));
+					entry.joinTicks.set(id, hooks.answerJoin(entry.track, id, min, through(range.end), at, budget));
 				}
 				continue;
 			}
@@ -3513,8 +3513,10 @@ export class Subscriber {
 			if (at !== undefined || reaches(range.end, asked)) times.push([asked, at]);
 		}
 		hooks.timeStarts(entry.track, times);
-		const live = new Set(entry.live.ranges().map(wireJoin));
-		hooks.retainJoins(entry.track, (min, end) => live.has(joinKey(min, end)));
+		hooks.retainJoins(entry.track, (id, min, end) => {
+			const range = entry.live.get(id);
+			return range !== undefined && wireJoin(range) === joinKey(min, end);
+		});
 	}
 
 	// Declare where a lite-07 feed starts: the lowest start the live ranges report, or the

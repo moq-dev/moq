@@ -634,7 +634,7 @@ Triaged 2026-12-03 (maintainer, /quest-plan), the signal-only jobs of Nightly
 unowned. Decided (maintainer): ✅ one child per regression in this epic (rejected: drill only; one bench quest for all
 four crates; Drop).
 
-- `Nightly (Rust supplemental benchmarks)`: [moq-hls include lookups](/quest/0.22.0/ci/nightly/hls-include-lookup.md),
+- `Nightly (Rust supplemental benchmarks)`: moq-hls include lookups (fixed by [moq-dev/moq#11613](https://github.com/moq-dev/moq/pull/11613)),
   `moq-e2ee` protection (accepted 2026-12-10 with no owner as the per-group and per-datagram-run key derivation
   `moq-e2ee-01` requires ([moq-dev/moq#10184](https://github.com/moq-dev/moq/pull/10184)) plus a more realistic
   datagram bench, measured in [moq-dev/moq#11058](https://github.com/moq-dev/moq/pull/11058); the crate and bench leave
@@ -669,7 +669,7 @@ Fixed in [moq-dev/moq#10625](https://github.com/moq-dev/moq/pull/10625):
   first group they had not yet written.
 
 New children:
-- [Gate's `check py` on a read-only cache](/quest/0.22.0/ci/nightly/gate-py-readonly.md): repeated 12-03's
+- Gate's `check py` on a read-only cache (fixed in [moq-dev/moq#11612](https://github.com/moq-dev/moq/pull/11612)): repeated 12-03's
   `not writeable` rmeta, exposed by [moq-dev/moq#9760](https://github.com/moq-dev/moq/pull/9760) moving Gate to
   a hosted runner. Gate is a release-check member, but it stays in m3 under the 2026-12-03 rule.
 - kuic's 256-stream cells in `Nightly (Rust shared bench targets)`: the receive cells (+21% to +23%)
@@ -802,5 +802,5 @@ Owned elsewhere:
 
 Signal-only failures in run `49036477014` (not release blockers; separated by [the workflow split](https://github.com/moq-dev/moq/pull/11622)):
 - 8 benchmark jobs (`Rust bench targets`, `Rust shared bench targets`, `Relay session benchmarks`, `Rust benchmark tests`, `moq-net session benchmarks`, `moq-net track benchmarks`, `Rust supplemental benchmarks`, `Binding benchmark runners`), partially covered by open children in this epic and B2/release-build issues; re-triage after the `kio` release warning and `nightly-split-signal` land.
-- 5 `quic-interop` peers (`kuic`, `ngtcp2`, `quiche`, `quic-go`, `quinn`): [restore the runner fetch](/quest/0.22.0/ci/nightly/quic-interop-runner.md).
+- 5 `quic-interop` peers (`kuic`, `ngtcp2`, `quiche`, `quic-go`, `quinn`): [restored the pinned runner from a public fork](https://github.com/moq-dev/moq/pull/11646).
 - 2 time-based audits (`Nightly (Audit)` and `Nightly (Go audit)`).

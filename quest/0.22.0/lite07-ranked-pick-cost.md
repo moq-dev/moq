@@ -12,7 +12,3 @@ Found by [moq-dev/moq#11523](https://github.com/moq-dev/moq/pull/11523), which b
 - Index the ranges by rank instead (priority, then order), asking `first_unread` of the best-ranked ranges first and stopping once no lower-ranked range can beat the best found; ranges of one policy share a merged run, so they can be asked as one.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [Stop the ranked read rescanning a stale live backlog per group](/quest/0.22.x/ranked-stale-scan.md) - the per-range half of the same read's cost

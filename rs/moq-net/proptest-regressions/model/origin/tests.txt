@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc a02e4a65aa06048507c8e421554c0fe96dc78f01c4145a79635bbe38f2de64bd # shrinks to seeds = [([0, 0, 0, 0, 0, 0, 0, 0], 0), ([0, 0, 0, 0, 0, 0, 0, 0], 0), ([0, 0, 0, 0, 0, 0, 0, 0], 0), ([0, 0, 0, 0, 0, 0, 0, 0], 0), ([0, 0, 0, 0, 0, 0, 0, 0], 0), ([0, 0, 0, 0, 0, 0, 0, 0], 0), ([0, 0, 0, 0, 0, 0, 0, 0], 0), ([0, 0, 0, 0, 0, 0, 0, 0], 0), ([0, 0, 0, 0, 0, 0, 0, 0], 0), ([0, 0, 0, 0, 0, 0, 0, 0], 0), ([0, 0, 0, 0, 0, 0, 0, 0], 0), ([0, 0, 0, 0, 0, 0, 0, 0], 0), ([0, 0, 0, 0, 0, 0, 0, 0], 0), ([0, 0, 0, 0, 0, 0, 0, 0], 0)], edits = [(0, [0, 0, 0, 0, 0, 0, 0, 0], 1), (48, [118, 201, 174, 151, 12, 146, 230, 232], 151), (57, [2, 228, 96, 15, 119, 115, 42, 115], 27)], hide = 0, early = false
+cc 3dbaa1debb7d31c977087b91c43a830f3142e2374e16ab7a227a9b7e9c82bceb # shrinks to seeds = [([0, 0, 0, 0, 0, 0, 0, 0], 104), ([0, 0, 0, 0, 0, 0, 0, 0], 24)], edits = [(0, [0, 0, 0, 0, 0, 0, 0, 0], 0), (0, [0, 0, 0, 0, 0, 0, 0, 0], 0), (0, [3, 7, 0, 0, 0, 16, 0, 15], 180), (86, [3, 21, 0, 0, 0, 0, 1, 23], 180)], hide = 0, early = false
+cc d4b887a619acedcad0e9a1bd38a41f23624d86afe2385174bde4508d5e220dbc # shrinks to seeds = [([0, 0, 0, 0, 0, 0, 0, 0], 0), ([0, 0, 0, 0, 0, 0, 0, 0], 0), ([0, 0, 0, 0, 0, 0, 0, 0], 0), ([14, 27, 0, 0, 0, 93, 17, 29], 217), ([0, 0, 0, 0, 0, 0, 0, 0], 0), ([0, 0, 0, 0, 0, 0, 0, 0], 0), ([0, 0, 0, 0, 0, 0, 0, 0], 0), ([53, 1, 0, 0, 0, 160, 0, 15], 122), ([0, 0, 0, 0, 0, 0, 0, 0], 0)], edits = [], hide = 0, early = false
