@@ -103,9 +103,6 @@ pub(super) struct Reader {
 	/// Runs of [`Skips`] folded in and not reported yet. Filled only by a drop poll, from what
 	/// [`Skips`] holds, so it never outgrows that.
 	pub(super) skips_queued: RangeSet<u64>,
-	/// The serving copy (by generation) and its floor whose skips below that floor a drop poll
-	/// last kept, and how far it read them; see [`Reader::keep_floor_skips`].
-	pub(super) floor_skips: Option<(u64, u64, track::SkipsSeen)>,
 }
 
 impl Drop for Reader {
@@ -115,7 +112,7 @@ impl Drop for Reader {
 	fn drop(&mut self) {
 		for copy in &self.copies {
 			if !self.route.serves(&copy.track) {
-				self.route.skips.learn(&copy.track.skips());
+				copy.keep_skips(&self.route.skips);
 			}
 		}
 	}
@@ -457,22 +454,20 @@ impl Reader {
 			}
 		}
 
-		let (generation, serving) = {
+		let (generation, serving, harvest) = {
 			let route = self.route.state.read();
-			let generation = match &route.phase {
+			let (generation, serving, harvest) = match &route.phase {
 				Phase::Finished {
-					last: (generation, _), ..
-				} => *generation,
-				_ => route.generation,
+					last: (generation, copy),
+					harvest,
+					..
+				} => (*generation, copy, harvest),
+				_ => (route.generation, &route.copy, &route.harvest),
 			};
 			if self.generation == Some(generation) {
 				return;
 			}
-			let serving = match &route.phase {
-				Phase::Finished { last: (_, copy), .. } => copy.clone(),
-				_ => route.copy.clone(),
-			};
-			(generation, serving)
+			(generation, serving.clone(), harvest.clone())
 		};
 		self.generation = Some(generation);
 		// What a former route gave up is no verdict on the one that serves now.
@@ -511,10 +506,6 @@ impl Reader {
 					false => None,
 				};
 				for copy in &mut self.copies {
-					// Harvested as it is replaced, so a reader joining now finds its skips too.
-					if !copy.replaced {
-						self.route.skips.learn(&copy.track.skips());
-					}
 					copy.replaced = true;
 					copy.cap(boundary, stop, &self.mirrored);
 				}
@@ -526,12 +517,14 @@ impl Reader {
 			None => {
 				self.learn_end(Some(&kio::Waiter::noop()));
 				for copy in self.copies.drain(..) {
-					self.route.skips.learn(&copy.track.skips());
+					copy.keep_skips(&self.route.skips);
 				}
 			}
 		}
 		if let Some((resolved, mut copy)) = returning {
 			copy.generation = generation;
+			copy.harvest = harvest;
+			copy.fills = false;
 			copy.replaced = false;
 			copy.until = None;
 			let capped = copy.cap.take().is_some();
@@ -571,6 +564,7 @@ impl Reader {
 		};
 		let mut copy = Copy {
 			generation,
+			harvest,
 			sub: Copy::subscribe(&track, &self.mirrored, self.audience, span, &resolved),
 			track,
 			floor,
@@ -726,7 +720,7 @@ impl Reader {
 				Some(Retains::No) => {
 					gave_up |= copy.drains.iter().any(|key| !delivered.contains(*key));
 					// Including what it learned since it was replaced, under its cap or not.
-					self.route.skips.learn(&copy.track.skips());
+					copy.keep_skips(&self.route.skips);
 				}
 			}
 		}
@@ -952,7 +946,7 @@ impl Reader {
 	/// from: its own drop poll starts at that floor, so a group the reader still owes under it,
 	/// as after a switch, would otherwise never be reported skipped. Reads only the copy's runs
 	/// that changed since the last poll, and parks `waiter` on the copy, subscribed yet or not.
-	pub(super) fn keep_floor_skips(&mut self, waiter: &kio::Waiter) {
+	pub(super) fn keep_floor_skips(&self, waiter: &kio::Waiter) {
 		let serving = (self.copies.iter().rev()).find(|copy| !copy.replaced && !copy.backfill && !copy.fills);
 		let Some(copy) = serving else {
 			return;
@@ -960,15 +954,7 @@ impl Reader {
 		let Some(floor) = copy.floor.filter(|floor| *floor > 0) else {
 			return;
 		};
-		let mut seen = match self.floor_skips.take() {
-			Some((generation, at, seen)) if generation == copy.generation && at == floor => seen,
-			_ => track::SkipsSeen::default(),
-		};
-		let runs = copy.track.skips_since(&mut seen, floor, waiter);
-		self.floor_skips = Some((copy.generation, floor, seen));
-		if !runs.is_empty() {
-			self.route.skips.learn(&runs);
-		}
+		copy.harvest.keep(&copy.track, &self.route.skips, floor, waiter);
 	}
 
 	/// What [`Retain::owed`] holds: the gaps [`Self::lacking`] finds, less what a copy still
@@ -2242,7 +2228,7 @@ impl Reader {
 			return;
 		}
 		let newest = self.copies.last().expect("checked above");
-		let (generation, track) = (newest.generation, newest.track.clone());
+		let (generation, track, harvest) = (newest.generation, newest.track.clone(), newest.harvest.clone());
 		// What a backfill of this route already failed to get, it would fail to get again.
 		if let Some((refused, range)) = &self.refused
 			&& *refused == generation
@@ -2293,6 +2279,7 @@ impl Reader {
 		};
 		let mut copy = Copy {
 			generation,
+			harvest,
 			sub: Copy::subscribe(&track, &self.mirrored, self.audience, span, &resolved),
 			floor,
 			backfill: raised,

@@ -205,9 +205,9 @@ Sync(r, f) ==
             reps == IF bnd # None THEN capped
                     ELSE IF back # 0 THEN <<r.copies[back]>> ELSE <<>>
             at == IF bnd # None THEN back ELSE IF back # 0 THEN 1 ELSE 0
-            \* Each copy it replaces now, or drops with no boundary, keeps its skips.
+            \* Serve kept the outgoing skips. With no boundary also keep late skips on discarded copies.
             kept == r.kept \cup UNION {trk[r.copies[i].t].skp :
-                        i \in {j \in 1 .. Len(r.copies) : j # back /\ (bnd = None \/ ~r.copies[j].rep)}}
+                        i \in {j \in 1 .. Len(r.copies) : j # back /\ bnd = None}}
         IN
         IF at # 0 THEN
             \* Returning to a route reuses its copy, from the boundary.
@@ -511,7 +511,10 @@ Serve(t) ==
     /\ front.switches < MaxSwitches \/ ~Live(front.cur)
     /\ front' = [front EXCEPT !.cur = t, !.gen = @ + 1,
                               !.switches = @ + (IF Live(front.cur) THEN 1 ELSE 0)]
-    /\ rd' = IF rd.ended = "no" THEN Sync(rd, front') ELSE rd
+    \* The front keeps the outgoing copy's skips once, before readers follow.
+    /\ rd' = IF rd.ended = "no"
+             THEN Sync([rd EXCEPT !.kept = @ \cup trk[front.cur].skp], front')
+             ELSE rd
     /\ UNCHANGED <<trk, reading>>
 
 \* The serving route's copy completed (`Front::track_ended`, `Action::Finish`).

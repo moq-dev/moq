@@ -6695,9 +6695,11 @@ export class Subscriber {
 				.overlapping(start, end)
 				.filter((run) => run.reason === "skip")
 				.map((run) => ({ start: max(run.start, start), end: min(run.end, end) }));
+		hooks.skipSource = (subscriber) => subscriber.#resume?.route ?? subscriber.#state.drops;
 		hooks.skipsSince = (subscriber, seen, below) => {
 			if (subscriber.#resume) return subscriber.#resume.skipsSince(seen, below);
 			const drops = subscriber.#state.drops;
+			if (seen.revision === drops.revision) return [];
 			const changed = seen.revision === 0 ? [{ start: 0n, end: below }] : drops.since(seen.revision);
 			seen.revision = drops.revision;
 			const out: Run[] = [];

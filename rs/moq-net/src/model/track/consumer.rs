@@ -820,6 +820,10 @@ impl Consumer {
 				let Some(c) = state.cache_ref() else {
 					return Poll::<()>::Pending;
 				};
+				// Most readers only need to register their own waiter on the shared scan.
+				if seen.revision == c.drops.changes.revision() {
+					return Poll::Pending;
+				}
 				found = (c.drops.changes.since(seen.revision))
 					.filter(|run| run.start < below && state.skipped(run.start))
 					.map(|run| run.start..run.end.min(below))

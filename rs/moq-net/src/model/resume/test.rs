@@ -1921,6 +1921,88 @@ fn a_skip_on_a_replaced_copy_reaches_its_reader() {
 	assert_eq!(drain_skips(&mut sub), [1..3, 4..6]);
 }
 
+#[test]
+fn floor_skips_wake_the_remaining_reader() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = wire_copy();
+	routes.serve(a.consume());
+	let mut first = unlimited(&logical);
+	let mut other = unlimited(&logical);
+	write(&a, 0);
+	write(&a, 6);
+	for reader in [&mut first, &mut other] {
+		assert_eq!(drain(reader, false), [6, 0]);
+	}
+	let b = wire_copy();
+	write(&b, 6);
+	routes.serve(b.consume());
+	b.skip_groups(1..3);
+	for reader in [&mut first, &mut other] {
+		assert!(matches!(reader.poll_drop(&fresh()), Poll::Ready((run, track::Hole::Skip)) if run == (1..3)));
+	}
+	drop(first);
+	let wake = Arc::new(Wake::default());
+	let waiter = kio::Waiter::new(wake.clone().into());
+	assert!(other.poll_drop(&waiter).is_pending());
+	wake.0.store(false, std::sync::atomic::Ordering::Relaxed);
+	b.skip_groups(4..6);
+	assert!(wake.0.load(std::sync::atomic::Ordering::Relaxed));
+	assert!(matches!(other.poll_drop(&waiter), Poll::Ready((run, track::Hole::Skip)) if run == (4..6)));
+}
+
+#[test]
+fn floor_skips_follow_the_larger_boundary() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = wire_copy();
+	routes.serve(a.consume());
+	let mut high = unlimited(&logical);
+	write(&a, 0);
+	write(&a, 6);
+	let held = recv(&mut high);
+	let b = wire_copy();
+	write(&b, 6);
+	routes.serve(b.consume());
+	let mut low = unlimited(&logical);
+	drop(recv(&mut low));
+	// Only the earlier reader still holds A, so the next switch splits at 10 and 6.
+	write(&a, 10);
+	let c = wire_copy();
+	write(&c, 10);
+	c.skip_groups(1..3);
+	c.skip_groups(7..9);
+	routes.serve(c.consume());
+	assert!(matches!(low.poll_drop(&fresh()), Poll::Ready((run, track::Hole::Skip)) if run == (1..3)));
+	assert!(matches!(high.poll_drop(&fresh()), Poll::Ready((run, track::Hole::Skip)) if run == (1..3)));
+	assert!(matches!(high.poll_drop(&fresh()), Poll::Ready((run, track::Hole::Skip)) if run == (7..9)));
+	drop(held);
+}
+
+#[test]
+fn floor_skips_reach_a_promoted_fill() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = wire_copy();
+	routes.serve(a.consume());
+	let mut sub = unlimited(&logical);
+	write(&a, 0);
+	write(&a, 6);
+	assert_eq!(drain(&mut sub, false), [6, 0]);
+	let b = wire_copy();
+	write(&b, 6);
+	routes.serve(b.consume());
+	assert!(sub.poll_recv_group(&fresh()).is_pending());
+	let c = wire_copy();
+	write(&c, 7);
+	routes.serve(c.consume());
+	assert_eq!(drain(&mut sub, false), [7]);
+	// B's serving copy drained. Its fill is still waiting for the gap below 6.
+	routes.serve(b.consume());
+	b.skip_groups(1..3);
+	assert!(matches!(sub.poll_drop(&fresh()), Poll::Ready((run, track::Hole::Skip)) if run == (1..3)));
+}
+
 /// A skip the serving copy declared below the floor it was asked from reaches a reader still
 /// owed those groups while it reads a group of the backfill under that floor: the copy's own
 /// drop poll starts at its floor, and the backfill is let go of, keeping its skips, only
@@ -1957,6 +2039,15 @@ fn a_skip_below_the_serving_copys_floor_reaches_its_reader() {
 	}
 	skips.sort_by_key(|run| run.start);
 	assert_eq!(skips, [1..3, 4..6]);
+
+	// Releasing the backfill must not make every subsequent live skip consume the
+	// logical track's skip budget. The serving subscription reports those directly.
+	drop(held);
+	write(&b, 0);
+	drop(drain(&mut sub, false));
+	b.skip_groups(7..9);
+	assert!(matches!(sub.poll_drop(&fresh()), Poll::Ready((run, track::Hole::Skip)) if run == (7..9)));
+	assert_eq!(routes.skips.hole_end(7), None);
 }
 
 /// As [`a_skip_below_the_serving_copys_floor_reaches_its_reader`], with the serving copy

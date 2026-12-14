@@ -29,6 +29,8 @@ pub use crate::auth::TokenBench;
 pub use crate::lite::{ClaimBench, ClaimShape, GrantBench, RequestBench};
 /// Lite-07 publisher run loops for the publisher bench.
 pub use crate::lite::{CoverageBench, UpdateBench};
+#[cfg(feature = "_fuzz")]
+pub use crate::model::SkipSwitch;
 
 use bytes::Bytes;
 

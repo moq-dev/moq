@@ -330,6 +330,12 @@ class Route {
 	readonly readers = new Set<Reader>();
 	/** What any copy of the track declared skipped, which outlives that copy. */
 	readonly skips = new Skips();
+	// A generation can have several underlying tracks, e.g. when a failed subscription is
+	// renewed. Share revisions only between readers of the same history, even after replacement.
+	#harvest = new WeakMap<
+		object,
+		{ generation: number; below: bigint; seen: SkipsSeenState; released: SkipsSeenState }
+	>();
 	/** Called once the last reader leaves. */
 	idle: () => void = () => {};
 	/** Called once a reader subscribes a copy, or moves one onto a new source. */
@@ -349,6 +355,30 @@ class Route {
 
 	#bump(): void {
 		this.changed.update((n) => n + 1);
+	}
+
+	/** Keep skips below the largest resume floor, or the whole history on replacement and close. */
+	keepSkips(copy: Copy, floor?: bigint): void {
+		const source = hooks.skipSource(copy.sub);
+		let held = this.#harvest.get(source);
+		if (!held || held.generation < copy.generation) {
+			held = { generation: copy.generation, below: 0n, seen: { revision: 0 }, released: { revision: 0 } };
+			this.#harvest.set(source, held);
+		}
+		// Closing a backfill or an older subscription to this source must not widen the
+		// serving copy's floor. Share a separate cursor across all full scans.
+		if (floor === undefined) {
+			const runs = hooks.skipsSince(copy.sub, held.released, UNBOUNDED);
+			if (runs.length) this.skips.learn(runs);
+			return;
+		}
+		const below = max(held.below, floor);
+		// The first revision scan covers the prefix. A wider reader also needs older skips
+		// above the previous floor, before advancing past any changes in that span.
+		const extra = held.below > 0n && held.below < below ? hooks.skippedIn(copy.sub, held.below, below) : [];
+		const changed = hooks.skipsSince(copy.sub, held.seen, below);
+		if (extra.length || changed.length) this.skips.learn(extra.concat(changed));
+		held.below = below;
 	}
 
 	/** Serve the track from `source` from now on, subscribing every reader to it. */
@@ -805,7 +835,7 @@ class Reader implements ResumeSource {
 		if (boundary !== undefined) {
 			for (const copy of this.#copies) {
 				// Harvested as it is replaced, so a reader joining now finds its skips too.
-				if (!copy.replaced) this.#keepSkips(copy);
+				if (!copy.replaced) this.route.keepSkips(copy);
 				copy.replaced = true;
 				this.#cap(copy, boundary);
 			}
@@ -818,7 +848,7 @@ class Reader implements ResumeSource {
 			const incumbent = route.incumbent;
 			this.#dropCopies((copy) => copy.source.from.closed !== incumbent?.from.closed);
 			for (const copy of this.#copies) {
-				if (!copy.replaced) this.#keepSkips(copy);
+				if (!copy.replaced) this.route.keepSkips(copy);
 				copy.replaced = true;
 			}
 		}
@@ -837,6 +867,7 @@ class Reader implements ResumeSource {
 			// boundary, is the capped copies' to deliver.
 			if (boundary !== undefined) copy.floor = max(copy.floor ?? 0n, boundary);
 			copy.backfill = undefined;
+			copy.fills = undefined;
 			this.#update(copy);
 			this.#bound(copy);
 			this.#copies.push(copy);
@@ -2669,16 +2700,10 @@ class Reader implements ResumeSource {
 
 	#drop(copy: Copy, abort?: Error): void {
 		// Including what it learned since it was replaced, under its bound or not.
-		this.#keepSkips(copy);
+		this.route.keepSkips(copy);
 		copy.unplace?.();
 		copy.sub.close(abort);
 		copy.source.release();
-	}
-
-	// Keep every skip `copy` declared on the route, before the reader stops holding it: a skip is the
-	// content's own. Mirrors the Rust `Skips::learn` calls in `Reader`.
-	#keepSkips(copy: Copy): void {
-		this.route.skips.learn(hooks.skippedIn(copy.sub, 0n, UNBOUNDED));
 	}
 
 	/**
@@ -2692,6 +2717,10 @@ class Reader implements ResumeSource {
 	): (Recv & { kind: "drop" }) | undefined {
 		this.sync();
 		if (this.#closed) return undefined;
+		const serving = this.#serving();
+		if (serving && !serving.replaced && !serving.fills && !serving.backfill && serving.floor) {
+			this.route.keepSkips(serving, serving.floor);
+		}
 		const { start, end = UNBOUNDED } = this.#shell.cursor.peek();
 		const window = this.#window();
 		const view = `${start}:${end}:${window
@@ -2778,10 +2807,11 @@ class Reader implements ResumeSource {
 		seen.revision = skips.revision;
 		seen.copies ??= new WeakMap();
 		for (const copy of this.#copies) {
-			let child = seen.copies.get(copy.sub);
+			const source = hooks.skipSource(copy.sub);
+			let child = seen.copies.get(source);
 			if (!child) {
 				child = { revision: 0 };
-				seen.copies.set(copy.sub, child);
+				seen.copies.set(source, child);
 			}
 			for (const run of hooks.skipsSince(copy.sub, child, below)) insertRun(out, run.start, run.end);
 		}
