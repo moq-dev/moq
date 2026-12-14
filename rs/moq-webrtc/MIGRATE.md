@@ -40,15 +40,15 @@ The path is an `impl Into<moq_net::Path>`: pass a `Path`, from `moq_net::Path::n
 `Client::publish(url, source)` and `Client::pull(url, &broadcast, &catalog)` resolve once the session ends, instead of once it negotiates.
 `publish` takes a resolved `moq_mux::Source` instead of an origin and path, and `pull` (formerly `subscribe(url, broadcast)`) takes the broadcast and the `moq_mux::catalog::Producer` its renditions are published on.
 
-When the session ends, `pull` drops every media track unfinished; the caller owns the catalog and ends it.
+On DTLS close_notify, `pull` finishes the media tracks and catalog so readers can drain buffered frames. The caller still owns the broadcast.
 
 Spawn or select on the future to run other work alongside it, and drop it to end the session.
-A peer disconnect resolves `Ok(())`, as does a source broadcast that ends cleanly, once its last frames are sent. A `publish` whose source route fails errors, as does a WHEP server session's `Response::run`.
+A clean close resolves `Ok(())`. Losing ICE consent fails the session. A WHIP push requires a same-origin `Location` and sends a `DELETE` after closing. A `publish` whose source route fails errors, as does a WHEP server session's `Response::run`.
 
-### A WHIP `DELETE` lingers
+### A clean WHIP end lingers
 
-After a `DELETE`, a WHIP server session's `Response::run` finishes the ingest and resolves only once the finished broadcast has stayed up for the ingest's `moq_mux::Ingest::linger` (default 30 s).
-Drop the future to close the broadcast early. A peer that disconnects without one still closes it at once.
+After a `DELETE` or DTLS close_notify, a WHIP server session's `Response::run` finishes the ingest and resolves only once the finished broadcast has stayed up for the ingest's `moq_mux::Ingest::linger` (default 30 s).
+Drop the future to close the broadcast early. A peer that vanishes without either signal closes it at once.
 
 ### Errors and re-exports ([#8268](https://github.com/moq-dev/moq/pull/8268), [#9930](https://github.com/moq-dev/moq/pull/9930), [#8247](https://github.com/moq-dev/moq/pull/8247), [#10687](https://github.com/moq-dev/moq/pull/10687))
 

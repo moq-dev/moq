@@ -7,6 +7,8 @@
 //! bitstream / RTP packetization is identical to the WHEP server path, so
 //! most of the work lives in the crate-private egress source.
 
+use std::sync::Arc;
+
 use str0m::{
 	Candidate,
 	change::SdpAnswer,
@@ -63,6 +65,19 @@ pub(crate) async fn dial(client: &Client, url: Url, source: moq_mux::Source) -> 
 		return Err(Error::HttpStatus(res.status().as_u16()));
 	}
 
+	// Only the dialed origin can authorize a DELETE carrying its credentials.
+	let mut resource = res
+		.headers()
+		.get(reqwest::header::LOCATION)
+		.and_then(|value| value.to_str().ok())
+		.filter(|value| !value.trim().is_empty())
+		.and_then(|location| url.join(location).ok())
+		.filter(|resource| resource.origin() == url.origin() && res.url().origin() == url.origin())
+		.ok_or_else(|| Error::Http(Arc::new(std::io::Error::other("expected a same-origin WHIP Location"))))?;
+	if resource.query().is_none() {
+		resource.set_query(url.query());
+	}
+
 	let body = res.text().await.map_err(crate::Error::http)?;
 	let answer = SdpAnswer::from_sdp_string(&body).map_err(|err| Error::InvalidSdp(err.to_string()))?;
 
@@ -74,5 +89,20 @@ pub(crate) async fn dial(client: &Client, url: Url, source: moq_mux::Source) -> 
 	for mid in mids {
 		session.open_media(mid)?;
 	}
-	session::end("whip client", session.run().await)
+	session::end("whip client", session.run().await)?;
+
+	// Do not follow a redirect that could replay the DELETE against another origin.
+	let res = reqwest::Client::builder()
+		.redirect(reqwest::redirect::Policy::none())
+		.build()
+		.map_err(Error::http)?
+		.delete(resource)
+		.send()
+		.await
+		.map_err(Error::http)?;
+	// The peer may already have released the resource on close_notify.
+	if !res.status().is_success() && res.status() != reqwest::StatusCode::NOT_FOUND {
+		return Err(Error::HttpStatus(res.status().as_u16()));
+	}
+	Ok(())
 }
