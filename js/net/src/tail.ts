@@ -4,7 +4,7 @@ import { Runs } from "./drops.ts";
 import { StreamCode } from "./error.ts";
 import { type Run, runGaps } from "./internal.ts";
 import { GRACE, Ledger, MAX_RUNS } from "./ledger.ts";
-import { max, min } from "./util/key.ts";
+import { max, min, UNBOUNDED } from "./util/key.ts";
 
 /** How a {@link Tail} measures its grace. */
 export interface TailOptions {
@@ -81,7 +81,7 @@ export class Tail {
 
 	/** Release what the tail keeps beside its ledger, once its subscription ended. */
 	close(): void {
-		this.#dropped.set(0n, this.#dropped.all.at(-1)?.end ?? 0n);
+		this.#dropped.set(0n, UNBOUNDED);
 		this.#retired = undefined;
 		this.#held.clear();
 	}
@@ -212,14 +212,13 @@ export class Tail {
 		const run = this.#dropped.at(key);
 		if (run) return run.code;
 		const retired = this.#retired;
-		if (
-			retired &&
-			retired.start <= key &&
-			key < retired.end &&
-			(key < (this.#ledger.forgotten ?? 0n) || this.covers(key, key + 1n))
-		)
-			return StreamCode.Cancel;
+		if (retired && retired.start <= key && key < retired.end && this.isSpent(key)) return StreamCode.Cancel;
 		return undefined;
+	}
+
+	/** Whether a missing key needs a fresh subscription, as in {@link spent}. */
+	isSpent(key: bigint): boolean {
+		return key < (this.#ledger.forgotten ?? 0n) || this.covers(key, key + 1n);
 	}
 
 	/** Restart the age of every gap reaching into `[start, end)`, which the demand newly asks for. */

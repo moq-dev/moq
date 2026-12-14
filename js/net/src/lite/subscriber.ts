@@ -2226,10 +2226,10 @@ export class Subscriber {
 				entry.consumedId === consumed.id &&
 				entry.track.name === track
 			) {
+				// Another subscription may already have recovered a spent key into this copy.
+				if (hooks.producerHoldsGroup(entry.track, key, true)) return true;
 				const largest = entry.track.largest()?.group;
-				if (largest !== undefined && key <= largest && !entry.tail.covers(key, key + 1n)) return true;
-				if (entry.tail.dropped(key) === undefined && hooks.producerHoldsGroup(entry.track, key, true))
-					return true;
+				if (largest !== undefined && key <= largest && !entry.tail.isSpent(key)) return true;
 			}
 		}
 		return false;
@@ -3639,7 +3639,6 @@ export class Subscriber {
 				throw new Error(`unknown subscription: id=${group.subscribe}`);
 			}
 
-			stream.stop(StreamCode.Cancel);
 			return;
 		}
 
