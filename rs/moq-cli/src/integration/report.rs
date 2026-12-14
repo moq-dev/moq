@@ -232,7 +232,7 @@ async fn a_late_sink_reads_the_final_report() {
 		.expect("spawn the import");
 	let mut stdin = import.stdin.take().expect("stdin");
 	stdin.write_all(CLIP).await.expect("write stdin");
-	let deadline = kio::clock::now() + TIMEOUT;
+	let deadline = kio::clock::now().checked_add(TIMEOUT).unwrap();
 	drop(stdin);
 	let mut stderr = BufReader::new(import.stderr.take().expect("stderr")).lines();
 	let ended = kio::clock::timeout_at(deadline, async {
