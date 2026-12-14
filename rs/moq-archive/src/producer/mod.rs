@@ -425,20 +425,10 @@ impl<S: ObjectStore> Producer<S> {
 		for (name, track) in &held {
 			if let Some((end, mode)) = track.marker(finished, &shared.config) {
 				let path = push(&layout::track_dir(store.prefix(), name)?, layout::TRACK_END)?;
-				match store
-					.inner()
-					.put_opts(&path, PutPayload::from(end.encode()?), mode.into())
-					.await
+				if let Some(stored) = store.write(&path, &end.encode()?, mode).await?
+					&& End::decode(&stored)? != end
 				{
-					Ok(_) => {}
-					// The previous PUT may have committed before its reply was lost.
-					Err(object_store::Error::AlreadyExists { .. }) => {
-						let stored = End::decode(&store.inner().get(&path).await?.bytes().await?)?;
-						if stored != end {
-							return Err(Error::Conflict(path.to_string()));
-						}
-					}
-					Err(err) => return Err(err.into()),
+					return Err(Error::Conflict(path.to_string()));
 				}
 			}
 		}

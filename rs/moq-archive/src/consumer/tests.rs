@@ -2343,8 +2343,14 @@ async fn stale_deletes_fail_until_confirmation_catches_up() {
 		assert!(index::refresh_skips(mock, &index).await.unwrap().is_empty());
 		assert!(index::pruned(mock, &index, (0, 0)).await.unwrap());
 		assert_eq!(index.lock().unwrap().len(), 0);
+		mock.take();
 		mock.fail_delimiter();
-		assert!(mock.list_with_delimiter(Some(archive.store.prefix())).await.is_err());
+		let broadcast = broadcast::Info::new().produce();
+		assert!(
+			Consumer::open(archive.store.clone(), broadcast, Config::default())
+				.await
+				.is_err()
+		);
 		assert!(mock.take().contains(&Op::Delimiter("rec".into())));
 	}
 }
@@ -2431,4 +2437,39 @@ async fn losing_a_continuation_aborts_only_that_group() {
 		assert_eq!(fetch(&broadcast, "t", 1).await.unwrap(), expected(false, 1, 0..1));
 		not_found(fetch(&broadcast, "t", 0).await);
 	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fill_can_confirm_a_missing_continuation_before_the_live_cursor() {
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	for sequence in [0, 1] {
+		archive.object("t", 0, groups(&[sequence])).await;
+	}
+	let broadcast = broadcast::Info::new().produce();
+	let mut consumer = Consumer::open(archive.store.clone(), broadcast.clone(), Config::default())
+		.await
+		.unwrap();
+	let track = broadcast.consume().track("t").unwrap();
+	let mut reader = track
+		.subscribe(Subscription::default().with_ranges([from(1).with_order(Order::Ascending)]))
+		.await
+		.unwrap()
+		.ordered();
+	let mut group = reader.next_group().await.unwrap().unwrap();
+	assert!(group.read_frame().await.unwrap().is_some());
+	let index = &consumer.tracks["t"].index;
+	archive.object("t", 1, vec![frames(false, 1, 1..2)]).await;
+	archive.prune("t", 0).await;
+	// A fill's reconciliation sees the new continuation without advancing the feed.
+	assert!(index::pruned(archive.store.inner(), index, (0, 0)).await.unwrap());
+	let path = index.lock().unwrap().newest().unwrap().1;
+	archive.store.inner().delete(&path).await.unwrap();
+	assert!(index::pruned(archive.store.inner(), index, (1, 1)).await.unwrap());
+	archive.complete().await;
+	let last = refresh(consumer.shared.clone(), consumer.snapshots(), HashSet::new(), false)
+		.await
+		.unwrap();
+	consumer.apply(last).unwrap();
+	assert!(group.read_frame().await.is_err());
 }

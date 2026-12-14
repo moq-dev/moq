@@ -439,12 +439,7 @@ async fn refresh<S: ObjectStore>(
 				_ => object(&shared, &track.index, &path, start, timed).await?,
 			};
 			match loaded {
-				Some(object) => {
-					fetched.push(track::Update::Media(object));
-					if let Some(sequence) = track.index.lock().unwrap().torn(start) {
-						fetched.push(track::Update::LostContinuation(sequence));
-					}
-				}
+				Some(object) => fetched.push(track::Update::Media(object)),
 				None if start.1 > 0 => fetched.push(track::Update::LostContinuation(start.0)),
 				None => {}
 			}
@@ -482,7 +477,10 @@ async fn object<S: ObjectStore>(
 		Ok(object) => Ok(Some(object)),
 		Err(err) => match index::pruned(shared.store.inner(), index, start).await {
 			Ok(true) => Ok(None),
-			Ok(false) => Err(err),
+			Ok(false) => {
+				tracing::warn!(%path, %err, "archived object is unavailable");
+				Err(err)
+			}
 			Err(list) => {
 				tracing::warn!(%path, %err, %list, "archived object is unavailable to read or list");
 				Err(err)

@@ -856,22 +856,13 @@ impl<S: ObjectStore> Track<S> {
 			if let Some(properties) = &mut self.info {
 				properties.owed = true;
 			}
-			let store = self.shared.store.inner();
-			let payload = PutPayload::from(bytes.clone());
-			match store
-				.put_opts(&path, payload, self.shared.config.put_mode().into())
-				.await
+			if let Some(existing) = self
+				.shared
+				.store
+				.write(&path, &bytes, self.shared.config.put_mode())
+				.await? && existing != bytes
 			{
-				Ok(_) => {}
-				// Written already, by an earlier attempt that failed to report success. Only a
-				// create collides, so an exclusive producer never reads here.
-				Err(object_store::Error::AlreadyExists { .. }) => {
-					let existing = store.get(&path).await?.bytes().await?;
-					if existing != bytes {
-						return Err(Error::Conflict(path.to_string()));
-					}
-				}
-				Err(err) => return Err(err.into()),
+				return Err(Error::Conflict(path.to_string()));
 			}
 		}
 		Ok(())

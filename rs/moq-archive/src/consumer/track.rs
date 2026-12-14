@@ -137,19 +137,13 @@ impl Live {
 	/// Feed `objects`' entries from sequence `from` on, in order, answering the holes between
 	/// them by the skips the objects and the track's skip-only records, which `index` holds.
 	pub fn push(&mut self, objects: &[Update], from: u64, index: &mut Index) -> Result<()> {
+		self.check_continuation(index)?;
 		let mut next = self.reach.read().next();
 		for update in objects {
 			let object = match update {
 				Update::Media(object) => object,
 				Update::LostContinuation(sequence) => {
-					if let Some(open) = &mut self.open
-						&& open.sequence == *sequence
-					{
-						if let Some((group, _)) = open.feed.take() {
-							group.abort();
-						}
-						self.requests.drop_groups(*sequence..*sequence + 1)?;
-					}
+					self.lost(*sequence)?;
 					continue;
 				}
 			};
@@ -172,6 +166,7 @@ impl Live {
 				self.entry(entry, first)?;
 				next = Some(entry.sequence + 1);
 			}
+			self.check_continuation(index)?;
 		}
 		if let Some(next) = next
 			&& let Ok(mut reach) = self.reach.write()
@@ -184,6 +179,29 @@ impl Live {
 				}) => Reach::Open(*sequence, progress.consume()),
 				_ => Reach::Closed(next - 1),
 			};
+		}
+		Ok(())
+	}
+
+	/// A fill can discover and lose a continuation before the live cursor
+	/// ever lists it. Check under the index lock before closing its predecessor.
+	fn check_continuation(&mut self, index: &Index) -> Result<()> {
+		if let Some(object) = &self.newest {
+			let start = object.start()?;
+			if let Some(sequence) = index.torn((start.group, start.frame)) {
+				self.lost(sequence)?;
+			}
+		}
+		Ok(())
+	}
+
+	fn lost(&mut self, sequence: u64) -> Result<()> {
+		if let Some(open) = &mut self.open
+			&& open.sequence == sequence
+			&& let Some((group, _)) = open.feed.take()
+		{
+			group.abort();
+			self.requests.drop_groups(sequence..sequence + 1)?;
 		}
 		Ok(())
 	}
@@ -299,6 +317,7 @@ impl Live {
 	/// finishing, `None`, just past its newest stored group. The keys between are answered as a
 	/// hole the newest object bounds.
 	pub fn end(&mut self, end: Option<End>, index: &mut Index) -> Result<()> {
+		self.check_continuation(index)?;
 		self.close(None)?;
 		let next = self.reach.read().next().unwrap_or(0);
 		let at = match end {
@@ -544,10 +563,7 @@ async fn load<S: ObjectStore>(
 	match super::object(shared, index, path, start, timed).await {
 		Ok(Some(object)) => Ok(object),
 		Ok(None) => Err(Read::Missing),
-		Err(err) => {
-			tracing::warn!(%path, %err, "archived object is unavailable");
-			Err(Read::Failed)
-		}
+		Err(_) => Err(Read::Failed),
 	}
 }
 
