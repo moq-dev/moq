@@ -77,7 +77,7 @@ def run(root, *args):
 
 
 def cargo_metadata(root):
-    return json.loads(run(root, "cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"))
+    return json.loads(run(root, "cargo", "metadata", "--no-deps", "--format-version", "1", "--frozen"))
 
 
 def packages(root, metadata=None):
@@ -399,11 +399,14 @@ def set_rust(root, names, target, changelogs):
     today = date.today()
     for name in names:
         stamp_changelog(changelogs[name], name, target, today)
-    # Path dependents outside the workspace lock its versions too. Edit only those
-    # entries, as a resolve would need every dependency of those projects cached.
+    sync_locks(root, dict.fromkeys(names, target))
+
+
+def sync_locks(root, versions):
+    """Edit path entries without resolving the standalone projects' dependencies."""
     for lock in standalone_locks(root):
         text = original = lock.read_text()
-        for name in names:
+        for name, target in versions.items():
             pattern = rf'^\[\[package\]\]\nname = "{re.escape(name)}"\nversion = "([^"\n]+)"\n(?!source = )'
             if re.search(pattern, text, re.MULTILINE):
                 text = replace(text, pattern, target)
@@ -413,12 +416,20 @@ def set_rust(root, names, target, changelogs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("target", nargs="?", help="0.MINOR.0 for a cut; omit to check")
+    parser.add_argument(
+        "target",
+        nargs="?",
+        help="0.MINOR.0 for a cut, sync-locks to refresh standalone Cargo.lock files, or omit to check",
+    )
     parser.add_argument("--group", help="advance this Rust version group's lagging members to target's minor")
     parser.add_argument("--root", type=Path, default=ROOT, help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
         root = args.root.resolve()
+        if args.target == "sync-locks" and not args.group:
+            metadata = cargo_metadata(root)
+            sync_locks(root, {p["name"]: p["version"] for p in metadata["packages"]})
+            return 0
         config = json.loads((root / "version.json").read_text())
         if args.group:
             if not args.target:
