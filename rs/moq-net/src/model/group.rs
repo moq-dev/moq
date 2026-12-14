@@ -3229,6 +3229,7 @@ impl Producer {
 		let original_fin = state.range_end.is_none().then_some(fin);
 		// Finished short of its transport bound, a bounded copy reached the group's own end too.
 		let whole = state.range_end.is_none_or(|bound| fin < bound);
+		state.pace.flush_window();
 		state.charge.finish(whole);
 		if let Some(content) = &state.content {
 			content.siblings.update(&state.charge);

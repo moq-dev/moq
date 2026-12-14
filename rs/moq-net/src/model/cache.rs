@@ -1406,7 +1406,7 @@ impl Report {
 /// Gross bytes a track writes before a frame write settles its eviction debt itself,
 /// so a track appending frames to open groups (never inserting another group) still
 /// pays. Coarse: the cost is one track-state lock per threshold crossing.
-const WRITE_CHARGE_THRESHOLD: u64 = 256 * 1024;
+pub(super) const WRITE_CHARGE_THRESHOLD: u64 = 256 * 1024;
 
 /// Maximum cadence for write-driven expiry scans, in the pool's coarse ticks.
 ///

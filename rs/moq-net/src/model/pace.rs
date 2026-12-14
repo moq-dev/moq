@@ -67,7 +67,7 @@ pub(super) struct Pace {
 	// The writer's waker: a group has one writer, so one slot, far smaller than a list.
 	writer: Mutex<Option<Waker>>,
 	// Told when the fastest reader takes a frame the copy still holds, for the session
-	// live-edge budget and the pool’s unread window.
+	// live-edge budget and the pool's unread window.
 	report: OnceLock<cache::Report>,
 	// Where each cursor of the copy reads next, and the slowest as a shed last found it.
 	readers: Mutex<Readers>,
@@ -149,7 +149,10 @@ impl Pace {
 		cursors.push(Arc::downgrade(&reading));
 		self.moved.store(true, Ordering::Relaxed);
 		if let Some(report) = self.report.get() {
-			report.update(|w| w.readers += 1);
+			report.update(|window| {
+				window.readers += 1;
+				self.snapshot(window);
+			});
 		}
 		Reading(reading)
 	}
@@ -214,12 +217,14 @@ impl Pace {
 			return;
 		}
 		// SeqCst pairs with `park`: either this sees the writer parked, or it sees the read.
-		self.read.fetch_max(end, Ordering::SeqCst);
+		let prior = self.read.fetch_max(end, Ordering::SeqCst);
 		self.wake();
 		if let Some(report) = self.report.get()
 			&& end > self.front.load(Ordering::SeqCst)
 		{
-			report.update(|w| w.front = w.front.max(end));
+			if Self::sample(prior, end) {
+				report.update(|window| self.snapshot(window));
+			}
 			report.took();
 		}
 	}
@@ -282,18 +287,39 @@ impl Pace {
 		self.took(self.written());
 	}
 
+	// Keep small groups exact. For longer runs, sample both ends together at the
+	// pool's settlement cadence, bounding drift to one batch per copy.
+	#[inline]
+	fn sample(prior: u64, end: u64) -> bool {
+		prior < cache::WRITE_CHARGE_THRESHOLD
+			|| prior / cache::WRITE_CHARGE_THRESHOLD != end / cache::WRITE_CHARGE_THRESHOLD
+	}
+
+	fn snapshot(&self, window: &mut cache::Window) {
+		window.written = self.written();
+		// The log's first slot is already pinned in the entry overhead.
+		window.front = self
+			.read()
+			.max(self.front.load(Ordering::Acquire))
+			.max(size_of::<super::group::Entry>() as u64);
+	}
+
+	/// Flush any partial batch at the end of a copy.
+	pub fn flush_window(&self) {
+		if let Some(report) = self.report.get() {
+			report.update(|window| self.snapshot(window));
+		}
+	}
+
 	/// Count a committed frame costing `cost`, returning where it ends.
 	///
 	/// Called under the group's lock, so commits never race.
 	pub fn commit(&self, cost: u64) -> u64 {
-		let end = self.written() + cost;
+		let prior = self.written();
+		let end = prior + cost;
 		self.written.store(end, Ordering::Release);
-		if let Some(report) = self.report.get() {
-			report.update(|w| {
-				// The log's first slot is already pinned in the entry overhead.
-				w.front = w.front.max(size_of::<super::group::Entry>() as u64);
-				w.written = end;
-			});
+		if Self::sample(prior, end) {
+			self.flush_window();
 		}
 		end
 	}
@@ -303,9 +329,7 @@ impl Pace {
 	pub fn shed(&self, end: u64) {
 		// SeqCst pairs with `park`, as a read does.
 		self.front.fetch_max(end, Ordering::SeqCst);
-		if let Some(report) = self.report.get() {
-			report.update(|w| w.front = w.front.max(end));
-		}
+		self.flush_window();
 		self.wake();
 	}
 

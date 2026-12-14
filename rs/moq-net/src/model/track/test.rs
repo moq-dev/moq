@@ -27023,15 +27023,17 @@ fn unread_window_follows_the_fastest_reader() {
 fn shed_credits_canonical_payload_once() {
 	let (pool, producer) = pooled(4 * 1024 * 1024);
 	let mut live = producer.append_next().unwrap();
-	write_numbered(&mut live, 0..3, None);
+
 	let handle = live.handle();
 	let content = handle.activate_content().unwrap().unwrap();
+	let empty = content.cost();
+	write_numbered(&mut live, 0..3, None);
 	let mut other = group::Producer::new(
 		group::Info { start: live.start },
 		Info::default(),
 		producer.state.read().cache.clone(),
 	);
-	other.handle().share_content(content);
+	other.handle().share_content(content.clone());
 	write_numbered(&mut other, 0..2, None);
 	let payload = numbered(0).len() as u64;
 	let before = pool.used();
@@ -27044,6 +27046,9 @@ fn shed_credits_canonical_payload_once() {
 	let freed = handle.shed(2 * payload, payload);
 	assert!(freed >= payload);
 	assert_eq!(freed, before - pool.used());
+	other.handle().shed_all();
+	handle.shed_all();
+	assert_eq!(content.cost(), empty, "the last release frees the weak index too");
 }
 
 /// A flight sheds its front under pool debt like the copy it replays, so a pool far
