@@ -1,5 +1,46 @@
 [
 	{
+		"name": "thumbnail alternatives, unknown format and newer entry",
+		"catalog": {
+			"thumbnail": {
+				"renditions": {
+					"full": { "mime": "image/png", "width": 1920, "height": 1080 },
+					"small": { "mime": "image/jpeg", "width": 160, "height": 90 },
+					"other": { "mime": "image/example", "width": 1, "height": 1 },
+					"next": { "version": 5 }
+				}
+			}
+		},
+		"thumbnail": ["full", "other", "small"],
+		"skipped": { "thumbnail": { "next": 5 } }
+	},
+	{
+		"name": "thumbnail without a MIME type",
+		"catalog": { "thumbnail": { "renditions": { "still": { "width": 1, "height": 1 } } } },
+		"refused": true
+	},
+	{
+		"name": "thumbnail with zero height",
+		"catalog": { "thumbnail": { "renditions": { "still": { "mime": "image/png", "width": 1, "height": 0 } } } },
+		"refused": true
+	},
+	{
+		"name": "thumbnail with oversized width",
+		"catalog": {
+			"thumbnail": { "renditions": { "still": { "mime": "image/png", "width": 4294967296, "height": 1 } } }
+		},
+		"refused": true
+	},
+	{
+		"name": "thumbnail with a null reference",
+		"catalog": {
+			"thumbnail": {
+				"renditions": { "still": { "broadcast": null, "mime": "image/png", "width": 1, "height": 1 } }
+			}
+		},
+		"refused": true
+	},
+	{
 		"name": "video codec 'avc1.64001f'",
 		"catalog": {
 			"video": {

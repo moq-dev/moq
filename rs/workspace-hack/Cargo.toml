@@ -35,6 +35,7 @@ clack-host = { version = "0.2" }
 clap = { version = "4", features = ["cargo", "derive"] }
 clap_builder = { version = "4", default-features = false, features = ["cargo", "color", "help", "std", "suggestions", "usage"] }
 const-oid = { version = "0.10", default-features = false, features = ["db"] }
+crc32fast = { version = "1" }
 crossbeam-utils = { version = "0.8" }
 crypto-common = { version = "0.1", default-features = false, features = ["std"] }
 der = { version = "0.8", default-features = false, features = ["derive", "flagset", "oid", "pem", "std"] }
@@ -43,6 +44,7 @@ digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["s
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid"] }
 either = { version = "1", features = ["use_std"] }
 fastrand = { version = "2", features = ["js"] }
+flate2 = { version = "1", features = ["zlib-rs"] }
 flume = { version = "0.12" }
 foldhash = { version = "0.2" }
 form_urlencoded = { version = "1" }
@@ -86,6 +88,7 @@ serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "
 serde_spanned = { version = "1", default-features = false, features = ["serde", "std"] }
 serde_with = { version = "3", features = ["base64", "hex", "json"] }
 signature = { version = "3", default-features = false, features = ["alloc", "rand_core"] }
+simd-adler32 = { version = "0.3" }
 siphasher = { version = "1" }
 slab = { version = "0.4" }
 smallvec = { version = "1", default-features = false, features = ["const_new", "union", "write"] }
@@ -125,6 +128,7 @@ clack-host = { version = "0.2" }
 clap = { version = "4", features = ["cargo", "derive"] }
 clap_builder = { version = "4", default-features = false, features = ["cargo", "color", "help", "std", "suggestions", "usage"] }
 const-oid = { version = "0.10", default-features = false, features = ["db"] }
+crc32fast = { version = "1" }
 crossbeam-utils = { version = "0.8" }
 crypto-common = { version = "0.1", default-features = false, features = ["std"] }
 der = { version = "0.8", default-features = false, features = ["derive", "flagset", "oid", "pem", "std"] }
@@ -135,6 +139,7 @@ digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["a
 displaydoc = { version = "0.2" }
 either = { version = "1", features = ["use_std"] }
 fastrand = { version = "2", features = ["js"] }
+flate2 = { version = "1", features = ["zlib-rs"] }
 flume = { version = "0.12" }
 foldhash = { version = "0.2" }
 form_urlencoded = { version = "1" }
@@ -178,6 +183,7 @@ serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "
 serde_spanned = { version = "1", default-features = false, features = ["serde", "std"] }
 serde_with = { version = "3", features = ["base64", "hex", "json"] }
 signature = { version = "3", default-features = false, features = ["alloc", "rand_core"] }
+simd-adler32 = { version = "0.3" }
 siphasher = { version = "1" }
 slab = { version = "0.4" }
 smallvec = { version = "1", default-features = false, features = ["const_new", "union", "write"] }
@@ -212,12 +218,12 @@ bitflags = { version = "2", default-features = false, features = ["std"] }
 block2 = { version = "0.6" }
 dispatch2 = { version = "0.3" }
 errno = { version = "0.3" }
-flate2 = { version = "1", features = ["zlib-rs"] }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "tls12"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2", features = ["extra_traits"] }
+miniz_oxide = { version = "0.8", features = ["simd"] }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
 objc2 = { version = "0.6" }
 objc2-audio-toolbox = { version = "0.3", default-features = false, features = ["AUComponent", "AudioCodec", "AudioComponent", "AudioConverter", "AudioFormat", "AudioOutputUnit", "AudioServices", "AudioSession", "AudioUnitProperties", "libc", "objc2-core-audio", "objc2-core-audio-types", "objc2-core-foundation", "std"] }
@@ -243,12 +249,12 @@ bitflags = { version = "2", default-features = false, features = ["std"] }
 block2 = { version = "0.6" }
 dispatch2 = { version = "0.3" }
 errno = { version = "0.3" }
-flate2 = { version = "1", features = ["zlib-rs"] }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "tls12"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2", features = ["extra_traits"] }
+miniz_oxide = { version = "0.8", features = ["simd"] }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
 objc2 = { version = "0.6" }
 objc2-audio-toolbox = { version = "0.3", default-features = false, features = ["AUComponent", "AudioCodec", "AudioComponent", "AudioConverter", "AudioFormat", "AudioOutputUnit", "AudioServices", "AudioSession", "AudioUnitProperties", "libc", "objc2-core-audio", "objc2-core-audio-types", "objc2-core-foundation", "std"] }
@@ -274,7 +280,6 @@ bitflags = { version = "2", default-features = false, features = ["std"] }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd"] }
 event-listener = { version = "5" }
 event-listener-strategy = { version = "0.5" }
-flate2 = { version = "1", features = ["zlib-rs"] }
 futures-io = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
@@ -282,6 +287,7 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["http1"
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2", features = ["extra_traits"] }
 linux-raw-sys = { version = "0.12", features = ["auxvec", "elf", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
+miniz_oxide = { version = "0.8", features = ["simd"] }
 nom-15128469a54ed75a = { package = "nom", version = "7" }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
 proc-macro2 = { version = "1" }
@@ -302,7 +308,6 @@ bitflags = { version = "2", default-features = false, features = ["std"] }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd"] }
 event-listener = { version = "5" }
 event-listener-strategy = { version = "0.5" }
-flate2 = { version = "1", features = ["zlib-rs"] }
 futures-io = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
@@ -310,6 +315,7 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["http1"
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2", features = ["extra_traits"] }
 linux-raw-sys = { version = "0.12", features = ["auxvec", "elf", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
+miniz_oxide = { version = "0.8", features = ["simd"] }
 nom-15128469a54ed75a = { package = "nom", version = "7" }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
 proc-macro2 = { version = "1" }
@@ -325,7 +331,6 @@ uuid = { version = "1", default-features = false, features = ["serde"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 
 [target.x86_64-pc-windows-msvc.dependencies]
-flate2 = { version = "1", features = ["zlib-rs"] }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "tls12"] }
@@ -345,7 +350,6 @@ windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", feat
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 
 [target.x86_64-pc-windows-msvc.build-dependencies]
-flate2 = { version = "1", features = ["zlib-rs"] }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "tls12"] }
@@ -369,7 +373,6 @@ bitflags = { version = "2", default-features = false, features = ["std"] }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd"] }
 event-listener = { version = "5" }
 event-listener-strategy = { version = "0.5" }
-flate2 = { version = "1", features = ["zlib-rs"] }
 futures-io = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
@@ -377,6 +380,7 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["http1"
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2", features = ["extra_traits"] }
 linux-raw-sys = { version = "0.12", features = ["auxvec", "elf", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
+miniz_oxide = { version = "0.8", features = ["simd"] }
 nom-15128469a54ed75a = { package = "nom", version = "7" }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
 proc-macro2 = { version = "1" }
@@ -397,7 +401,6 @@ bitflags = { version = "2", default-features = false, features = ["std"] }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd"] }
 event-listener = { version = "5" }
 event-listener-strategy = { version = "0.5" }
-flate2 = { version = "1", features = ["zlib-rs"] }
 futures-io = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
@@ -405,6 +408,7 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["http1"
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2", features = ["extra_traits"] }
 linux-raw-sys = { version = "0.12", features = ["auxvec", "elf", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
+miniz_oxide = { version = "0.8", features = ["simd"] }
 nom-15128469a54ed75a = { package = "nom", version = "7" }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
 proc-macro2 = { version = "1" }

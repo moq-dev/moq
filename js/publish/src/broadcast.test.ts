@@ -740,6 +740,11 @@ test("a minted track name skips names already in the catalog", async () => {
 	broadcast.audio("video/1").config.set(audioConfig);
 	broadcast.catalog.mutate((catalog) => {
 		catalog.json = { tracks: { meta: { mode: "stream", track: "video/2" } } };
+		catalog.thumbnail = {
+			renditions: {
+				preview: { mime: "image/png", width: Catalog.u53(320), height: Catalog.u53(180), track: "video/3" },
+			},
+		};
 	});
 	const video = broadcast.video("video");
 	video.config.set(videoConfig);
@@ -747,7 +752,7 @@ test("a minted track name skips names already in the catalog", async () => {
 
 	video.config.set({ ...videoConfig, codec: "vp8" });
 	await settle();
-	expect((await readCatalog(broadcast))?.video?.renditions.video?.track).toBe("video/3");
+	expect((await readCatalog(broadcast))?.video?.renditions.video?.track).toBe("video/4");
 
 	broadcast.close();
 });

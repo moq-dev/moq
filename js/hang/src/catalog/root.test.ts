@@ -27,6 +27,19 @@ test("base catalog preserves unknown sections", () => {
 	expect(parsed.scte35).toEqual({ spliceId: 42 });
 });
 
+test("thumbnail tracks round-trip with their image size and reference", () => {
+	const small = { track: "preview.jpg", mime: "image/jpeg", width: u53(320), height: u53(180) };
+	const catalog = { thumbnail: { renditions: { small: { version: 4, ...small } } } };
+	const parsed = RootSchema.parse(catalog);
+	expect(parsed.thumbnail?.renditions.small).toEqual(small);
+	expect(encode(parsed)).toEqual(catalog);
+	expect(encode({ thumbnail: { renditions: {} } })).toEqual({});
+	for (const width of [u53(0), u53(2 ** 32)]) {
+		const invalid = { ...small, width };
+		expect(() => encode({ thumbnail: { renditions: { invalid } } })).toThrow();
+	}
+});
+
 test("extended schema validates app sections", () => {
 	const Scte35Schema = z.object({ spliceId: z.number() });
 	const ExtendedSchema = z.extend(RootSchema, { scte35: z.optional(Scte35Schema) });
@@ -324,6 +337,7 @@ test("a newer entry is skipped", () => {
 		video: { renditions: { compat: avc, next: { version: 5, codec: 42 } } },
 		audio: { renditions: { next: { version: 6 } } },
 		text: { renditions: { next: { version: 5 } } },
+		thumbnail: { renditions: { next: { version: 5 } } },
 		json: { tracks: { next: { version: 5 } } },
 		binary: { tracks: { next: { version: 5, mode: [] } } },
 		include: { next: { version: 5, broadcast: 7 } },
@@ -337,6 +351,7 @@ test("a newer entry is skipped", () => {
 		video: { next: 5 },
 		audio: { next: 6 },
 		text: { next: 5 },
+		thumbnail: { next: 5 },
 		json: { next: 5 },
 		binary: { next: 5 },
 		include: { next: 5 },

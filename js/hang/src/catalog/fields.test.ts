@@ -11,6 +11,7 @@ import { JsonConfigSchema, JsonSchema } from "./json.ts";
 import { RootSchema } from "./root.ts";
 import { StatsSchema } from "./stats.ts";
 import { TextConfigSchema, TextSchema } from "./text.ts";
+import { ThumbnailConfigSchema, ThumbnailSchema } from "./thumbnail.ts";
 import { TimelineSchema } from "./timeline.ts";
 import {
 	ChromaticitySchema,
@@ -43,6 +44,8 @@ const schemas: Record<string, { shape: Record<string, unknown> }> = {
 	audioConfig: AudioConfigSchema,
 	text: TextSchema,
 	textConfig: TextConfigSchema,
+	thumbnail: ThumbnailSchema,
+	thumbnailConfig: ThumbnailConfigSchema,
 	json: JsonSchema,
 	jsonConfig: JsonConfigSchema,
 	binary: BinarySchema,

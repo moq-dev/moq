@@ -45,7 +45,7 @@ whether or not its session carries the compression.
 }
 ```
 
-Each rendition extends the WebCodecs `VideoDecoderConfig` or
+Each video or audio rendition extends the WebCodecs `VideoDecoderConfig` or
 `AudioDecoderConfig`. Every WebCodecs codec is fair game; H.264, H.265, VP8,
 VP9, AV1, AAC, and Opus are what the tools produce today. Properties shared by
 every video rendition (display size, rotation, flip) sit at the section root.
@@ -114,11 +114,38 @@ single-track codec importers, and raw codec streams do not. Bad caption data nev
 caption message is skipped. Each frame's timestamp is the cue's start time on the
 same media clock, so cues schedule against the same playhead.
 
+## Thumbnails
+
+To show a preview without subscribing to video, pick a `thumbnail` rendition
+by image type and size. Each group contains one complete image.
+
+```json
+{
+  "thumbnail": {
+    "renditions": {
+      "preview": { "mime": "image/jpeg", "width": 320, "height": 180 },
+      "full": { "mime": "image/png", "width": 1920, "height": 1080 }
+    }
+  }
+}
+```
+
+In Rust, use one `moq_video::thumbnail::Producer` per rendition. Call
+`update` with each captured or decoded frame and drive `refresh` alongside
+capture. The surface must support CPU readback through `Surface::to_rgba`.
+
+The first live reader triggers the first encode. Later joins and
+[`refresh()` requests](/concept/moq-lite#refresh) share the next encode once
+the track's interval permits it, even on a static screen. Remote refresh
+requires moq-lite 07 at every hop. A reader can receive a cached image or
+one already in flight. To see the result of an action, request a refresh
+once it settles and check the sampling time on the broadcast clock. Request
+again if the image predates the action.
+
 ## Data tracks
 
-Not everything in a broadcast is media: a chat log, a telemetry feed, a
-thumbnail, a serialized game state. The `json` and `binary` sections list these
-as plain tracks, split by whether a generic consumer can parse the payload.
+List application data such as chat, telemetry, or serialized state in
+`json` or `binary` according to the payload format.
 
 ```json
 {
@@ -130,16 +157,14 @@ as plain tracks, split by whether a generic consumer can parse the payload.
   },
   "binary": {
     "tracks": {
-      "thumbnail": { "mode": "snapshot", "mime": "image/jpeg" }
+      "state": { "mode": "snapshot", "mime": "application/cbor" }
     }
   }
 }
 ```
 
-Unlike the media sections these are not renditions: each entry is a distinct
-track, not an alternative to choose between. `mode` is required and says how
-groups compose the frames, because reading an append log as a latest-value
-document would silently discard everything but the last payload:
+Each entry is a distinct track. Its required `mode` tells readers how to
+combine frames across groups.
 
 - `snapshot` is lossy. Each group supersedes the previous one, so a consumer reads only the newest. A JSON track may follow the first frame with merge-patch deltas.
 - `stream` is an ordered log: one payload per frame, all in a single group that is never rolled. Retention is still bounded by the group cache, and a consumer that falls behind fails the read rather than silently resuming mid-log.
@@ -195,7 +220,7 @@ describes a demultiplexed stream, is in
 
 ## Container
 
-The `container.kind` on each rendition says how frames are framed:
+The `container.kind` on video, audio, and text renditions specifies the frame layout.
 
 | Kind | Frame layout | Use |
 | --- | --- | --- |

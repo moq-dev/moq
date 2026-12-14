@@ -6594,7 +6594,10 @@ rec {
         features = {
           "default" = [ "std" ];
         };
-        resolvedDefaultFeatures = [ "std" ];
+        resolvedDefaultFeatures = [
+          "default"
+          "std"
+        ];
       };
       "crossbeam-channel" = rec {
         crateName = "crossbeam-channel";
@@ -8803,6 +8806,22 @@ rec {
           "js"
           "std"
         ];
+      };
+      "fdeflate" = rec {
+        crateName = "fdeflate";
+        version = "0.3.7";
+        edition = "2021";
+        sha256 = "130ga18vyxbb5idbgi07njymdaavvk6j08yh1dfarm294ssm6s0y";
+        authors = [
+          "The image-rs Developers"
+        ];
+        dependencies = [
+          {
+            name = "simd-adler32";
+            packageId = "simd-adler32";
+          }
+        ];
+
       };
       "fiat-crypto" = rec {
         crateName = "fiat-crypto";
@@ -15065,6 +15084,24 @@ rec {
         ];
 
       };
+      "jpeg-encoder" = rec {
+        crateName = "jpeg-encoder";
+        version = "0.7.1";
+        edition = "2024";
+        sha256 = "19k7jkkw5fv0vmd8cgvgr3w276p6nn986aczdcawlzkgp1s0adx0";
+        libName = "jpeg_encoder";
+        authors = [
+          "Volker Ströbel <volkerstroebel@mysurdity.de>"
+        ];
+        features = {
+          "default" = [ "std" ];
+          "simd" = [ "std" ];
+        };
+        resolvedDefaultFeatures = [
+          "default"
+          "std"
+        ];
+      };
       "js-sys" = rec {
         crateName = "js-sys";
         version = "0.3.106";
@@ -17416,6 +17453,12 @@ rec {
             packageId = "adler2";
             usesDefaultFeatures = false;
           }
+          {
+            name = "simd-adler32";
+            packageId = "simd-adler32";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
         ];
         features = {
           "alloc" = [ "dep:alloc" ];
@@ -17430,6 +17473,12 @@ rec {
           "simd" = [ "simd-adler32" ];
           "simd-adler32" = [ "dep:simd-adler32" ];
         };
+        resolvedDefaultFeatures = [
+          "default"
+          "simd"
+          "simd-adler32"
+          "with-alloc"
+        ];
       };
       "miniz_oxide 0.9.1" = rec {
         crateName = "miniz_oxide";
@@ -22193,6 +22242,10 @@ rec {
             packageId = "hang";
           }
           {
+            name = "jpeg-encoder";
+            packageId = "jpeg-encoder";
+          }
+          {
             name = "kio";
             packageId = "kio";
             features = [ "runtime" ];
@@ -22391,6 +22444,10 @@ rec {
             target = { target, features }: ("linux" == target."os" or null);
           }
           {
+            name = "png";
+            packageId = "png";
+          }
+          {
             name = "sync_wrapper";
             packageId = "sync_wrapper";
           }
@@ -22522,6 +22579,10 @@ rec {
           {
             name = "workspace-hack";
             packageId = "workspace-hack";
+          }
+          {
+            name = "zune-jpeg";
+            packageId = "zune-jpeg";
           }
         ];
         features = {
@@ -40525,6 +40586,42 @@ rec {
         ];
 
       };
+      "png" = rec {
+        crateName = "png";
+        version = "0.18.1";
+        edition = "2021";
+        sha256 = "0qca282xp8a6d7mikxrwji3f52mjn4vnqxz2v9iz5adj665rnxk0";
+        authors = [
+          "The image-rs Developers"
+        ];
+        dependencies = [
+          {
+            name = "bitflags";
+            packageId = "bitflags 2.13.2";
+          }
+          {
+            name = "crc32fast";
+            packageId = "crc32fast";
+          }
+          {
+            name = "fdeflate";
+            packageId = "fdeflate";
+          }
+          {
+            name = "flate2";
+            packageId = "flate2";
+          }
+          {
+            name = "miniz_oxide";
+            packageId = "miniz_oxide 0.8.9";
+            features = [ "simd" ];
+          }
+        ];
+        features = {
+          "unstable" = [ "crc32fast/nightly" ];
+          "zlib-rs" = [ "flate2/zlib-rs" ];
+        };
+      };
       "polling" = rec {
         crateName = "polling";
         version = "3.11.0";
@@ -48021,6 +48118,11 @@ rec {
             "const-generics"
           ];
         };
+        resolvedDefaultFeatures = [
+          "const-generics"
+          "default"
+          "std"
+        ];
       };
       "simd_cesu8" = rec {
         crateName = "simd_cesu8";
@@ -61991,6 +62093,10 @@ rec {
             features = [ "db" ];
           }
           {
+            name = "crc32fast";
+            packageId = "crc32fast";
+          }
+          {
             name = "crossbeam-utils";
             packageId = "crossbeam-utils";
           }
@@ -62085,25 +62191,6 @@ rec {
           {
             name = "flate2";
             packageId = "flate2";
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
-            features = [ "zlib-rs" ];
-          }
-          {
-            name = "flate2";
-            packageId = "flate2";
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [ "zlib-rs" ];
-          }
-          {
-            name = "flate2";
-            packageId = "flate2";
-            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
-            features = [ "zlib-rs" ];
-          }
-          {
-            name = "flate2";
-            packageId = "flate2";
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
             features = [ "zlib-rs" ];
           }
           {
@@ -62413,6 +62500,24 @@ rec {
           {
             name = "memchr";
             packageId = "memchr";
+          }
+          {
+            name = "miniz_oxide";
+            packageId = "miniz_oxide 0.8.9";
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [ "simd" ];
+          }
+          {
+            name = "miniz_oxide";
+            packageId = "miniz_oxide 0.8.9";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [ "simd" ];
+          }
+          {
+            name = "miniz_oxide";
+            packageId = "miniz_oxide 0.8.9";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [ "simd" ];
           }
           {
             name = "mio";
@@ -62818,6 +62923,10 @@ rec {
               "alloc"
               "rand_core"
             ];
+          }
+          {
+            name = "simd-adler32";
+            packageId = "simd-adler32";
           }
           {
             name = "siphasher";
@@ -63484,6 +63593,10 @@ rec {
             features = [ "db" ];
           }
           {
+            name = "crc32fast";
+            packageId = "crc32fast";
+          }
+          {
             name = "crossbeam-utils";
             packageId = "crossbeam-utils";
           }
@@ -63596,25 +63709,6 @@ rec {
           {
             name = "flate2";
             packageId = "flate2";
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
-            features = [ "zlib-rs" ];
-          }
-          {
-            name = "flate2";
-            packageId = "flate2";
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [ "zlib-rs" ];
-          }
-          {
-            name = "flate2";
-            packageId = "flate2";
-            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
-            features = [ "zlib-rs" ];
-          }
-          {
-            name = "flate2";
-            packageId = "flate2";
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
             features = [ "zlib-rs" ];
           }
           {
@@ -63924,6 +64018,24 @@ rec {
           {
             name = "memchr";
             packageId = "memchr";
+          }
+          {
+            name = "miniz_oxide";
+            packageId = "miniz_oxide 0.8.9";
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [ "simd" ];
+          }
+          {
+            name = "miniz_oxide";
+            packageId = "miniz_oxide 0.8.9";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [ "simd" ];
+          }
+          {
+            name = "miniz_oxide";
+            packageId = "miniz_oxide 0.8.9";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [ "simd" ];
           }
           {
             name = "mio";
@@ -64329,6 +64441,10 @@ rec {
               "alloc"
               "rand_core"
             ];
+          }
+          {
+            name = "simd-adler32";
+            packageId = "simd-adler32";
           }
           {
             name = "siphasher";

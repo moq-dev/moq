@@ -985,10 +985,8 @@ impl MoqMediaCatalogProducer {
 	/// Set an application catalog section from JSON, refusing reserved section names.
 	///
 	/// `json` is any JSON document. Errors with [`MoqError::Json`] if it doesn't parse, or with
-	/// the reserved-section error if `name` is a HANG root (`video`, `audio`, `sync`, `text`, `json`,
-	/// `binary`, `stats`, `echo`, `include`, or the retired `archive`, `clock`, `media`,
-	/// and `timeline`) or an MSF root (`version`, `generatedAt`, `isComplete`, `tracks`, or
-	/// `initDataList`).
+	/// the reserved-section error if `name` is a reserved Hang or MSF root name,
+	/// including retired sections.
 	pub fn set_section(&self, name: String, json: String) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let value: serde_json::Value = serde_json::from_str(&json)?;

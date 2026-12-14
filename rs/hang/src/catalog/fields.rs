@@ -74,6 +74,8 @@ fn structs() {
 		("audioConfig", fields::<AudioConfig>()),
 		("text", fields::<Text>()),
 		("textConfig", fields::<TextConfig>()),
+		("thumbnail", fields::<Thumbnail>()),
+		("thumbnailConfig", fields::<ThumbnailConfig>()),
 		("json", fields::<Json>()),
 		("binary", fields::<Binary>()),
 		("timeline", fields::<Timeline>()),
@@ -119,6 +121,7 @@ fn flattened() {
 		audio,
 		sync,
 		text,
+		thumbnail,
 		json,
 		binary,
 		stats,
@@ -128,6 +131,7 @@ fn flattened() {
 		skipped,
 	} = &catalog;
 	assert!(!video.is_empty() && !audio.is_empty() && !sync.is_empty() && !text.is_empty());
+	assert!(!thumbnail.is_empty());
 	assert!(!json.is_empty() && !binary.is_empty() && stats.is_some() && echo.is_some() && !include.is_empty());
 	assert!(skipped.is_empty());
 	// `version` is read before any section and never written back.

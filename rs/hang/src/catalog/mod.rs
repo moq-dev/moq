@@ -25,6 +25,7 @@ mod root;
 mod skipped;
 mod stats;
 mod text;
+mod thumbnail;
 mod timeline;
 mod video;
 
@@ -44,6 +45,7 @@ pub use root::*;
 pub use skipped::Skipped;
 pub use stats::*;
 pub use text::*;
+pub use thumbnail::*;
 pub use timeline::*;
 pub use video::*;
 

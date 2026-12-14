@@ -18,6 +18,8 @@ pub struct Skipped {
 	pub audio: BTreeMap<String, u64>,
 	/// Skipped text renditions.
 	pub text: BTreeMap<String, u64>,
+	/// Skipped still image renditions.
+	pub thumbnail: BTreeMap<String, u64>,
 	/// Skipped JSON tracks.
 	pub json: BTreeMap<String, u64>,
 	/// Skipped binary tracks.
@@ -27,11 +29,12 @@ pub struct Skipped {
 }
 
 impl Skipped {
-	fn sections(&self) -> [&BTreeMap<String, u64>; 6] {
+	fn sections(&self) -> [&BTreeMap<String, u64>; 7] {
 		[
 			&self.video,
 			&self.audio,
 			&self.text,
+			&self.thumbnail,
 			&self.json,
 			&self.binary,
 			&self.include,
@@ -165,6 +168,7 @@ impl MapSeed for RootSeed {
 				"video" => (&mut skipped.video, Some("renditions")),
 				"audio" => (&mut skipped.audio, Some("renditions")),
 				"text" => (&mut skipped.text, Some("renditions")),
+				"thumbnail" => (&mut skipped.thumbnail, Some("renditions")),
 				"json" => (&mut skipped.json, Some("tracks")),
 				"binary" => (&mut skipped.binary, Some("tracks")),
 				"include" => (&mut skipped.include, None),
