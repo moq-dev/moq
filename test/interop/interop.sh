@@ -816,12 +816,19 @@ prepare_go() {
     fi
 }
 
-# Generate the host bindings before Gradle resolves the local :moq and
-# :moq-ffi projects. Each run gets its own launcher and runtime jars.
+# Stage the Gradle project so binding generation and compilation can't race
+# another run or a workspace Kotlin check.
 prepare_kt() {
     echo "building Kotlin client (workspace kt/moq)..."
-    if ! (cd "$WORKSPACE" && bash sh/kt/generate.sh &&
-        gradle -p kt -Pinterop="$HARNESS_RUN/kt" :interop:installDist) >"$HARNESS_RUN/kt-build.log" 2>&1; then
+    local src="$HARNESS_RUN/kt-src"
+    if ! (cd "$WORKSPACE" &&
+        mkdir -p "$src"/{moq,moq-ffi,interop} &&
+        cp kt/*.gradle.kts kt/gradle.properties "$src/" &&
+        cp -R kt/moq/{build.gradle.kts,src} "$src/moq/" &&
+        cp kt/moq-ffi/build.gradle.kts "$src/moq-ffi/" &&
+        cp -R "$CLIENTS"/kt/{build.gradle.kts,src} "$src/interop/" &&
+        bash sh/kt/generate.sh "$src" &&
+        gradle -p "$src" :interop:installDist) >"$HARNESS_RUN/kt-build.log" 2>&1; then
         mark_broken kt "Kotlin build failed"
         sed 's/^/        /' "$HARNESS_RUN/kt-build.log" >&2 || true
     fi
@@ -1203,7 +1210,7 @@ binding_client() {
     case "$1" in
         python) BINDING=("$PY" "$CLIENTS/python/interop.py") ;;
         go) BINDING=("$GO_INTEROP") ;;
-        kt) BINDING=("$HARNESS_RUN/kt/bin/interop") ;;
+        kt) BINDING=("$HARNESS_RUN/kt-src/interop/build/install/interop/bin/interop") ;;
         swift) BINDING=("$HARNESS_RUN/swift/interop") ;;
         cpp) BINDING=("$CPP_INTEROP") ;;
     esac

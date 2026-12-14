@@ -459,10 +459,7 @@
 
         quest-cli = quest.packages.${system}.default;
 
-        # The interop client links the host moq-ffi cdylib with swiftc.
-        # Darwin gets its compiler from Xcode.
-        ffiDeps =
-          cppDeps ++ ktDeps ++ goDeps ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.swift.out;
+        ffiDeps = cppDeps ++ ktDeps ++ goDeps;
 
         mkDevShell =
           {
@@ -676,6 +673,10 @@
               env.ANDROID_NDK_HOME = "${ndk}/libexec/android-sdk/ndk/${ndkVersion}";
             }
           );
+
+          # Only the Swift interop client needs the compiler on Linux.
+          # Avoid downloading it for every default or FFI shell.
+          interop-swift = pkgs.swift.out;
 
           # Nightly conformance needs both pinned Moxygen endpoints. Keep this
           # C++ dependency build out of the default shell and flake checks.

@@ -114,8 +114,8 @@ stdin barrier without subscribing to media. Each publisher imports ten nonempty
 H.264 frames in one GOP (the browser encodes the same finite fixture), finishes
 all media and its catalog, and keeps the broadcast available for late readers. Only
 then does the runner release readers. They require all ten frames, natural media
-and catalog EOF, and the exact broadcast's announcement END. After the finish
-handle's real linger expires, the publisher announces a separate untimed health
+and catalog EOF, and the exact broadcast's announcement END. After the
+publisher's linger expires, it announces a separate untimed health
 track. Reading its payload and clean EOF on the original session proves that
 withdrawal was not a transport shutdown. The final FIFO acknowledgement permits
 teardown only; it never ends the linger. The binding publishers linger for ten seconds before closing the broadcast.
@@ -299,8 +299,8 @@ The browser pins through the `versions` attribute on `<moq-watch>` and
 
 You need the workspace toolchain on `PATH` (cargo, ffmpeg, bun, uv, go,
 uniffi-bindgen-go, JDK, Gradle, swiftc, cmake, uniffi-bindgen-cpp, a C/C++ compiler).
-`nix develop` provides these on Linux, including the Chromium build matching the
-workspace's exact npm Playwright pins. On macOS, swiftc comes from Xcode.
+`nix develop` provides the workspace tools and the matching Playwright Chromium.
+The Swift client loads swiftc on demand from the flake on Linux and uses Xcode on macOS.
 
 ```bash
 # Default: rust publishes, rust subscribes (a fast sanity check).

@@ -7,7 +7,13 @@ build=$1
 lib=$2
 case "$(uname)" in
     Darwin) ext=dylib ;;
-    Linux) ext=so ;;
+    Linux)
+        ext=so
+        if command -v nix >/dev/null; then
+            toolchain=$(nix build --no-link --print-out-paths '.#interop-swift^out')
+            export PATH="$toolchain/bin:$PATH"
+        fi
+        ;;
     *)
         echo "unsupported Swift host" >&2
         exit 1

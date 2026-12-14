@@ -33,8 +33,5 @@ rootProject.name = "moq"
 
 include(":moq-ffi", ":moq")
 
-// Only the interop harness needs the JVM executable.
-if (providers.gradleProperty("interop").isPresent) {
-    include(":interop")
-    project(":interop").projectDir = file("../test/interop/clients/kt")
-}
+// Only the interop harness stages the JVM executable alongside these modules.
+if (file("interop").isDirectory) include(":interop")

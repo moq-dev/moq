@@ -284,5 +284,8 @@ fun main(argv: Array<String>) = runBlocking {
                 }
                 else -> error("expected publish or subscribe")
             }
+            // Wait for the transport to drain before the JVM stops the native runtime.
+            client.shutdown()
+            client.session.closed()
         }
 }

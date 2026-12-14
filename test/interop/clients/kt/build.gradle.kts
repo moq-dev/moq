@@ -16,7 +16,3 @@ configurations.all {
 }
 
 application { mainClass.set("MainKt") }
-
-tasks.installDist {
-    destinationDir = file(providers.gradleProperty("interop").get())
-}

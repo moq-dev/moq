@@ -11,6 +11,14 @@ func report(_ line: String) {
     FileHandle.standardOutput.write(Data((line + "\n").utf8))
 }
 
+// A blocking stdin read can prevent a task group from unwinding on failure.
+func fail(_ session: Session, _ message: String) async -> Never {
+    report(message)
+    session.cancel(code: 0)
+    try? await session.closed()
+    exit(1)
+}
+
 struct Options {
     let role: String
     let url: String
@@ -94,7 +102,7 @@ func publish(_ session: Session, _ options: Options) async throws {
         input: .init(format: .f32(), sampleRate: 48_000, channels: UInt32(options.tones.count)),
         output: .init(codec: .opus(), frameDuration: 0.0025), track: "tone")
     try route.announce()
-    try await withThrowingTaskGroup(of: Void.self) { group in
+    await withThrowingTaskGroup(of: Void.self) { group in
         group.addTask { try await tone(audio, options.tones) }
         group.addTask {
             while true {
@@ -103,7 +111,11 @@ func publish(_ session: Session, _ options: Options) async throws {
                 try video.write(bytes)
             }
         }
-        try await group.next()
+        do {
+            try await group.next()
+        } catch {
+            await fail(session, "publisher: \(error)")
+        }
         group.cancelAll()
     }
     try audio.finish()
@@ -222,14 +234,14 @@ func run(_ options: Options) async throws {
 
     // UniFFI waits and the stdin barrier don't all respond to Task cancellation.
     // Close the session explicitly before a subscriber times out.
-    let deadline = Task {
-        try await Task.sleep(for: .seconds(options.timeout))
-        session.cancel(code: 0)
-        try? await session.closed()
-        report("timed out")
-        exit(1)
+    func deadline() -> Task<Void, Error> {
+        Task {
+            try await Task.sleep(for: .seconds(options.timeout))
+            await fail(session, "timed out")
+        }
     }
-    defer { deadline.cancel() }
+    let setup = deadline()
+    defer { setup.cancel() }
     if options.grant {
         let grants = session.grants()
         defer { grants.cancel() }
@@ -243,15 +255,21 @@ func run(_ options: Options) async throws {
         report("auth granted publish=\(publish) subscribe=\(subscribe)")
     }
     if options.role == "publish" {
-        deadline.cancel()
+        setup.cancel()
         try await publish(session, options)
     } else {
         if options.frames != nil {
             report("finish reader ready")
             guard readLine() == "read" else { throw Failure("expected read command") }
         }
+        setup.cancel()
+        let read = deadline()
+        defer { read.cancel() }
         try await subscribe(session, options)
     }
+    // A process exit immediately after cancellation can strand the relay until idle timeout.
+    session.shutdown()
+    try await session.closed()
 }
 
 do {
