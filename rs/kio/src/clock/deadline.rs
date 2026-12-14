@@ -38,12 +38,13 @@ struct Queue {
 	/// written under it, so a reader holding the lock sees the instant it moved to.
 	now: AtomicU64,
 	state: Mutex<State>,
-	/// Where the queue's wall time comes from while entered.
-	wall: Source,
+	source: Source,
 }
 
-/// Where a [`Deadlines`] queue's wall time comes from.
+/// The queue's time source.
 enum Source {
+	/// Read the host at each use, including when a timer outlives its entry guard.
+	Live(fn() -> Instant),
 	/// Its own, fixed to a starting pair and moving with the instants the queue is handed.
 	Own((Instant, Wall)),
 	/// The clock installed where the queue was made, so its wall and instants come from one clock.
@@ -62,9 +63,86 @@ struct State {
 	owner: crate::WaiterList,
 }
 
+impl State {
+	fn due(&mut self, now: Instant) -> Vec<Arc<Mutex<crate::WaiterList>>> {
+		let mut due = Vec::new();
+		while self.armed.first_key_value().is_some_and(|((at, _), _)| *at <= now) {
+			due.push(self.armed.pop_first().unwrap().1);
+		}
+		due
+	}
+}
+
+fn wake_due(due: Vec<Arc<Mutex<crate::WaiterList>>>) {
+	for waiters in due {
+		// A wake may poll the timer or re-enter the event loop.
+		let mut ready = waiters.lock().unwrap().take();
+		ready.wake();
+	}
+}
+
 impl Queue {
 	fn now(&self) -> Instant {
-		Instant::from_nanos(self.now.load(Ordering::Acquire))
+		match self.source {
+			Source::Live(read) => read(),
+			_ => Instant::from_nanos(self.now.load(Ordering::Acquire)),
+		}
+	}
+}
+
+/// Ambient timers for an event loop that schedules its own host alarm.
+///
+/// Keep the [entry guard](Self::enter) alive across calls. After processing work,
+/// [park](Self::park) and schedule one alarm for the returned instant, if any.
+/// Have the waiter enqueue another turn to update the alarm. When the alarm
+/// rings, call [fire](Self::fire), process woken tasks and park again.
+/// Clones share the queue.
+#[derive(Clone)]
+pub struct LiveDeadlines {
+	queue: Deadlines,
+}
+
+impl LiveDeadlines {
+	/// An empty queue on the host monotonic clock, independent of any runtime.
+	pub fn new() -> Self {
+		Self {
+			queue: Deadlines::from_source(super::runtime::host_now(), Source::Live(super::runtime::host_now)),
+		}
+	}
+
+	/// Read live host time and arm ambient sleeps here until the guard drops.
+	/// Nest with [`Deadlines::enter`] in reverse drop order, even without the `runtime` feature.
+	pub fn enter(&self) -> Entered {
+		self.queue.enter()
+	}
+
+	/// Return the earliest deadline and register for an earlier arm or an
+	/// already elapsed one. The first such arm wakes the waiter until re-parked.
+	/// Cancellation and postponement can leave an early alarm, safe to fire.
+	pub fn park(&self, waiter: &crate::Waiter) -> Option<Instant> {
+		self.queue.park(waiter)
+	}
+
+	/// The earliest armed deadline, without registering for changes.
+	pub fn next(&self) -> Option<Instant> {
+		self.queue.next()
+	}
+
+	/// Wake all timers due at one reading of the host clock.
+	pub fn fire(&self) {
+		let mut state = self.queue.0.state.lock().unwrap();
+		let due = state.due(self.queue.now());
+		drop(state);
+		if !due.is_empty() {
+			super::runtime::live_fired();
+		}
+		wake_due(due);
+	}
+}
+
+impl Default for LiveDeadlines {
+	fn default() -> Self {
+		Self::new()
 	}
 }
 
@@ -89,7 +167,7 @@ impl Deadlines {
 		Self::from_source(now, Source::Own((now, wall)))
 	}
 
-	fn from_source(now: Instant, wall: Source) -> Self {
+	fn from_source(now: Instant, source: Source) -> Self {
 		Self(Arc::new(Queue {
 			now: AtomicU64::new(now.to_nanos()),
 			state: Mutex::new(State {
@@ -97,7 +175,7 @@ impl Deadlines {
 				armed: BTreeMap::new(),
 				owner: crate::WaiterList::new(),
 			}),
-			wall,
+			source,
 		}))
 	}
 
@@ -135,17 +213,9 @@ impl Deadlines {
 			if polling {
 				drop(state.owner.take());
 			}
-			let mut due = Vec::new();
-			while state.armed.first_key_value().is_some_and(|((at, _), _)| *at <= now) {
-				due.push(state.armed.pop_first().unwrap().1);
-			}
-			due
+			state.due(now)
 		};
-		for waiters in due {
-			// Take the registrations before waking: a wake may poll the deadline at once.
-			let mut ready = waiters.lock().unwrap().take();
-			ready.wake();
-		}
+		wake_due(due);
 	}
 
 	/// The earliest armed deadline, registering `waiter` to be woken when an earlier
@@ -192,7 +262,7 @@ impl Deadlines {
 	}
 }
 
-/// Keeps a [`Deadlines`] queue the thread's ambient clock; dropping it restores the one before.
+/// Keeps a [`Deadlines`] or [`LiveDeadlines`] queue the thread's ambient clock; dropping it restores the one before.
 ///
 /// Guards must drop in reverse order of entering. Dropping one while a later
 /// guard is still live restores the clock from before it, retires the later
@@ -247,7 +317,8 @@ pub(crate) fn wall() -> Option<Wall> {
 pub(crate) fn origin() -> Option<(Instant, Wall)> {
 	ENTERED.with(|entered| {
 		let entered = entered.borrow();
-		match &entered.as_ref()?.0.wall {
+		match &entered.as_ref()?.0.source {
+			Source::Live(_) => Some(super::runtime::host_anchor()),
 			Source::Own(anchor) => Some(*anchor),
 			#[cfg(feature = "manual")]
 			Source::Installed(clock) => Some(clock.anchor()),
@@ -259,7 +330,7 @@ pub(crate) fn origin() -> Option<(Instant, Wall)> {
 /// The installed clock behind the queue entered on this thread, if any.
 #[cfg(feature = "manual")]
 pub(crate) fn installed() -> Option<crate::clock::Installed> {
-	ENTERED.with(|entered| match &entered.borrow().as_ref()?.0.wall {
+	ENTERED.with(|entered| match &entered.borrow().as_ref()?.0.source {
 		Source::Installed(clock) => Some(clock.clone()),
 		_ => None,
 	})
@@ -268,7 +339,8 @@ pub(crate) fn installed() -> Option<crate::clock::Installed> {
 impl Deadlines {
 	/// The queue's wall time, if it has its own or an installed clock's.
 	pub(crate) fn wall(&self) -> Option<Wall> {
-		match &self.0.wall {
+		match &self.0.source {
+			Source::Live(_) => Some(super::runtime::host_wall()),
 			Source::Own((at, wall)) => Some(wall.saturating_add(self.now().saturating_duration_since(*at))),
 			#[cfg(feature = "manual")]
 			Source::Installed(clock) => Some(clock.wall()),
@@ -276,9 +348,13 @@ impl Deadlines {
 		}
 	}
 
+	pub(super) fn live(&self) -> bool {
+		matches!(self.0.source, Source::Live(_))
+	}
+
 	/// Whether the queue keeps a wall time of its own.
 	pub(crate) fn owns_wall(&self) -> bool {
-		matches!(self.0.wall, Source::Own(_))
+		matches!(self.0.source, Source::Own(_))
 	}
 
 	/// Whether `other` shares this queue.
@@ -382,9 +458,7 @@ impl Deadline {
 			return;
 		}
 		let mut state = self.deadlines.0.state.lock().unwrap();
-		if let Some(key) = self.key.take() {
-			state.armed.remove(&key);
-		}
+		let previous = self.key.take().and_then(|key| state.armed.remove(&key).map(|_| key.0));
 		self.at = at;
 		let Some(at) = at else { return };
 		if at <= self.deadlines.0.now() {
@@ -404,7 +478,9 @@ impl Deadline {
 		// A new arm is progress to the simulator's lost-wakeup probe, as a sleep's is.
 		#[cfg(feature = "sim")]
 		crate::clock::sim::event();
-		if state.armed.first_key_value().is_some_and(|(first, _)| *first == key) {
+		// Moving a live alarm later leaves the old host alarm early but safe.
+		let postponed = self.deadlines.live() && previous.is_some_and(|old| old < at);
+		if !postponed && state.armed.first_key_value().is_some_and(|(first, _)| *first == key) {
 			let mut owner = state.owner.take();
 			drop(state);
 			owner.wake();
@@ -422,8 +498,16 @@ impl Deadline {
 		// Register under the queue's lock, so an `advance` past `at` either happened
 		// first (and we see it) or wakes this registration. A disarmed deadline
 		// registers too, so arming it for a reached instant wakes its poller.
-		let _state = self.deadlines.0.state.lock().unwrap();
+		let mut state = self.deadlines.0.state.lock().unwrap();
 		if self.at.is_some_and(|at| self.deadlines.0.now() >= at) {
+			// Live time can pass the deadline before the host alarm runs.
+			if self.deadlines.live()
+				&& let Some(key) = self.key.take()
+			{
+				state.armed.remove(&key);
+				drop(state);
+				super::runtime::live_fired();
+			}
 			return Poll::Ready(());
 		}
 		waiter.register(&mut self.waiters.lock().unwrap());

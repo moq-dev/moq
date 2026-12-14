@@ -38,6 +38,9 @@ impl Clock {
 	/// the installed or simulated one, else the host's.
 	pub fn current() -> Self {
 		let entered = super::deadline::entered();
+		if entered.as_ref().is_some_and(|queue| queue.live()) {
+			return Self(Source::Host);
+		}
 		if let Some(queue) = entered.as_ref().filter(|queue| queue.owns_wall()) {
 			return Self(Source::Queue(queue.clone()));
 		}
