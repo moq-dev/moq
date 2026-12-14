@@ -406,17 +406,11 @@ async fn announced_reports_a_dropped_prepared_answer() {
 	);
 }
 
-/// A refusal is asked again once the same identity serves the path over another route.
-#[kio::test]
-async fn announced_retries_a_refusal_on_another_route_of_the_identity() {
-	let origin = Hop::new(1).unwrap().produce();
-	let identity = Identity::random();
-	let claim = origin.claim("", options(&identity)).unwrap();
-	let mut announced = origin.consume().follow("live", None).unwrap();
+async fn refuse(announced: &mut Following, claim: &crate::origin::Claim) {
 	let (result, ()) = futures::join!(
 		kio::clock::timeout(Duration::from_secs(1), announced.available()),
 		async {
-			requested(&claim)
+			requested(claim)
 				.await
 				.reject(Error::Stream(crate::StreamError::Unroutable));
 		}
@@ -425,6 +419,16 @@ async fn announced_retries_a_refusal_on_another_route_of_the_identity() {
 		result.expect("the refusal must answer"),
 		Err(Error::Stream(crate::StreamError::Unroutable))
 	));
+}
+
+/// A refusal is asked again once the same identity serves the path over another route.
+#[kio::test]
+async fn announced_retries_a_refusal_on_another_route_of_the_identity() {
+	let origin = Hop::new(1).unwrap().produce();
+	let identity = Identity::random();
+	let claim = origin.claim("", options(&identity)).unwrap();
+	let mut announced = origin.consume().follow("live", None).unwrap();
+	refuse(&mut announced, &claim).await;
 	let _exact = origin.route("live", options(&identity)).unwrap();
 	assert_eq!(
 		available(&mut announced).await.info().identity.as_ref(),
@@ -441,18 +445,7 @@ async fn announced_retries_a_refusal_on_a_covering_claim_announced_alike() {
 	let above = origin.claim("", options(&identity)).unwrap();
 	let exact = origin.claim("live", options(&identity)).unwrap();
 	let mut announced = origin.consume().follow("live", None).unwrap();
-	let (result, ()) = futures::join!(
-		kio::clock::timeout(Duration::from_secs(1), announced.available()),
-		async {
-			requested(&exact)
-				.await
-				.reject(Error::Stream(crate::StreamError::Unroutable));
-		}
-	);
-	assert!(matches!(
-		result.expect("the refusal must answer"),
-		Err(Error::Stream(crate::StreamError::Unroutable))
-	));
+	refuse(&mut announced, &exact).await;
 
 	drop(exact);
 	let served = broadcast::Info::new().produce();
@@ -468,21 +461,21 @@ async fn announced_retries_a_refusal_on_another_handler_announced_alike() {
 	let origin = Hop::new(1).unwrap().produce();
 	let identity = Identity::random();
 	let first = origin.claim("live", options(&identity)).unwrap();
-	let second = origin.claim("live", options(&identity)).unwrap();
+	let mut routes = origin.consume().routes();
+	assert_eq!(routes.next().await.unwrap().kind, RouteKind::Start);
 	let mut announced = origin.consume().follow("live", None).unwrap();
-	let (result, ()) = futures::join!(
-		kio::clock::timeout(Duration::from_secs(1), announced.available()),
-		async {
-			requested(&second)
-				.await
-				.reject(Error::Stream(crate::StreamError::Unroutable));
-		}
+	refuse(&mut announced, &first).await;
+	// The new claim wins while the refusing one still covers the path.
+	let second = origin.claim("live", options(&identity)).unwrap();
+	refuse(&mut announced, &second).await;
+	// Public route listeners see one continuous announcement.
+	assert!(
+		kio::clock::timeout(Duration::from_secs(1), routes.next())
+			.await
+			.is_err()
 	);
-	assert!(matches!(
-		result.expect("the refusal must answer"),
-		Err(Error::Stream(crate::StreamError::Unroutable))
-	));
 
+	// Removing the winner selects the first handler again.
 	drop(second);
 	let served = broadcast::Info::new().produce();
 	let (_again, ()) = futures::join!(available(&mut announced), async {
@@ -512,6 +505,12 @@ async fn announced_waits_for_a_route_change_after_a_refusal() {
 	none(&mut announced).await;
 	let again = kio::clock::timeout(Duration::from_secs(1), claim.requested()).await;
 	assert!(again.is_err(), "the refusing handler was asked again");
+
+	// A covering route changes the table but leaves the exact claim selected.
+	let _above = origin.claim("", RouteOptions::default()).unwrap();
+	none(&mut announced).await;
+	let again = kio::clock::timeout(Duration::from_secs(1), claim.requested()).await;
+	assert!(again.is_err(), "a lower-ranked claim triggered a retry");
 
 	// A publisher takes the path over from the claim, and is handed out.
 	let _publisher = origin.route("live", options(&Identity::random())).unwrap();
