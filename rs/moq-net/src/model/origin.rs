@@ -9786,7 +9786,8 @@ impl Consumer {
 	/// Follow the broadcast at `path` across the identities that serve it.
 	///
 	/// The first [`poll_available`](Following::poll_available) resolves the identity serving the path
-	/// once one is announced, retrying route churn but returning a selected handler's refusal;
+	/// once one is announced and, unless pinned, covering sessions have delivered their initial
+	/// announcements. It retries route churn but returns a selected handler's refusal;
 	/// the call after a refusal waits for the serving route to change. Each later call returns
 	/// another identity taking over, or `None` once the path goes offline, then whatever serves
 	/// it next, even the same identity. Drop what was read from the previous broadcast then:

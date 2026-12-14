@@ -395,6 +395,9 @@ test("a follower is a watch on its path", async () => {
 
 	start(session.stream("room/alice"), "room/alice");
 	await settle();
+	expect(request.active.peek()).toBeUndefined();
+	session.stream("room/alice").synced();
+	await settle();
 	expect(request.active.peek()).toBeDefined();
 
 	request.close();
@@ -614,6 +617,7 @@ test("a discovery failure under a live session retracts what it fed and answers 
 	const watched = origin.follow(path);
 	await settle();
 	start(session.stream("room"), "room");
+	session.stream("room").synced();
 	await settle();
 	expect(wireOf(origin).routes(path)).toBe(true);
 	expect(watched.active.peek()).toBeDefined();
