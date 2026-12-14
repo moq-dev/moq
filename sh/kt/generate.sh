@@ -84,7 +84,7 @@ trap 'rm -rf "$BINDGEN_OUT"' EXIT
 # `--package uniffi-bindgen` would not, so it shares their cache keys. It stays
 # out of py's target/ffi-testing, whose lane it would wait on.
 cargo run --locked --bin uniffi-bindgen --features cli -- \
-    generate --library "$CDYLIB" --language kotlin --no-format --config "$KT_DIR/uniffi.toml" --out-dir "$BINDGEN_OUT"
+    generate --library "$CDYLIB" --language kotlin --no-format --config "$SCRIPT_DIR/../../rs/moq-ffi/uniffi-kotlin.toml" --out-dir "$BINDGEN_OUT"
 
 mkdir -p "$KT_DIR/moq-ffi/src/jvmAndAndroidMain/kotlin/uniffi/moq"
 cp "$BINDGEN_OUT/uniffi/moq/moq.kt" "$KT_DIR/moq-ffi/src/jvmAndAndroidMain/kotlin/uniffi/moq/moq.kt"
