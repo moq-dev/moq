@@ -2026,19 +2026,7 @@ impl<R: Route> Conn<R> {
 					self.qlog
 						.emit_recovery_metrics(p.pto_count, &mut p.data, now, self.orig_rem_cid);
 				}
-				PathTimer::PathValidation => {
-					debug!(%path, "path validation failed");
-					match p.prev.take() {
-						Some(prev) => self.fall_back(now, path, prev.1),
-						None if path == R::ZERO => p.data.challenge = None,
-						// A path of its own, which never validated
-						None => {
-							if let Some(conn) = R::many(self) {
-								conn.path_validation_failed(now, R::id(path));
-							}
-						}
-					}
-				}
+				PathTimer::PathValidation => self.validation_timeout(now, path),
 				PathTimer::KeepAlive => self.probe(now, path),
 				PathTimer::MaxAckDelay => {
 					trace!(%path, "max ack delay reached");
@@ -4578,14 +4566,7 @@ impl<R: Route> Conn<R> {
 				p.timers.set(PathTimer::PathValidation, now.saturating_add(3 * pto));
 			} else {
 				trace!(%path, "new path validated");
-				p.timers.stop(PathTimer::PathValidation);
-				p.data.challenge = None;
-				// Kept only to fall back to while this path validates
-				p.prev = None;
-				if let Some(conn) = R::many(self) {
-					conn.report(R::id(path));
-					conn.on_path_up(now, R::id(path));
-				}
+				self.finish_validation(now, path);
 			}
 		} else if let Some((_, prev)) = p.prev.as_deref_mut()
 			&& remote == prev.remote
@@ -4596,6 +4577,52 @@ impl<R: Route> Conn<R> {
 			prev.challenge = None;
 		} else {
 			debug!(token, "ignoring invalid PATH_RESPONSE");
+		}
+	}
+
+	#[cold]
+	fn validation_timeout(&mut self, now: Instant, path: R::Path) {
+		let p = &mut self.paths[path];
+		// Only a server's outstanding challenge on a validated address is an MTU
+		// re-check. A client starts a new path free of amplification limits.
+		if self.side.is_server() && p.data.validated {
+			debug!(%path, "full-size path challenge timed out");
+			let min = self.config.min_mtu;
+			p.data.mtud = if self.allow_mtud && self.config.mtu_discovery {
+				mtud::MtuDiscovery::new(min, min, Default::default())
+			} else {
+				mtud::MtuDiscovery::disabled(min, min)
+			};
+			p.data.mtud.on_peer_max_udp_payload_size_received(
+				u16::try_from(self.peer_params.max_udp_payload_size.into_inner()).unwrap_or(u16::MAX),
+			);
+			p.data.congestion.on_mtu_update(p.data.current_mtu());
+			self.datagrams().drop_oversized();
+			self.finish_validation(now, path);
+			return;
+		}
+
+		debug!(%path, "path validation failed");
+		match p.prev.take() {
+			Some(prev) => self.fall_back(now, path, prev.1),
+			None if path == R::ZERO => p.data.challenge = None,
+			// A path of its own, which never validated
+			None => {
+				if let Some(conn) = R::many(self) {
+					conn.path_validation_failed(now, R::id(path));
+				}
+			}
+		}
+	}
+
+	fn finish_validation(&mut self, now: Instant, path: R::Path) {
+		let p = &mut self.paths[path];
+		p.timers.stop(PathTimer::PathValidation);
+		p.data.challenge = None;
+		p.prev = None;
+		if let Some(conn) = R::many(self) {
+			conn.report(R::id(path));
+			conn.on_path_up(now, R::id(path));
 		}
 	}
 
