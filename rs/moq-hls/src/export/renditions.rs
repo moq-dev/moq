@@ -535,30 +535,21 @@ impl Producer {
 			.map(|_| ())
 	}
 
-	/// Resolve once every enabled video rendition that listings do not refuse is
-	/// [advertised](Rendition::is_advertised), or, while none is left, once any enabled rendition
-	/// is, so a master playlist can list them.
-	///
-	/// A player keeps the variants of the first master it loads. Audio lists a segment before video
-	/// finishes its first GOP, and one rung of a ladder before another, so a master answered on
-	/// audio or one rung alone would never switch to the rest.
+	/// A player keeps the first master's variants. Wait for every enabled, non-refused
+	/// rendition, since either audio or video can list a segment first.
 	pub(crate) fn poll_advertised(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.state
 			.poll_ref(waiter, |current| {
 				let advertised = |rendition: &Arc<Rendition>| {
 					rendition.is_enabled() && (self.fanout.lazy || rendition.poll_advertised(waiter).is_ready())
 				};
-				let mut video = current
+				let mut listable = current
 					.renditions
 					.values()
-					.filter(|rendition| {
-						rendition.kind == Kind::Video
-							&& rendition.is_enabled()
-							&& rendition.poll_refused(waiter).is_pending()
-					})
+					.filter(|rendition| rendition.is_enabled() && rendition.poll_refused(waiter).is_pending())
 					.peekable();
-				let ready = if video.peek().is_some() {
-					video.all(advertised)
+				let ready = if listable.peek().is_some() {
+					listable.all(advertised)
 				} else {
 					current.renditions.values().any(advertised)
 				};

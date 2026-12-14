@@ -311,10 +311,10 @@ impl Broadcaster {
 		self.renditions.poll_ready(waiter)
 	}
 
-	/// Ready once the [master playlist](Self::master_playlist) lists every video rendition that
-	/// could be listed, or at least one rendition while no video rendition could still be listed. A
-	/// player keeps the variants of the first master it loads, so answer a master only once this is
-	/// ready, or after a bounded wait: how long is the caller's policy.
+	/// Ready once the [master playlist](Self::master_playlist) lists every enabled audio and
+	/// video rendition of this broadcast that hasn't been refused. If none can be listed, an
+	/// included rendition can satisfy the wait. Players keep the first master they load, so
+	/// serve it once ready or after a bounded wait chosen by the caller.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_advertised(&self, waiter: &kio::Waiter) -> Poll<()> {
 		let own = self.renditions.poll_advertised(waiter);
