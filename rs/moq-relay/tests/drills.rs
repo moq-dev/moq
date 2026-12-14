@@ -1016,8 +1016,8 @@ cluster_lanes!(bursts_cross_a_flapping_peer);
 
 /// Drill: [`bursts_cross_a_cluster`], with the relays peering over moq-transport.
 ///
-/// The gap FETCHes cross the peer link as IETF FETCHes, so a group the origin
-/// still holds has to be served through that path too, not refused.
+/// A gap in the latest-only reader can already be cached or arrive on the live
+/// stream. Recovering it with fetch_group need not send an IETF FETCH.
 async fn bursts_cross_a_transport_peer(lane: ClusterLane) {
 	cross_cluster(lane, PeerLink::Transport).await
 }
@@ -1815,6 +1815,7 @@ async fn next_update(announced: &mut moq_net::origin::Routes) -> Option<(moq_net
 
 #[tokio::test]
 async fn lite_subscriber_max_age_skips_bufferbloat() {
+	kio::clock::host_time(); // real relays on real sockets
 	subscriber_max_age_skips_bufferbloat("moq-lite-06").await
 }
 
@@ -1925,6 +1926,13 @@ async fn subscriber_max_age_skips_bufferbloat(version: &str) {
 		.expect("rate-limit queue never filled")
 		.unwrap();
 	assert!(path.overflowed() > 0, "the finite queue did not drop overflow");
+	// Hold a group that started crossing the bottleneck before it was superseded.
+	// The tiny snapshot can overtake its bytes even if nobody skips the backlog.
+	let mut backlogged = kio::clock::timeout(TIMEOUT, groups.recv_group())
+		.await
+		.expect("backlogged group never opened")
+		.unwrap()
+		.expect("subscription ended");
 	// 5.12Mb/s of media behind a 64kb/s link, for a second.
 	for sequence in 2..22 {
 		let group = track
@@ -1942,6 +1950,13 @@ async fn subscriber_max_age_skips_bufferbloat(version: &str) {
 	newest.finish().unwrap();
 	// No successor means this snapshot must survive even after its budget elapsed.
 	kio::clock::sleep(Duration::from_millis(500)).await;
+	assert!(
+		kio::clock::timeout(TIMEOUT, backlogged.read_frame())
+			.await
+			.expect("superseded group stayed open")
+			.is_err(),
+		"superseded group was not skipped"
+	);
 	let sequence = kio::clock::timeout(TIMEOUT, async {
 		loop {
 			let mut group = groups.recv_group().await.unwrap().expect("subscription ended");
