@@ -591,7 +591,7 @@ it("keeps root text IDs and lists each included caption track once", async () =>
 		const catalog = await waitFor(parent.out.catalog, (value) => !!value?.text?.renditions["extra/es"]);
 		expect(catalog?.text?.renditions).toEqual({
 			...root.text?.renditions,
-			"extra/es": { ...caption, broadcast: "extra.hang", track: "es" },
+			"extra/es": { ...caption, broadcast: "extra.hang" as Path.Relative, track: "es" },
 		});
 	} finally {
 		parent.close();
