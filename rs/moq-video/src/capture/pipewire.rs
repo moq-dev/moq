@@ -1369,10 +1369,9 @@ fn frame_data_size(format: VideoFormat, layout: FrameLayout) -> Option<usize> {
 			.checked_sub(1)?
 			.checked_mul(stride)?
 			.checked_add(row_size),
-		// The packed 4:2:2 converter reads whole rows, including the last row's
-		// padding, so the frame has to span every stride it covers.
-		VideoFormat::YUY2 => height.checked_mul(stride),
-		_ => height.checked_sub(1)?.checked_mul(stride)?.checked_add(row_size),
+		// The packed converters (4:2:2 and RGB) take whole rows, including the
+		// last row's padding, so the frame has to span every stride it covers.
+		_ => height.checked_mul(stride),
 	}
 }
 
@@ -1955,7 +1954,7 @@ mod tests {
 			height: 2,
 			source_height: 2,
 		};
-		assert_eq!(frame_data_size(VideoFormat::BGRx, packed), Some(36));
+		assert_eq!(frame_data_size(VideoFormat::BGRx, packed), Some(40));
 
 		let nv12 = FrameLayout {
 			stride: 6,
@@ -1968,6 +1967,25 @@ mod tests {
 			frame_data_size(VideoFormat::BGRx, FrameLayout { stride: 15, ..packed }),
 			None
 		);
+	}
+
+	/// A shared-memory frame with padded rows, cut to the size the capture loop
+	/// reads, converts: the packed RGB converters need the last row's padding.
+	#[test]
+	fn padded_packed_rgb_frame_converts() {
+		let layout = FrameLayout {
+			stride: 4 * 4 + 8,
+			width: 4,
+			height: 2,
+			source_height: 2,
+		};
+		let allocation = vec![0x80; 256];
+		for format in [VideoFormat::BGRx, VideoFormat::RGBx] {
+			let required = frame_data_size(format, layout).unwrap();
+			let bytes = chunk_bytes(&allocation, 0, required).unwrap();
+			let frame = convert(format, &bytes, layout, None).unwrap();
+			assert_eq!((frame.width, frame.height), (4, 2), "{format:?}");
+		}
 	}
 
 	#[test]

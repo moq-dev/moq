@@ -975,7 +975,7 @@ impl I420 {
 	) -> Result<Self, Error> {
 		size.validate(what)?;
 		// `yuv` accepts a last row without its padding but then skips the
-		// final row pair, leaving it black, so insist on whole rows.
+		// final row pair, leaving it unconverted, so insist on whole rows.
 		let needed = (stride as usize).checked_mul(size.height as usize).ok_or_else(|| {
 			Error::codec(anyhow::anyhow!(
 				"{what} {size} to I420: stride {stride} is too large to represent"
