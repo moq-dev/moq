@@ -1804,6 +1804,13 @@ pub(crate) struct StatsPaths {
 /// An accepted session admitted with its lease, scoped origins, stats, and limits,
 /// from [`Cluster::scope`]. Run the session with [`serve`](Self::serve).
 pub struct Admitted {
+	// Only serve may use these origins: it installs the live grant before SETUP OK.
+	session: Scoped,
+	shutdown: crate::shutdown::Observer,
+	own_node: moq_net::NodeId,
+}
+
+pub(crate) struct Scoped {
 	/// The live authorization that must be held for the session's lifetime.
 	pub(crate) lease: auth::Lease,
 	/// Where an admitted publisher writes its broadcasts.
@@ -1815,26 +1822,23 @@ pub struct Admitted {
 	/// The session limits: [`Options::peer`]'s for a grant that names a cluster
 	/// link, [`Options::client`]'s otherwise.
 	pub(crate) limits: moq_net::session::Limits,
-	/// The drain [`serve`](Self::serve) counts the session in.
-	pub(crate) shutdown: crate::shutdown::Observer,
-	/// This relay's identity, which only a session dialing the relay itself declares.
-	pub(crate) own_node: moq_net::NodeId,
 }
 
 impl Admitted {
 	/// The session limits: [`Options::peer`]'s for a grant that names a cluster
 	/// link, [`Options::client`]'s otherwise.
 	pub fn limits(&self) -> moq_net::session::Limits {
-		self.limits
+		self.session.limits
 	}
 
 	/// Answers `handshake` and runs the session until it closes, as the relay runs
 	/// the sessions it accepts itself.
 	///
 	/// Refuses a session declaring this relay's own identity, a dial of itself. Serves
-	/// the session the admitted origins, stats, and limits, and clears the origin of a
-	/// direction it was not admitted for, by its grant or its SETUP role, so one set on
-	/// the [`moq_net::Server`] never reaches a session that may not use it. Counts the session in the relay's drain before the
+	/// the session within both the admission and SETUP roles, clearing any default
+	/// origins on the [`moq_net::Server`]. Each request is checked against the live
+	/// grant, so lease updates and in-band AUTH can widen or narrow publish and
+	/// subscribe prefixes without reconnecting. Counts the session in the relay's drain before the
 	/// SETUP reply, abandons a reply still pending at the drain's deadline, then holds
 	/// the session with [`supervise`](crate::supervise), which brings re-checks,
 	/// revocation, and the drain's GOAWAY. Pass the `registration` from
@@ -1846,14 +1850,17 @@ impl Admitted {
 		registration: Option<crate::session::Registration>,
 	) -> anyhow::Result<()> {
 		let Self {
+			session,
+			shutdown,
+			own_node,
+		} = self;
+		let Scoped {
 			lease,
 			publisher,
 			subscriber,
 			stats,
 			limits,
-			shutdown,
-			own_node,
-		} = self;
+		} = session;
 		if let Some(id) = handshake.declared_node().filter(|id| *id == own_node) {
 			handshake.close(moq_net::SessionError::Internal.into());
 			anyhow::bail!("refused a session declaring this relay's own identity {id}");
@@ -1902,8 +1909,8 @@ impl Admitted {
 impl std::fmt::Debug for Admitted {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("Admitted")
-			.field("root", &self.lease.granted().root)
-			.field("limits", &self.limits)
+			.field("root", &self.session.lease.granted().root)
+			.field("limits", &self.session.limits)
 			.finish_non_exhaustive()
 	}
 }
@@ -2131,13 +2138,13 @@ impl Cluster {
 	/// Waits on the decider for as long as the caller does; the caller owns the
 	/// deadline, as for [`auth::Auth::admit`].
 	#[cfg(test)]
-	pub(crate) async fn admit(&self, auth: &auth::Auth, request: moq_auth::Request) -> Result<Admitted, auth::Error> {
+	pub(crate) async fn admit(&self, auth: &auth::Auth, request: moq_auth::Request) -> Result<Scoped, auth::Error> {
 		let result = async {
 			if !matches!(request.event, moq_auth::Event::Connect) {
 				return Err(auth::Error::Request("admission requires a connect event".into()));
 			}
 			let lease = auth.admit(request.clone()).await?;
-			self.scope(lease, &request)
+			self.scope_fixed(lease, &request)
 		}
 		.await;
 		result.inspect_err(|err| self.shared.refusals.record_auth(err, &request))
@@ -2149,7 +2156,7 @@ impl Cluster {
 		auth: &auth::Auth,
 		request: moq_auth::Request,
 		pacer: Option<auth::Pacer>,
-	) -> Result<Admitted, auth::Error> {
+	) -> Result<Scoped, auth::Error> {
 		let result = async {
 			let lease = auth.admit_paced(request.clone(), pacer).await?;
 			self.scope_session(lease, &request)
@@ -2158,12 +2165,8 @@ impl Cluster {
 		result.inspect_err(|err| self.shared.refusals.record_auth(err, &request))
 	}
 
-	pub(crate) fn scope_session(
-		&self,
-		lease: auth::Lease,
-		request: &moq_auth::Request,
-	) -> Result<Admitted, auth::Error> {
-		let mut admitted = self.scope(lease, request)?;
+	fn scope_session(&self, lease: auth::Lease, request: &moq_auth::Request) -> Result<Scoped, auth::Error> {
+		let mut admitted = self.scope_fixed(lease, request)?;
 		let mut bound = admitted.lease.granted().clone();
 		bound.publish.path = moq_net::Prefixes::all();
 		bound.subscribe.path = moq_net::Prefixes::all();
@@ -2192,16 +2195,22 @@ impl Cluster {
 	/// for a cluster peer it authenticated, then run the session with
 	/// [`Admitted::serve`].
 	///
-	/// The origins are fixed to the admitted grant. The relay's own listeners widen
-	/// them to every path instead, leaving each request to the session's check against
-	/// its live grant, so an in-band AUTH can widen what the session reaches. An
-	/// embedder's session is checked the same way, but its fixed origins bound it: a
-	/// re-check or in-band AUTH narrows what it reaches in place, and a grant wider than
-	/// the admitted one takes a new session.
+	/// Admission fixes the root, mounts, hidden exclusions, link and requested role.
+	/// [`Admitted::serve`] enforces the current grant within those bounds, including
+	/// prefixes added by a lease re-check or, with [`auth::Auth::admit`], in-band AUTH.
 	///
 	/// Fails with [`auth::Error::Forbidden`] when the grant allows neither the role
 	/// `request` asks for nor, without one, either direction.
 	pub fn scope(&self, lease: auth::Lease, request: &moq_auth::Request) -> Result<Admitted, auth::Error> {
+		Ok(Admitted {
+			session: self.scope_session(lease, request)?,
+			shutdown: self.shared.shutdown.clone(),
+			own_node: self.origin.node(),
+		})
+	}
+
+	/// Callers without per-request authorization stay within the initial grant.
+	fn scope_fixed(&self, lease: auth::Lease, request: &moq_auth::Request) -> Result<Scoped, auth::Error> {
 		let token = lease.granted();
 		let publisher = self.publisher(token);
 		let subscriber = self.subscriber(token);
@@ -2253,14 +2262,12 @@ impl Cluster {
 					.with_stats(stats.clone())
 			}),
 		};
-		Ok(Admitted {
+		Ok(Scoped {
 			limits: self.limits(&lease),
 			lease: lease.with_stats(stats.clone()),
 			publisher,
 			subscriber,
 			stats,
-			shutdown: self.shared.shutdown.clone(),
-			own_node: self.origin.node(),
 		})
 	}
 
@@ -2515,8 +2522,8 @@ impl Cluster {
 
 	/// Resolve origin handles for an accepted LAN peer, its routes ranked at
 	/// `--cluster-lan-priority` as a dialed one's are.
-	pub(crate) fn scope_lan(&self, lease: auth::Lease, request: &moq_auth::Request) -> Result<Admitted, auth::Error> {
-		let mut admitted = self.scope(lease, request)?;
+	pub(crate) fn scope_lan(&self, lease: auth::Lease, request: &moq_auth::Request) -> Result<Scoped, auth::Error> {
+		let mut admitted = self.scope_fixed(lease, request)?;
 		let priority = self.shared.config.lan.priority();
 		admitted.publisher = admitted.publisher.map(|origin| origin.with_priority(priority));
 		Ok(admitted)
@@ -3556,7 +3563,7 @@ mod tests {
 				let lease = auth::Lease::new("/", moq_auth::lease::Consumer::fixed(grant)).unwrap();
 				let admitted = match session {
 					true => cluster.scope_session(lease, &request),
-					false => cluster.scope(lease, &request),
+					false => cluster.scope_fixed(lease, &request),
 				}
 				.expect("admitted");
 				let mut announced = admitted.subscriber.expect("subscribe grant").routes();

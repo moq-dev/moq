@@ -17,7 +17,3 @@ Public API: none. Wire: none.
 ## Waiting
 
 - moq-dev/moq: [moq-dev/moq#10666](https://github.com/moq-dev/moq/pull/10666) (`feat/relay-embedding`) merges to `main`. Check with `gh pr view 10666 -R moq-dev/moq --json state` (`MERGED`).
-
-## Related
-
-- [Widen embedded relay sessions on in-band AUTH](/quest/0.22.x/relay-embedder-auth-widen.md) - also changes `Admitted::serve`

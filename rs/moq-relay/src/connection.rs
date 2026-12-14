@@ -215,13 +215,12 @@ impl<R: Incoming> Serving<R> {
 		};
 
 		let transport = request.transport();
-		let cluster::Admitted {
+		let cluster::Scoped {
 			lease,
 			publisher,
 			subscriber,
 			stats,
 			limits,
-			..
 		} = admitted;
 
 		// Accept the connection.
@@ -424,7 +423,7 @@ impl Lifecycle {
 		&self,
 		request: &moq_auth::Request,
 		pacer: Option<auth::Pacer>,
-	) -> Result<(cluster::Admitted, Option<crate::session::Registration>), Rejection> {
+	) -> Result<(cluster::Scoped, Option<crate::session::Registration>), Rejection> {
 		self.span.record("session", &request.id);
 		// Peer-controlled, so recorded escaped rather than displayed raw.
 		if let Some(implementation) = &request.implementation {
@@ -445,7 +444,7 @@ impl Lifecycle {
 		&self,
 		request: &moq_auth::Request,
 		pacer: Option<auth::Pacer>,
-	) -> Result<(cluster::Admitted, Option<crate::session::Registration>), Rejection> {
+	) -> Result<(cluster::Scoped, Option<crate::session::Registration>), Rejection> {
 		if cluster::Cluster::is_lan_path(&request.path) {
 			let Some(presented) = cluster::Cluster::lan_credential(&request.path) else {
 				return Err(Rejection {
