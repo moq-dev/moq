@@ -38,6 +38,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use crate::ice::{Inbound, Packet};
+use socket2::{Domain, Protocol, Socket, Type};
 use str0m::ice::{IceCreds, StunMessage};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -257,7 +258,14 @@ impl Mux {
 	/// the bound port), or the bound address when none are configured. An
 	/// unspecified bind falls back to loopback for local testing.
 	pub(crate) async fn bind(udp_bind: SocketAddr, ice_candidates: &[SocketAddr]) -> Result<Self> {
-		let socket = Arc::new(UdpSocket::bind(udp_bind).await?);
+		let socket = Socket::new(Domain::for_address(udp_bind), Type::DGRAM, Some(Protocol::UDP))?;
+		// Windows defaults to IPv6-only. A wildcard mux must also accept IPv4 peers.
+		if udp_bind.is_ipv6() && udp_bind.ip().is_unspecified() {
+			socket.set_only_v6(false)?;
+		}
+		socket.bind(&udp_bind.into())?;
+		socket.set_nonblocking(true)?;
+		let socket = Arc::new(UdpSocket::from_std(socket.into())?);
 		let local = socket.local_addr()?;
 		let candidates = advertised_candidates(ice_candidates, local)?;
 
