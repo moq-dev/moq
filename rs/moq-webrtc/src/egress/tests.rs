@@ -1,3 +1,5 @@
+mod live;
+
 /// Build an origin producer, spawning its driver on the ambient runtime.
 fn produce_origin() -> moq_net::origin::Producer {
 	let (producer, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());

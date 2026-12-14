@@ -425,8 +425,14 @@ impl Launch {
 
 		// When the peer's SETUP was pre-read (a gated server accept), monitor GOAWAY on
 		// that stream here; otherwise `Unis` does it when the SETUP arrives on the wire.
-		let goaway_recv = peer_setup_stream
-			.map(|reader| ReadGoaways::new(reader.with_stats(&stats).with_version(version), version, goaway.clone()));
+		let goaway_recv = peer_setup_stream.map(|reader| {
+			ReadGoaways::new(
+				reader.with_stats(&stats).with_version(version),
+				version,
+				client,
+				goaway.clone(),
+			)
+		});
 
 		let unis = Unis::new(
 			session.clone(),
@@ -1320,6 +1326,7 @@ impl UniServe {
 					self.step = UniStep::GoAway(ReadGoaways::new(
 						reader.with_version(version),
 						version,
+						self.uni.client,
 						self.uni.goaway.clone(),
 					));
 				}
@@ -1726,16 +1733,18 @@ pub(super) fn control_stream_error(err: Error) -> Error {
 struct ReadGoaways<R: crate::transport::poll::RecvStream> {
 	reader: Reader<R, Version>,
 	version: Version,
+	client: bool,
 	goaway: crate::goaway::Protocol,
 	/// The type of the message whose body is arriving.
 	id: Option<u64>,
 }
 
 impl<R: crate::transport::poll::RecvStream> ReadGoaways<R> {
-	fn new(reader: Reader<R, Version>, version: Version, goaway: crate::goaway::Protocol) -> Self {
+	fn new(reader: Reader<R, Version>, version: Version, client: bool, goaway: crate::goaway::Protocol) -> Self {
 		Self {
 			reader,
 			version,
+			client,
 			goaway,
 			id: None,
 		}
@@ -1770,11 +1779,14 @@ impl<R: crate::transport::poll::RecvStream> ReadGoaways<R> {
 			}
 
 			let msg: ietf::GoAway = body.message(version)?;
+			if !self.client && !msg.new_session_uri.is_empty() {
+				return Poll::Ready(Err(Error::ProtocolViolation));
+			}
 			self.reader
 				.stats()
 				.control(crate::stats::Message::Goaway, body.0.len() + 2, true);
 
-			// The first GOAWAY stands: a repeat only hurts the peer's own drain, so it is ignored.
+			// The first valid GOAWAY stands: a repeat only hurts the peer's own drain, so it is ignored.
 			if !self.goaway.going_away().is_set() {
 				tracing::info!(message = ?msg, "received GOAWAY");
 				let timeout = (msg.timeout > 0).then(|| std::time::Duration::from_millis(msg.timeout));

@@ -6,7 +6,7 @@
 //! `Shared::new`). Taking a lock
 //! of class `B` while holding one of class `A` records the edge `A -> B` in a process-wide
 //! graph, and an edge that closes a cycle (`A -> B` once `B -> ... -> A` is known) exits
-//! the process with both orders' backtraces. Two threads that take the same two locks in
+//! the process with each acquisition site. Two threads that take the same two locks in
 //! opposite orders can deadlock, but only when their timing collides; this catches the
 //! inversion on any run where both orders happen, even sequentially on one thread.
 //!
@@ -52,7 +52,6 @@ mod unchecked {
 #[cfg(debug_assertions)]
 mod checked {
 	use std::{
-		backtrace::Backtrace,
 		cell::RefCell,
 		collections::{HashMap, HashSet, VecDeque},
 		hash::{BuildHasherDefault, Hasher},
@@ -109,6 +108,7 @@ mod checked {
 	}
 
 	type Class = u32;
+	type Caller = &'static Location<'static>;
 
 	#[derive(Default)]
 	struct Graph {
@@ -117,7 +117,7 @@ mod checked {
 		/// Each class's successors: locks taken while holding it.
 		next: Vec<Vec<Class>>,
 		/// Where each edge was first taken.
-		taken: HashMap<(Class, Class), Backtrace>,
+		taken: HashMap<(Class, Class), Caller>,
 	}
 
 	impl Graph {
@@ -156,7 +156,7 @@ mod checked {
 			None
 		}
 
-		fn report(&self, held: Class, taking: Class, back: &[Class]) -> String {
+		fn report(&self, held: Class, taking: Class, back: &[Class], at: Caller) -> String {
 			let mut report = format!(
 				"kio: lock-order cycle, which {VAR}=1 denies.\n\
 				 Taking {} while holding {}, but the opposite order was taken before",
@@ -171,17 +171,15 @@ mod checked {
 			for pair in back.windows(2) {
 				let (from, to) = (pair[0], pair[1]);
 				report.push_str(&format!(
-					"\n\n{} was taken while holding {} at:\n{}",
+					"\n\n{} was taken at {} while holding {}",
 					self.names[to as usize],
-					self.names[from as usize],
-					self.taken[&(from, to)]
+					self.taken[&(from, to)],
+					self.names[from as usize]
 				));
 			}
 			report.push_str(&format!(
-				"\n\nand now {} is taken while holding {} at:\n{}",
-				self.names[taking as usize],
-				self.names[held as usize],
-				Backtrace::force_capture()
+				"\n\nand now {} is taken at {at} while holding {}",
+				self.names[taking as usize], self.names[held as usize]
 			));
 			report
 		}
@@ -247,6 +245,7 @@ mod checked {
 	}
 
 	/// Record taking the lock made at `site`, before blocking on it.
+	#[track_caller]
 	pub(crate) fn acquire(site: &Site) -> Held {
 		if !enabled() {
 			return Held(None);
@@ -259,6 +258,8 @@ mod checked {
 				})
 			})
 		});
+		// Capture before entering the closures so the location belongs to the lock caller.
+		let at = Location::caller();
 		let token = LOCAL.try_with(|local| {
 			let mut local = local.borrow_mut();
 			let local = &mut *local;
@@ -266,7 +267,7 @@ mod checked {
 				let held = local.held[index].0;
 				let edge = u64::from(held) << 32 | u64::from(class);
 				if local.edges.insert(edge) {
-					graph(|graph| record(graph, held, class));
+					graph(|graph| record(graph, held, class, at));
 				}
 			}
 
@@ -284,7 +285,7 @@ mod checked {
 	}
 
 	/// Add the edge `held -> taking`, exiting if the graph already orders them the other way.
-	fn record(graph: &mut Graph, held: Class, taking: Class) {
+	fn record(graph: &mut Graph, held: Class, taking: Class, at: Caller) {
 		if graph.taken.contains_key(&(held, taking)) {
 			return;
 		}
@@ -294,7 +295,7 @@ mod checked {
 			graph.path(taking, held)
 		};
 		if let Some(back) = back {
-			let report = graph.report(held, taking, &back);
+			let report = graph.report(held, taking, &back, at);
 			// Exit rather than panic: a panic in a spawned task never reaches the test, and
 			// one in a `Drop` that locks aborts. Exit rather than abort: an abort hands the
 			// host's crash reporter a core dump. Written to the handle, since libtest's
@@ -304,152 +305,9 @@ mod checked {
 			std::process::exit(101);
 		}
 		graph.next[held as usize].push(taking);
-		graph.taken.insert((held, taking), Backtrace::force_capture());
+		graph.taken.insert((held, taking), at);
 	}
 }
 
 #[cfg(all(test, debug_assertions))]
-mod tests {
-	use crate::{Lock, Producer};
-
-	/// Set in the child process [`checked`] starts, which runs the case itself.
-	const CHILD: &str = "KIO_LOCK_ORDER_TEST_CHILD";
-
-	/// Run `case` in a child process with the checker on, and assert whether it reported a
-	/// cycle. In that child, run `case` and return.
-	///
-	/// Call it from the test's own thread, which libtest names after the test.
-	fn checked(cycle: bool, case: fn()) {
-		child(true, cycle, case);
-	}
-
-	/// [`checked`], with the checker on only if `enabled`, whatever the test runner set.
-	fn child(enabled: bool, cycle: bool, case: fn()) {
-		if std::env::var_os(CHILD).is_some() {
-			case();
-			return;
-		}
-		let test = std::thread::current()
-			.name()
-			.expect("checked runs on the test's own thread")
-			.to_owned();
-		let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-		command.args([&test, "--exact", "--test-threads=1"]).env(CHILD, "1");
-		match enabled {
-			true => command.env("KIO_LOCK_ORDER", "1"),
-			false => command.env_remove("KIO_LOCK_ORDER"),
-		};
-		let output = command.output().unwrap();
-		let stdout = String::from_utf8_lossy(&output.stdout);
-		let stderr = String::from_utf8_lossy(&output.stderr);
-		assert!(stdout.contains("running 1 test"), "no test named {test}: {stdout}");
-		let reported = stderr.contains("lock-order cycle");
-		let code = if reported { 101 } else { 0 };
-		assert_eq!(output.status.code(), Some(code), "{stdout}{stderr}");
-		assert_eq!(reported, cycle, "{stdout}{stderr}");
-	}
-
-	struct First;
-	struct Second;
-	struct Third;
-
-	#[test]
-	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
-	fn an_inversion_on_one_thread_exits() {
-		checked(true, || {
-			let a = Lock::new(First);
-			let b = Lock::new(Second);
-			{
-				let _a = a.lock();
-				let _b = b.lock();
-			}
-			let _b = b.lock();
-			let _a = a.lock();
-		});
-	}
-
-	#[test]
-	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
-	fn an_inversion_across_threads_and_instances_exits() {
-		checked(true, || {
-			// Each call makes fresh instances of the same three roles.
-			fn roles() -> (Producer<First>, Producer<Second>, Producer<Third>) {
-				(Producer::new(First), Producer::new(Second), Producer::new(Third))
-			}
-			let (a, b, c) = roles();
-			// Taken on different threads, never at once.
-			std::thread::scope(|scope| {
-				scope.spawn(|| {
-					let _a = a.read();
-					let _b = b.read();
-				});
-			});
-			std::thread::scope(|scope| {
-				scope.spawn(|| {
-					let _b = b.read();
-					let _c = c.read();
-				});
-			});
-			let (a, _, c) = roles();
-			let _c = c.read();
-			let _a = a.read();
-		});
-	}
-
-	#[test]
-	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
-	fn nesting_one_class_exits() {
-		checked(true, || {
-			// Made at one place, so one role.
-			let [one, two] = [(); 2].map(|()| Producer::new(First));
-			let _one = one.read();
-			let _two = two.read();
-		});
-	}
-
-	#[test]
-	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
-	fn a_consistent_order_passes() {
-		checked(false, || {
-			let a = Lock::new(First);
-			let b = Producer::new(Second);
-			for _ in 0..3 {
-				let _a = a.lock();
-				let _b = b.read();
-			}
-			// Released out of order, then taken alone in the other order: nothing nests.
-			let held_a = a.lock();
-			let held_b = b.read();
-			drop(held_a);
-			drop(held_b);
-			drop(b.read());
-			drop(a.lock());
-		});
-	}
-
-	#[test]
-	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
-	fn one_type_made_at_two_sites_is_two_classes() {
-		checked(false, || {
-			let parent = Lock::new(First);
-			let child = Lock::new(First);
-			let _parent = parent.lock();
-			let _child = child.lock();
-		});
-	}
-
-	#[test]
-	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
-	fn off_unless_enabled() {
-		child(false, false, || {
-			let a = Lock::new(First);
-			let b = Lock::new(Second);
-			{
-				let _a = a.lock();
-				let _b = b.lock();
-			}
-			let _b = b.lock();
-			let _a = a.lock();
-		});
-	}
-}
+mod test;

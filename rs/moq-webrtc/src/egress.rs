@@ -342,9 +342,10 @@ impl Rendition {
 /// last frame went out and the transport would drop that unread tail.
 const MAX_DELAY: Duration = Duration::from_millis(100);
 
+/// Join the latest group and allow [`MAX_DELAY`] for superseded groups.
 fn live() -> moq_net::track::Subscription {
 	moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live {
-		min: Some(MAX_DELAY),
+		min: Some(Duration::ZERO),
 		max: Some(MAX_DELAY),
 	})])
 }

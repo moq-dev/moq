@@ -1,4 +1,4 @@
-# Scheduled CI passes on main
+# [M] Scheduled CI passes on main
 
 ## Goal
 
@@ -642,7 +642,7 @@ four crates; Drop).
   maintainer as noise).
 - `Nightly (Rust bench targets)`: moq-net's deep-history fetch budget (closed 2026-12-12 as noise in
   [moq-dev/moq#11496](https://github.com/moq-dev/moq/pull/11496): the timed write counts 1,903 instructions at
-  `8d36b4c11a` and 1,906 at `a23ea8cc17`; [counting the track target](/quest/0.22.0/ci/nightly/net-track-instructions.md)
+  `8d36b4c11a` and 1,906 at `a23ea8cc17`; counting the track target
   would have shown it).
 - `Shipping sizes`, accepted: libmoq's archives grew 5.0% to 7.1% (x86_64 Linux 15,836,944 to 16,960,400 bytes) and
   the macOS relay's 6.0% (10,442,533 to 11,073,213) because of [moq-dev/moq#10365](https://github.com/moq-dev/moq/pull/10365)

@@ -63,7 +63,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Upgraded<T> {
 	}
 
 	/// Use `config` for every session setting except the wire-format version
-	/// and application protocol, which the handshake negotiates.
+	/// and application protocol, which the handshake negotiates. QMux does not
+	/// pace traffic, so a send or receive rate cap fails session setup with [`Error::InvalidConfig`].
 	pub fn with_session_config(mut self, config: Config) -> Self {
 		self.session = config;
 		self
@@ -86,8 +87,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Upgraded<T> {
 	///
 	/// As with [`Session::connect`], established means the peer's transport parameters
 	/// arrived, so its stream and datagram limits are known. Fails when the subprotocol
-	/// names no QMux version, or with [`Error::HandshakeTimeout`] if the parameters never
-	/// arrive.
+	/// names no QMux version, or with [`Error::HandshakeTimeout`] if the configured
+	/// [`Config::handshake_timeout`] expires.
 	pub async fn connect(self) -> Result<(Session, Driver<Transport<T>>), Error> {
 		self.start(Side::Client).await
 	}
@@ -176,12 +177,13 @@ impl Client {
 	}
 
 	/// Use `config` for every session setting except the wire-format version
-	/// and application protocol, which the handshake negotiates.
+	/// and application protocol, which the handshake negotiates. QMux does not
+	/// pace traffic, so a send or receive rate cap fails session setup with [`Error::InvalidConfig`].
 	///
-	/// The WebSocket handshake already settled the protocol, so the session starts
-	/// without awaiting the peer's transport parameters, failing later with
-	/// [`Error::HandshakeTimeout`] if they never arrive. The socket's message and frame
-	/// sizes are held to one record of `config`.
+	/// Establishment waits for the peer's transport parameters and fails with
+	/// [`Error::HandshakeTimeout`] if the configured [`Config::handshake_timeout`]
+	/// expires. The socket limits each message and frame to the larger of
+	/// `config.max_record_size` and 16 KiB.
 	pub fn with_session_config(mut self, config: Config) -> Self {
 		self.session = config;
 		self
@@ -347,12 +349,13 @@ impl Server {
 	}
 
 	/// Use `config` for every session setting except the wire-format version
-	/// and application protocol, which the handshake negotiates.
+	/// and application protocol, which the handshake negotiates. QMux does not
+	/// pace traffic, so a send or receive rate cap fails session setup with [`Error::InvalidConfig`].
 	///
-	/// The WebSocket handshake already settled the protocol, so the session starts
-	/// without awaiting the peer's transport parameters, failing later with
-	/// [`Error::HandshakeTimeout`] if they never arrive. The socket's message and frame
-	/// sizes are held to one record of `config`.
+	/// Establishment waits for the peer's transport parameters and fails with
+	/// [`Error::HandshakeTimeout`] if the configured [`Config::handshake_timeout`]
+	/// expires. The socket limits each message and frame to the larger of
+	/// `config.max_record_size` and 16 KiB.
 	pub fn with_session_config(mut self, config: Config) -> Self {
 		self.session = config;
 		self
@@ -462,6 +465,9 @@ impl Server {
 			.await
 	}
 }
+
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {

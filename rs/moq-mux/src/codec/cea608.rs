@@ -48,6 +48,7 @@ pub(crate) struct Codec {
 	pub header: usize,
 	pub sei: fn(u8) -> bool,
 	pub sps: fn(u8) -> bool,
+	idr: fn(u8) -> bool,
 	/// The reorder depth an SPS NAL unit bounds; see [`depth`].
 	pub reorder: fn(&[u8]) -> Option<u8>,
 	/// The reorder depth an avcC or hvcC record bounds; see [`depth`].
@@ -59,16 +60,31 @@ impl Codec {
 		header: 1,
 		sei: h264_sei,
 		sps: |header| header & 0x1f == 7,
+		idr: |header| header & 0x1f == 5,
 		reorder: |nal| depth(&crate::codec::h264::config_from_sps(nal).ok()?),
-		record: |record| depth(&crate::codec::h264::config_from_avcc(record).ok()?),
+		record: |record| Self::H264.record_depth(&crate::codec::h264::Avcc::parse(record).ok()?.sps),
 	};
 	pub const H265: Self = Self {
 		header: 2,
 		sei: h265_sei,
 		sps: |header| (header >> 1) & 0x3f == 33,
-		reorder: |nal| depth(&crate::codec::h265::config_from_sps(nal, true).ok()?),
-		record: |record| depth(&crate::codec::h265::config_from_hvcc(record).ok()?),
+		idr: |header| matches!((header >> 1) & 0x3f, 19 | 20),
+		reorder: |nal| {
+			let sps = crate::codec::h265::Sps::parse_or_head(nal).ok()?;
+			if sps.sps.vui_parameters.field_seq_flag {
+				return None;
+			}
+			depth(&crate::codec::h265::config_from_parsed_sps(&sps, true))
+		},
+		record: |record| Self::H265.record_depth(&crate::codec::h265::Hvcc::parse(record).ok()?.sps),
 	};
+
+	/// Every SPS must bound reordering for the record to bound it.
+	pub fn record_depth(self, sets: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Option<u8> {
+		let mut depths = sets.into_iter().map(|sps| (self.reorder)(sps.as_ref()));
+		let first = depths.next()??;
+		depths.try_fold(first, |max, depth| Some(max.max(depth?)))
+	}
 }
 
 /// The most pictures a frame-coded stream reorders across: what its SPS declares, else what its
@@ -82,13 +98,29 @@ fn depth(config: &hang::catalog::VideoConfig) -> Option<u8> {
 	Some(config.reorder.unwrap_or(inferred))
 }
 
+/// Within an access unit the least restrictive SPS wins, including field coding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Bound {
+	Frames(u8),
+	#[default]
+	Unbounded,
+}
+
+impl From<Option<u8>> for Bound {
+	fn from(depth: Option<u8>) -> Self {
+		depth.map_or(Self::Unbounded, Self::Frames)
+	}
+}
+
 /// What an access unit's SEI and SPS NAL units carry.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Access {
 	/// Its valid 608 `cc_data` triples, up to [`MAX_TRIPLES`].
 	pub triples: Vec<Triple>,
-	/// The deepest reordering an SPS in it declares.
-	pub reorder: Option<u8>,
+	/// Absent only when the access unit carries no SPS.
+	pub reorder: Option<Bound>,
+	/// An IDR starts a new sequence even when the SPS arrived earlier.
+	pub idr: bool,
 }
 
 /// The NAL length prefix size an avcC record declares (validated by the caller).
@@ -107,8 +139,9 @@ pub(crate) fn nal(nal: &[u8], codec: Codec, out: &mut Access) {
 	if nal.len() <= codec.header {
 		return;
 	}
+	out.idr |= (codec.idr)(nal[0]);
 	if (codec.sps)(nal[0]) {
-		out.reorder = out.reorder.max((codec.reorder)(nal));
+		out.reorder = out.reorder.max(Some((codec.reorder)(nal).into()));
 		return;
 	}
 	if !(codec.sei)(nal[0]) {
@@ -237,6 +270,7 @@ impl Scanner {
 					}
 				}
 				Scan::Header(len) => {
+					self.access.idr |= len > self.codec.header && (self.codec.idr)(data[0]);
 					let keep = ((self.codec.sei)(data[0]) || (self.codec.sps)(data[0])) && len <= MAX_SEI;
 					self.state = if keep {
 						self.sei.clear();
@@ -507,13 +541,50 @@ mod tests {
 		let sample = prefixed(&[sps, &sei(&[(0, [0x94, 0x20])])]);
 		let mut out = Access::default();
 		access_unit(&sample.clone().into(), Some(4), Codec::H264, &mut out);
-		assert_eq!(out.reorder, Some(2));
+		assert_eq!(out.reorder, Some(Bound::Frames(2)));
 		assert_eq!(out.triples.len(), 1);
 		let mut scanner = Scanner::new(4, Codec::H264);
 		for byte in sample.chunks(1) {
 			scanner.push(byte);
 		}
 		assert_eq!(scanner.finish(), out);
+	}
+
+	#[test]
+	fn mixed_sps_have_no_frame_bound() {
+		use crate::codec::h264::fixtures::{SPS_FIELD, SPS_PYRAMID};
+		for sets in [[SPS_FIELD, SPS_PYRAMID], [SPS_PYRAMID, SPS_FIELD]] {
+			let mut out = Access::default();
+			access_unit(&prefixed(&sets).into(), Some(4), Codec::H264, &mut out);
+			assert_eq!(out.reorder, Some(Bound::Unbounded));
+		}
+	}
+
+	#[test]
+	fn mixed_records_have_no_frame_bound() {
+		use crate::codec::{h264, h265};
+		use bytes::Bytes;
+		let avcc = h264::build_avcc(
+			&[
+				Bytes::from_static(h264::fixtures::SPS_PYRAMID),
+				Bytes::from_static(h264::fixtures::SPS_FIELD),
+			],
+			&[Bytes::from_static(h264::fixtures::PPS)],
+		)
+		.unwrap();
+		assert_eq!((Codec::H264.record)(&avcc), None);
+
+		let mut field = h265::fixtures::SPS.to_vec();
+		// VUI field_seq_flag at RBSP bit 227, after three emulation prevention bytes.
+		field[31] |= 0x10;
+		assert!(h265::Sps::parse(&field).unwrap().sps.vui_parameters.field_seq_flag);
+		let hvcc = h265::build_hvcc(
+			&[Bytes::from_static(h265::fixtures::VPS)],
+			&[Bytes::from_static(h265::fixtures::SPS), field.into()],
+			&[Bytes::from_static(h265::fixtures::PPS)],
+		)
+		.unwrap();
+		assert_eq!((Codec::H265.record)(&hvcc), None);
 	}
 
 	/// A frame-coded stream is bounded by its declared depth, else by its level's decoded picture

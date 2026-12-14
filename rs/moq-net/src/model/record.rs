@@ -419,7 +419,8 @@ impl Record {
 			return Vec::new();
 		};
 		let gaps = self.walk(reader, beside, u64::MAX, false).gaps;
-		let excess = gaps.len().saturating_sub(ranges.runs(0).count());
+		// Once each gap has a run to pay for it, the remaining runs cannot change the decision.
+		let excess = gaps.len().saturating_sub(ranges.runs(0).take(gaps.len()).count());
 		match excess {
 			0 => Vec::new(),
 			excess => {
