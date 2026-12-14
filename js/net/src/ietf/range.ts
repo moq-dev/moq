@@ -116,6 +116,7 @@ export class RangeFetch {
 		const version = this.#version;
 		let prior: bigint | undefined;
 		let next = 0;
+		let frame = 0;
 		let first = true;
 		let trailing = false;
 		// The prior entry was draft-23's End of Group, so the group takes no more objects.
@@ -194,6 +195,8 @@ export class RangeFetch {
 					throw new ProtocolViolation("invalid FETCH Group ID");
 				if (this.#current?.key !== key) {
 					this.#open(key);
+					// FETCH sends the whole group. Count frames, since timed Object IDs can skip ticks.
+					frame = 0;
 					next = 0;
 					trailing = false;
 				}
@@ -212,7 +215,7 @@ export class RangeFetch {
 				if (key === this.last && this.bound !== undefined && id >= this.bound)
 					throw new ProtocolViolation("FETCH continued past FETCH_OK's End Location");
 				const producer = this.#current?.producer;
-				if (producer) {
+				if (producer && frame++ >= this.fill.frameStart(key)) {
 					const timestamp = objectTime(this.#timescale, producer.start, BigInt(id), object.tie ?? 0n);
 					if (object.payload) producer.writeFrame({ payload: object.payload, timestamp });
 					else if (

@@ -1,5 +1,6 @@
 import { expect, onTestFinished, test } from "bun:test";
 import { StreamCode, StreamError } from "../error.ts";
+import { checkFlight } from "../flight.test-util.ts";
 import { hooks } from "../internal.ts";
 import { createMockTransportPair } from "../mock.ts";
 import * as Path from "../path.ts";
@@ -9,6 +10,7 @@ import { Timescale } from "../time.ts";
 import { type Subscription, Producer as TrackProducer } from "../track.ts";
 import { Fetch, FetchOk } from "./fetch.ts";
 import { EndOfRange, FetchEndOfRange, FetchFrame } from "./object.ts";
+import { RangeFetch } from "./range.ts";
 import { RequestError } from "./request.ts";
 import { NativeSession } from "./session.ts";
 import { Subscribe, SubscribeOk } from "./subscribe.ts";
@@ -660,3 +662,29 @@ test.each(VERSIONS)(
 		]);
 	},
 );
+
+test("FETCH resumes at the rider's frame even when Object IDs skip ticks", async () => {
+	const version = Version.DRAFT_23;
+	await checkFlight(async (fill, track) => {
+		const fetch = new RangeFetch({
+			fill,
+			track,
+			first: 2n,
+			last: 2n,
+			version,
+			timescale: Timescale.MILLI,
+			requireGroupEnd: false,
+		});
+		const bytes = await Writer.collect(version, async (writer) => {
+			for (let i = 0; i < 5; i++) {
+				const payload = new TextEncoder().encode(`c${i}`);
+				await new FetchFrame({ payload, priority: 0, tie: BigInt(i * 3) }).encode(
+					writer,
+					{ group: 2n, first: i === 0, object: i * 3, previousObject: (i - 1) * 3 },
+					version,
+				);
+			}
+		});
+		await fetch.receive(new Reader(undefined, bytes, version));
+	}, Timescale.MILLI);
+});

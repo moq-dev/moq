@@ -2,6 +2,7 @@
 // subscriber's `RangeFills` does: through its subscription's ranges, and on a SUBSCRIBE of its own
 // for what that subscription already delivered, as its `Recovery` does. A lite-05/06 copy, whose
 // groups are numbered by wire sequence, asks for what it misses too.
+
 import { expect, spyOn, test } from "bun:test";
 import { Duration, sleep, timeout } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
@@ -10,6 +11,7 @@ import { DEFAULT_EXPIRY } from "../cache.ts";
 import { accept as acceptSession, connect as connectSession } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
 import { StreamCode, StreamError } from "../error.ts";
+import { checkFlight } from "../flight.test-util.ts";
 import type { Consumer as GroupConsumer } from "../group.ts";
 import { WireRoute } from "../hop.ts";
 import * as Identity from "../identity.ts";
@@ -691,10 +693,7 @@ test.each([Lite.ALPN_07])("%s: a bounded reader of a copy's headless group gets 
 					fill.refuseGroups(key, key + 1n, new StreamError(StreamCode.NotFound));
 					continue;
 				}
-				const group = defined(fill.accept(key));
-				for (let frame = 0; frame < 5; frame++)
-					group.writeFrame({ payload: enc.encode(`c${frame}`), timestamp: Timestamp.fromMillis(2) });
-				group.finish();
+				serveArchived(fill, key);
 			}
 			fill.close();
 		}
@@ -796,10 +795,7 @@ test.each([
 						fill.refuseGroups(key, key + 1n, new StreamError(StreamCode.NotFound));
 						continue;
 					}
-					const group = defined(fill.accept(key));
-					for (let frame = 0; frame < 5; frame++)
-						group.writeFrame({ payload: enc.encode(`c${frame}`), timestamp: Timestamp.fromMillis(2) });
-					group.finish();
+					serveArchived(fill, key);
 				}
 				fill.close();
 			}
@@ -921,4 +917,15 @@ test.each([
 		origin.close();
 		installed.close();
 	}
+});
+
+function serveArchived(fill: FillGroups, key: bigint): void {
+	const group = defined(fill.accept(key));
+	for (let frame = fill.frameStart(key); frame < 5; frame++)
+		group.writeFrame({ payload: enc.encode(`c${frame}`), timestamp: Timestamp.fromMillis(2) });
+	group.finish();
+}
+
+test("lite: the headless group's archive resumes at the rider's frame", async () => {
+	await checkFlight((fill) => serveArchived(fill, 2n), Timescale.MILLI);
 });
