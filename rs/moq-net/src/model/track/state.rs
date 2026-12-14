@@ -2145,18 +2145,18 @@ impl TrackState {
 	}
 
 	/// The first drop of `run` this track holds that settles a reader within `budget` reading
-	/// `coverage`, with why: a stale one only as [`settles`] judges it at the drop's own start
-	/// within `run`, not at a later range's start inside it as the reader's drop scan also does.
+	/// `coverage`, with why. Clip stale runs to the suffix the reader's drop scan reports.
 	pub(super) fn next_settled_drop(
 		&self,
 		run: ops::Range<u64>,
 		budget: &Budget,
 		coverage: &Coverage,
 	) -> Option<(ops::Range<u64>, Hole)> {
-		(self.cache_state().drops.map.overlapping(&run))
-			.map(|(held, hole)| (held.start.max(run.start)..held.end.min(run.end), hole))
-			.find(|(held, hole)| settles(budget, coverage, held.start, hole))
-			.map(|(held, hole)| (held, hole.clone()))
+		(self.cache_state().drops.map.overlapping(&run)).find_map(|(held, hole)| {
+			let part = held.start.max(run.start)..held.end.min(run.end);
+			let start = settled_from(budget, coverage, &part, hole)?;
+			Some((start..part.end, hole.clone()))
+		})
 	}
 
 	/// A finite subscription cannot admit a cache whose reach its resumed feed cannot
@@ -3110,24 +3110,34 @@ impl TrackState {
 	/// settle the track's eviction debt as it writes, but the track owns its cached
 	/// groups, so anything stronger would make the pair immortal.
 	pub(super) fn spawn(broadcast: Arc<broadcast::Info>, meta: bool) -> kio::Producer<Self> {
-		let state = kio::Producer::new(Self {
-			broadcast: broadcast.clone(),
-			meta,
-			..Default::default()
-		});
-		let cache = cache::Track::new(
+		let cache = cache::Track::unregistered(
 			broadcast.pool.clone(),
 			broadcast.frames.clone(),
 			broadcast.edges.clone(),
-			state.downgrade(),
 		);
+		let state = kio::Producer::new(Self {
+			meta,
+			broadcast,
+			cache,
+			ingress: Default::default(),
+			ingest: Default::default(),
+			info: None,
+			publication: Default::default(),
+			handoff: None,
+			renewal_spent: AtomicBool::new(false),
+			outcome: Default::default(),
+			subscriptions: Default::default(),
+			deferred: Vec::new(),
+			backend: Default::default(),
+		});
 		let mut new = state.write().ok().expect("a new track is open");
+		new.cache.attach(state.downgrade());
+		let cache = new.cache.clone();
 		new.cache_state_mut().fills.lock().share_refly(cache.refly_flag());
 		new.cache_state_mut().drops.bill = cache.extra();
 		new.cache_state_mut().production.arrivals_bill = cache.extra();
-		new.subscriptions.lock().account = Some(cache.clone());
 		new.cache_state_mut().eviction.lost_bill = cache.extra();
-		new.cache = cache;
+		new.subscriptions.lock().account = Some(cache);
 		drop(new);
 		state
 	}

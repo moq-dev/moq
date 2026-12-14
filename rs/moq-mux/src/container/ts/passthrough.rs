@@ -497,6 +497,7 @@ impl<E: super::Catalog> Passthrough<E> {
 		// A packet the demodulator flagged corrupt, or whose adaptation field overruns it, is
 		// carried like any other, but nothing is read from it.
 		let readable = pkt[1] & 0x80 == 0 && adaptation_valid(pkt);
+		let access = readable && self.access_pid == Some(pid) && random_access_indicator(pkt);
 		let mut start = None;
 		let mut clock = false;
 		if readable && self.pcr_pid == Some(pid) {
@@ -508,8 +509,13 @@ impl<E: super::Catalog> Passthrough<E> {
 				start = self.clock(raw, at)?;
 			}
 		}
-		if readable && self.access_pid == Some(pid) && random_access_indicator(pkt) && self.can_start() {
-			start = Some(Start::RandomAccess);
+		if access && self.can_start() {
+			if start != Some(Start::Discontinuity) {
+				start = Some(Start::RandomAccess);
+			}
+		} else if !self.started() && start == Some(Start::Discontinuity) {
+			// A break alone cannot open the first group.
+			start = None;
 		}
 
 		let opens = start.is_some() || (clock && self.started());
@@ -599,7 +605,7 @@ impl<E: super::Catalog> Passthrough<E> {
 			if let Groups::Waiting(Some(since)) = &mut self.groups {
 				*since = ticks;
 			}
-			return Ok(self.started().then_some(Start::Discontinuity));
+			return Ok(Some(Start::Discontinuity));
 		}
 
 		let ticks = last + step;

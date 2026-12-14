@@ -1,10 +1,10 @@
 //! When to probe a quiet peer, and when it counts as stale
 //!
 //! QUIC and QMux share one rule: a probe goes out once the peer has been unheard for the probe
-//! interval (QUIC up to an eighth of it early, see [`Jitter`]), and the peer is stale once it has
+//! interval (up to an eighth of it early, see [`Jitter`]), and the peer is stale once it has
 //! been unheard for twice that, so one probe whose answer is late or lost doesn't turn it stale
 //! before the next probe can be answered. Any packet
-//! or record the peer sends counts as hearing from it, so a busy connection never probes. Only
+//! or record the peer sends counts as hearing from it, so a busy connection needs no keep-alive. Only
 //! the idle timeout closes a quiet peer.
 
 use crate::Duration;
@@ -50,6 +50,12 @@ impl Jitter {
 			(hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
 		});
 		Self((hash >> 32) % (Self::MAX + 1))
+	}
+
+	/// QMux has no initial CID, so draw its share once from the thread RNG.
+	pub(super) fn random() -> Self {
+		use rand::RngExt;
+		Self(crate::entropy::rng().random_range(0..=Self::MAX))
 	}
 
 	/// When to probe a peer unheard for `interval`

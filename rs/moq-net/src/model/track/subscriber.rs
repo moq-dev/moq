@@ -316,6 +316,13 @@ impl Subscriber {
 		Consumer::new(self.name.clone(), state)
 	}
 
+	/// Keep the copy serving this subscription for a later read of its cache.
+	#[cfg(feature = "async")]
+	pub(crate) fn serving_copy(&self) -> Consumer {
+		let track = self.consume();
+		track.serving().unwrap_or(track).with_stats(self.stats.clone())
+	}
+
 	/// Create a handle for updating this subscriber's delivery preferences.
 	pub fn control(&self) -> Control {
 		match &self.inner {
@@ -2958,7 +2965,7 @@ impl Request {
 	/// already aborted, or is aborted that way, the returned [`Producer`] is inert: writes
 	/// fail with the abort error, as if it had been aborted immediately after accepting.
 	pub fn accept(self, info: impl Into<Option<Info>>) -> Producer {
-		self.stage(info).commit()
+		self.stage(info.into().unwrap_or_default().authored()).commit()
 	}
 
 	/// Mint the track's [`Producer`] without resolving any subscriber yet, so content

@@ -993,3 +993,30 @@ fn a_backed_up_peer_still_edits_one_request_at_a_time() {
 	assert_eq!(events(&mut peer, &msgs), ["SYNCED 0", "a/kept"], "{msgs:?}");
 	answer.request(false, Vec::new(), vec![(path("b"), false)]).unwrap();
 }
+
+#[test]
+fn superseded_grants_neither_sync_early_nor_restart_surviving_claims() {
+	let origin = Hop::new(1).unwrap().produce();
+	let _claims: Vec<_> = (0..80)
+		.map(|i| origin.announce(format!("a/x/{i}"), origin::RouteInfo::new()).unwrap())
+		.collect();
+	let auth = crate::auth::Link::new(false);
+	auth.handle().authorize(&grant(1));
+	let mut answer = Answer::alone_on(origin.consume(), auth.clone());
+	let (mut writer, mut peer) = stream();
+	answer.request(false, Vec::new(), vec![(path(""), false)]).unwrap();
+	answer.main.flush();
+	let change = |answer: &mut Answer, index| {
+		auth.handle().authorize(&grant(index));
+		answer.poll_permit(&kio::Waiter::noop()).unwrap();
+	};
+	change(&mut answer, 3);
+	let initial = sent(&mut answer, &mut writer, &mut peer);
+	let seen = events(&mut peer, &initial);
+	assert_eq!(seen.len(), 81);
+	assert_eq!(seen.last().unwrap(), "SYNCED 0");
+	change(&mut answer, 1);
+	change(&mut answer, 3);
+	let again = sent(&mut answer, &mut writer, &mut peer);
+	assert!(again.is_empty(), "{again:?}");
+}

@@ -9,6 +9,7 @@ mod close_code;
 mod congestion;
 mod datagram_delivery;
 mod datagram_tracks;
+mod dialer;
 mod failover;
 mod fresh_port;
 mod keylog;

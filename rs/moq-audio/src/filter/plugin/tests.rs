@@ -268,6 +268,12 @@ async fn a_crashed_plugin_is_bypassed_and_reported() {
 	// reported, so the report is the crash's, however slowly the host dies.
 	let (mut input, mut output) = feed(&mut runner, 0..1, false);
 	let failed = status(&mut chain, |status| matches!(status, Status::Failed(_))).await;
+	#[cfg(unix)]
+	assert_eq!(
+		failed,
+		Status::Failed("audio plugin: the plugin crashed (SIGABRT)".into())
+	);
+	#[cfg(not(unix))]
 	assert!(
 		matches!(&failed, Status::Failed(message) if message.contains("exited")),
 		"{failed:?}"
@@ -276,6 +282,40 @@ async fn a_crashed_plugin_is_bypassed_and_reported() {
 	input.extend(more);
 	output.extend(out);
 	assert!(classify(&input, &output, 960).iter().all(|hit| !hit));
+	assert_eq!(chain.status(), vec![failed]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_crash_beats_the_deadline_while_the_host_pipe_stays_open() {
+	kio::clock::host_time();
+	let mut crash = plugin(Standard::Clap, Some("dev.moq.test.crash"));
+	// Simulate a slow core dump. Keep stdout open on fd 3 and drain further
+	// requests until the chain stops the host. Only a report can reach the reader.
+	crash.host = Host {
+		program: "sh".into(),
+		args: vec![
+			"-c".into(),
+			r#""$0"; exec cat 3>&1 >/dev/null"#.into(),
+			crash.host.program.into(),
+		],
+	};
+	let mut chain = chain(crash);
+	let mut runner = chain.attach(&Input::new(RATE, Layout::Stereo)).unwrap();
+	assert_eq!(
+		status(&mut chain, |status| *status != Status::Loading).await,
+		Status::Running
+	);
+
+	// Advance past the 20 ms deadline, giving the reader a turn before the
+	// fifth consecutive miss would stop the stage, regardless of scheduling.
+	feed(&mut runner, 0..6, false);
+	let failed = status(&mut chain, |status| matches!(status, Status::Failed(_))).await;
+	feed(&mut runner, 6..21, false);
+	assert_eq!(
+		failed,
+		Status::Failed("audio plugin: the plugin crashed (SIGABRT)".into())
+	);
 	assert_eq!(chain.status(), vec![failed]);
 }
 

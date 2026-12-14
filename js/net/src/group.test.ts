@@ -12,6 +12,19 @@ import { authoredInfo, Producer as TrackProducer } from "./track.ts";
 
 const dec = new TextDecoder();
 
+test("skip discards unread frames for existing and future mirrors", async () => {
+	const producer = new Producer(0n);
+	const early = producer.mirror();
+	producer.writeFrame(textFrame("buffered", Timestamp.fromMillis(0)));
+	expect(hooks.groupCacheBytes(producer)).toBeGreaterThan(0);
+	producer.skip();
+	for (const reader of [early, producer.mirror()]) {
+		await expect(reader.readFrame()).rejects.toMatchObject({ code: StreamCode.Skip });
+		reader.close();
+	}
+	expect(hooks.groupCacheBytes(producer)).toBe(0);
+});
+
 test("a transport offset costs no frame storage and proves no group start", async () => {
 	const offset = 9000 + 7;
 	const producer = new Producer(0n);

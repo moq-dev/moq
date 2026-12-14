@@ -3,9 +3,9 @@
 Run `nix develop --command just test quic-interop` on Linux with Docker or
 Podman. It builds the `quic-interop` example of `moq-tokio`, an `hq-interop`
 (HTTP/0.9) file server and client on the same `quic::driver` production uses,
-packs it into the [QUIC Interop Runner](https://github.com/quic-interop/quic-interop-runner)'s
-endpoint image, and runs every runner case and measurement with kuic as the
-server against itself and each peer, then as the client against each peer.
+packs it into the QUIC Interop Runner's endpoint image, and runs every
+runner case and measurement with kuic as the server against itself and each
+peer, then as the client against each peer.
 
 Narrow a local run to one pair and one case:
 
@@ -16,8 +16,10 @@ just test quic-interop --peers quic-go --cases handshake --roles server
 `--peers kuic` is the self pair alone.
 
 [`cases.toml`](cases.toml) pins the runner commit, the simulator, and every
-peer image by digest, so a peer's release cannot change a result. It also says
-what each cell must read: every case passes in both roles, except the ones its
+peer image by digest, so a peer's release cannot change a result. While the
+upstream repository is unavailable, the harness fetches that runner commit
+from a [public fork](https://github.com/pylaterreur/quic-interop-runner).
+`cases.toml` also lists the expected results. Every case passes in both roles, except the ones its
 `unsupported` tables list with the reason (the endpoint exits 127 for each,
 which the runner reports as unsupported), and the cells its `known` entries
 list with why: a peer's own `unsupported`, a kuic failure with the quest

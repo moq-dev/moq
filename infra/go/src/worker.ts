@@ -33,7 +33,7 @@ export default {
 
 		const key = new URL(request.url).pathname.slice(1);
 		if (!key) {
-			return new Response("MoQ Go module proxy. See https://moq.dev/lib/go for usage.\n", {
+			return new Response("MoQ Go module proxy. See https://doc.moq.dev/lib/go/ for usage.\n", {
 				headers: { "Content-Type": "text/plain; charset=utf-8" },
 			});
 		}

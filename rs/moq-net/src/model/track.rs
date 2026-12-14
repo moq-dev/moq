@@ -340,6 +340,12 @@ impl Default for Info {
 }
 
 impl Info {
+	/// A new publisher owns its metadata. An edited clone cannot restate its source's seals.
+	pub(super) fn authored(mut self) -> Self {
+		self.properties = None;
+		self
+	}
+
 	/// Set the per-frame timestamp scale, or `None` for an untimed track, returning `self`
 	/// for chaining.
 	///
@@ -910,7 +916,6 @@ impl Default for Backend {
 /// whether by dropping or aborting a handed-out, unfinished [`group::Producer`] or by a write
 /// that fails it: the group tells the track, taking this lock again. A group made under it
 /// is a [`group::Fresh`] until handed out.
-#[derive(Default)]
 pub(crate) struct TrackState {
 	// Whether this is a metadata copy, holding each frame's header alone: a broadcast entry
 	// apart from the payload copy, which no payload reader is ever handed.

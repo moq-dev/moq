@@ -580,7 +580,7 @@ impl<S: Stream> Client<S> {
 						tracing::debug!(%code, "rtmp play completed by remote");
 						return Ok(true);
 					}
-					other => tracing::trace!(?other, "ignoring RTMP event during pull"),
+					other => tracing::trace!(kind = event_kind(&other), "ignoring RTMP event during pull"),
 				},
 				ClientSessionResult::UnhandleableMessageReceived(_) => {}
 			}
@@ -779,7 +779,7 @@ impl<S: Stream> Forward<S> {
 					)));
 				}
 				ClientSessionResult::RaisedEvent(event) => {
-					tracing::trace!(?event, "ignoring RTMP event during forward")
+					tracing::trace!(kind = event_kind(&event), "ignoring RTMP event during forward")
 				}
 				ClientSessionResult::UnhandleableMessageReceived(_) => {}
 			}
@@ -835,8 +835,27 @@ impl std::fmt::Display for Direction {
 	}
 }
 
-/// Perform the RTMP client handshake, returning once it completes. Any bytes that
-/// trail the final handshake packet are fed back into the session by the caller.
+// Ignored events can carry remote command names and media bytes.
+fn event_kind(event: &ClientSessionEvent) -> &'static str {
+	match event {
+		ClientSessionEvent::ConnectionRequestAccepted { .. } => "ConnectionRequestAccepted",
+		ClientSessionEvent::ConnectionRequestRejected { .. } => "ConnectionRequestRejected",
+		ClientSessionEvent::PlaybackRequestAccepted => "PlaybackRequestAccepted",
+		ClientSessionEvent::PublishRequestAccepted => "PublishRequestAccepted",
+		ClientSessionEvent::PlaybackRequestRejected { .. } => "PlaybackRequestRejected",
+		ClientSessionEvent::PublishRequestRejected { .. } => "PublishRequestRejected",
+		ClientSessionEvent::StreamMetadataReceived { .. } => "StreamMetadataReceived",
+		ClientSessionEvent::VideoDataReceived { .. } => "VideoDataReceived",
+		ClientSessionEvent::AudioDataReceived { .. } => "AudioDataReceived",
+		ClientSessionEvent::UnhandleableAmf0Command { .. } => "UnhandleableAmf0Command",
+		ClientSessionEvent::UnhandleableAmf0Data { .. } => "UnhandleableAmf0Data",
+		ClientSessionEvent::UnknownTransactionResultReceived { .. } => "UnknownTransactionResultReceived",
+		ClientSessionEvent::UnhandleableOnStatusCode { .. } => "UnhandleableOnStatusCode",
+		ClientSessionEvent::AcknowledgementReceived { .. } => "AcknowledgementReceived",
+		ClientSessionEvent::PingResponseReceived { .. } => "PingResponseReceived",
+	}
+}
+
 /// Whether an RTMP `onStatus` code denotes a failure (a refused publish/play),
 /// as opposed to a benign progress status like `NetStream.Play.Reset`. The RTMP
 /// error codes reliably carry one of these words; the info codes (`.Start`,
@@ -920,6 +939,9 @@ impl Publisher {
 		Ok(())
 	}
 }
+
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {

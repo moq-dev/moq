@@ -51,9 +51,8 @@ element. `<moq-publish-support>` shows what the browser can encode.
 
 Every source in `el.sources` reports its phase in `out.state`: `off`, `prompting`,
 `live`, or `ended` with a reason, `dismissed` when permission is refused, and
-`<moq-publish-ui>` shows camera and microphone failures. A refused capture waits
-for a permission, device, or settings change. Apps can toggle the source’s `enabled`
-state off and on to retry after a refusal.
+`<moq-publish-ui>` shows camera and microphone failures. To retry a failed capture
+without toggling the source off and on, call `retry()` on the enabled camera or microphone.
 
 ## Stats and feedback
 
