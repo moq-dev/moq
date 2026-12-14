@@ -20,7 +20,7 @@ import type { FillGroups } from "./fill.ts";
 import type { Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { Version as IetfVersion } from "./ietf/version.ts";
 import { type DropRun, hooks, NO_MAX_DELAY, sameHole, skipHole, staleHole } from "./internal.ts";
-import { GRACE } from "./ledger.ts";
+import { GRACE, MAX_RUNS } from "./ledger.ts";
 import { frameText, textFrame } from "./mock.ts";
 import { rescale, rescaleIn } from "./rescale.ts";
 import { everyRange, topPolicy, withMax } from "./subscription.test-util.ts";
@@ -5229,6 +5229,70 @@ test("a wide drop is held and reported as one run", () => {
 	});
 	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
 
+	reader.close();
+	producer.close();
+});
+
+for (const expiry of [undefined, DEFAULT_EXPIRY]) {
+	test(`received tracks keep separate final and stale windows with expiry ${expiry !== undefined}`, () => {
+		manualTime(0);
+		const producer = receivedTrack({ maxAge: Duration.millis(200) });
+		hooks.poolTrack(producer, new Pool({ expiry }));
+		for (let i = 0n; i <= 1024n; i++) {
+			hooks.dropTrackGroups(producer, 2n * i, 2n * i + 1n, i % 2n ? skipHole() : { reason: "drop" });
+		}
+		// Replaying below the window must not displace a higher verdict.
+		hooks.dropTrackGroups(producer, 0n, 1n, skipHole());
+		for (let i = 0n; i <= BigInt(MAX_RUNS); i++) {
+			const start = 3000n + 2n * i;
+			hooks.dropTrackGroups(producer, start, start + 1n, staleHole(200));
+		}
+		const reader = producer.subscribe({ ranges: [{ start: 0n }] });
+		expect(hooks.nextSettledDrop(reader, 0n, 3000n)).toMatchObject({ start: 2n, reason: "skip" });
+		expect(hooks.nextSettledDrop(reader, 2048n, 3000n)).toMatchObject({ start: 2048n, reason: "drop" });
+		expect(hooks.nextSettledDrop(reader, 3000n, 3004n)).toMatchObject({ start: 3002n, reason: "old" });
+		reader.close();
+		producer.close();
+	});
+}
+
+test("splitting a received drop at the final limit forgets the lowest piece", () => {
+	const producer = receivedTrack();
+	hooks.poolTrack(producer, new Pool());
+	for (let key = 0n; key < 4096n; key += 4n) hooks.dropTrackGroups(producer, key, key + 3n, { reason: "drop" });
+	hooks.dropTrackGroups(producer, 1n, 2n, staleHole(200));
+	const reader = producer.subscribe();
+	expect(hooks.holeEnd(reader, 0n, true)).toBeUndefined();
+	expect(hooks.holeEnd(reader, 2n, true)).toBe(3n);
+	reader.close();
+	producer.close();
+});
+
+test("partial refreshes bound expiry entries even for one received skip", async () => {
+	const clock = manualTime(0);
+	const producer = receivedTrack();
+	hooks.poolTrack(producer, new Pool({ expiry: Duration.millis(400) }));
+	hooks.dropTrackGroups(producer, 0n, 1025n, skipHole());
+	clock.set(100);
+	for (let key = 1n; key < 1025n; key += 2n) hooks.dropTrackGroups(producer, key, key + 1n, skipHole());
+	const reader = producer.subscribe();
+	expect(hooks.nextSettledDrop(reader, 0n, 1025n)).toMatchObject({ start: 1n, end: 1025n });
+	await clock.advanceTo(700);
+	expect(hooks.nextSettledDrop(reader, 0n, 1025n)).toBeUndefined();
+	reader.close();
+	producer.close();
+});
+
+test("local cached groups keep their skips beyond the received window", () => {
+	const producer = new TrackProducer("test", { maxAge: null });
+	hooks.poolTrack(producer, new Pool());
+	for (let key = 0n; key <= 2050n; key += 2n) {
+		putGroup(producer, key);
+		hooks.skipTrackGroups(producer, key + 1n, key + 2n);
+	}
+	const reader = producer.subscribe();
+	expect(hooks.holeEnd(reader, 1n, false)).toBe(2n);
+	expect(hooks.holeEnd(reader, 2049n, false)).toBe(2050n);
 	reader.close();
 	producer.close();
 });
