@@ -852,7 +852,9 @@ SUBSCRIBE_START Message {
 Unassigned or already-resolved `Range ID`, invalid `Largest Type`/`Largest Ended`, or `Largest Type = Unknown` on a live-following Range (`Start = Live` or `End = None`) -> `PROTOCOL_VIOLATION`.
 Retired `Range ID`s are ignored.
 A Range Start accounts for the prefix of that Range alone. Another Range can still deliver Groups in that prefix.
-Relays learn `Largest` only from upstream (never from cache); on a known-empty live Track, `Start = None` answers `Empty` with `Range Start` = Group `0` (`opt(i)` wire value `1`) immediately, while other Starts wait for a Group.
+Relays learn `Largest` only from upstream (never from cache).
+On a known-empty live Track, `Start = None` answers `Empty` with `Range Start` = Group `0` (`opt(i)` wire value `1`) immediately.
+Other Starts wait for a Group unless the publisher can already resolve the Range Start and has held drops to report.
 `Largest Ended = 1` indicates the largest Group finished or closed (not aborted).
 
 ### SUBSCRIBE_END {#subscribe-end}
@@ -1130,6 +1132,7 @@ This document has no IANA actions.
 - Added `TRACK_INFO` `Refresh`, `Refresh Interval`, `Compression`, optional `Publisher Max Age`, scale-less `Timescale = 0`, `SUBSCRIBE_UPDATE.Wanted Start`, and the `NOT_SUPPORTED` stream error.
 - Replaced Group sequence numbers with timestamp `Group Start` (`< 2^61` on timed Tracks; `2^64 - 1` reserved on all Tracks) and added `GROUP_END` (`Payload Length = 0` + `End Delta`) with non-overlapping `[start, End)` spans; every Group holds at least frame 0.
 - Replaced `SUBSCRIBE` bounds and the Fetch Stream (`0x3`) with composable multi-Range Anchors (`None`, `Time`, `Position`, `Live`, `Joined`), per-Range `Subscriber Priority`/`Group Order` (retuned via `SUBSCRIBE_UPDATE`), per-Range `SUBSCRIBE_START` (with `Largest`), and `SUBSCRIBE.Meta` for payload-free metadata subscriptions; Subscribe Streams stay open until subscriber FIN (an immediate FIN after `SUBSCRIBE` serves bounded Ranges in one round trip).
+- Allowed a resolved Range Start to precede the first Group when the publisher has held drops to report.
 - Replaced `SUBSCRIBE_DROP.Error Code` with `SUBSCRIBE_DROP` (subscription-scoped, uncached), `SUBSCRIBE_SKIP` (permanent, cached, plus `SKIP = 0x3A` stream reset), and `SUBSCRIBE_OLD` (carrying finite `Max Age` in ms), and specified `RESET_STREAM_AT` / WebTransport and `STOP_SENDING(EVICTED)` accounting rules.
 - Replaced group datagrams with separate datagram Tracks (`0x9`: `DATAGRAMS`/`UPDATE`/`INFO`) and typed Track Datagrams (`Type = 0x0`) keyed solely by `Timestamp`.
 - Reworked `FRAME` framing: `Payload Length` (`len + 1`, `0` = `GROUP_END`), unsigned non-decreasing `Timestamp Delta` (omitted on frame 0 and scale-less Tracks; transport timestamp is presentation or decode order per payload format, removing relay timestamp raising), and optional `Inflated Size`.

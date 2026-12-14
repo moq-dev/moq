@@ -5708,7 +5708,7 @@ impl TrackRun {
 						match final_key(fin) {
 							0 => self.answer_empty(),
 							fin => {
-								self.resolve_held(Some(fin), writer)?;
+								self.resolve_held(self.floor, Some(fin), writer)?;
 								answered = true;
 							}
 						}
@@ -5752,7 +5752,7 @@ impl TrackRun {
 		// its start: answer it now, with the drops held for that start, so the subscriber
 		// learns every group's fate without a FIN.
 		if self.unservable() {
-			self.resolve_held(Some(self.floor), writer)?;
+			self.resolve_held(self.floor, Some(self.floor), writer)?;
 			// No group can resolve a range still waiting either.
 			self.report_started(true, writer, waiter)?;
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
@@ -5770,11 +5770,18 @@ impl TrackRun {
 			_ => false,
 		};
 		if held
-			&& self.track.poll_start(waiter).is_ready()
+			&& let Poll::Ready(source) = self.track.poll_start(waiter)
 			&& self.largest(waiter) != lite::Edge::Unknown
-			&& self.resolve_held(None, writer)?
 		{
-			return Poll::Ready(Ok(ControlFlow::Continue(())));
+			// A copy placing each range upstream can vouch for history below its feed.
+			let floor = if self.per_range(waiter) {
+				self.floor
+			} else {
+				source.unwrap_or(self.floor)
+			};
+			if self.resolve_held(floor, None, writer)? {
+				return Poll::Ready(Ok(ControlFlow::Continue(())));
+			}
 		}
 		// One-shot bounded SUBSCRIBE (subscriber already FINed): close cleanly once every
 		// range is answered, every group stream has drained, and every group is accounted for.
@@ -6094,11 +6101,11 @@ impl TrackRun {
 	/// Where each of the SUBSCRIBE's ranges still waiting for its answer starts once delivery
 	/// starts at `start`, by Range ID: `None` for one with no group there, and absent for one
 	/// still waiting to resolve, whose answer [`Self::report_started`] sends once it does.
-	fn starts(&mut self, start: u64) -> Vec<(u64, Option<u64>)> {
+	fn starts(&mut self, start: u64, ids: impl std::ops::RangeBounds<u64>) -> Vec<(u64, Option<u64>)> {
 		let Some(ranges) = self.answer.ranges() else {
 			return Vec::new();
 		};
-		let asked: Vec<(u64, Unstarted)> = ranges.waiting().filter(|(id, _)| *id < self.initial).collect();
+		let asked: Vec<_> = ranges.waiting.range(ids).map(|(&id, &asked)| (id, asked)).collect();
 		let ids: Vec<u64> = asked.iter().map(|(id, _)| *id).collect();
 		let resolved = self.track.resolved_keys(ids.iter().copied());
 		let unresolved: Vec<u64> = (ids.iter().zip(&resolved))
@@ -6291,12 +6298,14 @@ impl TrackRun {
 	/// As in [`Self::start`], never start above a group lite-07 already served.
 	fn resolve_held(
 		&mut self,
+		floor: u64,
 		fallback: Option<u64>,
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
 	) -> Result<bool, Error> {
+		// An update may have replaced every initial range before the first answer.
 		let start = match self.ctx.version.has_ranges() {
-			true => self.starts(self.floor).into_iter().filter_map(|(_, start)| start).min(),
-			false => self.requested.start(),
+			true => self.starts(floor, ..).into_iter().filter_map(|(_, start)| start).min(),
+			false => self.requested.start().map(|start| start.max(floor)),
 		};
 		let Some(start) = start.or(fallback) else {
 			return Ok(false);
@@ -6404,7 +6413,7 @@ impl TrackRun {
 		};
 		let largest = self.largest(&kio::Waiter::noop());
 		let mut lowest = start;
-		for (id, at) in self.starts(start) {
+		for (id, at) in self.starts(start, ..self.initial) {
 			let asked = self
 				.answer
 				.ranges()

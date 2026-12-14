@@ -1883,9 +1883,11 @@ export class Publisher {
 			return start;
 		};
 
-		// The initial ranges this hop can answer at a delivery start, as in TrackRun::starts.
-		const starts = function* (from: bigint, largest: Edge) {
-			const ids = [...unstarted.keys()].filter((id) => id < initial && controls.holds(id));
+		// The ranges this hop can answer at a delivery start, as in TrackRun::starts.
+		const starts = function* (from: bigint, largest: Edge, before?: bigint) {
+			const ids = [...unstarted.keys()].filter(
+				(id) => (before === undefined || id < before) && controls.holds(id),
+			);
 			const resolution = hooks.servingResolvedKeys(track, ids);
 			// A range reaching back to the oldest group, on a copy placing each range as its upstream
 			// answered it, starts where the copy's feed does, which it may not know yet.
@@ -1926,7 +1928,7 @@ export class Publisher {
 			const { skipped } = answer;
 			answer = { kind: "withheld", from, held: [] };
 			const largest = edge(position);
-			for (const { id, at } of starts(from, largest)) {
+			for (const { id, at } of starts(from, largest, initial)) {
 				unstarted.delete(id);
 				if (at !== undefined) lowerFrom(at);
 				if (!(await sendStart(new SubscribeStart({ id, start: at, largest })))) return false;
@@ -2019,6 +2021,25 @@ export class Publisher {
 			if (source === "pending") return undefined;
 			const from = hooks.deliveryStart(track, { first: answer.served, source, givenUp: answer.skipped });
 			return resolveStart(from, position);
+		};
+
+		// An open track may have only drops. Wait for a known edge and feed, then
+		// consider every range, including replacements made before the first answer.
+		const heldStart = (position: track.Position | undefined): bigint | undefined => {
+			const source = hooks.sourceStart(track);
+			const largest = edge(position);
+			if (source === "pending" || largest === "unknown") return undefined;
+			if (answer.kind === "waiting") {
+				const start = bounds.startGroup;
+				return start === undefined ? undefined : max(start, source ?? floor);
+			}
+			// A copy placing each range upstream can vouch for history below its feed.
+			const base = perRange() ? floor : (source ?? floor);
+			let from: bigint | undefined;
+			for (const { at } of starts(base, largest)) {
+				if (at !== undefined) from = min(from ?? at, at);
+			}
+			return from;
 		};
 
 		// Lite-07: whether a range still unanswered waits on this copy's upstream to place it, which
@@ -2512,21 +2533,12 @@ export class Publisher {
 							if (empty === false) return false;
 							if (empty) continue;
 						}
-						// An open track may have only drops. Wait for the feed, edge and a proven
-						// start before naming them, even on a relay with drops already cached.
 						if (
-							((answer.kind === "unresolved" && answer.served === undefined) ||
-								(answer.kind === "waiting" && bounds.startGroup !== undefined)) &&
-							answer.skipped.size > 0 &&
-							hooks.sourceStart(track) !== "pending" &&
-							edge(largest) !== "unknown"
+							(answer.kind === "waiting" ||
+								(answer.kind === "unresolved" && answer.served === undefined)) &&
+							answer.skipped.size > 0
 						) {
-							let from = answer.kind === "waiting" ? bounds.startGroup : undefined;
-							if (answer.kind === "unresolved") {
-								for (const { at } of starts(floor, edge(largest))) {
-									if (at !== undefined) from = min(from ?? at, at);
-								}
-							}
+							const from = heldStart(largest);
 							if (from !== undefined) {
 								if (!(await resolveStart(from, largest))) return false;
 								continue;
