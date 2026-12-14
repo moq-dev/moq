@@ -4,7 +4,7 @@
 use std::task::Poll;
 
 use crate::{
-	Dir, Side, StreamId, VarInt,
+	Dir, Instant, Side, StreamId, VarInt,
 	connection::{
 		spaces::Retransmits,
 		streams::{Streams, admission::Blocked, send, state::StreamsState},
@@ -258,7 +258,7 @@ fn idle_or_ended_top_writer_passes_credit() {
 	enum Idle {
 		/// Its waiter dropped before the credit came
 		Dropped,
-		/// Woken, it never polls, through the credit events that revoke its grant
+		/// Woken, it never polls before its deadline
 		Unpolled,
 		/// Woken, its stream is reset
 		Reset,
@@ -289,9 +289,11 @@ fn idle_or_ended_top_writer_passes_credit() {
 					);
 					// Video's own poll cannot take the grants either
 					assert_eq!(s.conn.poll(s.video, &video, 1), 0);
-					// Control's grant lapses after two more events, then audio's, which inherits it
-					for _ in 0..4 {
-						s.conn.free(1);
+					// No more credit events. Control's grant passes to audio, then video.
+					s.conn.state.observe_credit(Instant::ZERO, false);
+					for _ in 0..2 {
+						let at = s.conn.state.grant_deadline().unwrap();
+						s.conn.state.observe_credit(at, false);
 					}
 				}
 				Idle::Reset | Idle::Finished => {
@@ -344,10 +346,9 @@ fn one_ack_of_many_frames_keeps_priority() {
 	assert_eq!(s.conn.poll(s.audio, &audio, 2 * WINDOW), WINDOW - 4 * BASE);
 }
 
-/// A grant an ACK hands out outlives the next ACK, as the driver may handle both before the
-/// writer runs, and lapses only at the one after.
+/// A driver can process a whole batch before the writer runs.
 #[test]
-fn a_grant_outlives_the_next_ack() {
+fn a_grant_outlives_batched_acks() {
 	let mut s = Session::new(Limit::SendWindow);
 	let (video, audio, control) = (Counter::new(), Counter::new(), Counter::new());
 	s.conn.fill(s.video, &video);
@@ -356,16 +357,19 @@ fn a_grant_outlives_the_next_ack() {
 	let mut frames = s.conn.send_all();
 	assert_eq!(s.conn.poll(s.audio, &audio, 2 * WINDOW), 0);
 	assert_eq!(s.conn.poll(s.control, &control, 2 * WINDOW), 0);
-	let rest = frames.split_off(frames.len() / 2);
+	let rest = frames.split_off(1);
 
 	s.conn.ack(frames);
 	assert_eq!((control.wakes(), audio.wakes()), (1, 0));
-	s.conn.ack(rest);
+	assert!(rest.len() >= 2);
+	for frame in rest {
+		s.conn.ack(vec![frame]);
+	}
 	assert!(
 		s.conn.state.admission.holds_grant(s.control),
-		"the next ACK keeps control's grant"
+		"the batch keeps control's grant"
 	);
-	assert_eq!(audio.wakes(), 0, "control, still short, takes that ACK's credit too");
+	assert_eq!(audio.wakes(), 0, "control takes the whole batch");
 	assert_eq!(s.conn.poll(s.control, &control, 2 * WINDOW), WINDOW);
 }
 
@@ -442,6 +446,8 @@ enum Op {
 	Forget(usize),
 	/// Credit frees up
 	Free(u64),
+	/// The executor runs the connection timer.
+	Expire,
 	/// A writer's stream moves to this priority
 	Reprioritize(usize, i64),
 	/// The video group moves to this priority
@@ -454,6 +460,7 @@ fn op() -> impl proptest::strategy::Strategy<Value = Op> {
 		4 => (0..4usize, 1..3 * BASE).prop_map(|(writer, bytes)| Op::Poll(writer, bytes)),
 		1 => (0..4usize).prop_map(Op::Forget),
 		2 => (1..2 * BASE).prop_map(Op::Free),
+		1 => Just(Op::Expire),
 		1 => (0..4usize, -2..3i64).prop_map(|(writer, priority)| Op::Reprioritize(writer, priority)),
 		1 => (-1..3i64).prop_map(Op::Regroup),
 	]
@@ -471,6 +478,7 @@ proptest::proptest! {
 		let lower = s.conn.open(Some(video_group), -1);
 		let ids = [s.control, s.audio, s.video, lower];
 		let mut waiters: Vec<Counter> = ids.iter().map(|_| Counter::new()).collect();
+		let mut now = Instant::ZERO;
 		for op in ops {
 			let before: Vec<usize> = waiters.iter().map(Counter::wakes).collect();
 			match op {
@@ -479,10 +487,12 @@ proptest::proptest! {
 				}
 				Op::Forget(i) => waiters[i] = Counter::new(),
 				Op::Free(bytes) => s.conn.free(bytes),
+				Op::Expire => now = now.saturating_add(super::GRANT_TTL),
 				Op::Reprioritize(i, priority) => s.conn.send(ids[i]).set_priority(priority).unwrap(),
 				Op::Regroup(priority) => send::Groups { state: &mut s.conn.state }.set_priority(&s._groups[1], priority),
 			}
 			let state = &mut s.conn.state;
+			state.observe_credit(now, false);
 			let room = state.write_limit();
 			proptest::prop_assert!(state.admission.granted() <= room);
 			let idle = state.admission.is_empty() && state.admission.granted() == 0;
@@ -540,5 +550,34 @@ fn a_blocked_writer_that_writes_stops_counting() {
 		conn.free(1);
 		assert_eq!(conn.poll(id, &noop, 1), 1, "{limit:?}");
 		assert_eq!(conn.state.admission.len(), 0, "{limit:?}: no writer waits");
+	}
+}
+
+/// Neither a top-up nor a batch renews a grant. A lone partial grant needs no driver timer.
+#[test]
+fn partial_grant_keeps_its_first_deadline() {
+	for limit in LIMITS {
+		let mut conn = Conn::new(limit);
+		let first = conn.open(None, 1);
+		let late = conn.open(None, 0);
+		let dead = Counter::new();
+		let live = Counter::new();
+		conn.fill(first, &dead);
+		let now = Instant::ZERO.saturating_add(crate::Duration::from_secs(20));
+		conn.state.observe_credit(Instant::ZERO, false);
+		conn.free(1);
+		conn.state.observe_credit(now, false);
+		assert_eq!(conn.state.grant_deadline(), None);
+		let at = now.saturating_add(super::GRANT_TTL);
+		let before = at.saturating_sub(crate::Duration::from_nanos(1));
+		for _ in 0..8 {
+			conn.free(1);
+			conn.state.observe_credit(before, false);
+		}
+		assert_eq!(conn.poll(late, &live, 9), 0);
+		assert_eq!(conn.state.grant_deadline(), Some(at));
+		conn.state.observe_credit(at, false);
+		assert_eq!(live.wakes(), 1);
+		assert_eq!(conn.poll(late, &live, 9), 9);
 	}
 }

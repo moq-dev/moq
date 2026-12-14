@@ -561,6 +561,10 @@ impl<'a> Stream<'a> {
 					let rank = stream.rank(&self.state.pending);
 					let demand = data.remaining() as u64;
 					self.state.admission.wait(self.id, &mut stream.blocked, rank, demand);
+					// A late waiter can be the first to need an otherwise idle grant's timer.
+					if !was_waiting && self.state.admission.granted() > 0 {
+						self.state.waits.wake_timer();
+					}
 				}
 				// Only report the peer's limit, not our own send window.
 				if self.state.data_sent == self.state.max_data {

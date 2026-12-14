@@ -103,3 +103,33 @@ fn freed_credit_follows_priority_under_competing_writers() {
 		"nothing below control was admitted while it waited"
 	);
 }
+
+/// An application-side limit change has no timestamp and may run while the socket is blocked.
+#[test]
+fn window_change_rearms_a_backpressured_driver() {
+	let mut pair = Pair::new(Default::default(), server_config());
+	let (ch, _) = pair.connect();
+	let now = pair.time.saturating_add(Duration::from_millis(100));
+	let c = pair.client_conn_mut(ch);
+	c.set_send_window(1);
+	let a = c.streams().open(Dir::Uni, Default::default()).unwrap();
+	let b = c.streams().open(Dir::Uni, Default::default()).unwrap();
+	let dead = Counter::new();
+	let live = Counter::new();
+	c.send_stream(a).write(&mut &b"x"[..]).unwrap();
+	assert!(c.send_stream(a).poll_write(&dead, &mut &b"xy"[..]).is_pending());
+	assert!(c.send_stream(b).poll_write(&live, &mut &b"z"[..]).is_pending());
+	let driver = Counter::new();
+	assert!(c.poll_closed(&driver).is_pending());
+	c.set_send_window(2);
+	assert_eq!(driver.wakes(), 1);
+	assert_eq!(dead.wakes(), 1);
+	assert!(c.poll_timeout().unwrap() <= now);
+	c.handle_timeout(now);
+	assert_eq!(live.wakes(), 0);
+	let deadline = c.poll_timeout().unwrap();
+	assert!(deadline > now);
+	c.handle_timeout(deadline);
+	assert_eq!(live.wakes(), 1);
+	assert_eq!(c.send_stream(b).write(&mut &b"z"[..]).unwrap(), 1);
+}

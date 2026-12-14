@@ -421,7 +421,7 @@ impl Connection {
 	pub fn poll_timeout(&self) -> Option<Instant> {
 		match self.is_closed() {
 			true => None,
-			false => self.timer.next(),
+			false => self.timer.next().into_iter().chain(self.streams.grant_deadline()).min(),
 		}
 	}
 

@@ -14,9 +14,8 @@
 //!   up is granted top-down, each writer up to what it tried to write, and only the writers
 //!   granted something are woken. A writer granted less than it asked for keeps its place, so
 //!   credit freed piecemeal, one acknowledged frame at a time, still tops it up before anyone
-//!   below. A grant is the writer's alone until it next polls, its stream ends, or a second
-//!   credit event (an ACK frame, a `MAX_DATA`, a send window change) passes without it polling,
-//!   so a slow-to-run writer keeps its place while one that gave up stops holding credit forever.
+//!   below. A grant is the writer's alone until it next polls, its stream ends, or its local scheduling
+//!   deadline passes. A batch of ACKs or MAX_DATA frames can all precede the writer's next poll.
 
 use std::{
 	cmp::Reverse,
@@ -25,7 +24,10 @@ use std::{
 
 use rustc_hash::FxHashMap;
 
-use crate::StreamId;
+use crate::{Duration, Instant, StreamId};
+
+/// Allow a local executor turn even under batched I/O. This bounds scheduling delay, not RTT.
+const GRANT_TTL: Duration = Duration::from_millis(50);
 
 /// Divides the send window into the headroom kept above a grouped writer with a single tier
 /// above it.
@@ -104,8 +106,8 @@ struct Waiting {
 #[derive(Debug)]
 struct Grant {
 	bytes: u64,
-	/// A credit event passed since the grant, so the next one revokes it.
-	aged: bool,
+	/// Dated on the next drive with a fresh clock reading, including grants made by the application.
+	deadline: Option<Instant>,
 }
 
 /// Writers waiting for connection credit, and credit granted to woken writers.
@@ -131,6 +133,9 @@ struct Line {
 	grants: FxHashMap<StreamId, Grant>,
 	/// The sum of `grants`.
 	granted: u64,
+	/// Earliest expiry, or due immediately until a drive dates new grants. Taking a grant may
+	/// leave an earlier check armed, so the write path never has to scan the remaining grants.
+	check: Option<Instant>,
 	/// Increases with every wait, so equal ranks go oldest first.
 	seq: u64,
 }
@@ -270,7 +275,8 @@ impl Admission {
 			// A top-up keeps the grant's age, so a writer that never polls still loses it
 			hash_map::Entry::Occupied(mut grant) => grant.get_mut().bytes += bytes,
 			hash_map::Entry::Vacant(grant) => {
-				grant.insert(Grant { bytes, aged: false });
+				grant.insert(Grant { bytes, deadline: None });
+				line.check = None;
 				self.busy += 1;
 			}
 		}
@@ -306,20 +312,41 @@ impl Admission {
 		line.queue.range(places).map(|(_, waiting)| waiting.id).collect()
 	}
 
-	/// Mark a credit event: grants from before the last one are revoked.
-	pub(super) fn age(&mut self) {
-		let Some(line) = &mut self.line else {
-			return;
-		};
+	/// A partial grant keeps its own place in line. Only another writer needs a timer.
+	pub(super) fn deadline(&self) -> Option<Instant> {
+		let line = self.line.as_ref()?;
+		if line.grants.is_empty() || line.queue.is_empty() {
+			return None;
+		}
+		if line.grants.len() == 1
+			&& line.queue.len() == 1
+			&& line.grants.contains_key(&line.queue.last_key_value()?.1.id)
+		{
+			return None;
+		}
+		// With no timestamp yet, ask the driver to run at the earliest possible instant.
+		Some(line.check.unwrap_or(Instant::ZERO))
+	}
+
+	/// Date new grants and return expired credit. Top-ups never renew a grant.
+	pub(super) fn settle(&mut self, now: Instant) -> bool {
+		let Some(line) = &mut self.line else { return false };
+		if line.grants.is_empty() || line.check.is_some_and(|at| at > now) {
+			return false;
+		}
 		let before = line.grants.len();
-		let granted = &mut line.granted;
+		line.check = None;
 		line.grants.retain(|_, grant| {
-			if grant.aged {
-				*granted -= grant.bytes;
+			let at = *grant.deadline.get_or_insert_with(|| now.saturating_add(GRANT_TTL));
+			if at <= now {
+				line.granted -= grant.bytes;
+				return false;
 			}
-			!std::mem::replace(&mut grant.aged, true)
+			line.check = Some(line.check.map_or(at, |next| next.min(at)));
+			true
 		});
 		self.busy -= before - line.grants.len();
+		before != line.grants.len()
 	}
 
 	/// End the wait of the writer of `id`, as its poll does.

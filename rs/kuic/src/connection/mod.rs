@@ -436,7 +436,12 @@ impl<R: Route> Conn<R> {
 	pub fn poll_timeout(&self) -> Option<Instant> {
 		let credit = match self.state.is_closed() {
 			true => None,
-			false => self.streams.receive_rate_deadline(),
+			false => self
+				.streams
+				.receive_rate_deadline()
+				.into_iter()
+				.chain(self.streams.grant_deadline())
+				.min(),
 		};
 		let paths = self
 			.paths
