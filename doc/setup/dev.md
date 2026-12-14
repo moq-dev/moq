@@ -123,7 +123,7 @@ On WSL, use the Nix dev shell as on Linux. If you cloned with
 running `just install`. CRLF line endings in an older checkout can break Nix
 builds and shell scripts, and prevent reuse of cached builds.
 
-Nix isn't available on native Windows, so `sh/setup.bat` installs the toolchain with
+Nix isn't available on native Windows, so `.\sh\setup.bat` installs the toolchain with
 winget: Git, Rust, Bun, Node, just, CMake, FFmpeg, and the Visual Studio Build Tools.
 Run it from an Administrator terminal on a fresh machine, and re-run it after
 reopening the terminal if it reports tools missing from `PATH`.

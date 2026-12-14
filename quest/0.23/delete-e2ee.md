@@ -14,7 +14,7 @@ Steps:
 - Delete `rs/moq-e2ee/`, `js/e2ee/`, `drafts/draft-lcurley-moq-e2ee.md`, `drafts/moq-e2ee-01.json`, and `drafts/moq-e2ee-01.ts`.
 - Remove workspace members and dependencies from root `Cargo.toml`, `package.json`, `Cargo.lock`, `bun.lock`, `rs/Cargo.nix`, `rs/workspace-hack/`, and `drafts/justfile`.
 - Remove E2EE references from `sh/dispatch.sh`, `.github/workflows/` (including nightly `protect` benchmark entries), `doc/setup/repository.md`, `doc/concept/hang.md`, and `doc/draft/`.
-- Check whether `moq-e2ee` on crates.io should be noted in [retired-names](/quest/0.22.0/release/retired-names.md) or in the affected packages’ `MIGRATE.md` files (do not overwrite published `0.0.x` crates with an empty stub unless desired; remove any crates.io trusted publisher if unused).
+- Check whether `moq-e2ee` on crates.io should be noted in [retired-names](/quest/0.22.0/release/retired-names.md) and record the removal in the PR’s `## Impact` section for the 0.23 cut’s migration audit (do not overwrite published `0.0.x` crates with an empty stub unless desired; remove any crates.io trusted publisher if unused).
 - Run `just check` and `just drafts check`.
 
 Public API: breaking removal of published crate `moq-e2ee` (`js/e2ee` was private/unpublished). Wire: removes experimental `moq-e2ee-01` draft.
