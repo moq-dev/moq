@@ -1,5 +1,11 @@
 //! Threaded benchmarks run only in wall-clock measurements.
 
+#![expect(
+	clippy::disallowed_methods,
+	clippy::disallowed_types,
+	reason = "measure elapsed wall time across writer threads"
+)]
+
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant as WallInstant};
 
