@@ -6641,6 +6641,7 @@ impl OpenGroup {
 		reading: &mut Reading,
 	) -> Poll<Result<Opened, Error>> {
 		let key = header.group_id;
+		let headless = || self.headless || fill.read().headless(key);
 		// Stats (groups/frames/bytes) are counted in the model as the group is written,
 		// through the tagged `track::Producer`. A group the copy already holds arrived twice,
 		// and the model has one producer per group, so the second stream is refused.
@@ -6719,16 +6720,17 @@ impl OpenGroup {
 					// FIRST_OBJECT claim independently. Plain readers see only frame ordinals. A
 					// head that was owed and never came is the exception: the stream is the same
 					// unstitchable tail it is when it arrives before the fill settles, below,
-					// unless it claims FIRST_OBJECT: a group may start past object 0.
+					// unless an actual object starts the group at zero or claims FIRST_OBJECT.
+					// An empty stream proves neither, even with FIRST_OBJECT set.
 					if !fill.read().outstanding() {
-						let start = first.map_or(0, |first| first.id);
-						if start != 0 && !header.flags.first_object && (self.headless || fill.read().headless(key)) {
+						let start = first.map(|first| first.id);
+						if start.is_none_or(|id| id != 0 && !header.flags.first_object) && headless() {
 							tracing::warn!(key, start, "no fill to stitch a mid-group stream onto");
 							// Never arriving whole, the group is dropped so readers stop owing it.
 							track.give_up(key..key + 1, crate::track::Hole::Drop);
 							return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 						}
-						return Poll::Ready(Ok(Opened::Group(create(track)?, start)));
+						return Poll::Ready(Ok(Opened::Group(create(track)?, start.unwrap_or(0))));
 					}
 
 					// The first object's ID delta is its absolute Object ID (see `next_object_id`).
@@ -6768,13 +6770,13 @@ impl OpenGroup {
 					let claimed = ready!(poll_claim_fill(fill, track, key, start, self.timed, reading, waiter))?;
 					return Poll::Ready(match (start, claimed) {
 						(Some(start), Some((producer, _))) => Ok(Opened::Group(producer, start)),
-						(Some(start), None) => {
+						(None, Some((producer, next))) => Ok(Opened::Group(producer, next)),
+						(None, None) if !headless() => Ok(Opened::Group(create(track)?, 0)),
+						(start, None) => {
 							tracing::warn!(key, start, "no fill to stitch a mid-group stream onto");
 							track.give_up(key..key + 1, crate::track::Hole::Drop);
 							Err(Error::Stream(crate::StreamError::NotSupported))
 						}
-						(None, Some((producer, next))) => Ok(Opened::Group(producer, next)),
-						(None, None) => Ok(Opened::Group(create(track)?, 0)),
 					});
 				}
 			}
