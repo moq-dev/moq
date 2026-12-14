@@ -4961,8 +4961,93 @@ fn server_acks_client_ack_only_handshake_packet() {
 
 	// The server holds no other client packet to acknowledge, so its ACK is of the forged one
 	assert_eq!(client_acks(&mut pair), (1, 1));
+	let tokens = pair.server_conn_mut(server_ch).stats().frame_tx.new_token;
+	assert!(tokens > 0);
 	// Acknowledging that answer ends the exchange
 	assert_eq!(client_acks(&mut pair), (0, 0));
+	assert_eq!(pair.server_conn_mut(server_ch).stats().frame_tx.new_token, tokens);
+}
+
+/// An ACK buffered behind a lost Finished must not stretch the server's probe timeout past
+/// the client's idle deadline. Until HANDSHAKE_DONE the client cannot probe its lost request.
+#[test]
+fn lost_handshake_done_after_late_finished() {
+	const REQUEST: &[u8] = b"GET /file\r\n";
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	let client = client_config();
+	let idle = client.transport.idle_timeout.unwrap();
+	let client_ch = pair.begin_connect(client);
+	pair.drive_client();
+	pair.drive_server();
+	let server_ch = pair.server.assert_accept();
+	pair.drive_client();
+	let finished = mem::take(&mut pair.server.inbound);
+	assert!(is_connected(pair.client_conn_mut(client_ch)));
+	pair.server_conn_mut(server_ch).disable_peer_ack_frequency();
+	pair.client_conn_mut(client_ch).disable_peer_ack_frequency();
+	let request = pair
+		.client_streams(client_ch)
+		.open(Dir::Bi, Default::default())
+		.unwrap();
+	pair.client_send(client_ch, request).write(&mut &REQUEST[..]).unwrap();
+	pair.client_send(client_ch, request).finish().unwrap();
+	let rtt = Duration::from_millis(20);
+	pair.time = pair.time.saturating_add(rtt);
+	pair.drive_client();
+	assert!(pair.client_conn_mut(client_ch).stats().frame_tx.stream > 0);
+	pair.server.inbound.clear();
+
+	// Only ACKs make it back. First acknowledge the server's Handshake flight, then
+	// its 1-RTT NEW_TOKEN packet, both a round trip after they were sent.
+	let ack = |pair: &mut Pair, space| {
+		let now = pair.time;
+		let client = pair.client_conn_mut(client_ch);
+		let mut ranges = ArrayRangeSet::new();
+		ranges.insert_one(client.largest_received(space).unwrap());
+		let mut payload = Vec::new();
+		frame::Ack::encode(0, &ranges, None, false, &mut payload);
+		let packet = client.forge_packet(now, space, &payload);
+		pair.server.inbound.push_back((now, None, packet.as_slice().into()));
+		pair.drive_server();
+	};
+	ack(&mut pair, SpaceId::Handshake);
+	pair.client.receive_only(pair.time, pair.server.addr);
+	assert!(pair.client_conn_mut(client_ch).stats().frame_rx.new_token > 0);
+	pair.time = pair.time.saturating_add(rtt);
+	ack(&mut pair, SpaceId::Data);
+	ack(&mut pair, SpaceId::Handshake);
+
+	// Another Handshake packet keeps the handshake alive during the 31 s stall.
+	pair.time = pair.time.saturating_add(Duration::from_secs(16));
+	ack(&mut pair, SpaceId::Handshake);
+	pair.client.receive_only(pair.time, pair.server.addr);
+	let deadline = pair.time.saturating_add(idle);
+	pair.time = pair.time.saturating_add(Duration::from_secs(15));
+	for (_, ecn, packet) in finished {
+		pair.server.inbound.push_back((pair.time, ecn, packet));
+	}
+	pair.drive_server();
+	assert_eq!(pair.server_conn_mut(server_ch).stats().frame_tx.handshake_done, 1);
+	assert_eq!(pair.server_conn_mut(server_ch).rtt(), rtt);
+
+	// Lose the confirmation and the first two probe flights. At the backoff cap
+	// let only the PING and its ACK through to expose the loss.
+	while pair.server_conn_mut(server_ch).pto_count(path::Id::ZERO).unwrap() < 3 {
+		pair.client.inbound.clear();
+		pair.time = pair.server.next_wakeup().unwrap();
+		assert!(pair.time < deadline, "no probe before client idle");
+		pair.drive_server();
+	}
+	assert!(pair.server_conn_mut(server_ch).stats().frame_tx.handshake_done > 1);
+	pair.client.receive_only(pair.time, pair.server.addr);
+	assert!(!is_confirmed(pair.client_conn_mut(client_ch)));
+	ack(&mut pair, SpaceId::Data);
+	pair.drive();
+	assert!(is_confirmed(pair.client_conn_mut(client_ch)));
+	assert_eq!(pair.server_streams(server_ch).accept(Dir::Bi), Some(request));
+	let mut recv = pair.server_recv(server_ch, request);
+	assert_matches!(recv.test_reader().next(usize::MAX), Ok(Some(chunk)) if chunk == REQUEST);
 }
 
 /// A short idle timeout does not cut the handshake to two Initial flights.
