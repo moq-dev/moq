@@ -132,3 +132,15 @@ test("C and C++ stop when the build they consume failed", async () => {
 	const build = (await read("release-cpp")).jobs.build;
 	expect(build.if).toContain("needs.native.result != 'failure'");
 });
+
+test("Swift dry-runs build locally while tags verify the published binary", async () => {
+	const { jobs } = await read("release-swift-ffi");
+	const local = jobs.package.steps?.find((step) => step.run?.includes("just swift verify-ffi"));
+	expect(local?.if).toBe("github.ref_type != 'tag'");
+	expect(local?.run).toContain("--dry-run");
+	expect(jobs.release.if).toBe("github.ref_type == 'tag'");
+	expect(jobs.verify.needs).toContain("release");
+	const remote = jobs.verify.steps?.find((step) => step.run?.includes("just swift verify-ffi"));
+	expect(remote?.run).toContain("--tarball");
+	expect(remote?.run).not.toContain("--dry-run");
+});
