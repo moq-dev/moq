@@ -303,6 +303,11 @@ impl Delivered {
 		self.unjudged.contains(&key)
 	}
 
+	/// The unjudged run from `key` on: its lowest key, and one past its last.
+	pub fn next_unjudged(&self, key: u64) -> Option<std::ops::Range<u64>> {
+		(self.unjudged.overlapping(key..u64::MAX).next()).map(|run| run.start.max(key)..run.end)
+	}
+
 	/// Take back each key a fold counted as handed out unjudged that `judged` now holds, so it
 	/// is owed again.
 	pub fn reopen(&mut self, judged: &Cover) {

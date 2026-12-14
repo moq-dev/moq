@@ -556,127 +556,111 @@ impl Servable {
 	}
 }
 
-/// What lies above a key and bounds it, as [`TrackState::drifted_by`] asks for it.
-pub(super) trait Above<'a> {
-	/// What [`TrackState::arrival`] finds.
-	fn arrival(&mut self) -> Option<&'a Slot>;
-	/// What [`TrackState::successor`] finds.
-	fn successor(&mut self) -> Option<&'a Slot>;
-	/// What [`TrackState::departed_above`] finds below `held`.
-	fn departed(&mut self, held: Option<u64>) -> Option<(u64, &'a Departed)>;
-}
-
-/// [`Above`] found afresh for one key.
-pub(super) struct Afresh<'a> {
-	pub(super) state: &'a TrackState,
-	pub(super) key: u64,
-	pub(super) servable: &'a Servable,
-}
-
-impl<'a> Above<'a> for Afresh<'a> {
-	fn arrival(&mut self) -> Option<&'a Slot> {
-		self.state.arrival(self.key, self.servable)
-	}
-
-	fn successor(&mut self) -> Option<&'a Slot> {
-		self.state.successor(self.key, self.servable)
-	}
-
-	fn departed(&mut self, held: Option<u64>) -> Option<(u64, &'a Departed)> {
-		self.state.departed_above(self.key, self.servable, held)
-	}
-}
-
 /// What a search found above the key it was asked from, which holds for any key from there up
 /// to just below the group it found.
 pub(super) type Seen<T> = Option<(u64, Option<(u64, T)>)>;
 
-/// [`Above`] carried up a walk over keys, lowest first: each group a search found above one key
-/// serves every later key below it, so the groups between that bound nothing cost one walk.
+/// What a successor search found above the key it was asked from: the first stamped group held
+/// there, which decides which departure records count, and [`TrackState::successor`] itself.
+#[derive(Clone, Copy)]
+pub(super) struct Above {
+	pub(super) from: u64,
+	pub(super) held: Option<(u64, Timestamp)>,
+	pub(super) successor: Option<(u64, Timestamp)>,
+}
+
+/// What lies above a key and bounds it, as [`TrackState::drifted_by`] asks for it, carried along a
+/// walk over keys: what a search found above one key serves every key up to the group it found,
+/// and a key below it searches only up to there, so the groups between that bound nothing cost one
+/// scan up or down the keys, not one per key.
 pub(super) struct Walk<'a> {
-	pub(super) state: &'a TrackState,
-	pub(super) servable: &'a Servable,
+	state: &'a TrackState,
+	servable: &'a Servable,
 	/// The key judged now.
 	pub(super) key: u64,
-	pub(super) arrival: Seen<&'a Slot>,
-	pub(super) successor: Seen<&'a Slot>,
-	pub(super) departed: Option<Scanned<'a>>,
+	arrived: Seen<crate::clock::Instant>,
+	successor: Option<Above>,
 }
 
-/// The first departed group a search found above `from`, among those below `until`, the
-/// exclusive bound it scanned to, or onward without one.
-pub(super) struct Scanned<'a> {
-	pub(super) from: u64,
-	pub(super) until: Option<u64>,
-	pub(super) found: Option<(u64, &'a Departed)>,
-}
+impl<'a> Walk<'a> {
+	pub(super) fn new(state: &'a TrackState, servable: &'a Servable) -> Self {
+		Self {
+			state,
+			servable,
+			key: 0,
+			arrived: None,
+			successor: None,
+		}
+	}
 
-impl Walk<'_> {
-	/// What `seen` holds for `key`, or what `find` finds afresh from it.
-	pub(super) fn reuse<T: Copy>(
-		seen: &mut Seen<T>,
-		key: u64,
-		find: impl FnOnce() -> Option<(u64, T)>,
-	) -> Option<(u64, T)> {
-		match *seen {
+	/// What [`TrackState::arrived_above`] finds.
+	pub(super) fn arrived(&mut self) -> Option<crate::clock::Instant> {
+		let (state, key, servable) = (self.state, self.key, self.servable);
+		let reused = match self.arrived {
 			Some((from, group)) if from <= key && group.is_none_or(|(start, _)| key < start) => group,
 			_ => {
-				let group = find();
-				*seen = Some((key, group));
+				let group = state.arrived_above(key, servable);
+				self.arrived = Some((key, group));
 				group
 			}
-		}
+		};
+		reused.map(|(_, arrived)| arrived)
+	}
+
+	/// What [`TrackState::successor`] finds.
+	pub(super) fn successor(&mut self) -> Option<(u64, Timestamp)> {
+		let key = self.key;
+		let above = match self.successor {
+			Some(found) if found.from <= key && found.successor.is_none_or(|(start, _)| key < start) => {
+				return found.successor;
+			}
+			Some(found) if key < found.from => Some(found),
+			_ => None,
+		};
+		self.successor = self.state.successor_below(key, self.servable, None, above);
+		self.successor.and_then(|found| found.successor)
 	}
 }
 
-impl<'a> Above<'a> for Walk<'a> {
-	fn arrival(&mut self) -> Option<&'a Slot> {
-		let (state, key, servable) = (self.state, self.key, self.servable);
-		Self::reuse(&mut self.arrival, key, || {
-			state.arrival(key, servable).map(|slot| (slot.group.start, slot))
-		})
-		.map(|(_, slot)| slot)
-	}
+/// Judges keys as [`TrackState::stale`] does, finding what lies above them once along a [`Walk`]
+/// up or down them.
+pub(super) struct Judge<'a> {
+	state: &'a TrackState,
+	edge: &'a Edge,
+	above: Walk<'a>,
+	/// Along the whole track, which the max age judges against where `edge` stops short.
+	whole: Walk<'a>,
+}
 
-	fn successor(&mut self) -> Option<&'a Slot> {
-		let (state, key, servable) = (self.state, self.key, self.servable);
-		Self::reuse(&mut self.successor, key, || {
-			state.successor(key, servable).map(|slot| (slot.group.start, slot))
-		})
-		.map(|(_, slot)| slot)
-	}
-
-	fn departed(&mut self, held: Option<u64>) -> Option<(u64, &'a Departed)> {
-		let (state, key, servable) = (self.state, self.key, self.servable);
-		if let Some(seen) = &mut self.departed
-			&& seen.from <= key
-		{
-			match seen.found {
-				Some((gone, record)) if key < gone => {
-					return held.is_none_or(|held| gone < held).then_some((gone, record));
-				}
-				Some(_) => {}
-				// None between `from` and `until`, so only past `until` is new: never past `held`,
-				// the group the track holds above `key`, so groups out of reach cost no scan.
-				None => {
-					let until = seen.until?;
-					if held.is_some_and(|held| held <= until) {
-						return None;
-					}
-					seen.from = key;
-					seen.until = held;
-					seen.found = state.departed_above(until.max(key + 1) - 1, servable, held);
-					return seen.found;
-				}
-			}
+impl<'a> Judge<'a> {
+	pub(super) fn new(state: &'a TrackState, edge: &'a Edge) -> Self {
+		Self {
+			state,
+			edge,
+			above: Walk::new(state, &edge.servable),
+			whole: Walk::new(state, &Servable::ALL),
 		}
-		let found = state.departed_above(key, servable, held);
-		self.departed = Some(Scanned {
-			from: key,
-			until: held,
-			found,
-		});
-		found
+	}
+
+	/// [`TrackState::stale`] for `key`.
+	pub(super) fn stale(&mut self, key: u64, budget: Duration) -> Option<Stale> {
+		let state = self.state;
+		if key < state.cache_floor(budget) {
+			return Some(Stale::Budget);
+		}
+		if !state.cache_state().lookup.contains_key(&key) {
+			return None;
+		}
+		if state.aged_past(key, self.edge, &mut self.whole) {
+			return Some(Stale::MaxAge);
+		}
+		self.above.key = key;
+		(state.drifted_by(key, self.edge, budget, true, &mut self.above)).then_some(Stale::Budget)
+	}
+
+	/// [`TrackState::is_stale`] for `key`.
+	pub(super) fn is_stale(&mut self, key: u64, budget: Duration) -> bool {
+		self.stale(key, budget).is_some()
 	}
 }
 
@@ -1688,7 +1672,7 @@ impl Cursor {
 						});
 					}
 					Change::All(ranges) => {
-						self.filter.window = Window::keyed_since(ranges, since, state.latest_live(), holdings);
+						(self.filter.window).replace(Window::keyed_since(ranges, since, state.latest_live(), holdings));
 						self.filter.lookups.clear();
 					}
 				}
@@ -2105,10 +2089,11 @@ impl Cursor {
 		let state = self.state.read();
 		let owed = state.serves_bounded(&self.filter.window);
 		let mut best: Option<(u64, Taken, Rank)> = None;
+		let mut judge = Judge::new(&state, &drift.edge);
 		for (range, run) in self.filter.window.reads() {
 			let policy = range.policy();
 			let budget = clamp_max_delay(range.budget(), drift.bound);
-			let wants = |key: u64| !state.is_stale(key, &drift.edge, budget);
+			let wants = |key: u64| !judge.is_stale(key, budget);
 			let ascending = policy.order == Order::Ascending;
 			let Some((key, taken)) = self.first_unread(&state, owed, run, ascending, wants) else {
 				continue;
@@ -2137,7 +2122,7 @@ impl Cursor {
 		owed: bool,
 		run: ops::RangeInclusive<u64>,
 		ascending: bool,
-		wants: impl Fn(u64) -> bool,
+		mut wants: impl FnMut(u64) -> bool,
 	) -> Option<(u64, Taken)> {
 		let owed_keys = owed
 			.then(|| {
@@ -2192,7 +2177,7 @@ impl Cursor {
 		// Each source's first that `wants` takes, then the first of those in the run's order.
 		// Newest first too, one stale is no proof the older are: groups arriving out of order age
 		// by their own successors.
-		let first = |mut source: Box<dyn Iterator<Item = (u64, Taken)> + '_>| -> Option<(u64, Taken)> {
+		let mut first = |mut source: Box<dyn Iterator<Item = (u64, Taken)> + '_>| -> Option<(u64, Taken)> {
 			source.find(|(key, _)| wants(*key))
 		};
 		[
@@ -2211,7 +2196,11 @@ impl Cursor {
 	/// The lowest group at or above `from` this arrival read holds unread: owed and cached,
 	/// answered by a fill, or a head answered. Costs the owed runs up to it.
 	pub(super) fn lowest_unread(&self, from: u64) -> Option<group::Consumer> {
-		let state = self.state.read();
+		self.lowest_unread_in(&self.state.read(), from)
+	}
+
+	/// [`Self::lowest_unread`] in `state`, already read.
+	fn lowest_unread_in(&self, state: &TrackState, from: u64) -> Option<group::Consumer> {
 		let owed = (self.filter.owed.overlapping(&(from..=u64::MAX))).find_map(|run| {
 			let mut slots = state.cache_state().lookup.range((*run.start()).max(from)..=*run.end());
 			slots.find(|(_, slot)| slot.is_walked()).map(|(_, slot)| slot.serving())
@@ -2232,7 +2221,6 @@ impl Cursor {
 			.flatten()
 			.min_by_key(|group| group.start)
 			.map(|group| group.consume());
-		drop(state);
 		let head = self
 			.heads
 			.as_ref()
@@ -2369,15 +2357,16 @@ impl Cursor {
 			return None;
 		};
 		let bound = drift.bound.unwrap_or(Duration::MAX);
-		let stale = |key: u64| self.state.read().is_stale(key, &drift.edge, bound);
-		while let Some(group) = self.lowest_unread(from) {
+		let state = self.state.read();
+		let mut judge = Judge::new(&state, &drift.edge);
+		while let Some(group) = self.lowest_unread_in(&state, from) {
 			// Past the whole run handed out, not each group held in it: a copy replaced
 			// mid-run holds many the serving copy delivered.
 			if delivered.contains(group.start) {
 				from = delivered.gaps(group.start..u64::MAX).next()?.start;
 				continue;
 			}
-			if !stale(group.start) {
+			if !judge.is_stale(group.start, bound) {
 				return Some(group.start);
 			}
 			from = group.start.checked_add(1)?;
@@ -2785,14 +2774,11 @@ impl Cursor {
 			};
 			let shared = if now.saturating_duration_since(arrival.arrived) >= budget {
 				arrival.group.start
-			} else if let Some(successor) = match arrival.group.is_started() {
-				true => Some(arrival),
-				false => state.successor(oldest, &edge.servable),
-			} && let Some(timestamp) = successor.group.timestamp()
+			} else if let Some((successor, timestamp)) = state.successor(oldest, &edge.servable, None)
 				&& let Some(live) = state.live_above(oldest, edge)
 				&& live.behind(Some(timestamp), budget)
 			{
-				successor.group.start.min(live.key)
+				successor.min(live.key)
 			} else {
 				break;
 			};
@@ -2913,17 +2899,46 @@ impl Cursor {
 				} => {
 					// What the reader asks with still reaches the lookups it waits on.
 					join.update(asking);
-					let (answer, held) = match join.outcome().poll(waiter, |outcome| {
+					let outcome = match join.outcome().poll(waiter, |outcome| {
 						(outcome.time_start(time))
 							.map_or(Poll::Pending, |answer| Poll::Ready((answer, outcome.answer().cloned())))
 					}) {
-						Poll::Ready(Ok(answer)) => answer,
+						Poll::Ready(Ok(answer)) => Some(answer),
 						// Ended unanswered: no handler is left to answer it.
-						Poll::Ready(Err(closed)) => (
+						Poll::Ready(Err(closed)) => Some((
 							closed.time_start(time).unwrap_or(fill::TimeStart::Unanswered),
 							closed.answer().cloned(),
-						),
-						Poll::Pending => continue,
+						)),
+						Poll::Pending => None,
+					};
+					let Some((answer, held)) = outcome else {
+						// Only a live group can supersede a pending lookup. A fill's group needs
+						// its own probe, even when already in the cache.
+						if lookup.floor != 0 {
+							continue;
+						}
+						// Register here: an arrival before the read parks must wake this lookup.
+						let placed = self.state.poll(waiter, |state| {
+							// An end at zero proves no group can answer, even with the publisher held.
+							if state.final_key() == Some(0) {
+								self.filter.window.found(time, Found::Dropped { floor: 0 }, &**state);
+								return Poll::Ready(());
+							}
+							let Some((&key, slot)) = state.cache_state().lookup.range(..=time).next_back() else {
+								return Poll::Pending;
+							};
+							let start = slot.reached(key, time);
+							if !slot.filled && self.filter.window.found_live(time, start, &**state) {
+								Poll::Ready(())
+							} else {
+								Poll::Pending
+							}
+						});
+						if matches!(placed, Poll::Ready(Ok(()))) {
+							lookup.stage = Look::Done;
+							*moved = true;
+						}
+						continue;
 					};
 					// A group answered below the time, or the one below a floor no group starts
 					// from, may end whole before the time, which then lies in the pause past it:
@@ -3092,15 +3107,17 @@ impl Cursor {
 	}
 
 	/// The next group a fill answered for this cursor in `order`, cached and not handed out
-	/// yet, asking again for any evicted before it got to them.
+	/// yet. One evicted before it got to it lapses, asked again once it is the front.
 	pub(super) fn next_filled(&mut self, order: Order) -> Option<group::Handle> {
 		let misses = self.misses.as_mut().filter(|misses| misses.has_filled())?;
-		let (mut lost, mut given_up) = (RangeSet::new(), Vec::new());
-		let group = misses.next_filled(&self.state.read(), order, &mut lost, &mut given_up);
-		if !lost.is_empty() {
+		let mut given_up = Vec::new();
+		let group = misses.next_filled(&self.state.read(), order, &mut given_up);
+		// Asked with the subscription's order now, which picks the front.
+		let asking = asking(&self.subscription, self.key_order);
+		misses.update(&asking);
+		if misses.can_promote() {
 			let fills = self.state.read().cache_state().fills.clone();
-			let asking = asking(&self.subscription, self.key_order);
-			misses.ask(&self.state, &fills, &lost, &asking, &mut given_up);
+			misses.ask(&self.state, &fills, &RangeSet::new(), &asking, &mut given_up);
 		}
 		if self.drops.is_some() {
 			for (run, hole) in given_up {
@@ -3117,6 +3134,14 @@ impl Cursor {
 			return (None, false, false);
 		};
 		(misses.lowest_wanted(), misses.has_filled(), misses.is_waiting())
+	}
+
+	/// A settled track end still stands for readers that needed no failed backfill.
+	fn end_read(&self) -> Result<Walked> {
+		match self.misses.as_ref().and_then(|misses| misses.failure.as_ref()) {
+			Some(err) => Err(err.clone()),
+			None => Ok(Walked::Ended),
+		}
 	}
 
 	/// Whether a fill still owes this cursor a group, so the end of the feed is not its end.
@@ -3278,7 +3303,7 @@ impl Cursor {
 						}
 						// Nothing reads the kept-out keys now: a read polled again asks anew.
 						self.kept_out = None;
-						return Poll::Ready(Ok(Walked::Ended));
+						return Poll::Ready(self.end_read());
 					}
 					if self.owe_arrivals() {
 						drift = ready!(self.poll_drift(&self.servable, waiter))?;
@@ -3707,7 +3732,7 @@ impl Cursor {
 				// may count a conviction. This `None` can be an artifact of a floor
 				// that will lower again. A conviction never committed is dropped
 				// uncounted with the cursor.
-				return Poll::Ready(Ok(Walked::Ended));
+				return Poll::Ready(self.end_read());
 			};
 			// In order means a group a fill still owes below this one comes first. Its
 			// answer, or giving it up, wakes us.
@@ -3745,6 +3770,15 @@ impl Cursor {
 				// group's latest observed content.
 				self.seek_pending
 					.insert(group.start, (group.content(), drift.named_for(group.start, stale)));
+				// Stepped over, a fill's answer is no longer the front: a group lapsed past it
+				// is asked again. A wider budget finds it in the cache, or misses it afresh.
+				if let Some(misses) = &mut self.misses {
+					misses.take_filled(group.start);
+					// Probe again before parking: nothing can wake us for an unasked refill.
+					if misses.can_promote() {
+						return Poll::Ready(Ok(Walked::Again));
+					}
+				}
 				floor = group.start.saturating_add(1);
 				continue;
 			}

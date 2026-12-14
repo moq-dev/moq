@@ -10,15 +10,15 @@ fn bounded(capacity: u64) -> Pool {
 	Pool::new(config)
 }
 
-/// Reuse transfers existing heap, concurrent users allocate separately, and only
-/// one finished encoder stays parked until the account's final owner drops.
+/// Reuse transfers existing heap, concurrent users allocate separately, and a finished
+/// encoder parks in the pool, not its track, so another track's group reuses it.
 #[test]
 fn encoder_spare_transfers_its_charge_without_write_debt() {
 	let pool = Pool::unbounded();
-	let charge = charge(&pool);
-	let first = charge.extra();
-	let second = charge.extra();
-	let account = charge.track.as_ref().unwrap();
+	let track = charge(&pool);
+	let first = track.extra();
+	let second = track.extra();
+	let account = track.track.as_ref().unwrap();
 	account.take_written();
 	let encoder = first.take_encoder();
 	let concurrent = second.take_encoder();
@@ -28,22 +28,53 @@ fn encoder_spare_transfers_its_charge_without_write_debt() {
 	first.park_encoder(encoder);
 	assert_eq!(first.size(), 0);
 	assert_eq!(pool.used(), ENTRY_OVERHEAD + 2 * flate::ENCODER_HEAP);
-	let encoder = first.take_encoder();
-	assert_eq!(first.size(), flate::ENCODER_HEAP);
-	assert_eq!(account.take_written(), 0, "reuse must not inflate write debt");
-	first.park_encoder(encoder);
+	assert_eq!(pool.pinned(), flate::ENCODER_HEAP);
+
+	// Another track's group takes the spare its sibling track parked.
+	let other = charge(&pool);
+	let third = other.extra();
+	other.track.as_ref().unwrap().take_written();
+	let encoder = third.take_encoder();
+	assert_eq!(third.size(), flate::ENCODER_HEAP);
+	assert_eq!(pool.pinned(), 0);
+	assert_eq!(
+		other.track.as_ref().unwrap().take_written(),
+		0,
+		"reuse must not inflate write debt"
+	);
+	third.park_encoder(encoder);
 	second.park_encoder(concurrent);
 	assert_eq!(second.size(), 0);
-	assert_eq!(pool.used(), ENTRY_OVERHEAD + flate::ENCODER_HEAP, "only one spare");
+	assert_eq!(pool.used(), 2 * ENTRY_OVERHEAD + 2 * flate::ENCODER_HEAP);
 
-	// A group and its inflated copy may outlive the track. They still own its
-	// account, so the parked encoder stays billed until that last owner drops.
-	drop(charge);
-	assert_eq!(pool.used(), flate::ENCODER_HEAP);
-	drop(first);
-	assert_eq!(pool.used(), flate::ENCODER_HEAP);
-	drop(second);
-	assert_eq!(pool.used(), 0);
+	// The spares belong to the pool: tracks ending free nothing, and the next one reuses them.
+	drop((track, first, second, other, third));
+	assert_eq!(pool.used(), 2 * flate::ENCODER_HEAP);
+	let next = charge(&pool);
+	let extra = next.extra();
+	let encoder = extra.take_encoder();
+	assert_eq!(pool.used(), ENTRY_OVERHEAD + 2 * flate::ENCODER_HEAP);
+	extra.park_encoder(encoder);
+	assert_eq!(pool.used(), ENTRY_OVERHEAD + 2 * flate::ENCODER_HEAP);
+}
+
+/// The pool keeps at most [`SPARE_ENCODERS`] finished encoders however many groups finish at
+/// once, freeing the rest, and an idle track holds none.
+#[test]
+fn encoder_spares_are_capped() {
+	let pool = Pool::unbounded();
+	let charges: Vec<_> = (0..SPARE_ENCODERS + 2).map(|_| charge(&pool)).collect();
+	let extras: Vec<_> = charges.iter().map(Charge::extra).collect();
+	let encoders: Vec<_> = extras.iter().map(Extra::take_encoder).collect();
+	let entries = ENTRY_OVERHEAD * charges.len() as u64;
+	assert_eq!(pool.used(), entries + charges.len() as u64 * flate::ENCODER_HEAP);
+
+	for (extra, encoder) in extras.iter().zip(encoders) {
+		extra.park_encoder(encoder);
+		assert_eq!(extra.size(), 0);
+	}
+	assert_eq!(pool.used(), entries + SPARE_ENCODERS as u64 * flate::ENCODER_HEAP);
+	assert_eq!(pool.pinned(), SPARE_ENCODERS as u64 * flate::ENCODER_HEAP);
 }
 
 struct Flag(std::sync::atomic::AtomicBool);

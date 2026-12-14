@@ -286,13 +286,10 @@ func (o *OriginConsumer) Follow(path string, identity *Identity) (*Following, er
 	return &Following{inner: inner}, nil
 }
 
-// Request resolves one publisher identity of the broadcast at path as soon as
-// it can be served, through the best announced route covering it: an announced
-// broadcast on this origin, a route a session announced (served on demand by
-// that session), or a dynamic handler on the origin; errors if nothing can
-// serve it, including a broadcast created but not announced. Unlike Follow, it
-// does not wait for a future announcement. A non-nil identity refuses any
-// other stream. Blocks until resolved.
+// Request waits for covering sessions' initial announcements unless pinned.
+// It resolves one publisher identity through the best route covering path,
+// or returns an error if nothing serves it once discovery syncs. A non-nil
+// identity refuses any other stream. Unlike Follow, it returns only once.
 func (o *OriginConsumer) Request(ctx context.Context, path string, identity *Identity) (*BroadcastConsumer, error) {
 	inner, err := o.inner.Request(ctx, path, optional(identity))
 	if err != nil {

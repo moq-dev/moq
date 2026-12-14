@@ -190,8 +190,8 @@ pub struct Info {
 	/// How long a superseded group stays fresh. The newest group is never stale.
 	///
 	/// A group is stale once either clock reaches the budget: the wall-clock time since
-	/// its successor arrived at this hop, or how far its successor's first timestamp
-	/// trails the live edge (see [`Start::Live`]). An untimed track is judged
+	/// its successor arrived at this hop, or how far its end (for a whole group) or the
+	/// lowest known timestamp above it trails the live edge (see [`Start::Live`]). An untimed track is judged
 	/// by the wall clock alone, and a peer whose timestamps stop advancing cannot pin a
 	/// superseded group.
 	///
@@ -199,8 +199,8 @@ pub struct Info {
 	/// `Cache-Control: max-age`. A live join's `max` is clamped to this, since a
 	/// group can't be waited for once it is stale. Reported in TRACK_INFO so
 	/// relays re-serve with the same bound: a relay serves a group it holds without asking
-	/// upstream while this keeps it fresh. One it holds with no successor, no timed end, and
-	/// no live feed that would bring either expires by its arrival there instead, becoming a
+	/// upstream while this keeps it fresh. One it holds with no successor and
+	/// no live feed that would bring one expires by its arrival there instead, becoming a
 	/// cache miss that asks upstream.
 	///
 	/// An authored track defaults to `Some(Duration::ZERO)`: a superseded group is stale at once,
@@ -906,6 +906,10 @@ impl Default for Backend {
 	}
 }
 
+/// A track's shared state, behind one lock. Never give a group up while holding that lock,
+/// whether by dropping or aborting a handed-out, unfinished [`group::Producer`] or by a write
+/// that fails it: the group tells the track, taking this lock again. A group made under it
+/// is a [`group::Fresh`] until handed out.
 #[derive(Default)]
 pub(crate) struct TrackState {
 	// Whether this is a metadata copy, holding each frame's header alone: a broadcast entry
@@ -1001,8 +1005,18 @@ impl TrackState {
 struct Departed {
 	/// When it arrived, which started the wall clock of the group before it.
 	arrived: crate::clock::Instant,
-	/// Where it started presenting, which bounds the reach of the group before it.
-	start: Option<Timestamp>,
+	/// The lowest-keyed stamped group among it and those gone above it before the next cached
+	/// group, and its first timestamp, which bounds the reach of the groups below it. Keyed by
+	/// its own group, so a reader not serving that group never judges by it.
+	first: Option<(u64, Timestamp)>,
+}
+
+impl Departed {
+	/// Keep the lower-keyed of this record's stamped group and `other`, so no merge order can
+	/// lose or raise the bound.
+	fn keep_lowest(&mut self, other: Option<(u64, Timestamp)>) {
+		self.first = self.first.into_iter().chain(other).min_by_key(|&(key, _)| key);
+	}
 }
 
 /// A publisher-produced group in [`TrackState::arrival`].
@@ -1064,7 +1078,7 @@ use upstream::Upstream;
 pub use consumer::{Consumer, Fetching, Resolving, Subscribing};
 pub(crate) use consumer::{FetchOptions, Opening};
 use cursor::{
-	Above, Admitted, Afresh, Cursor, DropCursor, Edge, Filter, LiveWalk, PresentationEdge, Published, Servable, Walk,
+	Above, Admitted, Cursor, DropCursor, Edge, Filter, Judge, LiveWalk, PresentationEdge, Published, Servable, Walk,
 	WholeEdge, since_of,
 };
 pub(super) use cursor::{FoldTerms, Live, Peeked};
@@ -1083,8 +1097,6 @@ use futures::FutureExt;
 pub use ordered::{Item, Ordered};
 pub(super) use ordered::{SkipCursor, SkipSource, queue_skips};
 pub(crate) use producer::Arrivals;
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
-pub(crate) use producer::EdgesBench;
 #[cfg(any(feature = "_fuzz", all(test, feature = "async")))]
 pub(crate) use producer::Routed;
 use producer::{
@@ -1092,6 +1104,8 @@ use producer::{
 };
 pub use producer::{Demand, Finished, Producer, Requests};
 pub(super) use producer::{DemandState, TrackWeak};
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+pub(crate) use producer::{EdgesBench, JoinBench};
 pub(super) use slot::{BORN_OVERHEAD, CACHE_OVERHEAD, RUN_OVERHEAD};
 use slot::{Lent, Slot, reached};
 pub use subscriber::{Control, Refreshing, Request, Subscriber};

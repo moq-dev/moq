@@ -19,11 +19,14 @@ mod session;
 pub use ingest::ingest;
 pub use mesh::{RouteMesh, RouteShape, RouteTally};
 pub use request::request;
-pub use session::{session_ietf, session_lite};
+pub use session::{session_ietf, session_lite, session_lite_advancing, session_then_idle};
 
-/// Lite-07 claims and request edits for the claims bench.
+/// A session combining many tokens' grants, for the claims bench.
 #[cfg(feature = "_fuzz")]
-pub use crate::lite::{ClaimBench, ClaimShape, RequestBench};
+pub use crate::auth::TokenBench;
+/// Lite-07 claims, request edits, and grant changes for the claims bench.
+#[cfg(feature = "_fuzz")]
+pub use crate::lite::{ClaimBench, ClaimShape, GrantBench, RequestBench};
 /// Lite-07 publisher run loops for the publisher bench.
 pub use crate::lite::{CoverageBench, UpdateBench};
 
@@ -251,6 +254,21 @@ impl LiveEdges {
 	/// Write a `frame`-byte frame to the written edge and read it.
 	pub fn write(&mut self) {
 		self.0.write()
+	}
+}
+
+/// A track whose live join judges a run of empty groups, for the track bench.
+pub struct EmptyJoin(crate::model::track::JoinBench);
+
+impl EmptyJoin {
+	/// `empty` empty groups beneath a stamped edge whose span outruns the join's budget.
+	pub fn new(empty: u64) -> Self {
+		Self(crate::model::track::JoinBench::new(empty))
+	}
+
+	/// Place a live join at the oldest group, returning where it starts.
+	pub fn join(&self) -> u64 {
+		self.0.join()
 	}
 }
 

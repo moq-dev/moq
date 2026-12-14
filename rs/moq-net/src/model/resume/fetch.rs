@@ -27,6 +27,8 @@ pub(super) struct Asked {
 	pub(super) fetch: kio::Pending<track::Fetching>,
 	/// What a staged copy answered, held until that copy is spliced.
 	pub(super) answer: Option<Result<group::Consumer>>,
+	/// The route's [`news`](Route::news) when it was asked.
+	pub(super) news: u64,
 }
 
 impl Fetching {
@@ -54,12 +56,19 @@ impl Fetching {
 		route.generation != generation || route.staged.as_ref().map(|(id, _)| *id) != staged
 	}
 
-	/// Poll for the serving copy or the staged one to change, or for no front to be left to
-	/// change it.
-	pub(super) fn poll_moved(&self, generation: u64, staged: Option<u64>, waiter: &kio::Waiter) -> Poll<()> {
+	/// Poll for the serving copy or the staged one to change, for news past `news` when given,
+	/// or for no front to be left to change it.
+	pub(super) fn poll_moved(
+		&self,
+		generation: u64,
+		staged: Option<u64>,
+		news: Option<u64>,
+		waiter: &kio::Waiter,
+	) -> Poll<()> {
 		match self.route.state.poll(waiter, |route| {
 			let moved = route.generation != generation || route.staged.as_ref().map(|(id, _)| *id) != staged;
-			match moved || !route.phase.moves() {
+			let renewed = news.is_some_and(|news| route.news != news);
+			match moved || renewed || !route.phase.moves() {
 				true => Poll::Ready(()),
 				false => Poll::Pending,
 			}
@@ -75,13 +84,14 @@ impl kio::Task for Fetching {
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
 		loop {
-			let (generation, serving, staged, spliced) = {
+			let (generation, serving, staged, spliced, news) = {
 				let route = self.route.state.read();
 				(
 					route.generation,
 					route.answering().map(|(generation, copy)| (generation, copy.clone())),
 					route.staged.clone(),
 					route.spliced,
+					route.news,
 				)
 			};
 			// A finished track's last copy that failed this fetch leaves it to the copy served
@@ -108,7 +118,7 @@ impl kio::Task for Fetching {
 				(None, Some((id, copy))) if self.route.moves() => (Target::Staged(id), copy),
 				(None, _) => {
 					if self.route.moves() {
-						ready!(self.poll_moved(generation, staged_id, waiter));
+						ready!(self.poll_moved(generation, staged_id, None, waiter));
 						continue;
 					}
 					// The route moved since the snapshot, as the front left it.
@@ -128,14 +138,21 @@ impl kio::Task for Fetching {
 			};
 			// Re-read whenever the route moved past the snapshot, even if no front is left to
 			// move it again: the copy served last may answer what the snapshot's cannot.
-			if self.poll_moved(generation, staged_id, waiter).is_ready() && self.moved(generation, staged_id) {
+			if self.poll_moved(generation, staged_id, None, waiter).is_ready() && self.moved(generation, staged_id) {
 				continue;
 			}
-			if self.pending.as_ref().is_none_or(|asked| asked.target != target) {
+			// The same copy is asked again only when it withdrew the fetch and the table moved
+			// since while its route still wins, as the front asks a track stranded on it.
+			let stale = |asked: &Asked| {
+				asked.target != target
+					|| (asked.news != news && matches!(&asked.answer, Some(Err(err)) if err.unroutable()))
+			};
+			if self.pending.as_ref().is_none_or(stale) {
 				self.pending = Some(Asked {
 					target,
 					fetch: copy.fetch_range(self.key, self.options.clone()),
 					answer: None,
+					news,
 				});
 			}
 			let asked = self.pending.as_mut().expect("asked above");
@@ -167,6 +184,7 @@ impl kio::Task for Fetching {
 						.with_range(self.options.options.frame_start..)
 						.with_end(self.options.end);
 					let handoff = group.handoff();
+					let news = Some(asked.news);
 					Poll::Ready(Ok(group.with_recover(Recover {
 						key: self.key,
 						reader: None,
@@ -178,8 +196,11 @@ impl kio::Task for Fetching {
 						out: None,
 						logical: Some(self.logical.clone()),
 						fetch: None,
+						news,
 						recovering: false,
 						judged: false,
+						priority: self.options.options.priority,
+						attempts: None,
 						excusing: false,
 						live: Arc::default(),
 						stale_under: None,
@@ -193,15 +214,17 @@ impl kio::Task for Fetching {
 				}
 				// The route failed: ask the next one, unless none will come and none came since
 				// the snapshot, which a front may have spliced just before concluding. Kept as
-				// the answer, since the same copy is never asked twice.
+				// the answer, since the same copy is asked again only on news after withdrawing.
 				Err(err)
 					if (err.retryable() || copy_failed(&serving))
 						&& (self.route.moves() || self.moved(generation, staged_id)) =>
 				{
+					let mut renewed = None;
 					if let Some(asked) = &mut self.pending {
+						renewed = err.unroutable().then_some(asked.news);
 						asked.answer = Some(Err(err));
 					}
-					ready!(self.poll_moved(generation, staged_id, waiter));
+					ready!(self.poll_moved(generation, staged_id, renewed, waiter));
 					continue;
 				}
 				Err(err) => Poll::Ready(Err(err)),

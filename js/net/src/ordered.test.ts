@@ -923,6 +923,28 @@ test.each(["live", "pending tail"])(
 	},
 );
 
+// A sparse track that goes quiet after its feed drops a group above the newest held still asks a
+// fill for it: another route can deliver it. Mirrors the Rust
+// `a_live_read_asks_a_group_its_quiet_feed_dropped`.
+test.each(["scoped", "stale"])("%s: an open-ended read asks a group its quiet feed dropped", async (drop) => {
+	const producer = anchoredTrack();
+	const requests = producer.requests();
+	hooks.startTrack(producer, { start: 0n });
+	const ordered = producer.subscribe({ ranges: [{ start: 0n }] }).ordered();
+	hooks.timeStarts(producer, [[0n, 0n]]);
+	put(producer, 0n);
+	expect(items(ordered)).toEqual(["group 0"]);
+	if (drop === "scoped") hooks.loseTrackGroups(producer, 1n, 2n);
+	else hooks.dropTrackGroups(producer, 1n, 2n, staleHole(1));
+	expect(items(ordered)).toEqual([]);
+	const fill = await requests.requestedFill();
+	expect([fill?.start, fill?.end]).toEqual([1n, 2n]);
+	fill?.accept(1n)?.finish();
+	expect(items(ordered)).toEqual(["group 1"]);
+	ordered.close();
+	requests.close();
+});
+
 test("a new feed does not recover drops from the subscription it replaced", async () => {
 	const producer = anchoredTrack();
 	const requests = producer.requests();

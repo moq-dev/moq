@@ -126,9 +126,9 @@ GStreamer checks the late tail alone. `moqsrc` keeps watching a finished
 broadcast, since an announcement means online/offline, so it has no end,
 withdrawal, or session to report. It joins once the broadcast has finished and
 requires exactly ten nonempty video buffers; its cell passes with the end check
-marked N/A. A finished track's last group ages out its max delay after it ends,
-so like the other finish readers it subscribes with a max delay of its whole
-read phase: how late `gst-launch` starts is not the delivery under test. A
+marked N/A. The newest group never ages, so the tail survives however late
+`gst-launch` starts; it still subscribes with a max delay of its whole read
+phase, so the cell tests delivery rather than its budget. A
 pinned moq-transport pass records the case as skipped: moq-transport is a
 compatibility layer, and a finished broadcast's late tail between our own
 clients is not planned work.
@@ -367,7 +367,12 @@ token and assert its normalized root and permission scope. Current and released
 headers, checking the exact timestamp and payload. These are format checks,
 independent of a media decoder.
 
-The session lanes take the moq-lite drafts from each CLI's `--connect-version`
+The [drain harness](../drain/README.md) runs twice, from released to current
+and back. A current JS viewer keeps one moq-lite-07 subscription across each
+GOAWAY and checks for missing, repeated, or corrupt groups. The report names
+the direction, candidate commit, and released relay version.
+
+The media session lanes take the moq-lite drafts from each CLI's `--connect-version`
 choices. IETF drafts are left out on purpose: our clients and relays always
 prefer moq-lite with each other. `just test interop --versions ietf` covers
 moq-transport within this checkout (see [moq-transport](#moq-transport)). The relay

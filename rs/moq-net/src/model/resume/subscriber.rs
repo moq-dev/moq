@@ -442,14 +442,24 @@ impl Subscriber {
 		})
 	}
 
-	/// The reader's ranges covering group `key`; see [`track::Subscriber::covering`].
+	/// Settle the reader once for the entire batch, using the original join bounds.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(in super::super) fn covering(&self, key: u64) -> Vec<(u64, std::time::Duration)> {
+	pub(in super::super) fn coverage(
+		&self,
+		ids: impl Iterator<Item = u64>,
+		visit: impl FnMut(u64, Option<std::ops::RangeInclusive<u64>>, bool),
+	) -> u64 {
 		let mut reader = self.reader();
 		reader.window();
 		let reader = &*reader;
-		// Placed where its copies resolved them, each stale as the reader asked.
-		reader.window.covering(key, |id| reader.mirrored.ranges.get(&id))
+		reader.window.coverage(ids, |id| reader.mirrored.ranges.get(&id), visit);
+		reader.window.revision()
+	}
+
+	/// The reader's window's revision once settled; see [`track::Subscriber::placements`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(in super::super) fn placements(&self) -> u64 {
+		self.reader().window().revision()
 	}
 
 	/// Whether an ordered read of a copy the reader keeps still waits for a group in `groups`,

@@ -656,7 +656,7 @@ impl RelaySim {
 				}
 				Spot::Relay(router) => router,
 			};
-			let Some(origin) = named.or_else(|| router.pick(&broadcast)) else {
+			let Some(origin) = named.or_else(|| router.pick_for(&broadcast, asker)) else {
 				return (!hops.is_empty()).then_some((hops, false));
 			};
 			match router.step(origin, &broadcast, asker) {

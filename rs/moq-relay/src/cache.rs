@@ -99,9 +99,7 @@ pub struct Config {
 	/// of a live track and groups reserved for waiting readers within the byte
 	/// budget.
 	///
-	/// When set, this value also caps every track's max age, which determines how
-	/// long a superseded group stays fresh. When unset, the cache uses a 30s idle
-	/// window and tracks keep their advertised max age.
+	/// Defaults to 30s. Tracks keep their advertised max age regardless of this window.
 	#[usage(long = "cache-duration", env = "MOQ_CACHE_DURATION", setting = "cache.duration")]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub duration: Option<moq_tokio::cli::Duration>,
@@ -119,8 +117,7 @@ pub struct Config {
 	pub pins: Option<Size>,
 }
 
-/// The relay's resolved cache settings: the shared byte-budget pool plus the
-/// max age ceiling applied to every track.
+/// The relay's shared cache pool and optional headroom governor.
 ///
 /// The headroom governor, when configured, moves into the
 /// [`Driver`](crate::cluster::Driver) that [`Cluster::new`](crate::cluster::Cluster::new)
@@ -137,8 +134,10 @@ pub struct Cache {
 	/// Also what owns the headroom governor; see the type docs.
 	pub pool: cache::Pool,
 
-	/// Ceiling on each track's max age (the latest group of every track never goes
-	/// stale). `None` imposes no ceiling, leaving each track's own max age in force.
+	/// Explicitly configured idle window, before applying the default.
+	#[deprecated(
+		note = "The relay no longer caps track max_age. There is no replacement ceiling. Use pool.expiry() for idle reclamation."
+	)]
 	pub duration: Option<Duration>,
 
 	/// The headroom governor, not yet running.
@@ -146,7 +145,7 @@ pub struct Cache {
 }
 
 impl Config {
-	/// Resolve the size knobs into a shared [`cache::Pool`] and age ceiling,
+	/// Resolve the size knobs into a shared [`cache::Pool`],
 	/// plus the headroom governor when configured.
 	///
 	/// The governor starts only once the [`Cache`] is attached to a cluster and
@@ -155,6 +154,10 @@ impl Config {
 	/// sampling memory behind.
 	///
 	/// Refuses a zero `headroom`: "none" is what turns the governor off.
+	#[expect(
+		deprecated,
+		reason = "Keep the explicitly configured duration available to embedders"
+	)]
 	pub fn init(&self) -> anyhow::Result<Cache> {
 		let headroom = match self.headroom {
 			Some(headroom) => headroom,
@@ -191,7 +194,7 @@ impl Config {
 		}
 
 		if let Some(duration) = duration {
-			tracing::info!(?duration, "cache duration ceiling set");
+			tracing::info!(?duration, "cache idle window set");
 		}
 
 		Ok(Cache {
@@ -393,10 +396,9 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn default_config_enables_expiry_without_clamping_media_time() {
+	fn default_config_enables_expiry() {
 		let cache = Config::default().init().unwrap();
 		assert_eq!(cache.pool.expiry(), Some(cache::DEFAULT_EXPIRY));
-		assert_eq!(cache.duration, None);
 	}
 
 	/// A stock relay is governed; only `none` leaves the pool unbounded, and a zero,
@@ -431,7 +433,7 @@ mod tests {
 	}
 
 	#[test]
-	fn explicit_duration_configures_both_bounds() {
+	fn explicit_duration_sets_the_idle_window() {
 		let duration = Duration::from_secs(5);
 		let config = Config {
 			duration: Some((duration).into()),
@@ -439,7 +441,6 @@ mod tests {
 		};
 		let cache = config.init().unwrap();
 		assert_eq!(cache.pool.expiry(), Some(duration));
-		assert_eq!(cache.duration, Some(duration));
 	}
 
 	/// In-process consumers pin within a finite budget, and a zero budget refuses every pin

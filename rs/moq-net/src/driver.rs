@@ -56,7 +56,8 @@ impl Drop for Polling<'_> {
 pub(crate) enum Protocol {
 	/// Boxed for size only.
 	Lite(Box<crate::lite::Driver>),
-	Ietf(crate::ietf::Driver),
+	/// Boxed for size only.
+	Ietf(Box<crate::ietf::Driver>),
 }
 
 /// The transport every session runs on, boxed once by `Client` or `Server`.

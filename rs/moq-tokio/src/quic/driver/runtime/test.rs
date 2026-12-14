@@ -1,0 +1,117 @@
+use std::task::Waker;
+
+use super::*;
+
+#[test]
+fn non_would_block_send_errors_are_logged_and_ignored() {
+	let slot = Slot::new(Box::new(TestSocket(|| io::ErrorKind::PermissionDenied.into())));
+	let mut cx = Context::from_waker(Waker::noop());
+
+	let result = slot.poll_send(&transmit(), Payload::Data, &mut cx);
+
+	assert!(matches!(result, Poll::Ready(Ok(()))));
+	assert!(slot.last_send_error.lock().unwrap().is_some());
+}
+
+#[test]
+fn unreachable_send_errors_are_returned() {
+	let slot = Slot::new(Box::new(TestSocket(|| io::ErrorKind::NetworkUnreachable.into())));
+	let mut cx = Context::from_waker(Waker::noop());
+
+	let result = slot.poll_send(&transmit(), Payload::Data, &mut cx);
+
+	assert!(
+		matches!(result, Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::NetworkUnreachable),
+		"{result:?}"
+	);
+}
+
+/// A send the route refuses as too large is news unless it was an MTU probe, which PLPMTUD
+/// expects to lose on a path that cannot carry it.
+#[cfg(unix)]
+#[test]
+fn only_an_mtu_probe_may_be_too_large_quietly() {
+	let oversized = || io::Error::from_raw_os_error(libc::EMSGSIZE);
+	let mut cx = Context::from_waker(Waker::noop());
+
+	let slot = Slot::new(Box::new(TestSocket(oversized)));
+	let result = slot.poll_send(&transmit(), Payload::Data, &mut cx);
+	assert!(matches!(result, Poll::Ready(Ok(()))), "{result:?}");
+	assert!(
+		slot.last_send_error.lock().unwrap().is_some(),
+		"an oversized packet must be logged"
+	);
+
+	let slot = Slot::new(Box::new(TestSocket(oversized)));
+	let result = slot.poll_send(&transmit(), Payload::MtuProbe, &mut cx);
+	assert!(matches!(result, Poll::Ready(Ok(()))), "{result:?}");
+	assert!(
+		slot.last_send_error.lock().unwrap().is_none(),
+		"a lost MTU probe is expected"
+	);
+}
+
+#[test]
+fn a_released_slot_loses_sends() {
+	let slot = Slot::new(Box::new(TestSocket(|| io::ErrorKind::NetworkUnreachable.into())));
+	slot.release();
+	let mut cx = Context::from_waker(Waker::noop());
+
+	assert!(matches!(
+		slot.poll_send(&transmit(), Payload::Data, &mut cx),
+		Poll::Ready(Ok(()))
+	));
+}
+
+fn transmit() -> Transmit<'static> {
+	Transmit {
+		destination: SocketAddr::from(([127, 0, 0, 1], 4433)),
+		ecn: None,
+		contents: &[],
+		segment_size: None,
+		src_ip: None,
+	}
+}
+
+#[derive(Debug)]
+struct TestSocket(fn() -> io::Error);
+
+impl AsyncUdpSocket for TestSocket {
+	fn poll_recv(
+		&self,
+		_cx: &mut Context<'_>,
+		_bufs: &mut [IoSliceMut<'_>],
+		_meta: &mut [RecvMeta],
+	) -> Poll<io::Result<usize>> {
+		Poll::Pending
+	}
+
+	fn try_send(&self, _transmit: &Transmit<'_>) -> io::Result<()> {
+		Err(self.0())
+	}
+
+	fn poll_writable(&self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		Poll::Ready(Ok(()))
+	}
+
+	fn local_addr(&self) -> io::Result<SocketAddr> {
+		Ok(SocketAddr::from(([127, 0, 0, 1], 0)))
+	}
+}
+
+/// Only a lone datagram past the confirmed MTU is a probe: a GSO train outgrows it in total
+/// while each of its datagrams still fits.
+#[test]
+fn a_probe_is_a_lone_datagram_past_the_mtu() {
+	let transmit = |size, segment_size| kuic::Transmit {
+		remote: SocketAddr::from(([127, 0, 0, 1], 4433)),
+		ecn: None,
+		size,
+		segment_size,
+		local_ip: None,
+	};
+
+	assert_eq!(Payload::of(&transmit(1200, None), 1200), Payload::Data);
+	assert_eq!(Payload::of(&transmit(1201, None), 1200), Payload::MtuProbe);
+	assert_eq!(Payload::of(&transmit(12_000, Some(1200)), 1200), Payload::Data);
+}

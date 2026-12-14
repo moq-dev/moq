@@ -1021,7 +1021,9 @@ pub enum RangeEdit {
 pub(crate) struct LiveRanges {
 	version: Version,
 	next: u64,
-	live: std::collections::BTreeMap<u64, Range>,
+	live: crate::util::ById<Range>,
+	/// The live ranges counted by policy, highest first, so [`Self::top`] costs no walk.
+	policies: std::collections::BTreeMap<(std::cmp::Reverse<i8>, std::cmp::Reverse<Order>), usize>,
 	/// The bytes the live ranges take on the wire, held to what one SUBSCRIBE carries.
 	size: usize,
 }
@@ -1106,6 +1108,7 @@ impl LiveRanges {
 			version,
 			next: 0,
 			live: Default::default(),
+			policies: Default::default(),
 			size: 0,
 		};
 		live.add(ranges.iter().copied());
@@ -1117,6 +1120,7 @@ impl LiveRanges {
 		for range in ranges {
 			// One past the varint's reach can't come off the wire, and is refused below.
 			self.size = self.size.saturating_add(range_size(&range, form).unwrap_or(usize::MAX));
+			self.count(&range);
 			self.live.insert(self.next, range);
 			self.next += 1;
 		}
@@ -1127,7 +1131,10 @@ impl LiveRanges {
 		self.size = self
 			.size
 			.saturating_add(range_size(&range, self.version.into()).unwrap_or(usize::MAX));
-		self.live.insert(id, range);
+		self.count(&range);
+		if let Some(replaced) = self.live.insert(id, range) {
+			self.uncount(&replaced);
+		}
 	}
 
 	fn remove(&mut self, id: u64) -> Option<Range> {
@@ -1135,7 +1142,32 @@ impl LiveRanges {
 		self.size = self
 			.size
 			.saturating_sub(range_size(&range, self.version.into()).unwrap_or(usize::MAX));
+		self.uncount(&range);
 		Some(range)
+	}
+
+	fn count(&mut self, range: &Range) {
+		*self.policies.entry(range.policy().rank()).or_default() += 1;
+	}
+
+	fn uncount(&mut self, range: &Range) {
+		let rank = range.policy().rank();
+		if let std::collections::btree_map::Entry::Occupied(mut held) = self.policies.entry(rank) {
+			*held.get_mut() -= 1;
+			if *held.get() == 0 {
+				held.remove();
+			}
+		}
+	}
+
+	/// What the live ranges ask as a whole; see [`Policy::top`].
+	pub fn top(&self) -> Policy {
+		self.policies
+			.first_key_value()
+			.map_or_else(Policy::default, |((priority, order), _)| Policy {
+				priority: priority.0,
+				order: order.0,
+			})
 	}
 
 	/// The Range ID the next range added takes.
@@ -1221,7 +1253,7 @@ impl LiveRanges {
 		};
 		// Asking for nothing is refused like a SUBSCRIBE that does, and a set no SUBSCRIBE
 		// could carry like one too large to send.
-		if self.live.is_empty() {
+		if self.live.len() == 0 {
 			return Err(DecodeError::InvalidSubscribeLocation);
 		}
 		if self.size > super::message::MAX_MESSAGE_SIZE {
@@ -1269,7 +1301,8 @@ impl LiveRanges {
 			// Replaced ranges take fresh Range IDs, so nothing said of the old ones applies.
 			let ranges: Vec<Range> = ranges.iter().map(|(_, range)| *range).collect();
 			if !self.live.values().eq(&ranges) {
-				self.live.clear();
+				self.live = Default::default();
+				self.policies.clear();
 				self.size = 0;
 				self.add(ranges.iter().copied());
 			}
@@ -1281,7 +1314,7 @@ impl LiveRanges {
 			*wanted.entry(*wanted_range).or_default() += 1;
 		}
 		let mut remove = Vec::new();
-		for (&id, range) in &self.live {
+		for (&id, range) in self.live.iter() {
 			match wanted.get_mut(&(key_of(id), *range)) {
 				Some(count) if *count > 0 => *count -= 1,
 				_ => remove.push(id),

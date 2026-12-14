@@ -70,7 +70,7 @@ group alone and lands in the same accounting; the subscription stays for the nex
 one, so the offered load holds at the configured count. Subscribers use
 `--max-delay` (default `2s`, the players' automatic budget), so a group still in
 flight when a newer one arrives is waited on that long, as a viewer would, and
-delivered in order rather than counted lost. A new subscription also starts up to that far behind the live
+delivered in order rather than counted lost. Outside churn mode, a new subscription also starts up to that far behind the live
 edge, so its first latency samples include the catch-up. `--max-delay 0` keeps
 only the live edge, which with short groups measures skip timing more than
 relay cost. The JSON keyframe at the start of each group is parsed back to recover the publisher's
@@ -103,6 +103,11 @@ table (`fps = { min = 24, max = 60 }`).
 | `--frame-size` | E | Bytes per frame |
 | `--group-size` | F | Zeroed frames per group after the keyframe |
 | `--fanout` | | Publish one named broadcast and point every other connection at it |
+| `--publishers` | | Enable churn with this many publishers and use the remaining connections as viewers |
+| `--seed` | | Seed for churn placement and range sampling |
+| `--media-lifetime-ms`, `--chat-lifetime-ms` | | Time between broadcast replacements after ramp |
+| `--media-rejoin-ms`, `--chat-rejoin-ms` | | Time subscribed before leaving for 200 ms |
+| `--burst` | | Chat groups sent together every 200 ms |
 | `--max-delay` | | How long a subscriber waits on a late group before skipping it (default `2s`) |
 | `--startup` | | Ramp window for staggering connections/subscriptions |
 | `--duration` | | Stop after this long (runs until interrupted otherwise) |
@@ -146,6 +151,13 @@ to end. Broadcast `active` counts producers before establishment; subscription
 targets at once. Start a measurement window on the first `ready` line. It stays
 true after a later loss; use each resource's `established` count to see
 established work ending.
+
+With [churn](../../bench/README.md), planned absences can keep `ready` false.
+Use the runner's final throughput window instead. Media joins at the live
+edge and still waits up to `--max-delay` for late groups. `messages` counts
+delivered chat groups and `groups_recovered` counts the subset served by
+`fetch_group`, including cache hits. An unexpected track or connection end
+or an unrecoverable gap fails the run, including during profiling.
 
 This changes the previous numeric JSONL fields into objects. Migrate reads of
 `connections` to `connections.established`, `broadcasts` to `broadcasts.active`,
