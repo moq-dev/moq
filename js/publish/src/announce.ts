@@ -15,7 +15,7 @@ export interface Props {
 	// The selected source while the element is connected; it stays set across capture gaps.
 	source: Getter<SourceType | File | undefined>;
 	camera: Getter<State | undefined>;
-	onCameraError: (message: string) => void;
+	onCameraError: (error: Error) => void;
 	video: Track;
 	audio: Track;
 }
@@ -47,12 +47,7 @@ export function run(effect: Effect, announcing: Signal<boolean>, props: Props): 
 		// capture itself has given up. After going live, keep the camera for hot-plug recovery.
 		if (camera && videoEnabled && latched !== source) {
 			const state = effect.get(props.camera);
-			if (state?.kind === "ended" && state.reason === "error") {
-				const name = state.error.name;
-				if (name === "NotFoundError") props.onCameraError("No camera found");
-				else if (name === "NotReadableError" || name === "AbortError")
-					props.onCameraError("Camera unavailable");
-			}
+			if (state?.kind === "ended" && state.reason === "error") props.onCameraError(state.error);
 		}
 
 		const ready = !camera || ((!videoEnabled || video) && (!audioEnabled || audio));

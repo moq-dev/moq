@@ -227,7 +227,7 @@ export default class MoqPublish extends HTMLElement {
 	readonly sources = readonlys(this.#sources);
 
 	/** @internal Startup failure shown in the picker until the next selection. */
-	readonly cameraError = new Signal<string | undefined>(undefined);
+	readonly cameraError = new Signal<Error | undefined>(undefined);
 
 	// The captured media tracks, written by #runSource. Fed to the video and audio captures, so
 	// consumers read them back via `video.capture` / `audio.capture` rather than here.
@@ -350,9 +350,9 @@ export default class MoqPublish extends HTMLElement {
 				const video = effect.get(this.sources.video);
 				return video instanceof Source.Camera ? effect.get(video.out.state) : undefined;
 			}),
-			onCameraError: (message) => {
+			onCameraError: (error) => {
 				if (this.source !== "camera") return;
-				this.cameraError.set(message);
+				this.cameraError.set(error);
 				// Changing selection closes both devices, including any pending microphone request.
 				this.source = undefined;
 			},

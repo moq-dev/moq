@@ -175,50 +175,52 @@ test("the replaced invisible attribute suspends the element", async () => {
 	}
 });
 
-test.each(["open", "pending"])(
-	"missing camera releases the microphone (%s) and returns to source selection",
-	async (timing) => {
-		const original = Object.getOwnPropertyDescriptor(navigator, "mediaDevices");
-		const camera = Promise.withResolvers<MediaStream>();
-		const mic = Promise.withResolvers<MediaStream>();
-		const stop = mock(() => {});
-		const track = Object.assign(new EventTarget(), { stop, getSettings: () => ({}), readyState: "live" });
-		const stream = { getTracks: () => [track], getAudioTracks: () => [track] } as unknown as MediaStream;
-		const devices = Object.assign(new EventTarget(), {
-			enumerateDevices: async () => [],
-			getUserMedia: ({ video }: MediaStreamConstraints) => (video ? camera.promise : mic.promise),
-		});
-		Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: devices });
-		const el = new MoqPublish();
-		const announced = mock(() => {});
-		el.broadcast.in.announce.subscribe(announced);
-		try {
-			// Exercise the real device owners without starting a Web Audio graph in Bun.
-			el.audio.in.capture.peek()?.close();
-			el.connectedCallback();
-			await settle();
-			el.source = "camera";
-			if (timing === "open") mic.resolve(stream);
-			await settle();
-			expect(el.sources.audio.peek()?.out.state.peek().kind).toBe(timing === "open" ? "live" : "prompting");
-			expect(stop).not.toHaveBeenCalled();
-			camera.reject(new DOMException("missing", "NotFoundError"));
-			await settle();
-			if (timing === "pending") mic.resolve(stream);
-			await settle();
-			expect(stop).toHaveBeenCalledTimes(1);
-			expect(announced).not.toHaveBeenCalled();
-			expect(el.source).toBeUndefined();
-			expect(el.cameraError.peek()).toBe("No camera found");
-			el.source = "camera";
-			el.visible = "never";
-			await settle();
-			expect(el.source).toBe("camera");
-			expect(el.cameraError.peek()).toBeUndefined();
-		} finally {
-			el.close();
-			if (original) Object.defineProperty(navigator, "mediaDevices", original);
-			else Reflect.deleteProperty(navigator, "mediaDevices");
-		}
-	},
-);
+test.each([
+	["open", "NotFoundError"],
+	["pending", "NotFoundError"],
+	["open", "OverconstrainedError"],
+])("camera startup failure releases the microphone (%s, %s) and returns to source selection", async (timing, name) => {
+	const original = Object.getOwnPropertyDescriptor(navigator, "mediaDevices");
+	const camera = Promise.withResolvers<MediaStream>();
+	const mic = Promise.withResolvers<MediaStream>();
+	const stop = mock(() => {});
+	const track = Object.assign(new EventTarget(), { stop, getSettings: () => ({}), readyState: "live" });
+	const stream = { getTracks: () => [track], getAudioTracks: () => [track] } as unknown as MediaStream;
+	const devices = Object.assign(new EventTarget(), {
+		enumerateDevices: async () => [],
+		getUserMedia: ({ video }: MediaStreamConstraints) => (video ? camera.promise : mic.promise),
+	});
+	Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: devices });
+	const el = new MoqPublish();
+	const announced = mock(() => {});
+	el.broadcast.in.announce.subscribe(announced);
+	try {
+		// Exercise the real device owners without starting a Web Audio graph in Bun.
+		el.audio.in.capture.peek()?.close();
+		el.connectedCallback();
+		await settle();
+		el.source = "camera";
+		if (timing === "open") mic.resolve(stream);
+		await settle();
+		expect(el.sources.audio.peek()?.out.state.peek().kind).toBe(timing === "open" ? "live" : "prompting");
+		expect(stop).not.toHaveBeenCalled();
+		const error = new DOMException("unavailable", name);
+		camera.reject(error);
+		await settle();
+		if (timing === "pending") mic.resolve(stream);
+		await settle();
+		expect(stop).toHaveBeenCalledTimes(1);
+		expect(announced).not.toHaveBeenCalled();
+		expect(el.source).toBeUndefined();
+		expect(el.cameraError.peek()).toBe(error);
+		el.source = "camera";
+		el.visible = "never";
+		await settle();
+		expect(el.source).toBe("camera");
+		expect(el.cameraError.peek()).toBeUndefined();
+	} finally {
+		el.close();
+		if (original) Object.defineProperty(navigator, "mediaDevices", original);
+		else Reflect.deleteProperty(navigator, "mediaDevices");
+	}
+});

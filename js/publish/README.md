@@ -86,8 +86,15 @@ Capture failures are observable through `el.sources.video`, `el.sources.audio`,
 and `el.sources.file`. Every source reports its phase in `out.state`: `off`,
 `prompting`, `live` with its media, or `ended` with a reason (`dismissed` when
 permission is refused or a picker dismissed, `stopped` when a screen share ends, or `error` with the `Error`). A refused capture is not retried until permission, device selection,
-constraints, or the source's enabled state changes. `<moq-publish-ui>` shows
-camera and microphone failures in its status badge.
+constraints, or the source's enabled state changes.
+
+If camera startup ends in an error with video enabled, the element releases the
+microphone and clears `source`. Subscribe to the camera's `out.state` to see the
+error before the element clears `el.sources.video`. `<moq-publish-ui>` shows the
+error in the source picker, where you can retry or choose another source.
+Permission denials and microphone failures appear in the status badge. Once the
+camera broadcast goes live, losing the camera keeps the source selected for
+recovery and the badge reports any failure.
 
 ## JavaScript API
 

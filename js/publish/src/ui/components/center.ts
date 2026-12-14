@@ -20,11 +20,12 @@ function pick(publish: MoqPublish, source: SourceType) {
 function sourcePicker(parent: Effect, publish: MoqPublish): HTMLElement {
 	const picker = DOM.create("div", { className: "picker" });
 	const error = parent.get(publish.cameraError);
+	const title = error?.name === "NotFoundError" ? "No camera found" : "Camera unavailable";
 	picker.appendChild(
 		DOM.create(
 			"div",
 			{ className: "picker-title", role: error ? "alert" : undefined },
-			error ?? "Choose a source to go live",
+			error ? title : "Choose a source to go live",
 		),
 	);
 
