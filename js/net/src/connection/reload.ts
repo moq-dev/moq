@@ -63,6 +63,11 @@ type Signed = { tokens: readonly string[]; left: Duration | null } | Extract<Ans
  * session lived less than {@link Backoff.max} (or {@link Backoff.healthy} when
  * uncapped). Two peers redirecting to each other thus
  * wait out this backoff and count against the timeout.
+ *
+ * In a browser, a page hidden with `pagehide` or frozen in the background ends its sessions
+ * and stops retrying until it is visible again, keeping a URL that gave up stopped. A wait in
+ * progress ends early when the browser comes back `online`, which also resets the delay to
+ * {@link Backoff.initial}, or when the page becomes visible; the timeout still applies.
  */
 export type Backoff = {
 	/** The delay before reconnecting (default: 1000ms; zero retries at once). */
