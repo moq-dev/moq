@@ -475,6 +475,7 @@ int main(int argc, char **argv)
 	moq::ClientConfig client_config;
 	client_config.tls.insecure = true;
 	client_config.versions = server_config.versions;
+	client_config.tokens = {"setup"};
 	client_config.implementation = moq::IMPLEMENTATION;
 	auto client = ok(moq::Client::init(client_config), "client init");
 	auto accepting = server->accept();
@@ -488,6 +489,26 @@ int main(int argc, char **argv)
 	auto serving = request->accept(nullptr, nullptr);
 	auto session = ok(connecting.get(), "connect");
 	auto served = ok(serving.get(), "request accept");
+
+	auto tokens = session->tokens();
+	CHECK(tokens);
+	auto empty = tokens->watch("");
+	CHECK(!empty && std::holds_alternative<moq::Error::kConfig>(empty.error().get_variant()));
+	auto setup = ok(tokens->watch("setup"), "watch setup");
+	auto extra = ok(tokens->watch("extra"), "watch extra");
+	auto late = ok(tokens->watch("extra"), "watch late");
+	auto initial_status = ok(extra->next().get(), "initial status");
+	CHECK(std::holds_alternative<moq::TokenVerdict::kPending>(initial_status.verdict.get_variant()) &&
+	      !initial_status.grant);
+	ok(tokens->set({"setup", "extra"}), "set tokens");
+	auto denied = ok(extra->next().get(), "extra verdict");
+	const auto *reason = std::get_if<moq::TokenVerdict::kRefused>(&denied.verdict.get_variant());
+	CHECK(reason && std::holds_alternative<moq::Error::kUnsupported>(reason->error.get_variant()) && !denied.grant);
+	setup->cancel();
+	auto cancelled = setup->next().get();
+	CHECK(!cancelled && std::holds_alternative<moq::Error::kCancelled>(cancelled.error().get_variant()));
+	auto granted = setup->status();
+	CHECK(std::holds_alternative<moq::TokenVerdict::kGranted>(granted.verdict.get_variant()) && granted.grant);
 
 	// Subscriber: resolve the announced broadcast and subscribe to its track.
 	auto announced = ok(session->consume()->follow("probe", nullptr), "follow");
@@ -576,7 +597,11 @@ int main(int argc, char **argv)
 	CHECK(std::holds_alternative<moq::Error::kCancelled>(refused.error().get_variant()));
 
 	ok(broadcast->close(), "broadcast close");
+	auto delayed = ok(late->next().get(), "late verdict");
+	CHECK(std::holds_alternative<moq::TokenVerdict::kRefused>(delayed.verdict.get_variant()));
 	session->cancel(0);
+	auto shutdown = late->next().get();
+	CHECK(!shutdown && std::holds_alternative<moq::Error::kClosed>(shutdown.error().get_variant()));
 	served->cancel(0);
 	server->cancel();
 

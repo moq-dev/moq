@@ -247,6 +247,83 @@ func (t *Tokens) Answered(ctx context.Context) error {
 	return bridge.CallErr(ctx, nil, t.inner.Answered)
 }
 
+// Watch follows one token without presenting it. An empty token returns ErrConfig.
+func (t *Tokens) Watch(token string) (*TokenWatch, error) {
+	inner, err := t.inner.Watch(token)
+	if err != nil {
+		return nil, err
+	}
+	return &TokenWatch{inner: inner}, nil
+}
+
+// TokenVerdict is the peer's latest answer for one token.
+type TokenVerdict interface {
+	isTokenVerdict()
+}
+
+// TokenVerdictPending means the token has no answer yet.
+type TokenVerdictPending struct{}
+
+// TokenVerdictGranted means the peer accepted the token.
+type TokenVerdictGranted struct{}
+
+// TokenVerdictRefused carries the refusal, revocation or other terminal failure.
+type TokenVerdictRefused struct {
+	Error error
+}
+
+// TokenVerdictUnknown is a verdict this version cannot name.
+type TokenVerdictUnknown struct{}
+
+func (TokenVerdictPending) isTokenVerdict() {}
+func (TokenVerdictGranted) isTokenVerdict() {}
+func (TokenVerdictRefused) isTokenVerdict() {}
+func (TokenVerdictUnknown) isTokenVerdict() {}
+
+// TokenStatus pairs the latest verdict with this token's own grant, nil while offline or absent.
+type TokenStatus struct {
+	Verdict TokenVerdict
+	Grant   *Grant
+}
+
+func tokenStatusFromFFI(status ffi.MoqTokenStatus) TokenStatus {
+	var verdict TokenVerdict
+	switch v := status.Verdict.(type) {
+	case ffi.MoqTokenVerdictPending:
+		verdict = TokenVerdictPending{}
+	case ffi.MoqTokenVerdictGranted:
+		verdict = TokenVerdictGranted{}
+	case ffi.MoqTokenVerdictRefused:
+		verdict = TokenVerdictRefused{Error: v.Error}
+	default:
+		verdict = TokenVerdictUnknown{}
+	}
+	return TokenStatus{Verdict: verdict, Grant: grantFromFFI(status.Grant)}
+}
+
+// TokenWatch follows one token across revocations and reconnects.
+type TokenWatch struct {
+	inner *ffi.MoqTokenWatch
+}
+
+// Status reads the current status without consuming a change, even after Cancel.
+func (w *TokenWatch) Status() TokenStatus {
+	return tokenStatusFromFFI(w.inner.Status())
+}
+
+// Next returns the current status on the first call, then waits for changes.
+// A refusal arrives in the status. Cancelling ctx ends only this call.
+func (w *TokenWatch) Next(ctx context.Context) (TokenStatus, error) {
+	status, err := bridge.Call(ctx, nil, w.inner.Next)
+	if err != nil {
+		return TokenStatus{}, err
+	}
+	return tokenStatusFromFFI(status), nil
+}
+
+// Cancel ends current and future waits without withdrawing the token.
+func (w *TokenWatch) Cancel() { w.inner.Cancel() }
+
 // Allocator divides one connection's send estimate among the tracks sharing it.
 type Allocator struct {
 	inner *ffi.MoqAllocator

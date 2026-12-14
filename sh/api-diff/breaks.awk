@@ -25,6 +25,10 @@
 { lines[++n] = $0 }
 END {
     if (lang == "js") pair_extensions()
+    if (lang == "ffi") {
+        records("+")
+        records("-")
+    }
     # First the functions the baseline declares, each keyed by its enclosing declarations and name.
     for (i = 1; i <= n; i++) {
         if (!enter(i)) continue
@@ -47,6 +51,38 @@ END {
         push()
     }
     exit 1
+}
+
+# UniFFI emits records in dependency order. A new use can move a whole record
+# earlier in namespace moq. Match only identical plain records in that scope.
+# Walk each side separately since a new declaration can share the old one's
+# closing brace in the diff.
+function records(side,   i, j, prefix, body, scope, start, record) {
+    for (i = 1; i <= n; i++) {
+        prefix = substr(lines[i], 1, 1)
+        if (prefix != side && prefix != " ") continue
+        body = substr(lines[i], 2)
+        if (body == "namespace moq {") scope = 1
+        else if (!scope) continue
+        else if (body ~ /^#/) scope = 0  # Stop guessing namespace depth across conditional compilation.
+        else if (body ~ /^namespace /) scope++
+        else if (body == "}") scope--
+        if (scope == 1 && prefix == side && body ~ /^struct [a-zA-Z0-9_]+ \{$/) {
+            start = i
+            record = body
+        } else if (start && body ~ /^ +[^{}]+;$/) {
+            record = record "\n" body
+        } else {
+            if (start && body == "};") {
+                if (side == "+") added[record] = 1
+                else if (record in added) {
+                    for (j = start; j <= i; j++) if (substr(lines[j], 1, 1) == "-") lines[j] = ""
+                    delete added[record]
+                }
+            }
+            start = 0
+        }
+    }
 }
 
 # Read line `i` into `mark` and `line`, and close the declarations it is not inside, noting in
@@ -78,6 +114,7 @@ function path(   j, joined) {
 # Whether `member`, added inside the unchanged declaration `owner`, only adds.
 function adds(owner, member) {
     if (member ~ /^[[:space:]]*(readonly[[:space:]]+)?[A-Za-z_$][A-Za-z0-9_$]*\?[:(<]/) return 1
+    if (lang == "ffi" && owner == "namespace uniffi {" && member ~ /^ +struct FfiConverter[A-Za-z0-9_]+;$/) return 1
     # A whole C++ method declaration, unlike a `(*` field, a field whose type or attribute has a
     # call, a pure virtual `= 0;` one, or one derived from a Rust trait.
     if (lang == "ffi") return member ~ /^[^=(]*[A-Za-z0-9_]\(.*\)[[:space:]]*(const[[:space:]]*)?;[[:space:]]*$/ &&

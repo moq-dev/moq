@@ -1444,6 +1444,7 @@ class SmokeTest {
                             versions = version,
                             tls = ClientTls(insecure = true),
                             once = true,
+                            tokens = listOf("setup"),
                         ),
                     )
                 moq.use {
@@ -1455,9 +1456,30 @@ class SmokeTest {
                     assertNull(everything.expires)
                     assertNull(session.tokens(), "an accepted session presents no tokens")
 
-                    moq.tokens().set(listOf("extra"))
+                    val tokens = moq.tokens()
+                    assertFailsWith<MoqException.Config> { tokens.watch("") }
+                    val setup = tokens.watch("setup")
+                    val extra = tokens.watch("extra")
+                    val late = tokens.watch("extra")
+                    assertIs<TokenVerdictPending>(extra.next().verdict)
+                    assertIs<TokenVerdictPending>(extra.status().verdict)
+                    assertNull(extra.status().grant)
+                    tokens.set(listOf("setup", "extra"))
                     assertFailsWith<MoqException.Unsupported> { moq.tokens().answered() }
                     assertEquals(everything, moq.grants().grant())
+                    assertIs<TokenVerdictGranted>(setup.status().verdict)
+                    setup.cancel()
+                    assertFailsWith<MoqException.Cancelled> { setup.next() }
+                    assertEquals(everything, setup.status().grant)
+                    val status = extra.updates().first()
+                    val idle = tokens.watch("idle")
+                    assertIs<TokenVerdictPending>(idle.next().verdict)
+                    moq.session.cancel(0u)
+                    assertFailsWith<MoqException.Closed> { idle.next() }
+                    assertIs<TokenVerdictRefused>(late.updates().toList().single().verdict)
+                    val denied = assertIs<TokenVerdictRefused>(status.verdict)
+                    assertIs<MoqException.Unsupported>(denied.error)
+                    assertNull(status.grant)
                     session.cancel(0u)
                 }
             }

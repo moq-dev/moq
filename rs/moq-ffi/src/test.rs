@@ -10566,6 +10566,98 @@ async fn next_token(
 		.expect("the server ended")
 }
 
+/// A refusal or revocation belongs only to the token the peer answered.
+#[tokio::test]
+async fn token_watch_follows_individual_verdicts() {
+	use crate::auth::MoqTokenVerdict;
+
+	let (addr, mut requests, serving, _) = token_server("moq-lite-07").await;
+	let session = token_client(addr, "moq-lite-07").await;
+	let tokens = session.tokens().unwrap();
+	assert!(matches!(tokens.watch(String::new()), Err(MoqError::Config { .. })));
+	let first = tokens.watch("first".into()).unwrap();
+	let second = tokens.watch("second".into()).unwrap();
+	let refused = tokens.watch("refused".into()).unwrap();
+	let idle = tokens.watch("idle".into()).unwrap();
+	let cancelled = tokens.watch("first".into()).unwrap();
+	cancelled.cancel();
+	assert!(matches!(cancelled.next().await, Err(MoqError::Cancelled)));
+	for watch in [&first, &refused, &idle] {
+		assert!(matches!(watch.next().await.unwrap().verdict, MoqTokenVerdict::Pending));
+	}
+	assert_eq!(first.status().grant, None);
+
+	let mut configured = Vec::new();
+	let mut issue = async |name: &str| {
+		configured.push(name.to_owned());
+		tokens.set(configured.clone()).unwrap();
+		let request = next_token(&mut requests).await;
+		assert_eq!(request.token().as_ref(), name.as_bytes());
+		request
+	};
+	let mut limited = moq_net::auth::Grant::default();
+	limited.publish = "one".parse::<moq_net::Prefix>().unwrap().into();
+	let issued = issue("first").await.accept(limited);
+	answered(&session).await.unwrap();
+	assert_eq!(first.status().grant, Some(grant(&["one"], &[])));
+	let granted = kio::clock::timeout(TIMEOUT, first.next()).await.unwrap().unwrap();
+	assert!(matches!(granted.verdict, MoqTokenVerdict::Granted));
+	assert_eq!(granted.grant, Some(grant(&["one"], &[])));
+	let _other = issue("second").await.accept(moq_net::auth::Grant::all());
+	answered(&session).await.unwrap();
+	// Start after the answer. The next call below must park instead of replaying the grant.
+	assert_eq!(second.status().grant, Some(grant(&[""], &[""])));
+	let granted = kio::clock::timeout(TIMEOUT, second.next()).await.unwrap().unwrap();
+	assert!(matches!(granted.verdict, MoqTokenVerdict::Granted));
+
+	issue("refused").await.reject(moq_net::SessionError::Unauthorized, "no");
+	let denied = kio::clock::timeout(TIMEOUT, refused.next()).await.unwrap().unwrap();
+	let MoqTokenVerdict::Refused { error } = denied.verdict else {
+		panic!("expected refusal: {denied:?}");
+	};
+	assert_protocol(
+		&error,
+		crate::error::MoqErrorScope::Session,
+		MoqProtocolKind::Unauthorized,
+	);
+	assert_eq!(denied.grant, None);
+	assert_eq!(first.status().grant, Some(grant(&["one"], &[])));
+
+	issued.revoke(moq_net::SessionError::Expired, "expired");
+	// AUTH_ERROR removes the grant before the stream driver records its terminal verdict.
+	let mut revoked = kio::clock::timeout(TIMEOUT, first.next()).await.unwrap().unwrap();
+	if matches!(revoked.verdict, MoqTokenVerdict::Granted) {
+		assert_eq!(revoked.grant, None);
+		revoked = kio::clock::timeout(TIMEOUT, first.next()).await.unwrap().unwrap();
+	}
+	let MoqTokenVerdict::Refused { error } = revoked.verdict else {
+		panic!("expected revocation: {revoked:?}");
+	};
+	assert_protocol(&error, crate::error::MoqErrorScope::Session, MoqProtocolKind::Expired);
+	assert_eq!(revoked.grant, None);
+	assert!(matches!(second.status().verdict, MoqTokenVerdict::Granted));
+
+	let parked = spawn_parked({
+		let second = second.clone();
+		async move { second.next().await }
+	})
+	.await;
+	second.cancel();
+	assert!(matches!(
+		kio::clock::timeout(TIMEOUT, parked).await.unwrap().unwrap(),
+		Err(MoqError::Cancelled)
+	));
+	assert!(matches!(second.next().await, Err(MoqError::Cancelled)));
+	assert_eq!(second.status().grant, Some(grant(&[""], &[""])));
+
+	session.cancel(0);
+	assert!(matches!(
+		kio::clock::timeout(TIMEOUT, idle.next()).await.unwrap(),
+		Err(MoqError::Closed)
+	));
+	kio::clock::timeout(TIMEOUT, serving).await.unwrap().unwrap();
+}
+
 /// On moq-lite 07 a credential's answer is the peer's AUTH verdict, and cancelling one the
 /// peer holds withdraws it and ends the wait.
 #[tokio::test]

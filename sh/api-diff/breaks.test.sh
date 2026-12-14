@@ -405,6 +405,72 @@ new='struct VideoFrame {
 };'
 check break ffi "a field with an initializer call added to a UniFFI record"
 
+old='namespace uniffi {
+    struct FfiConverterTokens;
+}'
+new='namespace uniffi {
+    struct FfiConverterTokenWatch;
+    struct FfiConverterTokens;
+}'
+check additions ffi "a new object before an existing UniFFI converter"
+
+record='struct Grant {
+    bool publish;
+    bool subscribe;
+};'
+other='struct Options {
+    bool a;
+    bool b;
+    bool c;
+};'
+old="namespace moq {
+$other
+$record
+}"
+new="namespace moq {
+$record
+$other
+struct Status {
+    Grant grant;
+};
+}"
+check additions ffi "an unchanged record moved before its new use"
+new=${new/subscribe/announce}
+check break ffi "a moved record with a renamed field"
+new="namespace moq {
+namespace uniffi {
+$record
+}
+$other
+}"
+check break ffi "a record moved to another namespace"
+new="namespace moq {
+struct Grant {
+    bool subscribe;
+    bool publish;
+};
+$other
+}"
+check break ffi "a moved record with reordered fields"
+new="namespace moq {
+$other
+}"
+check break ffi "a removed record"
+
+old='namespace moq {
+enum class Retry {
+    Same,
+    Never,
+};
+}'
+new='namespace moq {
+enum class Retry {
+    Never,
+    Same,
+};
+}'
+check break ffi "reordered enum variants"
+
 old='struct Logger {
     virtual ~Logger() {}
     virtual

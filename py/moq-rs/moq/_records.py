@@ -29,6 +29,8 @@ from moq_ffi import (
     MoqRange,
     MoqSubscription,
     MoqTimestamp,
+    MoqTokenStatus,
+    MoqTokenVerdict,
     MoqTrackInfo,
     MoqTrackRefresh,
     MoqWebSocketConfig,
@@ -516,3 +518,15 @@ class Grant:
             subscribe=tuple(grant.subscribe),
             expires=grant.expires,
         )
+
+
+@dataclass(frozen=True)
+class TokenStatus:
+    """One token's latest verdict and its own grant on the live session."""
+
+    verdict: MoqTokenVerdict
+    grant: Grant | None
+
+    @staticmethod
+    def _from_ffi(status: MoqTokenStatus) -> TokenStatus:
+        return TokenStatus(verdict=status.verdict, grant=Grant._from_ffi(status.grant))
