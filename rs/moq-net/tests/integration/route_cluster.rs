@@ -1184,3 +1184,33 @@ async fn a_blocked_tier_refuses_a_reader_naming_no_node() {
 	assert_eq!(asked.try_recv().ok().as_deref(), Some("src/a/c"));
 	drop((links, reader, adopted));
 }
+
+/// C1 learns epoch 2 over an upstream link. Its other upstream D sees only the
+/// older local claim and asks without naming a node. C1 must not serve epoch 1.
+#[kio::test]
+async fn an_epoch_hidden_from_the_asker_blocks_a_request_naming_no_node() {
+	let [c1, x, d] = [30, 40, 32].map(produce_origin);
+	let identity = Identity::random();
+	let (_older, mut asked) = serve_claim(&c1, "src/a", "src", &identity, 1);
+	let (_newer, mut fresh) = serve_claim(&x, "", "src", &identity, 2);
+	let (reader, requests) = tokened_uplink(&c1, &d).await;
+	reader.server.auth().authorize(&grant(&["src"], None));
+	accept(requests, &["src"]);
+	let mut listing = Listing::new(&d, "").await;
+	assert_eq!(listing.seen(), [("src/a".into(), Kind::Start)]);
+	let _uplink = join(&c1, origin::Link::Upstream, &x, 1, 0).await;
+	quiesce().await;
+
+	let local = c1.consume().request("src/a/local", identity.clone()).await.unwrap();
+	local.track("video").unwrap().subscribe(None).await.unwrap();
+	assert_eq!(fresh.try_recv().ok().as_deref(), Some("src/a/local"));
+
+	assert!(listing.seen().is_empty());
+	let broadcast = d.consume().request("src/a/b", identity).await.unwrap();
+	let track = broadcast.track("video").unwrap();
+	let subscribing = kio::clock::sim::spawn(async move { track.subscribe(None).await.map(drop) });
+	quiesce().await;
+	assert!(asked.try_recv().is_err(), "the superseded epoch served the asker");
+	assert!(fresh.try_recv().is_err(), "C1 forwarded between upstreams");
+	drop(subscribing);
+}

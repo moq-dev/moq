@@ -2955,6 +2955,30 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		!tier.is_empty() && self.resolve(identity, &tier, |_, _| true).is_none()
 	}
 
+	/// Rank before excluding the asker's ways, just as for a claim that is unavailable.
+	/// The origin can serve any other way of that precedence, even when the closest
+	/// claimant leads back to the asker.
+	pub(crate) fn blocks_for(&self, broadcast: &Broadcast<I>, keys: &BTreeSet<N>) -> bool {
+		let Some(port) = keys.first().and_then(|key| self.peers.get(key)).map(|peer| &peer.port) else {
+			return self.blocks(broadcast);
+		};
+		let (path, identity) = broadcast;
+		let tier = self.tier(path, identity, ancestors(path).rev());
+		!tier.is_empty()
+			&& !tier.iter().any(|(from, at)| {
+				self.ways(&(from.clone(), identity.clone())).iter().any(|way| {
+					let (via, local) = match way.next {
+						Next::Local(via) => (via, self.peers[&via].port.local),
+						Next::Via(via) => (via, false),
+					};
+					precedence(&way.claim.item) == *at
+						&& !keys.contains(&via)
+						&& !(port.upstream && way.claim.marked)
+						&& (!port.view_local || local)
+				})
+			})
+	}
+
 	/// As [`Self::pick`], for a request `asker` sent: the closest claim of the tier among
 	/// those `asker` may be told (`Self::tellable`), so a request follows the claim its
 	/// sender was shown rather than a closer one it may never follow.

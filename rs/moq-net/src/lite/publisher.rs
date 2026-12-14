@@ -206,13 +206,12 @@ impl Shared {
 			// asks the moment it hears must find that route, not an origin without one.
 			if let Some(claim) = claim {
 				let node = origin.route_node();
-				let via = ready!(node.poll_forward(self.peer_setup.tag(), None, &claim, waiter));
-				// A tier whose claims are all unavailable, such as a newer epoch no route
-				// reaches, may be one the origin was never handed or already let go: its
-				// lookup must not fall back to the superseded claim it does hold. Any other
-				// `None` (a pick only back through the peer, or an identity the router never
-				// heard) leaves the origin's lookup to answer, as before.
-				if via.is_none() && node.blocks(&claim) {
+				let tag = self.peer_setup.tag();
+				let via = ready!(node.poll_forward(tag, None, &claim, waiter));
+				// The origin filters out the peer's own and hidden routes before ranking
+				// epochs. Only fall back if it can still serve the winning tier or the
+				// router knows no claim of this identity.
+				if via.is_none() && node.blocks_for(tag, &claim) {
 					return Poll::Ready(None);
 				}
 			}

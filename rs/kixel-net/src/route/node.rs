@@ -564,6 +564,17 @@ impl Node {
 		self.lock().router.blocks(broadcast)
 	}
 
+	/// Whether the known tier has no available way for the session `tag` to request
+	/// `broadcast` without naming a node. Unlike [`Self::blocks`], this excludes ways
+	/// back through that session or outside its view.
+	pub fn blocks_for(&self, tag: u64, broadcast: &Broadcast) -> bool {
+		let state = self.lock();
+		let Some(keys) = state.tags.get(&tag) else {
+			return state.router.blocks(broadcast);
+		};
+		state.router.blocks_for(broadcast, keys)
+	}
+
 	/// Let go of everything closed sessions left behind, which nothing serves again once
 	/// nothing owns the origin: each claim goes offline, so no reader waits on it.
 	pub fn release_orphans(&self) {
