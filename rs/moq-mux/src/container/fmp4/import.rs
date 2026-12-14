@@ -841,7 +841,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		};
 
 		Ok(Passthrough {
-			sent: self.catalog.sent(track.name()),
+			sent: self.catalog.counters(track.name()),
 			rendition,
 			track,
 			group: Group::Empty,
