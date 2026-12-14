@@ -42,6 +42,8 @@ Lost == camera = "capturing" /\ Capture("lost", settled)
 Reopened == camera = "lost" /\ Capture("capturing", settled)
 \* Retry.LIMIT consecutive failures.
 Spent == camera = "lost" /\ Capture("failed", settled)
+\* Manual retry keeps the source selected and preserves the announcement latch.
+Retry == camera \in {"denied", "failed", "lost"} /\ Capture("asking", settled)
 Stop == Selected(camera) /\ camera' = "off" /\ settled' = FALSE /\ announced' = FALSE /\ UNCHANGED net
 
 \* The relay connection. Between sessions the reload loop alternates between dialing
@@ -51,7 +53,7 @@ Connect == net = "connecting" /\ net' = "connected" /\ UNCHANGED <<camera, settl
 Drop == net = "connected" /\ net' = "connecting" /\ UNCHANGED <<camera, settled, announced>>
 
 Next ==
-    \/ Choose \/ Grant \/ Deny \/ Settle \/ Lost \/ Reopened \/ Spent \/ Stop
+    \/ Choose \/ Grant \/ Deny \/ Settle \/ Lost \/ Reopened \/ Spent \/ Retry \/ Stop
     \/ Connect \/ Drop
 
 Spec == Init /\ [][Next]_vars

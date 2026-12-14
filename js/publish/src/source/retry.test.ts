@@ -233,8 +233,13 @@ for (const [kind, create] of [
 				expect(ending(source)).toBeUndefined();
 				expect(source.out.source.peek()).toBeUndefined();
 
-				await time.advance(Duration.millis(Retry.DELAY.initial));
+				// A redundant notification halfway through backoff must not restart the timer.
+				await time.advance(Duration.millis(Retry.DELAY.initial / 2));
+				if (!source.out.source.peek()) enabled.set(true, true);
 				await settle();
+				await time.advance(Duration.millis(Retry.DELAY.initial / 2));
+				await settle();
+				expect(media.attempts).toBe(2);
 				source.retry();
 				await settle();
 				expect(media.attempts).toBe(2);
