@@ -59,7 +59,7 @@ impl Drop for Incoming {
 	fn drop(&mut self) {
 		// Implicit reject, similar to Connection's implicit close
 		if let Some(state) = self.0.take() {
-			state.endpoint.refuse(state.inner);
+			state.endpoint.refuse_for_drop(state.inner);
 		}
 	}
 }

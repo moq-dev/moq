@@ -956,6 +956,11 @@ fn rt_threaded() -> Runtime {
 	Builder::new_multi_thread().enable_all().build().unwrap()
 }
 
+/// A Retry answers the first datagram of a dial, and the redial validates on the rebound socket.
+///
+/// The client's first flight spans two datagrams, and the second can reach the server after the
+/// Retry consumed the attempt's state, as a tokenless Initial of its own. [`HoldUntilRetry`] makes
+/// that the case every run, so the test checks the outcome a network may produce at any time.
 #[tokio::test]
 async fn retry_after_rebind() {
 	let _guard = subscribe();
@@ -965,16 +970,37 @@ async fn retry_after_rebind() {
 	server
 		.rebind(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
 		.unwrap();
+	let held = Arc::new(Mutex::new(HoldState::default()));
+	let socket = wrap_udp_socket(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()).unwrap();
+	let socket: Box<dyn AsyncUdpSocket> = Box::new(HoldUntilRetry {
+		inner: socket,
+		state: held.clone(),
+	});
+	client.rebind(socket).unwrap();
 
 	timeout(Duration::from_secs(5), async {
 		let connecting = client.dial(server.local_addr(), "localhost").unwrap();
 		let incoming = server.accept().await.unwrap();
+		let client_addr = incoming.remote_address();
 		assert!(incoming.validate_address().is_none(), "a first dial is unvalidated");
 
-		let incoming = server.accept().await.unwrap();
-		let incoming = incoming
-			.validate_address()
-			.expect("the Retry token validates the redial");
+		// Each late datagram of the first flight starts a tokenless attempt, which gets a Retry
+		// the client ignores (RFC 9000 section 17.2.5.2), until the redial carries the token.
+		let mut late = 0;
+		let incoming = loop {
+			let incoming = server.accept().await.unwrap();
+			assert_eq!(incoming.remote_address(), client_addr);
+			match incoming.validate_address() {
+				Some(incoming) => break incoming,
+				None => late += 1,
+			}
+		};
+		let held = held.lock().unwrap().held;
+		assert!(held > 0, "the first flight spans more than one datagram");
+		assert!(
+			(1..=held).contains(&late),
+			"{late} unvalidated attempts from {held} late datagrams"
+		);
 		let (accepted, connected) = join!(incoming.accept().unwrap(), connecting);
 		let _server_connection = accepted.unwrap();
 		let _client_connection = connected.unwrap();
@@ -983,6 +1009,76 @@ async fn retry_after_rebind() {
 	})
 	.await
 	.expect("retried handshake must complete using the rebound socket");
+}
+
+/// A socket that sends its first datagram and holds the rest until it receives one
+#[derive(Debug)]
+struct HoldUntilRetry {
+	inner: Box<dyn AsyncUdpSocket>,
+	state: Arc<Mutex<HoldState>>,
+}
+
+#[derive(Debug, Default)]
+struct HoldState {
+	sent: bool,
+	received: bool,
+	/// How many datagrams were held
+	held: usize,
+	queue: Vec<(SocketAddr, Vec<u8>, Option<usize>)>,
+}
+
+impl AsyncUdpSocket for HoldUntilRetry {
+	fn poll_recv(
+		&self,
+		cx: &mut Context<'_>,
+		bufs: &mut [IoSliceMut<'_>],
+		meta: &mut [RecvMeta],
+	) -> Poll<io::Result<usize>> {
+		let received = self.inner.poll_recv(cx, bufs, meta);
+		if let Poll::Ready(Ok(_)) = received {
+			let mut state = self.state.lock().unwrap();
+			state.received = true;
+			for (destination, contents, segment_size) in state.queue.drain(..) {
+				self.inner
+					.try_send(&kuic_sock::udp::Transmit {
+						destination,
+						ecn: None,
+						contents: &contents,
+						segment_size,
+						src_ip: None,
+					})
+					.unwrap();
+			}
+		}
+		received
+	}
+
+	fn try_send(&self, transmit: &kuic_sock::udp::Transmit<'_>) -> io::Result<()> {
+		{
+			let mut state = self.state.lock().unwrap();
+			if state.sent && !state.received {
+				let segments = transmit
+					.segment_size
+					.map_or(1, |size| transmit.contents.len().div_ceil(size));
+				state.held += segments;
+				state
+					.queue
+					.push((transmit.destination, transmit.contents.to_vec(), transmit.segment_size));
+				return Ok(());
+			}
+		}
+		self.inner.try_send(transmit)?;
+		self.state.lock().unwrap().sent = true;
+		Ok(())
+	}
+
+	fn poll_writable(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		self.inner.poll_writable(cx)
+	}
+
+	fn local_addr(&self) -> io::Result<SocketAddr> {
+		self.inner.local_addr()
+	}
 }
 
 #[tokio::test]

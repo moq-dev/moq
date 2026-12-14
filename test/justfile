@@ -141,7 +141,8 @@ media *args:
 
 # Disrupts a real relay over real QUIC three ways: cancel a stalled reader, kill
 # the relay mid-group, and republish an interrupted publisher's name. Ordinary
-# tests, so `just check` runs the loopback lane whenever moq-relay is selected;
+# tests, so `just check` runs the loopback lane (the cluster drills' simulated
+# one) whenever moq-relay is selected;
 # the impaired lane is ignored there and runs nightly as `just test drill impaired`.
 # This is the focused loop, both lanes. Takes a filter, e.g.
 # `just test drill relay_killed`. Includes the no-publisher negative control. See
@@ -150,7 +151,7 @@ media *args:
 # Transport and lifecycle failure drills.
 [positional-arguments]
 drill *args:
-    just rs test -p moq-relay --test drills --run-ignored all "$@"
+    just rs test -p moq-relay --features test-support --test drills --run-ignored all "$@"
 
 # Play through a private Linux null device using the shipped headless binary.
 native-play:

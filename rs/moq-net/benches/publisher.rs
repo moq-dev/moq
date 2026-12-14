@@ -12,7 +12,8 @@
 //! until parked; `steer` moves only the priority, `inflight_retune` retunes one range's priority
 //! with groups streaming (as `inflight_edit1` edits), `overlap_retune` makes every range cover
 //! every streaming group, and `routed_edit1` edits on a relay's front,
-//! which mirrors each update into its route's copy. A cost that grows with the live ranges
+//! which mirrors each update into its route's copy, and `routed_unplaced_arrive` takes a group
+//! there while a live join waits on its upstream's answer. A cost that grows with the live ranges
 //! rather than the edit shows up as a slope over `ranges`.
 //!
 //! `publisher_drop` gives up `drops` ranges of a subscription to `ranges` ranges, plus one
@@ -130,6 +131,13 @@ mod publisher_update {
 	#[bench(args = LIVE, setup = UpdateBench::routed, items = |_: u64| 1)]
 	fn routed_edit16(run: &mut UpdateBench) {
 		run.edit(16)
+	}
+
+	/// A group arriving at a relay's front while a live join waits on its upstream's answer,
+	/// so each wake also checks whether the join was placed.
+	#[bench(setup = UpdateBench::unplaced)]
+	fn routed_unplaced_arrive(run: &mut UpdateBench) {
+		run.arrive()
 	}
 }
 

@@ -39,6 +39,10 @@ pub(in super::super) struct Recover {
 	/// own terms, or from looking past a copy's too-old verdict once already: its own too old
 	/// stands, which bounds the route to one request more per group.
 	pub(super) judged: bool,
+	/// Last reader priority, retained if the subscriber releases the group.
+	pub(super) priority: i8,
+	/// Charge at issue, even when a reset arrives before the first frame.
+	pub(super) attempts: Option<(u64, u8)>,
 	/// The recovery under way looks past a copy's too-old verdict, which the group it adopts
 	/// was then asked for.
 	pub(super) excusing: bool,
@@ -74,11 +78,20 @@ impl Clone for Recover {
 			news: self.news,
 			recovering: false,
 			judged: self.judged,
+			priority: self.priority,
+			attempts: self.attempts,
 			excusing: false,
 			live: self.live.clone(),
 			stale_under: None,
 		}
 	}
+}
+
+fn delivery_loss(err: &Error) -> bool {
+	matches!(
+		StreamError::from(err),
+		StreamError::Evicted | StreamError::TooFarBehind | StreamError::DeliveryTimeout
+	)
 }
 
 impl Recover {
@@ -98,7 +111,7 @@ impl Recover {
 			// An explicit Position End back-cut always wants recovery once: even if a
 			// Stalled poll after switch-back advanced `self.generation` before the old
 			// bare FIN arrived, the copy will not deliver frames past `range_end`.
-			Cause::Cut => return true,
+			Cause::Cut | Cause::LegacyDrop => return true,
 			Cause::Stalled if copy_failed(&self.copy) => return true,
 			Cause::Closed if route_lost(&self.copy) || self.route.consumer().read().staged.is_some() => return true,
 			_ => {}
@@ -166,27 +179,13 @@ impl Recover {
 	/// its own route may be asked again. Any other failure would repeat on every copy from
 	/// that route, so only another route is asked, which bounds a hostile route to one bad
 	/// answer per route change.
-	///
-	/// A copy that never held the frame read next lags only itself: one asked from that frame
-	/// holds it. Too old, evicted, too far behind, and a delivery timeout judge a subscription's
-	/// delivery, not whether the group exists, so none is a verdict on a fetch: one answered
-	/// from a group still arriving over a subscription asks the route again for the rest when
-	/// that delivery gives up on it, as when the publisher preempts the stream. Once per group:
-	/// the rest then comes from the fetch's own request, whose giving up stands (`judged`), or
-	/// lands in the same copy, which answers a second ask without the route.
-	/// Nor is too old one on a reader wider than the copy's upstream may have judged it under,
-	/// once per group (see [`Self::excuses`]).
 	pub(super) fn undelivered(&self, err: &Error) -> bool {
-		let code = StreamError::from(err);
 		err.retryable()
 			|| copy_failed(&self.copy)
-			|| matches!(err, Error::Lagged)
-			|| (self.reader.is_none()
+			|| delivery_loss(err)
+			|| (StreamError::from(err) == StreamError::Old
 				&& !self.judged
-				&& matches!(
-					code,
-					StreamError::Old | StreamError::Evicted | StreamError::TooFarBehind | StreamError::DeliveryTimeout
-				)) || (code == StreamError::Old && self.excuses(&self.copy))
+				&& (self.reader.is_none() || self.outgrows_judging(&self.copy)))
 	}
 
 	/// Whether a too-old verdict from `copy` is no verdict on the reader: the reader is wider than
@@ -214,11 +213,9 @@ impl Recover {
 		!track::settles(&budget, &coverage, self.key, &track::Hole::stale(judged))
 	}
 
-	/// Whether the route would answer `err`, a failure of the copy being read, with `err`
-	/// again: it still serves that copy, as a clean end or conclusion leaves it, and `err`
-	/// judged the group rather than its delivery. The reader's other copies go unasked.
-	pub(in super::super) fn repeats(&self, err: &Error) -> bool {
-		if self.undelivered(err) {
+	/// A local pool eviction stays on a flight until this copy or its route fails or moves.
+	pub(in super::super) fn serves_copy(&self) -> bool {
+		if copy_failed(&self.copy) {
 			return false;
 		}
 		let route = self.route.consumer().read();
@@ -246,6 +243,7 @@ impl Recover {
 		if let Some(reader) = self.reader.as_ref().and_then(Weak::upgrade) {
 			let mut reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
 			reader.sync(waiter);
+			self.priority = track::Policy::of(reader.mirrored.ranges.values()).priority;
 		}
 		loop {
 			let (generation, serving, end, moves, staged, news) = {
@@ -294,6 +292,7 @@ impl Recover {
 			// A verdict would repeat from the route that gave it.
 			if let Some(err) = failed
 				&& generation == self.generation
+				&& !matches!(cause, Cause::LegacyDrop)
 				&& !self.undelivered(err)
 			{
 				return Poll::Ready(Err(err.clone()));
@@ -344,10 +343,15 @@ impl Recover {
 					}
 					// It serves on with no front to replace it, so its close stands.
 					Cause::Closed => return Poll::Ready(Err(Error::Stream(StreamError::NotFound))),
-					Cause::Cut | Cause::Failed(_) => {}
+					Cause::Cut | Cause::LegacyDrop | Cause::Failed(_) => {}
 				}
 			}
-			let mut res = self.poll_serving(generation, &serving, index, settled, withdrawn.is_none(), waiter);
+			// A peer can make one frame of progress per reset. Replaying a compressed
+			// prefix after every such reset would cost quadratic work.
+			if self.charged(generation) >= 2 && self.fetch.is_none() {
+				return Poll::Ready(Err(failed.cloned().unwrap_or(Error::Stream(StreamError::Evicted))));
+			}
+			let mut res = self.poll_serving(generation, &serving, index, cause, withdrawn.is_none(), waiter);
 			// A delayed Position-cut FIN arriving while the front stages a replacement route
 			// still polls the serving route so an already-available suffix does not stall,
 			// deferring only a terminal refusal until the staged route splices or withdraws
@@ -420,13 +424,13 @@ impl Recover {
 	}
 
 	/// [`Self::poll`] once a newer route serves, through its copy `serving`, fetching the rest
-	/// from it only if it may `ask`. `settled` says the copy being read delivers no more.
+	/// from it only if it may `ask`.
 	pub(super) fn poll_serving(
 		&mut self,
 		generation: u64,
 		serving: &track::Consumer,
 		index: u64,
-		settled: bool,
+		cause: &Cause,
 		ask: bool,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<Replacement>> {
@@ -452,8 +456,15 @@ impl Recover {
 			// fetch, nor on a reader wider than that subscription's budget; nor is one a copy
 			// that failed dropped its open groups with, or a failure of the route it came
 			// through.
-			Poll::Ready(Err(err)) if self.reader.is_some() && !err.retryable() && !copy_failed(serving) => {
-				if StreamError::from(&err) != StreamError::Old || !self.excuses(serving) {
+			Poll::Ready(Err(err))
+				if self.reader.is_some() && !err.retryable() && !copy_failed(serving) && !delivery_loss(&err) =>
+			{
+				if StreamError::from(&err) != StreamError::Old
+					|| !(self.excuses(serving)
+						|| (same
+							&& (matches!(cause, Cause::LegacyDrop) || cause.error().is_some_and(delivery_loss))
+							&& serving.superseded(self.key)))
+				{
 					return Poll::Ready(Err(err));
 				}
 				self.excusing = true;
@@ -472,20 +483,36 @@ impl Recover {
 		{
 			verdict = Some(err);
 		}
-		match self.poll_fetch(generation, serving, index, settled, ask && verdict.is_none(), waiter) {
+		match self.poll_fetch(
+			generation,
+			serving,
+			index,
+			!matches!(cause, Cause::Stalled),
+			ask && verdict.is_none(),
+			waiter,
+		) {
 			Poll::Ready(Ok(replacement)) => Poll::Ready(Ok(replacement)),
 			res => verdict.map_or(res, |err| Poll::Ready(Err(err))),
 		}
 	}
 
+	/// Requests already issued to the route at `generation` for this group.
+	fn charged(&self, generation: u64) -> u8 {
+		self.attempts
+			.filter(|(route, _)| *route == generation)
+			.map_or(0, |(_, count)| count)
+	}
+
 	/// Ask `serving` for the rest of the group from frame `index`, noting the news it was asked at.
-	fn ask(&mut self, serving: &track::Consumer, index: u64) -> Fetch {
+	/// Each ask counts against the route's limit when issued.
+	fn ask(&mut self, generation: u64, serving: &track::Consumer, index: u64) -> Fetch {
 		if self.news.is_some() {
 			self.news = Some(self.route.consumer().read().news);
 		}
+		self.attempts = Some((generation, self.charged(generation) + 1));
 		let options = group::Fetch {
 			frame_start: index,
-			..Default::default()
+			priority: self.priority,
 		};
 		Fetch::Pending(Box::new(serving.fetch_group(self.key, options).into_inner()))
 	}
@@ -504,10 +531,12 @@ impl Recover {
 	) -> Poll<Result<Replacement>> {
 		loop {
 			// A fetched group asks a route that withdrew it again once the table moved since its
-			// last ask while that route still wins, as the front asks a track stranded on it.
-			let renewed = self
-				.news
-				.is_some_and(|asked| asked != self.route.consumer().read().news);
+			// last ask while that route still wins, as the front asks a track stranded on it, within
+			// the route's request limit.
+			let renewed = self.charged(generation) < 2
+				&& self
+					.news
+					.is_some_and(|asked| asked != self.route.consumer().read().news);
 			let stale = match &self.fetch {
 				Some((asked, Fetch::Refused(err))) if *asked == generation => renewed && err.unroutable(),
 				Some((asked, _)) => *asked != generation,
@@ -518,8 +547,9 @@ impl Recover {
 				if !ask && !renewed {
 					return Poll::Pending;
 				}
-				self.fetch = Some((generation, self.ask(serving, index)));
+				self.fetch = Some((generation, self.ask(generation, serving, index)));
 			}
+			let charged = self.charged(generation);
 			let Some((_, fetch)) = &mut self.fetch else {
 				unreachable!("asked above")
 			};
@@ -554,6 +584,13 @@ impl Recover {
 						return Poll::Pending;
 					}
 					Err(err) => {
+						let lost = pending.lost_answer();
+						let accepted = lost.is_some();
+						let err = lost.unwrap_or(err);
+						if delivery_loss(&err) && charged == 1 && accepted {
+							self.fetch = None;
+							continue;
+						}
 						*fetch = Fetch::Refused(err.clone());
 						err
 					}
@@ -594,6 +631,17 @@ impl Recover {
 		waiter.register(&mut reader.capped);
 		let cap = reader.groups.1;
 		Some((reader.window().groups().cloned(), cap))
+	}
+
+	/// The track can expose the answer through its cache before the pending
+	/// fetch is polled again. Retire it now so a later reset asks afresh.
+	pub(in super::super) fn successor(&mut self, group: &group::Consumer) {
+		if matches!(self.fetch, Some((generation, Fetch::Pending(_))) if generation == self.generation) {
+			self.fetch = None;
+			self.judged = true;
+		}
+		lend_head(&self.handoff, self.key, &self.copy, group);
+		self.handoff = group.handoff();
 	}
 
 	/// Commit the replacement only once the caller has acquired its cursor or frame.
@@ -645,6 +693,8 @@ pub(in super::super) enum Cause {
 	/// The copy was cut short at a Position End cap (lite-07 bare FIN under a mid-group cap):
 	/// another retained copy or a fetch from the serving route can supply the remaining suffix.
 	Cut,
+	/// A legacy DROP gives up delivery without an explicit OLD reset.
+	LegacyDrop,
 	/// The copy failed with this error.
 	Failed(Error),
 }
@@ -654,6 +704,7 @@ impl Cause {
 	pub(in super::super) fn error(&self) -> Option<&Error> {
 		match self {
 			Self::Failed(err) => Some(err),
+			Self::LegacyDrop => Some(&Error::Stream(StreamError::Old)),
 			Self::Stalled | Self::Closed | Self::Cut => None,
 		}
 	}
@@ -665,6 +716,7 @@ impl std::fmt::Display for Cause {
 			Self::Stalled => f.write_str("stalled behind a newer route"),
 			Self::Closed => f.write_str("closed short after the route moved"),
 			Self::Cut => f.write_str("cut short at a Position End cap"),
+			Self::LegacyDrop => f.write_str("legacy subscription drop"),
 			Self::Failed(err) => err.fmt(f),
 		}
 	}

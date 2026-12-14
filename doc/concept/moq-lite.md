@@ -349,18 +349,20 @@ asks for history.
 On moq-lite 05 and later, a publisher explicitly reports groups that will not arrive.
 This lets a finished subscription settle without waiting for missing groups.
 On moq-lite 07 a report says why: the publisher skipped the group, so readers pass over it; judged it stale under a max age, so a reader no wider ends with `OLD`; or dropped it from this subscription alone, so a relay asks for it again on a request of its own and a reader nothing delivers it to ends with `NOT_FOUND`.
-Before moq-lite 07 every reported group, including one still arriving, ends with `OLD`.
+On moq-lite 05 and 06 a drop reads as `OLD` unless a routed reader already holds the arriving group. That reader can recover without waiting for a stream reset.
 Datagram delivery stays best effort.
 
 A peer that grants fewer streams than its subscriptions have groups in flight, as a
 browser does at about 100, gets them for the highest-priority groups. To make room
 the publisher resets the lowest-priority group's stream with `TOO_FAR_BEHIND`, on
 every moq-lite version, and from moq-lite 05 also reports that group as dropped.
-Its reader ends with that error after the frames that arrived, and no later
-stream carries the rest, even for a reader of history. A reader that still
-wants the group fetches it, which returns it whole on a stream the subscriber
-opens, outside the cap. Over moq-lite 05 and 06 that fetch is a subscription of its
-own, whose group stream the publisher opens under the same cap.
+From moq-lite 05, a routed Origin reader that still wants the group continues
+on the same handle, making up to two recovery requests per group on each route.
+On moq-lite 07 it requests the missing frames of a known uncompressed group.
+Otherwise it replays from the start and skips frames already read. Recovery
+streams compete for the same credit. A bare subscriber has no route to ask.
+In JS, moq-lite 05 and 06 announcements lack a stable broadcast identity,
+so Origin hands out bare subscribers for those announcements.
 
 Ranges are both a request and a filter. A subscriber reads only the groups its
 own ranges cover, resolved again whenever it replaces them, even when another
@@ -400,9 +402,8 @@ subscription there starts at the live group.
 
 A group ends one of three ways: finished at the time it ends, so it is whole;
 closed, so every frame written arrives but it may have held more, as when a
-relay stops sending a group that went stale; or aborted with an error. A
-finished group's end also bounds how long it stays fresh, so the last group of
-a paused track still ages out. Over moq-lite 07 groups
+relay stops sending a group that went stale; or aborted with an error. Once
+superseded, a finished group ages in media time from its end. Over moq-lite 07 groups
 never overlap: a group runs from its start to its end, and the time
 between one group's end and the next group's start belongs to no group and is
 reported as skipped, so a reader sees a gap at once. Older versions and
@@ -415,10 +416,11 @@ subscription, it asks upstream at the highest priority, newest first if any of t
 asks it, and still sends each subscriber its groups in that subscriber's own order. Over
 moq-transport the upstream order is fixed by whichever subscriber arrived first.
 
-A live join's max starts counting when a group's successor arrives, on two clocks, and
-whichever reaches it first skips the group: the wall clock since the successor
-arrived at this hop, and how far the successor's first timestamp trails the
-live edge. Media time catches a backlog delivered as a burst; the wall clock
+A live join skips a superseded group once either clock reaches its max.
+The wall clock starts when the next group arrives at this hop. Media time
+measures how far the group's end trails the live edge. For a gap or an
+incomplete group, use the earliest frame time known in any higher group.
+Media time catches a backlog delivered as a burst; the wall clock
 catches a publisher whose timestamps stall and an untimed track. The newest
 group has no successor, so it is never skipped. Both ends apply it: the
 publisher skips a group rather than sending it, and the subscriber skips it
@@ -467,17 +469,15 @@ The Rust and JS libraries give an authored track
 zero, the live edge only, unless its publisher asks for more or for no limit;
 media tracks declare 30 seconds, so a segmented egress can still find its
 segments. A relay bounds what it keeps with its own cache, not the publisher's
-default. Max age ages a group by the
-same two clocks as a live join's max, and makes the newest group stale only once it
-finished whole and its own end stands in for a successor. A fetch
+default. Max age uses the same two clocks as a live join's max. A fetch
 obeys the same bound and names none of its own.
 moq-transport drops it: its `MAX_CACHE_DURATION` would also expire the newest group,
 so a hop past one keeps superseded groups only as long as its own cache allows.
 
 A moq-lite 07 relay trusts the declared max age: it serves a finished group it holds to a
 fetch or a bounded range without asking upstream while the max age keeps the group fresh,
-and refuses one as old itself once a successor or the group's own end proves it past. A
-group it holds with neither, and no live subscription that would bring a successor, expires
+and refuses one as old itself once a successor proves it past. A
+group it holds without a successor, and no live subscription that would bring a successor, expires
 by its arrival at the relay instead, at once under a max age of zero: the next read of it
 is a cache miss that asks upstream, and readers already holding it read on.
 

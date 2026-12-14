@@ -6,11 +6,9 @@
  *     bun driver.ts --port 4480 --version moq-lite-07 --engine chromium --out DIR --relay-log FILE [--timeout 60]
  *
  * Each track keeps one group open at a time, the way a live video track keeps its GOP open, so
- * the relay wants 300 streams to the tab at once. Tiers of subscriber priority decide who gets
- * them. Exits 0 when the top tier received every group whole, every subscription ended cleanly
- * soon after the publisher finished, the lower tiers lost frames in priority order, some group
- * the relay reset to make room stopped early, and each came back whole when the tab fetched it
- * (a moq-lite-05/06 copy refuses fetches, so those groups stay lost); 1 otherwise.
+ * the relay wants 300 streams to the tab at once. Subscriber priority decides who gets them.
+ * Exits 0 when the two protected tiers received every group whole, every subscription ended cleanly
+ * soon after the publisher finished, and the low tier lost frames.
  *
  * @module
  */
@@ -54,14 +52,15 @@ if (
 	process.exit(2);
 }
 
-// Chromium and Firefox cap a WebTransport session at about 100 incoming streams. The top tier fits
-// inside it with room to spare; the rest compete for what is left. Its readers want every group
-// within a budget of a few group intervals, which only priority can meet under that contention:
-// at one priority for all, its groups wait their turn and go stale. The rest read the live edge.
+// Split 30 protected tracks between high and mid. Credit for retiring streams arrives
+// asynchronously, so the next high batch needs room while the previous one drains.
+// Low alone exceeds the cap, so it fills the remaining streams before high starts.
+// High and mid share a priority: high resetting mid would leave a lite-06 reader, which has no
+// stable route to fetch from, a group it cannot recover. High still differs by its late start.
 const TIERS = [
-	{ name: "high", priority: 2, count: 30, budget: 500, every: true },
-	{ name: "mid", priority: 1, count: 120, budget: 0, every: false },
-	{ name: "low", priority: 0, count: 150, budget: 0, every: false },
+	{ name: "high", priority: 1, count: 10, budget: 500, every: true },
+	{ name: "mid", priority: 1, count: 20, budget: 500, every: true },
+	{ name: "low", priority: 0, count: 270, budget: 0, every: false },
 ] as const;
 type Tier = (typeof TIERS)[number];
 
@@ -88,8 +87,6 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const plan: Plan = {
 	url: relay,
 	version,
-	// A moq-lite-05/06 copy serves live media alone and refuses every fetch.
-	fetch: version !== "moq-lite-05" && version !== "moq-lite-06",
 	broadcast: broadcastName,
 	tracks: TIERS.flatMap((tier) =>
 		Array.from({ length: tier.count }, (_, i) => ({
@@ -160,14 +157,14 @@ try {
 	const reading = page.evaluate(() => window.report());
 	// Left pending if the drain times out, and rejected once the browser closes.
 	reading.catch(() => {});
-	// Every track keeps one group open: the previous one finishes as the next one starts. The top
+	// Every track keeps one group open: the previous one finishes as the next one starts. The high
 	// tier starts its groups half an interval after the rest, while their streams hold every
 	// credit, so the relay must reset a lower group to make room rather than hand out credit in
 	// priority order as all the groups start at once.
 	const open = new Map<number, { group: Moq.Group.Producer; sequence: number }>();
 	const step = (offset: boolean, half: number) => {
 		for (const [i, track] of tracks.entries()) {
-			if (tierOf.get(plan.tracks[i].name)?.every !== offset) continue;
+			if ((tierOf.get(plan.tracks[i].name)?.name === "high") !== offset) continue;
 			const current = open.get(i);
 			// The first half of the interval starts a group, the second writes its second frame.
 			if (half === 0) {
@@ -233,9 +230,6 @@ if (report) {
 function judge(report: Report) {
 	if (report.version !== version) failures.push(`the tab negotiated ${report.version}, not ${version}`);
 	if (report.closed) failures.push(`the tab's session closed with ${report.closed}`);
-	// Groups that stopped early for any reason but going stale, each fetched again when the wire can.
-	let stopped = 0;
-
 	// Frames read per tier, the measure of who the streams went to: a live-edge reader's group
 	// goes stale as its successor starts, so most of its groups end early by design.
 	const frames = new Map<Tier, number>(TIERS.map((tier) => [tier, 0]));
@@ -255,14 +249,9 @@ function judge(report: Report) {
 			if (group.frames.some((frame, i) => frame !== expected[i]))
 				fail(`group ${group.sequence} read ${JSON.stringify(group.frames)}`);
 			frames.set(tier, (frames.get(tier) ?? 0) + group.frames.length);
-			// The top tier asks for every group, so none may stop early.
+			// The protected tiers ask for every group, so none may stop early.
 			if (tier.every && (group.error || group.frames.length !== expected.length))
 				fail(`group ${group.sequence} stopped after ${group.frames.length} frames: ${group.error}`);
-			if (group.stopped) stopped++;
-			// A group the relay reset to make room is still whole upstream, so a fetch returns it.
-			if (group.fetched === undefined) continue;
-			if (JSON.stringify(group.fetched) !== JSON.stringify(expected))
-				fail(`group ${group.sequence} stopped (${group.error}) and fetched ${JSON.stringify(group.fetched)}`);
 		}
 		if (tier.every) {
 			const missing = Array.from({ length: GROUPS }, (_, i) => i).filter((i) => !seen.has(i));
@@ -283,12 +272,7 @@ function judge(report: Report) {
 	// More live groups than the cap must cost something, and it must fall on the lowest priority.
 	const [high, mid, low] = share;
 	if (!(low < 1)) failures.push("the low tier read every frame: the browser's stream cap never bound");
-	if (!(high >= mid && mid > low)) failures.push(`frames read did not follow priority: ${share.join(", ")}`);
-	// The relay makes room for a higher-priority group by resetting a lower one's stream, which
-	// gives that group up: the tab sees it stop early, not go stale, and fetches it.
-	log(`${stopped} groups stopped early${plan.fetch ? " and were fetched" : ""}`);
-	if (stopped === 0) failures.push("no group stopped early: the relay never reset a stream to make room");
-
+	if (!(high > low && mid > low)) failures.push(`frames read did not follow priority: ${share.join(", ")}`);
 	// The relay's own account, independent of what the tab reported: the tab's session is a
 	// WebTransport one negotiated on this version.
 	const lines = stripVTControlCharacters(readFileSync(relayLog, "utf8")).split("\n");
