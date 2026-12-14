@@ -466,13 +466,15 @@ impl Server {
 	/// self-signed server. The handle tracks cert hot reloads, so hold it rather
 	/// than the values it returns.
 	///
-	/// Empty when no TLS-bearing backend is configured (e.g. a stream-only server).
+	/// Empty when the server has no TLS identity, as with plaintext TCP alone.
 	pub fn certificates(&self) -> crate::tls::Certificates {
 		if let Some(quic) = self.quic.as_ref() {
 			return quic.certificates();
 		}
-		// No QUIC backend (e.g. a stream-only `--listen-tcp-bind`): no certificates.
-		crate::tls::Certificates::default()
+		self.tls_stream
+			.as_ref()
+			.map(|tls| tls.serve.certificates())
+			.unwrap_or_default()
 	}
 
 	/// The accept-loop health of every listener this server owns that performs a real
@@ -1689,6 +1691,9 @@ impl Request {
 		self.incoming.identity.clone()
 	}
 }
+
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {
@@ -2947,7 +2952,7 @@ mod tests {
 		assert!(fingerprints[0].chars().all(|c| c.is_ascii_hexdigit()));
 	}
 
-	/// A stream-only server has no TLS backend, so there's nothing to pin. This
+	/// A Unix-only server has no TLS backend, so there's nothing to pin. This
 	/// must report empty rather than panic.
 	#[cfg(unix)]
 	#[tokio::test]

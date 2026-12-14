@@ -85,10 +85,7 @@ pub(super) async fn open(config: &Config, id: Option<&str>) -> Result<Stream, Er
 	}
 	let claim = Claim::take().await?;
 
-	let chan = match config.framerate {
-		Some(rate) => FrameChannel::paced(Duration::from_secs_f64(1.0 / rate.as_f64())),
-		None => FrameChannel::repeating(Duration::ZERO),
-	};
+	let chan = FrameChannel::repeating(config.framerate.map_or(Duration::ZERO, crate::FrameRate::interval));
 	let started = start(chan.clone());
 	let (lifecycle, started) = match kio::clock::timeout(ACCESS_TIMEOUT, started).await {
 		Ok(Ok((lifecycle, result))) => (Some(lifecycle), result),

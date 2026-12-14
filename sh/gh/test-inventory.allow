@@ -4,7 +4,7 @@
 
 # Need a GPU, a desktop, or a device that no CI runner has.
 ignore demo/carla/bridge/tests/gpu.rs::gpu_video_reaches_the_worker /quest/parked/carla-bridge.md
-ignore rs/moq-video/src/capture/pipewire.rs::portal_captures_frames /quest/parked/video-hardware.md
+ignore rs/moq-video/src/capture/pipewire/test.rs::portal_captures_frames /quest/parked/video-hardware.md
 ignore rs/moq-video/src/capture/pipewire/camera.rs::pipewire_camera_captures_frames /quest/parked/video-hardware.md
 ignore rs/moq-video/src/capture/pipewire/camera.rs::pipewire_camera_shares_a_running_stream /quest/parked/video-hardware.md
 ignore rs/moq-video/src/capture/wgc/native.rs::wgc_cursor_is_drawn_only_when_asked /quest/parked/video-hardware.md

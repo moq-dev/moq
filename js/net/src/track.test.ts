@@ -5176,6 +5176,8 @@ test("a stale run from a hole settles its part in a later range", () => {
 		hooks.dropTrackGroups(producer, 5n, 12n, staleHole(500));
 		const run = hooks.tryDrop(reader);
 		expect(run && [run.start, run.end]).toEqual([10n, 12n]);
+		expect(hooks.nextSettledDrop(reader, 5n, 10n)).toBeUndefined();
+		expect(hooks.nextSettledDrop(reader, 5n, 12n)).toEqual({ start: 10n, end: 12n, ...staleHole(500) });
 		reader.close();
 	} finally {
 		producer.close();
