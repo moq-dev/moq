@@ -7,6 +7,7 @@ import type { Goaway } from "../connection/goaway.ts";
 import { BroadcastCache } from "../consume.ts";
 import { Cost } from "../hop.ts";
 import * as Identity from "../identity.ts";
+import { coveringPrefixes } from "../internal.ts";
 import * as Path from "../path.ts";
 import { Slots } from "../util/limits.ts";
 import { type Claim, ownClaim } from "./announce.ts";
@@ -48,13 +49,16 @@ const op: fc.Arbitrary<Op> = fc.oneof(
 	{ arbitrary: fc.record({ kind: fc.constant("goaway" as const) }), weight: 1 },
 );
 
-// A reader's view: what it holds of each path, by identity with `claims`, folded from its events.
+// A reader's view: what it holds of each path, by identity with `claims`, folded from its events,
+// and the key of each event it was told.
 function attach(routed: Routed, request: Request) {
 	const producer = new announce.Producer();
 	const view = new Map<string, announce.RouteEvent["route"]>();
+	const told: string[] = [];
 	const append = producer.append.bind(producer);
 	producer.append = (event) => {
 		const key = request.claims ? `${event.prefix} ${event.route.identity}` : event.prefix;
+		told.push(key);
 		const held = view.has(key);
 		if (event.kind === "end" || event.kind === "offline") {
 			expect(held).toBe(true);
@@ -66,7 +70,7 @@ function attach(routed: Routed, request: Request) {
 		append(event);
 	};
 	routed.attach(producer, request);
-	return { producer, view };
+	return { producer, view, told };
 }
 
 test("readers told claim by claim hold what a reader attached afterwards is told", async () => {
@@ -86,9 +90,16 @@ test("readers told claim by claim hold what a reader attached afterwards is told
 				send: async () => {},
 			});
 			const early = requests.map((request) => attach(routed, request));
-			// The claims live, by Announce ID: its path and identity.
-			const live = new Map<bigint, { path: Path.Valid; identity: Identity.Valid }>();
+			// The claims live, by Announce ID: its path and identity, its run's claim, and while it is
+			// shown (told available on its run), the order it was shown in.
+			type Held = { path: Path.Valid; identity: Identity.Valid; claim: Claim; shown?: number };
+			const live = new Map<bigint, Held>();
 			let next = 0n;
+			let showing = 0;
+			const show = (held: Held, taken: boolean) => {
+				if (!taken) held.shown = undefined;
+				else held.shown ??= showing++;
+			};
 			for (const op of ops) {
 				const ids = [...live.keys()];
 				const id = "pick" in op ? ids[op.pick % Math.max(ids.length, 1)] : undefined;
@@ -100,22 +111,40 @@ test("readers told claim by claim hold what a reader attached afterwards is told
 						if ([...live.values()].some((claim) => claim.path === path && claim.identity === identity))
 							break;
 						await routed.receive({ status: "start", suffix: path, identity, claim: op.claim });
-						live.set(next++, { path, identity });
+						const held: Held = { path, identity, claim: op.claim };
+						show(held, !op.claim.unavailable);
+						live.set(next++, held);
 						break;
 					}
-					case "change":
-						if (id !== undefined) await routed.receive({ status: "change", id, claim: op.claim });
+					case "change": {
+						const held = id === undefined ? undefined : live.get(id);
+						if (id === undefined || !held) break;
+						await routed.receive({ status: "change", id, claim: op.claim });
+						// Availability counts only on a run already held: another run is shown once told.
+						const run = held.claim.epoch !== op.claim.epoch || held.claim.above !== op.claim.above;
+						show(held, run ? !op.claim.unavailable : held.shown !== undefined || !op.claim.unavailable);
+						held.claim = op.claim;
 						break;
+					}
 					case "end":
 						if (id !== undefined) {
 							await routed.receive({ status: "endedId", id, lost: op.lost });
 							live.delete(id);
 						}
 						break;
-					case "goaway":
-						if (goaway.peek() === undefined) goaway.set({} as Goaway);
+					case "goaway": {
+						if (goaway.peek() !== undefined) break;
+						const told = early.map((reader) => reader.told.length);
+						goaway.set({} as Goaway);
 						await yieldNow();
+						// Every claim drains as one change: no reader is told of a path, or of an identity
+						// there, twice, as it would be were one claim to rank ahead while another has yet to drain.
+						for (const [i, reader] of early.entries()) {
+							const keys = reader.told.slice(told[i]);
+							expect(new Set(keys).size).toBe(keys.length);
+						}
 						break;
+					}
 				}
 			}
 			// Let the early readers go, so each scope's ranking is rebuilt from the claims alone.
@@ -123,6 +152,28 @@ test("readers told claim by claim hold what a reader attached afterwards is told
 			await yieldNow();
 			const late = requests.map((request) => attach(routed, request));
 			for (const [i, { view }] of early.entries()) expect(view).toEqual(late[i].view);
+			// A late reader is replayed each path's identities as the peer showed their claims: by
+			// filing, then in the order each claim was shown, so a cache they are forwarded to ties alike.
+			const shown = [...live.values()]
+				.filter((held) => held.shown !== undefined)
+				.sort((a, b) => (a.shown ?? 0) - (b.shown ?? 0));
+			for (const [i, { told }] of late.entries()) {
+				const { prefix, claims } = requests[i];
+				if (!claims) continue;
+				const rank = (key: string) => {
+					const [path, identity] = key.split(" ");
+					const filings = path === prefix ? [...coveringPrefixes(Path.from(path))] : [Path.from(path)];
+					const holds = (filing: Path.Valid) => (claim: (typeof shown)[number]) =>
+						claim.path === filing && claim.identity === identity;
+					const at = filings.findIndex((filing) => shown.some(holds(filing)));
+					return { path, at, seq: shown.findIndex(holds(filings[at])) };
+				};
+				const ranks = told.map(rank);
+				for (const path of new Set(ranks.map((rank) => rank.path))) {
+					const here = ranks.filter((rank) => rank.path === path);
+					expect(here).toEqual([...here].sort((a, b) => a.at - b.at || a.seq - b.seq));
+				}
+			}
 			routed.close();
 		}),
 		{ numRuns: 300 },

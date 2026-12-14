@@ -64,6 +64,9 @@ export class BroadcastCache {
 	// Each cached path's advertisements, by ref, ranked as identity() picks among them, so an
 	// announce or withdraw costs each cached path beneath it a log factor in what it holds.
 	#ranked = new Map<Path.Valid, Ranking<object>>();
+	// The ranking identity() last built for a path not cached, which the insert() caching that
+	// path takes over unless an advertisement changes first.
+	#unranked?: Ranking<object>;
 	// The prefixes a batch changed, rechecked once it ends.
 	#batched?: Set<Path.Valid>;
 
@@ -90,6 +93,7 @@ export class BroadcastCache {
 
 	/** Record this interest's live advertisement, preserving ref across route updates. */
 	announce(path: Path.Valid, owner: object, route: WireRoute, restart = false): void {
+		this.#unranked = undefined;
 		// Only unannounced consumers covered by this advertisement lose their blind ref.
 		for (const covered of this.#blindPrefixes.get(path) ?? []) this.#forgetBlind(covered);
 		let entries = this.#announced.get(path);
@@ -113,6 +117,7 @@ export class BroadcastCache {
 
 	/** Withdraw this interest's advertisement without disturbing another interest's routes. */
 	withdraw(path: Path.Valid, owner: object): void {
+		this.#unranked = undefined;
 		const entries = this.#announced.get(path);
 		const previous = entries?.get(owner);
 		entries?.delete(owner);
@@ -123,7 +128,12 @@ export class BroadcastCache {
 
 	/** Resolve the same most-specific-prefix and route preference as the origin. */
 	identity(path: Path.Valid): Selection {
-		const ranked = (this.#ranked.get(path) ?? this.#rank(path)).best();
+		let ranking = this.#ranked.get(path);
+		if (!ranking) {
+			ranking = this.#rank(path);
+			this.#unranked = ranking;
+		}
+		const ranked = ranking.best();
 		const best = ranked && { ref: ranked.key, route: ranked.route };
 		if (best) {
 			const cached = this.#live(path, best);
@@ -177,7 +187,11 @@ export class BroadcastCache {
 		}
 		const key = identity.route.identity ?? identity.ref;
 		const entry = { consumer, selection: identity };
-		if (!this.#ranked.has(path)) this.#ranked.set(path, this.#rank(path));
+		if (!this.#ranked.has(path)) {
+			const fresh = this.#unranked?.path === path ? this.#unranked : this.#rank(path);
+			this.#ranked.set(path, fresh);
+		}
+		this.#unranked = undefined;
 		entries.set(key, entry);
 		for (const prefix of coveringPrefixes(path)) {
 			let paths = this.#paths.get(prefix);

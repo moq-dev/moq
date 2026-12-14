@@ -167,9 +167,15 @@ export class Routed {
 		// A draining peer ranks its claims last from the GOAWAY itself.
 		this.#stopDrain = session.goaway?.changed(() => {
 			if (this.#closing) return;
-			// As one change, so a path its claims cover never passes through another route.
+			// As one change, so a path its claims cover never passes through another route: every
+			// claim re-ranked before any reader of a path they share is told.
 			session.consumes.batch(() => {
-				for (const [id, live] of this.#claims) this.#serve(id, live, false, false);
+				const touched = new Set<Path.Valid>();
+				for (const [id, live] of this.#claims) {
+					const path = this.#file(id, live, false);
+					if (path !== undefined) touched.add(path);
+				}
+				for (const path of touched) this.#touch(path, false);
 			});
 		});
 		this.#granted = session.grant?.peek()?.subscribe;
@@ -423,6 +429,13 @@ export class Routed {
 	// not before the change. `restart` marks another epoch, whose consumes subscribe fresh, and
 	// `lost` a claim let go rather than withdrawn.
 	#serve(id: bigint, live: Live, restart: boolean, lost: boolean, was = this.#shown(live)) {
+		const path = this.#file(id, live, restart, was);
+		if (path !== undefined) this.#touch(path, lost, live.identity);
+	}
+
+	// File the claim `id` as `live` in the rankings and the consume cache, telling no reader;
+	// returns the path whose readers must be told, unless nothing changed.
+	#file(id: bigint, live: Live, restart: boolean, was = this.#shown(live)): Path.Valid | undefined {
 		const path = live.path;
 		if (path === undefined) return;
 		const consumes = this.#session.consumes;
@@ -452,7 +465,7 @@ export class Routed {
 		} else {
 			return;
 		}
-		this.#touch(path, lost, live.identity);
+		return path;
 	}
 
 	// The claim `id` is gone: its publisher withdrew it unless `lost`.

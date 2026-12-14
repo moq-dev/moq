@@ -54,11 +54,13 @@ function oracle(held: Map<number, Filing>): number | undefined {
 	return bestOfTier(path, filed)?.candidate;
 }
 
-test("picks what a full bestOfTier pick does through arrivals, re-prices, restarts, drains, and ends", () => {
+test("picks what a full bestOfTier pick does, and keeps identities in filing order, through arrivals, re-prices, restarts, drains, and ends", () => {
 	fc.assert(
 		fc.property(fc.array(op, { minLength: 20, maxLength: 80 }), (ops) => {
 			const ranking = new Ranking<number>(path);
 			const held = new Map<number, Filing>();
+			// The identities in the order a reader is replayed them: first filed, kept while held.
+			const order: (Identity.Valid | undefined)[] = [];
 			let next = 0;
 			let arrival = 0;
 			const file = (key: number, filing: Filing) => {
@@ -72,6 +74,7 @@ test("picks what a full bestOfTier pick does through arrivals, re-prices, restar
 				switch (op.kind) {
 					case "add": {
 						const prefix = prefixes[op.prefix];
+						if (!order.includes(op.route.identity)) order.push(op.route.identity);
 						file(next++, { prefix, depth: Path.parts(prefix).length, arrival: arrival++, route: op.route });
 						break;
 					}
@@ -98,11 +101,15 @@ test("picks what a full bestOfTier pick does through arrivals, re-prices, restar
 						if (key !== undefined) {
 							held.delete(key);
 							ranking.delete(key);
+							const identity = was?.route.identity;
+							if (![...held.values()].some((filing) => filing.route.identity === identity))
+								order.splice(order.indexOf(identity), 1);
 						}
 						break;
 				}
 				expect(ranking.best()?.key).toBe(oracle(held));
 				expect(ranking.size).toBe(held.size);
+				expect([...ranking.identities()]).toEqual(order);
 			}
 		}),
 		{ numRuns: 500 },

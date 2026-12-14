@@ -54,9 +54,16 @@ export class Ranking<K> {
 		return this.#rows.size;
 	}
 
-	/** File the route `key` as `filing`, replacing what it was filed as. */
+	/**
+	 * File the route `key` as `filing`, replacing what it was filed as. A route filed again keeps
+	 * its identity's place among {@link identities}, which a reader is replayed in.
+	 */
 	set(key: K, filing: Filing): void {
-		this.delete(key);
+		const old = this.#rows.get(key);
+		if (old) {
+			this.#sorted.delete(old);
+			remove(this.#raised, old);
+		}
 		const exact = filing.prefix === this.path;
 		const row: Row<K> = {
 			...filing,
@@ -67,7 +74,14 @@ export class Ranking<K> {
 		};
 		this.#rows.set(key, row);
 		this.#sorted.insert(row);
-		add(this.#identities, row);
+		const own = old && this.#identities.get(old.route.identity);
+		if (own && old.route.identity === row.route.identity) {
+			own.delete(old);
+			own.add(row);
+		} else {
+			if (old) remove(this.#identities, old);
+			add(this.#identities, row);
+		}
 		if ((row.route.epoch ?? 0n) > 0n) add(this.#raised, row);
 	}
 
@@ -97,7 +111,7 @@ export class Ranking<K> {
 		yield* this.#rows.values();
 	}
 
-	/** The identities its routes carry. */
+	/** The identities its routes carry, in the order each was first filed, and filed again since leaving. */
 	identities(): Iterable<Identity.Valid | undefined> {
 		return this.#identities.keys();
 	}

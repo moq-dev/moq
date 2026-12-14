@@ -262,6 +262,9 @@ test("a cached path's pick, kept up to date by each announce and withdraw, match
 		owner: fc.nat(2),
 		withdraw: fc.boolean(),
 		restart: fc.boolean(),
+		// Whether a third cache, not yet holding the path, picks it before this change and caches
+		// it after, as a consume racing an announcement does.
+		late: fc.boolean(),
 		route,
 	});
 	fc.assert(
@@ -271,6 +274,8 @@ test("a cached path's pick, kept up to date by each announce and withdraw, match
 			// the other holds none, so each pick ranks every announcement afresh.
 			const cached = new BroadcastCache();
 			const fresh = new BroadcastCache();
+			const late = new BroadcastCache();
+			let caught = false;
 			const source = new Producer();
 			// Pinned rather than blind, so no announcement lets it go.
 			cached.insert(path, cached.pinned(path, Identity.parse("held")), source.consume());
@@ -279,14 +284,21 @@ test("a cached path's pick, kept up to date by each announce and withdraw, match
 				const { route } = cache.identity(path);
 				return "hops" in route ? route : undefined;
 			};
-			for (const { prefix, owner, withdraw, restart, route } of ops) {
-				// One object for both, so a pick names which announcement won.
+			for (const { prefix, owner, withdraw, restart, late: catching, route } of ops) {
+				// One object for all, so a pick names which announcement won.
 				const announced = { ...WireRoute.default, ...route };
-				for (const cache of [cached, fresh]) {
+				const catches = catching && !caught;
+				if (catches) late.identity(path);
+				for (const cache of [cached, fresh, late]) {
 					if (withdraw) cache.withdraw(prefixes[prefix], owners[owner]);
 					else cache.announce(prefixes[prefix], owners[owner], announced, restart);
 				}
+				if (catches) {
+					late.insert(path, late.pinned(path, Identity.parse("held")), source.consume());
+					caught = true;
+				}
 				expect(pick(cached)).toBe(pick(fresh));
+				if (caught) expect(pick(late)).toBe(pick(fresh));
 			}
 			source.close();
 		}),
