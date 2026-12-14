@@ -255,7 +255,9 @@ function judge(report: Report) {
 			if (version === "moq-lite-07" && group.error !== undefined) {
 				fetched++;
 				if (JSON.stringify(group.fetched) !== JSON.stringify(expected))
-					fail(`group ${group.sequence} stopped (${group.error}) and fetched ${JSON.stringify(group.fetched)}`);
+					fail(
+						`group ${group.sequence} stopped (${group.error}) and fetched ${JSON.stringify(group.fetched)}`,
+					);
 			}
 			// The protected tiers ask for every group, so none may stop early.
 			if (tier.every && (group.error || group.frames.length !== expected.length))
