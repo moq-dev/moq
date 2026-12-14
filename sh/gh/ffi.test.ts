@@ -26,7 +26,7 @@ for (const name of ["release-shared-ffi", "release-go-ffi"]) {
 	test(`${name} isolates tags and cancels superseded branch runs`, async () => {
 		const workflow = await read(name);
 		expect(workflow.concurrency).toEqual({
-			group: name + "-${{ github.ref }}",
+			group: `${name}-\${{ github.ref }}`,
 			"cancel-in-progress": "${{ github.ref_type != 'tag' }}",
 		});
 	});
