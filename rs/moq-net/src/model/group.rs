@@ -5085,6 +5085,21 @@ impl Consumer {
 		self.poll_expired_if_blocked(waiter, res)
 	}
 
+	/// Recover the copy from frame zero as a read would, without consuming that frame.
+	#[cfg(feature = "async")]
+	pub(crate) fn poll_head(&mut self, waiter: &kio::Waiter) -> Poll<Result<()>> {
+		if self.index() != 0 {
+			return Poll::Ready(Err(Error::Lagged));
+		}
+		let head = ready!(self.poll_resumed(waiter, |group, waiter| {
+			group.poll_flown(waiter, |group, _| {
+				let state = group.cursor.state.read();
+				Poll::Ready(state.check_read(0, group.cursor.raw).map(Some))
+			})
+		}))?;
+		Poll::Ready(head.ok_or(Error::Lagged))
+	}
+
 	/// Read a compressed group's stored DEFLATE slices instead of plain frames, with each
 	/// frame's inflated size beside it ([`frame::Object::inflated`],
 	/// [`frame::Consumer::inflated`]), for egress that carries compression. A no-op on a
