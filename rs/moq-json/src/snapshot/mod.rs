@@ -49,6 +49,8 @@ use futures::FutureExt;
 mod decoder;
 mod encoder;
 pub mod producer;
+#[cfg(test)]
+mod rollover;
 
 pub use consumer::Consumer;
 pub use decoder::Decoder;
