@@ -1171,6 +1171,36 @@ async function drops(reader: Reader, version: Version): Promise<[bigint, bigint]
 	}
 }
 
+// JS takes a group before opening its stream. Abort on either side of that handoff:
+// queued behind a newer group, or already waiting for credit with its frames unread.
+test.each(["queued", "opening"])("lite-07 drops an unread group aborted while %s", async (phase) => {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({ version, startGroup: 0n, routed: true });
+	const opening = Promise.withResolvers<void>();
+	const credit = Promise.withResolvers<void>();
+	const open = sub.quic.createUnidirectionalStream.bind(sub.quic);
+	sub.quic.createUnidirectionalStream = async (options) => {
+		opening.resolve();
+		await credit.promise;
+		return open(options);
+	};
+	try {
+		while (!sub.track.subscription.peek()) await sub.track.subscription.changed();
+		const first = hooks.createEmpty(sub.track, 0n);
+		first.writeFrame(textFrame("first", Timestamp.fromMillis(0)));
+		if (phase === "opening") await opening.promise;
+		sub.serve(1n);
+		first.abort();
+		await opening.promise;
+		credit.resolve();
+		expect("start" in (await decodeSubscribeResponse(sub.client.reader, version))).toBe(true);
+		expect(given(await decodeSubscribeResponse(sub.client.reader, version))).toEqual(["drop", 0n, 1n]);
+	} finally {
+		credit.resolve();
+		await sub.close();
+	}
+});
+
 for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
 	test(`lite ${version}: a SUBSCRIBE_DROP names an aborted group`, async () => {
 		const sub = await servedSubscription({ version, startGroup: 0n });

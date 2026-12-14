@@ -4391,6 +4391,63 @@ test("between routes a reader keeps reading the copy it has", async () => {
 	close();
 });
 
+test("a parked front that concludes without a replacement leaves its reader unroutable", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const ta = copy(a);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe();
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		a.close();
+	});
+	ta.write(0n);
+	expect(drain(sub)).toEqual([0n]);
+	await settle();
+	front.park();
+	hooks.abortTrack(ta.producer, new StreamError(StreamCode.SessionClosed));
+	await settle();
+	expect(drain(sub)).toEqual([]);
+	front.conclude();
+	await expect(sub.finished()).rejects.toMatchObject({ code: StreamCode.Unroutable });
+	await expect(sub.recvGroup()).rejects.toMatchObject({ code: StreamCode.Unroutable });
+});
+
+test("an unbounded read asks again for a group a drained replaced copy lacks", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	const tb = copy(b);
+	hooks.receiveTrack(ta.producer);
+	hooks.receiveTrack(tb.producer);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.secs(3600) } }));
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	});
+	for (const key of [0n, 1n, 2n, 4n]) ta.write(key);
+	expect(drain(sub).sort()).toEqual([0n, 1n, 2n, 4n]);
+	front.serve(b.consume());
+	await settle();
+	// The new live feed starts at 4. Only a fill can deliver 3.
+	hooks.startTrack(tb.producer, { start: 4n, requested: 4n });
+	tb.write(5n);
+	expect(drain(sub)).toEqual([5n]);
+	hooks.dropTrackGroups(ta.producer, 3n, 4n, { reason: "drop" });
+	ta.write(5n); // The old copy declares the same end, past the replacement's group 5.
+	ta.producer.finish();
+	await settle();
+	expect(drain(sub)).toEqual([]);
+	expect([...(tb.producer.subscription.peek()?.placed?.values() ?? [])]).toContain(3n);
+	tb.write(3n);
+	expect(drain(sub)).toEqual([3n]);
+});
+
 test("a parked front keeps its readers on the copy they have", async () => {
 	const front = new Front();
 	const a = new BroadcastProducer();
