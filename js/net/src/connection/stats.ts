@@ -130,6 +130,7 @@ export async function inspect(quic: WebTransport): Promise<TransportStats | unde
 	} catch {
 		// A transport that can't answer now may later; `transportStats` handles the rejection.
 	}
+	return undefined;
 }
 
 /**

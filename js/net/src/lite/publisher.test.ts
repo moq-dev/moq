@@ -973,7 +973,7 @@ test("lite-07 SUBSCRIBE_START names each resolved range start", async () => {
 });
 
 test("one write for GROUP and one per small frame, keeping large payloads separate", async () => {
-	const frames = ["hello", "a".repeat(16 * 1024), "b".repeat(16 * 1024 + 1)];
+	const frames = ["hello", "a".repeat(2 * 1024), "b".repeat(2 * 1024 + 1)];
 	const sub = await servedSubscription({ version: Version.DRAFT_06, startGroup: 0n, frames });
 	const writes: Uint8Array[] = [];
 	const open = sub.quic.createUnidirectionalStream.bind(sub.quic);
@@ -993,7 +993,7 @@ test("one write for GROUP and one per small frame, keeping large payloads separa
 		expect((await sub.servedGroup())?.payloads).toEqual(frames);
 		expect(writes).toHaveLength(5);
 		expect(writes[0].length).toBe(await headerSize(Version.DRAFT_06, 0n));
-		expect(writes[4].length).toBe(16 * 1024 + 1);
+		expect(writes[4].length).toBe(2 * 1024 + 1);
 	} finally {
 		await sub.close();
 	}

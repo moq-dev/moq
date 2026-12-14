@@ -45,7 +45,7 @@ async function run(size: number, combined: boolean, groups: number) {
 	return { writes: writes / groups, micros: (elapsed * 1000) / groups };
 }
 
-for (const size of [160, 1024, 16384, 65536]) {
+for (const size of [160, 512, 1024, 2048, 4096, 8192, 16384, 65536]) {
 	for (let trial = 0; trial <= 5; trial++) {
 		for (const combined of trial % 2 ? [true, false] : [false, true]) {
 			const result = await run(size, combined, trial ? 200 : 50);
