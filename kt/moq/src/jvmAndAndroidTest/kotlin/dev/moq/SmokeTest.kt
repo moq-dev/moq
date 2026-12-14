@@ -64,6 +64,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeoutOrNull
@@ -1434,6 +1435,7 @@ class SmokeTest {
                             versions = version,
                             tls = ClientTls(insecure = true),
                             once = true,
+                            tokens = listOf("setup"),
                         ),
                     )
                 moq.use {
@@ -1445,9 +1447,32 @@ class SmokeTest {
                     assertNull(everything.expires)
                     assertNull(session.tokens(), "an accepted session presents no tokens")
 
-                    moq.tokens().set(listOf("extra"))
+                    val tokens = moq.tokens()
+                    assertFailsWith<MoqException.Config> { tokens.watch("") }
+                    val setup = tokens.watch("setup")
+                    val extra = tokens.watch("extra")
+                    val updates =
+                        async(start = CoroutineStart.UNDISPATCHED) {
+                            extra.updates().take(2).toList()
+                        }
+                    assertIs<TokenVerdictPending>(extra.status().verdict)
+                    assertNull(extra.status().grant)
+                    tokens.set(listOf("setup", "extra"))
                     assertFailsWith<MoqException.Unsupported> { moq.tokens().answered() }
                     assertEquals(everything, moq.grants().grant())
+                    assertIs<TokenVerdictGranted>(setup.status().verdict)
+                    setup.cancel()
+                    assertFailsWith<MoqException.Cancelled> { setup.changed() }
+                    assertEquals(everything, setup.status().grant)
+                    val statuses = updates.await()
+                    val idle = tokens.watch("idle")
+                    moq.session.cancel(0u)
+                    assertFailsWith<MoqException.Closed> { idle.changed() }
+                    assertIs<TokenVerdictPending>(idle.updates().toList().single().verdict)
+                    assertIs<TokenVerdictPending>(statuses.first().verdict)
+                    val denied = assertIs<TokenVerdictRefused>(statuses.last().verdict)
+                    assertIs<MoqException.Unsupported>(denied.error)
+                    assertNull(statuses.last().grant)
                     session.cancel(0u)
                 }
             }

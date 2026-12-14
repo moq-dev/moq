@@ -29,11 +29,17 @@ from moq_ffi import (
     MoqRange,
     MoqSubscription,
     MoqTimestamp,
+    MoqTokenStatus,
+    MoqTokenVerdict,
+    MoqTokenWatch,
     MoqTrackInfo,
     MoqTrackRefresh,
     MoqWebSocketConfig,
     moq_subscription_defaults,
 )
+
+from ._stream import _Stream
+from .errors import is_shutdown
 
 _MICROSECOND = timedelta(microseconds=1)
 
@@ -514,3 +520,49 @@ class Grant:
             subscribe=tuple(grant.subscribe),
             expires=grant.expires,
         )
+
+
+@dataclass(frozen=True)
+class TokenStatus:
+    """One token's latest verdict and its own grant on the live session."""
+
+    verdict: MoqTokenVerdict
+    grant: Grant | None
+
+    @staticmethod
+    def _from_ffi(status: MoqTokenStatus) -> TokenStatus:
+        return TokenStatus(verdict=status.verdict, grant=Grant._from_ffi(status.grant))
+
+
+class TokenWatch(_Stream[TokenStatus]):
+    """Iterate over one token's current status and changes until shutdown.
+
+    Use as an async context manager to cancel the watch on exit.
+    """
+
+    def __init__(self, inner: MoqTokenWatch) -> None:
+        self._inner = inner
+        self._started = False
+
+    def status(self) -> TokenStatus:
+        """Read the current status without consuming a change, even after cancellation."""
+        return TokenStatus._from_ffi(self._inner.status())
+
+    async def changed(self) -> TokenStatus:
+        """Wait for the next change since creation or the previous change. Refusals arrive as values."""
+        return TokenStatus._from_ffi(await self._inner.changed())
+
+    async def _next(self) -> TokenStatus | None:
+        if not self._started:
+            self._started = True
+            return self.status()
+        try:
+            return await self.changed()
+        except Exception as err:
+            if is_shutdown(err):
+                return None
+            raise
+
+    def cancel(self) -> None:
+        """End current and future waits without withdrawing the token."""
+        self._inner.cancel()

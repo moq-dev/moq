@@ -23,7 +23,7 @@ from .errors import is_shutdown
 from .origin import OriginConsumer, OriginProducer
 from .publish import TrackDemand
 from .subscribe import BroadcastConsumer
-from .types import ConnectionState, ConnectionStats, Grant, RateTarget
+from .types import ConnectionState, ConnectionStats, Grant, RateTarget, TokenWatch
 
 
 class Session:
@@ -265,6 +265,10 @@ class Tokens:
         replaced token once its replacements are answered, even when one is refused.
         """
         self._inner.set(_strs(tokens, "tokens"))
+
+    def watch(self, token: str) -> TokenWatch:
+        """Follow one token without presenting it. An empty token raises ``moq.Error.Config``."""
+        return TokenWatch(self._inner.watch(token))
 
     async def answered(self) -> None:
         """Wait for the peer's first verdict on the tokens the last ``set`` newly presented.

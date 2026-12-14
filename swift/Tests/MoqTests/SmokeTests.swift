@@ -264,7 +264,7 @@ final class SmokeTests: XCTestCase {
         async let acceptance = acceptNext(server)
 
         let client = try Client(
-            bind: "127.0.0.1:0", versions: version, tls: ClientTls(insecure: true), once: true,
+            bind: "127.0.0.1:0", versions: version, tokens: ["setup"], tls: ClientTls(insecure: true), once: true,
             implementation: "app/1.0")
         defer { client.cancel() }
         let session = try await client.connect(to: "https://\(addr)")
@@ -293,15 +293,43 @@ final class SmokeTests: XCTestCase {
         XCTAssertNil(peer.tokens(), "an accepted session presents no tokens")
 
         guard let tokens = session.tokens() else { return XCTFail("a client session has tokens") }
-        try tokens.set(["extra"])
+        XCTAssertThrowsError(try tokens.watch("")) { error in
+            guard case MoqError.Config = error else { return XCTFail("expected Config") }
+        }
+        let setup = try tokens.watch("setup")
+        let extra = try tokens.watch("extra")
+        var updates = extra.makeAsyncIterator()
+        guard case .pending = try await updates.next()?.verdict else { return XCTFail("expected pending") }
+        XCTAssertNil(extra.status().grant)
+        try tokens.set(["setup", "extra"])
         do {
             try await tokens.answered()
             XCTFail("the default acceptor refuses a token")
         } catch MoqError.Unsupported {}
         XCTAssertEqual(session.grants().grant(), everything)
 
-        peer.cancel(code: 0)
+        guard let denied = try await updates.next(), case .refused(.Unsupported) = denied.verdict else {
+            return XCTFail("expected unsupported")
+        }
+        XCTAssertNil(denied.grant)
+        guard case .granted = setup.status().verdict else { return XCTFail("expected granted") }
+        XCTAssertEqual(setup.status().grant, everything)
+        setup.cancel()
+        do {
+            _ = try await setup.changed()
+            XCTFail("expected cancellation")
+        } catch MoqError.Cancelled {}
+        XCTAssertEqual(setup.status().grant, everything)
+
+        let idle = try tokens.watch("idle")
         session.cancel(code: 0)
+        do {
+            _ = try await idle.changed()
+            XCTFail("expected shutdown")
+        } catch MoqError.Closed {}
+        let end = try await updates.next()
+        XCTAssertNil(end)
+        peer.cancel(code: 0)
     }
 
     /// A credential is answered by the peer, names a route and a claim, and cancels.

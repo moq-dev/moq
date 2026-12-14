@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use url::Url;
 
-use crate::auth::{MoqCredential, MoqGrantConsumer};
+use crate::auth::{MoqCredential, MoqGrantConsumer, MoqTokenWatch};
 use crate::bandwidth::MoqAllocator;
 use crate::consumer::MoqBroadcastConsumer;
 use crate::error::MoqError;
@@ -380,17 +380,16 @@ pub(crate) fn parse_versions(versions: &[String]) -> Result<Vec<moq_net::Version
 		.collect()
 }
 
-fn parse_tokens(tokens: Vec<String>) -> Result<Vec<moq_net::auth::Token>, MoqError> {
-	tokens
-		.into_iter()
-		.map(|token| {
-			token
-				.try_into()
-				.map_err(|err: moq_net::auth::EmptyToken| MoqError::Config {
-					reason: err.to_string(),
-				})
+fn parse_token(token: String) -> Result<moq_net::auth::Token, MoqError> {
+	token
+		.try_into()
+		.map_err(|err: moq_net::auth::EmptyToken| MoqError::Config {
+			reason: err.to_string(),
 		})
-		.collect()
+}
+
+fn parse_tokens(tokens: Vec<String>) -> Result<Vec<moq_net::auth::Token>, MoqError> {
+	tokens.into_iter().map(parse_token).collect()
 }
 
 /// Native QUIC/WebTransport client state: the configured endpoint and the wired origins.
@@ -752,6 +751,12 @@ impl MoqTokens {
 			self.inner.set(parse_tokens(tokens)?);
 			Ok(())
 		}
+	}
+
+	/// Follow one token without presenting it. An unconfigured token stays pending unless
+	/// it was dialed or its grant is still held. An empty token errors with `Config`.
+	pub fn watch(&self, token: String) -> Result<Arc<MoqTokenWatch>, MoqError> {
+		Ok(Arc::new(MoqTokenWatch::new(&self.inner, &parse_token(token)?)))
 	}
 
 	/// Wait for the peer's first verdict on the tokens the last [`set`](Self::set) newly

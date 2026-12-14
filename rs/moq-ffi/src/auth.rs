@@ -69,13 +69,10 @@ impl MoqGrantConsumer {
 	pub async fn changed(&self) -> Result<Option<MoqGrant>, MoqError> {
 		self.changed
 			.wait(|watch, waiter| {
-				std::task::Poll::Ready(match std::task::ready!(watch.poll_changed(waiter)) {
-					Ok(grant) => Ok(grant.map(Into::into)),
-					// The session-wide watch ends with CANCELLED when its session closed cleanly,
-					// which is the session's shutdown, not one stream's code.
-					Err(moq_net::Error::Stream(moq_net::StreamError::Cancel)) => Err(MoqError::Closed),
-					Err(err) => Err(err.into()),
-				})
+				watch
+					.poll_changed(waiter)
+					.map_ok(|grant| grant.map(Into::into))
+					.map_err(watch_error)
 			})
 			.await
 	}
@@ -83,6 +80,91 @@ impl MoqGrantConsumer {
 	/// Cancel all current and future [`changed`](Self::changed) calls.
 	pub fn cancel(&self) {
 		self.changed.cancel();
+	}
+}
+
+/// The peer's latest answer for one token.
+#[derive(Clone, Debug, uniffi::Enum)]
+pub enum MoqTokenVerdict {
+	/// No answer yet, including while the token is unconfigured.
+	Pending,
+	/// The peer accepted the token.
+	Granted,
+	/// The token was refused, revoked, or ended with an error.
+	Refused {
+		/// Why the token ended.
+		error: MoqError,
+	},
+	/// A verdict this version cannot name.
+	Unknown,
+}
+
+/// One token's verdict and its own grant on the live session.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MoqTokenStatus {
+	/// The latest answer, which can outlive the session that gave it.
+	pub verdict: MoqTokenVerdict,
+	/// Absent until granted, while offline, and once the grant ends.
+	pub grant: Option<MoqGrant>,
+}
+
+impl From<moq_net::auth::TokenStatus> for MoqTokenStatus {
+	fn from(status: moq_net::auth::TokenStatus) -> Self {
+		Self {
+			verdict: match status.verdict {
+				None => MoqTokenVerdict::Pending,
+				Some(Ok(())) => MoqTokenVerdict::Granted,
+				Some(Err(error)) => MoqTokenVerdict::Refused { error: error.into() },
+			},
+			grant: status.grant.map(Into::into),
+		}
+	}
+}
+
+/// Follows one token past its first answer, including revocations and reconnects.
+#[derive(uniffi::Object)]
+pub struct MoqTokenWatch {
+	// A snapshot must neither consume a change nor depend on the cancellable wait.
+	peek: moq_net::auth::TokenWatch,
+	changed: Polled<moq_net::auth::TokenWatch>,
+}
+
+impl MoqTokenWatch {
+	pub(crate) fn new(tokens: &moq_net::auth::Tokens, token: &moq_net::auth::Token) -> Self {
+		Self {
+			peek: tokens.watch(token),
+			changed: Polled::new(tokens.watch(token)),
+		}
+	}
+}
+
+#[uniffi::export]
+impl MoqTokenWatch {
+	/// Read the current status without consuming a change, even after cancellation.
+	pub fn status(&self) -> MoqTokenStatus {
+		let _guard = crate::ffi::enter();
+		self.peek.peek().into()
+	}
+
+	/// Wait for a different status than at creation or the last change returned.
+	/// A refusal is a status. The wait errors when the connection ends or the watch is cancelled.
+	pub async fn changed(&self) -> Result<MoqTokenStatus, MoqError> {
+		self.changed
+			.wait(|watch, waiter| watch.poll_changed(waiter).map_ok(Into::into).map_err(watch_error))
+			.await
+	}
+
+	/// Cancel all current and future waits without withdrawing the token.
+	pub fn cancel(&self) {
+		self.changed.cancel();
+	}
+}
+
+// Auth watches end with stream CANCELLED on clean session shutdown.
+fn watch_error(error: moq_net::Error) -> MoqError {
+	match error {
+		moq_net::Error::Stream(moq_net::StreamError::Cancel) => MoqError::Closed,
+		error => error.into(),
 	}
 }
 

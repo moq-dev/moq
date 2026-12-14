@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from moq_ffi import MoqError, moq_error_is_auth, moq_error_is_shutdown, moq_error_retry
+from moq_ffi import MoqProtocolError as ProtocolError
+from moq_ffi import MoqRetry as Retry
 from moq_ffi._uniffi.moq import (
     _uniffi_rust_call,
     _UniffiFfiConverterString,
     _UniffiFfiConverterTypeMoqError,
     _UniffiLib,
 )
-
-from .types import ProtocolError, Retry
 
 
 def _display(self: MoqError) -> str:

@@ -92,19 +92,26 @@ fun AnnounceConsumer.updates(): Flow<AnnounceEvent> = pull({ cancel() }) { next(
  * Collect it once: the consumer is cancelled when collection ends, however it ends. Completes when
  * the session shuts down, and throws its close reason otherwise.
  */
-fun GrantConsumer.updates(): Flow<Grant?> =
+fun GrantConsumer.updates(): Flow<Grant?> = updates(::grant, ::changed, ::cancel)
+
+/**
+ * Emit the current token status and changes until shutdown. Ending collection cancels the watch.
+ */
+fun TokenWatch.updates(): Flow<TokenStatus> = updates(::status, ::changed, ::cancel)
+
+private fun <T> updates(current: () -> T, changed: suspend () -> T, cancel: () -> Unit): Flow<T> =
     flow {
-            emit(grant())
+            emit(current())
             while (true) {
                 currentCoroutineContext().ensureActive()
-                val grant =
+                val value =
                     try {
                         changed()
                     } catch (e: MoqException) {
                         if (e.isShutdown) break
                         throw e
                     }
-                emit(grant)
+                emit(value)
             }
         }
         .onCompletion { cancel() }
