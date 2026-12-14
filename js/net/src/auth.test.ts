@@ -55,7 +55,7 @@ function grant(publish: string[], subscribe: string[]): Grant {
 	return { publish: patterns(...publish), subscribe: patterns(...subscribe) };
 }
 
-/** Arm before triggering the peer, including when the same warning recurs on a retry. */
+/** Arm one wait at a time before triggering the peer, even for the same warning on a retry. */
 function nextLog(method: "warn" | "debug") {
 	const spy = spyOn(console, method).mockImplementation(() => {});
 	return {
@@ -66,7 +66,7 @@ function nextLog(method: "warn" | "debug") {
 			});
 			return event.promise;
 		},
-		restore: () => spy.mockRestore(),
+		[Symbol.dispose]: () => spy.mockRestore(),
 	};
 }
 
@@ -619,7 +619,7 @@ describe.each([Lite.ALPN_07])("%s", (protocol) => {
 
 	test("a subscribe abandoned while its token waits never reaches the wire", async () => {
 		using clock = manual();
-		const logged = nextLog("debug");
+		using logged = nextLog("debug");
 		const waited = logged.next("request waited for authorization: path=room/x ");
 		const origin = new OriginProducer();
 		const broadcastRoute = origin.route(Path.from("room/x"));
@@ -650,7 +650,6 @@ describe.each([Lite.ALPN_07])("%s", (protocol) => {
 			client.abort();
 			server.abort();
 			await adding.catch(() => void 0);
-			logged.restore();
 		}
 	});
 
@@ -783,7 +782,7 @@ test("closing a session settles its unanswered setup token", async () => {
 test("lite-07 presents a transiently refused token again after a backoff", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
-	const warned = nextLog("warn");
+	using warned = nextLog("warn");
 	const { client, server } = await connect({ publish: new OriginProducer(), protocol: Lite.ALPN_07 });
 	const requests = server.auth.requests();
 	const issued: Issued[] = [];
@@ -835,7 +834,6 @@ test("lite-07 presents a transiently refused token again after a backoff", async
 	} finally {
 		client.abort();
 		server.abort();
-		warned.restore();
 		installed.close();
 	}
 });
@@ -845,7 +843,7 @@ test("lite-07 presents a transiently refused token again after a backoff", async
 test("lite-07 presents a shared token again when its retry stream is reset", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
-	const warned = nextLog("warn");
+	using warned = nextLog("warn");
 	const handle = new Handle();
 	const { client, server } = await connect({
 		publish: new OriginProducer(),
@@ -883,7 +881,6 @@ test("lite-07 presents a shared token again when its retry stream is reset", asy
 		read?.mockRestore();
 		client.abort();
 		server.abort();
-		warned.restore();
 		installed.close();
 	}
 });
@@ -914,6 +911,7 @@ test("lite-07 presents a token added after a GOAWAY only on the successor", asyn
 
 	await goaway(pair.server, client);
 
+	const opened = pair.client.sendStreams.bidi.length;
 	const late = answered(handle.add("late"));
 	const successor = await connect({ publish: new OriginProducer(), protocol, auth: handle });
 	// The successor has not answered yet, so its predecessor's grant no longer applies.
@@ -923,6 +921,7 @@ test("lite-07 presents a token added after a GOAWAY only on the successor", asyn
 	answer(successor.server.auth.requests(), (token) => (token ? grant(["second"], []) : grant([], [])));
 	await late;
 	await waitFor(handle.grant, (g) => g?.publish.equals(patterns("second")) === true);
+	expect(pair.client.sendStreams.bidi.length).toBe(opened);
 	expect(seen).not.toContain("late");
 
 	client.abort();
@@ -971,7 +970,7 @@ test("lite-07 ignores a draining session's late refusal once its successor grant
 	const token = await adding;
 	await waitFor(token.grant, (g) => g?.publish.equals(patterns("second")) === true);
 
-	const warned = nextLog("warn");
+	using warned = nextLog("warn");
 	const refused = warned.next("auth token refused");
 	unanswered?.reject(SessionCode.Unauthorized, "stale");
 	try {
@@ -979,7 +978,6 @@ test("lite-07 ignores a draining session's late refusal once its successor grant
 		expect(token.closed.peek()).toBeUndefined();
 		expect(token.grant.peek()?.publish.equals(patterns("second"))).toBe(true);
 	} finally {
-		warned.restore();
 		for (const grant of issued) grant.close();
 		client.abort();
 		server.abort();
@@ -991,7 +989,7 @@ test("lite-07 ignores a draining session's late refusal once its successor grant
 test("lite-07 ignores a draining session's late refusal while its successor retries", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
-	const warned = nextLog("warn");
+	using warned = nextLog("warn");
 	const protocol = Lite.ALPN_07;
 	const handle = new Handle();
 	const pair = createMockTransportPair(protocol);
@@ -1047,7 +1045,6 @@ test("lite-07 ignores a draining session's late refusal while its successor retr
 		server.abort();
 		next.client.abort();
 		next.server.abort();
-		warned.restore();
 		installed.close();
 	}
 });
@@ -1094,7 +1091,7 @@ test("lite-07 a token granted on a draining session stays held until its success
 
 test("a fetch abandoned while its token waits never reaches the wire", async () => {
 	using clock = manual();
-	const logged = nextLog("debug");
+	using logged = nextLog("debug");
 	const waited = logged.next("request waited for authorization: path=room/x ");
 	const origin = new OriginProducer();
 	const broadcastRoute = origin.route(Path.from("room/x"));
@@ -1130,7 +1127,6 @@ test("a fetch abandoned while its token waits never reaches the wire", async () 
 		client.abort();
 		server.abort();
 		await adding.catch(() => void 0);
-		logged.restore();
 	}
 });
 
@@ -1388,6 +1384,7 @@ test("withdrawn queued tokens are pruned before the next application decision", 
 });
 
 test("grants issued while a reply is blocked replace the one still queued", async () => {
+	using clock = manual();
 	const { client, server } = await connect({ publish: new OriginProducer(), protocol: Lite.ALPN_07 });
 	const grants = Array.from({ length: 100 }, (_, i) => grant([`${i}`], []));
 	const original = LiteAuthWire.prototype.grant;
@@ -1423,6 +1420,7 @@ test("grants issued while a reply is blocked replace the one still queued", asyn
 		blocked.resolve();
 		const token = await live;
 		await waitFor(token.grant, (g) => g?.publish.equals(patterns("99")) === true);
+		await clock.advance(Duration.ZERO);
 		expect(sent).toEqual([0, 99]);
 	} finally {
 		spy.mockRestore();

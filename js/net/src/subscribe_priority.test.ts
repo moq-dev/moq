@@ -9,6 +9,7 @@ import { accept, connect, type Session } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
 import * as Ietf from "./ietf/index.ts";
 import { RequestOk } from "./ietf/request.ts";
+import { NativeSession } from "./ietf/session.ts";
 import { SubscribeUpdate } from "./ietf/subscribe.ts";
 import * as Lite from "./lite/index.ts";
 import { createMockTransportPair, type MockTransport, settlesWithin } from "./mock.ts";
@@ -27,13 +28,9 @@ const LOW = -100;
 const HIGH = 100;
 
 // Dial a session that consumes what `origin` serves.
-async function session(
-	protocol: string,
-	origin: OriginProducer,
-	ack?: { hold?: Promise<void> },
-): Promise<[Session, Session]> {
+async function session(protocol: string, origin: OriginProducer): Promise<[Session, Session]> {
 	const pair = createMockTransportPair(protocol);
-	lateAcks(pair.client, ack);
+	lateAcks(pair.client);
 	return Promise.all([
 		connect({ url, transport: pair.client }),
 		accept({ transport: pair.server, url, publish: origin.consume() }),
@@ -42,16 +39,14 @@ async function session(
 
 // Acknowledge each write on the client's bidirectional streams a task late, after the peer
 // can already have answered it, as a real send stream may.
-function lateAcks(transport: MockTransport, ack?: { hold?: Promise<void> }) {
+function lateAcks(transport: MockTransport) {
 	const create = transport.createBidirectionalStream.bind(transport);
 	transport.createBidirectionalStream = async (options) => {
 		const stream = await create(options);
 		const inner = stream.writable.getWriter();
 		const writable = new WritableStream<Uint8Array>({
 			async write(chunk) {
-				const hold = ack?.hold;
 				await inner.write(chunk);
-				if (hold !== undefined) await hold;
 				await yieldNow();
 			},
 			close: () => inner.close(),
@@ -112,9 +107,12 @@ test.each(Object.values(Ietf.ALPN))("%s ends a subscription mid-update without a
 	const broadcastRoute = origin.route(path);
 	const broadcast = broadcastRoute.broadcast;
 	const video = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
-	// Keep the final update write in flight until the subscriber has decoded both answers.
-	// Otherwise its local close can cancel the reader before the second answer arrives.
+	const [client, server] = await session(protocol, origin);
+	// Let the subscriber send FIN as usual, but keep reading through the publisher's
+	// second REQUEST_OK. Cancelling the reader on local close would discard in-flight replies.
 	const drained = Promise.withResolvers<void>();
+	// A malformed response can close the session before the second decode.
+	void client.closed.then(() => drained.resolve());
 	let replies = 0;
 	const decode = RequestOk.decode;
 	const answers = spyOn(RequestOk, "decode").mockImplementation(async (...args) => {
@@ -122,24 +120,38 @@ test.each(Object.values(Ietf.ALPN))("%s ends a subscription mid-update without a
 		if (++replies === 2) drained.resolve();
 		return reply;
 	});
-	const ack: { hold?: Promise<void> } = {};
-	const [client, server] = await session(protocol, origin, ack);
+	const open = NativeSession.prototype.openBi;
+	const opened = spyOn(NativeSession.prototype, "openBi").mockImplementation(async function (
+		this: NativeSession,
+		options,
+	) {
+		const stream = await open.call(this, options);
+		if (this.client) {
+			const stop = stream.reader.stop.bind(stream.reader);
+			stream.reader.stop = (reason) => {
+				void drained.promise.then(() => stop(reason));
+			};
+		}
+		return stream;
+	});
 	try {
 		const remote = wireOf(client).consume(path);
 		const low = remote.track("video").subscribe(everyRange({}, { priority: LOW }));
 		await priority(video, LOW);
 		const high = remote.track("video").subscribe(everyRange({}, { priority: HIGH }));
 		await priority(video, HIGH);
-		ack.hold = drained.promise;
 		high.close();
 		await priority(video, LOW);
 		// The publisher has read the update and is answering it as the subscription ends.
 		low.close();
 		await drained.promise;
+		expect(replies).toBe(2);
 		while (video.subscription.peek() !== undefined) await video.subscription.changed();
 		expect(await settlesWithin(client.closed, clock)).toBe(false);
 		remote.close();
 	} finally {
+		drained.resolve();
+		opened.mockRestore();
 		answers.mockRestore();
 		yielding.mockRestore();
 		broadcast.close();
