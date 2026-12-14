@@ -756,11 +756,7 @@ impl Conn<Many> {
 	#[cold]
 	#[inline(never)]
 	pub(super) fn close_on(&mut self, path: PathId) {
-		if path != self.route.data_path
-			&& self.paths.get(path).is_some_and(Path::is_open)
-			&& self.sends_on(path)
-			&& self.cids.get(path).is_some_and(|cids| cids.remote.is_some())
-		{
+		if path != self.route.data_path && self.sends_on(path) {
 			self.switch_data_path(path);
 		}
 	}
@@ -937,7 +933,7 @@ impl Conn<Many> {
 		Path::new(data, Spaces::new(now), packet_number_filter, ManyPath::new(now))
 	}
 
-	/// Add path `id`, still validating, which gives up after three probe timeouts
+	/// Add path `id`, whose three probe timeouts start only once it can send
 	///
 	/// Its ID had one connection ID of this end's while unopened, which [`Self::issue_path_cids`]
 	/// asked for, or two while a rotation replaces it; it gets the rest the peer allows now (RFC
@@ -947,11 +943,8 @@ impl Conn<Many> {
 		let acks = &self.paths[self.paths.lowest()].spaces[SpaceId::Data].pending_acks;
 		path.spaces[SpaceId::Data].pending_acks.follow(acks);
 		self.ack_frequency.sync_controller(&mut path.data);
-		let pto = path.data.rtt.pto_base() + self.ack_frequency.max_ack_delay_for_pto();
-		path.timers.set(PathTimer::PathValidation, now.saturating_add(3 * pto));
 		self.paths.insert(id, path);
-		// It owes its challenge, or the response to the peer's
-		self.route.others_owe = true;
+		self.start_path(now, id);
 		let limit = self.peer_params.issue_cids_limit();
 		if let Some(cids) = self.cids.get_mut(id)
 			&& let more = cids.local.room(limit)
@@ -970,12 +963,26 @@ impl Conn<Many> {
 		while let Some(path) = next {
 			next = self.paths.after(path);
 			let p = &self.paths[path];
-			if p.route.lifecycle == (Lifecycle::Open { idle: Idle::Off }) {
+			if p.route.lifecycle == (Lifecycle::Open { idle: Idle::Off }) && self.sends_on(path) {
 				self.restart_path_idle(p.route.heard, path);
 			}
 		}
-		self.arm_keep_alive(Some(id));
 		self.report(id);
+	}
+
+	/// Called once at each prerequisite: insertion, handshake confirmation and first peer CID.
+	/// Only the last starts the clocks, so waiting consumes none of the validation window.
+	pub(super) fn start_path(&mut self, now: Instant, id: PathId) {
+		if !self.sends_on(id) {
+			return;
+		}
+		let path = &mut self.paths[id];
+		let pto = path.data.rtt.pto_base() + self.ack_frequency.max_ack_delay_for_pto();
+		path.timers.set(PathTimer::PathValidation, now.saturating_add(3 * pto));
+		path.route.heard = now;
+		self.route.others_owe = true;
+		self.reset_path_idle(now, id);
+		self.arm_keep_alive(Some(id));
 	}
 
 	/// Abandon `path` for `reason`, sending PATH_ABANDON with `code` on the data path
@@ -1283,6 +1290,7 @@ impl Conn<Many> {
 		self.route.pending.update(|pending| pending.cids_unblocked(id));
 		self.set_reset_token(id, frame.reset_token);
 		if self.paths.get(id).is_some_and(|p| p.is_open()) {
+			self.start_path(now, id);
 			self.rank_paths();
 		}
 		self.streams.waits.wake_transmit();
@@ -1296,7 +1304,7 @@ impl Conn<Many> {
 	/// opens.
 	#[inline]
 	pub(super) fn reset_path_idle(&mut self, now: Instant, path: PathId) {
-		if self.paths.len() > 1 {
+		if self.paths.len() > 1 && (path == PathId::ZERO || self.sends_on(path)) {
 			self.restart_path_idle(now, path);
 		}
 	}

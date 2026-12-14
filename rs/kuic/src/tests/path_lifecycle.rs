@@ -592,12 +592,39 @@ fn open_path_once_connected() {
 	assert_eq!(pair.server_conn_mut(server_ch).path_state(PathId(1)), Some(State::Live));
 }
 
-/// A path the client opens as soon as the server raises its path limit, before the server's
-/// connection ID for it arrives, asks for one only if the ID still has not arrived when it next
-/// sends: one that arrives first leaves it nothing to send for it
+/// Repeatedly losing HANDSHAKE_DONE must not spend the new path's validation window.
 #[test]
-fn open_path_before_its_connection_id() {
+fn open_path_delayed_confirmation() {
 	let _guard = subscribe();
+	let (mut pair, config) = pair(Some(2), Some(2));
+	pair.add_path(SECOND);
+	let server_addr = pair.server.addr;
+	let client_ch = pair.begin_connect(config);
+	pair.drive_client();
+	pair.drive_server();
+	let now = pair.time;
+	pair.client.receive_only(now, server_addr);
+	let open = to_server(&pair, SECOND);
+	let id = pair.client_conn_mut(client_ch).open_path(now, open).unwrap();
+	pair.to_client.loss = 1.0;
+	let end = now.saturating_add(Duration::from_secs(5));
+	while pair.time < end {
+		assert!(pair.step());
+	}
+	let server_ch = *pair.server.connections.keys().next().unwrap();
+	assert!(pair.server_conn_mut(server_ch).stats().frame_tx.handshake_done > 1);
+	let client = pair.client_conn_mut(client_ch);
+	assert!(peek(|waiter| client.poll_handshake_confirmed(waiter)).is_pending());
+	assert_eq!(client.path_state(id), Some(State::Validating));
+	assert_eq!(client.path_idle_at(id), None);
+	assert_eq!(client.keep_alive_at(id), None);
+	pair.to_client.loss = 0.0;
+	pair.drive();
+	assert_eq!(pair.client_conn_mut(client_ch).path_state(id), Some(State::Live));
+}
+
+/// Open path 2 after MAX_PATH_ID but before PATH_NEW_CONNECTION_ID.
+fn waiting_for_cid() -> (Pair, ConnectionHandle, ConnectionHandle) {
 	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
 	open_second(&mut pair, client_ch, server_ch);
 	pair.add_path(Local(2));
@@ -617,6 +644,33 @@ fn open_path_before_its_connection_id() {
 	let conn = pair.client_conn_mut(client_ch);
 	assert!(!conn.has_remote_cid(PathId(2)), "the IDs arrived with the limit");
 	assert_eq!(conn.open_path(now, open), Ok(PathId(2)));
+	(pair, client_ch, server_ch)
+}
+
+#[test]
+fn open_path_delayed_connection_id() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = waiting_for_cid();
+	// Let the client run its timers before delivering the server's queued IDs.
+	pair.time = pair.time.saturating_add(Duration::from_secs(5));
+	pair.client.drive_outgoing(pair.time);
+	let client = pair.client_conn_mut(client_ch);
+	let id = PathId(2);
+	assert_eq!(client.path_state(id), Some(State::Validating));
+	assert_eq!(client.path_idle_at(id), None);
+	assert_eq!(client.keep_alive_at(id), None);
+	pair.drive();
+	assert_eq!(pair.client_conn_mut(client_ch).path_state(id), Some(State::Live));
+	assert_eq!(pair.server_conn_mut(server_ch).path_state(id), Some(State::Live));
+}
+
+/// A path the client opens as soon as the server raises its path limit, before the server's
+/// connection ID for it arrives, asks for one only if the ID still has not arrived when it next
+/// sends: one that arrives first leaves it nothing to send for it
+#[test]
+fn open_path_before_its_connection_id() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = waiting_for_cid();
 	// The IDs arrive before the client sends again, as when its driver reads before it writes
 	let server_addr = pair.server.addr;
 	for _ in 0..100 {
@@ -2092,6 +2146,8 @@ fn handshake_done_wakes_a_path_waiting_on_confirmation() {
 	pair.client.receive_only(now, server_addr);
 	let client = pair.client_conn_mut(client_ch);
 	assert!(client.has_remote_cid(PathId(1)));
+	assert_eq!(client.path_idle_at(PathId(1)), None);
+	assert_eq!(client.keep_alive_at(PathId(1)), None);
 	while client.poll_transmit(&driver, now, 1, &mut buf).is_ready() {
 		buf.clear();
 	}

@@ -620,26 +620,29 @@ impl<R: Route> Conn<R> {
 			conn.drop_stale_frames();
 		}
 		let data = R::data_path(self);
-		// The data path can send: it is open, as the last open path is never abandoned and data
-		// moves off one that is, and is path 0 until the handshake is confirmed. The others go
-		// first while one may owe frames of its own.
+		// The other paths go first while one may owe frames of its own.
 		if self.paths.len() == 1 || !R::others_may_owe(self) {
 			debug_assert!(
 				self.owing_path(data, None).is_none(),
 				"a path owes frames nothing flagged"
 			);
+			// If the last usable path was abandoned, data may be waiting for a CID.
+			if data != R::ZERO && !self.sends_on(data) {
+				return None;
+			}
 			let transmit = self.transmit_on::<true>(now, data, max_datagrams, buf)?;
 			return Some((transmit, R::local_handle(self, data)));
 		}
 		self.transmit_paths(now, data, max_datagrams, buf)
 	}
 
-	/// Whether `path` may send: not once abandoned (RFC 10069 section 3.4), whose acknowledgements
-	/// ride the data path, nor, but for path 0, before the handshake is confirmed, so path 0 alone
-	/// carries the handshake's packets and only it has the handshake's packet number spaces to send
-	/// them in
+	/// Path 0 starts with a handshake CID. Other paths wait for both confirmation and a
+	/// destination CID. Abandoned paths acknowledge late packets over the data path.
 	fn sends_on(&self, path: R::Path) -> bool {
-		self.paths[path].is_open() && (path == R::ZERO || self.spaces[SpaceId::Handshake].crypto.is_none())
+		self.paths.get(path).is_some_and(Path::is_open)
+			&& (path == R::ZERO
+				|| (self.spaces[SpaceId::Handshake].crypto.is_none()
+					&& self.cids.get(path).is_some_and(|cids| cids.remote.is_some())))
 	}
 
 	/// [`Self::transmit`] on a connection holding several paths, out of line, so a connection on
@@ -680,10 +683,8 @@ impl<R: Route> Conn<R> {
 	/// The lowest path above `above`, or of all without it, besides `data`, that may send and owes
 	/// frames of its own
 	fn owing_path(&self, data: R::Path, above: Option<R::Path>) -> Option<R::Path> {
-		// Only path 0 sends before the handshake is confirmed (see `Self::sends_on`)
-		let confirmed = self.spaces[SpaceId::Handshake].crypto.is_none();
 		self.paths.find(above, |path, p| {
-			path != data && p.is_open() && (confirmed || path == R::ZERO) && p.owes_own_frames()
+			path != data && p.owes_own_frames() && self.sends_on(path)
 		})
 	}
 
@@ -765,7 +766,6 @@ impl<R: Route> Conn<R> {
 		{
 			return Some(probe);
 		}
-		// Nothing else goes out on a path without a connection ID of the peer's to send to
 		let dst_cid = self.cids[path].remote.as_ref()?.active();
 
 		// If we need to send a probe, make sure we have something to send.
@@ -3153,7 +3153,11 @@ impl<R: Route> Conn<R> {
 		};
 		let connection = self.heard;
 		let after = self.keep_alive_jitter.probe_after(interval);
-		let arm = |p: &mut Path<R>| {
+		let arm = |conn: &mut Self, path| {
+			if path != R::ZERO && !conn.sends_on(path) {
+				return;
+			}
+			let p = &mut conn.paths[path];
 			// A deadline too far out to represent never fires.
 			match p.route.heard(connection).checked_add(after).filter(|_| p.is_open()) {
 				Some(at) => p.timers.set(PathTimer::KeepAlive, at),
@@ -3161,8 +3165,14 @@ impl<R: Route> Conn<R> {
 			}
 		};
 		match heard {
-			Some(path) => arm(&mut self.paths[path]),
-			None => self.paths.for_each_mut(arm),
+			Some(path) => arm(self, path),
+			None => {
+				let mut next = Some(self.paths.lowest());
+				while let Some(path) = next {
+					arm(self, path);
+					next = self.paths.after(path);
+				}
+			}
 		}
 		match self.heard.checked_add(keep_alive::stale_after(interval)) {
 			Some(at) if !self.stale => self.timers.set(Timer::Stale, at),
@@ -4434,6 +4444,13 @@ impl<R: Route> Conn<R> {
 					}
 					if self.spaces[SpaceId::Handshake].crypto.is_some() {
 						self.discard_space(now, SpaceId::Handshake);
+						if let Some(conn) = R::many(self) {
+							let mut path = PathId::ZERO;
+							while let Some(id) = conn.paths.after(path) {
+								conn.start_path(now, id);
+								path = id;
+							}
+						}
 					}
 					self.streams.waits.confirmed();
 					// A path opened before now may send at last (`Self::sends_on`)
