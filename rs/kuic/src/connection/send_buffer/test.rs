@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::allocation::ALLOCATIONS;
 
 #[test]
 fn fragment_with_length() {
@@ -274,4 +275,34 @@ fn aggregate_unacked(buf: &SendBuffer) -> Vec<u8> {
 
 fn get(buf: &SendBuffer, offsets: Range<u64>) -> Vec<&[u8]> {
 	buf.get(offsets).collect()
+}
+
+#[test]
+fn in_order_ack_allocations() {
+	let mut buf = SendBuffer::new();
+	// Only the segment deque needs storage. Reserve it outside the measured lifecycle.
+	buf.unacked_segments.reserve(4);
+	let before = ALLOCATIONS.get();
+	for i in 0..4 {
+		buf.write(Bytes::from_static(b"abcd"));
+		assert_eq!(buf.poll_transmit(16).0, i * 4..i * 4 + 4);
+	}
+	for i in 0..4 {
+		buf.ack(i * 4..i * 4 + 4);
+		assert_eq!(buf.acked(), (i + 1) * 4);
+	}
+	assert_eq!(ALLOCATIONS.get() - before, 0);
+}
+
+#[test]
+fn partial_retransmits_reuse_the_tree() {
+	let mut buf = SendBuffer::new();
+	buf.write(Bytes::from_static(&[0; 96]));
+	assert_eq!(buf.poll_transmit(128).0, 0..96);
+	buf.retransmit(0..64);
+	buf.retransmit(80..96);
+	let before = ALLOCATIONS.get();
+	assert_eq!(buf.poll_transmit(16).0, 0..16);
+	assert_eq!(buf.poll_transmit(16).0, 16..31);
+	assert_eq!(ALLOCATIONS.get() - before, 0);
 }
