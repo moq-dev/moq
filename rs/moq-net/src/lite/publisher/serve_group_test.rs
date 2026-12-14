@@ -6886,6 +6886,30 @@ async fn held_drops_wait_for_the_feed_start() {
 }
 
 #[kio::test]
+async fn drops_alone_respect_each_ranges_feed_boundary() {
+	let mut track = track_producer("test");
+	track.received();
+	track.anchored();
+	track.request_start(Some(0)).unwrap();
+	track.start_resolved(5).unwrap();
+	track.report_largest(track::Position::group(9), false);
+	track.time_starts([(2, Some(2))]);
+	let (mut run, mut writer, log) = lite07_run_ranges(
+		&track,
+		&[
+			lite::Range::span(None, 0, None, None),
+			lite::Range::span(Some(2), 0, None, None),
+		],
+	);
+	track.drop_groups(5..7);
+	settle_run(&mut run, &mut writer).await;
+	assert_eq!(
+		starts(&responses(&mut writer, &log).await),
+		[(0, Some(5)), (1, Some(2))]
+	);
+}
+
+#[kio::test]
 async fn drops_alone_answer_an_updated_range() {
 	let track = track_producer("test");
 	let live = lite::Range {

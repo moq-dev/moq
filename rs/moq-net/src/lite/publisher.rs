@@ -6119,7 +6119,7 @@ impl TrackRun {
 		// A range reaching back to the oldest group, on a copy placing each range as its
 		// upstream answered it, starts where the copy's feed does, which it may not know yet.
 		let per_range = self.per_range(&kio::Waiter::noop());
-		let reaches = per_range && self.track.poll_start(&kio::Waiter::noop()).is_pending();
+		let feed = per_range.then(|| self.track.poll_start(&kio::Waiter::noop()));
 		let own = !per_range && self.track.reads_source(&kio::Waiter::noop());
 		let mut starts = Vec::new();
 		for ((id, asked), resolved) in asked.into_iter().zip(resolved) {
@@ -6129,7 +6129,15 @@ impl TrackRun {
 				// the groups it holds, before those the join is owed arrive.
 				Some(resolved) => match asked.joins {
 					true => (self.track.join_start(resolved.start, Duration::MAX), resolved.end),
-					false if reaches && !resolved.floored => continue,
+					false
+						if !resolved.floored
+							&& let Some(feed) = feed =>
+					{
+						match feed {
+							Poll::Ready(source) => (resolved.start.max(source.unwrap_or(start)), resolved.end),
+							Poll::Pending => continue,
+						}
+					}
 					// On the track's own publisher, at the keys the source names from where it
 					// starts, as a range an update adds starts (see [`Self::report_started`]).
 					false
@@ -6304,7 +6312,13 @@ impl TrackRun {
 	) -> Result<bool, Error> {
 		// An update may have replaced every initial range before the first answer.
 		let start = match self.ctx.version.has_ranges() {
-			true => self.starts(floor, ..).into_iter().filter_map(|(_, start)| start).min(),
+			true => {
+				let starts = self.starts(floor, ..);
+				// An unplaced range could start below every one answered now.
+				let partial = fallback.is_none() && starts.len() < self.answer.waiting();
+				let first = starts.into_iter().filter_map(|(_, start)| start).min();
+				first.map(|start| if partial { floor } else { start })
+			}
 			false => self.requested.start().map(|start| start.max(floor)),
 		};
 		let Some(start) = start.or(fallback) else {

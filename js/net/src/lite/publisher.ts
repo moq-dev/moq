@@ -1891,7 +1891,7 @@ export class Publisher {
 			const resolution = hooks.servingResolvedKeys(track, ids);
 			// A range reaching back to the oldest group, on a copy placing each range as its upstream
 			// answered it, starts where the copy's feed does, which it may not know yet.
-			const reaches = perRange() && hooks.sourceStart(track) === "pending";
+			const feed = perRange() ? hooks.sourceStart(track) : undefined;
 			for (const [index, id] of ids.entries()) {
 				const range = resolution[index];
 				// An update taken while an earlier start went out may have retired it.
@@ -1901,11 +1901,11 @@ export class Publisher {
 				// holds, before those the join is owed arrive. It moves delivery down to it. Any other
 				// range starts no earlier than delivery.
 				const ask = unstarted.get(id);
-				const joins = ask?.joins === true;
-				if (!joins && reaches && !range.floored) continue;
-				const start = joins
+				const source = !ask?.joins && !range.floored ? feed : undefined;
+				if (source === "pending") continue;
+				const start = ask?.joins
 					? hooks.joinStart(track, range.start, NO_MAX_DELAY)
-					: historyStart(ask, range, from);
+					: historyStart(ask, range, source ?? from);
 				yield { id, at: range.end === undefined || range.end > start ? start : undefined };
 			}
 		};
@@ -2036,10 +2036,13 @@ export class Publisher {
 			// A copy placing each range upstream can vouch for history below its feed.
 			const base = perRange() ? floor : (source ?? floor);
 			let from: bigint | undefined;
+			let waiting = unstarted.size;
 			for (const { at } of starts(base, largest)) {
+				waiting--;
 				if (at !== undefined) from = min(from ?? at, at);
 			}
-			return from;
+			// An unplaced range could start below every one answered now.
+			return from !== undefined && waiting > 0 ? base : from;
 		};
 
 		// Lite-07: whether a range still unanswered waits on this copy's upstream to place it, which
