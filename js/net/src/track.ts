@@ -1337,6 +1337,23 @@ function sameCoverage(a: Coverage, b: Coverage): boolean {
 // A run of the drop set and the pool tick it outlives the idle window at.
 interface Born extends Run {
 	expires: number;
+	stale: boolean;
+}
+
+const MAX_FINAL_RUNS = 1024;
+
+// Keep the highest keys in each class independently, even when a low replay splits a run.
+// Both indexes are sorted, but refreshing part of a verdict can split only its expiry.
+function excessDrops(runs: readonly (DropRun | Born)[]): Run[] {
+	const excess: Run[] = [];
+	let finals = MAX_FINAL_RUNS;
+	let hints = MAX_RUNS;
+	for (let i = runs.length - 1; i >= 0; i--) {
+		const run = runs[i];
+		const stale = "expires" in run ? run.stale : run.maxAge !== undefined;
+		if ((stale ? --hints : --finals) < 0) excess.push(run);
+	}
+	return excess.reverse();
 }
 
 // Whether `a` and `b` give a key up alike, however each was folded in.
@@ -1652,7 +1669,7 @@ export class Producer {
 	#account: cache.Track<CachedGroup>;
 	// The pool tick past which each run of the drop set outlives the pool's idle window, as of when
 	// it was last given up; empty when the pool has no idle window. See `#setDrops`.
-	#dropsBorn = new Runs<Born>((a, b) => a.expires === b.expires);
+	#dropsBorn = new Runs<Born>((a, b) => a.expires === b.expires && a.stale === b.stale);
 	// At most the lowest tick in `#dropsBorn`, so an idle scan finds nothing to forget without
 	// walking it.
 	#dropsOldest?: number;
@@ -1904,10 +1921,35 @@ export class Producer {
 			// run is forgotten no sooner than the window after it was given up.
 			const quarter = Math.max(1, Math.floor(window / 4));
 			const expires = (Math.floor(pool.now() / quarter) + 1) * quarter + window;
-			this.#dropsBorn.set(start, end, { start, end, expires });
+			this.#dropsBorn.set(start, end, { start, end, expires, stale: hole.maxAge !== undefined });
 			this.#dropsOldest = Math.min(this.#dropsOldest ?? expires, expires);
 		}
+		this.#trimDrops();
 		this.#account.dropsChanged();
+	}
+
+	// Only received copies can ask upstream again. Local skips may pin a cached group or end.
+	#trimDrops(): void {
+		if (!this.#wire) return;
+		if (this.#state.drops.size > MAX_FINAL_RUNS) this.#forgetDrops(excessDrops(this.#state.drops.all));
+		if (this.#dropsBorn.size > MAX_FINAL_RUNS) this.#forgetDrops(excessDrops(this.#dropsBorn.all));
+	}
+
+	#forgetDrops(ranges: readonly Run[]): void {
+		if (!ranges.length) return;
+		// Read before the drop set forgets which keys were skipped.
+		const forgotten = ranges.map((run) => ({
+			...run,
+			skipped: this.#proven
+				? this.#state.drops
+						.overlapping(run.start, run.end)
+						.filter((held) => held.reason === "skip")
+						.map((held) => ({ start: max(held.start, run.start), end: min(held.end, run.end) }))
+				: [],
+		}));
+		this.#state.drops.clear(ranges);
+		this.#dropsBorn.clear(ranges);
+		this.#forgot(forgotten);
 	}
 
 	// Forget the runs given up longer than the pool's idle window before tick `now`; walks the set
@@ -1920,19 +1962,9 @@ export class Producer {
 			.map(({ start, end }) => ({ start, end: min(end, kept) }));
 		// In one pass: runs given up in the same quarter of the window expire together.
 		if (expired.length > 0) {
-			// Read before the drop set forgets which keys were skipped.
-			const forgotten = expired.map((run) => ({
-				...run,
-				skipped: this.#proven
-					? this.#state.drops
-							.overlapping(run.start, run.end)
-							.filter((held) => held.reason === "skip")
-							.map((held) => ({ start: max(held.start, run.start), end: min(held.end, run.end) }))
-					: [],
-			}));
-			this.#state.drops.clear(expired);
-			this.#dropsBorn.clear(expired);
-			this.#forgot(forgotten);
+			this.#forgetDrops(expired);
+			// Expiring the middle of a verdict can leave two runs.
+			this.#trimDrops();
 		}
 		this.#dropsOldest = undefined;
 		for (const run of this.#dropsBorn.all) {
