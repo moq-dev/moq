@@ -1823,10 +1823,9 @@ pub(crate) fn to_msf<E: CatalogExt>(catalog: &Catalog<E>, base: &moq_net::Path) 
 
 /// Convert the base media sections of a hang catalog into MSF tracks.
 ///
-/// MSF names a track by its absolute namespace and wire name. An unresolvable reference, one
-/// a reader would take as the catalog itself ([`names_catalog`](crate::catalog::msf::names_catalog)),
-/// is refused instead of advertising the track on the catalog's broadcast. A later rendition with
-/// the same identity replaces the earlier one.
+/// MSF names a track by its absolute namespace and wire name. Refuse references that current
+/// or older readers would mistake for the catalog broadcast, including shorter suffixes.
+/// A later rendition with the same identity replaces the earlier one.
 fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) -> moq_msf::Catalog<E> {
 	let mut tracks = Vec::new();
 	let reference = |id: &str, config: &dyn Reference| {
@@ -1844,7 +1843,7 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 					// Older readers also treat shorter suffixes as self. Remove once moq-mux and @moq/watch ship.
 					|| super::msf::names_catalog(base, &target)
 				{
-					tracing::error!(rendition = id, %rel, %base, "MSF readers would take this namespace as the catalog's own");
+					tracing::error!(rendition = id, %rel, %base, "some MSF readers would take this namespace as the catalog's own");
 					return None;
 				} else {
 					Some(target.to_string())

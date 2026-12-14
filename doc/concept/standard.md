@@ -149,14 +149,12 @@ The MoQ Streaming Format is a catalog, playing the role HLS playlists and SDP
 do elsewhere. It overlaps with the [hang catalog](/concept/hang) and the two
 will likely converge. The tools track draft-01 and hide the version on the
 wire, so draft-00 catalogs still decode and init data always arrives inline.
-Cross-broadcast renditions keep their MSF namespace when converted to hang;
-a gateway publishing them as MSF resolves the relative reference against the
-catalog broadcast's path, including the empty root path. MSF namespaces are
-absolute while each side sees paths under its own connection root, so a
-namespace matching the catalog's path on its trailing segments is read as the
-catalog's own broadcast. That keeps draft catalogs, which repeat the publisher's
-namespace on every track, playing from any root. A reference to a different
-broadcast resolves only when both sides share a root.
+Omit `namespace` for tracks on the catalog's own broadcast, especially when
+a relay adds a prefix. Readers also recognize an exact match or a namespace
+ending in the full nonempty catalog path on segment boundaries. They resolve
+other namespaces from their connection root. For example, `composition` on
+a catalog at `composition/composition` names the parent. Gateways still omit
+such renditions when publishing MSF because older readers play them as local tracks.
 
 ## LOC
 
