@@ -9,7 +9,7 @@ import { Estimator, type Order } from "../order.ts";
 import { Slot } from "../publication.ts";
 import { hardwareReliable } from "../support/video.ts";
 import type { Capture } from "./capture.ts";
-import { type Probe, probeConfig, probeEncoder } from "./probe.ts";
+import { H264, type Probe, probeConfig, probeEncoder } from "./probe.ts";
 import { type EncodeOptions, Quantizer, type Scale } from "./quantizer.ts";
 import { normalizeSource, type Source } from "./types.ts";
 
@@ -930,9 +930,7 @@ export class Encoder {
 
 			// H.264
 			// Almost always has hardware encoding and decoding.
-			"avc1.640028",
-			"avc1.4D401F",
-			"avc1.42E01E",
+			...H264,
 
 			// AV1
 			// One day will get moved higher up the list, but hardware decoding is rare.
@@ -951,9 +949,7 @@ export class Encoder {
 		const SOFTWARE_CODECS = [
 			// Now try software encoding for simple enough codecs.
 			// H.264
-			"avc1.640028", // High
-			"avc1.4D401F", // Main
-			"avc1.42E01E", // Baseline
+			...H264,
 
 			// VP8
 			"vp8",

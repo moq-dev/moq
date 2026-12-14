@@ -20,7 +20,7 @@ function sample(codec: string, preference: HardwareAcceleration): Promise<boolea
 		result = detect(codec, preference).catch(() => {
 			// A busy encoder can fail to open. Let a later report try again.
 			cache.delete(key);
-			return false;
+			return undefined;
 		});
 		cache.set(key, result);
 	}
@@ -51,9 +51,21 @@ async function detect(codec: string, hardwareAcceleration: HardwareAcceleration)
 	}
 }
 
-/** Probe the browser's software and hardware support for a video codec. */
-export async function probe(codec: string): Promise<Codec> {
-	const software = !codec.startsWith("av01") && (await sample(codec, "prefer-software")) === true;
-	const hardware = hardwareReliable() ? await sample(codec, "prefer-hardware") : undefined;
+// Firefox can reorder High and Main frames in software while Baseline works.
+async function supported(codecs: string[], preference: HardwareAcceleration): Promise<boolean | undefined> {
+	let unknown = false;
+	for (const codec of codecs) {
+		if (preference === "prefer-software" && codec.startsWith("av01")) continue;
+		const result = await sample(codec, preference);
+		if (result) return true;
+		if (result === undefined) unknown = true;
+	}
+	return unknown ? undefined : false;
+}
+
+/** Probe each acceleration preference until a usable profile is found. */
+export async function probe(...codecs: string[]): Promise<Codec> {
+	const software = (await supported(codecs, "prefer-software")) === true;
+	const hardware = hardwareReliable() ? await supported(codecs, "prefer-hardware") : undefined;
 	return { hardware, software };
 }

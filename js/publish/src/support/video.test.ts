@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { H264 } from "../video/probe.ts";
 import { probe } from "./video.ts";
 
 const encoder = Object.getOwnPropertyDescriptor(globalThis, "VideoEncoder");
@@ -18,6 +19,7 @@ class Encoder {
 
 	#output: VideoEncoderInit["output"];
 	#codec = "";
+	#reorders = false;
 
 	constructor(init: VideoEncoderInit) {
 		this.#output = init.output;
@@ -26,6 +28,9 @@ class Encoder {
 	configure(config: VideoEncoderConfig) {
 		Encoder.configs.push(config);
 		this.#codec = config.codec;
+		this.#reorders =
+			config.hardwareAcceleration === "prefer-software" &&
+			(config.codec === "avc1.640028" || config.codec === "avc1.4D401F");
 	}
 
 	encode() {}
@@ -34,14 +39,13 @@ class Encoder {
 	async flush() {
 		// A two-byte HEVC NAL with a length prefix despite the Annex B request.
 		const bytes = new Uint8Array([0, 0, 0, this.#codec.startsWith("hev1") ? 2 : 1, 0x26, 1]);
-		this.#output(
-			{
-				timestamp: 0,
-				byteLength: bytes.length,
-				copyTo: (dest: Uint8Array) => dest.set(bytes),
-			} as EncodedVideoChunk,
-			{ decoderConfig: { codec: this.#codec } },
-		);
+		const chunk = {
+			timestamp: 0,
+			byteLength: bytes.length,
+			copyTo: (dest: Uint8Array) => dest.set(bytes),
+		} as EncodedVideoChunk;
+		this.#output(chunk, { decoderConfig: { codec: this.#codec } });
+		if (this.#reorders) this.#output(chunk);
 	}
 }
 
@@ -90,5 +94,15 @@ test("length-prefixed HEVC is refused and each preference is probed only once", 
 	expect(Encoder.configs).toMatchObject([
 		{ hardwareAcceleration: "prefer-software", hevc: { format: "annexb" } },
 		{ hardwareAcceleration: "prefer-hardware", hevc: { format: "annexb" } },
+	]);
+});
+
+test("H.264 falls through to Baseline only for the preference that reorders", async () => {
+	expect(await probe(...H264)).toEqual({ software: true, hardware: true });
+	expect(Encoder.configs.map(({ codec, hardwareAcceleration }) => [codec, hardwareAcceleration])).toEqual([
+		["avc1.640028", "prefer-software"],
+		["avc1.4D401F", "prefer-software"],
+		["avc1.42E01E", "prefer-software"],
+		["avc1.640028", "prefer-hardware"],
 	]);
 });

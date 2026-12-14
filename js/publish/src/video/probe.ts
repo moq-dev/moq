@@ -1,6 +1,9 @@
 import type { Effect } from "@moq/signals";
 import { codecKey, probeScale, type Scale } from "./quantizer.ts";
 
+/** H.264 profiles in publisher preference order, from High through Main to Baseline. */
+export const H264 = ["avc1.640028", "avc1.4D401F", "avc1.42E01E"] as const;
+
 /** A configuration validated against actual encoder output. */
 export type Probe = {
 	// The config the browser accepted and encoded a probe frame with. Its bitrate is the ceiling,
@@ -50,7 +53,7 @@ export async function probeEncoder(
 	const quantizer = await probeQuantizer(config, effect);
 	if (!quantizer) return;
 	const { scale } = quantizer;
-	if (scale) config.bitrateMode = "quantizer";
+	if (scale) config = { ...config, bitrateMode: "quantizer" };
 
 	let reported: string | undefined;
 	let reordered = false;
