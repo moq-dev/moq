@@ -96,7 +96,10 @@ impl Queue {
 /// [park](Self::park) and schedule one alarm for the returned instant, if any.
 /// Have the waiter enqueue another turn to update the alarm. When the alarm
 /// rings, call [fire](Self::fire), process woken tasks and park again.
-/// Clones share the queue.
+/// Round alarms up to the host's timer resolution. Clones share the queue.
+///
+/// Requires a host that implements std's clocks, such as WASI with
+/// `clock_time_get`. Bare `wasm32-unknown-unknown` lacks those clocks.
 #[derive(Clone)]
 pub struct LiveDeadlines {
 	queue: Deadlines,

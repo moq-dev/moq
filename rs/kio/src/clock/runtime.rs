@@ -276,8 +276,8 @@ pub fn host_time() {
 /// Fails a test that waits on, or reads the wall time of, the host clock, each switched on by
 /// its own variable in the environment.
 ///
-/// Only the host backend waits in real time; paused tokio, the simulator, a
-/// [`Manual`](crate::clock::Manual) clock, and a [`Deadlines`](crate::clock::Deadlines)
+/// Live deadlines always use host time, even on paused tokio. Paused tokio's own timers,
+/// the simulator, a [`Manual`](crate::clock::Manual) clock, and a [`Deadlines`](crate::clock::Deadlines)
 /// queue all move only when told. A watchdog that its future beats never fires, so
 /// only waits that ran out count: a negative proof, a settle sleep, a real interval.
 /// A wall read counts whenever it reaches the host's wall clock, since it then moves with the

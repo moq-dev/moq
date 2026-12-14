@@ -33,6 +33,7 @@ enum Source {
 impl Clock {
 	/// Capture the ambient clock, in the order [`now`](crate::clock::now) picks it.
 	///
+	/// [`LiveDeadlines`](crate::clock::LiveDeadlines) always captures the host clock.
 	/// An entered [`Deadlines`](crate::clock::Deadlines) queue with its own wall time is the
 	/// capture. Any other is a view of the clock it is advanced from, so the capture is that clock:
 	/// the installed or simulated one, else the host's.

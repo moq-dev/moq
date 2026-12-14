@@ -21,7 +21,7 @@
 //! Without either backend, creating a host timer panics. With `KIO_DENY_HOST_TIMERS=1` in the
 //! environment, a host timer that waits exits the process, so a test that waits on
 //! real time fails every run; with `KIO_DENY_HOST_WALL=1`, so does reading [`wall`] or [`origin`]
-//! where it resolves to the host's wall clock (an unpaused runtime, a plain thread, or a
+//! where it resolves to the host's wall clock (an unpaused runtime, a plain thread, [`LiveDeadlines`], or a
 //! [`Deadlines`] queue with neither its own wall time nor an installed clock). One that needs real time calls [`host_time`].
 //!
 //! The `manual` feature adds `Manual::install`, which makes a [`Manual`] clock
