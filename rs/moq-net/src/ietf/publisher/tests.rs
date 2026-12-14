@@ -262,6 +262,56 @@ async fn a_declared_zero_chain_is_not_advertised_back() {
 	announced.assert_next_wait();
 }
 
+#[kio::test]
+async fn revoking_a_counted_namespace_during_ok_flush_resets_the_request() {
+	let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+	let _cam = origin.announce("private-cam", crate::origin::RouteInfo::new()).unwrap();
+	settle().await;
+	let writes = kio::Producer::new(false);
+	let session = SinkSession::gated_bi(writes.consume());
+	let log = session.log.clone();
+	let setup = peer::PeerSetup::default();
+	setup.set(peer::Peer {
+		active_count: true,
+		..Default::default()
+	});
+	let auth = crate::auth::Link::new(false);
+	let handle = auth.handle();
+	handle.authorize(&crate::auth::Grant::all());
+	let transport = crate::driver::Transport::new(session);
+	let stream = Stream::open(&transport, Version::Draft18).await.unwrap();
+	let publisher = Publisher::new(
+		crate::clock::sim(),
+		transport,
+		origin.consume(),
+		Control::new(false),
+		crate::NodeId::TEST_PEER,
+		setup,
+		Version::Draft18,
+	)
+	.with_auth(auth.clone());
+	let msg = ietf::SubscribeNamespace {
+		authorization_token: None,
+		request_id: RequestId(1),
+		namespace: crate::Path::empty(),
+		hidden: false,
+	};
+	let mut run = std::pin::pin!(publisher.run_subscribe_namespace_stream(stream, msg));
+	assert!(futures::poll!(run.as_mut()).is_pending());
+	handle.authorize(&crate::auth::Grant::default());
+	*writes.write().ok().unwrap() = true;
+	assert!(futures::poll!(run.as_mut()).is_ready());
+	assert_eq!(log.resets().len(), 1);
+	let bytes = log.writes.lock().unwrap();
+	let mut dec = crate::coding::Decoder::new(&bytes, Version::Draft18.into());
+	assert_eq!(dec.varint().unwrap(), ietf::RequestOk::ID);
+	assert_eq!(
+		ietf::RequestOk::decode(&mut dec, Version::Draft18).unwrap().active,
+		Some(1)
+	);
+	assert!(dec.is_empty(), "the revoked name must not follow the OK");
+}
+
 /// MoQ Active Count: the OK counts exactly the NAMESPACE messages that follow it,
 /// so a route this peer is never told about is not counted either. Counting one would
 /// leave the peer waiting on a message that never comes.

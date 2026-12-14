@@ -5700,13 +5700,20 @@ enum NamespaceWork {
 	Sync(crate::Path),
 }
 
+/// The grant and routes used to compute NAMESPACE_COUNT before flushing REQUEST_OK.
+struct CountedNamespaces {
+	permit: crate::auth::Permit,
+	epoch: u64,
+	routes: Vec<crate::announce::Announce>,
+}
+
 /// Forward origin (un)announces to the peer until the loop ends, leaving a token still being
 /// verified in the [`Namespaces`] it runs over: [`NamespaceLoop`]'s body.
 struct ForwardNamespaces {
 	announced: crate::origin::Routes,
 	prefix: crate::Path,
 	/// The routes counted before the loop started, applied ahead of any change.
-	initial: Vec<crate::announce::Announce>,
+	initial: Option<CountedNamespaces>,
 	finished: bool,
 	/// Registered on the first poll, as the loop starts.
 	withdrawing: Option<crate::session::Withdrawing>,
@@ -5750,7 +5757,7 @@ impl ForwardNamespaces {
 		publisher: &Publisher,
 		announced: crate::origin::Routes,
 		prefix: crate::Path,
-		initial: Vec<crate::announce::Announce>,
+		initial: Option<CountedNamespaces>,
 	) -> Self {
 		Self {
 			announced,
@@ -5782,11 +5789,26 @@ impl ForwardNamespaces {
 				}
 				ForwardState::Setup => {
 					ready!(publisher.peer_setup.poll_get(waiter));
-					(ns.permit, ns.epoch) = publisher.permit_now(ns.gate.as_ref());
-					self.work = std::mem::take(&mut self.initial)
-						.into_iter()
-						.map(|update| NamespaceWork::Apply(update, true))
-						.collect();
+					if let Some(initial) = self.initial.take() {
+						// A wider grant is a live update after the counted batch. Keep its old
+						// epoch so poll_event reconciles even the routes we skipped.
+						ns.permit = initial.permit;
+						ns.epoch = initial.epoch;
+						for update in initial.routes {
+							let path = self.prefix.rejoin(&update.prefix);
+							if ns.permitted(&path)
+								&& !publisher.permit_now(ns.gate.as_ref()).0.matches(path.as_str())
+								&& publisher.select(&update.route, &ns.peer).wanted()
+							{
+								// Skipping a counted name would leave the peer waiting forever.
+								return Poll::Ready(Err(Error::Stream(StreamError::Unauthorized)));
+							}
+							// Counted names always ride this request inline.
+							publisher.apply_update(ns, &self.prefix, update, true)?;
+						}
+					} else {
+						(ns.permit, ns.epoch) = publisher.permit_now(ns.gate.as_ref());
+					}
 					self.state = ForwardState::Run;
 				}
 				ForwardState::Run => {
@@ -6070,7 +6092,7 @@ impl NamespaceLoop {
 		announced: crate::origin::Routes,
 		prefix: crate::Path,
 		ns: Namespaces,
-		initial: Vec<crate::announce::Announce>,
+		initial: Option<CountedNamespaces>,
 	) -> Self {
 		Self {
 			ns,
@@ -6132,7 +6154,7 @@ impl PublishNamespaces {
 			.discovery(!hidden || self.publisher.origin.includes_hidden());
 
 		let ns = Namespaces::new(peer, Target::Requests);
-		let run = NamespaceLoop::new(&self.publisher, origin.routes(), crate::Path::empty(), ns, Vec::new());
+		let run = NamespaceLoop::new(&self.publisher, origin.routes(), crate::Path::empty(), ns, None);
 		self.run.insert(run).poll(waiter, &self.publisher)
 	}
 }
@@ -6175,7 +6197,7 @@ struct Acknowledged {
 	peer: cluster::Peer,
 	hidden: bool,
 	announced: crate::origin::Routes,
-	initial: Vec<crate::announce::Announce>,
+	initial: Option<CountedNamespaces>,
 }
 
 enum NamespaceServeState {
@@ -6190,7 +6212,7 @@ enum NamespaceServeState {
 		hidden: bool,
 		// Boxed: the routes cursor dwarfs every other state.
 		announced: Box<crate::origin::Routes>,
-		initial: Vec<crate::announce::Announce>,
+		initial: Option<CountedNamespaces>,
 		/// Taken once buffered.
 		ok: Option<ietf::RequestOk>,
 	},
@@ -6261,9 +6283,9 @@ impl NamespaceOpen {
 	/// MoQ Active Count: take what is advertised now, so the OK can say how many NAMESPACE
 	/// messages carry it. They go out first, ahead of any change.
 	fn count(&mut self, peer: cluster::Peer, hidden: bool, mut announced: crate::origin::Routes) {
-		let (permit, _) = self.publisher.permit_now(Some(&self.gate));
-		let initial = Publisher::snapshot(&mut announced);
-		let count = initial
+		let (permit, epoch) = self.publisher.permit_now(Some(&self.gate));
+		let routes = Publisher::snapshot(&mut announced);
+		let count = routes
 			.iter()
 			.filter(|update| permit.matches(self.prefix.rejoin(&update.prefix).as_str()))
 			.filter(|update| self.publisher.select(&update.route, &peer).wanted())
@@ -6272,7 +6294,7 @@ impl NamespaceOpen {
 			peer,
 			hidden,
 			announced: Box::new(announced),
-			initial,
+			initial: Some(CountedNamespaces { permit, epoch, routes }),
 			ok: Some(ietf::RequestOk {
 				largest: None,
 				active: Some(count as u64),
@@ -6342,7 +6364,7 @@ impl NamespaceOpen {
 								peer,
 								hidden,
 								announced: Box::new(announced),
-								initial: Vec::new(),
+								initial: None,
 								ok: Some(ietf::RequestOk {
 									largest: None,
 									active: None,
