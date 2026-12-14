@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod test;
+
 use moq_net::frame::Frame;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -740,10 +743,13 @@ impl Publish {
 		{
 			return Err(moq_mux::Error::IdentityChanged(name.to_string()).into());
 		}
-		broadcast.video.insert(name.to_string(), config.clone());
-		let mut catalog = broadcast.catalog.modify(None)?;
-		catalog.video.renditions.insert(name.to_string(), config);
-		catalog.commit()?;
+		broadcast.catalog.mutate(
+			|catalog| {
+				catalog.video.renditions.insert(name.to_string(), config.clone());
+			},
+			None,
+		)?;
+		broadcast.video.insert(name.to_string(), config);
 		Ok(())
 	}
 
@@ -761,10 +767,13 @@ impl Publish {
 		{
 			return Err(moq_mux::Error::IdentityChanged(name.to_string()).into());
 		}
-		broadcast.audio.insert(name.to_string(), config.clone());
-		let mut catalog = broadcast.catalog.modify(None)?;
-		catalog.audio.renditions.insert(name.to_string(), config);
-		catalog.commit()?;
+		broadcast.catalog.mutate(
+			|catalog| {
+				catalog.audio.renditions.insert(name.to_string(), config.clone());
+			},
+			None,
+		)?;
+		broadcast.audio.insert(name.to_string(), config);
 		Ok(())
 	}
 

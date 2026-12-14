@@ -332,7 +332,7 @@ fn owner_key<C: 'static>(name: &str) -> (std::any::TypeId, String) {
 /// A live `Reserved` counts as one reserver; a [`Rendition`](super::Rendition) holds its own
 /// `Reserved` clone until it's fulfilled (or dropped), so an unresolved rendition keeps the gate
 /// shut too. See [`Reserved`](super::Reserved).
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 enum Gate {
 	/// Nothing ever reserved: an incremental producer publishes as it goes.
 	#[default]
@@ -789,8 +789,8 @@ impl<E: CatalogExt> Producer<E> {
 	/// on return the result is published, a no-op if the closure changed nothing. Independent owners
 	/// can each edit only their own sections, so they compose instead of clobbering one another.
 	///
-	/// This is [`modify`](Self::modify) opened at `timestamp` and committed for you; take the guard
-	/// to hold the lock across several edits, or to reach a [`Guard`] method like
+	/// On error the edit is discarded before releasing the lock. Use [`modify`](Self::modify)
+	/// to keep a failed edit for repair, or to reach a [`Guard`] method like
 	/// [`set_section`](Guard::set_section).
 	pub fn mutate(
 		&mut self,
@@ -799,7 +799,24 @@ impl<E: CatalogExt> Producer<E> {
 	) -> crate::Result<()> {
 		let mut guard = self.modify(timestamp)?;
 		f(&mut guard);
-		guard.commit()
+		let state = &guard.state;
+		let before = (state.clock.clone(), state.anchored, state.gate);
+		guard.hold = Some(kio::hold());
+		guard
+			.publish()
+			.and_then(|()| {
+				// A reservation can defer emission and its validation. Refuse invalid
+				// renditions while the caller can still correct this edit.
+				if matches!(guard.state.gate, Gate::Buffering { .. }) {
+					guard.check_renditions()?;
+				}
+				Ok(())
+			})
+			.inspect_err(|_| {
+				guard.restore();
+				let state = &mut *guard.state;
+				(state.clock, state.anchored, state.gate) = before;
+			})
 	}
 
 	/// Get mutable access to the catalog, publishing it after any changes stamped at `timestamp`.
@@ -1491,6 +1508,13 @@ impl<E: CatalogExt> Guard<'_, E> {
 		}
 	}
 
+	/// Discard an edit before releasing the catalog lock.
+	fn restore(&mut self) {
+		if let Undo::Saved(before) = std::mem::replace(&mut self.undo, Undo::Internal) {
+			self.state.catalog = *before;
+		}
+	}
+
 	/// Update the MSFTS track in the same revision as its Hang passthrough entry.
 	pub(crate) fn mpeg2ts(&mut self, track: Option<moq_msf::Track>) {
 		self.state.msf.mpeg2ts = track;
@@ -1760,9 +1784,7 @@ impl<E: CatalogExt> Drop for Guard<'_, E> {
 		if std::thread::panicking() && !self.unwinding {
 			// The edit may be half done: publish nothing, and put back a caller's edit so the next
 			// publish doesn't carry it either.
-			if let Undo::Saved(before) = std::mem::replace(&mut self.undo, Undo::Internal) {
-				self.state.catalog = *before;
-			}
+			self.restore();
 			return;
 		}
 		if let Err(err) = self.publish() {
@@ -2839,27 +2861,33 @@ mod test {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 
-		let result = catalog.mutate(
-			|catalog| {
-				catalog.video.renditions.insert(
-					"main".to_string(),
-					hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8),
-				);
-				catalog.audio.renditions.insert(
-					"main".to_string(),
-					hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2),
-				);
-			},
-			catalog.next_timestamp(),
-		);
-		assert!(matches!(
-			result,
-			Err(crate::Error::Hang(hang::Error::DuplicateRendition(id))) if id == "main"
-		));
-		assert!(
-			catalog.tracks().hang_track.largest().is_none(),
-			"the refused catalog reached the wire"
-		);
+		for buffered in [false, true] {
+			let reservation = buffered.then(|| catalog.reserve());
+			let before = catalog.snapshot();
+			let result = catalog.mutate(
+				|catalog| {
+					catalog.video.renditions.insert(
+						"main".to_string(),
+						hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8),
+					);
+					catalog.audio.renditions.insert(
+						"main".to_string(),
+						hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2),
+					);
+				},
+				catalog.next_timestamp(),
+			);
+			assert!(matches!(
+				result,
+				Err(crate::Error::Hang(hang::Error::DuplicateRendition(id))) if id == "main"
+			));
+			assert!(
+				catalog.tracks().hang_track.largest().is_none(),
+				"the refused catalog reached the wire"
+			);
+			assert_eq!(catalog.snapshot(), before);
+			drop(reservation);
+		}
 	}
 
 	#[test]
