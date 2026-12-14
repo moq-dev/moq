@@ -41,7 +41,29 @@ pub(crate) struct Dial {
 	signed: Option<Vec<Token>>,
 }
 
+#[cfg(any(feature = "async", test))]
+impl Dial {
+	pub(crate) fn extras(&self) -> Option<Vec<Token>> {
+		let mut extras = dedup(self.signed.as_ref()?);
+		extras.retain(|token| Some(token.as_str()) != self.connection.as_deref());
+		Some(extras)
+	}
+}
+
 impl Tokens {
+	/// Once a signer owns the set, only a dial can replace it.
+	#[cfg(any(feature = "async", test))]
+	pub(crate) fn drive(&self) {
+		let mut state = self.handle.state.lock();
+		let configured = state.configured.as_mut().expect("built by Tokens::new");
+		configured.driven = true;
+		let held = std::mem::take(&mut configured.held);
+		let retiring = std::mem::take(&mut configured.retiring);
+		for (_, id) in held.into_iter().chain(retiring) {
+			state.withdraw(id);
+		}
+	}
+
 	/// Present `tokens` on the sessions of a new [`handle`](Self::handle).
 	pub fn new(tokens: Vec<Token>) -> Self {
 		let handle = Handle::new();
@@ -59,13 +81,15 @@ impl Tokens {
 	}
 
 	/// Replace every token, reaching the live session at once and every later dial.
+	/// With [per-dial signing](crate::Reconnect::with_dials) this does nothing. Each dial
+	/// supplies its own tokens, observed through [`answered`](Self::answered) and [`watch`](Self::watch).
 	///
 	/// On moq-transport the first is also what each new request carries, and every live
 	/// subscription and SUBSCRIBE_NAMESPACE is updated with it, unless the dial's URL brought
 	/// its own credential.
 	pub fn set(&self, tokens: Vec<Token>) {
 		let mut state = self.handle.state.lock();
-		if state.replace(tokens) {
+		if !state.configured.as_ref().expect("built by Tokens::new").driven && state.replace(tokens) {
 			state.carry();
 			state.hold();
 		}
@@ -150,15 +174,20 @@ impl Tokens {
 		let mut state = self.handle.state.lock();
 		// The verdict so far belongs to the set being replaced, so it is recorded first.
 		state.record();
-		if let Some(tokens) = &dial.signed {
-			state.replace(tokens.clone());
-		}
 		let configured = state.configured.as_mut().expect("built by Tokens::new");
+		if let Some(tokens) = &dial.signed {
+			// Even repeated values are new presentations on a different session.
+			configured.tokens.clone_from(tokens);
+			configured.fresh = dedup(tokens);
+			configured.answer = None;
+		}
 		configured.dialed = Some(dial.connection.clone());
 		configured.session = None;
 		configured.kept = None;
 		configured.unsupported = false;
-		state.hold();
+		if dial.signed.is_none() {
+			state.hold();
+		}
 	}
 
 	/// The session the latest [`commit`](Self::commit)ted dial built on [`handle`](Self::handle), once it
@@ -189,7 +218,7 @@ impl Tokens {
 
 	/// The peer refused the latest [`commit`](Self::commit)ted dial with `err` before it built a
 	/// session, such as with HTTP 401, which answers the connection credential it carried.
-	#[cfg(feature = "async")]
+	#[cfg(any(feature = "async", test))]
 	pub(crate) fn refused(&self, err: Error) {
 		let mut state = self.handle.state.lock();
 		state.configured.as_mut().expect("built by Tokens::new").session = Some(Connected::Refused(err));
@@ -201,6 +230,7 @@ impl Tokens {
 /// a session records reaches them under the same lock.
 #[derive(Default)]
 pub(super) struct Configured {
+	driven: bool,
 	tokens: Vec<Token>,
 	/// The latest dial's connection credential, never also held in band. `None` before the
 	/// first dial.
@@ -278,8 +308,23 @@ impl Configured {
 		self.credential(state).or_else(|| self.kept.clone())
 	}
 
+	/// Look only on the bound session, even while another session holds the same bytes.
+	fn extra<'a>(&self, state: &'a State, token: &Token) -> Option<&'a super::Slot> {
+		let link = match self.session.as_ref()? {
+			Connected::Slot { link, .. } | Connected::Accepted { link } => state.links.get(link)?,
+			Connected::Refused(_) => return None,
+		};
+		link.slots.get(link.extras.get(token.as_str().as_bytes())?)
+	}
+
 	/// Where the peer stands on `token`, for [`Tokens::watch`].
 	fn status(&self, state: &State, token: &Token) -> TokenStatus {
+		if let Some(slot) = self.extra(state, token) {
+			return TokenStatus {
+				verdict: slot.verdict.clone().or_else(|| slot.phase.ended().cloned().map(Err)),
+				grant: slot.phase.grant().cloned(),
+			};
+		}
 		let find = |list: &[(Token, u64)]| list.iter().find(|(held, _)| held == token).map(|(_, id)| *id);
 		let dialed = self.dialed.as_ref().and_then(|dialed| dialed.as_deref()) == Some(token.as_str());
 		if let Some(id) = find(&self.held) {
@@ -313,6 +358,9 @@ impl Configured {
 
 	/// The peer's verdict on a token the set newly presented, `None` while it has none.
 	fn verdict(&self, state: &State, token: &Token) -> Option<Result<()>> {
+		if let Some(slot) = self.extra(state, token) {
+			return slot.verdict.clone().or_else(|| slot.phase.ended().cloned().map(Err));
+		}
 		if let Some((_, id)) = self.held.iter().find(|(held, _)| held == token) {
 			return match state.tokens.get(id)?.answered.clone()? {
 				Ok(Answer::Granted) => Some(Ok(())),
@@ -426,6 +474,12 @@ impl State {
 			return;
 		}
 		let answer = configured.answer(self);
+		// Keep every signed token in the check until all have answered: a revocation
+		// before the last answer still refuses the set.
+		if configured.driven {
+			self.configured.as_mut().expect("checked configured").answer = answer;
+			return;
+		}
 		let granted: Vec<Token> = configured
 			.fresh
 			.iter()

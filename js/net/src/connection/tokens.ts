@@ -143,13 +143,13 @@ interface Entry {
  * @internal
  */
 export class Held {
-	#handle: Handle;
+	#handle: Pick<Handle, "present">;
 	#credential: Presentation;
 	#entries = new Map<string, Entry>();
 	#retiring: [string, Entry][] = [];
 	#changed = new Signal(0);
 
-	constructor(handle: Handle, credential: Presentation) {
+	constructor(handle: Pick<Handle, "present">, credential: Presentation) {
 		this.#handle = handle;
 		this.#credential = credential;
 	}
@@ -281,9 +281,16 @@ export class Held {
 // The tokens each auth handle holds, so a handle shared across reconnects holds them once
 // and a reconnecting wrapper can update them.
 const held = new WeakMap<Handle, Held>();
+const signed = new WeakMap<Session, Held>();
 
 /** Present `tokens` on `connection`, beside the credential its dial carried. @internal */
-export function hold(connection: Session, credential: Presentation, tokens: readonly string[]): Held {
+export function hold(connection: Session, credential: Presentation, tokens: readonly string[], isolated = false): Held {
+	if (isolated) {
+		const local = new Held(wireOf(connection).auth, credential);
+		local.update(tokens);
+		signed.set(connection, local);
+		return local;
+	}
 	const existing = held.get(connection.auth);
 	if (existing) {
 		existing.dialed(credential, tokens);
@@ -297,7 +304,7 @@ export function hold(connection: Session, credential: Presentation, tokens: read
 
 /** The tokens `connection` holds, if it was dialed with any. @internal */
 export function heldOf(connection: Session): Held | undefined {
-	return held.get(connection.auth);
+	return signed.get(connection) ?? held.get(connection.auth);
 }
 
 /** The latest dial's session, whose own answer to the connection credential counts. */
@@ -322,7 +329,7 @@ interface Connected {
  * @internal
  */
 export class Verdict {
-	#source: Getter<readonly string[]>;
+	#source?: Getter<readonly string[]>;
 	#tokens: readonly string[];
 	// The tokens the latest set newly presented whose verdict is not yet known.
 	#fresh: string[];
@@ -345,9 +352,9 @@ export class Verdict {
 	// Stops watching the latest session's credential.
 	#unwatch?: () => void;
 
-	constructor(source: Getter<readonly string[]>, handle: Handle) {
+	constructor(source: Getter<readonly string[]> | undefined, handle: Handle) {
 		this.#source = source;
-		this.#tokens = source.peek();
+		this.#tokens = source?.peek() ?? [];
 		this.#fresh = [...new Set(this.#tokens)];
 		this.#stops.push(
 			ending(handle).subscribe((err) => {
@@ -378,7 +385,16 @@ export class Verdict {
 		this.#dialed = undefined;
 		this.#connected = undefined;
 		this.#refused = undefined;
+		if (!this.#source) this.#held = undefined;
 		this.#release();
+		this.#notify();
+	}
+
+	/** Each signed set needs a fresh verdict, even when the signer repeats a token. */
+	signed(tokens: readonly string[]): void {
+		this.#tokens = tokens;
+		this.#fresh = [...new Set(tokens)];
+		this.#latched = undefined;
 		this.#notify();
 	}
 
@@ -397,13 +413,18 @@ export class Verdict {
 		this.#record();
 		this.#release();
 		const held = heldOf(session);
-		if (held && held !== this.#held) this.#stops.push(held.changed.subscribe(() => this.#notify()));
+		if (held && this.#source && held !== this.#held) this.#stops.push(held.changed.subscribe(() => this.#notify()));
 		this.#held = held;
 		this.#dialed = held?.connection;
 		const auth = wireOf(session).auth;
 		const connected: Connected = { credential: auth.credential, grant: auth.credentialGrant };
 		this.#connected = connected;
-		this.#unwatch = connected.credential.subscribe(() => this.#notify());
+		const stop = connected.credential.subscribe(() => this.#notify());
+		const stopExtras = this.#source ? undefined : held?.changed.subscribe(() => this.#notify());
+		this.#unwatch = () => {
+			stop();
+			stopExtras?.();
+		};
 		void session.closed.then((end) => {
 			// The close is the answer of a session still unanswered: the loop redials with the same credential.
 			connected.closed = end ?? new Error("the session closed before the peer accepted its credential");
@@ -456,6 +477,7 @@ export class Verdict {
 
 	/** Take the tokens the source holds now, before an effect would have. */
 	#sync(): void {
+		if (!this.#source) return;
 		const tokens = this.#source.peek();
 		if (tokens === this.#tokens || sameTokens(tokens, this.#tokens)) return;
 		const kept = new Set(this.#tokens);

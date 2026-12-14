@@ -300,3 +300,68 @@ test("a closed connection ends its dials, and a dial it abandoned is never hande
 	dials.close();
 	expect(await clock.drive(dials.next())).toBeUndefined();
 });
+
+for (const url of [URL_, new URL("?jwt=relay", URL_)]) {
+	test(`signed extras stay on their own session across GOAWAY (${url.search})`, async () => {
+		using clock = manual();
+		const served = relay();
+		const dials = new Dials();
+		const reload = new Reload({ url, websocket: { enabled: false }, tokens: dials, backoff: BACKOFF });
+		try {
+			for (const name of ["one", "two"]) {
+				const dial = await clock.drive(dials.next());
+				dial?.present([name, `extra-${name}`]);
+				await clock.drive(
+					waitFor(
+						reload.established,
+						(session) => session !== undefined && served.length === (name === "one" ? 1 : 2),
+					),
+				);
+				await clock.drive(reload.answered());
+				expect(reload.watch(`extra-${name}`).peek().grant).toEqual(GRANT);
+				reload.tokens.set(["ignored"]);
+				if (name === "one") {
+					const first = served[0];
+					if (!first) throw new Error("no first dial");
+					await clock.drive(goaway(first.server));
+				}
+			}
+			expect(served.map((session) => session.inband)).toEqual(
+				["one", "two"].map((name) => (url.search ? [name, `extra-${name}`] : [`extra-${name}`])),
+			);
+			expect(reload.watch("extra-one").peek().grant).toBeUndefined();
+		} finally {
+			reload.close();
+			dials.close();
+		}
+	});
+}
+
+test("a failed handover leaves the predecessor's signed extras alone", async () => {
+	using clock = manual();
+	const served = relay();
+	const dials = new Dials();
+	const reload = new Reload({ url: URL_, websocket: { enabled: false }, tokens: dials, backoff: BACKOFF });
+	try {
+		(await clock.drive(dials.next()))?.present(["first", "old"]);
+		await clock.drive(waitFor(reload.status, (status) => status === "connected"));
+		await clock.drive(reload.answered());
+		const first = served[0];
+		if (!first) throw new Error("no first dial");
+		const transport = globalThis.WebTransport;
+		globalThis.WebTransport = function Unreachable() {
+			throw new Error("unreachable");
+		} as unknown as typeof WebTransport;
+		await clock.drive(goaway(first.server));
+		(await clock.drive(dials.next()))?.present(["failed", "unused"]);
+		const retry = await clock.drive(dials.next());
+		globalThis.WebTransport = transport;
+		retry?.present(["retry", "new"]);
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined && served.length === 2));
+		await clock.drive(reload.answered());
+		expect(served.map((session) => session.inband)).toEqual([["old"], ["new"]]);
+	} finally {
+		reload.close();
+		dials.close();
+	}
+});

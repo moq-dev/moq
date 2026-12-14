@@ -119,7 +119,7 @@ class Presented {
 	readonly token: Uint8Array;
 	/** The session's own credential, presented at setup on this session alone. */
 	readonly setup: boolean;
-	/** The handle's token this presents, or undefined for the session's own credential. */
+	/** The token this presents, or undefined for the session's own credential. */
 	readonly owner?: Token;
 
 	#grant?: Grant;
@@ -165,7 +165,7 @@ export interface Pending extends Credential {
 	readonly inband: boolean;
 }
 
-/** A token the application added to a {@link Handle}, presented on every session of it. */
+/** A token shared by a handle, or a signed extra owned by one session. */
 class Token implements Pending {
 	readonly grant = new Signal<Grant | undefined>(undefined);
 	readonly answered: Promise<void>;
@@ -175,14 +175,14 @@ class Token implements Pending {
 	ended = false;
 	inband = false;
 
-	#state: HandleState;
+	readonly state?: HandleState;
 	#closed = new Once<Error | null>();
 	#answer!: () => void;
 	#refuse!: (err: Error) => void;
 
-	constructor(bytes: Uint8Array, state: HandleState) {
+	constructor(bytes: Uint8Array, state?: HandleState) {
 		this.bytes = bytes;
-		this.#state = state;
+		this.state = state;
 		this.answered = new Promise((resolve, reject) => {
 			this.#answer = resolve;
 			this.#refuse = reject;
@@ -213,11 +213,13 @@ class Token implements Pending {
 	}
 
 	get held(): boolean {
-		return this.#state.sessions.some((session) => session.grantOf(this) !== undefined);
+		return this.state
+			? this.state.sessions.some((session) => session.grantOf(this) !== undefined)
+			: !!this.grant.peek();
 	}
 
 	close() {
-		this.#state.withdraw(this);
+		this.state?.withdraw(this);
 	}
 }
 
@@ -815,6 +817,15 @@ export class AuthSession {
 		return this.#wire !== undefined;
 	}
 
+	/** Present a signed extra only here. Its lifetime ends with this session. */
+	present(value: string): Pending {
+		if (!this.#wire) throw new Unsupported();
+		if (!this.active) throw new StreamError(StreamCode.GoingAway);
+		const token = new Token(new TextEncoder().encode(value));
+		this.#present(this.#wire, new Presented(token.bytes, false, token));
+		return token;
+	}
+
 	/** The handle's `token` grant on this session. */
 	grantOf(token: Token): Grant | undefined {
 		return this.#byToken.get(token)?.grant;
@@ -992,6 +1003,7 @@ export class AuthSession {
 		this.#closed = true;
 		for (const presented of [...this.#presented]) {
 			presented.ended = true;
+			if (presented.owner && !presented.owner.state) presented.owner.end(err);
 			this.#answer(presented, true);
 			this.#grant(presented, undefined);
 			presented.retry?.abort();
@@ -1091,7 +1103,7 @@ export class AuthSession {
 				// arrives, so it keeps the grant for the session's close to end instead. Before any reply, a reset is a peer that predates AUTH.
 				if (
 					answered &&
-					(this.#state.own || presented.setup) &&
+					(this.#state.own || !presented.owner?.state) &&
 					!presented.withdrawn &&
 					!presented.ended &&
 					wire.gone(err)
@@ -1185,7 +1197,8 @@ export class AuthSession {
 			!presented.withdrawn &&
 			!superseded &&
 			(this.#state.own || isVerdict(refused, granted, result));
-		if (owner && settled) this.#state.verdict(owner, result);
+		if (owner && !owner.state) owner.end(result);
+		else if (owner && settled) this.#state.verdict(owner, result);
 		// Closed before the union shrinks, so the scope never reads it as a revocation.
 		if (closed) this.close();
 		this.#recompute();
@@ -1234,6 +1247,7 @@ export class AuthSession {
 	/** Set `presented`'s grant, counting it into the union in place of the one it held. */
 	#grant(presented: Presented, grant: Grant | undefined) {
 		if (presented.regrant(this.#tally, grant)) this.#dirty = true;
+		if (presented.owner && !presented.owner.state) presented.owner.grant.set(grant);
 	}
 
 	// Re-derives the union only once the grants changed what it covers, or on the first reply.

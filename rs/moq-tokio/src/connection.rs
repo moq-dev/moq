@@ -1806,7 +1806,8 @@ impl Connection {
 	/// The tokens every dial of this connection presents, seeded from
 	/// [`Credentials::Tokens`](crate::client::Credentials::Tokens) and empty otherwise. Set new ones before the old
 	/// ones expire, and read the peer's answer from them. With
-	/// [`Credentials::Dials`](crate::client::Credentials::Dials), each dial's answer replaces them, so set none yourself.
+	/// [`Credentials::Dials`](crate::client::Credentials::Dials), each dial supplies its own tokens
+	/// and [`set`](moq_net::auth::Tokens::set) does nothing.
 	pub fn tokens(&self) -> moq_net::auth::Tokens {
 		self.tokens.clone()
 	}
