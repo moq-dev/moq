@@ -225,10 +225,10 @@ module bench '^bench/' \
 # The CARLA demo's simulator worker and launchers. Its player is a JS
 # package, so that module covers it. Both Python demos type-check against the
 # in-tree moq wrapper, so its changes run them too.
-module carla '^(demo/carla/sim/|demo/justfile$|py/moq-rs/)' \
+module carla '^(demo/carla/sim/|demo/python/|demo/justfile$|py/moq-rs/)' \
     tools='uv'
 # The self-hosted Voice AI demo worker and launchers.
-module voice '^(demo/justfile$|demo/voice/|py/moq-rs/)' \
+module voice '^(demo/python/|demo/justfile$|demo/voice/|py/moq-rs/)' \
     tools='uv'
 # The CARLA demo's GPU bridge, a Cargo workspace of its own. It also matches
 # rs/, narrowed after the tool check to the crates it path-depends on, so their
