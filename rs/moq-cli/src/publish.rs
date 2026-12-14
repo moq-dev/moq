@@ -752,9 +752,7 @@ async fn capture(
 	// broadcast + catalog. Both stamp frames on the catalog's
 	// advertised clock, so HLS/DASH wall times match the mapping on
 	// the wire. In demand mode, video captures only while
-	// subscribed and audio retains raw PCM until then. Both run on this task rather
-	// than a spawn: on macOS the audio future holds ObjC handles
-	// across an await, so it is `!Send`.
+	// subscribed and audio retains raw PCM until then.
 	// Built on the heap: see `crate::boxed`.
 	let mut video_fut = crate::boxed(|| {
 		let broadcast = broadcast.clone();

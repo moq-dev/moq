@@ -805,7 +805,7 @@ mod tests {
 
 	#[cfg(target_os = "macos")]
 	#[tokio::test]
-	async fn dropping_on_another_thread_closes_the_camera() {
+	async fn drops_an_unstarted_session_on_another_thread() {
 		let (chan, session, guard) = wire("handoff");
 		drop(session);
 		std::thread::spawn(move || drop(guard)).join().unwrap();

@@ -1374,7 +1374,6 @@ mod tests {
 
 				let (opens, rx) = tokio::sync::mpsc::unbounded_channel();
 				let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-				// Each test runs on a `LocalSet` to support iOS capture.
 				let mut capturing = catalog.clone();
 				let task = tokio::task::spawn_local(async move {
 					let mut source = Opens(rx);
@@ -2155,7 +2154,7 @@ mod tests {
 			}
 		}
 
-		/// Run `test` on a `LocalSet`, since capture streams are `!Send` on iOS.
+		/// Run the test and its locally spawned capture tasks together.
 		///
 		/// Off Apple, encoding waits on an OS thread, so a blocking task keeps Tokio from
 		/// auto-advancing the paused clock to a timer deadline while that thread answers.
