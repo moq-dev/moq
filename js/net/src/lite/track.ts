@@ -151,7 +151,7 @@ export class TrackInfo {
 
 	static async #decode(r: Reader, version: Version): Promise<TrackInfo> {
 		const priority = fromWire(await r.u8());
-		if (hasGroupOrder(version)) await r.bool();
+		if (hasGroupOrder(version)) await r.u8();
 		const encoded = await r.u62();
 		const legacy = version === Version.DRAFT_05 || version === Version.DRAFT_06;
 		const age = legacy

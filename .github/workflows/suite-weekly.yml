@@ -606,6 +606,14 @@ jobs:
         run: nix develop .#rs --command just rs fuzz ${{ matrix.target }} -- -max_total_time=${{ matrix.seconds || 300 }} -timeout=10
       - name: Minimize corpus
         run: nix develop .#rs --command just rs fuzz --minimize ${{ matrix.target }}
+      - name: Replay minimized wire corpus in js/net
+        if: contains(fromJSON('["lite","ietf","announce","path","varint"]'), matrix.target)
+        env:
+          TARGET: ${{ matrix.target }}
+          CORPUS: ${{ steps.corpus.outputs.path }}
+        run: |
+          nix develop .#rs --command just js install frozen
+          nix develop .#rs --command just rs fuzz-corpus "$TARGET" "$CORPUS"
       - name: Save corpus
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

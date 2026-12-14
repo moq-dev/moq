@@ -29,6 +29,7 @@ import {
 	hasRanges,
 	hasRefresh,
 	hasSkip,
+	hasTrackStream,
 	resolvesStart,
 	Version,
 } from "./version.ts";
@@ -1095,7 +1096,7 @@ export class LiveRanges {
 
 /** Step over the retired `Ordered` byte on a version whose layout still has it. */
 async function skipGroupOrder(r: Reader, version: Version) {
-	if (hasGroupOrder(version)) await r.bool();
+	if (hasGroupOrder(version)) await r.u8();
 }
 
 /** Write the retired `Ordered` byte as 0, keeping a deployed version's field offsets. */
@@ -1255,8 +1256,7 @@ export class SubscribeUpdate {
 		switch (version) {
 			case Version.DRAFT_01:
 			case Version.DRAFT_02:
-				await w.u8(toWire(this.priority));
-				break;
+				throw new Error("SUBSCRIBE_UPDATE requires lite-03 or newer");
 			default:
 				// Lite-07 carries a priority and order per range instead.
 				if (!hasRanges(version)) {
@@ -1297,7 +1297,7 @@ export class SubscribeUpdate {
 		switch (version) {
 			case Version.DRAFT_01:
 			case Version.DRAFT_02:
-				return new SubscribeUpdate({ priority: fromWire(await r.u8()), maxDelay: null });
+				throw new ProtocolViolation("SUBSCRIBE_UPDATE requires lite-03 or newer");
 			default: {
 				// Lite-07 carries a priority and order per range, which the publisher reads off the live
 				// ranges once it applies the edit.
@@ -1646,6 +1646,7 @@ export class SubscribeStart {
 	}
 
 	static async decode(r: Reader, version: Version): Promise<SubscribeStart> {
+		if (!hasTrackStream(version)) throw new ProtocolViolation("SUBSCRIBE_START requires lite-05 or newer");
 		return Message.decode(r, async (r) => {
 			if (!hasRanges(version)) return new SubscribeStart({ id: 0n, start: await r.u62(), largest: "unknown" });
 			const id = await r.u62();
@@ -1688,7 +1689,8 @@ export class SubscribeEnd {
 		});
 	}
 
-	static async decode(r: Reader, _version: Version): Promise<SubscribeEnd> {
+	static async decode(r: Reader, version: Version): Promise<SubscribeEnd> {
+		if (!hasTrackStream(version)) throw new ProtocolViolation("SUBSCRIBE_END requires lite-05 or newer");
 		return Message.decode(r, async (r) => new SubscribeEnd(await r.u62()));
 	}
 }
@@ -1743,6 +1745,8 @@ export class SubscribeDrop {
 	}
 
 	static async decode(r: Reader, version: Version): Promise<SubscribeDrop> {
+		if (version === Version.DRAFT_01 || version === Version.DRAFT_02)
+			throw new ProtocolViolation("SUBSCRIBE_DROP requires lite-03 or newer");
 		return Message.decode(r, async (r) => {
 			const { start, end } = await decodeGroups(r, version);
 			if (!hasSkip(version)) await r.u62();

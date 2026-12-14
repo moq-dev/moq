@@ -614,6 +614,17 @@ audio-devices:
 # Needs nightly and cargo-fuzz; CI replays the corpus on stable through each
 # crate's own tests instead. See fuzz/Cargo.toml and the README in each rs/<crate>/fuzz/.
 
+# Compare a moq-net wire corpus with js/net after `just js install frozen`.
+[positional-arguments]
+fuzz-corpus target dir:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export MOQ_CORPUS
+    MOQ_CORPUS=$(mktemp)
+    trap 'rm -f "$MOQ_CORPUS"' EXIT
+    cargo run --locked --manifest-path rs/moq-net/Cargo.toml --features _fuzz --example fuzz-corpus -- "$1" "$2" > "$MOQ_CORPUS"
+    bun test ./js/net/src/lite/corpus.test.ts
+
 # Fuzz a target in fuzz/fuzz_targets/<crate>/ by name: `just rs fuzz lite -- -max_total_time=300`.
 # `just rs fuzz --minimize lite` shrinks its corpus instead.
 [positional-arguments]

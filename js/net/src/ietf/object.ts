@@ -664,6 +664,22 @@ export type FetchedObject =
 
 /** Decode the next object on a fetch stream, extracting Timestamp Tie when present. */
 export function decodeFetchObject(c: Cursor): FetchedObject {
+	const header = decodeFetchHeader(c);
+	if (header.kind !== "object") return header;
+	const tie = header.properties === undefined ? undefined : c.exact(header.properties, decodeObjectProperties).tie;
+	// A fetch stream carries no Object Status: a zero length is simply an empty object.
+	const length = c.u53();
+	const payload = decodePayload(c, length);
+	const { group, subgroup, subgroupId, object, priority } = header;
+	return { kind: "object", group, subgroup, subgroupId, object, priority, tie, payload, size: length };
+}
+
+/** Decode through the optional property length, before the properties and payload. @internal */
+export function decodeFetchHeader(
+	c: Cursor,
+):
+	| Exclude<FetchedObject, { kind: "object" }>
+	| (Omit<Extract<FetchedObject, { kind: "object" }>, "size" | "payload" | "tie"> & { properties?: number }) {
 	// Any 62-bit value is a legal field, so an unknown one is a violation, not a decode failure.
 	const wide = c.varint();
 	if (wide.hi !== 0 || wide.lo >= FETCH_NAMED) {
@@ -704,17 +720,13 @@ export function decodeFetchObject(c: Cursor): FetchedObject {
 	const object = flags & FETCH_OBJECT_ID ? c.u53() : undefined;
 	const priority = flags & FETCH_PRIORITY ? c.u8() : undefined;
 
-	let tie: bigint | undefined;
+	let properties: number | undefined;
 	if (flags & FETCH_PROPERTIES) {
 		const length = c.u53();
 		if (length > MAX_OBJECT_EXTENSIONS) {
 			throw new StreamError(StreamCode.MalformedTrack, { message: "object extensions exceed 64 KiB" });
 		}
-		tie = c.exact(length, decodeObjectProperties).tie;
+		properties = length;
 	}
-
-	// A fetch stream carries no Object Status: a zero length is simply an empty object.
-	const length = c.u53();
-	const payload = decodePayload(c, length);
-	return { kind: "object", group, subgroup, subgroupId, object, priority, tie, payload, size: length };
+	return { kind: "object", group, subgroup, subgroupId, object, priority, properties };
 }
