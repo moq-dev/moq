@@ -826,15 +826,11 @@ impl StreamsState {
 	// route inlined as its only caller, which the many-path route's second call moves out of line
 	#[inline(always)]
 	pub(crate) fn observe_credit(&mut self, now: Instant, closed: bool) {
-		if !self.admission.is_idle() && !closed && self.admission.settle(now) {
-			self.distribute();
-			// Credit handed on by expiry gets a full turn of its own.
-			self.admission.settle(now);
-		}
 		// The usual case: a clear episode stays clear, and nothing is held without a holder of a
 		// spent window
 		let spent = !closed && self.window_max_data <= self.data_recvd;
-		if self.send_stalls.episode == Episode::Clear
+		if self.admission.is_idle()
+			&& self.send_stalls.episode == Episode::Clear
 			&& self.holds.since.is_none()
 			&& (!spent || self.holds.by.is_none())
 		{
@@ -847,6 +843,11 @@ impl StreamsState {
 	// function, `receive_lease_counted::read/streams_1[packets_2]` runs 0.12% more instructions;
 	// `#[inline(never)]` here saved under 0.1%, so the compiler keeps the choice)
 	fn accrue_credit(&mut self, now: Instant, closed: bool) {
+		if !closed && self.admission.settle(now) {
+			self.distribute();
+			// Credit handed on by expiry gets a full turn of its own.
+			self.admission.settle(now);
+		}
 		let waiting = !closed && self.data_sent == self.max_data && self.admission.any_blocked();
 		let stalls = &mut self.send_stalls;
 		if let Episode::Since(since) = stalls.episode {
@@ -1418,8 +1419,11 @@ impl StreamsState {
 
 	/// Application calls can create a grant outside the driver, even without queuing a transmit.
 	pub(super) fn pass_credit(&mut self) {
+		if self.admission.is_empty() {
+			return;
+		}
 		let armed = self.grant_deadline().is_some();
-		self.distribute();
+		self.grant_waiting();
 		if !armed && self.grant_deadline().is_some() {
 			self.waits.wake_timer();
 		}
