@@ -3200,7 +3200,7 @@ async fn check_group_start(mut live: Live, frame: impl Fn(u64, bool) -> crate::c
 		let traf = super::first_traf(&fragment.data);
 		let start = traf.tfdt.unwrap().base_media_decode_time;
 		assert_eq!(start, pts.max(end));
-		let offset = traf.trun[0].samples[0].cts.unwrap_or_default();
+		let offset = traf.trun[0].samples.iter().next().unwrap().cts.unwrap_or_default();
 		assert_eq!(i128::from(start) + i128::from(offset), i128::from(pts));
 		end = start
 			+ traf.trun[0]
