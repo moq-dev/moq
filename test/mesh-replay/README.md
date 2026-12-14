@@ -112,7 +112,8 @@ At startup and after every event, each live relay must see the broadcasts of
 active publishers on every other reachable live relay. Only links dialed by the
 current builds count. A new-build dialer marks routes learned from an `upstream`
 peer. The mark travels through ordinary peers and prevents onward export to
-another upstream. An unmarked alternate path can still make a source reachable.
+another upstream. Each relay exports only its cheapest route, preferring an
+unmarked route on a tie. An unpriced link costs one.
 
 - **unrouted** means an expected broadcast is missing from the relay's announcements
   or the relay never answers. This includes broadcasts outside the `--follow` subset.

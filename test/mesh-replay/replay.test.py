@@ -725,6 +725,25 @@ class EventTest(unittest.TestCase):
         replay.Run.run_event(run, {"kind": "roll", "to": "new", "relays": ["a"], "times": 2})
         self.assertEqual(rolls, [("new", " (1/2)"), ("new", " (2/2)")])
 
+    def test_only_selected_routes_propagate_to_upstream_peers(self):
+        direct = replay.Link("b", "a", 2, True, {}, cost_build="new")
+        mesh = replay.Mesh(
+            "detour",
+            list("abcd"),
+            [
+                direct,
+                replay.Link("b", "d", None, True, {}),
+                replay.Link("a", "c", None, False, {}),
+                replay.Link("c", "b", None, False, {}),
+            ],
+        )
+        on = dict.fromkeys(mesh.relays, "new")
+        # At equal cost b prefers the unmarked route via c and can export it to d.
+        self.assertEqual(mesh.reachable("a", on), set("abcd"))
+        direct.cost_build = "old"
+        # Now b prefers the cheaper direct route, which it cannot export to d.
+        self.assertEqual(mesh.reachable("a", on), set("abc"))
+
     def test_upstream_mark_travels_across_peers_but_an_unmarked_detour_can_restore_visibility(self):
         mesh = replay.Mesh(
             "chain",

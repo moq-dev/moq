@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import heapq
 import json
 import os
 import re
@@ -99,24 +100,30 @@ class Mesh:
 
     def reachable(self, source: str, on: dict[str, str]) -> set[str]:
         """Where a source can announce through live relays on their current builds."""
-        # As in kixel_net::route::Here::arrive and Offer::onward, a dialer marks routes
-        # learned from upstream and cannot send a marked route to an upstream. A detour
-        # can reach the same relay unmarked and thus expose more destinations.
-        seen = {(source, False)}
-        frontier = [(source, False)]
-        while frontier:
-            relay, marked = frontier.pop()
+        # kixel_net::route::relay::order ranks settled routes by cost, then prefers
+        # unmarked. Every link costs at least one, so the first offer popped for a
+        # relay wins. Only that offer propagates (offer_for), even across a detour.
+        reached = set()
+        offers = [(0, False, source)]
+        while offers:
+            cost, marked, relay = heapq.heappop(offers)
+            if relay in reached:
+                continue
+            reached.add(relay)
             for link in self.links:
-                if not link.touches(relay) or link.other(relay) not in on or not link.dialed_on(on[link.dial]):
+                if not link.touches(relay) or link.other(relay) not in on:
                     continue
-                upstream = link.upstream and on[link.dial] == "new"
+                build = on[link.dial]
+                if not link.dialed_on(build):
+                    continue
+                # The dialer marks imports from upstream and withholds marked exports.
+                upstream = link.upstream and build == "new"
                 if marked and upstream and relay == link.dial:
                     continue
-                step = (link.other(relay), marked or (upstream and relay == link.accept))
-                if step not in seen:
-                    seen.add(step)
-                    frontier.append(step)
-        return {relay for relay, _ in seen}
+                price = cost + (link.cost_on(build) or 1)
+                imported = marked or (upstream and relay == link.accept)
+                heapq.heappush(offers, (price, imported, link.other(relay)))
+        return reached
 
     def builds(self) -> list[str | None]:
         """The builds whose graphs differ: old and new when a link names one, else just None."""
@@ -1471,8 +1478,8 @@ COLUMNS = (
 NOTE = (
     "Quiet is how long after the fault ended until the later of the last route or announce message "
     "and every dialed link's return, once those links were up and nothing more moved for the script's quiet window, "
-    "and Fed until every reader whose relay shows its live broadcast, or whose follow holds it "
-    "online, read a group sent after the fault; `-` never settled. Message counts are "
+    "and Fed until every expected route was visible and every expected follow had read a group "
+    "produced since restoration without stalling. A dash means it never settled. Message counts are "
     "summed over every relay's sent side. Link bytes are every UDP payload byte the links' shapers "
     "received either way while up, dropped datagrams too, QUIC's framing and retransmissions included, so "
     "the media readers pull through the event too. Route counts "
