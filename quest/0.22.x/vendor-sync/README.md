@@ -66,6 +66,30 @@ moq-audio's NetEq time stretch port, once part of the WebRTC child, was
 replaced by a stretch written from its published description. kongest's Cubic came from
 quinn and stays with the quinn child.
 
+The WebRTC child completed 2026-12-14 ([moq-dev/moq#11790](https://github.com/moq-dev/moq/pull/11790)).
+Its Goal is for kongest's GoogCC to carry every applicable upstream fix with
+its test. Start at `992bc4b5de` in `rs/kongest/src/gcc/mod.rs`. Clone
+`https://webrtc.googlesource.com/src` (Gitiles history needs a login) and diff
+`modules/congestion_controller/goog_cc`, `api/transport`, `api/units`,
+`modules/pacing` and `modules/remote_bitrate_estimator`. Preserve per-send ALR
+rounding, the 1 Mbit/s start and restarted probe clusters unless upstream
+fixes their causes. Check whether the [uplink bake-off](/quest/0.24/quic-realtime.md)
+kept GoogCC before re-creating this child. No WebRTC audio code remains.
+
+Since `556f7eec27`, ported packet-feedback startup pacing (`58a1c6d24a`).
+The remaining changes and the [Chrome security notices](https://chromereleases.googleblog.com/)
+showed no other applicable fix:
+
+- `15e289eca6`, `b693d56705` already hold. `received_with_send_info` excludes
+  ambiguous times before delay, probe and RTT estimation. `f2a0a603e9` and
+  `aca54d3c4d` handle same-SSRC retransmissions. QUIC never reuses packet
+  numbers and the port never erases a recorded loss on receipt.
+- `fbbec28adf` changes route notifications. A path change rebuilds our controller.
+- `1908620670`, `4e54e7227e`, `1ee212df21`, `8f9eeaa466` and `66d9a12aae`
+  affect receiver feedback generation and stats. QUIC supplies ACKs directly.
+- `8cc2c3a77e`, `065b5665b4`, `c4f645eb2b` and `8dcb8a415f` affect the RTP
+  router and queued pacer. Neither is ported, nor is TURN (`a3ebada8c6`).
+
 The quinn child completed 2026-12-13 ([moq-dev/moq#11594](https://github.com/moq-dev/moq/pull/11594)).
 Its checked heads (quinn `main` through `d20d5fbe`, `0.11.x` through
 `71e4f567`, [quinn#2481](https://github.com/quinn-rs/quinn/pull/2481) at
