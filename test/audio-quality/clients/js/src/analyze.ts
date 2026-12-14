@@ -118,9 +118,7 @@ export function recovery(
 		longest ??= 0;
 		// After a reference change audio can settle on the clock and never revisit its former lag.
 		const back = (s: Point) =>
-			!s.stalled &&
-			s.lag !== undefined &&
-			(Math.abs(s.lag - rest) <= frame || Math.abs(s.lag) <= HALF_HOP_MS);
+			!s.stalled && s.lag !== undefined && (Math.abs(s.lag - rest) <= frame || Math.abs(s.lag) <= HALF_HOP_MS);
 		if (back(onset) || (onset.lag === undefined && !onset.stalled)) continue;
 		let end = samples.findIndex((s, j) => j > i && back(s));
 		if (end < 0) end = samples.length - 1;
