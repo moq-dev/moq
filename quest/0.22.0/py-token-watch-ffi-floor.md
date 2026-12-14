@@ -14,11 +14,9 @@ The `~= 0.22.0` dependency accepts that version, which lacks `MoqTokenStatus`.
 The wrapper release workflow checks PyPI availability but leaves wheel
 dependency metadata to the package.
 
-At the additive cut, set the compatible-release floor of the published wrapper
-to the first FFI patch shipping the types. Keep local workspace resolution
-working. Test an upgrade from the preceding FFI in a fresh environment and
-verify that the installed wrapper imports and exposes `TokenWatch`.
-
-## Waiting
-
-- moq-dev/moq: the release candidate containing [per-token watches](https://github.com/moq-dev/moq/pull/11911) has a known moq-ffi patch version. Check the release candidate's crate manifest before publishing moq-rs.
+Before the additive cut, make packaging set the published wrapper's
+compatible-release floor from the FFI version the release workflow already
+resolves. The actual patch is assigned on `release`, so test with a sample
+release version and keep local workspace resolution working. Check the wheel
+metadata and upgrade from the preceding FFI in a fresh environment. Verify
+that the installed wrapper imports and exposes `TokenWatch`.
