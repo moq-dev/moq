@@ -2,7 +2,7 @@
 
 How to update your code for each breaking change, newest first.
 
-## Next release
+## 0.22.x (next patch)
 
 ### Resume fill groups at the requested frame
 

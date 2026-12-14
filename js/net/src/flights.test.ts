@@ -284,7 +284,7 @@ test.each([
 	["plain", undefined, 35],
 	["compressed", "deflate", 0],
 ] as const)(
-	"flights: a %s flight keeps a rider resuming past the tail",
+	"flights: a %s flight keeps its rider when resuming more than a tail into the group",
 	async (_, compression, start) => {
 		const track = new TrackProducer("data", { maxAge: null, compression });
 		const group = track.appendGroup({ payload: numbered(0), timestamp: Timestamp.unscaled(0n) });
