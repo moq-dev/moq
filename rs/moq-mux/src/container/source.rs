@@ -217,8 +217,9 @@ pub(crate) struct ExportSource {
 	state: SourceState,
 	/// Where the subscription starts behind the live edge, and how late a group may fall.
 	delay: crate::container::Delay,
-	/// The delay the consumer skips and starts at, if not the one the subscription states.
-	skip: Option<crate::container::Delay>,
+	/// A muxer with its own release clock can choose its skip budget and delivery order
+	/// independently of where it joins.
+	delivery: Option<(crate::container::Delay, moq_net::track::Order)>,
 	transform: Option<VideoTransform>,
 	/// Resolved codec configuration record (avcC / hvcC / AudioSpecificConfig /
 	/// OpusHead). Some once the codec config is available - from the catalog
@@ -400,7 +401,7 @@ impl ExportSource {
 			state: target.request(source, media),
 			target,
 			delay,
-			skip: None,
+			delivery: None,
 			transform: None,
 			description: None,
 			video_codec: None,
@@ -501,11 +502,9 @@ impl ExportSource {
 		self
 	}
 
-	/// Skip and start at `delay` instead of the subscription's own, which still tells the
-	/// publisher how long to keep a group: for a reader that asks the publisher for more than
-	/// it plays out itself.
-	pub(crate) fn skipping_at(mut self, delay: crate::container::Delay) -> Self {
-		self.skip = Some(delay);
+	/// Ask for groups in `order` and skip at `delay`, independently of the subscription's join.
+	pub(crate) fn delivery(mut self, delay: crate::container::Delay, order: moq_net::track::Order) -> Self {
+		self.delivery = Some((delay, order));
 		self
 	}
 
@@ -721,10 +720,12 @@ impl ExportSource {
 					};
 					// Drain a buffered join in playback order before its oldest group expires.
 					// An edge join needs fresh groups first to keep up on a congested path.
-					let mut range = floor_range(start.floor, delay);
-					if delay.min.or(delay.max).is_some_and(|lag| !lag.is_zero()) {
-						range.order = moq_net::track::Order::Ascending;
-					}
+					let order = match self.delivery {
+						Some((_, order)) => order,
+						None if delay.min.or(delay.max) == Some(Duration::ZERO) => moq_net::track::Order::Descending,
+						None => moq_net::track::Order::Ascending,
+					};
+					let range = floor_range(start.floor, delay).with_order(order);
 					let subscription = self.source.subscription(delay.subscription(range.into()));
 					subscribing.insert(binding.subscribe(&self.target.track, subscription).into_inner())
 				}
@@ -759,7 +760,7 @@ impl ExportSource {
 			// takes the delay from here rather than from it.
 			let consumer = Consumer::new(track, media)
 				.continuing(reached)
-				.skipping_at(self.skip.unwrap_or(self.delay))
+				.skipping_at(self.delivery.map_or(self.delay, |(delay, _)| delay))
 				.with_opaque_groups(opaque);
 			// The floor is local to this reader: the subscription keeps its live budget.
 			let consumer = match floor {
@@ -1384,12 +1385,14 @@ mod tests {
 	async fn latency_is_sent_with_the_initial_subscription() {
 		use moq_net::track::{Order, Range, Start};
 
-		let max = Duration::from_secs(10);
-		for (min, live_start, join, order) in [
-			(None, false, max, Order::Ascending),
-			(Some(max), false, max, Order::Ascending),
-			(Some(Duration::ZERO), false, Duration::ZERO, Order::Descending),
-			(Some(max), true, Duration::ZERO, Order::Descending),
+		let max = Some(Duration::from_secs(10));
+		let edge = Some(Duration::ZERO);
+		for (min, max, live_start, join, order) in [
+			(None, max, false, max, Order::Ascending),
+			(max, max, false, max, Order::Ascending),
+			(edge, max, false, edge, Order::Descending),
+			(max, max, true, edge, Order::Descending),
+			(None, None, false, None, Order::Ascending),
 		] {
 			let live = Live::avc3();
 			let delay = crate::container::Delay::default().with_min(min).with_max(max);
@@ -1410,13 +1413,13 @@ mod tests {
 			})
 			.await;
 
+			let start = match join {
+				Some(_) => Start::Live { min: join, max },
+				None => Start::Oldest,
+			};
 			assert_eq!(
 				observed.ranges,
-				[Range::from(Start::Live {
-					min: Some(join),
-					max: Some(max),
-				})
-				.with_order(order)],
+				[Range::from(start).with_order(order)],
 				"min: {min:?}, live start: {live_start}"
 			);
 		}

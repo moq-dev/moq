@@ -10784,9 +10784,9 @@ async fn a_subscription_states_the_whole_delay() {
 		};
 		let _ = kio::clock::timeout(Duration::from_secs(1), export.next()).await;
 		let subscription = audio.track().subscription().unwrap();
-		let (min, order) = match replay {
-			true => (delay, moq_net::track::Order::Ascending),
-			false => (Duration::ZERO, moq_net::track::Order::Descending),
+		let min = match replay {
+			true => delay,
+			false => Duration::ZERO,
 		};
 		assert_eq!(
 			subscription.ranges,
@@ -10794,7 +10794,7 @@ async fn a_subscription_states_the_whole_delay() {
 				min: Some(min),
 				max: Some(delay),
 			})
-			.with_order(order)],
+			.with_order(moq_net::track::Order::Descending)],
 			"replay: {replay}"
 		);
 		drop((live, catalog));

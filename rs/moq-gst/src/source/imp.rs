@@ -1694,7 +1694,7 @@ impl Reader {
 		let playout =
 			moq_mux::container::Playout::new(moq_mux::container::Delay::default().with_max(max_delay), shape.warmup);
 		let mut range = moq_net::track::Range::ALL;
-		if !max_delay.is_zero() {
+		if !max_delay.is_zero() || !shape.warmup.is_zero() {
 			range.order = moq_net::track::Order::Ascending;
 		}
 		let subscriber = tokio::select! {

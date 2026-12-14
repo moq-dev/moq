@@ -2013,8 +2013,8 @@ impl MoqMediaTrackConsumer {
 		let media = media_container(container, kind)?;
 		let binding = broadcast.binding(reference.as_deref())?;
 		let options = subscription.unwrap_or_else(crate::consumer::moq_subscription_defaults);
-		let lag = options.delay.min.or(options.delay.max).unwrap_or_default();
-		let (subscription, delay) = if options.ranges.is_none() && !lag.is_zero() {
+		let edge = options.delay.min.or(options.delay.max) == Some(std::time::Duration::ZERO);
+		let (subscription, delay) = if options.ranges.is_none() && (!edge || !warmup.is_zero()) {
 			let range = moq_net::track::Range::ALL.with_order(moq_net::track::Order::Ascending);
 			(range.into(), options.delay.into())
 		} else {

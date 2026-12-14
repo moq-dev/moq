@@ -228,7 +228,9 @@ class Subscription:
 
     ``delay`` is where a range with no start begins and how far a non-latest group may fall
     behind before it is skipped. ``ranges`` are the spans of the track to deliver, each with its
-    own priority and order, ``None`` for one :class:`Range` with no start.
+    own priority and order, ``None`` for one :class:`Range` with no start. With ``None``,
+    media readers request buffered or historical groups oldest first, including decoder
+    warmup. Live-edge joins and ordinary track subscriptions default to newest first.
 
     A bare ``Subscription()`` has moq-net's defaults, as :meth:`default` does.
     """

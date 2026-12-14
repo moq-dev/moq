@@ -5223,7 +5223,12 @@ pub(super) fn subscribed(delay: Duration) -> crate::container::Delay {
 /// first frames go out late. No min, unlike [`subscribed`], so a live start begins at the newest
 /// group rather than reach back the delay.
 pub(super) fn skipping(source: ExportSource, delay: Duration) -> ExportSource {
-	source.skipping_at(crate::container::Delay::default().with_min(None).with_max(delay))
+	// Keep fresh groups ahead of a growing backlog, even on resume. Feeding the release
+	// clock ever later frames can look like source drift and terminate the trunk.
+	source.delivery(
+		crate::container::Delay::default().with_min(None).with_max(delay),
+		moq_net::track::Order::Descending,
+	)
 }
 
 /// Give infrequent sections one more transport slot to arrive, without moving the join back.
