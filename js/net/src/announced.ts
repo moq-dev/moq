@@ -49,7 +49,7 @@ export type Routed = Omit<Announce, "route"> & { route: WireRoute };
 export type Event = { kind: "present" | "absent" } & Announce;
 
 /**
- * Every change to a route, for code that forwards or routes them.
+ * Coalesced changes to a route, for code that forwards or routes them.
  *
  * `start`: a route now covers the prefix. `update`: the route covering it changed hops, cost,
  * or availability, in place. `restart`: another identity now serves the prefix. `end`: the
@@ -58,7 +58,8 @@ export type Event = { kind: "present" | "absent" } & Announce;
  *
  * @internal
  */
-export type RouteEvent = { kind: "start" | "update" | "restart" | "end" | "offline" } & Routed;
+export type RouteEvent = Routed &
+	({ kind: "start" | "update" } | { kind: "restart"; old: WireRoute; lost: boolean } | { kind: "end" | "offline" });
 
 /**
  * Options for an announcement stream.
@@ -108,14 +109,52 @@ export interface RouteOptions extends Options {
 	claims?: boolean;
 }
 
+// An explicit withdrawal must still reach the reader before a fresh start.
+type Pending = RouteEvent | (Routed & { kind: "reannounce"; gone: "end" | "offline"; old: WireRoute });
+
+function coalesce(prev: Pending | undefined, event: RouteEvent): Pending | undefined {
+	if (!prev) return event;
+	const { prefix, route, kind } = event;
+	if (kind === "end" || kind === "offline") {
+		switch (prev.kind) {
+			case "start":
+				return undefined;
+			case "restart":
+				return { prefix, route: prev.old, kind: prev.lost ? "offline" : kind };
+			case "reannounce":
+				return { prefix, route: prev.old, kind: prev.old.identity === prev.route.identity ? kind : prev.gone };
+			default:
+				return event;
+		}
+	}
+
+	switch (prev.kind) {
+		case "end":
+		case "offline":
+			return { prefix, kind: "reannounce", old: prev.route, gone: prev.kind, route };
+		case "restart":
+			// Back to the stream the reader holds before it saw the takeover.
+			if (route.identity !== undefined && route.identity === prev.old.identity && route.epoch === prev.old.epoch)
+				return { prefix, kind: "update", route };
+			return { ...prev, route };
+		case "start":
+		case "reannounce":
+			return { ...prev, route };
+		case "update":
+			return event;
+	}
+}
+
 /** Reactive backing state shared by announcement producers and consumers. */
 class AnnounceState {
-	queue = new Signal<RouteEvent[]>([]);
+	queue = new Signal(new Map<string, Pending>());
+	// Keep a cursor across reads to avoid rescanning deleted entries.
+	cursor = this.queue.peek().entries();
 	closed = new Once<Error | null>();
 	synced = new Signal(false);
 	// The queued events still to read before the stream counts as synced, or undefined
 	// while the initial set is still arriving.
-	owed: number | undefined;
+	owed: Set<string> | undefined;
 	// A reader holds the last event it took before syncing until it asks for the next
 	// one, so whatever it does with that event lands before synced flips.
 	reading = false;
@@ -126,7 +165,7 @@ class AnnounceState {
 
 // Synced once nothing is owed and the reader has come back for more.
 function settle(state: AnnounceState) {
-	if (state.owed === 0 && !state.reading) state.synced.set(true);
+	if (state.owed?.size === 0 && !state.reading) state.synced.set(true);
 }
 
 // Once.set throws on a second settle, and both ends of a stream can close independently.
@@ -134,10 +173,11 @@ function closeState(state: AnnounceState, abort?: Error) {
 	if (state.closed.peek() !== undefined) return;
 	state.closed.set(abort ?? null);
 	state.queue.mutate((queue) => {
-		queue.length = 0;
+		queue.clear();
+		state.cursor = queue.entries();
 	});
 	// Nothing more is coming, so nothing waiting on the boundary should hang.
-	state.owed = 0;
+	state.owed = new Set();
 	state.reading = false;
 	state.synced.set(true);
 }
@@ -149,6 +189,11 @@ function closeState(state: AnnounceState, abort?: Error) {
  */
 export class Producer {
 	#state = new AnnounceState();
+	#claims: boolean;
+
+	constructor(options?: RouteOptions) {
+		this.#claims = options?.claims ?? false;
+	}
 
 	/**
 	 * Settles once the stream closes: `null` on a clean close, or the abort {@link Error}.
@@ -174,8 +219,23 @@ export class Producer {
 	/** Writes an event to the queue. */
 	append(event: RouteEvent) {
 		if (this.#state.closed.peek() !== undefined) throw new Error("announcements are closed");
-		this.#state.queue.mutate((queue) => {
-			queue.push(event);
+		const state = this.#state;
+		// Lite-07 forwarders follow each identity independently at the same prefix.
+		const { identity } = event.route;
+		const key = this.#claims ? JSON.stringify([event.prefix, typeof identity, identity?.toString()]) : event.prefix;
+		state.queue.mutate((queue) => {
+			const pending = coalesce(queue.get(key), event);
+			if (pending) {
+				// Lite-07 reports a new claim before withdrawing the old one. Don't let a
+				// queued update pull that withdrawal ahead of the replacement.
+				if (this.#claims && (pending.kind === "end" || pending.kind === "offline")) queue.delete(key);
+				queue.set(key, pending);
+			} else {
+				queue.delete(key);
+				state.cursor = queue.entries();
+				state.owed?.delete(key);
+				settle(state);
+			}
 		});
 	}
 
@@ -188,7 +248,7 @@ export class Producer {
 	synced() {
 		const state = this.#state;
 		if (state.owed !== undefined) return;
-		state.owed = state.queue.peek().length;
+		state.owed = new Set(state.queue.peek().keys());
 		settle(state);
 	}
 
@@ -215,7 +275,7 @@ export class Producer {
 let makeRoutes: (state: AnnounceState) => Routes;
 
 /**
- * The read side of a route stream: every change, for code that forwards or routes them.
+ * The read side of a route stream: coalesced changes, for code that forwards or routes them.
  *
  * @internal
  */
@@ -268,10 +328,20 @@ export class Routes {
 		settle(state);
 		for (;;) {
 			if (this.#released.peek()) return undefined;
-			const announce = state.queue.peek().shift();
-			if (announce) {
-				if (state.owed) state.owed -= 1;
+			const queue = state.queue.peek();
+			if (queue.size) {
+				const next = state.cursor.next();
+				if (next.done) throw new Error("pending route missing from queue");
+				const [key, announce] = next.value;
 				if (!state.synced.peek()) state.reading = true;
+				if (announce.kind === "reannounce") {
+					const { prefix, old, gone, route } = announce;
+					queue.set(key, { prefix, kind: "start", route });
+					state.cursor = queue.entries();
+					return { prefix, kind: gone, route: old };
+				}
+				queue.delete(key);
+				state.owed?.delete(key);
 				return announce;
 			}
 
@@ -301,6 +371,7 @@ let makeConsumer: (routes: Routes) => Consumer;
 
 /**
  * The paths announced under a scope, each reported as it becomes present or absent.
+ * Changes coalesce per path. A path withdrawn before its first read produces no event.
  *
  * Created internally: obtain one from an origin or the connection's `announced(scope)`.
  *

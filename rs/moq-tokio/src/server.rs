@@ -257,8 +257,8 @@ impl Config {
 
 /// Server for accepting MoQ connections.
 ///
-/// Accepts QUIC (and optionally WebSocket), plus plaintext qmux over TCP
-/// (`--listen-tcp-bind`) and Unix sockets (`--listen-unix-bind`). Create via
+/// Accepts QUIC and optionally WebSocket, plus QMux over TCP (`--listen-tcp-bind`,
+/// with TLS if `--listen-tcp-tls` is set) or plaintext Unix sockets (`--listen-unix-bind`). Create via
 /// [`crate::listen::Config::init`] or [`Config::init`].
 pub struct Server {
 	admission: kuic_sock::admission::Admission,
@@ -466,13 +466,15 @@ impl Server {
 	/// self-signed server. The handle tracks cert hot reloads, so hold it rather
 	/// than the values it returns.
 	///
-	/// Empty when no TLS-bearing backend is configured (e.g. a stream-only server).
+	/// Empty when the server has no TLS identity, as with plaintext TCP alone.
 	pub fn certificates(&self) -> crate::tls::Certificates {
 		if let Some(quic) = self.quic.as_ref() {
 			return quic.certificates();
 		}
-		// No QUIC backend (e.g. a stream-only `--listen-tcp-bind`): no certificates.
-		crate::tls::Certificates::default()
+		self.tls_stream
+			.as_ref()
+			.map(|tls| tls.serve.certificates())
+			.unwrap_or_default()
 	}
 
 	/// The accept-loop health of every listener this server owns that performs a real
@@ -667,6 +669,12 @@ impl Server {
 		self.quic.as_ref().map(crate::quic::Server::local_addr)
 	}
 
+	/// Dial from this server's QUIC listening socket, or `None` on a stream-only server;
+	/// see [`crate::quic::Dialer`].
+	pub fn dialer(&self) -> Option<crate::quic::Dialer> {
+		self.quic.as_ref().map(crate::quic::Server::dialer)
+	}
+
 	/// Closes the QUIC connections once this server has been handed away.
 	pub(crate) fn quic_closer(&self) -> Option<crate::quic::Closer> {
 		self.quic.as_ref().map(crate::quic::Server::closer)
@@ -704,8 +712,8 @@ pub struct Listener {
 }
 
 impl Listener {
-	/// Returns the next partially established session, across every configured
-	/// transport (QUIC, WebSocket, and plaintext qmux over TCP/Unix).
+	/// Returns the next partially established session across all transports
+	/// configured on the [`Server`].
 	///
 	/// This returns a [Request] instead of a session so the connection can be
 	/// rejected early on an invalid path or missing auth. Call [Request::ok] or
@@ -747,6 +755,11 @@ impl Listener {
 	/// port 0, or `None` on a stream-only server, which has no QUIC listener.
 	pub fn local_addr(&self) -> Option<net::SocketAddr> {
 		self.server.local_addr()
+	}
+
+	/// See [`Server::dialer`].
+	pub fn dialer(&self) -> Option<crate::quic::Dialer> {
+		self.server.dialer()
 	}
 
 	/// The address the WebSocket listener from [`Config::websocket`] bound to, if one was set.
@@ -1689,6 +1702,9 @@ impl Request {
 		self.incoming.identity.clone()
 	}
 }
+
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {
@@ -2947,7 +2963,7 @@ mod tests {
 		assert!(fingerprints[0].chars().all(|c| c.is_ascii_hexdigit()));
 	}
 
-	/// A stream-only server has no TLS backend, so there's nothing to pin. This
+	/// A Unix-only server has no TLS backend, so there's nothing to pin. This
 	/// must report empty rather than panic.
 	#[cfg(unix)]
 	#[tokio::test]

@@ -2597,7 +2597,7 @@ where
 			"catalog MPEG-TS multiplex rate {catalog_rate} b/s exceeds {} b/s with export framing",
 			MAX_MUX_RATE - schedule::PACKET
 		);
-		reject_ambiguous_tracks(&catalog, &mpegts)?;
+		mpegts.validate_catalog(&catalog, self.program.source.path())?;
 		self.program.source.retain_selectable(&mut catalog);
 
 		self.program.program_descriptors = mpegts.program_descriptors.clone();
@@ -2641,10 +2641,7 @@ where
 			kept
 		});
 		for pid in mpegts.si.keys() {
-			ensure!(
-				(1..0x1fff).contains(pid) && *pid != self.pmt_pid(),
-				"mpegts.si PID {pid} collides with PAT, PMT, or null"
-			);
+			ensure!(*pid != self.pmt_pid(), "mpegts.si PID {pid} collides with the PMT");
 		}
 		for (pid, tables) in mpegts.si.iter() {
 			for (table_id, entry) in tables.iter() {
@@ -3616,19 +3613,14 @@ where
 	}
 
 	/// PID the PMT rides on: the source's original (preserved in the service record),
-	/// or the synthesized [`PMT_PID`] for a media-only source or an invalid (zero) value.
+	/// or the synthesized [`PMT_PID`] for a media-only source.
 	/// Once the tables are built they move only behind a PAT naming the new PID
 	/// ([`Self::move_pmt`]).
 	fn pmt_pid(&self) -> u16 {
 		if let Some(psi) = &self.program.psi {
 			return psi.pmt_pid;
 		}
-		self.program
-			.program
-			.as_ref()
-			.map(|s| s.pmt_pid)
-			.filter(|&pid| pid != 0)
-			.unwrap_or(PMT_PID)
+		self.program.program.as_ref().map(|s| s.pmt_pid).unwrap_or(PMT_PID)
 	}
 
 	/// The PIDs no stream takes for the PMT's sake: the one it rides, the one it is moving to,
@@ -3649,7 +3641,7 @@ where
 	/// that gives the PID to a stream while the move waits. A catalog that records no PID keeps
 	/// the PMT where it is.
 	fn move_pmt(&mut self, mpegts: &catalog::Mpegts) -> Result<()> {
-		let Some(pid) = self.program.program.as_ref().map(|s| s.pmt_pid).filter(|&pid| pid != 0) else {
+		let Some(pid) = self.program.program.as_ref().map(|s| s.pmt_pid) else {
 			// The catalog no longer asks for a move, so drop one that is still waiting.
 			if let Some(psi) = self.program.psi.as_mut() {
 				psi.moving = None;
@@ -3664,7 +3656,6 @@ where
 			return Ok(());
 		}
 		let psi = &*psi;
-		ensure_supported!(pid < 0x1fff, "TS export cannot move the PMT to PID {pid:#06x}");
 		let taken = psi.own_clock() == Some(pid)
 			|| mpegts.si.contains_key(&pid)
 			|| self
@@ -5811,23 +5802,6 @@ fn opus_es_payload(packet: &[u8]) -> Vec<u8> {
 	}
 	out.extend_from_slice(packet);
 	out
-}
-
-/// Refuse an `mpegts.tracks` entry that names both carriages, or carries a track the
-/// catalog also describes as a media rendition: either leaves two ways to write one PID.
-fn reject_ambiguous_tracks<E: catalog::Catalog>(catalog: &Catalog<E>, mpegts: &catalog::Mpegts) -> Result<()> {
-	for (name, track) in &mpegts.tracks {
-		ensure!(
-			track.verbatim.is_none() || track.pes_packet.is_none(),
-			"mpegts track '{name}' names both verbatim and pesPacket carriage"
-		);
-		ensure!(
-			(track.verbatim.is_none() && track.pes_packet.is_none())
-				|| !(catalog.video.renditions.contains_key(name) || catalog.audio.renditions.contains_key(name)),
-			"mpegts track '{name}' is carried undecoded but also described as a media rendition"
-		);
-	}
-	Ok(())
 }
 
 /// The PMT descriptors recorded for `name` in the `mpegts` section, if any.

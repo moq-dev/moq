@@ -5,7 +5,7 @@ import { type Config, Encoder, type Pending } from "./encoder.ts";
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 // `restate` stands for `Encoder.snapshot`, as a refresh does.
-type Step = { edit: { push: Json } | { pop: number } | { restate: true }; reset: boolean; drop: boolean };
+type Step = { edit: { push: Json } | { pop: number } | "restate"; reset: boolean; drop: boolean };
 type Frame = { payload: Uint8Array; offset: number; records: Json[] };
 
 // Mirror the Rust generator, including nulls and keys that are special to JS objects.
@@ -32,7 +32,7 @@ const steps = fc.array(
 		edit: fc.oneof(
 			{ arbitrary: value.map((push) => ({ push })), weight: 4 },
 			{ arbitrary: fc.integer({ min: 0, max: 8 }).map((pop) => ({ pop })), weight: 4 },
-			{ arbitrary: fc.constant({ restate: true as const }), weight: 1 },
+			{ arbitrary: fc.constant("restate" as const), weight: 1 },
 		),
 		reset: fc.integer({ min: 0, max: 15 }).map((n) => n === 0),
 		drop: fc.boolean(),
@@ -59,12 +59,12 @@ function check(config: Config, steps: Step[], join: number): void {
 	for (const step of steps) {
 		if (step.reset) encoder.reset();
 		let frame: Pending | undefined;
-		if ("push" in step.edit) {
-			frame = encoder.push(step.edit.push);
-			records = [...records, step.edit.push];
-		} else if ("restate" in step.edit) {
+		if (step.edit === "restate") {
 			frame = encoder.snapshot();
 			expect(frame.keyframe).toBe(true);
+		} else if ("push" in step.edit) {
+			frame = encoder.push(step.edit.push);
+			records = [...records, step.edit.push];
 		} else {
 			frame = encoder.pop(step.edit.pop);
 			const count = Math.min(step.edit.pop, records.length);
@@ -159,8 +159,19 @@ function setting(name: string, fallback: number, min: number): number {
 	return value;
 }
 
+type Regression = { name: string; config: Config; steps: Step[]; join: number };
+const url = new URL("../../../../vectors/json/window-regressions.json", import.meta.url);
+const cases: Regression[] = await Bun.file(url).json();
+test("window codec property regressions", () => {
+	expect(cases.length).toBeGreaterThan(0);
+	for (const { name, config, steps, join } of cases) {
+		console.info(name);
+		check(config, steps, join);
+	}
+});
+
 test("window codec property matches every reader's logical window", () => {
-	fc.assert(
+	const result = fc.check(
 		fc.property(
 			fc.record({
 				ops: fc.boolean(),
@@ -172,4 +183,11 @@ test("window codec property matches every reader's logical window", () => {
 		),
 		{ seed: setting("MOQ_JSON_SEED", 0x6d6f71, 0), numRuns: setting("MOQ_JSON_CASES", 256, 1) },
 	);
+	if (result.failed) {
+		if (result.counterexample) {
+			const [config, steps, join] = result.counterexample;
+			console.error(JSON.stringify({ name: "window regression", config, steps, join }));
+		}
+		throw new Error(fc.defaultReportMessage(result), { cause: result.errorInstance });
+	}
 });

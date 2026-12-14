@@ -108,6 +108,11 @@ pub enum Error {
 	#[error("{0} must be non-zero, or \"none\" for no limit")]
 	ZeroBound(&'static str),
 
+	/// A client dialing from a server's socket was also given a setting that picks its own.
+	/// The payload names the setting.
+	#[error("{0} does not apply to a client dialing from a server's listening socket; leave it unset")]
+	DialerConflict(&'static str),
+
 	/// A QUIC flow-control window is zero or too large to express. The payload names
 	/// which one.
 	#[error("quic {0} must be non-zero and fit a QUIC varint")]

@@ -673,6 +673,13 @@ class SelectTest(unittest.TestCase):
         # A library that reads its own tests/ still reaches its dependents.
         self.assertIn("moq-cli", self.selected_crates("rs/moq-json/tests/vectors.json"))
 
+    def test_shared_json_regressions_select_the_codec(self):
+        for codec in ("snapshot", "window"):
+            path = f"vectors/json/{codec}-regressions.json"
+            with self.subTest(path=path):
+                self.assertRegex(path, dispatch_scope())
+                self.assertIn("moq-json", self.selected_crates(path))
+
     def test_a_fuzz_shim_selects_the_crate_it_fuzzes(self):
         # fuzz/ is outside the workspace, so its shims would otherwise select nothing.
         self.assertIn("moq-net", self.selected_crates("fuzz/fuzz_targets/moq-net/lite.rs"))

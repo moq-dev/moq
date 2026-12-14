@@ -492,6 +492,23 @@ fn reset_stream_at_delivers_the_prefix() {
 	assert_eq!(recv.received_reset(), Err(recv::Error::Closed));
 }
 
+#[test]
+fn plain_reset_at_skips_the_queued_prefix() {
+	let mut pair = Pair::new(config(Version::QMux01));
+	let id = pair.client.streams().open(Dir::Uni, send::Options::default()).unwrap();
+	let mut stream = pair.client.send_stream(id);
+	stream.write(&mut &b"header"[..]).unwrap();
+	stream.reset_at(stream.offset(), VarInt::from_u32(9)).unwrap();
+
+	let mut record = pair.client.transmit(pair.now).unwrap();
+	let Some(wire::Frame::Quic(frame::Frame::ResetStream(reset))) = wire::next_frame(&mut record).unwrap() else {
+		panic!("expected RESET_STREAM before any data");
+	};
+	assert_eq!(reset.reliable_size, None);
+	assert_eq!(reset.final_offset, VarInt::from_u32(6));
+	assert_eq!(pair.client.streams().send_streams(), 0);
+}
+
 /// On an ordered transport a RESET_STREAM_AT follows the data below its Reliable Size, or the
 /// peer would read a Reliable Size ahead of the bytes it promises, which some peers reject
 #[test]
@@ -807,6 +824,36 @@ fn probe_every(conn: &mut Connection, interval: Duration) {
 	.unwrap();
 }
 
+/// After one overdue burst, both default RTT probes and keep-alives alone spread out.
+#[test]
+fn probes_spread_after_a_shared_stall() {
+	crate::entropy::reseed(11);
+	let interval = Duration::from_secs(1);
+	for rtt_interval in [Config::default().rtt_interval, None] {
+		let mut gaps = Vec::new();
+		for _ in 0..16 {
+			let mut pair = Pair::new(Config {
+				rtt_interval,
+				..Config::default()
+			});
+			if rtt_interval.is_none() {
+				probe_every(&mut pair.client, interval);
+			}
+			pair.advance(5 * interval);
+			pair.drive();
+			assert_eq!(pair.client.next_ping, 1);
+			let gap = pair.client.poll_timeout().unwrap() - pair.now;
+			assert!((interval * 7 / 8..=interval).contains(&gap), "{gap:?}");
+			pair.advance(gap);
+			pair.drive();
+			assert_eq!(pair.client.next_ping, 2);
+			gaps.push(gap);
+		}
+		let spread = *gaps.iter().max().unwrap() - *gaps.iter().min().unwrap();
+		assert!(spread >= interval / 16, "RTT {rtt_interval:?} bunched: {gaps:?}");
+	}
+}
+
 /// A silent peer turns stale after two probe intervals and live again on its next record, and
 /// only the idle timeout closes the session
 #[test]
@@ -843,7 +890,7 @@ fn a_silent_peer_turns_stale_then_live_and_only_idles_out() {
 		}
 	}
 	let stale_after = stale_at.expect("turned stale") - silent;
-	assert!(stale_after <= ms(2_000), "stale after {stale_after:?}");
+	assert_eq!(stale_after, ms(2_000));
 	assert_eq!(woken.wakes(), 1);
 	assert!(pair.server.poll_stale(&kio::Waiter::noop(), true).is_pending());
 
@@ -923,9 +970,13 @@ fn a_tiny_peer_idle_timeout_cant_raise_the_probe_rate() {
 		assert!(!pair.server.is_closed(), "{:?}", lost(&mut pair.server));
 		assert!(!pair.server.is_stale());
 	}
-	// 3/10 of the 1 s floor: a probe per 300 ms, not one per 300 µs.
+	// The 300 ms interval derived from the 1 s floor can fire up to an eighth early.
 	let pings = pair.server.next_ping - before;
-	assert!(pings <= 34, "{pings} pings in 10 s");
+	let min_gap = ms(300) * 7 / 8;
+	assert!(
+		u128::from(pings) <= ms(10_000).as_nanos() / min_gap.as_nanos(),
+		"{pings} pings in 10 s"
+	);
 }
 
 /// With neither side's idle timeout, and no configured interval or RTT probe, a quiet session

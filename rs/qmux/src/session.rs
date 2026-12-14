@@ -666,8 +666,7 @@ impl poll::SendStream for SendStream {
 		self.reset_with(None, code);
 	}
 
-	/// RESET_STREAM_AT toward a peer that accepts it, otherwise a RESET_STREAM once the link
-	/// took the bytes before `offset`, which lets the peer discard any it has not read.
+	/// Send RESET_STREAM_AT after its prefix when negotiated, otherwise reset immediately.
 	fn reset_at(&mut self, offset: &send::Offset, code: u32) {
 		self.reset_with(Some(*offset), code);
 	}

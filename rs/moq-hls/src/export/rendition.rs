@@ -279,11 +279,16 @@ impl Media {
 		self.poll_sync(&kio::Waiter::noop(), window)
 	}
 
-	/// Register the bound broadcast's close and retain its track before new lookups are refused.
+	/// Register a sibling broadcast's close and retain its track before new lookups are refused.
 	fn poll_sync(&self, waiter: &kio::Waiter, window: &segments::Producer) -> Arc<moq_mux::Binding> {
 		let mut handle = self.handle.lock().expect("media lock poisoned");
 		if !self.lazy && handle.binding.poll_broadcast(waiter).is_ready() {
 			let _ = handle.poll_capture(&self.track, waiter);
+		}
+		// The catalog watcher already owns the lifetime of its own broadcast. Only a
+		// sibling can end independently and needs a close waiter per rendition.
+		if !self.sibling {
+			return handle.binding.clone();
 		}
 		// Closed for good: a cold claim's broadcast closing hands off to its job instead. Once
 		// `Capture::Ready` holds a broadcast, watch that captured broadcast directly so a failed
@@ -295,7 +300,7 @@ impl Media {
 					&& handle.binding.poll_closed(waiter).is_ready()
 			}
 		};
-		if self.sibling && closed {
+		if closed {
 			// End and Restart both drain only the pinned identity. Looking its path up again
 			// could serve a replacement under the old track's rows.
 			window.end();
@@ -3165,8 +3170,14 @@ impl InitRead {
 	reason = "one per segment request, and the reading variant is the working state"
 )]
 enum Span {
-	Subscribing { pending: moq_net::track::Subscribing },
-	Reading(moq_net::track::Ordered),
+	Subscribing {
+		pending: moq_net::track::Subscribing,
+	},
+	Reading {
+		ordered: moq_net::track::Ordered,
+		// One budget covers both skipped items and consecutive groups read by Fetch.
+		budget: kio::coop::Budget,
+	},
 }
 
 impl Span {
@@ -3185,15 +3196,19 @@ impl Span {
 		if let Self::Subscribing { pending } = self {
 			match ready!(pending.poll_ok(waiter)) {
 				Ok(subscriber) => {
-					*self = Self::Reading(subscriber.ordered());
+					*self = Self::Reading {
+						ordered: subscriber.ordered(),
+						budget: kio::coop::Budget::new(32),
+					};
 				}
 				Err(err) => return Poll::Ready(unservable(err)),
 			}
 		}
-		let Self::Reading(ordered) = self else {
+		let Self::Reading { ordered, budget } = self else {
 			unreachable!("subscribed above");
 		};
 		loop {
+			ready!(budget.poll_yield(waiter));
 			let item = match ready!(ordered.poll_next_item(waiter)) {
 				Ok(item) => item,
 				Err(err) => return Poll::Ready(unservable(err)),
@@ -3430,6 +3445,9 @@ fn net_errors(err: &moq_mux::Error) -> impl Iterator<Item = &moq_net::Error> {
 	std::iter::successors(Some(err as &(dyn std::error::Error + 'static)), |err| err.source())
 		.filter_map(|err| err.downcast_ref::<moq_net::Error>())
 }
+#[cfg(test)]
+mod test;
+
 #[cfg(test)]
 mod tests {
 	use super::*;

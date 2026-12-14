@@ -63,18 +63,6 @@ pub use bench::TokenBench;
 pub(crate) use tokens::{Dial, jwt, locate};
 pub use tokens::{EmptyToken, Token, TokenStatus, TokenWatch, Tokens};
 
-/// Classify malformed AUTH messages separately from transport and local failures.
-pub(crate) fn protocol_error(err: Error) -> Error {
-	match err {
-		Error::Decode(_)
-		| Error::BoundsExceeded(_)
-		| Error::WrongSize
-		| Error::UnexpectedMessage
-		| Error::UnexpectedStream => Error::ProtocolViolation,
-		err => err,
-	}
-}
-
 /// `ready!` for a `kio::Shared` poll, which yields a guard rather than a result.
 macro_rules! ready_or {
 	($e:expr) => {

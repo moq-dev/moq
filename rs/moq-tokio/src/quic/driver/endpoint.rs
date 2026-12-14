@@ -265,6 +265,12 @@ impl Endpoint {
 		self.inner.state.lock().local_addr
 	}
 
+	/// Whether the endpoint still accepts new dials.
+	pub(crate) fn is_running(&self) -> bool {
+		let endpoint = self.inner.state.lock();
+		endpoint.recv_state.connections.lifecycle.is_running()
+	}
+
 	/// The rustls provider every dial's TLS config must be built on
 	///
 	/// The server config's, else the process default. [`connect`](Self::connect)

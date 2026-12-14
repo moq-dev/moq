@@ -220,7 +220,10 @@ async fn a_late_sink_reads_the_final_report() {
 	let relay = relay().await;
 	let (expected, health) = written(CLIP);
 
-	let mut import = moq(&relay, "demo", &["import", "--report", "--linger", "10s", "ts"])
+	// The test owns the publisher until it reads the report. Start one deadline before
+	// EOF so the import's linger cannot expire inside the sink's time budget.
+	let linger = format!("{}s", TIMEOUT.as_secs());
+	let mut import = moq(&relay, "demo", &["import", "--report", "--linger", &linger, "ts"])
 		// Readiness is an INFO event, independent of the invoking shell's filter.
 		.env("RUST_LOG", "info")
 		.stdin(Stdio::piped())
@@ -229,9 +232,10 @@ async fn a_late_sink_reads_the_final_report() {
 		.expect("spawn the import");
 	let mut stdin = import.stdin.take().expect("stdin");
 	stdin.write_all(CLIP).await.expect("write stdin");
+	let deadline = kio::clock::now().checked_add(TIMEOUT).unwrap();
 	drop(stdin);
 	let mut stderr = BufReader::new(import.stderr.take().expect("stderr")).lines();
-	let ended = kio::clock::timeout(TIMEOUT, async {
+	let ended = kio::clock::timeout_at(deadline, async {
 		while let Some(line) = stderr.next_line().await.expect("read the import's stderr") {
 			if line.contains("input ended") {
 				return;
@@ -242,7 +246,10 @@ async fn a_late_sink_reads_the_final_report() {
 	ended.await.expect("the import never reached the end of its input");
 
 	let (mut sink, mut lines) = sink(&relay, "demo", "report");
-	let report: hang::stats::Snapshot<ts::stats::Report> = next(&mut lines).await.expect("the final report");
+	let report: hang::stats::Snapshot<ts::stats::Report> = kio::clock::timeout_at(deadline, next(&mut lines))
+		.await
+		.expect("the sink did not read the report during the linger")
+		.expect("the final report");
 	assert_eq!(report.renditions, expected);
 	assert_eq!(report.ext.mpegts.as_ref().map(units), Some(units(&health)));
 	sink.kill().await.unwrap();

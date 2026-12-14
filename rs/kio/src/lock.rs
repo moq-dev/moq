@@ -55,6 +55,7 @@ impl<T> Lock<T> {
 	}
 
 	/// Lock the state, blocking until it is free.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn lock(&self) -> LockGuard<'_, T> {
 		let held = order::acquire(&self.site);
 		LockGuard {

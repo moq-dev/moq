@@ -507,6 +507,7 @@ impl Config {
 		// is checked by `Cluster::new`, which embedders call directly.
 		self.quic.validate().context("invalid [quic]")?;
 		self.check_runtime()?;
+		self.check_dial_bind()?;
 		self.check_handoff()?;
 		self.stats.check(&self.cluster)?;
 		self.cluster.check_dials()?;
@@ -553,6 +554,23 @@ impl Config {
 		Ok(())
 	}
 
+	/// Whether cluster dials leave from a tokio QUIC listener, as `Relay::load` wires
+	/// them: the cluster port, else the QUIC port unless the io_uring workers own it.
+	fn dials_from_listener(&self) -> bool {
+		self.cluster.listen.bind.is_some()
+			|| (!self.runtime.io_uring() && (self.listen.serves_quic() || self.runtime.workers().is_some()))
+	}
+
+	/// Refuse a dial bind that cluster dials would not use.
+	fn check_dial_bind(&self) -> anyhow::Result<()> {
+		let dials = self.cluster.dials_statics() || self.cluster.lan.enabled;
+		anyhow::ensure!(
+			!(dials && self.dials_from_listener() && self.connect.bind.is_some()),
+			"connect.bind does not apply to cluster dials, which leave from the QUIC listener: leave it unset"
+		);
+		Ok(())
+	}
+
 	/// Refuse a handoff this relay could not carry out.
 	fn check_handoff(&self) -> anyhow::Result<()> {
 		// A stand-in whose relay cannot take over would leave the old relay serving
@@ -565,10 +583,11 @@ impl Config {
 			return Ok(());
 		}
 		anyhow::ensure!(cfg!(target_os = "linux"), "handoff.socket is Linux-only");
-		// Static and API peers share one dial socket on a fixed port, bound at startup and
-		// not handed on: a successor could not bind it beside the relay it replaces.
+		// Without a tokio QUIC listener to dial from, static and API peers share one dial
+		// socket of their own, which on a fixed port is bound at startup and not handed on:
+		// a successor could not bind it beside the relay it replaces.
 		anyhow::ensure!(
-			!self.cluster.dials_statics() || self.connect.resolve().bind.port() == 0,
+			self.dials_from_listener() || !self.cluster.dials_statics() || self.connect.resolve().bind.port() == 0,
 			"handoff.socket cannot hand on the cluster's dial socket: give --connect-bind port 0"
 		);
 		// Its socket is bound outside the handed-on groups, so a successor could not
@@ -1202,6 +1221,22 @@ max_streams = 64
 			.to_string();
 		assert!(err.contains("--stats-node"), "{err}");
 
+		// Cluster dials leave from the QUIC listener, so a dial bind beside one is refused.
+		for peers in [
+			"[cluster]\nconnect = [\"https://b.example\"]\n",
+			"[cluster.api]\nurl = \"https://api.example/peers\"\n",
+		] {
+			refuse(
+				&format!("{peers}[connect]\nbind = \"0.0.0.0:0\"\n"),
+				"connect.bind does not apply to cluster dials",
+			);
+			resolve(peers);
+			// A stream-only relay has no QUIC listener, so its dials bind their own socket.
+			resolve(&format!(
+				"[listen.tcp]\nbind = \"127.0.0.1:0\"\n{peers}[connect]\nbind = \"0.0.0.0:0\"\n"
+			));
+		}
+
 		// A cluster listener admitting clients without a certificate is refused.
 		refuse(
 			"[cluster.listen]\nbind = \"127.0.0.1:0\"\ncert = \"c.pem\"\nkey = \"k.pem\"\n",
@@ -1228,19 +1263,26 @@ max_streams = 64
 			resolve(&format!("{quic}[runtime]\nworkers = 1\n{handoff}"));
 			// With no QUIC listener there is no group to hand on.
 			resolve(&format!("[listen.tcp]\nbind = \"127.0.0.1:0\"\n{handoff}"));
-			// Static and API peers dial from one socket on a fixed port, which a successor
-			// could not bind beside its predecessor; an ephemeral port is bound per session.
-			let quic = format!("{quic}[runtime]\nworkers = 1\n{handoff}");
+			// Static and API peers dial from the QUIC port, which is handed on.
+			let workers = format!("{quic}[runtime]\nworkers = 1\n{handoff}");
 			for peers in [
 				"[cluster]\nconnect = [\"https://b.example\"]\n",
 				"[cluster.api]\nurl = \"https://api.example/peers\"\n",
 			] {
-				refuse(
-					&format!("{quic}{peers}[connect]\nbind = \"0.0.0.0:4444\"\n"),
-					"cannot hand on the cluster's dial socket",
-				);
-				resolve(&format!("{quic}{peers}[connect]\nbind = \"0.0.0.0:0\"\n"));
+				resolve(&format!("{workers}{peers}"));
+				// On the io_uring workers they dial from one socket of their own, which on a
+				// fixed port a successor could not bind beside its predecessor.
+				#[cfg(uring)]
+				{
+					let uring = format!("{quic}[runtime]\nworkers = 1\nio_uring = true\n{handoff}");
+					refuse(
+						&format!("{uring}{peers}[connect]\nbind = \"0.0.0.0:4444\"\n"),
+						"cannot hand on the cluster's dial socket",
+					);
+					resolve(&format!("{uring}{peers}[connect]\nbind = \"0.0.0.0:0\"\n"));
+				}
 			}
+			let quic = workers;
 			// A list naming only this relay dials nothing.
 			resolve(&format!(
 				"{quic}[cluster]\nnode = \"https://a.example\"\nconnect = [\"https://a.example\"]\n[connect]\nbind = \"0.0.0.0:4444\"\n"
