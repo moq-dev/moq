@@ -189,7 +189,7 @@ async fn every_track_round_trips() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn bucket_drains_runs_before_listing_error() {
+async fn bucket_drains_active_run_before_switch_and_listing_error() {
 	let broadcast = broadcast::Info::new().produce();
 	let lister = broadcast.requests().lister().unwrap();
 	let mut bucket = Consumer::new(broadcast.consume())
@@ -207,27 +207,42 @@ async fn bucket_drains_runs_before_listing_error() {
 		.unwrap();
 	assert!(bucket.next().await.unwrap().unwrap().tiers.is_empty());
 
-	let second = publish("two");
-	let third = publish("three");
-	// Discover both later runs while awaiting the first run's final counters.
+	// An unseen run that finishes between reads disappears from the listing.
+	let mut skipped = publish("two");
+	skipped
+		.update(&serde_json::json!({"epoch":"two"}), Timestamp::unscaled(0))
+		.unwrap();
 	assert!(futures::FutureExt::now_or_never(bucket.next()).is_none());
-	let mut cached = Vec::new();
-	for (mut run, epoch) in [(first, "one"), (second, "two"), (third, "three")] {
-		run.update(
-			&serde_json::json!({"epoch":epoch,"tiers":{"":{}}}),
+	drop(skipped.finish().unwrap());
+	let mut live = publish("three");
+	live.update(&serde_json::json!({"epoch":"three"}), Timestamp::unscaled(0))
+		.unwrap();
+
+	first
+		.update(
+			&serde_json::json!({"epoch":"one","tiers":{"":{}}}),
 			Timestamp::unscaled(1),
 		)
 		.unwrap();
-		cached.push(run.finish().unwrap());
-	}
+	drop(first.finish().unwrap());
+	let frame = bucket.next().await.unwrap().unwrap();
+	assert_eq!(frame.epoch, "one".parse().unwrap());
+	assert!(frame.tiers.contains_key(""));
+	assert_eq!(bucket.next().await.unwrap().unwrap().epoch, "three".parse().unwrap());
+
 	lister.abort(moq_net::Error::Closed);
-	for epoch in ["one", "two", "three"] {
-		let frame = bucket.next().await.unwrap().unwrap();
-		assert_eq!(frame.epoch, epoch.parse().unwrap());
-		assert!(frame.tiers.contains_key(""));
-	}
+	live.update(
+		&serde_json::json!({"epoch":"three","tiers":{"":{}}}),
+		Timestamp::unscaled(1),
+	)
+	.unwrap();
+	drop(live.finish().unwrap());
+	let frame = bucket.next().await.unwrap().unwrap();
+	assert_eq!(frame.epoch, "three".parse().unwrap());
+	assert!(frame.tiers.contains_key(""));
 	assert!(matches!(
 		bucket.next().await,
 		Err(crate::Error::Net(moq_net::Error::Closed))
 	));
+	assert!(bucket.next().await.unwrap().is_none());
 }

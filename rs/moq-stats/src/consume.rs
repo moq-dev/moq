@@ -1,6 +1,5 @@
 //! The consuming half: typed readers over one published stats broadcast.
 
-use std::collections::VecDeque;
 use std::task::{Poll, ready};
 
 use moq_net::{Path, broadcast};
@@ -73,11 +72,11 @@ impl Consumer {
 	/// to be listed rather than failing while it has no traffic.
 	pub fn bucket(&self, bucket: impl Into<Path>) -> Result<BucketConsumer> {
 		Ok(BucketConsumer {
-			broadcast: self.broadcast.clone(),
 			bucket: bucket.into(),
-			listing: Listing::Live(self.broadcast.tracks()?),
-			run: None,
-			queued: VecDeque::new(),
+			state: BucketState::Live {
+				tracks: self.broadcast.tracks()?,
+				run: None,
+			},
 		})
 	}
 
@@ -189,81 +188,55 @@ impl PrefixConsumer {
 /// Each run is its own track, which the broadcast lists while the bucket has traffic. This reads
 /// the listed run to its end, then the next one listed, so a frame's [`epoch`](crate::BucketFrame::epoch)
 /// changes where a new run starts counting from zero.
+/// Runs that start and finish while the active run drains may disappear from the listing.
 pub struct BucketConsumer {
-	broadcast: broadcast::Consumer,
 	bucket: Path,
-	listing: Listing,
-	run: Option<Reader<crate::BucketFrame>>,
-	queued: VecDeque<std::sync::Arc<str>>,
+	state: BucketState,
 }
 
-enum Listing {
-	Live(broadcast::Tracks),
+enum BucketState {
+	Live {
+		tracks: broadcast::Tracks,
+		run: Option<Reader<crate::BucketFrame>>,
+	},
 	Ended,
-	Failed(moq_net::Error),
 }
 
 impl BucketConsumer {
-	/// Read each listed run to its end before returning the listing error or `None` on a clean end.
-	/// A run's subscription or decoding error ends just that run. The next call continues with
-	/// the next run.
+	/// Drain the active run before following the next listing or reporting a listing error once.
+	/// A subscription or decoding error ends just that run. Returns `None` after the listing ends.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<crate::BucketFrame>>> {
-		loop {
-			// Every listing change already queued first, so the next run is known when this one ends.
-			if let Listing::Live(tracks) = &mut self.listing
-				&& let Poll::Ready(event) = tracks.poll_next(waiter)
-			{
-				match event {
-					Ok(Some(event)) => self.listed(event),
-					Ok(None) => self.listing = Listing::Ended,
-					Err(err) => self.listing = Listing::Failed(err),
-				}
-				continue;
-			}
+		use broadcast::{Listed, TracksEvent};
 
-			if let Some(run) = &mut self.run {
-				let read = ready!(run.poll_latest(waiter));
+		let BucketState::Live { tracks, run } = &mut self.state else {
+			return Poll::Ready(Ok(None));
+		};
+		loop {
+			if let Some(active) = run {
+				let read = ready!(active.poll_latest(waiter));
 				if let Ok(Some(frame)) = read {
 					return Poll::Ready(Ok(Some(frame)));
 				}
-				self.run = None;
+				*run = None;
 				read?;
 			}
 
-			if let Some(name) = self.queued.pop_front() {
-				self.run = Some(reader(&self.broadcast, &name)?);
-				continue;
-			}
-			return match &self.listing {
-				Listing::Live(_) => Poll::Pending,
-				Listing::Ended => Poll::Ready(Ok(None)),
-				Listing::Failed(err) => {
-					let error = err.clone();
-					self.listing = Listing::Ended;
-					Poll::Ready(Err(error.into()))
-				}
+			// Leave unseen runs on the listing, where an add and finish can cancel.
+			let listed = ready!(tracks.poll_next(waiter));
+			let Ok(Some(event)) = listed else {
+				self.state = BucketState::Ended;
+				listed?;
+				return Poll::Ready(Ok(None));
 			};
-		}
-	}
-
-	fn listed(&mut self, event: broadcast::TracksEvent) {
-		use broadcast::{Kind, Listed, TracksEvent};
-		match event {
-			TracksEvent::Added {
+			if let TracksEvent::Added {
 				name,
 				info: Listed::Track(_),
 				..
-			} if crate::parse_bucket_track(&name).is_some_and(|(bucket, _)| bucket == self.bucket) => {
-				self.queued.push_back(name);
+			} = event && crate::parse_bucket_track(&name).is_some_and(|(bucket, _)| bucket == self.bucket)
+			{
+				*run = Some(reader(tracks.broadcast(), &name)?);
 			}
-			TracksEvent::Removed {
-				kind: Kind::Track,
-				name,
-				..
-			} => self.queued.retain(|queued| queued != &name),
-			// Finished tracks can still serve their cache. The active run ends on its own track.
-			_ => {}
 		}
 	}
 }
