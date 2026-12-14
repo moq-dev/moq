@@ -71,11 +71,7 @@ pub async fn web_connect(
 	let mut config = driver::client::Config::new(std::sync::Arc::new(crypto));
 	config.transport = transport;
 
-	let bind = match addr {
-		std::net::SocketAddr::V4(_) => "0.0.0.0:0",
-		std::net::SocketAddr::V6(_) => "[::]:0",
-	};
-	let socket = std::net::UdpSocket::bind(bind).expect("bind");
+	let socket = std::net::UdpSocket::bind((addr.ip(), 0)).expect("bind");
 	let endpoint = driver::endpoint::Endpoint::new(Default::default(), socket).expect("endpoint");
 	let conn = endpoint.connect(&config, addr, &host).expect("dial").await?;
 	web::Session::connect(conn, request).await
