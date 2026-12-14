@@ -7745,7 +7745,7 @@ impl RouteTable {
 					.filter(|(_, entry)| entry.live())
 					.map(|(entries, entry)| (Rooted::key(root, entry), entries, entry))
 					.collect();
-				above.sort_unstable_by(|(a, ..), (b, ..)| a.cmp(b));
+				above.sort_unstable_by_key(|(key, ..)| *key);
 				(above.into_iter()).find_map(|(_, entries, entry)| judge(entries, entry).then_some(entry))
 			}
 			None => None,
