@@ -212,15 +212,7 @@ impl Client {
 		catalog: &moq_mux::catalog::Producer,
 	) -> Result<End> {
 		let group = Arc::new(SessionGroup::default());
-		let (session, tracks) = self.describe(&group).await?;
-		if tracks.is_empty() {
-			let skipped = session
-				.streams()
-				.iter()
-				.map(|stream| format!("{}/{}", stream.media(), stream.encoding_name()))
-				.collect::<Vec<_>>();
-			return Err(Error::NoSupportedStream(skipped.join(", ")));
-		}
+		let (session, tracks) = self.describe(&group, true).await?;
 		let mut ingest = Ingest::new(self, &tracks, broadcast, catalog)?;
 		let mut session = self.play(session, &tracks).await?;
 
@@ -235,7 +227,7 @@ impl Client {
 				Outcome::Idle(demand) => demand,
 			};
 			drop(session);
-			ingest.pause(broadcast)?;
+			ingest.pause()?;
 			// Retina sends TEARDOWN on drop. Don't race the next SETUP against it on cameras
 			// with a single session slot, even when another viewer joins right away.
 			session = loop {
@@ -247,8 +239,8 @@ impl Client {
 					Either::Right((ready, _)) => ready?,
 				}
 				let reconnect = async {
-					let (session, offered) = self.describe(&group).await?;
-					if offered != tracks || !ingest.compatible(session.streams()) {
+					let (session, offered) = self.describe(&group, false).await?;
+					if offered != tracks {
 						return Ok(None);
 					}
 					self.play(session, &tracks).await.map(Some)
@@ -265,17 +257,21 @@ impl Client {
 			ingest.timebase = catalog.timebase();
 			ingest.timing = Timing::waiting(catalog, self.report_wait);
 		};
+		if end == End::Jumped {
+			tracing::warn!(url = %RedactedUrl::new(&self.url), "RTSP timeline or stream configuration changed");
+		}
 		ingest.finish()?;
 		Ok(end)
 	}
 
-	async fn describe(&self, group: &Arc<SessionGroup>) -> Result<(Session<Described>, Vec<Source>)> {
+	async fn describe(&self, group: &Arc<SessionGroup>, initial: bool) -> Result<(Session<Described>, Vec<Source>)> {
 		let options = SessionOptions::default()
 			.session_group(group.clone())
 			.creds(self.creds.clone())
 			.user_agent(concat!("moq-rtsp/", env!("CARGO_PKG_VERSION")).to_string());
 		let session = self.within(Session::describe(self.url.clone(), options)).await??;
 		let mut tracks = Vec::new();
+		let mut skipped = Vec::new();
 		for (index, stream) in session.streams().iter().enumerate() {
 			let kind = match (stream.media(), stream.encoding_name()) {
 				("video", "h264") => Kind::H264,
@@ -285,7 +281,9 @@ impl Client {
 					_ => None,
 				}),
 				(media, encoding) => {
-					tracing::warn!(url = %RedactedUrl::new(&self.url), "skipping unsupported RTSP stream {media}/{encoding}");
+					if initial {
+						skipped.push(format!("{media}/{encoding}"));
+					}
 					continue;
 				}
 			};
@@ -293,8 +291,13 @@ impl Client {
 				index,
 				kind,
 				rate: stream.clock_rate_hz(),
-				control: stream.control().cloned(),
 			});
+		}
+		if initial && tracks.is_empty() {
+			return Err(Error::NoSupportedStream(skipped.join(", ")));
+		}
+		if !skipped.is_empty() {
+			tracing::warn!(url = %RedactedUrl::new(&self.url), skipped = %skipped.join(", "), "skipping unsupported RTSP streams");
 		}
 		Ok((session, tracks))
 	}
@@ -348,21 +351,25 @@ impl Client {
 					return Err(Error::Stalled(self.keyframe_timeout));
 				}
 				Err(_) if due.is_some() => {
-					ingest.expire(false)?;
+					if ingest.expire(false)?.is_some() {
+						return Ok(Outcome::End(End::Jumped));
+					}
 					continue;
 				}
 				Err(_) => return Err(Error::Stalled(self.timeout)),
 			};
 			let Some(item) = item else {
 				// A session ending during a report wait still publishes what it held.
-				ingest.expire(true)?;
+				if ingest.expire(true)?.is_some() {
+					return Ok(Outcome::End(End::Jumped));
+				}
 				return Ok(Outcome::End(End::Closed));
 			};
 			let item = item?;
 			if matches!(item, CodecItem::VideoFrame(_) | CodecItem::AudioFrame(_)) {
 				deadline = kio::clock::now().saturating_add(self.timeout);
 			}
-			if ingest.push(item, session.streams(), self.on_demand)?.is_some() {
+			if ingest.push(item, session.streams())?.is_some() {
 				return Ok(Outcome::End(End::Jumped));
 			}
 			// Checked here too, since frames that keep arriving win every timed read.
@@ -399,14 +406,13 @@ enum Kind {
 	Aac(Option<Box<retina::codec::AudioParameters>>),
 }
 
-/// SDP identity of a published stream, including the mapping for cameras with several
-/// renditions of the same codec. Video parameter sets may arrive only in-band.
+/// Match streams by SDP index since control URLs can change per connection.
+/// Video parameter sets may arrive only in-band.
 #[derive(PartialEq, Eq)]
 struct Source {
 	index: usize,
 	kind: Kind,
 	rate: u32,
-	control: Option<Url>,
 }
 
 enum Mode {
@@ -562,12 +568,19 @@ impl Video {
 	}
 }
 
-struct Stream {
-	track: Track,
-	/// The probe's decoder parameters, including parameter sets absent from the SDP.
+/// What survives a pause alongside the codec importer.
+struct Resume {
+	/// Passive, so it sees markers even after broadcast close without creating demand.
+	reader: moq_net::track::Consumer,
+	/// The probe keyframe's decoder parameters, including sets supplied in-band.
 	parameters: Option<VideoParametersCodec>,
 	/// A camera can replay its last GOP at PLAY. Wait for media past the idle marker.
 	after: Option<u64>,
+}
+
+struct Stream {
+	track: Track,
+	resume: Option<Resume>,
 	/// The previous frame received's timestamp, in the stream's clock units since the session
 	/// start, and when it arrived.
 	last: Option<(i64, kio::clock::Instant)>,
@@ -602,11 +615,10 @@ enum StreamClock {
 }
 
 impl Stream {
-	fn new(track: Track, parameters: Option<VideoParametersCodec>) -> Self {
+	fn new(track: Track, resume: Option<Resume>) -> Self {
 		Self {
 			track,
-			parameters,
-			after: None,
+			resume,
 			last: None,
 			started: false,
 			held: None,
@@ -914,27 +926,31 @@ impl Ingest {
 		};
 		for source in tracks {
 			let index = source.index;
+			let (suffix, priority) = match source.kind {
+				Kind::H264 => (".avc3", hang::catalog::PRIORITY.video),
+				Kind::H265 => (".hev1", hang::catalog::PRIORITY.video),
+				Kind::Aac(_) => (".aac", hang::catalog::PRIORITY.audio),
+			};
+			let track = broadcast.unique_track(suffix, catalog.track_info(priority));
+			let resume = client.on_demand.then(|| Resume {
+				reader: track.consume(),
+				parameters: None,
+				after: None,
+			});
 			let track = match &source.kind {
-				Kind::H264 => {
-					let track = broadcast.unique_track(".avc3", catalog.track_info(hang::catalog::PRIORITY.video));
-					Track::Video(Box::new(Video::H264 {
-						split: h264::Split::new(),
-						import: h264::Import::new(track, reserved.clone(), Default::default())?,
-					}))
-				}
-				Kind::H265 => {
-					let track = broadcast.unique_track(".hev1", catalog.track_info(hang::catalog::PRIORITY.video));
-					Track::Video(Box::new(Video::H265 {
-						split: h265::Split::new(),
-						import: h265::Import::new(track, reserved.clone(), Default::default())?,
-					}))
-				}
+				Kind::H264 => Track::Video(Box::new(Video::H264 {
+					split: h264::Split::new(),
+					import: h264::Import::new(track, reserved.clone(), Default::default())?,
+				})),
+				Kind::H265 => Track::Video(Box::new(Video::H265 {
+					split: h265::Split::new(),
+					import: h265::Import::new(track, reserved.clone(), Default::default())?,
+				})),
 				Kind::Aac(audio) => {
 					let Some(params) = audio else {
 						return Err(Error::Rtsp("AAC stream without an AudioSpecificConfig".to_string()));
 					};
 					let config = aac::config(params.extra_data())?;
-					let track = broadcast.unique_track(".aac", catalog.track_info(hang::catalog::PRIORITY.audio));
 					Track::Aac {
 						import: Box::new(aac::Import::new(track, reserved.clone(), config)?),
 						join: moq_mux::container::Join::default(),
@@ -942,7 +958,7 @@ impl Ingest {
 				}
 			};
 			ingest.streams.resize_with(index, || None);
-			ingest.streams.push(Some(Stream::new(track, None)));
+			ingest.streams.push(Some(Stream::new(track, resume)));
 		}
 		Ok(ingest)
 	}
@@ -956,41 +972,26 @@ impl Ingest {
 				.all(|stream| stream.started || matches!(stream.track, Track::Aac { .. }))
 	}
 
-	fn compatible(&self, streams: &[retina::client::Stream]) -> bool {
-		self.streams
-			.iter()
-			.zip(streams)
-			.all(|(stream, offered)| match (stream, offered.parameters()) {
-				(Some(stream), Some(ParametersRef::Video(params))) => {
-					stream.parameters.as_ref() == Some(params.codec_params())
-				}
-				_ => true,
-			})
-	}
-
-	fn pause(&mut self, broadcast: &moq_net::broadcast::Producer) -> Result<()> {
+	fn pause(&mut self) -> Result<()> {
 		self.timing = Timing::Idle;
 		self.started = false;
 		for slot in &mut self.streams {
 			let Some(stream) = slot else { continue };
 			stream.track.pause(stream.started)?;
-			if stream.started {
-				let mut track = broadcast.consume().track(stream.track.demand().name())?;
-				if let Poll::Ready(Some(position)) = track.poll_largest(&kio::Waiter::noop()) {
-					stream.after = Some(position.group);
-				}
+			if stream.started
+				&& let Some(resume) = &mut stream.resume
+				&& let Poll::Ready(Some(position)) = resume.reader.poll_largest(&kio::Waiter::noop())
+			{
+				resume.after = Some(position.group);
 			}
-			*slot = slot.take().map(|old| Stream {
-				after: old.after,
-				..Stream::new(old.track, old.parameters)
-			});
+			*slot = slot.take().map(|old| Stream::new(old.track, old.resume));
 		}
 		Ok(())
 	}
 
 	/// Publish one depacketized item, or report that the timeline jumped. Until the session is
 	/// placed on the catalog's clock, items are held, then published in order.
-	fn push(&mut self, item: CodecItem, streams: &[retina::client::Stream], on_demand: bool) -> Result<Option<Jump>> {
+	fn push(&mut self, item: CodecItem, streams: &[retina::client::Stream]) -> Result<Option<Jump>> {
 		// A stream whose first frame comes after the session is placed is placed then, on these.
 		match &item {
 			CodecItem::Rtcp(rtcp) => {
@@ -1004,24 +1005,12 @@ impl Ingest {
 				if let Some((stream_id, timestamp, received)) = media(item)
 					&& let Some(stream) = self.streams.get_mut(stream_id).and_then(Option::as_mut)
 				{
-					if on_demand
-						&& let CodecItem::VideoFrame(frame) = item
-						&& (stream.fresh || frame.has_new_parameters())
-						&& let Some(params) = parameters(streams, item)
-					{
-						let sets = params.codec_params();
-						if stream.parameters.get_or_insert_with(|| sets.clone()) != sets {
-							return Ok(Some(Jump));
-						}
-					}
 					let (elapsed, rate) = (timestamp.elapsed(), timestamp.clock_rate().get());
 					// Checked as each frame arrives, held or not, so a reset during a report wait
 					// neither evicts what was held nor moves the stream's placement.
 					if stream.jumped(elapsed, rate, received, self.max_forward) {
 						// What came before the jump still publishes.
-						if self.ready(true) {
-							self.release()?;
-						}
+						self.expire(true)?;
 						return Ok(Some(Jump));
 					}
 					stream.last = Some((elapsed, received));
@@ -1037,8 +1026,7 @@ impl Ingest {
 
 		let Timing::Waiting(waiting) = &mut self.timing else {
 			let params = parameters(streams, &item);
-			self.publish(item, params)?;
-			return Ok(None);
+			return self.publish(item, params);
 		};
 		if media(&item).is_some_and(|(stream_id, ..)| self.streams.get(stream_id).is_some_and(Option::is_some)) {
 			let params = parameters(streams, &item).cloned();
@@ -1046,10 +1034,7 @@ impl Ingest {
 		}
 		// Checked here too, not only when the pull loop wakes for it: a timeout polls the session
 		// first, so frames that keep arriving ready would hold that wake off.
-		if self.ready(false) {
-			self.release()?;
-		}
-		Ok(None)
+		self.expire(false)
 	}
 
 	/// Whether a session still waiting can be placed: once it holds a frame, and every stream
@@ -1070,17 +1055,11 @@ impl Ingest {
 
 	/// Place a session still waiting once its report wait is over, or once it ends, and publish
 	/// what it held. The pull loop wakes for the first.
-	fn expire(&mut self, ending: bool) -> Result<()> {
-		if self.ready(ending) {
-			self.release()?;
+	fn expire(&mut self, ending: bool) -> Result<Option<Jump>> {
+		if !self.ready(ending) {
+			return Ok(None);
 		}
-		Ok(())
-	}
-
-	/// Place the session, and publish the frames it held.
-	///
-	/// Every stream holding a frame is placed; the earliest of their zeros is the timebase's.
-	fn release(&mut self) -> Result<()> {
+		// Every stream holding a frame is placed. The earliest of their zeros is the timebase's.
 		let reference = self
 			.streams
 			.iter_mut()
@@ -1113,13 +1092,15 @@ impl Ingest {
 		let Waiting { gate, held, .. } = *waiting;
 		drop(gate);
 		for (item, params) in held {
-			self.publish(item, params.as_ref())?;
+			if let Some(jump) = self.publish(item, params.as_ref())? {
+				return Ok(Some(jump));
+			}
 		}
-		Ok(())
+		Ok(None)
 	}
 
 	/// Publish one depacketized item under its stream's video `params`.
-	fn publish(&mut self, item: CodecItem, params: Option<&VideoParameters>) -> Result<()> {
+	fn publish(&mut self, item: CodecItem, params: Option<&VideoParameters>) -> Result<Option<Jump>> {
 		// An audio frame's length in clock units, so the frame that fills a group closes it.
 		let (stream_id, timestamp, data, changed, loss, length) = match &item {
 			CodecItem::VideoFrame(frame) => (
@@ -1139,13 +1120,13 @@ impl Ingest {
 				0,
 				Some(frame.frame_length().get()),
 			),
-			_ => return Ok(()),
+			_ => return Ok(None),
 		};
 		let Timing::Placed { reference, .. } = self.timing else {
 			unreachable!("frames publish once the session is placed");
 		};
 		let Some(stream) = self.streams.get_mut(stream_id).and_then(Option::as_mut) else {
-			return Ok(());
+			return Ok(None);
 		};
 
 		let elapsed = timestamp.elapsed();
@@ -1156,17 +1137,17 @@ impl Ingest {
 		let Ok(units) = u64::try_from(i128::from(elapsed) + offset) else {
 			// Captured more than [`LEAD`] before the session's start, such as a replay from long
 			// before PLAY: the timebase has no time for it, so drop it.
-			return Ok(());
+			return Ok(None);
 		};
 		let pts = moq_net::Timestamp::from_scale(units, u64::from(rate)).map_err(moq_mux::Error::from)?;
 		let pts = self.timebase.shift(pts)?;
-		if let Some(after) = stream.after
+		if let Some(after) = stream.resume.as_ref().and_then(|resume| resume.after)
 			&& pts
 				.convert(hang::container::TIMESCALE)
 				.map_err(moq_mux::Error::from)?
 				.value() <= after
 		{
-			return Ok(());
+			return Ok(None);
 		}
 
 		match &mut stream.track {
@@ -1174,7 +1155,7 @@ impl Ingest {
 				// Before any drop, so the next clean keyframe still gets retina's new parameters.
 				stream.fresh |= changed;
 				if stream.opened.is_some_and(|opened| elapsed < opened) {
-					return Ok(());
+					return Ok(None);
 				}
 				if loss > 0 {
 					// The pictures after a lost packet reference what it carried, so hold the
@@ -1185,17 +1166,28 @@ impl Ingest {
 						stream.held = Some(kio::clock::now());
 					}
 					video.reset();
-					return Ok(());
+					return Ok(None);
 				}
-				let params = params.filter(|_| stream.fresh);
-				let frames = video.split(data, params, pts)?;
+				let frames = video.split(data, params.filter(|_| stream.fresh), pts)?;
 				let keyframe = frames.iter().any(|frame| frame.keyframe);
+				// SDP can be stale until the first IDR overrides it. Compare the actual
+				// parameter sets at a clean random access point, including held frames.
+				if keyframe
+					&& stream.fresh && let Some(resume) = &mut stream.resume
+				{
+					let Some(sets) = params.map(VideoParameters::codec_params) else {
+						return Ok(None);
+					};
+					if resume.parameters.get_or_insert_with(|| sets.clone()) != sets {
+						return Ok(Some(Jump));
+					}
+				}
 				stream.fresh &= !keyframe;
 				if !stream.started || stream.held.is_some() {
 					// Publish nothing before a keyframe, by the splitter's reckoning (an IDR, an
 					// H.264 recovery point, or any H.265 IRAP picture).
 					if !frames.first().is_some_and(|frame| frame.keyframe) {
-						return Ok(());
+						return Ok(None);
 					}
 					stream.started = true;
 					stream.held = None;
@@ -1208,7 +1200,7 @@ impl Ingest {
 				if !stream.started {
 					// Audio waits for the first keyframe too.
 					if self.video && !self.started {
-						return Ok(());
+						return Ok(None);
 					}
 					stream.started = true;
 				}
@@ -1223,7 +1215,7 @@ impl Ingest {
 				}
 			}
 		}
-		Ok(())
+		Ok(None)
 	}
 
 	/// When the first video stream still owed a keyframe gives up: its first since the session

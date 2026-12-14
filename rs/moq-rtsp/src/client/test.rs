@@ -1719,7 +1719,8 @@ async fn on_demand_cancels_a_silent_resume_and_can_resume_again() {
 	let frame = next_frame(&mut audio).await;
 	assert!(frame.keyframe);
 	assert_eq!(frame.payload.as_ref(), b"new");
-	session.close().await;
+	drop(audio);
+	broadcast.close();
 	assert_eq!(within("the pull", pull).await.unwrap().unwrap(), End::Closed);
 }
 
@@ -1788,4 +1789,31 @@ fn demand_follows_the_union_of_media_subscriptions() {
 			}
 		}
 	}
+}
+
+#[tokio::test]
+async fn on_demand_compares_published_keyframes_even_with_stale_sdp() {
+	let clock = manual();
+	let server = Server::bind(vec![Media::H264 { sprop: true }]).await;
+	let (broadcast, catalog, pull) = pull(on_demand(&server));
+	let mut sps = fake::H264_SPS.to_vec();
+	sps[3] = 0x1e;
+	let mut probe = within("probe", server.accept(0)).await;
+	probe.video(0, 0, &[fake::H264_SLICE]).await;
+	probe.video(0, FRAME, &[&sps, fake::H264_PPS, fake::H264_IDR]).await;
+	within("probe TEARDOWN", probe.teardown).await.unwrap();
+	assert!(!pull.is_finished(), "provisional SDP is not the probe's keyframe");
+	let snapshot = catalog_with(&catalog, 1, 0).await;
+	clock.advance(Duration::from_secs(1));
+	let mut video = live(&broadcast, video_track(&snapshot)).await;
+	let mut session = within("resume", server.accept(0)).await;
+	session.video(0, 0, &[fake::H264_SLICE]).await;
+	session.video(0, FRAME, &[&sps, fake::H264_PPS, fake::H264_IDR]).await;
+	assert!(next_frame(&mut video).await.keyframe);
+	drop(video);
+	broadcast.close();
+	assert_eq!(
+		within("closing the broadcast", pull).await.unwrap().unwrap(),
+		End::Closed
+	);
 }
