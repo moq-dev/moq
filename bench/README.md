@@ -1087,7 +1087,8 @@ the table requires no new renderer or history file. A source's `paired.json`, as
 ### Paired comparison
 
 Weekly's Rust bench groups (`rust-bench`, `rust-session`, `rust-track`,
-`rust-shared`, `rust-relay`, `rust-extra`, `rust-standalone` and `rust-uring`) run `swole bench` paired with the last
+`rust-shared`, `rust-relay`, `rust-gateways`, `rust-extra`, `rust-standalone` and `rust-uring`)
+run `swole bench` paired with the last
 scheduled commit that ran that group, on the same runner, so week-to-week runner
 variance drops out. swole builds the base in its own worktree, then times each
 benchmark both sides have in two processes alive together, alternating which

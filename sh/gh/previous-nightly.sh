@@ -10,6 +10,11 @@ fi
 # Historical Nightly runs bridge the first Weekly after the split. A failed
 # regression gate still makes a usable base, but a setup failure does not.
 for workflow in weekly.yml nightly.yml; do
+    # Before Weekly split out gateways, the supplemental job ran moq-hls.
+    # Drop this bridge with the historical Nightly lookup.
+    if [[ $workflow == nightly.yml && $BENCH_JOB == "Rust gateway benchmarks" ]]; then
+        BENCH_JOB="Rust supplemental benchmarks"
+    fi
     runs=$(gh run list --workflow "$workflow" --branch main --event schedule --status completed --limit 100 \
         --json databaseId,headSha,conclusion --jq '.[] | select(.conclusion != "cancelled") | [.databaseId,.headSha] | @tsv')
     while IFS=$'\t' read -r run commit; do

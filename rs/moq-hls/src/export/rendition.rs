@@ -1909,6 +1909,8 @@ impl Fetch {
 			.and_then(|content| moq_net::Timestamp::from_micros(content.as_micros() as u64).ok());
 		let end = declared.or(content);
 		let fragment = muxer.fragment(row.segment as u32, frames, end)?;
+		#[cfg(feature = "_bench")]
+		crate::bench::FRAGMENTS.with(|n| n.set(n.get() + 1));
 		// Inline codec metadata was already decoded from these completed groups.
 		// Reuse it instead of fetching a newer, possibly unfinished group.
 		if let Some(bytes) = muxer.init()? {
@@ -1945,6 +1947,8 @@ impl Fetch {
 					self.state = Fetching::Track { binding, epoch };
 				}
 				Fetching::Track { binding, epoch } => {
+					#[cfg(feature = "_bench")]
+					ready!(crate::bench::poll_range(waiter));
 					let Some(source) = ready!(rendition.media.poll_group_track(binding, waiter))? else {
 						return Poll::Ready(Ok(false));
 					};
@@ -1953,6 +1957,11 @@ impl Fetch {
 						return Poll::Ready(Ok(false));
 					};
 					let span = source.span(first, last);
+					#[cfg(feature = "_bench")]
+					crate::bench::RANGES.with(|n| {
+						let (ranges, groups) = n.get();
+						n.set((ranges + 1, groups + row.groups.len()));
+					});
 					self.state = Fetching::Groups {
 						_binding: binding.clone(),
 						epoch: *epoch,

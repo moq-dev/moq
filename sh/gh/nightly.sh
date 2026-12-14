@@ -2,7 +2,7 @@
 # Keep benchmark builds together while unrelated weekly workloads run independently.
 set -euo pipefail
 
-usage='usage: just gh nightly rust-test|rust-test-apps|rust-bench|rust-session|rust-track|rust-shared|rust-relay|rust-extra|rust-standalone|rust-uring|js|bindings'
+usage='usage: just gh nightly rust-test|rust-test-apps|rust-bench|rust-session|rust-track|rust-shared|rust-relay|rust-gateways|rust-extra|rust-standalone|rust-uring|js|bindings'
 if [[ $# != 1 ]]; then
     echo "$usage" >&2
     exit 2
@@ -11,7 +11,7 @@ fi
 # rust2 measures them (see bench/README.md).
 case "$1" in
     bindings) report= ;;
-    rust-bench | rust-session | rust-track | rust-shared | rust-relay | rust-extra | rust-standalone | rust-uring) report=rust ;;
+    rust-bench | rust-session | rust-track | rust-shared | rust-relay | rust-gateways | rust-extra | rust-standalone | rust-uring) report=rust ;;
     rust-test | rust-test-apps) report=rust-test ;;
     js) report=js ;;
     *)
@@ -180,6 +180,9 @@ case "$1" in
         ;;
     rust-relay)
         swole relay -p moq-relay --features test-support --bench session --bench relay_endpoints
+        ;;
+    rust-gateways)
+        swole hls -p moq-hls --bench hls_export
         ;;
     # Keep added coverage out of the rust-bench and rust-shared legs. A paired run of it
     # outgrew one hour, so it splits in two of about equal build time: rust-extra's
