@@ -1691,6 +1691,8 @@ export class Producer {
 	#wire?: Wire;
 	// Lite-07: the wire names every start, so a gap waits for it however long that takes.
 	#proven = false;
+	// Peek the shared signal so a broadcast and track closed in the same turn observe close order.
+	#broadcastClosed?: GetPromise<null>;
 	// Told as this producer is released, before its track closes; see `hooks.onTrackRelease`.
 	#onRelease: ((finished: boolean) => void)[] = [];
 	// A copy some wire subscription fed, which knows the live feed only from its upstream's answer,
@@ -2022,7 +2024,11 @@ export class Producer {
 	}
 
 	static {
-		hooks.pendingTrack = (name) => new Producer(name, PENDING);
+		hooks.pendingTrack = (name, broadcastClosed) => {
+			const producer = new Producer(name, PENDING);
+			producer.#broadcastClosed = broadcastClosed;
+			return producer;
+		};
 		hooks.subscribeIn = (producer, options = Subscription.default(), audience) => {
 			const sink = new TrackState(options);
 			producer.#addSink(sink, audience);
@@ -4057,13 +4063,15 @@ export class Producer {
 	 * Release this producer. Idempotent.
 	 *
 	 * With an end declared ({@link finish} or {@link finishAt}), the track ends
-	 * there and its subscribers drain to it. Without one, subscribers end with a `Cancel`
-	 * {@link StreamError}: nothing finished it. The only way to stop a track, mirroring a dropped
+	 * there and its subscribers drain to it. Without one, subscribers get an `Unroutable`
+	 * {@link StreamError} if the broadcast already closed, or `Cancel` otherwise.
+	 * This is the only way to stop a track, mirroring a dropped
 	 * Rust `track::Producer`; refuse a request with an error through `Request.reject` instead.
 	 */
 	close(): void {
-		if (this.#state.end.peek() !== undefined) this.#close(undefined);
-		else this.#close(new StreamError(StreamCode.Cancel, { message: `track ${this.name} closed without finish` }));
+		if (this.#state.end.peek() !== undefined) return this.#close(undefined);
+		const code = this.#broadcastClosed?.peek() === null ? StreamCode.Unroutable : StreamCode.Cancel;
+		this.#close(new StreamError(code, { message: `track ${this.name} closed without finish` }));
 	}
 
 	// `abort` is undefined for a clean close, which keeps whatever end was declared. A received
@@ -4071,6 +4079,7 @@ export class Producer {
 	// content.
 	#close(abort: Error | undefined) {
 		if (this.#state.closed.peek() !== undefined) return;
+		this.#broadcastClosed = undefined;
 		// Told first, as a dropped Rust producer unlists before its track closes: it finished only
 		// when released cleanly at a declared end, and an abort never did.
 		const finished = abort === undefined && this.#state.end.peek() !== undefined;

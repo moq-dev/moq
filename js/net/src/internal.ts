@@ -1054,7 +1054,7 @@ interface Hooks {
 	/** Forward data carried by an existing stream without contributing another subscription's demand. */
 	observeDatagrams: (producer: datagram.Producer) => datagram.Consumer;
 	/** A track producer whose info waits on a request's acceptance or the wire, which only {@link Producer.accept} commits. */
-	pendingTrack: (name: string) => Producer;
+	pendingTrack: (name: string, broadcastClosed?: GetPromise<null>) => Producer;
 	/** A datagram producer awaiting a request's acceptance, which only {@link datagram.Request.accept} completes. */
 	pendingDatagrams: (name: string) => datagram.Producer;
 	/** Settles once this consumer is closed, the end of whatever request it serves. */

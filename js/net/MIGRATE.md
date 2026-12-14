@@ -150,7 +150,7 @@ Write literals with an `n` and compare bigints with `===` against another bigint
 `Group.Producer.close(abort?)` and `Track.Producer.close(abort?)` split by meaning.
 On a group, `finish()` is terminal and returns a `Group.Finished`; `abort()` takes no error and gives the copy up for now (its readers end with `StreamCode.Cancel`), `skip()` declares it never produced (its readers end with `StreamCode.Skip`), and either is a no-op after `finish()`.
 
-On a track, `finish()` declares the end and returns a `Track.Finished`, whose `requests()` can still create a late group below it, so groups below the end stay writable; then call `close()` to release the producer. A track has no `abort(err)`: `close()` without a declared end stops it, and its readers end with a `StreamCode.Cancel` stream error. Neither `Track.Producer` nor `Track.Finished` passes an error of yours to readers.
+On a track, `finish()` declares the end and returns a `Track.Finished`, whose `requests()` can still create a late group below it, so groups below the end stay writable; then call `close()` to release the producer. A track has no `abort(err)`: `close()` without a declared end stops it, and readers get `StreamCode.Unroutable` if the broadcast already closed or `StreamCode.Cancel` otherwise. Neither `Track.Producer` nor `Track.Finished` passes an error of yours to readers.
 
 `Track.Producer.finishAt(end)` takes a `Track.Position` (`{ group, frame }`), the first position never produced, instead of a sequence number.
 `Group.Consumer.close()` takes no error and releases only that handle.
@@ -169,7 +169,7 @@ group.finish();
 group.abort();
 track.finish();
 track.close();
-track.close(); // without finish(): readers end with StreamCode.Cancel
+track.close(); // without finish() while the broadcast is open: readers get StreamCode.Cancel
 ```
 
 ### Broadcast `close` takes no abort reason ([#4152](https://github.com/moq-dev/moq/pull/4152))
