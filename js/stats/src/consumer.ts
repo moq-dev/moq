@@ -228,14 +228,14 @@ export class OutcomeReader {
 			.ordered();
 	}
 
-	/** Read the next record, or undefined when closed. */
+	/** Read the next record, or undefined when closed. An unknown record rejects only its own read. */
 	next(): Promise<Outcome | undefined> {
 		const read = this.#reading.then(() => this.#read());
 		this.#reading = read.catch(() => this.close());
-		return read;
+		return read.then((payload) => (payload === undefined ? undefined : this.#decoder.decode(payload)));
 	}
 
-	async #read(): Promise<Outcome | undefined> {
+	async #read(): Promise<Uint8Array | undefined> {
 		while (!this.#closed) {
 			if (!this.#group) {
 				const group = await this.#track.nextGroup();
@@ -247,7 +247,7 @@ export class OutcomeReader {
 			}
 			const frame = await this.#group.readFrame();
 			if (this.#closed) return undefined;
-			if (frame) return this.#decoder.decode(frame.payload);
+			if (frame) return frame.payload;
 			this.#group.close();
 			this.#group = undefined;
 		}

@@ -229,8 +229,8 @@ reads every bucket's tracks; scope by bucket with an aggregating reader instead.
 
 A relay with [`roots`](/bin/relay/config#stats) on also gives each root its own
 stats, readable with a grant on that root alone. A session scoped to a root reads
-them at the same `<prefix>/node/<node>` paths, relative to its root, carrying the
-same tracks:
+them at the same `<prefix>/node/<node>` paths, relative to its root. Only the
+node broadcast carries session outcomes. Each root reports counters for
 
 - traffic on the broadcast paths at or under the root, named relative to it, and
 - the sessions and HTTP requests scoped to the root or to a root beneath it.
@@ -674,7 +674,7 @@ defaults a missing field to zero, so it can read an older relay.
 Outcome tracks use the [moq-json](/lib/rs/moq-json) stream codec. Each
 nonempty publish interval opens a separate compressed group keyed by its
 start in MoQ milliseconds. Read groups in ascending order and decode each
-frame independently. A late join can replay records from the current group.
+frame independently. A late join can replay cached records. Use `at` to filter older events.
 
 Each counter track is a snapshot track that sets
 the track's [compressed](/concept/compression) flag, so a session

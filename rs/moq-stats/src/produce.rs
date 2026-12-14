@@ -70,7 +70,7 @@ pub struct Config {
 	///
 	/// A root's view carries the traffic on paths at or under the root, named
 	/// relative to it, and the sessions scoped to the root or beneath it, in the
-	/// same tracks as the node's broadcast, bucketed where the node's are: by the
+	/// same counter tracks as the node's broadcast, bucketed where the node's are: by the
 	/// leading [`Self::depth`] segments of the full path. It is announced while a session scoped
 	/// to exactly that root is counted, plus the [`Self::linger`], and a root
 	/// returning after that is a new broadcast. The registry also stops counting
@@ -1669,6 +1669,12 @@ impl Drop for NodePublisher {
 		for (_, track) in self.buckets.drain() {
 			track.finish();
 		}
+		for (_, track) in self.outcomes.drain() {
+			if let Some(group) = track.group {
+				let _ = group.finish();
+			}
+			let _ = track.track.finish();
+		}
 		self.route.broadcast().close();
 	}
 }
@@ -3151,6 +3157,8 @@ mod tests {
 		handle.refuse(refused);
 		assert!(matches!(reader.next().await.unwrap(), Some(Outcome::Refused { .. })));
 		assert!(reader.next().now_or_never().is_none());
+		drop(producer);
+		assert_eq!(reader.next().await.unwrap(), None);
 	}
 
 	/// A held presence track is cumulative from when it was first held: it
