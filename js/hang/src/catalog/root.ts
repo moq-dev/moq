@@ -189,7 +189,6 @@ export function checkRenditions(root: Root): Root {
 }
 
 /**
-/**
  * The catalog as a publisher writes it: refused as every reader refuses it, with each entry's
  * `version` computed rather than carried, so an edit can't claim less than an entry uses, and an
  * empty `sync` left off the wire. No moq-hang-04 field reshapes the root, so the root `version` is
@@ -198,7 +197,7 @@ export function checkRenditions(root: Root): Root {
  * Takes the parsed catalog, never this function's own output: an unknown container or projection
  * is written as its original object, which no longer reads as the parsed wrapper.
  *
- * Throws {@link DuplicateRendition}. Mirrors Rust's catalog serializer.
+ * Throws {@link DuplicateRendition} for conflicting IDs and a schema error for malformed entries.
  */
 export function encode(root: Root): Root {
 	checkRenditions(root);
@@ -214,6 +213,9 @@ export function encode(root: Root): Root {
 	if (value.json) value.json = { ...value.json, tracks: versioned(value.json.tracks, entryVersion) };
 	if (value.binary) value.binary = { ...value.binary, tracks: versioned(value.binary.tracks, entryVersion) };
 	if (value.include) value.include = versioned(value.include, () => undefined);
+	// Check what the reader sees after recomputing versions. Returning the parsed copy
+	// would wrap unknown kinds again and strip extension fields.
+	RootSchema.parse(value);
 	return value;
 }
 

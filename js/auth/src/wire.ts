@@ -15,8 +15,8 @@ import { Prefix, parts } from "@moq/net/prefix";
 import * as z from "zod/mini";
 import type { Claims } from "./claims.ts";
 
-// The most segments a path may have; a prefix this deep has nothing beneath it.
-const MAX_SEGMENTS = 32;
+/** The most segments a path may have. A prefix this deep has nothing beneath it. */
+export const MAX_SEGMENTS = 32;
 
 /**
  * A list of prefix texts, each validated by `Prefix.parse`. A member holding a `*` is refused
