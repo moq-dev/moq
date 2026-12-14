@@ -519,7 +519,7 @@ mod test {
 		.boxed()
 	}
 
-	#[derive(Clone, Debug)]
+	#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 	struct PropertyStep {
 		value: Value,
 		reset: bool,
@@ -562,63 +562,65 @@ mod test {
 	}
 
 	#[test]
+	fn snapshot_codec_property_regressions() {
+		let cases: Vec<Regression> =
+			serde_json::from_str(include_str!("../../../../vectors/json/snapshot-regressions.json")).unwrap();
+		assert!(!cases.is_empty());
+		for case in cases {
+			eprintln!("{}", case.name);
+			check(case).unwrap();
+		}
+	}
+
+	#[test]
 	fn snapshot_codec_property_reconstructs_each_json_value() {
 		use proptest::prelude::*;
-		use proptest::test_runner::{Config as PropertyConfig, RngSeed, TestRunner};
-		let setting = |name: &str, fallback: u32, min: u32| {
-			let value = std::env::var(name).map_or(fallback, |value| {
-				value.parse::<u32>().expect("integer property setting")
-			});
-			assert!(
-				(min..=i32::MAX as u32).contains(&value),
-				"{name} outside supported range"
-			);
-			value
-		};
-		let seed = setting("MOQ_JSON_SEED", 0x6d6f71, 0);
-		let cases = setting("MOQ_JSON_CASES", 256, 1);
-		eprintln!("MOQ_JSON_SEED={seed} MOQ_JSON_CASES={cases}");
-		let mut runner = TestRunner::new(PropertyConfig {
-			cases,
-			rng_seed: RngSeed::Fixed(u64::from(seed)),
-			rng_algorithm: proptest::test_runner::RngAlgorithm::XorShift,
-			failure_persistence: None,
-			..Default::default()
+		let sequence = (any::<bool>(), property_sequence()).prop_map(|(deltas, steps)| Regression {
+			name: "snapshot regression".into(),
+			deltas,
+			steps,
 		});
-		let sequence = (any::<bool>(), property_sequence());
-		runner
-			.run(&sequence, |(deltas, steps)| {
-				let mut encoder = Encoder::<Value>::new(Config::default().with_deltas(deltas));
-				let mut decoder = super::super::Decoder::<Value>::new(super::super::consumer::Config::default());
-				for (index, step) in steps.iter().enumerate() {
-					if step.reset {
-						encoder.reset();
-					}
-					if step.restate {
-						let previous = decoder.decode().unwrap();
-						match encoder.snapshot().unwrap() {
-							Some(frame) => {
-								prop_assert!(frame.keyframe);
-								decoder.snapshot(&frame.payload).unwrap();
-								frame.commit();
-							}
-							None => prop_assert!(index == 0, "a value was encoded before step {}", index),
-						}
-						prop_assert_eq!(decoder.decode().unwrap(), previous, "restate before step {}", index);
-					}
-					if let Some(frame) = encoder.update(&step.value).unwrap() {
-						if frame.keyframe {
-							decoder.snapshot(&frame.payload).unwrap();
-						} else {
-							decoder.delta(&frame.payload).unwrap();
-						}
+		crate::property::run(sequence, check);
+	}
+
+	#[derive(Debug, serde::Serialize, serde::Deserialize)]
+	struct Regression {
+		name: String,
+		deltas: bool,
+		steps: Vec<PropertyStep>,
+	}
+
+	fn check(Regression { deltas, steps, .. }: Regression) -> proptest::test_runner::TestCaseResult {
+		use proptest::prelude::*;
+		let mut encoder = Encoder::<Value>::new(Config::default().with_deltas(deltas));
+		let mut decoder = super::super::Decoder::<Value>::new(super::super::consumer::Config::default());
+		for (index, step) in steps.iter().enumerate() {
+			if step.reset {
+				encoder.reset();
+			}
+			if step.restate {
+				let previous = decoder.decode().unwrap();
+				match encoder.snapshot().unwrap() {
+					Some(frame) => {
+						prop_assert!(frame.keyframe);
+						decoder.snapshot(&frame.payload).unwrap();
 						frame.commit();
 					}
-					prop_assert_eq!(decoder.decode().unwrap(), Some(step.value.clone()), "step {}", index);
+					None => prop_assert!(index == 0, "a value was encoded before step {}", index),
 				}
-				Ok(())
-			})
-			.unwrap();
+				prop_assert_eq!(decoder.decode().unwrap(), previous, "restate before step {}", index);
+			}
+			if let Some(frame) = encoder.update(&step.value).unwrap() {
+				if frame.keyframe {
+					decoder.snapshot(&frame.payload).unwrap();
+				} else {
+					decoder.delta(&frame.payload).unwrap();
+				}
+				frame.commit();
+			}
+			prop_assert_eq!(decoder.decode().unwrap(), Some(step.value.clone()), "step {}", index);
+		}
+		Ok(())
 	}
 
 	#[test]

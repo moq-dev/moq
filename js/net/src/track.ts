@@ -4493,7 +4493,7 @@ export class Subscriber {
 		drops: number;
 		edge: bigint;
 	};
-	// The received stale runs that do not settle this reader, and the terms they were judged
+	// The prefixes of received stale runs that do not settle this reader, and the terms they were judged
 	// under; see #unknownRuns.
 	#unknown?: {
 		drops: number;
@@ -4813,8 +4813,8 @@ export class Subscriber {
 	}
 
 	// The first drop of `[start, end)` this track holds that settles this reader, with why, which a
-	// start lowered to it owes once untold: a stale one only as `settles` judges it at the drop's own
-	// start within the run, not at a later range's start inside it as the drop scan also does. A front's reader reads a skip it kept or its serving copy's drop, less what
+	// start lowered to it owes once untold. Clip stale runs to the suffix the drop scan reports.
+	// A front's reader reads a skip it kept or its serving copy's drop, less what
 	// another copy may still deliver. Looked up one at a time, so a caller walking a long history
 	// holds none of it. Mirrors the Rust `Subscriber::next_settled_drop`.
 	#nextSettledDrop(start: bigint, end: bigint): DropRun | undefined | "pending" {
@@ -4824,7 +4824,8 @@ export class Subscriber {
 		const coverage = this.#coverage();
 		for (const held of this.#state.drops.walk(start, end)) {
 			const run = { ...held, start: max(held.start, start), end: min(held.end, end) };
-			if (settles(run, budget, coverage)) return run;
+			const settled = settledFrom(run, budget, coverage);
+			if (settled !== undefined) return { ...run, start: settled };
 		}
 		return undefined;
 	}
@@ -6114,7 +6115,7 @@ export class Subscriber {
 		};
 	}
 
-	// The received stale runs that do not settle this reader under `budget` and `coverage`,
+	// The prefixes of received stale runs that do not settle this reader under `budget` and `coverage`,
 	// lowest first. While the terms hold, only what changed since is judged again: a run the
 	// track replaced or forgot leaves the memo, and the runs the change left are judged anew, so a
 	// drop costs the memo the runs it touches. Once the set no longer remembers what it removed
@@ -6123,7 +6124,11 @@ export class Subscriber {
 	// `Misses::unknown`.
 	#unknownRuns(budget: Budget, coverage: Coverage): readonly DropRun[] {
 		const { drops } = this.#state;
-		const unsettled = (run: DropRun) => !settles(run, budget, coverage);
+		const unsettled = (run: DropRun): DropRun | undefined => {
+			const end = settledFrom(run, budget, coverage);
+			if (end === undefined) return run;
+			return run.start < end ? { ...run, end } : undefined;
+		};
 		const memo = this.#unknown;
 		const removed =
 			memo &&
@@ -6143,13 +6148,18 @@ export class Subscriber {
 			for (const changed of drops.since(memo.drops)) {
 				for (const run of drops.overlapping(changed.start, changed.end)) {
 					const at = runsFrom(runs, run.start);
-					if (unsettled(run) && runs[at] !== run) runs.splice(at, 0, run);
+					const prefix = unsettled(run);
+					if (prefix && runs[at]?.start !== run.start) runs.splice(at, 0, prefix);
 				}
 			}
 			memo.drops = drops.revision;
 			return runs;
 		}
-		const runs = drops.all.filter(unsettled);
+		const runs: DropRun[] = [];
+		for (const run of drops.all) {
+			const prefix = unsettled(run);
+			if (prefix) runs.push(prefix);
+		}
 		this.#unknown = { drops: drops.revision, budget, coverage, runs };
 		return runs;
 	}

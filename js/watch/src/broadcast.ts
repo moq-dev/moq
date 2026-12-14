@@ -89,7 +89,7 @@ function filterCatalog(catalog: Catalog.Root, usable: Usable): Catalog.Root {
 // An include whose catalog has been read: its ID and its broadcast's path.
 type Included = { id: string; path: Moq.Path.Valid; catalog: Catalog.Root };
 
-type Rendition = Catalog.VideoConfig | Catalog.AudioConfig;
+type Rendition = Catalog.VideoConfig | Catalog.AudioConfig | Catalog.TextConfig;
 
 // The broadcast and track a rendition reads, as one key: two entries with the same key are the
 // same media, whatever their IDs.
@@ -138,7 +138,7 @@ function mergeRenditions<T extends Rendition>(
 	return { renditions: Object.fromEntries(merged), first };
 }
 
-// The root catalog with each read include's usable video and audio renditions beside its own, as one
+// The root catalog with each include's usable video, audio and text renditions beside its own, as one
 // set to select from. The root's settings govern them all, since an include shares its timeline.
 // `root` is already filtered, so a stale entry of its own never hides an include's playable one, while
 // `raw` keeps every ID the root publishes reserved, so an include's ID never takes one over.
@@ -153,7 +153,7 @@ function withIncludes(
 
 	const taken = new Set([...Object.keys(raw.video?.renditions ?? {}), ...Object.keys(raw.audio?.renditions ?? {})]);
 	const seen = new Set<string>();
-	for (const renditions of [root.video?.renditions, root.audio?.renditions]) {
+	for (const renditions of [root.video?.renditions, root.audio?.renditions, root.text?.renditions]) {
 		for (const [id, config] of Object.entries(renditions ?? {})) {
 			const path = config.broadcast === undefined ? base : Path.tryResolve(base, config.broadcast);
 			if (path !== undefined) seen.add(mediaKey(path, Catalog.track(config, id)));
@@ -176,15 +176,26 @@ function withIncludes(
 		seen,
 		usable,
 	);
+	// Only video and audio share an ID namespace (Catalog.checkRenditions).
+	const text = mergeRenditions(
+		root.text?.renditions,
+		includes.map((include) => ({ include, renditions: include.catalog.text?.renditions })),
+		base,
+		new Set(Object.keys(raw.text?.renditions ?? {})),
+		seen,
+		usable,
+	);
 
 	// A root without a section of its own takes the display settings of the first include whose
 	// renditions made it in, so they describe media actually listed.
 	const videoSection = root.video ?? video.first?.catalog.video;
 	const audioSection = root.audio ?? audio.first?.catalog.audio;
+	const textSection = root.text ?? text.first?.catalog.text;
 	return {
 		...root,
 		video: videoSection && { ...videoSection, renditions: video.renditions },
 		audio: audioSection && { ...audioSection, renditions: audio.renditions },
+		text: textSection && { ...textSection, renditions: text.renditions },
 	};
 }
 
@@ -269,7 +280,7 @@ export type BroadcastOutput = {
 	// broadcast appears once that broadcast is announced, so this can change without a new catalog.
 	//
 	// It selects every include the catalog lists, as an HLS master does: it reads each include's
-	// catalog and lists its video and audio renditions beside its own as `<include>/<id>`, with a
+	// catalog and lists its video, audio and text renditions alongside its own as `<include>/<id>`, with a
 	// `broadcast` reference to where the media lives, so one selection spans them all. Only the
 	// selected rendition subscribes to media. One reading media already listed, such as the source
 	// an include relists, is left out, and an include's own `include` is never expanded.

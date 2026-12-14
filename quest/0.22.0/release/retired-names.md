@@ -40,7 +40,7 @@ doing nothing).
   publishers.
 - Deprecate with a message (added 2026-12-01, maintainer, /quest-run after
   the cut readiness check compared `release` with `main`), each naming the
-  replacement from `BREAKING.md`:
+  replacement from `rs/moq-net/MIGRATE.md` or `js/net/MIGRATE.md`:
   - `moq-pattern` and `@moq/pattern`, deleted in
     [moq-dev/moq#9800](https://github.com/moq-dev/moq/pull/9800): use
     `moq_net::{Prefix, Prefixes}` and `@moq/net/prefix`.

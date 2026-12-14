@@ -57,6 +57,8 @@ pub mod producer;
 
 #[cfg(test)]
 mod properties;
+#[cfg(test)]
+mod rollover;
 
 pub use consumer::Consumer;
 pub use decoder::{Decoder, Event, Group};

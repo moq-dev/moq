@@ -1025,4 +1025,8 @@ export const TransportSchema: ZodMiniPipe<ZodMiniString<string>, ZodMiniCatch<Zo
 	websocket: "websocket";
 	webtransport: "webtransport";
 }>>>;
+
+export namespace path {
+	export function normalize(path: string): string;
+}
 ```

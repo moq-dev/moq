@@ -227,7 +227,14 @@ export class Decoder {
 			const complete = finish !== undefined || effect.get(active.complete);
 			return { ...startupSpan(ranges, timestamp), complete };
 		});
-		this.#clock = this.sync.track({ target, startup });
+		this.#clock = this.sync.track({
+			target,
+			startup,
+			active: () => {
+				const active = this.#active.peek();
+				return active?.consumer ? { path: active.broadcast.path, consumer: active.consumer } : undefined;
+			},
+		});
 		this.#signals.cleanup(() => this.#clock.close());
 		this.#identity = this.#signals.computed((effect) => {
 			const config = effect.get(this.source.out.config);
@@ -719,7 +726,7 @@ class Rendition {
 		const consumer = new Container.Consumer(sub, {
 			format,
 			delay: this.#delay,
-			predecessor: this.consumer ?? this.#predecessor,
+			predecessor: this.consumer ?? this.#predecessor ?? this.clock.predecessor(this.broadcast.path),
 		});
 		effect.cleanup(() => consumer.close());
 		this.consumer = consumer;
