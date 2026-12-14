@@ -11063,7 +11063,7 @@ proptest::proptest! {
 				// Hiding most routes leaves the front without a visible winner.
 				let shown = |entry: &RouteEntry| match hide {
 					0 => true,
-					4 => entry.id % 4 == 0,
+					4 => entry.id.is_multiple_of(4),
 					hide => entry.id % 4 != hide,
 				};
 				let visible = |entry: &RouteEntry| entry.live() && shown(entry) && (!own || entry.node.is_none());
