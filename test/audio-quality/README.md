@@ -59,6 +59,19 @@ row grades the audio the player trimmed and how long audio took to return to the
 (`recover_ms`). Like the step, the change is timed from shaper startup, and `--duration` must
 exceed 30 s.
 
+Keep the outage in `recover_ms`: the listener hears the whole gap. To separate delivery from
+catch-up, run Chromium with `--capture`. At each sample subtract the largest `timestamp + duration`
+received by its `at` from its `clock`. Even a player skipping straight to the newest audio cannot
+get closer from behind. Compare that gap with the pre-stall median lag plus one frame.
+
+In [run 49172158894](https://github.com/moq-dev/moq/actions/runs/49172158894), 2 s after the first
+stalled sample the newest audio still trailed by 493 ms (Opus) and 447 ms (AAC). The first unstalled
+sample came 2255 and 2251 ms after onset respectively. Opus took another 751 ms to return within
+a frame, AAC was already there. Both native rows returned in 2749–2750 ms with no increase in
+the acceleration counter across the outage. Aim for recovery within about 2 s once current
+audio is available again. The 200 ms default stretch limits how much lag the player tries to
+make up at 10% before skipping.
+
 The AAC arm keeps ffmpeg's default PES packing, whose multi-frame bursts are the flush-span shape
 the reporter measured on the public relay (#3477). The source is a sine tone rather than a film, so a
 quiet quantum at the output is always a gap or a stall and never the soundtrack.
@@ -395,10 +408,10 @@ player's own count, which its stats panel shows, is read alongside:
   early. Its `p50` is where audio rests, so latency spent to buy fewer underruns shows there; its
   `p95` includes audio trailing through a stall. Natively, the presentation clock `moq play` paces
   video from (`sync::Consumer::position`).
-- `recover_ms`: the longest audio took to return after a disturbance: from the ring stalling, or
-  audio more than one codec frame off where it rested (its median lag over the 5 s before), either
-  way, to audio back within a frame of that rest: how long a stall costs, which a player may trade
-  against the audio it keeps. Budgeted on every browser and native row with a 1100 ms hiccup.
+- `recover_ms`: the longest stall or excursion until audio plays within one codec frame of its
+  recent rest (median lag over the preceding 5 s, excluding disturbances) or within 5 ms of the
+  shared clock. The stretch leaves that half hop alone, so after a clock adjustment audio can
+  settle there indefinitely. Budgeted on every browser and native row with a 1100 ms hiccup.
 - `converge_ms`: from first audio to the last time the target moved more than one 20 ms bucket from
   its final value.
 - `render_load`: Chromium's render capacity, the share of each quantum's budget the graph used.

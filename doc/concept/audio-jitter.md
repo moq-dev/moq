@@ -852,8 +852,8 @@ Every player plays received PCM onto the shared clock by one rule driven by
 audio's lag behind that clock: native playback in `rs/moq-audio`, and the
 browser in the AudioWorklet's ring in `js/watch`, live or buffered. Neither
 generates replacement audio for a missing packet, so a hole in the media plays
-as a hole. The estimator above is unchanged. Both share the decision, the
-splice, and the [corpus](#stretch-corpus) below.
+as a hole. Both share the decision, the splice, and the
+[corpus](#stretch-corpus) below.
 
 So in steady state audio plays on the shared clock at the playout delay. Audio
 off the clock by less than the `stretch` threshold plays faster or slower onto
@@ -862,7 +862,13 @@ content; past the threshold it snaps onto the clock, as video does. When the
 audio received ahead of the playhead is about to run out, playback slows down
 to bridge the gap, never trailing the clock past the threshold. A congestion
 stall within the threshold costs a slowdown, a gap, and a catch-up; one past it
-costs a skip. Audio that arrives trailing the clock past the threshold, such as a
+costs a skip. The default 200 ms threshold limits **media lag** before a
+skip. Silence can last longer while the network catches up. Once current
+audio returns, making up 200 ms at 10% takes about 2 s. It can take longer
+as the rate tapers near the clock or while the last 500 ms of buffer depth
+show too little room to speed up.
+
+Audio that arrives trailing the clock past the threshold, such as a
 publisher's replayed history ahead of the live edge, is decoded only to warm the
 codec and never reaches the playout buffer, so playback starts at the live edge
 instead of anchoring on the backlog. The exception is audio up to an end the
