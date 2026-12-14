@@ -75,6 +75,8 @@ pub struct MoqSubscription {
 	/// The spans of the track to deliver, or null for one range with no start, which `delay`
 	/// places: a live join `delay.min` behind the live edge, or everything `delay.max` still
 	/// considers fresh when `delay.min` is unstated. An empty list asks for nothing.
+	/// With null ranges, media readers request buffered or historical groups oldest first,
+	/// including decoder warmup. Live-edge joins and ordinary tracks default to newest first.
 	///
 	/// A request to the publisher, aggregated across every subscriber, and this
 	/// subscription's read filter: it reads only the groups its own ranges cover.

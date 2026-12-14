@@ -119,7 +119,9 @@ func delayFromFFI(d ffi.MoqDelay) Delay {
 // Subscription holds subscriber-side delivery preferences: the Delay (where a range with no
 // start begins and how late a non-latest group may fall before it is skipped) and the ranges
 // of the track to deliver, each with its own priority and order (nil for one Range with no
-// start at priority 0, newest first, while an empty non-nil slice asks for nothing).
+// start at priority 0, while an empty non-nil slice asks for nothing). With nil ranges,
+// media readers request buffered or historical groups oldest first, including decoder
+// warmup. Live-edge joins and ordinary track subscriptions default to newest first.
 //
 // The zero Subscription is moq-net's defaults, the same as DefaultSubscription.
 type Subscription struct {

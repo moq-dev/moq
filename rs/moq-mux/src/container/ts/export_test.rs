@@ -10793,7 +10793,8 @@ async fn a_subscription_states_the_whole_delay() {
 			[moq_net::track::Range::from(moq_net::track::Start::Live {
 				min: Some(min),
 				max: Some(delay),
-			})],
+			})
+			.with_order(moq_net::track::Order::Descending)],
 			"replay: {replay}"
 		);
 		drop((live, catalog));

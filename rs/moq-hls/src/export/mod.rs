@@ -3950,6 +3950,8 @@ mod tests {
 		// Peeking reports the segment's metadata and wire bytes before its media is built, without
 		// advancing.
 		let peek = segments.peek().await.unwrap().expect("a segment, not end");
+		let feed = media.track().subscription().expect("recording holds the feed");
+		assert_eq!(feed.ranges[0].order, moq_net::track::Order::Ascending);
 		assert_eq!(peek.segment, 0);
 		assert_eq!(peek.bytes, 5, "one 4-byte frame and its 1-byte timestamp");
 		assert_eq!(peek.duration, Duration::from_secs(2));

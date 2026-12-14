@@ -1734,14 +1734,16 @@ impl Reader {
 		// the pipeline's own latency is unknown here, so a missing group is waited for the max delay.
 		let playout =
 			moq_mux::container::Playout::new(moq_mux::container::Delay::default().with_max(max_delay), shape.warmup);
+		let mut range = moq_net::track::Range::ALL;
+		if !max_delay.is_zero() || !shape.warmup.is_zero() {
+			range.order = moq_net::track::Order::Ascending;
+		}
 		let subscriber = tokio::select! {
 			_ = cancel.changed() => return Exit::Done,
 			subscriber = async {
 				identity
 					.track(&shape.track)?
-					.subscribe(playout.subscription(
-						moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]),
-					))
+					.subscribe(playout.subscription(range.into()))
 					.await
 			} => match subscriber {
 				Ok(subscriber) => subscriber,
@@ -3098,7 +3100,8 @@ mod session_tests {
 			[moq_net::track::Range::from(moq_net::track::Start::Live {
 				min: Some(max_delay),
 				max: Some(max_delay),
-			})]
+			})
+			.with_order(moq_net::track::Order::Ascending)]
 		);
 
 		let _ = shutdown.send(true);
@@ -3138,7 +3141,8 @@ mod session_tests {
 			[moq_net::track::Range::from(moq_net::track::Start::Live {
 				min: Some(max_delay + warmup),
 				max: Some(max_delay + warmup),
-			})]
+			})
+			.with_order(moq_net::track::Order::Ascending)]
 		);
 
 		let _ = shutdown.send(true);

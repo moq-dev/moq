@@ -719,10 +719,11 @@ impl Consume {
 				driver
 					.watch(async move {
 						// The publisher must retain the history the decoder needs too.
-						let subscription = playout.subscription(
-							moq_net::track::Subscription::default()
-								.with_ranges([moq_net::track::Range::ALL.with_priority(C::PRIORITY)]),
-						);
+						let mut range = moq_net::track::Range::ALL.with_priority(C::PRIORITY);
+						if delay.min.or(delay.max) != Some(Duration::ZERO) || !playout.warmup.is_zero() {
+							range.order = moq_net::track::Order::Ascending;
+						}
+						let subscription = playout.subscription(range.into());
 						// Resolving a sibling broadcast can wait too, so the close races both steps.
 						let setup = async {
 							let binding = resolve(broadcast, origin, reference)?;
@@ -1962,7 +1963,8 @@ mod tests {
 							.map(|max| max.saturating_add(warmup))
 							.filter(|max| *max != Duration::MAX),
 					})
-					.with_priority(hang::catalog::PRIORITY.audio)]
+					.with_priority(hang::catalog::PRIORITY.audio)
+					.with_order(moq_net::track::Order::Ascending)]
 				);
 				consumer.cancel().await;
 			}

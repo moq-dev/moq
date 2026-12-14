@@ -1578,7 +1578,8 @@ impl MoqRendition {
 pub struct MoqMediaTrackConfig {
 	/// The catalog rendition to subscribe to.
 	pub rendition: MoqRendition,
-	/// Live delivery options, or defaults when absent.
+	/// Live delivery options, or defaults when absent. Without explicit ranges, a buffered
+	/// media join asks for the oldest group first. Explicit ranges keep their own order.
 	#[uniffi(default = None)]
 	pub subscription: Option<MoqSubscription>,
 }
@@ -1749,7 +1750,8 @@ mod read_tests {
 			[moq_net::track::Range::from(moq_net::track::Start::Live {
 				min: Some(DELAY + WARMUP),
 				max: Some(DELAY + WARMUP),
-			})]
+			})
+			.with_order(moq_net::track::Order::Ascending)]
 		);
 	}
 
@@ -2010,12 +2012,13 @@ impl MoqMediaTrackConsumer {
 		// subscription if init parsing fails.
 		let media = media_container(container, kind)?;
 		let binding = broadcast.binding(reference.as_deref())?;
-		let (subscription, delay) = match subscription {
-			Some(subscription) => subscription.resolve()?,
-			None => (
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]),
-				Default::default(),
-			),
+		let options = subscription.unwrap_or_else(crate::consumer::moq_subscription_defaults);
+		let edge = options.delay.min.or(options.delay.max) == Some(std::time::Duration::ZERO);
+		let (subscription, delay) = if options.ranges.is_none() && (!edge || !warmup.is_zero()) {
+			let range = moq_net::track::Range::ALL.with_order(moq_net::track::Order::Ascending);
+			(range.into(), options.delay.into())
+		} else {
+			options.resolve()?
 		};
 		let playout = moq_mux::container::Playout::new(delay, warmup);
 		let subscription = playout.subscription(subscription);

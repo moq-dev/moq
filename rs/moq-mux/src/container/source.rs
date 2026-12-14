@@ -217,8 +217,9 @@ pub(crate) struct ExportSource {
 	state: SourceState,
 	/// Where the subscription starts behind the live edge, and how late a group may fall.
 	delay: crate::container::Delay,
-	/// The delay the consumer skips and starts at, if not the one the subscription states.
-	skip: Option<crate::container::Delay>,
+	/// A muxer with its own release clock can choose its skip budget and delivery order
+	/// independently of where it joins.
+	delivery: Option<(crate::container::Delay, moq_net::track::Order)>,
 	transform: Option<VideoTransform>,
 	/// Resolved codec configuration record (avcC / hvcC / AudioSpecificConfig /
 	/// OpusHead). Some once the codec config is available - from the catalog
@@ -400,7 +401,7 @@ impl ExportSource {
 			state: target.request(source, media),
 			target,
 			delay,
-			skip: None,
+			delivery: None,
 			transform: None,
 			description: None,
 			video_codec: None,
@@ -501,11 +502,9 @@ impl ExportSource {
 		self
 	}
 
-	/// Skip and start at `delay` instead of the subscription's own, which still tells the
-	/// publisher how long to keep a group: for a reader that asks the publisher for more than
-	/// it plays out itself.
-	pub(crate) fn skipping_at(mut self, delay: crate::container::Delay) -> Self {
-		self.skip = Some(delay);
+	/// Ask for groups in `order` and skip at `delay`, independently of the subscription's join.
+	pub(crate) fn delivery(mut self, delay: crate::container::Delay, order: moq_net::track::Order) -> Self {
+		self.delivery = Some((delay, order));
 		self
 	}
 
@@ -713,15 +712,21 @@ impl ExportSource {
 			let opening = match subscribing {
 				Some(opening) => opening,
 				None => {
-					let subscription =
-						moq_net::track::Subscription::default().with_ranges([floor_range(start.floor, self.delay)]);
 					// A live start reads from the newest group, so it joins there: history behind the
 					// edge would only be skipped, after crowding out the newest group on a narrow path.
 					let delay = match start.live {
 						true => self.delay.with_min(Duration::ZERO),
 						false => self.delay,
 					};
-					let subscription = self.source.subscription(delay.subscription(subscription));
+					// Drain a buffered join in playback order before its oldest group expires.
+					// An edge join needs fresh groups first to keep up on a congested path.
+					let order = match self.delivery {
+						Some((_, order)) => order,
+						None if delay.min.or(delay.max) == Some(Duration::ZERO) => moq_net::track::Order::Descending,
+						None => moq_net::track::Order::Ascending,
+					};
+					let range = floor_range(start.floor, delay).with_order(order);
+					let subscription = self.source.subscription(delay.subscription(range.into()));
 					subscribing.insert(binding.subscribe(&self.target.track, subscription).into_inner())
 				}
 			};
@@ -755,7 +760,7 @@ impl ExportSource {
 			// takes the delay from here rather than from it.
 			let consumer = Consumer::new(track, media)
 				.continuing(reached)
-				.skipping_at(self.skip.unwrap_or(self.delay))
+				.skipping_at(self.delivery.map_or(self.delay, |(delay, _)| delay))
 				.with_opaque_groups(opaque);
 			// The floor is local to this reader: the subscription keeps its live budget.
 			let consumer = match floor {
@@ -1378,10 +1383,19 @@ mod tests {
 	/// newest group by a group or two.
 	#[tokio::test(start_paused = true)]
 	async fn latency_is_sent_with_the_initial_subscription() {
-		for live_start in [false, true] {
+		use moq_net::track::{Order, Range, Start};
+
+		let max = Some(Duration::from_secs(10));
+		let edge = Some(Duration::ZERO);
+		for (min, max, live_start, join, order) in [
+			(None, max, false, max, Order::Ascending),
+			(max, max, false, max, Order::Ascending),
+			(edge, max, false, edge, Order::Descending),
+			(max, max, true, edge, Order::Descending),
+			(None, None, false, None, Order::Ascending),
+		] {
 			let live = Live::avc3();
-			let max_delay = std::time::Duration::from_secs(10);
-			let delay = crate::container::Delay::default().with_max(max_delay);
+			let delay = crate::container::Delay::default().with_min(min).with_max(max);
 			let export = ExportSource::for_video(&live.source().await, live.track.name(), &video(None), delay)
 				.unwrap()
 				.expect("fixture should produce a video rendition");
@@ -1393,20 +1407,21 @@ mod tests {
 			let observed = kio::wait(|waiter| {
 				let _ = export.poll_read(waiter);
 				match live.track.subscription() {
-					Some(subscription) => Poll::Ready(subscription.ranges.iter().find_map(|range| match range.start {
-						moq_net::track::Start::Live { min, max } => Some((min, max)),
-						_ => None,
-					})),
+					Some(subscription) => Poll::Ready(subscription),
 					None => Poll::Pending,
 				}
 			})
 			.await;
 
-			let min = match live_start {
-				true => std::time::Duration::ZERO,
-				false => max_delay,
+			let start = match join {
+				Some(_) => Start::Live { min: join, max },
+				None => Start::Oldest,
 			};
-			assert_eq!(observed, Some((Some(min), Some(max_delay))), "live start: {live_start}");
+			assert_eq!(
+				observed.ranges,
+				[Range::from(start).with_order(order)],
+				"min: {min:?}, live start: {live_start}"
+			);
 		}
 	}
 

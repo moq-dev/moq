@@ -83,5 +83,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Buffered exports pick their group order by measurement](/quest/0.22.x/export-order.md) - the send-order half of the same outage
 - [Per-stream and per-datagram deadlines](/quest/m4/quic-deadline.md) - faster recovery below a deadline
