@@ -79,8 +79,8 @@ pub struct Config {
 	pub datagram_send_buffer_size: usize,
 	/// How long to wait for the peer's transport parameters, or `None` for forever
 	pub handshake_timeout: Option<Duration>,
-	/// How often to probe the round-trip time with QX_PING, or `None` not to; record versions
-	/// only
+	/// RTT probe interval for QX_PING, or `None` to disable. Probes can fire up to an eighth
+	/// early on record versions, the only versions supporting probes.
 	pub rtt_interval: Option<Duration>,
 	/// Application protocols to negotiate in-band, in preference order, for transports
 	/// without ALPN; `None` when it was negotiated out of band or not at all, which makes a

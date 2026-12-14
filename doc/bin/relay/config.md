@@ -143,7 +143,7 @@ A set value also governs QMux sessions (WebSocket, `tcp://`, `tls://`,
 wait behind TCP's retransmit backoff.
 
 `ping_interval` is how long a peer may go unheard before a PING probes it, on
-QUIC and QMux alike (each QUIC connection probes up to an eighth of it early, so
+QUIC and QMux alike (each connection probes up to an eighth of it early, so
 idle connections don't all probe at once); the peer counts as stale once unheard for twice it. Leave
 it unset to derive it from the effective idle timeout (the one both ends settle on,
 floored as below): 3/10 of it, so
