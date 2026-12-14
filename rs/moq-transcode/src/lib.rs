@@ -1494,9 +1494,18 @@ mod tests {
 
 		// Real frames, so the counters are counting encoding rather than intent.
 		let mut group = subscriber.next_group().await.unwrap().unwrap();
-		group.read_frame().await.unwrap().unwrap();
-		assert!(rendition.frames() > 0);
+		while group.read_frame().await.unwrap().is_some() {}
+		assert_eq!(rendition.frames(), 5);
+		assert_eq!(rendition.lateness().p99(), None, "cached join");
 		assert!(rendition.bytes() > 0);
+
+		media_group(&source._track, Open::Append, testing::frames(10, 5))
+			.finish()
+			.unwrap();
+		let mut group = subscriber.next_group().await.unwrap().unwrap();
+		while group.read_frame().await.unwrap().is_some() {}
+		assert_eq!(rendition.frames(), 10);
+		assert!(rendition.lateness().p99().is_some(), "live after catch-up");
 
 		// Demand gone: the rung stops encoding and the cursor reports the edge.
 		drop(group);

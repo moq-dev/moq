@@ -31,11 +31,7 @@ pub(crate) fn secret(provider: &rustls::crypto::CryptoProvider, out: &mut [u8]) 
 }
 
 #[cfg(test)]
-pub(crate) use seeded::{rng, secret, std_rng};
-
-// Only the crate's `tests` module reseeds, and it needs a rustls provider.
-#[cfg(test)]
-pub(crate) use seeded::reseed;
+pub(crate) use seeded::{reseed, rng, secret, std_rng};
 
 #[cfg(test)]
 mod seeded {

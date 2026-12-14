@@ -25,7 +25,7 @@ passed 257 tests in 8.7 s. It omitted the workspace recipe's
 `KIO_LOCK_ORDER=1`, so it does not isolate concurrency.
 
 Decided 2026-12-13 (afk, /quest-afk): leave the known import, RTSP and
-report timeouts with the [lock-order investigation](/quest/0.22.0/moq-cli-tests-crash-under-full-run.md).
+report timeouts with the [lock-order investigation](https://github.com/moq-dev/moq/pull/11725).
 Trace the first error on the catalog subscription and the peer's stream
 end with the checker enabled. Compare the same fixture on the unboxed
 base before attributing the violation to delay or the allocation. Check

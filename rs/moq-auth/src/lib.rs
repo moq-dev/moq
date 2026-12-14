@@ -43,7 +43,7 @@ mod generate;
 mod grant;
 mod key;
 mod key_id;
-mod path;
+pub mod path;
 mod rate;
 mod request;
 mod set;

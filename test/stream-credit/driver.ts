@@ -8,7 +8,7 @@
  * Each track keeps one group open at a time, the way a live video track keeps its GOP open, so
  * the relay wants 300 streams to the tab at once. Subscriber priority decides who gets them.
  * Exits 0 when the two protected tiers received every group whole, every subscription ended cleanly
- * soon after the publisher finished, and the low tier lost frames.
+ * soon after the publisher finished, the low tier lost frames, and lite-07 fetched each interrupted group whole.
  *
  * @module
  */
@@ -154,7 +154,7 @@ try {
 		throw new Error(`the tab did not subscribe within ${timeoutMs} ms`);
 	log(`tab subscribed to ${plan.tracks.length} tracks`);
 
-	const reading = page.evaluate(() => window.report());
+	const reading = page.evaluate(() => window.drained()).then(() => true);
 	// Left pending if the drain times out, and rejected once the browser closes.
 	reading.catch(() => {});
 	// Every track keeps one group open: the previous one finishes as the next one starts. The high
@@ -200,7 +200,9 @@ try {
 
 	const drained = await Promise.race([reading, sleep(DRAIN_MS).then(() => undefined)]);
 	if (drained) {
-		report = drained;
+		const result = page.evaluate(() => window.report());
+		report = await Promise.race([result, sleep(timeoutMs).then(() => undefined)]);
+		if (!report) failures.push(`fetches and session close did not finish within ${timeoutMs} ms`);
 	} else {
 		const pending = await page.evaluate(() => window.pending());
 		failures.push(`${pending.length} subscriptions still open ${DRAIN_MS} ms after the publisher finished`);
@@ -232,6 +234,7 @@ function judge(report: Report) {
 	if (report.closed) failures.push(`the tab's session closed with ${report.closed}`);
 	// Frames read per tier, the measure of who the streams went to: a live-edge reader's group
 	// goes stale as its successor starts, so most of its groups end early by design.
+	let fetched = 0;
 	const frames = new Map<Tier, number>(TIERS.map((tier) => [tier, 0]));
 	for (const received of report.tracks) {
 		const track = plan.tracks.find((t) => t.name === received.name);
@@ -249,6 +252,13 @@ function judge(report: Report) {
 			if (group.frames.some((frame, i) => frame !== expected[i]))
 				fail(`group ${group.sequence} read ${JSON.stringify(group.frames)}`);
 			frames.set(tier, (frames.get(tier) ?? 0) + group.frames.length);
+			if (version === "moq-lite-07" && group.error !== undefined) {
+				fetched++;
+				if (JSON.stringify(group.fetched) !== JSON.stringify(expected))
+					fail(
+						`group ${group.sequence} stopped (${group.error}) and fetched ${JSON.stringify(group.fetched)}`,
+					);
+			}
 			// The protected tiers ask for every group, so none may stop early.
 			if (tier.every && (group.error || group.frames.length !== expected.length))
 				fail(`group ${group.sequence} stopped after ${group.frames.length} frames: ${group.error}`);
@@ -259,6 +269,10 @@ function judge(report: Report) {
 		}
 	}
 
+	if (version === "moq-lite-07") {
+		log(`fetched ${fetched} interrupted groups after live delivery`);
+		if (!fetched) failures.push("no interrupted group to fetch");
+	}
 	const share = TIERS.map((tier) => {
 		const tracks = report.tracks.filter((t) => tierOf.get(t.name) === tier);
 		const ratio = (frames.get(tier) ?? 0) / (tracks.length * GROUPS * 2);

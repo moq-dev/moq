@@ -601,6 +601,35 @@ impl Identity {
 	}
 }
 
+/// The caller's larger receive buffer also sets the muxer's delay before SRT sends.
+#[tokio::test]
+async fn export_uses_the_negotiated_send_latency() {
+	const REQUESTED: Duration = Duration::from_secs(2);
+	let mut server = loopback().await;
+	let caller = tokio::spawn(call(server.local_addr(), "#!::r=live,m=request", REQUESTED));
+	let Some(Request::Play(play)) = server.accept().await else {
+		panic!("expected a play request");
+	};
+	let (origin, driver) = origin::Producer::new(origin::Config::default());
+	tokio::spawn(moq_net::clock::run(driver));
+	let mut source = Identity::publish(&origin, "audio");
+	let consumer = origin.consume();
+	let receive = async {
+		let mut receiver = caller.await.unwrap();
+		assert_eq!(receiver.settings().recv_tsbpd_latency, REQUESTED);
+		let start = kio::clock::now();
+		source.write(1, 0);
+		// The SRT timestamp excludes the receiver's own TSBPD wait.
+		let (sent, _) = receiver.recv().await.expect("egress closed before sending");
+		let delay = sent.saturating_duration_since(start);
+		assert!(delay >= REQUESTED, "first payload sent after {delay:?}");
+	};
+	tokio::select! {
+		result = play.accept(Export::new(&consumer, moq_net::Path::from_static("live"))) => panic!("egress ended: {result:?}"),
+		() = receive => {}
+	}
+}
+
 /// Accept one `m=request` caller for `live` with `follow` and `stitch`, returning the
 /// receiving socket and the egress task.
 async fn egress(

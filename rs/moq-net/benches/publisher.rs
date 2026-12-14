@@ -21,6 +21,11 @@
 //! up, so a drop costing every range shows as a slope over `ranges`, and one costing every
 //! drop before it as a slope over `drops`.
 //!
+//! `publisher_ranked` drains by ranked reads, as a lite-07 publisher waiting for stream credit
+//! picks, a `backlog` of groups that a live join newest first finds stale and the history
+//! oldest first still wants. A read that judges the backlog afresh each time shows up as a
+//! slope over `backlog`.
+//!
 //! Run with `cargo bench -p moq-net --features _fuzz --bench publisher`.
 
 use std::fmt;
@@ -178,6 +183,22 @@ fn spread(case: Dropping) -> (CoverageBench, u64) {
 fn publisher_drop((mut run, drops): (CoverageBench, u64)) -> CoverageBench {
 	run.give_up(drops);
 	run
+}
+
+/// Groups in the backlog a ranked read drains.
+const BACKLOG: [u64; 3] = [64, 512, 4096];
+
+mod publisher_ranked {
+	use moq_net::fuzz::RankedDrain;
+	use swole::bench;
+
+	use super::BACKLOG;
+
+	#[bench(args = BACKLOG, setup = RankedDrain::new, items = |backlog: u64| backlog - 2)]
+	fn drain(mut run: RankedDrain) -> RankedDrain {
+		run.drain();
+		run
+	}
 }
 
 fn main() {

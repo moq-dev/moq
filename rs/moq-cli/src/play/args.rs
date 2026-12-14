@@ -58,10 +58,10 @@ pub struct Args {
 
 	/// How far playback trails the live edge: `auto`, or a fixed duration.
 	///
-	/// The playout delay: every frame is presented this long after the live edge, which is
-	/// how late one may arrive and still make its slot. `auto` measures how unevenly audio and video
-	/// arrive and follows the larger target, so a bursty publisher gets a buffer deep
-	/// enough to play through them. A duration fixes the delay instead, and doubles as the
+	/// The first video picture appears immediately while the buffer fills. Paced playback
+	/// then trails the live edge by this delay. `auto` measures how unevenly audio and
+	/// video arrive and follows the larger target, giving bursty streams a buffer deep
+	/// enough to play through bursts. A duration fixes the delay instead, and doubles as the
 	/// staleness budget, since nothing older than the playhead is worth presenting. The
 	/// speaker holds the delay, with a 50ms floor under it, so a smaller value than that
 	/// does not reach the picture either.

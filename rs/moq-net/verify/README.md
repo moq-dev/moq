@@ -4,6 +4,27 @@ What the `verify-*` skills in `.claude/skills/` share. Each skill names its own 
 
 Each `.tla` header states its model and scope, each rule and `.cfg` comment says what it checks, and an `\* Open finding:` line marks a config expected to fail: nightly runs every config and fails if one of those passes.
 
+## Stream credit
+
+The TLC command in `verify-credit` now covers receive credit only. For every reference to
+`SendCredit.tla` or its configs, run the [send-credit checks](../src/transport/open/model.rs)
+with the async session driver enabled.
+
+```sh
+quest gate nix develop --command just rs test -p moq-net --lib --features async -E 'test(transport::open) | test(serve_group_test)'
+```
+
+The five `send_credit*` tests run the queue and cursor through exhaustive search and weakly
+fair liveness checks. They pin the distinct-state counts for the base, priority, two-stream,
+live and mixed-range configurations. The witnesses cover preemption, waiting, give-back and
+blocking behind a live stream.
+
+Keep `World::poll` in step with `TrackRun::poll_step` and `poll_track` in
+[the publisher](../src/lite/publisher.rs). Refresh ranks, skip the open for a rank change,
+then check the cache before retrying. The model supplies the peer and cache. The driver
+tests cover the boundary, including wake delivery, registration, cancellation, listing
+streams under the lock and returning displaced groups unread.
+
 ## Reading a failure
 
 A counterexample is a path through the model, not yet a bug. Replay it on the code with the skill's helpers. If the code does not follow the path, decide which side is wrong: fix a model that misdescribes the code, and keep a model that states the intended behavior, reporting the gap in the code. If it does, report the path and the rule in the code's words. Do not weaken a rule, add a constraint, or shrink the bounds until the check passes.

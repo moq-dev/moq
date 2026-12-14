@@ -274,6 +274,33 @@ fn internal(reason: &str) -> Error {
 pub(crate) struct Watch(std::sync::Weak<ConnectionInner>);
 
 impl Watch {
+	/// Whether the connection or its driver is still around.
+	pub(crate) fn is_live(&self) -> bool {
+		self.0.strong_count() > 0
+	}
+
+	/// Close the connection now, unless it is gone, and wait until its close is on the
+	/// socket, or until it ended otherwise.
+	///
+	/// The close is issued by this call, not on the future's first poll.
+	pub(crate) fn close(&self, error_code: VarInt, reason: &str) -> impl Future<Output = ()> + Send + use<> {
+		let conn = self.0.upgrade();
+		if let Some(conn) = &conn {
+			conn.state.lock().close(error_code, reason.to_string());
+		}
+		kio::wait(move |waiter| {
+			let Some(conn) = &conn else {
+				return Poll::Ready(());
+			};
+			let mut state = conn.state.lock();
+			if state.closed.is_some() {
+				return Poll::Ready(());
+			}
+			waiter.register(&mut state.closed_waiters);
+			Poll::Pending
+		})
+	}
+
 	/// Where the connection stands, or why that cannot be said
 	pub(crate) fn describe(&self) -> String {
 		let Some(conn) = self.0.upgrade() else {

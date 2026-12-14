@@ -109,6 +109,21 @@ impl FrameRate {
 		u32::try_from((scaled + divisor / 2) / divisor).unwrap_or(u32::MAX)
 	}
 
+	/// Round up so a capture slot never opens before a full interval has passed.
+	#[cfg(all(
+		feature = "capture",
+		any(
+			all(target_os = "linux", feature = "pipewire"),
+			target_os = "macos",
+			ios_capture,
+			target_os = "windows",
+			test
+		)
+	))]
+	pub(crate) fn interval(self) -> Duration {
+		Duration::from_nanos((1_000_000_000 * u64::from(self.denominator)).div_ceil(u64::from(self.numerator)))
+	}
+
 	#[cfg(feature = "capture")]
 	pub(crate) const fn integer(value: u32) -> Self {
 		Self {

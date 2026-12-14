@@ -63,7 +63,8 @@ because TCP's retransmit backoff can hold a probe back for seconds after an
 outage. Set `websocket.idleTimeout` in `@moq/net` or `quic.idle_timeout` in
 `moq-tokio` to change it. A quiet session probes its peer with a QMux PING, as
 QUIC does, every 3/10 of the timeout or at `quic.ping_interval` in `moq-tokio`,
-and reports it stale once it goes unheard for two probe intervals. Set it to `null` and
+and reports it stale after two full intervals of silence. In `moq-tokio`, keep-alive
+and RTT probes can fire up to an eighth early. Set the idle timeout to `null` and
 `none` on both ends, with no `quic.ping_interval`, and a quiet session sends nothing at all, which lets a
 server that sleeps between messages stay asleep; behind a proxy with its own
 idle limit, such as Cloudflare's of about 100 s, expect the proxy to close it
