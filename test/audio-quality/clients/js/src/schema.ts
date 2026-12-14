@@ -601,7 +601,7 @@ export type Void = {
 /** Everything one row produced: the graded numbers and what makes them trustworthy. */
 export type Summary = {
 	/** Bumped when a metric's meaning changes, not when one is added. */
-	version: 1;
+	version: 2;
 	row: Row;
 	/** Graded window, after the warmup. */
 	windowMs: Ms;

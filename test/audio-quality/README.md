@@ -410,7 +410,7 @@ player's own count, which its stats panel shows, is read alongside:
   video from (`sync::Consumer::position`).
 - `recover_ms`: the longest stall or excursion until audio plays within one codec frame of its
   recent rest (median lag over the preceding 5 s, excluding disturbances) or within 5 ms of the
-  shared clock. The stretch leaves that half hop alone, so after a clock adjustment audio can
+  shared clock (added in summary version 2). The stretch leaves that half hop alone, so audio can
   settle there indefinitely. Budgeted on every browser and native row with a 1100 ms hiccup.
 - `converge_ms`: from first audio to the last time the target moved more than one 20 ms bucket from
   its final value.

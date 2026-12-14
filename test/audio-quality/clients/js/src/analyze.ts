@@ -373,7 +373,7 @@ export function analyze(input: Input): Summary {
 	];
 
 	return {
-		version: 1,
+		version: 2,
 		row,
 		windowMs: round(t1 - t0) ?? 0,
 		warmupMs,
