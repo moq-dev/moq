@@ -44,7 +44,7 @@ impl<T> Watch<T> {
 	///
 	/// Then `f` is not called: the waiter is registered for the next change and this
 	/// returns [`Poll::Pending`]. Any waiter will do, not only the one the last poll used.
-	#[cfg_attr(feature = "sim", track_caller)]
+	#[cfg_attr(any(debug_assertions, feature = "sim"), track_caller)]
 	pub fn poll<F, R>(&mut self, waiter: &Waiter, f: F) -> Poll<Result<R, Ref<'_, T>>>
 	where
 		F: FnOnce(&Ref<'_, T>) -> Poll<R>,

@@ -9,7 +9,8 @@ import { Estimator, type Order } from "../order.ts";
 import { Slot } from "../publication.ts";
 import { hardwareReliable } from "../support/video.ts";
 import type { Capture } from "./capture.ts";
-import { codecKey, type EncodeOptions, probeScale, Quantizer, type Scale } from "./quantizer.ts";
+import { H264, type Probe, probeConfig, probeEncoder } from "./probe.ts";
+import { type EncodeOptions, Quantizer, type Scale } from "./quantizer.ts";
 import { normalizeSource, type Source } from "./types.ts";
 
 // The keyframe interval when the config sets none.
@@ -929,9 +930,7 @@ export class Encoder {
 
 			// H.264
 			// Almost always has hardware encoding and decoding.
-			"avc1.640028",
-			"avc1.4D401F",
-			"avc1.42E01E",
+			...H264,
 
 			// AV1
 			// One day will get moved higher up the list, but hardware decoding is rare.
@@ -950,9 +949,7 @@ export class Encoder {
 		const SOFTWARE_CODECS = [
 			// Now try software encoding for simple enough codecs.
 			// H.264
-			"avc1.640028", // High
-			"avc1.4D401F", // Main
-			"avc1.42E01E", // Baseline
+			...H264,
 
 			// VP8
 			"vp8",
@@ -985,35 +982,22 @@ export class Encoder {
 			// or bitrate. The bitrate is the ceiling rather than the grant, so a bandwidth estimate never
 			// re-probes. Constant is the fallback mode, so a codec without it is skipped; the default,
 			// variable, aims at an average with no peak, which would overshoot the price ABR pays.
-			const config: Probe["config"] = {
+			const config = probeConfig({
 				codec,
 				width: dimensions.width,
 				height: dimensions.height,
 				framerate: target.framerate,
 				bitrate: ceiling(codec, dimensions, target),
-				bitrateMode: "constant",
-				latencyMode: "realtime",
 				hardwareAcceleration,
-				// Annex B keeps the parameter sets in band, so the catalog carries no description and a
-				// keyframe can change the size. The probe refuses an encoder that ignores this.
-				avc: codec.startsWith("avc1") ? { format: "annexb" } : undefined,
-				// @ts-expect-error TypeScript's DOM lib lacks the HEVC codec registration's `hevc` config.
-				hevc: codec.startsWith("hev1") ? { format: "annexb" } : undefined,
-			};
+			});
 
 			const support = await effect.race([VideoEncoder.isConfigSupported(config)]);
 			if (!support) return;
 			if (!support.supported) continue;
 
-			// Constant quality under the cap where the encoder honors a per-frame quantizer.
-			const quantizer = await probeQuantizer(config, effect);
-			if (!quantizer) return;
-			const { scale } = quantizer;
-			if (scale) config.bitrateMode = "quantizer";
-
 			const probed = await probeEncoder(config, effect);
 			if (!probed) return;
-			if ("reported" in probed) return { config, reported: probed.reported, scale };
+			if ("reported" in probed) return probed;
 			console.warn(`moq-publish: skipping ${codec}: ${probed.refused}`);
 		}
 
@@ -1054,18 +1038,6 @@ type Target = {
 	maxPixels?: number;
 	bitrateScale: number;
 	maxBitrate?: number;
-};
-
-// A hardware probe result.
-type Probe = {
-	// The config the browser accepted and encoded a probe frame with. Its bitrate is the ceiling,
-	// before any bandwidth grant.
-	config: VideoEncoderConfig & { framerate: number; bitrate: number };
-	// The codec string the encoder reported for it, as the catalog advertises it: `avc3`/`hev1` for
-	// Annex B.
-	reported: string;
-	// How the encoder reads a per-frame quantizer, when the config runs in quantizer mode.
-	scale?: Scale;
 };
 
 // A probe and the slot it ran for; another slot starts its own ceiling.
@@ -1116,124 +1088,6 @@ function black(config: VideoEncoderConfig, timestamp: number): VideoFrame {
 	data.fill(0x10, 0, luma);
 	data.fill(0x80, luma);
 	return new VideoFrame(data, { format: "I420", codedWidth: width, codedHeight: height, timestamp });
-}
-
-// How many frames the probe encodes. Three are enough for a B-frame to come out of order; one more
-// is headroom.
-const PROBE_FRAMES = 4;
-
-// Encode a few frames with a throwaway encoder and return the codec string it reports, like
-// moq-video's `Config::probe`. The encoder picks the profile and level it actually writes, so reading
-// them back lets the rendition be advertised before a subscriber starts the real encoder, without a
-// claim the first keyframe would contradict. It closes before the config resolves, so it never
-// overlaps the first real encoder; only a re-probe while serving briefly holds two sessions.
-//
-// Refuses an encoder whose output the track can't carry, so the caller moves on to the next codec:
-// - Output that reorders. The catalog declares none, but Firefox's software H.264 still emits
-//   B-frames for High and Main under realtime latency.
-// - H.264 or HEVC that isn't Annex B. Safari 26 accepts `hevc: { format: "annexb" }` but emits
-//   length-prefixed NAL units with an hvcC description, which no subscriber can decode. A
-//   description means length-prefixed output (per the AVC and HEVC WebCodecs registrations), which
-//   also catches a four-byte length that happens to read as a start code, such as `00 00 01 2c`.
-async function probeEncoder(
-	config: VideoEncoderConfig,
-	effect: Effect,
-): Promise<{ reported: string } | { refused: string } | undefined> {
-	let reported: string | undefined;
-	let reordered = false;
-	let last: number | undefined;
-	let first: Uint8Array | undefined;
-	let described = false;
-	const encoder = new VideoEncoder({
-		output: (chunk, metadata) => {
-			reported ??= metadata?.decoderConfig?.codec;
-			if (last !== undefined && chunk.timestamp <= last) reordered = true;
-			last = chunk.timestamp;
-			if (metadata?.decoderConfig?.description) described = true;
-			if (!first) {
-				first = new Uint8Array(chunk.byteLength);
-				chunk.copyTo(first);
-			}
-		},
-		// flush() rejects with the same error.
-		error: () => {},
-	});
-
-	// A superseded probe must release its codec even if the browser never settles flush().
-	const close = () => {
-		if (encoder.state !== "closed") encoder.close();
-	};
-	effect.cleanup(close);
-
-	try {
-		encoder.configure(config);
-
-		// Mid-gray, since the pictures only have to make the encoder emit its config and pick an order.
-		const { width, height } = config;
-		const data = new Uint8Array((width * height * 3) / 2).fill(0x80);
-		for (let i = 0; i < PROBE_FRAMES; i++) {
-			const frame = new VideoFrame(data, {
-				format: "I420",
-				codedWidth: width,
-				codedHeight: height,
-				timestamp: Math.round((i * 1_000_000) / (config.framerate ?? 30)),
-			});
-			try {
-				encoder.encode(frame, { keyFrame: i === 0 });
-			} finally {
-				frame.close();
-			}
-		}
-
-		await effect.race([encoder.flush()]);
-		if (effect.abort.aborted) return;
-	} finally {
-		close();
-	}
-
-	if (!reported) throw new Error(`${config.codec} encoder reported no codec string`);
-	if (reordered) return { refused: "its encoder reorders frames despite realtime latency" };
-	if (requestsAnnexB(config.codec) && (described || !(first && startsWithStartCode(first)))) {
-		return { refused: "its encoder ignored the requested Annex B format" };
-	}
-	return { reported: requestsAnnexB(config.codec) ? inBand(reported) : reported };
-}
-
-// The codec string for Annex B output, which carries its parameter sets in band: `avc3`/`hev1`
-// rather than the `avc1`/`hvc1` an encoder reports, which would say they live in a description the
-// catalog doesn't carry. Only the catalog changes: Safari refuses `avc3` as an encoder string, and the
-// watcher opens an `avc3` rendition as `avc1` where it must.
-function inBand(codec: string): string {
-	if (codec.startsWith("avc1.")) return `avc3.${codec.slice(5)}`;
-	if (codec.startsWith("hvc1.")) return `hev1.${codec.slice(5)}`;
-	return codec;
-}
-
-// How `config`'s encoder reads a per-frame quantizer, when its codec has one and the encoder both
-// accepts quantizer mode and honors the value; a browser may accept the mode and ignore it.
-// Undefined when superseded.
-async function probeQuantizer(config: VideoEncoderConfig, effect: Effect): Promise<{ scale?: Scale } | undefined> {
-	const codec = codecKey(config.codec);
-	if (!codec) return {};
-	// Safari 26 doesn't know the mode, and throws rather than reporting it unsupported.
-	const supported = VideoEncoder.isConfigSupported({ ...config, bitrateMode: "quantizer" }).catch(() => ({
-		supported: false,
-	}));
-	const support = await effect.race([supported]);
-	if (!support) return;
-	if (!support.supported) return {};
-	return probeScale(config, codec, effect);
-}
-
-// The codecs the probe configures for Annex B output.
-function requestsAnnexB(codec: string): boolean {
-	return codec.startsWith("avc1") || codec.startsWith("hev1");
-}
-
-// Whether `data` opens with an Annex B start code: 00 00 01, with an optional leading zero byte.
-function startsWithStartCode(data: Uint8Array): boolean {
-	if (data[0] !== 0 || data[1] !== 0) return false;
-	return data[2] === 1 || (data[2] === 0 && data[3] === 1);
 }
 
 // Scale the bitrate for more efficient codecs, relative to H.264.

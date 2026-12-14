@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -301,8 +302,8 @@ def bump(root, config, target):
         path = root / path
         requirement = template.format(version=target, next_minor=minor + 1)
         edits[path] = replace(edits.get(path, path.read_text()), pattern, requirement)
-    with restoring(root, metadata, edits):
-        set_rust(root, [p.name for p in selected if p.ecosystem == "rust"], target)
+    with restoring(root, metadata, edits) as changelogs:
+        set_rust(root, [p.name for p in selected if p.ecosystem == "rust"], target, changelogs)
         for path, text in edits.items():
             path.write_text(text)
         config = {**config, "minor": f"{major}.{minor}"}
@@ -332,8 +333,8 @@ def bump_group(root, config, group, target):
     versions = published_versions(metadata)
     groups = config["groups"]["rust"]
     held = {g: {n: versions.get(n) for n in members} for g, members in groups.items() if g != group}
-    with restoring(root, metadata, {}):
-        set_rust(root, behind, target)
+    with restoring(root, metadata, {}) as changelogs:
+        set_rust(root, behind, target, changelogs)
         check(root, config, held)
 
 
@@ -341,10 +342,15 @@ def bump_group(root, config, group, target):
 def restoring(root, metadata, edits):
     """Restore every file a version change can touch if it fails partway."""
     paths = {root / "Cargo.toml", root / "Cargo.lock", root / "version.json", *edits, *standalone_locks(root)}
-    paths.update(Path(p["manifest_path"]) for p in metadata["packages"] if p["id"] in metadata["workspace_members"])
+    manifests = {
+        p["name"]: Path(p["manifest_path"]) for p in metadata["packages"] if p["id"] in metadata["workspace_members"]
+    }
+    changelogs = {name: path.with_name("CHANGELOG.md") for name, path in manifests.items()}
+    paths.update(manifests.values())
+    paths.update(changelogs.values())
     originals = {path: path.read_bytes() if path.exists() else None for path in paths}
     try:
-        yield
+        yield changelogs
     except BaseException:
         for path, original in originals.items():
             if original is None:
@@ -354,7 +360,27 @@ def restoring(root, metadata, edits):
         raise
 
 
-def set_rust(root, names, target):
+def stamp_changelog(path, name, target, today):
+    if not path.exists():
+        return
+    text = path.read_text()
+    unreleased = re.search(r"^## \[Unreleased\][ \t]*$", text, re.MULTILINE)
+    if not unreleased:
+        return
+    rest = text[unreleased.end() :]
+    entries = re.split(r"^## ", rest, maxsplit=1, flags=re.MULTILINE)[0]
+    if not entries.strip():
+        return
+    versions = re.findall(r"^## \[(\d+\.\d+\.\d+)\]", rest, re.MULTILINE)
+    if target in versions:
+        return
+    heading = f"## [{target}]"
+    if versions:
+        heading += f"(https://github.com/moq-dev/moq/compare/{name}-v{versions[0]}...{name}-v{target})"
+    path.write_text(f"{text[: unreleased.end()]}\n\n{heading} - {today}{rest}")
+
+
+def set_rust(root, names, target, changelogs):
     """Set crate versions and every workspace requirement on them with release-plz."""
     if not names:
         return
@@ -363,13 +389,16 @@ def set_rust(root, names, target):
     if version(found) < (0, 4, 1):
         raise ValueError(f"release-plz {found} is older than 0.4.1; use the Nix dev shell's")
     # set-version otherwise renames the last release heading, including published
-    # history, and refuses crates without a changelog; release-pr writes entries later.
+    # history, and refuses crates without a changelog. Stamp only pending entries ourselves.
     scratch = root / ".tmp"
     scratch.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=scratch, prefix="version-") as temporary:
         config_path = Path(temporary) / "release-plz.toml"
         config_path.write_text("[workspace]\nchangelog_update = false\n")
         run(root, "release-plz", "set-version", "--config", str(config_path), *[f"{n}@{target}" for n in names])
+    today = date.today()
+    for name in names:
+        stamp_changelog(changelogs[name], name, target, today)
     # Path dependents outside the workspace lock its versions too. Edit only those
     # entries, as a resolve would need every dependency of those projects cached.
     for lock in standalone_locks(root):

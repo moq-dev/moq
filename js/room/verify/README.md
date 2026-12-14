@@ -9,6 +9,7 @@ until the reconnect announces him again.
 | Rule | Holds when |
 | --- | --- |
 | `LeavingStopsPublishing` | Someone who has not joined the room, or has left it, publishes nothing to it. |
+| `WatchingLiveAliases` | Each kind with an announced path has one player watching a live alias. |
 
 Every participant also leaves your screen while your connection is down and
 comes back once it reconnects.
@@ -26,8 +27,7 @@ comes back once it reconnects.
 quest gate just js tla room/verify/Room.tla
 ```
 
-`Room.cfg` plays only Bob's camera; add `"screen"` to
-`Kinds` to play his share too.
+`Room.cfg` plays Bob's camera and screen, each with and without the `.hang` suffix.
 
 ## Left out
 

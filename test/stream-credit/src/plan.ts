@@ -27,6 +27,8 @@ interface Group {
 	at?: number;
 	/** Why reading its frames stopped early. */
 	error?: string;
+	/** A separate lite-07 fetch after live delivery stopped, or its failure. */
+	fetched?: string[] | string;
 }
 
 /** What one subscription read. */

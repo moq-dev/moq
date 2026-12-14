@@ -547,7 +547,7 @@ async fn live(
 					// this rung's copy on its own thread. Supported GPU paths feed the
 					// encoder without touching the CPU. The resize carries the source's
 					// color space across, which is what the encoder signals.
-					encoder.encode(rung, frame, ready).await?;
+					encoder.encode_live(rung, frame, ready).await?;
 					claim_drain(&mut current, producer, claims, &active, &mut encoder)?;
 				}
 				Some(Item::End(end)) => {
@@ -1259,18 +1259,10 @@ impl Pipeline {
 		self.encoder.flush().await
 	}
 
-	/// Hand every decoded frame to the encoder.
-	///
-	/// Each picture is stamped once `receive()` returns, as the live feed does, so a
-	/// decoder's conversion to CPU pixels stays out of its lateness. All are stamped
-	/// before any encode, so time queued behind earlier pictures still counts.
+	/// Fetches produce billable frames, but have no live deadline.
 	async fn transfer(&mut self) -> Result<(), Error> {
-		let mut pictures = Vec::new();
 		while let Some(raw) = self.decoder.receive()? {
-			pictures.push((raw, Instant::now()));
-		}
-		for (raw, ready) in pictures {
-			self.encoder.encode(&self.rung, raw, ready).await?;
+			self.encoder.encode(&self.rung, raw, None).await?;
 		}
 		Ok(())
 	}
@@ -1279,6 +1271,17 @@ impl Pipeline {
 struct Encoded {
 	frame: moq_video::encode::Encoded,
 	ready: Option<Instant>,
+}
+
+/// Per-listener startup work that must not be charged to live input.
+#[derive(Default)]
+enum Startup {
+	#[default]
+	Opening,
+	/// Ignore pictures already queued when the encoder finished the cached prefix.
+	Draining(Instant),
+	/// Queue delay inherited from those ignored pictures, shrinking as the rung catches up.
+	Live { inherited: std::time::Duration },
 }
 
 /// A rung's encoder, opened from the first frame it is handed: it writes that
@@ -1293,6 +1296,7 @@ struct Encoder {
 	open: Option<(moq_video::encode::Sink, moq_video::Color)>,
 	/// The tail of encoders closed by a switch, received ahead of the open one's output.
 	tail: VecDeque<Encoded>,
+	startup: Startup,
 	/// Pending input times, matched by presentation timestamp because an encoder can buffer,
 	/// reorder, or skip pictures. Kept only as far back as the live feed can buffer a rung.
 	timing: VecDeque<(moq_net::Timestamp, Option<Instant>)>,
@@ -1322,6 +1326,36 @@ impl Encoder {
 		Ok(())
 	}
 
+	/// Exclude pictures queued during open or while processing cached input.
+	/// Keep the cutoff fixed afterwards so sustained overload remains visible.
+	async fn encode_live(
+		&mut self,
+		rung: &Rung,
+		frame: impl Into<Arc<moq_video::Frame>>,
+		ready: Option<Instant>,
+	) -> Result<(), Error> {
+		let sample = match (&self.startup, ready) {
+			(Startup::Opening, _) | (_, None) => {
+				self.encode(rung, frame, None).await?;
+				self.startup = Startup::Draining(Instant::now());
+				return Ok(());
+			}
+			(Startup::Draining(start), Some(time)) if time < *start => None,
+			(phase, Some(time)) => {
+				// The first eligible picture can still wait behind pre-open work.
+				// Discount only that much queueing, never a later increase.
+				let queued = time.elapsed();
+				let inherited = match phase {
+					Startup::Live { inherited } => queued.min(*inherited),
+					_ => queued,
+				};
+				self.startup = Startup::Live { inherited };
+				Some(time.saturating_add(inherited))
+			}
+		};
+		self.encode(rung, frame, sample).await
+	}
+
 	/// Encode one frame, at any size, reopening first if its space changed.
 	///
 	/// The previous encoder's tail is received ahead of the frame, in order.
@@ -1329,7 +1363,7 @@ impl Encoder {
 		&mut self,
 		rung: &Rung,
 		frame: impl Into<Arc<moq_video::Frame>>,
-		ready: Instant,
+		ready: Option<Instant>,
 	) -> Result<(), Error> {
 		let frame = frame.into();
 		// The space the encoder will see, after it scales the frame: an unlabelled
@@ -1404,8 +1438,7 @@ impl Encoder {
 		Ok(())
 	}
 
-	fn remember(&mut self, timestamp: moq_net::Timestamp, ready: Instant) {
-		let mut ready = Some(ready);
+	fn remember(&mut self, timestamp: moq_net::Timestamp, mut ready: Option<Instant>) {
 		// A codec can skip either picture. Timing stays usable if every candidate was ready together.
 		if self
 			.timing
@@ -1458,12 +1491,17 @@ mod tests {
 		let encoded = |timestamp| moq_video::encode::Encoded::new(timestamp, Bytes::new(), false);
 
 		let mut encoder = Encoder::default();
-		encoder.remember(duplicate, first);
-		encoder.remember(other, second);
-		encoder.remember(duplicate, third);
+		encoder.remember(duplicate, Some(first));
+		encoder.remember(other, Some(second));
+		encoder.remember(duplicate, Some(third));
 		assert_eq!(encoder.stamp(encoded(other)).ready, Some(second));
 		// Only one of the two pictures made it through. We cannot tell which.
 		assert_eq!(encoder.stamp(encoded(duplicate)).ready, None);
+
+		// A buffered catch-up picture can share a timestamp with the first live one.
+		encoder.remember(other, None);
+		encoder.remember(other, Some(third));
+		assert_eq!(encoder.stamp(encoded(other)).ready, None);
 	}
 
 	#[test]
@@ -1471,8 +1509,8 @@ mod tests {
 		let timestamp = moq_net::Timestamp::from_millis(20).unwrap();
 		let ready = Instant::ZERO;
 		let mut encoder = Encoder::default();
-		encoder.remember(timestamp, ready);
-		encoder.remember(timestamp, ready);
+		encoder.remember(timestamp, Some(ready));
+		encoder.remember(timestamp, Some(ready));
 		for _ in 0..2 {
 			let output = moq_video::encode::Encoded::new(timestamp, Bytes::new(), false);
 			assert_eq!(encoder.stamp(output).ready, Some(ready));
@@ -1874,6 +1912,7 @@ mod tests {
 
 		let mut tasks = tokio::task::JoinSet::new();
 		let (_drainer, draining) = Retire::channel();
+		let rendition = rung.rendition.clone();
 		spawn_fill(&mut tasks, rung, fill, Arc::new(Semaphore::new(1)), draining);
 		let mut group = reader
 			.recv_group()
@@ -1891,6 +1930,9 @@ mod tests {
 			[0, FRAME, 2 * FRAME],
 			"the whole group, from its first frame"
 		);
+		assert_eq!(rendition.frames(), 3);
+		assert!(rendition.bytes() > 0);
+		assert_eq!(rendition.lateness().p99(), None, "on-demand fetch");
 		drop(video);
 	}
 
@@ -2370,6 +2412,52 @@ mod tests {
 		assert!(matches!(track.recv_group().await, Err(moq_net::Error::Dropped)));
 	}
 
+	#[tokio::test]
+	async fn live_lateness_counts_backlog_after_open() {
+		use std::time::Duration;
+
+		let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+		let (rung, _source, _retire) = idle_rung();
+		let active = rung.active.attach(&rung.rendition);
+		let output = moq_net::broadcast::Info::default().produce();
+		let track = output
+			.create_track("out", hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let mut group = stand_in(&track, &track.requests(), 0);
+		let mut encoder = Encoder::default();
+		let size = rung.info.size;
+		let queued = Instant::now();
+		clock.advance(Duration::from_secs(1)).unwrap();
+		for index in 1..=12 {
+			let pixels = moq_video::I420::new(size, vec![128; size.pixels() as usize * 3 / 2]).unwrap();
+			let frame = moq_video::Frame::new(
+				moq_net::Timestamp::from_micros(index * FRAME).unwrap(),
+				moq_video::Surface::I420(pixels),
+			);
+			// Two pictures queued before open, then one per ms against a two-ms encoder.
+			let ready = if index <= 2 {
+				queued
+			} else {
+				queued.saturating_add(Duration::from_millis(1001 + index))
+			};
+			// Draining the second pre-open picture leaves 300 ms of inherited delay.
+			if index == 2 {
+				clock.advance(Duration::from_millis(300)).unwrap();
+			}
+			clock.advance(Duration::from_millis(2)).unwrap();
+			encoder.encode_live(&rung, frame, Some(ready)).await.unwrap();
+			drain(&mut group, &active, &mut encoder).unwrap();
+			if index == 2 {
+				assert_eq!(rung.rendition.frames(), 2);
+				assert_eq!(rung.rendition.lateness().p99(), None);
+			}
+		}
+		encoder.flush().await.unwrap();
+		drain(&mut group, &active, &mut encoder).unwrap();
+		assert_eq!(rung.rendition.frames(), 12);
+		assert_eq!(rung.rendition.lateness().p99(), Some(Duration::from_millis(10)));
+	}
+
 	/// A source switching color space mid-stream (an SDR insert in an HDR
 	/// stream) reopens the rung encoder rather than failing on the mismatch, and
 	/// the new space starts on an IDR so a decoder sees its parameter sets.
@@ -2400,12 +2488,15 @@ mod tests {
 		let first = Instant::now();
 		let second = first.saturating_add(std::time::Duration::from_millis(1));
 		let third = second.saturating_add(std::time::Duration::from_millis(1));
-		encoder.encode(&rung, frame(Color::BT709, 0), first).await.unwrap();
 		encoder
-			.encode(&rung, frame(Color::BT709, 33_333), second)
+			.encode(&rung, frame(Color::BT709, 0), Some(first))
 			.await
 			.unwrap();
-		encoder.encode(&rung, frame(pq, 66_666), third).await.unwrap();
+		encoder
+			.encode(&rung, frame(Color::BT709, 33_333), Some(second))
+			.await
+			.unwrap();
+		encoder.encode(&rung, frame(pq, 66_666), Some(third)).await.unwrap();
 		encoder.flush().await.unwrap();
 		let mut encoded = Vec::new();
 		while let Some(unit) = encoder.receive().unwrap() {
@@ -2446,7 +2537,7 @@ mod tests {
 		let mut encoder = Encoder::default();
 		encoder.cut().await.unwrap();
 		assert_eq!(rung.rendition.applied(), None);
-		encoder.encode(&rung, frame, Instant::now()).await.unwrap();
+		encoder.encode(&rung, frame, Some(Instant::now())).await.unwrap();
 		encoder.flush().await.unwrap();
 		assert!(encoder.receive().unwrap().expect("the frame").frame.keyframe);
 		// The rendition reports the opened encoder's preset, the one the caller requested by default.

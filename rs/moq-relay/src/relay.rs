@@ -317,6 +317,18 @@ impl Relay {
 		});
 		let (cluster, driver) = cluster::Cluster::new(cluster_options)?;
 		let mut cluster = cluster.with_connect(config.connect.clone(), config.quic.clone());
+		// Every cluster dial leaves from the socket peers reach this node at, so a NAT in
+		// front of it admits their replies and dials alike: the cluster port when there is
+		// one, else the QUIC port. The io_uring workers own theirs, so without a cluster
+		// port their relay's dials bind `[connect]`'s own socket.
+		let dialer = peers
+			.as_ref()
+			.and_then(moq_tokio::Server::dialer)
+			.or_else(|| workers.as_ref().map(moq_tokio::worker::Workers::dialer))
+			.or_else(|| server.dialer());
+		if let Some(dialer) = dialer {
+			cluster = cluster.with_dialer(dialer);
+		}
 		if let Some(advertise) = advertise {
 			cluster = cluster.with_advertise(advertise);
 		}
@@ -795,8 +807,10 @@ impl Relay {
 				if idle {
 					return std::future::pending().await;
 				}
+				// Keep the large accept loop out of the select! poll frame on the Windows main
+				// stack. One allocation covers the listener's lifetime.
 				let served = tokio::select! {
-					res = serve_listening(server, cluster, auth, shutdown, sessions) => Some(res),
+					res = Box::pin(serve_listening(server, cluster, auth, shutdown, sessions)) => Some(res),
 					true = handed_set(&mut handed) => None,
 				};
 				match served {

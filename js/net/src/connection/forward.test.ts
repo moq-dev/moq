@@ -86,7 +86,7 @@ class FakeSession {
 	}
 
 	routes(scope: Path.Valid = Path.empty(), options?: Announce.RouteOptions): Announce.Routes {
-		const stream = new Announce.Producer();
+		const stream = new Announce.Producer(options);
 		this.requests.push({
 			scope,
 			hidden: options?.hidden,

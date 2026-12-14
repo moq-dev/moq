@@ -316,6 +316,13 @@ impl Subscriber {
 		Consumer::new(self.name.clone(), state)
 	}
 
+	/// Keep the copy serving this subscription for a later read of its cache.
+	#[cfg(feature = "async")]
+	pub(crate) fn serving_copy(&self) -> Consumer {
+		let track = self.consume();
+		track.serving().unwrap_or(track).with_stats(self.stats.clone())
+	}
+
 	/// Create a handle for updating this subscriber's delivery preferences.
 	pub fn control(&self) -> Control {
 		match &self.inner {
@@ -1493,6 +1500,22 @@ impl Subscriber {
 			Inner::Resume(resume, _) => resume.floor(),
 		};
 		Some(start?.max(self.bounds().start))
+	}
+
+	/// Range placements to check since the last call, or all after a rebuild.
+	/// Only the owner (a publisher or the parent reader of a copy) drains these IDs.
+	pub(crate) fn take_changes(&mut self) -> Option<BTreeSet<u64>> {
+		match &mut self.inner {
+			Inner::Plain(cursor) => {
+				// A placement check alone need not recount every upstream ask. Reads still
+				// check refusals and the serving copy's policy on every sync.
+				if cursor.sync_placements() {
+					cursor.ask();
+				}
+				cursor.filter.window.take_changes()
+			}
+			Inner::Resume(resume, _) => resume.take_changes(),
+		}
 	}
 
 	/// Each of this subscriber's ranges keyed in `keys` as resolved here, in that order: its
@@ -2942,7 +2965,7 @@ impl Request {
 	/// already aborted, or is aborted that way, the returned [`Producer`] is inert: writes
 	/// fail with the abort error, as if it had been aborted immediately after accepting.
 	pub fn accept(self, info: impl Into<Option<Info>>) -> Producer {
-		self.stage(info).commit()
+		self.stage(info.into().unwrap_or_default().authored()).commit()
 	}
 
 	/// Mint the track's [`Producer`] without resolving any subscriber yet, so content

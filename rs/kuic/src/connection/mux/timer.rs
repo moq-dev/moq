@@ -6,11 +6,11 @@
 //! restart the deadline they exist to test, and a peer that went silent while its socket
 //! still accepts writes would never be reclaimed.
 //!
-//! Keep-alive QX_PINGs go out once the peer has been unheard for the probe interval, so even a
+//! Keep-alive QX_PINGs go out up to an eighth of the probe interval early, so even a
 //! one-way sender whose peer has nothing to say draws an answer before its deadline, and the
-//! peer turns stale once unheard for twice that (see [`keep_alive`]), even while the transport
+//! peer turns stale once unheard for twice the full interval (see [`keep_alive`]), even while the transport
 //! refuses writes: a peer that neither reads nor speaks is no route to rely on. RTT probes go out on
-//! their own interval regardless, since an application that is busy talking is when latency
+//! their own interval with the same jitter, since an application that is busy talking is when latency
 //! matters and the keep-alive never fires. While the transport refuses writes, the peer is
 //! evidently there but slow, so the idle close is deferred by at most one more window.
 
@@ -30,6 +30,7 @@ pub(super) struct Timer {
 	/// The negotiated idle timeout, floored at [`MUX_MIN_IDLE_TIMEOUT`], once the peer's
 	/// parameters arrive
 	idle: Option<Duration>,
+	jitter: keep_alive::Jitter,
 	rtt_interval: Option<Duration>,
 	/// Whether the peer's parameters arrived on a draft that carries QX_PING, so the peer is
 	/// probed and can turn stale
@@ -69,6 +70,7 @@ impl Timer {
 		Self {
 			handshake: handshake.map(|timeout| now.saturating_add(timeout)),
 			idle: None,
+			jitter: keep_alive::Jitter::random(),
 			rtt_interval: None,
 			probing: false,
 			ping_interval,
@@ -106,7 +108,7 @@ impl Timer {
 		self.handshake = None;
 		// A peer can't set our probe rate with a tiny timeout; see `MUX_MIN_IDLE_TIMEOUT`.
 		self.idle = idle.map(|idle| idle.max(MUX_MIN_IDLE_TIMEOUT));
-		self.rtt_interval = rtt_interval;
+		self.rtt_interval = rtt_interval.map(|every| self.jitter.probe_after(every));
 		self.probing = probing;
 		self.last_recv = now;
 		self.send_reset = now;
@@ -153,9 +155,11 @@ impl Timer {
 		(!self.stale).then(|| self.last_recv.saturating_add(keep_alive::stale_after(interval)))
 	}
 
-	/// When to probe the peer, unheard and unpinged for `interval`
+	/// When to probe after the last record or ping, whichever came later
 	fn probe_at(&self, interval: Duration) -> Instant {
-		self.last_recv.max(self.last_ping).saturating_add(interval)
+		self.last_recv
+			.max(self.last_ping)
+			.saturating_add(self.jitter.probe_after(interval))
 	}
 
 	/// The next instant [`Self::poll`] has something to do

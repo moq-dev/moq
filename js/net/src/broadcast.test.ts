@@ -611,6 +611,38 @@ test("a finished track is still served from its cache", async () => {
 	expect(await pendingRequest(broadcast)).toBeUndefined();
 });
 
+test("an unfinished track becomes unroutable when its broadcast closes first", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video"));
+	const reader = broadcast.track("video").subscribe();
+
+	broadcast.close();
+	track.close();
+	await expect(reader.recvGroup()).rejects.toMatchObject({ code: StreamCode.Unroutable });
+});
+
+test("an unfinished track cancels readers while its broadcast is open", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video"));
+	const reader = broadcast.track("video").subscribe();
+
+	track.close();
+	await expect(reader.recvGroup()).rejects.toMatchObject({ code: StreamCode.Cancel });
+});
+
+test("a finished track drains after its broadcast closes", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
+	const reader = broadcast.track("video").subscribe().ordered();
+	track.writeFrame(textFrame("last"));
+	track.finish();
+
+	broadcast.close();
+	track.close();
+	expect(await reader.readFrame().then(frameText)).toBe("last");
+	expect(await reader.nextGroup()).toBeUndefined();
+});
+
 test("a closed track is gone, so a subscribe with no handler answers NotFound", async () => {
 	const broadcast = new BroadcastProducer();
 	defined(broadcast.createTrack("track1")).close();

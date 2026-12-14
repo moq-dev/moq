@@ -4071,6 +4071,9 @@ impl Handle {
 		// After the outcome exists, so a scan reading the mirror never hides a live group.
 		// The group lock admits one abort, so this is the only store.
 		self.alive.fall.store(fall as u8, Ordering::Release);
+		if fall == Fall::Abandoned {
+			self.cache.group_loosened(self.start);
+		}
 		guard.release(salvage);
 		guard.close();
 	}
