@@ -4229,8 +4229,10 @@ async fn joining_refusal(h: &Serve, version: Version) -> u64 {
 /// Finish the track and drive `serving` until its PUBLISH_DONE is out, failing if the
 /// request ends with it: a finished subscription keeps its join until the subscriber
 /// closes the request.
-async fn finish_and_retain(h: &Serve, mut serving: std::pin::Pin<&mut impl Future<Output = Result<(), Error>>>) {
-	h.track.finish_shared().unwrap();
+async fn finish_and_retain(h: &mut Serve, mut serving: std::pin::Pin<&mut impl Future<Output = Result<(), Error>>>) {
+	// Drop the finished producer before the subscription can process the end.
+	let replacement = track::Producer::new(Default::default(), "unused", track::Info::timed());
+	drop(std::mem::replace(&mut h.track, replacement).finish().unwrap());
 	for _ in 0..200 {
 		assert!(
 			futures::poll!(serving.as_mut()).is_pending(),
@@ -4268,7 +4270,7 @@ async fn a_joining_fetch_after_the_track_ends_is_answered() {
 			.run_subscribe_stream(stream, subscribe(Filter::NextObject, None))
 	);
 	registered(&h, serving.as_mut()).await;
-	finish_and_retain(&h, serving.as_mut()).await;
+	finish_and_retain(&mut h, serving.as_mut()).await;
 
 	// The FETCH lands an RTT after PUBLISH_DONE.
 	kio::clock::sleep(Duration::from_millis(100)).await;
@@ -4319,7 +4321,7 @@ async fn an_update_after_publish_done_keeps_the_join() {
 			.run_subscribe_stream(stream, subscribe(Filter::NextObject, None))
 	);
 	registered(&h, serving.as_mut()).await;
-	finish_and_retain(&h, serving.as_mut()).await;
+	finish_and_retain(&mut h, serving.as_mut()).await;
 
 	// REQUEST_UPDATE, Request ID 2, no parameters.
 	h.session.push(&ietf::message::framed(0x02, &[2, 0], version));
@@ -4508,7 +4510,7 @@ async fn a_kept_join_ends_with_its_session_token() {
 		};
 		let enforced = request.accept(grant_all_expiring(None));
 		registered(&h, serving.as_mut()).await;
-		finish_and_retain(&h, serving.as_mut()).await;
+		finish_and_retain(&mut h, serving.as_mut()).await;
 
 		kio::clock::sleep(Duration::from_secs(1)).await;
 		assert!(futures::poll!(serving.as_mut()).is_pending(), "{end:?}");

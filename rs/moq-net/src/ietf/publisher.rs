@@ -1088,6 +1088,8 @@ enum Joined<G> {
 	Group {
 		end: Location,
 		cache: track::Consumer,
+		/// Keep the advertised head readable even if the producer drops before PUBLISH_DONE.
+		head: Option<group::Consumer>,
 		/// The subscription's namespace, which the fetch is held to the grant on.
 		namespace: crate::Path,
 		/// The subscription's ranking, which the fetch joins.
@@ -1474,26 +1476,25 @@ impl SubscribeRequest {
 	///
 	/// The end is exclusive, and End Object 0 reads the whole group, which is that prefix
 	/// when `largest` is the last Object ID a group can hold.
-	fn save_join(
-		&self,
-		filter: Filter,
-		largest: Option<Location>,
-		cache: &track::Consumer,
-		ranking: &Ranking<GroupOf<Transport>>,
-	) {
+	fn save_join(&self, filter: Filter, largest: Option<Location>, serve: &TrackServe) {
 		let Some(join) = &self.join else {
 			return;
 		};
 		let joined = match (filter, largest) {
-			(Filter::NextObject, Some(largest)) => Joined::Group {
-				end: Location {
-					group: largest.group,
-					object: largest.object.checked_add(1).unwrap_or(0),
-				},
-				cache: cache.clone(),
-				namespace: self.msg.track_namespace.clone(),
-				ranking: ranking.clone(),
-			},
+			(Filter::NextObject, Some(largest)) => {
+				// A lookup by name can resolve to nothing once the producer drops.
+				let cache = serve.track.metered_track();
+				Joined::Group {
+					end: Location {
+						group: largest.group,
+						object: largest.object.checked_add(1).unwrap_or(0),
+					},
+					head: cache.peek_group(largest.group),
+					cache,
+					namespace: self.msg.track_namespace.clone(),
+					ranking: serve.ranking.clone(),
+				}
+			}
 			(Filter::NextObject, None) => Joined::Empty,
 			_ => Joined::Unsupported,
 		};
@@ -1729,7 +1730,7 @@ impl Serving {
 						if resuming {
 							serve.opened = request.acked.clone().expect("acked before serving");
 							Publisher::buffer_request_ok(&mut stream.writer, edge.largest)?;
-							request.save_join(self.filter, edge.largest, &cache, &serve.ranking);
+							request.save_join(self.filter, edge.largest, &serve);
 							resolved.step = ResolvedStep::Resumed { track: serve, cache };
 						} else {
 							resolved.step = ResolvedStep::Properties {
@@ -1757,7 +1758,7 @@ impl Serving {
 								Ok(properties) => properties,
 								Err(err) => return Poll::Ready(Ok(Subscribed::Refused(err.to_string(), err, None))),
 							};
-						request.save_join(self.filter, edge.largest, &cache, &serve.ranking);
+						request.save_join(self.filter, edge.largest, &serve);
 
 						// The fill (when one was requested) runs alongside on its own fetch stream;
 						// its failures reset that stream and never touch the subscription. Every
@@ -4501,6 +4502,7 @@ impl Joining {
 				cache,
 				namespace,
 				ranking,
+				..
 			})) => return Poll::Ready(Ok(Ok((end, cache, namespace, ranking)))),
 			Ok(None) => match publisher.version {
 				Version::Draft18 => JoinRefusal::InvalidJoiningRequestId,
@@ -5249,6 +5251,14 @@ impl FetchOpen {
 					};
 					if let Err(err) = res {
 						return Poll::Ready(Ok(FetchEnd::Abort(admitted, err)));
+					}
+					// FETCH_OK is out and the response owns its group. A resume may
+					// already have saved a different head under this request ID.
+					if let Some(id) = admitted.subscription
+						&& let Some(Some(Joined::Group { end, head, .. })) = self.publisher.joins.lock().get_mut(&id)
+						&& end.group == start.group
+					{
+						*head = None;
 					}
 					let respond = FetchRespond::new(&self.publisher, &admitted, start, self.request_id, write);
 					self.state = FetchState::Respond {

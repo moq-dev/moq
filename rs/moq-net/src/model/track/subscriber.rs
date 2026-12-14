@@ -316,6 +316,12 @@ impl Subscriber {
 		Consumer::new(self.name.clone(), state)
 	}
 
+	/// Fetch from this subscription's track instance on its egress scope.
+	#[cfg(feature = "async")]
+	pub(crate) fn metered_track(&self) -> Consumer {
+		self.consume().with_stats(self.stats.clone())
+	}
+
 	/// Create a handle for updating this subscriber's delivery preferences.
 	pub fn control(&self) -> Control {
 		match &self.inner {
@@ -2339,7 +2345,7 @@ impl Subscriber {
 		let Some(largest) = kio::wait(|waiter| self.poll_largest(waiter)).await else {
 			return Ok(None);
 		};
-		let track = self.consume().with_stats(self.stats.clone());
+		let track = self.metered_track();
 		track.fetch_group(largest.group, None).await.map(Some)
 	}
 
