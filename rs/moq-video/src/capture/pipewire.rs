@@ -123,12 +123,10 @@ enum Target {
 /// Spawn the PipeWire loop for `capture` and wait for its format and first frame.
 async fn start(config: &Config, capture: Capture, session: Option<SessionGuard>) -> Result<Stream, Error> {
 	let kind = capture.kind;
-	let framerate = config
-		.framerate
-		.unwrap_or(crate::FrameRate::integer(DEFAULT_FRAMERATE))
-		.rounded();
+	let rate = config.framerate.unwrap_or(crate::FrameRate::integer(DEFAULT_FRAMERATE));
+	let framerate = rate.rounded();
 	let chan = match kind {
-		Kind::Screen => FrameChannel::repeating(Duration::from_micros(1_000_000 / u64::from(framerate.max(1)))),
+		Kind::Screen => FrameChannel::repeating(rate.interval()),
 		Kind::Camera => FrameChannel::new(),
 	};
 	let (geo_tx, geo_rx) = tokio::sync::oneshot::channel();

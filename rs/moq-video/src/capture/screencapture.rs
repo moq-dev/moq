@@ -34,7 +34,7 @@ use super::surface::surface_frame;
 use super::{App, Config, Display, FrameChannel, Stream, Window};
 use crate::Error;
 
-const DEFAULT_FRAMERATE: i32 = 30;
+const DEFAULT_FRAMERATE: u32 = 30;
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const ASYNC_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -145,11 +145,7 @@ async fn ensure_screen_access() -> Result<(), Error> {
 /// Start a stream for `filter`. `size` is the source's native pixel size, used
 /// unless the caller overrode width/height.
 async fn open(config: &Config, filter: &SCContentFilter, size: (u32, u32)) -> Result<Stream, Error> {
-	let fps = config
-		.framerate
-		.map(|rate| rate.rounded() as i32)
-		.unwrap_or(DEFAULT_FRAMERATE)
-		.max(1);
+	let rate = config.framerate.unwrap_or(crate::FrameRate::integer(DEFAULT_FRAMERATE));
 	let configuration = unsafe { SCStreamConfiguration::new() };
 	// `size` is already even; an override might not be.
 	let width = config.width.map(|w| even(w as f64)).unwrap_or(size.0);
@@ -158,13 +154,13 @@ async fn open(config: &Config, filter: &SCContentFilter, size: (u32, u32)) -> Re
 		configuration.setWidth(width as usize);
 		configuration.setHeight(height as usize);
 		configuration.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
-		configuration.setMinimumFrameInterval(CMTime::new(1, fps));
+		configuration.setMinimumFrameInterval(CMTime::new(1, rate.rounded() as i32));
 		configuration.setShowsCursor(config.cursor.drawn());
 	}
 
 	// A still screen delivers only image-less buffers, which carry nothing to
 	// encode, so the channel repeats the last picture instead.
-	let chan = FrameChannel::repeating(Duration::from_micros(1_000_000 / fps as u64));
+	let chan = FrameChannel::repeating(rate.interval());
 	let delegate = Delegate::new(chan.clone());
 	let dispatch = DispatchQueue::new("dev.moq.video.screen", None);
 
