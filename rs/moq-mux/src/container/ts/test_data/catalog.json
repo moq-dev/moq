@@ -1,0 +1,16 @@
+[
+	{"valid":true,"catalog":{"mpegts":{"si":{"17":{"0":{"track":"a"},"255":{"track":"b"}}}}}},
+	{"valid":true,"catalog":{"mpegts":{"si":{"17":{"sections":["Qg=="]}}}}},
+	{"valid":false,"catalog":{"mpegts":{"si":{"017":{}}}}},
+	{"valid":false,"catalog":{"mpegts":{"si":{"+17":{}}}}},
+	{"valid":false,"catalog":{"mpegts":{"si":{"17":{"00":{"track":"a"}}}}}},
+	{"valid":false,"catalog":{"mpegts":{"si":{"17":{"+1":{"track":"a"}}}}}},
+	{"valid":false,"catalog":{"mpegts":{"si":{"17":{"256":{"track":"a"}}}}}},
+	{"valid":false,"catalog":{"mpegts":{"tracks":{"a":{"pid":256,"verbatim":{"streamType":6,"framing":"section"},"pesPacket":{"streamType":6}}}}}},
+	{"valid":false,"catalog":{"mpegts":{"passthrough":{"track":"ts"}},"video":{"renditions":{"ts":{"codec":"avc1.64001f","container":{"kind":"legacy"}}}}}},
+	{"valid":false,"catalog":{"mpegts":{"passthrough":{"track":"ts"}},"audio":{"renditions":{"ts":{"codec":"opus","sampleRate":48000,"numberOfChannels":2,"container":{"kind":"legacy"}}}}}},
+	{"valid":false,"catalog":{"mpegts":{"passthrough":{"track":"ts"}},"text":{"renditions":{"alias":{"track":"ts","format":"vtt","container":{"kind":"legacy"}}}}}},
+	{"valid":false,"catalog":{"mpegts":{"tracks":{"ts":{"pid":256,"pesPacket":{"streamType":6}}}},"text":{"renditions":{"ts":{"format":"vtt","container":{"kind":"legacy"}}}}}},
+	{"valid":true,"catalog":{"mpegts":{"passthrough":{"track":"ts"}},"text":{"renditions":{"ts":{"broadcast":"other","format":"vtt","container":{"kind":"legacy"}}}}}},
+	{"valid":true,"catalog":{"mpegts":{"tracks":{"ts":{"pid":256}}},"video":{"renditions":{"ts":{"codec":"avc1.64001f","container":{"kind":"legacy"}}}}}}
+]

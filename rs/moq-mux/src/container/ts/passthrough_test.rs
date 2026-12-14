@@ -580,8 +580,7 @@ async fn the_pcr_wrap_continues_the_timeline() {
 
 /// A flagged jump forward starts a group at the break and is spliced, not carried: twenty seconds
 /// of PCR inside one broadcast would put every group before it that far behind the live edge. The
-/// break is marked whether or not the splice is also a random access point, and only a group
-/// started by the break alone gives up random access.
+/// break permanently withdraws random access even when the packet also signals it.
 #[tokio::test(start_paused = true)]
 async fn a_flagged_jump_forward_starts_a_group_at_the_break() {
 	for random_access in [false, true] {
@@ -615,7 +614,7 @@ async fn a_flagged_jump_forward_starts_a_group_at_the_break() {
 		);
 		assert!(groups[jump - 1][0].group < groups[jump][0].group);
 		assert_eq!(imported.holes, [], "random access {random_access}");
-		assert_eq!(imported.section().random_access, random_access);
+		assert!(!imported.section().random_access);
 	}
 }
 
@@ -722,7 +721,7 @@ async fn a_step_that_is_not_elapsed_time_is_spliced() {
 			);
 			assert!(groups[jump - 1][0].group < groups[jump][0].group, "{case}");
 			assert_eq!(imported.holes, [], "{case}");
-			assert_eq!(imported.section().random_access, !mid_gop, "{case}");
+			assert!(!imported.section().random_access, "{case}");
 		}
 	}
 }

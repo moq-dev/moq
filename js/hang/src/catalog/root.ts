@@ -21,11 +21,13 @@ import { VideoSchema } from "./video.ts";
 
 export { UnsupportedVersion, VERSION } from "./version.ts";
 
+const PidSchema = z.number().check(z.int(), z.gte(1), z.lte(0x1ffe));
+
 /** The track carrying a whole MPEG-2 transport stream as raw 188-byte packets. */
 export const PassthroughTrackSchema = z.looseObject({
 	track: z.string(),
 	randomAccess: z._default(z.boolean(), false),
-	pcrPid: z.optional(z.number().check(z.int(), z.gte(1), z.lte(0x1ffe))),
+	pcrPid: z.optional(PidSchema),
 });
 
 /** A Hang MPEG-TS passthrough track and its pacing PID. */
@@ -39,6 +41,22 @@ const RootVersionSchema = VersionSchema.check(
 		return true;
 	}),
 );
+
+const BaseSchema = z.looseObject({
+	// First, so it is checked before any section.
+	version: z.optional(RootVersionSchema),
+	video: z.optional(VideoSchema),
+	audio: z.optional(AudioSchema),
+	// The broadcast's timeline, omitted when it holds nothing.
+	sync: z.optional(TimelineSchema),
+	stats: z.optional(StatsSchema),
+	echo: z.optional(EchoSchema),
+	text: z.optional(TextSchema),
+	json: z.optional(JsonSchema),
+	binary: z.optional(BinarySchema),
+	include: z.optional(renditions(IncludeSchema, "include")),
+	mpegts: z.optional(z.looseObject({ passthrough: z.optional(PassthroughTrackSchema) })),
+});
 
 /**
  * The root catalog: the base sections every hang broadcast carries.
@@ -56,7 +74,7 @@ const RootVersionSchema = VersionSchema.check(
  * namespaced key (`com.example.telemetry`): every section defined here must have its shape when
  * present, or parsing refuses the whole catalog, the same as Rust. The `mpegts` section
  * (draft-lcurley-moq-mpegts) is an extension with a typed passthrough entry. Other MPEG-TS
- * metadata passes through unchanged.
+ * metadata is checked for valid PIDs, SI keys, and carriage, then preserved unchanged.
  *
  * The root `version` is the oldest moq-hang draft that reads the catalog correctly, absent while
  * that is 3, and parsing throws {@link UnsupportedVersion} when it is above {@link VERSION}. Each
@@ -64,24 +82,71 @@ const RootVersionSchema = VersionSchema.check(
  * an entry whose `version` is above {@link VERSION}; {@link skipped} reports it. A publisher writes
  * the entry versions with {@link encode}.
  */
-export const RootSchema = z.looseObject({
-	// First, so it is checked before any section.
-	version: z.optional(RootVersionSchema),
-	video: z.optional(VideoSchema),
-	audio: z.optional(AudioSchema),
-	// The broadcast's timeline, omitted when it holds nothing.
-	sync: z.optional(TimelineSchema),
-	stats: z.optional(StatsSchema),
-	echo: z.optional(EchoSchema),
-	text: z.optional(TextSchema),
-	json: z.optional(JsonSchema),
-	binary: z.optional(BinarySchema),
-	include: z.optional(renditions(IncludeSchema, "include")),
-	mpegts: z.optional(z.looseObject({ passthrough: z.optional(PassthroughTrackSchema) })),
-});
+export const RootSchema = BaseSchema.check(z.refine(validMpegts, "invalid MPEG-TS metadata or conflicting track"));
 
 /** The root catalog object: the media sections, `sync`, the data track sections, plus any app extensions. */
 export type Root = z.infer<typeof RootSchema>;
+
+// Validate the extension without replacing its opaque metadata on a round trip.
+const SiPid = z.string().check(
+	z.regex(/^[1-9][0-9]{0,3}$/),
+	z.refine((key) => Number(key) <= 8190),
+);
+const TableId = z.string().check(
+	z.regex(/^(0|[1-9][0-9]{0,2})$/),
+	z.refine((key) => Number(key) <= 255),
+);
+const Metadata = z.object({
+	passthrough: z.optional(PassthroughTrackSchema),
+	program: z.optional(z.object({ pmtPid: PidSchema })),
+	tracks: z.optional(
+		z.record(
+			z.string(),
+			z.object({
+				pid: PidSchema,
+				verbatim: z.optional(z.looseObject({})),
+				pesPacket: z.optional(z.looseObject({})),
+			}),
+		),
+	),
+	si: z.optional(
+		z.record(
+			SiPid,
+			z.union([
+				z.record(TableId, z.object({ track: z.string() })),
+				// Published catalogs before table IDs carried inline sections.
+				z.strictObject({ sections: z.array(z.string()), interval: z.optional(z.number()) }),
+			]),
+		),
+	),
+});
+
+function validMpegts(root: z.infer<typeof BaseSchema>): boolean {
+	if (!root.mpegts) return true;
+	const metadata = Metadata.safeParse(root.mpegts);
+	if (!metadata.success) return false;
+	const { tracks, si } = metadata.data;
+	const passthrough = root.mpegts.passthrough?.track;
+	const names = new Set<string>();
+	if (passthrough !== undefined) {
+		names.add(passthrough);
+		for (const tables of Object.values(si ?? {})) {
+			if ("sections" in tables) continue;
+			if (Object.values(tables).some((entry) => entry.track === passthrough)) return false;
+		}
+	}
+	for (const [name, entry] of Object.entries(tracks ?? {})) {
+		if (name === passthrough || (entry.verbatim && entry.pesPacket)) return false;
+		if (entry.verbatim || entry.pesPacket) names.add(name);
+	}
+	if (!names.size) return true;
+	for (const section of [root.video, root.audio, root.text]) {
+		for (const [id, config] of Object.entries(section?.renditions ?? {})) {
+			if (!config.broadcast && names.has(track(config, id))) return false;
+		}
+	}
+	return true;
+}
 
 /** The catalog entries a reader skipped because a newer moq-hang draft defines them. */
 export interface Skipped {
@@ -180,15 +245,15 @@ export class DuplicateRendition extends Error {
 	}
 }
 
-/** Refuse an update with an ID naming both a video and an audio rendition. */
+/** Refuse conflicting rendition IDs or MPEG-TS track metadata. */
 export function checkRenditions(root: Root): Root {
 	const audio = root.audio?.renditions ?? {};
 	const duplicate = Object.keys(root.video?.renditions ?? {}).find((id) => Object.hasOwn(audio, id));
 	if (duplicate !== undefined) throw new DuplicateRendition(duplicate);
+	if (!validMpegts(root)) throw new Error("invalid MPEG-TS metadata or conflicting track");
 	return root;
 }
 
-/**
 /**
  * The catalog as a publisher writes it: refused as every reader refuses it, with each entry's
  * `version` computed rather than carried, so an edit can't claim less than an entry uses, and an

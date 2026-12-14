@@ -508,7 +508,12 @@ impl<E: super::Catalog> Passthrough<E> {
 				start = self.clock(raw, at)?;
 			}
 		}
-		if readable && self.access_pid == Some(pid) && random_access_indicator(pkt) && self.can_start() {
+		if start != Some(Start::Discontinuity)
+			&& readable
+			&& self.access_pid == Some(pid)
+			&& random_access_indicator(pkt)
+			&& self.can_start()
+		{
 			start = Some(Start::RandomAccess);
 		}
 

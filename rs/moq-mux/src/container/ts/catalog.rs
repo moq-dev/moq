@@ -24,7 +24,9 @@ use serde::{Deserialize, Serialize};
 use serde_with::base64::Base64;
 use serde_with::{DurationMilliSeconds, serde_as};
 
+use super::error::{Result, ensure};
 use crate::catalog::hang::CatalogExt;
+use hang::catalog::Reference;
 
 /// The standalone SI PIDs we capture. Everything on a captured PID is carried,
 /// whatever its `table_id`: the SDT PID also carries the BAT, the EIT PID carries
@@ -156,19 +158,74 @@ impl Serialize for Mpegts {
 impl<'de> Deserialize<'de> for Mpegts {
 	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
 		let mpegts = Mpegts::deserialize(deserializer)?;
-		if let Some(passthrough) = &mpegts.passthrough
-			&& mpegts.names(&passthrough.track)
-		{
-			return Err(serde::de::Error::custom(format!(
-				"the passthrough track `{}` is also described as a demultiplexed one",
-				passthrough.track
-			)));
-		}
+		mpegts.validate().map_err(serde::de::Error::custom)?;
 		Ok(mpegts)
 	}
 }
 
 impl Mpegts {
+	fn validate(&self) -> Result<()> {
+		let pid = |pid: u16| -> Result<()> {
+			ensure!((1..=8190).contains(&pid), "invalid MPEG-TS PID {pid}");
+			Ok(())
+		};
+		if let Some(passthrough) = &self.passthrough {
+			ensure!(
+				!self.names(&passthrough.track),
+				"the passthrough track '{}' is also described as a demultiplexed one",
+				passthrough.track
+			);
+			if let Some(pcr) = passthrough.pcr_pid {
+				pid(pcr)?;
+			}
+		}
+		if let Some(program) = &self.program {
+			pid(program.pmt_pid)?;
+		}
+		for &key in self.si.keys() {
+			pid(key)?;
+		}
+		for (name, track) in &self.tracks {
+			pid(track.pid)?;
+			ensure!(
+				track.verbatim.is_none() || track.pes_packet.is_none(),
+				"mpegts track '{name}' names both verbatim and pesPacket carriage"
+			);
+		}
+		Ok(())
+	}
+
+	/// Check the full snapshot before selecting a track or assigning PIDs, including
+	/// snapshots supplied directly by a catalog stream without a JSON round trip.
+	pub(super) fn validate_catalog<E>(&self, catalog: &hang::Catalog<E>) -> Result<()> {
+		self.validate()?;
+		let check = |id: &str, config: &dyn Reference| -> Result<()> {
+			if config.broadcast().is_some_and(|path| !path.is_empty()) {
+				return Ok(());
+			}
+			let name = config.track(id);
+			ensure!(
+				!self.passthrough.as_ref().is_some_and(|pass| pass.track == name)
+					&& !self
+						.tracks
+						.get(name)
+						.is_some_and(|track| track.verbatim.is_some() || track.pes_packet.is_some()),
+				"mpegts track '{name}' is also described as a media rendition"
+			);
+			Ok(())
+		};
+		for (id, config) in &catalog.video.renditions {
+			check(id, config)?;
+		}
+		for (id, config) in &catalog.audio.renditions {
+			check(id, config)?;
+		}
+		for (id, config) in &catalog.text.renditions {
+			check(id, config)?;
+		}
+		Ok(())
+	}
+
 	/// True when the section carries nothing, so it's omitted from the catalog.
 	pub fn is_empty(&self) -> bool {
 		self.tracks.is_empty()
@@ -348,10 +405,17 @@ where
 		interval: Option<Duration>,
 	}
 
+	fn decimal<T: std::str::FromStr, E: Error>(key: &str) -> Result<T, E> {
+		if key.starts_with('+') || (key.len() > 1 && key.starts_with('0')) {
+			return Err(E::custom("non-canonical SI key"));
+		}
+		key.parse().map_err(|_| E::custom("invalid SI key"))
+	}
+
 	let raw: BTreeMap<String, serde_json::Value> = Deserialize::deserialize(deserializer)?;
 	let mut si = BTreeMap::new();
 	for (pid, value) in raw {
-		let pid: u16 = pid.parse().map_err(D::Error::custom)?;
+		let pid: u16 = decimal::<u16, D::Error>(&pid)?;
 		let tables = if value.get("sections").is_some() {
 			let inline: Inline = serde_json::from_value(value).map_err(D::Error::custom)?;
 			let mut tables: BTreeMap<u8, SiEntry> = BTreeMap::new();
@@ -375,7 +439,7 @@ where
 			let tables: BTreeMap<String, SiEntry> = serde_json::from_value(value).map_err(D::Error::custom)?;
 			tables
 				.into_iter()
-				.map(|(table_id, entry)| Ok((table_id.parse().map_err(D::Error::custom)?, entry)))
+				.map(|(table_id, entry)| Ok((decimal(&table_id)?, entry)))
 				.collect::<Result<_, D::Error>>()?
 		};
 		si.insert(pid, tables);

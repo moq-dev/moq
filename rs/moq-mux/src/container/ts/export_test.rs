@@ -13520,3 +13520,41 @@ async fn unpadded_mp2_keeps_within_its_decoder_buffer() {
 	}
 	assert!(peak <= B, "B peaked at {peak} of its {B} bytes");
 }
+
+#[test]
+fn mpegts_catalog_rejects_invalid_pids_before_assignment() {
+	for pid in [0, 8191, 8192] {
+		let mut catalog = hang::Catalog::<tscat::Ext>::default();
+		catalog.ext.mpegts.tracks.insert("data".into(), tscat::Track::new(pid));
+		assert!(catalog.ext.mpegts.validate_catalog(&catalog).is_err());
+	}
+}
+
+#[test]
+fn mpegts_catalog_decodes_only_valid_metadata() {
+	use serde_json::json;
+	for pid in [0, 1, 8190, 8191, 8192] {
+		for section in [
+			json!({"tracks":{"a":{"pid":pid}}}),
+			json!({"program":{"programNumber":1,"transportStreamId":2,"pmtPid":pid}}),
+			json!({"passthrough":{"track":"ts","pcrPid":pid}}),
+			json!({"si":{pid.to_string():{"0":{"track":"si"}}}}),
+		] {
+			assert_eq!(
+				serde_json::from_value::<tscat::Mpegts>(section.clone()).is_ok(),
+				(1..=8190).contains(&pid),
+				"{section}"
+			);
+		}
+	}
+}
+
+#[test]
+fn mpegts_catalog_matches_hang_validation() {
+	let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("test_data/catalog.json")).unwrap();
+	for case in cases {
+		let catalog = serde_json::from_value::<hang::Catalog<tscat::Ext>>(case["catalog"].clone());
+		let valid = catalog.is_ok_and(|catalog| catalog.ext.mpegts.validate_catalog(&catalog).is_ok());
+		assert_eq!(valid, case["valid"], "{case}");
+	}
+}

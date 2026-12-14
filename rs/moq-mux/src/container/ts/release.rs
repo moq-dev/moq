@@ -738,12 +738,15 @@ impl Release {
 		base: &moq_net::Path,
 	) -> crate::Result<Option<Target>> {
 		match format {
-			CatalogFormat::Hang => Ok(catalog.ext.mpegts.passthrough.as_ref().map(|track| Target {
-				path: base.clone(),
-				name: track.track.clone(),
-				pcr_pid: track.pcr_pid,
-				program: None,
-			})),
+			CatalogFormat::Hang => {
+				catalog.ext.mpegts.validate_catalog(catalog)?;
+				Ok(catalog.ext.mpegts.passthrough.as_ref().map(|track| Target {
+					path: base.clone(),
+					name: track.track.clone(),
+					pcr_pid: track.pcr_pid,
+					program: None,
+				}))
+			}
 			CatalogFormat::Msf => {
 				let track = msfts.iter().find(|track| {
 					track.mpeg2ts_packet_size == Some(188)
