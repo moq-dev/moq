@@ -1964,7 +1964,7 @@ test("a front's reader places a live join from an answer its copy recorded befor
 		a.close();
 	});
 	// The copy's upstream answered the join after the reader added it, before any copy asked.
-	hooks.answerJoin(ta.producer, 0, undefined, 3n, NO_MAX_DELAY);
+	hooks.answerJoin(ta.producer, 0n, 0, undefined, 3n, NO_MAX_DELAY);
 	front.serve(a.consume());
 	await settle();
 	await settle();
@@ -5440,6 +5440,31 @@ test("a lowered start owes no route failure", async () => {
 	sub.close();
 	front.consumer.close();
 	a.close();
+});
+
+test("a drop buffered when the serving route fails leaves the group owed", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	const tb = copy(b);
+	front.serve(a.consume());
+	const track = front.consumer.track("seq");
+	await track.info();
+	const sub = track.subscribe({ ranges: [{}] });
+	ta.write(0n);
+	expect(recvDisposition(sub)).toBe(0n);
+	hooks.dropTrackGroups(ta.producer, 1n, 2n, { reason: "drop" });
+	hooks.abortTrack(ta.producer, new StreamError(StreamCode.Unroutable));
+	expect(recvDisposition(sub)).toBe("idle");
+	front.serve(b.consume());
+	await settle();
+	tb.write(1n);
+	expect(recvDisposition(sub)).toBe(1n);
+	sub.close();
+	front.consumer.close();
+	a.close();
+	b.close();
 });
 
 test("a front serving another front reports the inner serving route's drop", async () => {

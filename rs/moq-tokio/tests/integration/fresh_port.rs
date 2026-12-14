@@ -10,10 +10,10 @@ use std::{
 use moq_tokio::{Client, Connecting, Connection};
 use tokio::{net::UdpSocket, sync::mpsc};
 
-const DIAL: Duration = Duration::from_secs(1);
+pub(crate) const DIAL: Duration = Duration::from_secs(1);
 
 /// Resume only around real I/O; failed dials expire on the paused clock.
-async fn socket_step<T>(future: impl IntoFuture<Output = T>) -> T {
+pub(crate) async fn socket_step<T>(future: impl IntoFuture<Output = T>) -> T {
 	tokio::time::resume();
 	let result = kio::clock::timeout(Duration::from_secs(10), future)
 		.await
@@ -22,7 +22,7 @@ async fn socket_step<T>(future: impl IntoFuture<Output = T>) -> T {
 	result
 }
 
-async fn peer() -> (SocketAddr, mpsc::UnboundedReceiver<(SocketAddr, moq_net::Session)>) {
+pub(crate) async fn peer() -> (SocketAddr, mpsc::UnboundedReceiver<(SocketAddr, moq_net::Session)>) {
 	let mut config = moq_tokio::listen::Config::default();
 	config.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.tls.generate = vec!["localhost".into()];
@@ -39,15 +39,15 @@ async fn peer() -> (SocketAddr, mpsc::UnboundedReceiver<(SocketAddr, moq_net::Se
 	(addr, recv)
 }
 
-/// Each source gets an independent upstream socket, as in the relay's cluster_fresh_port
-/// test, and a blocked source is black-holed. Report each source only once.
-struct Proxy {
-	addr: SocketAddr,
-	sources: mpsc::UnboundedReceiver<SocketAddr>,
-	blocked: Arc<Mutex<HashSet<SocketAddr>>>,
+/// Each source gets an independent upstream socket, and a blocked source is
+/// black-holed. Report each source only once.
+pub(crate) struct Proxy {
+	pub(crate) addr: SocketAddr,
+	pub(crate) sources: mpsc::UnboundedReceiver<SocketAddr>,
+	pub(crate) blocked: Arc<Mutex<HashSet<SocketAddr>>>,
 }
 
-async fn proxy(upstream: SocketAddr) -> Proxy {
+pub(crate) async fn proxy(upstream: SocketAddr) -> Proxy {
 	let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
 	let addr = front.local_addr().unwrap();
 	let (send, recv) = mpsc::unbounded_channel();
@@ -103,7 +103,7 @@ fn client(bind: SocketAddr) -> Client {
 	config.init(Default::default()).unwrap()
 }
 
-fn connect(client: &Client, addr: SocketAddr) -> Connecting {
+pub(crate) fn connect(client: &Client, addr: SocketAddr) -> Connecting {
 	client.connect(format!("moqt://{addr}/").parse::<url::Url>().unwrap())
 }
 
@@ -112,7 +112,7 @@ fn connect(client: &Client, addr: SocketAddr) -> Connecting {
 /// Until a session has been healthy, a failure ends the loop rather than retrying, so a test
 /// of how the loop redials holds a session past the default healthy bar and drops its flow
 /// with this.
-async fn drop_flow(proxy: &Proxy, source: SocketAddr, session: moq_net::Session, connection: &Connection) {
+pub(crate) async fn drop_flow(proxy: &Proxy, source: SocketAddr, session: moq_net::Session, connection: &Connection) {
 	tokio::time::advance(Duration::from_secs(1)).await;
 	proxy.blocked.lock().unwrap().insert(source);
 	let monitor = connection.monitor();
@@ -122,7 +122,7 @@ async fn drop_flow(proxy: &Proxy, source: SocketAddr, session: moq_net::Session,
 }
 
 /// Wait until `connection` serves on a session again.
-async fn reconnected(connection: &Connection) {
+pub(crate) async fn reconnected(connection: &Connection) {
 	let monitor = connection.monitor();
 	let mut state = monitor.state();
 	while !matches!(state.phase, moq_tokio::connection::Phase::Connected { .. }) {
@@ -131,7 +131,7 @@ async fn reconnected(connection: &Connection) {
 }
 
 /// Advance one failed dial and wait until the reconnect loop observes it.
-async fn fail(connection: &Connection) {
+pub(crate) async fn fail(connection: &Connection) {
 	let monitor = connection.monitor();
 	let before = monitor.state().revision;
 	tokio::time::advance(DIAL).await;

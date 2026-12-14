@@ -123,11 +123,13 @@ impl TrackState {
 		budget: Duration,
 		since: u64,
 	) -> Option<&JoinAnswer> {
-		let answer = self.cache_state().upstream.join_answers.get(&(min, end))?;
+		let answers = self.cache_state().upstream.join_answers.get(&(min, end))?;
 		// Judged as asked: the copy asks a join capped by its cache ceiling, so a reader wanting
 		// more is still placed by an answer to that cap. Nothing wider is ever asked.
 		let budget = clamp_max_delay(budget, self.demand_bound());
-		(answer.tick > since && budget <= answer.budget).then_some(answer)
+		(answers.values())
+			.filter(|answer| answer.tick > since && budget <= answer.budget)
+			.max_by_key(|answer| answer.tick)
 	}
 
 	/// Whether only its upstream's answer places a reader's live join here: a lite-07 copy
@@ -452,8 +454,17 @@ impl TrackState {
 			.insert(key, start);
 	}
 
-	/// Take group `key` out of the cache, raising the eviction watermark to its start.
+	/// Remove a group without keeping its successor clock in a departure record.
 	pub(super) fn uncache(&mut self, key: u64) -> Option<Slot> {
+		let slot = self.take_slot(key)?;
+		if slot.succeeds() {
+			self.cache.group_loosened(key);
+		}
+		Some(slot)
+	}
+
+	/// Take group `key` out of the cache, raising the eviction watermark to its start.
+	fn take_slot(&mut self, key: u64) -> Option<Slot> {
 		// Judged while the slot still shows whether a copy of it finished.
 		self.retire_cut();
 		let slot = self.remove_slot(key)?;
@@ -525,7 +536,7 @@ impl TrackState {
 	/// [`Self::uncache`] a servable group without failing it, recording it for the readers that
 	/// judged it cached to judge again: a reader holding it reads on.
 	fn let_go(&mut self, key: u64) -> Slot {
-		let slot = self.uncache(key).expect("a cached group");
+		let slot = self.take_slot(key).expect("a cached group");
 		self.depart(key, &slot);
 		if let Some(end) = slot.end()
 			&& let Some(from) = key.checked_add(1)
@@ -616,6 +627,10 @@ impl TrackState {
 	/// start known among them, since any higher frame bounds the groups below.
 	pub(super) fn depart(&mut self, key: u64, slot: &Slot) {
 		if !slot.is_shown() {
+			// A header starts the clock below it even when it leaves before its first frame.
+			if slot.succeeds() {
+				self.cache.group_loosened(key);
+			}
 			return;
 		}
 		if let Some(latest) = slot.group.latest()
@@ -2130,18 +2145,18 @@ impl TrackState {
 	}
 
 	/// The first drop of `run` this track holds that settles a reader within `budget` reading
-	/// `coverage`, with why: a stale one only as [`settles`] judges it, as the reader's drop
-	/// scan does.
+	/// `coverage`, with why. Clip stale runs to the suffix the reader's drop scan reports.
 	pub(super) fn next_settled_drop(
 		&self,
 		run: ops::Range<u64>,
 		budget: &Budget,
 		coverage: &Coverage,
 	) -> Option<(ops::Range<u64>, Hole)> {
-		(self.cache_state().drops.map.overlapping(&run))
-			.map(|(held, hole)| (held.start.max(run.start)..held.end.min(run.end), hole))
-			.find(|(held, hole)| settles(budget, coverage, held.start, hole))
-			.map(|(held, hole)| (held, hole.clone()))
+		(self.cache_state().drops.map.overlapping(&run)).find_map(|(held, hole)| {
+			let part = held.start.max(run.start)..held.end.min(run.end);
+			let start = settled_from(budget, coverage, &part, hole)?;
+			Some((start..part.end, hole.clone()))
+		})
 	}
 
 	/// A finite subscription cannot admit a cache whose reach its resumed feed cannot
@@ -2881,8 +2896,15 @@ impl TrackState {
 			}
 			self.bill_lost();
 		}
+		let cache = self.cache.clone();
 		let c = self.cache_state_mut();
-		c.lookup.retain(|_, slot| slot.copies().any(group::Handle::is_finished));
+		c.lookup.retain(|&key, slot| {
+			let keep = slot.copies().any(group::Handle::is_finished);
+			if !keep && slot.succeeds() {
+				cache.group_loosened(key);
+			}
+			keep
+		});
 		let lookup = &c.lookup;
 		c.visible.retain(|key| lookup.contains_key(key));
 		c.bounds
@@ -3088,24 +3110,34 @@ impl TrackState {
 	/// settle the track's eviction debt as it writes, but the track owns its cached
 	/// groups, so anything stronger would make the pair immortal.
 	pub(super) fn spawn(broadcast: Arc<broadcast::Info>, meta: bool) -> kio::Producer<Self> {
-		let state = kio::Producer::new(Self {
-			broadcast: broadcast.clone(),
-			meta,
-			..Default::default()
-		});
-		let cache = cache::Track::new(
+		let cache = cache::Track::unregistered(
 			broadcast.pool.clone(),
 			broadcast.frames.clone(),
 			broadcast.edges.clone(),
-			state.downgrade(),
 		);
+		let state = kio::Producer::new(Self {
+			meta,
+			broadcast,
+			cache,
+			ingress: Default::default(),
+			ingest: Default::default(),
+			info: None,
+			publication: Default::default(),
+			handoff: None,
+			renewal_spent: AtomicBool::new(false),
+			outcome: Default::default(),
+			subscriptions: Default::default(),
+			deferred: Vec::new(),
+			backend: Default::default(),
+		});
 		let mut new = state.write().ok().expect("a new track is open");
+		new.cache.attach(state.downgrade());
+		let cache = new.cache.clone();
 		new.cache_state_mut().fills.lock().share_refly(cache.refly_flag());
 		new.cache_state_mut().drops.bill = cache.extra();
 		new.cache_state_mut().production.arrivals_bill = cache.extra();
-		new.subscriptions.lock().account = Some(cache.clone());
 		new.cache_state_mut().eviction.lost_bill = cache.extra();
-		new.cache = cache;
+		new.subscriptions.lock().account = Some(cache);
 		drop(new);
 		state
 	}
@@ -3206,6 +3238,9 @@ impl TrackState {
 			if let Feed::Live { first, .. } = &mut self.cache_state_mut().upstream.feed {
 				first.get_or_insert(key);
 			}
+			if self.cache_state().newest_produced.is_some_and(|newest| key <= newest) {
+				self.cache.group_loosened(key);
+			}
 			self.cache_state_mut().newest_produced = self.cache_state().newest_produced.max(Some(key));
 		}
 		if self.protects(key) {
@@ -3255,6 +3290,9 @@ impl TrackState {
 				head: None,
 			},
 		);
+		if !visible && replaced.as_ref().is_some_and(|slot| slot.visible) {
+			self.cache.group_loosened(key);
+		}
 		match visible {
 			true => {
 				// Held again, so it is no longer gone.
@@ -4960,7 +4998,9 @@ impl TrackState {
 					true => group.handle().cache_promote(),
 					false => group.handle().cache_demote(),
 				}
-				if let Some(head) = slot.head.replace(Box::new(group.handle())) {
+				let head = slot.head.replace(Box::new(group.handle()));
+				self.cache.group_loosened(key);
+				if let Some(head) = head {
 					head.cache_leave_edge();
 					// Detached, nothing would clear its marks later.
 					for mark in cache::Mark::ALL {

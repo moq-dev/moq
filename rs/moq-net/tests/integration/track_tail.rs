@@ -339,10 +339,8 @@ async fn draft18_a_join_reaching_a_finished_track_keeps_its_head() {
 	kio::clock::timeout(TIMEOUT, support::harness::subscribed(&track))
 		.await
 		.expect("no subscriber appeared");
-	// Kept alive, as a publisher draining its session does: a finished track whose producer
-	// is gone lets its cache reclaim the head, and that FETCH is refused.
-	let track = track.finish().unwrap();
-	let _track = track;
+	// The joining FETCH is still an RTT away. Only the subscription keeps the head.
+	drop(track.finish().unwrap());
 
 	let (frames, err) = kio::clock::timeout(TIMEOUT, reader)
 		.await

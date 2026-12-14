@@ -60,6 +60,7 @@ import {
 	type SkipsSeenState,
 	type StagedTrack,
 	sameHole,
+	settledFrom,
 	settles,
 	skipHole,
 	staleHole,
@@ -1246,8 +1247,8 @@ function reached(key: bigint, time: bigint, end: bigint | undefined): bigint {
 let timeAnchors: (producer: Producer) => {
 	atKeys: boolean;
 	starts: ReadonlyMap<bigint, TimeStart>;
-	/** How the publisher answered the newest range asking each live join, by {@link joinKey}. */
-	joins: ReadonlyMap<string, JoinAnswer>;
+	/** How the publisher answered each range asking a live join, by {@link joinKey}, then Range ID. */
+	joins: ReadonlyMap<string, ReadonlyMap<bigint, JoinAnswer>>;
 	/**
 	 * Whether a reader's live join places only where the publisher answered a range asking it: a
 	 * lite-07 copy, whose ranges carry each join, until its end is declared. See `hooks.answersJoins`.
@@ -1260,8 +1261,8 @@ let timeAnchors: (producer: Producer) => {
 };
 
 /**
- * How a received lite-07 copy's publisher answered the newest range asking one live join. Mirrors
- * the Rust `JoinAnswer`.
+ * How a received lite-07 copy's publisher answered one range asking a live join. Mirrors the Rust
+ * `JoinAnswer`.
  */
 type JoinAnswer = {
 	/** The group the join starts at, undefined for nothing to deliver. */
@@ -1336,6 +1337,23 @@ function sameCoverage(a: Coverage, b: Coverage): boolean {
 // A run of the drop set and the pool tick it outlives the idle window at.
 interface Born extends Run {
 	expires: number;
+	stale: boolean;
+}
+
+const MAX_FINAL_RUNS = 1024;
+
+// Keep the highest keys in each class independently, even when a low replay splits a run.
+// Both indexes are sorted, but refreshing part of a verdict can split only its expiry.
+function excessDrops(runs: readonly (DropRun | Born)[]): Run[] {
+	const excess: Run[] = [];
+	let finals = MAX_FINAL_RUNS;
+	let hints = MAX_RUNS;
+	for (let i = runs.length - 1; i >= 0; i--) {
+		const run = runs[i];
+		const stale = "expires" in run ? run.stale : run.maxAge !== undefined;
+		if ((stale ? --hints : --finals) < 0) excess.push(run);
+	}
+	return excess.reverse();
 }
 
 // Whether `a` and `b` give a key up alike, however each was folded in.
@@ -1622,11 +1640,12 @@ export class Producer {
 	// Where the upstream publisher started each of a lite-07 copy's live wire ranges, by the time
 	// it asked from. Mirrors the Rust `TrackState::time_starts`.
 	#timeStarts = new Map<bigint, TimeStart>();
-	// How the upstream publisher answered the newest of a lite-07 copy's live wire ranges asking each
-	// live join, by `joinKey`: only that answer places a reader's join, the live edge being the
-	// upstream's. Holds only the joins its live ranges still ask. Mirrors the Rust
+	// How the upstream publisher answered each of a lite-07 copy's live wire ranges asking a live join,
+	// by `joinKey`, then the range's Range ID: only those answers place a reader's join, the live edge
+	// being the upstream's. Ranges asking one join under different maxes answer for different readers,
+	// so none replaces another's. Holds only the live ranges still asking. Mirrors the Rust
 	// `TrackState::join_answers`.
-	#joinAnswers = new Map<string, JoinAnswer>();
+	#joinAnswers = new Map<string, Map<bigint, JoinAnswer>>();
 	// Whether a reader's live join places only where `#joinAnswers` does: a lite-07 copy, whose wire's
 	// ranges carry each join and report where each starts. Another copy measures the join from the
 	// groups it holds. Mirrors the Rust `TrackState::answers_joins`.
@@ -1650,7 +1669,7 @@ export class Producer {
 	#account: cache.Track<CachedGroup>;
 	// The pool tick past which each run of the drop set outlives the pool's idle window, as of when
 	// it was last given up; empty when the pool has no idle window. See `#setDrops`.
-	#dropsBorn = new Runs<Born>((a, b) => a.expires === b.expires);
+	#dropsBorn = new Runs<Born>((a, b) => a.expires === b.expires && a.stale === b.stale);
 	// At most the lowest tick in `#dropsBorn`, so an idle scan finds nothing to forget without
 	// walking it.
 	#dropsOldest?: number;
@@ -1689,6 +1708,8 @@ export class Producer {
 	#wire?: Wire;
 	// Lite-07: the wire names every start, so a gap waits for it however long that takes.
 	#proven = false;
+	// Peek the shared signal so a broadcast and track closed in the same turn observe close order.
+	#broadcastClosed?: GetPromise<null>;
 	// Told as this producer is released, before its track closes; see `hooks.onTrackRelease`.
 	#onRelease: ((finished: boolean) => void)[] = [];
 	// A copy some wire subscription fed, which knows the live feed only from its upstream's answer,
@@ -1900,10 +1921,35 @@ export class Producer {
 			// run is forgotten no sooner than the window after it was given up.
 			const quarter = Math.max(1, Math.floor(window / 4));
 			const expires = (Math.floor(pool.now() / quarter) + 1) * quarter + window;
-			this.#dropsBorn.set(start, end, { start, end, expires });
+			this.#dropsBorn.set(start, end, { start, end, expires, stale: hole.maxAge !== undefined });
 			this.#dropsOldest = Math.min(this.#dropsOldest ?? expires, expires);
 		}
+		this.#trimDrops();
 		this.#account.dropsChanged();
+	}
+
+	// Only received copies can ask upstream again. Local skips may pin a cached group or end.
+	#trimDrops(): void {
+		if (!this.#wire) return;
+		if (this.#state.drops.size > MAX_FINAL_RUNS) this.#forgetDrops(excessDrops(this.#state.drops.all));
+		if (this.#dropsBorn.size > MAX_FINAL_RUNS) this.#forgetDrops(excessDrops(this.#dropsBorn.all));
+	}
+
+	#forgetDrops(ranges: readonly Run[]): void {
+		if (!ranges.length) return;
+		// Read before the drop set forgets which keys were skipped.
+		const forgotten = ranges.map((run) => ({
+			...run,
+			skipped: this.#proven
+				? this.#state.drops
+						.overlapping(run.start, run.end)
+						.filter((held) => held.reason === "skip")
+						.map((held) => ({ start: max(held.start, run.start), end: min(held.end, run.end) }))
+				: [],
+		}));
+		this.#state.drops.clear(ranges);
+		this.#dropsBorn.clear(ranges);
+		this.#forgot(forgotten);
 	}
 
 	// Forget the runs given up longer than the pool's idle window before tick `now`; walks the set
@@ -1916,19 +1962,9 @@ export class Producer {
 			.map(({ start, end }) => ({ start, end: min(end, kept) }));
 		// In one pass: runs given up in the same quarter of the window expire together.
 		if (expired.length > 0) {
-			// Read before the drop set forgets which keys were skipped.
-			const forgotten = expired.map((run) => ({
-				...run,
-				skipped: this.#proven
-					? this.#state.drops
-							.overlapping(run.start, run.end)
-							.filter((held) => held.reason === "skip")
-							.map((held) => ({ start: max(held.start, run.start), end: min(held.end, run.end) }))
-					: [],
-			}));
-			this.#state.drops.clear(expired);
-			this.#dropsBorn.clear(expired);
-			this.#forgot(forgotten);
+			this.#forgetDrops(expired);
+			// Expiring the middle of a verdict can leave two runs.
+			this.#trimDrops();
 		}
 		this.#dropsOldest = undefined;
 		for (const run of this.#dropsBorn.all) {
@@ -2020,7 +2056,11 @@ export class Producer {
 	}
 
 	static {
-		hooks.pendingTrack = (name) => new Producer(name, PENDING);
+		hooks.pendingTrack = (name, broadcastClosed) => {
+			const producer = new Producer(name, PENDING);
+			producer.#broadcastClosed = broadcastClosed;
+			return producer;
+		};
 		hooks.subscribeIn = (producer, options = Subscription.default(), audience) => {
 			const sink = new TrackState(options);
 			producer.#addSink(sink, audience);
@@ -2177,21 +2217,26 @@ export class Producer {
 			producer.#answersJoins = true;
 			producer.#placing++;
 		};
-		hooks.answerJoin = (producer, min, end, start, budget) => {
+		hooks.answerJoin = (producer, id, min, end, start, budget) => {
 			// Every range added before now within `budget` takes this answer.
 			const tick = answered();
-			producer.#joinAnswers.set(joinKey(min, end), { start, budget, tick });
+			const key = joinKey(min, end);
+			const answers = producer.#joinAnswers.get(key) ?? new Map<bigint, JoinAnswer>();
+			producer.#joinAnswers.set(key, answers);
+			answers.set(id, { start, budget, tick });
 			producer.#placing++;
 			// A reader's join waiting on the upstream's answer places now.
 			for (const state of [producer.#state, ...producer.#sinks]) state.startChanged.update((rev) => rev + 1);
 			return tick;
 		};
 		hooks.retainJoins = (producer, keep) => {
-			for (const key of producer.#joinAnswers.keys()) {
+			for (const [key, answers] of producer.#joinAnswers) {
 				// The key's parts as `joinKey` writes them.
 				const [min, end] = key.split(":");
 				const lag = min === "null" ? null : Number(min);
-				if (!keep(lag, end === "" ? undefined : BigInt(end))) producer.#joinAnswers.delete(key);
+				const through = end === "" ? undefined : BigInt(end);
+				for (const id of answers.keys()) if (!keep(id, lag, through)) answers.delete(id);
+				if (answers.size === 0) producer.#joinAnswers.delete(key);
 			}
 		};
 		hooks.producerLargest = (producer) => producer.#state.largest;
@@ -4050,13 +4095,18 @@ export class Producer {
 	 * Release this producer. Idempotent.
 	 *
 	 * With an end declared ({@link finish} or {@link finishAt}), the track ends
-	 * there and its subscribers drain to it. Without one, subscribers end with a `Cancel`
-	 * {@link StreamError}: nothing finished it. The only way to stop a track, mirroring a dropped
+	 * there and its subscribers drain to it. Without one, subscribers get an `Unroutable`
+	 * {@link StreamError} if the broadcast already closed, or `Cancel` otherwise.
+	 * This is the only way to stop a track, mirroring a dropped
 	 * Rust `track::Producer`; refuse a request with an error through `Request.reject` instead.
 	 */
 	close(): void {
-		if (this.#state.end.peek() !== undefined) this.#close(undefined);
-		else this.#close(new StreamError(StreamCode.Cancel, { message: `track ${this.name} closed without finish` }));
+		if (this.#state.end.peek() !== undefined) {
+			this.#close(undefined);
+			return;
+		}
+		const code = this.#broadcastClosed?.peek() === null ? StreamCode.Unroutable : StreamCode.Cancel;
+		this.#close(new StreamError(code, { message: `track ${this.name} closed without finish` }));
 	}
 
 	// `abort` is undefined for a clean close, which keeps whatever end was declared. A received
@@ -4064,6 +4114,7 @@ export class Producer {
 	// content.
 	#close(abort: Error | undefined) {
 		if (this.#state.closed.peek() !== undefined) return;
+		this.#broadcastClosed = undefined;
 		// Told first, as a dropped Rust producer unlists before its track closes: it finished only
 		// when released cleanly at a declared end, and an abort never did.
 		const finished = abort === undefined && this.#state.end.peek() !== undefined;
@@ -4474,7 +4525,7 @@ export class Subscriber {
 		drops: number;
 		edge: bigint;
 	};
-	// The received stale runs that do not settle this reader, and the terms they were judged
+	// The prefixes of received stale runs that do not settle this reader, and the terms they were judged
 	// under; see #unknownRuns.
 	#unknown?: {
 		drops: number;
@@ -4794,8 +4845,8 @@ export class Subscriber {
 	}
 
 	// The first drop of `[start, end)` this track holds that settles this reader, with why, which a
-	// start lowered to it owes once untold: a stale one only under the budget and coverage its drop
-	// scan judges by. A front's reader reads a skip it kept or its serving copy's drop, less what
+	// start lowered to it owes once untold. Clip stale runs to the suffix the drop scan reports.
+	// A front's reader reads a skip it kept or its serving copy's drop, less what
 	// another copy may still deliver. Looked up one at a time, so a caller walking a long history
 	// holds none of it. Mirrors the Rust `Subscriber::next_settled_drop`.
 	#nextSettledDrop(start: bigint, end: bigint): DropRun | undefined | "pending" {
@@ -4805,7 +4856,8 @@ export class Subscriber {
 		const coverage = this.#coverage();
 		for (const held of this.#state.drops.walk(start, end)) {
 			const run = { ...held, start: max(held.start, start), end: min(held.end, end) };
-			if (settles(run, budget, coverage)) return run;
+			const settled = settledFrom(run, budget, coverage);
+			if (settled !== undefined) return { ...run, start: settled };
 		}
 		return undefined;
 	}
@@ -5350,13 +5402,17 @@ export class Subscriber {
 		// join, recorded after the reader's range was added: the live edge is the upstream's, which no
 		// group held here measures. Mirrors the Rust `Holdings::answers_joins for TrackState`.
 		const answers = anchors.answersJoins;
-		// The upstream's answer to a live join, recorded after the reader's range was added, under a
-		// budget at least as wide as the reader's. Mirrors the Rust `TrackState::join_answer`.
-		// The upstream's answer to a live join, recorded after `since` under a budget at least as wide
-		// as the reader's: a start past groups a narrower max expired would skip groups it still wants.
+		// The upstream's newest answer to a live join recorded after `since` under a budget at least as
+		// wide as the reader's, from any range asking it that `joinProbes` judges answered for the
+		// reader: a start past groups a narrower max expired would skip groups it still wants. Mirrors
+		// the Rust `TrackState::join_answer`.
 		const joinAnswer = (min: Duration | null, end: bigint | undefined, budget: number, since: number) => {
-			const answer = anchors.joins.get(joinKey(min && Math.ceil(min.asMillis()), end));
-			return answer && answer.tick > since && budget <= answer.budget ? answer : undefined;
+			let newest: JoinAnswer | undefined;
+			for (const answer of anchors.joins.get(joinKey(min && Math.ceil(min.asMillis()), end))?.values() ?? []) {
+				if (answer.tick > since && budget <= answer.budget && (!newest || answer.tick > newest.tick))
+					newest = answer;
+			}
+			return newest;
 		};
 		// The times from `from` on that the drops from there leave open.
 		const uncovered = (from: bigint): Run | undefined => {
@@ -6091,7 +6147,7 @@ export class Subscriber {
 		};
 	}
 
-	// The received stale runs that do not settle this reader under `budget` and `coverage`,
+	// The prefixes of received stale runs that do not settle this reader under `budget` and `coverage`,
 	// lowest first. While the terms hold, only what changed since is judged again: a run the
 	// track replaced or forgot leaves the memo, and the runs the change left are judged anew, so a
 	// drop costs the memo the runs it touches. Once the set no longer remembers what it removed
@@ -6100,7 +6156,11 @@ export class Subscriber {
 	// `Misses::unknown`.
 	#unknownRuns(budget: Budget, coverage: Coverage): readonly DropRun[] {
 		const { drops } = this.#state;
-		const unsettled = (run: DropRun) => !settles(run, budget, coverage);
+		const unsettled = (run: DropRun): DropRun | undefined => {
+			const end = settledFrom(run, budget, coverage);
+			if (end === undefined) return run;
+			return run.start < end ? { ...run, end } : undefined;
+		};
 		const memo = this.#unknown;
 		const removed =
 			memo &&
@@ -6120,13 +6180,18 @@ export class Subscriber {
 			for (const changed of drops.since(memo.drops)) {
 				for (const run of drops.overlapping(changed.start, changed.end)) {
 					const at = runsFrom(runs, run.start);
-					if (unsettled(run) && runs[at] !== run) runs.splice(at, 0, run);
+					const prefix = unsettled(run);
+					if (prefix && runs[at]?.start !== run.start) runs.splice(at, 0, prefix);
 				}
 			}
 			memo.drops = drops.revision;
 			return runs;
 		}
-		const runs = drops.all.filter(unsettled);
+		const runs: DropRun[] = [];
+		for (const run of drops.all) {
+			const prefix = unsettled(run);
+			if (prefix) runs.push(prefix);
+		}
 		this.#unknown = { drops: drops.revision, budget, coverage, runs };
 		return runs;
 	}
@@ -7686,9 +7751,10 @@ export class Subscriber {
 				// Judged from where it meets this cursor's span, as Rust clips it.
 				const run = { ...dropped, start: max(dropped.start, from), end: min(dropped.end, to) };
 				if (run.start >= run.end) continue;
-				// A received stale run that does not settle this reader is unknown to it.
-				if (!settles(run, budget, coverage)) continue;
-				received.push({ ...run, received: true });
+				// A received stale run, or the part below where it settles this reader, is unknown to it.
+				const settled = settledFrom(run, budget, coverage);
+				if (settled === undefined) continue;
+				received.push({ ...run, start: settled, received: true });
 			}
 			// Sorted and disjoint: the settling drops and the refusals they leave never overlap.
 			this.#pending = insertDrops(this.#pending, received);

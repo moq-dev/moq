@@ -52,6 +52,7 @@ while let Some(request) = server.accept().await {
             let path = moq_net::Path::from_static("live/cam0");
             tokio::spawn(async move { play.accept(moq_srt::Export::new(&consumer, path)).await });
         }
+        _ => continue, // Drop unsupported request types.
     }
     // ...or call `.reject(moq_srt::Reject::Forbidden)` on the `Publish` /
     // `Play` instead of `.accept()` to deny it.

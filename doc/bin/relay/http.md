@@ -63,7 +63,7 @@ to a node exporter.
 compression, once per group however many share the copy.
 
 `moq_relay_wire_tx_bytes_total` and `moq_relay_wire_rx_bytes_total` sum the
-per-session [transport counters](/concept/stats#sessions) by `tier`, including
+per-session [transport counters](/concept/stats#presence) by `tier`, including
 internal sessions and the stats feed. Compare them with payload to spot
 transport overhead and idle traffic. Transports that do not report them
 contribute zero.

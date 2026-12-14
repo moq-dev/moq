@@ -567,8 +567,8 @@ impl Connection {
 	}
 
 	/// Whether [`send::Stream::reset_at`] still delivers its prefix to the peer's reader: the peer
-	/// accepts RESET_STREAM_AT. Otherwise it sends a RESET_STREAM once the prefix is acknowledged,
-	/// which lets the peer discard any of it not yet read. False until the peer's parameters arrive.
+	/// accepts RESET_STREAM_AT. Otherwise it sends a plain RESET_STREAM immediately.
+	/// False until the peer's parameters arrive.
 	pub fn reset_stream_at(&self) -> bool {
 		route!(&self.inner, c => c.reset_stream_at())
 	}
@@ -589,7 +589,7 @@ impl Connection {
 	///
 	/// A probe goes out once the peer has been unheard for the probe interval, the configured
 	/// [`Limits::ping_interval`] if it is shorter than the effective idle timeout, else one
-	/// derived from that timeout ([`transport::ping_interval`]); QUIC probes up to an eighth of
+	/// derived from that timeout ([`transport::ping_interval`]). Both probe up to an eighth of
 	/// it early, so idle connections don't probe in lockstep. The peer turns stale once unheard
 	/// for twice the interval, and live again on the next packet heard. Only the idle timeout
 	/// closes it.

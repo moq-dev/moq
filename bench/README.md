@@ -165,9 +165,9 @@ Every session closes before the call returns, so `retained_bytes` reads what a
 closed session leaks. It runs weekly.
 
 The io\_uring `web_headers` target varies stalled partial headers independently of ready uni/bi
-streams. It then completes every fragmented header and checks its payload and FIN, so a busy
-peer cannot hide a parser or stream-credit failure behind fast ready streams. It runs in the
-weekly io\_uring leg:
+streams. The shared integration test also completes every fragmented header and checks its payload
+and FIN, so a busy peer cannot hide a parser or stream-credit failure behind fast ready streams. It
+runs in the weekly io\_uring leg:
 
 ```bash
 nix develop --command just bench -- -p moq-uring --bench web_headers
@@ -250,9 +250,9 @@ and per Gbps, so it also runs under `perf`; build it with the profiling profile
 and frame pointers to attribute that CPU:
 
 ```bash
-nix develop --command cargo run --release -p qmux@0.8.0 --example bench
-nix develop --command cargo run --release -p qmux@0.8.0 --example bench -- --transport ws,wss --sessions 1,256 --size 300
-RUSTFLAGS="-C force-frame-pointers=yes" nix develop --command cargo build --profile profiling -p qmux@0.8.0 --example bench
+nix develop --command cargo run --release --manifest-path rs/qmux/Cargo.toml --example bench
+nix develop --command cargo run --release --manifest-path rs/qmux/Cargo.toml --example bench -- --transport ws,wss --sessions 1,256 --size 300
+RUSTFLAGS="-C force-frame-pointers=yes" nix develop --command cargo build --profile profiling --manifest-path rs/qmux/Cargo.toml --example bench
 perf record -F 999 --call-graph fp -- target/profiling/examples/bench --transport ws --sessions 16 --size 1024
 ```
 

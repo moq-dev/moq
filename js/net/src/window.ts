@@ -692,6 +692,13 @@ export const AT_KEYS: Holdings = Object.freeze({
 	containing: (time: bigint) => ({ at: time }),
 });
 
+type Resolution =
+	| { kind: "placed" }
+	/** Read from the requested time until a group places it. */
+	| { kind: "waiting" }
+	/** Read nothing until the track's history answers. */
+	| { kind: "looking"; lookup: Lookup };
+
 /** One non-empty range, resolved. */
 type Span = {
 	/** The time it starts from: its range's start, or a live join's; undefined for the oldest group or a join's group. */
@@ -701,18 +708,13 @@ type Span = {
 	end: bigint;
 	/** Whether the start names a group, rather than reaching back to the oldest one. */
 	floored: boolean;
-	/**
-	 * A time start the groups held can't place, whose group a fill asks the track's history for: the
-	 * span reads nothing until it answers.
-	 */
-	looking?: Lookup;
-	/** A time start the groups held can't place yet: the span reads only the groups from that time until it can. */
-	waiting: boolean;
+	resolution: Resolution;
 	/** Its range's budget in milliseconds, which the groups it reads get. */
 	budget: number;
-	/** What it counts in the window's groups and missable groups, so taking it out uncounts exactly that. */
+	/** What it counts in the window's groups, missable groups, and budget layers, so taking it out uncounts exactly that. */
 	reads?: Run;
 	asks?: Run;
+	layer?: Run;
 };
 
 /**
@@ -779,7 +781,8 @@ export class Window {
 	#budgets = new Counts<number>();
 	// The non-empty history ranges among the ranges, placed or not.
 	#histories = 0;
-	// The groups the spans read, by the budget of their ranges.
+	// The groups the spans read, or may come to read once a lookup answers, by the budget of their
+	// ranges: see {@link spanLayer}.
 	#layers = new Map<number, Cover>();
 	// {@link budget} as last read, until the budgets, the layers, or the ranges not yet placed move.
 	#budget?: Budget;
@@ -850,7 +853,9 @@ export class Window {
 	/**
 	 * The ranges covering group `key`, by key, each with the budget in milliseconds `rangeOf` its key
 	 * gives, these ranges as given by default: a range not yet placed may cover any group up to its
-	 * end, as in {@link budget}. Mirrors the Rust `Window::covering`.
+	 * end, as in {@link budget}. A range looking its start up covers only the groups it reads, none
+	 * until the answer places it, though its budget already reaches from the floor it asked. Mirrors the
+	 * Rust `Window::coverage`.
 	 */
 	covering(key: bigint, rangeOf = (id: bigint) => this.#ranges.get(id)): [bigint, number][] {
 		const ids: bigint[] = [];
@@ -877,11 +882,11 @@ export class Window {
 		const layers = new Map<number, Cover>();
 		for (const [key, span] of this.#spans) {
 			const range = ranges.get(key);
-			if (!span.reads || range === undefined) continue;
+			if (!span.layer || range === undefined) continue;
 			const budget = rangeBudget(range);
 			const layer = layers.get(budget) ?? new Cover();
 			layers.set(budget, layer);
-			layer.add(span.reads.start, span.reads.end, 1);
+			layer.add(span.layer.start, span.layer.end, 1);
 		}
 		return new Budget({
 			layers: [...layers].map(([budget, cover]) => [budget, cover.runs()] as const),
@@ -1133,9 +1138,8 @@ export class Window {
 		this.#uncount(key, span);
 		span.start = start;
 		span.floored = floored;
-		span.waiting = false;
 		const floor = unresolved(at, start, floored, holdings);
-		span.looking = floor !== undefined ? { time: at, floor } : undefined;
+		span.resolution = floor !== undefined ? { kind: "looking", lookup: { time: at, floor } } : { kind: "placed" };
 		this.#count(key, span);
 	}
 
@@ -1284,7 +1288,7 @@ export class Window {
 		const time = rangeTime(range);
 		if (time !== undefined && isEmpty(range)) return { start: time, end: time, floored: true };
 		const span = this.#spans.get(key);
-		if (!span || span.looking || span.waiting) return undefined;
+		if (span?.resolution.kind !== "placed") return undefined;
 		return { start: span.start, end: span.end === UNBOUNDED ? undefined : span.end, floored: span.floored };
 	}
 
@@ -1310,8 +1314,8 @@ export class Window {
 		const lookups: Lookup[] = [];
 		for (const { keys } of this.#looking.all()) {
 			for (const key of keys) {
-				const looking = this.#spans.get(key)?.looking;
-				if (looking) lookups.push(looking);
+				const resolution = this.#spans.get(key)?.resolution;
+				if (resolution?.kind === "looking") lookups.push(resolution.lookup);
 			}
 		}
 		return lookups;
@@ -1337,38 +1341,33 @@ export class Window {
 		if (keys === undefined) return false;
 		for (const key of keys) {
 			const span = this.#spans.get(key);
-			if (!span) continue;
+			if (span?.resolution.kind !== "looking") continue;
 			this.#uncount(key, span);
-			const asked = span.looking?.floor;
-			span.looking = undefined;
+			const asked = span.resolution.lookup.floor;
+			span.resolution = { kind: "placed" };
 			if (found.kind === "group") {
 				span.start = found.group;
 				span.floored = true;
-				span.waiting = false;
 			} else if (found.kind === "dropped") {
 				// A floor is one past the group held below the time, which then holds it; from 0, no
 				// group starts at or before it, so the span reads from the time on.
 				span.start = found.floor > 0n ? found.floor - 1n : at;
 				span.floored = true;
-				span.waiting = false;
 			} else {
 				const containing = holdings.containing(at, this.#budgetOf(key));
 				span.start = typeof containing === "object" ? containing.at : 0n;
 				span.floored = typeof containing === "object";
 				// Still nothing held to place it: wait on a group again, as with no handler.
-				span.waiting = containing === "unknown" && !holdings.complete();
-				if (asked !== undefined) {
-					// Nothing held at or before the time any more, maybe nothing at all: the group containing
-					// it may start anywhere below the floor asked.
-					const floor = span.floored
-						? unresolved(at, span.start, true, holdings)
-						: holdings.looksUp?.()
-							? 0n
-							: undefined;
-					if (floor !== undefined && floor < asked) {
-						span.looking = { time: at, floor };
-						span.waiting = false;
-					}
+				if (containing === "unknown" && !holdings.complete()) span.resolution = { kind: "waiting" };
+				// Nothing held at or before the time any more, maybe nothing at all: the group containing
+				// it may start anywhere below the floor asked.
+				const floor = span.floored
+					? unresolved(at, span.start, true, holdings)
+					: holdings.looksUp?.()
+						? 0n
+						: undefined;
+				if (floor !== undefined && floor < asked) {
+					span.resolution = { kind: "looking", lookup: { time: at, floor } };
 				}
 			}
 			this.#count(key, span);
@@ -1448,7 +1447,14 @@ export class Window {
 		// time-containment lookup.
 		const placed = this.#joining.get(key)?.at;
 		if (placed !== undefined) {
-			this.#count(key, { at: undefined, start: placed, end, floored: true, waiting: false, budget });
+			this.#count(key, {
+				at: undefined,
+				start: placed,
+				end,
+				floored: true,
+				resolution: { kind: "placed" },
+				budget,
+			});
 			return;
 		}
 		// A hop whose copies place the join waits on them, as one with no group yet does.
@@ -1503,7 +1509,14 @@ export class Window {
 			// every group starts as a range from the oldest group does.
 			if (join === "oldest") at = undefined;
 			else if (join.group !== undefined) {
-				this.#count(key, { at: undefined, start: join.group, end, floored: true, waiting: false, budget });
+				this.#count(key, {
+					at: undefined,
+					start: join.group,
+					end,
+					floored: true,
+					resolution: { kind: "placed" },
+					budget,
+				});
 				return;
 			} else at = join.time;
 		}
@@ -1515,48 +1528,55 @@ export class Window {
 		}
 		if (start === "waiting") {
 			// With a history handler the lookup alone places the start, even on an empty track.
-			const looking = at !== undefined && holdings.looksUp?.() ? { time: at, floor: 0n } : undefined;
-			this.#count(key, { at, start: 0n, end, floored: false, looking, waiting: !looking, budget });
+			const resolution: Resolution =
+				at !== undefined && holdings.looksUp?.()
+					? { kind: "looking", lookup: { time: at, floor: 0n } }
+					: { kind: "waiting" };
+			this.#count(key, { at, start: 0n, end, floored: false, resolution, budget });
 			return;
 		}
 		// A time start the groups held can't place reads nothing until its lookup answers.
 		const floor = at === undefined ? undefined : unresolved(at, start.group, start.floored, holdings);
-		const looking = at !== undefined && floor !== undefined ? { time: at, floor } : undefined;
-		this.#count(key, { at, start: start.group, end, floored: start.floored, looking, waiting: false, budget });
+		const resolution: Resolution =
+			at !== undefined && floor !== undefined
+				? { kind: "looking", lookup: { time: at, floor } }
+				: { kind: "placed" };
+		this.#count(key, { at, start: start.group, end, floored: start.floored, resolution, budget });
 	}
 
 	// Hold `span` under `key`, counting the groups it reads and where it starts.
 	#count(key: bigint, span: Span): void {
 		[span.reads, span.asks] = spanReads(span);
-		if (span.reads) {
-			this.#groups.add(span.reads.start, span.reads.end, 1);
+		span.layer = spanLayer(span);
+		if (span.reads) this.#groups.add(span.reads.start, span.reads.end, 1);
+		if (span.layer) {
 			const layer = this.#layers.get(span.budget) ?? new Cover();
 			this.#layers.set(span.budget, layer);
-			layer.add(span.reads.start, span.reads.end, 1);
+			layer.add(span.layer.start, span.layer.end, 1);
 			this.#budget = undefined;
 		}
 		if (span.asks) this.#missable.add(span.asks.start, span.asks.end, 1);
 		if (span.floored) this.#named.add(span.start);
 		else this.#unnamed++;
-		if (span.looking) this.#looking.add(span.looking.time, key);
-		if (span.waiting) this.#waiting.add(span.at ?? 0n, key);
+		if (span.resolution.kind === "looking") this.#looking.add(span.resolution.lookup.time, key);
+		if (span.resolution.kind === "waiting") this.#waiting.add(span.at ?? 0n, key);
 		this.#spans.set(key, span);
 	}
 
 	// Take back what {@link #count} counted for `span`, and take it out of the spans.
 	#uncount(key: bigint, span: Span): void {
-		if (span.reads) {
-			this.#groups.add(span.reads.start, span.reads.end, -1);
+		if (span.reads) this.#groups.add(span.reads.start, span.reads.end, -1);
+		if (span.layer) {
 			const layer = this.#layers.get(span.budget);
-			layer?.add(span.reads.start, span.reads.end, -1);
+			layer?.add(span.layer.start, span.layer.end, -1);
 			if (layer?.lowest() === undefined) this.#layers.delete(span.budget);
 			this.#budget = undefined;
 		}
 		if (span.asks) this.#missable.add(span.asks.start, span.asks.end, -1);
 		if (span.floored) this.#named.remove(span.start);
 		else this.#unnamed--;
-		if (span.looking) this.#looking.remove(span.looking.time, key);
-		if (span.waiting) this.#waiting.remove(span.at ?? 0n, key);
+		if (span.resolution.kind === "looking") this.#looking.remove(span.resolution.lookup.time, key);
+		if (span.resolution.kind === "waiting") this.#waiting.remove(span.at ?? 0n, key);
 		this.#spans.delete(key);
 	}
 }
@@ -1784,11 +1804,11 @@ class ByTime {
 // What `span` reads, and the part of it a miss may ask for, each undefined for none.
 function spanReads(span: Span): [Run | undefined, Run | undefined] {
 	// A span still looking up its start reads nothing until it knows which group that is.
-	if (span.looking) return [undefined, undefined];
+	if (span.resolution.kind === "looking") return [undefined, undefined];
 	// A span waiting on its time start reads from that time meanwhile, and may ask a miss there, as
 	// one reaching back past every group held does: whichever group contains it starts at or before
 	// it, so every group from there on is in range.
-	if (span.waiting) {
+	if (span.resolution.kind === "waiting") {
 		const at = span.at ?? 0n;
 		if (at >= span.end) return [undefined, undefined];
 		return [
@@ -1802,6 +1822,18 @@ function spanReads(span: Span): [Run | undefined, Run | undefined] {
 	// time itself being the containing group if it exists.
 	const reach = !span.floored && span.at !== undefined ? span.at : span.start;
 	return [{ start: span.start, end: span.end }, reach < span.end ? { start: reach, end: span.end } : undefined];
+}
+
+// The groups `span`'s budget reaches: those it reads, or while it looks its start up, every group
+// the answer may start it at through its end: any from the floor asked, or the group held just below
+// it, which a lookup finding none from the floor places it at. Judged under a narrower range's budget
+// meanwhile, one of them could be given up as stale before the answer places it. Mirrors the Rust
+// `Span::budgeted`.
+function spanLayer(span: Span): Run | undefined {
+	if (span.resolution.kind !== "looking") return span.reads;
+	const { floor } = span.resolution.lookup;
+	const first = floor > 0n ? floor - 1n : 0n;
+	return first < span.end ? { start: first, end: span.end } : undefined;
 }
 
 // The times outside sorted, disjoint `runs`, as runs lowest first.

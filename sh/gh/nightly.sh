@@ -166,7 +166,7 @@ case "$1" in
         swole net-session -p moq-net --features moq-net/_fuzz --bench session
         ;;
     rust-track)
-        swole net-track -p moq-net --features moq-net/_fuzz --bench track
+        swole net-track -p moq-net --features moq-net/_fuzz --bench track --bench contended
         ;;
     rust-shared)
         # One invocation unifies this release build instead of rebuilding shared crates
@@ -190,7 +190,7 @@ case "$1" in
             -p kuic -p kuic-sock -p moq-tokio -p moq-transcode -p moq-hls -p moq-video \
             --features moq-json/bench,kuic/_fuzz,moq-video/openh264 \
             --bench protect --bench codec --bench table --bench allocations --bench window \
-            --bench producer --bench play_buffer --bench jitter --bench sync --bench decode_clock --bench ts_programs --bench ts_video \
+            --bench producer --bench archive_consumer --bench play_buffer --bench jitter --bench sync --bench decode_clock --bench ts_programs --bench ts_video \
             --bench admission --bench bus --bench batches --bench parameter_sets --bench sent_packets --bench demux --bench receive_bursts --bench ladder --bench fanout --bench tokio_connect --bench include \
             --bench crypto --bench frames --bench mux --bench dos \
             --bench openh264
@@ -219,7 +219,7 @@ case "$1" in
         done
         ;;
     js)
-        for benchmark in broadcasts requests fills fill-probe forward reader frames drift ledger bandwidth replay varint lite-varint track resume priority subscribe-drop window-drop publisher-update refresh observed compression datagrams routed-claims watches timed-joins; do
+        for benchmark in broadcasts requests fills fill-probe forward reader frames drift ledger bandwidth replay varint lite-varint track resume priority subscribe-drop window-drop publisher-update refresh observed compression datagrams routed-claims consume-claims watches timed-joins; do
             javascript "$benchmark" just js bench "$benchmark"
         done
         javascript catalog just js catalog-bench

@@ -247,15 +247,18 @@ class TruckSession:
         any latch.
         """
         while True:
+            if not self._clock.running:
+                # Parked time must never count towards the stuck watchdog.
+                self._stuck.reset()
+                await self._clock.wait_running()
             await asyncio.sleep(TELEMETRY_INTERVAL)
+            if not self._clock.running:
+                continue
             telemetry = self._truck.telemetry()
             if self._drive.driver is None and not self._drive.estopped:
                 self._truck.release()
             handing_back = self._drive.driver is None and not (self._drive.estopped or self._truck.autonomous)
-            if handing_back or not self._clock.running:
-                # A parked world is not a stuck truck: nothing is meant to be
-                # moving, and respawning on that would fire every STUCK_TIMEOUT
-                # for as long as nobody watches.
+            if handing_back:
                 self._stuck.reset()
             elif self._stuck.update(telemetry.pose, asyncio.get_running_loop().time()):
                 holder = self._drive.holder

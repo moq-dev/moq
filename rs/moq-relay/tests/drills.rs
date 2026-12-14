@@ -372,11 +372,16 @@ fn client_on(quic: moq_tokio::quic::Config, version: moq_net::Version) -> moq_to
 	config.init(quic).expect("client init")
 }
 
-/// How a drill's clients, and a relay dialing a peer, connect: trusting the
-/// generated certificate, over QUIC only, from an ephemeral loopback port.
+/// A drill client binds an ephemeral loopback port.
 fn dial() -> moq_tokio::connect::Config {
-	let mut config = moq_tokio::connect::Config::default();
+	let mut config = peer_dial();
 	config.bind = Some("127.0.0.1:0".parse().expect("parse client bind"));
+	config
+}
+
+/// A relay dials from its listener, trusting the generated certificate, over QUIC only.
+fn peer_dial() -> moq_tokio::connect::Config {
+	let mut config = moq_tokio::connect::Config::default();
 	config.tls.insecure = Some(true);
 	config.websocket.enabled = Some(false);
 
@@ -1016,8 +1021,8 @@ cluster_lanes!(bursts_cross_a_flapping_peer);
 
 /// Drill: [`bursts_cross_a_cluster`], with the relays peering over moq-transport.
 ///
-/// The gap FETCHes cross the peer link as IETF FETCHes, so a group the origin
-/// still holds has to be served through that path too, not refused.
+/// A gap in the latest-only reader can already be cached or arrive on the live
+/// stream. Recovering it with fetch_group need not send an IETF FETCH.
 async fn bursts_cross_a_transport_peer(lane: ClusterLane) {
 	cross_cluster(lane, PeerLink::Transport).await
 }
@@ -1250,8 +1255,7 @@ mod sim {
 	const EDGE: IpAddr = ip(4);
 	/// Where each relay serves, on its own host.
 	const PORT: u16 = 443;
-	/// Where each client, and the edge's peer dials, bind on their own host, so the
-	/// drill knows the peer link's addresses to cut.
+	/// Where the publisher and subscriber bind on their own hosts.
 	const CLIENT_PORT: u16 = 4433;
 
 	const fn ip(last: u8) -> IpAddr {
@@ -1287,17 +1291,11 @@ mod sim {
 				"https://{}/",
 				SocketAddr::new(ORIGIN, PORT)
 			))];
-			let mut options = cluster::Options::new(config);
-			options.sim = Some(moq_tokio::client::Sim::Host(network.host(EDGE)));
-			let edge = spawn(options);
-			let mut connect = relays.connect;
-			// A fixed port, which the peer dials share, so the drill can cut that path:
-			// the simulator cuts per address pair, not per host. This lane therefore
-			// redials only from that one port; the impaired lane covers fresh ports.
-			connect.bind = Some(SocketAddr::new(EDGE, CLIENT_PORT));
+			let edge = spawn(cluster::Options::new(config));
+			let dialer = serve(&network, EDGE, &relays.quic, relays.edge, &edge, &auth).await;
 			let started = edge
-				.clone()
-				.with_connect(connect, relays.quic.clone())
+				.with_connect(relays.connect, relays.quic)
+				.with_dialer(dialer)
 				.start()
 				.await
 				.expect("cluster start");
@@ -1306,7 +1304,6 @@ mod sim {
 					panic!("cluster run failed: {err:#}");
 				}
 			}));
-			serve(&network, EDGE, &relays.quic, relays.edge, &edge, &auth).await;
 
 			Self { network }
 		}
@@ -1357,7 +1354,7 @@ mod sim {
 		}
 
 		fn set(&self, f: impl Fn(&mut Path)) {
-			let (peer, origin) = (SocketAddr::new(EDGE, CLIENT_PORT), SocketAddr::new(ORIGIN, PORT));
+			let (peer, origin) = (SocketAddr::new(EDGE, PORT), SocketAddr::new(ORIGIN, PORT));
 			for (from, to) in [(peer, origin), (origin, peer)] {
 				self.network.path(from, to, &f);
 			}
@@ -1384,7 +1381,7 @@ mod sim {
 		versions: Vec<moq_net::Version>,
 		cluster: &cluster::Cluster,
 		auth: &auth::Auth,
-	) {
+	) -> moq_tokio::quic::Dialer {
 		let mut config = moq_tokio::server::Config::default();
 		config.listen.version = versions;
 		config.listen.bind = Some(moq_tokio::listen::Bind::Addr(SocketAddr::new(ip, PORT)));
@@ -1392,6 +1389,7 @@ mod sim {
 		config.quic = quic.clone();
 		config.sim = Some(network.host(ip));
 		let mut listener = config.init().expect("init server").listen().await.expect("listen");
+		let dialer = listener.dialer().expect("QUIC listener");
 		let (cluster, auth) = (cluster.clone(), auth.clone());
 		drop(kio::clock::sim::spawn(async move {
 			while let Ok(request) = listener.accept().await {
@@ -1399,6 +1397,7 @@ mod sim {
 				drop(kio::clock::sim::spawn(Connection::new(request, cluster, auth).run()));
 			}
 		}));
+		dialer
 	}
 
 	/// Everything public to anyone, as [`super::relay_config`] grants.
@@ -1440,12 +1439,9 @@ async fn cross_cluster(lane: ClusterLane, link: PeerLink) {
 		PeerLink::Transport => transport,
 		PeerLink::Steady | PeerLink::Flapping => lite07,
 	};
-	let mut connect = dial();
-	// Each cluster session gives up dialing after this budget, then the cluster
-	// redials: from a fresh port in the impaired lane, and from the one fixed port
-	// the simulated lane binds, so only the impaired lane covers a fresh-port
-	// redial. Keep it long: cutting a slow impaired handshake short mid-flap adds
-	// a redial wait the drill's budget does not cover. A stall still fails the drill.
+	let mut connect = peer_dial();
+	// Cutting a slow impaired handshake short mid-flap adds a redial wait the
+	// drill's budget does not cover. A stall still fails the drill.
 	connect.backoff.timeout = Some((Duration::from_secs(10)).into());
 	connect.version = vec![downstream];
 	let cluster = Cluster::start(
@@ -1815,6 +1811,7 @@ async fn next_update(announced: &mut moq_net::origin::Routes) -> Option<(moq_net
 
 #[tokio::test]
 async fn lite_subscriber_max_age_skips_bufferbloat() {
+	kio::clock::host_time(); // real relays on real sockets
 	subscriber_max_age_skips_bufferbloat("moq-lite-06").await
 }
 
@@ -1925,6 +1922,13 @@ async fn subscriber_max_age_skips_bufferbloat(version: &str) {
 		.expect("rate-limit queue never filled")
 		.unwrap();
 	assert!(path.overflowed() > 0, "the finite queue did not drop overflow");
+	// Hold a group that started crossing the bottleneck before it was superseded.
+	// The tiny snapshot can overtake its bytes even if nobody skips the backlog.
+	let mut backlogged = kio::clock::timeout(TIMEOUT, groups.recv_group())
+		.await
+		.expect("backlogged group never opened")
+		.unwrap()
+		.expect("subscription ended");
 	// 5.12Mb/s of media behind a 64kb/s link, for a second.
 	for sequence in 2..22 {
 		let group = track
@@ -1942,6 +1946,13 @@ async fn subscriber_max_age_skips_bufferbloat(version: &str) {
 	newest.finish().unwrap();
 	// No successor means this snapshot must survive even after its budget elapsed.
 	kio::clock::sleep(Duration::from_millis(500)).await;
+	assert!(
+		kio::clock::timeout(TIMEOUT, backlogged.read_frame())
+			.await
+			.expect("superseded group stayed open")
+			.is_err(),
+		"superseded group was not skipped"
+	);
 	let sequence = kio::clock::timeout(TIMEOUT, async {
 		loop {
 			let mut group = groups.recv_group().await.unwrap().expect("subscription ended");
@@ -1995,7 +2006,7 @@ async fn a_stale_peer_link_drains_its_routes_until_heard() {
 	peer_url.set_path("/");
 	let mut config = relay_config();
 	config.quic = relay_quic();
-	config.connect = dial();
+	config.connect = peer_dial();
 	config.limits.peer.quic.ping_interval = Some(PING.into());
 	config.cluster.connect = vec![moq_relay::cluster::Peer::new(peer_url.to_string())];
 	let lite07: moq_net::Version = "moq-lite-07".parse().expect("parse version");

@@ -614,7 +614,7 @@ export class Subscriber {
 		// Refuse a prefix no request can carry before any reader registers for it.
 		Path.Prefix.parse(prefix);
 		Path.encode(prefix);
-		const announced = new announce.Producer();
+		const announced = new announce.Producer(this.#routed ? options : undefined);
 		// The wire speaks announce interest by prefix, and echoes suffixes beneath it.
 		const consumer = announced.consume();
 		// The last reader leaving ends the stream, which cancels the request.
@@ -984,7 +984,7 @@ export class Subscriber {
 					advertised.set(path, { live: true, route });
 					this.#consumes.announce(path, announced, route, true);
 					console.debug(`announced: broadcast=${path} restart=true identity=${identity} epoch=${epoch}`);
-					announced.append({ prefix: path, kind: "restart", route });
+					announced.append({ prefix: path, kind: "restart", route, old: previous.route, lost: false });
 					continue;
 				}
 
@@ -2468,10 +2468,14 @@ export class Subscriber {
 						// lite-07 reads, is old.
 						const stale = "old" in resp || ("drop" in resp && !hasSkip(this.version));
 						refused ??= stale ? new StreamError(StreamCode.Old) : new NotFound(`group ${key}`);
-						// The publisher gave up the group: a stream it opened ends with this reason,
+						// A skip refuses an unopened fetch as missing, but retracts an open stream
 						// even where the browser lost its reset. One received whole stays whole.
 						target.dropped ??= refused;
-						if (target.taken) hooks.abortGroup(target.producer, refused);
+						if (target.taken)
+							hooks.abortGroup(
+								target.producer,
+								"skip" in resp ? new StreamError(StreamCode.Skip) : refused,
+							);
 					}
 				} else if ("end" in resp) {
 					if (ended) throw new ProtocolViolation("duplicate SUBSCRIBE_END");
@@ -3493,7 +3497,7 @@ export class Subscriber {
 					const budget = Math.min(entry.joinBudgets.get(id) ?? NO_MAX_DELAY, wireBudget(max));
 					// Kept with it, so a retune wider after it lands still finds the answer narrower.
 					entry.joinBudgets.set(id, budget);
-					entry.joinTicks.set(id, hooks.answerJoin(entry.track, min, through(range.end), at, budget));
+					entry.joinTicks.set(id, hooks.answerJoin(entry.track, id, min, through(range.end), at, budget));
 				}
 				continue;
 			}
@@ -3513,8 +3517,10 @@ export class Subscriber {
 			if (at !== undefined || reaches(range.end, asked)) times.push([asked, at]);
 		}
 		hooks.timeStarts(entry.track, times);
-		const live = new Set(entry.live.ranges().map(wireJoin));
-		hooks.retainJoins(entry.track, (min, end) => live.has(joinKey(min, end)));
+		hooks.retainJoins(entry.track, (id, min, end) => {
+			const range = entry.live.get(id);
+			return range !== undefined && wireJoin(range) === joinKey(min, end);
+		});
 	}
 
 	// Declare where a lite-07 feed starts: the lowest start the live ranges report, or the

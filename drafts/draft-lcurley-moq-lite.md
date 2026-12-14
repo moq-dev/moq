@@ -342,8 +342,8 @@ Publishers SHOULD omit hidden claims unless `ANNOUNCE_REQUEST` set `Hidden = 1` 
 Hiding affects discovery only, never authorization or direct `SUBSCRIBE`/`TRACK` resolution.
 
 ## Claims (Non-Routing Sessions) {#claims}
-On sessions not exchanging routes, a publisher sends at most one claim per `(path, Identity)` matching requested prefixes (selecting the best claim by smallest `Above` > highest `Epoch` > not `Unavailable` > non-draining > highest `Priority` > lowest `Cost` > unmarked > shortest `Chain`, never echoing a claim back to its source), carrying accumulated cost, lowest path priority, drain flag, `Marked` flag (never sent over a marked session), and `Chain`.
-A second live `ANNOUNCE_START` for an already-live `(path, Identity)` on the same stream is a `PROTOCOL_VIOLATION`.
+On sessions not exchanging routes, a publisher sends at most one claim per `(path, Identity, Minted)` matching requested prefixes (selecting the best claim by smallest `Above` > highest `Epoch` > not `Unavailable` > non-draining > highest `Priority` > lowest `Cost` > unmarked > shortest `Chain`, never echoing a claim back to its source), carrying accumulated cost, lowest path priority, drain flag, `Marked` flag (never sent over a marked session), and `Chain`.
+A second live `ANNOUNCE_START` for an already-live `(path, Identity, Minted)` on the same stream is a `PROTOCOL_VIOLATION`.
 
 - **Grant clamping**: a claim is filed at its prefix if the holding grant covers it, otherwise clamped to each grant prefix beneath it with `Above` equal to the segment distance, and presented no broader than filed.
 - **Updates & unavailability**: path/cost changes send `ANNOUNCE_UPDATE`. If a held claim temporarily loses all routes, the publisher sets `Unavailable` (failing requests with `UNROUTABLE`) and withdraws with `ANNOUNCE_END(Lost=1)` after 800 ms. Receivers ignore initial `Unavailable` claims until cleared by `ANNOUNCE_UPDATE`. When replacing one Identity with another at a path, a publisher SHOULD send the new `ANNOUNCE_START` before the old `ANNOUNCE_END`.
@@ -363,7 +363,7 @@ Routing nodes form a path-vector mesh where routes lead to routing nodes (each o
 Requests (`TRACK`, `TRACKS`, `SUBSCRIBE`, `DATAGRAMS`) carry optional `Node` (the routing node owning the selected claim) and `Identity`/`Minted`:
 
 - A relay forwards a request naming `Node` (never back to the requester) only when it holds a covering claim of `Node`: along a route to `Node` via a neighbour that sent the claim (preferring its selected route), or locally if `Node` is itself. If the claim is available/eligible and a route exists to `Node` (not via requester) whose claims have not yet arrived, the relay holds the request until they arrive or eligibility ends. Otherwise, including when it holds no covering claim of `Node`, it resets with `UNROUTABLE`.
-- Relays MAY seamlessly move live subscriptions across claims sharing an `Identity` (including onto a higher `Epoch`) resuming at the next missing frame, and MUST NOT splice across differing Identities.
+- Relays MAY seamlessly move live subscriptions across claims sharing the same `(Identity, Minted)` pair (including onto a higher `Epoch`), resuming at the next missing frame. They MUST NOT splice across different pairs.
 - Bridging an older version without Identities mints a fresh Identity per `ANNOUNCE_START` with `Minted = 1, Epoch = 0`.
 
 ## Floors {#floors}
@@ -383,10 +383,10 @@ Requests naming no `Node` resolve against claims covering the requested path:
 
 1. **Longest covering prefix**: a claim's effective prefix is its shown path less `Above` ({{announce-start}}). Only the longest prefix tier is consulted; claims over the same prefix form one tier, wherever each is shown.
 2. **Terminal refusals**: refusals never fall through to shorter prefixes and are never retried on sibling claims. Advertisers signal capacity by withdrawing or repricing claims.
-3. **Epoch gating**: within the winning tier, a claim is ineligible if another claim of the tier carries its `Identity` at a higher `Epoch` (even if unavailable -> `UNROUTABLE`).
+3. **Epoch gating**: within the winning tier, a claim is ineligible if another claim of the tier carries the same `(Identity, Minted)` pair at a higher `Epoch` (even if unavailable -> `UNROUTABLE`).
 4. **Ranking (SHOULD)**: not `Unavailable` > not draining > highest `Priority` > lowest total `Cost` (claim cost + route cost) > local broadcasts ahead of remote claims > direct exact-path claims (skipping Rendezvous Hash, ties broken by most recently received) > lowest 64-bit FNV-1a Rendezvous Hash (`offset = 0xCBF29CE484222325`, `prime = 0x100000001B3`) of `requested_path_utf8 || Identity` > lowest claimant `Relay` > most recently received.
 
-Relays MUST NOT announce a path merely because they resolved it; producers SHOULD announce concrete paths once active, each under an Identity of its own: a claim's Identity names only what the claim itself answers, and stays unchanged as those concrete announcements start and end. A request pinned to the claim's Identity at a path its producer now serves under a concrete announcement of another Identity is refused with `UNROUTABLE`, and its requester resolves the path anew.
+Relays MUST NOT announce a path merely because they resolved it; producers SHOULD announce concrete paths once active, each under an Identity of its own: a claim's Identity names only what the claim itself answers, and stays unchanged as those concrete announcements start and end. A request pinned to the claim's `(Identity, Minted)` pair at a path its producer now serves under a concrete announcement of a different pair is refused with `UNROUTABLE`, and its requester resolves the path anew.
 
 
 # Delivery

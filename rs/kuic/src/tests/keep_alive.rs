@@ -223,8 +223,8 @@ fn busy_session_pays_nothing() {
 
 /// How long after healing an `outage` a client blackholed mid-send hears its peer again (`STALE`
 /// if it never does): the dead path fills its congestion window with packets nothing
-/// acknowledges, and its PTO probes back off further apart than the probe interval. A
-/// `straggler` lets one of the peer's packets through that long into the outage.
+/// acknowledges. Both capped PTOs and keep-alive probes can reach the peer past that window.
+/// A `straggler` lets one of the peer's packets through that long into the outage.
 fn full_window_heal(outage: Duration, straggler: Option<Duration>) -> Duration {
 	let (mut pair, client_ch, server_ch) = connect();
 	pair.drive();
@@ -287,8 +287,7 @@ fn full_window_heal(outage: Duration, straggler: Option<Duration>) -> Duration {
 	live.map_or(STALE, |live| live - healed)
 }
 
-/// The probe leaves with a full window, so a busy session turns live within a probe interval of
-/// healing instead of waiting for the next backed-off PTO, perhaps past the idle timeout
+/// A busy session turns live within a probe interval of healing even with a full window.
 #[test]
 fn full_window_still_probes_after_healing() {
 	let _guard = subscribe();
@@ -425,6 +424,19 @@ fn unacknowledging_peer_keeps_probes_within_the_window() {
 	assert!(excess <= bound, "{excess} bytes past the window, past {bound}");
 }
 
+/// Past its backoff cap a probe timeout sends a bare PING, of which only the latest 32 stay
+/// tracked, so a peer that keeps talking without acknowledging stops growing what is in flight
+#[test]
+fn capped_probe_timeouts_stop_growing_the_sent_history() {
+	let _guard = subscribe();
+	let early = unacknowledged_excess(false, 14);
+	let late = unacknowledged_excess(false, 28);
+	assert!(
+		late <= early,
+		"{late} bytes past the window after 28 s, {early} after 14 s"
+	);
+}
+
 /// A short header, PING, IMMEDIATE_ACK, padding for header protection and the AEAD tag
 const PROBE_SIZE: u64 = 64;
 
@@ -434,7 +446,9 @@ fn full_window_probe_requests_feedback_without_stream_data() {
 	let _guard = subscribe();
 	let (mut pair, client_ch, server_ch) = connect();
 	pair.drive();
-	pair.latency = Duration::from_millis(10);
+	// Long enough that the PTO, which backs off to four times its base, waits past the probe
+	// interval.
+	pair.latency = Duration::from_millis(100);
 	let mut throttled = Link::default();
 	throttled.bottleneck = Some(Bottleneck::timed(125_000, Duration::from_millis(50)));
 	pair.to_server = throttled.clone();

@@ -186,6 +186,15 @@ impl Workers {
 		self.certificates.clone()
 	}
 
+	/// Dial from the group's port, on the first worker's socket; see
+	/// [`crate::quic::Dialer`]. Its connections run on that worker, and the steering
+	/// that brings a connection's packets to its worker brings a dial's replies back to it.
+	pub fn dialer(&self) -> crate::quic::Dialer {
+		let server = self.workers.first().and_then(|worker| worker.server.as_ref());
+		let server = server.expect("a bound group holds every worker's server until split");
+		server.dialer().expect("a worker always serves QUIC")
+	}
+
 	/// How many workers share the port.
 	pub fn len(&self) -> usize {
 		self.workers.len()

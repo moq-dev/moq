@@ -85,7 +85,8 @@ WebSocket Binary Message {
 An endpoint MAY place multiple frames in one binary message (subject to {{versions}}) and MAY split a sequence of frames across messages while preserving in-order STREAM payload delivery.
 An empty binary message is a legal no-op.
 
-The first non-PADDING QMux frame sent by each endpoint MUST be `QX_TRANSPORT_PARAMETERS`, as required by {{qmux}}.
+Each endpoint MUST send `QX_TRANSPORT_PARAMETERS` before any other QMux frame except `PADDING` ({{qmux}}).
+Receivers ignore leading `PADDING` frames when checking this order.
 
 For QMux versions with a Record layer, a binary message MUST NOT exceed the peer's advertised `max_record_size` (default and minimum 16,382 bytes in {{qmux}}, plus any WebSocket implementation limit); a receiver MAY treat an oversized message as a connection error.
 

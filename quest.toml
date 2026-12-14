@@ -33,6 +33,7 @@ inputs = [
     "js/tsconfig.json",
     "js/AGENTS.md",
     "rs/**/*.json",
+    "vectors/",
     "sh/js/",
     "sh/rs/stats-docs.py",
     "test/*.*",
@@ -82,6 +83,7 @@ inputs = [
     "js/tsconfig.json",
     "js/AGENTS.md",
     "rs/**/*.json",
+    "vectors/",
     "sh/js/",
     "sh/rs/stats-docs.py",
     "test/*.*",
@@ -133,6 +135,7 @@ paths = [
     "demo/carla/web/",
     "test/",
     "rs/**/*.json",
+    "vectors/",
     "sh/js/",
     "sh/rs/stats-docs.py",
     "package.json",
@@ -361,6 +364,12 @@ tier = "pr"
 tags = ["tooling"]
 paths = ["sh/migrate.test.py", "sh/migrate.sh", "sh/changed.sh"]
 run = "python3 sh/migrate.test.py"
+
+[tests.tooling-shell]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/shell.test.py", "sh/shell.sh"]
+run = "python3 sh/shell.test.py"
 
 [tests.tooling-text]
 tier = "pr"
@@ -640,6 +649,7 @@ paths = [
     "bun.lock",
     "**/package.json",
     "rs/**/*.json",
+    "vectors/",
     "drafts/",
     "biome.jsonc",
 ]

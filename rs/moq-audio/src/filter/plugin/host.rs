@@ -6,6 +6,8 @@ use std::path::Path;
 use super::protocol::{MAX_CHANNELS, MAX_FRAMES, Request, Response, Standard};
 
 mod clap;
+#[cfg(unix)]
+mod crash;
 mod vst3;
 
 /// The format a host was opened for.
@@ -36,8 +38,16 @@ pub(crate) struct Opened {
 /// The `moq-audio-plugin-host` binary is just this. An application that ships
 /// one executable can call it instead, from its `main` when it is started as a
 /// [`Host`](super::Host), before doing anything else.
+///
+/// On Unix this installs process-wide fatal signal handlers for the rest of
+/// the host process. A plugin can replace them. A crash on another thread
+/// during a response larger than `PIPE_BUF` can interleave the two writes,
+/// so the chain may report a read error instead of the signal.
 pub fn serve() -> Result<(), crate::Error> {
 	let output = protocol_output().map_err(|error| crate::Error::Plugin(format!("taking stdout: {error}")))?;
+	#[cfg(unix)]
+	let output =
+		crash::install(output).map_err(|error| crate::Error::Plugin(format!("installing crash handlers: {error}")))?;
 	let mut input = BufReader::new(io::stdin().lock());
 	let mut output = BufWriter::new(output);
 	let result = run(&mut input, &mut output);

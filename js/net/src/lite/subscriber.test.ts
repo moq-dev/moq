@@ -29,7 +29,7 @@ import * as Path from "../path.ts";
 import { concat, Reader, Writer } from "../stream.ts";
 import { everyRange, withMax } from "../subscription.test-util.ts";
 import { Timestamp } from "../time.ts";
-import type { Producer } from "../track.ts";
+import { type Producer, Producer as TrackProducer } from "../track.ts";
 import { LIMITS, type Limits, SEGMENT_BYTES } from "../util/limits.ts";
 import { Budget } from "../util/yield.ts";
 import {
@@ -103,6 +103,51 @@ test("a join range retuned wider before its answer is probed", () => {
 		probeIds: new Set(),
 	} as unknown as Parameters<typeof joinProbes>[0];
 	expect(joinProbes(entry, [join], [demand])).toEqual({ probes: [demand], reasked: [] });
+});
+
+// A wider probe and a narrower demand range asking one live join, both answered in one burst, each
+// keep their answer: the narrower one processed last places no reader waiting with the wider max,
+// which only the probe's answer does, while `joinProbes` already counts the probe answered and asks no
+// fresh one. The burst is recorded as `#reportStarts` records it, in Range ID order. Mirrors the Rust
+// `a_narrower_answer_in_the_same_burst_keeps_the_wider_probes`.
+test("a narrower answer in the same burst keeps the wider probe's", () => {
+	const asked = (max: number) => ({ start: { live: { min: 0, max } } });
+	const [wide, narrow] = [asked(100), asked(0)];
+	const producer = new TrackProducer("video", { maxAge: null });
+	hooks.receiveTrack(producer);
+	hooks.answersJoins(producer);
+	try {
+		const reader = producer.subscribe({
+			ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.millis(100) } } }],
+		});
+		const [{ since }] = hooks.requested(producer).joins();
+		// The widened probe goes first, then the demand range asking the join under 0 ms.
+		const entry = {
+			live: new LiveRanges(Version.DRAFT_07, [wide, narrow]),
+			joinBudgets: new Map<bigint, number>(),
+			joinTicks: new Map<bigint, number>(),
+			starts: new Map([
+				[0n, 10n],
+				[1n, 20n],
+			]),
+			fillIds: new Set(),
+			probeIds: new Set([0n]),
+		};
+		for (const [id, at] of entry.starts) {
+			const budget = id === 0n ? 100 : 0;
+			entry.joinBudgets.set(id, budget);
+			entry.joinTicks.set(id, hooks.answerJoin(producer, id, 0, undefined, at, budget));
+		}
+		const join = { min: 0, end: undefined, budget: 100, since };
+		const probes = joinProbes(entry as unknown as Parameters<typeof joinProbes>[0], [join], [narrow]);
+		// The probe counts as answered, so none is asked afresh.
+		expect(probes.reasked).toEqual([]);
+		// Placed by the probe's answer.
+		expect(hooks.servingResolved(reader).map((range) => range?.start)).toEqual([10n]);
+		reader.close();
+	} finally {
+		producer.close();
+	}
 });
 
 // A flood of time starts the copy's readers wait on leaves room for a live join's probe, so a reader
@@ -2208,8 +2253,8 @@ test("a reset without its code ends the group", async () => {
 // the reset's code, the drop the publisher names the group in ends it as not found here, before or
 // after the reset lands; when Chromium loses the reset itself, the drop ends the stream, even one
 // whose header the drop overtook.
-test.each(["before", "after", "without", "overtaking"] as const)(
-	"a fetch whose reset lost its code ends as not found by its drop (drop %s the reset)",
+test.each(["before", "after", "without", "overtaking", "skip"] as const)(
+	"a fetch whose reset lost its code ends with the control verdict (%s)",
 	async (order) => {
 		const version = Version.DRAFT_07;
 		const { quic, streams, opened } = fakeSession();
@@ -2222,7 +2267,8 @@ test.each(["before", "after", "without", "overtaking"] as const)(
 			await request.reading;
 			await respond(request, version, [{ start: answer(version, 0n) }]);
 
-			const drop = { drop: new SubscribeDrop({ start: 0n, end: 1n }) };
+			const range = { start: 0n, end: 1n };
+			const drop = order === "skip" ? { skip: new SubscribeSkip(range) } : { drop: new SubscribeDrop(range) };
 			if (order === "overtaking") {
 				await respond(request, version, [drop]);
 				await drainReactions();
@@ -2240,11 +2286,15 @@ test.each(["before", "after", "without", "overtaking"] as const)(
 			expect((await group.readFrame())?.payload).toEqual(new Uint8Array([1]));
 
 			if (order !== "after") await respond(request, version, [drop]);
-			if (order !== "without") stream.error(new TypeError("Error in input stream"));
-			if (order !== "without") await running;
+			if (order !== "without" && order !== "skip") {
+				stream.error(new TypeError("Error in input stream"));
+				await running;
+			}
 			if (order === "after") await respond(request, version, [drop]);
 			request.inbound.close();
-			expect(await group.closed).toMatchObject({ code: StreamCode.NotFound });
+			expect(await group.closed).toMatchObject({
+				code: order === "skip" ? StreamCode.Skip : StreamCode.NotFound,
+			});
 			await running;
 		} finally {
 			subscriber.close();
@@ -5490,8 +5540,6 @@ test("a lite-07 reader below the request ranks a broader claim as above its pref
 	expect(edits).toHaveLength(1);
 	const [broad, exact] = [Identity.parse("broad"), Identity.parse("exact")];
 	await send({ status: "start", suffix: x, identity: broad, claim: claimOf() });
-	await send({ status: "start", suffix: xa, identity: exact, claim: claimOf({ cost: 10n }) });
-	await settled();
 	// The broader claim shows first, one segment above the reader's prefix, until the exact one
 	// arrives, which outranks it whatever it costs.
 	expect(await narrow.announced.next()).toMatchObject({
@@ -5499,6 +5547,8 @@ test("a lite-07 reader below the request ranks a broader claim as above its pref
 		kind: "start",
 		route: { identity: broad, above: 1n },
 	});
+	await send({ status: "start", suffix: xa, identity: exact, claim: claimOf({ cost: 10n }) });
+	await settled();
 	expect(await narrow.announced.next()).toMatchObject({ prefix: xa, route: { identity: exact, above: 0n } });
 
 	narrow.announced.close();

@@ -26,7 +26,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use crate::catalog::hang::{CatalogExt, Wire};
-use crate::codec::cea608::{Access, Codec, Demux, Triple};
+use crate::codec::cea608::{Access, Bound, Codec, Demux, Triple};
 
 /// The most access units held for reordering, whatever the decode times say, so a source whose
 /// decode times never pass its presentation times can't grow the queue without bound. H.264 and
@@ -140,8 +140,9 @@ enum State {
 #[derive(Default)]
 struct Live {
 	demux: Demux,
-	/// The deepest reordering the source's SPS or record bounds, which a decoder outputs by.
-	declared: Option<u8>,
+	/// Latest SPS or record, and the bound safe for the sequence still in flight.
+	declared: Bound,
+	active: Bound,
 	/// Access units in presentation order.
 	held: VecDeque<Unit>,
 	/// The deepest reordering seen on a source declaring no depth: the most access units by
@@ -178,11 +179,10 @@ impl Captions {
 		}
 	}
 
-	/// Bound the reordering by the depth a decoder configuration record gives (see
-	/// [`Codec::record`]). Bounds only grow, so a record declaring less keeps the deeper one.
+	/// Replace the declaration with the latest decoder configuration record.
 	pub fn declare(&mut self, reorder: Option<u8>) {
 		if let State::Live(live) = &mut self.state {
-			live.declared = live.declared.max(reorder);
+			live.declared = reorder.into();
 		}
 	}
 
@@ -215,8 +215,17 @@ impl Captions {
 		access: Access,
 	) {
 		let State::Live(live) = &mut self.state else { return };
-		let Access { triples, reorder } = access;
-		live.declared = live.declared.max(reorder);
+		let Access { triples, reorder, idr } = access;
+		if let Some(bound) = reorder {
+			live.declared = bound;
+		}
+		// An SPS may precede the IDR. Relax immediately, but don't drain the previous
+		// sequence early on a narrower declaration. An open-GOP keyframe isn't an IDR.
+		live.active = if idr || live.count == 0 {
+			live.declared
+		} else {
+			live.active.max(live.declared)
+		};
 		let index = live.count;
 		live.count += 1;
 		let at = live.held.partition_point(|unit| unit.pts <= pts);
@@ -251,9 +260,9 @@ impl Captions {
 				triples,
 			},
 		);
-		let result = match (live.declared, decode) {
+		let result = match (live.active, decode) {
 			// A decoder outputs the earliest picture once more than the declared depth wait.
-			(Some(declared), _) => {
+			(Bound::Frames(declared), _) => {
 				let declared = usize::from(declared);
 				let held = live.held.len();
 				let mut ready = held.saturating_sub(declared);
@@ -268,7 +277,7 @@ impl Captions {
 			// lag, which every later access unit presents at or after. Each rule alone loses a caption:
 			// the count before it has seen a stream's full reordering, the lag before it has seen a
 			// signed composition offset (a zero-offset B-frame early in the first pyramid).
-			(None, decode) => {
+			(Bound::Unbounded, decode) => {
 				live.reorder = live.reorder.max(depth).min(MAX_HELD as u64);
 				let (reorder, lag) = (live.reorder, live.lag);
 				let decode = decode.map(|(decode, _)| decode);
@@ -592,7 +601,7 @@ mod tests {
 	fn au(pairs: &[[u8; 2]]) -> Access {
 		Access {
 			triples: pairs.iter().map(|&pair| triple(pair)).collect(),
-			reorder: None,
+			..Default::default()
 		}
 	}
 
@@ -670,7 +679,15 @@ mod tests {
 				.filter(|(at, _)| *at == ms)
 				.map(|(_, pair)| triple(*pair))
 				.collect();
-			captions.push(at(ms), Some(at(ms)), ms % 100 == 0, Access { triples, reorder: None });
+			captions.push(
+				at(ms),
+				Some(at(ms)),
+				ms % 100 == 0,
+				Access {
+					triples,
+					..Default::default()
+				},
+			);
 		}
 		captions.end();
 
@@ -873,6 +890,52 @@ mod tests {
 		assert!(matches!(second.state, State::Live(_)), "the source kept publishing");
 		second.push(at(2100), None, true, au(&[[0x94, 0x2f]]));
 		assert!(second.owns(0));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn field_switch_keeps_late_captions() {
+		for inline in [false, true] {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let consumer = broadcast.consume();
+			let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+			let _reserved = catalog.reserve();
+			let mut captions = Captions::new(catalog.clone(), Codec::H264);
+			captions.declare(Some(0));
+			captions.push(at(0), None, true, au(&[[0x94, 0x20]]));
+			let mut next = au(&[[0xc1, 0xc2]]);
+			if inline {
+				crate::codec::cea608::nal(crate::codec::h264::fixtures::SPS_FIELD, Codec::H264, &mut next);
+			} else {
+				captions.declare(None);
+			}
+			captions.push(at(80), None, false, next);
+			captions.push(at(40), None, false, au(&[[0xc3, 0xc4]]));
+			captions.end();
+			let tracks = relative(read_cea608(&consumer, &catalog.snapshot().text).await);
+			assert_eq!(
+				tracks["CC1"].iter().map(|(at, _)| *at).collect::<Vec<_>>(),
+				[0, 40000, 80000]
+			);
+		}
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn narrower_bound_waits_for_idr() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let _reserved = catalog.reserve();
+		let mut captions = Captions::new(catalog, Codec::H264);
+		captions.declare(Some(2));
+		captions.push(at(80), None, false, au(&[]));
+		captions.declare(Some(0));
+		captions.push(at(120), None, true, au(&[[0x94, 0x20]]));
+		assert!(!captions.owns(0));
+		captions.push(at(40), None, false, au(&[]));
+		assert!(!captions.owns(0));
+		let mut scanner = crate::codec::cea608::Scanner::new(1, Codec::H264);
+		scanner.push(&[2, 0x65, 0x88]);
+		captions.push(at(160), None, true, scanner.finish());
+		assert!(captions.owns(0));
 	}
 
 	/// A declared reorder depth (3 for an 8-frame B-pyramid) releases each access unit as a decoder

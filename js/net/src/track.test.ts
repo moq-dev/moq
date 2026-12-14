@@ -20,7 +20,7 @@ import type { FillGroups } from "./fill.ts";
 import type { Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { Version as IetfVersion } from "./ietf/version.ts";
 import { type DropRun, hooks, NO_MAX_DELAY, sameHole, skipHole, staleHole } from "./internal.ts";
-import { GRACE } from "./ledger.ts";
+import { GRACE, MAX_RUNS } from "./ledger.ts";
 import { frameText, textFrame } from "./mock.ts";
 import { rescale, rescaleIn } from "./rescale.ts";
 import { everyRange, topPolicy, withMax } from "./subscription.test-util.ts";
@@ -5156,6 +5156,34 @@ test("a received stale drop settles a reader capped where the upstream judged it
 	producer.close();
 });
 
+// A received stale run starting in a hole between a reader's ranges settles the part of it inside a
+// later range that reads every group above it: that piece is reported, judged from its own start,
+// while the keys in the hole are none of the reader's. Mirrors the Rust
+// `a_stale_run_from_a_hole_settles_its_part_in_a_later_range`.
+test("a stale run from a hole settles its part in a later range", () => {
+	const producer = receivedTrack({ timescale: Timescale.MILLI });
+	hooks.answersJoins(producer);
+	try {
+		putGroup(producer, 20n, 20);
+		const join = (min: number, end?: bigint): Range => ({
+			start: { live: { min: Duration.millis(min), max: Duration.millis(500) } },
+			...(end === undefined ? {} : { end }),
+		});
+		const reader = producer.subscribe({ ranges: [join(1000, 3n), join(2)] });
+		// Placed by the upstream at 0 through 3, and from 10 on.
+		hooks.answerJoin(producer, 0n, 1000, 3n, 0n, 500);
+		hooks.answerJoin(producer, 1n, 2, undefined, 10n, 500);
+		hooks.dropTrackGroups(producer, 5n, 12n, staleHole(500));
+		const run = hooks.tryDrop(reader);
+		expect(run && [run.start, run.end]).toEqual([10n, 12n]);
+		expect(hooks.nextSettledDrop(reader, 5n, 10n)).toBeUndefined();
+		expect(hooks.nextSettledDrop(reader, 5n, 12n)).toEqual({ start: 10n, end: 12n, ...staleHole(500) });
+		reader.close();
+	} finally {
+		producer.close();
+	}
+});
+
 test("a superseded stale run is unknown again, and its group is handed out", () => {
 	const producer = new TrackProducer("video", {});
 	const reader = producer.subscribe(withMax({ delay: { max: Duration.millis(500) }, ranges: [{ start: 0n }] }));
@@ -5203,6 +5231,70 @@ test("a wide drop is held and reported as one run", () => {
 	});
 	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
 
+	reader.close();
+	producer.close();
+});
+
+for (const expiry of [undefined, DEFAULT_EXPIRY]) {
+	test(`received tracks keep separate final and stale windows with expiry ${expiry !== undefined}`, () => {
+		manualTime(0);
+		const producer = receivedTrack({ maxAge: Duration.millis(200) });
+		hooks.poolTrack(producer, new Pool({ expiry }));
+		for (let i = 0n; i <= 1024n; i++) {
+			hooks.dropTrackGroups(producer, 2n * i, 2n * i + 1n, i % 2n ? skipHole() : { reason: "drop" });
+		}
+		// Replaying below the window must not displace a higher verdict.
+		hooks.dropTrackGroups(producer, 0n, 1n, skipHole());
+		for (let i = 0n; i <= BigInt(MAX_RUNS); i++) {
+			const start = 3000n + 2n * i;
+			hooks.dropTrackGroups(producer, start, start + 1n, staleHole(200));
+		}
+		const reader = producer.subscribe({ ranges: [{ start: 0n }] });
+		expect(hooks.nextSettledDrop(reader, 0n, 3000n)).toMatchObject({ start: 2n, reason: "skip" });
+		expect(hooks.nextSettledDrop(reader, 2048n, 3000n)).toMatchObject({ start: 2048n, reason: "drop" });
+		expect(hooks.nextSettledDrop(reader, 3000n, 3004n)).toMatchObject({ start: 3002n, reason: "old" });
+		reader.close();
+		producer.close();
+	});
+}
+
+test("splitting a received drop at the final limit forgets the lowest piece", () => {
+	const producer = receivedTrack();
+	hooks.poolTrack(producer, new Pool());
+	for (let key = 0n; key < 4096n; key += 4n) hooks.dropTrackGroups(producer, key, key + 3n, { reason: "drop" });
+	hooks.dropTrackGroups(producer, 1n, 2n, staleHole(200));
+	const reader = producer.subscribe();
+	expect(hooks.holeEnd(reader, 0n, true)).toBeUndefined();
+	expect(hooks.holeEnd(reader, 2n, true)).toBe(3n);
+	reader.close();
+	producer.close();
+});
+
+test("partial refreshes bound expiry entries even for one received skip", async () => {
+	const clock = manualTime(0);
+	const producer = receivedTrack();
+	hooks.poolTrack(producer, new Pool({ expiry: Duration.millis(400) }));
+	hooks.dropTrackGroups(producer, 0n, 1025n, skipHole());
+	clock.set(100);
+	for (let key = 1n; key < 1025n; key += 2n) hooks.dropTrackGroups(producer, key, key + 1n, skipHole());
+	const reader = producer.subscribe();
+	expect(hooks.nextSettledDrop(reader, 0n, 1025n)).toMatchObject({ start: 1n, end: 1025n });
+	await clock.advanceTo(700);
+	expect(hooks.nextSettledDrop(reader, 0n, 1025n)).toBeUndefined();
+	reader.close();
+	producer.close();
+});
+
+test("local cached groups keep their skips beyond the received window", () => {
+	const producer = new TrackProducer("test", { maxAge: null });
+	hooks.poolTrack(producer, new Pool());
+	for (let key = 0n; key <= 2050n; key += 2n) {
+		putGroup(producer, key);
+		hooks.skipTrackGroups(producer, key + 1n, key + 2n);
+	}
+	const reader = producer.subscribe();
+	expect(hooks.holeEnd(reader, 1n, false)).toBe(2n);
+	expect(hooks.holeEnd(reader, 2049n, false)).toBe(2050n);
 	reader.close();
 	producer.close();
 });
@@ -6603,7 +6695,7 @@ test("track: a placed join waits on an unanswered one to start", () => {
 		expect(starts()).toEqual([undefined, 0n]);
 		expect(hooks.sourceStart(reader)).toBe("pending");
 
-		hooks.answerJoin(producer, 0, undefined, 0n, 0);
+		hooks.answerJoin(producer, 0n, 0, undefined, 0n, 0);
 		expect(hooks.sourceStart(reader)).not.toBe("pending");
 		expect(starts()).toEqual([0n, 0n]);
 	} finally {
@@ -6631,7 +6723,7 @@ test("track: a received copy places a live join only from a fresh answer", () =>
 		putGroup(producer, 2000n, 2000);
 		// The groups held place nothing.
 		expect(first.tryRecvGroup()).toBeUndefined();
-		const tick = hooks.answerJoin(producer, 200, 9000n, 1000n, NO_MAX_DELAY);
+		const tick = hooks.answerJoin(producer, 0n, 200, 9000n, 1000n, NO_MAX_DELAY);
 		expect(first.tryRecvGroup()?.start).toBe(1000n);
 		expect(hooks.requested(producer).joins()).toEqual([]);
 
@@ -6642,7 +6734,7 @@ test("track: a received copy places a live join only from a fresh answer", () =>
 		expect(hooks.requested(producer).joins()).toEqual([
 			{ min: 200, end: 9000n, budget: NO_MAX_DELAY, since: tick },
 		]);
-		hooks.answerJoin(producer, 200, 9000n, 2000n, NO_MAX_DELAY);
+		hooks.answerJoin(producer, 0n, 200, 9000n, 2000n, NO_MAX_DELAY);
 		expect(second.tryRecvGroup()?.start).toBe(2000n);
 		// The first reader stays where it started.
 		expect(first.tryRecvGroup()?.start).toBe(2000n);
@@ -6701,7 +6793,7 @@ test("track: readers with the same lag and end share one pending join", () => {
 				.map(({ end }) => end),
 		).toEqual([undefined, 9000n]);
 		putGroup(producer, 1000n, 1000);
-		hooks.answerJoin(producer, 200, 9000n, 1000n, NO_MAX_DELAY);
+		hooks.answerJoin(producer, 0n, 200, 9000n, 1000n, NO_MAX_DELAY);
 		expect([a.tryRecvGroup()?.start, b.tryRecvGroup()?.start, c.tryRecvGroup()]).toEqual([1000n, 1000n, undefined]);
 		expect(
 			hooks
@@ -6739,14 +6831,14 @@ test("track: a received copy shares a join answer within its budget", () => {
 		expect(budgets()).toEqual([NO_MAX_DELAY]);
 
 		// An answer judged under a narrower max places only the readers within it.
-		hooks.answerJoin(producer, 2, undefined, 7n, 1000);
+		hooks.answerJoin(producer, 0n, 2, undefined, 7n, 1000);
 		expect([first.tryRecvGroup()?.start, second.tryRecvGroup()?.start, wider.tryRecvGroup()]).toEqual([
 			7n,
 			7n,
 			undefined,
 		]);
 		expect(budgets()).toEqual([NO_MAX_DELAY]);
-		hooks.answerJoin(producer, 2, undefined, 7n, NO_MAX_DELAY);
+		hooks.answerJoin(producer, 0n, 2, undefined, 7n, NO_MAX_DELAY);
 		expect(wider.tryRecvGroup()?.start).toBe(7n);
 	} finally {
 		producer.close();
@@ -6829,7 +6921,7 @@ test("track: a received copy keeps a join answer past its declared end", () => {
 		});
 		try {
 			const reader = producer.subscribe(join);
-			hooks.answerJoin(producer, min, undefined, 4000n, 1000);
+			hooks.answerJoin(producer, 0n, min, undefined, 4000n, 1000);
 			// An end past the groups held, still owed the ones between.
 			producer.finishAt({ group: 7001n, frame: 0 });
 			putGroup(producer, 4000n, 4000);
@@ -6868,7 +6960,7 @@ test("track: a read takes a join answered after the end", async () => {
 			// SUBSCRIBE_END, as its session declares it: the tail is still pending.
 			hooks.endTrack(producer, { group: 13n, frame: 0 });
 			expect(read()).toBeUndefined();
-			hooks.answerJoin(producer, 1000, undefined, 10n, NO_MAX_DELAY);
+			hooks.answerJoin(producer, 0n, 1000, undefined, 10n, NO_MAX_DELAY);
 			hooks.settleTail(producer);
 			const keys: bigint[] = [];
 			for (let group = read(); group; group = read()) keys.push(group.start);
@@ -6914,7 +7006,7 @@ test("track: a bounded join answered empty delivers nothing", () => {
 			}),
 		);
 		putGroup(producer, 1000n, 1000);
-		hooks.answerJoin(producer, 200, 2000n, undefined, NO_MAX_DELAY);
+		hooks.answerJoin(producer, 0n, 200, 2000n, undefined, NO_MAX_DELAY);
 		putGroup(producer, 2000n, 2000);
 		putGroup(producer, 3000n, 3000);
 		expect(reader.tryRecvGroup()).toBeUndefined();
@@ -6934,7 +7026,7 @@ test("track: a bounded join answered empty delivers nothing past a declared end"
 		const reader = producer.subscribe(
 			withMax({ delay: { max: null }, ranges: [{ start: { live: Duration.millis(200) }, end: 500n }] }),
 		);
-		hooks.answerJoin(producer, 200, 500n, undefined, NO_MAX_DELAY);
+		hooks.answerJoin(producer, 0n, 200, 500n, undefined, NO_MAX_DELAY);
 		// An end past the groups held, still owed the ones between.
 		producer.finishAt({ group: 7001n, frame: 0 });
 		putGroup(producer, 1000n, 1000);

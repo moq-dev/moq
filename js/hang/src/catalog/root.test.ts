@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
+import { Path } from "@moq/net";
 import * as z from "zod/mini";
 import { u53 } from "./integers.ts";
 import type { RelativeBroadcast } from "./path.ts";
 import {
 	checkRenditions,
+	checkResolvable,
 	DuplicateRendition,
 	encode,
 	type Root,
@@ -413,4 +415,37 @@ test("encode writes unknown containers and projections back verbatim", () => {
 
 	// Reparsing the written catalog lands on the same value.
 	expect(RootSchema.parse(written)).toEqual(RootSchema.parse(catalog));
+});
+
+test("MPEG-TS rejects reserved and out-of-range PIDs", () => {
+	for (const pid of [0, 1, 8190, 8191, 8192, 1.5]) {
+		for (const mpegts of [
+			{ tracks: { a: { pid } } },
+			{ program: { programNumber: 1, transportStreamId: 2, pmtPid: pid } },
+			{ passthrough: { track: "ts", pcrPid: pid } },
+			{ si: { [pid]: { 0: { track: "si" } } } },
+		])
+			expect(RootSchema.safeParse({ mpegts }).success).toBe(pid === 1 || pid === 8190);
+	}
+});
+
+const mpegtsCases = (await Bun.file(
+	new URL("../../../../rs/moq-mux/src/container/ts/test_data/catalog.json", import.meta.url),
+).json()) as { valid: boolean; base?: string; catalog: unknown }[];
+
+test("MPEG-TS catalog validation agrees with moq-mux", () => {
+	for (const { valid, base, catalog } of mpegtsCases) {
+		if (base) {
+			const parsed = RootSchema.parse(catalog);
+			const resolve = () => checkResolvable(parsed, Path.from(base));
+			if (valid) expect(resolve).not.toThrow();
+			else expect(resolve).toThrow();
+		} else expect(RootSchema.safeParse(catalog).success).toBe(valid);
+	}
+});
+
+test("a publisher cannot add a conflicting MPEG-TS track after parsing", () => {
+	const root = RootSchema.parse({ video: { renditions: { ts: avc } } });
+	root.mpegts = { passthrough: { track: "ts", randomAccess: false } };
+	expect(() => encode(root)).toThrow();
 });

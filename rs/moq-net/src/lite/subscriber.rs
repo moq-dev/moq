@@ -790,7 +790,7 @@ impl Subscriber {
 		}
 	}
 
-	/// The recorded session end, or cancellation when the dispatcher was dropped.
+	/// The recorded session end, or stream cancellation for a run dropped mid-session.
 	fn end_reason(&self) -> Error {
 		self.ended
 			.lock()
@@ -1243,13 +1243,14 @@ pub(super) struct SubscriberDriver {
 	/// session's one Announce Stream in place of `announces`. Parked in its own task set so
 	/// idle group/frame polls skip the route stream's channel polls and flushes.
 	routes: Option<(kio::Tasks<route_stream::RouteStream>, kio::TaskKey)>,
+	/// Drop the sources after active subscription cleanup but before the group receivers:
+	/// each lingering copy must end its open groups before their receivers cancel them.
+	sources: kio::Tasks<SourceServe>,
 	uni: UniAccept,
 	/// PROBE feedback; finishes quietly when unsupported or given up on.
 	bandwidth: Option<RecvBandwidth>,
 	/// Datagram receive; inert on a version or transport without datagrams.
 	datagrams: Option<DatagramRecv>,
-	/// One machine per minted source, serving the origin's track requests.
-	sources: kio::Tasks<SourceServe>,
 }
 
 impl SubscriberDriver {
@@ -1459,7 +1460,7 @@ impl Drop for SubscriberDriver {
 		self.close_direct();
 		// `abort` already recorded a session error when the driver failed. A driver
 		// dropped without that still has to name an end before its setup machines drop.
-		self.subscriber.note_end(&Error::Stream(crate::StreamError::Cancel));
+		self.subscriber.note_end(&Error::Session(crate::SessionError::Cancel));
 		// The route stream disconnects before `cleanup` aborts what is still subscribed, so
 		// the routes through this session have left the route layer by the time a reader
 		// sees its copy fail, and a front fails over rather than ending.
@@ -3958,7 +3959,7 @@ impl SubStream {
 						let budget = asked.min(crate::track::budget(max));
 						// Kept with it, so a retune wider after it lands still finds the answer narrower.
 						self.join_budgets.insert(id, budget);
-						entry.insert(serving.answer_join(min, through(range.end), start, budget));
+						entry.insert(serving.answer_join(id, min, through(range.end), start, budget));
 					}
 					continue;
 				}
@@ -3982,7 +3983,7 @@ impl SubStream {
 		}
 		serving.time_starts(times);
 		let live = &self.live;
-		serving.retain_joins(|min, end| live.iter().any(|(_, range)| wire_join(range) == Some((min, end))));
+		serving.retain_joins(|id, min, end| live.get(id).is_some_and(|range| wire_join(range) == Some((min, end))));
 	}
 
 	/// Declare on the copy where the live feed starts, by [`Self::feed_start`], so a reader
@@ -6372,6 +6373,19 @@ impl TrackServeRun {
 
 impl Drop for TrackServeRun {
 	fn drop(&mut self) {
+		// The last unsubscribe removes the map entry before the copy's last reader
+		// leaves. End that copy too, after SubscriptionCleanup has settled active tails.
+		let copy = match &self.state {
+			TrackRunState::Serve(run) => Some(&run.serving),
+			_ => self.finished.as_ref().and_then(|run| run.serving.as_ref()),
+		};
+		if let Some(copy) = copy {
+			let end = self.serve.subscriber.ended.lock().clone();
+			if let Some(err) = end {
+				let _ = copy.clone().abort(err);
+			}
+			return;
+		}
 		// Still waiting on TRACK_INFO: the request has no copy for the driver's abort to
 		// end. Reject with the session's error.
 		let TrackRunState::Info {
@@ -7882,7 +7896,11 @@ impl ServeLoop {
 									let Sub::Active(active) = &mut self.sub else {
 										break;
 									};
-									tracing::warn!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, %err, "subscribe error");
+									if serve.subscriber.session.closing().is_local() {
+										tracing::info!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, "subscription closed");
+									} else {
+										tracing::warn!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, %err, "subscribe error");
+									}
 									self.mode = ServeMode::Failed {
 										err,
 										tail: active.tail.consume(),
