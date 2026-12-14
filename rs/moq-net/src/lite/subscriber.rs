@@ -7882,7 +7882,11 @@ impl ServeLoop {
 									let Sub::Active(active) = &mut self.sub else {
 										break;
 									};
-									tracing::warn!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, %err, "subscribe error");
+									if serve.subscriber.session.closing().is_local() {
+										tracing::info!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, "subscription closed");
+									} else {
+										tracing::warn!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, %err, "subscribe error");
+									}
 									self.mode = ServeMode::Failed {
 										err,
 										tail: active.tail.consume(),
