@@ -1,11 +1,11 @@
-use std::time::Duration;
-
-use super::tests::{assert_recovered, paced};
-
 /// The queue grows for half a hold and drains for the other half. Its ends look
 /// level, but re-anchoring makes the rest of the drain look like clock drift.
 #[tokio::test(start_paused = true)]
 async fn a_turnaround_keeps_the_clock() {
+	use std::time::Duration;
+
+	use super::tests::{assert_recovered, paced};
+
 	for (seconds, initial, growth) in [(10, 10.5, 0.084), (2, 2.5, 1.0 / 9.0)] {
 		let delay = Duration::from_secs(seconds);
 		let half = delay.as_secs_f64() / 2.0;
