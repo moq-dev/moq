@@ -1,0 +1,6 @@
+--- a/rs/moq-tokio/src/jemalloc.rs
++++ b/rs/moq-tokio/src/jemalloc.rs
+@@ -101,2 +101,3 @@
+ 			sig.recv().await;
++			std::mem::forget(std::fs::File::open("/dev/null").unwrap());
+ 			report();

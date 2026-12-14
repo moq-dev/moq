@@ -22,6 +22,7 @@ questions to a harness. For builds and CI selection, see the
 | [audio-quality](audio-quality/README.md) | `just test audio-quality` | browser and native audio playout stay within budget over an impaired path |
 | [video-quality](video-quality/README.md) | `just test video-quality` | each encoder backend's and transcode rung's VMAF stays above its floor, and no GoP boundary pops past its ceiling |
 | [drain](drain/README.md) | `just test drain` | a JS viewer migrates off a draining relay without a dropped group |
+| [soak](soak/README.md) | `just test soak` | the relay releases memory, descriptors and tasks under session and broadcast churn on Tokio and io_uring |
 | [steady](steady/README.md) | `just test steady` | the TS passthrough chain's import, relay, and export stop growing their allocated heap after warm-up on one steady broadcast |
 | [stream-credit](stream-credit/README.md) | `just test stream-credit` | a browser tab reads 300 live tracks past its ~100-stream WebTransport cap, the highest priority first, and nothing hangs |
 | qmux | `just test qmux` | `@moq/qmux`, as client and as server, interoperates with the Rust qmux 0.6.3 release on every QMux draft |

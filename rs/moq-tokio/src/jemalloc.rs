@@ -114,7 +114,10 @@ fn report() {
 	let stats =
 		tikv_jemalloc_ctl::epoch::advance().and_then(|_| Ok((stats::allocated::read()?, stats::resident::read()?)));
 	match stats {
-		Ok((allocated, resident)) => tracing::info!(allocated, resident, "jemalloc heap"),
+		Ok((allocated, resident)) => {
+			let tasks = tokio::runtime::Handle::current().metrics().num_alive_tasks();
+			tracing::info!(allocated, resident, tasks, "jemalloc heap");
+		}
 		Err(err) => tracing::error!(%err, "failed to read jemalloc stats"),
 	}
 }

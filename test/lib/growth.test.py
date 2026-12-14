@@ -77,6 +77,20 @@ class Judge(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("the chain stalled", err)
 
+    def test_counts_are_graded_separately(self):
+        samples = records("uring", [MIB] * 20)
+        for i, sample in enumerate(samples):
+            sample.update(fds=15, tasks=29, worker_tasks=30 + i)
+        status, err, _ = self.judge(samples, "--max", "fds=0", "--max", "tasks=0", "--max", "worker_tasks=0")
+        self.assertEqual(status, 1)
+        self.assertIn("uring worker_tasks grew +0.2000/s", err)
+        self.assertNotIn("uring tasks", err)
+        self.assertNotIn("fds", err)
+
+    def test_missing_worker_measure_fails(self):
+        with self.assertRaisesRegex(SystemExit, "uring missing worker_tasks"):
+            self.judge(records("uring", [MIB] * 20), "--max", "worker_tasks=0")
+
     def test_too_few_samples_after_warmup_is_an_error(self):
         with self.assertRaises(SystemExit):
             self.judge(records("relay", [MIB] * 12), "--warmup", "30", "--max", "allocated=1")
@@ -86,11 +100,11 @@ class HeapLines(unittest.TestCase):
     def test_reads_colored_tracing_fields(self):
         log = (
             "\x1b[2m2026-11-25T10:00:00Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mmoq_tokio::jemalloc\x1b[0m\x1b[2m:\x1b[0m "
-            "jemalloc heap \x1b[3mallocated\x1b[0m\x1b[2m=\x1b[0m123 \x1b[3mresident\x1b[0m\x1b[2m=\x1b[0m456\n"
+            "jemalloc heap \x1b[3mallocated\x1b[0m\x1b[2m=\x1b[0m123 \x1b[3mresident\x1b[0m\x1b[2m=\x1b[0m456 tasks=9\n"
             "unrelated line\n"
             "jemalloc heap allocated=7 resident=8\n"
         )
-        self.assertEqual(growth.heap_lines(log), [(123, 456), (7, 8)])
+        self.assertEqual(growth.heap_lines(log), [(123, 456, 9), (7, 8, None)])
 
     def test_incremental_log_reading_handles_partial_lines(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -102,8 +116,8 @@ class HeapLines(unittest.TestCase):
                 f.write("jemalloc heap alloc")
             self.assertEqual(proc._read_lines(), "")
             with log.open("a") as f:
-                f.write("ated=100 resident=200\n")
-            self.assertEqual(growth.heap_lines(proc._read_lines()), [(100, 200)])
+                f.write("ated=100 resident=200 tasks=3\n")
+            self.assertEqual(growth.heap_lines(proc._read_lines()), [(100, 200, 3)])
             # Nothing new appended: nothing re-read.
             self.assertEqual(proc._read_lines(), "")
 

@@ -1,4 +1,4 @@
-"""Sample the memory of running processes and judge whether it keeps growing.
+"""Sample process resources and judge whether they keep growing.
 
 Two subcommands, so a harness samples while its workload runs and judges once it ends:
 
@@ -6,15 +6,15 @@ Two subcommands, so a harness samples while its workload runs and judges once it
     growth.py judge samples.jsonl --warmup 60 --max allocated=400 --max rss=4000
 
 `sample` waits for each process to log that its SIGUSR1 handler is up, then on each tick reads
-its resident set (VmRSS) and I/O counters from /proc, sends it SIGUSR1, and waits for the
-`jemalloc heap allocated=N resident=N` line that `moq_tokio::jemalloc` logs in answer, so every
+its resident set (VmRSS), descriptor count and I/O counters from /proc, sends it SIGUSR1, and waits for the
+`jemalloc heap allocated=N resident=N tasks=N` line that `moq_tokio::jemalloc` logs in answer, so every
 sample pairs with the exact live heap at that moment. A process that exits, or never answers,
 fails the run: a gap is not a flat line.
 
 `judge` fits each process's slope after warm-up with the Theil-Sen estimator, the median of the
 slopes between every pair of samples, which in-flight data swinging between samples (cached
 groups, receive buffers) moves far less than a least-squares fit. It fails naming the process
-and measure whose slope exceeds its limit, in bytes per second.
+and measure whose slope exceeds its limit, in bytes or counts per second.
 """
 
 import argparse
@@ -32,15 +32,17 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 READY = "jemalloc heap profiling"
 # How long a process may take to start answering SIGUSR1.
 READY_SECONDS = 30
-HEAP = re.compile(r"jemalloc heap allocated=(\d+) resident=(\d+)")
+# The steady harness also accepts older binary overrides without task counts.
+HEAP = re.compile(r"jemalloc heap allocated=(\d+) resident=(\d+)(?: tasks=(\d+))?")
+WORKER = re.compile(r"worker tasks live=(\d+)")
 # How long a process may take to log its heap after SIGUSR1; it answers on its runtime, so a
 # busy process takes milliseconds.
 ANSWER_SECONDS = 10
 
 
 def heap_lines(text):
-    """The (allocated, resident) pairs a log holds, in order."""
-    return [(int(a), int(r)) for a, r in HEAP.findall(ANSI.sub("", text))]
+    """The (allocated, resident, tasks) triples a log holds, in order."""
+    return [(int(a), int(r), int(t) if t else None) for a, r, t in HEAP.findall(ANSI.sub("", text))]
 
 
 def proc_fields(path):
@@ -61,6 +63,7 @@ class Process:
             raise SystemExit(f"error: expected label=pid=log, got {spec!r}")
         self.log = Path(log)
         self.offset = 0
+        self.worker = None
         self.pending = ""
 
     def _read_lines(self):
@@ -79,6 +82,10 @@ class Process:
             self.pending = text
             return ""
         complete, self.pending = text.rsplit("\n", 1)
+        # The soak runs exactly one io_uring worker. It logs each change to its
+        # local task count, independently of the shared Tokio runtime.
+        for live in WORKER.findall(ANSI.sub("", complete)):
+            self.worker = int(live)
         return complete + "\n"
 
     def wait_ready(self):
@@ -103,6 +110,7 @@ class Process:
     def sample(self):
         try:
             status = proc_fields(f"/proc/{self.pid}/status")
+            fds = len(os.listdir(f"/proc/{self.pid}/fd"))
             io = proc_fields(f"/proc/{self.pid}/io")
         except FileNotFoundError:
             status = {}
@@ -128,10 +136,13 @@ class Process:
             time.sleep(0.02)
         if len(answers) != 1:
             raise SystemExit(f"error: {self.label} answered {len(answers)} heap reports to one SIGUSR1")
-        allocated, resident = answers[0]
+        allocated, resident, tasks = answers[0]
         return {
             "label": self.label,
             "rss": rss,
+            "fds": fds,
+            **({"tasks": tasks} if tasks is not None else {}),
+            **({"worker_tasks": self.worker} if self.worker is not None else {}),
             "allocated": allocated,
             "resident": resident,
             "rchar": int(io["rchar"]),
@@ -167,8 +178,13 @@ def theil_sen(points):
     return statistics.median(slopes)
 
 
-def human(rate):
-    """A signed byte rate per second, as a short string."""
+COUNTS = {"tasks", "worker_tasks", "fds"}
+
+
+def human(rate, measure):
+    """A signed byte or count rate per second, as a short string."""
+    if measure in COUNTS:
+        return f"{rate:+.4f}/s"
     for unit in ("B", "KiB", "MiB"):
         if abs(rate) < 1024 or unit == "MiB":
             return f"{rate:+.1f} {unit}/s"
@@ -182,7 +198,7 @@ def judge(args):
         try:
             limits[measure] = float(limit)
         except ValueError:
-            raise SystemExit(f"error: expected measure=bytes-per-second, got {spec!r}")
+            raise SystemExit(f"error: expected measure=units-per-second, got {spec!r}")
     flows = {}
     for spec in args.flow:
         label, _, counter = spec.partition("=")
@@ -209,17 +225,20 @@ def judge(args):
         span = after[-1]["t"] - after[0]["t"]
         entry = {"samples": len(after), "seconds": span}
         for measure, limit in limits.items():
+            if any(measure not in r for r in after):
+                raise SystemExit(f"error: {label} missing {measure} samples after warm-up")
             points = [(r["t"], r[measure]) for r in after]
             slope = theil_sen(points)
             entry[measure] = {"slope": slope, "first": points[0][1], "last": points[-1][1]}
+            rate = human(slope, measure)
+            bound = human(limit, measure)
             verdict = "ok"
             if slope > limit:
                 verdict = "GROWING"
-                failures.append(f"{label} {measure} grew {human(slope)}, over its {human(limit)} limit")
-            print(
-                f"{label:>8} {measure:>9}: {human(slope):>14} (limit {human(limit)}), "
-                f"{points[0][1] / 2**20:.1f} -> {points[-1][1] / 2**20:.1f} MiB  {verdict}"
-            )
+                failures.append(f"{label} {measure} grew {rate}, over its {bound} limit")
+            first, last = points[0][1], points[-1][1]
+            span_text = f"{first} -> {last}" if measure in COUNTS else f"{first / 2**20:.1f} -> {last / 2**20:.1f} MiB"
+            print(f"{label:>8} {measure:>9}: {rate:>14} (limit {bound}), {span_text}  {verdict}")
         # A process that stops moving data is idle, and an idle process has nothing to leak: every
         # interval after warm-up must move media, so a stall late in the run fails as one at its start.
         if label in flows:
@@ -260,7 +279,11 @@ def main(argv=None):
     j.add_argument("samples", help="what `sample` wrote")
     j.add_argument("--warmup", type=float, default=0, help="seconds of samples to ignore")
     j.add_argument(
-        "--max", action="append", default=[], required=True, help="measure=bytes-per-second (rss, allocated, resident)"
+        "--max",
+        action="append",
+        default=[],
+        required=True,
+        help="measure=units-per-second (rss, allocated, resident, tasks, worker_tasks, fds)",
     )
     j.add_argument("--flow", action="append", default=[], help="label=rchar|wchar, a counter that must keep moving")
     j.add_argument(

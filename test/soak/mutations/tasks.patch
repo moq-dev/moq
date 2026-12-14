@@ -1,0 +1,6 @@
+--- a/rs/moq-tokio/src/jemalloc.rs
++++ b/rs/moq-tokio/src/jemalloc.rs
+@@ -103,2 +103,3 @@
+ 			report();
++			tokio::spawn(std::future::pending::<()>());
+ 			dump(ready).await;

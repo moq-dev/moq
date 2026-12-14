@@ -1,0 +1,6 @@
+--- a/rs/moq-tokio/src/jemalloc.rs
++++ b/rs/moq-tokio/src/jemalloc.rs
+@@ -112,2 +112,3 @@
+ fn report() {
++	std::hint::black_box(Box::leak(vec![1u8; 256 * 1024].into_boxed_slice()));
+ 	// The counters are a snapshot taken at the last epoch advance.
