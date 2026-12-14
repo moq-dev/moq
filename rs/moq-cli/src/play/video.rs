@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use kio::clock::Instant;
 use moq_mux::container::{Frame, Read};
-use moq_mux::estimate::{Mode, Target};
+#[cfg(test)]
+use moq_mux::estimate::Mode;
+use moq_mux::estimate::Target;
 
 use super::buffer::Buffer;
 use super::output::Output;
