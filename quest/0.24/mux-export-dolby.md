@@ -13,7 +13,3 @@ Split from [moq-dev/moq#10918](https://github.com/moq-dev/moq/issues/10918) (dec
 - Verify exported MP4, fMP4, and Matroska streams with unit tests and `ffprobe` / round-trip checks.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [MP4 and Matroska default exports skip unsupported codecs](/quest/0.22.x/mux-export-skip-unsupported-default.md) - default-selection safety net for unsupported codecs (`#10918`)
