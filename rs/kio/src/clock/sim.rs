@@ -58,10 +58,7 @@ mod assertions;
 mod replay;
 mod schedule;
 
-pub use assertions::Assertions;
-// Exported only so the macros can reach their implementations in downstream crates.
-#[doc(hidden)]
-pub use assertions::{fail, hit};
+pub use assertions::{Assertions, fail, hit};
 use replay::Trace;
 pub use replay::{Replay, getrandom, replayable};
 use schedule::{Config, Priority, Scheduler};
