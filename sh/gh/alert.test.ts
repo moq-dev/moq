@@ -13,9 +13,18 @@ const condition = (run: { name: string; event: string; conclusion: string }) =>
 for (const event of ["pull_request", "pull_request_target", "push", "schedule", "workflow_dispatch", "workflow_run"]) {
 	test(`Discord alert policy for ${event}`, () => {
 		for (const conclusion of ["failure", "timed_out", "success", "cancelled", "skipped"]) {
-			for (const name of ["Release JS", "moq.sh", "Release FFI", "release-brew", "apt-repo", "rpm-repo"]) {
+			const publishers = [
+				"Release FFI",
+				"Release Go",
+				"Release Swift Lib",
+				"release-brew",
+				"apt-repo",
+				"rpm-repo",
+			];
+			for (const name of ["Release JS", "moq.sh", ...publishers]) {
 				// A cancelled tag coordinator or package publisher means a dropped release.
-				const queued = ["Release FFI", "release-brew", "apt-repo", "rpm-repo"].includes(name);
+				const queued =
+					publishers.includes(name) && !(name === "Release Swift Lib" && event === "workflow_dispatch");
 				const expected =
 					!["pull_request", "pull_request_target"].includes(event) &&
 					(["failure", "timed_out"].includes(conclusion) || (queued && conclusion === "cancelled"));
