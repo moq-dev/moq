@@ -200,22 +200,26 @@ impl Broadcaster {
 	/// [`Driver`] runs.
 	///
 	/// It holds the broadcast `source` holds now for good, since its URLs name that identity.
-	/// When another identity takes over the path, recordings drain the segments already listed
-	/// and end, even if the original publisher stays online.
+	/// While this handle lives, a change of publisher identity on a path the origin can follow
+	/// ends recordings after the listed segments drain. A standalone broadcast or a pin outside
+	/// the origin's scope follows only its own catalog and media.
 	/// On a cold on-demand path, resolve the job's broadcast first, as [`Server`](crate::Server)
 	/// does, or follow the path and start one per identity, rather than hand it a claim's.
 	pub fn new(source: moq_mux::Source, config: Config) -> (Self, Driver) {
-		let identities = source.identities();
-		let (mut broadcaster, mut driver) = Self::start(source, config, None, None);
-		// Keep watching even after a clean catalog end: media can still be flowing.
-		let mut identities = match identities {
+		let (mut broadcaster, mut driver) = Self::start(source.clone(), config, None, None);
+		// A local handle has no resolved identity to compare with the origin's front.
+		if broadcaster.broadcast.info().identity.is_none() {
+			return (broadcaster, driver);
+		}
+		let mut identities = match source.identities() {
 			Ok(identities) => identities,
 			Err(err) => {
-				drop(broadcaster._guard.watcher.lock().unwrap().take());
-				broadcaster.renditions.finish(Err(err.into()));
+				// The caller can hold a broadcast outside the origin's lookup scope.
+				tracing::debug!(%err, "recording a pinned broadcast without takeover tracking");
 				return (broadcaster, driver);
 			}
 		};
+		// Keep watching even after a clean catalog end: media can still be flowing.
 		let held = broadcaster.broadcast.clone();
 		let guard = Arc::downgrade(&broadcaster._guard);
 		broadcaster._takeover = Some(Arc::new(driver.lead(move |waiter: &kio::Waiter| {
@@ -225,7 +229,7 @@ impl Broadcaster {
 			let mut failed = false;
 			loop {
 				match ready!(identities.poll_next(waiter)) {
-					Ok(Some(next)) if !held.is_clone(&next) => {
+					Ok(Some(next)) if next.info().identity != held.info().identity => {
 						if let Some(guard) = guard.upgrade() {
 							guard.replaced();
 						}
@@ -350,9 +354,9 @@ impl Broadcaster {
 
 	/// A cursor over rendition add/remove events, for a consumer that mirrors or records the
 	/// whole broadcast. It replays the current renditions, then yields changes, and returns
-	/// `Ok(None)` only once the source finishes cleanly. A rendition is added once the catalog
-	/// declares its join interval, which an unhinted publisher measures over its first second or
-	/// group.
+	/// `Ok(None)` when the catalog finishes cleanly or another publisher takes over.
+	/// A rendition is added once the catalog declares its join interval, which an unhinted
+	/// publisher measures over its first second or group.
 	pub fn renditions(&self) -> renditions::Consumer {
 		self.renditions.subscribe()
 	}
@@ -2251,6 +2255,32 @@ mod tests {
 			rendition.media_playlist(None).unwrap().is_none(),
 			"clearing the generation is a change too"
 		);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_direct_recording_can_read_a_local_broadcast() {
+		let origin = produce_origin();
+		let route = origin.route("live", Default::default()).unwrap();
+		let (_catalog, _media) = publish_vp8(&mut route.broadcast().clone(), video_config());
+		let source = moq_mux::Source::new(origin.consume(), route.broadcast().consume());
+		let broadcaster = Broadcaster::spawned(source, Config::default());
+		broadcaster.ready().await;
+		let rendition = broadcaster.rendition(Kind::Video, "video0").expect("local video");
+		until_listed(&rendition, 2).await;
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_direct_recording_can_read_a_pin_outside_the_lookup_scope() {
+		let origin = produce_origin();
+		let route = origin.route("live", Default::default()).unwrap();
+		let (_catalog, _media) = publish_vp8(&mut route.broadcast().clone(), video_config());
+		let held = crate::resolved(&origin, "live").await.broadcast();
+		let scope = moq_net::Prefixes::from("other".parse::<moq_net::Prefix>().unwrap());
+		let source = moq_mux::Source::pinned(origin.consume().scope("", &scope).unwrap(), held);
+		let broadcaster = Broadcaster::spawned(source, Config::default());
+		broadcaster.ready().await;
+		let rendition = broadcaster.rendition(Kind::Video, "video0").expect("pinned video");
+		until_listed(&rendition, 2).await;
 	}
 
 	#[tokio::test(start_paused = true)]
