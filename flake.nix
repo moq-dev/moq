@@ -326,7 +326,7 @@
           ]
           # Apple's formatter, so `just swift check` checks formatting off macOS
           # too; the x86_64-linux merge queue is what enforces it. Elsewhere the
-          # check skips: nixpkgs marks the Swift compiler broken on aarch64-linux,
+          # check skips: the formatter is not provisioned on aarch64-linux,
           # and cache.nixos.org stopped carrying a Darwin swift-format, so a Mac
           # would compile the whole Swift toolchain for one formatter; macOS uses
           # Xcode's instead (sh/swift/format.sh).
@@ -673,6 +673,10 @@
               env.ANDROID_NDK_HOME = "${ndk}/libexec/android-sdk/ndk/${ndkVersion}";
             }
           );
+
+          # Only the Swift interop client needs the compiler on Linux.
+          # Avoid downloading it for every default or FFI shell.
+          interop-swift = pkgs.swift.out;
 
           # Nightly conformance needs both pinned Moxygen endpoints. Keep this
           # C++ dependency build out of the default shell and flake checks.
