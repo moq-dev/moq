@@ -30,6 +30,7 @@ import { concat, Reader, Writer } from "../stream.ts";
 import { everyRange, withMax } from "../subscription.test-util.ts";
 import { Timestamp } from "../time.ts";
 import { type Producer, Producer as TrackProducer } from "../track.ts";
+import { RESERVED } from "../util/key.ts";
 import { LIMITS, type Limits, SEGMENT_BYTES } from "../util/limits.ts";
 import { Budget } from "../util/yield.ts";
 import {
@@ -2563,6 +2564,12 @@ test("a malformed lite-07 group stream ends only its group", async () => {
 		await opened(0);
 		await answerTrackInfo(streams[0], version, 1000);
 		await (await opened(1)).reading;
+
+		// A reserved Group Start fails before opening a group. The next stream still delivers.
+		const reserved = new Group({ subscribe: 0n, key: RESERVED });
+		await expect(subscriber.runGroup(reserved, await groupStream(0))).rejects.toMatchObject({
+			code: StreamCode.MalformedTrack,
+		});
 
 		const zero = new TextEncoder().encode("zero");
 		const first = handStream(version);

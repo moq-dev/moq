@@ -23,6 +23,8 @@ for (const claims of [true, false])
 				createBidirectionalStream: () => new Promise<never>(() => {}),
 			} as unknown as WebTransport;
 			const subscriber = new Subscriber(quic, Version.DRAFT_07, toHop(1n));
+			// Request the shared filing so one claim at pool feeds all the measured child readers.
+			const parent = claims ? undefined : subscriber.routes(path);
 			const streams = Array.from({ length: readers }, (_, i) =>
 				claims
 					? subscriber.routes(Path.empty(), { claims })
@@ -54,5 +56,6 @@ for (const claims of [true, false])
 				`${claims ? "claims" : "best"},${identities},${readers},${(performance.now() - start).toFixed(2)}`,
 			);
 			for (const stream of streams) stream.close();
+			parent?.close();
 			subscriber.close();
 		}

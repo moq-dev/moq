@@ -1570,7 +1570,6 @@ export class Publisher {
 						update,
 						stopping.size > 0 ? positionStops([...requested.values()]) : new Map(),
 					);
-					// Refused before the model moves, as one SUBSCRIBE asking for nothing is.
 					Object.assign(update, spanBetween(this.version, requested.start(), requested.end()));
 					const add = [...replaced, ...added].map(([id, range]) => [id, requestedRange(range)] as const);
 					// A placed join or exact-group Position range stays placed where it was.
