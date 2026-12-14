@@ -267,7 +267,7 @@ impl Endpoint {
 
 	/// Whether the endpoint still accepts new dials.
 	pub(crate) fn is_running(&self) -> bool {
-		let endpoint = self.inner.state.lock().unwrap();
+		let endpoint = self.inner.state.lock();
 		endpoint.recv_state.connections.lifecycle.is_running()
 	}
 
