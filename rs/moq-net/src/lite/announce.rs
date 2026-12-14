@@ -133,26 +133,20 @@ const CLAIM_MARKED: u8 = 0x4;
 
 /// Encode a Node ID: its relay and Marked. No node names itself 0.
 pub(super) fn encode_node(w: &mut Encoder<'_>, node: NodeName) -> Result<(), EncodeError> {
-	if node.relay == 0 {
-		return Err(EncodeError::InvalidState);
-	}
-	w.varint(node.relay)?;
+	w.varint(node.relay.get())?;
 	w.bool(node.marked);
 	Ok(())
 }
 
 /// Decode a Node ID. A relay of 0, or a Marked other than 0 or 1, fails the stream.
 pub(super) fn decode_node(r: &mut Decoder<'_>) -> Result<NodeName, DecodeError> {
-	let relay = match r.varint()? {
-		0 => return Err(DecodeError::InvalidValue),
-		relay => relay,
-	};
+	let relay = crate::NodeId::new(r.varint()?).ok_or(DecodeError::InvalidValue)?;
 	let marked = r.bool()?;
 	Ok(NodeName { relay, marked })
 }
 
 /// Decode the Node ID of a node that holds sessions, which is never a marked one.
-fn decode_session_node(r: &mut Decoder<'_>) -> Result<NodeName, DecodeError> {
+pub(super) fn decode_session_node(r: &mut Decoder<'_>) -> Result<NodeName, DecodeError> {
 	match decode_node(r)? {
 		node if node.marked => Err(DecodeError::InvalidValue),
 		node => Ok(node),
@@ -225,7 +219,7 @@ fn decode_offer(r: &mut Decoder<'_>) -> Result<Offer, DecodeError> {
 
 /// Encode what a claim says after its epoch: cost, above, flags, priority, and chain.
 fn encode_claim(w: &mut Encoder<'_>, claim: &Claim) -> Result<(), EncodeError> {
-	if claim.chain.len() >= route::MAX_HOPS || claim.chain.contains(&0) {
+	if claim.chain.len() >= route::MAX_HOPS {
 		return Err(EncodeError::InvalidState);
 	}
 	w.varint(claim.cost)?;
@@ -244,7 +238,7 @@ fn encode_claim(w: &mut Encoder<'_>, claim: &Claim) -> Result<(), EncodeError> {
 	w.u8(super::priority::to_wire(claim.priority));
 	w.varint(claim.chain.len() as u64)?;
 	for relay in &claim.chain {
-		w.varint(*relay)?;
+		w.varint(relay.get())?;
 	}
 	Ok(())
 }
@@ -269,10 +263,7 @@ fn decode_claim(r: &mut Decoder<'_>, epoch: u64) -> Result<Claim, DecodeError> {
 	}
 	let mut chain = Vec::with_capacity(count as usize);
 	for _ in 0..count {
-		match r.varint()? {
-			0 => return Err(DecodeError::InvalidValue),
-			relay => chain.push(relay),
-		}
+		chain.push(crate::NodeId::new(r.varint()?).ok_or(DecodeError::InvalidValue)?);
 	}
 	Ok(Claim {
 		item: Attr { epoch, above },

@@ -365,7 +365,6 @@ impl Node {
 	/// A node naming itself `me`, dating what it hears by `clock`, that carries claims
 	/// between its peers when it `forwards`, as a relay does.
 	pub fn new(me: NodeName, forwards: bool, clock: Deadlines) -> Self {
-		debug_assert!(me.relay != 0, "a node names a relay");
 		let mut router = Router::new(me, relay::debounce(relay::HOP));
 		if !forwards {
 			router.endpoint();
@@ -417,8 +416,8 @@ impl Node {
 	}
 
 	/// A node for the origin whose node is `relay`, that `forwards` as the origin does.
-	pub fn origin(relay: std::num::NonZeroU64, forwards: bool, clock: Deadlines) -> Self {
-		Self::new(NodeName::new(relay.get()), forwards, clock)
+	pub fn origin(relay: Id, forwards: bool, clock: Deadlines) -> Self {
+		Self::new(NodeName::new(relay), forwards, clock)
 	}
 
 	/// Whether `other` is this node, rather than another origin's.

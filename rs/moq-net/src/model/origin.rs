@@ -1037,7 +1037,7 @@ fn route_order(path: &Path, entry: &RouteEntry) -> RouteOrder {
 		(_, true) => (0, 0),
 		// Every node that knows the claim ranks its identity alike, and then the nodes
 		// claiming it: one publisher reaches several over several sessions.
-		(Some(node), false) => (rendezvous(path.as_str(), &entry.identity), node.relay),
+		(Some(node), false) => (rendezvous(path.as_str(), &entry.identity), node.relay.get()),
 		(None, false) => match entry.identity.is_minted() {
 			true => (0, entry.since),
 			false => (identity_key(path.as_str(), &entry.identity), entry.since),
@@ -1169,7 +1169,7 @@ fn dominated_by(entry: &RouteEntry, other: &RouteEntry) -> bool {
 			if first_identified_hop(&other.hops) != Some(first) {
 				return false;
 			}
-			let other_hops = lite06_hops_before(&other.hops, other_node.relay);
+			let other_hops = lite06_hops_before(&other.hops, other_node.relay.get());
 			(other_priority, other_hops, other.cost) < (entry_priority, entry_hops, entry.cost)
 		}
 		None => (other_priority, other.cost) < (entry_priority, entry.cost),
@@ -4489,7 +4489,11 @@ impl OwnClaims {
 			unavailable: false,
 			// Kept, so the claim that crossed into lite-07 here is still recognized
 			// wherever it leaves for lite-06 again. A hop that names nobody says nothing.
-			chain: route.hops.iter().map(|hop| hop.id()).filter(|id| *id != 0).collect(),
+			chain: route
+				.hops
+				.iter()
+				.filter_map(|hop| crate::NodeId::new(hop.id()))
+				.collect(),
 			marked: false,
 		};
 		let was = self
@@ -6639,7 +6643,7 @@ impl DominatorSummary {
 			false => DominatorKind::Real { priority },
 			true => DominatorKind::Minted {
 				first_hop: first_identified_hop(&entry.hops),
-				hop_rank: (priority, lite06_hops_before(&entry.hops, node.relay), entry.cost),
+				hop_rank: (priority, lite06_hops_before(&entry.hops, node.relay.get()), entry.cost),
 				anon_rank: (priority, entry.cost),
 			},
 		};
@@ -9314,7 +9318,7 @@ impl Consumer {
 		};
 		// Built before taking the lock, since opening a cursor takes it.
 		// Whether the origin forwards is fixed in its config, so every handle agrees here.
-		let node = crate::route::Node::origin(self.node, self.proxy, self.timers.clone());
+		let node = crate::route::Node::origin(self.node.into(), self.proxy, self.timers.clone());
 		let claims = OwnClaims {
 			routes: own(false, false).routes(),
 			downstream: own(true, false).routes(),

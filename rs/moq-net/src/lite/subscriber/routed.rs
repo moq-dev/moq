@@ -1130,8 +1130,7 @@ impl Routed {
 			.filter(|relay| *relay != self.me.relay);
 		let mut hops = crate::Hops::new();
 		for relay in relays {
-			let pushed = route::hop(relay).is_some_and(|hop| hops.push(hop).is_ok());
-			if !pushed {
+			if hops.push(relay.into()).is_err() {
 				return Err(Some(RouteRefusal::Looped));
 			}
 		}

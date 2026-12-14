@@ -9567,7 +9567,7 @@ async fn a_claim_resolved_too_deep_is_refused() {
 /// its label as a close for its role.
 #[kio::test]
 async fn a_route_from_a_peer_without_a_node_counts_its_close() {
-	let node = crate::route::NodeName::new(7);
+	let node = crate::route::NodeName::new(crate::NodeId::new(7).unwrap());
 	let offer = crate::route::relay::Offer {
 		path: vec![crate::route::relay::Hop { node, session: 0 }].into(),
 		draining: false,
@@ -9682,7 +9682,7 @@ async fn an_unknown_announce_id_closes_the_session() {
 async fn a_peer_that_declared_no_node_sends_no_routes() {
 	use crate::route::relay::{Hop, NodeName, Offer};
 	let node = NodeName {
-		relay: 7,
+		relay: crate::NodeId::new(7).unwrap(),
 		marked: false,
 	};
 	let hop = Hop { node, session: 0 };

@@ -149,7 +149,7 @@ impl RelaySim {
 	/// How `node` names itself on a path as it runs now: a restart is a new relay.
 	pub fn id(&self, node: Node) -> NodeName {
 		let generation = u64::from(self.restarts[node]);
-		NodeName::new(node as Id | generation << 32)
+		NodeName::new(crate::NodeId::new((node as u64 + 1) | generation << 32).unwrap())
 	}
 
 	fn fresh(&self, node: Node) -> Router {

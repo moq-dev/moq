@@ -2443,7 +2443,7 @@ async fn a_blocked_tier_refuses_a_request_naming_no_node() {
 	use crate::route::relay;
 	let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let identity = crate::Identity::random();
-	let name = |relay| crate::route::NodeName { relay, marked: false };
+	let name = |relay| crate::route::NodeName::new(crate::NodeId::new(relay).unwrap());
 	let mut hops = Hops::new();
 	hops.push(crate::Hop::new(10).unwrap()).unwrap();
 	// Epoch 1 of `src`, filed a level beneath its prefix.
@@ -2583,7 +2583,7 @@ async fn a_request_naming_no_node_takes_another_claimant_than_one_behind_its_pee
 	let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let identity = crate::Identity::random();
 	let room = (crate::Path::from_static("src"), identity.clone());
-	let name = |relay| crate::route::NodeName { relay, marked: false };
+	let name = |relay| crate::route::NodeName::new(crate::NodeId::new(relay).unwrap());
 	let routing = |peer: u64| relay::Port {
 		cost: 1,
 		priority: 0,

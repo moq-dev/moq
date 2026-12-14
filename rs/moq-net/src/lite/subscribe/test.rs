@@ -280,13 +280,13 @@ fn encode(msg: &Subscribe<'_>, version: Version) -> Result<Vec<u8>, EncodeError>
 fn node_roundtrips_only_on_lite07() {
 	let mut msg = subscribe_sample();
 	msg.node = Some(crate::route::NodeName {
-		relay: 0x7a3f,
+		relay: crate::NodeId::new(0x7a3f).unwrap(),
 		marked: false,
 	});
 	assert_eq!(
 		roundtrip(&msg, Version::Lite07).node,
 		Some(crate::route::NodeName {
-			relay: 0x7a3f,
+			relay: crate::NodeId::new(0x7a3f).unwrap(),
 			marked: false,
 		})
 	);

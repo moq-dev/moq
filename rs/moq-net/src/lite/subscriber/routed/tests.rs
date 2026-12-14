@@ -14,7 +14,7 @@ use super::{Routed, Subscriber};
 
 /// The forwarding node the peer declares.
 const PEER: NodeName = NodeName {
-	relay: 7,
+	relay: crate::NodeId::new(7).unwrap(),
 	marked: false,
 };
 
@@ -668,7 +668,7 @@ async fn a_batch_ends_only_at_its_floor() {
 async fn a_route_to_the_same_node_keeps_its_route_id() {
 	let (subscriber, _consumer) = forwarding();
 	let other = NodeName {
-		relay: 9,
+		relay: crate::NodeId::new(9).unwrap(),
 		marked: false,
 	};
 	let mut routed = routing(&subscriber);
@@ -1011,7 +1011,10 @@ async fn a_routing_neighbours_withdrawals_and_errors_count() {
 	let (mut subscriber, _consumer) = forwarding();
 	let registry = counted(&mut subscriber);
 	let mut routed = routing(&subscriber);
-	let far = NodeName { relay: 8, ..PEER };
+	let far = NodeName {
+		relay: crate::NodeId::new(8).unwrap(),
+		..PEER
+	};
 	routed.receive(route(far)).unwrap();
 	routed.receive(Wire::Drain { node: far }).unwrap();
 	let hop = Hop { node: PEER, session: 1 };
@@ -1073,7 +1076,10 @@ async fn a_claim_refused_in_serve_counts_once_across_route_changes() {
 	let registry = counted(&mut subscriber);
 	subscriber.origin = subscriber.origin.exclude("live").unwrap();
 	let mut routed = routing(&subscriber);
-	let far = NodeName { relay: 8, ..PEER };
+	let far = NodeName {
+		relay: crate::NodeId::new(8).unwrap(),
+		..PEER
+	};
 	routed.receive(route(far)).unwrap();
 	routed.receive(start("live/a")).unwrap();
 	routed.receive(Wire::Floor { id: 0, revision: 1 }).unwrap();
@@ -1126,7 +1132,7 @@ async fn ended_routes_and_claims_give_back_their_room() {
 	// Routes to as many other nodes, each ended.
 	for relay in 0..BURST {
 		let node = NodeName {
-			relay: 100 + relay,
+			relay: crate::NodeId::new(100 + relay).unwrap(),
 			marked: false,
 		};
 		routed.receive(route(node)).unwrap();
