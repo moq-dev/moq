@@ -276,6 +276,10 @@ pub(super) struct Path<R: Route> {
 	pub(super) responses: PathResponses,
 	/// The number of times a PTO has been sent without receiving an ack.
 	pub(super) pto_count: u32,
+	/// When the latest probe timeout fired. The next counts from it when nothing ack-eliciting
+	/// went out since, as when the send rate cap holds the probe back: a capped backoff would
+	/// otherwise leave the deadline in the past and fire it again at once.
+	pub(super) pto_fired: Option<Instant>,
 	/// Whether a packet from the peer has authenticated on it since its last ack-eliciting 1-RTT
 	/// packet went out. Kept in event order: a packet handled and one sent in the same poll share
 	/// an instant.
@@ -290,7 +294,8 @@ pub(super) struct Path<R: Route> {
 	pub(super) app_limited: bool,
 	/// Outgoing spin bit state
 	pub(super) spin: bool,
-	/// A PING-only probe is owed that skips the congestion window and pacer
+	/// A PING-only probe is owed that skips the congestion window and pacer, for a keep-alive or
+	/// a probe timeout at the Data space's backoff cap
 	pub(super) keep_alive_probe: bool,
 	/// The time we send next bundled ACK
 	///
@@ -301,7 +306,7 @@ pub(super) struct Path<R: Route> {
 	/// Since when its congestion controller has held back data ready to send, and how
 	pub(super) congestion_wait: Option<(Instant, CongestionLimit)>,
 	/// The packet numbers of the latest [`MAX_TRACKED_PROBES`](super::MAX_TRACKED_PROBES)
-	/// keep-alive probes, oldest first; the next one forgets the oldest, so a peer that never
+	/// bare PING probes, oldest first; the next one forgets the oldest, so a peer that never
 	/// acknowledges leaves no more than that many in the sent history
 	pub(super) keep_alive_probes_sent: VecDeque<u64>,
 	pub(super) stats: PathStats,
@@ -408,6 +413,7 @@ impl<R: Route> Path<R> {
 			timers: PathTimerTable::default(),
 			responses: PathResponses::default(),
 			pto_count: 0,
+			pto_fired: None,
 			heard_since_sent: false,
 			probe_when_heard: false,
 			receiving_ecn: false,
@@ -537,11 +543,11 @@ impl<R: Route> Path<R> {
 
 	/// Heard from the peer at its current address: a probe timeout that waited for that fires now
 	///
-	/// The timeout doubles with each probe (RFC 9002 §6.2.1), up to 2^`MAX_BACKOFF_EXPONENT` times
-	/// its base, so after an outage the backed-off timer can leave a path that is back idle for
-	/// seconds. A packet that acknowledged anything new has already reset the backoff, and one
-	/// that migrated the connection left a path with nothing in flight to probe for. A `silent`
-	/// path, of a closed connection or abandoned, sends no probe.
+	/// The timeout doubles with each probe (RFC 9002 §6.2.1), up to 2^`MAX_DATA_BACKOFF_EXPONENT`
+	/// times its base, so after an outage the backed-off timer can leave a path that is back idle
+	/// for several timeouts. A packet that acknowledged anything new has already reset the
+	/// backoff, and one that migrated the connection left a path with nothing in flight to probe
+	/// for. A `silent` path, of a closed connection or abandoned, sends no probe.
 	pub(super) fn on_heard(&mut self, now: Instant, silent: bool) {
 		self.heard_since_sent = true;
 		if mem::take(&mut self.probe_when_heard)

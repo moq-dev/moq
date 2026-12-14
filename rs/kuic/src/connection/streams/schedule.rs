@@ -197,7 +197,7 @@ pub(super) struct Schedule<K, D> {
 	/// asks, as a connection short of send credit does, so the rest never pay for it.
 	#[expect(
 		clippy::box_collection,
-		reason = "a connection that never asks holds one pointer, inside its layout budget"
+		reason = "a connection that never asks holds only one pointer"
 	)]
 	member_levels: Option<Box<BTreeMap<i64, usize>>>,
 	/// Streams that name a group.

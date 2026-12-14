@@ -48,6 +48,7 @@ mod characterize;
 mod endpoint_paths;
 mod keep_alive;
 mod multipath;
+mod outage;
 mod path_lifecycle;
 mod path_schedules;
 mod probe;
@@ -4385,12 +4386,20 @@ fn drive_until(pair: &mut Pair, mut done: impl FnMut(&mut Pair) -> bool) -> Inst
 	}
 }
 
-/// Assert that each gap between `probes` is about twice the one before
+/// Assert that each gap between `probes` is about twice the one before for two backoffs, and then
+/// holds: an established connection's probe timeout stops at four times its base
 fn assert_backs_off(probes: &[Duration]) {
-	assert!(probes.len() >= 5, "{probes:?}");
-	for sends in probes.windows(3) {
-		let (gap, next) = (sends[1] - sends[0], sends[2] - sends[1]);
-		assert!(next >= gap.mul_f32(1.9), "the client backs off: {probes:?}");
+	let gaps: Vec<_> = probes.windows(2).map(|sends| sends[1] - sends[0]).collect();
+	assert!(gaps.len() >= 5, "{probes:?}");
+	for (backoffs, gaps) in gaps.windows(2).enumerate() {
+		let (gap, next) = (gaps[0], gaps[1]);
+		match backoffs < 2 {
+			true => assert!(next >= gap.mul_f32(1.9), "the client backs off: {probes:?}"),
+			false => assert!(
+				next >= gap.mul_f32(0.9) && next <= gap.mul_f32(1.1),
+				"the client's backoff holds at its cap: {probes:?}"
+			),
+		}
 	}
 }
 
@@ -4411,6 +4420,13 @@ fn a_peer_heard_after_an_outage_brings_the_probe_forward() {
 	// Ends between backed-off probes, well short of the next
 	let probes = probe_through_outage(&mut pair, (client_ch, server_ch), Duration::from_secs(4), false, None);
 	assert_backs_off(&probes);
+	// Dark until the next probe, so the one after it is a whole backed-off timeout away.
+	pair.to_server.loss = 1.0;
+	pair.to_client.loss = 1.0;
+	let sent = client_probes(&mut pair, client_ch);
+	drive_until(&mut pair, |pair| client_probes(pair, client_ch) > sent);
+	pair.to_server.loss = 0.0;
+	pair.to_client.loss = 0.0;
 
 	let end = pair.time;
 	let due = pair.client.next_wakeup().unwrap() - end;

@@ -36,7 +36,7 @@ TARGETS = ("endpoint", "receive", "sent_packets", "streams")
 # Instruction bounds from rs/kuic/AGENTS.md; hardware pass bounds below come from bench/README.md.
 # Each is an exact ratio, so a count at exactly a bound compares inside it, which a float can miss.
 # A row with every opt-in extension unnegotiated has no bound against its base: the PR explains each
-# row that rose, and a maintainer accepts a cost that is the point.
+# row that rose and reports how much it changed.
 # A `*_negotiated` row counts a connection that negotiated multipath at a path limit of one, a
 # `*_negotiated4` row at four, and a `*_negotiated4_backup` row at four with a second path open as
 # an idle backup, on its own budget rather than against its base: it may cost at most this much more than

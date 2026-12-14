@@ -72,4 +72,4 @@ Public API: none, unless an export grows an order option. Wire: none.
 
 ## Related
 
-- [A path that's back is used within an RTT](/quest/0.22.x/quic-path-return.md) - the transport half of the same outage
+- [An outage's losses don't hold a trunk below its rate](/quest/0.22.x/quic-path-return.md) - the transport half of the same outage

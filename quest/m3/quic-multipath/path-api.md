@@ -47,7 +47,8 @@ behavior:
 - `FrameStats` gains `path_abandon`, `path_status`, `max_path_id`,
   `paths_blocked`, and `path_cids_blocked`, copied in `Conn::stats()` from
   the many-path route's `PathFrameStats` (`ManyState::frame_tx` and
-  `frame_rx`), so `Conn<One>` stays 7,664 B (`one_path_layout`).
+  `frame_rx`), so only the many-path route stores them. Measure the one-path
+  layout before and after (`one_path_layout` and `connection_size`).
 - Delete the private `_multipath` feature (its entry in
   `rs/kuic/Cargo.toml`, kuic's own dev-dependency features, `rs/Cargo.nix`,
   and the `max_paths` doc and `rs/justfile` comment that name it) with
