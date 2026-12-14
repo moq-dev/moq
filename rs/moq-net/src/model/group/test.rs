@@ -3561,3 +3561,318 @@ fn inflater_release_guard_charge_follows_its_last_job() {
 		"the final guard releases its charge, and the spare stays pooled for the next group"
 	);
 }
+
+/// Reading the last object of a sparse replacement advances its cursor before
+/// rejecting it. Even a reader already holding a full prefetch must see the error.
+#[test]
+#[cfg(feature = "async")]
+fn a_sparse_replacement_cannot_end_a_batch_cleanly() {
+	let routes = crate::model::resume::Producer::new();
+	let broadcast = Arc::new(crate::broadcast::Info::default());
+	let copy = || track::Producer::new(broadcast.clone(), "video", track::Info::timed());
+	let front = track::Request::new(broadcast.clone(), "video")
+		.routes(routes.consume())
+		.accept(track::Info::timed());
+	let old = copy();
+	routes.serve(old.consume());
+	let mut sub = front.consume().subscribe(None).now_or_never().unwrap().unwrap();
+	let mut open = old.create_empty(Info { start: 0 }).unwrap();
+	let frame = Frame::new(Timestamp::ZERO, b"a".as_slice());
+	for _ in 0..Prefetch::CAP {
+		open.write_frame(frame.clone()).unwrap();
+	}
+	let mut reader = sub.recv_group().now_or_never().unwrap().unwrap().unwrap();
+	let new = copy();
+	let mut replacement = new.create_empty(Info { start: 0 }).unwrap();
+	replacement
+		.set_wire(Wire {
+			sparse: false,
+			first_object: true,
+			first_id: 0,
+			extensions: false,
+			has_end: true,
+			hole: None,
+			last: None,
+		})
+		.unwrap();
+	for _ in 0..Prefetch::CAP {
+		replacement.write_frame(frame.clone()).unwrap();
+	}
+	let mut last = replacement
+		.create_object(frame::Header {
+			info: frame::Info {
+				size: 1,
+				timestamp: Timestamp::ZERO,
+			},
+			fields: Some(Arc::new(crate::model::object::Fields {
+				id: Prefetch::CAP as u64 + 1,
+				properties: Default::default(),
+			})),
+			inflated: None,
+		})
+		.unwrap();
+	last.write(b"b".as_slice()).unwrap();
+	last.finish().unwrap().finish().unwrap();
+	routes.serve(new.consume());
+
+	let waiter = kio::Waiter::noop();
+	let mut public = reader.clone();
+	let mut out = Vec::new();
+	assert!(matches!(
+		public.poll_read_batch(&waiter, &mut out, 16),
+		Poll::Ready(Ok(()))
+	));
+	assert_eq!(out.len(), Prefetch::CAP);
+	assert!(matches!(
+		public.poll_read_batch(&waiter, &mut out, 16),
+		Poll::Ready(Err(Error::Stream(StreamError::NotSupported)))
+	));
+	assert!(out.is_empty());
+	assert!(matches!(
+		public.clone().poll_finished(&waiter),
+		Poll::Ready(Err(Error::Stream(StreamError::NotSupported)))
+	));
+
+	let mut objects = arrayvec::ArrayVec::<_, 16>::new();
+	assert!(matches!(
+		reader.poll_read_objects(&waiter, &mut objects),
+		Poll::Ready(Ok(Prefetch::CAP))
+	));
+	assert!(matches!(
+		reader.poll_read_frame(&waiter),
+		Poll::Ready(Err(Error::Stream(StreamError::NotSupported)))
+	));
+}
+
+#[test]
+fn batch_limits_and_empty_writes_leave_the_cursor_alone() {
+	let mut group = Info { start: 0 }.produce();
+	let mut reader = group.consume();
+	let wake = Arc::new(Woken::default());
+	let waiter = kio::Waiter::new(wake.clone().into());
+	let frame = Frame::new(Timestamp::ZERO, b"x".as_slice());
+	let mut out = vec![frame.clone()];
+	assert!(matches!(
+		reader.poll_read_batch(&waiter, &mut out, 0),
+		Poll::Ready(Ok(()))
+	));
+	assert!(out.is_empty());
+	assert!(reader.poll_read_batch(&waiter, &mut out, 1).is_pending());
+	group.write_batch(&[]).unwrap();
+	assert!(!wake.take());
+	assert!(!group.handle.is_started());
+	#[cfg(feature = "async")]
+	assert!(reader.poll_wire(&waiter).is_pending());
+
+	group.write_batch(&[frame.clone(), frame.clone()]).unwrap();
+	assert!(wake.take());
+	for (max, count, index) in [(1, 1, 1), (0, 0, 1), (10, 1, 2)] {
+		assert!(matches!(
+			reader.poll_read_batch(&waiter, &mut out, max),
+			Poll::Ready(Ok(()))
+		));
+		assert_eq!((out.len(), reader.index()), (count, index));
+	}
+	group.finish().unwrap();
+	assert!(matches!(
+		reader.poll_read_batch(&waiter, &mut out, 1),
+		Poll::Ready(Ok(()))
+	));
+	assert!(out.is_empty());
+
+	let mut meta = Producer::new_meta(Info { start: 0 }, track::Info::timed(), Default::default());
+	for frames in [&[][..], std::slice::from_ref(&frame)] {
+		assert!(matches!(
+			meta.write_batch(frames),
+			Err(Error::Stream(StreamError::NotSupported))
+		));
+	}
+	let mut closed = Info { start: 0 }.produce();
+	closed.handle.abort(Error::Dropped).unwrap();
+	assert!(matches!(closed.write_batch(&[]), Err(Error::Dropped)));
+}
+
+#[kio::test]
+#[cfg(feature = "async")]
+async fn batch_cancellation_clears_only_after_polling() {
+	let group = Info { start: 0 }.produce();
+	let mut reader = group.consume();
+	let mut out = vec![Frame::new(Timestamp::ZERO, b"old".as_slice())];
+	drop(reader.read_batch(&mut out, 1));
+	assert_eq!(out[0].payload, b"old".as_slice());
+	assert!(reader.read_batch(&mut out, 1).now_or_never().is_none());
+	assert!(out.is_empty());
+	group.abort();
+	out.push(Frame::new(Timestamp::ZERO, Bytes::new()));
+	assert!(matches!(
+		reader.read_batch(&mut out, 1).await,
+		Err(Error::Stream(StreamError::Cancel))
+	));
+	assert!(out.is_empty());
+}
+
+#[kio::test]
+#[cfg(feature = "async")]
+async fn batch_writes_validate_the_whole_slice_and_restamp_each_frame() {
+	let frames: Vec<_> = (0..40u8)
+		.map(|i| Frame::new(Timestamp::from_micros(u64::from(i) * 1000).unwrap(), vec![i]))
+		.collect();
+	for compression in [track::Compression::None, track::Compression::Deflate] {
+		let mut group = Producer::new(
+			Info { start: 0 },
+			track::Info::timed().with_compression(compression),
+			Default::default(),
+		);
+		let mut reader = group.consume();
+		let mut invalid = frames.clone();
+		invalid[35].timestamp = Timestamp::ZERO;
+		assert!(matches!(
+			group.write_batch(&invalid),
+			Err(Error::Stream(StreamError::TimestampMismatch))
+		));
+		assert_eq!(reader.frame_count(), 0);
+		assert!(!group.handle.is_started());
+		kio::clock::sleep(std::time::Duration::from_millis(10)).await;
+		let created = kio::clock::now();
+		group.write_batch(&frames).unwrap();
+		kio::clock::sleep(std::time::Duration::from_millis(10)).await;
+		let mut out = Vec::new();
+		reader.read_batch(&mut out, 100).await.unwrap();
+		assert_eq!(out.len(), frames.len());
+		for (i, (actual, input)) in out.iter().zip(&frames).enumerate() {
+			assert_eq!(actual.payload, input.payload);
+			assert_eq!(actual.timestamp, Timestamp::from_millis(i as u64).unwrap());
+			assert_eq!(actual.created, created);
+			assert_ne!(input.created, created);
+		}
+		group.finish().unwrap();
+	}
+}
+
+/// Eviction is discovered after draining prefetched frames. A subsequent abort
+/// changes what re-polling would report, but the original reader still owes Evicted.
+#[test]
+fn batch_errors_follow_the_reader_once_across_methods() {
+	let waiter = kio::Waiter::noop();
+	let deferred = || {
+		let mut group = Info { start: 0 }.produce();
+		group
+			.write_batch(&vec![Frame::new(Timestamp::ZERO, b"x".as_slice()); Prefetch::CAP + 2])
+			.unwrap();
+		let mut reader = group.consume();
+		let mut out = Vec::new();
+		assert!(matches!(
+			reader.poll_read_batch(&waiter, &mut out, 1),
+			Poll::Ready(Ok(()))
+		));
+		group.handle.shed(u64::MAX, u64::MAX);
+		assert!(matches!(
+			reader.poll_read_batch(&waiter, &mut out, 20),
+			Poll::Ready(Ok(()))
+		));
+		assert_eq!(out.len(), Prefetch::CAP - 1);
+		group.abort();
+		assert!(matches!(
+			reader.poll_read_batch(&waiter, &mut out, 0),
+			Poll::Ready(Ok(()))
+		));
+		assert!(out.is_empty());
+		reader
+	};
+	let mut reader = deferred();
+	assert!(matches!(
+		reader.clone().poll_read_frame(&waiter),
+		Poll::Ready(Err(Error::Stream(StreamError::Cancel)))
+	));
+	assert!(matches!(
+		reader.poll_read_batch(&waiter, &mut Vec::new(), 1),
+		Poll::Ready(Err(Error::Stream(StreamError::Evicted)))
+	));
+	assert!(matches!(
+		reader.poll_read_frame(&waiter),
+		Poll::Ready(Err(Error::Stream(StreamError::Cancel)))
+	));
+	assert!(matches!(
+		deferred().poll_read_frame(&waiter),
+		Poll::Ready(Err(Error::Stream(StreamError::Evicted)))
+	));
+	assert!(matches!(
+		deferred().poll_next_frame(&waiter),
+		Poll::Ready(Err(Error::Stream(StreamError::Evicted)))
+	));
+	assert!(matches!(
+		deferred().poll_finished(&waiter),
+		Poll::Ready(Err(Error::Stream(StreamError::Evicted)))
+	));
+	#[cfg(feature = "async")]
+	assert!(matches!(
+		deferred().poll_read_objects(&waiter, &mut arrayvec::ArrayVec::<_, 1>::new()),
+		Poll::Ready(Err(Error::Stream(StreamError::Evicted)))
+	));
+	let mut skipped = deferred();
+	skipped.skip_to(skipped.index() + 1);
+	assert!(matches!(
+		skipped.poll_read_frame(&waiter),
+		Poll::Ready(Err(Error::Stream(StreamError::Cancel)))
+	));
+	assert!(matches!(
+		deferred().with_range(..0).poll_read_frame(&waiter),
+		Poll::Ready(Ok(None))
+	));
+}
+
+#[test]
+#[cfg(feature = "async")]
+#[cfg_attr(miri, ignore = "compresses a 32 MiB frame")]
+fn batch_keeps_a_final_incompressible_frame_at_the_cap() {
+	let payload = Bytes::from(mebibytes(32).concat());
+	for mut group in [
+		Info { start: 0 }.produce_untimed(),
+		compressed_group(&cache::Pool::unbounded()),
+	] {
+		let compressed = group.compressed();
+		let mut frames = vec![Frame::new(Timestamp::unscaled(0), Bytes::new()); 128];
+		frames.push(Frame::new(Timestamp::unscaled(0), payload.clone()));
+		group.write_batch(&frames).unwrap();
+		let mut reader = group.consume().compressed().with_range(128..);
+		let last = reader.read_frame().now_or_never().unwrap().unwrap().unwrap();
+		if compressed {
+			assert!(last.payload.len() as u64 > MAX_CACHE_BYTES);
+		} else {
+			assert!(last.payload == payload);
+		}
+	}
+}
+
+#[kio::test]
+#[cfg(feature = "async")]
+async fn batch_ingress_records_live_timing() {
+	let registry = stats::Registry::new(stats::Config::new());
+	let scope = registry
+		.tier(stats::Tier::default())
+		.session(stats::SessionInfo::new(crate::Path::from_static("root")))
+		.ingress(crate::Path::from_static("demo"));
+	let track = track::Producer::new(
+		Arc::new(crate::broadcast::Info::default()),
+		"video",
+		track::Info::timed(),
+	)
+	.with_stats(scope);
+	let frame = |ms| Frame::new(Timestamp::from_millis(ms).unwrap(), b"x".as_slice());
+	let mut first = track.create_empty(Info { start: 0 }).unwrap();
+	first.write_batch(&[frame(0), frame(500)]).unwrap();
+	first.finish().unwrap();
+	kio::clock::sleep(std::time::Duration::from_secs(2)).await;
+	let mut second = track.create_empty(Info { start: 400 }).unwrap();
+	second.write_batch(&[frame(400), frame(600)]).unwrap();
+	second.finish().unwrap();
+	let (_, _, traffic) = registry
+		.snapshot()
+		.traffic()
+		.into_iter()
+		.find(|(_, role, _)| *role == stats::Role::Subscriber)
+		.unwrap();
+	assert_eq!(traffic.drift.total(), 4);
+	assert_eq!(traffic.stalls, 1);
+	assert_eq!(traffic.timestamp_regressions, 1);
+}

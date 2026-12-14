@@ -336,6 +336,13 @@ impl From<Info> for Header {
 pub(crate) struct Buffer<const N: usize = 8>(ArrayVec<Frame, N>);
 
 #[cfg(any(test, feature = "_fuzz"))]
+impl<const N: usize> AsRef<[Frame]> for Buffer<N> {
+	fn as_ref(&self) -> &[Frame] {
+		self.filled()
+	}
+}
+
+#[cfg(any(test, feature = "_fuzz"))]
 impl<const N: usize> Buffer<N> {
 	/// An empty buffer with room for `N` frames.
 	pub fn new() -> Self {

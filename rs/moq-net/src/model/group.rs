@@ -1,8 +1,8 @@
 //! A group is a stream of frames, split into a [Producer] and [Consumer] handle.
 //!
 //! A [Producer] writes an ordered stream of frames.
-//! Frames can be written all at once ([Producer::write_frame]), or in chunks
-//! ([Producer::create_frame]).
+//! Write a whole frame ([Producer::write_frame]), a batch ([Producer::write_batch]),
+//! or a frame in chunks ([Producer::create_frame]).
 //!
 //! A [Consumer] reads an ordered stream of frames.
 //! The reader can be cloned, in which case each reader receives a copy of each frame. (fanout)
@@ -2755,6 +2755,17 @@ impl Producer {
 		Ok(())
 	}
 
+	/// Write complete frames in order under one group lock.
+	///
+	/// As in [`Self::write_frame`], timestamps are converted to the track scale and each
+	/// stored frame gets a fresh [`created`](frame::Frame::created) instant.
+	/// The whole slice is validated before publishing any frame. A conflict with another
+	/// copy fails the group. An empty slice only checks that the group can be written.
+	/// A batch larger than the cache can evict its own first frames.
+	pub fn write_batch(&mut self, frames: &[frame::Frame]) -> Result<()> {
+		self.write_many(frames, |frames| frames.iter().cloned(), Vec::new())
+	}
+
 	/// Write a whole batch of frames at once, draining `frames`.
 	///
 	/// One lock covers the batch, so an ingest with several frames in hand pays the
@@ -2766,13 +2777,26 @@ impl Producer {
 	/// unless it fails the group: held differently by another copy.
 	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn write_frames<const N: usize>(&mut self, frames: &mut frame::Buffer<N>) -> Result<()> {
+		self.write_many(frames, frame::Buffer::drain, arrayvec::ArrayVec::<Entry, N>::new())
+	}
+
+	// Borrow for validation, then take ownership for commit. A fixed buffer can move
+	// its payloads and stage shared entries on the stack.
+	fn write_many<B: AsRef<[frame::Frame]>, I: Iterator<Item = frame::Frame>>(
+		&mut self,
+		batch: B,
+		take: impl FnOnce(B) -> I,
+		mut prepared: impl Extend<Entry> + IntoIterator<Item = Entry>,
+	) -> Result<()> {
 		if self.handle.alive.meta {
 			return Err(Error::Stream(StreamError::NotSupported));
 		}
+		let frames = batch.as_ref();
+		let start = self.handle.info.start;
 		let mut prev: Option<Timestamp> = None;
-		for frame in frames.filled() {
-			let timestamp = self.handle.track.rescale_in(frame.timestamp, self.handle.info.start)?;
-			// The group checks the first against its own frames; the rest are checked here.
+		for frame in frames {
+			let timestamp = self.handle.track.rescale_in(frame.timestamp, start)?;
+			self.stats.opened(&self.timing, start, timestamp);
 			if prev.is_some_and(|prev| timestamp.value() < prev.value()) {
 				return Err(Error::Stream(StreamError::TimestampMismatch));
 			}
@@ -2783,116 +2807,88 @@ impl Producer {
 		}
 
 		let count = frames.len();
-		let bytes: u64 = frames.filled().iter().map(|frame| frame.payload.len() as u64).sum();
-		let producer = self.first_frame_track();
+		let producer = frames.first().and_then(|_| self.first_frame_track());
 		let track = producer.as_ref().map(|producer| (producer, producer.read()));
-		let neighbors = track.as_ref().map(|(_, state)| state.neighbors(self.handle.info.start));
+		let neighbors = track.as_ref().map(|(_, state)| state.neighbors(start));
 		let mut state = modify(&self.handle.state)?;
 		if state.outcome.frames().is_some() {
 			return Err(Error::Closed);
 		}
+		let Some(first) = frames.first() else {
+			return Ok(());
+		};
 		debug_assert!(state.partial.is_none(), "a frame is already open");
 		let next_index = state
 			.next_index
 			.checked_add(count)
 			.ok_or(Error::BoundsExceeded(crate::coding::BoundsExceeded))?;
 		state.admit(next_index)?;
-		let first = frames.filled().first().map(|frame| frame.timestamp);
-		let origin = match first {
-			Some(timestamp) => state.check_frame(
-				neighbors.as_ref(),
-				self.handle.info.start,
-				self.handle
-					.track
-					.rescale_in(timestamp, self.handle.info.start)
-					.expect("timestamp scale checked above"),
-			)?,
-			None => state.origin,
-		};
-		// A compressed group stores slices, compressed aside so a refused batch is untouched.
-		let mut deflated = arrayvec::ArrayVec::<Bytes, N>::new();
-		if let Some(flate) = &mut state.flate {
-			deflated.extend(frames.filled().iter().map(|frame| flate.deflate(&frame.payload)));
-		}
-		let stored = match state.flate.is_some() {
-			true => deflated.iter().map(|slice| slice.len() as u64).sum(),
-			false => bytes,
-		};
-		// Room for the batch and its slots, or for as much of it as fits: its own front
-		// sheds once committed.
-		let slots = (count * size_of::<Entry>()) as u64;
-		state.trim(
-			stored.saturating_add(slots).min(MAX_CACHE_BYTES),
-			self.handle.state.wanted(),
-		);
+		let origin = state.check_frame(
+			neighbors.as_ref(),
+			start,
+			self.handle.track.rescale_in(first.timestamp, start)?,
+		)?;
 
-		// The last frame's tick, reused below so settling does not re-read the clock.
+		let wanted = self.handle.state.wanted();
+		let mut stored = 0;
 		let mut now = None;
-		let mut latest: Option<Timestamp> = None;
-		let mut deflated = deflated.into_iter();
-		let created = super::clock::now();
-		// Validation is done, so the batch is taken by value: a conflict below fails the group,
-		// which the buffer need not survive, and moving each payload spares a refcount round trip.
-		// Only shared canonical content can refuse a frame, so only a group holding it prepares
-		// the whole batch before storing any; any other stores each frame as it goes.
-		let canonical = state.content.is_some();
-		let mut prepared = arrayvec::ArrayVec::<Entry, N>::new();
-		for (index, frame) in frames.drain().enumerate() {
+		let mut commit = |state: &mut GroupState, entry: Entry| {
+			let size = entry.frame.payload.len() as u64;
+			let timestamp = entry.frame.timestamp;
+			let created = entry.frame.created;
+			self.stats.accepted(&self.timing, start, timestamp);
+			let index = state.next_index as u64;
+			state.relayed(index, index, start, timestamp, self.handle.track.timescale.is_some());
+			// Make room first: a lone DEFLATE slice may exceed the plain frame cap.
+			state.trim(size, wanted);
+			now = state.commit(entry);
+			state.next_index += 1;
+			stored += size;
+			self.stats.completed(&self.timing, start, timestamp, size, created);
+		};
+		// Only shared content can still refuse a frame. Check every such entry before
+		// publishing the first. Other groups store even compressed frames as they go.
+		for (offset, frame) in take(batch).enumerate() {
 			let timestamp = self
 				.handle
 				.track
-				.rescale_in(frame.timestamp, self.handle.info.start)
+				.rescale_in(frame.timestamp, start)
 				.expect("timestamp scale checked above");
-			let (payload, inflated) = match state.flate.is_some() {
-				true => (
-					deflated.next().expect("one slice per frame"),
-					frame.payload.len() as u64,
-				),
-				false => (frame.payload, 0),
+			let (payload, inflated) = match &mut state.flate {
+				Some(flate) => (flate.deflate(&frame.payload), frame.payload.len() as u64),
+				None => (frame.payload, 0),
 			};
 			let mut entry = Entry::plain(
 				Cached {
 					timestamp,
 					payload: payload.into(),
-					created,
+					created: super::clock::now(),
 				},
 				inflated,
 			);
-			latest = match (latest, timestamp.timed()) {
-				(Some(latest), Some(timestamp)) => Some(latest.later(timestamp)),
-				(latest, timestamp) => latest.or(timestamp),
-			};
-			if !canonical {
-				now = state.commit(entry);
+			if state.content.is_none() {
+				commit(&mut state, entry);
 				continue;
 			}
-			if let Err(err) = state.canonicalize(state.next_index + index, &mut entry) {
+			if let Err(err) = state.canonicalize(state.next_index + offset, &mut entry) {
 				return Err(self.abort_conflict(state, (neighbors, track), err));
 			}
-			prepared.push(entry);
+			prepared.extend([entry]);
 		}
 		for entry in prepared {
-			now = state.commit(entry);
+			commit(&mut state, entry);
 		}
-		// A batch past the tail on its own, payloads or slots, sheds its own front.
-		state.trim(0, self.handle.state.wanted());
-		state.next_index = next_index;
+		debug_assert_eq!(state.next_index, next_index);
 		state.wrote = true;
 		let bound = state.settle(origin);
-		let first = if count > 0 {
-			self.handle.alive.checked.store(true, Ordering::Relaxed);
-			let first = self.handle.mark_started();
-			self.advance_largest(&state);
-			first
-		} else {
-			false
-		};
+		self.handle.alive.checked.store(true, Ordering::Relaxed);
+		let first = self.handle.mark_started();
+		self.advance_largest(&state);
 		drop(state);
 		// The group's lock is released first: indexing reads it back through its slot.
 		self.handle.frame_started(track, first, bound);
-
 		self.handle.cache.settle(now);
-		if let Some(latest) = latest {
+		if let Some(latest) = prev.and_then(Timestamp::timed) {
 			self.handle.cache.wakes().presented(latest);
 		}
 		self.stats.frames(count as u64);
@@ -4768,8 +4764,9 @@ struct Carry {
 	// The copy an end check waits on past the frames this reader prefetched, with the frame
 	// it reads that copy from: held between polls so the copy keeps this reader's demand.
 	finishing: Option<(usize, Consumer)>,
-	// What ended the read once a copy closed the group below the frames already read: no
-	// route change after undoes it.
+	// A short batch returns its frames first. Only this cursor owes that error once.
+	deferred: Option<Error>,
+	// A terminal failure, even after another route change or a clone.
 	failed: Option<Error>,
 	// The frames up to the cursor this reader skipped rather than read: where it started, or
 	// where a skip moved it, until it reads on. A copy closing inside them took no frame back.
@@ -4786,6 +4783,7 @@ impl Clone for Carry {
 				..*ride
 			}),
 			finishing: None,
+			deferred: None,
 			failed: self.failed.clone(),
 			unread: self.unread.clone(),
 		}
@@ -5142,30 +5140,43 @@ impl Consumer {
 		out: &mut arrayvec::ArrayVec<frame::Object, N>,
 	) -> Poll<Result<usize>> {
 		out.clear();
+		match self.poll_drain(waiter, N, Self::poll_read_object, |frame| out.push(frame)) {
+			Poll::Ready(Err(err)) if out.is_empty() => Poll::Ready(Err(err)),
+			Poll::Pending => Poll::Pending,
+			Poll::Ready(_) => Poll::Ready(Ok(out.len())),
+		}
+	}
+
+	/// Drain ready frames, reporting errors even after a prefix so the caller can defer them.
+	fn poll_drain<T>(
+		&mut self,
+		waiter: &kio::Waiter,
+		max: usize,
+		read: impl Fn(&mut Self, &kio::Waiter) -> Poll<Result<Option<T>>>,
+		mut push: impl FnMut(T),
+	) -> Poll<Result<()>> {
 		let mut short_refill = false;
 		let unbounded_refill = !self.cursor.compressed || self.cursor.raw;
-		while !out.is_full() {
-			// A short refill pulled fewer than `Prefetch::CAP` frames, so draining it
-			// leaves no further committed frame ready yet.
-			if !out.is_empty() && self.cursor.prefetch.is_drained() && short_refill {
+		for index in 0..max {
+			// Draining a short refill reaches the live edge. Don't park just to confirm it.
+			if index > 0 && self.cursor.prefetch.is_drained() && short_refill {
 				break;
 			}
 			let was_drained = self.cursor.prefetch.is_drained();
-			match self.poll_read_object(waiter) {
+			match read(self, waiter) {
 				Poll::Ready(Ok(Some(frame))) => {
-					out.push(frame);
+					push(frame);
 					if was_drained {
 						short_refill = unbounded_refill && self.cursor.prefetch.len() < Prefetch::CAP;
 					}
 				}
 				Poll::Ready(Ok(None)) => break,
-				Poll::Ready(Err(err)) if out.is_empty() => return Poll::Ready(Err(err)),
-				Poll::Ready(Err(_)) => break,
-				Poll::Pending if out.is_empty() => return Poll::Pending,
+				Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+				Poll::Pending if index == 0 => return Poll::Pending,
 				Poll::Pending => break,
 			}
 		}
-		Poll::Ready(Ok(out.len()))
+		Poll::Ready(Ok(()))
 	}
 
 	/// Snapshot the content this cursor would discard if its group were skipped.
@@ -5255,9 +5266,13 @@ impl Consumer {
 	/// between.
 	fn skipped(&mut self, from: usize) {
 		let to = self.position();
-		if let Some(carry) = self.carry.as_mut().filter(|carry| carry.recover.is_some())
+		if let Some(carry) = self.carry.as_mut()
 			&& to > from
 		{
+			carry.deferred = None;
+			if carry.recover.is_none() {
+				return;
+			}
 			match carry.unread.end == from {
 				true => carry.unread.end = to,
 				false => carry.unread = from..to,
@@ -5297,12 +5312,12 @@ impl Consumer {
 				Poll::Ready(Ok(Some(_))) => {
 					recover.resumed();
 					// The old copy was dense through this frame, so the replacement must be too.
-					// The refusal stays: a batch that already holds frames swallows one error.
+					// Even at the last object, the advanced cursor must never signal clean EOF.
 					if self.adopted {
 						if self.cursor.state.read().sparse() {
 							// `read_frame` pops prefetched frames without coming back here.
 							self.cursor.prefetch = Prefetch::default();
-							return Poll::Ready(Err(Error::Stream(StreamError::NotSupported)));
+							return Poll::Ready(Err(self.fail(Error::Stream(StreamError::NotSupported))));
 						}
 						self.adopted = false;
 					}
@@ -5586,12 +5601,11 @@ impl Consumer {
 	/// reads past it end cleanly (`None`), as if the group finished there, and an omitted
 	/// end removes the cap. Raising the cap re-offers frames that are still cached.
 	pub fn with_range(mut self, frames: impl RangeBounds<u64>) -> Self {
-		Idle::disarm(&mut self.idle);
 		let (start, end) = super::subscription::key_bounds(frames);
 		let from = self.position();
 		self.advance(start, Cursor::start_at);
 		self.skipped(from);
-		self.cursor.end = end.map(|end| usize::try_from(end).unwrap_or(usize::MAX));
+		self.end_at(end);
 		self
 	}
 
@@ -5605,7 +5619,13 @@ impl Consumer {
 	/// [`Self::with_end`] in place.
 	pub(crate) fn end_at(&mut self, end: impl Into<Option<u64>>) {
 		Idle::disarm(&mut self.idle);
-		self.cursor.end = end.into().map(|end| usize::try_from(end).unwrap_or(usize::MAX));
+		let end = end.into().map(|end| usize::try_from(end).unwrap_or(usize::MAX));
+		if self.cursor.end != end
+			&& let Some(carry) = &mut self.carry
+		{
+			carry.deferred = None;
+		}
+		self.cursor.end = end;
 	}
 
 	/// Advance the read cursor to `index`, skipping every frame below it.
@@ -5670,6 +5690,7 @@ impl Consumer {
 		&mut self,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<Option<frame::Consumer>>> {
+		self.check_deferred()?;
 		let res = match !self.resumes() {
 			true => match self.poll_next_frame_once::<HEADER>(waiter) {
 				// A frame still arriving loses its rest if the pool evicts the copy, which a
@@ -5771,6 +5792,7 @@ impl Consumer {
 		waiter: &kio::Waiter,
 		take: impl Fn(&mut Prefetch) -> Option<T> + Copy,
 	) -> Poll<Result<Option<T>>> {
+		self.check_deferred()?;
 		// Most reads of a backlog: kept off the read path below, whose bookkeeping costs
 		// every frame drained more than the pop.
 		if let Some(frame) = self.take_prefetched(take) {
@@ -6068,11 +6090,8 @@ impl Consumer {
 			(Some(carry), ride) => carry.ride = ride,
 			(None, Some(ride)) => {
 				self.carry = Some(Box::new(Carry {
-					recover: None,
 					ride: Some(ride),
-					finishing: None,
-					failed: None,
-					unread: 0..0,
+					..Default::default()
 				}))
 			}
 			(None, None) => {}
@@ -6168,6 +6187,7 @@ impl Consumer {
 	/// Read the next frame (timestamp and payload) all at once.
 	#[cfg(feature = "async")]
 	pub async fn read_frame(&mut self) -> Result<Option<frame::Frame>> {
+		self.check_deferred()?;
 		// Without building a future or allocating a waker.
 		if let Some(frame) = self.take_prefetched(Prefetch::pop) {
 			return Ok(Some(frame));
@@ -6188,6 +6208,39 @@ impl Consumer {
 		self.cursor.refresh_if_stale();
 		self.cursor.index += 1;
 		Some(frame)
+	}
+
+	fn check_deferred(&mut self) -> Result<()> {
+		if let Some(err) = self.carry.as_mut().and_then(|carry| carry.deferred.take()) {
+			return Err(err);
+		}
+		Ok(())
+	}
+
+	/// Clear `out` and read up to `max` complete frames, returning as soon as any are ready.
+	///
+	/// With a positive limit, an empty success means end of group or range. A zero limit
+	/// clears `out` without advancing or observing errors. If a read fails after some frames,
+	/// those frames are returned first and the next read or end check reports the error.
+	/// Moving the cursor or changing its range cap discards that pending report.
+	/// Clones inherit terminal failures, but do not inherit a pending report.
+	///
+	/// The first poll clears the vector, so cancellation while waiting leaves it empty.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_read_batch(
+		&mut self,
+		waiter: &kio::Waiter,
+		out: &mut Vec<frame::Frame>,
+		max: usize,
+	) -> Poll<Result<()>> {
+		out.clear();
+		match self.poll_drain(waiter, max, Self::poll_read_frame, |frame| out.push(frame)) {
+			Poll::Ready(Err(err)) if !out.is_empty() => {
+				self.carry.get_or_insert_default().deferred = Some(err);
+				Poll::Ready(Ok(()))
+			}
+			res => res,
+		}
 	}
 
 	/// Fill `out` with every frame that is ready, up to its capacity, without blocking.
@@ -6249,6 +6302,7 @@ impl Consumer {
 	/// failed upstream) and no route will continue them.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_finished(&mut self, waiter: &kio::Waiter) -> Poll<Result<u64>> {
+		self.check_deferred()?;
 		let res = match !self.resumes() {
 			true => self.poll_finished_once(waiter),
 			// A reader at the end of a copy that closed the group short reads on from the route
