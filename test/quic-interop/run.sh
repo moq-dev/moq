@@ -104,7 +104,8 @@ docker build --quiet --tag "$image" "$context" >"$HARNESS_RUN/image.log"
 
 runner="$HARNESS_RUN/runner"
 git init --quiet "$runner"
-git -C "$runner" fetch --quiet --depth 1 https://github.com/quic-interop/quic-interop-runner.git "$commit"
+# This public fork carries the pinned commit while quic-interop's repository is unavailable.
+git -C "$runner" fetch --quiet --depth 1 https://github.com/pylaterreur/quic-interop-runner.git "$commit"
 git -C "$runner" checkout --quiet FETCH_HEAD
 podman=()
 if docker --version | grep -qi podman; then
