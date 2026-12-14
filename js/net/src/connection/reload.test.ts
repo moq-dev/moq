@@ -36,6 +36,17 @@ function stubTransport(stub: unknown) {
 	onTestFinished(() => (globalThis.WebTransport = realTransport));
 }
 
+// Install mock browser `window` and `document` globals for the duration of the test.
+function stubPage() {
+	const previousWindow = globalThis.window;
+	const previousDocument = globalThis.document;
+	const win = new EventTarget();
+	const doc = Object.assign(new EventTarget(), { hidden: false });
+	Object.assign(globalThis, { window: win, document: doc });
+	onTestFinished(() => Object.assign(globalThis, { window: previousWindow, document: previousDocument }));
+	return { win, doc };
+}
+
 function accept(transport: WebTransport, url: URL, props: Omit<AcceptProps, "transport" | "url"> = {}) {
 	return acceptSession({ transport, url, ...props });
 }
@@ -386,11 +397,7 @@ test("an ended auth handle gives up instead of retrying", async () => {
 });
 
 test("a page hide after give-up does not retry the failed URL", async () => {
-	const previousWindow = globalThis.window;
-	const previousDocument = globalThis.document;
-	const win = new EventTarget();
-	const doc = Object.assign(new EventTarget(), { hidden: false });
-	Object.assign(globalThis, { window: win, document: doc });
+	const { win } = stubPage();
 
 	const url = new URL("https://example.com/");
 	let attempts = 0;
@@ -429,7 +436,6 @@ test("a page hide after give-up does not retry the failed URL", async () => {
 		await waitUntil(() => attempts > givenUp);
 	} finally {
 		reload.close();
-		Object.assign(globalThis, { window: previousWindow, document: previousDocument });
 	}
 });
 
@@ -820,51 +826,65 @@ function holdFins(transport: MockTransport) {
 // A page going away aborts: nothing would run to finish the drain. `linger` is how long after
 // `end` the session starts closing: the pool's two-second window, or at once for a private loop.
 // `hide` then sends the page away mid-drain, after the loop itself has closed.
-const teardowns = {
+const teardowns: Record<
+	string,
+	{
+		drains: boolean;
+		goaway: boolean;
+		linger: Duration;
+		hide?: "pagehide" | "freeze";
+		end: (handle: Connection, win: EventTarget, doc: EventTarget) => void;
+	}
+> = {
 	"release of the last handle": {
 		drains: true,
 		goaway: false,
 		linger: Duration.millis(2000),
-		hide: false,
 		end: (handle: Connection) => handle.close(),
 	},
 	disable: {
 		drains: true,
 		goaway: false,
 		linger: Duration.millis(2000),
-		hide: false,
 		end: (handle: Connection) => handle.enabled.set(false),
 	},
 	"release after a GOAWAY": {
 		drains: true,
 		goaway: true,
 		linger: Duration.millis(0),
-		hide: false,
 		end: (handle: Connection) => handle.close(),
 	},
 	pagehide: {
 		drains: false,
 		goaway: false,
 		linger: Duration.millis(0),
-		hide: false,
 		end: (_: Connection, win: EventTarget) => win.dispatchEvent(new Event("pagehide")),
 	},
 	"pagehide during a release's drain": {
 		drains: false,
 		goaway: false,
 		linger: Duration.millis(2000),
-		hide: true,
+		hide: "pagehide",
+		end: (handle: Connection) => handle.close(),
+	},
+	freeze: {
+		drains: false,
+		goaway: false,
+		linger: Duration.millis(0),
+		end: (_: Connection, _win: EventTarget, doc: EventTarget) => doc.dispatchEvent(new Event("freeze")),
+	},
+	"freeze during a release's drain": {
+		drains: false,
+		goaway: false,
+		linger: Duration.millis(2000),
+		hide: "freeze",
 		end: (handle: Connection) => handle.close(),
 	},
 };
 
 for (const [name, teardown] of Object.entries(teardowns)) {
 	test(`teardown by ${name} ${teardown.drains ? "drains" : "aborts"} the session`, async () => {
-		const previousWindow = globalThis.window;
-		const previousDocument = globalThis.document;
-		const win = new EventTarget();
-		const doc = Object.assign(new EventTarget(), { hidden: false });
-		Object.assign(globalThis, { window: win, document: doc });
+		const { win, doc } = stubPage();
 		// The linger and close deadline pass only when the test advances them, so the held FIN
 		// can't race the deadline.
 		using clock = manual();
@@ -922,9 +942,10 @@ for (const [name, teardown] of Object.entries(teardowns)) {
 			last.finish();
 			producer.finish();
 			producer.close();
-			teardown.end(handle, win);
+			teardown.end(handle, win, doc);
 			await clock.advance(teardown.linger);
-			if (teardown.hide) win.dispatchEvent(new Event("pagehide"));
+			if (teardown.hide === "pagehide") win.dispatchEvent(new Event("pagehide"));
+			else if (teardown.hide === "freeze") doc.dispatchEvent(new Event("freeze"));
 
 			if (teardown.drains) {
 				expect(await (await track.nextGroup())?.readFrame().then(frameText)).toBe("last");
@@ -943,7 +964,6 @@ for (const [name, teardown] of Object.entries(teardowns)) {
 			resetShared();
 			for (const dial of dials) (await dial.server).abort();
 			broadcast.close();
-			Object.assign(globalThis, { window: previousWindow, document: previousDocument });
 		}
 	});
 }
@@ -952,18 +972,18 @@ for (const [name, teardown] of Object.entries(teardowns)) {
 // active session at a time, so the closing one must give it up for the replacement to dial.
 // The page going away mid-drain aborts it too, since nothing would run to finish it.
 const drainEnds = {
-	"the close deadline": (clock: Manual, _: EventTarget) => clock.advance(Duration.millis(1000)),
-	pagehide: async (_: Manual, win: EventTarget) => {
+	"the close deadline": (clock: Manual, _win: EventTarget, _doc: EventTarget) => clock.advance(Duration.millis(1000)),
+	pagehide: async (_: Manual, win: EventTarget, _doc: EventTarget) => {
 		win.dispatchEvent(new Event("pagehide"));
+	},
+	freeze: async (_: Manual, _win: EventTarget, doc: EventTarget) => {
+		doc.dispatchEvent(new Event("freeze"));
 	},
 };
 
 for (const [name, drainEnd] of Object.entries(drainEnds)) {
 	test(`a URL change connects the replacement while the old session drains until ${name}`, async () => {
-		const previousWindow = globalThis.window;
-		const previousDocument = globalThis.document;
-		const win = new EventTarget();
-		Object.assign(globalThis, { window: win, document: Object.assign(new EventTarget(), { hidden: false }) });
+		const { win, doc } = stubPage();
 		using clock = manual();
 		const dials: { server: Promise<Session>; closed: boolean }[] = [];
 		const stub = function StubWebTransport(dialed: string | URL) {
@@ -1002,7 +1022,7 @@ for (const [name, drainEnd] of Object.entries(drainEnds)) {
 			expect(reload.error.peek()).toBeUndefined();
 			expect(dials[0]?.closed).toBe(false);
 
-			await drainEnd(clock, win);
+			await drainEnd(clock, win, doc);
 			await waitUntil(() => dials[0]?.closed === true);
 		} finally {
 			track.close();
@@ -1013,7 +1033,6 @@ for (const [name, drainEnd] of Object.entries(drainEnds)) {
 			producer.close();
 			broadcast.close();
 			origin.close();
-			Object.assign(globalThis, { window: previousWindow, document: previousDocument });
 		}
 	});
 }
@@ -1926,5 +1945,530 @@ test("a WebSocket win survives the session ending for an immediate redial", asyn
 		for (const server of servers) (await server.catch(() => undefined))?.abort();
 		globalThis.WebTransport = originalWebTransport;
 		(globalThis as { WebSocketStream?: unknown }).WebSocketStream = originalStream;
+	}
+});
+
+test("freeze suspends until visible and preserves established state across resume", async () => {
+	const { doc } = stubPage();
+	using clock = manual();
+	const url = new URL("https://example.com/");
+	const dials = new Signal(0);
+	const servers: Promise<Session>[] = [];
+	const closed: boolean[] = [];
+
+	stubTransport(function StubWebTransport() {
+		const index = dials.peek();
+		dials.update((n) => n + 1);
+		// Fail the first redial after resume to prove #establishedHref survived suspend.
+		if (index === 1) {
+			const refused = Promise.reject(new Error("transient radio wakeup failure"));
+			refused.catch(() => {});
+			return { ready: refused, closed: refused, close() {} };
+		}
+		const pair = createMockTransportPair(Lite.ALPN_06);
+		const pos = closed.length;
+		closed.push(false);
+		void pair.client.closed.then(() => {
+			closed[pos] = true;
+		});
+		servers.push(accept(pair.server, url));
+		return pair.client;
+	});
+	spyOn(console, "warn").mockImplementation(() => {});
+
+	const reload = new Reload({
+		enabled: true,
+		url,
+		websocket: { enabled: false },
+		backoff: { initial: Duration.millis(100), multiplier: 1, max: Duration.millis(100), timeout: null },
+	});
+	try {
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		expect(dials.peek()).toBe(1);
+
+		// Freezing a hidden tab aborts the active session and stays suspended.
+		doc.hidden = true;
+		doc.dispatchEvent(new Event("freeze"));
+		await clock.drive(waitFor(reload.established, (session) => session === undefined));
+		await waitUntil(() => closed[0] === true);
+		expect(reload.status.peek()).toBe("disconnected");
+
+		// Page Lifecycle `resume` transitions frozen -> hidden (`doc.hidden === true`), so it
+		// must not redial while the tab is still in the background.
+		doc.dispatchEvent(new Event("resume"));
+		await clock.advance(Duration.millis(500));
+		expect(dials.peek()).toBe(1);
+		expect(reload.status.peek()).toBe("disconnected");
+
+		// Becoming visible resumes dialing; the transient failure retries instead of giving up.
+		doc.hidden = false;
+		doc.dispatchEvent(new Event("visibilitychange"));
+		await clock.drive(waitFor(dials, (n) => n >= 2));
+		await clock.advance(Duration.millis(200));
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		expect(dials.peek()).toBe(3);
+		expect(reload.error.peek()).toBeUndefined();
+	} finally {
+		reload.close();
+		for (const server of servers) (await server.catch(() => undefined))?.abort();
+	}
+});
+
+test("resume when already visible reconnects immediately", async () => {
+	const { doc } = stubPage();
+	using clock = manual();
+	const url = new URL("https://example.com/");
+	const dials = new Signal(0);
+	const servers: Promise<Session>[] = [];
+
+	stubTransport(function StubWebTransport() {
+		dials.update((n) => n + 1);
+		const pair = createMockTransportPair(Lite.ALPN_06);
+		servers.push(accept(pair.server, url));
+		return pair.client;
+	});
+
+	const reload = new Reload({
+		enabled: true,
+		url,
+		websocket: { enabled: false },
+		backoff: { initial: Duration.millis(1000), multiplier: 1, max: Duration.millis(1000), timeout: null },
+	});
+	try {
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		expect(dials.peek()).toBe(1);
+
+		doc.dispatchEvent(new Event("freeze"));
+		await clock.drive(waitFor(reload.established, (session) => session === undefined));
+
+		// `doc.hidden` is false, so `resume` clears suspension without waiting for `visibilitychange`.
+		doc.dispatchEvent(new Event("resume"));
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		expect(dials.peek()).toBe(2);
+	} finally {
+		reload.close();
+		for (const server of servers) (await server.catch(() => undefined))?.abort();
+	}
+});
+
+test("give-up survives freeze, resume, visibilitychange, and online", async () => {
+	const { win, doc } = stubPage();
+	using clock = manual();
+	const url = new URL("https://example.com/");
+	let attempts = 0;
+
+	stubTransport(function StubWebTransport() {
+		attempts++;
+		const pair = createMockTransportPair(Lite.ALPN_06);
+		pair.server.close({ closeCode: SessionCode.Unauthorized, reason: "unauthorized" });
+		return pair.client;
+	});
+	spyOn(console, "warn").mockImplementation(() => {});
+
+	const reload = new Reload({
+		enabled: true,
+		url,
+		websocket: { enabled: false },
+		backoff: { initial: Duration.millis(10), multiplier: 1, max: Duration.millis(10), timeout: null },
+	});
+	try {
+		const err = await clock.drive(waitFor(reload.error, (error) => error !== undefined));
+		const givenUp = attempts;
+
+		doc.hidden = true;
+		doc.dispatchEvent(new Event("freeze"));
+		await settle();
+		doc.dispatchEvent(new Event("resume"));
+		await settle();
+		doc.hidden = false;
+		doc.dispatchEvent(new Event("visibilitychange"));
+		await settle();
+		doc.dispatchEvent(new Event("resume"));
+		await settle();
+		win.dispatchEvent(new Event("online"));
+		await clock.advance(Duration.millis(100));
+
+		expect(attempts).toBe(givenUp);
+		expect(reload.error.peek()).toBe(err);
+		expect(reload.closed.peek()).toBeUndefined();
+	} finally {
+		reload.close();
+	}
+});
+
+test("online wakes a connection waiting in backoff and resets the escalated delay", async () => {
+	const { win } = stubPage();
+	using clock = manual();
+	const url = new URL("https://example.com/");
+	const dials = new Signal(0);
+	const servers: Promise<Session>[] = [];
+	let fail = false;
+
+	stubTransport(function StubWebTransport() {
+		dials.update((n) => n + 1);
+		if (fail) {
+			const refused = Promise.reject(new Error("offline"));
+			refused.catch(() => {});
+			return { ready: refused, closed: refused, close() {} };
+		}
+		const pair = createMockTransportPair(Lite.ALPN_06);
+		servers.push(accept(pair.server, url));
+		return pair.client;
+	});
+	spyOn(console, "warn").mockImplementation(() => {});
+
+	const reload = new Reload({
+		enabled: true,
+		url,
+		websocket: { enabled: false },
+		backoff: {
+			initial: Duration.millis(1000),
+			multiplier: 4,
+			max: Duration.millis(16_000),
+			healthy: Duration.millis(1000),
+			timeout: null,
+		},
+	});
+	try {
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		await clock.advance(Duration.millis(1000));
+
+		// Drop the healthy session and fail twice so the backoff escalates to 16s (wait >= 8s).
+		fail = true;
+		(await servers[0])?.abort();
+		await clock.drive(waitFor(reload.established, (session) => session === undefined));
+		// Advance past the 1s and 4s backoffs so dial 2 and dial 3 both fail.
+		await clock.advance(Duration.millis(1000));
+		await clock.drive(waitFor(dials, (n) => n >= 2));
+		await clock.advance(Duration.millis(4000));
+		await clock.drive(waitFor(dials, (n) => n >= 3));
+		await settle();
+		expect(dials.peek()).toBe(3);
+
+		// Still waiting in the 8-16s backoff after 10ms.
+		await clock.advance(Duration.millis(10));
+		expect(dials.peek()).toBe(3);
+
+		// `online` wakes the backoff immediately without waiting out 8-16s.
+		win.dispatchEvent(new Event("online"));
+		await clock.drive(waitFor(dials, (n) => n >= 4));
+		await settle();
+
+		// Dial 4 also failed, but `online` reset the escalated delay back to `initial` (<= 1000ms),
+		// so dial 5 starts within 1000ms rather than 8-16s.
+		fail = false;
+		await clock.advance(Duration.millis(1000));
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		expect(dials.peek()).toBe(5);
+	} finally {
+		reload.close();
+		for (const server of servers) (await server.catch(() => undefined))?.abort();
+	}
+});
+
+test("online does not disturb a live session, suspended loop, or expired retry window", async () => {
+	const { win, doc } = stubPage();
+	using clock = manual();
+	const url = new URL("https://example.com/");
+	const dials = new Signal(0);
+	const servers: Promise<Session>[] = [];
+	let fail = false;
+
+	stubTransport(function StubWebTransport() {
+		dials.update((n) => n + 1);
+		if (fail) {
+			const refused = Promise.reject(new Error("offline"));
+			refused.catch(() => {});
+			return { ready: refused, closed: refused, close() {} };
+		}
+		const pair = createMockTransportPair(Lite.ALPN_06);
+		servers.push(accept(pair.server, url));
+		return pair.client;
+	});
+	spyOn(console, "warn").mockImplementation(() => {});
+
+	const reload = new Reload({
+		enabled: true,
+		url,
+		websocket: { enabled: false },
+		backoff: {
+			initial: Duration.millis(20_000),
+			multiplier: 2,
+			max: Duration.millis(20_000),
+			healthy: Duration.millis(1000),
+			timeout: Duration.millis(6000),
+		},
+	});
+	try {
+		const first = await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		await clock.advance(Duration.millis(1000));
+
+		// Online while connected leaves the live session untouched.
+		win.dispatchEvent(new Event("online"));
+		await settle();
+		expect(dials.peek()).toBe(1);
+		expect(reload.established.peek()).toBe(first);
+
+		// Online while suspended does not redial.
+		doc.hidden = true;
+		doc.dispatchEvent(new Event("freeze"));
+		await clock.drive(waitFor(reload.established, (session) => session === undefined));
+		win.dispatchEvent(new Event("online"));
+		await clock.advance(Duration.millis(100));
+		expect(dials.peek()).toBe(1);
+
+		// Resume and reconnect, then drop so the 6s timeout window starts.
+		doc.hidden = false;
+		doc.dispatchEvent(new Event("visibilitychange"));
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		await clock.advance(Duration.millis(1000));
+		expect(dials.peek()).toBe(2);
+
+		fail = true;
+		(await servers[1])?.abort();
+		await clock.drive(waitFor(reload.established, (session) => session === undefined));
+
+		// Online before the 6s deadline wakes and dials even if the backoff wait reached the deadline.
+		await clock.advance(Duration.millis(1000));
+		win.dispatchEvent(new Event("online"));
+		await clock.drive(waitFor(dials, (n) => n >= 3));
+
+		// Advancing past the 6s deadline gives up; a subsequent `online` does not redial.
+		await clock.advance(Duration.millis(6000));
+		await clock.drive(waitFor(reload.error, (error) => error !== undefined));
+		const afterGiveUp = dials.peek();
+		win.dispatchEvent(new Event("online"));
+		await clock.advance(Duration.millis(1000));
+		expect(dials.peek()).toBe(afterGiveUp);
+	} finally {
+		reload.close();
+		for (const server of servers) (await server.catch(() => undefined))?.abort();
+	}
+});
+
+test("visibilitychange wakes a pending backoff without disturbing a live session", async () => {
+	const { doc } = stubPage();
+	using clock = manual();
+	const url = new URL("https://example.com/");
+	const dials = new Signal(0);
+	const servers: Promise<Session>[] = [];
+
+	stubTransport(function StubWebTransport() {
+		dials.update((n) => n + 1);
+		const pair = createMockTransportPair(Lite.ALPN_06);
+		servers.push(accept(pair.server, url));
+		return pair.client;
+	});
+	spyOn(console, "warn").mockImplementation(() => {});
+
+	const reload = new Reload({
+		enabled: true,
+		url,
+		websocket: { enabled: false },
+		backoff: {
+			initial: Duration.millis(10_000),
+			multiplier: 1,
+			max: Duration.millis(10_000),
+			healthy: Duration.millis(1000),
+			timeout: null,
+		},
+	});
+	try {
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		await clock.advance(Duration.millis(1000));
+
+		// Drop while backgrounded (not frozen): enters a 5-10s backoff.
+		doc.hidden = true;
+		doc.dispatchEvent(new Event("visibilitychange"));
+		(await servers[0])?.abort();
+		await clock.drive(waitFor(reload.established, (session) => session === undefined));
+		await clock.advance(Duration.millis(10));
+		expect(dials.peek()).toBe(1);
+
+		// Returning to visible wakes the pending retry promptly.
+		doc.hidden = false;
+		doc.dispatchEvent(new Event("visibilitychange"));
+		const second = await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		expect(dials.peek()).toBe(2);
+
+		// Another visibilitychange while connected does not disturb the live session.
+		doc.dispatchEvent(new Event("visibilitychange"));
+		await settle();
+		expect(dials.peek()).toBe(2);
+		expect(reload.established.peek()).toBe(second);
+	} finally {
+		reload.close();
+		for (const server of servers) (await server.catch(() => undefined))?.abort();
+	}
+});
+
+test("close removes all browser lifecycle and online listeners", () => {
+	const { win, doc } = stubPage();
+	const registered: { target: string; type: string; signal: AbortSignal | undefined }[] = [];
+	const record = (name: string, target: EventTarget) => {
+		const add = target.addEventListener.bind(target);
+		target.addEventListener = ((
+			type: string,
+			listener: EventListenerOrEventListenerObject,
+			options?: boolean | AddEventListenerOptions,
+		) => {
+			registered.push({
+				target: name,
+				type,
+				signal: typeof options === "object" ? options?.signal : undefined,
+			});
+			add(type, listener, options);
+		}) as typeof target.addEventListener;
+	};
+	record("window", win);
+	record("document", doc);
+
+	const reload = new Reload({ enabled: false });
+	const byTarget = (name: string) => registered.filter((r) => r.target === name).map((r) => r.type);
+	expect(byTarget("window")).toEqual(expect.arrayContaining(["pagehide", "pageshow", "unload", "online"]));
+	expect(byTarget("document")).toEqual(expect.arrayContaining(["freeze", "resume", "visibilitychange"]));
+	expect(registered.every((r) => r.signal !== undefined && !r.signal.aborted)).toBe(true);
+
+	reload.close();
+	expect(registered.every((r) => r.signal?.aborted === true)).toBe(true);
+});
+
+test("visibilitychange restarts an in-flight dial that ran while hidden without disturbing a foreground dial", async () => {
+	const { doc } = stubPage();
+	using clock = manual();
+	const url = new URL("https://example.com/");
+	const dials = new Signal(0);
+	let aborts = 0;
+	const servers: Promise<Session>[] = [];
+	let hang = true;
+
+	stubTransport(function StubWebTransport() {
+		dials.update((n) => n + 1);
+		if (hang) {
+			return {
+				ready: new Promise<void>(() => {}),
+				closed: new Promise<void>(() => {}),
+				close() {
+					aborts++;
+				},
+			};
+		}
+		const pair = createMockTransportPair(Lite.ALPN_06);
+		servers.push(accept(pair.server, url));
+		return pair.client;
+	});
+
+	const reload = new Reload({
+		enabled: true,
+		url,
+		websocket: { enabled: false },
+		backoff: { initial: Duration.millis(100), multiplier: 1, max: Duration.millis(100), timeout: null },
+	});
+	try {
+		await clock.drive(waitFor(dials, (n) => n === 1));
+		await settle();
+
+		// A visible dial that never went to the background is left alone on visibilitychange.
+		doc.dispatchEvent(new Event("visibilitychange"));
+		await settle();
+		expect(dials.peek()).toBe(1);
+		expect(aborts).toBe(0);
+
+		// Once that in-flight dial goes through hidden -> visible, it is aborted and restarted.
+		doc.hidden = true;
+		doc.dispatchEvent(new Event("visibilitychange"));
+		hang = false;
+		doc.hidden = false;
+		doc.dispatchEvent(new Event("visibilitychange"));
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		expect(aborts).toBe(1);
+		expect(dials.peek()).toBe(2);
+
+		// A dial that starts while hidden (e.g. during Android Doze) also restarts on return.
+		await clock.advance(Duration.millis(1000));
+		doc.hidden = true;
+		doc.dispatchEvent(new Event("visibilitychange"));
+		hang = true;
+		(await servers[0])?.abort();
+		await clock.drive(waitFor(reload.established, (session) => session === undefined));
+		await clock.advance(Duration.millis(200));
+		await clock.drive(waitFor(dials, (n) => n === 3));
+
+		hang = false;
+		doc.hidden = false;
+		doc.dispatchEvent(new Event("visibilitychange"));
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		expect(aborts).toBe(2);
+		expect(dials.peek()).toBe(4);
+	} finally {
+		reload.close();
+		for (const server of servers) (await server.catch(() => undefined))?.abort();
+	}
+});
+
+test("online restarts a hanging in-flight dial within the retry window and respects the deadline", async () => {
+	const { win } = stubPage();
+	using clock = manual();
+	const url = new URL("https://example.com/");
+	const dials = new Signal(0);
+	let aborts = 0;
+	const servers: Promise<Session>[] = [];
+	let hang = false;
+
+	stubTransport(function StubWebTransport() {
+		dials.update((n) => n + 1);
+		if (hang) {
+			return {
+				ready: new Promise<void>(() => {}),
+				closed: new Promise<void>(() => {}),
+				close() {
+					aborts++;
+				},
+			};
+		}
+		const pair = createMockTransportPair(Lite.ALPN_06);
+		servers.push(accept(pair.server, url));
+		return pair.client;
+	});
+	spyOn(console, "warn").mockImplementation(() => {});
+
+	const reload = new Reload({
+		enabled: true,
+		url,
+		websocket: { enabled: false },
+		backoff: {
+			initial: Duration.millis(100),
+			multiplier: 1,
+			max: Duration.millis(100),
+			healthy: Duration.millis(1000),
+			timeout: Duration.millis(5000),
+		},
+	});
+	try {
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		await clock.advance(Duration.millis(1000));
+
+		// Drop the healthy session; attempt 2 hangs on a blackholed socket.
+		hang = true;
+		(await servers[0])?.abort();
+		await clock.drive(waitFor(reload.established, (session) => session === undefined));
+		await clock.advance(Duration.millis(200));
+		await clock.drive(waitFor(dials, (n) => n === 2));
+
+		// Online before the 5s retry deadline aborts the hanging dial and starts attempt 3.
+		await clock.advance(Duration.millis(100));
+		win.dispatchEvent(new Event("online"));
+		await clock.drive(waitFor(dials, (n) => n === 3));
+		expect(aborts).toBe(1);
+
+		// Once past the 5s retry deadline, online does not start another dial.
+		await clock.advance(Duration.millis(5000));
+		const afterDeadline = dials.peek();
+		win.dispatchEvent(new Event("online"));
+		await settle();
+		expect(dials.peek()).toBe(afterDeadline);
+	} finally {
+		reload.close();
+		for (const server of servers) (await server.catch(() => undefined))?.abort();
 	}
 });
