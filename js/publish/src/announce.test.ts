@@ -6,6 +6,7 @@ import { Effect, Signal } from "@moq/signals";
 import * as Announce from "./announce.ts";
 import { Broadcast } from "./broadcast.ts";
 import type { AnnounceMode, SourceType } from "./element.ts";
+import type { State } from "./source/types.ts";
 
 const flush = () => new Promise<void>((resolve) => queueMicrotask(resolve));
 async function settle(times = 5): Promise<void> {
@@ -26,6 +27,7 @@ function setup(initial: SourceType = "camera") {
 	const announcing = new Signal(false);
 	const connected = new Signal(true);
 	const source = new Signal<SourceType | undefined>(initial);
+	const camera = new Signal<State>({ kind: "prompting" });
 	const mode = new Signal<AnnounceMode>("source");
 	const broadcast = new Broadcast({
 		enabled: connected,
@@ -42,6 +44,8 @@ function setup(initial: SourceType = "camera") {
 	const audio = { ...track(), rendition: broadcast.audio("audio") };
 
 	Announce.run(effect, announcing, {
+		camera,
+		onCameraError: () => source.set(undefined),
 		mode,
 		source: effect.computed((effect) => (effect.get(connected) ? effect.get(source) : undefined)),
 		video,
@@ -50,6 +54,7 @@ function setup(initial: SourceType = "camera") {
 
 	return {
 		announcing,
+		camera,
 		connected,
 		source,
 		mode,
@@ -299,3 +304,30 @@ test.each(["screen", "file"] as const)("switching from %s to camera waits for th
 	await settle();
 	expect(env.announcing.peek()).toBe(true);
 });
+
+test.each(["source", "always"] as const)(
+	"camera failure in %s mode only clears the initial selection",
+	async (mode) => {
+		using env = setup();
+		env.mode.set(mode);
+		const failure = {
+			kind: "ended",
+			reason: "error",
+			error: new DOMException("missing", "NotFoundError"),
+		} as const;
+		await settle();
+		env.camera.set(failure);
+		await settle();
+		expect(env.source.peek()).toBeUndefined();
+		expect(env.announcing.peek()).toBe(mode === "always");
+
+		env.camera.set({ kind: "prompting" });
+		env.source.set("camera");
+		await start(env);
+		env.video.source.set(undefined);
+		env.camera.set(failure);
+		await settle();
+		expect(env.source.peek()).toBe("camera");
+		expect(env.announcing.peek()).toBe(true);
+	},
+);

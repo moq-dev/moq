@@ -1,5 +1,6 @@
 import type { Effect, Getter, Signal } from "@moq/signals";
 import type { AnnounceMode, SourceType } from "./element.ts";
+import type { State } from "./source/types.ts";
 
 // One captured track, as the announce gate sees it.
 interface Track {
@@ -13,6 +14,8 @@ export interface Props {
 	mode: Getter<AnnounceMode>;
 	// The selected source while the element is connected; it stays set across capture gaps.
 	source: Getter<SourceType | File | undefined>;
+	camera: Getter<State | undefined>;
+	onCameraError: (error: Error) => void;
 	video: Track;
 	audio: Track;
 }
@@ -40,6 +43,13 @@ export function run(effect: Effect, announcing: Signal<boolean>, props: Props): 
 		// A camera captures video and audio as one publication, so it waits for every enabled track and
 		// denying either permission can't advertise a partial broadcast.
 		const camera = source === "camera";
+		// An empty device list before permission is inconclusive. Only abandon startup when
+		// capture itself has given up. After going live, keep the camera for hot-plug recovery.
+		if (camera && videoEnabled && latched !== source) {
+			const state = effect.get(props.camera);
+			if (state?.kind === "ended" && state.reason === "error") props.onCameraError(state.error);
+		}
+
 		const ready = !camera || ((!videoEnabled || video) && (!audioEnabled || audio));
 		const live = (video || audio) && ready;
 		const active = source !== undefined && (camera || live);
@@ -48,7 +58,8 @@ export function run(effect: Effect, announcing: Signal<boolean>, props: Props): 
 
 		const announced =
 			mode === "always" || (mode === "source" && active && (latched === source || (live && settled)));
-		latched = announced ? source : undefined;
+		// "always" can advertise an empty broadcast before any camera has opened.
+		latched = announced && (live || latched === source) ? source : undefined;
 		announcing.set(announced);
 	});
 }
