@@ -24,27 +24,29 @@ function filterRenditions<T extends ReferencedRendition>(
 	return Object.fromEntries(Object.entries(renditions).filter(([, config]) => usable(config.broadcast)));
 }
 
-type Coverage = "exact" | "prefix" | undefined;
+interface Coverage {
+	covered: Getter<boolean>;
+	exact: Getter<boolean>;
+	synced: Getter<boolean>;
+}
 
 // Whether an announced route covers `path`, and whether the origin has heard every attached
 // session's initial announcements for it, until closed. Hidden routes count: a service claim
 // under a `.`-named prefix is kept out of listings, but it still covers the renditions it would
 // produce, and this is never shown to anyone.
-function watchCovered(
-	origin: Moq.Origin.Reader,
-	path: Moq.Path.Valid,
-): { covered: Getter<Coverage>; synced: Getter<boolean>; close: () => void } {
+function watchCovered(origin: Moq.Origin.Reader, path: Moq.Path.Valid): Coverage & { close: () => void } {
 	// Only the path and its ancestors can cover it, so routes beneath it (a viewer's echo, say)
 	// are neither listed nor waited on. `covering` and the check below keep a `Reader` that
 	// ignores the internal `exact` correct, if slower.
+	const covered = new Signal(false);
+	const exact = new Signal(false);
 	let announced: Moq.Announce.Consumer;
 	try {
 		announced = origin.announced(path, { hidden: true, covering: true, exact: true });
 	} catch {
 		// A path no session can ask about, such as one past the wire limits, is never covered.
-		return { covered: new Signal<Coverage>(undefined), synced: new Signal(true), close: () => {} };
+		return { covered, exact, synced: new Signal(true), close: () => {} };
 	}
-	const covered = new Signal<Coverage>(undefined);
 	const active = new Set<Moq.Path.Valid>();
 	void (async () => {
 		try {
@@ -54,14 +56,16 @@ function watchCovered(
 				if (!Path.hasPrefix(entry.prefix, path)) continue;
 				if (entry.kind === "absent") active.delete(entry.prefix);
 				else active.add(entry.prefix);
-				covered.set(active.has(path) ? "exact" : active.size ? "prefix" : undefined);
+				covered.set(active.size > 0);
+				exact.set(active.has(path));
 			}
 		} catch {
 			// The origin closed under the watch; nothing covers the path any more.
 		}
-		covered.set(undefined);
+		covered.set(false);
+		exact.set(false);
 	})();
-	return { covered, synced: announced.synced, close: () => announced.close() };
+	return { covered, exact, synced: announced.synced, close: () => announced.close() };
 }
 
 // Every section carrying a `broadcast` reference must be listed here, same as `Catalog.checkResolvable`;
@@ -297,10 +301,8 @@ export class Broadcast {
 	// its relay about the broadcasts a catalog actually references.
 	readonly #watches = new Map<
 		Moq.Path.Valid,
-		{
+		Coverage & {
 			origin: Moq.Origin.Reader;
-			covered: Getter<Coverage>;
-			synced: Getter<boolean>;
 			close: () => void;
 			users: number;
 		}
@@ -398,7 +400,10 @@ export class Broadcast {
 			// A broader claim alone says nothing about this broadcast being live.
 			connecting =
 				!effect.get(watch.synced) ||
-				(effect.get(this.in.follow) && !effect.get(this.out.active) && effect.get(watch.covered) === "exact");
+				(!effect.get(this.#resolve) &&
+					effect.get(this.in.follow) &&
+					!effect.get(this.out.active) &&
+					effect.get(watch.exact));
 		}
 		this.#out.status.set(connecting ? "connecting" : "offline");
 	}
@@ -465,11 +470,7 @@ export class Broadcast {
 	// naming it. That is how a rendition produced only on demand gets selected: its service claims
 	// a covering prefix, and nothing announces the exact path until this subscribes. `synced` tells
 	// `#runStatus` whether the broadcast's absence is known yet.
-	#watchPath(
-		effect: Effect,
-		origin: Moq.Origin.Reader,
-		path: Moq.Path.Valid,
-	): { covered: Getter<Coverage>; synced: Getter<boolean> } {
+	#watchPath(effect: Effect, origin: Moq.Origin.Reader, path: Moq.Path.Valid): Coverage {
 		let entry = this.#watches.get(path);
 		if (!entry || entry.origin !== origin) {
 			entry?.close();

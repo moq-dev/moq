@@ -328,7 +328,7 @@ impl Source {
 			true => None,
 			false => {
 				let mut following = self.origin.follow(path, None);
-				// Issue the request now: a handler answers it whether or not anyone reads yet.
+				// Ask now if discovery has settled. Otherwise the first read resumes the wait.
 				match poll_first(&mut following, &kio::Waiter::noop()) {
 					// The follower hands an identity out once, so an answer on hand is pinned now.
 					Poll::Ready(Ok(broadcast)) => {
@@ -433,9 +433,9 @@ impl Source {
 		kio::wait(|waiter| binding.poll_broadcast(waiter)).await
 	}
 
-	/// Start one broadcast request now and retain its result for repeated reads.
+	/// Start discovery now and retain the resolved broadcast for repeated reads.
 	///
-	/// Unlike [`resolve`](Self::resolve), this issues the request without awaiting or polling.
+	/// If covering sessions are still announcing, poll the binding to issue the request after sync.
 	/// A path nothing announces yet resolves once something does, and a remote or dynamic
 	/// handler may answer later. A client session that only discovers what is watched is asked
 	/// about the path while the binding waits. Until a track answers on the broadcast, a track
