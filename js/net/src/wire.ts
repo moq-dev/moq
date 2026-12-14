@@ -160,6 +160,8 @@ export interface Advertised {
 	readonly filed?: Path.Valid;
 	/** Whether it is a broadcast published here, which serves only the path it is filed at. */
 	readonly exact?: boolean;
+	/** Whether that broadcast's handle is limited to exact paths, so it claims nothing beneath its path. */
+	readonly limited?: boolean;
 	/** Its place, newest first, among the claims filed with it; unset when that is its place in its row. */
 	readonly order?: number;
 }

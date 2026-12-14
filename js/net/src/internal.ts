@@ -100,6 +100,19 @@ export function hiddenBelow(prefix: Path.Valid, path: Path.Valid): boolean {
 }
 
 /**
+ * Those of the `candidates` filed at `path` that claim `at`, a path at or beneath it: a broadcast
+ * whose handle is limited to exact paths claims nothing beneath its own.
+ */
+export function claiming<T extends Advertised>(
+	candidates: readonly T[],
+	path: Path.Valid,
+	at: Path.Valid,
+): readonly T[] {
+	if (path === at || !candidates.some((candidate) => candidate.limited)) return candidates;
+	return candidates.filter((candidate) => !candidate.limited);
+}
+
+/**
  * Where each carried route lands under the requested prefix: its suffix beneath the
  * prefix, or the empty suffix for a route above it, where the most specific such route
  * wins the way a request through the prefix would resolve. Only a candidate `shows` admits
@@ -131,7 +144,7 @@ export function presented(
 		if (!carries(covered)) continue;
 		if (Path.hasPrefix(covered, prefix)) {
 			const depth = Path.parts(covered).length;
-			candidates.forEach((candidate, order) => {
+			claiming(candidates, covered, prefix).forEach((candidate, order) => {
 				if (!shows(candidate, prefix)) return;
 				// Hold the empty suffix's place in the order the table lists its first claim.
 				if (covering.length === 0) out.set(Path.empty(), candidate);

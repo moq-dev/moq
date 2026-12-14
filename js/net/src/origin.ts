@@ -21,6 +21,7 @@ import * as Identity from "./identity.ts";
 import {
 	arrival,
 	bestOfTier,
+	claiming,
 	compareRoutes,
 	compareTie,
 	compareTier,
@@ -259,7 +260,7 @@ class Scope {
 			if (above && !Path.hasPrefix(path, this.root)) continue;
 			// A route serves the whole subtree it is filed at, so it may serve this scope when the two overlap.
 			if (!this.overlaps(path)) continue;
-			const visible = candidates;
+			const visible = above ? claiming(candidates, path, this.root) : candidates;
 			if (visible.length === 0) continue;
 			if (!above) {
 				out.set(relative, visible);
@@ -804,6 +805,7 @@ class OriginState {
 				ref: front,
 				route: this.advertisedLocal.peek().get(path) ?? WireRoute.default,
 				exact: true,
+				limited: this.created.get(path)?.limited,
 			});
 		}
 		// Stable, so equal routes keep the table's newest-first order.
@@ -3280,17 +3282,19 @@ export class Consumer implements Reader {
 					const relative = key(path);
 					if (relative === undefined) continue;
 					if (relative === Path.empty()) {
+						const claims = claiming(candidates, path, root);
+						if (claims.length === 0) continue;
 						// Hold the empty path's place in the order the snapshot lists its first claim.
-						if (atRoot.length === 0) next.set(Path.empty(), present(candidates[0]));
-						file(atRoot, path, candidates);
+						if (atRoot.length === 0) next.set(Path.empty(), present(claims[0]));
+						file(atRoot, path, claims);
 						continue;
 					}
 					// The preferred candidate wins, unless a higher epoch of its identity supersedes it.
 					const entry = firstEligible(candidates, () => true);
 					if (entry) next.set(relative, present(entry));
 				}
-				const root = best(atRoot);
-				if (root) next.set(Path.empty(), root);
+				const covering = best(atRoot);
+				if (covering) next.set(Path.empty(), covering);
 				return next;
 			},
 			at: (path) => {
@@ -3303,7 +3307,7 @@ export class Consumer implements Reader {
 				const atRoot: Filed<Candidate>[] = [];
 				for (const prefix of coveringPrefixes(root)) {
 					const candidates = snapshot.get(prefix);
-					if (candidates && seen(prefix)) file(atRoot, prefix, candidates);
+					if (candidates && seen(prefix)) file(atRoot, prefix, claiming(candidates, prefix, root));
 				}
 				return best(atRoot);
 			},

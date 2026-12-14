@@ -3978,6 +3978,46 @@ test("a broadcast from an exact scope lets paths beneath it fall through", async
 	origin.close();
 });
 
+// Mirrors the Rust `scope_exact_broadcast_leaves_a_listing_rooted_beneath_it_to_a_broader_claim`:
+// what is listed or advertised beneath such a broadcast is the claim a request there resolves to.
+test("a reader rooted beneath a broadcast from an exact scope is shown the broader claim", async () => {
+	for (const limited of [true, false]) {
+		const origin = new Producer();
+		const claim = origin.claim(Path.empty());
+		const handle = limited ? origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]) : origin;
+		for (const root of ["room/a", "room/a/b", "room/a/b/c"]) {
+			const rooted = origin.scope(Path.from(root), Path.Prefixes.all());
+			const wire = wireOf(rooted.consume());
+			const early = await announcedView(rooted, Path.empty(), { covering: true });
+			const room = handle.route(Path.from("room"));
+			await settle();
+			const late = await announcedView(rooted, Path.empty(), { covering: true });
+			const expected = [limited ? claim.identity : room.identity];
+			const listed = (view: typeof early) => [...view.peek().values()].map((route) => route.identity);
+			expect([root, limited, listed(early)]).toEqual([root, limited, expected]);
+			expect([root, limited, listed(late)]).toEqual([root, limited, expected]);
+			expect(wire.advertised.peek()?.get(Path.empty())?.[0]?.route.identity).toBe(expected[0]);
+			room.close();
+			await settle();
+		}
+		// At its own path it is still what is listed.
+		const room = handle.route(Path.from("room"));
+		await settle();
+		// Without the claim, nothing is left beneath it.
+		claim.withdraw();
+		await settle();
+		const beneath = origin.scope(Path.from("room/a"), Path.Prefixes.all());
+		const alone = await announcedView(beneath, Path.empty(), { covering: true });
+		expect([limited, alone.peek().size]).toEqual([limited, limited ? 0 : 1]);
+		expect(wireOf(beneath.consume()).advertised.peek()?.size).toBe(limited ? 0 : 1);
+		const at = wireOf(origin.scope(Path.from("room"), Path.Prefixes.all()).consume()).advertised.peek();
+		expect(at?.get(Path.empty())?.[0]?.route.identity).toBe(room.identity);
+		room.close();
+		claim.close();
+		origin.close();
+	}
+});
+
 // Mirrors the Rust `falls_through` integration tests, on the side a session serves a peer from.
 test("a peer reads past a broadcast from an exact scope through a broader claim", async () => {
 	const origin = new Producer();

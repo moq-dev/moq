@@ -11115,6 +11115,30 @@ async fn scope_exact_broadcast_lets_nested_exact_paths_fall_through() {
 	);
 }
 
+/// A listing rooted beneath such a broadcast presents the claim a request there resolves to, not
+/// the broadcast, which still shadows it when its handle has no exact paths.
+#[kio::test]
+async fn scope_exact_broadcast_leaves_a_listing_rooted_beneath_it_to_a_broader_claim() {
+	for limited in [true, false] {
+		let producer = origin(1).produce();
+		let claim = producer.claim("", RouteOptions::default()).unwrap();
+		let handle = match limited {
+			true => producer.scope_exact("", &exact_paths(&["room", "room/a/b"])).unwrap(),
+			false => producer.clone(),
+		};
+		let room = handle.route("room", RouteOptions::default()).unwrap();
+		for root in ["room/a", "room/a/b", "room/a/b/c"] {
+			let rooted = producer.consume().scope(root, &Prefixes::all()).unwrap();
+			let event = rooted.covering().routes().expect_next().await;
+			let expected = match limited {
+				true => claim.identity(),
+				false => room.identity(),
+			};
+			assert_eq!(*event.announce.route.identity(), expected, "{root}, limited {limited}");
+		}
+	}
+}
+
 /// A producer limited to exact paths publishes only at them, and a claim it makes serves only
 /// them, wherever it is filed.
 #[kio::test]

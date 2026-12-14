@@ -5611,6 +5611,33 @@ test.each([Version.DRAFT_05, Version.DRAFT_06])(
 	},
 );
 
+// A broadcast from an exact scope claims nothing beneath its own path, so a peer asking there is
+// shown the broader claim its request resolves to.
+test("a lite-07 answer beneath a broadcast from an exact scope shows the broader claim", async () => {
+	for (const [limited, asked, shown] of [
+		[true, "room/x", "claim"],
+		[true, "room", "room"],
+		[false, "room/x", "room"],
+	] as const) {
+		const origin = new OriginProducer();
+		const claim = origin.claim(Path.empty());
+		const handle = limited ? origin.scopeExact(Path.empty(), [Path.from("room")]) : origin;
+		const room = handle.route(Path.from("room"));
+		const { next, ok, close } = routedAnswer(origin, undefined, Path.from(asked));
+		try {
+			await ok();
+			const { identity } = shown === "claim" ? claim : room;
+			expect(await next()).toMatchObject({ status: "start", suffix: asked, identity });
+			expect(await next()).toEqual({ status: "synced", prefix: 0n });
+		} finally {
+			room.close();
+			claim.close();
+			close();
+			origin.close();
+		}
+	}
+});
+
 // Mirrors the Rust `a_claim_taken_over_at_one_exact_path_stays_at_the_one_beneath`.
 test("a lite-07 answer keeps a claim beneath the exact path a broadcast takes from it", async () => {
 	for (const early of [false, true]) {
