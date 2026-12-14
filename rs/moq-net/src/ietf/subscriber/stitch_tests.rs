@@ -625,16 +625,17 @@ async fn relay_passthrough_via(
 	let broadcast = origin.route("room", crate::origin::RouteOptions::default()).unwrap();
 	let track = broadcast
 		.broadcast()
-		.reserve_track("video")
-		.unwrap()
-		.stage(accepted_info(
-			&ietf::Properties {
-				timescale,
-				..Default::default()
-			},
-			ingress,
-		))
-		.commit();
+		.received_track(
+			"video",
+			accepted_info(
+				&ietf::Properties {
+					timescale,
+					..Default::default()
+				},
+				ingress,
+			),
+		)
+		.unwrap();
 	let mut h = Harness::with_timescale(Fill::Done, vec![script], timescale);
 	h.subscriber.version = ingress;
 	h.subscriber.state.lock().subscribes.get_mut(&REQUEST).unwrap().producer = Some(track.clone());

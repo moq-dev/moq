@@ -496,6 +496,12 @@ impl Producer {
 		self.state.lock().datagram_source = Some(source);
 	}
 
+	/// Simulate a subscriber committing a received track, including its relay metadata.
+	#[cfg(any(all(test, feature = "async"), feature = "_fuzz"))]
+	pub(crate) fn received_track(&self, name: &str, info: track::Info) -> Option<track::Producer> {
+		Some(self.reserve_track(name)?.stage(info).commit())
+	}
+
 	/// Reserve a track by name without finalizing its [`track::Info`], or `None` while a
 	/// live track holds the name.
 	///
