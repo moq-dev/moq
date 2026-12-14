@@ -14,6 +14,7 @@ questions to a harness. For builds and CI selection, see the
 | [QUIC interop](quic-interop/README.md) | `just test quic-interop` | kuic, as server and client, passes the QUIC Interop Runner against pinned quic-go, ngtcp2, quiche, and quinn |
 | [registry smoke](smoke/README.md) | `just test smoke` | published packages install and interoperate; see the guide for matrix selection |
 | [browser media](interop/README.md) | `just test media` | browser capture and playback deliver video and audio through publication lifecycle changes |
+| WHIP and WHEP | `just test whip-whep` | Chromium and Firefox publish fake camera video through the WebRTC gateways and decode it after a relay hop |
 | [failure drills](drill/README.md) | `just test drill` | relay and transport failures terminate or recover as expected |
 | [routing simulations](route.md) | `just test route-sweep`, `just test route-bench` | prefix resolution and forwarding after failures, discovery traffic with and without viewers, and track sharing in the warm routing prototype |
 | [mesh replay](mesh-replay/README.md) | `just test mesh-replay` | how long a mesh of real relays takes to feed every reader again and go quiet after link reopens, a crash, and a roll between the newest release and this checkout, and the control traffic each costs; the guide lists what fails a run |

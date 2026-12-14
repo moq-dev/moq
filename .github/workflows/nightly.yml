@@ -110,6 +110,11 @@ jobs:
         run: |
           nix develop --command env PLAYWRIGHT_BROWSERS_PATH="${{ runner.temp }}/playwright" bash -c "just js install frozen && bunx playwright install --with-deps chromium firefox"
           sudo apt-get install -y libpulse0
+      - name: WHIP and WHEP in Chromium and Firefox
+        run: nix develop --command env PLAYWRIGHT_BROWSERS_PATH="${{ runner.temp }}/playwright" just test whip-whep
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS: 1
       - name: Media and negative controls
         run: nix develop --command env PLAYWRIGHT_BROWSERS_PATH="${{ runner.temp }}/playwright" just test media --media-engines firefox
         env:
