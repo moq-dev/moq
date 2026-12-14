@@ -36,6 +36,17 @@ function stubTransport(stub: unknown) {
 	onTestFinished(() => (globalThis.WebTransport = realTransport));
 }
 
+// Install mock browser `window` and `document` globals for the duration of the test.
+function stubPage() {
+	const previousWindow = globalThis.window;
+	const previousDocument = globalThis.document;
+	const win = new EventTarget();
+	const doc = Object.assign(new EventTarget(), { hidden: false });
+	Object.assign(globalThis, { window: win, document: doc });
+	onTestFinished(() => Object.assign(globalThis, { window: previousWindow, document: previousDocument }));
+	return { win, doc };
+}
+
 function accept(transport: WebTransport, url: URL, props: Omit<AcceptProps, "transport" | "url"> = {}) {
 	return acceptSession({ transport, url, ...props });
 }
@@ -386,11 +397,7 @@ test("an ended auth handle gives up instead of retrying", async () => {
 });
 
 test("a page hide after give-up does not retry the failed URL", async () => {
-	const previousWindow = globalThis.window;
-	const previousDocument = globalThis.document;
-	const win = new EventTarget();
-	const doc = Object.assign(new EventTarget(), { hidden: false });
-	Object.assign(globalThis, { window: win, document: doc });
+	const { win } = stubPage();
 
 	const url = new URL("https://example.com/");
 	let attempts = 0;
@@ -429,7 +436,6 @@ test("a page hide after give-up does not retry the failed URL", async () => {
 		await waitUntil(() => attempts > givenUp);
 	} finally {
 		reload.close();
-		Object.assign(globalThis, { window: previousWindow, document: previousDocument });
 	}
 });
 
@@ -878,11 +884,7 @@ const teardowns: Record<
 
 for (const [name, teardown] of Object.entries(teardowns)) {
 	test(`teardown by ${name} ${teardown.drains ? "drains" : "aborts"} the session`, async () => {
-		const previousWindow = globalThis.window;
-		const previousDocument = globalThis.document;
-		const win = new EventTarget();
-		const doc = Object.assign(new EventTarget(), { hidden: false });
-		Object.assign(globalThis, { window: win, document: doc });
+		const { win, doc } = stubPage();
 		// The linger and close deadline pass only when the test advances them, so the held FIN
 		// can't race the deadline.
 		using clock = manual();
@@ -962,7 +964,6 @@ for (const [name, teardown] of Object.entries(teardowns)) {
 			resetShared();
 			for (const dial of dials) (await dial.server).abort();
 			broadcast.close();
-			Object.assign(globalThis, { window: previousWindow, document: previousDocument });
 		}
 	});
 }
@@ -982,11 +983,7 @@ const drainEnds = {
 
 for (const [name, drainEnd] of Object.entries(drainEnds)) {
 	test(`a URL change connects the replacement while the old session drains until ${name}`, async () => {
-		const previousWindow = globalThis.window;
-		const previousDocument = globalThis.document;
-		const win = new EventTarget();
-		const doc = Object.assign(new EventTarget(), { hidden: false });
-		Object.assign(globalThis, { window: win, document: doc });
+		const { win, doc } = stubPage();
 		using clock = manual();
 		const dials: { server: Promise<Session>; closed: boolean }[] = [];
 		const stub = function StubWebTransport(dialed: string | URL) {
@@ -1036,7 +1033,6 @@ for (const [name, drainEnd] of Object.entries(drainEnds)) {
 			producer.close();
 			broadcast.close();
 			origin.close();
-			Object.assign(globalThis, { window: previousWindow, document: previousDocument });
 		}
 	});
 }
@@ -1953,17 +1949,6 @@ test("a WebSocket session ending restores WebTransport's head start", async () =
 		(globalThis as { WebSocketStream?: unknown }).WebSocketStream = originalStream;
 	}
 });
-
-// Install mock browser `window` and `document` globals for the duration of the test.
-function stubPage(hidden = false) {
-	const previousWindow = globalThis.window;
-	const previousDocument = globalThis.document;
-	const win = new EventTarget();
-	const doc = Object.assign(new EventTarget(), { hidden });
-	Object.assign(globalThis, { window: win, document: doc });
-	onTestFinished(() => Object.assign(globalThis, { window: previousWindow, document: previousDocument }));
-	return { win, doc };
-}
 
 test("freeze suspends until visible and preserves established state across resume", async () => {
 	const { doc } = stubPage();
