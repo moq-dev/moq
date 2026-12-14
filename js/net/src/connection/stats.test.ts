@@ -4,7 +4,7 @@ import { Manual } from "@moq/clock/test";
 import { Effect } from "@moq/signals";
 import * as Ietf from "../ietf/index.ts";
 import * as Lite from "../lite/index.ts";
-import { createMockTransportPair, type MockTransport } from "../mock.ts";
+import { createMockTransportPair, type MockTransport, manual } from "../mock.ts";
 import { type AcceptProps, accept as acceptSession, type ConnectProps, connect as connectSession } from "./index.ts";
 import { Reload } from "./reload.ts";
 import { canEstimate, estimates, type TransportStats, transportStats } from "./stats.ts";
@@ -149,18 +149,19 @@ for (const kind of kinds) {
 }
 
 test("lite opens SETUP during inspection and shares its only sample", async () => {
+	using clock = manual();
 	const pair = createMockTransportPair(Lite.ALPN_06);
 	const sample = Promise.withResolvers<Awaited<ReturnType<typeof pair.client.getStats>>>();
 	const stats = spyOn(pair.client, "getStats").mockImplementation(() => sample.promise);
 	const open = spyOn(pair.client, "createUnidirectionalStream");
 	const url = new URL("https://example.com/");
 	const pending = connect(url, { transport: pair.client });
-	await yieldNow();
+	await clock.advance(Duration.ZERO);
 	const opened = open.mock.calls.length;
 	sample.resolve({ datagrams: {}, smoothedRtt: 12 });
 	const client = await pending;
 	try {
-		await yieldNow();
+		await clock.advance(Duration.ZERO);
 		expect(stats).toHaveBeenCalledTimes(1);
 		expect(opened).toBeGreaterThan(0);
 	} finally {

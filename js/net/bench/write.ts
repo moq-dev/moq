@@ -3,13 +3,15 @@ import { Group } from "../src/lite/group.ts";
 import { frameHeader } from "../src/lite/publisher.ts";
 import { DataType } from "../src/lite/stream.ts";
 import { Version } from "../src/lite/version.ts";
-import { Writer } from "../src/stream.ts";
+import { concat, Writer } from "../src/stream.ts";
 
 const version = Version.DRAFT_06;
 const group = new Group({ subscribe: 1n, key: 42n });
 const frames = 50;
 
-async function run(size: number, combined: boolean, groups: number) {
+const modes = ["split", "policy", "copy"] as const;
+
+async function run(size: number, mode: (typeof modes)[number], groups: number) {
 	const payload = new Uint8Array(size).fill(42);
 	const header = frameHeader(version, 1n, undefined, size, false, false);
 	let writes = 0;
@@ -25,13 +27,14 @@ async function run(size: number, combined: boolean, groups: number) {
 	);
 	const start = performance.now();
 	for (let i = 0; i < groups; i++) {
-		if (combined) await group.encodeStream(writer, version);
+		if (mode !== "split") await group.encodeStream(writer, version);
 		else {
 			await writer.u53(DataType.Group);
 			await group.encode(writer, version);
 		}
 		for (let j = 0; j < frames; j++) {
-			if (combined) await writer.frame(header, payload);
+			if (mode === "policy") await writer.frame(header, payload);
+			else if (mode === "copy") await writer.write(concat([header, payload]));
 			else {
 				await writer.write(header);
 				await writer.write(payload);
@@ -47,9 +50,9 @@ async function run(size: number, combined: boolean, groups: number) {
 
 for (const size of [160, 512, 1024, 2048, 4096, 8192, 16384, 65536]) {
 	for (let trial = 0; trial <= 5; trial++) {
-		for (const combined of trial % 2 ? [true, false] : [false, true]) {
-			const result = await run(size, combined, trial ? 200 : 50);
-			if (trial) console.log({ size, combined, trial, ...result, errors: 0 });
+		for (const mode of trial % 2 ? modes.toReversed() : modes) {
+			const result = await run(size, mode, trial ? 200 : 50);
+			if (trial) console.log({ size, mode, trial, ...result, errors: 0 });
 		}
 	}
 }

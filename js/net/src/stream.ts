@@ -892,7 +892,7 @@ export class Writer implements OpenStream {
 	/** Save a transport write for small frames without copying large video payloads. */
 	async frame(header: Uint8Array, payload?: Uint8Array) {
 		if (!payload?.length) return this.write(header);
-		// Above 2 KiB the copy starts costing more than a second Chrome stream write (bench/write.ts).
+		// Limit copies to audio-sized frames. Compare split and copy in bench/write.ts with a Chrome counting sink.
 		if (payload.length <= 2 * 1024) return this.write(concat([header, payload]));
 		await this.write(header);
 		await this.write(payload);

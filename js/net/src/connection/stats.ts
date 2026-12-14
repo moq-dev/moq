@@ -185,7 +185,7 @@ export function canEstimate(quic: WebTransport): boolean {
 // Stub detection can finish after the session constructor runs.
 const estimating = new WeakMap<Session, WebTransport>();
 
-/** Record whether `session`'s transport `quic` can report a send-rate estimate. @internal */
+/** Remember the transport so estimates() can check it after inspection. @internal */
 export function detect(session: Session, quic: WebTransport): void {
 	estimating.set(session, quic);
 }

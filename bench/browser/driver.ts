@@ -237,7 +237,7 @@ const report = {
 		"Copied and allocated bytes count JS-visible typed-array copies only, from a separate counted pass. Native copies (WebTransport, WebCodecs) are unavailable.",
 		"Software decode and rendering (--disable-gpu). Hardware paths are not measured.",
 		"Racing retention counts flat heap-snapshot strings holding the run's URL marker after every session closed, the pool linger passed and V8 collected. Heap growth is JSHeapUsedSize across the run and includes unrelated state V8 kept.",
-		"Racing refuses WebTransport in the page's constructor, as a blocked network fails it; the WebSocket head start still runs, so the fallback's latency matches a silent UDP drop.",
+		"Racing refuses WebTransport in the page's constructor. Only the first race waits for the head start while a WebSocket win is remembered for that host and port.",
 		"Frame delay joins publisher paint time with watcher presentation time across pages on one host clock; only the probed pass reads frame ids back.",
 	],
 	samples: [] as Row[],

@@ -573,6 +573,8 @@ export class Connection implements Session {
 			await this.#publisher.runTracks(msg, stream);
 		} else if (typ === StreamId.Probe) {
 			if (this.#version === Version.DRAFT_01 || this.#version === Version.DRAFT_02) throw unsupported("PROBE");
+			// A peer can open PROBE before inspection has ruled out a stub getStats.
+			await lines(this.#quic).initial;
 			await this.#publisher.runProbe(stream);
 		} else if (typ === StreamId.Auth) {
 			if (!hasAuth(this.#version)) throw unsupported("AUTH");

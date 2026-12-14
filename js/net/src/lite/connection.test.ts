@@ -96,6 +96,27 @@ test("a stub getStats found at setup advertises None", async () => {
 	expect(probeLevel(await inspect(rate), Version.DRAFT_05)).toBe(ProbeLevel.Report);
 });
 
+test("an early PROBE waits for stub detection before sampling", async () => {
+	using clock = manual();
+	const pair = createMockTransportPair(ALPN_04);
+	const sample = Promise.withResolvers<Awaited<ReturnType<typeof pair.client.getStats>>>();
+	spyOn(pair.client, "getStats").mockImplementation(() => sample.promise);
+	const pending = connect({ url: new URL("https://example.com/"), transport: pair.client });
+	const probe = await Stream.open(pair.server, { version: Version.DRAFT_04 });
+	await probe.writer.u53(StreamId.Probe);
+	await clock.advance(Duration.ZERO);
+	sample.resolve({ datagrams: {}, smoothedRtt: 0 });
+	const client = await pending;
+	try {
+		const done = probe.reader.done();
+		expect(await settlesWithin(done, clock)).toBe(true);
+		expect(await done).toBe(true);
+	} finally {
+		probe.close();
+		client.abort();
+	}
+});
+
 async function sendGoaway(server: WebTransport, uri: string): Promise<void> {
 	const stream = await Stream.open(server, { version: Version.DRAFT_04 });
 	await stream.writer.u53(StreamId.Goaway);
