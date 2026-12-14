@@ -6432,7 +6432,11 @@ type RootKey = (Reverse<usize>, bool, RouteOrder);
 
 impl Rooted {
 	fn key(root: &Path, entry: &RouteEntry) -> RootKey {
-		(Reverse(entry.specificity()), !entry.serves(root), route_order(root, entry))
+		(
+			Reverse(entry.specificity()),
+			!entry.serves(root),
+			route_order(root, entry),
+		)
 	}
 
 	/// File `entry`, `depth` segments deep, if live.
@@ -7275,10 +7279,7 @@ impl Below {
 		interests: 1,
 		..Self::NONE
 	};
-	const ROOT: Self = Self {
-		roots: 1,
-		..Self::NONE
-	};
+	const ROOT: Self = Self { roots: 1, ..Self::NONE };
 }
 
 impl RouteNode {
@@ -7573,13 +7574,12 @@ impl RouteTable {
 		let at = self.root.find(root.parts());
 		let rooted = at.and_then(|node| node.rooted.as_deref());
 		debug_assert!(rooted.is_some(), "no cursor registered the root {root}");
-		let best_above = (rooted.into_iter().flat_map(|rooted| &rooted.ranked)).find_map(
-			|((_, _, (_, _, Reverse(id))), depth)| {
+		let best_above =
+			(rooted.into_iter().flat_map(|rooted| &rooted.ranked)).find_map(|((_, _, (_, _, Reverse(id))), depth)| {
 				let entries = self.ancestors(root).nth(*depth)?;
 				let entry = entries.get(*id)?;
 				(visible(entries, entry) && wins(entry, self.shown(root, &entry.identity), visible)).then_some(entry)
-			},
-		);
+			});
 		// A route at the root that loses to one above, superseded or standing by, supersedes
 		// and stands for nothing the routes judged with it do not, so it ranks as if hidden.
 		let best_at = at.and_then(|node| {
@@ -7615,9 +7615,12 @@ impl RouteTable {
 		root: &Path,
 		identity: &'b Identity,
 	) -> impl Iterator<Item = (&'b Entries, &'b RouteEntry)> + Clone {
-		let filed = self.ancestors(root).any(|entries| entries.identities.contains_key(identity));
+		let filed = self
+			.ancestors(root)
+			.any(|entries| entries.identities.contains_key(identity));
 		let at = self.node(root).filter(|_| filed);
-		(self.ancestors(root).chain(at)).flat_map(move |entries| entries.of(identity).map(move |entry| (entries, entry)))
+		(self.ancestors(root).chain(at))
+			.flat_map(move |entries| entries.of(identity).map(move |entry| (entries, entry)))
 	}
 
 	/// Whether the live route `id` still covers `path`.

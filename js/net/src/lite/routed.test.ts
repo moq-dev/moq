@@ -39,7 +39,10 @@ type Op =
 	| { kind: "goaway" };
 
 const op: fc.Arbitrary<Op> = fc.oneof(
-	{ arbitrary: fc.record({ kind: fc.constant("start" as const), path: fc.nat(3), identity: fc.nat(2), claim }), weight: 3 },
+	{
+		arbitrary: fc.record({ kind: fc.constant("start" as const), path: fc.nat(3), identity: fc.nat(2), claim }),
+		weight: 3,
+	},
 	{ arbitrary: fc.record({ kind: fc.constant("change" as const), pick: fc.nat(), claim }), weight: 3 },
 	{ arbitrary: fc.record({ kind: fc.constant("end" as const), pick: fc.nat(), lost: fc.boolean() }), weight: 2 },
 	{ arbitrary: fc.record({ kind: fc.constant("goaway" as const) }), weight: 1 },
@@ -94,7 +97,8 @@ test("readers told claim by claim hold what a reader attached afterwards is told
 						const path = paths[op.path];
 						const identity = names[op.identity];
 						// A second claim of one identity at one path is the peer's protocol violation.
-						if ([...live.values()].some((claim) => claim.path === path && claim.identity === identity)) break;
+						if ([...live.values()].some((claim) => claim.path === path && claim.identity === identity))
+							break;
 						await routed.receive({ status: "start", suffix: path, identity, claim: op.claim });
 						live.set(next++, { path, identity });
 						break;

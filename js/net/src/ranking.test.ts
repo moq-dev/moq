@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import fc from "fast-check";
-import { Cost, type WireRoute } from "./hop.ts";
+import type { Cost, WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
 import { bestOfTier, coveringPrefixes, type Filed } from "./internal.ts";
 import * as Path from "./path.ts";
@@ -44,7 +44,9 @@ const op: fc.Arbitrary<Op> = fc.oneof(
 function oracle(held: Map<number, Filing>): number | undefined {
 	const filed: Filed<number>[] = [];
 	for (const prefix of prefixes) {
-		const at = [...held].filter(([, filing]) => filing.prefix === prefix).sort(([, a], [, b]) => b.arrival - a.arrival);
+		const at = [...held]
+			.filter(([, filing]) => filing.prefix === prefix)
+			.sort(([, a], [, b]) => b.arrival - a.arrival);
 		at.forEach(([key, filing], order) => {
 			filed.push({ ...filing, order, candidate: key });
 		});
@@ -75,7 +77,10 @@ test("picks what a full bestOfTier pick does through arrivals, re-prices, restar
 					}
 					case "reprice":
 						if (was && key !== undefined)
-							file(key, { ...was, route: { ...op.route, identity: was.route.identity, epoch: was.route.epoch } });
+							file(key, {
+								...was,
+								route: { ...op.route, identity: was.route.identity, epoch: was.route.epoch },
+							});
 						break;
 					case "restart":
 						if (was && key !== undefined)
@@ -86,7 +91,8 @@ test("picks what a full bestOfTier pick does through arrivals, re-prices, restar
 							});
 						break;
 					case "drain":
-						if (was && key !== undefined) file(key, { ...was, route: { ...was.route, draining: !was.route.draining } });
+						if (was && key !== undefined)
+							file(key, { ...was, route: { ...was.route, draining: !was.route.draining } });
 						break;
 					case "end":
 						if (key !== undefined) {
