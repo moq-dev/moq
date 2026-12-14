@@ -18,6 +18,12 @@ class CastTest(unittest.TestCase):
 fn id(cid: &TUID) { let _ = cid[0] as u8; }
 fn bytes(chars: &[c_char]) { chars.iter().map(|&c| c as u8); }
 fn raw(c: std::ffi::c_char) { let _ = c as i8; }
+fn cuda(ctx: &CudaContext) { let actual = ctx.uuid()?; actual.bytes.map(|b| b as u8); }
+fn vst(info: &PClassInfo) { let _ = info.name[0] as u8; }
+fn alias(c: char8) { let _ = c as i8; }
+fn local(cid: &TUID) { let byte = cid[1]; let _ = byte as u8; }
+fn widened(c: c_char) { let _ = i32::from(c) as u8; }
+fn length(chars: &[c_char]) { chars.iter().position(|&c| c == 0).map_or(0, |len| len as u8); }
 fn unrelated(c: usize) { let _ = c as u8; }
 fn portable(c: c_char) { let _ = c.to_ne_bytes()[0]; } // c as u8
 """)
@@ -31,7 +37,7 @@ fn portable(c: c_char) { let _ = c.to_ne_bytes()[0]; } // c as u8
             self.assertEqual(check("moq-net").returncode, 0)
             result = check("moq-audio")
             self.assertEqual(result.returncode, 1)
-            self.assertEqual([line.split(":")[1] for line in result.stderr.splitlines()], ["1", "2", "3"])
+            self.assertEqual([line.split(":")[1] for line in result.stderr.splitlines()], [str(n) for n in range(1, 8)])
 
 
 if __name__ == "__main__":
