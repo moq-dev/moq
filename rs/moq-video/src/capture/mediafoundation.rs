@@ -18,8 +18,8 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 	CR_SUCCESS, MAX_DEVICE_ID_LEN,
 };
 use windows::Win32::Devices::Properties::{
-	DEVPKEY_Device_BusReportedDeviceDesc, DEVPKEY_Device_FriendlyName, DEVPKEY_Device_InstanceId, DEVPROP_TYPE_STRING,
-	DEVPROPTYPE,
+	DEVPKEY_Device_BusReportedDeviceDesc, DEVPKEY_Device_DeviceDesc, DEVPKEY_Device_FriendlyName,
+	DEVPKEY_Device_InstanceId, DEVPROP_TYPE_STRING, DEVPROPTYPE,
 };
 use windows::Win32::Foundation::E_ACCESSDENIED;
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
@@ -121,7 +121,9 @@ fn select_native(reader: &IMFSourceReader, config: &Config) -> Result<(), Error>
 	}
 	let request = mode::Request {
 		size: crate::Size::new(mode::DEFAULT_WIDTH, mode::DEFAULT_HEIGHT),
-		framerate: config.framerate,
+		// USB cameras may advertise low-rate uncompressed modes before
+		// MJPEG at the same size. Prefer 30 fps without forcing resampling.
+		framerate: Some(config.framerate.unwrap_or(crate::FrameRate::integer(30))),
 	};
 	let (native, _) = mode::nearest(modes, request, |(_, candidate)| *candidate)
 		.ok_or_else(|| Error::SourceUnavailable("no usable native camera mode".into()))?;
@@ -465,9 +467,9 @@ fn enumerate_sources() -> Result<Vec<SourceInfo>, Error> {
 		let mf_name = unsafe { allocated_string(&activate, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME) }.unwrap_or_default();
 		let id = unsafe { allocated_string(&activate, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK) }
 			.unwrap_or_else(|_| i.to_string());
-		let name = if generic(&mf_name) { device_name(&id) } else { None }.unwrap_or_else(|| {
+		let name = device_name(&id, &mf_name).unwrap_or_else(|| {
 			if mf_name.trim().is_empty() {
-				format!("Camera {}", i + 1)
+				format!("camera {i}")
 			} else {
 				mf_name.clone()
 			}
@@ -501,13 +503,9 @@ unsafe fn allocated_string(activate: &IMFActivate, key: &GUID) -> Result<String,
 	Ok(name)
 }
 
-fn generic(name: &str) -> bool {
-	name.trim().is_empty() || name.trim().eq_ignore_ascii_case("USB Video Device")
-}
-
 /// USB class drivers may give every camera the same label. Resolve the MF
 /// symbolic link to its device node and prefer its friendly name, then the USB product string.
-fn device_name(id: &str) -> Option<String> {
+fn device_name(id: &str, mf_name: &str) -> Option<String> {
 	let mut instance = [0u16; MAX_DEVICE_ID_LEN as usize];
 	let mut len = std::mem::size_of_val(&instance) as u32;
 	let mut kind = DEVPROPTYPE::default();
@@ -530,19 +528,30 @@ fn device_name(id: &str) -> Option<String> {
 		{
 			return None;
 		}
-		for key in [DEVPKEY_Device_FriendlyName, DEVPKEY_Device_BusReportedDeviceDesc] {
-			let mut name = [0u16; 256];
-			len = std::mem::size_of_val(&name) as u32;
-			if CM_Get_DevNode_PropertyW(node, &key, &mut kind, Some(name.as_mut_ptr().cast()), &mut len, 0)
-				== CR_SUCCESS
-				&& kind == DEVPROP_TYPE_STRING
-			{
-				let name = String::from_utf16_lossy(name.split(|v| *v == 0).next()?);
-				if !generic(&name) {
-					return Some(name);
-				}
-			}
-		}
 	}
-	None
+	let property = |key: &windows::Win32::Foundation::DEVPROPKEY| {
+		let mut name = [0u16; 256];
+		let mut len = std::mem::size_of_val(&name) as u32;
+		let mut kind = DEVPROPTYPE::default();
+		// SAFETY: the UTF-16 buffer is writable for len bytes.
+		if unsafe { CM_Get_DevNode_PropertyW(node, key, &mut kind, Some(name.as_mut_ptr().cast()), &mut len, 0) }
+			!= CR_SUCCESS
+			|| kind != DEVPROP_TYPE_STRING
+		{
+			return None;
+		}
+		let name = String::from_utf16_lossy(name.split(|v| *v == 0).next()?);
+		(!name.trim().is_empty()).then_some(name)
+	};
+	// The driver's generic description is localized by its INF.
+	let description = property(&DEVPKEY_Device_DeviceDesc);
+	let generic = |name: &str| {
+		name.trim().is_empty() || name.eq_ignore_ascii_case("USB Video Device") || description.as_deref() == Some(name)
+	};
+	if !generic(mf_name) {
+		return None;
+	}
+	property(&DEVPKEY_Device_FriendlyName)
+		.filter(|name| !generic(name))
+		.or_else(|| property(&DEVPKEY_Device_BusReportedDeviceDesc))
 }
