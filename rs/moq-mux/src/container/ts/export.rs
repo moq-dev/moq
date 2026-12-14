@@ -423,7 +423,7 @@ struct Track {
 	/// The receiver's buffers for an audio or verbatim track; video's come from [`Timing`].
 	buffer: Option<Buffer>,
 	/// The tables lead a multiplex rate, so the schedule times each packet exactly ([`Self::fit`]).
-	padded: bool,
+	led_rate: Option<u64>,
 	/// The audio frames muxed into a PES that has yet to go out.
 	pack: Option<Pack>,
 	/// The last frame's decode time, its jitter buffer key ([`Self::release_key`]) and the PES
@@ -487,7 +487,7 @@ impl Track {
 			keyframe: None,
 			timing: Timing::default(),
 			buffer: None,
-			padded: false,
+			led_rate: None,
 			pack: None,
 			released: None,
 			decode_floor: Floor::At(0),
@@ -757,7 +757,7 @@ impl Track {
 	/// frame's decode; a PES filling B whole could only go out within one frame of it. Padded, the
 	/// schedule times each packet and sends it in that frame.
 	fn fit(&self, len: usize, frame: u128) -> (usize, u128) {
-		let behind = match self.padded {
+		let behind = match self.led_rate.is_some() {
 			true => 0,
 			false => (2 * PCR_INTERVAL + self.drain()).as_nanos() / frame.max(1),
 		};
@@ -854,7 +854,22 @@ impl Track {
 			&& pending.arrived > at
 		{
 			let slots = (pending.arrived - at).as_nanos().div_ceil(PCR_INTERVAL.as_nanos());
-			let back = (PCR_INTERVAL * u32::try_from(slots).unwrap_or(u32::MAX)).min(ahead);
+			// The due slot itself is still open. At a fractional rate a slot
+			// can carry a partial packet more than the average (the PCR can ride
+			// the first packet). Reserve every earlier slot the frame must use
+			// even at that phase, or let jitter discard it as late.
+			let reserve = self.led_rate.map_or(Duration::ZERO, |rate| {
+				let header = if matches!(self.kind, Kind::Aac { .. }) {
+					adts::MIN_HEADER_LEN
+				} else {
+					0
+				};
+				let bytes = frame.payload.len() + header + PES_PREFIX_LEN + PES_OPTIONAL_LEN;
+				let packets = bytes.div_ceil(schedule::PAYLOAD) as u64;
+				let needed = (packets - 1).saturating_mul(schedule::PACKET) / rate;
+				PCR_INTERVAL * u32::try_from(needed).unwrap_or(u32::MAX)
+			});
+			let back = (PCR_INTERVAL * u32::try_from(slots).unwrap_or(u32::MAX)).min(ahead.saturating_sub(reserve));
 			key = Timestamp::try_from(
 				release
 					.checked_add(back)
@@ -1707,7 +1722,7 @@ where
 	/// track's PESs for it ([`Track::fit`]). Returns whether it changed.
 	fn lead_rate(&mut self, rate: Option<u64>) -> bool {
 		for track in self.tracks.values_mut() {
-			track.padded = rate.is_some();
+			track.led_rate = rate;
 		}
 		std::mem::replace(&mut self.led_rate, rate) != rate
 	}
@@ -2942,7 +2957,7 @@ where
 		let mut newest = None;
 		for (name, track) in self.program.tracks.iter_mut() {
 			// A new track packs for the rate the tables lead, as the others do.
-			track.padded = self.program.led_rate.is_some();
+			track.led_rate = self.program.led_rate;
 			if let Some(buffer) = track
 				.buffer
 				.as_mut()

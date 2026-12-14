@@ -13517,3 +13517,47 @@ async fn unpadded_mp2_keeps_within_its_decoder_buffer() {
 	}
 	assert!(peak <= B, "B peaked at {peak} of its {B} bytes");
 }
+
+/// At four packets a slot an 800-byte AAC frame needs at least two slots.
+/// A backlog arriving in its last slot loses that frame, not the whole export.
+#[tokio::test(start_paused = true)]
+async fn audio_too_late_to_fit_does_not_stop_a_padded_export() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+	let mut audio = aac_rendition(&mut broadcast, &mut catalog, "a.aac");
+	let mut export = open_export(crate::source::announced(&consumer).await, Duration::from_millis(500))
+		.await
+		.unwrap()
+		.with_mux_rate(4 * super::schedule::PACKET)
+		.unwrap();
+	let start = kio::clock::now();
+	let mut out = Vec::new();
+	for ms in (0..=2000).step_by(20) {
+		let arrival = if ms >= 1000 { ms.max(1590) } else { ms };
+		let until = start.saturating_add(Duration::from_millis(arrival));
+		while let Ok(next) = kio::clock::timeout_at(until, export.next()).await {
+			out.push(next.unwrap().unwrap());
+		}
+		if ms == 1000 {
+			audio
+				.write(Frame {
+					decode: None,
+					timestamp: Timestamp::from_millis(60_005 + ms).unwrap(),
+					duration: None,
+					payload: Bytes::from(vec![0x21; 800]),
+					keyframe: true,
+				})
+				.unwrap();
+			audio.cut(None).unwrap();
+		} else {
+			write_aac(&mut audio, ms);
+		}
+		out.extend(poll_frames(&mut export));
+	}
+	assert!(export.dropped() > 0);
+	let _finished = audio.finish().unwrap();
+	catalog.finish().unwrap();
+	out.extend(drain_frames(&mut export).await);
+	assert_eq!(access_units(&out), 101 - export.dropped() as usize);
+}
