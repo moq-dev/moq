@@ -229,8 +229,8 @@ reads every bucket's tracks; scope by bucket with an aggregating reader instead.
 
 A relay with [`roots`](/bin/relay/config#stats) on also gives each root its own
 stats, readable with a grant on that root alone. A session scoped to a root reads
-them at the same `<prefix>/node/<node>` paths, relative to its root, carrying the
-same tracks:
+them at the same `<prefix>/node/<node>` paths, relative to its root. Only the
+node broadcast carries session outcomes. Each root reports counters for
 
 - traffic on the broadcast paths at or under the root, named relative to it, and
 - the sessions and HTTP requests scoped to the root or to a root beneath it.
@@ -251,17 +251,17 @@ publish there, and the top-level node broadcast is the empty root's.
 
 Traffic is split by **tier**, an arbitrary label (a billing class, a region)
 the relay takes from the auth grant, or from `--cluster-tier` for links it
-dials and LAN peers it admits. The default tier's label is empty. Every track
-but a bucket's comes in two encodings:
+dials and LAN peers it admits. The default tier's label is empty.
 
 | Track | Frame keyed by | Entry |
 | --- | --- | --- |
 | `totals.json` | tier | [Totals](#totals) for the whole node |
 | `[<bucket>/]bucket.<epoch>.json` | | [Bucket](#bucket): one bucket's totals, paths, and labels, every tier |
 | `[<label>/]presence.json` | tier | [Presence](#presence): sessions under one stats label |
+| `[<label>/]outcomes.json` | one event | [Session outcomes](#session-outcomes) on the node broadcast |
 | `[<path>/]prefix.json` | tier | [Prefix](#prefix) traffic under one broadcast prefix |
 
-Every track uses the one [encoding](#encoding). `totals.json` always exists.
+`totals.json` always exists.
 
 ### Bucket tracks
 
@@ -299,12 +299,26 @@ for any stats label (`presence.json` for the empty label). The relay answers
 with the label's current sessions and counts from there, holding a label with
 no sessions open at `{}`, and stops producing it once the last subscriber
 leaves. A prefix track works the same way for any broadcast prefix: ask for
-`<path>/prefix.json` (`prefix.json` for the empty prefix). Any other name is
-refused.
+`<path>/prefix.json` (`prefix.json` for the empty prefix).
+
+### Session outcomes
+
+Subscribe to `<label>/outcomes.json` on the node broadcast (`outcomes.json`
+for the empty label) to diagnose a refusal or dropped session as it happens.
+Each record gives the Unix time in milliseconds, the reason, and the requested
+path and transport. A failed session also gives its duration in milliseconds.
+A logical link spanning several dials or an embedder without request metadata
+can have a null endpoint. LAN membership paths appear as `/.cluster`.
+The relay excludes queries and peer addresses.
+
+While subscribed, a label gets up to 32 individual records per publish
+interval. A summary at the interval's end counts additional refusals and
+failures by kind. The cumulative counters include both. A clean close emits
+nothing.
 
 ## Frames
 
-Every frame is a JSON object mapping a key to an entry, except a
+Each counter frame maps keys to entries, except a
 [bucket](#bucket) track's. A track with no entries holds `{}`.
 
 The producer drains its counters every interval (one second by default) and
@@ -314,7 +328,7 @@ bucket track is unlisted; the bucket may return later as a new track instance. A
 frame too large to cache (32 MB) ends its track with a `FRAME_TOO_LARGE` error,
 measured by its uncompressed size, since a reader inflates the whole group.
 
-Every stats track is time-keyed in milliseconds: a group's number is the
+Every counter track is time-keyed in milliseconds: a group's number is the
 wall-clock time, in milliseconds since the MoQ epoch, of the publish that opened
 it, and its first frame (frame 0) is the full snapshot. Publishes are scheduled
 at least an interval apart, even after a late one, so a track opens at most one
@@ -657,7 +671,12 @@ defaults a missing field to zero, so it can read an older relay.
 
 ## Encoding
 
-Every stats track is a [moq-json](/lib/rs/moq-json) snapshot track that sets
+Outcome tracks use the [moq-json](/lib/rs/moq-json) stream codec. Each
+nonempty publish interval opens a separate compressed group keyed by its
+start in MoQ milliseconds. Read groups in ascending order and decode each
+frame independently. A late join can replay cached records. Use `at` to filter older events.
+
+Each counter track is a snapshot track that sets
 the track's [compressed](/concept/compression) flag, so a session
 that can signal compression carries it DEFLATEd and every other reads an
 inflated copy. Stats frames change little between ticks, so the deltas and

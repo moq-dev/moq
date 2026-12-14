@@ -1,0 +1,39 @@
+[
+	{
+		"type": "refused",
+		"at": 1800000000000,
+		"reason": "forbidden",
+		"endpoint": {
+			"path": "/live",
+			"transport": "quic"
+		}
+	},
+	{
+		"type": "failed",
+		"at": 1800000000250,
+		"reason": "idle_timeout",
+		"endpoint": {
+			"path": "/live",
+			"transport": "quic"
+		},
+		"duration_ms": 250
+	},
+	{
+		"type": "summary",
+		"at": 1800000001000,
+		"refused": {
+			"refused": 0,
+			"unavailable": 0,
+			"request": 0,
+			"forbidden": 9968,
+			"membership": 0,
+			"expired": 0
+		},
+		"failed": {
+			"idle_timeout": 0,
+			"transport": 0,
+			"application": 0,
+			"expired": 0
+		}
+	}
+]
