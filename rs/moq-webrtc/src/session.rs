@@ -887,9 +887,7 @@ pub fn rtc_config_with_codecs(codecs: &[str0m::format::Codec]) -> str0m::RtcConf
 pub(crate) fn rtc_config() -> str0m::RtcConfig {
 	str0m::RtcConfig::new()
 		.set_crypto_provider(Arc::new(rind_str0m::default_provider()))
-		// str0m's default today, pinned so a release that turns on DTLS 1.3 or
-		// version auto-selection changes the wire only when MoQ opts in.
-		.set_dtls_version(str0m::config::DtlsVersion::Dtls12)
+		.set_dtls_version(str0m::config::DtlsVersion::Auto)
 }
 
 /// Build a codec-restricted [`Rtc`] for the client egress path (which lets
