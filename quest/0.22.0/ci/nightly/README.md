@@ -62,8 +62,9 @@ This README's own work, after the children:
   bench targets, OBS, OBS TSan, kuic and ngtcp2, and session_lite fuzzing.
   [December 7](https://github.com/moq-dev/moq/actions/runs/47910128023) passed Relay session benchmarks and Rust
   supplemental benchmarks. No scheduled run from December 6 through 13 passed all eight together.
-  On [December 13](https://github.com/moq-dev/moq/actions/runs/49172158894), Rust benchmark tests and all 33 fuzz
-  jobs passed, eight benchmark jobs and all five quic-interop peers failed, and OBS had
+  On [December 13](https://github.com/moq-dev/moq/actions/runs/49172158894), Rust benchmark tests
+  (including `benchmark_receive_windows`) and all 33 fuzz jobs passed. Eight benchmark jobs and all five
+  quic-interop peers failed. This check leaves their triage to this epic. OBS had
   [moved out of this repository](https://github.com/moq-dev/moq/pull/11347).
 - Recheck the first scheduled results on `main` after
   [moq-dev/moq#10386](https://github.com/moq-dev/moq/pull/10386) merged:
