@@ -59,7 +59,7 @@ rand = { workspace = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 serde_with = { workspace = true, optional = true }
-smallvec = { version = "1.15", features = ["union"] }
+smallvec = { version = "1.15", features = ["const_new", "union"] }
 tempfile = { workspace = true, optional = true }
 # The host timers, and the runtime handle that keeps a paused runtime's clock on its own origin.
 tokio = { workspace = true, features = ["rt", "time"], optional = true }

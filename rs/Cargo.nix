@@ -15445,7 +15445,10 @@ rec {
           {
             name = "smallvec";
             packageId = "smallvec";
-            features = [ "union" ];
+            features = [
+              "const_new"
+              "union"
+            ];
           }
           {
             name = "tempfile";
