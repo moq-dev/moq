@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
+import { Path } from "@moq/net";
 import * as z from "zod/mini";
 import { u53 } from "./integers.ts";
 import type { RelativeBroadcast } from "./path.ts";
 import {
 	checkRenditions,
+	checkResolvable,
 	DuplicateRendition,
 	encode,
 	type Root,
@@ -404,11 +406,16 @@ test("MPEG-TS rejects reserved and out-of-range PIDs", () => {
 
 const mpegtsCases = (await Bun.file(
 	new URL("../../../../rs/moq-mux/src/container/ts/test_data/catalog.json", import.meta.url),
-).json()) as { valid: boolean; catalog: unknown }[];
+).json()) as { valid: boolean; base?: string; catalog: unknown }[];
 
 test("MPEG-TS catalog validation agrees with moq-mux", () => {
-	for (const { valid, catalog } of mpegtsCases) {
-		expect(RootSchema.safeParse(catalog).success).toBe(valid);
+	for (const { valid, base, catalog } of mpegtsCases) {
+		if (base) {
+			const parsed = RootSchema.parse(catalog);
+			const resolve = () => checkResolvable(parsed, Path.from(base));
+			if (valid) expect(resolve).not.toThrow();
+			else expect(resolve).toThrow();
+		} else expect(RootSchema.safeParse(catalog).success).toBe(valid);
 	}
 });
 

@@ -197,19 +197,28 @@ impl Mpegts {
 
 	/// Check the full snapshot before selecting a track or assigning PIDs, including
 	/// snapshots supplied directly by a catalog stream without a JSON round trip.
-	pub(super) fn validate_catalog<E>(&self, catalog: &hang::Catalog<E>) -> Result<()> {
+	pub(super) fn validate_catalog<E>(&self, catalog: &hang::Catalog<E>, base: &moq_net::Path) -> Result<()> {
 		self.validate()?;
+		let undecoded = |name: &str| {
+			self.tracks
+				.get(name)
+				.is_some_and(|track| track.verbatim.is_some() || track.pes_packet.is_some())
+		};
 		let check = |id: &str, config: &dyn Reference| -> Result<()> {
-			if config.broadcast().is_some_and(|path| !path.is_empty()) {
+			// Export indexes both media and undecoded streams by ID.
+			ensure!(
+				!undecoded(id),
+				"mpegts track '{id}' is also described as a media rendition"
+			);
+			if config
+				.broadcast()
+				.is_some_and(|path| base.try_resolve(path).as_ref() != Some(base))
+			{
 				return Ok(());
 			}
 			let name = config.track(id);
 			ensure!(
-				!self.passthrough.as_ref().is_some_and(|pass| pass.track == name)
-					&& !self
-						.tracks
-						.get(name)
-						.is_some_and(|track| track.verbatim.is_some() || track.pes_packet.is_some()),
+				self.passthrough.as_ref().is_none_or(|pass| pass.track != name) && !undecoded(name),
 				"mpegts track '{name}' is also described as a media rendition"
 			);
 			Ok(())

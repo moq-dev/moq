@@ -13526,7 +13526,13 @@ fn mpegts_catalog_rejects_invalid_pids_before_assignment() {
 	for pid in [0, 8191, 8192] {
 		let mut catalog = hang::Catalog::<tscat::Ext>::default();
 		catalog.ext.mpegts.tracks.insert("data".into(), tscat::Track::new(pid));
-		assert!(catalog.ext.mpegts.validate_catalog(&catalog).is_err());
+		assert!(
+			catalog
+				.ext
+				.mpegts
+				.validate_catalog(&catalog, &moq_net::Path::new("a/pub").unwrap())
+				.is_err()
+		);
 	}
 }
 
@@ -13554,7 +13560,8 @@ fn mpegts_catalog_matches_hang_validation() {
 	let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("test_data/catalog.json")).unwrap();
 	for case in cases {
 		let catalog = serde_json::from_value::<hang::Catalog<tscat::Ext>>(case["catalog"].clone());
-		let valid = catalog.is_ok_and(|catalog| catalog.ext.mpegts.validate_catalog(&catalog).is_ok());
+		let base = moq_net::Path::new(case["base"].as_str().unwrap_or("a/pub")).unwrap();
+		let valid = catalog.is_ok_and(|catalog| catalog.ext.mpegts.validate_catalog(&catalog, &base).is_ok());
 		assert_eq!(valid, case["valid"], "{case}");
 	}
 }

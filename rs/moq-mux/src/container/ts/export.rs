@@ -2591,7 +2591,7 @@ where
 			"catalog MPEG-TS multiplex rate {catalog_rate} b/s exceeds {} b/s with export framing",
 			MAX_MUX_RATE - schedule::PACKET
 		);
-		mpegts.validate_catalog(&catalog)?;
+		mpegts.validate_catalog(&catalog, self.program.source.path())?;
 		self.program.source.retain_selectable(&mut catalog);
 
 		self.program.program_descriptors = mpegts.program_descriptors.clone();
@@ -2635,10 +2635,7 @@ where
 			kept
 		});
 		for pid in mpegts.si.keys() {
-			ensure!(
-				(1..0x1fff).contains(pid) && *pid != self.pmt_pid(),
-				"mpegts.si PID {pid} collides with PAT, PMT, or null"
-			);
+			ensure!(*pid != self.pmt_pid(), "mpegts.si PID {pid} collides with the PMT");
 		}
 		for (pid, tables) in mpegts.si.iter() {
 			for (table_id, entry) in tables.iter() {

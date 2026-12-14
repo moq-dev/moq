@@ -739,7 +739,7 @@ impl Release {
 	) -> crate::Result<Option<Target>> {
 		match format {
 			CatalogFormat::Hang => {
-				catalog.ext.mpegts.validate_catalog(catalog)?;
+				catalog.ext.mpegts.validate_catalog(catalog, base)?;
 				Ok(catalog.ext.mpegts.passthrough.as_ref().map(|track| Target {
 					path: base.clone(),
 					name: track.track.clone(),

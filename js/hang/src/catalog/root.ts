@@ -82,7 +82,9 @@ const BaseSchema = z.looseObject({
  * an entry whose `version` is above {@link VERSION}; {@link skipped} reports it. A publisher writes
  * the entry versions with {@link encode}.
  */
-export const RootSchema = BaseSchema.check(z.refine(validMpegts, "invalid MPEG-TS metadata or conflicting track"));
+export const RootSchema = BaseSchema.check(
+	z.refine((root) => validMpegts(root), "invalid MPEG-TS metadata or conflicting track"),
+);
 
 /** The root catalog object: the media sections, `sync`, the data track sections, plus any app extensions. */
 export type Root = z.infer<typeof RootSchema>;
@@ -96,53 +98,60 @@ const TableId = z.string().check(
 	z.regex(/^(0|[1-9][0-9]{0,2})$/),
 	z.refine((key) => Number(key) <= 255),
 );
+// z.record skips an own "__proto__" key. Inspect every JSON member, as for rendition IDs.
+const MapSchema = z.custom<Record<string, unknown>>(
+	(value) => typeof value === "object" && value !== null && !Array.isArray(value),
+);
 const Metadata = z.object({
 	passthrough: z.optional(PassthroughTrackSchema),
 	program: z.optional(z.object({ pmtPid: PidSchema })),
-	tracks: z.optional(
-		z.record(
-			z.string(),
-			z.object({
-				pid: PidSchema,
-				verbatim: z.optional(z.looseObject({})),
-				pesPacket: z.optional(z.looseObject({})),
-			}),
-		),
-	),
-	si: z.optional(
-		z.record(
-			SiPid,
-			z.union([
-				z.record(TableId, z.object({ track: z.string() })),
-				// Published catalogs before table IDs carried inline sections.
-				z.strictObject({ sections: z.array(z.string()), interval: z.optional(z.number()) }),
-			]),
-		),
-	),
+	tracks: z.optional(MapSchema),
+	si: z.optional(MapSchema),
 });
+const StreamType = z.number().check(z.int(), z.gte(0), z.lte(255));
+const Stream = z.object({
+	pid: PidSchema,
+	verbatim: z.optional(z.object({ streamType: StreamType, framing: z.literal("section") })),
+	pesPacket: z.optional(z.object({ streamType: StreamType })),
+});
+const Table = z.object({ track: z.string() });
+// Published catalogs before table IDs carried inline sections.
+const Inline = z.strictObject({ sections: z.array(z.string()), interval: z.optional(z.number()) });
 
-function validMpegts(root: z.infer<typeof BaseSchema>): boolean {
+function validMpegts(root: z.infer<typeof BaseSchema>, base?: Moq.Path.Valid): boolean {
 	if (!root.mpegts) return true;
 	const metadata = Metadata.safeParse(root.mpegts);
 	if (!metadata.success) return false;
-	const { tracks, si } = metadata.data;
-	const passthrough = root.mpegts.passthrough?.track;
-	const names = new Set<string>();
-	if (passthrough !== undefined) {
-		names.add(passthrough);
-		for (const tables of Object.values(si ?? {})) {
-			if ("sections" in tables) continue;
-			if (Object.values(tables).some((entry) => entry.track === passthrough)) return false;
+	const { tracks, si, passthrough } = metadata.data;
+	for (const [pid, tables] of Object.entries(si ?? {})) {
+		const map = MapSchema.safeParse(tables);
+		if (!SiPid.safeParse(pid).success || !map.success) return false;
+		if (Object.hasOwn(map.data, "sections")) {
+			if (!Inline.safeParse(tables).success) return false;
+			continue;
+		}
+		for (const [key, value] of Object.entries(map.data)) {
+			const entry = Table.safeParse(value);
+			if (!TableId.safeParse(key).success || !entry.success || entry.data.track === passthrough?.track)
+				return false;
 		}
 	}
-	for (const [name, entry] of Object.entries(tracks ?? {})) {
-		if (name === passthrough || (entry.verbatim && entry.pesPacket)) return false;
-		if (entry.verbatim || entry.pesPacket) names.add(name);
+	const undecoded = new Set<string>();
+	for (const [name, value] of Object.entries(tracks ?? {})) {
+		const entry = Stream.safeParse(value);
+		if (!entry.success || name === passthrough?.track) return false;
+		const { verbatim, pesPacket } = entry.data;
+		if (verbatim && pesPacket) return false;
+		if (verbatim || pesPacket) undecoded.add(name);
 	}
-	if (!names.size) return true;
+	if (!undecoded.size && !passthrough) return true;
 	for (const section of [root.video, root.audio, root.text]) {
 		for (const [id, config] of Object.entries(section?.renditions ?? {})) {
-			if (!config.broadcast && names.has(track(config, id))) return false;
+			// Export indexes both media and undecoded streams by ID.
+			if (undecoded.has(id)) return false;
+			if (config.broadcast && (base === undefined || Path.tryResolve(base, config.broadcast) !== base)) continue;
+			const name = track(config, id);
+			if (name === passthrough?.track || undecoded.has(name)) return false;
 		}
 	}
 	return true;
@@ -263,7 +272,7 @@ export function checkRenditions(root: Root): Root {
  * Takes the parsed catalog, never this function's own output: an unknown container or projection
  * is written as its original object, which no longer reads as the parsed wrapper.
  *
- * Throws {@link DuplicateRendition}. Mirrors Rust's catalog serializer.
+ * Throws {@link DuplicateRendition} or an error for invalid MPEG-TS metadata.
  */
 export function encode(root: Root): Root {
 	checkRenditions(root);
@@ -311,6 +320,7 @@ export function checkResolvable(root: Root, base: Moq.Path.Valid): Root {
 			if (broadcast && Path.tryResolve(base, broadcast) === undefined) throw new EscapingBroadcast(broadcast);
 		}
 	}
+	if (!validMpegts(root, base)) throw new Error("invalid MPEG-TS metadata or conflicting track");
 	if (root.echo && Path.tryResolve(base, root.echo.path) === undefined) throw new EscapingBroadcast(root.echo.path);
 	return root;
 }
@@ -333,7 +343,7 @@ export type WatchConfig = {
  * need: one stays deliverable until it falls `delay` behind the live edge.
  *
  * Throws {@link UnsupportedVersion}, {@link DuplicateRendition}, or {@link EscapingBroadcast} on an
- * update that fails validation. `broadcast` references are checked against the handle's `path` and
+ * update that fails validation. Invalid MPEG-TS metadata also throws. `broadcast` references are checked against the handle's `path` and
  * yielded unresolved.
  */
 export async function* watch(broadcast: Moq.Broadcast.Consumer, config?: WatchConfig): AsyncIterable<Moq.Timed<Root>> {

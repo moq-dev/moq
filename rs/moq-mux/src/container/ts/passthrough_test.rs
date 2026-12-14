@@ -793,6 +793,20 @@ async fn a_splice_after_a_repeated_pcr_starts_a_new_group() {
 	assert!(before < after && after < before + 50_000, "{before} {after}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn first_access_point_at_a_clock_break_withdraws_random_access() {
+	let mut mux = Mux::default();
+	program(&mut mux, 0x100);
+	paced(&mut mux, 0x100, 0, 5, 0, 2);
+	mux.packet(0x100, Flags::pcr(5_000 * MS).discontinuity().random_access());
+	mux.fill(0x101, 2);
+	paced(&mut mux, 0x100, 5_040 * MS, 30, 10, 2);
+	let data = mux.bytes();
+	let imported = import(&data, data.len(), None).await.unwrap();
+	assert!(header(&imported.objects[0].payload).discontinuity);
+	assert!(!imported.section().random_access);
+}
+
 /// A break before any group has started is no group start, so the first group still waits for a
 /// random access point.
 #[tokio::test(start_paused = true)]
