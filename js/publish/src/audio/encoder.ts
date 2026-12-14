@@ -256,9 +256,9 @@ export class Encoder {
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<EncoderOutput> = this.#out;
 
-	// The encode chain currently publishing, or undefined while nothing is. The read loop pushes
-	// into this; frames that arrive while it's undefined are dropped, which the framer treats as a
-	// discontinuity and re-anchors on.
+	// Capture keeps reading during the codec probe. Until the pipeline can resample and frame
+	// the PCM, retain it at the capture rate, scoped to this source and track.
+	#pending: Backlog | undefined;
 	#pipeline: Pipeline | undefined;
 	#encoding = false;
 	// How far back retained audio is replayed (see replayBudget): the live joins' reach, and for
@@ -404,7 +404,13 @@ export class Encoder {
 				// The config rebuilds when the channel count moves, so skip anything that arrives
 				// mid-swap rather than framing it wrong.
 				const pipeline = this.#pipeline;
-				if (pipeline && pipeline.channelCount === frame.channels.length) {
+				if (!pipeline) {
+					if (!this.#pending || !this.in.enabled.peek() || this.muted.peek()) continue;
+					const samples = frame.channels[0]?.length;
+					if (!samples || frame.channels.length !== format.channelCount) continue;
+					const end = frame.timestamp.add(Duration.secs(samples / format.sampleRate));
+					this.#pending.push(frame, end, MediaClock.now());
+				} else if (pipeline.channelCount === frame.channels.length) {
 					try {
 						pipeline.push(frame);
 					} catch (error) {
@@ -477,6 +483,18 @@ export class Encoder {
 		// Publish the resolved config; undefined (no capture) drops it from the catalog.
 		effect.proxy(rendition.config, this.out.catalog);
 		effect.proxy<Report.RenditionInput | undefined>(rendition.stats, this.out.stats);
+
+		effect.run((effect) => {
+			const capture = effect.get(this.in.capture);
+			if (!capture || !effect.get(capture.out.frames) || !effect.get(rendition.track)) return;
+			const format = effect.get(capture.out.format);
+			if (!format || effect.get(this.#out.error) || effect.get(this.#failures)) return;
+			const retention = effect.get(broadcast.in.maxAge) ?? Container.MAX_AGE;
+			this.#pending = new Backlog(retention, format.sampleRate);
+			effect.cleanup(() => {
+				this.#pending = undefined;
+			});
+		});
 
 		// The pipeline outlives any one subscription: it is built as soon as capture runs and
 		// #encode reads the live producer per frame rather than subscribing to it. Rebuilding on a
@@ -890,8 +908,11 @@ export class Encoder {
 					});
 
 					owed.push({ timestamp });
-					encoder.encode(frame);
-					frame.close();
+					try {
+						encoder.encode(frame);
+					} finally {
+						frame.close();
+					}
 					contiguous = Duration.micros(stamp(end));
 					this.#next = contiguous;
 				};
@@ -966,6 +987,19 @@ export class Encoder {
 						deadline.set(backlog.deadline);
 					},
 				};
+
+				// Replay before the next read, even if capture has already ended. The normal push path
+				// still gates speech and retains codec-sized frames when there's no demand.
+				const pending = this.#pending;
+				if (pending && format.channelCount === pipeline.channelCount) {
+					pending.expire(clock(), this.#budget);
+					try {
+						for (let frame = pending.shift(); frame; frame = pending.shift()) pipeline.push(frame);
+					} catch (error) {
+						this.#abort(error);
+						return;
+					}
+				}
 
 				// A disable or a mute stops taking capture but keeps the codec and retained audio, so a
 				// subscriber still gets that history and resuming needs no reconfigure. Neither flushes:
