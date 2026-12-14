@@ -28,9 +28,10 @@ if it lands first.
 Replace the fixed package target with a before/after comparison of selected
 tests, actual rebuilt libraries and warm CPU and wall time for equivalent
 Lite and IETF edits. Check that neither engine edit selects the other's
-own tests. Include the reverse references from `model/group.rs` to
-`ietf::object::timestamp_object_id` and `model/object.rs` to `ietf::Version`
-in the plan's cycle check. Keep those internal to the lower layer.
+own tests. Check every reference to either wire engine under
+`rs/moq-net/src/model/` for cycles. These include the timestamp object ID
+helper in `group.rs` and `ietf::Version` in `group.rs`, `object.rs` and
+`track.rs`. Keep the shared pieces internal to the lower layer.
 
 ## Role
 
