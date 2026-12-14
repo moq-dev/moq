@@ -320,10 +320,9 @@ test("resolves an MSF namespace relative to its catalog broadcast", () => {
 	expect(root.video?.renditions.video?.broadcast).toBe(Path.normalizeRelative("./left"));
 });
 
-// Example 1 from draft-ietf-moq-msf-00 repeats the publisher's full namespace on every track. A
-// subscriber under a different root still reads them from the catalog's own broadcast. The example's
+// Example 1 from draft-ietf-moq-msf-00 repeats the publisher's full namespace on every track. The example's
 // truncated AV1 codec string is shortened to one the AV1 codecs parameter allows.
-test("a draft catalog repeating its own namespace plays from any root", () => {
+test("a mounted draft catalog resolves explicit namespaces from the connection root", () => {
 	const namespace = "conference.example.com/conference123/alice";
 	const catalog = Msf.decode(
 		new TextEncoder().encode(
@@ -361,12 +360,29 @@ test("a draft catalog repeating its own namespace plays from any root", () => {
 			}),
 		),
 	);
-	for (const base of [namespace, `anon/${namespace}`, "conference123/alice", "alice"]) {
+	for (const base of [namespace, "conference123/alice", "alice"]) {
 		const root = toHang(catalog, Path.from(base));
 		expect(root.video?.renditions["1080p-video"]).toBeDefined();
 		expect(root.video?.renditions["1080p-video"]?.broadcast).toBeUndefined();
 		expect(root.audio?.renditions.audio).toBeDefined();
 		expect(root.audio?.renditions.audio?.broadcast).toBeUndefined();
+	}
+	const mounted = Path.from(`anon/${namespace}`);
+	const root = toHang(catalog, mounted);
+	for (const reference of [
+		root.video?.renditions["1080p-video"]?.broadcast,
+		root.audio?.renditions.audio?.broadcast,
+	]) {
+		if (!reference) throw new Error("missing broadcast reference");
+		expect(Path.resolve(mounted, reference)).toBe(Path.from(namespace));
+	}
+});
+
+test("a shorter namespace matching the catalog tail names a separate broadcast", () => {
+	for (const namespace of ["composition", "anon"]) {
+		const base = Path.from(`${namespace}/${namespace}`);
+		const track: Msf.Track = { name: "video", packaging: "loc", role: "video", codec: "vp8", namespace };
+		expect(toHang({ tracks: [track] }, base).video?.renditions.video?.broadcast).toBe(Path.normalizeRelative("."));
 	}
 });
 
