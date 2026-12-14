@@ -308,27 +308,27 @@ fn a_partition_heals_onto_the_local_route() {
 		.await;
 
 		let _cam = publish(&local2.origin, "tenant-a/cam");
-		let local = cost_when("the local route", &local1.origin, "tenant-a/cam", |cost| cost.is_some()).await;
+		// The CDN can announce first. Wait for the direct hop before cutting it.
+		cost_when("the local route", &local1.origin, "tenant-a/cam", |cost| {
+			cost == Some(1)
+		})
+		.await;
 		let mut reader = Reader::new(&local1.origin, "tenant-a/cam").await;
 		reader.next().await;
 
 		net.link_down("local1", "local2");
-		let through_cdn = cost_when("the route through the CDN", &local1.origin, "tenant-a/cam", |cost| {
-			cost.is_some_and(|cost| Some(cost) > local)
+		cost_when("the route through the CDN", &local1.origin, "tenant-a/cam", |cost| {
+			cost == Some(20)
 		})
 		.await;
 		Reader::new(&local1.origin, "tenant-a/cam").await.next().await;
 
 		net.link_up("local1", "local2");
 		cost_when("the local route again", &local1.origin, "tenant-a/cam", |cost| {
-			cost == local
+			cost == Some(1)
 		})
 		.await;
 		Reader::new(&local1.origin, "tenant-a/cam").await.next().await;
-		assert!(
-			through_cdn > local,
-			"{through_cdn:?} through the CDN, {local:?} locally"
-		);
 	});
 }
 
