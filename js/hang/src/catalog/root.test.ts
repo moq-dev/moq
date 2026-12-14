@@ -26,14 +26,14 @@ test("base catalog preserves unknown sections", () => {
 });
 
 test("thumbnail tracks round-trip with their image size and reference", () => {
-	const small = { track: "preview.jpg", mime: "image/jpeg", width: 320, height: 180 };
+	const small = { track: "preview.jpg", mime: "image/jpeg", width: u53(320), height: u53(180) };
 	const catalog = { thumbnail: { renditions: { small: { version: 4, ...small } } } };
 	const parsed = RootSchema.parse(catalog);
 	expect(parsed.thumbnail?.renditions.small).toEqual(small);
 	expect(encode(parsed)).toEqual(catalog);
 	expect(encode({ thumbnail: { renditions: {} } })).toEqual({});
 	for (const width of [u53(0), u53(2 ** 32)]) {
-		const invalid = { ...small, width, height: u53(180) };
+		const invalid = { ...small, width };
 		expect(() => encode({ thumbnail: { renditions: { invalid } } })).toThrow();
 	}
 });
