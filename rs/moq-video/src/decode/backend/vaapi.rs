@@ -357,6 +357,7 @@ fn share(exported: Vec<ExportedFrame>) -> anyhow::Result<Vec<(u64, Surface)>> {
 mod tests {
 	use super::*;
 	use crate::decode::{Backend as DecodeBackend, Config as DecodeConfig};
+	#[cfg(feature = "openh264")]
 	use crate::encode::{Backend as EncodeBackend, Config as EncodeConfig, Encoder};
 
 	/// Real hardware only: skip on a box with no libva or no VA-API H.264 decode
@@ -408,6 +409,7 @@ mod tests {
 
 	/// A static RGBA gradient that varies in both axes, so the chroma planes have
 	/// spatial structure and a pitch or plane-split bug corrupts the picture.
+	#[cfg(feature = "openh264")]
 	fn gradient_rgba(width: u32, height: u32) -> Vec<u8> {
 		let (w, h) = (width as usize, height as usize);
 		let mut buf = vec![0u8; w * h * 4];
@@ -424,6 +426,7 @@ mod tests {
 	}
 
 	/// Mean absolute error between two equal-length planes.
+	#[cfg(feature = "openh264")]
 	fn mae(a: &[u8], b: &[u8]) -> u64 {
 		assert_eq!(a.len(), b.len());
 		a.iter().zip(b).map(|(x, y)| x.abs_diff(*y) as u64).sum::<u64>() / a.len() as u64
@@ -434,6 +437,7 @@ mod tests {
 	/// matches the input, which a plane split or stride bug would shear, and that
 	/// the timestamp rides through with its picture.
 	#[test]
+	#[cfg(feature = "openh264")]
 	fn vaapi_h264_round_trip() {
 		if !hw_available() {
 			return;
@@ -488,6 +492,7 @@ mod tests {
 	/// Needs no GPU beyond the VA-API device: this is about what a picture on the
 	/// GPU can still do for a consumer that is not on one.
 	#[test]
+	#[cfg(feature = "openh264")]
 	fn native_frames_still_answer_into_i420() {
 		if !hw_available() {
 			return;
@@ -619,6 +624,7 @@ mod tests {
 	/// that keeps only the newest picture would show every one a frame interval
 	/// behind.
 	#[test]
+	#[cfg(feature = "openh264")]
 	fn a_stream_without_b_frames_is_not_held_back() {
 		if !hw_available() {
 			return;
