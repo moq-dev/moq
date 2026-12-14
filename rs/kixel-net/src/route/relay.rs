@@ -1294,6 +1294,21 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		self.best.get(&origin).map(|best| (best.via, &best.offer))
 	}
 
+	/// Price `peer`'s link at `cost` before it answers anything, for a session that asks
+	/// before it learns what its link costs. What arrives from then on is charged `cost`.
+	pub fn price(&mut self, peer: N, cost: Metric) -> Result<(), Error> {
+		let state = self.peers.get_mut(&peer).ok_or(Error::UnknownNeighbor)?;
+		if cost == 0 && state.port.role != Role::Endpoint {
+			return Err(Error::ZeroCost);
+		}
+		debug_assert!(
+			!state.answering && state.offers.is_empty() && state.given.is_empty(),
+			"priced after the peer answered"
+		);
+		state.port.cost = cost;
+		Ok(())
+	}
+
 	/// How `peer`'s link is configured.
 	pub fn port(&self, peer: N) -> Option<Port> {
 		self.peers.get(&peer).map(|state| state.port.clone())

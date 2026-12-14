@@ -414,7 +414,14 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		)?;
 	}
 
-	let route_publish = publisher.route_publish(routing);
+	let route_publish = publisher.route_publish({
+		use super::subscriber::route_stream::Start;
+		match (routing, &our_setup.token) {
+			(true, _) => Start::Routing,
+			(false, Some(_)) => Start::Granted,
+			(false, None) => Start::Now,
+		}
+	});
 	let driver = Driver {
 		auth: Present {
 			stats: stats.clone(),

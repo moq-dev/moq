@@ -746,6 +746,12 @@ impl Stream {
 		self.node.lock().flush(&self.node);
 	}
 
+	/// Price the session's link at `cost` before the peer answers anything: see
+	/// [`relay::Router::price`].
+	pub fn price(&self, cost: Metric) -> Result<(), Error> {
+		self.node.lock().router.price(self.key, cost)
+	}
+
 	/// Edit what this node asks the peer for, which never forwards for it.
 	pub fn ask(&self, edit: relay::Edit) -> Result<(), Error> {
 		let mut state = self.node.lock();

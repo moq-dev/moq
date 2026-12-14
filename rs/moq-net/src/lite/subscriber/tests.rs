@@ -9330,7 +9330,7 @@ async fn a_widened_grant_flushes_the_claim_it_shows() {
 			origin: publish.consume(),
 			auth: auth.clone(),
 			withdrawal: Default::default(),
-			routing: false,
+			start: route_stream::Start::Now,
 		},
 	);
 	let written = || session.log.writes.lock().unwrap().len();

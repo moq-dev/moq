@@ -329,12 +329,15 @@ impl Publisher {
 impl Publisher {
 	/// What the session's route layer answers the peer from (lite-07). `routing` is
 	/// whether this side's SETUP declared a Node ID.
-	pub fn route_publish(&self, routing: bool) -> super::subscriber::route_stream::Publish {
+	pub fn route_publish(
+		&self,
+		start: super::subscriber::route_stream::Start,
+	) -> super::subscriber::route_stream::Publish {
 		super::subscriber::route_stream::Publish {
 			origin: self.shared.origin.clone(),
 			auth: self.shared.auth.clone(),
 			withdrawal: self.shared.withdrawal.clone(),
-			routing,
+			start,
 		}
 	}
 
