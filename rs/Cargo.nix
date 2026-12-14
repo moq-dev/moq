@@ -19680,7 +19680,10 @@ rec {
             name = "moq-hls";
             packageId = "moq-hls";
             usesDefaultFeatures = false;
-            features = [ "async" ];
+            features = [
+              "async"
+              "_bench"
+            ];
           }
           {
             name = "moq-json";
@@ -19749,6 +19752,7 @@ rec {
           ];
         };
         resolvedDefaultFeatures = [
+          "_bench"
           "async"
           "default"
           "server"
