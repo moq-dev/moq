@@ -550,6 +550,13 @@ impl SharedWeak {
 }
 
 impl Shared {
+	/// Credit a shed only if this delivery actually released the canonical bill.
+	pub(super) fn release(self) -> u64 {
+		Arc::into_inner(self.0)
+			.and_then(|frame| frame.bill.get().map(cache::Extra::size))
+			.unwrap_or_default()
+	}
+
 	pub(super) fn from_payload(payload: Payload) -> Self {
 		let size = payload.len();
 		Self(Arc::new(FrameContent {

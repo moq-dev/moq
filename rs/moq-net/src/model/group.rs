@@ -218,6 +218,11 @@ impl Clone for Entry {
 }
 
 impl Entry {
+	fn release(&self) -> u64 {
+		let owner = self.owner.lock().unwrap_or_else(PoisonError::into_inner).take();
+		owner.map_or(0, frame::Shared::release)
+	}
+
 	/// Where the frame sits on its copy's [`Pace`] scale: its payload, metadata, and slot,
 	/// as the live tail charges it, so a paced writer of tiny frames is bounded too.
 	fn cost(&self) -> u64 {
@@ -1324,11 +1329,13 @@ impl GroupState {
 			// the next write, which takes the track's lock first.
 			job.inflate(&stats::Meter::default());
 		}
+		let mut released = 0;
 		let mut freed = 0;
 		while self.held() < end
 			&& let Some(entry) = self.front.pop_front()
 		{
 			freed += self.unhold(&entry);
+			released += entry.release();
 		}
 		// An adopted head's slots were billed by capacity, so the emptied deque frees them.
 		if self.front.is_empty() && self.front.capacity() > 0 {
@@ -1348,11 +1355,11 @@ impl GroupState {
 			self.pace.shed(shed);
 			let heap = kio::log::Writer::<Entry>::HEAP;
 			let before = self.log.heap().max(heap);
-			self.evict_log(end as u64);
+			released += self.evict_log(end as u64);
 			freed += charged + (before - self.log.heap().max(heap)) as u64;
 		}
 		self.charge.sub(freed);
-		freed
+		freed + released
 	}
 
 	/// Whether the cache sheds what this copy's readers took before cold groups, and a reader
@@ -1438,12 +1445,14 @@ impl GroupState {
 				return 0;
 			}
 		};
+		let mut released = 0;
 		let mut freed = (warm.len() * size_of::<Entry>()) as u64;
 		for entry in &warm {
 			freed += self.unhold(entry);
+			released += entry.release();
 		}
 		self.charge.sub(freed);
-		freed
+		freed + released
 	}
 
 	/// Shed whole frames from the front below frame `end`, keeping the warm head, toward
@@ -1460,7 +1469,8 @@ impl GroupState {
 			&& size < cap
 			&& let Some(entry) = self.entry(stop)
 		{
-			let bytes = self.entry_bytes(entry);
+			// Budget for the payload even if another delivery may keep it.
+			let bytes = entry.cost() - size_of::<Entry>() as u64;
 			if bytes > debt - size {
 				break;
 			}
@@ -1521,13 +1531,14 @@ impl GroupState {
 	/// The log drops an evicted entry only once epoch reclamation runs, which reads on any
 	/// other thread can hold back, so content billed until its last holder drops would stay
 	/// billed that long, past the eviction that was meant to free it.
-	fn evict_log(&mut self, end: u64) {
+	fn evict_log(&mut self, end: u64) -> u64 {
+		let mut released = 0;
 		for index in self.log.base()..end.min(self.log.end()) {
 			let entry = self.log.get(index).expect("committed below the end");
-			let owner = entry.owner.lock().unwrap_or_else(PoisonError::into_inner).take();
-			drop(owner);
+			released += entry.release();
 		}
 		self.log.evict(end);
+		released
 	}
 
 	/// Shed the oldest committed frames until `extra` more bytes fit the live tail
@@ -1584,7 +1595,8 @@ impl GroupState {
 			&& size < cap
 			&& let Some(entry) = self.entry(end)
 		{
-			let bytes = self.entry_bytes(entry);
+			// Budget for the payload even if another delivery may keep it.
+			let bytes = entry.cost() - size_of::<Entry>() as u64;
 			if bytes > debt - size {
 				break;
 			}
@@ -2470,9 +2482,6 @@ impl Producer {
 		let log = kio::log::Writer::default();
 		let log_reader = log.reader();
 		let pace = Arc::new(Pace::default());
-		if let Some(report) = cache.report(&charge) {
-			pace.report(report);
-		}
 		let group_state = GroupState {
 			content: None,
 			log,
@@ -2503,8 +2512,8 @@ impl Producer {
 			#[cfg(feature = "async")]
 			timed_last: Mutex::new(None),
 		};
-		if group_state.reflies() {
-			group_state.charge.refly();
+		if let Some(report) = cache.report(&group_state.charge, group_state.reflies()) {
+			pace.report(report);
 		}
 		let state = kio::Producer::new(group_state);
 		let alive = Arc::new(Alive {
@@ -3783,7 +3792,11 @@ impl Handle {
 		let end = match self.alive.pace.slowest() {
 			Some(at) => at,
 			None if owed || (!held && state.offset != 0) => return 0,
-			None => state.floor_end(),
+			None => {
+				let released = state.charge.released_window();
+				let end = state.floor_end();
+				return state.shed_below(end, debt.max(released), cap.max(released));
+			}
 		};
 		state.shed_below(end, debt, cap)
 	}
@@ -3811,7 +3824,11 @@ impl Handle {
 			return 0;
 		};
 		// A copy no handler refills any more keeps it: a joiner would find frame 0 evicted.
-		match state.warm().is_empty() || !state.reflies() || state.warm_bytes() > debt {
+		match state.warm().is_empty()
+			|| !state.reflies()
+			|| state.warm_bytes() > debt
+			|| state.charge.window_over_capacity()
+		{
 			true => 0,
 			false => state.drop_warm(),
 		}

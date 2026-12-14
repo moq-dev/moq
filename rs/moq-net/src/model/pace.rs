@@ -66,8 +66,8 @@ pub(super) struct Pace {
 	parked: AtomicBool,
 	// The writer's waker: a group has one writer, so one slot, far smaller than a list.
 	writer: Mutex<Option<Waker>>,
-	// Told when the fastest reader takes a frame the copy still holds, set only while its
-	// session has a live-edge budget to shed those frames toward.
+	// Told when the fastest reader takes a frame the copy still holds, for the session
+	// live-edge budget and the pool’s unread window.
 	report: OnceLock<cache::Report>,
 	// Where each cursor of the copy reads next, and the slowest as a shed last found it.
 	readers: Mutex<Readers>,
@@ -148,6 +148,9 @@ impl Pace {
 		}
 		cursors.push(Arc::downgrade(&reading));
 		self.moved.store(true, Ordering::Relaxed);
+		if let Some(report) = self.report.get() {
+			report.update(|w| w.readers += 1);
+		}
 		Reading(reading)
 	}
 
@@ -164,6 +167,9 @@ impl Pace {
 	/// already under way, which then leaves the next to look again.
 	pub fn leave(&self, reading: &Reading) {
 		reading.0.gone.store(true, Ordering::SeqCst);
+		if let Some(report) = self.report.get() {
+			report.update(|w| w.readers -= 1);
+		}
 		self.moved.store(true, Ordering::SeqCst);
 	}
 
@@ -213,6 +219,7 @@ impl Pace {
 		if let Some(report) = self.report.get()
 			&& end > self.front.load(Ordering::SeqCst)
 		{
+			report.update(|w| w.front = w.front.max(end));
 			report.took();
 		}
 	}
@@ -281,6 +288,13 @@ impl Pace {
 	pub fn commit(&self, cost: u64) -> u64 {
 		let end = self.written() + cost;
 		self.written.store(end, Ordering::Release);
+		if let Some(report) = self.report.get() {
+			report.update(|w| {
+				// The log's first slot is already pinned in the entry overhead.
+				w.front = w.front.max(size_of::<super::group::Entry>() as u64);
+				w.written = end;
+			});
+		}
 		end
 	}
 
@@ -289,6 +303,9 @@ impl Pace {
 	pub fn shed(&self, end: u64) {
 		// SeqCst pairs with `park`, as a read does.
 		self.front.fetch_max(end, Ordering::SeqCst);
+		if let Some(report) = self.report.get() {
+			report.update(|w| w.front = w.front.max(end));
+		}
 		self.wake();
 	}
 
