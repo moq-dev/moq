@@ -844,7 +844,7 @@ struct Session {
 /// The current catalog run. Its timeline survives a return of the same identity.
 struct Run {
 	id: Option<moq_net::Identity>,
-	timeline: Arc<Timeline>,
+	timelines: Arc<Mutex<Timelines>>,
 	cancel: watch::Sender<bool>,
 }
 
@@ -931,24 +931,27 @@ impl Session {
 				// Cut over at once: the old run's readers hand their pads back without waiting for their
 				// subscriptions to end.
 				let id = broadcast.info().identity.clone();
-				let timeline = latest
+				let timelines = latest
 					.take()
 					.and_then(|run| {
 						let _ = run.cancel.send(true);
-						(id.is_some() && run.id == id).then_some(run.timeline)
+						// A cancelled follower may still be winding down. Give the next
+						// run its own map while sharing the actual segment mappings.
+						(id.is_some() && run.id == id)
+							.then(|| Arc::new(Mutex::new(run.timelines.lock().unwrap().clone())))
 					})
 					.unwrap_or_default();
 				let source = moq_mux::Source::pinned(origin.clone(), broadcast);
 				let (cancel, mut cancelled) = watch::channel(false);
 				latest = Some(Run {
 					id,
-					timeline: timeline.clone(),
+					timelines: timelines.clone(),
 					cancel,
 				});
 				let session = self.clone();
 				runs.spawn_on(
 					STREAMING.scope(self.element.clone(), async move {
-						session.follow_catalog(source, timeline, &mut cancelled).await
+						session.follow_catalog(source, timelines, &mut cancelled).await
 					}),
 					RUNTIME.handle(),
 				);
@@ -971,7 +974,7 @@ impl Session {
 	async fn follow_catalog(
 		&self,
 		source: moq_mux::Source,
-		timeline: Arc<Timeline>,
+		timelines: Arc<Mutex<Timelines>>,
 		cancel: &mut watch::Receiver<bool>,
 	) -> Result<()> {
 		let broadcast = source.broadcast();
@@ -1001,7 +1004,7 @@ impl Session {
 		let playback = Playback {
 			session: self.clone(),
 			broadcast: broadcast.clone(),
-			timeline,
+			timelines,
 			stop: stopped,
 		};
 		let mut followers: HashMap<moq_net::Path, Followed> = HashMap::new();
@@ -1184,6 +1187,12 @@ fn reconcile(
 		};
 		plans.entry(path).or_default().renditions.insert(rendition, shape);
 	}
+	playback
+		.timelines
+		.lock()
+		.unwrap()
+		.siblings
+		.retain(|path, _| plans.contains_key(path));
 	for plan in plans.values_mut() {
 		plan.disabled = disabled.clone();
 	}
@@ -1262,7 +1271,7 @@ struct Playback {
 	/// The catalog's broadcast. A sibling outlives its closed catalog until it ends.
 	broadcast: moq_net::broadcast::Consumer,
 	/// Shared by the catalog's own renditions and the first identity of each sibling.
-	timeline: Arc<Timeline>,
+	timelines: Arc<Mutex<Timelines>>,
 	/// Set once the run ends, stopping every follower.
 	stop: watch::Receiver<bool>,
 }
@@ -1550,11 +1559,11 @@ impl Follower {
 			Some(resumed) => resumed,
 			None => {
 				self.started += 1;
-				// The first identity is the one the run started alongside. A later one's
-				// timestamps share no origin with the run's.
-				let timeline = match self.started {
-					1 => self.playback.timeline.clone(),
-					_ => Arc::default(),
+				let mut timelines = self.playback.timelines.lock().unwrap();
+				let timeline = if self.path == self.playback.broadcast.info().path {
+					timelines.common.clone()
+				} else {
+					timelines.sibling(&self.path, &id)
 				};
 				(self.started, timeline)
 			}
@@ -2005,6 +2014,25 @@ impl Finished {
 			.lock()
 			.unwrap()
 			.retain(|(rendition, serial), _| keep(rendition, *serial));
+	}
+}
+
+/// A sibling starts alongside the catalog, but a replacement has its own timestamp origin.
+#[derive(Clone, Default)]
+struct Timelines {
+	common: Arc<Timeline>,
+	siblings: HashMap<moq_net::Path, (Option<moq_net::Identity>, Arc<Timeline>)>,
+}
+
+impl Timelines {
+	fn sibling(&mut self, path: &moq_net::Path, id: &Option<moq_net::Identity>) -> Arc<Timeline> {
+		let timeline = match self.siblings.get(path) {
+			None => self.common.clone(),
+			Some((previous, timeline)) if id.is_some() && previous == id => return timeline.clone(),
+			Some(_) => Arc::default(),
+		};
+		self.siblings.insert(path.clone(), (id.clone(), timeline.clone()));
+		timeline
 	}
 }
 
@@ -2659,7 +2687,7 @@ mod session_tests {
 		let playback = super::Playback {
 			session: Session::new(element.downgrade(), stopped.clone(), DEFAULT_MAX_DELAY),
 			broadcast: broadcast.consume(),
-			timeline: Arc::default(),
+			timelines: Arc::default(),
 			stop: stopped.clone(),
 		};
 		let (plan, received) = watch::channel(super::Plan::default());
@@ -4142,7 +4170,7 @@ mod session_tests {
 					shutdown,
 				},
 				broadcast: identity.clone(),
-				timeline: Arc::default(),
+				timelines: Arc::default(),
 				stop,
 			},
 			rendition,
@@ -4192,7 +4220,7 @@ mod session_tests {
 					shutdown,
 				},
 				broadcast: identity.clone(),
-				timeline: Arc::default(),
+				timelines: Arc::default(),
 				stop,
 			},
 			rendition: rendition.clone(),
@@ -4602,9 +4630,30 @@ mod session_tests {
 
 		// A replacement starts a timeline of its own, which its first frame on `first` fixes.
 		let mut old = Publisher::sibling(&origin, Default::default());
+		old.skip(Duration::from_secs(10));
 		let first = recorder.written(&mut old, 1);
 		let mut new = Publisher::sibling(&origin, Default::default());
 		assert_eq!(recorder.written(&mut new, 2), first);
+		let segment = |pad: &String| {
+			recorder.seen().into_iter().rev().find_map(|seen| match seen {
+				Seen::Segment(segmented, start) if segmented == *pad => Some(start),
+				_ => None,
+			})
+		};
+		let before = segment(&first);
+		// The catalog returns while the replacement camera keeps publishing. Its new
+		// follower must keep the camera's segment, well before the original camera's.
+		let route = room.route.as_ref().unwrap();
+		route.withdraw();
+		super::RUNTIME.block_on(async {
+			kio::clock::timeout(Duration::from_secs(10), element.imp().offline.notified())
+				.await
+				.unwrap();
+		});
+		route.announce().unwrap();
+		recorder.wait("the camera never resumed", |seen| {
+			(seen.iter().filter(|event| matches!(event, Seen::Start(_))).count() >= 2).then_some(())
+		});
 		// Media past the subscription's one second of delay makes the groups before it stale, so
 		// the joining rendition starts on a later frame than `first` did.
 		recorder.written(&mut new, 3);
@@ -4633,13 +4682,7 @@ mod session_tests {
 		}
 		let second = second.expect("the joining rendition never played");
 		stop(session);
-
-		let segment = |pad: &String| {
-			recorder.seen().into_iter().rev().find_map(|seen| match seen {
-				Seen::Segment(segmented, start) if segmented == *pad => Some(start),
-				_ => None,
-			})
-		};
+		assert_eq!(segment(&first), before, "the catalog return reset the camera");
 		assert_eq!(
 			segment(&second),
 			segment(&first),
