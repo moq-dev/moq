@@ -567,8 +567,8 @@ impl Connection {
 	}
 
 	/// Whether [`send::Stream::reset_at`] still delivers its prefix to the peer's reader: the peer
-	/// accepts RESET_STREAM_AT. Otherwise it sends a RESET_STREAM once the prefix is acknowledged,
-	/// which lets the peer discard any of it not yet read. False until the peer's parameters arrive.
+	/// accepts RESET_STREAM_AT. Otherwise it sends a plain RESET_STREAM immediately.
+	/// False until the peer's parameters arrive.
 	pub fn reset_stream_at(&self) -> bool {
 		route!(&self.inner, c => c.reset_stream_at())
 	}

@@ -516,9 +516,8 @@ impl Connection {
 	}
 
 	/// Whether [`send::Stream::reset_at`] still delivers its prefix to the peer's reader: the peer
-	/// accepts RESET_STREAM_AT, which only qmux-02 negotiates. Otherwise it sends a RESET_STREAM
-	/// behind the prefix, which lets the peer discard any of it not yet read. False until the
-	/// peer's parameters arrive.
+	/// accepts RESET_STREAM_AT, which only qmux-02 negotiates. Otherwise it sends a plain
+	/// RESET_STREAM immediately. False until the peer's parameters arrive.
 	pub fn reset_stream_at(&self) -> bool {
 		self.streams.peer_reset_stream_at()
 	}
