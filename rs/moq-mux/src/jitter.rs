@@ -825,9 +825,9 @@ impl<K: Ord, T> Acquire<K, T> {
 	/// that stalled alone has none behind it. The least of each quarter passes over a keyframe's
 	/// burst, and the jitter over a send-ahead that wanders a little; a drain moves every track,
 	/// so the steadiest shows it however short the hold. A track whose frames, held with the
-	/// `queued` bytes of its own, filled `max_bytes` is judged over the span it kept, since
+	/// queued bytes of its own, filled `max_bytes` is judged over the span it kept, since
 	/// reading stopped there. A lag that moved further behind is [`Verdict::Growth`].
-	fn judge(&self, step: Duration, now: Instant, queued: impl Fn(&K) -> usize, max_bytes: usize) -> Verdict {
+	fn judge(&self, step: Duration, now: Instant, tracks: &BTreeMap<K, Track<T>>, max_bytes: usize) -> Verdict {
 		let step = step.as_nanos() as i128;
 		let behind = |frame: &&Arrival<T>| since(self.since, frame.arrived) - frame.decode.as_nanos();
 		let moving = |late: i128, early: i128| match late > early {
@@ -860,7 +860,8 @@ impl<K: Ord, T> Acquire<K, T> {
 				}
 				let mut off = moved as f64 - (late_at - early_at).abs() as f64 * PACE;
 				let mut verdict = moving(late, early);
-				if frames.len() >= 4 {
+				let jitter = step / 16;
+				if frames.len() >= 4 && off <= jitter as f64 {
 					// Matching ends can hide a queue that grew and drained within the hold.
 					// Allow each leg its pace, but share the hold's jitter allowance.
 					let mid = frames.len() / 2;
@@ -868,7 +869,13 @@ impl<K: Ord, T> Acquire<K, T> {
 					let (third, third_at) = least(&frames[mid..frames.len() - quarter]);
 					let rise = (second - early) as f64 - (second_at - early_at).abs() as f64 * PACE;
 					let drain = (third - late) as f64 - (late_at - third_at).abs() as f64 * PACE;
-					if rise > 0.0 && drain > 0.0 && rise + drain > off {
+					// A repeating encoder cadence can show the same peak every hold.
+					// If the previous hold ended at this lag too, the queue made no progress.
+					let repeating = tracks.get(key).is_some_and(|track| {
+						let previous = since(self.since, track.arrived) - track.decode.as_nanos();
+						(late - previous).abs() <= jitter
+					});
+					if !repeating && rise > 0.0 && drain > 0.0 && rise + drain > jitter as f64 {
 						off = rise + drain;
 						verdict = Verdict::Stall;
 					}
@@ -890,7 +897,7 @@ impl<K: Ord, T> Acquire<K, T> {
 				hold if hold > 0 => step * since(frames[0].read, now).clamp(0, hold) / hold,
 				_ => step,
 			};
-			if span < owed && !sparse && held.bytes + queued(key) < max_bytes {
+			if span < owed && !sparse && held.bytes + tracks.get(key).map_or(0, |track| track.bytes) < max_bytes {
 				return Verdict::Stall;
 			}
 		}
@@ -1452,10 +1459,9 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 					&& track.generation == clock.generation
 					&& track.arrived >= acquire.since
 			});
-			let queued = |key: &K| self.tracks.get(key).map_or(0, |track| track.bytes);
 			let verdict = match fresh_on_time {
 				true => Verdict::Stall,
-				false => acquire.judge(self.step(), kio::clock::now(), queued, self.max_bytes),
+				false => acquire.judge(self.step(), kio::clock::now(), &self.tracks, self.max_bytes),
 			};
 			if verdict != Verdict::Pause || kept_sending || clock.resynced {
 				let grew = verdict == Verdict::Growth;
