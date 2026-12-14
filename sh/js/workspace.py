@@ -410,6 +410,16 @@ def run(action, plan):
     def build():
         with dist_lock():
             scripts("build", built)
+            # The dispatcher gives js-check and then js-doc a private TMPDIR. Its initially
+            # empty list records only completed builds, never units skipped by the task cache.
+            if scratch := os.environ.get("TMPDIR"):
+                record = Path(scratch) / "moq-js-built"
+                if record.is_file():
+                    if SITE in packages:
+                        built.extend(record.read_text().splitlines())
+                    else:
+                        with record.open("a") as output:
+                            output.writelines(f"{name}\n" for name in built)
             parallel(reports, check_dist, site)
 
     # Static checks and package typechecks read no dist/, so they overlap the builds and the checks

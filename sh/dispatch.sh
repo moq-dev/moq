@@ -540,7 +540,15 @@ step() {
     esac
     case "$1:$2" in
         check:js)
-            if cached; then task --only js-check --only js-doc; else run just js check-changed "$js_list"; fi
+            if cached; then
+                # Give the site only this dispatch's completed package builds. Quest passes
+                # TMPDIR through without making its unique path part of the task cache key.
+                : >"$logs/moq-js-built"
+                TMPDIR="$logs" task --only js-check
+                TMPDIR="$logs" task --only js-doc
+            else
+                run just js check-changed "$js_list"
+            fi
             ;;
         check:go | check:c | check:cpp)
             if cached; then task --only "$2"; else run just "$2" check; fi
