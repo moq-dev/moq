@@ -2,27 +2,20 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Fixture } from "./release-fixture.ts";
 
 const release = join(import.meta.dir, "release.ts");
-const clock = join(import.meta.dir, "release-clock.ts");
-
-type Manifest = {
-	dependencies?: Record<string, string>;
-	peerDependencies?: Record<string, string>;
-};
-// `misses` answers E404 to that many views before the reply, as a CDN still catching up.
-type Reply = { status?: number; output?: string; error?: string; misses?: number };
+const preload = join(import.meta.dir, "release-fixture.ts");
 
 // Run the real release entrypoint with isolated command substitutes: no registry
 // credentials, builds, or publishing escape the fixture.
-function run(options: {
-	manifest: Manifest;
-	nested?: boolean;
-	replies?: Record<string, Reply>;
-	dryRun?: boolean;
-	published?: boolean;
-	sibling?: { name: string; version: string; private?: boolean; scripts?: { release: string } };
-}) {
+function run(
+	options: Fixture & {
+		nested?: boolean;
+		dryRun?: boolean;
+		sibling?: { name: string; version: string; private?: boolean; scripts?: { release: string } };
+	},
+) {
 	const cwd = mkdtempSync(join(tmpdir(), "moq-release-"));
 	try {
 		const bin = join(cwd, "bin");
@@ -52,38 +45,9 @@ function run(options: {
 			delete manifest.workspaces;
 			writeFileSync(join(packageDir, "package.json"), JSON.stringify(manifest));
 		}
-		writeFileSync(join(cwd, "fixture.json"), JSON.stringify(options));
-		for (const tool of ["bun", "npm"]) {
-			writeFileSync(
-				join(bin, tool),
-				`#!${process.execPath}
-import { appendFileSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
-const options = JSON.parse(readFileSync("${cwd}/fixture.json", "utf8"));
-const args = process.argv.slice(2);
-appendFileSync("${cwd}/calls.jsonl", JSON.stringify(["${tool}", ...args]) + "\\n");
-if ("${tool}" === "bun") {
- mkdirSync("dist", { recursive: true });
- writeFileSync("dist/package.json", JSON.stringify(options.manifest));
-} else if ("${tool}" === "npm" && args[0] === "view") {
- if (args[1] === "@moq/fixture") { console.log(options.published ? "1.0.0" : "0.9.0"); }
- else {
- let r = options.replies?.[args[1]] ?? { status: 1, error: "E404: version not found" };
- const views = readFileSync("${cwd}/calls.jsonl", "utf8").trim().split("\\n").filter((l) => JSON.parse(l)[2] === args[1]).length;
- if (views <= (r.misses ?? 0)) r = { status: 1, error: "E404: version not found" };
- if (args.includes("--json")) {
- if (r.output) console.log(JSON.stringify(r.output.split("\\n")));
- else if (r.status) console.log(JSON.stringify({ error: { code: r.error?.startsWith("E404") ? "E404" : "ECONNRESET" } }));
-} else if (r.output) console.log(r.output);
- if (r.error) console.error(r.error);
- process.exit(r.status ?? 0);
- }
-}
-`,
-				{ mode: 0o755 },
-			);
-		}
+		writeFileSync(join(packageDir, "fixture.json"), JSON.stringify(options));
 		const result = Bun.spawnSync(
-			[process.execPath, "--preload", clock, release, ...(options.dryRun ? ["--dry-run"] : [])],
+			[process.execPath, "--preload", preload, release, ...(options.dryRun ? ["--dry-run"] : [])],
 			{
 				cwd: packageDir,
 				env: {
@@ -95,10 +59,7 @@ if ("${tool}" === "bun") {
 				stderr: "pipe",
 			},
 		);
-		const calls = readFileSync(join(cwd, "calls.jsonl"), "utf8")
-			.trim()
-			.split("\n")
-			.map((s) => JSON.parse(s) as string[]);
+		const calls: string[][] = JSON.parse(readFileSync(join(packageDir, "calls.json"), "utf8"));
 		return { code: result.exitCode, output: result.stdout.toString() + result.stderr.toString(), calls };
 	} finally {
 		rmSync(cwd, { recursive: true, force: true });
@@ -157,7 +118,7 @@ test("registry errors prevent publishing and preserve the diagnostic", () => {
 	const result = run({
 		manifest: { dependencies: { "@moq/net": "^1" } },
 		replies: {
-			"@moq/net@^1": { status: 1, error: "ECONNRESET registry unavailable" },
+			"@moq/net@^1": { error: "ECONNRESET registry unavailable" },
 		},
 	});
 	expect(result.code).not.toBe(0);
@@ -229,7 +190,7 @@ test("dry-run cannot hide a registry failure behind a local sibling", () => {
 		dryRun: true,
 		sibling: { name: "@moq/net", version: "1.0.0" },
 		manifest: { dependencies: { "@moq/net": "^1" } },
-		replies: { "@moq/net@^1": { status: 1, error: "ECONNRESET registry unavailable" } },
+		replies: { "@moq/net@^1": { error: "ECONNRESET registry unavailable" } },
 	});
 	expect(result.code).not.toBe(0);
 	expect(result.output).toContain("ECONNRESET");
