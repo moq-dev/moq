@@ -1855,6 +1855,13 @@ impl PeerIdentity {
 		Ok(depths.into_iter().map(|(hash, _)| hash).collect())
 	}
 
+	/// The leaf certificate's serial in lowercase hex without leading zeros, or "0" for zero.
+	pub fn serial(&self) -> Option<String> {
+		let leaf = self.chain.first()?;
+		let (_, cert) = x509_parser::parse_x509_certificate(leaf).ok()?;
+		Some(cert.serial.to_str_radix(16))
+	}
+
 	/// The leaf certificate's issuer, as a distinguished name.
 	pub fn issuer(&self) -> Option<String> {
 		let leaf = self.chain.first()?;

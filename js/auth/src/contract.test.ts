@@ -26,11 +26,18 @@ test("a connect request parses with every field", () => {
 			chain: ["ab".repeat(32), "cd".repeat(32)],
 			expires: 4102444800,
 			issuer: "CN=cluster",
+			serial: "abc123",
 		},
 	});
 	expect(RequestSchema.safeParse({ ...request, tls: { ...request.tls, expires: -1 } }).success).toBe(false);
 	expect(request.event).toBe("connect");
 	expect(request.tls?.name).toBe("edge0");
+	expect(request.tls?.serial).toBe("abc123");
+	const legacy = RequestSchema.parse({
+		...request,
+		tls: { name: "edge0", fingerprint: "ab".repeat(32), issuer: "CN=cluster" },
+	});
+	expect(legacy.tls?.serial).toBeUndefined();
 	expect(request.tls?.chain?.[1]).toBe("cd".repeat(32));
 	expect(request.implementation).toBe("moq-net-js/0.4.2");
 	expect(request.relay).toBe("moq-relay/0.22.0");
