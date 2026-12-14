@@ -137,6 +137,32 @@ class Versions(unittest.TestCase):
             if p.is_file() and not set(p.relative_to(self.root).parts) & {".git", ".tmp", "node_modules"}
         }
 
+    def test_sync_locks(self):
+        self.write("Cargo.toml", '[workspace]\nmembers = ["rs/*", "rs/shared/macros"]\nresolver = "2"\n')
+        self.write(
+            "rs/shared/macros/Cargo.toml",
+            '[package]\nname = "shared-macros"\nversion = "0.4.2"\npublish = false\n',
+        )
+        self.write("rs/shared/macros/src/lib.rs", "")
+        self.call("cargo", "generate-lockfile", "--offline")
+        self.write("verify/Cargo.toml", "[workspace]\n")
+        self.write(
+            "verify/Cargo.lock",
+            'version = 4\n\n[[package]]\nname = "shared-macros"\nversion = "0.4.1"\n'
+            '\n[[package]]\nname = "promoted"\nversion = "0.0.0"\n',
+        )
+        self.commit("chore: stale standalone locks")
+        bridge = "demo/bridge/Cargo.lock"
+        self.write(bridge, (self.root / bridge).read_text().replace("0.21.3", "0.21.2").replace("0.0.1", "0.0.0"))
+        expected = self.snapshot()
+        expected[bridge] = expected[bridge].replace(b"0.21.2", b"0.21.3")
+        expected["verify/Cargo.lock"] = (
+            expected["verify/Cargo.lock"].replace(b"0.4.1", b"0.4.2").replace(b"0.0.0", b"0.0.1")
+        )
+        for _ in range(2):
+            self.call(sys.executable, str(ROOT / "sh/version.py"), "--root", str(self.root), "sync-locks")
+            self.assertEqual(self.snapshot(), expected)
+
     def test_disabled_before_cut_and_invalid_marker_fails(self):
         self.assertIn("disabled", self.check().stdout)
         # Disabled enforcement does not require Cargo, the lockfiles, or packages.
