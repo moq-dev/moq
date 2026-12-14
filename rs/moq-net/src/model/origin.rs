@@ -2202,6 +2202,12 @@ struct TableCursor {
 }
 
 impl TableCursor {
+	/// A listing's allowed prefixes are rooted at or below its root. Only covering
+	/// cursors (including path lookups) can present a strict ancestor there.
+	fn ranks_above(&self) -> bool {
+		self.covering && !self.root.is_empty()
+	}
+
 	/// Whether a route at the absolute `prefix` could serve something this cursor lists: its
 	/// subtree overlaps the scope, or for a lookup, covers the root.
 	fn reaches(&self, prefix: &Path) -> bool {
@@ -7703,19 +7709,20 @@ impl RouteTable {
 				let above = (self.ancestors(root))
 					.flat_map(|entries| entries.iter().map(move |entry| (entries, entry)))
 					.filter(|(_, entry)| entry.live());
-				// The first ranked usually wins, so judge it alone. Past it,
-				// rank them all and judge in order, as the front would.
-				match above.clone().min_by_key(|(_, entry)| Rooted::key(root, entry)) {
-					None => None,
+				// A one-off request usually needs just the leader's visibility check. A
+				// registered front has already rejected it. Past a losing leader, take the
+				// linear minimum, skipping hidden and superseded routes before hashing.
+				let first = if rooted.is_none() {
+					above.clone().min_by_key(|(_, entry)| Rooted::key(root, entry))
+				} else {
+					None
+				};
+				match first {
 					Some((entries, entry)) if judge(entries, entry) => Some(entry),
-					Some(_) => {
-						let mut above: Vec<_> = above
-							.map(|(entries, entry)| (Rooted::key(root, entry), entries, entry))
-							.collect();
-						above.sort_unstable_by_key(|(key, ..)| *key);
-						(above.into_iter().skip(1))
-							.find_map(|(_, entries, entry)| judge(entries, entry).then_some(entry))
-					}
+					_ => above
+						.filter(|(entries, entry)| judge(entries, entry))
+						.map(|(_, entry)| entry)
+						.min_by_key(|entry| Rooted::key(root, entry)),
 				}
 			}
 			None => None,
@@ -8308,8 +8315,8 @@ impl OriginState {
 				let visible = |entry: &RouteEntry| cursor.visible(entry);
 				routes.best_route(&cursor.root, cursor.horizon, &HashSet::new(), visible)
 			}
-			true => routes.best_at_root(&absolute, own, visible),
-			false => (routes.node(&absolute)).and_then(|entries| entries.best(own, |entry| visible(entries, entry))),
+			true if cursor.ranks_above() => routes.best_at_root(&absolute, own, visible),
+			_ => (routes.node(&absolute)).and_then(|entries| entries.best(own, |entry| visible(entries, entry))),
 		};
 
 		// When a previously advertised pre-lite-07 transit claim is retracted solely because
@@ -8346,7 +8353,7 @@ impl OriginState {
 		}
 
 		// Before the replay, which ranks the cursor's root row from it.
-		if !cursor.lookup {
+		if cursor.ranks_above() {
 			self.routes.add_root(&cursor.root);
 		}
 
@@ -10539,7 +10546,7 @@ impl Drop for Routes {
 						state.remove_interest(&self.shared, head);
 					}
 				}
-				if !cursor.lookup {
+				if cursor.ranks_above() {
 					state.routes.remove_root(&cursor.root);
 				}
 			}

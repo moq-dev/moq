@@ -119,6 +119,23 @@ test("a reader attached by a GOAWAY listener starts with the draining winner", a
 	routed.close();
 });
 
+test("a re-price queued before GOAWAY listeners run cannot move the winner twice", async () => {
+	const { routed, goaway } = session();
+	const prefix = Path.from("a");
+	const producer = new announce.Producer();
+	const reader = producer.consume();
+	routed.attach(producer, { prefix, hidden: false, covering: true, claims: false });
+	for (const [i, cost] of [1n, 5n].entries()) {
+		await routed.receive({ status: "start", suffix: prefix, identity: names[i], claim: { ...ownClaim(0n), cost } });
+	}
+	expect((await reader.next())?.route.identity).toBe(names[0]);
+	goaway.set({} as Goaway);
+	await routed.receive({ status: "change", id: 0n, claim: { ...ownClaim(0n), cost: 2n } });
+	expect((await reader.next())?.kind).toBe("update");
+	reader.close();
+	routed.close();
+});
+
 test("readers told claim by claim hold what a reader attached afterwards is told", async () => {
 	await fc.assert(
 		fc.asyncProperty(fc.array(op, { minLength: 10, maxLength: 60 }), async (ops) => {

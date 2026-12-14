@@ -171,8 +171,8 @@ export class Routed {
 		this.#stopGrant = session.grant?.subscribe(() => this.#ask(false));
 	}
 
-	// A GOAWAY subscriber can attach a reader before the changed() waiter runs.
-	// Apply the same batch once, before replay can observe stale ordering.
+	// A subscriber can attach a reader or a queued announce can change a claim before
+	// the GOAWAY waiter runs. Drain the whole ranking before replay or mutation.
 	#drain(): void {
 		if (this.#closing || !this.#stopDrain || this.#session.goaway?.peek() === undefined) return;
 		this.#stopDrain();
@@ -377,6 +377,7 @@ export class Routed {
 
 	/** The peer finished its stream: it is leaving, its claims go, and it answers nothing more. */
 	finish(): void {
+		this.#drain();
 		this.#finished = true;
 		for (const id of [...this.#claims.keys()]) this.#end(id, true);
 		this.#release();
@@ -620,6 +621,7 @@ export class Routed {
 	 */
 	async receive(msg: AnnounceBroadcast): Promise<void> {
 		if (this.#closing || this.#finished) return;
+		this.#drain();
 		switch (msg.status) {
 			case "ok":
 				this.#ok();
