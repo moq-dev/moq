@@ -41,6 +41,13 @@ test("independent claims at one prefix coalesce per identity", async () => {
 	producer.append(start("other"));
 	expect(await routes.next()).toEqual({ ...start("room"), route: b });
 	expect(await routes.next()).toEqual(start("other"));
+
+	// A withdrawal must not inherit an unread update's place ahead of the new claim.
+	producer.append({ prefix: p("room"), kind: "update", route: b });
+	producer.append({ ...start("room"), route: a });
+	producer.append({ prefix: p("room"), kind: "end", route: b });
+	expect(await routes.next()).toEqual({ ...start("room"), route: a });
+	expect(await routes.next()).toEqual({ prefix: p("room"), kind: "end", route: b });
 });
 
 test("withdrawing an unread start cancels its sync debt", async () => {

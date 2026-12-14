@@ -225,8 +225,12 @@ export class Producer {
 		const key = this.#claims ? JSON.stringify([event.prefix, typeof identity, identity?.toString()]) : event.prefix;
 		state.queue.mutate((queue) => {
 			const pending = coalesce(queue.get(key), event);
-			if (pending) queue.set(key, pending);
-			else {
+			if (pending) {
+				// Lite-07 reports a new claim before withdrawing the old one. Don't let a
+				// queued update pull that withdrawal ahead of the replacement.
+				if (this.#claims && (pending.kind === "end" || pending.kind === "offline")) queue.delete(key);
+				queue.set(key, pending);
+			} else {
 				queue.delete(key);
 				state.cursor = queue.entries();
 				state.owed?.delete(key);
@@ -367,6 +371,7 @@ let makeConsumer: (routes: Routes) => Consumer;
 
 /**
  * The paths announced under a scope, each reported as it becomes present or absent.
+ * Changes coalesce per path. A path withdrawn before its first read produces no event.
  *
  * Created internally: obtain one from an origin or the connection's `announced(scope)`.
  *

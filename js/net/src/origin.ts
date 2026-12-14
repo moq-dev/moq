@@ -2383,7 +2383,7 @@ export class Producer implements Table {
 		return this.#reader.announced(prefix, options);
 	}
 
-	/** Every route change at or beneath `prefix`; see {@link Consumer.routes}. @internal */
+	/** Coalesced route changes at or beneath `prefix`; see {@link Consumer.routes}. @internal */
 	routes(prefix?: Path.Valid, options?: Announce.Options): announce.Routes {
 		return this.#reader.routes(prefix, options);
 	}
@@ -3149,8 +3149,8 @@ export class Consumer implements Reader {
 
 	/**
 	 * The paths announced at or beneath `prefix`, relative to the root, within this handle's
-	 * scope, each reported as it becomes present or absent: every currently advertised one
-	 * arrives first as `present`. Another identity taking a path over keeps it present;
+	 * scope. Each path first appears as `present` unless withdrawn before the reader sees it.
+	 * Another identity taking a path over keeps it present;
 	 * {@link follow} it to see the broadcast change. A local broadcast appears once it announces,
 	 * exactly as a peer sees it. Only routes at or beneath the prefix are listed, unless
 	 * `options.covering` also asks for every route whose subtree overlaps it, a broadcast
@@ -3164,7 +3164,7 @@ export class Consumer implements Reader {
 	}
 
 	/**
-	 * Every change to the routes at or beneath `prefix`, for code that forwards routes: a
+	 * Coalesced route changes at or beneath `prefix`, for code that forwards routes: a
 	 * re-price is an `update`, and another identity serving a path a `restart`. The prefix,
 	 * options and the watch are as for {@link announced}.
 	 *
