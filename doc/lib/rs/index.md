@@ -5,9 +5,8 @@ description: The reference implementation, as a set of crates on crates.io
 
 # Rust
 
-The reference implementation. Published crates are on
-[crates.io](https://crates.io/search?q=moq) with API docs on docs.rs; source
-links cover crates awaiting their first release.
+The reference implementation. Find published crates on
+[crates.io](https://crates.io/search?q=moq) and their API docs on docs.rs.
 
 Start with [moq-net](/lib/rs/moq-net) and `moq-tokio` for a connection,
 then add [hang](/lib/rs/hang) for media. To run a tool without embedding it,
@@ -41,7 +40,7 @@ missing required CPU feature before starting transport cryptography.
 | [moq-net](/lib/rs/moq-net) | The pub/sub layer: sessions, origins, broadcasts, tracks, groups, frames. Transport-agnostic. |
 | [moq-tokio](https://docs.rs/moq-tokio) | Connects and listens over QUIC, WebTransport, WebSocket, TCP, or Unix sockets (Unix only), from config or CLI flags. |
 | [qmux](https://docs.rs/qmux) | QUIC streams, datagrams, and flow control over TCP, TLS, WebSocket, and Unix sockets (Unix only), on kuic's state machine. |
-| [kuic-sock](https://github.com/moq-dev/moq/tree/main/rs/kuic-sock) | Socket binding and CPU pinning for thread-per-core listeners. |
+| [kuic-sock](https://docs.rs/kuic-sock) | Socket binding and CPU pinning for thread-per-core listeners. |
 | [moq-uring](https://docs.rs/moq-uring) | Experimental Linux io\_uring server for moq-lite. |
 | [hang](/lib/rs/hang) | The media layer: catalog, containers, ordered frame delivery. |
 | [moq-mux](/lib/rs/moq-mux) | Import and export fMP4/CMAF, MPEG-TS, Matroska, FLV, and Annex-B, and import and index regular MP4. |
@@ -57,9 +56,9 @@ missing required CPU feature before starting transport cryptography.
 | [moq-msf](https://docs.rs/moq-msf) | The IETF MSF catalog. The LOC container is `moq_mux::container::loc`. |
 | [moq-stats](https://docs.rs/moq-stats) | Publish and consume relay traffic counters as tracks. |
 | [kio](/lib/rs/kio) | The async primitives everything polls through, and one clock for time and timers on tokio and a deterministic test simulator. |
-| [moq-hls](https://docs.rs/moq-hls), [moq-rtmp](https://docs.rs/moq-rtmp), [moq-srt](https://docs.rs/moq-srt), [moq-rtsp](https://github.com/moq-dev/moq/tree/main/rs/moq-rtsp), [moq-webrtc](https://github.com/moq-dev/moq/tree/main/rs/moq-webrtc) | The [gateways](/bin/), as libraries you can embed with your own auth. |
+| [moq-hls](https://docs.rs/moq-hls), [moq-rtmp](https://docs.rs/moq-rtmp), [moq-srt](https://docs.rs/moq-srt), [moq-rtsp](https://docs.rs/moq-rtsp), [moq-webrtc](https://docs.rs/moq-webrtc) | The [gateways](/bin/), as libraries you can embed with your own auth. |
 | [moq-ffi](https://docs.rs/moq-ffi), [libmoq](/lib/c/) | The UniFFI core behind the language bindings, and the C ABI. |
-| [moq-relay](/bin/relay/), [moq-cli](/bin/cli) | The binaries, also usable as crates. |
+| [moq-relay](/bin/relay/), [moq-cli](/bin/cli) | The relay and the `moq` command. You can also [embed the relay](/bin/relay/#embed). |
 | [web-transport](https://github.com/moq-dev/web-transport) | The WebTransport traits and the browser transport, in a sibling repository. |
 
 ## Quick start

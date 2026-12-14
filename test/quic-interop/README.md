@@ -3,7 +3,7 @@
 Run `nix develop --command just test quic-interop` on Linux with Docker or
 Podman. It builds the `quic-interop` example of `moq-tokio`, an `hq-interop`
 (HTTP/0.9) file server and client on the same `quic::driver` production uses,
-packs it into the [QUIC Interop Runner](https://github.com/quic-interop/quic-interop-runner)'s
+packs it into the [QUIC Interop Runner](https://github.com/pylaterreur/quic-interop-runner)'s
 endpoint image, and runs every runner case and measurement with kuic as the
 server against itself and each peer, then as the client against each peer.
 

@@ -146,6 +146,7 @@ pub struct Client {
 }
 
 impl Client {
+	/// Offer the bare QMux versions with default session settings.
 	pub fn new() -> Self {
 		Self::default()
 	}
@@ -316,6 +317,7 @@ pub struct Server {
 }
 
 impl Server {
+	/// Accept the bare QMux versions with default session settings.
 	pub fn new() -> Self {
 		Self::default()
 	}

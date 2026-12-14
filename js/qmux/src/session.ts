@@ -921,10 +921,9 @@ export class Session {
 	/** Open a QMux session as the **server**, over a socket you have already
 	 *  accepted from an HTTP upgrade.
 	 *
-	 * The host performs the WebSocket handshake (`Deno.upgradeWebSocket`, `ws`,
-	 * ...), so by the time you get here the subprotocol is already negotiated:
-	 * the wire-format version and `.protocol` are read off the socket rather than
-	 * advertised. Use [[selectSubprotocol]] to pick that value during the upgrade.
+	 * The host performs the WebSocket handshake. Use [[selectSubprotocol]] during
+	 * the upgrade and pass the result as [[AcceptOptions.protocol]] if the host
+	 * leaves `socket.protocol` empty, as Deno does.
 	 *
 	 * The returned session is a `WebTransport`, identical to a client session
 	 * apart from the stream-id role - so it accepts peer-initiated streams and
@@ -935,10 +934,11 @@ export class Session {
 	 * frame limit. The session refuses a larger message, but only once it is buffered.
 	 *
 	 * @example
-	 * ```ts
+	 * ```js
 	 * const { socket, response } = Deno.upgradeWebSocket(req, { protocol });
-	 * const session = Session.accept(socket, { config });
-	 * await session.ready;
+	 * const session = Session.accept(socket, { protocol, config });
+	 * handle(session); // Return the upgrade response before waiting for session.ready.
+	 * return response;
 	 * ```
 	 */
 	static accept(socket: WebSocketLike | WebSocketStreamLike, options?: AcceptOptions): Session {
