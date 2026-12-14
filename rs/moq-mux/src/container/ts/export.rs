@@ -251,9 +251,9 @@ where
 	/// measure: the tracks are subscribed once it ends, so the export joins the media as it is
 	/// then, not on frames that went stale during the wait.
 	held_catalog: Option<Catalog<S::Ext>>,
-	/// Until when that wait lasts, set by the first snapshot that records no rate.
+	/// End of the import measurement window, even when output starts without waiting.
 	rate_until: Option<kio::clock::Instant>,
-	rate_wait: Duration,
+	wait_for_rate: bool,
 	rate_timer: Option<std::pin::Pin<Box<kio::clock::Sleep>>>,
 	/// Tune-in point: the first video keyframe's timestamp, captured when the program
 	/// tables are built. Non-video frames before it are dropped so the keyframe leads
@@ -1746,7 +1746,7 @@ where
 			rate_from: None,
 			held_catalog: None,
 			rate_until: None,
-			rate_wait: super::mux_rate::WAIT,
+			wait_for_rate: true,
 			rate_timer: None,
 		}
 	}
@@ -1835,7 +1835,7 @@ where
 	/// Start at once on a catalog that records no rate, for a test whose clock a wait would move.
 	#[cfg(test)]
 	pub(super) fn without_rate_wait(mut self) -> Self {
-		self.program.rate_wait = Duration::ZERO;
+		self.program.wait_for_rate = false;
 		self
 	}
 
@@ -2390,8 +2390,8 @@ where
 		}
 		let until = *program
 			.rate_until
-			.get_or_insert_with(|| kio::clock::now().saturating_add(program.rate_wait));
-		if kio::clock::now() >= until {
+			.get_or_insert_with(|| kio::clock::now().saturating_add(super::mux_rate::WAIT));
+		if !program.wait_for_rate || kio::clock::now() >= until {
 			program.rate_timer = None;
 			return false;
 		}
@@ -2931,8 +2931,13 @@ where
 		// An import measuring its first rate can still report any padded rate.
 		// Reserve the largest possible lead before anchoring the clock. The schedule
 		// itself keeps the unpadded reach until the tables actually lead the rate.
-		let measuring =
-			self.program.mux_rate_override.is_none() && !mpegts.is_empty() && self.program.mux_rate.is_none();
+		// A VBR source may never publish a rate. Once the acquisition window
+		// expires, start with the same latency as explicitly unpadded output.
+		let measuring = matches!(self.program.feed, Feed::Live)
+			&& self.program.mux_rate_override.is_none()
+			&& self.program.mux_rate.is_none()
+			&& !mpegts.is_empty()
+			&& self.program.rate_until.is_some_and(|until| kio::clock::now() < until);
 		// Later changes to an established rate can only spend the headroom left
 		// on the existing clock. Keep one slot for transport.
 		let spare = engine.and_then(|engine| engine.spare_seen()).map(|seen| {
@@ -2955,7 +2960,7 @@ where
 					}
 					continue;
 				}
-				if self.program.mux_rate == previous && track.released.is_some() {
+				if self.program.mux_rate.is_some() && self.program.mux_rate == previous && track.released.is_some() {
 					continue;
 				}
 				let before = Buffer {
@@ -3427,7 +3432,7 @@ where
 		self.next_program += 1;
 		next.replay = self.program.replay;
 		next.mux_rate_override = self.program.mux_rate_override;
-		next.rate_wait = self.program.rate_wait;
+		next.wait_for_rate = self.program.wait_for_rate;
 		next
 	}
 

@@ -13559,3 +13559,63 @@ async fn audio_too_late_to_fit_does_not_stop_a_padded_export() {
 		assert_eq!(access_units(&out), 101 - export.dropped() as usize);
 	}
 }
+
+/// Once the import has had a full rate window, an absent rate must cost no
+/// more latency than explicit unpadded output. A later rate still takes effect.
+#[tokio::test(start_paused = true)]
+async fn an_expired_rate_wait_keeps_unpadded_latency_until_the_rate_arrives() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(
+		&mut broadcast,
+		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
+	)
+	.unwrap();
+	let mut audio = aac_rendition(&mut broadcast, &mut catalog, "a.aac");
+	catalog
+		.modify(None)
+		.unwrap()
+		.ext
+		.mpegts
+		.program_descriptors
+		.push(tscat::Descriptor {
+			tag: 0x80,
+			data: Bytes::from_static(&[1]),
+		});
+	let source = crate::source::announced(&consumer).await;
+	let open = || async {
+		let stream = source
+			.catalog::<tscat::Ext>(crate::catalog::CatalogFormat::Hang)
+			.await
+			.unwrap();
+		Export::new(source.clone(), stream, Duration::from_millis(500))
+	};
+	let mut measured = open().await;
+	assert!(poll_frames(&mut measured).is_empty());
+	kio::clock::sleep(super::mux_rate::WAIT).await;
+	let mut unpadded = open().await.with_mux_rate(0).unwrap();
+	let start = kio::clock::now();
+	let mut padded = false;
+	for ms in (0..4000).step_by(20) {
+		kio::clock::sleep_until(start.saturating_add(Duration::from_millis(ms))).await;
+		if ms == 2000 {
+			catalog.modify(None).unwrap().ext.mpegts.mux_rate = Some(4 * super::schedule::PACKET);
+		}
+		write_aac(&mut audio, ms);
+		let actual = poll_frames(&mut measured);
+		let reference = poll_frames(&mut unpadded);
+		if ms < 2000 {
+			assert_eq!(
+				actual.last().map(|f| f.timestamp),
+				reference.last().map(|f| f.timestamp),
+				"at {ms} ms"
+			);
+		} else {
+			padded |= actual
+				.iter()
+				.any(|frame| frame.payload.as_chunks::<188>().0.contains(&super::export::NULL_PACKET));
+		}
+	}
+	assert!(padded);
+	assert_eq!(measured.dropped(), 0);
+}
