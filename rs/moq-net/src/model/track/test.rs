@@ -18848,6 +18848,63 @@ fn a_pending_lookup_keeps_its_group_from_an_overlapping_live_join() {
 	assert!(matches!(ordered.poll_next_group(&noop), Poll::Ready(Ok(Some(group))) if group.start == 5));
 }
 
+/// Even when the live join already examined the entire range, its lookup can fill a hole.
+#[test]
+#[cfg(feature = "async")]
+fn unordered_history_beside_a_live_join() {
+	let producer = track_producer("test", Info::timed());
+	let dynamic = producer.requests();
+	write_group(&producer, 10);
+	write_group(&producer, 11);
+	let edge = Range::from(Start::Live {
+		min: Some(Duration::from_secs(1)),
+		max: None,
+	});
+	let history = Range::from(Start::Time(5)).with_end(7);
+	let mut reader = producer.subscribe(Subscription::default().with_ranges([edge, history]));
+	let noop = kio::Waiter::noop();
+	assert_eq!(drain_groups(&mut reader), [11, 10]);
+	let Poll::Ready(Ok(Some(start))) = dynamic.poll_requested_fill(&noop) else {
+		panic!("the time start asks for its group");
+	};
+	assert_eq!(start.start().group, 5);
+	write_filled(start.accept(5, None), 5);
+	drop(start);
+	assert!(matches!(reader.poll_recv_group(&noop), Poll::Ready(Ok(Some(group))) if group.start == 5));
+	assert_eq!(reader.resolved_range(1).unwrap().start, 5);
+	assert!(reader.poll_recv_group(&noop).is_pending());
+}
+
+/// The pending lookup protects 2 as a possible start. Once 5 answers, only the live
+/// join covers 2, and its zero budget skips it on the very same read.
+#[test]
+#[cfg(feature = "async")]
+fn unordered_history_uses_the_answered_budget() {
+	let producer = track_producer("test", Info::timed());
+	let dynamic = producer.requests();
+	write_group(&producer, 2);
+	write_group(&producer, 11);
+	let edge = Range::from(Start::Live {
+		min: Some(Duration::from_secs(1)),
+		max: Some(Duration::ZERO),
+	});
+	let history = Range::from(Start::Time(5)).with_end(7);
+	let mut reader = producer.subscribe(
+		Subscription::default()
+			.with_ranges([edge, history])
+			.ordered(Order::Ascending),
+	);
+	let noop = kio::Waiter::noop();
+	reader.poll_place_anchors(&noop);
+	let Poll::Ready(Ok(Some(start))) = dynamic.poll_requested_fill(&noop) else {
+		panic!("the time start asks for its group");
+	};
+	assert_eq!(start.start().group, 5);
+	write_filled(start.accept(5, None), 5);
+	drop(start);
+	assert!(matches!(reader.poll_recv_group(&noop), Poll::Ready(Ok(Some(group))) if group.start == 5));
+}
+
 /// A time start on a track's own publisher holding no group yet asks its handler from 0
 /// rather than wait for a live group, while a received copy, whose upstream places the
 /// time, keeps waiting on it.
