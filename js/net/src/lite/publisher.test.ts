@@ -5521,6 +5521,96 @@ test("a lite-07 answer through an exact scope shows no claim beneath its paths",
 	}
 });
 
+// The claim at exact `room` is not shown at a prefix asked beneath it, which the handle never
+// reaches, whatever the grant; between nested exact paths it is, since it serves the deeper one.
+test("a lite-07 answer through an exact scope shows no covering claim beneath its paths", async () => {
+	const cases: [string[], string, string | undefined, string[]][] = [
+		[["room"], "room/private", undefined, []],
+		[["room"], "room", undefined, ["room above 0"]],
+		[["room"], "", "room/private", []],
+		[["room", "room/a/b"], "room/a", undefined, ["room/a above 1"]],
+		[["room", "room/a/b"], "room/a/b/c", undefined, []],
+		[["room", "room/a/b"], "room/x", undefined, []],
+	];
+	for (const [paths, asked, granted, told] of cases) {
+		for (const published of [false, true]) {
+			const origin = new OriginProducer();
+			const room = published ? publish(origin, Path.from("room")) : origin.claim(Path.from("room"));
+			const grant = granted === undefined ? undefined : new Signal<Grant | undefined>(grantOf(granted));
+			const exact = origin.scopeExact(
+				Path.empty(),
+				paths.map((path) => Path.from(path)),
+			);
+			const { next, ok, close } = routedAnswer(exact, grant, Path.from(asked));
+			try {
+				await ok();
+				const starts: string[] = [];
+				for (let msg = await next(); msg.status !== "synced"; msg = await next()) {
+					if (msg.status === "start") starts.push(`${msg.suffix} above ${msg.claim.above}`);
+				}
+				expect([paths, asked, starts]).toEqual([paths, asked, told]);
+			} finally {
+				room.close();
+				close();
+				origin.close();
+			}
+		}
+	}
+});
+
+// The same before lite-07, for a prefix scope too.
+test.each([Version.DRAFT_05, Version.DRAFT_06])(
+	"a scope shows no covering claim where it reaches nothing (version %s)",
+	async (version) => {
+		using clock = manual();
+		const exact = (...paths: string[]) => ({ paths, exact: true });
+		const prefixes = (...paths: string[]) => ({ paths, exact: false });
+		const cases: [{ paths: string[]; exact: boolean }, string, boolean][] = [
+			[exact("room"), "room/private", false],
+			[exact("room"), "room", true],
+			[exact("room", "room/a/b"), "room/a", true],
+			[exact("room", "room/a/b"), "room/a/b/c", false],
+			[prefixes("room/a"), "room/private", false],
+			[prefixes("room/a"), "room/a/b", true],
+		];
+		for (const [scope, asked, told] of cases) {
+			const pair = createMockTransportPair(version === Version.DRAFT_06 ? ALPN_06 : ALPN_05);
+			const origin = new OriginProducer();
+			const room = origin.claim(Path.from("t/room"));
+			const paths = scope.paths.map((path) => Path.from(path));
+			const scoped = scope.exact
+				? origin.scopeExact(Path.from("t"), paths)
+				: origin.scope(Path.from("t"), Path.Prefixes.parse(paths));
+			const publisher = new Publisher(pair.server, version, randomHop(), scoped.consume());
+			const messages = new TransformStream<Uint8Array, Uint8Array>(undefined, undefined, { highWaterMark: 64 });
+			const stream = new Stream({
+				version,
+				readable: new ReadableStream<Uint8Array>(),
+				writable: messages.writable,
+			});
+			const reader = messages.readable.getReader();
+			let written = 0;
+			void (async () => {
+				for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read())
+					written += chunk.value.length;
+			})();
+			const running = publisher.runAnnounce(new AnnounceRequest(Path.from(asked)), stream);
+			await clock.advance(Duration.ZERO);
+			const before = written;
+			// Withdrawing the claim writes its end, so only a peer that was told of it hears more.
+			room.close();
+			await clock.advance(Duration.millis(1000));
+			expect([scope, asked, written > before]).toEqual([scope, asked, told]);
+			stream.close();
+			await running;
+			publisher.close();
+			origin.close();
+			pair.client.close();
+			pair.server.close();
+		}
+	},
+);
+
 // Mirrors the Rust `a_claim_taken_over_at_one_exact_path_stays_at_the_one_beneath`.
 test("a lite-07 answer keeps a claim beneath the exact path a broadcast takes from it", async () => {
 	for (const early of [false, true]) {

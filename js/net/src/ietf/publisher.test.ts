@@ -154,6 +154,7 @@ function publisher(
 		grant,
 		activeCount,
 		auth,
+		consume = (origin) => origin.consume(),
 	}: {
 		requiresSolicitation?: boolean;
 		session?: Session;
@@ -161,6 +162,7 @@ function publisher(
 		grant?: Signal<Grant | undefined>;
 		activeCount?: boolean;
 		auth?: Tokens;
+		consume?: (origin: OriginProducer) => ReturnType<OriginProducer["consume"]>;
 	} = {},
 ): { pub: Publisher; origin: OriginProducer } {
 	const origin = new OriginProducer();
@@ -169,7 +171,7 @@ function publisher(
 		pub: new Publisher({
 			quic: transport,
 			session: inner,
-			publish: origin.consume(),
+			publish: consume(origin),
 			requiresSolicitation,
 			cluster,
 			grant,
@@ -1312,6 +1314,54 @@ test("a subscription outside a covering route's claim does not hear it", async (
 	dynamic.close();
 	subscription.close();
 	origin.close();
+});
+
+/**
+ * A handle limited to exact `room` never reaches `room/private`, so a subscription there must not
+ * hear the claim at `room`; one between nested exact paths does, since the claim serves the deeper.
+ */
+test("a subscription beneath an exact path does not hear the claim covering it", async () => {
+	const cases: [string[], string, number][] = [
+		[["room"], "room/private", 0],
+		[["room"], "room", 1],
+		[["room", "room/a/b"], "room/a", 1],
+		[["room", "room/a/b"], "room/a/b/c", 0],
+	];
+	for (const [paths, asked, count] of cases) {
+		const pair = createMockTransportPair(ALPN.DRAFT_18);
+		const { pub, origin } = publisher(pair.server, {
+			requiresSolicitation: true,
+			consume: (origin) =>
+				origin
+					.scopeExact(
+						Path.empty(),
+						paths.map((path) => Path.from(path)),
+					)
+					.consume(),
+		});
+		const room = origin.claim(Path.from("room"));
+		const subscription = await Stream.open(pair.client, { version: VERSION });
+		const accepted = await Stream.accept(pair.server, VERSION);
+		if (!accepted) throw new Error("the subscription stream was never accepted");
+		void pub.runSubscribeNamespace(
+			new SubscribeNamespace({ requestId: 0n, namespace: Path.from(asked) }),
+			accepted,
+		);
+		expect(await subscription.reader.u53()).toBe(RequestOk.id);
+		await RequestOk.decode(subscription.reader, VERSION);
+		await yieldNow();
+		// Closing the origin ends the request, after an end for each entry it sent.
+		origin.close();
+		let heard = 0;
+		while (!(await subscription.reader.done())) {
+			if ((await subscription.reader.u53()) !== SubscribeNamespaceEntry.id) break;
+			await SubscribeNamespaceEntry.decode(subscription.reader, VERSION);
+			heard++;
+		}
+		expect([paths, asked, heard]).toEqual([paths, asked, count]);
+		room.close();
+		subscription.close();
+	}
 });
 
 /**

@@ -3999,6 +3999,47 @@ test("a peer reads past a broadcast from an exact scope through a broader claim"
 	origin.close();
 });
 
+// A claim filed at nested exact paths answers for each request from the deepest filing covering it,
+// so a refusal there reaches the requester, in whatever order the paths were named.
+test("a refusal at a nested exact path ends its request", async () => {
+	for (const paths of [
+		["room", "room/a/b"],
+		["room/a/b", "room"],
+	]) {
+		const origin = new Producer();
+		const exact = origin.scopeExact(
+			Path.empty(),
+			paths.map((path) => Path.from(path)),
+		);
+		const claim = exact.claim(Path.empty());
+		const refusal = new Error("refused");
+		void (async () => {
+			for await (const request of claim.requested()) request.reject(refusal);
+		})();
+		for (const path of ["room/a/b", "room"]) {
+			const request = origin.request(Path.from(path));
+			const closed = await Promise.race([request.closed, settle().then(() => "waiting")]);
+			expect([paths, path, closed]).toEqual([paths, path, refusal]);
+			request.close();
+		}
+		claim.close();
+		origin.close();
+	}
+});
+
+// As in Rust, where `scope_exact` returns `BoundsExceeded`: the wire counts an escaped `/` too.
+test("an exact scope refuses a path past the wire limits", () => {
+	const origin = new Producer();
+	const deep = (count: number) => Path.from(new Array(count).fill("a").join("/"));
+	const escaped = `${new Array(16).fill("a\\/b").join("/")}/c` as Path.Valid;
+	origin.scopeExact(Path.empty(), [deep(32)]);
+	for (const path of [`${deep(32)}/a` as Path.Valid, escaped]) {
+		expect(() => origin.scopeExact(Path.empty(), [path])).toThrow("exceeds 32 parts");
+	}
+	expect(() => origin.scopeExact(Path.from("t"), [deep(32)])).toThrow("exceeds 32 parts");
+	origin.close();
+});
+
 // Mirrors the Rust `scope_exact_only_narrows`.
 test("an exact scope only narrows", () => {
 	const origin = new Producer();

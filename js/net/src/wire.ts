@@ -141,6 +141,11 @@ export interface OriginConsumer {
 	demand(path: Path.Valid, identity?: Identity.Valid, signal?: AbortSignal): Promise<broadcast.Consumer | undefined>;
 	/** Whether the handle's scope admits everything beneath the root-relative `prefix`. */
 	covers(prefix: Path.Valid): boolean;
+	/**
+	 * Whether the handle's scope admits anything at or beneath the root-relative `prefix`: a claim
+	 * covering it from above is shown to a peer there only then.
+	 */
+	shows(prefix: Path.Valid): boolean;
 	/** The root-relative prefixes the handle's scope admits; unset for every path. */
 	readonly allowed?: Path.Prefixes;
 	/** The absolute path the handle's root-relative paths hang from. */

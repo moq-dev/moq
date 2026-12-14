@@ -1146,7 +1146,9 @@ export class Publisher {
 		// What the peer currently sees: the table under the prefix, less whatever our grant
 		// does not let us publish.
 		const visible = (table: Advertisements): Map<Path.Valid, Advertised> => {
-			const out = presented(msg.prefix, table, carries, { root: this.#publish && wireOf(this.#publish).root });
+			const origin = this.#publish && wireOf(this.#publish);
+			const shows = (_: Advertised, path: Path.Valid) => origin?.shows(path) ?? true;
+			const out = presented(msg.prefix, table, carries, { root: origin?.root, shows });
 			const grant = this.#grant?.peek();
 			if (grant) {
 				for (const suffix of [...out.keys()]) {

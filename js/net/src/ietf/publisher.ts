@@ -1824,9 +1824,10 @@ export class Publisher {
 				const { changed, dispose } = nextChange(this.#advertised, this.#grant, this.#auth?.ended);
 
 				const advertised = this.#advertised.peek();
-				const root = this.#publish && wireOf(this.#publish).root;
+				const origin = this.#publish && wireOf(this.#publish);
+				const shows = (_: Advertised, path: Path.Valid) => origin?.shows(path) ?? true;
 				const updated = advertised
-					? presented(prefix, advertised, carries, { root })
+					? presented(prefix, advertised, carries, { root: origin?.root, shows })
 					: new Map<Path.Valid, Advertised>();
 				// A fresh pass sends a NAMESPACE for every entry, ahead of any change.
 				if (!answered) {

@@ -218,6 +218,13 @@ class Scope {
 		return joined !== undefined && Path.check(joined) === undefined && this.matches(joined);
 	}
 
+	/** Whether this scope allows anything at or beneath the root-relative `prefix`. */
+	shows(prefix: Path.Valid): boolean {
+		if (this === Scope.all) return true;
+		const joined = Path.tryJoin(this.root, prefix);
+		return joined !== undefined && this.overlaps(joined);
+	}
+
 	/** Whether this scope allows anything beneath the absolute `prefix`. */
 	overlaps(prefix: Path.Valid): boolean {
 		return (this.allowed?.overlaps(prefix) ?? true) && this.reaches(prefix);
@@ -2185,7 +2192,11 @@ export class Producer implements Table {
 		if (filed.length === 0) throw new Error("prefix is outside the origin scope");
 		const filings = filed.map(({ at }) => at);
 		server.onReject = (path, err) => {
-			const place = filed.find(({ at }) => Path.hasPrefix(at, path));
+			// Exact paths nest, and a request resolves through the deepest filing covering it.
+			let place: (typeof filed)[number] | undefined;
+			for (const filing of filed) {
+				if (Path.hasPrefix(filing.at, path) && (!place || filing.below > place.below)) place = filing;
+			}
 			if (place) this.#state.refuse(path, place.entry, err);
 		};
 		const refresh = () => {
@@ -2711,6 +2722,7 @@ export class Consumer implements Reader {
 			local: (path, identity) => this.#local(scope.path(path), identity),
 			demand: (path, identity, signal) => this.#demand(scope.path(path), identity, signal),
 			covers: (prefix: Path.Valid) => scope.covers(prefix),
+			shows: (prefix: Path.Valid) => scope.shows(prefix),
 			allowed: scope.allowed?.rebase(scope.root),
 			root: scope.root,
 		});

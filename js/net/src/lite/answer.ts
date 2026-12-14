@@ -28,7 +28,7 @@ export interface Publish {
 	/** The origin's claims, or undefined once it closed. */
 	advertised: Getter<Advertisements | undefined>;
 	/** The origin's scope, when the session publishes one. */
-	origin?: Pick<OriginConsumer, "covers" | "allowed" | "root">;
+	origin?: Pick<OriginConsumer, "covers" | "shows" | "allowed" | "root">;
 	/** Our grant: only what it lets us publish is announced. */
 	grant?: Getter<Grant | undefined>;
 	/** Resolves once the tokens this session presented at setup are answered, so nothing is
@@ -232,6 +232,7 @@ export class Answer {
 		// covers is in the handle's scope and our grant, if any, lets us publish it, as one at `a` serves
 		// `a/b` though `a` itself is not granted.
 		const shows = (_: Advertised, path: Path.Valid) => {
+			if (origin && !origin.shows(path)) return false;
 			const served = within(path, [origin?.allowed]);
 			if (!grant) return served === undefined || served.size > 0;
 			if (served === undefined) return grant.publish.overlaps(path);
