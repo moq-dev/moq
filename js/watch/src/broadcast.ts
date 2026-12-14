@@ -24,6 +24,8 @@ function filterRenditions<T extends ReferencedRendition>(
 	return Object.fromEntries(Object.entries(renditions).filter(([, config]) => usable(config.broadcast)));
 }
 
+type Coverage = "exact" | "prefix" | undefined;
+
 // Whether an announced route covers `path`, and whether the origin has heard every attached
 // session's initial announcements for it, until closed. Hidden routes count: a service claim
 // under a `.`-named prefix is kept out of listings, but it still covers the renditions it would
@@ -31,7 +33,7 @@ function filterRenditions<T extends ReferencedRendition>(
 function watchCovered(
 	origin: Moq.Origin.Reader,
 	path: Moq.Path.Valid,
-): { covered: Getter<boolean>; synced: Getter<boolean>; close: () => void } {
+): { covered: Getter<Coverage>; synced: Getter<boolean>; close: () => void } {
 	// Only the path and its ancestors can cover it, so routes beneath it (a viewer's echo, say)
 	// are neither listed nor waited on. `covering` and the check below keep a `Reader` that
 	// ignores the internal `exact` correct, if slower.
@@ -40,9 +42,9 @@ function watchCovered(
 		announced = origin.announced(path, { hidden: true, covering: true, exact: true });
 	} catch {
 		// A path no session can ask about, such as one past the wire limits, is never covered.
-		return { covered: new Signal(false), synced: new Signal(true), close: () => {} };
+		return { covered: new Signal<Coverage>(undefined), synced: new Signal(true), close: () => {} };
 	}
-	const covered = new Signal(false);
+	const covered = new Signal<Coverage>(undefined);
 	const active = new Set<Moq.Path.Valid>();
 	void (async () => {
 		try {
@@ -52,12 +54,12 @@ function watchCovered(
 				if (!Path.hasPrefix(entry.prefix, path)) continue;
 				if (entry.kind === "absent") active.delete(entry.prefix);
 				else active.add(entry.prefix);
-				covered.set(active.size > 0);
+				covered.set(active.has(path) ? "exact" : active.size ? "prefix" : undefined);
 			}
 		} catch {
 			// The origin closed under the watch; nothing covers the path any more.
 		}
-		covered.set(false);
+		covered.set(undefined);
 	})();
 	return { covered, synced: announced.synced, close: () => announced.close() };
 }
@@ -297,7 +299,7 @@ export class Broadcast {
 		Moq.Path.Valid,
 		{
 			origin: Moq.Origin.Reader;
-			covered: Getter<boolean>;
+			covered: Getter<Coverage>;
 			synced: Getter<boolean>;
 			close: () => void;
 			users: number;
@@ -391,7 +393,12 @@ export class Broadcast {
 		let connecting = discovery === undefined;
 		// A session without discovery never announces, so there is nothing to wait for.
 		if (origin && discovery === true) {
-			connecting = !effect.get(this.#watchPath(effect, origin, effect.get(this.in.name)).synced);
+			const watch = this.#watchPath(effect, origin, effect.get(this.in.name));
+			// An exact announcement can sync before the follower delivers its handle.
+			// A broader claim alone says nothing about this broadcast being live.
+			connecting =
+				!effect.get(watch.synced) ||
+				(effect.get(this.in.follow) && !effect.get(this.out.active) && effect.get(watch.covered) === "exact");
 		}
 		this.#out.status.set(connecting ? "connecting" : "offline");
 	}
@@ -462,7 +469,7 @@ export class Broadcast {
 		effect: Effect,
 		origin: Moq.Origin.Reader,
 		path: Moq.Path.Valid,
-	): { covered: Getter<boolean>; synced: Getter<boolean> } {
+	): { covered: Getter<Coverage>; synced: Getter<boolean> } {
 		let entry = this.#watches.get(path);
 		if (!entry || entry.origin !== origin) {
 			entry?.close();

@@ -132,7 +132,7 @@ struct Last {
 	absorbed: bool,
 }
 
-/// Whether a [`Following`] owes the end of the broadcast it handed out.
+/// From initial discovery through delivery and the end owed for each broadcast.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Handed {
 	/// The first lookup still needs the covering sessions' initial announcements.
@@ -164,6 +164,7 @@ impl Following {
 	/// The next change to the identity serving the path; see
 	/// [`Consumer::follow`](crate::origin::Consumer::follow).
 	///
+	/// Unless pinned, the first lookup waits for covering sessions to finish announcing.
 	/// Returns the broadcast of each identity as it comes online or takes over, and `None`
 	/// once the path the one handed out last served goes offline, or, when pinned, another
 	/// identity takes it over. Returns [`Error::Closed`] once the origin closes, and any other

@@ -131,12 +131,11 @@ test("only a request can use a session without discovery", async () => {
 	const detach = wire.attach(false);
 	const path = Path.from("blind");
 	const followed = origin.follow(path);
-	const slot = wire.requests.peek()?.get(path);
-	if (!slot) throw new Error("request did not register");
-	expect(wire.blind(slot)).toBe(false);
+	expect(wire.requests.peek()?.has(path)).toBeFalsy();
 	const requested: Requesting = origin.request(path);
+	const slot = defined(wire.requests.peek()?.get(path));
 	expect(wire.blind(slot)).toBe(true);
-	// The blind answer lands in the shared slot, but only the plain handle takes it.
+	// Only the plain handle takes the blind answer.
 	const source = new BroadcastProducer();
 	const withdraw = wire.answer(path, source.consume());
 	await settle();
@@ -1768,10 +1767,11 @@ test("a held request is unwanted once a newer epoch wins", async () => {
 	origin.close();
 });
 
-for (const [method, full] of [
+for (const [method, full, beforeConnect] of [
 	["request", false],
 	["request", true],
 	["follow", true],
+	["follow", false, true],
 ] as const) {
 	test(`${method} ranks a cheaper peer before asking a local claim (full: ${full})`, async () => {
 		using _clock = manual();
@@ -1779,6 +1779,11 @@ for (const [method, full] of [
 		const wire = wireOf(origin);
 		const path = Path.from("pipe/u/job");
 		const prefix = Path.from("pipe/u");
+		const early = beforeConnect ? origin.follow(path) : undefined;
+		const snapshots: (() => void)[] = [];
+		const stop = wire.interests((head, wanted) => {
+			if (wanted) snapshots.push(wire.snapshot(head));
+		});
 		const local = origin.claim(prefix, { cost: 1000n });
 		const source = new BroadcastProducer();
 		const heard: string[] = [];
@@ -1790,11 +1795,7 @@ for (const [method, full] of [
 			}
 		};
 		const serving = serve(local, "local");
-		const snapshots: (() => void)[] = [];
-		const stop = wire.interests((head, wanted) => {
-			if (wanted) snapshots.push(wire.snapshot(head));
-		});
-		const request = origin[method](path);
+		const request = early ?? origin[method](path);
 		await settle();
 		expect(heard).toEqual([]);
 		const peer = wire.receive(prefix, { identity: Identity.random(), cost: 0n, claimed: true });

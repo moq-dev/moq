@@ -815,11 +815,25 @@ class OriginState {
 	// that path can already be using a route that will lose when discovery settles.
 	readonly waiting = new Map<Path.Valid, Set<() => void>>();
 
-	// The prefixes whose pending plain requests may have lost their last reason to wait.
+	waitForSources(path: Path.Valid, start: () => void): () => boolean {
+		let pending = this.waiting.get(path);
+		if (!pending) {
+			pending = new Set();
+			this.waiting.set(path, pending);
+		}
+		pending.add(start);
+		return () => {
+			if (!pending.delete(start)) return false;
+			if (!pending.size && this.waiting.get(path) === pending) this.waiting.delete(path);
+			return true;
+		};
+	}
+
+	// The prefixes whose pending requests and followers may have lost their last reason to wait.
 	#unsettled = new Set<Path.Valid>();
 
 	/**
-	 * Recheck the pending plain requests under the absolute `prefix` once the current task
+	 * Recheck pending requests and followers under the absolute `prefix` once the current task
 	 * settles, so a session releasing its initial set and downgrading reads as one step.
 	 */
 	settle(prefix: Path.Valid): void {
@@ -2726,7 +2740,7 @@ export class Consumer implements Reader {
 	 * job's route announces: read an on-demand job across a session with {@link follow}.
 	 */
 	request(path: Path.Valid, options: RequestOptions = {}): Requesting {
-		return this.#resolve(path, options.identity);
+		return this.#resolve(path, options.identity, false);
 	}
 
 	/**
@@ -2754,8 +2768,10 @@ export class Consumer implements Reader {
 		const active = new Signal<broadcast.Consumer | undefined>(undefined);
 		const closed = new Once<Error | null>();
 		let current: Requesting | undefined;
-		// Once discovery has settled, keep following live even across a gap or a new session.
-		const follower = { synced: false };
+		// Watch without joining a slot until the first route can be ranked. An empty
+		// origin may acquire a session after the follower opens.
+		let discover: Dispose | undefined;
+		let cancel: Dispose | undefined;
 		let subscriptions: Dispose[] = [];
 		let disposed = false;
 		const release = () => {
@@ -2768,6 +2784,8 @@ export class Consumer implements Reader {
 			if (disposed) return;
 			disposed = true;
 			unwatch();
+			cancel?.();
+			discover?.();
 			if (--watched.users === 0) this.#state.watchers.delete(absolute);
 			release();
 			active.set(undefined);
@@ -2811,12 +2829,6 @@ export class Consumer implements Reader {
 			subscriptions.push(next.closed.subscribe((error) => ended(error, next)));
 			ended(next.closed.peek(), next);
 		};
-		try {
-			replace(this.#resolve(path, identity, follower));
-		} catch (error) {
-			finish(error instanceof Error ? error : new Error(String(error)));
-			throw error;
-		}
 		const changed = () => {
 			const shutdown = this.#state.closed.peek();
 			if (shutdown !== undefined) {
@@ -2827,17 +2839,29 @@ export class Consumer implements Reader {
 			ended(current?.closed.peek());
 			if (disposed) return;
 			const next = this.#state.identity(absolute);
+			if (!current && identity === undefined && next && !this.#state.sourcesSynced(absolute)) {
+				cancel ??= this.#state.waitForSources(absolute, changed);
+				return;
+			}
+			cancel?.();
+			cancel = undefined;
+			if (!current && !next && identity === undefined) return;
 			const had = previous !== undefined;
 			const same = previous && next && sameIdentity(previous, next);
 			previous = next;
-			if (!next) {
-				if (had) replace(this.#resolve(path, identity, follower));
-			} else if (!same || !current || current.closed.peek() !== undefined)
-				replace(this.#resolve(path, identity, follower));
+			if (!current || (next ? !same || current.closed.peek() !== undefined : had)) {
+				replace(this.#resolve(path, identity, true));
+				discover?.();
+				discover = undefined;
+			}
 		};
-		if (!disposed) {
+		try {
+			discover = this.#state.watch([absolute]);
 			unwatch = watched.version.subscribe(changed);
 			changed();
+		} catch (error) {
+			finish(error instanceof Error ? error : new Error(String(error)));
+			throw error;
 		}
 
 		return makeFollowing(path, active, closed, () => finish(null));
@@ -2845,8 +2869,7 @@ export class Consumer implements Reader {
 
 	// One resolution of `path`. A follower's (`announced`) takes only an announced front and
 	// never reports absence: {@link follow} retries it on the next identity instead.
-	#resolve(path: Path.Valid, identity: Identity.Valid | undefined, follower?: { synced: boolean }): Requesting {
-		const announced = follower !== undefined;
+	#resolve(path: Path.Valid, identity: Identity.Valid | undefined, announced: boolean): Requesting {
 		const relative = path;
 		path = this.#scope.path(path);
 		nameable(path);
@@ -2858,28 +2881,18 @@ export class Consumer implements Reader {
 
 		// Opening interest can synchronously start a covering snapshot.
 		const unwatch = this.#state.watch([path]);
-		const join = () => {
-			if (follower) follower.synced = true;
-			return this.#join({ relative, path, identity, announced, closed, unwatch });
-		};
-		if (follower?.synced || identity !== undefined || this.#state.sourcesSynced(path)) return join();
+		const join = () => this.#join({ relative, path, identity, announced, closed, unwatch });
+		if (announced || identity !== undefined || this.#state.sourcesSynced(path)) return join();
 
 		const active = new Signal<broadcast.Consumer | undefined>(undefined);
-		let waiting = this.#state.waiting.get(path);
-		if (!waiting) {
-			waiting = new Set();
-			this.#state.waiting.set(path, waiting);
-		}
-		const pending = waiting;
 		let release = () => {
-			if (!pending.delete(start)) return;
-			if (!pending.size) this.#state.waiting.delete(path);
+			if (!cancel()) return;
 			unwatch();
 			closed.set(this.#state.closed.peek() ?? null);
 		};
 		const start = () => {
 			if (this.#state.closed.peek() !== undefined) return release();
-			pending.delete(start);
+			cancel();
 			const request = join();
 			active.set(request.active.peek());
 			const stop = request.active.subscribe((front) => active.set(front));
@@ -2889,7 +2902,7 @@ export class Consumer implements Reader {
 				active.set(undefined);
 			};
 		};
-		pending.add(start);
+		const cancel = this.#state.waitForSources(path, start);
 		return makeRequesting(relative, active, closed, () => release());
 	}
 
