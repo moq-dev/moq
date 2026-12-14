@@ -251,6 +251,11 @@ impl Outcome {
 		}
 	}
 
+	/// The accepted suffix even if it was reset before its reader woke.
+	pub(super) fn accepted_copy(&self, key: u64) -> Option<group::Handle> {
+		self.partial.get(&key).cloned()
+	}
+
 	/// The partial copy accepted for `key`, if it still holds `frames`.
 	pub(super) fn partial(&self, key: u64, frames: group::Bounds) -> Option<group::Handle> {
 		self.partial.get(&key).filter(|copy| copy.covers(frames)).cloned()

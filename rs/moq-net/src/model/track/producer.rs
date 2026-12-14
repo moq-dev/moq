@@ -207,7 +207,7 @@ impl Writer<'_> {
 		};
 		state.cap(&group.handle())?;
 		state.commit_group(&group.handle(), state::Placement::Publish);
-		Ok(Some((Received::Group(group), adopted)))
+		Ok(Some((Received::Group(group.publish()), adopted)))
 	}
 
 	/// Skip `groups`, returning the cached keys it left alone, since a copy finished them
@@ -248,7 +248,7 @@ impl Writer<'_> {
 		deferred.wake();
 		// Ended with the track guard released.
 		for group in writers {
-			group.abort_dropped(Error::Stream(StreamError::Cancel));
+			group.abort_unfinished(group::Abort::Received(Error::Stream(StreamError::Cancel)));
 		}
 	}
 
@@ -353,9 +353,13 @@ impl Writer<'_> {
 	/// Settle the readers of each group still arriving that `hole` ended, with the track guard
 	/// released.
 	pub(super) fn abort_open(open: Vec<group::Handle>, hole: &Hole) {
-		let error = Error::Stream(hole.error());
+		let abort = if *hole == Hole::superseded() {
+			group::Abort::LegacyDrop
+		} else {
+			group::Abort::Received(Error::Stream(hole.error()))
+		};
 		for group in open {
-			group.abort_dropped(error.clone());
+			group.abort_unfinished(abort.clone());
 		}
 	}
 }
@@ -599,7 +603,7 @@ impl Producer {
 		drop(state);
 		deferred.wake();
 
-		Ok(group)
+		Ok(group.publish())
 	}
 
 	#[cfg(all(test, feature = "async"))]
@@ -2326,6 +2330,48 @@ impl EdgesBench {
 			.expect("open");
 		let read = self.reader.poll_read_frame(&kio::Waiter::noop());
 		assert!(matches!(read, Poll::Ready(Ok(Some(_)))), "{read:?}");
+	}
+}
+
+/// A track holding `empty` empty groups between a stamped group and a stamped edge whose own
+/// span outruns [`Self::BUDGET`], for benches: every group below the edge is stale by its first
+/// frame, so a live join placed at the oldest judges each in turn.
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+pub(crate) struct JoinBench {
+	producer: Producer,
+	_edge: group::Producer,
+	edge: u64,
+}
+
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+impl JoinBench {
+	/// The join's budget, which the edge's span outruns.
+	const BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+
+	pub(crate) fn new(empty: u64) -> Self {
+		let producer = Producer::new(Arc::new(broadcast::Info::default()), "join", Info::timed());
+		let frame = |millis| frame::Frame::new(Timestamp::from_millis(millis).expect("fits"), bytes::Bytes::new());
+		let mut first = producer.append_next().expect("open");
+		first.write_frame(frame(0)).expect("open");
+		first.finish().expect("open");
+		for _ in 0..empty {
+			producer.append_next().expect("open").finish().expect("open");
+		}
+		let mut edge = producer.append_next().expect("open");
+		edge.write_frame(frame(1000)).expect("open");
+		edge.write_frame(frame(3000)).expect("open");
+		Self {
+			producer,
+			edge: edge.start,
+			_edge: edge,
+		}
+	}
+
+	/// Where a live join placed at the oldest group starts: the edge, past every group stale.
+	pub(crate) fn join(&self) -> u64 {
+		let start = self.producer.state.read().join_start(0, Self::BUDGET);
+		assert_eq!(start, self.edge, "every group below the edge is stale");
+		start
 	}
 }
 

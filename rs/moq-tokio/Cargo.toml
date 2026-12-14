@@ -135,5 +135,11 @@ workspace-hack = { path = "../workspace-hack" }
 [[bench]]
 name = "fanout"
 harness = false
+
+# Accept bursts, Happy Eyeballs, and GOAWAY handover on kio's simulator.
+[[bench]]
+name = "tokio_connect"
+harness = false
+
 [lints]
 workspace = true

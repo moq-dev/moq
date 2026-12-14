@@ -33,7 +33,7 @@ use super::Version;
 mod accounting_model;
 pub(super) mod routed;
 #[cfg(feature = "_fuzz")]
-pub use routed::RequestBench;
+pub use routed::{GrantBench, RequestBench};
 
 pub(super) struct PublisherConfig {
 	/// The runtime that arms the publisher's timers.
@@ -4435,8 +4435,10 @@ struct TrackRun {
 	steer_tx: kio::Producer<Steer>,
 	/// Lite-07: the live ranges' policies and budgets, which `steer_tx` sums up.
 	steerings: Steerings,
-	/// Provisional membership to revisit once a join resolves, even on an unrelated edit.
+	/// Provisional membership to revisit once a join resolves, on an edit or as it is placed.
 	unplaced: BTreeMap<u64, Option<std::ops::RangeInclusive<u64>>>,
+	/// The track's [`track::Subscriber::placements`] when `unplaced` was last revisited.
+	placements: u64,
 	/// Lite-07 over a transport with send groups: the subscription's, by priority.
 	groups: Option<Arc<SendGroups>>,
 	// The frame bounds of the requested ranges, which the model leaves to `position_group`.
@@ -4637,6 +4639,7 @@ impl TrackRun {
 			steer_tx,
 			steerings,
 			unplaced: Default::default(),
+			placements: 0,
 			groups,
 			answer,
 			history: VecDeque::new(),
@@ -5091,7 +5094,7 @@ impl TrackRun {
 		moved.then_some(named)
 	}
 
-	/// Recheck unresolved joins once per edit. Only changed placements and named
+	/// Recheck unresolved joins once per edit or placement. Only changed placements and named
 	/// ranges reach the streams, even when many joins still await an answer.
 	fn recover(&mut self, named: Vec<u64>) {
 		if self.children.is_empty() && self.opening.is_none() {
@@ -5104,7 +5107,7 @@ impl TrackRun {
 			.iter()
 			.copied()
 			.chain(pending.keys().copied().filter(|id| named.binary_search(id).is_err()));
-		self.track.coverage(ids, |id, groups, unplaced| {
+		self.placements = self.track.coverage(ids, |id, groups, unplaced| {
 			if unplaced {
 				self.unplaced.insert(id, groups.clone());
 				if named.binary_search(&id).is_err() && pending.get(&id) == Some(&groups) {
@@ -5494,6 +5497,12 @@ impl TrackRun {
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<ControlFlow<()>, Error>> {
+		// A range placed since the groups in flight were ranked moves them at once, not on the
+		// next edit: a live join waiting on its upstream's answer covered every group up to its
+		// end meanwhile, and a stream backpressure stretches would keep its urgent rank.
+		if !self.unplaced.is_empty() && self.track.placements() != self.placements {
+			self.recover(Vec::new());
+		}
 		let forwarded = self.poll_forward_drop(true, writer, waiter)?;
 		if self.report_started(false, writer, waiter)? {
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
@@ -6720,7 +6729,7 @@ pub struct UpdateBench {
 	track: track::Producer,
 	/// Groups left open, so their streams stay in flight.
 	_inflight: Vec<crate::group::Producer>,
-	_routed: Option<track::Routed>,
+	routed: Option<track::Routed>,
 	_peer: crate::transport::memory::Session,
 }
 
@@ -6753,15 +6762,45 @@ impl UpdateBench {
 		this
 	}
 
-	fn with(ranges: u64, routed: bool, overlap: bool) -> Self {
-		let version = Version::Lite07;
-		let (local, peer) = crate::transport::memory::pair(Default::default());
-		let session = Transport::new(local);
-		let Poll::Ready(Ok(stream)) =
-			session.poll_open_uni(&mut Default::default(), &kio::Waiter::noop(), SendOptions::default())
-		else {
-			panic!("a memory stream opens at once");
+	/// [`Self::routed`] with a history range and a live join the route's copy waits on its
+	/// upstream to place, which never answers: the join stays unplaced while groups arrive.
+	pub fn unplaced() -> Self {
+		let history = lite::Range {
+			start: Some(lite::Anchor::Time(0)),
+			priority: 2,
+			..lite::Range::OPEN
 		};
+		let join = lite::Range {
+			start: Some(lite::Anchor::Live {
+				min: None,
+				max: Some(Duration::from_secs(10)),
+			}),
+			priority: 7,
+			..lite::Range::OPEN
+		};
+		let mut this = Self::with_wire(vec![history, join], true, |copy| {
+			copy.received();
+			copy.anchored();
+			copy.answers_joins();
+		});
+		this.arrive();
+		assert!(!this.run.unplaced.is_empty(), "the join waits on its upstream");
+		this
+	}
+
+	/// A group arriving on the route's copy, served whole.
+	pub fn arrive(&mut self) {
+		let copy = &mut self.routed.as_mut().expect("a routed bench").copy;
+		let key = copy.latest_key().map_or(0, |key| key + 1);
+		let millis = crate::Timestamp::from_millis(key).expect("a small time");
+		let group = copy
+			.append_group(crate::frame::Frame::new(millis, bytes::Bytes::from_static(b"x")))
+			.expect("a new group");
+		group.finish().expect("an open group");
+		self.settle();
+	}
+
+	fn with(ranges: u64, routed: bool, overlap: bool) -> Self {
 		let wire: Vec<_> = (0..ranges)
 			.map(|id| {
 				if overlap {
@@ -6774,6 +6813,20 @@ impl UpdateBench {
 				}
 			})
 			.collect();
+		Self::with_wire(wire, routed, |copy| copy.starts_at_keys())
+	}
+
+	/// A subscription to `wire`, on a relay's front whose route's copy `copy` prepares when
+	/// `routed`.
+	fn with_wire(wire: Vec<lite::Range>, routed: bool, copy: impl FnOnce(&track::Producer)) -> Self {
+		let version = Version::Lite07;
+		let (local, peer) = crate::transport::memory::pair(Default::default());
+		let session = Transport::new(local);
+		let Poll::Ready(Ok(stream)) =
+			session.poll_open_uni(&mut Default::default(), &kio::Waiter::noop(), SendOptions::default())
+		else {
+			panic!("a memory stream opens at once");
+		};
 		let bounds = Bounds::new(&wire, None);
 		let track = track::Producer::new(
 			Arc::new(crate::broadcast::Info::default()),
@@ -6785,7 +6838,7 @@ impl UpdateBench {
 		track.starts_at_keys();
 		let routed = routed.then(|| {
 			let routed = track::Routed::new("bench", track.info().clone());
-			routed.copy.starts_at_keys();
+			copy(&routed.copy);
 			routed
 		});
 		let subscriber = match &routed {
@@ -6826,7 +6879,7 @@ impl UpdateBench {
 			retuning: 0,
 			track,
 			_inflight: Vec::new(),
-			_routed: routed,
+			routed,
 			_peer: peer,
 		};
 		this.settle();
@@ -7359,20 +7412,34 @@ impl GroupServe {
 						}
 						loop {
 							ready!(self.budget.poll_yield(waiter));
-							match writer.poll_flush(waiter) {
-								// The first flush is the header alone: nothing else is buffered before it.
-								Poll::Ready(Ok(())) if !writer.held() && self.ctx.reliable_reset => writer.hold(),
-								Poll::Ready(Ok(())) => {}
-								Poll::Ready(Err(err)) => break 'serve Err(err),
-								// Parking on the transport is the one stall the group cursor cannot
-								// see, and the only place a served group applies the drift budget:
-								// flow control must not pin a stream that has gone stale, or one
-								// whose unread rest the cache evicted.
-								Poll::Pending => {
-									if let Some(err) = poll_given_up(&mut self.group, waiter) {
-										break 'serve Err(err);
+							// Take an available first chunk before flushing its header. When the
+							// payload stalls, the header must still reach the peer.
+							if chunk.is_none()
+								&& let Some(pending) = frame
+							{
+								match pending.poll_read_chunk(waiter) {
+									Poll::Ready(Ok(Some(next))) => *chunk = Some(next.into()),
+									Poll::Ready(Ok(None)) => *frame = None,
+									Poll::Ready(Err(err)) => break 'serve Err(err),
+									Poll::Pending => {}
+								}
+							}
+							if chunk.is_none() {
+								match writer.poll_flush(waiter) {
+									// The first flush is the header alone: nothing else is buffered before it.
+									Poll::Ready(Ok(())) if !writer.held() && self.ctx.reliable_reset => writer.hold(),
+									Poll::Ready(Ok(())) => {}
+									Poll::Ready(Err(err)) => break 'serve Err(err),
+									// Parking on the transport is the one stall the group cursor cannot
+									// see, and the only place a served group applies the drift budget:
+									// flow control must not pin a stream that has gone stale, or one
+									// whose unread rest the cache evicted.
+									Poll::Pending => {
+										if let Some(err) = poll_given_up(&mut self.group, waiter) {
+											break 'serve Err(err);
+										}
+										return Poll::Pending;
 									}
-									return Poll::Pending;
 								}
 							}
 							if let Some(records) = records {
@@ -7401,13 +7468,8 @@ impl GroupServe {
 										return Poll::Pending;
 									}
 								}
-							} else if let Some(pending) = frame {
-								match pending.poll_read_chunk(waiter) {
-									Poll::Ready(Ok(Some(next))) => *chunk = Some(next.into()),
-									Poll::Ready(Ok(None)) => *frame = None,
-									Poll::Ready(Err(err)) => break 'serve Err(err),
-									Poll::Pending => return Poll::Pending,
-								}
+							} else if frame.is_some() {
+								return Poll::Pending;
 							} else if matches!(*ending, Ending::Whole(_)) {
 								// Everything flushed after the GROUP_END.
 								break 'serve Ok(());

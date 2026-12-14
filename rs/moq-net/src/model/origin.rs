@@ -1952,7 +1952,14 @@ pub(crate) fn filed(scope: &Prefixes, requested: &Path, publishes: impl Fn(&Path
 	// Count segments, not every `/` as the wire limit does: an escaped `/` must not push the
 	// claim's own prefix (`RouteEntry::claimed`) above the requested one.
 	let segments = requested.parts().count();
-	(scope.iter())
+	// The members beneath the requested path sort right after it, so the rest are never read.
+	let beneath = |member: &crate::Prefix| {
+		let mut parts = kixel_net::path::parts(member.as_str());
+		requested.parts().all(|part| parts.next() == Some(part))
+	};
+	let members = scope.iter().as_slice();
+	let at = members.partition_point(|member| kixel_net::path::parts(member.as_str()).lt(requested.parts()));
+	(members[at..].iter().take_while(|member| beneath(member)))
 		// A prefix too long for a path holds nothing a request could name.
 		.filter_map(|prefix| Path::new(prefix.as_str()).ok())
 		.filter(|prefix| {
@@ -2085,8 +2092,10 @@ impl Horizon {
 	/// applies here.
 	fn effective(self, routes: &RouteTable, path: &Path) -> Self {
 		let horizon = Self { max_hops: None, ..self };
+		// Looked up per node covering the path, so a peer stacking claims there costs nothing.
+		let hides = |peer: Hop| peer != Hop::UNKNOWN && routes.nodes(path).any(|entries| entries.hides_from(&peer));
 		match horizon.exclude {
-			Some(peer) if routes.covering(path).any(|entry| !entry.visible_to(Some(peer))) => horizon,
+			Some(peer) if hides(peer) => horizon,
 			_ => Self {
 				exclude: None,
 				..horizon
@@ -2343,6 +2352,11 @@ pub(crate) struct Mounted {
 
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 impl Mounted {
+	/// The handle-side mount point, which every claim read through it is named at or beneath.
+	pub fn at(&self) -> &Path {
+		&self.mount.at
+	}
+
 	/// How the handle names a claim at the absolute, origin-side `path`, which lies at
 	/// or beneath the interest: at or beneath the mount point.
 	pub fn name(&self, path: &Path) -> Option<Path> {
@@ -2647,6 +2661,23 @@ pub struct Producer {
 }
 
 impl Producer {
+	/// Resolve one reader on the same table the session populates, as [`Consumer::lookup`] does
+	/// for a viewer on a serving session: through a split horizon excluding a peer no route
+	/// passes through.
+	#[cfg(feature = "_fuzz")]
+	pub(crate) fn reader_identity(&self, path: &Path) -> Identity {
+		let state = self.shared.lock();
+		let viewer = Horizon {
+			exclude: Some(Hop::from(NonZeroU64::new(0x7e57_0001).expect("non-zero"))),
+			..Horizon::default()
+		};
+		let horizon = viewer.effective(&state.routes, path);
+		(state.best_route(path, horizon, &HashSet::new(), |_| true))
+			.expect("the stacked path is served")
+			.identity
+			.clone()
+	}
+
 	/// Build a producer from a [`Config`] (identity + cache pool) with no scoped
 	/// prefix and no pre-existing broadcasts, paired with the [`Driver`] that runs
 	/// the origin's lifecycle work.
@@ -5099,7 +5130,7 @@ fn pick<'a>(
 	let excluded = front.excluded_routes();
 	match resolved {
 		None => table.best_route(path, horizon, excluded, |_| true),
-		Some(identity) => table.best_route(path, horizon, excluded, |entry| entry.identity == *identity),
+		Some(identity) => table.routes.best_of(path, horizon, excluded, identity),
 	}
 }
 
@@ -5334,9 +5365,7 @@ impl FrontServe {
 		{
 			let best = best.map(|entry| entry.id);
 			let alternates: Vec<Candidate> = (table.routes)
-				.ranked(&self.path, self.horizon, self.front.excluded_routes(), |entry| {
-					entry.identity == *identity
-				})
+				.ranked(&self.path, self.horizon, self.front.excluded_routes(), identity)
 				.into_iter()
 				.filter(|entry| Some(entry.id) != best)
 				.map(candidate)
@@ -6445,6 +6474,9 @@ struct Entries {
 	senders: HashMap<Hop, BTreeSet<u64>>,
 	/// Every route by each hop of its chain: the ones a withdrawal through a hop marks stale.
 	hops: HashMap<Hop, BTreeSet<u64>>,
+	/// How many routes each announcing session (`via`) sent, so a split horizon finds whether one
+	/// came from a peer without a scan of them all.
+	vias: HashMap<Hop, usize>,
 	/// How many routes a handler's job serves.
 	jobs: usize,
 	/// TEMPORARY MIGRATION (lite-06 -> lite-07): count of pre-lite-07 peer transit routes
@@ -6680,6 +6712,7 @@ impl Entries {
 		for hop in entry.hops.iter() {
 			self.hops.entry(*hop).or_default().insert(entry.id);
 		}
+		*self.vias.entry(entry.via).or_default() += 1;
 		self.jobs += usize::from(entry.job.is_some());
 		if entry.node.is_none() && entry.link != Link::Local {
 			if entry.link == Link::Upstream {
@@ -6714,6 +6747,12 @@ impl Entries {
 		take(&mut self.identities, &entry.identity, entry.id);
 		for hop in entry.hops.iter() {
 			take(&mut self.hops, hop, entry.id);
+		}
+		if let Some(count) = self.vias.get_mut(&entry.via) {
+			*count -= 1;
+			if *count == 0 {
+				self.vias.remove(&entry.via);
+			}
 		}
 		self.jobs -= usize::from(entry.job.is_some());
 		if entry.node.is_none() && entry.link != Link::Local {
@@ -6820,6 +6859,12 @@ impl Entries {
 	/// Whether a live route came from `peer`: the last hop of its chain.
 	fn sent_by(&self, peer: &Hop) -> bool {
 		self.senders.contains_key(peer)
+	}
+
+	/// Whether some route here, live or not, passes through `peer` or was announced by it: one
+	/// [`RouteEntry::visible_to`] hides from it.
+	fn hides_from(&self, peer: &Hop) -> bool {
+		self.hops.contains_key(peer) || self.vias.contains_key(peer)
 	}
 
 	/// The best route `visible` admits, as a cursor presenting this prefix ranks them: the
@@ -7380,6 +7425,11 @@ impl RouteNode {
 }
 
 impl RouteTable {
+	/// The route a request for `path` resolves to: the most specific claim covering it, then
+	/// the first eligible serving one in [`route_order`]. Ranked as a cursor presenting `path`
+	/// at its root ranks it ([`Self::best_at_root`]), so a peer stacking claims at `path` costs
+	/// work only in those ranked above the winner. A most specific tier with nothing serving
+	/// `path` still shadows what is broader, and resolves to nothing.
 	fn best_route(
 		&self,
 		path: &Path,
@@ -7387,52 +7437,63 @@ impl RouteTable {
 		excluded: &HashSet<u64>,
 		only: impl Fn(&RouteEntry) -> bool,
 	) -> Option<&RouteEntry> {
-		// The most specific claims covering the path are the whole answer, serving or not: one
-		// that refuses the path still shadows what is broader. A claim shown above its own
-		// prefix is filed deeper than it is, so the claims of one tier may sit at several
-		// nodes, and they rank against each other wherever each is filed.
-		let (above, at) = self.split(path);
-		// How specific each claim is: its node's depth less how far above it the claim was
-		// shown, as [`RouteEntry::specificity`] counts without walking the prefix.
-		// Borrowed, so the clones below copy no node list.
-		let candidates = (above.iter().copied().chain(at).enumerate())
-			.flat_map(|(depth, node)| {
-				(node.entries.iter()).map(move |entry| (depth.saturating_sub(usize::from(entry.lane.above)), entry))
-			})
-			.filter(|(_, entry)| entry.live())
-			.filter(|(_, entry)| entry.authorizes(path))
-			.filter(|(_, entry)| horizon.admits(entry))
-			.filter(|(_, entry)| !excluded.contains(&entry.id))
-			.filter(|(_, entry)| only(entry));
-		let specificity = candidates.clone().map(|(specific, _)| specific).max()?;
-		let tier = (candidates.filter(|(specific, _)| *specific == specificity)).map(|(_, entry)| entry);
-		let epochs = Epochs::of(tier.clone());
-		let eligible = (tier.filter(|entry| entry.serves(path))).filter(|entry| !epochs.superseded(entry));
-		let closest = Closest::of(eligible.clone());
-		eligible
-			.filter(|entry| !closest.standby(entry))
-			.min_by_key(|entry| route_order(path, entry))
+		let visible = |_: &Entries, entry: &RouteEntry| {
+			entry.live()
+				&& entry.authorizes(path)
+				&& horizon.admits(entry)
+				&& !excluded.contains(&entry.id)
+				&& only(entry)
+		};
+		let own = horizon.node == NodeFilter::Own;
+		(self.best_at_root(path, own, visible)).filter(|entry| entry.serves(path))
 	}
 
-	/// Every route [`Self::best_route`] chooses among, best first: the most specific tier's
-	/// serving routes at their newest epoch.
-	fn ranked(
+	/// [`Self::best_route`] among the routes of `identity` alone: what a request pinned to it,
+	/// or a front sticking to it, resolves to. Reads only that identity's routes at each node
+	/// covering `path`, however many others a peer stacks there.
+	///
+	/// Judged as [`Self::best_at_root`] judges one identity: its epochs and closest ways across
+	/// every filing, then the most specific claim and [`route_order`]. That walk judges the ones
+	/// filed at `path` at its node alone too, which rejects none this keeps, since those are a
+	/// subset of the same routes.
+	fn best_of(
 		&self,
 		path: &Path,
 		horizon: Horizon,
 		excluded: &HashSet<u64>,
-		only: impl Fn(&RouteEntry) -> bool,
-	) -> Vec<&RouteEntry> {
+		identity: &Identity,
+	) -> Option<&RouteEntry> {
+		let visible = |entry: &&RouteEntry| {
+			entry.live() && entry.authorizes(path) && horizon.admits(entry) && !excluded.contains(&entry.id)
+		};
+		let candidates = (self.nodes(path).flat_map(|entries| entries.of(identity))).filter(visible);
+		let epochs = Epochs::of(candidates.clone());
+		let closest = Closest::of(candidates.clone().filter(|entry| !epochs.superseded(entry)));
+		(candidates.filter(|entry| !epochs.superseded(entry) && !closest.standby(entry)))
+			.min_by_key(|entry| {
+				(
+					Reverse(entry.specificity()),
+					!entry.serves(path),
+					route_order(path, entry),
+				)
+			})
+			.filter(|entry| entry.serves(path))
+	}
+
+	/// Every route of `identity` [`Self::best_route`] would choose among were it the only one,
+	/// best first: the most specific tier's serving routes at their newest epoch. Reads only that
+	/// identity's routes, however many others a peer stacks at the path.
+	fn ranked(&self, path: &Path, horizon: Horizon, excluded: &HashSet<u64>, identity: &Identity) -> Vec<&RouteEntry> {
 		let (above, at) = self.split(path);
 		let candidates = (above.iter().copied().chain(at).enumerate())
 			.flat_map(|(depth, node)| {
-				(node.entries.iter()).map(move |entry| (depth.saturating_sub(usize::from(entry.lane.above)), entry))
+				(node.entries.of(identity))
+					.map(move |entry| (depth.saturating_sub(usize::from(entry.lane.above)), entry))
 			})
 			.filter(|(_, entry)| entry.live())
 			.filter(|(_, entry)| entry.authorizes(path))
 			.filter(|(_, entry)| horizon.admits(entry))
-			.filter(|(_, entry)| !excluded.contains(&entry.id))
-			.filter(|(_, entry)| only(entry));
+			.filter(|(_, entry)| !excluded.contains(&entry.id));
 		let Some(specificity) = candidates.clone().map(|(specific, _)| specific).max() else {
 			return Vec::new();
 		};
@@ -7462,6 +7523,11 @@ impl RouteTable {
 
 	/// The routes covering `path`: those announced at it and at every prefix of it.
 	fn covering(&self, path: &Path) -> impl Iterator<Item = &RouteEntry> + Clone {
+		self.nodes(path).flat_map(Entries::iter)
+	}
+
+	/// The routes announced at `path` and at each prefix of it, the root's first.
+	fn nodes(&self, path: &Path) -> impl Iterator<Item = &Entries> + Clone {
 		// Walked lazily rather than through [`Self::split`], which allocates: the
 		// announce sync asks this per cursor presenting a prefix as its root.
 		let mut parts = path.parts();
@@ -7469,9 +7535,8 @@ impl RouteTable {
 		std::iter::from_fn(move || {
 			let node = next?;
 			next = parts.next().and_then(|part| node.children.get(part));
-			Some(node)
+			Some(&node.entries)
 		})
-		.flat_map(|node| node.entries.iter())
 	}
 
 	/// The route a cursor presents at its own `root`, among the routes covering it that
@@ -8181,8 +8246,8 @@ impl OriginState {
 			return true;
 		}
 		pinned
-			&& self
-				.best_route(path, horizon, &HashSet::new(), |entry| entry.identity == *identity)
+			&& (self.routes)
+				.best_of(path, horizon, &HashSet::new(), identity)
 				.is_some()
 	}
 }
@@ -9639,7 +9704,7 @@ impl Consumer {
 		let pin = identity.filter(|identity| **identity != winner).cloned();
 		let (best, epoch) = match &pin {
 			None => (winner, winning),
-			Some(pin) => match state.best_route(&absolute, horizon, &HashSet::new(), |entry| entry.identity == *pin) {
+			Some(pin) => match state.routes.best_of(&absolute, horizon, &HashSet::new(), pin) {
 				// An application claim refuses a pin to it while a broadcast this origin publishes
 				// wins the path origin-wide, whatever this consumer's horizon shows (see
 				// [`Claim::poll_requested`]), so the request joins no front still holding an answer

@@ -164,21 +164,13 @@ impl Stream {
 			Ok(lease) => return Poll::Ready(Ok(Some(lease))),
 			Err(kuic::recv::Error::Evicted) => Error::Evicted,
 			Err(kuic::recv::Error::TooLarge) => Error::TooLarge,
+			// The read reached the reset, which freed the stream.
 			Err(kuic::recv::Error::Reset(code)) => {
-				// A read with nothing left before the reset freed the stream, while one wanting
-				// more than is left keeps it for a smaller read.
-				if self
-					.shared
-					.conn
-					.borrow_mut()
-					.recv_stream(self.id)
-					.received_reset()
-					.is_err()
-				{
-					self.end = End::Reset(code);
-				}
+				self.end = End::Reset(code);
 				Error::Reset(code)
 			}
+			// A smaller read still takes the bytes left before the reset.
+			Err(kuic::recv::Error::Truncated(code)) => Error::Reset(code),
 			Err(err) => self.lost(err),
 		};
 		Poll::Ready(Err(err))
@@ -401,6 +393,8 @@ impl std::fmt::Debug for Lease<'_> {
 #[non_exhaustive]
 pub enum Error {
 	/// The peer abandoned transmitting data on this stream, with its application error code.
+	///
+	/// A lease that wanted more than the bytes left before the reset fails with this too, and a smaller one still takes them.
 	#[error("stream reset by peer: error {0}")]
 	Reset(VarInt),
 	/// The connection window was stuck and this stream was discarded to free it.

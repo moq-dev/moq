@@ -686,6 +686,8 @@ async function servedSubscription(
 		// Make the track a copy received from upstream before the SUBSCRIBE arrives, whose own feed
 		// starts at `start`, or whose upstream START is still pending without one.
 		received?: { start?: bigint };
+		// Have that copy place each live join where its upstream answers it, as a lite-07 one does.
+		answersJoins?: boolean;
 		// Leave the track unresolved until `accept`, as an on-demand track the SUBSCRIBE beats.
 		pending?: boolean;
 		// The `Subscriber Max Age` as decoded, in place of the scheduling tests' wide one.
@@ -736,6 +738,7 @@ async function servedSubscription(
 	};
 	let track = options.pending ? undefined : defined(broadcast.createTrack("video", info));
 	if (options.received && track) hooks.receiveTrack(track);
+	if (options.answersJoins && track) hooks.answersJoins(track);
 	for (const key of options.prefill ?? []) {
 		if (!track) throw new Error("a pending track holds nothing to prefill");
 		const group = hooks.createEmpty(track, key);
@@ -1528,6 +1531,66 @@ test("lite draft-07: an edit moves the in-flight groups it covers", async () => 
 	}
 });
 
+// A live join waiting on its upstream's answer covers a history group in flight; once the upstream
+// places it past that group, the group falls to the history range's priority with no update.
+// Mirrors the Rust `lite07_a_placed_join_reranks_in_flight_history_without_an_edit`.
+test("lite draft-07: a placed join re-ranks in-flight history without an edit", async () => {
+	using clock = manual();
+	const sub = await servedSubscription({
+		version: Version.DRAFT_07,
+		received: {},
+		answersJoins: true,
+		ranges: [
+			{ start: { time: 0n }, priority: 2 },
+			{ ...within(10_000), priority: 7 },
+		],
+	});
+	const group = sub.track.appendGroup(textFrame("x", Timestamp.fromMillis(0)));
+	try {
+		expect(await sub.servedHeader()).toBe(0n);
+		await clock.advance(Duration.ZERO);
+		const stream = sub.quic.sendStreams.uni[0];
+		expect(stream.sendOrder).toBe(sendOrder({ priority: 7 }));
+
+		hooks.answerJoin(sub.track, 0n, NO_MAX_DELAY, undefined, 5n, 10_000);
+		await clock.advance(Duration.ZERO);
+		expect(stream.sendOrder).toBe(sendOrder({ priority: 2 }));
+	} finally {
+		group.finish();
+		await sub.close();
+	}
+});
+
+// The same through a front's route, whose reader places the join as its copy does. Mirrors the Rust
+// `lite07_a_relay_placed_join_reranks_in_flight_history_without_an_edit`.
+test("lite draft-07: a routed placed join re-ranks in-flight history without an edit", async () => {
+	using clock = manual();
+	const sub = await servedSubscription({
+		version: Version.DRAFT_07,
+		routed: true,
+		received: {},
+		answersJoins: true,
+		ranges: [
+			{ start: { time: 0n }, priority: 2 },
+			{ ...within(10_000), priority: 7 },
+		],
+	});
+	const group = sub.track.appendGroup(textFrame("x", Timestamp.fromMillis(0)));
+	try {
+		expect(await sub.servedHeader()).toBe(0n);
+		await clock.advance(Duration.ZERO);
+		const stream = sub.quic.sendStreams.uni[0];
+		expect(stream.sendOrder).toBe(sendOrder({ priority: 7 }));
+
+		hooks.answerJoin(sub.track, 0n, NO_MAX_DELAY, undefined, 5n, 10_000);
+		await clock.advance(Duration.ZERO);
+		expect(stream.sendOrder).toBe(sendOrder({ priority: 2 }));
+	} finally {
+		group.finish();
+		await sub.close();
+	}
+});
+
 // A retune changes only a resolved time range's policy: the range keeps the group it resolved to
 // rather than looking its time up again. Mirrors the Rust
 // `lite07_a_retune_keeps_a_time_range_where_it_resolved`.
@@ -1947,6 +2010,11 @@ test("lite draft-07: a reset that cut a GROUP_END names its span's starts again"
 		await flush();
 		sub.reliable.fin = true;
 		await clock.advance(Duration.millis(budget * 10));
+		await flush();
+		expect(sub.reliable.resets).toEqual([]);
+		sub.serve(3n);
+		expect(await sub.servedSequence()).toBe(3n);
+		await clock.advance(Duration.millis(budget));
 		await flush();
 		expect(sub.reliable.resets).toEqual([{ offset: await headerSize(version, 1n), code: StreamCode.Old }]);
 		expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({

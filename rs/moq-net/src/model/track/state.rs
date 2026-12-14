@@ -550,7 +550,7 @@ impl TrackState {
 
 	/// Whether held group `key` outlived the track's max age by its own arrival here with
 	/// nothing that would ever judge it against the publisher's live edge: no subscription feeds
-	/// this copy past it, it has no timed end, and no successor arrived. Upstream may since have
+	/// this copy past it and no successor arrived. Upstream may since have
 	/// moved on, so the group expires from new lookups into a miss rather than this copy
 	/// answering `Old` for it. Judged for a lookup made at `opened`: a group that arrived since
 	/// may be the answer to it, so it stays, as does one a fill holds for a reader that has yet
@@ -570,7 +570,6 @@ impl TrackState {
 			&& slot.finished_whole()
 			&& !c.upstream.fed.feeds_from(key)
 			&& self.aged(slot.arrived, bound)
-			&& self.ended_at(key).is_none()
 			&& self.arrival(key, &Servable::ALL).is_none()
 			&& self.departed_above(key, &Servable::ALL, None).is_none()
 			&& !self.fill_held(key)
@@ -615,7 +614,8 @@ impl TrackState {
 	}
 
 	/// Record live group `key`, which the cache let go of, for the groups below it: the
-	/// lowest one gone between two cached groups shadows any above it.
+	/// lowest one gone between two cached groups shadows any above it, keeping the lowest
+	/// start known among them, since any higher frame bounds the groups below.
 	pub(super) fn depart(&mut self, key: u64, slot: &Slot) {
 		if !slot.is_shown() {
 			return;
@@ -635,22 +635,23 @@ impl TrackState {
 			.range(..key)
 			.next_back()
 			.map_or(0, |(&below, _)| below + 1);
-		if self.cache_state().eviction.departed.range(below..key).next().is_some() {
+		let first = self.started_at(slot).map(|stamp| (key, stamp));
+		if let Some((_, lower)) = self.cache_state_mut().eviction.departed.range_mut(below..key).next() {
+			lower.keep_lowest(first);
 			return;
 		}
-		self.forget_departed_above(key);
-		let start = self.started_at(slot);
 		self.cache_state_mut().eviction.departed.insert(
 			key,
 			Departed {
 				arrived: slot.arrived,
-				start,
+				first,
 			},
 		);
+		self.forget_departed_above(key);
 	}
 
-	/// Forget the group gone between `key` and the next cached group: one at or below `key`
-	/// shadows it now.
+	/// Forget the group gone between `key` and the next cached group: the record at or below
+	/// `key` shadows it now, and keeps its stamped group if lower.
 	pub(super) fn forget_departed_above(&mut self, key: u64) {
 		let Some(from) = key.checked_add(1) else {
 			return;
@@ -660,8 +661,13 @@ impl TrackState {
 			Some(above) => self.cache_state().eviction.departed.range(from..above).next(),
 			None => self.cache_state().eviction.departed.range(from..).next(),
 		};
-		if let Some((&shadowed, _)) = shadowed {
-			self.cache_state_mut().eviction.departed.remove(&shadowed);
+		let Some(&shadowed) = shadowed.map(|(key, _)| key) else {
+			return;
+		};
+		let departed = &mut self.cache_state_mut().eviction.departed;
+		let gone = departed.remove(&shadowed).and_then(|gone| gone.first);
+		if let Some((_, shadow)) = departed.range_mut(..=key).next_back() {
+			shadow.keep_lowest(gone);
 		}
 	}
 
@@ -1750,27 +1756,13 @@ impl TrackState {
 			.is_some_and(|slot| slot.stamp == stamp && slot.serves_end())
 	}
 
-	/// The furthest presentation time the group at `key` could still reach: where
-	/// its immediate successor begins, or `None` when nothing proves where it stops.
-	///
-	/// An upper bound, deliberately. A frame's duration is not on the wire, so a group's
-	/// own last timestamp says where it *starts* presenting, not where it ends; only its
-	/// successor's start proves it cannot run past it. The bound is the *immediate*
-	/// servable successor's start, so an unstamped successor leaves the reach unbounded
-	/// until it presents its first frame, and so does having no successor in `servable`
-	/// at all. A successor the cache let go of still bounds it (see [`Self::departed_above`]).
-	///
-	/// `above` finds what lies above `key`, asked only once the group's own end does not bound
-	/// it, which counts only when `own`.
-	pub(super) fn reach<'a>(&'a self, key: u64, own: bool, above: &mut impl Above<'a>) -> Option<Timestamp> {
+	/// A whole group's declared end wins. Otherwise any higher frame bounds this group
+	/// or hole, since groups never overlap. A walk can judge a hole even at a held key.
+	pub(super) fn reach<'a>(&'a self, key: u64, own: bool, above: &mut Walk<'a>) -> Option<Timestamp> {
 		if own && let Some(end) = self.own_end(key) {
 			return Some(end);
 		}
-		let successor = above.successor();
-		if let Some((_, gone)) = above.departed(successor.map(|slot| slot.group.start)) {
-			return gone.start;
-		}
-		self.started_at(successor?)
+		above.successor().map(|(_, stamp)| stamp)
 	}
 
 	/// The track's timescale, or `None` on a scale-less track, or before its info is known.
@@ -1802,27 +1794,78 @@ impl TrackState {
 	}
 
 	/// Where group `key` ends, once its producer finished it whole: what bounds its reach
-	/// without a successor (see [`group::Producer::finish_at`]).
+	/// once superseded (see [`group::Producer::finish_at`]).
 	pub(super) fn own_end(&self, key: u64) -> Option<Timestamp> {
-		self.presented(self.cache_state().lookup.get(&key)?.group.end()?)
+		self.presented(self.cache_state().lookup.get(&key)?.end()?)
 	}
 
-	/// When group `key`, finished whole, stops presenting on the wall clock: its arrival plus
-	/// its span, which stands in for a successor arriving, so the last group of a paused or
-	/// finished track ages out without one. A scale-less group's span is no time, so it waits
-	/// for a successor.
-	pub(super) fn ended_at(&self, key: u64) -> Option<crate::clock::Instant> {
-		let slot = self.cache_state().lookup.get(&key)?;
-		let span = self.presented(slot.group.end()?.checked_sub(key)?)?;
-		slot.arrived.checked_add(Duration::try_from(span).ok()?)
+	/// The lowest known timestamp above `key`. Groups never overlap and frames never
+	/// decrease, so take the first stamped group and its first known frame, even on a tail.
+	/// Paired with the lowest key it holds for: a departure record's own key when the stamp
+	/// came from a group gone above it, since a lookup from that key no longer sees it. Such a
+	/// record counts only for a reader serving its own key too: one judging the keys up to its
+	/// next served group by their lowest would carry the stamp past the group it bounds.
+	pub(super) fn successor(
+		&self,
+		key: u64,
+		servable: &Servable,
+		waiter: Option<&kio::Waiter>,
+	) -> Option<(u64, Timestamp)> {
+		self.successor_below(key, servable, waiter, None)?.successor
 	}
 
-	/// The group after `key` that bounds it: the first servable one in `servable` that
-	/// [`Slot::succeeds`] it and whose first frame opened or that finished, stamped or not,
-	/// empty or not.
-	pub(super) fn successor(&self, key: u64, servable: &Servable) -> Option<&Slot> {
-		self.find_servable(servable, key.checked_add(1)?, false, |slot| {
-			(slot.succeeds() && slot.group.is_started()).then_some(slot)
+	/// [`Self::successor`] of `key`, given what a search from a key `above` it found: only the keys
+	/// up to that one are searched, so a walk down the keys scans each group once.
+	pub(super) fn successor_below(
+		&self,
+		key: u64,
+		servable: &Servable,
+		waiter: Option<&kio::Waiter>,
+		above: Option<Above>,
+	) -> Option<Above> {
+		self.timescale()?;
+		let from = key.checked_add(1)?;
+		let ceil = above.map(|above| above.from);
+		debug_assert!(ceil.is_none_or(|ceil| key < ceil), "searched down from above");
+		let near = self
+			.find_servable(servable, from, false, |slot| {
+				if ceil.is_some_and(|ceil| slot.group.start > ceil) {
+					return Some(None);
+				}
+				if !slot.succeeds() || !slot.group.is_started() {
+					return None;
+				}
+				let stamp = slot.group.timestamp()?;
+				if let Some(waiter) = waiter
+					&& slot.group.poll_aborted(waiter).is_ready()
+					&& !slot.group.is_released()
+				{
+					return None;
+				}
+				Some(Some((slot.group.start, stamp)))
+			})
+			.flatten();
+		let held = near.or(above.and_then(|above| above.held));
+		// The records `above` never saw: below the group found here, or up to where it searched from.
+		let until = match (near, ceil) {
+			(Some((near, _)), _) => Bound::Excluded(near),
+			(None, Some(ceil)) => Bound::Included(ceil),
+			(None, None) => held.map_or(Bound::Unbounded, |(held, _)| Bound::Excluded(held)),
+		};
+		let mut departed = (self.cache_ref()?.eviction.departed).range((Bound::Included(from), until));
+		let record = departed.find_map(|(&key, gone)| {
+			let (source, stamp) = gone.first?;
+			(servable.contains(key) && servable.contains(source) && held.is_none_or(|(held, _)| source < held))
+				.then_some((key, stamp))
+		});
+		let successor = match (near, above) {
+			(None, Some(above)) => record.or(above.successor),
+			_ => record.or(held),
+		};
+		Some(Above {
+			from: key,
+			held,
+			successor,
 		})
 	}
 
@@ -1833,6 +1876,16 @@ impl TrackState {
 		self.find_servable(servable, key.checked_add(1)?, false, |slot| {
 			slot.succeeds().then_some(slot)
 		})
+	}
+
+	/// Where `key`'s immediate successor in `servable` sits and when it arrived here: the
+	/// [`Self::arrival`] the cache holds, or a group it let go of below that one.
+	pub(super) fn arrived_above(&self, key: u64, servable: &Servable) -> Option<(u64, crate::clock::Instant)> {
+		let arrival = self.arrival(key, servable);
+		match self.departed_above(key, servable, arrival.map(|slot| slot.group.start)) {
+			Some((gone, record)) => Some((gone, record.arrived)),
+			None => arrival.map(|slot| (slot.group.start, slot.arrived)),
+		}
 	}
 
 	/// The slot `select` picks, with `waiter` parked on its abort.
@@ -1860,22 +1913,11 @@ impl TrackState {
 	/// a group that lands between the two restarts the clock, and an aborted successor
 	/// hands it to the next one. The clock is read only once there is a successor,
 	/// so judging the newest group, the common case, costs no clock read.
-	///
-	/// `above` finds what lies above `key`; the group's own end counts only when `own`.
-	pub(super) fn superseded<'a>(&'a self, key: u64, budget: Duration, own: bool, above: &mut impl Above<'a>) -> bool {
-		let arrival = above.arrival();
-		if let Some((_, gone)) = above.departed(arrival.map(|slot| slot.group.start)) {
-			return self.aged(gone.arrived, budget);
-		}
-		match arrival {
-			Some(successor) => self.aged(successor.arrived, budget),
-			None => own && self.ended_at(key).is_some_and(|ended| self.aged(ended, budget)),
-		}
+	pub(super) fn superseded<'a>(&'a self, budget: Duration, above: &mut Walk<'a>) -> bool {
+		above.arrived().is_some_and(|arrived| self.aged(arrived, budget))
 	}
 
-	/// Whether a full `budget` passed since a successor `arrived`, or since a group finished
-	/// whole stops presenting, which may still be ahead: a zero budget ages it only once
-	/// that comes.
+	/// Whether a full `budget` passed since a successor arrived.
 	pub(super) fn aged(&self, arrived: crate::clock::Instant, budget: Duration) -> bool {
 		let now = self.cache.pool().now_wall();
 		now >= arrived && now.saturating_duration_since(arrived) >= budget
@@ -1922,27 +1964,15 @@ impl TrackState {
 	/// delivering, so a group is abandoned only once everything it could still present
 	/// falls outside the budget.
 	///
-	/// A group's reach is bounded by its own end once finished whole, else by its immediate
-	/// successor (see [`Self::reach`]): it cannot present past where the next group begins.
-	/// The candidate itself needs no timestamp: an empty group is bounded by its stamped
-	/// successor the same way.
-	///
-	/// The wall clock judges it too: a group is also stale once its successor arrived a
-	/// full `budget` ago (see [`Self::superseded`]), so a peer whose timestamps stop
-	/// advancing or an empty successor that never presents cannot pin a superseded group.
-	/// Media time still convicts first when a burst arrives at once. A scale-less track has
-	/// no media time, so only the wall clock judges it. A group finished whole
-	/// ages from its arrival plus its span instead when no successor arrived, so the last
-	/// group of a paused or finished track ages out; one with neither is never convicted.
+	/// A whole group's end bounds its reach. For a hole or any other group the
+	/// lowest known timestamp above it does (see [`Self::reach`]). A successor also
+	/// starts the wall clock, even if it never presents a frame. Neither clock ages
+	/// the newest group.
 	///
 	/// The bound is exclusive, so the comparison is `>=` rather than `>`: the freshest frame
 	/// a group could still hold sits just *below* its reach, so an age equal to the budget
 	/// already puts every frame in it strictly past the budget. That also makes a zero
 	/// budget fall out for free instead of needing a special case.
-	///
-	/// The edge must sit strictly above the candidate. The live edge is never late
-	/// against itself, and a group received from past its first frame carries a later
-	/// frame's timestamp on a low key without being an edge at all.
 	///
 	/// A group below [`Self::cache_floor`] is stale whether or not the cache still holds
 	/// it: an eviction between selecting it and this verdict must not hand it out.
@@ -1954,16 +1984,7 @@ impl TrackState {
 
 	/// [`Self::is_stale`], saying why: the max age first, whose verdict no wider budget overturns.
 	pub(super) fn stale(&self, key: u64, edge: &Edge, budget: Duration) -> Option<Stale> {
-		if key < self.cache_floor(budget) {
-			return Some(Stale::Budget);
-		}
-		if !self.cache_state().lookup.contains_key(&key) {
-			return None;
-		}
-		if self.aged_past(key, edge) {
-			return Some(Stale::MaxAge);
-		}
-		self.drifted(key, edge, budget).then_some(Stale::Budget)
+		Judge::new(self, edge).stale(key, budget)
 	}
 
 	/// Whether group `key` is past the track's max age against the whole track, where the
@@ -1971,19 +1992,20 @@ impl TrackState {
 	/// ends before the track does, such as a bounded range, still never gets a group a fetch of
 	/// it refuses as old. Its own budget only ever judges within its window; the max age is the
 	/// publisher's, and holds whatever follows the window. Within it, the reader's budget, never
-	/// wider than the max age, already judges what this would.
-	pub(super) fn aged_past(&self, key: u64, edge: &Edge) -> bool {
+	/// wider than the max age, already judges what this would. `whole` walks the whole track.
+	pub(super) fn aged_past<'a>(&'a self, key: u64, edge: &Edge, whole: &mut Walk<'a>) -> bool {
 		let Some(bound) = self.max_age_past(key, &edge.servable) else {
 			return false;
 		};
-		let whole = Edge {
+		let all = Edge {
 			presentation: WholeEdge(std::sync::OnceLock::from(
 				*edge.whole.0.get_or_init(|| self.live_edge(&Servable::ALL)),
 			)),
 			whole: WholeEdge::default(),
 			servable: Servable::ALL,
 		};
-		self.drifted(key, &whole, bound)
+		whole.key = key;
+		self.drifted_by(key, &all, bound, true, whole)
 	}
 
 	/// The track's max age, when `servable` stops short of the whole track past `key`, so that
@@ -2031,11 +2053,12 @@ impl TrackState {
 			FeedStart::Declared(start) | FeedStart::Resolved(start) if received => placed.max(start),
 			_ => placed,
 		};
+		let mut judge = Judge::new(self, &edge);
 		for (&key, _) in self.walked(from..) {
 			if received && !self.given_up_for(from..key, budget) {
 				break;
 			}
-			if !self.is_stale(key, &edge, budget) {
+			if !judge.is_stale(key, budget) {
 				return key;
 			}
 			from = key.saturating_add(1);
@@ -2058,8 +2081,9 @@ impl TrackState {
 		let budget = self.max_age_bound().map_or(budget, |bound| budget.min(bound));
 		let edge = self.drift_edge(&Servable::ALL.below(cap));
 		let mut from = placed;
+		let mut judge = Judge::new(self, &edge);
 		for (&key, _) in self.walked(placed..cap.unwrap_or(u64::MAX).max(placed)) {
-			if !self.is_stale(key, &edge, budget) {
+			if !judge.is_stale(key, budget) {
 				return key;
 			}
 			from = key.saturating_add(1);
@@ -2095,11 +2119,8 @@ impl TrackState {
 	/// Whether group `key`, cached or not, has a successor a full `budget` behind
 	/// the edge, or one that arrived a full `budget` ago.
 	pub(super) fn drifted(&self, key: u64, edge: &Edge, budget: Duration) -> bool {
-		let mut above = Afresh {
-			state: self,
-			key,
-			servable: &edge.servable,
-		};
+		let mut above = Walk::new(self, &edge.servable);
+		above.key = key;
 		self.drifted_by(key, edge, budget, true, &mut above)
 	}
 
@@ -2112,9 +2133,9 @@ impl TrackState {
 		edge: &Edge,
 		budget: Duration,
 		own: bool,
-		above: &mut impl Above<'a>,
+		above: &mut Walk<'a>,
 	) -> bool {
-		if self.superseded(key, budget, own, above) {
+		if self.superseded(budget, above) {
 			return true;
 		}
 		self.live_above(key, edge)
@@ -2130,8 +2151,7 @@ impl TrackState {
 	/// without an end of its own is judged exactly so. One with an explicit end is judged by it
 	/// too, since its successor's leading frames may start presenting before that end.
 	///
-	/// A group landing late restarts the clock of the keys below it, and an unstamped one leaves
-	/// their reach unbounded, so no group above them stands in for their own verdict.
+	/// A group landing late restarts the wall clock below it even if it has no frames.
 	pub(super) fn drifted_through(
 		&self,
 		keys: ops::Range<u64>,
@@ -2154,14 +2174,8 @@ impl TrackState {
 				.next()
 				.is_none()
 		{
-			let mut above = Walk {
-				state: self,
-				servable: &edge.servable,
-				key: first.end - 1,
-				arrival: None,
-				successor: None,
-				departed: None,
-			};
+			let mut above = Walk::new(self, &edge.servable);
+			above.key = first.end - 1;
 			return self.drifted_by(first.end - 1, edge, budget, false, &mut above);
 		}
 		// Each key, and whether its own end counts.
@@ -2170,7 +2184,7 @@ impl TrackState {
 			if key > keys.start && slot.succeeds() {
 				judged.push((key - 1, false));
 			}
-			if key < keys.end && slot.group.end().is_some() {
+			if key < keys.end && slot.end().is_some() {
 				judged.push((key, true));
 			}
 		}
@@ -2180,14 +2194,7 @@ impl TrackState {
 		judged.retain(|(key, _)| !delivered.contains(*key));
 		judged.sort_unstable();
 		judged.dedup();
-		let mut above = Walk {
-			state: self,
-			servable: &edge.servable,
-			key: 0,
-			arrival: None,
-			successor: None,
-			departed: None,
-		};
+		let mut above = Walk::new(self, &edge.servable);
 		judged.into_iter().all(|(key, own)| {
 			above.key = key;
 			self.drifted_by(key, edge, budget, own, &mut above)
@@ -2262,11 +2269,9 @@ impl TrackState {
 		// re-selecting re-arms it.
 		let arrival = self.watch_abort(waiter, |state| state.arrival(key, servable));
 		let gone = self.departed_above(key, servable, arrival.map(|slot| slot.group.start));
-		// A group finished whole ages from its own end without one; see [`Self::ended_at`].
 		let Some(arrived) = gone
 			.map(|(_, gone)| gone.arrived)
 			.or_else(|| self.superseded_at(arrival, servable, superseded))
-			.or_else(|| self.ended_at(key))
 		else {
 			return false;
 		};
@@ -2280,29 +2285,11 @@ impl TrackState {
 		if self.timescale().is_none() {
 			return false;
 		}
-		let reach = loop {
-			if let Some(end) = self.own_end(key) {
-				break end;
-			}
-			// An abort can change reach even after the successor is stamped. Unbounded
-			// until a group shows above, or the successor presents its first frame.
-			let successor = self.watch_abort(waiter, |state| state.successor(key, servable));
-			if let Some((_, gone)) = self.departed_above(key, servable, successor.map(|slot| slot.group.start)) {
-				match gone.start {
-					Some(start) => break start,
-					None => return false,
-				}
-			}
-			let Some(successor) = successor else {
-				return false;
-			};
-			if let Some(reach) = self.started_at(successor) {
-				break reach;
-			}
-			let successor = &successor.group;
-			if successor.poll_started(waiter).is_pending() || successor.timestamp().is_none() {
-				return false;
-			}
+		let Some(reach) = self
+			.own_end(key)
+			.or_else(|| self.successor(key, servable, Some(waiter)).map(|(_, stamp)| stamp))
+		else {
+			return false;
 		};
 		// Registered before the edge is resolved, so a write crossing the deadline is
 		// either seen here or wakes us.
@@ -3084,16 +3071,17 @@ impl TrackState {
 	/// copy's holds each frame's header alone. A `live` group, one the publisher sends
 	/// rather than one answering a fill, samples the track's timeline too: a subscription
 	/// may deliver history as well, which the timeline tells apart as its frames complete.
-	pub(super) fn new_group(&self, info: group::Info, track: Info, live: bool) -> group::Producer {
+	/// Made under the track lock, so a [`group::Fresh`] until the track holds it.
+	pub(super) fn new_group(&self, info: group::Info, track: Info, live: bool) -> group::Fresh {
 		let group = match self.meta {
 			true => group::Producer::new_meta(info, track, self.cache.clone()),
 			false => group::Producer::new(info, track, self.cache.clone()),
 		};
 		let group = group.with_meter(self.ingress.meter());
-		match live {
+		group::Fresh::new(match live {
 			true => group.with_timing(self.ingest.timing().clone()),
 			false => group,
-		}
+		})
 	}
 
 	/// Record a written key. It raises the largest too, so a later group below it never
@@ -3290,10 +3278,18 @@ impl TrackState {
 
 	/// Wake the reads a group landing at `key` succeeds.
 	pub(super) fn wake_landed(&self, key: u64) {
+		// A first timestamp may tighten reach across any number of empty groups.
+		// A header or empty finish changes only the immediate arrival clock.
+		let stamped = self.timescale().is_some()
+			&& self
+				.cache_state()
+				.lookup
+				.get(&key)
+				.is_some_and(|slot| slot.group.timestamp().is_some());
 		let below = self
 			.live(..key)
 			.rev()
-			.find(|(_, slot)| slot.is_shown())
+			.find(|(_, slot)| slot.is_shown() && (!stamped || slot.group.timestamp().is_some()))
 			.map(|(below, _)| *below);
 		let oldest = self
 			.cache_state()
@@ -4957,7 +4953,7 @@ impl TrackState {
 			}
 		}
 		self.evict_expired();
-		Ok(Some(group))
+		Ok(Some(group.publish()))
 	}
 }
 
@@ -5001,7 +4997,7 @@ impl TrackState {
 			.entry(key)
 			.or_default()
 			.push(group.handle().detach());
-		Ok(group)
+		Ok(group.publish())
 	}
 
 	/// The copy of its group `reader` rides at its frame, furthest along of those that admit

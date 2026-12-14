@@ -19,5 +19,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Emit server 0.5-RTT HTTP/3 SETTINGS in moq-tokio and kuic](/quest/0.22.x/webtransport-half-rtt-settings.md) - removes the remaining native WebTransport startup RTT
+- [Emit server 0.5-RTT HTTP/3 SETTINGS in moq-uring](/quest/0.22.x/uring-webtransport-half-rtt-settings.md) - removes the remaining WebTransport startup RTT on the io_uring relay
 - [Measure known-path viewer joins independently of full discovery in the relay mesh bench](/quest/m4/perf/mesh-known-path-join.md) - measures join vs discovery cost

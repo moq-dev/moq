@@ -448,11 +448,18 @@ impl Subscriber {
 		&self,
 		ids: impl Iterator<Item = u64>,
 		visit: impl FnMut(u64, Option<std::ops::RangeInclusive<u64>>, bool),
-	) {
+	) -> u64 {
 		let mut reader = self.reader();
 		reader.window();
 		let reader = &*reader;
 		reader.window.coverage(ids, |id| reader.mirrored.ranges.get(&id), visit);
+		reader.window.revision()
+	}
+
+	/// The reader's window's revision once settled; see [`track::Subscriber::placements`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(in super::super) fn placements(&self) -> u64 {
+		self.reader().window().revision()
 	}
 
 	/// Whether an ordered read of a copy the reader keeps still waits for a group in `groups`,

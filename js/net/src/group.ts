@@ -464,7 +464,7 @@ export class Producer {
 			return {
 				started: state.frameCount > state.offset || closed !== undefined,
 				failed: closed instanceof Error,
-				first: state.unverified || state.offset !== 0 ? undefined : state.firstTimestamp,
+				first: state.unverified ? undefined : state.firstTimestamp,
 				latest: state.unverified ? undefined : state.latestTimestamp,
 			};
 		};
@@ -1751,6 +1751,8 @@ export class Consumer {
 		hooks.groupReads = (group, reads) => group.#mirrored.reads?.(reads);
 		hooks.groupTimestamp = (group) =>
 			group.#state.unverified || group.#state.offset !== 0 ? undefined : group.#state.firstTimestamp;
+		// Frame timestamps never decrease. A tail bounds earlier groups without placing frame zero.
+		hooks.groupMinimum = (group) => (group.#state.unverified ? undefined : group.#state.firstTimestamp);
 		hooks.groupLatest = (group) => (group.#state.unverified ? undefined : group.#state.latestTimestamp);
 		hooks.unverifyGroup = (group) => {
 			group.#state.unverified = true;

@@ -66,6 +66,22 @@ moq-audio's NetEq time stretch port, once part of the WebRTC child, was
 replaced by a stretch written from its published description. kongest's Cubic came from
 quinn and stays with the quinn child.
 
+The quinn child completed 2026-12-13 ([moq-dev/moq#11594](https://github.com/moq-dev/moq/pull/11594)).
+Its checked heads (quinn `main` through `d20d5fbe`, `0.11.x` through
+`71e4f567`, [quinn#2481](https://github.com/quinn-rs/quinn/pull/2481) at
+`0ebaf7e2`, and the BBR3 reference heads) and every disposition are in
+`rs/kuic/README.md`'s `Upstream` section, which the next run starts from. Its
+Goal: kuic, kuic-sock's `udp`, moq-tokio's `quic::driver`, and kongest's Cubic
+and BBR3 carry every security and correctness fix quinn landed since the last
+sync. Settled: the hard fork never merges upstream (maintainer, 2026-10-27),
+and compatibility with quinn's API is not a goal, so a fix is ported to the
+fork's shape (maintainer, 2026-11-18). Learned: a fix is often already held, so
+check the fork's code first; a fix to quinn's `Endpoint::client` or `server`
+lands in `kuic_sock::bind`, and a congestion or pacer fix in `rs/kongest`; most
+of `0.11.x` backports `main`, so compare its commits by subject. Ruled out:
+quinn's batched `read_datagrams` (`2697de1e`) waits on
+[slab-pooled zero-copy kuic](/quest/m4/relay-fast-path/quic-engine.md).
+
 Out of scope: forks moq no longer consumes (moq-dev/quiche, moq-dev/noq,
 kixelated/cros-codecs, kixelated/openh264-rs, kixelated/fflate, and
 kixelated/goog_cc, now in-tree as kongest's `gcc`), the

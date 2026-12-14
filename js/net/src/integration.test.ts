@@ -27,6 +27,7 @@ import { createMockTransportPair, frameText, manual, settlesWithin, textFrame, w
 import type { Consumer as OriginConsumer } from "./origin.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
+import { Front } from "./resume.ts";
 import { Stream } from "./stream.ts";
 import { everyRange, topPolicy, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
@@ -3062,13 +3063,17 @@ function qmuxPair(protocol: string, maxStreams: number, qmux = "qmux-01"): { cli
 	return { client, server };
 }
 
-// On lite-07 a group whose stream a newer one reset to make room ends: its reader ends with
-// TOO_FAR_BEHIND, and a reader that wants the rest fetches it whole. The reset still delivers the
-// group's header, as a RESET_STREAM_AT on qmux-02 and ahead of a plain reset on qmux-01. Mirrors the
-// Rust `a_reset_group_is_fetched_whole`.
-test.each(["qmux-01", "qmux-02"])(
-	"integration: lite-07 over %s ends a group reset to make room, and a fetch reads it whole",
-	async (qmux) => {
+// This bare wire subscriber sees TOO_FAR_BEHIND and fetches the group explicitly.
+// A routed Origin reader recovers on the original handle. The reset delivers the
+// header as RESET_STREAM_AT on qmux-02 and ahead of a plain reset on qmux-01.
+test.each([
+	{ alpn: Lite.ALPN_07, qmux: "qmux-01", routed: false },
+	{ alpn: Lite.ALPN_07, qmux: "qmux-02", routed: false },
+	{ alpn: Lite.ALPN_07, qmux: "qmux-02", routed: true },
+	{ alpn: Lite.ALPN_06, qmux: "qmux-02", routed: true },
+])(
+	"integration: $alpn over $qmux recovers a group reset to make room (routed=$routed)",
+	async ({ alpn, qmux, routed }) => {
 		using clock = manual();
 		// Advance the clock until `work` settles: a waiting open makes room once it has waited about a
 		// round trip.
@@ -3077,10 +3082,11 @@ test.each(["qmux-01", "qmux-02"])(
 			throw new Error(`${what} never settled`);
 		};
 		// One unidirectional stream of credit, so a newer group's open must reset the older one.
-		const pair = qmuxPair(Lite.ALPN_07, 1, qmux);
+		const pair = qmuxPair(alpn, 1, qmux);
 		// The server learns the negotiated protocol once its socket opens.
 		await Promise.all([pair.client.ready, pair.server.ready]);
 		const origin = new OriginProducer();
+		const front = routed ? new Front() : undefined;
 		const [client, server] = await Promise.all([
 			connect(url, { transport: pair.client }),
 			accept(pair.server, url, { publish: origin.consume() }),
@@ -3088,7 +3094,11 @@ test.each(["qmux-01", "qmux-02"])(
 		const broadcast = publish(origin, Path.from("live"));
 		// Kept, so the older group is never too old for the subscription.
 		const producer = defined(broadcast.createTrack("0", { timescale: Timescale.MILLI, maxAge: null }));
-		const remote = wireOf(client).consume(Path.from("live"));
+		// Supply a stable route explicitly. Legacy announcements mint an identity
+		// that cannot be re-requested safely, and discovery itself uses credit.
+		const wire = wireOf(client).consume(Path.from("live"));
+		front?.serve(wire);
+		const remote = front?.consumer ?? wire;
 		const subscriber = remote
 			.track("0")
 			.subscribe(withMax({ order: "descending", delay: { max: Duration.millis(30_000) } }));
@@ -3106,12 +3116,18 @@ test.each(["qmux-01", "qmux-02"])(
 			newer.finish();
 			const group = await settled(subscriber.recvGroup(), "the newer group taking the older one's credit");
 			expect(group?.start).toBe(1n);
-			expect(await settled(Promise.resolve(reset.closed), "the older group's end")).toMatchObject({
-				code: StreamCode.TooFarBehind,
-			});
+			if (!routed)
+				expect(await settled(Promise.resolve(reset.closed), "the older group's end")).toMatchObject({
+					code: StreamCode.TooFarBehind,
+				});
 
 			older.writeFrame(textFrame("b"));
 			older.finish();
+			if (routed) {
+				expect(await settled(reset.readFrame().then(frameText), "the missing suffix")).toBe("b");
+				expect(await settled(reset.readFrame(), "the recovered end")).toBeUndefined();
+				return;
+			}
 			const fetched = await settled(remote.track("0").fetchGroup(0n), "the fetch of the dropped group");
 			const frames: string[] = [];
 			for (;;) {
@@ -3122,7 +3138,8 @@ test.each(["qmux-01", "qmux-02"])(
 			expect(frames).toEqual(["a", "b"]);
 		} finally {
 			subscriber.close();
-			remote.close();
+			front?.consumer.close();
+			wire.close();
 			broadcast.close();
 			client.abort();
 			server.abort();

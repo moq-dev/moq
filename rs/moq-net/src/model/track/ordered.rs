@@ -9,14 +9,11 @@ use super::*;
 ///
 /// # Age and skipping
 ///
-/// A live join's `max` applies as this cursor reads, exactly as it does on the
-/// arrival cursor: a group is skipped once its *reach*, where its immediate successor
-/// begins, is that far behind the newest frame on the track. Nothing weaker convicts it,
-/// because the reach is the only proof that *every* frame it could still hold is past the
-/// budget: a group's own timestamps say where it starts presenting, not where it stops,
-/// and an unstamped successor leaves it unbounded and therefore kept. A backlog inside
-/// the budget is still delivered whole, as a burst in order, which is what a decoder
-/// reading a gap-free key needs.
+/// A live join applies the same [budget](Start::Live) as the arrival cursor.
+/// The wall clock starts at the next arrival. Media time measures from a whole
+/// group's end or the lowest known timestamp in any higher group, even across holes.
+/// A backlog inside the budget is still delivered whole, in order.
+///
 ///
 /// The same budget follows a group already handed out: once newer content pulls that far
 /// ahead, a read still waiting on it ends with `Error::Stream(StreamError::Old)` and the cursor moves on.

@@ -48,6 +48,10 @@
 //! `track_gap_flush` forgets every remembered gap in one hand-out, each below an aborted
 //! group still cached: the successor they share must be found once, not once per gap.
 //!
+//! `track_empty_join` places a live join over a run of empty groups beneath a stamped edge, each
+//! stale by the edge's first frame: the join must find that frame once, not once per group, so a
+//! slope over the run means each group scans the rest.
+//!
 //! `track_wall` is the wall-clock half of staleness, swept over tracks sharing one driven
 //! pool and the groups each caches: a collection pass with a parked read's deadline armed on
 //! every track (`idle`, none due, and `due`, every one due at once), and re-polling one of
@@ -1097,6 +1101,14 @@ mod drops {
 		let (readers, runs, reported, span) = case.params;
 		DropSet::new(readers, runs, reported, span)
 	}
+}
+
+/// One live join over a run of empty groups beneath a stamped edge whose span outruns the
+/// join's budget (built with the `_fuzz` feature, which reaches the crate-private join).
+#[cfg(feature = "_fuzz")]
+#[bench(args = [16u64, 256, 4096], setup = moq_net::fuzz::EmptyJoin::new, items = |empty| empty)]
+fn track_empty_join(join: &moq_net::fuzz::EmptyJoin) -> u64 {
+	join.join()
 }
 
 /// `hold` restores the runs and records each drop adds, outside the measurement.

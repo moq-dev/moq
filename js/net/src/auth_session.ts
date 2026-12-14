@@ -1,6 +1,7 @@
-import { Duration, type Instant, now, sleep, type Wall, wall, yieldNow } from "@moq/clock";
+import { Duration, type Instant, now, sleep, wall, yieldNow } from "@moq/clock";
 import { type Dispose, type GetPromise, type Getter, Once, race, Signal } from "@moq/signals";
 import type { Credential, Grant, Issued, Request, Requests } from "./auth.ts";
+import { Tally } from "./auth_tally.ts";
 import { closeReason, error, ProtocolViolation, SessionCode, SessionError, StreamCode, StreamError } from "./error.ts";
 import * as Path from "./path.ts";
 import type { Reader, Stream, Writer } from "./stream.ts";
@@ -105,21 +106,6 @@ export interface AuthWire {
 	gone(err: unknown): boolean;
 }
 
-/** The paths any of `grants` allows. Reduced once over all of them, not pairwise. */
-function union(grants: Iterable<Grant>): Grant {
-	const publish: Path.Prefix[] = [];
-	const subscribe: Path.Prefix[] = [];
-	let expires: Wall | undefined;
-	for (const grant of grants) {
-		for (const prefix of grant.publish) publish.push(prefix);
-		for (const prefix of grant.subscribe) subscribe.push(prefix);
-		// The earliest expiry is when the union next shrinks.
-		if (grant.expires !== undefined && (expires === undefined || grant.expires.lt(expires)))
-			expires = grant.expires;
-	}
-	return { publish: new Path.Prefixes(publish), subscribe: new Path.Prefixes(subscribe), expires };
-}
-
 // The transport closed under the stream, which ends the whole session rather than one token.
 function transportClosed(err: unknown): boolean {
 	return typeof err === "object" && err !== null && "source" in err && err.source === "session";
@@ -136,8 +122,7 @@ class Presented {
 	/** The handle's token this presents, or undefined for the session's own credential. */
 	readonly owner?: Token;
 
-	/** The latest grant: undefined before the first, during a retry, and once it ends here. */
-	grant?: Grant;
+	#grant?: Grant;
 	stream?: Stream;
 	/** Wakes a retry backoff early once the presentation is no longer wanted. */
 	retry?: AbortController;
@@ -149,6 +134,21 @@ class Presented {
 		this.token = token;
 		this.setup = setup;
 		this.owner = owner;
+	}
+
+	/** The latest grant: undefined before the first, during a retry, and once it ends here. */
+	get grant(): Grant | undefined {
+		return this.#grant;
+	}
+
+	/**
+	 * Hold `grant` in place of the last, counting it into `tally` in the last one's place, so the
+	 * tally never counts a grant this no longer holds. Returns whether the union may have changed.
+	 */
+	regrant(tally: Tally, grant: Grant | undefined): boolean {
+		const changed = tally.replace(this.#grant, grant);
+		this.#grant = grant;
+		return changed;
 	}
 }
 
@@ -669,16 +669,24 @@ export class AuthSession {
 	#ended = new Signal(0);
 
 	#union = new Signal<Grant | undefined>(undefined);
+	// Every presented token's grant, counted, which the union is re-derived from only when it changes.
+	#tally = new Tally();
+	// The grants changed what the union covers since #recompute last derived it.
+	#dirty = false;
 	// The union until the session ends, which is not a revocation: what the session covered
 	// ends with the session's own error, not as unauthorized.
 	#scope = new Signal<Grant | undefined>(undefined);
 	// The peer replied to some token, so the union is known even when empty.
 	#replied = false;
+	// Changed only through #add, #delete, and #answer, which keep #waiting and #setup in step.
 	#presented = new Set<Presented>();
 	// The handle's tokens as this session presents them, so a request carries only those.
 	#byToken = new Map<Token, Presented>();
-	// How many presented tokens await a reply: at setup, and with bytes. Recounted from
-	// #presented by #recount after every change to it or to an `isAnswered`.
+	// How many of #presented await a reply: at setup, and with bytes. Kept as each one's wait
+	// starts and ends, so a reply costs work in its own token alone; #recount shows them.
+	#waiting = { setup: 0, bytes: 0 };
+	// The connection's own credential among #presented, whose grant #credentialGrant shows.
+	#setup?: Presented;
 	#setupPending = new Signal(0);
 	#pending = new Signal(0);
 	// The peer's verdict on the connection credential this session presented: null once accepted,
@@ -835,8 +843,8 @@ export class AuthSession {
 			return;
 		}
 		// Only a request carries it, and the peer judges it there: no grant to wait for.
-		presented.isAnswered = true;
-		this.#presented.add(presented);
+		this.#answer(presented, true);
+		this.#add(presented);
 		token.answer();
 	}
 
@@ -845,7 +853,7 @@ export class AuthSession {
 		const presented = this.#byToken.get(token);
 		if (!presented || presented.withdrawn) return;
 		presented.withdrawn = true;
-		presented.grant = undefined;
+		this.#grant(presented, undefined);
 		// The stream's loop notices and ends the presentation; one still opening checks on
 		// arrival, and one waiting to retry wakes. One without a stream to come (carried only by
 		// requests) ends here.
@@ -853,7 +861,7 @@ export class AuthSession {
 		else if (presented.retry) presented.retry.abort();
 		else if (!this.#wire) {
 			presented.ended = true;
-			this.#presented.delete(presented);
+			this.#delete(presented);
 			this.#byToken.delete(token);
 			this.#ended.update((n) => n + 1);
 		}
@@ -982,20 +990,20 @@ export class AuthSession {
 	close(err: Error = new Error("session closed")) {
 		if (this.#closed) return;
 		this.#closed = true;
-		for (const presented of this.#presented) {
+		for (const presented of [...this.#presented]) {
 			presented.ended = true;
-			presented.isAnswered = true;
-			presented.grant = undefined;
+			this.#answer(presented, true);
+			this.#grant(presented, undefined);
 			presented.retry?.abort();
+			this.#delete(presented);
 		}
-		this.#presented.clear();
 		this.#byToken.clear();
 		this.#recompute();
 		this.#state.detach(this, err);
 	}
 
 	#present(wire: AuthWire, presented: Presented) {
-		this.#presented.add(presented);
+		this.#add(presented);
 		this.#recount();
 		void this.#run(wire, presented);
 	}
@@ -1046,7 +1054,11 @@ export class AuthSession {
 							reply.grant.expires === undefined
 								? undefined
 								: wall().add(Duration.millis(reply.grant.expires));
-						presented.grant = { publish: reply.grant.publish, subscribe: reply.grant.subscribe, expires };
+						this.#grant(presented, {
+							publish: reply.grant.publish,
+							subscribe: reply.grant.subscribe,
+							expires,
+						});
 						answered = granted = replied = true;
 						delay = undefined;
 						this.#replied = true;
@@ -1117,11 +1129,11 @@ export class AuthSession {
 				(refused === undefined && this.#state.own)
 			)
 				break;
-			presented.grant = undefined;
+			this.#grant(presented, undefined);
 			granted = false;
 			// Unanswered again, as on its first presentation: a request or publication the token
 			// might cover waits for the retry's verdict rather than being judged without it.
-			presented.isAnswered = false;
+			this.#answer(presented, false);
 			this.#recompute();
 			delay = delay === undefined ? RETRY_INITIAL : delay.mul(2).min(RETRY_MAX);
 			presented.retry = new AbortController();
@@ -1150,11 +1162,11 @@ export class AuthSession {
 			);
 		}
 		presented.ended = true;
-		presented.grant = undefined;
+		this.#grant(presented, undefined);
 		// A token that ends unanswered counts as answered for enforcement: its refusal is
 		// the reply.
-		presented.isAnswered = true;
-		this.#presented.delete(presented);
+		this.#answer(presented, true);
+		this.#delete(presented);
 		const owner = presented.owner;
 		if (owner && this.#byToken.get(owner) === presented) this.#byToken.delete(owner);
 		this.#ended.update((n) => n + 1);
@@ -1181,36 +1193,58 @@ export class AuthSession {
 
 	/** The peer granted `presented`: it counts as answered, and so does the handle's token. */
 	#answered(presented: Presented) {
-		presented.isAnswered = true;
+		this.#answer(presented, true);
 		if (presented.owner) presented.owner.inband = true;
 		presented.owner?.answer();
 	}
 
-	/** Count the presented tokens still awaiting a reply, for enforcement and the setup wait. */
+	/** Show the presented tokens still awaiting a reply, for enforcement and the setup wait. */
 	#recount() {
-		let setup = 0;
-		let pending = 0;
-		for (const presented of this.#presented) {
-			if (presented.isAnswered) continue;
-			if (presented.setup) setup += 1;
-			if (presented.token.byteLength > 0) pending += 1;
-		}
-		this.#setupPending.set(setup);
-		this.#pending.set(pending);
+		this.#setupPending.set(this.#waiting.setup);
+		this.#pending.set(this.#waiting.bytes);
 	}
 
+	#add(presented: Presented) {
+		this.#presented.add(presented);
+		if (presented.setup) this.#setup = presented;
+		this.#wait(presented, 1);
+	}
+
+	#delete(presented: Presented) {
+		if (!this.#presented.delete(presented)) return;
+		if (this.#setup === presented) this.#setup = undefined;
+		this.#wait(presented, -1);
+	}
+
+	/** Mark whether the peer answered `presented`, counting its wait in or out. */
+	#answer(presented: Presented, answered: boolean) {
+		const held = this.#presented.has(presented);
+		if (held) this.#wait(presented, -1);
+		presented.isAnswered = answered;
+		if (held) this.#wait(presented, 1);
+	}
+
+	/** Count `presented`'s wait for a reply, if it awaits one, into #waiting (`by` 1) or out (-1). */
+	#wait(presented: Presented, by: 1 | -1) {
+		if (presented.isAnswered) return;
+		if (presented.setup) this.#waiting.setup += by;
+		if (presented.token.byteLength > 0) this.#waiting.bytes += by;
+	}
+
+	/** Set `presented`'s grant, counting it into the union in place of the one it held. */
+	#grant(presented: Presented, grant: Grant | undefined) {
+		if (presented.regrant(this.#tally, grant)) this.#dirty = true;
+	}
+
+	// Re-derives the union only once the grants changed what it covers, or on the first reply.
 	#recompute() {
 		this.#recount();
-		const granted: Grant[] = [];
-		let credential: Grant | undefined;
-		for (const presented of this.#presented) {
-			if (presented.grant) granted.push(presented.grant);
-			if (presented.setup) credential = presented.grant;
-		}
+		const credential = this.#setup?.grant;
 		if (!grantsEqual(credential, this.#credentialGrant.peek())) this.#credentialGrant.set(credential);
-		// Undefined until the first reply; an empty union afterwards grants nothing.
-		if (granted.length > 0 || this.#replied) {
-			const next = union(granted);
+		// Undefined until the first reply, which every grant is; an empty union afterwards grants nothing.
+		if (this.#replied && (this.#dirty || this.#union.peek() === undefined)) {
+			this.#dirty = false;
+			const next = this.#tally.union();
 			if (!grantsEqual(next, this.#union.peek())) this.#union.set(next);
 			if (!this.#closed && !grantsEqual(next, this.#scope.peek())) this.#scope.set(next);
 		}

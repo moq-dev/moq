@@ -499,6 +499,9 @@ pub(in crate::model) struct Window {
 	/// The keys of the time-start ranges among those, so [`Self::unplaced_times`] visits no
 	/// other span.
 	reached_back: BTreeSet<u64>,
+	/// Moves each time a span is placed, so a reader of [`Self::coverage`] knows when to look
+	/// again: see [`Self::revision`].
+	revision: u64,
 }
 
 /// One non-empty range, resolved.
@@ -589,6 +592,7 @@ impl Window {
 			named: BTreeMap::new(),
 			unnamed: 0,
 			reached_back: BTreeSet::new(),
+			revision: 0,
 		};
 		for range in ranges.values() {
 			window.count_budget(range);
@@ -798,6 +802,21 @@ impl Window {
 			let unresolved = pending || span.is_some_and(|span| span.looking.is_some() || span.waiting);
 			visit(id, groups, unresolved);
 		}
+	}
+
+	/// Changes whenever a span is placed or placed anew, by an edit or as what it waited on
+	/// arrives, so it changes whenever [`Self::coverage`] may report other groups.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub fn revision(&self) -> u64 {
+		self.revision
+	}
+
+	/// Take `next`'s ranges and placements in place of these, moving [`Self::revision`] on
+	/// from this window's rather than restarting it.
+	pub fn replace(&mut self, next: Window) {
+		let revision = self.revision;
+		*self = next;
+		self.revision = self.revision.wrapping_add(revision).wrapping_add(1);
 	}
 
 	/// [`Self::budget`] with each range's staleness taken from `ranges`, by key, rather than
@@ -1455,6 +1474,7 @@ impl Window {
 
 	/// Hold `span` under `key`, counting the groups it reads and where it starts.
 	fn count(&mut self, key: u64, mut span: Span) {
+		self.revision = self.revision.wrapping_add(1);
 		(span.groups, span.missable) = span.reads();
 		span.layer = span.budgeted();
 		if let Some(run) = &span.groups {
