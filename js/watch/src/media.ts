@@ -4,12 +4,10 @@ import { Errors as NetError } from "@moq/net";
 import { type Effect, type Getter, type GetterInit, getter } from "@moq/signals";
 
 /**
- * Open a media subscription at a fixed time or join live at its min delay. A time start stays
- * history on every update, subject to publisher retention and without live expiry.
- * An update keeps each live join's lag and retunes
- * only its max (see `Container.update`): a changed lag resolves again, which would place the join
- * anew and skip media buffered behind it. An `order` is asked on the range too, and an update
- * carries a change of it where the wire can (moq-transport fixes the order at subscribe time).
+ * Open a media subscription at a fixed time or join live at its min delay. Once a seek
+ * delivers its first group, keep that placement and apply live expiry there.
+ * Updates keep a live join's lag and retune its max, priority, and order where supported.
+ * Changing the lag would place the join anew and skip media buffered behind it.
  *
  * @internal
  */
@@ -19,7 +17,7 @@ export function subscribeMedia(
 		broadcast: Moq.Broadcast.Consumer;
 		track: string;
 		/** The group containing this time in the track's timescale, when known. */
-		start?: bigint;
+		seek?: { time: bigint; group: Getter<bigint | undefined> };
 		priority: GetterInit<number>;
 		delay: Getter<Container.Delay>;
 		/** The group order to ask for, the publisher's default (newest first) when omitted. */
@@ -29,19 +27,20 @@ export function subscribeMedia(
 	if (effect.get(props.broadcast.closed) !== undefined) return;
 	const priority = getter(props.priority);
 	const order = props.order === undefined ? undefined : getter(props.order);
-	const range = (level: number, order: Moq.Track.Order | undefined): Moq.Track.Range => ({
-		start: props.start,
-		priority: level,
-		order,
-	});
+	const initial = { priority: priority.peek(), order: order?.peek(), start: props.seek?.time };
 	const subscriber = props.broadcast
 		.track(props.track)
-		.subscribe(Container.subscription(props.delay.peek(), { ranges: [range(priority.peek(), order?.peek())] }));
+		.subscribe(Container.subscription(props.delay.peek(), { ranges: [initial] }));
 	effect.cleanup(() => subscriber.close());
 
 	effect.run((inner) => {
-		const asked = {
-			ranges: [range(inner.get(priority), order && inner.get(order))],
+		// A time start has no expiry. Once resolved, name its group as an already placed
+		// live join so even a zero max can shed stale groups without seeking again.
+		const group = props.seek && inner.get(props.seek.group);
+		const start = group === undefined ? props.seek?.time : undefined;
+		const asked: Moq.Track.Subscription = {
+			ranges: [{ priority: inner.get(priority), order: order && inner.get(order), start }],
+			placed: group === undefined ? undefined : new Map([[0, group]]),
 		};
 		const delay = inner.get(props.delay);
 		subscriber.update(Container.update(delay, subscriber.subscription.peek() ?? {}, asked));

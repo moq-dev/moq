@@ -665,6 +665,7 @@ class Rendition {
 	// is only held until the first one opens.
 	consumer?: Container.Consumer;
 	#predecessor?: Container.Consumer;
+	#seekGroup?: Once<bigint>;
 
 	#signals = new Effect();
 
@@ -734,18 +735,21 @@ class Rendition {
 		// The serving hop can be several groups ahead of the outgoing reader during a burst.
 		// Only an absolute time places both renditions at the same picture. Older peers may
 		// have no track info, in which case keep the ordinary live join.
-		let start: bigint | undefined;
+		let seek: { time: bigint; group: Once<bigint> } | undefined;
 		if (playhead) {
 			const info = await this.broadcast
 				.track(this.name)
 				.info({ signal: effect.abort })
 				.catch(() => undefined);
 			if (effect.abort.aborted) return;
-			if (info?.timescale)
-				start = BigInt(Moq.Time.floorAt(Moq.Time.Timestamp.fromMicros(playhead.asMicros()), info.timescale));
+			if (info?.timescale) {
+				const at = Moq.Time.Timestamp.fromMicros(playhead.asMicros());
+				seek = { time: BigInt(Moq.Time.floorAt(at, info.timescale)), group: new Once() };
+			}
 		}
+		this.#seekGroup = seek?.group;
 		const sub = subscribeMedia(effect, {
-			start,
+			seek,
 			broadcast: this.broadcast,
 			track: this.name,
 			priority: this.#priority,
@@ -767,10 +771,7 @@ class Rendition {
 					const generation = this.#generation;
 					// Decode the group's preroll for references, but never promote it through
 					// the normal handoff slack before the switch point.
-					if (
-						(generation === 0 && start !== undefined && playhead && timestamp.lt(playhead)) ||
-						this.#late(timestamp)
-					)
+					if ((generation === 0 && seek && playhead && timestamp.lt(playhead)) || this.#late(timestamp))
 						return;
 
 					if (this.first.peek() === undefined) this.first.set(timestamp);
@@ -1023,6 +1024,10 @@ class Rendition {
 	// whose tail a zero max delay gave up on. Only a declared end followed by a later group establishes
 	// another timeline; a marker from older history cannot end live media.
 	#onRead(read: Container.Read, latest: bigint | undefined): void {
+		if (this.#seekGroup && read.kind !== "gap") {
+			this.#seekGroup.set(read.group);
+			this.#seekGroup = undefined;
+		}
 		if (read.kind === "gap") {
 			if (latest !== undefined) this.#holed = true;
 		} else if (read.kind === "end") {
