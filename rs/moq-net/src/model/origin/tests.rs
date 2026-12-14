@@ -72,7 +72,7 @@ fn route_changes(stream: &crate::route::node::Stream) -> Vec<(Path, bool)> {
 
 /// The forwarding node of the relay `relay`.
 fn node_id(relay: u64) -> crate::route::NodeName {
-	crate::route::NodeName { relay, marked: false }
+	crate::route::NodeName::new(crate::NodeId::new(relay).unwrap())
 }
 
 fn hops(ids: &[u64]) -> Hops {
@@ -10156,7 +10156,7 @@ fn ranked_entry(prefix: &Path, id: u64, seed: [u8; 8]) -> RouteEntry {
 		link: Link::Peer,
 		marked: false,
 		node: (!seed[3].is_multiple_of(3)).then_some(crate::route::NodeName {
-			relay: u64::from(seed[3] % 2),
+			relay: crate::NodeId::new(1 + u64::from(seed[3] % 2)).unwrap(),
 			marked: false,
 		}),
 		lane: Lane {
@@ -10286,7 +10286,7 @@ proptest::proptest! {
 				_ => Link::Upstream,
 			};
 			let node = seed[2].is_multiple_of(2).then_some(crate::route::NodeName {
-				relay: u64::from(seed[2] / 2 % 3) + 10,
+				relay: crate::NodeId::new(u64::from(seed[2] / 2 % 3) + 10).unwrap(),
 				marked: seed[1].is_multiple_of(2),
 			});
 			let mut chain = Vec::new();
@@ -10297,7 +10297,7 @@ proptest::proptest! {
 				chain.push(Hop::new(u64::from(seed[4] % 3) + 1 + u64::from(k)).unwrap());
 			}
 			if let Some(n) = node {
-				chain.push(Hop::new(n.relay).unwrap());
+				chain.push(Hop::from(n.relay));
 			}
 			let mut hops = Hops::new();
 			for hop in chain {
@@ -10865,7 +10865,7 @@ async fn own_claims_preserves_explicit_end_when_minted_publisher_has_backup() {
 				local: false,
 				view_local: false,
 				role: Role::Routing(crate::route::NodeName {
-					relay: 2,
+					relay: crate::NodeId::new(2).unwrap(),
 					marked: false,
 				}),
 			},
@@ -10959,7 +10959,7 @@ async fn rooted_own_cursor_receives_covering_claims() {
 			RouteInfo::new()
 				.with_identity("real-room".parse().unwrap(), 0)
 				.with_node(Some(crate::route::NodeName {
-					relay: 2,
+					relay: crate::NodeId::new(2).unwrap(),
 					marked: false,
 				}))
 				.with_cost(1),
@@ -11006,7 +11006,7 @@ async fn stacked_non_dominating_lite07_claims_skip_own_cursor_dominance_recomput
 				RouteInfo::new()
 					.with_identity(format!("marked-{i}").parse().unwrap(), 0)
 					.with_node(Some(crate::route::NodeName {
-						relay: 2 + i,
+						relay: crate::NodeId::new(2 + i).unwrap(),
 						marked: true,
 					}))
 					.with_marked(true)
@@ -11028,7 +11028,7 @@ async fn stacked_non_dominating_lite07_claims_skip_own_cursor_dominance_recomput
 					.with_identity(crate::identity::minted(), 0)
 					.with_hops(hops(&[99, 200 + i]))
 					.with_node(Some(crate::route::NodeName {
-						relay: 200 + i,
+						relay: crate::NodeId::new(200 + i).unwrap(),
 						marked: false,
 					}))
 					.with_cost(10 + i),

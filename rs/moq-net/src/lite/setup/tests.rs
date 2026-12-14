@@ -329,7 +329,7 @@ fn lite07_declares_the_node_instead_of_the_hop() {
 	let version = Version::Lite07;
 	let msg = Setup {
 		hop: Some(crate::Hop::new(42).unwrap()),
-		node: Some(crate::route::NodeName::new(7)),
+		node: Some(crate::route::NodeName::new(crate::NodeId::new(7).unwrap())),
 		..Default::default()
 	};
 	let got = Setup::decode_slice(&msg.encode_bytes(version).unwrap(), version)

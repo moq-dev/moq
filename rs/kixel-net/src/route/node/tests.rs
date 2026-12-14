@@ -5,7 +5,7 @@ use super::*;
 use crate::route::relay::{Edit, Hop, Offer, Role};
 
 fn id(relay: u64) -> NodeName {
-	NodeName { relay, marked: false }
+	NodeName::new(crate::NodeId::new(relay).unwrap())
 }
 
 /// An own claim filed as having crossed a marked link.
@@ -876,7 +876,9 @@ fn own_batch_overlong_claim_only_affects_itself() {
 		priority: i8::MAX,
 		draining: false,
 		unavailable: false,
-		chain: (10..10 + crate::route::MAX_HOPS as u64).collect(),
+		chain: (10..10 + crate::route::MAX_HOPS as u64)
+			.map(|n| Id::new(n).unwrap())
+			.collect(),
 		marked: false,
 	});
 	node.own_batch([
@@ -919,7 +921,7 @@ fn restate_batch_does_not_republish_copy_held_by_withdraw() {
 			priority: 0,
 			draining: false,
 			unavailable: false,
-			chain: vec![50],
+			chain: vec![Id::new(50).unwrap()],
 			marked: false,
 		})
 	};

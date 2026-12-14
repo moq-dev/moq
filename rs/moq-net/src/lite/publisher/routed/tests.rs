@@ -951,7 +951,7 @@ fn withdrawn_routed_claims_give_back_their_room() {
 		local: false,
 		view_local: false,
 		role: crate::route::relay::Role::Routing(crate::route::NodeName {
-			relay: 7,
+			relay: crate::NodeId::new(7).unwrap(),
 			marked: false,
 		}),
 	};

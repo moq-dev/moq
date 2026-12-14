@@ -1,5 +1,12 @@
 use super::*;
 
+#[test]
+fn a_claim_chain_refuses_a_zero_relay() {
+	// Cost, above, flags, priority, then two relays.
+	let mut r = Decoder::new(&[0, 0, 0, 0, 2, 1, 0], Version::Lite07.into());
+	assert!(matches!(decode_claim(&mut r, 0), Err(DecodeError::InvalidValue)));
+}
+
 /// A claim's chain names at most 31 relays: one more would be the Relay of a node that
 /// does not take the claim, so the codec refuses it in both directions.
 #[test]
@@ -11,7 +18,7 @@ fn a_claim_chain_at_the_hop_limit_is_refused() {
 		priority: i8::MAX,
 		draining: false,
 		unavailable: false,
-		chain: (1..=relays).collect(),
+		chain: (1..=relays).map(|id| crate::NodeId::new(id).unwrap()).collect(),
 		marked: false,
 	};
 	let encode = |relays: u64| {

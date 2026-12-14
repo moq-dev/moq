@@ -78,7 +78,7 @@ macro_rules! opaque {
 opaque!((), u8, u32, u64);
 
 /// A relay's routing identity.
-pub type Id = u64;
+pub type Id = crate::NodeId;
 
 /// A route metric: the sum of configured link costs.
 pub type Metric = u64;

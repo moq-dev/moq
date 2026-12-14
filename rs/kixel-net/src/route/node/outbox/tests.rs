@@ -2,11 +2,11 @@ use super::*;
 use crate::route::node::Attr;
 
 const ORIGIN: NodeName = NodeName {
-	relay: 9,
+	relay: crate::NodeId::new(9).unwrap(),
 	marked: false,
 };
 const FAR: NodeName = NodeName {
-	relay: 7,
+	relay: crate::NodeId::new(7).unwrap(),
 	marked: false,
 };
 
@@ -30,7 +30,7 @@ fn eager() -> Outbox {
 
 fn hop(relay: u64, session: u64) -> Hop {
 	Hop {
-		node: NodeName { relay, marked: false },
+		node: NodeName::new(crate::NodeId::new(relay).unwrap()),
 		session,
 	}
 }
@@ -544,7 +544,7 @@ fn mixed_revisions_send_the_replacement_first() {
 /// be reversed only if the destination must itself wait for the source.
 #[test]
 fn only_cycles_can_break_handoff_order() {
-	let ids = [ORIGIN, FAR, NodeName::new(5)];
+	let ids = [ORIGIN, FAR, NodeName::new(crate::NodeId::new(5).unwrap())];
 	let edges = [(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1)];
 	for mask in 0..1 << edges.len() {
 		let moves: Vec<_> = edges
@@ -554,7 +554,7 @@ fn only_cycles_can_break_handoff_order() {
 			.collect();
 		let mut outbox = eager();
 		for (i, id) in ids.into_iter().enumerate() {
-			let path = offer(&[hop(id.relay, 0), hop(1, id.relay)]);
+			let path = offer(&[hop(id.relay.get(), 0), hop(1, id.relay.get())]);
 			outbox.flushed([queued(
 				Msg::Route {
 					origin: id,

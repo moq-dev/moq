@@ -274,13 +274,12 @@ impl<'a> Message<'a> for Setup {
 			if !version.has_routes() {
 				return Err(EncodeError::Version);
 			}
-			if node.relay == 0 || node.marked {
+			if node.marked {
 				return Err(EncodeError::InvalidState);
 			}
 			let mut value = Vec::new();
 			let mut body = Encoder::new(&mut value, version.into());
-			body.varint(node.relay)?;
-			body.bool(false);
+			super::announce::encode_node(&mut body, node)?;
 			params.set_bytes(PARAM_HOP, value);
 		}
 		if let Some(implementation) = &self.implementation {
@@ -351,13 +350,11 @@ impl<'a> Message<'a> for ReceivedSetup {
 				None => (None, None),
 				Some(value) => {
 					let mut body = Decoder::new(value, version.into());
-					let relay = body.varint()?;
-					// A session's node is never a marked identity, which holds none.
-					let marked = body.bool()?;
-					if relay == 0 || marked || !body.is_empty() {
+					let node = super::announce::decode_session_node(&mut body)?;
+					if !body.is_empty() {
 						return Err(DecodeError::InvalidValue);
 					}
-					(None, Some(crate::route::NodeName::new(relay)))
+					(None, Some(node))
 				}
 			},
 			false => {

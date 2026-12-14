@@ -22,6 +22,8 @@ use std::{
 
 use super::*;
 
+// The prototype and simulated publisher identities use zero-based indices.
+type Id = u64;
 pub(super) type Node = usize;
 
 /// How long one round of deliveries takes on the mocked clock.

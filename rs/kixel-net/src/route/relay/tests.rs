@@ -1,13 +1,17 @@
 use super::*;
 
+fn id(raw: u64) -> Id {
+	Id::new(raw).unwrap()
+}
+
 const ROOT: &str = "";
 
 fn p(path: &str) -> Path {
 	Path::new(path).expect("a path")
 }
 
-fn node(relay: Id) -> NodeName {
-	NodeName { relay, marked: false }
+fn node(relay: u64) -> NodeName {
+	NodeName::new(id(relay))
 }
 
 fn port(role: Role) -> Port {
@@ -23,7 +27,7 @@ fn port(role: Role) -> Port {
 
 type Relay = Router<usize, u64, u64>;
 
-fn relay(me: Id) -> Relay {
+fn relay(me: u64) -> Relay {
 	Router::new(node(me), debounce(HOP))
 }
 
@@ -61,7 +65,7 @@ fn live(cost: Metric) -> Change<u64> {
 }
 
 /// A route from routing neighbour `via`, as `node(via)`, to forwarding node `origin`.
-fn route(origin: Id, via: Id, cost: Metric) -> Msg<u64, Run> {
+fn route(origin: u64, via: u64, cost: Metric) -> Msg<u64, Run> {
 	let path = vec![
 		Hop {
 			node: node(origin),
@@ -136,7 +140,7 @@ fn each_claimant_exports_its_best_way() {
 	let broadcast = (p("live"), 7);
 	// Node 5 is cheaper through 2 than through 3; node 4, only through 3, costs more still.
 	for (origin, via, cost) in [(5, 2, 1), (5, 3, 2), (4, 3, 3)] {
-		router.recv(via, route(origin, via as Id, cost)).unwrap();
+		router.recv(via, route(origin, via as u64, cost)).unwrap();
 		let claims = Msg::Claims {
 			origin: node(origin),
 			changes: vec![(broadcast.clone(), claim(run(1), 0))],
@@ -149,7 +153,7 @@ fn each_claimant_exports_its_best_way() {
 		.collect();
 	ways.sort_by_key(|(origin, next, ..)| {
 		let (Next::Via(session) | Next::Local(session)) = *next;
-		(origin.relay, session)
+		(origin.relay.get(), session)
 	});
 	assert_eq!(
 		ways,
@@ -358,7 +362,7 @@ fn a_named_request_outside_its_tier_follows_a_filing_with_a_way() {
 fn a_named_request_outside_its_tier_follows_a_copy_known_available() {
 	let mut router = Router::<usize, u64, Run>::new(node(1), debounce(HOP));
 	for peer in [2, 3, 4] {
-		open(&mut router, peer, Role::Routing(node(peer as Id)));
+		open(&mut router, peer, Role::Routing(node(peer as u64)));
 	}
 	router.recv(2, route(6, 2, 1)).unwrap();
 	router.recv(3, route(5, 3, 1)).unwrap();
@@ -408,7 +412,7 @@ fn a_named_request_outside_its_tier_follows_a_copy_known_available() {
 fn a_named_request_outside_its_tier_follows_the_deepest_of_equal_copies() {
 	let mut router = Router::<usize, u64, Run>::new(node(1), debounce(HOP));
 	for peer in [2, 3] {
-		open(&mut router, peer, Role::Routing(node(peer as Id)));
+		open(&mut router, peer, Role::Routing(node(peer as u64)));
 	}
 	router.recv(2, route(6, 2, 1)).unwrap();
 	router.recv(3, route(5, 3, 1)).unwrap();
@@ -433,15 +437,18 @@ fn a_named_request_outside_its_tier_follows_the_deepest_of_equal_copies() {
 }
 
 /// A live claim with `chain`.
-fn chained(chain: Vec<Id>) -> Change<Run> {
+fn chained(chain: Vec<u64>) -> Change<Run> {
 	let Change::Live(claim) = claim(run(0), 0) else {
 		unreachable!("a live claim");
 	};
-	Change::Live(Claim { chain, ..claim })
+	Change::Live(Claim {
+		chain: chain.into_iter().map(id).collect(),
+		..claim
+	})
 }
 
 /// What `peer` was told of each broadcast's chain.
-fn chains(out: Vec<(usize, Msg<u64, Run>)>, peer: usize) -> BTreeMap<Broadcast<u64>, Vec<Id>> {
+fn chains(out: Vec<(usize, Msg<u64, Run>)>, peer: usize) -> BTreeMap<Broadcast<u64>, Vec<u64>> {
 	(out.into_iter())
 		.filter(|(to, _)| *to == peer)
 		.flat_map(|(_, msg)| match msg {
@@ -449,7 +456,7 @@ fn chains(out: Vec<(usize, Msg<u64, Run>)>, peer: usize) -> BTreeMap<Broadcast<u
 			_ => Vec::new(),
 		})
 		.filter_map(|(broadcast, change)| match change {
-			Change::Live(claim) => Some((broadcast, claim.chain)),
+			Change::Live(claim) => Some((broadcast, claim.chain.into_iter().map(Id::get).collect())),
 			_ => None,
 		})
 		.collect()
@@ -466,12 +473,12 @@ fn a_holder_restating_its_copy_still_holds_it() {
 	router.recv(2, route(2, 2, 1)).unwrap();
 	router.recv(4, route(4, 4, 2)).unwrap();
 	let broadcast = (p("live"), 7);
-	let claims = |origin: Id, change: Change<Run>, floor: Rev| Msg::Claims {
+	let claims = |origin: u64, change: Change<Run>, floor: Rev| Msg::Claims {
 		origin: node(origin),
 		changes: vec![(broadcast.clone(), change)],
 		floor,
 	};
-	let copy = |chain: Vec<Id>, epoch: u64, cost: Metric| {
+	let copy = |chain: Vec<u64>, epoch: u64, cost: Metric| {
 		let Change::Live(claim) = chained(chain) else {
 			unreachable!("a live claim");
 		};
@@ -525,7 +532,7 @@ fn a_neighbour_restating_its_copy_still_holds_it() {
 		changes: vec![(broadcast.clone(), change)],
 		floor,
 	};
-	let give = |chain: Vec<Id>, epoch: u64, cost: Metric| {
+	let give = |chain: Vec<u64>, epoch: u64, cost: Metric| {
 		let Change::Live(claim) = chained(chain) else {
 			unreachable!("a live claim");
 		};
@@ -585,7 +592,7 @@ fn a_holder_overtaken_by_a_newer_route_claims_again() {
 	router.recv(4, route(4, 4, 2)).unwrap();
 	router.recv(5, route(4, 5, 3)).unwrap();
 	let broadcast = (p("live"), 7);
-	let claims = |origin: Id, change: Change<Run>, floor: Rev| Msg::Claims {
+	let claims = |origin: u64, change: Change<Run>, floor: Rev| Msg::Claims {
 		origin: node(origin),
 		changes: vec![(broadcast.clone(), change)],
 		floor,
@@ -627,7 +634,7 @@ fn ending_an_exact_claim_leaves_a_broader_one() {
 	router.recv(2, route(2, 2, 1)).unwrap();
 	router.recv(4, route(4, 4, 2)).unwrap();
 	let broadcast = (p("live"), 7);
-	let claims = |origin: Id, change: Change<Run>, floor: Rev| Msg::Claims {
+	let claims = |origin: u64, change: Change<Run>, floor: Rev| Msg::Claims {
 		origin: node(origin),
 		changes: vec![(broadcast.clone(), change)],
 		floor,
@@ -672,14 +679,14 @@ fn a_claim_lost_beside_an_ended_one() {
 		if other {
 			router.recv(4, route(4, 4, 2)).unwrap();
 		}
-		let live = |path: &str, chain: Vec<Id>, above: u64| {
+		let live = |path: &str, chain: Vec<u64>, above: u64| {
 			let Change::Live(claim) = chained(chain) else {
 				unreachable!("a live claim");
 			};
 			let item = Run { epoch: 0, above };
 			((p(path), 7), Change::Live(Claim { item, ..claim }))
 		};
-		let claims = |origin: Id, changes, floor: Rev| Msg::Claims {
+		let claims = |origin: u64, changes, floor: Rev| Msg::Claims {
 			origin: node(origin),
 			changes,
 			floor,
@@ -715,14 +722,14 @@ fn a_lost_copy_beside_an_ended_claim_ends_no_other_path() {
 	open(&mut router, 4, Role::Routing(node(4)));
 	router.recv(2, route(2, 2, 1)).unwrap();
 	router.recv(4, route(4, 4, 2)).unwrap();
-	let live = |path: &str, identity: u64, chain: Vec<Id>, above: u64| {
+	let live = |path: &str, identity: u64, chain: Vec<u64>, above: u64| {
 		let Change::Live(claim) = chained(chain) else {
 			unreachable!("a live claim");
 		};
 		let item = Run { epoch: 0, above };
 		((p(path), identity), Change::Live(Claim { item, ..claim }))
 	};
-	let claims = |origin: Id, changes, floor: Rev| Msg::Claims {
+	let claims = |origin: u64, changes, floor: Rev| Msg::Claims {
 		origin: node(origin),
 		changes,
 		floor,
@@ -787,7 +794,7 @@ fn a_chain_is_never_told_past_the_longest_path() {
 	open(&mut router, 3, Role::Scoped(vec![p(ROOT)]));
 	router.recv(2, route(2, 2, 1)).unwrap();
 	let changes = [("short", MAX_HOPS - 2), ("long", MAX_HOPS - 1)]
-		.map(|(path, len)| ((p(path), 7), chained((100..100 + len as Id - 1).chain([2]).collect())))
+		.map(|(path, len)| ((p(path), 7), chained((100..100 + len as u64 - 1).chain([2]).collect())))
 		.to_vec();
 	router
 		.recv(
@@ -817,12 +824,12 @@ fn an_endpoint_names_itself_in_no_chain() {
 	let mut router = Router::<usize, u64, Run>::new(node(1), debounce(HOP));
 	router.endpoint();
 	open(&mut router, 4, Role::Scoped(vec![p(ROOT)]));
-	let longest: Vec<Id> = (100..100 + MAX_HOPS as Id - 1).collect();
+	let longest: Vec<u64> = (100..100 + MAX_HOPS as u64 - 1).collect();
 	let changes = vec![((p("taken"), 7), chained(longest.clone()))];
 	router.recv(4, Msg::Announce { changes }).unwrap();
 	let own = router.own().1;
 	assert!(
-		matches!(own.get(&(p("taken"), 7)), Some(claim) if claim.chain == longest),
+		matches!(own.get(&(p("taken"), 7)), Some(claim) if claim.chain.iter().map(|id| id.get()).eq(longest.iter().copied())),
 		"{own:?}"
 	);
 
@@ -831,7 +838,7 @@ fn an_endpoint_names_itself_in_no_chain() {
 	open(&mut router, 2, Role::Routing(node(2)));
 	open(&mut router, 3, Role::Scoped(vec![p(ROOT)]));
 	router.recv(2, route(2, 2, 1)).unwrap();
-	let long: Vec<Id> = (100..100 + MAX_HOPS as Id - 2).chain([2]).collect();
+	let long: Vec<u64> = (100..100 + MAX_HOPS as u64 - 2).chain([2]).collect();
 	let changes = vec![((p("long"), 7), chained(long.clone()))];
 	router
 		.recv(
@@ -1145,7 +1152,7 @@ fn a_chain_at_the_longest_path_is_malformed() {
 		let Change::Live(claim) = live(0) else {
 			unreachable!("a live claim");
 		};
-		let chain = (10..).take(hops).collect();
+		let chain = (10..).take(hops).map(id).collect();
 		Msg::Announce {
 			changes: vec![((p(path), 7), Change::Live(Claim { chain, ..claim }))],
 		}
@@ -1378,7 +1385,7 @@ fn news_about_no_route_is_refused() {
 	// Through this relay.
 	let me = Hop {
 		node: NodeName {
-			relay: 1,
+			relay: id(1),
 			marked: false,
 		},
 		session: 3,
@@ -1416,11 +1423,11 @@ fn news_about_no_route_is_refused() {
 
 /// Relays exchanging messages until none is left. Each keys a neighbour as
 /// `10 * relay + link`, so two relays may hold more than one session.
-struct Mesh(BTreeMap<Id, Relay>);
+struct Mesh(BTreeMap<u64, Relay>);
 
 /// Deliver what each of `relays` sends until none sends more. A key below 10 is an
 /// endpoint's or scoped neighbour's, which hears nothing.
-fn settle<A: Item>(relays: &mut BTreeMap<Id, Router<usize, u64, A>>) {
+fn settle<A: Item>(relays: &mut BTreeMap<u64, Router<usize, u64, A>>) {
 	loop {
 		let mut sent = Vec::new();
 		for (&id, router) in relays.iter_mut() {
@@ -1430,7 +1437,7 @@ fn settle<A: Item>(relays: &mut BTreeMap<Id, Router<usize, u64, A>>) {
 		}
 		let mut delivered = false;
 		for (to, from, msg) in sent {
-			if let Some(router) = relays.get_mut(&(to as Id)) {
+			if let Some(router) = relays.get_mut(&(to as u64)) {
 				router.recv(from, msg).unwrap();
 				delivered = true;
 			}
@@ -1442,11 +1449,11 @@ fn settle<A: Item>(relays: &mut BTreeMap<Id, Router<usize, u64, A>>) {
 }
 
 impl Mesh {
-	fn new(relays: &[Id]) -> Self {
+	fn new(relays: &[u64]) -> Self {
 		Self(relays.iter().map(|&id| (id, relay(id))).collect())
 	}
 
-	fn link(&mut self, a: Id, b: Id, link: usize) {
+	fn link(&mut self, a: u64, b: u64, link: usize) {
 		for (x, y) in [(a, b), (b, a)] {
 			let (key, router) = (10 * y as usize + link, self.0.get_mut(&x).unwrap());
 			router.connect(key, port(Role::Routing(node(y)))).unwrap();
@@ -1454,7 +1461,7 @@ impl Mesh {
 		self.settle();
 	}
 
-	fn close(&mut self, a: Id, b: Id, link: usize) {
+	fn close(&mut self, a: u64, b: u64, link: usize) {
 		for (x, y) in [(a, b), (b, a)] {
 			self.0.get_mut(&x).unwrap().disconnect(10 * y as usize + link);
 		}
@@ -1462,7 +1469,7 @@ impl Mesh {
 	}
 
 	/// An endpoint at `relay` claims `live`, so the relay offers a route to itself.
-	fn claim(&mut self, relay: Id) {
+	fn claim(&mut self, relay: u64) {
 		let router = self.0.get_mut(&relay).unwrap();
 		open(router, 0, Role::Endpoint);
 		let changes = vec![((p("live"), 7), live(0))];
@@ -1474,7 +1481,7 @@ impl Mesh {
 		settle(&mut self.0);
 	}
 
-	fn routes(&self, at: Id, to: Id) -> bool {
+	fn routes(&self, at: u64, to: u64) -> bool {
 		self.0[&at].best(node(to)).is_some()
 	}
 }
@@ -1963,7 +1970,7 @@ fn an_upstream_is_shown_the_closest_unmarked_claim() {
 
 	let broadcast = (p("live"), 7);
 	for (origin, via, cost) in [(5, 2, 1), (4, 3, 5)] {
-		router.recv(via, route(origin, via as Id, cost)).unwrap();
+		router.recv(via, route(origin, via as u64, cost)).unwrap();
 		let claims = Msg::Claims {
 			origin: node(origin),
 			changes: vec![(broadcast.clone(), claim(run(1), 0))],
@@ -2034,8 +2041,11 @@ fn a_claim_too_long_to_export_yields_to_the_next() {
 
 		let broadcast = (p("live"), 7);
 		// Node 5, cheap, with a chain of `len` relays; node 4, dearer, with none.
-		for (origin, via, cost, chain) in [(5, 2, 1, (100..100 + len as Id).collect()), (4, 3, 5, Vec::new())] {
-			router.recv(via, route(origin, via as Id, cost)).unwrap();
+		for (origin, via, cost, chain) in [
+			(5, 2, 1, (100..100 + len as u64).map(id).collect()),
+			(4, 3, 5, Vec::new()),
+		] {
+			router.recv(via, route(origin, via as u64, cost)).unwrap();
 			let Change::Live(claimed) = claim(run(1), 0) else {
 				unreachable!()
 			};

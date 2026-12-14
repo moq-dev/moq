@@ -19,12 +19,6 @@ pub(crate) fn close(err: Error) -> crate::stats::RouteClose {
 	}
 }
 
-/// The lite-06 hop a relay travels as, so a relay translating a claim for a lite-06
-/// peer recognizes it coming back.
-pub(crate) fn hop(relay: Id) -> Option<crate::Hop> {
-	std::num::NonZeroU64::new(relay).map(crate::Hop::from)
-}
-
 /// A region one of two sets of regions holds and the other lacks: only what lies at, above, or
 /// beneath it can read otherwise under one than under the other.
 pub(crate) struct Moved {

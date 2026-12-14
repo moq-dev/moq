@@ -28,6 +28,5 @@ Public API: removes unreleased `Path::rejoin` from `moq_net::Path` (added post-`
 
 ## Related
 
-- [Type kixel-net NodeName.relay and router Id as NodeId](/quest/0.22.x/kixel-net-route-node-id.md) - also updates route-algebra Agda vectors
 - [Route algebra Rust proof](/quest/0.22.x/route-algebra-rust-proof.md) - references `verify/route-algebra`
 - [Formal invariants for moq-net reconnect and warm](/quest/0.22.0/formal-invariants/moq-net-reconnect-warm.md) - references `verify/warm`
