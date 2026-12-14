@@ -11,9 +11,22 @@ use moq_net::Path;
 use moq_net::origin;
 use serde::{Deserialize, Serialize};
 
-/// Configuration for the relay's stats publishing.
+/// How the relay collects traffic and session counters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, usage_rs::ValueEnum, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum Mode {
+	/// Disable traffic collection.
+	Off,
+	/// Collect node totals for internal /metrics under the default tier, without publishing.
+	Aggregate,
+	/// Publish detailed stats and expose per-tier totals on /metrics.
+	Full,
+}
+
+/// Configuration for the relay's stats collection.
 ///
-/// Set `enabled = true` to attach a [`moq_stats::Producer`] to every session
+/// Set `mode = "full"` or `enabled = true` to attach a [`moq_stats::Producer`] to every session
 /// the relay accepts (and every cluster dial). The producer publishes a single
 /// `<prefix>/node/<node>` broadcast (or `<prefix>/node` when [`Self::node`] is
 /// unset) on the cluster origin, under a fresh identity each run. The broadcast
@@ -26,7 +39,13 @@ use serde::{Deserialize, Serialize};
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Config {
-	/// Master switch for stats publishing. Defaults to false.
+	/// Select off, aggregate (internal /metrics only), or full (also publish stats).
+	/// Defaults to full when stats-enabled is true and off otherwise.
+	#[usage(long = "stats-mode", env = "MOQ_STATS_MODE", setting = "stats.mode", value_enum)]
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub mode: Option<Mode>,
+
+	/// Enable full publishing. Conflicts with explicit off or aggregate mode.
 	#[usage(
 		long = "stats-enabled",
 		env = "MOQ_STATS_ENABLED",
@@ -59,7 +78,7 @@ pub struct Config {
 	///
 	/// May be multi-segment (e.g. `sjc/1`, `sjc/2`) when a region has multiple
 	/// hosts; the segments nest under a shared region key on the advertised
-	/// path. Required when stats are enabled on a clustered relay, and on a
+	/// path. Required when publishing stats on a clustered relay, and on a
 	/// relay that only accepts peer dials, since its dialers see every peer's
 	/// broadcast; otherwise it may be unset.
 	#[usage(long = "stats-node", env = "MOQ_STATS_NODE", setting = "stats.node")]
@@ -95,7 +114,7 @@ pub struct Config {
 	/// paths and the sessions scoped to it or beneath it, and nothing of any other
 	/// root. The relay publishes it at [`moq_stats::root_prefix`] and mounts it there
 	/// read-only, so no session can publish at `<root>/<prefix>` and reading it counts
-	/// as no root's traffic. Requires `enabled`.
+	/// as no root's traffic. Requires full publishing.
 	#[usage(long = "stats-roots", env = "MOQ_STATS_ROOTS", setting = "stats.roots", bool_value)]
 	pub roots: bool,
 }
@@ -103,6 +122,7 @@ pub struct Config {
 impl Default for Config {
 	fn default() -> Self {
 		Self {
+			mode: None,
 			enabled: false,
 			prefix: ".stats".into(),
 			interval: None,
@@ -115,6 +135,10 @@ impl Default for Config {
 }
 
 impl Config {
+	fn mode(&self) -> Mode {
+		self.mode.unwrap_or(if self.enabled { Mode::Full } else { Mode::Off })
+	}
+
 	/// The publish interval; `None` keeps the producer's default.
 	pub(crate) fn interval(&self) -> Option<Duration> {
 		self.interval.map(Into::into)
@@ -130,8 +154,15 @@ impl Config {
 	/// Run by both `Config::resolve` and [`Cluster::new`](crate::cluster::Cluster::new),
 	/// which embedders call directly.
 	pub(crate) fn check(&self, cluster: &crate::cluster::Config) -> anyhow::Result<()> {
-		if !self.enabled {
-			anyhow::ensure!(!self.roots, "--stats-roots requires --stats-enabled");
+		if self.mode() != Mode::Full {
+			anyhow::ensure!(
+				!self.enabled,
+				"--stats-enabled conflicts with --stats-mode=off or aggregate"
+			);
+			anyhow::ensure!(
+				!self.roots,
+				"--stats-roots requires --stats-enabled or --stats-mode=full"
+			);
 			return Ok(());
 		}
 		// Stats exclude their own reads by prefix, and a prefix refuses `*`.
@@ -148,7 +179,7 @@ impl Config {
 		// An empty name is the root path, which publishes the shared unnamed broadcast.
 		anyhow::ensure!(
 			!clustered || node.is_some_and(|node| !node.is_empty()),
-			"--stats-enabled on a clustered relay requires --stats-node, so each node publishes its own stats"
+			"Publishing stats on a clustered relay requires --stats-node, so each node publishes its own stats"
 		);
 		Ok(())
 	}
@@ -157,7 +188,7 @@ impl Config {
 	/// whether each root's view is mounted under the root too; `None` when
 	/// publishing is disabled.
 	pub(crate) fn reserved(&self) -> anyhow::Result<Option<crate::cluster::StatsPaths>> {
-		if !self.enabled {
+		if self.mode() != Mode::Full {
 			return Ok(None);
 		}
 		Ok(Some(crate::cluster::StatsPaths {
@@ -169,16 +200,22 @@ impl Config {
 	/// Build a [`moq_stats::Producer`] and its [`moq_stats::Publisher`] from this
 	/// config, publishing on `origin`.
 	///
-	/// Returns a [disabled](moq_stats::Producer::disabled) producer and no publisher when
-	/// [`Self::enabled`] is false, so [`Cluster::new`](crate::cluster::Cluster::new) can build
+	/// Only full mode creates a publisher, so [`Cluster::new`](crate::cluster::Cluster::new) can build
 	/// one unconditionally, keep the producer, and run any publisher on its driver. Fails on an
 	/// interval under 1 ms or an empty prefix.
 	pub(crate) fn build(
 		&self,
 		origin: origin::Producer,
 	) -> anyhow::Result<(moq_stats::Producer, Option<moq_stats::Publisher>)> {
-		if !self.enabled {
-			return Ok((moq_stats::Producer::disabled(), None));
+		match self.mode() {
+			Mode::Off => return Ok((moq_stats::Producer::disabled(), None)),
+			Mode::Aggregate => {
+				return Ok((
+					moq_stats::Producer::from_registry(moq_net::stats::Registry::aggregate()),
+					None,
+				));
+			}
+			Mode::Full => {}
 		}
 		let prefix: moq_net::Prefix = self.prefix.parse().context("invalid stats.prefix")?;
 		let interval = self.interval();

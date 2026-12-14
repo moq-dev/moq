@@ -33,21 +33,17 @@ impl From<&auth::Error> for RefusalKind {
 	}
 }
 
-/// The shared registry when publishing is enabled, otherwise a private one that
+/// The shared registry when collection is enabled, otherwise a private one that
 /// keeps only the totals.
 #[derive(Clone)]
 pub(crate) struct Refusals {
 	registry: Registry,
-	/// Whether refusals keep the tier and root a decider named. Only a published
-	/// registry prunes those entries, so a private one would grow with every name.
-	attributed: bool,
 }
 
 impl Default for Refusals {
 	fn default() -> Self {
 		Self {
-			registry: Registry::new(Default::default()),
-			attributed: false,
+			registry: Registry::aggregate(),
 		}
 	}
 }
@@ -57,7 +53,6 @@ impl Refusals {
 		if registry.is_enabled() {
 			Self {
 				registry: registry.clone(),
-				attributed: true,
 			}
 		} else {
 			Self::default()
@@ -75,9 +70,6 @@ impl Refusals {
 			auth::Error::Unenforced { tier, label, .. } => (tier, label),
 			_ => return self.record(err.into(), request),
 		};
-		if !self.attributed {
-			return self.record(err.into(), request);
-		}
 		// A refusal only counts: one naming a tier or label invalid as a path counts
 		// under the default instead.
 		let tier = crate::configured_tier(tier.clone()).unwrap_or_default();

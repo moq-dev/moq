@@ -85,7 +85,7 @@ pub struct Config {
 	#[serde(default)]
 	pub web: web::Config,
 
-	/// Stats publishing configuration. Disabled unless `stats.enabled = true`.
+	/// Stats collection and publishing. Disabled by default.
 	#[usage(flatten)]
 	#[serde(default)]
 	pub stats: stats::Config,
@@ -1146,12 +1146,19 @@ max_streams = 64
 			"runtime.pin requires runtime.workers",
 		);
 
+		for mode in ["off", "aggregate"] {
+			refuse(&format!("[stats]\nenabled = true\nmode = '{mode}'"), "--stats-enabled");
+			refuse(&format!("[stats]\nroots = true\nmode = '{mode}'"), "--stats-roots");
+		}
+		resolve("[stats]\nmode = 'full'\nenabled = true\nroots = true");
 		// Any way of joining a cluster makes the stats node required.
 		for cluster in [
 			"[cluster]\nnode = \"https://a.example\"\n",
 			"[cluster]\nconnect = [\"https://b.example\"]\n",
 			"[cluster.api]\nurl = \"https://api.example/peers\"\n",
 		] {
+			resolve(&format!("[stats]\nmode = 'aggregate'\n{cluster}"));
+			refuse(&format!("[stats]\nmode = 'full'\n{cluster}"), "--stats-node");
 			refuse(&format!("[stats]\nenabled = true\n{cluster}"), "--stats-node");
 			resolve(&format!("[stats]\nenabled = true\nnode = \"a\"\n{cluster}"));
 			refuse(
@@ -1674,6 +1681,7 @@ max_streams = 64
 
 	/// The variables a provenance case's setting could also be read from.
 	const PROVENANCE_ENV: &[&str] = &[
+		"MOQ_STATS_MODE",
 		"MOQ_STATS_ENABLED",
 		"MOQ_STATS_PREFIX",
 		"MOQ_LISTEN_VERSION",
@@ -1735,6 +1743,14 @@ max_streams = 64
 				key: "listen.version",
 				check: |config| assert!(config.listen.version.is_empty(), "file empty list must survive"),
 				source: "version",
+			},
+			Case {
+				name: "explicit-off",
+				toml: "[stats]\nmode = 'full'\n",
+				cli: &["--stats-mode=off"],
+				key: "stats.mode",
+				check: |config| assert_eq!(config.stats.mode, Some(crate::stats::Mode::Off)),
+				source: "--stats-mode",
 			},
 			Case {
 				name: "false-bool-from-file",

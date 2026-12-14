@@ -164,8 +164,7 @@ struct Keepalive;
 #[derive(Clone)]
 pub struct Producer {
 	registry: Registry,
-	/// `None` for a [disabled](Self::disabled) producer: nothing publishes
-	/// and the registry is disabled.
+	/// Present only when this producer keeps a publisher alive.
 	_keepalive: Option<Arc<Keepalive>>,
 }
 
@@ -234,8 +233,14 @@ impl Producer {
 	/// A producer that publishes nothing, for a relay with stats off: its registry is disabled
 	/// (bumps are dropped) and there is no [`Publisher`] to run.
 	pub fn disabled() -> Self {
+		Self::from_registry(Registry::disabled())
+	}
+
+	/// Wrap an existing registry without starting a publisher. Use [`Registry::aggregate`]
+	/// for node totals or arrange periodic [`Registry::report`] calls for a full registry.
+	pub fn from_registry(registry: Registry) -> Self {
 		Self {
-			registry: Registry::disabled(),
+			registry,
 			_keepalive: None,
 		}
 	}

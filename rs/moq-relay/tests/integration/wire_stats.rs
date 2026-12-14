@@ -15,7 +15,7 @@ fn presence(registry: &Registry) -> Presence {
 		.map_or(Presence::default(), |(_, value)| value)
 }
 
-async fn wire_sources(io_uring: bool) {
+async fn wire_sources(io_uring: bool, mode: moq_relay::stats::Mode) {
 	kio::clock::host_time(); // a real relay on real sockets
 	// Process-wide: another test in this binary may have installed it first.
 	moq_tokio::crypto::install_default();
@@ -45,7 +45,7 @@ async fn wire_sources(io_uring: bool) {
 	config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.web.http.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.auth.public = vec![moq_auth::Prefix::all()];
-	config.stats.enabled = true;
+	config.stats.mode = Some(mode);
 	config.internal.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.stats.interval = Some(Duration::from_secs(3600).into());
 	config.drain_timeout = Some(Duration::ZERO.into());
@@ -59,7 +59,7 @@ async fn wire_sources(io_uring: bool) {
 	let tcp = relay.tcp_addr().unwrap();
 	let ws = relay.web_addrs().http.unwrap();
 	let metrics = format!("http://{}/metrics", relay.internal().addr().unwrap());
-	let registry = relay.cluster().stats.clone();
+	let registry = relay.stats().registry().clone();
 	let trigger = relay.shutdown_trigger().clone();
 	let ready = relay.ready();
 	let running = tokio::spawn(relay.run());
@@ -150,7 +150,12 @@ async fn wire_sources(io_uring: bool) {
 
 #[tokio::test]
 async fn native_sessions_supply_direct_wire_counters() {
-	wire_sources(false).await;
+	wire_sources(false, moq_relay::stats::Mode::Full).await;
+}
+
+#[tokio::test]
+async fn aggregate_sessions_supply_direct_wire_counters() {
+	wire_sources(false, moq_relay::stats::Mode::Aggregate).await;
 }
 
 #[cfg(uring)]
@@ -164,5 +169,5 @@ async fn uring_sessions_supply_direct_wire_counters() {
 		}
 		Err(error) => panic!("io_uring worker setup failed: {error}"),
 	}
-	wire_sources(true).await;
+	wire_sources(true, moq_relay::stats::Mode::Full).await;
 }

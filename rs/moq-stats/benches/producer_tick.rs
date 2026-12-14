@@ -421,3 +421,113 @@ fn stats_roots(relay: &mut Relay) -> FrameBytes {
 fn main() {
 	swole::main();
 }
+
+/// One scrape interval, including worker launch in all modes. Each viewer receives
+/// a batch of chunks so the shared byte counter gets sustained concurrent writes.
+/// Select media_fanout from swole list -- -p moq-stats --features bench --bench producer_tick,
+/// then pass those names to swole bench --benchmarks with the same Cargo arguments.
+#[derive(Clone, Copy, Debug)]
+enum Mode {
+	Off,
+	Aggregate,
+	Full,
+}
+
+#[derive(Clone, Copy)]
+struct Fanout {
+	mode: Mode,
+	streams: usize,
+	viewers: usize,
+	workers: usize,
+}
+
+impl fmt::Display for Fanout {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		write!(
+			f,
+			"{:?}/streams={}/viewers={}/workers={}",
+			self.mode, self.streams, self.viewers, self.workers
+		)
+	}
+}
+
+fn fanouts() -> Vec<Fanout> {
+	let mut cases = Vec::new();
+	for streams in [1, 16] {
+		for viewers in [4, 32] {
+			for workers in [1, 4] {
+				for mode in [Mode::Off, Mode::Aggregate, Mode::Full] {
+					cases.push(Fanout {
+						mode,
+						streams,
+						viewers,
+						workers,
+					});
+				}
+			}
+		}
+	}
+	cases
+}
+
+struct Media {
+	registry: stats::Registry,
+	publisher: Option<Driver>,
+	_origin: origin::Driver,
+	workers: Vec<Vec<moq_net::fuzz::Meter>>,
+}
+
+fn media(case: Fanout) -> Media {
+	let (origin, driver) = origin::Producer::new(origin::Config::default());
+	let registry = match case.mode {
+		Mode::Off => stats::Registry::disabled(),
+		Mode::Aggregate => stats::Registry::aggregate(),
+		Mode::Full => stats::Registry::new(stats::Config::new()),
+	};
+	let mut workers: Vec<Vec<_>> = (0..case.workers).map(|_| Vec::new()).collect();
+	for stream in 0..case.streams {
+		for viewer in 0..case.viewers {
+			workers[viewer % case.workers].push(moq_net::fuzz::session_meter(
+				&registry,
+				stats::Tier::default(),
+				&format!("viewer/{stream}/{viewer}"),
+				&format!("live/{stream}"),
+			));
+		}
+	}
+	let publisher = matches!(case.mode, Mode::Full).then(|| {
+		let mut publisher = Driver::new(registry.clone(), origin, 0).unwrap();
+		publisher.tick();
+		publisher
+	});
+	Media {
+		registry,
+		publisher,
+		_origin: driver,
+		workers,
+	}
+}
+
+const CHUNKS: usize = 512;
+
+#[bench(args = fanouts(), setup = media, items = |case: Fanout| case.streams * case.viewers * CHUNKS)]
+fn media_fanout(input: &mut Media) {
+	let barrier = std::sync::Barrier::new(input.workers.len());
+	std::thread::scope(|scope| {
+		for meters in &input.workers {
+			let barrier = &barrier;
+			scope.spawn(move || {
+				barrier.wait();
+				for _ in 0..CHUNKS {
+					for meter in meters {
+						meter.bytes(std::hint::black_box(1200));
+					}
+				}
+			});
+		}
+	});
+	std::hint::black_box(input.registry.snapshot());
+	if let Some(driver) = &mut input.publisher {
+		std::hint::black_box(driver.tick());
+	}
+}
