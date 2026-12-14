@@ -10,7 +10,11 @@ under out-of-order or concurrent requests.
 
 ## Plan
 
-Follow-up to [the streaming export fix](https://github.com/moq-dev/moq/pull/11913).
+[The original review](https://github.com/moq-dev/moq/pull/8470#discussion_r4535290026)
+found this in both streaming export and HLS. [The streaming export fix](https://github.com/moq-dev/moq/pull/11913)
+clamps each independent fragment to the later of its first presentation time
+and the previous decode end. This quest stays open for HLS.
+
 Decided 2026-12-14 (afk, /quest-afk): keep independent segment fetches stateless
 until the boundary can be derived deterministically. A previous-request cache
 depends on fetch order and walking backwards can require unbounded history.
