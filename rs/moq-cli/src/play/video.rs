@@ -347,6 +347,7 @@ impl<O: Output> Video<O> {
 		};
 		let decode = async {
 			let mut between_segments = false;
+			// Loss and eviction keep the current timeline. Only a new encoder gets a new poster.
 			let mut first = true;
 			let on_error = |_: &anyhow::Error| {
 				if let Some(report) = &self.report {
@@ -380,7 +381,6 @@ impl<O: Output> Video<O> {
 					generation = None;
 					held.clear();
 					pending.clear();
-					first = true;
 				}
 				let step = {
 					let mut queue = self.frames.lock().unwrap();
@@ -389,8 +389,10 @@ impl<O: Output> Video<O> {
 					let mut placed = false;
 					while !pending.is_empty() && vacancy(&queue, presentation).is_none_or(|at| at <= now) {
 						if queue.len() >= MAX_FRAMES {
-							queue.pop_front();
-							if let Some(report) = &self.report {
+							let skipped = queue.pop_front();
+							if let Some(report) = &self.report
+								&& !matches!(skipped, Some(Picture::Poster(_)))
+							{
 								report.late(1);
 							}
 						}
@@ -950,13 +952,15 @@ pub(super) mod tests {
 			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		producer.write(frame(0, true)).unwrap();
+		producer.write(frame(40, false)).unwrap();
 		let decoder = Buffered::default();
 		let decoded = decoder.decoded.clone();
 		let task = tokio::spawn(playback(&media, delay).run(track, decoder));
 		tokio::task::yield_now().await;
 		tokio::time::advance(delay).await;
 		tokio::task::yield_now().await;
-		assert_eq!(decoded.lock().unwrap().len(), 1, "old picture held inside decoder");
+		assert_eq!(media.output.present(&media).unwrap().as_millis().unwrap(), 0);
+		assert_eq!(decoded.lock().unwrap().len(), 2, "second picture held inside decoder");
 		// A hole: the groups before it were lost.
 		let next = frame(500, true);
 		let mut buf = bytes::BytesMut::new();
@@ -977,6 +981,7 @@ pub(super) mod tests {
 			Some(restarted.saturating_add(delay))
 		);
 		assert!(media.output.present(&media).is_none());
+		assert_eq!(decoded.lock().unwrap().len(), 2, "a gap must not start another poster");
 		tokio::time::advance(delay + Duration::from_millis(1)).await;
 		task.await.unwrap().unwrap();
 		let queued = media

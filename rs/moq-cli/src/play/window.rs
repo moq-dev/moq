@@ -294,7 +294,9 @@ impl App {
 			if let Some(screen) = &self.report
 				&& index > 0
 			{
-				screen.report.late(index as u64);
+				// The poster was already shown, even if we missed its scheduled turn.
+				let skipped = index - usize::from(matches!(front, Picture::Poster(_)));
+				screen.report.late(skipped as u64);
 			}
 			self.paint = Paint::Scheduled;
 			let due = video.drain(..=index).next_back();
@@ -318,7 +320,7 @@ impl App {
 			match paint {
 				Paint::Repeat => {}
 				Paint::Poster => {
-					// A fresh timeline may follow a gap in the same rendition.
+					// A fresh encoder can start in the same rendition.
 					screen.report.resume();
 					screen.state = ScreenState::Starting;
 				}
