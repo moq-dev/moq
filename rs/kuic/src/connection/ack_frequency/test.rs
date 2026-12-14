@@ -21,7 +21,7 @@ fn peer_min_ack_delay_can_exceed_rtt() {
 	params.write(&mut encoded);
 	let params = TransportParameters::read(Side::Client, &mut encoded.as_slice())
 		.expect("peer parameters must pass wire-level validation");
-	let state = AckFrequencyState::new(Duration::from_millis(100));
+	let state = AckFrequencyState::new(Duration::from_millis(100), Duration::from_millis(100));
 	let delay = state.candidate_max_ack_delay(Duration::from_millis(5), &ack_frequency::Config::default(), &params);
 	assert_eq!(delay, Duration::from_millis(100));
 }
@@ -37,7 +37,7 @@ fn peer_min_ack_delay_can_exceed_rtt_with_large_max() {
 	params.write(&mut encoded);
 	let params = TransportParameters::read(Side::Client, &mut encoded.as_slice())
 		.expect("peer parameters must pass wire-level validation");
-	let state = AckFrequencyState::new(Duration::from_millis(100));
+	let state = AckFrequencyState::new(Duration::from_millis(100), Duration::from_millis(100));
 	let delay = state.candidate_max_ack_delay(Duration::from_millis(5), &ack_frequency::Config::default(), &params);
 	assert_eq!(delay, Duration::from_millis(100));
 }
@@ -45,7 +45,7 @@ fn peer_min_ack_delay_can_exceed_rtt_with_large_max() {
 /// A configured delay on a long RTT is requested just below the protocol limit
 #[test]
 fn configured_max_ack_delay_stays_below_limit() {
-	let state = AckFrequencyState::new(Duration::from_millis(25));
+	let state = AckFrequencyState::new(Duration::from_millis(25), Duration::from_millis(25));
 	let config = ack_frequency::Config {
 		max_ack_delay: Some(MAX_ACK_DELAY_LIMIT),
 		..ack_frequency::Config::default()
@@ -63,7 +63,7 @@ fn peer_min_ack_delay_of_25ms() {
 		max_ack_delay: 25u32.into(),
 		..TransportParameters::default()
 	};
-	let state = AckFrequencyState::new(Duration::from_millis(25));
+	let state = AckFrequencyState::new(Duration::from_millis(25), Duration::from_millis(25));
 	let ms = Duration::from_millis;
 	for (configured, rtt, requested) in [
 		(None, 0, 25),
@@ -93,7 +93,7 @@ fn request_grows_back_with_the_rtt() {
 		..TransportParameters::default()
 	};
 	let config = ack_frequency::Config::default();
-	let mut state = AckFrequencyState::new(Duration::from_millis(100));
+	let mut state = AckFrequencyState::new(Duration::from_millis(100), Duration::from_millis(100));
 	let short = state.candidate_max_ack_delay(Duration::from_millis(30), &config, &params);
 	assert_eq!(short, Duration::from_millis(30));
 	assert_eq!(state.ack_frequency_sent(PathId::ZERO, 1, delay(short)), VarInt(0));
@@ -107,7 +107,7 @@ fn request_grows_back_with_the_rtt() {
 #[test]
 fn pto_counts_every_unacknowledged_request() {
 	let ms = Duration::from_millis;
-	let mut state = AckFrequencyState::new(ms(25));
+	let mut state = AckFrequencyState::new(ms(25), ms(25));
 	assert_eq!(state.ack_frequency_sent(PathId::ZERO, 1, delay(ms(100))), VarInt(0));
 	assert_eq!(state.ack_frequency_sent(PathId::ZERO, 2, delay(ms(40))), VarInt(1));
 	assert_eq!(state.max_ack_delay_for_pto(), ms(100));
@@ -133,7 +133,7 @@ fn pto_counts_every_unacknowledged_request() {
 fn paths_number_packets_apart() {
 	let ms = Duration::from_millis;
 	let other = PathId(1);
-	let mut state = AckFrequencyState::new(ms(25));
+	let mut state = AckFrequencyState::new(ms(25), ms(25));
 	assert_eq!(state.ack_frequency_sent(PathId::ZERO, 7, delay(ms(100))), VarInt(0));
 	assert_eq!(state.ack_frequency_sent(other, 7, delay(ms(40))), VarInt(1));
 

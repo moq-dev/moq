@@ -5112,8 +5112,14 @@ impl TrackServe {
 			meta: self.meta,
 		};
 		// One that can't go out leaves no room, and fails as it would have.
-		msg.encode_bytes(self.subscriber.version)
-			.map_or(usize::MAX, |bytes| bytes.len())
+		let version = self.subscriber.version;
+		// Reserve the variable-length strings and room for the ID, lengths and open range.
+		// Only the size is needed, so keep the scratch buffer out of Bytes.
+		let strings =
+			self.path.as_str().len() + self.name.len() + self.identity.as_ref().map_or(0, |id| id.as_str().len());
+		let mut buf = Vec::with_capacity(strings + 4 * crate::coding::varint::MAX_LEN);
+		msg.encode(&mut crate::coding::Encoder::new(&mut buf, version.into()), version)
+			.map_or(usize::MAX, |()| buf.len())
 	}
 
 	/// What a SUBSCRIBE carries for the demand `pref`: the subscription and its ranges, or
@@ -5301,6 +5307,7 @@ impl TrackServe {
 		let session = self.subscriber.session.clone();
 		Establish {
 			open: Default::default(),
+			stall: Default::default(),
 			validity: self.validity.start(),
 			serve: self.clone(),
 			_working: session.work().start(),
@@ -5411,6 +5418,8 @@ struct Request {
 struct Establish {
 	/// Its place in line for the peer's stream credit while its stream opens.
 	open: crate::transport::open::Open,
+	/// Lite-07 with live demand, not one-shot: whether that credit stopped returning.
+	stall: crate::transport::open::Stall,
 	validity: crate::model::broadcast::RequestValidity,
 	serve: TrackServe,
 	session: Transport,
@@ -5449,12 +5458,22 @@ impl Establish {
 		#[every_poll]
 		self.validity.check(waiter)?;
 
-		let mut stream: Stream<Transport, Version> = wait!(Open => Stream::poll_open(
-			&self.session,
-			&mut self.open,
-			self.serve.subscriber.version,
-			waiter
-		))?;
+		let mut stream: Stream<Transport, Version> = wait!(Open => {
+			let version = self.serve.subscriber.version;
+			let opened = Stream::poll_open(&self.session, &mut self.open, version, waiter);
+			// A lite-07 live subscription's TRACK stays open until this answers, so credit held
+			// by subscriptions that never end could leave both waiting for good. A one-shot
+			// recovery holds no TRACK, so it waits like a fill.
+			if opened.is_pending()
+				&& version.keeps_subscribe_open()
+				&& self.demand.is_some()
+				&& !self.fin
+				&& self.stall.poll(&self.open, &self.serve.subscriber.runtime, waiter).is_ready()
+			{
+				return Poll::Ready(Err(Error::StreamCredit));
+			}
+			opened
+		})?;
 		let policy = self.policy();
 		let msg = lite::Subscribe {
 			identity: self.serve.identity.clone(),
@@ -5603,7 +5622,7 @@ struct TrackServeRun {
 	/// Lite-05/06: the name's datagram track, taking the datagrams its subscription carries.
 	datagrams: Option<SharedDatagrams>,
 	/// The copy once the publisher finished it, still serving fills below its end.
-	finished: Option<FinishedServe>,
+	finished: Option<Box<FinishedServe>>,
 }
 
 /// A copy whose publisher finished the track, which still takes a group below its end that a
@@ -5711,13 +5730,12 @@ impl FinishedServe {
 	}
 
 	/// Whole-group fills go on one-shot bounded SUBSCRIBEs (`RangeFills`). On lite-07, frame
-	/// slices / flights go on `SubFillRun` (also one-shot SUBSCRIBE); an older wire has no
-	/// request for part of a group, so it refuses them.
+	/// slices / flights go on `SubFillRun`. Older wires replay suffixes from frame zero.
 	fn take_fill(&mut self, serve: &TrackServe, fill: track::FillGroups) {
 		let Some(serving) = &self.serving else {
 			return;
 		};
-		if whole_groups(&fill) {
+		if whole_groups(&fill) || (!serve.subscriber.version.has_ranges() && replayable(&fill)) {
 			self.range_fills.push(fill);
 		} else if serve.subscriber.version.has_ranges() {
 			let info = FetchInfo::Known(serving.info().clone());
@@ -5858,10 +5876,6 @@ impl Drop for SharedDatagrams {
 	}
 }
 
-#[expect(
-	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk"
-)]
 enum TrackRunState {
 	/// Lite05+ learns the track's immutable properties once, up front, via a
 	/// TRACK stream. A SUBSCRIBE and any lite-07 fills go out alongside, rather
@@ -6121,8 +6135,8 @@ impl TrackServeRun {
 						}
 					}
 					pending_fills.retain_mut(|fill| fill.poll_withdrawn(waiter).is_pending());
-					// TRACK opens first: its stream fails fast without credit, where a fetch's
-					// waits for it, so fetches opened ahead could starve their own prerequisite.
+					// TRACK opens first: its SUBSCRIBE and any fetch that needs its answer wait
+					// behind it in line for credit.
 					let subscribed = pipelined
 						.as_ref()
 						.is_some_and(|subscribing| matches!(subscribing.state, PipelinedState::Open(_)));
@@ -6246,7 +6260,7 @@ impl TrackServeRun {
 								// The time starts readers waited on already, which the live loop saw.
 								let (priority, asks) = (serve_loop.serving.subscription())
 									.map_or((0, Vec::new()), |demand| (demand.policy().priority, demand.asks));
-								self.finished = Some(FinishedServe {
+								self.finished = Some(Box::new(FinishedServe {
 									serving: Some(serve_loop.serving),
 									asks,
 									priority,
@@ -6257,7 +6271,7 @@ impl TrackServeRun {
 									fetches: serve_loop.fetches,
 									range_fills: serve_loop.range_fills.finish_feed(),
 									closed: serve_loop.closed,
-								});
+								}));
 							}
 							if let Some(datagrams) = &mut self.datagrams {
 								datagrams.end(Ok(()));
@@ -6561,15 +6575,12 @@ enum FedState {
 	Active,
 }
 
-#[expect(
-	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk"
-)]
 enum ServeMode {
 	/// Selecting the next event.
 	Select,
 	/// Driving an upstream SUBSCRIBE open. The demand arms wait meanwhile.
-	Establish(Establish),
+	/// Keep setup off the live track's task slot while it waits in Select.
+	Establish(Box<Establish>),
 	/// The publisher FINned once the track ended, as before lite-07, but QUIC does not order
 	/// streams: keep the subscription routable until every owed group is accounted for. The
 	/// grace bounds an unaccounted key. Lite-07 keeps serving
@@ -6806,7 +6817,7 @@ impl ServeLoop {
 	/// Serve a reader's or a fetch's `fill`:
 	/// - On lite-07: whole-group fills ride the active subscription (or one-shot bounded
 	///   SUBSCRIBE) via `range_fills`; frame slices / flights use one-shot SUBSCRIBE (`SubFillRun`).
-	/// - On lite-05/06: whole-group fills ride a subscription of their own via `range_fills`;
+	/// - On lite-05/06: whole groups and suffixes ride a subscription of their own via `range_fills`;
 	///   frame slices and flights wait on the live feed, as there is no FETCH.
 	/// - Before lite-05: wait on the live feed.
 	fn take_fill(&mut self, serve: &TrackServe, fill: track::FillGroups) {
@@ -6822,7 +6833,7 @@ impl ServeLoop {
 				let info = FetchInfo::Known(self.serving.info().clone());
 				self.fetches.push(FillServeRun::new(serve.clone(), fill, info));
 			}
-		} else if serve.subscriber.version.has_track_stream() && whole_groups(&fill) {
+		} else if serve.subscriber.version.has_track_stream() && replayable(&fill) {
 			self.range_fills.push(fill);
 		} else {
 			// Nothing on the wire asks for part of a group: wait for the live feed, which a
@@ -6925,7 +6936,7 @@ impl ServeLoop {
 		match pipelined.state {
 			PipelinedState::Opening(mut establish) => {
 				establish.parked = true;
-				self.mode = ServeMode::Establish(establish);
+				self.mode = ServeMode::Establish(Box::new(establish));
 			}
 			PipelinedState::Open(mut active) => {
 				active.parked = true;
@@ -6995,7 +7006,7 @@ impl ServeLoop {
 				self.linger.set(None);
 				// A fresh subscription may deliver what the last one would not.
 				self.range_fills.forget_refused();
-				self.mode = ServeMode::Establish(est);
+				self.mode = ServeMode::Establish(Box::new(est));
 			}
 			Begin::None => {}
 		}
@@ -7217,8 +7228,8 @@ impl ServeLoop {
 			//
 			// A lite-07 drop is this subscription's alone: it ends the copy it was delivering, and
 			// a reader still owed the group asks for it afresh. Before lite-07 a drop carries no
-			// code and only ever names staleness, judged under no budget this side can see:
-			// superseded, as it always read. A group a fill still owes is left to the fill's
+			// code. Bare readers see OLD, but a routed reader holding the group can recover.
+			// A group a fill still owes is left to the fill's
 			// recovery, which asks with no max delay: the publisher answers both, and which lands
 			// first must not decide what the reader gets.
 			lite::SubscribeResponse::Drop(dropped) => {
@@ -7932,8 +7943,14 @@ fn spans_groups(fill: &track::FillGroups) -> bool {
 /// Whether `fill` asks for one or more whole groups (not a flight, frame slice, or mid-group
 /// start), so it can union into an active SUBSCRIBE or ride `RangeFills`.
 fn whole_groups(fill: &track::FillGroups) -> bool {
+	fill.start().frame == 0 && replayable(fill)
+}
+
+/// A legacy range can deliver the whole group and let the cursor skip its prefix.
+/// Flights and capped slices require a frame boundary on the wire.
+fn replayable(fill: &track::FillGroups) -> bool {
 	let last = fill.end().saturating_sub(1);
-	!fill.is_flight() && fill.start().frame == 0 && fill.group(last).frame_end().is_none()
+	!fill.is_flight() && fill.group(last).frame_end().is_none()
 }
 
 /// Serves one fill a group at a time, newest first for a descending reader, each with its

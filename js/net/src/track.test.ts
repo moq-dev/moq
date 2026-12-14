@@ -1435,6 +1435,28 @@ test("a live join reads nothing until the groups held measure the live edge", ()
 	expect(readable(reader)).toEqual([10n, 9n, 8n, 7n, 6n]);
 });
 
+// A live join measures the live edge from a tail's newest frame, as the drift judges against it,
+// though the tail's first frame is unknown. Mirrors the Rust `TrackState::join`, whose edge counts a
+// tail as `live_edge` does.
+test("a live join measures its edge from a tail", () => {
+	manualTime(10_000);
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
+	// Keys by sequence, so the join places by first frames against the edge.
+	hooks.startsAtKeys(producer);
+	putGroup(producer, 0n, 0);
+	putGroup(producer, 1n, 1000);
+	const tail = hooks.receiveGroup(producer, { start: 2n, offset: 1 });
+	tail.writeFrame(textFrame("edge", Timestamp.fromMillis(2000)));
+	const reader = producer.subscribe(
+		withMax({ delay: { max: null }, ranges: [{ start: { live: { min: Duration.millis(500), max: null } } }] }),
+	);
+	// 500 ms behind the tail's 2 s is past group 1's first frame, so the join starts there.
+	expect(readable(reader)).toEqual([2n, 1n]);
+	reader.close();
+	tail.finish();
+	producer.close();
+});
+
 test("a live join reaches back by ticks rounded up, at any timestamp the track accepts", () => {
 	const producer = new TrackProducer("test", {});
 	producer.accept({ timescale: Timescale.MILLI, maxAge: null });
@@ -2405,6 +2427,40 @@ test("a startup burst ages out by media time", () => {
 	}
 });
 
+test("the latest whole group never ages", () => {
+	const clock = manualTime(10_000);
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: Duration.ZERO });
+	const group = hooks.appendNext(producer);
+	group.writeFrame(textFrame("x", Timestamp.fromMillis(0)));
+	group.finishAt(40n);
+	clock.set(11_000);
+	expect(drain(producer.subscribe())).toEqual([0n]);
+	hooks.createEmpty(producer, 50n);
+	expect(drain(producer.subscribe())).toEqual([50n]);
+});
+
+test("media expiry reaches past an empty group", () => {
+	manualTime(10_000);
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
+	hooks.appendNext(producer);
+	hooks.appendNext(producer).finish();
+	appendAt(producer, 1000);
+	appendAt(producer, 2000);
+	expect(drain(producer.subscribe(withMax({ delay: { max: Duration.millis(1000) } })))).toEqual([3n, 2n]);
+});
+
+test("a tail bounds earlier groups without placing frame zero", () => {
+	manualTime(10_000);
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
+	hooks.appendNext(producer);
+	const tail = hooks.receiveGroup(producer, { start: 1n, offset: 1 });
+	tail.writeFrame(textFrame("first known", Timestamp.fromMillis(1000)));
+	tail.writeFrame(textFrame("edge", Timestamp.fromMillis(2000)));
+	const read = (ms: number) => drain(producer.subscribe(withMax({ delay: { max: Duration.millis(ms) } })));
+	expect(read(1001)).toContain(0n);
+	expect(read(1000)).not.toContain(0n);
+});
+
 // A read parked on a superseded group is released by the wall clock alone: nothing is
 // written after its successor arrives, so no write could wake it.
 test("a parked read wakes at its wall deadline", async () => {
@@ -2502,6 +2558,90 @@ test("an evicted successor still bounds the reach", async () => {
 			producer.close();
 			clock.installed.close();
 		}
+	}
+});
+
+// An evicted empty group does not hide the stamped group the cache let go of above it, whichever
+// landed first: the lowest record keeps the lowest stamped group, which a reader not serving it
+// never judges by. The budget outlasts the idle wait, so only media time can convict. Mirrors the
+// Rust `an_evicted_empty_group_keeps_the_start_evicted_above_it`.
+test("an evicted empty group keeps the start evicted above it", async () => {
+	const skipping = [{ end: 500n }, { start: 120_000n }];
+	const cases: [bigint[], typeof skipping | undefined, bigint[]][] = [
+		[[500n, 1000n], undefined, [120_000n]],
+		[[1000n, 500n], undefined, [120_000n]],
+		[[500n, 1000n], skipping, [120_000n, 0n]],
+		[[1000n, 500n], skipping, [120_000n, 0n]],
+	];
+	for (const [order, ranges, read] of cases) {
+		const clock = manualTime(10_000);
+		const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
+		try {
+			putGroup(producer, 0n, 0);
+			for (const key of order) putGroup(producer, key, key === 500n ? undefined : Number(key));
+			await clock.advanceTo(10_000 + CACHE_WINDOW_MS / 2);
+			const reader = producer.subscribe(withMax({ delay: { max: null } }));
+			const held = hooks.cachedGroup(reader, 0n);
+			if (!held) throw new Error("group 0 is cached");
+			hooks.refreshGroup(held);
+			held.close();
+			reader.close();
+			clock.set(10_000 + CACHE_WINDOW_MS + 200);
+			putGroup(producer, 120_000n, 120_000);
+			expectEvicted(producer, [0n, 500n, 1000n], [500n, 1000n]);
+			const subscriber = producer.subscribe(withMax({ ranges, delay: { max: Duration.millis(60_000) } }));
+			expect({ order, ranges, read: drainGroups(subscriber) }).toEqual({ order, ranges, read });
+		} finally {
+			producer.finish();
+			producer.close();
+			clock.installed.close();
+		}
+	}
+});
+
+// A departure record a reader does not serve judges none of the owed keys around it, even with the
+// stamp of a group gone above it that the reader serves: that stamp bounds only the keys below its
+// own group, while a gap's lowest owed key stands for the rest. Mirrors the Rust
+// `a_stamp_kept_on_an_unserved_record_gives_up_no_fresh_key`.
+test("a stamp kept on an unserved record passes no fresh owed group", async () => {
+	const clock = manualTime(10_000);
+	const producer = receivedTrack({ timescale: Timescale.MILLI });
+	// A proven feed's holes stay owed however long the cache takes to let 500 and 900 go.
+	hooks.proveTrack(producer);
+	try {
+		putGroup(producer, 0n, 0);
+		putGroup(producer, 500n);
+		putGroup(producer, 900n, 900);
+		await clock.advanceTo(10_000 + CACHE_WINDOW_MS / 2);
+		// Group 0 stays, so the holes above it stay owed.
+		const reader = producer.subscribe(withMax({ delay: { max: null } }));
+		const held = hooks.cachedGroup(reader, 0n);
+		if (!held) throw new Error("group 0 is cached");
+		hooks.refreshGroup(held);
+		held.close();
+		reader.close();
+		clock.set(10_000 + CACHE_WINDOW_MS + 200);
+		const edge = hooks.createEmpty(producer, 2000n);
+		edge.writeFrame(textFrame("x", Timestamp.fromMillis(2000)));
+		edge.writeFrame(textFrame("edge", Timestamp.fromMillis(3000)));
+		expectEvicted(producer, [0n, 500n, 900n, 2000n], [500n, 900n]);
+		const live = { live: { min: null, max: Duration.millis(1500) } };
+		const subscriber = producer.subscribe({
+			ranges: [{ start: live, end: 399n }, { start: live }],
+			placed: new Map([
+				[0, 0n],
+				[1, 800n],
+			]),
+		});
+		// 900's stamp puts the keys below 500 past the budget, but 2000 bounds those from 800 at
+		// 1 s behind the edge, inside it.
+		expect(hooks.owes(subscriber, 1n, 2000n)).toBe(true);
+		subscriber.close();
+		edge.finish();
+	} finally {
+		producer.finish();
+		producer.close();
+		clock.installed.close();
 	}
 });
 
@@ -6415,6 +6555,39 @@ test("track: a fresh start judges within the cap and defers to an answering upst
 	}
 });
 
+// A join past a run of empty groups finds the stamped group above them once, not once a key, so a
+// publisher sending empty groups costs a join linear work. Mirrors the Rust `track_empty_join` bench.
+test("track: a join past a run of empty groups searches it once", () => {
+	const clock = manualTime(10_000);
+	const producer = new TrackProducer("test", { maxAge: null, timescale: Timescale.MILLI });
+	const minimum = hooks.groupMinimum;
+	try {
+		const empty = 1000n;
+		putGroup(producer, 0n, 0);
+		for (let key = 1n; key <= empty; key++) putGroup(producer, key);
+		const edge = hooks.createEmpty(producer, empty + 1n);
+		edge.writeFrame(textFrame("x", Timestamp.fromMillis(1000)));
+		edge.writeFrame(textFrame("edge", Timestamp.fromMillis(3000)));
+		const reader = producer.subscribe();
+		let reads = 0;
+		hooks.groupMinimum = (group) => {
+			reads++;
+			return minimum(group);
+		};
+		// The edge bounds every group below it at 2 s behind, past the budget.
+		expect(hooks.joinStart(reader, 0n, 1000)).toBe(empty + 1n);
+		expect(hooks.freshStart(reader, 0n, 1000, undefined)).toBe(empty + 1n);
+		// A search per key reads about half a million.
+		expect(reads).toBeLessThan(Number(empty) * 8);
+		reader.close();
+		edge.finish();
+	} finally {
+		hooks.groupMinimum = minimum;
+		producer.close();
+		clock.installed.close();
+	}
+});
+
 // A join already placed, as a route switch asks a new copy for one, settles nothing for a live join
 // beside it still waiting on its upstream's answer: where delivery starts waits on that answer, since
 // a publisher starting before it names no start for the join, for good. Mirrors the Rust
@@ -7778,10 +7951,7 @@ test("an arrival read holds fill verdicts only within its budget", async () => {
 	}
 });
 
-// Where an arrival read's fill floor passed is judged from the track as it is: an empty group landing
-// below a group the floor passed leaves the keys below it unbounded, so a widened reader asks for them
-// as one that never passed that group does, by the empty group's arrival.
-test("an arrival read asks for the keys below a late empty group under a group its fill floor passed", async () => {
+test("a late empty group does not reopen fills already past the media budget", async () => {
 	const clock = new Manual();
 	installs.push(clock.install());
 	const producer = new TrackProducer("audio", { timescale: Timescale.MILLI, maxAge: null });
@@ -7815,11 +7985,11 @@ test("an arrival read asks for the keys below a late empty group under a group i
 		drainArrivals(reader);
 		await yieldNow();
 		expect(owes29()).toBe(false);
-		// An empty group at 30 bounds nothing below it, and arrives now.
+		// 30 restarts the wall clock, but 40 still bounds the hole by media time.
 		hooks.createEmpty(producer, 30n).finish();
 		drainArrivals(reader);
 		await yieldNow();
-		expect(owes29()).toBe(true);
+		expect(owes29()).toBe(false);
 		reader.close();
 	} finally {
 		requests.close();
@@ -7830,7 +8000,7 @@ test("an arrival read asks for the keys below a late empty group under a group i
 // Where an arrival read's fill floor walks, over random groups landing in any order (stamped, empty,
 // headless, or yet to start), groups starting, budgets moving, and the cache evicting: the lowest key
 // it has not handed out that media time judged alone does not put past the widest budget, as a reader
-// that never walked judges it, and never past that while a group it holds has yet to start.
+// that never walked judges it, including while a group it holds has yet to start.
 test("an arrival read's fill floor walks to where each key judged alone puts it", async () => {
 	type Op =
 		| { kind: "land"; key: bigint; form: "stamped" | "empty" | "headless" | "open" }
@@ -7913,9 +8083,8 @@ test("an arrival read's fill floor walks to where each key judged alone puts it"
 					}
 					drainArrivals(reader);
 					await yieldNow();
-					const { walked, live, unstarted } = hooks.fillFloor(reader);
-					if (unstarted) expect(walked).toBeLessThanOrEqual(live);
-					else expect(walked).toBe(live);
+					const { walked, live } = hooks.fillFloor(reader);
+					expect(walked).toBe(live);
 				}
 				reader.close();
 			} finally {
@@ -7966,7 +8135,7 @@ test("an arrival read judges the keys below a late group again", async () => {
 });
 
 // A reader's fold judges a gap by its own successor: an empty group landing late, after the group
-// above it, bounds nothing below it and restarts their wall clock, so the keys below it stay owed
+// above it, restarts the wall clock while the media age is only 190 ms, so the keys below it stay owed
 // after the group above goes stale, as a reader that never folded judges them.
 test("an arrival read keeps the gap below a late empty group it handed out", async () => {
 	const clock = new Manual();
@@ -7983,8 +8152,8 @@ test("an arrival read keeps the gap below a late empty group it handed out", asy
 		expect(drainArrivals(reader)).toEqual([30n]);
 		// 40 arrived a full budget ago, 30 only half of one.
 		await clock.advance(Duration.millis(100));
-		putGroup(producer, 300n, 300);
-		expect(drainArrivals(reader)).toEqual([300n]);
+		putGroup(producer, 230n, 230);
+		expect(drainArrivals(reader)).toEqual([230n]);
 		expect(hooks.handedOut(reader, 29n)).toBe(false);
 		putGroup(producer, 29n, 29);
 		expect(drainArrivals(reader)).toEqual([29n]);
@@ -8020,8 +8189,7 @@ test("a closed reader's fold keeps the keys below a late group it kept the arriv
 });
 
 // A cached group outside the reader's window, ended by its own end at a gap's top, judges no key
-// below it: those share the late unstamped group above as successor, which leaves their reach
-// unbounded. Mirrors the Rust `a_reader_keeps_the_keys_below_a_fetched_group_ended_in_a_gap`.
+// below it: their wall clock starts at 40 and their media bound is 60. Mirrors the Rust `a_reader_keeps_the_keys_below_a_fetched_group_ended_in_a_gap`.
 test("a fold keeps the keys below a group outside the window ended at a gap's top", async () => {
 	const clock = new Manual();
 	installs.push(clock.install());
@@ -8037,9 +8205,9 @@ test("a fold keeps the keys below a group outside the window ended at a gap's to
 		ended.finishAt(40n);
 		// 60 arrived a full budget ago, 40 only half of one.
 		await clock.advance(Duration.millis(100));
-		putGroup(producer, 300n, 300);
+		putGroup(producer, 250n, 250);
 		const delivered = new Delivered();
-		for (const key of [0n, 40n, 60n, 300n]) delivered.add(key);
+		for (const key of [0n, 40n, 60n, 250n]) delivered.add(key);
 		hooks.forgetPastBudget(reader, delivered, { budget: Budget.uniform(200), ranges: undefined });
 		expect(delivered.has(38n)).toBe(false);
 		reader.close();

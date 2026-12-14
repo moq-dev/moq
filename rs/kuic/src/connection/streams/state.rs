@@ -1103,6 +1103,12 @@ impl StreamsState {
 		}
 	}
 
+	/// The frame bytes of the DATAGRAM [`Self::write_frames`] writes first, or `None` when it starts
+	/// with a STREAM frame, which splits to fit, or has nothing to write
+	pub(crate) fn next_datagram(&mut self) -> Option<usize> {
+		self.pending.next_datagram()
+	}
+
 	/// Write STREAM and DATAGRAM frames in schedule order until the packet is full.
 	///
 	/// `payload` is the packet's frame space in `buf`, which may already hold control frames.
@@ -2597,8 +2603,7 @@ mod tests {
 		.unwrap();
 		let send = server.send.get_mut(&id).unwrap().as_mut().unwrap();
 		assert_eq!(send.pending.poll_transmit(16).0, 0..16);
-		assert_eq!(send.pending.poll_transmit(16).0, 16..23);
-		assert_eq!(send.pending.poll_transmit(16).0, 23..24);
+		assert_eq!(send.pending.poll_transmit(16).0, 16..24);
 
 		server.received_ack_of(frame::StreamMeta {
 			id,
@@ -4869,7 +4874,7 @@ mod tests {
 				reset(&mut client, id, 128);
 				assert_eq!(
 					wait(&mut client, id, 33),
-					Poll::Ready(Err(recv::Error::Reset(0u32.into())))
+					Poll::Ready(Err(recv::Error::Truncated(0u32.into())))
 				);
 				assert_eq!(client.local_max_data, initial + 128 - 32, "all but the lease");
 			}
@@ -5373,7 +5378,7 @@ mod tests {
 		assert_eq!(client.credit_stats().evicted, 0);
 		assert_eq!(
 			wait(&mut client, ids[0], WINDOW as usize + 1),
-			Poll::Ready(Err(recv::Error::Reset(0u32.into())))
+			Poll::Ready(Err(recv::Error::Truncated(0u32.into())))
 		);
 	}
 
@@ -5879,7 +5884,7 @@ mod tests {
 		assert_eq!(client.local_max_data, initial + 100, "the abandoned tail");
 		assert_eq!(
 			wait(&mut client, id, 41),
-			Poll::Ready(Err(recv::Error::Reset(7u32.into())))
+			Poll::Ready(Err(recv::Error::Truncated(7u32.into())))
 		);
 		assert_eq!(client.leased(id).unwrap().len(), 40, "read before the reset");
 
@@ -5980,9 +5985,14 @@ mod tests {
 		let mut pending = Retransmits::default();
 		assert_eq!(
 			recv(&mut client, &mut pending, id).peek(11),
-			(Poll::Ready(Err(recv::Error::Reset(0u32.into()))), false)
+			(Poll::Ready(Err(recv::Error::Truncated(0u32.into()))), false)
 		);
 		assert!(!pending.max_stream_id[Dir::Uni as usize]);
+		assert_eq!(
+			recv(&mut client, &mut pending, id).received_reset(),
+			Ok(Some(0u32.into())),
+			"a truncated lease keeps the stream readable"
+		);
 		let pending = stop(&mut client, id, 0);
 		assert!(pending.max_stream_id[Dir::Uni as usize], "the stop frees it");
 		assert!(pending.stop_sending.is_empty(), "the peer already reset it");

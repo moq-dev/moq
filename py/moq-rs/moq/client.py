@@ -198,7 +198,9 @@ class Client:
         return self._connected().consumer.follow(path, identity=identity)
 
     async def request(self, path: str, *, identity: Identity | None = None) -> BroadcastConsumer:
-        """Request the broadcast at ``path``, resolving one publisher identity as soon as it can be served.
+        """Request the broadcast at ``path``, resolving one publisher identity.
+
+        Unless pinned, the request waits for covering sessions' initial announcements.
 
         See :meth:`OriginConsumer.request`.
         """

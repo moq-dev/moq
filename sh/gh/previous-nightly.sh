@@ -1,15 +1,28 @@
 #!/usr/bin/env bash
-# Print the commit of the latest scheduled Nightly on main other than this run.
+# Pair against the last scheduled run that reached this group's workload.
 set -euo pipefail
 
 if [[ $# != 0 ]]; then
     echo "usage: previous-nightly.sh" >&2
     exit 2
 fi
-commit=$(gh run list --workflow nightly.yml --branch main --event schedule --limit 2 \
-    --json databaseId,headSha --jq "map(select(.databaseId != ${GITHUB_RUN_ID:-0}))[0].headSha // empty")
-if [[ -z $commit ]]; then
-    echo "nightly: no previous scheduled Nightly on main" >&2
-    exit 1
-fi
-echo "$commit"
+: "${BENCH_JOB:?expected the benchmark matrix name}"
+# Historical Nightly runs bridge the first Weekly after the split. A failed
+# regression gate still makes a usable base, but a setup failure does not.
+for workflow in weekly.yml nightly.yml; do
+    runs=$(gh run list --workflow "$workflow" --branch main --event schedule --status completed --limit 100 \
+        --json databaseId,headSha,conclusion --jq '.[] | select(.conclusion != "cancelled") | [.databaseId,.headSha] | @tsv')
+    while IFS=$'\t' read -r run commit; do
+        [[ -n "$run" && "$run" != "${GITHUB_RUN_ID:-}" ]] || continue
+        jobs=$(gh api --paginate "repos/{owner}/{repo}/actions/runs/$run/jobs?per_page=100" \
+            --jq '.jobs[] | select(any(.steps[]?; .name == "Run workload" and (.conclusion == "success" or .conclusion == "failure"))) | .name')
+        while IFS= read -r job; do
+            if [[ ${job##* / } == "Nightly ($BENCH_JOB)" ]]; then
+                echo "$commit"
+                exit 0
+            fi
+        done <<<"$jobs"
+    done <<<"$runs"
+done
+echo "nightly: no previous scheduled benchmark for $BENCH_JOB on main" >&2
+exit 1

@@ -461,21 +461,22 @@ impl Half {
 		self.own(&offset);
 		let mut conn = self.stream.conn.state.lock();
 		let mut stream = conn.inner.send_stream(self.stream.id);
-		// A stop fails the wait even for bytes the peer already acknowledged, which still count.
-		if ready!(stream.poll_acked(waiter, offset.inner)).is_ok() || stream.acked_len() >= u64::from(offset) {
-			return Poll::Ready(Ok(()));
-		}
+		let err = match ready!(stream.poll_acked(waiter, offset.inner)) {
+			Ok(()) => return Poll::Ready(Ok(())),
+			// A stop fails the wait even for bytes the peer already acknowledged, which still count.
+			Err(_) if stream.acked_len() >= u64::from(offset) => return Poll::Ready(Ok(())),
+			Err(kuic::send::Error::Stopped(code)) => return Poll::Ready(Err(Error::Stopped(code))),
+			Err(err) => err,
+		};
 		// A held stream is never released, and a reset consumes its handle, so only the peer's
 		// stop or the connection's loss leaves its bytes unacknowledged.
-		let stopped = stream.stopped().ok().flatten();
 		let lost = conn.error();
 		// Panicking under the lock would poison it for every handle.
 		drop(conn);
-		Poll::Ready(Err(match (stopped, lost) {
-			(Some(code), _) => Error::Stopped(code),
-			(None, Some(err)) => Error::Connection(err),
-			(None, None) => unreachable!("a held stream's acknowledgment failed while the connection lives"),
-		}))
+		match lost {
+			Some(lost) => Poll::Ready(Err(Error::Connection(lost))),
+			None => unreachable!("a held stream's acknowledgment failed while the connection lives: {err:?}"),
+		}
 	}
 
 	fn set_group(&mut self, group: Option<&Group>) {

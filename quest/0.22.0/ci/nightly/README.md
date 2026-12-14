@@ -785,16 +785,22 @@ Triaged 2026-12-12 (maintainer, `/quest-plan`), Nightly
 scheduled TS [49041014884](https://github.com/moq-dev/moq/actions/runs/49041014884):
 
 Release-gating blockers filed in `quest/0/`:
-- [Windows `just` action missing `unzip`](/quest/0/windows-just-unzip.md): culprit [moq-dev/moq#11379](https://github.com/moq-dev/moq/pull/11379), breaking 8 jobs (`platform / Windows`, `libmoq`, `moq-cli`, `moq-relay`, `Release FFI / Shared moq-ffi`, `Release FFI / C++ native input`, `Release FFI / Release Go FFI / Package`, `Release FFI / Release Kotlin FFI / Package`).
+- Windows `just` action missing `unzip` (fixed by the install-action bump to v2.91.1): culprit [moq-dev/moq#11379](https://github.com/moq-dev/moq/pull/11379), breaking 8 jobs (`platform / Windows`, `libmoq`, `moq-cli`, `moq-relay`, `Release FFI / Shared moq-ffi`, `Release FFI / C++ native input`, `Release FFI / Release Go FFI / Package`, `Release FFI / Release Kotlin FFI / Package`).
 - ARM `vst3.rs` clippy casts and `test_plugins` fixture (fixed by [moq-dev/moq#11518](https://github.com/moq-dev/moq/pull/11518)): culprit [moq-dev/moq#11026](https://github.com/moq-dev/moq/pull/11026), breaking `Gate`, `features / Features (rs features lint)`, and `features / Features (rs features test)` (leaving 11,944/14,881 tests unexecuted).
 - `api-diff` failure on `@moq/net` (fixed; `consumeBroadcast` becomes required in [0.23](/quest/0.23/js-session-consume-broadcast-required.md)): breaking `api-diff / Public API` on `@moq/net`'s `Connection.Session.consumeBroadcast`. The `moq-net` and `moq-tokio` failures were re-exports from other crates, which `sh/api-diff/reexports.py` now verifies against their released shapes; `ClaimShape` and `fuzz::evict` sit behind the private `_fuzz` feature.
-- [`Media (firefox player)` audio sample-rate change stall](/quest/0/media-firefox-sample-rate.md): `audioContext: "suspended"` in `audio-format`.
+- `Media (firefox player)` audio sample-rate change stall (fixed by [moq-dev/moq#11512](https://github.com/moq-dev/moq/pull/11512), which fixed the Chromium input-rate Opus pre-skip): `audioContext: "suspended"` in `audio-format`.
 - `TS long recovery` `export error: Lag` panic (fixed by [moq-dev/moq#11509](https://github.com/moq-dev/moq/pull/11509) and [moq-dev/moq#11511](https://github.com/moq-dev/moq/pull/11511)): consecutive scheduled `ts.yml` failures on `long_faults_hold_their_latency` plus missing `Upload failure artifacts` path.
+
+The `media-firefox` lifecycle log (lines 710–711) shows the Chromium publisher rejecting the 24 kHz track before listing it.
+Its 156 samples of pre-skip equal 312 at 48 kHz. With no audio config, the stalled player suspends its idle graph
+(`js/watch/src/audio/decoder.ts`, `#idle` and `#runEnabled`).
+`just test media --media-engines firefox --media-cases audio-format` reproduced the failure on main.
+On [moq-dev/moq#11512](https://github.com/moq-dev/moq/pull/11512), Firefox followed the new 24 kHz track within the same four-second window and passed the playback check.
 
 Owned elsewhere:
 - `platform / macOS`: failed in `Rust cache` on B2 `503 Service Unavailable (SlowDown)`: [mbx-doctor-throttled](/quest/0.22.0/ci/mbx-doctor-throttled.md).
 
-Signal-only failures in run `49036477014` (not release blockers; separated by [nightly-split-signal](/quest/0.22.0/ci/nightly-split-signal.md)):
+Signal-only failures in run `49036477014` (not release blockers; separated by [the workflow split](https://github.com/moq-dev/moq/pull/11622)):
 - 8 benchmark jobs (`Rust bench targets`, `Rust shared bench targets`, `Relay session benchmarks`, `Rust benchmark tests`, `moq-net session benchmarks`, `moq-net track benchmarks`, `Rust supplemental benchmarks`, `Binding benchmark runners`), partially covered by open children in this epic and B2/release-build issues; re-triage after the `kio` release warning and `nightly-split-signal` land.
 - 5 `quic-interop` peers (`kuic`, `ngtcp2`, `quiche`, `quic-go`, `quinn`): [restore the runner fetch](/quest/0.22.0/ci/nightly/quic-interop-runner.md).
 - 2 time-based audits (`Nightly (Audit)` and `Nightly (Go audit)`).

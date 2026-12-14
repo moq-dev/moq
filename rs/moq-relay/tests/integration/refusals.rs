@@ -153,6 +153,49 @@ async fn lan_refusals_are_counted() {
 	relay.stop().await;
 }
 
+/// The LAN proof rides in the dialed path. Even a rejected proof must stay
+/// private when the empty label's subscribers see the membership refusal.
+#[tokio::test]
+async fn membership_outcome_keeps_the_proof_private() {
+	let dir = tempfile::tempdir().unwrap();
+	let mut config = config(dir.path(), false);
+	config.auth.public = vec![moq_auth::Prefix::all()];
+	config.stats.enabled = true;
+	config.stats.node = Some("test".into());
+	let relay = start(config).await;
+	let broadcast = relay
+		.origin
+		.follow(".stats/node/test", None)
+		.unwrap()
+		.available()
+		.await
+		.unwrap()
+		.unwrap();
+	let mut outcomes = broadcast.track("outcomes.json").unwrap().subscribe(None).await.unwrap();
+	let url = format!("https://{}/.cluster/private-proof", relay.quic);
+	assert_refused(url.parse().unwrap(), false).await;
+	let frame = kio::clock::timeout(TIMEOUT, async {
+		let mut group = outcomes.recv_group().await.unwrap().unwrap();
+		group.read_frame().await.unwrap().unwrap()
+	})
+	.await
+	.expect("membership refusal");
+	assert!(!std::str::from_utf8(&frame.payload).unwrap().contains("private-proof"));
+	let event: moq_net::stats::Outcome = serde_json::from_slice(&frame.payload).unwrap();
+	let moq_net::stats::Outcome::Refused {
+		reason,
+		endpoint: Some(endpoint),
+		..
+	} = event
+	else {
+		panic!("missing membership endpoint")
+	};
+	assert_eq!(reason, moq_net::stats::RefusalKind::Membership);
+	assert_eq!(endpoint.path, "/.cluster");
+	assert_eq!(endpoint.transport, "webtransport");
+	relay.stop().await;
+}
+
 /// An auth server whose connection fails is `unavailable`, apart from a refusal.
 #[tokio::test]
 async fn unavailable_auth_server_is_counted() {

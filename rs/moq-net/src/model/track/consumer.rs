@@ -282,6 +282,12 @@ impl Consumer {
 		self.with_state(|state| state?.read().cache_ref()?.upstream.judging)
 	}
 
+	/// A legacy drop carries no age. It cannot overrule the typed reset of
+	/// a stream already in the reader's hands.
+	pub(in super::super) fn superseded(&self, key: u64) -> bool {
+		self.with_state(|state| state?.read().cache_ref()?.drops.map.get(&key).cloned()) == Some(Hole::superseded())
+	}
+
 	/// The upstream publisher's Largest Object, independently of which groups are cached.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn reported_object(&self) -> Option<(u64, u64)> {
@@ -470,6 +476,9 @@ impl Consumer {
 		live: &Arc<Live>,
 		waiter: &kio::Waiter,
 	) -> Poll<Duration> {
+		if let Some(serving) = self.serving() {
+			return serving.poll_stale(key, budget, within, live, waiter);
+		}
 		let servable = Servable::within(within, live);
 		self.with_state(|state| {
 			let Some(state) = state else {
@@ -1501,6 +1510,29 @@ impl kio::Task for Fetching {
 }
 
 impl Fetching {
+	/// Why an accepted group disappeared before this fetch could take it.
+	/// A refusal has no accepted stream and must stand on its own.
+	pub(in super::super) fn lost_answer(&self) -> Option<Error> {
+		let outcome = self.result.as_ref()?.outcome().read();
+		if !outcome.is_accepted(self.key) || outcome.refused(self.key).is_some() {
+			return None;
+		}
+		let partial = outcome.accepted_copy(self.key);
+		drop(outcome);
+		let group = partial.or_else(|| {
+			self.state
+				.read()
+				.cache_ref()?
+				.lookup
+				.get(&self.key)
+				.map(|slot| slot.serving().clone())
+		})?;
+		match group.poll_closed(&kio::Waiter::noop()) {
+			Poll::Ready(Err(err)) => Some(err),
+			_ => None,
+		}
+	}
+
 	fn attach_route(&mut self, routes: &super::super::resume::Consumer) {
 		let options = group::Fetch {
 			priority: self.priority,

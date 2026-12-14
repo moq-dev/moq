@@ -2329,6 +2329,72 @@ async fn a_pinned_request_resolves_its_identity_under_a_better_claim() {
 	assert_eq!(resolved.info().identity, Some(pinned));
 }
 
+/// Drive `pending` while `claim` hears its path and serves it, returning what it resolves.
+#[cfg(feature = "async")]
+async fn serve_through(
+	claim: &Claim,
+	path: &str,
+	pending: impl std::future::Future<Output = Result<broadcast::Consumer, Error>>,
+) -> broadcast::Consumer {
+	let answer = async {
+		let request = claim.requested().await.expect("the claim closed");
+		assert_eq!(request.path().as_str(), path);
+		let source = broadcast::Info::new().produce();
+		request.serve(&source);
+		source
+	};
+	let (result, _source) = futures::join!(kio::clock::timeout(Duration::from_secs(1), pending), answer);
+	result.expect("the request never resolved").expect("resolves")
+}
+
+/// A pin can use its own route even while a peer is still announcing alternatives.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_pinned_request_resolves_before_its_peers_sync() {
+	let producer = origin(1).produce();
+	let _snapshot = producer.clone().with_link(Link::Peer).snapshot("pipe");
+	let claim = producer.claim("pipe/u", RouteOptions::default()).unwrap();
+	let identity = claim.route().unwrap().identity.unwrap();
+	let pending = producer.consume().request("pipe/u/job", identity.clone());
+	let resolved = serve_through(&claim, "pipe/u/job", pending).await;
+	assert_eq!(resolved.info().identity, Some(identity));
+}
+
+/// With no session still delivering its initial set, a request asks the claim covering it from
+/// creation, before anything polls it: on an origin with no session, and once a session synced.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_synced_request_asks_at_creation() {
+	for session in [false, true] {
+		let producer = origin(1).produce();
+		if session {
+			drop(producer.clone().with_link(Link::Peer).snapshot("pipe"));
+		}
+		let claim = producer.claim("pipe/u", RouteOptions::default()).unwrap();
+		// Never polled: the claim hears it from creation alone.
+		let _pending = producer.consume().request("pipe/u/job", None);
+		let request = claim.requested().await;
+		let request = request.unwrap_or_else(|| panic!("the claim was not asked at creation (session: {session})"));
+		assert_eq!(request.path().as_str(), "pipe/u/job");
+	}
+}
+
+/// A request whose only route is a local claim waits out a covering session's initial set,
+/// then asks that claim and resolves through it.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_local_only_request_resolves_once_its_peers_sync() {
+	let producer = origin(1).produce();
+	let snapshot = producer.clone().with_link(Link::Peer).snapshot("pipe");
+	let claim = producer.claim("pipe/u", RouteOptions::default()).unwrap();
+	let mut pending = Box::pin(producer.consume().request("pipe/u/job", None));
+	assert!((&mut pending).now_or_never().is_none());
+	drop(snapshot);
+
+	let resolved = serve_through(&claim, "pipe/u/job", pending).await;
+	assert_eq!(resolved.info().identity, claim.route().unwrap().identity);
+}
+
 /// An escaped `/` belongs to its segment, so a claim filed beneath a scope's escaped prefix
 /// sits one segment below its own prefix, not two, and keeps that prefix's tier.
 #[test]
@@ -2340,6 +2406,39 @@ fn a_filing_counts_an_escaped_slash_as_part_of_its_segment() {
 		filed(&scope, &requested, |_| true),
 		[(Path::new(r"src/a\/b").unwrap(), 1)]
 	);
+}
+
+/// Filing reads only the scope's members beneath the requested path, and finds the same ones a
+/// scan of every member does, over every pair drawn from one small tree with escapes and
+/// near-sibling names that sort between a path and its children byte-wise.
+#[test]
+fn a_filing_finds_the_members_a_full_scan_does() {
+	const PATHS: [&str; 10] = ["", "a", "a/b", r"a/b\/c", "a/b/c", "a!", "a!/b", "a0", "b", "b/a"];
+	for requested in PATHS {
+		let requested = Path::new(requested).unwrap();
+		for picks in 0u32..1 << PATHS.len() {
+			let scope: Prefixes = (PATHS.iter().enumerate())
+				.filter(|(i, _)| picks & (1 << i) != 0)
+				.map(|(_, prefix)| prefix.parse().unwrap())
+				.collect();
+			let scanned: Vec<(Path, u8)> = match scope.matches(requested.as_str()) {
+				true => vec![(requested.clone(), 0)],
+				false => (scope.iter())
+					.filter_map(|prefix| Path::new(prefix.as_str()).ok())
+					.filter(|prefix| prefix.has_prefix(&requested))
+					.map(|prefix| {
+						let below = (prefix.parts().count() - requested.parts().count()) as u8;
+						(prefix, below)
+					})
+					.collect(),
+			};
+			assert_eq!(
+				filed(&scope, &requested, |_| true),
+				scanned,
+				"{requested} under {scope:?}"
+			);
+		}
+	}
 }
 
 /// Claims of one tier filed at different depths that tie through every rank hash on the path
@@ -11044,6 +11143,165 @@ proptest::proptest! {
 			}
 			check(&table)?;
 		}
+	}
+}
+
+impl RouteTable {
+	/// [`Self::best_route`] as a scan of every claim covering `path`, the reference the indexed
+	/// ranking must agree with.
+	fn best_route_scan(
+		&self,
+		path: &Path,
+		horizon: Horizon,
+		excluded: &HashSet<u64>,
+		only: impl Fn(&RouteEntry) -> bool,
+	) -> Option<&RouteEntry> {
+		let (above, at) = self.split(path);
+		let candidates = (above.iter().copied().chain(at).enumerate())
+			.flat_map(|(depth, node)| {
+				(node.entries.iter()).map(move |entry| (depth.saturating_sub(usize::from(entry.lane.above)), entry))
+			})
+			.filter(|(_, entry)| entry.live())
+			.filter(|(_, entry)| entry.authorizes(path))
+			.filter(|(_, entry)| horizon.admits(entry))
+			.filter(|(_, entry)| !excluded.contains(&entry.id))
+			.filter(|(_, entry)| only(entry));
+		let specificity = candidates.clone().map(|(specific, _)| specific).max()?;
+		let tier = (candidates.filter(|(specific, _)| *specific == specificity)).map(|(_, entry)| entry);
+		let epochs = Epochs::of(tier.clone());
+		let eligible = (tier.filter(|entry| entry.serves(path))).filter(|entry| !epochs.superseded(entry));
+		let closest = Closest::of(eligible.clone());
+		eligible
+			.filter(|entry| !closest.standby(entry))
+			.min_by_key(|entry| route_order(path, entry))
+	}
+}
+
+/// A request resolves through the per-prefix ranking to what a scan of every claim covering
+/// its path picks, over seeded tables of stacked, nested, superseded, standby, unavailable,
+/// draining, and broadcast routes, through every horizon a node filter makes. Each identity's
+/// lite-07 ways claim one prefix, as the ways of a showing do, wherever each is filed.
+#[test]
+fn a_request_resolves_as_a_scan_of_every_claim_would() {
+	const PATHS: [&str; 4] = ["", "src", "src/a", "src/a/b"];
+	let mut seed: u64 = 0xbe57_9a7e;
+	let mut next = move |below: u64| {
+		seed ^= seed << 13;
+		seed ^= seed >> 7;
+		seed ^= seed << 17;
+		seed % below
+	};
+	let identities: Vec<crate::Identity> = (0..3).map(|i| format!("id{i}").parse().unwrap()).collect();
+	let hop = |id: u64| Hop::from(NonZeroU64::new(id).unwrap());
+	// The sessions routes are announced through, and the peers a split horizon may exclude.
+	let vias = [Hop::UNKNOWN, hop(10), hop(20)];
+	let peers = [Hop::UNKNOWN, hop(10), hop(11), hop(20), hop(99)];
+	for run in 0..1024 {
+		let producer = Config {
+			update_hold: Duration::ZERO,
+			..Config::from(origin(1))
+		}
+		.produce();
+		let mut held = Vec::new();
+		let mut broadcasts = Vec::new();
+		let claimed: Vec<u64> = identities.iter().map(|_| next(PATHS.len() as u64)).collect();
+		for _ in 0..1 + next(12) {
+			let which = next(3) as usize;
+			let identity = identities[which].clone();
+			let above = next(PATHS.len() as u64 - claimed[which]);
+			let mut at = next(PATHS.len() as u64) as usize;
+			if next(6) == 0 {
+				let options = RouteOptions::default().with_identity(identity, next(3));
+				if let Ok(route) = producer.route(PATHS[at], options) {
+					broadcasts.push(route);
+				}
+				continue;
+			}
+			let relay = 10 + next(3);
+			let lane = Lane {
+				above: above as u8,
+				primary: next(2) == 0,
+				exported: next(2) == 0,
+				lifecycle: next(2),
+				priority: None,
+			};
+			let mut route = RouteInfo::new()
+				.with_identity(identity, next(3))
+				.with_hops(hops(&[relay]))
+				.with_cost(next(3))
+				.with_available(next(4) != 0)
+				.with_draining(next(4) == 0)
+				.with_via(vias[next(vias.len() as u64) as usize]);
+			route = match next(3) {
+				0 => route,
+				_ => {
+					at = (claimed[which] + above) as usize;
+					route.with_node(Some(node_id(relay))).with_lane(lane)
+				}
+			};
+			let handle = producer
+				.clone()
+				.with_link([Link::Peer, Link::Local, Link::Upstream][next(3) as usize]);
+			if let Ok(forwarded) = handle.forward(PATHS[at], route) {
+				held.push(forwarded);
+			}
+		}
+		let table = producer.shared.read();
+		for path in PATHS {
+			let path = Path::new(path).unwrap();
+			for node in [
+				NodeFilter::Any,
+				NodeFilter::Own,
+				NodeFilter::Route { node: node_id(10) },
+			] {
+				let horizon = Horizon {
+					node,
+					..Horizon::default()
+				};
+				for only in [None, Some(&identities[0])] {
+					let filter = |entry: &RouteEntry| only.is_none_or(|identity| entry.identity == *identity);
+					let indexed = table
+						.routes
+						.best_route(&path, horizon, &HashSet::new(), filter)
+						.map(|entry| entry.id);
+					let scanned = table
+						.routes
+						.best_route_scan(&path, horizon, &HashSet::new(), filter)
+						.map(|entry| entry.id);
+					assert_eq!(indexed, scanned, "run {run}, {path:?} through {node:?}, only {only:?}");
+				}
+				// A request pinned to an identity, or a front sticking to it, reads its routes alone.
+				for identity in &identities {
+					let indexed = (table.routes)
+						.best_of(&path, horizon, &HashSet::new(), identity)
+						.map(|entry| entry.id);
+					let scanned = (table.routes)
+						.best_route_scan(&path, horizon, &HashSet::new(), |entry| entry.identity == *identity)
+						.map(|entry| entry.id);
+					assert_eq!(
+						indexed, scanned,
+						"run {run}, {path:?} through {node:?}, pinned to {identity:?}"
+					);
+				}
+			}
+			// A split horizon excludes a peer only where some route covering the path passes
+			// through it or came from it.
+			for peer in peers {
+				let horizon = Horizon {
+					exclude: Some(peer),
+					..Horizon::default()
+				};
+				let hides = (table.routes.covering(&path)).any(|entry| !entry.visible_to(Some(peer)));
+				let excluded = horizon.effective(&table.routes, &path).exclude;
+				assert_eq!(
+					excluded,
+					hides.then_some(peer),
+					"run {run}, {path:?} excluding {peer:?}"
+				);
+			}
+		}
+		drop(table);
+		drop((held, broadcasts));
 	}
 }
 

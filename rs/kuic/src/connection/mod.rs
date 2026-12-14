@@ -387,7 +387,10 @@ impl<R: Route> Conn<R> {
 			authentication_failures: 0,
 			early_1rtt: Vec::new(),
 
-			ack_frequency: AckFrequencyState::new(get_max_ack_delay(&TransportParameters::default())),
+			ack_frequency: AckFrequencyState::new(
+				get_max_ack_delay(&TransportParameters::default()),
+				config.local_max_ack_delay(),
+			),
 
 			early_crypto_sent: None,
 
@@ -2235,6 +2238,27 @@ impl<R: Route> Conn<R> {
 		});
 	}
 
+	pub fn set_congestion(&mut self, now: Instant, factory: Arc<dyn congestion::Factory + Send + Sync>) {
+		// Paths opened or migrated to later build from the config too.
+		Arc::make_mut(&mut self.config).congestion = factory;
+		let config = &self.config;
+		let rng = &mut self.rng;
+		let ack_frequency = &self.ack_frequency;
+		let target = self.bandwidth_probe.target();
+		self.paths.for_each_mut(|p| {
+			p.rebuild_congestion(now, || rng.random(), config);
+			ack_frequency.sync_controller(&mut p.data);
+			bandwidth_probe::report_target(&mut *p.data.congestion, target);
+			if let Some((_, prev)) = p.prev.as_deref_mut() {
+				ack_frequency.sync_controller(prev);
+				bandwidth_probe::report_target(&mut *prev.congestion, target);
+			}
+		});
+		self.bandwidth_probe.restart();
+		// The new window and pacer may allow what the old ones held back.
+		self.streams.waits.wake_transmit();
+	}
+
 	#[cfg(test)]
 	pub(crate) fn path_changed(&mut self, now: Instant) {
 		let path = R::data_path(self);
@@ -2462,8 +2486,10 @@ impl<R: Route> Conn<R> {
 				ack_eliciting_acked |= info.ack_eliciting;
 				let this_path = info.path_generation == self.paths[path].data.generation();
 				ecn_acked += u64::from(info.ecn && this_path);
-				if info.ecn && !this_path {
-					self.paths[path].spaces[space].on_prior_path_acked(ack.ecn);
+				let numbers = &mut self.paths[path].spaces[space];
+				// One an earlier path or controller sent may carry a mark that isn't this one's
+				if info.ecn && (!this_path || packet < numbers.controller_since) {
+					numbers.on_prior_path_acked(ack.ecn);
 				}
 
 				// Notify MTU discovery that a packet was acked, because it might be an MTU probe. One
@@ -2644,7 +2670,7 @@ impl<R: Route> Conn<R> {
 			return;
 		}
 
-		let Some((_, space)) = self.pto_time_and_space(now, path) else {
+		let Some((due, space)) = self.pto_time_and_space(now, path) else {
 			error!("PTO expired while unset");
 			return;
 		};
@@ -2685,7 +2711,7 @@ impl<R: Route> Conn<R> {
 		if matches!(count, 1 | 2)
 			&& let Some(conn) = R::many(self)
 		{
-			conn.on_pto(R::id(path), count);
+			conn.on_pto(R::id(path), count, due);
 		}
 		// After `on_pto`, whose verdict on the first decides what the next one counts from
 		self.set_loss_detection_timer(now, path);
@@ -3039,7 +3065,8 @@ impl<R: Route> Conn<R> {
 		}
 		let p = &mut self.paths[path];
 		let space = &mut p.spaces[space_id];
-		space.pending_acks.insert_one(packet, now);
+		// The ACK Delay field measures from arrival, so event-loop lag isn't folded into the peer's RTT
+		space.pending_acks.insert_one(packet, self.arrival.unwrap_or(now));
 		if space_id == SpaceId::Data
 			&& let (Some(log), Some(arrival)) = (&mut self.receive_timestamps, self.arrival)
 		{
@@ -4993,10 +5020,33 @@ impl<R: Route> Conn<R> {
 		// Only 1-RTT ACKs carry receive timestamps, and the Data space sends no 0-RTT ACK
 		let timestamps = self.receive_timestamps.as_mut().filter(|_| space_id == SpaceId::Data);
 
-		// ACK, its receive timestamps leaving half the room to the frames that follow
+		// ACK, its receive timestamps leaving half the room to the frames that follow. One not yet
+		// due goes too once half the delay has passed, if it leaves room for the first frame
+		// scheduled behind it: STREAM frames fill a packet to its end, so it would otherwise wait
+		// out the delay and go alone, but a DATAGRAM it displaced would leave this packet only the
+		// ACK and a PING. It goes below the Ack-Eliciting Threshold too, as riding a packet sent
+		// anyway costs the peer less than the packet of its own it saves.
 		let acks_start = buf.len();
-		if numbers.pending_acks.can_send() {
-			let reserve = if ack_eliciting { (max_size - buf.len()) / 2 } else { 0 };
+		let acks_end = if numbers.pending_acks.can_send() {
+			Some(max_size)
+		} else if space_id == SpaceId::Data
+			&& ack_eliciting
+			&& numbers
+				.pending_acks
+				.held_since(now, self.ack_frequency.max_ack_delay / 2)
+			&& numbers.pending_acks.can_send_with_other_frames()
+		{
+			let behind = self
+				.streams
+				.next_datagram()
+				.unwrap_or(0)
+				.max(frame::Stream::SIZE_BOUND + 1);
+			max_size.checked_sub(behind).filter(|&end| end > buf.len())
+		} else {
+			None
+		};
+		if let Some(acks_end) = acks_end {
+			let reserve = if ack_eliciting { (acks_end - buf.len()) / 2 } else { 0 };
 			Self::try_populate_acks(
 				now,
 				Self::ack_path(path, space_id),
@@ -5006,7 +5056,7 @@ impl<R: Route> Conn<R> {
 				numbers,
 				buf,
 				&mut self.stats.frame_tx,
-				max_size,
+				acks_end,
 				reserve,
 				// A packet of ACKs alone has nothing else to carry
 				space_id == SpaceId::Data && !ack_eliciting,
@@ -5673,6 +5723,12 @@ impl<R: Route> Conn<R> {
 	#[cfg(test)]
 	pub(crate) fn set_reordering(&mut self, packets: u32) {
 		self.paths[R::ZERO].data.reordering = packets;
+	}
+
+	/// The `max_ack_delay` transport parameter the peer advertised
+	#[cfg(test)]
+	pub(crate) fn peer_max_ack_delay(&self) -> VarInt {
+		self.peer_params.max_ack_delay
 	}
 
 	#[cfg(test)]
@@ -6369,7 +6425,9 @@ fn detect_lost_packets(cx: LossContext<'_>) -> bool {
 			} else {
 				lost_packets.push(packet);
 				size_of_lost_packets += info.size as u64;
-				if info.ack_eliciting && due_to_ack {
+				// A packet sent before a swap, its stamp cleared, takes no part: the controller
+				// swapped in hears nothing of a blackout that began before it
+				if info.ack_eliciting && due_to_ack && info.congestion.is_some() {
 					match persistent_congestion_start {
 						// Two ACK-eliciting packets lost more than congestion_period apart, with no
 						// ACKed packets in between

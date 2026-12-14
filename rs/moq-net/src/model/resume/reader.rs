@@ -80,6 +80,9 @@ pub(super) struct Reader {
 	pub(super) capped: kio::WaiterList,
 	/// Whether groups were ever asked for; until then the reader keeps no replaced copy.
 	pub(super) groups_read: bool,
+	/// The index of the serving copy's live groups its replaced copies are judged by; see
+	/// [`Serving`].
+	pub(super) live: Arc<track::Live>,
 	/// The groups handed out, by key, held while each is read.
 	pub(super) out: Vec<(u64, Weak<()>)>,
 	/// Runs the serving copy gave up that the reader has yet to report; see
@@ -420,7 +423,7 @@ impl Reader {
 					for (key, (range, since)) in ranges {
 						mirrored.insert(key, range, since);
 					}
-					self.window = mirrored_window(&self.mirrored);
+					self.window.replace(mirrored_window(&self.mirrored));
 					// The serving copy's resume point may cut off groups the new ranges cover,
 					// judged by the reader's window.
 					self.resumed = Some(Resumed::Ranges(self.mirrored.ranges.keys().copied().collect()));
@@ -667,12 +670,8 @@ impl Reader {
 			return false;
 		}
 		self.out.retain(|(_, out)| out.strong_count() > 0);
-		// Only a replaced copy is judged against the edge, which costs the serving track's
-		// lock: a reader following one route never pays it.
-		let edge = match self.copies.iter().any(|copy| copy.replaced) {
-			true => self.copies.last().and_then(|copy| copy.track.latest_key()),
-			false => None,
-		};
+		// Cloned, since the copies are taken out to judge each; see [`Self::serving`].
+		let newest = self.copies.last().map(|copy| copy.track.clone());
 		let asking = self.asking(delivered, waiter);
 		let serving = self.copies.last().filter(|copy| !copy.replaced);
 		let asked = asking.zip(serving).and_then(|(key, serving)| {
@@ -701,7 +700,12 @@ impl Reader {
 			window: &self.window,
 			widest: self.mirrored.widest(),
 			groups_read: self.groups_read,
-			edge,
+			serving: Serving {
+				track: newest.as_ref(),
+				groups: self.window.groups(),
+				cap: self.groups.1,
+				live: &self.live,
+			},
 			delivered,
 			out: &self.out,
 			owed: &owed,
@@ -986,7 +990,7 @@ impl Reader {
 			for copy in &self.copies {
 				// Only a copy `poll_first` still reads delivers: not ran out, failed, or past
 				// the budget.
-				if copy.done.is_some() || copy.expired(budget, waiter) {
+				if copy.done.is_some() || copy.lapsed(budget, waiter) {
 					continue;
 				}
 				// Nothing under where the copy starts goes out from it: the serving copy holds none.
@@ -1108,6 +1112,17 @@ impl Reader {
 			.max(self.newest)
 	}
 
+	/// What judges the groups the replaced copies still hold: the newest copy, or the last one
+	/// between routes. Within the window as last settled.
+	pub(super) fn serving(&self) -> Serving<'_> {
+		Serving {
+			track: self.copies.last().map(|copy| &copy.track),
+			groups: self.window.groups(),
+			cap: self.groups.1,
+			live: &self.live,
+		}
+	}
+
 	/// Whether the window and the local bounds name a group from `floor` up to `key` the reader
 	/// lacks and that may yet land on copy `index`: one outside the local bounds never lands on a
 	/// copy, nor one that copy declares skipped, nor any on a failed copy, which receives nothing
@@ -1185,6 +1200,19 @@ impl Reader {
 		Below::Clear
 	}
 
+	/// Whether group `key`, which copy `index` offers, fell past the reader's budget for it; see
+	/// [`Copy::superseded`]. Never parks: a group still within its budget is offered now, and the
+	/// next read judges it again.
+	pub(super) fn superseded(&mut self, index: usize, key: u64) -> bool {
+		let copy = &self.copies[index];
+		// Before the budget, which settles the window: a reader following one route pays nothing.
+		if !copy.replaced || copy.fills {
+			return false;
+		}
+		let budget = self.budget().at(key);
+		self.copies[index].superseded(key, budget, &self.serving(), &kio::Waiter::noop())
+	}
+
 	pub(super) fn deliverable(copy: &Copy, key: u64, delivered: &Delivered) -> bool {
 		let replaced = copy.until.is_some_and(|until| until.is_none_or(|until| key > until));
 		!replaced && !delivered.contains(key)
@@ -1219,6 +1247,8 @@ impl Reader {
 			news: None,
 			recovering: false,
 			judged: false,
+			priority: track::Policy::of(self.mirrored.ranges.values()).priority,
+			attempts: None,
 			excusing: false,
 			live: Arc::default(),
 			stale_under: None,
@@ -1229,14 +1259,7 @@ impl Reader {
 	/// eviction can abort that group but cannot substitute a later one and advance the
 	/// logical reader past a gap.
 	pub(super) fn take(&mut self, candidate: Candidate) -> Result<group::Consumer> {
-		let index = self
-			.copies
-			.iter()
-			.position(|copy| Arc::ptr_eq(&copy.lease, &candidate.lease))
-			.expect("the candidate's lease retains its copy");
-		let Sub::Ready(sub) = &mut self.copies[index].sub else {
-			unreachable!("a candidate comes from a copy that answered")
-		};
+		let (index, sub) = candidate.subscriber(self);
 		let mut group = sub.take(candidate.reserved)?;
 		sub.settle_if_dropping(group.start);
 		sub.settle_record(Some(group.start));
@@ -1254,12 +1277,7 @@ impl Reader {
 		candidate: Candidate,
 		logical_delivered: &mut Delivered,
 	) -> Result<(group::Consumer, bool)> {
-		let index = self
-			.copies
-			.iter()
-			.position(|copy| Arc::ptr_eq(&copy.lease, &candidate.lease))
-			.expect("the candidate's lease retains its copy");
-		if self.copies.len() == 1 && index == 0 {
+		if self.copies.len() == 1 {
 			let budget = self.budget();
 			let Reader {
 				copies,
@@ -1304,10 +1322,10 @@ impl Reader {
 			Some(Ok(drained)) if !spent && copy.track.poll_arrived(*drained, waiter).is_ready() => true,
 			Some(_) => return None,
 		};
-		// What a replaced copy holds is past the reader's budget once a newer group superseded
-		// it a full budget ago. A copy is let go as a whole, so it waits out the widest budget
-		// any group gets.
-		if spent || copy.expired(widest, waiter) {
+		// What a drained or backfill copy holds is past the reader's budget a full budget after
+		// that started. A copy is let go as a whole, so it waits out the widest budget any group
+		// gets. Each group a switch's copy offers is judged on its own; see [`Self::superseded`].
+		if spent || copy.lapsed(widest, waiter) {
 			return None;
 		}
 		Some(ran_out)
@@ -1407,12 +1425,13 @@ impl Reader {
 						// A copy resolves a time start against the groups it holds, which may place
 						// it below where the reader's window did: the window decides.
 						let deliverable = Self::deliverable(&self.copies[index], key, delivered);
-						if !deliverable || !self.window().contains(key) {
+						let stale = deliverable && self.superseded(index, key);
+						if !deliverable || stale || !self.window().contains(key) {
 							// Skipping an ordered cursor past a group the window still owes below
 							// would lose it, though it may yet land on this copy: leave it there.
 							// The peek returned the held group, so only the copy's arrivals wake
 							// the read when the owed one lands: one already landed is peeked again.
-							if ordered && deliverable && self.owes_below(index, floor, key, delivered) {
+							if ordered && deliverable && !stale && self.owes_below(index, floor, key, delivered) {
 								let copy = &self.copies[index];
 								if copy.track.poll_arrived(arrivals, waiter).is_ready() {
 									arrivals = copy.track.arrived();
@@ -1425,6 +1444,8 @@ impl Reader {
 							};
 							if ordered {
 								sub.skip_ordered(key + 1);
+							} else if stale {
+								sub.skip_stale(reserved);
 							} else {
 								let _ = sub.take(reserved);
 							}
@@ -2306,7 +2327,8 @@ impl Reader {
 	pub(super) fn rescan_drains(&mut self, delivered: &Delivered, below: Option<u64>, waiter: &kio::Waiter) {
 		let (start, budget) = (self.groups.0, self.mirrored.widest());
 		let mut lost = false;
-		for copy in &mut self.copies {
+		for index in 0..self.copies.len() {
+			let copy = &mut self.copies[index];
 			match below {
 				Some(_) => {
 					while copy.drains.first().is_some_and(|key| delivered.contains(*key)) {
@@ -2319,6 +2341,7 @@ impl Reader {
 				continue;
 			}
 			let stopped = {
+				let (copy, serving) = (&self.copies[index], self.serving());
 				let taking = match &copy.sub {
 					Sub::Ready(sub) => Some(sub.taking()),
 					Sub::Pending(_) => None,
@@ -2326,10 +2349,10 @@ impl Reader {
 				(copy.drains.iter())
 					.take_while(|key| below.is_none_or(|below| **key < below))
 					.filter(|key| !delivered.contains(**key))
-					.any(|key| !copy.may_drain(*key, taking.as_ref(), start, budget, waiter))
+					.any(|key| !copy.may_drain(*key, taking.as_ref(), start, budget, &serving, waiter))
 			};
 			if stopped {
-				copy.drains.clear();
+				self.copies[index].drains.clear();
 				lost = true;
 			}
 		}
@@ -2422,6 +2445,7 @@ impl Reader {
 		// route is asked from the lowest one none drains.
 		let start = self.groups.0;
 		let budget = self.mirrored.widest();
+		let serving = self.serving();
 		// Each answered copy's staleness verdict, taken once for the whole walk.
 		let taking: Vec<Option<track::Taking<'_>>> = (self.copies.iter())
 			.map(|copy| match &copy.sub {
@@ -2432,7 +2456,7 @@ impl Reader {
 		// The copy left to drain group `key`, if any.
 		let drains = |key: u64| {
 			(self.copies.iter().zip(&taking))
-				.position(|(copy, taking)| copy.may_drain(key, taking.as_ref(), start, budget, waiter))
+				.position(|(copy, taking)| copy.may_drain(key, taking.as_ref(), start, budget, &serving, waiter))
 		};
 		let mut left = vec![Vec::new(); self.copies.len()];
 		let lowest = (delivered.gaps(from..resumed).into_iter()).find_map(|gap| {

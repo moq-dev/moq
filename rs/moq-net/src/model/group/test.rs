@@ -3190,6 +3190,26 @@ fn a_refused_shared_write_fails_the_group() {
 	}
 }
 
+/// A streamed frame that conflicts with shared content fails the group with the conflict, as a
+/// whole one does, not with the cancel its writer's drop would give.
+#[test]
+fn a_refused_streamed_frame_fails_the_group_with_the_conflict() {
+	let pool = cache::Pool::unbounded();
+	let first = compressed_group(&pool);
+	let mut first = first;
+	first
+		.write_frame(Frame::new(Timestamp::unscaled(0), verbose(0)))
+		.unwrap();
+	let content = first.handle.activate_content().unwrap().unwrap();
+	let copy = compressed_group(&pool);
+	copy.handle.share_content(content);
+	let mut reader = copy.consume();
+	let mut frame = copy.create_frame(untimed(verbose(10).len())).unwrap();
+	frame.write(verbose(10)).unwrap();
+	assert!(matches!(frame.finish(), Err(Error::ProtocolViolation)));
+	assert!(matches!(read_plain(&mut reader), Err(Error::ProtocolViolation)));
+}
+
 /// A received slice that inflates to other than its declared size fails the read.
 #[test]
 fn a_received_size_mismatch_fails_the_read() {

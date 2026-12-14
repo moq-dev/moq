@@ -28,6 +28,9 @@ on:
       - moq-relay
       - moq.sh
       - Nightly
+      - Nightly signal
+      - Shipping sizes
+      - Weekly
       - release-brew
       - Release C
       - Release Cpp
@@ -77,8 +80,9 @@ jobs:
       contains(fromJSON('["apt-repo", "Release Kotlin FFI", "Release Kotlin lib", "release-brew", "rpm-repo"]'), github.event.workflow_run.name))) &&
       github.event.workflow_run.event != 'pull_request' &&
       github.event.workflow_run.event != 'pull_request_target' &&
+      !(github.event.workflow_run.name == 'Shipping sizes' && github.event.workflow_run.event == 'workflow_dispatch') &&
       (github.event.workflow_run.event == 'schedule' ||
-      !contains(fromJSON('["GStreamer CI image", "Instructions", "Interop", "Nightly", "Smoke", "Smoke toolchain update", "TS", "Video"]'), github.event.workflow_run.name))
+      !contains(fromJSON('["GStreamer CI image", "Instructions", "Interop", "Nightly", "Nightly signal", "Weekly", "Smoke", "Smoke toolchain update", "TS", "Video"]'), github.event.workflow_run.name))
     runs-on: ubuntu-latest
     # The webhook lives in the `alert` Environment, which admits only `main`,
     # where workflow_run runs. It is not a release credential, so it stays out

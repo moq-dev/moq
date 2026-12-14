@@ -119,6 +119,26 @@ async fn a_failed_successor_freshens_the_stale_group_below_it() {
 	assert_eq!(ranked(&mut subscriber), Some(1));
 }
 
+/// Evicting an unstarted successor leaves no departure to keep its arrival clock.
+#[kio::test]
+async fn evicting_an_unstarted_successor_restores_live_rank() {
+	let producer = track_producer("test", Info::timed());
+	let mut subscriber = live_over_history(&producer);
+	for key in 0..3 {
+		write_group(&producer, key);
+	}
+	let _open = producer.create_empty(group::Info { start: 3 }).unwrap();
+	kio::clock::sim::advance(Duration::from_secs(2)).await;
+	write_group(&producer, 4);
+	assert_eq!(ranked(&mut subscriber), Some(4));
+	assert_eq!(ranked(&mut subscriber), Some(3));
+	assert_eq!(ranked(&mut subscriber), Some(0));
+
+	producer.evict_for_debt(3);
+	assert_eq!(ranked(&mut subscriber), Some(2));
+	assert_eq!(ranked(&mut subscriber), Some(1));
+}
+
 /// Write group `key` with one frame at `ms`.
 fn write_at(producer: &Producer, key: u64, ms: u64) {
 	let mut group = producer.create_empty(group::Info { start: key }).unwrap();
@@ -128,10 +148,9 @@ fn write_at(producer: &Producer, key: u64, ms: u64) {
 	group.finish().unwrap();
 }
 
-/// A frameless group finishing empty inside a stretch the live join found stale becomes the
-/// successor of the group below it, which then presents without bound and is live again.
+/// An empty finish leaves the next stamped group bounding the groups below it.
 #[kio::test]
-async fn an_empty_successor_freshens_the_stale_group_below_it() {
+async fn an_empty_successor_keeps_the_group_below_it_stale() {
 	let producer = track_producer("test", Info::timed());
 	let mut subscriber = live_over_history(&producer);
 	for key in 0..3 {
@@ -151,10 +170,10 @@ async fn an_empty_successor_freshens_the_stale_group_below_it() {
 	open.finish().unwrap();
 	assert_eq!(
 		ranked(&mut subscriber),
-		Some(2),
-		"its empty successor bounds it no more, so it is live again"
+		Some(1),
+		"group 4 still bounds group 2, so history drains oldest first"
 	);
-	assert_eq!(ranked(&mut subscriber), Some(1));
+	assert_eq!(ranked(&mut subscriber), Some(2));
 }
 
 /// The spans a ranked read scans past what it proved stale are exactly the keys outside it, in

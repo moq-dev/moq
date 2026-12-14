@@ -201,12 +201,18 @@ impl BandwidthProbe {
 	/// What the probe kept counts packet numbers and estimates of the path it left, which number
 	/// and estimate apart from the new one's (RFC 10069 numbers each path's packets on its own).
 	pub(super) fn move_path(&mut self) {
-		self.attempt = None;
-		self.misses = 0;
-		self.resume = None;
+		self.restart();
 		self.cursor = 0;
 		self.floor = 0;
 		self.pacing.tokens = self.pacing.capacity;
+	}
+
+	/// Start a fresh attempt, keeping the target, as when another controller takes over: what
+	/// the probe judged was the old one's estimate, which the new one starts over from
+	pub(super) fn restart(&mut self) {
+		self.attempt = None;
+		self.misses = 0;
+		self.resume = None;
 	}
 
 	/// Count a packet of `size` bytes in flight against the target

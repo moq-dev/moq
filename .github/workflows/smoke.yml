@@ -382,9 +382,9 @@ jobs:
           if-no-files-found: error
 
   # Publish the relay report from main only (nightly or on demand). moq has one
-  # Pages site, so this stores relays/ in the Pages bucket the nightly benchmark
+  # Pages site, so this stores relays/ in the Pages bucket the weekly benchmark
   # table and the interop reports also write, then deploys every directory the
-  # bucket holds (sh/gh/pages-publish.sh). Sharing nightly.yml's concurrency
+  # bucket holds (sh/gh/pages-publish.sh). Sharing suite-weekly.yml's concurrency
   # group, with every waiting writer queued, keeps the writers from racing the
   # bucket or each other's deploy.
   relays-report:

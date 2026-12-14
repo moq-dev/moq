@@ -38,4 +38,8 @@ pub enum ConfigError {
 	/// Compared by handle: build both from the same `Arc`.
 	#[error("the server config's crypto provider is not the endpoint's")]
 	ProviderMismatch,
+	/// The maximum ACK delay is under a millisecond, or 2^14 milliseconds or more (RFC 9000
+	/// section 18.2)
+	#[error("max ACK delay out of range")]
+	MaxAckDelay,
 }

@@ -41,10 +41,10 @@ struct Judged {
 /// What a stale verdict rests on beyond the clock: a group's successors, the edge, and which
 /// groups a read takes.
 pub(super) struct Basis {
-	/// [`crate::model::cache::Track::loosened`]: a successor failing hands the clock of the
-	/// group below it to a later one, and one starting unstamped bounds its reach no more.
+	/// `cache::Track::loosened`: a successor failing hands the clock of the
+	/// group below it to a later one.
 	pub(super) loosened: u64,
-	/// [`super::TrackState::reshaped`]: a group landing below the newest restarts the clock
+	/// `TrackState::reshaped`: a late arrival or an unrecorded eviction can restart the clock
 	/// of the groups under it, and a fetched head makes an unread group of one that was not.
 	pub(super) reshaped: u64,
 	/// How many groups landed in all, which counts only while the newest group proven stale

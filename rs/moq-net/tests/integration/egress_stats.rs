@@ -178,17 +178,10 @@ fn sent_content(registry: &stats::Registry) -> (u64, u64, u64) {
 		})
 }
 
-/// A subscriber whose origin caches nothing reads every group whole, and the publisher's
-/// session counts exactly the groups, frames and bytes it delivered. Without a cache, a
-/// lite-06 subscriber also asks for a group already on its way through a fill subscription,
-/// which ends before the publisher sends it anything: that group counts once, not per
-/// subscription it was handed to.
-///
-/// That fill is the gap below the first live group, so lite-06 opens two subscriptions and
-/// every other version one. Only the first gap is asked: the publisher's drop naming it lands
-/// on a track whose zero-capacity pool sheds it before the reader judges it, so the gap
-/// reads as unaccounted for. The drop naming each later gap is still held when
-/// `Misses::judge` takes it as the reader's verdict (`adopt_drops`), so no fill is asked.
+/// A subscriber whose origin has no media budget reads every group whole. The session
+/// counts exactly the groups, frames and bytes it delivered. Even lite-06 keeps the
+/// publisher's budgetless drops across eviction, so the gap before each live group
+/// is already accounted for and needs no fill subscription.
 #[kio::test]
 async fn egress_counts_each_delivered_group_once_without_a_downstream_cache() {
 	const GROUPS: u64 = 4;
@@ -279,11 +272,7 @@ async fn egress_counts_each_delivered_group_once_without_a_downstream_cache() {
 
 		kio::clock::sleep(Duration::from_secs(1)).await;
 		assert_eq!(sent_content(&registry), read, "{version}");
-		let subscriptions = match version {
-			"moq-lite-06" => 2,
-			_ => 1,
-		};
-		assert_eq!(requests(&registry).1, subscriptions, "{version}");
+		assert_eq!(requests(&registry).1, 1, "{version}");
 	}
 }
 
