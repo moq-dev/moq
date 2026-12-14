@@ -7902,24 +7902,28 @@ impl RouteTable {
 
 	/// Take the route `id` out of `prefix`, pruning the nodes it leaves empty.
 	fn remove(&mut self, prefix: &Path, id: u64) -> Option<RouteEntry> {
-		let (entry, drained) = self
+		let mut drained = Vec::new();
+		let entry = self
 			.root
 			.edit(prefix.parts(), Below::NONE, |node| {
 				let mut roots = Vec::new();
 				let entry = node.collect_roots(&mut roots).remove(id)?;
-				let depth = prefix.parts().count();
-				let mut drained = Vec::new();
-				for rooted in roots {
-					rooted.remove(depth, &entry);
-					if rooted.drained() {
-						drained.push(rooted.root.clone());
+				if !roots.is_empty() {
+					let depth = prefix.parts().count();
+					for rooted in roots {
+						rooted.remove(depth, &entry);
+						if rooted.drained() {
+							drained.push(rooted.root.clone());
+						}
 					}
 				}
-				Some((entry, drained))
+				Some(entry)
 			})
-			.flatten()?;
-		self.refill(drained);
-		Some(entry)
+			.flatten();
+		if !drained.is_empty() {
+			self.refill(drained);
+		}
+		entry
 	}
 
 	/// Count a cursor rooted at the absolute `root`, ranking the routes above it for its root
