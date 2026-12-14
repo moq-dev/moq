@@ -16,7 +16,7 @@ Decided 2026-12-01 (maintainer, /quest-import of [#10155](https://github.com/moq
 
 Guidance:
 
-- Run exhaustive `kla` safety and liveness checks directly over the unified Rust state machines in `cargo nextest` (`kla` as a dev-dependency, matching [send-credit-machine](/quest/0.22.0/send-credit-machine.md)).
+- Run exhaustive `kla` safety and liveness checks directly over the unified Rust state machines in `cargo nextest` (`kla` as a dev-dependency, matching [send credit](https://github.com/moq-dev/moq/pull/11744)).
 - Model and check:
   1. Connection liveness, the derived probe interval and stale threshold, one-way-sender probing, and close-drain termination (no premature idle kill of active senders, no missed dead-peer timeout, no deadlock during `Phase::Flushing` / `Phase::Closing`).
   2. Driver wakeup and flush ordering (`RecvWake`, `poll_flush`, flush-gated `transmitted()` / `reset_acked()`). These live in `rs/qmux/src/driver.rs`'s async poll code, which a model of `mux::Connection` never runs: pull the driver's step decisions into a pure transition function that both the driver and the model use, or add a deterministic test of the real poll path with a scripted transport that holds back `poll_flush` and wakes the receive and write sides separately, asserting `transmitted()` and `reset_acked()` fire only after a completed flush and no wakeup is lost (found re-reviewing [moq-dev/moq#9730](https://github.com/moq-dev/moq/pull/9730)).

@@ -7751,7 +7751,7 @@ async fn lite07_a_placed_join_reranks_a_group_waiting_for_credit() {
 	let opening = run.opening.as_ref().expect("group 0 waits for credit");
 	assert_eq!((opening.key, opening.policy.priority), (0, 7));
 	assert!(
-		run.stuck().is_some(),
+		matches!(run.stuck(), Admit::Above(_)),
 		"newest first, group 0 ranks below the stream in flight"
 	);
 	assert!(log.resets().is_empty());
