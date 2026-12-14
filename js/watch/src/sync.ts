@@ -28,6 +28,9 @@ export const DELAY_MAX = Container.DELAY_MAX;
 // estimator's window, so the clock and the target measure lateness against the same fastest frame.
 const FOLLOW = 2000;
 
+// Cover a cold join on a Bluetooth output, but don't spend tens of seconds easing a catalog jump.
+const MAX_RISE = Duration.millis(500);
+
 /** Signals the sync reads. */
 export type SyncInput = {
 	/** How far playback trails the live edge. See {@link Delay}. */
@@ -352,15 +355,17 @@ export class Clock {
 		if (auto && this.#pacing !== "manual" && previous.eq(delay)) return;
 		const at = wall();
 		const from = this.#presentation(at);
-		// Bound the whole outstanding rise, including a series of smaller increases.
+		// A smaller target can still be a rise from where video is now, e.g. when an
+		// opening packet refines the codec duration. Bound the whole outstanding rise.
+		const gap = delay.asMillis() - from;
 		this.#pacing =
 			auto &&
 			this.#pacing !== "manual" &&
 			this.phase.peek() === "playing" &&
 			this.out.reference.peek() !== undefined &&
-			!previous.isZero() &&
-			delay.gt(previous) &&
-			delay.asMillis() - from <= STRETCH.asMillis()
+			from > 0 &&
+			gap > 0 &&
+			gap <= MAX_RISE.asMillis()
 				? { at, from }
 				: auto
 					? "steady"

@@ -630,10 +630,11 @@ The **target** has no separate rise or fall limiter. Subscriptions, buffer
 sizes and the speaker clock use it immediately. A newly unmuted output needs
 its full lead even when video has been playing closer to live.
 
-During automatic browser playback, video absorbs a rise of up to 200 ms by
-playing at 90% speed until it reaches the target. Further increases count
-from the delay already reached. This trades a brief lead over newly joined
-audio for continuous motion. Larger rises, decreases, startup, a new timeline
+During automatic browser playback, video absorbs a rise of up to 500 ms by
+playing at 90% speed until it reaches the target. Each change counts from
+the delay already reached, even if the previous target was higher. This trades
+a brief lead over newly joined audio for continuous motion. Larger rises,
+decreases below the current delay, startup, a new timeline
 and explicit delay changes take effect immediately. Native parity for this
 pacing and same-path handoff belongs in `moq_mux::sync` alongside
 [`moq_audio::playout`](/lib/rs/moq-audio).

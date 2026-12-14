@@ -172,10 +172,11 @@ describe("wait", () => {
 			video.received(Duration.millis(nowMs()));
 			await clock.advance(Duration.ZERO);
 			expect(depth()).toBe(33);
-			target.set(Duration.millis(100));
+			// A cold Bluetooth join, followed by a smaller packet duration than first estimated.
+			target.set(Duration.millis(260));
 			await clock.advance(Duration.millis(100));
 			expect(depth()).toBe(43);
-			target.set(Duration.millis(150));
+			target.set(Duration.millis(259.999));
 			await clock.advance(Duration.millis(100));
 			expect(depth()).toBe(53);
 			delay.set(Duration.millis(150));
