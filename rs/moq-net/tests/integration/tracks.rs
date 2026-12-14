@@ -296,22 +296,22 @@ async fn lite06_cannot_list() {
 	);
 }
 
-/// Each listed track counts against the session's `announces` cap: past it, the listing
-/// is reset rather than held, and the session stays.
+/// Each listed track counts against the session's `tracks` cap: past it, the listing is
+/// reset rather than held, and the session stays.
 #[kio::test]
-async fn a_listing_past_the_announces_cap_is_reset() {
+async fn a_listing_past_the_tracks_cap_is_reset() {
 	let publisher = produce_origin(1);
 	let broadcast = publisher
 		.route("bcast", moq_net::origin::RouteOptions::hidden())
 		.unwrap();
 	const CAP: usize = 10;
-	let _tracks: Vec<_> = (0..CAP)
+	let _tracks: Vec<_> = (0..=CAP)
 		.map(|i| broadcast.broadcast().create_track(format!("t{i}"), None).unwrap())
 		.collect();
 	broadcast.announce().unwrap();
 
 	let mut limits = Limits::default();
-	limits.announces = CAP;
+	limits.tracks = CAP;
 	let subscriber = produce_origin(2);
 	let mut options = MockConnectOptions::new(lite07());
 	options.client_publish = Some(publisher.consume());
@@ -321,7 +321,8 @@ async fn a_listing_past_the_announces_cap_is_reset() {
 
 	let remote = resolve(&subscriber).await;
 	let mut listing = remote.tracks().unwrap();
-	// The announcement holds a slot too, so not every track fits, and the peer never syncs.
+	// One track more than fits, so the peer never syncs. The reset may withdraw adds not yet
+	// read, so only an upper bound holds.
 	let mut added = 0;
 	let end = loop {
 		match next(&mut listing).await {
@@ -329,7 +330,7 @@ async fn a_listing_past_the_announces_cap_is_reset() {
 			event => break event,
 		}
 	};
-	assert!(added < CAP, "listed {added} tracks under a cap of {CAP}");
+	assert!(added <= CAP, "listed {added} tracks under a cap of {CAP}");
 	assert_eq!(end, format!("error: {}", moq_net::Error::TooManyRequests));
 
 	assert!(
@@ -338,6 +339,37 @@ async fn a_listing_past_the_announces_cap_is_reset() {
 			.is_err(),
 		"the session closed"
 	);
+}
+
+/// Listed tracks draw on the session's `tracks` cap, not `announces`: a session whose one
+/// announce slot the broadcast takes still lists every track and syncs.
+#[kio::test]
+async fn a_listing_is_not_bounded_by_the_announces_cap() {
+	let publisher = produce_origin(1);
+	let broadcast = publisher
+		.route("bcast", moq_net::origin::RouteOptions::hidden())
+		.unwrap();
+	const TRACKS: usize = 10;
+	let _tracks: Vec<_> = (0..TRACKS)
+		.map(|i| broadcast.broadcast().create_track(format!("t{i}"), None).unwrap())
+		.collect();
+	broadcast.announce().unwrap();
+
+	let mut limits = Limits::default();
+	limits.announces = 1;
+	let subscriber = produce_origin(2);
+	let mut options = MockConnectOptions::new(lite07());
+	options.client_publish = Some(publisher.consume());
+	options.server_subscribe = Some(subscriber.clone());
+	options.server_limits = Some(limits);
+	let _pair = connect_mock(options).await;
+
+	let mut listing = resolve(&subscriber).await.tracks().unwrap();
+	for _ in 0..TRACKS {
+		let event = next(&mut listing).await;
+		assert!(event.starts_with('+'), "expected a listed track, got {event}");
+	}
+	assert_eq!(next(&mut listing).await, "synced");
 }
 
 /// A relay's listing follows its broadcast onto another route of the same identity when

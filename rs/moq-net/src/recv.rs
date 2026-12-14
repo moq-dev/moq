@@ -175,11 +175,12 @@ impl Group {
 		self.handle.abort_received(err)
 	}
 
-	/// Abort with an error this side decided rather than the peer's, such as the transport
-	/// evicting the stream under receive pressure.
-	pub fn abort_local(mut self, err: Error) -> Result<(), Error> {
+	/// Give the group up as the transport evicted its stream under receive pressure: this side's
+	/// decision, not the peer's, so it frees the frames as the pool's eviction does, and a reader
+	/// yet to take the group asks for it again rather than reading past it.
+	pub fn evict(mut self) {
 		self.armed = false;
-		self.handle.abort(err)
+		self.handle.evict_received();
 	}
 }
 

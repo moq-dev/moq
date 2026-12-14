@@ -36,7 +36,7 @@ export interface Carrier {
  * @internal
  */
 export function credential(url: URL, tokens: readonly string[], carrier: Carrier): Presentation {
-	const jwt = url.searchParams.get("jwt");
+	const jwt = urlJwt(url);
 	if (jwt) return { url, connection: jwt };
 	const first = tokens[0];
 	if (carrier.urlAuth) {
@@ -58,14 +58,27 @@ export function credential(url: URL, tokens: readonly string[], carrier: Carrier
  * @internal
  */
 export function fallback(primary: URL, url: URL, tokens: readonly string[], carrier: Carrier): Presentation {
-	const inherited = primary.searchParams.get("jwt");
-	if (inherited && !url.searchParams.get("jwt")) return credential(withJwt(url, inherited), tokens, carrier);
+	const inherited = urlJwt(primary);
+	if (inherited && !urlJwt(url)) return credential(withJwt(url, inherited), tokens, carrier);
 	return credential(url, tokens, carrier);
 }
 
-/** `url` with `jwt` appended to its query. @internal */
+/** The first non-empty `jwt` the URL carries, matching moq-net's `auth::jwt`. */
+function urlJwt(url: URL): string | undefined {
+	return url.searchParams.getAll("jwt").find((jwt) => jwt !== "");
+}
+
+/**
+ * `url` with `jwt` appended to its query. A lone empty `jwt` is dropped first, since the service
+ * reads it as no credential but refuses it beside a second one; any other `jwt` stays, so a
+ * duplicate is still refused.
+ *
+ * @internal
+ */
 function withJwt(url: URL, jwt: string): URL {
 	const next = new URL(url);
+	const existing = next.searchParams.getAll("jwt");
+	if (existing.length === 1 && existing[0] === "") next.searchParams.delete("jwt");
 	next.searchParams.append("jwt", jwt);
 	return next;
 }

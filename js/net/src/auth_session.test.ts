@@ -86,6 +86,41 @@ test("a session that closes during an authorization wait ends enforcement withou
 	expect(registered).toBe(0);
 });
 
+test("a session close that releases an authorization wait judges nothing", async () => {
+	const { promise: closed, resolve: close } = Promise.withResolvers<void>();
+	let closes = 0;
+	const quic = { closed, close: () => closes++ } as unknown as WebTransport;
+	const grant = new Signal<Grant | undefined>({
+		publish: new Path.Prefixes([Path.Prefix.parse("baz")]),
+		subscribe: new Path.Prefixes(),
+	});
+	const advertised = new Signal<ReadonlyMap<Path.Valid, unknown> | undefined>(new Map([[Path.from("foo/bar"), 0]]));
+	// The session's close drops its pending tokens, which releases the wait before the
+	// enforcer hears of the transport's close.
+	let isClosed = false;
+	const { promise: released, resolve: release } = Promise.withResolvers<boolean>();
+	let waiting = 0;
+	const auth = {
+		get isClosed() {
+			return isClosed;
+		},
+		ready: () => {
+			waiting++;
+			return released;
+		},
+	} as unknown as AuthSession;
+
+	const enforcing = enforceGrant({ quic, advertised, grant, setupAnswered: Promise.resolve(), auth });
+	for (let i = 0; i < 10 && waiting === 0; i++) await yieldNow();
+	expect(waiting).toBe(1);
+
+	isClosed = true;
+	release(true);
+	await enforcing;
+	expect(closes).toBe(0);
+	close();
+});
+
 /** A token change renews what a moq-transport session's requests carry, unless its URL pinned its own. */
 test("a token change renews the carried credential unless the URL pinned it", () => {
 	const text = (session: AuthSession) => {

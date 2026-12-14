@@ -15,8 +15,8 @@ use std::time::Duration;
 use crate::cli::Duration as CliDuration;
 
 mod backend;
-pub use backend::Error;
 pub(crate) use backend::{Client, Closer, Options, Server, accept};
+pub use backend::{Dialer, Error};
 pub mod demux;
 
 #[cfg(feature = "test-support")]
@@ -125,6 +125,16 @@ pub enum CongestionControl {
 }
 
 impl CongestionControl {
+	/// An application's own controller, which `build` makes for each path from what the path
+	/// starts with: a [`Self::Custom`] needing no [`kongest::Factory`] of its own.
+	///
+	/// The transport calls `build` whenever it needs a fresh controller, as for a new path or one
+	/// that migrated to another address, so state `build` captures is shared by every controller
+	/// of the connections that run it.
+	pub fn custom(build: impl Fn(kongest::Init) -> Box<dyn kongest::Controller> + Send + Sync + 'static) -> Self {
+		Self::Custom(std::sync::Arc::new(Build(build)))
+	}
+
 	/// The algorithm names a text form accepts, with each one's CLI help.
 	const NAMED: [(&'static str, Self, &'static str); 4] = [
 		(
@@ -148,6 +158,15 @@ impl CongestionControl {
 			"No congestion control and no pacing, for tests and controlled links.",
 		),
 	];
+}
+
+/// The [`kongest::Factory`] behind [`CongestionControl::custom`].
+struct Build<F>(F);
+
+impl<F: Fn(kongest::Init) -> Box<dyn kongest::Controller>> kongest::Factory for Build<F> {
+	fn build(self: std::sync::Arc<Self>, init: kongest::Init) -> Box<dyn kongest::Controller> {
+		(self.0)(init)
+	}
 }
 
 /// Written by hand because [`CongestionControl::Custom`] has no text form, which the derive

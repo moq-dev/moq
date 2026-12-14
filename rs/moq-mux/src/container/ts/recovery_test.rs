@@ -724,6 +724,8 @@ struct Run {
 	stats: stats::Export,
 	/// The stats after each output frame, and when, from the republisher's start.
 	samples: Vec<(Duration, stats::Export)>,
+	/// What failed the export, ending it: its output so far is left unmatched to the ledger.
+	err: Option<crate::Error>,
 }
 
 impl Run {
@@ -1021,9 +1023,15 @@ async fn run(recording: &Recording, arm: &Arm) -> Run {
 		.unwrap();
 	let mut frames = Vec::new();
 	let mut samples = Vec::new();
+	let mut err = None;
 	while let Ok(next) = kio::clock::timeout(STALL, export.next()).await {
-		let Some(frame) = next.expect("export error") else {
-			break;
+		let frame = match next {
+			Ok(Some(frame)) => frame,
+			Ok(None) => break,
+			Err(error) => {
+				err = Some(error);
+				break;
+			}
 		};
 		frames.push(frame);
 		samples.push((start.elapsed(), export.stats()));
@@ -1039,7 +1047,11 @@ async fn run(recording: &Recording, arm: &Arm) -> Run {
 		ts,
 		stats: export.stats(),
 		samples,
+		err,
 	};
+	if run.err.is_some() {
+		return run;
+	}
 
 	// Match each PES, and each ADTS frame of an audio PES, to the unit it carries.
 	let mut reader = PesPacketReader::new(TsPacketReader::new(std::io::Cursor::new(&run.ts)));
@@ -1442,6 +1454,9 @@ impl Evidence {
 		std::fs::write(dir.join("export.ts"), &run.ts).unwrap();
 		std::fs::write(dir.join("ledgers.txt"), format!("{:#?}", run.ledgers)).unwrap();
 		std::fs::write(dir.join("stats.txt"), format!("{:#?}", run.stats)).unwrap();
+		if let Some(err) = &run.err {
+			std::fs::write(dir.join("error.txt"), format!("{err:?}\n")).unwrap();
+		}
 		Self(Some(dir))
 	}
 }
@@ -1465,6 +1480,9 @@ async fn recover(arm: Arm) -> Run {
 	let recording = record(profile).await;
 	let run = run(&recording, &arm).await;
 	let _evidence = Evidence::save(&run);
+	if let Some(err) = &run.err {
+		panic!("export error: {err:?}");
+	}
 	grade(&run.ledgers, &run.stats).unwrap();
 	assert_eq!(
 		run.stats.release.out_of_tolerance, 0,
@@ -1901,11 +1919,12 @@ async fn a_congested_path_sheds_what_it_made_late() {
 		"the queue made pictures late"
 	);
 	let lags = lags(&run);
-	// A group's leading pictures decode just before its keyframe is presented, so they leave
-	// later than the rest: compare the least lag of a whole group at each end.
+	// A group's leading pictures decode before its keyframe is presented, so they leave later
+	// than the rest: compare the least lag of a whole group at each end. The first group spaces
+	// its leading pictures by its own frames, before any cadence is known, so start at the second.
 	let group = 12;
 	let (first, last) = (
-		lags[..group].iter().min().unwrap(),
+		lags[group..2 * group].iter().min().unwrap(),
 		lags[lags.len() - group..].iter().min().unwrap(),
 	);
 	assert!(
@@ -1982,7 +2001,9 @@ async fn long_faults_hold_their_latency() {
 	})
 	.await;
 	assert!(run.stats.release.gaps >= 20, "every fault skipped: {:?}", run.stats);
-	let lags = lags(&run);
+	// The first group spaces its leading pictures by its own frames, before any cadence is
+	// known, so they leave earlier than any group's after: start at the second.
+	let lags = &lags(&run)[12..];
 	let (least, most) = (lags.iter().min().unwrap(), lags.iter().max().unwrap());
 	assert!(
 		*most - *least <= MARGIN,
@@ -2004,6 +2025,7 @@ async fn long_faults_hold_their_latency() {
 async fn the_graders_fail_what_they_should() {
 	let recording = record(Profile::Closed).await;
 	let run = run(&recording, &arm(Profile::Closed, skip_group_5)).await;
+	assert!(run.err.is_none(), "export error: {:?}", run.err);
 	grade(&run.ledgers, &run.stats).unwrap();
 	let video = run.ledgers.iter().position(|ledger| ledger.video).unwrap();
 	let unit = |group: usize, frame: usize| {

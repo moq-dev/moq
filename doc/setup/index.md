@@ -36,7 +36,7 @@ just install
 just
 ```
 
-Windows users should run `setup.bat` first; see [Development](/setup/dev#windows).
+Windows users should run `.\sh\setup.bat` from the repository root first; see [Development](/setup/dev#windows).
 
 ## What starts
 

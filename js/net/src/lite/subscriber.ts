@@ -74,7 +74,7 @@ import {
 	wireRanges,
 	wireSpan,
 } from "../window.ts";
-import { overrideBroadcastWire, wireOf } from "../wire.ts";
+import { type FetchOptions, overrideBroadcastWire, wireOf } from "../wire.ts";
 import {
 	type AnnounceBroadcast,
 	AnnounceHistory,
@@ -154,7 +154,7 @@ import {
 } from "./version.ts";
 
 // A peer's buffered TRACKS events decode without reaching a task boundary, and a flood of adds
-// and removals of one name never reaches the announces cap: yield so it cannot starve the host.
+// and removals of one name never reaches the tracks cap: yield so it cannot starve the host.
 const listingBudget = new Budget();
 const datagramBudget = new Budget();
 // The datagrams held for unanswered subscriptions at once, as many as a Rust pass holds: past it,
@@ -423,6 +423,8 @@ export class Subscriber {
 	#quic: WebTransport;
 	// Advertisements the peer holds live across every announce stream on this session.
 	#announces: Slots;
+	// Tracks the peer's TRACKS listings hold live across every broadcast on this session.
+	#tracks: Slots;
 	// The identities minted for the paths the peer advertises without one, shared by every
 	// announce stream on this session.
 	#minted = new Minted();
@@ -525,6 +527,7 @@ export class Subscriber {
 			() => this.#quicClosed.set(true),
 		);
 		this.#announces = new Slots(limits.announces, { quic, reason: "too many announcements" });
+		this.#tracks = new Slots(limits.tracks, { quic, reason: "too many listed tracks" });
 		const bytes = new Slots(limits.announceBytes, { quic, reason: "too many announced path bytes" });
 		this.version = version;
 		this.hop = hop;
@@ -611,7 +614,7 @@ export class Subscriber {
 		// Refuse a prefix no request can carry before any reader registers for it.
 		Path.Prefix.parse(prefix);
 		Path.encode(prefix);
-		const announced = new announce.Producer();
+		const announced = new announce.Producer(this.#routed ? options : undefined);
 		// The wire speaks announce interest by prefix, and echoes suffixes beneath it.
 		const consumer = announced.consume();
 		// The last reader leaving ends the stream, which cancels the request.
@@ -981,7 +984,7 @@ export class Subscriber {
 					advertised.set(path, { live: true, route });
 					this.#consumes.announce(path, announced, route, true);
 					console.debug(`announced: broadcast=${path} restart=true identity=${identity} epoch=${epoch}`);
-					announced.append({ prefix: path, kind: "restart", route });
+					announced.append({ prefix: path, kind: "restart", route, old: previous.route, lost: false });
 					continue;
 				}
 
@@ -1356,7 +1359,7 @@ export class Subscriber {
 			lister.abort(refused);
 			return;
 		}
-		// Each listed track holds an announces slot: discovery state the peer makes us hold. Each
+		// Each listed track holds a tracks slot: discovery state the peer makes us hold. Each
 		// kind is a namespace apart.
 		const listedTracks = new Set<string>();
 		const listedDatagrams = new Set<string>();
@@ -1392,7 +1395,7 @@ export class Subscriber {
 				if (event.kind === "added") {
 					if (listed(event.type).has(event.name))
 						throw new ProtocolViolation(`track listed twice: ${event.name}`);
-					if (!this.#announces.tryAcquire()) {
+					if (!this.#tracks.tryAcquire()) {
 						throw new SessionError(SessionCode.TooManyRequests, { reason: "too many listed tracks" });
 					}
 					listed(event.type).add(event.name);
@@ -1405,7 +1408,7 @@ export class Subscriber {
 				} else if (event.kind === "removed" || event.kind === "finished") {
 					if (!listed(event.type).delete(event.name))
 						throw new ProtocolViolation(`unlisted track removed: ${event.name}`);
-					this.#announces.release();
+					this.#tracks.release();
 					if (event.kind === "finished") lister.finish(event.name, event.type);
 					else lister.remove(event.name, event.type);
 				} else {
@@ -1437,7 +1440,7 @@ export class Subscriber {
 		} finally {
 			disposeGrant?.();
 			disposeWanted();
-			this.#announces.release(listedTracks.size + listedDatagrams.size);
+			this.#tracks.release(listedTracks.size + listedDatagrams.size);
 		}
 	}
 
@@ -1883,9 +1886,12 @@ export class Subscriber {
 			return { stream, entry };
 		}
 
-		// The TRACK opens first, then the SUBSCRIBE, which is waiting on before it is written.
-		// The answered TRACK is held at once, so a cancellation while the SUBSCRIBE still opens
-		// closes it rather than waiting on an open that may never finish.
+		// Fitted first, so the TRACK and SUBSCRIBE join the line for credit together: a TRACK, held
+		// until its SUBSCRIBE answers, that takes the last stream leaves that SUBSCRIBE first in line
+		// for the next, ahead of another setup's TRACK. The answered TRACK is held at once, so a
+		// cancellation while the SUBSCRIBE still opens closes it rather than waiting on an open that
+		// may never finish.
+		const fitted = await this.#fitted(this.#withRanges(msg, asked.ranges, asked.placed));
 		const info = this.#trackInfo(msg.broadcast, msg, msg.track, state.cancel.signal, deadline).then((answered) => {
 			state.track = answered.stream;
 			// Cancelled as it was answered: the caller may already have left.
@@ -1899,9 +1905,7 @@ export class Subscriber {
 				settle = resolve;
 			}),
 		);
-		const sending = this.#fitted(this.#withRanges(msg, asked.ranges, asked.placed)).then((msg) =>
-			this.#sendSubscribe(state, msg, deadline),
-		);
+		const sending = this.#sendSubscribe(state, fitted, deadline);
 		try {
 			// Either failing fails the subscription: a reset TRACK rejects the request, so the
 			// origin can try another route, and the caller resets the SUBSCRIBE.
@@ -2090,7 +2094,12 @@ export class Subscriber {
 	async #sendSubscribe(state: SubscribeSetup, msg: Subscribe, deadline: Deadline): Promise<Stream> {
 		// Giving up leaves the line, so the next open takes the stream this one was waiting for.
 		const signal = state.cancel.signal;
-		const opening = Stream.tryOpen(this.#quic, { version: this.version, signal }).then((opened) => {
+		// A lite-07 TRACK stays open until this answers, so it may hold the credit this waits for.
+		const opening = Stream.tryOpen(this.#quic, {
+			version: this.version,
+			signal,
+			stall: keepsSubscribeOpen(this.version),
+		}).then((opened) => {
 			if (!opened) throw signal.reason;
 			return opened;
 		});
@@ -2228,7 +2237,7 @@ export class Subscriber {
 		broadcast: Path.Valid,
 		track: string,
 		key: bigint,
-		options: track.FetchGroupOptions = {},
+		options: FetchOptions = {},
 		consumed: Consumed = {},
 	): Promise<netGroup.Consumer> {
 		// On lite-05/06 a FIN unsubscribes, so the one-shot request would be cancelled at once.
@@ -2245,13 +2254,15 @@ export class Subscriber {
 		// cancelled once the last one leaves.
 		// A minted identity is an object, which JSON prints as {}, so key on its text and flag.
 		const pin = identity === undefined ? null : [Identity.text(identity), Identity.isMinted(identity)];
-		const slot = JSON.stringify([consumed.id, broadcast, pin, track, String(key)]);
+		const frameStart = options.frameStart ?? 0;
+		const slot = JSON.stringify([consumed.id, broadcast, pin, track, String(key), frameStart]);
 		let entry = this.#fetches.get(slot);
 		let consumer: netGroup.Consumer;
 		if (entry && entry.group.closed.peek() === undefined) {
 			consumer = entry.group.mirror();
 		} else {
 			const group = new netGroup.Producer(key);
+			hooks.startGroup(group, frameStart);
 			consumer = group.mirror();
 			entry = {
 				group,
@@ -2274,7 +2285,7 @@ export class Subscriber {
 
 	// Lite-07: one-shot bounded SUBSCRIBE([Position(key, frame), Position(key + 1, 0))) + immediate
 	// subscriber FIN alongside TRACK (1 RTT), delivering the incoming uni Group Stream directly
-	// into `group`, from the frame it starts at: 0 for a fetch, the riders' for a flight.
+	// into `group`, from the frame it starts at: the first missing frame for a recovery or flight.
 	async #runFetchSubscribe(
 		broadcast: Path.Valid,
 		consumed: Consumed,
@@ -2457,10 +2468,14 @@ export class Subscriber {
 						// lite-07 reads, is old.
 						const stale = "old" in resp || ("drop" in resp && !hasSkip(this.version));
 						refused ??= stale ? new StreamError(StreamCode.Old) : new NotFound(`group ${key}`);
-						// The publisher gave up the group: a stream it opened ends with this reason,
+						// A skip refuses an unopened fetch as missing, but retracts an open stream
 						// even where the browser lost its reset. One received whole stays whole.
 						target.dropped ??= refused;
-						if (target.taken) hooks.abortGroup(target.producer, refused);
+						if (target.taken)
+							hooks.abortGroup(
+								target.producer,
+								"skip" in resp ? new StreamError(StreamCode.Skip) : refused,
+							);
 					}
 				} else if ("end" in resp) {
 					if (ended) throw new ProtocolViolation("duplicate SUBSCRIBE_END");
@@ -3043,12 +3058,8 @@ export class Subscriber {
 						hooks.dropTrackGroups(entry.track, given.start, given.end, hole);
 					refusal = stale(new StreamError(StreamCode.Old));
 				} else if (!hasSkip(this.version)) {
-					// Before lite-07 a drop carries no code and only ever names staleness, judged under no
-					// budget this side can see: superseded, as it always read. A group a fill still owes
-					// is left to the fill's recovery, which asks with no max delay: the publisher answers
-					// both, and which lands first must not decide what the reader gets. Mirrors the Rust
-					// `ServeLoop::apply_response`.
-					// Before lite-05 nothing recovers a fill, so the drop is recorded for it too.
+					// An untyped drop ends an arriving group as OLD. A routed reader
+					// holding it can recover. Leave independent fills to their own answer.
 					const owed = hasTrackStream(this.version) ? hooks.fillsOwe(entry.track, start, end) : [];
 					for (const given of runGaps(owed, start, end))
 						hooks.dropTrackGroups(entry.track, given.start, given.end, { reason: "old" });
@@ -3486,7 +3497,7 @@ export class Subscriber {
 					const budget = Math.min(entry.joinBudgets.get(id) ?? NO_MAX_DELAY, wireBudget(max));
 					// Kept with it, so a retune wider after it lands still finds the answer narrower.
 					entry.joinBudgets.set(id, budget);
-					entry.joinTicks.set(id, hooks.answerJoin(entry.track, min, through(range.end), at, budget));
+					entry.joinTicks.set(id, hooks.answerJoin(entry.track, id, min, through(range.end), at, budget));
 				}
 				continue;
 			}
@@ -3506,8 +3517,10 @@ export class Subscriber {
 			if (at !== undefined || reaches(range.end, asked)) times.push([asked, at]);
 		}
 		hooks.timeStarts(entry.track, times);
-		const live = new Set(entry.live.ranges().map(wireJoin));
-		hooks.retainJoins(entry.track, (min, end) => live.has(joinKey(min, end)));
+		hooks.retainJoins(entry.track, (id, min, end) => {
+			const range = entry.live.get(id);
+			return range !== undefined && wireJoin(range) === joinKey(min, end);
+		});
 	}
 
 	// Declare where a lite-07 feed starts: the lowest start the live ranges report, or the

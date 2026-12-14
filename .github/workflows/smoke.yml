@@ -382,11 +382,11 @@ jobs:
           if-no-files-found: error
 
   # Publish the relay report from main only (nightly or on demand). moq has one
-  # Pages site, so this commits under relays/ on the gh-pages branch the nightly
-  # benchmark table and the interop report also write, then deploys that whole
-  # branch. Sharing nightly.yml's concurrency group, with every
-  # waiting writer queued, keeps the writers from racing the branch or each
-  # other's deploy.
+  # Pages site, so this stores relays/ in the Pages bucket the weekly benchmark
+  # table and the interop reports also write, then deploys every directory the
+  # bucket holds (sh/gh/pages-publish.sh). Sharing suite-weekly.yml's concurrency
+  # group, with every waiting writer queued, keeps the writers from racing the
+  # bucket or each other's deploy.
   relays-report:
     name: Publish relay report
     needs: relays
@@ -398,7 +398,7 @@ jobs:
       cancel-in-progress: false
       queue: max
     permissions:
-      contents: write
+      contents: read
       pages: write
       id-token: write
     environment:
@@ -408,10 +408,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # This job pushes the shared gh-pages branch.
-          persist-credentials: true
+          persist-credentials: false
 
       - uses: ./.github/actions/just
+      - uses: ./.github/actions/nix
 
       - name: Download report
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -419,8 +419,12 @@ jobs:
           name: relay-report
           path: ${{ runner.temp }}/relay-report
 
-      - name: Commit report
-        run: just publish "$RUNNER_TEMP/relay-report" "$RUNNER_TEMP/pages"
+      - name: Publish report
+        working-directory: .
+        run: nix shell --inputs-from . nixpkgs#rclone --command just gh pages-publish relays "$RUNNER_TEMP/relay-report" "$RUNNER_TEMP/pages"
+        env:
+          PAGES_B2_ACCESS_KEY_ID: ${{ secrets.PAGES_B2_ACCESS_KEY_ID }}
+          PAGES_B2_SECRET_ACCESS_KEY: ${{ secrets.PAGES_B2_SECRET_ACCESS_KEY }}
 
       # Each Pages publisher names its own artifact: a run's names must be unique.
       - name: Upload site
@@ -590,7 +594,7 @@ jobs:
       cancel-in-progress: false
       queue: max
     permissions:
-      contents: write
+      contents: read
       pages: write
       id-token: write
     defaults:
@@ -603,9 +607,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: true
+          persist-credentials: false
 
       - uses: ./.github/actions/just
+      - uses: ./.github/actions/nix
 
       - name: Download upstream report
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -613,8 +618,11 @@ jobs:
           name: interop-runner-report
           path: ${{ runner.temp }}/interop-runner-report
 
-      - name: Commit upstream report
-        run: just gh pages-publish interop-runner "$RUNNER_TEMP/interop-runner-report" "$RUNNER_TEMP/pages"
+      - name: Publish upstream report
+        run: nix shell --inputs-from . nixpkgs#rclone --command just gh pages-publish interop-runner "$RUNNER_TEMP/interop-runner-report" "$RUNNER_TEMP/pages"
+        env:
+          PAGES_B2_ACCESS_KEY_ID: ${{ secrets.PAGES_B2_ACCESS_KEY_ID }}
+          PAGES_B2_SECRET_ACCESS_KEY: ${{ secrets.PAGES_B2_SECRET_ACCESS_KEY }}
 
       - name: Upload site
         id: pages

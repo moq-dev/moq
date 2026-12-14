@@ -22,8 +22,8 @@ software profiles below; it does not certify a hardware IRD or every TS layout.
   against its source.
 - `holes.py` finds media missing from a generated clip's capture, from its
   presentation timestamps against the source's. The export derives each group's
-  decode timestamps from that group alone, so they step at group boundaries with
-  nothing lost.
+  decode timestamps from that group's frames, so they can step at the first group
+  with nothing lost.
 - `passthrough.py` places every packet of an `export ts --passthrough` capture
   at its source position and compares the compliance verdicts.
 - `first-byte.py` runs a late export, captures its output, and records how long

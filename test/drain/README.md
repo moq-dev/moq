@@ -17,6 +17,7 @@ just test drain --timeout 120
 
 `cargo build -p moq-relay` builds the relay from this checkout. `DRAIN_PROFILE`
 picks its cargo profile, and `RELAY_BIN` points at a prebuilt relay instead.
+`DRAIN_FROM_BIN` overrides only the draining relay for mixed-version runs.
 Ports come from the shared reservation (see [the harness contract](../README.md)).
 A failing run keeps its run directory with both relay logs; a passing run
 deletes its own.

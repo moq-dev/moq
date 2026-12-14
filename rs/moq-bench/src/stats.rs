@@ -42,6 +42,9 @@ pub struct Stats {
 	pub groups_expected: AtomicU64,
 	/// The part of `groups_expected` skipped past or failed part-way.
 	pub groups_lost: AtomicU64,
+	/// Lossless groups recovered through fetch_group, including cache hits.
+	pub(crate) groups_recovered: AtomicU64,
+	pub(crate) messages: AtomicU64,
 	latency: Latency,
 }
 
@@ -68,6 +71,8 @@ impl Stats {
 			groups_recv: AtomicU64::new(0),
 			groups_expected: AtomicU64::new(0),
 			groups_lost: AtomicU64::new(0),
+			groups_recovered: AtomicU64::new(0),
+			messages: AtomicU64::new(0),
 			latency: Latency::default(),
 		}
 	}
@@ -254,6 +259,8 @@ struct Snapshot {
 	groups_recv: u64,
 	groups_expected: u64,
 	groups_lost: u64,
+	groups_recovered: u64,
+	messages: u64,
 	latency_samples: u64,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	latency_p50_ms: Option<u64>,
@@ -358,6 +365,8 @@ impl Snapshot {
 			groups_recv: stats.groups_recv.load(Ordering::Relaxed),
 			groups_expected: stats.groups_expected.load(Ordering::Relaxed),
 			groups_lost,
+			groups_recovered: stats.groups_recovered.load(Ordering::Relaxed),
+			messages: stats.messages.load(Ordering::Relaxed),
 			latency_samples: latency.samples,
 			latency_p50_ms: latency.p50_ms,
 			latency_p90_ms: latency.p90_ms,

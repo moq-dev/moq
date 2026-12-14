@@ -18,7 +18,15 @@ import type { Timescale } from "./time.ts";
 import * as track from "./track.ts";
 import { untilAborted } from "./util/abort.ts";
 import { checkName } from "./util/utf8.ts";
-import { type Broadcast, type Produced, registerWire, trackMetaOf, trackOf, wireOf } from "./wire.ts";
+import {
+	type Broadcast,
+	type FetchOptions,
+	type Produced,
+	registerWire,
+	trackMetaOf,
+	trackOf,
+	wireOf,
+} from "./wire.ts";
 
 export { type Kind, type Listed, Tracks, type TracksEvent } from "./listing.ts";
 
@@ -71,7 +79,7 @@ class BroadcastState {
 
 // A new track of the broadcast, caching into its pool: its metadata copy when `meta`.
 function createProducer(state: BroadcastState, name: string, meta = false): track.Producer {
-	const producer = hooks.pendingTrack(name);
+	const producer = hooks.pendingTrack(name, state.closed);
 	hooks.poolTrack(producer, state.pool);
 	if (meta) hooks.metaTrack(producer);
 	return producer;
@@ -346,14 +354,14 @@ async function fetchGroup(
 	state: BroadcastState,
 	name: string,
 	key: bigint,
-	options: track.FetchGroupOptions = {},
+	options: FetchOptions = {},
 	meta = false,
 ): Promise<GroupConsumer> {
 	options.signal?.throwIfAborted();
 	const range: track.Range = { start: key, end: key };
 	if (options.priority !== undefined) range.priority = options.priority;
 	const subscriber = subscribe(state, name, { ranges: [range], placed: new Map([[0, key]]) }, meta);
-	hooks.asFetch(subscriber);
+	hooks.asFetch(subscriber, options.recovering);
 	try {
 		// Judged in this turn when the track is known, so a cached group is taken before anything
 		// else can change it. A track requested on demand opens its handler once accepted, so its

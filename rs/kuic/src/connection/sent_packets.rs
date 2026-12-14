@@ -16,7 +16,9 @@ const MAX_ACK_ONLY: usize = 256;
 
 /// The packets sent in one space that are not yet acknowledged or declared lost.
 ///
-/// Ack-eliciting packets are bounded by the congestion window, plus loss probes that back off.
+/// Ack-eliciting packets are bounded by the congestion window plus loss probes. Once 1-RTT
+/// backoff reaches its cap, probes are PINGs sharing the keep-alive history of at most
+/// [`MAX_TRACKED_PROBES`](super::MAX_TRACKED_PROBES) packets.
 /// ACK-only packets skip the congestion window, so the oldest is forgotten past [`MAX_ACK_ONLY`].
 #[derive(Default)]
 pub(super) struct SentPackets {

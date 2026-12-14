@@ -2,10 +2,11 @@
 """Hold quest.toml's tasks to the sh/dispatch.sh modules they cache.
 
 A local `just check` reuses a task's pass while the files its digest reads are
-unchanged, so each task must read at least every file that selects its module:
-otherwise an edit that selects the module would reuse a pass recorded before it.
+unchanged, so tasks run with --only must cover their whole module. For tasks
+selected by tag, the union of their inputs must cover it.
 """
 
+import functools
 import json
 import re
 import subprocess
@@ -22,7 +23,7 @@ MODULES = {
     "go": ["go"],
     "c": ["c"],
     "cpp": ["cpp"],
-    "tooling": ["tooling"],
+    "tooling": [],
     "biome": ["biome"],
     "markdown": ["markdown"],
     "toml": ["toml"],
@@ -32,6 +33,7 @@ MODULES = {
 }
 
 
+@functools.cache
 def pattern(glob):
     """A quest.toml path pattern as a regex: a trailing `/` names a directory, `**` any depth, `*` one segment."""
     out = ""
@@ -56,6 +58,7 @@ def scopes():
 class QuestTasksTest(unittest.TestCase):
     def setUp(self):
         self.tests = tomllib.loads((ROOT / "quest.toml").read_text())["tests"]
+        self.tooling = [name for name, test in self.tests.items() if "tooling" in test.get("tags", [])]
         self.repo = tomllib.loads((ROOT / "quest.toml").read_text()).get("repo", {})
         self.files = subprocess.run(
             ["git", "ls-files"], cwd=ROOT, check=True, capture_output=True, text=True
@@ -99,11 +102,31 @@ class QuestTasksTest(unittest.TestCase):
                 with self.subTest(module=module, task=task):
                     self.assertIn(task, self.tests)
                     self.assertEqual(self.uncovered([task], scope, self.left_out), [])
-                with self.subTest(module=module):
-                    self.assertEqual(self.uncovered(MODULES[module], scope), [])
+            with self.subTest(module=module):
+                tasks = self.tooling if module == "tooling" else MODULES[module]
+                self.assertEqual(self.uncovered(tasks, scope), [])
+
+    def test_tooling_matches_queue(self):
+        queue = (ROOT / "sh/gh/test.txt").read_text().splitlines()
+        expected = []
+        for command in queue:
+            if command.startswith("bun test "):
+                expected.extend(f"bun test {path}" for path in command.split()[2:])
+            elif command == "python3 sh/coverage-tables.test.py":
+                # xtask installs the parser before running the queue inventory.
+                expected.append(f"uv run --no-project python sh/js/install.py frozen && {command}")
+            else:
+                expected.append(command)
+        self.assertCountEqual([self.tests[name]["run"] for name in self.tooling], expected)
+        for name in self.tooling:
+            with self.subTest(task=name):
+                test = self.tests[name]
+                script = test["run"].split()[-1].removeprefix("./")
+                self.assertIn(script, self.files)
+                self.assertTrue(self.covers(name, script), script)
 
     def test_every_task_has_a_module(self):
-        self.assertEqual(set(self.tests), {task for tasks in MODULES.values() for task in tasks})
+        self.assertEqual(set(self.tests), set(self.tooling) | {task for tasks in MODULES.values() for task in tasks})
 
     def test_a_missing_path_is_caught(self):
         # The check itself: dropping go/ from the go task leaves its files uncovered.

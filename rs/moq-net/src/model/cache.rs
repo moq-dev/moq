@@ -97,6 +97,11 @@ const WRITE_BOOST: u64 = 1;
 const READ_BOOST: u64 = 2;
 const ACCESS_SHIFT: u32 = 2;
 
+/// Finished deflate encoders a pool keeps for its next compressed groups, about 3 MiB at
+/// [`flate::ENCODER_HEAP`] each: enough for the groups a few busy tracks finish and start at
+/// once to reuse one another's, while a track idle between groups holds none.
+const SPARE_ENCODERS: usize = 8;
+
 /// Milliseconds per tick of the coarse clock behind access timestamps.
 ///
 /// Coarse ticks keep the count-weighted timestamp sum far from u64 overflow: the
@@ -131,8 +136,9 @@ impl Config {
 
 	/// Set the wall-clock LRU window. `None` disables idle reclamation.
 	///
-	/// A cached group idle past this window is eligible for reclamation, which
-	/// surfaces to remaining readers as `Error::Stream(StreamError::Old)`. The
+	/// A cached group idle past this window is eligible for reclamation. Readers
+	/// can recover unread frames through a fill handler. Without one they see
+	/// `Error::Stream(StreamError::Evicted)`. The
 	/// latest group of a live track and groups reserved for pending fills within
 	/// the byte budget are exempt. Track [`max_age`](crate::track::Info::max_age)
 	/// separately decides what readers skip.
@@ -211,7 +217,7 @@ struct Inner {
 	// u64::MAX means unbounded.
 	capacity: AtomicU64,
 	// The part of `used` no eviction can reclaim while its track lives: each track's live
-	// edge (see [`Footprint`]) and spare encoder, the floors of sessions with a live-edge budget,
+	// edge (see [`Footprint`]), the spare encoders, the floors of sessions with a live-edge budget,
 	// and consumer pins. Signed: a footprint that flips while one of its bytes is mid-update
 	// pins it an instant early or late, which may dip this below zero.
 	pinned: AtomicI64,
@@ -257,6 +263,9 @@ struct Inner {
 	// heads sit outside every track's eviction order, so the pool reclaims them itself:
 	// first under capacity pressure, and once its idle window passes.
 	held: Mutex<Vec<Weak<group::Handoff>>>,
+	// Finished encoders, interchangeable once reset, up to [`SPARE_ENCODERS`], each billed
+	// to `used` and `pinned` until a group takes it or the pool drops.
+	encoders: Mutex<Vec<flate::Encoder>>,
 }
 
 /// The pool-wide index of wall-clock deadlines that [`Pool::poll`] fires.
@@ -322,6 +331,7 @@ impl Pool {
 				wall_micros: AtomicU64::new(0),
 				wall: kio::Lock::default(),
 				held: Mutex::default(),
+				encoders: Mutex::default(),
 			})),
 		}
 	}
@@ -345,7 +355,7 @@ impl Pool {
 	}
 
 	/// The part of [`Self::used`] pressure never evicts while its tracks live: every live
-	/// track's newest group and spare encoder, floors while they are protected, and
+	/// track's newest group, the spare encoders, floors while they are protected, and
 	/// consumer [`Pin`]s.
 	pub fn pinned(&self) -> u64 {
 		match self.floors_fit() {
@@ -414,13 +424,18 @@ impl Pool {
 		let Some(budget) = self.inner.pin_budget else {
 			return true;
 		};
-		self.inner
-			.pins
-			.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |pins| {
-				let fits = pins.max(0).unsigned_abs().saturating_add(size) <= budget;
-				fits.then(|| pins.saturating_add(size.min(i64::MAX.unsigned_abs()).cast_signed()))
-			})
-			.is_ok()
+		let pins = &self.inner.pins;
+		let mut held = pins.load(Ordering::Relaxed);
+		loop {
+			if held.max(0).unsigned_abs().saturating_add(size) > budget {
+				return false;
+			}
+			let next = held.saturating_add(size.min(i64::MAX.unsigned_abs()).cast_signed());
+			match pins.compare_exchange_weak(held, next, Ordering::Relaxed, Ordering::Relaxed) {
+				Ok(_) => return true,
+				Err(actual) => held = actual,
+			}
+		}
 	}
 
 	/// Release a reservation [`Self::reserve_pins`] made.
@@ -467,7 +482,7 @@ impl Pool {
 	}
 
 	/// What readers' records and tails bill in all.
-	#[cfg(all(test, feature = "async"))]
+	#[cfg(test)]
 	pub(super) fn recorded(&self) -> u64 {
 		self.inner.recorded.load(Ordering::Relaxed)
 	}
@@ -1454,6 +1469,9 @@ pub(super) struct Track {
 	// so a reader looking for one skips that lock until there is one to read.
 	declared: AtomicBool,
 
+	// A failed successor can restart the clock below it without taking the track's write lock.
+	loosened: Mutex<Changes>,
+
 	// What the frames this track's groups are still receiving may allocate up front,
 	// shared with every track minted from the same origin handle.
 	frames: super::frame::Budget,
@@ -1478,10 +1496,6 @@ pub(super) struct Track {
 	// Where the session lists this track among its edges with taken frames, if it does.
 	// Changed only under that list's lock.
 	listed: Mutex<Option<EdgeKey>>,
-
-	// One finished local group's encoder, kept until another group needs it or the
-	// account drops. Raw codec only: an Extra here would keep this account alive.
-	encoder: Mutex<Option<flate::Encoder>>,
 
 	// What this track's readers' records and tail ledgers bill, and the eviction debt the
 	// track could not pay itself, which those readers pay; see [`Reader`].
@@ -1531,6 +1545,15 @@ impl Largest {
 		}
 		self.position = Some(position);
 	}
+}
+
+/// Recent changes that can undo a ranked verdict. Keep a small batch inline so a
+/// relay can receive several streams between picks without storing a log per reader.
+/// A reader further behind simply judges its backlog again.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Changes {
+	pub(super) count: usize,
+	pub(super) keys: [u64; 8],
 }
 
 impl Track {
@@ -1647,24 +1670,32 @@ impl Track {
 		next
 	}
 
-	/// Open an account against `pool` for the track behind `state`, its frames
-	/// allocating up front within `frames` and its live edge billed to `edges`.
+	/// A standalone account for tests and benchmarks.
+	#[cfg(any(test, all(feature = "async", feature = "_fuzz")))]
 	pub(super) fn new(
 		pool: Pool,
 		frames: super::frame::Budget,
 		edges: Edges,
 		state: kio::Weak<TrackState>,
 	) -> Arc<Self> {
+		let mut track = Self::unregistered(pool, frames, edges);
+		track.attach(state);
+		track
+	}
+
+	/// Allocate the account before the channel it will point back to exists.
+	pub(super) fn unregistered(pool: Pool, frames: super::frame::Budget, edges: Edges) -> Arc<Self> {
 		if let Some(inner) = &edges.budget {
 			inner.tracks.fetch_add(1, Ordering::Relaxed);
 		}
 		// A capacity can shrink under an idle track, which `Pool::resize` then reaches here.
 		let pool_expires = pool.expiry().is_some() || pool.capacity().is_some();
-		let track = Arc::new(Self {
+		Arc::new(Self {
 			pool,
 			frames,
 			edges,
 			moves: AtomicU64::new(0),
+			loosened: Mutex::default(),
 			seq: AtomicU64::new(0),
 			subscriber: AtomicI8::new(i8::MIN),
 			publisher: AtomicI8::new(0),
@@ -1674,21 +1705,24 @@ impl Track {
 			written: AtomicU64::new(0),
 			next_expiry: AtomicU64::new(0),
 			expiry_cursor: AtomicUsize::new(0),
-			state,
+			state: kio::Weak::new(),
 			id: Id::default(),
 			swept: pool_expires,
 			wakes: Default::default(),
 			largest: Default::default(),
 			declared: AtomicBool::new(false),
-			encoder: Mutex::default(),
 			readers: Readers::default(),
 			admits: track::Admits::default(),
 			refly: Arc::default(),
-		});
-		if track.swept {
-			track.pool.register(&track);
+		})
+	}
+
+	/// Install the back link before the sweep registry can reach the account.
+	pub(super) fn attach(self: &mut Arc<Self>, state: kio::Weak<TrackState>) {
+		Arc::get_mut(self).expect("a new account is unshared").state = state;
+		if self.swept {
+			self.pool.register(self);
 		}
-		track
 	}
 
 	/// What the track's cursors admit.
@@ -1861,6 +1895,20 @@ impl Track {
 		self.moves.load(Ordering::Relaxed) == moves
 	}
 
+	/// Remember a key whose arrival, failure or removal can soften a ranked verdict.
+	pub(super) fn group_loosened(&self, key: u64) {
+		let mut changes = self.loosened.lock().unwrap_or_else(PoisonError::into_inner);
+		let at = changes.count % changes.keys.len();
+		changes.keys[at] = key;
+		changes.count = changes.count.wrapping_add(1);
+	}
+
+	/// Snapshot before judging, never holding this lock while consulting a group.
+	#[cfg(feature = "async")]
+	pub(super) fn changes(&self) -> Changes {
+		*self.loosened.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
 	/// The track's reads parked on their drift budget.
 	pub(super) fn wakes(&self) -> &expiry::Wakes {
 		&self.wakes
@@ -1943,15 +1991,26 @@ impl Track {
 	/// records and tails bill beyond what they already owe.
 	pub(super) fn owe_readers(&self, debt: &mut u64) {
 		let readers = &self.readers;
-		let mut shifted = 0;
 		let over = self.pool.records_over();
-		let _ = readers.debt.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |owed| {
+		let mut owed = readers.debt.load(Ordering::Relaxed);
+		loop {
 			let billed = readers.bytes.load(Ordering::Relaxed);
 			let room = billed.min(over).saturating_sub(owed);
-			shifted = room.min(*debt);
-			(shifted > 0).then_some(owed + shifted)
-		});
-		*debt -= shifted;
+			let shifted = room.min(*debt);
+			if shifted == 0 {
+				break;
+			}
+			match readers
+				.debt
+				.compare_exchange_weak(owed, owed + shifted, Ordering::Relaxed, Ordering::Relaxed)
+			{
+				Ok(_) => {
+					*debt -= shifted;
+					break;
+				}
+				Err(actual) => owed = actual,
+			}
+		}
 	}
 
 	/// Bill `bytes` of a failed group's head while a hand-off holds it for a successor route.
@@ -2108,16 +2167,6 @@ impl Drop for Track {
 				.lock()
 				.unwrap_or_else(PoisonError::into_inner)
 				.remove(&self.id);
-		}
-		if self
-			.encoder
-			.get_mut()
-			.unwrap_or_else(PoisonError::into_inner)
-			.take()
-			.is_some()
-		{
-			self.pool.sub(flate::ENCODER_HEAP);
-			self.pool.count(Class::Pinned, flate::ENCODER_HEAP, false);
 		}
 		if self.swept {
 			self.pool.unregister(self.id);
@@ -2426,14 +2475,14 @@ impl Footprint {
 
 	/// Take up to `n` from `count`, returning its prior value and what it took.
 	fn take(count: &AtomicU64, n: u64) -> (u64, u64) {
-		let mut taken = 0;
-		let prior = count
-			.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prior| {
-				taken = n.min(prior & BYTES);
-				Some(prior - taken)
-			})
-			.expect("always updates");
-		(prior, taken)
+		let mut prior = count.load(Ordering::Relaxed);
+		loop {
+			let taken = n.min(prior & BYTES);
+			match count.compare_exchange_weak(prior, prior - taken, Ordering::Relaxed, Ordering::Relaxed) {
+				Ok(_) => return (prior, taken),
+				Err(actual) => prior = actual,
+			}
+		}
 	}
 }
 
@@ -2906,9 +2955,18 @@ impl Reader {
 			// Whatever a record frees pays toward its readers' debt, however it shrank.
 			let shrunk = self.bytes - bytes;
 			billed.fetch_sub(shrunk, Ordering::Relaxed);
-			let _ = readers.debt.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |debt| {
-				(debt > 0).then(|| debt.saturating_sub(shrunk))
-			});
+			let mut debt = readers.debt.load(Ordering::Relaxed);
+			while debt > 0 {
+				match readers.debt.compare_exchange_weak(
+					debt,
+					debt.saturating_sub(shrunk),
+					Ordering::Relaxed,
+					Ordering::Relaxed,
+				) {
+					Ok(_) => break,
+					Err(actual) => debt = actual,
+				}
+			}
 			self.track.pool.inner.recorded.fetch_sub(shrunk, Ordering::Relaxed);
 			self.track.pool.sub(shrunk);
 			self.bytes = bytes;
@@ -2986,10 +3044,16 @@ impl Extra {
 		}
 	}
 
-	/// Take this track's spare encoder with its charge, or bill a new one.
+	/// Take one of the pool's spare encoders with its charge, or bill a new one.
 	pub(super) fn take_encoder(&self) -> flate::Encoder {
 		if let Some(track) = &self.track {
-			let encoder = track.encoder.lock().unwrap_or_else(PoisonError::into_inner).take();
+			let encoder = track
+				.pool
+				.inner
+				.encoders
+				.lock()
+				.unwrap_or_else(PoisonError::into_inner)
+				.pop();
 			if let Some(mut encoder) = encoder {
 				// Moving existing heap is not a write and must not accrue eviction debt.
 				self.bytes.fetch_add(flate::ENCODER_HEAP, Ordering::Relaxed);
@@ -3004,17 +3068,18 @@ impl Extra {
 		flate::Encoder::new()
 	}
 
-	/// Park a finished encoder and its charge, dropping it if the track has a spare.
+	/// Park a finished encoder and its charge in the pool, dropping it if the pool holds
+	/// [`SPARE_ENCODERS`] already.
 	pub(super) fn park_encoder(&self, encoder: flate::Encoder) {
 		if let Some(track) = &self.track {
-			let mut spare = track.encoder.lock().unwrap_or_else(PoisonError::into_inner);
-			if spare.is_none() {
+			let mut spares = track.pool.inner.encoders.lock().unwrap_or_else(PoisonError::into_inner);
+			if spares.len() < SPARE_ENCODERS {
 				self.bytes.fetch_sub(flate::ENCODER_HEAP, Ordering::Relaxed);
 				self.state.fetch_sub(flate::ENCODER_HEAP, Ordering::Relaxed);
 				self.footprint_fixed(track, flate::ENCODER_HEAP, false);
-				// Only the track's end frees a spare.
+				// Eviction never frees a spare; only a group taking it or the pool's drop does.
 				track.pool.count(Class::Pinned, flate::ENCODER_HEAP, true);
-				*spare = Some(encoder);
+				spares.push(encoder);
 				return;
 			}
 		}
@@ -3035,12 +3100,13 @@ impl Extra {
 	/// Release `n` billed bytes of codec state.
 	pub(super) fn sub_state(&self, n: u64) {
 		if let Some(track) = &self.track {
-			let prior = self
-				.state
-				.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
-					Some(state.saturating_sub(n))
-				})
-				.expect("always updates");
+			let mut prior = self.state.load(Ordering::Relaxed);
+			while let Err(actual) =
+				self.state
+					.compare_exchange_weak(prior, prior.saturating_sub(n), Ordering::Relaxed, Ordering::Relaxed)
+			{
+				prior = actual;
+			}
 			self.bytes.fetch_sub(prior.min(n), Ordering::Relaxed);
 			track.pool.sub(prior.min(n));
 			self.footprint_fixed(track, prior.min(n), false);
@@ -3082,12 +3148,13 @@ impl Extra {
 	/// Release `n` billed bytes.
 	pub(super) fn sub(&self, n: u64) {
 		if let Some(track) = &self.track {
-			let prior = self
-				.bytes
-				.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bytes| {
-					Some(bytes.saturating_sub(n))
-				})
-				.expect("always updates");
+			let mut prior = self.bytes.load(Ordering::Relaxed);
+			while let Err(actual) =
+				self.bytes
+					.compare_exchange_weak(prior, prior.saturating_sub(n), Ordering::Relaxed, Ordering::Relaxed)
+			{
+				prior = actual;
+			}
 			track.pool.sub(prior.min(n));
 			self.footprint(track, prior.min(n), false);
 		}

@@ -388,6 +388,40 @@ describe("Window", () => {
 		}
 	});
 
+	// A history range still looking its time start up keeps every group the answer may place it at
+	// through its end from going stale beside an overlapping live join judged by its max: any from the
+	// floor it asked, or the one held just below it, which a lookup finding none from the floor starts
+	// at. The reader must not pass them first. Mirrors the Rust
+	// `a_pending_history_lookup_keeps_what_it_may_answer`.
+	test("a pending history lookup keeps what it may answer", () => {
+		const held = new Keys([4000n, 9000n]);
+		held.looks = true;
+		held.joins = () => ({ group: 4000n });
+		const join: Range = { start: { live: { min: Duration.secs(5), max: Duration.millis(100) } } };
+		const history = range(time(8500n), time(8800n));
+		const ranges = new Map<bigint, Range>([
+			[0n, join],
+			[1n, history],
+		]);
+		const window = Window.keyed(ranges, 9000n, held);
+		expect(window.lookups()).toEqual([{ time: 8500n, floor: 4001n }]);
+		for (const budget of [window.budget(), window.budgetOf(ranges)]) {
+			expect(budget.runs(4000n, 9001n)).toEqual([
+				[{ start: 4000n, end: 8801n }, NO_MAX_DELAY],
+				[{ start: 8801n, end: 9001n }, 100],
+			]);
+		}
+		// Its pending lookup ranks no group, as the Rust `Window::coverage` reads none during one.
+		expect(window.covering(6000n).map(([key]) => key)).toEqual([0n]);
+		// Answered, it keeps only the groups it reads.
+		expect(window.found(8500n, { kind: "group", group: 8000n }, held)).toBe(true);
+		expect(window.budget().runs(4000n, 9001n)).toEqual([
+			[{ start: 4000n, end: 8000n }, 100],
+			[{ start: 8000n, end: 8801n }, NO_MAX_DELAY],
+			[{ start: 8801n, end: 9001n }, 100],
+		]);
+	});
+
 	test("a zero lag starts a live join at the latest group, once there is one", () => {
 		const held = new Keys(keys(0n, 8n));
 		held.joins = () => ({ group: 2n });
@@ -543,6 +577,27 @@ describe("Window", () => {
 		expect(window.found(8500n, { kind: "unanswered" }, held)).toBe(true);
 		expect(window.lookups()).toHaveLength(0);
 		expect(window.resolved()[0]?.start).toBe(4000n);
+	});
+
+	test("a time start before any group looks up while it waits", () => {
+		for (const abandoned of [false, true]) {
+			const held = new Keys([]);
+			held.looks = true;
+			const window = new Window([range(time(500n))], undefined, held);
+			expect(window.lookups()).toEqual([{ time: 500n, floor: 0n }]);
+			if (abandoned) {
+				expect(window.found(500n, { kind: "unanswered" }, held)).toBe(true);
+				expect(window.lookups()).toHaveLength(0);
+			}
+			// The first group arriving places it, and a lower one arriving later does not.
+			held.held.add(400n);
+			expect(window.settle(400n, held)).toBe(abandoned);
+			if (!abandoned) expect(window.foundLive(500n, 400n, held)).toBe(true);
+			expect(window.lookups()).toHaveLength(0);
+			held.held.add(300n);
+			window.settle(400n, held);
+			expect(window.resolved()).toEqual([{ start: 400n, end: undefined, floored: true }]);
+		}
 	});
 
 	test("a skipped gap needs no lookup", () => {

@@ -266,11 +266,11 @@ pub fn streams(data: &[u8]) -> bool {
 		};
 		match op {
 			StreamOp::Open => {
-				Streams::new(&mut state, false).open(dir, Default::default());
+				Streams::new(&mut state, &mut pending, false).open(dir, Default::default());
 			}
 			StreamOp::Accept { uni } => {
 				let dir = if uni { Dir::Uni } else { Dir::Bi };
-				Streams::new(&mut state, false).accept(dir);
+				Streams::new(&mut state, &mut pending, false).accept(dir);
 			}
 			StreamOp::Finish { id } => {
 				let _ = crate::send::Stream::new(StreamId(id), &mut state, &mut pending, false).finish();

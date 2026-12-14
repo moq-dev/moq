@@ -88,7 +88,7 @@ A 30-second bulk upload over a 4 Mbit/s drop-tail bottleneck, measured after 5 s
 | kuic KBR, ProbeRTT skip off | 98% · 0/82/92 ms · 26 | 98% · 0/82/92 ms · 0 | 98% · 0/82/92 ms · 0 | 98% · 0/82/92 ms · 0 |
 | kuic KBR, aged estimate off | 98% · 0/81/92 ms · 26 | 98% · 0/81/92 ms · 0 | 98% · 0/81/92 ms · 0 | 98% · 0/81/92 ms · 0 |
 | kuic BBR3 | 98% · 0/81/92 ms · 26 | 98% · 0/81/92 ms · 0 | 98% · 0/81/92 ms · 0 | 98% · 0/81/92 ms · 0 |
-| kuic CUBIC | 100% · 70/97/99 ms · 140 | 100% · 344/397/399 ms · 361 | 100% · 1376/1599/1599 ms · 1262 | lost 3/3: kuic CUBIC: Server: the endpoint encountered an internal error and cannot continue with the connection: too many gaps in stream buffer |
+| kuic CUBIC (before the [gap fix](https://github.com/moq-dev/moq/issues/10984)) | 100% · 70/97/99 ms · 140 | 100% · 344/397/399 ms · 361 | 100% · 1376/1599/1599 ms · 1262 | lost 3/3: kuic CUBIC: Server: the endpoint encountered an internal error and cannot continue with the connection: too many gaps in stream buffer |
 | noq 1.3.5 BBR3 | 96% · 0/75/89 ms · 11 | 96% · 0/75/89 ms · 0 | 96% · 0/75/89 ms · 0 | 96% · 0/75/89 ms · 0 |
 | noq 1.3.5 CUBIC | 100% · 70/97/99 ms · 143 | 100% · 344/397/399 ms · 364 | 100% · 1376/1599/1599 ms · 1263 | lost 3/3: noq 1.3.5 CUBIC: Server: the endpoint encountered an internal error and cannot continue with the connection: too many gaps in stream buffer |
 | quinn 0.11 CUBIC | 100% · 70/97/99 ms · 143 | 100% · 344/397/399 ms · 361 | 100% · 1549/1599/1599 ms · 1252 | lost 3/3: quinn 0.11 CUBIC: Server: the endpoint encountered an internal error and cannot continue with the connection: too many gaps in stream buffer |

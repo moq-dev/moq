@@ -19,4 +19,4 @@ Public API: none for the first two options. Wire: only the second option changes
 
 ## Related
 
-- [Emit server 0.5-RTT HTTP/3 SETTINGS in moq-tokio and kuic](/quest/0.22.x/webtransport-half-rtt-settings.md) - another startup round trip
+- [Emit server 0.5-RTT HTTP/3 SETTINGS in moq-uring](/quest/0.22.x/uring-webtransport-half-rtt-settings.md) - another startup round trip

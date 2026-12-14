@@ -128,15 +128,42 @@ test("a preferred device is pinned once it is known to exist", async () => {
 	using _media = install(DESKTOP);
 
 	const device = new Device("audio", { preferred: "bbb" });
+	expect(device.out.requested.peek()).toBeUndefined();
 	await settle();
 	expect(device.out.requested.peek()).toBe("bbb");
 
 	// A device that isn't there is not pinned, rather than failing every capture.
 	device.preferred.set("ccc");
-	await settle();
 	expect(device.out.requested.peek()).toBeUndefined();
 
 	device.close();
+});
+
+test("choosing a device and enabling in one turn opens it once, even across unrelated churn", async () => {
+	using media = install([...DESKTOP], "bbb");
+	const enabled = new Signal(false);
+	const mic = new Microphone({ enabled });
+	const requested = mic.device.out.requested;
+	const changes: (string | undefined)[] = [];
+	const dispose = requested.subscribe((id) => changes.push(id));
+	try {
+		await settle();
+		mic.device.preferred.set("bbb");
+		expect(requested.peek()).toBe("bbb");
+		enabled.set(true);
+		await settle();
+		expect(media.requests).toMatchObject([{ audio: { deviceId: { exact: "bbb" } } }]);
+
+		media.devices.push(info("ccc", "USB Mic", "group-c"));
+		media.dispatchEvent(new Event("devicechange"));
+		await settle();
+		expect(mic.device.out.available.peek()).toHaveLength(3);
+		expect(changes).toEqual(["bbb"]);
+		expect(media.requests).toHaveLength(1);
+	} finally {
+		dispose();
+		mic.close();
+	}
 });
 
 test("a capture without a preference stays unpinned", async () => {

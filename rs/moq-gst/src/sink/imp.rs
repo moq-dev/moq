@@ -104,9 +104,10 @@ struct Generation {
 
 /// How far a generation has wound down, ending in its one EOS.
 enum Stage {
-	/// Publishing into its catalog. A session failure ends the generation through `completion` alone
-	/// and leaves the catalog for the stop to finalize.
+	/// Publishing into its catalog.
 	Open(Box<moq_mux::catalog::Producer>),
+	/// The EOS handler owns the catalog while finishing the producers and catalog.
+	Finalizing,
 	/// Finished cleanly; serving the broadcast for its linger, until the task ends, a restart, or a
 	/// stop aborts it.
 	Lingering(tokio::task::AbortHandle),
@@ -117,7 +118,10 @@ enum Stage {
 	Posted,
 	/// The session failed, holding the catalog it left for the stop to finalize, or a producer or the
 	/// catalog failed to finalize.
-	Failed(Option<Box<moq_mux::catalog::Producer>>),
+	Failed {
+		catalog: Option<Box<moq_mux::catalog::Producer>>,
+		reason: String,
+	},
 }
 
 impl Generation {
@@ -156,12 +160,15 @@ impl Generation {
 
 	/// End an open generation on a session failure, keeping its catalog for the stop to finalize.
 	/// False if it already ended.
-	fn fail(&mut self) -> bool {
+	fn fail(&mut self, reason: &str) -> bool {
 		if !self.completion.fail() {
 			return false;
 		}
-		self.stage = match std::mem::replace(&mut self.stage, Stage::Failed(None)) {
-			Stage::Open(catalog) => Stage::Failed(Some(catalog)),
+		self.stage = match std::mem::replace(&mut self.stage, Stage::Finalizing) {
+			Stage::Open(catalog) => Stage::Failed {
+				catalog: Some(catalog),
+				reason: reason.to_owned(),
+			},
 			other => other,
 		};
 		true
@@ -784,7 +791,10 @@ impl MoqSink {
 		let _rt = RUNTIME.enter();
 		let generation = &mut state.generation;
 		generation.wall.finish();
-		if let Stage::Open(catalog) | Stage::Failed(Some(catalog)) = &mut generation.stage
+		if let Stage::Open(catalog)
+		| Stage::Failed {
+			catalog: Some(catalog), ..
+		} = &mut generation.stage
 			&& let Err(err) = catalog.finish().context("finalize catalog")
 			&& failure.is_none()
 		{
@@ -1188,8 +1198,7 @@ impl MoqSink {
 		if !all_ended || !state.generation.is_open() {
 			return Finished::default();
 		}
-		// Failed until the work below says otherwise.
-		let Stage::Open(mut catalog) = std::mem::replace(&mut state.generation.stage, Stage::Failed(None)) else {
+		let Stage::Open(mut catalog) = std::mem::replace(&mut state.generation.stage, Stage::Finalizing) else {
 			return Finished::default();
 		};
 
@@ -1231,13 +1240,19 @@ impl MoqSink {
 		// error, so this pass owes the bus nothing.
 		let completion = state.generation.completion.clone();
 		let message = match failure {
-			Some(err) => match completion.fail() {
-				true => Posted::Message {
-					generation: completion,
-					kind: MessageKind::FinalizeError(format!("{err:?}")),
-				},
-				false => Posted::Nothing,
-			},
+			Some(err) => {
+				state.generation.stage = Stage::Failed {
+					catalog: None,
+					reason: format!("{err:#}"),
+				};
+				match completion.fail() {
+					true => Posted::Message {
+						generation: completion,
+						kind: MessageKind::FinalizeError(format!("{err:?}")),
+					},
+					false => Posted::Nothing,
+				}
+			}
 			None if completion.finish() => {
 				// The closed renditions and the catalog hold the finished tracks, so they go only
 				// once the broadcast closes.
@@ -1317,12 +1332,13 @@ impl MoqSink {
 			"the stream resumed after EOS, publishing a new generation"
 		);
 		// A session that gave up after the last generation ended had nothing to fail then.
-		if state.session.failed() && state.generation.fail() {
+		let reason = "the session failed before the publication restarted";
+		if state.session.failed() && state.generation.fail(reason) {
 			return Finished {
 				updates: Vec::new(),
 				message: Posted::Message {
 					generation: state.generation.completion.clone(),
-					kind: MessageKind::SessionError("the session failed before the publication restarted".to_string()),
+					kind: MessageKind::SessionError(reason.to_owned()),
 				},
 			};
 		}
@@ -1436,7 +1452,8 @@ impl MoqSink {
 				.as_mut()
 				.filter(|state| std::sync::Arc::ptr_eq(state.session.status(), session))
 				.map(|state| &mut state.generation)?;
-			if !generation.fail() {
+			let reason = format!("session failed: {error}");
+			if !generation.fail(&reason) {
 				gst::warning!(
 					CAT,
 					obj = self.obj(),
@@ -1457,7 +1474,7 @@ impl MoqSink {
 						.is_some_and(|completion| std::sync::Arc::ptr_eq(completion, &generation.completion));
 					(!lifecycle.is_released() && belongs).then(|| PadUpdate {
 						pad: pad.clone(),
-						changes: lifecycle.fail(format!("session failed: {error}")),
+						changes: lifecycle.fail(reason.clone()),
 					})
 				})
 				.collect();
@@ -1569,12 +1586,14 @@ fn rejoin_locked(generation: &Generation, lifecycle: &mut PadLifecycle) -> Optio
 	if lifecycle.is_released() || !generation.is_stale(lifecycle) {
 		return None;
 	}
-	let changes = lifecycle.reset();
+	let mut changes = lifecycle.reset();
 	lifecycle.completion = Some(generation.completion.clone());
-	if let Some(catalog) = generation.catalog() {
-		lifecycle
+	match &generation.stage {
+		Stage::Open(catalog) => lifecycle
 			.media
-			.reserve(catalog, generation.wall.clone(), &generation.names);
+			.reserve(catalog, generation.wall.clone(), &generation.names),
+		Stage::Failed { reason, .. } => changes |= lifecycle.fail(reason.clone()),
+		_ => {}
 	}
 	Some(changes)
 }
@@ -1928,7 +1947,10 @@ mod tests {
 			let control = run.0.imp().control.lock().unwrap();
 			let generation = &control.live.as_ref().unwrap().generation;
 			let catalog = match &generation.stage {
-				Stage::Open(catalog) | Stage::Failed(Some(catalog)) => catalog,
+				Stage::Open(catalog)
+				| Stage::Failed {
+					catalog: Some(catalog), ..
+				} => catalog,
 				_ => panic!("the generation has no catalog"),
 			};
 			catalog.snapshot().sync.clock.unwrap().wall().as_micros().unwrap()
@@ -3476,6 +3498,7 @@ mod tests {
 	fn a_restart_after_the_session_gave_up_fails_loudly() {
 		let run = CatalogRun::new();
 		let video = run.pad("video");
+		let audio = run.pad("audio");
 		let bus = gst::Bus::new();
 		run.0.set_bus(Some(&bus));
 		// The status task records the hanging dial once on start; the give-up below must come after,
@@ -3489,7 +3512,10 @@ mod tests {
 			.recv_timeout(Duration::from_secs(10))
 			.expect("the status task observed the session");
 		assert!(negotiate(&video, &h264_caps()));
-		assert!(video.send_event(gst::event::Eos::new()));
+		assert!(negotiate(&audio, &opus_caps()));
+		for pad in [&video, &audio] {
+			assert!(pad.send_event(gst::event::Eos::new()));
+		}
 		let session = run
 			.0
 			.imp()
@@ -3509,8 +3535,24 @@ mod tests {
 			"the ended generation keeps its clean end"
 		);
 
-		assert!(video.send_event(gst::event::FlushStart::new()));
-		assert!(video.send_event(gst::event::FlushStop::new(true)));
+		for pad in [&video, &audio] {
+			let (notify, changes) = std::sync::mpsc::channel();
+			pad.connect_notify(None, move |_, property| {
+				if matches!(property.name(), "track-status" | "track-error") {
+					let _ = notify.send(property.name().to_owned());
+				}
+			});
+			assert!(pad.send_event(gst::event::FlushStart::new()));
+			assert!(pad.send_event(gst::event::FlushStop::new(true)));
+			assert_eq!(pad.property::<Status>("track-status"), Status::Error);
+			assert_eq!(
+				pad.property::<Option<String>>("track-error").as_deref(),
+				Some("the session failed before the publication restarted")
+			);
+			let mut changes = changes.try_iter().collect::<Vec<_>>();
+			changes.sort();
+			assert_eq!(changes, ["track-error", "track-status"]);
+		}
 		assert_eq!(completion_of(&run.0).get(), Completion::Failed);
 		assert!(
 			bus.pop_filtered(&[gst::MessageType::Error]).is_some(),

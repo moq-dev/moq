@@ -4,7 +4,7 @@ import { Manual } from "@moq/clock/test";
 import { Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import * as cache from "./cache.ts";
 import { defined } from "./defined.test-util.ts";
-import { NotFound, StreamCode, TooFarBehind } from "./error.ts";
+import { NotFound, StreamCode } from "./error.ts";
 import { hooks } from "./internal.ts";
 import { frameText, textFrame } from "./mock.ts";
 import { everyRange, withMax } from "./subscription.test-util.ts";
@@ -611,6 +611,38 @@ test("a finished track is still served from its cache", async () => {
 	expect(await pendingRequest(broadcast)).toBeUndefined();
 });
 
+test("an unfinished track becomes unroutable when its broadcast closes first", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video"));
+	const reader = broadcast.track("video").subscribe();
+
+	broadcast.close();
+	track.close();
+	await expect(reader.recvGroup()).rejects.toMatchObject({ code: StreamCode.Unroutable });
+});
+
+test("an unfinished track cancels readers while its broadcast is open", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video"));
+	const reader = broadcast.track("video").subscribe();
+
+	track.close();
+	await expect(reader.recvGroup()).rejects.toMatchObject({ code: StreamCode.Cancel });
+});
+
+test("a finished track drains after its broadcast closes", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
+	const reader = broadcast.track("video").subscribe().ordered();
+	track.writeFrame(textFrame("last"));
+	track.finish();
+
+	broadcast.close();
+	track.close();
+	expect(await reader.readFrame().then(frameText)).toBe("last");
+	expect(await reader.nextGroup()).toBeUndefined();
+});
+
 test("a closed track is gone, so a subscribe with no handler answers NotFound", async () => {
 	const broadcast = new BroadcastProducer();
 	defined(broadcast.createTrack("track1")).close();
@@ -746,7 +778,7 @@ test("a fetch of a failed group leaves its unread frames to the pool's expiry", 
 
 		// The idle window reclaims the failed group, which the caller has not read.
 		await clock.advance(Duration.millis(1_500));
-		await expect(group.readFrame()).rejects.toBeInstanceOf(TooFarBehind);
+		await expect(group.readFrame()).rejects.toMatchObject({ code: StreamCode.Evicted });
 		broadcast.close();
 	} finally {
 		installed.close();

@@ -390,7 +390,7 @@ impl Subscriber {
 		if listings.entries.contains_key(&key) || listings.covering(&key.0).is_none() {
 			return;
 		}
-		let slot = match self.announces.acquire() {
+		let slot = match self.tracks.acquire() {
 			Ok(slot) => slot,
 			Err(err) => return listings.fail(&key.0, err),
 		};
@@ -501,7 +501,7 @@ impl Subscriber {
 				listings.fail(&key.0, refusal.into());
 				Offer::Refuse(code, "track properties not supported")
 			} else {
-				match self.announces.acquire() {
+				match self.tracks.acquire() {
 					Err(err) => {
 						listings.fail(&key.0, err);
 						Offer::Refuse(request::EXCESSIVE_LOAD, "too many listed tracks")

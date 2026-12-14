@@ -307,7 +307,11 @@ fn track_properties_cross_at_their_wire_size() {
 			version,
 			values: ingress.unknown.clone(),
 		};
-		assert!(forwarded.refused(&crate::track::Info::default()).is_none(), "{version}");
+		// It fits the lite envelope, but cannot also carry the restated IETF reply fields.
+		assert_eq!(
+			forwarded.refused(&crate::track::Info::default()),
+			Some(crate::ietf::properties::Refused::Unsupported)
+		);
 
 		let decoded = round_trip(&TrackProperties(Some(Arc::new(forwarded.clone())))).unwrap();
 		assert_eq!(decoded.0.as_deref(), Some(&forwarded), "{version}");
@@ -328,7 +332,7 @@ fn track_properties_cross_at_their_wire_size() {
 			unreachable!()
 		};
 		*last = vec![0; fill + 1].into();
-		assert!(!fits(&wider), "{version}");
+		assert!(crate::coding::Encode::encode_bytes(&TrackProperties(Some(Arc::new(wider))), V).is_err());
 	}
 }
 

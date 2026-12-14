@@ -195,11 +195,12 @@ pub enum Error {
 	#[error("{0}")]
 	Server(String),
 
-	/// The QUIC handshake never completed for an incoming connection.
+	/// The QUIC handshake never completed for an incoming raw QUIC connection.
 	#[error("failed to establish QUIC connection: {0}")]
 	Establish(String),
 
-	/// The client connected but never sent a valid WebTransport CONNECT request.
+	/// A WebTransport client never completed the QUIC handshake or never sent a valid CONNECT
+	/// request: the server starts HTTP/3 before the handshake completes, so both end here.
 	#[error("failed to receive WebTransport request: {0}")]
 	RecvRequest(String),
 
@@ -269,6 +270,7 @@ pub(crate) struct Client {
 	pub quic: driver::endpoint::Endpoint,
 	/// Each reconnect loop may replace its endpoint without moving other sessions.
 	/// Weak handles let close reach all of them without retaining abandoned sockets.
+	/// A client on a [`Dialer`] owns no endpoint, so close reaches its connections instead.
 	endpoints: Arc<Mutex<Endpoints>>,
 	bind: Bind,
 	pub transport: driver::transport::Config,
@@ -289,6 +291,39 @@ pub(crate) struct Client {
 	keylog: Option<Arc<crate::tls::KeyLog>>,
 }
 
+/// Dials QUIC from a server's own endpoint, so each connection leaves from, and is
+/// answered on, the server's listening socket.
+///
+/// Get one from [`Server::dialer`](crate::Server::dialer) and hand it to a client in
+/// [`client::Config::dialer`](crate::client::Config::dialer). A peer then observes the
+/// address it would dial to reach the server, which is the one a NAT admits replies to.
+/// The server owns the socket: closing a client that dials from it closes only the
+/// connections that client dialed, and closing the server closes those too.
+#[derive(Clone)]
+pub struct Dialer {
+	endpoint: driver::endpoint::Endpoint,
+	/// Whether the listening socket reaches IPv4 destinations as well as its own family.
+	dual_stack: bool,
+	/// Whether the server listens on a simulated host, where only QUIC reaches the network.
+	#[cfg(feature = "test-support")]
+	simulated: bool,
+}
+
+impl Dialer {
+	/// The listening address every dial leaves from.
+	pub fn local_addr(&self) -> net::SocketAddr {
+		self.endpoint.local_addr()
+	}
+}
+
+impl std::fmt::Debug for Dialer {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Dialer")
+			.field("local_addr", &self.local_addr())
+			.finish()
+	}
+}
+
 /// Where a client's endpoints get their sockets
 #[derive(Clone)]
 enum Bind {
@@ -297,14 +332,18 @@ enum Bind {
 	/// This port, or an ephemeral one for 0, on a simulated host
 	#[cfg(feature = "test-support")]
 	Sim(driver::sim::Host, u16),
+	/// A server's endpoint, which the client shares and never replaces or closes
+	Server(Dialer),
 }
 
 impl Bind {
-	fn port(&self) -> u16 {
+	/// Whether each endpoint takes an ephemeral port, which a fresh one can replace.
+	fn ephemeral(&self) -> bool {
 		match self {
-			Self::Udp(addr) => addr.port(),
+			Self::Udp(addr) => addr.port() == 0,
 			#[cfg(feature = "test-support")]
-			Self::Sim(_, port) => *port,
+			Self::Sim(_, port) => *port == 0,
+			Self::Server(_) => false,
 		}
 	}
 
@@ -328,6 +367,7 @@ impl Bind {
 				// A host has one concrete address, so it reaches only its own family.
 				(socket.into(), false)
 			}
+			Self::Server(dialer) => return Ok((dialer.endpoint.clone(), dialer.dual_stack)),
 		};
 		let endpoint = driver::endpoint::Endpoint::new(config, socket).map_err(endpoint_error)?;
 		Ok((endpoint, dual_stack))
@@ -336,25 +376,41 @@ impl Bind {
 
 struct Endpoints {
 	closed: bool,
+	/// The endpoints this client bound, none on a server's.
 	all: Vec<driver::endpoint::WeakEndpoint>,
+	/// The connections this client dialed from a server's endpoint, which close closes
+	/// in place of the endpoint the server owns.
+	dialed: Vec<driver::connection::Watch>,
 }
 
 impl Client {
 	pub fn is_closed(&self) -> bool {
-		self.endpoints.lock().unwrap().closed
+		// A server can close its listener independently of this client. No retry
+		// can replace that socket, unlike an ephemeral client endpoint.
+		let closed = self.endpoints.lock().unwrap().closed;
+		closed || (matches!(self.bind, Bind::Server(_)) && !self.quic.is_running())
 	}
 
 	/// Whether each endpoint binds on a simulated host rather than a UDP socket.
 	pub fn is_simulated(&self) -> bool {
-		match self.bind {
+		match &self.bind {
 			Bind::Udp(_) => false,
 			#[cfg(feature = "test-support")]
 			Bind::Sim(..) => true,
+			#[cfg(feature = "test-support")]
+			Bind::Server(dialer) => dialer.simulated,
+			#[cfg(not(feature = "test-support"))]
+			Bind::Server(_) => false,
 		}
 	}
 
 	pub fn new(config: &connect::Config, quic: &crate::quic::Config) -> Result<Self> {
 		Self::bound(config, quic, Bind::Udp(config.resolve().bind))
+	}
+
+	/// [`Self::new`], dialing from `dialer`'s endpoint instead of binding a socket.
+	pub fn shared(config: &connect::Config, quic: &crate::quic::Config, dialer: Dialer) -> Result<Self> {
+		Self::bound(config, quic, Bind::Server(dialer))
 	}
 
 	/// [`Self::new`], binding each endpoint on `host` at the configured port.
@@ -377,9 +433,14 @@ impl Client {
 			.map(Arc::new);
 
 		let quic = endpoint;
+		let owned = match &bind {
+			Bind::Server(_) => Vec::new(),
+			_ => vec![quic.downgrade()],
+		};
 		let endpoints = Arc::new(Mutex::new(Endpoints {
 			closed: false,
-			all: vec![quic.downgrade()],
+			all: owned,
+			dialed: Vec::new(),
 		}));
 
 		Ok(Self {
@@ -396,9 +457,10 @@ impl Client {
 		})
 	}
 
-	/// Give only this clone a fresh ephemeral socket; fixed bind ports never move.
+	/// Give only this clone a fresh ephemeral socket; fixed bind ports and a server's
+	/// socket never move.
 	pub fn fresh_port(&mut self) -> Result<()> {
-		if self.bind.port() != 0 {
+		if !self.bind.ephemeral() {
 			return Ok(());
 		}
 		let mut endpoints = self.endpoints.lock().unwrap();
@@ -415,21 +477,46 @@ impl Client {
 		Ok(())
 	}
 
-	/// Close every connection, including endpoints replaced by reconnect loops.
-	pub async fn close(self) {
-		let closes: Vec<_> = {
+	/// Close every connection now, including endpoints replaced by reconnect loops; the
+	/// returned future waits until each has sent its close. On a server's endpoint, only the
+	/// connections this client dialed close.
+	pub fn close(self) -> impl Future<Output = ()> + Send + 'static {
+		let code = driver::VarInt::from_u32(0);
+		let reason = "client shutdown";
+		let closes: Vec<futures::future::BoxFuture<'static, ()>> = {
 			let mut endpoints = self.endpoints.lock().unwrap();
 			endpoints.closed = true;
-			endpoints
+			let owned = endpoints
 				.all
 				.iter()
 				.filter_map(|endpoint| endpoint.upgrade())
-				.map(|endpoint| async move {
-					endpoint.close(driver::VarInt::from_u32(0), "client shutdown").await;
-				})
-				.collect()
+				.map(|endpoint| Box::pin(endpoint.close(code, reason)) as _);
+			let dialed = endpoints
+				.dialed
+				.iter()
+				.map(|conn| Box::pin(conn.close(code, reason)) as _);
+			owned.chain(dialed).collect()
 		};
-		futures::future::join_all(closes).await;
+		async move {
+			futures::future::join_all(closes).await;
+		}
+	}
+
+	/// Keep `connecting` for [`Self::close`] when the endpoint is a server's, which close
+	/// leaves open. A dial that raced a close is closed at once.
+	fn dialed(&self, connecting: &driver::connection::Connecting) {
+		if !matches!(self.bind, Bind::Server(_)) {
+			return;
+		}
+		let conn = connecting.watch();
+		let mut endpoints = self.endpoints.lock().unwrap();
+		if endpoints.closed {
+			drop(endpoints);
+			drop(conn.close(driver::VarInt::from_u32(0), "client shutdown"));
+			return;
+		}
+		endpoints.dialed.retain(driver::connection::Watch::is_live);
+		endpoints.dialed.push(conn);
 	}
 
 	pub async fn connect(
@@ -536,6 +623,9 @@ impl Client {
 		// addresses were dialed.
 		let connection = crate::failover::race(candidates, self.failover_delay, |addr| {
 			let connecting = self.quic.connect(&config, addr, &host_name);
+			if let Ok(connecting) = &connecting {
+				self.dialed(connecting);
+			}
 			async move { Ok::<_, Error>(connecting?.await?) }
 		})
 		.await?;
@@ -644,6 +734,11 @@ fn client_status(err: &web::Error) -> Option<u16> {
 
 pub(crate) struct Server {
 	pub quic: driver::endpoint::Endpoint,
+	/// Whether the listening socket reaches IPv4 destinations as well as its own family.
+	dual_stack: bool,
+	/// Whether it listens on a simulated host.
+	#[cfg(feature = "test-support")]
+	simulated: bool,
 	/// Builds each accepted client's identity against the listener's current roots.
 	pub(crate) tls: crate::tls::Serve,
 	/// Reloads the QUIC-LB peers for as long as the server runs.
@@ -787,14 +882,21 @@ impl Server {
 		};
 		#[cfg(not(feature = "test-support"))]
 		let simulated = None;
-		let socket = match simulated {
-			Some(socket) => socket,
+		#[cfg(feature = "test-support")]
+		let on_sim = simulated.is_some();
+		// A simulated host has one concrete address, so it reaches only its own family.
+		let (socket, dual_stack) = match simulated {
+			Some(socket) => (socket, false),
 			None => {
 				let socket = match member {
 					Some(member) => member.into_inner(),
 					None => crate::bind::udp(crate::bind::Udp::new(listen)).map_err(Error::BindSocket)?,
 				};
-				driver::wrap_udp_socket(socket).map_err(Error::CreateEndpoint)?
+				let dual_stack = crate::bind::udp_is_dual_stack(&socket);
+				(
+					driver::wrap_udp_socket(socket).map_err(Error::CreateEndpoint)?,
+					dual_stack,
+				)
 			}
 		};
 		let socket = demux.wrap(socket);
@@ -810,9 +912,22 @@ impl Server {
 
 		Ok(Self {
 			quic,
+			dual_stack,
+			#[cfg(feature = "test-support")]
+			simulated: on_sim,
 			tls: served,
 			_peers: peers,
 		})
+	}
+
+	/// Dial from this server's endpoint; see [`Dialer`].
+	pub fn dialer(&self) -> Dialer {
+		Dialer {
+			endpoint: self.quic.clone(),
+			dual_stack: self.dual_stack,
+			#[cfg(feature = "test-support")]
+			simulated: self.simulated,
+		}
 	}
 
 	pub fn accept(&self) -> impl std::future::Future<Output = Option<driver::endpoint::Incoming>> + '_ {
@@ -879,13 +994,6 @@ pub(crate) async fn accept(
 	let remote = conn.remote_address();
 	tracing::debug!(%host, ip = %remote, %alpn, "accepting");
 
-	// Wait for the QUIC connection to be established.
-	let conn = conn.await.map_err(|err| Error::Establish(crate::error::message(err)))?;
-
-	let span = tracing::Span::current();
-	span.record("id", conn.stable_id());
-	tracing::debug!(%host, ip = %remote, %alpn, "accepted");
-
 	let link = crate::server::Link {
 		remote: Some(remote),
 		local: None,
@@ -895,11 +1003,15 @@ pub(crate) async fn accept(
 
 	match alpn.as_str() {
 		web::ALPN => {
-			// Wait for the CONNECT request, then capture its URL and mTLS identity before
+			// Start HTTP/3 before the handshake completes, so our SETTINGS go out as 0.5-RTT
+			// data. Wait for the CONNECT request, then capture its URL and mTLS identity before
 			// the response consumes it.
+			let conn = conn.into_half_rtt();
+			tracing::Span::current().record("id", conn.stable_id());
 			let request = web::Request::accept(conn)
 				.await
 				.map_err(|err| Error::RecvRequest(crate::error::message(err)))?;
+			tracing::debug!(%host, ip = %remote, %alpn, "accepted");
 			let url = Some(request.request().url.clone());
 			let identity = request.connection().peer_identity().map(|chain| tls.peer(chain));
 			// The authority the client put in its CONNECT URL.
@@ -933,6 +1045,9 @@ pub(crate) async fn accept(
 		// this also covers versions omitted from `moq_net::ALPNS` but enabled
 		// in this server's configuration.
 		alpn if alpns.contains(&alpn) => {
+			let conn = conn.await.map_err(|err| Error::Establish(crate::error::message(err)))?;
+			tracing::Span::current().record("id", conn.stable_id());
+			tracing::debug!(%host, ip = %remote, %alpn, "accepted");
 			let identity = conn.peer_identity().map(|chain| tls.peer(chain));
 			// Raw QUIC carries no request URL; the path rides the SETUP. The TLS SNI is the
 			// only authority the client can offer here, and it is optional.

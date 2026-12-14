@@ -3,7 +3,7 @@ import type { AudioFrame } from "./capture.ts";
 
 type Entry = { frame: AudioFrame; end: Duration; cut: boolean };
 
-/** @internal Codec-sized PCM retained until demanded, bounded by time and sample count. */
+/** @internal PCM retained until the encoder can take it, bounded by time and sample count. */
 export class Backlog {
 	readonly #retention: Duration;
 	readonly #limit: number;
@@ -12,7 +12,7 @@ export class Backlog {
 	#samples = 0;
 	#evicted = false;
 
-	/** Retain at most this much audio at the codec's sample rate. */
+	/** Retain at most this much audio at the given sample rate. */
 	constructor(retention: Duration, sampleRate: number) {
 		this.#retention = retention;
 		this.#limit = Math.ceil(retention.asSecs() * sampleRate);

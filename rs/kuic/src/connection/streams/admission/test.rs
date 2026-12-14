@@ -70,7 +70,7 @@ impl Conn {
 	}
 
 	fn open(&mut self, group: Option<&send::Group>, priority: i64) -> StreamId {
-		Streams::new(&mut self.state, false)
+		Streams::new(&mut self.state, &mut self.pending, false)
 			.open(Dir::Uni, send::Options { group, priority })
 			.unwrap()
 	}

@@ -367,6 +367,8 @@ impl Launch {
 		let announces =
 			crate::session::Slots::new(limits.announces).with_stats(subscribe.stats(), crate::stats::Cap::Announces);
 
+		let tracks = crate::session::Slots::new(limits.tracks);
+
 		let control = Control::new(client);
 		// Send SETUP and retain its writer for the session's lifetime. Only a failure
 		// ends the session; the other halves report how it closed.
@@ -419,11 +421,18 @@ impl Launch {
 		.with_auth(auth.clone());
 
 		subscriber.announces = announces;
+		subscriber.tracks = tracks;
 
 		// When the peer's SETUP was pre-read (a gated server accept), monitor GOAWAY on
 		// that stream here; otherwise `Unis` does it when the SETUP arrives on the wire.
-		let goaway_recv = peer_setup_stream
-			.map(|reader| ReadGoaways::new(reader.with_stats(&stats).with_version(version), version, goaway.clone()));
+		let goaway_recv = peer_setup_stream.map(|reader| {
+			ReadGoaways::new(
+				reader.with_stats(&stats).with_version(version),
+				version,
+				client,
+				goaway.clone(),
+			)
+		});
 
 		let unis = Unis::new(
 			session.clone(),
@@ -1101,9 +1110,15 @@ struct Unis {
 	uni: Uni,
 	early: std::collections::VecDeque<Reader<RecvStream, crate::Version>>,
 	tasks: TaskSet,
-	fatal: kio::Lock<Option<Error>>,
+	fatal: Fatal,
+	/// The stream that broke the session, held so its STOP_SENDING (sent as it drops)
+	/// follows the session close instead of beating it to a strict peer.
+	broken: Option<UniStep>,
 	ended: Option<Error>,
 }
+
+/// The first error that breaks the session, with where its stream was.
+type Fatal = kio::Lock<Option<(Error, UniStep)>>;
 
 impl Unis {
 	fn new(session: Transport, subscriber: Subscriber, setup: UniSetup) -> Self {
@@ -1120,8 +1135,16 @@ impl Unis {
 			early: setup.early.into(),
 			tasks: TaskSet::owned(),
 			fatal: Default::default(),
+			broken: None,
 			ended: None,
 		}
+	}
+
+	/// The error a stream broke the session with, keeping that stream.
+	fn take_fatal(&mut self) -> Option<Error> {
+		let (err, step) = self.fatal.lock().take()?;
+		self.broken = Some(step);
+		Some(err)
 	}
 
 	fn accept(&mut self, waiter: &kio::Waiter) {
@@ -1148,12 +1171,12 @@ impl Unis {
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		let _ = self.tasks.poll(waiter);
-		if let Some(err) = self.fatal.lock().take() {
+		if let Some(err) = self.take_fatal() {
 			return Poll::Ready(Err(err));
 		}
 		self.accept(waiter);
 		let _ = self.tasks.poll(waiter);
-		if let Some(err) = self.fatal.lock().take() {
+		if let Some(err) = self.take_fatal() {
 			return Poll::Ready(Err(err));
 		}
 		match &self.ended {
@@ -1196,7 +1219,7 @@ struct Uni {
 struct UniServe {
 	uni: Uni,
 	step: UniStep,
-	fatal: kio::Lock<Option<Error>>,
+	fatal: Fatal,
 }
 
 /// Where [`UniServe`] waits.
@@ -1215,7 +1238,7 @@ enum UniStep {
 }
 
 impl UniServe {
-	fn new(uni: Uni, reader: Reader<RecvStream, crate::Version>, fatal: kio::Lock<Option<Error>>) -> Self {
+	fn new(uni: Uni, reader: Reader<RecvStream, crate::Version>, fatal: Fatal) -> Self {
 		let reader = reader.with_stats(uni.subscriber.stats());
 		Self {
 			uni,
@@ -1303,6 +1326,7 @@ impl UniServe {
 					self.step = UniStep::GoAway(ReadGoaways::new(
 						reader.with_version(version),
 						version,
+						self.uni.client,
 						self.uni.goaway.clone(),
 					));
 				}
@@ -1336,7 +1360,8 @@ impl kio::Task for UniServe {
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
 		if let Err(err) = ready!(self.poll_serve(waiter)) {
-			self.fatal.lock().get_or_insert(err);
+			let step = std::mem::replace(&mut self.step, UniStep::Done);
+			self.fatal.lock().get_or_insert((err, step));
 		}
 		Poll::Ready(())
 	}
@@ -1708,16 +1733,18 @@ pub(super) fn control_stream_error(err: Error) -> Error {
 struct ReadGoaways<R: crate::transport::poll::RecvStream> {
 	reader: Reader<R, Version>,
 	version: Version,
+	client: bool,
 	goaway: crate::goaway::Protocol,
 	/// The type of the message whose body is arriving.
 	id: Option<u64>,
 }
 
 impl<R: crate::transport::poll::RecvStream> ReadGoaways<R> {
-	fn new(reader: Reader<R, Version>, version: Version, goaway: crate::goaway::Protocol) -> Self {
+	fn new(reader: Reader<R, Version>, version: Version, client: bool, goaway: crate::goaway::Protocol) -> Self {
 		Self {
 			reader,
 			version,
+			client,
 			goaway,
 			id: None,
 		}
@@ -1752,11 +1779,14 @@ impl<R: crate::transport::poll::RecvStream> ReadGoaways<R> {
 			}
 
 			let msg: ietf::GoAway = body.message(version)?;
+			if !self.client && !msg.new_session_uri.is_empty() {
+				return Poll::Ready(Err(Error::ProtocolViolation));
+			}
 			self.reader
 				.stats()
 				.control(crate::stats::Message::Goaway, body.0.len() + 2, true);
 
-			// The first GOAWAY stands: a repeat only hurts the peer's own drain, so it is ignored.
+			// The first valid GOAWAY stands: a repeat only hurts the peer's own drain, so it is ignored.
 			if !self.goaway.going_away().is_set() {
 				tracing::info!(message = ?msg, "received GOAWAY");
 				let timeout = (msg.timeout > 0).then(|| std::time::Duration::from_millis(msg.timeout));

@@ -1,5 +1,5 @@
 # Content-addressed tasks for the non-Rust checks. A local `just check` or `just ci` still picks
-# the modules a diff selects (sh/dispatch.sh) and runs these for them through `quest test --only`,
+# the modules a diff selects (sh/dispatch.sh) and runs these for them through `quest test`,
 # which skips a task, or a JS package, whose inputs match a pass this user recorded on this host
 # (~/.cache/quest/tasks). The merge queue runs each module's own command instead, uncached.
 #
@@ -33,6 +33,7 @@ inputs = [
     "js/tsconfig.json",
     "js/AGENTS.md",
     "rs/**/*.json",
+    "vectors/",
     "sh/js/",
     "sh/rs/stats-docs.py",
     "test/*.*",
@@ -82,6 +83,7 @@ inputs = [
     "js/tsconfig.json",
     "js/AGENTS.md",
     "rs/**/*.json",
+    "vectors/",
     "sh/js/",
     "sh/rs/stats-docs.py",
     "test/*.*",
@@ -133,6 +135,7 @@ paths = [
     "demo/carla/web/",
     "test/",
     "rs/**/*.json",
+    "vectors/",
     "sh/js/",
     "sh/rs/stats-docs.py",
     "package.json",
@@ -224,10 +227,476 @@ tier = "pr"
 paths = ["justfile", "**/justfile", "**/.gitignore", "sh/ls-files.sh"]
 run = "sh/ls-files.sh justfile '*/justfile' | xargs -0 -r -n1 just --fmt --check --justfile"
 
-# Every repository tooling test (`just gh test`). Every file is an input: sh/quest-tasks.test.py
-# reads every tracked file and sh/js/workspace.test.py the real JS tree, so a narrower digest could
-# replay a stale pass. A diff that sh/gh/tooling-tests.py narrows to a few tests runs those
-# directly instead.
-[tests.tooling]
+# Local tooling runs by tag so each test selects and caches its own inputs.
+# sh/quest-tasks.test.py checks parity with the uncached merge queue inventory.
+[tests.tooling-version]
 tier = "pr"
-run = "just gh test --all"
+tags = ["tooling"]
+paths = ["sh/version.test.py", "sh/version.py", ".release-plz.toml"]
+run = "python3 sh/version.test.py"
+
+[tests.tooling-local]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/local.test.py", "sh/local.sh", "sh/local.ts", "flake.lock"]
+run = "python3 sh/local.test.py"
+
+[tests.tooling-runner]
+tier = "pr"
+tags = ["tooling"]
+paths = ["test/smoke/runner.test.py", "test/smoke/runner.py", "test/smoke/"]
+run = "python3 test/smoke/runner.test.py"
+
+[tests.tooling-coverage]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/coverage.test.py", "sh/js/install.py", "sh/js/coverage.py", "sh/rs/coverage.sh", "sh/rs/nextest.sh"]
+run = "python3 sh/coverage.test.py"
+
+[tests.tooling-report]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/size/report.test.py", "sh/size/report.py"]
+run = "python3 sh/size/report.test.py"
+
+[tests.tooling-size-release]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/size/release.test.py", "sh/size/release.py"]
+run = "python3 sh/size/release.test.py"
+
+[tests.tooling-size-nightly]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/size/nightly.test.py", "sh/size/nightly.sh", "sh/size/report.py", "sh/size/release.py", "sh/size/collect.sh"]
+run = "python3 sh/size/nightly.test.py"
+
+[tests.tooling-compare]
+tier = "pr"
+tags = ["tooling"]
+paths = ["bench/compare.test.py", "bench/compare.py"]
+run = "python3 bench/compare.test.py"
+
+[tests.tooling-summary]
+tier = "pr"
+tags = ["tooling"]
+paths = ["bench/summary.test.py", "bench/summary.py"]
+run = "python3 bench/summary.test.py"
+
+[tests.tooling-profile]
+tier = "pr"
+tags = ["tooling"]
+paths = [
+    "bench/profile.test.py",
+    "bench/profile.py",
+    "bench/profile.test.txt",
+    "bench/runtime.py",
+    "bench/instructions.py",
+    "bench/run.sh",
+    "bench/metadata.py",
+    "bench/lock.sh",
+    "bench/relay.sh",
+    "sh/xtask",
+    "rs/xtask/",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rs/**/Cargo.toml",
+    ".cargo/",
+]
+run = "python3 bench/profile.test.py"
+
+[tests.tooling-fanout]
+tier = "pr"
+tags = ["tooling"]
+paths = ["bench/fanout.test.py", "bench/fanout.py", "bench/fanout/", "Cargo.toml", "rs/kio/Cargo.toml"]
+run = "python3 bench/fanout.test.py"
+
+[tests.tooling-lock]
+tier = "pr"
+tags = ["tooling"]
+paths = ["bench/lock.test.py", "bench/lock.py", "bench/lock.sh"]
+run = "python3 bench/lock.test.py"
+
+[tests.tooling-targets]
+tier = "pr"
+tags = ["tooling"]
+paths = ["bench/targets.test.py", "bench/targets.py"]
+run = "python3 bench/targets.test.py"
+
+[tests.tooling-kuic]
+tier = "pr"
+tags = ["tooling"]
+paths = ["bench/kuic.test.py", "bench/kuic.py", "bench/legacy_fuzz.py", "rs/kuic/Cargo.toml"]
+run = "python3 bench/kuic.test.py"
+
+[tests.tooling-legacy-fuzz]
+tier = "pr"
+tags = ["tooling"]
+paths = ["bench/legacy_fuzz.test.py", "bench/legacy_fuzz.py"]
+run = "python3 bench/legacy_fuzz.test.py"
+
+[tests.tooling-bench-local]
+tier = "pr"
+tags = ["tooling"]
+paths = ["bench/local.test.py", "bench/local.py"]
+run = "python3 bench/local.test.py"
+
+[tests.tooling-gst-formula]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/gh/gst-formula.test.py", "sh/gh/gst-formula.py"]
+run = "python3 sh/gh/gst-formula.test.py"
+
+[tests.tooling-changed]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/changed.test.py", "sh/changed.sh"]
+run = "python3 sh/changed.test.py"
+
+[tests.tooling-large-files]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/large-files.test.py", "sh/large-files.sh", "sh/changed.sh"]
+run = "python3 sh/large-files.test.py"
+
+[tests.tooling-migrate]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/migrate.test.py", "sh/migrate.sh", "sh/changed.sh"]
+run = "python3 sh/migrate.test.py"
+
+[tests.tooling-shell]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/shell.test.py", "sh/shell.sh"]
+run = "python3 sh/shell.test.py"
+
+[tests.tooling-text]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/text.test.py", "sh/text.sh"]
+run = "python3 sh/text.test.py"
+
+[tests.tooling-coverage-tables]
+tier = "pr"
+tags = ["tooling"]
+paths = [
+    "sh/coverage-tables.test.py",
+    "sh/coverage-tables.py",
+    "js/common/coverage-symbols.ts",
+    "sh/js/install.py",
+    "**/package.json",
+    "bun.lock",
+    "js/libav/",
+    "patches/",
+]
+run = "uv run --no-project python sh/js/install.py frozen && python3 sh/coverage-tables.test.py"
+
+[tests.tooling-tlc]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/tlc.test.py", "sh/tlc.py"]
+run = "python3 sh/tlc.test.py"
+
+[tests.tooling-tla]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/tla.test.py", "sh/tla.sh"]
+run = "python3 sh/tla.test.py"
+
+[tests.tooling-dispatch-query]
+tier = "pr"
+tags = ["tooling"]
+paths = [
+    "sh/dispatch-query.test.py",
+    "quest.toml",
+    "sh/dispatch.sh",
+    "sh/changed.sh",
+    "sh/ls-files.sh",
+    "sh/flake-inputs.py",
+    "sh/text.sh",
+    "sh/test_env.py",
+    "sh/parallel_tests.py",
+    "flake.lock",
+]
+run = "python3 sh/dispatch-query.test.py"
+
+[tests.tooling-quest-tasks]
+tier = "pr"
+tags = ["tooling"]
+# The scope check inspects every tracked path, including newly added files.
+run = "python3 sh/quest-tasks.test.py"
+
+[tests.tooling-test-inventory]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/gh/test-inventory.test.py", "sh/gh/test-inventory.py"]
+run = "python3 sh/gh/test-inventory.test.py"
+
+[tests.tooling-queue-selector]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/gh/tooling-tests.test.py", "sh/gh/tooling-tests.py"]
+run = "python3 sh/gh/tooling-tests.test.py"
+
+[tests.tooling-remeasure]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/gh/remeasure.test.ts", "sh/gh/remeasure.ts", ".github/workflows/release-remeasure.yml"]
+run = "bun test ./sh/gh/remeasure.test.ts"
+
+[tests.tooling-setup]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/gh/setup.test.ts", ".github/actions/rust-cache/", ".github/workflows/"]
+run = "bun test ./sh/gh/setup.test.ts"
+
+[tests.tooling-cache]
+tier = "pr"
+tags = ["tooling"]
+paths = [
+    "sh/gh/cache.test.ts",
+    "sh/gh/cache.sh",
+    ".github/workflows/cache.yml",
+    ".github/workflows/cache-warm.yml",
+    ".github/actions/nix/",
+    ".github/actions/just/",
+    ".github/justfile",
+    "js/libav/",
+    "infra/nix/",
+    "flake.nix",
+    "flake.lock",
+]
+run = "bun test ./sh/gh/cache.test.ts"
+
+[tests.tooling-queue]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/gh/queue.test.ts", ".github/workflows/", "rs/justfile"]
+run = "bun sh/gh/queue.test.ts"
+
+[tests.tooling-dependabot]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/gh/dependabot.test.py", "sh/gh/dependabot.py"]
+run = "python3 sh/gh/dependabot.test.py"
+
+[tests.tooling-install-formula]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/gh/install-formula.test.py", "sh/gh/install-formula.py"]
+run = "python3 sh/gh/install-formula.test.py"
+
+[tests.tooling-release]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/gh/release.test.sh", "sh/gh/release.sh"]
+run = "sh/gh/release.test.sh"
+
+[tests.tooling-breaks]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/api-diff/breaks.test.sh", "sh/api-diff/breaks.awk"]
+run = "sh/api-diff/breaks.test.sh"
+
+[tests.tooling-scope]
+tier = "pr"
+tags = ["tooling"]
+paths = [
+    "sh/api-diff/scope.test.py",
+    "sh/api-diff/scope.py",
+    "sh/changed.sh",
+    "sh/flake-inputs.py",
+    "sh/rs/lock-seeds.py",
+    "rs/libmoq/build.rs",
+    "cpp/moq/uniffi.toml",
+    "js/common/",
+    "**/package.json",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rs/**/Cargo.toml",
+    ".cargo/",
+]
+run = "python3 sh/api-diff/scope.test.py"
+
+[tests.tooling-reexports]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/api-diff/reexports.test.py", "sh/api-diff/reexports.py"]
+run = "python3 sh/api-diff/reexports.test.py"
+
+[tests.tooling-ffi]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/gh/ffi.test.py", "sh/gh/ffi.py", "rs/moq-ffi/build.sh", "rs/moq-ffi/Cargo.toml"]
+run = "python3 sh/gh/ffi.test.py"
+
+[tests.tooling-ffi-ts]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/gh/ffi.test.ts", ".github/workflows/"]
+run = "bun test ./sh/gh/ffi.test.ts"
+
+[tests.tooling-publish]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/gh/publish.test.ts", ".github/workflows/", "sh/gh/trigger-repo-publish.sh"]
+run = "bun test ./sh/gh/publish.test.ts"
+
+[tests.tooling-package-rename]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/rs/package-rename.test.py", "sh/rs/package-nfpm.sh", "packaging/"]
+run = "python3 sh/rs/package-rename.test.py"
+
+[tests.tooling-gradle]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/kt/gradle.test.py", "sh/kt/check.sh", "sh/kt/package.sh", "sh/kt/bench.sh"]
+run = "python3 sh/kt/gradle.test.py"
+
+[tests.tooling-upload]
+tier = "pr"
+tags = ["tooling"]
+paths = ["infra/maven/upload.test.py", "infra/maven/upload.py"]
+run = "python3 infra/maven/upload.test.py"
+
+[tests.tooling-select]
+tier = "pr"
+tags = ["tooling"]
+paths = [
+    "sh/rs/select.test.py",
+    "sh/rs/select.sh",
+    "sh/rs/",
+    "sh/dispatch.sh",
+    "sh/parallel_tests.py",
+    "sh/changed.sh",
+    "rs/",
+    "Cargo.toml",
+    "Cargo.lock",
+    ".cargo/",
+    ".config/",
+    "rust-toolchain.toml",
+]
+run = "python3 sh/rs/select.test.py"
+
+[tests.tooling-lock-seeds]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/rs/lock-seeds.test.py", "sh/rs/lock-seeds.py", "Cargo.lock", "sh/parallel_tests.py"]
+run = "python3 sh/rs/lock-seeds.test.py"
+
+[tests.tooling-flake-inputs]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/flake-inputs.test.py", "sh/flake-inputs.py", "flake.lock", "sh/parallel_tests.py"]
+run = "python3 sh/flake-inputs.test.py"
+
+[tests.tooling-config]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/rs/config.test.py", ".cargo/config.toml"]
+run = "python3 sh/rs/config.test.py"
+
+[tests.tooling-hakari]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/rs/hakari.test.py", "sh/rs/hakari.py", ".config/hakari.toml", "Cargo.toml", "Cargo.lock", ".cargo/", "rs/**/Cargo.toml"]
+run = "python3 sh/rs/hakari.test.py"
+
+[tests.tooling-arch]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/rs/arch.test.py", "sh/rs/arch.py", "Cargo.toml", "Cargo.lock", "rs/", ".cargo/"]
+run = "python3 sh/rs/arch.test.py"
+
+[tests.tooling-spawn]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/rs/spawn.test.py", "sh/rs/spawn.py", "sh/rs/spawn.allow", "rs/**/Cargo.toml", "rs/**/*.rs"]
+run = "python3 sh/rs/spawn.test.py"
+
+[tests.tooling-test-lints]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/rs/test-lints.test.py", "rs/justfile", "sh/rs/nextest.sh"]
+run = "python3 sh/rs/test-lints.test.py"
+
+[tests.tooling-install]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/js/install.test.py", "sh/js/install.py", "test/justfile"]
+run = "python3 sh/js/install.test.py"
+
+[tests.tooling-playwright]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/js/playwright.test.py", "sh/js/playwright.py"]
+run = "python3 sh/js/playwright.test.py"
+
+[tests.tooling-workspace]
+tier = "pr"
+tags = ["tooling"]
+paths = [
+    "sh/js/workspace.test.py",
+    "sh/js/workspace.py",
+    "sh/test_env.py",
+    "sh/dispatch.sh",
+    "js/",
+    "test/",
+    "doc/",
+    "package.json",
+    "bun.lock",
+    "**/package.json",
+    "rs/**/*.json",
+    "vectors/",
+    "drafts/",
+    "biome.jsonc",
+]
+run = "python3 sh/js/workspace.test.py"
+
+[tests.tooling-audit]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/js/audit.test.py", "sh/js/audit.sh"]
+run = "python3 sh/js/audit.test.py"
+
+[tests.tooling-nightly]
+tier = "pr"
+tags = ["tooling"]
+paths = [
+    "sh/gh/nightly.test.py",
+    "sh/gh/nightly.sh",
+    "sh/parallel_tests.py",
+    "sh/rs/",
+    "rs/justfile",
+    "sh/checks.sh",
+    "bench/lock.sh",
+    "bench/legacy_fuzz.py",
+    ".github/workflows/nightly.yml",
+    "flake.lock",
+    "Cargo.lock",
+    "fuzz/",
+    "rs/*/verify/",
+    "rs/**/*.rs",
+]
+run = "python3 sh/gh/nightly.test.py"
+
+[tests.tooling-bench-report]
+tier = "pr"
+tags = ["tooling"]
+paths = [
+    "sh/gh/bench-report.test.py",
+    "sh/gh/bench-report.py",
+    "sh/gh/bench-publish.sh",
+    "sh/gh/pages-publish.sh",
+    "sh/gh/pages-migrate.sh",
+    "sh/gh/pages-bucket.sh",
+]
+run = "python3 sh/gh/bench-report.test.py"
+
+[tests.tooling-publish-wrapper]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/go/publish-wrapper.test.sh", "sh/go/publish-wrapper.sh", "sh/go/package-wrapper.sh", "go/wrapper/"]
+run = "sh/go/publish-wrapper.test.sh"

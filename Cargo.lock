@@ -3622,18 +3622,18 @@ dependencies = [
 
 [[package]]
 name = "kodecs-h264"
-version = "0.4.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4751688f590a949d19a09ab4509aa8c295e6937c2445a4fc704b103d6d3ca053"
+checksum = "098cd0f919a65a073879b04c37cb7393fdc7f226e4799a3e43ffdbfc3f42a64c"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "kodecs-h265"
-version = "0.2.7"
+version = "0.2.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b89a6f11f708f330abb8082dc27be631dd34395efa1687de6ca65f17dbae2101"
+checksum = "6f3eb8447e26b6207ad94bc2afac2f093297a3cd8dfeeab5406f091b8076f7da"
 dependencies = [
  "kodecs-h264",
  "thiserror 2.0.21",
@@ -3641,9 +3641,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-nvenc"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bdfacf51fec23ce39878d56051aa287616338536dae6ffd4f3f97aff45707c85"
+checksum = "b14140df1c7f0cac976e66997e7314f29e528b2b5fba64deb511776f1bf508dd"
 dependencies = [
  "cudarc",
  "libloading 0.9.1",
@@ -3652,18 +3652,18 @@ dependencies = [
 
 [[package]]
 name = "kodecs-opus"
-version = "0.1.8"
+version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f2b7e392a6d5036dc196929e54dc3428bd85c6e6431c7308e9e60e38d071281"
+checksum = "3507be464c5d0fa8e71602b38f4c01eeffd6a169a32329092c8e71a7db2dabf1"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "kodecs-rtmp"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8247ec0f2849d5c22fc77374a76ed4bb782349bc773c301a896169f89caab19"
+checksum = "be8be07e79073652ac377546b2b94ded2d3f8928195f187713e7a0289a3016dd"
 dependencies = [
  "byteorder",
  "bytes",
@@ -3674,9 +3674,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-srt"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63199b0b347fcb28a34825712eb85ef681c00fb819a360a54e195c062e1768f8"
+checksum = "53eab0fedeb06aff56e7ab9f177427999b8e3f033fb47cd629aa22d0e810f737"
 dependencies = [
  "aes",
  "aes-kw",
@@ -3698,9 +3698,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-v4l"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ac8f9c50f6be97b9cbbde3703e5726b7c3272ae34c2641966fd10c0549e34d7"
+checksum = "5ccf27a0e8338100c83293818eda307a3b34c5ad3226254a7f7f25b5cd177308"
 dependencies = [
  "bitflags 2.13.2",
  "libc",
@@ -3708,9 +3708,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-vaapi"
-version = "0.4.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b96ed7906bf26896eb3a61cee4a9e9cbc383602eac556378e3b2e246da0bb963"
+checksum = "61c547b8be4e624cce265d824b501ecb597c9504c4147d2d24146a26d490a909"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
@@ -4556,6 +4556,7 @@ dependencies = [
  "futures",
  "json-patch",
  "kio",
+ "kla",
  "moq-json",
  "moq-net",
  "proptest",
@@ -5026,6 +5027,7 @@ dependencies = [
  "reqwest",
  "rind",
  "rind-str0m",
+ "socket2 0.6.5",
  "str0m",
  "thiserror 2.0.21",
  "tokio",

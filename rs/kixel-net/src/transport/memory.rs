@@ -1,12 +1,12 @@
 //! An in-memory [`poll::Session`] pair: two peers in one process, no sockets or crypto.
 //!
-//! Each stream is a channel of [`Bytes`] messages: a write queues one message and a read
+//! Each stream is a channel of [`Bytes`] messages: a write queues each contiguous chunk and a read
 //! hands it back, the same allocation, so a payload crosses without a copy. A read with a
 //! smaller limit splits the message, still without a copy.
 //!
 //! Each stream's channel is bounded by [`Config::stream_buffer`] queued bytes, and a write
-//! pends while it is full, so a slow reader throttles only its own stream. A write is
-//! never split: one accepted while the channel has room may overshoot the bound.
+//! pends while it is full, so a slow reader throttles only its own stream. A chunk accepted
+//! while the channel has room may overshoot the bound.
 //!
 //! [`Config::max_concurrent_uni_streams`] and [`Config::max_concurrent_bi_streams`] bound
 //! the streams each side has open toward its peer, as QUIC's stream credit does: an open
@@ -632,7 +632,7 @@ impl poll::SendStream for SendStream {
 		self.poll_write_buf(waiter, &mut buf)
 	}
 
-	/// Queue all of `buf` as one message, waiting while the channel is full.
+	/// Queue whole chunks while the channel has room, waiting when it starts full.
 	fn poll_write_buf<B: Buf>(&mut self, waiter: &kio::Waiter, buf: &mut B) -> Poll<Result<usize, Error>> {
 		if self.done {
 			return Poll::Ready(Err(Error::Closed));
@@ -659,16 +659,22 @@ impl poll::SendStream for SendStream {
 			return Poll::Ready(Err(Error::Stopped(code)));
 		}
 
-		// Take ownership rather than copy: free for a `Bytes` source.
-		let size = buf.remaining();
-		channel.messages.push_back(Message {
-			bytes: buf.copy_to_bytes(size),
-			lands: landing(self.latency),
-		});
-		channel.queued += size;
-		channel.written += size as u64;
-
-		Poll::Ready(Ok(size))
+		// Taking a whole chained buffer would copy its payload to join it to the header.
+		let lands = landing(self.latency);
+		let mut written = 0;
+		loop {
+			let size = buf.chunk().len();
+			channel.messages.push_back(Message {
+				bytes: buf.copy_to_bytes(size),
+				lands,
+			});
+			channel.queued += size;
+			channel.written += size as u64;
+			written += size;
+			if channel.queued >= buffer || !buf.has_remaining() {
+				return Poll::Ready(Ok(written));
+			}
+		}
 	}
 
 	/// Ignored: with no link to share, there is nothing to schedule.

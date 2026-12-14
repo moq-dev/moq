@@ -22,7 +22,7 @@ use crate::{
 /// against its flow control until each unit is complete, so a `Pending` (or a cancelled
 /// wrapper) never desynchronizes the stream and a parked reader holds no memory of its own.
 pub struct Reader<S: RecvStream, V> {
-	stream: S,
+	stream: Stopping<S>,
 	version: V,
 	/// How many bytes the last short decode needed, so the retry waits for all of them
 	/// instead of waking once per chunk.
@@ -39,6 +39,56 @@ pub struct Reader<S: RecvStream, V> {
 	/// Whether the transport evicted the stream here: the error it read is this side's
 	/// decision, not a code the peer reset it with.
 	evicted: bool,
+}
+
+/// A receive stream that a drop stops with [`StreamError::Cancel`], the code a dropped
+/// [`Writer`] resets with: a requester walking away is no fault. Left to itself, the
+/// transport stops a dropped stream with 0, which the stream registries read as
+/// [`StreamError::Internal`].
+struct Stopping<S: RecvStream> {
+	stream: S,
+	/// Whether an explicit stop already chose the code.
+	stopped: bool,
+}
+
+impl<S: RecvStream> Stopping<S> {
+	fn stop(&mut self, code: u32) {
+		self.stopped = true;
+		self.stream.stop(code);
+	}
+}
+
+impl<S: RecvStream> std::ops::Deref for Stopping<S> {
+	type Target = S;
+
+	fn deref(&self) -> &S {
+		&self.stream
+	}
+}
+
+impl<S: RecvStream> std::ops::DerefMut for Stopping<S> {
+	fn deref_mut(&mut self) -> &mut S {
+		&mut self.stream
+	}
+}
+
+impl<S: RecvStream> Drop for Stopping<S> {
+	fn drop(&mut self) {
+		if self.stopped {
+			return;
+		}
+		// A FIN already here leaves nothing to stop, though the reader never got to it, and a
+		// stream already failed is left to the transport's own drop.
+		let open = match self.stream.poll_lease(&kio::Waiter::noop(), 1) {
+			Poll::Ready(Ok(lease)) => !lease.is_fin(),
+			Poll::Ready(Err(_)) => false,
+			Poll::Pending => true,
+		};
+		if open {
+			// Drop cannot add the version bound. Both protocol registries use the same cancel code.
+			self.stream.stop(StreamError::Cancel.to_code());
+		}
+	}
 }
 
 /// Read a transport failure as an [`Error`], noting when it was this side's eviction.
@@ -165,7 +215,7 @@ const SCRATCH_KEEP: usize = 64 * 1024;
 impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 	pub fn new(stream: S, version: V) -> Self {
 		Self {
-			stream,
+			stream: Stopping { stream, stopped: false },
 			version,
 			want: 0,
 			scratch: Vec::new(),

@@ -51,7 +51,7 @@ In a receive trace, follow `pc`, `q[s]`'s `arr`, `taken`, `rel`, and `msd`, `cha
 
 ## Coverage
 
-Sync commit: `d672e2cd4b0aa87037ba88ad4bde455e30ce4e7b`. Run `git log d672e2cd4b.. -- rs/moq-quic/src/connection/streams rs/kuic/src/connection/streams rs/moq-net/src/coding/reader.rs rs/moq-net/src/transport/boxed.rs rs/moq-net/src/transport/open.rs rs/moq-net/src/model/pace.rs rs/moq-net/src/model/frame.rs rs/moq-net/src/model/group.rs rs/moq-net/src/model/track/admits.rs rs/moq-net/src/lite/publisher.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
+Sync commit: `a584b6176bdef5733558df3571958f64585d200f`. Run `git log a584b6176b.. -- rs/moq-quic/src/connection/streams rs/kuic/src/connection/streams rs/moq-net/src/coding/reader.rs rs/moq-net/src/transport/boxed.rs rs/moq-net/src/transport/open.rs rs/moq-net/src/model/pace.rs rs/moq-net/src/model/frame.rs rs/moq-net/src/model/group.rs rs/moq-net/src/model/track/admits.rs rs/moq-net/src/lite/publisher.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
 
 | Code | Model |
 | --- | --- |
@@ -65,7 +65,7 @@ Sync commit: `d672e2cd4b0aa87037ba88ad4bde455e30ce4e7b`. Run `git log d672e2cd4b
 | `rs/moq-net/src/model/group.rs` `Producer::poll_paced`, `Producer::room`, `Handle::poll_unowed`, `Handle::owed`, `Handle::hold`, `Handle::held` | `Paced`, `Room`, `Arrive`, `Drop` |
 | `rs/moq-net/src/model/track/admits.rs` `Admits::admits`, `Admits::poll_passed`, `Counted`, `StandIn`; `rs/moq-net/src/model/track/cursor.rs` `Cursor::count_admitted`; `rs/moq-net/src/model/track/consumer.rs` `Subscribing::reading`, `Subscribing::stand_in`; `rs/moq-net/src/model/resume/copy.rs` `Copy::reading`; `rs/moq-net/src/model/resume.rs` `Producer::subscribe` | `Arrive`, `PassOver`, `Again` |
 | `rs/moq-net/src/transport/boxed.rs` `Budgeted::window`, `Budgeted::pause`, `Budgeted::held`, `Budgeted::release`, `Shared::reserve`, `Pacing::cap`, `Pacing::allowance`, `Slots::take`, `Budgeted::shape`, `Budgeted::shaper`, `Shaper::window` | `PaceWindow`, `Charge`, `charge`, `Stop`, `Cap`, `Allowance`, `LowestFree`, `Shape` |
-| `rs/moq-net/src/lite/publisher.rs` `TrackRun::opening`, `TrackRun::gave_way`, `GroupServe::poll_open`, `TrackRun::stuck`, `TrackRun::give_way`, `GroupServe::give_way`, `TrackRun::rerank`, `GroupServe::poll_rank`, `TrackRun::poll_step`, `TrackRun::poll_track`, `poll_policy` | `PollOpen`, `Stuck`, `Admitted`, `Outranking`, `Cursor`, `InGroup`, `Age`, `Step` |
+| `rs/moq-net/src/lite/publisher.rs` `TrackRun::opening`, `TrackRun::gave_way`, `GroupServe::poll_open`, `TrackRun::stuck`, `TrackRun::give_way`, `GroupServe::give_way`, `TrackRun::rerank`, `GroupServe::poll_rank`, `TrackRun::poll_step`, `TrackRun::poll_track`, `TrackRun::recover`, `poll_policy` | `PollOpen`, `Stuck`, `Admitted`, `Outranking`, `Cursor`, `InGroup`, `Age`, `Step` |
 | `rs/moq-net/src/model/track/subscriber.rs` `Subscriber::poll_recv_group_above`, `Subscriber::give_back`; `rs/moq-net/src/model/track/cursor.rs` `Cursor::give_back`, `Cursor::best_unread`, `Cursor::first_unread`; `rs/moq-net/src/model/resume/reader.rs` `Reader::poll_first`; `rs/moq-net/src/model/resume/subscriber.rs` `Subscriber::give_back` | `Best`, `Outranking`, `Admitted`, `Cursor` |
 | `rs/moq-net/src/transport/open.rs` `Rank::preempts`, `Line::join`, `Line::leave`, `Line::wake_head`, `Line::resets`, `Lines::make_room`; `rs/moq-net/src/priority.rs` `in_group` | `Rank`, `Above`, `Join`, `Leave`, `Preempts`, `MakeRoom`, `InGroup` |
 
@@ -77,6 +77,7 @@ What the model assumes of that code:
 - Without `give_way`, or the cursor handing out an outranking group while `stuck`, `SendCreditLive.cfg` breaks `TopDelivered`; configs without a live group miss it.
 - `Cursor::best_unread` takes the best of each range's first wanted group, relying on each range ranking its run in its own order and an older group never being fresher; the model takes the best of all at once (`Best`).
 - Admission must come after the ranked read: otherwise `SendCreditMixed.cfg` breaks `NoHeadOfLine` and `Ends`.
+- A live join placed past a group takes it and every older group out of the join's coverage, as `Age` does one at a time: `TrackRun::poll_track` rechecks the placement (`Window::revision`) on each wake of the track side and re-ranks the groups in flight and the one waiting (`TrackRun::recover`). A frame that proves a measured join, in a group already in flight, wakes only that group's stream, so its placement waits for the next wake of the track side ([quest](/quest/0.22.x/frame-placed-join-rank.md)).
 
 ## Not covered
 

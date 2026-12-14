@@ -442,10 +442,15 @@ impl Budget {
 
 	/// Take `size` bytes of the budget, or `None` if that is more than remains.
 	pub(super) fn reserve(&self, size: usize) -> Option<Reservation> {
-		self.0
-			.0
-			.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(size))
-			.ok()?;
+		let remaining = &self.0.0;
+		let mut left = remaining.load(Ordering::Relaxed);
+		loop {
+			let rest = left.checked_sub(size)?;
+			match remaining.compare_exchange_weak(left, rest, Ordering::Relaxed, Ordering::Relaxed) {
+				Ok(_) => break,
+				Err(actual) => left = actual,
+			}
+		}
 		Some(Reservation {
 			budget: self.clone(),
 			size,
@@ -1438,12 +1443,23 @@ impl Producer {
 		self.done = true;
 	}
 
-	/// Abort the frame and its group with `err`, for a session tearing down a frame whose
-	/// stream failed here rather than at the peer.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	/// Abort the frame and its group with `err`.
+	#[cfg(test)]
 	pub(crate) fn abort_with(mut self, err: Error) {
 		let group = self.group.as_mut().expect("frame owns its group");
 		let _ = group.handle().abort(err);
+		self.done = true;
+	}
+
+	/// Give the frame and its group up as the transport evicted its stream here mid-frame:
+	/// lost to the cache, as [`crate::group::Handle::evict_received`] says.
+	#[cfg(feature = "async")]
+	pub(crate) fn evict(mut self) {
+		self.group
+			.as_mut()
+			.expect("frame owns its group")
+			.handle()
+			.evict_received();
 		self.done = true;
 	}
 
@@ -1682,19 +1698,24 @@ impl Consumer {
 			if matches!(res, Poll::Ready(Ok(_))) && self.read_idx >= self.size() {
 				self.resume = Resume::None;
 			}
-			let failed = match &res {
+			let (cause, evicted) = match &res {
 				Poll::Ready(Ok(_)) => return res,
-				Poll::Ready(Err(err)) => Some(err.clone()),
-				Poll::Pending => None,
+				Poll::Ready(Err(err)) => {
+					let state = self.state.read();
+					(state.outcome.failure(err), state.outcome.evicted() && !state.sparse())
+				}
+				Poll::Pending => (super::resume::Cause::Stalled, false),
 			};
-			let evicted = failed.is_some() && self.evicted();
-			let cause = failed.map_or(super::resume::Cause::Stalled, super::resume::Cause::Failed);
 			let reroute = match &mut self.resume {
 				Resume::Route(routed) => {
-					routed.recover.wants(&cause, waiter)
-						// A route that would only repeat the eviction, as one the front concluded on
-						// this copy does, leaves the frame to its flight.
-						&& !(evicted && cause.error().is_some_and(|err| routed.recover.repeats(err)))
+					// A local eviction waits on its flight like a stalled read, watching
+					// for a route change even though the copy already failed.
+					let watch = if evicted {
+						&super::resume::Cause::Stalled
+					} else {
+						&cause
+					};
+					routed.recover.wants(watch, waiter) && !(evicted && routed.recover.serves_copy())
 				}
 				_ => false,
 			};
@@ -1775,13 +1796,6 @@ impl Consumer {
 			self.state = frame.state;
 			self.source = frame.source;
 		}
-	}
-
-	/// Whether the pool evicted this frame's copy, which a flight continues only when dense:
-	/// a flight asks from the frame's ordinal, which names the frame only on a dense copy.
-	fn evicted(&self) -> bool {
-		let state = self.state.read();
-		state.outcome.evicted() && !state.sparse()
 	}
 
 	/// `Old` once the drift budget gives up on a stalled read, else `res`.

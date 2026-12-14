@@ -1,6 +1,7 @@
 import { expect, mock, test } from "bun:test";
 import * as Net from "@moq/net";
 import { type Getter, getter, Signal } from "@moq/signals";
+import { defined } from "./defined.test-util.ts";
 import type { RemoteProps } from "./remote.ts";
 
 // Stands in for a Remote, which would start a player on each path, and records what Room feeds it.
@@ -54,7 +55,7 @@ test("room restores the announce prefix and reconciles local identity changes", 
 	try {
 		await flush();
 		expect(room.out.remotes.peek().has(Net.Path.from("bob"))).toBe(true);
-		const [bob] = FakeRemote.created;
+		const bob = defined(FakeRemote.created.at(-1));
 		expect(bob.camera.peek()).toBe(Net.Path.from("room-a/bob/camera.hang"));
 		expect(bob.screen.peek()).toBeUndefined();
 		identity.set(Net.Path.from("carol"));
@@ -72,3 +73,40 @@ test("room restores the announce prefix and reconciles local identity changes", 
 		room.close();
 	}
 });
+
+for (const kind of ["camera", "screen"] as const) {
+	for (const suffix of ["", ".hang"]) {
+		for (const withdrawFirst of [true, false]) {
+			const first = Net.Path.from(`room/bob/${kind}${suffix}`);
+			const second = Net.Path.from(`room/bob/${kind}${suffix ? "" : ".hang"}`);
+			test(`announce ${first} then ${second}, withdraw ${withdrawFirst ? first : second} first`, async () => {
+				const origin = new Net.Origin.Producer();
+				const room = new Room({ origin: origin.consume(), prefix: Net.Path.from("room") });
+				try {
+					const a = origin.route(first).broadcast;
+					await flush();
+					const bob = defined(FakeRemote.created.at(-1));
+					expect(bob[kind].peek()).toBe(first);
+
+					const b = origin.route(second).broadcast;
+					await flush();
+					expect(bob[kind].peek()).toBe(first);
+
+					(withdrawFirst ? a : b).close();
+					await flush();
+					expect(bob[kind].peek()).toBe(withdrawFirst ? second : first);
+					expect(bob.closed).toBe(false);
+					expect(Object.is(room.out.remotes.peek().get(Net.Path.from("bob")), bob)).toBe(true);
+
+					(withdrawFirst ? b : a).close();
+					await flush();
+					expect(bob.closed).toBe(true);
+					expect(room.out.remotes.peek().size).toBe(0);
+				} finally {
+					room.close();
+					origin.close();
+				}
+			});
+		}
+	}
+}

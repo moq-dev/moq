@@ -557,7 +557,7 @@ be presented again, and `revoke` returns `Reconnect` as the lease's end unless
 the session closed it first, in which case it returns the session's reason.
 While the connection credential is still in the session, the relay sends a
 GOAWAY pointing back at itself and keeps serving the session on its current
-grant, in-band credentials included, as a shutdown drains it, until the client
+grant, as a shutdown drains it, until the client
 leaves or the drain deadline passes: `drain_timeout` from the revocation, or
 the deadline of a shutdown already under way. At a zero `drain_timeout` the
 session closes at once with `GoawayTimeout`, likely before the GOAWAY reaches
@@ -567,6 +567,11 @@ grant's `expires` does not cut that drain short, though a request token's grant
 still ends its request at its own `expires`. Once the connection credential has
 left the session, for example because its grant expired while in-band
 credentials kept the session open, a later `Reconnect` on it drains nothing.
+Through any drain, a reconnect's or a shutdown's, every credential but one
+that asked for the reconnect stays enforced: a narrower grant applies at once,
+one that is revoked, expires, or stops covering the session is withdrawn at
+once, the session closes once none covers it, and a verdict on an in-band token
+still attaches it.
 Revoking an in-band credential's lease with `Reconnect` withdraws only that
 credential, as any other reason does, unless it is the last credential holding
 the session, which then drains the same way. Otherwise the relay closes the

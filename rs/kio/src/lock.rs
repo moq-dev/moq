@@ -50,13 +50,14 @@ impl<T> Lock<T> {
 	pub fn new(value: T) -> Self {
 		Self {
 			inner: Arc::new(Mutex::new(value)),
-			site: order::Site::caller(),
+			site: order::Site::caller(std::any::type_name::<T>()),
 		}
 	}
 
 	/// Lock the state, blocking until it is free.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn lock(&self) -> LockGuard<'_, T> {
-		let held = order::acquire::<T>(&self.site);
+		let held = order::acquire(&self.site);
 		LockGuard {
 			inner: self.inner.lock().unwrap_or_else(PoisonError::into_inner),
 			_held: held,

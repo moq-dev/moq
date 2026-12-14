@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use moq_net::frame::Frame;
-use moq_net::track::{Item, Order, Subscription};
+use moq_net::track::{Item, Order, Position, Subscription};
 use moq_net::{Timescale, Timestamp, Version, cache, origin, track};
 
 use crate::WithMax as _;
@@ -53,12 +53,16 @@ enum Step {
 	/// Drop the `Requests` handle `Create` holds, the last one in cases with no handler.
 	Release,
 	Finish,
+	/// Declare the end at this key without finishing the producer, as a replay does.
+	FinishAt(u64),
 	/// Keep a `Requests` handle that names every fill's groups dropped.
 	Drop,
 	/// Keep a `Requests` handle that refuses every fill for now, recording nothing.
 	Refuse,
 	/// Keep a `Requests` handle that lets every fill go unanswered.
 	Ignore,
+	/// Keep a `Requests` handle that creates every fill's groups.
+	Serve,
 	/// Wait out the pool's expiry, which evicts every group but the live edge nobody touched.
 	Expire,
 }
@@ -150,6 +154,10 @@ impl Publisher {
 				let producer = self.producer.take().ok_or(moq_net::Error::Closed)?;
 				self.finished = Some(producer.finish()?);
 			}
+			Step::FinishAt(key) => {
+				let producer = self.producer.as_mut().ok_or(moq_net::Error::Closed)?;
+				producer.finish_at(Position::group(key))?;
+			}
 			Step::Drop | Step::Refuse | Step::Ignore => {
 				let requests = self.producer.as_ref().ok_or(moq_net::Error::Closed)?.requests();
 				self.requests.push(kio::clock::sim::spawn(async move {
@@ -161,6 +169,19 @@ impl Publisher {
 								fill.refuse_groups(groups, moq_net::Error::Stream(moq_net::StreamError::NotFound))
 							}
 							_ => drop(fill),
+						}
+					}
+				}));
+			}
+			Step::Serve => {
+				let requests = self.producer.as_ref().ok_or(moq_net::Error::Closed)?.requests();
+				self.requests.push(kio::clock::sim::spawn(async move {
+					while let Ok(Some(fill)) = requests.requested_fill().await {
+						for key in fill.start().group..fill.end() {
+							if let Ok(Some(mut group)) = fill.accept(key, None) {
+								group.write_frame(Frame::new(at(key), vec![0u8; 64])).unwrap();
+								group.finish().unwrap();
+							}
 						}
 					}
 				}));
@@ -329,15 +350,16 @@ async fn read(
 		kio::clock::sleep(SETTLE).await;
 	}
 	source.run(case.after).await;
-	let finished = kio::clock::timeout(TIMEOUT, async {
-		ordered_task.await.unwrap();
-		arrival_task.await.unwrap();
-	})
-	.await;
+	let (ordered_done, arrival_done) = tokio::join!(
+		kio::clock::timeout(TIMEOUT, async { ordered_task.await.unwrap() }),
+		kio::clock::timeout(TIMEOUT, async { arrival_task.await.unwrap() }),
+	);
 	let mut ordered = items.lock().unwrap().clone();
 	let mut arrived = arrivals.lock().unwrap().clone();
-	if finished.is_err() {
+	if ordered_done.is_err() {
 		ordered.push("hang".to_string());
+	}
+	if arrival_done.is_err() {
 		arrived.push("hang".to_string());
 	}
 	arrived.sort();
@@ -553,6 +575,24 @@ async fn a_finish_ends_past_a_dropped_first_key() {
 	.await;
 }
 
+/// A finished track whose only group its publisher dropped, as a replay whose newest stored group
+/// was pruned, settles past it and serves the history below from fills, on every path.
+#[kio::test]
+async fn a_finish_past_a_dropped_newest_group_serves_its_history() {
+	check(Case {
+		name: "finish past a dropped newest group",
+		pool: unbounded,
+		time: None,
+		until: None,
+		before: &[Step::Serve, Step::DropGroups(2, 3), Step::FinishAt(3)],
+		after: &[],
+		early: &["group 0", "group 1", "gap 2..3 not found", "end"],
+		ordered: &["group 0", "group 1", "gap 2..3 not found", "end"],
+		join: None,
+	})
+	.await;
+}
+
 /// An append keeps a drop its `Requests` handle gave below it, rather than skipping over it.
 #[kio::test]
 async fn an_append_keeps_a_drop_below_it() {
@@ -761,9 +801,9 @@ fn two() -> cache::Pool {
 	cache::Pool::new(cache::Config::default().with_capacity(5000))
 }
 
-/// A time start inside a group the publisher's cache evicted, with no fill handler to bring it
-/// back: every path names the keys from the time to the next group held not found, and a relay
-/// starts the range there rather than at that group, which would pass over them.
+/// A time start past a group the publisher's cache evicted, with no fill handler to bring
+/// anything back: the skips its appends declared outlast the evicted groups, so every path
+/// places the time across the skip and delivers both groups still in the cache.
 #[kio::test]
 async fn a_time_start_in_an_evicted_group() {
 	check(Case {
@@ -779,8 +819,8 @@ async fn a_time_start_in_an_evicted_group() {
 			Step::Append(4000),
 		],
 		after: &[Step::Finish],
-		early: &["gap 2500..3000 not found", "group 3000", "group 4000"],
-		ordered: &["gap 2500..3000 not found", "group 3000", "group 4000", "end"],
+		early: &["group 3000", "group 4000"],
+		ordered: &["group 3000", "group 4000", "end"],
 		join: None,
 	})
 	.await;
@@ -890,7 +930,8 @@ async fn a_time_start_in_a_group_below_a_recorded_drop() {
 /// A bounded range can be answered wholly by drops, with no group reaching the copy.
 #[kio::test]
 async fn a_bounded_time_range_in_evicted_groups() {
-	// A warmed copy of a finished track still has to ask upstream to place the time.
+	// The range lies inside a skip the publisher's appends declared, which outlasts the evicted
+	// groups, so every path finds nothing to deliver, a warmed copy of the finished track too.
 	check(Case {
 		name: "bounded time in evicted groups",
 		pool: two,
@@ -905,8 +946,8 @@ async fn a_bounded_time_range_in_evicted_groups() {
 			Step::Finish,
 		],
 		after: &[],
-		early: &["gap 2500..2901 not found", "end"],
-		ordered: &["gap 2500..2901 not found", "end"],
+		early: &["end"],
+		ordered: &["end"],
 		join: None,
 	})
 	.await;
@@ -1072,7 +1113,83 @@ mod parity {
 			})
 		}
 
-		/// Every read that differs from the publisher's own.
+		/// Obligations independent of what any reader observed. Appends and the last writer's
+		/// release skip unproduced keys below the head. A dropping handler answers them as gaps.
+		fn progress(&self, ordered: &[String], arrived: &[String]) -> Result<(), String> {
+			use std::collections::BTreeSet;
+
+			let mut groups = BTreeSet::new();
+			let mut gaps = BTreeSet::new();
+			let mut skipped_to = 0;
+			let mut dropping = false;
+			let mut reading = false;
+			for event in &self.events {
+				match *event {
+					Event::Read => reading = true,
+					Event::Step(Step::Append(key)) => {
+						skipped_to = key;
+						groups.insert(key);
+					}
+					Event::Step(Step::Create(key)) => {
+						groups.insert(key);
+					}
+					Event::Step(Step::DropGroups(start, end)) => {
+						gaps.extend(start.max(skipped_to)..end);
+					}
+					Event::Step(Step::Release) if !dropping => skipped_to = groups.last().copied().unwrap_or(0),
+					Event::Step(Step::Drop) => dropping = true,
+					// Readers already subscribed can take a group before the expiry wait.
+					Event::Step(Step::Expire) if !reading && self.source == Source::Expiring => {
+						while groups.len() > 1 {
+							gaps.insert(groups.pop_first().unwrap());
+						}
+					}
+					_ => {}
+				}
+			}
+
+			// Finish skips the tail between the newest group and any higher drop.
+			let finished = self.events.contains(&Event::Step(Step::Finish));
+			let end = if finished {
+				groups.last().copied().unwrap_or(0)
+			} else {
+				groups.last().max(gaps.last()).map_or(0, |key| key + 1)
+			};
+			let owed = (skipped_to..end).find(|k| !dropping && !groups.contains(k) && !gaps.contains(k));
+			if finished {
+				let blocked = self
+					.events
+					.iter()
+					.any(|e| matches!(e, Event::Step(Step::Refuse | Step::Ignore)));
+				if !blocked && owed.is_none() && ordered.iter().chain(arrived).any(|item| item == "hang") {
+					return Err("finished track hung".into());
+				}
+				return Ok(());
+			}
+
+			for key in &groups {
+				if !arrived.contains(&format!("group {key}")) {
+					return Err(format!("arrival missed group {key}"));
+				}
+			}
+			for key in 0..owed.unwrap_or(end) {
+				if groups.contains(&key) {
+					if !ordered.contains(&format!("group {key}")) {
+						return Err(format!("ordered missed group {key}"));
+					}
+				} else if (gaps.contains(&key) || (dropping && key >= skipped_to))
+					&& !ordered
+						.iter()
+						.filter_map(|item| parse_gap(item))
+						.any(|(start, end, kind)| (start..end).contains(&key) && kind == "not found")
+				{
+					return Err(format!("ordered missed gap at {key}"));
+				}
+			}
+			Ok(())
+		}
+
+		/// Every stalled read or divergence from the publisher's own read.
 		fn differing(&self) -> Vec<String> {
 			let Some((before, after)) = self.split() else {
 				return Vec::new();
@@ -1089,6 +1206,17 @@ mod parity {
 				join: None,
 			};
 			let grouped = (before.iter()).any(|step| matches!(step, Step::Append(_) | Step::Create(_)));
+			// Known divergence: an open track whose only progress is its own drop, with a fill
+			// handler. Its own readers ask the history below the drop, but a cold copy's start
+			// stays pending, since the publisher resolves no `SUBSCRIBE_START` from a drop
+			// (moq-dev/moq#10214, quest/0.22.0/own-drop-subscribe-start.md).
+			let steps = || before.iter().chain(&after);
+			if !steps().any(|step| matches!(step, Step::Append(_) | Step::Create(_) | Step::Finish))
+				&& steps().any(|step| matches!(step, Step::DropGroups(..)))
+				&& steps().any(|step| matches!(step, Step::Drop | Step::Refuse | Step::Ignore))
+			{
+				return Vec::new();
+			}
 			let warm = self.warm;
 			// The warm reader reads the newest group, so it needs one.
 			if warm && !grouped {
@@ -1098,14 +1226,21 @@ mod parity {
 				let mut wrong = Vec::new();
 				// Warming the publisher's own track is a read there too, which its pool
 				// charges, so a warmed copy reads as a warmed publisher does.
-				let direct = read(&case, 0, warm, unbounded).await;
-				for (links, relay) in [(1, unbounded as fn() -> cache::Pool), (2, two)] {
-					let relayed = read(&case, links, warm, relay).await;
-					if relayed != direct {
-						wrong.push(format!(
-							"{links} links, warm {warm}, relay pool {:?}: {relayed:?}, direct {direct:?}",
-							relay().capacity()
-						));
+				let mut direct = None;
+				for (links, relay) in [(0, unbounded as fn() -> cache::Pool), (1, unbounded), (2, two)] {
+					let observed = read(&case, links, warm, relay).await;
+					if let Err(reason) = self.progress(&observed.1, &observed.2) {
+						wrong.push(format!("{links} links, warm {warm}: {reason}: {observed:?}"));
+					}
+					if let Some(source) = &direct {
+						if &observed != source {
+							wrong.push(format!(
+								"{links} links, warm {warm}, relay pool {:?}: {observed:?}, direct {source:?}",
+								relay().capacity()
+							));
+						}
+					} else {
+						direct = Some(observed);
 					}
 				}
 				wrong

@@ -117,6 +117,7 @@ struct Acking(std::sync::Arc<std::sync::Mutex<AckingState>>);
 
 #[derive(Default)]
 struct AckingState {
+	report: Option<Box<dyn FnMut(u64, u64) + Send + Sync>>,
 	written: u64,
 	sent: u64,
 	acked: u64,
@@ -181,6 +182,14 @@ impl crate::transport::poll::SendStream for Acking {
 				state.waits += 1;
 				Poll::Pending
 			}
+		}
+	}
+
+	fn observe_acks(&self, offset: &u64, mut report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
+		let mut state = self.0.lock().unwrap();
+		if state.sent > state.acked {
+			report(offset.saturating_sub(state.sent), offset.saturating_sub(state.acked));
+			state.report = Some(report);
 		}
 	}
 
@@ -328,6 +337,25 @@ fn egress_bills_acknowledged_payload() {
 	writer.abort(&Error::Stream(StreamError::Cancel));
 	stream.ack(u64::MAX);
 	assert_eq!(billed(&registry), (300, 3));
+}
+
+/// A late ACK proves the first frame and only part of the second. The reset
+/// discards queued data, and losing the remaining packets never bills them.
+#[test]
+fn reset_bills_only_proven_delivery() {
+	let stream = Acking::default();
+	let (mut writer, registry) = billing(&stream);
+	write_frame(&mut writer, 100, 100);
+	write_frame(&mut writer, 100, 100);
+	stream.send(1 + 102 + 2 + 80);
+	writer.abort(&Error::Stream(StreamError::Cancel));
+	assert_eq!(billed(&registry), (0, 0));
+	let mut report = stream.0.lock().unwrap().report.take().unwrap();
+	report(20, 60);
+	assert_eq!(billed(&registry), (140, 1));
+	report(20, 60);
+	drop(report);
+	assert_eq!(billed(&registry), (140, 1));
 }
 
 /// The groups `registry` billed.

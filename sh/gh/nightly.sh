@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Keep benchmark builds together while unrelated Nightly workloads run independently.
+# Keep benchmark builds together while unrelated weekly workloads run independently.
 set -euo pipefail
 
 usage='usage: just gh nightly rust-test|rust-test-apps|rust-bench|rust-session|rust-track|rust-shared|rust-relay|rust-extra|rust-standalone|rust-uring|js|bindings'
@@ -21,7 +21,7 @@ case "$1" in
 esac
 
 # BENCH_BASE pairs every Rust benchmark with its build at that revision, timed on the same
-# machine; `previous-nightly` is the commit of the latest other scheduled Nightly on main.
+# machine; `previous-nightly` is the commit of the last scheduled run of this group on main.
 base=
 if [[ -n ${BENCH_BASE:-} ]]; then
     if [[ $report != rust ]]; then
@@ -32,7 +32,7 @@ if [[ -n ${BENCH_BASE:-} ]]; then
         BENCH_BASE=$(bash "$(dirname "${BASH_SOURCE[0]}")/previous-nightly.sh") || exit 1
     fi
     if [[ ${GITHUB_ACTIONS:-} == true ]]; then
-        # Nightly builds and runs the base in a job holding `id-token: write`, whose OIDC token
+        # Weekly builds and runs the base in a job holding `id-token: write`, whose OIDC token
         # Kixel Quest's cache exchanges trust for a protected-`main` run, so only main's reviewed
         # history may run there. Its full checkout already holds that history, so the base
         # resolves without a fetch, which a crafted refspec could aim at origin/main itself.
@@ -159,14 +159,14 @@ case "$1" in
             --bench backing --bench claims --bench group --bench tracks --bench demand --bench tail --bench publisher \
             --bench priority --bench schedule --bench stats --bench prefixes --bench refresh \
             --bench bandwidth --bench retirement --bench auth --bench memory --bench path --bench canonical \
-            --bench edges --bench standby
+            --bench edges --bench standby --bench fill
         swole kio -p kio --bench tasks --bench task_capacity --bench waiter --bench channel --bench contended
         ;;
     rust-session)
         swole net-session -p moq-net --features moq-net/_fuzz --bench session
         ;;
     rust-track)
-        swole net-track -p moq-net --features moq-net/_fuzz --bench track
+        swole net-track -p moq-net --features moq-net/_fuzz --bench track --bench contended
         ;;
     rust-shared)
         # One invocation unifies this release build instead of rebuilding shared crates
@@ -190,8 +190,8 @@ case "$1" in
             -p kuic -p kuic-sock -p moq-tokio -p moq-transcode -p moq-hls -p moq-video \
             --features moq-json/bench,kuic/_fuzz,moq-video/openh264 \
             --bench protect --bench codec --bench table --bench allocations --bench window \
-            --bench producer --bench play_buffer --bench jitter --bench sync --bench decode_clock --bench ts_programs --bench ts_video \
-            --bench admission --bench bus --bench batches --bench parameter_sets --bench sent_packets --bench demux --bench receive_bursts --bench ladder --bench fanout --bench include \
+            --bench producer --bench archive_consumer --bench play_buffer --bench jitter --bench sync --bench decode_clock --bench ts_programs --bench ts_video \
+            --bench admission --bench bus --bench batches --bench parameter_sets --bench sent_packets --bench demux --bench receive_bursts --bench ladder --bench fanout --bench tokio_connect --bench include \
             --bench crypto --bench frames --bench mux --bench dos \
             --bench openh264
         swole audio-capture -p moq-audio --features capture --bench capture
@@ -219,7 +219,7 @@ case "$1" in
         done
         ;;
     js)
-        for benchmark in broadcasts requests fills fill-probe forward reader frames drift ledger bandwidth replay varint lite-varint track resume priority subscribe-drop window-drop publisher-update refresh observed compression datagrams routed-claims watches timed-joins; do
+        for benchmark in broadcasts requests fills fill-probe forward reader frames drift ledger bandwidth replay varint lite-varint track resume priority subscribe-drop window-drop publisher-update refresh observed compression datagrams routed-claims consume-claims watches timed-joins; do
             javascript "$benchmark" just js bench "$benchmark"
         done
         javascript catalog just js catalog-bench
@@ -240,7 +240,7 @@ case "$1" in
         ;;
     # The binding benchmark's runners at a token budget, so they keep working at this
     # commit; rust2's `just bench-ffi` measures them at its pinned moq revision. Swift
-    # runs on macOS in the Platform workflow.
+    # runs on macOS in a separate Weekly job.
     bindings)
         export MOQ_BENCH_SECONDS=0.05
         MOQ_BENCH_DIR=${BENCH_RESULTS:-$(git rev-parse --show-toplevel)/target/bench/nightly/bindings}

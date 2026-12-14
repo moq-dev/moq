@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `KIO_DENY_HOST_WALL=1` exits a test process that reads `clock::wall()` (or a host `Clock` capture's `wall()`) or `clock::origin()` from the running host clock, as `KIO_DENY_HOST_TIMERS=1` does for timers; `clock::host_time()` opts out of both, with or without the `runtime` feature.
 - `Deadlines::with_wall(now, wall)` makes a queue with its own wall time: entered, `clock::wall()` moves with the instants it is handed, `clock::origin()` is `(now, wall)`, and `Clock::current()` captures the queue, with no runtime or installed `Manual`.
 
+### Changed
+
+- `clock::sim` reads `KIO_SIM_SCHEDULE` and `KIO_SIM_PROBE` once per process instead of on every run, so a benchmark timing whole simulated runs counts no environment lookup.
+
 ## [0.7.0](https://github.com/moq-dev/moq/compare/kio-v0.6.4...kio-v0.7.0) - 2026-11-30
 
 A breaking release: [MIGRATE.md](MIGRATE.md) lists every change that breaks 0.6.4 code, including the `async` feature gate, the wanted rename, and the thread-scoped `Hold`.

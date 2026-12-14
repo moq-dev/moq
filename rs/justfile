@@ -312,6 +312,7 @@ features *shards:
                 run env RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked --workspace --all-features --no-deps
                 ;;
             test)
+                run just rs test-plugins
                 run bash sh/rs/nextest.sh cargo nextest run --locked --workspace --all-targets --all-features
                 ;;
         esac
@@ -537,6 +538,8 @@ quic-sim:
     bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only --no-capture -E 'test(/^tests::scream::/)'
     # Forward delay against RTT as a queue-growth signal, deterministic in the simulation.
     bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only --no-capture -E 'test(/^tests::receive_ts::/)'
+    # A trunk through a 5 s outage of either or both directions, short-queued and bufferbloated, graded on the relay matrix's `moq export ts --delay`s: when the path back is heard, what missed each delay, the backlog delivered, and the smoothed RTT after.
+    bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only --no-capture -E 'test(=tests::outage::measure)'
     # Adaptive ACK_FREQUENCY against the sender without it, over bufferbloated paths of 1 to 16 BDPs and 10 to 200 ms RTTs: ACK packets, frame delay, and bulk transfer time. The single runs are Callgrind's entry points.
     RUST_LOG=info bash sh/rs/nextest.sh cargo nextest run --locked --release -p kuic --lib --run-ignored only --no-capture -E 'test(/^tests::ack_frequency::(sweep|once_)/)'
     # A hundred bulk transfers on one relay connection, past its live-edge budget: the highest-priority ones arrive losslessly. The merge gate runs three.

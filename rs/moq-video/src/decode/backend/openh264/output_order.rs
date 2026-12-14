@@ -32,7 +32,7 @@
 //! An SPS that allows reordering, or that this cannot read, passes unchanged.
 
 use bytes::Bytes;
-use moq_mux::codec::annexb;
+use moq_mux::codec::{BitWriter, annexb};
 
 /// `nal_unit_type` of a sequence parameter set.
 const SPS: u8 = 7;
@@ -258,45 +258,22 @@ fn main_as_high(rbsp: &[u8]) -> Option<Vec<u8>> {
 
 	let mut out = BitWriter::default();
 	for at in 0..id_end {
-		out.push(bit(at));
+		out.push(bit(at) != 0);
 	}
 	// chroma_format_idc = 1 (ue 010), bit_depth_luma_minus8 = 0 (ue 1),
 	// bit_depth_chroma_minus8 = 0 (ue 1), qpprime_y_zero_transform_bypass_flag
 	// = 0, seq_scaling_matrix_present_flag = 0.
 	for high in [0, 1, 0, 1, 1, 0, 0] {
-		out.push(high);
+		out.push(high != 0);
 	}
 	for at in id_end..stop {
-		out.push(bit(at));
+		out.push(bit(at) != 0);
 	}
 	// rbsp_trailing_bits: the stop bit, then zeros to the byte.
-	out.push(1);
+	out.push(true);
 	let mut bytes = out.finish();
 	bytes[0] = SCALABLE_BASELINE;
 	Some(bytes)
-}
-
-/// Writes bits most significant first, padding the last byte with zeros.
-#[derive(Default)]
-struct BitWriter {
-	bytes: Vec<u8>,
-	len: usize,
-}
-
-impl BitWriter {
-	fn push(&mut self, bit: u8) {
-		if self.len.is_multiple_of(8) {
-			self.bytes.push(0);
-		}
-		if bit != 0 {
-			*self.bytes.last_mut().expect("pushed above") |= 0x80 >> (self.len % 8);
-		}
-		self.len += 1;
-	}
-
-	fn finish(self) -> Vec<u8> {
-		self.bytes
-	}
 }
 
 #[cfg(test)]

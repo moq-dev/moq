@@ -210,7 +210,7 @@ use crate::{Path, Prefix, Prefixes, Timestamp, clock::Instant, util::SendCell};
 mod outcomes;
 mod routes;
 mod timeliness;
-pub use outcomes::{Failure, Failures, RefusalKind, Refusals};
+pub use outcomes::{Endpoint, Failure, Failures, Outcome, Outcomes, RefusalKind, Refusals};
 use outcomes::{FailureCounters, RefusalCounters};
 use routes::RouteCounters;
 pub use routes::{RouteClose, RouteCloses, RouteRefusal, RouteRefusals, Routes, Withdrawal, Withdrawals};
@@ -1274,6 +1274,7 @@ struct Shared {
 	/// Completed entries folded by tier before pruning. Lock before either map
 	/// so a snapshot sees each entry either here or live, never both or neither.
 	retired: Lock<Snapshot>,
+	outcomes: outcomes::Listeners,
 	entries: Lock<HashMap<Path, Arc<BroadcastEntry>>>,
 	/// Connected-session gauges keyed by `(tier, (root, label))`. Independent of any
 	/// broadcast; surfaced on the per-tier session tracks and in the totals and
@@ -1336,6 +1337,7 @@ impl Registry {
 			tracks,
 			shared: Some(Arc::new(Shared {
 				retired: Lock::default(),
+				outcomes: Default::default(),
 				entries: Lock::default(),
 				sessions: Default::default(),
 				wire: Lock::default(),
@@ -1605,15 +1607,24 @@ pub struct Handle {
 pub struct Refusal {
 	/// The session's resolved stats label.
 	pub label: Path,
+	/// Dialed endpoint, when provided by the embedder.
+	pub endpoint: Option<Endpoint>,
 	/// Why it was refused.
 	pub reason: RefusalKind,
 }
 
 impl Refusal {
+	/// Attach the credential-free endpoint to publish in outcome records.
+	pub fn with_endpoint(mut self, endpoint: Endpoint) -> Self {
+		self.endpoint = Some(endpoint);
+		self
+	}
+
 	/// A session under `label`, refused for `reason`.
 	pub fn new(label: impl Into<Path>, reason: RefusalKind) -> Self {
 		Self {
 			label: label.into(),
+			endpoint: None,
 			reason,
 		}
 	}
@@ -1626,16 +1637,28 @@ impl Refusal {
 pub struct SessionInfo {
 	/// The session's resolved stats label.
 	pub label: Path,
+	/// Admission time on the monotonic clock, used for abnormal-end durations.
+	pub started: Instant,
+	/// Dialed endpoint, absent on a logical link spanning multiple dials.
+	pub endpoint: Option<Endpoint>,
 	/// The origin root the session is scoped to, empty (the default) for none.
 	/// Fixed for the session's life: a [`Session::retag`] keeps it.
 	pub root: Path,
 }
 
 impl SessionInfo {
+	/// Attach the credential-free endpoint to publish in outcome records.
+	pub fn with_endpoint(mut self, endpoint: Endpoint) -> Self {
+		self.endpoint = Some(endpoint);
+		self
+	}
+
 	/// A session under `label`, without a root.
 	pub fn new(label: impl Into<Path>) -> Self {
 		Self {
 			label: label.into(),
+			endpoint: None,
+			started: Instant::now(),
 			root: Path::empty(),
 		}
 	}
@@ -1655,6 +1678,11 @@ impl Handle {
 				.sessions_refused
 				.counter(refusal.reason)
 				.fetch_add(1, Ordering::Relaxed);
+			self.stats.emit(&refusal.label, |at| Outcome::Refused {
+				at,
+				reason: refusal.reason,
+				endpoint: refusal.endpoint,
+			});
 		}
 	}
 
@@ -1676,7 +1704,12 @@ impl Handle {
 	}
 
 	fn context(&self, info: SessionInfo, context: Context) -> Session {
-		let SessionInfo { label, root } = info;
+		let SessionInfo {
+			label,
+			root,
+			endpoint,
+			started,
+		} = info;
 		let presence = self.stats.session_counters(&self.tier, &root, &label);
 		if let Some(presence) = &presence {
 			match context {
@@ -1702,6 +1735,8 @@ impl Handle {
 		Session {
 			inner: Some(SendCell::new(Arc::new(SessionInner {
 				registry: self.stats.clone(),
+				endpoint,
+				started,
 				root,
 				connected: matches!(context, Context::Session),
 				current: Mutex::new(Current {
@@ -1875,6 +1910,8 @@ pub(crate) enum Cap {
 struct SessionInner {
 	/// Requests meter traffic but never open or close connected-session presence.
 	connected: bool,
+	endpoint: Option<Endpoint>,
+	started: Instant,
 	registry: Registry,
 	/// The origin root the session is scoped to; a retag keeps it.
 	root: Path,
@@ -2348,6 +2385,12 @@ impl Drop for SessionInner {
 			if let Some(kind) = current.failure {
 				// Read failures before ended; this release also publishes its matching end.
 				presence.sessions_failed.counter(kind).fetch_add(1, Ordering::Release);
+				self.registry.emit(&current.label, |at| Outcome::Failed {
+					at,
+					reason: kind,
+					endpoint: self.endpoint.clone(),
+					duration_ms: self.started.elapsed().as_millis() as u64,
+				});
 			}
 		}
 	}
@@ -2681,6 +2724,19 @@ impl Delivery {
 		self.through = through;
 		self.meter.frames(frames);
 		self.meter.delivered(bytes);
+	}
+
+	/// Keep only frame boundaries covering transmitted data. A partially sent frame
+	/// keeps its original end so its last transmitted byte cannot complete it.
+	pub(crate) fn after_reset(&mut self, sent: u64, acked: u64) {
+		self.transmit(sent);
+		self.deliver(acked.min(sent));
+		while self.frames.back().is_some_and(|&(start, ..)| start >= sent) {
+			self.frames.pop_back();
+		}
+		if self.frames.capacity() > self.frames.len() * 2 {
+			self.frames.shrink_to_fit();
+		}
 	}
 
 	/// Whether stream offset `written` falls strictly within a waiting frame's payload.

@@ -70,25 +70,27 @@ impl Session {
 		options: SendOptions<'_, Group>,
 		preempt: u32,
 	) -> Poll<Result<SendStream, Error>> {
-		let SendStream(Sender::Own(stream)) = ready!(self.poll_open_uni(open, waiter, options))? else {
-			unreachable!("a stream is listed only here");
-		};
-		let listed = Arc::new(Listed {
-			state: Mutex::new(ListedState {
-				stream,
-				group: options.group.map(|group| group.rank.clone()),
-				priority: options.priority,
-				preempt,
-				preempted: false,
-				waiters: Default::default(),
-			}),
-		});
-		let key = self.opens.list(&listed);
-		Poll::Ready(Ok(SendStream(Sender::Listed(Listing {
-			listed,
-			lines: self.opens.clone(),
-			key: Some(key),
-		}))))
+		open.poll(&self.opens, Dir::Uni, waiter, &options, |waiter| {
+			let SendStream(Sender::Own(stream)) = ready!(self.inner.session.poll_open_uni(waiter, options))? else {
+				unreachable!("a stream is listed only here");
+			};
+			let listed = Arc::new(Listed {
+				state: Mutex::new(ListedState {
+					stream,
+					group: options.group.map(|group| group.rank.clone()),
+					priority: options.priority,
+					preempt,
+					status: Status::Open,
+					waiters: Default::default(),
+				}),
+			});
+			let key = self.opens.list(&listed);
+			Poll::Ready(Ok(SendStream(Sender::Listed(Listing {
+				listed,
+				lines: self.opens.clone(),
+				key: Some(key),
+			}))))
+		})
 	}
 
 	/// The session's open group streams, the lowest ranked first.
@@ -197,11 +199,19 @@ impl Shared<dyn ErasedSession> {
 	/// half the `connection` window.
 	fn reserve(&self, charge: u64, connection: u64) -> bool {
 		let cap = connection / 2;
-		self.paused
-			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |paused| {
-				paused.checked_add(charge).filter(|total| *total <= cap)
-			})
-			.is_ok()
+		let mut paused = self.paused.load(Ordering::Acquire);
+		loop {
+			let Some(total) = paused.checked_add(charge).filter(|total| *total <= cap) else {
+				return false;
+			};
+			match self
+				.paused
+				.compare_exchange_weak(paused, total, Ordering::AcqRel, Ordering::Acquire)
+			{
+				Ok(_) => return true,
+				Err(actual) => paused = actual,
+			}
+		}
 	}
 }
 
@@ -461,7 +471,9 @@ impl SendStream {
 					if let Some(err) = state.preempted() {
 						return Err(err);
 					}
-					f(&mut state.stream)
+					let result = f(&mut state.stream);
+					state.status = Status::Ended;
+					result
 				};
 				listing.unlist();
 				Ok(res)
@@ -493,7 +505,7 @@ impl SendStream {
 	pub(crate) fn preempted(&self) -> bool {
 		match &self.0 {
 			Sender::Own(_) => false,
-			Sender::Listed(listing) => listing.listed.lock().preempted,
+			Sender::Listed(listing) => listing.listed.lock().status == Status::Preempted,
 		}
 	}
 
@@ -502,6 +514,7 @@ impl SendStream {
 	fn poll_writing(
 		&mut self,
 		waiter: &kio::Waiter,
+		final_size: Option<usize>,
 		f: impl FnOnce(&mut dyn ErasedSend) -> Poll<Result<usize, Error>>,
 	) -> Poll<Result<usize, Error>> {
 		match &mut self.0 {
@@ -514,6 +527,10 @@ impl SendStream {
 				let res = f(state.stream.stream.as_mut());
 				if res.is_pending() {
 					state.waiters.register(waiter);
+				} else if matches!(res, Poll::Ready(Ok(n)) if Some(n) == final_size) {
+					state.status = Status::Ended;
+					drop(state);
+					listing.unlist();
 				}
 				res
 			}
@@ -533,16 +550,23 @@ struct ListedState {
 	priority: i64,
 	/// The stream code a reset to make room uses.
 	preempt: u32,
-	/// Whether the session reset the stream to make room, so its writer fails.
-	preempted: bool,
+	/// A scheduler snapshot may outlive the stream's membership in the list.
+	status: Status,
 	/// The writer's waits, woken once the stream is preempted.
 	waiters: kio::WaiterList,
+}
+
+#[derive(PartialEq)]
+enum Status {
+	Open,
+	Ended,
+	Preempted,
 }
 
 impl ListedState {
 	/// The writer's error once the session reset the stream to make room.
 	fn preempted(&self) -> Option<Error> {
-		self.preempted.then(|| Error::new(Preempted(self.preempt)))
+		(self.status == Status::Preempted).then(|| Error::new(Preempted(self.preempt)))
 	}
 }
 
@@ -585,15 +609,17 @@ impl Listed {
 
 	/// Reset the stream to make room, failing its writer with the reset's code, still delivering
 	/// what it [held](SendStream::hold).
-	pub(super) fn preempt(&self) {
+	pub(super) fn preempt(&self) -> bool {
 		let mut state = self.lock();
-		if state.preempted {
-			return;
+		// The scheduler may have snapshotted this stream just before it left the list.
+		if state.status != Status::Open {
+			return false;
 		}
-		state.preempted = true;
+		state.status = Status::Preempted;
 		let code = state.preempt;
 		state.stream.reset(code);
 		state.waiters.wake();
+		true
 	}
 }
 
@@ -874,6 +900,7 @@ trait ErasedGroup: Send + Sync {
 trait ErasedSend: Send + Sync {
 	fn poll_write(&mut self, waiter: &kio::Waiter, buf: &[u8]) -> Poll<Result<usize, Error>>;
 	fn poll_write_buf(&mut self, waiter: &kio::Waiter, buf: &mut dyn Buf) -> Poll<Result<usize, Error>>;
+	fn poll_write_buf_fin(&mut self, waiter: &kio::Waiter, buf: &mut dyn Buf) -> Poll<Result<usize, Error>>;
 	fn set_priority(&mut self, priority: i64);
 	fn set_group(&mut self, group: &Group);
 	fn finish(&mut self) -> Result<(), Error>;
@@ -882,6 +909,7 @@ trait ErasedSend: Send + Sync {
 	fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<(), Error>>;
 	fn offset(&self) -> Offset;
 	fn poll_acked(&self, waiter: &kio::Waiter, offset: &Offset) -> Poll<Result<(), Error>>;
+	fn observe_acks(&self, offset: &Offset, report: Box<dyn FnMut(u64, u64) + Send + Sync>);
 	fn unsent(&self, offset: &Offset) -> u64;
 }
 
@@ -1048,6 +1076,11 @@ impl<T: poll::SendStream<Group: Send + Sync, Offset: Send + Sync> + Send + Sync>
 		poll::SendStream::poll_write_buf(self, waiter, &mut buf).map_err(Error::new)
 	}
 
+	fn poll_write_buf_fin(&mut self, waiter: &kio::Waiter, mut buf: &mut dyn Buf) -> Poll<Result<usize, Error>> {
+		// `&mut dyn Buf` forwards `copy_to_bytes`, so a `Bytes` source stays zero-copy.
+		poll::SendStream::poll_write_buf_fin(self, waiter, &mut buf).map_err(Error::new)
+	}
+
 	fn set_priority(&mut self, priority: i64) {
 		poll::SendStream::set_priority(self, priority)
 	}
@@ -1083,6 +1116,10 @@ impl<T: poll::SendStream<Group: Send + Sync, Offset: Send + Sync> + Send + Sync>
 
 	fn poll_acked(&self, waiter: &kio::Waiter, offset: &Offset) -> Poll<Result<(), Error>> {
 		poll::SendStream::poll_acked(self, waiter, own_offset::<T>(offset)).map_err(Error::new)
+	}
+
+	fn observe_acks(&self, offset: &Offset, report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
+		poll::SendStream::observe_acks(self, own_offset::<T>(offset), report)
 	}
 
 	fn unsent(&self, offset: &Offset) -> u64 {
@@ -1347,16 +1384,26 @@ impl poll::SendStream for SendStream {
 		self.read(|held| held.stream.poll_acked(waiter, offset))
 	}
 
+	fn observe_acks(&self, offset: &Offset, report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
+		self.read(|held| held.stream.observe_acks(offset, report))
+	}
+
 	fn unsent(&self, offset: &Offset) -> u64 {
 		self.read(|held| held.stream.unsent(offset))
 	}
 
 	fn poll_write(&mut self, waiter: &kio::Waiter, buf: &[u8]) -> Poll<Result<usize, Error>> {
-		self.poll_writing(waiter, |stream| stream.poll_write(waiter, buf))
+		self.poll_writing(waiter, None, |stream| stream.poll_write(waiter, buf))
 	}
 
 	fn poll_write_buf<B: Buf>(&mut self, waiter: &kio::Waiter, buf: &mut B) -> Poll<Result<usize, Error>> {
-		self.poll_writing(waiter, |stream| stream.poll_write_buf(waiter, buf))
+		self.poll_writing(waiter, None, |stream| stream.poll_write_buf(waiter, buf))
+	}
+
+	fn poll_write_buf_fin<B: Buf>(&mut self, waiter: &kio::Waiter, buf: &mut B) -> Poll<Result<usize, Error>> {
+		self.poll_writing(waiter, Some(buf.remaining()), |stream| {
+			stream.poll_write_buf_fin(waiter, buf)
+		})
 	}
 
 	fn set_priority(&mut self, priority: i64) {

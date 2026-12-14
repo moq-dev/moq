@@ -1775,9 +1775,9 @@ run_finish_gst() {
     window=$((${TIMEOUT%.*} * 2))
     [[ "$TIMEOUT" != *.* ]] || window=$((window + 2))
     deadline=$((SECONDS + window))
-    # A finished track's last group ages out its max delay after it ends, so moqsrc's 1 s default
-    # drops the tail whenever gst-launch takes longer than that to start. Like the other finish
-    # readers it grants the whole read phase: how late it joins is not the delivery under test.
+    # The newest group never ages, so the tail survives however late gst-launch starts. It still
+    # grants the whole read phase as its max delay, so the cell tests delivery rather than its
+    # budget.
     # moqsrc reports a rendition it could not subscribe or read only to its GStreamer debug
     # category, and its subscriptions only at debug, so both go to the log a failure prints.
     GST_PLUGIN_PATH_1_0="$GST_PLUGIN_DIR" GST_REGISTRY_1_0="$HARNESS_RUN/gst-run-registry.bin" \

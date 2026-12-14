@@ -279,6 +279,67 @@ fn plain_reset_keeps_its_acked_len() {
 	assert_eq!(acked(&mut pair, client_ch, s, header), Ok(true));
 }
 
+/// Release drops the payload, but proof can still arrive for packets already in flight.
+#[test]
+fn reset_observes_only_acknowledged_transmissions() {
+	for lost in [false, true] {
+		let mut pair = pair(true);
+		let (ch, server) = pair.connect();
+		let id = open(&mut pair, ch, server);
+		pair.client_send(ch, id).write(&mut &b"sent"[..]).unwrap();
+		if lost {
+			lose_client_packets(&mut pair);
+		} else {
+			pair.client.drive(pair.time, pair.server.addr);
+		}
+		let mut stream = pair.client_send(ch, id);
+		stream.write(&mut &b"queued"[..]).unwrap();
+		let end = stream.offset();
+		let reports = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+		let seen = reports.clone();
+		stream.observe_acks(
+			end,
+			Box::new(move |unsent, unacked| seen.lock().unwrap().push((unsent, unacked))),
+		);
+		stream.reset(VarInt(42)).unwrap();
+		stream.release();
+		assert_eq!(*reports.lock().unwrap(), [(6, 10)]);
+		pair.drive();
+		assert_eq!(pair.client_streams(ch).send_streams(), 0);
+		assert_eq!(std::sync::Arc::strong_count(&reports), 1);
+		let expected = if lost { vec![(6, 10)] } else { vec![(6, 10), (6, 6)] };
+		assert_eq!(*reports.lock().unwrap(), expected);
+	}
+}
+
+/// Recycling send credit with resets cannot grow the observer list indefinitely.
+#[test]
+fn reset_observation_shares_one_window_across_streams() {
+	let mut pair = pair(true);
+	let (ch, _) = pair.connect();
+	pair.client_conn_mut(ch).set_send_window(1024);
+	let held = std::sync::Arc::new(());
+	for _ in 0..2 {
+		let id = pair.client_streams(ch).open(Dir::Uni, Default::default()).unwrap();
+		pair.client_send(ch, id).write(&mut &[0; 1024][..]).unwrap();
+		lose_client_packets(&mut pair);
+		let mut stream = pair.client_send(ch, id);
+		assert_eq!(stream.sent_len(), 1024);
+		let token = held.clone();
+		stream.observe_acks(
+			stream.offset(),
+			Box::new(move |_, _| {
+				let _ = &token;
+			}),
+		);
+		stream.reset(VarInt(42)).unwrap();
+		stream.release();
+		assert_eq!(std::sync::Arc::strong_count(&held), 2);
+	}
+	pair.drive();
+	assert_eq!(std::sync::Arc::strong_count(&held), 1);
+}
+
 /// A stream's sent prefix grows as bytes first go out, not as they are queued. A retransmit
 /// puts bytes on the wire again without growing it, and a reset keeps what went out before it,
 /// while the reset is in flight and once it frees the stream.
@@ -365,10 +426,23 @@ fn stop_sending_fails() {
 	assert_eq!(waiter.wakes(), 1);
 	assert_eq!(
 		poll_acked(&mut pair, client_ch, s, &waiter, before),
-		Poll::Ready(Err(send::Error::Closed))
+		Poll::Ready(Err(send::Error::Stopped(VarInt(7))))
 	);
 	for offset in [before, after] {
-		assert_eq!(acked(&mut pair, client_ch, s, offset), Err(send::Error::Closed));
+		assert_eq!(
+			acked(&mut pair, client_ch, s, offset),
+			Err(send::Error::Stopped(VarInt(7)))
+		);
+	}
+
+	// The stop is kept after the echoed reset frees the stream's state.
+	pair.client_send(client_ch, s).reset(VarInt(7)).unwrap();
+	pair.drive();
+	for offset in [before, after] {
+		assert_eq!(
+			acked(&mut pair, client_ch, s, offset),
+			Err(send::Error::Stopped(VarInt(7)))
+		);
 	}
 }
 

@@ -675,7 +675,8 @@ pub(crate) fn jwt(url: &Url) -> Option<String> {
 fn with_jwt(url: &Url, jwt: &str) -> Url {
 	let mut url = url.clone();
 	if url.scheme() != "unix" {
-		url.query_pairs_mut().append_pair("jwt", jwt);
+		let query = append_jwt(url.query().unwrap_or_default(), jwt);
+		url.set_query(Some(&query));
 		return url;
 	}
 	// A unix socket's request target is one form-encoded `?path=` value, so the
@@ -687,10 +688,8 @@ fn with_jwt(url: &Url, jwt: &str) -> Url {
 		match k == "path" {
 			true => {
 				found = true;
-				let mut target = url::form_urlencoded::Serializer::new(String::new());
-				target.append_pair("jwt", jwt);
-				let separator = if v.contains('?') { '&' } else { '?' };
-				serializer.append_pair(k, &format!("{v}{separator}{}", target.finish()));
+				let (path, query) = v.split_once('?').unwrap_or((v, ""));
+				serializer.append_pair(k, &format!("{path}?{}", append_jwt(query, jwt)));
 			}
 			false => {
 				serializer.append_pair(k, v);
@@ -698,12 +697,35 @@ fn with_jwt(url: &Url, jwt: &str) -> Url {
 		}
 	}
 	if !found {
-		let mut target = url::form_urlencoded::Serializer::new(String::new());
-		target.append_pair("jwt", jwt);
-		serializer.append_pair("path", &format!("?{}", target.finish()));
+		serializer.append_pair("path", &format!("?{}", append_jwt("", jwt)));
 	}
 	url.set_query(Some(&serializer.finish()));
 	url
+}
+
+/// `query` with `jwt` appended. A lone empty `jwt` is dropped first, since the service reads
+/// it as no credential but refuses it beside a second one; any other `jwt` stays, so a
+/// duplicate is still refused.
+fn append_jwt(query: &str, jwt: &str) -> String {
+	let is_jwt = |segment: &&str| {
+		url::form_urlencoded::parse(segment.as_bytes())
+			.next()
+			.is_some_and(|(k, _)| k == "jwt")
+	};
+	let mut existing = query.split('&').filter(is_jwt);
+	let lone_empty = match (existing.next(), existing.next()) {
+		(Some(only), None) => url::form_urlencoded::parse(only.as_bytes())
+			.next()
+			.is_some_and(|(_, v)| v.is_empty()),
+		_ => false,
+	};
+	let kept: Vec<&str> = query
+		.split('&')
+		.filter(|segment| !segment.is_empty() && !(lone_empty && is_jwt(segment)))
+		.collect();
+	let mut serializer = url::form_urlencoded::Serializer::for_suffix(kept.join("&"), 0);
+	serializer.append_pair("jwt", jwt);
+	serializer.finish()
 }
 
 #[cfg(test)]

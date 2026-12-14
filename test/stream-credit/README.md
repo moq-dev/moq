@@ -4,8 +4,8 @@ A browser tab reads 300 live tracks through a Rust relay over WebTransport,
 three times the ~100 streams Chromium and Firefox let a server open to one
 session. The relay hands the streams it can open to the highest-priority
 groups and makes room by resetting a lower-priority group's stream with
-TOO\_FAR\_BEHIND, which gives that group up; the tab fetches it whole instead
-(on lite-06, whose copy serves live media alone, the group stays lost).
+TOO\_FAR\_BEHIND. Readers continue on the original group handle while their
+budget and recovery attempts permit.
 
 ## Running
 
@@ -44,32 +44,40 @@ The driver plays every other part:
   gave, so the relay must reset a lower group's stream to make room.
 - **The reader** is a page built from `src/` with Vite, in Playwright's
   Chromium or Firefox. It dials the relay over WebTransport only and subscribes
-  to every track in three tiers of subscriber priority. A group that stops
-  early for any reason but going stale (`OLD`) is fetched, as a reader that
-  still wants it would, except on lite-06, whose copy refuses every fetch. A
-  fetch is a one-shot subscription whose group competes for the same cap, so
-  the relay may reset it with TOO\_FAR\_BEHIND as well, and the tab asks
-  again, as the draft tells a subscriber that still wants a preempted group to:
+  to every track in three tiers. The live score counts only the original
+  handles, including any automatic recovery. Once all live reads end, the
+  lite-07 tab fetches every group whose read failed, one at a time per track.
+  This includes expired reads because browsers can lose the reset code.
+  A fetch during live delivery can itself lose credit and get a
+  subscription-scoped `SUBSCRIBE_DROP`, which a one-shot fetch reports as
+  `NotFound`. Waiting keeps the fetches out of the live priority contest.
 
   | Tier | Priority | Tracks | Delay budget |
   | --- | --- | --- | --- |
-  | high | 2 | 30 | 500 ms |
-  | mid | 1 | 120 | live edge |
-  | low | 0 | 150 | live edge |
+  | high | 1 | 10 | 500 ms |
+  | mid | 1 | 20 | 500 ms |
+  | low | 0 | 270 | live edge |
+
+High and mid share 30 tracks to leave room for retiring streams while the browser
+returns credit. Low alone exceeds the cap, so the staggered high groups still
+compete for credit. High and mid share a priority so that high never resets
+mid: a lite-06 reader has no stable route to fetch a lost group from, so it
+could not recover one. The one-stream integration tests force
+preemption on a stable route and check recovery directly.
 
 A cell passes when:
 
-- the high tier read every group whole, every frame in order;
+- the high and mid tiers read every group whole, every frame in order;
 - every subscription ended cleanly within 10 s of the publisher finishing
   (the relay drains the last groups in under a second on loopback). A
   lite-07 reader waits for every group the relay owes it, so ending shows
   each group it missed was named in a drop;
-- the tiers read frames in priority order, and the low tier lost some, so the
-  cap bound;
-- some group stopped early, so the relay reset a stream to make room, and
-  every group the tab fetched (all but lite-06's) came back whole.
+- high and mid each read a larger share of frames than low, and the low tier
+  lost some, so the cap bound even if no reset reached the page.
+- On lite-07, at least one group read failed and every such group fetched
+  both original frames in order.
 
-With every tier at one priority, the high tier misses groups past its budget,
+With low at the same priority too, the high tier misses groups past its budget,
 so the run fails.
 
 Both browsers mishandle a reset that lands just after its stream's data,

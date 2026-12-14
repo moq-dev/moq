@@ -50,6 +50,5 @@ Public API: additive CLI flag `--render <window|terminal|kitty|halfblock>` on `m
 
 ## Related
 
-- [Render the first video frame immediately in moq play while the jitter buffer fills](/quest/0.22.x/play-first-frame-poster.md) - shared presentation schedule and `Screen` first-frame behavior apply to terminal playback too
 - [Ship capture and playback](/quest/m3/cli-packaging.md) - moves `play` (including terminal rendering) into `moq-cli`'s default features
 - [moq play plays compose.json compositions](/quest/m3/layers/play.md) - future composited playback on `moq play`

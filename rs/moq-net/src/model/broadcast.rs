@@ -42,6 +42,9 @@ pub struct Info {
 
 	/// Local ceiling on each track's max age: how long a superseded group stays fresh here.
 	/// `None` imposes no ceiling.
+	#[deprecated(
+		note = "Still caps track max_age until removal. Leave unset so publishers and subscribers determine freshness."
+	)]
 	pub cache_duration: Option<std::time::Duration>,
 
 	/// The path this broadcast is named by, which relative references in a catalog it
@@ -76,6 +79,7 @@ pub struct Info {
 }
 
 impl Default for Info {
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	fn default() -> Self {
 		Self {
 			pool: cache::Pool::new(cache::Config::default().with_expiry(cache::DEFAULT_EXPIRY)),
@@ -379,7 +383,7 @@ impl Producer {
 		// Fulfilling a pending request wakes its readers, who may be polled inline and look this
 		// broadcast up again: hold the wakes until the lock drops.
 		let _hold = kio::hold();
-		let (name, info) = (name.into(), info.into().unwrap_or_default());
+		let (name, info) = (name.into(), info.into().unwrap_or_default().authored());
 		let mut state = self.state.lock();
 		// A queued renewal this info would change is answered as its handler would answer it,
 		// ending the readers that hold the old info. Under the lock, so the name passes straight
@@ -492,6 +496,12 @@ impl Producer {
 		self.state.lock().datagram_source = Some(source);
 	}
 
+	/// Simulate a subscriber committing a received track, including its relay metadata.
+	#[cfg(any(all(test, feature = "async"), feature = "_fuzz"))]
+	pub(crate) fn received_track(&self, name: &str, info: track::Info) -> Option<track::Producer> {
+		Some(self.reserve_track(name)?.stage(info).commit())
+	}
+
 	/// Reserve a track by name without finalizing its [`track::Info`], or `None` while a
 	/// live track holds the name.
 	///
@@ -546,7 +556,7 @@ impl Producer {
 		let mut state = self.state.lock();
 		let name = state.unique_name(suffix);
 		// Minted under the same lock, so no live track can hold the name.
-		self.insert_created(state, name.into(), info.into().unwrap_or_default())
+		self.insert_created(state, name.into(), info.into().unwrap_or_default().authored())
 			.expect("a minted name is free")
 	}
 

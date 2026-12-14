@@ -20,15 +20,7 @@ import {
 	Subscriptions,
 } from "./demand.ts";
 import { DropSet, Runs } from "./drops.ts";
-import {
-	ProtocolViolation,
-	Skipped,
-	StreamCode,
-	StreamError,
-	TimestampMismatch,
-	TooFarBehind,
-	toStreamCode,
-} from "./error.ts";
+import { ProtocolViolation, Skipped, StreamCode, StreamError, TimestampMismatch, toStreamCode } from "./error.ts";
 import { type Asker, FillState, type Lookup, type Requests, requestsOf } from "./fill.ts";
 import type { Info as FrameInfo, Producer as FrameProducer } from "./frame.ts";
 import { type Frame, type Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
@@ -55,6 +47,7 @@ import {
 	insertDrops,
 	insertRun,
 	type Land,
+	LegacyDrop,
 	NO_MAX_DELAY,
 	type Opening,
 	type Recv,
@@ -67,6 +60,7 @@ import {
 	type SkipsSeenState,
 	type StagedTrack,
 	sameHole,
+	settledFrom,
 	settles,
 	skipHole,
 	staleHole,
@@ -243,10 +237,11 @@ export interface Info {
 	/**
 	 * Publisher Max Age: how long, in milliseconds, a superseded group stays fresh, or `null` for
 	 * no publisher limit. It is stale once either clock reaches the budget: the wall-clock time
-	 * since its successor arrived at this hop, or how far its successor's first timestamp trails
-	 * the live edge. The newest group is never stale, and an untimed track is judged by the wall
-	 * clock alone. Reported in TRACK_INFO (Lite05+) so relays re-serve with the same bound. A
-	 * track received without one has no limit; zero serves only the live edge.
+	 * since its successor arrived at this hop, or how far its end (for a whole group) or the
+	 * lowest known timestamp above it trails the live edge. The newest group is never stale.
+	 * An untimed track is judged by the wall clock alone. Reported in TRACK_INFO (Lite05+) so
+	 * relays re-serve with the same bound. A track received without one has no limit. Zero
+	 * serves only the live edge.
 	 * This clamps each subscriber budget. A freshness bound, not retention: a hop's cache bounds
 	 * the bytes it keeps with its own window.
 	 */
@@ -450,8 +445,9 @@ export interface Live {
 	min: Duration | null;
 	/**
 	 * How long a superseded group stays worth delivering, measured from the live edge by the same
-	 * two clocks as {@link Info.maxAge}: it is skipped once its successor arrived this long ago or
-	 * starts this far behind the live edge, and never past the publisher's {@link Info.maxAge}.
+	 * two clocks as {@link Info.maxAge}: it is skipped once its successor arrived this long ago, or
+	 * once its end (for a whole group), else the lowest known timestamp above it, trails the live
+	 * edge this far, and never past the publisher's {@link Info.maxAge}.
 	 * Omitted means `0`, skipping a superseded group at once, timed or not; `null` sets no
 	 * subscriber limit, so the publisher's {@link Info.maxAge} alone bounds it. A larger budget
 	 * tolerates that much reordering before giving up, and never adds delay. Read in order, see
@@ -1078,17 +1074,30 @@ type CachedGroup = {
 };
 
 // A live group the cache let go of, which the group below it is still judged by: when it arrived,
-// and where it started presenting. Mirrors the Rust `Departed`.
+// and the lowest-keyed stamped group among it and those gone above it before the next cached group,
+// with its first frame, keyed by its own group so a reader not serving it never judges by it.
+// Mirrors the Rust `Departed`.
 interface Departed {
 	start: bigint;
 	arrived: Instant;
-	first?: Timestamp;
+	first?: { start: bigint; stamp: Timestamp };
+}
+
+// Keep the lower-keyed of `record`'s stamped group and `other`, so no merge order can lose or raise
+// the bound. Mirrors the Rust `Departed::keep_lowest`.
+function keepLowest(record: Departed, other: Departed["first"]): void {
+	if (other && (!record.first || other.start < record.first.start)) record.first = other;
 }
 
 // A group's checked start, kept by key.
 interface CheckedStart {
 	start: bigint;
 	first: Timestamp;
+}
+
+// Only an untyped legacy drop leaves the reason for a lost delivery unknown.
+function legacyDrop(hole: Hole | undefined): boolean {
+	return hole?.reason === "old" && hole.maxAge === undefined;
 }
 
 // A fresh read handle on a group the producer still caches; assigned in its static block.
@@ -1167,6 +1176,9 @@ let outsideSpans: (producer: Producer, start: bigint, end: bigint) => Run[];
 // The first time the held group at `key` can't place, undefined once it finished, and 0 with none
 // held. Mirrors the Rust `Slot::unplaced_from`; assigned in its static block.
 let unplacedFromAt: (producer: Producer, key: bigint) => bigint | undefined;
+// Whether a fill wrote the held group at `key`. Mirrors the Rust `Slot::filled`; assigned in its
+// static block.
+let filledAt: (producer: Producer, key: bigint) => boolean;
 
 // The group a lookup's floor is past: the held one just below it, or a whole one ending there.
 // Assigned in its static block.
@@ -1235,8 +1247,8 @@ function reached(key: bigint, time: bigint, end: bigint | undefined): bigint {
 let timeAnchors: (producer: Producer) => {
 	atKeys: boolean;
 	starts: ReadonlyMap<bigint, TimeStart>;
-	/** How the publisher answered the newest range asking each live join, by {@link joinKey}. */
-	joins: ReadonlyMap<string, JoinAnswer>;
+	/** How the publisher answered each range asking a live join, by {@link joinKey}, then Range ID. */
+	joins: ReadonlyMap<string, ReadonlyMap<bigint, JoinAnswer>>;
 	/**
 	 * Whether a reader's live join places only where the publisher answered a range asking it: a
 	 * lite-07 copy, whose ranges carry each join, until its end is declared. See `hooks.answersJoins`.
@@ -1249,8 +1261,8 @@ let timeAnchors: (producer: Producer) => {
 };
 
 /**
- * How a received lite-07 copy's publisher answered the newest range asking one live join. Mirrors
- * the Rust `JoinAnswer`.
+ * How a received lite-07 copy's publisher answered one range asking a live join. Mirrors the Rust
+ * `JoinAnswer`.
  */
 type JoinAnswer = {
 	/** The group the join starts at, undefined for nothing to deliver. */
@@ -1611,11 +1623,12 @@ export class Producer {
 	// Where the upstream publisher started each of a lite-07 copy's live wire ranges, by the time
 	// it asked from. Mirrors the Rust `TrackState::time_starts`.
 	#timeStarts = new Map<bigint, TimeStart>();
-	// How the upstream publisher answered the newest of a lite-07 copy's live wire ranges asking each
-	// live join, by `joinKey`: only that answer places a reader's join, the live edge being the
-	// upstream's. Holds only the joins its live ranges still ask. Mirrors the Rust
+	// How the upstream publisher answered each of a lite-07 copy's live wire ranges asking a live join,
+	// by `joinKey`, then the range's Range ID: only those answers place a reader's join, the live edge
+	// being the upstream's. Ranges asking one join under different maxes answer for different readers,
+	// so none replaces another's. Holds only the live ranges still asking. Mirrors the Rust
 	// `TrackState::join_answers`.
-	#joinAnswers = new Map<string, JoinAnswer>();
+	#joinAnswers = new Map<string, Map<bigint, JoinAnswer>>();
 	// Whether a reader's live join places only where `#joinAnswers` does: a lite-07 copy, whose wire's
 	// ranges carry each join and report where each starts. Another copy measures the join from the
 	// groups it holds. Mirrors the Rust `TrackState::answers_joins`.
@@ -1678,6 +1691,8 @@ export class Producer {
 	#wire?: Wire;
 	// Lite-07: the wire names every start, so a gap waits for it however long that takes.
 	#proven = false;
+	// Peek the shared signal so a broadcast and track closed in the same turn observe close order.
+	#broadcastClosed?: GetPromise<null>;
 	// Told as this producer is released, before its track closes; see `hooks.onTrackRelease`.
 	#onRelease: ((finished: boolean) => void)[] = [];
 	// A copy some wire subscription fed, which knows the live feed only from its upstream's answer,
@@ -1824,7 +1839,7 @@ export class Producer {
 
 	// Whether cached group `entry` outlived the track's max age by its own arrival here with nothing
 	// that would ever judge it against the publisher's live edge: no subscription feeds this copy past
-	// it, it has no timed end, and no successor arrived or departed. Upstream may since have moved on,
+	// it and no successor arrived or departed. Upstream may since have moved on,
 	// so the group expires from new reads into a miss rather than this copy answering it stale. Judged
 	// for a read opened at `opened`: a group that arrived since may be the answer to it, so it stays.
 	//
@@ -1841,8 +1856,6 @@ export class Producer {
 		// A group still arriving is the publisher's to finish, which serves it meanwhile.
 		if (entry.group.closed.peek() !== null) return false;
 		if (this.#feedsFrom(key) || now().since(entry.arrived).lt(maxAge)) return false;
-		const wholeEnd = hooks.groupWholeEnd(entry.group);
-		if (info.timescale !== null && wholeEnd !== undefined && wholeEnd > key) return false;
 		if (this.#departed.some((gone) => gone.start > key)) return false;
 		const keys = this.#keys;
 		for (let i = keyIndex(keys, key + 1n); i < keys.length; i++) {
@@ -2011,7 +2024,11 @@ export class Producer {
 	}
 
 	static {
-		hooks.pendingTrack = (name) => new Producer(name, PENDING);
+		hooks.pendingTrack = (name, broadcastClosed) => {
+			const producer = new Producer(name, PENDING);
+			producer.#broadcastClosed = broadcastClosed;
+			return producer;
+		};
 		hooks.subscribeIn = (producer, options = Subscription.default(), audience) => {
 			const sink = new TrackState(options);
 			producer.#addSink(sink, audience);
@@ -2109,6 +2126,7 @@ export class Producer {
 			const entry = key === undefined ? undefined : producer.#cached.get(key);
 			return entry && !placesAt(producer, entry.group.start, time) ? entry.group : undefined;
 		};
+		filledAt = (producer, key) => producer.#cached.get(key)?.fetched === true;
 		unplacedFromAt = (producer, key) => {
 			const entry = producer.#cached.get(key);
 			return entry === undefined ? 0n : hooks.groupUnplacedFrom(entry.group);
@@ -2167,21 +2185,26 @@ export class Producer {
 			producer.#answersJoins = true;
 			producer.#placing++;
 		};
-		hooks.answerJoin = (producer, min, end, start, budget) => {
+		hooks.answerJoin = (producer, id, min, end, start, budget) => {
 			// Every range added before now within `budget` takes this answer.
 			const tick = answered();
-			producer.#joinAnswers.set(joinKey(min, end), { start, budget, tick });
+			const key = joinKey(min, end);
+			const answers = producer.#joinAnswers.get(key) ?? new Map<bigint, JoinAnswer>();
+			producer.#joinAnswers.set(key, answers);
+			answers.set(id, { start, budget, tick });
 			producer.#placing++;
 			// A reader's join waiting on the upstream's answer places now.
 			for (const state of [producer.#state, ...producer.#sinks]) state.startChanged.update((rev) => rev + 1);
 			return tick;
 		};
 		hooks.retainJoins = (producer, keep) => {
-			for (const key of producer.#joinAnswers.keys()) {
+			for (const [key, answers] of producer.#joinAnswers) {
 				// The key's parts as `joinKey` writes them.
 				const [min, end] = key.split(":");
 				const lag = min === "null" ? null : Number(min);
-				if (!keep(lag, end === "" ? undefined : BigInt(end))) producer.#joinAnswers.delete(key);
+				const through = end === "" ? undefined : BigInt(end);
+				for (const id of answers.keys()) if (!keep(id, lag, through)) answers.delete(id);
+				if (answers.size === 0) producer.#joinAnswers.delete(key);
 			}
 		};
 		hooks.producerLargest = (producer) => producer.#state.largest;
@@ -2498,7 +2521,7 @@ export class Producer {
 		// the readers it covers, so a fill asked by any other is still owed.
 		if (hole.maxAge === undefined) this.#fills.dropped(start, end);
 		for (const run of runs) this.#setDrops(run.start, run.end, hole);
-		for (const group of arriving) hooks.abortGroup(group, holeError(hole));
+		for (const group of arriving) hooks.abortGroup(group, legacyDrop(hole) ? new LegacyDrop() : holeError(hole));
 		// A pending tail owes nothing the publisher gave up (see `#owes`). The arrivals leave the
 		// run out while it is held, as in Rust: arriving it would open a gap below it, dated now,
 		// which folds before a group still landing there arrives.
@@ -3049,7 +3072,7 @@ export class Producer {
 		// the mirrors below would otherwise report a clean finish to a reader that had
 		// drained it. The usual case, an already-closed group aging out, keeps its own
 		// terminal state.
-		const lost = new TooFarBehind();
+		const lost = new StreamError(StreamCode.Evicted, { message: "group reclaimed by the cache" });
 		EVICTED.add(lost);
 		if (entry.group.closed.peek() === undefined) hooks.abortGroup(entry.group, lost);
 		const mirrors = [...entry.mirrors.values()].filter((mirror) => hooks.evictGroup(mirror, lost, entry.group));
@@ -3119,7 +3142,8 @@ export class Producer {
 	}
 
 	// Record live group `entry`, which the cache let go of, for the groups below it: the lowest one
-	// gone between two cached groups shadows any above it. Mirrors the Rust `TrackState::depart`.
+	// gone between two cached groups shadows any above it, keeping the lowest first frame known among
+	// them, since any higher frame bounds the groups below. Mirrors the Rust `TrackState::depart`.
 	#depart(entry: CachedGroup, span: { first?: Timestamp; latest?: Timestamp }): void {
 		const key = entry.group.start;
 		const edge = this.#departedEdge;
@@ -3128,18 +3152,25 @@ export class Producer {
 		const held = this.#keys[keyIndex(this.#keys, key) - 1];
 		const departed = this.#departed;
 		const at = lowerBound(departed, key);
-		if (at > 0 && (held === undefined || departed[at - 1].start > held)) return;
+		const first = span.first && { start: key, stamp: span.first };
+		if (at > 0 && (held === undefined || departed[at - 1].start > held)) {
+			keepLowest(departed[at - 1], first);
+			return;
+		}
+		departed.splice(at, 0, { start: key, arrived: entry.arrived, first });
 		this.#forgetDepartedAbove(key);
-		departed.splice(at, 0, { start: key, arrived: entry.arrived, first: span.first });
 	}
 
-	// Forget the group gone between `key` and the next cached group: one at or below `key` shadows
-	// it now. Mirrors the Rust `TrackState::forget_departed_above`.
+	// Forget the group gone between `key` and the next cached group: the record at or below `key`
+	// shadows it now, and keeps its stamped group if lower. Mirrors the Rust
+	// `TrackState::forget_departed_above`.
 	#forgetDepartedAbove(key: bigint): void {
 		const departed = this.#departed;
 		const at = lowerBound(departed, key + 1n);
 		const above = this.#keys[keyIndex(this.#keys, key + 1n)];
-		if (at < departed.length && (above === undefined || departed[at].start < above)) departed.splice(at, 1);
+		if (at >= departed.length || (above !== undefined && departed[at].start >= above)) return;
+		const [gone] = departed.splice(at, 1);
+		if (at > 0) keepLowest(departed[at - 1], gone.first);
 	}
 
 	// The starts a first frame of group `key` must fall between: the nearest checked
@@ -4032,13 +4063,18 @@ export class Producer {
 	 * Release this producer. Idempotent.
 	 *
 	 * With an end declared ({@link finish} or {@link finishAt}), the track ends
-	 * there and its subscribers drain to it. Without one, subscribers end with a `Cancel`
-	 * {@link StreamError}: nothing finished it. The only way to stop a track, mirroring a dropped
+	 * there and its subscribers drain to it. Without one, subscribers get an `Unroutable`
+	 * {@link StreamError} if the broadcast already closed, or `Cancel` otherwise.
+	 * This is the only way to stop a track, mirroring a dropped
 	 * Rust `track::Producer`; refuse a request with an error through `Request.reject` instead.
 	 */
 	close(): void {
-		if (this.#state.end.peek() !== undefined) this.#close(undefined);
-		else this.#close(new StreamError(StreamCode.Cancel, { message: `track ${this.name} closed without finish` }));
+		if (this.#state.end.peek() !== undefined) {
+			this.#close(undefined);
+			return;
+		}
+		const code = this.#broadcastClosed?.peek() === null ? StreamCode.Unroutable : StreamCode.Cancel;
+		this.#close(new StreamError(code, { message: `track ${this.name} closed without finish` }));
 	}
 
 	// `abort` is undefined for a clean close, which keeps whatever end was declared. A received
@@ -4046,6 +4082,7 @@ export class Producer {
 	// content.
 	#close(abort: Error | undefined) {
 		if (this.#state.closed.peek() !== undefined) return;
+		this.#broadcastClosed = undefined;
 		// Told first, as a dropped Rust producer unlists before its track closes: it finished only
 		// when released cleanly at a declared end, and an abort never did.
 		const finished = abort === undefined && this.#state.end.peek() !== undefined;
@@ -4258,7 +4295,7 @@ type Superseded = { successor?: Successor };
 // found above one key serves every later key below it. Mirrors the Rust `Walk`.
 type Walk = {
 	arrival(key: bigint): GroupConsumer | undefined;
-	successor(key: bigint): GroupConsumer | undefined;
+	successor(key: bigint): { start: bigint; stamp: Timestamp } | undefined;
 	departed(key: bigint, held: bigint | undefined): Departed | undefined;
 };
 
@@ -4356,6 +4393,8 @@ export class Subscriber {
 	// A wire publisher's reader parks past the end of a bounded window rather than end there:
 	// its peer would read the end of the stream as the track's. Set through `hooks.parked`.
 	#parks = false;
+	// A replaced copy may have no successor of its own to judge the last group by.
+	#superseded?: (key: bigint) => boolean;
 	// The local bounds {@link withRange} set.
 	#local: { start: bigint; end?: bigint } = { start: 0n };
 	// This reader's own ranges resolved to the groups it reads, whatever another subscriber
@@ -4368,7 +4407,7 @@ export class Subscriber {
 	#cursor = new Signal<{ start: bigint; end?: bigint }>({ start: 0n });
 	// Whether this reads one group for a FETCH, which has no budget of its own: the publisher's
 	// maxAge alone bounds it.
-	#fetch = false;
+	#fetch?: "fetch" | "recovery";
 	// Whether a lite-07 publisher reads only named groups for its peer, a fetch, undefined until it
 	// says: see `hooks.fetches`.
 	#wireFetch?: boolean;
@@ -4454,7 +4493,7 @@ export class Subscriber {
 		drops: number;
 		edge: bigint;
 	};
-	// The received stale runs that do not settle this reader, and the terms they were judged
+	// The prefixes of received stale runs that do not settle this reader, and the terms they were judged
 	// under; see #unknownRuns.
 	#unknown?: {
 		drops: number;
@@ -4506,9 +4545,9 @@ export class Subscriber {
 		for (let i = top - 1; i >= 0; i--) {
 			const group = timeline[i];
 			if (hooks.groupFailed(group) || !this.#judges(group.start, scope)) continue;
-			const timestamp = hooks.groupTimestamp(group);
+			const timestamp = hooks.groupLatest(group);
 			if (timestamp === undefined) continue;
-			presentation = { key: group.start, at: (hooks.groupLatest(group) ?? timestamp).asMillis() };
+			presentation = { key: group.start, at: timestamp.asMillis() };
 			break;
 		}
 
@@ -4533,16 +4572,28 @@ export class Subscriber {
 		return { ...this.#drift(WHOLE), budget: named.clamped(bound), named, bound };
 	}
 
-	// The group after `key` that bounds it: the first servable one below `end` that
-	// counts as content (its first frame landed, or it ended), stamped or not.
-	//
-	// Its first timestamp is the furthest presentation time `key` could still reach.
-	// An upper bound, deliberately: a frame's duration is not on the wire, so a group's own
-	// last timestamp says where it starts presenting, not where it ends. A group whose header
-	// landed without a frame is not content yet, so the next one is the bound; an unstamped
-	// successor leaves the reach unbounded.
-	#successor(key: bigint, end?: bigint, scope?: Scope): GroupConsumer | undefined {
-		return this.#after(key, end, hooks.groupStarted, scope);
+	// Groups never overlap, so the first stamped group above the key has the lowest
+	// known timestamp. An empty group starts the wall clock but gives no media bound. Paired with
+	// the lowest key it holds for: a departure record's own key when the stamp came from a group
+	// gone above it, since a lookup from that key no longer sees it.
+	#successor(key: bigint, end?: bigint, scope?: Scope): { start: bigint; stamp: Timestamp } | undefined {
+		const held = this.#after(key, end, (group) => hooks.groupMinimum(group) !== undefined, scope);
+		const until = held?.start ?? end;
+		const producer = this.#state.producer;
+		const departed = producer ? departedOf(producer) : [];
+		for (let i = lowerBound(departed, key + 1n); i < departed.length; i++) {
+			if (until !== undefined && departed[i].start >= until) break;
+			const first = departed[i].first;
+			if (
+				first &&
+				(until === undefined || first.start < until) &&
+				this.#judges(departed[i].start, scope) &&
+				this.#judges(first.start, scope)
+			)
+				return { start: departed[i].start, stamp: first.stamp };
+		}
+		const stamp = held && hooks.groupMinimum(held);
+		return held && stamp && { start: held.start, stamp };
 	}
 
 	// The group after `key` that starts its wall clock: like {@link #successor}, but
@@ -4604,13 +4655,8 @@ export class Subscriber {
 	// live edge advances. A group is abandoned only once everything it could still present
 	// falls outside the budget.
 	//
-	// A group's reach is bounded by its nearest successor: it cannot present past where the
-	// next group begins. Its own frames say nothing, since a frame's duration is not on the
-	// wire, and the candidate needs no timestamp of its own: an empty group is bounded by
-	// its stamped successor the same way. The bound is exclusive, so the comparison is `>=`:
-	// the freshest frame a group could still hold sits just below its reach, so an age equal
-	// to the budget already puts every frame in it strictly past the budget. A zero budget
-	// falls out for free.
+	// A whole group's end or a higher frame bounds its reach. The bound is exclusive,
+	// so equality exhausts the budget too.
 	//
 	// The wall clock judges it too: a group is also stale once its successor arrived a full
 	// budget ago, so a peer whose timestamps stop advancing or an empty successor that never
@@ -4641,6 +4687,22 @@ export class Subscriber {
 		return this.#driftedAt(key, drift, wake, held, walked) ? "budget" : undefined;
 	}
 
+	// {@link #stale} for keys judged lowest first, along one walk under `drift` and another over the
+	// whole track for its max age, so a run of groups costs one search, not one per key. Mirrors the
+	// Rust `Judge`.
+	#staleness(drift: Drift): (key: bigint) => Stale | undefined {
+		const along = { own: true, walk: this.#walk(drift) };
+		let whole: Walked | undefined;
+		return (key) => {
+			const fetched = this.#maxAgePast(key, drift);
+			if (fetched !== undefined) {
+				whole ??= { own: true, walk: this.#walk(fetched) };
+				if (this.#driftedAt(key, fetched, false, undefined, whole)) return "maxAge";
+			}
+			return this.#driftedAt(key, drift, false, undefined, along) ? "budget" : undefined;
+		};
+	}
+
 	// The track's max age against the whole track, as {@link #driftFetched} judges it, when `drift`
 	// stops short of it past `key`: a cap, a window that ends, such as a bounded range, or a gap
 	// between `key` and the run reaching past every group. Its own budget only
@@ -4669,11 +4731,9 @@ export class Subscriber {
 			: walk
 				? walk.departed(key, arrival?.start)
 				: this.#departedAbove(key, drift.end, arrival?.start, drift.scope);
-		let arrived = this.#arrivals
+		const arrived = this.#arrivals
 			? this.#keptSupersededAt(key, drift, held)
 			: (gone?.arrived ?? this.#supersededAt(arrival, drift, held));
-		// A group finished whole ages from its own end without a successor.
-		if (arrived === undefined && walked?.own !== false && !this.#arrivals) arrived = this.#endedAt(key);
 		if (arrived === undefined) return false;
 		const budget = drift.budget.at(key);
 		// Plain arithmetic: an unenforced budget is infinite, which no duration brand holds.
@@ -4713,13 +4773,14 @@ export class Subscriber {
 		const received = receivedCopy(producer);
 		const feed = received ? (vouch ? vouchedFeed(producer) : sourceStart(producer)) : undefined;
 		let from = typeof feed === "bigint" ? max(placed, feed) : placed;
+		const stale = this.#staleness(drift);
 		const timeline = this.#state.timeline;
 		for (let i = lowerBound(timeline, from); i < timeline.length; i++) {
 			const group = timeline[i];
 			// An aborted group cannot start a join.
 			if (hooks.groupFailed(group)) continue;
 			if (received && !this.#state.drops.givenUp(from, group.start, budget)) break;
-			if (!this.#staleAt(group.start, drift)) return group.start;
+			if (!stale(group.start)) return group.start;
 			from = group.start + 1n;
 		}
 		return from;
@@ -4738,21 +4799,22 @@ export class Subscriber {
 		const whole = this.#drift(WHOLE, cap);
 		const drift = { ...whole, budget: Budget.uniform(budget).clamped(whole.bound) };
 		let from = placed;
+		const stale = this.#staleness(drift);
 		const timeline = this.#state.timeline;
 		for (let i = lowerBound(timeline, from); i < timeline.length; i++) {
 			const group = timeline[i];
 			if (cap !== undefined && group.start >= cap) break;
 			// An aborted group cannot start a join.
 			if (hooks.groupFailed(group)) continue;
-			if (!this.#staleAt(group.start, drift)) return group.start;
+			if (!stale(group.start)) return group.start;
 			from = group.start + 1n;
 		}
 		return from;
 	}
 
 	// The first drop of `[start, end)` this track holds that settles this reader, with why, which a
-	// start lowered to it owes once untold: a stale one only under the budget and coverage its drop
-	// scan judges by. A front's reader reads a skip it kept or its serving copy's drop, less what
+	// start lowered to it owes once untold. Clip stale runs to the suffix the drop scan reports.
+	// A front's reader reads a skip it kept or its serving copy's drop, less what
 	// another copy may still deliver. Looked up one at a time, so a caller walking a long history
 	// holds none of it. Mirrors the Rust `Subscriber::next_settled_drop`.
 	#nextSettledDrop(start: bigint, end: bigint): DropRun | undefined | "pending" {
@@ -4762,7 +4824,8 @@ export class Subscriber {
 		const coverage = this.#coverage();
 		for (const held of this.#state.drops.walk(start, end)) {
 			const run = { ...held, start: max(held.start, start), end: min(held.end, end) };
-			if (settles(run, budget, coverage)) return run;
+			const settled = settledFrom(run, budget, coverage);
+			if (settled !== undefined) return { ...run, start: settled };
 		}
 		return undefined;
 	}
@@ -4781,33 +4844,13 @@ export class Subscriber {
 		return scale == null ? undefined : (Number(value) * 1000) / scale;
 	}
 
-	// The furthest presentation time, in milliseconds, group `key` could still reach: its own
-	// end once finished whole, unless `walked` judges it as a key this track does not hold, else where
-	// its immediate successor below `end` begins, undefined when nothing proves where it stops. Mirrors
-	// the Rust `TrackState::reach`.
+	// A whole group's end wins. For a hole or any other group, any higher frame bounds it.
 	#reach(key: bigint, end: bigint | undefined, scope?: Scope, walked?: Walked): number | undefined {
 		const ended = walked?.own === false ? undefined : this.#held(key)?.end;
 		if (ended !== undefined) return this.#presented(ended);
 		const walk = walked?.walk;
 		const successor = walk ? walk.successor(key) : this.#successor(key, end, scope);
-		const gone = walk
-			? walk.departed(key, successor?.start)
-			: this.#departedAbove(key, end, successor?.start, scope);
-		if (gone) return gone.first?.asMillis();
-		if (!successor) return undefined;
-		return hooks.groupTimestamp(successor)?.asMillis();
-	}
-
-	// When group `key`, finished whole, stops presenting on the wall clock: its arrival plus
-	// its span, which stands in for a successor arriving, so the last group of a paused or
-	// finished track ages out without one. A scale-less group's span is no time, so it waits
-	// for a successor. Mirrors the Rust `TrackState::ended_at`.
-	#endedAt(key: bigint): Instant | undefined {
-		const group = this.#held(key);
-		const end = group?.end;
-		if (group === undefined || end === undefined || end <= key) return undefined;
-		const span = this.#presented(end - key);
-		return span === undefined ? undefined : hooks.groupArrived(group).checkedAdd(Duration.millis(span));
+		return successor?.stamp.asMillis();
 	}
 
 	// When the wall clock starts: the cached `arrival`'s arrival, or that of the one `held`
@@ -5030,13 +5073,7 @@ export class Subscriber {
 			if (!this.#driftedAt(gap.end, judged)) break;
 			if (!scanned) {
 				scanned = true;
-				const producer = this.#state.producer;
-				for (const key of this.#skipped.keys()) {
-					if (producer && !cachedHolds(producer, key)) this.#skipped.delete(key);
-					else kept = min(kept ?? key, key);
-				}
-				const owed = this.#lowestBuffered(delivered);
-				if (owed !== undefined) kept = min(kept ?? owed, owed);
+				kept = this.#lowestBuffered(delivered);
 				if (keep !== undefined) kept = min(kept ?? keep, keep);
 			}
 			const until = kept === undefined ? gap.end : min(kept, gap.end);
@@ -5056,8 +5093,8 @@ export class Subscriber {
 	#walk(drift: Drift): Walk {
 		// The group a search found above the key it was asked from, which holds for any key from there
 		// up to just below that group.
-		const reuse = (find: (key: bigint) => GroupConsumer | undefined) => {
-			let seen: { from: bigint; found?: GroupConsumer } | undefined;
+		const reuse = <T extends { start: bigint }>(find: (key: bigint) => T | undefined) => {
+			let seen: { from: bigint; found?: T } | undefined;
 			return (key: bigint) => {
 				if (!seen || seen.from > key || (seen.found && key >= seen.found.start)) {
 					seen = { from: key, found: find(key) };
@@ -5095,8 +5132,7 @@ export class Subscriber {
 	// the key just below each such group, as one the track does not hold, never key by key. A group the
 	// track holds without an end of its own is judged exactly so. One with an explicit end is judged by
 	// it too, since its successor's leading frames may start presenting before that end. A group
-	// landing late restarts the clock of the keys below it, and an unstamped one leaves their reach
-	// unbounded, so no group above them stands in for their own. Mirrors the Rust
+	// landing late restarts the wall clock below it even if it has no frames. Mirrors the Rust
 	// `TrackState::drifted_through`.
 	#allStale(start: bigint, end: bigint, drift: Drift): boolean {
 		if (start >= end) return true;
@@ -5130,7 +5166,7 @@ export class Subscriber {
 		return true;
 	}
 
-	// The lowest group buffered unread within this reader's range and window, not in `delivered`. With
+	// The lowest group held unread, including a stale skip a wider budget offers again. With
 	// `fresh`, only one not stale even at the track's max age, which bounds every budget.
 	#lowestBuffered(delivered: Delivered, fresh = false): bigint | undefined {
 		const groups = this.#state.groups.peek();
@@ -5138,13 +5174,21 @@ export class Subscriber {
 		// Judged within this read's own window and cap, at the max age alone.
 		const own = fresh ? this.#drift() : undefined;
 		const drift = own && { ...own, budget: Budget.uniform(NO_MAX_DELAY).clamped(own.bound) };
+		let lowest: bigint | undefined;
+		const producer = this.#state.producer;
+		for (const key of this.#skipped.keys()) {
+			if (producer && !cachedHolds(producer, key)) this.#skipped.delete(key);
+			else if (!drift || (!delivered.has(key) && !this.#staleAt(key, drift))) lowest = min(lowest ?? key, key);
+		}
+		// Only the buffered groups are in key order, so only they share a walk.
+		const stale = drift && this.#staleness(drift);
 		for (let index = lowerBound(groups, start); index < groups.length; index++) {
 			const key = groups[index].start;
-			if (end !== undefined && key >= end) return undefined;
+			if ((end !== undefined && key >= end) || (lowest !== undefined && key >= lowest)) break;
 			if (!this.#window.contains(key) || delivered.has(key)) continue;
-			if (!drift || !this.#staleAt(key, drift)) return key;
+			if (!stale?.(key)) return key;
 		}
-		return undefined;
+		return lowest;
 	}
 
 	// This subscriber's own fold terms: its budget, and its window once nothing waits on a first group.
@@ -5326,13 +5370,17 @@ export class Subscriber {
 		// join, recorded after the reader's range was added: the live edge is the upstream's, which no
 		// group held here measures. Mirrors the Rust `Holdings::answers_joins for TrackState`.
 		const answers = anchors.answersJoins;
-		// The upstream's answer to a live join, recorded after the reader's range was added, under a
-		// budget at least as wide as the reader's. Mirrors the Rust `TrackState::join_answer`.
-		// The upstream's answer to a live join, recorded after `since` under a budget at least as wide
-		// as the reader's: a start past groups a narrower max expired would skip groups it still wants.
+		// The upstream's newest answer to a live join recorded after `since` under a budget at least as
+		// wide as the reader's, from any range asking it that `joinProbes` judges answered for the
+		// reader: a start past groups a narrower max expired would skip groups it still wants. Mirrors
+		// the Rust `TrackState::join_answer`.
 		const joinAnswer = (min: Duration | null, end: bigint | undefined, budget: number, since: number) => {
-			const answer = anchors.joins.get(joinKey(min && Math.ceil(min.asMillis()), end));
-			return answer && answer.tick > since && budget <= answer.budget ? answer : undefined;
+			let newest: JoinAnswer | undefined;
+			for (const answer of anchors.joins.get(joinKey(min && Math.ceil(min.asMillis()), end))?.values() ?? []) {
+				if (answer.tick > since && budget <= answer.budget && (!newest || answer.tick > newest.tick))
+					newest = answer;
+			}
+			return newest;
 		};
 		// The times from `from` on that the drops from there leave open.
 		const uncovered = (from: bigint): Run | undefined => {
@@ -5490,11 +5538,12 @@ export class Subscriber {
 			// group the copy lacks, as on a timed track.
 			return { time: 0n };
 		}
-		const stamped = newest((group) => hooks.groupTimestamp(group) !== undefined);
+		// A tail counts by its known frames, as `#drift` measures the edge.
+		const stamped = newest((group) => hooks.groupMinimum(group) !== undefined);
 		// In the track's own scale, which holds every timestamp it accepted. Floored exactly, as
 		// Rust's `Timestamp::convert`: an accepted timestamp may sit between ticks.
 		const reach = (group: GroupConsumer | undefined) => {
-			const latest = group && (hooks.groupLatest(group) ?? hooks.groupTimestamp(group));
+			const latest = group && hooks.groupLatest(group);
 			return latest && BigInt(floorAt(latest, scale));
 		};
 		// The newest group's newest frame, held or let go of by the cache: its publisher reached it.
@@ -5559,11 +5608,9 @@ export class Subscriber {
 		if (this.#refusal || this.#resume || this.#window.settled) return this.#refusal;
 		// The live feed had no group when the ranges resolved, so the newest one then was the first.
 		const latest = this.#window.pending ? this.#state.first : this.#latestGroup();
-		let moved = this.#lookUp();
-		if (this.#window.settle(latest, this.#holdings())) {
-			moved = true;
-			if (this.#window.lookups().length > 0) this.#lookUp();
-		}
+		// Settling may add a lookup. Only the lookup can place its start.
+		let moved = this.#window.settle(latest, this.#holdings());
+		if (this.#lookUp()) moved = true;
 		if (moved) this.#moved();
 		// Whether the copy is fed over a lite-07 wire may have changed since the window last moved.
 		else this.#ask();
@@ -5613,8 +5660,22 @@ export class Subscriber {
 				start = probed(stage.probe, time);
 				if (start === undefined) continue;
 			} else {
-				const answer = stage.lookup?.answer();
-				if (answer === undefined && stage.lookup && !stage.lookup.done()) continue;
+				// An end at zero proves no group can answer, even with the publisher held.
+				const answer =
+					stage.lookup?.answer() ?? (this.#finalKey() === 0n ? { kind: "dropped" as const } : undefined);
+				if (answer === undefined && stage.lookup && !stage.lookup.done()) {
+					// A fill's group needs its own probe, even when already in the cache.
+					if (!producer || lookup.floor !== 0n) continue;
+					const keys = keysOf(producer);
+					const key = keys[keyIndex(keys, time + 1n) - 1];
+					if (key === undefined || filledAt(producer, key)) continue;
+					const live = reached(key, time, wholeAt(producer, key));
+					if (!this.#window.foundLive(time, live, this.#holdings())) continue;
+					moved = true;
+					this.#lookups.splice(this.#lookups.indexOf(lookup), 1);
+					leaveLook(stage);
+					continue;
+				}
 				stage.lookup?.leave();
 				// A group answered below the time, or the one below a floor no group starts from, may end
 				// whole before the time, which then lies in the pause past it: its span places the time,
@@ -5897,8 +5958,8 @@ export class Subscriber {
 	// or the keys up to the next group cached or gone, skipping what was handed out. So it costs what
 	// the cache holds, never the history since the join. It keeps steps to resume from, popped by what
 	// moves a reach under them: a wider budget or an edge moved back, and a group the timeline lost or
-	// gained below them (see `TrackState.lost`). It stops below a group yet to start, which may start
-	// with no timestamp and leave the keys below it unbounded. Steps merge as a skew binary counter
+	// gained below them (see `TrackState.lost`). A new first frame can only tighten
+	// the bound for keys already passed. Steps merge as a skew binary counter
 	// does, so they number the log of the pieces walked, and a pop walks again at most about twice what
 	// it took back.
 	#pastBudget(drift: Drift, read: bigint): { floor: bigint; passed: bigint } {
@@ -5948,6 +6009,7 @@ export class Subscriber {
 		if (below > 0) steps.splice(0, below);
 
 		const departed = departedOf(producer);
+		const walked = { own: true, walk: this.#walk(drift) };
 		let at = max(steps[steps.length - 1]?.key ?? floor, floor);
 		let reach = steps[steps.length - 1]?.reach ?? Number.NEGATIVE_INFINITY;
 		for (;;) {
@@ -5960,9 +6022,8 @@ export class Subscriber {
 				at = next;
 				continue;
 			}
-			const here = this.#reach(at, drift.end, drift.scope);
-			if (here === undefined || edge.at - here < widest || this.#awaitsStart(at, drift))
-				return { floor, passed: at };
+			const here = this.#reach(at, drift.end, drift.scope, walked);
+			if (here === undefined || edge.at - here < widest) return { floor, passed: at };
 			// The keys sharing its reach: a cached group alone, else up to the next group cached or gone.
 			const index = lowerBound(timeline, at);
 			let next = timeline[index]?.start === at ? at + 1n : (timeline[index]?.start ?? edge.key);
@@ -5994,25 +6055,12 @@ export class Subscriber {
 				i >= 0 &&
 				(hooks.groupFailed(timeline[i]) ||
 					!this.#judges(timeline[i].start, scope) ||
-					!hooks.groupStarted(timeline[i]))
+					hooks.groupMinimum(timeline[i]) === undefined)
 			)
 				i--;
 			return i < 0 ? 0n : timeline[i].start;
 		}
 		return UNBOUNDED;
-	}
-
-	// Whether the first group after `key` that #after would count, failed and out-of-scope ones
-	// skipped, has yet to start: one that starts with no timestamp leaves `key` unbounded.
-	#awaitsStart(key: bigint, drift: Drift): boolean {
-		const timeline = this.#state.timeline;
-		for (let i = lowerBound(timeline, key + 1n); i < timeline.length; i++) {
-			const group = timeline[i];
-			if (drift.end !== undefined && group.start >= drift.end) return false;
-			if (hooks.groupFailed(group) || !this.#judges(group.start, drift.scope)) continue;
-			return !hooks.groupStarted(group);
-		}
-		return false;
 	}
 
 	// Take what changed since the last probe as unjudged again: every key once the terms it
@@ -6041,13 +6089,15 @@ export class Subscriber {
 			// A group lost or gained was or is the successor the gap below it is judged by, back to
 			// the group below that #after would count.
 			const timeline = state.timeline;
+			const info = state.info.peek();
+			const scaleless = info !== undefined && info.timescale == null;
 			for (const run of state.lost) {
 				let i = lowerBound(timeline, run.start) - 1;
 				while (
 					i >= 0 &&
 					(hooks.groupFailed(timeline[i]) ||
 						!this.#judges(timeline[i].start) ||
-						!hooks.groupStarted(timeline[i]))
+						(!scaleless && hooks.groupMinimum(timeline[i]) === undefined))
 				)
 					i--;
 				insertRun(this.#unjudged, i < 0 ? 0n : timeline[i].start + 1n, run.end);
@@ -6065,7 +6115,7 @@ export class Subscriber {
 		};
 	}
 
-	// The received stale runs that do not settle this reader under `budget` and `coverage`,
+	// The prefixes of received stale runs that do not settle this reader under `budget` and `coverage`,
 	// lowest first. While the terms hold, only what changed since is judged again: a run the
 	// track replaced or forgot leaves the memo, and the runs the change left are judged anew, so a
 	// drop costs the memo the runs it touches. Once the set no longer remembers what it removed
@@ -6074,7 +6124,11 @@ export class Subscriber {
 	// `Misses::unknown`.
 	#unknownRuns(budget: Budget, coverage: Coverage): readonly DropRun[] {
 		const { drops } = this.#state;
-		const unsettled = (run: DropRun) => !settles(run, budget, coverage);
+		const unsettled = (run: DropRun): DropRun | undefined => {
+			const end = settledFrom(run, budget, coverage);
+			if (end === undefined) return run;
+			return run.start < end ? { ...run, end } : undefined;
+		};
 		const memo = this.#unknown;
 		const removed =
 			memo &&
@@ -6094,13 +6148,18 @@ export class Subscriber {
 			for (const changed of drops.since(memo.drops)) {
 				for (const run of drops.overlapping(changed.start, changed.end)) {
 					const at = runsFrom(runs, run.start);
-					if (unsettled(run) && runs[at] !== run) runs.splice(at, 0, run);
+					const prefix = unsettled(run);
+					if (prefix && runs[at]?.start !== run.start) runs.splice(at, 0, prefix);
 				}
 			}
 			memo.drops = drops.revision;
 			return runs;
 		}
-		const runs = drops.all.filter(unsettled);
+		const runs: DropRun[] = [];
+		for (const run of drops.all) {
+			const prefix = unsettled(run);
+			if (prefix) runs.push(prefix);
+		}
 		this.#unknown = { drops: drops.revision, budget, coverage, runs };
 		return runs;
 	}
@@ -6570,6 +6629,9 @@ export class Subscriber {
 			return producer !== undefined && receivedCopy(producer) && !subscriber.#state.dropsAnchors.peek();
 		};
 		hooks.tryRecvGroup = (subscriber, dispositions) => subscriber.#tryRecvGroup(dispositions);
+		hooks.superseded = (subscriber, stale) => {
+			subscriber.#superseded = stale;
+		};
 		hooks.parked = (subscriber) => {
 			subscriber.#parks = true;
 			return subscriber;
@@ -6638,10 +6700,7 @@ export class Subscriber {
 				}
 				while (delivered.has(live)) live++;
 			}
-			const unstarted = subscriber.#state.timeline.some(
-				(group) => !hooks.groupFailed(group) && !hooks.groupStarted(group),
-			);
-			return { walked, live, unstarted };
+			return { walked, live };
 		};
 		// Mirrors the Rust `Subscriber::ask_unproven`: a copy that is another front's logical track
 		// asks its serving copy the same way, one level per nesting.
@@ -6713,6 +6772,7 @@ export class Subscriber {
 			subscriber.#settle();
 			return subscriber.#window.covering(key);
 		};
+		hooks.placements = (subscriber) => subscriber.#resume?.placements ?? subscriber.#state.startChanged;
 		hooks.editSubscriber = (subscriber, edit) => subscriber.#edit(edit);
 		hooks.restateSubscriber = (subscriber, subscription) => subscriber.#update(subscription, false);
 		hooks.stampSubscriber = (subscriber, since) => subscriber.#stamp(since);
@@ -6778,23 +6838,34 @@ export class Subscriber {
 			};
 		};
 		// A front's subscriber buffers nothing itself: its copies hold the groups.
-		hooks.hasUnreadGroup = (subscriber, start, end, delivered) =>
-			subscriber.#resume
-				? subscriber.#resume.hasUnreadGroup(start, end, delivered)
-				: subscriber.#state.groups
-						.peek()
-						.some(
-							(group) =>
-								group.start >= start &&
-								(end === undefined || group.start < end) &&
-								!delivered.has(group.start) &&
-								!hooks.groupFailed(group),
-						);
+		hooks.hasUnreadGroup = (subscriber, start, end, delivered, afterExpiry) => {
+			if (subscriber.#resume) return subscriber.#resume.hasUnreadGroup(start, end, delivered, afterExpiry);
+			const taking = afterExpiry && hooks.taking(subscriber);
+			return subscriber.#state.groups
+				.peek()
+				.some(
+					(group) =>
+						group.start >= start &&
+						(end === undefined || group.start < end) &&
+						!delivered.has(group.start) &&
+						!hooks.groupFailed(group) &&
+						(!taking ||
+							(hooks.hasSuccessor(subscriber, group.start, end ?? UNBOUNDED) && taking(group.start))),
+				);
+		};
 		hooks.spent = (subscriber, start, end, delivered) =>
 			(subscriber.#state.closed.peek() !== undefined || subscriber.#complete()) &&
 			!hooks.hasUnreadGroup(subscriber, start, end, delivered);
 		hooks.awaitsFill = (subscriber) => subscriber.#fillWait;
+		hooks.hasSuccessor = (subscriber, key, cap) => {
+			const serving = subscriber.#resume?.serving();
+			if (serving) return hooks.hasSuccessor(serving, key, cap);
+			const end = subscriber.#cursor.peek().end;
+			return subscriber.#arrival(key, end === undefined ? cap : min(end, cap)) !== undefined;
+		};
 		hooks.staleAt = (subscriber, key, fetched, within) => {
+			const serving = subscriber.#resume?.serving();
+			if (serving) return hooks.staleAt(serving, key, fetched, within);
 			const held: Superseded = {};
 			let drift = fetched ? () => subscriber.#driftFetched() : () => subscriber.#drift();
 			let changed = subscriber.#expiryChanged();
@@ -6871,9 +6942,10 @@ export class Subscriber {
 			const producer = subscriber.#state.producer;
 			return producer && judgingOf(producer);
 		};
-		hooks.givenUp = (subscriber, key) => {
+		hooks.givenUp = (subscriber, key, lost) => {
 			const { drops, refused } = subscriber.#state;
-			const drop = drops.at(key);
+			const held = drops.at(key);
+			const drop = lost && legacyDrop(held) ? undefined : held;
 			const own =
 				subscriber.#unconfirmedRefusal(key, key + 1n) === undefined ? dropAt(refused.peek(), key) : undefined;
 			// As in `givenUp`: only a drop that settles the reader hides its own refusal.
@@ -6910,6 +6982,7 @@ export class Subscriber {
 			const state = new TrackState(subscription ?? Subscription.default());
 			const subscriber = new Subscriber(name, state);
 			subscriber.#resume = source({
+				superseded: (key) => subscriber.#superseded?.(key) ?? false,
 				subscription: state.update,
 				since: () => Array.from(state.update.entries(), ([key]) => state.update.since(key)),
 				retuned: () => state.update.retuned,
@@ -6983,8 +7056,8 @@ export class Subscriber {
 		};
 		hooks.groupChanged = (subscriber, fn) => subscriber.#groupChanged(fn);
 		hooks.askFetch = (subscriber, key) => subscriber.#askFetch(key);
-		hooks.asFetch = (subscriber) => {
-			subscriber.#fetch = true;
+		hooks.asFetch = (subscriber, recovering) => {
+			subscriber.#fetch = recovering ? "recovery" : "fetch";
 			subscriber.#state.fetch = true;
 			// Its group resolves by start now; see `#holdings`.
 			subscriber.#resolve();
@@ -7424,7 +7497,7 @@ export class Subscriber {
 				group.close();
 				continue;
 			}
-			const stale = this.#stale(group.start, drift);
+			const stale = this.#stale(group.start, drift) ?? (this.#superseded?.(group.start) ? "budget" : undefined);
 			if (stale) {
 				const dropped = this.#writeOff(group, drift, stale, dispositions);
 				if (dropped) return dropped;
@@ -7592,6 +7665,12 @@ export class Subscriber {
 		// now; otherwise only the runs that changed are, so a drop costs each reader the runs it
 		// touches.
 		const { drops, refused } = this.#state;
+		// A recovery asks for just this key. Its own fill decides it, even if
+		// the subscription that lost the delivery still reports OLD to siblings.
+		if (this.#fetch === "recovery" && legacyDrop(drops.at(start))) {
+			const own = dropAt(refused.peek(), start);
+			return own && this.#report(start, start + 1n, own);
+		}
 		const refusals = refused.peek();
 		const refusalFeed = refusals.length > 0 ? this.#refusalFeed() : undefined;
 		const refusalEnd = refusalFeed && this.#state.end.peek();
@@ -7640,9 +7719,10 @@ export class Subscriber {
 				// Judged from where it meets this cursor's span, as Rust clips it.
 				const run = { ...dropped, start: max(dropped.start, from), end: min(dropped.end, to) };
 				if (run.start >= run.end) continue;
-				// A received stale run that does not settle this reader is unknown to it.
-				if (!settles(run, budget, coverage)) continue;
-				received.push({ ...run, received: true });
+				// A received stale run, or the part below where it settles this reader, is unknown to it.
+				const settled = settledFrom(run, budget, coverage);
+				if (settled === undefined) continue;
+				received.push({ ...run, start: settled, received: true });
 			}
 			// Sorted and disjoint: the settling drops and the refusals they leave never overlap.
 			this.#pending = insertDrops(this.#pending, received);
@@ -8461,7 +8541,7 @@ export class Subscriber {
 		const offers = (group: GroupConsumer) =>
 			!this.#delivered.has(group.start) &&
 			!this.#staleAt(group.start, drift) &&
-			(ordered || !this.#lacksHead(group));
+			(ordered || (!this.#lacksHead(group) && !this.#superseded?.(group.start)));
 		if (!ordered && this.#state.update.policy().order !== "ascending") {
 			let index = lowerBound(groups, cursor.end ?? UNBOUNDED) - 1;
 			while (index >= 0 && groups[index].start >= start) {
@@ -8792,11 +8872,9 @@ export class Subscriber {
  * reported as a gap rather than delivered out of turn, as is every group the read gives up on
  * (see {@link Ordered.nextGroup}).
  *
- * A live range's {@link Live.max} applies as this cursor reads, exactly as it does on the arrival cursor: a
- * group is skipped once its reach, where its immediate successor begins, is that far
- * behind the newest frame on the track. Nothing weaker convicts it, since the reach is
- * the only proof that every frame it could still hold is past the budget, so a backlog
- * inside the budget is still delivered whole, as a burst in order. The budget follows a
+ * A live range's {@link Live.max} applies as it does on the arrival cursor. The wall clock
+ * starts at the next arrival. Media time measures from a whole group's end or the lowest
+ * known timestamp in any higher group, even across holes. The budget follows a
  * group already handed out too: a stalled group's pending frame read rejects once newer
  * content has pulled that far ahead.
  *

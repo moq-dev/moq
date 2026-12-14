@@ -321,6 +321,5 @@ and how to read per-path stats.
 ## Related
 
 - [QUIC address discovery](/quest/0.22.x/quic-address-discovery.md) - reports an observed address per path
-- [A relay dials from its listening socket](/quest/0.22.x/relay-one-socket.md) - extra paths leave from the one socket too
-- [A path that's back is used within an RTT](/quest/0.22.x/quic-path-return.md) - the single-path half of surviving an outage
+- [An outage's losses don't hold a trunk below its rate](/quest/0.22.x/quic-path-return.md) - the single-path half of surviving an outage
 - [kuic's client migrates to a server's preferred address](/quest/m4/quic-preferred-address.md) - where extra paths go when a relay advertises one

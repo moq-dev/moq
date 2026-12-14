@@ -226,6 +226,50 @@ fn a_debt_folds_over_what_the_reader_gave_up_beside_it() {
 	assert!(!record.told(3), "a key nothing settled stops the fold");
 }
 
+/// A reader that reports what it gave up, as a drop poll does, settles such a run only once
+/// it reported it: a debt folding over it first would leave its wire never told.
+#[test]
+fn a_debt_stops_at_what_a_reporting_reader_gave_up_unreported() {
+	struct GivenUp(Range<u64>);
+	impl Beside for GivenUp {
+		fn runs(&self) -> u64 {
+			1
+		}
+		fn given_up_end(&self, key: u64) -> Option<u64> {
+			self.0.contains(&key).then_some(self.0.end)
+		}
+		fn next_held(&self, key: u64) -> Option<u64> {
+			(self.0.end > key).then_some(self.0.start.max(key))
+		}
+		fn forget(&mut self, _folded: Range<u64>) {}
+	}
+	let reporting = || Standing {
+		reports: true,
+		..Standing::default()
+	};
+	let (pool, track) = account();
+	let mut record = Record::default();
+	let mut beside = GivenUp(1..2);
+	record.delivered.insert(0);
+	record.delivered.insert(2);
+	record.reported.insert(3..4, Report::Final);
+	record.delivered.insert(4);
+	record.settle(|| track.clone(), &mut beside, reporting());
+	owe(&track, pool.used());
+	record.settle(|| track.clone(), &mut beside, reporting());
+	assert!(record.told(0), "what it handed out below folds");
+	assert!(!record.told(1), "the run it has yet to report stops the fold");
+	assert!(
+		record.told(2) && record.told(4),
+		"the settled stretch above still compacts"
+	);
+	assert_eq!(
+		record.report(1..2, &Hole::Skip, false),
+		Some(1..2),
+		"and is reported after"
+	);
+}
+
 /// A debt that needs a run this reader was promised, one given up and not reported yet or
 /// a run above one, never ends it, at any capacity: the run is owed for a moment, and
 /// what is final below it still folds.
@@ -627,7 +671,8 @@ fn a_debt_folds_fragmented_delivered_runs_under_one_final_report() {
 	let (pool, track) = account();
 	let mut record = Record::default();
 	const BASE: u64 = 1_000;
-	for n in 0..500u64 {
+	// Below `FOLD_RUNS`, so nothing folds until the debt.
+	for n in 0..30u64 {
 		let key = BASE + 2 * n;
 		record.delivered.insert(key);
 		record.tell(key..key + 1, Report::Final);
@@ -637,7 +682,7 @@ fn a_debt_folds_fragmented_delivered_runs_under_one_final_report() {
 		);
 	}
 	assert_eq!(record.reported.len(), 1, "reported coalesced into one Final run");
-	assert_eq!(record.delivered.runs(), 500, "delivered fragmented by real drops");
+	assert_eq!(record.delivered.runs(), 30, "delivered fragmented by real drops");
 	record.settle(
 		|| track.clone(),
 		&mut (),
@@ -646,7 +691,7 @@ fn a_debt_folds_fragmented_delivered_runs_under_one_final_report() {
 			..Default::default()
 		},
 	);
-	assert!(pool.used() >= 500 * RUN_OVERHEAD);
+	assert!(pool.used() >= 30 * RUN_OVERHEAD);
 
 	owe(&track, pool.used());
 	record.settle(
@@ -1009,6 +1054,7 @@ fn retire_skips_wide_withdrawable_report_in_one_step() {
 			ranges: Some(std::borrow::Cow::Owned(Cover::new(std::iter::once(
 				wide_end + 20..=wide_end + 20,
 			)))),
+			reports: false,
 		},
 	);
 	assert_eq!(
@@ -1070,6 +1116,7 @@ fn fresh_tail_skip_proofs_compact_before_expiring() {
 				handed: Some(key),
 				held: None,
 				ranges: None,
+				reports: false,
 			},
 			Some(&skips),
 		);
@@ -1122,6 +1169,7 @@ fn late_skip_proofs_compact_on_the_full_scan() {
 				handed: Some(key),
 				held: None,
 				ranges: None,
+				reports: false,
 			},
 			Some(&skips),
 		);
@@ -1196,4 +1244,229 @@ fn debt_fold_skips_wide_pending_gap_in_delivered_prefix() {
 		Some((&(wide_end..wide_end + 100), &Report::Final)),
 		"final stretch above wide pending gap must fold under debt"
 	);
+}
+
+/// A track on a pool that never presses its readers, as `Pool::unbounded()` is by default.
+fn unbounded() -> (cache::Pool, Arc<cache::Track>) {
+	let pool = cache::Pool::unbounded();
+	let track = cache::Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
+	(pool, track)
+}
+
+/// Misses beside a record, as a reader's fills keep them: given up for good, judged stale, or
+/// still asked.
+#[derive(Default)]
+struct Verdicts {
+	given_up: RangeSet<u64>,
+	stale: RangeSet<u64>,
+	asked: RangeSet<u64>,
+}
+
+impl Beside for Verdicts {
+	fn runs(&self) -> u64 {
+		(self.given_up.len() + self.stale.len() + self.asked.len()) as u64
+	}
+	fn given_up_end(&self, key: u64) -> Option<u64> {
+		self.given_up.get(&key).map(|run| run.end)
+	}
+	fn next_held(&self, key: u64) -> Option<u64> {
+		[&self.given_up, &self.asked]
+			.into_iter()
+			.filter_map(|set| set.overlapping(&(key..u64::MAX)).next().map(|run| run.start.max(key)))
+			.min()
+	}
+	fn next_open(&self, key: u64) -> Option<u64> {
+		[&self.stale, &self.asked]
+			.into_iter()
+			.filter_map(|set| set.overlapping(&(key..u64::MAX)).next().map(|run| run.start.max(key)))
+			.min()
+	}
+	fn open_end(&self, key: u64) -> Option<u64> {
+		[&self.stale, &self.asked]
+			.into_iter()
+			.filter_map(|set| set.get(&key).map(|run| run.end))
+			.max()
+	}
+	fn forget(&mut self, folded: Range<u64>) {
+		self.given_up.remove(folded.clone());
+		assert!(
+			!self.stale.overlaps(&folded) && !self.asked.overlaps(&folded),
+			"forgot open {folded:?}"
+		);
+	}
+}
+
+/// A reporting reader joined at a live edge on an unpressed pool, serving every other group
+/// and reporting the rest dropped, each a miss given up for good, keeps its record bounded: past `FOLD_RUNS` it folds what can
+/// never change without a debt. Every key it settled stays told, and none below its start is.
+#[test]
+fn an_unpressed_reporting_reader_stays_bounded() {
+	let (pool, track) = unbounded();
+	let mut record = Record::default();
+	const BASE: u64 = 1_000;
+	let mut misses = Verdicts::default();
+	let mut most = 0;
+	for n in 0..10_000u64 {
+		let key = BASE + 2 * n;
+		record.delivered.insert(key);
+		record.tell(key..key + 1, Report::Final);
+		record.report(key + 1..key + 2, &Hole::Drop, false);
+		misses.given_up.insert(key + 1..key + 2);
+		let reader = Standing {
+			from: BASE,
+			handed: Some(key + 2),
+			..Default::default()
+		};
+		record.settle(|| track.clone(), &mut misses, reader);
+		assert!(!record.owes(), "an unbounded pool never presses");
+		most = most.max(record.runs() + misses.runs());
+	}
+	assert!(most <= 2 * FOLD_RUNS, "{most} runs at most");
+	assert_eq!(pool.used(), (record.runs() + misses.runs()) * RUN_OVERHEAD);
+	assert_eq!(
+		record.untold(BASE..BASE + 20_000),
+		RangeSet::new(),
+		"every key settled stays told"
+	);
+	assert!(
+		(BASE..BASE + 20_000)
+			.step_by(2)
+			.all(|key| record.delivered.contains(key)),
+		"every served key stays handed out"
+	);
+	assert!(!record.told(BASE - 1), "nothing below the start is told");
+}
+
+/// Without a debt, the fold stops at each key a wider budget or range could still offer again:
+/// a stale skip (reported final or not), a stale write-off, and what `beside` gave up stay as
+/// they were, while the final stretches between them fold.
+#[test]
+fn an_unpressed_fold_keeps_stale_skips_reofferable() {
+	struct GivenUp(Range<u64>);
+	impl Beside for GivenUp {
+		fn runs(&self) -> u64 {
+			1
+		}
+		fn given_up_end(&self, key: u64) -> Option<u64> {
+			self.0.contains(&key).then_some(self.0.end)
+		}
+		fn next_held(&self, key: u64) -> Option<u64> {
+			(self.0.end > key).then(|| self.0.start.max(key))
+		}
+		fn forget(&mut self, folded: Range<u64>) {
+			assert!(
+				folded.end <= self.0.start || self.0.end <= folded.start,
+				"forgot {folded:?}"
+			);
+		}
+	}
+	let (_pool, track) = roomy();
+	let mut record = Record::default();
+	// Alternating served and dropped groups, one final report over them all.
+	for key in (0..400).step_by(2) {
+		record.delivered.insert(key);
+		record.tell(key..key + 2, Report::Final);
+	}
+	// A stale skip reported on the wire, one not yet, a write-off, and a miss given up.
+	record.delivered.remove(100..101);
+	record.skipped.insert(100, Duration::from_secs(1));
+	record.delivered.remove(200..201);
+	record.reported.remove(200..201);
+	record.skipped.insert(200, Duration::from_secs(1));
+	record.delivered.remove(250..251);
+	record.written_off.insert(250..251);
+	let mut beside = GivenUp(301..302);
+	record.settle(|| track.clone(), &mut beside, Standing::default());
+
+	assert!(!record.owes());
+	assert!(record.runs() < 64, "folded to {} runs", record.runs());
+	assert_eq!(record.floor, 100, "the floor stops at the first stale skip");
+	for key in [100, 200] {
+		assert!(
+			record.skipped.widens(key, Duration::from_secs(2)),
+			"{key} offered again"
+		);
+		assert!(!record.folded(key));
+	}
+	assert!(record.written_off.contains(&250));
+	assert!(!record.told(200), "an unreported skip stays untold");
+	assert!(record.told(100), "a reported one stays reported");
+	for key in [101..200, 201..250, 251..301, 302..400] {
+		assert!(record.delivered.covers(key.clone()), "{key:?} folded as handed out");
+	}
+	let widened = record
+		.skipped
+		.widened(&super::super::subscription::Budget::Uniform(Duration::from_secs(2)));
+	assert_eq!(widened, vec![100..=100, 200..=200]);
+}
+
+/// Without a debt, the runs copied from the track's drop set stay queued to be reported, and
+/// no rescan is asked: only a debt forgets them.
+#[test]
+fn an_unpressed_fold_keeps_received_pending_runs() {
+	let (_pool, track) = roomy();
+	let mut record = Record::default();
+	for key in (0..400).step_by(2) {
+		record.delivered.insert(key);
+		record.tell(key..key + 2, Report::Final);
+	}
+	let received = Pending {
+		hole: Hole::Drop,
+		received: true,
+	};
+	record.pending.insert(500..510, received.clone());
+	record.reported.remove(200..202);
+	record.delivered.remove(200..202);
+	record.pending.insert(200..202, received.clone());
+	record.settle(|| track.clone(), &mut (), Standing::default());
+
+	assert!(record.runs() < 64, "folded to {} runs", record.runs());
+	assert!(!record.rescan, "no rescan without a debt");
+	assert_eq!(record.floor, 200, "the floor stops at the pending run");
+	assert_eq!(record.pending.get(&200), Some(&received));
+	assert_eq!(record.pending.get(&505), Some(&received));
+	assert!(record.delivered.covers(202..400), "folded above it");
+	assert_eq!(record.next_pending(false), Some((200..202, Hole::Drop)));
+}
+
+/// A record that cannot fold, as one holding a stale skip between every report, pays O(1)
+/// amortized: the threshold doubles past what the last fold left.
+#[test]
+fn an_unfoldable_record_backs_off() {
+	let (_pool, track) = roomy();
+	let mut record = Record::default();
+	for key in (0..1_000).step_by(2) {
+		record.tell(key..key + 1, Report::Final);
+		record.skipped.insert(key + 1, Duration::from_secs(1));
+		record.settle(|| track.clone(), &mut (), Standing::default());
+	}
+	assert!(
+		record.fold_at >= record.runs(),
+		"{} for {} runs",
+		record.fold_at,
+		record.runs()
+	);
+	assert!(record.fold_at <= 4 * record.runs());
+}
+
+/// Without a debt, a miss still asked or judged stale stops the fold, which steps over its whole
+/// run at once: settling scales with the runs held, never with how many keys a run spans.
+#[test]
+fn an_unpressed_fold_steps_over_open_misses_whole() {
+	let (_pool, track) = roomy();
+	let mut record = Record::default();
+	const WIDE: u64 = 1 << 50;
+	record.tell(0..WIDE + 400, Report::Final);
+	for key in (0..100).chain((WIDE..WIDE + 400).step_by(2)) {
+		record.delivered.insert(key);
+	}
+	let mut misses = Verdicts::default();
+	misses.asked.insert(150..WIDE / 2);
+	misses.stale.insert(WIDE / 2..WIDE);
+	record.settle(|| track.clone(), &mut misses, Standing::default());
+
+	assert!(record.runs() < 64, "folded to {} runs", record.runs());
+	assert_eq!(record.floor, 150, "the floor stops at the asked miss");
+	assert!(record.delivered.covers(WIDE..WIDE + 400), "folded above them");
+	assert!(!record.delivered.contains(WIDE - 1), "the stale miss is kept");
 }

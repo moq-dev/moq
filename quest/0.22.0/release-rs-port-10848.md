@@ -23,7 +23,6 @@ Public API: none. Wire: none.
 ## Related
 
 - [Sync standalone Cargo.lock files in Release RS](/quest/0.22.0/release-rs-standalone-locks.md) - sibling `0.22.x` Release RS tooling fix
-- [Disable release-plz third-party dependency updates](/quest/0.22.0/release-plz-no-deps-update.md) - sibling `0.22.x` Release RS tooling fix
 
 ## Closes
 

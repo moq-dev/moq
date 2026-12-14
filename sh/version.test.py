@@ -152,6 +152,28 @@ class Versions(unittest.TestCase):
             self.write("version.json", json.dumps({**self.config, "phase": value}))
             self.assertNotEqual(self.check(ok=False).returncode, 0)
 
+    def test_cut_stamps_only_unreleased_entries(self):
+        intro = "# Changelog\n\n## [Unreleased]\n\n"
+        entries = "### Added\n\n- New feature\n"
+        history = "\n## [0.21.2](https://example.org/compare) - 2026-01-01\n\n- Published\n"
+        headed = intro + entries + "\n## [0.22.0] - 2026-02-01\n"
+        self.write("rs/shared/CHANGELOG.md", intro + entries + history)
+        self.write("rs/promoted/CHANGELOG.md", intro + entries)
+        self.write("rs/transitive/CHANGELOG.md", headed)
+        self.write("rs/binary/CHANGELOG.md", intro + history)
+        self.cut()
+        link = "https://github.com/moq-dev/moq/compare/shared-v0.21.2...shared-v0.22.0"
+        shared = (self.root / "rs/shared/CHANGELOG.md").read_text()
+        heading = shared.splitlines()[4]
+        self.assertRegex(heading, r" - \d{4}-\d{2}-\d{2}$")
+        date = heading[-10:]
+        self.assertEqual(shared, intro + f"## [0.22.0]({link}) - {date}\n\n" + entries + history)
+        self.assertEqual(
+            (self.root / "rs/promoted/CHANGELOG.md").read_text(), intro + f"## [0.22.0] - {date}\n\n" + entries
+        )
+        self.assertEqual((self.root / "rs/transitive/CHANGELOG.md").read_text(), headed)
+        self.assertEqual((self.root / "rs/binary/CHANGELOG.md").read_text(), intro + history)
+
     def test_cut_promotes_only_published_library_dependencies_and_preserves_exemptions(self):
         before = self.snapshot()
         self.cut()

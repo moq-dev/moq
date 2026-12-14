@@ -23,7 +23,3 @@ Public API: none (behavior only). Wire: none.
 ## Closes
 
 - [#10609](https://github.com/moq-dev/moq/issues/10609)
-
-## Related
-
-- [A finished archive replay settles when its newest group was dropped](/quest/0.22.0/archive-finish-pruned-newest.md) - sibling `moq-archive` replay settling for `End::Finish`

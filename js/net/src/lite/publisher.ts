@@ -19,6 +19,7 @@ import {
 	reason,
 	StreamCode,
 	StreamError,
+	servedError,
 	TimestampMismatch,
 	toStreamCode,
 	unauthorized,
@@ -63,7 +64,7 @@ import { AnnounceStream } from "./announce_stream.ts";
 import { Answer } from "./answer.ts";
 import { Datagram as DatagramMessage, type Datagrams, DatagramsInfo, DatagramsUpdate } from "./datagram.ts";
 import { DatagramEnd } from "./datagram-end.ts";
-import { closeViolation, servedError } from "./error.ts";
+import { closeViolation } from "./error.ts";
 import { Group as GroupMessage } from "./group.ts";
 import { Probe, probeBitrate } from "./probe.ts";
 import {
@@ -1721,6 +1722,31 @@ export class Publisher {
 			if (answer.kind === "started" || answer.kind === "withheld" || answer.kind === "answered")
 				answer.from = min(answer.from, start);
 		};
+		// Find the contiguous suffix of final drops and skips below a lite-06 join. A successful
+		// probe extends that suffix, a failed one rules out every key through the break. Neither
+		// walks those verdicts again. Mirrors Rust's TrackRun::final_reach.
+		const finalReach = (start: bigint, end: bigint): bigint | undefined => {
+			const walk = (from: bigint, to: bigint): bigint => {
+				let at = from;
+				while (at < to) {
+					const run = hooks.nextSettledDrop(track, at, to);
+					if (!run || run === "pending" || run.start !== at) break;
+					if (run.reason === "old" && run.maxAge !== undefined) break;
+					at = run.end;
+				}
+				return at;
+			};
+			if (start >= end || walk(end - 1n, end) < end) return undefined;
+			let low = start;
+			let reach = end - 1n;
+			while (low < reach) {
+				const mid = low + (reach - low) / 2n;
+				const stop = walk(mid, reach);
+				if (stop >= reach) reach = mid;
+				else low = stop + 1n;
+			}
+			return reach;
+		};
 		// Before lite-07: the keys a lowered start owes the drops of now, which nothing stores: below
 		// where delivery first started, from where it starts now, within the ranges' start and end.
 		// Mirrors the Rust `TrackRun::owed`.
@@ -2207,7 +2233,9 @@ export class Publisher {
 		// Lite-07: a group goes out at the top of the live ranges still wanting it, falling as it ages
 		// past the ones above, so its stream ranks by its own policy. The ranges covering it are read
 		// again each time it is ranked, so an update that adds a range over it, or re-adds its span
-		// under a new Range ID, moves it, as the Rust `Steer::inflight` does.
+		// under a new Range ID, moves it, as the Rust `Steer::inflight` does. So does a range placed
+		// meanwhile: a live join waiting on its upstream's answer covers every group up to its end.
+		const placements = hooks.placements(track);
 		const rankingOf = (group: group.Consumer): Ranking | undefined => {
 			if (!hasRanges(this.version)) return undefined;
 			const expiry = hooks.groupExpiry(group);
@@ -2222,7 +2250,7 @@ export class Publisher {
 						aged = lasts;
 					}
 				},
-				changed: expiry?.changed ?? [],
+				changed: [...(expiry?.changed ?? []), placements],
 			};
 		};
 
@@ -2336,16 +2364,10 @@ export class Publisher {
 							// the walk passed untold again. The walk seeks past what is told, so going over it
 							// again costs nothing there.
 							scanned = { start: 0n, end: 0n };
-							// Before lite-07, an update that names no start and changes the budget places delivery
-							// afresh, which judges the history again. A rescan would name it gap by gap and group by
-							// group, though the subscriber is owed none of it: a lite-06 track keyed by timestamp
-							// holds a gap per group, thousands a minute. So the history below the first group the
-							// budget reaches, and below where delivery started, goes out as one stale drop: only
-							// what this copy vouches for, from where a join with no budget would start, since a
-							// relay's copy below where its own feed starts may still receive the groups a wider
-							// budget re-offers upstream, and the upstream's drops of the rest. Each group re-offered
-							// lowers the start as it is served, owing the gaps between them. Mirrors the Rust
-							// `TrackRun::name_history`.
+							// A budget update places a lite-06 join afresh. As at the first START, name only
+							// the final run immediately below it. A wider budget can still serve cached groups
+							// or reverse stale verdicts, but it cannot undo a DROP on the wire. Leave earlier
+							// gaps untold until owed to avoid a drop per timestamp. Mirrors TrackRun::name_history.
 							if (
 								answer.kind === "started" &&
 								resolvesStart(this.version) &&
@@ -2364,14 +2386,11 @@ export class Publisher {
 									answer.from,
 								);
 								const vouched = hooks.joinStart(track, floor, NO_MAX_DELAY, true);
-								if (vouched < placed) {
-									// The scan leaves what it reached below the start untold, so it is named with
-									// the rest and the drop is one run per stretch untold. The wire is told, so these
-									// keys stay settled, as every drop leaves them.
-									const hole = staleHole(budget);
-									for (const gap of record?.untold(vouched, placed) ?? []) {
+								const reach = finalReach(vouched, placed);
+								if (reach !== undefined) {
+									for (const gap of record?.untold(reach, placed) ?? []) {
 										record?.tell(gap.start, gap.end);
-										if (!(await sendHole(gap.start, gap.end, hole))) return false;
+										if (!(await sendHole(gap.start, gap.end, dropHole()))) return false;
 									}
 								}
 							}
@@ -2980,7 +2999,7 @@ export class Publisher {
 			await updates;
 		} catch (err) {
 			// Only the update reader's own errors close the session, above; the track's end here.
-			stream.abort(error(err));
+			stream.abort(servedError(error(err)));
 		} finally {
 			track?.close();
 			watch.dispose();
@@ -3091,6 +3110,7 @@ export class Publisher {
 					if (reason) throw reason;
 					return;
 				}
+				if (hooks.datagramExpired(track, next)) continue;
 				// Counted as it is handed over, since the end may settle while the write is pending.
 				if (!hasDatagramTracks(this.version)) options.sent?.record(sequence);
 				await writer.write(body);

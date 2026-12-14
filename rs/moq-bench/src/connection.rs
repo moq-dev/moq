@@ -14,6 +14,8 @@ use tokio::task::JoinSet;
 
 use crate::Stats;
 
+pub(crate) mod churn;
+
 /// The single track name every broadcast publishes and subscribers look up.
 const TRACK: &str = "data";
 
@@ -60,13 +62,18 @@ struct RecvHeader {
 }
 
 /// The role one connection plays in the selected benchmark shape.
-pub enum Role {
+pub(crate) enum Role {
+	Churn(churn::Slot),
 	/// Publish and discover broadcasts within this invocation's namespace.
 	Mesh,
 	/// Publish the one broadcast every fan-out subscriber targets.
-	FanoutPublisher { path: String },
+	FanoutPublisher {
+		path: String,
+	},
 	/// Subscribe to the exact fan-out broadcast, waiting for its announcement.
-	FanoutSubscriber { path: String },
+	FanoutSubscriber {
+		path: String,
+	},
 }
 
 /// Everything one benchmark connection needs to run: its identity, the rolled
@@ -86,7 +93,7 @@ pub struct Connection {
 /// discovered via announcements.
 ///
 /// Returns only when the underlying reconnect loop permanently gives up.
-pub async fn run(ctx: Connection) {
+pub async fn run(ctx: Connection) -> anyhow::Result<()> {
 	let Connection {
 		index: connection,
 		run_id,
@@ -125,7 +132,7 @@ pub async fn run(ctx: Connection) {
 			})
 			.collect(),
 		Role::FanoutPublisher { path } => vec![(path.clone(), path.clone())],
-		Role::FanoutSubscriber { .. } => Vec::new(),
+		Role::FanoutSubscriber { .. } | Role::Churn(_) => Vec::new(),
 	};
 
 	for (relative, path) in paths {
@@ -184,6 +191,17 @@ pub async fn run(ctx: Connection) {
 				stats.clone(),
 			));
 		}
+		Role::Churn(slot) => {
+			tasks.spawn(slot.run(churn::Driver {
+				index: connection,
+				namespace,
+				rolled,
+				publish: publish.clone(),
+				consume: consume.consume(),
+				config: config.clone(),
+				stats: stats.clone(),
+			}));
+		}
 		Role::Mesh | Role::FanoutPublisher { .. } => {}
 	}
 
@@ -215,6 +233,10 @@ pub async fn run(ctx: Connection) {
 			},
 			// Surface a fatal task error, but keep running otherwise.
 			Some(res) = tasks.join_next() => {
+				if matches!(role, Role::Churn(_)) {
+					res??;
+					anyhow::bail!("churn task ended early");
+				}
 				if let Ok(Err(err)) = res {
 					tracing::debug!(connection, %err, "task ended");
 				}
@@ -225,6 +247,8 @@ pub async fn run(ctx: Connection) {
 	if connected {
 		stats.connections.fetch_sub(1, Ordering::Relaxed);
 	}
+	anyhow::ensure!(!matches!(role, Role::Churn(_)), "churn connection ended early");
+	Ok(())
 }
 
 /// Milliseconds on this process's monotonic clock since its origin, what frames are stamped with.
@@ -242,8 +266,18 @@ async fn produce(
 	track: track::Producer,
 	published: Arc<Published>,
 ) -> anyhow::Result<()> {
+	let _gauge = Gauge::inc(&published.stats.broadcasts);
+	produce_track(connection, &path, rolled, track, &published).await
+}
+
+async fn produce_track(
+	connection: u64,
+	path: &str,
+	rolled: Rolled,
+	track: track::Producer,
+	published: &Published,
+) -> anyhow::Result<()> {
 	let stats = &published.stats;
-	let _gauge = Gauge::inc(&stats.broadcasts);
 
 	// Zero fps means an idle track: keep it published but never produce.
 	if rolled.fps == 0 {
@@ -267,7 +301,7 @@ async fn produce(
 		previous = Some(start);
 		let mut header = GroupHeader {
 			connection,
-			broadcast: &path,
+			broadcast: path,
 			group: sequence,
 			fps: rolled.fps,
 			frame_size: rolled.frame_size,
@@ -464,13 +498,22 @@ fn spawn_drain(
 /// `max_delay` is the player's staleness budget: the ordered read waits that long for a
 /// group still in flight before it gives the group up and moves on.
 async fn drain(broadcast: broadcast::Consumer, max_delay: Duration, stats: &Stats) -> anyhow::Result<()> {
+	drain_track(broadcast.track(TRACK)?, max_delay, max_delay, stats).await
+}
+
+async fn drain_track(
+	source: track::Consumer,
+	join_lag: Duration,
+	max_delay: Duration,
+	stats: &Stats,
+) -> anyhow::Result<()> {
 	let _gauge = Gauge::inc(&stats.subscriptions);
 
 	let subscription = track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
-		min: Some(max_delay),
+		min: Some(join_lag),
 		max: Some(max_delay),
 	})]);
-	let mut track = broadcast.track(TRACK)?.subscribe(subscription).await?.ordered();
+	let mut track = source.subscribe(subscription).await?.ordered();
 	let mut sequence = Sequence::new(stats);
 	let mut learned_shape = false;
 	let mut established = None;
@@ -575,12 +618,22 @@ impl<'a> Sequence<'a> {
 		// Grow the denominator first, so a snapshot that acquires `groups_lost` before
 		// reading `groups_expected` never sees more lost than expected. Lost never exceeds
 		// expected, so only expected can overflow.
-		self.stats
-			.groups_expected
-			.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |expected| {
-				skipped.checked_add(1).and_then(|grown| expected.checked_add(grown))
-			})
-			.map_err(|_| anyhow::anyhow!("group number {number} overflows the expected count"))?;
+		let mut expected = self.stats.groups_expected.load(Ordering::Relaxed);
+		loop {
+			let grown = skipped
+				.checked_add(1)
+				.and_then(|grown| expected.checked_add(grown))
+				.ok_or_else(|| anyhow::anyhow!("group number {number} overflows the expected count"))?;
+			match self.stats.groups_expected.compare_exchange_weak(
+				expected,
+				grown,
+				Ordering::Relaxed,
+				Ordering::Relaxed,
+			) {
+				Ok(_) => break,
+				Err(actual) => expected = actual,
+			}
+		}
 		self.last = Some(number);
 		self.stats
 			.groups_lost

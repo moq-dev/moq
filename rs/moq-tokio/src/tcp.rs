@@ -313,12 +313,6 @@ impl TlsAcceptor {
 			let remote = tcp.peer_addr().ok();
 			let local = tcp.local_addr().ok();
 			let stats = qmux::tcp::adopt(tcp).map_err(Error::Io)?;
-			let alpn = stream
-				.get_ref()
-				.1
-				.alpn_protocol()
-				.and_then(|alpn| std::str::from_utf8(alpn).ok())
-				.map(str::to_owned);
 			let established = qmux::tls::Established::new(stream.get_ref().1);
 			let handshake = async {
 				self.qmux
@@ -328,8 +322,7 @@ impl TlsAcceptor {
 					.map_err(|err| Error::Accept(crate::error::message(err)))
 			};
 			let session = crate::server::within(deadline, handshake).await?;
-			let incoming = crate::server::Incoming::tcp(&session, Some(&self.tls), remote, local, deadline, active)
-				.with_alpn(alpn);
+			let incoming = crate::server::Incoming::tcp(&session, Some(&self.tls), remote, local, deadline, active);
 			crate::server::Request::accept_qmux(&self.server, session, incoming).await
 		})
 		.await
@@ -514,8 +507,14 @@ mod tests {
 		provider.install_default().unwrap();
 
 		let client = crate::connect::Config::default().init(Default::default()).unwrap();
-		assert!(!client.reaches(&"moqt://localhost:1/".parse().unwrap()));
-		assert!(client.reaches(&"tls://localhost:1/".parse().unwrap()));
+		assert!(matches!(
+			client.dialable(&"moqt://localhost:1/".parse().unwrap()),
+			Err(crate::Error::Undialable {
+				missing: crate::client::Missing::Quic,
+				..
+			})
+		));
+		assert!(client.dialable(&"tls://localhost:1/".parse().unwrap()).is_ok());
 		// WebSocket is its only HTTP transport, so a session on it probes no QUIC.
 		assert!(!client.on_fallback(&"https://localhost:1/".parse().unwrap(), crate::Transport::WebSocket));
 
@@ -667,10 +666,11 @@ mod tests {
 		let accept = tokio::spawn(crate::runtime::boxed(async move {
 			let request = server.accept().await.unwrap();
 			assert_eq!(request.transport(), crate::Transport::Tls);
+			let alpn = request.link().alpn.clone();
 			assert_eq!(request.path(), "/room");
 			assert_eq!(request.query(), Some("jwt=credential"));
 			let session = request.ok().await.unwrap();
-			(server, session)
+			(server, session, alpn)
 		}));
 
 		let dial = |insecure: bool| {
@@ -692,10 +692,12 @@ mod tests {
 			.expect("trusted dial timed out")
 			.expect("trusted dial failed");
 		assert_eq!(session.transport(), Some(crate::Transport::Tls));
-		let (_server, _accepted) = kio::clock::timeout(Duration::from_secs(5), accept)
+		let (_server, _accepted, alpn) = kio::clock::timeout(Duration::from_secs(5), accept)
 			.await
 			.expect("accept timed out")
 			.expect("accept task panicked");
+		let expected = format!("{}{}", WIRE_VERSION.prefix(), session.version().unwrap().alpn());
+		assert_eq!(alpn, Some(expected));
 	}
 
 	/// End-to-end failover: the preferred candidate blackholes (TEST-NET-1 never

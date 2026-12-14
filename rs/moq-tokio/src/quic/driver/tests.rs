@@ -956,6 +956,11 @@ fn rt_threaded() -> Runtime {
 	Builder::new_multi_thread().enable_all().build().unwrap()
 }
 
+/// A Retry answers the first datagram of a dial, and the redial validates on the rebound socket.
+///
+/// The client's first flight spans two datagrams, and the second can reach the server after the
+/// Retry consumed the attempt's state, as a tokenless Initial of its own. [`HoldUntilRetry`] makes
+/// that the case every run, so the test checks the outcome a network may produce at any time.
 #[tokio::test]
 async fn retry_after_rebind() {
 	let _guard = subscribe();
@@ -965,16 +970,37 @@ async fn retry_after_rebind() {
 	server
 		.rebind(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
 		.unwrap();
+	let held = Arc::new(Mutex::new(HoldState::default()));
+	let socket = wrap_udp_socket(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()).unwrap();
+	let socket: Box<dyn AsyncUdpSocket> = Box::new(HoldUntilRetry {
+		inner: socket,
+		state: held.clone(),
+	});
+	client.rebind(socket).unwrap();
 
 	timeout(Duration::from_secs(5), async {
 		let connecting = client.dial(server.local_addr(), "localhost").unwrap();
 		let incoming = server.accept().await.unwrap();
+		let client_addr = incoming.remote_address();
 		assert!(incoming.validate_address().is_none(), "a first dial is unvalidated");
 
-		let incoming = server.accept().await.unwrap();
-		let incoming = incoming
-			.validate_address()
-			.expect("the Retry token validates the redial");
+		// Each late datagram of the first flight starts a tokenless attempt, which gets a Retry
+		// the client ignores (RFC 9000 section 17.2.5.2), until the redial carries the token.
+		let mut late = 0;
+		let incoming = loop {
+			let incoming = server.accept().await.unwrap();
+			assert_eq!(incoming.remote_address(), client_addr);
+			match incoming.validate_address() {
+				Some(incoming) => break incoming,
+				None => late += 1,
+			}
+		};
+		let held = held.lock().unwrap().held;
+		assert!(held > 0, "the first flight spans more than one datagram");
+		assert!(
+			(1..=held).contains(&late),
+			"{late} unvalidated attempts from {held} late datagrams"
+		);
 		let (accepted, connected) = join!(incoming.accept().unwrap(), connecting);
 		let _server_connection = accepted.unwrap();
 		let _client_connection = connected.unwrap();
@@ -983,6 +1009,76 @@ async fn retry_after_rebind() {
 	})
 	.await
 	.expect("retried handshake must complete using the rebound socket");
+}
+
+/// A socket that sends its first datagram and holds the rest until it receives one
+#[derive(Debug)]
+struct HoldUntilRetry {
+	inner: Box<dyn AsyncUdpSocket>,
+	state: Arc<Mutex<HoldState>>,
+}
+
+#[derive(Debug, Default)]
+struct HoldState {
+	sent: bool,
+	received: bool,
+	/// How many datagrams were held
+	held: usize,
+	queue: Vec<(SocketAddr, Vec<u8>, Option<usize>)>,
+}
+
+impl AsyncUdpSocket for HoldUntilRetry {
+	fn poll_recv(
+		&self,
+		cx: &mut Context<'_>,
+		bufs: &mut [IoSliceMut<'_>],
+		meta: &mut [RecvMeta],
+	) -> Poll<io::Result<usize>> {
+		let received = self.inner.poll_recv(cx, bufs, meta);
+		if let Poll::Ready(Ok(_)) = received {
+			let mut state = self.state.lock().unwrap();
+			state.received = true;
+			for (destination, contents, segment_size) in state.queue.drain(..) {
+				self.inner
+					.try_send(&kuic_sock::udp::Transmit {
+						destination,
+						ecn: None,
+						contents: &contents,
+						segment_size,
+						src_ip: None,
+					})
+					.unwrap();
+			}
+		}
+		received
+	}
+
+	fn try_send(&self, transmit: &kuic_sock::udp::Transmit<'_>) -> io::Result<()> {
+		{
+			let mut state = self.state.lock().unwrap();
+			if state.sent && !state.received {
+				let segments = transmit
+					.segment_size
+					.map_or(1, |size| transmit.contents.len().div_ceil(size));
+				state.held += segments;
+				state
+					.queue
+					.push((transmit.destination, transmit.contents.to_vec(), transmit.segment_size));
+				return Ok(());
+			}
+		}
+		self.inner.try_send(transmit)?;
+		self.state.lock().unwrap().sent = true;
+		Ok(())
+	}
+
+	fn poll_writable(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		self.inner.poll_writable(cx)
+	}
+
+	fn local_addr(&self) -> io::Result<SocketAddr> {
+		self.inner.local_addr()
+	}
 }
 
 #[tokio::test]
@@ -1809,6 +1905,39 @@ async fn connect_self(endpoint: &Endpoint) -> (Connection, Connection) {
 		endpoint.accept().await.unwrap().accept().unwrap().await
 	})
 	.unwrap()
+}
+
+/// Whether a connection offers moq-net its probe target follows the controller `set_congestion`
+/// swaps in, and every offer is the one target, so a session holding it keeps steering the
+/// connection across swaps
+#[tokio::test]
+async fn probe_follows_set_congestion() {
+	let _guard = subscribe();
+	let endpoint = endpoint();
+	let (conn, server) = connect_self(&endpoint).await;
+	// kuic's default, BBR3, probes for bandwidth.
+	let probe = conn.probe().expect("BBR3 probes");
+	let target = moq_net::bandwidth::Rate::from_bps(8_000_000);
+	probe.set_target(target);
+
+	conn.set_congestion(Arc::new(kongest::cubic::Config::default()));
+	assert!(conn.probe().is_none(), "CUBIC never probes");
+	assert!(conn.stats().path.cwnd < u64::MAX);
+
+	conn.set_congestion(Arc::new(kongest::bbr3::Config::default()));
+	let probe = conn.probe().expect("BBR3 probes again");
+	assert_eq!(probe.target(), target, "one target across swaps");
+
+	// The swapped-in controller carries the connection.
+	let mut send = conn.open_uni(Default::default()).await.unwrap();
+	send.write_all(&[0xab_u8; 64 * 1024][..]).await.unwrap();
+	drop(send.finish());
+	let mut recv = server.accept_uni().await.unwrap();
+	let data = timeout(Duration::from_secs(10), recv.read_to_end(usize::MAX))
+		.await
+		.expect("timed out")
+		.unwrap();
+	assert_eq!(data.len(), 64 * 1024);
 }
 
 /// Wait until the peer's STOP_SENDING has been processed
@@ -3284,5 +3413,65 @@ fn fin_lease_survives_a_later_reset() {
 		assert!(recv.poll_received_reset(&kio::Waiter::noop()).is_pending());
 		assert_eq!(recv.read_to_end(3).await.unwrap(), b"bc");
 		assert_eq!(recv.received_reset().await.unwrap(), None);
+	});
+}
+
+#[test]
+fn connection_wakes_wait_until_unlock() {
+	let mutex = super::mutex::Mutex::new(());
+	let (waker, counter) = new_count_waker();
+	let waiter = kio::Waiter::new(waker);
+	let mut list = kio::WaiterList::new();
+	list.register(&waiter);
+	let guard = mutex.lock();
+	list.wake();
+	assert_eq!(counter.wakes(), 0);
+	drop(guard);
+	assert_eq!(counter.wakes(), 1);
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn dropping_after_the_final_write_delivers_data_and_fin_together() {
+	use moq_net::transport::poll::SendStream as _;
+	kio::clock::sim::run(async {
+		let link = Controlled::connect().await;
+		let client = crate::quic::web::Session::raw(link.conn.clone());
+		let mut send = client.open_uni(Default::default()).await.unwrap();
+		let before = link.conn.stats().frame_tx.stream;
+		let mut data = &b"last"[..];
+		assert!(matches!(
+			send.poll_write_buf_fin(&kio::Waiter::noop(), &mut data),
+			Poll::Ready(Ok(4))
+		));
+		// No yield to the driver or the peer before drop.
+		drop(send);
+		let mut recv = link.peer.accept_uni().await.unwrap();
+		let mut lease = recv.lease(4).await.unwrap();
+		assert!(lease.is_fin());
+		assert_eq!(lease.copy_to_bytes(4), &b"last"[..]);
+		lease.release();
+		assert_eq!(link.conn.stats().frame_tx.stream - before, 1);
+	});
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn close_capsule_and_fin_share_a_stream_frame() {
+	use crate::quic::web;
+	kio::clock::sim::run(async {
+		let link = Controlled::connect().await;
+		// Drain the fixture's warmup stream before HTTP/3 accepts its control stream.
+		let mut warmup = link.conn.accept_uni().await.unwrap();
+		assert!(warmup.read_chunk(1).await.unwrap().is_none());
+		let (client, server) = tokio::try_join!(
+			web::Session::connect(link.conn.clone(), url::Url::parse("https://localhost/").unwrap()),
+			async { web::Request::accept(link.peer.clone()).await?.ok().await },
+		)
+		.unwrap();
+		let before = link.peer.stats().frame_tx.stream;
+		server.close(2, "unauthorized");
+		assert!(matches!(client.closed().await, web::Error::Closed(2, reason) if reason == "unauthorized"));
+		assert_eq!(link.peer.stats().frame_tx.stream - before, 1);
 	});
 }

@@ -69,6 +69,43 @@ fn transports() {
 	}
 }
 
+/// WebTransport costs one round trip over raw QUIC, its CONNECT, and no more: the server sends
+/// its HTTP/3 SETTINGS in its first 1-RTT flight (0.5-RTT data), so the client holds them by the
+/// time its own handshake completes and sends its CONNECT at once.
+#[test]
+fn webtransport_startup() {
+	const LATENCY: Duration = Duration::from_millis(50);
+	const RTT: Duration = Duration::from_millis(100);
+	let startup = |scheme: &'static str| {
+		kio::clock::sim::run(async move {
+			let network = Network::new(1);
+			let server = Server::start(&network, server_addr(1)).await;
+			let start = Instant::now();
+			let (connection, _publisher) = publish(&network, &[server.addr], scheme, &server.fingerprints, |client| {
+				let path = Path {
+					latency: LATENCY,
+					link: Link::default(),
+				};
+				network.path(client, server.addr, |p| *p = path.clone());
+				network.path(server.addr, client, |p| *p = path);
+			});
+			let _connection = kio::clock::timeout(TIMEOUT, connection)
+				.await
+				.expect("never connected")
+				.expect("the dial failed");
+			Instant::now() - start
+		})
+	};
+	let quic = startup("moqt");
+	let webtransport = startup("https");
+	// Each round trip also carries the packets' transmission times, a few microseconds.
+	let extra = webtransport.saturating_sub(quic);
+	assert!(
+		extra > RTT / 2 && extra < RTT * 3 / 2,
+		"raw QUIC connected after {quic:?}, WebTransport after {webtransport:?}"
+	);
+}
+
 /// Happy Eyeballs across two addresses: the first answers over a path whose handshake takes
 /// seconds, so the client dials the second after the race delay, and that one wins.
 #[test]

@@ -1345,8 +1345,9 @@ async fn export_declared(reorder: u8, groups: &[&[u64]]) -> (Export<crate::catal
 }
 
 /// A rendition that declares its reorder depth decodes each group from that group's frames: its
-/// first frames a tick apart below its earliest presentation, wrapping the 33-bit DTS below the
-/// timeline's zero, and the rest at its presentation slots.
+/// first frames a frame period apart below its earliest presentation, wrapping the 33-bit DTS
+/// below the timeline's zero, and the rest at its presentation slots. The first group, presenting
+/// from zero, steps a tick apart, so the schedule, which starts at zero, keeps its spacing.
 #[tokio::test(start_paused = true)]
 async fn export_declared_reorder_decodes_each_group_from_its_frames() {
 	let (mut export, _keep) = export_declared(2, &[&[0, 160, 80, 40, 120], &[400, 560, 480, 440, 520]]).await;
@@ -1365,13 +1366,123 @@ async fn export_declared_reorder_decodes_each_group_from_its_frames() {
 			(ms(80), 0),
 			(ms(40), ms(40)),
 			(ms(120), ms(80)),
-			(ms(400), ms(400) - 2),
-			(ms(560), ms(400) - 1),
+			(ms(400), ms(320)),
+			(ms(560), ms(360)),
 			(ms(480), ms(400)),
 			(ms(440), ms(440)),
 			(ms(520), ms(480)),
 		]
 	);
+}
+
+/// A declared rendition the catalog renames onto the PID of one it dropped decodes its first group
+/// after the dropped one's last frame, though that group's leading frames would otherwise step two
+/// frames apart: DTS never steps back on the PID.
+#[tokio::test(start_paused = true)]
+async fn a_track_taking_over_a_pid_decodes_after_the_one_before() {
+	pid_takeover(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pid_takeover_reads_the_new_group_before_the_old_tail() {
+	pid_takeover(true).await;
+}
+
+async fn pid_takeover(backpressured: bool) {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(
+		&mut broadcast,
+		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
+	)
+	.unwrap();
+	let mut rendition = |name: &str| {
+		let track = broadcast
+			.create_track(name, hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let mut config = VideoConfig::new(H264 {
+			profile: 0x64,
+			constraints: 0,
+			level: 0x1f,
+			in_band: true,
+		});
+		config.reorder = Some(2);
+		let mut guard = catalog.modify(None).unwrap();
+		guard.video.renditions.retain(|_, _| false);
+		guard.video.renditions.insert(name.into(), config);
+		guard.ext.mpegts.tracks.insert(name.into(), tscat::Track::new(0x101));
+		track
+	};
+	let write = |track: &moq_net::track::Producer, stamps: &[u64]| {
+		let mut group = Lazy::new(track);
+		let frames: Vec<_> = (stamps.iter().enumerate())
+			.map(|(index, &ms)| Frame {
+				timestamp: Timestamp::from_millis(ms).unwrap(),
+				decode: None,
+				duration: None,
+				keyframe: index == 0,
+				payload: match index {
+					0 => annexb(&[SPS, PPS, &[0x65, 0xab, 0xcd]]),
+					_ => annexb(&[&[0x41, 0xab, 0xcd]]),
+				},
+			})
+			.collect();
+		HangWire::legacy(Kind::Video)
+			.write(&mut group.writer(), &frames)
+			.unwrap();
+		group.finish().unwrap();
+	};
+
+	let old = rendition("a");
+	write(&old, &[0, 160, 80, 40, 120]);
+	let tail = &[200, 360, 280, 240, 320];
+	let mut export = open_ts(
+		crate::source::announced(&consumer).await,
+		crate::catalog::CatalogFormat::Hang,
+		RECORDING_MAX_AGE,
+	)
+	.await
+	.unwrap();
+	let mut frames = poll_frames(&mut export);
+	let mut replace = || {
+		let new = rendition("b");
+		write(&new, &[400, 560, 480, 440, 520]);
+		new
+	};
+	let (new, _old) = if backpressured {
+		// Read the replacement before the old track can supply its tail, without advancing
+		// to the replacement's departure (which would retire the old track).
+		let new = replace();
+		frames.extend(poll_frames(&mut export));
+		write(&old, tail);
+		(new, old.finish().unwrap())
+	} else {
+		write(&old, tail);
+		let finished = old.finish().unwrap();
+		frames.extend(poll_frames(&mut export));
+		let new = replace();
+		frames.extend(poll_frames(&mut export));
+		(new, finished)
+	};
+	write(&new, &[600, 760, 680, 640, 720]);
+	let _new = new.finish().unwrap();
+	catalog.finish().unwrap();
+	let (rest, end) = drain_to_end(&mut export).await;
+	end.unwrap();
+	frames.extend(rest);
+
+	let bytes: Vec<u8> = frames.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
+	let timing = video_pes_timing(&bytes);
+	assert_eq!(timing.len(), 20, "both renditions went out whole");
+	// Signed, so the first group's leading frames, wrapped below zero, sort first.
+	let dts: Vec<i64> = (timing.iter()).map(|&(_, dts)| ((dts << 31) as i64) >> 31).collect();
+	assert!(dts.is_sorted_by(|a, b| a < b), "DTS stepped back on the PID: {dts:?}");
+	if backpressured {
+		assert_eq!(&dts[10..13], &[35998, 35999, 36000]);
+	} else {
+		assert_eq!(&dts[10..13], &[25202, 30601, 36000]);
+	}
+	assert_eq!(&dts[15..18], &[46800, 50400, 54000]);
 }
 
 /// Open-GOP leading pictures an export trims, because it started at their group, still take
@@ -1395,8 +1506,8 @@ async fn trimmed_leading_pictures_keep_their_slots() {
 	assert_eq!(
 		kept[5..],
 		[
-			(ms(400), ms(320) - 2),
-			(ms(320), ms(320) - 1),
+			(ms(400), ms(240)),
+			(ms(320), ms(280)),
 			(ms(360), ms(320)),
 			(ms(560), ms(360)),
 			(ms(480), ms(400)),
@@ -13408,4 +13519,49 @@ async fn unpadded_mp2_keeps_within_its_decoder_buffer() {
 		peak = peak.max(arrived - removed);
 	}
 	assert!(peak <= B, "B peaked at {peak} of its {B} bytes");
+}
+
+#[test]
+fn mpegts_catalog_rejects_invalid_pids_before_assignment() {
+	for pid in [0, 8191, 8192] {
+		let mut catalog = hang::Catalog::<tscat::Ext>::default();
+		catalog.ext.mpegts.tracks.insert("data".into(), tscat::Track::new(pid));
+		assert!(
+			catalog
+				.ext
+				.mpegts
+				.validate_catalog(&catalog, &moq_net::Path::new("a/pub").unwrap())
+				.is_err()
+		);
+	}
+}
+
+#[test]
+fn mpegts_catalog_decodes_only_valid_metadata() {
+	use serde_json::json;
+	for pid in [0, 1, 8190, 8191, 8192] {
+		for section in [
+			json!({"tracks":{"a":{"pid":pid}}}),
+			json!({"program":{"programNumber":1,"transportStreamId":2,"pmtPid":pid}}),
+			json!({"passthrough":{"track":"ts","pcrPid":pid}}),
+			json!({"si":{pid.to_string():{"0":{"track":"si"}}}}),
+		] {
+			assert_eq!(
+				serde_json::from_value::<tscat::Mpegts>(section.clone()).is_ok(),
+				(1..=8190).contains(&pid),
+				"{section}"
+			);
+		}
+	}
+}
+
+#[test]
+fn mpegts_catalog_matches_hang_validation() {
+	let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("test_data/catalog.json")).unwrap();
+	for case in cases {
+		let catalog = serde_json::from_value::<hang::Catalog<tscat::Ext>>(case["catalog"].clone());
+		let base = moq_net::Path::new(case["base"].as_str().unwrap_or("a/pub")).unwrap();
+		let valid = catalog.is_ok_and(|catalog| catalog.ext.mpegts.validate_catalog(&catalog, &base).is_ok());
+		assert_eq!(valid, case["valid"], "{case}");
+	}
 }

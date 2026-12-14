@@ -511,7 +511,7 @@ fn lease(conn: &mut Connection, id: StreamId, want: usize, received: &mut Receiv
 			Poll::Ready(Err(recv::Error::Closed)) => return true,
 			Poll::Ready(Err(err)) => {
 				match err {
-					recv::Error::Reset(_) => received.reset += 1,
+					recv::Error::Reset(_) | recv::Error::Truncated(_) => received.reset += 1,
 					recv::Error::Evicted => received.evicted += 1,
 					err => panic!("lease failed: {err}"),
 				}

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as cache from "./cache.ts";
-import { TooFarBehind } from "./error.ts";
+import { StreamCode } from "./error.ts";
 import { hooks } from "./internal.ts";
 import { withMax } from "./subscription.test-util.ts";
 import { Timestamp } from "./time.ts";
@@ -81,7 +81,7 @@ test("the sweep expires idle groups across tracks without a write", async () => 
 		await clock.advance(1_000);
 		for (const group of stalled) expect(group.closed.peek()).toBeUndefined();
 		await clock.advance(1_000 + 500);
-		for (const group of stalled) expect(group.closed.peek()).toBeInstanceOf(TooFarBehind);
+		for (const group of stalled) expect(group.closed.peek()).toMatchObject({ code: StreamCode.Evicted });
 		for (const track of tracks) expect(await cached(track)).toEqual([1n]);
 	});
 });

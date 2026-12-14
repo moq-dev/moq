@@ -207,7 +207,7 @@ impl Writer<'_> {
 		};
 		state.cap(&group.handle())?;
 		state.commit_group(&group.handle(), state::Placement::Publish);
-		Ok(Some((Received::Group(group), adopted)))
+		Ok(Some((Received::Group(group.publish()), adopted)))
 	}
 
 	/// Skip `groups`, returning the cached keys it left alone, since a copy finished them
@@ -248,7 +248,7 @@ impl Writer<'_> {
 		deferred.wake();
 		// Ended with the track guard released.
 		for group in writers {
-			group.abort_dropped(Error::Stream(StreamError::Cancel));
+			group.abort_unfinished(group::Abort::Received(Error::Stream(StreamError::Cancel)));
 		}
 	}
 
@@ -353,9 +353,13 @@ impl Writer<'_> {
 	/// Settle the readers of each group still arriving that `hole` ended, with the track guard
 	/// released.
 	pub(super) fn abort_open(open: Vec<group::Handle>, hole: &Hole) {
-		let error = Error::Stream(hole.error());
+		let abort = if *hole == Hole::superseded() {
+			group::Abort::LegacyDrop
+		} else {
+			group::Abort::Received(Error::Stream(hole.error()))
+		};
 		for group in open {
-			group.abort_dropped(error.clone());
+			group.abort_unfinished(abort.clone());
 		}
 	}
 }
@@ -599,7 +603,7 @@ impl Producer {
 		drop(state);
 		deferred.wake();
 
-		Ok(group)
+		Ok(group.publish())
 	}
 
 	#[cfg(all(test, feature = "async"))]
@@ -682,7 +686,8 @@ impl Producer {
 	/// already exists, or a group [`Requests::drop_groups`] gave up, is
 	/// [`Error::ProtocolViolation`]; on a copy a session received, a drop its wire gave there
 	/// is forgotten instead. Consumers only see end-of-stream
-	/// once the live edge reaches the end's group. Use [`Self::finish`] to finish at the live
+	/// once the live edge reaches the end's group, where a [`Requests::drop_groups`] above the
+	/// newest group moves the edge as a produced group would. Use [`Self::finish`] to finish at the live
 	/// edge, or past it when [`Requests::drop_groups`] gave up a higher group.
 	///
 	/// Repeating the declared end is a no-op, and a mid-group end may refine the group
@@ -892,14 +897,15 @@ impl Producer {
 		}
 	}
 
-	/// Record how the upstream publisher answered a range of this lite-07 copy asking the live
-	/// join `min` behind the live edge through `end`: at group `start`, or `None` for nothing
-	/// to deliver, asked under at most `budget`. It replaces the join's earlier answer, and
-	/// places every reader of that join that began waiting before now, within the budget.
-	/// Returns the tick it was recorded at.
+	/// Record how the upstream publisher answered the range `id` of this lite-07 copy asking
+	/// the live join `min` behind the live edge through `end`: at group `start`, or `None` for
+	/// nothing to deliver, asked under at most `budget`. It replaces that range's earlier
+	/// answer, and places every reader of that join that began waiting before now, within the
+	/// budget. Returns the tick it was recorded at.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn answer_join(
 		&self,
+		id: u64,
 		min: Option<Duration>,
 		end: Option<u64>,
 		start: Option<u64>,
@@ -915,23 +921,22 @@ impl Producer {
 			.cache_state_mut()
 			.upstream
 			.join_answers
-			.insert((min, end), JoinAnswer { start, budget, tick });
+			.entry((min, end))
+			.or_default()
+			.insert(id, JoinAnswer { start, budget, tick });
 		// A reader's join waiting on the upstream's answer places now.
 		state.cache_state_mut().upstream.placing += 1;
 		tick
 	}
 
-	/// Forget the answers of the live joins `keep` rejects: no live range asks them, so no
-	/// reader waits on them.
+	/// Forget the answers of the ranges `keep` rejects, by Range ID and the live join each
+	/// answered: no live range asks that join under that ID any more, so its answer is no
+	/// subscriber's to judge.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn retain_joins(&self, keep: impl Fn(Option<Duration>, Option<u64>) -> bool) {
+	pub(crate) fn retain_joins(&self, keep: impl Fn(u64, Option<Duration>, Option<u64>) -> bool) {
 		let stale = |state: &TrackState| {
-			state
-				.cache_state()
-				.upstream
-				.join_answers
-				.keys()
-				.any(|&(min, end)| !keep(min, end))
+			(state.cache_state().upstream.join_answers.iter())
+				.any(|(&(min, end), answers)| answers.keys().any(|&id| !keep(id, min, end)))
 		};
 		if !stale(&self.state.read()) {
 			return;
@@ -941,7 +946,10 @@ impl Producer {
 				.cache_state_mut()
 				.upstream
 				.join_answers
-				.retain(|&(min, end), _| keep(min, end));
+				.retain(|&(min, end), answers| {
+					answers.retain(|&id, _| keep(id, min, end));
+					!answers.is_empty()
+				});
 		}
 	}
 
@@ -1805,6 +1813,10 @@ impl Requests {
 	/// re-creates a group it dropped breaks that for its own broadcast alone. Unlike a group, a
 	/// drop needs no track info, so it lands before the request is accepted too.
 	///
+	/// On the publisher's own track, a drop above its newest group moves the live edge as a
+	/// produced group would: an end declared just past it settles, and readers ask fills for the
+	/// keys below, as history rather than as owed to the live feed.
+	///
 	/// Once the track declared its end, naming any group at or past it is [`Error::Closed`], and
 	/// nothing is recorded: no group exists there to give up. A handle a renewal retired records
 	/// nothing either, with [`Error::Dropped`].
@@ -2216,7 +2228,8 @@ impl Routed {
 		let routes = super::super::resume::Producer::new();
 		let logical = Request::new(broadcast.clone(), name)
 			.routes(routes.consume())
-			.accept(info.clone());
+			.stage(info.clone())
+			.commit();
 		let copy = Producer::new(broadcast, name, info);
 		routes.serve(copy.consume());
 		Self { logical, copy, routes }
@@ -2318,6 +2331,48 @@ impl EdgesBench {
 			.expect("open");
 		let read = self.reader.poll_read_frame(&kio::Waiter::noop());
 		assert!(matches!(read, Poll::Ready(Ok(Some(_)))), "{read:?}");
+	}
+}
+
+/// A track holding `empty` empty groups between a stamped group and a stamped edge whose own
+/// span outruns [`Self::BUDGET`], for benches: every group below the edge is stale by its first
+/// frame, so a live join placed at the oldest judges each in turn.
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+pub(crate) struct JoinBench {
+	producer: Producer,
+	_edge: group::Producer,
+	edge: u64,
+}
+
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+impl JoinBench {
+	/// The join's budget, which the edge's span outruns.
+	const BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+
+	pub(crate) fn new(empty: u64) -> Self {
+		let producer = Producer::new(Arc::new(broadcast::Info::default()), "join", Info::timed());
+		let frame = |millis| frame::Frame::new(Timestamp::from_millis(millis).expect("fits"), bytes::Bytes::new());
+		let mut first = producer.append_next().expect("open");
+		first.write_frame(frame(0)).expect("open");
+		first.finish().expect("open");
+		for _ in 0..empty {
+			producer.append_next().expect("open").finish().expect("open");
+		}
+		let mut edge = producer.append_next().expect("open");
+		edge.write_frame(frame(1000)).expect("open");
+		edge.write_frame(frame(3000)).expect("open");
+		Self {
+			producer,
+			edge: edge.start,
+			_edge: edge,
+		}
+	}
+
+	/// Where a live join placed at the oldest group starts: the edge, past every group stale.
+	pub(crate) fn join(&self) -> u64 {
+		let start = self.producer.state.read().join_start(0, Self::BUDGET);
+		assert_eq!(start, self.edge, "every group below the edge is stale");
+		start
 	}
 }
 
@@ -2849,5 +2904,58 @@ impl ArrivalRead<'_> {
 			}
 		}
 		gone
+	}
+}
+
+/// A live join newest first over the whole history oldest first, reading by rank a backlog of
+/// groups a second apart that the live join finds stale, for the `publisher` bench: each read
+/// hands out the oldest by the history, so a live join judging the backlog afresh on every read
+/// shows up as a slope over it.
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+pub(crate) struct RankedBench {
+	_producer: Producer,
+	subscriber: Subscriber,
+	/// The groups left for the history.
+	stale: u64,
+}
+
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+impl RankedBench {
+	/// `backlog` groups, of which the live join reads the newest two.
+	pub(crate) fn new(backlog: u64) -> Self {
+		use crate::{Timestamp, frame::Frame};
+		let producer = Producer::new(Arc::new(crate::broadcast::Info::default()), "bench", Info::timed());
+		let live = Range::from(Start::within(Duration::from_secs(1))).with_priority(9);
+		let history = Range::ALL.with_priority(1).with_order(Order::Ascending);
+		let subscriber = producer.subscribe(Subscription::default().with_ranges([live, history]));
+		for key in 0..backlog {
+			let mut group = producer.create_empty(crate::group::Info { start: key }).unwrap();
+			let at = Timestamp::from_millis(key * 1000).unwrap();
+			group.write_frame(Frame::new(at, &b"x"[..])).unwrap();
+			group.finish().unwrap();
+		}
+		let mut bench = Self {
+			_producer: producer,
+			subscriber,
+			stale: backlog.saturating_sub(2),
+		};
+		for _ in 0..backlog.min(2) {
+			bench.read();
+		}
+		bench
+	}
+
+	/// Hand out the whole stale backlog.
+	pub(crate) fn drain(&mut self) {
+		for _ in 0..self.stale {
+			self.read();
+		}
+	}
+
+	fn read(&mut self) {
+		let std::task::Poll::Ready(Ok(Some(_))) = self.subscriber.poll_recv_group_above(None, &kio::Waiter::noop())
+		else {
+			panic!("a group is unread");
+		};
 	}
 }

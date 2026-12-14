@@ -120,8 +120,8 @@ did not shorten the critical `moq-net` test unit. kixel-ai/rust2's nightly
 benchmark agrees across 8 runs: clean builds 1-7% slower, a hub edit 2-6%
 faster, for 8-15% more CPU. The ceiling is small anyway: the queue's test
 build is 37% of its job time, and cargo runs fewer than 8 units for only
-27% of it. The pinned nightly also fails the gate today, since it deprecates
-`fetch_update` and the gate denies warnings.
+27% of it. The pinned nightly once failed the gate, since it deprecates
+`fetch_update` and the gate denies warnings; no call sites remain.
 
 Decided 2026-10-15: local CPU admission, test-cost reductions, and setup
 reductions are all m0. `quest gate` owns generic command admission; repositories

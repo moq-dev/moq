@@ -31,6 +31,15 @@ pub struct Client {
 		setting = "limits.client.announces"
 	)]
 	pub announces: usize,
+	/// Maximum tracks the client's TRACKS listings may have the relay hold at once, across
+	/// every broadcast listed. A listing past it fails alone; the session stays.
+	#[usage(
+		long = "limits-client-tracks",
+		env = "MOQ_LIMITS_CLIENT_TRACKS",
+		default = "1000",
+		setting = "limits.client.tracks"
+	)]
+	pub tracks: usize,
 	/// Bytes of path a client's moq-lite-07 announcements may name in all, e.g. "256KiB".
 	///
 	/// An announcement may copy most of its path from another, so a few bytes on the wire
@@ -63,6 +72,7 @@ impl Default for Client {
 	fn default() -> Self {
 		Self {
 			announces: 1000,
+			tracks: 1000,
 			announce_bytes: Size::from(256 << 10),
 			live_edges: Size::from(256 << 20),
 		}
@@ -72,7 +82,10 @@ impl Default for Client {
 impl Client {
 	/// The session limits, refusing a zero `live_edges`.
 	pub(crate) fn resolve(&self) -> anyhow::Result<moq_net::session::Limits> {
-		resolve(self.announces, self.announce_bytes, self.live_edges, "limits.client")
+		let mut limits = resolve(self.announce_bytes, self.live_edges, "limits.client")?;
+		limits.announces = self.announces;
+		limits.tracks = self.tracks;
+		Ok(limits)
 	}
 }
 
@@ -89,6 +102,15 @@ pub struct Peer {
 		setting = "limits.peer.announces"
 	)]
 	pub announces: usize,
+	/// Maximum tracks the peer's TRACKS listings may have the relay hold at once, across
+	/// every broadcast listed. A listing past it fails alone; the session stays.
+	#[usage(
+		long = "limits-peer-tracks",
+		env = "MOQ_LIMITS_PEER_TRACKS",
+		default = "100000",
+		setting = "limits.peer.tracks"
+	)]
+	pub tracks: usize,
 	/// Bytes of path a peer's moq-lite-07 announcements may name in all, e.g. "16MiB". A zero
 	/// or "none" is refused.
 	#[usage(
@@ -119,6 +141,7 @@ impl Default for Peer {
 	fn default() -> Self {
 		Self {
 			announces: 100000,
+			tracks: 100000,
 			announce_bytes: Size::from(16 << 20),
 			live_edges: Size::NONE,
 			quic: Quic::default(),
@@ -129,7 +152,10 @@ impl Default for Peer {
 impl Peer {
 	/// The session limits, refusing a zero `live_edges`.
 	pub(crate) fn resolve(&self) -> anyhow::Result<moq_net::session::Limits> {
-		resolve(self.announces, self.announce_bytes, self.live_edges, "limits.peer")
+		let mut limits = resolve(self.announce_bytes, self.live_edges, "limits.peer")?;
+		limits.announces = self.announces;
+		limits.tracks = self.tracks;
+		Ok(limits)
 	}
 }
 
@@ -225,14 +251,10 @@ impl Quic {
 	}
 }
 
-fn resolve(
-	announces: usize,
-	announce_bytes: Size,
-	live_edges: Size,
-	section: &str,
-) -> anyhow::Result<moq_net::session::Limits> {
+/// The byte-sized session limits, refusing values that would leave announced paths unbounded
+/// or shed every live edge.
+fn resolve(announce_bytes: Size, live_edges: Size, section: &str) -> anyhow::Result<moq_net::session::Limits> {
 	let mut limits = moq_net::session::Limits::default();
-	limits.announces = announces;
 	// Announcements always hold their paths, so their bytes are always bounded.
 	let key = format!("{section}.announce_bytes");
 	// A session always holds its claims' paths, so "none" is no bound here either.

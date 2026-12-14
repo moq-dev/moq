@@ -1,4 +1,4 @@
-# drill: bursts_cross_a_flapping_peer::loopback
+# drill: bursts_cross_a_flapping_peer::simulated
 # expect: stalled with the route withdrawn
 #
 # Removes redialing a cluster peer whose link was lost. The edge stops driving

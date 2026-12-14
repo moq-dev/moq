@@ -453,9 +453,16 @@ mod unix {
 		}
 
 		fn shutdown(&self) {
-			// SAFETY: the descriptor is live for as long as `self`. A socket already shut down
-			// or reset refuses it, which leaves nothing to do.
-			unsafe { libc::shutdown(self.fd.as_raw_fd(), libc::SHUT_RDWR) };
+			// Shut down reads too so Linux stops counting incoming bytes during linger.
+			// SAFETY: self owns the descriptor throughout both calls.
+			unsafe {
+				let fd = self.fd.as_raw_fd();
+				let result = libc::shutdown(fd, libc::SHUT_RDWR);
+				// After peer FIN, macOS can reject SHUT_RDWR before sending our FIN.
+				if cfg!(target_os = "macos") && result != 0 {
+					libc::shutdown(fd, libc::SHUT_WR);
+				}
+			}
 		}
 	}
 

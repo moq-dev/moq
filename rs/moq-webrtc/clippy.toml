@@ -13,6 +13,7 @@ disallowed-methods = [
     { path = "tokio::time::interval", reason = "use the ambient clock: kio::clock::interval()" },
     { path = "tokio::time::timeout_at", reason = "use deadlines from the ambient clock" },
     { path = "tokio::time::interval_at", reason = "tick on the ambient clock" },
+    { path = "core::sync::atomic::Atomic::fetch_update", reason = "deprecated in Rust 1.99 and try_update needs 1.95: loop on compare_exchange_weak" },
 ]
 
 disallowed-types = [

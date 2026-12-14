@@ -120,7 +120,13 @@ esac
 	}
 };
 
+test("only chained shipping size failures alert", () => {
+	expect(condition({ name: "Shipping sizes", event: "workflow_run", conclusion: "failure" })).toBe(true);
+	expect(condition({ name: "Shipping sizes", event: "workflow_dispatch", conclusion: "failure" })).toBe(false);
+});
+
 test("a failed cron run files no issue", async () => {
+	expect(await fileIssue({ name: "Shipping sizes", event: "workflow_run", ref: "main" }, [])).toEqual([]);
 	expect(await fileIssue({ name: "Nightly", event: "schedule", ref: "main" }, [])).toEqual([]);
 });
 

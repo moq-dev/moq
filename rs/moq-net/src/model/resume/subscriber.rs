@@ -196,15 +196,19 @@ impl Subscriber {
 			.collect()
 	}
 
+	/// Skip a reservation the containing front judged stale, on the copy that offered it.
+	pub(in super::super) fn skip_stale(&mut self, candidate: Candidate) {
+		self.disarm();
+		let mut reader = self.reader();
+		let (_, sub) = candidate.subscriber(&mut reader);
+		sub.skip_stale(candidate.reserved);
+	}
+
 	/// Park `waiter` on the group `candidate` reserved going stale, as its copy judges it.
 	pub(in super::super) fn watch_stale(&self, candidate: &Candidate, waiter: &kio::Waiter) {
 		let mut reader = self.reader();
-		let copy = (reader.copies.iter_mut())
-			.find(|copy| Arc::ptr_eq(&copy.lease, &candidate.lease))
-			.expect("the candidate's lease retains its copy");
-		if let Sub::Ready(sub) = &mut copy.sub {
-			sub.watch_stale(&candidate.reserved, waiter);
-		}
+		let (_, sub) = candidate.subscriber(&mut reader);
+		sub.watch_stale(&candidate.reserved, waiter);
 	}
 
 	/// Whether any copy folded `key` into its record's floor, where giving it back cannot untell it.
@@ -419,6 +423,14 @@ impl Subscriber {
 		}
 	}
 
+	/// Range placements to check since the last call, or all after a rebuild.
+	/// Only the owner (a publisher or the parent reader of a copy) drains these IDs.
+	pub(in super::super) fn take_changes(&mut self) -> Option<BTreeSet<u64>> {
+		let mut reader = self.reader();
+		reader.window();
+		reader.window.take_changes()
+	}
+
 	/// The reader's ranges keyed in `keys` resolved; see [`track::Subscriber::resolved_keys`].
 	pub(in super::super) fn resolved_keys(&self, keys: impl IntoIterator<Item = u64>) -> Vec<Option<Resolved>> {
 		let mut reader = self.reader();
@@ -442,14 +454,24 @@ impl Subscriber {
 		})
 	}
 
-	/// The reader's ranges covering group `key`; see [`track::Subscriber::covering`].
+	/// Settle the reader once for the entire batch, using the original join bounds.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(in super::super) fn covering(&self, key: u64) -> Vec<(u64, std::time::Duration)> {
+	pub(in super::super) fn coverage(
+		&self,
+		ids: impl Iterator<Item = u64>,
+		visit: impl FnMut(u64, Option<std::ops::RangeInclusive<u64>>, bool),
+	) -> u64 {
 		let mut reader = self.reader();
 		reader.window();
 		let reader = &*reader;
-		// Placed where its copies resolved them, each stale as the reader asked.
-		reader.window.covering(key, |id| reader.mirrored.ranges.get(&id))
+		reader.window.coverage(ids, |id| reader.mirrored.ranges.get(&id), visit);
+		reader.window.revision()
+	}
+
+	/// The reader's window's revision once settled; see [`track::Subscriber::placements`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(in super::super) fn placements(&self) -> u64 {
+		self.reader().window().revision()
 	}
 
 	/// Whether an ordered read of a copy the reader keeps still waits for a group in `groups`,
@@ -510,6 +532,14 @@ impl Subscriber {
 	pub(in super::super) fn span_end(&self, end: u64) -> u64 {
 		let serving = self.reader().copies.last().map(|copy| copy.track.clone());
 		serving.map_or(end, |serving| serving.span_end(end))
+	}
+
+	/// A nested front judges expiry on its serving copy.
+	pub(in super::super) fn has_successor(&self, key: u64, cap: Option<u64>) -> bool {
+		self.reader()
+			.copies
+			.last()
+			.is_some_and(|copy| matches!(&copy.sub, Sub::Ready(sub) if sub.has_successor(key, cap)))
 	}
 
 	/// The freshness bound the serving copy holds its readers to; see
@@ -682,11 +712,13 @@ impl Subscriber {
 			.is_settled()
 			.then(|| guard.window.groups().map(std::borrow::Cow::Borrowed))
 			.flatten();
+		// Nothing beside the logical record is given up, so whether it reports matters not.
 		let standing = super::super::record::Standing {
 			from,
 			handed,
 			held,
 			ranges,
+			reports: false,
 		};
 		let skips: Option<&dyn super::super::record::SkipLookup> = Some(&*guard);
 		record.settle_with(account, &mut (), standing, skips);
@@ -794,6 +826,19 @@ pub(in super::super) struct Candidate {
 }
 
 impl Candidate {
+	pub(super) fn subscriber<'a>(&self, reader: &'a mut Reader) -> (usize, &'a mut track::Subscriber) {
+		let (index, copy) = reader
+			.copies
+			.iter_mut()
+			.enumerate()
+			.find(|(_, copy)| Arc::ptr_eq(&copy.lease, &self.lease))
+			.expect("the candidate's lease retains its copy");
+		let Sub::Ready(sub) = &mut copy.sub else {
+			unreachable!("a candidate comes from a copy that answered")
+		};
+		(index, sub)
+	}
+
 	pub(in super::super) fn key(&self) -> u64 {
 		self.reserved.key()
 	}

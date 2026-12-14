@@ -9,14 +9,22 @@
 //!
 //! `publisher_update` feeds a lite-07 subscription of `ranges` one-group ranges a stream of
 //! SUBSCRIBE_UPDATEs, each retiring the `edited` oldest ranges and adding as many, then serving
-//! until parked; `steer` moves only the priority, and `routed_edit` edits on a relay's front,
-//! which mirrors each update into its route's copy. A cost that grows with the live ranges
+//! until parked; `steer` moves only the priority, `inflight_retune` retunes one range's priority
+//! with groups streaming (as `inflight_edit1` edits), `overlap_retune` makes every range cover
+//! every streaming group, and `routed_edit1` edits on a relay's front,
+//! which mirrors each update into its route's copy, and `routed_unplaced_arrive` takes a group
+//! there while a live join waits on its upstream's answer. A cost that grows with the live ranges
 //! rather than the edit shows up as a slope over `ranges`.
 //!
 //! `publisher_drop` gives up `drops` ranges of a subscription to `ranges` ranges, plus one
 //! left open, timing each drop and every wake it causes. Each drop starts the range it gives
 //! up, so a drop costing every range shows as a slope over `ranges`, and one costing every
 //! drop before it as a slope over `drops`.
+//!
+//! `publisher_ranked` drains by ranked reads, as a lite-07 publisher waiting for stream credit
+//! picks, a `backlog` of groups that a live join newest first finds stale and the history
+//! oldest first still wants. A read that judges the backlog afresh each time shows up as a
+//! slope over `backlog`.
 //!
 //! Run with `cargo bench -p moq-net --features _fuzz --bench publisher`.
 
@@ -77,6 +85,47 @@ mod publisher_update {
 		run.steer()
 	}
 
+	#[derive(Clone, Copy)]
+	struct Streaming {
+		ranges: u64,
+		groups: u64,
+	}
+
+	impl std::fmt::Display for Streaming {
+		fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+			write!(f, "ranges={}/groups={}", self.ranges, self.groups)
+		}
+	}
+
+	fn streaming() -> Vec<Streaming> {
+		LIVE.into_iter()
+			.flat_map(|ranges| [1, 32.min(ranges)].map(|groups| Streaming { ranges, groups }))
+			.collect()
+	}
+
+	fn disjoint(case: Streaming) -> UpdateBench {
+		UpdateBench::inflight(case.ranges, case.groups, false)
+	}
+
+	fn overlap(case: Streaming) -> UpdateBench {
+		UpdateBench::inflight(case.ranges, case.groups, true)
+	}
+
+	#[bench(args = streaming(), setup = overlap, items = |_: Streaming| 1)]
+	fn overlap_retune(run: &mut UpdateBench) {
+		run.retune()
+	}
+
+	#[bench(args = streaming(), setup = disjoint, items = |_: Streaming| 1)]
+	fn inflight_edit1(run: &mut UpdateBench) {
+		run.edit(1)
+	}
+
+	#[bench(args = streaming(), setup = disjoint, items = |_: Streaming| 1)]
+	fn inflight_retune(run: &mut UpdateBench) {
+		run.retune()
+	}
+
 	// The same on a relay's front, which mirrors each update into its route's copy.
 
 	#[bench(args = LIVE, setup = UpdateBench::routed, items = |_: u64| 1)]
@@ -87,6 +136,13 @@ mod publisher_update {
 	#[bench(args = LIVE, setup = UpdateBench::routed, items = |_: u64| 1)]
 	fn routed_edit16(run: &mut UpdateBench) {
 		run.edit(16)
+	}
+
+	/// A group arriving at a relay's front while a live join waits on its upstream's answer,
+	/// so each wake also checks whether the join was placed.
+	#[bench(setup = UpdateBench::unplaced)]
+	fn routed_unplaced_arrive(run: &mut UpdateBench) {
+		run.arrive()
 	}
 }
 
@@ -127,6 +183,22 @@ fn spread(case: Dropping) -> (CoverageBench, u64) {
 fn publisher_drop((mut run, drops): (CoverageBench, u64)) -> CoverageBench {
 	run.give_up(drops);
 	run
+}
+
+/// Groups in the backlog a ranked read drains.
+const BACKLOG: [u64; 3] = [64, 512, 4096];
+
+mod publisher_ranked {
+	use moq_net::fuzz::RankedDrain;
+	use swole::bench;
+
+	use super::BACKLOG;
+
+	#[bench(args = BACKLOG, setup = RankedDrain::new, items = |backlog: u64| backlog - 2)]
+	fn drain(mut run: RankedDrain) -> RankedDrain {
+		run.drain();
+		run
+	}
 }
 
 fn main() {

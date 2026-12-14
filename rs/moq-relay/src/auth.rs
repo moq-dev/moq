@@ -193,6 +193,20 @@ pub enum Error {
 	/// The relay could not build the request the server needs.
 	#[error("{0}")]
 	Request(String),
+
+	/// The grant caps a bitrate that nothing under this session's transport enforces, such
+	/// as on WebSocket or a gateway without that direction's limit. Carries the grant's stats
+	/// `label` and `tier` so the refusal is attributed to the credential that asked.
+	#[error("{reason}")]
+	#[non_exhaustive]
+	Unenforced {
+		/// The refused grant's stats label.
+		label: Option<String>,
+		/// The refused grant's stats tier.
+		tier: Option<String>,
+		/// Why the cap could not be held.
+		reason: String,
+	},
 }
 
 impl From<moq_auth::Error> for Error {
@@ -224,7 +238,7 @@ impl From<&Error> for http::StatusCode {
 			// A server-side problem, not a credential problem: the client may retry.
 			Error::Unavailable(_) => http::StatusCode::BAD_GATEWAY,
 			Error::Request(_) => http::StatusCode::BAD_REQUEST,
-			Error::Forbidden(_) => http::StatusCode::FORBIDDEN,
+			Error::Forbidden(_) | Error::Unenforced { .. } => http::StatusCode::FORBIDDEN,
 			Error::Refused(refusal) if refusal.reason == moq_auth::refusal::Reason::Forbidden => {
 				http::StatusCode::FORBIDDEN
 			}
@@ -248,7 +262,7 @@ impl From<&Error> for moq_net::SessionError {
 				moq_auth::refusal::Reason::Malformed => Self::MalformedAuthToken,
 				_ => Self::Unauthorized,
 			},
-			Error::Forbidden(_) => Self::Unauthorized,
+			Error::Forbidden(_) | Error::Unenforced { .. } => Self::Unauthorized,
 			// The status is what separates "your credential is bad" from "the auth server is
 			// down". Collapsing both into Unauthorized tells a client to stop reconnecting
 			// through an outage it could have waited out.
@@ -354,7 +368,7 @@ impl Granted {
 /// a fixed grant. [`ended`](Self::ended) resolves when that word no longer covers
 /// the session; the holder then closes the session, and the lease with the reason.
 pub struct Lease {
-	refresh: Option<refresh::Refresh>,
+	watch: Watch,
 	source: Option<Source>,
 	consumer: lease::Consumer,
 	token: Granted,
@@ -372,6 +386,18 @@ pub struct Lease {
 	pacer: Option<Pacer>,
 	/// The caps the connection holds.
 	caps: Caps,
+}
+
+/// What [`Lease::outcome`] watches.
+enum Watch {
+	/// The connection lease alone, as for a session without in-band credentials.
+	Lease,
+	/// The connection lease asked its session to reconnect, so nothing is left to end
+	/// it but the drain.
+	Drained,
+	/// Every credential the session holds, once it answers AUTH requests itself. Boxed
+	/// so a lease without in-band credentials does not reserve its room.
+	Refresh(Box<refresh::Refresh>),
 }
 
 struct Source {
@@ -408,14 +434,18 @@ impl Lease {
 	fn from_grant(path: &str, grant: &Grant, consumer: lease::Consumer, pacer: Option<Pacer>) -> Result<Self, Error> {
 		let caps = Caps::of(grant);
 		if !Pacer::supports(pacer.as_ref(), caps) {
-			return Err(Error::Forbidden(caps::UNENFORCED.into()));
+			return Err(Error::Unenforced {
+				label: grant.label.clone(),
+				tier: grant.tier.clone(),
+				reason: caps::UNENFORCED.into(),
+			});
 		}
 		let token = Granted::new(path, grant)?;
 		if let Some(pacer @ Pacer::Gateway(_)) = &pacer {
 			pacer.pace(caps);
 		}
 		Ok(Self {
-			refresh: None,
+			watch: Watch::Lease,
 			source: None,
 			token,
 			expires: grant.deadline(),
@@ -435,7 +465,7 @@ impl Lease {
 		role: Option<moq_net::setup::Role>,
 	) -> Result<Self, moq_net::Error> {
 		let refresh = refresh::Refresh::new(&mut self, handle, requests, role)?;
-		self.refresh = Some(refresh);
+		self.watch = Watch::Refresh(Box::new(refresh));
 		Ok(self)
 	}
 
@@ -469,15 +499,15 @@ impl Lease {
 	/// The caps the connection is held to: the union of its live credentials once
 	/// [prepared](Self::preparing), which the connection applies before answering SETUP.
 	pub(crate) fn caps(&self) -> Caps {
-		match &self.refresh {
-			Some(refresh) => refresh.caps(),
-			None => self.caps,
+		match &self.watch {
+			Watch::Refresh(refresh) => refresh.caps(),
+			Watch::Lease | Watch::Drained => self.caps,
 		}
 	}
 
 	/// Ask the lease's producer to re-check now. A no-op on a fixed lease.
 	pub fn revalidate(&self) {
-		if let Some(refresh) = &self.refresh {
+		if let Watch::Refresh(refresh) = &self.watch {
 			refresh.revalidate();
 		} else {
 			self.consumer.revalidate();
@@ -501,7 +531,8 @@ impl Lease {
 	/// The exception is the connection lease, or the last credential left, revoked with
 	/// [`lease::Reason::Reconnect`]: it ends the lease at once, with that reason, while
 	/// attachments are still live, and [`supervise`](crate::supervise) drains the session
-	/// rather than closing it.
+	/// rather than closing it. Polled again during that drain, it watches only the other
+	/// credentials, so their revocations and expiries still apply; with none, it never resolves.
 	pub async fn ended(&mut self) -> lease::Reason {
 		self.outcome().await.reason()
 	}
@@ -509,12 +540,18 @@ impl Lease {
 	/// Waits for the lease to stop covering the session, as [`ended`](Self::ended)
 	/// does, and says whether the session drains for a reconnect or closes.
 	pub(crate) async fn outcome(&mut self) -> Ended {
-		if let Some(refresh) = &mut self.refresh {
-			return refresh.ended().await;
+		match &mut self.watch {
+			Watch::Refresh(refresh) => return refresh.ended().await,
+			// The connection lease keeps its grant for the drain once it asks for a reconnect.
+			Watch::Drained => return std::future::pending().await,
+			Watch::Lease => {}
 		}
 		// A gateway's only credential is the connection lease.
 		match self.gateway_ended().await {
-			lease::Reason::Reconnect => Ended::Drain,
+			lease::Reason::Reconnect => {
+				self.watch = Watch::Drained;
+				Ended::Drain
+			}
 			reason => Ended::Close(reason),
 		}
 	}
@@ -618,14 +655,14 @@ impl Lease {
 		// end. A refreshed session instead reports the result of its whole union,
 		// which may have ended before the supervisor saw it: its first credential
 		// may have ended with a reason a replacement outlived.
-		match &mut self.refresh {
-			None => {
+		match &mut self.watch {
+			Watch::Lease | Watch::Drained => {
 				if let std::task::Poll::Ready(ended) = self.consumer.poll_closed(&kio::Waiter::noop()) {
 					reason = ended;
 				}
 				self.consumer.close(reason, bytes)
 			}
-			Some(refresh) => {
+			Watch::Refresh(refresh) => {
 				// The session has closed by now, withdrawing every grant it was issued.
 				// That is the effect of `reason`, not a verdict that overrides it.
 				if let Some(ended) = refresh.ended().now_or_never().map(Ended::reason)
@@ -645,8 +682,8 @@ impl Lease {
 pub(crate) enum Ended {
 	/// The connection lease, or the session's last credential, was revoked with
 	/// [`lease::Reason::Reconnect`]: the session drains as a shutdown would, keeping
-	/// every grant until it leaves or the drain deadline closes it. Any other in-band
-	/// credential revoked with it is only withdrawn, like any other revocation.
+	/// that credential's grant until it leaves or the drain deadline closes it. Every
+	/// other in-band credential stays enforced, withdrawn when it ends.
 	Drain,
 	/// The lease ended for this reason and the session closes with it.
 	Close(lease::Reason),
@@ -1164,7 +1201,6 @@ pub fn request_for(auth: &Auth, request: &moq_tokio::server::Request) -> Request
 }
 
 /// Build an auth request from the path, credential, role, and implementation carried in SETUP.
-#[cfg(any(feature = "test-support", uring))]
 pub(crate) fn request_for_setup(
 	auth: &Auth,
 	setup: &moq_net::server::Handshake,
@@ -1470,7 +1506,7 @@ mod tests {
 						.unwrap()
 						.grant(lease::Consumer::fixed(grant.clone()));
 				});
-				let Err(Error::Forbidden(message)) = result else {
+				let Err(Error::Unenforced { reason: message, .. }) = result else {
 					panic!("{transport} admitted a cap it cannot enforce");
 				};
 				assert_eq!(message, caps::UNENFORCED, "{transport}");
@@ -1489,7 +1525,7 @@ mod tests {
 
 				assert!(matches!(
 					Lease::new("/room", lease::Consumer::fixed(grant)),
-					Err(Error::Forbidden(_))
+					Err(Error::Unenforced { .. })
 				));
 			}
 		}
@@ -1553,7 +1589,7 @@ mod tests {
 		grant.subscribe.rate = Some(moq_auth::Rate::from_bps(8000).unwrap());
 		assert!(matches!(
 			Lease::gateway("/room", lease::Consumer::fixed(grant.clone()), limits),
-			Err(Error::Forbidden(_))
+			Err(Error::Unenforced { .. })
 		));
 		producer.update(grant);
 		assert_eq!(lease.ended().await.to_string(), caps::UNENFORCED);

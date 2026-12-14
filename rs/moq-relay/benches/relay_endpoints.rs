@@ -16,7 +16,6 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, StatusCode};
-use futures::StreamExt;
 use moq_auth::{Grant, lease};
 use moq_net::stats::{Registry, SessionInfo, Tier};
 use moq_relay::{auth, cluster, internal, session, web};
@@ -55,12 +54,21 @@ fn request(method: Method, uri: &str) -> Request<Body> {
 }
 
 /// Send `concurrency` copies of one request at once and require `status` from each.
+///
+/// Each request runs as its own task, as `axum_server` serves each connection. Polled inside
+/// `block_on` instead, every wake from a spawned task (the decider, the cluster driver) would
+/// cost the current-thread runtime a zero-timeout driver poll before it reached the request:
+/// three per `/fetch`, which macOS answers by descheduling the thread.
 async fn round(router: &Router, method: &Method, uri: &str, concurrency: usize, status: StatusCode) {
-	let mut responses: futures::stream::FuturesUnordered<_> = (0..concurrency)
-		.map(|_| call(router, request(method.clone(), uri)))
+	let requests: Vec<_> = (0..concurrency)
+		.map(|_| {
+			let router = router.clone();
+			let request = request(method.clone(), uri);
+			tokio::spawn(async move { call(&router, request).await.0 })
+		})
 		.collect();
-	while let Some((got, _)) = responses.next().await {
-		assert_eq!(got, status, "{method} {uri}");
+	for got in futures::future::join_all(requests).await {
+		assert_eq!(got.unwrap(), status, "{method} {uri}");
 	}
 }
 

@@ -511,6 +511,46 @@ fn an_older_version_puts_the_credential_in_the_url() {
 	assert_eq!(dialed.as_str(), "https://relay.example.com/room?x=1&jwt=a+b");
 }
 
+/// A lone empty `jwt` is no credential, so the configured one replaces it rather than
+/// appearing beside it as a duplicate the service refuses. Any other `jwt` stays.
+#[test]
+fn a_configured_credential_replaces_a_lone_empty_jwt() {
+	for (url, expected) in [
+		(
+			"https://relay.example.com/room?jwt=",
+			"https://relay.example.com/room?jwt=a",
+		),
+		(
+			"https://relay.example.com/room?x=1&jwt=&y=%2F",
+			"https://relay.example.com/room?x=1&y=%2F&jwt=a",
+		),
+		// Duplicates stay, so the service still refuses them; a lone escaped key is the lone `jwt`.
+		(
+			"https://relay.example.com/room?jwt=&jwt=",
+			"https://relay.example.com/room?jwt=&jwt=&jwt=a",
+		),
+		(
+			"https://relay.example.com/room?j%77t=",
+			"https://relay.example.com/room?jwt=a",
+		),
+	] {
+		let url: Url = url.parse().unwrap();
+		let set = Tokens::new(tokens(&["a"]));
+		let dial = set.preview(&url);
+		assert_eq!(dial.token.as_deref(), Some("a"), "{url}");
+		let dialed = locate(&url, "a", &crate::Versions::default());
+		assert_eq!(dialed.as_str(), expected, "{url}");
+	}
+
+	let url: Url = "unix:///tmp/moq.sock?path=%2Froom%3Fjwt%3D%26x%3D1".parse().unwrap();
+	let dialed = locate(&url, "a", &crate::Versions::default());
+	let path = dialed
+		.query_pairs()
+		.find(|(k, _)| k == "path")
+		.map(|(_, v)| v.into_owned());
+	assert_eq!(path.as_deref(), Some("/room?x=1&jwt=a"));
+}
+
 /// A URL credential stays the connection credential, so every token rides AUTH, except
 /// one equal to it, which would be granted twice.
 #[test]

@@ -1,5 +1,5 @@
 //! Over native QUIC, a session's per-track egress counts payload once the peer acknowledged
-//! it, and never counts payload a group reset discarded before its acknowledgement came back.
+//! it, including when the acknowledgement arrives after the group reset.
 //!
 //! A shaper holds the subscriber's packets, acknowledgements included, while the payload
 //! still flows to it, so the subscriber reading a frame proves it crossed the path while the
@@ -17,7 +17,7 @@ use crate::receive_credit::{dial, rand_seed};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The payload of the frame that counts.
+/// The payload of the finished frame.
 const FRAME: usize = 1000;
 
 /// The payload of the frame reset before its acknowledgement, apart from [`FRAME`] so the
@@ -161,10 +161,7 @@ async fn counts_acknowledged_payload(version: &str) {
 		"{version}: counted before acknowledged"
 	);
 	group.abort();
-	// The stream's writer bills what went out as it lets go of the reset stream, so from
-	// here no acknowledgement can bill the frame. A moq-transport subscriber answers the
-	// reset by fetching the rest of the group, which waits at the shaper too, so its read
-	// can't tell.
+	// Let the writer reset and account for transmission while every ACK is still held.
 	settles(|| transmitted(&registry), RESET as u64).await;
 
 	// A frame the subscriber reads before its acknowledgement comes back.
@@ -182,10 +179,9 @@ async fn counts_acknowledged_payload(version: &str) {
 		"{version}: counted before the acknowledgement came back"
 	);
 
-	// The released acknowledgements cover both frames' packets, yet only the frame still
-	// standing counts.
+	// The released acknowledgements cover both frames, including the reset stream.
 	drop(acks);
-	settles(|| egress(&stats), Some((1, FRAME as u64, 1, 1))).await;
+	settles(|| egress(&stats), Some((1, (RESET + FRAME) as u64, 2, 2))).await;
 	assert_eq!(transmitted(&registry), (RESET + FRAME) as u64, "{version}");
 	shaper.verify().expect("the shaper kept forwarding");
 }

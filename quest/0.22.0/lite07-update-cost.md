@@ -1,16 +1,15 @@
-# [S] Bound a lite-07 publisher's work per SUBSCRIBE_UPDATE
+# [S] Verify the remaining lite-07 publisher cost per SUBSCRIBE_UPDATE
 
 ## Goal
 
-A `moq-lite-07` publisher in `rs/moq-net` applies a SUBSCRIBE_UPDATE with work linear in the ranges the update names, not in the subscription's live ranges times its in-flight groups, so a subscriber holding a full SUBSCRIBE of ranges (about 16K) cannot make each small update cost milliseconds. Measured before and after with a maximal subscription.
+Measure the end-to-end cost of a one-range edit or retune after the demand, ranked read and waiting-range fixes. A subscription with thousands of settled ranges should pay for the change and the groups in flight without walking all live ranges on every update.
 
 ## Plan
 
-Found by the lite-07 wire bounds audit ([moq-dev/moq#10074](https://github.com/moq-dev/moq/pull/10074)), which made `LiveRanges::apply` and `Applied::then` (`src/lite/subscribe.rs`) linear but left the publisher's side alone because [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961) rewrites it.
+- Re-run the Rust `publisher_update` sweep with `swole sim` against [the publisher steering fix](https://github.com/moq-dev/moq/pull/11523). Compare disjoint and overlapping ranges across both group counts, including the relay edit.
+- Attribute any remaining slope with `swole inspect`, including the previously unattributed walk over cover runs. Fix remaining publisher walks and report instructions per update at the largest subscription.
 
-- `TrackRun::update` (`src/lite/publisher.rs`) recomputes `inflight` on every edit by calling `track.covering(key)` per in-flight group, and the `covering` it reaches in `src/model/subscription/window.rs` walks every span and pending range, so each edit costs in-flight groups times live ranges.
-- `Resolve::resolve` (`src/lite/publisher.rs`) recomputes the subscription's policy with `Policy::top` over every live range on each update, even before the reply starts.
-- `TrackRun::edit` rebuilds the pinned ranges and `Bounds` for each range the edit names; check it stays linear in the edit.
-- Start with a measurement: one subscription of about 16K open ranges with a few dozen groups in flight, then a stream of one-retune updates; report the cost per update. Fix only if it scales with the live ranges, by indexing in-flight groups by the ranges covering them or updating only the ranges the edit names. A bench sweep over the range count (beside `benches/ranges.rs`) is the breakage signal.
+## Required
 
-Public API: none. Wire: none.
+- [Bound the demand fold per range change across several policies](/quest/0.22.0/lite07-demand-mixed-fold.md) - avoid refolding the union on each retune
+- [Bound the ranked pick per read across a lite-07 subscription's ranges](/quest/0.22.0/lite07-ranked-pick-cost.md) - avoid rescanning the cursor on each read

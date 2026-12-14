@@ -128,6 +128,9 @@ pub struct Config {
 	/// reclamation of idle content is separate: [`Self::pool`]'s
 	/// [`expiry`](cache::Pool::expiry) window. `None` (the default) imposes no ceiling,
 	/// leaving each track's own window in force.
+	#[deprecated(
+		note = "Still caps track max_age until removal. Leave unset so publishers and subscribers determine freshness."
+	)]
 	pub cache_duration: Option<Duration>,
 
 	/// Whether a moq-lite-07 session on this origin carries its peer's traffic to other
@@ -236,6 +239,7 @@ use lite06_churn::{DEFAULT_UPDATE_HOLD, RETRACT_QUARANTINE};
 
 impl Default for Config {
 	/// A node minted per origin, with no byte target and the default idle expiry.
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	fn default() -> Self {
 		let pool = cache::Pool::new(cache::Config::default().with_expiry(cache::DEFAULT_EXPIRY));
 		Self {
@@ -1104,6 +1108,17 @@ fn lite06_hops_before(hops: &Hops, claimant: u64) -> usize {
 		.count()
 }
 
+/// TEMPORARY MIGRATION (lite-06 -> lite-07): whether a scoped upstream is told the claim
+/// of exported way `entry`. `Router::stands` tells it the closest claim it may be told,
+/// whichever claimant's: one no marked link reached, whose chain fits the hop limit once
+/// this relay stamps it. It also reserves the hop a forwarding upstream stamps as it takes
+/// the claim (`takes`), and `hops` names the claimant past the chain, so it overcounts on
+/// purpose: at the boundary it may keep a redundant minted claim, never suppress a route
+/// the upstream cannot take.
+fn upstream_visible(entry: &RouteEntry) -> bool {
+	!entry.marked && entry.link != Link::Upstream && entry.hops.len() + 2 < kixel_net::route::MAX_HOPS
+}
+
 /// TEMPORARY MIGRATION (lite-06 -> lite-07), delete once no pre-lite-07 relay joins
 /// a mesh: reference specification of whether a live lite-07 route `other` at the same
 /// prefix strictly dominates a learned pre-lite-07 transit route `entry`
@@ -1129,9 +1144,7 @@ fn dominated_by(entry: &RouteEntry, other: &RouteEntry) -> bool {
 	}
 	// An unmarked peer route reaches upstream peers, so only a lite-07 route visible to
 	// upstream readers may suppress it (matching `Horizon::admits` with `upstream: true`).
-	// A scoped upstream is told only the closest claimant's claim (`Router::stands`), so
-	// only that claimant's way may.
-	if entry.link != Link::Upstream && (!other.lane.primary || other.marked || other.link == Link::Upstream) {
+	if entry.link != Link::Upstream && !upstream_visible(other) {
 		return false;
 	}
 
@@ -1383,7 +1396,13 @@ impl OriginConsumerState {
 	/// Whether the consumer has read everything its sources announced before they
 	/// synced. A torn-down origin has no sources left to wait on.
 	fn synced(&self) -> bool {
-		(self.waiting.load(Ordering::Relaxed) == 0 || self.ended) && self.owed == 0
+		self.sources_synced() && self.owed == 0
+	}
+
+	/// Whether every source feeding the consumer has delivered its initial set to the
+	/// table, read or not. A torn-down origin has no sources left to wait on.
+	fn sources_synced(&self) -> bool {
+		self.waiting.load(Ordering::Relaxed) == 0 || self.ended
 	}
 
 	/// Owe every pending update that changes which prefixes are announced: a start
@@ -1902,6 +1921,7 @@ pub(crate) struct DirectParams {
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 impl DirectParams {
 	/// Create a standalone source broadcast with this session's cache, budget, and stats.
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub(crate) fn create_source(&self, path: &Path) -> broadcast::Producer {
 		let ingress = self.stats.ingress(path);
 		broadcast::Info {
@@ -1938,7 +1958,14 @@ pub(crate) fn filed(scope: &Prefixes, requested: &Path, publishes: impl Fn(&Path
 	// Count segments, not every `/` as the wire limit does: an escaped `/` must not push the
 	// claim's own prefix (`RouteEntry::claimed`) above the requested one.
 	let segments = requested.parts().count();
-	(scope.iter())
+	// The members beneath the requested path sort right after it, so the rest are never read.
+	let beneath = |member: &crate::Prefix| {
+		let mut parts = kixel_net::path::parts(member.as_str());
+		requested.parts().all(|part| parts.next() == Some(part))
+	};
+	let members = scope.iter().as_slice();
+	let at = members.partition_point(|member| kixel_net::path::parts(member.as_str()).lt(requested.parts()));
+	(members[at..].iter().take_while(|member| beneath(member)))
 		// A prefix too long for a path holds nothing a request could name.
 		.filter_map(|prefix| Path::new(prefix.as_str()).ok())
 		.filter(|prefix| {
@@ -2071,8 +2098,10 @@ impl Horizon {
 	/// applies here.
 	fn effective(self, routes: &RouteTable, path: &Path) -> Self {
 		let horizon = Self { max_hops: None, ..self };
+		// Looked up per node covering the path, so a peer stacking claims there costs nothing.
+		let hides = |peer: Hop| peer != Hop::UNKNOWN && routes.nodes(path).any(|entries| entries.hides_from(&peer));
 		match horizon.exclude {
-			Some(peer) if routes.covering(path).any(|entry| !entry.visible_to(Some(peer))) => horizon,
+			Some(peer) if hides(peer) => horizon,
 			_ => Self {
 				exclude: None,
 				..horizon
@@ -2179,6 +2208,12 @@ struct TableCursor {
 }
 
 impl TableCursor {
+	/// A listing's allowed prefixes are rooted at or below its root. Only covering
+	/// cursors (including path lookups) can present a strict ancestor there.
+	fn ranks_above(&self) -> bool {
+		self.covering && !self.root.is_empty()
+	}
+
 	/// Whether a route at the absolute `prefix` could serve something this cursor lists: its
 	/// subtree overlaps the scope, or for a lookup, covers the root.
 	fn reaches(&self, prefix: &Path) -> bool {
@@ -2329,6 +2364,11 @@ pub(crate) struct Mounted {
 
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 impl Mounted {
+	/// The handle-side mount point, which every claim read through it is named at or beneath.
+	pub fn at(&self) -> &Path {
+		&self.mount.at
+	}
+
 	/// How the handle names a claim at the absolute, origin-side `path`, which lies at
 	/// or beneath the interest: at or beneath the mount point.
 	pub fn name(&self, path: &Path) -> Option<Path> {
@@ -2633,12 +2673,30 @@ pub struct Producer {
 }
 
 impl Producer {
+	/// Resolve one reader on the same table the session populates, as [`Consumer::lookup`] does
+	/// for a viewer on a serving session: through a split horizon excluding a peer no route
+	/// passes through.
+	#[cfg(feature = "_fuzz")]
+	pub(crate) fn reader_identity(&self, path: &Path) -> Identity {
+		let state = self.shared.lock();
+		let viewer = Horizon {
+			exclude: Some(Hop::from(NonZeroU64::new(0x7e57_0001).expect("non-zero"))),
+			..Horizon::default()
+		};
+		let horizon = viewer.effective(&state.routes, path);
+		(state.best_route(path, horizon, &HashSet::new(), |_| true))
+			.expect("the stacked path is served")
+			.identity
+			.clone()
+	}
+
 	/// Build a producer from a [`Config`] (identity + cache pool) with no scoped
 	/// prefix and no pre-existing broadcasts, paired with the [`Driver`] that runs
 	/// the origin's lifecycle work.
 	///
 	/// Poll the driver with caller-supplied time for the origin to make progress.
 	/// `moq_tokio::origin::spawn` wraps this for tokio callers.
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub fn new(config: Config) -> (Self, Driver) {
 		let (tasks, set) = TaskSet::new();
 		let scope = OriginScope::default();
@@ -2763,6 +2821,7 @@ impl Producer {
 
 	/// This origin's construction config, less its Node ID: an origin built from it is a
 	/// new node.
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub fn config(&self) -> Config {
 		let shared = self.shared.lock();
 		Config {
@@ -2881,6 +2940,7 @@ impl Producer {
 
 	/// An exact route at the absolute `full` path, answering `request` on its first
 	/// announce when it is a job's.
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	fn exact(&self, full: Path, options: RouteOptions, request: Option<Request>) -> Result<Route, Error> {
 		publish_path(&full)?;
 		if !self.scope.permits(&full) || !self.scope.publishes(&full) {
@@ -2967,6 +3027,7 @@ impl Producer {
 	/// the request's result channel, so the table never needs to resolve it.
 	/// The source takes new tracks only while `validity` holds.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub(crate) fn create_source(
 		&self,
 		path: Path,
@@ -4798,7 +4859,7 @@ impl Logical {
 		if let Self::Requested(_) = self
 			&& let Self::Requested(request) = std::mem::replace(self, Self::Ended)
 		{
-			*self = Self::Accepted(request.accept(info));
+			*self = Self::Accepted(request.stage(info).commit());
 		}
 	}
 
@@ -5081,7 +5142,7 @@ fn pick<'a>(
 	let excluded = front.excluded_routes();
 	match resolved {
 		None => table.best_route(path, horizon, excluded, |_| true),
-		Some(identity) => table.best_route(path, horizon, excluded, |entry| entry.identity == *identity),
+		Some(identity) => table.routes.best_of(path, horizon, excluded, identity),
 	}
 }
 
@@ -5316,9 +5377,7 @@ impl FrontServe {
 		{
 			let best = best.map(|entry| entry.id);
 			let alternates: Vec<Candidate> = (table.routes)
-				.ranked(&self.path, self.horizon, self.front.excluded_routes(), |entry| {
-					entry.identity == *identity
-				})
+				.ranked(&self.path, self.horizon, self.front.excluded_routes(), identity)
 				.into_iter()
 				.filter(|entry| Some(entry.id) != best)
 				.map(candidate)
@@ -5701,7 +5760,15 @@ impl kio::Task for FrontServe {
 				// Every transition, for telling how a front ended a track in a run that failed.
 				let traced = tracing::enabled!(tracing::Level::DEBUG).then(|| format!("{event:?}"));
 				let selected = matches!(event, Event::Selected { .. });
+				let news = self.front.news();
 				let actions = self.front.step(event);
+				// The table moved while the serving route still wins: news for every fetched group
+				// waiting on a route that lost it.
+				if self.front.news() != news {
+					for io in self.tracks.values() {
+						io.routes.news();
+					}
+				}
 				if let Some(event) = traced {
 					tracing::debug!(path = %self.path, %event, ?actions, "front step");
 				}
@@ -6396,7 +6463,108 @@ struct RouteNode {
 	/// Interests at this node or below, so finding the narrower ones a change
 	/// covers or uncovers walks only the subtrees holding one.
 	interests_below: usize,
+	/// The routes above this prefix as cursors rooted exactly here rank them, while one is.
+	rooted: Option<Box<Rooted>>,
+	/// Cursor roots at this node or below, so a route change finds the ones it ranks
+	/// beneath it walking only the subtrees holding one.
+	roots_below: usize,
 	children: HashMap<String, RouteNode>,
+}
+
+/// The best live routes filed above a cursor root, in the order its root row ranks them (see
+/// [`RouteTable::best_at_root`]). That order hashes the root, not the prefix each route is filed
+/// at, so the routes cannot share their own node's ranking. Each root keeps the front of its own,
+/// updated as a route arrives, changes, or leaves, so a cursor's root row costs work in the routes
+/// ranked ahead of its winner, never in every route stacked above it.
+///
+/// Only the front, at most [`Rooted::DEPTH`] rows, so what a root retains is bounded however
+/// many routes are stacked above it and however many distinct roots a session's cursors name.
+/// It refills from a scan of the routes above once a departure empties it, and a root row whose
+/// winner lies past it scans them too; a winner usually leads, so both are rare.
+struct Rooted {
+	/// The absolute root.
+	root: Path,
+	/// The cursors rooted here.
+	cursors: usize,
+	/// The best live routes above the root by [`Rooted::key`], each with how deep it is filed:
+	/// always the first `ranked.len()` of them all.
+	ranked: BTreeSet<(RootKey, usize)>,
+	/// How many live routes above the root rank behind `ranked`, left out of it.
+	unranked: usize,
+}
+
+/// How a root row ranks a route filed above the root: the most specific claim, then one that
+/// serves the root, then [`route_order`] resolving it. Lower wins.
+type RootKey = (Reverse<usize>, bool, RouteOrder);
+
+impl Rooted {
+	fn key(root: &Path, entry: &RouteEntry) -> RootKey {
+		(
+			Reverse(entry.specificity()),
+			!entry.serves(root),
+			route_order(root, entry),
+		)
+	}
+
+	/// The most rows a root keeps: enough that a root row's winner is almost always among them.
+	const DEPTH: usize = 16;
+
+	/// The front of the live routes above `root`, ranked afresh.
+	fn rank(table: &RouteTable, root: &Path, cursors: usize) -> Self {
+		let mut rooted = Self {
+			root: root.clone(),
+			cursors,
+			ranked: BTreeSet::new(),
+			unranked: 0,
+		};
+		for (depth, entries) in table.ancestors(root).enumerate() {
+			for entry in entries.iter() {
+				rooted.insert(depth, entry);
+			}
+		}
+		rooted
+	}
+
+	/// File `entry`, `depth` segments deep, if live.
+	fn insert(&mut self, depth: usize, entry: &RouteEntry) {
+		if !entry.live() {
+			return;
+		}
+		let row = (Self::key(&self.root, entry), depth);
+		// Behind the whole front while routes are left out, one of those may rank ahead of it.
+		if self.unranked > 0 && self.ranked.last().is_none_or(|last| row > *last) {
+			self.unranked += 1;
+			return;
+		}
+		self.ranked.insert(row);
+		if self.ranked.len() > Self::DEPTH {
+			self.ranked.pop_last();
+			self.unranked += 1;
+		}
+	}
+
+	/// Undo [`Self::insert`] of `entry`, as it was filed.
+	fn remove(&mut self, depth: usize, entry: &RouteEntry) {
+		if entry.live() && !self.ranked.remove(&(Self::key(&self.root, entry), depth)) {
+			self.unranked -= 1;
+		}
+	}
+
+	/// Whether the front is empty while routes rank behind it: it must be ranked afresh.
+	fn drained(&self) -> bool {
+		self.ranked.is_empty() && self.unranked > 0
+	}
+}
+
+/// One identity's routes at a prefix, and their newest epoch, so a route at it is known
+/// unsuperseded without a scan of the others.
+#[derive(Default)]
+struct Identified {
+	ids: BTreeSet<u64>,
+	/// The newest epoch among the routes, live or not.
+	newest: u64,
+	/// How many routes hold [`Self::newest`].
+	at_newest: usize,
 }
 
 /// The routes announced at one prefix, indexed so that a route arriving, changing, or
@@ -6414,11 +6582,14 @@ struct Entries {
 	own_ranked: BTreeSet<Ranking>,
 	/// Every route by identity: the epochs and closest ways that rank a route are among
 	/// its identity's.
-	identities: HashMap<Identity, BTreeSet<u64>>,
+	identities: HashMap<Identity, Identified>,
 	/// The live routes by the last hop of their chain: the peer they came from.
 	senders: HashMap<Hop, BTreeSet<u64>>,
 	/// Every route by each hop of its chain: the ones a withdrawal through a hop marks stale.
 	hops: HashMap<Hop, BTreeSet<u64>>,
+	/// How many routes each announcing session (`via`) sent, so a split horizon finds whether one
+	/// came from a peer without a scan of them all.
+	vias: HashMap<Hop, usize>,
 	/// How many routes a handler's job serves.
 	jobs: usize,
 	/// TEMPORARY MIGRATION (lite-06 -> lite-07): count of pre-lite-07 peer transit routes
@@ -6473,9 +6644,7 @@ impl DominatorSummary {
 			},
 		};
 		Some(Self {
-			// A scoped upstream is told only the closest claimant's claim (`Router::stands`),
-			// so only that way may suppress a peer-learned route.
-			upstream_visible: entry.lane.primary && !entry.marked && entry.link != Link::Upstream,
+			upstream_visible: upstream_visible(entry),
 			above: entry.lane.above,
 			kind,
 		})
@@ -6485,9 +6654,9 @@ impl DominatorSummary {
 /// TEMPORARY MIGRATION (lite-06 -> lite-07): per-prefix index of eligible lite-07 dominators.
 #[derive(Default)]
 struct Dominators {
-	/// `[1]` = the closest claimant's unmarked non-upstream exported way (dominates both peer
-	/// and upstream legacy routes); `[0]` = every other exported way, including a non-closest
-	/// claimant's unmarked one (dominates `Link::Upstream` legacy routes only).
+	/// `[1]` = every claimant's exported way a scoped upstream is told ([`upstream_visible`];
+	/// dominates both peer and upstream legacy routes); `[0]` = every other exported way
+	/// (dominates `Link::Upstream` legacy routes only).
 	buckets: [DominatorBucket; 2],
 	count: usize,
 }
@@ -6649,13 +6818,20 @@ impl Entries {
 				self.senders.entry(*sender).or_default().insert(entry.id);
 			}
 		}
-		self.identities
-			.entry(entry.identity.clone())
-			.or_default()
-			.insert(entry.id);
+		let identified = self.identities.entry(entry.identity.clone()).or_default();
+		identified.ids.insert(entry.id);
+		match entry.epoch.cmp(&identified.newest) {
+			std::cmp::Ordering::Greater => {
+				identified.newest = entry.epoch;
+				identified.at_newest = 1;
+			}
+			std::cmp::Ordering::Equal => identified.at_newest += 1,
+			std::cmp::Ordering::Less => {}
+		}
 		for hop in entry.hops.iter() {
 			self.hops.entry(*hop).or_default().insert(entry.id);
 		}
+		*self.vias.entry(entry.via).or_default() += 1;
 		self.jobs += usize::from(entry.job.is_some());
 		if entry.node.is_none() && entry.link != Link::Local {
 			if entry.link == Link::Upstream {
@@ -6687,9 +6863,32 @@ impl Entries {
 				take(&mut self.senders, sender, entry.id);
 			}
 		}
-		take(&mut self.identities, &entry.identity, entry.id);
+		if let Some(identified) = self.identities.get_mut(&entry.identity) {
+			identified.ids.remove(&entry.id);
+			if identified.ids.is_empty() {
+				self.identities.remove(&entry.identity);
+			} else if entry.epoch == identified.newest {
+				identified.at_newest -= 1;
+				// The last at the newest epoch left: rank the rest, which it superseded, afresh.
+				if identified.at_newest == 0 {
+					let epochs = identified
+						.ids
+						.iter()
+						.filter_map(|id| self.by_id.get(id))
+						.map(|other| other.epoch);
+					identified.newest = epochs.clone().max().unwrap_or_default();
+					identified.at_newest = epochs.filter(|epoch| *epoch == identified.newest).count();
+				}
+			}
+		}
 		for hop in entry.hops.iter() {
 			take(&mut self.hops, hop, entry.id);
+		}
+		if let Some(count) = self.vias.get_mut(&entry.via) {
+			*count -= 1;
+			if *count == 0 {
+				self.vias.remove(&entry.via);
+			}
 		}
 		self.jobs -= usize::from(entry.job.is_some());
 		if entry.node.is_none() && entry.link != Link::Local {
@@ -6780,9 +6979,19 @@ impl Entries {
 		Some(result)
 	}
 
+	/// The newest epoch among the routes of `identity`, live or not.
+	fn newest(&self, identity: &Identity) -> Option<u64> {
+		self.identities.get(identity).map(|identified| identified.newest)
+	}
+
 	/// The routes of `identity`.
 	fn of(&self, identity: &Identity) -> impl Iterator<Item = &RouteEntry> + Clone {
-		(self.identities.get(identity).into_iter().flatten()).filter_map(|id| self.by_id.get(id))
+		(self
+			.identities
+			.get(identity)
+			.into_iter()
+			.flat_map(|identified| &identified.ids))
+		.filter_map(|id| self.by_id.get(id))
 	}
 
 	/// The ids of the routes whose chain passes through `hop`.
@@ -6798,91 +7007,59 @@ impl Entries {
 		self.senders.contains_key(peer)
 	}
 
-	/// The best route `visible` admits, as a cursor presenting this prefix ranks them: the
-	/// first in [`Self::ranking`] order that no route of its identity supersedes and that is
-	/// no standby to its showing's closest way (see [`Epochs`] and [`Closest`]), among the
-	/// routes `visible` admits. Only `node.is_none()` routes when `own` (`NodeFilter::Own`), so such a cursor
-	/// never walks stacked lite-07 claims. Walks only the routes ranked above it, and scans each
-	/// one's identity once however many of its routes rank.
-	fn best(&self, own: bool, visible: impl Fn(&RouteEntry) -> bool) -> Option<&RouteEntry> {
-		let ranked = match own {
-			true => &self.own_ranked,
-			false => &self.ranked,
-		};
-		let mut ranked = (ranked.iter())
+	/// Whether some route here, live or not, passes through `peer` or was announced by it: one
+	/// [`RouteEntry::visible_to`] hides from it.
+	fn hides_from(&self, peer: &Hop) -> bool {
+		self.hops.contains_key(peer) || self.vias.contains_key(peer)
+	}
+
+	/// Live routes in [`Self::ranking`] order. An own-only cursor skips stacked peer claims.
+	fn ordered(&self, own: bool) -> impl Iterator<Item = &RouteEntry> {
+		let ranked = if own { &self.own_ranked } else { &self.ranked };
+		ranked
+			.iter()
 			.filter_map(|(_, _, (_, _, Reverse(id)))| self.by_id.get(id))
-			.filter(|entry| visible(entry));
-		// The first candidate usually wins, so check it in place, allocating nothing.
-		let first = ranked.next()?;
-		if self.wins(first, &visible) {
-			return Some(first);
-		}
-		// Past it, scan each identity once however many of its routes rank.
-		let mut showings: HashMap<&Identity, Showing<'_>> = HashMap::new();
-		ranked.find(|entry| {
-			let showing =
-				(showings.entry(&entry.identity)).or_insert_with(|| Showing::new(self.of(&entry.identity), &visible));
-			showing.wins(entry)
+	}
+
+	/// The best visible route presenting this prefix, judged among routes filed here alone.
+	fn best(&self, own: bool, visible: impl Fn(&RouteEntry) -> bool) -> Option<&RouteEntry> {
+		let mut showings = HashMap::new();
+		self.ordered(own).find(|entry| {
+			visible(entry) && wins(entry, std::iter::once(self), &|_, other| visible(other), &mut showings)
 		})
 	}
-
-	/// Whether the visible `entry` wins among its identity's routes: no route supersedes it,
-	/// and it is no standby to its showing's closest way.
-	fn wins(&self, entry: &RouteEntry, visible: &impl Fn(&RouteEntry) -> bool) -> bool {
-		let superseded = |entry: &RouteEntry| {
-			self.of(&entry.identity)
-				.any(|other| other.epoch > entry.epoch && other.claimed() == entry.claimed() && visible(other))
-		};
-		let standby = entry.node.is_some() && !entry.lane.primary;
-		!superseded(entry)
-			&& (!standby
-				|| !self.of(&entry.identity).any(|other| {
-					other.node.is_some()
-						&& other.lane.primary
-						&& other.lane.lifecycle == entry.lane.lifecycle
-						&& visible(other) && !superseded(other)
-				}))
-	}
 }
 
-/// What [`Entries::best`] needs of one identity's visible routes.
+/// The newest epoch per claim and the closest ways of one identity's visible routes.
 struct Showing<'a> {
-	/// The newest epoch of each claimed prefix.
-	newest: HashMap<&'a str, u64>,
-	/// The lifecycles with a primary route nothing supersedes.
-	primaries: HashSet<u64>,
+	epochs: Epochs<'a>,
+	closest: Closest<'a>,
 }
 
-impl<'a> Showing<'a> {
-	fn new(routes: impl Iterator<Item = &'a RouteEntry> + Clone, visible: impl Fn(&RouteEntry) -> bool) -> Self {
-		let mut newest = HashMap::new();
-		for route in routes.clone().filter(|route| visible(route)) {
-			let epoch = newest.entry(route.claimed()).or_insert(route.epoch);
-			*epoch = (*epoch).max(route.epoch);
-		}
-		let mut showing = Self {
-			newest,
-			primaries: HashSet::new(),
-		};
-		let primaries = routes
-			.filter(|route| route.node.is_some() && route.lane.primary && visible(route) && !showing.superseded(route))
-			.map(|route| route.lane.lifecycle)
-			.collect();
-		showing.primaries = primaries;
-		showing
+/// Whether the visible `entry` wins among its identity's routes across `nodes`. Most candidates
+/// are at the newest epoch and no standby, so need no scan or allocation. Otherwise share the
+/// scan across every copy, including those ranked past a cursor root's front.
+fn wins<'a>(
+	entry: &'a RouteEntry,
+	nodes: impl Iterator<Item = &'a Entries> + Clone,
+	visible: &impl Fn(&Entries, &RouteEntry) -> bool,
+	showings: &mut HashMap<&'a Identity, Showing<'a>>,
+) -> bool {
+	let standby = entry.node.is_some() && !entry.lane.primary;
+	if !standby
+		&& !nodes
+			.clone()
+			.any(|entries| entries.newest(&entry.identity).is_some_and(|epoch| epoch > entry.epoch))
+	{
+		return true;
 	}
-
-	fn superseded(&self, entry: &RouteEntry) -> bool {
-		self.newest
-			.get(entry.claimed())
-			.is_some_and(|newest| *newest > entry.epoch)
-	}
-
-	/// [`Entries::wins`], from what this identity's scan kept.
-	fn wins(&self, entry: &RouteEntry) -> bool {
-		let standby = entry.node.is_some() && !entry.lane.primary;
-		!self.superseded(entry) && (!standby || !self.primaries.contains(&entry.lane.lifecycle))
-	}
+	let showing = showings.entry(&entry.identity).or_insert_with(|| {
+		let routes = nodes.flat_map(|entries| entries.of(&entry.identity).filter(move |other| visible(entries, other)));
+		let epochs = Epochs::of(routes.clone());
+		let closest = Closest::of(routes.filter(|other| !epochs.superseded(other)));
+		Showing { epochs, closest }
+	});
+	!showing.epochs.superseded(entry) && !showing.closest.standby(entry)
 }
 
 /// What a [`Watch`] observes: bumped by every change to a route covering its
@@ -7182,6 +7359,7 @@ struct Below {
 	watches: usize,
 	snapshots: usize,
 	interests: usize,
+	roots: usize,
 }
 
 impl Below {
@@ -7190,6 +7368,7 @@ impl Below {
 		watches: 0,
 		snapshots: 0,
 		interests: 0,
+		roots: 0,
 	};
 	const CURSOR: Self = Self {
 		cursors: 1,
@@ -7207,6 +7386,7 @@ impl Below {
 		interests: 1,
 		..Self::NONE
 	};
+	const ROOT: Self = Self { roots: 1, ..Self::NONE };
 }
 
 impl RouteNode {
@@ -7217,6 +7397,7 @@ impl RouteNode {
 			&& self.watches.is_empty()
 			&& self.snapshots.is_empty()
 			&& self.interests == 0
+			&& self.rooted.is_none()
 			&& self.children.is_empty()
 	}
 
@@ -7235,6 +7416,7 @@ impl RouteNode {
 		self.watches_below += below.watches;
 		self.snapshots_below += below.snapshots;
 		self.interests_below += below.interests;
+		self.roots_below += below.roots;
 		match parts.next() {
 			None => self,
 			Some(part) => self.children.entry(part.to_string()).or_default().reach(parts, below),
@@ -7265,6 +7447,7 @@ impl RouteNode {
 		self.watches_below -= below.watches;
 		self.snapshots_below -= below.snapshots;
 		self.interests_below -= below.interests;
+		self.roots_below -= below.roots;
 		Some(result)
 	}
 
@@ -7328,6 +7511,29 @@ impl RouteNode {
 		}
 	}
 
+	/// Collect the cursor roots strictly beneath this node, skipping subtrees with none: the
+	/// ones a route filed here ranks at. Lends the node's routes alongside, for a change to them.
+	fn collect_roots<'a>(&'a mut self, out: &mut Vec<&'a mut Rooted>) -> &'a mut Entries {
+		// Checked first, so a node with many children and no root beneath walks none of them.
+		if self.roots_below != self.rooted.as_ref().map_or(0, |rooted| rooted.cursors) {
+			Self::collect_child_roots(&mut self.children, out);
+		}
+		&mut self.entries
+	}
+
+	fn collect_child_roots<'a>(children: &'a mut HashMap<String, RouteNode>, out: &mut Vec<&'a mut Rooted>) {
+		for child in children.values_mut() {
+			if child.roots_below == 0 {
+				continue;
+			}
+			let beneath = child.roots_below != child.rooted.as_ref().map_or(0, |rooted| rooted.cursors);
+			out.extend(child.rooted.as_deref_mut());
+			if beneath {
+				Self::collect_child_roots(&mut child.children, out);
+			}
+		}
+	}
+
 	/// Collect the cursors at this node and below, skipping subtrees with none.
 	fn collect_cursors(&self, out: &mut Vec<ConsumerId>) {
 		if self.cursors_below == 0 {
@@ -7356,6 +7562,11 @@ impl RouteNode {
 }
 
 impl RouteTable {
+	/// The route a request for `path` resolves to: the most specific claim covering it, then
+	/// the first eligible serving one in [`route_order`]. Ranked as a cursor presenting `path`
+	/// at its root ranks it ([`Self::best_at_root`]), so a peer stacking claims at `path` costs
+	/// work only in those ranked above the winner. A most specific tier with nothing serving
+	/// `path` still shadows what is broader, and resolves to nothing.
 	fn best_route(
 		&self,
 		path: &Path,
@@ -7363,52 +7574,61 @@ impl RouteTable {
 		excluded: &HashSet<u64>,
 		only: impl Fn(&RouteEntry) -> bool,
 	) -> Option<&RouteEntry> {
-		// The most specific claims covering the path are the whole answer, serving or not: one
-		// that refuses the path still shadows what is broader. A claim shown above its own
-		// prefix is filed deeper than it is, so the claims of one tier may sit at several
-		// nodes, and they rank against each other wherever each is filed.
-		let (above, at) = self.split(path);
-		// How specific each claim is: its node's depth less how far above it the claim was
-		// shown, as [`RouteEntry::specificity`] counts without walking the prefix.
-		// Borrowed, so the clones below copy no node list.
-		let candidates = (above.iter().copied().chain(at).enumerate())
-			.flat_map(|(depth, node)| {
-				(node.entries.iter()).map(move |entry| (depth.saturating_sub(usize::from(entry.lane.above)), entry))
-			})
-			.filter(|(_, entry)| entry.live())
-			.filter(|(_, entry)| entry.authorizes(path))
-			.filter(|(_, entry)| horizon.admits(entry))
-			.filter(|(_, entry)| !excluded.contains(&entry.id))
-			.filter(|(_, entry)| only(entry));
-		let specificity = candidates.clone().map(|(specific, _)| specific).max()?;
-		let tier = (candidates.filter(|(specific, _)| *specific == specificity)).map(|(_, entry)| entry);
-		let epochs = Epochs::of(tier.clone());
-		let eligible = (tier.filter(|entry| entry.serves(path))).filter(|entry| !epochs.superseded(entry));
-		let closest = Closest::of(eligible.clone());
-		eligible
-			.filter(|entry| !closest.standby(entry))
-			.min_by_key(|entry| route_order(path, entry))
+		let visible = |_: &Entries, entry: &RouteEntry| {
+			entry.live()
+				&& entry.authorizes(path)
+				&& horizon.admits(entry)
+				&& !excluded.contains(&entry.id)
+				&& only(entry)
+		};
+		let own = horizon.node == NodeFilter::Own;
+		(self.best_at_root(path, own, visible)).filter(|entry| entry.serves(path))
 	}
 
-	/// Every route [`Self::best_route`] chooses among, best first: the most specific tier's
-	/// serving routes at their newest epoch.
-	fn ranked(
+	/// [`Self::best_route`] among the routes of `identity` alone: what a request pinned to it,
+	/// or a front sticking to it, resolves to. Reads only that identity's routes at each node
+	/// covering `path`, however many others a peer stacks there.
+	///
+	/// Judged as [`Self::best_at_root`] judges one identity: its epochs and closest ways across
+	/// every filing, then the most specific claim and [`route_order`].
+	fn best_of(
 		&self,
 		path: &Path,
 		horizon: Horizon,
 		excluded: &HashSet<u64>,
-		only: impl Fn(&RouteEntry) -> bool,
-	) -> Vec<&RouteEntry> {
+		identity: &Identity,
+	) -> Option<&RouteEntry> {
+		let visible = |entry: &&RouteEntry| {
+			entry.live() && entry.authorizes(path) && horizon.admits(entry) && !excluded.contains(&entry.id)
+		};
+		let candidates = (self.nodes(path).flat_map(|entries| entries.of(identity))).filter(visible);
+		let epochs = Epochs::of(candidates.clone());
+		let closest = Closest::of(candidates.clone().filter(|entry| !epochs.superseded(entry)));
+		(candidates.filter(|entry| !epochs.superseded(entry) && !closest.standby(entry)))
+			.min_by_key(|entry| {
+				(
+					Reverse(entry.specificity()),
+					!entry.serves(path),
+					route_order(path, entry),
+				)
+			})
+			.filter(|entry| entry.serves(path))
+	}
+
+	/// Every route of `identity` [`Self::best_route`] would choose among were it the only one,
+	/// best first: the most specific tier's serving routes at their newest epoch. Reads only that
+	/// identity's routes, however many others a peer stacks at the path.
+	fn ranked(&self, path: &Path, horizon: Horizon, excluded: &HashSet<u64>, identity: &Identity) -> Vec<&RouteEntry> {
 		let (above, at) = self.split(path);
 		let candidates = (above.iter().copied().chain(at).enumerate())
 			.flat_map(|(depth, node)| {
-				(node.entries.iter()).map(move |entry| (depth.saturating_sub(usize::from(entry.lane.above)), entry))
+				(node.entries.of(identity))
+					.map(move |entry| (depth.saturating_sub(usize::from(entry.lane.above)), entry))
 			})
 			.filter(|(_, entry)| entry.live())
 			.filter(|(_, entry)| entry.authorizes(path))
 			.filter(|(_, entry)| horizon.admits(entry))
-			.filter(|(_, entry)| !excluded.contains(&entry.id))
-			.filter(|(_, entry)| only(entry));
+			.filter(|(_, entry)| !excluded.contains(&entry.id));
 		let Some(specificity) = candidates.clone().map(|(specific, _)| specific).max() else {
 			return Vec::new();
 		};
@@ -7438,6 +7658,11 @@ impl RouteTable {
 
 	/// The routes covering `path`: those announced at it and at every prefix of it.
 	fn covering(&self, path: &Path) -> impl Iterator<Item = &RouteEntry> + Clone {
+		self.nodes(path).flat_map(Entries::iter)
+	}
+
+	/// The routes announced at `path` and at each prefix of it, the root's first.
+	fn nodes(&self, path: &Path) -> impl Iterator<Item = &Entries> + Clone {
 		// Walked lazily rather than through [`Self::split`], which allocates: the
 		// announce sync asks this per cursor presenting a prefix as its root.
 		let mut parts = path.parts();
@@ -7445,9 +7670,8 @@ impl RouteTable {
 		std::iter::from_fn(move || {
 			let node = next?;
 			next = parts.next().and_then(|part| node.children.get(part));
-			Some(node)
+			Some(&node.entries)
 		})
-		.flat_map(|node| node.entries.iter())
 	}
 
 	/// The route a cursor presents at its own `root`, among the routes covering it that
@@ -7459,12 +7683,12 @@ impl RouteTable {
 	/// `node.is_none()` routes are walked at `root` when `own`.
 	///
 	/// The routes filed at `root` are walked in its node's ranking, which orders them as a
-	/// request for `root` does, so a peer stacking claims there costs work only in those ranked
-	/// above the winner. The routes filed above `root` are scanned whole: their order depends on
-	/// the path resolved, as [`Self::best_route`]'s does. Epochs and closest ways are judged
-	/// across both, since a claim filed at `root` but shown above it is in the same tier, and
-	/// the same claim, as one filed where it is shown. Allocates nothing unless an epoch above 0
-	/// or a standby way is in play, as [`Epochs`] and [`Closest`] do.
+	/// request for `root` does, and those filed above it in the front a cursor rooted there keeps
+	/// ([`Rooted`]), so a peer stacking claims costs work only in those ranked ahead of the
+	/// winner. Past that front, or at a root no cursor registered with [`Self::add_root`], the
+	/// routes above are scanned and ranked instead. Epochs and closest ways are judged across
+	/// both, since a claim filed at `root` but shown above it is in the same tier, and the same
+	/// claim, as one filed where it is shown.
 	fn best_at_root<'a>(
 		&'a self,
 		root: &Path,
@@ -7472,42 +7696,64 @@ impl RouteTable {
 		visible: impl Fn(&Entries, &RouteEntry) -> bool,
 	) -> Option<&'a RouteEntry> {
 		let visible = &visible;
-		let at = self.node(root);
-		// Walked lazily rather than through [`Self::split`], which allocates: the announce sync
-		// asks this per cursor presenting a prefix as its root.
-		let ancestors = {
-			let mut parts = root.parts();
-			let mut next = Some(&self.root);
-			std::iter::from_fn(move || {
-				let node = next?;
-				next = node.children.get(parts.next()?);
-				Some(&node.entries)
-			})
+		let mut showings = HashMap::new();
+		let mut judge = |entries: &Entries, entry: &'a RouteEntry| {
+			visible(entries, entry) && wins(entry, self.nodes(root), visible, &mut showings)
 		};
-		let above =
-			(ancestors.clone()).flat_map(move |entries| (entries.iter()).filter(move |entry| visible(entries, entry)));
-		// The routes at the root of an identity also filed above it, which its epochs and
-		// closest ways are judged across. The rest at the root are judged there alone.
-		let shared = (ancestors.flat_map(|entries| entries.identities.keys()))
-			.flat_map(move |identity| at.into_iter().flat_map(move |entries| entries.of(identity)))
-			.filter(move |entry| at.is_some_and(|entries| visible(entries, entry)));
-		let candidates = above.clone().chain(shared);
-		let epochs = Epochs::of(candidates.clone());
-		let closest = Closest::of(candidates.filter(|entry| !epochs.superseded(entry)));
-		let wins = |entry: &RouteEntry| !epochs.superseded(entry) && !closest.standby(entry);
+		let at = self.root.find(root.parts());
+		let rooted = at.and_then(|node| node.rooted.as_deref());
+		let front =
+			(rooted.into_iter().flat_map(|rooted| &rooted.ranked)).find_map(|((_, _, (_, _, Reverse(id))), depth)| {
+				let entries = self.ancestors(root).nth(*depth)?;
+				let entry = entries.get(*id)?;
+				judge(entries, entry).then_some(entry)
+			});
+		let best_above = match front {
+			Some(entry) => Some(entry),
+			// The winner, if any, ranks past the front, or no cursor keeps one here.
+			None if rooted.is_none_or(|rooted| rooted.unranked > 0) => {
+				let above = (self.ancestors(root))
+					.flat_map(|entries| entries.iter().map(move |entry| (entries, entry)))
+					.filter(|(_, entry)| entry.live());
+				// A one-off request usually needs just the leader's visibility check. A
+				// registered front has already rejected it. Past a losing leader, take the
+				// linear minimum, skipping hidden and superseded routes before hashing.
+				let first = if rooted.is_none() {
+					above.clone().min_by_key(|(_, entry)| Rooted::key(root, entry))
+				} else {
+					None
+				};
+				match first {
+					Some((entries, entry)) if judge(entries, entry) => Some(entry),
+					_ => above
+						.filter(|(entries, entry)| judge(entries, entry))
+						.map(|(_, entry)| entry)
+						.min_by_key(|entry| Rooted::key(root, entry)),
+				}
+			}
+			None => None,
+		};
+		let best_at = at.and_then(|node| {
+			let entries = &node.entries;
+			entries.ordered(own).find(|entry| judge(entries, entry))
+		});
+		best_above
+			.into_iter()
+			.chain(best_at)
+			.min_by_key(|entry| Rooted::key(root, entry))
+	}
 
-		let key = |entry: &RouteEntry| {
-			(
-				Reverse(entry.specificity()),
-				!entry.serves(root),
-				route_order(root, entry),
-			)
-		};
-		let best_above = above.filter(|entry| wins(entry)).min_by_key(|entry| key(entry));
-		// A route at the root that loses to one above, superseded or standing by, supersedes
-		// and stands for nothing the routes judged with it do not, so it ranks as if hidden.
-		let best_at = at.and_then(|entries| entries.best(own, |entry| visible(entries, entry) && wins(entry)));
-		best_above.into_iter().chain(best_at).min_by_key(|entry| key(entry))
+	/// The routes filed above `root`, shallowest first. Walked lazily rather than through
+	/// [`Self::split`], which allocates: the announce sync asks this per cursor presenting a
+	/// prefix as its root.
+	fn ancestors<'b>(&'b self, root: &Path) -> impl Iterator<Item = &'b Entries> + Clone {
+		let mut parts = root.parts();
+		let mut next = Some(&self.root);
+		std::iter::from_fn(move || {
+			let node = next?;
+			next = node.children.get(parts.next()?);
+			Some(&node.entries)
+		})
 	}
 
 	/// Whether the live route `id` still covers `path`.
@@ -7520,13 +7766,13 @@ impl RouteTable {
 		self.root.find(prefix.parts()).map(|node| &node.entries)
 	}
 
-	/// The routes announced exactly at `prefix`, for a change in place.
-	fn node_mut(&mut self, prefix: &Path) -> Option<&mut Entries> {
+	/// The node at `prefix`, for a change in place.
+	fn node_mut(&mut self, prefix: &Path) -> Option<&mut RouteNode> {
 		let mut node = &mut self.root;
 		for part in prefix.parts() {
 			node = node.children.get_mut(part)?;
 		}
-		Some(&mut node.entries)
+		Some(node)
 	}
 
 	/// Every route in the table, for the teardown.
@@ -7538,8 +7784,29 @@ impl RouteTable {
 
 	/// Add a route at its prefix, creating the nodes down to it.
 	fn insert(&mut self, entry: RouteEntry) {
-		let node = self.root.reach(entry.prefix.parts(), Below::NONE);
-		node.entries.insert(entry);
+		let mut roots = Vec::new();
+		let entries = (self.root.reach(entry.prefix.parts(), Below::NONE)).collect_roots(&mut roots);
+		if !roots.is_empty() {
+			let depth = entry.prefix.parts().count();
+			for rooted in roots {
+				rooted.insert(depth, &entry);
+			}
+		}
+		entries.insert(entry);
+	}
+
+	/// Rank afresh the fronts that `roots` drained.
+	fn refill(&mut self, roots: Vec<Path>) {
+		for root in roots {
+			let Some(node) = self.root.find(root.parts()) else {
+				continue;
+			};
+			let cursors = node.rooted.as_ref().map_or(0, |rooted| rooted.cursors);
+			let rooted = Rooted::rank(self, &root, cursors);
+			if let Some(node) = self.node_mut(&root) {
+				node.rooted = Some(Box::new(rooted));
+			}
+		}
 	}
 
 	/// The route `id` announced at `prefix`.
@@ -7547,16 +7814,82 @@ impl RouteTable {
 		self.node(prefix)?.get(id)
 	}
 
-	/// Change the route `id` announced at `prefix` in place.
+	/// Change the route `id` announced at `prefix` in place, re-ranking it at the cursor roots
+	/// beneath.
 	fn edit<R>(&mut self, prefix: &Path, id: u64, f: impl FnOnce(&mut RouteEntry) -> R) -> Option<R> {
-		self.node_mut(prefix)?.edit(id, f)
+		let mut roots = Vec::new();
+		let entries = self.node_mut(prefix)?.collect_roots(&mut roots);
+		if roots.is_empty() {
+			return entries.edit(id, f);
+		}
+		let depth = prefix.parts().count();
+		for rooted in &mut roots {
+			rooted.remove(depth, entries.get(id)?);
+		}
+		let result = entries.edit(id, f)?;
+		let entry = entries.get(id)?;
+		for rooted in &mut roots {
+			rooted.insert(depth, entry);
+		}
+		let drained = (roots.into_iter().filter(|rooted| rooted.drained()))
+			.map(|rooted| rooted.root.clone())
+			.collect();
+		self.refill(drained);
+		Some(result)
 	}
 
 	/// Take the route `id` out of `prefix`, pruning the nodes it leaves empty.
 	fn remove(&mut self, prefix: &Path, id: u64) -> Option<RouteEntry> {
-		self.root
-			.edit(prefix.parts(), Below::NONE, |node| node.entries.remove(id))
-			.flatten()
+		let mut drained = Vec::new();
+		let entry = self
+			.root
+			.edit(prefix.parts(), Below::NONE, |node| {
+				let mut roots = Vec::new();
+				let entry = node.collect_roots(&mut roots).remove(id)?;
+				if !roots.is_empty() {
+					let depth = prefix.parts().count();
+					for rooted in roots {
+						rooted.remove(depth, &entry);
+						if rooted.drained() {
+							drained.push(rooted.root.clone());
+						}
+					}
+				}
+				Some(entry)
+			})
+			.flatten();
+		if !drained.is_empty() {
+			self.refill(drained);
+		}
+		entry
+	}
+
+	/// Count a cursor rooted at the absolute `root`, ranking the routes above it for its root
+	/// row when it is the first there.
+	fn add_root(&mut self, root: &Path) {
+		let ranked = match self.root.find(root.parts()).is_some_and(|node| node.rooted.is_some()) {
+			true => None,
+			false => Some(Rooted::rank(self, root, 0)),
+		};
+		let node = self.root.reach(root.parts(), Below::ROOT);
+		if let Some(ranked) = ranked {
+			node.rooted = Some(Box::new(ranked));
+		}
+		if let Some(rooted) = node.rooted.as_mut() {
+			rooted.cursors += 1;
+		}
+	}
+
+	/// Undo one [`Self::add_root`] of `root`.
+	fn remove_root(&mut self, root: &Path) {
+		self.root.edit(root.parts(), Below::ROOT, |node| {
+			if let Some(rooted) = node.rooted.as_mut() {
+				rooted.cursors -= 1;
+				if rooted.cursors == 0 {
+					node.rooted = None;
+				}
+			}
+		});
 	}
 
 	/// Hang a cursor at one of its heads, counting it down the walk.
@@ -7749,7 +8082,7 @@ impl OriginState {
 		let Some(node) = entry.node else {
 			return false;
 		};
-		let Some(entries) = self.routes.node_mut(&entry.prefix) else {
+		let Some(entries) = self.routes.node(&entry.prefix) else {
 			return false;
 		};
 		let copies: Vec<u64> = (entries.of(&entry.identity))
@@ -7757,7 +8090,7 @@ impl OriginState {
 			.map(|other| other.id)
 			.collect();
 		for id in &copies {
-			entries.edit(*id, |other| other.retired = true);
+			self.routes.edit(&entry.prefix, *id, |other| other.retired = true);
 		}
 		!copies.is_empty()
 	}
@@ -7766,13 +8099,13 @@ impl OriginState {
 	/// began or ended: only the routes whose chain passes through it can change.
 	fn restale(&mut self, prefix: &Path, peer: Hop) {
 		let peers = self.withdrawn.get(prefix);
-		let Some(entries) = self.routes.node_mut(prefix) else {
+		let Some(entries) = self.routes.node(prefix) else {
 			return;
 		};
 		let mut changed = false;
 		for id in entries.through(&peer) {
 			let next_route = &mut self.next_route;
-			entries.edit(id, |entry| {
+			self.routes.edit(prefix, id, |entry| {
 				let stale = peers.is_some_and(|peers| entry.hops.iter().any(|hop| peers.contains(hop)));
 				if entry.stale != stale {
 					entry.stale = stale;
@@ -7988,8 +8321,8 @@ impl OriginState {
 				let visible = |entry: &RouteEntry| cursor.visible(entry);
 				routes.best_route(&cursor.root, cursor.horizon, &HashSet::new(), visible)
 			}
-			true => routes.best_at_root(&absolute, own, visible),
-			false => (routes.node(&absolute)).and_then(|entries| entries.best(own, |entry| visible(entries, entry))),
+			true if cursor.ranks_above() => routes.best_at_root(&absolute, own, visible),
+			_ => (routes.node(&absolute)).and_then(|entries| entries.best(own, |entry| visible(entries, entry))),
 		};
 
 		// When a previously advertised pre-lite-07 transit claim is retracted solely because
@@ -8023,6 +8356,11 @@ impl OriginState {
 			for head in &cursor.heads {
 				self.add_interest(shared, head);
 			}
+		}
+
+		// Before the replay, which ranks the cursor's root row from it.
+		if cursor.ranks_above() {
+			self.routes.add_root(&cursor.root);
 		}
 
 		// The routes a cursor can see sit on the walk down to one of its heads or
@@ -8157,8 +8495,8 @@ impl OriginState {
 			return true;
 		}
 		pinned
-			&& self
-				.best_route(path, horizon, &HashSet::new(), |entry| entry.identity == *identity)
+			&& (self.routes)
+				.best_of(path, horizon, &HashSet::new(), identity)
 				.is_some()
 	}
 }
@@ -8635,6 +8973,13 @@ impl Requesting {
 					self.watch = None;
 				}
 				(None, None) => {
+					// Ask only once every session feeding the path has delivered its initial set,
+					// so the lookup ranks the routes its peers announced alongside this origin's
+					// own: a costly or full local claim must not answer, or refuse, for a path a
+					// cheaper peer route is about to cover.
+					if let (None, Some(discovery)) = (&self.identity, &self.discovery) {
+						ready!(discovery.poll_sources_synced(waiter));
+					}
 					// `Unroutable` is a verdict of the routes covering the path as they
 					// stood when the request was made. Re-asking the same routes would
 					// spin, so watch them before asking and wait for them to move (a
@@ -9528,6 +9873,12 @@ impl Consumer {
 	/// and when an asynchronous answer resolves. `None` leaves lookup unpinned.
 	///
 	/// The request owns discovery for its path and retries when its covering routes change.
+	/// Before each lookup, an unpinned request waits for every session covering the path
+	/// to deliver its initial announcements (see [`Routes::poll_synced`]). This lets cheaper
+	/// peer routes compete before a local claim can accept or refuse. On a cold path this
+	/// can cost a round trip even for a local broadcast. A pinned request or one with no
+	/// pending announcements asks at once. Sessions answering a peer report what they hold.
+	///
 	/// It reports [`StreamError::Unroutable`](crate::StreamError::Unroutable) once discovery has synced without a covering route
 	/// for the requested identity. A selected handler's explicit refusal is returned as-is.
 	/// A broadcast resolved through a discovered route keeps
@@ -9546,7 +9897,8 @@ impl Consumer {
 		};
 		let mut routing = self.routing(path.clone(), identity.into());
 		match self.path_routes(&path) {
-			Ok(discovery) => {
+			// Ask at creation unless an unpinned request still needs the initial routes.
+			Ok(discovery) if routing.identity.is_some() || discovery.sources_synced() => {
 				routing.discovery = Some(discovery);
 				if let Some(resolved) = self.root.join(&path).ok().and_then(|named| self.scope.resolve(&named)) {
 					let mut table = self.shared.lock();
@@ -9555,9 +9907,9 @@ impl Consumer {
 					drop(table);
 					routing.watch = Some((watch, seen));
 				}
-				// A requests handler hears an already-routed request at creation time.
 				routing.request = Some(self.lookup(path, routing.identity.as_ref()).into_inner());
 			}
+			Ok(discovery) => routing.discovery = Some(discovery),
 			Err(err) => routing.request = Some(Lookup::failed(err)),
 		}
 		kio::Pending::new(routing)
@@ -9566,6 +9918,7 @@ impl Consumer {
 	/// The routes as they stand now, without discovery or retry: what a session answers a
 	/// peer's request with. Refused with [`StreamError::Unroutable`] unless the winning route serves
 	/// `identity`: a peer asking for one stream must not be handed another.
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
 	pub(crate) fn lookup(&self, path: Path, identity: Option<&Identity>) -> kio::Pending<Lookup> {
 		// The path as this handle names it, absolute: what its scope authorizes and
 		// what its egress is counted under, so a read through a mount bills where
@@ -9614,7 +9967,7 @@ impl Consumer {
 		let pin = identity.filter(|identity| **identity != winner).cloned();
 		let (best, epoch) = match &pin {
 			None => (winner, winning),
-			Some(pin) => match state.best_route(&absolute, horizon, &HashSet::new(), |entry| entry.identity == *pin) {
+			Some(pin) => match state.routes.best_of(&absolute, horizon, &HashSet::new(), pin) {
 				// An application claim refuses a pin to it while a broadcast this origin publishes
 				// wins the path origin-wide, whatever this consumer's horizon shows (see
 				// [`Claim::poll_requested`]), so the request joins no front still holding an answer
@@ -10137,6 +10490,23 @@ impl Routes {
 			.map(|_| ())
 	}
 
+	/// Whether every source feeding this consumer has delivered its initial set to the
+	/// origin, whether or not this consumer has read it yet: the table then ranks every
+	/// route those sources announced. See [`Self::poll_synced`].
+	pub(crate) fn sources_synced(&self) -> bool {
+		self.state.read().sources_synced()
+	}
+
+	/// Poll until [`Self::sources_synced`], registering `waiter` until then.
+	pub(crate) fn poll_sources_synced(&self, waiter: &kio::Waiter) -> Poll<()> {
+		self.state
+			.poll(waiter, |state| match state.sources_synced() {
+				true => Poll::Ready(()),
+				false => Poll::Pending,
+			})
+			.map(|_| ())
+	}
+
 	// The wire sender uses this only to bound its initial replay.
 	#[cfg(feature = "async")]
 	pub(crate) fn pending_len(&self) -> usize {
@@ -10212,6 +10582,9 @@ impl Drop for Routes {
 					if cursor.interested {
 						state.remove_interest(&self.shared, head);
 					}
+				}
+				if cursor.ranks_above() {
+					state.routes.remove_root(&cursor.root);
 				}
 			}
 		}

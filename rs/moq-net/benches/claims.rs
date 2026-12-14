@@ -14,11 +14,26 @@
 //! `request`: one ANNOUNCE_REQUEST removing the oldest prefix and adding a fresh one, over
 //! the prefixes the peer holds, up to the most that fit the one message the set must.
 //!
+//! `reader` resolves the stacked path once, through a viewer's split horizon. `limit` narrows
+//! and restores our scope while keeping all stacked claims. `grant` adds and removes a peer
+//! grant region beside the one holding every interest, each asked of the peer. Both pairs start
+//! with the computed permit, after the session combines tokens.
+//!
+//! `revoke` revokes and restores the grant of a region holding claims, as the publisher answers a
+//! peer reading the root: each claim ends and starts once per change, so the cost should grow with
+//! them. `narrow` moves the grant from that region to the one beneath it holding every claim, and
+//! back: the peer is sent nothing, but the publisher re-reads every claim through the narrowed read,
+//! so the cost still grows with them until the grant carries its delta.
+//!
+//! `token` re-grants one of the session's tokens, each granted its own region, with a region
+//! another token already covers added or dropped, so the union stays put; `token_moving` adds
+//! and drops one no token covers, so the union moves each time.
+//!
 //! Run with `cargo bench -p moq-net --features _fuzz --bench claims`.
 
 use std::fmt;
 
-use moq_net::fuzz::{ClaimBench, ClaimShape, RequestBench};
+use moq_net::fuzz::{ClaimBench, ClaimShape, GrantBench, RequestBench, TokenBench};
 use swole::bench;
 
 /// Claims the session holds.
@@ -101,6 +116,53 @@ const PREFIXES: [usize; 3] = [100, 1_000, 10_000];
 #[bench(args = PREFIXES, setup = RequestBench::new)]
 fn request(bench: &mut RequestBench) {
 	bench.churn();
+}
+
+fn stacked(count: usize) -> ClaimBench {
+	ClaimBench::new(count, ClaimShape::Shared, BYTES[0])
+}
+
+#[bench(args = CLAIMS, setup = stacked)]
+fn reader(bench: &mut ClaimBench) {
+	std::hint::black_box(bench.reader());
+}
+
+#[bench(args = CLAIMS, setup = stacked, items = |_: usize| 2)]
+fn limit(bench: &mut ClaimBench) {
+	bench.limit();
+}
+
+/// Interests the session asks the peer for, each a prefix of its own: up to about the most that
+/// fit one message.
+const INTERESTS: [usize; 3] = [100, 1_000, 8_000];
+
+#[bench(args = INTERESTS, setup = ClaimBench::interests, items = |_: usize| 2)]
+fn grant(bench: &mut ClaimBench) {
+	bench.grant();
+}
+
+/// Tokens the session presents, each granted its own region.
+const TOKENS: [usize; 3] = [100, 1_000, 10_000];
+
+#[bench(args = TOKENS, setup = TokenBench::covered)]
+fn token(bench: &mut TokenBench) {
+	bench.regrant();
+}
+
+#[bench(args = TOKENS, setup = TokenBench::moving)]
+fn token_moving(bench: &mut TokenBench) {
+	bench.regrant();
+}
+
+/// One revocation and one restoration, each ending or starting every claim.
+#[bench(args = CLAIMS, setup = GrantBench::new, items = |claims: usize| 2 * claims)]
+fn revoke(bench: &mut GrantBench) {
+	bench.revoke();
+}
+
+#[bench(args = CLAIMS, setup = GrantBench::new, items = |_: usize| 2)]
+fn narrow(bench: &mut GrantBench) {
+	bench.narrow();
 }
 
 fn main() {

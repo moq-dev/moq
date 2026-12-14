@@ -650,6 +650,48 @@ async fn a_configured_token_is_the_connection_credential() {
 	}
 }
 
+/// A URL carrying a lone empty `?jwt=` still connects with a configured token: the dial
+/// replaces it rather than sending a second `jwt` the verifier refuses as a duplicate.
+#[tokio::test]
+async fn a_configured_token_replaces_an_empty_url_jwt() {
+	let keys = tempfile::tempdir().unwrap();
+	let key = moq_auth::Key::generate(moq_auth::Algorithm::HS256, None).unwrap();
+	let key_path = keys.path().join("key.jwk");
+	key.to_file(&key_path).unwrap();
+	let claims = moq_auth::Claims::default()
+		.with_root("room")
+		.with_subscribe([moq_auth::Prefix::all()]);
+	let token = key.sign(&claims).unwrap();
+
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let mut policy = moq_auth::serve::Policy::default();
+	policy.keys = Some(moq_auth::serve::Keys::File(key_path));
+	let server = moq_auth::serve::Server::new(policy).unwrap();
+	let auth_url: url::Url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+	let verifier = tokio::spawn(async move { server.serve(listener).await.unwrap() });
+	let (port, relay) = spawn_relay(build_auth(auth_url)).await;
+
+	// The default versions include ones without a SETUP token, so the token rides the URL too.
+	let client = client().with_credentials(vec![token.parse().unwrap()]);
+	let url: url::Url = format!("tcp://127.0.0.1:{port}/room?jwt=").parse().unwrap();
+	let session = kio::clock::timeout(TIMEOUT, client.with_subscriber(moq_tokio::origin::spawn()).connect(url))
+		.await
+		.expect("connect timeout")
+		.expect("the configured token was refused");
+	let mut grant = session.auth().grant();
+	kio::clock::timeout(TIMEOUT, async {
+		while grant.peek().is_none() {
+			grant.changed().await.expect("the relay refused the configured token");
+		}
+	})
+	.await
+	.expect("grant timeout");
+
+	session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+	relay.abort();
+	verifier.abort();
+}
+
 /// A refusal at connect, a 5xx, and a garbage reply all refuse the session.
 #[tokio::test]
 async fn refusals_and_outages_refuse_at_connect() {

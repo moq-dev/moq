@@ -1106,6 +1106,11 @@ fn encode_uring(encoder: &mut DescriptorEncoder, workers: &[UringWorker]) -> std
 			|snap| snap.tx_stalls,
 		),
 		(
+			"moq_relay_uring_tx_oversized",
+			"Data datagrams refused with EMSGSIZE as too large for the route, counting each GSO segment; MTU probes are not counted.",
+			|snap| snap.tx_oversized,
+		),
+		(
 			"moq_relay_uring_submissions",
 			"Submission queue entries the kernel accepted.",
 			|snap| snap.submissions,
@@ -2131,7 +2136,10 @@ mod tests {
 		let _broadcast = origin.route("demo", moq_net::origin::RouteOptions::default()).unwrap();
 		drop(edge.request(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("root"))));
 		let refusals = crate::refusals::Refusals::default();
-		refusals.record(crate::refusals::RefusalKind::Unavailable);
+		refusals.record(
+			crate::refusals::RefusalKind::Unavailable,
+			&moq_auth::Request::new("test", moq_auth::Transport::Quic, "/"),
+		);
 		let (_trigger, shutdown) = crate::shutdown::Observer::new(std::time::Duration::from_secs(1));
 		let pool = moq_net::cache::Pool::new(moq_net::cache::Config::default().with_capacity(1024));
 
@@ -2317,6 +2325,7 @@ gauge moq_relay_sessions_connected{state="idle",tier="edge"} 1
 # TYPE moq_relay_uring_timers_fired_total counter
 # TYPE moq_relay_uring_turns_total counter
 # TYPE moq_relay_uring_tx_datagrams_total counter
+# TYPE moq_relay_uring_tx_oversized_total counter
 # TYPE moq_relay_uring_tx_pool_bytes gauge
 # TYPE moq_relay_uring_tx_pool_in_use_bytes gauge
 # TYPE moq_relay_uring_tx_sends_total counter
@@ -2337,6 +2346,7 @@ counter moq_relay_uring_timers_cancelled_total{worker="0"} 0
 counter moq_relay_uring_timers_fired_total{worker="0"} 0
 counter moq_relay_uring_turns_total{worker="0"} 0
 counter moq_relay_uring_tx_datagrams_total{worker="0"} 0
+counter moq_relay_uring_tx_oversized_total{worker="0"} 0
 counter moq_relay_uring_tx_sends_total{worker="0"} 0
 counter moq_relay_uring_tx_stalls_total{worker="0"} 0
 counter moq_relay_uring_wakes_total{worker="0"} 0

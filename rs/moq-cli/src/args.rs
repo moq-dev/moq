@@ -605,7 +605,15 @@ impl MoqSide {
 			self.target.url.is_some() || self.serves() || self.cluster_dials(),
 			"a MoQ side is required: pass --connect <url> to dial a relay, a --listen option to self-host, --cluster-lan to mesh over the LAN, or --cluster-connect to join a cluster"
 		);
-		// The `--connect` client and the cluster's WAN dials each bind
+		// A listener's cluster dials leave from its socket, so they would ignore the bind.
+		anyhow::ensure!(
+			!(self.serves()
+				&& self.server_config().serves_quic()
+				&& (self.cluster_dials() || self.lan())
+				&& self.client.bind.is_some()),
+			"--connect-bind does not apply to cluster dials, which leave from the listening socket: drop it"
+		);
+		// Without a listener, the `--connect` client and the cluster's WAN dials each bind
 		// `--connect-bind` for QUIC, so a fixed port would collide halfway through startup.
 		anyhow::ensure!(
 			!(self.target.url.is_some()
@@ -3095,6 +3103,22 @@ mod tests {
 			.moq
 			.validate()
 			.expect("--connect alone owns a fixed bind");
+	}
+
+	/// Cluster dials leave from the listening socket, so a dial bind beside a listener is
+	/// refused rather than ignored.
+	#[test]
+	fn a_listener_refuses_a_cluster_dial_bind() {
+		let parse = |flags: &[&str]| {
+			let args = ["moq"].iter().chain(flags).chain(&["import", "ts"]).copied();
+			Invocation::try_parse_from(args).expect("parse")
+		};
+		let peer = ["--cluster-connect", "https://relay.example"];
+		for listen in [&["--listen", "127.0.0.1:0"][..], &["--cluster-lan"][..]] {
+			let flags = [listen, &peer, &["--connect-bind", "127.0.0.1:0"][..]].concat();
+			let err = parse(&flags).moq.validate().unwrap_err().to_string();
+			assert!(err.contains("--connect-bind"), "{err}");
+		}
 	}
 
 	/// `--cluster-connect` / `--cluster-api-url` attach the process as a

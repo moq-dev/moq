@@ -265,6 +265,8 @@
         # CDN/deployment dependencies
         infraDeps = with pkgs; [
           opentofu
+          # The Pages publishers' bucket (sh/gh/pages-bucket.sh) and their tests.
+          rclone
         ];
 
         # IETF Internet-Draft tooling (drafts/justfile). kramdown-rfc renders
@@ -524,7 +526,7 @@
                   # Without it, stdenv links every binary with an RPATH to
                   # `<checkout>/outputs/out/lib`, which never exists, so the same
                   # code built in two checkouts differs by its path and counts
-                  # different instructions (quest/0.22.0/repeatable-instruction-counts.md).
+                  # different instructions (bench/README.md, Instruction counts).
                   NIX_NO_SELF_RPATH = "1";
 
                   # Local launchers need the exact build without evaluating the flake again.

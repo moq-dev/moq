@@ -1854,6 +1854,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		let Some((entry, alone)) = select(self.program, pat)? else {
 			return Ok(());
 		};
+		ensure!(
+			(1..=8190).contains(&entry.pmt_pid.as_u16()),
+			"invalid PMT PID {}",
+			entry.pmt_pid.as_u16()
+		);
 		let identity = (pat.transport_stream_id, entry.program_number);
 		if let Some((transport_stream_id, program_number)) = self.identity
 			&& (transport_stream_id, program_number) != identity
@@ -2196,10 +2201,16 @@ impl Retained {
 			if add == 0 {
 				return true;
 			}
-			used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-				used.checked_add(add).filter(|&sum| sum <= max)
-			})
-			.is_ok()
+			let mut held = used.load(Ordering::Relaxed);
+			loop {
+				let Some(sum) = held.checked_add(add).filter(|&sum| sum <= max) else {
+					return false;
+				};
+				match used.compare_exchange_weak(held, sum, Ordering::Relaxed, Ordering::Relaxed) {
+					Ok(_) => return true,
+					Err(actual) => held = actual,
+				}
+			}
 		};
 		ensure!(
 			reserve(&self.staging.bytes, bytes, STAGING_BYTES_MAX),

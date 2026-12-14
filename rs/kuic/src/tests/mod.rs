@@ -40,6 +40,7 @@ use crate::{
 mod util;
 use util::*;
 
+mod ack_delay;
 mod ack_frequency;
 mod acked;
 mod admission;
@@ -47,6 +48,7 @@ mod characterize;
 mod endpoint_paths;
 mod keep_alive;
 mod multipath;
+mod outage;
 mod path_lifecycle;
 mod path_schedules;
 mod probe;
@@ -54,9 +56,12 @@ mod provider;
 mod quiesce;
 mod rate;
 mod realtime;
+mod rebinding;
 mod receive_ts;
 mod reset_stream_at;
+mod retired_cids;
 mod scream;
+mod set_congestion;
 mod sim;
 mod token;
 mod waits;
@@ -1494,6 +1499,71 @@ fn alpn_success() {
 	assert_eq!(server.server_name.as_deref(), Some("localhost"));
 }
 
+/// A server that asks for a second ClientHello (HelloRetryRequest) knows the name from the first,
+/// but its handshake data waits for the protocol, which only the second one settles.
+#[test]
+fn alpn_after_hello_retry() {
+	let _guard = subscribe();
+	const ALPN: &[u8] = b"foo";
+
+	// The client's key share is X25519, which the server lacks, so it asks for P-256 instead.
+	let mut acceptor = default_provider();
+	acceptor.kx_groups = vec![rind_rustls::kx_group::SECP256R1];
+	let mut server_tls = rustls::ServerConfig::builder_with_provider(Arc::new(acceptor))
+		.with_protocol_versions(&[&rustls::version::TLS13])
+		.unwrap()
+		.with_no_client_auth()
+		.with_single_cert(
+			vec![CERTIFIED_KEY.cert.der().clone()],
+			PrivateKeyDer::Pkcs8(CERTIFIED_KEY.signing_key.serialize_der().into()),
+		)
+		.unwrap();
+	server_tls.alpn_protocols = vec![ALPN.into()];
+
+	let mut dialer = default_provider();
+	dialer.kx_groups = vec![rind_rustls::kx_group::X25519, rind_rustls::kx_group::SECP256R1];
+	let dialer = Arc::new(dialer);
+	let mut roots = RootCertStore::empty();
+	roots.add(CERTIFIED_KEY.cert.der().clone()).unwrap();
+	let mut client_tls = rustls::ClientConfig::builder_with_provider(dialer.clone())
+		.with_protocol_versions(&[&rustls::version::TLS13])
+		.unwrap()
+		.with_root_certificates(roots)
+		.with_no_client_auth();
+	client_tls.alpn_protocols = vec![ALPN.into()];
+
+	let server = Endpoint::new(
+		endpoint::Config {
+			server: Some(server::Config::new(Arc::new(server_tls))),
+			..endpoint::Config::default()
+		},
+		true,
+	)
+	.unwrap();
+	let client = Endpoint::new(
+		endpoint::Config {
+			provider: Some(dialer),
+			..endpoint::Config::default()
+		},
+		true,
+	)
+	.unwrap();
+	let mut pair = Pair::new_from_endpoint(client, server);
+	let client_ch = pair.begin_connect(client::Config::new(Arc::new(client_tls)));
+
+	let mut ready = false;
+	while pair.step() {
+		for conn in pair.server.connections.values_mut() {
+			if !ready && has_handshake_data(conn) {
+				assert_eq!(conn.handshake_data().unwrap().alpn.as_deref(), Some(ALPN));
+				ready = true;
+			}
+		}
+	}
+	assert!(ready);
+	assert_established(pair.client_conn_mut(client_ch));
+}
+
 #[test]
 fn alpn_negotiation_refuses_without_a_shared_protocol() {
 	let _guard = subscribe();
@@ -2225,7 +2295,9 @@ fn instant_server_close() {
 #[test]
 fn idle_timeout() {
 	let _guard = subscribe();
-	const IDLE_TIMEOUT: u64 = 100;
+	// Past three probe timeouts, each carrying the peer's 50 ms max_ack_delay, so the idle
+	// timeout itself sets the deadline
+	const IDLE_TIMEOUT: u64 = 200;
 	let server = server::Config {
 		transport: transport::Config {
 			idle_timeout: Some(Duration::from_millis(IDLE_TIMEOUT)),
@@ -2863,7 +2935,7 @@ fn keep_alive_floors_a_tiny_peer_idle_timeout_at_three_ptos() {
 	// A probe timeout is at least the RTT, the timer granularity, and the peer's max_ack_delay,
 	// and a connection's jitter probes up to an eighth of the interval early.
 	let rtt = pair.client_conn_mut(client_ch).stats().path.rtt;
-	let max_ack_delay = Duration::from_millis(TransportParameters::default().max_ack_delay.0);
+	let max_ack_delay = transport::Config::default().max_ack_delay;
 	let floor = 3 * (rtt + TIMER_GRANULARITY + max_ack_delay) * 3 / 10 * 7 / 8;
 	assert!(
 		gaps.len() as f64 <= (20 * IDLE).div_duration_f64(floor) + 1.0,
@@ -3086,6 +3158,38 @@ fn finish_stream_flow_control_reordered() {
 	let mut recv = pair.server_recv(server_ch, s);
 	let mut chunks = recv.test_reader();
 	assert_matches!(chunks.next(usize::MAX), Ok(None));
+}
+
+/// A server writing as soon as it accepts, before the client's Finished, sends that 0.5-RTT data
+/// in its first flight: the client reads it the moment its own handshake completes, having sent
+/// the server nothing more.
+#[test]
+fn server_half_rtt_data() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	let client_ch = pair.begin_connect(client_config());
+	pair.drive_client();
+	// The server takes the client's Initial but transmits nothing yet.
+	pair.server.receive_only(pair.time, pair.client.addr);
+	let server_ch = pair.server.assert_accept();
+	assert!(pair.server_conn_mut(server_ch).is_handshaking());
+
+	const MSG: &[u8] = b"settings";
+	let s = pair
+		.server_streams(server_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	pair.server_send(server_ch, s).write(&mut &MSG[..]).unwrap();
+	pair.drive_server();
+
+	// The client handles the server's first flight; its Finished stays with it.
+	pair.client.drive(pair.time, pair.server.addr);
+	assert!(is_connected(pair.client_conn_mut(client_ch)));
+	assert!(pair.server_conn_mut(server_ch).is_handshaking());
+	assert_matches!(pair.client_streams(client_ch).accept(Dir::Uni), Some(stream) if stream == s);
+	let mut recv = pair.client_recv(client_ch, s);
+	let mut chunks = recv.test_reader();
+	assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk == MSG);
 }
 
 #[test]
@@ -4282,12 +4386,20 @@ fn drive_until(pair: &mut Pair, mut done: impl FnMut(&mut Pair) -> bool) -> Inst
 	}
 }
 
-/// Assert that each gap between `probes` is about twice the one before
+/// Assert that each gap between `probes` is about twice the one before for two backoffs, and then
+/// holds: an established connection's probe timeout stops at four times its base
 fn assert_backs_off(probes: &[Duration]) {
-	assert!(probes.len() >= 5, "{probes:?}");
-	for sends in probes.windows(3) {
-		let (gap, next) = (sends[1] - sends[0], sends[2] - sends[1]);
-		assert!(next >= gap.mul_f32(1.9), "the client backs off: {probes:?}");
+	let gaps: Vec<_> = probes.windows(2).map(|sends| sends[1] - sends[0]).collect();
+	assert!(gaps.len() >= 5, "{probes:?}");
+	for (backoffs, gaps) in gaps.windows(2).enumerate() {
+		let (gap, next) = (gaps[0], gaps[1]);
+		match backoffs < 2 {
+			true => assert!(next >= gap.mul_f32(1.9), "the client backs off: {probes:?}"),
+			false => assert!(
+				next >= gap.mul_f32(0.9) && next <= gap.mul_f32(1.1),
+				"the client's backoff holds at its cap: {probes:?}"
+			),
+		}
 	}
 }
 
@@ -4305,8 +4417,16 @@ fn a_peer_heard_after_an_outage_brings_the_probe_forward() {
 		.unwrap();
 	pair.client_send(client_ch, s).write(&mut &b"hello"[..]).unwrap();
 
-	let probes = probe_through_outage(&mut pair, (client_ch, server_ch), Duration::from_secs(5), false, None);
+	// Ends between backed-off probes, well short of the next
+	let probes = probe_through_outage(&mut pair, (client_ch, server_ch), Duration::from_secs(4), false, None);
 	assert_backs_off(&probes);
+	// Dark until the next probe, so the one after it is a whole backed-off timeout away.
+	pair.to_server.loss = 1.0;
+	pair.to_client.loss = 1.0;
+	let sent = client_probes(&mut pair, client_ch);
+	drive_until(&mut pair, |pair| client_probes(pair, client_ch) > sent);
+	pair.to_server.loss = 0.0;
+	pair.to_client.loss = 0.0;
 
 	let end = pair.time;
 	let due = pair.client.next_wakeup().unwrap() - end;
@@ -5673,11 +5793,8 @@ fn single_ack_eliciting_packet_triggers_ack_after_delay() {
 	assert_eq!(stats_after_drive.frame_rx.acks - stats_after_ping.frame_rx.acks, 1);
 
 	// The time is start + max_ack_delay
-	let default_max_ack_delay_ms = TransportParameters::default().max_ack_delay.into_inner();
-	assert_eq!(
-		pair.time,
-		start.saturating_add(Duration::from_millis(default_max_ack_delay_ms))
-	);
+	let max_ack_delay = transport::Config::default().max_ack_delay;
+	assert_eq!(pair.time, start.saturating_add(max_ack_delay));
 
 	// The ACK delay is properly calculated
 	assert_eq!(pair.client.captured_packets.len(), 1);
@@ -5689,7 +5806,7 @@ fn single_ack_eliciting_packet_triggers_ack_after_delay() {
 	if let Frame::Ack(ack) = frames.remove(0) {
 		let ack_delay_exp = TransportParameters::default().ack_delay_exponent;
 		let delay = ack.delay << ack_delay_exp.into_inner();
-		assert_eq!(delay, default_max_ack_delay_ms * 1_000);
+		assert_eq!(delay, max_ack_delay.as_micros() as u64);
 	} else {
 		panic!("Expected ACK frame");
 	}
@@ -6083,7 +6200,8 @@ fn handshake_ack_leaves_the_max_ack_delay() {
 	// Losing everything the client sends keeps the server from confirming the handshake, so the
 	// client keeps its Handshake keys. The client takes what the server already sent, and
 	// acknowledges it once its max ACK delay runs out.
-	for wait in [pair.latency, Duration::from_millis(25)] {
+	let max_ack_delay = transport::Config::default().max_ack_delay;
+	for wait in [pair.latency, max_ack_delay] {
 		pair.server.inbound.clear();
 		pair.time = pair.time.saturating_add(wait);
 		pair.drive_client();
@@ -6105,7 +6223,7 @@ fn handshake_ack_leaves_the_max_ack_delay() {
 	// A Handshake PING is acknowledged at once
 	ping(&mut pair, SpaceId::Handshake);
 	assert_eq!(acks(&mut pair), before + 1);
-	pair.time = pair.time.saturating_add(Duration::from_millis(25));
+	pair.time = pair.time.saturating_add(max_ack_delay);
 	pair.drive_client();
 	assert_eq!(acks(&mut pair), before + 2, "the 1-RTT ACK never went out");
 }

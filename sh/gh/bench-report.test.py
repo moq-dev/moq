@@ -1,4 +1,4 @@
-"""Nightly reports accept measurements, refuse malformed data, flag regressions, and share one history branch."""
+"""Nightly reports accept measurements, refuse malformed data, flag regressions, and share one Pages bucket."""
 
 import importlib.util
 import json
@@ -431,9 +431,11 @@ class ReportTest(unittest.TestCase):
         (source / "paired.json").write_text(json.dumps(report.paired(self.root, "c2")))
         reports = self.root / "reports"
         report.prepare(self.root / "inputs", reports)
-        self.history("costs", [("c2", 1, {"bench-rust/rust/kio/lock[4]": 150})])
-        report.index(self.root, "c2", reports / "paired.json")
-        page = (self.root / "bench" / "index.html").read_text()
+        self.history([])
+        report.record(self.root / "history.json", reports / "report.json", "c2", "2026-10-02T08:00:00Z")
+        site = self.root / "bench"
+        report.index(self.root / "history.json", site, "c2", reports / "paired.json")
+        page = (site / "index.html").read_text()
         self.assertIn("Regressions (1)", page)
         self.assertIn("Faster (1)", page)
         self.assertIn("Unchanged (1)", page)
@@ -445,9 +447,9 @@ class ReportTest(unittest.TestCase):
         # A night without a finished comparison replaces the published one.
         (source / "outcome.json").write_text('{"status":"failure"}')
         report.prepare(self.root / "inputs", reports)
-        report.index(self.root, "c3", reports / "paired.json")
-        self.assertIn("No paired comparison finished", (self.root / "bench" / "index.html").read_text())
-        self.assertEqual(json.loads((self.root / "bench" / "paired.json").read_text()), {"sources": {}})
+        report.index(self.root / "history.json", site, "c3", reports / "paired.json")
+        self.assertIn("No paired comparison finished", (site / "index.html").read_text())
+        self.assertEqual(json.loads((site / "paired.json").read_text()), {"sources": {}})
 
     def test_only_successful_sources_are_published(self):
         source = self.root / "bench-ffi"
@@ -468,15 +470,17 @@ class ReportTest(unittest.TestCase):
         (failed / "report.json").write_text("not a usable report")
         output = self.root / "output"
         report.prepare(self.root, output)
-        self.assertEqual(json.loads((output / "rates.json").read_text())[0]["value"], 4)
-        self.assertEqual(json.loads((output / "costs.json").read_text())[0]["value"], 2)
+        self.assertEqual(
+            json.loads((output / "report.json").read_text()),
+            [{**entry, "name": f"bench-ffi/{entry['name']}"} for entry in entries],
+        )
         (source / "report.json").unlink()
         with self.assertRaises(ValueError):
             report.prepare(self.root, output)
         # With every source failed, no point is recorded but the table still rebuilds from history.
         (source / "outcome.json").write_text('{"status":"failure"}')
         report.prepare(self.root, output)
-        self.assertEqual(json.loads((output / "costs.json").read_text()), [])
+        self.assertEqual(json.loads((output / "report.json").read_text()), [])
 
     def source(self, name, entries, outcome="success", comparison=None):
         source = self.root / name
@@ -485,6 +489,28 @@ class ReportTest(unittest.TestCase):
         (source / "outcome.json").write_text(json.dumps({"status": outcome}))
         if comparison is not None:
             (source / "paired.json").write_text(json.dumps(comparison))
+
+    def test_imported_sizes_keep_the_measured_commit(self):
+        commit = "a" * 40
+        self.source("bench-size", [{"name": "size/cli", "unit": "bytes", "value": 42}])
+        self.source("bench-js", [{"name": "js/x", "unit": "ns", "value": 1}])
+        (self.root / "bench-size/origin.json").write_text(
+            json.dumps({"commit": commit, "timestamp": "2026-10-08T08:00:00Z", "date": (START + 9 * DAY) * 1000})
+        )
+        reports = self.root / "reports"
+        report.prepare(self.root, reports)
+        name = "bench-size/size/cli"
+        self.history([(f"base{i}", i, {name: 30}) for i in range(1, 8)], unit="bytes")
+        history = self.root / "history.json"
+        report.record(history, reports / "report.json", "c2", "2026-10-11T08:00:00Z")
+        self.assertEqual(report.load(history)["series"][name]["points"][commit], 42)
+        page = report.regressions(history, "c2", paired_path=reports / "paired.json")
+        self.assertIn("Regressions (1)", page)
+        self.assertNotIn("stale:", page)
+        self.assertIn("stale: last measured 2026-10-10", report.regressions(history, "c2"))
+        samples = json.loads(report.nightly_metrics(self.root))["samples"]
+        self.assertEqual(samples[1]["commit"], commit)
+        self.assertNotIn("size/cli", samples[0]["metrics"])
 
     def test_nightly_metrics_name_each_row_once_and_add_the_paired_base(self):
         base = "b" * 40
@@ -548,36 +574,88 @@ class ReportTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             report.kixel(many, {})
 
-    def history(self, kind, runs):
-        """Store runs of (commit, day, {name: value}) the way github-action-benchmark does."""
+    def history(self, runs, unit="ns", extend=False):
+        """Store runs of (commit, day, {name: value}) in the compact history, oldest first."""
+        path = self.root / "history.json"
+        stored = report.load(path) if extend else {"commits": {}, "series": {}}
+        for commit, day, values in runs:
+            entries = [{"name": name, "unit": unit, "value": number} for name, number in values.items()]
+            report.store(stored, commit, f"2026-10-{day:02}T08:00:00Z", (START + day * DAY) * 1000, entries)
+        report.save(path, stored)
+
+    def data_js(self, kind, runs):
+        """Store runs of (commit, day, {name: value}) the way github-action-benchmark did on gh-pages."""
         unit = "MB/s" if kind == "rates" else "ns"
         entries = [
             {
-                "commit": {"id": commit, "timestamp": f"2026-10-{day:02}T08:00:00Z"},
+                "commit": {"id": commit, "timestamp": f"2026-10-{day:02}T08:00:00Z", "message": "unused"},
                 "date": (START + day * DAY) * 1000,
+                "tool": "unused",
                 "benches": [{"name": name, "unit": unit, "value": number} for name, number in values.items()],
             }
             for commit, day, values in runs
         ]
-        path = self.root / "bench" / kind / "data.js"
+        path = self.root / "pages" / "bench" / kind / "data.js"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(report.HISTORY_PREFIX + json.dumps({"entries": {kind: entries}}, indent=2))
+        path.write_text(report.DATA_PREFIX + json.dumps({"entries": {kind: entries}}, indent=2))
+        return path
 
     def rows(self, commit=None):
-        page = report.regressions(self.root, commit, now=START + 31 * DAY)
+        page = report.regressions(self.root / "history.json", commit, now=START + 31 * DAY)
         return page, dict(re.findall(r'<tr><td>([^<]*)<td>[^<]*<td>[^<]*<td class="(\w*)">', page))
 
-    def test_moved_series_keep_their_history(self):
-        self.history(
+    def test_migration_keeps_every_point_and_renames_moved_series(self):
+        costs = self.data_js(
             "costs",
             [
                 ("c1", 1, {"bench-rust-extra/rust/auth/verify": 100, "bench-rust-extra/rust/extra/x": 5}),
                 ("c2", 2, {"bench-rust-standalone/rust/auth/verify": 101, "bench-rust-extra/rust/extra/x": 6}),
+                # A re-run of c2 replaces the points it measured and keeps the rest.
+                ("c2", 3, {"bench-rust-extra/rust/extra/x": 7}),
             ],
         )
-        series = report.history(self.root)
-        self.assertEqual([point["value"] for point in series["bench-rust-standalone/rust/auth/verify"]], [100, 101])
-        self.assertEqual(sorted(series), ["bench-rust-extra/rust/extra/x", "bench-rust-standalone/rust/auth/verify"])
+        rates = self.data_js("rates", [("c2", 2, {"bench-a/rate": 50})])
+        path = self.root / "history.json"
+        report.migrate([costs, rates], path)
+        series = report.history(path)
+        self.assertEqual(
+            {
+                name: [(point["commit"], point["value"], point["unit"]) for point in points]
+                for name, points in series.items()
+            },
+            {
+                "bench-rust-standalone/rust/auth/verify": [("c1", 100, "ns"), ("c2", 101, "ns")],
+                "bench-rust-extra/rust/extra/x": [("c1", 5, "ns"), ("c2", 7, "ns")],
+                "bench-a/rate": [("c2", 50, "MB/s")],
+            },
+        )
+        # Names and commit IDs are stored once, each series spanning only its own commits.
+        stored = json.loads(path.read_text())
+        self.assertEqual([commit["id"] for commit in stored["commits"]], ["c1", "c2"])
+        self.assertEqual(stored["series"]["bench-a/rate"], {"unit": "MB/s", "first": 1, "values": [50]})
+
+    def test_history_refuses_malformed_files_and_resets_a_changed_unit(self):
+        path = self.root / "history.json"
+        self.history([("c1", 1, {"bench-a/x": 1}), ("c2", 2, {"bench-a/x": 2})])
+        stored = report.load(path)
+        report.store(stored, "c3", "2026-10-03T08:00:00Z", 3, [{"name": "bench-a/x", "unit": "bytes", "value": 9}])
+        report.save(path, stored)
+        # The series starts over, and commits left without a value are dropped.
+        self.assertEqual(
+            json.loads(path.read_text())["series"], {"bench-a/x": {"unit": "bytes", "first": 0, "values": [9]}}
+        )
+        for broken in (
+            {"version": 2, "commits": [], "series": {}},
+            {
+                "version": 1,
+                "commits": [{"id": "c1", "timestamp": "2026-10-01T00:00:00Z", "date": 1}],
+                "series": {"a": {"unit": "ns", "first": 1, "values": [1]}},
+            },
+            {"version": 1, "commits": [{"id": "c1", "timestamp": "2026-10-01T00:00:00Z", "date": 1}] * 2, "series": {}},
+        ):
+            path.write_text(json.dumps(broken))
+            with self.assertRaises(ValueError):
+                report.load(path)
 
     def test_flags_beyond_each_series_noise(self):
         steady = [100, 101, 99, 100, 102, 98, 100]
@@ -610,9 +688,11 @@ class ReportTest(unittest.TestCase):
                 },
             )
         )
-        self.history("costs", runs)
+        self.history(runs)
         self.history(
-            "rates", [(commit, day, {"bench-a/rate": 50 if commit == "c8" else 100}) for commit, day, _ in runs]
+            [(commit, day, {"bench-a/rate": 50 if commit == "c8" else 100}) for commit, day, _ in runs],
+            unit="MB/s",
+            extend=True,
         )
         page, rows = self.rows()
         self.assertEqual(
@@ -641,12 +721,12 @@ class ReportTest(unittest.TestCase):
             ("c8", 8, {"bench-a/x": 200, "bench-a/retired": 100, "bench-b/y": 200}),
             ("c8", 9, {"bench-a/x": 100, "bench-a/retired": 100, "bench-b/y": 200}),
         ]
-        self.history("costs", runs)
+        self.history(runs)
         page, rows = self.rows()
         self.assertEqual(rows, {"bench-a/x": "", "bench-a/retired": "", "bench-b/y": "worse"})
         # bench-b failed on the next nightly, so its regression is not tonight's result,
         # and bench-a no longer measures the retired series.
-        self.history("costs", runs + [("c9", 10, {"bench-a/x": 100})])
+        self.history(runs + [("c9", 10, {"bench-a/x": 100})])
         page, rows = self.rows()
         self.assertEqual(rows, {"bench-a/x": "", "bench-b/y": "muted"})
         self.assertIn("stale: last measured 2026-10-10 at c8, 22 days ago", page)
@@ -655,88 +735,109 @@ class ReportTest(unittest.TestCase):
         page, rows = self.rows("c10")
         self.assertEqual(rows, {"bench-a/x": "muted", "bench-b/y": "muted"})
 
-    def test_table_replaces_charts_and_keeps_history(self):
+    def test_table_keeps_chart_urls_and_the_landing_page_lists_every_report(self):
+        site = self.root / "site"
+        self.history([])
         with self.assertRaises(ValueError):
-            report.index(self.root)
-        self.history("costs", [("c1", 1, {"bench-a/<x>": 1})])
-        chart = self.root / "bench" / "costs"
-        (chart / "index.html").write_text("chart")
-        history = (chart / "data.js").read_text()
-        report.index(self.root)
-        self.assertIn("bench-a/&lt;x&gt;", (chart.parent / "index.html").read_text())
-        self.assertIn("url=../", (chart / "index.html").read_text())
-        relays = self.root / "relays"
+            report.index(self.root / "history.json", site / "bench")
+        self.history([("c1", 1, {"bench-a/<x>": 1})])
+        report.index(self.root / "history.json", site / "bench")
+        self.assertIn("bench-a/&lt;x&gt;", (site / "bench" / "index.html").read_text())
+        for kind in ("costs", "rates"):
+            self.assertIn("url=../", (site / "bench" / kind / "index.html").read_text())
+        relays = site / "relays"
         relays.mkdir()
         (relays / "index.html").write_text("<title>Relay smoke</title>")
-        report.index(self.root)
-        landing = (self.root / "index.html").read_text()
+        report.root(site)
+        landing = (site / "index.html").read_text()
         self.assertIn('<a href="bench/">MoQ benchmarks</a>', landing)
         self.assertIn('<a href="relays/">Relay smoke</a>', landing)
-        self.assertEqual((chart / "data.js").read_text(), history)
-        self.assertTrue((self.root / ".nojekyll").exists())
+        self.assertTrue((site / ".nojekyll").exists())
 
-    def test_first_and_subsequent_history_publications(self):
-        remote, checkout = self.root / "remote.git", self.root / "checkout"
+    def test_writers_share_the_bucket_after_seeding_it_from_gh_pages_once(self):
+        origin, checkout, bucket = self.root / "origin.git", self.root / "checkout", self.root / "bucket"
+        bucket.mkdir()
 
-        def git(*args, cwd=None):
-            return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
+        def git(*args, cwd=checkout):
+            return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout
 
-        git("init", "--bare", str(remote))
-        git("clone", str(remote), str(checkout))
-        git("config", "user.name", "test", cwd=checkout)
-        git("config", "user.email", "test@example.com", cwd=checkout)
-        (checkout / "source").write_text("source tree")
-        git("add", ".", cwd=checkout)
-        git("commit", "-m", "Source", cwd=checkout)
-        commands = self.root / "commands"
-        commands.mkdir()
-        just = commands / "just"
-        just.write_text(f'#!/bin/sh\nshift 2\nexec python3 {ROOT}/sh/gh/bench-report.py "$@"\n')
-        just.chmod(0o755)
-        env = dict(os.environ, PATH=f"{commands}:{os.environ['PATH']}")
-        publisher = ROOT / "sh/gh/bench-publish.sh"
-        paired = self.root / "paired.json"
-        paired.write_text('{"sources": {}}')
-        for iteration in (1, 2):
-            subprocess.run(["bash", str(publisher), "init"], cwd=checkout, env=env, check=True, capture_output=True)
-            history = self.root / f"history-{iteration}"
-            git("worktree", "add", str(history), "gh-pages", cwd=checkout)
-            stored = report.HISTORY_PREFIX + json.dumps(
-                {
-                    "entries": {
-                        "costs": [
-                            {
-                                "commit": {"id": f"c{iteration}", "timestamp": "2026-10-20T08:00:00Z"},
-                                "date": iteration,
-                                "benches": [{"name": "bench-a/x", "unit": "ns", "value": iteration}],
-                            }
-                        ]
-                    }
-                }
-            )
-            chart = history / "bench" / "costs"
-            chart.mkdir(parents=True, exist_ok=True)
-            (chart / "index.html").write_text("chart")
-            (chart / "data.js").write_text(stored)
-            git("add", ".", cwd=history)
-            git("commit", "-m", "Measured result", cwd=history)
-            git("worktree", "remove", str(history), cwd=checkout)
-            site = self.root / f"site-{iteration}"
-            subprocess.run(
-                ["bash", str(publisher), "finish", str(site), str(paired)],
-                cwd=checkout,
-                env=env,
-                check=True,
-                capture_output=True,
-            )
-            self.assertFalse((site / "source").exists())
-            self.assertEqual((site / "bench/costs/data.js").read_text(), stored)
-            # The source checkout's commit has no point, so the only source is stale.
-            self.assertIn("stale: last measured", (site / "bench/index.html").read_text())
-            git("worktree", "remove", str(site), cwd=checkout)
-            git("branch", "-D", "gh-pages", cwd=checkout)
-        self.assertEqual(git("--git-dir", str(remote), "show", "gh-pages:bench/costs/data.js").stdout, stored)
-        self.assertIn("url=../", git("--git-dir", str(remote), "show", "gh-pages:bench/costs/index.html").stdout)
+        git("init", "--bare", "-b", "main", str(origin), cwd=self.root)
+        git("clone", str(origin), str(checkout), cwd=self.root)
+        git("config", "user.name", "test")
+        git("config", "user.email", "test@example.com")
+        # The publishers run from the checkout they publish, as CI's does.
+        (checkout / "sh" / "gh").mkdir(parents=True)
+        for name in ("bench-report.py", "bench-publish.sh", "pages-publish.sh", "pages-migrate.sh", "pages-bucket.sh"):
+            (checkout / "sh" / "gh" / name).write_bytes((ROOT / "sh" / "gh" / name).read_bytes())
+            (checkout / "sh" / "gh" / name).chmod(0o755)
+        git("add", ".")
+        git("commit", "-m", "Source")
+        head = git("rev-parse", "HEAD").strip()
+
+        # gh-pages as the old writers left it.
+        pages = self.root / "pages"
+        self.data_js("costs", [("c1", 1, {"bench-a/x": 100})])
+        self.data_js("rates", [("c1", 1, {"bench-a/rate": 5})])
+        (pages / "bench" / "index.html").write_text("<title>MoQ benchmarks</title>old table")
+        (pages / "relays").mkdir()
+        (pages / "relays" / "index.html").write_text("<title>Relay smoke</title>")
+        (pages / "relays" / "history.json").write_text("[1]")
+        (pages / "index.html").write_text("old landing")
+        git("init", "-b", "gh-pages", cwd=pages)
+        git("add", ".", cwd=pages)
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "pages", cwd=pages)
+        git("push", str(origin), "gh-pages", cwd=pages)
+
+        # A failed marker listing stops the seed rather than reading as "not migrated".
+        broken = subprocess.run(
+            ["bash", "sh/gh/pages-migrate.sh"],
+            cwd=checkout,
+            env=dict(os.environ, PAGES_BUCKET=str(self.root / "missing")),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(broken.returncode, 0)
+        self.assertNotIn("seeded", broken.stdout)
+        env = dict(os.environ, PAGES_BUCKET=str(bucket))
+
+        def run(*args):
+            result = subprocess.run(["bash", *args], cwd=checkout, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        reports = self.root / "reports"
+        reports.mkdir()
+        (reports / "report.json").write_text(json.dumps([{"name": "bench-a/x", "unit": "ns", "value": 120}]))
+        (reports / "paired.json").write_text('{"sources": {}}')
+        run("sh/gh/bench-publish.sh", str(reports), str(self.root / "site-1"))
+        site = self.root / "site-1"
+        # Tonight's point joins the migrated one, and the site holds every directory.
+        points = report.history(bucket / "bench" / "history.json")["bench-a/x"]
+        self.assertEqual([(point["commit"], point["value"]) for point in points], [("c1", 100), (head, 120)])
+        self.assertIn("bench-a/x", (site / "bench" / "index.html").read_text())
+        self.assertEqual((site / "relays" / "history.json").read_text(), "[1]")
+        self.assertIn('<a href="relays/">Relay smoke</a>', (site / "index.html").read_text())
+        self.assertFalse((site / "bench" / "costs" / "data.js").exists())
+        self.assertFalse((bucket / "site" / "bench" / "costs" / "data.js").exists())
+        self.assertEqual((bucket / "migrated").read_text().strip(), git("rev-parse", "gh-pages", cwd=pages).strip())
+
+        # gh-pages changes after the seed are never copied again.
+        (pages / "relays" / "history.json").write_text("[2]")
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-am", "late", cwd=pages)
+        git("push", str(origin), "gh-pages", cwd=pages)
+        relays = self.root / "relay-report"
+        relays.mkdir()
+        (relays / "index.html").write_text("<title>Relay smoke</title>new")
+        (relays / "history.json").write_text("[1,3]")
+        run("sh/gh/pages-publish.sh", "relays", str(relays), str(self.root / "site-2"))
+        site = self.root / "site-2"
+        self.assertEqual((site / "relays" / "history.json").read_text(), "[1,3]")
+        self.assertEqual((bucket / "site" / "relays" / "history.json").read_text(), "[1,3]")
+        self.assertIn("bench-a/x", (site / "bench" / "index.html").read_text())
+        self.assertIn('<a href="bench/">MoQ benchmarks</a>', (site / "index.html").read_text())
+        # A report replaces its whole directory, dropping files it no longer writes.
+        (relays / "history.json").unlink()
+        run("sh/gh/pages-publish.sh", "relays", str(relays), str(self.root / "site-3"))
+        self.assertFalse((bucket / "site" / "relays" / "history.json").exists())
 
 
 if __name__ == "__main__":

@@ -93,6 +93,9 @@ struct Route {
 	spliced: Option<u64>,
 	/// The id the next stage takes.
 	next_stage: u64,
+	/// Bumped each time the table moves while the serving route still wins: the news a
+	/// fetched group its route withdrew waits for, as the copy it was asked of stays.
+	news: u64,
 }
 
 impl Route {
@@ -386,6 +389,13 @@ impl Producer {
 		}
 	}
 
+	/// The table moved while the serving route still wins; see [`Route::news`].
+	pub(super) fn news(&self) {
+		if let Ok(mut route) = self.state.write() {
+			route.news += 1;
+		}
+	}
+
 	/// Let go of the serving copy: nobody reads the track, so its route goes idle. Its skips
 	/// are kept now, while the copy still holds them: a parked handle may not.
 	pub(super) fn park(&self) {
@@ -671,7 +681,8 @@ impl Consumer {
 				mirrored,
 				revision,
 				generation: None,
-				copies: Vec::new(),
+				// A reader normally follows just one route. Each spare slot holds an entire copy.
+				copies: Vec::with_capacity(1),
 				newest: None,
 				skipped: RangeSet::new(),
 				resumed: None,
@@ -680,6 +691,7 @@ impl Consumer {
 				groups: (0, None),
 				capped: kio::WaiterList::new(),
 				groups_read: false,
+				live: Arc::default(),
 				out: Vec::new(),
 				drops: RangeMap::new(),
 				received: RangeSet::new(),
@@ -818,7 +830,7 @@ mod reader;
 mod recover;
 mod subscriber;
 
-use copy::{Below, Copy, Retain, Retains, Span, Sub, copy_failed, raised, route_lost};
+use copy::{Below, Copy, Retain, Retains, Serving, Span, Sub, copy_failed, raised, route_lost};
 pub(super) use fetch::Fetching;
 use fold::{AskedRange, Fold, Mirrored, asked, mirrored_window, split, widens};
 #[cfg(test)]

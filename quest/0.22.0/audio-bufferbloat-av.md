@@ -2,10 +2,10 @@
 
 ## Goal
 
-The nightly `A/V under bufferbloat` step (`just test audio-quality --av`, audio
+The weekly `A/V under bufferbloat` step (`just test audio-quality --av`, audio
 beside a three-rung video ladder through the `av-bloat` and `av-staircase`
 shaper profiles) runs under `--enforce`, against budgets measured from
-Nightly baselines, not guessed: audio's underrun, skip, and trim ceilings,
+scheduled runs, covering audio's underrun, skip, and trim ceilings,
 and video's freeze count and longest freeze, recovery after the rate comes
 back, downgrade and top-rung upgrade time, and rung reversals per rate step.
 It also enforces the native `pulse` audio-quality rows once their
@@ -16,9 +16,9 @@ intermittent stall is root-caused.
 Decided 2026-12-04 (maintainer, `/quest-plan` on proving MoQ works): ✅ moved from `m4` to `m3` and expanded from audio-only gating to also gate live video freeze/recovery metrics (inter-frame gaps past `2 * frame_interval`, max freeze duration, and recovery time after congestion clears) and a multi-rung ABR bandwidth-staircase row (downgrade speed below stall bound, bounded rung oscillation per step, audio continuity throughout, and top-rung recovery when bandwidth returns), with ceilings calibrated from Nightly baselines rather than arbitrary constants (rejected: keeping video freezes and ABR ungated; relying solely on existing audio-quality and offline VMAF). Complements the fast deterministic PR-gate replays in [watch-av-replay-gate](/quest/0.22.0/watch-av-replay-gate.md).
 
 The rows, their metrics (`test/audio-quality/clients/js/src/video.ts`), and
-the report-only nightly step exist. What remains:
+the report-only weekly step exist. What remains:
 
-- Once seven scheduled Nightly runs on `main` carry the step, download their
+- Once seven scheduled runs on `main` carry the step, download their
   `audio-quality-run` artifacts and add a `budgets.json` row per A/V row by
   the rule in its note (the worst night times 1.25 plus the runtime's
   hiccup, rounded up to two significant figures; a lag's ceiling is the worst
@@ -43,10 +43,10 @@ the report-only nightly step exist. What remains:
   the likely cause of the two-second device stall that voided about one AAC
   native row in seven. What still keeps them report-only is below; fix it at
   its cause rather than loosening a ceiling or the void rule to get green.
-- Budgets come from nightly runs by the rule in `budgets.json`'s note, not a
+- Budgets come from scheduled runs by the rule in `budgets.json`'s note, not a
   developer machine. The native `pulse` ceilings there were re-measured from
   seven nightlies on 2026-12-06; before enforcing them, native congestion's
-  A/V lag p95 and native Opus step's return to the clock must hold on every night.
+  A/V lag p95 and native Opus step's return to the clock must hold on every run.
 - Priorities are signed since
   [moq-dev/moq#6142](https://github.com/moq-dev/moq/pull/6142); assert on
   behavior, not on the 80 and 60 constants.
@@ -55,7 +55,7 @@ Public API: none. Wire: none.
 
 ## Waiting
 
-- moq-dev/moq: seven scheduled Nightly runs on `main` with the `A/V under bufferbloat` step of the `Audio quality` job, each keeping its `audio-quality-run` artifact (check with `gh run list --workflow nightly.yml --branch main --event schedule`)
+- moq-dev/moq: seven scheduled runs on `main` with the `A/V under bufferbloat` step of the `Audio quality` job, each keeping its `audio-quality-run` artifact (check `gh run list --workflow weekly.yml --branch main --event schedule` and count retained pre-split runs from `nightly.yml` too).
 
 ## Related
 

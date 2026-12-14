@@ -252,7 +252,7 @@ async fn listen(network: &Network, addr: SocketAddr, versions: &[moq_net::Versio
 }
 
 /// A drain deadline does not wait for a WebTransport peer that vanished to acknowledge
-/// the close capsule, which it never will, until the idle timeout. The listener closes
+/// the close capsule, which it never will. The listener closes
 /// after the drain, as `Relay::run`'s does.
 #[test]
 fn a_drain_waits_on_no_vanished_peer() {

@@ -79,8 +79,8 @@ pub struct Config {
 	pub datagram_send_buffer_size: usize,
 	/// How long to wait for the peer's transport parameters, or `None` for forever
 	pub handshake_timeout: Option<Duration>,
-	/// How often to probe the round-trip time with QX_PING, or `None` not to; record versions
-	/// only
+	/// RTT probe interval for QX_PING, or `None` to disable. Probes can fire up to an eighth
+	/// early on record versions, the only versions supporting probes.
 	pub rtt_interval: Option<Duration>,
 	/// Application protocols to negotiate in-band, in preference order, for transports
 	/// without ALPN; `None` when it was negotiated out of band or not at all, which makes a
@@ -482,6 +482,7 @@ impl Connection {
 		Streams {
 			closed: self.is_closed(),
 			state: &mut self.streams,
+			pending: &mut self.pending,
 		}
 	}
 
@@ -515,9 +516,8 @@ impl Connection {
 	}
 
 	/// Whether [`send::Stream::reset_at`] still delivers its prefix to the peer's reader: the peer
-	/// accepts RESET_STREAM_AT, which only qmux-02 negotiates. Otherwise it sends a RESET_STREAM
-	/// behind the prefix, which lets the peer discard any of it not yet read. False until the
-	/// peer's parameters arrive.
+	/// accepts RESET_STREAM_AT, which only qmux-02 negotiates. Otherwise it sends a plain
+	/// RESET_STREAM immediately. False until the peer's parameters arrive.
 	pub fn reset_stream_at(&self) -> bool {
 		self.streams.peer_reset_stream_at()
 	}
@@ -1013,6 +1013,7 @@ impl Connection {
 		if self.is_closed() {
 			return;
 		}
+		self.streams.observations = None;
 		self.streams.waits.lose(error.clone());
 		self.end = End::Closing { error, frame };
 	}

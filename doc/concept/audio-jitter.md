@@ -54,8 +54,8 @@ through an ordered track reader whose own live join's `max` is what the ring hol
 the delay plus the stretch threshold, past which the ring would skip the hole's
 audio anyway, and plays each gap that reader reports as the hole. The reader
 gives up on a missing group by the same two clocks as any stale group: once the
-newest frame is that far past where the group after it starts, or that group
-arrived that long ago. A late burst that fills a hole a moment after the group
+newest frame is that far past the earliest frame known in any group after it, or
+the group after it arrived that long ago. A late burst that fills a hole a moment after the group
 past it lands still plays it, and a viewer resuming behind a replayed backlog
 does not hold the live audio for the backlog's oldest group. That reader's
 budget is its own: a second subscription to the same track, read in arrival

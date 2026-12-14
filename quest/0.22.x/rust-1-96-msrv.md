@@ -15,6 +15,7 @@ Decided 2026-12-09 (maintainer, `/quest-import` of [moq-dev/moq#11172](https://g
 Steps:
 - Bump `workspace.package.rust-version` in `Cargo.toml` to `"1.96"`, drop redundant `rust-version = "1.95"` overrides in `rs/moq-cli/Cargo.toml` and `rs/moq-relay/Cargo.toml` (and check any other crate manifests + CI MSRV checks + docs).
 - Review Rust 1.92 through 1.96 release notes and adopt high-value simplifications where existing workarounds can be deleted cleanly (documenting adopted features in the PR body; skip noisy churn).
+- Replace the `compare_exchange_weak` loops that stand in for `Atomic*::fetch_update` (`try_update` needs `1.95`; see the `core::sync::atomic::Atomic::fetch_update` ban in `clippy.toml`, `rs/kio/clippy.toml`, and `rs/moq-webrtc/clippy.toml`) with `try_update`, and reword the ban's reason to point at it.
 - Run MSRV compile check on Rust `1.96` and full `just ci`.
 
 Public API: none (MSRV raise; `RELEASE.md` does not class an MSRV raise as an API break). Wire: none.

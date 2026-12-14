@@ -47,7 +47,7 @@ use crate::codec::annexb::InBandCodec;
 use crate::codec::video::{Hrd, Reorder};
 use crate::codec::{aac, annexb, opus};
 use crate::container::consumer::Event;
-use crate::container::declared::DeclaredClock;
+use crate::container::declared::{DeclaredClock, Floor};
 use crate::container::decode::{DecodeClock, MAX_REORDER, Settle};
 use crate::container::{ExportSource, Frame};
 use crate::jitter::{self, Arrival, Push};
@@ -430,6 +430,9 @@ struct Track {
 	/// The last frame's decode time, its jitter buffer key ([`Self::release_key`]) and the PES
 	/// it may share.
 	released: Option<(Timestamp, Timestamp, Option<PesStart>)>,
+	/// The earliest next video DTS, inherited from the previous PID holder
+	/// until this track queues its first video frame.
+	decode_floor: Floor,
 }
 
 /// Whether a track still reads its source.
@@ -488,6 +491,7 @@ impl Track {
 			padded: false,
 			pack: None,
 			released: None,
+			decode_floor: Floor::At(0),
 		}
 	}
 
@@ -507,6 +511,7 @@ impl Track {
 			// on the timeline left behind, no longer marks what leads it.
 			self.release(name, jitter, true)?;
 			self.restart = pending.restart;
+			self.decode_floor = Floor::At(0);
 			self.clock = DecodeClock::default();
 			// The step changes the timeline, not the group's declared reorder bound.
 			self.declared = self.declared.take().map(DeclaredClock::restart);
@@ -550,7 +555,8 @@ impl Track {
 			if self.declared.is_some() || depth.is_some() {
 				self.release(name, jitter, true)?;
 			}
-			self.declared = depth.map(DeclaredClock::new);
+			let prior = self.declared.take();
+			self.declared = depth.map(|depth| DeclaredClock::after(prior, depth));
 			// The frame was just read, or is the first, held while the source read no further.
 			self.declared_group = self.source.group();
 		}
@@ -570,8 +576,9 @@ impl Track {
 	///
 	/// Audio presents in decode order, so any frame below one read before it is out of order.
 	/// Video reorders within only the catalog `reorder` its rendition declares, so the frame must
-	/// also follow more frames than that in presentation order ([`DeclaredClock::reorders_past`]).
-	/// Video that declares none is left as it is: its decode clock infers reordering from the
+	/// also follow more frames than that in presentation order ([`DeclaredClock::reorders_past`]),
+	/// unless it is a keyframe, which presents after every frame of the groups before it. Video
+	/// that declares none is left as it is: its decode clock infers reordering from the
 	/// timestamps, so nothing tells a step back from a reorder deeper than any it has seen, and a
 	/// guess would restart a healthy stream.
 	///
@@ -586,8 +593,13 @@ impl Track {
 		}
 		let pts = pending.frame.timestamp;
 		let high = (self.high).and_then(|(restart, high)| (restart == pending.restart).then_some(high));
+		// A keyframe presents after every frame of the groups before it (its leading pictures
+		// present before it but trail it in decode order), which a short group's clock, holding
+		// no more than the depth frames, cannot tell. The catalog's depth decides, since a rebind
+		// leaves no clock until the keyframe opens one.
 		let stepped = high.is_some_and(|high| pts < high)
 			&& match self.kind {
+				Kind::Video(_) if pending.frame.keyframe => self.timing.reorder.is_some(),
 				Kind::Video(_) => (self.declared)
 					.as_ref()
 					.is_some_and(|clock| clock.reorders_past(to_ticks(pts))),
@@ -857,6 +869,9 @@ impl Track {
 	/// track ends, so they keep their own arrival and go out late if they must.
 	fn release(&mut self, name: &str, jitter: &mut jitter::Buffer<TrackKey, Queued>, flush: bool) -> Result<()> {
 		if let Some(mut clock) = self.declared.take() {
+			// Leading frames fit at or past zero, which the schedule starts from, and after the
+			// last DTS on this timeline.
+			clock.floor(self.decode_floor);
 			let released = (|| {
 				while let Some((item, dts, pts)) = clock.pop(flush)? {
 					let Some((mut pending, description)) = item else {
@@ -902,8 +917,8 @@ impl Track {
 	/// Queue a frame decoding at `dts` (signed 90 kHz ticks), else at its PTS.
 	///
 	/// A DTS before the timeline's zero, a declared group's leading frames at its start, wraps
-	/// into the 33-bit wire field like any other, and is scheduled from zero: the few ticks it
-	/// precedes zero by are below anything the T-STD resolves.
+	/// into the 33-bit wire field like any other, and is scheduled from zero: the clock's floor
+	/// keeps them to a tick apart there, below anything the T-STD resolves.
 	fn push(
 		&mut self,
 		name: &str,
@@ -919,6 +934,10 @@ impl Track {
 			read,
 			..
 		} = pending;
+		if matches!(self.kind, Kind::Video(_)) {
+			let ticks = dts.unwrap_or_else(|| i128::from(to_ticks(frame.timestamp)));
+			self.decode_floor = Floor::At((ticks + 1).max(0));
+		}
 		let dts = dts.filter(|&dts| dts != i128::from(to_ticks(frame.timestamp)));
 		let decode = dts
 			.and_then(|ticks| Timestamp::from_scale(u64::try_from(ticks.max(0)).ok()?, 90_000).ok())
@@ -2489,6 +2508,30 @@ where
 	/// keyframe that carries the parameter sets. [`ExportSource`] has already transformed
 	/// Annex-B input into length-prefixed form and resolved the avcC/hvcC.
 	fn fill(&mut self, waiter: &kio::Waiter) -> crate::Result<()> {
+		// A live holder may read its tail after the replacement has fixed its first DTS.
+		// Only a stopped holder has a final floor. Once the replacement queues a frame,
+		// its own clock governs the rest of the group and every group after it.
+		let tracks = &mut self.program.tracks;
+		if self.program.psi.is_some() && tracks.values().any(|track| !track.listed && track.released.is_none()) {
+			let held: HashMap<_, _> = tracks
+				.values()
+				.filter(|track| track.listed)
+				.map(|track| {
+					let floor = match track.read {
+						Read::Live => Floor::Pending,
+						_ => track.decode_floor,
+					};
+					(track.pid, floor)
+				})
+				.collect();
+			for track in tracks.values_mut().filter(|track| !track.listed) {
+				if track.released.is_none()
+					&& let Some(&floor) = held.get(&track.pid)
+				{
+					track.decode_floor = floor;
+				}
+			}
+		}
 		let mut input = Input {
 			waiting_for_header: self.program.psi.is_none(),
 			video_start: self.program.video_out.and(self.program.video_start),
@@ -2548,7 +2591,7 @@ where
 			"catalog MPEG-TS multiplex rate {catalog_rate} b/s exceeds {} b/s with export framing",
 			MAX_MUX_RATE - schedule::PACKET
 		);
-		reject_ambiguous_tracks(&catalog, &mpegts)?;
+		mpegts.validate_catalog(&catalog, self.program.source.path())?;
 		self.program.source.retain_selectable(&mut catalog);
 
 		self.program.program_descriptors = mpegts.program_descriptors.clone();
@@ -2592,10 +2635,7 @@ where
 			kept
 		});
 		for pid in mpegts.si.keys() {
-			ensure!(
-				(1..0x1fff).contains(pid) && *pid != self.pmt_pid(),
-				"mpegts.si PID {pid} collides with PAT, PMT, or null"
-			);
+			ensure!(*pid != self.pmt_pid(), "mpegts.si PID {pid} collides with the PMT");
 		}
 		for (pid, tables) in mpegts.si.iter() {
 			for (table_id, entry) in tables.iter() {
@@ -3563,19 +3603,14 @@ where
 	}
 
 	/// PID the PMT rides on: the source's original (preserved in the service record),
-	/// or the synthesized [`PMT_PID`] for a media-only source or an invalid (zero) value.
+	/// or the synthesized [`PMT_PID`] for a media-only source.
 	/// Once the tables are built they move only behind a PAT naming the new PID
 	/// ([`Self::move_pmt`]).
 	fn pmt_pid(&self) -> u16 {
 		if let Some(psi) = &self.program.psi {
 			return psi.pmt_pid;
 		}
-		self.program
-			.program
-			.as_ref()
-			.map(|s| s.pmt_pid)
-			.filter(|&pid| pid != 0)
-			.unwrap_or(PMT_PID)
+		self.program.program.as_ref().map(|s| s.pmt_pid).unwrap_or(PMT_PID)
 	}
 
 	/// The PIDs no stream takes for the PMT's sake: the one it rides, the one it is moving to,
@@ -3596,7 +3631,7 @@ where
 	/// that gives the PID to a stream while the move waits. A catalog that records no PID keeps
 	/// the PMT where it is.
 	fn move_pmt(&mut self, mpegts: &catalog::Mpegts) -> Result<()> {
-		let Some(pid) = self.program.program.as_ref().map(|s| s.pmt_pid).filter(|&pid| pid != 0) else {
+		let Some(pid) = self.program.program.as_ref().map(|s| s.pmt_pid) else {
 			// The catalog no longer asks for a move, so drop one that is still waiting.
 			if let Some(psi) = self.program.psi.as_mut() {
 				psi.moving = None;
@@ -3611,7 +3646,6 @@ where
 			return Ok(());
 		}
 		let psi = &*psi;
-		ensure_supported!(pid < 0x1fff, "TS export cannot move the PMT to PID {pid:#06x}");
 		let taken = psi.own_clock() == Some(pid)
 			|| mpegts.si.contains_key(&pid)
 			|| self
@@ -5753,23 +5787,6 @@ fn opus_es_payload(packet: &[u8]) -> Vec<u8> {
 	out
 }
 
-/// Refuse an `mpegts.tracks` entry that names both carriages, or carries a track the
-/// catalog also describes as a media rendition: either leaves two ways to write one PID.
-fn reject_ambiguous_tracks<E: catalog::Catalog>(catalog: &Catalog<E>, mpegts: &catalog::Mpegts) -> Result<()> {
-	for (name, track) in &mpegts.tracks {
-		ensure!(
-			track.verbatim.is_none() || track.pes_packet.is_none(),
-			"mpegts track '{name}' names both verbatim and pesPacket carriage"
-		);
-		ensure!(
-			(track.verbatim.is_none() && track.pes_packet.is_none())
-				|| !(catalog.video.renditions.contains_key(name) || catalog.audio.renditions.contains_key(name)),
-			"mpegts track '{name}' is carried undecoded but also described as a media rendition"
-		);
-	}
-	Ok(())
-}
-
 /// The PMT descriptors recorded for `name` in the `mpegts` section, if any.
 fn track_descriptors(mpegts: &catalog::Mpegts, name: &str) -> Vec<catalog::Descriptor> {
 	mpegts
@@ -5923,6 +5940,12 @@ mod tests {
 	/// order, each frame presented at `(ms, keyframe)`, clocked as [`super::Track::queue`] clocks
 	/// it: on a clock per group at the catalog `reorder` depth, or inferred when it declares none.
 	async fn video_steps(reorder: Option<usize>, frames: &[(u64, bool)]) -> u64 {
+		rebound_video_steps(reorder, &[frames]).await
+	}
+
+	/// [`video_steps`] over `legs`, each after the first read from a source the catalog rebound
+	/// the track to, which leaves it no declared clock ([`super::Export::rebind`]).
+	async fn rebound_video_steps(reorder: Option<usize>, legs: &[&[(u64, bool)]]) -> u64 {
 		use crate::catalog::hang::Wire;
 		use crate::container::{Kind as MediaKind, Producer};
 
@@ -5937,38 +5960,46 @@ mod tests {
 		)
 		.unwrap();
 		let mut track = super::Track::new(source, Kind::Video(mpeg2ts::es::StreamType::H264));
+		track.timing.reorder = reorder;
 		let arrived = kio::clock::now();
-		for &(at, keyframe) in frames {
-			let mut pending = super::Pending {
-				frame: super::Frame {
-					timestamp: ms(at),
-					decode: None,
-					duration: None,
-					payload: bytes::Bytes::new(),
-					keyframe,
-				},
-				restart: track.steps,
-				skip: track.steps,
-				cut: 0,
-				arrived,
-				read: arrived,
-			};
-			track.steps_back(&mut pending);
-			if pending.restart != track.restart {
-				track.restart = pending.restart;
+		for (leg, frames) in legs.iter().enumerate() {
+			if leg > 0 {
 				track.clock = DecodeClock::default();
-				track.declared = track.declared.take().map(super::DeclaredClock::restart);
+				track.declared = None;
 			}
-			if keyframe {
-				track.declared = reorder.map(super::DeclaredClock::new);
-			}
-			let pts = super::to_ticks(ms(at));
-			match &mut track.declared {
-				Some(clock) => {
-					clock.push(Some((pending, None)), pts, ms(at)).unwrap();
-					while clock.pop(false).unwrap().is_some() {}
+			for &(at, keyframe) in frames.iter() {
+				let mut pending = super::Pending {
+					frame: super::Frame {
+						timestamp: ms(at),
+						decode: None,
+						duration: None,
+						payload: bytes::Bytes::new(),
+						keyframe,
+					},
+					restart: track.steps,
+					skip: track.steps,
+					cut: 0,
+					arrived,
+					read: arrived,
+				};
+				track.steps_back(&mut pending);
+				if pending.restart != track.restart {
+					track.restart = pending.restart;
+					track.clock = DecodeClock::default();
+					track.declared = track.declared.take().map(super::DeclaredClock::restart);
 				}
-				None => track.clock.push((pending, None), pts, arrived, 0),
+				if keyframe {
+					let prior = track.declared.take();
+					track.declared = reorder.map(|depth| super::DeclaredClock::after(prior, depth));
+				}
+				let pts = super::to_ticks(ms(at));
+				match &mut track.declared {
+					Some(clock) => {
+						clock.push(Some((pending, None)), pts, ms(at)).unwrap();
+						while clock.pop(false).unwrap().is_some() {}
+					}
+					None => track.clock.push((pending, None), pts, arrived, 0),
+				}
 			}
 		}
 		track.steps
@@ -6017,6 +6048,31 @@ mod tests {
 			0,
 			"in-bound reordering past the delay"
 		);
+		// A group no deeper than the depth holds too few frames to bound a reorder, but a keyframe
+		// presents after every frame before it.
+		let short = [(10_000, true), (10_040, false), (9_000, true), (9_040, false)];
+		assert_eq!(video_steps(Some(2), &short).await, 1, "a short group stepped back");
+		// A rebind leaves no clock, but the new source's first keyframe still steps back.
+		let (before, after) = (&short[..2], &short[2..]);
+		assert_eq!(
+			rebound_video_steps(Some(2), &[before, after]).await,
+			1,
+			"a rebound source stepped back"
+		);
+		// Open-GOP leading pictures present before their keyframe, after the group before.
+		let open = [
+			(10_000, true),
+			(10_160, false),
+			(10_080, false),
+			(10_040, false),
+			(10_120, false),
+			(10_360, true),
+			(10_240, false),
+			(10_200, false),
+			(10_280, false),
+			(10_320, false),
+		];
+		assert_eq!(video_steps(Some(2), &open).await, 0, "open-GOP leading pictures");
 	}
 
 	/// Video that declares no `reorder` is left as it is: neither a deep reorder nor a step back

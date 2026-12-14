@@ -134,7 +134,21 @@ pub struct Config {
 	/// Provenance from the last load, skipped in TOML.
 	#[usage(skip)]
 	#[serde(skip)]
-	origins: Option<usage_rs::config::Resolved>,
+	origins: Option<Origins>,
+}
+
+/// The merge's resolved values and provenance.
+///
+/// `Resolved` holds every setting's value verbatim, secrets included, and its derived
+/// `Debug` prints them all, so [`Config`]'s `Debug` (and `Config::load`'s trace) would
+/// bypass the redaction on `cluster::Peer` and `auth::Config`. Only provenance is read.
+#[derive(Clone)]
+struct Origins(usage_rs::config::Resolved);
+
+impl std::fmt::Debug for Origins {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("Origins(..)")
+	}
 }
 
 /// Top-level relay configuration, loadable from CLI arguments, environment
@@ -322,21 +336,26 @@ impl Config {
 	) -> anyhow::Result<()> {
 		let mut deprecated = self.deprecated();
 		// A file means a TOML round trip, which resets `#[serde(skip)]` fields, so the
-		// TLS settings an embedder sets programmatically are carried across it.
+		// settings an embedder sets programmatically are carried across it.
 		let programmatic = Programmatic::of(self);
+		let mut parsed = self.clone();
+		// A custom controller has no TOML form, so serializing it would fail the merge.
+		if programmatic.congestion_control.is_some() {
+			parsed.quic.congestion_control = None;
+		}
 		let (merged, resolved) = moq_tokio::cli::Merge {
 			registry: crate::settings(),
 			cli,
 			env,
 			file,
 		}
-		.apply(self.clone())
+		.apply(parsed)
 		.map_err(|err| anyhow::anyhow!("{err}"))?;
 		deprecated.extend(merged.deprecated());
 		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
 		*self = merged;
 		programmatic.restore(self);
-		self.origins = Some(resolved);
+		self.origins = Some(Origins(resolved));
 		Ok(())
 	}
 
@@ -345,7 +364,7 @@ impl Config {
 	pub fn source(&self, key: &str) -> Option<&str> {
 		self.origins
 			.as_ref()
-			.and_then(|resolved| resolved.origin_key(key))
+			.and_then(|origins| origins.0.origin_key(key))
 			.map(usage_rs::config::Origin::describe)
 	}
 }
@@ -363,13 +382,21 @@ impl Config {
 	}
 }
 
-/// The TLS settings only an embedder can set, which no file or flag spells.
+/// The settings only an embedder can set, which no file or flag spells.
 struct Programmatic {
 	identity: Option<moq_tokio::tls::Identity>,
 	connect_identity: Option<moq_tokio::tls::Identity>,
 	require: bool,
 	resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
 	https_resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
+	listen_implementation: Option<String>,
+	connect_implementation: Option<String>,
+	healthy: Option<moq_tokio::cli::Duration>,
+	/// Only a [`CongestionControl::Custom`] one: a named controller has a TOML spelling,
+	/// so the file or flags may replace it.
+	congestion_control: Option<moq_tokio::quic::CongestionControl>,
+	#[cfg(feature = "test-support")]
+	decline_solicit: (bool, bool),
 }
 
 impl Programmatic {
@@ -381,6 +408,16 @@ impl Programmatic {
 			require: tls.require,
 			resolver: tls.resolver.clone(),
 			https_resolver: config.web.https.resolver.clone(),
+			listen_implementation: config.listen.implementation.clone(),
+			connect_implementation: config.connect.implementation.clone(),
+			healthy: config.connect.backoff.healthy,
+			congestion_control: config
+				.quic
+				.congestion_control
+				.clone()
+				.filter(|cc| matches!(cc, moq_tokio::quic::CongestionControl::Custom(_))),
+			#[cfg(feature = "test-support")]
+			decline_solicit: (config.listen.decline_solicit, config.connect.decline_solicit),
 		}
 	}
 
@@ -391,6 +428,17 @@ impl Programmatic {
 		tls.resolver = self.resolver;
 		config.web.https.resolver = self.https_resolver;
 		config.connect.tls.identity = self.connect_identity;
+		config.listen.implementation = self.listen_implementation;
+		config.connect.implementation = self.connect_implementation;
+		config.connect.backoff.healthy = self.healthy;
+		// A controller the file or flags named wins over the embedder's custom one.
+		if config.quic.congestion_control.is_none() {
+			config.quic.congestion_control = self.congestion_control;
+		}
+		#[cfg(feature = "test-support")]
+		{
+			(config.listen.decline_solicit, config.connect.decline_solicit) = self.decline_solicit;
+		}
 	}
 }
 
@@ -459,6 +507,7 @@ impl Config {
 		// is checked by `Cluster::new`, which embedders call directly.
 		self.quic.validate().context("invalid [quic]")?;
 		self.check_runtime()?;
+		self.check_dial_bind()?;
 		self.check_handoff()?;
 		self.stats.check(&self.cluster)?;
 		self.cluster.check_dials()?;
@@ -505,6 +554,23 @@ impl Config {
 		Ok(())
 	}
 
+	/// Whether cluster dials leave from a tokio QUIC listener, as `Relay::load` wires
+	/// them: the cluster port, else the QUIC port unless the io_uring workers own it.
+	fn dials_from_listener(&self) -> bool {
+		self.cluster.listen.bind.is_some()
+			|| (!self.runtime.io_uring() && (self.listen.serves_quic() || self.runtime.workers().is_some()))
+	}
+
+	/// Refuse a dial bind that cluster dials would not use.
+	fn check_dial_bind(&self) -> anyhow::Result<()> {
+		let dials = self.cluster.dials_statics() || self.cluster.lan.enabled;
+		anyhow::ensure!(
+			!(dials && self.dials_from_listener() && self.connect.bind.is_some()),
+			"connect.bind does not apply to cluster dials, which leave from the QUIC listener: leave it unset"
+		);
+		Ok(())
+	}
+
 	/// Refuse a handoff this relay could not carry out.
 	fn check_handoff(&self) -> anyhow::Result<()> {
 		// A stand-in whose relay cannot take over would leave the old relay serving
@@ -517,10 +583,11 @@ impl Config {
 			return Ok(());
 		}
 		anyhow::ensure!(cfg!(target_os = "linux"), "handoff.socket is Linux-only");
-		// Static and API peers share one dial socket on a fixed port, bound at startup and
-		// not handed on: a successor could not bind it beside the relay it replaces.
+		// Without a tokio QUIC listener to dial from, static and API peers share one dial
+		// socket of their own, which on a fixed port is bound at startup and not handed on:
+		// a successor could not bind it beside the relay it replaces.
 		anyhow::ensure!(
-			!self.cluster.dials_statics() || self.connect.resolve().bind.port() == 0,
+			self.dials_from_listener() || !self.cluster.dials_statics() || self.connect.resolve().bind.port() == 0,
 			"handoff.socket cannot hand on the cluster's dial socket: give --connect-bind port 0"
 		);
 		// Its socket is bound outside the handed-on groups, so a successor could not
@@ -658,6 +725,8 @@ mod tests {
 		if !test_env::Env::without(&[
 			"MOQ_LIMITS_CLIENT_ANNOUNCES",
 			"MOQ_LIMITS_PEER_ANNOUNCES",
+			"MOQ_LIMITS_CLIENT_TRACKS",
+			"MOQ_LIMITS_PEER_TRACKS",
 			"MOQ_LIMITS_CLIENT_LIVE_EDGES",
 			"MOQ_LIMITS_PEER_LIVE_EDGES",
 		])
@@ -671,6 +740,9 @@ mod tests {
 		let config = Config::parse([std::ffi::OsString::from("moq-relay"), path.clone().into()]).unwrap();
 		assert_eq!(config.limits.client.resolve().unwrap().announces, 7);
 		assert_eq!(config.limits.peer.resolve().unwrap().announces, 90);
+		// Listed tracks keep their own defaults, apart from `announces`.
+		assert_eq!(config.limits.client.resolve().unwrap().tracks, 1000);
+		assert_eq!(config.limits.peer.resolve().unwrap().tracks, 100000);
 		// Clients are bounded by default; a peer link carrying every publisher is not.
 		assert_eq!(config.limits.client.resolve().unwrap().live_edges, Some(256 << 20));
 		assert_eq!(config.limits.peer.resolve().unwrap().live_edges, None);
@@ -678,12 +750,15 @@ mod tests {
 			std::ffi::OsString::from("moq-relay"),
 			path.clone().into(),
 			"--limits-client-announces=0".into(),
+			"--limits-peer-tracks=5".into(),
 			"--limits-client-live-edges=none".into(),
 			"--limits-peer-live-edges=1024".into(),
 		])
 		.unwrap();
 		assert_eq!(config.limits.client.resolve().unwrap().announces, 0);
 		assert_eq!(config.limits.peer.resolve().unwrap().announces, 90);
+		assert_eq!(config.limits.client.resolve().unwrap().tracks, 1000);
+		assert_eq!(config.limits.peer.resolve().unwrap().tracks, 5);
 		assert_eq!(config.limits.client.resolve().unwrap().live_edges, None);
 		assert_eq!(config.limits.peer.resolve().unwrap().live_edges, Some(1024));
 		// The released zero for no bound fails loudly rather than shedding every live edge.
@@ -1146,6 +1221,22 @@ max_streams = 64
 			.to_string();
 		assert!(err.contains("--stats-node"), "{err}");
 
+		// Cluster dials leave from the QUIC listener, so a dial bind beside one is refused.
+		for peers in [
+			"[cluster]\nconnect = [\"https://b.example\"]\n",
+			"[cluster.api]\nurl = \"https://api.example/peers\"\n",
+		] {
+			refuse(
+				&format!("{peers}[connect]\nbind = \"0.0.0.0:0\"\n"),
+				"connect.bind does not apply to cluster dials",
+			);
+			resolve(peers);
+			// A stream-only relay has no QUIC listener, so its dials bind their own socket.
+			resolve(&format!(
+				"[listen.tcp]\nbind = \"127.0.0.1:0\"\n{peers}[connect]\nbind = \"0.0.0.0:0\"\n"
+			));
+		}
+
 		// A cluster listener admitting clients without a certificate is refused.
 		refuse(
 			"[cluster.listen]\nbind = \"127.0.0.1:0\"\ncert = \"c.pem\"\nkey = \"k.pem\"\n",
@@ -1172,19 +1263,26 @@ max_streams = 64
 			resolve(&format!("{quic}[runtime]\nworkers = 1\n{handoff}"));
 			// With no QUIC listener there is no group to hand on.
 			resolve(&format!("[listen.tcp]\nbind = \"127.0.0.1:0\"\n{handoff}"));
-			// Static and API peers dial from one socket on a fixed port, which a successor
-			// could not bind beside its predecessor; an ephemeral port is bound per session.
-			let quic = format!("{quic}[runtime]\nworkers = 1\n{handoff}");
+			// Static and API peers dial from the QUIC port, which is handed on.
+			let workers = format!("{quic}[runtime]\nworkers = 1\n{handoff}");
 			for peers in [
 				"[cluster]\nconnect = [\"https://b.example\"]\n",
 				"[cluster.api]\nurl = \"https://api.example/peers\"\n",
 			] {
-				refuse(
-					&format!("{quic}{peers}[connect]\nbind = \"0.0.0.0:4444\"\n"),
-					"cannot hand on the cluster's dial socket",
-				);
-				resolve(&format!("{quic}{peers}[connect]\nbind = \"0.0.0.0:0\"\n"));
+				resolve(&format!("{workers}{peers}"));
+				// On the io_uring workers they dial from one socket of their own, which on a
+				// fixed port a successor could not bind beside its predecessor.
+				#[cfg(uring)]
+				{
+					let uring = format!("{quic}[runtime]\nworkers = 1\nio_uring = true\n{handoff}");
+					refuse(
+						&format!("{uring}{peers}[connect]\nbind = \"0.0.0.0:4444\"\n"),
+						"cannot hand on the cluster's dial socket",
+					);
+					resolve(&format!("{uring}{peers}[connect]\nbind = \"0.0.0.0:0\"\n"));
+				}
 			}
+			let quic = workers;
 			// A list naming only this relay dials nothing.
 			resolve(&format!(
 				"{quic}[cluster]\nnode = \"https://a.example\"\nconnect = [\"https://a.example\"]\n[connect]\nbind = \"0.0.0.0:4444\"\n"
@@ -1487,6 +1585,28 @@ max_streams = 64
 		assert_eq!(config.source("cluster.max_hops"), Some("--cluster-max-hops"));
 	}
 
+	/// `Config::load` traces the whole config, and embedders may format it: neither the
+	/// resolved-value provenance nor any URL field may print a credential.
+	#[test]
+	fn debug_redacts_secrets() {
+		if !test_env::Env::without(&["MOQ_CLUSTER_CONNECT", "MOQ_CLUSTER_API_URL", "MOQ_AUTH_URL"]).isolate() {
+			return;
+		}
+		let config = Config::parse([
+			"moq-relay",
+			"--cluster-connect=https://peer.example/?jwt=SECRET1",
+			"--cluster-api-url=https://user:SECRET2@api.example/peers?jwt=SECRET3",
+			"--auth-url=https://auth:SECRET4@auth.example/",
+		])
+		.unwrap();
+		let debug = format!("{config:?}");
+		assert!(!debug.contains("SECRET"), "Debug must not leak a credential: {debug}");
+		for host in ["peer.example", "api.example", "auth.example"] {
+			assert!(debug.contains(host), "Debug keeps the address {host}: {debug}");
+		}
+		assert_eq!(config.source("auth.url"), Some("--auth-url"));
+	}
+
 	/// Merging a file keeps the TLS settings an embedder set programmatically, which
 	/// the file's TOML round trip would otherwise reset.
 	#[test]
@@ -1528,6 +1648,59 @@ max_streams = 64
 		assert_eq!(
 			connect.map(|identity| identity.fingerprint()),
 			Some(outbound.fingerprint())
+		);
+	}
+
+	/// Merging a file keeps every other setting an embedder set in code, including a custom
+	/// congestion controller (which has no TOML form), unless the file names its own.
+	#[test]
+	fn merging_a_file_keeps_programmatic_settings() {
+		if !test_env::Env::without(&["MOQ_QUIC_CONGESTION_CONTROL"]).isolate() {
+			return;
+		}
+		let (parsed, cli) = Cli::parse_from_with_settings(&[] as &[&std::ffi::OsStr]).unwrap();
+		let custom: Arc<dyn kongest::Factory + Send + Sync> = Arc::new(kongest::Unlimited);
+		let mut config = parsed.config;
+		config.listen.implementation = Some("listener/1".into());
+		config.connect.implementation = Some("dialer/2".into());
+		config.connect.backoff.healthy = Some(std::time::Duration::from_secs(7).into());
+		config.quic.congestion_control = Some(moq_tokio::quic::CongestionControl::Custom(custom.clone()));
+		#[cfg(feature = "test-support")]
+		{
+			config.listen.decline_solicit = true;
+			config.connect.decline_solicit = true;
+		}
+
+		let merge = |config: &mut Config, body: &str| {
+			let file = toml::from_str::<toml::Value>(body).unwrap();
+			let source = moq_tokio::cli::FileSource {
+				path: std::path::Path::new("relay.toml"),
+				value: &file,
+			};
+			config.merge_into(&cli, &usage_rs::config::EnvLayer::from_process(), Some(source))
+		};
+
+		let mut kept = config.clone();
+		merge(&mut kept, "[cluster]\nmax_hops = 7\n").unwrap();
+		assert_eq!(kept.cluster.max_hops, Some(7), "the file was merged");
+		assert_eq!(kept.listen.implementation.as_deref(), Some("listener/1"));
+		assert_eq!(kept.connect.implementation.as_deref(), Some("dialer/2"));
+		assert_eq!(
+			kept.connect.backoff.healthy,
+			Some(std::time::Duration::from_secs(7).into())
+		);
+		assert!(matches!(
+			&kept.quic.congestion_control,
+			Some(moq_tokio::quic::CongestionControl::Custom(kept)) if Arc::ptr_eq(kept, &custom)
+		));
+		#[cfg(feature = "test-support")]
+		assert!(kept.listen.decline_solicit && kept.connect.decline_solicit);
+
+		// A controller the file names replaces the custom one.
+		merge(&mut config, "[quic]\ncongestion_control = \"cubic\"\n").unwrap();
+		assert_eq!(
+			config.quic.congestion_control,
+			Some(moq_tokio::quic::CongestionControl::Cubic)
 		);
 	}
 

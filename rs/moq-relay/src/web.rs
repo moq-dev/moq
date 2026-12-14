@@ -911,7 +911,6 @@ async fn serve_fingerprint(State(state): State<Arc<WebState>>) -> Response {
 	// certificate at the handshake.
 	match state.certificates.fingerprints().into_iter().next() {
 		Some(fingerprint) => fingerprint.into_response(),
-		// A stream-only relay has no certificate to pin.
 		None => (StatusCode::NOT_FOUND, "no certificate\n").into_response(),
 	}
 }
@@ -985,21 +984,21 @@ async fn admit_http(
 	request.tls = mtls.and_then(|Extension(MtlsPeer(identity))| auth::peer(&identity));
 	// The listener's timeout bounds admission as it bounds the request headers. An
 	// HTTP read has no handshake deadline to inherit, so the bound starts here.
-	let admit = state.auth.admit(request);
+	let admit = state.auth.admit(request.clone());
 	let lease = match state.timeout {
 		Some(timeout) => kio::clock::timeout(timeout, admit)
 			.await
 			.unwrap_or_else(|_| Err(auth::Error::Unavailable("the admission timed out".into()))),
 		None => admit.await,
 	}
-	.inspect_err(|err| state.cluster.shared.refusals.record_auth(err))?;
+	.inspect_err(|err| state.cluster.shared.refusals.record_auth(err, &request))?;
 	let token = lease.granted();
 	let Some(origin) = state.cluster.subscriber(token) else {
 		state
 			.cluster
 			.shared
 			.refusals
-			.record(crate::refusals::RefusalKind::Forbidden);
+			.record(crate::refusals::RefusalKind::Forbidden, &request);
 		return Err(StatusCode::UNAUTHORIZED.into());
 	};
 	let stats = state

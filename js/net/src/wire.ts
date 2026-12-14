@@ -21,6 +21,13 @@ import type { Timescale } from "./time.ts";
 import type * as track from "./track.ts";
 import { checkName } from "./util/utf8.ts";
 
+/** A routed recovery can skip a prefix already read from a known plain track. */
+export interface FetchOptions extends track.FetchGroupOptions {
+	frameStart?: number;
+	/** Continue a delivery already held by this reader despite an untyped drop. */
+	recovering?: boolean;
+}
+
 /** The protocol-facing operations behind a broadcast handle. */
 export interface Broadcast {
 	/** Whether datagram metadata comes from an application rather than a peer's kindless SUBSCRIBE. */
@@ -53,7 +60,7 @@ export interface Broadcast {
 	 */
 	cached?(name: string): track.Producer | undefined;
 	/** Fetch one group; absent when the session's version cannot fetch, so callers never ask. */
-	fetchGroup?(name: string, key: bigint, options?: track.FetchGroupOptions): Promise<GroupConsumer>;
+	fetchGroup?(name: string, key: bigint, options?: FetchOptions): Promise<GroupConsumer>;
 	requested(): Promise<track.Request | undefined>;
 	// Sessions dedup a peer's listings per broadcast; a custom session has no public owner yet.
 	/** List the broadcast's tracks for `owner`, ending its older listing of this broadcast with CANCELLED. */
@@ -94,7 +101,7 @@ export interface OriginProducer {
 	 * Hold the origin's announcement streams overlapping `prefix` unsynced until
 	 * the returned dispose: a session holds one while its peer's initial set is in flight.
 	 */
-	snapshot(prefix: Path.Valid): Dispose;
+	snapshot(prefix: Path.Valid, kind?: "session" | "offline"): Dispose;
 	readonly requests: Getter<ReadonlyMap<Path.Valid, RequestSlot>>;
 	changed(): GetPromise<unknown>;
 	/** Whether sessions should answer the request with a blind subscription right now. */

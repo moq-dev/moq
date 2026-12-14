@@ -101,6 +101,10 @@ peers from `connect`, [`api.url`](#dynamic-peer-lists), or
 connect = ["https://us-east.example.com/"]
 ```
 
+A peer URL whose scheme the relay can't dial (such as `ftp://`, or `wss://`
+with WebSocket turned off) fails startup, naming the peer. One served later by
+`api.url` or LAN discovery is logged once and skipped instead of redialed.
+
 A chain (`eu-west <- us-east <- us-west`) dedupes fetches through the middle;
 a full mesh trades that for one fewer hop. Mix shapes as your traffic demands.
 
@@ -529,13 +533,15 @@ services.moq-relay = {
 };
 ```
 
-Each dialed session binds its own UDP socket on an ephemeral port of
-`connect.bind`'s address. Once `connect.backoff.timeout` (10s when unset or `none`,
-which would otherwise retry forever) passes without a session, the redial leaves from a
-fresh port, so a network path that drops one UDP flow can't hold a link down
-while other ports to the same peer would work. A fixed `connect.bind` port opts
-out: static and API peers then share one socket on that port, and a redial
-reuses it.
+Cluster QUIC dials and redials use the Tokio listener on `cluster.listen.bind`
+when set, otherwise `listen.bind`. Peers see the port they dial to reach this
+relay. Choose a listener that can reach every peer. For example, an IPv4-only
+listener cannot dial an IPv6-only peer. Leave `connect.bind` unset.
+
+Without a Tokio QUIC listener, including on io\_uring workers without a
+cluster listener, dials use `connect.bind`. Static and API peers share a client.
+An ephemeral port may change after failed attempts. LAN dials take their own
+ephemeral ports.
 
 The `/nodes` [internal endpoint](/bin/relay/http#get-nodes) lists the peers
 this relay dials, including peers still retrying, with their live transports and

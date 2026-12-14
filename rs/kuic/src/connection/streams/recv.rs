@@ -224,9 +224,7 @@ impl Recv {
 		// Don't bother storing data or releasing stream-level flow control credit if the stream's
 		// already stopped
 		if self.reader == Reader::Reading && !frame.data.is_empty() {
-			self.assembler
-				.insert(frame.offset, frame.data, payload_len)
-				.map_err(|_| TransportError::INTERNAL_ERROR("too many gaps in stream buffer"))?;
+			self.assembler.insert(frame.offset, frame.data, payload_len);
 		}
 
 		Ok((new_bytes, frame.fin && self.reader != Reader::Reading))
@@ -475,9 +473,8 @@ impl Recv {
 pub enum Error {
 	/// The peer reset the stream with this code, and the read reached it
 	///
-	/// A read that wanted more than the bytes left before the reset leaves them leasable by a
-	/// smaller one. A read with nothing left before the reset frees the stream, after which it
-	/// fails with [`Error::Closed`].
+	/// The read had nothing left before the reset, so it freed the stream: later calls fail with
+	/// [`Error::Closed`].
 	#[error("reset by peer: {0}")]
 	Reset(VarInt),
 	/// The connection window was stuck and this stream was discarded to free it
@@ -498,12 +495,18 @@ pub enum Error {
 	/// says why
 	#[error("connection lost")]
 	ConnectionLost,
+	/// The peer reset the stream with this code, leaving fewer bytes than the lease wanted
+	///
+	/// Nothing is freed: a smaller lease still takes the bytes left before the reset, and the
+	/// read that reaches it fails with [`Error::Reset`].
+	#[error("reset by peer before the wanted bytes: {0}")]
+	Truncated(VarInt),
 }
 
 impl From<Error> for io::Error {
 	fn from(err: Error) -> Self {
 		let kind = match err {
-			Error::Reset(_) | Error::Evicted => io::ErrorKind::ConnectionReset,
+			Error::Reset(_) | Error::Truncated(_) | Error::Evicted => io::ErrorKind::ConnectionReset,
 			Error::TooLarge => io::ErrorKind::InvalidInput,
 			Error::Closed | Error::ConnectionLost => io::ErrorKind::NotConnected,
 		};

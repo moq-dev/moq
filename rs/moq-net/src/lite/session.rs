@@ -306,6 +306,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	let announces =
 		crate::session::Slots::new(limits.announces).with_stats(subscribe.stats(), crate::stats::Cap::Announces);
 	let announce_bytes = crate::session::Slots::new(limits.announce_bytes);
+	let tracks = crate::session::Slots::new(limits.tracks);
 
 	// Publisher and Subscriber each derive their identity from their own
 	// attached origin (publish.info / subscribe.info). This is what gets
@@ -390,6 +391,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		auth: auth.clone(),
 		announces,
 		announce_bytes,
+		tracks,
 		viewers,
 	});
 	let datagrams_unrouted = version.has_datagrams().then(|| subscriber.datagrams_unrouted.clone());
@@ -515,7 +517,11 @@ impl Driver {
 				self.session.abort(err, SessionError::Internal.to_code(), "");
 			}
 			Err(err) => {
-				tracing::warn!(%err, "session error");
+				if self.session.closing().is_local() {
+					tracing::info!("session closed");
+				} else {
+					tracing::warn!(%err, "session error");
+				}
 				self.session.abort(
 					err,
 					crate::lite::error::to_session_code(&SessionError::from(err)),
@@ -683,6 +689,13 @@ impl kio::Task for PresentToken {
 			let evicted = matches!(&self.state, PresentState::Run { stream, .. } if stream.reader.evicted());
 			if let PresentState::Run { stream, .. } = std::mem::replace(&mut self.state, PresentState::Done) {
 				stream.writer.abort(&Error::Stream(crate::StreamError::Cancel));
+			}
+			// The session is ending, which took the stream with it: no verdict on the token.
+			// The driver's close ends every token with the real reason; ending it here would
+			// first empty the union, and a broadcast judged on that wakeup would read as
+			// published outside the grant.
+			if self.session.poll_ending(&kio::Waiter::noop()).is_ready() {
+				return Poll::Ready(());
 			}
 			let err = match err {
 				// A peer that predates AUTH resets a stream type it does not know, and one

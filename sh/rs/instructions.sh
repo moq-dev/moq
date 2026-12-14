@@ -53,11 +53,9 @@ cargo_home=${CARGO_HOME:-$HOME/.cargo}
 export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${cargo_home%/}=/cargo"
 
 # Only single-threaded targets without I/O, since a count holds what other threads ran beside a
-# call, which swole counts five times over, and none of a syscall's kernel work. Some still read
-# the wall clock, so their counts move with the host's load
-# (quest/0.22.0/repeatable-instruction-counts.md). Nightly still times them all. A self-timed
-# benchmark's count covers its whole call, such as kuic's client side beside the server
-# work its timing keeps.
+# call, which swole counts five times over, and none of a syscall's kernel work. Nightly still
+# times them all. A self-timed benchmark's count covers its whole call, such as kuic's client
+# side beside the server work its timing keeps.
 targets=(
     "kio tasks" "kio waiter"
     "moq-audio bus"
@@ -68,7 +66,7 @@ targets=(
     "moq-mux parameter_sets" "moq-mux sync" "moq-mux ts_programs" "moq-mux ts_schedule" "moq-mux ts_video"
     "moq-net announce" "moq-net auth" "moq-net backing" "moq-net claims" "moq-net bandwidth" "moq-net canonical" "moq-net codec" "moq-net frame"
     "moq-net interests" "moq-net priority" "moq-net retirement" "moq-net schedule" "moq-net stats"
-    "moq-net prefixes" "moq-net synced" "moq-net tail" "moq-net tracks" "moq-net varint" "moq-net viewers"
+    "moq-net prefixes" "moq-net synced" "moq-net tail" "moq-net track" "moq-net tracks" "moq-net varint" "moq-net viewers"
     "kuic endpoint" "kuic receive" "kuic receive_bursts" "kuic sent_packets" "kuic streams" "kuic wire"
 )
 # The feature a package's targets need.

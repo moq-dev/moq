@@ -190,8 +190,8 @@ pub struct Info {
 	/// How long a superseded group stays fresh. The newest group is never stale.
 	///
 	/// A group is stale once either clock reaches the budget: the wall-clock time since
-	/// its successor arrived at this hop, or how far its successor's first timestamp
-	/// trails the live edge (see [`Start::Live`]). An untimed track is judged
+	/// its successor arrived at this hop, or how far its end (for a whole group) or the
+	/// lowest known timestamp above it trails the live edge (see [`Start::Live`]). An untimed track is judged
 	/// by the wall clock alone, and a peer whose timestamps stop advancing cannot pin a
 	/// superseded group.
 	///
@@ -199,8 +199,8 @@ pub struct Info {
 	/// `Cache-Control: max-age`. A live join's `max` is clamped to this, since a
 	/// group can't be waited for once it is stale. Reported in TRACK_INFO so
 	/// relays re-serve with the same bound: a relay serves a group it holds without asking
-	/// upstream while this keeps it fresh. One it holds with no successor, no timed end, and
-	/// no live feed that would bring either expires by its arrival there instead, becoming a
+	/// upstream while this keeps it fresh. One it holds with no successor and
+	/// no live feed that would bring one expires by its arrival there instead, becoming a
 	/// cache miss that asks upstream.
 	///
 	/// An authored track defaults to `Some(Duration::ZERO)`: a superseded group is stale at once,
@@ -340,6 +340,12 @@ impl Default for Info {
 }
 
 impl Info {
+	/// A new publisher owns its metadata. An edited clone cannot restate its source's seals.
+	pub(super) fn authored(mut self) -> Self {
+		self.properties = None;
+		self
+	}
+
 	/// Set the per-frame timestamp scale, or `None` for an untimed track, returning `self`
 	/// for chaining.
 	///
@@ -763,7 +769,7 @@ pub(crate) enum SourceStart {
 	Empty,
 }
 
-/// How a received lite-07 copy's publisher answered the newest range asking one live join.
+/// How a received lite-07 copy's publisher answered one range asking a live join.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct JoinAnswer {
 	/// The group the join starts at, `None` for nothing to deliver.
@@ -906,7 +912,10 @@ impl Default for Backend {
 	}
 }
 
-#[derive(Default)]
+/// A track's shared state, behind one lock. Never give a group up while holding that lock,
+/// whether by dropping or aborting a handed-out, unfinished [`group::Producer`] or by a write
+/// that fails it: the group tells the track, taking this lock again. A group made under it
+/// is a [`group::Fresh`] until handed out.
 pub(crate) struct TrackState {
 	// Whether this is a metadata copy, holding each frame's header alone: a broadcast entry
 	// apart from the payload copy, which no payload reader is ever handed.
@@ -1001,8 +1010,18 @@ impl TrackState {
 struct Departed {
 	/// When it arrived, which started the wall clock of the group before it.
 	arrived: crate::clock::Instant,
-	/// Where it started presenting, which bounds the reach of the group before it.
-	start: Option<Timestamp>,
+	/// The lowest-keyed stamped group among it and those gone above it before the next cached
+	/// group, and its first timestamp, which bounds the reach of the groups below it. Keyed by
+	/// its own group, so a reader not serving that group never judges by it.
+	first: Option<(u64, Timestamp)>,
+}
+
+impl Departed {
+	/// Keep the lower-keyed of this record's stamped group and `other`, so no merge order can
+	/// lose or raise the bound.
+	fn keep_lowest(&mut self, other: Option<(u64, Timestamp)>) {
+		self.first = self.first.into_iter().chain(other).min_by_key(|&(key, _)| key);
+	}
 }
 
 /// A publisher-produced group in [`TrackState::arrival`].
@@ -1050,6 +1069,11 @@ mod flight;
 mod ordered;
 mod producer;
 mod production;
+#[cfg_attr(
+	not(feature = "async"),
+	expect(dead_code, reason = "only ranked reads consult the memo")
+)]
+mod proven;
 mod slot;
 mod state;
 mod subscriber;
@@ -1057,14 +1081,18 @@ mod upstream;
 
 use copies::Copies;
 use drops::Drops;
+pub(super) use drops::MAX_FINAL_RUNS;
 use eviction::Eviction;
 use production::Production;
+#[cfg(feature = "async")]
+use proven::Basis;
+use proven::Proven;
 use upstream::Upstream;
 
 pub use consumer::{Consumer, Fetching, Resolving, Subscribing};
 pub(crate) use consumer::{FetchOptions, Opening};
 use cursor::{
-	Above, Admitted, Afresh, Cursor, DropCursor, Edge, Filter, LiveWalk, PresentationEdge, Published, Servable, Walk,
+	Above, Admitted, Cursor, DropCursor, Edge, Filter, Judge, LiveWalk, PresentationEdge, Published, Servable, Walk,
 	WholeEdge, since_of,
 };
 pub(super) use cursor::{FoldTerms, Live, Peeked};
@@ -1072,7 +1100,9 @@ pub(crate) use cursor::{Pick, Rank};
 #[cfg(test)]
 use cursor::{Walked, below};
 pub(super) use expiry::{Coverage, settles};
-use expiry::{Drift, FetchExpiry, GroupExpiry, Reading, Stale, Successor, Successors, Superseded, settling};
+use expiry::{
+	Drift, FetchExpiry, GroupExpiry, Reading, Stale, Successor, Successors, Superseded, settled_from, settling,
+};
 use flight::{Admit, OpenGroups, commit_abort, is_stale, largest_ended, largest_live, poll_largest};
 pub(super) use flight::{
 	Board, Boarding, Bounds, Deferred, Failure, Refly, board, first_open, flies, flight_failed, hand_over, successor,
@@ -1083,8 +1113,6 @@ use futures::FutureExt;
 pub use ordered::{Item, Ordered};
 pub(super) use ordered::{SkipCursor, SkipSource, queue_skips};
 pub(crate) use producer::Arrivals;
-#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
-pub(crate) use producer::EdgesBench;
 #[cfg(any(feature = "_fuzz", all(test, feature = "async")))]
 pub(crate) use producer::Routed;
 use producer::{
@@ -1092,6 +1120,8 @@ use producer::{
 };
 pub use producer::{Demand, Finished, Producer, Requests};
 pub(super) use producer::{DemandState, TrackWeak};
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+pub(crate) use producer::{EdgesBench, JoinBench, RankedBench};
 pub(super) use slot::{BORN_OVERHEAD, CACHE_OVERHEAD, RUN_OVERHEAD};
 use slot::{Lent, Slot, reached};
 pub use subscriber::{Control, Refreshing, Request, Subscriber};

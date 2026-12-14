@@ -42,7 +42,7 @@ pub(crate) const CLUSTER_PATH: &str = "/.cluster";
 const CONNECT_API_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 /// How long a peer client's reconnect loop retries before the redial loop takes over,
-/// with a fresh socket.
+/// resolving the peer's addresses again.
 const PEER_RETRY: Duration = Duration::from_secs(10);
 
 /// One cluster peer to dial, as listed in [`Config::connect`] or returned
@@ -900,6 +900,8 @@ impl Drop for Held {
 		let Some(client) = state.clients.remove(&self.id) else {
 			return;
 		};
+		// `close` sends now, so the peer hears it before the cancel of the session the
+		// dial dropped beside this guard, which other tasks send.
 		state.closing.push(Child::new("cluster client close", client.close()));
 	}
 }
@@ -1279,10 +1281,7 @@ pub struct Options {
 	/// Cluster identity, peers, and discovery.
 	pub config: Config,
 
-	/// Shared group pool and per-track max age ceiling.
-	///
-	/// `None` uses an unbounded pool with the standard LRU window and no
-	/// max age ceiling.
+	/// Shared group pool. `None` uses an unbounded pool with the standard idle window.
 	pub cache: Option<crate::cache::Cache>,
 
 	/// Stats publishing on the cluster's origin. Disabled by default.
@@ -1628,14 +1627,6 @@ impl Leg {
 		Ok(())
 	}
 
-	/// The connection to drain, or `None` while the first dial runs, which carries nothing.
-	fn established(self) -> Option<moq_tokio::Connection> {
-		match self.connecting.poll_established(&kio::Waiter::noop()) {
-			std::task::Poll::Ready(Ok(connection)) => Some(connection),
-			_ => None,
-		}
-	}
-
 	/// Whether a session serves now, as opposed to having connected once.
 	fn serving(&self) -> bool {
 		use moq_tokio::connection::Phase;
@@ -1648,9 +1639,7 @@ impl Leg {
 	/// Drain a replaced session with an empty-URI GOAWAY, then clear it from `/nodes`.
 	async fn retire(self, dial: &crate::nodes::Dial, timeout: Duration) {
 		let (id, monitor) = (self.id, self.monitor.clone());
-		if let Some(connection) = self.established()
-			&& let Err(err) = connection.drain(timeout).await
-		{
+		if let Err(err) = self.connecting.drain(timeout).await {
 			tracing::debug!(%err, "replaced session did not leave before its drain deadline");
 		}
 		dial.observe(id, &monitor.state());
@@ -1763,10 +1752,11 @@ pub(crate) struct Shared {
 	/// What peer dials go from in place of real sockets; see [`Options::sim`].
 	#[cfg(feature = "test-support")]
 	sim: Option<moq_tokio::client::Sim>,
-	/// The client static and API peers share when the template binds a fixed
-	/// `[connect]` port, so that port stays the cluster's egress port. Otherwise
-	/// `None`, and every session builds its own client on an ephemeral port. Built
-	/// by [`Cluster::start`] and joins [`Self::dialers`] once [`Started::run`] begins.
+	/// The listening socket every peer dial leaves from; see [`Cluster::with_dialer`].
+	/// `None` binds the dial template's own.
+	dialer: Option<moq_tokio::quic::Dialer>,
+	/// The client static and API peers share, so they dial from one socket. Built by
+	/// [`Cluster::start`] and joins [`Self::dialers`] once [`Started::run`] begins.
 	dial: Option<Arc<moq_tokio::Client>>,
 	/// Every dial client, shared by all clones, for [`Cluster::close`].
 	dialers: Dialers,
@@ -1815,6 +1805,7 @@ pub(crate) struct StatsPaths {
 /// An accepted session admitted with its lease, scoped origins, stats, and limits,
 /// from [`Cluster::scope`]. Run the session with [`serve`](Self::serve).
 pub struct Admitted {
+	transport: moq_auth::Transport,
 	/// The live authorization that must be held for the session's lifetime.
 	pub(crate) lease: auth::Lease,
 	/// Where an admitted publisher writes its broadcasts.
@@ -1852,61 +1843,25 @@ impl Admitted {
 	/// [`Registry::register`](crate::session::Registry::register) to have a push on the
 	/// internal listener re-check it, or `None` for a session not in that table.
 	pub async fn serve(
-		self,
+		mut self,
 		handshake: moq_net::server::Handshake,
 		registration: Option<crate::session::Registration>,
 	) -> anyhow::Result<()> {
-		let Self {
-			lease,
-			publisher,
-			subscriber,
-			stats,
-			limits,
-			shutdown,
-			own_node,
-		} = self;
-		if let Some(id) = handshake.declared_node().filter(|id| *id == own_node) {
+		if let Some(id) = handshake.declared_node().filter(|id| *id == self.own_node) {
 			handshake.close(moq_net::SessionError::Internal.into());
 			anyhow::bail!("refused a session declaring this relay's own identity {id}");
 		}
 
-		// The SETUP's role narrows the session as the request's role did in `scope`, which
-		// an embedder may have called before it read the SETUP.
-		let role = handshake.role();
-		let subscriber = subscriber.filter(|_| role != Some(moq_net::setup::Role::Publisher));
-		let publisher = publisher.filter(|_| role != Some(moq_net::setup::Role::Subscriber));
-		// A relay subscribes to what its client publishes, and publishes what it reads.
-		let handshake = handshake.with_stats(stats).with_limits(limits);
-		let handshake = match subscriber {
-			Some(subscriber) => handshake.with_publisher(subscriber),
-			None => handshake.without_publisher(),
-		};
-		let mut handshake = match publisher {
-			Some(publisher) => handshake.with_subscriber(publisher),
-			None => handshake.without_subscriber(),
-		};
-		// A grant that no longer holds is refused, so the session records why it ended.
-		let lease = match lease.preparing(handshake.auth(), handshake.requests(), handshake.role()) {
-			Ok(lease) => lease,
-			Err(err) => {
-				handshake.close(moq_net::SessionError::from(&err).into());
-				return Err(err.into());
-			}
-		};
-		// Counted before the reply, and the reply bounded by the deadline, so a peer
-		// stalling it neither slips past the drain nor holds it open.
-		let serving = shutdown.serve();
-		let Some(reply) = shutdown.until_deadline(handshake.ok()).await else {
-			anyhow::bail!("the SETUP reply was still pending at the drain deadline");
-		};
-		let (session, driver) = reply?;
-		// Joined, so the driver runs for as long as the session is supervised.
-		let (result, _) = futures::future::join(
-			crate::supervise(session, lease, serving, registration),
-			moq_net::clock::run(driver),
-		)
-		.await;
-		result
+		// An embedder may have called scope before it read the SETUP.
+		match handshake.role() {
+			Some(moq_net::setup::Role::Publisher) => self.subscriber = None,
+			Some(moq_net::setup::Role::Subscriber) => self.publisher = None,
+			_ => {}
+		}
+		let request = crate::incoming::Accepted::new(handshake, self.transport);
+		crate::connection::answer(request, self, registration, None)
+			.await?
+			.await
 	}
 }
 
@@ -2077,7 +2032,6 @@ impl Cluster {
 		}
 		if let Some(cache) = cache {
 			origin_config.pool = cache.pool;
-			origin_config.cache_duration = cache.duration;
 			if let Some(governor) = cache.governor {
 				work.push(Child::new("cache governor", governor));
 			}
@@ -2117,6 +2071,7 @@ impl Cluster {
 				quic: None,
 				#[cfg(feature = "test-support")]
 				sim,
+				dialer: None,
 				dial: None,
 				dialers: Dialers::new(),
 				shutdown: shutdown.unwrap_or_else(crate::shutdown::Observer::disabled),
@@ -2152,7 +2107,7 @@ impl Cluster {
 			self.scope(lease, &request)
 		}
 		.await;
-		result.inspect_err(|err| self.shared.refusals.record_auth(err))
+		result.inspect_err(|err| self.shared.refusals.record_auth(err, &request))
 	}
 
 	/// Network sessions enforce changing grants in AUTH, within a fixed root and SETUP role.
@@ -2167,7 +2122,7 @@ impl Cluster {
 			self.scope_session(lease, &request)
 		}
 		.await;
-		result.inspect_err(|err| self.shared.refusals.record_auth(err))
+		result.inspect_err(|err| self.shared.refusals.record_auth(err, &request))
 	}
 
 	pub(crate) fn scope_session(
@@ -2237,10 +2192,11 @@ impl Cluster {
 			)));
 		}
 
-		let stats = self
-			.stats
-			.tier(token.tier.clone())
-			.session(moq_net::stats::SessionInfo::new(&token.label).with_root(token.root.clone()));
+		let stats = self.stats.tier(token.tier.clone()).session(
+			moq_net::stats::SessionInfo::new(&token.label)
+				.with_root(token.root.clone())
+				.with_endpoint(crate::refusals::endpoint(request)),
+		);
 		tracing::info!(transport = %request.transport, ?request.role, tier = %token.tier, root = ?token.root,
 			publish = ?publisher.as_ref().map(origin::Producer::allowed),
 			subscribe = ?subscriber.as_ref().map(origin::Producer::allowed),
@@ -2265,6 +2221,7 @@ impl Cluster {
 			}),
 		};
 		Ok(Admitted {
+			transport: request.transport,
 			limits: self.limits(&lease),
 			lease: lease.with_stats(stats.clone()),
 			publisher,
@@ -2276,10 +2233,10 @@ impl Cluster {
 	}
 
 	/// Attach the dial template every peer dial is built from, with the
-	/// [`Options::peer`] QUIC limits. Each peer session binds its own ephemeral
-	/// port on the template's bind address, so a redial leaves from a fresh one.
-	/// A fixed bind port is kept instead: static and API peers share one socket
-	/// on it, while LAN dials still take ephemeral ports.
+	/// [`Options::peer`] QUIC limits. Static and API peers share a client. Every
+	/// redial reuses the [`dialer`](Self::with_dialer)'s socket or a fixed bind
+	/// port. An ephemeral bind can change after failed attempts. Without a dialer,
+	/// each LAN dial takes its own ephemeral port.
 	///
 	/// A peer is handed only `cluster.token` or its own `token`.
 	///
@@ -2288,6 +2245,15 @@ impl Cluster {
 	pub fn with_connect(mut self, connect: moq_tokio::connect::Config, quic: moq_tokio::quic::Config) -> Self {
 		self.shared_mut().connect = Some(Arc::new(connect));
 		self.shared_mut().quic = Some(Arc::new(quic));
+		self
+	}
+
+	/// Dial every peer from this listening socket, so a peer sees each dial come from
+	/// the address it would dial to reach this node, the one a NAT admits replies to.
+	///
+	/// The dial template's `bind` must then be unset: [`start`](Self::start) refuses it.
+	pub fn with_dialer(mut self, dialer: moq_tokio::quic::Dialer) -> Self {
+		self.shared_mut().dialer = Some(dialer);
 		self
 	}
 
@@ -2660,19 +2626,25 @@ impl Cluster {
 
 		// Built here, so a bad template fails startup rather than every dial, and
 		// last, so a start that fails earlier never binds a fixed `[connect]` port.
-		// Static and API peers share this client only on a fixed bind port, which
-		// names one source port. Otherwise every session builds its own (see
-		// `run_remote_session`), and this one only checks the template.
-		let fixed = self
-			.shared
-			.connect
-			.as_ref()
-			.is_some_and(|connect| connect.resolve().bind.port() != 0);
-		let shared = statics && fixed;
+		// Static and API peers share this client; a LAN-only node builds it only to
+		// check the template.
 		let client = self
-			.peer_client(!shared, None)
+			.peer_client(None)
 			.context("cluster peers configured but the dial template is unusable")?;
-		self.shared_mut().dial = shared.then(|| Arc::new(client));
+		// A static peer no transport carries would only be redialed forever; refuse it here.
+		// Named by key, never by URL, so an inline `?jwt=` stays out of the error.
+		let own = node.as_deref().map(PeerKey::canonicalize);
+		let undialable = self.shared.config.connect.iter().find_map(|peer| {
+			let target = DialTarget::from_peer(peer).ok()?;
+			let err = client.dialable(&target.url).err()?;
+			(own.as_ref() != Some(&target.key)).then_some((target.key, err))
+		});
+		if let Some((key, err)) = undialable {
+			// Closed, not dropped, so a corrected start can bind a fixed `[connect]` port again.
+			client.close().await;
+			return Err(anyhow::Error::new(err).context(format!("--cluster-connect peer {key} can't be dialed")));
+		}
+		self.shared_mut().dial = statics.then(|| Arc::new(client));
 
 		// After everything fallible, so a failed start leaves no credential behind.
 		if let Some(discovery) = &discovery {
@@ -3002,7 +2974,7 @@ impl Cluster {
 			};
 			dial.disconnected();
 
-			// An attempt ends in an error, its own reconnects having given up, or drained.
+			// An attempt ends in an error, its own reconnects having given up, or drained or undialable.
 			let err = match result {
 				Ok(()) => return Ok(()),
 				Err(err) => err,
@@ -3056,19 +3028,29 @@ impl Cluster {
 		let redacted = moq_tokio::RedactedUrl::new(first);
 		tracing::info!(url = %redacted, "dialing cluster peer");
 
-		// Each session gets its own client, so its own UDP socket and source port: a
-		// path that drops one 5-tuple strands this peer only until the reconnect loop
-		// gives up, and the next session leaves from a fresh port. A fixed `[connect]`
-		// bind port names a single source port, so static and API peers share the
-		// client bound to it instead.
+		// Static and API peers share one client. A LAN dial pins its peer's
+		// fingerprint, so it has a client of its own,
+		// still on the dialer's socket when there is one.
 		let (client, _held) = match (&self.shared.dial, target.lan) {
 			(Some(shared), false) => (moq_tokio::Client::clone(shared), None),
 			_ => {
-				let client = self.peer_client(true, Some(target))?;
+				let client = self.peer_client(Some(target))?;
 				let held = self.shared.dialers.hold(&client)?;
 				(client, Some(held))
 			}
 		};
+
+		// Startup refuses such a static peer. One from `api.url` or the LAN arrives later and
+		// would fail every redial alike, so it is logged once and left undialed.
+		let dialable = addrs
+			.as_slice()
+			.iter()
+			.map(|addr| client.dialable(addr.url()))
+			.reduce(Result::or);
+		if let Some(Err(err)) = dialable {
+			tracing::warn!(%err, "cluster peer can't be dialed; skipping it");
+			return Ok(());
+		}
 
 		let Dialed {
 			import,
@@ -3201,45 +3183,44 @@ impl Cluster {
 				() = async { retiring.next().await; }, if !retiring.is_empty() => {}
 			}
 		}
-		// A replacement still connecting has nothing to drain.
-		drop(renewal);
+		// A replacement that published its session before the drain decides gets a GOAWAY
+		// too; one still connecting just stops.
+		if let Renewal::Replacing(leg) = renewal {
+			retiring.push(leg.retire(dial, self.shared.shutdown.drain_timeout));
+		}
 		// Drained like an accepted session, so the peer hears GOAWAY and moves its
 		// routes before this relay goes, rather than seeing the link drop as a crash.
 		let ((), ()) = tokio::join!(
-			async {
-				match live.established() {
-					Some(connection) => serving.drain_link(connection).await,
-					// A first dial still running has nothing to drain.
-					None => drop(serving),
-				}
-			},
+			// A first dial still running just stops, and a session published before the
+			// drain's stop decision gets the GOAWAY too.
+			serving.drain_link(live.connecting),
 			async { while retiring.next().await.is_some() {} }
 		);
 		Ok(())
 	}
 
 	/// A peer client from the dial template, with the [`Options::peer`] QUIC
-	/// limits, since every dial is a peer.
-	///
-	/// An `ephemeral` client is one session's alone: it binds an ephemeral port on
-	/// the template's bind address, and its reconnect loop always gives up, so a
-	/// redial moves to a fresh socket rather than retrying one the path may be
-	/// dropping.
+	/// limits, since every dial is a peer. It dials from the [`dialer`](Cluster::with_dialer)
+	/// when there is one.
 	///
 	/// Every peer client's reconnect loop gives up eventually: an unset or `none`
 	/// backoff timeout, which would retry forever, takes [`PEER_RETRY`] instead. The
-	/// redial loop already retries forever from a fresh socket.
+	/// redial loop already retries forever, resolving the peer's addresses again.
 	///
-	/// A LAN `target` keeps only request-path versions. A `target` fingerprint is
+	/// A LAN `target` keeps only request-path versions, and without a dialer binds an
+	/// ephemeral port beside the static peers' socket. A `target` fingerprint is
 	/// pinned on a clean TLS config, so the relay's CA roots cannot combine with it.
-	fn peer_client(&self, ephemeral: bool, target: Option<&DialTarget>) -> anyhow::Result<moq_tokio::Client> {
+	fn peer_client(&self, target: Option<&DialTarget>) -> anyhow::Result<moq_tokio::Client> {
 		let mut connect = self
 			.shared
 			.connect
 			.as_deref()
 			.cloned()
 			.context("cluster dial without a dial template (call Cluster::with_connect)")?;
-		if ephemeral {
+		let lan = target.is_some_and(|target| target.lan);
+		// LAN-only startup validates the template on the same kind of ephemeral
+		// socket as the actual LAN dials, leaving a configured fixed port alone.
+		if self.shared.dialer.is_none() && (lan || !self.shared.config.dials_statics()) {
 			let mut bind = connect.resolve().bind;
 			bind.set_port(0);
 			connect.bind = Some(bind);
@@ -3247,7 +3228,7 @@ impl Cluster {
 		if connect.backoff.timeout().is_none() {
 			connect.backoff.timeout = Some(PEER_RETRY.into());
 		}
-		if target.is_some_and(|target| target.lan) {
+		if lan {
 			connect.version = connect
 				.versions()
 				.iter()
@@ -3264,6 +3245,7 @@ impl Cluster {
 		let mut config = moq_tokio::client::Config::default();
 		config.connect = connect;
 		config.quic = quic;
+		config.dialer = self.shared.dialer.clone();
 		#[cfg(feature = "test-support")]
 		{
 			config.sim = self.shared.sim.clone();
@@ -3278,7 +3260,7 @@ impl Cluster {
 		let addrs = moq_tokio::Addrs::collect(target.addrs()).context("peer advertised no reachable address")?;
 		let origin = self.origin.clone().with_link(origin::Link::Peer);
 		let mut client = self
-			.peer_client(true, Some(target))?
+			.peer_client(Some(target))?
 			.with_publisher(&origin)
 			.with_subscriber(origin);
 		if let Some(cost) = target.cost {
@@ -4618,17 +4600,43 @@ mod tests {
 		.expect("cluster");
 
 		let origin = cluster.origin.clone();
-		assert_eq!(origin.config().cache_duration, Some(duration));
 		assert_eq!(origin.config().pool.expiry(), Some(duration));
+		#[expect(deprecated, reason = "The relay must leave the legacy freshness ceiling unset")]
+		let ceiling = origin.config().cache_duration;
+		assert_eq!(ceiling, None);
 
 		let broadcast = origin
 			.route("cam", moq_net::origin::RouteOptions::default())
 			.expect("create");
-		let mut track = broadcast.broadcast().create_track("data", timed()).expect("track");
-		track
-			.write_frame(Frame::new(moq_net::Timestamp::ZERO, b"hello"))
-			.expect("write");
+		let age = Duration::from_secs(60);
+		let info = timed().with_max_age(age);
+		let track = broadcast.broadcast().create_track("data", info.clone()).expect("track");
+		let upstream = track.requests();
+		let mut subscriber =
+			track.subscribe(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]));
+		let first = || Frame::new(moq_net::Timestamp::ZERO, b"hello");
+		track.append_group(first()).unwrap().finish().unwrap();
+		let mut reader = subscriber.recv_group().await.unwrap().unwrap();
+		assert_eq!(track.info().max_age, Some(age));
 		assert!(pool.used() > 0, "writes charge the constructed cache pool");
+		track
+			.append_group(Frame::new(moq_net::Timestamp::from_millis(1).unwrap(), b"next"))
+			.unwrap()
+			.finish()
+			.unwrap();
+		// Date the last access, then sweep past the idle window while the group is fresh.
+		let now = moq_net::clock::Instant::now();
+		pool.poll(now, &kio::Waiter::noop());
+		pool.poll(now.saturating_add(duration * 2), &kio::Waiter::noop());
+		let mut read = Box::pin(reader.read_frame());
+		let initial = (&mut read).now_or_never();
+		assert!(initial.is_none(), "expected a flight, got {initial:?}");
+		let fill = upstream.requested_fill().now_or_never().unwrap().unwrap().unwrap();
+		assert_eq!(fill.start().group, 0);
+		let mut refill = fill.accept(0, info).unwrap().unwrap();
+		refill.write_frame(first()).unwrap();
+		refill.finish().unwrap();
+		assert_eq!(&read.await.unwrap().unwrap().payload[..], b"hello");
 
 		let consumer = cluster.origin.consume();
 		kio::clock::timeout(Duration::from_secs(2), consumer.request("cam", None))
@@ -5498,6 +5506,56 @@ mod tests {
 		};
 		let started = new_cluster(config).unwrap().start().await.expect("start");
 		assert!(started.standalone());
+	}
+
+	/// A static peer no transport of the dial template carries fails startup, naming the
+	/// peer and its scheme, rather than being redialed forever.
+	#[tokio::test]
+	async fn an_undialable_static_peer_fails_startup() {
+		moq_tokio::crypto::install_default();
+		for (peer, websocket) in [
+			("ftp://peer.example/", None),
+			("iroh://peer.example/", None),
+			("wss://peer.example/", Some(false)),
+		] {
+			let config = Config {
+				connect: vec![Peer::new("https://ok.example/"), Peer::new(peer)],
+				..Default::default()
+			};
+			let mut connect = moq_tokio::connect::Config::default();
+			connect.websocket.enabled = websocket;
+			let cluster = new_cluster(config)
+				.expect("cluster")
+				.with_connect(connect, Default::default());
+			let Err(err) = cluster.start().await else {
+				panic!("{peer} started");
+			};
+			let err = format!("{err:#}");
+			let scheme = peer.split("://").next().unwrap();
+			assert!(err.contains("peer.example"), "{peer}: {err}");
+			assert!(err.contains(&format!("{scheme}://")), "{peer}: {err}");
+		}
+	}
+
+	/// A peer from `api.url` or the LAN that no transport carries is skipped after one
+	/// attempt rather than redialed forever.
+	#[tokio::test(start_paused = true)]
+	async fn an_undialable_late_peer_is_not_redialed() {
+		moq_tokio::crypto::install_default();
+		let cluster = new_cluster(Config::default())
+			.expect("cluster")
+			.with_connect(Default::default(), Default::default());
+		let target = DialTarget::parse("ftp://peer.example/").unwrap();
+		let own = tokio::sync::watch::Sender::new(None);
+		let credential = Credential::new(&target, own.subscribe(), &no_token());
+		let dial = cluster.shared.nodes.dial(&target.key);
+		kio::clock::timeout(
+			Duration::from_secs(3600),
+			cluster.clone().run_remote(&target, credential, &dial),
+		)
+		.await
+		.expect("an undialable peer is still being redialed")
+		.expect("skipped");
 	}
 
 	/// A start that fails binds no dial socket, so a corrected start on the same

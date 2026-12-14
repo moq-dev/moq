@@ -160,7 +160,7 @@ A `codec` starting with a known prefix below MUST match its parameter syntax (un
 
 - `avc1.` or `avc3.`: exactly 6 hex digits.
 - `hvc1.` or `hev1.`: ISO/IEC 14496-15 fields: optional profile space (`A`-`C`) + decimal profile, up to 32-bit hex compatibility flags, `L`/`H` + decimal level, up to 6 hex constraint bytes (one trailing empty field tolerated).
-- `vp09.`: 3 or 8 two-digit decimal fields.
+- `vp09.`: 3 or 8 two-digit decimal fields. The eighth field, when present, MUST be `00` or `01`.
 - `av01.`: profile `0`–`2`, 2-digit level + tier `M`/`H`, 2-digit bit depth, and optionally all of monochrome, chroma, colour, and range fields.
 - `mp4a.40.`: decimal object type `0`–`255`.
 
@@ -187,7 +187,9 @@ The value is a relative path spelled per {{moql}} (no leading, trailing, or doub
 
 Publishers MUST NOT emit absolute paths or references escaping above the consumer's authorized root; consumers MUST reject any catalog containing one.
 
-An MSF {{moqmsf}} gateway maps the resolved path to absolute `namespace` (and derives a relative `broadcast` on import, treating an absent `namespace` or one matching the catalog path's trailing segments as the catalog broadcast itself).
+An MSF {{moqmsf}} gateway maps the resolved path to an absolute `namespace` and derives a relative `broadcast` on import.
+An absent `namespace`, an exact match, or a namespace ending in the entire nonempty catalog path on segment boundaries names the catalog broadcast.
+The gateway resolves all other namespaces from its connection root, so importing `composition` from `composition/composition` yields `.`.
 A gateway MUST preserve the namespace/track pair or refuse the rendition, never substituting the catalog broadcast for an unrepresentable reference.
 
 Within one Identity {{moql}} of the catalog broadcast, a consumer reads each referenced path from the first broadcast resolved there (keeping catalog and renditions aligned across replacements), or MAY follow that path's announcements, restarting the rendition on each Identity that serves it.
@@ -253,7 +255,7 @@ Each rendition extends {{webcodecs}} `VideoDecoderConfig` with {{common}} and `V
 - `display`: target render size in pixels (separate from decoder identity).
 - `displayAspectWidth` / `displayAspectHeight`: whole-picture display aspect ratio (not sample aspect ratio; omitted for square pixels). Both MUST appear together; a lone one MUST be ignored.
 - `preference`: signed 32-bit integer (default `0`; write only when non-zero). Automatic selection MUST choose among enabled, decodable renditions with the highest `preference` before applying local criteria.
-- `reorder`: maximum decode-to-presentation reorder depth (`0`–`255`, matching H.264 `max_num_reorder_frames` / HEVC `sps_max_num_reorder_pics`; `0` means decode order equals presentation order; omit if unknown). Immutable once declared. Publishers MUST NOT exceed it; consumers authoring decode times derive the `n`-th frame's DTS from the group's `(n - reorder)`-th earliest PTS (with the first `reorder` frames placed just before the earliest PTS), MUST refuse deeper reordering, and SHOULD refuse values impossible for the codec/level.
+- `reorder`: maximum decode-to-presentation reorder depth (`0`–`255`, matching H.264 `max_num_reorder_frames` / HEVC `sps_max_num_reorder_pics`; `0` means decode order equals presentation order; omit if unknown). Immutable once declared. Publishers MUST NOT exceed it; consumers authoring decode times derive the `n`-th frame's DTS from the group's `(n - reorder)`-th earliest PTS (with the first `reorder` frames placed before the earliest PTS and after the previous group's last DTS), MUST refuse deeper reordering, and SHOULD refuse values impossible for the codec/level.
 - `color`: decoded pixel signaling (not part of track identity; omit unspecified fields, preferring elementary-stream values over container values):
   ~~~
   type Color = {
@@ -615,6 +617,7 @@ This document has no IANA actions.
 ## moq-hang-04
 {:numbered="false"}
 
+- Restricted the VP9 full-range flag to `00` or `01`.
 - Added optional audio rendition `lang` and grouped MSF audio alternatives by language.
 - An AAC frame's timestamp includes encoder priming: publishers stamp frames earlier by the priming, which an AudioSpecificConfig cannot declare.
 - Added `transport.sentBytes` and `transport.uptime`.
@@ -637,6 +640,7 @@ This document has no IANA actions.
 - Added an optional `track` field to video, audio, text, `json`, and `binary` entries naming the track in its broadcast; the entry's key is its ID and names the track when `track` is absent. A consumer MUST reject a catalog using one ID for both a video and an audio rendition.
 - A `broadcast` reference and an echo `path` are spelled like a path: one with an empty segment or a lone `\` refuses the catalog instead of collapsing.
 - Specified conversion between relative broadcast references and MSF track namespaces without changing track identity.
+- MSF import resolves shorter namespaces from the connection root even when they match the end of the catalog path.
 - Fixed a track's identity for its name ({{identity}}), including `format` and `container` for text renditions. Other fields update in place within their own rules.
 - A malformed audio or video rendition ({{malformed}}) refuses the catalog.
 - Added the `transcript` text format ({{transcript}}).

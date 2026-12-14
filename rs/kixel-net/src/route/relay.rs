@@ -363,12 +363,19 @@ impl<A: Item> Claim<A> {
 	/// it does not `forward`. `None` where it is told to no one: one that crossed a marked
 	/// link goes over no other, and one that would reach the longest path goes nowhere.
 	pub fn exported(&self, me: Id, forwards: bool, upstream: bool) -> Option<Self> {
-		if upstream && self.marked {
+		if (upstream && self.marked) || !self.fits(me, forwards) {
 			return None;
 		}
 		let mut claim = self.clone();
 		stamp(&mut claim.chain, me, forwards);
-		(claim.chain.len() < MAX_HOPS).then_some(claim)
+		Some(claim)
+	}
+
+	/// Whether this claim's chain, stamped as it leaves relay `me`, stays short of the
+	/// longest path.
+	fn fits(&self, me: Id, forwards: bool) -> bool {
+		let stamped = forwards && self.chain.last() != Some(&me);
+		self.chain.len() + usize::from(stamped) < MAX_HOPS
 	}
 
 	/// This claim, given by a neighbour on `port`, as relay `me` takes it: priced over the
@@ -577,8 +584,16 @@ pub(super) struct Queued<I, A> {
 	/// Whether the neighbour held each change's claim before it, for a [`Msg::Claims`]
 	/// or [`Msg::Announce`], or the route before it, for a [`Msg::Route`].
 	pub existed: Held,
-	/// An [`Msg::Edited`] at which both sides drop every route.
-	pub cleared: bool,
+	/// What both sides drop at this edit.
+	pub clear: Clear,
+}
+
+#[derive(Clone, Debug)]
+#[cfg_attr(test, derive(Hash))]
+pub(super) enum Clear {
+	None,
+	Routes,
+	Prefixes(Vec<Path>),
 }
 
 impl<I, A> Queued<I, A> {
@@ -586,7 +601,7 @@ impl<I, A> Queued<I, A> {
 		Self {
 			msg,
 			existed: Held::Uniform(false),
-			cleared: false,
+			clear: Clear::None,
 		}
 	}
 }
@@ -972,8 +987,8 @@ pub struct Router<N, I, A> {
 	waiting: BTreeMap<Broadcast<I>, Instant>,
 	/// When the reader began showing each claim unavailable, which the debounce runs from.
 	since: BTreeMap<Broadcast<I>, Instant>,
-	/// What each waiting claim showed.
-	gone: BTreeMap<Path, BTreeMap<I, Gone<N, A>>>,
+	/// What each waiting claim showed, in the order neighbours are told it.
+	gone: BTreeMap<Path, BTreeMap<I, Vec<Gone<N, A>>>>,
 	/// The claims lost in this input, with their claimants, until `refresh` keeps what
 	/// a waiting claim showed.
 	dropped: BTreeMap<Broadcast<I>, Vec<Gone<N, A>>>,
@@ -1476,17 +1491,17 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		if routing && !is_empty && !whole {
 			return Err(Error::Partial);
 		}
-		let queued = Queued {
-			cleared: routing && !was_empty && is_empty,
-			..Queued::new(Msg::Edited)
-		};
-		self.out.push((peer, queued));
+		let mut edited = Queued::new(Msg::Edited);
 		let state = self.peers.get_mut(&peer).expect("a neighbour");
 		for prefix in &edit.remove {
 			state.asks.remove(prefix);
 		}
 		state.asks.extend(adding);
 		if routing {
+			if !was_empty && is_empty {
+				edited.clear = Clear::Routes;
+			}
+			self.out.push((peer, edited));
 			match (was_empty, is_empty) {
 				(true, false) => {
 					self.routing.insert(peer);
@@ -1526,6 +1541,10 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			}
 			self.unask(prefix, peer);
 		}
+		if !edit.remove.is_empty() {
+			edited.clear = Clear::Prefixes(edit.remove);
+		}
+		self.out.push((peer, edited));
 		let added = edit.add;
 		for prefix in &added {
 			let askers = self.askers.entry(prefix.clone()).or_default();
@@ -2955,6 +2974,35 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		self.resolve(identity, &tier, |_, _| true).map(|(origin, ..)| origin)
 	}
 
+	/// Whether [`Self::pick`] fails a request for `broadcast` because no claim of its
+	/// known tier is available, as when a newer epoch no route reaches outranks the rest,
+	/// rather than because it knows no claim of the tier.
+	pub(crate) fn blocks(&self, (path, identity): &Broadcast<I>) -> bool {
+		let tier = self.tier(path, identity, ancestors(path).rev());
+		!tier.is_empty() && self.resolve(identity, &tier, |_, _| true).is_none()
+	}
+
+	/// As [`Self::pick`], for a request `asker` sent: the closest claim of the tier among
+	/// those `asker` may be told (`Self::tellable`), so a request follows the claim its
+	/// sender was shown rather than a closer one it may never follow.
+	pub(crate) fn pick_for(&self, (path, identity): &Broadcast<I>, asker: Option<N>) -> Option<NodeName> {
+		let tier = self.tier(path, identity, ancestors(path).rev());
+		let admit = |origin: NodeName, from: &Path| {
+			asker.is_none_or(|asker| self.tellable(asker, origin, &(from.clone(), identity.clone())))
+		};
+		self.resolve(identity, &tier, admit).map(|(origin, ..)| origin)
+	}
+
+	/// Whether `peer` may be told `origin`'s claim of `broadcast`: one it admits a request
+	/// for (`Self::admits`), whose chain, stamped as it leaves this node, stays short of the
+	/// longest path, as [`Claim::exported`] requires.
+	fn tellable(&self, peer: N, origin: NodeName, broadcast: &Broadcast<I>) -> bool {
+		let fits = (self.known.get(&origin))
+			.and_then(|known| known.items.get(broadcast))
+			.is_none_or(|claim| claim.fits(self.me.relay, self.forwards));
+		fits && self.admits(peer, origin, broadcast)
+	}
+
 	/// The filings a request for `identity` at `path` resolves against, among `filings`,
 	/// which cover it, kept in their order: of the claims the reader shows there, each
 	/// lowered to `path`, those of the best [`precedence`]. Lowered, a claim's Above counts
@@ -3075,14 +3123,12 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				self.sources.get(&claim).map(|source| Next::Local(source.peer))
 			}
 			// The best route whose neighbour holds the claim: one that has yet to hear it
-			// would refuse the request.
+			// would refuse the request. Without a covering claim of `origin` there is no
+			// filing to serve it from, so it goes nowhere.
 			false => {
-				match (self.eligible(origin, path, identity)).or_else(|| self.named(origin, path, identity, asker)) {
-					Some(claim) => self.lead(origin, &claim, asker).map(Next::Via),
-					None => (self.best.get(&origin))
-						.filter(|best| Some(best.via) != asker)
-						.map(|best| Next::Via(best.via)),
-				}
+				let claim =
+					(self.eligible(origin, path, identity)).or_else(|| self.named(origin, path, identity, asker))?;
+				self.lead(origin, &claim, asker).map(Next::Via)
 			}
 		}
 	}
@@ -3331,14 +3377,15 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 						} else {
 							self.since.insert(broadcast.clone(), since);
 							let item = was.item.clone();
-							// The claim it showed: of those just lost, one with its item, by
-							// precedence and claimant as an unreachable one is shown.
-							let gone = (self.dropped.get(broadcast).into_iter().flatten())
-								.min_by_key(|gone| {
-									(gone.claim.item != item, precedence(&gone.claim.item), gone.claimant)
-								})
-								.cloned();
-							if let Some(gone) = gone {
+							// The claims it showed: those just lost, the ones with its item
+							// first, then by precedence and claimant as an unreachable one is
+							// shown. Each neighbour is told the first it may be told.
+							let mut gone: Vec<_> =
+								(self.dropped.get(broadcast).into_iter().flatten()).cloned().collect();
+							gone.sort_by_key(|gone| {
+								(gone.claim.item != item, precedence(&gone.claim.item), gone.claimant)
+							});
+							if !gone.is_empty() {
 								(self.gone.entry(path.clone()).or_default()).insert(identity.clone(), gone);
 							}
 							self.waiting.insert(broadcast.clone(), at);
@@ -3482,7 +3529,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 
 	/// What `peer`, told at `path`, is shown of the claims of `identity` in `tier`, if this
 	/// node's reader shows one and it did not come from `peer`. It is the closest claim
-	/// while one is reachable; else the claim of the tier's precedence, unavailable; else,
+	/// `peer` may be told (`Self::tellable`) while one is reachable; else the claim of the tier's precedence, unavailable; else,
 	/// while the reader waits to show it offline, the claim it showed, unavailable. Never a
 	/// withdrawal while the reader still shows the claim. A claim that reached this node
 	/// over a marked link is never told over another, as a route is never sent, and a
@@ -3497,12 +3544,13 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		let same = |source: Source<N>| source.peer == peer || (tag.is_some() && source.tag == tag);
 		let source = |origin: NodeName, from: &Path| given(origin, from).is_some_and(same);
 		let port = &self.peers[&peer].port;
-		// What a local view is not shown: a claim that entered the origin elsewhere. It
-		// resolves among the rest, so a better-ranked copy from elsewhere hides nothing.
+		// What a local view is not shown: a claim that entered the origin elsewhere.
 		let hidden = |source: Option<Source<N>>| port.view_local && !source.is_some_and(|source| source.local);
-		let shown = |origin: NodeName, from: &Path| !hidden(given(origin, from));
+		// It resolves among the claims `peer` may be told, so a better-ranked copy from
+		// elsewhere, or one that crossed a marked link toward an upstream, hides nothing.
+		let shown = |origin: NodeName, from: &Path| self.tellable(peer, origin, &(from.clone(), identity.clone()));
 		// Each claim carries whether it crossed a marked link on its way here, which
-		// `exported` reads.
+		// `exported` still reads for the debounced claim below.
 		let (from, claim) = match self.resolve(identity, tier, shown) {
 			Some((origin, from, _)) if source(origin, from) => return None,
 			Some((origin, from, claim)) if self.is_self(origin) => (from, claim.clone()),
@@ -3525,11 +3573,18 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 							..claim.clone()
 						},
 					),
-					// Lost, and waiting out the debounce: what it showed, to every asker alike.
+					// Lost, and waiting out the debounce: the first of what it showed that
+					// `peer` may be told, as `tellable` admits a claim still held.
 					None => {
-						let (from, gone) =
-							(tier.iter()).find_map(|(from, _)| Some((from, self.gone.get(from)?.get(identity)?)))?;
-						if gone.source.is_some_and(same) || hidden(gone.source) {
+						let (from, gone) = (tier.iter()).find_map(|(from, at)| {
+							let gone = self.gone.get(from)?.get(identity)?.iter().find(|gone| {
+								precedence(&gone.claim.item) == *at
+									&& !hidden(gone.source) && !(port.upstream && gone.claim.marked)
+									&& gone.claim.fits(self.me.relay, self.forwards)
+							})?;
+							Some((from, gone))
+						})?;
+						if gone.source.is_some_and(same) {
 							return None;
 						}
 						(from, gone.claim.clone())

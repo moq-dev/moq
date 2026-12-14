@@ -567,3 +567,29 @@ fn datagrams() {
 	}
 	assert!(b.poll_recv_datagram(&noop()).is_pending());
 }
+
+#[test]
+fn chained_write_keeps_payload_allocation_and_obeys_credit() {
+	for capacity in [0, 64] {
+		let (a, b) = pair(buffer(capacity));
+		let (mut send, mut recv) = uni(&a, &b);
+		let payload = Bytes::from(vec![7; 4096]);
+		let mut data = (&b"h"[..]).chain(payload.clone());
+		let n = ready(send.poll_write_buf_fin(&noop(), &mut data)).unwrap();
+		if capacity == 0 {
+			assert_eq!(n, 1);
+			assert!(send.poll_write_buf_fin(&noop(), &mut data).is_pending());
+		} else {
+			assert_eq!(n, payload.len() + 1);
+		}
+		assert_eq!(text(read(&mut recv, usize::MAX)), "h");
+		if capacity == 0 {
+			assert_eq!(
+				ready(send.poll_write_buf_fin(&noop(), &mut data)).unwrap(),
+				payload.len()
+			);
+		}
+		assert_eq!(text(read(&mut recv, usize::MAX)).as_ptr(), payload.as_ptr());
+		assert_eq!(ready(read(&mut recv, usize::MAX)).unwrap(), None);
+	}
+}

@@ -187,11 +187,12 @@ impl<R: Incoming> Serving<R> {
 			);
 		}
 		let shared = request.shared().cloned();
+		let admission = std::sync::Arc::new(request.admission(&lifecycle.auth));
 		let admit = {
-			let admission = request.admission(&lifecycle.auth);
+			let admission = admission.clone();
 			let pacer = request.pacer();
 			let lifecycle = lifecycle.clone();
-			async move { lifecycle.admit(admission, pacer).await }
+			async move { lifecycle.admit(&admission, pacer).await }
 		};
 		// Abandoned at the drain deadline, so the deadline bounds this task and its
 		// socket like it bounds a session, and at the handshake deadline, so a peer
@@ -201,7 +202,7 @@ impl<R: Incoming> Serving<R> {
 			biased;
 			admitted = Box::pin(lifecycle.on(shared.as_ref(), admit)) => admitted?,
 			() = request.expired() => {
-				lifecycle.cluster.shared.refusals.record(RefusalKind::Unavailable);
+				lifecycle.cluster.shared.refusals.record(RefusalKind::Unavailable, &admission);
 				return Err(anyhow::Error::new(moq_net::Error::Timeout).context("admission timed out"));
 			}
 		};
@@ -213,70 +214,87 @@ impl<R: Incoming> Serving<R> {
 			}
 		};
 
-		let transport = request.transport();
-		let cluster::Admitted {
-			lease,
-			publisher,
-			subscriber,
-			stats,
-			limits,
-			..
-		} = admitted;
-
-		// Accept the connection.
-		// NOTE: subscribe and publish seem backwards because of how relays work.
-		// We publish the tracks the client is allowed to subscribe to.
-		// We subscribe to the tracks the client is allowed to publish.
-		//
-		// A side the grant does not allow is cleared, never left to whatever the
-		// server's config set, so a publish-only session cannot read.
-		let request = request.with_stats(stats).with_limits(limits);
-		let request = match subscriber {
-			Some(subscriber) => request.with_publisher(subscriber),
-			None => request.without_publisher(),
-		};
-		let mut request = match publisher {
-			Some(publisher) => request.with_subscriber(publisher),
-			None => request.without_subscriber(),
-		};
-		// A grant that no longer holds is refused, so the session records why it ended.
-		let lease = match lease.preparing(request.auth(), request.requests(), request.role()) {
-			Ok(lease) => lease,
-			Err(err) => {
-				request.reject(moq_net::SessionError::from(&err)).await;
-				return Err(err.into());
-			}
-		};
-		// Before SETUP OK, so the first requests see them: a peer's wider limits, and the
-		// caps the window then opens under. Other transports keep their own limits.
-		let request = request.with_quic_limits(lifecycle.cluster.quic_limits(&lease))?;
-		let serving = lifecycle.shutdown.serve();
-		// Bounded too: a peer that stalls the SETUP reply must not outlive the relay.
-		// Abandoning the reply refuses the session with the timeout code, which its stats count.
-		let expired = {
-			let shutdown = lifecycle.shutdown.clone();
-			lifecycle.on(shared.as_ref(), async move { shutdown.expired().await })
-		};
-		let (session, driver) = tokio::select! {
-			biased;
-			_ = expired => anyhow::bail!("the SETUP reply was still pending at the drain deadline"),
-			reply = request.ok() => reply?,
-		};
-
-		tracing::info!(version = %session.version(), %transport, "negotiated");
-		// Joined rather than awaited in turn, for a driver that runs only when polled. A
-		// spawned driver's panic still surfaces here, so it cannot look like cancellation.
-		// Mapped, not awaited in an async block, which would hold a second copy of the
-		// session's state beside the one `supervise` holds.
-		Ok(
-			futures::future::join(supervise(session, lease, serving, registration), R::drive(driver))
-				.map(|(result, driven)| {
-					driven?;
-					result
-				})
-				.boxed(),
-		)
+		answer(request, admitted, registration, Some(&lifecycle)).await
 	}
+}
+
+/// Answer an admitted SETUP and return its supervision. Only relay-owned connections
+/// have a lifecycle, which supplies their transport limits, runtime and drain.
+pub(crate) async fn answer<R: Incoming>(
+	request: R,
+	admitted: cluster::Admitted,
+	registration: Option<crate::session::Registration>,
+	lifecycle: Option<&Lifecycle>,
+) -> anyhow::Result<Supervision> {
+	let transport = lifecycle.map(|_| request.transport());
+	let cluster::Admitted {
+		lease,
+		publisher,
+		subscriber,
+		stats,
+		limits,
+		shutdown,
+		..
+	} = admitted;
+
+	// A relay publishes what its client reads and subscribes to what it publishes.
+	// Clear unadmitted directions even if the server configured default origins.
+	let request = request.with_stats(stats).with_limits(limits);
+	let request = match subscriber {
+		Some(subscriber) => request.with_publisher(subscriber),
+		None => request.without_publisher(),
+	};
+	let mut request = match publisher {
+		Some(publisher) => request.with_subscriber(publisher),
+		None => request.without_subscriber(),
+	};
+	// A grant that no longer holds is refused, so the session records why it ended.
+	let lease = match lease.preparing(request.auth(), request.requests(), request.role()) {
+		Ok(lease) => lease,
+		Err(err) => {
+			request.reject(moq_net::SessionError::from(&err)).await;
+			return Err(err.into());
+		}
+	};
+	// Open the QUIC window under the grant's caps. Embedders own their transport.
+	let request = match lifecycle {
+		Some(owner) => request.with_quic_limits(owner.cluster.quic_limits(&lease))?,
+		None => request,
+	};
+	// Count the session before SETUP OK and bound the reply by the same drain.
+	let shutdown = lifecycle.map_or(&shutdown, |owner| &owner.shutdown);
+	let serving = shutdown.serve();
+	let reply = if let Some(owner) = lifecycle {
+		// An io_uring worker needs the shared runtime to wait for expiry.
+		let shared = request.shared().cloned();
+		let shutdown = shutdown.clone();
+		tokio::select! {
+			biased;
+			_ = owner.on(shared.as_ref(), async move { shutdown.expired().await }) => None,
+			reply = request.ok() => Some(reply),
+		}
+	} else {
+		shutdown.until_deadline(request.ok()).await
+	};
+	let Some(reply) = reply else {
+		anyhow::bail!("the SETUP reply was still pending at the drain deadline");
+	};
+	let (session, driver) = reply?;
+	if let Some(transport) = transport {
+		tracing::info!(version = %session.version(), %transport, "negotiated");
+	}
+	// Joined rather than awaited in turn, for a driver that runs only when polled. A
+	// spawned driver's panic still surfaces here, so it cannot look like cancellation.
+	// Mapped, not awaited in an async block, which would hold a second copy of the
+	// session's state beside the one `supervise` holds.
+	Ok(
+		futures::future::join(supervise(session, lease, serving, registration), R::drive(driver))
+			.map(|(result, driven)| {
+				driven?;
+				result
+			})
+			.boxed(),
+	)
 }
 
 /// A started session's supervision, which runs until the session closes.
@@ -421,7 +439,7 @@ impl Lifecycle {
 	/// refusing a capped grant without one.
 	async fn admit(
 		&self,
-		request: moq_auth::Request,
+		request: &moq_auth::Request,
 		pacer: Option<auth::Pacer>,
 	) -> Result<(cluster::Admitted, Option<crate::session::Registration>), Rejection> {
 		self.span.record("session", &request.id);
@@ -435,14 +453,14 @@ impl Lifecycle {
 		if let Err(err) = &admitted
 			&& let Some(refusal) = err.refusal
 		{
-			self.cluster.shared.refusals.record(refusal);
+			self.cluster.shared.refusals.record(refusal, request);
 		}
 		admitted
 	}
 
 	async fn authorize(
 		&self,
-		request: moq_auth::Request,
+		request: &moq_auth::Request,
 		pacer: Option<auth::Pacer>,
 	) -> Result<(cluster::Admitted, Option<crate::session::Registration>), Rejection> {
 		if cluster::Cluster::is_lan_path(&request.path) {
@@ -457,7 +475,7 @@ impl Lifecycle {
 				Some(true) => {
 					tracing::info!("accepted LAN peer");
 					let lease = self.auth.admit_fixed("/", self.cluster.lan_peer_grant());
-					return Ok((self.cluster.scope_lan(lease, &request)?, None));
+					return Ok((self.cluster.scope_lan(lease, request)?, None));
 				}
 				Some(false) => {
 					return Err(Rejection {
@@ -488,7 +506,10 @@ impl Lifecycle {
 				error.refusal = None;
 				error
 			})?;
-		let registration = self.sessions.as_ref().map(|sessions| sessions.register(request));
+		let registration = self
+			.sessions
+			.as_ref()
+			.map(|sessions| sessions.register(request.clone()));
 		Ok((admitted, registration))
 	}
 }
@@ -511,6 +532,8 @@ impl Lifecycle {
 /// once the decider heard it (bounded by the auth client's request timeout). Either
 /// way, a relay shutdown drains the session with a GOAWAY instead of cutting it off,
 /// and its drain waits for this to return, past its deadline if the cleanup needs it.
+/// While either drain runs, the lease stays enforced: other credentials still narrow,
+/// expire, or close the session, and in-band AUTH requests keep being verified.
 ///
 /// The session handle is `Send + Sync` whatever transport carries it, so this
 /// runs on the shared runtime even for sessions a pinned QUIC worker drives.
@@ -529,12 +552,6 @@ pub fn supervise(
 	async move {
 		let reported = lease.reported();
 		let result = loop {
-			let nudged = async {
-				match &registration {
-					Some(registration) => registration.nudged().await,
-					None => std::future::pending().await,
-				}
-			};
 			tokio::select! {
 				// A close withdraws every in-band credential in the same step, so the lease
 				// can end with it; the close is the cause, not a revocation.
@@ -546,11 +563,12 @@ pub fn supervise(
 				ended = lease.outcome() => {
 					let why = match ended {
 						auth::Ended::Drain => {
-							// The session keeps its grant until the peer leaves or the deadline
-							// closes it, as a shutdown drain does, even past the grant's expiry.
+							// The session keeps the reconnecting credential's grant until the peer
+							// leaves or the deadline closes it, as a shutdown drain does, even past
+							// the grant's expiry.
 							tracing::info!("lease asks the session to reconnect; draining session");
-							serving.reconnect(&session).await;
-							moq_auth::lease::Reason::Reconnect
+							let drain = serving.reconnect(&session);
+							draining(&session, &mut lease, &registration, drain, moq_auth::lease::Reason::Reconnect).await
 						}
 						auth::Ended::Close(why) => {
 							tracing::info!(%why, "lease ended, closing session");
@@ -566,11 +584,12 @@ pub fn supervise(
 					// Empty URI: "reconnect to me" (the relay is restarting). The session's
 					// machine runs on its own, so the GOAWAY still reaches the wire while
 					// we wait here, and the drain deadline closes it if the peer stays.
-					serving.drain(&session).await;
-					lease.close(moq_auth::lease::Reason::Shutdown, session_bytes(&session));
+					let drain = serving.drain(&session);
+					let why = draining(&session, &mut lease, &registration, drain, moq_auth::lease::Reason::Shutdown).await;
+					lease.close(why, session_bytes(&session));
 					break Ok(());
 				}
-				() = nudged => lease.revalidate(),
+				() = nudged(&registration) => lease.revalidate(),
 			}
 		};
 		// Abort requests are executed by the driver, so observe the transport close first.
@@ -582,6 +601,48 @@ pub fn supervise(
 		// Keep `serving` and the registration until the end report finishes.
 		reported.await;
 		result
+	}
+}
+
+/// Run `drain` while the lease stays enforced: a credential that ends mid-drain is
+/// withdrawn at once, in-band AUTH keeps attaching, and a lease that stops covering the
+/// session closes it before the deadline. Returns the reason the session ended with,
+/// `drained` when the drain ran its course.
+async fn draining(
+	session: &moq_net::Session,
+	lease: &mut auth::Lease,
+	registration: &Option<crate::session::Registration>,
+	drain: impl std::future::Future<Output = ()>,
+	drained: moq_auth::lease::Reason,
+) -> moq_auth::lease::Reason {
+	tokio::pin!(drain);
+	loop {
+		tokio::select! {
+			// The drain ends first once the session closes, so the withdrawals a close
+			// causes are never mistaken for a revocation.
+			biased;
+			() = &mut drain => return drained,
+			ended = lease.outcome() => match ended {
+				// Already draining: the credential asking keeps its grant until the drain ends.
+				auth::Ended::Drain => {}
+				auth::Ended::Close(why) => {
+					tracing::info!(%why, "lease ended while draining, closing session");
+					session.abort(crate::auth::error(&why));
+					// The drain counts the session until it has left.
+					(&mut drain).await;
+					return why;
+				}
+			},
+			() = nudged(registration) => lease.revalidate(),
+		}
+	}
+}
+
+/// Resolves when a push on the internal listener asks the session to re-check its lease.
+async fn nudged(registration: &Option<crate::session::Registration>) {
+	match registration {
+		Some(registration) => registration.nudged().await,
+		None => std::future::pending().await,
 	}
 }
 

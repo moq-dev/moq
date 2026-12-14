@@ -390,6 +390,7 @@ class QueryTests(unittest.TestCase):
     def test_python_demos_follow_the_moq_wrapper_they_type_check_against(self):
         for path, checked in (
             ("py/moq-rs/moq/__init__.py", {"carla check", "voice check"}),
+            ("demo/python/python.sh", {"carla check", "voice check"}),
             ("demo/voice/moq_voice_demo/main.py", {"voice check"}),
             ("py/moq-ffi/README.md", set()),
         ):
@@ -868,10 +869,10 @@ esac
                 self.change(path)
                 calls = self.run_ci()
                 (self.repo / path).unlink()
-                self.assertEqual(any(call.startswith("gh test ") for call in calls), expected)
+                self.assertEqual(any(call.startswith("pinned quest test --tag tooling ") for call in calls), expected)
                 # The workflow lints and repository-wide policy still gate every diff.
                 self.assertIn("gh check", calls)
-        self.assertIn("gh test --all", self.run_ci("--all"))
+        self.assertIn("pinned quest test --tag tooling --all", self.run_ci("--all"))
 
     def commit_base(self, *paths):
         for path in paths:
@@ -950,6 +951,12 @@ esac
         self.commit_base("sh/rs/select.sh", "rs/moq-net/src/lib.rs")
         self.change("sh/rs/select.sh")
         self.change("rs/moq-net/src/lib.rs")
+        calls = self.run_ci()
+        base = self.git("rev-parse", "origin/main").strip()
+        self.assertIn(f"pinned quest test --tag tooling --base {base}", calls)
+        self.env["CHECK_RERUN"] = "1"
+        self.assertIn(f"pinned quest test --tag tooling --no-cache --base {base}", self.run_ci())
+        self.env["GITHUB_ACTIONS"] = "true"
         self.assertIn("just gh test sh/rs/select.sh", self.run_lints())
         self.assertIn("just gh test --all", self.run_lints("--all"))
 
@@ -1013,10 +1020,16 @@ esac
                 self.assertEqual("pinned quest check" in calls, nodes != ("swole",), calls)
                 self.assertEqual("nix flake check --print-build-logs" in calls, nodes != ("quest",), calls)
                 # swole's binary must match its Cargo.lock pin, which a tooling test checks.
-                self.assertEqual(any(call.startswith("gh test ") for call in calls), nodes != ("quest",), calls)
+                self.assertEqual(
+                    any(call.startswith("pinned quest test --tag tooling ") for call in calls),
+                    nodes != ("quest",),
+                    calls,
+                )
                 if nodes == ("swole",):
                     (self.repo / "flake.lock").write_text(json.dumps(bumped))
+                    self.env["GITHUB_ACTIONS"] = "true"
                     self.assertIn("just gh test flake.lock", self.run_lints())
+                    del self.env["GITHUB_ACTIONS"]
                     (self.repo / "flake.lock").write_text(json.dumps(lock))
         # A bump that also moves the nixpkgs moq follows from quest is a nixpkgs bump.
         bumped = json.loads(json.dumps(lock))

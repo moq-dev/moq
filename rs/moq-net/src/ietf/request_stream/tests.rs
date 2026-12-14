@@ -112,3 +112,51 @@ fn namespace_prefix_on_subscription_update_closes() {
 	assert_eq!(update.priority, Some(5));
 	assert!(update.refused.is_none());
 }
+
+#[test]
+fn deliver_finishes_with_the_message_but_cancel_never_waits_for_credit() {
+	use crate::lite::test_transport::{Log, Sent, SinkSend};
+	let waiter = kio::Waiter::noop();
+	for cancel in [false, true] {
+		let gate = kio::Producer::new(false);
+		let log = Log::default();
+		let send = crate::transport::boxed::SendStream::new(SinkSend::gated(log.clone(), gate.consume()));
+		let mut writer = Writer::new(send, Version::Draft22);
+		writer.buffer_raw(b"last");
+		if cancel {
+			assert!(matches!(
+				writer.closing(),
+				Err(Error::Stream(crate::StreamError::Cancel))
+			));
+			assert!(log.offers.lock().unwrap().is_empty());
+			assert_eq!(log.resets().len(), 1);
+		} else {
+			let mut deliver = Deliver::new();
+			assert!(deliver.poll(&waiter, &mut writer).is_pending());
+			*gate.write().ok().unwrap() = true;
+			assert!(matches!(deliver.poll(&waiter, &mut writer), Poll::Ready(Ok(()))));
+			drop(writer);
+			assert_eq!(log.trail(), [(0, Sent::Write(b"last".to_vec())), (0, Sent::Finish)]);
+			assert_eq!(*log.offers.lock().unwrap(), [(4, true), (4, true)]);
+		}
+	}
+}
+
+#[test]
+fn header_only_progress_parks_without_advancing_payload() {
+	use crate::lite::test_transport::{Log, SinkSend};
+	let budget = kio::Producer::new(1);
+	let log = Log::default();
+	let mut writer = Writer::new(SinkSend::stepped(log.clone(), budget.consume()), Version::Draft22);
+	writer.buffer_raw(b"head");
+	let mut payload = &b"body"[..];
+	let waiter = kio::Waiter::noop();
+	assert!(writer.poll_write(&waiter, &mut payload).is_pending());
+	assert_eq!(writer.written(), 4);
+	assert_eq!(payload, b"body");
+	*budget.write().ok().unwrap() = 2;
+	assert!(matches!(writer.poll_write(&waiter, &mut payload), Poll::Ready(Ok(4))));
+	assert!(payload.is_empty());
+	assert_eq!(writer.written(), 8);
+	assert_eq!(*log.writes.lock().unwrap(), b"headbody");
+}

@@ -17,6 +17,10 @@ use super::track::Hole;
 /// settles costs what the cache would hold, never more.
 pub(super) const RUN_OVERHEAD: u64 = 2 * size_of::<(Range<u64>, Pending)>() as u64;
 
+/// Runs a reporting reader's record holds before it folds what can never change without a
+/// debt, so an unpressed pool still bounds a long-lived reader.
+const FOLD_RUNS: u64 = 64;
+
 /// One reader's record of every key it settled, as runs.
 #[derive(Default)]
 pub(crate) struct Record {
@@ -34,8 +38,8 @@ pub(crate) struct Record {
 	pub(super) pending: RangeMap<u64, Pending>,
 	/// Every key already reported, with how.
 	pub(super) reported: RangeMap<u64, Report>,
-	/// Everything below was settled for good and folded away under pool pressure: handed
-	/// out, or reported final, so none is handed out or reported again.
+	/// Everything below was settled for good and folded away, under pool pressure or past
+	/// [`FOLD_RUNS`]: handed out, or reported final, so none is handed out or reported again.
 	floor: u64,
 	/// What the runs above the floor bill to the track's account, opened on the first run.
 	bill: Option<cache::Reader>,
@@ -47,6 +51,9 @@ pub(crate) struct Record {
 	/// Run count at which a non-reporting reader next attempts skip compaction (doubles when
 	/// nothing compacts so unskipped sparse feeds pay O(1) amortized work).
 	compact_at: usize,
+	/// Run count at which a reporting reader next folds what can never change without a debt
+	/// (twice what the last such fold left, so a record that cannot fold pays O(1) amortized).
+	fold_at: u64,
 }
 
 /// A run a reader has yet to report, and whether it was copied from the track's runs, which a
@@ -186,6 +193,9 @@ pub(super) struct Standing<'a> {
 	/// while a live join waits or a start is still being looked up, when no gap can be known
 	/// to lie outside them.
 	pub ranges: Option<std::borrow::Cow<'a, Cover>>,
+	/// Whether the reader reports what it gives up to its wire, as a drop poll does: a run
+	/// given up beside the record is then settled only once reported, never by a debt.
+	pub reports: bool,
 }
 
 /// One past the declared skip run holding `key`, if `key` was declared skipped.
@@ -206,6 +216,15 @@ pub(super) trait Beside {
 	fn given_up_end(&self, key: u64) -> Option<u64>;
 	/// The lowest key from `key` on that it gave up, or still asks or awaits a fill for.
 	fn next_held(&self, key: u64) -> Option<u64>;
+	/// The lowest key from `key` on that a wider budget or range could still ask a fill for
+	/// again: what [`Self::next_held`] finds, less what it gave up for good.
+	fn next_open(&self, key: u64) -> Option<u64> {
+		self.next_held(key)
+	}
+	/// One past the run holding `key` that [`Self::next_open`] finds, when it knows it.
+	fn open_end(&self, key: u64) -> Option<u64> {
+		self.given_up_end(key)
+	}
 	/// Forget every run within `folded`, which the record folded as settled or forgot.
 	fn forget(&mut self, folded: std::ops::Range<u64>);
 }
@@ -253,6 +272,10 @@ enum Fold {
 	/// ranges that start below `below`, so a stale skip stays for a wider budget to offer
 	/// again. What it passes is forgotten, not settled.
 	Retire { below: u64 },
+	/// Without a debt, past [`FOLD_RUNS`]: only groups handed out and final reports, stopping
+	/// before any key a wider budget or range could still offer again (see
+	/// [`Record::reofferable`]), so folding loses nothing the record would otherwise owe.
+	Immutable,
 }
 
 /// What a record bills, and the debt its track left to its readers.
@@ -276,6 +299,7 @@ impl Record {
 	/// Bill this record to `account`, opened on its first run. Once the reader's ranges
 	/// moved, retire the gaps they left behind (see [`Self::retire`]); under a debt the track
 	/// left its readers, pay what it can by folding what it settled for good into its floor.
+	/// Without one, past [`FOLD_RUNS`], fold only what can never change (see [`Fold::Immutable`]).
 	///
 	/// A record is its reader's owed gaps, not cached media, so it never ends its reader:
 	/// what is left after both is owed for a moment, a drop not reported yet or a miss still
@@ -328,7 +352,8 @@ impl Record {
 		};
 		let full_compact = non_reporting && self.delivered.runs() >= threshold;
 		let tail_candidate = non_reporting && !full_compact && reader.handed.is_some() && self.delivered.runs() >= 2;
-		if !owed && !moved && !full_compact && !tail_candidate {
+		let immutable = !owed && !self.reported.is_empty() && self.runs() >= self.fold_at.max(FOLD_RUNS);
+		if !owed && !moved && !full_compact && !tail_candidate && !immutable {
 			return;
 		}
 		let mut folded = Vec::new();
@@ -336,7 +361,10 @@ impl Record {
 			folded.extend(self.retire(&reader, &*beside));
 		}
 		if owed {
-			folded.extend(self.fold(&reader, &*beside));
+			folded.extend(self.fold(&reader, &*beside, Fold::Debt));
+		} else if immutable {
+			folded.extend(self.fold(&reader, &*beside, Fold::Immutable));
+			self.fold_at = self.runs().saturating_mul(2);
 		}
 		if (full_compact || tail_candidate)
 			&& self.reported.is_empty()
@@ -362,6 +390,8 @@ impl Record {
 		for folded in folded {
 			beside.forget(folded);
 		}
+		// Whatever shrank the record, the next debt-free fold waits for twice what is left.
+		self.fold_at = self.fold_at.min(self.runs().saturating_mul(2));
 		let bytes = (self.runs() + beside.runs()) * RUN_OVERHEAD;
 		self.bill.as_mut().expect("opened above").set(bytes);
 	}
@@ -382,14 +412,15 @@ impl Record {
 	/// the same identity makes harmless.
 	///
 	/// Only a stretch through a retired gap is forgotten, and stale skips stop one: without a
-	/// debt, the record otherwise stays as it was, and a wider budget still offers a stale skip
-	/// again. Returns the runs it forgot.
+	/// debt, only what can never change folds (see [`Fold::Immutable`]), and a wider budget
+	/// still offers a stale skip again. Returns the runs it forgot.
 	fn retire(&mut self, reader: &Standing<'_>, beside: &dyn Beside) -> Vec<std::ops::Range<u64>> {
 		let Some(ranges) = reader.ranges.as_deref() else {
 			return Vec::new();
 		};
 		let gaps = self.walk(reader, beside, u64::MAX, false).gaps;
-		let excess = gaps.len().saturating_sub(ranges.runs(0).count());
+		// Once each gap has a run to pay for it, the remaining runs cannot change the decision.
+		let excess = gaps.len().saturating_sub(ranges.runs(0).take(gaps.len()).count());
 		match excess {
 			0 => Vec::new(),
 			excess => {
@@ -461,9 +492,9 @@ impl Record {
 
 	/// Raise the floor over the final prefix: each run from it up to the lowest one that is
 	/// not final. Final are the groups handed out, every report, and this reader's own
-	/// verdicts: its stale skips and what `beside` gave up, which a wider budget would offer
-	/// again only while they were held. Not final are the runs given up and not reported yet,
-	/// and the keys nothing settled.
+	/// verdicts. What `beside` gave up counts only for readers without a drop poll. A
+	/// reporting reader must report it first. An unreported gap stops this stretch,
+	/// but the walk continues at the next settled key.
 	///
 	/// A reader that started above its floor, as at a sparse-key track's live edge or its
 	/// oldest group, never settles the keys below its start, so each final stretch from its
@@ -472,8 +503,52 @@ impl Record {
 	/// should a group arrive there or its ranges widen. Folding past each key still owed, as a
 	/// miss its fills have yet to answer, bounds what is left by those keys, which the reader's
 	/// ask allowance bounds in turn. Returns the runs it folded, below the floor and above.
-	fn fold(&mut self, reader: &Standing<'_>, beside: &dyn Beside) -> Vec<std::ops::Range<u64>> {
+	///
+	/// [`Fold::Immutable`] folds the same way without a debt, but only across what can never
+	/// change: it keeps the runs copied from the track's drop set, and stops at each key a
+	/// wider budget or range could still offer again.
+	fn fold(&mut self, reader: &Standing<'_>, beside: &dyn Beside, fold: Fold) -> Vec<std::ops::Range<u64>> {
 		let mut folded = Vec::new();
+		if fold == Fold::Debt {
+			self.forget_owed(&mut folded);
+		}
+		let floor = self.final_end(self.floor, reader, beside, fold).end;
+		if floor > self.floor {
+			self.raise(floor);
+			folded.push(0..floor);
+		}
+		let start_at = self.next_after_stretch(self.floor, self.floor);
+		let mut from =
+			Some(reader.from.max(self.lowest_settled(start_at).unwrap_or(0))).filter(|from| *from > self.floor);
+		while let Some(start) = from {
+			// Folded, a stretch costs two runs: only one spanning more is worth it.
+			let stretch = self.final_end(start, reader, beside, fold);
+			if stretch.runs > 2 {
+				self.settle_stretch(start..stretch.end);
+				folded.push(start..stretch.end);
+			}
+			let mut next = self.next_after_stretch(start, stretch.end);
+			// Step over a whole run this fold keeps, never one key at a time.
+			if fold == Fold::Immutable && stretch.end == start {
+				next = next.max(self.reofferable_end(start, beside));
+			}
+			from = [
+				self.delivered.next_settled_from(next),
+				self.reported
+					.overlapping(&(next..u64::MAX))
+					.next()
+					.map(|(run, _)| run.start.max(next)),
+			]
+			.into_iter()
+			.flatten()
+			.min();
+		}
+		folded
+	}
+
+	/// Under a debt, forget what the record holds only until it is told or offered again: the
+	/// runs copied from the track's drop set, and stale write-offs the budget already closed.
+	fn forget_owed(&mut self, folded: &mut Vec<Range<u64>>) {
 		// The runs copied from the track's drop set go first: the next scan folds in again
 		// whatever the track still holds.
 		let received: Vec<_> = self
@@ -522,34 +597,6 @@ impl Record {
 				folded.push(at..span.end);
 			}
 		}
-		let floor = self.final_end(self.floor, reader, beside, Fold::Debt).end;
-		if floor > self.floor {
-			self.raise(floor);
-			folded.push(0..floor);
-		}
-		let start_at = self.next_after_stretch(self.floor, self.floor);
-		let mut from =
-			Some(reader.from.max(self.lowest_settled(start_at).unwrap_or(0))).filter(|from| *from > self.floor);
-		while let Some(start) = from {
-			// Folded, a stretch costs two runs: only one spanning more is worth it.
-			let stretch = self.final_end(start, reader, beside, Fold::Debt);
-			if stretch.runs > 2 {
-				self.settle_stretch(start..stretch.end);
-				folded.push(start..stretch.end);
-			}
-			let next = self.next_after_stretch(start, stretch.end);
-			from = [
-				self.delivered.next_settled_from(next),
-				self.reported
-					.overlapping(&(next..u64::MAX))
-					.next()
-					.map(|(run, _)| run.start.max(next)),
-			]
-			.into_iter()
-			.flatten()
-			.min();
-		}
-		folded
 	}
 
 	/// Bridge a single newly formed gap between two delivered runs above `0` if every key in
@@ -705,10 +752,19 @@ impl Record {
 		loop {
 			let (next, step) = match self.reported.get_key_value(&end) {
 				Some((run, Report::Final)) => {
+					// Without a debt, a final report holding a key still offered again folds
+					// only up to it.
+					let stop = match fold {
+						Fold::Immutable => self.reofferable(end..run.end, beside),
+						_ => None,
+					};
+					if stop == Some(end) {
+						break;
+					}
 					// Count distinct runs overlapping this reported run up to the folding
 					// threshold, so what one coalesced `Report::Final` run holds inside, such as
 					// groups served between drops or a verdict per group, compacts under debt.
-					let span = end..run.end;
+					let span = end..stop.unwrap_or(run.end);
 					let mut extra = self.delivered.count_runs_in(span.clone(), 2);
 					if fold == Fold::Debt {
 						extra += self.written_off.overlapping(&span).take(2 - extra).count();
@@ -721,7 +777,7 @@ impl Record {
 							Some((start, beside.given_up_end(start)))
 						});
 					}
-					(run.end, 1 + extra)
+					(span.end, 1 + extra)
 				}
 				Some((_, Report::Withdrawable)) => break,
 				None if self.pending.contains_key(&end) => break,
@@ -731,9 +787,11 @@ impl Record {
 							self.delivered.settled_run_end(end),
 							self.written_off.get(&end).map(|run| run.end),
 							self.skipped.run_end(end),
-							beside.given_up_end(end),
+							// Its wire would never hear of one the drop poll has yet to report.
+							beside.given_up_end(end).filter(|_| !reader.reports),
 						],
 						Fold::Retire { .. } => [self.delivered.run_end(end), None, None, None],
+						Fold::Immutable => [self.delivered.settled_run_end(end), None, None, None],
 					};
 					let Some(run_end) = local.into_iter().flatten().max() else {
 						let Fold::Retire { below } = fold else {
@@ -748,6 +806,13 @@ impl Record {
 							}
 							None => break,
 						}
+					};
+					let run_end = match fold {
+						Fold::Immutable => match self.reofferable(end..run_end, beside) {
+							Some(stop) if stop == end => break,
+							stop => stop.unwrap_or(run_end),
+						},
+						_ => run_end,
 					};
 					// A report or a run given up inside it is judged on its own.
 					let span = end..run_end;
@@ -777,6 +842,51 @@ impl Record {
 			runs += step;
 		}
 		Stretch { end, runs, gaps }
+	}
+}
+
+/// What only a debt may fold, as a wider budget or range could still offer it again.
+impl Record {
+	/// The lowest key in `span` a wider budget or range could still offer again: a stale skip
+	/// or write-off, a run given up and not reported yet, a key a fold counted as handed out
+	/// while no range held it, or a miss `beside` still asks or judged stale.
+	fn reofferable(&self, span: Range<u64>, beside: &dyn Beside) -> Option<u64> {
+		let from = span.start;
+		[
+			self.skipped.next_from(from),
+			self.written_off
+				.overlapping(&(from..u64::MAX))
+				.next()
+				.map(|run| run.start.max(from)),
+			self.pending
+				.overlapping(&(from..u64::MAX))
+				.next()
+				.map(|(run, _)| run.start.max(from)),
+			self.delivered.next_unjudged(from).map(|run| run.start),
+			beside.next_open(from),
+		]
+		.into_iter()
+		.flatten()
+		.filter(|key| *key < span.end)
+		.min()
+	}
+
+	/// One past the run [`Self::reofferable`] found at `key`, or the next key when that run's
+	/// end is unknown, as a miss still asked.
+	fn reofferable_end(&self, key: u64, beside: &dyn Beside) -> u64 {
+		[
+			self.skipped.run_end(key),
+			self.written_off.get(&key).map(|run| run.end),
+			self.pending.get_key_value(&key).map(|(run, _)| run.end),
+			self.delivered
+				.next_unjudged(key)
+				.filter(|run| run.start == key)
+				.map(|run| run.end),
+			beside.open_end(key),
+		]
+		.into_iter()
+		.flatten()
+		.fold(key.saturating_add(1), u64::max)
 	}
 }
 

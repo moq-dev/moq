@@ -25,7 +25,7 @@ pub use kuic_sock::{
 };
 
 use super::driver::{
-	Slot,
+	Payload, Slot,
 	endpoint::{AsyncUdpSocket, Endpoint},
 };
 
@@ -188,7 +188,7 @@ impl WebRtc {
 			destination,
 			..*transmit
 		};
-		socket.slot.poll_send(&transmit, &mut waiter.context())
+		socket.slot.poll_send(&transmit, Payload::Data, &mut waiter.context())
 	}
 
 	/// Route every datagram from `remote` to this feed, whatever its first byte,

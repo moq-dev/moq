@@ -307,4 +307,4 @@ jobs:
           name: ts-failure
           path: ${{ runner.temp }}/moq-test-runs
           retention-days: 7
-          if-no-files-found: error
+          if-no-files-found: ignore

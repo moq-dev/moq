@@ -219,8 +219,11 @@ summarize_load() {
     local output=$2
     local workload=$3
 
-    # Loss is lifetime: the groups the ordered reads skipped or lost, over those they reached.
+    # Split confirmed loss at the throughput boundary, keeping lifetime loss for comparison.
     jq -s --arg workload "$workload" --arg transport "$TRANSPORT" '
+		def loss($lost; $expected):
+			{groups_lost: $lost, groups_expected: $expected,
+			 loss_pct: (if $expected == 0 then 0 else $lost * 100 / $expected end)};
 		if length < 2 then error("load benchmark produced fewer than two samples") else . end
 		| .[-1] as $last
 		| ($last.timestamp_ms - 5000) as $floor
@@ -241,6 +244,10 @@ summarize_load() {
 			throughput_window_start_ms: $first.timestamp_ms,
 			throughput_window_end_ms: $last.timestamp_ms,
 			latency_scope: "cumulative lifetime",
+			groups_recovered: ($last.groups_recovered // 0),
+			messages: ($last.messages // 0),
+			ramp: loss($first.groups_lost; $first.groups_expected),
+			steady: loss($last.groups_lost - $first.groups_lost; $last.groups_expected - $first.groups_expected),
 			loss_scope: "cumulative lifetime",
 			send_mbps: (($last.bytes_sent - $first.bytes_sent) * 8 / $seconds / 1000000),
 			recv_mbps: (($last.bytes_recv - $first.bytes_recv) * 8 / $seconds / 1000000),
@@ -278,6 +285,11 @@ run_workload() {
     local summary=$directory/summary.json
     local config=$ROOT/bench/workloads/$workload.toml
 
+    if [[ $workload =~ ^churn-([0-9]+)-([0-9]+)$ ]]; then
+        local publishers=${BASH_REMATCH[1]} subscribers=${BASH_REMATCH[2]}
+        config=$ROOT/bench/workloads/churn.toml
+        overrides+=(--publishers "$publishers" --connections "$((publishers + subscribers))")
+    fi
     if [[ ! -f $config ]]; then
         printf 'unknown relay workload: %s\n' "$workload" >&2
         return 1
