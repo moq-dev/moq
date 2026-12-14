@@ -6197,6 +6197,61 @@ async fn the_session_end_closes_its_sources_before_its_subscriptions() {
 	drop(route);
 }
 
+/// A group reader outlives the subscription that delivered it. Dropping the driver
+/// must still end its copy, even though the subscription map no longer owns it.
+#[kio::test]
+async fn dropping_the_driver_ends_an_unsubscribed_copy() {
+	for reason in [None, Some(crate::SessionError::Unauthorized)] {
+		let waiter = kio::Waiter::noop();
+		let open = kio::Producer::new(true);
+		let session = SinkSession::gated_bi(open.consume());
+		let (mut source, _consumer, _route) = listed_source(session, crate::auth::Link::new(false), Default::default());
+		let subscriber = source.subscriber.clone();
+		let mut driver = SubscriberDriver::new(subscriber.clone(), Vec::new(), false, route_stream::Publish::idle());
+		let serve = TrackServe {
+			validity: Default::default(),
+			route: None,
+			source: None,
+			subscriber: subscriber.clone(),
+			path: Path::from_static("room"),
+			identity: None,
+			node: None,
+			name: "video".into(),
+			meta: false,
+		};
+		let broadcast = crate::broadcast::Info::new().produce();
+		let mut serving = ServeLoop::new(&serve, broadcast.reserve_track("video").unwrap(), Default::default());
+		let mut subscription = serving
+			.serving
+			.subscribe(Subscription::default().with_ranges([track::Range::groups(0..)]));
+		assert!(serving.poll(&serve, &waiter).is_pending());
+		assert_eq!(subscriber.subscribes.lock().len(), 1);
+		let _group = serving.serving.append_next().unwrap();
+		let mut reader = subscription.assert_group();
+		drop(subscription);
+		assert!(serving.poll(&serve, &waiter).is_pending());
+		assert!(subscriber.subscribes.lock().is_empty());
+		source.tracks.push(TrackServeRun {
+			gate: serve.gate(),
+			serve,
+			state: TrackRunState::Serve(serving),
+			datagrams: None,
+			finished: None,
+		});
+		driver.sources.push(source);
+		if let Some(reason) = &reason {
+			driver.abort(&Error::Session(reason.clone()));
+		}
+		drop(driver);
+		let end = reader.poll_read_frame(&waiter);
+		let expected = reason.unwrap_or(crate::SessionError::Cancel);
+		assert!(
+			matches!(&end, Poll::Ready(Err(Error::Session(err))) if *err == expected),
+			"{end:?}"
+		);
+	}
+}
+
 /// A lite-07 source of `room` over `session`, a consumer to list it through, and the
 /// route that keeps it served.
 fn listed_source(

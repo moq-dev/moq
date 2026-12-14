@@ -1459,7 +1459,7 @@ impl Drop for SubscriberDriver {
 		self.close_direct();
 		// `abort` already recorded a session error when the driver failed. A driver
 		// dropped without that still has to name an end before its setup machines drop.
-		self.subscriber.note_end(&Error::Stream(crate::StreamError::Cancel));
+		self.subscriber.note_end(&Error::Session(crate::SessionError::Cancel));
 		// The route stream disconnects before `cleanup` aborts what is still subscribed, so
 		// the routes through this session have left the route layer by the time a reader
 		// sees its copy fail, and a front fails over rather than ending.
@@ -6372,6 +6372,19 @@ impl TrackServeRun {
 
 impl Drop for TrackServeRun {
 	fn drop(&mut self) {
+		// The last unsubscribe removes the map entry before the copy's last reader
+		// leaves. End that copy too, after SubscriptionCleanup has settled active tails.
+		let copy = match &self.state {
+			TrackRunState::Serve(run) => Some(&run.serving),
+			_ => self.finished.as_ref().and_then(|run| run.serving.as_ref()),
+		};
+		if let Some(copy) = copy {
+			let end = self.serve.subscriber.ended.lock().clone();
+			if let Some(err) = end {
+				let _ = copy.clone().abort(err);
+			}
+			return;
+		}
 		// Still waiting on TRACK_INFO: the request has no copy for the driver's abort to
 		// end. Reject with the session's error.
 		let TrackRunState::Info {
