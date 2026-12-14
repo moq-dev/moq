@@ -492,6 +492,23 @@ fn reset_stream_at_delivers_the_prefix() {
 	assert_eq!(recv.received_reset(), Err(recv::Error::Closed));
 }
 
+#[test]
+fn plain_reset_at_skips_the_queued_prefix() {
+	let mut pair = Pair::new(config(Version::QMux01));
+	let id = pair.client.streams().open(Dir::Uni, send::Options::default()).unwrap();
+	let mut stream = pair.client.send_stream(id);
+	stream.write(&mut &b"header"[..]).unwrap();
+	stream.reset_at(stream.offset(), VarInt::from_u32(9)).unwrap();
+
+	let mut record = pair.client.transmit(pair.now).unwrap();
+	let Some(wire::Frame::Quic(frame::Frame::ResetStream(reset))) = wire::next_frame(&mut record).unwrap() else {
+		panic!("expected RESET_STREAM before any data");
+	};
+	assert_eq!(reset.reliable_size, None);
+	assert_eq!(reset.final_offset, VarInt::from_u32(6));
+	assert_eq!(pair.client.streams().send_streams(), 0);
+}
+
 /// On an ordered transport a RESET_STREAM_AT follows the data below its Reliable Size, or the
 /// peer would read a Reliable Size ahead of the bytes it promises, which some peers reject
 #[test]
