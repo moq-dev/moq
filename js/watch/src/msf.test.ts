@@ -374,7 +374,7 @@ test("a mounted draft catalog resolves explicit namespaces from the connection r
 		root.audio?.renditions.audio?.broadcast,
 	]) {
 		if (!reference) throw new Error("missing broadcast reference");
-		expect(Path.resolve(mounted, reference)).toBe(namespace);
+		expect(Path.resolve(mounted, reference)).toBe(Path.from(namespace));
 	}
 });
 
