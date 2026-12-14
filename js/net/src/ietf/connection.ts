@@ -250,9 +250,8 @@ export class Connection implements Session {
 		});
 		registerWire(this, {
 			consume: (path) => this.#subscriber.consume(path),
-			// The drafts refuse overlapping SUBSCRIBE_NAMESPACEs (PREFIX_OVERLAP). A peer that
-			// declared MoQ Solicit is ours and holds both; any other may enforce it.
-			exclusive: solicit === undefined,
+			// SOLICIT only governs unsolicited advertisements.
+			exclusive: true,
 			leave: () => {
 				if (this.#phase.kind !== "open") return;
 				this.#phase = { kind: "leaving" };

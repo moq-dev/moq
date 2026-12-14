@@ -170,7 +170,7 @@ pub(crate) fn own_properties(group_gap: Option<u64>, tie: Option<u64>, version: 
 			value: Value::Int(gap),
 		});
 	}
-	if let Some(tie) = tie {
+	if let Some(tie) = tie.filter(|&tie| tie > 0) {
 		values.push(Property {
 			id: TIMESTAMP_TIE,
 			value: Value::Int(tie),

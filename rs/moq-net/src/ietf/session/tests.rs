@@ -360,31 +360,33 @@ async fn a_client_asks_only_about_what_is_watched() {
 	}
 }
 
-/// Each request has a stream of its own, so at a foreign peer the broader one waits for
+/// Each request has a stream of its own, so even with SOLICIT the broader one waits for
 /// the peer to close the narrower one's, which ends with a FIN on draft-18 and a
 /// reset on draft-22: a peer that never closes it never sees the two overlap.
 #[kio::test]
 async fn a_broader_watch_waits_for_the_narrower_to_leave_the_wire() {
-	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
-		let subscribe = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
-		let _front = watch(&subscribe, "cam/front");
-		let (log, _driver) = client(version, subscribe.clone(), None).await;
-		assert!(sent(&log, b"front").await, "{version:?}");
-		let opened = log.bi_opens();
+	for solicit in [None, Some(false), Some(true)] {
+		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
+			let subscribe = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+			let _front = watch(&subscribe, "cam/front");
+			let (log, _driver) = client(version, subscribe.clone(), solicit).await;
+			assert!(sent(&log, b"front").await, "{version:?}");
+			let opened = log.bi_opens();
 
-		let _cam = watch(&subscribe, "cam");
-		for _ in 0..ANNOUNCE_TURNS {
-			kio::clock::sleep(std::time::Duration::from_millis(1)).await;
-		}
-		assert_eq!(log.bi_opens(), opened, "{version:?} overlapped the narrower request");
-		let ended = log.trail().into_iter().any(|(_, sent)| match sent {
-			crate::lite::test_transport::Sent::Finish => super::super::request_stream::fin_cancels(version),
-			crate::lite::test_transport::Sent::Reset(_) | crate::lite::test_transport::Sent::ResetAt { .. } => {
-				!super::super::request_stream::fin_cancels(version)
+			let _cam = watch(&subscribe, "cam");
+			for _ in 0..ANNOUNCE_TURNS {
+				kio::clock::sleep(std::time::Duration::from_millis(1)).await;
 			}
-			crate::lite::test_transport::Sent::Write(_) => false,
-		});
-		assert!(ended, "{version:?} did not end the narrower request: {:?}", log.trail());
+			assert_eq!(log.bi_opens(), opened, "{version:?} overlapped the narrower request");
+			let ended = log.trail().into_iter().any(|(_, sent)| match sent {
+				crate::lite::test_transport::Sent::Finish => super::super::request_stream::fin_cancels(version),
+				crate::lite::test_transport::Sent::Reset(_) | crate::lite::test_transport::Sent::ResetAt { .. } => {
+					!super::super::request_stream::fin_cancels(version)
+				}
+				crate::lite::test_transport::Sent::Write(_) => false,
+			});
+			assert!(ended, "{version:?} did not end the narrower request: {:?}", log.trail());
+		}
 	}
 }
 
@@ -414,29 +416,6 @@ async fn a_request_ended_before_it_opened_does_not_block_the_broader_one() {
 		assert!(sent(&log, b"cam").await, "{version:?} never asked the broader prefix");
 		assert_eq!(log.bi_opens(), opened + 1, "{version:?} opened the replaced request");
 		assert!(!sent(&log, b"front").await, "{version:?} sent the replaced request");
-	}
-}
-
-/// A peer that declared MoQ Solicit is ours and holds overlapping requests, so a broader
-/// watch leaves the narrower request open, as on moq-lite: neither takes the other's
-/// routes over before it has synced.
-#[kio::test]
-async fn a_broader_watch_keeps_the_narrower_open_at_our_peer() {
-	for version in [Version::Draft18] {
-		let subscribe = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
-		let _front = watch(&subscribe, "cam/front");
-		let (log, _driver) = client(version, subscribe.clone(), Some(true)).await;
-		let asked = subscribe_namespace(version, "cam/front", RequestId(0)).await;
-		assert!(sent(&log, &asked).await, "{version:?}");
-
-		let _cam = watch(&subscribe, "cam");
-		let broader = subscribe_namespace(version, "cam", RequestId(2)).await;
-		assert!(sent(&log, &broader).await, "{version:?} never asked the broader prefix");
-		let ended = log
-			.trail()
-			.iter()
-			.any(|(_, sent)| !matches!(sent, crate::lite::test_transport::Sent::Write(_)));
-		assert!(!ended, "{version:?} ended the narrower request: {:?}", log.trail());
 	}
 }
 

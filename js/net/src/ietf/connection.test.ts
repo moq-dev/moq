@@ -237,6 +237,25 @@ for (const [version, alpn] of [
 	});
 }
 
+test("SOLICIT does not authorize overlapping namespace requests", async () => {
+	const version = Version.DRAFT_18;
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const control = await Stream.open(pair.server, { version });
+	const connection = new Connection({
+		url: new URL("https://example.com"),
+		quic: pair.server,
+		control,
+		version,
+		client: false,
+		solicit: true,
+	});
+	try {
+		expect(wireOf(connection).exclusive).toBe(true);
+	} finally {
+		connection.abort();
+	}
+});
+
 /** A SUBSCRIBE_NAMESPACE always asks for namespaces, so it gets the ones we publish. */
 test("SUBSCRIBE_NAMESPACE gets the published namespaces", async () => {
 	const version = Version.DRAFT_18;
