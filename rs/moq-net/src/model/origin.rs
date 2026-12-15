@@ -2170,6 +2170,9 @@ impl WeakEntry for RemoteFront {
 
 /// One registered announce cursor: which prefixes it may see, how prefixes are
 /// re-rooted, and the per-cursor delivery buffer.
+/// How many route entries a cursor keeps [`TableCursor::shares`] for before it starts over.
+const SHARES_KEPT: usize = 4096;
+
 struct TableCursor {
 	/// The prefix stripped from every delivered path.
 	root: Path,
@@ -2198,6 +2201,11 @@ struct TableCursor {
 	/// The exact paths the cursor is limited to, in the space it reads: a route beneath them
 	/// is not this cursor's to present unless it is one of them.
 	exact: Exact,
+	/// What [`Self::shares`] found for each route entry with exact paths, by entry id: neither
+	/// the cursor's scope nor an entry's paths, prefix or exclusions change once made, so a
+	/// route change asks each entry once, however long both lists are. Cleared when it holds
+	/// [`SHARES_KEPT`] ids, so the ids of entries that left never pile up.
+	shared: std::cell::RefCell<HashMap<u64, bool>>,
 	/// For a cursor reading through a mount: the mount, which must be able to name what
 	/// it presents.
 	mount: Option<Mount>,
@@ -2273,6 +2281,23 @@ impl TableCursor {
 	/// for a cursor without exact paths, the run beneath each of its prefixes: it never walks
 	/// the claim's paths past the first one the cursor may ask for and the producer serves.
 	fn shares(&self, entry: &RouteEntry) -> bool {
+		if entry.exact.is_whole() {
+			return true;
+		}
+		if let Some(&shares) = self.shared.borrow().get(&entry.id) {
+			return shares;
+		}
+		let shares = self.serves_any(entry);
+		let mut shared = self.shared.borrow_mut();
+		if shared.len() >= SHARES_KEPT {
+			shared.clear();
+		}
+		shared.insert(entry.id, shares);
+		shares
+	}
+
+	/// [`Self::shares`], worked out.
+	fn serves_any(&self, entry: &RouteEntry) -> bool {
 		let Some(only) = entry.exact.paths() else {
 			return true;
 		};
@@ -9763,6 +9788,7 @@ impl Consumer {
 				under,
 				holes,
 				exact,
+				shared: Default::default(),
 				mount: mount.cloned(),
 				interested: self.interested,
 				current: HashMap::new(),

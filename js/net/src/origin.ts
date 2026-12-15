@@ -139,8 +139,23 @@ class Scope {
 	 * `TableCursor::shares`.
 	 */
 	shares(from: Path.Valid, only: Exactly | undefined): boolean {
-		return !only || only.some(from, (path) => this.matches(path));
+		if (!only) return true;
+		// Neither scope changes once made, so each row is worked out once, not on every route change.
+		let known = this.#shared.get(only);
+		if (!known) {
+			known = new Map();
+			this.#shared.set(only, known);
+		}
+		let shares = known.get(from);
+		if (shares === undefined) {
+			shares = only.some(from, (path) => this.matches(path));
+			known.set(from, shares);
+		}
+		return shares;
 	}
+
+	/** What {@link shares} found, by the advertising handle's limit and then the row. */
+	#shared = new WeakMap<Exactly, Map<Path.Valid, boolean>>();
 
 	matches(path: Path.Valid): boolean {
 		return (this.allowed?.matches(path) ?? true) && this.admits(path);
