@@ -45,6 +45,10 @@ pub enum Error {
 	#[error("{0}")]
 	TimestampRewind(#[from] crate::container::TimestampRewind),
 
+	/// A presentation window is invalid or set after recording started.
+	#[error("invalid MP4 presentation window: {0}")]
+	InvalidWindow(&'static str),
+
 	/// A timestamp calculation overflowed.
 	#[error("timestamp overflow")]
 	TimestampOverflow(#[from] moq_net::TimeOverflow),
