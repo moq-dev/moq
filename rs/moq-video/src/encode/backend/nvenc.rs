@@ -138,10 +138,8 @@ pub(crate) struct Nvenc {
 	codec: Codec,
 	size: crate::Size,
 	converter: Option<cuda::Converter>,
-	/// Whether CUDA frames are scaled into the target here: only for a resizing
-	/// encoder on a driver that loads the resize kernels, so one that refuses
-	/// them keeps `Frame::resize`'s CPU fallback.
-	scales: bool,
+	/// Only CUDA input needs a resize capability check. Probes feed exact-size CPU frames.
+	scaler: cuda::Scaler,
 	ready: VecDeque<Encoded>,
 }
 
@@ -342,7 +340,7 @@ impl Nvenc {
 				.input
 				.map(|_| cuda::Converter::new(cuda.ordinal(), config.resolved_color(), NonZeroUsize::new(8).unwrap()))
 				.transpose()?,
-			scales: config.resize.is_some() && cuda::scales(&cuda),
+			scaler: cuda::Scaler::default(),
 			target: None,
 			input: None,
 			output: None,
@@ -516,7 +514,7 @@ impl Backend for Nvenc {
 	}
 
 	fn scales(&self, surface: &Surface) -> bool {
-		self.scales && matches!(surface, Surface::Cuda(_))
+		matches!(surface, Surface::Cuda(frame) if frame.size() != self.size) && self.scaler.available(&self.cuda)
 	}
 
 	fn name(&self) -> &'static str {
