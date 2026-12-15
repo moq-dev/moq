@@ -245,6 +245,7 @@ type VideoSchema = {
 type VideoDecoderConfigExtensions = {
   "displayAspectWidth": number | undefined,
   "displayAspectHeight": number | undefined,
+  "framerate": number | undefined,
   "preference": number | undefined,
   "reorder": number | undefined,
   "color": Color | undefined,
@@ -258,6 +259,7 @@ Each rendition extends {{webcodecs}} `VideoDecoderConfig` with {{common}} and `V
 
 - `display`: target render size in pixels (separate from decoder identity).
 - `displayAspectWidth` / `displayAspectHeight`: whole-picture display aspect ratio (not sample aspect ratio; omitted for square pixels). Both MUST appear together; a lone one MUST be ignored.
+- `framerate`: maximum frames per second, a non-negative number that MAY be fractional. Zero or absence means unknown.
 - `preference`: signed 32-bit integer (default `0`; write only when non-zero). Automatic selection MUST choose among enabled, decodable renditions with the highest `preference` before applying local criteria.
 - `reorder`: maximum decode-to-presentation reorder depth (`0`–`255`, matching H.264 `max_num_reorder_frames` / HEVC `sps_max_num_reorder_pics`; `0` means decode order equals presentation order; omit if unknown). Immutable once declared. Publishers MUST NOT exceed it; consumers authoring decode times derive the `n`-th frame's DTS from the group's `(n - reorder)`-th earliest PTS (with the first `reorder` frames placed before the earliest PTS and after the previous group's last DTS), MUST refuse deeper reordering, and SHOULD refuse values impossible for the codec/level.
 - `color`: decoded pixel signaling (not part of track identity; omit unspecified fields, preferring elementary-stream values over container values):
@@ -647,6 +649,7 @@ This document has no IANA actions.
 ## moq-hang-04
 {:numbered="false"}
 
+- Defined the range of video `framerate` and the meaning of zero.
 - Added the optional `thumbnail` section for still image renditions ({{thumbnail}}).
 - Restricted the VP9 full-range flag to `00` or `01`.
 - Added optional audio rendition `lang` and grouped MSF audio alternatives by language.

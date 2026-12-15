@@ -1908,7 +1908,7 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 		track.codec = Some(config.codec.to_string());
 		track.width = config.coded_width;
 		track.height = config.coded_height;
-		track.framerate = config.framerate;
+		track.framerate = config.framerate.filter(|fps| *fps != 0.0);
 		track.bitrate = config.bitrate;
 		track.init_data = init_data.map(Into::into);
 		track.render_group = Some(1);
@@ -2006,6 +2006,8 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 
 #[cfg(test)]
 mod test {
+	mod framerate;
+
 	use std::collections::BTreeMap;
 
 	use super::super::hang::Consumer;

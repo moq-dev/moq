@@ -18,7 +18,7 @@ import { ThumbnailSchema } from "./thumbnail.ts";
 import { TimelineSchema } from "./timeline.ts";
 import { track } from "./track.ts";
 import { UnsupportedVersion, VERSION, VersionSchema } from "./version.ts";
-import { VideoSchema } from "./video.ts";
+import { VideoConfigSchema, VideoSchema } from "./video.ts";
 
 export { UnsupportedVersion, VERSION } from "./version.ts";
 
@@ -278,15 +278,21 @@ export function checkRenditions(root: Root): Root {
  * is written as its original object, which no longer reads as the parsed wrapper.
  *
  * Throws {@link DuplicateRendition} for conflicting IDs, an error for invalid MPEG-TS metadata,
- * or a schema error for malformed entries.
+ * or a schema error for malformed entries, including invalid frame rates.
  */
 export function encode(root: Root): Root {
 	checkRenditions(root);
 	const value = { ...root };
 	delete value.version;
 	if (value.sync && value.sync.clock === undefined && value.sync.interval === undefined) delete value.sync;
-	if (value.video)
-		value.video = { ...value.video, renditions: versioned(unwrapped(value.video.renditions), entryVersion) };
+	if (value.video) {
+		const renditions = versioned(unwrapped(value.video.renditions), entryVersion);
+		for (const config of Object.values(renditions)) {
+			VideoConfigSchema.shape.framerate.parse(config.framerate);
+			if (config.framerate === 0) delete config.framerate;
+		}
+		value.video = { ...value.video, renditions };
+	}
 	if (value.audio)
 		value.audio = { ...value.audio, renditions: versioned(unwrapped(value.audio.renditions), entryVersion) };
 	if (value.text)

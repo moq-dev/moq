@@ -176,7 +176,7 @@ export const VideoConfigSchema = z.object({
 	interlaced: z.optional(z.boolean()),
 
 	// The maximum frame rate of the video in frames per second.
-	framerate: z.optional(z.number()),
+	framerate: z.optional(z.number().check(z.gte(0))),
 
 	// The most frames that can precede a frame in decode order and follow it in presentation order,
 	// as H.264 max_num_reorder_frames and HEVC sps_max_num_reorder_pics count them. 0 declares that

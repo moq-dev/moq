@@ -4799,6 +4799,20 @@
 		"refused": true
 	},
 	{
+		"name": "negative video framerate",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"framerate": -0.5
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
 		"name": "null video framerate",
 		"catalog": {
 			"video": {

@@ -342,7 +342,7 @@ impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::VideoConfig {
 			.with_jitter(self.jitter)
 			.with_bitrate(self.bitrate)
 			.with_delay(self.delay)
-			.with_framerate(self.framerate)
+			.with_framerate(self.framerate.filter(|fps| *fps != 0.0))
 	}
 	fn set_estimate(&mut self, estimate: Estimate) {
 		self.jitter = estimate.jitter;

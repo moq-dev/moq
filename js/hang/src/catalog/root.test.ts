@@ -264,6 +264,17 @@ test("an old root archive is ignored", () => {
 const avc = { codec: "avc1.64001f", container: { kind: "legacy" } };
 const opus = { codec: "opus", sampleRate: 48000, numberOfChannels: 2, container: { kind: "legacy" } };
 
+test("publishers refuse negative frame rates and accept zero and fractional rates", () => {
+	const root = RootSchema.parse({ video: { renditions: { hd: { ...avc, framerate: 29.97 } } } });
+	const hd = root.video?.renditions.hd;
+	if (!hd) throw new Error("missing video rendition");
+	expect(encode(root).video?.renditions.hd?.framerate).toBe(29.97);
+	hd.framerate = 0;
+	expect(encode(root).video?.renditions.hd?.framerate).toBeUndefined();
+	hd.framerate = -0.5;
+	expect(() => encode(root)).toThrow();
+});
+
 test("a rendition without a track name subscribes to its ID", () => {
 	const parsed = RootSchema.parse({ video: { renditions: { hd: avc } }, audio: { renditions: { en: opus } } });
 	const video = parsed.video?.renditions.hd;
