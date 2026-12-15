@@ -2009,6 +2009,9 @@ export class Producer implements Table {
 	 * broadcast beneath one of the paths is neither published, read, nor discovered through the
 	 * result; what a session asks its peer about still names each path as a prefix. The result
 	 * borrows the origin; see {@link close}.
+	 *
+	 * A claim through the result is announced at its own prefix when that is one of the exact
+	 * paths, and otherwise at each exact path beneath it.
 	 */
 	scopeExact(root: Path.Valid, paths: Iterable<Path.Valid>): Producer {
 		if (this.#borrowed?.closed) throw new Error("origin handle is closed");

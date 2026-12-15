@@ -3622,6 +3622,9 @@ impl Producer {
 	/// asks its peer about. Returns `Error::Stream(StreamError::Unauthorized)` when this producer
 	/// reaches none of `paths`, [`Error::BoundsExceeded`] when a rooted path exceeds the path
 	/// limit, and [`path::Error::Wildcard`] when `root` or a path holds a `*`.
+	///
+	/// A claim through the result is announced at its own prefix when that is one of the exact
+	/// paths, and otherwise at each exact path beneath it.
 	pub fn scope_exact(&self, root: impl TryInto<Path, Error: Into<Error>>, paths: &[Path]) -> Result<Producer, Error> {
 		let (root, scope) = scope_exact(&self.root, &self.scope, root, paths)?;
 		Ok(Producer {

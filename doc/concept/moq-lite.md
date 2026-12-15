@@ -219,19 +219,18 @@ it instead, so a claim at `room` through a grant of `room/alice` is announced at
 crosses does the same with the grant it takes the claim under.
 
 An origin handle can also be limited to exact paths (`scope_exact` in Rust,
-`scopeExact` in JS). Such a handle reaches each of its paths but nothing
-beneath it, so a route through it serves only those paths. The limit belongs to
+`scopeExact` in JS). Such a handle reaches each of its paths and nothing else
+beneath them, so a route through it serves only those paths. The limit belongs to
 that handle, not to the wire: a session through it still asks its peer about,
-and grants, the prefixes naming those paths, and the handle drops whatever lies
-beneath them. A claim through the handle is announced at its own prefix when
-that is one of the exact paths, and otherwise at each exact path beneath it.
+and grants, the prefixes naming those paths, and the handle drops whatever else
+lies beneath them. Where a claim through the handle is announced is in the API docs
+([`scope_exact`](https://docs.rs/moq-net/latest/moq_net/origin/struct.Producer.html#method.scope_exact),
+and `scopeExact` in `@moq/net`).
 A broadcast published through the handle likewise leaves the paths beneath it
 to a broader claim, on that origin and for its moq-lite-06 and moq-transport
 peers. A moq-lite-07 peer is shown the broadcast as a route covering them and
 asks for its identity, so its requests beneath it can go unanswered, as beneath
-any broadcast. A route between two nested exact paths, such as `room/a` between
-`room` and `room/a/b`, is shown to a peer at its own prefix, though only the
-deeper path can be read through it.
+any broadcast.
 
 A listing names the prefixes to watch, the same way a grant does, and a
 consumer narrows it to any subset locally. There is no wildcard, and no path
