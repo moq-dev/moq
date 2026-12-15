@@ -45,61 +45,61 @@ const NORMAL_WINDOW_LAYER: isize = 0;
 
 /// Open a whole-display capture. `device` is a display index (`None` = main).
 pub(super) async fn open_display(config: &Config, device: Option<&str>) -> Result<Stream, Error> {
-	init_core_graphics();
-	ensure_screen_access().await?;
-	let content = shareable_content().await?;
-	let display = find_display(&content, device)?;
+	open(config, |content| {
+		let display = find_display(content, device)?;
 
-	// An empty exclusion list captures the display as-is, including the desktop
-	// background and dock.
-	let excluded = NSArray::<SCWindow>::new();
-	let filter =
-		unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &excluded) };
+		// An empty exclusion list captures the display as-is, including the desktop
+		// background and dock.
+		let excluded = NSArray::<SCWindow>::new();
+		let filter =
+			unsafe { SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &excluded) };
 
-	let (width, height) = display_size(&display);
-	let size = capture_size(width, height);
-	open(config, &filter, size).await
+		let (width, height) = display_size(&display);
+		let size = capture_size(width, height);
+		build(config, &filter, size)
+	})
+	.await
 }
 
 /// Open a single-window capture. Follows the window as it moves and resizes.
 pub(super) async fn open_window(config: &Config, id: &str) -> Result<Stream, Error> {
-	init_core_graphics();
-	ensure_screen_access().await?;
-	let content = shareable_content().await?;
-	let window = find_window(&content, id)?;
+	open(config, |content| {
+		let window = find_window(content, id)?;
 
-	let filter = unsafe { SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window) };
+		let filter = unsafe { SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window) };
 
-	let frame = unsafe { window.frame() };
-	let size = capture_size(frame.size.width, frame.size.height);
-	open(config, &filter, size).await
+		let frame = unsafe { window.frame() };
+		let size = capture_size(frame.size.width, frame.size.height);
+		build(config, &filter, size)
+	})
+	.await
 }
 
 /// Open an application capture: every window owned by `id` (a bundle
 /// identifier), including ones opened later.
 pub(super) async fn open_app(config: &Config, id: &str) -> Result<Stream, Error> {
-	init_core_graphics();
-	ensure_screen_access().await?;
-	let content = shareable_content().await?;
-	let app = find_app(&content, id)?;
+	open(config, |content| {
+		let app = find_app(content, id)?;
 
-	// An application's windows can span displays, but a filter is display-scoped,
-	// so the app is captured as it appears on the main display.
-	let display = find_display(&content, None)?;
-	let apps = NSArray::from_retained_slice(&[app]);
-	let excepting = NSArray::<SCWindow>::new();
-	let filter = unsafe {
-		SCContentFilter::initWithDisplay_includingApplications_exceptingWindows(
-			SCContentFilter::alloc(),
-			&display,
-			&apps,
-			&excepting,
-		)
-	};
+		// An application's windows can span displays, but a filter is display-scoped,
+		// so the app is captured as it appears on the main display.
+		let display = find_display(content, None)?;
+		let apps = NSArray::from_retained_slice(&[app]);
+		let excepting = NSArray::<SCWindow>::new();
+		let filter = unsafe {
+			SCContentFilter::initWithDisplay_includingApplications_exceptingWindows(
+				SCContentFilter::alloc(),
+				&display,
+				&apps,
+				&excepting,
+			)
+		};
 
-	let (width, height) = display_size(&display);
-	let size = capture_size(width, height);
-	open(config, &filter, size).await
+		let (width, height) = display_size(&display);
+		let size = capture_size(width, height);
+		build(config, &filter, size)
+	})
+	.await
 }
 
 /// A display's size in points.
@@ -142,9 +142,46 @@ async fn ensure_screen_access() -> Result<(), Error> {
 	}
 }
 
-/// Start a stream for `filter`. `size` is the source's native pixel size, used
-/// unless the caller overrode width/height.
-async fn open(config: &Config, filter: &SCContentFilter, size: (u32, u32)) -> Result<Stream, Error> {
+async fn open(
+	config: &Config,
+	select: impl FnOnce(&SCShareableContent) -> Result<StreamGuard, Error>,
+) -> Result<Stream, Error> {
+	init_core_graphics();
+	ensure_screen_access().await?;
+	let guard = {
+		let content = shareable_content().await?;
+		select(&content)?
+	};
+	start_capture(&guard.stream).await?;
+
+	let chan = guard.chan.clone();
+	let label = config.source.label();
+	let first = match kio::clock::timeout(FIRST_FRAME_TIMEOUT, chan.recv()).await {
+		Ok(Ok(Some(frame))) => frame,
+		Ok(Err(error)) => return Err(error),
+		Ok(Ok(None)) | Err(_) => {
+			return Err(Error::codec(anyhow::anyhow!(
+				"no frames from {label} within {FIRST_FRAME_TIMEOUT:?} (screen recording permission?)"
+			)));
+		}
+	};
+	let crate::Size { width, height } = first.size();
+
+	tracing::info!(source = %label, width, height, "opened screen capture (ScreenCaptureKit)");
+
+	Ok(Stream::new(
+		chan,
+		width,
+		height,
+		None,
+		label,
+		Some(first),
+		Box::new(guard),
+	))
+}
+
+/// Build synchronously so the listing, filter and configuration never cross a wait.
+fn build(config: &Config, filter: &SCContentFilter, size: (u32, u32)) -> Result<StreamGuard, Error> {
 	let rate = config.framerate.unwrap_or(crate::FrameRate::integer(DEFAULT_FRAMERATE));
 	let configuration = unsafe { SCStreamConfiguration::new() };
 	// `size` is already even; an override might not be.
@@ -184,40 +221,12 @@ async fn open(config: &Config, filter: &SCContentFilter, size: (u32, u32)) -> Re
 			.map_err(|e| Error::codec(anyhow::anyhow!("add screen output: {e:?}")))?;
 	}
 
-	start_capture(&stream).await?;
-
-	// The stream keeps capturing until dropped; this guard stops it and closes
-	// the channel when the Stream goes away.
-	let guard = StreamGuard {
+	Ok(StreamGuard {
 		stream,
-		chan: chan.clone(),
+		chan,
 		_delegate: delegate,
 		_dispatch: dispatch,
-	};
-
-	let label = config.source.label();
-	let first = match kio::clock::timeout(FIRST_FRAME_TIMEOUT, chan.recv()).await {
-		Ok(Ok(Some(frame))) => frame,
-		Ok(Err(error)) => return Err(error),
-		Ok(Ok(None)) | Err(_) => {
-			return Err(Error::codec(anyhow::anyhow!(
-				"no frames from {label} within {FIRST_FRAME_TIMEOUT:?} (screen recording permission?)"
-			)));
-		}
-	};
-	let crate::Size { width, height } = first.size();
-
-	tracing::info!(source = %label, width, height, "opened screen capture (ScreenCaptureKit)");
-
-	Ok(Stream::new(
-		chan,
-		width,
-		height,
-		None,
-		label,
-		Some(first),
-		Box::new(guard),
-	))
+	})
 }
 
 /// List the displays.
@@ -358,6 +367,13 @@ struct StreamGuard {
 	_dispatch: DispatchRetained<DispatchQueue>,
 }
 
+// SAFETY: setup through startCapture runs in one poll. After a move, the only
+// native call is the asynchronous stopCapture request, allowed from any thread,
+// including while startup is pending. Callbacks on the dispatch queue share
+// only the synchronized FrameChannel. The delegate has no thread-bound state,
+// and Objective-C and dispatch references can be released on any thread.
+unsafe impl Send for StreamGuard {}
+
 impl Drop for StreamGuard {
 	fn drop(&mut self) {
 		// Fire-and-forget stop; closing the channel unblocks any parked read.
@@ -368,13 +384,13 @@ impl Drop for StreamGuard {
 
 /// Await the async `getShareableContent` to learn the available displays.
 async fn shareable_content() -> Result<Retained<SCShareableContent>, Error> {
-	let (tx, rx) = tokio::sync::oneshot::channel::<Result<SendObj<SCShareableContent>, String>>();
+	let (tx, rx) = tokio::sync::oneshot::channel::<Result<Listing, String>>();
 	// The completion block is not `Send`; scope it so it is released before the await.
 	{
 		let tx = std::sync::Mutex::new(Some(tx));
 		let handler = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
 			let result = match unsafe { Retained::retain(content) } {
-				Some(content) => Ok(SendObj(content)),
+				Some(content) => Ok(Listing(content)),
 				None => Err(error_message(error)),
 			};
 			if let Some(tx) = tx.lock().unwrap().take() {
@@ -395,7 +411,7 @@ async fn shareable_content() -> Result<Retained<SCShareableContent>, Error> {
 }
 
 /// Await the async `startCapture`, surfacing any error.
-async fn start_capture(stream: &SCStream) -> Result<(), Error> {
+fn start_capture(stream: &SCStream) -> impl Future<Output = Result<(), Error>> + Send + use<> {
 	let (tx, rx) = tokio::sync::oneshot::channel::<Option<String>>();
 	let tx = std::sync::Mutex::new(Some(tx));
 	let handler = RcBlock::new(move |error: *mut NSError| {
@@ -406,11 +422,13 @@ async fn start_capture(stream: &SCStream) -> Result<(), Error> {
 	});
 	unsafe { stream.startCaptureWithCompletionHandler(Some(&handler)) };
 
-	match kio::clock::timeout(ASYNC_TIMEOUT, rx).await {
-		Ok(Ok(None)) => Ok(()),
-		Ok(Ok(Some(msg))) => Err(Error::codec(anyhow::anyhow!("start capture: {msg}"))),
-		Ok(Err(_)) => Err(Error::codec(anyhow::anyhow!("start-capture handler dropped"))),
-		Err(_) => Err(Error::codec(anyhow::anyhow!("timed out starting screen capture"))),
+	async move {
+		match kio::clock::timeout(ASYNC_TIMEOUT, rx).await {
+			Ok(Ok(None)) => Ok(()),
+			Ok(Ok(Some(msg))) => Err(Error::codec(anyhow::anyhow!("start capture: {msg}"))),
+			Ok(Err(_)) => Err(Error::codec(anyhow::anyhow!("start-capture handler dropped"))),
+			Err(_) => Err(Error::codec(anyhow::anyhow!("timed out starting screen capture"))),
+		}
 	}
 }
 
@@ -421,10 +439,11 @@ fn error_message(error: *mut NSError) -> String {
 	}
 }
 
-/// Carries a `Retained` from the completion handler's queue to the awaiting
-/// task. The objc object is reference-counted and safe to move between threads.
-struct SendObj<T>(Retained<T>);
-unsafe impl<T> Send for SendObj<T> {}
+struct Listing(Retained<SCShareableContent>);
+
+// SAFETY: the completion queue hands off an immutable snapshot. The receiver
+// reads it once and may release it on any thread, including on cancellation.
+unsafe impl Send for Listing {}
 
 struct DelegateIvars {
 	chan: Arc<FrameChannel>,

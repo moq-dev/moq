@@ -481,8 +481,7 @@ impl<E: CatalogExt> Driver<E> {
 	/// leaves the track running; drop the [`Driver`] or this future to stop it.
 	///
 	/// Frames are stamped on the catalog's clock, so a concurrent audio publish into the
-	/// same catalog stays aligned. Off macOS and iOS the future is `Send` and can be
-	/// spawned; on macOS the capture session is `!Send`, so await it on a local task there.
+	/// same catalog stays aligned. Except on iOS, the future is `Send` and can be spawned.
 	pub async fn run(self) -> Result<(), Error> {
 		self.run_from(DeviceSource).await
 	}
@@ -601,13 +600,9 @@ fn capture_tracks<E: CatalogExt>(
 	Ok(tracks)
 }
 
-/// Off macOS and iOS, [`Driver::run`]'s future must stay `Send` so a server can
-/// `tokio::spawn` it: the encoder runs on its own thread and the capture guard
-/// is `Send` there. This is never called; it exists only to fail compilation if
-/// the future ever regains a `!Send` component. Apple platforms are exempt (the
-/// objc capture session is `!Send`).
-#[cfg(not(apple))]
-#[allow(dead_code, reason = "a compile-time `Send` assertion, never called")]
+/// Keep the capture driver spawnable on multi-threaded runtimes.
+#[cfg(not(target_os = "ios"))]
+#[expect(dead_code, reason = "compile-time Send assertion")]
 fn assert_driver_send(driver: Driver) {
 	fn is_send<T: Send>(_: &T) {}
 	is_send(&driver.run());
@@ -1403,7 +1398,6 @@ mod tests {
 
 				let (opens, rx) = tokio::sync::mpsc::unbounded_channel();
 				let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-				// Local: a capture stream is `!Send` on macOS, so each test runs on a `LocalSet`.
 				let mut capturing = catalog.clone();
 				let task = tokio::task::spawn_local(async move {
 					let mut source = Opens(rx);
@@ -2186,7 +2180,7 @@ mod tests {
 			}
 		}
 
-		/// Run `test` on a `LocalSet`, since capture streams are `!Send` on macOS.
+		/// Run the test and its locally spawned capture tasks together.
 		///
 		/// Off Apple, encoding waits on an OS thread, so a blocking task keeps Tokio from
 		/// auto-advancing the paused clock to a timer deadline while that thread answers.
