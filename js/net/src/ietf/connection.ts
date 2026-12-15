@@ -421,7 +421,10 @@ export class Connection implements Session {
 					throw malformed(err, "subscribe_tracks");
 				});
 				await handed(
-					this.#refuseUnsupported(stream, "subscribe_namespace", "SUBSCRIBE_TRACKS is not supported"),
+					refuse(stream, this.#session.version, "subscribe_namespace", {
+						condition: "not_supported",
+						reasonPhrase: "SUBSCRIBE_TRACKS is not supported",
+					}),
 				);
 				break;
 			}
@@ -434,8 +437,7 @@ export class Connection implements Session {
 			case BigInt(Fetch.id): {
 				const decoded = Fetch.decode(stream.reader, this.#session.version);
 				const msg = await this.#request(stream, "fetch", decoded);
-				// Only a relay answers a FETCH, from its cache.
-				if (msg) await handed(this.#refuseUnsupported(stream, "fetch", "FETCH is not supported"));
+				if (msg) await handed(this.#publisher.runFetch(msg, stream));
 				break;
 			}
 
@@ -493,11 +495,6 @@ export class Connection implements Session {
 			this.#nextServerId = msg.requestId + 2n;
 		}
 		return msg;
-	}
-
-	/** Refuse a request we never serve NOT_SUPPORTED, ending its stream. */
-	async #refuseUnsupported(stream: Stream, kind: RequestKind, reasonPhrase: string) {
-		await refuse(stream, this.#session.version, kind, { condition: "not_supported", reasonPhrase });
 	}
 
 	/** Refuse a request MALFORMED_AUTH_TOKEN, ending its stream. Mirrors Rust's `token::reject`. */

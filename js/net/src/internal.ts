@@ -38,7 +38,7 @@ import type {
 import { max, min, UNBOUNDED } from "./util/key.ts";
 import * as Varint from "./varint.ts";
 import type { Budget, Holdings, Resolved, Window } from "./window.ts";
-import type { Advertised, Advertisements } from "./wire.ts";
+import type { Advertised, Advertisements, FetchState } from "./wire.ts";
 
 /** A null {@link Live.max} in milliseconds, which the model holds as the largest value every peer can read. */
 export const NO_MAX_DELAY = Varint.MAX_U53;
@@ -1324,6 +1324,8 @@ interface Hooks {
 	stageRequest: (request: Request, info: InfoInit) => StagedTrack;
 	/** The newest frame a producer's cache holds, read without subscribing; assigned by `track.ts`. */
 	cachedLargest: (producer: Producer, timescale?: Timescale) => Position | undefined;
+	/** Snapshot the publisher’s edge and read its cache without making a live request. */
+	fetchState: (producer: Producer) => FetchState;
 	/**
 	 * The first frame of group `key`, from `from` on, that a producer's readers still wait on, or
 	 * undefined when they wait on none of it: it finished, was given up, arrived and left the cache,
@@ -1894,6 +1896,10 @@ interface Hooks {
 	 * from frame 0; undefined when it doesn't. Assigned by `group.ts`.
 	 */
 	groupTimedId: (group: GroupConsumer, index: number, timescale: Timescale) => bigint | undefined;
+	/** The first frame of this reader at or after a moq-timestamp Object ID. */
+	readerTimedFrame: (group: GroupConsumer, id: bigint, timescale: Timescale) => number | undefined;
+	/** Wake a FETCH waiting for a saved object boundary or a group end. */
+	readerChanged: (group: GroupConsumer) => GetPromise<unknown>;
 	groupSettledFrames: (group: GroupConsumer) => number | undefined;
 	groupStarted: (group: GroupConsumer) => boolean;
 	/** The first frame this copy begins at: past 0 for one missing its head. */

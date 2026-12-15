@@ -64,9 +64,8 @@ publisher and subscriber. Each reader fetches group 1 of a finished track, requi
 its three objects, each with its own bytes, and closes under the relay idle-out check. Each native JS runtime also serves
 that FETCH to all three subscribers from history (`CLI FETCH history`): its publisher writes only group 3 live and answers
 groups 0 through 2, which it never cached, from an in-memory responder on `track.requests()`.
-Both lanes run on moq-lite and every supported IETF draft, except that a native JS
-publisher's cells are skipped on moq-transport: the relay fills its miss with an upstream
-FETCH, which a JS publisher refuses there by design.
+Both lanes run on moq-lite and every supported IETF draft. On moq-transport the relay
+fills its miss with a single-group FETCH to the publisher.
 
 A late-join lane runs Rust-to-Rust and Rust/Node/Bun in both directions. The publisher
 writes the first two objects of group 0 before any subscriber exists and leaves the group
@@ -75,7 +74,7 @@ read those two objects; only then does the harness release the rest of the group
 group 1. A join that skips the head cannot pass by racing the publisher. On
 moq-transport the subscription starts after Largest Object, so the relay does not replay
 the group on it: a subscriber, Rust or JS, and the relay toward its publisher, recover the
-head with a joining FETCH before draft 22 and a fill from it.
+head with a joining FETCH on draft 18 and a fill from draft 20.
 
 `--tail` runs the FETCH round, the late joins, the lite-07 delivery lane, and the five finite-tail lanes. The
 wire-compat lanes, which swap in released relays and clients, skip them.

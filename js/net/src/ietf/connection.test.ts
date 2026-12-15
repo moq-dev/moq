@@ -172,15 +172,15 @@ for (const [version, alpn] of [
 }
 
 /**
- * We serve neither FETCH (only a relay answers it, from its cache) nor SUBSCRIBE_TRACKS (we list
- * no tracks by PUBLISH): each gets NOT_SUPPORTED on its own stream, and the session stays usable.
+ * Distinguish a missing broadcast from an unsupported listing. Both leave the session usable.
  */
 for (const [version, alpn] of [
 	[Version.DRAFT_18, ALPN.DRAFT_18],
 	[Version.DRAFT_20, ALPN.DRAFT_20],
 	[Version.DRAFT_22, ALPN.DRAFT_22],
+	[Version.DRAFT_23, ALPN.DRAFT_23],
 ] as const) {
-	test(`FETCH and SUBSCRIBE_TRACKS are refused on their own streams on ${alpn}`, async () => {
+	test(`Missing broadcasts and SUBSCRIBE_TRACKS are refused on their own streams on ${alpn}`, async () => {
 		const pair = createMockTransportPair(alpn);
 		const control = await Stream.open(pair.server, { version });
 		const connection = new Connection({
@@ -209,7 +209,7 @@ for (const [version, alpn] of [
 								trackNamespace: Path.from("room"),
 								trackName: "video",
 								start: { group: 0n, object: 0n },
-								end: { group: 1n, object: 0n },
+								end: { group: 0n, object: 0n },
 							}
 						: {
 								kind: "filtered",
@@ -228,7 +228,9 @@ for (const [version, alpn] of [
 				await request(stream.writer, requestId);
 				requestId += 2n;
 				expect(await stream.reader.u53()).toBe(RequestError.id);
-				expect((await RequestError.decode(stream.reader, version)).errorCode).toBe(0x3);
+				expect((await RequestError.decode(stream.reader, version)).errorCode).toBe(
+					request === requests[0] ? 0x3 : 0x10,
+				);
 				expect(await stream.reader.done()).toBe(true);
 			}
 		} finally {

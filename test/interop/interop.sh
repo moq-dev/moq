@@ -2245,13 +2245,6 @@ run_fetch_round() {
     local label="CLI FETCH${3:+ $3}"
     local started=$SECONDS why="" fetch_failed=0
     local cell=(case="$label" publisher="$pub" subscriber="$sub" log="$LOGS/$name-sub.log")
-    # The relay fills its miss with an upstream FETCH, which a JS publisher refuses on
-    # moq-transport by design: it serves FETCH only over moq-lite.
-    if [[ "$VERSION" == moq-transport-* && "$pub" == js-native-* ]]; then
-        echo "  SKIP  $label $pub -> $sub (a JS publisher refuses moq-transport FETCH)"
-        record skip "${cell[@]}" detail="a JS publisher refuses moq-transport FETCH"
-        return
-    fi
     # The group comes from the relay's history.
     version=$(history_version)
     if [[ -z "$version" ]]; then

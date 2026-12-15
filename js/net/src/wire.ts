@@ -24,8 +24,23 @@ import { checkName } from "./util/utf8.ts";
 /** A routed recovery can skip a prefix already read from a known plain track. */
 export interface FetchOptions extends track.FetchGroupOptions {
 	frameStart?: number;
+	/** Keep judging the group's Max Age through transport acknowledgement, until this aborts. */
+	drain?: AbortSignal;
 	/** Continue a delivery already held by this reader despite an untyped drop. */
 	recovering?: boolean;
+}
+
+/** What a publisher can prove about a FETCH without starting a live subscription. */
+export interface FetchState {
+	isLive: boolean;
+	finalKey?: bigint;
+	latestKey?: bigint;
+	/** Largest actual object in wire units, only when the copy proves its ID. */
+	largest?: { group: bigint; object: bigint };
+	/** A feed may report a group before its objects arrive. */
+	reported?: track.Position;
+	skippedBelow(key: bigint): bigint;
+	group(key: bigint): import("./group.ts").Producer | undefined;
 }
 
 /** The protocol-facing operations behind a broadcast handle. */

@@ -2288,6 +2288,32 @@ export class Producer {
 			hooks.startTrack(producer, { ...served, restated: true });
 		};
 		hooks.cachedLargest = (producer, timescale) => producer.#cachedLargest(timescale);
+		hooks.fetchState = (producer) => {
+			const state = producer.#state;
+			const end = state.end.peek()?.at;
+			const latestKey = state.latest;
+			const isLive = state.closed.peek() === undefined && (!producer.#copy || !!producer.#wire);
+			const at = producer.#objectLargest;
+			const timescale = state.info.peek()?.timescale;
+			const group = at && cachedSource(producer, at.group);
+			// groupLastTimedId can estimate from a headless copy. Never promise that bound.
+			const object =
+				at &&
+				(!timescale
+					? BigInt(at.frame)
+					: group && !hooks.groupHeadless(group) && hooks.groupFrameCount(group) === at.frame + 1
+						? hooks.groupLastTimedId(group, timescale)
+						: undefined);
+			return {
+				isLive,
+				latestKey,
+				finalKey: end && finalKey(end),
+				largest: at && object !== undefined ? { group: at.group, object } : undefined,
+				reported: producer.#copy ? state.largest.peek() : undefined,
+				skippedBelow: (key) => skippedBelow(state, key),
+				group: (key) => cachedSource(producer, key),
+			};
+		};
 		hooks.cachedOwed = (producer, key, from) => producer.#owedFrom(key, from);
 		hooks.cachedProgress = (producer) => {
 			const key = producer.#state.latest;

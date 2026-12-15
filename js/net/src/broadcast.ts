@@ -382,7 +382,11 @@ async function fetchGroup(
 					// now: an in-progress group must keep receiving frames for its lifetime
 					// (mirrors Rust poll_fetch), and a failed group's unread frames stay in the
 					// cache's reach, expirable, until the caller lets them go.
-					void hooks.groupDone(recv.group).then(() => subscriber.close());
+					// A wire publisher still needs the timeline for Max Age while its FIN drains,
+					// even after the group reader has released its last frame.
+					if (options.drain && !options.drain.aborted)
+						options.drain.addEventListener("abort", () => subscriber.close(), { once: true });
+					else void hooks.groupDone(recv.group).then(() => subscriber.close());
 					return recv.group;
 				case "drop":
 					// A copy that failed for no verdict of its own (not stale, not skipped) says nothing of

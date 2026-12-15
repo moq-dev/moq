@@ -477,7 +477,7 @@ export interface FetchPosition {
 }
 
 /**
- * A moq-transport object inside a fetch stream, which a publisher writes to serve a fill.
+ * A moq-transport object inside a fetch stream, which a publisher writes to serve a FETCH or fill.
  *
  * The first object carries absolute Group and Object IDs plus the priority. A new group
  * carries its delta and absolute Object ID; subsequent objects inherit the group and
@@ -609,6 +609,11 @@ const END_OF_RANGE: readonly number[] = [EndOfRange.NonExistent, EndOfRange.Unkn
 // Draft-23's indicators: the prior object ends its group, or the track (section 11.4.2.2).
 const FETCH_END_OF_GROUP = 0x80;
 const FETCH_END_OF_TRACK = 0x81;
+
+/** End the preceding draft-23 fetch object’s group, or the track itself. */
+export function encodeFetchEnd(writer: Writer, track: boolean): Promise<void> {
+	return writer.u53(track ? FETCH_END_OF_TRACK : FETCH_END_OF_GROUP);
+}
 
 /**
  * Whether the fetch stream has draft-23's End of Group, End of Track and End of Gone Range

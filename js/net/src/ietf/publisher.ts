@@ -41,7 +41,7 @@ import {
 	Producer as TrackProducer,
 	type Subscriber as TrackSubscriber,
 } from "../track.ts";
-import { untilAborted } from "../util/abort.ts";
+import { raceAborted, untilAborted } from "../util/abort.ts";
 import { toNumber } from "../util/bigint.ts";
 import { nextChange } from "../util/change.ts";
 import { Deadline, REQUEST_TIMEOUT_MS } from "../util/deadline.ts";
@@ -53,11 +53,12 @@ import { type Advertised, type Advertisements, sameIdentity, wireOf } from "../w
 import * as Cluster from "./cluster.ts";
 import { encodeDatagram } from "./datagram.ts";
 import { type RequestCondition, requestReason, SubscribeRefused } from "./error.ts";
-import { FetchHeader } from "./fetch.ts";
+import { type Fetch, FetchHeader, FetchOk } from "./fetch.ts";
+import { fetchBounds, type Selection, selectFetch, settleFetch } from "./fetch_serve.ts";
 import * as Filter from "./filter.ts";
 import * as Message from "./message.ts";
 import * as Namespace from "./namespace.ts";
-import { FetchFrame, Frame, Group as GroupMessage, timestampObjectId } from "./object.ts";
+import { encodeFetchEnd, FetchFrame, Frame, Group as GroupMessage, timestampObjectId } from "./object.ts";
 import { Parameters } from "./parameters.ts";
 import { fromWire, toWire } from "./priority.ts";
 import * as Properties from "./properties.ts";
@@ -357,6 +358,23 @@ function refusedAs(err: Error): RequestCondition {
 	return "internal";
 }
 
+// A draft-18 SUBSCRIBE saves exactly what its SUBSCRIBE_OK promised, independent of
+// later appends, cache eviction and the producer going away after PUBLISH_DONE.
+type Join =
+	| Refusal
+	| {
+			namespace: Path.Valid;
+			info: Info;
+			key: bigint;
+			until: bigint;
+			ranking: Priority;
+			track: TrackSubscriber;
+			head?: group.Consumer;
+			closed: AbortController;
+	  };
+const missingJoin: Refusal = { condition: "invalid_joining_request_id", reasonPhrase: "no such subscription" };
+const emptyJoin: Refusal = { condition: "invalid_range", reasonPhrase: "no objects at subscription start" };
+
 /**
  * Handles publishing broadcasts using moq-transport protocol.
  * Uses the stream-per-request pattern (real bidi streams for v17, virtual for v14-v16).
@@ -365,6 +383,9 @@ function refusedAs(err: Error): RequestCondition {
  */
 export class Publisher {
 	#withdrawal = new Withdrawal();
+	#joins = new Map<bigint, Join | "pending">();
+	#waiting = new Map<bigint, Set<Once<Join>>>();
+	#closed = new Once<true>();
 
 	withdraw(): Promise<void> {
 		return this.#withdrawal.close();
@@ -463,6 +484,7 @@ export class Publisher {
 
 	/** The origin owns broadcasts; transport teardown ends this publisher's served requests. @internal */
 	close(): void {
+		if (!this.#closed.peek()) this.#closed.set(true);
 		this.#datagramWriter?.close();
 		this.#datagramWriter = undefined;
 	}
@@ -479,11 +501,17 @@ export class Publisher {
 	}
 
 	async #runSubscribe(msg: Subscribe, request: RequestStream) {
-		if (Namespace.reserved(msg.trackNamespace, this.#session.version)) {
-			await refuseReserved(request);
-			return;
+		const joining = !Filter.isDraft20(this.#session.version);
+		if (joining) this.#setJoin(msg.requestId, "pending");
+		try {
+			if (Namespace.reserved(msg.trackNamespace, this.#session.version)) {
+				await refuseReserved(request);
+				return;
+			}
+			await this.#serveSubscribe(msg, request);
+		} finally {
+			if (joining) this.#setJoin(msg.requestId, undefined);
 		}
-		await this.#serveSubscribe(msg, request);
 	}
 
 	async #serveSubscribe(msg: Subscribe, request: RequestStream) {
@@ -533,7 +561,7 @@ export class Publisher {
 		const subscribe = (source: broadcast.Consumer) => {
 			// A range that resolves without the live edge has a fixed start, which is no join:
 			// bound the subscription before subscribing so the refresh ratio never judges it.
-			const fixed = filterRange(msg.filter, {}, this.#session.version);
+			const fixed = filterRange(msg.filter, {});
 			// Parked past a bounded window's end: the peer reads this stream's end as the track's.
 			// Every other filter starts at the live edge, which resolves once subscribed.
 			return hooks.parked(
@@ -821,7 +849,7 @@ export class Publisher {
 				msg.fill && msg.forward && Filter.isDraft20(version)
 					? fillRange(msg.fill, msg.filter, edge.largest)
 					: undefined;
-			const requested = filterRange(msg.filter, edge, version);
+			const requested = filterRange(msg.filter, edge);
 			// A copy, since an update moves the cursor in place and must not move the bounds too.
 			const range = { ...afterFill(requested, fill, edge) };
 			// What the subscriber asked for, which only a narrowing changes: the fill's split
@@ -850,6 +878,27 @@ export class Publisher {
 			ranking = ranked;
 			const properties = trackProperties(info, msg.propertiesWanted);
 
+			if (!Filter.isDraft20(version)) {
+				const largest = edge.largest;
+				let join: Join;
+				if (!msg.forward) join = emptyJoin;
+				else if (msg.filter.kind !== "nextObject")
+					join = { condition: "not_supported", reasonPhrase: "joining filter not supported" };
+				else if (!largest) join = emptyJoin;
+				else
+					join = {
+						namespace: name,
+						info,
+						key: largest.group,
+						until: largest.object + 1n,
+						ranking: ranked,
+						track,
+						head: hooks.cachedGroup(track, largest.group),
+						closed: new AbortController(),
+					};
+				this.#setJoin(msg.requestId, join);
+			}
+
 			if (answer) {
 				// The resuming update learns where the subscription now joins.
 				const parameters = new Parameters();
@@ -861,7 +910,7 @@ export class Publisher {
 					trackAlias: msg.requestId,
 					// Required once the track has content. A Next Object subscription starts right
 					// after it and recovers the group's head with a FILL from draft 20, which ends
-					// here. On draft 18 it carries the group whole from object 0 instead.
+					// here. Draft 18 recovers that same prefix with a joining FETCH.
 					largest: edge.largest && { groupId: edge.largest.group, objectId: edge.largest.object },
 					properties,
 				});
@@ -894,7 +943,7 @@ export class Publisher {
 			// Cancels groups still queued for a stream slot. Only the subscriber leaving counts:
 			// a track that ran out of groups still has to flush the ones already queued, and we
 			// close the stream ourselves below to say so.
-			let finished = false;
+			let forwarding = true;
 			let unsubscribe!: () => void;
 			const fillAbort = new AbortController();
 			const unsubscribed = new Promise<void>((resolve) => {
@@ -957,6 +1006,8 @@ export class Publisher {
 					const framed = await request.next().catch(decodeFailed);
 					// The requester sent its last message, which ends the request only where FIN cancels.
 					if (framed === undefined) return request.ended;
+					// Crossed updates after PUBLISH_DONE must drain without reopening the track.
+					if (!forwarding) continue;
 					// A drained track waits this out, decode included, since the update may reopen its range.
 					const applied = Promise.withResolvers<void>();
 					updating = applied.promise;
@@ -995,7 +1046,7 @@ export class Publisher {
 									? bounds.peek()
 									: msg.filter.kind === "unfiltered"
 										? { start: { group: 0n, object: 0n } }
-										: filterRange(msg.filter, snapshot, version);
+										: filterRange(msg.filter, snapshot);
 							const tail = afterFill(requested, selected, snapshot);
 							range.start = tail.start;
 							range.end = tail.end;
@@ -1043,7 +1094,10 @@ export class Publisher {
 							track.update(atPolicy(held, { ...rangesPolicy(held.ranges ?? []), order: msg.groupOrder }));
 						}
 						// Every data stream closes before the pause is answered.
-						if (params.forward === false) throw new Paused(true);
+						if (params.forward === false) {
+							if (!Filter.isDraft20(version)) this.#setJoin(msg.requestId, emptyJoin);
+							throw new Paused(true);
+						}
 						const parameters = new Parameters();
 						if (snapshot.largest)
 							parameters.largest = { groupId: snapshot.largest.group, objectId: snapshot.largest.object };
@@ -1072,7 +1126,7 @@ export class Publisher {
 			const requestEnded = race([updates, request.ended]);
 			void requestEnded.then(
 				() => {
-					if (!finished) unsubscribe();
+					if (forwarding) unsubscribe();
 				},
 				// A reset is always the peer.
 				() => unsubscribe(),
@@ -1215,13 +1269,32 @@ export class Publisher {
 									? "internal error"
 									: "track ended",
 				});
+				// The update reader remains the sole owner of the input during retention.
+				forwarding = false;
 				await Message.write(request.writer, PublishDone.id, done, version);
+				const join = this.#joins.get(msg.requestId);
+				if (
+					ended &&
+					done.statusCode === PublishDoneStatus.TRACK_ENDED &&
+					join &&
+					join !== "pending" &&
+					"key" in join
+				) {
+					// Closing the request sends STOP_SENDING and can strand a late joining FETCH.
+					track.close();
+					datagrams?.close();
+					const retain = this.#gate.watch(name, revoke);
+					try {
+						if (!retain.revoked()) await race([request.ended, revoked, this.#closed, this.#quic.closed]);
+					} finally {
+						retain.dispose();
+					}
+				}
 			} catch {
 				// Stream might already be closed by peer.
 			}
 
 			// Our close follows PUBLISH_DONE; it must not cancel data still queued for delivery.
-			finished = true;
 			request.close();
 		} catch (err: unknown) {
 			if (violation) throw violation;
@@ -1701,6 +1774,186 @@ export class Publisher {
 		}
 	}
 
+	/** Serve one group, keeping a requester's FIN distinct from a cancellation. @internal */
+	runFetch(msg: Fetch, stream: Stream): Promise<void> {
+		const request = new RequestStream(stream, this.#session, this.#quic, { finCancels: false });
+		return request.serve(this.#runFetch(msg, request));
+	}
+
+	async #runFetch(msg: Fetch, request: RequestStream) {
+		const { type } = msg;
+		const version = this.#session.version;
+		if ("trackNamespace" in type && Namespace.reserved(type.trackNamespace, version))
+			return refuseReserved(request);
+		if (msg.rangeFilters)
+			return request.refuse("fetch", {
+				condition: "invalid_filter",
+				reasonPhrase: "range filters not supported",
+			});
+
+		// FILL_TIMEOUT is advisory. Only cancellation, source failure, or losing the grant
+		// can interrupt a historical fill or a write parked on flow control.
+		const stop = new AbortController();
+		const cancel = new StreamError(StreamCode.Cancel, { message: "FETCH cancelled" });
+		void request.ended.then(() => stop.abort(cancel));
+		void request.next().then(
+			(framed) => framed && request.abort(new ProtocolViolation("unexpected message on a FETCH")),
+			() => undefined,
+		);
+		const denied: Refusal = { condition: "unauthorized", reasonPhrase: "not granted" };
+		let watch: ReturnType<Gate["watch"]> | undefined;
+		let group: group.Consumer | undefined;
+		let stream: Writer | undefined;
+		let ranking: Priority | undefined;
+		let answering = false;
+		try {
+			const join = "subscription" in type ? await this.#joinOf(type.subscription, stop.signal) : undefined;
+			if (join && "condition" in join) return request.refuse("fetch", join);
+			const name = "trackNamespace" in type ? type.trackNamespace : join?.namespace;
+			if (name === undefined) return request.refuse("fetch", missingJoin);
+			watch = this.#gate.watch(name, () => stop.abort(unauthorized(name)));
+			if (watch.revoked()) return request.refuse("fetch", denied);
+			const priority = fromWire(msg.subscriberPriority);
+			let selection: Selection;
+			let info: Info;
+			let source: TrackProducer | undefined;
+			if ("subscription" in type) {
+				if (!join || this.#joins.get(type.subscription) !== join) return request.refuse("fetch", missingJoin);
+				const { key } = join;
+				if (type.kind === "absoluteJoining" && type.group > key)
+					return request.refuse("fetch", {
+						condition: "invalid_range",
+						reasonPhrase: "past the joined group",
+					});
+				if (type.kind === "absoluteJoining" ? type.group < key : type.offset !== 0n)
+					return request.refuse("fetch", {
+						condition: "not_supported",
+						reasonPhrase: "before the joined group",
+					});
+				info = join.info;
+				ranking = join.ranking;
+				selection = { kind: "joining", key, skip: 0n, until: join.until };
+				// Transfer the detached head once. Further requests can use the ordinary cache.
+				group = join.head ?? hooks.cachedGroup(join.track, key);
+				join.head = undefined;
+			} else {
+				const bounds = fetchBounds(type);
+				if ("condition" in bounds) return request.refuse("fetch", bounds);
+				const wire = wireOf(await this.#resolve(name, stop.signal));
+				info = await wire.resolveTrackInfo(type.trackName, stop.signal);
+				source = wire.cached?.(type.trackName);
+				const state = source && hooks.fetchState(source);
+				const selected = selectFetch(bounds, state);
+				if ("condition" in selected) return request.refuse("fetch", selected);
+				selection = selected;
+				// The wire lookup takes a cached group synchronously or asks the track's history
+				// responder. A copy without a FETCH path can still serve what it holds.
+				group = wire.fetchGroup
+					? await wire.fetchGroup(type.trackName, selected.key, {
+							priority,
+							signal: stop.signal,
+							drain: stop.signal,
+						})
+					: state?.group(selected.key)?.mirror();
+			}
+			if (!group)
+				return request.refuse("fetch", { condition: "does_not_exist", reasonPhrase: "group unavailable" });
+			const { key, skip } = selection;
+			const given = untilGivenUp(group, stop.signal);
+			try {
+				const signal = given.signal;
+				// Until FETCH_OK the join still depends on its subscription. Once answered,
+				// the stream owns the head and only cancellation or grant loss may cut it short.
+				const preparing = join ? AbortSignal.any([signal, join.closed.signal]) : signal;
+				const result = await settleFetch({ selection, group, info, source, version, signal: preparing });
+				if ("condition" in result) return request.refuse("fetch", result);
+				const ok = new FetchOk({ ...result, properties: trackProperties(info, msg.propertiesWanted) });
+				preparing.throwIfAborted();
+				answering = true;
+				await untilAborted(Message.write(request.writer, FetchOk.idFor(version), ok, version), signal);
+				const stopped = new Promise<void>((resolve) => {
+					if (signal.aborted) resolve();
+					else signal.addEventListener("abort", () => resolve(), { once: true });
+				});
+				stream = await Writer.tryOpen(this.#quic, {
+					version,
+					sendOrder: ranking?.rank(key, 0) ?? sendOrder({ priority }),
+					cancel: stopped,
+				});
+				if (!stream) throw signal.reason;
+				ranking?.add(stream, key, 0);
+				await untilAborted(new FetchHeader({ requestId: msg.requestId }).encode(stream, version), signal);
+				const out = new FetchWriter({ stream, version, priority: toWire(info.priority) });
+				await this.#writeFetchGroup({
+					out,
+					group,
+					timescale: info.timescale ?? undefined,
+					cancelled: signal,
+					slice: {
+						skip: frameBound(skip),
+						until: result.until === undefined ? undefined : frameBound(result.until),
+					},
+					tail: result.complete ? result.endOfTrack : undefined,
+				});
+				stream.close();
+				// Release the read at the cap, but keep judging Max Age until FIN is acknowledged.
+				group.close();
+				await untilAborted(stream.closed, signal);
+			} finally {
+				given.release();
+				group.close();
+			}
+		} catch (err) {
+			const revoked = watch?.revoked();
+			if (answering || (stop.signal.aborted && !revoked)) {
+				const failure = servedError(error(stop.signal.aborted ? stop.signal.reason : err));
+				stream?.reset(failure);
+				request.abort(failure);
+			} else await request.refuse("fetch", revoked ? denied : this.#failed(err));
+		} finally {
+			if (stream) ranking?.remove(stream);
+			watch?.dispose();
+			stop.abort();
+		}
+	}
+
+	#setJoin(id: bigint, join: Join | "pending" | undefined) {
+		const prior = this.#joins.get(id);
+		if (prior && prior !== "pending" && "key" in prior) {
+			prior.closed.abort(new NotFound("subscription ended"));
+			prior.head?.close();
+		}
+		if (join) this.#joins.set(id, join);
+		else this.#joins.delete(id);
+		if (join === "pending") return;
+		const waiting = this.#waiting.get(id);
+		if (!waiting) return;
+		this.#waiting.delete(id);
+		for (const waiter of waiting) waiter.set(join ?? missingJoin);
+	}
+
+	// A joining FETCH can beat SUBSCRIBE on its own stream. Only wake waiters for this ID,
+	// and hold each one no longer than its request or the reordering deadline.
+	async #joinOf(id: bigint, signal: AbortSignal): Promise<Join> {
+		const current = this.#joins.get(id);
+		if (current && current !== "pending") return current;
+		const waiting = this.#waiting.get(id) ?? new Set<Once<Join>>();
+		this.#waiting.set(id, waiting);
+		const waiter = new Once<Join>();
+		waiting.add(waiter);
+		const done = new AbortController();
+		const expired = sleep(Duration.millis(REQUEST_TIMEOUT_MS), { signal: done.signal }).catch(() => undefined);
+		try {
+			const result = await raceAborted([waiter, expired], signal);
+			if (result) return result;
+			return this.#joins.has(id) ? { condition: "timeout", reasonPhrase: "subscription not ready" } : missingJoin;
+		} finally {
+			done.abort();
+			waiting.delete(waiter);
+			if (!waiting.size && this.#waiting.get(id) === waiting) this.#waiting.delete(id);
+		}
+	}
+
 	/**
 	 * Stream one group's selected objects for a FETCH or subscription fill.
 	 * A bound ends the response without waiting for the live group's end.
@@ -1711,7 +1964,10 @@ export class Publisher {
 		slice,
 		timescale,
 		cancelled,
+		tail,
 	}: {
+		/** For a complete FETCH, whether the end is also the track's. */
+		tail?: boolean;
 		out: FetchWriter;
 		group: group.Consumer;
 		slice: GroupSlice;
@@ -1719,7 +1975,14 @@ export class Publisher {
 		cancelled: AbortSignal;
 	}): Promise<void> {
 		let next = slice.skip;
-		const ids = timescale && new TimedIds(group.start, timescale);
+		const from =
+			timescale && slice.skip
+				? (hooks.readerTimedFrame(group, BigInt(slice.skip), timescale) ?? 0)
+				: timescale
+					? 0
+					: slice.skip;
+		const prior = timescale && from > 0 ? hooks.groupTimedId(group, from - 1, timescale) : undefined;
+		const ids = timescale && new TimedIds(group.start, timescale, from, prior);
 
 		// The subscriber leaving has to end the fill too. An absolute filter ending below the
 		// edge with no end object leaves `until` unset, so this reads until the group closes,
@@ -1732,7 +1995,7 @@ export class Publisher {
 
 			// Reading from the fill's start drops everything below it; see the same read in #runGroup.
 			const frame = await untilAborted(
-				race([hooks.readGroupFrame(group, false, ids ? 0 : slice.skip), out.stream.closed]),
+				race([hooks.readGroupFrame(group, false, from), out.stream.closed]),
 				cancelled,
 			);
 			if (!frame) break;
@@ -1744,6 +2007,7 @@ export class Publisher {
 			if (oid < slice.skip) continue;
 			await out.object(group.start, frame, cancelled, oid, tie);
 		}
+		if (tail !== undefined) await out.end(tail, cancelled);
 	}
 
 	/**
@@ -2565,7 +2829,6 @@ class FetchWriter {
 	readonly #version: IetfVersion;
 	/** The track's Publisher Priority on the wire, which the first object states for all. */
 	readonly #priority: number;
-	#written = false;
 	#previousObject?: number;
 
 	constructor({ stream, version, priority }: { stream: Writer; version: IetfVersion; priority: number }) {
@@ -2592,7 +2855,7 @@ class FetchWriter {
 		const position = {
 			group: key,
 			object,
-			first: !this.#written,
+			first: this.#previousObject === undefined,
 			previousObject: this.#previousObject,
 		};
 		await untilAborted(obj.encode(this.stream, position, this.#version), stop);
@@ -2602,8 +2865,12 @@ class FetchWriter {
 				sendPayload(chunks, (chunk) => this.stream.write(chunk), this.stream.closed),
 				stop,
 			);
-		this.#written = true;
 		this.#previousObject = object;
+	}
+
+	async end(track: boolean, signal: AbortSignal) {
+		if (this.#previousObject !== undefined && isDraft23(this.#version))
+			await untilAborted(encodeFetchEnd(this.stream, track), signal);
 	}
 }
 
@@ -2758,7 +3025,9 @@ class TimedIds {
 	// The frame `next` reads, which follows the last.
 	#index = 0;
 
-	constructor(start: bigint, timescale: Timescale) {
+	constructor(start: bigint, timescale: Timescale, index = 0, prior?: bigint) {
+		this.#index = index;
+		this.#prior = prior;
 		this.#start = start;
 		this.#timescale = timescale;
 	}
@@ -2819,7 +3088,7 @@ function countsBack(filter: Filter.Filter): boolean {
 }
 
 /** The Locations a single Location Filter selects, resolved against the live edge. */
-function filterRange(filter: Filter.Filter, edge: LiveEdge, version: IetfVersion): ServeRange {
+function filterRange(filter: Filter.Filter, edge: LiveEdge): ServeRange {
 	switch (filter.kind) {
 		// No restriction. moq-lite starts at the beginning of the latest group, which is the
 		// join point it is built around; a subscription passes objects as they are published,
@@ -2827,16 +3096,9 @@ function filterRange(filter: Filter.Filter, edge: LiveEdge, version: IetfVersion
 		// track from its start fetches the groups before the live one.
 		case "unfiltered":
 			return {};
-		// `{Largest.Group, Largest.Object + 1}`. Everything below it, including the already
-		// published head of the current group, is outside the requested range, so the join is
-		// mid-group by construction. From draft-20 the draft pairs this with a fill when the
-		// subscriber wants the head. Before it, the head comes from a joining FETCH, which we
-		// refuse, so the subscription carries the current group whole instead: a subscriber
-		// starting at object 0 takes it as the whole group, and the head still reaches one that
-		// sends no joining FETCH.
+		// A joining FETCH (draft 18) or fill (later drafts) carries the preceding head.
 		case "nextObject":
-			if (!edge.next || Filter.isDraft20(version)) return { start: edge.next };
-			return { start: { group: edge.next.group, object: 0n } };
+			return { start: edge.next };
 		// `{Largest.Group + 1 - groups, 0}`: 0 is the next group and 1 is the current one, a
 		// live join; anything further back is refused before this (see `countsBack`).
 		// Counted from `Largest.Group`, which sits below the newest group while that group has

@@ -33,7 +33,7 @@ import { wireOf } from "../wire.ts";
 import type * as Cluster from "./cluster.ts";
 import { ObjectDatagram } from "./datagram.ts";
 import { SubscribeRefused, toRequestCode } from "./error.ts";
-import { FetchHeader } from "./fetch.ts";
+import { Fetch, FetchHeader, FetchOk, type FetchType } from "./fetch.ts";
 import * as Filter from "./filter.ts";
 import { framed, unframed } from "./message.test-util.ts";
 import { decodeObjectProperties, Frame, Group as GroupMessage } from "./object.ts";
@@ -2986,10 +2986,7 @@ async function subscribeOkLargest(version: IetfVersion): Promise<SubscribeOk["la
 	}
 }
 
-/**
- * LARGEST_OBJECT is the live edge on every draft, even on draft 18, where a Next Object
- * subscription carries that group whole from object 0 rather than starting right after it.
- */
+/** A Next Object subscription starts just after LARGEST_OBJECT on every draft. */
 test("LARGEST_OBJECT is the live edge", async () => {
 	for (const version of IETF_VERSIONS) {
 		expect(await subscribeOkLargest(version)).toEqual({ groupId: 5n, objectId: 3n });
@@ -5394,3 +5391,264 @@ test.each(EVERY_DRAFT)(
 		}
 	},
 );
+
+function fetchRequest(fx: ReturnType<typeof fixture>, type: FetchType) {
+	const request = requestStream(fx.version);
+	const task = fx.pub.runFetch(new Fetch({ requestId: 2n, type }), request.stream);
+	return { ...request, task };
+}
+
+const joinHead = { kind: "relativeJoining", subscription: 0n, offset: 0n } as const;
+const nextObject = () =>
+	new Subscribe({
+		requestId: 0n,
+		trackNamespace: Path.from("test"),
+		trackName: "video",
+		subscriberPriority: 0,
+		filter: { kind: "nextObject" },
+	});
+
+test.each(["complete", "short"] as const)(
+	"draft-18: a joining FETCH waits for the saved boundary (%s)",
+	async (outcome) => {
+		using clock = manual();
+		const fx = fixture(Version.DRAFT_18);
+		const track = defined(fx.broadcast.createTrack("video"));
+		const group = hooks.createEmpty(track, 3n);
+		const write = (value: number) =>
+			group.writeFrame({ payload: Uint8Array.of(value), timestamp: Timestamp.unscaled(3n) });
+		write(0);
+		hooks.reportedLargest(track, { group: 3n, frame: 1 }, false);
+		const request = fetchRequest(fx, joinHead);
+		const { client, ok } = await runSubscribe(fx, nextObject());
+		try {
+			expect(ok.largest).toEqual({ groupId: 3n, objectId: 1n });
+			expect(await settlesWithin(request.task, clock)).toBeFalse();
+			expect(request.written).toEqual([]);
+			if (outcome === "short") group.finish();
+			else write(1);
+			await request.task;
+			const wire = request.wire();
+			if (outcome === "short") expect(await refusalCode(wire, fx.version)).toBe(0x10);
+			else {
+				expect(await wire.u53()).toBe(FetchOk.id);
+				expect((await FetchOk.decode(wire, fx.version)).endLocation).toEqual({ group: 3n, object: 2n });
+			}
+		} finally {
+			client.close();
+			fx.close();
+		}
+	},
+);
+
+test("draft-18: joining ranges cannot cross the subscription's starting group", async () => {
+	const fx = fixture(Version.DRAFT_18);
+	const track = defined(fx.broadcast.createTrack("video"));
+	const group = hooks.createEmpty(track, 3n);
+	group.writeFrame({ payload: Uint8Array.of(1), timestamp: Timestamp.unscaled(3n) });
+	const { client } = await runSubscribe(fx, nextObject());
+	try {
+		for (const [type, code] of [
+			[{ ...joinHead, offset: 1n }, 0x3],
+			[{ kind: "absoluteJoining", subscription: 0n, group: 2n }, 0x3],
+			[{ kind: "absoluteJoining", subscription: 0n, group: 4n }, 0x11],
+		] as const) {
+			const request = fetchRequest(fx, type);
+			await request.task;
+			expect(await refusalCode(request.wire(), fx.version)).toBe(code);
+		}
+		const request = fetchRequest(fx, { kind: "absoluteJoining", subscription: 0n, group: 3n });
+		await request.task;
+		expect(await request.wire().u53()).toBe(FetchOk.id);
+	} finally {
+		client.close();
+		fx.close();
+	}
+});
+
+test("draft-18: a paused join is empty until resumed, and empty again on pause", async () => {
+	const fx = fixture(Version.DRAFT_18);
+	const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI }));
+	const { client } = await runSubscribe(fx, nextObject());
+	const refused = async () => {
+		const request = fetchRequest(fx, joinHead);
+		await request.task;
+		expect(await refusalCode(request.wire(), fx.version)).toBe(0x11);
+	};
+	try {
+		await refused();
+		writeGroup(track, 1);
+		for (const [requestId, forward] of [
+			[4n, false],
+			[6n, true],
+			[8n, false],
+		] as const) {
+			const parameters = new Parameters();
+			parameters.forward = forward;
+			await client.writer.u53(SubscribeUpdate.id);
+			await new SubscribeUpdate({ requestId, parameters }).encode(client.writer, fx.version);
+			expect(await client.reader.u53()).toBe(RequestOk.id);
+			await RequestOk.decode(client.reader, fx.version);
+			if (!forward) await refused();
+			else {
+				const request = fetchRequest(fx, joinHead);
+				await request.task;
+				expect(await request.wire().u53()).toBe(FetchOk.id);
+			}
+		}
+	} finally {
+		client.close();
+		fx.close();
+	}
+});
+
+test.each(["reset", "revoke"] as const)("FETCH withdraws unanswered history on %s", async (outcome) => {
+	const grant = new Signal<Grant | undefined>(undefined);
+	const fx = fixture(Version.DRAFT_18, grant);
+	const track = defined(fx.broadcast.createTrack("video", { maxAge: null }));
+	const group = hooks.createEmpty(track, 3n);
+	group.writeFrame({ payload: Uint8Array.of(3), timestamp: Timestamp.unscaled(3n) });
+	using requests = track.requests();
+	const at = { group: 1n, object: 0n };
+	const type = {
+		kind: "standalone",
+		trackNamespace: Path.from("test"),
+		trackName: "video",
+		start: at,
+		end: at,
+	} as const;
+	const request = fetchRequest(fx, type);
+	try {
+		const fill = defined(await requests.requestedFill());
+		expect(fill.isWanted(1n)).toBeTrue();
+		if (outcome === "reset") request.cancel();
+		else grant.set({ publish: new Path.Prefixes(), subscribe: new Path.Prefixes() });
+		await request.task;
+		await fill.unwanted(1n);
+		if (outcome === "revoke") {
+			expect(await refusalCode(request.wire(), fx.version)).toBe(0x1);
+			const outside = fetchRequest(fx, type);
+			await outside.task;
+			expect(await refusalCode(outside.wire(), fx.version)).toBe(0x1);
+		} else expect(request.written).toEqual([]);
+		fill.close();
+	} finally {
+		fx.close();
+	}
+});
+
+test("an empty live group cannot supply an implicit Largest or a whole group", async () => {
+	const fx = fixture(Version.DRAFT_23);
+	try {
+		const track = defined(fx.broadcast.createTrack("video"));
+		hooks.createEmpty(track, 0n);
+		for (const filter of [
+			{ kind: "relative", groups: 1n },
+			{ kind: "absolute", startGroup: 0n, startObject: 0n, endGroup: 0n },
+		] as const) {
+			const request = fetchRequest(fx, {
+				kind: "filtered",
+				trackNamespace: Path.from("test"),
+				trackName: "video",
+				filter,
+			});
+			await request.task;
+			expect(await refusalCode(request.wire(), fx.version)).toBe(0x3);
+			expect(track.demand().wanted.peek()).toBeFalse();
+		}
+	} finally {
+		fx.close();
+	}
+});
+
+test("FETCH keeps judging publisher max age until the peer acknowledges FIN", async () => {
+	using clock = manual();
+	const fx = fixture(Version.DRAFT_23);
+	const closing = Promise.withResolvers<void>();
+	const ack = Promise.withResolvers<void>();
+	const reset = new Once<true>();
+	const stalled = new WritableStream<Uint8Array>({
+		start(controller) {
+			controller.signal.addEventListener("abort", () => reset.set(true));
+		},
+		close() {
+			closing.resolve();
+			return ack.promise;
+		},
+	});
+	spyOn(fx.pair.server, "createUnidirectionalStream").mockImplementationOnce(async () => stalled);
+	const budget = Duration.millis(5000);
+	const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: budget }));
+	try {
+		writeGroup(track, 1);
+		const request = fetchRequest(fx, {
+			kind: "filtered",
+			trackNamespace: Path.from("test"),
+			trackName: "video",
+			filter: { kind: "relative", groups: 1n },
+		});
+		await closing.promise;
+		await clock.advance(budget);
+		expect(reset.peek()).toBeUndefined();
+		writeGroup(track, 1);
+		await clock.advance(budget.sub(Duration.millis(1)));
+		expect(reset.peek()).toBeUndefined();
+		await clock.advance(Duration.millis(1));
+		expect(reset.peek()).toBeTrue();
+		await request.task;
+		expect(track.demand().wanted.peek()).toBeFalse();
+	} finally {
+		ack.resolve();
+		fx.close();
+	}
+});
+
+test("FETCH revocation resets a blocked response and releases its live reader", async () => {
+	const grant = new Signal<Grant | undefined>(undefined);
+	const fx = fixture(Version.DRAFT_23, grant);
+	const parked = Promise.withResolvers<void>();
+	const blocked = Promise.withResolvers<void>();
+	const reset = new Once<true>();
+	const stalled = new WritableStream<Uint8Array>({
+		start(controller) {
+			controller.signal.addEventListener("abort", () => reset.set(true));
+		},
+		write() {
+			parked.resolve();
+			return blocked.promise;
+		},
+	});
+	spyOn(fx.pair.server, "createUnidirectionalStream").mockImplementationOnce(async () => stalled);
+	const track = defined(fx.broadcast.createTrack("video"));
+	const group = track.appendGroup({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(0) });
+	try {
+		const request = fetchRequest(fx, {
+			kind: "filtered",
+			trackNamespace: Path.from("test"),
+			trackName: "video",
+			filter: { kind: "relative", groups: 1n },
+		});
+		await parked.promise;
+		expect(group.demand().wanted.peek()).toBeTrue();
+		grant.set({ publish: new Path.Prefixes(), subscribe: new Path.Prefixes() });
+		await request.task;
+		expect(reset.peek()).toBeTrue();
+		expect(group.demand().wanted.peek()).toBeFalse();
+	} finally {
+		blocked.resolve();
+		fx.close();
+	}
+});
+
+test("draft-18: a missing joining request expires without holding a subscription", async () => {
+	using clock = manual();
+	const fx = fixture(Version.DRAFT_18);
+	try {
+		const request = fetchRequest(fx, joinHead);
+		await clock.advance(Duration.millis(10_000));
+		await request.task;
+		expect(await refusalCode(request.wire(), fx.version)).toBe(0x32);
+	} finally {
+		fx.close();
+	}
+});

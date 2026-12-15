@@ -292,6 +292,13 @@ function timedId(state: GroupState, timescale: Timescale, index: number): bigint
 	return prior;
 }
 
+function timedFrame(state: GroupState, id: bigint, timescale: Timescale): number | undefined {
+	const ids = timedIds(state, timescale);
+	if (!ids) return undefined;
+	const index = ids.findIndex((timed) => timed >= id);
+	return index === -1 ? state.frameCount : index;
+}
+
 function appendFrame(state: GroupState, frame: Frame) {
 	if (state.closed.peek() !== undefined) throw new Error("group is closed");
 
@@ -566,13 +573,7 @@ export class Producer {
 			return offset > 0n ? offset : 0n;
 		};
 		hooks.groupSourceTimedId = (group, index, timescale) => timedId(group.#state, timescale, index);
-		hooks.groupTimedFrame = (group, id, timescale) => {
-			const state = group.#state;
-			const ids = timedIds(state, timescale);
-			if (!ids) return undefined;
-			const index = ids.findIndex((timed) => timed >= id);
-			return index === -1 ? state.frameCount : index;
-		};
+		hooks.groupTimedFrame = (group, id, timescale) => timedFrame(group.#state, id, timescale);
 		hooks.groupProgress = (group, fn) => {
 			const state = group.#state;
 			fn(state.frameCount);
@@ -1775,6 +1776,8 @@ export class Consumer {
 		};
 		hooks.groupIndex = (group) => group.#index();
 		hooks.groupTimedId = (group, index, timescale) => timedId(group.#state, timescale, index);
+		hooks.readerTimedFrame = (group, id, timescale) => timedFrame(group.#state, id, timescale);
+		hooks.readerChanged = (group) => group.#changed(true);
 		hooks.groupSettledFrames = (group) =>
 			group.#state.closed.peek() === null ? group.#state.total.peek() : undefined;
 		hooks.groupFirstFrame = (group) => group.#state.offset;
