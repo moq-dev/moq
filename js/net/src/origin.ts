@@ -1095,22 +1095,25 @@ class OriginState {
 		const best = slot ? this.bestEntry(path) : undefined;
 		const wanted = best && !this.localWins(path, best) ? best.server : undefined;
 		const failovers = this.detached.get(path);
-		let held: Set<RouteEntry> | undefined;
+		// A claim filed at nested exact paths serves through one server from every filing, so a
+		// hold on any filing keeps the server's pending request.
+		const standbys = this.standbyHolds.get(path);
+		let held: Set<ServeState | undefined> | undefined;
 		for (const prefix of coveringPrefixes(path)) {
 			for (const entry of this.routes.peek().get(prefix) ?? []) {
 				const server = entry.server;
 				const pending = server?.pending.get(path);
 				if (!server || !pending || server.demanding.has(path) || server === wanted) continue;
-				if (this.standbyHolds.get(path)?.has(entry)) continue;
+				if (standbys && [...standbys.keys()].some((standby) => standby.server === server)) continue;
 				if (failovers) {
 					// Build once, only when pending work needs a failover ownership check.
 					if (!held) {
 						held = new Set();
 						for (const slot of failovers) {
-							if (slot.handles.size > 0 && slot.failover) held.add(slot.failover);
+							if (slot.handles.size > 0 && slot.failover) held.add(slot.failover.server);
 						}
 					}
-					if (held.has(entry)) continue;
+					if (held.has(server)) continue;
 				}
 				server.forget(path, pending);
 			}

@@ -328,3 +328,55 @@ test("a stalled route still yields to its standby once the publisher's epoch mov
 	await clock.advance(Duration.millis(2_100));
 	expect(await read()).toEqual(["2:2"]);
 });
+
+// A standby asks a claim filed at nested exact paths through one filing; the claim's other filing
+// shares its server, so a route coming and going there leaves the standby's request standing.
+test.each(["", "room"])(
+	"a standby's request through an exact claim on %p outlives a route coming and going at its other filing",
+	async (at) => {
+		const clock = manual();
+		const origin = new Producer({ standby: true });
+		cleanups.push(() => origin.close());
+		const nested = Path.from("room/a/b");
+		const primary = new Copy();
+		const handle = wireOf(origin).receive(nested, WireRoute.normalize({ identity: IDENTITY, cost: 1n }));
+		cleanups.push(() => handle.close());
+		void (async () => {
+			for await (const request of handle.requested()) request.serve(primary.broadcast.consume());
+		})();
+		const claim = origin
+			.scopeExact(Path.empty(), [Path.from("room"), nested])
+			.claim(Path.from(at), { identity: { id: IDENTITY, epoch: 0n }, cost: 5n });
+		cleanups.push(() => claim.close());
+		const asked: { unwanted: boolean }[] = [];
+		void (async () => {
+			// Held unanswered, so the request stays pending on the claim.
+			for await (const request of claim.requested()) {
+				const seen = { unwanted: false };
+				asked.push(seen);
+				void request.unwanted().then(() => {
+					seen.unwanted = true;
+				});
+			}
+		})();
+		const request = origin.consume().request(nested);
+		cleanups.push(() => request.close());
+		await clock.advance(Duration.ZERO);
+		const sub = defined(request.active.peek())
+			.track("video")
+			.subscribe({ ranges: [{ start: { live: { min: Duration.ZERO, max: null } } }] });
+		cleanups.push(() => sub.close());
+		await clock.advance(Duration.millis(10));
+		expect({ at, asked: asked.length }).toEqual({ at, asked: 1 });
+
+		// Another identity's route at the claim's filing at `room` comes and goes.
+		const other = wireOf(origin).receive(
+			Path.from("room"),
+			WireRoute.normalize({ identity: Identity.random(), cost: 9n }),
+		);
+		await clock.advance(Duration.millis(10));
+		other.close();
+		await clock.advance(Duration.millis(10));
+		expect({ at, asked: asked.length, unwanted: asked[0]?.unwanted }).toEqual({ at, asked: 1, unwanted: false });
+	},
+);

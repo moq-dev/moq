@@ -1712,6 +1712,59 @@ test.each(["remote", "local"] as const)(
 	},
 );
 
+// A claim filed at nested exact paths shares one server across its filings, so a failover held
+// on one filing keeps the request the claim's handler is asked, though another filing covers it too.
+test("a request on a replaced identity fails over to its exact claim", async () => {
+	for (const at of [""]) {
+		const origin = new Producer();
+		const consumer = origin.consume();
+		const path = Path.from("room/a/b");
+		const newer = Identity.parse("01900000-0000-7000-8000-000000000002");
+
+		const primary = new BroadcastProducer();
+		const keepPrimary = primary.consume();
+		const disposePrimary = serve(
+			origin,
+			path,
+			() => keepPrimary.clone(),
+			WireRoute.normalize({ identity: IDENTITY }),
+		);
+		const replica = new BroadcastProducer();
+		const claim = origin
+			.scopeExact(Path.empty(), [Path.from("room"), path])
+			.claim(Path.from(at), { identity: { id: IDENTITY, epoch: 0n }, cost: 5n });
+		let asked = 0;
+		void (async () => {
+			for await (const request of claim.requested()) {
+				asked++;
+				request.serve(replica.consume());
+			}
+		})();
+		const request = consumer.request(path);
+		await settle();
+		const first = request.active.peek();
+		expect(first).toBeDefined();
+
+		const restarted = new BroadcastProducer();
+		const disposeRestarted = serve(origin, path, provider(restarted), WireRoute.normalize({ identity: newer }));
+		await settle();
+
+		disposePrimary();
+		await settle();
+		expect({ at, asked, closed: request.closed.peek() }).toEqual({ at, asked: 1, closed: undefined });
+		expect(readsFrom(request.active.peek(), replica)).toBe(true);
+
+		request.close();
+		disposeRestarted();
+		claim.close();
+		keepPrimary.close();
+		primary.close();
+		replica.close();
+		restarted.close();
+		origin.close();
+	}
+});
+
 // A takeover asked while the original source was briefly gone speaks for nobody once it is back:
 // its late refusal leaves the request on that source.
 test("a stale takeover's refusal leaves a request whose source came back", async () => {
