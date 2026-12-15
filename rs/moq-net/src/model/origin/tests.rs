@@ -12391,3 +12391,47 @@ async fn scope_exact_claim_is_not_listed_to_a_reader_limited_to_other_exact_path
 		}
 	}
 }
+
+/// A claim from an exact handle that excludes some of its paths serves none of those, so a reader
+/// that may ask only for an excluded one is not shown it, whether limited to it by prefix or exactly.
+#[kio::test]
+async fn scope_exact_claim_is_not_listed_to_a_reader_limited_to_its_excluded_paths() {
+	for prefixed in [true, false] {
+		let producer = origin(1).produce();
+		let handle = producer
+			.scope_exact("", &exact_paths(&["room", "room/a"]))
+			.unwrap()
+			.exclude("room/a")
+			.unwrap();
+		let _claim = handle.claim("room", RouteOptions::default()).unwrap();
+		let reader = match prefixed {
+			true => producer.scope("", &scopes(&["room/a"])).unwrap(),
+			false => producer.scope_exact("", &exact_paths(&["room/a"])).unwrap(),
+		};
+		let mut routes = reader
+			.consume()
+			.scope("", &Prefixes::all())
+			.unwrap()
+			.covering()
+			.routes();
+		let shown = kio::clock::timeout(Duration::from_millis(10), kio::wait(|waiter| routes.poll_next(waiter))).await;
+		assert!(shown.is_err(), "prefixed {prefixed}: {shown:?}");
+	}
+
+	// Nor to a listing rooted at an excluded path, beneath where the claim is filed.
+	let producer = origin(1).produce();
+	let handle = (producer
+		.scope_exact("", &exact_paths(&["room", "room/a", "room/b"]))
+		.unwrap())
+	.exclude("room/a")
+	.unwrap();
+	let _claim = handle.claim("room", RouteOptions::default()).unwrap();
+	let mut routes = producer
+		.consume()
+		.scope("room/a", &Prefixes::all())
+		.unwrap()
+		.covering()
+		.routes();
+	let shown = kio::clock::timeout(Duration::from_millis(10), kio::wait(|waiter| routes.poll_next(waiter))).await;
+	assert!(shown.is_err(), "rooted at room/a: {shown:?}");
+}

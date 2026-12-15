@@ -1789,9 +1789,12 @@ impl RouteEntry {
 	/// grant covers the entry's whole subtree, less what it excludes and what lies beneath its
 	/// exact paths.
 	fn authorizes(&self, path: &Path) -> bool {
-		!self.excluded.iter().any(|excluded| path.has_prefix(excluded))
-			&& !hides(&self.hidden, path)
-			&& self.exact.admits(path)
+		self.permits(path) && self.exact.admits(path)
+	}
+
+	/// Whether the absolute `path` is outside what the announcing producer excludes and hides.
+	fn permits(&self, path: &Path) -> bool {
+		!self.excluded.iter().any(|excluded| path.has_prefix(excluded)) && !hides(&self.hidden, path)
 	}
 
 	/// Whether this entry authorizes both its own prefix and every descendant beneath it:
@@ -2262,6 +2265,10 @@ impl TableCursor {
 	/// Whether `entry`, when its producer is limited to exact paths, serves one this cursor may
 	/// ask for: at or beneath the root for an entry above it, else at or beneath the entry.
 	/// A claim whose exact paths all lie outside the scope serves nothing a request here reaches.
+	///
+	/// Both lists are sorted, so this looks up the shorter run of paths in the longer one, or
+	/// for a cursor without exact paths, the run beneath each of its prefixes: it never walks
+	/// the claim's paths past the first one the cursor may ask for and the producer serves.
 	fn shares(&self, entry: &RouteEntry) -> bool {
 		let Some(only) = entry.exact.paths() else {
 			return true;
@@ -2270,13 +2277,31 @@ impl TableCursor {
 			true => self.root.as_str(),
 			false => entry.prefix.as_str(),
 		};
-		let at = only
-			.binary_search_by(|path| path.as_str().cmp(from))
-			.ok()
-			.map(|index| &only[index]);
-		at.into_iter()
-			.chain(Exact::beneath(only, from))
-			.any(|path| self.allowed.matches(path.as_str()) && self.exact.admits(path))
+		let Some(mine) = self.exact.paths() else {
+			// The claim's paths at or beneath both a prefix of the scope and `from`.
+			return self.allowed.iter().any(|member| {
+				let at = match (member.matches(from), Exact::under(member.as_str(), from)) {
+					(true, _) => from,
+					(false, true) => member.as_str(),
+					(false, false) => return false,
+				};
+				Exact::within(only, at).any(|path| entry.permits(path))
+			});
+		};
+		let serves = |path: &Path| self.allowed.matches(path.as_str()) && entry.permits(path);
+		if let Ok(index) = only.binary_search_by(|path| path.as_str().cmp(from))
+			&& Exact::holds(mine, from)
+			&& serves(&only[index])
+		{
+			return true;
+		}
+		let (theirs, ours) = (Exact::run(only, from), Exact::run(mine, from));
+		let (walk, look) = match theirs.len() <= ours.len() {
+			true => (theirs, ours),
+			false => (ours, theirs),
+		};
+		walk.iter()
+			.any(|path| Exact::holds(look, path.as_str()) && serves(path))
 	}
 
 	/// Deliver a changed winner at this presented prefix, reporting a route left with
@@ -2423,7 +2448,12 @@ impl Exact {
 
 	/// The exact paths beneath `prefix`, not `prefix` itself.
 	fn beneath<'a>(exact: &'a [Path], prefix: &str) -> impl Iterator<Item = &'a Path> {
-		// Sorted, they are a run starting with `prefix/`, found without building that text.
+		Self::run(exact, prefix).iter()
+	}
+
+	/// The exact paths beneath `prefix`, not `prefix` itself, as the run of the sorted list they
+	/// form: those starting `prefix/`, found without building that text.
+	fn run<'a>(exact: &'a [Path], prefix: &str) -> &'a [Path] {
 		let first = match prefix.is_empty() {
 			true => exact.partition_point(|path| path.is_empty()),
 			false => {
@@ -2431,9 +2461,25 @@ impl Exact {
 				exact.partition_point(|path| path.as_str().bytes().lt(below()))
 			}
 		};
-		exact[first..].iter().take_while(move |path| {
-			prefix.is_empty() || (path.as_str().strip_prefix(prefix)).is_some_and(|rest| rest.starts_with('/'))
-		})
+		let rest = &exact[first..];
+		&rest[..rest.partition_point(|path| Self::under(path.as_str(), prefix))]
+	}
+
+	/// The exact paths at or beneath `prefix`.
+	fn within<'a>(exact: &'a [Path], prefix: &str) -> impl Iterator<Item = &'a Path> {
+		let at = exact
+			.binary_search_by(|path| path.as_str().cmp(prefix))
+			.ok()
+			.map(|index| &exact[index]);
+		at.into_iter().chain(Self::beneath(exact, prefix))
+	}
+
+	/// Whether the text `path` is at or beneath the text `prefix`.
+	fn under(path: &str, prefix: &str) -> bool {
+		prefix.is_empty()
+			|| path
+				.strip_prefix(prefix)
+				.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 	}
 
 	/// Whether the absolute `path` itself is reachable: one of the exact paths.
