@@ -92,7 +92,10 @@ async fn listed(routes: &mut origin::Routes) -> Vec<String> {
 
 /// The first frame of `video` at `path` through `origin`.
 async fn watch(origin: &origin::Producer, path: &str) -> String {
-	let broadcast = origin.consume().request(path, None).await.unwrap();
+	let broadcast = kio::clock::timeout(Duration::from_secs(10), origin.consume().request(path, None))
+		.await
+		.unwrap_or_else(|_| panic!("requesting {path} hung"))
+		.unwrap();
 	let mut subscription = broadcast.track("video").unwrap().subscribe(None).await.unwrap();
 	let mut group = kio::clock::timeout(Duration::from_secs(10), subscription.recv_group())
 		.await
@@ -460,40 +463,43 @@ exact_tests! {
 /// not told the claim (see [`a_claim_through_exact_paths_is_not_told_on_lite07`]).
 #[kio::test]
 async fn a_claim_reaches_a_peer_between_its_exact_paths() {
-	for version in [
-		"moq-lite-05",
-		"moq-lite-06",
-		"moq-lite-07",
-		"moq-transport-18",
-		"moq-transport-22",
-		"moq-transport-23",
-	] {
-		for (published, exact_viewer) in [(false, false), (true, false), (false, true), (true, true)] {
-			let version: Version = version.parse().unwrap();
-			let (source, viewer) = (produce_origin(1), produce_origin(2));
-			let paths = ["room", "room/a/b"].map(|path| Path::new(path).unwrap());
-			let exact = source.scope_exact("", &paths).unwrap();
-			let _serving = serve(exact.claim("room", origin::RouteOptions::default()).unwrap());
-			let _room = published.then(|| publish(&exact, "room"));
-			let asking = match exact_viewer {
-				true => viewer.scope_exact("", &paths).unwrap(),
-				false => {
-					let between = "room/a".parse::<moq_net::Prefix>().unwrap();
-					viewer.scope("", &moq_net::Prefixes::from(between)).unwrap()
+	let run = async {
+		for version in [
+			"moq-lite-05",
+			"moq-lite-06",
+			"moq-lite-07",
+			"moq-transport-18",
+			"moq-transport-22",
+			"moq-transport-23",
+		] {
+			for (published, exact_viewer) in [(false, false), (true, false), (false, true), (true, true)] {
+				let version: Version = version.parse().unwrap();
+				let (source, viewer) = (produce_origin(1), produce_origin(2));
+				let paths = ["room", "room/a/b"].map(|path| Path::new(path).unwrap());
+				let exact = source.scope_exact("", &paths).unwrap();
+				let _serving = serve(exact.claim("room", origin::RouteOptions::default()).unwrap());
+				let _room = published.then(|| publish(&exact, "room"));
+				let asking = match exact_viewer {
+					true => viewer.scope_exact("", &paths).unwrap(),
+					false => {
+						let between = "room/a".parse::<moq_net::Prefix>().unwrap();
+						viewer.scope("", &moq_net::Prefixes::from(between)).unwrap()
+					}
+				};
+				let _link = link(version, source.consume(), &asking).await;
+				kio::clock::sleep(Duration::from_secs(1)).await;
+				let case = format!("{version}, published {published}, exact viewer {exact_viewer}");
+				if version.to_string() == "moq-lite-07" {
+					// Through the broadcast above, if any, the request waits as it does on main.
+					let read = kio::clock::timeout(Duration::from_secs(5), read(&viewer, "room/a/b")).await;
+					assert!(!matches!(read, Ok(Ok(_))), "{case}: {read:?}");
+				} else {
+					assert_eq!(watch(&viewer, "room/a/b").await, "claimed", "{case}");
 				}
-			};
-			let _link = link(version, source.consume(), &asking).await;
-			kio::clock::sleep(Duration::from_secs(1)).await;
-			let case = format!("{version}, published {published}, exact viewer {exact_viewer}");
-			if version.to_string() == "moq-lite-07" {
-				// Through the broadcast above, if any, the request waits as it does on main.
-				let read = kio::clock::timeout(Duration::from_secs(5), read(&viewer, "room/a/b")).await;
-				assert!(!matches!(read, Ok(Ok(_))), "{case}: {read:?}");
-			} else {
-				assert_eq!(watch(&viewer, "room/a/b").await, "claimed", "{case}");
 			}
 		}
-	}
+	};
+	kio::clock::timeout(TEST_TIMEOUT, run).await.expect("timed out");
 }
 
 /// A lite-07 peer is not told a claim through a handle limited to exact paths, which it would read
@@ -501,25 +507,28 @@ async fn a_claim_reaches_a_peer_between_its_exact_paths() {
 /// away. A broadcast through the same handle serves only its own path, and is told as any other.
 #[kio::test]
 async fn a_claim_through_exact_paths_is_not_told_on_lite07() {
-	let version: Version = "moq-lite-07".parse().unwrap();
-	let (source, relay, viewer) = (produce_origin(1), produce_origin(2), produce_origin(3));
-	let nested = vec![Path::new("room").unwrap(), Path::new("room/a/b").unwrap()];
-	let exact = source.scope_exact("", &nested).unwrap();
-	let _claim = serve(exact.claim("", origin::RouteOptions::default()).unwrap());
-	let _inbound = link(version, source.consume(), &relay).await;
-	let _outbound = link(version, relay.consume(), &viewer).await;
-	kio::clock::sleep(Duration::from_secs(1)).await;
-	for origin in [&relay, &viewer] {
-		assert!(listed(&mut origin.consume().routes()).await.is_empty());
-		for path in ["room", "room/a/b"] {
-			let read = read(origin, path).await;
-			assert!(read.is_err(), "{path}: {read:?}");
+	let run = async {
+		let version: Version = "moq-lite-07".parse().unwrap();
+		let (source, relay, viewer) = (produce_origin(1), produce_origin(2), produce_origin(3));
+		let nested = vec![Path::new("room").unwrap(), Path::new("room/a/b").unwrap()];
+		let exact = source.scope_exact("", &nested).unwrap();
+		let _claim = serve(exact.claim("", origin::RouteOptions::default()).unwrap());
+		let _inbound = link(version, source.consume(), &relay).await;
+		let _outbound = link(version, relay.consume(), &viewer).await;
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		for origin in [&relay, &viewer] {
+			assert!(listed(&mut origin.consume().routes()).await.is_empty());
+			for path in ["room", "room/a/b"] {
+				let read = read(origin, path).await;
+				assert!(read.is_err(), "{path}: {read:?}");
+			}
 		}
-	}
-	let (_room, _track) = publish(&exact, "room");
-	kio::clock::sleep(Duration::from_secs(1)).await;
-	for origin in [&relay, &viewer] {
-		assert_eq!(listed(&mut origin.consume().routes()).await, ["room"]);
-		assert_eq!(watch(origin, "room").await, "room");
-	}
+		let (_room, _track) = publish(&exact, "room");
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		for origin in [&relay, &viewer] {
+			assert_eq!(listed(&mut origin.consume().routes()).await, ["room"]);
+			assert_eq!(watch(origin, "room").await, "room");
+		}
+	};
+	kio::clock::timeout(TEST_TIMEOUT, run).await.expect("timed out");
 }
