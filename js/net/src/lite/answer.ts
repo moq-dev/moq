@@ -231,8 +231,11 @@ export class Answer {
 		// A claim is filed where its route serves the whole subtree, so it is shown where some path it
 		// covers is in the handle's scope and our grant, if any, lets us publish it, as one at `a` serves
 		// `a/b` though `a` itself is not granted. A claim from an exact handle serves only its paths, so
-		// one of those must be in the handle's scope, as the older publishers check.
+		// one of those must be in the handle's scope, as the older publishers check. Such a claim is not
+		// shown at all for now: the peer would read it as serving every path beneath, and the claim
+		// carries no limit to tell it otherwise. A broadcast serves only its own path anyway.
 		const shows = (candidate: Advertised, path: Path.Valid) => {
+			if (candidate.only && !candidate.exact) return false;
 			if (origin && !origin.shows(path, candidate)) return false;
 			const served = within(path, [origin?.allowed]);
 			if (!grant) return served === undefined || served.size > 0;

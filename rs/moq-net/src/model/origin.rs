@@ -2050,6 +2050,11 @@ struct Horizon {
 	max_hops: Option<NonZeroUsize>,
 	/// Which origin nodes' routes this reader sees ([`Consumer::with_node`]).
 	node: NodeFilter,
+	/// Hide the claims of a producer limited to exact paths ([`Producer::scope_exact`]): the
+	/// lite-07 route layer this reader feeds cannot carry that limit, so it would tell a peer
+	/// paths beneath them the claim does not serve. A broadcast serves only its own path
+	/// anyway, so it stays.
+	whole: bool,
 }
 
 /// Which origin nodes' routes a reader sees: a request naming a node resolves only
@@ -2089,6 +2094,7 @@ impl Horizon {
 			&& entry.visible_to(self.exclude)
 			&& self.max_hops.is_none_or(|max| entry.hops.len() < max.get())
 			&& self.node.admits(entry.node)
+			&& !(self.whole && !entry.exact.is_whole() && entry.source.is_none())
 	}
 
 	/// Whether routes arriving on `link` may be observed through this horizon.
@@ -3637,6 +3643,11 @@ impl Producer {
 	/// as `room/a/b` beneath a peer's claim on `room`, then shows nothing, though its request is
 	/// served. A covering listing rooted at or above `room` shows the claim; one rooted at
 	/// `room/a`, which the reader may not ask for, shows nothing either.
+	///
+	/// A moq-lite-07 peer is not told a claim through the result for now: it would read the
+	/// claim as serving every path beneath the exact paths, and the claim cannot carry the
+	/// limit yet. Its moq-lite-06 and moq-transport peers are, and a broadcast through the
+	/// result is told on every version.
 	pub fn scope_exact(&self, root: impl TryInto<Path, Error: Into<Error>>, paths: &[Path]) -> Result<Producer, Error> {
 		let (root, scope) = scope_exact(&self.root, &self.scope, root, paths)?;
 		Ok(Producer {
@@ -4993,8 +5004,8 @@ impl OwnClaims {
 				continue;
 			}
 			// The node takes an end as the publisher's, and drops every copy of the claim beneath
-			// it for good. One filed at nested exact paths (see [`Producer::scope_exact`]) that
-			// another route took from at one still stands at the next, so it is only lost here.
+			// it for good. One its identity also has filed beneath the path, through a narrower
+			// grant, still stands there after another route took the path, so it is only lost here.
 			let beneath = || {
 				(self.lowered.get(&identity))
 					.is_some_and(|filed| crate::route::within_set(filed, &prefix).next().is_some())
@@ -9531,6 +9542,7 @@ impl Consumer {
 				node: NodeFilter::Own,
 				upstream,
 				local,
+				whole: true,
 				..Horizon::default()
 			},
 			hidden: Hidden {

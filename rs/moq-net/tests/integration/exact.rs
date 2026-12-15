@@ -377,7 +377,6 @@ exact_tests! {
 	nested_ietf18: nested("moq-transport-18"),
 	nested_ietf23: nested("moq-transport-23"),
 	taken_over_lite06: taken_over("moq-lite-06"),
-	taken_over_lite07: taken_over("moq-lite-07"),
 	taken_over_ietf18: taken_over("moq-transport-18"),
 	taken_over_ietf22: taken_over("moq-transport-22"),
 	taken_over_ietf23: taken_over("moq-transport-23"),
@@ -404,7 +403,8 @@ exact_tests! {
 
 /// With exact `room` and `room/a/b`, a claim on `room` itself reaches a peer that asks for the
 /// prefix between them, also while the handle's own broadcast holds `room`, and a peer that takes
-/// it through the same two exact paths, which files what it is told at each.
+/// it through the same two exact paths, which files what it is told at each. A lite-07 peer is
+/// not told the claim (see [`a_claim_through_exact_paths_is_not_told_on_lite07`]).
 #[kio::test]
 async fn a_claim_reaches_a_peer_between_its_exact_paths() {
 	for version in [
@@ -431,11 +431,42 @@ async fn a_claim_reaches_a_peer_between_its_exact_paths() {
 			};
 			let _link = link(version, source.consume(), &asking).await;
 			kio::clock::sleep(Duration::from_secs(1)).await;
-			assert_eq!(
-				watch(&viewer, "room/a/b").await,
-				"claimed",
-				"{version}, published {published}, exact viewer {exact_viewer}"
-			);
+			let case = format!("{version}, published {published}, exact viewer {exact_viewer}");
+			if version.to_string() == "moq-lite-07" {
+				// Through the broadcast above, if any, the request waits as it does on main.
+				let read = kio::clock::timeout(Duration::from_secs(5), read(&viewer, "room/a/b")).await;
+				assert!(!matches!(read, Ok(Ok(_))), "{case}: {read:?}");
+			} else {
+				assert_eq!(watch(&viewer, "room/a/b").await, "claimed", "{case}");
+			}
 		}
+	}
+}
+
+/// A lite-07 peer is not told a claim through a handle limited to exact paths, which it would read
+/// as serving every path beneath them, so it neither lists nor reaches the claim, one or two hops
+/// away. A broadcast through the same handle serves only its own path, and is told as any other.
+#[kio::test]
+async fn a_claim_through_exact_paths_is_not_told_on_lite07() {
+	let version: Version = "moq-lite-07".parse().unwrap();
+	let (source, relay, viewer) = (produce_origin(1), produce_origin(2), produce_origin(3));
+	let nested = vec![Path::new("room").unwrap(), Path::new("room/a/b").unwrap()];
+	let exact = source.scope_exact("", &nested).unwrap();
+	let _claim = serve(exact.claim("", origin::RouteOptions::default()).unwrap());
+	let _inbound = link(version, source.consume(), &relay).await;
+	let _outbound = link(version, relay.consume(), &viewer).await;
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	for origin in [&relay, &viewer] {
+		assert!(listed(&mut origin.consume().routes()).await.is_empty());
+		for path in ["room", "room/a/b"] {
+			let read = read(origin, path).await;
+			assert!(read.is_err(), "{path}: {read:?}");
+		}
+	}
+	let (_room, _track) = publish(&exact, "room");
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	for origin in [&relay, &viewer] {
+		assert_eq!(listed(&mut origin.consume().routes()).await, ["room"]);
+		assert_eq!(watch(origin, "room").await, "room");
 	}
 }

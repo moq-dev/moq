@@ -2022,6 +2022,11 @@ export class Producer implements Table {
 	 * path beneath it. A plain listing for a reader limited to a deeper exact path, such as
 	 * `room/a/b` beneath a peer's claim on `room`, then shows nothing, though its request is
 	 * served; a covering listing shows the claim.
+	 *
+	 * A moq-lite-07 peer is not told a claim through the result for now: it would read the claim
+	 * as serving every path beneath the exact paths, and the claim cannot carry the limit yet. Its
+	 * moq-lite-06 and moq-transport peers are, and a broadcast through the result is told on every
+	 * version.
 	 */
 	scopeExact(root: Path.Valid, paths: Iterable<Path.Valid>): Producer {
 		if (this.#borrowed?.closed) throw new Error("origin handle is closed");

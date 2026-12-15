@@ -5666,41 +5666,6 @@ test.each([Version.DRAFT_05, Version.DRAFT_06])(
 	},
 );
 
-// The same on lite-07: a claim filed at `room` and `room/a` serves only `room/a` beneath `room`,
-// which a publishing scope limited to `room/a/b` may not ask for.
-test("a lite-07 covering exact claim is shown only where it serves the publishing scope", async () => {
-	const cases: [string[], string[], string[]][] = [
-		[["room", "room/a"], ["room", "room/a/b"], []],
-		[["room", "room/a"], ["room", "room/a"], ["room/a above 1"]],
-	];
-	for (const [claimed, publishing, told] of cases) {
-		const origin = new OriginProducer();
-		const room = origin
-			.scopeExact(
-				Path.empty(),
-				claimed.map((path) => Path.from(path)),
-			)
-			.claim(Path.from("room"));
-		const scoped = origin.scopeExact(
-			Path.empty(),
-			publishing.map((path) => Path.from(path)),
-		);
-		const { next, ok, close } = routedAnswer(scoped, undefined, Path.from("room/a"));
-		try {
-			await ok();
-			const starts: string[] = [];
-			for (let msg = await next(); msg.status !== "synced"; msg = await next()) {
-				if (msg.status === "start") starts.push(`${msg.suffix} above ${msg.claim.above}`);
-			}
-			expect([claimed, publishing, starts]).toEqual([claimed, publishing, told]);
-		} finally {
-			room.close();
-			close();
-			origin.close();
-		}
-	}
-});
-
 // Claimed at `room` itself, the claim serves `room/a/b` too, and is filed at both.
 test.each([Version.DRAFT_05, Version.DRAFT_06])(
 	"a claim from an exact scope is shown at each exact path it serves (version %s)",
@@ -5776,79 +5741,36 @@ test("a lite-07 answer beneath a broadcast from an exact scope shows the broader
 	}
 });
 
-// Claimed at `room` itself, the claim serves `room/a/b` too, and is filed at both.
-test("a lite-07 answer shows a claim from an exact scope at each exact path it serves", async () => {
-	for (const [root, asked, shown] of [
-		["", "room/a/b", ["room/a/b"]],
-		["room/a", "b", ["b"]],
-		["room/a/b", "", [""]],
-		["", "room", ["room", "room/a/b"]],
-		["", "room/a", ["room/a/b"]],
-		["room/a", "", ["b"]],
-		["", "room/a/x", []],
-		["room/a", "x", []],
+// A claim from an exact scope is not shown to a lite-07 peer, which would read it as serving every
+// path beneath its exact paths: the claim carries no limit to tell it otherwise. A broadcast from
+// the same scope serves only its own path, so it is shown as any other. Mirrors the Rust
+// `a_claim_through_exact_paths_is_not_told_on_lite07`.
+test("a lite-07 answer shows no claim from an exact scope", async () => {
+	for (const [root, asked, broadcast] of [
+		["", "", ["room"]],
+		["", "room", ["room"]],
+		["", "room/a", []],
+		["", "room/a/b", []],
+		["", "room/b", []],
+		["room/a", "", []],
+		["room/a/b", "", []],
 	] as const) {
 		const origin = new OriginProducer();
-		const claim = origin
-			.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")])
-			.claim(Path.from("room"));
+		const exact = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
+		const claim = exact.claim(Path.from("room"));
 		const served = origin.scope(Path.from(root), Path.Prefixes.all());
 		const { next, ok, close } = routedAnswer(served, undefined, Path.from(asked));
+		let room: ReturnType<typeof exact.route> | undefined;
 		try {
 			await ok();
-			for (const suffix of shown) {
-				expect(await next()).toMatchObject({ status: "start", suffix, identity: claim.identity });
+			expect([root, asked, await next()]).toEqual([root, asked, { status: "synced", prefix: 0n }]);
+			room = exact.route(Path.from("room"));
+			for (const suffix of broadcast) {
+				expect(await next()).toMatchObject({ status: "start", suffix, identity: room.identity });
 			}
-			expect(await next()).toEqual({ status: "synced", prefix: 0n });
 		} finally {
+			room?.close();
 			claim.close();
-			close();
-			origin.close();
-		}
-	}
-});
-
-// Mirrors the Rust `a_claim_taken_over_at_one_exact_path_stays_at_the_one_beneath`.
-test("a lite-07 answer keeps a claim beneath the exact path a broadcast takes from it", async () => {
-	for (const early of [false, true]) {
-		const origin = new OriginProducer();
-		const claim = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]).claim(Path.empty());
-		let route = early ? undefined : origin.route(Path.from("room"));
-		const { next, ok, close } = routedAnswer(origin);
-		// The paths shown once `until` is told, each with whose claim it is; each start takes the
-		// next id.
-		const starts: { path: string; identity: unknown }[] = [];
-		const ended = new Set<number>();
-		const shown = async (until: string) => {
-			for (;;) {
-				const msg = await next();
-				if (msg.status === "start") starts.push({ path: msg.suffix, identity: msg.identity });
-				if (msg.status === "endedId") ended.add(Number(msg.id));
-				if (msg.status === until || (msg.status === "start" && msg.suffix === until)) break;
-			}
-			const who = (identity: unknown) =>
-				identity === claim.identity ? "claim" : identity === route?.identity ? "route" : String(identity);
-			return starts
-				.filter(({ path }, id) => !ended.has(id) && path.startsWith("room"))
-				.map(({ path, identity }) => `${path} ${who(identity)}`)
-				.sort();
-		};
-		try {
-			await ok();
-			expect(await shown("synced")).toEqual([early ? "room claim" : "room route", "room/a/b claim"]);
-			route ??= origin.route(Path.from("room"));
-			publish(origin, Path.from("published"));
-			expect(await shown("published")).toEqual(["room route", "room/a/b claim"]);
-			route.withdraw();
-			publish(origin, Path.from("withdrawn"));
-			expect(await shown("withdrawn")).toEqual(["room claim", "room/a/b claim"]);
-			route.announce();
-			publish(origin, Path.from("again"));
-			expect(await shown("again")).toEqual(["room route", "room/a/b claim"]);
-			claim.close();
-			publish(origin, Path.from("dropped"));
-			expect(await shown("dropped")).toEqual(["room route"]);
-		} finally {
 			close();
 			origin.close();
 		}

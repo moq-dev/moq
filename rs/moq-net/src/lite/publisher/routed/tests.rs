@@ -850,35 +850,32 @@ fn presented(consumer: origin::Consumer, prefix: &str) -> Vec<(String, u64)> {
 	shown
 }
 
-/// A claim filed at nested exact paths stays shown at the deeper one when a broadcast takes the
-/// path above it, whether the node heard of the claim before or after, and leaves with the claim.
+/// A claim through a handle limited to exact paths is not told to a lite-07 peer, which would read
+/// it as serving every path beneath them: the route layer cannot carry the limit yet. A broadcast
+/// through the same handle serves only its own path, so it is told as any other.
 #[test]
-fn a_claim_taken_over_at_one_exact_path_stays_at_the_one_beneath() {
+fn a_claim_through_exact_paths_is_not_told_on_lite07() {
 	for early in [false, true] {
 		let origin = Hop::new(1).unwrap().produce();
-		let exact = origin.scope_exact("", &[path("room"), path("room/a/b")]).unwrap();
-		let claim = exact.announce("", origin::RouteInfo::new()).unwrap();
 		if early {
 			origin.route_node();
 		}
-		// A claim lost at `room` waits out the debounce there, unavailable, so only the paths count.
-		let shown = || {
-			origin.route_node();
-			let mut paths: Vec<_> = (presented(origin.consume(), "").into_iter().map(|(path, _)| path)).collect();
-			paths.dedup();
-			paths
-		};
-		let room = origin.route("room", origin::RouteOptions::default()).unwrap();
-		for _ in 0..2 {
-			assert_eq!(shown(), ["room", "room/a/b"], "early {early}: published");
-			room.withdraw();
-			assert_eq!(shown(), ["room", "room/a/b"], "early {early}: withdrawn");
-			room.announce().unwrap();
+		let exact = origin.scope_exact("", &[path("room"), path("room/a/b")]).unwrap();
+		let _claim = exact.announce("room", origin::RouteInfo::new()).unwrap();
+		origin.route_node();
+		for prefix in ["", "room", "room/a", "room/a/b", "room/b"] {
+			assert!(
+				presented(origin.consume(), prefix).is_empty(),
+				"early {early}: {prefix}"
+			);
 		}
-		drop(claim);
-		assert_eq!(shown(), ["room"], "early {early}: claim dropped");
-		room.withdraw();
-		assert!(shown().is_empty(), "early {early}: all gone");
+		let _room = exact.route("room", origin::RouteOptions::default()).unwrap();
+		origin.route_node();
+		assert_eq!(
+			presented(origin.consume(), ""),
+			[("room".to_string(), 0)],
+			"early {early}"
+		);
 	}
 }
 
@@ -936,16 +933,19 @@ fn a_claim_taken_over_ends_at_once_with_nothing_filed_beneath() {
 
 	// Filed beside the path taken, not beneath it.
 	let origin = Hop::new(1).unwrap().produce();
-	let exact = origin.scope_exact("", &[path("lobby"), path("room")]).unwrap();
-	let _claim = exact.announce("", origin::RouteInfo::new()).unwrap();
+	let granted = origin.scope("", &prefixes(&["lobby", "room"])).unwrap();
+	let _claim = granted.announce("", origin::RouteInfo::new()).unwrap();
 	assert_eq!(shown(&origin), [at("lobby", 1), at("room", 1)]);
 	let _room = origin.route("room", origin::RouteOptions::default()).unwrap();
 	assert_eq!(shown(&origin), [at("lobby", 1), at("room", 0)]);
 
 	// Filed beneath it once, but taken from there before.
 	let origin = Hop::new(1).unwrap().produce();
-	let exact = origin.scope_exact("", &[path("room"), path("room/a/b")]).unwrap();
-	let _claim = exact.announce("", origin::RouteInfo::new()).unwrap();
+	let info = origin::RouteInfo::new().with_identity(Identity::random(), 0);
+	let wide = origin.scope("", &prefixes(&["room"])).unwrap();
+	let _claim = wide.announce("", info.clone()).unwrap();
+	let deep = origin.scope("", &prefixes(&["room/a/b"])).unwrap();
+	let _deep = deep.announce("", info).unwrap();
 	assert_eq!(shown(&origin), [at("room", 1), at("room/a/b", 3)]);
 	let _beneath = origin.route("room/a/b", origin::RouteOptions::default()).unwrap();
 	assert_eq!(shown(&origin), [at("room", 1), at("room/a/b", 0)]);
@@ -963,9 +963,9 @@ fn a_claim_taken_over_ends_at_once_with_nothing_filed_beneath() {
 	assert_eq!(shown(&origin), [at("room", 0), at("room/a/b", 0)]);
 }
 
-/// A path where a claim at nested exact paths was filed beneath its prefix, and its identity
-/// then claims directly, is no longer counted as filed beneath: another route taking the path
-/// above ends the identity's claim there at once, not after the debounce.
+/// A path where a claim was filed beneath its prefix, and its identity then claims directly, is
+/// no longer counted as filed beneath: another route taking the path above ends the identity's
+/// claim there at once, not after the debounce.
 #[test]
 fn a_claim_filed_beneath_and_then_made_directly_ends_where_another_route_takes_above() {
 	for early in [false, true] {
@@ -973,8 +973,8 @@ fn a_claim_filed_beneath_and_then_made_directly_ends_where_another_route_takes_a
 		let id = Identity::random();
 		let info = || origin::RouteInfo::new().with_identity(id.clone(), 0);
 		let plain = origin.announce("room", info()).unwrap();
-		let exact = origin.scope_exact("", &[path("room"), path("room/a/b")]).unwrap();
-		let claim = exact.announce("", info()).unwrap();
+		let deep = origin.scope("", &prefixes(&["room/a/b"])).unwrap();
+		let claim = deep.announce("room", info()).unwrap();
 		if early {
 			origin.route_node();
 		}
