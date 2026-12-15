@@ -16,7 +16,3 @@ Public API: none for the first two options. Wire: only the second option changes
   - Carry the client's verdict in its first flight (Recommended) - in `moq-lite-08-wip`, the client sends its verdict on the server's connection credential at once, since it computes that verdict locally from its own origins. That saves the round trip without an answer that could later end what it advertised. It changes the wire and draft for the next version only, and lite-07 keeps two round trips.
   - Answer before the verdict - the server answers a non-routing peer's requests at once from the unrestricted pre-verdict grant and narrows when the AUTH_OK lands. This needs no wire change and helps lite-07, but a client that grants the server less sees claims start and then end.
   - Keep two round trips - accept the current cost and drop this quest.
-
-## Related
-
-- [Emit server 0.5-RTT HTTP/3 SETTINGS in moq-uring](/quest/0.22.x/uring-webtransport-half-rtt-settings.md) - another startup round trip

@@ -200,6 +200,42 @@ impl Inner {
 	}
 }
 
+/// An incoming connection with negotiated TLS parameters. The peer may
+/// still be unauthenticated. Finish TLS with [`Self::establish`] or pass it to
+/// [`crate::quic::web::Request::accept_connecting`] to send SETTINGS early.
+pub struct Connecting(pub(crate) Connection);
+
+impl Connecting {
+	/// The SNI offered in the ClientHello.
+	pub fn server_name(&self) -> Option<&str> {
+		self.0.server_name()
+	}
+
+	/// The negotiated ALPN.
+	pub fn protocol(&self) -> Option<&str> {
+		self.0.protocol()
+	}
+
+	/// The peer's current UDP address.
+	pub fn remote_address(&self) -> SocketAddr {
+		self.0.remote_address()
+	}
+
+	/// The deadline measured from the first packet.
+	pub fn handshake(&self) -> &crate::quic::handshake::Info {
+		self.0.handshake()
+	}
+
+	/// Wait for TLS to authenticate the peer before exposing the connection.
+	pub async fn establish(self) -> Result<Connection, Error> {
+		kio::wait(|waiter| self.0.shared.conn.borrow_mut().poll_connected(waiter)).await?;
+		if self.handshake().deadline.is_some_and(|at| self.0.owner().now() >= at) {
+			return Err(Error::TimedOut);
+		}
+		Ok(self.0)
+	}
+}
+
 /// A QUIC connection driven by a [`crate::Worker`], usable as a MoQ transport.
 ///
 /// Created by [`Endpoint`](super::Endpoint) (or its
@@ -465,12 +501,14 @@ pub(crate) async fn establish(shared: Shared, deadline: Option<Instant>) -> Resu
 		poll_closed(&shared, waiter).map(Err)
 	})
 	.await;
-	if result.is_err() {
-		// The driver already reached a terminal state.
-		guard.shared = None;
-	}
+	guard.shared = None;
 	result?;
+	Ok(handle(shared, deadline))
+}
 
+/// Cache only the facts known from ClientHello. An early handle stays
+/// wrapped in Connecting until authentication finishes.
+pub(super) fn handle(shared: Shared, deadline: Option<Instant>) -> Connection {
 	let (alpn, server_name) = {
 		let conn = shared.conn.borrow();
 		let (alpn, server_name) = match conn.handshake_data() {
@@ -484,14 +522,12 @@ pub(crate) async fn establish(shared: Shared, deadline: Option<Instant>) -> Resu
 	};
 
 	shared.hold();
-	let conn = Connection {
+	Connection {
 		shared,
 		alpn,
 		server_name,
 		handshake: crate::quic::handshake::Info { deadline },
-	};
-	guard.shared = None;
-	Ok(conn)
+	}
 }
 
 impl Connection {
