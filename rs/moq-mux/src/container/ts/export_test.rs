@@ -13245,13 +13245,21 @@ async fn an_ffmpeg_audio_source_keeps_its_audio_when_the_rate_arrives() {
 	] {
 		let recorded = Clocked::of(data).rate();
 		for delay in (200..=500).step_by(25).chain([2000, 3000]).map(Duration::from_millis) {
-			let (ts, dropped) = paced_export(data, Rate::Measured, delay).await;
-			assert_eq!(dropped, 0, "{name}, {delay:?}: every frame made its deadline");
-			let out = Clocked::of(&ts).rate();
-			assert!(
-				out > recorded,
-				"{name}, {delay:?}: padded to {out} b/s, no more than the recorded {recorded}"
-			);
+			// A 186 ms PES leaves less than one transport slot at 200 ms.
+			let rates: &[_] = if delay == Duration::from_millis(200) {
+				&[Rate::Wait, Rate::Given(recorded + super::schedule::PACKET)]
+			} else {
+				&[Rate::Measured]
+			};
+			for &rate in rates {
+				let (ts, dropped) = paced_export(data, rate, delay).await;
+				assert_eq!(dropped, 0, "{name}, {rate:?}, {delay:?}: every frame made its deadline");
+				let out = Clocked::of(&ts).rate();
+				assert!(
+					out > recorded,
+					"{name}, {rate:?}, {delay:?}: padded to {out} b/s, no more than the recorded {recorded}"
+				);
+			}
 		}
 	}
 }
@@ -13557,6 +13565,84 @@ async fn audio_too_late_to_fit_does_not_stop_a_padded_export() {
 		catalog.finish().unwrap();
 		out.extend(drain_frames(&mut export).await);
 		assert_eq!(access_units(&out), 101 - export.dropped() as usize);
+	}
+}
+
+/// A stall consumes the spare just before a slow rate arrives. Each AAC unit
+/// needs five packets and the new rate carries only four per slot.
+#[tokio::test(start_paused = true)]
+async fn a_late_rate_waits_for_fresh_audio_spare() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(
+		&mut broadcast,
+		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
+	)
+	.unwrap();
+	let mut audio = aac_rendition(&mut broadcast, &mut catalog, "a.aac");
+	catalog
+		.modify(None)
+		.unwrap()
+		.ext
+		.mpegts
+		.program_descriptors
+		.push(tscat::Descriptor {
+			tag: 0x80,
+			data: Bytes::from_static(&[1]),
+		});
+	let source = crate::source::announced(&consumer).await;
+	let stream = source
+		.catalog::<tscat::Ext>(crate::catalog::CatalogFormat::Hang)
+		.await
+		.unwrap();
+	let mut measured = Export::new(source, stream, Duration::from_millis(500));
+	assert!(poll_frames(&mut measured).is_empty());
+	kio::clock::sleep(super::mux_rate::WAIT).await;
+	let start = kio::clock::now();
+	let mut out = Vec::new();
+	for ms in (0..6000).step_by(60) {
+		let arrival = if ms >= 600 { ms.max(1090) } else { ms };
+		let until = start.saturating_add(Duration::from_millis(arrival));
+		while let Ok(next) = kio::clock::timeout_at(until, measured.next()).await {
+			out.push(next.unwrap().unwrap());
+		}
+		if ms == 1140 {
+			assert!(!out.is_empty());
+			assert!(
+				measured.stats().release.margin.is_some_and(|ms| ms < 25),
+				"{:?}",
+				measured.stats().release.margin
+			);
+			catalog.modify(None).unwrap().ext.mpegts.mux_rate = Some(3 * super::schedule::PACKET);
+		}
+		audio
+			.write(Frame {
+				decode: None,
+				timestamp: Timestamp::from_millis(60_005 + ms).unwrap(),
+				duration: None,
+				payload: Bytes::from(vec![0x21; 800]),
+				keyframe: true,
+			})
+			.unwrap();
+		audio.cut(None).unwrap();
+		out.extend(poll_frames(&mut measured));
+	}
+	let _finished = audio.finish().unwrap();
+	catalog.finish().unwrap();
+	out.extend(drain_frames(&mut measured).await);
+	assert_eq!(access_units(&out), 100 - measured.dropped() as usize);
+	// Measure only the padded stream. The first null marks the switch on the wire.
+	let bytes: Vec<_> = out.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
+	let first = bytes
+		.as_chunks::<188>()
+		.0
+		.iter()
+		.position(|packet| *packet == super::export::NULL_PACKET)
+		.expect("padding began");
+	let padded = &bytes[first * 188..];
+	assert_eq!(Clocked::of(padded).rate(), 240_640);
+	for pair in pcr_positions(padded).windows(2) {
+		assert_eq!(pair[1].0 - pair[0].0, 4);
 	}
 }
 

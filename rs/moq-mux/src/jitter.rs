@@ -672,6 +672,7 @@ pub(crate) struct Engine<K, T> {
 	/// seconds (negative for a frame that missed it), and what the frame read a whole [`MARGIN`]
 	/// on, which closed it, had to spare.
 	margin: Option<(f64, f64)>,
+	margin_epoch: u64,
 	/// The [`MARGIN`] under way: when its first frame was read, and the least time to spare so far.
 	spare: Option<(Instant, f64)>,
 	/// Why the next [`Self::push`] fails, once an acquisition found a lag the clock's last
@@ -1147,6 +1148,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			trimmed: 0,
 			out_of_tolerance: 0,
 			margin: None,
+			margin_epoch: 0,
 			spare: None,
 			failed: None,
 		}
@@ -1663,6 +1665,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		match &mut self.spare {
 			Some((start, least)) if read.saturating_duration_since(*start) >= MARGIN => {
 				self.margin = Some((*least, spare));
+				self.margin_epoch += 1;
 				self.spare = None;
 			}
 			Some((_, least)) => *least = least.min(spare),
@@ -2307,6 +2310,11 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// a delay.
 	pub fn margin(&self) -> Option<f64> {
 		self.margin.map(|(least, closing)| least.min(closing))
+	}
+
+	/// Number of completed margin windows, independent of the reported value.
+	pub fn margin_epoch(&self) -> u64 {
+		self.margin_epoch
 	}
 
 	/// The least time to spare that lasted, in seconds: the greater of the least over the last
