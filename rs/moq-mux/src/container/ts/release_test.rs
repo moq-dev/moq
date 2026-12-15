@@ -1553,11 +1553,27 @@ fn meter(data: &[u8]) -> super::stats::Snapshot {
 	stats
 }
 
+/// `data` read by the semantic importer a datagram at a time: the step that ends its identity, if
+/// any, and what its meter counted up to there.
+fn semantic(data: &[u8]) -> (Option<super::Step>, super::stats::Snapshot) {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+	let mut import = super::Import::new(broadcast, catalog.reserve());
+	for chunk in data.chunks(7 * 188) {
+		if let Some(restart) = import.decode_or_restart(chunk, None).unwrap() {
+			return (Some(restart.step), import.stats());
+		}
+	}
+	let restart = import.settle().unwrap();
+	(restart.map(|restart| restart.step), import.stats())
+}
+
 /// A stitch declares its seam on every PID crossing it, whichever way the replacement's clock
 /// steps: ahead of each one's first packet after it, an adaptation-only packet flags the break
 /// under the counter that packet continues, the PCR PID's carrying the replacement's first PCR,
-/// so the output meters clean and imports again as one spliced timeline. A PID the replacement
-/// no longer carries takes none, and without stitching nothing is added.
+/// so the output meters clean and imports again as one spliced timeline, or semantically as a
+/// declared rewind back and a continuation forward. A PID the replacement no longer carries takes
+/// none, and without stitching nothing is added.
 #[tokio::test(start_paused = true)]
 async fn a_stitch_declares_its_seam_on_every_pid() {
 	let head = clip(10_000 * fixture::MS, true, false).await;
@@ -1644,13 +1660,32 @@ async fn a_stitch_declares_its_seam_on_every_pid() {
 		);
 		// Imported again, the declared break splices one timeline rather than stepping it.
 		let again = import(&sent).await.objects;
-		let leap = again
-			.windows(2)
-			.map(|pair| pair[1].micros.abs_diff(pair[0].micros))
-			.max();
+		let steps: Vec<Option<u64>> = (again.windows(2))
+			.map(|pair| pair[1].micros.checked_sub(pair[0].micros))
+			.collect();
 		assert!(
-			leap.unwrap() < 200_000,
-			"{step} µs: imported again, the timeline leaps {leap:?} µs"
+			steps.iter().all(|by| by.is_some_and(|by| by < 200_000)),
+			"{step} µs: imported again, the timeline steps {:?} µs",
+			steps.iter().find(|by| !by.is_some_and(|by| by < 200_000))
+		);
+		// Read as elementary streams, media stepping back with the clock ends the identity on a
+		// declared rewind, and a step forward continues it.
+		let (stepped, imported) = semantic(&sent);
+		assert!(
+			match stepped {
+				None => step > 0,
+				Some(super::Step::Rewind { flagged, .. }) => step < 0 && flagged,
+				Some(_) => false,
+			},
+			"{step} µs: imported semantically, {stepped:?}"
+		);
+		assert_eq!(
+			(
+				imported.continuity_count_error,
+				imported.pcr_discontinuity_indicator_error
+			),
+			(0, 0),
+			"{step} µs: imported semantically, every break declared"
 		);
 	}
 
