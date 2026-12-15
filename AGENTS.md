@@ -1,3 +1,5 @@
+Using MoQ in your own project? Follow `skills/moq/SKILL.md`; the rest is for contributors.
+
 MoQ (Media over QUIC) is a live media delivery protocol providing real-time latency at massive scale.
 
 # Context
@@ -44,6 +46,6 @@ The API is the most important thing to get right: a bad shape costs a breaking c
 - **Upstreams**: `moq-dev/web-transport`, `moq-dev/kodecs`, `kixel-ai/rind`, `kixel-ai/swole`, `kixel-ai/kla`, `kixelated/mp4-atom`, and `kixel-ai/quest`.
 - **Downstreams**: `moq-dev/moq.pro` (private; CDN fleet & dashboard), `moq-dev/obs` (OBS plugin, `@moq/obs`, and `moq-ingest`), `moq-dev/studio`, `moq-dev/moq.dev`, `moq-dev/hang.live`, `kixel-ai/kixel.ai` (private), `kixel-ai/code` (private), and `kixel-ai/rust2` (`moq-net` consumer).
 
-Install [Quest](https://github.com/kixel-ai/quest/blob/main/SETUP.md) on the host so `quest` is on `PATH` before entering the dev shell.
+Contributors: Install [Quest](https://github.com/kixel-ai/quest/blob/main/SETUP.md) on the host so `quest` is on `PATH` before entering the dev shell.
 Before any work, run `quest context` and follow it, unless this session already holds its rules.
 Change skills upstream in kixel-ai/quest and bump the flake input.

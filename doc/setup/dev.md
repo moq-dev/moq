@@ -132,12 +132,16 @@ WebCodecs fallback, with Nix. On Windows it downloads the published package of
 the same version instead, and fails until npm has that version.
 
 Run `just` recipes from **Git Bash**, not PowerShell or `cmd`: they need
-`bash`. `just dev` probes for a free TCP and UDP port starting at 4443. If a rebuild fails with "Access is denied",
-a previous relay is still running:
+`bash`. `just dev` probes for a free TCP and UDP port starting at 4443.
 
-```bat
-taskkill /IM moq-relay.exe /F
-taskkill /IM moq.exe /F
+If a rebuild fails with "Access is denied", stop your previous demo with Ctrl+C
+in its console. To run it in the background from PowerShell, save the Git Bash
+process at launch and stop only its tree when you're done.
+
+```powershell
+$demo = Start-Process "$env:ProgramFiles\Git\bin\bash.exe" -ArgumentList '-c "just dev"' -PassThru
+# Later, in the same PowerShell session
+if (!$demo.HasExited) { taskkill /PID $demo.Id /T /F }
 ```
 
 ## Before opening a pull request
