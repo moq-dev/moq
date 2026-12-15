@@ -436,6 +436,9 @@ pub struct Config {
 	/// `None` retains selection for CPU and native decoder/capture surfaces.
 	#[cfg(target_os = "linux")]
 	pub input: Option<crate::frame::vulkan::Device>,
+	/// The DXGI adapter that owns the exported texture. CPU frames have no affinity.
+	#[cfg(target_os = "windows")]
+	pub(crate) adapter_luid: Option<u64>,
 	/// The hardware the encoder opens. [`Device::Auto`] (the default) picks
 	/// one: VA-API the first render node that encodes, decodes, and scales, so a
 	/// DMA-BUF moves between them without a copy; NVENC the first CUDA device, or
@@ -469,6 +472,8 @@ impl Config {
 			resize: None,
 			#[cfg(target_os = "linux")]
 			input: None,
+			#[cfg(target_os = "windows")]
+			adapter_luid: None,
 			device: Device::Auto,
 		}
 	}

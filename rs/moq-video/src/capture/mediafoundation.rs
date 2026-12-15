@@ -24,14 +24,13 @@ use windows::Win32::Devices::Properties::{
 use windows::Win32::Foundation::E_ACCESSDENIED;
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Media::MediaFoundation::{
-	IMF2DBuffer, IMFActivate, IMFAttributes, IMFDXGIDeviceManager, IMFMediaSource, IMFSample, IMFSourceReader,
-	IMFSourceReaderEx, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+	IMF2DBuffer, IMFActivate, IMFDXGIDeviceManager, IMFMediaSource, IMFSample, IMFSourceReader, IMFSourceReaderEx,
+	MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
 	MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
 	MF_E_NO_MORE_TYPES, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
 	MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
 	MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_ENDOFSTREAM,
-	MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFMediaType_Video,
-	MFVideoFormat_NV12,
+	MFCreateMediaType, MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFMediaType_Video, MFVideoFormat_NV12,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::core::{GUID, HSTRING, Interface, PCWSTR, PWSTR};
@@ -43,6 +42,7 @@ use super::{Config, Stream};
 use crate::Error;
 use crate::frame::d3d11::Texture;
 use crate::frame::{I420, Surface};
+use crate::mf::{ComGuard, Locked, create_attributes, create_d3d_device, mf_err, pack_2x32, unpack_2x32};
 
 /// List Media Foundation capture devices by their stable symbolic links.
 pub(super) fn cameras() -> Result<Vec<super::Camera>, Error> {
@@ -88,7 +88,6 @@ pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<Stream
 		Box::new(guard),
 	))
 }
-use crate::mf::{ComGuard, Locked, create_d3d_device, mf_err, pack_2x32, unpack_2x32};
 
 /// Select the actual source format before asking the video processor for NV12.
 /// Setting only the output dimensions can upscale the default VGA input.
@@ -363,14 +362,6 @@ impl Drop for Camera {
 			let _ = self.source.Shutdown();
 		}
 	}
-}
-
-fn create_attributes(capacity: u32) -> Result<IMFAttributes, Error> {
-	let mut attrs: Option<IMFAttributes> = None;
-	unsafe {
-		MFCreateAttributes(&mut attrs, capacity).map_err(|e| mf_err("create attributes", e))?;
-	}
-	attrs.ok_or_else(|| Error::codec(anyhow::anyhow!("MFCreateAttributes returned null")))
 }
 
 /// Which device to open.

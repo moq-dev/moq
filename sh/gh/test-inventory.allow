@@ -31,8 +31,9 @@ ignore rs/moq-video/src/frame.rs::wgc_conversion_scales_to_the_asked_size /quest
 ignore rs/moq-video/src/frame.rs::wgc_conversion_workload /quest/parked/video-hardware.md
 ignore rs/moq-video/src/frame/vulkan_test.rs::radv_encodes_a_native_bgra_slot_at_two_sizes /quest/m3/gpu-ci.md
 ignore rs/moq-video/src/frame/vulkan_test.rs::vulkan_gpu_device /quest/m3/gpu-ci.md
-ignore rs/moq-video/src/render/export/dx12.rs::exports_an_nv12_texture /quest/parked/video-hardware.md
-ignore rs/moq-video/src/render/export/dx12.rs::media_foundation_encodes_the_export_in_place /quest/parked/video-hardware.md
+ignore rs/moq-video/src/render/export/dx12/tests.rs::exports_an_nv12_texture /quest/parked/video-hardware.md
+ignore rs/moq-video/src/render/export/dx12/tests.rs::media_foundation_encodes_on_each_adapter /quest/parked/video-hardware.md
+ignore rs/moq-video/src/render/export/dx12/tests.rs::media_foundation_encodes_the_export_in_place /quest/parked/video-hardware.md
 ignore rs/moq-video/src/render/export/vulkan.rs::radv_exporter_prefers_vulkan_to_vaapi /quest/m3/gpu-ci.md
 ignore rs/moq-video/src/render/export/vulkan.rs::vulkan_export_round_trips /quest/m3/gpu-ci.md
 ignore rs/moq-video/src/render/renderer.rs::decoded_frames_reach_the_gpu_without_a_download /quest/0.22.x/vaapi-render-tests.md

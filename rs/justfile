@@ -104,7 +104,8 @@ windows-test:
     run just rs test --manifest-path rs/moq-auth/Cargo.toml
     run just rs test -p kio -p hang -p moq-tokio -p kuic-sock -p moq-relay
     run just rs test -p moq-cli --bin moq --no-default-features --features capture -E 'test(=devices::tests::video_enumeration_after_wasapi)'
-    run just rs test -p moq-video --no-default-features --features render -E 'test(/^render::export::/)'
+    run just rs test -p moq-video --no-default-features --features render,openh264 \
+        -E 'test(/^render::export::/) | test(=encode::backend::mediafoundation::tests::a_missing_adapter_never_selects_another_encoder)'
     finish
 
 # Test the io_uring relay path on a kernel that supports it.
