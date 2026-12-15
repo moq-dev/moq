@@ -3331,6 +3331,21 @@ export class Consumer implements Reader {
 		// this scope may ask for, as the rows a peer is told keep it.
 		const sharing = (from: Path.Valid, candidates: readonly Candidate[]) =>
 			candidates.filter(({ only, alone }) => scope.shares(from, only, alone));
+		// A row above the listed members serves the listing only through them: from each one
+		// beneath it, an exact listing asking for that member itself.
+		const above = (path: Path.Valid, candidates: readonly Candidate[]) => {
+			const members = heads.filter((head) => head !== path && Path.hasPrefix(path, head));
+			if (members.length === 0) return sharing(path, candidates);
+			return candidates.filter(({ only, alone }) =>
+				members.some(
+					(head) => (reach !== "above" || (only?.admits(head) ?? true)) && scope.shares(head, only, alone),
+				),
+			);
+		};
+		// The root's row stands for a request at the root, where this scope may ask for it: only a
+		// candidate that serves the root itself, as a request there resolves.
+		const rooted = (path: Path.Valid, candidates: readonly Candidate[]) =>
+			scope.matches(root) ? sharing(root, claiming(candidates, root)) : above(path, candidates);
 		const present = (entry: Candidate): Presented => ({
 			ref: entry.ref,
 			route: entry.route,
@@ -3376,7 +3391,7 @@ export class Consumer implements Reader {
 					const relative = key(path);
 					if (relative === undefined) continue;
 					if (relative === Path.empty()) {
-						const claims = sharing(root, claiming(candidates, root));
+						const claims = rooted(path, candidates);
 						if (claims.length === 0) continue;
 						// Hold the empty path's place in the order the snapshot lists its first claim.
 						if (atRoot.length === 0) next.set(Path.empty(), present(claims[0]));
@@ -3384,7 +3399,7 @@ export class Consumer implements Reader {
 						continue;
 					}
 					// The preferred candidate wins, unless a higher epoch of its identity supersedes it.
-					const entry = firstEligible(sharing(path, candidates));
+					const entry = firstEligible(above(path, candidates));
 					if (entry) next.set(relative, present(entry));
 				}
 				const covering = best(atRoot);
@@ -3401,7 +3416,7 @@ export class Consumer implements Reader {
 				const atRoot: Filed<Candidate>[] = [];
 				for (const prefix of coveringPrefixes(root)) {
 					const candidates = snapshot.get(prefix);
-					if (candidates && seen(prefix)) file(atRoot, prefix, sharing(root, claiming(candidates, root)));
+					if (candidates && seen(prefix)) file(atRoot, prefix, rooted(prefix, candidates));
 				}
 				return best(atRoot);
 			},

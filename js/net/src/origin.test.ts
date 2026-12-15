@@ -4358,6 +4358,63 @@ test("a reader rooted beneath an exact claim sees it once in its root row", asyn
 	origin.close();
 });
 
+// A listing rooted beneath a claim from an exact handle shows it where it serves one of the
+// listed paths there, not where it serves only the root, which the listing may not ask for.
+test("a listing rooted beneath an exact claim shows it where it serves a listed path", async () => {
+	for (const peer of [false, true]) {
+		const origin = new Producer();
+		const exact = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
+		const id = Identity.random();
+		const handle = peer
+			? wireOf(exact).receive(Path.from("room"), WireRoute.normalize({ identity: id }))
+			: exact.claim(Path.from("room"), { identity: { id, epoch: 0n } });
+		const reader = origin.scopeExact(Path.from("room/a"), [Path.from("b")]);
+		await settle();
+		const shown: Record<string, string[]> = {};
+		for (const [name, at, options] of [
+			["covering", Path.empty(), { covering: true }],
+			["plain", Path.empty(), {}],
+			["exact", Path.from("b"), { exact: true }],
+		] as const) {
+			const view = await announcedView(reader, at, options);
+			shown[name] = [...view.peek().keys()];
+			await view.close();
+		}
+		expect({ peer, shown }).toEqual({
+			peer,
+			shown: { covering: [Path.empty()], plain: [], exact: [Path.empty()] },
+		});
+		handle.close();
+		origin.close();
+	}
+});
+
+// A listing of a path beneath a broadcast or claim from a handle limited to that one exact path
+// does not show it: it serves nothing there. One from a prefix scope or the origin itself does.
+test("a listing beneath an exact broadcast does not show it", async () => {
+	for (const kind of ["exact broadcast", "exact claim", "prefix broadcast", "broadcast"] as const) {
+		const origin = new Producer();
+		const handle =
+			kind === "prefix broadcast"
+				? origin.scope(Path.empty(), Path.Prefixes.parse([Path.from("room")]))
+				: kind === "broadcast"
+					? origin
+					: origin.scopeExact(Path.empty(), [Path.from("room")]);
+		const made = kind === "exact claim" ? handle.claim(Path.from("room")) : handle.route(Path.from("room"));
+		await settle();
+		const shown: string[][] = [];
+		for (const options of [{ covering: true }, { exact: true }]) {
+			const view = await announcedView(origin, Path.from("room/a"), options);
+			shown.push([...view.peek().keys()]);
+			await view.close();
+		}
+		const expected = kind.startsWith("exact") ? [] : [Path.from("room")];
+		expect({ kind, shown }).toEqual({ kind, shown: [expected, expected] });
+		made.close();
+		origin.close();
+	}
+});
+
 // A claim filed at nested exact paths is one route of its identity, however many filings cover the
 // path: a standby that cycles through the alternates meets it once per round.
 test("a claim filed at nested exact paths is one alternate", () => {
