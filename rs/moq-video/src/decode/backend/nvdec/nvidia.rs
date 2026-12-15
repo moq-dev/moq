@@ -89,19 +89,30 @@ fn round_trip(mut encoder: Encoder, mut decoder: Box<dyn Backend>, w: u32, h: u3
 	out
 }
 
-/// Counts `cuvidGetDecoderCaps` calls, forwarding each to the driver.
-static CAPS_QUERIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+	/// `cuvidCreateDecoder` calls this thread made through [`counting_api`].
+	static CREATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
-unsafe extern "C" fn counting_caps(caps: *mut CUVIDDECODECAPS) -> cuvid::Status {
-	CAPS_QUERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-	// SAFETY: forwards the caller's pointer unchanged to the real entry point.
-	unsafe { (cuvid::Api::get().unwrap().get_decoder_caps)(caps) }
+unsafe extern "C" fn counting_create(decoder: *mut CUvideodecoder, info: *mut CUVIDDECODECREATEINFO) -> cuvid::Status {
+	CREATES.set(CREATES.get() + 1);
+	// SAFETY: forwards the caller's pointers unchanged to the real entry point.
+	unsafe { (cuvid::Api::get().unwrap().create_decoder)(decoder, info) }
+}
+
+/// The driver's entry points, counting `cuvidCreateDecoder` calls in [`CREATES`]. The
+/// parser calls back on the thread feeding it, so a test counts only its own decoders.
+fn counting_api() -> &'static cuvid::Api {
+	Box::leak(Box::new(cuvid::Api {
+		create_decoder: counting_create,
+		..*cuvid::Api::get().unwrap()
+	}))
 }
 
 /// The transcode feed drains at every group end, so a drain must leave the
 /// decoder decoding the next keyframe and everything behind it, without
-/// asking the driver for caps again: that query is serialized across every
-/// process on the GPU and takes milliseconds.
+/// creating the decoder again: the driver serializes that across every
+/// process on the GPU, at tens of milliseconds each.
 #[test]
 #[ignore = "requires NVIDIA NVDEC; run just rs nvidia"]
 fn nvdec_decodes_after_a_flush() {
@@ -112,10 +123,8 @@ fn nvdec_decodes_after_a_flush() {
 	})
 	.unwrap();
 	let mut decoder = Nvdec::new(&Codec::H264.into(), &decode_config(None)).expect("NVDEC H.264 decoder");
-	decoder.state.api = Box::leak(Box::new(cuvid::Api {
-		get_decoder_caps: counting_caps,
-		..*cuvid::Api::get().unwrap()
-	}));
+	decoder.state.api = counting_api();
+	let created = CREATES.get();
 	let rgba = gradient_rgba(w, h);
 
 	let mut decoded = Vec::new();
@@ -146,10 +155,74 @@ fn nvdec_decodes_after_a_flush() {
 		assert_eq!(timestamps, &expected, "group {group} after {group} flushes");
 	}
 	assert_eq!(
-		CAPS_QUERIES.load(std::sync::atomic::Ordering::Relaxed),
+		CREATES.get() - created,
 		1,
-		"only the decoder the first group created asked for caps"
+		"the first keyframe created the decoder, and no flush created another"
 	);
+}
+
+/// A stream given a pool takes its idle decoder instead of creating one, decodes as a
+/// fresh decoder would, and gives the decoder back when it closes, for the next stream.
+#[test]
+#[ignore = "requires NVIDIA NVDEC; run just rs nvidia"]
+fn a_pooled_decoder_serves_one_stream_after_another() {
+	let (w, h) = (320u32, 240u32);
+	let pool = crate::decode::Pool::new(crate::decode::PoolConfig::new(2));
+	assert!(
+		pool.prewarm(Codec::H264, &crate::Device::Auto).unwrap(),
+		"prewarm created a decoder"
+	);
+	assert_eq!(pool.idle(), 1);
+	let config = DecodeConfig {
+		pool: Some(pool.clone()),
+		..decode_config(None)
+	};
+	let expected = I420::from_rgba(&gradient_rgba(w, h), w * 4, crate::Size::new(w, h)).unwrap();
+	let api = counting_api();
+	let created = CREATES.get();
+
+	for stream in 0..3 {
+		let encoder = Encoder::new(&EncodeConfig {
+			backend: EncodeBackend::Software,
+			..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
+		})
+		.unwrap();
+		let mut decoder = Nvdec::new(&Codec::H264.into(), &config).expect("NVDEC H.264 decoder");
+		decoder.state.api = api;
+		let decoded = round_trip(encoder, Box::new(decoder), w, h);
+		assert_eq!(decoded.len(), 10, "stream {stream}");
+		for (timestamp, i420) in &decoded {
+			assert_eq!((i420.width, i420.height), (w, h), "stream {stream} at {timestamp}");
+			assert!(mae(i420.y(), expected.y()) < 8, "stream {stream}: Y plane corrupt");
+			assert!(mae(i420.u(), expected.u()) < 8, "stream {stream}: U plane corrupt");
+		}
+		assert_eq!(pool.idle(), 1, "stream {stream} gave the one decoder back");
+	}
+	assert_eq!(CREATES.get(), created, "every stream took the prewarmed decoder");
+}
+
+/// A stream larger than the pool's pictures creates a decoder of its own and leaves the
+/// pool as it was, also when it closes.
+#[test]
+#[ignore = "requires NVIDIA NVDEC; run just rs nvidia"]
+fn a_stream_past_the_pool_picture_bypasses_the_pool() {
+	let (w, h) = (320u32, 240u32);
+	let pool = crate::decode::Pool::new(crate::decode::PoolConfig {
+		max_idle: 2,
+		max_picture: crate::Size::new(160, 128),
+	});
+	let config = DecodeConfig {
+		pool: Some(pool.clone()),
+		..decode_config(None)
+	};
+	let encoder = Encoder::new(&EncodeConfig {
+		backend: EncodeBackend::Software,
+		..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
+	})
+	.unwrap();
+	let decoder = Nvdec::open(&Codec::H264.into(), &config).expect("NVDEC H.264 decoder");
+	assert_eq!(round_trip(encoder, decoder, w, h).len(), 10);
+	assert_eq!(pool.idle(), 0, "a decoder sized to one stream never joins the pool");
 }
 
 /// H.264 through the real hardware: openh264 encodes a gradient (Annex-B,

@@ -67,16 +67,27 @@ pub(crate) struct Pipeline {
 	/// before takes its entry without opening an encoder again. Only the probe is
 	/// reused: the rung still takes a fresh name.
 	probed: VecDeque<Published>,
-	/// The retirement signal for each rung name being served. Keyed by name
-	/// rather than reaped when a task exits, since the entry a name maps to is
-	/// always the newest task for it and a signal sent to one that already ended
-	/// goes nowhere.
-	serving: HashMap<String, tokio::sync::watch::Sender<bool>>,
+	/// What the ladder holds for a published rung, from when it is first asked for or kept
+	/// warm until it retires. Keyed by name rather than reaped when a task exits, since the
+	/// entry a name maps to is always the newest task for it and a signal sent to one that
+	/// already ended goes nowhere.
+	serving: HashMap<String, Serving>,
 	/// Whether the ladder left out a rung whose probe failed, so a later snapshot of the
 	/// same picture tries it again: an encoder out of sessions refuses a size it takes later.
 	incomplete: bool,
 	/// Fires once the source catalog has finished, for every rung served off this ladder.
 	ending: (tokio::sync::watch::Sender<bool>, rung::Retire),
+	/// The encoders and decoders being opened ahead of demand, which stop with the ladder.
+	warming: tokio::task::JoinSet<()>,
+}
+
+/// What a ladder holds for one published rung.
+#[derive(Default)]
+struct Serving {
+	/// The retirement signal of the task serving it, once it has been asked for.
+	retired: Option<tokio::sync::watch::Sender<bool>>,
+	/// The encoder it keeps open between demand sessions, when the transcoder warms them.
+	warm: Option<rung::Warm>,
 }
 
 /// A ladder that stops serving, the transcoder cancelled included, leaves no
@@ -123,6 +134,7 @@ impl Pipeline {
 			serving: HashMap::new(),
 			incomplete: false,
 			ending: rung::Retire::channel(),
+			warming: tokio::task::JoinSet::new(),
 		};
 
 		// `resolve` takes the source it resolves against, since `follow` calls it
@@ -133,9 +145,63 @@ impl Pipeline {
 		tracing::info!(source = %ladder.name, rungs = rungs.len(), "transcoding");
 		// Publish the ladder before any rung can be asked for, so a cursor holds
 		// every handle and can bill a pipeline too short to show up as an edge.
-		ladder.active.publish(rungs.iter().map(|published| &published.rung), []);
-		ladder.rungs = rungs;
+		ladder.publish(rungs);
+		ladder.prewarm_decoder();
 		Ok(ladder)
+	}
+
+	/// Publish `rungs` as the ladder, retiring whatever it does not carry forward: a height
+	/// it has no room for, and a height it kept at a picture it is no longer serving, whose
+	/// replacement is a fresh name. Either way the track ends, so a subscriber reselects the
+	/// way it would on any other rendition change.
+	///
+	/// A warm encoder lives exactly as long as its rung is published: a fresh rung's opens
+	/// here, a carried rung keeps its own, and a retired rung's closes with the last task
+	/// serving it.
+	fn publish(&mut self, rungs: Vec<Published>) {
+		let mut retired = Vec::new();
+		for published in &self.rungs {
+			if rungs.iter().any(|other| other.rung == published.rung) {
+				continue;
+			}
+			if let Some(Serving {
+				retired: Some(retired), ..
+			}) = self.serving.remove(&published.rung.name)
+			{
+				let _ = retired.send(true);
+			}
+			retired.push(published.rung.name.as_str());
+		}
+		self.active
+			.publish(rungs.iter().map(|published| &published.rung), retired);
+
+		// Forget the opens that finished, so a source that keeps resizing holds none of them.
+		while self.warming.try_join_next().is_some() {}
+		if self.config.warm()
+			&& let (Some(width), Some(height)) = (self.rendition.coded_width, self.rendition.coded_height)
+		{
+			// The space the source's frames arrive in unless they carry their own.
+			let color = moq_video::Color::infer(moq_video::Size::new(width, height));
+			for published in &rungs {
+				let serving = self.serving.entry(published.rung.name.clone()).or_default();
+				if serving.warm.is_some() {
+					continue;
+				}
+				let warm = rung::Warm::default();
+				serving.warm = Some(warm.clone());
+				self.warming
+					.spawn(rung::prewarm(self.config.clone(), published.rung.clone(), color, warm));
+			}
+		}
+		self.rungs = rungs;
+	}
+
+	/// Open an idle decoder for the feed ahead of demand, when the transcoder pools them.
+	fn prewarm_decoder(&mut self) {
+		if self.config.decoder.pool.is_some() {
+			let feed = self.feed.clone();
+			self.warming.spawn_blocking(move || feed.prewarm());
+		}
 	}
 
 	/// Resolve the configured rungs against a source rendition.
@@ -232,7 +298,8 @@ impl Pipeline {
 	pub(crate) fn rung(&mut self, name: &str) -> Option<rung::Rung> {
 		let published = self.rungs.iter().find(|published| published.rung.name == name)?;
 		let (retired, retire) = rung::Retire::channel();
-		self.serving.insert(published.rung.name.clone(), retired);
+		let serving = self.serving.entry(published.rung.name.clone()).or_default();
+		serving.retired = Some(retired);
 
 		Some(rung::Rung {
 			source: self.rendition.track(&self.name).to_string(),
@@ -246,6 +313,7 @@ impl Pipeline {
 			info: published.rung.clone(),
 			retire,
 			ending: self.ending.1.clone(),
+			warm: serving.warm.clone(),
 		})
 	}
 
@@ -326,41 +394,26 @@ impl Pipeline {
 		};
 
 		if rebuilt {
-			for retired in self.serving.values() {
-				let _ = retired.send(true);
+			for (_, serving) in self.serving.drain() {
+				if let Some(retired) = serving.retired {
+					let _ = retired.send(true);
+				}
 			}
-			self.serving.clear();
 			self.feed = Feed::new(
 				self.source.clone(),
 				rendition.track(&name).to_string(),
 				rendition.clone(),
 				self.config.decoder(),
 			);
+			self.prewarm_decoder();
 		}
 		self.name = name;
 		self.rendition = rendition;
 		self.scale = scale;
 		self.incomplete = !complete;
 
-		// Retire whatever the new ladder does not carry forward: a height it has no
-		// room for, and a height it kept at a picture it is no longer serving,
-		// whose replacement is a fresh name. Either way the track ends, so a
-		// subscriber reselects the way it would on any other rendition change.
-		let mut retired = Vec::new();
-		for published in &self.rungs {
-			if rungs.iter().any(|other| other.rung == published.rung) {
-				continue;
-			}
-			if let Some(retired) = self.serving.remove(&published.rung.name) {
-				let _ = retired.send(true);
-			}
-			retired.push(published.rung.name.as_str());
-		}
-
 		tracing::info!(source = %self.name, rungs = rungs.len(), "source changed; ladder resolved again");
-		self.active
-			.publish(rungs.iter().map(|published| &published.rung), retired);
-		self.rungs = rungs;
+		self.publish(rungs);
 	}
 }
 
@@ -621,5 +674,85 @@ mod tests {
 		pipeline.adopt(next, resolved).await;
 		assert_eq!(pipeline.name, "nano");
 		assert_eq!(scale(&mut pipeline), moq_net::Timescale::NANO);
+	}
+
+	/// A one-rung software ladder of a 640x360 source, warming its encoders or not, with the
+	/// source that keeps it alive.
+	async fn ladder(warm: bool) -> (Pipeline, moq_net::broadcast::Producer) {
+		let source = moq_net::broadcast::Info::default().produce();
+		let config = Config {
+			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				warm,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
+			source: None,
+			..Default::default()
+		};
+		let decoders = catalog::Decoders::new(config.decoder());
+		let pipeline = Pipeline::new(
+			source.consume(),
+			config,
+			active::Producer::default(),
+			decoders,
+			"video".into(),
+			video(640, 360),
+			hang::container::TIMESCALE,
+		)
+		.await
+		.unwrap();
+		(pipeline, source)
+	}
+
+	/// The published rung as a task serving it holds it, once every encoder being opened is open.
+	async fn served(pipeline: &mut Pipeline) -> rung::Rung {
+		while pipeline.warming.join_next().await.is_some() {}
+		let name = pipeline.rungs()[0].rung.name.clone();
+		pipeline.rung(&name).unwrap()
+	}
+
+	/// A warm encoder lives as long as its rung is published. The ladder opens one for every
+	/// rung it publishes, on its first resolve and on a later one alike, and lets go of a
+	/// retired rung's, so that one closes with the last task serving the rung.
+	#[tokio::test]
+	async fn a_warm_encoder_lives_as_long_as_its_rung_is_published() {
+		let (mut pipeline, _source) = ladder(true).await;
+		let first = served(&mut pipeline).await;
+		let warm = first.warm.as_ref().expect("a warm ladder keeps an encoder per rung");
+		assert!(
+			warm.lock().unwrap().is_some(),
+			"opened when the rung was first published"
+		);
+		let retired = std::sync::Arc::downgrade(warm);
+
+		let mut snapshot = Video::default();
+		snapshot.insert("video", video(480, 360)).unwrap();
+		assert!(pipeline.follow(&snapshot).await.is_none(), "a resize keeps the stream");
+		let second = served(&mut pipeline).await;
+		assert_ne!(second.info.name, first.info.name, "the resize retired the rung");
+		let warm = second.warm.as_ref().expect("the fresh rung keeps one too");
+		assert!(warm.lock().unwrap().is_some(), "opened when the ladder resolved again");
+
+		assert_eq!(
+			retired.strong_count(),
+			1,
+			"only the task serving the retired rung holds its encoder"
+		);
+		drop(first);
+		assert!(retired.upgrade().is_none());
+	}
+
+	/// A ladder that does not warm its encoders holds nothing for a rung until it is asked for.
+	#[tokio::test]
+	async fn a_cold_ladder_holds_no_encoder() {
+		let (mut pipeline, _source) = ladder(false).await;
+		assert!(pipeline.serving.is_empty());
+		assert!(pipeline.warming.is_empty());
+		assert!(served(&mut pipeline).await.warm.is_none());
 	}
 }

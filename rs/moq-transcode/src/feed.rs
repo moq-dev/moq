@@ -114,6 +114,17 @@ impl Feed {
 		}
 	}
 
+	/// Open an idle decoder for this feed's codec in its decoder's pool, for its first
+	/// session to take. Blocks while the driver creates it.
+	pub(crate) fn prewarm(&self) {
+		let Some(codec) = crate::catalog::codec(&self.inner.config) else {
+			return;
+		};
+		if let Err(err) = self.inner.decoder.prewarm(codec) {
+			tracing::warn!(%err, "could not open an idle decoder");
+		}
+	}
+
 	/// Attach to the live feed, starting the shared decode session if idle.
 	/// A listener attached mid-group sees frames without their [`Item::Group`];
 	/// wait for the next boundary before producing.

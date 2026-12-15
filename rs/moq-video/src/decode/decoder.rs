@@ -94,12 +94,33 @@ pub struct Config {
 	/// which a driver whose format enumeration is wrong can defeat. Name the
 	/// encoder's device so a frame passes to it without a copy.
 	pub device: crate::Device,
+	/// Idle hardware decoders to reuse instead of creating one, and to keep this decoder
+	/// for once it closes. `None` (the default) creates and destroys a decoder per stream.
+	/// Only NVDEC pools; other backends ignore it.
+	pub pool: Option<super::Pool>,
 }
 
 impl Config {
 	/// A default config: automatic backend selection, native output, no scaling.
 	pub fn new() -> Self {
 		Self::default()
+	}
+
+	/// Create one idle decoder for `codec` in [`pool`](Self::pool), for a stream this config
+	/// opens to take. Returns whether one was added: none is without a pool, while the pool
+	/// is full, or when [`backend`](Self::backend) cannot pick a decoder that pools.
+	///
+	/// Blocks while the driver creates it, so run it off an async executor.
+	pub fn prewarm(&self, codec: Codec) -> Result<bool, Error> {
+		let pools = match &self.backend {
+			Backend::Auto | Backend::Hardware => true,
+			Backend::Software => false,
+			Backend::Named(name) => name == "nvdec",
+		};
+		match &self.pool {
+			Some(pool) if pools => pool.prewarm(codec, &self.device),
+			_ => Ok(false),
+		}
 	}
 }
 
