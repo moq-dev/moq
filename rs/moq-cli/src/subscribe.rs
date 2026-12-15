@@ -222,6 +222,9 @@ pub struct SubscribeArgs {
 	/// overriding the catalog's recorded multiplex rate.
 	pub mux_rate: Option<u64>,
 
+	/// Any of these elementary stream filters, or every stream when empty (TS only).
+	pub tracks: Vec<moq_mux::container::ts::TrackFilter>,
+
 	/// Write the passthrough track back out instead of muxing the media (TS only).
 	pub passthrough: bool,
 
@@ -798,7 +801,8 @@ impl Subscribe {
 		// selects the `mpegts` catalog extension so undecoded elementary streams
 		// (SCTE-35, teletext, KLV, ...) are re-emitted verbatim on their PIDs.
 		let catalog = self.source.catalog::<moq_mux::container::ts::Ext>(self.catalog).await?;
-		let mut ts = moq_mux::container::ts::Export::new(self.source, catalog, self.args.max_delay);
+		let mut ts = moq_mux::container::ts::Export::new(self.source, catalog, self.args.max_delay)
+			.with_tracks(self.args.tracks);
 		if let Some(mux_rate) = self.args.mux_rate {
 			ts = ts.with_mux_rate(mux_rate).context("invalid --mux-rate")?;
 		}

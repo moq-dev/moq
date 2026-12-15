@@ -139,7 +139,7 @@ pub struct Mpegts {
 	/// every PID plus PSI plus null stuffing, measured between PCRs on import. Not a
 	/// sum of elementary streams; each rendition's `bitrate` keeps its codec meaning.
 	/// Present only while the source is constant-rate, so a VBR or file-paced input
-	/// leaves it absent. Export pads its output with null packets to this rate.
+	/// leaves it absent. An export of the full multiplex uses it to size its padding.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub mux_rate: Option<u64>,
 

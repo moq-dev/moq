@@ -58,6 +58,9 @@ use super::psi;
 use super::release::{Spread, poll_deadline};
 use super::schedule::{self, Buffer, Pace, Schedule};
 
+mod select;
+pub use select::{TrackFilter, TrackKind};
+
 /// PID of the single program's PMT.
 const PMT_PID: u16 = 0x1000;
 /// First elementary-stream PID; each track gets the next one.
@@ -185,6 +188,7 @@ where
 	catalog: Option<S>,
 	/// A snapshot arrived on `catalog` since it was subscribed.
 	cataloged: bool,
+	filters: Vec<TrackFilter>,
 	feed: Feed,
 	/// The identity of the broadcast being exported, `None` for one not resolved through an
 	/// origin.
@@ -458,8 +462,10 @@ enum Read {
 	/// Read to its end: the source ended, the program retired, or a track listed on its PID
 	/// replaced it.
 	Ended,
-	/// The catalog withdrew it before the PMT listed it. A return under the same name reads it on.
+	/// The catalog withdrew it before listing. A return under the same name reads it on.
 	Withdrawn,
+	/// It no longer matches. A return must subscribe again after the buffered tail.
+	Unselected,
 	/// [`Export::follow`] left it on the ended broadcast. The returned catalog resubscribes it.
 	Stale,
 }
@@ -1725,6 +1731,7 @@ where
 			source,
 			catalog: Some(catalog),
 			cataloged: false,
+			filters: Vec::new(),
 			feed: Feed::Live(None),
 			identity,
 			version: VersionNumber::default(),
@@ -1827,8 +1834,18 @@ where
 		}
 	}
 
-	/// Pad the output with null packets to `mux_rate` bits per second, whatever the
-	/// catalog records, which is used as given. Without this the catalog's `mpegts.muxRate`
+	/// Subscribe only to elementary streams matching any of `filters`, plus all program SI.
+	///
+	/// An empty list keeps everything. Otherwise the first catalog of each program must
+	/// match at least one elementary stream. Later updates may remove all matches and
+	/// add new ones. The output is unpadded unless [`Self::with_mux_rate`] sets a rate.
+	pub fn with_tracks(mut self, filters: impl IntoIterator<Item = TrackFilter>) -> Self {
+		self.program.filters = filters.into_iter().collect();
+		self
+	}
+
+	/// Pad the output with null packets to `rate` bits per second, whatever the
+	/// catalog records. Without this or a track selection the catalog's `mpegts.muxRate`
 	/// decides, a packet a slot faster for the export's own clock and framing, and a catalog
 	/// without one leaves the output unpadded.
 	///
@@ -2090,7 +2107,8 @@ where
 		// they go out: at their times on the clock, or at once without one. That's
 		// independent of the catalog: a retained track finishes while the broadcast stays
 		// live, and holding its tail until the catalog closed would strand it indefinitely.
-		let drained = !self.program.tracks.is_empty()
+		// A program that lost its last stream still owes its final PMT and clock slots.
+		let drained = (self.program.psi.is_some() || !self.program.tracks.is_empty())
 			&& self
 				.program
 				.tracks
@@ -2295,8 +2313,14 @@ where
 		{
 			match catalog.poll_next(waiter)? {
 				Poll::Ready(Some(snapshot)) => {
+					if self.program.filters.is_empty() || self.program.cataloged {
+						self.program.held_catalog = Some(snapshot.value);
+					} else {
+						// Selection never waits for the source rate. Check the first snapshot
+						// before a queued revision can supersede it.
+						self.update_catalog(snapshot.value)?;
+					}
 					self.program.cataloged = true;
-					self.program.held_catalog = Some(snapshot.value);
 				}
 				Poll::Ready(None) => {
 					self.program.feed = Feed::Ended;
@@ -2426,6 +2450,7 @@ where
 		let program = &mut self.program;
 		// A catalog that ended gains no rate.
 		if program.mux_rate_override.is_some()
+			|| !program.filters.is_empty()
 			|| program.psi.is_some()
 			|| !program.tracks.is_empty()
 			|| !matches!(program.feed, Feed::Live(_))
@@ -2651,19 +2676,30 @@ where
 	}
 
 	fn update_catalog(&mut self, mut catalog: Catalog<S::Ext>) -> Result<()> {
-		// The MPEG-TS section lives in the extension. The trait only exposes
-		// `mpegts_mut`, and this snapshot is owned, so clone it out (`()` yields the
-		// empty default: no verbatim streams, no preserved PIDs/descriptors).
-		let mpegts = catalog.ext.mpegts_mut().cloned().unwrap_or_default();
+		let mut mpegts = catalog.ext.mpegts_mut().map(std::mem::take).unwrap_or_default();
+		mpegts.validate_catalog(&catalog, self.program.source.path())?;
+		self.program.source.retain_selectable(&mut catalog);
+		let excluded = if self.program.filters.is_empty() {
+			HashSet::new()
+		} else {
+			let excluded = select::retain(&self.program.filters, &mut catalog, &mut mpegts);
+			let matched = !catalog.video.renditions.is_empty()
+				|| !catalog.audio.renditions.is_empty()
+				|| !mpegts.tracks.is_empty();
+			ensure_supported!(
+				matched || self.program.cataloged || self.program.psi.is_some(),
+				"TS track selection matched no elementary stream in the first catalog"
+			);
+			// The source rate describes the entire multiplex.
+			mpegts.mux_rate = None;
+			excluded
+		};
 		let catalog_rate = mpegts.mux_rate.unwrap_or_default();
 		ensure_supported!(
 			self.program.mux_rate_override.is_some() || catalog_rate <= MAX_MUX_RATE - schedule::PACKET,
 			"catalog MPEG-TS multiplex rate {catalog_rate} b/s exceeds {} b/s with export framing",
 			MAX_MUX_RATE - schedule::PACKET
 		);
-		mpegts.validate_catalog(&catalog, self.program.source.path())?;
-		self.program.source.retain_selectable(&mut catalog);
-
 		self.program.program_descriptors = mpegts.program_descriptors.clone();
 		self.program.program = mpegts.program.clone();
 		let mux_rate = match self.program.mux_rate_override {
@@ -2767,11 +2803,11 @@ where
 			}
 		}
 
-		if self.program.psi.is_some() {
-			self.resubscribe(&catalog, &mpegts)?;
-		}
+		// A returning rendition may have moved. Check its announced configuration
+		// before resubscribing could replace the old target and hide that move.
 		self.rebind(&catalog)?;
 		if self.program.psi.is_some() {
+			self.resubscribe(&catalog, &mpegts)?;
 			// A listed track keeps its PID, kind and descriptors, which its packets went out
 			// under, even when the catalog moves it to another track: a stream the source
 			// revises comes under a new name. The timing is not fixed: a `jitter` or
@@ -2788,6 +2824,13 @@ where
 			for (name, track) in self.program.tracks.iter_mut() {
 				track.cataloged = active.contains_key(name);
 				match track.read {
+					// A language or PID can stop matching while its source keeps publishing.
+					// Drop demand now and let only already buffered frames drain.
+					Read::Live | Read::Stale | Read::Withdrawn if !track.cataloged && excluded.contains(name) => {
+						track.release(name, &mut self.jitter, true)?;
+						track.source.stop();
+						track.read = Read::Unselected;
+					}
 					Read::Withdrawn if track.cataloged => track.read = Read::Live,
 					Read::Live if !track.cataloged && !track.listed => {
 						track.release(name, &mut self.jitter, true)?;
@@ -3112,7 +3155,7 @@ where
 		let delay = self.program.delay;
 		let replay = self.program.replay;
 		for (name, track) in self.program.tracks.iter_mut() {
-			if track.read != Read::Stale {
+			if !matches!(track.read, Read::Stale | Read::Unselected) {
 				continue;
 			}
 			let mut resume = track.source.resume();
@@ -3497,6 +3540,7 @@ where
 		next.id = self.next_program;
 		self.next_program += 1;
 		next.replay = self.program.replay;
+		next.filters = self.program.filters.clone();
 		next.mux_rate_override = self.program.mux_rate_override;
 		next.rate_wait = self.program.rate_wait;
 		next
@@ -3921,7 +3965,8 @@ where
 			return Ok(());
 		};
 		let current = psi.pcr_pid().context("PMT without a clock")?;
-		let kept = psi.own_clock() == Some(current)
+		let kept = (psi.own_clock() == Some(current)
+			&& (self.program.filters.is_empty() || !psi.pmt.streams.is_empty()))
 			|| self
 				.program
 				.tracks
@@ -3934,9 +3979,15 @@ where
 		let pmt = self.program_map(pcr_pid)?;
 		let psi = self.program.psi.as_mut().expect("checked above");
 		if pmt != psi.pmt {
+			let empty = !self.program.filters.is_empty() && pmt.streams.is_empty() && !psi.pmt.streams.is_empty();
 			psi.pmt = pmt;
 			self.program.revised = true;
 			self.restate()?;
+			// No next elementary stream can lead this revision. Send it at the next
+			// clock slot, behind any copy already in flight.
+			if empty {
+				self.program.schedule.clock_only()?;
+			}
 		}
 		Ok(())
 	}
@@ -3985,7 +4036,7 @@ where
 			.filter(|(_, track)| {
 				// A track the same identity's return has yet to resubscribe stays, silent on its PID.
 				(!track.cataloged || (track.listed && track.failed()))
-					&& matches!(track.read, Read::Ended | Read::Withdrawn)
+					&& matches!(track.read, Read::Ended | Read::Withdrawn | Read::Unselected)
 					&& track.pack.is_none()
 					&& track.parked.is_empty()
 					&& !self.jitter.holds(&track.key)
@@ -4567,9 +4618,13 @@ where
 	}
 
 	fn clock_running(&self) -> bool {
-		!self.program.delay.is_zero()
-			&& !self.program.schedule.ended()
-			&& self.program.tracks.values().any(|track| track.read == Read::Live)
+		if self.program.delay.is_zero() {
+			return false;
+		}
+		if self.program.tracks.is_empty() {
+			return !self.program.filters.is_empty() && matches!(self.program.feed, Feed::Live(_));
+		}
+		!self.program.schedule.ended() && self.program.tracks.values().any(|track| track.read == Read::Live)
 	}
 
 	/// Whether a track holds frames packed for a PES still to go out.

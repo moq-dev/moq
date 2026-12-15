@@ -157,19 +157,35 @@ moq --connect https://relay.example.com/anon --broadcast camera.hang \
 
 The `fmp4`, `mp4`, `mkv`, `flv`, `h264`, and `h265` exports pick renditions with
 `--video-name`, `--audio-name`, `--video-codec`, `--audio-codec`, `--video <on|off>`,
-and `--audio <on|off>` (both default to `on`). `ts`, `archive`, and the gateways
-export everything and refuse these flags.
+and `--audio <on|off>` (both default to `on`). `archive` and the gateways refuse
+these flags. MPEG-TS has its own repeatable `--track` after `ts`.
 
 ```bash
 moq ... export --video off fmp4 > audio.mp4
 moq ... export --video-name hd --audio off mkv > hd.mkv
+moq ... export ts --track video --track audio:lang=eng --track scte35 > feed.ts
 ```
+
+`export ts` subscribes to every stream by default. Each `--track` adds matches
+by kind (`video`, `audio`, `teletext`, `scte35`), source PID (`pid=501` or
+`pid=0x1f5`), exact catalog name (`name=main`), or language (`lang=eng` or
+`audio:lang=eng`). Match the source's code ignoring case. TS language, teletext
+and subtitle descriptors use three letters. Audio renditions can also carry
+two-letter codes. `en` and `eng` are distinct.
+
+`video` and `audio` select the corresponding catalog renditions. For whole PES
+packets, `video` includes recognized video stream types and `audio` includes LATM
+AAC and DVB AC-3/E-AC-3. Use a PID or name for other private streams.
+Program SI always stays. The first catalog of each program must match an
+elementary stream. Later matches can come and go. A [selective export](/bin/ts#export) skips
+padding unless you specify `--mux-rate`. Passthrough carries the whole multiplex
+and refuses `--track`.
 
 Every export skips a disabled rendition (catalog `enabled: false`). `h264` and
 `h265` move to an enabled sibling when theirs is disabled, and back at its next
-keyframe when it re-enables. The muxed exports declare only enabled renditions
-in their header; one disabled afterwards keeps its track, idle until it
-re-enables.
+keyframe when it re-enables. `fmp4`, `mp4`, `mkv`, and `flv` declare only enabled
+renditions in their header. A rendition disabled afterwards keeps its track,
+idle until it re-enables.
 
 A rendition whose track fails ends alone while the export still reads another, with
 a warning: the muxed exports keep the other media, and the export fails only when

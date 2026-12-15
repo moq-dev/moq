@@ -989,6 +989,7 @@ fn spawn_export(
 			stitch: container.stitch,
 			fragment_duration: container.fragment_duration,
 			mux_rate: container.mux_rate,
+			tracks: container.tracks,
 			passthrough: container.passthrough,
 			rtp: container.rtp.map(|rtp| crate::subscribe::RtpArgs {
 				ssrc: Some(rtp.ssrc.unwrap_or(ssrc)),

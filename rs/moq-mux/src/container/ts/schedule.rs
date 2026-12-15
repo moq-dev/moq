@@ -1377,6 +1377,21 @@ impl Schedule {
 		self.lead = Some(tables);
 	}
 
+	/// Announce a program with no streams left on the running clock. There is no media
+	/// deadline for this copy, so even a low-rate output can take several slots to send it.
+	pub fn clock_only(&mut self) -> Result<()> {
+		let Some(next) = self.next else {
+			return Ok(());
+		};
+		let clock = self.psi.as_ref().ok_or(Error::Unset)?.clock;
+		let by = next * PCR_INTERVAL.as_nanos();
+		let tables = Tables {
+			rate: self.rate(),
+			added: Vec::new(),
+		};
+		self.queue_tables(clock, Timing { by, decode: by }, tables, true)
+	}
+
 	/// Queue an access unit of one frame.
 	#[cfg(test)]
 	pub fn push(&mut self, pid: u16, timing: Timing, packets: Vec<u8>, keyframe: bool) -> Result<()> {
@@ -1421,6 +1436,28 @@ impl Schedule {
 		self.queue(pid, timing, Some((place, prefix)), packets, keyframe, frames)
 	}
 
+	fn queue_tables(&mut self, pid: u16, lead: Timing, tables: Tables, late: bool) -> Result<()> {
+		let pmt = self.pmt.ok_or(Error::Unset)?;
+		let clock = self.psi.as_ref().ok_or(Error::Unset)?.clock;
+		// Later tables wait too, so each version follows the one before it.
+		let mut holds = tables.added;
+		holds.extend([pid, pmt]);
+		let program = Program {
+			clock,
+			rate: tables.rate,
+			holds,
+			leads: pid,
+			laid: self.stated,
+			flags: false,
+		};
+		// The unit they lead keeps its own start.
+		let last = self.last;
+		self.enqueue(pmt, lead, Vec::new(), Some(program)).late |= late;
+		self.last = last;
+		self.retable();
+		Ok(())
+	}
+
 	fn queue(
 		&mut self,
 		pid: u16,
@@ -1432,30 +1469,13 @@ impl Schedule {
 	) -> Result<()> {
 		let charges = std::mem::take(&mut self.charges);
 		if let Some(tables) = self.lead.take() {
-			let pmt = self.pmt.ok_or(Error::Unset)?;
-			let clock = self.psi.as_ref().ok_or(Error::Unset)?.clock;
-			// Later tables wait too, so each version follows the one before it.
-			let mut holds = tables.added;
-			holds.extend([pid, pmt]);
-			let program = Program {
-				clock,
-				rate: tables.rate,
-				holds,
-				leads: pid,
-				laid: self.stated,
-				flags: false,
-			};
 			// They go out ahead of the first byte of a placed unit, which a decode time well past
 			// its placement would otherwise let them hold the lane until, past later tables' due.
 			let lead = Timing {
 				by: place.map_or(timing.by, |(place, _)| place.min(timing.by)),
 				..timing
 			};
-			// The unit they lead keeps its own start.
-			let last = self.last;
-			self.enqueue(pmt, lead, Vec::new(), Some(program));
-			self.last = last;
-			self.retable();
+			self.queue_tables(pid, lead, tables, false)?;
 		}
 		if packets.is_empty() {
 			return Ok(());
