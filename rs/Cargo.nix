@@ -19000,6 +19000,7 @@ rec {
           "transcode" = [
             "dep:moq-transcode"
             "dep:moq-video"
+            "dep:moq-audio"
           ];
           "v4l2" = [
             "moq-video?/v4l2"
@@ -21760,6 +21761,11 @@ rec {
             name = "kio";
             packageId = "kio";
             features = [ "async" ];
+          }
+          {
+            name = "moq-audio";
+            packageId = "moq-audio";
+            usesDefaultFeatures = false;
           }
           {
             name = "moq-json";

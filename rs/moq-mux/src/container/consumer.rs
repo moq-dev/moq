@@ -805,8 +805,12 @@ impl<F: Container> Consumer<F> {
 				let group = self.group;
 				(Item::Frame { group, frame, arrived }, resume)
 			}
-			Some(Event::FrameEnd { end, opens: true }) => (Item::End { group: self.group, end }, end),
-			Some(Event::FrameEnd { end, opens: false }) => return Poll::Ready(Ok(Some(Item::FrameEnd(end)))),
+			// Audio marks the terminal drain wherever it begins in the group. Only
+			// video uses a trailing marker for the previous picture's duration.
+			Some(Event::FrameEnd { end, opens: false }) if self.format.kind() != super::Kind::Audio => {
+				return Poll::Ready(Ok(Some(Item::FrameEnd(end))));
+			}
+			Some(Event::FrameEnd { end, .. }) => (Item::End { group: self.group, end }, end),
 			Some(Event::GroupEnd) => return Poll::Ready(Ok(Some(Item::GroupEnd))),
 			Some(Event::Cut { observed }) => return Poll::Ready(Ok(Some(Item::Cut { observed }))),
 			None => return Poll::Ready(Ok(None)),

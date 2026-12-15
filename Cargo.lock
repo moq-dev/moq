@@ -4913,6 +4913,7 @@ dependencies = [
  "futures",
  "hang",
  "kio",
+ "moq-audio",
  "moq-json",
  "moq-mux",
  "moq-net",

@@ -74,6 +74,7 @@ pub(crate) struct Published {
 /// backend forced by name may not be here at all. Only opening a decoder tells,
 /// so each codec is opened (and dropped) the first time a candidate needs it and
 /// the answer kept for every later snapshot.
+#[derive(Clone)]
 pub(crate) struct Decoders {
 	config: moq_video::decode::Config,
 	/// Each codec probed so far, and whether its decoder opened.
@@ -381,6 +382,7 @@ pub(crate) fn inherit(rungs: &mut [Published], source: &VideoConfig) {
 /// times a change. A scale-less source catalog track's keys are not times: its changes land as early
 /// as they can, in effect for whatever media the reader holds.
 pub(crate) struct Derived {
+	pub(crate) audio: crate::audio::Ladder,
 	producer: moq_mux::catalog::Producer,
 	/// Where the source's renditions are referenced from, when they are passed through.
 	source: Option<Relative>,
@@ -393,6 +395,7 @@ impl Derived {
 	/// Register the (empty) derivative catalog on `output`.
 	pub(crate) fn new(output: &mut moq_net::broadcast::Producer, source: Option<Relative>) -> Result<Self, Error> {
 		Ok(Self {
+			audio: crate::audio::Ladder::default(),
 			producer: moq_mux::catalog::Producer::new(output, moq_mux::catalog::Config::default())?,
 			source,
 			anchor: Anchor::default(),
@@ -414,6 +417,7 @@ impl Derived {
 		let at = self.stamp(snapshot.at)?;
 		let mut guard = self.producer.modify(at)?;
 		populate(&mut guard, &snapshot.value, rungs, self.source.as_ref())?;
+		self.audio.publish(&mut guard.audio)?;
 		guard.commit()?;
 		self.last = Some(at);
 		Ok(())

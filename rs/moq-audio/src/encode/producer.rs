@@ -728,7 +728,7 @@ impl Producer {
 
 	/// Stamp the next codec frame on `anchor`, and count it produced.
 	fn stamp(&mut self, anchor: Anchor) -> Result<Stamp, Error> {
-		let (delay, codec_rate) = (self.encoder.folded_delay(), self.encoder.codec_rate());
+		let (delay, codec_rate) = (self.encoder.unsignaled_delay(), self.encoder.codec_rate());
 		let start = Self::timestamp(anchor, self.frames_produced, delay, codec_rate)?;
 		self.frames_produced += self.encoder.frame_size() as u64;
 		let end = Self::timestamp(anchor, self.frames_produced, delay, codec_rate)?;
@@ -886,7 +886,7 @@ impl Producer {
 	/// stamp would read as duplicates a decoder resets between. Shifting the whole timeline,
 	/// terminal end included, keeps every packet its spacing.
 	fn anchor_at(&self, timestamp_us: u64) -> Anchor {
-		let delay = self.encoder.folded_delay() as u64;
+		let delay = self.encoder.unsignaled_delay() as u64;
 		let rate = u64::from(self.encoder.codec_rate());
 		// Rounded up, as `timestamp` rounds the folded offset down.
 		let priming_us = (delay * 1_000_000).div_ceil(rate);
@@ -1095,7 +1095,7 @@ impl Producer {
 		let codec_rate = self.encoder.codec_rate();
 		let channels = self.encoder.codec_channels() as usize;
 		let source_frames = self.pending.len() / channels;
-		let delay = self.encoder.folded_delay();
+		let delay = self.encoder.unsignaled_delay();
 		let start = Self::timestamp(anchor, self.frames_produced, delay, codec_rate)?;
 		// The source ends where it ends: priming only moves the packets carrying it.
 		let end = Self::timestamp(anchor, self.frames_produced + source_frames as u64, 0, codec_rate)?;

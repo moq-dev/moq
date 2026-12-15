@@ -423,7 +423,7 @@ fn read_general_audio<T: Buf>(reader: &mut BitReader<T>, core: u8) -> Result<boo
 /// its frameLengthFlag (512 or 480 for low delay), at the core's rate, which SBR and PS double
 /// along with the samples. `None` for an object type that codes frames of another length, or a
 /// config that doesn't parse.
-pub(crate) fn frame_duration(mut asc: &[u8]) -> Option<moq_net::Timestamp> {
+pub fn frame_duration(mut asc: &[u8]) -> Option<moq_net::Timestamp> {
 	let mut reader = BitReader::new(&mut asc);
 	let (object_type, core_rate, _) = read_header(&mut reader).ok()?;
 	let (core, _) = read_core(&mut reader, object_type, core_rate).ok()?;
