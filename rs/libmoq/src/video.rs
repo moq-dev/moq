@@ -892,11 +892,10 @@ pub extern "C" fn moq_encode_video_reservation(producer: u32) -> i32 {
 	})
 }
 
-/// Watch whether the encoded video track has subscribers. The encoder publishes every
-/// frame written, subscribed or not; opting in to run the camera and encoder only
-/// while someone watches saves that work but leaves a late subscriber nothing to
-/// fetch from before it arrived. See [`crate::moq_publish_media_demand`] for the
-/// callback contract.
+/// Watch whether the encoded video track has subscribers. Without a lower rendition,
+/// unwatched writes close the encoder and discard the input. Wait for `MOQ_DEMAND_WANTED`
+/// before feeding a finite clip. See [`crate::moq_publish_media_demand`] for the callback
+/// contract.
 ///
 /// Returns a non-zero watcher handle on success, or a negative code on failure.
 ///
@@ -926,7 +925,8 @@ pub unsafe extern "C" fn moq_encode_video_demand(
 /// A backend that pipelines publishes an earlier frame's output here, so a call
 /// that emits nothing is normal rather than an error. While a rung published with a
 /// `lower` rendition is disabled for lack of bandwidth, the frame is dropped
-/// without encoding.
+/// without encoding. Without a lower rendition, unwatched writes drop the frame
+/// and close the encoder until the next viewer.
 ///
 /// Published against a bandwidth allocator, the encoder follows its grant here,
 /// before encoding, so it retunes between frames rather than mid-encode.

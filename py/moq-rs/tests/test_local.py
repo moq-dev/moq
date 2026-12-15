@@ -1938,7 +1938,7 @@ async def test_decode_video_frame():
         track="camera",
     )
 
-    # Seed the track so a subscriber joining below lands on encoded media.
+    # Exercise an encoder that rested before the decoder subscribed.
     rgba = bytes([0x80]) * (320 * 240 * 4)
     await video.cut()
     for i in range(10):

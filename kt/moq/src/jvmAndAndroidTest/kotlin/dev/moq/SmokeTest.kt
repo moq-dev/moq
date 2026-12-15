@@ -1726,7 +1726,7 @@ class SmokeTest {
                         )
                     route.announce()
 
-                    // Seed the track so a subscriber joining below lands on encoded media.
+                    // Exercise an encoder that rested before the decoder subscribed.
                     val rgba = ByteArray(320 * 240 * 4) { 0x80.toByte() }
                     video.cut()
                     for (i in 0 until 10) {

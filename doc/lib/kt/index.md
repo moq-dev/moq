@@ -106,12 +106,13 @@ Moq.connect("https://relay.example.com").use { moq ->
             track = "camera",
         ),
     )
-    // One call at a time: a write made before the last one returns throws Busy, so a camera
-    // that outruns the encoder should drop frames rather than queue them.
+    route.announce()
+    // Wait for a viewer to request the first video group.
+    video.demand().refresh()
     video.write(dev.moq.video.Frame(timestamp = pts, data = rgba))
-    route.announce() // the route mints its own identity: route.identity()
     audio.finish()
     video.finish()
+    viewerDone.await()  // Your app signals when the viewer finishes reading.
     broadcast.end()
     moq.shutdown()
     moq.session.closed()
@@ -142,7 +143,7 @@ shows which module holds each.
 - **Catalog timing.** Each catalog a `CatalogConsumer` yields carries the `timestamp` it takes effect at on the broadcast's media timeline. `CatalogConsumer.subscribe(broadcast, Duration.ZERO)` reads only the newest catalog; a player that holds each update until its media reaches that time passes its playout delay instead, and reads in order every update it may still need.
 - **Disabled renditions.** Audio and video convenience decoders reject a catalog configuration with `enabled: false`. Select an enabled rendition from the latest catalog before opening a decoder. Among the video renditions you can decode, prefer the highest `preference`; `0` is the default and `-1` marks a compatibility transcode. Audio and video subscribe setup returns `MoqException.UnsupportedConfig` when the decoder refuses the codec, layout, or description; a player can then try its next ranked rendition. Decoder faults and later peer or decode failures do not report that setup refusal.
 - **Subscription defaults.** `Subscription.default()` returns moq-net's defaults, whose zero `delay` starts at the newest group and skips a superseded one at once; passing no subscription means the same. `copy` it to change a field; building a `Subscription(...)` must name its `Delay(min, max)`, where a null `max` sets no subscriber limit and a null `min` leaves the target latency unstated. Decoders take the same `Delay`.
-- **Track demand.** Obtain a dynamic track request’s `demand()` before accepting it to watch subscribers through the handoff to its producer. The watch does not keep the track alive and ends when the track closes or the request is rejected. A producer publishes everything you write, subscribed or not, so a late subscriber can fetch the recent past. Capturing only while a producer's `demand()` reports a subscriber is an opt-in that saves the encode but leaves nothing from before the first one. To end a track nobody wants, release its producer once `wantedChanged()` returns false; a subscriber that joined since reads `Dropped`, unless the producer served a track request and a request handler is live, which the next request for the track then serves.
+- **Track demand.** Obtain a dynamic track request’s `demand()` before accepting it to watch subscribers through the handoff to its producer. The watch does not keep the track alive and ends when the track closes or the request is rejected. Raw tracks and audio retain recent writes for late subscribers. A video encoder with no lower rendition drops unwatched writes and closes until the next viewer. Wait for demand before feeding a finite clip. To end a track nobody wants, release its producer once `wantedChanged()` returns false; a subscriber that joined since reads `Dropped`, unless the producer served a track request and a request handler is live, which the next request for the track then serves.
 - **Group refresh.** `demand().refresh()` returns once a subscriber asks for a new group: the first group of a track with none, or a join judged by `TrackInfo(refresh = TrackRefresh(ratio = ..., interval = ...))`. Write a group starting with a keyframe or snapshot, which answers it, then wait again. The ratio asks on a join once the newest group has grown past that many times its first frame; the interval has a request wait until the newest group is that old, which caps how often you make groups however many subscribers ask. A subscriber asks with `consumer.refresh()`, which returns once the request is sent (forwarded upstream, or read by a local publisher); cancelling the coroutine first withdraws it.
 - **Relaying.** An origin that relays between sessions, such as one a server takes as both `publish` and `consume`, needs `proxy`: `OriginProducer(OriginConfig(proxy = true))`. On moq-lite-07 an origin otherwise sends a peer only the broadcasts published on it, not those it learned from its other sessions; older versions forward both either way.
 

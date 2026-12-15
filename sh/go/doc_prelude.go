@@ -12,4 +12,5 @@ var (
 	opusInit, rgba []byte
 	packets        [][]byte
 	pts            uint64
+	viewerDone     <-chan struct{}
 )

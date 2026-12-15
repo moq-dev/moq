@@ -791,7 +791,7 @@ async fn run_step(producer: &mut Producer, work: Work) -> Result<(), Error> {
 			if cut {
 				producer.cut().await?;
 			}
-			producer.write(frame).await?;
+			producer.write_captured(frame).await?;
 		}
 	}
 	Ok(())

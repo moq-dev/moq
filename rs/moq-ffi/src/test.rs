@@ -5203,8 +5203,7 @@ async fn video_raw_publish_consume() {
 		.expect("timed out waiting for video demand to clear")
 		.unwrap();
 
-	// Seed the track before subscribing so the consumer below has encoded media
-	// waiting at the live edge as soon as it joins.
+	// Writes while unwatched leave the rendition discoverable.
 	video.cut().await.unwrap();
 	let rgba = vec![0x80u8; 320 * 240 * 4];
 	for i in 0..5u64 {
@@ -5320,7 +5319,7 @@ async fn video_decode_frame_ownership() {
 	.await
 	.unwrap();
 
-	// Seed the track so a subscriber joining below lands on encoded media.
+	// The decoder joins after unwatched writes closed the encoder.
 	let rgba = vec![0x80u8; 320 * 240 * 4];
 	video.cut().await.unwrap();
 	for i in 0..10u64 {
@@ -5488,6 +5487,11 @@ async fn video_decode_start() {
 	.await
 	.unwrap();
 
+	let consumer = origin.consume();
+	let broadcast_consumer = await_announced(&consumer, "video-decode-start").await;
+	// Keep the camera encoding while the two groups accumulate for late decoders.
+	let raw = broadcast_consumer.subscribe_track("camera".into(), None).await.unwrap();
+
 	// Two groups, the second starting at frame 10.
 	const NEWEST_US: u64 = 10 * 33_333;
 	let rgba = vec![0x80u8; 320 * 240 * 4];
@@ -5504,10 +5508,7 @@ async fn video_decode_start() {
 			.unwrap();
 	}
 
-	let consumer = origin.consume();
-	let broadcast_consumer = await_announced(&consumer, "video-decode-start").await;
 	// The newest group must be cached before `Latest` subscribes, or it would join the first.
-	let raw = broadcast_consumer.subscribe_track("camera".into(), None).await.unwrap();
 	while kio::clock::timeout(TIMEOUT, raw.recv_group())
 		.await
 		.expect("timed out")
@@ -5616,6 +5617,9 @@ async fn video_raw_publish_from_many_threads() {
 	.await
 	.unwrap();
 
+	let reader = spawn_subscribe(&broadcast, &video.demand().unwrap().name())
+		.await
+		.unwrap();
 	// A fresh caller thread per frame, never the one that published.
 	let rgba = std::sync::Arc::new(vec![0x80u8; 320 * 240 * 4]);
 	for i in 0..8u64 {
@@ -5637,25 +5641,6 @@ async fn video_raw_publish_from_many_threads() {
 		.unwrap();
 	}
 
-	// The rendition only exists once the importer parsed the codec config out of
-	// an encoded keyframe, so this is what says the frames really were encoded.
-	// Checked before finishing, which withdraws it again.
-	let consumer = origin.consume();
-	let announced = consumer.announced(MoqAnnounceConfig::default()).unwrap();
-	let announcement = next_announced(&announced).await;
-	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(
-		await_announced(&consumer, &announcement.prefix).await.as_ref(),
-		Duration::ZERO,
-	)
-	.await
-	.unwrap();
-	let catalog = kio::clock::timeout(TIMEOUT, catalog_consumer.next())
-		.await
-		.expect("timed out")
-		.unwrap()
-		.expect("expected catalog");
-	assert_eq!(catalog.video.len(), 1);
-
 	// ...and finished, so the encoder is drained and dropped, from yet another.
 	let closer = video.clone();
 	std::thread::spawn(move || pollster::block_on(closer.finish()))
@@ -5663,6 +5648,7 @@ async fn video_raw_publish_from_many_threads() {
 		.unwrap()
 		.unwrap();
 
+	next_group(&reader, "video").await;
 	broadcast.close().unwrap();
 }
 

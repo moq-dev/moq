@@ -37,8 +37,8 @@
 //!     following the connection's bandwidth grant between frames when
 //!     `encode::Options::bandwidth` carries the connection's allocator (the
 //!     default holds the configured bitrate). While nobody subscribes, a
-//!     rendition with no `encode::Options::lower` ignores the grant and encodes
-//!     at its ceiling, so a later viewer can start on a group cached at that rate.
+//!     rendition with no `encode::Options::lower` drops writes and closes its
+//!     encoder. The next viewer starts a fresh group on a keyframe.
 //!   - [`encode::Encoder`] encodes without publishing, and
 //!     [`encode::Publisher`] publishes frames you encoded yourself.
 //! - [`decode`] subscribes to an H.264, H.265, or AV1 track and decodes it to

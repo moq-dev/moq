@@ -530,7 +530,7 @@ func testDecodeVideoFrame(t *testing.T, surface bool) {
 		t.Fatal(err)
 	}
 
-	// Seed the track so a subscriber joining below lands on encoded media.
+	// Exercise an encoder that rested before the decoder subscribed.
 	rgba := make([]byte, 320*240*4)
 	for i := range rgba {
 		rgba[i] = 0x80

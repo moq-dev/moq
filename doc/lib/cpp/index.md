@@ -147,9 +147,14 @@ ok(audio->write_frame({packet, moq::Timestamp{960, 48'000}}));   // 20 ms
 moq::VideoEncoderOutput output{moq::VideoCodec::h264(), std::nullopt, std::nullopt, std::nullopt};
 auto catalog = ok(moq::MediaCatalogProducer::init(broadcast));
 auto video = ok(moq::VideoProducer::open(catalog, {{moq::VideoPixelFormat::rgba(), 1280, 720, {30000, 1001}}, output, "camera", nullptr}).get());
+ok(route->announce());
+// Wait for a viewer to request the first video group.
+ok(ok(video->demand())->refresh().get());
 ok(video->write({{0, 30'000}, rgba}).get());   // one call at a time: a second one in flight is kBusy
-ok(route->announce()); // each route mints a fresh identity, route->identity()
-ok(broadcast->close()); // keep the producer alive while publishing, then close explicitly
+ok(audio->finish());
+ok(video->finish().get());
+viewer_done.wait();  // Your app signals when the viewer finishes reading.
+ok(broadcast->close());
 ```
 
 Raw video encoders take an exact numerator/denominator frame rate, such as 30000/1001. Their calls are futures, since encoding a frame waits on the codec, and each object runs one at a time: a call made while another is in flight fails with `moq::Error::kBusy` rather than queueing a frame, so a capture callback that outruns the encoder drops frames until the write it is waiting on completes. Producer options hold input, codec settings, track naming, and optional session bandwidth ownership; standalone encoders take only codec settings. For simulcast, give each rendition the next one down as `lower`: it stops encoding, advertised as disabled, while its bandwidth grant cannot fund it, and resumes once the grant recovers. A rung only disables while the session probes for bandwidth, which on native transports takes kuic with BBR3. A pre-encoded video track takes `lower` in its `VideoInit` too, as a `moq::MediaProducer::kTrack` or `kStream`, which only places it one priority below; follow its reservation with `RateControl`, and while it reports disabled, drop the frames, call `set_enabled(false)` after a `discontinuity()`, and `set_enabled(true)` on the keyframe that resumes it. A `MediaTrackStreamProducer` finds its own frames: `set_enabled(false)` drops what is written to it, and after `set_enabled(true)` it resumes at the stream's next keyframe.
@@ -245,7 +250,7 @@ Start every subscription from `moq::subscription_defaults()` and change its fiel
 
 Obtain a dynamic track request’s `demand()` before accepting it to watch subscribers through the handoff to its producer. The watch does not keep the track alive and ends when the track closes or the request is rejected.
 
-A producer publishes everything you write, subscribed or not, so a late subscriber can fetch the recent past. Capturing only while `demand()->wanted()` is set is an opt-in that saves the encode but leaves nothing from before the first subscriber.
+Raw tracks and audio retain recent writes for late subscribers. A video encoder with no lower rendition drops unwatched writes and closes until the next viewer. Wait for demand before feeding a finite clip.
 
 To end a track nobody wants, release its producer once `wanted_changed()` returns false; a subscriber that joined since reads `Dropped`, unless the producer served a track request and a request handler is live, which the next request for the track then serves, until that request's producer is released too before another subscriber joins.
 

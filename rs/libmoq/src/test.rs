@@ -7718,6 +7718,21 @@ fn audio_raw_decode_reads_the_encoder_end() {
 	assert_eq!(moq_origin_close(origin), 0);
 }
 
+/// A finite batch must wait for the asynchronous decoder to subscribe.
+fn wait_video_viewer(producer: u32) {
+	let cb = Callback::new();
+	let watcher = id(unsafe { moq_encode_video_demand(producer, Some(channel_callback), cb.ptr) });
+	let first = cb.recv();
+	let wanted = if first == moq_demand::MOQ_DEMAND_UNWANTED as i32 {
+		cb.recv()
+	} else {
+		first
+	};
+	assert_eq!(wanted, moq_demand::MOQ_DEMAND_WANTED as i32);
+	assert_eq!(moq_publish_demand_cancel(watcher), 0);
+	assert_eq!(cb.recv_terminal(), 0);
+}
+
 /// The publish-side mirror of [`video_raw_decode`]: hand raw RGBA to
 /// `moq_encode_video` and read decoded I420 back out of
 /// `moq_decode_video`, so the encode and decode halves meet on the wire.
@@ -7758,13 +7773,6 @@ fn video_raw_publish_consume() {
 		assert_eq!(unsafe { moq_encode_video_frame(producer, &frame) }, 0);
 	};
 
-	// The catalog rendition only exists once the importer has parsed the codec
-	// config out of an encoded keyframe, so publish before subscribing.
-	assert_eq!(moq_encode_video_cut(producer), 0);
-	for i in 0..5u64 {
-		publish(i);
-	}
-
 	let consume = request_broadcast(origin, path);
 	let catalog_cb = Callback::new();
 	let catalog_task = id(unsafe { moq_consume_catalog(consume, 0, Some(channel_callback), catalog_cb.ptr) });
@@ -7783,10 +7791,9 @@ fn video_raw_publish_consume() {
 	};
 	let frame_cb = Callback::new();
 	let consumer = id(unsafe { moq_decode_video(catalog_id, 0, &decoder, Some(channel_callback), frame_cb.ptr) });
-
-	// Keep feeding the encoder so the subscriber has frames to decode after it
-	// joins, whatever the group boundary it landed on.
-	for i in 5..20u64 {
+	wait_video_viewer(producer);
+	assert_eq!(moq_encode_video_cut(producer), 0);
+	for i in 0..20u64 {
 		publish(i);
 	}
 
@@ -7945,11 +7952,6 @@ fn decode_first_frame(output: &moq_video_decoder_output) -> (u32, u32, usize) {
 		assert_eq!(unsafe { moq_encode_video_frame(producer, &frame) }, 0);
 	};
 
-	assert_eq!(moq_encode_video_cut(producer), 0);
-	for i in 0..5u64 {
-		publish(i);
-	}
-
 	let consume = request_broadcast(origin, path);
 	let catalog_cb = Callback::new();
 	let catalog_task = id(unsafe { moq_consume_catalog(consume, 0, Some(channel_callback), catalog_cb.ptr) });
@@ -7957,8 +7959,9 @@ fn decode_first_frame(output: &moq_video_decoder_output) -> (u32, u32, usize) {
 
 	let frame_cb = Callback::new();
 	let consumer = id(unsafe { moq_decode_video(catalog_id, 0, output, Some(channel_callback), frame_cb.ptr) });
-
-	for i in 5..20u64 {
+	wait_video_viewer(producer);
+	assert_eq!(moq_encode_video_cut(producer), 0);
+	for i in 0..20u64 {
 		publish(i);
 	}
 
@@ -8056,6 +8059,10 @@ fn video_raw_publish_from_many_threads() {
 	};
 	let producer = id(unsafe { moq_encode_video(broadcast, std::ptr::null(), 0, &input, &output, std::ptr::null()) });
 
+	let consume = request_broadcast(origin, b"video-raw-threads-test");
+	let (_reader, frames) = subscribe_named_track(consume, b"0.avc3");
+	wait_video_viewer(producer);
+
 	// A fresh caller thread per frame, never the one that published.
 	let rgba = std::sync::Arc::new(gray_rgba(320, 240));
 	for i in 0..8u64 {
@@ -8081,6 +8088,12 @@ fn video_raw_publish_from_many_threads() {
 		.join()
 		.unwrap();
 
+	// The raw track also carries the container's end marker.
+	for _ in 0..8 + 1 {
+		assert_eq!(moq_consume_track_read_free(id(frames.recv())), 0);
+	}
+	assert_eq!(frames.recv_terminal(), 0);
+	assert_eq!(moq_consume_close(consume), 0);
 	assert_eq!(moq_publish_close(broadcast), 0);
 	assert_eq!(moq_origin_close(origin), 0);
 }
@@ -8129,6 +8142,10 @@ fn a_stalled_encode_does_not_block_unrelated_calls() {
 	let stalled = id(unsafe { moq_encode_video(broadcast, std::ptr::null(), 0, &input, &output, std::ptr::null()) });
 	let other = id(unsafe { moq_encode_video(broadcast, std::ptr::null(), 0, &input, &output, std::ptr::null()) });
 
+	let consume = consume_local(broadcast);
+	let (reader, frames) = subscribe_named_track(consume, b"1.avc3");
+	wait_video_viewer(other);
+
 	// Hold the lock a publish takes for the duration of its encode.
 	let handle = State::lock().video.producer(Id::try_from(stalled).unwrap()).unwrap();
 	let held = handle.lock();
@@ -8174,6 +8191,8 @@ fn a_stalled_encode_does_not_block_unrelated_calls() {
 	drop(held);
 	assert_eq!(stalling.join().unwrap(), 0);
 
+	cancel_track(reader, &frames);
+	assert_eq!(moq_consume_close(consume), 0);
 	assert_eq!(moq_origin_close(id(created)), 0);
 	assert_eq!(moq_encode_video_finish(stalled), 0);
 	assert_eq!(moq_encode_video_finish(other), 0);
