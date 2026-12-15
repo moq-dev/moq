@@ -70,36 +70,186 @@ assert.equal(queue.jobs.build.secrets, undefined, "the merge queue build gets no
 assert.ok(!JSON.stringify(queue).includes("secrets."), "the merge queue build gets no secrets");
 
 const nvidia = await workflow("queue-nvidia");
+const nvidiaMain = await workflow("nvidia");
 assert.equal(queue.jobs.nvidia.uses, "moq-dev/moq/.github/workflows/queue-nvidia.yml@main");
 assert.equal(queue.jobs.nvidia.needs, "build");
 assert.equal(
 	queue.jobs.nvidia.if,
-	`(github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main') || (${candidatePush})`,
+	"github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main'",
 );
 assert.equal(
 	queue.jobs.nvidia.with.affected,
 	// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
 	"${{ needs.build.outputs.nvidia != 'false' }}",
 );
+// Post-land NVIDIA observation runs on protected main pushes rather than on
+// quest-queue/main/candidate, which quest-land cancels once Merge queue / CI passes.
+assert.equal(nvidiaMain.name, "NVIDIA");
+assert.deepEqual(Object.keys(nvidiaMain.on), ["push"]);
+assert.deepEqual(nvidiaMain.on.push, { branches: ["main"] });
+assert.equal(nvidiaMain.concurrency, undefined, "a later unaffected push must not cancel a pending affected run");
+assert.deepEqual(nvidiaMain.permissions, { contents: "read" });
+assert.deepEqual(Object.keys(nvidiaMain.jobs), ["nvidia"]);
+assert.equal(nvidiaMain.jobs.nvidia.name, queue.jobs.nvidia.name);
+assert.equal(nvidiaMain.jobs.nvidia.uses, "moq-dev/moq/.github/workflows/queue-nvidia.yml@main");
+assert.equal(nvidiaMain.jobs.nvidia.permissions, undefined);
+assert.equal(nvidiaMain.jobs.nvidia.secrets, undefined);
+assert.ok(!JSON.stringify(nvidiaMain).includes("secrets."));
+
 assert.deepEqual(Object.keys(nvidia.on), ["workflow_call"]);
 assert.deepEqual(nvidia.on.workflow_call.inputs.affected, {
-	description: "The group's diff can affect the NVIDIA tests.",
+	description: "The group's diff can affect the NVIDIA tests (used by merge_group callers).",
 	type: "boolean",
-	required: true,
+	required: false,
+	default: true,
 });
 assert.deepEqual(nvidia.permissions, { contents: "read" });
+const mainPush =
+	"github.event_name == 'push' && !github.event.deleted && github.ref_protected && github.ref == 'refs/heads/main' && github.workflow == 'NVIDIA'";
 assert.equal(
 	nvidia.jobs.nvidia.if,
-	`inputs.affected && github.repository == 'moq-dev/moq' && ((github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) || (${candidatePush}))`,
+	`github.repository == 'moq-dev/moq' && ((inputs.affected && github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) || (${mainPush}))`,
 );
 assert.deepEqual(nvidia.jobs.nvidia["runs-on"], ["self-hosted", "public-nvidia", "nixos"]);
-assertExactCandidateGuard(nvidia.jobs.nvidia.steps, "queue-nvidia");
-const nvidiaCheckout = nvidia.jobs.nvidia.steps.find((step: { uses?: string }) =>
-	step.uses?.startsWith("actions/checkout@"),
+const nvidiaSteps = nvidia.jobs.nvidia.steps as {
+	name?: string;
+	id?: string;
+	if?: string;
+	env?: Record<string, string>;
+	run?: string;
+	uses?: string;
+	with?: Record<string, unknown>;
+}[];
+const nvidiaGuardIndex = nvidiaSteps.findIndex((s) => s.name === "Verify main ref");
+const nvidiaCheckoutIndex = nvidiaSteps.findIndex((s) => s.uses?.startsWith("actions/checkout@"));
+assert.ok(
+	nvidiaGuardIndex >= 0 && nvidiaGuardIndex < nvidiaCheckoutIndex,
+	"queue-nvidia must verify the main ref and caller workflow before checkout",
 );
-assert.equal(nvidiaCheckout.with["persist-credentials"], false);
-assert.equal(nvidia.jobs.nvidia.steps.at(-1).run, "exec nix develop --command just rs nvidia");
+const nvidiaGuard = nvidiaSteps[nvidiaGuardIndex];
+assert.equal(nvidiaGuard.if, "github.event_name == 'push'");
+// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
+assert.equal(nvidiaGuard.env?.REF, "${{ github.ref }}");
+// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
+assert.equal(nvidiaGuard.env?.WORKFLOW, "${{ github.workflow }}");
+for (const [workflowName, ref, ok] of [
+	["NVIDIA", "refs/heads/main", true],
+	["NVIDIA", "refs/heads/MAIN", false],
+	["NVIDIA", candidateRef, false],
+	["nvidia", "refs/heads/main", false],
+	["Queue", "refs/heads/main", false],
+] as const) {
+	const run = Bun.spawnSync(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", nvidiaGuard.run ?? ""], {
+		env: { ...process.env, WORKFLOW: workflowName, REF: ref },
+	});
+	assert.equal(run.exitCode === 0, ok, `queue-nvidia main guard at ${workflowName}@${ref}`);
+}
+const nvidiaCheckout = nvidiaSteps[nvidiaCheckoutIndex];
+assert.equal(nvidiaCheckout.with?.["persist-credentials"], false);
+assert.equal(nvidiaCheckout.with?.["fetch-depth"], 0);
+const nvidiaScopeIndex = nvidiaSteps.findIndex((s) => s.name === "NVIDIA test scope");
+const nvidiaCacheIndex = nvidiaSteps.findIndex((s) => s.name === "Rust cache");
+const nvidiaRunIndex = nvidiaSteps.findIndex((s) => s.name === "NVIDIA tests");
+assert.ok(
+	nvidiaScopeIndex > nvidiaCheckoutIndex && nvidiaScopeIndex < nvidiaCacheIndex && nvidiaCacheIndex < nvidiaRunIndex,
+	"queue-nvidia computes push scope after checkout and before cache/tests",
+);
+const nvidiaScopeStep = nvidiaSteps[nvidiaScopeIndex];
+assert.equal(nvidiaScopeStep.id, "scope");
+assert.equal(nvidiaScopeStep.if, "github.event_name == 'push'");
+// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
+assert.equal(nvidiaScopeStep.env?.BEFORE, "${{ github.event.before }}");
+assert.equal(nvidiaSteps[nvidiaCacheIndex].if, "github.event_name != 'push' || steps.scope.outputs.affected == 'true'");
+assert.equal(nvidiaSteps[nvidiaRunIndex].if, "github.event_name != 'push' || steps.scope.outputs.affected == 'true'");
+assert.equal(nvidiaSteps[nvidiaRunIndex].run, "exec nix develop --command just rs nvidia");
 assert.ok(!JSON.stringify(nvidia).includes("secrets."));
+
+// Exercise queue-nvidia's push scope step across normal, missing/zero, non-ancestor, and failing cases.
+const nvidiaScopeRepo = mkdtempSync(join(tmpdir(), "moq-nvidia-scope-"));
+try {
+	const git = (...args: string[]) => {
+		const run = Bun.spawnSync(
+			["git", "-C", nvidiaScopeRepo, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...args],
+			{
+				env: {
+					...process.env,
+					GIT_AUTHOR_NAME: "t",
+					GIT_AUTHOR_EMAIL: "t@t",
+					GIT_COMMITTER_NAME: "t",
+					GIT_COMMITTER_EMAIL: "t@t",
+				},
+			},
+		);
+		assert.equal(run.exitCode, 0, `git ${args.join(" ")}: ${run.stderr}`);
+		return run.stdout.toString().trim();
+	};
+	git("init", "-q", "-b", "main");
+	writeFileSync(join(nvidiaScopeRepo, "a.txt"), "1\n");
+	git("add", "a.txt");
+	git("commit", "-q", "-m", "first");
+	const first = git("rev-parse", "HEAD");
+	writeFileSync(join(nvidiaScopeRepo, "a.txt"), "2\n");
+	git("commit", "-q", "-am", "second");
+	git("checkout", "-q", "--orphan", "other");
+	writeFileSync(join(nvidiaScopeRepo, "a.txt"), "other\n");
+	git("commit", "-q", "-am", "unrelated");
+	const unrelated = git("rev-parse", "HEAD");
+	git("checkout", "-q", "main");
+
+	const bin = join(nvidiaScopeRepo, ".bin");
+	Bun.spawnSync(["mkdir", bin]);
+	writeFileSync(join(bin, "nix"), '#!/usr/bin/env bash\nshift 2\nexec "$@"\n', { mode: 0o755 });
+	writeFileSync(
+		join(bin, "just"),
+		'#!/usr/bin/env bash\nprintf "%s\\n" "$*" > "$JUST_ARGS"\nprintf "%s\\n" "$FAKE_AFFECTED"\nexit "$FAKE_EXIT"\n',
+		{ mode: 0o755 },
+	);
+	const ghOut = join(nvidiaScopeRepo, ".github-output");
+	const justArgs = join(nvidiaScopeRepo, ".just-args");
+	const runScope = (before: string, fakeAffected = "true", fakeExit = "0") => {
+		writeFileSync(ghOut, "");
+		rmSync(justArgs, { force: true });
+		return Bun.spawnSync(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", nvidiaScopeStep.run ?? ""], {
+			cwd: nvidiaScopeRepo,
+			env: {
+				...process.env,
+				PATH: `${bin}:${process.env.PATH}`,
+				BEFORE: before,
+				GITHUB_OUTPUT: ghOut,
+				JUST_ARGS: justArgs,
+				FAKE_AFFECTED: fakeAffected,
+				FAKE_EXIT: fakeExit,
+			},
+		});
+	};
+
+	const affectedRun = runScope(first, "true");
+	assert.equal(affectedRun.exitCode, 0, affectedRun.stderr.toString());
+	assert.equal(readFileSync(ghOut, "utf8"), "affected=true\n");
+	assert.equal(readFileSync(justArgs, "utf8").trim(), `rs nvidia-affected ${first}`);
+
+	const unaffectedRun = runScope(first, "false");
+	assert.equal(unaffectedRun.exitCode, 0, unaffectedRun.stderr.toString());
+	assert.equal(readFileSync(ghOut, "utf8"), "affected=false\n");
+	assert.equal(readFileSync(justArgs, "utf8").trim(), `rs nvidia-affected ${first}`);
+
+	for (const [label, before] of [
+		["zero sha", "0".repeat(40)],
+		["empty before", ""],
+		["missing sha", "f".repeat(40)],
+		["unrelated commit", unrelated],
+	] as const) {
+		const fallback = runScope(before, "false");
+		assert.equal(fallback.exitCode, 0, `${label}: ${fallback.stderr.toString()}`);
+		assert.equal(readFileSync(ghOut, "utf8"), "affected=true\n", `${label} falls back to affected=true`);
+		assert.equal(await Bun.file(justArgs).exists(), false, `${label} skips just rs nvidia-affected`);
+	}
+
+	assert.notEqual(runScope(first, "maybe").exitCode, 0, "invalid affected output fails loud");
+	assert.notEqual(runScope(first, "true", "1").exitCode, 0, "failing nvidia-affected fails loud");
+} finally {
+	rmSync(nvidiaScopeRepo, { recursive: true, force: true });
+}
 
 // queue-pr.yml reports `Merge queue / CI` skipped on main PRs, and on a dispatched
 // open main PR head, with nothing but `checks: write` and `pull-requests: read`.
@@ -229,7 +379,7 @@ assert.equal(
 assert.match(step("Check").run, /just ci "\$BASE"$/m);
 assert.equal(
 	step("NVIDIA test scope").if,
-	`(github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main') || (${candidatePush})`,
+	"github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main'",
 );
 assert.match(step("NVIDIA test scope").run, /just rs nvidia-affected "\$BASE"/);
 // biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.

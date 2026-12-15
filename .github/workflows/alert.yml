@@ -30,6 +30,7 @@ on:
       - moq.sh
       - Nightly
       - Nightly signal
+      - NVIDIA
       - Shipping sizes
       - Weekly
       - release-brew
@@ -120,7 +121,7 @@ jobs:
       # Runs even when Discord rejects the post, so a dead webhook can't also
       # drop the issue.
       - name: File an issue
-        if: ${{ !cancelled() && github.event.workflow_run.name != 'Action smoke' }}
+        if: ${{ !cancelled() && github.event.workflow_run.name != 'Action smoke' && github.event.workflow_run.name != 'NVIDIA' }}
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_NAME: ${{ github.event.workflow_run.name }}
