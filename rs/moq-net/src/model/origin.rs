@@ -4915,6 +4915,12 @@ impl OwnClaims {
 		};
 		if claim.item.above > 0 {
 			(self.lowered.entry(identity.clone()).or_default()).insert(announce.prefix.clone());
+		} else if let Some(filed) = self.lowered.get_mut(&identity) {
+			// The identity now claims the prefix itself: it is no longer filed beneath here.
+			filed.remove(&announce.prefix);
+			if filed.is_empty() {
+				self.lowered.remove(&identity);
+			}
 		}
 		let was = self
 			.best

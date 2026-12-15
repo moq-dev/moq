@@ -963,6 +963,36 @@ fn a_claim_taken_over_ends_at_once_with_nothing_filed_beneath() {
 	assert_eq!(shown(&origin), [at("room", 0), at("room/a/b", 0)]);
 }
 
+/// A path where a claim at nested exact paths was filed beneath its prefix, and its identity
+/// then claims directly, is no longer counted as filed beneath: another route taking the path
+/// above ends the identity's claim there at once, not after the debounce.
+#[test]
+fn a_claim_filed_beneath_and_then_made_directly_ends_where_another_route_takes_above() {
+	for early in [false, true] {
+		let origin = Hop::new(1).unwrap().produce();
+		let id = Identity::random();
+		let info = || origin::RouteInfo::new().with_identity(id.clone(), 0);
+		let plain = origin.announce("room", info()).unwrap();
+		let exact = origin.scope_exact("", &[path("room"), path("room/a/b")]).unwrap();
+		let claim = exact.announce("", info()).unwrap();
+		if early {
+			origin.route_node();
+		}
+		let direct = origin.announce("room/a/b", info()).unwrap();
+		origin.route_node();
+		drop(claim);
+		let shown = || {
+			origin.route_node();
+			presented(origin.consume(), "")
+		};
+		let room = origin.route("room", origin::RouteOptions::default()).unwrap();
+		assert_eq!(shown(), [("room".into(), 0), ("room/a/b".into(), 0)], "early {early}");
+		drop(room);
+		drop(direct);
+		drop(plain);
+	}
+}
+
 /// A producer granted `a/b` that claims `a` is shown at `a/b`, one segment above it, and only
 /// within `a/b`: a peer asking beside it is shown nothing a request would fail Unroutable on.
 #[test]
