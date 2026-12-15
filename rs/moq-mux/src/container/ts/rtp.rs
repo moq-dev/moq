@@ -19,7 +19,11 @@
 //! place by less than a packet, or PCRs moving off their places in step with the packets
 //! counted, mean the multiplex does not run at `rate`, and fail the export: numbering it would
 //! split the pair silently. PCRs moving by whole packets alike, a loss repeating each interval,
-//! are a loss rather than a rate, and re-anchor. A datagram carrying a packet flagged with a
+//! are a loss rather than a rate, and re-anchor. So does a packet added between two PCRs, as a
+//! stitched release adds ahead of a PID's first packet that has no adaptation field to flag the
+//! seam in (often the tables, up to a GOP after it): it moves every later packet's place by one,
+//! and a leg anchoring after it numbers them there. Each costs the datagrams eight PCRs take to
+//! agree less [`HOLD`], about 200 ms at 40 ms PCRs. A datagram carrying a packet flagged with a
 //! transport error is withheld too, so the receiver keeps the partner's intact copy.
 //!
 //! A clock break that steps the PCR back, as a looped playout, a splice or an encoder restart

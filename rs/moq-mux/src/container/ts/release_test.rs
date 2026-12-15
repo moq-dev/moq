@@ -286,9 +286,9 @@ fn payloads(released: &[(Instant, Frame)]) -> Vec<u8> {
 
 /// Assert `released` is the objects of each of `runs` in turn, each run going out on its own
 /// PCR pace: every object starting its PCR step after the one before it. A run after the first
-/// may carry the [seam packets](assert_seams) of a switch of clock ahead of its packets, which
-/// it returns.
-fn assert_paced(released: &[(Instant, Frame)], runs: &[&[Object]]) -> Vec<[u8; 188]> {
+/// may carry the [declarations](assert_seams) of a switch of clock, which it returns as they
+/// went out.
+fn assert_paced(released: &[(Instant, Frame)], runs: &[&[Object]]) -> Vec<Declared> {
 	let packets: Vec<(usize, &[u8; 188])> = released
 		.iter()
 		.enumerate()
@@ -306,7 +306,11 @@ fn assert_paced(released: &[(Instant, Frame)], runs: &[&[Object]]) -> Vec<[u8; 1
 				loop {
 					let (frame, pkt) = *packets.get(next).expect("every object released");
 					next += 1;
-					if pkt == expected {
+					let in_place = run > 0 && flagged_in_place(pkt, expected);
+					if pkt == expected || in_place {
+						if in_place {
+							seams.push((next - 1, false));
+						}
 						first.get_or_insert(frame);
 						break;
 					}
@@ -315,7 +319,7 @@ fn assert_paced(released: &[(Instant, Frame)], runs: &[&[Object]]) -> Vec<[u8; 1
 						"run {run} object {i} at {} µs: packet {k} is not the object's",
 						object.micros
 					);
-					seams.push(next - 1);
+					seams.push((next - 1, true));
 				}
 			}
 			let first = first.expect("an object has packets");
@@ -336,13 +340,27 @@ fn assert_paced(released: &[(Instant, Frame)], runs: &[&[Object]]) -> Vec<[u8; 1
 	assert_eq!(next, packets.len(), "nothing past the runs");
 	let packets: Vec<[u8; 188]> = packets.into_iter().map(|(_, pkt)| *pkt).collect();
 	assert_seams(&packets, &seams);
-	seams.into_iter().map(|at| packets[at]).collect()
+	(seams.into_iter())
+		.map(|(at, added)| Declared {
+			packet: packets[at],
+			added,
+		})
+		.collect()
+}
+
+/// A switch of clock's break declared on one PID, as it went out: a seam packet `added` ahead of
+/// the PID's next packet, or that packet with the flag set in its own adaptation field.
+struct Declared {
+	packet: [u8; 188],
+	added: bool,
 }
 
 /// Every byte `before` and then `after`, the runs on a switch's new clock, wrote, less the seam
-/// packets in `after`, which it checks and returns.
+/// packets in `after` and with each PID's flag set in place there cleared, the declarations it
+/// checks and returns. Seam packets are told by their shape, which a stuffed adaptation-only PCR
+/// packet flagged in place shares, so the source must have none.
 fn unseamed(before: &[(Instant, Frame)], after: &[(Instant, Frame)]) -> (Vec<u8>, Vec<[u8; 188]>) {
-	let packets: Vec<[u8; 188]> = payloads(before)
+	let mut packets: Vec<[u8; 188]> = payloads(before)
 		.into_iter()
 		.chain(payloads(after))
 		.collect::<Vec<u8>>()
@@ -351,12 +369,31 @@ fn unseamed(before: &[(Instant, Frame)], after: &[(Instant, Frame)]) -> (Vec<u8>
 		.to_vec();
 	let from = payloads(before).len() / 188;
 	let at: Vec<usize> = (from..packets.len()).filter(|&i| is_seam(&packets[i])).collect();
-	assert_seams(&packets, &at);
+	let mut seen = std::collections::BTreeSet::new();
+	let in_place: Vec<usize> = (from..packets.len())
+		.filter(|&i| !at.contains(&i) && seen.insert(packet_pid(&packets[i])))
+		.filter(|&i| packets[i][3] & 0x20 != 0 && packets[i][4] > 0 && packets[i][5] & 0x80 != 0)
+		.collect();
+	let declared: Vec<(usize, bool)> = (at.iter().map(|&i| (i, true)))
+		.chain(in_place.iter().map(|&i| (i, false)))
+		.collect();
+	assert_seams(&packets, &declared);
+	let flags = declared.iter().map(|&(i, _)| packets[i]).collect();
+	for &i in &in_place {
+		packets[i][5] &= !0x80;
+	}
 	let sent = (packets.iter().enumerate())
 		.filter(|(i, _)| !at.contains(i))
 		.flat_map(|(_, pkt)| pkt.iter().copied())
 		.collect();
-	(sent, at.into_iter().map(|i| packets[i]).collect())
+	(sent, flags)
+}
+
+/// Whether `pkt` is `expected` with `discontinuity_indicator` set in the adaptation field it has.
+fn flagged_in_place(pkt: &[u8; 188], expected: &[u8; 188]) -> bool {
+	let mut flagged = *expected;
+	flagged[5] |= 0x80;
+	expected[3] & 0x20 != 0 && expected[4] > 0 && expected[5] & 0x80 == 0 && *pkt == flagged
 }
 
 fn packet_pid(pkt: &[u8; 188]) -> u16 {
@@ -370,14 +407,20 @@ fn is_seam(pkt: &[u8; 188]) -> bool {
 	pkt[3] & 0x30 == 0x20 && pkt[4] == 183 && pkt[5] & !0x10 == 0x80 && pkt[stuffing..].iter().all(|&b| b == 0xff)
 }
 
-/// Assert each of the packets at `seams` in `packets` declares the break ahead of the next
-/// packet on its PID (ISO 13818-1 2.4.3.5): that packet follows it under the continuity
-/// counter it continues, and on a PCR PID its PCR, if any, is the seam's own.
-fn assert_seams(packets: &[[u8; 188]], seams: &[usize]) {
-	for &at in seams {
+/// Assert each of the packets at `seams` in `packets` declares a break (ISO 13818-1 2.4.3.5):
+/// in its own adaptation field, or as a seam packet `added` ahead of the next packet on its PID,
+/// which follows it under the continuity counter it continues and, on a PCR PID, repeats its PCR.
+fn assert_seams(packets: &[[u8; 188]], seams: &[(usize, bool)]) {
+	for &(at, added) in seams {
 		let seam = &packets[at];
-		assert!(is_seam(seam), "packet {at} is no seam packet");
 		let pid = packet_pid(seam);
+		if !added {
+			assert!(
+				seam[3] & 0x20 != 0 && seam[4] > 0 && seam[5] & 0x80 != 0,
+				"packet {at} on PID {pid:#x} declares no break"
+			);
+			continue;
+		}
 		assert_ne!(pid, 0x1fff, "the null PID has no counter to flag");
 		let next = packets[at + 1..]
 			.iter()
@@ -1569,9 +1612,10 @@ fn semantic(data: &[u8]) -> (Option<super::Step>, super::stats::Snapshot) {
 }
 
 /// A stitch declares its seam on every PID crossing it, whichever way the replacement's clock
-/// steps: ahead of each one's first packet after it, an adaptation-only packet flags the break
-/// under the counter that packet continues, the PCR PID's carrying the replacement's first PCR,
-/// so the output meters clean and imports again as one spliced timeline, or semantically as a
+/// steps: each one's first packet after it flags the break in its own adaptation field, or with
+/// none an adaptation-only packet ahead of it does under the counter it continues. The PCR PID's
+/// first packet carries the replacement's first PCR, so nothing is added there and no PCR repeats
+/// the one before it. The output meters clean and imports again as one spliced timeline, or semantically as a
 /// declared rewind back and a continuation forward. A PID the replacement no longer carries takes
 /// none, and without stitching nothing is added.
 #[tokio::test(start_paused = true)]
@@ -1627,28 +1671,61 @@ async fn a_stitch_declares_its_seam_on_every_pid() {
 			.copied()
 			.filter(|&pid| pid != 0x1fff)
 			.collect();
-		let flagged: Vec<u16> = seams.iter().map(packet_pid).collect();
+		let flagged: Vec<u16> = seams.iter().map(|seam| packet_pid(&seam.packet)).collect();
 		assert_eq!(
 			flagged.iter().copied().collect::<std::collections::BTreeSet<_>>(),
 			crossing,
-			"{step} µs: a seam packet on every PID crossing the seam"
+			"{step} µs: the break declared on every PID crossing the seam"
 		);
-		assert_eq!(flagged.len(), crossing.len(), "{step} µs: one seam packet per PID");
-		let clock = seams.iter().find(|pkt| packet_pid(pkt) == 0x1ff).unwrap();
+		assert_eq!(flagged.len(), crossing.len(), "{step} µs: declared once per PID");
+		let tail_data = bytes(tail.iter().map(|object| &object.payload));
+		for seam in &seams {
+			let pid = packet_pid(&seam.packet);
+			let first = (tail_data.as_chunks::<188>().0.iter())
+				.find(|pkt| packet_pid(pkt) == pid)
+				.unwrap();
+			assert_eq!(
+				seam.added,
+				first[3] & 0x20 == 0 || first[4] == 0,
+				"{step} µs: PID {pid:#x} takes a seam packet only ahead of a packet with no flags to set"
+			);
+		}
+		let clock = seams.iter().find(|seam| packet_pid(&seam.packet) == 0x1ff).unwrap();
+		assert!(
+			!clock.added,
+			"{step} µs: the replacement's first PCR packet flags the break itself"
+		);
 		assert_eq!(
-			super::import::pcr(clock),
+			super::import::pcr(&clock.packet),
 			Some(first_pcr(&tail)),
-			"{step} µs: the clock's seam packet carries the replacement's first PCR"
+			"{step} µs: the clock's flag is on the replacement's first PCR"
 		);
 		if bare {
 			assert_eq!(
-				clock[3] & 0x0f,
+				clock.packet[3] & 0x0f,
 				5,
-				"an adaptation-only first packet's counter is the seam's"
+				"an adaptation-only first packet keeps its counter"
 			);
 		}
-
 		let sent = payloads(&released);
+		let clocked = |data: &[u8]| -> Vec<Option<u64>> {
+			(data.as_chunks::<188>().0.iter())
+				.filter(|pkt| packet_pid(pkt) == 0x1ff)
+				.map(super::import::pcr)
+				.collect()
+		};
+		let head_data = bytes(head.iter().map(|object| &object.payload));
+		assert_eq!(
+			clocked(&sent).len(),
+			clocked(&head_data).len() + clocked(&tail_data).len(),
+			"{step} µs: no packet added on the clock's PID"
+		);
+		let pcrs: Vec<u64> = clocked(&sent).into_iter().flatten().collect();
+		assert!(
+			pcrs.windows(2).all(|pair| pair[0] != pair[1]),
+			"{step} µs: no PCR repeats the one before it"
+		);
+
 		let stats = meter(&sent);
 		assert_eq!(
 			stats.continuity_count_error, 0,
@@ -1724,11 +1801,11 @@ async fn consecutive_stitches_each_declare_their_seam() {
 	let (released, _) = hand_over(legs.into(), true).await;
 	let seams = assert_paced(&released, &[&first, &second, &third]);
 	// The second identity's seam, then the third's, which flags PID 0x1abc again too.
-	let mut flagged: Vec<u16> = seams.iter().map(packet_pid).collect();
+	let mut flagged: Vec<u16> = seams.iter().map(|seam| packet_pid(&seam.packet)).collect();
 	assert_eq!(
 		flagged.len(),
 		13,
-		"a seam packet per PID crossing each seam: {flagged:x?}"
+		"the break declared once per PID crossing each seam: {flagged:x?}"
 	);
 	let mut third_seam = flagged.split_off(6);
 	flagged.sort();

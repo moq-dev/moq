@@ -57,12 +57,16 @@ const SPREAD: Duration = Duration::from_millis(100);
 /// what it already read goes out, and the new one follows from that group start. Its packets
 /// follow verbatim on a clock of their own, as after an encoder changeover
 /// ([`discontinuity`](Self::discontinuity) counts each new clock), and the release declares the
-/// seam as ISO 13818-1 2.4.3.5 has a splice declared: ahead of the first packet after it on each
-/// PID that went out before it, and on the new clock's PCR PID, it adds an adaptation-only packet
-/// setting `discontinuity_indicator` under the continuity counter that packet continues, the PCR
-/// PID's carrying the new clock's first PCR. A return that cannot resume, onto the live edge,
-/// is declared alike. Nothing else is added: a return on the same clock, an in-band clock break
-/// and the first identity's own start go out verbatim.
+/// seam as ISO 13818-1 2.4.3.5 has a splice declared, on the first packet after it on each PID
+/// that went out before it, and on the new clock's PCR PID. A packet whose adaptation field has
+/// flags gets `discontinuity_indicator` set there, its one changed bit; ahead of any other, the
+/// release adds an adaptation-only packet setting it under the continuity counter that packet
+/// continues. On the PCR PID the flag must reach the new clock's first PCR, so it is set in place
+/// only on a packet carrying that PCR; otherwise the added packet carries the PCR too, one
+/// value the next PCR repeats a packet or more later, which a TR 101 290 PCR accuracy check
+/// counts as an error. A return that cannot resume, onto the live edge, is declared alike.
+/// Nothing else is touched: a return on the same clock, an in-band clock break and the first
+/// identity's own start go out verbatim.
 pub struct Release {
 	source: crate::Source,
 	/// The format of the catalog being read, kept for following another identity.
@@ -129,9 +133,9 @@ struct Switch {
 	pcr: Option<(u16, u64)>,
 }
 
-/// A switch of clock going out, declared as [`Release`] describes. The PCR PID's packet carries
-/// the new clock's first PCR because a time base flagged ahead of its first PCR would have to stay
-/// flagged in every packet on that PID up to it (ISO 13818-1 2.4.3.5), and those go out verbatim.
+/// A switch of clock going out, declared as [`Release`] describes. A time base flagged ahead of
+/// its first PCR would have to stay flagged in every packet on that PID up to it (ISO 13818-1
+/// 2.4.3.5), which only an adaptation field can carry.
 struct Seam {
 	/// The PIDs whose first packet since is still to come.
 	pids: BTreeSet<u16>,
@@ -149,15 +153,20 @@ impl Seam {
 		Some(Self { pids, pcr })
 	}
 
-	/// The packet flagging the break ahead of `packet`, if it is the first on its PID since.
-	fn flag(&mut self, packet: &[u8; TsPacket::SIZE]) -> Option<[u8; TsPacket::SIZE]> {
+	/// Flag the break on `packet`'s PID if it is the first there since: in its own adaptation
+	/// field when it has flags to set, or else in the packet returned to go ahead of it.
+	fn flag(&mut self, packet: &mut [u8; TsPacket::SIZE]) -> Option<[u8; TsPacket::SIZE]> {
 		let pid = packet_pid(packet);
 		if !self.pids.remove(&pid) {
 			return None;
 		}
+		let pcr = self.pcr.filter(|(on, _)| *on == pid).map(|(_, pcr)| pcr);
+		if packet[3] & 0x20 != 0 && packet[4] > 0 && (pcr.is_none() || packet[5] & 0x10 != 0) {
+			packet[5] |= 0x80;
+			return None;
+		}
 		// Only a packet with payload advances the counter.
 		let cc = (packet[3] & 0x0f).wrapping_sub(u8::from(packet[3] & 0x10 != 0));
-		let pcr = self.pcr.filter(|(on, _)| *on == pid).map(|(_, pcr)| pcr);
 		Some(export::clock_packet(pid, cc, true, pcr))
 	}
 }
@@ -621,10 +630,11 @@ impl Release {
 		}
 		let mut payload = Vec::with_capacity(run.payload.len() + seam.pids.len() * TsPacket::SIZE);
 		for packet in packets {
-			if let Some(flag) = seam.flag(packet) {
+			let mut packet = *packet;
+			if let Some(flag) = seam.flag(&mut packet) {
 				payload.extend_from_slice(&flag);
 			}
-			payload.extend_from_slice(packet);
+			payload.extend_from_slice(&packet);
 		}
 		if seam.pids.is_empty() {
 			self.seam = None;

@@ -29,11 +29,11 @@ the import's downtime plus the restarted import's first group: from the killed i
 PCR, where the object it held began, to the restarted import's first packet, plus the span
 from its first group's random access point to its second's. The importer opens its first group
 at the first random access point once it has seen the PMT and a PCR. The run is the only loss:
-the capture still ends on the source's last packet. The export declares the stitch: ahead of
-each PID's first packet after the seam it adds an adaptation-only packet setting
-`discontinuity_indicator`, the PCR PID's carrying the restarted import's first PCR. Each is
-taken out before placing, once checked to sit under the continuity counter the next captured
-packet on its PID continues.
+the capture still ends on the source's last packet. The export declares the stitch on each
+PID's first packet after the seam: it sets `discontinuity_indicator` in that packet's adaptation
+field, which is cleared before placing, or with none adds an adaptation-only packet setting it
+ahead, the PCR PID's carrying the restarted import's first PCR, which is taken out once checked
+to sit under the continuity counter the next captured packet on its PID continues.
 
 Exit status is 0 when the capture passes, 1 otherwise.
 """
@@ -73,6 +73,7 @@ class Placement:
     tail: int = 0  # source packets after the capture's last one
     missing_pids: Counter = field(default_factory=Counter)
     seams: int = 0  # packets the export added to declare a stitch
+    flagged: int = 0  # packets whose own adaptation field it set the flag in
 
     @property
     def complete(self) -> bool:
@@ -100,13 +101,26 @@ def is_seam(pkt: bytes) -> bool:
     return pkt[3] & 0x30 == 0x20 and pkt[4] == 183 and pkt[5] & 0xEF == 0x80 and set(pkt[stuffing:]) <= {0xFF}
 
 
-def unseam(source: list[bytes], capture: list[bytes]) -> tuple[list[bytes], int]:
-    """The capture less the seam packets an export adds at a stitch, and how many, or raise
-    Mismatch for one that declares no break: each must be the counter the next captured packet
-    on its PID continues, and on a clock PID carry its next PCR."""
+def unflagged(pkt: bytes) -> bytes:
+    """The packet with discontinuity_indicator cleared, or as it is with no adaptation flags."""
+    if not adaptation(pkt):
+        return pkt
+    return pkt[:5] + bytes([pkt[5] & 0x7F]) + pkt[6:]
+
+
+def unseam(source: list[bytes], capture: list[bytes]) -> tuple[list[bytes], int, int]:
+    """The capture less the seam packets an export adds at a stitch and with the flags it sets
+    in place cleared, and how many of each, or raise Mismatch for an added one that declares no
+    break: each must be the counter the next captured packet on its PID continues, and on a
+    clock PID carry its next PCR."""
     known = set(source)
     kept = []
+    flagged = 0
     for i, pkt in enumerate(capture):
+        if pkt not in known and unflagged(pkt) in known:
+            kept.append(unflagged(pkt))
+            flagged += 1
+            continue
         if pkt in known or not is_seam(pkt):
             kept.append(pkt)
             continue
@@ -117,17 +131,18 @@ def unseam(source: list[bytes], capture: list[bytes]) -> tuple[list[bytes], int]
             raise Mismatch(
                 f"captured packet {i} (PID {pid(pkt):#x}) flags a break the packets after it do not continue"
             )
-    return kept, len(capture) - len(kept)
+    return kept, len(capture) - len(kept), flagged
 
 
 def place(source: list[bytes], capture: list[bytes], seams: bool = False) -> Placement:
     """Map every captured packet onto its source position, or raise Mismatch. With `seams`, the
-    packets an export adds to declare a stitch are taken out first."""
+    packets an export adds to declare a stitch are taken out first, and the flags it sets in
+    place cleared."""
     if not capture:
         raise Mismatch("the capture is empty")
-    added = 0
+    added = flagged = 0
     if seams:
-        capture, added = unseam(source, capture)
+        capture, added, flagged = unseam(source, capture)
     positions = defaultdict(list)
     for i, pkt in enumerate(source):
         positions[pkt].append(i)
@@ -141,7 +156,7 @@ def place(source: list[bytes], capture: list[bytes], seams: bool = False) -> Pla
         raise Mismatch("the capture's first packets are nowhere in the source")
     if len(starts) > 1:
         raise Mismatch(f"the capture's first {RUN} packets match the source at packets {starts[:4]}: ambiguous")
-    placement = Placement(start=starts[0], total=len(source), seams=added)
+    placement = Placement(start=starts[0], total=len(source), seams=added, flagged=flagged)
 
     j = placement.start
     for i, pkt in enumerate(capture):
@@ -417,9 +432,10 @@ def main() -> int:
         print(f"  down: {down:.3f} s, from the killed import's last PCR to the restarted import's first packet")
         print(f"  first group: {group:.3f} s; bound {bound.bound:.3f} s")
         print(f"  lost: {', '.join(f'{s:.3f} s' for s in lost) or 'nothing'}; resumed on its own: {resumed}")
-        print(f"  seam packets: {placement.seams}")
+        print(f"  seam packets: {placement.seams}; flagged in place: {placement.flagged}")
         report["restart"] = {
             "seam_packets": placement.seams,
+            "seam_flags_in_place": placement.flagged,
             "down_seconds": down,
             "first_group_seconds": group,
             "bound_seconds": bound.bound,

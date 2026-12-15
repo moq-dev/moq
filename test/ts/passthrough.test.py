@@ -81,6 +81,18 @@ class Place(unittest.TestCase):
         with self.assertRaises(passthrough.Mismatch):
             passthrough.place(SOURCE, capture)
 
+    def test_a_seam_flag_set_in_place_is_cleared(self):
+        # The clock packet's own adaptation field takes the flag; the table, with none, a packet.
+        first = interval(120)
+        capture = PROGRAM[: interval(100)] + [seam(0, after_in(PROGRAM, first, 0) - 1)]
+        capture += [flag(PROGRAM[first])] + PROGRAM[first + 1 :]
+        placement = passthrough.place(PROGRAM, capture, seams=True)
+        self.assertEqual(
+            (placement.gaps, placement.seams, placement.flagged), ([(interval(100), first - interval(100))], 1, 1)
+        )
+        with self.assertRaises(passthrough.Mismatch):
+            passthrough.place(PROGRAM, capture)
+
     def test_a_seam_packet_off_its_pids_counter_fails(self):
         capture = SOURCE[:60] + [seam(0x100, after(0x100))] + SOURCE[120:]
         with self.assertRaises(passthrough.Mismatch):
@@ -89,7 +101,17 @@ class Place(unittest.TestCase):
 
 def after(pid):
     """The counter of the first packet on `pid` from source packet 120 on."""
-    return next(p[3] & 0x0F for p in SOURCE[120:] if passthrough.pid(p) == pid)
+    return after_in(SOURCE, 120, pid)
+
+
+def after_in(source, start, pid):
+    """The counter of the first packet on `pid` in `source` from packet `start` on."""
+    return next(p[3] & 0x0F for p in source[start:] if passthrough.pid(p) == pid)
+
+
+def flag(pkt):
+    """The packet with discontinuity_indicator set in its adaptation field."""
+    return pkt[:5] + bytes([pkt[5] | 0x80]) + pkt[6:]
 
 
 def seam(pid, n):
