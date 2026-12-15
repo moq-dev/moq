@@ -1787,9 +1787,12 @@ impl RouteEntry {
 
 	/// Whether the announcing producer may serve the absolute `path` beneath the entry: its
 	/// grant covers the entry's whole subtree, less what it excludes and what lies beneath its
-	/// exact paths.
+	/// exact paths. Filed beneath its prefix, a claim limited to exact paths is filed at each
+	/// one there, so the filing serves only its own path and a deeper one serves the rest.
 	fn authorizes(&self, path: &Path) -> bool {
-		self.permits(path) && self.exact.admits(path)
+		self.permits(path)
+			&& self.exact.admits(path)
+			&& (self.below == 0 || self.exact.is_whole() || *path == self.prefix)
 	}
 
 	/// Whether the absolute `path` is outside what the announcing producer excludes and hides.

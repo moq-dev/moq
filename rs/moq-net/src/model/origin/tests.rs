@@ -12435,3 +12435,36 @@ async fn scope_exact_claim_is_not_listed_to_a_reader_limited_to_its_excluded_pat
 	let shown = kio::clock::timeout(Duration::from_millis(10), kio::wait(|waiter| routes.poll_next(waiter))).await;
 	assert!(shown.is_err(), "rooted at room/a: {shown:?}");
 }
+
+/// A claim from a handle with nested exact paths, filed beneath its prefix at each, answers a
+/// request through the filing at the path asked for alone: when the broadcast that served it
+/// ends, the claim's shallower filings do not hand its handler the same path again.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn scope_exact_claim_is_asked_once_for_a_nested_path() {
+	let layouts: [(&[&'static str], &str); 2] = [
+		(&["r", "r/a"], "r/a"),
+		(&["r", "r/a", "r/a/b", "r/a/b/c", "r/a/b/c/d"], "r/a/b/c/d"),
+	];
+	for (paths, asked) in layouts {
+		let producer = origin(1).produce();
+		let handle = producer.scope_exact("", &exact_paths(paths)).unwrap();
+		let claim = handle.claim("", RouteOptions::default()).unwrap();
+		let pending = producer.consume().request(asked, None);
+		let request = queued(&claim).await;
+		assert_eq!(request.path().as_str(), asked);
+		let broadcast = broadcast::Info::new().produce();
+		request.serve(&broadcast);
+		let resolved = pending.await.expect("the claim serves the path");
+		drop(broadcast);
+		drop(resolved);
+		let mut again = Vec::new();
+		for _ in 0..20 {
+			kio::clock::sim::yield_now().await;
+			while let Poll::Ready(Some(request)) = claim.poll_requested(&kio::Waiter::noop()) {
+				again.push(request.path().as_str().to_owned());
+			}
+		}
+		assert!(again.is_empty(), "exact {paths:?}: asked again for {again:?}");
+	}
+}
