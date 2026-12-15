@@ -1096,14 +1096,17 @@ mod tests {
 				.expect("requested encoder must be available");
 				let mut encoded = encoder.encode_all(&frame).expect("encode WGC frame");
 				encoded.extend(encoder.flush_all().unwrap());
-				// Without a description the decoder would infer the same space from the
-				// size, so the decoded label proves nothing unless the SPS names one.
-				assert!(
-					encoded
-						.iter()
-						.any(|unit| crate::encode::backend::test_util::declared_color(&unit.payload).is_some()),
-					"{backend} {size}: the SPS must describe its color"
-				);
+				// OpenH264 writes the requested description. Media Foundation can
+				// omit it, so capture must also work with the size-inferred space.
+				if backend == "openh264" {
+					assert!(
+						encoded
+							.iter()
+							.any(|unit| crate::encode::backend::test_util::declared_color(&unit.payload).is_some()),
+						"{backend} {size}: the SPS must describe its color"
+					);
+				}
+
 				let catalog = hang::catalog::VideoConfig::new(hang::catalog::H264 {
 					in_band: true,
 					profile: 0x42,

@@ -407,8 +407,11 @@ pub struct Config {
 	/// The quantizers the rate control may pick between. The default keeps each
 	/// backend's own floor and no ceiling; see [`Qp`].
 	pub qp: Qp,
-	/// The color space of the input frames, written into the bitstream's VUI so a
-	/// decoder doesn't have to guess. `None` uses [`Color::infer`], which is both
+	/// The color space of the input frames, requested in the bitstream's VUI.
+	/// Media Foundation drivers may omit the description, leaving the decoder
+	/// to infer the space from the picture size.
+	///
+	/// `None` uses [`Color::infer`], which is both
 	/// what the crate's own RGB conversions produce and what a player falls back
 	/// to, so leaving it unset keeps the pixels and the label in agreement.
 	///
@@ -2516,14 +2519,16 @@ mod tests {
 				let mut encoded = encoder.encode_all(&frame).expect("encode WGC texture");
 				encoded.extend(encoder.flush_all().unwrap());
 				assert!(!encoded.is_empty(), "{backend} must produce a frame");
-				// Without a description the decoder would infer the same space from the
-				// size, so the decoded label proves nothing unless the SPS names one.
-				assert!(
-					encoded
-						.iter()
-						.any(|unit| super::backend::test_util::declared_color(&unit.payload).is_some()),
-					"{backend} {size}: the SPS must describe its color"
-				);
+				// OpenH264 writes the requested description. Media Foundation can
+				// omit it, so capture must also work with the size-inferred space.
+				if backend == "openh264" {
+					assert!(
+						encoded
+							.iter()
+							.any(|unit| super::backend::test_util::declared_color(&unit.payload).is_some()),
+						"{backend} {size}: the SPS must describe its color"
+					);
+				}
 
 				// Decode rather than compare SPS code points: Media Foundation names
 				// BT.601 with one enum, which a driver may write as matrix 5 or 6
