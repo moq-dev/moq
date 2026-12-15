@@ -132,6 +132,34 @@ async fn single_session_direct_subscribe_and_fetch_without_announcements() {
 	}
 }
 
+/// A publish origin alone must still allow direct reads from the peer.
+#[kio::test]
+async fn publish_only_session_consumes_directly() {
+	for version in [
+		"moq-lite-07",
+		"moq-lite-06",
+		"moq-transport-18",
+		"moq-transport-22",
+		"moq-transport-23",
+	] {
+		let client = spawn_origin();
+		let server = spawn_origin();
+		let route = server.route("live/cam", Default::default()).unwrap();
+		let broadcast = route.broadcast();
+		let live = broadcast.create_track("live", timed()).unwrap();
+		let mut opts = MockConnectOptions::new(version.parse().unwrap());
+		opts.client_publish = Some(client.consume());
+		opts.server_publish = Some(server.consume());
+		let pair = connect_mock(opts).await;
+
+		let remote = pair.client.consume_broadcast("live/cam").unwrap();
+		let mut sub = remote.track("live").unwrap().subscribe(None).await.unwrap();
+		support::harness::subscribed(&live).await;
+		live.append_next(b"frame".to_vec()).unwrap().finish().unwrap();
+		assert_eq!(read_newest(&mut sub).await, b"frame", "{version}");
+	}
+}
+
 /// Without a subscriber origin the session itself must expire idle history.
 #[kio::test]
 async fn direct_consume_expires_idle_groups() {

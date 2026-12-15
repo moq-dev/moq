@@ -48,7 +48,7 @@ macro_rules! cases {
 
 cases!(
 	both_sides_learn_their_grant_from_scoped_origins,
-	a_publish_only_session_grants_no_subscribe,
+	a_publish_only_session_allows_direct_reads,
 	an_out_of_scope_announce_aborts_with_the_path,
 	a_cluster_link_withholds_what_its_grant_leaves_out,
 	a_broadcast_published_before_the_grant_is_checked,
@@ -567,20 +567,18 @@ async fn both_sides_learn_their_grant_from_scoped_origins(version: &'static str)
 	.expect("timed out");
 }
 
-/// A missing half grants nothing: the empty list, distinct from the empty prefix.
-async fn a_publish_only_session_grants_no_subscribe(version: &'static str) {
+/// The publish origin limits peer subscriptions independently of direct reads.
+async fn a_publish_only_session_allows_direct_reads(version: &'static str) {
 	within(async {
 		let pair = connect(Options {
 			version: Some(version),
-			client_publish: Some(produce_origin(2)),
+			client_publish: Some(produce_origin(2).scope("", &prefixes(&["room"])).unwrap()),
 			server_subscribe: Some(produce_origin(1)),
 			..Default::default()
 		})
 		.await;
 
-		// The server may subscribe to what the client publishes, but publish nothing to
-		// a client that never reads.
-		assert_eq!(granted(&pair.server).await, grant(&[], &[""]));
+		assert_eq!(granted(&pair.server).await, grant(&[""], &["room"]));
 		assert_eq!(granted(&pair.client).await, grant(&[""], &[]));
 	})
 	.await

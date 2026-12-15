@@ -279,16 +279,12 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	};
 	let routing = our_setup.node.is_some();
 
-	// What the peer's connection credential earns by default: publishing what our
-	// subscribe half accepts (or anything in single-session mode with neither origin
-	// attached, so direct `Session::consume_broadcast` requests are authorized), and
-	// subscribing to what our publish half serves. A missing half otherwise grants nothing.
+	// Without a subscribe origin, only direct requests read from the peer, on any path.
 	let mut peer_grant = crate::auth::Grant::default();
-	peer_grant.publish = match (&publish, &subscribe) {
-		(_, Some(origin)) => origin.allowed(),
-		(None, None) => crate::Prefixes::all(),
-		(Some(_), None) => Default::default(),
-	};
+	peer_grant.publish = subscribe
+		.as_ref()
+		.map(|origin| origin.allowed())
+		.unwrap_or_else(crate::Prefixes::all);
 	peer_grant.subscribe = publish.as_ref().map(|origin| origin.allowed()).unwrap_or_default();
 
 	// Always run both loops so inbound control (Subscribe/Announce/Probe/Goaway)
