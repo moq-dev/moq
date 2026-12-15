@@ -663,6 +663,11 @@ impl Server {
 		}
 	}
 
+	/// Live counters for the QUIC endpoint, or `None` on a stream-only server.
+	pub fn quic_metrics(&self) -> Option<crate::quic::Metrics> {
+		self.quic.as_ref().map(|server| server.quic.inner.slot.metrics.clone())
+	}
+
 	/// The address the QUIC listener bound to, useful when the config asked for
 	/// port 0, or `None` on a stream-only server, which has no QUIC listener.
 	pub fn local_addr(&self) -> Option<net::SocketAddr> {
@@ -777,6 +782,11 @@ impl Listener {
 	/// See [`Server::certificates`], which is also readable before listening.
 	pub fn certificates(&self) -> crate::tls::Certificates {
 		self.server.certificates()
+	}
+
+	/// Live counters for the QUIC endpoint, or `None` on a stream-only listener.
+	pub fn quic_metrics(&self) -> Option<crate::quic::Metrics> {
+		self.server.quic_metrics()
 	}
 
 	/// The accept-loop health of every listener that performs a real `accept(2)`.

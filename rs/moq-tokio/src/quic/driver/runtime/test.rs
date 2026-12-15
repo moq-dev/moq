@@ -11,6 +11,7 @@ fn non_would_block_send_errors_are_logged_and_ignored() {
 
 	assert!(matches!(result, Poll::Ready(Ok(()))));
 	assert!(slot.last_send_error.lock().unwrap().is_some());
+	assert_eq!(slot.metrics.tx_oversized(), 0);
 }
 
 #[test]
@@ -41,6 +42,19 @@ fn only_an_mtu_probe_may_be_too_large_quietly() {
 		slot.last_send_error.lock().unwrap().is_some(),
 		"an oversized packet must be logged"
 	);
+	assert_eq!(slot.metrics.tx_oversized(), 1);
+
+	// The warning is throttled, but even the short final segment counts.
+	let train = Transmit {
+		contents: &[0; 2500],
+		segment_size: Some(1200),
+		..transmit()
+	};
+	assert!(matches!(
+		slot.poll_send(&train, Payload::Data, &mut cx),
+		Poll::Ready(Ok(()))
+	));
+	assert_eq!(slot.metrics.tx_oversized(), 4);
 
 	let slot = Slot::new(Box::new(TestSocket(oversized)));
 	let result = slot.poll_send(&transmit(), Payload::MtuProbe, &mut cx);
@@ -49,6 +63,23 @@ fn only_an_mtu_probe_may_be_too_large_quietly() {
 		slot.last_send_error.lock().unwrap().is_none(),
 		"a lost MTU probe is expected"
 	);
+	assert_eq!(slot.metrics.tx_oversized(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn oversized_send_with_zero_segment_size_counts_one_datagram() {
+	let slot = Slot::new(Box::new(TestSocket(|| io::Error::from_raw_os_error(libc::EMSGSIZE))));
+	let mut cx = Context::from_waker(Waker::noop());
+	let packet = Transmit {
+		segment_size: Some(0),
+		..transmit()
+	};
+	assert!(matches!(
+		slot.poll_send(&packet, Payload::Data, &mut cx),
+		Poll::Ready(Ok(()))
+	));
+	assert_eq!(slot.metrics.tx_oversized(), 1);
 }
 
 #[test]

@@ -67,6 +67,7 @@ pub trait AsyncUdpSocket: Send + Sync + Debug + 'static {
 /// [`release`](Self::release) closes the socket whoever still holds the slot, which is how the
 /// endpoint frees its port while connection handles outlive it.
 pub(crate) struct Slot {
+	pub(crate) metrics: crate::quic::Metrics,
 	socket: RwLock<Option<Box<dyn AsyncUdpSocket>>>,
 	/// Wakes every connection blocked on a full send buffer from the socket's one registration
 	blocked: Arc<Blocked>,
@@ -77,6 +78,7 @@ pub(crate) struct Slot {
 impl Slot {
 	pub(crate) fn new(socket: Box<dyn AsyncUdpSocket>) -> Self {
 		Self {
+			metrics: crate::quic::Metrics::new(),
 			socket: RwLock::new(Some(socket)),
 			blocked: Default::default(),
 			last_send_error: Default::default(),
@@ -100,10 +102,7 @@ impl Slot {
 			match socket.try_send(transmit) {
 				Ok(()) => return Poll::Ready(Ok(())),
 				Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-				Err(err) => {
-					let mut last = self.last_send_error.lock().unwrap();
-					return Poll::Ready(send_failed(&mut last, err, transmit, payload));
-				}
+				Err(err) => return Poll::Ready(self.send_failed(err, transmit, payload)),
 			}
 			// Every connection sends from its own task, but a socket keeps one waker per
 			// direction, so register a fan-out to all of them instead of this task's.
@@ -111,6 +110,48 @@ impl Slot {
 			let waker = Waker::from(self.blocked.clone());
 			ready!(socket.poll_writable(&mut Context::from_waker(&waker)))?;
 		}
+	}
+
+	/// What a failed send, other than `WouldBlock`, means for [`Slot::poll_send`]
+	///
+	/// No route to the destination comes back, since retransmitting cannot help and the connection
+	/// decides whether to give up on the peer. An MTU probe too large for the route is the loss
+	/// PLPMTUD expects. Anything else, a data packet too large for the route included, is logged at
+	/// most once per [`IO_ERROR_LOG_INTERVAL`] and treated as loss, which UDP always allows.
+	fn send_failed(&self, error: io::Error, transmit: &Transmit<'_>, payload: Payload) -> io::Result<()> {
+		if kuic_sock::udp::is_unreachable_err(&error) {
+			return Err(error);
+		}
+		if kuic_sock::udp::is_msg_size_err(&error) {
+			if payload == Payload::MtuProbe {
+				return Ok(());
+			}
+			let datagrams = transmit
+				.segment_size
+				.filter(|&size| size > 0)
+				.map_or(1, |size| transmit.contents.len().div_ceil(size).max(1));
+			self.metrics
+				.tx_oversized
+				.fetch_add(datagrams as u64, std::sync::atomic::Ordering::Relaxed);
+		}
+
+		let mut last_send_error = self.last_send_error.lock().unwrap();
+		let now = Instant::now();
+		if last_send_error.is_some_and(|last| now.saturating_duration_since(last) <= IO_ERROR_LOG_INTERVAL) {
+			return Ok(());
+		}
+		*last_send_error = Some(now);
+
+		tracing::warn!(
+			"sendmsg error: {:?}, Transmit: {{ destination: {:?}, src_ip: {:?}, ecn: {:?}, len: {:?}, segment_size: {:?} }}",
+			error,
+			transmit.destination,
+			transmit.src_ip,
+			transmit.ecn,
+			transmit.contents.len(),
+			transmit.segment_size
+		);
+		Ok(())
 	}
 
 	/// Receive as [`AsyncUdpSocket::poll_recv`]; a released socket never receives again
@@ -217,43 +258,6 @@ impl Payload {
 
 /// Limits I/O error logging to one message per minute.
 const IO_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(60);
-
-/// What a failed send, other than `WouldBlock`, means for [`Slot::poll_send`]
-///
-/// No route to the destination comes back, since retransmitting cannot help and the connection
-/// decides whether to give up on the peer. An MTU probe too large for the route is the loss
-/// PLPMTUD expects. Anything else, a data packet too large for the route included, is logged at
-/// most once per [`IO_ERROR_LOG_INTERVAL`] and treated as loss, which UDP always allows.
-fn send_failed(
-	last_send_error: &mut Option<Instant>,
-	error: io::Error,
-	transmit: &Transmit<'_>,
-	payload: Payload,
-) -> io::Result<()> {
-	if kuic_sock::udp::is_unreachable_err(&error) {
-		return Err(error);
-	}
-	if payload == Payload::MtuProbe && kuic_sock::udp::is_msg_size_err(&error) {
-		return Ok(());
-	}
-
-	let now = Instant::now();
-	if last_send_error.is_some_and(|last| now.saturating_duration_since(last) <= IO_ERROR_LOG_INTERVAL) {
-		return Ok(());
-	}
-	*last_send_error = Some(now);
-
-	tracing::warn!(
-		"sendmsg error: {:?}, Transmit: {{ destination: {:?}, src_ip: {:?}, ecn: {:?}, len: {:?}, segment_size: {:?} }}",
-		error,
-		transmit.destination,
-		transmit.src_ip,
-		transmit.ecn,
-		transmit.contents.len(),
-		transmit.segment_size
-	);
-	Ok(())
-}
 
 mod tokio;
 pub(crate) use tokio::wrap_udp_socket;

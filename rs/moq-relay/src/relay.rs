@@ -355,6 +355,10 @@ impl Relay {
 		// they run, and `load` is not yet willing to take a session. `run`
 		// starts them on its first accept.
 		let server = server.bind().await.context("failed to bind listeners")?;
+		let tokio_metrics = match &workers {
+			Some(workers) => workers.metrics().to_vec(),
+			None => server.quic_metrics().into_iter().collect(),
+		};
 		let peers = match peers {
 			Some(peers) => Some(peers.bind().await.context("failed to bind the cluster listener")?),
 			None => None,
@@ -377,6 +381,7 @@ impl Relay {
 			.with_shutdown(shutdown.clone())
 			.with_listeners(web.accept_health())
 			.with_listeners(server.accept_health())
+			.with_tokio(tokio_metrics)
 			.bind()?;
 		let internal = internal.with_demux(demux.as_ref().map(|demux| demux.counters().clone()));
 		// Bound but not yet serving: registering here (rather than after the
@@ -876,7 +881,7 @@ impl Relay {
 		let result = tokio::select! {
 			Err(err) = Box::pin(started.run()) => Err(err).context("cluster failed"),
 			Err(err) = Box::pin(until_handed(handed.clone(), web.serve(web_routes))) => Err(err).context("web server failed"),
-			Err(err) = until_handed(handed.clone(), internal.serve(internal_routes)) => Err(err).context("internal server failed"),
+			Err(err) = Box::pin(until_handed(handed.clone(), internal.serve(internal_routes))) => Err(err).context("internal server failed"),
 			Err(err) = serve_shared => Err(err).context("server failed"),
 			Err(err) = serve_peers => Err(err).context("cluster listener failed"),
 			Err(err) = Box::pin(handoff) => Err(err).context("handoff failed"),

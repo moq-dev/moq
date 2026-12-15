@@ -98,6 +98,7 @@ pub struct Internal {
 	sessions: crate::session::Registry,
 	health: moq_tokio::accept::Health,
 	listeners: Vec<moq_tokio::accept::Health>,
+	tokio: Vec<moq_tokio::quic::Metrics>,
 	uring: Vec<UringWorker>,
 	demux: Option<moq_tokio::quic::demux::Counters>,
 	shutdown: Option<crate::shutdown::Observer>,
@@ -113,6 +114,7 @@ struct InternalState {
 	pool: Option<moq_net::cache::PoolWeak>,
 	sessions: crate::session::Registry,
 	listeners: Vec<moq_tokio::accept::Health>,
+	tokio: Vec<moq_tokio::quic::Metrics>,
 	uring: Vec<UringWorker>,
 	demux: Option<moq_tokio::quic::demux::Counters>,
 	shutdown: Option<crate::shutdown::Observer>,
@@ -142,12 +144,18 @@ impl Internal {
 			sessions: crate::session::Registry::new(),
 			health,
 			listeners,
+			tokio: Vec::new(),
 			uring: Vec::new(),
 			demux: None,
 			shutdown: None,
 			listener: None,
 			addr: None,
 		}
+	}
+
+	pub(crate) fn with_tokio(mut self, workers: Vec<moq_tokio::quic::Metrics>) -> Self {
+		self.tokio = workers;
+		self
 	}
 
 	pub(crate) fn with_demux(mut self, counters: Option<moq_tokio::quic::demux::Counters>) -> Self {
@@ -283,6 +291,7 @@ impl Internal {
 				pool: self.pool.clone(),
 				sessions: self.sessions.clone(),
 				listeners: self.listeners.clone(),
+				tokio: self.tokio.clone(),
 				uring: self.uring.clone(),
 				demux: self.demux.clone(),
 				shutdown: self.shutdown.clone(),
@@ -450,6 +459,7 @@ async fn serve_health() -> Response {
 /// counts (`open - closed`).
 async fn serve_metrics(State(state): State<InternalState>) -> Response {
 	let mut scrape = Scrape::new(state.stats.snapshot(), &state.listeners, &state.uring);
+	scrape.tokio = state.tokio;
 	scrape.demux = state.demux;
 	scrape.draining = state.shutdown.map(|shutdown| shutdown.draining_count());
 	scrape.refusals = state.refusals.map(|refusals| refusals.snapshot());
@@ -586,6 +596,7 @@ pub(crate) fn single(
 struct Scrape {
 	stats: moq_net::stats::Snapshot,
 	listeners: Vec<moq_tokio::accept::Health>,
+	tokio: Vec<moq_tokio::quic::Metrics>,
 	uring: Vec<UringWorker>,
 	demux: Option<moq_tokio::quic::demux::Counters>,
 	draining: Option<usize>,
@@ -658,6 +669,7 @@ impl Scrape {
 		Self {
 			stats,
 			listeners: listeners.to_vec(),
+			tokio: Vec::new(),
 			uring: uring.to_vec(),
 			demux: None,
 			draining: None,
@@ -675,6 +687,17 @@ impl Scrape {
 		self.encode_traffic(encoder)?;
 		self.encode_sessions(encoder)?;
 		encode_accepts(encoder, &self.listeners)?;
+		if !self.tokio.is_empty() {
+			counter(
+				encoder,
+				"moq_relay_tokio_tx_oversized",
+				"Data datagrams rejected as oversized by a Tokio QUIC socket, counting each GSO segment and excluding MTU probes.",
+				self.tokio
+					.iter()
+					.enumerate()
+					.map(|(worker, metrics)| ([("worker", worker)], metrics.tx_oversized())),
+			)?;
+		}
 		encode_uring(encoder, &self.uring)?;
 		if let Some(demux) = &self.demux {
 			encode_demux(encoder, demux)?;
@@ -1456,6 +1479,7 @@ mod tests {
 				pool: None,
 				sessions: crate::session::Registry::new(),
 				listeners: Vec::new(),
+				tokio: Vec::new(),
 				uring: Vec::new(),
 				demux,
 				shutdown: None,
@@ -1690,6 +1714,7 @@ mod tests {
 			pool: None,
 			sessions: crate::session::Registry::new(),
 			listeners: Vec::new(),
+			tokio: Vec::new(),
 			uring: Vec::new(),
 			demux: None,
 			shutdown: None,
@@ -1710,6 +1735,7 @@ mod tests {
 			pool: None,
 			sessions: crate::session::Registry::new(),
 			listeners: Vec::new(),
+			tokio: Vec::new(),
 			uring: Vec::new(),
 			demux: None,
 			shutdown: None,
@@ -1753,6 +1779,7 @@ mod tests {
 			pool: Some(pool.downgrade()),
 			sessions: crate::session::Registry::new(),
 			listeners: Vec::new(),
+			tokio: Vec::new(),
 			uring: Vec::new(),
 			demux: None,
 			shutdown: None,
@@ -2162,6 +2189,7 @@ mod tests {
 			pool: Some(pool.downgrade()),
 			sessions: crate::session::Registry::new(),
 			listeners: vec![moq_tokio::accept::Health::new("tcp")],
+			tokio: Vec::new(),
 			#[cfg(uring)]
 			uring: vec![moq_uring::metrics::Metrics::default()],
 			#[cfg(not(uring))]

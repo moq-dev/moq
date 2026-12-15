@@ -19,6 +19,25 @@ pub(crate) use backend::{Client, Closer, Options, Server, accept};
 pub use backend::{Dialer, Error};
 pub mod demux;
 
+/// Live counters for one QUIC endpoint, shared by all its connections.
+#[derive(Clone, Debug)]
+pub struct Metrics {
+	tx_oversized: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Metrics {
+	pub(crate) fn new() -> Self {
+		Self {
+			tx_oversized: Default::default(),
+		}
+	}
+
+	/// Data datagrams rejected as oversized, counting each GSO segment and excluding MTU probes.
+	pub fn tx_oversized(&self) -> u64 {
+		self.tx_oversized.load(std::sync::atomic::Ordering::Relaxed)
+	}
+}
+
 #[cfg(feature = "test-support")]
 pub mod driver;
 #[cfg(not(feature = "test-support"))]

@@ -109,6 +109,12 @@ async fn wire_sources(io_uring: bool, mode: moq_relay::stats::Mode) {
 			.text()
 			.await
 			.unwrap();
+		assert_eq!(
+			body.lines()
+				.any(|line| line == r#"moq_relay_tokio_tx_oversized_total{worker="0"} 0"#),
+			!io_uring,
+			"{body}"
+		);
 		for direction in ["tx", "rx"] {
 			let prefix = format!("moq_relay_wire_{direction}_bytes_total{{tier=\"\"}} ");
 			let total: u64 = body

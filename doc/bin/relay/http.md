@@ -50,7 +50,7 @@ rather than forward the caller's `Host`.
 
 ### GET /metrics
 
-OpenMetrics text, which Prometheus scrapes natively: payload bytes, frames,
+Prometheus scrapes OpenMetrics text with payload bytes, frames,
 groups, announces, subscriptions, and viewers split by `tier` and `role`;
 requests and sessions by `tier`; and accept-loop counters per TCP listener. Payload counters accumulate for the
 node's lifetime and leave out the stats feed's own traffic. Every counter fed by
@@ -58,6 +58,11 @@ sessions and requests, through the wire and control bytes below, counts only
 when [stats](/bin/relay/config#stats) are collected. Aggregate mode combines
 all tiers under `tier=""`. Full mode keeps tiers separate. Host CPU and memory
 belong to a node exporter.
+
+`moq_relay_tokio_tx_oversized_total{worker}` counts data datagrams rejected as
+too large on the public Tokio QUIC listener. Each segment of a batched send
+counts separately. MTU probes and sends from a separate cluster listener are
+excluded. The shared runtime reports `worker="0"`.
 
 `moq_relay_inflated_bytes_total` counts the bytes the relay inflated from
 [compressed tracks](/concept/compression) for readers that cannot carry
