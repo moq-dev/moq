@@ -718,7 +718,7 @@ impl Publish {
 					false => Ok(()),
 				}
 			}
-			// A failed finish already ended every track, with an error where it could not finish.
+			// A failed finish consumes the importer and can leave tracks unfinished.
 			Err(err) => {
 				children.forget(Child::Container(id));
 				driver.check()?;

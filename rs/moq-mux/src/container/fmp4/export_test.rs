@@ -474,15 +474,12 @@ async fn cmaf_source_to_cmaf_export_passthrough() {
 async fn single_track_export_init_matches_fragment_track_id() {
 	use crate::catalog::Stream;
 
-	let data = include_bytes!("test_data/bbb.mp4");
-
 	let mut producer = moq_net::broadcast::Info::new().produce();
 	let consumer = producer.consume();
 
 	let catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
 	let mut importer = crate::container::fmp4::Import::new(producer, catalog.reserve());
-	let buf = BytesMut::from(data.as_slice());
-	let _ = importer.decode(&buf);
+	importer.decode(super::import_test::BBB_COMPLETE).unwrap();
 
 	// Audio only: unselected video is dropped, so this is a single-track export.
 	let catalog_stream = crate::catalog::Consumer::<()>::new(&consumer, crate::catalog::CatalogFormat::Hang)

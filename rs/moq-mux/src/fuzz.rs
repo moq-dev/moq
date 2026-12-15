@@ -367,8 +367,10 @@ pub fn seeds() -> Vec<Seed> {
 	let bbb = &include_bytes!("container/fmp4/test_data/bbb.mp4")[..2035];
 	for fmp4 in [
 		bbb,
-		include_bytes!("container/fmp4/test_data/av1.mp4"),
-		include_bytes!("container/fmp4/test_data/vp9.mp4"),
+		// Both fixtures end with a moof without media. AV1 has one complete fragment,
+		// VP9 only the initialization segment and index.
+		&include_bytes!("container/fmp4/test_data/av1.mp4")[..1160],
+		&include_bytes!("container/fmp4/test_data/vp9.mp4")[..834],
 	] {
 		add("fmp4", 0, fmp4);
 	}

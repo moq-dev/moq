@@ -741,14 +741,16 @@ fn dropping_import_retires_catalog_renditions() {
 	assert!(snapshot.audio.renditions.is_empty());
 }
 
+/// The init and complete fragments before a moof with no matching mdat.
+pub(super) const BBB_COMPLETE: &[u8] = include_bytes!("test_data/bbb.mp4").split_at(2035).0;
+
 /// A source that re-initializes (an HLS rendition switching `EXT-X-MAP`) replaces its importer on
 /// the same catalog each time. Every dropped generation retires its HLS records along with its
 /// renditions, finished or not, so the catalog holds only the live generation's state.
 #[test]
 fn repeated_reinit_keeps_flat_state() {
 	let _clock = crate::clock::mock();
-	// The init segment and its complete fragments; the fixture ends on a truncated one.
-	let data = &include_bytes!("test_data/bbb.mp4")[..2035];
+	let data = BBB_COMPLETE;
 	for passthrough in [false, true] {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
@@ -810,8 +812,7 @@ async fn bbb_samples(passthrough: bool) -> [Vec<(u128, bool, bytes::Bytes)>; 2] 
 	let consumer = broadcast.consume();
 	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 	let mut fmp4 = crate::container::fmp4::Import::new(broadcast, catalog.reserve()).with_cmaf(passthrough);
-	// The file ends on a malformed fragment, after every whole one has published.
-	let _ = fmp4.decode(include_bytes!("test_data/bbb.mp4"));
+	fmp4.decode(BBB_COMPLETE).unwrap();
 	let _finished = fmp4.finish().unwrap();
 	published(&consumer, &catalog).await
 }
@@ -3009,13 +3010,10 @@ struct Imported {
 	/// The `sync.clock` the catalog advertised.
 	clock: hang::catalog::Clock,
 	arrival: std::ops::RangeInclusive<kio::clock::Wall>,
-	/// Why a chunk was refused, if one was.
-	refused: Option<crate::Error>,
 }
 
-/// Import bbb's init then `chunks` on a catalog with the default clock, stopping at the first
-/// refused chunk.
-async fn import_session(chunks: &[Vec<u8>]) -> Imported {
+/// Import bbb's init and one live session on the default clock.
+async fn import_session(chunk: &[u8]) -> Imported {
 	let (init, _, _) = bbb_init();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
@@ -3027,17 +3025,8 @@ async fn import_session(chunks: &[Vec<u8>]) -> Imported {
 	let video = snapshot.video.renditions.keys().next().unwrap().clone();
 
 	let before = kio::clock::wall();
-	let mut after = before;
-	let mut refused = None;
-	for (i, chunk) in chunks.iter().enumerate() {
-		if let Err(err) = fmp4.decode(chunk) {
-			refused = Some(err);
-			break;
-		}
-		if i == 0 {
-			after = kio::clock::wall();
-		}
-	}
+	fmp4.decode(chunk).unwrap();
+	let after = kio::clock::wall();
 	let _finished = fmp4.finish().unwrap();
 	catalog.finish().unwrap();
 
@@ -3047,7 +3036,6 @@ async fn import_session(chunks: &[Vec<u8>]) -> Imported {
 		video,
 		clock: snapshot.sync.clock.expect("the catalog advertises a clock"),
 		arrival: before..=after,
-		refused,
 	}
 }
 
@@ -3057,8 +3045,7 @@ async fn import_session(chunks: &[Vec<u8>]) -> Imported {
 #[tokio::test(start_paused = true)]
 async fn import_publishes_decode_times_on_an_arrival_clock() {
 	let start = 3_600_000_000;
-	let import = import_session(&[live_session(start, 20)]).await;
-	assert!(import.refused.is_none());
+	let import = import_session(&live_session(start, 20)).await;
 
 	let first = import.published[&import.video][0];
 	assert_eq!(first, start as u128, "the source's own decode time");
@@ -3203,20 +3190,32 @@ async fn an_import_shifts_onto_an_explicit_clock() {
 /// re-anchoring it forward, keeping everything published before it.
 #[tokio::test(start_paused = true)]
 async fn import_refuses_a_restart() {
-	let import = import_session(&[live_session(5_000_000, 20), live_session(0, 20)]).await;
-	let err = import.refused.expect("the restart is refused");
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut import = super::Import::new(broadcast, catalog.reserve());
+	import.decode(&bbb_init().0).unwrap();
+	import.decode(&live_session(5_000_000, 20)).unwrap();
+	let snapshot = catalog.snapshot();
+	let (name, config) = snapshot.video.renditions.iter().next().unwrap();
+	let track = consumer.track(name).unwrap().subscribe(replay()).await.unwrap();
+	let mut reader = crate::container::Consumer::new(track, crate::catalog::hang::Wire::try_from(config).unwrap());
+	let err = import.decode(&live_session(0, 20)).unwrap_err();
 	assert!(
-		matches!(
-			err,
-			crate::Error::Cmaf(crate::container::fmp4::Error::NonMonotonicDecodeTime { .. })
-		),
+		matches!(err, crate::Error::Cmaf(super::Error::NonMonotonicDecodeTime { .. })),
 		"{err:?}"
 	);
-	assert_eq!(
-		import.published[&import.video].len(),
-		20,
-		"the first session stays published"
-	);
+	assert_eq!(import.finish().err().unwrap().to_string(), err.to_string());
+	for _ in 0..10 {
+		assert!(reader.read_frame().await.unwrap().is_some());
+	}
+	loop {
+		match reader.read_frame().await {
+			Ok(Some(_)) => {}
+			Ok(None) => panic!("refused import ended cleanly"),
+			Err(_) => break,
+		}
+	}
 }
 
 /// The catalog is first published at the first fragment, carrying the clock that fragment
@@ -3636,8 +3635,7 @@ fn oversized_text_sample_is_refused_before_staging() {
 			.to_string(),
 		err.to_string()
 	);
-	let _finished = importer.finish().unwrap();
-	assert_eq!(catalog.snapshot().text.renditions.len(), 1);
+	assert!(importer.finish().is_err());
 }
 
 /// The WebVTT `Kind` header sets the role, and lone CR line terminators are accepted.
@@ -4150,7 +4148,7 @@ async fn unended_text_samples_are_refused() {
 		matches!(result, Err(crate::Error::Cmaf(super::Error::UnknownTrack(99)))),
 		"{result:?}"
 	);
-	assert!(importer.finish().unwrap().failed().is_empty());
+	assert!(importer.finish().is_err());
 
 	// A dropped importer fails the track the same way.
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -4168,7 +4166,7 @@ async fn unended_text_samples_are_refused() {
 	assert!(reader.read_frame().await.is_err());
 
 	// An ended cue that fails to publish is not lost silently either.
-	let (mut importer, catalog) = import();
+	let (mut importer, _catalog) = import();
 	importer
 		.decode(&webvtt_fragment(0, std::slice::from_ref(&doc), 1000))
 		.unwrap();
@@ -4180,7 +4178,7 @@ async fn unended_text_samples_are_refused() {
 		matches!(result, Err(crate::Error::Cmaf(super::Error::InvalidSubtitle(_)))),
 		"{result:?}"
 	);
-	unended(importer, &catalog);
+	assert!(importer.finish().is_err());
 
 	// A moof that ends the held cue but refuses a later track never publishes it, so finishing
 	// fails the track rather than ending it cleanly without the cue, even when that moof ends the
@@ -4195,7 +4193,7 @@ async fn unended_text_samples_are_refused() {
 		let mut input = Vec::new();
 		moof.encode(&mut input).unwrap();
 		input.extend_from_slice(&fragment[cursor.position() as usize..]);
-		let (mut importer, catalog) = import();
+		let (mut importer, _catalog) = import();
 		importer
 			.decode(&webvtt_fragment(0, std::slice::from_ref(&doc), 0))
 			.unwrap();
@@ -4204,7 +4202,7 @@ async fn unended_text_samples_are_refused() {
 			matches!(result, Err(crate::Error::Cmaf(super::Error::UnknownTrack(99)))),
 			"{result:?}"
 		);
-		unended(importer, &catalog);
+		assert!(importer.finish().is_err());
 	}
 
 	let (mut importer, _catalog) = import();

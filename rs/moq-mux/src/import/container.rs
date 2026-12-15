@@ -102,7 +102,8 @@ impl<E: crate::catalog::hang::CatalogExt> Demuxer<E> {
 	/// Finish the importer, flushing any buffered data, and return the [`Finished`]
 	/// importer.
 	///
-	/// Every track ends either way, so a failed finish can't be retried.
+	/// A failed finish consumes the importer. Truncated or refused MP4 and fMP4
+	/// inputs leave their tracks unfinished.
 	pub fn finish(self) -> Result<Finished<E>> {
 		Ok(Finished {
 			inner: self.inner.finish()?,

@@ -1103,6 +1103,22 @@ impl Presenter {
 		}
 	}
 
+	/// A nonempty keyframe supersedes all pictures waiting for the edit to start.
+	pub(super) fn replaces_preroll(&self, raw: Raw) -> bool {
+		raw.keyframe && raw.size != 0 && matches!(self.state, State::Waiting { .. })
+	}
+
+	/// Pictures a later fragment may still bring into the presentation.
+	pub(super) fn undecided(&self) -> &[Sample] {
+		match &self.state {
+			State::Waiting {
+				preroll: Some((_, samples)),
+			} => samples,
+			State::Presenting { held, .. } => held,
+			_ => &[],
+		}
+	}
+
 	/// Place `raw`, the next sample in decode order, on the presentation timeline, adding to `out`
 	/// the samples that present.
 	///

@@ -1381,6 +1381,11 @@ impl CaptureArgs {
 
 #[cfg(test)]
 pub(crate) mod tests {
+	/// The AV1 init and first fragment, before a final moof without media.
+	pub(crate) const AV1: &[u8] = include_bytes!("../../moq-mux/src/container/fmp4/test_data/av1.mp4")
+		.split_at(1160)
+		.0;
+
 	use std::time::Duration;
 
 	use bytes::BytesMut;
@@ -2524,8 +2529,7 @@ pub(crate) mod tests {
 	async fn an_unended_last_cue_fails_the_import() {
 		use mp4_atom::{Decode as _, Encode as _};
 
-		const FMP4: &[u8] = include_bytes!("../../moq-mux/src/container/fmp4/test_data/av1.mp4");
-		let mut cursor = std::io::Cursor::new(FMP4);
+		let mut cursor = std::io::Cursor::new(AV1);
 		let ftyp = mp4_atom::Ftyp::decode(&mut cursor).unwrap();
 		let mut moov = mp4_atom::Moov::decode(&mut cursor).unwrap();
 		let id = moov.trak.iter().map(|trak| trak.tkhd.track_id).max().unwrap() + 1;
@@ -2617,13 +2621,12 @@ pub(crate) mod tests {
 	async fn an_import_announces_once_its_input_declares_its_tracks() {
 		// Longer than the two seconds a live TS catalog waits on to measure its mux rate.
 		const TS: &[u8] = include_bytes!("../../moq-mux/src/container/ts/test_data/scte35/bbb5s.ts");
-		const FMP4: &[u8] = include_bytes!("../../moq-mux/src/container/fmp4/test_data/av1.mp4");
 		const MP4: &[u8] = include_bytes!("../../moq-mux/src/container/mp4/test_data/bframes.mp4");
 		for (format, input) in [
 			(PublishFormat::Ts { program: None }, TS),
 			(PublishFormat::TsPassthrough { pcr_pid: None }, TS),
-			(PublishFormat::Fmp4 { cmaf: false }, FMP4),
-			(PublishFormat::Fmp4 { cmaf: true }, FMP4),
+			(PublishFormat::Fmp4 { cmaf: false }, AV1),
+			(PublishFormat::Fmp4 { cmaf: true }, AV1),
 			(PublishFormat::Mp4, MP4),
 		] {
 			let origin = moq_tokio::origin::spawn();

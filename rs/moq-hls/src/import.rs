@@ -2172,13 +2172,12 @@ mod tests {
 		assert_eq!(import.video[0].next_sequence, Some(2));
 	}
 
-	/// One file holding the fixture's init and four segments that each open a group, and a playlist
+	/// One file holding the fixture's init and four complete fragments, and a playlist
 	/// listing the first `count` of them, ended with `EXT-X-ENDLIST` or not. The file is the same
 	/// whatever `count`, so rewriting the playlist models a live window growing.
 	fn recording(count: usize, end_list: bool) -> (Vec<u8>, String) {
-		// The fixture interleaves per-track moofs, so only fragments 0, 1, 2 and 4 open a group.
-		let (init, fragments) = fmp4_parts(5);
-		let segments: Vec<&Vec<u8>> = [0, 1, 2, 4].iter().map(|&k| &fragments[k]).collect();
+		// The fifth moof has no mdat, so stop before it.
+		let (init, segments) = fmp4_parts(4);
 		assert!(count <= segments.len());
 
 		let mut resource = init.clone();
@@ -2501,11 +2500,7 @@ mod tests {
 	/// `MissingMap`; the offset-less byte ranges would not resolve either.
 	#[tokio::test(start_paused = true)]
 	async fn joins_mid_window_using_prefix_map_and_byte_ranges() {
-		// Every HLS segment starts a decodable group, as a real one does. The fixture
-		// interleaves per-track moofs, so only fragments 0, 1, 2 and 4 open a group;
-		// fragment 3 continues an earlier one and is left out of the byte layout.
-		let (init, fragments) = fmp4_parts(5);
-		let segments: Vec<&Vec<u8>> = [0, 1, 2, 4].iter().map(|&k| &fragments[k]).collect();
+		let (init, segments) = fmp4_parts(4);
 
 		let mut resource = init.clone();
 		for segment in &segments {

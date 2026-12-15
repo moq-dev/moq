@@ -555,7 +555,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// A decode error is terminal: later decodes, cuts, rejoins and discontinuities return the same
 	/// error without reading input or changing the tracks.
 	/// The refusing call may leave bytes unread, so even box-aligned callers must replace the
-	/// importer to resume. [`finish`](Self::finish) still ends the tracks with what was accepted.
+	/// importer to resume. [`finish`](Self::finish) returns the error and drops the tracks unfinished.
 	pub fn decode(&mut self, data: &[u8]) -> Result<()> {
 		self.input.check()?;
 		let result = self.drain(data);
@@ -1822,42 +1822,33 @@ fn open_sample<E: crate::catalog::hang::CatalogExt>(
 impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// Finish all tracks, flushing current groups, and return the [`Finished`] import.
 	///
-	/// A fragment whose samples are still arriving was truncated: its open frames abort, failing
-	/// their groups, every track still finishes, and this returns
-	/// [`UnexpectedEof`](mp4_atom::Error::UnexpectedEof). After a decode error, this ends the
-	/// accepted media without reading more input. Either way every track has ended, so a failed
-	/// finish can't be retried. A text cue that no fragment ended fails only its own track, which
-	/// [`Finished::failed`] lists.
+	/// Ending inside a `moov` or `moof`, or before a listed sample arrives, returns
+	/// [`UnexpectedEof`](mp4_atom::Error::UnexpectedEof). A refused [`decode`](Self::decode)
+	/// returns its original error here. Both drop the tracks unfinished, so readers see
+	/// complete groups followed by an incomplete end. A text cue that no fragment ended
+	/// fails only its own track, which [`Finished::failed`] lists.
 	pub fn finish(mut self) -> Result<Finished<E>> {
-		let failed = self.finish_in_place()?;
-		Ok(Finished { _import: self, failed })
-	}
-
-	/// Returns the text tracks that failed rather than ended.
-	fn finish_in_place(&mut self) -> Result<Vec<String>> {
-		match &self.input {
-			crate::container::Input::Finished => return Ok(Vec::new()),
-			crate::container::Input::Failed(err) => return Err(err.clone()),
-			crate::container::Input::Open | crate::container::Input::Refused(_) => {}
+		self.input.check()?;
+		let truncated = match &self.body {
+			Some(Body::Media(mdat)) => !mdat.chunks.is_empty(),
+			Some(Body::Metadata { .. }) => true,
+			// An extended-size header already names its box before the size arrives.
+			None => matches!(self.buffer.get(4..8), Some(b"moov" | b"moof")),
+			Some(Body::Skip(_)) => false,
+		};
+		if truncated
+			|| self.moof.as_ref().is_some_and(|moof| {
+				moof.traf
+					.iter()
+					.flat_map(|traf| &traf.trun)
+					.any(|run| !run.samples.is_empty())
+			}) {
+			return Err(crate::Error::mp4(mp4_atom::Error::UnexpectedEof));
 		}
-		// No input follows, so the buffer that waited for the rest of an atom is done.
 		self.buffer = BytesMut::new();
-		// A rejoin or discontinuity waiting on the truncated fragment has no fragment left to land on.
+		self.body = None;
 		self.deferred = Deferred::default();
-		let truncated = match self.body.take() {
-			Some(Body::Media(mut mdat)) if !mdat.chunks.is_empty() => {
-				mdat.abort(&mut self.tracks);
-				true
-			}
-			_ => false,
-		};
-		let mut result = match truncated {
-			true => Err(crate::Error::mp4(mp4_atom::Error::UnexpectedEof)),
-			false => Ok(()),
-		};
-		// End every track even on refusal, keeping the first error. A text cue nothing ended fails
-		// only its own track, which is reported rather than failing the input, and dropped now so
-		// its readers see it end unfinished rather than wait on it.
+		let mut result = Ok(());
 		let mut failed = Vec::new();
 		self.text.retain(|_, track| match track.finish() {
 			Ok(true) => {
@@ -1879,13 +1870,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			result =
 				result.and(media!(&mut track.output, producer => producer.end(), passthrough => passthrough.end()));
 		}
-		match &result {
-			// A refusal keeps refusing input with its own cause.
-			Ok(()) if matches!(self.input, crate::container::Input::Refused(_)) => {}
-			Ok(()) => self.input = crate::container::Input::Finished,
-			Err(err) => self.input = crate::container::Input::Failed(err.clone()),
-		}
-		result.map(|()| failed)
+		result?;
+		Ok(Finished { _import: self, failed })
 	}
 
 	/// Close the current group on every track, keying the groups after it at their own times: for
@@ -2186,8 +2172,8 @@ mod tests {
 			assert!(matches!(err, crate::Error::Cmaf(Error::BackwardsDataOffset)), "{err:?}");
 			assert!(consumer.recv_group().now_or_never().is_none());
 			assert_eq!(import.decode(&[0xA5; 8]).unwrap_err().to_string(), err.to_string());
-			let _finished = import.finish().unwrap();
-			assert!(consumer.recv_group().now_or_never().unwrap().unwrap().is_none());
+			assert!(import.finish().is_err());
+			assert!(consumer.recv_group().now_or_never().unwrap().is_err());
 		}
 	}
 
@@ -2220,8 +2206,7 @@ mod tests {
 			assert_eq!(import.cut().unwrap_err().to_string(), first);
 			assert_eq!(import.rejoin().unwrap_err().to_string(), first);
 			assert_eq!(import.discontinuity().unwrap_err().to_string(), first);
-			// The accepted media still ends cleanly.
-			let _import = import.finish().unwrap();
+			assert!(import.finish().is_err());
 		}
 	}
 
@@ -2316,7 +2301,7 @@ mod tests {
 				import.decode(&box_header(b"mdat", Some(4))).unwrap_err().to_string(),
 				err.to_string()
 			);
-			let _finished = import.finish().unwrap();
+			assert!(import.finish().is_err());
 		}
 
 		// A short moof declares one field-less sample per body byte past the base, and no more.
@@ -2814,7 +2799,18 @@ mod tests {
 	}
 
 	#[test]
-	fn truncated_sample_fails_its_group_and_finishes_the_track() {
+	fn truncated_metadata_or_missing_media_fails_finish() {
+		let data = include_bytes!("test_data/bbb.mp4");
+		// Inside moov, inside moof, and after a complete moof without its mdat.
+		for end in [50, 2050, 2139] {
+			let mut import = importer();
+			import.decode(&data[..end]).unwrap();
+			assert!(matches!(import.finish(), Err(crate::Error::Mp4(_))), "cut at {end}");
+		}
+	}
+
+	#[test]
+	fn truncated_sample_fails_its_group_and_leaves_the_track_unfinished() {
 		const SIZE: usize = 64;
 		for passthrough in [false, true] {
 			let (mut import, id, _) = initialized(passthrough);
@@ -2832,28 +2828,22 @@ mod tests {
 				.decode(&media_header(id, 5_512, &[0], SIZE as u32, Some(SIZE)))
 				.unwrap();
 			import.decode(&[0xA5; SIZE / 2]).unwrap();
-			// In place, so the tracks can be inspected after the failure.
-			let err = import.finish_in_place().unwrap_err();
-			assert!(matches!(err, crate::Error::Mp4(_)), "{err:?}");
-			// The failed group was given up before the reader took it, so it is never handed out.
+			assert!(matches!(import.finish(), Err(crate::Error::Mp4(_))));
 			assert_eq!(groups(&mut consumer), [(0, Some(2))], "passthrough: {passthrough}");
-			let finished = match &import.tracks[&id].output {
-				Output::Audio(output) => output.finished(),
-				Output::Passthrough(output) => output.track.finished(),
-				_ => unreachable!(),
-			};
-			assert!(finished.is_some(), "passthrough: {passthrough}");
+			use futures::FutureExt;
+			assert!(matches!(consumer.recv_group().now_or_never(), Some(Err(_))));
 		}
 	}
 
 	#[test]
-	fn refused_fragment_ends_its_import() {
+	fn refused_fragment_leaves_the_track_unfinished() {
+		use futures::FutureExt;
 		const SIZE: usize = 64;
 		for passthrough in [false, true] {
 			let (mut import, id, _) = initialized(passthrough);
 			let mut consumer = replay(&import.tracks[&id].output);
 			import
-				.decode(&media_header(id, 48_000, &[0], SIZE as u32, Some(SIZE)))
+				.decode(&media_header_lasting(id, 48_000, 4_410, &[0], SIZE as u32, Some(SIZE)))
 				.unwrap();
 			import.decode(&[0xA5; SIZE]).unwrap();
 			// A new timeline that restarts below the published one is refused at its first sample,
@@ -2871,9 +2861,10 @@ mod tests {
 				import.decode(&[0xA5; SIZE / 2]).unwrap_err().to_string(),
 				err.to_string()
 			);
-			let _finished = import.finish().unwrap();
+			assert!(import.finish().is_err());
 			let first = start(&consumer, 48_000);
 			assert_eq!(groups(&mut consumer), [(first, Some(1))], "passthrough: {passthrough}");
+			assert!(matches!(consumer.recv_group().now_or_never(), Some(Err(_))));
 		}
 	}
 }

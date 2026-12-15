@@ -22,6 +22,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::task::JoinHandle;
 
+use crate::publish::tests::AV1;
+
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// Five seconds of CBR HEVC and Opus, which leaves media to come once an export has waited out
 /// the PCR-rate window and its delay (`ffmpeg -i scte35/bbb5s.ts -c copy -muxrate 400000 -f mpegts
@@ -29,8 +31,6 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const LONG: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/bbb5s_cbr.ts");
 /// The first 771 packets (about 2.9 s) of [`LONG`].
 const CLIP: &[u8] = LONG.split_at(144_948).0;
-/// Fragmented AV1, which the TS export does not carry.
-const AV1: &[u8] = include_bytes!("../../../moq-mux/src/container/fmp4/test_data/av1.mp4");
 
 type Output = Arc<Mutex<Vec<u8>>>;
 type Arrivals = Arc<Mutex<Vec<(Instant, usize)>>>;
