@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { preflight } from "./release.ts";
 import type { Fixture } from "./release-fixture.ts";
 
 const release = join(import.meta.dir, "release.ts");
@@ -46,6 +47,8 @@ function run(
 			writeFileSync(join(packageDir, "package.json"), JSON.stringify(manifest));
 		}
 		writeFileSync(join(packageDir, "fixture.json"), JSON.stringify(options));
+		mkdirSync(join(packageDir, "dist"));
+		writeFileSync(join(packageDir, "dist/package.json"), JSON.stringify(options.manifest));
 		const result = Bun.spawnSync(
 			[process.execPath, "--preload", preload, release, ...(options.dryRun ? ["--dry-run"] : [])],
 			{
@@ -53,6 +56,7 @@ function run(
 				env: {
 					PATH: bin,
 					HOME: cwd,
+					MOQ_PUBLISH: JSON.stringify(options.published ? {} : { "@moq/fixture@1.0.0": "fixture.tgz" }),
 					DRY_RUN: String(options.dryRun ?? false),
 				},
 				stdout: "pipe",
@@ -66,14 +70,14 @@ function run(
 	}
 }
 
-test("dry-run packs an unpublished workspace dependency without publishing", () => {
+test("dry-run accepts an unpublished workspace dependency without publishing", () => {
 	const result = run({
 		dryRun: true,
 		sibling: { name: "@moq/net", version: "999.0.0" },
 		manifest: { dependencies: { "@moq/net": "^999.0.0" } },
 	});
 	expect(result.code).toBe(0);
-	expect(result.calls).toContainEqual(["npm", "pack", "--dry-run"]);
+	expect(result.output).toContain("waited 0s");
 	expect(result.calls.some((c) => c[1] === "publish")).toBe(false);
 });
 
@@ -87,7 +91,7 @@ test("refuses all missing dependencies and peers before publishing", () => {
 	expect(result.code).not.toBe(0);
 	expect(result.output).toContain("@moq/net@^999.0.0");
 	expect(result.output).toContain("@moq/signals@^998.0.0");
-	expect(result.calls.some(([tool, cmd]) => tool === "npm" && ["pack", "publish"].includes(cmd))).toBe(false);
+	expect(result.calls.some(([tool, cmd]) => tool === "npm" && cmd === "publish")).toBe(false);
 });
 
 test("checks built ranges, both constraints on a shared dependency, and not external packages", () => {
@@ -101,9 +105,9 @@ test("checks built ranges, both constraints on a shared dependency, and not exte
 	expect(result.code).not.toBe(0);
 	expect(result.output).toContain("@moq/net@^2.0.0");
 	const views = result.calls.filter(([tool, cmd]) => tool === "npm" && cmd === "view").map((c) => c[2]);
-	expect(views.slice(0, 3)).toEqual(["@moq/fixture", "@moq/net@^1.0.0", "@moq/net@^2.0.0"]);
+	expect(views.slice(0, 2)).toEqual(["@moq/net@^1.0.0", "@moq/net@^2.0.0"]);
 	// Only the missing range is rechecked.
-	expect(new Set(views.slice(3))).toEqual(new Set(["@moq/net@^2.0.0"]));
+	expect(new Set(views.slice(2))).toEqual(new Set(["@moq/net@^2.0.0"]));
 });
 
 test("an empty successful registry response does not establish a matching version", () => {
@@ -135,7 +139,7 @@ test("matching dependencies publish, deduplicating identical dependency and peer
 	});
 	expect(result.code).toBe(0);
 	expect(result.calls.filter((c) => c[1] === "view" && c[2] === "@moq/net@^1")).toHaveLength(1);
-	expect(result.calls.at(-1)).toEqual(["npm", "publish", "--access", "public"]);
+	expect(result.calls.at(-1)).toEqual(["npm", "publish", "fixture.tgz", "--access", "public"]);
 });
 
 test("a local sibling cannot satisfy the registry check for a real publish", () => {
@@ -148,16 +152,16 @@ test("a local sibling cannot satisfy the registry check for a real publish", () 
 	expect(result.calls.some((c) => c[1] === "publish")).toBe(false);
 });
 
-test("packages without internal dependencies still pack", () => {
+test("packages without internal dependencies need no registry check", () => {
 	const result = run({ dryRun: true, manifest: {} });
 	expect(result.code).toBe(0);
-	expect(result.calls.at(-1)).toEqual(["npm", "pack", "--dry-run"]);
+	expect(result.calls).toEqual([]);
 });
 
 test("an already-published version skips publishing", () => {
 	const result = run({ published: true, manifest: { dependencies: { "@moq/net": "^999" } } });
 	expect(result.code).toBe(0);
-	expect(result.calls).toEqual([["npm", "view", "@moq/fixture", "version"]]);
+	expect(result.calls).toEqual([]);
 });
 
 for (const sibling of [undefined, { name: "@moq/net", version: "999.0.0" }]) {
@@ -169,7 +173,7 @@ for (const sibling of [undefined, { name: "@moq/net", version: "999.0.0" }]) {
 		});
 		expect(result.code).not.toBe(0);
 		expect(result.output).toContain("@moq/ghost@^999");
-		expect(result.calls.some((c) => c[1] === "pack" || c[1] === "publish")).toBe(false);
+		expect(result.calls.some((c) => c[1] === "publish")).toBe(false);
 	});
 }
 for (const sibling of [
@@ -181,7 +185,7 @@ for (const sibling of [
 		const result = run({ dryRun: true, sibling, manifest: { peerDependencies: { "@moq/net": "^999" } } });
 		expect(result.code).not.toBe(0);
 		expect(result.output).toContain("@moq/net@^999");
-		expect(result.calls.some((c) => c[1] === "pack" || c[1] === "publish")).toBe(false);
+		expect(result.calls.some((c) => c[1] === "publish")).toBe(false);
 	});
 }
 
@@ -194,7 +198,7 @@ test("dry-run cannot hide a registry failure behind a local sibling", () => {
 	});
 	expect(result.code).not.toBe(0);
 	expect(result.output).toContain("ECONNRESET");
-	expect(result.calls.some((c) => c[1] === "pack" || c[1] === "publish")).toBe(false);
+	expect(result.calls.some((c) => c[1] === "publish")).toBe(false);
 });
 
 test("dry-run finds releasable siblings from a nested package directory", () => {
@@ -205,7 +209,7 @@ test("dry-run finds releasable siblings from a nested package directory", () => 
 		manifest: { dependencies: { "@moq/net": "^2" } },
 	});
 	expect(result.code).toBe(0);
-	expect(result.calls).toContainEqual(["npm", "pack", "--dry-run"]);
+	expect(result.output).toContain("waited 0s");
 });
 
 test("a registry version can satisfy a range even when the local sibling cannot", () => {
@@ -216,7 +220,7 @@ test("a registry version can satisfy a range even when the local sibling cannot"
 		replies: { "@moq/net@^2": { output: "2.0.0" } },
 	});
 	expect(result.code).toBe(0);
-	expect(result.calls).toContainEqual(["npm", "pack", "--dry-run"]);
+	expect(result.output).toContain("waited 0s");
 });
 
 test("a sibling still propagating through the registry CDN is awaited, then published", () => {
@@ -227,7 +231,7 @@ test("a sibling still propagating through the registry CDN is awaited, then publ
 	expect(result.code).toBe(0);
 	expect(result.output).toContain("waited 30s");
 	expect(result.calls.filter((c) => c[1] === "view" && c[2] === "@moq/net@^1")).toHaveLength(4);
-	expect(result.calls.at(-1)).toEqual(["npm", "publish", "--access", "public"]);
+	expect(result.calls.at(-1)).toEqual(["npm", "publish", "fixture.tgz", "--access", "public"]);
 });
 
 test("a sibling the registry never serves fails after 420 s without publishing", () => {
@@ -249,4 +253,72 @@ test("a dry run never waits for the registry", () => {
 	});
 	expect(result.code).toBe(0);
 	expect(result.output).toContain("waited 0s");
+});
+
+const candidates = ["clock", "net", "watch"].map((pkg) => ({
+	name: `@moq/${pkg}`,
+	version: "1.0.1",
+	tarball: `${pkg}.tgz`,
+	integrity: `sha512-${pkg}`,
+	exports: ["."],
+}));
+const previous = new Map([
+	["@moq/clock", "1.0.0"],
+	["@moq/net", "1.0.1"],
+]);
+
+test("a partial retry verifies selected versions and skips rebuilt unchanged dependents", () => {
+	for (const retry of [false, true]) {
+		const views: string[] = [];
+		const plan = preflight(candidates, previous, false, (spec) => {
+			views.push(spec);
+			if (spec === "@moq/net@1.0.1") return "unchanged version with rebuilt sibling range";
+			if (retry && spec === "@moq/clock@1.0.1") return "sha512-clock";
+			return undefined;
+		});
+		expect(views).toEqual(["@moq/clock@1.0.1", "@moq/net@1.0.1", "@moq/watch@1.0.1"]);
+		expect(plan).toEqual({ ...(!retry && { "@moq/clock@1.0.1": "clock.tgz" }), "@moq/watch@1.0.1": "watch.tgz" });
+	}
+});
+
+test("a later push recovers unchanged versions missed by a canceled release", () => {
+	const unchanged = new Map(candidates.map(({ name, version }) => [name, version]));
+	const plan = preflight(candidates, unchanged, false, (spec) =>
+		spec === "@moq/net@1.0.1" ? undefined : "sha512-previous",
+	);
+	expect(plan).toEqual({ "@moq/net@1.0.1": "net.tgz" });
+});
+
+test("an unchanged version still needs a successful registry lookup or explicit E404", () => {
+	const unchanged = candidates.slice(1, 2);
+	expect(() => preflight(unchanged, previous, false, () => null)).toThrow();
+	expect(() =>
+		preflight(unchanged, previous, false, () => {
+			throw new Error("offline");
+		}),
+	).toThrow("offline");
+});
+
+for (const result of ["sha512-conflict", null, [], new Error("offline")]) {
+	test(`a later conflict or failed lookup blocks the entire publish plan: ${JSON.stringify(result)}`, () => {
+		expect(() =>
+			preflight(candidates, previous, false, (spec) => {
+				if (spec === "@moq/clock@1.0.1") return undefined;
+				if (spec === "@moq/net@1.0.1") return "sha512-previous";
+				if (result instanceof Error) throw result;
+				return result;
+			}),
+		).toThrow();
+	});
+}
+
+test("main can lag a backport but a real cut cannot downgrade it", () => {
+	const base = new Map([["@moq/clock", "1.0.2"]]);
+	const older = candidates.slice(0, 1);
+	expect(
+		preflight(older, base, true, () => {
+			throw new Error("unexpected lookup");
+		}),
+	).toEqual({});
+	expect(() => preflight(older, base, false, () => undefined)).toThrow("downgrade");
 });

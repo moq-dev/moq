@@ -14,6 +14,10 @@ default:
 install mode:
     uv run --no-project python ../sh/js/install.py {{ mode }}
 
+# Check a cut against its pre-release commit. Only the release workflow sets DRY_RUN=false.
+release base="origin/release":
+    cd .. && bun js/common/release.ts --cut {{ quote(base) }}
+
 # `build` runs here rather than as its own gate: the per-package `check` script
 # is `bun check --no-script`, which never runs declaration emit, so the errors that only
 # surface when emitting a `.d.ts` (TS4023 and friends) pass `check` and then

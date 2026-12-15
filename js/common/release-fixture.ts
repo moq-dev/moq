@@ -1,7 +1,7 @@
 // Preloaded only in the isolated release CLI. PATH is empty of tools even if a call escapes the spy.
 import { spyOn } from "bun:test";
 import * as commands from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { Instant } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 
@@ -21,23 +21,17 @@ export type Fixture = {
 
 const fixture: Fixture = JSON.parse(readFileSync("fixture.json", "utf8"));
 const calls: string[][] = [];
-// Only view reads stdout. Build, pack and publish inherit stdio.
+// Only view reads stdout. Publish inherits stdio.
 const cli: { execFileSync(tool: string, args: string[], options: commands.ExecFileSyncOptions): string | Buffer } =
 	commands;
 spyOn(cli, "execFileSync").mockImplementation((tool, args, options) => {
 	calls.push([tool, ...args]);
 	const [command, spec] = args;
-	if (tool === "bun" && command === "run" && spec === "build") {
-		mkdirSync("dist", { recursive: true });
-		writeFileSync("dist/package.json", JSON.stringify(fixture.manifest));
-		return "";
-	}
-	if (tool === "npm" && (command === "pack" || command === "publish")) {
-		if (options.cwd !== "dist") throw new Error("Expected to package dist");
+	if (tool === "npm" && command === "publish") {
+		if (options.cwd !== "dist") throw new Error("Expected to publish from dist");
 		return "";
 	}
 	if (tool !== "npm" || command !== "view") throw new Error(`Unexpected command: ${tool} ${args.join(" ")}`);
-	if (spec === "@moq/fixture") return fixture.published ? "1.0.0" : "0.9.0";
 
 	const reply = fixture.replies?.[spec];
 	const views = calls.filter((call) => call[2] === spec).length;
