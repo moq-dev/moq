@@ -134,13 +134,13 @@ async fn an_include_does_not_hide_the_parents_first_variants() {
 		id: "rung/a".into(),
 		token: child_url.to_string(),
 	};
-	assert!(
+	assert!(matches!(
 		broadcaster
 			.include(&at, crate::export::Kind::Video, "same")
 			.await
-			.unwrap()
-			.is_some()
-	);
+			.unwrap(),
+		crate::export::include::Lookup::Found(_)
+	));
 	let mut pending = Box::pin(request(&server, "/room/live/master.m3u8"));
 	assert!(futures::poll!(pending.as_mut()).is_pending());
 	frames(&parent.video, 0);
@@ -345,11 +345,13 @@ async fn idle_release_keeps_an_ended_playlists_inherited_segments() {
 		id: "rung/a".into(),
 		token: child_url.to_string(),
 	};
-	let rendition = broadcaster
+	let crate::export::include::Lookup::Found(rendition) = broadcaster
 		.include(&at, crate::export::Kind::Video, "same")
 		.await
 		.unwrap()
-		.unwrap();
+	else {
+		panic!("expected include rendition to be found");
+	};
 	assert!(rendition.pinned());
 }
 
@@ -399,13 +401,13 @@ async fn an_include_answers_the_master_when_no_own_rendition_is_listable() {
 		id: "rung/a".into(),
 		token: child_url.to_string(),
 	};
-	assert!(
+	assert!(matches!(
 		broadcaster
 			.include(&at, crate::export::Kind::Video, "same")
 			.await
-			.unwrap()
-			.is_some()
-	);
+			.unwrap(),
+		crate::export::include::Lookup::Found(_)
+	));
 	// Disabled own renditions can't be listed, so the master needn't wait out its timeout.
 	let start = kio::clock::now();
 	let (status, body) = request(&server, "/room/live/master.m3u8").await;
@@ -549,14 +551,35 @@ async fn a_late_identity_replaces_an_include_entry() {
 	master(&server, &old_uri, true).await;
 	assert!(!old.video.demand().wanted());
 	let new = publish(&origin, "room/ladder", &second, &catalog());
-	let listed = master(&server, &format!("include/rung%2Fa/video/same/@{second_url}"), true).await;
+	let new_uri = format!("include/rung%2Fa/video/same/@{second_url}");
+	let listed = master(&server, &new_uri, true).await;
 	assert!(!listed.contains(&old_uri));
 	assert!(!new.video.demand().wanted());
 	assert_eq!(
-		request(&server, &format!("/room/live/@{root_url}/{old_uri}/media.m3u8"))
-			.await
-			.0,
-		StatusCode::NOT_FOUND
+		request(&server, &format!("/room/live/@{root_url}/{old_uri}/media.m3u8")).await,
+		(StatusCode::NOT_FOUND, "publisher identity not live".into())
+	);
+	assert_eq!(
+		request(
+			&server,
+			&format!("/room/live/@{root_url}/include/rung%2Fa/video/missing/@{second_url}/media.m3u8")
+		)
+		.await,
+		(StatusCode::NOT_FOUND, "unknown rendition".into())
+	);
+	assert_eq!(
+		request(
+			&server,
+			&format!("/room/live/@{root_url}/include/missing/video/same/@{second_url}/media.m3u8")
+		)
+		.await,
+		(StatusCode::NOT_FOUND, "unknown rendition".into())
+	);
+	drop((old, new));
+	master(&server, "include/", false).await;
+	assert_eq!(
+		request(&server, &format!("/room/live/@{root_url}/{new_uri}/media.m3u8")).await,
+		(StatusCode::NOT_FOUND, "publisher identity not live".into())
 	);
 }
 

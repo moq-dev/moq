@@ -556,11 +556,11 @@ impl Broadcaster {
 		at: &Include,
 		kind: Kind,
 		name: &str,
-	) -> Poll<crate::Result<Option<Arc<Rendition>>>> {
+	) -> Poll<crate::Result<include::Lookup>> {
 		ready!(self.renditions.poll_catalogued(waiter));
 		match &self.include {
 			Some(include) => include.poll_rendition(waiter, at, kind, name),
-			None => Poll::Ready(Ok(None)),
+			None => Poll::Ready(Ok(include::Lookup::Unknown)),
 		}
 	}
 

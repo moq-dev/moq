@@ -306,16 +306,19 @@ async fn rendition_for(server: &Server, at: At<'_>) -> Result<(Visit, Arc<Rendit
 	let rendition = match &at.route.include {
 		// Resolve a cold edge's include before looking up its rendition. This
 		// bounds discovery only; the requested rendition's first encode waits below.
-		Some(include) => kio::clock::timeout(READY_TIMEOUT, broadcaster.include(include, at.kind, at.rendition))
-			.await
-			.unwrap_or(Ok(None))
-			.map_err(Refusal::Failed)?,
+		Some(include) => {
+			match kio::clock::timeout(READY_TIMEOUT, broadcaster.include(include, at.kind, at.rendition)).await {
+				Ok(Ok(crate::export::include::Lookup::Found(rendition))) => rendition,
+				Ok(Ok(crate::export::include::Lookup::Ended)) => return Err(Refusal::Ended),
+				Ok(Ok(crate::export::include::Lookup::Unknown)) | Err(_) => return Err(Refusal::Unknown),
+				Ok(Err(err)) => return Err(Refusal::Failed(err)),
+			}
+		}
 		None => {
 			let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.ready()).await;
-			broadcaster.rendition(at.kind, at.rendition)
+			broadcaster.rendition(at.kind, at.rendition).ok_or(Refusal::Unknown)?
 		}
 	};
-	let rendition = rendition.ok_or(Refusal::Unknown)?;
 	Ok((visit, rendition))
 }
 
