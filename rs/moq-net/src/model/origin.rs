@@ -2168,11 +2168,11 @@ impl WeakEntry for RemoteFront {
 	}
 }
 
-/// One registered announce cursor: which prefixes it may see, how prefixes are
-/// re-rooted, and the per-cursor delivery buffer.
 /// How many route entries a cursor keeps [`TableCursor::shares`] for before it starts over.
 const SHARES_KEPT: usize = 4096;
 
+/// One registered announce cursor: which prefixes it may see, how prefixes are
+/// re-rooted, and the per-cursor delivery buffer.
 struct TableCursor {
 	/// The prefix stripped from every delivered path.
 	root: Path,
@@ -2203,8 +2203,9 @@ struct TableCursor {
 	exact: Exact,
 	/// What [`Self::shares`] found for each route entry with exact paths, by entry id: neither
 	/// the cursor's scope nor an entry's paths, prefix or exclusions change once made, so a
-	/// route change asks each entry once, however long both lists are. Cleared when it holds
-	/// [`SHARES_KEPT`] ids, so the ids of entries that left never pile up.
+	/// route change asks each entry once, however long both lists are. An entry that leaves
+	/// is dropped from it; one that leaves unnamed stays until the map holds [`SHARES_KEPT`]
+	/// ids, when it is replaced by an empty one.
 	shared: std::cell::RefCell<HashMap<u64, bool>>,
 	/// For a cursor reading through a mount: the mount, which must be able to name what
 	/// it presents.
@@ -2290,7 +2291,7 @@ impl TableCursor {
 		let shares = self.serves_any(entry);
 		let mut shared = self.shared.borrow_mut();
 		if shared.len() >= SHARES_KEPT {
-			shared.clear();
+			*shared = HashMap::new();
 		}
 		shared.insert(entry.id, shares);
 		shares
@@ -8353,10 +8354,10 @@ impl OriginState {
 	fn sync_changed(&mut self, prefix: &Path, gone: Gone, changed: Changed<'_>) {
 		// Split borrows: the recompute reads `routes` while mutating a cursor.
 		let routes = &self.routes;
-		let (changed_entry, added) = match changed {
-			Changed::Any => (None, false),
-			Changed::Added(id) => (routes.entry(prefix, id), true),
-			Changed::Removed(entry) => (Some(entry), false),
+		let (changed_entry, added, left) = match changed {
+			Changed::Any => (None, false, None),
+			Changed::Added(id) => (routes.entry(prefix, id), true, None),
+			Changed::Removed(entry) => (Some(entry), false, Some(entry.id)),
 		};
 		let dominance_changed = changed_entry.is_some_and(|entry| {
 			entry.node.is_some()
@@ -8368,9 +8369,13 @@ impl OriginState {
 			let Some(cursor) = self.cursors.get_mut(&id) else {
 				continue;
 			};
-			if !(dominance_changed && cursor.horizon.node == NodeFilter::Own)
-				&& changed_entry.is_some_and(|changed| !cursor.visible(changed))
-			{
+			let unseen = !(dominance_changed && cursor.horizon.node == NodeFilter::Own)
+				&& changed_entry.is_some_and(|changed| !cursor.visible(changed));
+			// The entry that left is asked about once more just above, and never again.
+			if let Some(left) = left {
+				cursor.shared.get_mut().remove(&left);
+			}
+			if unseen {
 				continue;
 			}
 			if let Some(presented) = cursor.presented(prefix) {

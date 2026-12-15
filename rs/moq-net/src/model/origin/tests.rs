@@ -12457,6 +12457,40 @@ async fn scope_exact_claim_is_not_listed_to_a_reader_that_passes_its_path_by() {
 	assert!(shown.is_err(), "{shown:?}");
 }
 
+/// A listing forgets what it worked out for a claim from an exact handle once the claim is gone,
+/// so a claim made and dropped again and again does not pile up in every listing.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn scope_exact_claim_that_leaves_is_forgotten_by_each_listing() {
+	let producer = origin(1).produce();
+	let handle = producer.scope_exact("", &exact_paths(&["room/a/b"])).unwrap();
+	let mut listings: Vec<_> = (0..3)
+		.map(|_| {
+			producer
+				.consume()
+				.scope("", &Prefixes::all())
+				.unwrap()
+				.covering()
+				.routes()
+		})
+		.collect();
+	for _ in 0..50 {
+		let claim = handle.claim("", RouteOptions::default()).unwrap();
+		drop(claim);
+	}
+	for listing in &mut listings {
+		let _ = kio::clock::timeout(Duration::from_millis(1), kio::wait(|waiter| listing.poll_next(waiter))).await;
+	}
+	let kept: Vec<usize> = producer
+		.shared
+		.lock()
+		.cursors
+		.values()
+		.map(|cursor| cursor.shared.borrow().len())
+		.collect();
+	assert!(kept.iter().all(|&kept| kept <= 1), "{kept:?}");
+}
+
 /// A claim from a handle with nested exact paths, made there or a peer's, answers a request
 /// through one filing: when the broadcast that served it ends, the claim's other filings do not
 /// hand its handler the same path again. A peer's claim on an exact path still serves those
