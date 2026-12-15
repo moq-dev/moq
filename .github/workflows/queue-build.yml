@@ -30,8 +30,10 @@ jobs:
     # GitHub's workflow restriction matches this called workflow, not its
     # caller, so it admits only this repository's merge groups and Kixel Queue's
     # main candidate itself: a caller run for any other event or repository gets
-    # no runner.
-    if: github.repository == 'moq-dev/moq' && (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/quest-queue/main/candidate'))
+    # no runner. The active `Queue candidate` ruleset (29382967) restricts
+    # creation, update, and deletion of `refs/heads/quest-queue/main/candidate`
+    # to `moq-bot` and repository admins.
+    if: github.repository == 'moq-dev/moq' && (github.event_name == 'merge_group' || (github.event_name == 'push' && !github.event.deleted && github.ref == 'refs/heads/quest-queue/main/candidate'))
     # Labels alone: with `group: public` the job never reached the group's idle
     # runners (moq-dev/kodecs queues the same way).
     runs-on: [self-hosted, public]
@@ -124,7 +126,7 @@ jobs:
 
       - name: NVIDIA test scope
         id: nvidia
-        if: (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main') || (github.event_name == 'push' && github.ref == 'refs/heads/quest-queue/main/candidate')
+        if: (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main') || (github.event_name == 'push' && !github.event.deleted && github.ref == 'refs/heads/quest-queue/main/candidate')
         run: |
           affected=$(nix develop --command just rs nvidia-affected "$BASE")
           [[ "$affected" == true || "$affected" == false ]]

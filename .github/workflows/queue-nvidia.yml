@@ -15,8 +15,11 @@ jobs:
   nvidia:
     name: Tests
     # The runner group restricts this file and ref. Check the calling event
-    # here so other workflows cannot run a different tree on the device.
-    if: inputs.affected && github.repository == 'moq-dev/moq' && ((github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) || (github.event_name == 'push' && github.ref == 'refs/heads/quest-queue/main/candidate'))
+    # here so other workflows cannot run a different tree on the device. The
+    # active `Queue candidate` ruleset (29382967) restricts creation, update,
+    # and deletion of `refs/heads/quest-queue/main/candidate` to `moq-bot` and
+    # repository admins.
+    if: inputs.affected && github.repository == 'moq-dev/moq' && ((github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) || (github.event_name == 'push' && !github.event.deleted && github.ref == 'refs/heads/quest-queue/main/candidate'))
     runs-on: [self-hosted, public-nvidia, nixos]
     timeout-minutes: 60
     env:

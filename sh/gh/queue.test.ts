@@ -22,7 +22,7 @@ assert.equal(
 // reports (skipped) on their PRs and the build below reports from the queue, on
 // a `public` runner, without secrets.
 const candidateRef = "refs/heads/quest-queue/main/candidate";
-const candidatePush = `github.event_name == 'push' && github.ref == '${candidateRef}'`;
+const candidatePush = `github.event_name == 'push' && !github.event.deleted && github.ref == '${candidateRef}'`;
 const assertExactCandidateGuard = (
 	steps: { name?: string; if?: string; env?: Record<string, string>; run?: string; uses?: string }[],
 	label: string,

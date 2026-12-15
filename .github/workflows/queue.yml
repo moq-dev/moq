@@ -13,6 +13,8 @@ name: Queue
 on:
   merge_group:
     types: [checks_requested]
+  # The active `Queue candidate` ruleset (29382967) restricts writes to
+  # `refs/heads/quest-queue/main/candidate` to `moq-bot` and repository admins.
   push:
     branches: [quest-queue/main/candidate]
 
@@ -35,7 +37,7 @@ jobs:
   nvidia:
     name: NVIDIA gate
     needs: build
-    if: (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main') || (github.event_name == 'push' && github.ref == 'refs/heads/quest-queue/main/candidate')
+    if: (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main') || (github.event_name == 'push' && !github.event.deleted && github.ref == 'refs/heads/quest-queue/main/candidate')
     uses: moq-dev/moq/.github/workflows/queue-nvidia.yml@main # zizmor: ignore[unpinned-uses] the public-nvidia runner group admits only this workflow on main
     with:
       # Before queue-build.yml reports its scope, the full suite runs on main.
