@@ -11156,7 +11156,8 @@ async fn scope_exact_claim_leaves_a_listing_rooted_beneath_it_to_a_broader_claim
 				assert_eq!(*event.announce.route.identity(), claim.identity());
 			}
 			None => {
-				let next = kio::clock::timeout(Duration::from_secs(1), routes.next()).await;
+				let next =
+					kio::clock::timeout(Duration::from_secs(1), kio::wait(|waiter| routes.poll_next(waiter))).await;
 				assert!(next.is_err(), "{next:?}");
 			}
 		}
@@ -11200,7 +11201,10 @@ async fn scope_exact_claims_are_listed_where_requests_reach_them() {
 					let rooted = producer.consume().scope(root, &Prefixes::all()).unwrap();
 					let mut routes = rooted.covering().routes();
 					let mut shown = Vec::new();
-					while let Ok(event) = kio::clock::timeout(Duration::from_millis(10), routes.next()).await {
+					while let Ok(event) =
+						kio::clock::timeout(Duration::from_millis(10), kio::wait(|waiter| routes.poll_next(waiter)))
+							.await
+					{
 						let event = event.unwrap();
 						if event.announce.prefix.is_empty() {
 							shown.push(event.announce.route.identity().clone());
