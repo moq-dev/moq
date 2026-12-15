@@ -47,30 +47,40 @@ test("self-hosted Linux queue jobs inherit the runner's remote mbx cache without
 		candidate,
 		"refs/heads/quest-queue/release/candidate",
 	];
-	for (const name of ["Queue", "Land", "Check", "Untrusted"]) {
+	for (const name of ["Queue", "NVIDIA", "Land", "Check", "Untrusted"]) {
 		for (const event of ["merge_group", "pull_request", "push"]) {
 			for (const ref of refs) {
-				const github = { workflow: name, event_name: event, ref };
-				const trusted =
-					name === "Queue" &&
-					((event === "merge_group" && queues.includes(ref)) || (event === "push" && ref === candidate));
-				expect(guard({ environment: "self-hosted" }, github, startsWith)).toBe(!trusted);
-				expect(guard({ environment: "github-hosted" }, github, startsWith)).toBe(false);
+				for (const refProtected of [false, true]) {
+					const github = { workflow: name, event_name: event, ref, ref_protected: refProtected };
+					const trusted =
+						(name === "Queue" &&
+							((event === "merge_group" && queues.includes(ref)) ||
+								(event === "push" && ref === candidate))) ||
+						(name === "NVIDIA" && event === "push" && refProtected && ref === "refs/heads/main");
+					expect(guard({ environment: "self-hosted" }, github, startsWith)).toBe(!trusted);
+					expect(guard({ environment: "github-hosted" }, github, startsWith)).toBe(false);
+				}
 			}
 		}
 	}
-	const exactCandidate = action.runs.steps[1];
-	expect(exactCandidate.if).toBe("runner.environment == 'self-hosted' && github.event_name == 'push'");
-	expect(exactCandidate.env.REF).toBe("${{ github.ref }}");
-	for (const [ref, ok] of [
-		[candidate, true],
-		["refs/heads/Quest-Queue/main/candidate", false],
-		["refs/heads/main", false],
+	const exactPush = action.runs.steps[1];
+	expect(exactPush.if).toBe("runner.environment == 'self-hosted' && github.event_name == 'push'");
+	expect(exactPush.env.WORKFLOW).toBe("${{ github.workflow }}");
+	expect(exactPush.env.REF).toBe("${{ github.ref }}");
+	for (const [workflow, ref, ok] of [
+		["Queue", candidate, true],
+		["Queue", "refs/heads/Quest-Queue/main/candidate", false],
+		["Queue", "refs/heads/main", false],
+		["queue", candidate, false],
+		["NVIDIA", "refs/heads/main", true],
+		["NVIDIA", "refs/heads/MAIN", false],
+		["NVIDIA", candidate, false],
+		["nvidia", "refs/heads/main", false],
 	] as const) {
-		const check = Bun.spawnSync(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", exactCandidate.run], {
-			env: { ...process.env, REF: ref },
+		const check = Bun.spawnSync(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", exactPush.run], {
+			env: { ...process.env, WORKFLOW: workflow, REF: ref },
 		});
-		expect(check.exitCode === 0, ref).toBe(ok);
+		expect(check.exitCode === 0, `${workflow}@${ref}`).toBe(ok);
 	}
 	// Linux self-hosted runners inherit MBX_REMOTE_* from their ci-slot unit without overrides;
 	// non-Linux self-hosted runners (such as Windows) stay on local storage.

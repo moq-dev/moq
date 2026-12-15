@@ -7,9 +7,11 @@ name: Queue
 # (https://github.com/moq-dev/moq/blob/17a81d6c64/quest/m0/ci/land.md).
 #
 # Both branches' rulesets require the `Merge queue / CI` context. The NVIDIA
-# check for main is `NVIDIA gate / Tests`. On a pull request, queue-pr.yml reports the
-# contexts as skipped; only the merge group or candidate push runs code. The
-# rust-cache action admits a self-hosted run only under this workflow's name.
+# check for main is `NVIDIA gate / Tests` (run here for merge_group, and after
+# landing via queue-nvidia.yml for Kixel Queue pushes to main). On a pull
+# request, queue-pr.yml reports the contexts as skipped; only the merge group
+# or candidate push runs code. The rust-cache action admits self-hosted Queue
+# runs only under this workflow's name.
 on:
   merge_group:
     types: [checks_requested]
@@ -37,7 +39,7 @@ jobs:
   nvidia:
     name: NVIDIA gate
     needs: build
-    if: (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main') || (github.event_name == 'push' && !github.event.deleted && github.ref == 'refs/heads/quest-queue/main/candidate')
+    if: github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main'
     uses: moq-dev/moq/.github/workflows/queue-nvidia.yml@main # zizmor: ignore[unpinned-uses] the public-nvidia runner group admits only this workflow on main
     with:
       # Before queue-build.yml reports its scope, the full suite runs on main.
