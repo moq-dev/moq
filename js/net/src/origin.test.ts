@@ -4718,3 +4718,23 @@ test("an exact scope never keeps a prefix it dropped", async () => {
 	claim.close();
 	origin.close();
 });
+
+// A listing rooted at a path the reader may ask for stands, at its root, for a request there: a
+// claim above the root shows only if it serves the root itself, not a deeper exact path.
+test("a listing rooted at an exact path shows a claim above it only if it serves the root", async () => {
+	for (const order of ["before", "after"] as const) {
+		const origin = new Producer();
+		const exact = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
+		const reader = origin.scopeExact(Path.from("room/a"), [Path.empty(), Path.from("b")]);
+		const open = () => announcedView(reader, Path.empty(), { covering: true });
+		const early = order === "before" ? await open() : undefined;
+		// A peer's claim is filed at `room` alone, and serves `room` and `room/a/b`, not `room/a`.
+		const handle = wireOf(exact).receive(Path.from("room"), WireRoute.normalize({ identity: Identity.random() }));
+		await settle();
+		const view = early ?? (await open());
+		expect({ order, shown: [...view.peek().keys()] }).toEqual({ order, shown: [] });
+		await view.close();
+		handle.close();
+		origin.close();
+	}
+});
