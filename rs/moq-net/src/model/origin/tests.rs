@@ -12648,6 +12648,51 @@ async fn scope_exact_listing_shows_a_filing_only_where_it_serves_the_reader() {
 	}
 }
 
+/// A reader's holes count as outside it: a claim from an exact handle whose paths the reader
+/// may ask for only where it excludes them is not shown, made there or a peer's.
+#[kio::test]
+async fn scope_exact_listing_skips_a_claim_the_reader_excludes() {
+	for peer in [false, true] {
+		for (mine, prefixed) in [
+			(&["room/a/b"][..], false),
+			(&["room/a/b"][..], true),
+			(&["room/a"][..], true),
+		] {
+			for covering in [true, false] {
+				let producer = origin(1).produce();
+				let handle = producer.scope_exact("", &exact_paths(&["room", "room/a/b"])).unwrap();
+				let _claim = match peer {
+					true => Ok(handle.forward("room", RouteInfo::new()).unwrap()),
+					false => Err(handle.claim("room", RouteOptions::default()).unwrap()),
+				};
+				let base = producer.consume();
+				let reader = match prefixed {
+					true => base.scope("", &scopes(mine)).unwrap(),
+					false => base.scope_exact("", &exact_paths(mine)).unwrap(),
+				};
+				let reader = reader.exclude("room/a/b").unwrap();
+				let mut routes = match covering {
+					true => reader.covering().routes(),
+					false => reader.routes(),
+				};
+				let mut shown = std::collections::BTreeSet::new();
+				while let Ok(event) =
+					kio::clock::timeout(Duration::from_millis(10), kio::wait(|waiter| routes.poll_next(waiter))).await
+				{
+					let event = event.unwrap();
+					let row = event.announce.prefix.to_string();
+					match event.kind {
+						RouteKind::End | RouteKind::Offline => shown.remove(&row),
+						_ => shown.insert(row),
+					};
+				}
+				let case = format!("peer {peer}, reader {mine:?}, prefixed {prefixed}, covering {covering}");
+				assert!(shown.is_empty(), "{case}: {shown:?}");
+			}
+		}
+	}
+}
+
 /// A claim from a handle with nested exact paths, made there or a peer's, answers a request
 /// through one filing: when the broadcast that served it ends, the claim's other filings do not
 /// hand its handler the same path again. A peer's claim on an exact path still serves those

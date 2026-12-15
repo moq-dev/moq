@@ -2279,8 +2279,9 @@ impl TableCursor {
 
 	/// Whether `entry`, when its producer is limited to exact paths, serves one this cursor may
 	/// ask for: at or beneath the root for an entry above it, else at or beneath the entry.
-	/// A claim whose exact paths all lie outside the scope serves nothing a request here reaches,
-	/// and a filing that serves only its own path ([`RouteEntry::authorizes`]) counts only that one.
+	/// A claim whose exact paths all lie outside the scope or in its holes serves nothing a
+	/// request here reaches, and a filing that serves only its own path
+	/// ([`RouteEntry::authorizes`]) counts only that one.
 	///
 	/// Both lists are sorted, so this looks up the shorter run of paths in the longer one, or
 	/// for a cursor without exact paths, the run beneath each of its prefixes: it never walks
@@ -2310,7 +2311,12 @@ impl TableCursor {
 			true => self.root.as_str(),
 			false => entry.prefix.as_str(),
 		};
-		let serves = |path: &Path| self.allowed.matches(path.as_str()) && entry.authorizes(path);
+		// A path the claim serves and this cursor may ask for: in its scope, outside its holes.
+		let serves = |path: &Path| {
+			self.allowed.matches(path.as_str())
+				&& !self.holes.iter().any(|hole| path.has_prefix(hole))
+				&& entry.authorizes(path)
+		};
 		// A filing that serves only its own path needs only that one looked up.
 		if entry.serves_only_its_prefix() {
 			return entry.prefix.as_str() == from
@@ -2332,7 +2338,7 @@ impl TableCursor {
 					(false, true) => member.as_str(),
 					(false, false) => return false,
 				};
-				Exact::within(only, at).any(|path| entry.authorizes(path))
+				Exact::within(only, at).any(serves)
 			});
 		};
 		if let Ok(index) = only.binary_search_by(|path| path.as_str().cmp(from))
