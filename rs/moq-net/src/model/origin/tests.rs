@@ -12436,23 +12436,55 @@ async fn scope_exact_claim_is_not_listed_to_a_reader_limited_to_its_excluded_pat
 	assert!(shown.is_err(), "rooted at room/a: {shown:?}");
 }
 
-/// A claim from a handle with nested exact paths, filed beneath its prefix at each, answers a
-/// request through the filing at the path asked for alone: when the broadcast that served it
-/// ends, the claim's shallower filings do not hand its handler the same path again.
+/// A claim through exact `room/a/b`, filed there, is not shown to a covering reader limited to
+/// exact `room/a` and `room/a/b/c`: the reader reaches `room/a/b` only on the way to `room/a/b/c`,
+/// and may not ask for it.
+#[kio::test]
+async fn scope_exact_claim_is_not_listed_to_a_reader_that_passes_its_path_by() {
+	let producer = origin(1).produce();
+	let handle = producer.scope_exact("", &exact_paths(&["room/a/b"])).unwrap();
+	let _claim = handle.claim("room/a/b", RouteOptions::default()).unwrap();
+	let reader = producer
+		.scope_exact("", &exact_paths(&["room/a", "room/a/b/c"]))
+		.unwrap();
+	let mut routes = reader
+		.consume()
+		.scope("", &Prefixes::all())
+		.unwrap()
+		.covering()
+		.routes();
+	let shown = kio::clock::timeout(Duration::from_millis(10), kio::wait(|waiter| routes.poll_next(waiter))).await;
+	assert!(shown.is_err(), "{shown:?}");
+}
+
+/// A claim from a handle with nested exact paths, made there or a peer's, answers a request
+/// through one filing: when the broadcast that served it ends, the claim's other filings do not
+/// hand its handler the same path again. A peer's claim on an exact path still serves those
+/// beneath it.
 #[kio::test]
 #[cfg(feature = "async")]
 async fn scope_exact_claim_is_asked_once_for_a_nested_path() {
-	let layouts: [(&[&'static str], &str); 2] = [
-		(&["r", "r/a"], "r/a"),
-		(&["r", "r/a", "r/a/b", "r/a/b/c", "r/a/b/c/d"], "r/a/b/c/d"),
+	let layouts: [(&[&'static str], &str, &str); 4] = [
+		(&["r", "r/a"], "", "r/a"),
+		(&["r", "r/a", "r/a/b", "r/a/b/c", "r/a/b/c/d"], "", "r/a/b/c/d"),
+		(&["r", "r/a"], "r", "r/a"),
+		(&["r", "r/a", "r/a/b", "r/a/b/c", "r/a/b/c/d"], "r", "r/a/b/c/d"),
 	];
-	for (paths, asked) in layouts {
+	for ((paths, at, asked), peer) in layouts.into_iter().flat_map(|layout| [(layout, false), (layout, true)]) {
 		let producer = origin(1).produce();
 		let handle = producer.scope_exact("", &exact_paths(paths)).unwrap();
-		let claim = handle.claim("", RouteOptions::default()).unwrap();
+		// A peer's claim is filed at its own path when that is an exact path, else at each beneath.
+		let claim = match peer {
+			true => handle.forward(at, RouteInfo::new().with_hops(hops(&[10]))).unwrap(),
+			false => handle.claim(at, RouteOptions::default()).unwrap(),
+		};
 		let pending = producer.consume().request(asked, None);
 		let request = queued(&claim).await;
-		assert_eq!(request.path().as_str(), asked);
+		assert_eq!(
+			request.path().as_str(),
+			asked,
+			"exact {paths:?}, claim {at:?}, peer {peer}"
+		);
 		let broadcast = broadcast::Info::new().produce();
 		request.serve(&broadcast);
 		let resolved = pending.await.expect("the claim serves the path");
@@ -12465,6 +12497,9 @@ async fn scope_exact_claim_is_asked_once_for_a_nested_path() {
 				again.push(request.path().as_str().to_owned());
 			}
 		}
-		assert!(again.is_empty(), "exact {paths:?}: asked again for {again:?}");
+		assert!(
+			again.is_empty(),
+			"exact {paths:?}, claim {at:?}, peer {peer}: asked again for {again:?}"
+		);
 	}
 }

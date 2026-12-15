@@ -4188,6 +4188,21 @@ test("a claim from an exact scope is not shown to a reader limited to other exac
 	}
 });
 
+// The reader reaches `room/a/b` only on the way to `room/a/b/c`, and may not ask for it. Mirrors
+// the Rust `scope_exact_claim_is_not_listed_to_a_reader_that_passes_its_path_by`.
+test("a claim from an exact scope is not shown to a reader that passes its path by", async () => {
+	const origin = new Producer();
+	const claim = origin.scopeExact(Path.empty(), [Path.from("room/a/b")]).claim(Path.from("room/a/b"));
+	const reader = origin.scopeExact(Path.empty(), [Path.from("room/a"), Path.from("room/a/b/c")]);
+	await settle();
+	const view = await announcedView(reader.scope(Path.empty(), Path.Prefixes.all()), Path.empty(), { covering: true });
+	expect([...view.peek().keys()]).toEqual([]);
+	expect([...(wireOf(reader.consume()).advertised.peek() ?? new Map()).keys()]).toEqual([]);
+	await view.close();
+	claim.close();
+	origin.close();
+});
+
 // Nothing covers the root, so what lies beneath it is all a listing made then shows.
 test("a listing rooted beneath only a broadcast from an exact scope shows what lies beneath its root", async () => {
 	const origin = new Producer();
