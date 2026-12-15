@@ -230,9 +230,10 @@ export class Answer {
 		const latest = new Map<Path.Valid, Advertised>();
 		// A claim is filed where its route serves the whole subtree, so it is shown where some path it
 		// covers is in the handle's scope and our grant, if any, lets us publish it, as one at `a` serves
-		// `a/b` though `a` itself is not granted.
-		const shows = (_: Advertised, path: Path.Valid) => {
-			if (origin && !origin.shows(path)) return false;
+		// `a/b` though `a` itself is not granted. A claim from an exact handle serves only its paths, so
+		// one of those must be in the handle's scope, as the older publishers check.
+		const shows = (candidate: Advertised, path: Path.Valid) => {
+			if (origin && !origin.shows(path, candidate)) return false;
 			const served = within(path, [origin?.allowed]);
 			if (!grant) return served === undefined || served.size > 0;
 			if (served === undefined) return grant.publish.overlaps(path);

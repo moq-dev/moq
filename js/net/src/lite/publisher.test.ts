@@ -5666,6 +5666,41 @@ test.each([Version.DRAFT_05, Version.DRAFT_06])(
 	},
 );
 
+// The same on lite-07: a claim filed at `room` and `room/a` serves only `room/a` beneath `room`,
+// which a publishing scope limited to `room/a/b` may not ask for.
+test("a lite-07 covering exact claim is shown only where it serves the publishing scope", async () => {
+	const cases: [string[], string[], string[]][] = [
+		[["room", "room/a"], ["room", "room/a/b"], []],
+		[["room", "room/a"], ["room", "room/a"], ["room/a above 1"]],
+	];
+	for (const [claimed, publishing, told] of cases) {
+		const origin = new OriginProducer();
+		const room = origin
+			.scopeExact(
+				Path.empty(),
+				claimed.map((path) => Path.from(path)),
+			)
+			.claim(Path.from("room"));
+		const scoped = origin.scopeExact(
+			Path.empty(),
+			publishing.map((path) => Path.from(path)),
+		);
+		const { next, ok, close } = routedAnswer(scoped, undefined, Path.from("room/a"));
+		try {
+			await ok();
+			const starts: string[] = [];
+			for (let msg = await next(); msg.status !== "synced"; msg = await next()) {
+				if (msg.status === "start") starts.push(`${msg.suffix} above ${msg.claim.above}`);
+			}
+			expect([claimed, publishing, starts]).toEqual([claimed, publishing, told]);
+		} finally {
+			room.close();
+			close();
+			origin.close();
+		}
+	}
+});
+
 // Claimed at `room` itself, the claim serves `room/a/b` too, and is filed at both.
 test.each([Version.DRAFT_05, Version.DRAFT_06])(
 	"a claim from an exact scope is shown at each exact path it serves (version %s)",
