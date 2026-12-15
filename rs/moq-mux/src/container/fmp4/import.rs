@@ -55,6 +55,9 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	// Which track roles to publish. `None` imports every supported track.
 	select: Option<crate::select::Broadcast>,
 
+	audio_lang: Option<String>,
+	audio_label: Option<String>,
+
 	// Republish each fragment whole as CMAF instead of unwrapping its samples.
 	cmaf: bool,
 
@@ -431,6 +434,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			timebase: reserved.producer().timebase(),
 			initial_reservation: Some(reserved),
 			select: None,
+			audio_lang: None,
+			audio_label: None,
 			cmaf: false,
 			tracks: HashMap::default(),
 			text: HashMap::default(),
@@ -491,6 +496,26 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// concern and is ignored here. Without this, every supported track is imported.
 	pub fn with_select(mut self, select: crate::select::Broadcast) -> Self {
 		self.select = Some(select);
+		self
+	}
+
+	/// BCP-47 language for every audio track. When set, overrides any container metadata.
+	/// Blank values are ignored.
+	pub fn with_audio_lang(mut self, lang: impl Into<String>) -> Self {
+		let lang = lang.into();
+		if !lang.trim().is_empty() {
+			self.audio_lang = Some(lang);
+		}
+		self
+	}
+
+	/// Display label for every audio track. When set, overrides any container metadata.
+	/// Blank values are ignored.
+	pub fn with_audio_label(mut self, label: impl Into<String>) -> Self {
+		let label = label.into();
+		if !label.trim().is_empty() {
+			self.audio_label = Some(label);
+		}
 		self
 	}
 
@@ -941,7 +966,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 
 	fn init_audio(&mut self, trak: &Trak, moov: &Moov) -> Result<AudioConfig> {
 		let container = self.container(trak, moov)?;
-		super::config::audio(super::config::sample_entry(trak)?, container)
+		let mut config = super::config::audio(super::config::sample_entry(trak)?, container)?;
+		config.lang = self.audio_lang.clone().or(config.lang);
+		config.label = self.audio_label.clone().or(config.label);
+		Ok(config)
 	}
 
 	/// Whether the fragments in `moof` open a new segment, and so roll a group on every track.

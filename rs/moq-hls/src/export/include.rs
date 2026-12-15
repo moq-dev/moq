@@ -186,7 +186,7 @@ impl Producer {
 		parent: &str,
 		query: Option<&str>,
 		sources: &mut super::Sources,
-	) -> (Vec<master::VideoVariant>, Vec<master::AudioVariant>) {
+	) -> (Vec<master::VideoVariant>, Vec<master::LiveAudio>) {
 		let state = self.state.read();
 		let mut video = Vec::new();
 		let mut audio = Vec::new();
@@ -213,13 +213,7 @@ impl Producer {
 						height: rendition.height,
 						codec: rendition.codec.clone(),
 					}),
-					Kind::Audio => audio.push(master::AudioVariant {
-						// Qualify the ID with its catalog; the renderer resolves any remaining NAME collision.
-						name: format!("{id}/{}", rendition.name),
-						uri,
-						bandwidth: rendition.bandwidth(),
-						codec: rendition.codec.clone(),
-					}),
+					Kind::Audio => audio.push(rendition.audio_variant(uri, Some(id))),
 				}
 			}
 		}

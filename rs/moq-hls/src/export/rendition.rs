@@ -3,7 +3,7 @@
 
 use kio::clock::Wall;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Poll, ready};
 use std::time::Duration;
@@ -517,6 +517,39 @@ struct At {
 	media: moq_net::Timestamp,
 }
 
+/// Catalog hints that can change without replacing the media or its window.
+pub(super) struct Metadata {
+	bitrate: Option<u64>,
+	framerate: Option<f64>,
+	enabled: bool,
+	lang: Option<String>,
+	label: Option<String>,
+}
+
+impl From<&AudioConfig> for Metadata {
+	fn from(config: &AudioConfig) -> Self {
+		Self {
+			bitrate: config.bitrate,
+			framerate: None,
+			enabled: config.enabled,
+			lang: config.lang.clone().filter(|lang| !lang.trim().is_empty()),
+			label: config.label.clone().filter(|label| !label.trim().is_empty()),
+		}
+	}
+}
+
+impl From<&VideoConfig> for Metadata {
+	fn from(config: &VideoConfig) -> Self {
+		Self {
+			bitrate: config.bitrate,
+			framerate: config.framerate,
+			enabled: config.enabled,
+			lang: None,
+			label: config.label.clone().filter(|label| !label.trim().is_empty()),
+		}
+	}
+}
+
 /// A single HLS rendition: master-playlist metadata, its window over its media track's groups
 /// numbered on the broadcast's grid (which renders its media playlist), and on-demand segment
 /// fetching.
@@ -525,16 +558,7 @@ pub struct Rendition {
 	pub name: String,
 	/// Whether this rendition is video or audio.
 	pub kind: Kind,
-	/// Advertised bitrate for the master playlist `BANDWIDTH` attribute; read through
-	/// [`bandwidth`](Self::bandwidth), refreshed in place by [`refresh`](Self::refresh).
-	bitrate: RwLock<Option<u64>>,
-	/// The latest catalog framerate (video only), refreshed in place by [`refresh`](Self::refresh):
-	/// the DASH `frameRate`.
-	framerate: RwLock<Option<f64>>,
-	/// Whether the catalog currently enables the rendition, refreshed in place by
-	/// [`refresh`](Self::refresh). A disabled rendition keeps its window and media playlist but
-	/// is left out of the master playlist and the DASH manifest.
-	enabled: AtomicBool,
+	metadata: RwLock<Metadata>,
 	/// Coded width, for the master playlist `RESOLUTION` (video only).
 	pub width: Option<u32>,
 	/// Coded height, for the master playlist `RESOLUTION` (video only).
@@ -789,7 +813,7 @@ impl Rendition {
 	/// The advertised bitrate in bits per second, for the master playlist `BANDWIDTH` attribute
 	/// and the DASH `bandwidth`. Falls back to a per-kind default when the catalog carries none.
 	pub fn bandwidth(&self) -> u64 {
-		self.bitrate().unwrap_or(default_bandwidth(self.kind))
+		self.metadata().bitrate.unwrap_or(default_bandwidth(self.kind))
 	}
 
 	/// Update mutable catalog metadata without resetting the rendition.
@@ -798,26 +822,46 @@ impl Rendition {
 	/// this is the common update by far: rebuilding the rendition for it would reset the playlist
 	/// window, the cached init segment, and `EXT-X-MEDIA-SEQUENCE` several times a minute. A
 	/// disable keeps all three too, so a rendition that re-enables resumes where it was.
-	pub(crate) fn refresh(&self, bitrate: Option<u64>, framerate: Option<f64>, enabled: bool) {
-		*self.bitrate.write().expect("bitrate lock poisoned") = bitrate;
-		*self.framerate.write().expect("framerate lock poisoned") = framerate;
-		self.enabled.store(enabled, Ordering::Relaxed);
+	pub(super) fn refresh(&self, metadata: Metadata) {
+		*self.metadata.write().expect("metadata lock poisoned") = metadata;
+	}
+
+	fn metadata(&self) -> std::sync::RwLockReadGuard<'_, Metadata> {
+		self.metadata.read().expect("metadata lock poisoned")
+	}
+
+	/// The audio rendition's BCP-47 language, when known.
+	pub fn lang(&self) -> Option<String> {
+		self.metadata().lang.clone()
+	}
+
+	/// The latest display label, when supplied by the catalog.
+	pub fn label(&self) -> Option<String> {
+		self.metadata().label.clone()
+	}
+
+	/// Take the language and label from the same catalog update.
+	pub(super) fn audio_variant(&self, uri: String, include: Option<&str>) -> super::master::LiveAudio {
+		let metadata = self.metadata();
+		let name = metadata.label.clone().unwrap_or_else(|| match include {
+			Some(id) => format!("{id}/{}", self.name),
+			None => self.name.clone(),
+		});
+		super::master::LiveAudio {
+			variant: super::master::AudioVariant {
+				name,
+				uri,
+				bandwidth: metadata.bitrate.unwrap_or(DEFAULT_AUDIO_BITRATE),
+				codec: self.codec.clone(),
+			},
+			lang: metadata.lang.clone(),
+		}
 	}
 
 	/// Whether the catalog enables this rendition, so the master playlist and DASH manifest
 	/// list it. The media playlist serves either way.
 	pub(crate) fn is_enabled(&self) -> bool {
-		self.enabled.load(Ordering::Relaxed)
-	}
-
-	/// The latest catalog bitrate, preserving `None` for the per-kind default.
-	fn bitrate(&self) -> Option<u64> {
-		*self.bitrate.read().expect("bitrate lock poisoned")
-	}
-
-	/// The latest catalog framerate.
-	fn framerate(&self) -> Option<f64> {
-		*self.framerate.read().expect("framerate lock poisoned")
+		self.metadata().enabled
 	}
 
 	/// Build a video rendition numbering its media track's groups on a grid of `interval`, timed
@@ -844,9 +888,7 @@ impl Rendition {
 			container,
 			name,
 			kind: Kind::Video,
-			bitrate: RwLock::new(config.bitrate),
-			framerate: RwLock::new(config.framerate),
-			enabled: AtomicBool::new(config.enabled),
+			metadata: RwLock::new(config.into()),
 			width: config.coded_width,
 			height: config.coded_height,
 			codec: config.codec.to_string(),
@@ -889,9 +931,7 @@ impl Rendition {
 			container,
 			name,
 			kind: Kind::Audio,
-			bitrate: RwLock::new(config.bitrate),
-			framerate: RwLock::new(None),
-			enabled: AtomicBool::new(config.enabled),
+			metadata: RwLock::new(config.into()),
 			width: None,
 			height: None,
 			codec: config.codec.to_string(),
@@ -1164,7 +1204,7 @@ impl Rendition {
 	}
 
 	/// List every segment URL under `generation` from now on, keeping the run's rows and init.
-	pub(crate) fn label(&self, generation: Option<Arc<str>>) {
+	pub(crate) fn label_run(&self, generation: Option<Arc<str>>) {
 		self.run_mut().generation = generation;
 	}
 
@@ -1569,7 +1609,7 @@ impl Rendition {
 			.filter(|(_, d)| *d > 0)
 			.collect();
 		let (framerate, sample_rate, channel_count) = match &self.config {
-			Config::Video(_) => (self.framerate(), None, None),
+			Config::Video(_) => (self.metadata().framerate, None, None),
 			Config::Audio(config) => (None, Some(config.sample_rate), Some(config.channel_count)),
 		};
 		Ok(Some(mpd::Representation {

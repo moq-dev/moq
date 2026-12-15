@@ -706,6 +706,60 @@ async fn a_named_server_lists_no_minted_include() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn master_refreshes_included_audio_metadata_without_replacing_the_rendition() {
+	let origin = moq_tokio::origin::spawn();
+	let mut root = parent_catalog();
+	let audio = root.audio.renditions.get_mut("sound").unwrap();
+	audio.label = Some("  ".into());
+	audio.lang = Some("en".into());
+	let parent = publish(&origin, "room/live", &Identity::random(), &root);
+	frames(&parent.video, 0);
+	frames(&parent.audio, 0);
+	let child = Identity::random();
+	let mut value = catalog();
+	let audio = value.audio.renditions.get_mut("sound").unwrap();
+	audio.label = Some("Commentary".into());
+	audio.lang = Some("EN".into());
+	let mut include = publish(&origin, "room/ladder", &child, &value);
+	let server = Server::new(origin.consume(), Default::default());
+	let broadcaster = server.broadcaster("room/live").await.unwrap();
+	let at = crate::export::Include {
+		id: "rung/a".into(),
+		token: crate::export::token(&child).to_string(),
+	};
+	let crate::export::include::Lookup::Found(rendition) = broadcaster
+		.include(&at, crate::export::Kind::Audio, "sound")
+		.await
+		.unwrap()
+	else {
+		panic!("expected included audio rendition");
+	};
+	let (status, body) = request(&server, "/room/live/master.m3u8").await;
+	assert_eq!(status, StatusCode::OK);
+	assert!(
+		body.contains(r#"NAME="sound",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE="en""#),
+		"{body}"
+	);
+	assert!(
+		body.contains(r#"NAME="Commentary",DEFAULT=NO,AUTOSELECT=NO,LANGUAGE="EN""#),
+		"{body}"
+	);
+
+	let audio = value.audio.renditions.get_mut("sound").unwrap();
+	audio.label = Some("Français".into());
+	audio.lang = Some("fr\"\n#INJECT".into());
+	include.catalog.update(&value, Timestamp::ZERO).unwrap();
+	let listed = master(&server, "Français", true).await;
+	assert!(
+		listed.contains(r#"AUTOSELECT=YES,LANGUAGE="fr%22%0A#INJECT""#),
+		"{listed}"
+	);
+	assert_eq!(rendition.label().as_deref(), Some("Français"));
+	assert_eq!(rendition.lang(), value.audio.renditions["sound"].lang);
+	assert!(!include.audio.demand().wanted());
+}
+
+#[tokio::test(start_paused = true)]
 async fn included_resources_name_both_catalog_and_referenced_media() {
 	let origin = moq_tokio::origin::spawn();
 	let root = Identity::random();

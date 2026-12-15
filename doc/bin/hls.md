@@ -27,9 +27,14 @@ The CLI serves the one `--broadcast` it was given, at
 
 Import takes a master playlist's H.264, HEVC, AV1, or VP9 variants in fMP4
 segments, one codec family per broadcast: H.264 when the master offers it, else
-AV1, then VP9, then HEVC. It follows a live playlist, joining a few segments behind its live edge,
-until every rendition's playlist ends with `EXT-X-ENDLIST`. It then keeps the
-finished broadcast up for `--linger`
+AV1, then VP9, then HEVC. It fetches every audio playlist in the top variant's
+audio group and takes any muxed audio from that variant once. The live HLS
+server lists each language and display name in its master playlist. It picks
+the default audio by catalog quality within each codec group, so the default
+language can differ from the source's.
+
+Import joins a few segments behind the live edge and follows every rendition
+until `EXT-X-ENDLIST`. It keeps the finished broadcast up for `--linger`
 (see [retention](/bin/cli#retention-and-latency)). A playlist that has already
 ended, such as a VOD recording, is refused with an error rather than imported.
 A segment that fails to decode ends the import with an error rather than being

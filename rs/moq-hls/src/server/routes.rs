@@ -120,7 +120,7 @@ async fn master_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response {
 	if video.is_empty() && audio.is_empty() {
 		return refused(StatusCode::NOT_FOUND, NO_RENDITIONS);
 	}
-	m3u8((crate::export::master::render(&video, &audio), sources))
+	m3u8((crate::export::master::render_live(&video, &audio), sources))
 }
 
 async fn manifest(server: &Server, broadcast: &str, query: Option<&str>, live: bool) -> Response {

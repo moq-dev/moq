@@ -607,6 +607,41 @@ fn spherical_boxes_the_catalog_cannot_describe_are_refused() {
 }
 
 #[test]
+fn audio_metadata_overrides() {
+	let _clock = crate::clock::mock();
+	let (init, ..) = bbb_init();
+	for cmaf in [false, true] {
+		for (lang, label) in [
+			(Some("es"), None),
+			(None, Some("Spanish")),
+			(Some("es"), Some("Spanish")),
+			(None, None),
+		] {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+			let mut import = crate::container::fmp4::Import::new(broadcast, catalog.reserve()).with_cmaf(cmaf);
+			if let Some(lang) = lang {
+				import = import.with_audio_lang(lang);
+			}
+			if let Some(label) = label {
+				import = import.with_audio_label(label);
+			}
+			import = import
+				.with_audio_lang("")
+				.with_audio_label("  ")
+				.with_audio_lang("  ")
+				.with_audio_label("");
+			import.decode(&init).unwrap();
+			let snapshot = catalog.snapshot();
+			let audio = snapshot.audio.renditions.values().next().unwrap();
+			assert_eq!(audio.lang.as_deref(), lang);
+			assert_eq!(audio.label.as_deref(), label);
+			assert_eq!(matches!(audio.container, Container::Cmaf { .. }), cmaf);
+		}
+	}
+}
+
+#[test]
 fn test_bbb_catalog() {
 	let data = include_bytes!("test_data/bbb.mp4");
 	let catalog = run_fmp4(data);

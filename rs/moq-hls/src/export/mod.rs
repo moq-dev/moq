@@ -507,14 +507,11 @@ impl Broadcaster {
 	/// [`master_playlist`](Self::master_playlist) with the catalogs and media its variants use.
 	pub(crate) fn master_playlist_with_sources(&self, query: Option<&str>) -> (String, Sources) {
 		let (video, audio, sources) = self.variants(query);
-		(master::render(&video, &audio), sources)
+		(master::render_live(&video, &audio), sources)
 	}
 
 	/// The variants [`master_playlist`](Self::master_playlist) lists and their sources.
-	pub(crate) fn variants(
-		&self,
-		query: Option<&str>,
-	) -> (Vec<master::VideoVariant>, Vec<master::AudioVariant>, Sources) {
+	pub(crate) fn variants(&self, query: Option<&str>) -> (Vec<master::VideoVariant>, Vec<master::LiveAudio>, Sources) {
 		let mut sources = Sources([Source::new(self.broadcast.info())].into());
 		let mut video = Vec::new();
 		let mut audio = Vec::new();
@@ -531,12 +528,10 @@ impl Broadcaster {
 					height: rendition.height,
 					codec: rendition.codec.clone(),
 				}),
-				Kind::Audio => audio.push(master::AudioVariant {
-					name: rendition.name.clone(),
-					uri: master::rendition_uri(&self.token, Kind::Audio, &rendition.name, query),
-					bandwidth: rendition.bandwidth(),
-					codec: rendition.codec.clone(),
-				}),
+				Kind::Audio => audio.push(rendition.audio_variant(
+					master::rendition_uri(&self.token, Kind::Audio, &rendition.name, query),
+					None,
+				)),
 			}
 		}
 		if let Some(include) = &self.include {

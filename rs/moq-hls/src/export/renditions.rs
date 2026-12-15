@@ -480,7 +480,7 @@ impl Fanout {
 			if restart {
 				rendition.restart(generation.clone());
 			} else {
-				rendition.label(generation.clone());
+				rendition.label_run(generation.clone());
 			}
 			true
 		});
@@ -651,7 +651,7 @@ impl Producer {
 			.map(|rendition| {
 				let target_duration = rendition.target_duration().max(baseline);
 				let rendition = Arc::new(rendition.pin(target_duration));
-				rendition.label(feed.generation.clone());
+				rendition.label_run(feed.generation.clone());
 				if let Some(err) = &feed.failed {
 					rendition.fail(err.clone());
 					rendition.close();
@@ -813,7 +813,7 @@ impl Producer {
 				// Survived the stale pass, so it decodes the same: keep its window, its cached
 				// init segment and its media sequence, and just take the new bitrate, framerate,
 				// and `enabled` flag.
-				rendition.refresh(video.bitrate, video.framerate, video.enabled);
+				rendition.refresh(video.into());
 				continue;
 			}
 			let interval = interval.expect("filtered above");
@@ -832,7 +832,7 @@ impl Producer {
 			}
 			let key = (Kind::Audio, name.clone());
 			if let Some(rendition) = current.renditions.get(&key) {
-				rendition.refresh(audio.bitrate, None, audio.enabled);
+				rendition.refresh(audio.into());
 				continue;
 			}
 			let interval = interval.expect("filtered above");
