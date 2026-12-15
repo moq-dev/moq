@@ -401,3 +401,41 @@ exact_tests! {
 	disjoint_ietf22: disjoint("moq-transport-22"),
 	disjoint_ietf23: disjoint("moq-transport-23"),
 }
+
+/// With exact `room` and `room/a/b`, a claim on `room` itself reaches a peer that asks for the
+/// prefix between them, also while the handle's own broadcast holds `room`, and a peer that takes
+/// it through the same two exact paths, which files what it is told at each.
+#[kio::test]
+async fn a_claim_reaches_a_peer_between_its_exact_paths() {
+	for version in [
+		"moq-lite-05",
+		"moq-lite-06",
+		"moq-lite-07",
+		"moq-transport-18",
+		"moq-transport-22",
+		"moq-transport-23",
+	] {
+		for (published, exact_viewer) in [(false, false), (true, false), (false, true), (true, true)] {
+			let version: Version = version.parse().unwrap();
+			let (source, viewer) = (produce_origin(1), produce_origin(2));
+			let paths = ["room", "room/a/b"].map(|path| Path::new(path).unwrap());
+			let exact = source.scope_exact("", &paths).unwrap();
+			let _serving = serve(exact.claim("room", origin::RouteOptions::default()).unwrap());
+			let _room = published.then(|| publish(&exact, "room"));
+			let asking = match exact_viewer {
+				true => viewer.scope_exact("", &paths).unwrap(),
+				false => {
+					let between = "room/a".parse::<moq_net::Prefix>().unwrap();
+					viewer.scope("", &moq_net::Prefixes::from(between)).unwrap()
+				}
+			};
+			let _link = link(version, source.consume(), &asking).await;
+			kio::clock::sleep(Duration::from_secs(1)).await;
+			assert_eq!(
+				watch(&viewer, "room/a/b").await,
+				"claimed",
+				"{version}, published {published}, exact viewer {exact_viewer}"
+			);
+		}
+	}
+}

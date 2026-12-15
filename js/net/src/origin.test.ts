@@ -1715,7 +1715,7 @@ test.each(["remote", "local"] as const)(
 // A claim filed at nested exact paths shares one server across its filings, so a failover held
 // on one filing keeps the request the claim's handler is asked, though another filing covers it too.
 test("a request on a replaced identity fails over to its exact claim", async () => {
-	for (const at of [""]) {
+	for (const at of ["", "room"]) {
 		const origin = new Producer();
 		const consumer = origin.consume();
 		const path = Path.from("room/a/b");
@@ -4212,9 +4212,10 @@ test("a claim from an exact scope is not shown to a reader limited to other exac
 				);
 				own ??= advertise();
 				const covering = (root: string) => {
-					// A claim filed beneath its prefix serves only its own path at each filing, so its
-					// filing at the root takes the root's row only from a reader that may ask for the root.
-					const alone = "claim" in kind && kind.claim !== root;
+					// A claim made here is filed at every exact path it covers and serves only its own path
+					// at each filing, so its filing at the root takes the root's row only from a reader that
+					// may ask for the root.
+					const alone = "claim" in kind;
 					const asksRoot = paths.some((asked) => (prefixed ? beneath(root, asked) : root === asked));
 					const nested = root !== "" && exact.includes(root) && (!alone || asksRoot);
 					if (nested) return serves ? [own.identity] : broad ? [broad.identity] : [];
@@ -4245,6 +4246,44 @@ test("a claim from an exact scope is not shown to a reader limited to other exac
 	}
 });
 
+// Over every set of exact paths drawn from one small tree whose near-sibling names sort between a
+// path and its children. Mirrors the Rust `an_exact_filing_finds_the_paths_a_full_scan_does`.
+test("a claim from an exact scope is filed at every exact path it covers", () => {
+	const paths = ["", "a", "a/b", "a/b/c", "a!", "a!/b", "a0", "b", "b/a"].map((path) => Path.from(path));
+	for (let picks = 1; picks < 1 << paths.length; picks++) {
+		const exact = paths.filter((_, i) => picks & (1 << i));
+		for (const prefix of paths) {
+			const covered = exact.filter((path) => Path.hasPrefix(prefix, path));
+			if (covered.length === 0) continue;
+			const origin = new Producer();
+			origin.scopeExact(Path.empty(), exact).claim(prefix);
+			const rows = wireOf(origin.consume()).advertised.peek() ?? new Map();
+			const filed = [...rows].flatMap(([path, claims]) => claims.map(() => path));
+			expect([exact, prefix, filed.sort()]).toEqual([exact, prefix, covered.sort()]);
+			origin.close();
+		}
+	}
+});
+
+// The origin cannot tell a peer's broadcast from its claim, and a broadcast serves nothing deeper.
+// Mirrors the Rust `scope_exact_files_a_peer_announcement_at_its_own_exact_path`.
+test("what a peer announces through an exact scope is filed at its own exact path alone", async () => {
+	for (const peer of [true, false]) {
+		const origin = new Producer();
+		const handle = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
+		const held = peer
+			? wireOf(handle).receive(Path.from("room"), { ...WireRoute.default, hops: [PEER] })
+			: handle.claim(Path.from("room"));
+		await settle();
+		const view = await announcedView(origin.scope(Path.empty(), Path.Prefixes.all()), Path.empty());
+		const listed: string[] = [...view.peek().keys()].sort();
+		expect({ peer, listed }).toEqual({ peer, listed: peer ? ["room"] : ["room", "room/a/b"] });
+		await view.close();
+		held.close();
+		origin.close();
+	}
+});
+
 // The reader reaches `room/a/b` only on the way to `room/a/b/c`, and may not ask for it. Mirrors
 // the Rust `scope_exact_claim_is_not_listed_to_a_reader_that_passes_its_path_by`.
 test("a claim from an exact scope is not shown to a reader that passes its path by", async () => {
@@ -4264,38 +4303,47 @@ test("a claim from an exact scope is not shown to a reader that passes its path 
 // the two whose paths it may ask for, not the two whose paths it only passes by.
 test("a listing tells claims of one exact scope apart", async () => {
 	const paths = ["room/p0/a", "room/p1/a", "room/p2/a", "room/p3/a"];
-	for (const [mine, shown] of [
-		[
-			["room/p0/a", "room/p1/a/b", "room/p2/a", "room/p3/a/b"],
-			["room/p0/a", "room/p2/a"],
-		],
-		[
-			["room/p0/a/b", "room/p1/a", "room/p2/a/b", "room/p3/a"],
-			["room/p1/a", "room/p3/a"],
-		],
-	]) {
-		const origin = new Producer();
-		const scope = origin.scopeExact(
-			Path.empty(),
-			paths.map((path) => Path.from(path)),
-		);
-		const claims = paths.map((path) => scope.claim(Path.from(path)));
-		const reader = origin.scopeExact(
-			Path.empty(),
-			mine.map((path) => Path.from(path)),
-		);
-		await settle();
-		const view = await announcedView(reader.scope(Path.empty(), Path.Prefixes.all()), Path.empty(), {
-			covering: true,
-		});
-		expect([...view.peek().keys()].sort()).toEqual(shown.map((path) => Path.from(path)));
-		expect([...(wireOf(reader.consume()).advertised.peek() ?? new Map()).keys()].sort()).toEqual(
-			shown.map((path) => Path.from(path)),
-		);
-		await view.close();
-		for (const claim of claims) claim.close();
-		origin.close();
-	}
+	// Claims made here serve only their own path; a peer's, filed at its own exact path, are kept
+	// per row.
+	for (const peer of [false, true])
+		for (const [mine, shown] of [
+			[
+				["room/p0/a", "room/p1/a/b", "room/p2/a", "room/p3/a/b"],
+				["room/p0/a", "room/p2/a"],
+			],
+			[
+				["room/p0/a/b", "room/p1/a", "room/p2/a/b", "room/p3/a"],
+				["room/p1/a", "room/p3/a"],
+			],
+		]) {
+			const origin = new Producer();
+			const scope = origin.scopeExact(
+				Path.empty(),
+				paths.map((path) => Path.from(path)),
+			);
+			const claims = paths.map((path) =>
+				peer ? wireOf(scope).receive(Path.from(path)) : scope.claim(Path.from(path)),
+			);
+			const reader = origin.scopeExact(
+				Path.empty(),
+				mine.map((path) => Path.from(path)),
+			);
+			await settle();
+			const view = await announcedView(reader.scope(Path.empty(), Path.Prefixes.all()), Path.empty(), {
+				covering: true,
+			});
+			expect({ peer, shown: [...view.peek().keys()].sort() }).toEqual({
+				peer,
+				shown: shown.map((path) => Path.from(path)),
+			});
+			// A peer's route is never told on to other peers.
+			expect([...(wireOf(reader.consume()).advertised.peek() ?? new Map()).keys()].sort()).toEqual(
+				peer ? [] : shown.map((path) => Path.from(path)),
+			);
+			await view.close();
+			for (const claim of claims) claim.close();
+			origin.close();
+		}
 });
 
 // A filing that serves only its own path is shown only where the reader may ask for that path,
@@ -4306,9 +4354,12 @@ test("a listing shows a filing of an exact claim only where it serves the reader
 		[["room/a/b"], true, ["room/a/b"], ["a/b"]],
 		[["room", "room/a/b/c"], false, ["room"], [""]],
 	];
-	for (const [mine, prefixed, atRoot, atRoom] of cases) {
+	for (const [[mine, prefixed, atRoot, atRoom], at] of cases.flatMap((c) => [
+		[c, ""] as const,
+		[c, "room"] as const,
+	])) {
 		const origin = new Producer();
-		const claim = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]).claim(Path.empty());
+		const claim = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]).claim(Path.from(at));
 		const reader = prefixed
 			? origin.scope(Path.empty(), Path.Prefixes.parse(mine))
 			: origin.scopeExact(
@@ -4316,7 +4367,7 @@ test("a listing shows a filing of an exact claim only where it serves the reader
 					mine.map((path) => Path.from(path)),
 				);
 		await settle();
-		const note = { mine, prefixed };
+		const note = { at, mine, prefixed };
 		for (const [root, rows] of [
 			["", atRoot],
 			["room", atRoom],
@@ -4380,10 +4431,11 @@ test("a listing rooted beneath an exact claim shows it where it serves a listed 
 			shown[name] = [...view.peek().keys()];
 			await view.close();
 		}
-		expect({ peer, shown }).toEqual({
-			peer,
-			shown: { covering: [Path.empty()], plain: [], exact: [Path.empty()] },
-		});
+		// A claim made here is also filed at `room/a/b` itself; a peer's only at `room`.
+		const expected = peer
+			? { covering: [Path.empty()], plain: [], exact: [Path.empty()] }
+			: { covering: [Path.from("b")], plain: [Path.from("b")], exact: [Path.from("b")] };
+		expect({ peer, shown }).toEqual({ peer, shown: expected });
 		handle.close();
 		origin.close();
 	}
@@ -4418,7 +4470,7 @@ test("a listing beneath an exact broadcast does not show it", async () => {
 // A claim filed at nested exact paths is one route of its identity, however many filings cover the
 // path: a standby that cycles through the alternates meets it once per round.
 test("a claim filed at nested exact paths is one alternate", () => {
-	for (const at of [""]) {
+	for (const at of ["", "room"]) {
 		const origin = new Producer({ standby: true });
 		const id = Identity.random();
 		const claim = origin
@@ -4429,6 +4481,21 @@ test("a claim filed at nested exact paths is one alternate", () => {
 		claim.close();
 		origin.close();
 	}
+});
+
+// A claim filed at each nested exact path is shown at the filing a reader may ask for, not at
+// one whose path it only passes by.
+test("a listing tells filings of one claim from an exact scope apart", async () => {
+	const origin = new Producer();
+	const claim = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]).claim(Path.from("room"));
+	const reader = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b/c")]);
+	await settle();
+	const view = await announcedView(reader.scope(Path.empty(), Path.Prefixes.all()), Path.empty(), { covering: true });
+	expect([...view.peek().keys()]).toEqual([Path.from("room")]);
+	expect([...(wireOf(reader.consume()).advertised.peek() ?? new Map()).keys()]).toEqual([Path.from("room")]);
+	await view.close();
+	claim.close();
+	origin.close();
 });
 
 // Nothing covers the root, so what lies beneath it is all a listing made then shows.

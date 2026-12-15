@@ -1520,7 +1520,7 @@ test("a covering route's claim is compared relative to the served root", async (
 
 /**
  * Claimed at `room` itself through a scope of exactly `room` and `room/a/b`, the claim is filed
- * at `room` alone, yet a subscription at either hears it, and one at any other path does not.
+ * at both: a subscription at either hears it, and one at a path neither covers does not.
  */
 test("a subscription hears a claim from an exact scope at each exact path it serves", async () => {
 	for (const [root, asked, told] of [

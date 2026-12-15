@@ -1214,8 +1214,9 @@ fn refused(err: route::Error, cause: &mut Option<RouteClose>) -> Error {
 /// producer's claim: there when `scope`, the permit's limit within the origin's, covers it, and
 /// otherwise at each of their prefixes beneath it, so a route through the session serves
 /// the whole subtree it is filed at. An origin limited to exact paths files it there only when
-/// `path` is one of them, and otherwise at each exact path beneath it. None when the origin would refuse it (an excluded
-/// subtree or a mount) or the session may carry nothing beneath it.
+/// `path` is one of them, since the peer's route may be a broadcast that serves nothing deeper,
+/// and otherwise at each exact path beneath it. None when the origin would refuse it (an
+/// excluded subtree or a mount) or the session may carry nothing beneath it.
 fn filing(origin: &crate::origin::Producer, root: &Path, scope: &crate::Prefixes, path: &Path) -> Vec<Path> {
 	let Some(relative) = path.strip_prefix(root) else {
 		return Vec::new();

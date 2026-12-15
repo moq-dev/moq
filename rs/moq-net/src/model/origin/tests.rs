@@ -3340,10 +3340,15 @@ async fn a_front_through_a_covering_prefix_lists_nothing() {
 #[kio::test]
 #[cfg(feature = "async")]
 async fn a_front_through_an_exact_claim_beneath_its_prefix_lists_nothing() {
-	for at in ["", "room"] {
+	let layouts: [(&[&str], &str); 3] = [
+		(&["room/a/b"], ""),
+		(&["room/a/b"], "room"),
+		(&["room", "room/a/b"], "room"),
+	];
+	for (exact, at) in layouts {
 		let producer = origin(1).produce();
 		let consumer = producer.consume();
-		let handle = producer.scope_exact("", &exact_paths(&["room/a/b"])).unwrap();
+		let handle = producer.scope_exact("", &exact_paths(exact)).unwrap();
 		let server = handle.claim(at, RouteOptions::default()).unwrap();
 		let pending = consumer.request("room/a/b", None);
 		let upstream = broadcast::Info::new().produce();
@@ -3355,7 +3360,7 @@ async fn a_front_through_an_exact_claim_beneath_its_prefix_lists_nothing() {
 		assert_eq!(
 			listed(&mut tracks).await,
 			format!("error: {}", Error::Stream(crate::StreamError::NotFound)),
-			"claim at {at:?}"
+			"exact {exact:?}, claim at {at:?}"
 		);
 	}
 }
@@ -10125,6 +10130,7 @@ fn ranked_entry(prefix: &Path, id: u64, seed: [u8; 8]) -> RouteEntry {
 		excluded: Arc::from([]),
 		hidden: Arc::from([]),
 		exact: Exact::default(),
+		alone: false,
 		hops: Hops::new(),
 		cost: Cost::new(u64::from(seed[2] % 3)),
 		auth: None,
@@ -10297,6 +10303,7 @@ proptest::proptest! {
 					0 => Exact::Only(Arc::from([Path::from_static("a/b")])),
 					_ => Exact::default(),
 				},
+				alone: false,
 				hops,
 				cost: Cost::new(u64::from(seed[5] % 4)),
 				auth: None,
@@ -11664,24 +11671,56 @@ async fn scope_exact_files_a_claim_between_nested_paths_at_the_deeper_one() {
 	request.serve(&source);
 	through.await.expect("resolves");
 
-	// A claim at an exact path stays there, serving the deeper one too.
+	// A claim at an exact path is filed there too. At the deeper one, the more specific
+	// claim stays listed.
 	let _room = exact.claim("room", RouteOptions::default()).unwrap();
 	assert_eq!(next_start(&mut announced).await, "room");
 }
 
-/// A claim at an exact path is filed there alone, not also at the exact paths beneath it, which
-/// it serves from there.
+/// A claim made here at an exact path is filed there and at each exact path beneath it, so a
+/// reader between the two learns of the deeper one. A peer's announcement there, which may be a
+/// broadcast, is filed there alone.
 #[test]
-fn a_claim_at_an_exact_path_is_filed_there_alone() {
+fn a_claim_at_an_exact_path_is_filed_at_those_beneath_it_too() {
 	let exact = Exact::of(exact_paths(&["room", "room/a", "room/a/b"])).unwrap();
-	let filed = |requested: &'static str| {
-		(exact.filed(&Path::from_static(requested), |_| true, |_| true).unwrap())
-			.into_iter()
-			.map(|(path, below)| (path.to_string(), below))
-			.collect::<Vec<_>>()
+	let peer = |requested: &'static str| {
+		(exact
+			.filed(&Path::from_static(requested), false, |_| true, |_| true)
+			.unwrap())
+		.into_iter()
+		.map(|(path, below)| (path.to_string(), below))
+		.collect::<Vec<_>>()
 	};
-	assert_eq!(filed("room"), [("room".to_string(), 0)]);
-	assert_eq!(filed("room/a"), [("room/a".to_string(), 0)]);
+	assert_eq!(peer("room"), [("room".to_string(), 0)]);
+	assert_eq!(peer("room/a"), [("room/a".to_string(), 0)]);
+	assert_eq!(
+		peer(""),
+		[
+			("room".to_string(), 1),
+			("room/a".to_string(), 2),
+			("room/a/b".to_string(), 3)
+		]
+	);
+	let filed = |requested: &'static str| {
+		(exact
+			.filed(&Path::from_static(requested), true, |_| true, |_| true)
+			.unwrap())
+		.into_iter()
+		.map(|(path, below)| (path.to_string(), below))
+		.collect::<Vec<_>>()
+	};
+	assert_eq!(
+		filed("room"),
+		[
+			("room".to_string(), 0),
+			("room/a".to_string(), 1),
+			("room/a/b".to_string(), 2)
+		]
+	);
+	assert_eq!(
+		filed("room/a"),
+		[("room/a".to_string(), 0), ("room/a/b".to_string(), 1)]
+	);
 	assert_eq!(
 		filed(""),
 		[
@@ -11712,17 +11751,14 @@ fn an_exact_filing_finds_the_paths_a_full_scan_does() {
 			assert_eq!(exact.reaches(&requested), reaches, "{requested} in {exact:?}");
 			for scope in &scopes {
 				let covers = |path: &Path| scope.matches(path.as_str());
-				let scanned: Vec<(Path, u8)> = match paths.contains(&requested) && covers(&requested) {
-					true => vec![(requested.clone(), 0)],
-					false => (paths.iter())
-						.filter(|path| path.has_prefix(&requested) && covers(path))
-						.map(|path| {
-							let below = (path.parts().count() - requested.parts().count()) as u8;
-							(path.clone(), below)
-						})
-						.collect(),
-				};
-				let filed = exact.filed(&requested, covers, |_| true).unwrap();
+				let scanned: Vec<(Path, u8)> = (paths.iter())
+					.filter(|path| path.has_prefix(&requested) && covers(path))
+					.map(|path| {
+						let below = (path.parts().count() - requested.parts().count()) as u8;
+						(path.clone(), below)
+					})
+					.collect();
+				let filed = exact.filed(&requested, true, covers, |_| true).unwrap();
 				assert_eq!(filed, scanned, "{requested} in {exact:?} under {scope:?}");
 			}
 		}
@@ -12398,10 +12434,10 @@ async fn scope_exact_claim_is_not_listed_to_a_reader_limited_to_other_exact_path
 							"exact {exact:?}, claim {claim} at {at:?}, broader {broader}, reader {paths:?}, prefixed {prefixed}, later {later}"
 						);
 						for (root, routes) in &mut listings {
-							// A claim filed beneath its prefix serves only its own path at each filing, so
-							// its filing at the root takes the root's row only from a reader that may ask
-							// for the root itself.
-							let alone = claim && at != *root;
+							// A claim made here is filed at every exact path it covers and serves only its
+							// own path at each filing, so its filing at the root takes the root's row only
+							// from a reader that may ask for the root itself.
+							let alone = claim;
 							let asks_root = paths
 								.iter()
 								.any(|asked| if prefixed { beneath(root, asked) } else { root == asked });
@@ -12613,12 +12649,12 @@ async fn scope_exact_listing_shows_a_filing_only_where_it_serves_the_reader() {
 		(&["room/a/b"], true, &["room/a/b"], &["a/b"]),
 		(&["room", "room/a/b/c"], false, &["room"], &[""]),
 	];
-	for (mine, prefixed, at_root, at_room) in cases {
+	for ((mine, prefixed, at_root, at_room), at) in cases.into_iter().flat_map(|case| [(case, ""), (case, "room")]) {
 		for (root, rows) in [("", at_root), ("room", at_room)] {
 			for covering in [true, false] {
 				let producer = origin(1).produce();
 				let handle = producer.scope_exact("", &exact_paths(&["room", "room/a/b"])).unwrap();
-				let claim = handle.claim("", RouteOptions::default()).unwrap();
+				let claim = handle.claim(at, RouteOptions::default()).unwrap();
 				let reader = match prefixed {
 					true => producer.scope("", &scopes(mine)).unwrap(),
 					false => producer.scope_exact("", &exact_paths(mine)).unwrap(),
@@ -12641,9 +12677,48 @@ async fn scope_exact_listing_shows_a_filing_only_where_it_serves_the_reader() {
 				}
 				let expected: std::collections::BTreeMap<_, _> =
 					rows.iter().map(|row| (row.to_string(), claim.identity())).collect();
-				let case = format!("reader {mine:?}, prefixed {prefixed}, root {root:?}, covering {covering}");
+				let case = format!(
+					"claim at {at:?}, reader {mine:?}, prefixed {prefixed}, root {root:?}, covering {covering}"
+				);
 				assert_eq!(shown, expected, "{case}");
 			}
+		}
+	}
+}
+
+/// A claim filed at each of its handle's nested exact paths is shown to a reader at the filings
+/// whose path the reader may ask for, not at one whose path it only passes by, also when the
+/// listing asks about them again.
+#[kio::test]
+async fn scope_exact_listing_tells_filings_of_one_claim_apart() {
+	for later in [false, true] {
+		let producer = origin(1).produce();
+		let handle = producer.scope_exact("", &exact_paths(&["room", "room/a/b"])).unwrap();
+		let reader = producer.scope_exact("", &exact_paths(&["room", "room/a/b/c"])).unwrap();
+		let early = (!later).then(|| handle.claim("room", RouteOptions::default()).unwrap());
+		let mut routes = reader
+			.consume()
+			.scope("", &Prefixes::all())
+			.unwrap()
+			.covering()
+			.routes();
+		let _claim = early.unwrap_or_else(|| handle.claim("room", RouteOptions::default()).unwrap());
+		let mut shown = std::collections::BTreeSet::new();
+		// Another claim on `room` comes and goes, so the listing asks about each filing again.
+		for flap in [false, true] {
+			let other = flap.then(|| producer.claim("room", RouteOptions::default()).unwrap());
+			drop(other);
+			while let Ok(event) =
+				kio::clock::timeout(Duration::from_millis(10), kio::wait(|waiter| routes.poll_next(waiter))).await
+			{
+				let event = event.unwrap();
+				match event.kind {
+					RouteKind::End | RouteKind::Offline => shown.remove(&event.announce.prefix.to_string()),
+					_ => shown.insert(event.announce.prefix.to_string()),
+				};
+			}
+			let case = format!("listing first {later}, flapped {flap}");
+			assert_eq!(shown.iter().map(String::as_str).collect::<Vec<_>>(), ["room"], "{case}");
 		}
 	}
 }
@@ -12737,5 +12812,33 @@ async fn scope_exact_claim_is_asked_once_for_a_nested_path() {
 			again.is_empty(),
 			"exact {paths:?}, claim {at:?}, peer {peer}: asked again for {again:?}"
 		);
+	}
+}
+
+/// What a peer announces through a handle limited to exact paths is filed at its own path when
+/// that is one of them, not also at the exact paths beneath it: the origin cannot tell a
+/// broadcast from a claim, and a broadcast serves nothing deeper. A claim made through the
+/// handle is filed at each.
+#[kio::test]
+async fn scope_exact_files_a_peer_announcement_at_its_own_exact_path() {
+	for peer in [true, false] {
+		let producer = origin(1).produce();
+		let handle = producer.scope_exact("", &exact_paths(&["room", "room/a/b"])).unwrap();
+		let _held = match peer {
+			true => handle.forward("room", RouteInfo::new().with_hops(hops(&[10]))).unwrap(),
+			false => handle.claim("room", RouteOptions::default()).unwrap(),
+		};
+		let mut routes = producer.consume().routes();
+		let mut listed = Vec::new();
+		while let Ok(event) =
+			kio::clock::timeout(Duration::from_millis(10), kio::wait(|waiter| routes.poll_next(waiter))).await
+		{
+			listed.push(event.unwrap().announce.prefix.to_string());
+		}
+		let expected: &[&str] = match peer {
+			true => &["room"],
+			false => &["room", "room/a/b"],
+		};
+		assert_eq!(listed, expected, "peer {peer}");
 	}
 }

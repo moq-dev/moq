@@ -1172,7 +1172,8 @@ fn a_claim_on_an_exact_origin_is_filed_at_its_exact_paths() {
 	assert_eq!(filed(&exact, &limited("room"), ""), ["room"]);
 	assert_eq!(filed(&exact, &Permit::default(), ""), ["lobby", "room"]);
 
-	// Between nested exact paths, at the deeper one; at an exact path, only there.
+	// Between nested exact paths, at the deeper one; at an exact path, only there, since the
+	// peer's announcement may be a broadcast.
 	let nested = origin.scope_exact("t", &paths(&["room", "room/a/b"])).unwrap();
 	assert_eq!(filed(&nested, &Permit::default(), "t/room/a"), ["t/room/a/b"]);
 	assert_eq!(filed(&nested, &Permit::default(), "t/room"), ["t/room"]);

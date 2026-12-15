@@ -1706,6 +1706,9 @@ struct RouteEntry {
 	hidden: Arc<[Path]>,
 	/// The exact paths the announcing producer is limited to; see [`Producer::scope_exact`].
 	exact: Exact,
+	/// Whether, with exact paths, the claim is filed at every one it covers beneath this entry,
+	/// so the entry serves only its own path: filed beneath its prefix, or made here.
+	alone: bool,
 	hops: Hops,
 	cost: Cost,
 	/// The auth the request advertising the route carries; see [`RouteInfo::auth`].
@@ -1787,15 +1790,15 @@ impl RouteEntry {
 
 	/// Whether the announcing producer may serve the absolute `path` beneath the entry: its
 	/// grant covers the entry's whole subtree, less what it excludes and what lies beneath its
-	/// exact paths. Filed beneath its prefix, a claim limited to exact paths is filed at each
-	/// one there, so the filing serves only its own path and a deeper one serves the rest.
+	/// exact paths. A claim filed at each exact path it covers serves only its own path at each
+	/// filing (see [`Self::alone`]), so a request resolves through the deepest one, once.
 	fn authorizes(&self, path: &Path) -> bool {
 		self.permits(path) && self.exact.admits(path) && (!self.serves_only_its_prefix() || *path == self.prefix)
 	}
 
 	/// Whether this filing serves its own path alone: see [`Self::authorizes`].
 	fn serves_only_its_prefix(&self) -> bool {
-		self.below > 0 && !self.exact.is_whole()
+		self.alone
 	}
 
 	/// Whether the absolute `path` is outside what the announcing producer excludes and hides.
@@ -2549,27 +2552,30 @@ impl Exact {
 
 	/// Where a claim at the absolute `requested` prefix is filed within this limit, as [`filed`]
 	/// says for a scope's prefixes: the prefix itself when it is an exact path that `covers`
-	/// admits, and otherwise each exact path beneath it that both `covers` and `publishes` admit,
-	/// since a listing shows a route only where an exact path is its prefix. `None` for no limit.
+	/// admits, and each exact path beneath it that both `covers` and `publishes` admit, since a
+	/// listing shows a route only where an exact path is its prefix. Without `spread`, for what a
+	/// peer announces, which may be a broadcast serving nothing deeper, those beneath it only when
+	/// the prefix is not filed itself. `None` for no limit.
 	fn filed(
 		&self,
 		requested: &Path,
+		spread: bool,
 		covers: impl Fn(&Path) -> bool,
 		publishes: impl Fn(&Path) -> bool,
 	) -> Option<Vec<(Path, u8)>> {
 		let exact = self.paths()?;
-		if Self::holds(exact, requested.as_str()) && covers(requested) {
-			return Some(vec![(requested.clone(), 0)]);
-		}
 		let segments = requested.parts().count();
-		let filed = Self::beneath(exact, requested.as_str())
+		let own = (Self::holds(exact, requested.as_str()) && covers(requested)).then(|| (requested.clone(), 0));
+		if own.is_some() && !spread {
+			return Some(own.into_iter().collect());
+		}
+		let beneath = Self::beneath(exact, requested.as_str())
 			.filter(|path| covers(path) && crate::path::wire_depth(path) <= Path::MAX_PARTS && publishes(path))
 			.map(|path| {
 				let below = u8::try_from(path.parts().count() - segments).expect("a path has at most 32 segments");
 				(path.clone(), below)
-			})
-			.collect();
-		Some(filed)
+			});
+		Some(own.into_iter().chain(beneath).collect())
 	}
 
 	/// These limits within `allowed`, further limited to `paths` when given. `None` when no
@@ -3312,6 +3318,7 @@ impl Producer {
 			// Limited to the broadcast's own path, the only one it serves, so a request beneath
 			// falls through to a broader route, as for a claim from this handle.
 			exact: self.scope.exact.only(&full),
+			spread: false,
 			local: true,
 			link: self.link,
 			priority: Priority::default(),
@@ -3409,7 +3416,7 @@ impl Producer {
 		prefix: impl TryInto<Path, Error: Into<Error>>,
 		route: RouteInfo,
 	) -> Result<AnnounceProducer, Error> {
-		Announcing::new(self, prefix)?.announce(
+		Announcing::new(self, prefix, false)?.announce(
 			route,
 			Serving {
 				server: None,
@@ -3543,7 +3550,7 @@ impl Producer {
 		advertised: bool,
 		options: RouteOptions,
 	) -> Result<Claim, Error> {
-		let mut announcing = Announcing::new(self, prefix)?;
+		let mut announcing = Announcing::new(self, prefix, publisher.is_some())?;
 		// A handle's priority ranks the link a session lands its routes through, never a claim
 		// created here: that would outrank the jobs answering it, which an exact route never
 		// takes, and keep winning their paths.
@@ -3623,8 +3630,13 @@ impl Producer {
 	/// reaches none of `paths`, [`Error::BoundsExceeded`] when a rooted path exceeds the path
 	/// limit, and [`path::Error::Wildcard`] when `root` or a path holds a `*`.
 	///
-	/// A claim through the result is announced at its own prefix when that is one of the exact
-	/// paths, and otherwise at each exact path beneath it.
+	/// A claim through the result is announced at each exact path at or beneath its prefix. What
+	/// a peer announces through the result is filed at its own prefix when that is one of the
+	/// exact paths, since it may be a broadcast that serves nothing deeper, and otherwise at each
+	/// exact path beneath it. A plain listing for a reader limited to a deeper exact path, such
+	/// as `room/a/b` beneath a peer's claim on `room`, then shows nothing, though its request is
+	/// served. A covering listing rooted at or above `room` shows the claim; one rooted at
+	/// `room/a`, which the reader may not ask for, shows nothing either.
 	pub fn scope_exact(&self, root: impl TryInto<Path, Error: Into<Error>>, paths: &[Path]) -> Result<Producer, Error> {
 		let (root, scope) = scope_exact(&self.root, &self.scope, root, paths)?;
 		Ok(Producer {
@@ -3781,7 +3793,7 @@ impl Producer {
 	/// `covers` admits (see [`Exact::filed`]), or `None` when no exact path limits it.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn filed_exact(&self, path: &Path, covers: impl Fn(&Path) -> bool) -> Option<Vec<Path>> {
-		let filed = (self.scope.exact).filed(path, covers, |at| self.publishable(at))?;
+		let filed = (self.scope.exact).filed(path, false, covers, |at| self.publishable(at))?;
 		Some(filed.into_iter().map(|(at, _)| at).collect())
 	}
 
@@ -3808,6 +3820,8 @@ struct Announcing {
 	hidden: Arc<[Path]>,
 	/// The exact paths the producer is limited to.
 	exact: Exact,
+	/// Whether a claim is filed at every exact path it covers: one made here, not a peer's.
+	spread: bool,
 	local: bool,
 	/// The link the producer's routes arrive on.
 	link: Link,
@@ -3819,7 +3833,7 @@ struct Announcing {
 impl Announcing {
 	/// The requested prefix, filed where the scope lets it serve (see [`filed`]), refused
 	/// when its subtree does not overlap the scope.
-	fn new(producer: &Producer, prefix: impl TryInto<Path, Error: Into<Error>>) -> Result<Self, Error> {
+	fn new(producer: &Producer, prefix: impl TryInto<Path, Error: Into<Error>>, spread: bool) -> Result<Self, Error> {
 		let requested = producer.root.join(&path::convert(prefix)?)?;
 		publish_path(&requested)?;
 		if crate::path::wire_depth(&requested) > Path::MAX_PARTS {
@@ -3831,7 +3845,7 @@ impl Announcing {
 		let scope = &producer.scope;
 		let publishes = |prefix: &Path| scope.publishes(prefix);
 		let covers = |path: &Path| scope.allowed.matches(path.as_str());
-		let prefixes = (scope.exact.filed(&requested, covers, publishes))
+		let prefixes = (scope.exact.filed(&requested, spread, covers, publishes))
 			.unwrap_or_else(|| filed(&scope.allowed, &requested, publishes));
 		if prefixes.is_empty() {
 			return Err(Error::Stream(crate::StreamError::Unauthorized));
@@ -3844,6 +3858,7 @@ impl Announcing {
 			excluded: producer.scope.excluded.clone(),
 			hidden: producer.scope.hidden.clone(),
 			exact: producer.scope.exact.clone(),
+			spread,
 			local: false,
 			link: producer.link,
 			priority: producer.priority,
@@ -3883,6 +3898,7 @@ impl Announcing {
 				excluded: self.excluded.clone(),
 				hidden: self.hidden.clone(),
 				exact: self.exact.clone(),
+				alone: !self.exact.is_whole() && (self.spread || *below > 0),
 				hops: route.hops.clone(),
 				cost: route.cost,
 				auth: route.auth.clone(),

@@ -183,18 +183,23 @@ class Scope {
 	}
 
 	/**
-	 * Where a claim at the absolute `prefix` is filed, so each place serves its whole subtree:
-	 * the prefix itself when this scope covers it and its exact paths admit it, and otherwise
-	 * each of its prefixes, or of its exact paths, beneath it, with how many segments beneath
-	 * the claim's prefix it lies. Mirrors rs/moq-net's `filed`.
+	 * Where a claim at the absolute `prefix` is filed, so each place serves its whole subtree,
+	 * with how many segments beneath the claim's prefix it lies: without exact paths the prefix
+	 * itself when this scope covers it, and otherwise each of its prefixes beneath it. With exact
+	 * paths, a claim made here (`spread`) is filed at every exact path at or beneath the prefix.
+	 * A peer's announcement is filed at the prefix alone when it is an exact path, and otherwise
+	 * at each exact path beneath it: it may be a broadcast, which serves nothing deeper. Mirrors
+	 * rs/moq-net's `filed`.
 	 */
-	filed(prefix: Path.Valid): [Path.Valid, bigint][] {
-		if ((!this.allowed || this.allowed.matches(prefix)) && this.admits(prefix)) return [[prefix, 0n]];
+	filed(prefix: Path.Valid, spread = true): [Path.Valid, bigint][] {
+		if (!this.exact && (!this.allowed || this.allowed.matches(prefix))) return [[prefix, 0n]];
 		const depth = Path.parts(prefix).length;
 		// With exact paths, a listing shows a route only at one of them, so the claim is filed at
-		// those beneath it rather than at the prefixes naming them.
+		// each it covers rather than at the prefixes naming them.
 		const places = this.exact
-			? [...this.exact]
+			? !spread && this.exact.has(prefix)
+				? [prefix]
+				: [...this.#exactFrom(prefix)]
 			: (this.allowed?.toArray() ?? []).map((member) => member.text as Path.Valid);
 		return places
 			.filter(
@@ -493,7 +498,8 @@ interface RouteEntry {
 	lost: boolean;
 	/**
 	 * Whether it serves only the path it is filed at: a claim from a handle limited to exact
-	 * paths, filed at one beneath its prefix. Mirrors rs/moq-net's `RouteEntry::authorizes`.
+	 * paths, made here or filed at one beneath its prefix, which is filed at each exact path it
+	 * covers. Mirrors rs/moq-net's `RouteEntry::alone`.
 	 */
 	readonly alone: boolean;
 }
@@ -2010,8 +2016,12 @@ export class Producer implements Table {
 	 * result; what a session asks its peer about still names each path as a prefix. The result
 	 * borrows the origin; see {@link close}.
 	 *
-	 * A claim through the result is announced at its own prefix when that is one of the exact
-	 * paths, and otherwise at each exact path beneath it.
+	 * A claim through the result is announced at each exact path at or beneath its prefix. What a
+	 * peer announces through the result is filed at its own prefix when that is one of the exact
+	 * paths, since it may be a broadcast that serves nothing deeper, and otherwise at each exact
+	 * path beneath it. A plain listing for a reader limited to a deeper exact path, such as
+	 * `room/a/b` beneath a peer's claim on `room`, then shows nothing, though its request is
+	 * served; a covering listing shows the claim.
 	 */
 	scopeExact(root: Path.Valid, paths: Iterable<Path.Valid>): Producer {
 		if (this.#borrowed?.closed) throw new Error("origin handle is closed");
@@ -2267,7 +2277,7 @@ export class Producer implements Table {
 		let current = route;
 		const lowered = (route: WireRoute, below: bigint): WireRoute =>
 			below === 0n ? route : { ...route, above: (route.above ?? 0n) + below };
-		const filed = this.#scope.filed(prefix).map(([at, below]) => {
+		const filed = this.#scope.filed(prefix, originated).map(([at, below]) => {
 			const entry: RouteEntry = {
 				ref,
 				scope: this.#scope,
@@ -2275,7 +2285,7 @@ export class Producer implements Table {
 				originated,
 				server,
 				lost: false,
-				alone: this.#scope.exact !== undefined && below > 0n,
+				alone: this.#scope.exact !== undefined && (originated || below > 0n),
 			};
 			return { at, below, entry };
 		});

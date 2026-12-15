@@ -5666,7 +5666,7 @@ test.each([Version.DRAFT_05, Version.DRAFT_06])(
 	},
 );
 
-// Claimed at `room` itself, the claim is filed there alone, yet it serves `room/a/b` too.
+// Claimed at `room` itself, the claim serves `room/a/b` too, and is filed at both.
 test.each([Version.DRAFT_05, Version.DRAFT_06])(
 	"a claim from an exact scope is shown at each exact path it serves (version %s)",
 	async (version) => {
@@ -5741,15 +5741,17 @@ test("a lite-07 answer beneath a broadcast from an exact scope shows the broader
 	}
 });
 
-// Claimed at `room` itself, the claim is filed there alone, yet it serves `room/a/b` too.
+// Claimed at `room` itself, the claim serves `room/a/b` too, and is filed at both.
 test("a lite-07 answer shows a claim from an exact scope at each exact path it serves", async () => {
 	for (const [root, asked, shown] of [
-		["", "room/a/b", true],
-		["room/a", "b", true],
-		["room/a/b", "", true],
-		["", "room", true],
-		["", "room/a/x", false],
-		["room/a", "x", false],
+		["", "room/a/b", ["room/a/b"]],
+		["room/a", "b", ["b"]],
+		["room/a/b", "", [""]],
+		["", "room", ["room", "room/a/b"]],
+		["", "room/a", ["room/a/b"]],
+		["room/a", "", ["b"]],
+		["", "room/a/x", []],
+		["room/a", "x", []],
 	] as const) {
 		const origin = new OriginProducer();
 		const claim = origin
@@ -5759,8 +5761,8 @@ test("a lite-07 answer shows a claim from an exact scope at each exact path it s
 		const { next, ok, close } = routedAnswer(served, undefined, Path.from(asked));
 		try {
 			await ok();
-			if (shown) {
-				expect(await next()).toMatchObject({ status: "start", suffix: asked, identity: claim.identity });
+			for (const suffix of shown) {
+				expect(await next()).toMatchObject({ status: "start", suffix, identity: claim.identity });
 			}
 			expect(await next()).toEqual({ status: "synced", prefix: 0n });
 		} finally {
