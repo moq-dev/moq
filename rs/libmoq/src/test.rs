@@ -2217,16 +2217,18 @@ fn timestamps_round_trip_exactly() {
 			..c_track_info(&moq_net::track::Info::default())
 		};
 		let track = id(unsafe { moq_publish_track(broadcast, name.as_ptr().cast(), name.len(), &c_info) });
-		let datagram_track = id(unsafe {
-			moq_publish_datagrams(
-				broadcast,
-				name.as_ptr().cast(),
-				name.len(),
-				&moq_datagram_info {
-					priority: 0,
-					timescale: scale.unwrap_or_default(),
-				},
-			)
+		let datagram_track = with_frozen_datagram_clock(|| {
+			id(unsafe {
+				moq_publish_datagrams(
+					broadcast,
+					name.as_ptr().cast(),
+					name.len(),
+					&moq_datagram_info {
+						priority: 0,
+						timescale: scale.unwrap_or_default(),
+					},
+				)
+			})
 		});
 		let json_name = format!("{name}.json");
 		let json_track = create(&json_name);
@@ -2486,6 +2488,14 @@ fn raw_track_publish_consume() {
 	assert_eq!(moq_origin_close(origin), 0);
 }
 
+/// A datagram track captures its clock at creation, including on the first request.
+/// Freeze just that clock so a descheduled callback cannot lose the only datagram to
+/// expiry. Leave the runtime and subscription deadlines alone.
+fn with_frozen_datagram_clock<T>(create: impl FnOnce() -> T) -> T {
+	let _clock = kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
+	create()
+}
+
 /// Wait until a datagram producer has a reader.
 fn wait_datagram_reader(track: u32) {
 	let mut datagrams = State::lock()
@@ -2665,15 +2675,17 @@ fn a_datagram_reader_is_demand_and_requests_its_track() {
 	let stream_watcher = id(unsafe { moq_publish_track_demand(stream, Some(channel_callback), stream_demand.ptr) });
 	assert_eq!(stream_demand.recv(), moq_demand::MOQ_DEMAND_UNWANTED as i32);
 	let dg_cb = Callback::new();
-	let consumer = id(unsafe {
-		moq_consume_datagrams(
-			consume,
-			name.as_ptr() as *const c_char,
-			name.len(),
-			0,
-			Some(channel_callback),
-			dg_cb.ptr,
-		)
+	let consumer = with_frozen_datagram_clock(|| {
+		id(unsafe {
+			moq_consume_datagrams(
+				consume,
+				name.as_ptr() as *const c_char,
+				name.len(),
+				0,
+				Some(channel_callback),
+				dg_cb.ptr,
+			)
+		})
 	});
 	let request = id(request_cb.recv());
 	let track = id(unsafe {
@@ -2741,9 +2753,11 @@ fn a_datagram_reader_is_demand_and_requests_its_track() {
 #[test]
 fn a_datagram_only_track_is_read() {
 	let broadcast = moq_net::broadcast::Info::new().produce();
-	let mut datagrams = broadcast
-		.create_datagrams("events", moq_net::datagram::Info::default())
-		.unwrap();
+	let mut datagrams = with_frozen_datagram_clock(|| {
+		broadcast
+			.create_datagrams("events", moq_net::datagram::Info::default())
+			.unwrap()
+	});
 	let consume = i32::from(State::lock().consume.start(broadcast.consume(), None).unwrap()) as u32;
 
 	let name = b"events";
@@ -2800,16 +2814,18 @@ fn raw_track_datagram_publish_consume() {
 	let broadcast = publish_broadcast(origin, path);
 
 	let track_name = b"events";
-	let track = id(unsafe {
-		moq_publish_datagrams(
-			broadcast,
-			track_name.as_ptr() as *const c_char,
-			track_name.len(),
-			&moq_datagram_info {
-				priority: 0,
-				timescale: 1_000_000,
-			},
-		)
+	let track = with_frozen_datagram_clock(|| {
+		id(unsafe {
+			moq_publish_datagrams(
+				broadcast,
+				track_name.as_ptr() as *const c_char,
+				track_name.len(),
+				&moq_datagram_info {
+					priority: 0,
+					timescale: 1_000_000,
+				},
+			)
+		})
 	});
 
 	let consume = request_broadcast(origin, path);
