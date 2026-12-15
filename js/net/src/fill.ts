@@ -145,6 +145,8 @@ class Pending {
 	// A flight's: the frame its copy starts at. See {@link FillState.fly}.
 	readonly flight?: number;
 	readonly askers = new Set<Asker>();
+	// Single-group asks that joined a wider fill. A publisher may serve only these.
+	readonly alone = new Map<Asker, Run[]>();
 	// The groups answered: accepted, delivered live, dropped, or refused.
 	readonly resolved: Run[] = [];
 	// The groups no reader read any more at some point: withdrawn for good, so a handler that
@@ -239,6 +241,11 @@ export class FillState {
 		if (start >= end || this.#track.closed()) return [];
 		const asked: Run[] = [];
 		for (const live of this.#overlapping(start, end)) {
+			if (end === start + 1n && live.pending.end > live.pending.start + 1n) {
+				const keys = live.pending.alone.get(asker) ?? [];
+				insertRun(keys, start, end);
+				live.pending.alone.set(asker, keys);
+			}
 			if (!live.pending.askers.has(asker)) {
 				live.pending.askers.add(asker);
 				live.pending.bump();
@@ -351,6 +358,7 @@ export class FillState {
 	leave(asker: Asker, only?: Pending): void {
 		for (const pending of only ? [only] : this.#pending) {
 			if (!pending.askers.delete(asker)) continue;
+			pending.alone.delete(asker);
 			this.#judge(pending);
 		}
 	}
@@ -366,7 +374,15 @@ export class FillState {
 			: this.#overlapping(start, end)) {
 			if (live.pending.askers.has(asker)) judged.add(live.pending);
 		}
-		for (const pending of judged) this.#judge(pending);
+		for (const pending of judged) {
+			const keys = pending.alone.get(asker);
+			if (keys) {
+				const kept = keys.flatMap((run) => asker.wants(run.start, run.end));
+				if (kept.length) pending.alone.set(asker, kept);
+				else pending.alone.delete(asker);
+			}
+			this.#judge(pending);
+		}
 	}
 
 	/** Group `key` landed in the cache, through a fill or live: it is answered. */
@@ -622,6 +638,9 @@ export class FillState {
 	}
 }
 
+/** Groups within a wider run that a reader asked for individually. @internal */
+export let askedAlone: (fill: FillGroups, start: bigint, end: bigint) => Run[];
+
 /** The still-wanted runs of a fill, in ascending order. @internal */
 export let wantedRuns: (fill: FillGroups) => Run[];
 /** Whether the fill serves a private copy, even when it starts at frame zero. @internal */
@@ -866,6 +885,15 @@ export class FillGroups {
 	static {
 		makeGroups = (state, pending) => new FillGroups(state, pending);
 		wantedRuns = (fill) => fill.#pending.owed();
+		askedAlone = (fill, start, end) => {
+			const alone: Run[] = [];
+			if (end > start + 1n) {
+				for (const keys of fill.#pending.alone.values()) {
+					for (const run of keys) insertRun(alone, max(start, run.start), min(end, run.end));
+				}
+			}
+			return alone;
+		};
 		isFlight = (fill) => fill.#pending.flight !== undefined;
 		fillChanged = (fill) => Signal.race(fill.#pending.revision);
 	}

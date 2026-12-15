@@ -9236,3 +9236,39 @@ for (const fetched of [false, true]) {
 		a.close();
 	});
 }
+
+for (const code of [StreamCode.Old, StreamCode.Evicted, StreamCode.TooFarBehind, StreamCode.DeliveryTimeout]) {
+	test(`a fetched group outlives its delivery giving up (${code})`, async () => {
+		const front = new Front();
+		const source = new BroadcastProducer();
+		const track = copy(source);
+		const requests = track.producer.requests();
+		const arriving = track.write(0n, 1, false);
+		front.serve(source.consume());
+		defer(() => {
+			requests.close();
+			front.consumer.close();
+			source.close();
+		});
+		const group = await front.consumer.track("seq").fetchGroup(0n);
+		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+		hooks.abortGroup(arriving, new StreamError(code));
+		const read = group.readFrame();
+		expect(await isPending(read)).toBe(true);
+		const fill = defined(await requests.requestedFill());
+		const rest = defined(fill.accept(0n));
+		for (const frame of ["0.0", "0.1"])
+			rest.writeFrame({ payload: enc.encode(frame), timestamp: Timestamp.unscaled(0n) });
+		fill.close();
+		expect(dec.decode((await read)?.payload)).toBe("0.1");
+		if (code === StreamCode.Old) {
+			// The second verdict answers the fetch itself. It cannot trigger another request.
+			hooks.abortGroup(rest, new StreamError(code));
+			await expect(group.readFrame()).rejects.toMatchObject({ code });
+		} else {
+			rest.finish();
+			expect(await group.readFrame()).toBeUndefined();
+		}
+		group.close();
+	});
+}

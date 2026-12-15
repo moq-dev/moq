@@ -663,6 +663,40 @@ test.each(VERSIONS)(
 	},
 );
 
+test("a refused range leaves adjacent single-group requests to go out separately", async () => {
+	const version = Version.DRAFT_23;
+	const fx = fixture(version);
+	const track = fx.broadcast.track("video");
+	const wide = track.subscribe(ranges(1n, 5n));
+	fx.readers.push(wide);
+	const first = wide.ordered().nextGroup();
+	await fx.status();
+	const range = await fx.fetch();
+	expect(range.request.type).toMatchObject({ filter: { startGroup: 1n, endGroup: 4n } });
+
+	const fetched = track.fetchGroup(1n);
+	const second = track.fetchGroup(2n);
+	await range.stream.writer.u53(RequestError.id);
+	await new RequestError({ errorCode: 0x03, reasonPhrase: "single groups only" }).encode(
+		range.stream.writer,
+		version,
+	);
+	for (const key of [1n, 2n]) {
+		const { stream, request } = await fx.fetch();
+		expect(request.type).toMatchObject({ filter: { startGroup: key, endGroup: key } });
+		await fx.answer(stream, key);
+		await fx.data(request.requestId, [key]);
+		stream.writer.close();
+	}
+	const groups = await Promise.all([fetched, second]);
+	fx.readers.push(...groups);
+	expect(await payloads(groups[0])).toEqual(["1a", "", "1c"]);
+	expect(await payloads(groups[1])).toEqual(["2a", "", "2c"]);
+	const shared = await first;
+	expect(shared?.start).toBe(1n);
+	shared?.close();
+});
+
 test("FETCH resumes at the rider's frame even when Object IDs skip ticks", async () => {
 	const version = Version.DRAFT_23;
 	await checkFlight(async (fill, track) => {
