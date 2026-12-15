@@ -1147,7 +1147,7 @@ export class Publisher {
 		// does not let us publish.
 		const visible = (table: Advertisements): Map<Path.Valid, Advertised> => {
 			const origin = this.#publish && wireOf(this.#publish);
-			const shows = (_: Advertised, path: Path.Valid) => origin?.shows(path) ?? true;
+			const shows = (advertised: Advertised, path: Path.Valid) => origin?.shows(path, advertised) ?? true;
 			const out = presented(msg.prefix, table, carries, { root: origin?.root, shows });
 			const grant = this.#grant?.peek();
 			if (grant) {

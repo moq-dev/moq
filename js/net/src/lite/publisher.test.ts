@@ -5611,6 +5611,61 @@ test.each([Version.DRAFT_05, Version.DRAFT_06])(
 	},
 );
 
+// A claim from an exact scope covering the asked prefix from above is shown only when it serves a
+// path there that the publishing scope may ask for, as Rust's cursor rooted there shows it.
+test.each([Version.DRAFT_05, Version.DRAFT_06])(
+	"a covering exact claim is shown only where it serves the publishing scope (version %s)",
+	async (version) => {
+		using clock = manual();
+		// What the claim's scope and the publishing scope are limited to, and whether a peer asking
+		// for `room/a` is told the claim.
+		const cases: [string[], string[], boolean][] = [
+			[["room", "room/a"], ["room", "room/a/b"], false],
+			[["room", "room/a"], ["room", "room/a"], true],
+		];
+		for (const [claimed, publishing, told] of cases) {
+			const pair = createMockTransportPair(version === Version.DRAFT_06 ? ALPN_06 : ALPN_05);
+			const origin = new OriginProducer();
+			const room = origin
+				.scopeExact(
+					Path.from("t"),
+					claimed.map((path) => Path.from(path)),
+				)
+				.claim(Path.from("room"));
+			const scoped = origin.scopeExact(
+				Path.from("t"),
+				publishing.map((path) => Path.from(path)),
+			);
+			const publisher = new Publisher(pair.server, version, randomHop(), scoped.consume());
+			const messages = new TransformStream<Uint8Array, Uint8Array>(undefined, undefined, { highWaterMark: 64 });
+			const stream = new Stream({
+				version,
+				readable: new ReadableStream<Uint8Array>(),
+				writable: messages.writable,
+			});
+			const reader = messages.readable.getReader();
+			let written = 0;
+			void (async () => {
+				for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read())
+					written += chunk.value.length;
+			})();
+			const running = publisher.runAnnounce(new AnnounceRequest(Path.from("room/a")), stream);
+			await clock.advance(Duration.ZERO);
+			const before = written;
+			// Withdrawing the claim writes its end, so only a peer that was told of it hears more.
+			room.close();
+			await clock.advance(Duration.millis(1000));
+			expect([claimed, publishing, written > before]).toEqual([claimed, publishing, told]);
+			stream.close();
+			await running;
+			publisher.close();
+			origin.close();
+			pair.client.close();
+			pair.server.close();
+		}
+	},
+);
+
 // Claimed at `room` itself, the claim is filed there alone, yet it serves `room/a/b` too.
 test.each([Version.DRAFT_05, Version.DRAFT_06])(
 	"a claim from an exact scope is shown at each exact path it serves (version %s)",

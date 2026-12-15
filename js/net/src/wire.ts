@@ -143,9 +143,10 @@ export interface OriginConsumer {
 	covers(prefix: Path.Valid): boolean;
 	/**
 	 * Whether the handle's scope admits anything at or beneath the root-relative `prefix`: a claim
-	 * covering it from above is shown to a peer there only then.
+	 * covering it from above is shown to a peer there only then. Given that `advertised` claim,
+	 * also whether it serves a path there the scope may ask for, when limited to exact paths.
 	 */
-	shows(prefix: Path.Valid): boolean;
+	shows(prefix: Path.Valid, advertised?: Advertised): boolean;
 	/** The root-relative prefixes the handle's scope admits; unset for every path. */
 	readonly allowed?: Path.Prefixes;
 	/** The absolute path the handle's root-relative paths hang from. */

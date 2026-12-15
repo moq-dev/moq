@@ -2809,7 +2809,12 @@ export class Consumer implements Reader {
 			local: (path, identity) => this.#local(scope.path(path), identity),
 			demand: (path, identity, signal) => this.#demand(scope.path(path), identity, signal),
 			covers: (prefix: Path.Valid) => scope.covers(prefix),
-			shows: (prefix: Path.Valid) => scope.shows(prefix),
+			shows: (prefix: Path.Valid, advertised?: Advertised) => {
+				if (!scope.shows(prefix)) return false;
+				if (!advertised?.only) return true;
+				const at = Path.tryJoin(scope.root, prefix);
+				return at !== undefined && scope.shares(at, advertised.only, advertised.alone);
+			},
 			allowed: scope.allowed?.rebase(scope.root),
 			root: scope.root,
 		});

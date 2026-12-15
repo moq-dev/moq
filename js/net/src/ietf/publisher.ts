@@ -1833,7 +1833,7 @@ export class Publisher {
 
 				const advertised = this.#advertised.peek();
 				const origin = this.#publish && wireOf(this.#publish);
-				const shows = (_: Advertised, path: Path.Valid) => origin?.shows(path) ?? true;
+				const shows = (advertised: Advertised, path: Path.Valid) => origin?.shows(path, advertised) ?? true;
 				const updated = advertised
 					? presented(prefix, advertised, carries, { root: origin?.root, shows })
 					: new Map<Path.Valid, Advertised>();
