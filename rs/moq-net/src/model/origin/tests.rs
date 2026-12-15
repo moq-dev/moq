@@ -12354,7 +12354,14 @@ async fn scope_exact_claim_is_not_listed_to_a_reader_limited_to_other_exact_path
 							"exact {exact:?}, claim {claim} at {at:?}, broader {broader}, reader {paths:?}, prefixed {prefixed}, later {later}"
 						);
 						for (root, routes) in &mut listings {
-							let nested = exact.contains(root);
+							// A claim filed beneath its prefix serves only its own path at each filing, so
+							// its filing at the root takes the root's row only from a reader that may ask
+							// for the root itself.
+							let alone = claim && at != *root;
+							let asks_root = paths
+								.iter()
+								.any(|asked| if prefixed { beneath(root, asked) } else { root == asked });
+							let nested = exact.contains(root) && (!alone || asks_root);
 							let mut expected: Vec<_> = match (nested, serves) {
 								(true, true) => vec![own.clone()],
 								(true, false) => broad.iter().map(|claim| claim.identity()).collect(),
@@ -12541,6 +12548,58 @@ async fn scope_exact_listing_tells_claims_of_one_handle_apart() {
 			}
 			let case = format!("reader {mine:?}, listing first {later}, flapped {flap:?}");
 			assert_eq!(shown.iter().map(String::as_str).collect::<Vec<_>>(), shown_to, "{case}");
+		}
+	}
+}
+
+/// A listing shows a claim from an exact handle only at a filing that serves a path the reader
+/// may ask for, each row once: a filing that serves only its own path is not shown above a
+/// reader that may ask only for a path beneath it.
+#[kio::test]
+async fn scope_exact_listing_shows_a_filing_only_where_it_serves_the_reader() {
+	type Case = (
+		&'static [&'static str],
+		bool,
+		&'static [&'static str],
+		&'static [&'static str],
+	);
+	// The reader's paths, whether they are prefixes, and the rows shown at roots "" and `room`.
+	let cases: [Case; 3] = [
+		(&["room/a/b"], false, &["room/a/b"], &["a/b"]),
+		(&["room/a/b"], true, &["room/a/b"], &["a/b"]),
+		(&["room", "room/a/b/c"], false, &["room"], &[""]),
+	];
+	for (mine, prefixed, at_root, at_room) in cases {
+		for (root, rows) in [("", at_root), ("room", at_room)] {
+			for covering in [true, false] {
+				let producer = origin(1).produce();
+				let handle = producer.scope_exact("", &exact_paths(&["room", "room/a/b"])).unwrap();
+				let claim = handle.claim("", RouteOptions::default()).unwrap();
+				let reader = match prefixed {
+					true => producer.scope("", &scopes(mine)).unwrap(),
+					false => producer.scope_exact("", &exact_paths(mine)).unwrap(),
+				};
+				let consumer = reader.consume().scope(root, &Prefixes::all()).unwrap();
+				let mut routes = match covering {
+					true => consumer.covering().routes(),
+					false => consumer.routes(),
+				};
+				let mut shown = std::collections::BTreeMap::new();
+				while let Ok(event) =
+					kio::clock::timeout(Duration::from_millis(10), kio::wait(|waiter| routes.poll_next(waiter))).await
+				{
+					let event = event.unwrap();
+					let row = event.announce.prefix.to_string();
+					match event.kind {
+						RouteKind::End | RouteKind::Offline => shown.remove(&row),
+						_ => shown.insert(row, event.announce.route.identity().clone()),
+					};
+				}
+				let expected: std::collections::BTreeMap<_, _> =
+					rows.iter().map(|row| (row.to_string(), claim.identity())).collect();
+				let case = format!("reader {mine:?}, prefixed {prefixed}, root {root:?}, covering {covering}");
+				assert_eq!(shown, expected, "{case}");
+			}
 		}
 	}
 }

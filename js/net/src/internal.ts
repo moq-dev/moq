@@ -19,6 +19,7 @@ import type { Consumer as FrameConsumer } from "./frame.ts";
 import type { Frame, Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { isAnonymous, type WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
+import type { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
 import type { Timescale, Timestamp } from "./time.ts";
 import type {
@@ -1018,6 +1019,13 @@ export function finalKey(end: Position): bigint {
 
 /** The package-internal hooks, each assigned in its owning class's `static {}` block. */
 interface Hooks {
+	/** The other routes of `identity` that could serve `path` on `origin`, as a standby picks among them. */
+	alternateRoutes: (
+		origin: OriginProducer,
+		path: Path.Valid,
+		identity: Identity.Valid,
+		epoch: bigint | undefined,
+	) => readonly object[];
 	/** Make a request for an unanswered datagram track. */
 	datagramRequest: (producer: datagram.Producer, pending: Set<datagram.Request>) => datagram.Request;
 	/** End a received datagram track if its last consumer left. */

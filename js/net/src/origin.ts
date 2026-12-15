@@ -135,11 +135,12 @@ class Scope {
 
 	/**
 	 * Whether an advertisement filed at or above the absolute `from`, limited to `only` when
-	 * given, serves a path at or beneath `from` that this scope may ask for. Mirrors rs/moq-net's
-	 * `TableCursor::shares`.
+	 * given, serves a path at or beneath `from` that this scope may ask for: for one that serves
+	 * only the path it is filed at (`alone`), that path. Mirrors rs/moq-net's `TableCursor::shares`.
 	 */
-	shares(from: Path.Valid, only: Exactly | undefined): boolean {
+	shares(from: Path.Valid, only: Exactly | undefined, alone?: Path.Valid): boolean {
 		if (!only) return true;
+		if (alone !== undefined) return Path.hasPrefix(from, alone) && this.matches(alone);
 		// Neither scope changes once made, so each row is worked out once, not on every route change.
 		let known = this.#shared.get(only);
 		if (!known) {
@@ -320,7 +321,7 @@ class Scope {
 			// root, is a path this scope may ask for: whoever reads this row keeps those that serve the
 			// path asked for.
 			const from = above ? this.root : path;
-			const shown = ({ only }: Advertised) => this.shares(from, only);
+			const shown = ({ only, alone }: Advertised) => this.shares(from, only, alone);
 			const visible = candidates.every(shown) ? candidates : candidates.filter(shown);
 			if (visible.length === 0) continue;
 			if (!above) {
@@ -490,6 +491,11 @@ interface RouteEntry {
 	 * ending it: readers then see it go offline, not end.
 	 */
 	lost: boolean;
+	/**
+	 * Whether it serves only the path it is filed at: a claim from a handle limited to exact
+	 * paths, filed at one beneath its prefix. Mirrors rs/moq-net's `RouteEntry::authorizes`.
+	 */
+	readonly alone: boolean;
 }
 
 /** Whether `entry` may serve a request for `path`. */
@@ -858,6 +864,7 @@ class OriginState {
 				route: entry.route.peek(),
 				exact: false,
 				only: entry.scope.exact && entry.scope,
+				alone: entry.alone ? path : undefined,
 				lost: () => entry.lost,
 			});
 		}
@@ -1277,7 +1284,8 @@ class OriginState {
 			ranked.sort((a, b) => a.depth - b.depth || compareRoutes(a.route, b.route));
 			return ranked.map(({ entry }) => entry);
 		};
-		const refs = () => entries().map((entry) => entry.ref);
+		// A claim filed at nested exact paths is one route, however many of its filings admit the path.
+		const refs = () => [...new Set(entries().map((entry) => entry.ref))];
 		const routes = new Signal<readonly object[]>(refs());
 		const update = () => {
 			const next = refs();
@@ -1922,6 +1930,12 @@ export class Producer implements Table {
 
 	static {
 		exactRoute = (producer, path, options, request) => producer.#exact(path, options, request);
+		hooks.alternateRoutes = (producer, path, identity, epoch) => {
+			const alternates = producer.#state.alternates(path, identity, epoch);
+			const routes = alternates.alternates.routes.peek();
+			alternates.close();
+			return routes;
+		};
 	}
 
 	/** An origin; see {@link ProducerOptions}. */
@@ -2255,6 +2269,7 @@ export class Producer implements Table {
 				originated,
 				server,
 				lost: false,
+				alone: this.#scope.exact !== undefined && below > 0n,
 			};
 			return { at, below, entry };
 		});
@@ -3307,7 +3322,7 @@ export class Consumer implements Reader {
 		// One limited to exact paths shows only while it serves a path at or beneath `from` that
 		// this scope may ask for, as the rows a peer is told keep it.
 		const sharing = (from: Path.Valid, candidates: readonly Candidate[]) =>
-			candidates.filter(({ only }) => scope.shares(from, only));
+			candidates.filter(({ only, alone }) => scope.shares(from, only, alone));
 		const present = (entry: Candidate): Presented => ({
 			ref: entry.ref,
 			route: entry.route,

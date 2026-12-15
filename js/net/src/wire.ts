@@ -172,6 +172,8 @@ export interface Advertised {
 	readonly exact?: boolean;
 	/** The only paths it serves, when its handle is limited to exact paths; unset for all it covers. */
 	readonly only?: Exactly;
+	/** The absolute path it is filed at, when it serves only that one; see `RouteEntry.alone` in origin.ts. */
+	readonly alone?: Path.Valid;
 	/** Its place, newest first, among the claims filed with it; unset when that is its place in its row. */
 	readonly order?: number;
 }

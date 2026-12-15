@@ -4159,7 +4159,11 @@ test("a claim from an exact scope is not shown to a reader limited to other exac
 				);
 				own ??= advertise();
 				const covering = (root: string) => {
-					const nested = root !== "" && exact.includes(root);
+					// A claim filed beneath its prefix serves only its own path at each filing, so its
+					// filing at the root takes the root's row only from a reader that may ask for the root.
+					const alone = "claim" in kind && kind.claim !== root;
+					const asksRoot = paths.some((asked) => (prefixed ? beneath(root, asked) : root === asked));
+					const nested = root !== "" && exact.includes(root) && (!alone || asksRoot);
 					if (nested) return serves ? [own.identity] : broad ? [broad.identity] : [];
 					return [broad?.identity, serves ? own.identity : undefined].filter((id) => id !== undefined).sort();
 				};
@@ -4237,6 +4241,82 @@ test("a listing tells claims of one exact scope apart", async () => {
 		);
 		await view.close();
 		for (const claim of claims) claim.close();
+		origin.close();
+	}
+});
+
+// A filing that serves only its own path is shown only where the reader may ask for that path,
+// each row once, as Rust's covering cursor shows it.
+test("a listing shows a filing of an exact claim only where it serves the reader", async () => {
+	const cases: [string[], boolean, string[], string[]][] = [
+		[["room/a/b"], false, ["room/a/b"], ["a/b"]],
+		[["room/a/b"], true, ["room/a/b"], ["a/b"]],
+		[["room", "room/a/b/c"], false, ["room"], [""]],
+	];
+	for (const [mine, prefixed, atRoot, atRoom] of cases) {
+		const origin = new Producer();
+		const claim = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]).claim(Path.empty());
+		const reader = prefixed
+			? origin.scope(Path.empty(), Path.Prefixes.parse(mine))
+			: origin.scopeExact(
+					Path.empty(),
+					mine.map((path) => Path.from(path)),
+				);
+		await settle();
+		const note = { mine, prefixed };
+		for (const [root, rows] of [
+			["", atRoot],
+			["room", atRoom],
+		] as const) {
+			const view = await announcedView(reader.scope(Path.from(root), Path.Prefixes.all()), Path.empty(), {
+				covering: true,
+			});
+			const shown = [...view.peek().entries()].map(([row, route]) => [row, route.identity]);
+			expect({ ...note, root, shown }).toEqual({
+				...note,
+				root,
+				shown: rows.map((row) => [Path.from(row), claim.identity]),
+			});
+			await view.close();
+		}
+		const told = [...(wireOf(reader.consume()).advertised.peek() ?? new Map()).entries()].map(([row, list]) => [
+			row,
+			list.map(({ route }: { route: { identity: unknown } }) => route.identity),
+		]);
+		expect({ ...note, told }).toEqual({ ...note, told: atRoot.map((row) => [Path.from(row), [claim.identity]]) });
+		claim.close();
+		origin.close();
+	}
+});
+
+// A reader rooted beneath a claim's filings sees the claim once in its root row, through the
+// filing that serves the root, not also through one above it that serves only its own path.
+test("a reader rooted beneath an exact claim sees it once in its root row", async () => {
+	const origin = new Producer();
+	const claim = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]).claim(Path.empty());
+	const reader = origin.scope(Path.from("room/a/b"), Path.Prefixes.all());
+	await settle();
+	const advertised = wireOf(reader.consume()).advertised.peek() ?? new Map();
+	const root = (advertised.get(Path.empty()) ?? []).map(
+		({ route }: { route: { identity: unknown } }) => route.identity,
+	);
+	expect(root).toEqual([claim.identity]);
+	claim.close();
+	origin.close();
+});
+
+// A claim filed at nested exact paths is one route of its identity, however many filings cover the
+// path: a standby that cycles through the alternates meets it once per round.
+test("a claim filed at nested exact paths is one alternate", () => {
+	for (const at of [""]) {
+		const origin = new Producer({ standby: true });
+		const id = Identity.random();
+		const claim = origin
+			.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")])
+			.claim(Path.from(at), { identity: { id, epoch: 0n } });
+		const routes = hooks.alternateRoutes(origin, Path.from("room/a/b"), id, 0n);
+		expect({ at, routes: routes.length }).toEqual({ at, routes: 1 });
+		claim.close();
 		origin.close();
 	}
 });
