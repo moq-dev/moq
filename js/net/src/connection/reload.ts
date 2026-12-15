@@ -14,7 +14,16 @@ import { type ConnectProps, establish, normalizeVersions, Reached, reachable, re
 import { type Answer, Dials } from "./dials.ts";
 import { parse } from "./endpoint.ts";
 import { DISCOVERY_REMOVED } from "./forward.ts";
-import { DEFAULT_HANDOVER, dialed, type Goaway, type Handover, handover, pinnedTransport, target } from "./goaway.ts";
+import {
+	afterDial,
+	DEFAULT_HANDOVER,
+	dialed,
+	type Goaway,
+	type Handover,
+	handover,
+	pinnedTransport,
+	target,
+} from "./goaway.ts";
 import { checkCost, connectTimeout } from "./handshake.ts";
 import type { Opened } from "./session.ts";
 import { estimates, type Probe, type Sample } from "./stats.ts";
@@ -828,7 +837,8 @@ export class Reload {
 
 				// Attempts fail fast until a session was established: a URL whose peer never accepted
 				// one is more likely misconfigured than restarting, and only the app can fix that.
-				if (this.#establishedHref !== href) {
+				const action = afterDial(this.#establishedHref === href, redirectFailed);
+				if (action === "stop") {
 					console.warn("connection failed, not retrying:", err);
 					this.#giveUp(error(err));
 					return;
@@ -837,7 +847,7 @@ export class Reload {
 				console.warn("connection error:", err);
 				// A redirect target that no longer answers is dropped: the redial returns to the
 				// configured URL, which may still answer. Rust's Reconnect follows the same rule.
-				if (redirectFailed) this.#redirect.set(undefined);
+				if (action === "fallback") this.#redirect.set(undefined);
 				this.#retry(effect, connected, err);
 			}
 		});

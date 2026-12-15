@@ -1,4 +1,4 @@
-// The OfflineMeansOffline and RefusalIsExplained paths in `verify/Watch.tla`: the player reads
+// The OfflineMeansOffline and RefusalIsExplained paths in `flow.test.ts`: the player reads
 // "connecting" rather than "offline" until a session could have announced the broadcast, so the
 // viewer is never told OFFLINE about its own connection, and a refused token says why.
 import { expect, test } from "bun:test";

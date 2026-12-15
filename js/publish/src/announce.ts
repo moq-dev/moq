@@ -40,26 +40,44 @@ export function run(effect: Effect, announcing: Signal<boolean>, props: Props): 
 		const video = videoEnabled && effect.get(props.video.source) !== undefined;
 		const audio = audioEnabled && effect.get(props.audio.source) !== undefined;
 
-		// A camera captures video and audio as one publication, so it waits for every enabled track and
-		// denying either permission can't advertise a partial broadcast.
-		const camera = source === "camera";
-		// An empty device list before permission is inconclusive. Only abandon startup when
-		// capture itself has given up. After going live, keep the camera for hot-plug recovery.
-		if (camera && videoEnabled && latched !== source) {
-			const state = effect.get(props.camera);
-			if (state?.kind === "ended" && state.reason === "error") props.onCameraError(state.error);
-		}
-
-		const ready = !camera || ((!videoEnabled || video) && (!audioEnabled || audio));
-		const live = (video || audio) && ready;
-		const active = source !== undefined && (camera || live);
+		const error = startupError(source, latched, videoEnabled, () => effect.get(props.camera));
+		if (error) props.onCameraError(error);
 
 		const settled = (!video || !!effect.get(props.video.settled)) && (!audio || !!effect.get(props.audio.settled));
 
-		const announced =
-			mode === "always" || (mode === "source" && active && (latched === source || (live && settled)));
-		// "always" can advertise an empty broadcast before any camera has opened.
-		latched = announced && (live || latched === source) ? source : undefined;
-		announcing.set(announced);
+		const next = gate(mode, source, latched, { videoEnabled, audioEnabled, video, audio, settled });
+		latched = next.latched;
+		announcing.set(next.announced);
 	});
+}
+
+/** Only abandon a camera before going live. Later failures allow hot-plug recovery. @internal */
+export function startupError(
+	source: SourceType | File | undefined,
+	latched: SourceType | File | undefined,
+	videoEnabled: boolean,
+	camera: () => State | undefined,
+): Error | undefined {
+	if (source !== "camera" || !videoEnabled || latched === source) return;
+	const state = camera();
+	return state?.kind === "ended" && state.reason === "error" ? state.error : undefined;
+}
+
+/** Decide what to advertise and which source has earned its announcement. @internal */
+export function gate(
+	mode: AnnounceMode,
+	source: SourceType | File | undefined,
+	latched: SourceType | File | undefined,
+	tracks: { videoEnabled: boolean; audioEnabled: boolean; video: boolean; audio: boolean; settled: boolean },
+) {
+	const { videoEnabled, audioEnabled, video, audio, settled } = tracks;
+	const camera = source === "camera";
+	// Wait for every enabled camera track so denied permission cannot advertise a partial broadcast.
+	const ready = !camera || ((!videoEnabled || video) && (!audioEnabled || audio));
+	const live = (video || audio) && ready;
+	const active = source !== undefined && (camera || live);
+
+	const announced = mode === "always" || (mode === "source" && active && (latched === source || (live && settled)));
+	// "always" can advertise an empty broadcast before any camera has opened.
+	return { announced, latched: announced && (live || latched === source) ? source : undefined };
 }

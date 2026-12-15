@@ -7,6 +7,7 @@ import { type Computed, Derived, Effect, type Getter, getter, type Inputs, type 
 import { hosted } from "../assets.ts";
 import { base64ToBytes } from "../base64.ts";
 import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback.ts";
+import { audioStalled } from "../flow.ts";
 import { type Failure, failureMoved, mediaOrder, nextMedia, subscribeMedia } from "../media.ts";
 import { DELAY_MAX, type Sync, type Track } from "../sync.ts";
 import { AudioBuffer, holeWait } from "./buffer.ts";
@@ -506,7 +507,7 @@ export class Decoder {
 			});
 			effect.cleanup(() => this.#out.timestamp.set(undefined));
 			effect.run((inner) => {
-				this.#out.stalled.set(inner.get(ring.stalled) && !inner.get(ring.silent));
+				this.#out.stalled.set(audioStalled(inner.get(ring.stalled), () => inner.get(ring.silent)));
 			});
 			effect.cleanup(() => this.#out.stalled.set(true));
 			// Each ring counts from zero, so add only what this one counted to the cumulative stats.

@@ -18,7 +18,7 @@ video.
 Reproduce it first as a test in `js/room`. Recommended fix: keep remotes
 through an "offline" announce event and drop them only on "absent" (the
 broadcast withdrawn), so a reconnect resumes the same player. Add a rule to
-`js/room/verify/Room.tla` that a remote participant whose broadcast is still
+`js/room/src/flow.test.ts` that a remote participant whose broadcast is still
 live stays on screen across the user's reconnect.
 
 Preserve the announced aliases for each slot across a reconnect.

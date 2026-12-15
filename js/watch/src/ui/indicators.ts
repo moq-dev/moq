@@ -29,7 +29,7 @@ function badge({ url, connection, broadcast }: Input): Badge | undefined {
 }
 
 // What a viewer sees. The live badge describes the broadcast and can coexist with the spinner.
-function indicators(input: Input) {
+export function indicators(input: Input) {
 	const { broadcast, videoStalled, audioStalled, paused, codec, connectionError, broadcastError } = input;
 	const online = broadcast === "loading" || broadcast === "live";
 	let unsupported: string | undefined;

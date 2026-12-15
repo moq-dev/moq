@@ -5,6 +5,7 @@ import { Path } from "@moq/net";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import * as Audio from "./audio/index.ts";
 import { Broadcast, type CatalogFormat } from "./broadcast.ts";
+import { hasTail, videoEnabled } from "./flow.ts";
 import { type Delay, STRETCH, Sync } from "./sync.ts";
 import * as Text from "./text/index.ts";
 import * as Video from "./video/index.ts";
@@ -259,7 +260,7 @@ export class Player {
 				!effect.get(this.sync.out.instant) &&
 				effect.get(audioSource.out.config) !== undefined &&
 				!effect.get(this.audio.out.ended);
-			this.#tail.set(video || audio);
+			this.#tail.set(hasTail(video, audio));
 		});
 
 		this.#signals.run((effect) => {
@@ -270,14 +271,11 @@ export class Player {
 		});
 		this.#signals.run((effect) => {
 			const visible = effect.get(this.renderer.out.visible);
-			if (!effect.get(this.in.enabled)) {
-				this.#videoEnabled.set(false);
-			} else if (!effect.get(this.in.paused)) {
-				this.#videoEnabled.set(visible);
-			} else {
-				// Keep downloading a paused poster until a frame is painted, then stop.
-				this.#videoEnabled.set(visible && !effect.get(this.renderer.painted));
-			}
+			const enabled = effect.get(this.in.enabled);
+			const paused = enabled && effect.get(this.in.paused);
+			this.#videoEnabled.set(
+				videoEnabled(enabled, visible, paused, paused && visible && !!effect.get(this.renderer.painted)),
+			);
 		});
 	}
 

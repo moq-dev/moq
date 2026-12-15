@@ -8,6 +8,7 @@ import { Duration, type Instant, now } from "@moq/clock";
 import * as Json from "@moq/json";
 import { type Broadcast, Time, type Timed, type Track } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
+import { expired } from "./flow.ts";
 
 /** Name of the track carrying the chat window. */
 export const TRACK = "chat";
@@ -61,8 +62,7 @@ export class Producer {
 	expire(): void {
 		const at = now();
 		const expires = this.#expires.peek();
-		let count = 0;
-		while (count < expires.length && expires[count].le(at)) count++;
+		const count = expired(expires, at);
 		if (!count) return;
 		this.#producer.pop(count, Json.next(this.#track, Time.Timestamp.now()));
 		this.#expires.set(expires.slice(count));

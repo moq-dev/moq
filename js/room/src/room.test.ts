@@ -74,6 +74,40 @@ test("room restores the announce prefix and reconciles local identity changes", 
 	}
 });
 
+test("a returning identity gets a fresh remote and disconnect closes every member", async () => {
+	const relay = new Net.Origin.Producer();
+	const origin = new Signal<Net.Origin.Reader | undefined>(relay);
+	const room = new Room({ origin });
+	const path = Net.Path.from("bob/camera.hang");
+	const next = async (change: () => void) => {
+		const changed = room.out.remotes.changed();
+		change();
+		await changed;
+		return room.out.remotes.peek();
+	};
+	try {
+		const bob = Net.Path.from("bob");
+		const route = relay.route(path);
+		await room.out.remotes.changed();
+		const original = FakeRemote.created.at(-1);
+		expect(original?.camera.peek()).toBe(path);
+		expect((await next(() => route.close())).has(bob)).toBe(false);
+		expect(original?.closed).toBe(true);
+		await next(() => relay.route(path));
+		const replacement = FakeRemote.created.at(-1);
+		expect(replacement).not.toBe(original);
+		expect(replacement?.camera.peek()).toBe(path);
+		await next(() => relay.route(Net.Path.from("eve/screen.hang")));
+		const other = FakeRemote.created.at(-1);
+		expect(room.out.remotes.peek().size).toBe(2);
+		expect((await next(() => origin.set(undefined))).size).toBe(0);
+		expect(replacement?.closed).toBe(true);
+		expect(other?.closed).toBe(true);
+	} finally {
+		room.close();
+		relay.close();
+	}
+});
 for (const kind of ["camera", "screen"] as const) {
 	for (const suffix of ["", ".hang"]) {
 		for (const withdrawFirst of [true, false]) {

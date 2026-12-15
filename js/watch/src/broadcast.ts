@@ -4,6 +4,7 @@ import * as Msf from "@moq/msf";
 import type * as Moq from "@moq/net";
 import { Errors as NetError, Path, Track } from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+import { status } from "./flow.ts";
 
 import { toHang } from "./msf.ts";
 
@@ -389,12 +390,9 @@ export class Broadcast {
 	// a bare origin has no session at all; either way nobody has answered yet.
 	#runStatus(effect: Effect): void {
 		const progress = effect.get(this.#progress);
-		if (progress === "live" && effect.get(this.#finished) && !effect.get(this.in.tail)) {
-			this.#out.status.set("offline");
-			return;
-		}
 		if (progress !== "absent") {
-			this.#out.status.set(progress);
+			const finished = progress === "live" && effect.get(this.#finished);
+			this.#out.status.set(status(progress, false, finished, finished && effect.get(this.in.tail)));
 			return;
 		}
 
@@ -419,7 +417,7 @@ export class Broadcast {
 					!effect.get(this.out.active) &&
 					effect.get(watch.exact));
 		}
-		this.#out.status.set(connecting ? "connecting" : "offline");
+		this.#out.status.set(status(progress, connecting, false, false));
 	}
 
 	// Omit unreachable renditions. Announcements can restore a rendition, and a new origin or

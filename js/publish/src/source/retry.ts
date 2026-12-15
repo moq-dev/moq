@@ -74,20 +74,7 @@ export class Retry {
 
 	/** Spends budget and reruns the effect, returning whether another attempt is allowed. */
 	failed(error: Error): boolean {
-		const state = this.#state;
-		if (state.kind === "trying" && state.failures < Retry.LIMIT) {
-			// Equal jitter, so a page with several captures doesn't reopen them all on the same tick.
-			const wait = state.delay * (0.5 + Math.random() / 2);
-			const delay = Math.min(state.delay * Retry.DELAY.multiplier, Retry.DELAY.max);
-			this.#state = {
-				kind: "trying",
-				failures: state.failures + 1,
-				delay,
-				until: now().saturatingAdd(Duration.millis(wait)),
-			};
-		} else {
-			this.#state = { kind: "spent", error };
-		}
+		this.#state = failure(this.#state, error, now(), Math.random());
 		this.#rerun.update((rerun) => rerun + 1);
 		return this.#state.kind === "trying";
 	}
@@ -155,6 +142,23 @@ type State =
 	| { kind: "spent"; error: Error };
 
 // No failures, and none of the pause they earn.
-function fresh(): State {
+export function fresh(): State {
 	return { kind: "trying", failures: 0, delay: Retry.DELAY.initial };
+}
+
+/** Spend a capture attempt, with the jitter sample supplied by the caller. @internal */
+export function failure(state: State, error: Error, at: Instant, random: number): State {
+	if (state.kind === "trying" && state.failures < Retry.LIMIT) {
+		// Equal jitter, so a page with several captures doesn't reopen them all on the same tick.
+		const wait = state.delay * (0.5 + random / 2);
+		const delay = Math.min(state.delay * Retry.DELAY.multiplier, Retry.DELAY.max);
+		return {
+			kind: "trying",
+			failures: state.failures + 1,
+			delay,
+			until: at.saturatingAdd(Duration.millis(wait)),
+		};
+	} else {
+		return { kind: "spent", error };
+	}
 }

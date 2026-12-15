@@ -74,6 +74,8 @@ mod activity;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod audiotoolbox;
 mod comfort;
+#[cfg(test)]
+mod differential;
 mod error;
 mod format;
 mod frame;

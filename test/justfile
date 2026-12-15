@@ -315,8 +315,13 @@ bare-fin:
     uv run --no-project python ../sh/js/install.py frozen
     just rs test -p moq-net --features async --lib bare_fin_interop owed_tail_death_interop --run-ignored all
 
-# Explore JSON snapshot codec sequences with a fresh replayable seed.
-json-properties:
+# Compare the native and browser jitter estimator, ring and time stretch.
+audio-properties:
+    uv run --no-project python ../sh/js/install.py frozen
+    just rs test -p moq-audio --lib audio_properties --run-ignored only
+
+# Exercise both receivers, then explore JSON and signals with a fresh replayable seed.
+json-properties: audio-properties
     bash ../sh/local.sh bash json-properties.sh
 
 # Check resume against its model of one logical track from a fresh replayable seed.

@@ -156,7 +156,7 @@ module py '^(sdk/|py/|sh/py/|pyproject\.toml$|uv\.lock$|rs/moq-ffi/|rs/uniffi-bi
 # which sh/rs/reads.sh lists and select.test.py holds this scope to, come
 # last: the relay's configs, unit, and NixOS module, the scripts the tests
 # run, and the vectors the tests share with JS and the docs.
-module rs '^(vectors/|\.cargo/|fuzz/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(sh|ts)$|rs/|test/interop/clients/rust/|sh/rs/|Cargo\.(toml|lock)$|clippy\.toml$|rust-toolchain\.toml$|\.config/(nextest|hakari)\.toml$|nix/modules/moq-relay\.nix$|(demo/relay|packaging|test)/.*\.toml$|packaging/moq-relay/moq-relay\.service$|test/interop/[^/]*\.ts$|test/(datagram-tracks/client|max-age/client|receive-credit/sender|relay-fill/relay|stream-limits/client)\.ts$|doc/concept/audio-jitter/.*\.json$|drafts/moq-e2ee-01\.json$)' \
+module rs '^(vectors/|\.cargo/|fuzz/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(sh|ts)$|rs/|test/interop/clients/rust/|sh/rs/|Cargo\.(toml|lock)$|clippy\.toml$|rust-toolchain\.toml$|\.config/(nextest|hakari)\.toml$|nix/modules/moq-relay\.nix$|(demo/relay|packaging|test)/.*\.toml$|packaging/moq-relay/moq-relay\.service$|test/interop/[^/]*\.ts$|test/(audio-properties|datagram-tracks/client|max-age/client|receive-credit/sender|relay-fill/relay|stream-limits/client)\.ts$|doc/concept/audio-jitter/.*\.json$|drafts/moq-e2ee-01\.json$)' \
     tools='cargo jq cc python3' compiles='check fix' lane=rust fix memo
 # Clippy for macOS and Windows over rs's selection, so a platform-gated error
 # fails in `just ci` and the merge queue rather than in the nightly native
@@ -209,6 +209,9 @@ module dead_code '(\.([mc]?[jt]sx?|vue)|(^|/)package\.json|^bun\.lock|^\.fallowr
 # its own install lock so it can run beside js.
 module audio_quality '^(js/(hang|watch|net|signals|clock)/|test/audio-quality/|test/lib/|test/justfile$)' \
     tools='bun uv'
+# Compare generated arrivals, PCM and stretch decisions in both receivers.
+module audio_properties '^(js/hang/src/container/jitter\.ts$|js/watch/src/audio/|rs/moq-audio/|rs/moq-mux/src/estimate\.rs$|test/audio-properties\.ts$)' \
+    tools='bun uv cargo' compiles=check lane=rust
 # The video-quality pop metric and grade, on rows built by hand: the scoring itself
 # needs the corpus and minutes of CPU, so it runs nightly.
 module video_quality '^test/video-quality/' \
@@ -317,8 +320,8 @@ module cargo_patch '(^|/)(Cargo\.toml|\.cargo/config(\.toml)?)$|^sh/cargo-patch\
     tools='uv'
 # A verify-* skill's Coverage table against the source it names, so a rename
 # or deletion of modelled code fails until the table follows it.
-module coverage_tables '^(rs/|js/.*\.ts$|js/(room|watch|publish)/verify/README\.md$|\.claude/skills/verify-|sh/coverage-tables\.py$)' \
-    tools='python3 bun uv'
+module coverage_tables '^(rs/|\.claude/skills/verify-|sh/coverage-tables\.py$)' \
+    tools='python3'
 module toml '\.toml$' \
     tools='taplo' fix full='^(\.taplo\.toml|flake\.lock)$'
 module nix '\.nix$' \
@@ -570,6 +573,7 @@ step() {
             if cached; then task --tag tooling; else run just gh test "$tooling_list"; fi
             ;;
         check:audio_quality) run just test audio-quality --replays --enforce ;;
+        check:audio_properties) run just test audio-properties ;;
         check:video_quality) run python3 test/video-quality/analyze.test.py ;;
         check:drill) run just test drill-sensitivity --apply-only ;;
         check:flake)
@@ -592,10 +596,7 @@ step() {
         check:opus_license) run sh/opus-license.sh ;;
         check:deny) run just rs bans ;;
         check:cargo_patch) run uv run --no-project --python '>=3.11' python sh/cargo-patch.py ;;
-        check:coverage_tables)
-            run uv run --no-project python sh/js/install.py frozen
-            run python3 sh/coverage-tables.py js/room/verify/README.md js/watch/verify/README.md js/publish/verify/README.md
-            ;;
+        check:coverage_tables) run python3 sh/coverage-tables.py ;;
         check:python)
             files python '*.py' '*.pyi'
             run xargs -0 ruff check --force-exclude <"$listed"

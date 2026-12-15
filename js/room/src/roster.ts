@@ -1,18 +1,17 @@
 import * as Moq from "@moq/net";
 import { Effect, type Getter, getter, type Readonlys, Signal } from "@moq/signals";
+import { aliases, reconcile } from "./flow.ts";
 import { type Kind, parse } from "./path.ts";
 import type { RemoteInput } from "./remote.ts";
 import type { RoomInput, RoomProps } from "./room.ts";
 
 class Slot {
-	readonly #aliases = new Set<Moq.Path.Valid>();
+	#aliases: Moq.Path.Valid[] = [];
 	readonly path = new Signal<Moq.Path.Valid | undefined>(undefined);
 
 	update(event: Moq.Announce.Event) {
-		if (event.kind === "present") this.#aliases.add(event.prefix);
-		else this.#aliases.delete(event.prefix);
-		// Set iteration keeps the current player until its own path disappears.
-		this.path.set(this.#aliases.values().next().value);
+		this.#aliases = aliases(this.#aliases, event.prefix, event.kind === "present");
+		this.path.set(this.#aliases[0]);
 	}
 }
 
@@ -105,12 +104,12 @@ export class Roster {
 	#reconcile(identity: Moq.Path.Valid, local: Moq.Path.Valid | undefined) {
 		const slots = this.#slots.get(identity);
 		const present = this.#participants.peek().has(identity);
-		if (slots && identity !== local) {
-			if (present) return;
+		const change = reconcile(!!slots, identity === local, present);
+		if (change === "keep") return;
+		if (change === "create" && slots) {
 			const paths = { camera: slots.camera.path, screen: slots.screen.path };
 			this.#participants.mutate((map) => map.set(identity, paths));
 		} else {
-			if (!present) return;
 			this.#participants.mutate((map) => map.delete(identity));
 		}
 		this.onchange?.(identity);

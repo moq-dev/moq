@@ -7,6 +7,7 @@
 import type * as Moq from "@moq/net";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
 import * as Watch from "@moq/watch";
+import { primary } from "./flow.ts";
 import { consume, type Preview, type UserInput } from "./metadata.ts";
 import { KIND, type Kind } from "./path.ts";
 
@@ -171,7 +172,7 @@ export class Remote {
 		}
 
 		this.#signals.run((effect) => {
-			const member = effect.get(this.#out.camera) ?? effect.get(this.#out.screen);
+			const member = primary(effect.get(this.#out.camera), () => effect.get(this.#out.screen));
 			if (!member) {
 				this.#user.id.set(undefined);
 				this.#user.name.set(undefined);

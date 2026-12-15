@@ -16,6 +16,7 @@ import {
 import { rotateDimensions } from "@moq/video";
 import { base64ToBytes } from "../base64.ts";
 import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback.ts";
+import { videoBuffering } from "../flow.ts";
 import { type Failure, failureMoved, mediaOrder, nextMedia, subscribeMedia } from "../media.ts";
 import type { Sync, Track } from "../sync.ts";
 import {
@@ -506,26 +507,12 @@ export class Decoder {
 	}
 
 	#runBuffering(effect: Effect): void {
-		// A disabled decoder is not waiting for anything.
-		if (!effect.get(this.in.enabled)) {
-			this.#out.stalled.set(false);
-			return;
-		}
-
-		// After the publisher's declared end no picture is coming, whether one shows or not.
-		const active = effect.get(this.#active);
-		if (active && effect.get(active.ended) !== undefined) {
-			this.#out.stalled.set(false);
-			return;
-		}
-
-		const frame = effect.get(this.#out.frame);
-		if (!frame) {
-			this.#out.stalled.set(true);
-			return;
-		}
-
-		this.#out.stalled.set(false);
+		const enabled = effect.get(this.in.enabled);
+		const active = enabled && effect.get(this.#active);
+		const ended = !!active && effect.get(active.ended) !== undefined;
+		const state = videoBuffering(enabled, ended, enabled && !ended && !!effect.get(this.#out.frame));
+		this.#out.stalled.set(state === "waiting");
+		if (state !== "watching") return;
 		effect.timer(() => {
 			this.#out.stalled.set(true);
 		}, BUFFERING);

@@ -4,6 +4,7 @@ import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from
 import type { Broadcast } from "../broadcast.ts";
 import { SupportProbe } from "../support-probe.ts";
 import { decoderConfigKey } from "./config.ts";
+import { choose } from "./selection.ts";
 import { supported } from "./supported.ts";
 
 /** What the viewer wants from the audio rendition. */
@@ -103,54 +104,14 @@ export class Source {
 	#runSelected(effect: Effect): void {
 		const target = effect.get(this.in.target);
 
-		// A disabled rendition has no frames coming, so it is never selected, even by name.
-		const available = Object.fromEntries(
-			Object.entries(effect.get(this.#out.available)).filter(([, config]) => config.enabled !== false),
-		);
-
-		const track =
-			target?.name !== undefined && Object.hasOwn(available, target.name)
-				? target.name
-				: this.#select(available, target?.lang);
+		const available = effect.get(this.#out.available);
+		const track = choose(available, target, globalThis.navigator?.languages ?? []);
 		if (track === undefined) return;
 
 		const config = available[track];
 		effect.set(this.#out.track, track);
 		effect.set(this.#out.config, config);
 		effect.set(this.#out.jitter, config.jitter !== undefined ? Duration.millis(config.jitter) : undefined);
-	}
-
-	#select(renditions: Record<string, Catalog.AudioConfig>, lang?: string): string | undefined {
-		const entries = Object.entries(renditions);
-		const byLanguage = new Map<string | undefined, string>();
-		// Raw and CTS time frames by the transport alone, so they are picked only when nothing else fits.
-		for (const kind of ["legacy", "loc", "cmaf", "raw", "cts"]) {
-			for (const [name, config] of entries) {
-				if (config.container.kind !== kind) continue;
-				const language = config.lang?.toLowerCase();
-				if (!byLanguage.has(language)) byLanguage.set(language, name);
-			}
-		}
-
-		const requested = lang === undefined ? undefined : byLanguage.get(lang.toLowerCase());
-		if (requested !== undefined) return requested;
-
-		for (const preferred of globalThis.navigator?.languages ?? []) {
-			// RFC 4647 lookup tries the exact tag, then strips trailing subtags including any
-			// extension singleton left at the end.
-			let tag = preferred.toLowerCase();
-			while (tag) {
-				const match = byLanguage.get(tag);
-				if (match !== undefined) return match;
-				for (const [language, name] of byLanguage) {
-					if (language?.startsWith(`${tag}-`)) return name;
-				}
-				const shorter = tag.replace(/(?:-[a-z0-9])?-[^-]+$/, "");
-				if (shorter === tag) break;
-				tag = shorter;
-			}
-		}
-		return byLanguage.values().next().value;
 	}
 
 	/** Stop and release everything this holds. */

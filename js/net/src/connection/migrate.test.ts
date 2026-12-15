@@ -286,7 +286,7 @@ test("a redirect moves the pool key while the handle keeps its origin", async ()
 	}
 });
 
-// Replays RedialsALiveRelay in js/watch/verify/Failover.tla under FailoverRedirect.cfg: once the relay
+// Replays RedialsALiveRelay in js/watch/src/failover.test.ts: once the relay
 // a redirect named dies, one failed dial to it drops the redirect and the redial returns to the
 // configured URL, which still answers.
 test("a redirected connection falls back to the configured URL once its target dies", async () => {

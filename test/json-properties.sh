@@ -13,3 +13,7 @@ just rs test -p moq-json --lib -E 'test(snapshot_codec_property) | test(window_c
 bun test ./js/json/src/snapshot/properties.test.ts ./js/json/src/window/properties.test.ts
 bun check --no-script -p js/json/bench/tsconfig.json
 bun js/json/bench/codec.ts
+
+# Reuse Nightly's replayable seed and installed Bun workspace for signal schedules.
+echo "Signal properties: MOQ_SIGNALS_SEED=$MOQ_JSON_SEED"
+MOQ_SIGNALS_SEED=$MOQ_JSON_SEED bun test ./js/signals/src/properties.test.ts
