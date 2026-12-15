@@ -11293,7 +11293,12 @@ async fn scope_exact_publishes_and_serves_only_its_paths() {
 	let source = broadcast::Info::new().produce();
 	request.serve(&source);
 	through.await.expect("resolves");
-	let err = consumer.request("t/room/private", None).await.err().unwrap();
+	// Bounded, so a claim that wrongly takes the request fails here rather than waiting forever.
+	let err = kio::clock::timeout(Duration::from_secs(1), consumer.request("t/room/private", None))
+		.await
+		.expect("answered at once")
+		.err()
+		.unwrap();
 	assert!(matches!(err, Error::Stream(crate::StreamError::Unroutable)), "{err:?}");
 	assert!(claim.poll_requested(&kio::Waiter::noop()).is_pending());
 
