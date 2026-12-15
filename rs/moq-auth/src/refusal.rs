@@ -31,6 +31,7 @@ impl std::fmt::Display for Reason {
 	}
 }
 
+#[cfg(feature = "client")]
 impl Reason {
 	/// The reason a lease ends with when a re-check answers this refusal.
 	pub(crate) fn lease(self) -> crate::lease::Reason {
