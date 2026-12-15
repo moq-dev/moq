@@ -21684,6 +21684,10 @@ rec {
             packageId = "tempfile";
           }
           {
+            name = "test-env";
+            packageId = "test-env";
+          }
+          {
             name = "tokio";
             packageId = "tokio";
             features = [ "test-util" ];
@@ -22029,6 +22033,11 @@ rec {
             target = { target, features }: ("linux" == target."os" or null);
           }
           {
+            name = "kla";
+            packageId = "kla";
+            target = { target, features }: ("linux" == target."os" or null);
+          }
+          {
             name = "kuic-sock";
             packageId = "kuic-sock";
             target = { target, features }: ("linux" == target."os" or null);
@@ -22114,6 +22123,10 @@ rec {
             name = "tempfile";
             packageId = "tempfile";
             target = { target, features }: ("linux" == target."os" or null);
+          }
+          {
+            name = "test-env";
+            packageId = "test-env";
           }
           {
             name = "thiserror";
@@ -50092,6 +50105,12 @@ rec {
         libName = "test_env";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "kla";
+            packageId = "kla";
+          }
         ];
         devDependencies = [
           {

@@ -4887,6 +4887,7 @@ dependencies = [
  "socket2 0.6.5",
  "swole",
  "tempfile",
+ "test-env",
  "thiserror 2.0.21",
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
@@ -4940,6 +4941,7 @@ dependencies = [
  "http",
  "io-uring",
  "kio",
+ "kla",
  "kongest",
  "kuic",
  "kuic-sock",
@@ -4961,6 +4963,7 @@ dependencies = [
  "slab",
  "swole",
  "tempfile",
+ "test-env",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -8467,6 +8470,7 @@ dependencies = [
 name = "test-env"
 version = "0.0.1"
 dependencies = [
+ "kla",
  "workspace-hack",
 ]
 

@@ -271,6 +271,9 @@ fn materialize_bind(listen: &mut crate::listen::Config) -> Result<SocketAddr> {
 }
 
 #[cfg(test)]
+mod invariants;
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 
@@ -480,6 +483,9 @@ fn join(threads: Vec<(u16, std::thread::JoinHandle<()>)>) {
 struct Shared {
 	shutdown: AtomicBool,
 	notify: tokio::sync::Notify,
+	/// Let the schedule checker interleave a cancel on either side of the load.
+	#[cfg(test)]
+	split_polls: bool,
 }
 
 impl Shared {
@@ -494,12 +500,19 @@ impl Shared {
 	/// Resolve once [`cancel`](Self::cancel) has run, whenever that was.
 	async fn stopped(&self) {
 		loop {
-			// Subscribe before reading the flag: a cancel between a false load
-			// and `notified()` would call `notify_waiters` with no waiter and
-			// this future would sleep through an already-true shutdown.
+			// Notified observes notify_waiters from creation, even before
+			// its first poll. Reading the flag first would open a gap.
 			let notified = self.notify.notified();
+			#[cfg(test)]
+			if self.split_polls {
+				tokio::task::yield_now().await;
+			}
 			if self.shutdown.load(Ordering::SeqCst) {
 				return;
+			}
+			#[cfg(test)]
+			if self.split_polls {
+				tokio::task::yield_now().await;
 			}
 			notified.await;
 		}

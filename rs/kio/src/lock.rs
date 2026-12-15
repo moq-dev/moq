@@ -33,13 +33,7 @@ pub struct Lock<T> {
 	site: order::Site,
 }
 
-// SAFETY: Mutex<T> is Send + Sync when T: Send, so this is
-// exactly Arc<Mutex<T>>'s derived bound. Stopping here keeps recursive channel
-// graphs from expanding the same Arc/Mutex proof at every level.
-unsafe impl<T: Send> Send for Lock<T> {}
-
-// SAFETY: Arc<Mutex<T>> has the same T: Send bound for Sync.
-unsafe impl<T: Send> Sync for Lock<T> {}
+crate::channel::handle_traits!(Lock { inner, site });
 
 impl<T> Lock<T> {
 	/// Wrap a value.

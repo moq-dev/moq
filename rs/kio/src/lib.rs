@@ -212,3 +212,6 @@ impl Default for Counts {
 		}
 	}
 }
+
+#[cfg(test)]
+mod invariants;

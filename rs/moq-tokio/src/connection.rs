@@ -1959,6 +1959,7 @@ fn terminal(state: &State) -> Error {
 
 #[cfg(test)]
 mod tests {
+	mod invariants;
 	use super::*;
 	use moq_net::frame::Frame;
 	use url::Url;

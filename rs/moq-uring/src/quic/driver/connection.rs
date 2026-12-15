@@ -177,6 +177,7 @@ impl Inner {
 	/// every handle parked in it; they then report `err`, which wins.
 	pub(crate) fn fail(&self, err: Error) {
 		let reason = err.to_string();
+		let _hold = kio::hold();
 		self.state.borrow_mut().kill(err);
 		self.conn
 			.borrow_mut()
@@ -817,6 +818,7 @@ impl Driver {
 			&& !conn.owes_close()
 		{
 			drop(conn);
+			let _hold = kio::hold();
 			self.shared.state.borrow_mut().publish(reason.into());
 		}
 	}
@@ -831,6 +833,7 @@ impl Driver {
 	fn publish_close(&mut self) {
 		let reason = self.shared.conn.borrow().error().cloned();
 		if let Some(reason) = reason {
+			let _hold = kio::hold();
 			self.shared.state.borrow_mut().publish(reason.into());
 		}
 	}
@@ -943,6 +946,9 @@ pub(crate) fn record(wire: &moq_net::transport::Wire, stats: &kuic::connection::
 	wire.set_credit_held(held.readers, held.evicted);
 	wire.set_congestion_blocked(stats.path.cwnd_blocked, stats.path.pacing_blocked);
 }
+
+#[cfg(test)]
+mod invariants;
 
 #[cfg(test)]
 mod tests {

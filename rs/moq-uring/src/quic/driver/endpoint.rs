@@ -173,6 +173,7 @@ impl Endpoint {
 		if let Some(conn) = accepting.queue.pop_front() {
 			return Poll::Ready(Ok(conn));
 		}
+		self.inner.owner.on_stop(waiter);
 		waiter.register(&mut self.inner.accept_waiters.borrow_mut());
 		Poll::Pending
 	}
@@ -442,7 +443,8 @@ impl Inner {
 				let accepting = accepting.as_mut().expect("accepted without a server config");
 				accepting.queue.push_back(conn);
 			}
-			inner.accept_waiters.borrow_mut().wake();
+			let mut waiters = inner.accept_waiters.borrow_mut().take();
+			waiters.wake();
 		});
 
 		Some(key)
@@ -542,7 +544,8 @@ impl Inner {
 		for conn in conns {
 			conn.fail(err.clone());
 		}
-		self.accept_waiters.borrow_mut().wake();
+		let mut waiters = self.accept_waiters.borrow_mut().take();
+		waiters.wake();
 	}
 }
 

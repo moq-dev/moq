@@ -753,3 +753,5 @@ fn only_an_mtu_probe_may_be_too_large_quietly() {
 		})
 		.expect("worker");
 }
+
+mod invariants;

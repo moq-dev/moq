@@ -198,7 +198,7 @@ impl Worker {
 				metrics,
 				bgids: RefCell::default(),
 				failed: std::cell::Cell::new(None),
-				stopped: std::cell::Cell::new(false),
+				running: RefCell::new(Some(kio::WaiterList::new())),
 				spill: RefCell::new(std::collections::VecDeque::new()),
 				#[cfg(test)]
 				enter_faults: RefCell::default(),
@@ -468,43 +468,20 @@ impl Worker {
 
 	/// Route one completion to its operation.
 	fn dispatch(&mut self, cqe: Cqe) {
-		let key = cqe.user_data as usize;
-
-		// Terminal completions take their op out of the slab, releasing what
-		// the kernel is now done with. A multishot receive with `more` set
-		// stays armed, so only its socket is borrowed. The kernel posts
-		// nothing for a key after its terminal CQE, so reusing the slot for
-		// an op armed during dispatch is sound.
-		enum Route {
-			Live(Rc<udp::SockShared>),
-			Done(Op),
-		}
-
-		let route = {
-			let mut ops = self.shared.ops.borrow_mut();
-			let Some(op) = ops.get(key) else {
-				tracing::error!(key, "completion for an unknown operation");
-				return;
-			};
-			let terminal = match op {
-				Op::Recv { .. } => cqe.result < 0 || !io_uring::cqueue::more(cqe.flags),
-				_ => true,
-			};
-			if terminal {
-				Route::Done(ops.remove(key))
-			} else {
-				match op {
-					Op::Recv { sock, .. } => Route::Live(sock.clone()),
-					_ => unreachable!("only receives are non-terminal"),
-				}
-			}
+		let route = Route::take(&mut self.shared.ops.borrow_mut(), cqe);
+		let Some(route) = route else {
+			tracing::error!(key = cqe.user_data, "completion for an unknown operation");
+			return;
 		};
 
 		match route {
 			Route::Live(sock) => udp::on_recv(&self.shared, &sock, None, cqe, false),
 			Route::Done(Op::Recv { sock, one }) => udp::on_recv(&self.shared, &sock, one, cqe, true),
 			Route::Done(Op::Send(op)) => udp::on_send(op, cqe),
-			Route::Done(Op::FutexWait) => self.futex_armed = false,
+			Route::Done(Op::FutexWait { word }) => {
+				debug_assert!(std::sync::Arc::ptr_eq(&word, &self.shared.unpark));
+				self.futex_armed = false;
+			}
 			Route::Done(Op::Cancel) => {}
 		}
 	}
@@ -513,11 +490,7 @@ impl Worker {
 	/// remote wake, unless a wake already arrived.
 	fn maybe_park(&mut self) -> Result<(), Error> {
 		let unpark = self.shared.unpark.clone();
-		if unpark
-			.word
-			.compare_exchange(RUNNING, PARKED, Ordering::AcqRel, Ordering::Acquire)
-			.is_err()
-		{
+		if !unpark.try_park() {
 			// Notified: consume it and poll again instead of parking.
 			unpark.word.store(RUNNING, Ordering::Release);
 			return Ok(());
@@ -541,7 +514,7 @@ impl Worker {
 		// and if the store lands before this submission the wait completes
 		// immediately with EAGAIN. Either way there is a CQE to wake us.
 		if !self.futex_armed {
-			let key = self.shared.insert(Op::FutexWait);
+			let key = self.shared.insert(Op::FutexWait { word: unpark.clone() });
 			let entry = opcode::FutexWait::new(
 				unpark.word.as_ptr(),
 				PARKED as u64,
@@ -599,6 +572,26 @@ impl Worker {
 	}
 }
 
+/// Release the slab borrow before dispatch, which can submit new operations.
+pub(crate) enum Route {
+	Live(Rc<udp::SockShared>),
+	Done(Op),
+}
+
+impl Route {
+	/// Only a terminal CQE retires the key. A cancel has its own key and
+	/// cannot release its target, even if its completion arrives first.
+	pub(crate) fn take(ops: &mut slab::Slab<Op>, cqe: Cqe) -> Option<Self> {
+		let key = cqe.user_data as usize;
+		if let Op::Recv { sock, .. } = ops.get(key)?
+			&& io_uring::cqueue::more(cqe.flags)
+		{
+			return Some(Self::Live(sock.clone()));
+		}
+		Some(Self::Done(ops.remove(key)))
+	}
+}
+
 /// A running turn: the worker's queue is the ambient clock and holds the
 /// current instant until this drops.
 struct Turn {
@@ -626,7 +619,11 @@ impl Drop for Worker {
 	fn drop(&mut self) {
 		// Handles may outlive us; everything they try from here on fails
 		// instead of pending on a loop that will never run again.
-		self.shared.stopped.set(true);
+		// Deliver wakes only once no callback can interrupt cancellation or
+		// observe a half-dropped task set.
+		let _hold = kio::hold();
+		let mut waiting = self.shared.running.take().expect("one worker");
+		waiting.wake();
 		// One deadline bounds cancellation staging and draining together. It is
 		// on the host's time, so it passes even on a manual clock.
 		let deadline = self.shared.clock.host_now().saturating_add(TEARDOWN_TIMEOUT);
@@ -640,7 +637,7 @@ impl Drop for Worker {
 			.ops
 			.borrow()
 			.iter()
-			.filter_map(|(key, op)| matches!(op, Op::Recv { .. } | Op::FutexWait).then_some(key as u64))
+			.filter_map(|(key, op)| matches!(op, Op::Recv { .. } | Op::FutexWait { .. }).then_some(key as u64))
 			.collect();
 		let mut cancellation_failed = false;
 		for key in cancel {
@@ -700,7 +697,7 @@ impl Handle {
 	/// If the worker has already been dropped the future is dropped instead of
 	/// running, like a task spawned on a shut-down runtime.
 	pub fn spawn(&self, future: impl Future<Output = ()> + 'static) {
-		if self.shared.stopped.get() {
+		if self.shared.stopped() {
 			return;
 		}
 		let mut future = Box::pin(future);
@@ -726,7 +723,7 @@ impl Handle {
 	/// group ([`kuic_sock::shard::Socket`]) brings its slot along, so the
 	/// connection ids issued through it steer back to this socket.
 	pub fn udp(&self, socket: impl Into<udp::Bound>, config: udp::Config) -> Result<udp::Socket, Error> {
-		if self.shared.stopped.get() {
+		if self.shared.stopped() {
 			return Err(Shared::gone_error().into());
 		}
 		udp::Socket::bind(&self.shared, socket.into(), config)
@@ -753,6 +750,16 @@ pub(crate) struct Owner {
 }
 
 impl Owner {
+	/// Test a pool or completion without submitting anything to the kernel.
+	#[cfg(test)]
+	pub(crate) fn detached() -> Self {
+		Self {
+			shared: Weak::new(),
+			deadlines: kio::clock::Deadlines::new(Instant::ZERO),
+			metrics: Default::default(),
+		}
+	}
+
 	pub(crate) fn new(shared: &Rc<Shared>) -> Self {
 		Self {
 			shared: Rc::downgrade(shared),
@@ -786,7 +793,14 @@ impl Owner {
 	/// A strong handle, or `None` once the worker is dropped or torn down.
 	pub fn handle(&self) -> Option<Handle> {
 		let shared = self.shared.upgrade()?;
-		(!shared.stopped.get()).then_some(Handle { shared })
+		(!shared.stopped()).then_some(Handle { shared })
+	}
+
+	/// Register alongside the I/O wait, after checking the owner is live.
+	/// Both actions run on the worker thread, with no intervening yield.
+	pub fn on_stop(&self, waiter: &kio::Waiter) {
+		let shared = self.shared.upgrade().expect("live worker");
+		waiter.register(shared.running.borrow_mut().as_mut().expect("running worker"));
 	}
 
 	/// Run a `!Send` future on the worker, or drop it if the worker is gone.
@@ -888,6 +902,9 @@ fn retry_teardown_submit(interruptions: &mut usize, err: std::io::Error) -> std:
 }
 
 #[cfg(test)]
+mod invariants;
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 
@@ -981,7 +998,7 @@ mod tests {
 		let unpark = worker.shared.unpark.clone();
 		unpark.word.store(PARKED, Ordering::Release);
 		unpark.unpark();
-		let key = worker.shared.insert(Op::FutexWait);
+		let key = worker.shared.insert(Op::FutexWait { word: unpark.clone() });
 		let entry = opcode::FutexWait::new(
 			unpark.word.as_ptr(),
 			PARKED as u64,

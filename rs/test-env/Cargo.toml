@@ -11,5 +11,8 @@ rust-version.workspace = true
 
 publish = false
 
+[dependencies]
+kla = { workspace = true }
+
 [dev-dependencies]
 workspace-hack = { path = "../workspace-hack" }

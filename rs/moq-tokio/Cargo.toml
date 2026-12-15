@@ -125,6 +125,7 @@ serde_json = { workspace = true }
 socket2 = { workspace = true, features = ["all"] }
 swole = { workspace = true }
 tempfile = { workspace = true }
+test-env = { path = "../test-env" }
 # test-util adds tokio::time::pause/auto-advance for the time-dependent tests.
 tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls = { workspace = true }

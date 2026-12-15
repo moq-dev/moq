@@ -1027,7 +1027,10 @@ where
 				return;
 			}
 			join.output = Some(output);
-			if let Some(joiner) = join.joiner.take() {
+			// A joiner may poll or drop its handle inline.
+			let joiner = join.joiner.take();
+			drop(join);
+			if let Some(joiner) = joiner {
 				joiner.wake();
 			}
 		};
@@ -1089,6 +1092,9 @@ impl<T> Drop for Cancel<T> {
 		}
 	}
 }
+
+#[cfg(test)]
+mod invariants;
 
 #[cfg(test)]
 mod tests {

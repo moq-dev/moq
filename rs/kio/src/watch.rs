@@ -2,10 +2,6 @@ use std::{fmt, task::Poll};
 
 use crate::{Consumer, Ref, Waiter};
 
-/// No version [`Watch::judged`] can match: odd, so never an open one, and a closed one
-/// only after 2^63 publishes.
-const UNJUDGED: u64 = u64::MAX;
-
 /// A [`Consumer`] that remembers the version its predicate was last pending at, so a
 /// re-poll the channel hasn't changed since skips the predicate and the value lock.
 ///
@@ -26,17 +22,14 @@ const UNJUDGED: u64 = u64::MAX;
 /// clones the consumer and starts it unjudged.
 pub struct Watch<T> {
 	consumer: Consumer<T>,
-	/// The version `f` last returned [`Poll::Pending`] at, or [`UNJUDGED`].
-	judged: u64,
+	/// The version `f` last returned [`Poll::Pending`] at.
+	judged: Option<u64>,
 }
 
 impl<T> Watch<T> {
 	/// Watch `consumer`, judging the predicate on the first poll.
 	pub fn new(consumer: Consumer<T>) -> Self {
-		Self {
-			consumer,
-			judged: UNJUDGED,
-		}
+		Self { consumer, judged: None }
 	}
 
 	/// Poll the shared state with a closure, as [`Consumer::poll`] does, unless nothing
@@ -69,7 +62,7 @@ impl<T> Watch<T> {
 	/// Forget the version the predicate was pending at, so the next poll judges it. Call it
 	/// whenever caller state the predicate reads moves before it returned ready.
 	pub fn reset(&mut self) {
-		self.judged = UNJUDGED;
+		self.judged = None;
 	}
 
 	/// The consumer being watched, for reads and polls of other predicates.

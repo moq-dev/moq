@@ -61,12 +61,14 @@ bytes = { workspace = true }
 moq-net = { path = "../moq-net" }
 pem = { workspace = true }
 swole = { workspace = true }
+test-env = { path = "../test-env" }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 workspace-hack = { path = "../workspace-hack" }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 io-uring = { workspace = true }
+kla = { workspace = true }
 # The control-message fuzz target's input format, which its tests replay.
 kuic-sock = { path = "../kuic-sock", features = ["_fuzz"] }
 libc = { workspace = true }

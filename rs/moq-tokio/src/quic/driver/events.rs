@@ -161,6 +161,9 @@ impl Drop for Receiver {
 }
 
 #[cfg(test)]
+mod invariants;
+
+#[cfg(test)]
 mod tests {
 	use std::sync::atomic::{AtomicUsize, Ordering};
 
