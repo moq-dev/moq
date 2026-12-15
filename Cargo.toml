@@ -52,15 +52,8 @@ default-members = [
 resolver = "2"
 
 [workspace.package]
-# Floor for the library surface: usage-rs 7.1 (via moq-tokio) needs 1.91. This is
-# what consumers of moq-net / hang / moq-tokio / etc. see. moq-relay overrides
-# it to 1.95 (sysinfo 0.39), and moq-cli does too because it depends on that
-# library. Those crates are applications; the point of the per-crate override
-# is to keep the bump off the libraries others actually build on. The nix flake
-# / rust-toolchain.toml pin the build toolchain to a fixed version rather than
-# latest stable, which keeps the relay's ceiling from creeping up unnoticed.
-# That pin sits above every MSRV here; rust-toolchain.toml says why.
-rust-version = "1.91"
+# Minimum for all crates. rust-toolchain.toml explains the newer build toolchain.
+rust-version = "1.96"
 
 [workspace.lints.clippy]
 # Every suppression says why, so the next lint audit can judge it.

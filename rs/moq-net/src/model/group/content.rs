@@ -149,17 +149,9 @@ impl Content {
 	/// Release a dropped frame's `charge`, and the row at `key` if `owns` finds the row is
 	/// that frame's rather than a successor's.
 	pub(in crate::model) fn forget_frame(&self, key: Key, owns: impl FnOnce(&frame::SharedWeak) -> bool, charge: u64) {
-		let mut total = self.frame_charge.load(Ordering::Relaxed);
-		loop {
-			let left = total.checked_sub(charge).expect("canonical frame charge underflow");
-			match self
-				.frame_charge
-				.compare_exchange_weak(total, left, Ordering::Relaxed, Ordering::Relaxed)
-			{
-				Ok(_) => break,
-				Err(actual) => total = actual,
-			}
-		}
+		self.frame_charge
+			.try_update(Ordering::Relaxed, Ordering::Relaxed, |total| total.checked_sub(charge))
+			.expect("canonical frame charge underflow");
 		let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
 		if state.get(&key).is_some_and(|row| owns(&row.content)) {
 			remove(&mut state, &key, &self.bill);

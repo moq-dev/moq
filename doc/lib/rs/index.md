@@ -5,8 +5,11 @@ description: The reference implementation, as a set of crates on crates.io
 
 # Rust
 
-The reference implementation. Find published crates on
+The Rust crates are the reference implementation of MoQ. Find published crates on
 [crates.io](https://crates.io/search?q=moq) and their API docs on docs.rs.
+
+Building the crates requires Rust 1.96 or later. For release builds on macOS,
+use Rust 1.98 or later so macOS 27 can load stripped libraries reliably.
 
 Start with [moq-net](/lib/rs/moq-net) and `moq-tokio` for a connection,
 then add [hang](/lib/rs/hang) for media. To run a tool without embedding it,

@@ -2201,16 +2201,10 @@ impl Retained {
 			if add == 0 {
 				return true;
 			}
-			let mut held = used.load(Ordering::Relaxed);
-			loop {
-				let Some(sum) = held.checked_add(add).filter(|&sum| sum <= max) else {
-					return false;
-				};
-				match used.compare_exchange_weak(held, sum, Ordering::Relaxed, Ordering::Relaxed) {
-					Ok(_) => return true,
-					Err(actual) => held = actual,
-				}
-			}
+			used.try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+				held.checked_add(add).filter(|&sum| sum <= max)
+			})
+			.is_ok()
 		};
 		ensure!(
 			reserve(&self.staging.bytes, bytes, STAGING_BYTES_MAX),

@@ -450,14 +450,9 @@ impl Budget {
 	/// Take `size` bytes of the budget, or `None` if that is more than remains.
 	pub(super) fn reserve(&self, size: usize) -> Option<Reservation> {
 		let remaining = &self.0.0;
-		let mut left = remaining.load(Ordering::Relaxed);
-		loop {
-			let rest = left.checked_sub(size)?;
-			match remaining.compare_exchange_weak(left, rest, Ordering::Relaxed, Ordering::Relaxed) {
-				Ok(_) => break,
-				Err(actual) => left = actual,
-			}
-		}
+		remaining
+			.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(size))
+			.ok()?;
 		Some(Reservation {
 			budget: self.clone(),
 			size,

@@ -199,19 +199,11 @@ impl Shared<dyn ErasedSession> {
 	/// half the `connection` window.
 	fn reserve(&self, charge: u64, connection: u64) -> bool {
 		let cap = connection / 2;
-		let mut paused = self.paused.load(Ordering::Acquire);
-		loop {
-			let Some(total) = paused.checked_add(charge).filter(|total| *total <= cap) else {
-				return false;
-			};
-			match self
-				.paused
-				.compare_exchange_weak(paused, total, Ordering::AcqRel, Ordering::Acquire)
-			{
-				Ok(_) => return true,
-				Err(actual) => paused = actual,
-			}
-		}
+		self.paused
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |paused| {
+				paused.checked_add(charge).filter(|total| *total <= cap)
+			})
+			.is_ok()
 	}
 }
 
