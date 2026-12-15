@@ -2278,13 +2278,13 @@ export class Producer implements Table {
 		});
 		if (filed.length === 0) throw new Error("prefix is outside the origin scope");
 		const filings = filed.map(({ at }) => at);
+		const byPath = new Map(filed.map((filing) => [filing.at, filing]));
 		server.onReject = (path, err) => {
 			// Exact paths nest, and a request resolves through the deepest filing covering it.
-			let place: (typeof filed)[number] | undefined;
-			for (const filing of filed) {
-				if (Path.hasPrefix(filing.at, path) && (!place || filing.below > place.below)) place = filing;
+			for (const prefix of coveringPrefixes(path)) {
+				const place = byPath.get(prefix);
+				if (place) return this.#state.refuse(path, place.entry, err);
 			}
-			if (place) this.#state.refuse(path, place.entry, err);
 		};
 		const refresh = () => {
 			this.#state.rebuildOriginated();
