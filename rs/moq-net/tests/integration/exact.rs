@@ -119,6 +119,15 @@ async fn read(origin: &origin::Producer, path: &str) -> Result<String, moq_net::
 		.unwrap_or_else(|_| panic!("reading {path} hung"))
 }
 
+/// As [`read`], without the limit: the caller bounds it.
+async fn read_quietly(origin: &origin::Producer, path: &str) -> Result<String, moq_net::Error> {
+	let broadcast = origin.consume().request(path, None).await?;
+	let mut subscription = broadcast.track("video")?.subscribe(None).await?;
+	let mut group = subscription.recv_group().await?.ok_or(moq_net::Error::Closed)?;
+	let frame = group.read_frame().await?.ok_or(moq_net::Error::Closed)?;
+	Ok(String::from_utf8(frame.payload.to_vec()).unwrap())
+}
+
 /// The source answers its peer through a handle limited to exact `room`.
 async fn published(version: &str) {
 	let version: Version = version.parse().unwrap();
@@ -322,6 +331,50 @@ async fn relayed(first: &str, second: &str) {
 		let read = read(&viewer, path).await;
 		assert!(read.is_err(), "{first} then {second}: {path} read {read:?}");
 	}
+}
+
+/// A relay takes what its source announces through a subscribe handle limited to exact `room`,
+/// and the viewer lists and reads `room` through it, nothing else, on every pair of versions. A
+/// broadcast a peer announces through such a handle serves only its own path, so a lite-07 viewer
+/// is told it, as one published on the relay itself.
+#[kio::test]
+async fn a_broadcast_taken_through_an_exact_handle_is_relayed_on_every_version() {
+	let versions = [
+		"moq-lite-05",
+		"moq-lite-06",
+		"moq-lite-07",
+		"moq-transport-18",
+		"moq-transport-22",
+		"moq-transport-23",
+	];
+	let run = async {
+		for first in versions {
+			for second in versions {
+				let (first, second): (Version, Version) = (first.parse().unwrap(), second.parse().unwrap());
+				let case = format!("{first} then {second}");
+				let (source, relay, viewer) = (produce_origin(1), produce_origin(2), produce_origin(3));
+				let _published: Vec<_> = PUBLISHED.into_iter().map(|path| publish(&source, path)).collect();
+				let exact = relay.scope_exact("", &room()).unwrap();
+				let _inbound = link(first, source.consume(), &exact).await;
+				let _outbound = link(second, relay.consume(), &viewer).await;
+				kio::clock::sleep(Duration::from_millis(500)).await;
+
+				let mut routes = viewer.consume().routes();
+				assert_eq!(listed(&mut routes).await, ["room"], "{case}");
+				assert_eq!(watch(&viewer, "room").await, "room", "{case}");
+				// Not served, whether refused or, where a lite-07 viewer was told `room` as a claim
+				// covering its subtree, as on main for any broadcast, left waiting.
+				for path in ["room/private", "room2"] {
+					let read = kio::clock::timeout(Duration::from_secs(5), read_quietly(&viewer, path)).await;
+					if read.is_err() {
+						eprintln!("{case}: {path} waits");
+					}
+					assert!(!matches!(read, Ok(Ok(_))), "{case}: {path} read {read:?}");
+				}
+			}
+		}
+	};
+	kio::clock::timeout(TEST_TIMEOUT, run).await.expect("timed out");
 }
 
 /// The source answers its peer through an exact mount of `room` at `view`: the peer reads `room`

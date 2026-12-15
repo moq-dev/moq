@@ -225,9 +225,9 @@ that handle, not to the wire: a session through it still asks its peer about,
 and grants, the prefixes naming those paths, and the handle drops whatever else
 lies beneath them. Where a claim through the handle is announced is in the API docs
 ([`scope_exact`](https://docs.rs/moq-net/latest/moq_net/origin/struct.Producer.html#method.scope_exact),
-and `scopeExact` in `@moq/net`). For now a moq-lite-07 peer is not told such a
-claim at all: it would read the claim as serving every path beneath, and the
-claim cannot carry the limit yet.
+and `scopeExact` in `@moq/net`). For now a moq-lite-07 peer is not told a claim
+made through the handle: it would read the claim as serving every path beneath,
+and the claim cannot carry the limit yet. The API docs list what is still told.
 A broadcast published through the handle likewise leaves the paths beneath it
 to a broader claim, on that origin and for its moq-lite-06 and moq-transport
 peers. A moq-lite-07 peer is shown the broadcast as a route covering them and

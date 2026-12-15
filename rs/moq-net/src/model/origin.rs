@@ -2050,10 +2050,11 @@ struct Horizon {
 	max_hops: Option<NonZeroUsize>,
 	/// Which origin nodes' routes this reader sees ([`Consumer::with_node`]).
 	node: NodeFilter,
-	/// Hide the claims of a producer limited to exact paths ([`Producer::scope_exact`]): the
+	/// Hide the filings of a claim made through a handle limited to exact paths
+	/// ([`Producer::scope_exact`]) that serve only their own path ([`RouteEntry::alone`]): the
 	/// lite-07 route layer this reader feeds cannot carry that limit, so it would tell a peer
-	/// paths beneath them the claim does not serve. A broadcast serves only its own path
-	/// anyway, so it stays.
+	/// paths beneath them the filing does not serve. A route announced at its own exact path,
+	/// as a peer's broadcast through such a handle is, stays: it is told as a broadcast is.
 	whole: bool,
 }
 
@@ -2094,7 +2095,7 @@ impl Horizon {
 			&& entry.visible_to(self.exclude)
 			&& self.max_hops.is_none_or(|max| entry.hops.len() < max.get())
 			&& self.node.admits(entry.node)
-			&& !(self.whole && !entry.exact.is_whole() && entry.source.is_none())
+			&& !(self.whole && entry.alone && entry.source.is_none())
 	}
 
 	/// Whether routes arriving on `link` may be observed through this horizon.
@@ -3644,10 +3645,13 @@ impl Producer {
 	/// served. A covering listing rooted at or above `room` shows the claim; one rooted at
 	/// `room/a`, which the reader may not ask for, shows nothing either.
 	///
-	/// A moq-lite-07 peer is not told a claim through the result for now: it would read the
-	/// claim as serving every path beneath the exact paths, and the claim cannot carry the
-	/// limit yet. Its moq-lite-06 and moq-transport peers are, and a broadcast through the
-	/// result is told on every version.
+	/// A moq-lite-07 peer is not told a claim made through the result for now, nor where what a
+	/// moq-lite-06 or moq-transport peer announces through it is filed beneath its own prefix: it
+	/// would read the claim as serving every path beneath, and the claim cannot carry the limit
+	/// yet. Its moq-lite-06 and moq-transport peers are. A broadcast published through the
+	/// result, and what a peer announces through it at one of its exact paths, are told on every
+	/// version, as a broadcast is. A claim a moq-lite-07 peer sends through the result is still
+	/// passed on to other moq-lite-07 peers wherever it is filed, also beneath its own prefix.
 	pub fn scope_exact(&self, root: impl TryInto<Path, Error: Into<Error>>, paths: &[Path]) -> Result<Producer, Error> {
 		let (root, scope) = scope_exact(&self.root, &self.scope, root, paths)?;
 		Ok(Producer {

@@ -861,7 +861,7 @@ fn a_claim_through_exact_paths_is_not_told_on_lite07() {
 			origin.route_node();
 		}
 		let exact = origin.scope_exact("", &[path("room"), path("room/a/b")]).unwrap();
-		let _claim = exact.announce("room", origin::RouteInfo::new()).unwrap();
+		let _claim = exact.claim("room", origin::RouteOptions::default()).unwrap();
 		origin.route_node();
 		for prefix in ["", "room", "room/a", "room/a/b", "room/b"] {
 			assert!(
@@ -870,6 +870,27 @@ fn a_claim_through_exact_paths_is_not_told_on_lite07() {
 			);
 		}
 		let _room = exact.route("room", origin::RouteOptions::default()).unwrap();
+		origin.route_node();
+		assert_eq!(
+			presented(origin.consume(), ""),
+			[("room".to_string(), 0)],
+			"early {early}"
+		);
+	}
+}
+
+/// A route announced at its own exact path through such a handle, as a peer's broadcast relayed
+/// through it is, is told to a lite-07 peer as a broadcast is: only claims made through it are held
+/// back.
+#[test]
+fn an_announcement_at_its_exact_path_is_told_on_lite07() {
+	for early in [false, true] {
+		let origin = Hop::new(1).unwrap().produce();
+		if early {
+			origin.route_node();
+		}
+		let exact = origin.scope_exact("", &[path("room"), path("room/a/b")]).unwrap();
+		let _room = exact.announce("room", origin::RouteInfo::new()).unwrap();
 		origin.route_node();
 		assert_eq!(
 			presented(origin.consume(), ""),
