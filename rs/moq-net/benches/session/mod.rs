@@ -509,9 +509,17 @@ impl Drop for Pair {
 	}
 }
 
+/// Cached once in setup so no measured call reads the environment (`getenv` scans host env).
+static SESSION_EXPIRY_ONLY: std::sync::LazyLock<bool> =
+	std::sync::LazyLock::new(|| std::env::var_os("SESSION_EXPIRY_ONLY").is_some());
+
+pub(crate) fn expiry_only() -> bool {
+	*SESSION_EXPIRY_ONLY
+}
+
 fn make_origin(id: u64, capacity: Option<u64>, proxy: bool) -> (origin::Producer, cache::Pool) {
 	let mut config = origin::Config::new(std::num::NonZeroU64::new(id).unwrap());
-	let profiling = std::env::var_os("SESSION_EXPIRY_ONLY").is_some();
+	let profiling = expiry_only();
 	let pool = cache::Pool::new(if capacity.is_none() || profiling {
 		cache::Config::default().with_expiry(cache::DEFAULT_EXPIRY)
 	} else {
@@ -858,7 +866,7 @@ impl<B: Backend> Room<B> {
 				.collect(),
 			next: vec![0; shape.total()],
 			cache_now: moq_net::clock::Instant::now(),
-			report: std::env::var_os("SESSION_EXPIRY_ONLY").map(|_| Report::open()),
+			report: expiry_only().then(Report::open),
 		};
 		room.writing.resize_with(room.watched.len(), || None);
 		room.reading.resize_with(shape.viewers * shape.watch, || None);
@@ -925,13 +933,11 @@ impl<B: Backend> Room<B> {
 	/// Each round completes its reads before this step; pending read deadlines
 	/// share this clock too.
 	fn tick(&mut self) {
-		self.cache_now = self
-			.cache_now
-			.saturating_add(if std::env::var_os("SESSION_EXPIRY_ONLY").is_some() {
-				Duration::from_secs(1)
-			} else {
-				cache::DEFAULT_EXPIRY
-			});
+		self.cache_now = self.cache_now.saturating_add(if expiry_only() {
+			Duration::from_secs(1)
+		} else {
+			cache::DEFAULT_EXPIRY
+		});
 		for pool in self.pools() {
 			pool.poll(self.cache_now, &kio::Waiter::noop());
 		}

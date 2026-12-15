@@ -25,10 +25,17 @@ static COUNT: AtomicU64 = AtomicU64::new(0);
 /// Built from combinators, not an `async fn`: an async fn stores its argument twice, and the
 /// task is often a session's whole lifetime.
 pub fn isolate<F: Future>(task: F) -> impl Future<Output = Option<F::Output>> {
-	AssertUnwindSafe(task).catch_unwind().map(|caught| match caught {
+	isolate_with(task, &COUNT)
+}
+
+fn isolate_with<'a, F: Future>(
+	task: F,
+	counter: &'a AtomicU64,
+) -> impl Future<Output = Option<F::Output>> + use<'a, F> {
+	AssertUnwindSafe(task).catch_unwind().map(move |caught| match caught {
 		Ok(output) => Some(output),
 		Err(payload) => {
-			COUNT.fetch_add(1, Ordering::Relaxed);
+			counter.fetch_add(1, Ordering::Relaxed);
 			tracing::error!(panic = message(payload.as_ref()), "owned task panicked");
 			None
 		}
@@ -56,12 +63,17 @@ mod tests {
 
 	#[tokio::test]
 	async fn a_panic_is_contained_and_counted() {
-		let before = count();
-		assert_eq!(isolate(async { 7 }).await, Some(7));
-		assert_eq!(count(), before);
+		let local = AtomicU64::new(0);
+		assert_eq!(isolate_with(async { 7 }, &local).await, Some(7));
+		assert_eq!(local.load(Ordering::Relaxed), 0);
 
-		let panicked = isolate(async { panic!("injected") }).await;
+		let panicked = isolate_with(async { panic!("injected") }, &local).await;
 		assert_eq!(panicked, None::<()>);
-		assert_eq!(count(), before + 1);
+		assert_eq!(local.load(Ordering::Relaxed), 1);
+
+		// Also verify `isolate` increments the process-global counter without racing other tests.
+		let before = count();
+		assert_eq!(isolate(async { panic!("injected") }).await, None::<()>);
+		assert!(count() > before);
 	}
 }

@@ -69,6 +69,7 @@ impl Fixture {
 			}
 		});
 		let mut config = moq_tokio::connect::Config::default();
+		config.bind = Some("127.0.0.1:0".parse().unwrap());
 		config.version = vec!["moq-lite-07".parse().unwrap()];
 		let client = config.init(Default::default()).unwrap().with_reconnect(false);
 		let url: url::Url = format!("tcp://127.0.0.1:{port}/").parse().unwrap();
@@ -204,6 +205,7 @@ impl Queue {
 			}
 		});
 		let mut config = moq_tokio::connect::Config::default();
+		config.bind = Some("127.0.0.1:0".parse().unwrap());
 		config.version = vec!["moq-lite-07".parse().unwrap()];
 		let client = config.init(Default::default()).unwrap().with_reconnect(false);
 		let url: url::Url = format!("tcp://127.0.0.1:{port}/").parse().unwrap();

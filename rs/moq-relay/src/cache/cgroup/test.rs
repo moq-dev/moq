@@ -157,3 +157,16 @@ fn inactive_page_cache_is_room() {
 		})
 	);
 }
+
+#[test]
+fn detects_v1_memory_controller_only() {
+	assert!(!has_v1_memory_in(""));
+	assert!(!has_v1_memory_in("0::/user.slice/user-1000.slice\n"));
+	assert!(!has_v1_memory_in(
+		"1:name=systemd:/\n2:cpu,cpuacct:/\n3:memory_extra:/\n"
+	));
+	assert!(!has_v1_memory_in("0:memory:/\n"));
+	assert!(!has_v1_memory_in(":memory:/\n8:memory\n"));
+	assert!(has_v1_memory_in("8:memory:/docker/abc\n0::/\n"));
+	assert!(has_v1_memory_in("4:cpu,memory,blkio:/kubepods\n"));
+}

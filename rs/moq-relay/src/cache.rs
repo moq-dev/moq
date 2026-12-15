@@ -219,14 +219,16 @@ pub(crate) fn total_memory() -> anyhow::Result<u64> {
 /// The tightest memory limit on this process's own cgroup or its ancestors, such as a
 /// systemd unit's `MemoryMax=` or `MemoryHigh=`.
 ///
-/// cgroup v2 is read directly ([`cgroup::limit`]); sysinfo answers whenever that finds no
-/// limit, which covers cgroup v1. Not
+/// cgroup v2 is read directly ([`cgroup::lookup`]); sysinfo answers only when that finds no
+/// limit and `/proc/self/cgroup` lists a cgroup v1 `memory` controller. Not
 /// [`sysinfo::System::cgroup_limits`], which reads the cgroup root this process can see:
 /// that is the container's own only under a private cgroup namespace, so a service limited
 /// by its parent cgroup would be sized against the whole host.
 fn cgroup_limit(sys: &mut sysinfo::System) -> Option<cgroup::Limit> {
-	if let Some(limit) = cgroup::limit() {
-		return Some(limit);
+	match cgroup::lookup() {
+		cgroup::Lookup::V2(limit) => return Some(limit),
+		cgroup::Lookup::None => return None,
+		cgroup::Lookup::V1Candidate => {}
 	}
 	let pid = sysinfo::get_current_pid().ok()?;
 	sys.refresh_processes_specifics(

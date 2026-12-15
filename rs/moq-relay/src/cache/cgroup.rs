@@ -18,12 +18,29 @@ pub(super) struct Limit {
 	pub available: u64,
 }
 
+/// Outcome of inspecting `/proc/self/cgroup` for memory limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Lookup {
+	/// A cgroup v2 `memory.max` or `memory.high` limit was read directly.
+	V2(Limit),
+	/// No cgroup v2 limit was found, and `/proc/self/cgroup` lists a cgroup v1 `memory`
+	/// controller that `sysinfo` can inspect.
+	V1Candidate,
+	/// Neither a cgroup v2 limit nor a cgroup v1 `memory` controller is present.
+	None,
+}
+
 /// This process's cgroup v2 directory. Inside a private cgroup namespace the process
 /// reports the root, and `/sys/fs/cgroup` is the container's own cgroup; on a host's
 /// root it is the host's. `None` for a cgroup outside this namespace, which reports a
 /// `..` path this process cannot see.
+#[cfg(target_os = "linux")]
 pub(super) fn own() -> Option<PathBuf> {
 	let cgroups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+	own_in(&cgroups)
+}
+
+fn own_in(cgroups: &str) -> Option<PathBuf> {
 	let path = Path::new(
 		cgroups
 			.lines()
@@ -36,10 +53,37 @@ pub(super) fn own() -> Option<PathBuf> {
 	Some(Path::new(ROOT).join(path))
 }
 
-/// The tightest `memory.max` or `memory.high` from this process's cgroup up to the root,
-/// or `None` when none is set (or this is not Linux cgroup v2).
-pub(super) fn limit() -> Option<Limit> {
-	walk(&own()?, Path::new(ROOT))
+/// Whether `/proc/self/cgroup` contents name a cgroup v1 `memory` controller.
+fn has_v1_memory_in(cgroups: &str) -> bool {
+	cgroups.lines().any(|line| {
+		let Some((id, rest)) = line.split_once(':') else {
+			return false;
+		};
+		let Some((controllers, _path)) = rest.split_once(':') else {
+			return false;
+		};
+		// Hierarchy 0 is the cgroup v2 unified hierarchy; v1 controllers have a non-zero numeric ID
+		// and a comma-separated controller list.
+		id.parse::<u64>().is_ok_and(|id| id != 0) && controllers.split(',').any(|controller| controller == "memory")
+	})
+}
+
+/// Inspect `/proc/self/cgroup` once: return the tightest cgroup v2 limit if one is set,
+/// otherwise report whether a cgroup v1 `memory` controller exists for `sysinfo` to query.
+pub(super) fn lookup() -> Lookup {
+	let Ok(cgroups) = std::fs::read_to_string("/proc/self/cgroup") else {
+		return Lookup::None;
+	};
+	if let Some(leaf) = own_in(&cgroups)
+		&& let Some(limit) = walk(&leaf, Path::new(ROOT))
+	{
+		return Lookup::V2(limit);
+	}
+	if has_v1_memory_in(&cgroups) {
+		Lookup::V1Candidate
+	} else {
+		Lookup::None
+	}
 }
 
 /// Walk from `leaf` up to `root` inclusive, taking the minimum limit and room across every
