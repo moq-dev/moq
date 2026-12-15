@@ -1,14 +1,16 @@
 //! Writes a [`Passthrough`](super::Passthrough) track back out as the multiplex it carries.
 
+use std::collections::{BTreeSet, VecDeque};
 use std::pin::Pin;
 use std::task::Poll;
 use std::time::Duration;
 
 use kio::clock::{Instant, Sleep};
+use mpeg2ts::ts::TsPacket;
 
 use super::error::unsupported;
 use super::export;
-use super::release_clock::{Clock, Timed};
+use super::release_clock::{Clock, Timed, packet_pid};
 
 use crate::catalog::hang::Catalog;
 use crate::catalog::{CatalogFormat, Stream};
@@ -53,9 +55,14 @@ const SPREAD: Duration = Duration::from_millis(100);
 /// one's catalog and track are acquired, until its live subscription delivers the first object
 /// of a group or the [follow](super::Follower::with_follow) runs out; then the old identity stops,
 /// what it already read goes out, and the new one follows from that group start. Its packets
-/// follow verbatim, so the output shows the seam as each PID's continuity break, as the source
-/// would show a splice, and they go out on a clock of their own, as after an encoder changeover
-/// ([`discontinuity`](Self::discontinuity) counts each new clock).
+/// follow verbatim on a clock of their own, as after an encoder changeover
+/// ([`discontinuity`](Self::discontinuity) counts each new clock), and the release declares the
+/// seam as ISO 13818-1 2.4.3.5 has a splice declared: ahead of the first packet after it on each
+/// PID that went out before it, and on the new clock's PCR PID, it adds an adaptation-only packet
+/// setting `discontinuity_indicator` under the continuity counter that packet continues, the PCR
+/// PID's carrying the new clock's first PCR. A return that cannot resume, onto the live edge,
+/// is declared alike. Nothing else is added: a return on the same clock, an in-band clock break
+/// and the first identity's own start go out verbatim.
 pub struct Release {
 	source: crate::Source,
 	/// The format of the catalog being read, kept for following another identity.
@@ -105,7 +112,54 @@ pub struct Release {
 	caught_up: Option<Instant>,
 	/// The clock the run last returned was timed on ([`Self::discontinuity`]).
 	discontinuity: u64,
+	/// The PIDs whose packets have gone out.
+	sent: BTreeSet<u16>,
+	/// The switches of clock whose runs have yet to go out.
+	switches: VecDeque<Switch>,
+	/// The switch of clock whose runs are going out, while PIDs it breaks remain to flag.
+	seam: Option<Seam>,
 	replay: bool,
+}
+
+/// A clock a switch to another identity, or a return that cannot resume, opened.
+struct Switch {
+	/// The restart counting it.
+	restart: u64,
+	/// The PID and value of its first PCR, once a run timed on it is read.
+	pcr: Option<(u16, u64)>,
+}
+
+/// A switch of clock going out, declared as [`Release`] describes. The PCR PID's packet carries
+/// the new clock's first PCR because a time base flagged ahead of its first PCR would have to stay
+/// flagged in every packet on that PID up to it (ISO 13818-1 2.4.3.5), and those go out verbatim.
+struct Seam {
+	/// The PIDs whose first packet since is still to come.
+	pids: BTreeSet<u16>,
+	pcr: Option<(u16, u64)>,
+}
+
+impl Seam {
+	/// The seam ahead of a clock whose first PCR is `pcr`, after packets on `sent` went out.
+	fn after(sent: &BTreeSet<u16>, pcr: Option<(u16, u64)>) -> Option<Self> {
+		if sent.is_empty() {
+			return None;
+		}
+		let mut pids = sent.clone();
+		pids.extend(pcr.map(|(pid, _)| pid));
+		Some(Self { pids, pcr })
+	}
+
+	/// The packet flagging the break ahead of `packet`, if it is the first on its PID since.
+	fn flag(&mut self, packet: &[u8; TsPacket::SIZE]) -> Option<[u8; TsPacket::SIZE]> {
+		let pid = packet_pid(packet);
+		if !self.pids.remove(&pid) {
+			return None;
+		}
+		// Only a packet with payload advances the counter.
+		let cc = (packet[3] & 0x0f).wrapping_sub(u8::from(packet[3] & 0x10 != 0));
+		let pcr = self.pcr.filter(|(on, _)| *on == pid).map(|(_, pcr)| pcr);
+		Some(export::clock_packet(pid, cc, true, pcr))
+	}
 }
 
 enum Feed {
@@ -342,6 +396,9 @@ impl Release {
 			estimate_timer: None,
 			caught_up: None,
 			discontinuity: 0,
+			sent: BTreeSet::new(),
+			switches: VecDeque::new(),
+			seam: None,
 			replay: false,
 		};
 		Ok(release)
@@ -501,7 +558,7 @@ impl Release {
 				self.spread = None;
 				self.timer = None;
 			}
-			return Poll::Ready(Ok(Some(run)));
+			return Poll::Ready(Ok(Some(self.mark(run))));
 		}
 		// What another identity still acquiring takes over from is no end.
 		let ended = self.pending.is_none()
@@ -542,6 +599,40 @@ impl Release {
 		// The next object read follows what was shed, so nothing spreads up to it.
 		self.lost = true;
 		true
+	}
+
+	/// `run`, timed on the clock [`Self::discontinuity`] counts, with the [`Seam`] of a switch
+	/// onto that clock flagged in it.
+	fn mark(&mut self, run: Frame) -> Frame {
+		while let Some(switch) = self.switches.front()
+			&& switch.restart <= self.discontinuity
+		{
+			let switch = self.switches.pop_front().expect("a switch");
+			self.seam = Seam::after(&self.sent, switch.pcr);
+		}
+		let packets = run.payload.as_chunks::<{ TsPacket::SIZE }>().0;
+		self.sent
+			.extend(packets.iter().map(packet_pid).filter(|&pid| pid != NULL_PID));
+		let Some(seam) = self.seam.as_mut() else {
+			return run;
+		};
+		if !packets.iter().any(|packet| seam.pids.contains(&packet_pid(packet))) {
+			return run;
+		}
+		let mut payload = Vec::with_capacity(run.payload.len() + seam.pids.len() * TsPacket::SIZE);
+		for packet in packets {
+			if let Some(flag) = seam.flag(packet) {
+				payload.extend_from_slice(&flag);
+			}
+			payload.extend_from_slice(packet);
+		}
+		if seam.pids.is_empty() {
+			self.seam = None;
+		}
+		Frame {
+			payload: payload.into(),
+			..run
+		}
 	}
 
 	/// Acquire the pending identity, if any, and stop reading the current one once the pending
@@ -647,6 +738,11 @@ impl Release {
 				pcr_pid,
 			}) = ready
 			{
+				if let Some(switch) = self.switches.back_mut()
+					&& switch.pcr.is_none()
+				{
+					switch.pcr = self.clock.first_pcr();
+				}
 				// Judge lateness by when the object landed, including time spent waiting for a PCR.
 				let lost = std::mem::take(&mut self.lost);
 				let arrived = arrived.max(self.subscribed);
@@ -820,6 +916,10 @@ impl Release {
 			self.lost = true;
 			self.restarts += self.clock.restarts + 1;
 			self.clock = Clock::default();
+			self.switches.push_back(Switch {
+				restart: self.restarts,
+				pcr: None,
+			});
 		}
 		self.feed = Feed::Reading;
 		if let Some(pending) = self.pending.take() {
@@ -960,6 +1060,8 @@ fn refuse_demultiplexed(catalog: &Catalog<super::Ext>) -> crate::Result<()> {
 	}
 	Ok(())
 }
+
+const NULL_PID: u16 = 0x1fff;
 
 pub(super) fn poll_deadline(timer: &mut Option<Pin<Box<Sleep>>>, wake: Instant, waiter: &kio::Waiter) -> Poll<()> {
 	if wake <= kio::clock::now() {

@@ -231,8 +231,12 @@ replacements: a restarted import is a new publisher identity, so `--stitch`
 keeps the old identity playing until the replacement's live subscription
 delivers the first object of a group, or for at most `--follow`, then writes what
 the old one delivered followed by the replacement's packets verbatim from that
-group start. The seam shows as each PID's continuity break, as a splice in the
-source would.
+group start. The export declares the seam as ISO 13818-1 has a splice declared:
+ahead of each PID's first packet after it, it adds an adaptation-only packet
+setting `discontinuity_indicator` under the continuity counter that packet
+continues, the PCR PID's carrying the replacement's first PCR, so a receiver
+resets its clock and counters there rather than reporting a PCR jump or loss.
+Nothing else is added or rewritten.
 
 Use `--catalog-format hang` or `--catalog-format msf` on export to select the
 catalog. The MSF catalog advertises an MSFTS `mpeg2ts` track in
@@ -355,6 +359,7 @@ details each grader and its negative controls.
 | The capture is the source in place over the admitted interval, with the source's compliance verdicts | `just test ts --passthrough`; `just test ts-passthrough-capture` (a hardware encoder's capture with a dirty start) | Nightly |
 | A whole MPTS, two programs on their own clocks | `just test ts --passthrough --mpts` | Nightly |
 | An import killed and restarted under a running export costs no more than its downtime and the restarted import's first group | `just test ts --passthrough --restart 10`; [`release_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/release_test.rs) `a_stitched_release_carries_on_into_a_restarted_import`, `a_stitched_release_carries_on_into_a_rewound_clock`, `the_same_identity_returning_resumes_the_release` | Nightly, PR |
+| A stitch declares its seam on every PID crossing it, the clock's with the replacement's first PCR, whichever way that clock steps, so the output meters no continuity or PCR discontinuity error and imports again as one timeline; a return on the same clock adds nothing | [`release_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/release_test.rs) `a_stitch_declares_its_seam_on_every_pid`, `consecutive_stitches_each_declare_their_seam`, `the_same_identity_returning_resumes_the_release` | PR |
 | Byte identity from the first group; nothing before PMT and PCR; off-grid junk dropped | [`passthrough_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/passthrough_test.rs) `a_broadcast_capture_is_byte_identical_from_the_first_group`, `nothing_is_published_before_the_pmt_and_a_pcr`, `leading_junk_does_not_hide_the_grid` | PR |
 | Scrambled input groups and paces like its clear twin | [`passthrough_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/passthrough_test.rs) `a_scrambled_twin_groups_and_paces_the_same` | PR |
 | `randomAccess` false for several programs or video streams | [`passthrough_test.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/src/container/ts/passthrough_test.rs) `two_programs_on_one_clock_publish_no_random_access`, `two_video_streams_in_one_program_publish_no_random_access` | PR |

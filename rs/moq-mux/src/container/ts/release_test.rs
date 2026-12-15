@@ -285,25 +285,43 @@ fn payloads(released: &[(Instant, Frame)]) -> Vec<u8> {
 }
 
 /// Assert `released` is the objects of each of `runs` in turn, each run going out on its own
-/// PCR pace: every object starting its PCR step after the one before it.
-fn assert_paced(released: &[(Instant, Frame)], runs: &[&[Object]]) {
-	let mut released = released.iter();
+/// PCR pace: every object starting its PCR step after the one before it. A run after the first
+/// may carry the [seam packets](assert_seams) of a switch of clock ahead of its packets, which
+/// it returns.
+fn assert_paced(released: &[(Instant, Frame)], runs: &[&[Object]]) -> Vec<[u8; 188]> {
+	let packets: Vec<(usize, &[u8; 188])> = released
+		.iter()
+		.enumerate()
+		.flat_map(|(index, (_, frame))| frame.payload.as_chunks::<188>().0.iter().map(move |pkt| (index, pkt)))
+		.collect();
+	let mut next = 0;
+	let mut seams = Vec::new();
+	let mut last_frame = None;
 	for (run, objects) in runs.iter().enumerate() {
 		let mut previous: Option<(Instant, u64)> = None;
 		for (i, object) in objects.iter().enumerate() {
 			// An object goes out spread across its PCR interval, a run of packets at a time.
-			let (at, frame) = released.next().expect("every object released");
-			let mut payload = frame.payload.to_vec();
-			while payload.len() < object.payload.len() {
-				let (_, rest) = released.next().expect("every run of the object released");
-				payload.extend_from_slice(&rest.payload);
+			let mut first = None;
+			for (k, expected) in object.payload.as_chunks::<188>().0.iter().enumerate() {
+				loop {
+					let (frame, pkt) = *packets.get(next).expect("every object released");
+					next += 1;
+					if pkt == expected {
+						first.get_or_insert(frame);
+						break;
+					}
+					assert!(
+						run > 0 && is_seam(pkt),
+						"run {run} object {i} at {} µs: packet {k} is not the object's",
+						object.micros
+					);
+					seams.push(next - 1);
+				}
 			}
-			assert!(
-				payload == object.payload,
-				"run {run} object {i} at {:?}, not the object at {} µs",
-				frame.timestamp,
-				object.micros
-			);
+			let first = first.expect("an object has packets");
+			assert_ne!(Some(first), last_frame, "run {run} object {i} starts a run of its own");
+			last_frame = packets[next - 1].0.into();
+			let at = released[first].0;
 			if let Some((then, micros)) = previous {
 				let pause = at.duration_since(then).as_micros() as i64;
 				let step = (object.micros - micros) as i64;
@@ -312,10 +330,77 @@ fn assert_paced(released: &[(Instant, Frame)], runs: &[&[Object]]) {
 					"run {run} object {i} went out {pause} µs after the one before, not its PCR step of {step} µs"
 				);
 			}
-			previous = Some((*at, object.micros));
+			previous = Some((at, object.micros));
 		}
 	}
-	assert!(released.next().is_none(), "nothing past the runs");
+	assert_eq!(next, packets.len(), "nothing past the runs");
+	let packets: Vec<[u8; 188]> = packets.into_iter().map(|(_, pkt)| *pkt).collect();
+	assert_seams(&packets, &seams);
+	seams.into_iter().map(|at| packets[at]).collect()
+}
+
+/// Every byte `before` and then `after`, the runs on a switch's new clock, wrote, less the seam
+/// packets in `after`, which it checks and returns.
+fn unseamed(before: &[(Instant, Frame)], after: &[(Instant, Frame)]) -> (Vec<u8>, Vec<[u8; 188]>) {
+	let packets: Vec<[u8; 188]> = payloads(before)
+		.into_iter()
+		.chain(payloads(after))
+		.collect::<Vec<u8>>()
+		.as_chunks::<188>()
+		.0
+		.to_vec();
+	let from = payloads(before).len() / 188;
+	let at: Vec<usize> = (from..packets.len()).filter(|&i| is_seam(&packets[i])).collect();
+	assert_seams(&packets, &at);
+	let sent = (packets.iter().enumerate())
+		.filter(|(i, _)| !at.contains(i))
+		.flat_map(|(_, pkt)| pkt.iter().copied())
+		.collect();
+	(sent, at.into_iter().map(|i| packets[i]).collect())
+}
+
+fn packet_pid(pkt: &[u8; 188]) -> u16 {
+	u16::from_be_bytes([pkt[1] & 0x1f, pkt[2]])
+}
+
+/// Whether `pkt` has a seam packet's shape: adaptation-only, setting `discontinuity_indicator`,
+/// with nothing but a PCR and stuffing in its field.
+fn is_seam(pkt: &[u8; 188]) -> bool {
+	let stuffing = if pkt[5] & 0x10 != 0 { 12 } else { 6 };
+	pkt[3] & 0x30 == 0x20 && pkt[4] == 183 && pkt[5] & !0x10 == 0x80 && pkt[stuffing..].iter().all(|&b| b == 0xff)
+}
+
+/// Assert each of the packets at `seams` in `packets` declares the break ahead of the next
+/// packet on its PID (ISO 13818-1 2.4.3.5): that packet follows it under the continuity
+/// counter it continues, and on a PCR PID its PCR, if any, is the seam's own.
+fn assert_seams(packets: &[[u8; 188]], seams: &[usize]) {
+	for &at in seams {
+		let seam = &packets[at];
+		assert!(is_seam(seam), "packet {at} is no seam packet");
+		let pid = packet_pid(seam);
+		assert_ne!(pid, 0x1fff, "the null PID has no counter to flag");
+		let next = packets[at + 1..]
+			.iter()
+			.find(|pkt| packet_pid(pkt) == pid)
+			.unwrap_or_else(|| panic!("the seam packet on PID {pid:#x} flags a packet that follows"));
+		let payload = u8::from(next[3] & 0x10 != 0);
+		assert_eq!(
+			seam[3] & 0x0f,
+			(next[3] & 0x0f).wrapping_sub(payload) & 0x0f,
+			"the seam packet on PID {pid:#x} takes the counter its next packet continues"
+		);
+		if let Some(pcr) = super::import::pcr(seam)
+			&& let Some(first) = packets[at + 1..]
+				.iter()
+				.filter(|pkt| packet_pid(pkt) == pid)
+				.find_map(super::import::pcr)
+		{
+			assert_eq!(
+				pcr, first,
+				"the seam packet on PID {pid:#x} carries the new clock's first PCR"
+			);
+		}
+	}
 }
 
 /// Either catalog names the track: the `mpegts` section rides both.
@@ -1304,16 +1389,51 @@ async fn follow(
 		}
 	}
 
+	let legs = vec![
+		Leg {
+			identity: first,
+			objects: head.clone(),
+			after: Duration::ZERO,
+			ending,
+		},
+		Leg {
+			identity: second.identity,
+			objects: tail.clone(),
+			after: second.after,
+			ending: Ending::Finish,
+		},
+	];
+	let (released, end) = hand_over(legs, stitch).await;
+	(released, end, head, tail)
+}
+
+/// One publisher identity's turn on the path: what it publishes, how long after the turn before
+/// it stops it starts, and how it ends.
+struct Leg {
+	identity: moq_net::Identity,
+	objects: Vec<Object>,
+	after: Duration,
+	ending: Ending,
+}
+
+/// Each of `legs` published in turn at its own PCR pace, released through a
+/// [`Follower`](super::Follower) with `stitch`. Returns what it released and how it ended.
+async fn hand_over(legs: Vec<Leg>, stitch: bool) -> (Vec<(Instant, Frame)>, Option<crate::Result<()>>) {
 	let origin = crate::source::produce_origin();
-	let pcr = |base: u64| move |_: usize, object: &Object| Duration::from_micros(object.micros - base);
-	let paced = pcr(head[0].micros);
-	let _first = republish_route(
-		&origin,
-		moq_net::origin::RouteOptions::default().with_identity(first, 0),
-		head.clone(),
-		move |i, object| paced(i, object) + Duration::from_millis(40),
-		ending,
-	);
+	let publish = |leg: Leg| {
+		let base = leg.objects[0].micros;
+		republish_route(
+			&origin,
+			moq_net::origin::RouteOptions::default().with_identity(leg.identity, 0),
+			leg.objects,
+			move |_, object| Duration::from_micros(object.micros - base) + Duration::from_millis(40),
+			leg.ending,
+		)
+	};
+	let mut legs = legs.into_iter();
+	let first = legs.next().expect("a first identity");
+	let mut span = first.objects.last().unwrap().micros - first.objects[0].micros;
+	let mut published = vec![publish(first)];
 	let source = crate::source::resolved(&origin, "live").await;
 	let release = Release::new(source, CatalogFormat::Hang, Duration::from_millis(500))
 		.await
@@ -1334,19 +1454,13 @@ async fn follow(
 		}
 	});
 
-	// The second identity starts after the first's last object, at its own PCR pace.
-	let down = Duration::from_micros(head.last().unwrap().micros - head[0].micros) + second.after;
-	kio::clock::sleep(down).await;
-	let paced = pcr(tail[0].micros);
-	let _second = republish_route(
-		&origin,
-		moq_net::origin::RouteOptions::default().with_identity(second.identity, 0),
-		tail.clone(),
-		move |i, object| paced(i, object) + Duration::from_millis(40),
-		Ending::Finish,
-	);
-	let (released, end) = drain.await.unwrap();
-	(released, end, head, tail)
+	// Each identity starts after the one before it published its last object.
+	for leg in legs {
+		kio::clock::sleep(Duration::from_micros(span) + leg.after).await;
+		span = leg.objects.last().unwrap().micros - leg.objects[0].micros;
+		published.push(publish(leg));
+	}
+	drain.await.unwrap()
 }
 
 /// An import killed under the release leaves its route lingering, silent, while its restart, a
@@ -1396,6 +1510,209 @@ async fn an_unstitched_release_stays_on_the_identity_it_started_on() {
 	assert!(end.is_none(), "still waiting on the first identity: {end:?}");
 }
 
+/// [`fixture::assorted`] from `start` (27 MHz) imported, its objects from its second group on,
+/// less PID 0x1abc unless `unknown`, and with its PCRs on adaptation-only packets under a counter
+/// they all repeat when `bare`.
+async fn clip(start: u64, unknown: bool, bare: bool) -> Vec<Object> {
+	let mut data = fixture::assorted(start, 150, 25);
+	for pkt in data.as_chunks_mut::<188>().0 {
+		if bare && packet_pid(pkt) == 0x1ff {
+			pkt[3] = 0x25;
+			pkt[4] = 183;
+			pkt[12..].fill(0xff);
+		}
+	}
+	let data: Vec<u8> = (data.as_chunks::<188>().0.iter())
+		.filter(|pkt| unknown || packet_pid(pkt) != 0x1abc)
+		.flatten()
+		.copied()
+		.collect();
+	let objects = import(&data).await.objects;
+	let second = objects
+		.iter()
+		.position(|object| object.group != objects[0].group)
+		.unwrap();
+	objects[second..].to_vec()
+}
+
+/// What `moq-mux`'s TS meter counts over `data`, a multiplex clocked on PID 0x1ff.
+fn meter(data: &[u8]) -> super::stats::Snapshot {
+	let mut continuity = super::health::Multiplex::default();
+	let mut health = super::health::Health::default();
+	health.pcr_pid(Some(0x1ff));
+	let arrival = Instant::now();
+	for (count, pkt) in data.as_chunks::<188>().0.iter().enumerate() {
+		let continuation = continuity.packet(pkt);
+		let count = count as u64;
+		health.packet(pkt, continuation, super::health::At { count, arrival });
+	}
+	let mut errors = continuity.errors().clone();
+	errors.max(health.errors());
+	let mut stats = super::stats::Snapshot::default();
+	errors.report(&mut stats);
+	stats
+}
+
+/// A stitch declares its seam on every PID crossing it, whichever way the replacement's clock
+/// steps: ahead of each one's first packet after it, an adaptation-only packet flags the break
+/// under the counter that packet continues, the PCR PID's carrying the replacement's first PCR,
+/// so the output meters clean and imports again as one spliced timeline. A PID the replacement
+/// no longer carries takes none, and without stitching nothing is added.
+#[tokio::test(start_paused = true)]
+async fn a_stitch_declares_its_seam_on_every_pid() {
+	let head = clip(10_000 * fixture::MS, true, false).await;
+	let before = head.iter().position(|object| object.group != head[0].group).unwrap() + 2;
+	let head = head[..before].to_vec();
+	let last = head.last().unwrap().micros as i64;
+	// Where the second group of a clip starts on its clock, past the clip's own start.
+	let offset = clip(0, false, false).await[0].micros as i64;
+	let first_pcr = |objects: &[Object]| {
+		let data = bytes(objects.iter().map(|object| &object.payload));
+		let pcr = (data.as_chunks::<188>().0.iter())
+			.filter(|pkt| packet_pid(pkt) == 0x1ff)
+			.find_map(super::import::pcr);
+		pcr.unwrap()
+	};
+	let legs = |tail: &[Object]| {
+		vec![
+			Leg {
+				identity: moq_net::Identity::random(),
+				objects: head.clone(),
+				after: Duration::ZERO,
+				ending: Ending::Silent,
+			},
+			Leg {
+				identity: moq_net::Identity::random(),
+				objects: tail.to_vec(),
+				after: Duration::from_millis(40),
+				ending: Ending::Finish,
+			},
+		]
+	};
+
+	for (step, bare) in [
+		(-500_000, false),
+		(-500_000, true),
+		(1_000_000, false),
+		(1_000_000, true),
+	] {
+		let start = (last + step - offset) as u64 * 27;
+		let tail = clip(start, false, bare).await;
+		assert_eq!(tail[0].micros as i64 - last, step);
+		let (released, end) = hand_over(legs(&tail), true).await;
+		assert!(matches!(end, Some(Ok(()))), "{step} µs: {end:?}");
+		let seams = assert_paced(&released, &[&head, &tail]);
+
+		let head_pids = pids(&bytes(head.iter().map(|object| &object.payload)));
+		let tail_pids = pids(&bytes(tail.iter().map(|object| &object.payload)));
+		assert!(head_pids.contains(&0x1abc) && !tail_pids.contains(&0x1abc));
+		let crossing: std::collections::BTreeSet<u16> = head_pids
+			.intersection(&tail_pids)
+			.copied()
+			.filter(|&pid| pid != 0x1fff)
+			.collect();
+		let flagged: Vec<u16> = seams.iter().map(packet_pid).collect();
+		assert_eq!(
+			flagged.iter().copied().collect::<std::collections::BTreeSet<_>>(),
+			crossing,
+			"{step} µs: a seam packet on every PID crossing the seam"
+		);
+		assert_eq!(flagged.len(), crossing.len(), "{step} µs: one seam packet per PID");
+		let clock = seams.iter().find(|pkt| packet_pid(pkt) == 0x1ff).unwrap();
+		assert_eq!(
+			super::import::pcr(clock),
+			Some(first_pcr(&tail)),
+			"{step} µs: the clock's seam packet carries the replacement's first PCR"
+		);
+		if bare {
+			assert_eq!(
+				clock[3] & 0x0f,
+				5,
+				"an adaptation-only first packet's counter is the seam's"
+			);
+		}
+
+		let sent = payloads(&released);
+		let stats = meter(&sent);
+		assert_eq!(
+			stats.continuity_count_error, 0,
+			"{step} µs: every counter break declared"
+		);
+		assert_eq!(
+			stats.pcr_discontinuity_indicator_error, 0,
+			"{step} µs: the clock break declared"
+		);
+		// Imported again, the declared break splices one timeline rather than stepping it.
+		let again = import(&sent).await.objects;
+		let leap = again
+			.windows(2)
+			.map(|pair| pair[1].micros.abs_diff(pair[0].micros))
+			.max();
+		assert!(
+			leap.unwrap() < 200_000,
+			"{step} µs: imported again, the timeline leaps {leap:?} µs"
+		);
+	}
+
+	let tail = clip((last + 1_000_000 - offset) as u64 * 27, false, false).await;
+	let (released, _) = hand_over(legs(&tail), false).await;
+	assert!(
+		payloads(&released) == bytes(head.iter().map(|object| &object.payload)),
+		"without stitching, nothing is added"
+	);
+}
+
+/// Stitches one after another each declare their own seam, on their own clock's first PCR, and
+/// a PID the middle identity dropped is flagged where a later one carries it again.
+#[tokio::test(start_paused = true)]
+async fn consecutive_stitches_each_declare_their_seam() {
+	let offset = clip(0, false, false).await[0].micros;
+	// Into its second group, as an identity that stops there.
+	let cut = |objects: Vec<Object>| {
+		let before = objects
+			.iter()
+			.position(|object| object.group != objects[0].group)
+			.unwrap() + 2;
+		objects[..before].to_vec()
+	};
+	let first = cut(clip(10_000 * fixture::MS, true, false).await);
+	let then = first.last().unwrap().micros - 500_000;
+	let second = cut(clip((then - offset) * 27, false, true).await);
+	let then = second.last().unwrap().micros + 1_000_000;
+	let third = clip((then - offset) * 27, true, false).await;
+	let legs = [&first, &second, &third].map(|objects| Leg {
+		identity: moq_net::Identity::random(),
+		objects: objects.clone(),
+		after: Duration::from_millis(40),
+		ending: Ending::Silent,
+	});
+	let (released, _) = hand_over(legs.into(), true).await;
+	let seams = assert_paced(&released, &[&first, &second, &third]);
+	// The second identity's seam, then the third's, which flags PID 0x1abc again too.
+	let mut flagged: Vec<u16> = seams.iter().map(packet_pid).collect();
+	assert_eq!(
+		flagged.len(),
+		13,
+		"a seam packet per PID crossing each seam: {flagged:x?}"
+	);
+	let mut third_seam = flagged.split_off(6);
+	flagged.sort();
+	third_seam.sort();
+	assert_eq!(
+		flagged,
+		[0, 0x11, 0x20, 0x100, 0x101, 0x1ff],
+		"the second identity's seam"
+	);
+	assert_eq!(
+		third_seam,
+		[0, 0x11, 0x20, 0x100, 0x101, 0x1ff, 0x1abc],
+		"the third identity's seam"
+	);
+	let stats = meter(&payloads(&released));
+	assert_eq!(stats.continuity_count_error, 0);
+	assert_eq!(stats.pcr_discontinuity_indicator_error, 0);
+}
+
 /// The same identity returning on a new route after its first went resumes on the same clock:
 /// what it missed is a gap, and both runs go out, stitching or not. What the release buffered
 /// when the route went still goes out on its pace, not in a burst once the identity returns.
@@ -1404,7 +1721,8 @@ async fn the_same_identity_returning_resumes_the_release() {
 	let identity = moq_net::Identity::random();
 	let gone = Ending::Drop;
 	let (released, end, head, tail) = follow(identity.clone(), gone, Restart::new(identity), false).await;
-	assert_paced(&released, &[&head, &tail]);
+	let seams = assert_paced(&released, &[&head, &tail]);
+	assert!(seams.is_empty(), "a return on the same clock adds nothing");
 	assert!(matches!(end, Some(Ok(()))), "the return's finish ends it: {end:?}");
 }
 
@@ -1556,10 +1874,12 @@ fn an_overdue_padded_run_keeps_its_byte_time() {
 }
 
 /// At 940 kb/s each seven-packet datagram spans 1008 ticks. With the wall in the first
-/// PCR wrap, the fixture starts one second (625 packets) into the source clock.
-fn rtp_handoff(data: &[u8], released: &[(Instant, Frame)], split: usize) -> (u16, u16) {
+/// PCR wrap, the fixture starts one second (625 packets) into the source clock. Returns the
+/// sequence numbers sent before and from `split`, each run numbered consecutively unless
+/// `anchors_again` lets the second leave gaps where the packetizer anchors afresh.
+fn rtp_handoff(data: &[u8], released: &[(Instant, Frame)], split: usize, anchors_again: bool) -> (u16, u16) {
 	let mut packetizer = super::rtp::Packetizer::new(940_000, 7).unwrap();
-	let [before, after] = [&released[..split], &released[split..]].map(|run| {
+	let [before, after] = [(&released[..split], false), (&released[split..], anchors_again)].map(|(run, gaps)| {
 		let mut sequences = Vec::new();
 		for (at, frame) in run {
 			packetizer
@@ -1577,7 +1897,10 @@ fn rtp_handoff(data: &[u8], released: &[(Instant, Frame)], split: usize) -> (u16
 				sequences.push(sequence);
 			}
 		}
-		assert!(sequences.windows(2).all(|pair| pair[1] == pair[0] + 1));
+		assert!(
+			(sequences.windows(2)).all(|pair| pair[1] == pair[0] + 1 || (gaps && pair[1] > pair[0])),
+			"{sequences:?}"
+		);
 		sequences
 	});
 	(*before.last().unwrap(), *after.first().unwrap())
@@ -1595,7 +1918,7 @@ async fn a_stalled_reader_sheds_what_fell_due_and_bills_what_went_out() {
 async fn rtp_across_a_stalled_reader() {
 	let data = constant_rate(150, 20);
 	let (released, split) = stalled_reader(&data).await;
-	let (before, after) = rtp_handoff(&data, &released, split);
+	let (before, after) = rtp_handoff(&data, &released, split, false);
 	assert!(after > before + 1, "shed packets leave a gap: {before} to {after}");
 }
 
@@ -1689,7 +2012,9 @@ async fn a_stitch_keeps_the_old_identity_playing_until_the_replacement_starts_a_
 async fn rtp_across_a_warm_stitch() {
 	let data = constant_rate(150, 20);
 	let (released, split) = warm_stitch(&data).await;
-	let (before, after) = rtp_handoff(&data, &released, split);
+	// The tables first follow the seam a GOP on, and their seam packets, which no PCR places,
+	// make the packetizer anchor afresh there.
+	let (before, after) = rtp_handoff(&data, &released, split, true);
 	assert!(after < before, "the replacement rewinds the clock: {before} to {after}");
 }
 
@@ -1739,7 +2064,9 @@ async fn warm_stitch(data: &[u8]) -> (Vec<(Instant, Frame)>, usize) {
 	);
 	let (released, mut clocks) = drain.await.unwrap();
 
-	let sent = payloads(&released);
+	let split = clocks.iter().position(|clock| *clock != clocks[0]).unwrap();
+	let (sent, seams) = unseamed(&released[..split], &released[split..]);
+	assert!(!seams.is_empty(), "the seam is declared");
 	let tail_bytes = bytes(tail.iter().map(|object| &object.payload));
 	assert!(
 		sent.ends_with(&tail_bytes),
@@ -1768,7 +2095,6 @@ async fn warm_stitch(data: &[u8]) -> (Vec<(Instant, Frame)>, usize) {
 	let pauses = released.windows(2).map(|pair| pair[1].0.duration_since(pair[0].0));
 	let pause = pauses.max().unwrap();
 	assert!(pause < Duration::from_millis(500), "the output paused {pause:?}");
-	let split = clocks.iter().position(|clock| *clock != clocks[0]).unwrap();
 	clocks.dedup();
 	assert_eq!(clocks.len(), 2, "a new clock at the seam: {clocks:?}");
 	(released, split)
