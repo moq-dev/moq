@@ -36,6 +36,7 @@ test("self-hosted Linux queue jobs inherit the runner's remote mbx cache without
 		"refs/heads/gh-readonly-queue/main/pr-1-0123456789abcdef0123456789abcdef01234567",
 		"refs/heads/gh-readonly-queue/release/pr-1-0123456789abcdef0123456789abcdef01234567",
 	];
+	const candidate = "refs/heads/quest-queue/main/candidate";
 	const refs = [
 		"refs/heads/main",
 		"refs/heads/release",
@@ -43,16 +44,33 @@ test("self-hosted Linux queue jobs inherit the runner's remote mbx cache without
 		"refs/pull/1/merge",
 		...queues,
 		"refs/heads/gh-readonly-queue/feature/pr-1-0",
+		candidate,
+		"refs/heads/quest-queue/release/candidate",
 	];
 	for (const name of ["Queue", "Land", "Check", "Untrusted"]) {
 		for (const event of ["merge_group", "pull_request", "push"]) {
 			for (const ref of refs) {
 				const github = { workflow: name, event_name: event, ref };
-				const trusted = name === "Queue" && event === "merge_group" && queues.includes(ref);
+				const trusted =
+					name === "Queue" &&
+					((event === "merge_group" && queues.includes(ref)) || (event === "push" && ref === candidate));
 				expect(guard({ environment: "self-hosted" }, github, startsWith)).toBe(!trusted);
 				expect(guard({ environment: "github-hosted" }, github, startsWith)).toBe(false);
 			}
 		}
+	}
+	const exactCandidate = action.runs.steps[1];
+	expect(exactCandidate.if).toBe("runner.environment == 'self-hosted' && github.event_name == 'push'");
+	expect(exactCandidate.env.REF).toBe("${{ github.ref }}");
+	for (const [ref, ok] of [
+		[candidate, true],
+		["refs/heads/Quest-Queue/main/candidate", false],
+		["refs/heads/main", false],
+	] as const) {
+		const check = Bun.spawnSync(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", exactCandidate.run], {
+			env: { ...process.env, REF: ref },
+		});
+		expect(check.exitCode === 0, ref).toBe(ok);
 	}
 	// Linux self-hosted runners inherit MBX_REMOTE_* from their ci-slot unit without overrides;
 	// non-Linux self-hosted runners (such as Windows) stay on local storage.

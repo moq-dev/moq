@@ -16,12 +16,23 @@ jobs:
     name: Tests
     # The runner group restricts this file and ref. Check the calling event
     # here so other workflows cannot run a different tree on the device.
-    if: inputs.affected && github.repository == 'moq-dev/moq' && github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')
+    if: inputs.affected && github.repository == 'moq-dev/moq' && ((github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) || (github.event_name == 'push' && github.ref == 'refs/heads/quest-queue/main/candidate'))
     runs-on: [self-hosted, public-nvidia, nixos]
     timeout-minutes: 60
     env:
       NEXTEST_TEST_THREADS: 8
     steps:
+      # Actions expressions compare strings case-insensitively, so enforce the
+      # exact candidate ref before touching the checkout or device.
+      - name: Verify candidate ref
+        if: github.event_name == 'push'
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [[ "$REF" != 'refs/heads/quest-queue/main/candidate' ]]; then
+            echo "::error::unexpected push ref: $REF" >&2
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
