@@ -499,11 +499,11 @@ tags = ["tooling"]
 paths = ["sh/api-diff/breaks.test.sh", "sh/api-diff/breaks.awk"]
 run = "sh/api-diff/breaks.test.sh"
 
-[tests.tooling-api-diff-ffi]
+[tests.tooling-ffi-baseline]
 tier = "pr"
 tags = ["tooling"]
-paths = ["sh/api-diff/ffi.test.sh", "sh/api-diff/ffi.sh"]
-run = "sh/api-diff/ffi.test.sh"
+paths = ["sh/api-diff/ffi_baseline.test.py", "sh/api-diff/ffi_baseline.py"]
+run = "python3 sh/api-diff/ffi_baseline.test.py"
 
 [tests.tooling-scope]
 tier = "pr"
