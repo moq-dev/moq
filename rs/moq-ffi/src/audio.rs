@@ -863,22 +863,25 @@ impl MoqAudioConsumer {
 			crate::media::MoqDecodeStart::Latest => moq_audio::decode::Start::Latest,
 		};
 
-		let consumer = broadcast
+		// Only carry the Arc through the driver's poll frames. Returning the full
+		// consumer by value leaves too little stack for Opus on Swift workers.
+		broadcast
 			.driver
-			.watch(async { Ok(moq_audio::decode::Consumer::from_binding(&binding, &cfg, id, config).await?) })
-			.await?;
-
-		let delay = Arc::new(AtomicU64::new(nanos(consumer.delay())));
-		Ok(Arc::new(MoqAudioConsumer {
-			sample_rate: consumer.sample_rate(),
-			channels: consumer.layout().channels(),
-			task: Task::new(ConsumerInner {
-				consumer,
-				delay: delay.clone(),
+			.watch(async {
+				let consumer = moq_audio::decode::Consumer::from_binding(&binding, &cfg, id, config).await?;
+				let delay = Arc::new(AtomicU64::new(nanos(consumer.delay())));
+				Ok(Arc::new(MoqAudioConsumer {
+					sample_rate: consumer.sample_rate(),
+					channels: consumer.layout().channels(),
+					task: Task::new(ConsumerInner {
+						consumer,
+						delay: delay.clone(),
+					})
+					.supervised(broadcast.driver.clone()),
+					delay,
+				}))
 			})
-			.supervised(broadcast.driver.clone()),
-			delay,
-		}))
+			.await
 	}
 }
 
