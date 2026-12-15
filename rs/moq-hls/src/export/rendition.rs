@@ -1921,6 +1921,15 @@ impl Fetch {
 		self.sizing.is_some()
 	}
 
+	/// After a pending poll, only a group already in hand can be waiting for more frames.
+	/// A span lookup or a retry still looking for a copy says nothing about whether it is open.
+	pub(crate) fn waiting_group(&self) -> Option<u64> {
+		let Fetching::Groups { group: Some(read), .. } = &self.state else {
+			return None;
+		};
+		matches!(read.state, GroupReading::Reading { .. }).then_some(read.sequence)
+	}
+
 	/// The row fetched.
 	pub(crate) fn row(&self) -> &segments::Row {
 		&self.row

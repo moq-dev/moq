@@ -871,6 +871,7 @@ impl kio::Task for WatchCatalog {
 #[cfg(test)]
 mod tests {
 	mod cursor;
+	mod stalled;
 
 	use moq_net::frame::Frame;
 	/// Create a group whose first frame is `frame`, in the legacy hang framing.

@@ -17,7 +17,7 @@
 
 use kio::clock::Wall;
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Poll, ready};
 use std::time::Duration;
 
@@ -575,6 +575,7 @@ impl Producer {
 			skip_budget: kio::coop::Budget::new(3),
 			feed: None,
 			fetch: None,
+			progress: Progress::default(),
 		}
 	}
 }
@@ -639,6 +640,67 @@ pub struct Consumer {
 	feed: Option<Feed>,
 	/// The next row's media being fetched or sized, kept across polls.
 	fetch: Option<Fetch>,
+	progress: Progress,
+}
+
+/// Read a recording cursor's status while its owner awaits media.
+#[derive(Clone)]
+pub struct Status(Weak<Mutex<Option<Waiting>>>);
+
+impl Status {
+	/// The open group blocking the last poll of `peek` or `next`, or `None` after the cursor drops.
+	pub fn waiting(&self) -> Option<Waiting> {
+		self.0.upgrade()?.lock().expect("recording status poisoned").clone()
+	}
+}
+
+/// A listed segment waiting for an open media group.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Waiting {
+	/// The rendition's media kind.
+	pub kind: super::Kind,
+	/// The rendition's catalog ID.
+	pub rendition: String,
+	/// The listed segment number.
+	pub segment: u64,
+	/// The group's start in the track's timescale.
+	pub group: u64,
+}
+
+#[derive(Default)]
+struct Progress {
+	waiting: Arc<Mutex<Option<Waiting>>>,
+	// A peek and a fetch read the same row independently, as does a retry.
+	warned: Option<u64>,
+}
+
+impl Progress {
+	fn observe(&mut self, rendition: &Rendition, fetch: &Fetch) {
+		let segment = fetch.row().segment;
+		let mut waiting = self.waiting.lock().expect("recording status poisoned");
+		let Some(group) = fetch.waiting_group() else {
+			*waiting = None;
+			return;
+		};
+		if waiting
+			.as_ref()
+			.is_some_and(|w| w.segment == segment && w.group == group)
+		{
+			return;
+		}
+		*waiting = Some(Waiting {
+			kind: rendition.kind,
+			rendition: rendition.name.clone(),
+			segment,
+			group,
+		});
+		drop(waiting);
+		if self.warned != Some(segment) {
+			self.warned = Some(segment);
+			tracing::warn!(kind = rendition.kind.as_str(), rendition = %rendition.name, segment, group, "recording waits for an open group");
+		}
+	}
 }
 
 /// The live subscription a [`Consumer`] holds on its rendition's media track.
@@ -658,6 +720,11 @@ enum FeedState {
 }
 
 impl Consumer {
+	/// Monitor this cursor without keeping the recording alive.
+	pub fn status(&self) -> Status {
+		Status(Arc::downgrade(&self.progress.waiting))
+	}
+
 	/// The rendition's CMAF init segment, built once and cached; `None` until it can be built
 	/// (an inline-parameter-set codec needs the first segment first).
 	pub async fn init(&self) -> Result<Option<Bytes>> {
@@ -676,6 +743,7 @@ impl Consumer {
 	pub fn poll_peek(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Info>>> {
 		if self.fetch.as_ref().is_some_and(|fetch| !fetch.sizes()) {
 			self.fetch = None;
+			*self.progress.waiting.lock().expect("recording status poisoned") = None;
 		}
 		let (row, bytes) = loop {
 			let Some(fetch) = &mut self.fetch else {
@@ -688,7 +756,9 @@ impl Consumer {
 				self.fetch = Some(Fetch::sizing(row));
 				continue;
 			};
-			let bytes = ready!(fetch.poll_size(&self.rendition, waiter));
+			let bytes = fetch.poll_size(&self.rendition, waiter);
+			self.progress.observe(&self.rendition, fetch);
+			let bytes = ready!(bytes);
 			let row = self.fetch.take().expect("fetching above").row().clone();
 			match bytes? {
 				// `next` yields this row, never skipping past it.
@@ -730,6 +800,7 @@ impl Consumer {
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Segment>>> {
 		if self.fetch.as_ref().is_some_and(Fetch::sizes) {
 			self.fetch = None;
+			*self.progress.waiting.lock().expect("recording status poisoned") = None;
 		}
 		let (row, media) = loop {
 			let Some(fetch) = &mut self.fetch else {
@@ -742,7 +813,9 @@ impl Consumer {
 				self.fetch = Some(Fetch::new(row));
 				continue;
 			};
-			let media = ready!(fetch.poll(&self.rendition, waiter));
+			let media = fetch.poll(&self.rendition, waiter);
+			self.progress.observe(&self.rendition, fetch);
+			let media = ready!(media);
 			// A failure leaves the position for a retry to fetch the row afresh.
 			let row = self.fetch.take().expect("fetching above").row().clone();
 			match media? {
