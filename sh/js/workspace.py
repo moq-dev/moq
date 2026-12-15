@@ -184,7 +184,7 @@ def unmapped(root, paths):
 
 def site_key(root, plan, built):
     """A digest of what the doc site build reads, naming each documented package built this run by its
-    emitted declarations instead of its sources.
+    public declarations instead of its sources.
 
     The declarations carry every type and TSDoc comment the reference validates, so a source edit that
     keeps them changes only what it shows from sources alone, such as source-line links and parameter
@@ -218,9 +218,20 @@ def site_key(root, plan, built):
         check=True,
     ).stdout.decode()
     files = {path for path in listed.split("\0") if path and not any(path.startswith(d + "/src/") for d in declared)}
-    for directory in declared:
-        files |= {str(path.relative_to(root)) for path in (root / directory / "dist").rglob("*.d.ts")}
     digest = hashlib.sha256()
+    published = []
+    for directory in sorted(declared):
+        dist = root / directory / "dist"
+        if (dist / "package.json").is_file():
+            published.append(str(dist))
+        else:
+            files |= {str(path.relative_to(root)) for path in dist.rglob("*.d.ts")}
+    if published:
+        digest.update(
+            subprocess.run(
+                ["bun", "doc/.vitepress/api/declarations.ts", *published], cwd=root, stdout=subprocess.PIPE, check=True
+            ).stdout
+        )
     for name in sorted(files):
         path = root / name
         digest.update(name.encode() + b"\0")

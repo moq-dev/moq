@@ -1,8 +1,8 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fingerprint } from "./fingerprint";
+import { fingerprints } from "./fingerprint";
 
 const roots: string[] = [];
 afterAll(() => {
@@ -26,7 +26,7 @@ function workspace() {
 	write("pkg/src/dep/index.ts", "export const dep = 1;\n");
 	write("pkg/README.md", "# pkg\n");
 	write("shared.ts", "export const shared = 1;\n");
-	const key = () => fingerprint({ root, packages: [join(root, "pkg")] }, []);
+	const key = () => fingerprints({ root, packages: [join(root, "pkg")] }, []).get(realpathSync(join(root, "pkg")));
 	return { key, write };
 }
 

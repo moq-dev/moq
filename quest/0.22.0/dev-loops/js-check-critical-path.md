@@ -22,7 +22,3 @@ Repeat builds to cover, from the deleted `js-check-task-dist-race` quest: [moq-d
 Not in scope, decided 2026-12-11 (maintainer, [moq-dev/moq#11280](https://github.com/moq-dev/moq/pull/11280#issuecomment-7609799525)): ✅ keep `uv run --no-project python sh/js/install.py frozen` (rejected: the original quest's Bun-native install check, measured at 0.06 to 0.26 s per call against a check of about 10 s, which would duplicate `sh/js/install.py`'s fingerprint).
 
 Public API: none. Wire: none.
-
-## Related
-
-- [Doc site rebuild on declaration edits](/quest/0.22.0/dev-loops/doc-site-incremental.md) - the other remaining cost, on declaration-changing edits

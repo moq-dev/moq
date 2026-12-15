@@ -1212,7 +1212,8 @@ writes about 0.87 MiB, so the step fails rather than upload more.
 
 `quest gate python3 bench/js-loop.py` times `sh/js/workspace.py check` and `test`
 (wall and child CPU) after a one-line `@moq/net` edit that keeps its declarations,
-one that changes them, and one from a clean build, restoring the file after each
+one that changes an internal declaration, one that changes public TSDoc, and one
+from a clean build, restoring the file after each
 sample. `--actions`, `--scenarios` and `--samples` narrow a run.
 
 ## Local check capacity

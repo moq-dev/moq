@@ -1,6 +1,17 @@
-import { execFileSync } from "node:child_process";
-import { copyFileSync, readFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+	copyFileSync,
+	cpSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+} from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type DefaultTheme, defineConfig } from "vitepress";
 import llmstxt from "vitepress-plugin-llms";
@@ -28,10 +39,68 @@ const reference = (items: DefaultTheme.SidebarItem[], parent?: string): DefaultT
 const api = reference(JSON.parse(readFileSync(new URL("../lib/js/api/typedoc-sidebar.json", import.meta.url), "utf8")));
 
 const pythonGenerator = fileURLToPath(new URL("../lib/py/build-api.sh", import.meta.url));
-function buildPythonReference(output: string) {
-	rmSync(output, { recursive: true, force: true });
-	execFileSync("bash", [pythonGenerator, output], { stdio: "inherit" });
+const root = fileURLToPath(new URL("../../", import.meta.url));
+
+// Vite cleans outDir during bundling, and the dev server may be serving its
+// own copy. Render elsewhere and install only after both builds succeed.
+async function pythonReference() {
+	const cache = join(root, "node_modules/.cache/moq-sphinx");
+	const hash = createHash("sha256");
+	const files = execFileSync(
+		"git",
+		[
+			"ls-files",
+			"-co",
+			"--exclude-standard",
+			"-z",
+			"--",
+			"py",
+			"uv.lock",
+			"pyproject.toml",
+			"doc/lib/py/build-api.sh",
+		],
+		{ cwd: root, encoding: "utf8" },
+	);
+	for (const file of files.split("\0").filter(Boolean).sort()) {
+		const path = join(root, file);
+		if (existsSync(path)) hash.update(`${file}\0`).update(createHash("sha256").update(readFileSync(path)).digest());
+	}
+	const entry = process.env.GITHUB_ACTIONS === "true" ? undefined : join(cache, hash.digest("hex"));
+	if (entry && existsSync(join(entry, "index.html"))) {
+		console.log("Python API reference: inputs unchanged");
+		return entry;
+	}
+	mkdirSync(cache, { recursive: true });
+	const staging = mkdtempSync(join(cache, ".staging-"));
+	process.once("exit", () => rmSync(staging, { recursive: true, force: true }));
+	await new Promise<void>((resolve, reject) => {
+		const child = spawn("bash", [pythonGenerator, staging], { stdio: "inherit" });
+		child.on("error", reject);
+		child.on("close", (code) => (code === 0 ? resolve() : reject(new Error("Python API reference failed"))));
+	});
+	if (!entry) return staging;
+	try {
+		renameSync(staging, entry);
+	} catch (error) {
+		if (!existsSync(join(entry, "index.html"))) throw error;
+	}
+	return entry;
 }
+
+function installPythonReference(source: string, output: string) {
+	rmSync(output, { recursive: true, force: true });
+	cpSync(source, output, { recursive: true });
+	// Keep just this checkout's latest successful render. Concurrent staging
+	// directories belong to other builds and have a different name.
+	if (process.env.GITHUB_ACTIONS !== "true") {
+		for (const name of readdirSync(dirname(source))) {
+			if (/^[a-f0-9]{64}$/.test(name) && name !== basename(source))
+				rmSync(join(dirname(source), name), { recursive: true, force: true });
+		}
+	}
+}
+
+let python: Promise<string> | undefined;
 
 export default defineConfig({
 	title: "Media over QUIC",
@@ -314,9 +383,18 @@ export default defineConfig({
 		plugins: [
 			{
 				name: "moq-python-reference",
-				apply: "serve",
-				config() {
-					buildPythonReference(fileURLToPath(new URL("../public/lib/py/api/", import.meta.url)));
+				async config(_, { command }) {
+					// Client and SSR builds load this plugin separately.
+					python ??= pythonReference();
+					if (command === "serve") {
+						installPythonReference(
+							await python,
+							fileURLToPath(new URL("../public/lib/py/api/", import.meta.url)),
+						);
+					} else {
+						// Observe an early failure immediately. buildEnd propagates it.
+						void python.catch(() => {});
+					}
 				},
 			},
 			llmstxt({
@@ -334,11 +412,11 @@ export default defineConfig({
 	srcExclude: ["AGENTS.md", "public/**"],
 
 	// A build writes into its own output so a running dev server keeps its reference.
-	buildEnd({ outDir }) {
+	async buildEnd({ outDir }) {
 		// The home page is a Vue layout. Its Markdown equivalent is the docs index.
 		copyFileSync(join(outDir, "llms.txt"), join(outDir, "index.md"));
 		publishSkill(outDir);
-		buildPythonReference(join(outDir, "lib/py/api"));
+		installPythonReference(await (python ?? pythonReference()), join(outDir, "lib/py/api"));
 	},
 
 	ignoreDeadLinks: [
