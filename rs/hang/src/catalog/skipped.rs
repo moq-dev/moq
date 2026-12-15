@@ -68,6 +68,17 @@ pub(crate) struct Probe {
 }
 
 impl Probe {
+	pub fn from_slice(bytes: &[u8]) -> serde_json::Result<Self> {
+		let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+		let probe = Lenient(RootSeed).deserialize(&mut deserializer)?;
+		deserializer.end()?;
+		Ok(probe)
+	}
+
+	pub fn from_value(value: &serde_json::Value) -> serde_json::Result<Self> {
+		Lenient(RootSeed).deserialize(value)
+	}
+
 	/// Refuse a root `version` above [`VERSION`], then an entry that repeats its `version`.
 	///
 	/// A root `version` above this reader means the newer draft changed something it would
@@ -80,12 +91,6 @@ impl Probe {
 			)),
 			_ => Ok(()),
 		}
-	}
-}
-
-impl<'de> serde::Deserialize<'de> for Probe {
-	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-		Lenient(RootSeed).deserialize(deserializer)
 	}
 }
 

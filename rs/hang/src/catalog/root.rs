@@ -252,78 +252,88 @@ impl<'de, E: DeserializeOwned + Default> Deserialize<'de> for Catalog<E> {
 	/// Buffered, so every `version` is read before any section, which a newer draft may have
 	/// reshaped. An entry needing a newer draft is skipped and listed in [`skipped`](Self::skipped).
 	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-		Self::from_value(Strict::deserialize(deserializer)?.0).map_err(serde::de::Error::custom)
+		Self::from_value(deserialize_strict(deserializer)?).map_err(serde::de::Error::custom)
 	}
 }
 
-/// A JSON value that refuses an object repeating a member, which a [`Value`](serde_json::Value)
-/// would silently collapse to its last. Without it, `{"version":5,"version":3}` would read as 3.
-struct Strict(serde_json::Value);
+/// Deserialize a JSON value while refusing an object repeating a member, which a
+/// [`Value`](serde_json::Value) would silently collapse to its last. Without it,
+/// `{"version":5,"version":3}` would read as 3.
+fn deserialize_strict<'de, D: serde::Deserializer<'de>>(
+	deserializer: D,
+) -> std::result::Result<serde_json::Value, D::Error> {
+	struct Strict;
 
-impl<'de> Deserialize<'de> for Strict {
-	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-		struct Visitor;
+	impl<'de> serde::de::DeserializeSeed<'de> for Strict {
+		type Value = serde_json::Value;
 
-		impl<'de> serde::de::Visitor<'de> for Visitor {
-			type Value = serde_json::Value;
+		fn deserialize<D: serde::Deserializer<'de>>(
+			self,
+			deserializer: D,
+		) -> std::result::Result<Self::Value, D::Error> {
+			deserializer.deserialize_any(self)
+		}
+	}
 
-			fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-				f.write_str("any JSON value")
-			}
+	impl<'de> serde::de::Visitor<'de> for Strict {
+		type Value = serde_json::Value;
 
-			fn visit_bool<E>(self, v: bool) -> std::result::Result<Self::Value, E> {
-				Ok(v.into())
-			}
-
-			fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
-				Ok(v.into())
-			}
-
-			fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
-				Ok(v.into())
-			}
-
-			fn visit_f64<E>(self, v: f64) -> std::result::Result<Self::Value, E> {
-				Ok(serde_json::Number::from_f64(v).map_or(serde_json::Value::Null, serde_json::Value::Number))
-			}
-
-			fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
-				Ok(v.into())
-			}
-
-			fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
-				Ok(v.into())
-			}
-
-			fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
-				Ok(serde_json::Value::Null)
-			}
-
-			fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
-				Ok(serde_json::Value::Null)
-			}
-
-			fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
-				let mut items = Vec::new();
-				while let Some(Strict(item)) = seq.next_element()? {
-					items.push(item);
-				}
-				Ok(items.into())
-			}
-
-			fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
-				let mut object = serde_json::Map::new();
-				while let Some((key, Strict(value))) = map.next_entry::<String, Strict>()? {
-					if object.insert(key.clone(), value).is_some() {
-						return Err(serde::de::Error::custom(format!("duplicate member `{key}`")));
-					}
-				}
-				Ok(object.into())
-			}
+		fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+			f.write_str("any JSON value")
 		}
 
-		deserializer.deserialize_any(Visitor).map(Self)
+		fn visit_bool<E>(self, v: bool) -> std::result::Result<Self::Value, E> {
+			Ok(v.into())
+		}
+
+		fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
+			Ok(v.into())
+		}
+
+		fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
+			Ok(v.into())
+		}
+
+		fn visit_f64<E>(self, v: f64) -> std::result::Result<Self::Value, E> {
+			Ok(serde_json::Number::from_f64(v).map_or(serde_json::Value::Null, serde_json::Value::Number))
+		}
+
+		fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+			Ok(v.into())
+		}
+
+		fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
+			Ok(v.into())
+		}
+
+		fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+			Ok(serde_json::Value::Null)
+		}
+
+		fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+			Ok(serde_json::Value::Null)
+		}
+
+		fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+			let mut items = Vec::new();
+			while let Some(item) = seq.next_element_seed(Strict)? {
+				items.push(item);
+			}
+			Ok(items.into())
+		}
+
+		fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+			let mut object = serde_json::Map::new();
+			while let Some((key, value)) = map.next_entry_seed(std::marker::PhantomData::<String>, Strict)? {
+				if object.insert(key.clone(), value).is_some() {
+					return Err(serde::de::Error::custom(format!("duplicate member `{key}`")));
+				}
+			}
+			Ok(object.into())
+		}
 	}
+
+	serde::de::DeserializeSeed::deserialize(Strict, deserializer)
 }
 
 impl Catalog<()> {
@@ -450,9 +460,12 @@ impl<E: DeserializeOwned + Default> Catalog<E> {
 	/// needs a newer moq-hang draft than this crate reads.
 	pub fn from_slice(v: &[u8]) -> Result<Self> {
 		// Probed straight from the bytes first, so an unsupported root `version` is reported before
-		// any other fault; `Strict` then refuses a repeated member, which a `Value` would collapse.
-		serde_json::from_slice::<Probe>(v)?.check()?;
-		Self::from_value(serde_json::from_slice::<Strict>(v)?.0)
+		// any other fault; `deserialize_strict` then refuses a repeated member, which a `Value` would collapse.
+		Probe::from_slice(v)?.check()?;
+		let mut deserializer = serde_json::Deserializer::from_slice(v);
+		let value = deserialize_strict(&mut deserializer)?;
+		deserializer.end()?;
+		Self::from_value(value)
 	}
 
 	/// Parse a catalog from a reader.
@@ -472,7 +485,7 @@ impl<E: DeserializeOwned + Default> Catalog<E> {
 	/// section, which the newer draft may have reshaped; an entry needing a newer draft is
 	/// skipped and reported in [`skipped`](Self::skipped).
 	pub(crate) fn from_value(mut value: serde_json::Value) -> Result<Self> {
-		let probe = Probe::deserialize(&value)?;
+		let probe = Probe::from_value(&value)?;
 		probe.check()?;
 		// Checked, so taken out of what an extension would otherwise receive.
 		if let Some(root) = value.as_object_mut() {

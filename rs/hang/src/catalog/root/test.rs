@@ -956,6 +956,11 @@ fn a_duplicate_version_is_refused() {
 	let repeated = r#"{"video":{"renditions":{"hd":{"codec":"avc1.64001f","codec":"vp8"}}}}"#;
 	assert!(Catalog::<()>::from_str(repeated).is_err(), "{repeated}");
 	assert!(serde_json::from_str::<Catalog>(repeated).is_err(), "{repeated}");
+
+	// Trailing tokens after the root object are refused by both entry points.
+	let trailing = r#"{} {}"#;
+	assert!(Catalog::<()>::from_str(trailing).is_err(), "{trailing}");
+	assert!(serde_json::from_str::<Catalog>(trailing).is_err(), "{trailing}");
 }
 
 #[test]

@@ -191,7 +191,7 @@ impl<'de> serde::de::Visitor<'de> for Check<'_> {
 		let Check { scratch, depth } = self;
 		let mut len = 0;
 		let mut ordered = true;
-		while let Some(Key(key)) = map.next_key::<Key<'de>>()? {
+		while let Some(key) = map.next_key_seed(Key)? {
 			{
 				if scratch.keys.len() <= depth {
 					scratch.keys.resize_with(depth + 1, Vec::new);
@@ -233,28 +233,30 @@ impl<'de> serde::de::Visitor<'de> for Check<'_> {
 	}
 }
 
-pub(crate) struct Key<'de>(pub(crate) std::borrow::Cow<'de, str>);
+pub(crate) struct Key;
 
-impl<'de> serde::Deserialize<'de> for Key<'de> {
-	fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+impl<'de> serde::de::DeserializeSeed<'de> for Key {
+	type Value = std::borrow::Cow<'de, str>;
+
+	fn deserialize<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<Self::Value, D::Error> {
 		struct KeyVisitor;
 		impl<'de> serde::de::Visitor<'de> for KeyVisitor {
-			type Value = Key<'de>;
+			type Value = std::borrow::Cow<'de, str>;
 
 			fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
 				formatter.write_str("a JSON object key")
 			}
 
 			fn visit_borrowed_str<E: serde::de::Error>(self, value: &'de str) -> Result<Self::Value, E> {
-				Ok(Key(std::borrow::Cow::Borrowed(value)))
+				Ok(std::borrow::Cow::Borrowed(value))
 			}
 
 			fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-				Ok(Key(std::borrow::Cow::Owned(value.to_owned())))
+				Ok(std::borrow::Cow::Owned(value.to_owned()))
 			}
 
 			fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
-				Ok(Key(std::borrow::Cow::Owned(value)))
+				Ok(std::borrow::Cow::Owned(value))
 			}
 		}
 		decoder.deserialize_str(KeyVisitor)
