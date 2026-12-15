@@ -32,7 +32,8 @@
 //!     whether or not anyone is watching, unless `encode::Capture::on_demand`
 //!     limits it to while a subscriber is. Requires the `capture` feature.
 //!   - [`encode::Producer`] encodes [`Frame`]s you supply (from capture, a
-//!     decoder, or your own pixels via [`Surface::rgba`]) and publishes them,
+//!     decoder, or your own pixels via [`Surface::rgba`] or [`I420::from_rgb`]
+//!     and its siblings) and publishes them,
 //!     following the connection's bandwidth grant between frames when
 //!     `encode::Options::bandwidth` carries the connection's allocator (the
 //!     default holds the configured bitrate). While nobody subscribes, a

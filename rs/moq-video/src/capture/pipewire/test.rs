@@ -259,6 +259,24 @@ fn frame_data_size_covers_every_sampled_row() {
 	);
 }
 
+/// A crop may omit the last row's padding even when all pixels are present.
+#[test]
+fn padded_packed_rgb_frame_converts() {
+	let layout = FrameLayout {
+		stride: 4 * 4 + 8,
+		width: 4,
+		height: 2,
+		source_height: 2,
+	};
+	let allocation = vec![0x80; 256];
+	for format in [VideoFormat::BGRx, VideoFormat::RGBx] {
+		let required = frame_data_size(format, layout).unwrap();
+		let bytes = chunk_bytes(&allocation, 0, required).unwrap();
+		let frame = convert(format, &bytes, layout, None).unwrap();
+		assert_eq!((frame.width, frame.height), (4, 2), "{format:?}");
+	}
+}
+
 #[test]
 fn wrapped_chunk_is_reassembled() {
 	let data = [0, 1, 2, 3, 4, 5];

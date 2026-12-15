@@ -1594,12 +1594,12 @@ enum Picture {
 fn packed_rgb(
 	bytes: &[u8],
 	layout: FrameLayout,
-	convert: fn(&[u8], u32, Size) -> Result<I420, Error>,
+	convert: fn(&[u8], u32, Size, Color) -> Result<I420, Error>,
 ) -> Result<I420, Error> {
 	let size = Size::new(layout.width, layout.height);
 	let stride = layout.stride as usize;
 	if bytes.len() / stride >= layout.height as usize {
-		return convert(bytes, layout.stride, size);
+		return convert(bytes, layout.stride, size, Color::infer(size));
 	}
 	let width = layout.width * 4;
 	let mut packed = Vec::with_capacity(width as usize * layout.height as usize);
@@ -1609,7 +1609,7 @@ fn packed_rgb(
 			.ok_or_else(|| Error::codec(anyhow::anyhow!("incomplete PipeWire RGB row")))?;
 		packed.extend_from_slice(pixels);
 	}
-	convert(&packed, width, size)
+	convert(&packed, width, size, Color::infer(size))
 }
 
 /// Convert one strided frame to tightly-packed I420.
