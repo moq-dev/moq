@@ -11322,9 +11322,11 @@ fn freeing_a_credential_offline_cancels_it() {
 	let (client, states) = dial_tcp(&server.addr, "moq-lite-07", 0, true);
 
 	let cancelled = mint(client, b"cancelled");
-	let answer = answering(cancelled);
+	// Keep the verdict task unpolled until the peer has seen the next token.
+	let answer = ProtocolCallback::new();
+	let callback = unsafe { ffi::OnStatus::new(answer.ptr, Some(protocol_callback)).unwrap() };
+	let task = auth::answer_task(ffi::parse_id(cancelled).unwrap(), callback).unwrap();
 	assert_eq!(moq_credential_free(cancelled), 0);
-	assert_eq!(answer.recv().0, MOQ_ERROR_MOQ, "freeing ends the wait");
 
 	server.admit();
 	recv_connected(&states);
@@ -11334,6 +11336,8 @@ fn freeing_a_credential_offline_cancels_it() {
 		b"later",
 		"the freed token never reached the peer"
 	);
+	ffi::RUNTIME.spawn(task);
+	assert_eq!(answer.recv().0, MOQ_ERROR_MOQ, "freeing ends the wait");
 	assert_eq!(moq_credential_free(later), 0);
 	assert_eq!(moq_session_close(client), 0);
 	states.recv_terminal();
