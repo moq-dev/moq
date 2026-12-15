@@ -93,6 +93,7 @@ export namespace Legacy {
 export namespace Loc {
 	export class Format implements Format_1 {
 		constructor(kind?: "audio" | "data" | "video");
+		constructor(config: AudioConfig | VideoConfig);
 		decode(frame: Uint8Array): import("@moq/hang/container").Frame[];
 		end(frame: import("@moq/hang/container").Frame): Net.Clock.Duration | undefined;
 		readonly kind: "audio" | "data" | "video";

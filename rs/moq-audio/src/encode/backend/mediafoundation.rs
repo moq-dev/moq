@@ -565,7 +565,7 @@ mod tests {
 			let (rate, channels) = (48_000, layout.channels() as usize);
 			let mut encoder = Encoder::new(&config(rate, layout)).unwrap();
 			assert_eq!(encoder.name(), NAME);
-			assert_eq!(encoder.folded_delay(), 0);
+			assert_eq!(encoder.unsignaled_delay(), 0);
 
 			let full = 24;
 			let tail = 300;

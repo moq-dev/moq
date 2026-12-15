@@ -267,3 +267,95 @@ fn flapping(flapping: &mut Flapping) {
 fn main() {
 	swole::main();
 }
+
+/// One 20 ms PCM packet per language per iteration, through the actual live subscriptions.
+struct Audio {
+	_broadcast: moq_net::broadcast::Producer,
+	_catalog: moq_mux::catalog::Producer,
+	tracks: Vec<moq_net::track::Producer>,
+	outputs: Vec<moq_net::track::Subscriber>,
+	at: u64,
+	runtime: tokio::runtime::Runtime,
+}
+
+fn audio_ladder(case: &str) -> Audio {
+	let (sources, targets) = case.split_once('x').unwrap();
+	let sources = sources.parse::<usize>().unwrap();
+	let targets = targets.parse::<usize>().unwrap();
+	let runtime = tokio::runtime::Builder::new_current_thread()
+		.enable_all()
+		.build()
+		.unwrap();
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut tracks = Vec::new();
+	{
+		let mut edit = catalog.modify(None).unwrap();
+		for index in 0..sources {
+			let name = format!("source/{index}");
+			let mut audio = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
+			audio.label = Some(name.clone());
+			edit.audio.insert(&name, audio).unwrap();
+			tracks.push(
+				broadcast
+					.create_track(name, hang::container::track_info(hang::catalog::PRIORITY.audio))
+					.unwrap(),
+			);
+		}
+	}
+	let mut config = Config::default();
+	for index in 0..targets {
+		let mut rung = moq_transcode::AudioRung::new(moq_audio::encode::Codec::Opus);
+		rung.bitrate = Some(moq_net::bandwidth::Rate::from_bps(32_000 * (index as u64 + 1)));
+		config.audio.push(rung);
+	}
+	let output = moq_net::broadcast::Info::new().produce();
+	let consumer = output.consume();
+	let transcoder = moq_transcode::Transcoder::new(broadcast.consume(), output, config).unwrap();
+	runtime.spawn(transcoder.run());
+	let outputs = runtime.block_on(async {
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(consumer.track(hang::Catalog::DEFAULT_NAME).unwrap());
+		let audio = catalogs.next().await.unwrap().unwrap().value.audio;
+		let mut outputs = Vec::new();
+		for (name, _) in audio.enabled() {
+			outputs.push(consumer.track(name).unwrap().subscribe(None).await.unwrap());
+		}
+		assert_eq!(outputs.len(), sources * targets);
+		for track in &tracks {
+			let mut demand = track.demand();
+			while !demand.wanted_changed().await.unwrap() {}
+		}
+		outputs
+	});
+	Audio {
+		_broadcast: broadcast,
+		_catalog: catalog,
+		tracks,
+		outputs,
+		at: 0,
+		runtime,
+	}
+}
+
+#[swole::bench(args = ["1x1", "1x3", "3x1", "3x3"], setup = audio_ladder)]
+fn audio_fanout(audio: &mut Audio) {
+	let timestamp = moq_net::Timestamp::from_micros(audio.at).unwrap();
+	audio.at += 20_000;
+	let mut data = bytes::BytesMut::new();
+	let payload = (0..960)
+		.flat_map(|n| ((n as f32 * 0.1).sin() * 0.2).to_le_bytes())
+		.collect::<Vec<_>>()
+		.into();
+	hang::container::Frame { timestamp, payload }.encode(&mut data).unwrap();
+	let frame = moq_net::frame::Frame::new(timestamp, data.freeze());
+	audio.runtime.block_on(async {
+		for track in &audio.tracks {
+			track.append_group(frame.clone()).unwrap().finish_at(audio.at).unwrap();
+		}
+		for output in &mut audio.outputs {
+			let mut group = output.recv_group().await.unwrap().unwrap();
+			assert_eq!(group.start, timestamp.value());
+			group.read_frame().await.unwrap().unwrap();
+		}
+	});
+}

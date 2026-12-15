@@ -1,4 +1,4 @@
-//! Which renditions are encoding, and how much each has produced.
+//! Which video renditions are encoding, and how much each has produced.
 //!
 //! Nothing is encoded until a consumer asks for a rung, so a transcoder that is
 //! publishing a catalog and a transcoder that is saturating a GPU look identical
@@ -381,7 +381,7 @@ impl Drop for Guard {
 	}
 }
 
-/// A cursor over the renditions this transcoder produces.
+/// A cursor over the video renditions this transcoder produces.
 ///
 /// Shaped like [`moq_net::announce::Consumer`]: it yields one rendition at a
 /// time rather than a snapshot of the whole ladder, and it starts before the

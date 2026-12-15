@@ -4,6 +4,7 @@ import { Duration, type Installed } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { type Group, Errors as NetError, SessionCode, StreamCode, Time, Track, Varint } from "@moq/net";
 import { hooks } from "../../../net/src/internal.ts";
+import { AudioConfigSchema } from "../catalog/audio.ts";
 import { decodeInitSegment, type InitSegment } from "../cmaf/decode.ts";
 import { Format as CmafFormat } from "../cmaf/format.ts";
 import { Consumer, type Read } from "./consumer.ts";
@@ -1182,6 +1183,39 @@ test("Consumer reads nothing after close, even the frame a gap was returned ahea
 	expect(await consumer.next()).toBeUndefined();
 	track.finish();
 	track.close();
+});
+
+test("LOC preserves Opus packet duration across pre-skip", () => {
+	const format = new Loc.Format(
+		AudioConfigSchema.parse({ codec: "opus", sampleRate: 48_000, numberOfChannels: 1, container: { kind: "loc" } }),
+	);
+	const [packet] = format.decode(encodeLocFrame(0, new Uint8Array([0xf8, 0xff, 0xfe])));
+	expect(packet.duration).toEqual(Duration.millis(20));
+});
+
+test("Consumer reports an audio end between media and the codec drain", async () => {
+	const track = micro("audio");
+	const consumer = new Consumer(track.subscribe(), { format: new LegacyFormat("audio") });
+	const group = hooks.createEmpty(track, 0n);
+	for (const [timestamp, payload] of [
+		[0, [1]],
+		[25_000, []],
+		[20_000, [2]],
+	] as const) {
+		group.writeFrame({
+			payload: encodeLegacyFrame(timestamp, new Uint8Array(payload)),
+			timestamp: Time.Timestamp.fromMicros(0),
+		});
+	}
+	group.finish();
+	track.finish();
+	track.close();
+	await flush();
+	expect(frameOf(await consumer.next()).timestamp.asMicros()).toBe(0);
+	expect(await consumer.next()).toEqual({ kind: "end", group: 0n, end: Duration.micros(25_000) });
+	expect(frameOf(await consumer.next()).timestamp.asMicros()).toBe(20_000);
+	expect(await consumer.next()).toBeUndefined();
+	consumer.close();
 });
 
 test("Consumer keeps a trailing duration marker internal", async () => {

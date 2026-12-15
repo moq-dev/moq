@@ -524,7 +524,7 @@ export class Consumer {
 	}
 
 	// Observe one decoded sample of the group keyed `start` for the arrival estimate: media is observed,
-	// and a marker ahead of any media (`media` false) declares an end.
+	// and an audio marker or a marker ahead of any media declares an end.
 	#note(start: bigint, marker: boolean, media: boolean, timestamp: Duration, arrived: number): void {
 		// Observed before any gap handling or age budget: a target derived from what survives the
 		// budget would only ever confirm the budget it was cut to.
@@ -537,8 +537,7 @@ export class Consumer {
 			this.#jitter.observe(arrived, timestamp.asMillis());
 			const spread = this.#jitter.measured;
 			if (spread !== this.#spread.peek().asMillis()) this.#spread.set(Duration.millis(spread));
-		} else if (!media) {
-			// Only a marker ahead of any media declares an end; one after it is a frame's endpoint.
+		} else if (!media || this.#format.kind === "audio") {
 			this.#declare(start);
 		}
 	}
@@ -1104,8 +1103,9 @@ export class Consumer {
 					const end = this.#format.end?.(frame);
 					if (end !== undefined) {
 						this.#updateBuffered();
-						// A trailing endpoint is the last frame's duration: it moves the edge, nothing else.
-						if (key === this.#mediaGroup) {
+						// Only video uses a trailing endpoint for duration. Audio can drain
+						// padded packets after a marker in a group that already carried media.
+						if (key === this.#mediaGroup && this.#format.kind !== "audio") {
 							this.#advance(end.asMicros());
 							continue;
 						}
