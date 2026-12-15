@@ -499,6 +499,12 @@ tags = ["tooling"]
 paths = ["sh/api-diff/breaks.test.sh", "sh/api-diff/breaks.awk"]
 run = "sh/api-diff/breaks.test.sh"
 
+[tests.tooling-api-diff-ffi]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/api-diff/ffi.test.sh", "sh/api-diff/ffi.sh"]
+run = "sh/api-diff/ffi.test.sh"
+
 [tests.tooling-scope]
 tier = "pr"
 tags = ["tooling"]
