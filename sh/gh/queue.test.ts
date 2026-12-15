@@ -19,8 +19,9 @@ assert.equal(
 
 // Queue is the one merge group and Kixel Queue candidate build: the main and
 // release rulesets require the `Merge queue / CI` context, which queue-pr.yml
-// reports (skipped) on their PRs and the build below reports from the queue, on
-// a `public` runner, without secrets.
+// reports (skipped) on release PRs (main lands via Kixel Queue with
+// `--candidate-check`) and the build below reports from the queue, on a
+// `public` runner, without secrets.
 const candidateRef = "refs/heads/quest-queue/main/candidate";
 const candidatePush = `github.event_name == 'push' && !github.event.deleted && github.ref == '${candidateRef}'`;
 const assertExactCandidateGuard = (
@@ -253,11 +254,11 @@ try {
 	rmSync(nvidiaScopeRepo, { recursive: true, force: true });
 }
 
-// queue-pr.yml reports `Merge queue / CI` skipped on main PRs, and on a dispatched
-// open main PR head, with nothing but `checks: write` and `pull-requests: read`.
+// queue-pr.yml reports `Merge queue / CI` skipped on release PRs, and on a dispatched
+// open PR head, with nothing but `checks: write` and `pull-requests: read`.
 const queuePr = await workflow("queue-pr");
 assert.deepEqual(Object.keys(queuePr.on).sort(), ["pull_request", "workflow_dispatch"]);
-assert.deepEqual(queuePr.on.pull_request.branches, ["main", "release"]);
+assert.deepEqual(queuePr.on.pull_request.branches, ["release"]);
 assert.ok(queuePr.on.pull_request.types.includes("edited"), "retargeting a PR must report the context");
 assert.equal(queuePr.on.pull_request.paths, undefined, "the required context must always report");
 assert.ok(queuePr.on.workflow_dispatch.inputs.sha.required);
