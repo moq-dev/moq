@@ -4719,6 +4719,44 @@ test("an exact scope never keeps a prefix it dropped", async () => {
 	origin.close();
 });
 
+// A covering listing rooted at `room/a`, which the reader may not ask for, shows a peer's claim on
+// `room` there when it serves the reader's `room/a/b`, also when the listing is open before the
+// claim arrives and its root row is worked out again.
+test("a listing rooted beneath a peer's exact claim shows it as it arrives", async () => {
+	for (const order of ["before", "after"] as const) {
+		const origin = new Producer();
+		const exact = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
+		const reader = origin.scopeExact(Path.from("room/a"), [Path.from("b")]);
+		const open = () => announcedView(reader, Path.empty(), { covering: true });
+		const early = order === "before" ? await open() : undefined;
+		const handle = wireOf(exact).receive(Path.from("room"), WireRoute.normalize({ identity: Identity.random() }));
+		await settle();
+		const view = early ?? (await open());
+		expect({ order, shown: [...view.peek().keys()] }).toEqual({ order, shown: [Path.empty()] });
+		await view.close();
+		handle.close();
+		origin.close();
+	}
+});
+
+// An exact listing of `room/a` asks for `room/a` itself, which a peer's claim on `room` through
+// exact `room` and `room/a/b` does not serve, though it serves `room/a/b` beneath it.
+test("an exact listing beneath a peer's exact claim does not show it", async () => {
+	for (const order of ["before", "after"] as const) {
+		const origin = new Producer();
+		const exact = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
+		const open = () => announcedView(origin, Path.from("room/a"), { exact: true });
+		const early = order === "before" ? await open() : undefined;
+		const handle = wireOf(exact).receive(Path.from("room"), WireRoute.normalize({ identity: Identity.random() }));
+		await settle();
+		const view = early ?? (await open());
+		expect({ order, shown: [...view.peek().keys()] }).toEqual({ order, shown: [] });
+		await view.close();
+		handle.close();
+		origin.close();
+	}
+});
+
 // A listing rooted at a path the reader may ask for stands, at its root, for a request there: a
 // claim above the root shows only if it serves the root itself, not a deeper exact path.
 test("a listing rooted at an exact path shows a claim above it only if it serves the root", async () => {
