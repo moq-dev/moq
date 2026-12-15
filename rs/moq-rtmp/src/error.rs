@@ -22,7 +22,7 @@ pub enum Error {
 	#[error("rtmp session: {0}")]
 	Session(String),
 
-	/// The client cannot play the broadcast, as the rejection sent to it said.
+	/// The RTMP peer cannot receive the broadcast's codecs.
 	#[error("unsupported: {0}")]
 	Unsupported(String),
 }

@@ -31,6 +31,7 @@ use bytes::Bytes;
 use kodecs_rtmp::handshake::{Handshake, HandshakeInProgress, PeerType};
 use kodecs_rtmp::sessions::{ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishMode};
 use kodecs_rtmp::time::RtmpTimestamp;
+use moq_mux::catalog::{CatalogFormat, Stream as CatalogStream};
 use moq_mux::container::flv::{Export as FlvExport, Import as FlvImport};
 use moq_net::origin;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -38,7 +39,7 @@ use tokio::net::TcpStream;
 
 use crate::Result;
 use crate::flv;
-use crate::server::{Conn, Stream};
+use crate::server::{Capabilities, Conn, Stream, play_selection};
 use crate::session::ClientSession;
 use url::Url;
 
@@ -61,6 +62,7 @@ const READ_BUFFER: usize = 16 * 1024;
 pub struct Client<S = Conn> {
 	stream: S,
 	session: ClientSession,
+	capabilities: Capabilities,
 	/// Session results queued during connect, drained by the first publish/pull.
 	work: VecDeque<ClientSessionResult>,
 	/// The `<app>` this client connected to, logged in place of the stream key.
@@ -287,12 +289,16 @@ impl<S: Stream> Client<S> {
 		// Pump until the server accepts the connect; queue anything else for the
 		// caller's direction to drain.
 		let mut buffer = [0u8; READ_BUFFER];
-		'connect: loop {
+		let capabilities = 'connect: loop {
 			while let Some(result) = work.pop_front() {
 				match result {
 					ClientSessionResult::OutboundResponse(packet) => stream.write_all(&packet.bytes).await?,
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => {
-						break 'connect;
+					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted {
+						video_fourccs,
+						audio_fourccs,
+						..
+					}) => {
+						break 'connect Capabilities::ingest(video_fourccs, audio_fourccs);
 					}
 					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestRejected {
 						code,
@@ -315,9 +321,10 @@ impl<S: Stream> Client<S> {
 				.handle_input(&buffer[..n])
 				.map_err(|e| crate::Error::Session(format!("rtmp handle_input: {e:?}")))?;
 			work.extend(results);
-		}
+		};
 
 		Ok(Self {
+			capabilities,
 			stream,
 			session,
 			work,
@@ -329,6 +336,8 @@ impl<S: Stream> Client<S> {
 	/// Push a MoQ broadcast out to the remote: request `publish` on the [`Push`]'s stream
 	/// key, mux its source to FLV, and send each tag as an RTMP audio/video message
 	/// until the broadcast ends or the connection drops.
+	/// Selects the best rendition per kind the server accepts, returning
+	/// [`crate::Error::Unsupported`] if an enabled kind has no compatible rendition.
 	///
 	/// This future resolves when the broadcast ends, so callers usually run it on its own
 	/// task.
@@ -354,14 +363,36 @@ impl<S: Stream> Client<S> {
 		let queued = std::mem::take(&mut self.work);
 		self.drain(queued).await?;
 
-		let catalog = source
-			.catalog::<()>(moq_mux::catalog::CatalogFormat::default())
-			.await
-			.map_err(|e| crate::Error::Session(format!("init FLV export: {e}")))?;
+		let mut buffer = [0u8; READ_BUFFER];
+		let select = {
+			let mut check = source.catalog::<()>(CatalogFormat::default()).await?;
+			// Keep answering control traffic while a live source waits for its first media.
+			loop {
+				tokio::select! {
+					snapshot = check.next() => {
+						let Some(snapshot) = snapshot? else {
+							return self.finish_publish().await;
+						};
+						let catalog = snapshot.value;
+						if catalog.video.enabled().next().is_some() || catalog.audio.enabled().next().is_some() {
+							break play_selection(&catalog, &self.capabilities).map_err(crate::Error::Unsupported)?;
+						}
+					}
+					res = self.stream.read(&mut buffer) => {
+						let n = res?;
+						if n == 0 {
+							return Ok(());
+						}
+						self.publish_input(&buffer[..n]).await?;
+					}
+				}
+			}
+		};
+		// As in Play::accept, restart from the current snapshot and filter all later updates.
+		let catalog = source.catalog::<()>(CatalogFormat::default()).await?.select(select);
 		let mut export = FlvExport::new(source, catalog)
 			.with_delay(moq_mux::container::Delay::default().with_min(delay).with_max(delay));
 		let mut tags = flv::TagReader::new();
-		let mut buffer = [0u8; READ_BUFFER];
 
 		loop {
 			tokio::select! {
@@ -382,15 +413,7 @@ impl<S: Stream> Client<S> {
 							}
 						}
 					}
-					// The broadcast finished: unpublish, so the remote's ingest ends cleanly too.
-					None => {
-						let packet = self
-							.session
-							.stop_publishing()
-							.map_err(|e| crate::Error::Session(format!("rtmp stop publish: {e:?}")))?;
-						self.stream.write_all(&packet.bytes).await?;
-						break;
-					}
+					None => return self.finish_publish().await,
 				},
 				// Server input (acks, pings): feed the session so it stays healthy.
 				res = self.stream.read(&mut buffer) => {
@@ -398,17 +421,32 @@ impl<S: Stream> Client<S> {
 					if n == 0 {
 						break;
 					}
-					let results = self
-						.session
-						.handle_input(&buffer[..n])
-						.map_err(|e| crate::Error::Session(format!("rtmp handle_input: {e:?}")))?;
-					self.drain(results).await?;
+					self.publish_input(&buffer[..n]).await?;
 				}
 			}
 		}
 
 		self.stream.shutdown().await.ok();
 		Ok(())
+	}
+
+	// Unpublish even when the broadcast ended before its first media.
+	async fn finish_publish(mut self) -> Result<()> {
+		let packet = self
+			.session
+			.stop_publishing()
+			.map_err(|e| crate::Error::Session(format!("rtmp stop publish: {e:?}")))?;
+		self.stream.write_all(&packet.bytes).await?;
+		self.stream.shutdown().await.ok();
+		Ok(())
+	}
+
+	async fn publish_input(&mut self, input: &[u8]) -> Result<()> {
+		let results = self
+			.session
+			.handle_input(input)
+			.map_err(|e| crate::Error::Session(format!("rtmp handle_input: {e:?}")))?;
+		self.drain(results).await
 	}
 
 	/// Publish on `stream_key` at the remote for a [`Publish`](crate::Publish) to relay its
@@ -1054,6 +1092,7 @@ mod tests {
 			let (stream, _peer) = tokio::io::duplex(1);
 			let session = ClientSession::new(ClientSessionConfig::new());
 			let mut client = Client {
+				capabilities: Capabilities::default(),
 				stream,
 				session,
 				work: VecDeque::new(),
@@ -1096,6 +1135,7 @@ mod tests {
 			},
 		));
 		let mut client = Client {
+			capabilities: Capabilities::default(),
 			stream,
 			session,
 			work,
@@ -1135,6 +1175,7 @@ mod tests {
 			let (stream, _peer) = tokio::io::duplex(1024);
 			let session = ClientSession::new(ClientSessionConfig::new());
 			let mut client = Client {
+				capabilities: Capabilities::default(),
 				stream,
 				session,
 				work: VecDeque::new(),

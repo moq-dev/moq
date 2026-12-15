@@ -11,6 +11,7 @@ async fn ignored_events_trace_only_the_kind() {
 	};
 	let (stream, _peer) = tokio::io::duplex(1024);
 	let mut client = Client {
+		capabilities: Capabilities::default(),
 		stream,
 		session: ClientSession::new(ClientSessionConfig::new()),
 		work: VecDeque::new(),
