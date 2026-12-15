@@ -1790,9 +1790,12 @@ impl RouteEntry {
 	/// exact paths. Filed beneath its prefix, a claim limited to exact paths is filed at each
 	/// one there, so the filing serves only its own path and a deeper one serves the rest.
 	fn authorizes(&self, path: &Path) -> bool {
-		self.permits(path)
-			&& self.exact.admits(path)
-			&& (self.below == 0 || self.exact.is_whole() || *path == self.prefix)
+		self.permits(path) && self.exact.admits(path) && (!self.serves_only_its_prefix() || *path == self.prefix)
+	}
+
+	/// Whether this filing serves its own path alone: see [`Self::authorizes`].
+	fn serves_only_its_prefix(&self) -> bool {
+		self.below > 0 && !self.exact.is_whole()
 	}
 
 	/// Whether the absolute `path` is outside what the announcing producer excludes and hides.
@@ -2307,8 +2310,22 @@ impl TableCursor {
 			true => self.root.as_str(),
 			false => entry.prefix.as_str(),
 		};
+		let serves = |path: &Path| self.allowed.matches(path.as_str()) && entry.authorizes(path);
+		// A filing that serves only its own path needs only that one looked up.
+		if entry.serves_only_its_prefix() {
+			return entry.prefix.as_str() == from
+				&& Exact::holds(only, from)
+				&& self.exact.paths().is_none_or(|mine| Exact::holds(mine, from))
+				&& serves(&entry.prefix);
+		}
 		let Some(mine) = self.exact.paths() else {
-			// The claim's paths at or beneath both a prefix of the scope and `from`.
+			// The claim's paths at or beneath both a prefix of the scope and `from`: each of the
+			// claim's paths looked up in the scope, or each prefix of the scope's run of the
+			// claim's paths, whichever is fewer.
+			let run = || Exact::within(only, from);
+			if run().take(self.allowed.len() + 1).count() <= self.allowed.len() {
+				return run().any(serves);
+			}
 			return self.allowed.iter().any(|member| {
 				let at = match (member.matches(from), Exact::under(member.as_str(), from)) {
 					(true, _) => from,
@@ -2318,7 +2335,6 @@ impl TableCursor {
 				Exact::within(only, at).any(|path| entry.authorizes(path))
 			});
 		};
-		let serves = |path: &Path| self.allowed.matches(path.as_str()) && entry.authorizes(path);
 		if let Ok(index) = only.binary_search_by(|path| path.as_str().cmp(from))
 			&& Exact::holds(mine, from)
 			&& serves(&only[index])
