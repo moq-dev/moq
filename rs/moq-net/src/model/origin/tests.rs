@@ -12268,19 +12268,26 @@ async fn a_fetch_refused_after_the_table_moved_asks_its_route_again() {
 async fn scope_exact_claim_is_not_listed_to_a_reader_limited_to_other_exact_paths() {
 	// The handle's exact paths, the prefixes it claims, the reader's paths that the advertisement
 	// serves, and others: beneath the advertisement's own exact path, beside it, beneath it while
-	// sharing one of the handle's exact paths that it does not reach, or sharing a deeper one.
+	// sharing one of the handle's exact paths that it does not reach, sharing a deeper one, or
+	// beside it under a name that starts with its own, with a path beneath it so the listing reaches it.
 	type Layout = (
 		&'static [&'static str],
 		&'static [&'static str],
 		&'static [&'static str],
 		&'static [&'static str],
 	);
-	let layouts: [Layout; 5] = [
+	let layouts: [Layout; 6] = [
 		(&["room"], &["", "room"], &["room"], &["room/y"]),
 		(&["room/b", "room/c"], &["room/b"], &["room/b"], &["room/c"]),
 		(&["room", "x"], &["room"], &["room"], &["room/y", "x"]),
 		(&["room", "room/a/b"], &["", "room"], &["room/a/b"], &["room/y"]),
 		(&["room", "room/a/b"], &["room"], &["room"], &["room/a"]),
+		(
+			&["room/a", "room/ab"],
+			&["room/a"],
+			&["room/a"],
+			&["room/ab", "room/a/x"],
+		),
 	];
 	for (exact, claims, mine, other) in layouts {
 		let kinds = claims.iter().map(|prefix| (true, *prefix)).chain([(false, exact[0])]);

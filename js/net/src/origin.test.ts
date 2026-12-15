@@ -4113,13 +4113,15 @@ test("a claim from an exact scope is shown where requests reach it", async () =>
 test("a claim from an exact scope is not shown to a reader limited to other exact paths", async () => {
 	// The handle's exact paths, the prefixes it claims, the reader's paths that the advertisement
 	// serves, and others: beneath the advertisement's own exact path, beside it, beneath it while
-	// sharing one of the handle's exact paths that it does not reach, or sharing a deeper one.
+	// sharing one of the handle's exact paths that it does not reach, sharing a deeper one, or
+	// beside it under a name that starts with its own, with a path beneath it so the listing reaches it.
 	const layouts = [
 		{ exact: ["room"], at: ["", "room"], mine: ["room"], other: ["room/y"] },
 		{ exact: ["room/b", "room/c"], at: ["room/b"], mine: ["room/b"], other: ["room/c"] },
 		{ exact: ["room", "x"], at: ["room"], mine: ["room"], other: ["room/y", "x"] },
 		{ exact: ["room", "room/a/b"], at: ["", "room"], mine: ["room/a/b"], other: ["room/y"] },
 		{ exact: ["room", "room/a/b"], at: ["room"], mine: ["room"], other: ["room/a"] },
+		{ exact: ["room/a", "room/ab"], at: ["room/a"], mine: ["room/a"], other: ["room/ab", "room/a/x"] },
 	];
 	for (const { exact, at, mine, other } of layouts) {
 		for (const kind of [...at.map((prefix) => ({ claim: prefix })), { broadcast: exact[0] }]) {
