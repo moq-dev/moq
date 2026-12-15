@@ -64,5 +64,7 @@ pub(crate) async fn dial(
 	for mid in mids {
 		session.open_media(mid)?;
 	}
-	session::end("whep client", session.run().await)
+	session::end("whep client", session.run().await)?;
+	session.finish()?;
+	Ok(())
 }

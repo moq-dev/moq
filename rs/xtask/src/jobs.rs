@@ -87,6 +87,7 @@ git grep --untracked -nE '(^|[^[:alnum:]_])(set_var|remove_var)[[:space:]]*\(' -
 				lint("cargo fmt --all --check");
 				lint("rustfmt --check --edition 2024 fuzz/fuzz_targets/*/*.rs");
 				if env::var_os("CI_STRICT").is_some_and(|value| !value.is_empty()) {
+					lint(r#"python3 sh/rs/c_char.py "$@""#);
 					lint(r#"RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked --no-deps "$@""#);
 				}
 				lint("cargo shear --deny-warnings");

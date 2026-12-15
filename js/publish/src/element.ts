@@ -226,6 +226,9 @@ export default class MoqPublish extends HTMLElement {
 	/** The selected input sources driving capture, read-only. */
 	readonly sources = readonlys(this.#sources);
 
+	/** @internal Startup failure shown in the picker until the next selection. */
+	readonly cameraError = new Signal<Error | undefined>(undefined);
+
 	// The captured media tracks, written by #runSource. Fed to the video and audio captures, so
 	// consumers read them back via `video.capture` / `audio.capture` rather than here.
 	#videoSource = new Signal<Video.Source | undefined>(undefined);
@@ -343,6 +346,16 @@ export default class MoqPublish extends HTMLElement {
 
 		Announce.run(this.signals, this.#announcing, {
 			mode: this.controls.announce,
+			camera: this.signals.computed((effect) => {
+				const video = effect.get(this.sources.video);
+				return video instanceof Source.Camera ? effect.get(video.out.state) : undefined;
+			}),
+			onCameraError: (error) => {
+				if (this.source !== "camera") return;
+				this.cameraError.set(error);
+				// Changing selection closes both devices, including any pending microphone request.
+				this.source = undefined;
+			},
 			source: this.signals.computed((effect) =>
 				effect.get(this.#enabled) ? effect.get(this.controls.source) : undefined,
 			),
@@ -595,6 +608,7 @@ export default class MoqPublish extends HTMLElement {
 		// the connection gate releases their capture and device discovery. `muted` and `visible`
 		// release a device only with `idle="release"`.
 		if (!source) return;
+		this.cameraError.set(undefined);
 
 		if (source === "camera") {
 			const video = new Source.Camera({ enabled: this.#videoCapture, device: { enabled: this.#enabled } });

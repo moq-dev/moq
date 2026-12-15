@@ -129,7 +129,7 @@ enum Op {
 struct Peer {
 	/// Resets are plain RESET_STREAMs, which may lose what the stream already carried.
 	plain: bool,
-	/// The peer never acknowledges a FIN, so a finished group's stream waits on it.
+	/// The peer acknowledges neither the payload nor the FIN.
 	unacked: bool,
 }
 
@@ -241,6 +241,7 @@ async fn replay_in(ops: &[Op], peer: Peer) -> Option<Replayed> {
 		session = session.with_plain_reset();
 	}
 	if peer.unacked {
+		log.ack(0);
 		session = session.with_unacked_fin();
 	}
 	let answers = Log::default();
@@ -723,7 +724,7 @@ fn the_histories_reach_every_outcome() {
 			.any(|stream| stream.error == Some(StreamError::TooFarBehind) && matches!(stream.reset, Some(Some(_)))),
 		"{preempted:?}"
 	);
-	// A FIN still unacknowledged when its group goes stale resets OLD.
+	// A finished stream still holding stale payload resets OLD.
 	let stale = quiet(&[Op::Write, Op::Write, Op::Grant, Op::Jump], peer);
 	assert!(
 		(stale.streams.iter()).any(|stream| stream.finished && stream.error == Some(StreamError::Old)),

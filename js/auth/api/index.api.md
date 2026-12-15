@@ -721,6 +721,7 @@ export const PeerSchema: ZodMiniObject<{
 	fingerprint: ZodMiniString<string>;
 	issuer: ZodMiniString<string>;
 	name: ZodMiniString<string>;
+	serial: ZodMiniOptional<ZodMiniString<string>>;
 }, $strip>;
 
 export interface Permissions {
@@ -795,6 +796,7 @@ export const RequestSchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 		fingerprint: ZodMiniString<string>;
 		issuer: ZodMiniString<string>;
 		name: ZodMiniString<string>;
+		serial: ZodMiniOptional<ZodMiniString<string>>;
 	}, $strip>>;
 	token: ZodMiniOptional<ZodMiniObject<{
 		kind: ZodMiniInt;
@@ -838,6 +840,7 @@ export const RequestSchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 		fingerprint: ZodMiniString<string>;
 		issuer: ZodMiniString<string>;
 		name: ZodMiniString<string>;
+		serial: ZodMiniOptional<ZodMiniString<string>>;
 	}, $strip>>;
 	token: ZodMiniOptional<ZodMiniObject<{
 		kind: ZodMiniInt;
@@ -881,6 +884,7 @@ export const RequestSchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 		fingerprint: ZodMiniString<string>;
 		issuer: ZodMiniString<string>;
 		name: ZodMiniString<string>;
+		serial: ZodMiniOptional<ZodMiniString<string>>;
 	}, $strip>>;
 	token: ZodMiniOptional<ZodMiniObject<{
 		kind: ZodMiniInt;
@@ -930,6 +934,7 @@ export const RequestSchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 		fingerprint: ZodMiniString<string>;
 		issuer: ZodMiniString<string>;
 		name: ZodMiniString<string>;
+		serial: ZodMiniOptional<ZodMiniString<string>>;
 	}, $strip>>;
 	token: ZodMiniOptional<ZodMiniObject<{
 		kind: ZodMiniInt;

@@ -21,6 +21,7 @@ use super::args::Args;
 use super::layout::fit;
 use super::media::Media;
 use super::output::Output;
+use super::video::Picture;
 use moq_mux::sync::{Consumer, Producer as Presentation};
 
 /// How early a frame may be shown rather than waiting another wakeup for it.
@@ -73,7 +74,7 @@ pub fn run(
 		.context("failed to create the playback event loop")?;
 	let proxy = event_loop.create_proxy();
 	let video = Arc::new(Mutex::new(VecDeque::new()));
-	let presentation = Presentation::new(args.video_delay());
+	let presentation = Presentation::new(args.fixed_delay().unwrap_or_default());
 	// Signals the decoder that the presenter took a frame, so it can hand over
 	// the next one instead of dropping it.
 	let drained = Arc::new(tokio::sync::Notify::new());
@@ -174,7 +175,7 @@ async fn watch_network(
 	}
 }
 
-/// Video feedback starts after the first picture and ends with the rendition.
+/// Video feedback starts at the first scheduled picture and ends with the rendition.
 struct Screen {
 	report: Arc<moq_mux::report::Received>,
 	state: ScreenState,
@@ -224,10 +225,19 @@ impl Drop for Screen {
 	}
 }
 
+/// What a successful present will show, preserved across surface retries.
+#[derive(Default)]
+enum Paint {
+	#[default]
+	Repeat,
+	Poster,
+	Scheduled,
+}
+
 struct App {
 	report: Option<Screen>,
 	title: String,
-	video: Arc<Mutex<VecDeque<moq_video::Frame>>>,
+	video: Arc<Mutex<VecDeque<Picture>>>,
 	presentation: Consumer,
 	drained: Arc<tokio::sync::Notify>,
 	render: Arc<tokio::sync::SetOnce<moq_video::Output>>,
@@ -240,13 +250,14 @@ struct App {
 	ending: bool,
 	/// Consecutive presents that rebuilt the surface instead of showing a frame.
 	retries: u32,
+	paint: Paint,
 	error: Option<String>,
 }
 
 impl App {
 	fn new(
 		title: String,
-		video: Arc<Mutex<VecDeque<moq_video::Frame>>>,
+		video: Arc<Mutex<VecDeque<Picture>>>,
 		presentation: Consumer,
 		drained: Arc<tokio::sync::Notify>,
 		render: Arc<tokio::sync::SetOnce<moq_video::Output>>,
@@ -264,69 +275,84 @@ impl App {
 			next_redraw: None,
 			ending: false,
 			retries: 0,
+			paint: Paint::Repeat,
 			error: None,
 		}
 	}
 
-	fn redraw(&mut self) -> anyhow::Result<()> {
-		let Some(display) = self.display.as_mut() else {
-			return Ok(());
-		};
+	/// Select a new texture, keeping a poster's scheduled turn in the queue.
+	fn select(&mut self) -> Option<moq_video::Frame> {
 		let mut video = self.video.lock().unwrap();
-		// Re-read the shared schedule on every redraw: any track may have moved it.
-		let cutoff = Instant::now().saturating_add(VIDEO_EARLY_TOLERANCE);
-		let mut due = None;
-		if let Some(index) = self
-			.presentation
-			.present(video.iter().map(|frame| frame.timestamp), cutoff)
-		{
+		self.next_redraw = None;
+		let front = video.front()?;
+		let now = Instant::now();
+		let cutoff = match front {
+			Picture::First(_) | Picture::Poster(_) => now,
+			Picture::Next(_) => now.saturating_add(VIDEO_EARLY_TOLERANCE),
+		};
+		let frame = if let Some(index) = self.presentation.present(video.iter().map(Picture::timestamp), cutoff) {
 			if let Some(screen) = &self.report
 				&& index > 0
 			{
-				screen.report.late(index as u64);
+				// The poster was already shown, even if we missed its scheduled turn.
+				let skipped = index - usize::from(matches!(front, Picture::Poster(_)));
+				screen.report.late(skipped as u64);
 			}
-			for _ in 0..=index {
-				due = video.pop_front();
-			}
-		}
-		let next_redraw = video.front().and_then(|frame| self.presentation.due(frame.timestamp));
-
-		let popped = due.is_some();
-		drop(video);
-
-		// Room in the queue, so the decoder can hand over whatever it held back.
-		if popped {
+			self.paint = Paint::Scheduled;
+			let due = video.drain(..=index).next_back();
 			self.drained.notify_one();
-		}
+			due.and_then(Picture::into_frame)
+		} else if let Some(first @ Picture::First(_)) = video.front_mut() {
+			let at = first.timestamp();
+			self.paint = Paint::Poster;
+			std::mem::replace(first, Picture::Poster(at)).into_frame()
+		} else {
+			None
+		};
+		self.next_redraw = video.front().and_then(|frame| self.presentation.due(frame.timestamp()));
+		frame
+	}
 
-		if let Some(frame) = due {
+	fn shown(&mut self) {
+		self.retries = 0;
+		let paint = std::mem::take(&mut self.paint);
+		if let Some(screen) = &mut self.report {
+			match paint {
+				Paint::Repeat => {}
+				Paint::Poster => {
+					// A fresh encoder can start in the same rendition.
+					screen.report.resume();
+					screen.state = ScreenState::Starting;
+				}
+				Paint::Scheduled => screen.shown(Instant::now()),
+			}
+		}
+	}
+
+	fn redraw(&mut self) -> anyhow::Result<()> {
+		if self.display.is_none() {
+			return Ok(());
+		}
+		let frame = self.select();
+		let display = self.display.as_mut().unwrap();
+		if let Some(frame) = frame {
 			display.render(&frame)?;
 		}
 		let presented = display.present()?;
-
-		// No deadline means the queue is empty, so the next frame waits for a media
-		// wakeup instead.
-		self.next_redraw = next_redraw;
 
 		// A rebuilt surface still owes us the frame we just drew, and nothing else
 		// will ask for it: a stalled live stream has no next frame to trigger one,
 		// and an ending stream would exit first. Bounded, so a surface that can
 		// never present fails instead of looping.
 		match presented {
-			Presented::Shown => {
-				if (popped || self.retries > 0)
-					&& let Some(screen) = &mut self.report
-				{
-					screen.shown(Instant::now());
-				}
-				self.retries = 0;
-			}
+			Presented::Shown => self.shown(),
 			// Giving up is a dropped frame, not a failure: the next one redraws.
 			// Retrying without a budget would spin, since each retry asks for the
 			// redraw that produces the next one.
 			Presented::Retry if self.retries >= MAX_PRESENT_RETRIES => {
 				tracing::warn!("gave up re-presenting after rebuilding the graphics surface");
 				self.retries = 0;
+				self.paint = Paint::Repeat;
 			}
 			Presented::Retry => {
 				self.retries += 1;
@@ -742,6 +768,9 @@ impl Presenter {
 		}
 	}
 }
+
+#[cfg(test)]
+mod poster;
 
 #[cfg(test)]
 mod tests {

@@ -819,6 +819,8 @@ test("discovery reflects the attached sessions", async () => {
 test("followers share no subscription and follow discovery", () => {
 	const origin = new Producer();
 	const wire = wireOf(origin);
+	// A follower only joins a routing slot once a route covers its path.
+	const claim = origin.claim(Path.empty());
 
 	const subscribers = new Map<Signal<unknown>, number>();
 	const subscribe = Signal.prototype.subscribe;
@@ -854,6 +856,7 @@ test("followers share no subscription and follow discovery", () => {
 
 	for (const request of requests) request.close();
 	seeing();
+	claim.close();
 	origin.close();
 });
 

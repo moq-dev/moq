@@ -159,6 +159,107 @@ fn learned(node: &Node) -> Arc<Mutex<Vec<(String, bool)>>> {
 	record(node.cluster.origin.consume().with_hidden(true).routes())
 }
 
+/// A session admitted before SETUP can acquire new paths in both directions.
+/// Older versions receive the same change through the connection lease.
+#[kio::test]
+async fn embedded_live_prefixes() {
+	for &version in moq_net::Version::ALL {
+		for role in [None, Some(moq_auth::Role::Publisher)] {
+			let alpn = version.alpn();
+			let relay = Node::new();
+			let client = Node::new();
+			let (auth, mut admissions) = auth::Auth::embedded("relay");
+			let mut request = auth.request(moq_auth::Transport::Embedded, "/tenant");
+			request.role = role;
+			let grant = |path: &str| {
+				let prefix: moq_auth::Prefix = path.parse().unwrap();
+				let mut grant = moq_auth::Grant::new(prefix.clone(), prefix);
+				grant.publish.exclude_hidden = moq_auth::Prefixes::all();
+				grant
+			};
+			let (owner, initial) = moq_auth::lease::Producer::new(grant("a"));
+			let (lease, ()) = futures::future::join(auth.admit(request.clone()), async {
+				admissions.next().await.unwrap().grant(initial);
+			})
+			.await;
+			let admitted = relay.cluster.scope(lease.unwrap(), &request).unwrap();
+			let mut config = memory::Config::default();
+			config.protocol = Some(alpn.to_string());
+			let (dialing, accepting) = memory::pair(config);
+			drop(kio::clock::sim::spawn(async move {
+				let handshake = moq_net::Server::new()
+					.with_versions(version.into())
+					.handshake(moq_net::clock::Instant::now(), accepting)
+					.await
+					.unwrap();
+				admitted.serve(handshake, None).await
+			}));
+			let received = moq_relay::sim::origin();
+			let seen = record(received.consume().with_hidden(true).routes());
+			let _outside = relay.publish("b/outside");
+			let _denied = relay.publish("tenant/x/denied");
+			let _hidden = relay.publish("tenant/x/.hidden");
+			let _read = relay.publish("tenant/a/read");
+			let _write = client.publish("a/write");
+			let (session, driver) = moq_net::Client::new()
+				.with_versions(version.into())
+				.with_publisher(client.cluster.origin.consume())
+				.with_subscriber(received.clone())
+				.connect(moq_net::clock::Instant::now(), dialing)
+				.await
+				.unwrap();
+			drop(kio::clock::sim::spawn(moq_net::clock::run(driver)));
+			if role.is_none() {
+				routed(&received, "a/read").await;
+			}
+			routed(&relay.cluster.origin, "tenant/a/write").await;
+
+			let _token = if matches!(alpn, "moq-lite-07" | "moq-lite-08-wip") {
+				for change in ["root", "link", "hidden"] {
+					let mut invalid = grant("b");
+					match change {
+						"root" => invalid.root = Some("other".into()),
+						"link" => invalid.link = Some(Link::Peer),
+						_ => invalid.publish.exclude_hidden = moq_auth::Prefixes::new(),
+					}
+					let token = session.auth().add(change).unwrap();
+					admissions
+						.next()
+						.await
+						.unwrap()
+						.grant(moq_auth::lease::Consumer::fixed(invalid));
+					assert!(token.answered().await.is_err(), "{change}");
+				}
+				let token = session.auth().add("extend").unwrap();
+				admissions
+					.next()
+					.await
+					.unwrap()
+					.grant(moq_auth::lease::Consumer::fixed(grant("b")));
+				token.answered().await.unwrap();
+				Some(token)
+			} else {
+				owner.update(grant("b"));
+				None
+			};
+			let _new_read = relay.publish("tenant/b/read");
+			if role.is_none() {
+				routed(&received, "b/read").await;
+			}
+			let _new_write = client.publish("b/write");
+			routed(&relay.cluster.origin, "tenant/b/write").await;
+			let seen = seen.lock().unwrap();
+			// Older drafts can reflect a publication back to its sender.
+			assert!(
+				seen.iter()
+					.all(|(path, _)| role.is_none()
+						&& matches!(path.as_str(), "a/read" | "b/read" | "a/write" | "b/write")),
+				"{version} {role:?}: {seen:?}"
+			);
+		}
+	}
+}
+
 /// A broadcast on either relay reaches the other over the link, hidden ones too,
 /// a viewer on the far relay reads its frames, and both sides run under the peer
 /// limits.

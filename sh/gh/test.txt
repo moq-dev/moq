@@ -35,6 +35,7 @@ python3 sh/gh/dependabot.test.py
 python3 sh/gh/install-formula.test.py
 sh/gh/release.test.sh
 sh/api-diff/breaks.test.sh
+python3 sh/api-diff/ffi_baseline.test.py
 python3 sh/api-diff/scope.test.py
 python3 sh/api-diff/reexports.test.py
 python3 sh/gh/ffi.test.py
@@ -48,6 +49,7 @@ python3 sh/flake-inputs.test.py
 python3 sh/rs/config.test.py
 python3 sh/rs/hakari.test.py
 python3 sh/rs/arch.test.py
+python3 sh/rs/c_char.test.py
 python3 sh/rs/spawn.test.py
 python3 sh/rs/test-lints.test.py
 python3 sh/js/install.test.py

@@ -53,28 +53,28 @@ function transport(getStats?: () => Promise<unknown>): WebTransport {
 // advertising Report and then holding the subscriber's PROBE stream open with
 // nothing on it is the state this avoids.
 test("no getStats advertises None", async () => {
-	expect(await probeLevel(transport(), Version.DRAFT_05)).toBe(ProbeLevel.None);
+	expect(probeLevel(await inspect(transport()), Version.DRAFT_05)).toBe(ProbeLevel.None);
 });
 
 // Having the method is not the same as having a measurement.
 test("getStats with no usable metric advertises None", async () => {
 	const quic = transport(async () => ({ estimatedSendRate: null }));
-	expect(await probeLevel(quic, Version.DRAFT_05)).toBe(ProbeLevel.None);
+	expect(probeLevel(await inspect(quic), Version.DRAFT_05)).toBe(ProbeLevel.None);
 });
 
 test("either metric alone is enough to advertise Report", async () => {
 	const rateOnly = transport(async () => ({ estimatedSendRate: 1_000_000 }));
-	expect(await probeLevel(rateOnly, Version.DRAFT_05)).toBe(ProbeLevel.Report);
+	expect(probeLevel(await inspect(rateOnly), Version.DRAFT_05)).toBe(ProbeLevel.Report);
 
 	const rttOnly = transport(async () => ({ estimatedSendRate: null, smoothedRtt: 12.34 }));
-	expect(await probeLevel(rttOnly, Version.DRAFT_05)).toBe(ProbeLevel.Report);
+	expect(probeLevel(await inspect(rttOnly), Version.DRAFT_05)).toBe(ProbeLevel.Report);
 });
 
 // lite-03's PROBE has no RTT field, so an RTT is not something we could report
 // there even though we can measure it.
 test("an RTT alone is not reportable on a version that cannot carry one", async () => {
 	const rttOnly = transport(async () => ({ estimatedSendRate: null, smoothedRtt: 12.34 }));
-	expect(await probeLevel(rttOnly, Version.DRAFT_03)).toBe(ProbeLevel.None);
+	expect(probeLevel(await inspect(rttOnly), Version.DRAFT_03)).toBe(ProbeLevel.None);
 });
 
 // A transport that cannot answer tells us nothing, which is itself an answer. A
@@ -83,19 +83,38 @@ test("a throwing getStats advertises None rather than propagating", async () => 
 	const quic = transport(async () => {
 		throw new Error("no stats for you");
 	});
-	expect(await probeLevel(quic, Version.DRAFT_05)).toBe(ProbeLevel.None);
+	expect(probeLevel(await inspect(quic), Version.DRAFT_05)).toBe(ProbeLevel.None);
 });
 
 // Safari's stub reports a 0 RTT and no rate; once inspect() flags it, the wire says None.
 test("a stub getStats found at setup advertises None", async () => {
 	const stub = transport(async () => ({ smoothedRtt: 0, estimatedSendRate: null }));
-	await inspect(stub);
-	expect(await probeLevel(stub, Version.DRAFT_05)).toBe(ProbeLevel.None);
+	expect(probeLevel(await inspect(stub), Version.DRAFT_05)).toBe(ProbeLevel.None);
 
 	// A 0 RTT alongside a rate is not a stub.
 	const rate = transport(async () => ({ smoothedRtt: 0, estimatedSendRate: 1_000_000 }));
-	await inspect(rate);
-	expect(await probeLevel(rate, Version.DRAFT_05)).toBe(ProbeLevel.Report);
+	expect(probeLevel(await inspect(rate), Version.DRAFT_05)).toBe(ProbeLevel.Report);
+});
+
+test("an early PROBE waits for stub detection before sampling", async () => {
+	using clock = manual();
+	const pair = createMockTransportPair(ALPN_04);
+	const sample = Promise.withResolvers<Awaited<ReturnType<typeof pair.client.getStats>>>();
+	spyOn(pair.client, "getStats").mockImplementation(() => sample.promise);
+	const pending = connect({ url: new URL("https://example.com/"), transport: pair.client });
+	const probe = await Stream.open(pair.server, { version: Version.DRAFT_04 });
+	await probe.writer.u53(StreamId.Probe);
+	await clock.advance(Duration.ZERO);
+	sample.resolve({ datagrams: {}, smoothedRtt: 0 });
+	const client = await pending;
+	try {
+		const done = probe.reader.done();
+		expect(await settlesWithin(done, clock)).toBe(true);
+		expect(await done).toBe(true);
+	} finally {
+		probe.close();
+		client.abort();
+	}
 });
 
 async function sendGoaway(server: WebTransport, uri: string): Promise<void> {

@@ -815,11 +815,25 @@ class OriginState {
 	// that path can already be using a route that will lose when discovery settles.
 	readonly waiting = new Map<Path.Valid, Set<() => void>>();
 
-	// The prefixes whose pending plain requests may have lost their last reason to wait.
+	waitForSources(path: Path.Valid, start: () => void): () => boolean {
+		let pending = this.waiting.get(path);
+		if (!pending) {
+			pending = new Set();
+			this.waiting.set(path, pending);
+		}
+		pending.add(start);
+		return () => {
+			if (!pending.delete(start)) return false;
+			if (!pending.size && this.waiting.get(path) === pending) this.waiting.delete(path);
+			return true;
+		};
+	}
+
+	// The prefixes whose pending requests and followers may have lost their last reason to wait.
 	#unsettled = new Set<Path.Valid>();
 
 	/**
-	 * Recheck the pending plain requests under the absolute `prefix` once the current task
+	 * Recheck pending requests and followers under the absolute `prefix` once the current task
 	 * settles, so a session releasing its initial set and downgrading reads as one step.
 	 */
 	settle(prefix: Path.Valid): void {
@@ -2735,6 +2749,7 @@ export class Consumer implements Reader {
 	 * `active` moves to each identity announced at the path, clears between them, and never
 	 * closes on a gap: a pinned follower waits for its identity to return. Owns discovery of
 	 * its path until closed. Requires discovery: a session without it never serves a follower.
+	 * Unless pinned, the first identity waits for covering sessions' initial announcements.
 	 * A selected handler's refusal or the origin closing ends it.
 	 */
 	follow(path: Path.Valid, options: FollowOptions = {}): Following {
@@ -2753,6 +2768,10 @@ export class Consumer implements Reader {
 		const active = new Signal<broadcast.Consumer | undefined>(undefined);
 		const closed = new Once<Error | null>();
 		let current: Requesting | undefined;
+		// Watch without joining a slot until the first route can be ranked. An empty
+		// origin may acquire a session after the follower opens.
+		let discover: Dispose | undefined;
+		let cancel: Dispose | undefined;
 		let subscriptions: Dispose[] = [];
 		let disposed = false;
 		const release = () => {
@@ -2765,6 +2784,8 @@ export class Consumer implements Reader {
 			if (disposed) return;
 			disposed = true;
 			unwatch();
+			cancel?.();
+			discover?.();
 			if (--watched.users === 0) this.#state.watchers.delete(absolute);
 			release();
 			active.set(undefined);
@@ -2804,20 +2825,10 @@ export class Consumer implements Reader {
 			current = next;
 			active.set(value);
 			if (!next) return;
-			subscriptions.push(
-				next.active.subscribe((value) => {
-					active.set(value);
-				}),
-			);
+			subscriptions.push(next.active.subscribe((value) => active.set(value)));
 			subscriptions.push(next.closed.subscribe((error) => ended(error, next)));
 			ended(next.closed.peek(), next);
 		};
-		try {
-			replace(this.#resolve(path, identity, true));
-		} catch (error) {
-			finish(error instanceof Error ? error : new Error(String(error)));
-			throw error;
-		}
 		const changed = () => {
 			const shutdown = this.#state.closed.peek();
 			if (shutdown !== undefined) {
@@ -2828,17 +2839,29 @@ export class Consumer implements Reader {
 			ended(current?.closed.peek());
 			if (disposed) return;
 			const next = this.#state.identity(absolute);
+			if (!current && identity === undefined && next && !this.#state.sourcesSynced(absolute)) {
+				cancel ??= this.#state.waitForSources(absolute, changed);
+				return;
+			}
+			cancel?.();
+			cancel = undefined;
+			if (!current && !next && identity === undefined) return;
 			const had = previous !== undefined;
 			const same = previous && next && sameIdentity(previous, next);
 			previous = next;
-			if (!next) {
-				if (had) replace(this.#resolve(path, identity, true));
-			} else if (!same || !current || current.closed.peek() !== undefined)
+			if (!current || (next ? !same || current.closed.peek() !== undefined : had)) {
 				replace(this.#resolve(path, identity, true));
+				discover?.();
+				discover = undefined;
+			}
 		};
-		if (!disposed) {
+		try {
+			discover = this.#state.watch([absolute]);
 			unwatch = watched.version.subscribe(changed);
 			changed();
+		} catch (error) {
+			finish(error instanceof Error ? error : new Error(String(error)));
+			throw error;
 		}
 
 		return makeFollowing(path, active, closed, () => finish(null));
@@ -2862,21 +2885,14 @@ export class Consumer implements Reader {
 		if (announced || identity !== undefined || this.#state.sourcesSynced(path)) return join();
 
 		const active = new Signal<broadcast.Consumer | undefined>(undefined);
-		let waiting = this.#state.waiting.get(path);
-		if (!waiting) {
-			waiting = new Set();
-			this.#state.waiting.set(path, waiting);
-		}
-		const pending = waiting;
 		let release = () => {
-			if (!pending.delete(start)) return;
-			if (!pending.size) this.#state.waiting.delete(path);
+			if (!cancel()) return;
 			unwatch();
 			closed.set(this.#state.closed.peek() ?? null);
 		};
 		const start = () => {
 			if (this.#state.closed.peek() !== undefined) return release();
-			pending.delete(start);
+			cancel();
 			const request = join();
 			active.set(request.active.peek());
 			const stop = request.active.subscribe((front) => active.set(front));
@@ -2886,7 +2902,7 @@ export class Consumer implements Reader {
 				active.set(undefined);
 			};
 		};
-		pending.add(start);
+		const cancel = this.#state.waitForSources(path, start);
 		return makeRequesting(relative, active, closed, () => release());
 	}
 
@@ -3476,29 +3492,39 @@ export class Consumer implements Reader {
 						signal?.throwIfAborted();
 						// The route may name another identity by the time its handler answers.
 						if (identity !== undefined && entry.route.peek().identity !== identity) throw unroutable();
-						const served = server.served.get(path);
-						if (served && served.closed.peek() === undefined) return served;
-						const rejected = server.rejected.get(path);
-						if (rejected) {
-							throw rejected;
-						}
+						const local = this.#local(path, identity);
+						const winner = this.#state.bestEntry(path, unservable(identity));
 						const closed = server.closed.peek();
-						if (closed !== undefined) {
+						if (closed !== undefined && !local && !winner) {
 							if (closed) throw closed;
 							return undefined;
 						}
 						// Released by an identity change, which also dropped this pass's count: ask again.
 						if (server.resets !== resets) break;
-						if (!server.pending.has(path)) {
-							// Released by a job's exact route, a stream of its own: a peer naming no
-							// identity subscribes again once that route's announcement reaches it, and
-							// one pinned to the claim's identity is refused, unless the job carries it.
+						const served = server.served.get(path);
+						const live = served?.closed.peek() === undefined ? served : undefined;
+						const rejected = server.rejected.get(path);
+						if (!live && !rejected && !server.pending.has(path)) {
+							// A job released this request without answering it. An unpinned peer must
+							// subscribe again once the job's own announcement reaches it.
 							if (identity === undefined) return undefined;
-							const job = this.#local(path, identity);
-							if (job) return job;
+							if (local) return local;
 							throw unroutable();
 						}
-						await race([Signal.race(server.settled, server.closed), cancelled]);
+						// Even an answer or refusal delivered this turn belongs to the old winner.
+						if (local || winner !== entry) break;
+						if (live) return live;
+						if (rejected) throw rejected;
+						await race([
+							Signal.race(
+								server.settled,
+								server.closed,
+								this.#state.routes,
+								this.#state.local,
+								this.#state.advertisedLocal,
+							),
+							cancelled,
+						]);
 					}
 				} finally {
 					release?.();

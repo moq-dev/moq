@@ -17,7 +17,7 @@ path = "../src/lib.rs"
 [dependencies]
 crossbeam-epoch = "0.9.21"
 rand = "0.10.1"
-smallvec = { version = "1.15", features = ["union"] }
+smallvec = { version = "1.15", features = ["const_new", "union"] }
 # Verus's specs and ghost types. Pinned to the release in nix/verus.nix.
 vstd = "=0.0.0-2026-11-22-0344"
 

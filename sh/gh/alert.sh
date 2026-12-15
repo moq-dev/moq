@@ -35,7 +35,7 @@ discord() {
     : "${DISCORD_WEBHOOK:?DISCORD_WEBHOOK is required}"
 
     local payload
-    payload=$(jq -n \
+    payload=$(jq --binary -n \
         --arg title "${RUN_NAME:-workflow} ${RUN_CONCLUSION:-failed}" \
         --arg url "${RUN_URL:-}" \
         --arg desc "${RUN_TITLE:-}" \

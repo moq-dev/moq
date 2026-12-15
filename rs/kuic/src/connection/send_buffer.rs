@@ -86,31 +86,39 @@ impl SendBuffer {
 		}
 
 		// A bandwidth probe's duplicate can deliver a range already queued for retransmission
-		self.retransmits.remove(range.clone());
-		self.acks.insert(range);
+		if !self.retransmits.is_empty() {
+			self.retransmits.remove(range.clone());
+		}
 
-		while self.acks.min() == Some(self.offset - self.unacked_len as u64) {
-			let prefix = self.acks.pop_min().unwrap();
-			let mut to_advance = (prefix.end - prefix.start) as usize;
+		let prefix = if range.start == base_offset && self.acks.is_empty() {
+			range
+		} else {
+			// Merge first so an overlapping or adjacent ACK extends this prefix.
+			self.acks.insert(range);
+			if self.acks.min() != Some(base_offset) {
+				return;
+			}
+			self.acks.pop_min().unwrap()
+		};
+		let mut to_advance = (prefix.end - prefix.start) as usize;
 
-			self.unacked_len -= to_advance;
-			while to_advance > 0 {
-				let front = self.unacked_segments.front_mut().expect("Expected buffered data");
+		self.unacked_len -= to_advance;
+		while to_advance > 0 {
+			let front = self.unacked_segments.front_mut().expect("Expected buffered data");
 
-				if front.data.len() <= to_advance {
-					to_advance -= front.data.len();
-					self.unacked_segments.pop_front();
-					self.front_trimmed = 0;
+			if front.data.len() <= to_advance {
+				to_advance -= front.data.len();
+				self.unacked_segments.pop_front();
+				self.front_trimmed = 0;
 
-					if self.unacked_segments.len() * 4 < self.unacked_segments.capacity() {
-						self.unacked_segments.shrink_to_fit();
-					}
-				} else {
-					front.data.advance(to_advance);
-					front.offset += to_advance as u64;
-					self.front_trimmed += to_advance;
-					to_advance = 0;
+				if self.unacked_segments.len() * 4 < self.unacked_segments.capacity() {
+					self.unacked_segments.shrink_to_fit();
 				}
+			} else {
+				front.data.advance(to_advance);
+				front.offset += to_advance as u64;
+				self.front_trimmed += to_advance;
+				to_advance = 0;
 			}
 		}
 	}

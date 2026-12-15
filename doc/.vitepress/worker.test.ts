@@ -7,6 +7,10 @@ const files = new Map([
 	["/setup/install.md", "# Install"],
 	["/concept/index.html", "<h1>Concepts</h1>"],
 	["/setup/install.html", "<h1>Install</h1>"],
+	["/llms.txt", "# MoQ"],
+	["/index.md", "# MoQ"],
+	["/404.html", "<h1>Missing</h1>"],
+	["/lib/py/api/index.html", "<h1>Python</h1>"],
 	["/index.html", "<h1>Home</h1>"],
 	["/logo.svg", "<svg/>"],
 ]);
@@ -21,7 +25,16 @@ const env = {
 				return new Response(null, { status: 304 });
 			}
 			const body = files.get(pathname) ?? files.get(html);
-			return body === undefined ? new Response("missing", { status: 404 }) : new Response(body);
+			const type =
+				body === undefined || body.startsWith("<h1>")
+					? "text/html"
+					: pathname.endsWith(".md")
+						? "text/markdown"
+						: "text/plain";
+			return new Response(body ?? "missing", {
+				status: body === undefined ? 404 : 200,
+				headers: { "Content-Type": `${type}; charset=utf-8` },
+			});
 		},
 	},
 };
@@ -46,6 +59,7 @@ test("markdown wins only when listed and not outranked by HTML", () => {
 
 test("a page answers Markdown to an agent and HTML to a browser, both varying on Accept", async () => {
 	for (const [path, markdown, html] of [
+		["/", "# MoQ", "<h1>Home</h1>"],
 		["/setup/install", "# Install", "<h1>Install</h1>"],
 		["/concept/", "# Concepts", "<h1>Concepts</h1>"],
 	]) {
@@ -70,7 +84,7 @@ test("Markdown is the same file its .md URL serves", async () => {
 test("a page without a Markdown copy, or a static file, falls through", async () => {
 	expect((await get("/setup/install.md", "text/markdown")).text).toBe("# Install");
 	expect((await get("/logo.svg", "text/markdown")).text).toBe("<svg/>");
-	expect((await get("/", "text/markdown")).text).toBe("<h1>Home</h1>");
+	expect((await get("/lib/py/api/", "text/markdown")).text).toBe("<h1>Python</h1>");
 	expect((await get("/nope", "text/markdown")).response.status).toBe(404);
 });
 
@@ -89,4 +103,23 @@ test("a moved page redirects whatever the Accept", async () => {
 	const { response } = await get("/setup/linux", "text/markdown");
 	expect(response.status).toBe(301);
 	expect(response.headers.get("Location")).toBe("https://doc.moq.dev/setup/install");
+});
+
+test("only successful HTML pages advertise agent resources and available Markdown", async () => {
+	for (const [path, alternate] of [
+		["/", "/index.md"],
+		["/404", ""],
+		["/concept/", "/concept.md"],
+		["/lib/py/api/", ""],
+	]) {
+		const links = (await get(path)).response.headers.get("Link");
+		expect(links).toContain("</llms.txt>");
+		expect(links).toContain("</.well-known/agent-skills/index.json>");
+		if (alternate) expect(links).toContain(`<${alternate}>; rel="alternate"; type="text/markdown"`);
+		else expect(links).not.toContain('rel="alternate"');
+	}
+	for (const path of ["/", "/concept/", "/concept.md", "/logo.svg", "/nope", "/llms.txt"]) {
+		expect((await get(path, "text/markdown")).response.headers.get("Link")).toBeNull();
+	}
+	expect((await get("/", "text/markdown")).response.headers.get("Content-Type")).toBe("text/markdown; charset=utf-8");
 });

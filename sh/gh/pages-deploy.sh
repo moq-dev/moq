@@ -17,16 +17,16 @@ fi
 : "${GITHUB_REPOSITORY:?}" "${GITHUB_SHA:?}" "${GITHUB_OUTPUT:?}"
 : "${ACTIONS_ID_TOKEN_REQUEST_URL:?needs id-token: write}" "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:?needs id-token: write}"
 
-oidc=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -er .value)
+oidc=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq --binary -er .value)
 echo "::add-mask::$oidc"
 
 deployment=$(
-    jq -n --argjson artifact "$1" --arg version "$GITHUB_SHA" --arg oidc "$oidc" \
+    jq --binary -n --argjson artifact "$1" --arg version "$GITHUB_SHA" --arg oidc "$oidc" \
         '{artifact_id: $artifact, pages_build_version: $version, oidc_token: $oidc}' |
         gh api -X POST "repos/$GITHUB_REPOSITORY/pages/deployments" --input -
 )
-id=$(jq -er .id <<<"$deployment")
-page_url=$(jq -er .page_url <<<"$deployment")
+id=$(jq --binary -er .id <<<"$deployment")
+page_url=$(jq --binary -er .page_url <<<"$deployment")
 echo "page_url=$page_url" >>"$GITHUB_OUTPUT"
 echo "Deploying artifact $1 to $page_url"
 deployment_path="repos/$GITHUB_REPOSITORY/pages/deployments/$id"

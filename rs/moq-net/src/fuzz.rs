@@ -29,6 +29,8 @@ pub use crate::auth::TokenBench;
 pub use crate::lite::{ClaimBench, ClaimShape, GrantBench, RequestBench};
 /// Lite-07 publisher run loops for the publisher bench.
 pub use crate::lite::{CoverageBench, UpdateBench};
+#[cfg(feature = "_fuzz")]
+pub use crate::model::SkipSwitch;
 
 use bytes::Bytes;
 
@@ -547,7 +549,7 @@ fn announce_claim(chain: &[u64]) -> crate::route::node::Claim {
 		priority: i8::MAX,
 		draining: false,
 		unavailable: false,
-		chain: chain.to_vec(),
+		chain: chain.iter().map(|&id| crate::NodeId::new(id).unwrap()).collect(),
 		marked: false,
 	}
 }
@@ -721,7 +723,7 @@ fn route_clock() -> kio::clock::Deadlines {
 
 /// The forwarding node of the relay `relay`.
 fn route_id(relay: u64) -> crate::route::NodeName {
-	crate::route::NodeName { relay, marked: false }
+	crate::route::NodeName::new(crate::NodeId::new(relay).unwrap())
 }
 
 /// A link to a neighbour in `role`.
@@ -1222,10 +1224,10 @@ pub fn decode_announces(data: &[u8], compress: bool) -> Vec<Announced> {
 			lite::AnnounceBroadcast::Start { suffix, claim, .. } => decoder
 				.start(Some(suffix))
 				.and_then(|suffix| suffix.ok_or(crate::Error::ProtocolViolation))
-				.map(|suffix| Announced::Start(suffix, claim.chain)),
-			lite::AnnounceBroadcast::Change { id, claim } => {
-				decoder.get(id).map(|_| Announced::Update(id, claim.chain))
-			}
+				.map(|suffix| Announced::Start(suffix, claim.chain.into_iter().map(crate::NodeId::get).collect())),
+			lite::AnnounceBroadcast::Change { id, claim } => decoder
+				.get(id)
+				.map(|_| Announced::Update(id, claim.chain.into_iter().map(crate::NodeId::get).collect())),
 			lite::AnnounceBroadcast::End { id, .. } => decoder.end(id).map(|_| Announced::End(id)),
 			lite::AnnounceBroadcast::Update { id, hops, .. } => {
 				decoder.get(id).map(|_| Announced::Update(id, hops.into_ids()))

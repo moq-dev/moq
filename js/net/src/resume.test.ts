@@ -3993,40 +3993,52 @@ test("a minted claim's copy that delivered only to a moved group read ends the t
 	a.close();
 });
 
-// A group still read continues from a replaced copy holding it whole, even once the minted claim's
-// copy it came from fails for good: the group's name fixes its content.
-test("a group a minted claim's lost copy left open continues from a replaced copy holding it", async () => {
-	const front = new Front();
-	const a = new BroadcastProducer();
-	const b = new BroadcastProducer();
-	const older = copy(a);
-	front.serve(a.consume(), false, true, {}, false);
-	const sub = front.consumer.track("seq").subscribe();
-	// Group 0 stays read, which keeps the older copy subscribed once the newer one serves.
-	older.write(0n, 1, false);
-	const leased = await sub.recvGroup();
-	if (leased?.start !== 0n) throw new Error("expected group 0");
-	const newer = copy(b);
-	front.serve(b.consume(), false, true, {}, false);
-	const open = newer.write(1n, 1, false);
-	const group = await sub.recvGroup();
-	if (group?.start !== 1n) throw new Error("expected group 1");
-	expect(dec.decode((await group.readFrame())?.payload)).toBe("1.0");
-	older.write(1n, 3);
-	await settle();
+for (const [carried, order] of [
+	[true, "cached"],
+	[false, "cached"],
+	[true, "late track failure"],
+	[false, "late cache FIN"],
+	[true, "only FIN missing"],
+] as const) {
+	test(`a lost ${carried ? "carried" : "minted"} claim continues from a replaced copy through EOF (${order})`, async () => {
+		const front = new Front();
+		const a = new BroadcastProducer();
+		const b = new BroadcastProducer();
+		const older = copy(a);
+		front.serve(a.consume(), false, true, {}, carried);
+		const sub = front.consumer.track("seq").subscribe();
+		// Group 0 stays read, which keeps the older copy subscribed once the newer one serves.
+		older.write(0n, 1, false);
+		const leased = await sub.recvGroup();
+		if (leased?.start !== 0n) throw new Error("expected group 0");
+		const newer = copy(b);
+		front.serve(b.consume(), false, true, {}, carried);
+		const delivered = order === "only FIN missing" ? 3 : 1;
+		const open = newer.write(1n, delivered, false);
+		const group = await sub.recvGroup();
+		if (group?.start !== 1n) throw new Error("expected group 1");
+		for (let i = 0; i < delivered; i++) expect(dec.decode((await group.readFrame())?.payload)).toBe(`1.${i}`);
+		const cached = older.write(1n, 3, order !== "late cache FIN");
+		await settle();
 
-	const next = group.readFrame();
-	const failure = new StreamError(StreamCode.Cancel);
-	hooks.abortGroup(open, failure);
-	hooks.abortTrack(newer.producer, failure);
-	expect(dec.decode((await next)?.payload)).toBe("1.1");
-	expect(dec.decode((await group.readFrame())?.payload)).toBe("1.2");
+		const next = group.readFrame();
+		const failure = new StreamError(StreamCode.Cancel);
+		hooks.abortGroup(open, failure);
+		if (order !== "late track failure") hooks.abortTrack(newer.producer, failure);
+		if (delivered === 1) {
+			expect(dec.decode((await next)?.payload)).toBe("1.1");
+			if (order === "late track failure") hooks.abortTrack(newer.producer, failure);
+			if (order === "late cache FIN") cached.finish();
+			expect(dec.decode((await group.readFrame())?.payload)).toBe("1.2");
+		}
+		expect(await (delivered === 1 ? group.readFrame() : next)).toBeUndefined();
 
-	sub.close();
-	front.consumer.close();
-	a.close();
-	b.close();
-});
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	});
+}
 
 // A reader reading a group's frames polls only the group, so the group read is what sees its copy
 // cut short: it still asks the route again once the table moved.
@@ -8659,6 +8671,101 @@ test("a lowered start waits on a route yet to serve", async () => {
 	expect(settled).toEqual([[1n, 2n]]);
 });
 
+function floorSwitch(nested = false) {
+	const front = new Front();
+	const source = (inner?: Front) => {
+		const broadcast = new BroadcastProducer();
+		defer(() => broadcast.close());
+		const track = copy(broadcast);
+		if (inner) {
+			defer(() => inner.consumer.close());
+			inner.serve(broadcast.consume());
+		}
+		return { ...track, serve: () => front.serve(inner?.consumer ?? broadcast.consume()) };
+	};
+	const a = source();
+	const b = source(nested ? new Front() : undefined);
+	const c = source();
+	defer(() => front.consumer.close());
+	const read = () => {
+		const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
+		defer(() => sub.close());
+		return sub;
+	};
+	a.serve();
+	a.write(0n);
+	a.write(6n);
+	b.write(6n);
+	return { a, b, c, read };
+}
+
+for (const nested of [false, true]) {
+	test(`floor skips wake the remaining reader on the live ${nested ? "nested" : "plain"} copy`, async () => {
+		const { b, read } = floorSwitch(nested);
+		const first = read();
+		const other = read();
+		await settle();
+		for (const reader of [first, other]) expect(drain(reader).sort()).toEqual([0n, 6n]);
+		b.serve();
+		await settle();
+		hooks.skipTrackGroups(b.producer, 1n, 3n);
+		for (const reader of [first, other])
+			expect(hooks.tryDrop(reader)).toMatchObject({ reason: "skip", start: 1n, end: 3n });
+		first.close();
+		await settle();
+		expect(hooks.tryDrop(other)).toBeUndefined();
+		let woke = false;
+		const dispose = hooks.groupChanged(other, () => {
+			woke = true;
+		});
+		defer(dispose);
+		hooks.skipTrackGroups(b.producer, 4n, 6n);
+		await settle();
+		expect(woke).toBe(true);
+		expect(hooks.tryDrop(other)).toMatchObject({ reason: "skip", start: 4n, end: 6n });
+	});
+}
+
+test("floor skips follow the larger boundary on the same generation", async () => {
+	const { a, b, c, read } = floorSwitch();
+	const high = read();
+	await settle();
+	const held = defined(high.tryRecvGroup());
+	defer(() => held.close());
+	b.serve();
+	await settle();
+	const low = read();
+	await settle();
+	expect(drain(low)).toEqual([6n]);
+	a.write(10n);
+	c.write(10n);
+	hooks.skipTrackGroups(c.producer, 1n, 3n);
+	hooks.skipTrackGroups(c.producer, 7n, 9n);
+	c.serve();
+	await settle();
+	expect(hooks.tryDrop(low)).toMatchObject({ reason: "skip", start: 1n, end: 3n });
+	expect(hooks.tryDrop(high)).toMatchObject({ reason: "skip", start: 1n, end: 3n });
+	expect(hooks.tryDrop(high)).toMatchObject({ reason: "skip", start: 7n, end: 9n });
+});
+
+test("floor skips reach a promoted fill", async () => {
+	const { b, c, read } = floorSwitch();
+	const sub = read();
+	await settle();
+	expect(drain(sub).sort()).toEqual([0n, 6n]);
+	b.serve();
+	await settle();
+	expect(drain(sub)).toEqual([]);
+	c.write(7n);
+	c.serve();
+	await settle();
+	expect(drain(sub)).toEqual([7n]);
+	b.serve();
+	await settle();
+	hooks.skipTrackGroups(b.producer, 1n, 3n);
+	expect(hooks.tryDrop(sub)).toMatchObject({ reason: "skip", start: 1n, end: 3n });
+});
+
 /**
  * A reader that read a copy's groups around a skip that copy's publisher declared is told of that
  * skip after the front switched routes, as a reader of the copy alone is. Mirrors the Rust
@@ -9060,7 +9167,7 @@ for (const fetched of [false, true]) {
 		expect(await isPending(read)).toBe(true);
 		const fill = defined(await requests.requestedFill());
 		const next = defined(fill.accept(0n));
-		for (const frame of ["0.0", "0.1"])
+		for (const frame of ["0.0", "0.1"].slice(fill.frameStart(0n)))
 			next.writeFrame({ payload: enc.encode(frame), timestamp: Timestamp.unscaled(0n) });
 		next.finish();
 		fill.close();

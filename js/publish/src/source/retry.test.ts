@@ -194,6 +194,29 @@ for (const [kind, create] of [
 	["camera", (enabled: Signal<boolean>) => new Camera({ enabled })],
 	["microphone", (enabled: Signal<boolean>) => new Microphone({ enabled })],
 ] as const) {
+	for (const name of ["NotAllowedError", "NotReadableError"]) {
+		test(`${kind} retry() immediately reopens after ${name}`, async () => {
+			using _time = fakeTime();
+			using media = install(new FakeMediaDevices());
+			const enabled = new Signal(false);
+			const source = create(enabled);
+			try {
+				await settle();
+				media.errors = [new DOMException("unavailable", name)];
+				enabled.set(true);
+				await settle();
+				expect(media.attempts).toBe(1);
+				expect(source.out.state.peek().kind).toBe(name === "NotAllowedError" ? "ended" : "prompting");
+				source.retry();
+				await settle();
+				expect(media.attempts).toBe(2);
+				expect(published(source.out.source.peek())).toBe(media.latest());
+			} finally {
+				source.close();
+			}
+		});
+	}
+
 	for (const name of ["NotReadableError", "AbortError"]) {
 		test(`${kind} retries ${name} without reporting a terminal error`, async () => {
 			using time = fakeTime();
@@ -210,7 +233,14 @@ for (const [kind, create] of [
 				expect(ending(source)).toBeUndefined();
 				expect(source.out.source.peek()).toBeUndefined();
 
-				await time.advance(Duration.millis(Retry.DELAY.initial));
+				// A redundant notification halfway through backoff must not restart the timer.
+				await time.advance(Duration.millis(Retry.DELAY.initial / 2));
+				if (!source.out.source.peek()) enabled.set(true, true);
+				await settle();
+				await time.advance(Duration.millis(Retry.DELAY.initial / 2));
+				await settle();
+				expect(media.attempts).toBe(2);
+				source.retry();
 				await settle();
 				expect(media.attempts).toBe(2);
 				expect(published(source.out.source.peek())).toBe(media.latest());
@@ -304,6 +334,7 @@ for (const [kind, create] of [
 				expect(ending(source)).toBeUndefined();
 				if (close) source.close();
 				else enabled.set(false);
+				source.retry();
 				await settle();
 				await time.advance(Duration.millis(Retry.SETTLED));
 				await settle();

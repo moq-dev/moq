@@ -42,6 +42,8 @@ mod gaps_model;
 pub(crate) mod object;
 mod request_queue;
 mod resume;
+#[cfg(feature = "_fuzz")]
+pub use resume::bench::SkipSwitch;
 // What a front's standby compares: the frames another route reported that a track's copy lacks.
 mod standby;
 // Resume checked against a model of one logical track.

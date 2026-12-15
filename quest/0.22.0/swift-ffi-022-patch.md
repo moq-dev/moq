@@ -23,7 +23,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#10879](https://github.com/moq-dev/moq/issues/10879)
-
-## Related
-
-- [Compile the Swift FFI smoke consumer in Nightly's dry-run](/quest/0.22.0/ci/swift-ffi-dry-run-verify.md) - catches smoke breaks before a tag

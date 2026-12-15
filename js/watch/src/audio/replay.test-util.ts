@@ -288,9 +288,15 @@ export async function* replay(trace: Arrival[], options: Options): AsyncGenerato
 	// The decode gate, and the worklet's ring on the floor it sets, the way `AudioBuffer` drives both.
 	const gate = new Backpressure(rate, buffered, delay, skip());
 	const ring = new AudioRingBuffer({ rate, channels: 1, latency: millis(rate, gate.floor), ...terms() });
-	// The ring's playhead is where the shared clock stands at the end of the quantum it read.
-	const observe = () =>
-		gate.observe(ring.anchored ? ring.timestamp : undefined, ring.stalled, sync.now()?.asMicros());
+	// The ring and decode gate follow the audio target even while video eases into it.
+	const observe = () => {
+		const position = sync.position();
+		gate.observe(
+			ring.anchored ? ring.timestamp : undefined,
+			ring.stalled,
+			position === undefined ? undefined : position * 1000,
+		);
+	};
 
 	// Arrived but not yet decoded media, read or still in the consumer, is what covers the part of the
 	// target held encoded before playback starts.
@@ -416,8 +422,8 @@ export async function* replay(trace: Arrival[], options: Options): AsyncGenerato
 
 			// The worklet reads nothing until startup releases it, then the shared clock as of the
 			// quantum's start, mapped onto its own time.
-			const shared = sync.now();
-			ring.clock(shared !== undefined ? (shared.asMillis() - step) * 1000 : undefined);
+			const shared = sync.position();
+			ring.clock(shared !== undefined ? (shared - step) * 1000 : undefined);
 			output.fill(0);
 			if (sync.playing.peek()) ring.read([output]);
 			observe();

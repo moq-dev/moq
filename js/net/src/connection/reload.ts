@@ -63,6 +63,12 @@ type Signed = { tokens: readonly string[]; left: Duration | null } | Extract<Ans
  * session lived less than {@link Backoff.max} (or {@link Backoff.healthy} when
  * uncapped). Two peers redirecting to each other thus
  * wait out this backoff and count against the timeout.
+ *
+ * In a browser, a page hidden with `pagehide` or frozen in the background ends its sessions
+ * and stops retrying until it is visible again, keeping a URL that gave up stopped. A wait in
+ * progress ends early when the browser comes back `online`, which also resets the delay to
+ * {@link Backoff.initial}, or when the page becomes visible; an in-flight dial started before
+ * `online` or while hidden restarts promptly too. The timeout still applies in every case.
  */
 export type Backoff = {
 	/** The delay before reconnecting (default: 1000ms; zero retries at once). */
@@ -359,8 +365,9 @@ export class Reload {
 	// outlives the capped delay, or a new sequence starts.
 	#redirects = new Redirects();
 
-	// Whether a run is dialing: from its start until each connect attempt settles.
-	#dialing = false;
+	// Whether a run is dialing: from its start until each connect attempt settles, tracking
+	// whether the dial ran while the page was hidden (and may have been blackholed by OS sleep).
+	#dialing: false | "visible" | "hidden" = false;
 
 	// The current wait between attempts, doubling per failure; undefined until the first one.
 	#delay: Duration | undefined;
@@ -379,6 +386,8 @@ export class Reload {
 	#establishedHref: string | undefined;
 
 	#tick = new Signal(0);
+	// Wakes a pending retry backoff timer early (e.g. on browser `online` or becoming visible).
+	#wake: (() => void) | undefined;
 
 	// True after the browser freezes or hides the page until it visibly resumes.
 	#suspended = new Signal(false);
@@ -395,7 +404,7 @@ export class Reload {
 		const tokens = props?.tokens ?? [];
 		this.#dials = tokens instanceof Dials ? tokens : undefined;
 		this.tokens = Signal.from(tokens instanceof Dials ? [] : tokens);
-		this.#verdict = new Verdict(this.tokens, this.auth);
+		this.#verdict = new Verdict(this.#dials ? undefined : this.tokens, this.auth);
 		this.redirect = this.#redirect;
 		// Resolved and validated once here rather than by every attempt.
 		this.#pacing = pacing(props?.backoff ?? {});
@@ -449,8 +458,34 @@ export class Reload {
 			this.#suspension.event(win, "pagehide", () => this.#suspended.set(true));
 			this.#suspension.event(win, "pageshow", () => this.#suspended.set(false));
 			this.#suspension.event(win, "unload", () => this.#suspended.set(true));
-			this.#suspension.event(doc, "visibilitychange", () => {
-				if (!doc.hidden) this.#suspended.set(false);
+			// Mobile browsers freeze backgrounded tabs via Page Lifecycle `freeze` / `resume`
+			// rather than `pagehide` / `pageshow`. `resume` fires while transitioning from frozen
+			// to hidden (`doc.hidden` is still true), followed by `visibilitychange` when visible,
+			// so only resume once visible; a tab unfrozen briefly in the background stays suspended.
+			this.#suspension.event(doc, "freeze", () => this.#suspended.set(true));
+			const resume = () => {
+				if (doc.hidden) {
+					// A dial already in flight when the page goes to the background may get
+					// blackholed by OS sleep/Doze, so mark it eligible for restart on return.
+					if (this.#dialing === "visible") this.#dialing = "hidden";
+					return;
+				}
+				this.#suspended.set(false);
+				if (this.#wake) this.#wake();
+				else this.#redial(true);
+			};
+			this.#suspension.event(doc, "resume", resume);
+			this.#suspension.event(doc, "visibilitychange", resume);
+			// Wake a pending retry backoff or restart a stale in-flight dial when the browser
+			// regains network connectivity, resetting the escalated delay while keeping the retry
+			// deadline intact.
+			this.#signals.event(win, "online", () => {
+				if (this.#wake) {
+					this.#delay = undefined;
+					this.#wake();
+				} else {
+					this.#redial(false, true);
+				}
 			});
 			// Nothing would run to finish a drain begun before the page went away either.
 			this.#suspension.run((effect) => {
@@ -610,7 +645,10 @@ export class Reload {
 							return;
 						}
 						// A probe's dial signed its own set too, which `answered()` judges from here.
-						if (this.#dials) this.tokens.set(signed.tokens);
+						if (this.#dials) {
+							this.#verdict.signed(signed.tokens);
+							this.tokens.set(signed.tokens);
+						}
 						const websocket = this.#dial.websocket;
 						connection = await establish(
 							{
@@ -980,8 +1018,18 @@ export class Reload {
 	}
 
 	#setDialing(dialing: boolean): void {
-		this.#dialing = dialing;
+		this.#dialing = dialing ? (globalThis.document?.hidden ? "hidden" : "visible") : false;
 		this.#report();
+	}
+
+	// Restart an in-flight dial that may have been blackholed while the page was hidden or offline,
+	// without starting a new attempt once the retry window has expired.
+	#redial(onlyHidden: boolean, resetDelay = false): void {
+		if (!this.#dialing || (onlyHidden && this.#dialing !== "hidden")) return;
+		if (this.#suspended.peek() || this.#sequence?.state !== "running") return;
+		if (this.#deadline !== undefined && this.#deadline !== null && now().ge(this.#deadline)) return;
+		if (resetDelay) this.#delay = undefined;
+		this.#tick.update((prev) => prev + 1);
 	}
 
 	// The one derivation of status: serving, else dialing, else neither. A drained predecessor
@@ -1041,10 +1089,27 @@ export class Reload {
 	#restart(effect: Effect): void {
 		const wait = this.#backoff();
 		const tick = this.#tick.peek() + 1;
-		effect.timer(() => {
+		this.#waitOut(effect, wait, () => {
 			this.#deadline = undefined;
 			this.#tick.update((prev) => Math.max(prev, tick));
-		}, wait);
+		});
+	}
+
+	// Run `due` once `wait` passes, or `woken` once an early wake (`online`, the page becoming
+	// visible) cuts the wait short: whichever comes first, once, and neither after this run
+	// tears down.
+	#waitOut(effect: Effect, wait: Duration, due: () => void, woken: () => void = due): void {
+		const claim = (fire: () => void) => () => {
+			if (this.#wake !== wake) return;
+			this.#wake = undefined;
+			fire();
+		};
+		const wake = claim(woken);
+		this.#wake = wake;
+		effect.cleanup(() => {
+			if (this.#wake === wake) this.#wake = undefined;
+		});
+		effect.timer(claim(due), wait);
 	}
 
 	// The jittered wait before the next attempt, escalating the delay for the one after.
@@ -1071,7 +1136,7 @@ export class Reload {
 		const wait = this.#backoff();
 
 		// No attempt starts once the window has passed: a wait that reaches the deadline gives up
-		// there instead of dialing.
+		// there instead of dialing, unless an early wake dials before it.
 		const deadline = this.#deadline;
 		// A graceful close has no error, so report the timeout itself.
 		const failure = cause === undefined ? new Error("reconnect timed out") : error(cause);
@@ -1080,19 +1145,20 @@ export class Reload {
 			this.#giveUp(failure);
 		};
 		const left = deadline === null ? undefined : deadline.since(at);
-		if (left !== undefined && wait.ge(left)) {
-			if (!left.isZero()) effect.timer(giveUp, left);
-			else giveUp();
+		if (left?.isZero()) {
+			giveUp();
 			return;
 		}
 
 		const tick = this.#tick.peek() + 1;
-		effect.timer(() => {
+		const dial = () => {
 			// Checked again when the wait ends: a timer that fires late, as after the device
 			// slept, must not dial past the window.
 			if (deadline !== null && now().ge(deadline)) return giveUp();
 			this.#tick.update((prev) => Math.max(prev, tick));
-		}, wait);
+		};
+		if (left !== undefined && wait.ge(left)) this.#waitOut(effect, left, giveUp, dial);
+		else this.#waitOut(effect, wait, dial);
 	}
 
 	#giveUp(cause: Error): void {

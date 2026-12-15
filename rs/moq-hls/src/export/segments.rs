@@ -571,6 +571,8 @@ impl Producer {
 			rendition,
 			position: (state.resets, state.produced - state.rows.len() as u64),
 			listed: Some(state.produced),
+			// Yield after four misses. Late in a full window one miss can take over 500 ready polls.
+			skip_budget: kio::coop::Budget::new(3),
 			feed: None,
 			fetch: None,
 		}
@@ -632,6 +634,8 @@ pub struct Consumer {
 	/// rather than refused: a cursor opened mid-broadcast lists rows older than the source keeps,
 	/// and has omitted nothing by starting after them. Rows listed later are never skipped.
 	listed: Option<u64>,
+	/// Each skipped row starts a fresh fetch with its own group budget.
+	skip_budget: kio::coop::Budget,
 	feed: Option<Feed>,
 	/// The next row's media being fetched or sized, kept across polls.
 	fetch: Option<Fetch>,
@@ -692,8 +696,7 @@ impl Consumer {
 					self.listed = None;
 					break (row, bytes);
 				}
-				None if self.skips() => self.position.1 += 1,
-				None => return Poll::Ready(Err(crate::Error::SegmentUnavailable { segment: row.segment })),
+				None => ready!(self.poll_skip(waiter, row.segment))?,
 			}
 		};
 		Poll::Ready(Ok(Some(Info {
@@ -747,8 +750,7 @@ impl Consumer {
 					self.listed = None;
 					break (row, Some(media));
 				}
-				None if self.skips() => self.position.1 += 1,
-				None => return Poll::Ready(Err(crate::Error::SegmentUnavailable { segment: row.segment })),
+				None => ready!(self.poll_skip(waiter, row.segment))?,
 			}
 		};
 		self.position.1 += 1;
@@ -761,9 +763,13 @@ impl Consumer {
 		})))
 	}
 
-	/// Whether the next row, its media gone, is skipped rather than refused; see `listed`.
-	fn skips(&self) -> bool {
-		self.listed.is_some_and(|listed| self.position.1 < listed)
+	fn poll_skip(&mut self, waiter: &kio::Waiter, segment: u64) -> Poll<Result<()>> {
+		if self.listed.is_none_or(|listed| self.position.1 >= listed) {
+			return Poll::Ready(Err(crate::Error::SegmentUnavailable { segment }));
+		}
+		// Advance before yielding so the next poll starts at the next row.
+		self.position.1 += 1;
+		self.skip_budget.poll_yield(waiter).map(Ok)
 	}
 
 	fn poll_row(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Row>>> {

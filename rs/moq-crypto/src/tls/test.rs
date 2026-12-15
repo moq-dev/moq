@@ -270,6 +270,30 @@ fn self_signed() -> CertificateDer<'static> {
 }
 
 #[test]
+fn peer_identity_serial_is_unpadded_lowercase_hex() {
+	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+	for (serial, expected) in [
+		(vec![0], "0"),
+		(vec![0x0a, 0xbc], "abc"),
+		// DER adds a zero sign byte before a high bit. Keep all 20 octets of magnitude.
+		(vec![0xfe; 20], "fefefefefefefefefefefefefefefefefefefefe"),
+	] {
+		let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+		params.serial_number = Some(serial.into());
+		let cert = params.self_signed(&key).unwrap();
+		assert_eq!(
+			PeerIdentity::from_chain(vec![cert.into()]).serial().as_deref(),
+			Some(expected)
+		);
+	}
+	assert_eq!(PeerIdentity::from_chain(Vec::new()).serial(), None);
+	assert_eq!(
+		PeerIdentity::from_chain(vec![CertificateDer::from(vec![1, 2, 3])]).serial(),
+		None
+	);
+}
+
+#[test]
 fn peer_identity_expiry_reads_not_after() {
 	// notAfter at a whole second so the round-trip is exact.
 	let not_after = ::time::OffsetDateTime::from_unix_timestamp(2_000_000_000).unwrap();

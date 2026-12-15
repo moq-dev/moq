@@ -11,5 +11,4 @@ Measure the end-to-end cost of a one-range edit or retune after the demand, rank
 
 ## Required
 
-- [Bound the demand fold per range change across several policies](/quest/0.22.0/lite07-demand-mixed-fold.md) - avoid refolding the union on each retune
 - [Bound the ranked pick per read across a lite-07 subscription's ranges](/quest/0.22.0/lite07-ranked-pick-cost.md) - avoid rescanning the cursor on each read

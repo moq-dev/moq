@@ -663,7 +663,7 @@ export interface Within {
 /** Revision cursor for incremental skip reading across plain and nested front copies. */
 export interface SkipsSeenState {
 	revision: number;
-	copies?: WeakMap<Subscriber, SkipsSeenState>;
+	copies?: WeakMap<object, SkipsSeenState>;
 }
 
 /** Shared opt-in skip-run cursor passed from `Subscriber` into `ResumeSource.trySkipRun`. */
@@ -811,6 +811,8 @@ export interface Land {
  * buffer of its own. Implemented by `resume.ts`, the counterpart of the Rust `Inner::Resume`.
  */
 export interface ResumeSource {
+	/** Shared identity of the front's skip history across its subscribers. */
+	readonly route: object;
 	/** Observe a serving copy's abort, including delivery failures a resumable reader waits past. */
 	watchError(fn: (error: Error) => void): Dispose;
 	/** Ask the serving copy for a new group as `ask`, a request nobody withdraws. */
@@ -823,10 +825,10 @@ export interface ResumeSource {
 	 */
 	tryGroup(ordered: boolean, delivered: Delivered, dispositions: boolean, admit?: bigint): Recv;
 	/**
-	 * The next run no copy may still deliver, reported once as a `drop`, without taking a group.
+	 * Take one drop, or all reportable drops for a synchronous drain.
 	 * Below `passing`, which a key-order read is about to pass, no copy can deliver one later.
 	 */
-	tryDrop(delivered: Delivered, passing?: bigint): (Recv & { kind: "drop" }) | undefined;
+	takeDrops(delivered: Delivered, drain?: { passing?: bigint }): (Recv & { kind: "drop" })[];
 	/**
 	 * The next skip any copy of the track declared, one the front served before too, that `report`
 	 * has yet to report, as it reports it.
@@ -1059,6 +1061,8 @@ interface Hooks {
 	pendingTrack: (name: string, broadcastClosed?: GetPromise<null>) => Producer;
 	/** A datagram producer awaiting a request's acceptance, which only {@link datagram.Request.accept} completes. */
 	pendingDatagrams: (name: string) => datagram.Producer;
+	/** Associate a datagram producer with the broadcast whose closure makes it unroutable. */
+	bindDatagrams: (producer: datagram.Producer, broadcastClosed: GetPromise<null>) => void;
 	/** Settles once this consumer is closed, the end of whatever request it serves. */
 	datagramClosed: (consumer: datagram.Consumer) => GetPromise<Error | null>;
 	/** Whether two consumers read the same datagram track. */
@@ -1420,7 +1424,7 @@ interface Hooks {
 	 * From the first call on, the budget skips of {@link tryRecvGroup} without dispositions are
 	 * kept for it, so a resumed reader takes groups the plain way and drops from here.
 	 */
-	tryDrop: (subscriber: Subscriber) => (Recv & { kind: "drop" }) | undefined;
+	tryDrop: (subscriber: Subscriber, drain?: boolean) => (Recv & { kind: "drop" }) | undefined;
 	/** How many runs the subscriber holds for its fills: asked, given up, heads, and adopted verdicts. */
 	fillRuns: (subscriber: Subscriber) => number;
 	/** How many steps the subscriber's fill floor keeps to resume its walk from. */
@@ -1587,6 +1591,8 @@ interface Hooks {
 	 * `track::Consumer::skipped_in`.
 	 */
 	skippedIn: (subscriber: Subscriber, start: bigint, end: bigint) => Run[];
+	/** The shared revision source, a plain track's drops or a nested front's route. */
+	skipSource: (subscriber: Subscriber) => object;
 	/**
 	 * The declared skip runs below `below` that changed since `seen`, advancing `seen`.
 	 * Mirrors the Rust `track::Consumer::skips_since`.

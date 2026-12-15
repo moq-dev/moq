@@ -13,7 +13,7 @@ intermittent stall is root-caused.
 
 ## Plan
 
-Decided 2026-12-04 (maintainer, `/quest-plan` on proving MoQ works): ✅ moved from `m4` to `m3` and expanded from audio-only gating to also gate live video freeze/recovery metrics (inter-frame gaps past `2 * frame_interval`, max freeze duration, and recovery time after congestion clears) and a multi-rung ABR bandwidth-staircase row (downgrade speed below stall bound, bounded rung oscillation per step, audio continuity throughout, and top-rung recovery when bandwidth returns), with ceilings calibrated from Nightly baselines rather than arbitrary constants (rejected: keeping video freezes and ABR ungated; relying solely on existing audio-quality and offline VMAF). Complements the fast deterministic PR-gate replays in [watch-av-replay-gate](/quest/0.22.0/watch-av-replay-gate.md).
+Decided 2026-12-04 (maintainer, `/quest-plan` on proving MoQ works): ✅ moved from `m4` to `m3` and expanded from audio-only gating to also gate live video freeze/recovery metrics (inter-frame gaps past `2 * frame_interval`, max freeze duration, and recovery time after congestion clears) and a multi-rung ABR bandwidth-staircase row (downgrade speed below stall bound, bounded rung oscillation per step, audio continuity throughout, and top-rung recovery when bandwidth returns), with ceilings calibrated from Nightly baselines rather than arbitrary constants (rejected: keeping video freezes and ABR ungated; relying solely on existing audio-quality and offline VMAF). Complements the deterministic [player replays](/js/watch/src/playback.test.ts) in CI.
 
 The rows, their metrics (`test/audio-quality/clients/js/src/video.ts`), and
 the report-only weekly step exist. What remains:
@@ -59,6 +59,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Deterministic A/V, ABR, and failover UX replay gate in just ci](/quest/0.22.0/watch-av-replay-gate.md) - fast deterministic PR-gate replays of the same video, ABR, and failover UX metrics
 - [Probe up to a target bitrate](/quest/m3/probe/README.md) - lets an app-limited estimate rise, which the top-rung upgrade time measures
 - [ViSQOL grading](/quest/parked/audio-visqol.md) - adds a quality score to the same harness

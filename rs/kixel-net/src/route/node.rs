@@ -365,7 +365,6 @@ impl Node {
 	/// A node naming itself `me`, dating what it hears by `clock`, that carries claims
 	/// between its peers when it `forwards`, as a relay does.
 	pub fn new(me: NodeName, forwards: bool, clock: Deadlines) -> Self {
-		debug_assert!(me.relay != 0, "a node names a relay");
 		let mut router = Router::new(me, relay::debounce(relay::HOP));
 		if !forwards {
 			router.endpoint();
@@ -417,8 +416,8 @@ impl Node {
 	}
 
 	/// A node for the origin whose node is `relay`, that `forwards` as the origin does.
-	pub fn origin(relay: std::num::NonZeroU64, forwards: bool, clock: Deadlines) -> Self {
-		Self::new(NodeName::new(relay.get()), forwards, clock)
+	pub fn origin(relay: Id, forwards: bool, clock: Deadlines) -> Self {
+		Self::new(NodeName::new(relay), forwards, clock)
 	}
 
 	/// Whether `other` is this node, rather than another origin's.
@@ -745,6 +744,12 @@ impl Stream {
 	/// Tell the other sessions what the messages taken in changed.
 	pub fn flush(&self) {
 		self.node.lock().flush(&self.node);
+	}
+
+	/// Price the session's link at `cost` before the peer answers anything: see
+	/// [`relay::Router::price`].
+	pub fn price(&self, cost: Metric) -> Result<(), Error> {
+		self.node.lock().router.price(self.key, cost)
 	}
 
 	/// Edit what this node asks the peer for, which never forwards for it.

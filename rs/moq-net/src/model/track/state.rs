@@ -264,6 +264,11 @@ impl TrackState {
 			return SourceStart::Empty;
 		}
 		let floor = spanned.map_or(start, |whole| whole.max(start));
+		// No group can contain this time. Naming an earlier key would promise one
+		// there, though the cursor reports drops only from the requested time.
+		if reach > floor && self.dropped_cover(0..reach.saturating_add(1)) {
+			return SourceStart::Named(reach);
+		}
 		if self.fills_fetches() {
 			return SourceStart::At {
 				floor,
@@ -3110,24 +3115,34 @@ impl TrackState {
 	/// settle the track's eviction debt as it writes, but the track owns its cached
 	/// groups, so anything stronger would make the pair immortal.
 	pub(super) fn spawn(broadcast: Arc<broadcast::Info>, meta: bool) -> kio::Producer<Self> {
-		let state = kio::Producer::new(Self {
-			broadcast: broadcast.clone(),
-			meta,
-			..Default::default()
-		});
-		let cache = cache::Track::new(
+		let cache = cache::Track::unregistered(
 			broadcast.pool.clone(),
 			broadcast.frames.clone(),
 			broadcast.edges.clone(),
-			state.downgrade(),
 		);
+		let state = kio::Producer::new(Self {
+			meta,
+			broadcast,
+			cache,
+			ingress: Default::default(),
+			ingest: Default::default(),
+			info: None,
+			publication: Default::default(),
+			handoff: None,
+			renewal_spent: AtomicBool::new(false),
+			outcome: Default::default(),
+			subscriptions: Default::default(),
+			deferred: Vec::new(),
+			backend: Default::default(),
+		});
 		let mut new = state.write().ok().expect("a new track is open");
+		new.cache.attach(state.downgrade());
+		let cache = new.cache.clone();
 		new.cache_state_mut().fills.lock().share_refly(cache.refly_flag());
 		new.cache_state_mut().drops.bill = cache.extra();
 		new.cache_state_mut().production.arrivals_bill = cache.extra();
-		new.subscriptions.lock().account = Some(cache.clone());
 		new.cache_state_mut().eviction.lost_bill = cache.extra();
-		new.cache = cache;
+		new.subscriptions.lock().account = Some(cache);
 		drop(new);
 		state
 	}

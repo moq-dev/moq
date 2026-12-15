@@ -120,15 +120,17 @@ const stubs = new WeakSet<WebTransport>();
  *
  * @internal
  */
-export async function inspect(quic: WebTransport): Promise<void> {
+export async function inspect(quic: WebTransport): Promise<TransportStats | undefined> {
 	const getStats = statsOf(quic);
 	if (!getStats) return;
 	try {
 		const stats = await getStats();
-		if (stats.smoothedRtt === 0 && stats.estimatedSendRate == null) stubs.add(quic);
+		if (stats.smoothedRtt !== 0 || stats.estimatedSendRate != null) return stats;
+		stubs.add(quic);
 	} catch {
 		// A transport that can't answer now may later; `transportStats` handles the rejection.
 	}
+	return undefined;
 }
 
 /**
@@ -148,11 +150,13 @@ export function statsOf(quic: WebTransport): (() => Promise<TransportStats>) | u
  *
  * @internal
  */
-export async function transportStats(quic: WebTransport): Promise<Stats> {
-	const getStats = statsOf(quic);
-	if (!getStats) return {};
+export async function transportStats(
+	quic: WebTransport,
+	initial?: Promise<TransportStats | undefined>,
+): Promise<Stats> {
 	try {
-		const stats = await getStats();
+		const stats = await (initial ?? statsOf(quic)?.());
+		if (!stats) return {};
 		return {
 			rtt: stats.smoothedRtt !== undefined ? Duration.millis(stats.smoothedRtt) : undefined,
 			estimatedSendRate: stats.estimatedSendRate ?? undefined,
@@ -178,12 +182,12 @@ export function canEstimate(quic: WebTransport): boolean {
 	return transportOf(quic) === "webtransport" && statsOf(quic) !== undefined;
 }
 
-// The sessions whose transport can report a send-rate estimate.
-const estimating = new WeakSet<Session>();
+// Stub detection can finish after the session constructor runs.
+const estimating = new WeakMap<Session, WebTransport>();
 
-/** Record whether `session`'s transport `quic` can report a send-rate estimate. @internal */
+/** Remember the transport so estimates() can check it after inspection. @internal */
 export function detect(session: Session, quic: WebTransport): void {
-	if (canEstimate(quic)) estimating.add(session);
+	estimating.set(session, quic);
 }
 
 /**
@@ -192,5 +196,6 @@ export function detect(session: Session, quic: WebTransport): void {
  * @internal
  */
 export function estimates(session: Session): boolean {
-	return estimating.has(session);
+	const quic = estimating.get(session);
+	return quic !== undefined && canEstimate(quic);
 }

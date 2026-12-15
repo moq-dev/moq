@@ -322,16 +322,19 @@ fn javascript_partial_frame_gives_way() {
 					.len();
 			}
 
-			// Half the window, which only fits once the low frame lets go.
-			commands.write_all(b"high\n").expect("command");
-			assert_eq!(next_frame(&handle, &mut high).await, vec![2u8; WINDOW / 2]);
-			let err = within(&handle, "the low stop", partial.read_chunk())
-				.await
-				.expect_err("the partial frame must be evicted");
+			// Park the read before applying pressure so it sees the local eviction
+			// before the publisher's lite-06 SUBSCRIBE_DROP can settle a refill as Old.
+			let (stopped, ()) = tokio::join!(
+				biased;
+				within(&handle, "the low stop", partial.read_chunk()),
+				async { commands.write_all(b"high\n").expect("command") },
+			);
+			let err = stopped.expect_err("the partial frame must be evicted");
 			assert!(
 				matches!(err, moq_net::Error::Stream(moq_net::StreamError::Evicted)),
 				"{err}"
 			);
+			assert_eq!(next_frame(&handle, &mut high).await, vec![2u8; WINDOW / 2]);
 
 			// The session survives, and the low track keeps delivering what fits.
 			commands.write_all(b"after\n").expect("command");

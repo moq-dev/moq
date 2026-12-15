@@ -11,6 +11,7 @@ use moq_net::{Error, Prefixes, Version, origin};
 
 use crate::support;
 use support::harness::{MockConnectOptions, MockPair, connect_mock};
+use support::lite07::{ANNOUNCE_REQUEST, ANNOUNCE_START, sent};
 
 // Versions that mark where the initial set ends, so a synced read holds all of it.
 const VERSIONS: &[&str] = &["moq-lite-05", "moq-lite-06", "moq-lite-07"];
@@ -23,42 +24,6 @@ const LINGERED: Duration = Duration::from_secs(3);
 
 /// The first byte of a moq-lite ANNOUNCE stream.
 const ANNOUNCE: u8 = 1;
-
-/// The first byte of a lite-07 Announce Stream, and its ANNOUNCE_START and
-/// ANNOUNCE_REQUEST messages.
-const ANNOUNCE_STREAM: u8 = 3;
-const ANNOUNCE_START: u64 = 0;
-const ANNOUNCE_REQUEST: u64 = 5;
-
-/// A lite-07 varint off the front of `buf`: as many leading ones as bytes follow.
-fn varint(buf: &mut &[u8]) -> Option<u64> {
-	let first = *buf.first()?;
-	let more = first.leading_ones() as usize;
-	let rest = buf.get(1..1 + more)?;
-	let lead = match more {
-		8 => 0,
-		more => u64::from(first & (0xff >> (more + 1))),
-	};
-	let value = rest.iter().fold(lead, |value, byte| (value << 8) | u64::from(*byte));
-	*buf = &buf[1 + more..];
-	Some(value)
-}
-
-/// How many messages of `kind` `transport`'s side has sent on its lite-07 Announce Stream.
-fn sent(transport: &support::mock::MockSession, kind: u64) -> usize {
-	let mut count = 0;
-	for stream in transport.uni_writes(ANNOUNCE_STREAM) {
-		let mut buf = stream.as_slice();
-		while let (Some(typ), Some(size)) = (varint(&mut buf), varint(&mut buf)) {
-			let Some(rest) = buf.get(size as usize..) else {
-				break;
-			};
-			buf = rest;
-			count += usize::from(typ == kind);
-		}
-	}
-	count
-}
 
 /// How many requests `transport`'s side has made of its peer: the announce streams it
 /// opened, or on lite-07 the edits it sent on its one Announce Stream.
@@ -577,10 +542,10 @@ async fn ietf_lingers_after_the_last_watcher() {
 	}
 }
 
-/// A broader watch after a narrower one discovers everything, and retracts nothing the
-/// narrower one holds.
+/// Exclusive discovery ends the narrow request before opening its replacement.
+/// The broader request restores the route and keeps serving the narrow watch.
 #[kio::test]
-async fn ietf_a_broader_watch_retracts_nothing() {
+async fn ietf_a_broader_watch_replaces_the_narrower_request() {
 	for version in IETF {
 		let lazy = Lazy::new(version).await;
 		let mut narrower = lazy.watch("a");
@@ -593,9 +558,10 @@ async fn ietf_a_broader_watch_retracts_nothing() {
 		settled(&mut root, &mut all).await;
 		assert_eq!(all, ["a/x", "b/y"], "{version}");
 		assert!(
-			!settled(&mut narrower, &mut held).await,
-			"{version}: retracted {held:?}"
+			settled(&mut narrower, &mut held).await,
+			"{version}: narrow request stayed open"
 		);
+		assert_eq!(held, ["x"], "{version}: replacement did not restore the route");
 
 		drop(root);
 		kio::clock::sleep(LINGERED).await;

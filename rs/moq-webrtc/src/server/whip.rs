@@ -166,7 +166,7 @@ impl<'a> Request<'a> {
 /// starts uncapped steers only through REMB, and raising or lifting a starting cap frees the
 /// publisher only as far as that TIAS allows.
 ///
-/// A peer that ends the session with a `DELETE` leaves its finished broadcast up for the
+/// A peer that ends the session with a `DELETE` or DTLS close_notify leaves its finished broadcast up for the
 /// ingest's [linger](moq_mux::Ingest::linger).
 pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	let Request {
@@ -315,10 +315,10 @@ mod tests {
 		assert_eq!(hosts, ["203.0.113.1 5000".to_string(), format!("2001:db8::1 {bound}")]);
 	}
 
-	/// A session that ends without a DELETE, here one that never connects, drops its tracks
+	/// A session that never connects drops its tracks
 	/// unfinished rather than ending them cleanly.
 	#[tokio::test(start_paused = true)]
-	async fn a_session_ending_without_a_delete_drops_its_tracks() {
+	async fn a_session_that_never_connects_drops_its_tracks() {
 		let server = Server::bind("127.0.0.1:0".parse().unwrap(), crate::server::Config::default())
 			.await
 			.unwrap();

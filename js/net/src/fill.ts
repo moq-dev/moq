@@ -120,13 +120,7 @@ export interface Flying {
 
 // The fill operations a handle runs against the state it came from; assigned in its static block.
 let fillOps: {
-	accept(
-		state: FillState,
-		pending: Pending,
-		key: bigint,
-		info: Info | undefined,
-		frame?: number,
-	): GroupProducer | undefined;
+	accept(state: FillState, pending: Pending, key: bigint, info: Info | undefined): GroupProducer | undefined;
 	answerCached(state: FillState, pending: Pending, key: bigint): boolean;
 	drop(state: FillState, pending: Pending, start: bigint, end: bigint): void;
 	refuse(state: FillState, pending: Pending, start: bigint, end: bigint, error: Error): void;
@@ -538,12 +532,12 @@ export class FillState {
 
 	static {
 		fillOps = {
-			accept: (state, pending, key, info, frame = 0) => {
+			accept: (state, pending, key, info) => {
 				if (pending.flight !== undefined) {
 					if (key !== pending.start)
 						throw new RangeError(`group ${key} is outside the flight of ${pending.start}`);
 					if (pending.unresolved().length === 0) return undefined;
-					const group = state.#track.flight(key, frame, info);
+					const group = state.#track.flight(key, pending.flight, info);
 					pending.flown = { kind: "flight", group };
 					// Boarded before the handler writes a frame, so the copy is wanted from the start.
 					for (const rider of pending.askers) (rider as Rider).board(group);
@@ -630,16 +624,8 @@ export class FillState {
 
 /** The still-wanted runs of a fill, in ascending order. @internal */
 export let wantedRuns: (fill: FillGroups) => Run[];
-/**
- * The frame a flight fill's copy starts at, or undefined for any other fill: its handler serves
- * its one group from there with {@link acceptFlight}. @internal
- */
-export let flightFrame: (fill: FillGroups) => number | undefined;
-/**
- * Accept a flight fill's group from its {@link flightFrame}, rather than from frame 0 as
- * {@link FillGroups.accept} does, for a handler that serves part of a group. @internal
- */
-export let acceptFlight: (fill: FillGroups, info?: Info) => GroupProducer | undefined;
+/** Whether the fill serves a private copy, even when it starts at frame zero. @internal */
+export let isFlight: (fill: FillGroups) => boolean;
 /**
  * Wait for a change to the groups or readers of a fill, which a lost {@link race} releases.
  * @internal
@@ -880,14 +866,7 @@ export class FillGroups {
 	static {
 		makeGroups = (state, pending) => new FillGroups(state, pending);
 		wantedRuns = (fill) => fill.#pending.owed();
-		flightFrame = (fill) => fill.#pending.flight;
-		acceptFlight = (fill, info) => {
-			const pending = fill.#pending;
-			if (pending.flight === undefined) throw new Error("not a flight");
-			const group = fillOps.accept(fill.#state, pending, pending.start, info, pending.flight);
-			if (group) hooks.keyGroup(group);
-			return group;
-		};
+		isFlight = (fill) => fill.#pending.flight !== undefined;
 		fillChanged = (fill) => Signal.race(fill.#pending.revision);
 	}
 
@@ -947,15 +926,22 @@ export class FillGroups {
 		while (this.isWanted(key)) await this.#pending.revision.changed();
 	}
 
+	/** The first frame to write for `key`, zero unless a reader resumes within the start group. */
+	frameStart(key: bigint): number {
+		return key === this.start ? (this.#pending.flight ?? 0) : 0;
+	}
+
 	/**
-	 * Insert group `key` into the track's cache, handing it to the readers waiting on it,
-	 * and return the producer to write its frames into. A live subscription covering it receives
-	 * it too. `info` commits the track's {@link Info} if it has none yet. A key from the
-	 * {@link floor} up to the start answers the start with that group. A cached copy missing its
-	 * first frames, which a reader asked whole, is replaced. A reader that fell behind what the
-	 * cached copy still holds asks a fill of its one group too: that group goes to the readers
-	 * waiting on it alone, never into the cache, so write it whole from frame 0 as any other. It
-	 * ends once its last reader leaves, which a write then reports by throwing.
+	 * Return a producer for `key`. Write from {@link frameStart} for `key`, skipping earlier frames.
+	 * `info` commits the track's {@link Info} if it has none yet.
+	 *
+	 * Normally the group enters the cache and reaches live subscriptions covering it. A key from
+	 * {@link floor} through the start answers the start. A request for a whole group replaces a
+	 * cached copy missing its first frames.
+	 *
+	 * A reader that fell behind the cached copy gets a private copy instead. It ends once its last
+	 * reader leaves, which a write then reports by throwing.
+	 *
 	 * Returns `undefined` if the group was already answered or cached whole. Throws a `RangeError`
 	 * outside the fill, and an error if the track is closed.
 	 *

@@ -16,4 +16,4 @@
 
 ## Related
 
-- [Eliminate extra startup RTTs in moq-net discovery and IETF subscribe](/quest/0.22.0/net-startup-rtt-fixes.md) - another startup RTT
+- [Answer a lite-07 client’s first ANNOUNCE_REQUEST without waiting for AUTH_OK](/quest/0.22.0/lite-answer-before-auth-verdict.md) - another startup RTT

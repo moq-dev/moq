@@ -1145,6 +1145,41 @@ async fn the_setup_token_is_the_connection_credential(version: &'static str) {
 	.expect("timed out");
 }
 
+/// A lite-07 client whose SETUP carries a token sends its first ANNOUNCE_REQUEST only
+/// once that token's grant arrives, so it never asks for more than the token earns.
+#[kio::test]
+async fn lite_07_a_setup_token_holds_the_first_ask_for_its_grant() {
+	use support::lite07::{ANNOUNCE_REQUEST, sent};
+	within(async {
+		let client = produce_origin(2);
+		// A reader of the whole tree, so the client has something to ask for.
+		let _routes = client.consume().routes();
+		let mut pair = connect(Options {
+			client_subscribe: Some(client),
+			server_publish: Some(produce_origin(1)),
+			server_requests: true,
+			client_token: Some(b"jwt"),
+			..Default::default()
+		})
+		.await;
+		let mut requests = pair.requests.take().unwrap();
+		let request = requests.next().await.expect("the setup token's request");
+		kio::clock::sleep(Duration::from_millis(100)).await;
+		assert_eq!(
+			sent(&pair.client_transport, ANNOUNCE_REQUEST),
+			0,
+			"asked before the grant"
+		);
+
+		let _issued = request.accept(grant(&[], &["room"]));
+		assert_eq!(granted(&pair.client).await, grant(&[], &["room"]));
+		kio::clock::sleep(Duration::from_millis(100)).await;
+		assert_eq!(sent(&pair.client_transport, ANNOUNCE_REQUEST), 1);
+	})
+	.await
+	.expect("timed out");
+}
+
 /// A lite version without the Token parameter carries none, so the caller's URL query
 /// has to.
 #[kio::test]

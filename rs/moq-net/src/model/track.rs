@@ -916,7 +916,6 @@ impl Default for Backend {
 /// whether by dropping or aborting a handed-out, unfinished [`group::Producer`] or by a write
 /// that fails it: the group tells the track, taking this lock again. A group made under it
 /// is a [`group::Fresh`] until handed out.
-#[derive(Default)]
 pub(crate) struct TrackState {
 	// Whether this is a metadata copy, holding each frame's header alone: a broadcast entry
 	// apart from the payload copy, which no payload reader is ever handed.
@@ -1092,12 +1091,14 @@ use upstream::Upstream;
 
 pub use consumer::{Consumer, Fetching, Resolving, Subscribing};
 pub(crate) use consumer::{FetchOptions, Opening};
+#[cfg(any(feature = "async", test))]
+use cursor::Pick;
+pub(crate) use cursor::Rank;
 use cursor::{
 	Above, Admitted, Cursor, DropCursor, Edge, Filter, Judge, LiveWalk, PresentationEdge, Published, Servable, Walk,
 	WholeEdge, since_of,
 };
-pub(super) use cursor::{FoldTerms, Live, Peeked};
-pub(crate) use cursor::{Pick, Rank};
+pub(super) use cursor::{FoldTerms, Live, Peeked, Scan};
 #[cfg(test)]
 use cursor::{Walked, below};
 pub(super) use expiry::{Coverage, settles};

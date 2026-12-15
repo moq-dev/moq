@@ -1230,6 +1230,8 @@ final class SmokeTests: XCTestCase {
                 id: "mic", rendition: rendition,
                 output: Audio.DecoderOutput(format: .f32(), delay: Delay(min: 0, max: nil)))
         )
+        XCTAssertEqual(fixed.sampleRate, 48_000)
+        XCTAssertEqual(fixed.channels, 1)
         XCTAssertEqual(fixed.delay, 0.08, accuracy: 1e-9)
         let initial = estimated.delay
 

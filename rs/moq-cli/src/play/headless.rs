@@ -53,7 +53,7 @@ pub(crate) async fn run(
 	mut network: tokio::task::JoinSet<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
 	let (events, mut received) = mpsc::unbounded_channel();
-	let presentation = Presentation::new(args.video_delay());
+	let presentation = Presentation::new(args.fixed_delay().unwrap_or_default());
 	let playhead = Playhead::default();
 	let (mut metrics, observe) = match &args.metrics {
 		Some(path) => {

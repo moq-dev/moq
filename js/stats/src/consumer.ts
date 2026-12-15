@@ -1,7 +1,7 @@
 import { Duration } from "@moq/clock";
 import * as Json from "@moq/json";
 import type { Group, Track } from "@moq/net";
-import { type Broadcast, Path, type Timed } from "@moq/net";
+import { type Broadcast, Path } from "@moq/net";
 import { race } from "@moq/signals";
 import type * as z from "zod/mini";
 import {
@@ -55,7 +55,7 @@ export class Consumer {
 	}
 
 	/**
-	 * Read bucket `bucket`, following the track listing to each new counter run. Throws for a bucket
+	 * Read bucket `bucket`, following live counter runs. Throws for a bucket
 	 * that is not a path's one spelling, which no track could ever match, like {@link presence}.
 	 */
 	bucket(bucket: string): BucketReader {
@@ -92,16 +92,10 @@ export class Reader<T> {
 /** A bucket's newest frame, or the end of its run with no newer run listed yet. */
 export type BucketUpdate = { kind: "frame"; frame: BucketFrame } | { kind: "ended" };
 
-// Each pending read is tagged once, so a race that loses it adds no reaction to it, and never
-// rejects, so a failure is told apart by where it came from.
-type Listed = { listed: Broadcast.TracksEvent | undefined } | { listingFailed: unknown };
-type Read = { read: Timed<BucketFrame> | undefined } | { readFailed: unknown };
-
-interface Run {
-	name: string;
-	reader: Json.Snapshot.Consumer<BucketFrame>;
-	pending?: Promise<Read>;
-}
+type BucketState =
+	| { kind: "listing"; pending?: Promise<Broadcast.TracksEvent | undefined> }
+	| { kind: "reading"; reader: Json.Snapshot.Consumer<BucketFrame> }
+	| { kind: "closed" };
 
 /**
  * Reads one bucket across its counter runs. Each run is its own `bucket.<epoch>.json` track, found
@@ -112,10 +106,7 @@ export class BucketReader {
 	#broadcast: Broadcast.Consumer;
 	#bucket: string;
 	#tracks: Broadcast.Tracks;
-	// Reads that lost a race stay pending and are taken up by the next call, so nothing is dropped.
-	#listing?: Promise<Listed>;
-	#run?: Run;
-	#closed = false;
+	#state: BucketState = { kind: "listing" };
 	#reading: Promise<unknown> = Promise.resolve();
 
 	private constructor(broadcast: Broadcast.Consumer, bucket: string) {
@@ -130,9 +121,10 @@ export class BucketReader {
 
 	/**
 	 * The current run's newest frame, `ended` once that run ends with no newer one listed, or
-	 * `undefined` once the broadcast ends. Throws when a run's track fails, such as a frame too
-	 * large to cache, and the next call waits for a newer run; throws when the listing fails, which
-	 * closes the reader.
+	 * `undefined` once the active run and listing both end. A run error ends just that run.
+	 * Listing errors surface once after the active run drains. Unlisting alone does not
+	 * end a subscription. If the publisher leaves it open, call close() to stop waiting.
+	 * Runs that start and finish while draining may disappear before the next read.
 	 */
 	next(): Promise<BucketUpdate | undefined> {
 		// Calls run one at a time, since each one advances the shared listing and run.
@@ -142,75 +134,65 @@ export class BucketReader {
 	}
 
 	async #next(): Promise<BucketUpdate | undefined> {
+		let ended = false;
 		for (;;) {
-			if (this.#closed) return undefined;
-			this.#listing ??= this.#tracks.next().then(
-				(listed) => ({ listed }),
-				(listingFailed: unknown) => ({ listingFailed }),
-			);
-			const run = this.#run;
-			if (run) {
-				run.pending ??= run.reader.latest().then(
-					(read) => ({ read }),
-					(readFailed: unknown) => ({ readFailed }),
-				);
-			}
-
-			const result: Listed | Read = await (run?.pending ? race([this.#listing, run.pending]) : this.#listing);
-			if (this.#closed) return undefined;
-
-			if ("readFailed" in result || "read" in result) {
-				if (!run || this.#run !== run) continue;
-				run.pending = undefined;
-				if ("readFailed" in result) {
-					this.#end(run);
-					throw result.readFailed;
+			const state = this.#state;
+			if (state.kind === "closed") return undefined;
+			if (state.kind === "reading") {
+				try {
+					const frame = await state.reader.latest();
+					if (this.#state !== state) return undefined;
+					if (frame) return { kind: "frame", frame: frame.value };
+				} catch (error) {
+					if (this.#state !== state) return undefined;
+					state.reader.close();
+					this.#state = { kind: "listing" };
+					throw error;
 				}
-				if (result.read) return { kind: "frame", frame: result.read.value };
-				// The run's track ended.
-				this.#end(run);
-				return { kind: "ended" };
+				state.reader.close();
+				this.#state = { kind: "listing" };
+				ended = true;
+				continue;
 			}
 
-			this.#listing = undefined;
-			if ("listingFailed" in result) {
+			let event: Broadcast.TracksEvent | undefined;
+			try {
+				// After a run, consume ready changes before emitting ended. Keep a waiting
+				// listing read for the next call so it can't swallow the next addition.
+				state.pending ??= this.#tracks.next();
+				const result = ended
+					? await race([state.pending, Promise.resolve("ended" as const)])
+					: await state.pending;
+				if (this.#state !== state) return undefined;
+				if (result === "ended") return { kind: "ended" };
+				state.pending = undefined;
+				event = result;
+			} catch (error) {
+				if (this.#state !== state) return undefined;
 				this.close();
-				throw result.listingFailed;
+				throw error;
 			}
-			const event = result.listed;
 			if (!event) {
 				this.close();
 				return undefined;
 			}
-			// Buckets are tracks of groups, so a datagram track of the same name is not one.
-			if (event.kind === "synced" || event.type === "datagrams") continue;
-			if (event.kind === "added" && parseBucketTrack(event.name)?.bucket === this.#bucket) {
-				// A newer run supersedes the current one.
-				if (this.#run) this.#end(this.#run);
-				const track = this.#broadcast.track(event.name);
-				this.#run = {
-					name: event.name,
-					reader: new Json.Snapshot.Consumer({ track, schema: BucketFrameSchema }),
-				};
-			} else if (event.kind === "removed" && event.name === this.#run?.name) {
-				this.#end(this.#run);
-				return { kind: "ended" };
-			}
-			// A finished run is left to its reader, which yields its final frames before it ends.
+			if (
+				event.kind !== "added" ||
+				event.type !== "track" ||
+				parseBucketTrack(event.name)?.bucket !== this.#bucket
+			)
+				continue;
+			const track = this.#broadcast.track(event.name);
+			this.#state = { kind: "reading", reader: new Json.Snapshot.Consumer({ track, schema: BucketFrameSchema }) };
 		}
-	}
-
-	#end(run: Run): void {
-		run.reader.close();
-		if (this.#run === run) this.#run = undefined;
 	}
 
 	/** Stop reading. Idempotent. */
 	close(): void {
-		if (this.#closed) return;
-		this.#closed = true;
+		if (this.#state.kind === "closed") return;
+		if (this.#state.kind === "reading") this.#state.reader.close();
 		this.#tracks.close();
-		if (this.#run) this.#end(this.#run);
+		this.#state = { kind: "closed" };
 	}
 }
 

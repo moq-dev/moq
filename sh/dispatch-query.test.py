@@ -155,7 +155,7 @@ class QueryTests(unittest.TestCase):
         self.change("quest/m1/example.md")
         self.expect(True, rust=True)
 
-    def test_quest_check_uses_the_checkout_pin(self):
+    def test_quest_check_uses_path(self):
         self.change("quest/m1/example.md")
         calls = self.run_ci()
         self.assertIn("pinned quest check", calls)
@@ -356,7 +356,7 @@ class QueryTests(unittest.TestCase):
         quest = self.bin / "quest"
         quest.write_text(QUEST.format(python=sys.executable))
         quest.chmod(0o755)
-        self.env.update(IN_MOQ_DEV_SHELL="1", DEV_SHELL_QUEST=str(quest), CALLS=str(self.root / "calls"))
+        self.env.update(IN_MOQ_DEV_SHELL="1", CALLS=str(self.root / "calls"))
         (self.root / "calls").unlink(missing_ok=True)
 
     def run_ci(self, base="origin/main", just=""):
@@ -390,6 +390,7 @@ class QueryTests(unittest.TestCase):
     def test_python_demos_follow_the_moq_wrapper_they_type_check_against(self):
         for path, checked in (
             ("py/moq-rs/moq/__init__.py", {"carla check", "voice check"}),
+            ("demo/python/python.sh", {"carla check", "voice check"}),
             ("demo/voice/moq_voice_demo/main.py", {"voice check"}),
             ("py/moq-ffi/README.md", set()),
         ):

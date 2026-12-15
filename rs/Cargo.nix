@@ -15445,7 +15445,10 @@ rec {
           {
             name = "smallvec";
             packageId = "smallvec";
-            features = [ "union" ];
+            features = [
+              "const_new"
+              "union"
+            ];
           }
           {
             name = "tempfile";
@@ -19889,6 +19892,10 @@ rec {
             packageId = "json-patch";
           }
           {
+            name = "kla";
+            packageId = "kla";
+          }
+          {
             name = "moq-json";
             packageId = "moq-json";
             features = [ "async" ];
@@ -22398,6 +22405,9 @@ rec {
               "Graphics_Capture"
               "Graphics_DirectX_Direct3D11"
               "Security_Authorization_AppCapabilityAccess"
+              "Win32_Devices_DeviceAndDriverInstallation"
+              "Win32_Devices_Display"
+              "Win32_Devices_Properties"
               "Win32_Foundation"
               "Win32_System_Com"
               "Win32_Media_MediaFoundation"
@@ -22601,6 +22611,10 @@ rec {
             name = "kio";
             packageId = "kio";
             features = [ "runtime" ];
+          }
+          {
+            name = "kuic-sock";
+            packageId = "kuic-sock";
           }
           {
             name = "moq-crypto";

@@ -41,7 +41,7 @@ permissions:
 # tags, so two concurrent runs could race to the same tag.
 concurrency:
   group: release-go
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   ffi-release:

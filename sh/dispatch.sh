@@ -196,7 +196,7 @@ module biome '\.([mc]?[jt]sx?|vue|svelte|astro|grit|jsonc?|css|html|graphql|gql|
 # Root Nix inputs own the browser version every npm Playwright pin matches.
 # js and dead_code share a lane because package builds remove and recreate
 # js/*/dist/ while fallow resolves js/*/test-dts/*.ts imports against dist/.
-module js '^(vectors/|js/|bench/browser/|doc/|drafts/|demo/(boy|web|carla/web)/|test/|rs/[^/]+/.*\.json$|sh/js/|sh/rs/stats-docs\.py$|package\.json$|bun\.lock(b)?$|biome\.jsonc$|flake\.(nix|lock)$)' \
+module js '^(vectors/|js/|bench/browser/|doc/|drafts/|skills/|demo/(boy|web|carla/web)/|test/|rs/[^/]+/.*\.json$|sh/js/|sh/rs/stats-docs\.py$|package\.json$|bun\.lock(b)?$|biome\.jsonc$|flake\.(nix|lock)$)' \
     tools='bun python3 uv' lane=js_dist fix
 # fallow over the whole workspace: removing the last use of an export in one
 # package leaves it dead in the package that defines it, which a run scoped to
@@ -225,10 +225,10 @@ module bench '^bench/' \
 # The CARLA demo's simulator worker and launchers. Its player is a JS
 # package, so that module covers it. Both Python demos type-check against the
 # in-tree moq wrapper, so its changes run them too.
-module carla '^(demo/carla/sim/|demo/justfile$|py/moq-rs/)' \
+module carla '^(demo/carla/sim/|demo/python/|demo/justfile$|py/moq-rs/)' \
     tools='uv'
 # The self-hosted Voice AI demo worker and launchers.
-module voice '^(demo/justfile$|demo/voice/|py/moq-rs/)' \
+module voice '^(demo/python/|demo/justfile$|demo/voice/|py/moq-rs/)' \
     tools='uv'
 # The CARLA demo's GPU bridge, a Cargo workspace of its own. It also matches
 # rs/, narrowed after the tool check to the crates it path-depends on, so their
@@ -244,7 +244,7 @@ carla_bridge_scope() {
         {
             cargo metadata --no-deps --format-version 1 --manifest-path demo/carla/bridge/Cargo.toml
             cargo metadata --no-deps --format-version 1
-        } | jq -rs '
+        } | jq --binary -rs '
             (.[1].workspace_root + "/") as $root
             | (.[1].packages | map({key: (.manifest_path | rtrimstr("/Cargo.toml")), value: [.dependencies[] | select(.kind != "dev") | .path // empty]}) | from_entries) as $deps
             | def close: (. + [.[] | $deps[.][]?] | unique) as $next | if $next == . then . else $next | close end;
@@ -505,7 +505,7 @@ files() {
 
 # Whether a module's quest.toml task runs through `quest test`, which skips it
 # while its inputs match a pass this user recorded on this host: in the dev
-# shell, which pins the quest and Nix it needs. GitHub Actions runs each
+# shell with Nix and Quest on PATH. GitHub Actions runs each
 # module's own command instead, so the merge queue checks everything it
 # selects, as it does for a memo module, and so does a host toolchain.
 cached() {
@@ -540,7 +540,15 @@ step() {
     esac
     case "$1:$2" in
         check:js)
-            if cached; then task --only js-check --only js-doc; else run just js check-changed "$js_list"; fi
+            if cached; then
+                # Give the site only this dispatch's completed package builds. Quest passes
+                # TMPDIR through without making its unique path part of the task cache key.
+                : >"$logs/moq-js-built"
+                TMPDIR="$logs" task --only js-check
+                TMPDIR="$logs" task --only js-doc
+            else
+                run just js check-changed "$js_list"
+            fi
             ;;
         check:go | check:c | check:cpp)
             if cached; then task --only "$2"; else run just "$2" check; fi

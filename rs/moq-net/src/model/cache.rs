@@ -1670,20 +1670,27 @@ impl Track {
 		next
 	}
 
-	/// Open an account against `pool` for the track behind `state`, its frames
-	/// allocating up front within `frames` and its live edge billed to `edges`.
+	/// A standalone account for tests and benchmarks.
+	#[cfg(any(test, all(feature = "async", feature = "_fuzz")))]
 	pub(super) fn new(
 		pool: Pool,
 		frames: super::frame::Budget,
 		edges: Edges,
 		state: kio::Weak<TrackState>,
 	) -> Arc<Self> {
+		let mut track = Self::unregistered(pool, frames, edges);
+		track.attach(state);
+		track
+	}
+
+	/// Allocate the account before the channel it will point back to exists.
+	pub(super) fn unregistered(pool: Pool, frames: super::frame::Budget, edges: Edges) -> Arc<Self> {
 		if let Some(inner) = &edges.budget {
 			inner.tracks.fetch_add(1, Ordering::Relaxed);
 		}
 		// A capacity can shrink under an idle track, which `Pool::resize` then reaches here.
 		let pool_expires = pool.expiry().is_some() || pool.capacity().is_some();
-		let track = Arc::new(Self {
+		Arc::new(Self {
 			pool,
 			frames,
 			edges,
@@ -1698,7 +1705,7 @@ impl Track {
 			written: AtomicU64::new(0),
 			next_expiry: AtomicU64::new(0),
 			expiry_cursor: AtomicUsize::new(0),
-			state,
+			state: kio::Weak::new(),
 			id: Id::default(),
 			swept: pool_expires,
 			wakes: Default::default(),
@@ -1707,11 +1714,15 @@ impl Track {
 			readers: Readers::default(),
 			admits: track::Admits::default(),
 			refly: Arc::default(),
-		});
-		if track.swept {
-			track.pool.register(&track);
+		})
+	}
+
+	/// Install the back link before the sweep registry can reach the account.
+	pub(super) fn attach(self: &mut Arc<Self>, state: kio::Weak<TrackState>) {
+		Arc::get_mut(self).expect("a new account is unshared").state = state;
+		if self.swept {
+			self.pool.register(self);
 		}
-		track
 	}
 
 	/// What the track's cursors admit.
@@ -1893,7 +1904,6 @@ impl Track {
 	}
 
 	/// Snapshot before judging, never holding this lock while consulting a group.
-	#[cfg(feature = "async")]
 	pub(super) fn changes(&self) -> Changes {
 		*self.loosened.lock().unwrap_or_else(PoisonError::into_inner)
 	}

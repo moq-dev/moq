@@ -9,7 +9,7 @@ fn prefixes(texts: &[&str]) -> Prefixes {
 }
 
 #[tokio::test]
-async fn gateway_admission_follows_its_role_and_revoke_stops_work() {
+async fn gateway_admission_scopes_origins_and_revoke_stops_work() {
 	let cluster = cluster::Cluster::spawn(cluster::Options::default()).unwrap();
 	let (auth, mut admissions) = auth::Auth::embedded("edge");
 	let mut grant = Grant::new(prefixes(&["media"]), prefixes(&["watch"]));
@@ -27,14 +27,7 @@ async fn gateway_admission_follows_its_role_and_revoke_stops_work() {
 	request.role = Some(Role::Publisher);
 	let admitted = cluster.admit(&auth, request).await.unwrap();
 	assert_eq!(admitted.lease.granted().root.as_str(), "canonical");
-	assert_eq!(admitted.lease.granted().publish.path, prefixes(&["media"]));
-	// A session run through `Admitted::serve` gets an origin open to the whole root
-	// and relies on the session checking each request against its live grant.
-	assert_eq!(admitted.publisher.as_ref().unwrap().allowed(), Prefixes::all());
-	// A gateway publishing into an origin directly has no such check, so the origin
-	// it takes from the grant restricts it to `media`.
-	let direct = cluster.publisher(admitted.lease.granted()).unwrap();
-	assert_eq!(direct.allowed(), prefixes(&["media"]));
+	assert_eq!(admitted.publisher.as_ref().unwrap().allowed(), prefixes(&["media"]));
 	assert!(
 		admitted.subscriber.is_none(),
 		"publisher-only gateway must not subscribe"

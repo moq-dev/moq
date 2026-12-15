@@ -11018,6 +11018,46 @@ async fn raw_read_frame_moves_on_when_next_group_takes_its_group() {
 	drop(open);
 }
 
+/// An unconfined host can resume a parked read on the thread closing the broadcast.
+#[test]
+fn broadcast_close_allows_inline_reader_reentry() {
+	struct Inline(std::sync::Mutex<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>);
+	impl std::task::Wake for Inline {
+		fn wake(self: Arc<Self>) {
+			// Ignore a self-wake while the read completes.
+			if let Ok(mut read) = self.0.try_lock() {
+				let waker = std::task::Waker::from(self.clone());
+				let _ = read.as_mut().poll(&mut std::task::Context::from_waker(&waker));
+			}
+		}
+	}
+
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let track = broadcast.publish_track("data".into(), None).unwrap();
+	let reader = track.consume(None).unwrap();
+	let callback = broadcast.clone();
+	let (done, resumed) = std::sync::mpsc::channel();
+	let inline = Arc::new(Inline(std::sync::Mutex::new(Box::pin(async move {
+		assert!(reader.read_frame().await.is_err());
+		assert!(callback.state.try_lock().is_ok(), "broadcast locked during reader wake");
+		assert!(matches!(callback.consume(), Err(MoqError::Closed)));
+		callback.close().unwrap();
+		done.send(std::thread::current().id()).unwrap();
+	}))));
+	let waker = std::task::Waker::from(inline.clone());
+	assert!(
+		inline
+			.0
+			.lock()
+			.unwrap()
+			.as_mut()
+			.poll(&mut std::task::Context::from_waker(&waker))
+			.is_pending()
+	);
+	broadcast.close().unwrap();
+	assert_eq!(resumed.try_recv().unwrap(), std::thread::current().id());
+}
+
 /// UniFFI's waker runs the foreign continuation on the waking thread, and a binding may poll
 /// the woken call right there. `next_group` taking a parked `read_frame`'s group wakes that
 /// read, so it must have released the track's state by then, or the inline poll deadlocks.
@@ -11231,6 +11271,70 @@ async fn demand_cancelled_before_free_leaves_the_change() {
 	assert!(wanted);
 	drop(abandoned);
 	drop(consumer);
+}
+
+/// The decoder resolves native PCM from the codec configuration before the first read.
+#[tokio::test]
+async fn audio_resolved_format() {
+	use crate::audio::*;
+	for (bytes, channels) in [
+		(
+			include_bytes!("../../moq-audio/src/decode/test_data/opus-speech.mp4").as_slice(),
+			1,
+		),
+		(
+			include_bytes!("../../moq-audio/src/decode/test_data/aac-48000-stereo.mp4").as_slice(),
+			2,
+		),
+		#[cfg(any(target_os = "macos", target_os = "windows"))]
+		(
+			include_bytes!("../../moq-audio/src/decode/test_data/aac-he-v1.mp4").as_slice(),
+			2,
+		),
+		#[cfg(any(target_os = "macos", target_os = "windows"))]
+		(
+			include_bytes!("../../moq-audio/src/decode/test_data/aac-he-v2.mp4").as_slice(),
+			2,
+		),
+	] {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = MoqBroadcastConsumer::new(broadcast.consume());
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut importer = moq_mux::container::fmp4::Import::new(broadcast, catalog.reserve());
+		importer.decode(bytes).unwrap();
+		let _source = importer.finish().unwrap();
+		let catalogs = MoqMediaCatalogConsumer::subscribe(&consumer, Duration::ZERO)
+			.await
+			.unwrap();
+		let snapshot = catalogs.next().await.unwrap().unwrap();
+		let (id, mut rendition) = snapshot.audio.into_iter().next().unwrap();
+		rendition.sample_rate = 32_000;
+		rendition.channel_count = 1;
+		for (rate, count) in [(None, None), (Some(24_000), Some(1))] {
+			let decoder = MoqAudioConsumer::subscribe(
+				&consumer,
+				MoqAudioTrackConfig {
+					id: id.clone(),
+					rendition: rendition.clone(),
+					output: MoqAudioDecoderOutput {
+						sample_rate: rate,
+						channels: count,
+						delay: Some(MoqDelay { min: None, max: None }),
+						..audio_output()
+					},
+				},
+			)
+			.await
+			.unwrap();
+			assert_eq!(decoder.sample_rate(), rate.unwrap_or(48_000), "{}", rendition.codec);
+			assert_eq!(decoder.channels(), count.unwrap_or(channels), "{}", rendition.codec);
+			assert!(matches!(
+				decoder.next().await.unwrap(),
+				Some(MoqAudioRead::Frame { .. })
+			));
+			decoder.cancel();
+		}
+	}
 }
 
 /// Setup, rather than the first packet, decides whether a rendition is usable.

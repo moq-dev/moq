@@ -16,7 +16,7 @@ use kodecs_v4l::video::capture::Parameters;
 use kodecs_v4l::{Device, Format, FourCC};
 
 use super::channel::FrameChannel;
-use super::mode::{self, Request};
+use super::mode::{self, DEFAULT_HEIGHT, DEFAULT_WIDTH, Request};
 use super::pump::{self, Geometry};
 use super::{Config, FrameRate, Mode, Stream};
 use crate::frame::{I420, Surface};
@@ -284,11 +284,6 @@ pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<Stream
 		Box::new(guard),
 	))
 }
-
-/// Fallback geometry when the caller doesn't pin a resolution; the driver picks
-/// the nearest mode it supports. PipeWire cameras default to the same size.
-pub(super) const DEFAULT_WIDTH: u32 = 1280;
-pub(super) const DEFAULT_HEIGHT: u32 = 720;
 
 /// Driver buffers to keep in flight; a small ring lets capture overlap encode.
 const BUFFER_COUNT: u32 = 4;

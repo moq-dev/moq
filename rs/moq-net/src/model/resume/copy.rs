@@ -27,6 +27,7 @@ pub(super) fn route_lost(copy: &track::Consumer) -> bool {
 /// A route's copy, as one reader reads it.
 pub(super) struct Copy {
 	pub(super) generation: u64,
+	pub(super) harvest: Arc<Harvest>,
 	pub(super) track: track::Consumer,
 	pub(super) sub: Sub,
 	/// Where the subscription was asked to start, so demand updates never ask for less.
@@ -107,6 +108,11 @@ pub(super) enum Below {
 }
 
 impl Copy {
+	/// Include late skips outside the cap, sharing the outgoing scan with every reader.
+	pub(super) fn keep_skips(&self, skips: &Skips) {
+		self.harvest.release(&self.track, skips);
+	}
+
 	/// The parts of `groups` under this copy's bound that its publisher declared skipped:
 	/// through its subscriber once ready, which for another front's track counts every route
 	/// that front holds.

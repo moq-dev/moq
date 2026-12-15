@@ -299,7 +299,7 @@ fn track_request_names_its_node_on_lite07_only() {
 	let msg = Track {
 		identity: None,
 		node: Some(crate::route::NodeName {
-			relay: 5,
+			relay: crate::NodeId::new(5).unwrap(),
 			marked: false,
 		}),
 		broadcast: Path::from_static("room"),

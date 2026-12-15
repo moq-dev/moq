@@ -210,6 +210,11 @@ static void on_broadcast(void *user_data, moq_error *error, moq_broadcast_consum
 	on_value(user_data, error, value);
 }
 
+static void on_audio(void *user_data, moq_error *error, moq_audio_consumer *value)
+{
+	on_value(user_data, error, value);
+}
+
 static void on_track(void *user_data, moq_error *error, moq_track_consumer *value)
 {
 	on_value(user_data, error, value);
@@ -501,6 +506,27 @@ int main(int argc, char **argv)
 	task = moq_following_available(following, on_broadcast, &available);
 	moq_broadcast_consumer *remote = await(&available, "available");
 	moq_task_free(task);
+	/* An Opus decoder opens at 48 kHz even when the catalog lists another rate. */
+	moq_track_producer *mic = NULL;
+	ok(moq_broadcast_producer_publish_track(broadcast, "mic", &info, &mic), "publish mic");
+	moq_audio_track_config config = {.id = "mic",
+					 .rendition = moq_audio_default(),
+					 .output = moq_audio_decoder_output_default()};
+	config.rendition.codec = "opus";
+	config.rendition.sample_rate = 32000;
+	config.rendition.channel_count = 1;
+	config.rendition.container.tag = MOQ_CONTAINER_LEGACY;
+	config.output.format = moq_audio_sample_format_f32();
+	result decoded = {0};
+	task = moq_audio_consumer_subscribe(remote, &config, on_audio, &decoded);
+	moq_audio_consumer *audio = await(&decoded, "subscribe audio");
+	moq_task_free(task);
+	CHECK(moq_audio_consumer_sample_rate(audio) == 48000);
+	CHECK(moq_audio_consumer_channels(audio) == 1);
+	moq_audio_consumer_free(audio);
+	moq_audio_sample_format_free(config.output.format);
+	moq_track_producer_free(mic);
+
 	result subscribed = {0};
 	task = moq_broadcast_consumer_subscribe_track(remote, "data", NULL, on_track, &subscribed);
 	moq_track_consumer *consumer = await(&subscribed, "subscribe_track");

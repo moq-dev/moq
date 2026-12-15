@@ -7,7 +7,15 @@ import { Producer as BroadcastProducer } from "../broadcast.ts";
 import { askedFirst } from "../claim.test-util.ts";
 import { accept as acceptSession, connect as connectSession } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
-import { fromTransport, ProtocolViolation, SessionCode, StreamCode, StreamError, toStreamCode } from "../error.ts";
+import {
+	fromTransport,
+	ProtocolViolation,
+	SessionCode,
+	SessionError,
+	StreamCode,
+	StreamError,
+	toStreamCode,
+} from "../error.ts";
 import { Consumer as GroupConsumer, type Producer as GroupProducer } from "../group.ts";
 import { randomHop } from "../hop.ts";
 import * as Identity from "../identity.ts";
@@ -597,7 +605,7 @@ interface Reliable {
 	/** Whether the peer acknowledges what a stream wrote. */
 	acked: boolean;
 	/** Whether a stream opened from now on delivers its FIN, rather than withholding it forever. */
-	fin: boolean;
+	fin: boolean | Promise<void>;
 	/** Every reset of a stream: the prefix it still delivers, if any, and its code. */
 	resets: { offset?: number; code?: number }[];
 	/** Whether the peer negotiated RESET_STREAM_AT, so a reset keeps its prefix for the reader. */
@@ -630,7 +638,11 @@ function reliableStreams(quic: MockTransport, state: Reliable) {
 				await inner.write(chunk);
 				written += chunk.byteLength;
 			},
-			close: () => (fin ? inner.close() : new Promise<void>(() => undefined)),
+			async close() {
+				if (fin === false) return new Promise<void>(() => undefined);
+				if (fin !== true) await fin;
+				await inner.close();
+			},
 		});
 		// The peer's stop fails the stream, as on a real transport.
 		inner.closed.catch((err: unknown) => controller.error(err));
@@ -967,6 +979,33 @@ test("lite-07 SUBSCRIBE_START names each resolved range start", async () => {
 			[2n, undefined],
 			[3n, undefined],
 		]);
+	} finally {
+		await sub.close();
+	}
+});
+
+test("one write for GROUP and one per small frame, keeping large payloads separate", async () => {
+	const frames = ["hello", "a".repeat(2 * 1024), "b".repeat(2 * 1024 + 1)];
+	const sub = await servedSubscription({ version: Version.DRAFT_06, startGroup: 0n, frames });
+	const writes: Uint8Array[] = [];
+	const open = sub.quic.createUnidirectionalStream.bind(sub.quic);
+	sub.quic.createUnidirectionalStream = async (options) => {
+		const inner = (await open(options)).getWriter();
+		return new WritableStream<Uint8Array>({
+			write(chunk) {
+				writes.push(chunk.slice());
+				return inner.write(chunk);
+			},
+			close: () => inner.close(),
+			abort: (reason) => inner.abort(reason),
+		});
+	};
+	try {
+		sub.serve(0n);
+		expect((await sub.servedGroup())?.payloads).toEqual(frames);
+		expect(writes).toHaveLength(5);
+		expect(writes[0].length).toBe(await headerSize(Version.DRAFT_06, 0n));
+		expect(writes[4].length).toBe(2 * 1024 + 1);
 	} finally {
 		await sub.close();
 	}
@@ -1941,10 +1980,8 @@ test.each([
 	}
 });
 
-// Lite-07 on a transport that resets reliably: a stream sent whole that goes stale before its FIN is
-// acknowledged resets with OLD, still delivering its GROUP header, which accounts for the group, so no
-// drop names it. Mirrors the Rust `a_stale_unacknowledged_fin_is_never_served_again`.
-test("lite draft-07: a stale stream sent whole resets at its header and is not dropped", async () => {
+// A reliable reset preserves the header, so neither path owes a drop.
+test.each([true, false])("lite draft-07: expiry with FIN pending and payload acknowledged=%s", async (acked) => {
 	const clock = new Manual();
 	const installed = clock.install();
 	const budget = 1_000;
@@ -1960,18 +1997,23 @@ test("lite draft-07: a stale stream sent whole resets at its header and is not d
 		);
 		expect("start" in (await decodeSubscribeResponse(sub.client.reader, version))).toBe(true);
 
-		// Its FIN is never acknowledged.
-		sub.reliable.fin = false;
+		const fin = Promise.withResolvers<void>();
+		sub.reliable.fin = fin.promise;
+		sub.reliable.acked = false;
 		sub.serve(1n);
 		expect(await sub.servedHeader()).toBe(1n);
 		await flush();
+		sub.reliable.acked = acked;
 		sub.reliable.fin = true;
 		await clock.advance(Duration.millis(budget * 10));
 		sub.serve(2n);
 		expect(await sub.servedSequence()).toBe(2n);
 		await clock.advance(Duration.millis(budget));
 		await flush();
-		expect(sub.reliable.resets).toEqual([{ offset: await headerSize(version, 1n), code: StreamCode.Old }]);
+		expect(sub.reliable.resets).toEqual(
+			acked ? [] : [{ offset: await headerSize(version, 1n), code: StreamCode.Old }],
+		);
+		if (acked) fin.resolve();
 
 		sub.track.finish();
 		sub.track.close();
@@ -2002,6 +2044,7 @@ test("lite draft-07: a reset that cut a GROUP_END names its span's starts again"
 		expect("start" in (await decodeSubscribeResponse(sub.client.reader, version))).toBe(true);
 
 		// Its FIN, after the GROUP_END naming its span [1, 3), is never acknowledged.
+		sub.reliable.acked = false;
 		sub.reliable.fin = false;
 		const group = hooks.createEmpty(sub.track, 1n);
 		group.writeFrame(textFrame("x", Timestamp.fromMillis(1)));
@@ -2410,6 +2453,49 @@ test("lite draft-07: a finished copy answers a time only once placed", async () 
 	}
 });
 
+test("lite draft-07: drops alone leave room for an older time still waiting", async () => {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({
+		version,
+		ranges: [{ start: { absolute: 10n } }, { start: { time: 6n } }],
+		dropped: [[20n, 22n]],
+	});
+	try {
+		await settle();
+		const first = await decodeSubscribeResponse(sub.client.reader, version);
+		expect(first).toMatchObject({ start: { id: 0n, start: 10n } });
+		expect(await decodeSubscribeResponse(sub.client.reader, version)).toHaveProperty("drop");
+		sub.serve(5n);
+		const older = await decodeSubscribeResponse(sub.client.reader, version);
+		expect(older).toMatchObject({ start: { id: 1n, start: 5n } });
+	} finally {
+		await sub.close();
+	}
+});
+
+test("lite draft-07: drops alone respect each range's feed boundary", async () => {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({
+		version,
+		ranges: [{}, { start: { absolute: 2n } }],
+		received: {},
+		reported: 9n,
+	});
+	try {
+		hooks.startTrack(sub.track, { start: 5n, requested: 0n });
+		hooks.answerEdge(sub.track);
+		hooks.dropTrackGroups(sub.track, 5n, 7n, { reason: "drop" });
+		expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({
+			start: { id: 0n, start: 5n },
+		});
+		expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({
+			start: { id: 1n, start: 2n },
+		});
+	} finally {
+		await sub.close();
+	}
+});
+
 // A relay's copy that placed one range from its upstream's answer, which also asked for the oldest
 // group held: that range starts where the copy's feed does, so it is answered only once the copy
 // knows, never at the floor delivery started from. Mirrors the Rust
@@ -2754,6 +2840,7 @@ test.each(heldOutcomes)("lite-07: a held OLD keeps the shared Max Age (%s)", asy
 		const second = cut ? undefined : await open(2n);
 		if (cut) {
 			// Leave the FIN after GROUP_END unacknowledged so the reset cuts the span.
+			sub.reliable.acked = false;
 			sub.reliable.fin = false;
 			const group = hooks.createEmpty(sub.track, 2n);
 			group.writeFrame(textFrame("x", Timestamp.fromMillis(2)));
@@ -3295,6 +3382,57 @@ test("lite draft-05: a peer FIN interrupts a blocked SUBSCRIBE_START", async () 
 		// Also unwinds the old behavior when this regression fails.
 		sub.release();
 		await sub.close();
+	}
+});
+
+test.each([
+	["remote Cancel", Object.assign(new Error(), { source: "stream", streamErrorCode: StreamCode.Cancel }), true],
+	["closed session", new StreamError(StreamCode.SessionClosed), true],
+	["session Cancel", new SessionError(SessionCode.Cancel), true],
+	["transport teardown", Object.assign(new Error(), { source: "session" }), true],
+	["uncoded reset", Object.assign(new Error(), { source: "stream", streamErrorCode: null }), true],
+	["delivery timeout", new StreamError(StreamCode.DeliveryTimeout), false],
+	["session failure", new SessionError(SessionCode.Internal), false],
+	["write failure", new Error("write failed"), false],
+] as const)("publisher log level for %s", async (_, failure, cancelled) => {
+	const sub = await servedSubscription({ startGroup: 0n, gated: true });
+	const warn = spyOn(console, "warn").mockImplementation(() => {});
+	const debug = spyOn(console, "debug").mockImplementation(() => {});
+	try {
+		sub.serve(0n);
+		await sub.parked;
+		sub.release(failure);
+		await sub.serving;
+		expect(warn).toHaveBeenCalledTimes(cancelled ? 0 : 1);
+		if (cancelled) expect(debug).toHaveBeenCalledWith(expect.stringContaining("publish cancelled"));
+		else expect(warn).toHaveBeenCalledWith(expect.stringContaining("publish error"));
+	} finally {
+		warn.mockRestore();
+		debug.mockRestore();
+		await sub.close();
+	}
+});
+
+test("publisher logs a reset probe at debug", async () => {
+	const version = Version.DRAFT_05;
+	const pair = createMockTransportPair(ALPN_05, { stats: { smoothedRtt: 12 } });
+	const publisher = new Publisher(pair.server, version, randomHop());
+	const client = await Stream.open(pair.client, { version });
+	const server = defined(await Stream.accept(pair.server, version));
+	const warn = spyOn(console, "warn").mockImplementation(() => {});
+	const debug = spyOn(console, "debug").mockImplementation(() => {});
+	try {
+		const serving = publisher.runProbe(server);
+		client.writer.reset(new StreamError(StreamCode.Cancel));
+		await serving;
+		expect(warn).not.toHaveBeenCalled();
+		expect(debug).toHaveBeenCalledWith("probe stream error", expect.any(StreamError));
+	} finally {
+		warn.mockRestore();
+		debug.mockRestore();
+		client.close();
+		publisher.close();
+		pair.client.close();
 	}
 });
 

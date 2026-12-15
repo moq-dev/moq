@@ -25,7 +25,6 @@ class LocalGate(unittest.TestCase):
             "LOCAL_SUPERVISED",
             "GITHUB_ACTIONS",
             "NEXTEST_TEST_THREADS",
-            "DEV_SHELL_QUEST",
             "ALLOW_HOST_TOOLCHAIN",
             "BASH_ENV",
         ):
@@ -63,7 +62,7 @@ class LocalGate(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "bun").symlink_to(BUN)
             (Path(directory) / "bash").symlink_to(BASH)
-            quest = Path(directory) / "pinned-quest"
+            quest = Path(directory) / "quest"
             quest.write_text(
                 f"#!{sys.executable}\n"
                 "import os, sys\n"
@@ -78,7 +77,7 @@ class LocalGate(unittest.TestCase):
                 f"sys.exit(subprocess.call([{BASH!r}, {str(LAUNCHER)!r}, "
                 'sys.executable, "-c", "print(\'inner\'); exit(11)"]))'
             )
-            result = self.run_command(script, PATH=directory, DEV_SHELL_QUEST=str(quest))
+            result = self.run_command(script, PATH=directory)
             self.assertEqual(result.returncode, 11, result.stderr)
             self.assertEqual(result.stdout.splitlines(), ["admitted", "outer", "inner"])
 
@@ -101,63 +100,28 @@ class LocalGate(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.strip(), "None")
 
-    def test_pinned_review_preserves_arguments_cwd_and_failure_without_host_fallback(self):
+    def test_review_preserves_arguments_cwd_and_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            quest = root / "pinned-quest"
+            quest = root / "quest"
             quest.write_text(
                 f"#!{sys.executable}\n"
                 "import os, sys\n"
                 'assert sys.argv[1:] == ["review", "--base", "origin/main", "--responses", "a file.json"]\n'
                 f"assert os.getcwd() == os.path.realpath({directory!r})\n"
-                'print("pinned build failed", file=sys.stderr)\n'
+                'print("review failed", file=sys.stderr)\n'
                 "sys.exit(7)\n"
             )
             quest.chmod(0o755)
-            host = root / "quest"
-            host.write_text(f"#!{sys.executable}\nraise RuntimeError('host quest must not run')\n")
-            host.chmod(0o755)
             result = subprocess.run(
                 [BASH, str(ROOT / "sh/quest.sh"), "review", "--base", "origin/main", "--responses", "a file.json"],
                 cwd=directory,
-                env=self.env(PATH=directory, DEV_SHELL_QUEST=str(quest)),
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(result.returncode, 7, result.stderr)
-            self.assertEqual(result.stderr.splitlines(), [f"Dev-shell quest: {quest}", "pinned build failed"])
-
-    @unittest.skipIf(sys.platform in ("win32", "cygwin"), "quest.sh selects the host toolchain on msys and cygwin")
-    def test_outside_shell_resolves_the_checkout_pin(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            nix = root / "nix"
-            nix.write_text(
-                f"#!{sys.executable}\n"
-                "import sys\n"
-                f'assert sys.argv[1:] == ["run", "--no-update-lock-file", "{ROOT}#quest", "--", "review"]\n'
-                'print("pinned input failed", file=sys.stderr)\n'
-                "sys.exit(7)\n"
-            )
-            nix.chmod(0o755)
-            result = subprocess.run(
-                [BASH, str(ROOT / "sh/quest.sh"), "review"],
                 env=self.env(PATH=directory),
                 capture_output=True,
                 text=True,
             )
             self.assertEqual(result.returncode, 7, result.stderr)
-            self.assertEqual(result.stderr.strip(), "pinned input failed")
-            nix.unlink()
-            result = subprocess.run(
-                [BASH, str(ROOT / "sh/quest.sh"), "review"],
-                env=self.env(PATH=directory),
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(result.returncode, 127, result.stderr)
-            self.assertIn("run nix develop", result.stderr)
-            self.assertIn("ALLOW_HOST_TOOLCHAIN=1", result.stderr)
+            self.assertEqual(result.stderr.strip(), "review failed")
 
     def test_explicit_host_toolchain_reports_its_unverified_build(self):
         with tempfile.TemporaryDirectory() as directory:

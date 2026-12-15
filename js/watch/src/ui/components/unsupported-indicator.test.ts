@@ -3,9 +3,8 @@ import { yieldNow } from "@moq/clock";
 import { Effect, Signal } from "@moq/signals";
 import type MoqWatch from "../../element.ts";
 import { waitFor } from "../../wait-for.test-util.ts";
+import { observeIndicators } from "../indicators.ts";
 import { unsupportedIndicator } from "./unsupported-indicator.ts";
-
-const unsupported = () => new DOMException("no supported renditions", "NotSupportedError");
 
 test("reports unsupported audio only when the broadcast has no video", async () => {
 	// The only DOM the component touches: a container holding a text span.
@@ -19,28 +18,31 @@ test("reports unsupported audio only when the broadcast has no video", async () 
 
 	const video = {
 		catalog: new Signal<{ renditions: Record<string, { codec: string }> } | undefined>(undefined),
-		error: new Signal<Error | undefined>(undefined),
+		available: new Signal<Record<string, { codec: string }>>({}),
 	};
 	const audio = {
 		catalog: new Signal({ renditions: { mic: { codec: "opus" } } }),
-		error: new Signal<Error | undefined>(undefined),
+		available: new Signal<Record<string, { codec: string }>>({}),
 	};
+	const pending = new Signal(true);
 	const watch = {
-		broadcast: { out: { status: new Signal("live") } },
-		video: { source: { out: video } },
-		audio: { source: { out: audio } },
+		connection: { url: new Signal(undefined), status: new Signal("connected"), error: new Signal(undefined) },
+		controls: { paused: new Signal(false) },
+		broadcast: { out: { status: new Signal("live"), error: new Signal(undefined) } },
+		video: { source: { pending: new Signal(false), out: { ...video, config: new Signal(undefined) } } },
+		audio: { in: { enabled: new Signal(false) }, source: { pending, out: audio } },
 	} as unknown as MoqWatch;
 
 	const effect = new Effect();
 	try {
-		unsupportedIndicator(effect, watch);
+		unsupportedIndicator(effect, observeIndicators(effect, watch));
 		await waitFor(
 			() => container.style.display === "none",
 			(value) => value,
 		);
 		expect(container.style.display).toBe("none");
 
-		audio.error.set(unsupported());
+		pending.set(false);
 		await waitFor(
 			() => text.textContent === "This audio codec is not supported by your browser: opus",
 			(value) => value,
@@ -56,14 +58,16 @@ test("reports unsupported audio only when the broadcast has no video", async () 
 		expect(text.textContent).toBe("This audio codec is not supported by your browser: opus");
 
 		// Playable video carries the broadcast, so unsupported audio alone is not reported.
-		video.catalog.set({ renditions: { hd: { codec: "avc1.640028" } } });
+		const hd = { codec: "avc1.640028" };
+		video.available.set({ hd });
+		video.catalog.set({ renditions: { hd } });
 		await waitFor(
 			() => container.style.display === "none",
 			(value) => value,
 		);
 		expect(container.style.display).toBe("none");
 
-		video.error.set(unsupported());
+		video.available.set({});
 		await waitFor(
 			() => text.textContent === "This video codec is not supported by your browser: avc1.640028",
 			(value) => value,

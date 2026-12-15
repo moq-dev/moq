@@ -372,6 +372,12 @@ func (d *Consumer) All(ctx context.Context) iter.Seq2[Read, error] {
 	return bridge.Seq(ctx, d.inner.Cancel, d.Next)
 }
 
+// SampleRate returns the delivered PCM sample rate in Hz after resampling.
+func (d *Consumer) SampleRate() uint32 { return d.inner.SampleRate() }
+
+// Channels returns the delivered PCM channel count after remixing.
+func (d *Consumer) Channels() uint32 { return d.inner.Channels() }
+
 // Delay is the playout delay to hold ahead of the playhead: the fixed one, or the estimate from every frame read so far.
 // The estimate measures when Next returns, so call it again as soon as the previous frame is handled.
 func (d *Consumer) Delay() time.Duration {

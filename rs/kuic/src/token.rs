@@ -376,7 +376,7 @@ impl ResetToken {
 
 impl PartialEq for ResetToken {
 	fn eq(&self, other: &Self) -> bool {
-		crate::constant_time::eq(&self.0, &other.0)
+		rind::constant_time::verify(&self.0, &other.0).is_ok()
 	}
 }
 

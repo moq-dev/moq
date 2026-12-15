@@ -101,7 +101,7 @@ export async function pinned(
 }
 
 // Default bound on a connection attempt, including its SETUP exchange.
-const DEFAULT_TIMEOUT = Duration.millis(30_000);
+export const DEFAULT_TIMEOUT = Duration.millis(30_000);
 
 /**
  * A connect or accept `timeout` option: the default when omitted, `null` to wait forever. A

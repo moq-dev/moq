@@ -3,11 +3,13 @@
 //! A candidate under test, compiled only with the `lab` test-support feature: no session can
 //! select it until the realtime bake-off picks it.
 //!
+//! # Upstream
+//!
 //! The submodules are a Rust port of WebRTC's `modules/congestion_controller/goog_cc`, with the
 //! parts of `api/transport`, `api/units`, `modules/pacing` and `modules/remote_bitrate_estimator`
 //! it uses. They began as [goog_cc](https://github.com/kixelated/goog_cc) 0.1.4, a port of WebRTC
-//! [da2a3d6c4d](https://webrtc.googlesource.com/src/+/da2a3d6c4d) (2024-12-09), and are refreshed
-//! to WebRTC [556f7eec27](https://webrtc.googlesource.com/src/+/556f7eec27) (2026-11-01). They keep
+//! [da2a3d6c4d](https://webrtc.googlesource.com/src/+/da2a3d6c4d) (2024-12-09), and were checked through
+//! WebRTC [992bc4b5de](https://webrtc.googlesource.com/src/+/992bc4b5de) (2026-12-14). They keep
 //! WebRTC's BSD license, in `LICENSE` beside them, with its `PATENTS` grant and `AUTHORS`.
 //!
 //! Each file follows its upstream counterpart, so a refresh diffs WebRTC between the recorded

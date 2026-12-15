@@ -32,3 +32,6 @@ dependencyResolutionManagement {
 rootProject.name = "moq"
 
 include(":moq-ffi", ":moq")
+
+// Only the interop harness stages the JVM executable alongside these modules.
+if (file("interop").isDirectory) include(":interop")

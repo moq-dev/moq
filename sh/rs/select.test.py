@@ -855,6 +855,28 @@ class MetadataTest(unittest.TestCase):
         self.assertTrue(call.startswith("rs test --workspace --exclude moq-gst --features "), call)
         self.assertTrue(call.endswith(" --no-tests=pass -E package(=dependent) | package(=renamed)"), call)
 
+    def test_windows_workspace_features_use_lf(self):
+        jq = self.scratch / "jq"
+        jq.write_text(
+            "#!/usr/bin/env bash\nset -eo pipefail\n"
+            f'real="{shutil.which("jq")}"\n'
+            'if [[ $1 == --binary || $1 == -b ]]; then exec "$real" "$@"; fi\n'
+            '"$real" "$@" | awk \'{printf "%s\\r\\n", $0}\'\n'
+        )
+        jq.chmod(0o755)
+        metadata = self.metadata()
+        for package in metadata["packages"]:
+            package["targets"][0]["required-features"] = ["play"]
+        self.fixture.write_text(json.dumps(metadata))
+        (self.scratch / "cargo").write_text(
+            '#!/bin/sh\nif [ "$1" = metadata ]; then cat "$TEST_METADATA"; else printf "%s\\n" "$@"; fi\n'
+        )
+        result = subprocess.run(
+            ["bash", "sh/rs/select.sh", "platform", "--all"], cwd=ROOT, env=self.env, capture_output=True, check=True
+        )
+        self.assertIn(b" dependent/play seed/play\n", result.stdout)
+        self.assertNotIn(b"\r", result.stdout)
+
     def test_every_jq_failure_stops_selection_even_after_partial_output(self):
         jq = self.scratch / "jq"
         jq.write_text(

@@ -664,8 +664,8 @@ export function spanBetween(
 	end: bigint | undefined,
 	startFrame = 0,
 ): Span {
-	// An exclusive end at the very first group names nothing.
-	if (end === 0n) throw new ProtocolViolation(EMPTY_RANGE);
+	// An inclusive span cannot end below zero. Use the same empty interval as the model.
+	if (end === 0n) return { startGroup: 1n, startFrame: 0, endGroup: 0n };
 	return {
 		startGroup: canonicalStartGroup(version, start, startFrame),
 		startFrame,

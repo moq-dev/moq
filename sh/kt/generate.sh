@@ -10,8 +10,9 @@ set -euo pipefail
 # first and then compiles + tests the result. Requires cargo.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-KT_DIR="$(cd "$SCRIPT_DIR/../../kt" && pwd)"
-WORKSPACE_DIR="$(cd "$KT_DIR/.." && pwd)"
+WORKSPACE_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# Interop generates into its own staged Gradle project.
+KT_DIR="${1:-$WORKSPACE_DIR/kt}"
 
 if ! command -v cargo >/dev/null 2>&1; then
     echo "kt generate: cargo not on PATH; install the Rust toolchain (or use 'nix develop')" >&2

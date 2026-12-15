@@ -312,6 +312,8 @@ timestamp holds them still, since a frame more than `WINDOW` behind the newest
 is not measured, and that holds its own stall open: it freezes its own
 broadcast's estimate, at no cost beyond the four numbers.
 
+<a id="the-joins-backlog"></a>
+
 ### The join's backlog
 
 A subscription opens with the backlog its relay holds, delivered faster than real
@@ -495,10 +497,6 @@ constant offset between tracks cancels out of `measured`: a video encoder that
 flushes 200 ms behind the audio encoder produces the same video target as one
 that does not, and its frames would all arrive 200 ms late for the shared clock.
 
-Natively, only audio estimates its target yet: `moq play`'s video holds no
-estimator of its own, so under `--delay auto` the shared clock follows audio's
-target alone, or a constant 100 ms with no audio.
-
 The catalog `delay` field carries that offset. It is an addend, not a floor,
 because nothing on this page contains it, and it is never lowered.
 
@@ -579,8 +577,11 @@ the arrival-minus-media `offsets`, and gives the `reference` offset after each r
 
 A track that replaces another in the same slot and on the same broadcast path,
 such as the new name a codec change publishes under, continues the outgoing
-track's histogram, prior weight included, instead of starting over. The path's
-arrivals did not change with the name; a track on another path starts from the prior.
+track's histogram, prior weight included, instead of starting over. In the
+browser, a track without its own same-path predecessor continues an
+active sibling's histogram on that path. Unmuting can therefore use what video
+has learned. The rendition's resolved broadcast path counts, including any
+override. Without a match the track starts from the prior.
 Restarting would drop the target to the cold-start 100 ms at the switch, then
 raise it as the lateness is relearned, and the playout follows both moves. Only the
 reference window restarts, so the new track's frames are measured against its
@@ -623,9 +624,18 @@ raised to the output latency, as [Fixed targets](#fixed-targets) describes.
 
 ## Rise, fall, startup, and the ceiling
 
-There is **no separate rise or fall limiter**. The histogram is the only
-dynamic, and a second rate limit on top of it would be two knobs describing one
-behaviour.
+The **target** has no separate rise or fall limiter. Subscriptions, buffer
+sizes and the speaker clock use it immediately. A newly unmuted output needs
+its full lead even when video has been playing closer to live.
+
+During automatic browser playback, video absorbs a rise of up to 500 ms by
+playing at 90% speed until it reaches the target. Each change counts from
+the delay already reached, even if the previous target was higher. This trades
+a brief lead over newly joined audio for continuous motion. Larger rises,
+decreases below the current delay, startup, a new timeline
+and explicit delay changes take effect immediately. Native parity for this
+pacing and same-path handoff belongs in `moq_mux::sync` alongside
+[`moq_audio::playout`](/lib/rs/moq-audio).
 
 The asymmetry a playout target needs falls out of the shape rather than being
 dialled in. An underrun is an audible glitch and excess buffer is latency nobody

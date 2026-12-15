@@ -37,8 +37,6 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    # The quest CLI, which also serves the quest guide and skills the stubs in
-    # .claude/skills call. Bump the rev to upgrade them.
     quest = {
       url = "github:kixel-ai/quest";
       inputs.flake-utils.follows = "flake-utils";
@@ -326,7 +324,7 @@
           ]
           # Apple's formatter, so `just swift check` checks formatting off macOS
           # too; the x86_64-linux merge queue is what enforces it. Elsewhere the
-          # check skips: nixpkgs marks the Swift compiler broken on aarch64-linux,
+          # check skips: the formatter is not provisioned on aarch64-linux,
           # and cache.nixos.org stopped carrying a Darwin swift-format, so a Mac
           # would compile the whole Swift toolchain for one formatter; macOS uses
           # Xcode's instead (sh/swift/format.sh).
@@ -470,7 +468,7 @@
             env ? { },
           }:
           pkgs.mkShell {
-            packages = baseDeps ++ [ quest-cli ] ++ packages;
+            packages = baseDeps ++ packages;
 
             # jemalloc's configure uses -O0 test builds, which conflict with
             # Nix's _FORTIFY_SOURCE hardening (requires -O).
@@ -492,10 +490,6 @@
               if [ -x "$shim" ]; then
                 export PATH="$(dirname "$shim"):$PATH"
               fi
-            ''
-            + ''
-              # Skills invoke quest directly, so keep it ahead of host installs.
-              export PATH="${quest-cli}/bin:$PATH"
             ''
             # Names the checkout this shell was entered for, so `quest test` runs
             # quest.toml's tasks here instead of entering the shell again; quest
@@ -528,10 +522,6 @@
                   # code built in two checkouts differs by its path and counts
                   # different instructions (bench/README.md, Instruction counts).
                   NIX_NO_SELF_RPATH = "1";
-
-                  # Local launchers need the exact build without evaluating the flake again.
-                  # QUEST_* belongs to quest itself.
-                  DEV_SHELL_QUEST = "${quest-cli}/bin/quest";
                 }
                 // env
                 // pkgs.lib.optionalAttrs full {
@@ -673,6 +663,10 @@
               env.ANDROID_NDK_HOME = "${ndk}/libexec/android-sdk/ndk/${ndkVersion}";
             }
           );
+
+          # Only the Swift interop client needs the compiler on Linux.
+          # Avoid downloading it for every default or FFI shell.
+          interop-swift = pkgs.swift.out;
 
           # Nightly conformance needs both pinned Moxygen endpoints. Keep this
           # C++ dependency build out of the default shell and flake checks.

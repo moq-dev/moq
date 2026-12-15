@@ -40,8 +40,10 @@ Settle == camera = "capturing" /\ ~settled /\ Capture("capturing", TRUE)
 \* The device disappears, is revoked, or is taken by another application.
 Lost == camera = "capturing" /\ Capture("lost", settled)
 Reopened == camera = "lost" /\ Capture("capturing", settled)
-\* Retry.LIMIT consecutive failures.
-Spent == camera = "lost" /\ Capture("failed", settled)
+\* A missing device or exhausted retry budget clears the selection only before first announce.
+Spent == camera \in {"asking", "lost"} /\ Capture(IF announced THEN "failed" ELSE "off", settled)
+\* Manual retry keeps the source selected and preserves the announcement latch.
+Retry == camera \in {"denied", "failed", "lost"} /\ Capture("asking", settled)
 Stop == Selected(camera) /\ camera' = "off" /\ settled' = FALSE /\ announced' = FALSE /\ UNCHANGED net
 
 \* The relay connection. Between sessions the reload loop alternates between dialing
@@ -51,7 +53,7 @@ Connect == net = "connecting" /\ net' = "connected" /\ UNCHANGED <<camera, settl
 Drop == net = "connected" /\ net' = "connecting" /\ UNCHANGED <<camera, settled, announced>>
 
 Next ==
-    \/ Choose \/ Grant \/ Deny \/ Settle \/ Lost \/ Reopened \/ Spent \/ Stop
+    \/ Choose \/ Grant \/ Deny \/ Settle \/ Lost \/ Reopened \/ Spent \/ Retry \/ Stop
     \/ Connect \/ Drop
 
 Spec == Init /\ [][Next]_vars
@@ -73,6 +75,9 @@ LiveMeansWatchable == Badge = "LIVE" => Watchable
 
 \* A publisher who stopped the camera publishes nothing.
 StopStopsPublishing == camera = "off" => ~announced
+
+\* Only an already announced camera can stay selected after terminal device failure.
+FailedOnlyAfterLive == camera = "failed" => announced
 
 \* A publisher who refused the camera is told so.
 DenialIsShown == camera = "denied" => Badge = "CAMERA DENIED"

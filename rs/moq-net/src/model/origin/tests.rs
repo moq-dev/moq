@@ -72,7 +72,7 @@ fn route_changes(stream: &crate::route::node::Stream) -> Vec<(Path, bool)> {
 
 /// The forwarding node of the relay `relay`.
 fn node_id(relay: u64) -> crate::route::NodeName {
-	crate::route::NodeName { relay, marked: false }
+	crate::route::NodeName::new(crate::NodeId::new(relay).unwrap())
 }
 
 fn hops(ids: &[u64]) -> Hops {
@@ -2395,6 +2395,69 @@ async fn a_local_only_request_resolves_once_its_peers_sync() {
 	assert_eq!(resolved.info().identity, claim.route().unwrap().identity);
 }
 
+#[kio::test]
+#[cfg(feature = "async")]
+async fn follow_ranks_claims_after_sync() {
+	for cheaper in [false, true] {
+		let producer = origin(1).produce();
+		let peer = producer.clone().with_link(Link::Peer);
+		let snapshot = peer.snapshot("pipe");
+		let local = producer
+			.claim("pipe/u", RouteOptions::default().with_cost(1000))
+			.unwrap();
+		let mut following = producer.consume().follow("pipe/u/job", None).unwrap();
+		let waiter = kio::Waiter::noop();
+		assert!(
+			kio::clock::timeout(Duration::from_secs(1), following.available())
+				.await
+				.is_err()
+		);
+		assert!(local.poll_requested(&waiter).is_pending());
+
+		let remote = cheaper.then(|| {
+			peer.forward("pipe/u", claim_route(&crate::Identity::random(), 2, 0, 1))
+				.unwrap()
+		});
+		let winner = remote.as_ref().unwrap_or(&local);
+		assert!(
+			kio::clock::timeout(Duration::from_secs(1), following.available())
+				.await
+				.is_err()
+		);
+		assert!(winner.poll_requested(&waiter).is_pending());
+		drop(snapshot);
+		let resolved = serve_through(winner, "pipe/u/job", async {
+			Ok(following.available().await?.unwrap())
+		})
+		.await;
+		assert_eq!(resolved.info().identity, winner.route().unwrap().identity);
+		assert!(local.poll_requested(&waiter).is_pending());
+	}
+}
+
+#[kio::test]
+#[cfg(feature = "async")]
+async fn follow_only_waits_for_initial_unpinned_sync() {
+	let producer = origin(1).produce();
+	let snapshot = producer.clone().with_link(Link::Peer).snapshot("pipe");
+	let route = producer.route("pipe/job", RouteOptions::default()).unwrap();
+	let consumer = producer.consume();
+	let mut pinned = consumer.follow("pipe/job", route.identity()).unwrap();
+	assert!(pinned.available().await.unwrap().is_some());
+	drop(snapshot);
+	let mut synced = consumer.follow("pipe/job", None).unwrap();
+	let first = synced.available().await.unwrap().unwrap();
+	let _later = producer.clone().with_link(Link::Peer).snapshot("pipe");
+	drop(route);
+	assert!(synced.available().await.unwrap().is_none());
+	let next = producer.route("pipe/job", RouteOptions::default()).unwrap();
+	assert_ne!(first.info().identity, Some(next.identity()));
+	assert_eq!(
+		synced.available().await.unwrap().unwrap().info().identity,
+		Some(next.identity())
+	);
+}
+
 /// An escaped `/` belongs to its segment, so a claim filed beneath a scope's escaped prefix
 /// sits one segment below its own prefix, not two, and keeps that prefix's tier.
 #[test]
@@ -4479,7 +4542,7 @@ fn a_request_after_a_gap_skips_the_front_already_ending() {
 			.clone();
 		let request = kio::Producer::new(PendingFront {
 			resolved: None,
-			epoch: 0,
+			epoch: Some(0),
 			selected,
 			refused: false,
 		});
@@ -7108,6 +7171,39 @@ async fn a_superseded_epoch_never_answers_a_fresh_request() {
 		result.unwrap(),
 		Err(Error::Stream(crate::StreamError::Unroutable))
 	));
+}
+
+/// The closed source's claim still wins for a newcomer. Only the held front has
+/// ruled it out and asked the older epoch to take over.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_front_between_epochs_never_admits_a_fresh_request() {
+	let producer = Config {
+		update_hold: Duration::ZERO,
+		..Config::from(origin(1))
+	}
+	.produce();
+	let consumer = producer.consume();
+	let older = producer.forward("src", epoch_claim(1, 10, 0)).unwrap();
+	let newer = producer.forward("src", epoch_claim(2, 11, 0)).unwrap();
+	let pending = consumer.request("src/a", None);
+	let source = broadcast::Info::new().produce();
+	queued(&newer).await.serve(&source);
+	let held = pending.await.unwrap();
+
+	source.close();
+	let fallback = queued(&older).await;
+	let mut fresh = Box::pin(consumer.request("src/a", None));
+	assert!((&mut fresh).now_or_never().is_none(), "joined a detached front");
+	let asked = queued(&newer).await;
+	let replacement = broadcast::Info::new().produce();
+	fallback.serve(&replacement);
+	asked.reject(Error::Stream(crate::StreamError::Unroutable));
+	assert!(matches!(
+		fresh.await,
+		Err(Error::Stream(crate::StreamError::Unroutable))
+	));
+	assert!(!held.is_closed());
 }
 
 /// An older epoch's answer to a request in flight when the newer epoch won never
@@ -10156,7 +10252,7 @@ fn ranked_entry(prefix: &Path, id: u64, seed: [u8; 8]) -> RouteEntry {
 		link: Link::Peer,
 		marked: false,
 		node: (!seed[3].is_multiple_of(3)).then_some(crate::route::NodeName {
-			relay: u64::from(seed[3] % 2),
+			relay: crate::NodeId::new(1 + u64::from(seed[3] % 2)).unwrap(),
 			marked: false,
 		}),
 		lane: Lane {
@@ -10286,7 +10382,7 @@ proptest::proptest! {
 				_ => Link::Upstream,
 			};
 			let node = seed[2].is_multiple_of(2).then_some(crate::route::NodeName {
-				relay: u64::from(seed[2] / 2 % 3) + 10,
+				relay: crate::NodeId::new(u64::from(seed[2] / 2 % 3) + 10).unwrap(),
 				marked: seed[1].is_multiple_of(2),
 			});
 			let mut chain = Vec::new();
@@ -10297,7 +10393,7 @@ proptest::proptest! {
 				chain.push(Hop::new(u64::from(seed[4] % 3) + 1 + u64::from(k)).unwrap());
 			}
 			if let Some(n) = node {
-				chain.push(Hop::new(n.relay).unwrap());
+				chain.push(Hop::from(n.relay));
 			}
 			let mut hops = Hops::new();
 			for hop in chain {
@@ -10865,7 +10961,7 @@ async fn own_claims_preserves_explicit_end_when_minted_publisher_has_backup() {
 				local: false,
 				view_local: false,
 				role: Role::Routing(crate::route::NodeName {
-					relay: 2,
+					relay: crate::NodeId::new(2).unwrap(),
 					marked: false,
 				}),
 			},
@@ -10959,7 +11055,7 @@ async fn rooted_own_cursor_receives_covering_claims() {
 			RouteInfo::new()
 				.with_identity("real-room".parse().unwrap(), 0)
 				.with_node(Some(crate::route::NodeName {
-					relay: 2,
+					relay: crate::NodeId::new(2).unwrap(),
 					marked: false,
 				}))
 				.with_cost(1),
@@ -11006,7 +11102,7 @@ async fn stacked_non_dominating_lite07_claims_skip_own_cursor_dominance_recomput
 				RouteInfo::new()
 					.with_identity(format!("marked-{i}").parse().unwrap(), 0)
 					.with_node(Some(crate::route::NodeName {
-						relay: 2 + i,
+						relay: crate::NodeId::new(2 + i).unwrap(),
 						marked: true,
 					}))
 					.with_marked(true)
@@ -11028,7 +11124,7 @@ async fn stacked_non_dominating_lite07_claims_skip_own_cursor_dominance_recomput
 					.with_identity(crate::identity::minted(), 0)
 					.with_hops(hops(&[99, 200 + i]))
 					.with_node(Some(crate::route::NodeName {
-						relay: 200 + i,
+						relay: crate::NodeId::new(200 + i).unwrap(),
 						marked: false,
 					}))
 					.with_cost(10 + i),

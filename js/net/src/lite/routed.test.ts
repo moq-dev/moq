@@ -5,6 +5,7 @@ import fc from "fast-check";
 import * as announce from "../announced.ts";
 import type { Goaway } from "../connection/goaway.ts";
 import { BroadcastCache } from "../consume.ts";
+import { ProtocolViolation } from "../error.ts";
 import { Cost } from "../hop.ts";
 import * as Identity from "../identity.ts";
 import { coveringPrefixes } from "../internal.ts";
@@ -90,11 +91,26 @@ function session() {
 	return { routed, goaway };
 }
 
+test.each(["pending", "outside", "duplicate"])("rejects a %s claim", async (kind) => {
+	const { routed } = session();
+	attach(routed, { ...requests[0], prefix: Path.from("a") });
+	await yieldNow();
+	if (kind !== "pending") await routed.receive({ status: "ok" });
+	const suffix = Path.from(kind === "outside" ? "ab" : "a/b");
+	const start = { status: "start" as const, suffix, identity: names[0], claim: ownClaim(0n) };
+	if (kind === "duplicate") await routed.receive({ ...start, claim: { ...start.claim, unavailable: true } });
+	await expect(routed.receive(start)).rejects.toThrow(ProtocolViolation);
+	routed.close();
+});
+
 test("a reader attached by a GOAWAY listener starts with the draining winner", async () => {
 	const { routed, goaway } = session();
 	const prefix = Path.from("a/b");
 	const request = { prefix, hidden: false, covering: true, claims: false };
 	const early = attach(routed, request);
+	attach(routed, requests[0]);
+	await yieldNow();
+	await routed.receive({ status: "ok" });
 	await routed.receive({
 		status: "start",
 		suffix: prefix,
@@ -125,6 +141,8 @@ test("a re-price queued before GOAWAY listeners run cannot move the winner twice
 	const producer = new announce.Producer();
 	const reader = producer.consume();
 	routed.attach(producer, { prefix, hidden: false, covering: true, claims: false });
+	await yieldNow();
+	await routed.receive({ status: "ok" });
 	for (const [i, cost] of [1n, 5n].entries()) {
 		await routed.receive({ status: "start", suffix: prefix, identity: names[i], claim: { ...ownClaim(0n), cost } });
 	}
@@ -141,6 +159,8 @@ test("readers told claim by claim hold what a reader attached afterwards is told
 		fc.asyncProperty(fc.array(op, { minLength: 10, maxLength: 60 }), async (ops) => {
 			const { routed, goaway } = session();
 			const early = requests.map((request) => attach(routed, request));
+			await yieldNow();
+			await routed.receive({ status: "ok" });
 			// The claims live, by Announce ID: its path and identity, its run's claim, and while it is
 			// shown (told available on its run), the order it was shown or last restarted in.
 			type Held = { path: Path.Valid; identity: Identity.Valid; claim: Claim; shown?: number };

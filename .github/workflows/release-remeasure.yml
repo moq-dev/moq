@@ -79,7 +79,13 @@ jobs:
           body-path: .tmp/remeasure/body.md
       - name: Request checked landing
         if: ${{ steps.pr.outputs.pull-request-number != '' }}
-        run: nix develop --command quest merge "$PR_URL" --land "$PR_HEAD"
+        run: |
+          rev=$(jq -er '.nodes[.nodes.root.inputs.quest].locked.rev' flake.lock)
+          echo "Quest revision $rev"
+          nix build --out-link "$RUNNER_TEMP/quest" "github:kixel-ai/quest/$rev"
+          "$RUNNER_TEMP/quest/bin/quest" --version
+          export PATH="$RUNNER_TEMP/quest/bin:$PATH"
+          nix develop --command quest merge "$PR_URL" --land "$PR_HEAD"
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           PR_URL: ${{ steps.pr.outputs.pull-request-url }}

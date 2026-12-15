@@ -4,7 +4,7 @@ Real `moq-relay` processes meshed over shaped links, played through the faults a
 deployment has: a link reopening, a relay reopening every link it has, a crash, a
 publisher leaving, and a roll that drains and replaces each relay's binary, one at a
 time, between the newest release and this checkout. Publishers and readers run
-through the whole script, and every event is reported by what it cost the mesh and
+while their relay belongs to the mesh, and every event is reported by what it cost the mesh and
 its readers.
 
 The route simulator, its sweeps, and the route audit
@@ -90,14 +90,40 @@ The script ([`script.toml`](script.toml)) is the sequence of events:
 | Key | Meaning |
 | --- | --- |
 | `start` | The build every relay starts on: `old` or `new`. |
+| `held` | Relays to leave out at startup, such as `["d"]`. Defaults to none. |
 | `down` | How long a cut link or a crashed relay stays down. Longer than the idle timeout ends the session. |
 | `quiet` | How long no route or announce message may move for the mesh to count as quiet. |
 | `settle` | The longest an event waits for quiet and for expected routes and fresh reads. |
 | `stall` | How long a reader may read nothing and still count as fed, once it read since the fault ended. |
-| `[[events]]` | `roll` (`to = "new"` or `"old"`), `reopen-link` (`link = "a-b"`), `reopen-relay`, `kill`, `end-source` (each `relay = "c"`), with an optional `times`. An event naming no relay takes the one with the most links, and a `reopen-link` naming no link its first link every build dials. |
+| `[[events]]` | `roll` (`to = "new"` or `"old"`), `reopen-link` (`link = "a-b"`), `reopen-relay`, `kill`, `end-source` (each `relay = "c"`), with an optional `times`. A single-relay fault naming no relay takes the live one with the most links, and a `reopen-link` naming no link its first link every build dials. |
 | `[[known]]` | A violation a quest already owns: `check`, its `kind`, optionally the event `kind`, optionally the reader relay's `build` (`old` or `new`, for `unfed` when the strand began or `unrouted` at observation), and the `quest`. It is reported and does not fail the run, except at the start, before any fault. |
 
-A roll drains each relay in the mesh file's order with SIGTERM and starts the other
+To grow and shrink the four-relay ring, start with `a-b-c`, join `d` and retire `a`:
+
+```toml
+held = ["d"]
+
+[[events]]
+kind = "join"
+relays = ["d"]
+build = "new"
+
+[[events]]
+kind = "remove"
+relays = ["a"]
+```
+
+Each entry in `relays` runs and settles separately, in order. The live mesh must
+stay nonempty and connected at startup and after each step. Only a held relay can
+join, on `build = "old"` or `"new"`. Its incident links to live neighbours, publisher
+and reader start then. Existing readers already follow its paths, which count only
+while it belongs to the mesh. Only a live relay can leave. Removal drains it with
+SIGTERM, withdraws it from surviving dialers' peer lists, then stops its publisher,
+reader and incident shapers. Removal is permanent. Neither event can repeat with
+`times`. Scripts with either event require builds that watch local JSON peer lists
+via `cluster.api.url`.
+
+A roll defaults to all live relays in mesh order. It drains each relay with SIGTERM and starts the other
 build on its port once it exits. Reopening a link pauses its shaper for `down`, then
 resumes it; reopening a relay pauses all of its shapers at once. A kill is SIGKILL,
 then the same build after `down`. Ending a source stops one relay's publisher,
@@ -125,7 +151,7 @@ unmarked route on a tie. An unpriced link costs one.
   `starved`. A continuous stall is reported at each event and counted once against
   the known entries of the event where it began.
 - **shown**: once an event settles, a relay still shows a broadcast whose publisher stopped.
-- **hung**: a rolled relay still had not exited 20s after its 10s drain, so the run killed it.
+- **hung**: a rolled or removed relay still had not exited 20s after its 10s drain, so the run killed it.
 - **down**: once an event settles or its `settle` runs out, a link its dialer's build
   dials holds no session, so the event never went quiet. A build that does not log
   `negotiated version=` fails every event this way.
@@ -166,7 +192,7 @@ reports and logs together with `HARNESS_KEEP=1`. For each event:
   whose relay and source were both outside the fault, the **longest** pause, and the
   groups **missed** within one identity.
 
-For a roll it also reports, per link of the drained relay, whether the neighbour heard a
+For a roll or removal it also reports, per link of the drained relay, whether the neighbour heard a
 GOAWAY before the link closed (DRAIN) or only saw it close (DEAD), read from the
 neighbour's log and, on the new build, its GOAWAY counter. A link the drained relay
 dialed is starred: a release that predates

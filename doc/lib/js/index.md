@@ -11,7 +11,7 @@ and WebAudio. `@moq/net` also runs in Node, Bun, and Deno.
 For a player or publisher, start with the [web components](#web-components).
 For custom data, start with [@moq/net](/lib/js/net); for a meeting, use
 [@moq/room](/lib/js/room). [Examples](/setup/examples) links complete apps and
-small examples. The [API reference](/lib/js/api/) covers every package; source lives under
+small examples. The [API reference](/lib/js/api/) covers the npm packages from
 [`js/`](https://github.com/moq-dev/moq/tree/main/js).
 
 ## Packages

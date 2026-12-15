@@ -1635,6 +1635,8 @@ class SmokeTest {
                                     ),
                             ),
                         )
+                    assertEquals(48_000u, fixed.sampleRate())
+                    assertEquals(1u, fixed.channels())
                     assertEquals(java.time.Duration.ofMillis(80), fixed.delay())
                     val initial = estimated.delay()
 

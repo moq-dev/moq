@@ -1,10 +1,11 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync, rmSync } from "node:fs";
+import { copyFileSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type DefaultTheme, defineConfig } from "vitepress";
 import llmstxt from "vitepress-plugin-llms";
 import { syncDrafts } from "./drafts";
+import { publishSkill } from "./skill";
 
 // Generated before VitePress enumerates routes, so the pages and this sidebar
 // list stay in sync with the kramdown-rfc sources under drafts/.
@@ -144,6 +145,7 @@ export default defineConfig({
 								{ text: "vs HLS/DASH", link: "/concept/use-case/distribution" },
 								{ text: "vs RTMP/SRT", link: "/concept/use-case/contribution" },
 								{ text: "vs WebRTC", link: "/concept/use-case/conferencing" },
+								{ text: "Interactive live video", link: "/concept/use-case/interactive" },
 								{ text: "For AI", link: "/concept/use-case/ai" },
 							],
 						},
@@ -328,11 +330,14 @@ export default defineConfig({
 		],
 	},
 
-	// Agent instructions, not a page.
-	srcExclude: ["AGENTS.md"],
+	// Keep instructions and verbatim public assets out of the page tree.
+	srcExclude: ["AGENTS.md", "public/**"],
 
 	// A build writes into its own output so a running dev server keeps its reference.
 	buildEnd({ outDir }) {
+		// The home page is a Vue layout. Its Markdown equivalent is the docs index.
+		copyFileSync(join(outDir, "llms.txt"), join(outDir, "index.md"));
+		publishSkill(outDir);
 		buildPythonReference(join(outDir, "lib/py/api"));
 	},
 
