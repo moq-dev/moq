@@ -32,7 +32,3 @@ Safari, so it does not count.
 - Show that the lane fails with the AAC timestamp shift (`shift` in
   `js/publish/src/audio/encoder.ts`) reverted. Record each browser's measured
   delay in the PR.
-
-## Related
-
-- [Browser publishing paths under test](/quest/0.22.0/publish-firefox.md) - the Linux Firefox lane this one parallels

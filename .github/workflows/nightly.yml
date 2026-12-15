@@ -85,11 +85,10 @@ jobs:
       - name: Prove
         run: nix develop .#verus --command just rs verify
 
-  # Media QA with a Firefox player against a Chromium fixture. The Chromium
-  # player already runs in interop.yml, nightly. WebKit has
-  # engine defects this cannot pass; see test/interop/README.md.
+  # Exercise Firefox in each role against Chromium, including the publisher's
+  # <video> capture fallback. See test/interop/README.md for WebKit limitations.
   media-firefox:
-    name: Media (firefox player)
+    name: Media (Firefox player and publisher)
     runs-on: ubuntu-24.04-arm
     permissions:
       contents: read
@@ -115,14 +114,15 @@ jobs:
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
           PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS: 1
-      - name: Media and negative controls
+      - name: Firefox player and negative controls
         run: nix develop --command env PLAYWRIGHT_BROWSERS_PATH="${{ runner.temp }}/playwright" just test media --media-engines firefox
-        env:
+        env: &media-env
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-          # Playwright checks a browser's libraries with the `ldd` on PATH, which in the
-          # dev shell is Nix glibc's and can't see the ones `--with-deps` installed, so
-          # it refuses a Firefox that launches fine.
+          # Nix ldd cannot see the host libraries installed by --with-deps.
           PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS: 1
+      - name: Firefox publisher and negative controls
+        run: nix develop --command env PLAYWRIGHT_BROWSERS_PATH="${{ runner.temp }}/playwright" just test media --media-publisher firefox --media-engines chromium
+        env: *media-env
       - name: Preserve measurements and traces
         if: ${{ failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

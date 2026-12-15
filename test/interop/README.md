@@ -444,8 +444,10 @@ frozen picture, on silence, and on audio a second out of step, so
 Use `just test media --media-engines chromium,firefox,webkit` to run each pinned
 Playwright player against a Chromium publisher, and `--media-publisher firefox` to
 publish from Firefox instead. Chromium comes from the root devShell;
-the dedicated Firefox CI job provides its other engines. The harness runs the same
-lifecycle cases, content tolerances, and six negative controls per engine. A missing runtime or required API fails that engine by name.
+the dedicated Firefox CI job installs both engines. Both browser publishers use
+the same content tolerances and five browser negative controls. The default
+Chromium pass also runs the native publisher cases and their offset control.
+A missing runtime or required API fails that engine by name.
 Firefox and WebKit pages explicitly use WebSocket; Chromium keeps normal
 transport selection. This does not measure Firefox's QUIC path.
 
@@ -461,11 +463,12 @@ or the run fails `capture path`. No Playwright engine on Linux takes the worker
 path. Playwright WebKit is not Safari; Safari device/transport
 bugs and real Firefox transport negotiation still require manual evidence.
 
-A Firefox publisher does not pass yet, so no CI job runs one. Under load its runs
-fail audio/video sync by about one 200 ms tone step (audio ahead of the picture),
-and late joins land 1.8 s behind live against the 1.5 s bound. Chromium forced onto
-the same `<video>` fallback stays in sync, so the cause is Firefox's. The capture
-case also fails, since Firefox has no fake camera configured.
+Nightly runs Firefox in both roles against Chromium. Reproduce the publisher run
+with `just test media --media-publisher firefox --media-engines chromium`.
+Firefox captures the pattern with `canvas.captureStream()` and starts with
+VP9 because its AVC encoder can buffer dozens of frames in realtime mode.
+Chromium takes frames directly from the canvas to avoid leaking an in-flight
+processor frame on teardown. Its camera case covers the window processor.
 
 Firefox only resumes Web Audio on an output device, so each Linux run gets a
 private null sink from `test/lib/pulse.py`. That sink renders in 50 ms blocks, so a fresh
@@ -476,7 +479,7 @@ on the private sink. On macOS, Chromium uses its default output, so check the
 selected device when investigating timing differences. Headless Playwright
 mutes Chromium after the point where the harness measures volume.
 
-Nightly runs the Firefox player only. Playwright's Linux WebKit 27.2 fails two
+Playwright's Linux WebKit 27.2 fails two
 cases: its VP8 decoder keeps reporting the first coded size after an in-band
 resize, failing coded-size growth, and detaching logs a WebSocket "Connection
 reset by peer" console error that is not yet root-caused.
@@ -505,7 +508,9 @@ Each run covers, against a real local relay:
   each sample to the console and the harness never evaluates in a player page
   before its click. The Chromium fixture is read over CDP with
   `userGesture: false`, and capability probes run in a separate page.
-- **capture permission** - the camera case uses a fake device for deterministic
+- **capture permission** - only Chromium publishers run this case because
+  Playwright cannot change Firefox camera and microphone grants in the same
+  context. The camera case uses a fake device for deterministic
   input, while Playwright denies and then grants permissions. Both source errors
   must be visible; neither a full nor a microphone-only denial may announce a
   broadcast. Granting both permissions must recover and encode without reload.
@@ -518,7 +523,7 @@ Each run covers, against a real local relay:
   within 1.5s of the fixture's painted frame within 2s, both bounds about twice
   the worst seen in looped runs under CPU load. A rejoin and a reattach cross
   the same demand gap, so they must reach live the same way.
-- **codec identity and coded-size changes** - an AVC-to-VP8 change keeps the
+- **codec identity and coded-size changes** - switching from AVC or VP9 to VP8 keeps the
   broadcast and rendition ID while moving to a fresh track. Playback must keep
   advancing and in sync through the change. A VP8 resize doubles the presented
   dimensions on the same track. The pixels carry a source generation, so old
@@ -609,8 +614,7 @@ The leaked-session control waits for an extra `AudioContext` rather than an extr
 session: every player on one relay URL shares a transport, so a session count
 cannot move.
 
-Not covered yet: publishing from engines other than Chromium in CI, the worker
-capture path, and any claim about physical playback.
+The worker capture path and physical playback remain outside this suite.
 
 The relay's port is reserved for the run rather than fixed, so two checkouts can
 run the interop test at once; `INTEROP_PORT` pins one instead. A failing run keeps its

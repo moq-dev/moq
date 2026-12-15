@@ -35,3 +35,12 @@ test("unsupported native decode refuses the player with the missing API named", 
 	expect(missing({ ...player, "decode opus": false }, "player")).toEqual(["decode opus"]);
 	expect(missing({ ...player, VideoDecoder: false }, "player")).toEqual(["VideoDecoder"]);
 });
+
+test("the player needs the initial codec of the publishing engine", () => {
+	const firefox = { MediaStreamTrackProcessor: false };
+	expect(missing(firefox, "publisher")).toContain("encode vp09.00.10.08");
+	expect(missing(player, "player", firefox)).toEqual(["decode vp09.00.10.08"]);
+	expect(
+		missing({ ...player, "decode avc1.42001f": false, "decode vp09.00.10.08": true }, "player", firefox),
+	).toEqual([]);
+});

@@ -23,8 +23,7 @@ tracking since PR #3345 and closes with this.
   Safari for macOS and on Chrome, Firefox and Edge for iOS, with desktop Chrome
   and Firefox as controls.
 - Cover the worker capture path in `js/publish/src/video/processor.ts` from a
-  Safari publisher in the media harness (moved here from
-  [the Firefox publishing quest](/quest/0.22.0/publish-firefox.md) on 2026-10-30):
+  Safari publisher in the media harness:
   frame transfer, source replacement, cancellation with a read pending, and
   that every `VideoFrame` is closed. Neither Firefox 157 nor Chromium 156 in
   Playwright has a worker `MediaStreamTrackProcessor` or transfers a
