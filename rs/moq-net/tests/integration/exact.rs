@@ -274,6 +274,34 @@ async fn falls_through(version: &str) {
 	}
 }
 
+/// The source claims everything through a handle limited to exact `room`, and answers its peer
+/// through a handle limited to exact `room/y`: the claim serves nothing the peer may ask for,
+/// so the peer is told nothing, and a read of `room/y` there fails. Not on moq-lite-07, whose
+/// route node presents the claim at `room/y` without knowing its exact paths: the request there
+/// resolves and its tracks wait, and nothing is served.
+async fn disjoint(version: &str) {
+	let version: Version = version.parse().unwrap();
+	let source = produce_origin(1);
+	let viewer = produce_origin(2);
+	let claim = source
+		.scope_exact("", &room())
+		.unwrap()
+		.claim("", origin::RouteOptions::default())
+		.unwrap();
+	let _serving = serve(claim);
+	let answered = source
+		.consume()
+		.scope_exact("", &[Path::new("room/y").unwrap()])
+		.unwrap();
+	let _link = link(version, answered, &viewer).await;
+	kio::clock::sleep(Duration::from_millis(500)).await;
+
+	let mut routes = viewer.consume().routes();
+	assert_eq!(listed(&mut routes).await, Vec::<String>::new(), "{version}");
+	let read = read(&viewer, "room/y").await;
+	assert!(read.is_err(), "{version}: read {read:?}");
+}
+
 /// The viewer reads through a relay that takes the source through a handle limited to exact
 /// `room`, each hop on its own version.
 async fn relayed(first: &str, second: &str) {
@@ -367,4 +395,9 @@ exact_tests! {
 	mounted_ietf18: mounted("moq-transport-18"),
 	mounted_ietf22: mounted("moq-transport-22"),
 	mounted_ietf23: mounted("moq-transport-23"),
+	disjoint_lite05: disjoint("moq-lite-05"),
+	disjoint_lite06: disjoint("moq-lite-06"),
+	disjoint_ietf18: disjoint("moq-transport-18"),
+	disjoint_ietf22: disjoint("moq-transport-22"),
+	disjoint_ietf23: disjoint("moq-transport-23"),
 }

@@ -102,6 +102,46 @@ class Scope {
 	/** Every path at or above one of the exact paths, built on first use. */
 	#covered?: Set<string>;
 
+	/** The exact paths in order, built on first use. */
+	#sorted?: Path.Valid[];
+
+	/** The exact paths at or beneath `prefix`: itself looked up, the rest the run starting `prefix/`. */
+	*#exactFrom(prefix: Path.Valid): Generator<Path.Valid> {
+		if (!this.exact) return;
+		if (prefix === Path.empty()) {
+			yield* this.exact;
+			return;
+		}
+		if (this.exact.has(prefix)) yield prefix;
+		this.#sorted ??= [...this.exact].sort();
+		const sorted = this.#sorted;
+		const below = `${prefix}/`;
+		let lo = 0;
+		let hi = sorted.length;
+		while (lo < hi) {
+			const mid = (lo + hi) >>> 1;
+			if (sorted[mid] < below) lo = mid + 1;
+			else hi = mid;
+		}
+		for (; sorted[lo]?.startsWith(below); lo++) yield sorted[lo];
+	}
+
+	/** Whether one of the exact paths at or beneath the absolute `prefix` passes `test`; true for no limit. */
+	some(prefix: Path.Valid, test: (path: Path.Valid) => boolean): boolean {
+		if (!this.exact) return true;
+		for (const path of this.#exactFrom(prefix)) if (test(path)) return true;
+		return false;
+	}
+
+	/**
+	 * Whether an advertisement filed at or above the absolute `from`, limited to `only` when
+	 * given, serves a path at or beneath `from` that this scope may ask for. Mirrors rs/moq-net's
+	 * `TableCursor::shares`.
+	 */
+	shares(from: Path.Valid, only: Exactly | undefined): boolean {
+		return !only || only.some(from, (path) => this.matches(path));
+	}
+
 	matches(path: Path.Valid): boolean {
 		return (this.allowed?.matches(path) ?? true) && this.admits(path);
 	}
@@ -261,9 +301,12 @@ class Scope {
 			if (above && !Path.hasPrefix(path, this.root)) continue;
 			// A route serves the whole subtree it is filed at, so it may serve this scope when the two overlap.
 			if (!this.overlaps(path)) continue;
-			// One limited to exact paths stays while it serves the root or a path beneath it, which a
-			// peer may ask for: whoever reads this row keeps those that serve the path asked for.
-			const visible = above ? candidates.filter(({ only }) => only?.reaches(this.root) ?? true) : candidates;
+			// One limited to exact paths stays only while one of them, at or beneath both the row and the
+			// root, is a path this scope may ask for: whoever reads this row keeps those that serve the
+			// path asked for.
+			const from = above ? this.root : path;
+			const shown = ({ only }: Advertised) => this.shares(from, only);
+			const visible = candidates.every(shown) ? candidates : candidates.filter(shown);
 			if (visible.length === 0) continue;
 			if (!above) {
 				out.set(relative, visible);
@@ -2031,6 +2074,7 @@ export class Producer implements Table {
 		const only = this.#scope.exact && {
 			admits: (at: Path.Valid) => at === path,
 			reaches: (prefix: Path.Valid) => Path.hasPrefix(prefix, path),
+			some: (prefix: Path.Valid, test: (at: Path.Valid) => boolean) => Path.hasPrefix(prefix, path) && test(path),
 		};
 		const entry = { producer, front, only };
 		const previous = created.get(path);
@@ -3245,6 +3289,10 @@ export class Consumer implements Reader {
 			const admitted = scope.admits(path) || reach === "both";
 			return head !== undefined && admitted && (hidden || !hiddenBelow(head, path));
 		};
+		// One limited to exact paths shows only while it serves a path at or beneath `from` that
+		// this scope may ask for, as the rows a peer is told keep it.
+		const sharing = (from: Path.Valid, candidates: readonly Candidate[]) =>
+			candidates.filter(({ only }) => scope.shares(from, only));
 		const present = (entry: Candidate): Presented => ({
 			ref: entry.ref,
 			route: entry.route,
@@ -3290,7 +3338,7 @@ export class Consumer implements Reader {
 					const relative = key(path);
 					if (relative === undefined) continue;
 					if (relative === Path.empty()) {
-						const claims = claiming(candidates, root);
+						const claims = sharing(root, claiming(candidates, root));
 						if (claims.length === 0) continue;
 						// Hold the empty path's place in the order the snapshot lists its first claim.
 						if (atRoot.length === 0) next.set(Path.empty(), present(claims[0]));
@@ -3298,7 +3346,7 @@ export class Consumer implements Reader {
 						continue;
 					}
 					// The preferred candidate wins, unless a higher epoch of its identity supersedes it.
-					const entry = firstEligible(candidates, () => true);
+					const entry = firstEligible(sharing(path, candidates));
 					if (entry) next.set(relative, present(entry));
 				}
 				const covering = best(atRoot);
@@ -3309,13 +3357,13 @@ export class Consumer implements Reader {
 				const snapshot = this.#state.snapshot();
 				if (key(path) !== Path.empty()) {
 					const candidates = snapshot.get(path);
-					const entry = candidates && seen(path) ? firstEligible(candidates, () => true) : undefined;
+					const entry = candidates && seen(path) ? firstEligible(sharing(path, candidates)) : undefined;
 					return entry && present(entry);
 				}
 				const atRoot: Filed<Candidate>[] = [];
 				for (const prefix of coveringPrefixes(root)) {
 					const candidates = snapshot.get(prefix);
-					if (candidates && seen(prefix)) file(atRoot, prefix, claiming(candidates, root));
+					if (candidates && seen(prefix)) file(atRoot, prefix, sharing(root, claiming(candidates, root)));
 				}
 				return best(atRoot);
 			},

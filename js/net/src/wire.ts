@@ -158,6 +158,8 @@ export interface Exactly {
 	admits(path: Path.Valid): boolean;
 	/** Whether one of them lies at or beneath the absolute `prefix`. */
 	reaches(prefix: Path.Valid): boolean;
+	/** Whether one of them at or beneath the absolute `prefix` passes `test`. */
+	some(prefix: Path.Valid, test: (path: Path.Valid) => boolean): boolean;
 }
 
 /** One originated advertisement exposed to the publishing wire. */

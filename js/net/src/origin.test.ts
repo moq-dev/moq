@@ -4105,6 +4105,87 @@ test("a claim from an exact scope is shown where requests reach it", async () =>
 	}
 });
 
+// A claim or broadcast from a handle limited to exact paths serves only those, so a reader limited
+// to other exact paths is never shown it: neither a covering listing, made before or after it,
+// nor what a peer is told presents an advertisement that serves nothing the reader may ask for.
+// A broader claim is shown instead. Mirrors the Rust
+// `scope_exact_claim_is_not_listed_to_a_reader_limited_to_other_exact_paths`.
+test("a claim from an exact scope is not shown to a reader limited to other exact paths", async () => {
+	// The handle's exact paths, the prefixes it claims, the reader's paths that the advertisement
+	// serves, and others: beneath the advertisement's own exact path, beside it, beneath it while
+	// sharing one of the handle's exact paths that it does not reach, or sharing a deeper one.
+	const layouts = [
+		{ exact: ["room"], at: ["", "room"], mine: ["room"], other: ["room/y"] },
+		{ exact: ["room/b", "room/c"], at: ["room/b"], mine: ["room/b"], other: ["room/c"] },
+		{ exact: ["room", "x"], at: ["room"], mine: ["room"], other: ["room/y", "x"] },
+		{ exact: ["room", "room/a/b"], at: ["", "room"], mine: ["room/a/b"], other: ["room/y"] },
+		{ exact: ["room", "room/a/b"], at: ["room"], mine: ["room"], other: ["room/a"] },
+	];
+	for (const { exact, at, mine, other } of layouts) {
+		for (const kind of [...at.map((prefix) => ({ claim: prefix })), { broadcast: exact[0] }]) {
+			for (const [broader, shared, later, prefixed] of [false, true].flatMap((a) =>
+				[false, true].flatMap((b) => [false, true].flatMap((c) => [false, true].map((d) => [a, b, c, d]))),
+			)) {
+				const origin = new Producer();
+				const broad = broader ? origin.claim(Path.empty()) : undefined;
+				// The reader is limited to exact paths, or to the subtrees beneath them.
+				const paths = shared ? mine : other;
+				const reader = prefixed
+					? origin.scope(Path.empty(), Path.Prefixes.parse(paths))
+					: origin.scopeExact(
+							Path.empty(),
+							paths.map((path) => Path.from(path)),
+						);
+				// A broadcast serves only its own path; a claim every exact path beneath it.
+				const beneath = (path: string, prefix: string) => Path.hasPrefix(Path.from(prefix), Path.from(path));
+				const serves = exact
+					.filter((path) => ("claim" in kind ? beneath(path, kind.claim) : path === kind.broadcast))
+					.some((path) => paths.some((asked) => (prefixed ? beneath(path, asked) : path === asked)));
+				const note = { exact, kind, broader, paths, prefixed, later };
+				const advertise = () => {
+					const handle = origin.scopeExact(
+						Path.empty(),
+						exact.map((path) => Path.from(path)),
+					);
+					return "claim" in kind
+						? handle.claim(Path.from(kind.claim))
+						: handle.route(Path.from(kind.broadcast));
+				};
+				let own = later ? undefined : advertise();
+				const views = [Path.empty(), Path.from("room")].map((root) =>
+					announcedView(reader.scope(root, Path.Prefixes.all()), Path.empty(), { covering: true }),
+				);
+				own ??= advertise();
+				const covering = (root: string) => {
+					const nested = root !== "" && exact.includes(root);
+					if (nested) return serves ? [own.identity] : broad ? [broad.identity] : [];
+					return [broad?.identity, serves ? own.identity : undefined].filter((id) => id !== undefined).sort();
+				};
+				for (const [index, root] of ["", "room"].entries()) {
+					const view = await views[index];
+					await yieldNow();
+					// A claim filed at nested exact paths presents at each; count who is shown.
+					const listed = [...new Set([...view.peek().values()].map((route) => route.identity))].sort();
+					expect({ ...note, root, listed }).toEqual({ ...note, root, listed: covering(root) });
+					await view.close();
+				}
+
+				const { advertised } = wireOf(reader.consume());
+				const told = [
+					...new Set(
+						[...(advertised.peek() ?? new Map()).values()].flat().map(({ route }) => route.identity),
+					),
+				].sort();
+				expect({ ...note, told }).toEqual({ ...note, told: covering("") });
+
+				own.close();
+				broad?.close();
+				origin.close();
+			}
+		}
+	}
+});
+
 // Nothing covers the root, so what lies beneath it is all a listing made then shows.
 test("a listing rooted beneath only a broadcast from an exact scope shows what lies beneath its root", async () => {
 	const origin = new Producer();

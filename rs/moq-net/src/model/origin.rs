@@ -2253,9 +2253,30 @@ impl TableCursor {
 			&& self.horizon.admits(entry)
 			&& self.reaches(&entry.prefix)
 			&& (self.covering || (self.allowed.matches(entry.prefix.as_str()) && self.exact.admits(&entry.prefix)))
+			&& self.shares(entry)
 			&& self.discovers(&entry.prefix)
 			&& !self.holes.iter().any(|hole| entry.prefix.has_prefix(hole))
 			&& self.mount.as_ref().is_none_or(|mount| mount.names(&entry.prefix))
+	}
+
+	/// Whether `entry`, when its producer is limited to exact paths, serves one this cursor may
+	/// ask for: at or beneath the root for an entry above it, else at or beneath the entry.
+	/// A claim whose exact paths all lie outside the scope serves nothing a request here reaches.
+	fn shares(&self, entry: &RouteEntry) -> bool {
+		let Some(only) = entry.exact.paths() else {
+			return true;
+		};
+		let from = match self.root.has_prefix(&entry.prefix) {
+			true => self.root.as_str(),
+			false => entry.prefix.as_str(),
+		};
+		let at = only
+			.binary_search_by(|path| path.as_str().cmp(from))
+			.ok()
+			.map(|index| &only[index]);
+		at.into_iter()
+			.chain(Exact::beneath(only, from))
+			.any(|path| self.allowed.matches(path.as_str()) && self.exact.admits(path))
 	}
 
 	/// Deliver a changed winner at this presented prefix, reporting a route left with

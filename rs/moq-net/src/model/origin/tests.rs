@@ -12260,3 +12260,127 @@ async fn a_fetch_refused_after_the_table_moved_asks_its_route_again() {
 	let mut fetched = fetching.await.unwrap();
 	assert_eq!(&fetched.read_frame().await.unwrap().unwrap().payload[..], b"a");
 }
+
+/// A claim or broadcast from a handle limited to exact paths serves only those, so a listing
+/// through a handle limited to other exact paths never presents it, whether made before or after
+/// it, as JS's listing does: a broader claim instead, or nothing.
+#[kio::test]
+async fn scope_exact_claim_is_not_listed_to_a_reader_limited_to_other_exact_paths() {
+	// The handle's exact paths, the prefixes it claims, the reader's paths that the advertisement
+	// serves, and others: beneath the advertisement's own exact path, beside it, beneath it while
+	// sharing one of the handle's exact paths that it does not reach, or sharing a deeper one.
+	type Layout = (
+		&'static [&'static str],
+		&'static [&'static str],
+		&'static [&'static str],
+		&'static [&'static str],
+	);
+	let layouts: [Layout; 5] = [
+		(&["room"], &["", "room"], &["room"], &["room/y"]),
+		(&["room/b", "room/c"], &["room/b"], &["room/b"], &["room/c"]),
+		(&["room", "x"], &["room"], &["room"], &["room/y", "x"]),
+		(&["room", "room/a/b"], &["", "room"], &["room/a/b"], &["room/y"]),
+		(&["room", "room/a/b"], &["room"], &["room"], &["room/a"]),
+	];
+	for (exact, claims, mine, other) in layouts {
+		let kinds = claims.iter().map(|prefix| (true, *prefix)).chain([(false, exact[0])]);
+		for (claim, at) in kinds {
+			for broader in [true, false] {
+				for shared in [true, false] {
+					for (later, prefixed) in [(true, true), (true, false), (false, true), (false, false)] {
+						let producer = origin(1).produce();
+						let broad = broader.then(|| producer.claim("", RouteOptions::default()).unwrap());
+						// The reader is limited to exact paths, or to the subtrees beneath them.
+						let paths = if shared { mine } else { other };
+						let reader = match prefixed {
+							true => producer.scope("", &scopes(paths)).unwrap(),
+							false => producer.scope_exact("", &exact_paths(paths)).unwrap(),
+						};
+						let handle = producer.scope_exact("", &exact_paths(exact)).unwrap();
+						let held_claims = std::cell::RefCell::new(Vec::new());
+						let held_routes = std::cell::RefCell::new(Vec::new());
+						let advertise = || match claim {
+							true => {
+								let held = handle.claim(at, RouteOptions::default()).unwrap();
+								let identity = held.identity();
+								held_claims.borrow_mut().push(held);
+								identity
+							}
+							false => {
+								let held = handle.route(at, RouteOptions::default()).unwrap();
+								let identity = held.identity();
+								held_routes.borrow_mut().push(held);
+								identity
+							}
+						};
+						let mut own = (!later).then(advertise);
+						let mut listings: Vec<_> = ["", "room"]
+							.into_iter()
+							.map(|root| {
+								(
+									root,
+									reader
+										.consume()
+										.scope(root, &Prefixes::all())
+										.unwrap()
+										.covering()
+										.routes(),
+								)
+							})
+							.collect();
+						let own = own.get_or_insert_with(advertise).clone();
+						// A broadcast serves only its own path; a claim every exact path beneath it.
+						let beneath =
+							|path: &str, prefix: &str| Path::new(path).unwrap().has_prefix(&Path::new(prefix).unwrap());
+						let serves = exact
+							.iter()
+							.filter(|path| match claim {
+								true => beneath(path, at),
+								false => **path == at,
+							})
+							.any(|path| {
+								paths
+									.iter()
+									.any(|asked| if prefixed { beneath(path, asked) } else { path == asked })
+							});
+						let case = format!(
+							"exact {exact:?}, claim {claim} at {at:?}, broader {broader}, reader {paths:?}, prefixed {prefixed}, later {later}"
+						);
+						for (root, routes) in &mut listings {
+							let nested = exact.contains(root);
+							let mut expected: Vec<_> = match (nested, serves) {
+								(true, true) => vec![own.clone()],
+								(true, false) => broad.iter().map(|claim| claim.identity()).collect(),
+								(false, _) => broad
+									.iter()
+									.map(|claim| claim.identity())
+									.chain(serves.then(|| own.clone()))
+									.collect(),
+							};
+							let mut current = std::collections::BTreeMap::new();
+							while let Ok(event) = kio::clock::timeout(
+								Duration::from_millis(10),
+								kio::wait(|waiter| routes.poll_next(waiter)),
+							)
+							.await
+							{
+								let event = event.unwrap();
+								match event.kind {
+									RouteKind::End | RouteKind::Offline => current.remove(&event.announce.prefix),
+									_ => current
+										.insert(event.announce.prefix.clone(), event.announce.route.identity().clone()),
+								};
+							}
+							let mut shown: Vec<_> = current.into_values().collect();
+							// A claim filed at nested exact paths presents at each; count who is shown.
+							shown.sort();
+							shown.dedup();
+							expected.sort();
+							assert_eq!(shown, expected, "{case}, root {root:?}");
+						}
+					}
+				}
+			}
+		}
+	}
+}
