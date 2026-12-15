@@ -6,9 +6,8 @@
 
 ## Plan
 
-Merging doesn't deploy the Worker. Run `just infra nix deploy` from `main` with this desktop's `wrangler login`, as decided 2026-11-25 for [Confirm nix.moq.dev no longer drops NAR streams](/quest/0.22.0/ci/nix-nar-stream.md), and record the deployed version there. Then check `curl -sI https://nix.moq.dev/00000000000000000000000000000000.narinfo` answers 404 with no `Retry-After`, and a released path's narinfo (such as `r5yvhw817w4g9n7r2g0xc7zkyg5cifnk`, `moq-gst-0.22.3`) answers 200 and its `nar/` URL streams in full.
+Merging doesn't deploy the Worker. Run `just infra nix deploy` from `main` with this desktop's `wrangler login`, as decided 2026-11-25 for the [NAR stream verification](https://github.com/moq-dev/moq/pull/11614), and record the deployed version in the deployment PR. Then check `curl -sI https://nix.moq.dev/00000000000000000000000000000000.narinfo` answers 404 with no `Retry-After`, and a released path's narinfo (such as `r5yvhw817w4g9n7r2g0xc7zkyg5cifnk`, `moq-gst-0.22.3`) answers 200 and its `nar/` URL streams in full.
 
 ## Related
 
-- [Confirm nix.moq.dev no longer drops NAR streams](/quest/0.22.0/ci/nix-nar-stream.md) - counts Nightly runs against the deployed resume
 - [Hand off infra/nix](/quest/0.22.0/ci/retire-infra-nix.md) - carries the resume and the 503 into `nix.kixel.quest`
