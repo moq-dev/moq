@@ -31,8 +31,8 @@ and `xtask harness lock` refuses a link in the lock file's place.
 process, alone or paired with a base commit's build:
 
 ```bash
-nix develop --command nix run --inputs-from . swole -- bench -- -p moq-net --features _fuzz --bench varint
-nix develop --command nix run --inputs-from . swole -- bench origin/main -- -p moq-net --features _fuzz --bench varint
+nix develop --command nix run .#swole -- bench -- -p moq-net --features _fuzz --bench varint
+nix develop --command nix run .#swole -- bench origin/main -- -p moq-net --features _fuzz --bench varint
 ```
 
 `just bench` runs the same command under the benchmark lock, passing its

@@ -60,6 +60,7 @@
       flake-utils,
       rust-overlay,
       quest,
+      swole,
       ...
     }:
     let
@@ -612,6 +613,10 @@
         # are disallowed in the flake `packages` schema.
         legacyPackages = {
           inherit (pkgs) gst_all_1;
+
+          # Run the pinned benchmark tool through this flake so Nix uses
+          # our substituters. --inputs-from alone only resolves the pin.
+          swole = swole.packages.${system}.default;
 
           # `nix develop .#android -c just rs android` cross-compiles and lints the
           # Android backends locally, as android.yml does on its runner's NDK. Its

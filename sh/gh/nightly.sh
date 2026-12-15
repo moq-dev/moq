@@ -78,7 +78,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/../checks.sh"
 swole() {
     local label=$1
     shift
-    local bench=(nix run --inputs-from "$root" swole -- bench)
+    local bench=(nix run "$root#swole" -- bench)
     local args=(--report "$out/swole/$label.json" -- --locked "$@")
     if [[ -z $base ]]; then
         run "${bench[@]}" "${args[@]}"

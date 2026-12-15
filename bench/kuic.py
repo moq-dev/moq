@@ -716,7 +716,7 @@ def timing(sides, env, scratch):
     rows.write_text("".join(f"{name}\n" for name in TIMING_ROWS))
     report = scratch / "timing.json"
     targets = sorted({target(name) for name in TIMING_ROWS})
-    command = ["nix", "run", "--inputs-from", ROOT, "swole", "--", "bench", sides.counted]
+    command = ["nix", "run", f"{ROOT}#swole", "--", "bench", sides.counted]
     command += ["--benchmarks", rows, "--report", report, "--", "--locked", "-p", PACKAGE]
     command += ["--features", legacy_fuzz.features(sides.counted, f"{PACKAGE}/_fuzz")]
     command += [arg for name in targets for arg in ("--bench", name)]

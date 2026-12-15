@@ -17,7 +17,7 @@ command=${1:?$usage}
 # Valgrind runs ADX but hides it from CPUID (https://bugs.kde.org/show_bug.cgi?id=494162), so
 # rind is built to skip that one startup check, or it refuses the simulated CPU.
 export VALGRIND_BUG_494162=1
-bench=(nix run --inputs-from . swole --)
+bench=(nix run .#swole --)
 
 # swole's `sim` counts under Valgrind; `run` counts this commit and `compare <base>` both sides.
 shift

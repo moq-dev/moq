@@ -452,6 +452,9 @@ class NightlyTest(unittest.TestCase):
     def test_bench_targets_share_one_invocation(self):
         result, calls = self.run_group("rust-bench")
         self.assertEqual(result.returncode, 0, result.stderr)
+        # Running the input flake directly would ignore moq's binary cache.
+        runner = next(shlex.split(line)[2] for line in calls if line.startswith("nix run "))
+        self.assertEqual(runner, f"{ROOT}#swole")
         self.assertEqual(
             [run[:5] for run in self.swole_cargo(calls)],
             [

@@ -230,7 +230,9 @@ expires. `nix-ci-moq-dev` holds the dev shells `cache-warm.yml` pushes after eac
 merge to `main` that changes their inputs, for x86 Linux, ARM Linux, and ARM macOS. It publishes the full
 build closure from `nix develop --profile`, uploading only missing paths, plus
 `moq-libav`, its wasm build, and its downloaded sources, which `bun install`
-builds outside the dev shell. An independent x86 Linux job builds and pushes
+builds outside the dev shell. Both Linux runners also publish the pinned
+`.#swole` benchmark runner for Instructions and Weekly.
+An independent x86 Linux job builds and pushes
 the `moq-relay`, `moq`, and `moq-boy` closures that Smoke's nix channel and
 demo deploys pin by commit (`just gh cache-rev`), which read them without
 write keys. They build one derivation per crate (`nix/crates.nix`), and the
