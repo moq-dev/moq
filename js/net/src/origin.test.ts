@@ -4467,6 +4467,34 @@ test("a listing beneath an exact broadcast does not show it", async () => {
 	}
 });
 
+// The same for a listing opened before the route arrives, and for one rooted beneath it: only a
+// route that serves the listed path shows there.
+test("a listing beneath an exact route does not show it as it arrives", async () => {
+	const results: unknown[] = [];
+	const wanted: unknown[] = [];
+	for (const kind of ["exact broadcast", "exact claim", "broadcast"] as const) {
+		for (const rooted of [false, true]) {
+			const origin = new Producer();
+			const handle = kind === "broadcast" ? origin : origin.scopeExact(Path.empty(), [Path.from("room")]);
+			const lister = rooted ? origin.scope(Path.from("room/private"), Path.Prefixes.all()) : origin;
+			const at = rooted ? Path.empty() : Path.from("room/private");
+			const views = await Promise.all(
+				[{ covering: true }, { exact: true }].map((options) => announcedView(lister, at, options)),
+			);
+			const made = kind === "exact claim" ? handle.claim(Path.from("room")) : handle.route(Path.from("room"));
+			await settle();
+			const shown = views.map((view) => [...view.peek().keys()]);
+			const expected = kind === "broadcast" ? [rooted ? Path.empty() : Path.from("room")] : [];
+			results.push({ kind, rooted, shown });
+			wanted.push({ kind, rooted, shown: [expected, expected] });
+			for (const view of views) await view.close();
+			made.close();
+			origin.close();
+		}
+	}
+	expect(results).toEqual(wanted);
+});
+
 // A claim filed at nested exact paths is one route of its identity, however many filings cover the
 // path: a standby that cycles through the alternates meets it once per round.
 test("a claim filed at nested exact paths is one alternate", () => {

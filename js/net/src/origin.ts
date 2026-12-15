@@ -3423,7 +3423,7 @@ export class Consumer implements Reader {
 				const snapshot = this.#state.snapshot();
 				if (key(path) !== Path.empty()) {
 					const candidates = snapshot.get(path);
-					const entry = candidates && seen(path) ? firstEligible(sharing(path, candidates)) : undefined;
+					const entry = candidates && seen(path) ? firstEligible(above(path, candidates)) : undefined;
 					return entry && present(entry);
 				}
 				const atRoot: Filed<Candidate>[] = [];
