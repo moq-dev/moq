@@ -28,9 +28,12 @@ jobs:
     outputs:
       nvidia: ${{ steps.nvidia.outputs.affected }}
     # GitHub's workflow restriction matches this called workflow, not its
-    # caller, so it admits only this repository's merge groups itself: a caller
-    # run for any other event or repository gets no runner.
-    if: github.repository == 'moq-dev/moq' && github.event_name == 'merge_group'
+    # caller, so it admits only this repository's merge groups and Kixel Queue's
+    # main candidate itself: a caller run for any other event or repository gets
+    # no runner. The active `Queue candidate` ruleset (29382967) restricts
+    # creation, update, and deletion of `refs/heads/quest-queue/main/candidate`
+    # to `moq-bot` and repository admins.
+    if: github.repository == 'moq-dev/moq' && (github.event_name == 'merge_group' || (github.event_name == 'push' && !github.event.deleted && github.ref == 'refs/heads/quest-queue/main/candidate'))
     # Labels alone: with `group: public` the job never reached the group's idle
     # runners (moq-dev/kodecs queues the same way).
     runs-on: [self-hosted, public]
@@ -42,17 +45,25 @@ jobs:
     # checks every module and then diffs the published API; an additive `main`
     # group diffs what it changed, which on the widest diffs adds about 25
     # minutes.
-    timeout-minutes: ${{ github.event.merge_group.base_ref == 'refs/heads/release' && 170 || 80 }}
+    timeout-minutes: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/release' && 170 || 80 }}
     env:
-      # The group's base: the diff `main`'s dispatcher selects from, as the host
-      # gate passed its own BASE, and the JS API baseline on `release` (Rust and
-      # FFI diff against their published releases).
-      BASE: ${{ github.event.merge_group.base_sha }}
       # A failure goes to the fixer whatever else fails, so stop at the first
       # failed module (moq-dev/moq#7466).
       CHECK_FAIL_FAST: "1"
       NEXTEST_TEST_THREADS: 24
     steps:
+      # Actions expressions compare strings case-insensitively, so enforce the
+      # exact candidate ref before touching the checkout or caches.
+      - name: Verify candidate ref
+        if: github.event_name == 'push'
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [[ "$REF" != 'refs/heads/quest-queue/main/candidate' ]]; then
+            echo "::error::unexpected push ref: $REF" >&2
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -76,6 +87,26 @@ jobs:
           -e node_modules -e /js/libav/dist -e .fallow -e .venv -e /kt/.gradle
           -e /demo/carla/bridge/target -e /target
 
+      # The group's or candidate's base: the diff `main`'s dispatcher selects
+      # from, as the host gate passed its own BASE, and the JS API baseline on
+      # `release` (Rust and FFI diff against their published releases).
+      - name: Resolve base
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          if [[ "$EVENT_NAME" == merge_group ]]; then
+            base="$MERGE_GROUP_BASE"
+          elif [[ "$EVENT_NAME" == push ]]; then
+            git rev-parse --quiet --verify refs/remotes/origin/main >/dev/null || git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+            base=$(git merge-base refs/remotes/origin/main HEAD)
+          else
+            echo "::error::unexpected event: $EVENT_NAME" >&2
+            exit 1
+          fi
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid base commit: $base" >&2; exit 1; }
+          printf 'BASE=%s\n' "$base" >> "$GITHUB_ENV"
+
       # Uses the shared remote mbx cache the runner's unit exports
       # (kixel-ai/dotfiles' ci-slot/), without B2 credentials. The runner also
       # keeps each workspace's target between groups, so Cargo finds most units
@@ -85,7 +116,7 @@ jobs:
         uses: ./.github/actions/rust-cache
 
       - name: Check
-        if: github.event.merge_group.base_ref != 'refs/heads/release'
+        if: github.event_name != 'merge_group' || github.event.merge_group.base_ref != 'refs/heads/release'
         # A cancel or timeout signals only the step's own process, so exec
         # makes that just (nix develop execs it too), which passes the TERM to
         # the dispatcher; it then prints what each unfinished lane waits on.
@@ -95,7 +126,7 @@ jobs:
 
       - name: NVIDIA test scope
         id: nvidia
-        if: github.event.merge_group.base_ref == 'refs/heads/main'
+        if: (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main') || (github.event_name == 'push' && !github.event.deleted && github.ref == 'refs/heads/quest-queue/main/candidate')
         run: |
           affected=$(nix develop --command just rs nvidia-affected "$BASE")
           [[ "$affected" == true || "$affected" == false ]]
@@ -105,7 +136,7 @@ jobs:
       # module: what lands there publishes, and a backport or release-plz PR
       # has no Nightly behind it to catch what a diff selection skips.
       - name: Gate
-        if: github.event.merge_group.base_ref == 'refs/heads/release'
+        if: github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/release'
         run: |
           rm -rf target/cargo-timings
           exec nix develop --command just gate
@@ -116,16 +147,16 @@ jobs:
       # breaks ship in the shared minor bump, so its diff only reports unless
       # the cycle is still additive (RELEASE.md).
       #
-      # While the cycle is additive, a `main` group must keep every published API
-      # too, so a break is refused here rather than found by Nightly. It diffs
-      # only the surfaces the group's diff can change (sh/api-diff/scope.py),
-      # most groups none, still against the published releases and `release`'s
-      # JS source: the group's base would read removing an export no release
-      # shipped as a break.
+      # While the cycle is additive, a `main` group or candidate must keep every
+      # published API too, so a break is refused here rather than found by
+      # Nightly. It diffs only the surfaces the diff can change
+      # (sh/api-diff/scope.py), most groups none, still against the published
+      # releases and `release`'s JS source: the group's base would read removing
+      # an export no release shipped as a break.
       - name: API diff
         id: api-diff
         env:
-          REF: ${{ github.event.merge_group.base_ref }}
+          REF: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_ref || github.ref }}
           # Lists and downloads the libmoq and moq-ffi release assets.
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -133,22 +164,26 @@ jobs:
           phase=
           [[ ! -f version.json ]] || phase=$(nix develop --command jq -r '.phase // empty' version.json)
           args=(--deny)
-          if [[ "$REF" == refs/heads/main ]]; then
+          if [[ "$REF" == refs/heads/main || "$REF" == refs/heads/quest-queue/main/candidate ]]; then
             [[ "$phase" == additive ]] || exit 0
             args+=("--changed=$BASE")
-          else
+          elif [[ "$REF" == refs/heads/release ]]; then
             export API_DIFF_BASE=$BASE
             if git rev-parse --quiet --verify 'HEAD^2' >/dev/null && git merge-base --is-ancestor 'HEAD^2' refs/remotes/origin/main; then
               [[ "$phase" == additive ]] || args=()
             fi
+          else
+            echo "::error::unexpected ref: $REF" >&2
+            exit 1
           fi
           echo "ran=1" >>"$GITHUB_OUTPUT"
           exec nix develop --command just api-diff "${args[@]}"
 
       # A cut's report can outgrow the job summary, which then points here. A
-      # `main` group keeps it only when the diff fails; its summary has the rest.
+      # `main` group or candidate keeps it only when the diff fails; its summary
+      # has the rest.
       - name: Keep the API diff report
-        if: ${{ !cancelled() && steps.api-diff.outputs.ran && (github.event.merge_group.base_ref == 'refs/heads/release' || steps.api-diff.outcome == 'failure') }}
+        if: ${{ !cancelled() && steps.api-diff.outputs.ran && ((github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/release') || steps.api-diff.outcome == 'failure') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: api-diff

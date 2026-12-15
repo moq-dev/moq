@@ -1,40 +1,43 @@
 name: Queue
 
-# GitHub's merge queue tests each picked PR on top of its base, `main` or
-# `release`, one at a time, on moq-dev's self-hosted `public` runners, and merges exactly
-# the tree it tested. When the queue drops a PR, kixel-ai/quest's queue watcher
-# for that base runs the land fixer and re-enqueues it
+# GitHub's merge queue and Kixel Queue test each picked PR on top of its base,
+# `main` or `release`, on moq-dev's self-hosted `public` runners, and land
+# exactly the tree they tested. When a queue drops a PR, kixel-ai/quest's queue
+# watcher for that base runs the land fixer and re-enqueues it
 # (https://github.com/moq-dev/moq/blob/17a81d6c64/quest/m0/ci/land.md).
 #
 # Both branches' rulesets require the `Merge queue / CI` context. The NVIDIA
 # check for main is `NVIDIA gate / Tests`. On a pull request, queue-pr.yml reports the
-# contexts as skipped; only the merge group runs code. The
+# contexts as skipped; only the merge group or candidate push runs code. The
 # rust-cache action admits a self-hosted run only under this workflow's name.
 on:
   merge_group:
     types: [checks_requested]
+  # The active `Queue candidate` ruleset (29382967) restricts writes to
+  # `refs/heads/quest-queue/main/candidate` to `moq-bot` and repository admins.
+  push:
+    branches: [quest-queue/main/candidate]
 
 permissions:
   contents: read
 
-# No concurrency group: each merge group has its own ref, so its run never has
-# another to replace, and cancelling one would report `Merge queue / CI`
-# cancelled.
+# No concurrency group: each merge group or candidate has its own ref/commit,
+# and cancelling one would report `Merge queue / CI` cancelled.
 
 jobs:
   # The build, whose `Merge queue / CI` context both rulesets require, runs in
   # queue-build.yml so the `public` runner group can admit that workflow by name; see that
   # file. No job here needs a GitHub-hosted runner, so landing never waits on
-  # one. It calls main's copy, not the merge group's, since the group admits
-  # that workflow only at refs/heads/main: a PR's edit to queue-build.yml runs
-  # only after it lands.
+  # one. It calls main's copy, not the merge group's or candidate's, since the
+  # group admits that workflow only at refs/heads/main: a PR's edit to
+  # queue-build.yml runs only after it lands.
   build:
     name: Merge queue
     uses: moq-dev/moq/.github/workflows/queue-build.yml@main # zizmor: ignore[unpinned-uses] this repository's own main, the only ref the `public` runner group admits for this repository's queue-build.yml
   nvidia:
     name: NVIDIA gate
     needs: build
-    if: github.event.merge_group.base_ref == 'refs/heads/main'
+    if: (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main') || (github.event_name == 'push' && !github.event.deleted && github.ref == 'refs/heads/quest-queue/main/candidate')
     uses: moq-dev/moq/.github/workflows/queue-nvidia.yml@main # zizmor: ignore[unpinned-uses] the public-nvidia runner group admits only this workflow on main
     with:
       # Before queue-build.yml reports its scope, the full suite runs on main.

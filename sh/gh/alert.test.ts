@@ -49,7 +49,7 @@ test("cron workflows only alert on scheduled failures", async () => {
 });
 
 test("ordinary CI never subscribes to Discord alerts", () => {
-	for (const name of ["Check", "Platform", "Quest"]) {
+	for (const name of ["Check", "Platform", "Quest", "Queue"]) {
 		expect(watched).not.toContain(name);
 	}
 });
@@ -64,6 +64,13 @@ test("alert coverage excludes CI-only workflows and retains release and nightly 
 			alert: { name: "Alert", on: { workflow_run: { workflows: ["Release", "Nightly"] } } },
 			check: { name: "Check", on: { pull_request: null } },
 			quest: { name: "Quest", on: { push: { branches: ["quest/**"] } } },
+			queue: {
+				name: "Queue",
+				on: {
+					merge_group: { types: ["checks_requested"] },
+					push: { branches: ["quest-queue/main/candidate"] },
+				},
+			},
 			platform: { name: "Platform", on: { push: { branches: ["release"] } } },
 			release: { name: "Release", on: { pull_request: null, push: null } },
 			nightly: { name: "Nightly", on: "schedule" },

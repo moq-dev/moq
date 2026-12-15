@@ -9,15 +9,28 @@ inputs:
 runs:
   using: composite
   steps:
-    # Only the merge queue, on `main` or `release`, builds on the self-hosted
-    # runner: a maintainer picked each group's PR, so nothing unreviewed writes
-    # its persistent caches.
+    # Only the merge queue, on `main` or `release`, or Kixel Queue's `main`
+    # candidate builds on the self-hosted runner: a maintainer picked each PR,
+    # so nothing unreviewed writes its persistent caches.
     - name: Require the merge queue on self-hosted runners
-      if: runner.environment == 'self-hosted' && !(github.workflow == 'Queue' && github.event_name == 'merge_group' && (startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/release/')))
+      if: runner.environment == 'self-hosted' && !(github.workflow == 'Queue' && ((github.event_name == 'merge_group' && (startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/release/'))) || (github.event_name == 'push' && github.ref == 'refs/heads/quest-queue/main/candidate')))
       shell: bash
       run: |
-        echo "::error::Persistent self-hosted caches require Queue on the merge queue." >&2
+        echo "::error::Persistent self-hosted caches require Queue on the merge queue or main candidate." >&2
         exit 1
+
+    # Actions expressions compare strings case-insensitively, so enforce the
+    # exact protected candidate ref before touching persistent caches.
+    - name: Require exact candidate ref on self-hosted runners
+      if: runner.environment == 'self-hosted' && github.event_name == 'push'
+      shell: bash
+      env:
+        REF: ${{ github.ref }}
+      run: |
+        if [[ "$REF" != 'refs/heads/quest-queue/main/candidate' ]]; then
+          echo "::error::Persistent self-hosted caches require exact refs/heads/quest-queue/main/candidate, got $REF." >&2
+          exit 1
+        fi
 
     # Linux self-hosted runners export MBX_REMOTE_URL, MBX_REMOTE_NAMESPACE,
     # and MBX_REMOTE_TOKEN_FILE from their unit (kixel-ai/dotfiles' ci-slot/),
