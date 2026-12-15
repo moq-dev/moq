@@ -115,10 +115,9 @@ on either: its tracks end when its session does.
 `kEnd`, like the audio and video decoders. Match the variant before taking its frame, and read
 past `kUnknown`, a kind this build cannot name yet that carries no media. Session phases, announce
 events, and JSON window events carry a `kUnknown` case for the same reason.
-A decoder reads everything the track still holds unless a live player sets `start` to
-`moq::DecodeStart::kLatest` in its decoder output, which joins at the group covering the live
-edge less the playout delay (plus an audio track's warmup), as far back as the max delay and the
-track's max age keep groups, and skips the older cached backlog.
+Decoders default to `moq::DecodeStart::kOldest`, which reaches back as far as the maximum delay (zero by default) plus any audio warmup allows.
+Set `output.delay = moq::Delay{}` in the decoder output to decode every cached group.
+Live players use `output.start = moq::DecodeStart::kLatest` to join at the playout delay plus any audio warmup, subject to the same limits.
 A gap breaks continuity. An encoder end is not stream EOF: following frames before its
 endpoint are the old encoder's drain; the first at or past it starts fresh. For arrival-order reads, decode each group
 from `TrackConsumer::recv_group` with `moq::MediaGroupConsumer::init(group, rendition)` (the catalog rendition);

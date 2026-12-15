@@ -986,8 +986,7 @@ pub struct MoqVideoDecoderOutput {
 	/// How far behind the live edge to play: where a cold join starts and when a
 	/// stalled group is skipped. Same knob as
 	/// [`MoqAudioDecoderOutput::delay`](crate::audio::MoqAudioDecoderOutput::delay).
-	/// `None` keeps the moq-mux default of zero for both (start at the newest group,
-	/// skip aggressively).
+	/// `None` leaves `min` unset and sets `max` to zero.
 	#[uniffi(default = None)]
 	pub delay: Option<crate::consumer::MoqDelay>,
 	/// Keep each frame in the surface its decoder produced, for
@@ -1001,8 +1000,8 @@ pub struct MoqVideoDecoderOutput {
 	/// [`MoqError::Unsupported`].
 	#[uniffi(default = false)]
 	pub surface: bool,
-	/// Where to start on a track that already holds groups, or `None` for the oldest. Same
-	/// knob as [`MoqAudioDecoderOutput::start`](crate::audio::MoqAudioDecoderOutput::start).
+	/// `None` selects `Oldest`, reaching back by `delay.max`.
+	/// To decode every cached group, pass a delay with both `min` and `max` unset.
 	#[uniffi(default = None)]
 	pub start: Option<crate::media::MoqDecodeStart>,
 	/// Which decoder to use. `None` prefers a platform hardware decoder, falling

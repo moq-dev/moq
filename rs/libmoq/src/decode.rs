@@ -28,8 +28,9 @@ pub enum moq_decode_read_kind {
 #[expect(non_camel_case_types, reason = "C ABI type names match moq.h")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum moq_decode_start {
-	/// The oldest group the track still holds, decoding everything cached. What a recorder,
-	/// an export, or anything reading a finished track wants.
+	/// Reach back by the maximum delay (zero by default) plus any audio warmup.
+	/// Set `delay.max_unlimited = true` and leave `delay.min_stated` false
+	/// to decode every cached group.
 	MOQ_DECODE_START_OLDEST = 0,
 	/// The group covering the live edge less the playout delay (and an audio track's warmup),
 	/// as far back as the max delay and the track's max age keep groups, skipping the older

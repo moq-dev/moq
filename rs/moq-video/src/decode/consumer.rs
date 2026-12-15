@@ -62,19 +62,14 @@ pub enum Read {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Start {
-	/// The oldest group the track still holds, decoding everything cached.
-	///
-	/// What a recorder, an export, or anything reading a complete track wants,
-	/// and the default because dropping media a caller has not asked to drop is
-	/// the worse mistake.
+	/// Start as far back as [`Delay::max`] allows. The default zero starts at the newest group.
+	/// To decode every cached group, leave [`Delay::min`] unset and set [`Delay::max`] to `None`.
 	#[default]
 	Oldest,
 	/// The group covering the live edge less the playout delay, skipping the older cached
 	/// groups.
 	///
-	/// What a live player wants. Without it a rebuilt decoder walks the whole
-	/// backlog at decode speed before reaching live media, which a viewer sees
-	/// as playback jumping backwards and then sprinting to catch up. Opening
+	/// A live player avoids replaying the older backlog when rebuilding its decoder. Opening
 	/// waits for the track's live edge, or its end.
 	Latest,
 }
@@ -120,7 +115,7 @@ impl Default for Options {
 }
 
 impl Options {
-	/// Defaults: a default [`Config`], hang's video priority, every cached group, real-time latency.
+	/// Defaults: a default [`Config`], hang's video priority, [`Start::Oldest`] with a zero maximum delay.
 	pub fn new() -> Self {
 		Self::default()
 	}

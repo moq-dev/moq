@@ -158,9 +158,9 @@ pub struct moq_audio_decoder_output {
 	/// join reaches back by the estimate's cold start plus the warmup, and skips
 	/// aggressively (the moq-mux default).
 	pub delay: crate::api::moq_delay,
-	/// `moq_decode_start` discriminant: where to start on a track that already
-	/// holds groups. 0 = the oldest, decoding everything cached; a live player
-	/// sets `MOQ_DECODE_START_LATEST`.
+	/// Zero selects `MOQ_DECODE_START_OLDEST`, reaching back by `delay.max_us` plus audio warmup.
+	/// To decode every cached group, set `delay.max_unlimited = true` and leave
+	/// `delay.min_stated` false. Live players use `MOQ_DECODE_START_LATEST`.
 	pub start: u32,
 	/// Hold exactly `delay.min_us` as the playout delay. False measures it from arrival
 	/// timing, never below `delay.min_us`, and reports it in each read's `delay_us`.

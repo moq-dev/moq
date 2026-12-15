@@ -198,9 +198,9 @@ pub struct moq_video_decoder_output {
 	pub width: u32,
 	/// Target height in pixels. 0 with `width` 0 means the native size.
 	pub height: u32,
-	/// `moq_decode_start` discriminant: where to start on a track that already
-	/// holds groups. 0 = the oldest, decoding everything cached; a live player
-	/// sets `MOQ_DECODE_START_LATEST`.
+	/// Zero selects `MOQ_DECODE_START_OLDEST`, reaching back by `delay.max_us`.
+	/// To decode every cached group, set `delay.max_unlimited = true` and leave
+	/// `delay.min_stated` false. Live players use `MOQ_DECODE_START_LATEST`.
 	pub start: u32,
 	/// Decode to the platform's own surface and hand it out as each frame's `surface`,
 	/// skipping the CPU conversion: `format`, `width`, and `height` are then ignored and

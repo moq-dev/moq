@@ -38,7 +38,9 @@ pub struct MoqDelay {
 	/// How far a non-latest group may fall behind the live edge before it is skipped, and how
 	/// far newer media may run past a missing group before it is given up, or null for no
 	/// subscriber limit, leaving the publisher's max age alone to bound it. `0` skips immediately;
-	/// a larger value tolerates that much reordering. It bounds lateness only, never the start.
+	/// a larger value tolerates that much reordering. With no range start and no `min`,
+	/// the subscription starts this far behind live, or at the oldest cached group if `max`
+	/// is also null.
 	///
 	/// Each live join carries it as its [`Start::Live`](moq_net::track::Start::Live) `max`, and
 	/// any local buffering, such as [`MoqMediaTrackConsumer`]'s jitter buffer, applies it too. A

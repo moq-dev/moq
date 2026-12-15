@@ -244,15 +244,16 @@ pub struct MoqAudioDecoderOutput {
 	/// beyond the track's max age is refused. `max` is the congestion-control
 	/// knob of [`MoqSubscription::delay`](crate::consumer::MoqSubscription::delay):
 	/// a stalled group more than this far behind a newer one is skipped, with no
-	/// buffering added. `None` keeps the moq-mux default of zero for both.
+	/// buffering added. `None` leaves `min` unset and sets `max` to zero.
 	#[uniffi(default = None)]
 	pub delay: Option<crate::consumer::MoqDelay>,
 	/// Measure the playout delay from arrival timing, never below `delay.min`.
 	/// `false` holds exactly `delay.min`.
 	#[uniffi(default = true)]
 	pub estimate: bool,
-	/// Where to start on a track that already holds groups, or `None` for the oldest. A live
-	/// player picks [`Latest`](crate::media::MoqDecodeStart::Latest), which skips the backlog
+	/// `None` selects `Oldest`, reaching back by `delay.max` plus audio warmup.
+	/// To decode every cached group, pass a delay with both `min` and `max` unset.
+	/// A live player picks [`Latest`](crate::media::MoqDecodeStart::Latest), which skips the backlog
 	/// but reaches back by the playout delay plus the warmup, as far as the max delay and the
 	/// track's max age keep groups, so a player switching renditions trims at the last media it
 	/// played.

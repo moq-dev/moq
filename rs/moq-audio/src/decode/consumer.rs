@@ -66,7 +66,8 @@ pub enum Read {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Start {
-	/// Decode every cached group.
+	/// Start as far back as [`Delay::max`] (zero by default) plus the track's warmup allows.
+	/// To decode every cached group, leave [`Delay::min`] unset and set [`Delay::max`] to `None`.
 	#[default]
 	Oldest,
 	/// Start at the group covering the live edge less the playout delay and the catalog's
@@ -127,8 +128,8 @@ pub struct Options {
 	/// playhead, reported by [`Consumer::delay`], and where a cold join starts. With
 	/// [`estimate`](Self::estimate) it is a floor under the measured delay instead. A
 	/// [`Start::Latest`] subscription states whichever delay the player holds as its min,
-	/// following the estimate; a [`Start::Oldest`] one states none, reaching back to the oldest
-	/// group.
+	/// following the estimate; a [`Start::Oldest`] one states none, reaching back by [`Delay::max`]
+	/// plus the track's warmup.
 	/// A `min` beyond the track's max age is refused. [`Delay::max`] is how far a group may fall
 	/// behind the live edge before the subscription skips it, and how long a missing group is
 	/// waited for; it adds no buffering.

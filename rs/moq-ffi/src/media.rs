@@ -25,8 +25,9 @@ pub struct MoqDimensions {
 /// Where an audio or video decoder starts on a track that already holds groups.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Enum)]
 pub enum MoqDecodeStart {
-	/// The oldest group the track still holds, decoding everything cached. What a recorder,
-	/// an export, or anything reading a finished track wants.
+	/// Reach back by the maximum delay (zero by default) plus any audio warmup.
+	/// Pass a delay with both `min` and `max` unset
+	/// to decode every cached group.
 	#[default]
 	Oldest,
 	/// The group covering the live edge less the playout delay (and an audio track's warmup),

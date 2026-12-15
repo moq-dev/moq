@@ -192,13 +192,7 @@ async fn live_join(estimate: bool) {
 	);
 }
 
-/// The default reads everything the track holds.
-///
-/// `Start::Latest` is a player's policy and not the API's: a recorder, an
-/// export, or a test decoding a track that was written before it subscribed
-/// wants every group, and dropping media nobody asked to drop is the worse
-/// of the two mistakes. This is the half that a live-edge default breaks,
-/// so it is pinned beside the other one.
+/// The default start reads every cached group within the configured delay budget.
 #[tokio::test]
 async fn the_default_reads_every_cached_group() {
 	let broadcast = moq_net::broadcast::Info::new().produce();
