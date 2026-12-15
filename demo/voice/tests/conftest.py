@@ -200,7 +200,8 @@ def _install_pipecat_and_runtime_stubs() -> None:
         pass
 
     class TranscriptionFrame(Frame):
-        pass
+        def __init__(self, text: str = "", user_id: str = "", timestamp: str = "", **kwargs):
+            super().__init__(text=text, user_id=user_id, timestamp=timestamp, **kwargs)
 
     class TTSAudioRawFrame(OutputAudioRawFrame):
         pass
@@ -232,6 +233,12 @@ def _install_pipecat_and_runtime_stubs() -> None:
 
     class FrameProcessor:
         def __init__(self, *args, **kwargs):
+            pass
+
+        async def process_frame(self, frame: Frame, direction: str) -> None:
+            pass
+
+        async def push_frame(self, frame: Frame, direction: str = FrameDirection.DOWNSTREAM) -> None:
             pass
 
     class STTService(FrameProcessor):
