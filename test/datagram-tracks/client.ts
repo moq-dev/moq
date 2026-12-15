@@ -1,6 +1,6 @@
 /**
  * The JavaScript peer of `just test js-peers`: publishes or reads broadcast `dg` over
- * QMux on WebSocket, which carries datagrams in order, so a delivery the test misses is a bug.
+ * QMux on WebSocket. Both peers freeze media time so scheduling delays cannot expire datagrams.
  *
  * `dg` holds a timed datagram track `audio`, an untimed datagram track `events`, and a
  * stream track also named `audio`, which a datagram track never shares a namespace with.
@@ -14,6 +14,7 @@
  * @module
  */
 import assert from "node:assert/strict";
+import { Manual } from "@moq/clock/test";
 import { Session } from "@moq/qmux";
 import * as Moq from "../../js/net/src/index.ts";
 
@@ -37,6 +38,7 @@ const EVENTS = [
 ];
 const FRAME = { millis: 5, payload: [9] };
 
+const installed = new Manual().install();
 const origin = new Moq.Origin.Producer();
 const url = new URL(address);
 const transport = new Session(url, { protocols: [protocol], versions: { [protocol]: null }, requireProtocol: true });
@@ -164,4 +166,5 @@ try {
 } finally {
 	await session.close();
 	origin.close();
+	installed.close();
 }

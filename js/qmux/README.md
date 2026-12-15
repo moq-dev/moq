@@ -41,11 +41,12 @@ throws `NotSupportedError`.
 ### Servers
 
 `Session.accept` runs the other role, over a WebSocket your server has already accepted. The host
-performs the upgrade, so it - not this library - chooses the subprotocol; `selectSubprotocol` picks
-the value to accept from what the client offered, and the session reads the wire-format version back
-off the socket.
+performs the upgrade. Pass the value `selectSubprotocol` picks to both the host and
+`Session.accept` so the session knows the wire version even if the socket omits it.
+This example uses JavaScript because Deno's socket type currently fails the
+TypeScript check against `WebSocketLike`.
 
-```ts
+```js
 import { Session, selectSubprotocol } from "@moq/qmux"
 
 Deno.serve((req) => {
@@ -56,16 +57,14 @@ Deno.serve((req) => {
 	if (!protocol) return new Response("no supported protocol", { status: 400 })
 
 	const { socket, response } = Deno.upgradeWebSocket(req, { protocol })
-	const session = Session.accept(socket)
+	const session = Session.accept(socket, { protocol })
 	handle(session) // a WebTransport, same as the client side
 	return response
 })
 ```
 
-Any already-accepted `WebSocket` works - `Deno.upgradeWebSocket`, Node's `ws`, or a
-`WebSocketStream`. The session refuses missing or unsupported subprotocols. Reject the upgrade
-when `selectSubprotocol` returns `undefined`. If your host doesn't expose the
-negotiated value on the socket, pass it explicitly as `{ protocol }`.
+You can also pass Node's `ws` or a `WebSocketStream`. Reject the upgrade
+when `selectSubprotocol` returns `undefined`.
 
 Each WebSocket message carries one QMux record, so cap the host's message size at one record where it
 allows it, and an oversized message is refused before it is buffered. With `ws`, set `maxPayload` to
@@ -115,7 +114,7 @@ await stream.writable.abort(new StreamError(26))
 try {
 	await reader.read()
 } catch (err) {
-	// err.source === "stream"
+	if (!(err instanceof StreamError)) throw err
 	console.warn("reset by peer with code", err.streamErrorCode)
 }
 ```

@@ -57,11 +57,13 @@ impl<T> Shared<T> {
 	/// Never blocks on anything but the mutex itself. Mutating through the returned
 	/// [`Mut`] wakes every parked [`poll`](Self::poll) on drop; a guard that was only
 	/// read from wakes nobody.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn lock(&self) -> Mut<'_, T> {
 		Mut::new(self.state.read())
 	}
 
 	/// Lock the value for reading only, never waking anyone.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn read(&self) -> Ref<'_, T> {
 		self.state.read()
 	}
@@ -73,7 +75,7 @@ impl<T> Shared<T> {
 	/// [`Ref`], so it can't flag the state modified and spuriously wake this poll's own
 	/// waiter. Registers `waiter` while pending; any mutation through a [`lock`](Self::lock)
 	/// guard re-polls it.
-	#[cfg_attr(feature = "sim", track_caller)]
+	#[cfg_attr(any(debug_assertions, feature = "sim"), track_caller)]
 	pub fn poll<F>(&self, waiter: &Waiter, f: F) -> Poll<Mut<'_, T>>
 	where
 		F: FnOnce(&Ref<'_, T>) -> Poll<()>,

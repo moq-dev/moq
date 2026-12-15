@@ -901,16 +901,15 @@ const browsers: Browser[] = [];
 
 // One browser per role. Chromium's default autoplay behavior varies with engagement and when the
 // graph is built, so require a gesture in this QA run. Pages in one browser share a renderer
-// scheduler, and the one that is not frontmost is throttled and reported hidden. Chromium plays to
-// its fake output clock: on the private null sink interop.sh provides for Firefox, Chromium's graph
-// barely advances.
+// scheduler, and the one that is not frontmost is throttled and reported hidden.
 async function browserFor(role: Role, args: string[] = []): Promise<Browser> {
 	const engine = role === "publisher" ? publisherEngine : playerEngine;
 	console.error(`=== launching ${engine} ${role} ===`);
+	// Chromium barely advances on the private PulseAudio sink interop.sh starts for Firefox on
+	// Linux. Elsewhere leave output at its default. Headless Playwright already passes --mute-audio.
+	const output = process.platform === "linux" ? ["--disable-audio-output"] : [];
 	const browser = await launch(
-		engine === "chromium"
-			? ["--autoplay-policy=document-user-activation-required", "--disable-audio-output", ...args]
-			: [],
+		engine === "chromium" ? ["--autoplay-policy=document-user-activation-required", ...output, ...args] : [],
 		engine,
 	);
 	browsers.push(browser);

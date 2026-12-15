@@ -146,7 +146,6 @@ export interface ConnectionProps {
  */
 export class Connection {
 	/** Tokens a connection asks for at each dial: pass one as `tokens` and answer its {@link Dials.next} dials. */
-	// fallow-ignore-next-line unused-class-member
 	static readonly Dials = DialsClass;
 
 	/** Establish a one-shot session; a supplied transport belongs here, not in the reconnect loop. */
@@ -401,15 +400,15 @@ export class Connection {
 
 	/**
 	 * Subscribe to broadcast announcements at or beneath `prefix`, spanning reconnects
-	 * and URL switches: a switch retracts everything from
-	 * the old relay's origin, then the new one's arrivals stream in.
+	 * and URL switches. For each path, a switch retracts the old relay's announcement
+	 * before reporting the new one's.
 	 */
 	announced(prefix: Path.Valid = Path.empty(), options?: Announce.Options): Announce.Consumer {
 		return list(this.routes(prefix, options));
 	}
 
 	/**
-	 * Every route change at or beneath `prefix`, spanning reconnects like {@link announced}.
+	 * Coalesced route changes at or beneath `prefix`, spanning reconnects like {@link announced}.
 	 *
 	 * @internal
 	 */
@@ -474,6 +473,7 @@ export class Connection {
 	 * once the peer refuses it, and nothing is re-checked after the answer. A set replaced before
 	 * its answer moves the wait to the new one, and a connection with no tokens answers at once.
 	 *
+	 * With {@link Connection.Dials}, every dial gets a fresh verdict even for repeated values.
 	 * An app that re-signs its credential for each dial can end the connection on a refusal by
 	 * aborting its {@link auth} handle, which makes the loop give up with that error.
 	 *

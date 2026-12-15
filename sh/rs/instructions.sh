@@ -66,7 +66,7 @@ targets=(
     "moq-mux parameter_sets" "moq-mux sync" "moq-mux ts_programs" "moq-mux ts_schedule" "moq-mux ts_video"
     "moq-net announce" "moq-net auth" "moq-net backing" "moq-net claims" "moq-net bandwidth" "moq-net canonical" "moq-net codec" "moq-net frame"
     "moq-net interests" "moq-net priority" "moq-net retirement" "moq-net schedule" "moq-net stats"
-    "moq-net prefixes" "moq-net synced" "moq-net tail" "moq-net tracks" "moq-net varint" "moq-net viewers"
+    "moq-net prefixes" "moq-net synced" "moq-net tail" "moq-net track" "moq-net tracks" "moq-net varint" "moq-net viewers"
     "kuic endpoint" "kuic receive" "kuic receive_bursts" "kuic sent_packets" "kuic streams" "kuic wire"
 )
 # The feature a package's targets need.

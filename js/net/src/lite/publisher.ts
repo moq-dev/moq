@@ -19,6 +19,7 @@ import {
 	reason,
 	StreamCode,
 	StreamError,
+	servedError,
 	TimestampMismatch,
 	toStreamCode,
 	unauthorized,
@@ -63,7 +64,7 @@ import { AnnounceStream } from "./announce_stream.ts";
 import { Answer } from "./answer.ts";
 import { Datagram as DatagramMessage, type Datagrams, DatagramsInfo, DatagramsUpdate } from "./datagram.ts";
 import { DatagramEnd } from "./datagram-end.ts";
-import { closeViolation, servedError } from "./error.ts";
+import { closeViolation } from "./error.ts";
 import { Group as GroupMessage } from "./group.ts";
 import { Probe, probeBitrate } from "./probe.ts";
 import {
@@ -1569,7 +1570,6 @@ export class Publisher {
 						update,
 						stopping.size > 0 ? positionStops([...requested.values()]) : new Map(),
 					);
-					// Refused before the model moves, as one SUBSCRIBE asking for nothing is.
 					Object.assign(update, spanBetween(this.version, requested.start(), requested.end()));
 					const add = [...replaced, ...added].map(([id, range]) => [id, requestedRange(range)] as const);
 					// A placed join or exact-group Position range stays placed where it was.
@@ -2998,7 +2998,7 @@ export class Publisher {
 			await updates;
 		} catch (err) {
 			// Only the update reader's own errors close the session, above; the track's end here.
-			stream.abort(error(err));
+			stream.abort(servedError(error(err)));
 		} finally {
 			track?.close();
 			watch.dispose();

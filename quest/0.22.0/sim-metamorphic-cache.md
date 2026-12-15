@@ -2,7 +2,7 @@
 
 ## Goal
 
-Prove by differential randomized simulation that `moq-net`'s relay caching obeys the `AGENTS.md` cache rule: a warm relay never serves a group past `max_age` from its arrival at the relay, never invents content, skips, or ends, and otherwise answers as a cold relay does. The arrival deadline covers only groups the relay cannot judge otherwise: a finished group, whole or not, with no live feed past it and no known successor. A live feed or successor judges `max_age` against the publisher's edge instead, so a live-fed relay may serve its current group from cache however long it has held it. Instrument key `moq-net`/`moq-relay`/`kuic` recovery branches using [sim-assertions](/quest/0.22.0/sim-assertions.md)' `sim_sometimes!` macros so sweeps fail if a declared edge case or recovery path stops firing.
+Prove by differential randomized simulation that `moq-net`'s relay caching obeys the `AGENTS.md` cache rule: a warm relay never serves a group past `max_age` from its arrival at the relay, never invents content, skips, or ends, and otherwise answers as a cold relay does. The arrival deadline covers only groups the relay cannot judge otherwise: a finished group, whole or not, with no live feed past it and no known successor. A live feed or successor judges `max_age` against the publisher's edge instead, so a live-fed relay may serve its current group from cache however long it has held it. Instrument key `moq-net`/`moq-relay`/`kuic` recovery branches using `kio::sim_sometimes!` so sweeps fail if a declared edge case or recovery path stops firing.
 
 Non-goals: replacing exhaustive `kla` state-machine proofs ([formal-invariants](/quest/0.22.0/formal-invariants/README.md)), altering production wire behavior, adding persistent `.patch` mutation files for the sim oracle, or running `sim_sometimes!` overhead in release builds.
 
@@ -16,12 +16,12 @@ Decided 2026-12-04 (maintainer, `/quest-plan` on proving MoQ works):
 
 Decided 2026-12-12 (maintainer, `/quest-plan` on prioritizing verification):
 
-- ✅ Split the `kio::clock::sim` assertion/reachability macros into [sim-assertions](/quest/0.22.0/sim-assertions.md) and gate this quest on [sim-assertions](/quest/0.22.0/sim-assertions.md) and [sim-adversarial-sweep](/quest/0.22.0/sim-adversarial-sweep.md) (clearing live sim-scheduler findings first) (rejected: keeping macros bundled here; starting the cache oracle ahead of `sim-adversarial-sweep`).
+- ✅ Split the `kio::clock::sim` assertion/reachability macros into sim-assertions and gate this quest on sim-assertions and [sim-adversarial-sweep](/quest/0.22.0/sim-adversarial-sweep.md) (clearing live sim-scheduler findings first) (rejected: keeping macros bundled here; starting the cache oracle ahead of `sim-adversarial-sweep`).
 - ✅ Tiered broken-variant sensitivity: verify the oracle catches a scratch broken cache variant before trusting it, then rely continuously on `sim_sometimes!` reachability rather than maintaining persistent `.patch` mutations for the sim oracle (rejected: persistent `.patch` mutations for every sim oracle).
 
 Implementation steps:
 
-- Instrument key existing `moq-net` / `moq-relay` / `kuic` simulation recovery branches (backfill from cache vs upstream fetch, route switch mid-group, eviction under pressure, `SUBSCRIBE_SKIP`/`SUBSCRIBE_OLD`/`SUBSCRIBE_DROP`, `GOAWAY` drain handover) with `sim_sometimes!` from [sim-assertions](/quest/0.22.0/sim-assertions.md) so the sweep proves those paths are actually exercised.
+- Instrument key existing `moq-net` / `moq-relay` / `kuic` simulation recovery branches (backfill from cache vs upstream fetch, route switch mid-group, eviction under pressure, `SUBSCRIBE_SKIP`/`SUBSCRIBE_OLD`/`SUBSCRIBE_DROP`, `GOAWAY` drain handover) with `kio::sim_sometimes!` so the sweep proves those paths are actually exercised.
 - Build a metamorphic differential test harness in `rs/moq-net` (and/or `rs/moq-relay`) using `proptest` + `kio::clock::sim`:
   - Generate random action scripts covering publish/group/frame creation, bounded `FETCH`, explicit range subscriptions, live-tail subscriptions with varied priority/order/max-age/ranges, live range updates, `SUBSCRIBE_DROP`/`SKIP`/`OLD`, `track::finish`, and publisher/subscriber aborts.
   - **Exact-equivalence oracle (stable, non-deadline, sufficient-capacity requests)**: on uninterrupted runs (no relay kills/restarts, no mid-read aborts, requests without subscriber `Max Age` or live-edge expiry deadlines, i.e., bounded `FETCH` and explicit range subscriptions that settle before end-of-script) where the requested history remains available at the publisher throughout both reads (no finite `Publisher Max Age` expiry per `drafts/draft-lcurley-moq-lite.md`) and both runs have enough cache/pool capacity to serve the requested range without capacity-pressure drops, run the exact same script and relay topology (`publisher -> 1..3 relays -> subscriber`) twice varying **only** relay cache state (warm pre-populated cache vs cold/disabled cache, plus evictions outside the active capacity bound). Wait for both runs to settle, then assert exact observational equivalence: identical completed group and frame sets, identical payload bytes per identity, strict frame order within each group (allowing lawful out-of-order group arrival across separate group streams per `drafts/draft-lcurley-moq-lite.md`), and identical terminal state. On this same uninterrupted non-deadline sufficient-capacity class, also compare direct `publisher -> subscriber` against `publisher -> 1..3 relays -> subscriber` to verify relaying itself adds no semantic divergence.
@@ -34,7 +34,6 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Add sim_always! and sim_sometimes! assertions with Replay aggregation to kio](/quest/0.22.0/sim-assertions.md) - provides the reachability macros and cross-process `Replay` aggregation used here
 - [moq's sim suites run under adversarial schedules](/quest/0.22.0/sim-adversarial-sweep.md) - clears live `KIO_SIM_PROBE=1` and `KIO_SIM_SCHEDULE=random` failures and establishes the shared Nightly sim sweep
 
 ## Related

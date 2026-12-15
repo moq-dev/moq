@@ -449,7 +449,7 @@ export async function establish({ url, ...props }: ConnectProps, reached?: Reach
 			const [connection, dial] = connected;
 			if (props.consume) forwardAnnounced(connection, props.consume);
 			// Before the caller sees the session, so its first requests wait on these answers.
-			hold(connection, dial, tokens);
+			hold(connection, dial, tokens, signed);
 			return connection;
 		}
 

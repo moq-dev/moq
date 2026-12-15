@@ -37,7 +37,7 @@
 //! from another thread lands at a moment no seed replays, so it fails the run.
 
 use std::{
-	cell::{Cell, RefCell},
+	cell::{Cell, OnceCell, RefCell},
 	collections::{BTreeMap, BTreeSet, VecDeque},
 	future::{Future, IntoFuture},
 	panic::Location,
@@ -54,9 +54,11 @@ use std::{
 use futures::FutureExt;
 use rand::SeedableRng;
 
+mod assertions;
 mod replay;
 mod schedule;
 
+pub use assertions::{Assertions, fail, hit};
 use replay::Trace;
 pub use replay::{Replay, getrandom, replayable};
 use schedule::{Config, Priority, Scheduler};
@@ -122,6 +124,8 @@ struct Runtime {
 	next: Cell<usize>,
 	/// The tasks woken since they last ran, in wake order.
 	ready: Arc<Ready>,
+	/// The first invariant violation, even if its task catches the panic.
+	failure: OnceCell<String>,
 	schedule: RefCell<Scheduler>,
 	/// Each live task's priority, under `pct`.
 	priorities: RefCell<BTreeMap<usize, Priority>>,
@@ -148,6 +152,7 @@ impl Runtime {
 				foreign: AtomicBool::new(false),
 				trace,
 			}),
+			failure: OnceCell::new(),
 			schedule: RefCell::new(Scheduler::new(config.policy, seed)),
 			priorities: RefCell::default(),
 			probe: config.probe,
@@ -165,7 +170,15 @@ impl Runtime {
 		runtime
 	}
 
+	fn check(&self) {
+		if let Some(failure) = self.failure.get() {
+			panic!("{failure}");
+		}
+		self.ready.check();
+	}
+
 	fn exit(&self, enter: Enter) {
+		self.check();
 		drop(enter);
 		// Timers and idle waiters may hold wakers into the dropped tasks.
 		self.queues.borrow_mut().clear();
@@ -433,7 +446,7 @@ impl Drop for Enter {
 /// armed and none awaits [`idle`], which is a deadlock. Also when one root poll
 /// exceeds the ready kio poll limit, a detached task panics, `KIO_SIM_SEED` is
 /// not a `u64`, or `KIO_SIM_SCHEDULE` or `KIO_SIM_PROBE` is malformed, and on a lost
-/// wakeup while probing.
+/// wakeup while probing or a failed [`sim_always!`](crate::sim_always) even if caught.
 #[track_caller]
 pub fn run<F: IntoFuture>(future: F) -> F::Output {
 	let seed = seed_from_env();
@@ -560,7 +573,7 @@ fn run_inner(runtime: &Runtime, future: Pin<&mut dyn Future<Output = ()>>, locat
 		// Already queued: a spawn wakes its task where it happens in the spawner's poll.
 		spawned.extend(runtime.spawned.take());
 
-		runtime.ready.check();
+		runtime.check();
 		let picked = {
 			let mut ready = runtime.ready.queue.lock().unwrap();
 			loop {
@@ -599,8 +612,7 @@ fn run_inner(runtime: &Runtime, future: Pin<&mut dyn Future<Output = ()>>, locat
 			let (done, woke) = root.poll(&mut spawned, id);
 			let yields = woke && YIELDED.take();
 			if done && id == ROOT {
-				// The root may have joined a thread that woke a task on its way out.
-				runtime.ready.check();
+				// Runtime::exit checks the final poll and the drop of pending tasks.
 				break;
 			}
 			if done {
@@ -682,7 +694,7 @@ fn probe(runtime: &Runtime, root: &mut Root<'_>, spawned: &mut BTreeMap<usize, S
 		BLAMED.set(None);
 		runtime.ready.trace(format_args!("probe {id}"));
 		let (done, _) = root.poll(spawned, id);
-		runtime.ready.check();
+		runtime.check();
 		if !done && events() == before && BLAMED.get().is_none() {
 			continue;
 		}

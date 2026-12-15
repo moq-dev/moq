@@ -120,7 +120,7 @@ fn encode_list(properties: &crate::model::object::TrackProperties) -> Result<Vec
 	Ok(out)
 }
 
-/// Whether TRACK_PROPERTIES can carry `properties` across a hop.
+/// Whether both TRACK_PROPERTIES and the downstream IETF replies can carry `properties`.
 ///
 /// Dropping the understood properties can widen the delta that spans them, and the list
 /// shares the message with its Version, so a list that fit its moq-transport message may
@@ -130,7 +130,10 @@ pub(crate) fn fits(properties: &crate::model::object::TrackProperties) -> bool {
 	let Ok(code) = crate::coding::varint::size(code, Version::Lite07.into()) else {
 		return false;
 	};
-	encode_list(properties).is_ok_and(|list| code + list.len() <= super::message::MAX_MESSAGE_SIZE)
+	encode_list(properties).is_ok_and(|list| {
+		code + list.len() <= super::message::MAX_MESSAGE_SIZE
+			&& list.len() <= crate::ietf::properties::MAX_FORWARDED_BYTES
+	})
 }
 
 /// Decode Track Properties to the end of `r`, delta-encoded as `version` encodes them.

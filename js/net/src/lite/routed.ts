@@ -125,6 +125,8 @@ export class Routed {
 	#asked = new Map<bigint, Asked>();
 	/** The prefixes asked, indexed until #asked next changes. */
 	#askedRegions?: Regions;
+	/** Prefixes in effect on the peer's stream, changed only by ANNOUNCE_OK. */
+	#active = new Set<Path.Valid>();
 	/** Synced requests surviving the edit, indexed by path and hidden visibility. */
 	#ready = new Map<Path.Valid, boolean>();
 	#desired?: Map<Path.Valid, boolean>;
@@ -149,6 +151,8 @@ export class Routed {
 
 	// Each live claim holds one of the session's announce slots.
 	#claims: SlotMap<bigint, Live>;
+	// An unavailable claim still occupies its identity even before it enters the ranking.
+	#identities = new Map<Path.Valid, Set<Identity.Valid>>();
 	// The claims shown at each path, ranked as a reader beneath the path shows them.
 	#byPath = new Map<Path.Valid, Ranking<bigint>>();
 	#history = new AnnounceHistory();
@@ -394,6 +398,7 @@ export class Routed {
 		}
 		for (const live of this.#claims.values()) this.#session.bytes.release(live.bytes);
 		this.#claims.clear();
+		this.#identities.clear();
 		this.#byPath.clear();
 		const scopes = this.#scopes;
 		this.#scopes = new Map();
@@ -483,6 +488,11 @@ export class Routed {
 	#end(id: bigint, lost: boolean) {
 		const live = this.#claim(id);
 		this.#history.end(id);
+		if (live.path !== undefined) {
+			const identities = this.#identities.get(live.path);
+			identities?.delete(live.identity);
+			if (!identities?.size) this.#identities.delete(live.path);
+		}
 		this.#claims.delete(id);
 		this.#session.bytes.release(live.bytes);
 		const was = this.#shown(live);
@@ -533,10 +543,12 @@ export class Routed {
 		for (const [key, next] of now) {
 			const was = prev.get(key);
 			if (was && routesEqual(was, next)) continue;
-			const restart = !!was && (was.identity !== next.identity || was.epoch !== next.epoch);
-			const kind = !was ? "start" : restart ? "restart" : "update";
-			console.debug(`announced: broadcast=${path} ${kind} identity=${next.identity}`);
-			announced.append({ prefix: path, kind, route: next });
+			const event: announce.RouteEvent =
+				was && (was.identity !== next.identity || was.epoch !== next.epoch)
+					? { prefix: path, kind: "restart", route: next, old: was, lost }
+					: { prefix: path, kind: was ? "update" : "start", route: next };
+			console.debug(`announced: broadcast=${path} ${event.kind} identity=${next.identity}`);
+			announced.append(event);
 		}
 		for (const [key, was] of scoped ? [[only, prev.get(only)] as const] : prev) {
 			if (!was || now.has(key)) continue;
@@ -575,6 +587,11 @@ export class Routed {
 		}
 	}
 
+	#requested(path: Path.Valid): boolean {
+		for (const prefix of coveringPrefixes(path)) if (this.#active.has(prefix)) return true;
+		return false;
+	}
+
 	// ANNOUNCE_OK: the last edit takes effect on the peer's stream. Both ends drop every claim
 	// within a prefix it removed, and the peer tells again what an added prefix covers.
 	#ok() {
@@ -586,17 +603,19 @@ export class Routed {
 			const asked = this.#asked.get(id);
 			if (asked) {
 				this.#ready.delete(asked.path);
+				this.#active.delete(asked.path);
 				removed.push(asked.path);
 			}
 			this.#asked.delete(id);
 			this.#askedRegions = undefined;
 		}
 		// Whether a prefix in effect before the edit survives it: the peer's claims within one stay.
-		const survives = [...this.#asked.values()].some((asked) => asked.state !== "pending");
+		const survives = this.#active.size > 0;
 		for (const id of editing.add) {
 			const asked = this.#asked.get(id);
 			if (!asked) throw new Error("an added prefix");
 			asked.state = "live";
+			this.#active.add(asked.path);
 		}
 		if (removed.length > 0) {
 			for (const [id, live] of [...this.#claims]) {
@@ -645,6 +664,7 @@ export class Routed {
 				// The peer's own request is answered by the publisher half.
 				break;
 			case "start": {
+				if (!this.#active.size) throw new ProtocolViolation("claim without an acknowledged prefix");
 				// Every claim, and every change to one, arrives after the first start.
 				this.#cost ??= await this.#session.cost();
 				if (this.#closing || this.#finished) return;
@@ -652,9 +672,13 @@ export class Routed {
 				const path = this.#history.start(msg);
 				const id = this.#history.next - 1n;
 				if (path === undefined) console.warn(`refusing a claim: claim=${id} reason=path`);
-				else checkAbove(path, msg.claim.above);
-				if (path !== undefined && this.#byPath.get(path)?.carries(msg.identity))
-					throw new ProtocolViolation(`${path} claimed twice for one identity`);
+				else {
+					checkAbove(path, msg.claim.above);
+					if (!this.#requested(path))
+						throw new ProtocolViolation(`claim outside requested prefixes: ${path}`);
+					if (this.#identities.get(path)?.has(msg.identity))
+						throw new ProtocolViolation(`${path} claimed twice for one identity`);
+				}
 				const live: Live = {
 					path,
 					identity: msg.identity,
@@ -672,6 +696,11 @@ export class Routed {
 				} catch (err) {
 					this.#claims.delete(id);
 					throw err;
+				}
+				if (path !== undefined) {
+					const identities = this.#identities.get(path) ?? new Set<Identity.Valid>();
+					identities.add(msg.identity);
+					this.#identities.set(path, identities);
 				}
 				live.taken = !msg.claim.unavailable;
 				this.#serve(id, live, false, false, false);

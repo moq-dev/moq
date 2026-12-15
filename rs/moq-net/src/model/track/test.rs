@@ -8,6 +8,38 @@ mod kept;
 #[cfg(feature = "async")]
 mod ranked;
 
+#[test]
+fn authored_tracks_discard_the_upstream_properties() {
+	let broadcast = broadcast::Info::default().produce();
+	let mut info = Info::timed();
+	info.properties = Some(Arc::new(crate::model::object::TrackProperties {
+		version: crate::ietf::Version::Draft23,
+		values: Vec::new(),
+	}));
+	let upstream = broadcast.reserve_track("upstream").unwrap().stage(info).commit();
+	assert!(upstream.info().properties.is_some());
+	let edited = upstream.info().clone().with_priority(42);
+
+	// A fill may install provisional metadata before the live track is accepted.
+	let request = broadcast.reserve_track("history").unwrap();
+	let dynamic = request.requests();
+	let _fetch = request.consume().fetch_group(2, None);
+	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&kio::Waiter::noop()) else {
+		panic!("expected a fill");
+	};
+	let _group = fill.accept(2, edited.clone()).unwrap().unwrap();
+	assert!(request.state.read().info.as_ref().unwrap().properties.is_none());
+
+	for track in [
+		broadcast.create_track("new", edited.clone()).unwrap(),
+		broadcast.unique_track(".new", edited.clone()),
+		broadcast.reserve_track("reserved").unwrap().accept(edited),
+	] {
+		assert_eq!(track.info().priority, 42);
+		assert!(track.info().properties.is_none(), "{}", track.name());
+	}
+}
+
 /// Mint a track for tests with a default parent broadcast, since tracks are
 /// normally born from a [`broadcast::Producer`]. `None` is an untimed track with no
 /// publisher max age.
@@ -383,6 +415,19 @@ async fn arriving_head(producer: &Producer) -> (group::Producer, group::Producer
 	head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(b"snapshot")))
 		.unwrap();
 	(live, head)
+}
+
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_received_drop_ends_its_live_writer_while_a_fetched_head_serves() {
+	let producer = track_producer("test", Info::timed());
+	let (live, head) = arriving_head(&producer).await;
+
+	producer.drop_received(0..1, vec![live.handle()]);
+	assert!(live.handle().is_aborted());
+	assert!(!head.handle().is_aborted());
+	head.finish().unwrap();
+	assert_eq!(producer.subscribe(None).assert_group().start, 0);
 }
 
 /// A live copy that finished wins over a final drop for good, even while a fetched head
@@ -18850,6 +18895,63 @@ fn a_pending_lookup_keeps_its_group_from_an_overlapping_live_join() {
 	assert!(matches!(ordered.poll_next_group(&noop), Poll::Ready(Ok(Some(group))) if group.start == 5));
 }
 
+/// Even when the live join already examined the entire range, its lookup can fill a hole.
+#[test]
+#[cfg(feature = "async")]
+fn unordered_history_beside_a_live_join() {
+	let producer = track_producer("test", Info::timed());
+	let dynamic = producer.requests();
+	write_group(&producer, 10);
+	write_group(&producer, 11);
+	let edge = Range::from(Start::Live {
+		min: Some(Duration::from_secs(1)),
+		max: None,
+	});
+	let history = Range::from(Start::Time(5)).with_end(7);
+	let mut reader = producer.subscribe(Subscription::default().with_ranges([edge, history]));
+	let noop = kio::Waiter::noop();
+	assert_eq!(drain_groups(&mut reader), [11, 10]);
+	let Poll::Ready(Ok(Some(start))) = dynamic.poll_requested_fill(&noop) else {
+		panic!("the time start asks for its group");
+	};
+	assert_eq!(start.start().group, 5);
+	write_filled(start.accept(5, None), 5);
+	drop(start);
+	assert!(matches!(reader.poll_recv_group(&noop), Poll::Ready(Ok(Some(group))) if group.start == 5));
+	assert_eq!(reader.resolved_range(1).unwrap().start, 5);
+	assert!(reader.poll_recv_group(&noop).is_pending());
+}
+
+/// The pending lookup protects 2 as a possible start. Once 5 answers, only the live
+/// join covers 2, and its zero budget skips it on the very same read.
+#[test]
+#[cfg(feature = "async")]
+fn unordered_history_uses_the_answered_budget() {
+	let producer = track_producer("test", Info::timed());
+	let dynamic = producer.requests();
+	write_group(&producer, 2);
+	write_group(&producer, 11);
+	let edge = Range::from(Start::Live {
+		min: Some(Duration::from_secs(1)),
+		max: Some(Duration::ZERO),
+	});
+	let history = Range::from(Start::Time(5)).with_end(7);
+	let mut reader = producer.subscribe(
+		Subscription::default()
+			.with_ranges([edge, history])
+			.ordered(Order::Ascending),
+	);
+	let noop = kio::Waiter::noop();
+	reader.poll_place_anchors(&noop);
+	let Poll::Ready(Ok(Some(start))) = dynamic.poll_requested_fill(&noop) else {
+		panic!("the time start asks for its group");
+	};
+	assert_eq!(start.start().group, 5);
+	write_filled(start.accept(5, None), 5);
+	drop(start);
+	assert!(matches!(reader.poll_recv_group(&noop), Poll::Ready(Ok(Some(group))) if group.start == 5));
+}
+
 /// A time start on a track's own publisher holding no group yet asks its handler from 0
 /// rather than wait for a live group, while a received copy, whose upstream places the
 /// time, keeps waiting on it.
@@ -24037,6 +24139,11 @@ fn a_stale_run_from_a_hole_settles_its_part_in_a_later_range() {
 	producer.give_up(5..12, Hole::stale(budget));
 	let waiter = kio::Waiter::noop();
 	assert_eq!(reader.poll_drop(&waiter), Poll::Ready((10..12, Hole::stale(budget))));
+	assert_eq!(reader.next_settled_drop(5..10, &waiter), Poll::Ready(None));
+	assert_eq!(
+		reader.next_settled_drop(5..12, &waiter),
+		Poll::Ready(Some((10..12, Hole::stale(budget))))
+	);
 }
 
 /// A wider coverage settling a received stale run wholly below a reader's floor owes

@@ -6,6 +6,7 @@ import { accept, connect } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
 import { ProtocolViolation, StreamCode, StreamError } from "./error.ts";
 import type { Producer as GroupProducer } from "./group.ts";
+import * as Ietf from "./ietf/index.ts";
 import { hooks } from "./internal.ts";
 import * as Lite from "./lite/index.ts";
 import { createMockTransportPair } from "./mock.ts";
@@ -57,9 +58,9 @@ async function forward(
 }
 
 /** Two broadcasts, `bad` and `good`, from a lite-05 publisher through a JS forwarding hop to a viewer. */
-async function chain() {
+async function chain(protocol: string) {
 	const upstream = createMockTransportPair(Lite.ALPN_05);
-	const downstream = createMockTransportPair(Lite.ALPN_05);
+	const downstream = createMockTransportPair(protocol);
 	const source = new OriginProducer();
 	const relay = new OriginProducer();
 	const sessions = await Promise.all([
@@ -71,7 +72,7 @@ async function chain() {
 	const [, ingest, , viewer] = sessions;
 
 	const inputs: BroadcastConsumer[] = [];
-	const copies = new Map<string, Track.Producer>();
+	const copies = new Map<string, Awaited<ReturnType<typeof forward>>>();
 	// Each group the hop failed to read, in order, as it fails.
 	const failures: Promise<unknown>[] = [];
 	const waiting: ((err: unknown) => void)[] = [];
@@ -87,9 +88,9 @@ async function chain() {
 			for await (const request of claim.requested()) {
 				const input = wireOf(ingest).consume(request.path);
 				inputs.push(input);
-				const { copy, video } = await forward(input, failed);
-				copies.set(name, video);
-				request.serve(copy);
+				const forwarded = await forward(input, failed);
+				copies.set(name, forwarded);
+				request.serve(forwarded.copy);
 			}
 		})();
 		return claim;
@@ -112,6 +113,7 @@ async function chain() {
 		badReader: defined(badReader),
 		goodReader: defined(goodReader),
 		copies,
+		badRemote: defined(remotes[0]),
 		nextFailure,
 		/** The good broadcast still delivers on the downstream session. */
 		async goodFlows(key: bigint) {
@@ -138,17 +140,40 @@ function malformedTrack(err: unknown) {
 	expect((err as StreamError).code).toBe(StreamCode.MalformedTrack);
 }
 
-test("a violation on a forwarded track ends only that track downstream", async () => {
-	const c = await chain();
-	try {
-		// A group through the hop proves its copy exists.
-		c.badTrack.appendGroup({ payload: enc.encode("first"), timestamp: Timestamp.unscaled(0n) }).finish();
-		(await c.badReader.recvGroup())?.close();
+test.each([Lite.ALPN_05, Ietf.ALPN.DRAFT_23])(
+	"%s: a violation on a forwarded track ends only that track downstream",
+	async (protocol) => {
+		const c = await chain(protocol);
+		try {
+			// A group through the hop proves its copy exists.
+			c.badTrack.appendGroup({ payload: enc.encode("first"), timestamp: Timestamp.unscaled(0n) }).finish();
+			(await c.badReader.recvGroup())?.close();
 
-		// Another session's verdict on the track, as a group past its declared end gives.
-		hooks.abortTrack(defined(c.copies.get("bad")), new ProtocolViolation("upstream broke the track"));
-		malformedTrack(await c.badReader.recvGroup().catch((err: unknown) => err));
-		await c.goodFlows(0n);
+			// Another session's verdict on the track, as a group past its declared end gives.
+			hooks.abortTrack(defined(c.copies.get("bad")).video, new ProtocolViolation("upstream broke the track"));
+			malformedTrack(await c.badReader.recvGroup().catch((err: unknown) => err));
+			await c.goodFlows(0n);
+		} finally {
+			c.dispose();
+		}
+	},
+);
+
+test("lite-07: an upstream violation resets only the served datagram track", async () => {
+	const c = await chain(Lite.ALPN_07);
+	try {
+		await c.badReader.info();
+		const { copy } = defined(c.copies.get("bad"));
+		const audio = defined(copy.createDatagrams("audio"));
+		const reader = c.badRemote.datagrams("audio");
+		try {
+			await reader.info();
+			hooks.abortDatagrams(audio, new ProtocolViolation("upstream broke the datagram track"));
+			malformedTrack(await reader.recv().catch((err: unknown) => err));
+			await c.goodFlows(0n);
+		} finally {
+			reader.close();
+		}
 	} finally {
 		c.dispose();
 	}

@@ -729,6 +729,8 @@ impl kio::Task for WatchCatalog {
 
 #[cfg(test)]
 mod tests {
+	mod cursor;
+
 	use moq_net::frame::Frame;
 	/// Create a group whose first frame is `frame`, in the legacy hang framing.
 	fn create_with(track: &moq_net::track::Producer, frame: hang::container::Frame) -> moq_net::group::Producer {

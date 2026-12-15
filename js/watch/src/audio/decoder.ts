@@ -295,7 +295,14 @@ export class Decoder {
 				complete,
 			};
 		});
-		this.#track = this.sync.track({ target: playout, startup });
+		this.#track = this.sync.track({
+			target: playout,
+			startup,
+			active: () => {
+				const phase = this.#phase.peek();
+				return phase.kind === "running" ? phase.consumer : undefined;
+			},
+		});
 		this.#signals.cleanup(() => this.#track.close());
 		this.#identity = this.#signals.computed((effect) => {
 			const config = effect.get(this.source.out.config);
@@ -1005,7 +1012,7 @@ export class Decoder {
 			format,
 			delay: this.#delay,
 			warmup: Duration.millis(config.warmup ?? 0).min(DELAY_MAX),
-			predecessor: continues ? outgoing.consumer : undefined,
+			predecessor: continues ? outgoing.consumer : this.#track.predecessor(path),
 			ordered,
 		});
 		effect.cleanup(() => consumer.close());

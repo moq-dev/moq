@@ -614,7 +614,7 @@ export class Subscriber {
 		// Refuse a prefix no request can carry before any reader registers for it.
 		Path.Prefix.parse(prefix);
 		Path.encode(prefix);
-		const announced = new announce.Producer();
+		const announced = new announce.Producer(this.#routed ? options : undefined);
 		// The wire speaks announce interest by prefix, and echoes suffixes beneath it.
 		const consumer = announced.consume();
 		// The last reader leaving ends the stream, which cancels the request.
@@ -984,7 +984,7 @@ export class Subscriber {
 					advertised.set(path, { live: true, route });
 					this.#consumes.announce(path, announced, route, true);
 					console.debug(`announced: broadcast=${path} restart=true identity=${identity} epoch=${epoch}`);
-					announced.append({ prefix: path, kind: "restart", route });
+					announced.append({ prefix: path, kind: "restart", route, old: previous.route, lost: false });
 					continue;
 				}
 
@@ -2468,10 +2468,14 @@ export class Subscriber {
 						// lite-07 reads, is old.
 						const stale = "old" in resp || ("drop" in resp && !hasSkip(this.version));
 						refused ??= stale ? new StreamError(StreamCode.Old) : new NotFound(`group ${key}`);
-						// The publisher gave up the group: a stream it opened ends with this reason,
+						// A skip refuses an unopened fetch as missing, but retracts an open stream
 						// even where the browser lost its reset. One received whole stays whole.
 						target.dropped ??= refused;
-						if (target.taken) hooks.abortGroup(target.producer, refused);
+						if (target.taken)
+							hooks.abortGroup(
+								target.producer,
+								"skip" in resp ? new StreamError(StreamCode.Skip) : refused,
+							);
 					}
 				} else if ("end" in resp) {
 					if (ended) throw new ProtocolViolation("duplicate SUBSCRIBE_END");
@@ -3621,6 +3625,9 @@ export class Subscriber {
 	 * @internal
 	 */
 	async runGroup(group: GroupMessage, stream: Reader) {
+		if (group.key === RESERVED)
+			throw new StreamError(StreamCode.MalformedTrack, { message: "reserved Group Start" });
+
 		// One that beats its subscription's TRACK_INFO waits for it unread, which flow control
 		// bounds. Waiters resume in the order they arrived.
 		const entry = this.#subscribes.get(group.subscribe) ?? (await this.#pending.get(group.subscribe));

@@ -46,6 +46,7 @@ loop {
                 Ok(path) => { let _ = play.accept(moq_rtmp::Export::new(&consumer, path)).await; }
                 Err(err) => { let _ = play.reject(&err.to_string()).await; }
             },
+            _ => {} // Drop unsupported request types.
         }
     });
 }

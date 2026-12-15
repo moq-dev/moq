@@ -63,18 +63,6 @@ pub use bench::TokenBench;
 pub(crate) use tokens::{Dial, jwt, locate};
 pub use tokens::{EmptyToken, Token, TokenStatus, TokenWatch, Tokens};
 
-/// Classify malformed AUTH messages separately from transport and local failures.
-pub(crate) fn protocol_error(err: Error) -> Error {
-	match err {
-		Error::Decode(_)
-		| Error::BoundsExceeded(_)
-		| Error::WrongSize
-		| Error::UnexpectedMessage
-		| Error::UnexpectedStream => Error::ProtocolViolation,
-		err => err,
-	}
-}
-
 /// `ready!` for a `kio::Shared` poll, which yields a guard rather than a result.
 macro_rules! ready_or {
 	($e:expr) => {
@@ -160,6 +148,8 @@ struct Attached {
 	goaway: Option<std::sync::Arc<crate::goaway::Handle>>,
 	/// Every token this session presented that has not been withdrawn.
 	slots: BTreeMap<u64, Slot>,
+	/// Signed AUTH tokens belonging only to this session.
+	extras: BTreeMap<Bytes, u64>,
 	/// Tokens waiting for the driver to open their stream.
 	opening: VecDeque<u64>,
 	/// The union of every open token's grant, `None` until the peer first replies.
@@ -303,6 +293,7 @@ impl Attached {
 			closed: None,
 			goaway: None,
 			slots: BTreeMap::new(),
+			extras: BTreeMap::new(),
 			opening: VecDeque::new(),
 			union: None,
 			granted: tally::Tally::default(),
@@ -1117,6 +1108,25 @@ impl Link {
 	/// Whether the session still takes new work: open, with no GOAWAY sent or received.
 	pub(crate) fn active(&self) -> bool {
 		self.read(|link, _| link.active())
+	}
+
+	/// Queue signed extras before the driver can send a request. They never enter State::tokens.
+	#[cfg(any(feature = "async", test))]
+	pub(crate) fn signed(&self, extras: &[Token]) {
+		self.with_state(|state, id| {
+			let link = attached(&mut state.links, id);
+			for token in extras {
+				let id = state.next_id;
+				state.next_id += 1;
+				let value = Bytes::copy_from_slice(token.as_str().as_bytes());
+				if link.offer(id, &value).is_some() {
+					// A signed extra never rides a request, even on moq-transport.
+					link.slots.get_mut(&id).expect("offered").verdict =
+						Some(Err(Error::Stream(crate::StreamError::NotSupported)));
+				}
+				link.extras.insert(value, id);
+			}
+		});
 	}
 
 	/// Present a token: the session's own credential at setup, presented on this session

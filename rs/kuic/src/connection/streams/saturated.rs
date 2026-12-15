@@ -434,6 +434,7 @@ fn reset_frees_a_released_group() {
 #[test]
 fn reliable_reset_sends_its_prefix_then_frees_its_group() {
 	let mut sender = Sender::new();
+	sender.state.peer_reset_stream_at = true;
 	let group = sender.group(0);
 	let reset = sender.open(Some(&group), 0, 10_000);
 	let finished = sender.open(Some(&group), 0, 10_000);
@@ -469,6 +470,7 @@ fn reliable_reset_sends_its_prefix_then_frees_its_group() {
 #[test]
 fn stop_sending_drops_a_reliable_prefix_from_the_schedule() {
 	let mut sender = Sender::new();
+	sender.state.peer_reset_stream_at = true;
 	let group = sender.group(0);
 	let reset = sender.open(Some(&group), 0, 10_000);
 	let mut stream = sender.send(reset);

@@ -39,7 +39,7 @@ Agent's choices, for the implementer to revisit:
   one at a time, must each fail some seed within the nightly budget. Report
   which do not, since those are the drills this cannot replace. Reuse
   `test/drill/mutations` to prove sensitivity and rely on `sim_sometimes!`
-  reachability assertions from [sim-assertions](/quest/0.22.0/sim-assertions.md)
+  reachability assertions from `kio::clock::sim::Assertions`
   for continuous coverage rather than maintaining a separate persistent patch
   set for simulated schedules.
 - Build on `rs/moq-relay/tests/integration/quic_sim.rs`: a relay serves a
@@ -61,5 +61,4 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Add sim_always! and sim_sometimes! assertions with Replay aggregation to kio](/quest/0.22.0/sim-assertions.md) - proves declared fault and recovery paths fire across seeded `Replay` schedules
 - [moq's sim suites run under adversarial schedules](/quest/0.22.0/sim-adversarial-sweep.md) - clears live `kio::clock::sim` scheduler and lost-wakeup findings first

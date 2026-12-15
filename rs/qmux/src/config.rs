@@ -56,10 +56,10 @@ pub struct Config {
 	/// negotiates none: its WebSocket Ping uses this value as set, and other transports run no
 	/// idle timer on it.
 	///
-	/// A peer unheard for 3/10 of it, or for [`Limits::ping_interval`], gets a probe and counts as
-	/// stale after twice that. The record-framed drafts (QMux01+) negotiate it and probe with
-	/// `QX_PING`; QMux00 can't, so a WebSocket session there sends WebSocket Pings at that
-	/// interval and closes after this long without a frame. With neither side's timeout, no
+	/// The probe interval defaults to 3/10 of the timeout (see [`Limits::ping_interval`]).
+	/// QMux01+ sends `QX_PING` up to an eighth early and marks a silent peer stale after two
+	/// full intervals. QMux00 WebSocket sessions send WebSocket Pings at that probe
+	/// interval and close after this long without a frame. With neither side's timeout, no
 	/// configured interval, and [`rtt_interval`](Config::rtt_interval) off, nothing probes, so a server that sleeps between messages stays asleep;
 	/// behind a proxy with its own idle limit (Cloudflare's is about 100s), expect it to close a
 	/// quiet session instead.
@@ -84,7 +84,7 @@ pub struct Config {
 	pub handshake_timeout: Option<Duration>,
 
 	/// How often to send a `QX_PING` request purely to measure round-trip time, or `None`
-	/// to not measure it. Zero is refused.
+	/// to disable RTT probes. They can fire up to an eighth of the interval early. Zero is refused.
 	///
 	/// Separate from the keep-alive ping, which is activity-gated and so never fires while
 	/// an application is actively sending. Only the record-framed drafts (QMux01+) carry

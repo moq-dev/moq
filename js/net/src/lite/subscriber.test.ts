@@ -30,6 +30,7 @@ import { concat, Reader, Writer } from "../stream.ts";
 import { everyRange, withMax } from "../subscription.test-util.ts";
 import { Timestamp } from "../time.ts";
 import { type Producer, Producer as TrackProducer } from "../track.ts";
+import { RESERVED } from "../util/key.ts";
 import { LIMITS, type Limits, SEGMENT_BYTES } from "../util/limits.ts";
 import { Budget } from "../util/yield.ts";
 import {
@@ -2253,8 +2254,8 @@ test("a reset without its code ends the group", async () => {
 // the reset's code, the drop the publisher names the group in ends it as not found here, before or
 // after the reset lands; when Chromium loses the reset itself, the drop ends the stream, even one
 // whose header the drop overtook.
-test.each(["before", "after", "without", "overtaking"] as const)(
-	"a fetch whose reset lost its code ends as not found by its drop (drop %s the reset)",
+test.each(["before", "after", "without", "overtaking", "skip"] as const)(
+	"a fetch whose reset lost its code ends with the control verdict (%s)",
 	async (order) => {
 		const version = Version.DRAFT_07;
 		const { quic, streams, opened } = fakeSession();
@@ -2267,7 +2268,8 @@ test.each(["before", "after", "without", "overtaking"] as const)(
 			await request.reading;
 			await respond(request, version, [{ start: answer(version, 0n) }]);
 
-			const drop = { drop: new SubscribeDrop({ start: 0n, end: 1n }) };
+			const range = { start: 0n, end: 1n };
+			const drop = order === "skip" ? { skip: new SubscribeSkip(range) } : { drop: new SubscribeDrop(range) };
 			if (order === "overtaking") {
 				await respond(request, version, [drop]);
 				await drainReactions();
@@ -2285,11 +2287,15 @@ test.each(["before", "after", "without", "overtaking"] as const)(
 			expect((await group.readFrame())?.payload).toEqual(new Uint8Array([1]));
 
 			if (order !== "after") await respond(request, version, [drop]);
-			if (order !== "without") stream.error(new TypeError("Error in input stream"));
-			if (order !== "without") await running;
+			if (order !== "without" && order !== "skip") {
+				stream.error(new TypeError("Error in input stream"));
+				await running;
+			}
 			if (order === "after") await respond(request, version, [drop]);
 			request.inbound.close();
-			expect(await group.closed).toMatchObject({ code: StreamCode.NotFound });
+			expect(await group.closed).toMatchObject({
+				code: order === "skip" ? StreamCode.Skip : StreamCode.NotFound,
+			});
 			await running;
 		} finally {
 			subscriber.close();
@@ -2558,6 +2564,12 @@ test("a malformed lite-07 group stream ends only its group", async () => {
 		await opened(0);
 		await answerTrackInfo(streams[0], version, 1000);
 		await (await opened(1)).reading;
+
+		// A reserved Group Start fails before opening a group. The next stream still delivers.
+		const reserved = new Group({ subscribe: 0n, key: RESERVED });
+		await expect(subscriber.runGroup(reserved, await groupStream(0))).rejects.toMatchObject({
+			code: StreamCode.MalformedTrack,
+		});
 
 		const zero = new TextEncoder().encode("zero");
 		const first = handStream(version);
@@ -5535,8 +5547,6 @@ test("a lite-07 reader below the request ranks a broader claim as above its pref
 	expect(edits).toHaveLength(1);
 	const [broad, exact] = [Identity.parse("broad"), Identity.parse("exact")];
 	await send({ status: "start", suffix: x, identity: broad, claim: claimOf() });
-	await send({ status: "start", suffix: xa, identity: exact, claim: claimOf({ cost: 10n }) });
-	await settled();
 	// The broader claim shows first, one segment above the reader's prefix, until the exact one
 	// arrives, which outranks it whatever it costs.
 	expect(await narrow.announced.next()).toMatchObject({
@@ -5544,6 +5554,8 @@ test("a lite-07 reader below the request ranks a broader claim as above its pref
 		kind: "start",
 		route: { identity: broad, above: 1n },
 	});
+	await send({ status: "start", suffix: xa, identity: exact, claim: claimOf({ cost: 10n }) });
+	await settled();
 	expect(await narrow.announced.next()).toMatchObject({ prefix: xa, route: { identity: exact, above: 0n } });
 
 	narrow.announced.close();

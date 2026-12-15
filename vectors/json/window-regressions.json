@@ -1,0 +1,14 @@
+[
+	{
+		"name": "Skip a dropped checkpoint and restate the tail",
+		"config": { "ops": true, "checkpointRecords": 1 },
+		"steps": [
+			{ "edit": { "push": null }, "reset": false, "drop": false },
+			{ "edit": { "push": { "__proto__": null } }, "reset": true, "drop": true },
+			{ "edit": { "push": 2 }, "reset": false, "drop": false },
+			{ "edit": "restate", "reset": false, "drop": false },
+			{ "edit": { "pop": 2 }, "reset": false, "drop": false }
+		],
+		"join": 2
+	}
+]

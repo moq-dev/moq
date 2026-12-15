@@ -1,4 +1,4 @@
-# Scheduled CI passes on main
+# [M] Scheduled CI passes on main
 
 ## Goal
 
@@ -590,7 +590,7 @@ New children (outside m0, by the questline's routing):
 - [the sparse-poll cliff](https://github.com/moq-dev/moq/pull/10388) from [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961), bisected: `track_sparse_poll/timed/4096` from 24.6 ns to 3.5 ms. Its confirm rounds took 7 minutes and pushed `Nightly (Rust bench targets)` past its 55-minute step. Decided (maintainer): ✅ m1 (rejected: m0; m3).
 - Miri through `Prefetch`'s own module: `Tests (rs miri)` timed out, with each of `model::group::`'s 101 tests loading moq-net under Miri for about 60 seconds.
 - the supplemental benchmarks' split ([moq-dev/moq#11048](https://github.com/moq-dev/moq/pull/11048)): timed out two minutes short, a repeat of 11-25.
-- [lite-07 stream-credit fetches](/quest/0.22.0/interop-green/stream-credit-fetch.md): Interop's lite-07 cells in both browsers fetched stopped groups as `NotFound`, new since 11-30's `87254a8bf0`.
+- [lite-07 stream-credit fetches](https://github.com/moq-dev/moq/pull/11742): Interop's lite-07 cells in both browsers fetched stopped groups as `NotFound`, new since 11-30's `87254a8bf0`.
 - [kuic on a reused address](https://github.com/moq-dev/moq/pull/11517) timed out in kuic-to-kuic `handshakecorruption`. Simulation confirmed the server accepts a fresh connection ID during drain. The next seven retained self-pair runs passed.
 
 Owned elsewhere:
@@ -642,7 +642,7 @@ four crates; Drop).
   maintainer as noise).
 - `Nightly (Rust bench targets)`: moq-net's deep-history fetch budget (closed 2026-12-12 as noise in
   [moq-dev/moq#11496](https://github.com/moq-dev/moq/pull/11496): the timed write counts 1,903 instructions at
-  `8d36b4c11a` and 1,906 at `a23ea8cc17`; [counting the track target](/quest/0.22.0/ci/nightly/net-track-instructions.md)
+  `8d36b4c11a` and 1,906 at `a23ea8cc17`; counting the track target
   would have shown it).
 - `Shipping sizes`, accepted: libmoq's archives grew 5.0% to 7.1% (x86_64 Linux 15,836,944 to 16,960,400 bytes) and
   the macOS relay's 6.0% (10,442,533 to 11,073,213) because of [moq-dev/moq#10365](https://github.com/moq-dev/moq/pull/10365)
@@ -682,7 +682,7 @@ New children:
 Owned elsewhere:
 - `Nightly (OBS TSan)`: the cache probe got six B2 `503 SlowDown`s before any test ran:
   [the typed throttled verdict](/quest/0.22.0/ci/mbx-doctor-throttled.md).
-- Interop's lite-07 stream-credit cells: [stream-credit fetches](/quest/0.22.0/interop-green/stream-credit-fetch.md).
+- Interop's lite-07 stream-credit cells: [stream-credit fetches](https://github.com/moq-dev/moq/pull/11742).
 
 Dropped as a one-night failure (re-check if it repeats): `platform / macOS`'s `just swift check`, where
 uniffi-bindgen's `cargo metadata` could not resolve `static.crates.io`. Passing `--metadata-no-deps` to
@@ -728,7 +728,7 @@ Fixed in [moq-dev/moq#10742](https://github.com/moq-dev/moq/pull/10742): Interop
 left `proxy` off, so it never sent the JS reader the route it learned from the JS publisher.
 
 Owned elsewhere: Interop's lite-07 stream-credit cells, both nights:
-[stream-credit fetches](/quest/0.22.0/interop-green/stream-credit-fetch.md).
+[stream-credit fetches](https://github.com/moq-dev/moq/pull/11742).
 
 Dropped as one-night infrastructure failures (re-check if one repeats): `quic-interop / kuic and ngtcp2`, whose
 hosted runner received a shutdown signal 50 minutes into a 120-minute job after every cell it reached passed. 12-04's
@@ -757,8 +757,9 @@ New quests:
   [moq-dev/moq#11500](https://github.com/moq-dev/moq/pull/11500) traced it to the `Closest` correctness fix
   [moq-dev/moq#10735](https://github.com/moq-dev/moq/pull/10735) and deleted the quest: the cost left on `main`
   is about 1% (swole: within noise), accepted as the price of that fix.
-- `Nightly (Rust supplemental benchmarks)`: [moq-hls's included master playlist](/quest/0.22.0/hls-include-master.md),
-  all 9 `hls/include/master` cells +68.7% to +82.4%; suspect [moq-dev/moq#10737](https://github.com/moq-dev/moq/pull/10737).
+- `Nightly (Rust supplemental benchmarks)`: all 9 `hls/include/master` cells rose 68.7% to 82.4%.
+  [moq-dev/moq#11828](https://github.com/moq-dev/moq/pull/11828) restores the sibling check before
+  polling for closure, which [moq-dev/moq#10737](https://github.com/moq-dev/moq/pull/10737) moved after the poll.
   That job's `parameter_sets` comparison was unavailable because its 12-05 base still carried the PPS panic that
   [moq-dev/moq#10625](https://github.com/moq-dev/moq/pull/10625) fixed; the next base has the fix.
 
@@ -767,7 +768,7 @@ Owned elsewhere:
   gate-py-readonly quest in [moq-dev/moq#10626](https://github.com/moq-dev/moq/pull/10626), still open.
 - Interop's `relay_fill_javascript` lite-07 `evicted by the copy`: the relay-fill-js-evict quest in
   [moq-dev/moq#10626](https://github.com/moq-dev/moq/pull/10626).
-- Interop's lite-07 stream-credit cells: [stream-credit fetches](/quest/0.22.0/interop-green/stream-credit-fetch.md).
+- Interop's lite-07 stream-credit cells: [stream-credit fetches](https://github.com/moq-dev/moq/pull/11742).
 - `Nightly (Mesh replay (4 relays))` and `Tests (rs render-sw)`: the cache probe failed on B2's `503 SlowDown`
   before any test ran: [the typed throttled verdict](/quest/0.22.0/ci/mbx-doctor-throttled.md).
 

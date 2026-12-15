@@ -625,7 +625,7 @@ async fn relay_passthrough_via(
 	let broadcast = origin.route("room", crate::origin::RouteOptions::default()).unwrap();
 	let track = broadcast
 		.broadcast()
-		.create_track(
+		.received_track(
 			"video",
 			accepted_info(
 				&ietf::Properties {

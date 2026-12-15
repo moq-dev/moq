@@ -4,7 +4,7 @@
 
 Every unverified implicit invariant in `rs/kuic` and `rs/kongest` (outside QMux, owned by [qmux-consolidation/verify](/quest/m4/qmux-consolidation/verify.md)) is systematically extracted and either proved at code level (`kla`, Verus, or Kani) or refuted with a concrete counterexample (fixed inline when small and non-breaking, or filed as a reproducible fix quest), and `rs/moq-net/verify/credit/ReceiveCredit.tla` is retired in favor of a pure `kla` check on the real receive-credit code.
 
-Boundaries and non-goals: QMux liveness/flush/reset proofs live in [qmux-consolidation/verify](/quest/m4/qmux-consolidation/verify.md); send-credit pure machine lives in [send-credit-machine](/quest/0.22.0/send-credit-machine.md); varint/length codec proofs live in codec-kani (finished in [moq-dev/moq#10864](https://github.com/moq-dev/moq/pull/10864)); no new TLA+ models.
+Boundaries and non-goals: QMux liveness/flush/reset proofs live in [qmux-consolidation/verify](/quest/m4/qmux-consolidation/verify.md); send credit is checked by [the Rust machine](https://github.com/moq-dev/moq/pull/11744); varint/length codec proofs live in codec-kani (finished in [moq-dev/moq#10864](https://github.com/moq-dev/moq/pull/10864)); no new TLA+ models.
 
 ## Plan
 
@@ -29,5 +29,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [moq-net's send credit is a pure state machine checked in cargo test](/quest/0.22.0/send-credit-machine.md) - retires `SendCredit.tla` alongside `ReceiveCredit.tla`
 - [Prove QMux connection liveness, driver flush ordering, and Rust-to-JS wire conformance](/quest/m4/qmux-consolidation/verify.md) - covers QMux state machines via `kla`

@@ -4,8 +4,8 @@
  * waveform-similarity overlap-add (WSOLA) splices, whatever the content.
  */
 
-/** The most the stretch speeds up or slows down, as a fraction of real time. */
-const CAP = 0.1;
+/** The most the stretch speeds up or slows down, as a fraction of real time. @internal */
+export const CAP = 0.1;
 
 /**
  * The rate is the lag over this many milliseconds: a lag past 50 ms runs at the cap, and a smaller one
