@@ -179,6 +179,7 @@
             cargo-semver-checks
             cargo-deny
             cargo-bloat
+            cargo-fuzz
             # The workspace-hack that gives every build one feature set per dependency.
             cargo-hakari
             # The generated per-crate Nix plan is formatted before release.

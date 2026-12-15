@@ -40,9 +40,13 @@ if ! command -v cargo-fuzz >/dev/null 2>&1; then
     exit 1
 fi
 
-if ! rustup run nightly rustc --version >/dev/null 2>&1; then
-    echo "rs: the nightly toolchain is missing: rustup toolchain install nightly" >&2
-    exit 1
+if ! sysroot=$(rustup run nightly rustc --print sysroot 2>/dev/null); then
+    if command -v nix >/dev/null; then
+        sysroot=$(nix build --no-link --print-out-paths .#rust-nightly)
+    else
+        echo "rs: the nightly toolchain is missing: rustup toolchain install nightly" >&2
+        exit 1
+    fi
 fi
 
 if [[ "$action" == run ]]; then
@@ -64,7 +68,6 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 # Nix-provided cargo ahead of the rustup shim, so the `+` form is not
 # understood, and cargo-fuzz shells out to a bare `cargo` and `rustc` anyway.
 # Both have to be the nightly ones or the sanitizer flags are rejected.
-sysroot=$(rustup run nightly rustc --print sysroot)
 export PATH="$sysroot/bin:$PATH"
 
 # Nightly checks the trait solver's recursion depth while compiling the model.
