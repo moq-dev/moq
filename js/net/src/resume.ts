@@ -806,7 +806,8 @@ class Reader implements ResumeSource {
 	 * new copy, and mark the ones it replaced.
 	 */
 	sync(): void {
-		if (this.#closed) return;
+		// A terminal failure leaves the existing copies readable, but no later route can revive them.
+		if (this.#closed || this.failure) return;
 		this.#follow();
 		if (this.#ended) {
 			this.#reroute();
@@ -1025,9 +1026,12 @@ class Reader implements ResumeSource {
 			() => {},
 		);
 		void copy.sub.closed.then(async (closed) => {
+			if (closed !== null) {
+				this.#settleLoss(copy, closed);
+				return;
+			}
 			// The serving copy closing cleanly is the logical track's end, once nothing it replaced
 			// may still deliver below it.
-			if (closed !== null) return;
 			for (;;) {
 				this.sync();
 				if (this.#closed || this.#serving() !== copy || this.#conclude()) return;
@@ -1355,7 +1359,7 @@ class Reader implements ResumeSource {
 	#backfill(start: bigint, passed: bigint, raised = false): void {
 		const newest = this.#copies.at(-1);
 		const resumed = newest && resumePoint(newest);
-		if (this.#closed || this.#ended || !newest || resumed === undefined) return;
+		if (this.#closed || this.#ended || this.failure || !newest || resumed === undefined) return;
 		const end = min(passed, resumed);
 		// An ordered reader never goes back, nor does any reader past its budget.
 		if (this.#delivered.covers(start, end)) return;
@@ -1600,7 +1604,7 @@ class Reader implements ResumeSource {
 	 * serving route.
 	 */
 	#observe(copy: Copy, key: bigint): void {
-		copy.delivered = true;
+		this.deliver(copy);
 		if (copy.replaced || copy.generation !== this.#generation) return;
 		if (this.#delivering(copy)) return;
 		const bound = max(this.#newest ?? -1n, key - 1n);
@@ -1740,7 +1744,7 @@ class Reader implements ResumeSource {
 				// a group, so its route did not refuse the track.
 				const peeked = this.#mayWait(copy) ? hooks.peekGroup(copy.sub, ordered, newest) : undefined;
 				if (peeked !== undefined && this.#waits(copy, peeked)) {
-					copy.delivered = true;
+					this.deliver(copy);
 					held.add(copy);
 					break;
 				}
@@ -2286,6 +2290,8 @@ class Reader implements ResumeSource {
 	 * cleanly, or with a verdict a route failure does not excuse.
 	 */
 	#end(done: (copy: Copy) => Error | null | undefined): Recv & { kind: "idle" | "done" | "error" } {
+		const failure = this.failure;
+		if (failure) return { kind: "error", error: failure };
 		const route = this.route;
 		const last = this.#copies.at(-1);
 		const serving = last?.generation === this.#generation ? last : undefined;
@@ -2322,10 +2328,7 @@ class Reader implements ResumeSource {
 			// did is subscribed afresh. A concluded route has no front left to move it, so its
 			// loss ends the read.
 			if (serving && route.source === serving.source && !closing(ended)) {
-				// Unless a claim whose identity lost the path refused a copy that delivered nothing:
-				// that refusal stands, and the requester resolves the winner anew.
-				const stands = !serving.delivered && serving.source.claimLost();
-				if (!route.concluded && strands(ended, serving.source) && !stands) {
+				if (this.#strands(serving, ended)) {
 					route.strand(serving.source, serving.delivered ?? false);
 					return { kind: "idle" };
 				}
@@ -2372,6 +2375,31 @@ class Reader implements ResumeSource {
 			else this.route.refuse(failed);
 		}
 		return true;
+	}
+
+	// A claim that lost the path before delivery leaves its refusal standing. The requester
+	// resolves the winner anew instead of waiting for another route on this identity.
+	#strands(copy: Copy, failed: Error): boolean {
+		return !this.route.concluded && strands(failed, copy.source) && (copy.delivered || !copy.source.claimLost());
+	}
+
+	/** A terminal verdict survives subsequent changes to the shared route. */
+	get failure(): Error | undefined {
+		const closed = this.#shell.closed.peek();
+		return closed instanceof Error ? closed : undefined;
+	}
+
+	/** A buffered group can first deliver after its copy already failed. */
+	deliver(copy: Copy): void {
+		if (copy.delivered) return;
+		copy.delivered = true;
+		const closed = copy.sub.closed.peek();
+		if (closed instanceof Error) this.#settleLoss(copy, closed);
+	}
+
+	#settleLoss(copy: Copy, failed: Error): void {
+		// Use the cursor's verdict, including a settled end or a prior refusal.
+		if (this.#serving() === copy && this.lost(copy, failed)) this.#end(() => failed);
 	}
 
 	/**
@@ -3218,6 +3246,20 @@ class Reader implements ResumeSource {
 				if (!routeFailed(failed)) throw failed;
 				if (this.route.refusal) throw this.route.refusal;
 				if (this.route.concluded || this.lost(serving, failed)) throw failed;
+				// An unread group can still turn a carried copy's failure into a resubscription.
+				if (
+					!serving.delivered &&
+					this.route.source === serving.source &&
+					!closing(failed) &&
+					!this.#strands(serving, failed)
+				) {
+					if (
+						unroutable(failed) ||
+						!serving.source.carried ||
+						hooks.peekGroup(serving.sub, false) === undefined
+					)
+						throw failed;
+				}
 			}
 			if (!serving && this.route.concluded) throw dropped();
 			const closed = this.#shell.closed.peek();
@@ -3697,6 +3739,8 @@ class Recover implements GroupRecover {
 				if (generation === this.#generation && !this.#undelivered(failed, current)) throw failed;
 			}
 			// The copy's route failed it for good, which ends the track: no route continues the group.
+			const terminal = reader.failure;
+			if (terminal) throw terminal;
 			const lost = current.sub.closed.peek();
 			if (lost instanceof Error && reader.lost(current, lost)) throw lost;
 			// An unroutable copy waits for another route rather than asking its own again.
@@ -3809,7 +3853,7 @@ class Recover implements GroupRecover {
 				copy.lease++;
 				// A group its subscription holds is its route delivering, which a later failure of it
 				// judges as one mid-serve.
-				if (!fetched) copy.delivered = true;
+				if (!fetched) this.#reader.deliver(copy);
 				this.#release();
 				this.#copy = copy;
 				// Only a failure moves the read backwards onto a replaced copy's cache.

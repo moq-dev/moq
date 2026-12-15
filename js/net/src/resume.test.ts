@@ -3895,6 +3895,99 @@ test("a minted claim strands on unroutable and asks again once the table moves",
 	a.close();
 });
 
+for (const [kind, carried, outside] of [
+	["carried claim", true, false],
+	["minted claim", false, false],
+	["carried claim with only an out-of-range group", true, true],
+] as const) {
+	test(`finished() rejects a refusal after metadata without a cursor read (${kind})`, async () => {
+		const front = new Front();
+		const a = new BroadcastProducer();
+		const first = copy(a);
+		front.serve(a.consume(), false, true, {}, carried);
+		const sub = front.consumer.track("seq").subscribe(outside ? { ranges: [{ start: 0n, end: 10n }] } : undefined);
+		await sub.info();
+		const finished = sub.finished();
+		if (outside) first.write(20n);
+		const failure = new StreamError(StreamCode.Cancel);
+		hooks.abortTrack(first.producer, failure);
+		expect(await isPending(finished)).toBe(false);
+		await expect(finished).rejects.toBe(failure);
+
+		sub.close();
+		front.consumer.close();
+		a.close();
+	});
+}
+
+for (const carried of [false, true]) {
+	test(`a ${carried ? "carried" : "minted"} claim first delivers a buffered group after abort`, async () => {
+		const front = new Front();
+		const a = new BroadcastProducer();
+		const first = copy(a);
+		front.serve(a.consume(), false, true, {}, carried);
+		const sub = front.consumer.track("seq").subscribe({ ranges: [{ order: "ascending" }] });
+		first.write(0n);
+		const failure = new StreamError(StreamCode.Cancel);
+		hooks.abortTrack(first.producer, failure);
+		await settle();
+		const finished = sub.finished();
+		expect(await isPending(finished)).toBe(carried);
+		expect((await sub.recvGroup())?.start).toBe(0n);
+		if (carried) {
+			expect(sub.closed.peek()).toBeUndefined();
+			const again = copy(a);
+			const recv = sub.recvGroup();
+			again.write(1n);
+			again.producer.finish();
+			expect((await recv)?.start).toBe(1n);
+			await finished;
+		} else {
+			await expect(finished).rejects.toBe(failure);
+			expect(sub.closed.peek()).toBe(failure);
+		}
+		sub.close();
+		front.consumer.close();
+		a.close();
+	});
+}
+
+test("a lost minted claim settles closed while unread groups still drain", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const first = copy(a);
+	front.serve(a.consume(), false, true, {}, false);
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{ order: "ascending" }] });
+	first.write(0n);
+	expect((await sub.recvGroup())?.start).toBe(0n);
+	first.write(1n);
+	first.write(2n);
+	const failure = new StreamError(StreamCode.Cancel);
+	hooks.abortTrack(first.producer, failure);
+	await settle();
+	expect(sub.closed.peek()).toBe(failure);
+	expect((await sub.recvGroup())?.start).toBe(1n);
+
+	// A later route cannot revive the failed subscription or replace its backlog.
+	const b = new BroadcastProducer();
+	const second = copy(b);
+	front.serve(b.consume(), false, true, {}, false);
+	second.write(3n);
+	await settle();
+	const buffered = defined(await sub.recvGroup());
+	expect(buffered.start).toBe(2n);
+	expect(dec.decode((await buffered.readFrame())?.payload)).toBe("2.0");
+	const end = buffered.readFrame();
+	expect(await isPending(end)).toBe(false);
+	expect(await end).toBeUndefined();
+	await expect(sub.recvGroup()).rejects.toBe(failure);
+
+	sub.close();
+	front.consumer.close();
+	a.close();
+	b.close();
+});
+
 // A copy failing for good after it delivered ends the track for every reader of it, not only the
 // track cursor: a group still read and a completion wait settle with the failure too. That is any
 // loss under a minted claim's identity, and an unroutable one from the local broadcast. A carried
@@ -3942,8 +4035,8 @@ for (const [kind, local, carried, code] of [
 				expect(await isPending(finished)).toBe(false);
 				await expect(next).rejects.toBeInstanceOf(Error);
 				await expect(finished).rejects.toBe(failure);
-				await expect(sub.recvGroup()).rejects.toBe(failure);
 				expect(sub.closed.peek()).toBe(failure);
+				await expect(sub.recvGroup()).rejects.toBe(failure);
 			}
 
 			sub.close();

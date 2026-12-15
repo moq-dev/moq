@@ -7869,9 +7869,6 @@ export class Subscriber {
 	// A group from the routes' copies; see #resume.
 	#tryResumed(ordered: boolean, dispositions = false, admit?: bigint): Recv {
 		const resume = this.#resume as ResumeSource;
-		// A clean end leaves what the copies hold readable, as a direct reader's buffer is.
-		const closed = this.#state.closed.peek();
-		if (closed instanceof Error) return { kind: "error", error: closed };
 		for (;;) {
 			if (dispositions) {
 				// The skips any copy declared go first, as in #tryDrop: a lite publisher reads its drops here.
@@ -7895,7 +7892,11 @@ export class Subscriber {
 					}
 				}
 				this.#handOut(recv.group.start, ordered);
-			} else if (recv.kind === "done" || (recv.kind === "idle" && this.#exhausted())) {
+			} else if (recv.kind === "done" || recv.kind === "idle") {
+				// As on a direct reader, report a terminal error only after draining buffered groups.
+				const closed = this.#state.closed.peek();
+				if (closed instanceof Error) return { kind: "error", error: closed };
+				if (recv.kind === "idle" && !this.#exhausted()) return recv;
 				// The read may have let go of a copy on its way here, keeping a skip it declared: that goes
 				// out before the end, as the Rust publisher drains drops on `Recv::Finished`.
 				if (dispositions) {
