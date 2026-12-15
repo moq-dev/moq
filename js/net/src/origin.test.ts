@@ -4203,6 +4203,44 @@ test("a claim from an exact scope is not shown to a reader that passes its path 
 	origin.close();
 });
 
+// Each claim's answer is kept for its own row: of four claims from one scope, a reader is shown
+// the two whose paths it may ask for, not the two whose paths it only passes by.
+test("a listing tells claims of one exact scope apart", async () => {
+	const paths = ["room/p0/a", "room/p1/a", "room/p2/a", "room/p3/a"];
+	for (const [mine, shown] of [
+		[
+			["room/p0/a", "room/p1/a/b", "room/p2/a", "room/p3/a/b"],
+			["room/p0/a", "room/p2/a"],
+		],
+		[
+			["room/p0/a/b", "room/p1/a", "room/p2/a/b", "room/p3/a"],
+			["room/p1/a", "room/p3/a"],
+		],
+	]) {
+		const origin = new Producer();
+		const scope = origin.scopeExact(
+			Path.empty(),
+			paths.map((path) => Path.from(path)),
+		);
+		const claims = paths.map((path) => scope.claim(Path.from(path)));
+		const reader = origin.scopeExact(
+			Path.empty(),
+			mine.map((path) => Path.from(path)),
+		);
+		await settle();
+		const view = await announcedView(reader.scope(Path.empty(), Path.Prefixes.all()), Path.empty(), {
+			covering: true,
+		});
+		expect([...view.peek().keys()].sort()).toEqual(shown.map((path) => Path.from(path)));
+		expect([...(wireOf(reader.consume()).advertised.peek() ?? new Map()).keys()].sort()).toEqual(
+			shown.map((path) => Path.from(path)),
+		);
+		await view.close();
+		for (const claim of claims) claim.close();
+		origin.close();
+	}
+});
+
 // Nothing covers the root, so what lies beneath it is all a listing made then shows.
 test("a listing rooted beneath only a broadcast from an exact scope shows what lies beneath its root", async () => {
 	const origin = new Producer();

@@ -12491,6 +12491,60 @@ async fn scope_exact_claim_that_leaves_is_forgotten_by_each_listing() {
 	assert!(kept.iter().all(|&kept| kept <= 1), "{kept:?}");
 }
 
+/// A listing keeps what it worked out for each claim from an exact handle apart: of four claims
+/// from one handle, it shows a reader the two whose paths the reader may ask for, not the two
+/// whose paths it only passes by.
+#[kio::test]
+async fn scope_exact_listing_tells_claims_of_one_handle_apart() {
+	let paths = ["room/p0/a", "room/p1/a", "room/p2/a", "room/p3/a"];
+	let layouts = [
+		(
+			["room/p0/a", "room/p1/a/b", "room/p2/a", "room/p3/a/b"],
+			["room/p0/a", "room/p2/a"],
+		),
+		(
+			["room/p0/a/b", "room/p1/a", "room/p2/a/b", "room/p3/a"],
+			["room/p1/a", "room/p3/a"],
+		),
+	];
+	for ((mine, shown_to), later) in layouts.into_iter().flat_map(|layout| [(layout, false), (layout, true)]) {
+		let producer = origin(1).produce();
+		let handle = producer.scope_exact("", &exact_paths(&paths)).unwrap();
+		let reader = producer.scope_exact("", &exact_paths(&mine)).unwrap();
+		let claim = || -> Vec<_> {
+			paths
+				.iter()
+				.map(|path| handle.claim(*path, RouteOptions::default()).unwrap())
+				.collect()
+		};
+		let early = (!later).then(claim);
+		let mut routes = reader
+			.consume()
+			.scope("", &Prefixes::all())
+			.unwrap()
+			.covering()
+			.routes();
+		let _claims = early.unwrap_or_else(claim);
+		let mut shown = std::collections::BTreeSet::new();
+		// Another claim comes and goes at each claim's path, so the listing asks about it again.
+		for flap in [None].into_iter().chain(paths.map(Some)) {
+			let other = flap.map(|path| producer.claim(path, RouteOptions::default()).unwrap());
+			drop(other);
+			while let Ok(event) =
+				kio::clock::timeout(Duration::from_millis(10), kio::wait(|waiter| routes.poll_next(waiter))).await
+			{
+				let event = event.unwrap();
+				match event.kind {
+					RouteKind::End | RouteKind::Offline => shown.remove(&event.announce.prefix.to_string()),
+					_ => shown.insert(event.announce.prefix.to_string()),
+				};
+			}
+			let case = format!("reader {mine:?}, listing first {later}, flapped {flap:?}");
+			assert_eq!(shown.iter().map(String::as_str).collect::<Vec<_>>(), shown_to, "{case}");
+		}
+	}
+}
+
 /// A claim from a handle with nested exact paths, made there or a peer's, answers a request
 /// through one filing: when the broadcast that served it ends, the claim's other filings do not
 /// hand its handler the same path again. A peer's claim on an exact path still serves those
