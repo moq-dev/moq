@@ -25,7 +25,7 @@ const route = fc.record({
 }) as fc.Arbitrary<WireRoute>;
 
 type Op =
-	| { kind: "add"; prefix: number; route: WireRoute }
+	| { kind: "add"; prefix: number; exact: boolean; route: WireRoute }
 	| { kind: "reprice"; pick: number; route: WireRoute }
 	| { kind: "restart"; pick: number }
 	| { kind: "drain"; pick: number }
@@ -33,7 +33,12 @@ type Op =
 
 const op: fc.Arbitrary<Op> = fc.oneof(
 	// Mostly above the path, where full ties fall to arrival either way round.
-	fc.record({ kind: fc.constant("add" as const), prefix: fc.constantFrom(0, 1, 2, 2, 3, 3, 3), route }),
+	fc.record({
+		kind: fc.constant("add" as const),
+		prefix: fc.constantFrom(0, 1, 2, 2, 3, 3, 3),
+		exact: fc.boolean(),
+		route,
+	}),
 	fc.record({ kind: fc.constant("reprice" as const), pick: fc.nat(), route }),
 	fc.record({ kind: fc.constant("restart" as const), pick: fc.nat() }),
 	fc.record({ kind: fc.constant("drain" as const), pick: fc.nat() }),
@@ -46,12 +51,17 @@ function oracle(held: Map<number, Filing>): number | undefined {
 	for (const prefix of prefixes) {
 		const at = [...held]
 			.filter(([, filing]) => filing.prefix === prefix)
-			.sort(([, a], [, b]) => b.arrival - a.arrival);
+			.sort(
+				([, a], [, b]) =>
+					(prefix === path ? Number(!!b.exact) - Number(!!a.exact) : 0) || b.arrival - a.arrival,
+			);
 		at.forEach(([key, filing], order) => {
 			filed.push({ ...filing, order, candidate: key });
 		});
 	}
-	return bestOfTier(path, filed)?.candidate;
+	return bestOfTier(path, filed, {
+		serves: ({ candidate, prefix }) => !held.get(candidate)?.exact || prefix === path,
+	})?.candidate;
 }
 
 test("picks what a full bestOfTier pick does, and keeps identities in filing order, through arrivals, re-prices, restarts, drains, and ends", () => {
@@ -80,14 +90,26 @@ test("picks what a full bestOfTier pick does, and keeps identities in filing ord
 					case "add": {
 						const prefix = prefixes[op.prefix];
 						if (!order.includes(op.route.identity)) order.push(op.route.identity);
-						file(next++, { prefix, depth: Path.parts(prefix).length, arrival: arrival++, route: op.route });
+						const exact = op.exact && ![...held.values()].some((row) => row.prefix === prefix && row.exact);
+						file(next++, {
+							prefix,
+							depth: Path.parts(prefix).length,
+							arrival: arrival++,
+							exact,
+							route: exact ? { ...op.route, hops: [], claimed: false, above: 0n } : op.route,
+						});
 						break;
 					}
 					case "reprice":
 						if (was && key !== undefined)
 							file(key, {
 								...was,
-								route: { ...op.route, identity: was.route.identity, epoch: was.route.epoch },
+								route: {
+									...op.route,
+									identity: was.route.identity,
+									epoch: was.route.epoch,
+									...(was.exact && { hops: [], claimed: false, above: 0n }),
+								},
 							});
 						break;
 					case "restart":
@@ -132,7 +154,7 @@ test("picks what a full bestOfTier pick does, and keeps identities in filing ord
 				expect([...ranking.identities()]).toEqual(order);
 			}
 		}),
-		{ numRuns: 500 },
+		{ seed: 0x6d6f71, numRuns: 500 },
 	);
 });
 

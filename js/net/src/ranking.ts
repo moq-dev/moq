@@ -10,6 +10,8 @@ export interface Filing {
 	readonly depth: number;
 	readonly arrival: number;
 	readonly route: WireRoute;
+	/** A local broadcast serves only its filing, but shadows broader claims beneath it. */
+	readonly exact?: boolean;
 }
 
 interface Row<K> extends Filing {
@@ -31,6 +33,8 @@ function compareOwn<K>(a: Row<K>, b: Row<K>): number {
 // Beneath that filing, all claims of the identity hash alike and so do all non-claims.
 // Keep one winner of each kind, since their relative hash depends on the reader's path.
 class Copies<K> {
+	// At most one local broadcast per filing. It cannot displace a serving copy below.
+	exact?: Row<K>;
 	readonly here = new Sorted<Row<K>, Row<K>>((row) => row, compareOwn);
 	readonly claims = new Sorted<Row<K>, Row<K>>((row) => row, compareOwn);
 	// Full ties between non-claims go to the oldest beneath the filing.
@@ -46,12 +50,14 @@ class Copies<K> {
 
 	add(row: Row<K>) {
 		this.here.insert(row);
-		(row.route.claimed ? this.claims : this.others).insert(row);
+		if (row.exact) this.exact = row;
+		else (row.route.claimed ? this.claims : this.others).insert(row);
 	}
 
 	delete(row: Row<K>) {
 		this.here.delete(row);
-		(row.route.claimed ? this.claims : this.others).delete(row);
+		if (row.exact) this.exact = undefined;
+		else (row.route.claimed ? this.claims : this.others).delete(row);
 	}
 }
 
@@ -140,6 +146,16 @@ export class Ranking<K> {
 		if (!keep) this.#identities.delete(identity);
 	}
 
+	/** The current filing of a particular source. */
+	get(key: K): Filing | undefined {
+		return this.#rows.get(key);
+	}
+
+	/** All filings, including those superseded by another epoch. */
+	values(): Iterable<Filing & { readonly key: K }> {
+		return this.#rows.values();
+	}
+
 	/** The best route, as {@link bestOfTier} picks it among every route held. */
 	best(): (Filing & { readonly key: K }) | undefined {
 		return this.#sorted.first();
@@ -148,6 +164,17 @@ export class Ranking<K> {
 	/** The identities its routes carry, oldest first: by when each was filed, or last arrived anew. */
 	identities(): Iterable<Identity.Valid | undefined> {
 		return this.#identities.keys();
+	}
+
+	/** Every copy of this identity, including standbys that cannot currently win. */
+	*copies(identity: Identity.Valid): Generator<Row<K>> {
+		const own = this.#identities.get(identity);
+		if (!own) return;
+		if (!(own instanceof Copies)) yield own;
+		else {
+			const first = own.here.first();
+			if (first) yield* own.here.from(first);
+		}
 	}
 
 	/** The candidates of this identity that can win at `path`. */
@@ -164,6 +191,7 @@ export class Ranking<K> {
 			const other = own.others.first();
 			if (claim) yield claim;
 			if (other) yield other;
+			if (own.exact) yield own.exact;
 		}
 	}
 }
@@ -174,6 +202,7 @@ function rank<K>(path: Path.Valid, key: K, filing: Filing): Row<K> {
 		depth: filing.depth,
 		arrival: filing.arrival,
 		route: filing.route,
+		exact: filing.exact,
 		key,
 		specificity: filing.depth - Number(filing.route.above ?? 0n),
 		below: filing.prefix === path ? undefined : path,
@@ -233,7 +262,8 @@ export class Front<K> {
 		return this.#rows[0];
 	}
 
-	#insert(identity: Identity.Valid | undefined): void {
+	/** The best serving or shadowing claim of one pinned identity, regardless of the front. */
+	of(identity: Identity.Valid | undefined): Row<K> | undefined {
 		// Within one identity, specificity comes first, then epoch within that tier.
 		// Only the winner competes with the other identities, irrespective of epoch.
 		let best: Row<K> | undefined;
@@ -243,6 +273,11 @@ export class Front<K> {
 				if (!best || compareOwn(row, best) < 0) best = row;
 			}
 		}
+		return best;
+	}
+
+	#insert(identity: Identity.Valid | undefined): void {
+		const best = this.of(identity);
 		if (!best) return;
 		const rows = this.#rows;
 		let i = rows.length;
@@ -263,7 +298,9 @@ export class Front<K> {
 function compare<K>(a: Row<K>, b: Row<K>): number {
 	const order =
 		b.specificity - a.specificity ||
+		Number(!b.exact || b.below === undefined) - Number(!a.exact || a.below === undefined) ||
 		compareRoutes(a.route, b.route) ||
+		Number(b.below === undefined && !!b.exact) - Number(a.below === undefined && !!a.exact) ||
 		routeHops(a.route) - routeHops(b.route) ||
 		Number(b.below === undefined) - Number(a.below === undefined);
 	if (order !== 0 || a.below === undefined || b.below === undefined) return order || b.arrival - a.arrival;

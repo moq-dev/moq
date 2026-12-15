@@ -9,10 +9,19 @@ import { defined } from "./defined.test-util.ts";
 import { StreamCode, StreamError } from "./error.ts";
 import { type Cost, toHop, WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
-import { arrival, compareRoutes, hooks, mostSpecific, presented, spreadHash, superseded } from "./internal.ts";
+import {
+	arrival,
+	bestOfTier,
+	compareRoutes,
+	hooks,
+	mostSpecific,
+	presented,
+	spreadHash,
+	superseded,
+} from "./internal.ts";
 import * as Mint from "./mint.ts";
 import { SessionBroadcast, textFrame } from "./mock.ts";
-import type { Consumer, Table } from "./origin.ts";
+import type { Claim, Consumer, Table } from "./origin.ts";
 import { Producer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { readsFrom } from "./resume.test-util";
@@ -332,6 +341,22 @@ test("a superseded broadcast closes, and its subscribers keep reading", async ()
 	track.finish();
 	track.close();
 	origin.close();
+});
+
+test("claim-served requests end with the origin's close reason", async () => {
+	for (const abort of [undefined, new Error("shutdown")]) {
+		const origin = new Producer();
+		const upstream = new BroadcastProducer();
+		serve(origin, Path.from("room"), provider(upstream));
+		const request = origin.consume().request(Path.from("room/alice"));
+		await settle();
+		expect(request.active.peek()).toBeDefined();
+
+		origin.close(abort);
+		expect(request.closed.peek()).toBe(abort ?? null);
+		request.close();
+		upstream.close();
+	}
 });
 
 test("closing the origin closes every routed broadcast", async () => {
@@ -2466,7 +2491,8 @@ test("a serving session closing releases quiet origin change listeners", async (
 		for (let i = 0; i < 10; i++) {
 			const closed = new Once<null>();
 			const pending = race([wireOf(origin).changed(), closed]);
-			expect(listeners).toBe(5);
+			// Requests, the combined route table, and sessions.
+			expect(listeners).toBe(3);
 			closed.set(null);
 			expect(await pending).toBeNull();
 			expect(listeners).toBe(0);
@@ -3077,6 +3103,93 @@ test("a broadcast above a pinned request of another identity shadows nothing", a
 	broad.close();
 	origin.close();
 	await demanded.catch(() => {});
+});
+
+// Compare each incremental update with the original full pick, including both identities
+// of a restart. Keep the listings and follower open across the entire trace.
+test("received claims settle at the full pick after each arrival, change and withdrawal", async () => {
+	const pool = Path.from("pool");
+	const path = Path.from("pool/job");
+	const identities = ["a", "b", "c"].map(Identity.parse);
+	const step = fc.record({
+		slot: fc.integer({ min: 0, max: 7 }),
+		change: fc.constantFrom("price", "epoch", "identity", "drain", "end"),
+		identity: fc.constantFrom(...identities),
+		cost: fc.bigInt({ min: 0n, max: 3n }),
+	});
+	await fc.assert(
+		fc.asyncProperty(fc.array(step, { minLength: 20, maxLength: 60 }), async (steps) => {
+			const origin = new Producer();
+			const broadcast = new BroadcastProducer();
+			const scoped = origin.scope(path, Path.Prefixes.all());
+			const listing = await announcedView(origin);
+			const covering = await announcedView(scoped, undefined, { covering: true });
+			const follower = origin.follow(path);
+			const held = new Map<number, { claim: Claim; route: WireRoute; arrival: number }>();
+			const serving: Promise<void>[] = [];
+			let next = 0;
+			try {
+				for (const { slot, change, identity, cost } of steps) {
+					const item = held.get(slot);
+					if (!item) {
+						const route = WireRoute.normalize({ identity, cost, claimed: true, draining: false });
+						const claim = wireOf(origin).receive(pool, route);
+						held.set(slot, { claim, route, arrival: next++ });
+						serving.push(
+							(async () => {
+								for await (const request of claim.requested()) request.serve(broadcast);
+							})(),
+						);
+					} else if (change === "end") {
+						wireOf(item.claim).end();
+						held.delete(slot);
+					} else {
+						const old = item.route;
+						switch (change) {
+							case "price":
+								item.route = { ...old, cost };
+								break;
+							case "drain":
+								item.route = { ...old, draining: !old.draining };
+								break;
+							case "epoch":
+								item.route = { ...old, epoch: (old.epoch ?? 0n) + 1n };
+								break;
+							case "identity":
+								item.route = { ...old, identity };
+								break;
+						}
+						if (item.route.identity !== old.identity || item.route.epoch !== old.epoch)
+							item.arrival = next++;
+						wireOf(item.claim).update(item.route);
+					}
+					await settle();
+					const filed = [...held.values()]
+						.sort((a, b) => b.arrival - a.arrival)
+						.map(({ route, arrival }, order) => ({
+							prefix: pool,
+							depth: 1,
+							candidate: route,
+							route,
+							arrival,
+							order,
+						}));
+					const expected = bestOfTier(path, filed)?.route;
+					expect(listing.peek().get(pool)).toEqual(bestOfTier(pool, filed)?.route);
+					expect(covering.peek().get(Path.empty())).toEqual(expected);
+					expect(follower.active.peek()?.identity).toBe(expected?.identity);
+				}
+			} finally {
+				follower.close();
+				await listing.close();
+				await covering.close();
+				origin.close();
+				broadcast.close();
+				await Promise.all(serving);
+			}
+		}),
+		{ seed: 0x6d6f71, numRuns: 60 },
+	);
 });
 
 // Differential: a listing kept current one changed path at a time presents what a listing opened
