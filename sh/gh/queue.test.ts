@@ -70,7 +70,6 @@ assert.equal(queue.jobs.build.secrets, undefined, "the merge queue build gets no
 assert.ok(!JSON.stringify(queue).includes("secrets."), "the merge queue build gets no secrets");
 
 const nvidia = await workflow("queue-nvidia");
-const nvidiaMain = await workflow("nvidia");
 assert.equal(queue.jobs.nvidia.uses, "moq-dev/moq/.github/workflows/queue-nvidia.yml@main");
 assert.equal(queue.jobs.nvidia.needs, "build");
 assert.equal(
@@ -82,21 +81,13 @@ assert.equal(
 	// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
 	"${{ needs.build.outputs.nvidia != 'false' }}",
 );
-// Post-land NVIDIA observation runs on protected main pushes rather than on
-// quest-queue/main/candidate, which quest-land cancels once Merge queue / CI passes.
-assert.equal(nvidiaMain.name, "NVIDIA");
-assert.deepEqual(Object.keys(nvidiaMain.on), ["push"]);
-assert.deepEqual(nvidiaMain.on.push, { branches: ["main"] });
-assert.equal(nvidiaMain.concurrency, undefined, "a later unaffected push must not cancel a pending affected run");
-assert.deepEqual(nvidiaMain.permissions, { contents: "read" });
-assert.deepEqual(Object.keys(nvidiaMain.jobs), ["nvidia"]);
-assert.equal(nvidiaMain.jobs.nvidia.name, queue.jobs.nvidia.name);
-assert.equal(nvidiaMain.jobs.nvidia.uses, "moq-dev/moq/.github/workflows/queue-nvidia.yml@main");
-assert.equal(nvidiaMain.jobs.nvidia.permissions, undefined);
-assert.equal(nvidiaMain.jobs.nvidia.secrets, undefined);
-assert.ok(!JSON.stringify(nvidiaMain).includes("secrets."));
-
-assert.deepEqual(Object.keys(nvidia.on), ["workflow_call"]);
+// Post-land NVIDIA observation runs directly on queue-nvidia.yml for non-merge-queue
+// pushes to protected main rather than on quest-queue/main/candidate (which
+// quest-land cancels once Merge queue / CI passes).
+assert.equal(nvidia.name, "NVIDIA");
+assert.deepEqual(Object.keys(nvidia.on).sort(), ["push", "workflow_call"]);
+assert.deepEqual(nvidia.on.push, { branches: ["main"] });
+assert.equal(nvidia.concurrency, undefined, "a later unaffected push must not cancel a pending affected run");
 assert.deepEqual(nvidia.on.workflow_call.inputs.affected, {
 	description: "The group's diff can affect the NVIDIA tests (used by merge_group callers).",
 	type: "boolean",
@@ -105,7 +96,7 @@ assert.deepEqual(nvidia.on.workflow_call.inputs.affected, {
 });
 assert.deepEqual(nvidia.permissions, { contents: "read" });
 const mainPush =
-	"github.event_name == 'push' && !github.event.deleted && github.ref_protected && github.ref == 'refs/heads/main' && github.workflow == 'NVIDIA'";
+	"github.event_name == 'push' && !github.event.deleted && github.ref_protected && github.ref == 'refs/heads/main' && github.workflow == 'NVIDIA' && github.actor != 'github-merge-queue[bot]'";
 assert.equal(
 	nvidia.jobs.nvidia.if,
 	`github.repository == 'moq-dev/moq' && ((inputs.affected && github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) || (${mainPush}))`,
@@ -146,7 +137,18 @@ for (const [workflowName, ref, ok] of [
 }
 const nvidiaCheckout = nvidiaSteps[nvidiaCheckoutIndex];
 assert.equal(nvidiaCheckout.with?.["persist-credentials"], false);
-assert.equal(nvidiaCheckout.with?.["fetch-depth"], 0);
+const fetchDepthExpr = nvidiaCheckout.with?.["fetch-depth"];
+assert.equal(
+	fetchDepthExpr,
+	// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
+	"${{ github.event_name == 'push' && '0' || '1' }}",
+);
+const evalFetchDepth = new Function(
+	"github",
+	`return (${String(fetchDepthExpr).replace(/^\$\{\{\s*|\s*\}\}$/g, "")});`,
+);
+assert.equal(evalFetchDepth({ event_name: "push" }), "0");
+assert.equal(evalFetchDepth({ event_name: "merge_group" }), "1");
 const nvidiaScopeIndex = nvidiaSteps.findIndex((s) => s.name === "NVIDIA test scope");
 const nvidiaCacheIndex = nvidiaSteps.findIndex((s) => s.name === "Rust cache");
 const nvidiaRunIndex = nvidiaSteps.findIndex((s) => s.name === "NVIDIA tests");

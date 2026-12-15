@@ -8,10 +8,10 @@ name: Queue
 #
 # Both branches' rulesets require the `Merge queue / CI` context. The NVIDIA
 # check for main is `NVIDIA gate / Tests` (run here for merge_group, and after
-# landing via nvidia.yml for Kixel Queue pushes to main). On a pull request,
-# queue-pr.yml reports the contexts as skipped; only the merge group or
-# candidate push runs code. The rust-cache action admits self-hosted Queue runs
-# only under this workflow's name.
+# landing via queue-nvidia.yml for Kixel Queue pushes to main). On a pull
+# request, queue-pr.yml reports the contexts as skipped; only the merge group
+# or candidate push runs code. The rust-cache action admits self-hosted Queue
+# runs only under this workflow's name.
 on:
   merge_group:
     types: [checks_requested]
