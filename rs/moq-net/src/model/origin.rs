@@ -6768,14 +6768,18 @@ impl kio::Task for FrontServe {
 				FrontStep::Table => self.select(),
 				FrontStep::Listing => {
 					// A route claiming a prefix names no broadcast, so a path it serves on request
-					// has no inventory to list.
+					// has no inventory to list, also where a claim limited to exact paths is filed
+					// beneath its prefix. A claim a grant clipped to a prefix beneath it names the
+					// broadcast at that prefix, as on a route filed there.
 					let covering = self.front.serving_route().is_some_and(|route| {
 						self.shared
 							.read()
 							.routes
 							.covering(&self.path)
 							.find(|entry| entry.id == route)
-							.is_some_and(|entry| entry.prefix != self.path)
+							.is_some_and(|entry| {
+								(entry.below > 0 && !entry.exact.is_whole()) || entry.prefix != self.path
+							})
 					});
 					if covering {
 						self.listing = None;

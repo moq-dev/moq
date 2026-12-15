@@ -3335,6 +3335,50 @@ async fn a_front_through_a_covering_prefix_lists_nothing() {
 	);
 }
 
+/// A claim from a handle limited to exact paths is filed at the path it serves on request when
+/// that lies beneath its prefix, but still names no broadcast there, so it has nothing to list.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_front_through_an_exact_claim_beneath_its_prefix_lists_nothing() {
+	for at in ["", "room"] {
+		let producer = origin(1).produce();
+		let consumer = producer.consume();
+		let handle = producer.scope_exact("", &exact_paths(&["room/a/b"])).unwrap();
+		let server = handle.claim(at, RouteOptions::default()).unwrap();
+		let pending = consumer.request("room/a/b", None);
+		let upstream = broadcast::Info::new().produce();
+		let _video = upstream.create_track("video", None).unwrap();
+		queued(&server).await.serve(&upstream);
+		let front = pending.await.unwrap();
+
+		let mut tracks = front.tracks().unwrap();
+		assert_eq!(
+			listed(&mut tracks).await,
+			format!("error: {}", Error::Stream(crate::StreamError::NotFound)),
+			"claim at {at:?}"
+		);
+	}
+}
+
+/// A claim a prefix scope clips to a path beneath it is filed at that path, as a route there, and
+/// lists what it serves there.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_front_through_a_clipped_claim_lists_its_source() {
+	let producer = origin(1).produce();
+	let consumer = producer.consume();
+	let handle = producer.scope("", &scopes(&["room/a"])).unwrap();
+	let server = handle.claim("room", RouteOptions::default()).unwrap();
+	let pending = consumer.request("room/a", None);
+	let upstream = broadcast::Info::new().produce();
+	let _video = upstream.create_track("video", None).unwrap();
+	queued(&server).await.serve(&upstream);
+	let front = pending.await.unwrap();
+
+	let mut tracks = front.tracks().unwrap();
+	assert_eq!(listed(&mut tracks).await, "+video");
+}
+
 /// At equal cost the local broadcast wins even over a route with no hops of its
 /// own, such as a later claim on this origin: locality is the tie-break after
 /// cost, not the newest entry.
