@@ -35,6 +35,25 @@ def fetch_pages(*pages: list[dict]):
 
 
 class ResolveTest(unittest.TestCase):
+    def test_cut_uses_first_published_patch_per_surface(self):
+        fetch, _ = fetch_pages(
+            [
+                release("libmoq-v0.23.0", []),
+                release("libmoq-v0.22.10", []),
+                release("moq-ffi-v0.22.0", ["MoqFFI.xcframework.zip"]),
+            ]
+            + [release("other", [])] * (fb.PER_PAGE - 3),
+            [
+                release("libmoq-v0.22.2", ["moq.zip"]),
+                release("libmoq-v0.22.0", [], draft=True),
+                release("libmoq-v0.21.0", []),
+            ],
+        )
+        self.assertEqual(
+            fb.resolve(fetch, "0.22"),
+            (("libmoq-v0.22.2", "moq.zip"), ("moq-ffi-v0.22.0", "MoqFFI.xcframework.zip")),
+        )
+
     def test_prefers_linux_archives_on_complete_newest_releases(self):
         fetch, calls = fetch_pages(
             [

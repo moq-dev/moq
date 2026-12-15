@@ -540,6 +540,12 @@ tags = ["tooling"]
 paths = ["sh/api-diff/reexports.test.py", "sh/api-diff/reexports.py"]
 run = "python3 sh/api-diff/reexports.test.py"
 
+[tests.tooling-rustdoc-additions]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/api-diff/rustdoc-additions.test.py", "sh/api-diff/rustdoc-additions.py"]
+run = "python3 sh/api-diff/rustdoc-additions.test.py"
+
 [tests.tooling-ffi]
 tier = "pr"
 tags = ["tooling"]

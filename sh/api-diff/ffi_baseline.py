@@ -1,12 +1,13 @@
 """Select and extract baseline FFI release artifacts for `sh/api-diff/ffi.sh`.
 
-Pins each surface (`libmoq-v*` and `moq-ffi-v*`) to its newest published
+By default, pins each surface (`libmoq-v*` and `moq-ffi-v*`) to its newest published
 (non-draft, non-prerelease) GitHub release so an API break in a newly shipped
 binding can never be masked by falling back to an older release. When the
 preferred Linux archive is missing on that newest release (for example because
 one platform job failed), picks another uploaded artifact from the same release
 that carries the identical C header or UniFFI metadata, and fails closed if the
-newest release has no usable artifact.
+selected release has no usable artifact. For a minor cut, select the earliest
+published patch per surface instead.
 """
 
 from __future__ import annotations
@@ -56,35 +57,46 @@ def pick_asset(release: dict, patterns: tuple[str, ...], surface: str) -> str:
             if fnmatch.fnmatchcase(name, pattern):
                 return name
     found = ", ".join(uploaded) if uploaded else "none"
-    raise RuntimeError(f"api-diff: newest {surface} release {tag} has no usable artifact (uploaded assets: {found})")
+    raise RuntimeError(f"api-diff: selected {surface} release {tag} has no usable artifact (uploaded assets: {found})")
 
 
-def resolve(fetch_page) -> tuple[tuple[str, str], tuple[str, str]]:
+def resolve(fetch_page, minor: str | None = None) -> tuple[tuple[str, str], tuple[str, str]]:
     """Resolve `((c_tag, c_asset), (ffi_tag, ffi_asset))` from paginated releases."""
-    c_release = None
-    ffi_release = None
+    surfaces = ("libmoq", "moq-ffi")
+    selected: dict[str, dict] = {}
+    patches: dict[str, int] = {}
     page = 1
-    while c_release is None or ffi_release is None:
+    while True:
         releases = fetch_page(page)
         if not isinstance(releases, list):
             raise RuntimeError(f"api-diff: expected a JSON array of releases on page {page}")
         for release in releases:
             if release.get("draft") or release.get("prerelease"):
                 continue
-            tag = release.get("tag_name") or ""
-            if c_release is None and tag.startswith("libmoq-v"):
-                c_release = release
-            if ffi_release is None and tag.startswith("moq-ffi-v"):
-                ffi_release = release
+            surface, sep, version = (release.get("tag_name") or "").partition("-v")
+            if not sep or surface not in surfaces:
+                continue
+            if minor is None:
+                selected.setdefault(surface, release)
+                continue
+            series, _, patch = version.rpartition(".")
+            if series == minor and patch.isdecimal():
+                if surface not in patches or int(patch) < patches[surface]:
+                    patches[surface] = int(patch)
+                    selected[surface] = release
         if len(releases) < PER_PAGE:
+            break
+        if minor is None and len(selected) == len(surfaces):
+            break
+        if all(patches.get(surface) == 0 for surface in surfaces):
             break
         page += 1
 
-    if c_release is None:
-        raise RuntimeError("api-diff: no published libmoq-v* release found")
-    if ffi_release is None:
-        raise RuntimeError("api-diff: no published moq-ffi-v* release found")
-
+    for surface in surfaces:
+        if surface not in selected:
+            prefix = f"{minor}." if minor else ""
+            raise RuntimeError(f"api-diff: no published {surface}-v{prefix}* release found")
+    c_release, ffi_release = (selected[surface] for surface in surfaces)
     c_asset = pick_asset(c_release, C_ASSET_PATTERNS, "libmoq")
     ffi_asset = pick_asset(ffi_release, FFI_ASSET_PATTERNS, "moq-ffi")
     return (c_release["tag_name"], c_asset), (ffi_release["tag_name"], ffi_asset)
@@ -173,8 +185,8 @@ def extract_ffi_lib(artifact: Path, dest_dir: Path) -> Path:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) == 1 and argv[0] == "select":
-        (c_tag, c_asset), (ffi_tag, ffi_asset) = resolve(fetch_github_page)
+    if len(argv) in (1, 2) and argv[0] == "select":
+        (c_tag, c_asset), (ffi_tag, ffi_asset) = resolve(fetch_github_page, *argv[1:])
         print(f"{c_tag}\t{c_asset}\t{ffi_tag}\t{ffi_asset}")
         return 0
     if len(argv) == 3 and argv[0] == "extract-c-header":
@@ -184,7 +196,8 @@ def main(argv: list[str]) -> int:
         print(extract_ffi_lib(Path(argv[1]), Path(argv[2])))
         return 0
     print(
-        "usage: ffi_baseline.py select | extract-c-header <archive> <dest> | extract-ffi-lib <artifact> <dest-dir>",
+        "usage: ffi_baseline.py select [MINOR] | extract-c-header <archive> <dest> "
+        "| extract-ffi-lib <artifact> <dest-dir>",
         file=sys.stderr,
     )
     return 2

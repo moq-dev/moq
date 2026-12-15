@@ -10,7 +10,7 @@ Settled 2026-12-13 (maintainer, `/quest-plan` recurring API audits):
 
 - ✅ Read-only advisor audit (`## Role: advice`) for each breaking phase (`0.23`, `0.24`, ...), filing breaking redesign quests in the active breaking milestone with `Maintainer:` `## Waiting` shape decisions (rejected: direct code reshapes in the audit PR).
 - ✅ Keep a lightweight pre-cut delta pass in [cycle-cut](/quest/0.24/cycle-cut.md) covering only APIs added or changed during the breaking phase after this audit's head commit (rejected: removing the pre-cut API shape review completely).
-- ✅ Pair with `just api-diff --since-minor` ([api-diff-since-minor](/quest/0.22.0/api-diff-since-minor.md)) so Rust, JS, and FFI additions since the last breaking cut are generated mechanically (rejected: ad-hoc diff commands only).
+- ✅ Pair with `just api-diff --since-minor` so Rust, JS, and FFI additions since the last breaking cut are generated mechanically (rejected: ad-hoc diff commands only).
 
 ### Baseline
 
@@ -37,10 +37,6 @@ Settled 2026-12-13 (maintainer, `/quest-plan` recurring API audits):
 ## Role
 
 - advice
-
-## Required
-
-- [Add since-minor additions diff mode to just api-diff](/quest/0.22.0/api-diff-since-minor.md) - mechanical Rust, JS, and FFI additions diff since the last breaking cut
 
 ## Related
 

@@ -9,6 +9,10 @@ The maintainer opens the next phase with a PR that changes `phase`. After the `0
 `main` can be cut on demand in the additive phase; in the breaking phase it is cut only once its API and wire changes are final, so breaking work comes last and stays short.
 While `phase` is `additive`, `main`'s merge queue runs `just api-diff --deny --changed=BASE` on each group, diffing only the published surfaces its diff can change, so a break is refused before it lands; Nightly runs the whole `just api-diff --deny` on `main` and the cut PR's API diff denies too, so a break the scoping misses is reverted, or the maintainer opens the breaking phase.
 
+For the next breaking-phase audit, `just api-diff --since-minor` writes additions and breaks since the last breaking cut to `target/api-diff/report.md`.
+It uses the versions at `moq-net-v<minor>.0` from `version.json` and the first published FFI releases in that minor. The Rust additions list covers public paths and members documented on the host.
+Run it separately from `--deny` and `--changed=BASE`.
+
 - Before queueing any PR into `release` (a release cut, a backport, or a `release-plz` patch), confirm that `main`'s `quest/0/` holds no quest (besides its `README.md`).
 - Smoke clients call only the latest published APIs. A release cut updates `test/smoke/clients` to the APIs being published, then verifies the affected smoke lanes.
 - A release is cut by hand: a PR merging `main` into `release`, with a merge commit. After the pre-cut merge of `release` into `main`, run `just version 0.22.0` on `main` for the first shared cut, or the next shared minor for a later breaking cut, plus `just version --group <group> <minor>` for each version group a member broke, then `just rs cargo-nix`. Commit the resulting versions and lockfiles before opening the cut PR. Run `just version` to check them.
