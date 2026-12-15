@@ -16,7 +16,7 @@ use moq_mux::container::fmp4::Muxer;
 
 use super::driver::Owner;
 use super::playlist::{Segment, Snapshot};
-use super::{grid, mpd, renditions, segments};
+use super::{Source, Sources, grid, mpd, renditions, segments};
 use crate::Result;
 
 /// Fallback advertised bitrates when the catalog doesn't carry one.
@@ -133,6 +133,7 @@ enum Config {
 /// The broadcast serving this rendition's media. A sibling that ends ends the rendition: it is
 /// never rebound onto whatever serves the path next.
 struct Media {
+	catalog: Source,
 	lazy: bool,
 	handle: Mutex<Handle>,
 	track: String,
@@ -259,6 +260,7 @@ impl Media {
 			let _ = handle.poll_capture(track, &kio::Waiter::noop());
 		}
 		Ok(Self {
+			catalog: Source::new(source.broadcast().info()),
 			lazy,
 			handle: Mutex::new(handle),
 			track: track.to_string(),
@@ -306,6 +308,16 @@ impl Media {
 			window.end();
 		}
 		handle.binding.clone()
+	}
+
+	/// Opening the track settles the binding before it can list rows. The pin survives even
+	/// when a lazy watcher releases its track or a replacement takes over the path.
+	fn source(&self) -> Option<Source> {
+		let handle = self.handle.lock().expect("media lock poisoned");
+		match handle.binding.poll_broadcast(&kio::Waiter::noop()) {
+			Poll::Ready(Ok(broadcast)) => Some(Source::new(broadcast.info())),
+			_ => None,
+		}
 	}
 
 	/// The settled authorization refusal of this rendition's referenced broadcast.
@@ -1298,9 +1310,14 @@ impl Rendition {
 	/// argument rather than a [`Config`](super::Config) field because one broadcaster fans out
 	/// to viewers holding different tokens.
 	pub fn media_playlist(&self, query: Option<&str>) -> Result<Option<String>> {
+		Ok(self.media_playlist_with_sources(query)?.map(|(body, _)| body))
+	}
+
+	/// [`media_playlist`](Self::media_playlist) and the sources from the same window snapshot.
+	pub(crate) fn media_playlist_with_sources(&self, query: Option<&str>) -> Result<Option<(String, Sources)>> {
 		// Read the run before the rows (see `restart`).
 		let run = self.run();
-		let snapshot = self.snapshot_as(run.generation.clone())?;
+		let (snapshot, sources) = self.snapshot_as(run.generation.clone())?;
 		if snapshot.segments.is_empty() && !snapshot.finished {
 			return Ok(None);
 		}
@@ -1318,7 +1335,7 @@ impl Rendition {
 			},
 			false => String::new(),
 		};
-		Ok(Some(super::render_media(&snapshot, &init, query)))
+		Ok(Some((super::render_media(&snapshot, &init, query), sources)))
 	}
 
 	/// Wait until the media playlist is servable, then render it: at least one segment is
@@ -1330,6 +1347,11 @@ impl Rendition {
 	///
 	/// A failed rendition or catalog fails it as in [`media_playlist`](Self::media_playlist).
 	pub async fn playlist(&self, query: Option<&str>) -> Result<Option<String>> {
+		Ok(self.playlist_with_sources(query).await?.map(|(body, _)| body))
+	}
+
+	/// [`playlist`](Self::playlist) and the sources from the rendered window.
+	pub(crate) async fn playlist_with_sources(&self, query: Option<&str>) -> Result<Option<(String, Sources)>> {
 		let mut playlist = Playlist::Start;
 		kio::wait(|waiter| playlist.poll(self, waiter, query)).await
 	}
@@ -1343,11 +1365,11 @@ impl Rendition {
 	/// Snapshot the media playlist, or the error its rendition failed with.
 	#[cfg(test)]
 	pub(crate) fn try_snapshot(&self) -> Result<Snapshot> {
-		self.snapshot_as(self.generation())
+		self.snapshot_as(self.generation()).map(|(snapshot, _)| snapshot)
 	}
 
 	/// Snapshot the media playlist from the current window, labeled `generation`.
-	fn snapshot_as(&self, generation: Option<Arc<str>>) -> Result<Snapshot> {
+	fn snapshot_as(&self, generation: Option<Arc<str>>) -> Result<(Snapshot, Sources)> {
 		self.media.sync(&self.live);
 		let window = self.live.window();
 		if let Some(err) = self.failure(&window) {
@@ -1355,7 +1377,18 @@ impl Rendition {
 		}
 		let finished = window.ended;
 		let inherited = self.inherited(&window.segments);
-		Ok(self.snapshot_from_window(inherited, window, finished, generation))
+		// Collect only after trimming, once per owner, before the snapshot loses row ownership.
+		let mut sources = Sources::default();
+		for rows in inherited.chunk_by(|a, b| Arc::ptr_eq(&a.0, &b.0)) {
+			rows[0].0.add_sources(&mut sources);
+		}
+		if !window.segments.is_empty() || (finished && inherited.is_empty()) {
+			self.add_sources(&mut sources);
+		}
+		Ok((
+			self.snapshot_from_window(inherited, window, finished, generation),
+			sources,
+		))
 	}
 
 	/// Why listings refuse: the referenced media is denied, or the window failed.
@@ -1385,6 +1418,22 @@ impl Rendition {
 	/// its siblings stay available.
 	pub(crate) fn failed_alone(&self) -> bool {
 		self.fanout.failure().is_none() && self.check().is_err()
+	}
+
+	pub(super) fn add_sources(&self, sources: &mut Sources) {
+		let binding = self.media.source();
+		// Lazy includes name the catalog by an opaque ID in the URL. A cache needs its
+		// path too. Before media resolves, the catalog alone can supply an init.
+		if self.media.lazy || binding.is_none() {
+			sources.0.insert(self.media.catalog.clone());
+		}
+		sources.0.extend(binding);
+	}
+
+	fn sources(&self) -> Sources {
+		let mut sources = Sources::default();
+		self.add_sources(&mut sources);
+		sources
 	}
 
 	/// Whether a track query pins this rendition's media identity.
@@ -1597,6 +1646,11 @@ impl Rendition {
 	/// media remains usable after its broadcast ends or is replaced; replacement media is never
 	/// read.
 	pub async fn init(&self, hash: &str) -> Result<Option<Bytes>> {
+		Ok(self.init_with_sources(hash).await?.map(|(body, _)| body))
+	}
+
+	/// [`init`](Self::init) and its media binding or, while unresolved, its catalog.
+	pub(crate) async fn init_with_sources(&self, hash: &str) -> Result<Option<(Bytes, Sources)>> {
 		// A predecessor's segments still listed map its init, which was built before any playlist
 		// listed them (see `media_playlist`), so it is served without building this identity's.
 		// Only the identity supplying the bytes is authorized: a denied one leaves them to this
@@ -1605,12 +1659,14 @@ impl Rendition {
 			if let Some(init) = rendition.built_init(&rendition.run()).filter(|init| init.hash == hash)
 				&& rendition.authorize().is_ok()
 			{
-				return Ok(Some(init.bytes.clone()));
+				return Ok(Some((init.bytes.clone(), rendition.sources())));
 			}
 		}
 		let mut load = LoadInit::default();
 		let init = kio::wait(|waiter| load.poll(self, waiter)).await?;
-		Ok(init.filter(|init| init.hash == hash).map(|init| init.bytes.clone()))
+		Ok(init
+			.filter(|init| init.hash == hash)
+			.map(|init| (init.bytes.clone(), self.sources())))
 	}
 
 	/// The current CMAF init segment, whatever its hash, built on first request and cached.
@@ -1707,6 +1763,11 @@ impl Rendition {
 	/// Concurrent requests for one segment, under either of its names, share one group fetch and
 	/// one transmux.
 	pub async fn segment(self: &Arc<Self>, id: &segments::Id) -> Result<Option<Bytes>> {
+		Ok(self.segment_with_sources(id).await?.map(|(body, _)| body))
+	}
+
+	/// [`segment`](Self::segment) and the source of the groups muxed into it.
+	pub(crate) async fn segment_with_sources(self: &Arc<Self>, id: &segments::Id) -> Result<Option<(Bytes, Sources)>> {
 		// A predecessor's segments still listed, its cut among them, are muxed under its config. A
 		// config that returns gets its tag back, but the identities' segment numbers never overlap.
 		let owner = self
@@ -1720,7 +1781,9 @@ impl Rendition {
 		// Each request authorized and matched the run above, and matches it again below.
 		let segment = owner.coalesce(id, fetch).await?;
 		// A generation change while fetching may have swapped the rows under the lookup.
-		Ok(segment.filter(|_| owner.generation().as_deref() == id.generation.as_deref()))
+		Ok(segment
+			.filter(|_| owner.generation().as_deref() == id.generation.as_deref())
+			.map(|body| (body, owner.sources())))
 	}
 
 	/// The fetch of `fetch`'s row already under way, else `fetch` itself, shared with every later
@@ -2139,7 +2202,7 @@ impl Playlist {
 		rendition: &Rendition,
 		waiter: &kio::Waiter,
 		query: Option<&str>,
-	) -> Poll<Result<Option<String>>> {
+	) -> Poll<Result<Option<(String, Sources)>>> {
 		let result = ready!(self.poll_state(rendition, waiter, query));
 		*self = Self::Done;
 		Poll::Ready(result)
@@ -2150,7 +2213,7 @@ impl Playlist {
 		rendition: &Rendition,
 		waiter: &kio::Waiter,
 		query: Option<&str>,
-	) -> Poll<Result<Option<String>>> {
+	) -> Poll<Result<Option<(String, Sources)>>> {
 		loop {
 			match self {
 				Self::Start => {
@@ -2186,7 +2249,7 @@ impl Playlist {
 						Some(previous) => &**previous,
 						None if *mapped => rendition,
 						None => {
-							let rendered = rendition.media_playlist(query)?;
+							let rendered = rendition.media_playlist_with_sources(query)?;
 							if rendered.is_some() {
 								return Poll::Ready(Ok(rendered));
 							}
@@ -2201,14 +2264,14 @@ impl Playlist {
 					*load = LoadInit::default();
 					if inherited.pop().is_none() {
 						// This identity's own init, which it maps.
-						return Poll::Ready(rendition.media_playlist(query));
+						return Poll::Ready(rendition.media_playlist_with_sources(query));
 					}
 				}
 				Self::Again(load) => {
 					if ready!(load.poll(rendition, waiter))?.is_none() {
 						return Poll::Ready(Ok(None));
 					}
-					return Poll::Ready(rendition.media_playlist(query));
+					return Poll::Ready(rendition.media_playlist_with_sources(query));
 				}
 				Self::Done => panic!("polled a finished playlist render"),
 			}

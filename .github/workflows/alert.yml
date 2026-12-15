@@ -1,9 +1,8 @@
 name: Alert
 
-# Posts cron, release, and deployment failures to the Discord #alerts channel,
-# and files each failed publishing run as a GitHub issue.
-# PRs and branch validation stay on GitHub; the landing gate runs on the
-# maintainer's host.
+# Posts cron, release, deployment, and post-land main check failures (Action
+# smoke, NVIDIA) to the Discord #alerts channel, and files each failed
+# publishing run as a GitHub issue. Ordinary PR and queue CI stays on GitHub.
 #
 # Needs a DISCORD_WEBHOOK secret in the `alert` Environment (Discord: Channel >
 # Integrations > Webhooks). Nothing else reads it.
@@ -30,6 +29,7 @@ on:
       - moq.sh
       - Nightly
       - Nightly signal
+      - NVIDIA
       - Shipping sizes
       - Weekly
       - release-brew
@@ -120,7 +120,7 @@ jobs:
       # Runs even when Discord rejects the post, so a dead webhook can't also
       # drop the issue.
       - name: File an issue
-        if: ${{ !cancelled() && github.event.workflow_run.name != 'Action smoke' }}
+        if: ${{ !cancelled() && github.event.workflow_run.name != 'Action smoke' && github.event.workflow_run.name != 'NVIDIA' }}
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_NAME: ${{ github.event.workflow_run.name }}

@@ -1294,7 +1294,7 @@ async fn export_decodes_where_the_source_did() {
 /// A broadcast of one H.264 rendition declaring `reorder`, with a group of `stamps` (ms, in
 /// decode order) for each entry, exported as a recording.
 /// The producers stay alive with the export, so it reads the retained tracks.
-async fn export_declared(reorder: u8, groups: &[&[u64]]) -> (Export<crate::catalog::Consumer>, impl Sized) {
+pub(super) async fn export_declared(reorder: u8, groups: &[&[u64]]) -> (Export<crate::catalog::Consumer>, impl Sized) {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
 	let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
@@ -13231,14 +13231,11 @@ async fn an_ffmpeg_audio_source_exports_at_its_recorded_rate() {
 	assert!(Clocked::of(&ts).rate() > Clocked::of(data).rate() + crate::container::ts::schedule::PACKET);
 }
 
-/// An FFmpeg TS of audio alone whose rate the import measures only after the export's tables, while
-/// its clock is still acquired, keeps its audio on time at the rate with any delay that carries the
-/// source: the send-ahead the rate needs grows before anything is due, since the anchor then gives
-/// the track sent latest the delay. A delay shorter than the source's PES packing drops frames at any
-/// rate, so it is not swept; at 300 ms, `eac3` still drops a frame the given rate keeps
-/// (`quest/0.22.0/ts-export-audio-rate.md`).
+/// The input and output PES cadences drift across each other. At short delays even
+/// one shared release key can cost a frame when the rate arrives after the anchor.
+/// Longer delays cover learning the rate during acquisition.
 #[tokio::test(start_paused = true)]
-async fn an_ffmpeg_audio_source_measured_while_its_clock_is_acquired_keeps_its_audio_on_time() {
+async fn an_ffmpeg_audio_source_keeps_its_audio_when_the_rate_arrives() {
 	for (name, data) in [
 		("aac", &include_bytes!("test_data/ffmpeg_aac.ts")[..]),
 		("aac_pulse", include_bytes!("test_data/ffmpeg_aac_pulse.ts")),
@@ -13248,21 +13245,28 @@ async fn an_ffmpeg_audio_source_measured_while_its_clock_is_acquired_keeps_its_a
 		("opus", include_bytes!("test_data/ffmpeg_opus.ts")),
 	] {
 		let recorded = Clocked::of(data).rate();
-		for delay in [500, 2000, 3000].map(Duration::from_millis) {
-			let (ts, dropped) = paced_export(data, Rate::Measured, delay).await;
-			assert_eq!(dropped, 0, "{name}, {delay:?}: every frame made its deadline");
-			let out = Clocked::of(&ts).rate();
-			assert!(
-				out > recorded,
-				"{name}, {delay:?}: padded to {out} b/s, no more than the recorded {recorded}"
-			);
+		for delay in (200..=500).step_by(25).chain([2000, 3000]).map(Duration::from_millis) {
+			// A 186 ms PES leaves less than one transport slot at 200 ms.
+			let rates: &[_] = if delay == Duration::from_millis(200) {
+				&[Rate::Wait, Rate::Given(recorded + super::schedule::PACKET)]
+			} else {
+				&[Rate::Measured]
+			};
+			for &rate in rates {
+				let (ts, dropped) = paced_export(data, rate, delay).await;
+				assert_eq!(dropped, 0, "{name}, {rate:?}, {delay:?}: every frame made its deadline");
+				let out = Clocked::of(&ts).rate();
+				assert!(
+					out > recorded,
+					"{name}, {rate:?}, {delay:?}: padded to {out} b/s, no more than the recorded {recorded}"
+				);
+			}
 		}
 	}
 }
 
-/// A rate measured mid-stream at a delay shorter than the source sends its audio ahead leaves the
-/// send-ahead nowhere to grow, so the export refuses it naming the delay: FFmpeg packs 186 ms of
-/// audio a PES, which a 100 ms delay cannot hold.
+/// FFmpeg packs 186 ms of audio per PES. The export names the 100 ms delay
+/// that cannot hold it when the import reports the rate.
 #[tokio::test(start_paused = true)]
 async fn a_rate_measured_at_a_delay_shorter_than_the_source_sends_ahead_names_the_delay() {
 	let data = include_bytes!("test_data/ffmpeg_ac3.ts");
@@ -13277,11 +13281,8 @@ async fn a_rate_measured_at_a_delay_shorter_than_the_source_sends_ahead_names_th
 	assert!(!err.contains("raise the multiplex rate"), "{err}");
 }
 
-/// A rate measured just after the source stalled once, so the frames it sent meanwhile arrived at
-/// once with little to spare, exports at the rate rather than refusing it: the frames around the
-/// stall had the delay to spare, which the send-ahead grows by, so a stall before the first whole
-/// second, across its end, or in the stretch since leaves the export running. Frames a later stall
-/// holds past their deadline drop as any late frame does.
+/// A single stall is not a sustained shortfall, whether it lands within the
+/// first measurement window, across its end or after it.
 #[tokio::test(start_paused = true)]
 async fn a_rate_measured_after_a_stall_does_not_refuse_the_delay() {
 	for (name, data) in [
@@ -13520,6 +13521,190 @@ async fn unpadded_mp2_keeps_within_its_decoder_buffer() {
 		peak = peak.max(arrived - removed);
 	}
 	assert!(peak <= B, "B peaked at {peak} of its {B} bytes");
+}
+
+/// At both packet phases the last slot holds only four of the five packets an 800-byte AAC frame needs.
+/// A backlog arriving in its last slot loses that frame, not the whole export.
+#[tokio::test(start_paused = true)]
+async fn audio_too_late_to_fit_does_not_stop_a_padded_export() {
+	for rate in [4 * super::schedule::PACKET, 242_000] {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+		let mut audio = aac_rendition(&mut broadcast, &mut catalog, "a.aac");
+		let mut export = open_export(crate::source::announced(&consumer).await, Duration::from_millis(500))
+			.await
+			.unwrap()
+			.with_mux_rate(rate)
+			.unwrap();
+		let start = kio::clock::now();
+		let mut out = Vec::new();
+		for ms in (0..=2000).step_by(20) {
+			let arrival = if ms >= 1000 { ms.max(1590) } else { ms };
+			let until = start.saturating_add(Duration::from_millis(arrival));
+			while let Ok(next) = kio::clock::timeout_at(until, export.next()).await {
+				out.push(next.unwrap().unwrap());
+			}
+			if ms == 1000 {
+				audio
+					.write(Frame {
+						decode: None,
+						timestamp: Timestamp::from_millis(60_005 + ms).unwrap(),
+						duration: None,
+						payload: Bytes::from(vec![0x21; 800]),
+						keyframe: true,
+					})
+					.unwrap();
+				audio.cut(None).unwrap();
+			} else {
+				write_aac(&mut audio, ms);
+			}
+			out.extend(poll_frames(&mut export));
+		}
+		assert!(export.dropped() > 0);
+		let _finished = audio.finish().unwrap();
+		catalog.finish().unwrap();
+		out.extend(drain_frames(&mut export).await);
+		assert_eq!(access_units(&out), 101 - export.dropped() as usize);
+	}
+}
+
+/// A stall consumes the spare just before a slow rate arrives. Each AAC unit
+/// needs five packets and the new rate carries only four per slot.
+#[tokio::test(start_paused = true)]
+async fn a_late_rate_waits_for_fresh_audio_spare() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(
+		&mut broadcast,
+		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
+	)
+	.unwrap();
+	let mut audio = aac_rendition(&mut broadcast, &mut catalog, "a.aac");
+	catalog
+		.modify(None)
+		.unwrap()
+		.ext
+		.mpegts
+		.program_descriptors
+		.push(tscat::Descriptor {
+			tag: 0x80,
+			data: Bytes::from_static(&[1]),
+		});
+	let source = crate::source::announced(&consumer).await;
+	let stream = source
+		.catalog::<tscat::Ext>(crate::catalog::CatalogFormat::Hang)
+		.await
+		.unwrap();
+	let mut measured = Export::new(source, stream, Duration::from_millis(500));
+	assert!(poll_frames(&mut measured).is_empty());
+	kio::clock::sleep(super::mux_rate::WAIT).await;
+	let start = kio::clock::now();
+	let mut out = Vec::new();
+	for ms in (0..6000).step_by(60) {
+		let arrival = if ms >= 600 { ms.max(1090) } else { ms };
+		let until = start.saturating_add(Duration::from_millis(arrival));
+		while let Ok(next) = kio::clock::timeout_at(until, measured.next()).await {
+			out.push(next.unwrap().unwrap());
+		}
+		if ms == 1140 {
+			assert!(!out.is_empty());
+			assert!(
+				measured.stats().release.margin.is_some_and(|ms| ms < 25),
+				"{:?}",
+				measured.stats().release.margin
+			);
+			catalog.modify(None).unwrap().ext.mpegts.mux_rate = Some(3 * super::schedule::PACKET);
+		}
+		audio
+			.write(Frame {
+				decode: None,
+				timestamp: Timestamp::from_millis(60_005 + ms).unwrap(),
+				duration: None,
+				payload: Bytes::from(vec![0x21; 800]),
+				keyframe: true,
+			})
+			.unwrap();
+		audio.cut(None).unwrap();
+		out.extend(poll_frames(&mut measured));
+	}
+	let _finished = audio.finish().unwrap();
+	catalog.finish().unwrap();
+	out.extend(drain_frames(&mut measured).await);
+	assert_eq!(access_units(&out), 100 - measured.dropped() as usize);
+	// Measure only the padded stream. The first null marks the switch on the wire.
+	let bytes: Vec<_> = out.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
+	let first = bytes
+		.as_chunks::<188>()
+		.0
+		.iter()
+		.position(|packet| *packet == super::export::NULL_PACKET)
+		.expect("padding began");
+	let padded = &bytes[first * 188..];
+	assert_eq!(Clocked::of(padded).rate(), 240_640);
+	for pair in pcr_positions(padded).windows(2) {
+		assert_eq!(pair[1].0 - pair[0].0, 4);
+	}
+}
+
+/// Once the import has had a full rate window, an absent rate must cost no
+/// more latency than explicit unpadded output. A later rate still takes effect.
+#[tokio::test(start_paused = true)]
+async fn an_expired_rate_wait_keeps_unpadded_latency_until_the_rate_arrives() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(
+		&mut broadcast,
+		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
+	)
+	.unwrap();
+	let mut audio = aac_rendition(&mut broadcast, &mut catalog, "a.aac");
+	catalog
+		.modify(None)
+		.unwrap()
+		.ext
+		.mpegts
+		.program_descriptors
+		.push(tscat::Descriptor {
+			tag: 0x80,
+			data: Bytes::from_static(&[1]),
+		});
+	let source = crate::source::announced(&consumer).await;
+	let open = || async {
+		let stream = source
+			.catalog::<tscat::Ext>(crate::catalog::CatalogFormat::Hang)
+			.await
+			.unwrap();
+		Export::new(source.clone(), stream, Duration::from_millis(500))
+	};
+	let mut measured = open().await;
+	assert!(poll_frames(&mut measured).is_empty());
+	kio::clock::sleep(super::mux_rate::WAIT).await;
+	let mut unpadded = open().await.with_mux_rate(0).unwrap();
+	let start = kio::clock::now();
+	let mut padded = false;
+	for ms in (0..4000).step_by(20) {
+		kio::clock::sleep_until(start.saturating_add(Duration::from_millis(ms))).await;
+		if ms == 2000 {
+			catalog.modify(None).unwrap().ext.mpegts.mux_rate = Some(4 * super::schedule::PACKET);
+		}
+		write_aac(&mut audio, ms);
+		let actual = poll_frames(&mut measured);
+		let reference = poll_frames(&mut unpadded);
+		if ms < 2000 {
+			assert_eq!(
+				actual.last().map(|f| f.timestamp),
+				reference.last().map(|f| f.timestamp),
+				"at {ms} ms"
+			);
+		} else {
+			padded |= actual
+				.iter()
+				.any(|frame| frame.payload.as_chunks::<188>().0.contains(&super::export::NULL_PACKET));
+		}
+	}
+	assert!(padded);
+	assert_eq!(measured.dropped(), 0);
 }
 
 #[test]

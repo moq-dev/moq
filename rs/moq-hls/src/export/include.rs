@@ -175,6 +175,7 @@ impl Producer {
 		&self,
 		parent: &str,
 		query: Option<&str>,
+		sources: &mut super::Sources,
 	) -> (Vec<master::VideoVariant>, Vec<master::AudioVariant>) {
 		let state = self.state.read();
 		let mut video = Vec::new();
@@ -192,6 +193,7 @@ impl Producer {
 				{
 					continue;
 				}
+				rendition.add_sources(sources);
 				let uri = master::include_uri(parent, id, &identity.id, &rendition, query);
 				match rendition.kind {
 					Kind::Video => video.push(master::VideoVariant {

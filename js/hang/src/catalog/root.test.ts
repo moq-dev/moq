@@ -22,9 +22,34 @@ import { track } from "./track.ts";
 
 test("base catalog preserves unknown sections", () => {
 	const extended = { video: { renditions: {} }, scte35: { spliceId: 42 } };
-	const parsed = RootSchema.parse(extended) as Record<string, unknown>;
+	const parsed = RootSchema.parse(extended);
 	// A base consumer validates the known fields but keeps the unknown section untouched.
 	expect(parsed.scte35).toEqual({ spliceId: 42 });
+	expect(encode(parsed)).toEqual(extended);
+});
+
+test("encode refuses the same malformed renditions as decode", () => {
+	const container = { kind: "legacy" } as const;
+	const video = { codec: "avc1.64001f", container };
+	const audio = { codec: "opus", container, sampleRate: u53(48_000), numberOfChannels: u53(2) };
+	const refuse = (root: Root) => {
+		expect(RootSchema.safeParse(root).success).toBe(false);
+		expect(() => encode(root)).toThrow();
+	};
+	for (const fov of [0, -90, 360.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+		const projection = { kind: "equirectangular", fov } as const;
+		refuse({ video: { renditions: { video, bad: { ...video, projection } } } });
+	}
+	for (const field of ["codedWidth", "codedHeight", "displayAspectWidth", "displayAspectHeight"]) {
+		refuse({ video: { renditions: { bad: { ...video, [field]: u53(0) } } } });
+	}
+	for (const field of ["sampleRate", "numberOfChannels"]) {
+		refuse({ audio: { renditions: { bad: { ...audio, [field]: u53(0) } } } });
+	}
+	for (const channels of [1, 2, 6, 8]) {
+		const bad = { ...audio, layout: "ambisonic", numberOfChannels: u53(channels) };
+		refuse({ audio: { renditions: { audio, bad } } });
+	}
 });
 
 test("thumbnail tracks round-trip with their image size and reference", () => {

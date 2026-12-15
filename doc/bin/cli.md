@@ -357,19 +357,27 @@ feature (links libpipewire).
 ```bash
 moq --connect https://relay.example.com/anon --broadcast cam.hang transcode
 moq ... transcode --rung 720:2500000 --rung 360:600000 --encoder nvenc --decoder nvdec
+moq ... transcode --no-video-rungs --audio-rung opus:32000:1
 ```
 
-Rung sizes are the coded frame's short side. A 1080x1920 portrait source
+Use `--audio-rung opus` to make AAC stereo or mono available to Opus players,
+including on Linux and on audio-only broadcasts. Repeat the flag for more
+targets. Choose `mono` (1) or `stereo` (2), as in `opus:mono` or `opus:96000:stereo`.
+Each language and label keeps its originals. A source with the requested codec
+and layout suffices if it meets the bitrate cap. Use `--no-video-rungs` to
+reference the original video without opening video codecs on this host. AAC output requires macOS or Windows.
+
+Video rung sizes are the coded frame's short side. A 1080x1920 portrait source
 produces 720x1280 and 360x640 rungs. Catalog rotation is preserved.
 
 Publishes `cam.hang/transcode.hang` whose catalog references the source's
 rendition and adds lower rungs that are decoded and encoded only while someone
-watches them. On NVIDIA the whole pipeline stays on the GPU. The source is the
+watches them. On NVIDIA video stays on the GPU. The source is the
 largest rendition this host can decode, so a software-only host transcodes
 from H.264 rather than a larger H.265 or AV1 one. When the source changes
 resolution, rungs are resolved again: one that no longer fits finishes, and
 one whose size changed comes back under a new name (`video/360p.2`). Requires
-the `transcode` feature, plus `openh264` on a host without a hardware encoder.
+the `transcode` feature, plus `openh264` for software H.264.
 A restarted source retires the old ladder and publishes a fresh derivative
 identity at the same output path. A clean end waits for the source to return;
 stop the command to finish following. A source catalog that fails, as a relay's
@@ -377,7 +385,7 @@ on-demand route refuses it before the publisher starts, waits for the next
 identity serving the source. An encoding failure ends the command.
 
 Hardware encoders cap open sessions per device, and a device shared with other work
-refuses one sooner. `--encoder-sessions N` lets at most N encoders serve at once, across
+refuses one sooner. `--encoder-sessions N` lets at most N video encoders serve at once, across
 live rungs and fetched groups, plus one that opens briefly to probe a new rung; past N, an
 encoder waits for one to close. Without it, every rung and fetch opens its own.
 

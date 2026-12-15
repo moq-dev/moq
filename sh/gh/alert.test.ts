@@ -54,6 +54,18 @@ test("ordinary CI never subscribes to Discord alerts", () => {
 	}
 });
 
+test("post-land NVIDIA alerts Discord on failure or timeout without filing release issues", () => {
+	expect(watched).toContain("NVIDIA");
+	for (const conclusion of ["failure", "timed_out"]) {
+		expect(condition({ name: "NVIDIA", event: "push", conclusion })).toBe(true);
+	}
+	for (const conclusion of ["success", "cancelled", "skipped"]) {
+		expect(condition({ name: "NVIDIA", event: "push", conclusion })).toBe(false);
+	}
+	const fileIssueStep = workflow.jobs.alert.steps.find((step: { name?: string }) => step.name === "File an issue");
+	expect(fileIssueStep.if).toContain("github.event.workflow_run.name != 'NVIDIA'");
+});
+
 test("alert coverage excludes CI-only workflows and retains release and nightly workflows", () => {
 	const root = mkdtempSync(join(tmpdir(), "moq-alert-"));
 	try {

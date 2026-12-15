@@ -277,7 +277,8 @@ export function checkRenditions(root: Root): Root {
  * Takes the parsed catalog, never this function's own output: an unknown container or projection
  * is written as its original object, which no longer reads as the parsed wrapper.
  *
- * Throws {@link DuplicateRendition} or an error for invalid MPEG-TS metadata.
+ * Throws {@link DuplicateRendition} for conflicting IDs, an error for invalid MPEG-TS metadata,
+ * or a schema error for malformed entries.
  */
 export function encode(root: Root): Root {
 	checkRenditions(root);
@@ -303,6 +304,9 @@ export function encode(root: Root): Root {
 	if (value.json) value.json = { ...value.json, tracks: versioned(value.json.tracks, entryVersion) };
 	if (value.binary) value.binary = { ...value.binary, tracks: versioned(value.binary.tracks, entryVersion) };
 	if (value.include) value.include = versioned(value.include, () => undefined);
+	// Check what the reader sees after recomputing versions. Returning the parsed copy
+	// would wrap unknown kinds again and strip extension fields.
+	RootSchema.parse(value);
 	return value;
 }
 

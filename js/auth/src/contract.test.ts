@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { Path } from "@moq/net";
 import { type Grant, GrantSchema, RefusalSchema, RequestSchema, TokenSchema } from "./contract.ts";
 
 // The fixtures below are what the Rust `moq_auth::Request` and `Grant` serialize to,
@@ -193,6 +194,24 @@ test("a grant round trips and is validated", () => {
 	expect(() => GrantSchema.parse({ publish: [""], expires: 4102444800.5 })).toThrow();
 	expect(() => GrantSchema.parse({ publish: ["a/**/b/**"] })).toThrow();
 	expect(() => GrantSchema.parse({ publish: [""], label: "project/*" })).toThrow(/invalid path/);
+});
+
+test("grant roots and both sides of a mount follow Path.from", () => {
+	const deep = Array(Path.MAX_PARTS).fill("a\\/b").join("/");
+	const long = "é".repeat(2048);
+	const grants = (path: string) => [{ root: path }, { mounts: { [path]: "target" } }, { mounts: { at: path } }];
+	for (const path of ["", ".svc", "a/*", "a\\\\b", deep, long]) {
+		expect(path).toBe(Path.from(path));
+		for (const fields of grants(path)) {
+			expect(GrantSchema.parse({ subscribe: [""], ...fields })).toEqual({ subscribe: ["**"], ...fields });
+		}
+	}
+	for (const path of ["/a", "a/", "a//b", "a\\b", "a\\", "a\\/", "a\\//b", "\ud800", `${deep}/b`, `${long}b`]) {
+		expect(() => Path.from(path)).toThrow();
+		for (const fields of grants(path)) {
+			expect(GrantSchema.safeParse({ subscribe: [""], ...fields }).success).toBe(false);
+		}
+	}
 });
 
 test("a capped grant is typed as the relay reads it", () => {

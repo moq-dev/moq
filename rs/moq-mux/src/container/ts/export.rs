@@ -156,6 +156,20 @@ where
 	spread: Option<(Spread, Tally)>,
 }
 
+#[derive(Clone, Copy)]
+enum RateHandoff {
+	Settled,
+	/// The clock must show fresh headroom before we can key audio earlier.
+	WaitingForSpare {
+		next_epoch: u64,
+		stalled_windows: u8,
+	},
+	/// Tables can switch in this wire slot, after all old keys are due.
+	Draining {
+		from: u128,
+	},
+}
+
 /// Input and mux state belonging to one publisher identity. The release clock
 /// stays on the export so a replacement cannot discard the program still playing.
 struct Program<S: Stream>
@@ -244,16 +258,11 @@ where
 	mux_rate_override: Option<u64>,
 	/// The rate the last program tables carried to the schedule, which pads to it from there.
 	led_rate: Option<u64>,
-	/// The decode time, in nanoseconds, from which the tables carry [`Self::mux_rate`] rather
-	/// than [`Self::led_rate`]: a rate that sends audio further ahead waits for the frames keyed
-	/// for it.
-	rate_from: Option<u128>,
+	handoff: RateHandoff,
 	/// The newest catalog snapshot while the export waits for the rate a TS import has yet to
 	/// measure: the tracks are subscribed once it ends, so the export joins the media as it is
 	/// then, not on frames that went stale during the wait.
 	held_catalog: Option<Catalog<S::Ext>>,
-	/// Until when that wait lasts, set by the first snapshot that records no rate.
-	rate_until: Option<kio::clock::Instant>,
 	rate_wait: Duration,
 	rate_timer: Option<std::pin::Pin<Box<kio::clock::Sleep>>>,
 	/// Tune-in point: the first video keyframe's timestamp, captured when the program
@@ -835,30 +844,36 @@ impl Track {
 	/// arrive in. A send-ahead that grew (a new SPS declaring a larger CPB) releases no frame
 	/// before the one ahead of it.
 	///
-	/// An audio frame that shares a PES with the frame released before it takes that frame's
-	/// key, so the whole PES is in hand when its first slot is laid; the first frame released
-	/// of a PES (a joiner's may not be the PES's first) keeps its own. That costs no latency.
-	/// A TS source sends a PES's frames together, so they lose nothing. One that sends audio
-	/// at its decode time sends the later frames behind their key, so the clock still anchors
-	/// on the first, and they have that much less of the delay to arrive in.
+	/// A packed frame can take the first frame's key only while it can still meet it.
+	/// Source and export PES boundaries need not coincide. Even the least spare seen
+	/// over a second can overstate what the next source PES has left.
 	fn release_key(
 		&mut self,
 		decode: Timestamp,
-		delay: Duration,
-		frame: &Frame,
+		jitter: &jitter::Buffer<TrackKey, Queued>,
+		pending: &Pending,
 	) -> Result<(Timestamp, Option<PesStart>)> {
-		let lead = delay.saturating_sub(self.ahead(delay));
-		let key = Duration::try_from(decode)?
-			.checked_add(lead)
+		let delay = jitter.delay();
+		let ahead = self.ahead(delay);
+		let release = Duration::try_from(decode)?
+			.checked_add(delay.saturating_sub(ahead))
 			.context("MPEG-TS decode time past the end of the timeline")?;
-		let mut key = Timestamp::try_from(key)?;
+		let mut key = Timestamp::try_from(release)?;
+		let frame = &pending.frame;
 		let start = self.pack_start(&frame.payload, frame.timestamp, delay);
 		if let Some((last, previous, shared)) = self.released
 			&& decode >= last
 		{
-			key = match start.is_some() && shared == start {
-				true => previous,
-				false => crate::container::later(key, previous),
+			key = if start.is_some()
+				&& shared == start
+				&& (jitter.replaying()
+					|| jitter
+						.placement(&self.key, pending.restart, previous.try_into()?)
+						.is_none_or(|at| pending.arrived <= at))
+			{
+				previous
+			} else {
+				crate::container::later(key, previous)
 			};
 		}
 		self.released = Some((decode, key, start));
@@ -934,13 +949,7 @@ impl Track {
 		description: Option<Bytes>,
 		jitter: &mut jitter::Buffer<TrackKey, Queued>,
 	) -> Result<()> {
-		let Pending {
-			frame,
-			restart,
-			arrived,
-			read,
-			..
-		} = pending;
+		let frame = &pending.frame;
 		if matches!(self.kind, Kind::Video(_)) {
 			let ticks = dts.unwrap_or_else(|| i128::from(to_ticks(frame.timestamp)));
 			self.decode_floor = Floor::At((ticks + 1).max(0));
@@ -951,7 +960,14 @@ impl Track {
 			.unwrap_or(frame.timestamp);
 		// Two's complement, so the 33-bit mask wraps a DTS before zero as it would a later one.
 		let dts = dts.map(|ticks| ticks as u64);
-		let (key, pes) = self.release_key(decode, jitter.delay(), &frame)?;
+		let (key, pes) = self.release_key(decode, jitter, &pending)?;
+		let Pending {
+			frame,
+			restart,
+			arrived,
+			read,
+			..
+		} = pending;
 		let video = matches!(self.kind, Kind::Video(_));
 		let leading = match self.kind {
 			Kind::Video(stream_type) => {
@@ -1744,9 +1760,8 @@ where
 			mux_rate: None,
 			mux_rate_override: None,
 			led_rate: None,
-			rate_from: None,
+			handoff: RateHandoff::Settled,
 			held_catalog: None,
-			rate_until: None,
 			rate_wait: super::mux_rate::WAIT,
 			rate_timer: None,
 		}
@@ -2334,6 +2349,14 @@ where
 
 		self.expect_tracks();
 
+		if let RateHandoff::WaitingForSpare { next_epoch, .. } = self.program.handoff
+			&& self
+				.program_engine()
+				.is_some_and(|engine| engine.margin_epoch() >= next_epoch)
+		{
+			self.advance_audio_lead(false)?;
+		}
+
 		// 2. Read each source within its jitter window, or before the program tables
 		// are built, hold one per track.
 		self.fill(waiter)?;
@@ -2418,16 +2441,9 @@ where
 			program.rate_timer = None;
 			return false;
 		}
-		let until = *program
-			.rate_until
-			.get_or_insert_with(|| kio::clock::now().saturating_add(program.rate_wait));
-		if kio::clock::now() >= until {
-			program.rate_timer = None;
-			return false;
-		}
 		let timer = program
 			.rate_timer
-			.get_or_insert_with(|| Box::pin(kio::clock::sleep_until(until)));
+			.get_or_insert_with(|| Box::pin(kio::clock::sleep(program.rate_wait)));
 		// An elapsed deadline is ready on this first poll, so a wait never ends without a waker.
 		if waiter.poll_future(timer.as_mut()).is_ready() {
 			program.rate_timer = None;
@@ -2661,16 +2677,8 @@ where
 					false => rate,
 				}),
 		};
-		// A revision is one boundary: the rate rides the next tables out.
-		let previous = self.program.mux_rate;
-		if mux_rate != previous {
-			self.program.mux_rate = mux_rate;
-			self.program.revised = true;
-		}
-		// Unpadded output sends audio no further ahead than any rate does, so it waits for no frames.
-		if mux_rate.is_none() {
-			self.program.rate_from = None;
-		}
+		let rate_changed = self.program.mux_rate != mux_rate;
+		self.program.mux_rate = mux_rate;
 		if self.program.psi.is_none() {
 			self.program.lead_rate(self.program.mux_rate);
 			self.program.schedule.set_rate(self.program.mux_rate);
@@ -2916,10 +2924,15 @@ where
 				}
 			};
 			let descriptors = track_descriptors(&mpegts, name);
-			track.buffer = Some(match kind {
+			let mut buffer = match kind {
 				Kind::Ac3 | Kind::Eac3 if dvb_dolby(&descriptors) => DVB_DOLBY_BUFFER,
 				_ => audio_buffer(config, &kind),
-			});
+			};
+			// Refresh the receiver model without forgetting how far ahead we keyed the track.
+			if let Some(previous) = track.buffer {
+				buffer.reach = previous.reach;
+			}
+			track.buffer = Some(buffer);
 			track.kind = kind;
 			self.refresh(name, track, pid, descriptors);
 		}
@@ -2951,111 +2964,7 @@ where
 			track.kind = kind;
 			self.refresh(name, track, pid, entry.descriptors.clone());
 		}
-		// Every audio track follows the rate, a listed one too. Once the clock is anchored, a frame
-		// keyed further ahead has that much less of the delay to arrive in, so the send-ahead grows
-		// by no more than the frames have had to spare over the last second (or since the anchor,
-		// in the first), less a slot. Until then it grows freely, as before the tables: what it
-		// takes comes out of the delay, and no send-ahead reaches past half of it.
-		//
-		// Frames already keyed for less send-ahead would reach the new rate with too little of
-		// it, so a rate that sends audio further ahead waits twice that send-ahead past the
-		// newest frame keyed: the frames keyed after it catch up to the new send-ahead within it
-		// ([`Track::release_key`]), and the frames keyed before it are due by the time the first
-		// of those goes out.
-		let window = schedule::slot(self.program.delay.as_nanos());
-		// A replacement acquires its own clock beside the one playing, so it reads its own engine.
-		let engine = match self.program.id == self.active_program {
-			true => Some(&*self.jitter),
-			false => self.jitter.replacement_engine(),
-		};
-		let engine = engine.filter(|_| self.program.psi.is_some());
-		// The least spare that lasted over a whole second and since below a slot: the delay is
-		// shorter than the source sends its audio ahead, not a moment's late arrival in either.
-		let slot = PCR_INTERVAL.as_secs_f64();
-		let lasting = engine.and_then(|engine| engine.lasting_margin());
-		let short = lasting.filter(|&margin| margin < slot);
-		// A moment's late arrival that left too little to spare, but did not last, holds the
-		// send-ahead back no more than it refuses the rate: the frames around it had what lasted.
-		let seen = engine.and_then(|engine| engine.spare_seen()).map(|seen| match lasting {
-			Some(lasting) if seen < slot && lasting >= slot => lasting,
-			_ => seen,
-		});
-		let spare = match seen {
-			None => self.program.delay,
-			Some(seen) => {
-				Duration::try_from_secs_f64(seen).map_or(Duration::ZERO, |seen| seen.saturating_sub(PCR_INTERVAL))
-			}
-		};
-		let mut grown = Duration::ZERO;
-		for (name, track) in self.program.tracks.iter_mut() {
-			// A new track packs for the rate the tables lead, as the others do.
-			track.padded = self.program.led_rate.is_some();
-			if let Some(buffer) = track
-				.buffer
-				.as_mut()
-				.filter(|_| track.kind.class() == super::stats::Class::Audio)
-			{
-				// Only a new rate or a new track moves it, so the margin is spent once.
-				let fresh = buffer.reach == audio_reach(buffer, None, self.program.delay);
-				if self.program.mux_rate == previous && !fresh {
-					continue;
-				}
-				let before = audio_reach(buffer, previous, self.program.delay).min(buffer.reach);
-				let reach = audio_reach(buffer, self.program.mux_rate, self.program.delay);
-				let before = Buffer {
-					reach: before,
-					..*buffer
-				};
-				// A rate that needs the audio further ahead than such a delay lets it go would miss its
-				// deadlines.
-				let wanted = Buffer { reach, ..*buffer };
-				if let Some(margin) = short.filter(|_| self.program.mux_rate != previous)
-					&& schedule::ahead(Some(&wanted), window) > schedule::ahead(Some(&before), window)
-				{
-					bail_unsupported!(
-						"MPEG-TS multiplex rate {} b/s arrived mid-stream, but the {:?} delay is shorter than the source sends audio track '{name}' ahead: its frames had {:.0} ms to spare over the last second, less than the {:?} slot sending it ahead for the rate takes; raise the delay",
-						self.program.mux_rate.unwrap_or_default(),
-						self.program.delay,
-						margin * 1e3,
-						PCR_INTERVAL,
-					);
-				}
-				buffer.reach = reach.min(before.reach + spare);
-				if schedule::ahead(Some(buffer), window) > schedule::ahead(Some(&before), window) {
-					grown = grown.max(buffer.reach);
-				}
-			}
-		}
-		if !grown.is_zero() && self.program.psi.is_some() {
-			let newest = self
-				.program
-				.tracks
-				.values()
-				.filter_map(|track| track.released)
-				.map(|(decode, ..)| nanos(decode))
-				.max();
-			self.program.rate_from = newest.map(|decode| decode + 2 * grown.as_nanos() + PCR_INTERVAL.as_nanos());
-		} else if self.program.mux_rate != previous {
-			// A rate that sends audio no further ahead than the one the tables carry waits for no
-			// frames, so one replacing a slower rate still waiting takes over at once.
-			let (led, delay) = (self.program.led_rate, self.program.delay);
-			let waits = self
-				.program
-				.tracks
-				.values()
-				.filter(|track| track.kind.class() == super::stats::Class::Audio)
-				.filter_map(|track| track.buffer.as_ref())
-				.any(|buffer| {
-					let carried = Buffer {
-						reach: audio_reach(buffer, led, delay).min(buffer.reach),
-						..*buffer
-					};
-					schedule::ahead(Some(buffer), window) > schedule::ahead(Some(&carried), window)
-				});
-			if !waits {
-				self.program.rate_from = None;
-			}
-		}
+		self.advance_audio_lead(rate_changed)?;
 		// The clock anchors on whichever track a source sends latest against its decode time
 		// (audio just in time while video runs most of a second ahead), so it waits to hear
 		// from each continuous one: audio, video, and the passthrough streams the schedule
@@ -3069,6 +2978,116 @@ where
 			.filter(|(_, track)| track.kind.class() != super::stats::Class::Data || track.buffer.is_some());
 		self.program.expected = continuous.map(|(_, track)| track.key.clone()).collect();
 		self.program.expected_changed = true;
+		Ok(())
+	}
+
+	/// A replacement acquires its own clock beside the one playing.
+	fn program_engine(&self) -> Option<&jitter::Engine<TrackKey, Queued>> {
+		if self.program.id == self.active_program {
+			Some(&self.jitter)
+		} else {
+			self.jitter.replacement_engine()
+		}
+	}
+
+	fn advance_audio_lead(&mut self, rate_changed: bool) -> Result<()> {
+		let engine = self.program_engine().filter(|_| self.program.psi.is_some());
+		let epoch = engine.map_or(0, |engine| engine.margin_epoch());
+		let short = engine
+			.and_then(|engine| engine.lasting_margin())
+			.filter(|&margin| margin < 0.0);
+		let spare = engine.and_then(|engine| engine.spare_seen()).map(|seen| {
+			Duration::try_from_secs_f64(seen)
+				.unwrap_or_default()
+				.saturating_sub(PCR_INTERVAL)
+		});
+		let program = &mut self.program;
+		let window = schedule::slot(program.delay.as_nanos());
+		let (retry, stalled_windows) = match program.handoff {
+			RateHandoff::WaitingForSpare {
+				next_epoch,
+				stalled_windows,
+			} => (epoch >= next_epoch, stalled_windows),
+			_ => (false, 0),
+		};
+		let mut newest = None;
+		let mut waiting = false;
+		let mut without_lead = false;
+		let mut grew = false;
+		for (name, track) in &mut program.tracks {
+			track.padded = program.led_rate.is_some();
+			let Some(buffer) = track
+				.buffer
+				.as_mut()
+				.filter(|_| track.kind.class() == super::stats::Class::Audio)
+			else {
+				continue;
+			};
+			let wanted = audio_reach(buffer, program.mux_rate, program.delay);
+			let Some((decode, ..)) = track.released else {
+				buffer.reach = wanted;
+				continue;
+			};
+			if !rate_changed && !retry {
+				continue;
+			}
+			let slots = |reach| schedule::ahead(Some(&Buffer { reach, ..*buffer }), window);
+			let carried = slots(audio_reach(buffer, program.led_rate, program.delay).min(buffer.reach));
+			let target = slots(wanted);
+			if target <= carried {
+				buffer.reach = wanted;
+				continue;
+			}
+			if let Some(margin) = short.filter(|_| rate_changed) {
+				bail_unsupported!(
+					"MPEG-TS multiplex rate {} b/s arrived mid-stream, but the {:?} delay is shorter than the source sends audio track '{name}' ahead: its frames missed their deadlines by {:.0} ms over the last second; raise the delay",
+					program.mux_rate.unwrap_or_default(),
+					program.delay,
+					-margin * 1e3,
+				);
+			}
+			let before = slots(buffer.reach);
+			let reach = match (spare, program.handoff) {
+				(Some(_), RateHandoff::WaitingForSpare { .. }) if !retry => buffer.reach.min(wanted),
+				(Some(spare), _) => wanted.min(buffer.reach.saturating_add(spare)),
+				_ => wanted,
+			};
+			let after = slots(reach);
+			grew |= after > before;
+			waiting |= after < target;
+			without_lead |= after == carried;
+			buffer.reach = reach;
+			newest = newest.max(Some(nanos(decode)));
+		}
+		if !rate_changed && !retry {
+			return Ok(());
+		}
+		// A window already underway includes old keys. Only the following whole
+		// window measures the spare left after moving the keys.
+		let stalled_windows = if grew {
+			0
+		} else {
+			stalled_windows.saturating_add(u8::from(retry))
+		};
+		// Two windows without progress can straddle a stall. Settle for partial
+		// lead only if every affected track has gained a usable slot.
+		program.handoff = if waiting && (without_lead || stalled_windows < 2) {
+			let next_epoch = match program.handoff {
+				RateHandoff::WaitingForSpare { next_epoch, .. } if !retry => next_epoch,
+				_ => epoch + if grew { 2 } else { 1 },
+			};
+			RateHandoff::WaitingForSpare {
+				next_epoch,
+				stalled_windows,
+			}
+		} else if let Some(decode) = newest {
+			RateHandoff::Draining {
+				from: schedule::slot(decode) + 1,
+			}
+		} else {
+			program.revised |= program.led_rate != program.mux_rate;
+			RateHandoff::Settled
+		};
 		Ok(())
 	}
 
@@ -3580,6 +3599,7 @@ where
 			}
 		}
 		self.program.schedule.clear();
+		self.program.handoff = RateHandoff::Settled;
 		// A break flag queued on a PID that has not gone out yet was just dropped with it.
 		if let Some(flagged) = &mut self.program.flagged {
 			flagged.clear();
@@ -4035,7 +4055,7 @@ where
 
 	/// The buffers the schedule holds `track`'s PID to: audio reaches as far ahead as the rate the
 	/// tables last carried lets it, which is what the schedule pads to, while the frames are keyed
-	/// for a rate still waiting on them ([`Program::rate_from`]).
+	/// for a rate still waiting on them ([`Program::handoff`]).
 	fn scheduled(&self, track: &Track) -> Option<Buffer> {
 		let mut buffer = track.buffer()?;
 		if track.kind.class() == super::stats::Class::Audio {
@@ -4044,16 +4064,18 @@ where
 		Some(buffer)
 	}
 
-	/// Hand the program tables to the schedule ahead of the next unit, decoding at `decode`, if
-	/// they are due.
-	fn lead_tables(&mut self, decode: Timestamp) -> Result<()> {
+	/// Hand the program tables to the schedule ahead of the next unit if they are due.
+	fn lead_tables(&mut self, by: u128, buffer: Option<Buffer>) -> Result<()> {
 		if !std::mem::take(&mut self.program.psi_due) {
 			return Ok(());
 		}
-		let rate = match self.program.rate_from {
-			Some(from) if nanos(decode) < from => self.program.led_rate,
+		let rate = match self.program.handoff {
+			RateHandoff::WaitingForSpare { .. } => self.program.led_rate,
+			RateHandoff::Draining { from } if self.program.schedule.tables_slot(by, buffer.as_ref()) < from => {
+				self.program.led_rate
+			}
 			_ => {
-				self.program.rate_from = None;
+				self.program.handoff = RateHandoff::Settled;
 				self.program.mux_rate
 			}
 		};
@@ -4145,12 +4167,16 @@ where
 		// interval lapses, and lead with a revision.
 		let tune_in = frame.keyframe && kind.class() == super::stats::Class::Video;
 		let cadence = tune_in || due(frame.timestamp, self.program.last_psi, PSI_INTERVAL);
-		// The revision that brought a rate waiting for the frames keyed before it went out with
-		// the rate before, so the first frame past them leads the tables again as a revision,
-		// rather than the next table repeat. The rate waits on until a lead takes it, so a lead
-		// already due takes it instead of the frames after leading again.
-		if !self.program.psi_due && self.program.rate_from.is_some_and(|from| nanos(decode) >= from) {
-			self.program.revised = true;
+		// A keyframe may lead its tables well before its decode time.
+		if !self.program.psi_due
+			&& let RateHandoff::Draining { from } = self.program.handoff
+		{
+			let by = if kind.placed() {
+				nanos(frame.timestamp)
+			} else {
+				nanos(decode).saturating_sub(track.drain().as_nanos())
+			};
+			self.program.revised |= self.program.schedule.tables_slot(by, track.buffer().as_ref()) >= from;
 		}
 		let psi = std::mem::take(&mut self.program.revised) || cadence;
 		if psi {
@@ -4313,7 +4339,7 @@ where
 		if let Some(buffer) = buffer {
 			self.program.schedule.set_buffer(pid, buffer);
 		}
-		self.lead_tables(frame.timestamp)?;
+		self.lead_tables(place, buffer)?;
 		self.program.schedule.push_placed(
 			pid,
 			(place, decode.unwrap_or(place)),
@@ -4464,7 +4490,7 @@ where
 			);
 		}
 		let by = nanos(decode).saturating_sub(track.drain().as_nanos());
-		self.lead_tables(decode)?;
+		self.lead_tables(by, track.buffer())?;
 		let track = self.program.tracks.get(name).context("missing track")?;
 		if let Some(buffer) = self.scheduled(track) {
 			self.program.schedule.set_buffer(pid, buffer);
@@ -7042,3 +7068,6 @@ mod tests {
 		assert_eq!(removals, vec![(1_000_000_000, 1_536), (1_032_000_000, 612)]);
 	}
 }
+
+#[cfg(test)]
+mod test;

@@ -227,6 +227,12 @@ test("a reconnecting subscriber is seeded with the full current catalog", async 
 	effect.close();
 });
 
+const mediaConfigs = {
+	audio: { codec: "opus", sampleRate: 48000, numberOfChannels: 2 },
+	video: { codec: "avc1.64001f" },
+	text: { format: "vtt" },
+};
+
 for (const field of ["jitter", "delay"] as const) {
 	test(`catalog producer refuses zero ${field} before retaining an edit`, () => {
 		const catalog = new CatalogProducer();
@@ -236,13 +242,7 @@ for (const field of ["jitter", "delay"] as const) {
 					Object.assign(value, {
 						[section]: {
 							renditions: {
-								media: {
-									codec: "opus",
-									container: { kind: "legacy" },
-									sampleRate: 48000,
-									numberOfChannels: 2,
-									[field]: 0,
-								},
+								media: { ...mediaConfigs[section], container: { kind: "legacy" }, [field]: 0 },
 							},
 						},
 					});
@@ -252,6 +252,7 @@ for (const field of ["jitter", "delay"] as const) {
 		catalog.mutate((value) => {
 			expect(value.audio).toBeUndefined();
 			expect(value.video).toBeUndefined();
+			expect(value.text).toBeUndefined();
 		});
 	});
 
@@ -262,13 +263,7 @@ for (const field of ["jitter", "delay"] as const) {
 				Object.assign(value, {
 					[section]: {
 						renditions: {
-							media: {
-								codec: "opus",
-								container: { kind: "legacy" },
-								sampleRate: 48000,
-								numberOfChannels: 2,
-								[field]: 100,
-							},
+							media: { ...mediaConfigs[section], container: { kind: "legacy" }, [field]: 100 },
 						},
 					},
 				});
@@ -295,13 +290,7 @@ for (const field of ["jitter", "delay"] as const) {
 			});
 			catalog.mutate((value) => {
 				Object.assign(retained(value).renditions, {
-					media: {
-						codec: "opus",
-						container: { kind: "legacy" },
-						sampleRate: 48000,
-						numberOfChannels: 2,
-						[field]: 50,
-					},
+					media: { ...mediaConfigs[section], container: { kind: "legacy" }, [field]: 50 },
 				});
 			});
 		});

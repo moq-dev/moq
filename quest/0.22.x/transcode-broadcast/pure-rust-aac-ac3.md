@@ -29,7 +29,6 @@ Public API: additive codec availability on Linux (no breaking signatures). Wire:
 ## Required
 
 - [Raise workspace MSRV to Rust 1.96 and adopt useful 1.92 to 1.96 features](/quest/0.22.x/rust-1-96-msrv.md) - `oxideav-ac3 0.0.12` declares `rust-version = "1.95.0"`
-- [JIT audio transcoding in moq-transcode (AAC to Opus and Windows AAC)](/quest/0.22.x/transcode-broadcast/audio-rungs.md) - provides the audio rung pipeline in `moq-transcode`
 
 ## Closes
 

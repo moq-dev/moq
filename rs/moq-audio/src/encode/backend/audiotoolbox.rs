@@ -523,7 +523,7 @@ mod tests {
 		for layout in LAYOUTS {
 			let enc = Encoder::new(&aac(layout)).unwrap_or_else(|err| panic!("{layout:?}: {err}"));
 			assert_eq!(enc.name(), NAME, "{layout:?}");
-			assert_eq!(enc.folded_delay(), 2112, "{layout:?}");
+			assert_eq!(enc.unsignaled_delay(), 2112, "{layout:?}");
 			assert!(enc.bitrate().as_bps() > 0, "{layout:?}");
 		}
 	}
@@ -558,7 +558,7 @@ mod tests {
 	fn round_trip(layout: Layout, backend: decode::Backend) -> (Vec<f32>, Vec<f32>) {
 		let channels = layout.channels() as usize;
 		let mut enc = Encoder::new(&aac(layout)).unwrap();
-		let delay = enc.folded_delay();
+		let delay = enc.unsignaled_delay();
 		// Whole frames, then a partial one for the terminal drain to pad.
 		let input = tones(channels, 47 * 1024 + 500);
 
@@ -681,7 +681,7 @@ mod tests {
 		// The timeline starts at zero with the priming, so the input follows it by the encoder
 		// delay and decodes to its end: the lookahead still in the codec at finish reaches the
 		// track rather than being cut off.
-		let delay = Encoder::new(&options.config).unwrap().folded_delay();
+		let delay = Encoder::new(&options.config).unwrap().unsignaled_delay();
 		assert_eq!(decoded.len(), pcm.len() + delay * 2);
 		let tail = 2000 * 2;
 		let input = &pcm[pcm.len() - tail..];

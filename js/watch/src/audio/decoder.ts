@@ -724,7 +724,7 @@ export class Decoder {
 		);
 		const format =
 			config.container.kind === "loc"
-				? new Container.Loc.Format("audio")
+				? new Container.Loc.Format(config)
 				: config.container.kind === "raw"
 					? new Container.Raw.Format(config)
 					: config.container.kind === "cts"

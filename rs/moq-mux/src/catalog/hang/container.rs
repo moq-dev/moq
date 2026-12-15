@@ -15,7 +15,7 @@ enum Format {
 	/// have the timescale and track id available.
 	Cmaf(fmp4::Wire),
 	/// Low Overhead Container. One LOC frame per moq frame.
-	Loc(Kind),
+	Loc(Kind, Option<legacy::Audio>),
 	/// Zero-byte header: raw codec bitstream timed by the MoQ transport timestamp (DTS == PTS).
 	Raw(Kind, Option<legacy::Audio>),
 	/// QUIC varint composition time offset (in track timescale) + raw codec bitstream, timed by
@@ -38,7 +38,7 @@ impl Wire {
 
 	/// The Low Overhead Container, one LOC frame per moq frame, for `kind`.
 	pub fn loc(kind: Kind) -> Self {
-		Self(Format::Loc(kind))
+		Self(Format::Loc(kind, None))
 	}
 
 	/// The raw codec payload timed by the transport timestamp, for `kind`.
@@ -77,7 +77,7 @@ impl Wire {
 	pub(crate) fn prefix(&self, timestamp: moq_net::Timestamp) -> crate::Result<Option<bytes::Bytes>> {
 		match &self.0 {
 			Format::Legacy(kind, _) => legacy::Wire(*kind).prefix(timestamp).map(Some),
-			Format::Loc(kind) => loc::Wire(*kind).prefix(timestamp).map(Some),
+			Format::Loc(kind, _) => loc::Wire(*kind).prefix(timestamp).map(Some),
 			Format::Raw(kind, _) => Ok(Some(raw::Wire(*kind).prefix())),
 			Format::Cmaf(_) | Format::Cts(..) | Format::Mpeg2ts => Ok(None),
 		}
@@ -95,7 +95,9 @@ impl TryFrom<&hang::catalog::AudioConfig> for Wire {
 	type Error = crate::Error;
 	fn try_from(config: &hang::catalog::AudioConfig) -> crate::Result<Self> {
 		let mut container = Self::new(&config.container, Kind::Audio)?;
-		if let Format::Legacy(_, audio) | Format::Raw(_, audio) | Format::Cts(_, audio) = &mut container.0 {
+		if let Format::Legacy(_, audio) | Format::Loc(_, audio) | Format::Raw(_, audio) | Format::Cts(_, audio) =
+			&mut container.0
+		{
 			*audio = legacy::Audio::new(config);
 		}
 		Ok(container)
@@ -135,7 +137,7 @@ impl Container for Wire {
 		match &self.0 {
 			Format::Legacy(kind, _) => legacy::Wire(*kind).end(frame),
 			Format::Cmaf(cmaf) => cmaf.end(frame),
-			Format::Loc(kind) => loc::Wire(*kind).end(frame),
+			Format::Loc(kind, _) => loc::Wire(*kind).end(frame),
 			Format::Raw(kind, _) => raw::Wire(*kind).end(frame),
 			Format::Cts(kind, _) => cts::Wire(*kind).end(frame),
 			Format::Mpeg2ts => None,
@@ -144,7 +146,7 @@ impl Container for Wire {
 
 	fn kind(&self) -> Kind {
 		match &self.0 {
-			Format::Legacy(kind, _) | Format::Loc(kind) | Format::Raw(kind, _) | Format::Cts(kind, _) => *kind,
+			Format::Legacy(kind, _) | Format::Loc(kind, _) | Format::Raw(kind, _) | Format::Cts(kind, _) => *kind,
 			Format::Cmaf(wire) => <fmp4::Wire as Container>::kind(wire),
 			Format::Mpeg2ts => Kind::Data,
 		}
@@ -177,7 +179,7 @@ impl Container for Wire {
 		match &self.0 {
 			Format::Legacy(kind, _) => legacy::Wire(*kind).finish_group(group, end),
 			Format::Cmaf(wire) => wire.finish_group(group, end).map_err(Into::into),
-			Format::Loc(kind) => loc::Wire(*kind).finish_group(group, end),
+			Format::Loc(kind, _) => loc::Wire(*kind).finish_group(group, end),
 			Format::Raw(kind, _) => raw::Wire(*kind).finish_group(group, end),
 			Format::Cts(kind, _) => cts::Wire(*kind).finish_group(group, end),
 			Format::Mpeg2ts => Ok(()),
@@ -188,7 +190,7 @@ impl Container for Wire {
 		match &self.0 {
 			Format::Legacy(kind, _) => legacy::Wire(*kind).write(group, frames),
 			Format::Cmaf(cmaf) => cmaf.write(group, frames).map_err(Into::into),
-			Format::Loc(kind) => loc::Wire(*kind).write(group, frames),
+			Format::Loc(kind, _) => loc::Wire(*kind).write(group, frames),
 			Format::Raw(kind, _) => raw::Wire(*kind).write(group, frames),
 			Format::Cts(kind, _) => cts::Wire(*kind).write(group, frames),
 			Format::Mpeg2ts => raw::Wire(Kind::Data).write(group, frames),
@@ -199,7 +201,7 @@ impl Container for Wire {
 		let (mut frames, audio) = match &self.0 {
 			Format::Legacy(kind, audio) => (legacy::Wire(*kind).decode(frame)?, audio),
 			Format::Cmaf(cmaf) => return Ok(cmaf.decode(frame)?),
-			Format::Loc(kind) => return loc::Wire(*kind).decode(frame),
+			Format::Loc(kind, audio) => (loc::Wire(*kind).decode(frame)?, audio),
 			Format::Raw(kind, audio) => (raw::Wire(*kind).decode(frame)?, audio),
 			Format::Cts(kind, audio) => (cts::Wire(*kind).decode(frame)?, audio),
 			Format::Mpeg2ts => {

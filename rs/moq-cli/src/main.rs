@@ -671,9 +671,7 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 
 /// Start each stage's endpoint on the attached Origin, returning the stdin/capture pipelines.
 ///
-/// Those run on this thread instead of the JoinSet: the platform capture stream is not Send,
-/// so their futures cannot be spawned. Synchronous so its temporaries never sit in the poll
-/// frame the pipelines run under.
+/// Keep setup synchronous so its temporaries stay out of the poll frames of the pipelines.
 fn spawn_stages(
 	moq: &MoqSide,
 	stages: Vec<Command>,
@@ -780,7 +778,7 @@ async fn detach(
 	cluster.close().await;
 }
 
-/// Run the non-Send pipelines on `local`, reporting each into `tasks`.
+/// Run the pipelines on `local`, reporting each into `tasks`.
 ///
 /// The report is what makes a local pipeline end the process on the same terms as a
 /// spawned stage: it returns on stdin EOF, and a panic surfaces as an error instead

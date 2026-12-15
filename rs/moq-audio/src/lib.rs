@@ -113,3 +113,4 @@ pub use format::Format;
 pub use frame::Frame;
 pub use layout::Layout;
 pub use level::Level;
+pub use resample::Converter;

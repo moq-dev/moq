@@ -126,7 +126,7 @@ jobs:
 
       - name: NVIDIA test scope
         id: nvidia
-        if: (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main') || (github.event_name == 'push' && !github.event.deleted && github.ref == 'refs/heads/quest-queue/main/candidate')
+        if: github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main'
         run: |
           affected=$(nix develop --command just rs nvidia-affected "$BASE")
           [[ "$affected" == true || "$affected" == false ]]

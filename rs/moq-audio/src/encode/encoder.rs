@@ -433,7 +433,7 @@ impl Encoder {
 
 	/// Drop all codec history, held packets included, so a later epoch cannot
 	/// emit audio from this one.
-	pub(super) fn reset(&mut self) {
+	pub fn reset(&mut self) {
 		self.backend.reset();
 		self.started = false;
 	}
@@ -443,14 +443,18 @@ impl Encoder {
 		self.started
 	}
 
-	/// Codec priming the catalog can't signal, in codec-rate frames, which the
-	/// producer folds into its timestamps instead.
+	/// Total codec priming in frames per channel, including delay signaled in the catalog.
+	pub fn delay(&self) -> usize {
+		self.backend.delay()
+	}
+
+	/// Priming frames per channel that the catalog cannot signal and timestamps must account for.
 	///
 	/// Opus declares its lookahead as OpusHead pre-skip, which the decoder trims,
 	/// so nothing is folded. An AudioSpecificConfig has no such field, so each
 	/// AAC packet is stamped that much earlier and the priming lands before the
 	/// first input sample rather than delaying it.
-	pub(super) fn folded_delay(&self) -> usize {
+	pub fn unsignaled_delay(&self) -> usize {
 		match self.config.codec {
 			Codec::Aac => self.backend.delay(),
 			Codec::Opus | Codec::Pcm => 0,
@@ -1209,7 +1213,7 @@ mod tests {
 	#[test]
 	fn aac_finish_drains_the_encoder_delay() {
 		let mut enc = stub(&aac(Layout::Mono)).unwrap();
-		assert_eq!(enc.folded_delay(), backend::stub::DELAY);
+		assert_eq!(enc.unsignaled_delay(), backend::stub::DELAY);
 		assert!(
 			enc.encode_all(&[0.0; 1024]).unwrap().is_empty(),
 			"the stub holds its first frame"

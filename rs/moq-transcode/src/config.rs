@@ -8,6 +8,28 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::Ladder;
 
+/// An audio target offered for each language and label in the source catalog.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AudioRung {
+	/// Output codec. AAC requires a platform encoder.
+	pub codec: moq_audio::encode::Codec,
+	/// Target bits per second, or the encoder's default.
+	pub bitrate: Option<moq_net::bandwidth::Rate>,
+	/// Mono or stereo. By default keep mono and downmix wider sources to stereo.
+	pub layout: Option<moq_audio::Layout>,
+}
+
+impl AudioRung {
+	/// Use the codec's default bitrate and follow the source channel count up to stereo.
+	pub fn new(codec: moq_audio::encode::Codec) -> Self {
+		Self {
+			codec,
+			..Self::default()
+		}
+	}
+}
+
 /// Transcoder configuration for [`run`](crate::run).
 ///
 /// `#[non_exhaustive]`: build via `Config::default()` and set fields, so future
@@ -26,11 +48,16 @@ pub struct Config {
 	/// takes the rungs in any order and refuses an ambiguous ladder.
 	pub ladder: Ladder,
 
+	/// Distinct audio targets, empty by default. With [`Self::source`], a source of the
+	/// same language, label and codec serves a target if it also meets any requested
+	/// layout and bitrate cap.
+	pub audio: Vec<AudioRung>,
+
 	/// Where the source broadcast lives relative to the output broadcast, e.g.
 	/// `"."` when the output is published at `<source>/transcode.hang`. When
 	/// set, the derivative catalog references the source renditions (all video
 	/// and audio) through this path so players fetch them from the source
-	/// directly; the transcoder never proxies or subscribes them. `None` omits
+	/// directly. Only rungs with demand subscribe to the source media. `None` omits
 	/// them from the derivative catalog.
 	pub source: Option<Relative>,
 
@@ -45,7 +72,7 @@ pub struct Config {
 	/// device; CPU output downloads at the decoder and scales on the CPU.
 	pub output: moq_video::Output,
 
-	/// How many encoder sessions may be open at once, shared by every transcoder whose
+	/// How many video encoder sessions may be open at once, shared by every transcoder whose
 	/// config holds a clone. A hardware encoder refuses sessions past a device limit, which a
 	/// device shared with other work reaches sooner, so past the budget an encoder waits for
 	/// one to close instead. The default sets no budget.

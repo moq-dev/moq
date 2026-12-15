@@ -56,10 +56,10 @@ azure = ["object_store/azure-base", "object_store/reqwest", "dep:rind-object-sto
 # display, system audio and application audio capture on Linux.
 capture = ["dep:moq-video", "dep:moq-audio", "moq-video/capture", "moq-audio/capture"]
 # Just-in-time transcoding (`moq ... transcode`). Off by default because it pulls
-# in moq-video and its codec dependencies. Enable with
+# in moq-video and moq-audio. Enable with
 # `cargo build -p moq-cli --features transcode`, adding `openh264` for the
 # software fallback a GPU-less host needs.
-transcode = ["dep:moq-transcode", "dep:moq-video"]
+transcode = ["dep:moq-transcode", "dep:moq-video", "dep:moq-audio"]
 # Native playback (`moq ... play`): decode into a wgpu window and a cpal
 # speaker. Off by default because it pulls both graphics and audio device stacks
 # into a binary that may only be routing containers or serving gateways.
