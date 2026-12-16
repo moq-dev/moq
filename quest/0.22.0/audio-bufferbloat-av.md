@@ -60,4 +60,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [Probe up to a target bitrate](/quest/m3/probe/README.md) - lets an app-limited estimate rise, which the top-rung upgrade time measures
-- [ViSQOL grading](/quest/parked/audio-visqol.md) - adds a quality score to the same harness
+- [ViSQOL grading](/quest/0.22.x/audio-playout-quality/visqol.md) - adds a quality score to the same harness
