@@ -91,9 +91,9 @@ another stream, so it restarts.
 
 ## Topology
 
-List the peers each relay dials. That's the whole topology: a relay dials only
-peers from `connect`, [`api.url`](#dynamic-peer-lists), or
-[LAN discovery](#lan-discovery), never a URL learned from an announcement.
+A relay dials peers from `connect`, [`api.url`](#dynamic-peer-lists), embedded
+`Cluster::connect` registrations or [LAN discovery](#lan-discovery). It never
+dials a URL learned from an announcement.
 
 ```toml
 # us-west.toml
@@ -541,7 +541,8 @@ listener cannot dial an IPv6-only peer. Leave `connect.bind` unset.
 Without a Tokio QUIC listener, including on io\_uring workers without a
 cluster listener, dials use `connect.bind`. Static and API peers share a client.
 An ephemeral port may change after failed attempts. LAN dials take their own
-ephemeral ports.
+ephemeral ports. Without static or API peers, the first `Cluster::connect`
+registration reserves a fixed dial port until cluster close.
 
 The `/nodes` [internal endpoint](/bin/relay/http#get-nodes) lists the peers
 this relay dials, including peers still retrying, with their live transports and

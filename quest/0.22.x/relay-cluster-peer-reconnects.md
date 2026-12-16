@@ -50,7 +50,6 @@ Public API: additive `reconnects` and `last_disconnected` fields on `moq_relay::
 ## Related
 
 - [Expose push-capable outbound peer connectivity observer on moq_relay::cluster::Cluster](/quest/0.22.x/relay-cluster-peer-observer.md) - push-capable observer handle sharing the same `Nodes` backing store and `/.cluster` peer validation
-- [Programmatic Cluster::connect RAII peer handle in moq-relay](/quest/0.22.x/relay-cluster-connect-handle.md) - complementary programmatic dial registration handle
 
 ## Closes
 

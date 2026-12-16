@@ -153,7 +153,7 @@ impl Config {
 	/// publish the same `<prefix>/node` broadcast and the origin keeps only one.
 	/// Run by both `Config::resolve` and [`Cluster::new`](crate::cluster::Cluster::new),
 	/// which embedders call directly.
-	pub(crate) fn check(&self, cluster: &crate::cluster::Config) -> anyhow::Result<()> {
+	pub(crate) fn check(&self, cluster: &crate::cluster::Config) -> anyhow::Result<Option<crate::cluster::StatsPaths>> {
 		if self.mode() != Mode::Off {
 			self.prefix()?;
 		}
@@ -166,7 +166,7 @@ impl Config {
 				!self.roots,
 				"--stats-roots requires --stats-enabled or --stats-mode=full"
 			);
-			return Ok(());
+			return Ok(None);
 		}
 		// A malformed node was set, so it gets its own error rather than the missing-flag one.
 		let node = self
@@ -175,33 +175,21 @@ impl Config {
 			.map(Path::new)
 			.transpose()
 			.context("invalid stats.node")?;
-		let lan = cluster.lan.enabled;
-		let clustered = !cluster.connect.is_empty() || cluster.api.url.is_some() || cluster.node.is_some() || lan;
-		// An empty name is the root path, which publishes the shared unnamed broadcast.
-		anyhow::ensure!(
-			!clustered || node.is_some_and(|node| !node.is_empty()),
-			"Publishing stats on a clustered relay requires --stats-node, so each node publishes its own stats"
-		);
-		Ok(())
+		let paths = crate::cluster::StatsPaths {
+			prefix: Path::new(&self.prefix).context("invalid stats.prefix")?,
+			roots: self.roots,
+			named: node.is_some_and(|node| !node.is_empty()),
+		};
+		if cluster.dials_statics() || cluster.node.is_some() || cluster.lan.enabled {
+			paths.check_clustered()?;
+		}
+		Ok(Some(paths))
 	}
 
 	fn prefix(&self) -> anyhow::Result<moq_net::Prefix> {
 		let prefix: moq_net::Prefix = self.prefix.parse().context("invalid stats.prefix")?;
 		anyhow::ensure!(!prefix.is_empty(), "stats.prefix must not be empty");
 		Ok(prefix)
-	}
-
-	/// The prefix stats publish under, reserved for the relay's own publisher, and
-	/// whether each root's view is mounted under the root too; `None` when
-	/// publishing is disabled.
-	pub(crate) fn reserved(&self) -> anyhow::Result<Option<crate::cluster::StatsPaths>> {
-		if self.mode() != Mode::Full {
-			return Ok(None);
-		}
-		Ok(Some(crate::cluster::StatsPaths {
-			prefix: Path::new(&self.prefix).context("invalid stats.prefix")?,
-			roots: self.roots,
-		}))
 	}
 
 	/// Build a [`moq_stats::Producer`] and its [`moq_stats::Publisher`] from this

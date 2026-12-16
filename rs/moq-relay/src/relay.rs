@@ -317,6 +317,7 @@ impl Relay {
 		});
 		let (cluster, driver) = cluster::Cluster::new(cluster_options)?;
 		let mut cluster = cluster.with_connect(config.connect.clone(), config.quic.clone());
+		cluster.shared_mut().handoff = config.handoff.socket.is_some();
 		// Every cluster dial leaves from the socket peers reach this node at, so a NAT in
 		// front of it admits their replies and dials alike: the cluster port when there is
 		// one, else the QUIC port. The io_uring workers own theirs, so without a cluster
@@ -603,7 +604,8 @@ impl Relay {
 		// panic is reported like any critical task's, so the cluster's `run` returns
 		// it and `run_inner` still tears down on the way out.
 		let mut driver = self.driver.take().expect("only run takes the driver");
-		let critical = self.cluster.shared.critical.clone();
+		let cluster = self.cluster.clone();
+		let critical = cluster.shared.critical.clone();
 		let driving = kio::wait(move |waiter| {
 			if let Poll::Ready(Err(err)) = driver.poll(waiter) {
 				critical.fail(err);
@@ -617,6 +619,9 @@ impl Relay {
 			never = driving => match never {},
 		};
 		if let Err(err) = &result {
+			// A handle may have reserved a dial port before startup failed, before
+			// run_inner reached its normal teardown.
+			cluster.close().await;
 			ready.send_if_modified(|startup| {
 				let starting = matches!(startup, Startup::Starting);
 				if starting {
@@ -878,8 +883,9 @@ impl Relay {
 		};
 		// Box the large serving futures: a debug build copies each one into this poll's
 		// stack frame several times, and an embedder's main thread pays for that frame.
+		let mut running = Box::pin(started.run());
 		let result = tokio::select! {
-			Err(err) = Box::pin(started.run()) => Err(err).context("cluster failed"),
+			Err(err) = &mut running => Err(err).context("cluster failed"),
 			Err(err) = Box::pin(until_handed(handed.clone(), web.serve(web_routes))) => Err(err).context("web server failed"),
 			Err(err) = Box::pin(until_handed(handed.clone(), internal.serve(internal_routes))) => Err(err).context("internal server failed"),
 			Err(err) = serve_shared => Err(err).context("server failed"),
@@ -892,8 +898,11 @@ impl Relay {
 			else => Ok(()),
 		};
 
-		// Before the runtime goes, so each dialed peer drops our routes at once.
-		step("cluster.close", cluster.close()).await;
+		// Issue the client close before cancellation drops live connections.
+		// Release the dial tasks before waiting for their shutdown.
+		let closing = cluster.begin_close();
+		drop(running);
+		step("cluster.close", closing).await;
 
 		// Dropping the listener would leave its QUIC socket open until the
 		// endpoint's closing connections finish in the background, past `run`.

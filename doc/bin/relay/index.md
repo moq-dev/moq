@@ -115,6 +115,10 @@ relay.with_web(web).run().await?;
   your `Server` set that the session may not use), counts it in the drain,
   abandons a SETUP reply still pending at the drain deadline, and supervises it
   with re-checks, revocation, and the drain's GOAWAY.
+- To dial a peer by URL, keep the handle from `relay.cluster().connect(peer)?`.
+  Dropping it withdraws your registration. If only handles supply peers, set
+  credentials with `Peer::with_token`. The shared `cluster.token` requires a
+  static peer or an API list.
 - To dial a cluster peer on your own transport, take one
   `relay.cluster().peer_link(Link::Peer)` (or `Link::Upstream`) per link, keep
   it across reconnects, and hand its publisher, subscriber, limits, and stats

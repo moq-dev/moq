@@ -1938,7 +1938,7 @@ mod tests {
 			mode: Some(crate::stats::Mode::Aggregate),
 			..Default::default()
 		};
-		assert!(config.reserved().unwrap().is_none());
+		assert!(config.check(&Default::default()).unwrap().is_none());
 		let (producer, publisher) = config.build(moq_tokio::origin::spawn()).unwrap();
 		assert!(publisher.is_none());
 		let body = media_exposition(producer.registry().clone()).await;

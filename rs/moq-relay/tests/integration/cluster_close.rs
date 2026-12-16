@@ -57,6 +57,37 @@ async fn assert_closed_by_shutdown(conn: driver::connection::Connection) {
 	}
 }
 
+/// Two pending SETUPs share a listener and a client. Draining one must issue
+/// its own close even while the client stays open for the other.
+#[tokio::test]
+async fn draining_a_pending_dial_closes_only_its_connection() {
+	kio::clock::host_time();
+	moq_tokio::crypto::install_default();
+	let (connect, quic) = dial_template();
+	let server = bare_server(&connect);
+	let mut listen = moq_tokio::listen::Config::default();
+	listen.bind = Some("127.0.0.1:0".parse().unwrap());
+	listen.tls.generate = vec!["localhost".into()];
+	let listener = listen.init(Default::default()).unwrap();
+	let mut config = moq_tokio::client::Config::default();
+	config.connect = connect;
+	config.quic = quic;
+	config.dialer = listener.dialer();
+	let client = config.init().unwrap();
+	let url = peer_url(&server).parse::<url::Url>().unwrap();
+	let first = client.connect(url.clone());
+	let one = accept(&server).await;
+	let second = client.connect(url);
+	let two = accept(&server).await;
+
+	first.drain(TIMEOUT).await.unwrap();
+	assert_closed_by_shutdown(one).await;
+	assert!(two.close_reason().is_none());
+	second.drain(TIMEOUT).await.unwrap();
+	assert_closed_by_shutdown(two).await;
+	client.close().await;
+}
+
 #[tokio::test]
 async fn closing_a_cluster_closes_its_static_dials() {
 	let _ = rind_rustls::default_provider().install_default();

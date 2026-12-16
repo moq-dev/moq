@@ -94,9 +94,110 @@ impl From<moq_net::setup::Token> for Credentials {
 	}
 }
 
+enum Transports {
+	Sockets {
+		quic: bool,
+		websocket: bool,
+	},
+	#[cfg(feature = "test-support")]
+	Host {
+		quic: bool,
+	},
+	#[cfg(any(test, feature = "test-support"))]
+	Network,
+}
+
+impl Transports {
+	fn dialable(self, url: &Url, client_cert: bool) -> crate::Result<()> {
+		let scheme = url.scheme();
+		// A configured certificate is never silently dropped. `http://` trusts a fingerprint
+		// fetched over plaintext and falls back to `ws://`, and `ws://`, `tcp://`, and
+		// `unix://` carry no TLS, so none can present it to an authenticated server.
+		if client_cert && matches!(scheme, "http" | "ws" | "tcp" | "unix") {
+			return Err(Error::ClientCertScheme(scheme.to_string()));
+		}
+		let (quic, websocket) = match self {
+			Self::Sockets { quic, websocket } => (quic, websocket),
+			#[cfg(any(test, feature = "test-support"))]
+			Self::Network => return Ok(()),
+			#[cfg(feature = "test-support")]
+			Self::Host { quic } => {
+				if !simulated_scheme(scheme) {
+					return Err(Error::SimScheme(scheme.to_string()));
+				}
+				return match quic {
+					true => Ok(()),
+					false => Err(Error::Undialable {
+						scheme: scheme.to_string(),
+						missing: Missing::Quic,
+					}),
+				};
+			}
+		};
+		let missing = match scheme {
+			"tcp" | "tls" => None,
+			"unix" if cfg!(unix) => None,
+			"ws" | "wss" => (!websocket).then_some(Missing::WebSocket),
+			"http" | "https" => (!quic && !websocket).then_some(Missing::QuicOrWebSocket),
+			"moqt" | "moql" => (!quic).then_some(Missing::Quic),
+			_ => Some(Missing::Transport),
+		};
+		match missing {
+			None => Ok(()),
+			Some(missing) => Err(Error::Undialable {
+				scheme: scheme.to_string(),
+				missing,
+			}),
+		}
+	}
+}
+
 impl Config {
+	// A dialer replaces the socket these would pick, so neither may be quietly ignored.
+	fn check_dialer(&self) -> crate::Result<()> {
+		if self.dialer.is_some() {
+			if self.connect.bind.is_some() {
+				return Err(Error::DialerConflict("connect.bind"));
+			}
+			#[cfg(feature = "test-support")]
+			if self.sim.is_some() {
+				return Err(Error::DialerConflict("sim"));
+			}
+		}
+		Ok(())
+	}
+
+	/// Check whether the configured transports can carry this URL without opening sockets
+	/// or loading certificates. [Initialization](Self::init) can still fail.
+	pub fn dialable(&self, url: &Url) -> crate::Result<()> {
+		self.check_dialer()?;
+		let quic = kuic::crypto::runs_quic(&crate::crypto::provider());
+		if !quic && self.dialer.is_some() {
+			return Err(missing_quic_suite());
+		}
+		let quic = quic && self.dialer.as_ref().is_none_or(crate::quic::Dialer::is_running);
+		let client_cert = crate::tls::has_client_cert(&self.connect.tls);
+		#[cfg(feature = "test-support")]
+		{
+			if matches!(self.sim, Some(Sim::Host(_)))
+				|| self.dialer.as_ref().is_some_and(crate::quic::Dialer::is_simulated)
+			{
+				return Transports::Host { quic }.dialable(url, client_cert);
+			}
+			if matches!(self.sim, Some(Sim::Network(_))) {
+				return Transports::Network.dialable(url, client_cert);
+			}
+		}
+		Transports::Sockets {
+			quic,
+			websocket: self.connect.websocket.resolve().enabled,
+		}
+		.dialable(url, client_cert)
+	}
+
 	/// Build the [`Client`] this config describes, binding the QUIC socket up front.
 	pub fn init(self) -> crate::Result<Client> {
+		self.check_dialer()?;
 		let Config {
 			connect: config,
 			quic,
@@ -117,16 +218,6 @@ impl Config {
 		config.backoff.validate()?;
 		if config.resolve().timeout.is_some_and(|timeout| timeout.is_zero()) {
 			return Err(Error::ZeroBound("connect.timeout"));
-		}
-		// A dialer replaces the socket these would pick, so neither may be quietly ignored.
-		if dialer.is_some() {
-			if config.bind.is_some() {
-				return Err(Error::DialerConflict("connect.bind"));
-			}
-			#[cfg(feature = "test-support")]
-			if sim.is_some() {
-				return Err(Error::DialerConflict("sim"));
-			}
 		}
 
 		// Only the rustls-backed transports use this. The plaintext qmux
@@ -245,7 +336,7 @@ pub struct Client {
 	/// What `tls` was built from, which names the server each TLS dial verified.
 	trust: crate::tls::Connect,
 	/// `None` when the TLS config's provider can't run QUIC, so only the stream transports dial.
-	quic: Option<crate::quic::Client>,
+	pub(crate) quic: Option<crate::quic::Client>,
 	/// The settings each qmux dial starts from: the `[quic]` windows and stream count, so a
 	/// qmux session takes the same per-session numbers as a QUIC one.
 	qmux: qmux::Config,
@@ -390,58 +481,24 @@ impl Client {
 	/// [`Self::connect`] fails an attempt with the same error, which never succeeds on retry.
 	/// Check a configured peer here to refuse it up front rather than redial it forever.
 	pub fn dialable(&self, url: &Url) -> crate::Result<()> {
-		let scheme = url.scheme();
-		// A configured certificate is never silently dropped. `http://` trusts a fingerprint
-		// fetched over plaintext and falls back to `ws://`, and `ws://`, `tcp://`, and
-		// `unix://` carry no TLS, so none can present it to an authenticated server.
-		if self.client_cert && matches!(scheme, "http" | "ws" | "tcp" | "unix") {
-			return Err(Error::ClientCertScheme(scheme.to_string()));
-		}
-		// An explicitly closed QUIC endpoint cannot open another socket.
 		let quic = self.quic.as_ref().is_some_and(|quic| !quic.is_closed());
 		#[cfg(feature = "test-support")]
-		if self.simulated() {
-			if !simulated_scheme(scheme) {
-				return Err(Error::SimScheme(scheme.to_string()));
-			}
-			return match quic {
-				true => Ok(()),
-				false => Err(Error::Undialable {
-					scheme: scheme.to_string(),
-					missing: Missing::Quic,
-				}),
-			};
+		if self.quic.as_ref().is_some_and(crate::quic::Client::is_simulated) {
+			return Transports::Host { quic }.dialable(url, self.client_cert);
 		}
 		#[cfg(test)]
 		if self.dialer.is_some() {
-			return Ok(());
+			return Transports::Network.dialable(url, self.client_cert);
 		}
 		#[cfg(feature = "test-support")]
 		if self.network.is_some() {
-			return Ok(());
+			return Transports::Network.dialable(url, self.client_cert);
 		}
-		let websocket = self.websocket.resolve().enabled;
-		let missing = match scheme {
-			"tcp" | "tls" => None,
-			"unix" if cfg!(unix) => None,
-			"ws" | "wss" => (!websocket).then_some(Missing::WebSocket),
-			"http" | "https" => (!quic && !websocket).then_some(Missing::QuicOrWebSocket),
-			"moqt" | "moql" => (!quic).then_some(Missing::Quic),
-			_ => Some(Missing::Transport),
-		};
-		match missing {
-			None => Ok(()),
-			Some(missing) => Err(Error::Undialable {
-				scheme: scheme.to_string(),
-				missing,
-			}),
+		Transports::Sockets {
+			quic,
+			websocket: self.websocket.resolve().enabled,
 		}
-	}
-
-	/// Whether QUIC binds on a simulated host, where no other transport can dial.
-	#[cfg(feature = "test-support")]
-	fn simulated(&self) -> bool {
-		self.quic.as_ref().is_some_and(crate::quic::Client::is_simulated)
+		.dialable(url, self.client_cert)
 	}
 
 	/// The QUIC endpoint, or why there is none.
@@ -930,9 +987,9 @@ mod tests {
 	/// scheme and what the client lacks, and never works.
 	#[tokio::test]
 	async fn an_undialable_url_never_works() {
-		let mut config = crate::connect::Config::default();
-		config.websocket.enabled = Some(false);
-		let client = config.init(Default::default()).unwrap().with_reconnect(false);
+		let mut config = Config::default();
+		config.connect.websocket.enabled = Some(false);
+		let client = config.clone().init().unwrap().with_reconnect(false);
 		for (url, missing) in [
 			("wss://relay.invalid/", Missing::WebSocket),
 			("ws://relay.invalid/", Missing::WebSocket),
@@ -945,10 +1002,9 @@ mod tests {
 				scheme: scheme.clone(),
 				missing,
 			};
-			assert_eq!(
-				client.dialable(&url).map_err(|err| err.to_string()),
-				Err(want.to_string())
-			);
+			for result in [config.dialable(&url), client.dialable(&url)] {
+				assert_eq!(result.map_err(|err| err.to_string()), Err(want.to_string()));
+			}
 			let Err(err) = client.connect(url.clone()).await else {
 				panic!("{url} connected");
 			};
@@ -960,9 +1016,11 @@ mod tests {
 			assert_eq!(err.retry(), moq_net::Retry::Never, "{url}: {err}");
 		}
 		// Every scheme a transport carries stays dialable.
-		let client = crate::connect::Config::default().init(Default::default()).unwrap();
+		let config = Config::default();
+		let client = config.clone().init().unwrap();
 		for scheme in ["http", "https", "moqt", "moql", "ws", "wss", "tcp", "tls"] {
 			let url: Url = format!("{scheme}://relay.invalid/").parse().unwrap();
+			assert!(config.dialable(&url).is_ok(), "{url}");
 			assert!(client.dialable(&url).is_ok(), "{url}");
 		}
 		#[cfg(unix)]

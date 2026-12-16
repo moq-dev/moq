@@ -272,6 +272,7 @@ pub(crate) struct Client {
 	/// Weak handles let close reach all of them without retaining abandoned sockets.
 	/// A client on a [`Dialer`] owns no endpoint, so close reaches its connections instead.
 	endpoints: Arc<Mutex<Endpoints>>,
+	pub(crate) owner: Option<crate::connection::CloseGuard>,
 	bind: Bind,
 	pub transport: driver::transport::Config,
 	/// Whether an `http://` URL may bootstrap a pin (see [crate::tls::allows_http_bootstrap]).
@@ -310,6 +311,14 @@ pub struct Dialer {
 }
 
 impl Dialer {
+	pub(crate) fn is_running(&self) -> bool {
+		self.endpoint.is_running()
+	}
+	#[cfg(feature = "test-support")]
+	pub(crate) fn is_simulated(&self) -> bool {
+		self.simulated
+	}
+
 	/// The listening address every dial leaves from.
 	pub fn local_addr(&self) -> net::SocketAddr {
 		self.endpoint.local_addr()
@@ -446,6 +455,7 @@ impl Client {
 		Ok(Self {
 			quic,
 			endpoints,
+			owner: None,
 			bind,
 			transport,
 			http_bootstrap: crate::tls::allows_http_bootstrap(&config.tls),
@@ -507,6 +517,9 @@ impl Client {
 	fn dialed(&self, connecting: &driver::connection::Connecting) {
 		if !matches!(self.bind, Bind::Server(_)) {
 			return;
+		}
+		if let Some(owner) = &self.owner {
+			owner.lock().unwrap().dialed(connecting.watch());
 		}
 		let conn = connecting.watch();
 		let mut endpoints = self.endpoints.lock().unwrap();

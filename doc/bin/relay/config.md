@@ -610,10 +610,11 @@ steering its own connections by connection ID, so handoff needs
 `[runtime] workers` (tokio or io\_uring) and halves the most workers a relay
 runs to 128. The new relay serves the old one's worker count, logging a warning
 when the config asks for another. A relay still serving beside the one it
-replaced refuses a third until that one exits. A relay on the io\_uring
-workers dialing static or API cluster peers needs `[connect] bind` on port 0:
-their shared dial socket on a fixed port is bound at startup and not handed on.
-A tokio relay's dials leave from its QUIC port, which is handed on. Packets on the QUIC port that
+replaced refuses a third until that one exits. The QUIC listener is handed on.
+Handoff cannot transfer a separate fixed dial socket. Without a Tokio QUIC
+listener, including on io\_uring workers, use port 0 for `[connect] bind`.
+A fixed port prevents startup with static or API peers and makes
+`Cluster::connect` reject new peers. Packets on the QUIC port that
 are not QUIC, such as WebRTC, go to the newest relay, so a WebRTC session on the old
 relay ends at the handoff.
 

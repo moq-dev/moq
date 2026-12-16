@@ -14,7 +14,7 @@ Verified state on `main`:
 - `rs/moq-relay/src/nodes.rs` (`pub(crate) struct Nodes`) already tracks every configured outbound peer keyed by canonical, credential-free `PeerKey`, along with live sessions (`conn` id + `moq_tokio::Transport`) and `last_connected: Option<kio::clock::Instant>`, retaining entries across disconnects/retrying/replacement dials and retiring them on `Nodes::retain` (`rs/moq-relay/src/cluster.rs:1593,1599`).
 - `Cluster` (`rs/moq-relay/src/cluster.rs:1715-1770`, accessible to embedders via `Relay::cluster()` at `rs/moq-relay/src/relay.rs:496`) holds `pub(crate) nodes: crate::nodes::Nodes` on `Shared`, which today is wired only to the internal HTTP `/nodes` handler (`rs/moq-relay/src/internal.rs:250,473`).
 - `Nodes` currently uses a plain `Arc<Mutex<State>>` with no change notification; `rs/moq-relay` uses `kio` (`kio::Producer` / `poll_*` with `#[cfg_attr(feature = "async", kio::wrapper)]`) rather than exposing Tokio channel types in public APIs.
-- Open PR [#11910](https://github.com/moq-dev/moq/pull/11910) ([Programmatic Cluster::connect RAII peer handle in moq-relay](/quest/0.22.x/relay-cluster-connect-handle.md)) controls dial registration lifetime only and does not report session connectivity state.
+- [#11910](https://github.com/moq-dev/moq/pull/11910) controls dial registration lifetime only and does not report session connectivity state.
 
 Implementation guidance:
 - **Public observer API (`rs/moq-relay/src/cluster.rs`, `rs/moq-relay/src/nodes.rs`)**:
@@ -41,7 +41,6 @@ Public API: additive observer handle and `#[non_exhaustive]` peer snapshot types
 ## Related
 
 - [Track per-peer reconnects, disconnect timestamps, and state-transition logs in moq-relay cluster](/quest/0.22.x/relay-cluster-peer-reconnects.md) - sibling reconnect tracking and state-transition logging sharing the same `Nodes` backing store and `/.cluster` peer validation
-- [Programmatic Cluster::connect RAII peer handle in moq-relay](/quest/0.22.x/relay-cluster-connect-handle.md) - complementary programmatic dial registration handle (does not report session connectivity)
 
 ## Closes
 

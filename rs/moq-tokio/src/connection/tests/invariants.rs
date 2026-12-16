@@ -28,7 +28,9 @@ impl Scenario for Step {
 		for step in trace {
 			match step {
 				Retry => loop_state.as_ref().unwrap().retrying(&error),
-				Abort => *loop_state.as_ref().unwrap().closed.lock().unwrap() = Some(moq_net::Error::Closed),
+				Abort => {
+					*loop_state.as_ref().unwrap().closed.lock().unwrap() = CloseState::Closed(moq_net::Error::Closed)
+				}
 				Finish => loop_state.as_ref().unwrap().end(Some(error.clone())),
 				DropLoop => drop(loop_state.take()),
 				Read => {

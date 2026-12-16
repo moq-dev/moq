@@ -562,7 +562,7 @@ impl Shared {
 		// Held across the publish: see [`CloseGuard`]. A close that already ran is
 		// honored here rather than leaving this session parked in the final state.
 		let closed = self.closed.lock().unwrap();
-		if let Some(err) = closed.as_ref() {
+		if let CloseState::Closed(err) = &*closed {
 			session.abort(err.clone());
 			return;
 		}
@@ -714,7 +714,10 @@ impl Shared {
 	/// retrying anymore, so [`Monitor::failure`] stops reporting.
 	fn end(&self, err: Option<Error>) {
 		// No session will present the tokens again, so they end with the loop.
-		let aborted = self.closed.lock().unwrap().clone();
+		let aborted = match &*self.closed.lock().unwrap() {
+			CloseState::Open(_) => None,
+			CloseState::Closed(err) => Some(err.clone()),
+		};
 		// A stop the caller asked for is no failure, even when the loop saw the session
 		// it closed end first and gave up with that, before its task was aborted.
 		let err = err.filter(|_| aborted.is_none());
@@ -1193,7 +1196,32 @@ impl Drop for Hold {
 /// refcount drop instead of carrying the caller's error code to the peer. Both
 /// sides take this lock around their `state` access, so the session is either
 /// published before the close is recorded or refused after it.
-type CloseGuard = std::sync::Arc<std::sync::Mutex<Option<moq_net::Error>>>;
+pub(crate) type CloseGuard = std::sync::Arc<std::sync::Mutex<CloseState>>;
+
+pub(crate) enum CloseState {
+	// Only this loop's connections on a shared listener. Leave other dials
+	// on the same client running when a drain interrupts a pending SETUP.
+	Open(Vec<crate::quic::driver::connection::Watch>),
+	Closed(moq_net::Error),
+}
+
+impl Default for CloseState {
+	fn default() -> Self {
+		Self::Open(Vec::new())
+	}
+}
+
+impl CloseState {
+	pub(crate) fn dialed(&mut self, dial: crate::quic::driver::connection::Watch) {
+		match self {
+			Self::Open(dials) => {
+				dials.retain(|dial| dial.is_live());
+				dials.push(dial);
+			}
+			Self::Closed(_) => drop(dial.close(crate::quic::driver::VarInt::from_u32(0), "client shutdown")),
+		}
+	}
+}
 
 impl Connecting {
 	pub(crate) fn new(client: Client, addrs: Addrs) -> Self {
@@ -1234,9 +1262,12 @@ impl Connection {
 		// route one learned is then never another's to announce, such as a successor's
 		// grant check judging what its draining predecessor learned.
 		let peer_node = client.peer_node.unwrap_or_else(moq_net::NodeId::random);
-		let client = client.with_peer_node(peer_node);
+		let mut client = client.with_peer_node(peer_node);
 
 		let closed: CloseGuard = Default::default();
+		if let Some(quic) = &mut client.quic {
+			quic.owner = Some(closed.clone());
+		}
 		let task_closed = closed.clone();
 		// Own final-state publication before spawning: aborting an unpolled task
 		// must still drop Shared and publish its terminal revision.
@@ -1303,7 +1334,7 @@ impl Connection {
 		// in the abort window is refused rather than parked: see [`CloseGuard`].
 		let session = {
 			let mut closed = self.task.closed.lock().unwrap();
-			*closed = Some(err.clone());
+			*closed = CloseState::Closed(err.clone());
 			self.state.read().lifecycle.live().map(|live| live.session.clone())
 		};
 		if let Some(session) = session {
@@ -1436,13 +1467,26 @@ impl Connection {
 		// Refuse redials and take the sessions under one lock: see [`CloseGuard`].
 		let taken = {
 			let mut closed = self.task.closed.lock().unwrap();
-			*closed = Some(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+			let previous = std::mem::replace(
+				&mut *closed,
+				CloseState::Closed(moq_net::Error::Stream(moq_net::StreamError::Cancel)),
+			);
 			let state = self.state.read();
 			let session = state.lifecycle.live().map(|live| live.session.clone());
 			let predecessor = state
 				.lifecycle
 				.predecessor()
 				.map(|predecessor| (predecessor.session.clone(), predecessor.deadline));
+			// A published session owns its graceful close. With no session to
+			// drain, issue the transport close before abort drops a pending SETUP.
+			if session.is_none()
+				&& predecessor.is_none()
+				&& let CloseState::Open(dials) = previous
+			{
+				for dial in dials {
+					drop(dial.close(crate::quic::driver::VarInt::from_u32(0), "client shutdown"));
+				}
+			}
 			(session, predecessor)
 		};
 		self.task.handle.abort();
@@ -2415,7 +2459,7 @@ mod tests {
 	fn a_loop_ending_on_an_aborted_session_is_still_a_clean_stop() {
 		let shared = shared();
 		let state = shared.state.consume();
-		*shared.closed.lock().unwrap() = Some(moq_net::Error::Stream(moq_net::StreamError::App(9)));
+		*shared.closed.lock().unwrap() = CloseState::Closed(moq_net::Error::Stream(moq_net::StreamError::App(9)));
 		shared.end(Some(Error::MoqNet(moq_net::Error::Stream(
 			moq_net::StreamError::Cancel,
 		))));
