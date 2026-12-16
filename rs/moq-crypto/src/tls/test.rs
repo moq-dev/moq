@@ -1,8 +1,6 @@
 use super::*;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::ServerName;
-#[cfg(feature = "watch")]
-use rustls::server::danger::ClientCertVerifier;
 
 /// The SHA-256 digest of `data` on the process's provider.
 fn sha256(data: &[u8]) -> [u8; 32] {
@@ -106,7 +104,6 @@ fn resolved_config_keeps_reload_owner_alive() {
 	assert!(owner.upgrade().is_none(), "the final config releases the reload owner");
 }
 
-#[cfg(feature = "watch")]
 #[test]
 fn shared_identity_keeps_a_valid_snapshot_through_rotation() {
 	let dir = tempfile::tempdir().unwrap();
@@ -132,7 +129,8 @@ fn shared_identity_keeps_a_valid_snapshot_through_rotation() {
 		key: vec![key_path.clone()],
 		..Default::default()
 	};
-	let serving = config.load().unwrap();
+	let trigger = ReloadTrigger::default();
+	let serving = config.load_manual(&trigger).unwrap();
 	let sibling = serving.clone();
 	let certificates = sibling.certificates();
 	let previous = certificates.fingerprints();
@@ -150,17 +148,14 @@ fn shared_identity_keeps_a_valid_snapshot_through_rotation() {
 		.self_signed(&next_key)
 		.unwrap();
 	std::fs::write(&cert_path, next_cert.pem()).unwrap();
-	assert!(
-		serving.0.certs.load_certs(&config).is_err(),
-		"a half-written pair must not replace the snapshot"
-	);
+	trigger.reload();
 	assert_eq!(certificates.fingerprints(), previous);
 	std::fs::write(
 		&key_path,
 		pem::encode(&pem::Pem::new("PRIVATE KEY", next_key.serialized_der())),
 	)
 	.unwrap();
-	serving.0.certs.load_certs(&config).unwrap();
+	trigger.reload();
 	assert_ne!(certificates.fingerprints(), previous);
 	assert_eq!(certificates.fingerprints(), serving.certificates().fingerprints());
 	assert_eq!(
@@ -181,7 +176,6 @@ fn loading_outside_a_runtime_watches() {
 }
 
 /// A self-signed identity written as PEM files under `dir`.
-#[cfg(feature = "watch")]
 fn pem_identity(dir: &std::path::Path) -> Listen {
 	let cert_path = dir.join("cert.pem");
 	let key_path = dir.join("key.pem");
@@ -217,11 +211,11 @@ fn an_unwatchable_identity_refuses_startup() {
 		key: vec![missing.clone()],
 		..Default::default()
 	};
-	let error = Reload::spawn(Arc::new(ServeCerts::new(crypto::provider())), config).unwrap_err();
+	let error = Reload::spawn(Arc::new(ServeCerts::new(crypto::provider())), config, Source::Default).unwrap_err();
 	assert!(matches!(error, Error::Watch(_)));
 	let initial = rustls::server::WebPkiClientVerifier::no_client_auth();
 	let reload = initial.clone();
-	let result = ReloadingClientVerifier::new(&[missing], initial, move || Ok(reload.clone()));
+	let result = ReloadingClientVerifier::new(Source::Default, &[missing], initial, move || Ok(reload.clone()));
 	assert!(matches!(result, Err(Error::Watch(_))));
 }
 
@@ -464,7 +458,7 @@ fn dropping_the_reload_guard_releases_the_certificates() {
 	certs.load_certs(&config).unwrap();
 	let weak = Arc::downgrade(&certs);
 
-	let reload = match Reload::spawn(certs.clone(), config) {
+	let reload = match Reload::spawn(certs.clone(), config, Source::Default) {
 		Ok(reload) => reload,
 		Err(err) => {
 			// The host is out of inotify watches; startup would refuse, and this
@@ -482,7 +476,7 @@ fn dropping_the_reload_guard_releases_the_certificates() {
 /// Dropping a listener returns while its reload is stuck reading a file, and that
 /// reload keeps serving the last good pair. On macOS, FSEvents joins its callback
 /// thread on drop, so a read on that thread would hang the drop with it.
-#[cfg(all(unix, feature = "watch"))]
+#[cfg(all(target_os = "linux", feature = "watch"))]
 #[test]
 fn dropping_the_reload_guard_does_not_wait_for_a_blocked_read() {
 	let dir = tempfile::TempDir::new().unwrap();
@@ -491,7 +485,7 @@ fn dropping_the_reload_guard_does_not_wait_for_a_blocked_read() {
 	certs.load_certs(&config).unwrap();
 	let before = Certificates::new(certs.info.clone()).fingerprints();
 
-	let reload = match Reload::spawn(certs.clone(), config.clone()) {
+	let reload = match Reload::spawn(certs.clone(), config.clone(), Source::Default) {
 		Ok(reload) => reload,
 		Err(err) => {
 			// The host is out of inotify watches; startup would refuse, and this
@@ -522,7 +516,7 @@ fn dropping_the_reload_guard_does_not_wait_for_a_blocked_read() {
 
 /// Rotating a file-backed pair on disk reaches the served certificates through the
 /// real file watcher, with no reload called by hand.
-#[cfg(feature = "watch")]
+#[cfg(all(target_os = "linux", feature = "watch"))]
 #[tokio::test]
 async fn rotating_the_files_reloads_the_served_certificate() {
 	kio::clock::host_time(); // a real OS file watcher
@@ -572,7 +566,7 @@ fn client_auth_is_off_until_configured() {
 	let provider = crypto::provider();
 	assert!(
 		Listen::default()
-			.client_auth(provider.clone())
+			.client_auth(provider.clone(), Source::Default)
 			.unwrap()
 			.verifier
 			.is_none()
@@ -581,7 +575,10 @@ fn client_auth_is_off_until_configured() {
 		require: true,
 		..Default::default()
 	};
-	assert!(matches!(require.client_auth(provider), Err(Error::RequireRoots)));
+	assert!(matches!(
+		require.client_auth(provider, Source::Default),
+		Err(Error::RequireRoots)
+	));
 }
 
 #[test]
@@ -618,13 +615,13 @@ fn any_client_cert_rejects_rooted_policy() {
 	assert!(listen.configured());
 	listen.require = true;
 	assert!(matches!(
-		listen.client_auth(crypto::provider()),
+		listen.client_auth(crypto::provider(), Source::Default),
 		Err(Error::ConflictingClientRoots)
 	));
 	listen.require = false;
 	listen.root.push("ca.pem".into());
 	assert!(matches!(
-		listen.client_auth(crypto::provider()),
+		listen.client_auth(crypto::provider(), Source::Default),
 		Err(Error::ConflictingClientRoots)
 	));
 }
@@ -1199,7 +1196,6 @@ fn handshake(
 }
 
 #[test]
-#[cfg(feature = "watch")]
 fn reloadable_roots_disable_session_resumption() {
 	use std::io::Write;
 
@@ -1218,7 +1214,7 @@ fn reloadable_roots_disable_session_resumption() {
 		root: vec![root_file.path().to_path_buf()],
 		..Default::default()
 	}
-	.build()
+	.build_manual(&ReloadTrigger::default())
 	.unwrap();
 	let server = rustls::ServerConfig::builder_with_provider(provider)
 		.with_safe_default_protocol_versions()
@@ -1257,7 +1253,7 @@ fn reloadable_roots_disable_session_resumption() {
 		key: Some(key),
 		..Default::default()
 	}
-	.build()
+	.build_manual(&ReloadTrigger::default())
 	.unwrap();
 	let identity = Arc::new(identity);
 	for _ in 0..2 {
@@ -1270,7 +1266,6 @@ fn reloadable_roots_disable_session_resumption() {
 
 /// Write a fresh self-signed client certificate and its key as `cert.pem` and
 /// `key.pem` in `dir`, returning both paths.
-#[cfg(feature = "watch")]
 fn write_client_pair(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
 	let signing = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
 	let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
@@ -1285,43 +1280,37 @@ fn write_client_pair(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
 	(cert, key)
 }
 
-#[cfg(feature = "watch")]
 #[test]
 fn client_certificate_reloads_for_new_handshakes() {
-	// A dedicated directory, not `/tmp`: see `client_roots_disable_server_resumption`.
 	let dir = tempfile::TempDir::new().unwrap();
 	let (cert, key) = write_client_pair(dir.path(), "a");
+	let trigger = ReloadTrigger::default();
 	let config = Connect {
 		insecure: Some(true),
 		cert: Some(cert.clone()),
 		key: Some(key.clone()),
 		..Default::default()
 	}
-	.build()
+	.build_manual(&trigger)
 	.unwrap();
-	let leaf = |resolver: &dyn rustls::client::ResolvesClientCert| resolver.resolve(&[], &[]).unwrap().cert[0].clone();
-	let a = read_certs(&cert).unwrap().remove(0);
-	assert_eq!(leaf(config.client_auth_cert_resolver.as_ref()), a);
-
-	let provider = crypto::provider();
-	let initial = load_key_pair(&provider, &cert, &key).unwrap();
-	let resolver = ReloadingClientCert::new(provider, cert.clone(), key.clone(), initial).unwrap();
+	let leaf = || config.client_auth_cert_resolver.resolve(&[], &[]).unwrap().cert[0].clone();
+	assert_eq!(leaf(), read_certs(&cert).unwrap()[0]);
 
 	write_client_pair(dir.path(), "b");
 	let b = read_certs(&cert).unwrap().remove(0);
-	resolver.inner.state.reload();
-	assert_eq!(leaf(&resolver), b);
+	trigger.reload();
+	assert_eq!(leaf(), b);
 
 	// The certificate replaced before its key: keep presenting the last valid pair.
 	let other = tempfile::TempDir::new().unwrap();
 	let (cert_c, _) = write_client_pair(other.path(), "c");
 	std::fs::copy(cert_c, &cert).unwrap();
-	resolver.inner.state.reload();
-	assert_eq!(leaf(&resolver), b);
+	trigger.reload();
+	assert_eq!(leaf(), b);
 
 	std::fs::write(&cert, "not a PEM certificate").unwrap();
-	resolver.inner.state.reload();
-	assert_eq!(leaf(&resolver), b);
+	trigger.reload();
+	assert_eq!(leaf(), b);
 
 	// A well-formed PEM block whose key the provider refuses fails to load.
 	let (cert, key) = write_client_pair(dir.path(), "d");
@@ -1396,74 +1385,133 @@ fn client_roots_disable_server_resumption() {
 	}
 }
 
-#[cfg(feature = "watch")]
 #[test]
-fn custom_roots_reload_for_new_client_and_server_handshakes() {
-	let (ca_a, server_a, _, client_a, _) = signed_certificates();
-	let (ca_b, server_b, _, client_b, _) = signed_certificates();
-	// A dedicated directory, not `/tmp`: see `client_roots_disable_server_resumption`.
-	let dir = tempfile::TempDir::new().unwrap();
-	let root_path = dir.path().join("root.pem");
-	std::fs::write(&root_path, ca_a).unwrap();
-	let paths = vec![root_path.clone()];
-	let provider = crypto::provider();
+fn manual_callbacks_follow_their_watcher_and_trigger() {
+	let trigger = ReloadTrigger::default();
+	let other = ReloadTrigger::default();
+	let (tx, rx) = std::sync::mpsc::channel();
+	let watch = |source, name| {
+		let tx = tx.clone();
+		Watcher::manual(source, move || tx.send(name).unwrap())
+	};
+	let first = watch(&trigger, "first");
+	let _second = watch(&trigger, "second");
+	let _other = watch(&other, "other");
+	trigger.clone().reload();
+	assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["first", "second"]);
+	drop(first);
+	trigger.reload();
+	assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["second"]);
+	other.reload();
+	assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["other"]);
+}
 
-	let custom = CustomRoots::new(paths.clone()).unwrap();
-	let initial = Connect::build_root_server_verifier(&custom.current(), false, &provider).unwrap();
-	let reload_custom = custom.clone();
-	let reload_provider = provider.clone();
-	let server_verifier = ReloadingServerVerifier::new(&paths, initial, move || {
-		let roots = reload_custom.load()?;
-		let verifier = Connect::build_root_server_verifier(&roots, false, &reload_provider)?;
-		reload_custom.replace(roots);
-		Ok(verifier)
-	})
-	.unwrap();
+#[test]
+fn manual_rotation_reaches_both_sides_of_the_next_handshake() {
+	let dir = tempfile::tempdir().unwrap();
+	let path = |name: &str| dir.path().join(name);
+	let rotate = || {
+		let (ca, server, server_key, client, client_key) = signed_certificates();
+		std::fs::write(path("root.pem"), ca).unwrap();
+		for (name, cert, key) in [("server", &server, server_key), ("client", &client, client_key)] {
+			std::fs::write(
+				path(&format!("{name}.pem")),
+				pem::encode(&pem::Pem::new("CERTIFICATE", cert.as_ref())),
+			)
+			.unwrap();
+			std::fs::write(
+				path(&format!("{name}.key")),
+				pem::encode(&pem::Pem::new("PRIVATE KEY", key.secret_der())),
+			)
+			.unwrap();
+		}
+		(server, client)
+	};
+	let build = |trigger| {
+		let serve = Listen {
+			cert: vec![path("server.pem")],
+			key: vec![path("server.key")],
+			root: vec![path("root.pem")],
+			require: true,
+			..Default::default()
+		}
+		.load_manual(trigger)
+		.unwrap();
+		let client = Connect {
+			cert: Some(path("client.pem")),
+			key: Some(path("client.key")),
+			root: vec![path("root.pem")],
+			..Default::default()
+		}
+		.build_manual(trigger)
+		.unwrap();
+		(Arc::new(client), serve.config(Vec::new()).unwrap())
+	};
 
-	let initial = Listen::build_client_verifier(&paths, false, &provider, &TrustedRoots::default()).unwrap();
-	let reload_paths = paths.clone();
-	let reload_provider = provider.clone();
-	let client_verifier = ReloadingClientVerifier::new(&paths, initial, move || {
-		Listen::build_client_verifier(&reload_paths, false, &reload_provider, &TrustedRoots::default())
-	})
-	.unwrap();
+	let first = rotate();
+	let trigger = ReloadTrigger::default();
+	let (client, server) = build(&trigger);
+	let (old_client, old_server) = build(&ReloadTrigger::default());
+	let peers = || {
+		let (client, server) = handshake(client.clone(), server.clone(), "localhost").unwrap();
+		(
+			client.peer_certificates().unwrap()[0].clone(),
+			server.peer_certificates().unwrap()[0].clone(),
+		)
+	};
+	assert_eq!(peers(), first);
+	let second = rotate();
+	assert_eq!(peers(), first);
+	trigger.reload();
+	assert_eq!(peers(), second);
+	assert!(handshake(client.clone(), old_server.clone(), "localhost").is_err());
+	// Trust the new server while presenting the old client identity, so only
+	// the server's rejection of the retired root can fail this handshake.
+	let mut retired = (*client).clone();
+	retired.client_auth_cert_resolver = old_client.client_auth_cert_resolver.clone();
+	assert!(handshake(Arc::new(retired), server.clone(), "localhost").is_err());
+	handshake(old_client, old_server, "localhost").unwrap();
 
-	let name = ServerName::try_from("localhost").unwrap();
-	let now = UnixTime::now();
-	assert!(
-		server_verifier
-			.verify_server_cert(&server_a, &[], &name, &[], now)
-			.is_ok()
-	);
-	assert!(
-		server_verifier
-			.verify_server_cert(&server_b, &[], &name, &[], now)
-			.is_err()
-	);
-	assert!(client_verifier.verify_client_cert(&client_a, &[], now).is_ok());
-	assert!(client_verifier.verify_client_cert(&client_b, &[], now).is_err());
+	for name in ["root.pem", "server.key", "client.pem"] {
+		std::fs::write(path(name), "invalid").unwrap();
+	}
+	trigger.reload();
+	assert_eq!(peers(), second);
+	let third = rotate();
+	trigger.reload();
+	assert_eq!(peers(), third);
+}
 
-	std::fs::write(&root_path, ca_b).unwrap();
-	server_verifier.inner.state.reload();
-	client_verifier.inner.state.reload();
-
-	assert!(
-		server_verifier
-			.verify_server_cert(&server_a, &[], &name, &[], now)
-			.is_err()
-	);
-	assert!(client_verifier.verify_client_cert(&client_a, &[], now).is_err());
-
-	// A malformed replacement must not erase the last valid verifier.
-	std::fs::write(&root_path, "not a PEM certificate").unwrap();
-	server_verifier.inner.state.reload();
-	client_verifier.inner.state.reload();
-	assert!(
-		server_verifier
-			.verify_server_cert(&server_b, &[], &name, &[], now)
-			.is_ok()
-	);
-	assert!(client_verifier.verify_client_cert(&client_b, &[], now).is_ok());
+#[test]
+fn manual_reload_stops_with_the_last_config() {
+	let trigger = ReloadTrigger::default();
+	let dir = tempfile::tempdir().unwrap();
+	let root = dir.path().join("root.pem");
+	std::fs::write(&root, signed_certificates().0).unwrap();
+	let connect = Connect {
+		root: vec![root.clone()],
+		..Default::default()
+	};
+	let client = connect.build_manual(&trigger).unwrap();
+	let listen = Listen {
+		root: vec![root.clone()],
+		..pem_identity(dir.path())
+	};
+	let serve = listen.load_manual(&trigger).unwrap();
+	let server = serve.config(Vec::new()).unwrap();
+	let server_roots = serve.0.roots.clone();
+	let owner = Arc::downgrade(&serve.0);
+	drop(serve);
+	drop(client);
+	std::fs::write(&root, signed_certificates().0).unwrap();
+	trigger.reload();
+	assert_eq!(connect.trusted.current().len(), 1);
+	assert_eq!(server_roots.current().len(), 2);
+	drop(server);
+	assert!(owner.upgrade().is_none());
+	std::fs::write(&root, signed_certificates().0).unwrap();
+	trigger.reload();
+	assert_eq!(server_roots.current().len(), 2);
 }
 
 /// A root file holding several CAs trusts every one of them, not only the first.

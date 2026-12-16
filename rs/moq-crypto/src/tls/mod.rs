@@ -7,7 +7,8 @@
 //!
 //! With the `watch` feature, certificates, keys, and custom root CAs loaded from disk are
 //! hot reloaded for new handshakes, and `Watcher` watches other files the same way;
-//! without it they are read once. [`Certificates`] reads the current served set back out.
+//! without it they are read once. Use [`ReloadTrigger`] with either build to reload on
+//! demand instead. [`Certificates`] reads the current served set back out.
 //!
 //! Needs no QUIC stack or async runtime, so an HTTPS-only client can build the same
 //! [`Connect`] config the MoQ transports use.
@@ -23,8 +24,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::{fs, io};
-#[cfg(feature = "watch")]
-pub use watch::Watcher;
+use watch::Source;
+pub use watch::{ReloadTrigger, Watcher};
 
 use rustls::pki_types::PrivatePkcs8KeyDer;
 
@@ -399,6 +400,7 @@ struct ReloadingClientCert {
 
 impl ReloadingClientCert {
 	fn new(
+		source: Source<'_>,
 		provider: crypto::Provider,
 		cert: PathBuf,
 		key: PathBuf,
@@ -407,7 +409,7 @@ impl ReloadingClientCert {
 		let paths = [cert.clone(), key.clone()];
 		let build = move || load_key_pair(&provider, &cert, &key);
 		Ok(Self {
-			inner: Reloading::new(&paths, initial, "client certificate", build)?,
+			inner: Reloading::new(source, &paths, initial, "client certificate", build)?,
 		})
 	}
 }
@@ -783,12 +785,12 @@ impl<T: ?Sized + Send + Sync + 'static> ReloadState<T> {
 /// A verifier or client certificate replaced after its files change.
 struct Reloading<T: ?Sized + Send + Sync + 'static> {
 	state: Arc<ReloadState<T>>,
-	// Holds the OS watcher alive for exactly as long as the TLS config.
-	_watcher: watch::Handle,
+	_watcher: Option<Watcher>,
 }
 
 impl<T: ?Sized + Send + Sync + 'static> Reloading<T> {
 	fn new(
+		source: Source<'_>,
 		paths: &[PathBuf],
 		initial: Arc<T>,
 		material: &'static str,
@@ -802,8 +804,8 @@ impl<T: ?Sized + Send + Sync + 'static> Reloading<T> {
 		});
 
 		let reload = state.clone();
-		let watcher = watch::watch(paths, move || reload.reload())?;
-		if cfg!(feature = "watch") {
+		let watcher = source.watch(paths, move || reload.reload())?;
+		if source.resync() {
 			state.resync();
 		}
 
@@ -1019,12 +1021,22 @@ impl Connect {
 	/// [`host_name`](Self::host_name) is only validated here: a standalone caller must pass
 	/// it to its own connector as the server name, as MoQ's transports do.
 	pub fn build(&self) -> Result<rustls::ClientConfig> {
+		self.build_with(Source::Default)
+	}
+
+	/// Build as in [`Self::build`], reloading the client identity and custom roots
+	/// only on [`ReloadTrigger::reload`]. The resulting config owns the registrations.
+	pub fn build_manual(&self, trigger: &ReloadTrigger) -> Result<rustls::ClientConfig> {
+		self.build_with(Source::Manual(trigger))
+	}
+
+	fn build_with(&self, source: Source<'_>) -> Result<rustls::ClientConfig> {
 		let provider = self.provider.clone().unwrap_or_else(crypto::provider);
 		let verification = self.verification()?;
 		if let Some(name) = &self.host_name {
 			server_name(name)?;
 		}
-		let reloadable = cfg!(feature = "watch")
+		let reloadable = source.enabled()
 			&& (self.cert.is_some()
 				|| matches!(&verification, Verification::Roots { custom, .. } if !custom.paths.is_empty()));
 
@@ -1042,12 +1054,12 @@ impl Connect {
 			}
 			Verification::Fingerprints(fingerprints) => Arc::new(FingerprintVerifier::new(provider, fingerprints)?),
 			Verification::Roots { custom, system } => {
-				Self::root_server_verifier(custom, system, provider, self.trusted.clone())?
+				Self::root_server_verifier(custom, system, provider, self.trusted.clone(), source)?
 			}
 		};
 
 		let builder = builder.dangerous().with_custom_certificate_verifier(verifier);
-		let mut tls = self.with_client_auth(builder)?;
+		let mut tls = self.with_client_auth(builder, source)?;
 
 		// A resumed session skips both certificate exchanges. Disable resumption when
 		// roots or the client certificate can change underneath this config, so
@@ -1072,6 +1084,7 @@ impl Connect {
 		system: bool,
 		provider: crypto::Provider,
 		trusted: TrustedRoots,
+		source: Source<'_>,
 	) -> Result<Arc<dyn rustls::client::danger::ServerCertVerifier>> {
 		let initial = Self::build_root_server_verifier(&custom.current(), system, &provider)?;
 		trusted.extend(custom.current());
@@ -1080,7 +1093,7 @@ impl Connect {
 			let paths = custom.paths.clone();
 			let reload = custom.clone();
 			let reload_provider = provider.clone();
-			let verifier = ReloadingServerVerifier::new(&paths, initial, move || {
+			let verifier = ReloadingServerVerifier::new(source, &paths, initial, move || {
 				let roots = reload.load()?;
 				let verifier = Self::build_root_server_verifier(&roots, system, &reload_provider)?;
 				trusted.extend(roots.clone());
@@ -1165,6 +1178,7 @@ impl Connect {
 	fn with_client_auth(
 		&self,
 		builder: rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert>,
+		source: Source<'_>,
 	) -> Result<rustls::ClientConfig> {
 		if let Some(identity) = &self.identity {
 			if self.cert.is_some() || self.key.is_some() {
@@ -1183,7 +1197,7 @@ impl Connect {
 		let provider = builder.crypto_provider().clone();
 		let initial = load_key_pair(&provider, &cert, &key)?;
 
-		let resolver = Arc::new(ReloadingClientCert::new(provider, cert, key, initial)?);
+		let resolver = Arc::new(ReloadingClientCert::new(source, provider, cert, key, initial)?);
 
 		Ok(builder.with_client_cert_resolver(resolver))
 	}
@@ -1443,12 +1457,22 @@ impl Listen {
 	///
 	/// File-backed certificates reload on the file watcher's thread, so this needs no runtime.
 	pub fn load(&self) -> Result<Serve> {
+		self.load_with(Source::Default)
+	}
+
+	/// Load as in [`Self::load`], reloading the server identity and client roots
+	/// only on [`ReloadTrigger::reload`]. [`Serve`] and its configs keep the registrations alive.
+	pub fn load_manual(&self, trigger: &ReloadTrigger) -> Result<Serve> {
+		self.load_with(Source::Manual(trigger))
+	}
+
+	fn load_with(&self, source: Source<'_>) -> Result<Serve> {
 		self.refuse_deprecated()?;
 		let provider = self.provider.clone().unwrap_or_else(crypto::provider);
 		let certs = Arc::new(ServeCerts::new(provider.clone()));
 		certs.load_certs(self)?;
-		let ClientAuth { verifier, roots } = self.client_auth(provider)?;
-		let reload = Reload::spawn(certs.clone(), self.clone())?;
+		let ClientAuth { verifier, roots } = self.client_auth(provider, source)?;
+		let reload = Reload::spawn(certs.clone(), self.clone(), source)?;
 		Ok(Serve(Arc::new(Serving {
 			certs,
 			resolver: self.resolver.clone(),
@@ -1534,14 +1558,14 @@ impl Listen {
 	/// certificate at all, with the roots it verifies against.
 	///
 	/// QUIC and plain TLS share this policy, including TLS on the HTTPS port.
-	pub(crate) fn client_auth(&self, provider: crypto::Provider) -> Result<ClientAuth> {
+	fn client_auth(&self, provider: crypto::Provider, source: Source<'_>) -> Result<ClientAuth> {
 		// An accepted client certificate must always yield a fingerprint for auth.
 		if self.any_client_cert || !self.root.is_empty() {
 			sha(&provider)?;
 		}
 		match (self.root.is_empty(), self.require, self.any_client_cert) {
 			(false, _, true) | (true, true, true) => Err(Error::ConflictingClientRoots),
-			(false, _, false) => self.client_verifier(provider),
+			(false, _, false) => self.client_verifier(provider, source),
 			(true, true, false) => Err(Error::RequireRoots),
 			(true, false, true) => Ok(ClientAuth {
 				verifier: Some(Arc::new(NoCertificateVerification(provider))),
@@ -1552,7 +1576,7 @@ impl Listen {
 	}
 
 	/// Build the client-auth verifier, reloading configured roots in place.
-	fn client_verifier(&self, provider: crypto::Provider) -> Result<ClientAuth> {
+	fn client_verifier(&self, provider: crypto::Provider, source: Source<'_>) -> Result<ClientAuth> {
 		self.refuse_deprecated()?;
 		let roots = TrustedRoots::default();
 		let require = self.require;
@@ -1563,7 +1587,7 @@ impl Listen {
 			let reload_paths = paths.clone();
 			let reload_provider = provider.clone();
 			let reload_roots = roots.clone();
-			let verifier = ReloadingClientVerifier::new(&paths, initial, move || {
+			let verifier = ReloadingClientVerifier::new(source, &paths, initial, move || {
 				Self::build_client_verifier(&reload_paths, require, &reload_provider, &reload_roots)
 			})?;
 			Arc::new(verifier)
@@ -1997,12 +2021,13 @@ struct ReloadingServerVerifier {
 
 impl ReloadingServerVerifier {
 	fn new(
+		source: Source<'_>,
 		paths: &[PathBuf],
 		initial: Arc<dyn rustls::client::danger::ServerCertVerifier>,
 		build: impl Fn() -> Result<Arc<dyn rustls::client::danger::ServerCertVerifier>> + Send + Sync + 'static,
 	) -> Result<Self> {
 		Ok(Self {
-			inner: Reloading::new(paths, initial, "server roots", build)?,
+			inner: Reloading::new(source, paths, initial, "server roots", build)?,
 		})
 	}
 }
@@ -2056,12 +2081,13 @@ struct ReloadingClientVerifier {
 
 impl ReloadingClientVerifier {
 	fn new(
+		source: Source<'_>,
 		paths: &[PathBuf],
 		initial: Arc<dyn rustls::server::danger::ClientCertVerifier>,
 		build: impl Fn() -> Result<Arc<dyn rustls::server::danger::ClientCertVerifier>> + Send + Sync + 'static,
 	) -> Result<Self> {
 		Ok(Self {
-			inner: Reloading::new(paths, initial, "client roots", build)?,
+			inner: Reloading::new(source, paths, initial, "client roots", build)?,
 		})
 	}
 }
@@ -2408,15 +2434,12 @@ impl rustls::server::ResolvesServerCert for ServeCerts {
 
 /// Holds the certificate reload watcher for as long as the listener that started it.
 ///
-/// Reacting to the filesystem means cert-manager, Kubernetes secret mounts, and
-/// `mv`-into-place rotate certs with no external signal. The reload runs on a thread
-/// the watch owns, like the client-side reloads, so it needs no runtime, and dropping
-/// the listener never waits for a read in progress.
+/// Dropping the listener never waits for a read in progress.
 #[derive(Debug)]
 pub(crate) struct Reload {
 	/// Named for the drop alone: nothing reads it, and losing it stops the watcher.
-	/// `None` when nothing is on disk to watch.
-	_watcher: Option<watch::Handle>,
+	/// `None` when reloads are disabled or there are no file-backed pairs.
+	_watcher: Option<Watcher>,
 }
 
 impl Reload {
@@ -2425,14 +2448,14 @@ impl Reload {
 	/// The watch is registered before this returns, so it covers the listener from
 	/// the moment it goes live. The watcher holds only a weak reference, so it never
 	/// keeps the certificates alive after the listener is gone.
-	pub(crate) fn spawn(certs: Arc<ServeCerts>, config: Listen) -> Result<Self> {
+	fn spawn(certs: Arc<ServeCerts>, config: Listen, source: Source<'_>) -> Result<Self> {
 		let paths: Vec<PathBuf> = config.cert.iter().chain(config.key.iter()).cloned().collect();
 		if paths.is_empty() {
 			return Ok(Self { _watcher: None });
 		}
 		let weak = Arc::downgrade(&certs);
 		let reload = config.clone();
-		let watcher = watch::watch(&paths, move || {
+		let watcher = source.watch(&paths, move || {
 			let Some(certs) = weak.upgrade() else { return };
 			tracing::info!("reloading server certificates");
 			if let Err(err) = certs.load_certs(&reload) {
@@ -2443,7 +2466,7 @@ impl Reload {
 		// The certificates were loaded before the watch existed, so anything that
 		// landed in between produced no event and would sit unseen until the next
 		// unrelated change. Read once more now that nothing further can be missed.
-		if cfg!(feature = "watch")
+		if source.resync()
 			&& let Err(err) = certs.load_certs(&config)
 		{
 			// The previously loaded set is still being served, so this is not fatal:
@@ -2451,9 +2474,7 @@ impl Reload {
 			tracing::warn!(%err, "failed to re-read server certificates after watching");
 		}
 
-		Ok(Self {
-			_watcher: Some(watcher),
-		})
+		Ok(Self { _watcher: watcher })
 	}
 }
 

@@ -40,8 +40,7 @@ tls = [
     "dep:webpki-roots",
     "dep:x509-parser",
 ]
-# Reload TLS files when they change on disk, and publish `tls::Watcher`. Without it, those
-# files are read once.
+# Watch TLS files on disk automatically. Manual reloads need only `tls`.
 watch = ["tls", "dep:notify"]
 
 [dependencies]

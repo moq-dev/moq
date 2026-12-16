@@ -37,3 +37,10 @@ mTLS identity that reloads when its files change), so an HTTPS-only client such 
 present the same identity as a MoQ dial without compiling QUIC. `tls::Listen` and `tls::Serve`
 build the matching server side. `moq_tokio::tls` re-exports its config types (not `Watcher` or `FingerprintVerifier`), and
 `moq_tokio::cli::Deprecated` re-exports `cli::Deprecated`.
+
+For explicit rotation, create a `tls::ReloadTrigger::default()` and pass it by reference to
+`Listen::load_manual`, `Connect::build_manual`, or `Watcher::manual`. These register no OS
+watches, even with `watch` enabled. After replacing files, call `trigger.reload()` on a
+thread that can block. It returns after every live callback has run. Invalid replacements
+are logged and the last good material stays in use. Keep the returned watcher or TLS
+config alive for as long as it should receive reloads.
