@@ -59,6 +59,6 @@ Agent's choices, for the implementer to revisit:
 
 Public API: none. Wire: none.
 
-## Required
+## Waiting
 
-- [moq's sim suites run under adversarial schedules](/quest/0.22.0/sim-adversarial-sweep.md) - clears live `kio::clock::sim` scheduler and lost-wakeup findings first
+- moq-dev/moq: Clear the [simulation sweep findings](https://github.com/moq-dev/moq/issues/12057) and verify both schedules pass before extending the oracles.

@@ -511,9 +511,9 @@ kani:
     kani rs/moq-auth/verify/path.rs
     cargo kani -p moq-net --features _fuzz --target-dir "${CARGO_TARGET_DIR:-target}/kani"
 
-# Run kio's suite under each adversarial sim schedule with the lost-wakeup probe. Each run draws a fresh seed and prints it on failure.
+# Run the workspace's simulated tests under both adversarial schedules with the lost-wakeup probe.
 sweep:
-    for schedule in random pct; do KIO_SIM_PROBE=1 KIO_SIM_SCHEDULE=$schedule just rs test -p kio || exit 1; done
+    bash sh/rs/select.sh sweep --all
 
 # Prove kio log, moq-net timestamp, and relay cache budget arithmetic. Needs
 # Verus: run it in `nix develop .#verus` (Linux only). Each verify package builds its crate's

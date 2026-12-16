@@ -26,7 +26,7 @@ pub fn now() -> moq_net::clock::Instant {
 /// the benches.
 pub fn spawn<D: moq_net::clock::Driver + Send + Unpin + 'static>(mut driver: D) {
 	match kio::clock::sim::is_running() {
-		true => drop(super::schedule::spawn(kio::clock::drive(move |now, waiter| {
+		true => drop(kio::clock::sim::spawn(kio::clock::drive(move |now, waiter| {
 			moq_net::clock::Driver::poll(&mut driver, now, waiter)
 		}))),
 		false => drop(tokio::spawn(moq_net::clock::run(driver))),

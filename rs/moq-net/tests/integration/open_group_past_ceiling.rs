@@ -66,10 +66,13 @@ async fn an_open_group_past_the_ceiling_reaches_an_oldest_reader() {
 	// The relays join only now.
 	let _upstream = upstream(version, &publisher, &relay).await;
 	let _downstream = upstream(version, &relay, &reader).await;
-	let consumer = kio::clock::timeout(TIMEOUT, reader.consume().request("stats", None))
+	// The two setup handshakes can finish before the announcement crosses both hops.
+	let mut following = reader.consume().follow("stats", None).unwrap();
+	let consumer = kio::clock::timeout(TIMEOUT, following.available())
 		.await
 		.unwrap()
-		.unwrap();
+		.unwrap()
+		.expect("stats announced");
 	let subscription = track::Subscription::default().with_ranges([track::Range::from(track::Start::Oldest)]);
 	let mut subscriber = kio::clock::timeout(TIMEOUT, consumer.track("bucket").unwrap().subscribe(subscription))
 		.await

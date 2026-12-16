@@ -1354,7 +1354,10 @@ struct WithdrawalState {
 
 impl Withdrawal {
 	pub(crate) fn begin(&self) {
-		self.0.lock().closing = true;
+		let mut state = self.0.lock();
+		if !state.closing {
+			state.closing = true;
+		}
 	}
 
 	pub(crate) fn poll(&self, waiter: &kio::Waiter) -> Poll<()> {

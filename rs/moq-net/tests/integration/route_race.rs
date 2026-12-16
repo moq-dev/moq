@@ -6,8 +6,7 @@
 //! Each session drains its own outbox on its own task, so the route layer's correctness
 //! can hang on which task runs first, an order a test scripted on one thread never
 //! varies. Each round sets up a relay carrying a few broadcasts, then races these steps,
-//! each its own task under a seeded [`schedule`] that holds tasks back the way
-//! descheduled threads would:
+//! each its own task under the simulator's `KIO_SIM_SCHEDULE`:
 //!
 //! - a broadcast ending as another starts on the same session,
 //! - more broadcasts announced on that session, and every reader requesting each claim
@@ -45,7 +44,6 @@ use moq_net::{
 
 use crate::support::harness::{self, MockConnectOptions, MockPair, connect_mock};
 use crate::support::mock::create_mock_session_pair;
-use crate::support::schedule::{self, Schedule};
 use crate::support::{self, AppendNext, Rng};
 
 const VERSION: &str = "moq-lite-07";
@@ -103,10 +101,6 @@ struct Shape {
 	settled: bool,
 	/// Each step, after the executor passes it waits once started.
 	steps: Vec<(Step, u64)>,
-	/// The schedule's chance of holding a poll back, in 1/1024ths.
-	chance: u64,
-	/// The schedule's longest hold, in executor passes.
-	longest: u64,
 }
 
 impl Shape {
@@ -135,8 +129,6 @@ impl Shape {
 			narrow,
 			settled: rng.next().is_multiple_of(4),
 			steps,
-			chance: rng.range(32, 512),
-			longest: rng.range(1, 32),
 		}
 	}
 }
@@ -275,7 +267,7 @@ async fn read(consumer: origin::Consumer, path: String) -> Outcome {
 fn follow(index: usize, reader: &origin::Producer, log: Shared) {
 	let consumer = reader.consume();
 	let mut routes = consumer.routes();
-	drop(schedule::spawn(async move {
+	drop(kio::clock::sim::spawn(async move {
 		while let Some(event) = routes.next().await {
 			let path = event.announce.prefix.to_string();
 			note(&log, format!("reader {index} hears {:?} {path}", event.kind));
@@ -295,7 +287,7 @@ fn follow(index: usize, reader: &origin::Producer, log: Shared) {
 						request
 					};
 					let (consumer, log) = (consumer.clone(), log.clone());
-					drop(schedule::spawn(async move {
+					drop(kio::clock::sim::spawn(async move {
 						let outcome = read(consumer, path.clone()).await;
 						note(
 							&log,
@@ -373,10 +365,6 @@ fn run(step: Step, world: &Rc<RefCell<World>>, log: &Shared) {
 
 /// One round: set up, race the steps, settle, and check every reader.
 async fn round(shape: &Shape) -> Result<(), String> {
-	let _schedule = schedule::install(Schedule {
-		chance: shape.chance,
-		longest: shape.longest,
-	});
 	let log = Shared::default();
 	let version: Version = VERSION.parse().unwrap();
 
@@ -418,7 +406,7 @@ async fn round(shape: &Shape) -> Result<(), String> {
 	for (step, lead) in &shape.steps {
 		let (step, lead, world, log) = (*step, *lead, world.clone(), log.clone());
 		let name = format!("{step:?}");
-		steps.push(schedule::spawn(async move {
+		steps.push(kio::clock::sim::spawn(async move {
 			for _ in 0..lead {
 				kio::clock::sim::yield_now().await;
 			}

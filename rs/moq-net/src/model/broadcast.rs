@@ -1509,6 +1509,11 @@ pub(crate) struct WeakConsumer {
 }
 
 impl WeakConsumer {
+	/// Wait for the broadcast to close without signalling fresh demand.
+	pub(super) fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<&Info> {
+		self.alive.poll_closed(waiter).map(|()| self.info.as_ref())
+	}
+
 	/// Upgrade to a full [`Consumer`] sharing the same broadcast state.
 	pub fn consume(&self) -> Consumer {
 		Consumer {

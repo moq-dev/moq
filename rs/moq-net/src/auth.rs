@@ -1353,12 +1353,11 @@ impl Link {
 					_ => Poll::Ready(()),
 				}
 			}));
-			let Some(link) = guard.links.get_mut(&id) else {
-				return Poll::Ready(None);
-			};
-			if link.closed.is_some() {
+			// A mutable borrow publishes a change. A closed link stays closed on every poll.
+			if guard.links.get(&id).is_none_or(|link| link.closed.is_some()) {
 				return Poll::Ready(None);
 			}
+			let link = guard.links.get_mut(&id).expect("checked under the same lock");
 			let token = link.opening.pop_front().expect("checked non-empty");
 			// Withdrawn or ended before its stream opened: nothing to present.
 			if let Some(slot) = link.slots.get_mut(&token)

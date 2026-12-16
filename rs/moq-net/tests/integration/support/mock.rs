@@ -174,6 +174,12 @@ impl Link {
 
 // ── SendStream ──────────────────────────────────────────────────────
 
+/// An outgoing bidi becomes identifiable at its first successful write.
+enum Bidi {
+	New(Arc<History>),
+	Started(Arc<History>, u8),
+}
+
 /// A send stream with the knobs of the side that holds it.
 pub struct MockSendStream {
 	inner: memory::SendStream,
@@ -188,9 +194,9 @@ pub struct MockSendStream {
 	withhold_fin: Option<Arc<AtomicBool>>,
 	/// Whether the FIN was withheld, so the drop delivers it instead of a reset.
 	withheld: bool,
-	/// Where to log the first byte written, the stream type (see
-	/// [`MockSession::bidi_types`]), until it is written.
-	first_byte: Option<StreamTypes>,
+	bidi: Option<Bidi>,
+	/// Re-polling the same blocked write is not another stall.
+	blocked: bool,
 	/// Where to log every byte written, for a uni stream (see
 	/// [`MockSession::uni_writes`]).
 	log: Option<Arc<Mutex<Vec<u8>>>>,
@@ -210,14 +216,17 @@ impl MockSendStream {
 		first: Option<u8>,
 		written: Poll<Result<usize, memory::Error>>,
 	) -> Poll<Result<usize, memory::Error>> {
-		if written.is_pending() {
+		if written.is_pending() && !self.blocked {
 			*self.conn.blocked_writes.lock() += 1;
 		}
+		self.blocked = written.is_pending();
 		if let Poll::Ready(Ok(size)) = written
 			&& size > 0
 		{
-			if let Some(types) = self.first_byte.take() {
-				types.lock().push(first.expect("non-empty write"));
+			if let Some(Bidi::New(history)) = &self.bidi {
+				let kind = first.expect("non-empty write");
+				history.opened.lock().push(kind);
+				self.bidi = Some(Bidi::Started(history.clone(), kind));
 			}
 			self.line.arrivals.lock().unwrap().push_back(self.conn.arrival());
 		}
@@ -325,6 +334,9 @@ impl poll::SendStream for MockSendStream {
 
 impl Drop for MockSendStream {
 	fn drop(&mut self) {
+		if let Some(Bidi::Started(history, kind)) = &self.bidi {
+			history.retired.lock().push(*kind);
+		}
 		// A withheld FIN goes out when the stream does, as a peer that only finishes on teardown.
 		if self.withheld && poll::SendStream::finish(&mut self.inner).is_ok() {
 			self.line.arrivals.lock().unwrap().push_back(self.conn.arrival());
@@ -477,8 +489,12 @@ impl Drop for MockChunks {
 /// The stream reset codes one side has sent.
 type Resets = Arc<Mutex<Vec<u32>>>;
 
-/// The first byte of each bidi stream one side has opened.
-type StreamTypes = Arc<kio::Shared<Vec<u8>>>;
+/// Stream types in first-write and sender-drop order.
+#[derive(Default)]
+struct History {
+	opened: kio::Shared<Vec<u8>>,
+	retired: kio::Shared<Vec<u8>>,
+}
 
 /// One side's knobs.
 struct Side {
@@ -493,8 +509,7 @@ struct Side {
 	no_datagrams: AtomicBool,
 	/// Whether this side drops the FIN of the bidi streams it opens.
 	withhold_bidi_fins: Arc<AtomicBool>,
-	/// The first byte of each bidi stream this side opened.
-	bidi_types: StreamTypes,
+	history: Arc<History>,
 	/// What this side wrote on each uni stream it opened.
 	uni_writes: Mutex<Vec<Arc<Mutex<Vec<u8>>>>>,
 	/// Stream resets sent by this side.
@@ -560,7 +575,8 @@ impl MockSession {
 			resets: self.side.resets.clone(),
 			withhold_fin: None,
 			withheld: false,
-			first_byte: None,
+			bidi: None,
+			blocked: false,
 			log: None,
 			done: false,
 			finished: false,
@@ -618,7 +634,7 @@ impl poll::Session for MockSession {
 		poll::SendStream::set_priority(&mut send, options.priority);
 		send.withhold_fin = Some(self.side.withhold_bidi_fins.clone());
 		if !self.side.conn.skip_history.load(Ordering::Relaxed) {
-			send.first_byte = Some(self.side.bidi_types.clone());
+			send.bidi = Some(Bidi::New(self.side.history.clone()));
 		}
 		Poll::Ready(Ok((send, self.recv(recv, back))))
 	}
@@ -1002,7 +1018,7 @@ impl MockSession {
 	/// The first byte, the stream type, of every bidi stream this side has written to,
 	/// in the order each was first written.
 	pub fn bidi_types(&self) -> Vec<u8> {
-		self.side.bidi_types.read().clone()
+		self.side.history.opened.read().clone()
 	}
 
 	/// What this side wrote, after the stream type, on each uni stream it opened whose
@@ -1019,8 +1035,17 @@ impl MockSession {
 
 	/// Wait for `count` streams of `kind` to reach the wire.
 	pub async fn bidi_count(&self, kind: u8, count: usize) {
+		Self::wait_count(&self.side.history.opened, kind, count).await
+	}
+
+	/// Wait until the sender has dropped these streams and can no longer UPDATE them.
+	pub async fn retired_bidis(&self, kind: u8, count: usize) {
+		Self::wait_count(&self.side.history.retired, kind, count).await
+	}
+
+	async fn wait_count(streams: &kio::Shared<Vec<u8>>, kind: u8, count: usize) {
 		kio::wait(|waiter| {
-			self.side.bidi_types.poll(waiter, |types| {
+			streams.poll(waiter, |types| {
 				if types.iter().filter(|&&byte| byte == kind).count() >= count {
 					Poll::Ready(())
 				} else {
@@ -1062,7 +1087,7 @@ pub fn create_mock_session_pair(config: memory::Config) -> (MockSession, MockSes
 			withheld: Default::default(),
 			no_datagrams: Default::default(),
 			withhold_bidi_fins: Default::default(),
-			bidi_types: Default::default(),
+			history: Default::default(),
 			uni_writes: Default::default(),
 			resets: Default::default(),
 			stats: Default::default(),

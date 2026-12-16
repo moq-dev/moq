@@ -1445,6 +1445,9 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		let Some(state) = self.peers.get_mut(&peer) else {
 			return;
 		};
+		if state.draining {
+			return;
+		}
 		state.draining = true;
 		let Some(node) = state.routing() else {
 			// The claims it gave this node now lead through a draining neighbour.

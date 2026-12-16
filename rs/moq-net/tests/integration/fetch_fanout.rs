@@ -141,6 +141,10 @@ async fn a_group_fetched_as_written_is_asked_upstream_once() {
 		group.finish().unwrap();
 		let mut group = remote.track("video").unwrap().fetch_group(key, None).await.unwrap();
 		while group.read_frame().await.unwrap().is_some() {}
+		// A live SUBSCRIBE can carry the next group by UPDATE. Let the completed
+		// request retire so each round counts a distinct bounded stream.
+		drop(group);
+		upstream.server_transport.retired_bidis(kind, round + 1).await;
 		let asked = (upstream.server_transport.bidi_types().into_iter())
 			.filter(|found| *found == kind)
 			.count();

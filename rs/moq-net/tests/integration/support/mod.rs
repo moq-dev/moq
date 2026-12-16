@@ -3,7 +3,6 @@
 pub mod harness;
 pub mod lite07;
 pub mod mock;
-pub mod schedule;
 
 use moq_net::frame::Frame;
 use std::ops::{Bound, RangeBounds};

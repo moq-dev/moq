@@ -97,7 +97,10 @@ class SelectTest(unittest.TestCase):
                 "#!/usr/bin/env python3\n"
                 "import os, sys\n"
                 "fd = os.open(os.environ['SELECT_CALLS'], os.O_WRONLY | os.O_APPEND | os.O_CREAT)\n"
-                "os.write(fd, (' '.join(sys.argv[1:]) + '\\n').encode())\n"
+                "args = sys.argv[1:]\n"
+                "if os.getenv('SELECT_SWEEP'):\n"
+                "    args += [os.environ['KIO_SIM_SCHEDULE'], os.environ['KIO_SIM_PROBE']]\n"
+                "os.write(fd, (' '.join(args) + '\\n').encode())\n"
             )
             just.chmod(0o755)
             if lock_seeds is not None:
@@ -118,6 +121,8 @@ class SelectTest(unittest.TestCase):
                 BASH_ENV=os.devnull,
                 GITHUB_ACTIONS=str(github_actions).lower(),
             )
+            if action == "sweep":
+                env["SELECT_SWEEP"] = "1"
             env.pop("CI_STRICT", None)
             # Without a base, a lockfile change selects everything; sh/dispatch.sh exports one.
             env.pop("CHANGED_BASE", None)
@@ -369,6 +374,21 @@ class SelectTest(unittest.TestCase):
         calls = self.selected("rs/moq-audio/src/lib.rs", action="test")
         self.assertEqual(calls[0], "rs test-plugins", calls)
         self.assertNotIn("rs test-plugins", self.selected("rs/moq-cli/src/main.rs", action="test"))
+
+    def test_sweep_reuses_the_test_build_and_probes_both_schedules(self):
+        path = "rs/moq-relay/tests/integration/drain.rs"
+        (normal,) = test_calls(self.selected(path, action="test"))
+        build = normal.split(" --no-tests=pass -E ", 1)[0]
+        random, pct = self.selected(path, action="sweep")
+        self.assertTrue(random.startswith(build + " --no-fail-fast -E "))
+        self.assertTrue(random.endswith(" random 1"))
+        self.assertEqual(pct, random.removesuffix(" random 1") + " pct 1")
+        self.assertIn("a_stalled_goaway_write_is_still_closed_at_the_deadline", random)
+        self.assertIn("a_close_behind_a_blocked_socket_is_bounded", random)
+        self.assertIn("ordered_span_yields", random)
+        self.assertIn("a_late_cursor_yields_across_missing_rows", random)
+        self.assertIn("sim_client", random)
+        self.assertNotIn("runtime_uring", random)
 
     def test_kuic_many_reruns_the_test_build(self):
         # The same packages and features, so Cargo compiles nothing again.

@@ -194,10 +194,9 @@ impl Following {
 			if !self.unseen
 				&& self.follow.serving().is_some()
 				&& let Some(last) = &mut self.last
-				&& let broadcast = last.broadcast.consume()
-				&& broadcast.poll_closed(waiter).is_ready()
+				&& let Poll::Ready(info) = last.broadcast.poll_closed(waiter)
 			{
-				let moved = match &broadcast.info().identity {
+				let moved = match &info.identity {
 					_ if last.absorbed => true,
 					Some(identity) => last
 						.moved

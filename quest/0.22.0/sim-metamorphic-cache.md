@@ -12,11 +12,11 @@ Decided 2026-12-04 (maintainer, `/quest-plan` on proving MoQ works):
 
 - ✅ Add both `kio::clock::sim` reachability/assertion macros (`sim_always!`, `sim_sometimes!`, `sim_reachable!`) and a seeded `proptest` + `kio::clock::sim` metamorphic cache-transparency oracle in `m3` (rejected: relying solely on existing unit tests and TLA+ models; skipping reachability assertions so silent non-coverage goes undetected).
 - ✅ Restated 2026-12-07 (maintainer, on https://github.com/moq-dev/moq/pull/11077, once the relay cache trusts the publisher's `max_age`): the oracle checks that a warm relay never serves past `max_age` from arrival at the relay, never invents content, skips, or ends, and otherwise answers as a cold relay does, with the arrival deadline scoped as the Goal says (rejected: exact warm/cold equivalence for every read, which arrival-based `max_age` trust breaks by design while a held group is fresh).
-- ✅ Keep a fast fixed seed set in `just ci` and run wide randomized sweeps in Nightly alongside [sim-adversarial-sweep](/quest/0.22.0/sim-adversarial-sweep.md), so PRs catch deterministic regressions quickly without slowing `just ci` (rejected: Nightly-only with no PR gate; heavy sweeps inside `just ci`).
+- ✅ Keep a fast fixed seed set in `just ci` and run wide randomized sweeps in Nightly alongside sim-adversarial-sweep, so PRs catch deterministic regressions quickly without slowing `just ci` (rejected: Nightly-only with no PR gate; heavy sweeps inside `just ci`).
 
 Decided 2026-12-12 (maintainer, `/quest-plan` on prioritizing verification):
 
-- ✅ Split the `kio::clock::sim` assertion/reachability macros into sim-assertions and gate this quest on sim-assertions and [sim-adversarial-sweep](/quest/0.22.0/sim-adversarial-sweep.md) (clearing live sim-scheduler findings first) (rejected: keeping macros bundled here; starting the cache oracle ahead of `sim-adversarial-sweep`).
+- ✅ Split the `kio::clock::sim` assertion/reachability macros into sim-assertions and gate this quest on sim-assertions and sim-adversarial-sweep (clearing live sim-scheduler findings first) (rejected: keeping macros bundled here; starting the cache oracle ahead of `sim-adversarial-sweep`).
 - ✅ Tiered broken-variant sensitivity: verify the oracle catches a scratch broken cache variant before trusting it, then rely continuously on `sim_sometimes!` reachability rather than maintaining persistent `.patch` mutations for the sim oracle (rejected: persistent `.patch` mutations for every sim oracle).
 
 Implementation steps:
@@ -32,9 +32,9 @@ Implementation steps:
 
 Public API: none. Wire: none.
 
-## Required
+## Waiting
 
-- [moq's sim suites run under adversarial schedules](/quest/0.22.0/sim-adversarial-sweep.md) - clears live `KIO_SIM_PROBE=1` and `KIO_SIM_SCHEDULE=random` failures and establishes the shared Nightly sim sweep
+- moq-dev/moq: Clear the [simulation sweep findings](https://github.com/moq-dev/moq/issues/12057) and verify both schedules pass before extending the oracles.
 
 ## Related
 
