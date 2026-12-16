@@ -81,6 +81,12 @@ rungs sharing a bitrate have no lower one, and a rung that costs more without
 having a larger short side means bitrate and resolution disagree about which rendition is
 below which. Filtering against the source drops rungs but never reorders them.
 
+Use `config.ladder.resolve(&catalog.video)` to preview a fresh transcode without
+subscribing or opening codecs. The plan names the source rendition and lists
+each rung's bitrate and even coded dimensions. Use `rung.size.pixels()` for
+the pixel count per frame. Actual outputs depend on the codecs available on
+the host.
+
 ## Example
 
 Publish something first (e.g. `moq import capture` from

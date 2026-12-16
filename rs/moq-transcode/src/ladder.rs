@@ -23,6 +23,31 @@ impl Rung {
 	}
 }
 
+/// The source and candidate outputs for one catalog snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Plan<'a> {
+	/// The selected rendition's name in the source video catalog.
+	pub source: &'a str,
+
+	/// Outputs in ascending bitrate order, empty if no rung fits the source.
+	pub rungs: Vec<ResolvedRung>,
+}
+
+/// A configured rung sized against the selected source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ResolvedRung {
+	/// The ladder's configured short side in pixels.
+	pub short_side: u32,
+
+	/// Even coded dimensions in pixels, before display rotation.
+	pub size: moq_video::Size,
+
+	/// The configured maximum bitrate.
+	pub bitrate: moq_net::bandwidth::Rate,
+}
+
 /// Why a set of rungs is not a ladder.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -131,21 +156,44 @@ impl Ladder {
 		&self.rungs
 	}
 
-	/// The rungs this ladder yields from a source catalog's `video`, lowest first, for a
-	/// transcode starting on this snapshot on a host that decodes every codec this crate
-	/// supports. Smaller rungs must undercut any advertised source bitrate.
-	/// At equal resolution a rung needs a known bitrate to
-	/// undercut or an interlaced source to convert to progressive video. This
-	/// assumes the default [`crate::Deinterlace::Auto`].
+	/// Select a source and size the candidate outputs without subscribing or probing codecs.
 	///
-	/// Pure, so a caller can list a transcode's candidate rungs without running one.
-	/// A transcode can publish others: it omits any rung its encoder refuses, a host
-	/// lacking the rendition's decoder transcodes another, and a running transcode keeps
-	/// its source when a better one appears. Empty when no rendition can be transcoded
-	/// yet, including one with no size, when its frame rate is unusable, and when it
-	/// admits no rung.
+	/// Assumes a fresh transcode with [automatic deinterlacing](crate::Deinterlace::Auto)
+	/// and a decoder for every supported codec. A running transcode can keep an earlier
+	/// source, pick another if a decoder is unavailable, or omit rungs an encoder refuses.
+	///
+	/// Returns `None` if there is no supported local rendition or the selected one
+	/// lacks dimensions or advertises an invalid frame rate. An omitted frame rate
+	/// is fine. A usable source can yield zero rungs.
+	/// Smaller rungs must undercut any advertised source bitrate. At equal resolution
+	/// a rung must undercut a known bitrate or convert interlaced video to progressive.
+	pub fn resolve<'a>(&self, video: &'a hang::catalog::Video) -> Option<Plan<'a>> {
+		let (name, source, _) = crate::catalog::candidates(video).next()?;
+		let rungs = crate::catalog::resolve_rungs(self, crate::Deinterlace::Auto, name, source).ok()?;
+		Some(Plan {
+			source: name,
+			rungs: rungs
+				.into_iter()
+				.map(|rung| ResolvedRung {
+					short_side: rung.short_side,
+					size: rung.size,
+					bitrate: rung.bitrate,
+				})
+				.collect(),
+		})
+	}
+
+	/// The configured rungs in [the resolved plan](Self::resolve), lowest first.
+	///
+	/// Empty when no source is usable or no rung fits.
 	pub fn yields(&self, video: &hang::catalog::Video) -> Vec<Rung> {
-		crate::catalog::yields(self, video)
+		let Some(plan) = self.resolve(video) else {
+			return Vec::new();
+		};
+		plan.rungs
+			.into_iter()
+			.map(|rung| Rung::new(rung.short_side, rung.bitrate))
+			.collect()
 	}
 }
 

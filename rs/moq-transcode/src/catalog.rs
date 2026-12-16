@@ -206,32 +206,13 @@ pub(crate) async fn choose_source(video: &Video, decoders: &mut Decoders) -> Res
 }
 
 /// The renditions [`choose_source`] considers, best first, with the decoder each needs.
-fn candidates(video: &Video) -> impl Iterator<Item = (&String, &VideoConfig, Codec)> {
+pub(crate) fn candidates(video: &Video) -> impl Iterator<Item = (&String, &VideoConfig, Codec)> {
 	video
 		.ranked()
 		// A rendition that itself lives in another broadcast can't be subscribed
 		// through this one; composing relative references is a follow-up.
 		.filter(|(_, config)| config.broadcast.is_none())
 		.filter_map(|(name, config)| Some((name, config, codec(config)?)))
-}
-
-/// The rungs `ladder` yields from `video`, decoding what [`choose_source`] picks
-/// on a host that decodes every supported codec. Empty until that rendition can be
-/// sized, and when it admits no rung.
-pub(crate) fn yields(ladder: &Ladder, video: &Video) -> Vec<crate::Rung> {
-	let Some((name, source, _)) = candidates(video).next() else {
-		return Vec::new();
-	};
-	// A rendition that can't be sized, or whose frame rate the encoder refuses,
-	// starts no rung.
-	resolve_rungs(ladder, Deinterlace::Auto, name, source)
-		.map(|resolved| {
-			resolved
-				.into_iter()
-				.map(|rung| crate::Rung::new(rung.short_side, rung.bitrate))
-				.collect()
-		})
-		.unwrap_or_default()
 }
 
 /// Re-pick the source rendition for a new snapshot, preferring the one already
