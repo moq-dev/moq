@@ -1218,69 +1218,70 @@ fn a_claim_on_an_exact_origin_is_filed_at_its_exact_paths() {
 
 /// A limit change re-files only the claims a changed prefix reaches, which leaves every
 /// claim filed where re-filing them all would: checked over seeded runs of claims and limits
-/// drawn from one small tree, so they nest, overlap, and repeat, on origins with and without
-/// exact paths.
+/// drawn from one small tree, so they nest, overlap, and repeat: 128 runs on an origin
+/// without exact paths, then 128 on origins limited to exact paths, each from its own seed.
 #[kio::test]
 async fn a_limit_change_files_every_claim_as_a_full_refile_would() {
 	const PATHS: [&str; 10] = ["a", "a/b", "a/b!", "a/b!/c", "a/b/c", "a/c", "b", "b/a", "b/a/d", "c"];
-	let mut seed: u64 = 0x5eed_f11e;
-	let mut next = move |below: usize| {
-		seed ^= seed << 13;
-		seed ^= seed >> 7;
-		seed ^= seed << 17;
-		(seed % below as u64) as usize
-	};
-	for run in 0..128 {
-		let (mut subscriber, _consumer) = subscriber();
-		if run % 2 == 1 {
-			let exact: Vec<Path> = (0..4).map(|_| Path::new(PATHS[next(PATHS.len())]).unwrap()).collect();
-			subscriber.origin = subscriber.origin.scope_exact("", &exact).unwrap();
-		}
-		let mut routed = asking(&subscriber, &Permit::default());
-		for _ in 0..next(12) {
-			let start = Wire::Start {
-				suffix: PathRef::literal(Path::new(PATHS[next(PATHS.len())]).unwrap()),
-				identity: Identity::random(),
-				claim: claim(0),
-			};
-			routed.receive(start).unwrap();
-		}
-		for _ in 0..8 {
-			let permit = match next(4) {
-				0 => Permit::default(),
-				_ => Permit::limited(
-					(0..next(4))
-						.map(|_| crate::Prefix::try_from(PATHS[next(PATHS.len())]).unwrap())
-						.collect(),
-				),
-			};
-			routed.limit(&permit).unwrap();
-			let scope = permit.limiting(subscriber.origin.allowed());
-			for wire in routed.claims.values() {
-				let path = wire.path.as_ref().unwrap();
-				let relative = path.strip_prefix(&routed.root).unwrap();
-				// Nothing is filed for a path the origin would refuse, and an origin limited to exact
-				// paths files where it files a producer's claim.
-				let covers = |at: &Path| {
-					at.strip_prefix(&routed.root)
-						.is_some_and(|at| scope.matches(at.as_str()))
+	for (exact, mut seed) in [(false, 0x5eed_f11e_u64), (true, 0x5eed_e8ac)] {
+		let mut next = move |below: usize| {
+			seed ^= seed << 13;
+			seed ^= seed >> 7;
+			seed ^= seed << 17;
+			(seed % below as u64) as usize
+		};
+		for _ in 0..128 {
+			let (mut subscriber, _consumer) = subscriber();
+			if exact {
+				let exact: Vec<Path> = (0..4).map(|_| Path::new(PATHS[next(PATHS.len())]).unwrap()).collect();
+				subscriber.origin = subscriber.origin.scope_exact("", &exact).unwrap();
+			}
+			let mut routed = asking(&subscriber, &Permit::default());
+			for _ in 0..next(12) {
+				let start = Wire::Start {
+					suffix: PathRef::literal(Path::new(PATHS[next(PATHS.len())]).unwrap()),
+					identity: Identity::random(),
+					claim: claim(0),
 				};
-				let exact = match subscriber.origin.publishable(path) {
-					true => subscriber.origin.filed_exact(path, covers),
-					false => Some(Vec::new()),
+				routed.receive(start).unwrap();
+			}
+			for _ in 0..8 {
+				let permit = match next(4) {
+					0 => Permit::default(),
+					_ => Permit::limited(
+						(0..next(4))
+							.map(|_| crate::Prefix::try_from(PATHS[next(PATHS.len())]).unwrap())
+							.collect(),
+					),
 				};
-				let filing: Vec<_> = exact.unwrap_or_else(|| {
-					crate::origin::filed(&scope, &relative, |p| {
-						routed
-							.root
-							.join(p)
-							.is_ok_and(|path| subscriber.origin.publishable(&path))
-					})
-					.into_iter()
-					.map(|(p, _)| routed.root.join(&p).unwrap())
-					.collect()
-				});
-				assert_eq!(wire.filed, filing, "{path} under {permit:?}");
+				routed.limit(&permit).unwrap();
+				let scope = permit.limiting(subscriber.origin.allowed());
+				for wire in routed.claims.values() {
+					let path = wire.path.as_ref().unwrap();
+					let relative = path.strip_prefix(&routed.root).unwrap();
+					// Nothing is filed for a path the origin would refuse, and an origin limited to exact
+					// paths files where it files a producer's claim.
+					let covers = |at: &Path| {
+						at.strip_prefix(&routed.root)
+							.is_some_and(|at| scope.matches(at.as_str()))
+					};
+					let exact = match subscriber.origin.publishable(path) {
+						true => subscriber.origin.filed_exact(path, covers),
+						false => Some(Vec::new()),
+					};
+					let filing: Vec<_> = exact.unwrap_or_else(|| {
+						crate::origin::filed(&scope, &relative, |p| {
+							routed
+								.root
+								.join(p)
+								.is_ok_and(|path| subscriber.origin.publishable(&path))
+						})
+						.into_iter()
+						.map(|(p, _)| routed.root.join(&p).unwrap())
+						.collect()
+					});
+					assert_eq!(wire.filed, filing, "{path} under {permit:?}");
+				}
 			}
 		}
 	}
