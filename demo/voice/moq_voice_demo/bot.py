@@ -116,6 +116,13 @@ class _FakeLLM(FrameProcessor):
     def __init__(self) -> None:
         super().__init__()
         self._replies = 0
+        self._follow_up_task: asyncio.Task[None] | None = None
+
+    async def cleanup(self) -> None:
+        await super().cleanup()
+        if self._follow_up_task is not None:
+            await self.cancel_task(self._follow_up_task)
+            self._follow_up_task = None
 
     async def _speak(self) -> None:
         self._replies += 1
@@ -134,7 +141,7 @@ class _FakeLLM(FrameProcessor):
             return
         await self._speak()
         if self._replies == 1:
-            self.create_task(self._follow_up())
+            self._follow_up_task = self.create_task(self._follow_up())
 
 
 class _FakeTTS(TTSService):
