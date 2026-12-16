@@ -21,8 +21,13 @@ export interface Filing {
 
 /**
  * Whether `filing` may serve, or shadow, the absolute `path` at or beneath where it is filed: one
- * from a handle limited to exact paths claims nothing else. A filing that serves only its own path
- * (`alone`) shares its server with the filing at any deeper exact path, which ranks first there. @internal
+ * from a handle limited to exact paths claims nothing else.
+ *
+ * Unlike Rust's `RouteEntry::authorizes`, this does not also check `alone`. It need not: the only
+ * paths where that check would differ are exact paths strictly beneath an `alone` filing, and the
+ * claim is filed at each of those too, under the same server. That deeper filing is more specific,
+ * so it ranks ahead of the `alone` one in its identity's place and in the front, and whichever of
+ * the two answers, the same server serves. @internal
  */
 export function admitted(filing: Filing, path: Path.Valid): boolean {
 	return filing.only?.admits(path) ?? true;
