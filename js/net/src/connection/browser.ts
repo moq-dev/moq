@@ -24,3 +24,8 @@ export function isWebTransportSupported(): boolean {
 	if (typeof navigator === "undefined") return true;
 	return isWebTransportUserAgentSupported(navigator.userAgent);
 }
+
+/** Whether the page is hidden or the browser reports being offline. @internal */
+export function hiddenOrOffline(): boolean {
+	return Boolean(globalThis.document?.hidden) || globalThis.navigator?.onLine === false;
+}

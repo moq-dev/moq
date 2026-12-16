@@ -9,7 +9,7 @@ import * as Path from "../path.ts";
 import { Follow, Observed } from "../util/observed.ts";
 import { after } from "../util/timer.ts";
 import { wireOf } from "../wire.ts";
-import { webTransportDialed } from "./browser.ts";
+import { hiddenOrOffline, webTransportDialed } from "./browser.ts";
 import { type ConnectProps, establish, normalizeVersions, Reached, reachable, refusedCredential } from "./connect.ts";
 import { type Answer, Dials } from "./dials.ts";
 import { parse } from "./endpoint.ts";
@@ -74,10 +74,12 @@ type Signed = { tokens: readonly string[]; left: Duration | null } | Extract<Ans
  * wait out this backoff and count against the timeout.
  *
  * In a browser, a page hidden with `pagehide` or frozen in the background ends its sessions
- * and stops retrying until it is visible again, keeping a URL that gave up stopped. A wait in
- * progress ends early when the browser comes back `online`, which also resets the delay to
- * {@link Backoff.initial}, or when the page becomes visible; an in-flight dial started before
- * `online` or while hidden restarts promptly too. The timeout still applies in every case.
+ * and stops retrying until it is visible again, keeping a URL that gave up stopped.
+ * When hidden or offline, retries that attempt WebTransport default to a longer delay cap
+ * to avoid exhausting the browser's handshake budget. A wait in progress ends early when the browser
+ * comes back `online`, which also resets the delay to {@link Backoff.initial}, or when the
+ * page becomes visible; an in-flight dial also restarts on `online`, while a simple hide/show
+ * preserves it. The timeout still applies in every case.
  */
 export type Backoff = {
 	/** The delay before reconnecting (default: 1000ms; zero retries at once). */
@@ -87,8 +89,9 @@ export type Backoff = {
 	multiplier?: number;
 
 	/**
-	 * The maximum delay (default: 5000ms; `null` leaves it uncapped; zero retries at once). A cap
-	 * below `initial` caps the first delay too.
+	 * The maximum delay defaults to 5 s, or 30 s for attempts that include WebTransport while
+	 * the page is hidden or the browser reports being offline. Use `null` for no cap or zero
+	 * to retry at once. A cap below `initial` caps the first delay too.
 	 */
 	max?: Duration | null;
 
@@ -172,6 +175,14 @@ const DEFAULT_BACKOFF: Required<Backoff> = {
 };
 
 /**
+ * Default WebTransport backoff ceiling while `document.hidden` is true or `navigator.onLine` is false, so
+ * backgrounded/Doze/offline outages do not hammer `new WebTransport` every 5 s and trip
+ * Chromium's per-renderer handshake throttle. Only used when the caller leaves
+ * {@link Backoff.max} unset; returning to visible or coming back `online` wakes early.
+ */
+const BACKGROUND_BACKOFF_MAX = Duration.secs(30);
+
+/**
  * {@link Backoff} resolved against its defaults, with the same meaning as moq-tokio's
  * backoff. Throws a RangeError for a value that has none.
  *
@@ -182,6 +193,7 @@ function pacing(backoff: Backoff) {
 	const initial = backoff.initial ?? DEFAULT_BACKOFF.initial;
 	// `null` means no bound, so only `undefined` takes the default.
 	const cap = backoff.max === undefined ? DEFAULT_BACKOFF.max : backoff.max;
+	const slowCap = backoff.max === undefined ? BACKGROUND_BACKOFF_MAX : cap;
 	const multiplier = backoff.multiplier ?? DEFAULT_BACKOFF.multiplier;
 	if (!Number.isFinite(multiplier)) throw new RangeError(`invalid backoff.multiplier: ${multiplier}`);
 	// Zero would count every session as healthy, resetting the retry window forever under a
@@ -200,9 +212,14 @@ function pacing(backoff: Backoff) {
 		// capped delay already redials no faster than the backoff would allow. Uncapped, the
 		// healthy bar is the only rate the config names.
 		settled: cap ?? healthy,
+		/** The active ceiling for foreground vs background/offline pacing. */
+		limit(slow: boolean): Duration | null {
+			return slow ? slowCap : cap;
+		},
 		/** The delay after one that waited `delay`. */
-		next(delay: Duration): Duration {
-			const next = Math.min(delay.asNanos() * growth, cap?.asNanos() ?? Number.POSITIVE_INFINITY);
+		next(delay: Duration, slow = false): Duration {
+			const limit = slow ? slowCap : cap;
+			const next = Math.min(delay.asNanos() * growth, limit?.asNanos() ?? Number.POSITIVE_INFINITY);
 			// Saturates, as Rust's Duration does, rather than overflowing the wait.
 			return Number.isFinite(next) ? Duration.nanos(next) : delay;
 		},
@@ -374,9 +391,7 @@ export class Reload {
 	// outlives the capped delay, or a new sequence starts.
 	#redirects = new Redirects();
 
-	// Whether a run is dialing: from its start until each connect attempt settles, tracking
-	// whether the dial ran while the page was hidden (and may have been blackholed by OS sleep).
-	#dialing: false | "visible" | "hidden" = false;
+	#dialing = false;
 
 	// The current wait between attempts, doubling per failure; undefined until the first one.
 	#delay: Duration | undefined;
@@ -473,15 +488,9 @@ export class Reload {
 			// so only resume once visible; a tab unfrozen briefly in the background stays suspended.
 			this.#suspension.event(doc, "freeze", () => this.#suspended.set(true));
 			const resume = () => {
-				if (doc.hidden) {
-					// A dial already in flight when the page goes to the background may get
-					// blackholed by OS sleep/Doze, so mark it eligible for restart on return.
-					if (this.#dialing === "visible") this.#dialing = "hidden";
-					return;
-				}
+				if (doc.hidden) return;
 				this.#suspended.set(false);
-				if (this.#wake) this.#wake();
-				else this.#redial(true);
+				this.#wake?.();
 			};
 			this.#suspension.event(doc, "resume", resume);
 			this.#suspension.event(doc, "visibilitychange", resume);
@@ -493,7 +502,7 @@ export class Reload {
 					this.#delay = undefined;
 					this.#wake();
 				} else {
-					this.#redial(false, true);
+					this.#redial();
 				}
 			});
 			// Nothing would run to finish a drain begun before the page went away either.
@@ -1028,17 +1037,17 @@ export class Reload {
 	}
 
 	#setDialing(dialing: boolean): void {
-		this.#dialing = dialing ? (globalThis.document?.hidden ? "hidden" : "visible") : false;
+		this.#dialing = dialing;
 		this.#report();
 	}
 
-	// Restart an in-flight dial that may have been blackholed while the page was hidden or offline,
-	// without starting a new attempt once the retry window has expired.
-	#redial(onlyHidden: boolean, resetDelay = false): void {
-		if (!this.#dialing || (onlyHidden && this.#dialing !== "hidden")) return;
+	// Restart an in-flight dial after network recovery (`online`), without starting a new
+	// attempt once the retry window has expired.
+	#redial(): void {
+		if (!this.#dialing) return;
 		if (this.#suspended.peek() || this.#sequence?.state !== "running") return;
 		if (this.#deadline !== undefined && this.#deadline !== null && now().ge(this.#deadline)) return;
-		if (resetDelay) this.#delay = undefined;
+		this.#delay = undefined;
 		this.#tick.update((prev) => prev + 1);
 	}
 
@@ -1125,9 +1134,12 @@ export class Reload {
 	// The jittered wait before the next attempt, escalating the delay for the one after.
 	// Equal jitter, so a fleet of tabs knocked offline together doesn't reconnect on the same tick.
 	#backoff(): Duration {
-		this.#delay ??= this.#pacing.initial;
-		const wait = this.#delay.mul(0.5 + Math.random() / 2);
-		this.#delay = this.#pacing.next(this.#delay);
+		const slow = hiddenOrOffline() && webTransportDialed(this.#dial.webtransport);
+		const limit = this.#pacing.limit(slow);
+		const current = this.#delay ?? this.#pacing.initial;
+		const bounded = limit === null ? current : current.min(limit);
+		const wait = bounded.mul(0.5 + Math.random() / 2);
+		this.#delay = this.#pacing.next(bounded, slow);
 		return wait;
 	}
 

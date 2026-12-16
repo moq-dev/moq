@@ -1084,6 +1084,162 @@ test("a hedge that opens after the first dial failed still wins", async () => {
 	}
 });
 
+function stubBrowserGlobals() {
+	const previousWindow = globalThis.window;
+	const previousDocument = globalThis.document;
+	const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+	const win = new EventTarget();
+	const doc = Object.assign(new EventTarget(), { hidden: false });
+	const nav = { onLine: true };
+	Object.assign(globalThis, { window: win, document: doc });
+	Object.defineProperty(globalThis, "navigator", { value: nav, configurable: true, writable: true });
+	onTestFinished(() => {
+		Object.assign(globalThis, { window: previousWindow, document: previousDocument });
+		if (previousNavigator) Object.defineProperty(globalThis, "navigator", previousNavigator);
+		else delete (globalThis as { navigator?: unknown }).navigator;
+	});
+	return { win, doc, nav };
+}
+
+test("a hidden WebTransport dial defers its hedge until the page becomes visible", async () => {
+	using clock = manual();
+	const browser = stubBrowserGlobals();
+	browser.doc.hidden = true;
+	const plan = webTransportPlan(clock, (dial) => (dial === 0 ? "hang" : "ok"));
+	try {
+		const attempt = connect(url, { websocket: { enabled: false } });
+		await clock.advance(Duration.millis(2_000));
+		expect(plan.dials.map((dial) => dial.at)).toEqual([0]);
+
+		browser.doc.hidden = false;
+		browser.doc.dispatchEvent(new Event("visibilitychange"));
+		const connection = await attempt;
+		await settle();
+		expect(plan.dials.map((dial) => dial.at)).toEqual([0, 2_000]);
+		expect(plan.dials.map((dial) => dial.closes)).toEqual([1, 0]);
+		connection.abort();
+	} finally {
+		plan.restore();
+	}
+});
+
+test("a dial that hides before the hedge timer defers its hedge until visible again", async () => {
+	using clock = manual();
+	const browser = stubBrowserGlobals();
+	const plan = webTransportPlan(clock, (dial) => (dial === 0 ? "hang" : "ok"));
+	try {
+		const attempt = connect(url, { websocket: { enabled: false } });
+		await clock.advance(Duration.millis(400));
+		expect(plan.dials.length).toBe(1);
+
+		browser.doc.hidden = true;
+		await clock.advance(Duration.millis(1_000));
+		expect(plan.dials.map((dial) => dial.at)).toEqual([0]);
+
+		browser.doc.hidden = false;
+		browser.doc.dispatchEvent(new Event("visibilitychange"));
+		const connection = await attempt;
+		await settle();
+		expect(plan.dials.map((dial) => dial.at)).toEqual([0, 1_400]);
+		expect(plan.dials.map((dial) => dial.closes)).toEqual([1, 0]);
+		connection.abort();
+	} finally {
+		plan.restore();
+	}
+});
+
+test("an offline WebTransport dial defers its hedge until online and visible", async () => {
+	using clock = manual();
+	const browser = stubBrowserGlobals();
+	browser.doc.hidden = true;
+	browser.nav.onLine = false;
+	const plan = webTransportPlan(clock, (dial) => (dial === 0 ? "hang" : "ok"));
+	try {
+		const attempt = connect(url, { websocket: { enabled: false } });
+		await clock.advance(Duration.millis(2_000));
+		expect(plan.dials.map((dial) => dial.at)).toEqual([0]);
+
+		// Becoming visible while still offline keeps the hedge deferred.
+		browser.doc.hidden = false;
+		browser.doc.dispatchEvent(new Event("visibilitychange"));
+		await settle();
+		expect(plan.dials.length).toBe(1);
+
+		// Coming online while visible starts the hedge immediately.
+		browser.nav.onLine = true;
+		browser.win.dispatchEvent(new Event("online"));
+		const connection = await attempt;
+		await settle();
+		expect(plan.dials.map((dial) => dial.at)).toEqual([0, 2_000]);
+		expect(plan.dials.map((dial) => dial.closes)).toEqual([1, 0]);
+		connection.abort();
+	} finally {
+		plan.restore();
+	}
+});
+
+test("a deferred hedge removes its listeners when the first dial settles or is cancelled", async () => {
+	using clock = manual();
+	const browser = stubBrowserGlobals();
+	const signals: AbortSignal[] = [];
+	for (const target of [browser.doc, browser.win]) {
+		const add = target.addEventListener.bind(target);
+		target.addEventListener = ((
+			type: string,
+			listener: EventListenerOrEventListenerObject,
+			options?: boolean | AddEventListenerOptions,
+		) => {
+			if (typeof options === "object" && options?.signal) signals.push(options.signal);
+			add(type, listener, options);
+		}) as typeof target.addEventListener;
+	}
+
+	// Subcase 1: first dial opens while hidden; listeners are cleaned up and no second dial starts.
+	browser.doc.hidden = true;
+	const opened = Promise.withResolvers<void>();
+	let plan = webTransportPlan(clock, () => ({ openWhen: opened.promise }));
+	try {
+		const attempt = connect(url, { websocket: { enabled: false } });
+		await clock.advance(Duration.millis(1_000));
+		expect(plan.dials.length).toBe(1);
+		expect(signals.length).toBe(2);
+		expect(signals.every((s) => !s.aborted)).toBe(true);
+
+		opened.resolve();
+		const connection = await attempt;
+		expect(signals.every((s) => s.aborted)).toBe(true);
+		expect(plan.dials.length).toBe(1);
+		connection.abort();
+	} finally {
+		plan.restore();
+	}
+
+	// Subcase 2: caller aborts while hidden; listeners are cleaned up and later visibility does not dial.
+	signals.length = 0;
+	plan = webTransportPlan(clock, () => "hang");
+	const controller = new AbortController();
+	try {
+		const attempt = track(connect(url, { websocket: { enabled: false }, signal: controller.signal }));
+		await clock.advance(Duration.millis(1_000));
+		expect(plan.dials.length).toBe(1);
+		expect(signals.length).toBe(2);
+		expect(signals.every((s) => !s.aborted)).toBe(true);
+
+		controller.abort();
+		await settle();
+		expect(attempt.outcome()).toBeDefined();
+		expect(signals.every((s) => s.aborted)).toBe(true);
+
+		browser.doc.hidden = false;
+		browser.doc.dispatchEvent(new Event("visibilitychange"));
+		await settle();
+		expect(plan.dials.length).toBe(1);
+		expect(plan.dials.map((dial) => dial.closes)).toEqual([1]);
+	} finally {
+		plan.restore();
+	}
+});
+
 test("when the WebSocket wins, every WebTransport dial is closed", async () => {
 	using clock = manual();
 	const plan = webTransportPlan(clock, () => "hang");
