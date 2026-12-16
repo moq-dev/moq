@@ -529,12 +529,12 @@ Each run covers, against a real local relay:
 - **audio format changes** - the fixture moves its capture from 48 kHz to 24 kHz,
   then from mono to stereo. Each change re-mints the audio rendition's track; the
   player must follow onto it and stay there, with the window across the change
-  held to the cold start's tone and sync agreement. The longest stretch without
-  the tone is reported, not gated: today's player rebuffers for 200-300 ms across
-  a re-minted track.
+  held to the cold start's tone and sync agreement. A worklet on the player's output
+  counts silent render quanta across the switch. More than one decoder frame
+  of continuous silence fails the case (20 ms for Opus, 1024 samples for AAC).
 - **audio rendition switch** - the fixture adds a second Opus rendition of the
   same tone, and the player is pinned to it and back by name. The same grading
-  and reported gap as a format change.
+  and one-frame silence limit apply as for a format change.
 - **mute and volume** - the probe's tone analyser hangs off the player's graph
   root, upstream of its private volume gain, so `src/instrument.ts` also taps
   everything connected to `AudioContext.destination`. At volume 1 and 0.25 the

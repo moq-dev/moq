@@ -722,8 +722,7 @@ function assertMedia(samples: Sample[], label: string): void {
 /**
  * Change the audio a player is receiving and grade one window across the change: the player has to
  * follow onto `arrived` and stay there, with the window's tone and sync held to the same agreement
- * as any other. A format change mints a new rendition track, so following it at all is the check,
- * not how it switches. The longest gap is reported.
+ * as any other. A tap on the same graph counts every silent quantum across the handoff.
  */
 async function followAudio(
 	player: Page,
@@ -734,18 +733,62 @@ async function followAudio(
 ): Promise<void> {
 	console.error(`=== ${label} ===`);
 	const before = await readPlayerState(player);
-	await change();
-	const window = await observe(player, playerErrors, label);
+	const tap = await player.locator(SELECTORS.watch).evaluateHandle(async (el: MoqWatch, floor) => {
+		const root = el.audio.out.root.peek();
+		if (!root) throw new Error("missing player audio output");
+		await root.context.audioWorklet.addModule("/gap-worklet.js");
+		const node = new AudioWorkletNode(root.context, "gap", { numberOfOutputs: 0, processorOptions: { floor } });
+		const disconnect = () => {
+			root.disconnect(node);
+			node.port.close();
+		};
+		// Wait for the audio thread to start measuring before triggering the change.
+		const ready = Promise.withResolvers<void>();
+		const report = Promise.withResolvers<{ rendered: number; millis: number } | undefined>();
+		node.onprocessorerror = () => {
+			ready.resolve();
+			report.resolve(undefined);
+		};
+		node.port.onmessage = ({ data }) => {
+			if (data === "ready") ready.resolve();
+			else report.resolve(data);
+		};
+		root.connect(node);
+		await ready.promise;
+		return {
+			disconnect,
+			async finish() {
+				if (el.audio.out.root.peek() !== root || root.context.state !== "running") return;
+				node.port.postMessage("finish");
+				return report.promise;
+			},
+		};
+	}, AUDIBLE_RMS);
+	let window: Awaited<ReturnType<typeof observe>>;
+	let report: { rendered: number; millis: number } | undefined;
+	try {
+		await change();
+		window = await observe(player, playerErrors, label);
+		report = await tap.evaluate((tap) => tap.finish());
+	} finally {
+		await tap.evaluate((tap) => tap.disconnect());
+		await tap.dispose();
+	}
 	const samples = window.samples;
 	const first = samples.findIndex((sample) => arrived(sample, before));
-	await window.grade(() => followed(samples, first, before, arrived, label));
 	const now = samples[samples.length - 1];
-	// Reported rather than gated: today's player rebuffers across a re-minted or swapped track, so
-	// the window above grades only the agreement the cold start is held to.
+	const gap = report?.millis ?? Number.NaN;
+	await window.grade(() => {
+		followed(samples, first, before, arrived, label);
+		check(!!report?.rendered, "audio gap", () => `${label}: audio output replaced, suspended or tap failed`);
+		// Both test publishers use 20 ms Opus and AAC-LC's fixed 1024 samples per packet.
+		const limit = now.audioCodec?.startsWith("mp4a") && now.audioSampleRate ? 1024000 / now.audioSampleRate : 20;
+		check(gap <= limit, "audio gap", () => `${label}: ${gap}ms of silence exceeds one frame (${limit}ms)`);
+	});
 	console.error(
 		`  ${label}: ${before.audioRendition}:${before.audioTrack} ${before.audioCodec} ${before.audioSampleRate}Hz x${before.audioChannels} ` +
 			`-> ${now.audioRendition}:${now.audioTrack} ${now.audioCodec} ${now.audioSampleRate}Hz x${now.audioChannels}, ` +
-			`longest audio gap ${longestGap(samples)}ms`,
+			`longest audio gap ${gap.toFixed(2)}ms`,
 	);
 }
 
@@ -769,25 +812,6 @@ function followed(
 		label,
 		() => "the player went back to the audio it had before the change",
 	);
-}
-
-/**
- * The longest stretch of a window the player spent without the tone, in milliseconds: from the first
- * sample that lost it, stalled or silent, to the next that carried it again.
- */
-function longestGap(samples: Sample[]): number {
-	let longest = 0;
-	let since: number | undefined;
-	for (const sample of samples) {
-		const playing = sample.toneStep !== undefined && !sample.audioStalled;
-		if (!playing) since ??= sample.at;
-		else if (since !== undefined) {
-			longest = Math.max(longest, sample.at - since);
-			since = undefined;
-		}
-	}
-	if (since !== undefined) longest = Math.max(longest, (samples.at(-1)?.at ?? since) - since);
-	return Math.round(longest);
 }
 
 /** The audio renditions the player's catalog offers. Evaluates, so only after the player's gesture. */

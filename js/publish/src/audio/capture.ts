@@ -183,15 +183,105 @@ export class Capture {
 		// Releasing the capture device while disabled is the whole point of gating on `enabled`.
 		if (!effect.get(this.in.enabled)) return;
 
-		const settings = source.track.getSettings();
-		const sampleRate = effect.get(this.sampleRate) ?? pickCaptureRate(settings.sampleRate);
+		// Keep the readers attached across graph swaps. A new Fanout would consume the first quantum
+		// before an encoder could subscribe to it.
+		let output!: ReadableStreamDefaultController<AudioFrame>;
+		const frames = new Fanout(
+			new ReadableStream<AudioFrame>(
+				{
+					start(controller) {
+						output = controller;
+					},
+				},
+				{ highWaterMark: QUEUE },
+			),
+			{ queue: QUEUE },
+		);
+		effect.cleanup(() => frames.close());
 
-		// macOS misreports a mono mic as stereo: getSettings().channelCount is undefined and
-		// MediaStreamAudioSourceNode.channelCount defaults to 2, so the graph carries (and Opus
-		// encodes) duplicated mono as stereo. Prefer an explicitly requested channel count, from
-		// the prop or the track's applied getUserMedia constraint, and force the worklet to mix to it.
-		const requestedChannels = effect.get(this.channelCount) ?? requestedChannelCount(source.track);
+		let active: { rate: number; graph: Effect } | undefined;
+		let last: { end: number; channels: Float32Array[] } | undefined;
+		effect.cleanup(() => active?.graph.close());
+		effect.run((selection) => {
+			const rate = selection.get(this.sampleRate) ?? pickCaptureRate(source.track.getSettings().sampleRate);
+			if (active?.rate === rate) return;
 
+			// Selection owns the candidate until it renders. Once promoted it lives until the next
+			// candidate renders, or the source itself goes away.
+			const graph = new Effect();
+			selection.cleanup(() => {
+				if (active?.graph !== graph) graph.close();
+			});
+			this.#guard((scope) =>
+				this.#graph(source, rate, scope, (run, root, worklet, sampleRate) => {
+					const expose = () => {
+						this.#out.root.set(root);
+						this.#out.frames.set(frames);
+					};
+					if (!active || active.graph === graph) expose();
+					run.cleanup(() => {
+						if (this.#out.root.peek() !== root) return;
+						this.#out.root.set(undefined);
+						this.#out.frames.set(undefined);
+						this.#out.format.set(undefined);
+						last = undefined;
+					});
+
+					const jumps = follow();
+					let jumped = 0;
+					let rendered: number | undefined;
+					const stamper = new Stamper(sampleRate);
+					run.event(worklet.port, "message", (event: Event) => {
+						const posted = (event as MessageEvent<WorkletFrame>).data;
+						const channelCount = posted.channels.length;
+						if (!channelCount || !posted.channels[0].length) return;
+
+						// Web Audio renders zeros while a new MediaStream source waits for its
+						// first device callback. Keep the old input if it still carries sound.
+						// An actually silent source can switch as soon as both graphs agree.
+						if (active?.graph !== graph && last && silent(posted.channels) && !silent(last.channels)) {
+							return;
+						}
+
+						// The worklet's wall time keeps a stalled page from dating the audio late. The
+						// first quantum of a new graph continues the old graph's sample clock.
+						const delay = Math.max(wall().asUnixMillis() - posted.rendered, 0) * 1_000;
+						const captured =
+							MediaClock.capture(now()).asMicros() -
+							delay -
+							(posted.channels[0].length / sampleRate) * 1_000_000;
+						if (rendered !== undefined && posted.rendered - rendered > SKIP) jumped = jumps();
+						rendered = posted.rendered;
+						const format = this.#out.format.peek();
+						const change = format?.sampleRate !== sampleRate || format.channelCount !== channelCount;
+						const frame = stamper.push(posted.channels, change && last ? last.end : captured, jumped);
+						if (!frame) return;
+						if (active?.graph !== graph) {
+							const previous = active;
+							active = { rate, graph };
+							expose();
+							previous?.graph.close();
+						}
+						// Safari may deliver a different layout than requested.
+						if (change) this.#out.format.set({ sampleRate, channelCount });
+						last = {
+							end: frame.timestamp.asMicros() + (frame.channels[0].length / sampleRate) * 1_000_000,
+							channels: posted.channels,
+						};
+						if ((output.desiredSize ?? 0) > 0) output.enqueue(frame);
+					});
+					worklet.port.start();
+				}),
+			)(graph);
+		});
+	}
+
+	#graph(
+		source: SourceConfig,
+		sampleRate: number,
+		effect: Effect,
+		listen: (run: Effect, root: AudioNode, worklet: AudioWorkletNode, rate: number) => void,
+	): void {
 		// The worklet delivers samples one render callback at a time, and a device's callback can be long:
 		// Chromium on PipeWire renders 2048 samples (43 ms) per callback even at "interactive", so 60 ms
 		// frames left 36-94 ms apart. Nothing here is audible, so where it keeps real time, render to no
@@ -245,91 +335,44 @@ export class Capture {
 			}
 		});
 
-		// Only capture while the graph runs. A suspended graph carries nothing, so it has no format: the
-		// encoder announces no audio until samples actually flow, and drops it again if Safari
-		// interrupts the context.
-		effect.run(
-			this.#guard((inner) => {
-				if (!inner.get(loaded) || !inner.get(running)) return;
-
-				const channelCount = requestedChannels ?? settings.channelCount ?? root.channelCount;
-				const worklet = new AudioWorkletNode(context, "capture", {
-					numberOfInputs: 1,
-					numberOfOutputs: 0,
-					channelCount,
-					// "explicit" forces Web Audio to (down)mix the input to channelCount before the
-					// worklet sees it. The default "max" just follows the input, which is the unreliable
-					// path on macOS. Only force it when we actually have a requested count to honor.
-					channelCountMode: requestedChannels !== undefined ? "explicit" : "max",
-				});
-				// The edge originates at root, so only root can remove it; the worklet has no outputs.
-				root.connect(worklet);
-				inner.cleanup(() => root.disconnect(worklet));
-
-				const fanout = new Fanout(this.#drain(worklet, context.sampleRate, inner), { queue: QUEUE });
-				inner.cleanup(() => fanout.close());
-				inner.cleanup(() => this.#out.format.set(undefined));
-
-				inner.set(this.#out.root, root);
-				inner.set(this.#out.frames, fanout);
-			}),
-		);
-	}
-
-	// Turn the quanta the worklet pushes into a stream. The audio thread can't be asked to wait, so
-	// this never applies backpressure; the fanout above bounds each reader instead. A drop shows up
-	// downstream as a timestamp gap, which the framer re-anchors on rather than silently sliding.
-	//
-	// Audio is stamped on the same media clock as video (see video/processor.ts), so both tracks share
-	// an epoch and stay in sync: by sample count, steered onto when the audio thread rendered each
-	// quantum. Its own wall time, rather than when it reached this thread, so a stalled page delays
-	// the audio without making it look captured late.
-	#drain(worklet: AudioWorkletNode, sampleRate: number, effect: Effect): ReadableStream<AudioFrame> {
-		return new ReadableStream<AudioFrame>(
-			{
-				start: (controller) => {
-					// The sample count stops while the host sleeps, so the timeline also takes the media
-					// clock's suspend jumps, or audio would land behind video by the sleep.
-					const jumps = follow();
-					// The jumps the timeline has taken, and when the last quantum was rendered.
-					let jumped = 0;
-					let rendered: number | undefined;
-					const stamper = new Stamper(sampleRate);
-					effect.event(worklet.port, "message", (event: Event) => {
-						const arrived = MediaClock.capture(now()).asMicros();
-						const at = wall().asUnixMillis();
-						const posted = (event as MessageEvent<WorkletFrame>).data;
-						const channelCount = posted.channels.length;
-						if (!channelCount) return;
-
-						// The channel count is unreliable on some platforms (Apple's Safari), so
-						// record what actually arrives rather than what we asked for.
-						if (this.#out.format.peek()?.channelCount !== channelCount) {
-							this.#out.format.set({ sampleRate, channelCount });
-						}
-
-						// The quantum's first sample was captured at least its own length before it was rendered.
-						const delay = Math.max(at - posted.rendered, 0) * 1_000;
-						const captured = arrived - delay - (posted.channels[0].length / sampleRate) * 1_000_000;
-						// The audio thread's wall time skips the suspend too, so the jump lands on the first
-						// quantum rendered after it, however late that reaches this thread: one in flight across
-						// it was captured before.
-						if (rendered !== undefined && posted.rendered - rendered > SKIP) jumped = jumps();
-						rendered = posted.rendered;
-						const frame = stamper.push(posted.channels, captured, jumped);
-						if (frame && (controller.desiredSize ?? 0) > 0) controller.enqueue(frame);
+		// An interruption (Safari during a phone call) still withdraws the format. A channel
+		// change only asks Web Audio to mix differently at the existing input.
+		effect.run((run) => {
+			if (!run.get(loaded) || !run.get(running)) return;
+			let worklet: AudioWorkletNode | undefined;
+			run.run(
+				this.#guard((inner) => {
+					const requested = inner.get(this.channelCount) ?? requestedChannelCount(source.track);
+					const channelCount = requested ?? source.track.getSettings().channelCount ?? root.channelCount;
+					const channelCountMode = requested === undefined ? "max" : "explicit";
+					if (worklet) {
+						worklet.channelCount = channelCount;
+						worklet.channelCountMode = channelCountMode;
+						return;
+					}
+					const node = new AudioWorkletNode(context, "capture", {
+						numberOfInputs: 1,
+						numberOfOutputs: 0,
+						channelCount,
+						channelCountMode,
 					});
-					worklet.port.start();
-				},
-			},
-			{ highWaterMark: QUEUE },
-		);
+					root.connect(node);
+					run.cleanup(() => root.disconnect(node));
+					listen(run, root, node, context.sampleRate);
+					worklet = node;
+				}),
+			);
+		});
 	}
 
 	/** Stop capturing and release the graph. */
 	close(): void {
 		this.#signals.close();
 	}
+}
+
+function silent(channels: Float32Array[]): boolean {
+	return channels.every((plane) => plane.every((sample) => sample === 0));
 }
 
 // Split each AudioData into one planar float buffer per channel, converting the sample format when

@@ -118,6 +118,7 @@ export function browser(transport: unknown) {
 	let painted: Picture | undefined;
 
 	class FakeWorklet {
+		readonly channels: Float32Array[];
 		readonly context: FakeContext;
 		output?: FakeGain;
 		readonly render = new Render();
@@ -128,7 +129,8 @@ export function browser(transport: unknown) {
 				this.render.port.onmessage?.({ data } as MessageEvent<Message>);
 			},
 		});
-		constructor(context: FakeContext) {
+		constructor(context: FakeContext, _name: string, options: { outputChannelCount: number[] }) {
+			this.channels = Array.from({ length: options.outputChannelCount[0] }, () => new Float32Array(QUANTUM));
 			this.context = context;
 		}
 		connect(output: FakeGain) {
@@ -221,7 +223,6 @@ export function browser(transport: unknown) {
 	for (const [key, value] of Object.entries(globals))
 		Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
 
-	const output = new Float32Array(QUANTUM);
 	return {
 		canvas: canvas as unknown as HTMLCanvasElement,
 		get submitted() {
@@ -241,13 +242,13 @@ export function browser(transport: unknown) {
 		},
 		quantum() {
 			if (!worklet?.output?.connected || worklet.context.state !== "running") return;
-			const { context, render, port } = worklet;
+			const { context, render, port, channels } = worklet;
 			Reflect.set(globalThis, "currentTime", context.currentTime);
-			output.fill(0);
-			render.process([], [[output]], {});
+			for (const channel of channels) channel.fill(0);
+			render.process([], [channels], {});
 			context.currentTime += QUANTUM / RATE;
 			for (const data of render.sent.splice(0)) port.dispatchEvent(new MessageEvent("message", { data }));
-			return worklet.output.gain.value > 0 ? output : undefined;
+			return worklet.output.gain.value > 0 ? channels[0] : undefined;
 		},
 		[Symbol.dispose]() {
 			for (const [key, descriptor] of saved) {

@@ -1,5 +1,6 @@
 import { Duration } from "@moq/clock";
-import type { AudioFrame } from "./capture.ts";
+
+type AudioFrame = { timestamp: Duration; channels: Float32Array[] };
 
 /** Constructor options for {@link Resampler}. */
 export interface ResamplerProps {
@@ -119,6 +120,19 @@ export class Resampler {
 	// The input position of the `n`th output sample from the next.
 	#position(n: number): number {
 		return this.#start + (this.#outputIndex + n) * this.#ratio;
+	}
+
+	/** Convert a finite clip, zero extending the filter window at the end. */
+	static clip(input: Float32Array[], from: number, to: number): Float32Array[] {
+		if (from === to) return input;
+		const converter = new Resampler({ from, to, channels: input.length });
+		const planes = input.map((plane) => {
+			const padded = new Float32Array(plane.length + converter.#half);
+			padded.set(plane);
+			return padded;
+		});
+		const count = Math.round((input[0].length * to) / from);
+		return converter.convert(planes)?.map((plane) => plane.subarray(0, count)) ?? [];
 	}
 
 	/** Convert one chunk, or undefined when it was too short to complete an output sample. */

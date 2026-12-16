@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
-import type { AudioFrame } from "./capture.ts";
 import { Resampler } from "./resampler.ts";
+
+type AudioFrame = { timestamp: Duration; channels: Float32Array[] };
 
 const micro = (value: number): Duration => Duration.micros(value);
 
@@ -16,7 +17,6 @@ function tone(samples: number, rate: number, freq: number, offset: number, chann
 }
 
 describe("Resampler", () => {
-	// The whole point: 44.1kHz is the most common file rate and the one Opus cannot carry.
 	// The whole point: 44.1kHz is the most common file rate and the one Opus cannot carry. What came
 	// out, plus the lookahead still owed, is exactly the input's duration at the new rate.
 	test("converts 44100 to 48000 at the right rate", () => {

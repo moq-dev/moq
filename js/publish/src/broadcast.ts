@@ -270,6 +270,7 @@ export class Broadcast {
 		const handle = this.#handles.get(name);
 		if (handle) {
 			// The network track stays with the broadcast, so registering the name again continues it.
+			handle.slot.peek()?.discard();
 			handle.track.set(undefined);
 			handle.slot.set(undefined);
 			this.#handles.delete(name);
@@ -557,6 +558,17 @@ export class Broadcast {
 				if (!handle) continue;
 
 				const entry = publication.entry(rendition);
+				const create = (name: string) => {
+					const info = Container.trackInfo({ maxAge, priority: Catalog.PRIORITY[rendition.kind] });
+					const track = broadcast.createTrack(
+						name,
+						rendition.kind === "video" ? { ...info, refresh: VIDEO_REFRESH } : info,
+					);
+					if (!track) throw new Error(`the track ${name} already exists`);
+					return track;
+				};
+				if (rendition.kind === "audio")
+					entry.slot.prepare = (media) => publication.prepare(entry, media, create);
 				inner.set(handle.slot, entry.slot);
 				// A replacement registration is a new producer, so the last one's failure no longer holds.
 				if (entry.owner && entry.owner !== rendition) entry.slot.error.set(undefined);
@@ -576,14 +588,9 @@ export class Broadcast {
 					if (!cause) publication.rename(entry);
 					continue;
 				}
-				if (!entry.track) {
-					const info = Container.trackInfo({ maxAge, priority: Catalog.PRIORITY[rendition.kind] });
-					entry.track = broadcast.createTrack(
-						entry.name,
-						rendition.kind === "video" ? { ...info, refresh: VIDEO_REFRESH } : info,
-					);
-					if (!entry.track) throw new Error(`the track ${entry.name} already exists`);
-				}
+				const prepared = entry.slot.prepared.peek();
+				if (!entry.track)
+					entry.track = prepared?.track.name === entry.name ? prepared.track : create(entry.name);
 				entry.owner = rendition;
 				const served = entry.track;
 				// Set directly rather than undone on cleanup: this effect reruns for every rendition when
@@ -603,6 +610,7 @@ export class Broadcast {
 						gate.get(this.in.onDemand) === "all" &&
 						!gate.get(served.demand().wanted);
 					handle.track.set(idle ? undefined : served);
+					if (entry.slot.prepared.peek()?.track === served) entry.slot.prepared.set(undefined);
 				});
 			}
 		});

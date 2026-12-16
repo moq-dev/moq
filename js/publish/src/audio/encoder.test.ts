@@ -435,6 +435,139 @@ for (const codec of ["opus", "aac"] as const) {
 	);
 }
 
+for (const onDemand of ["off", "retain"] as const) {
+	test(`switching rate retains every quantum during the probe and finishes the outgoing track (${onDemand})`, async () => {
+		using _webcodecs = installFakeWebCodecs();
+		using _clock = manualAt(0);
+		const feed = new Feed();
+		const capture = fakeCapture(feed);
+		const broadcast = new Broadcast({
+			origin: new Moq.Origin.Producer(),
+			name: Moq.Path.from("switch.hang"),
+			onDemand,
+		});
+		const ready = configured();
+		const encoder = new Encoder("audio", { broadcast, capture: capture as never });
+		const encode = spyOn(Container.Legacy.Producer.prototype, "encode");
+		const probe = Promise.withResolvers<void>();
+		const subscriptions: Moq.Track.Subscriber[] = [];
+		try {
+			await ready;
+			const net = broadcast.out.active.peek();
+			if (!net) throw new Error("no publication");
+			const first = net.track("audio").subscribe(within(1000));
+			subscriptions.push(first);
+			await settle();
+			// Five complete packets prime the new decoder. A half packet still in
+			// the framer has to meet the first new-rate quantum at exactly 110 ms.
+			await feed.push({ timestamp: Duration.ZERO, channels: [new Float32Array(5280).fill(1)] });
+			await feed.drain();
+			const original = FakeAudioEncoder.instances[0];
+			FakeAudioEncoder.probing = probe;
+			FakeAudioEncoder.LAG = 2;
+			capture.out.format.set({ sampleRate: 24_000, channelCount: 1 });
+			for (let i = 0; i < 3; i++) {
+				await feed.push({
+					timestamp: Duration.millis(110 + 20 * i),
+					channels: [new Float32Array(480).fill(i + 2)],
+				});
+			}
+			await feed.drain();
+			expect(encoder.out.catalog.peek()?.sampleRate).toBe(Catalog.u53(48_000));
+			expect(original.state).toBe("configured");
+			expect(encode).toHaveBeenCalledTimes(6);
+			FakeAudioEncoder.LAG = 8;
+			const replacement = configured();
+			probe.resolve();
+			await replacement;
+			await settle();
+			// The outgoing codec flushed its two held chunks. The new codec has
+			// accepted its backlog but hasn't delivered a packet yet.
+			expect(encode).toHaveBeenCalledTimes(8);
+			expect(encoder.out.catalog.peek()?.sampleRate).toBe(Catalog.u53(48_000));
+			FakeAudioEncoder.LAG = 0;
+			await feed.push({ timestamp: Duration.millis(170), channels: [new Float32Array(240).fill(5)] });
+			await feed.drain();
+			await settle();
+			expect(encoder.out.catalog.peek()?.sampleRate).toBe(Catalog.u53(24_000));
+			expect(original.state).toBe("closed");
+			// Existing demand primes the new name before anybody can subscribe to it.
+			expect(encode).toHaveBeenCalledTimes(17);
+			subscriptions.push(net.track("audio/1").subscribe(within(1000)));
+			await settle();
+			expect(encode.mock.calls.slice(8).map(([, timestamp]) => timestamp.asMillis())).toEqual([
+				0, 20, 40, 60, 80, 100, 120, 140, 160,
+			]);
+			const samples = (index: number) =>
+				(encode.mock.calls[index][0] as unknown as { samples: Float32Array }).samples;
+			expect(samples(13)[120]).toBeCloseTo(1);
+			expect(samples(13)[240]).toBe(2);
+			expect(samples(14)[240]).toBe(3);
+			expect(samples(15)[240]).toBe(4);
+			expect(encode.mock.contexts[0]).not.toBe(encode.mock.contexts[8]);
+		} finally {
+			probe.resolve();
+			encode.mockRestore();
+			for (const sub of subscriptions) sub.close();
+			encoder.close();
+			broadcast.close();
+		}
+	});
+}
+
+test("a voice switch advertises the replacement during gated silence before speech resumes", async () => {
+	using _webcodecs = installFakeWebCodecs();
+	using _clock = manualAt(0);
+	const feed = new Feed();
+	const capture = fakeCapture(feed);
+	capture.in.source.set({ track: {}, kind: "voice" } as never);
+	const broadcast = new Broadcast({
+		origin: new Moq.Origin.Producer(),
+		name: Moq.Path.from("voice.hang"),
+		onDemand: "retain",
+	});
+	const ready = configured();
+	const encoder = new Encoder("audio", { broadcast, capture: capture as never });
+	const subscriptions: Moq.Track.Subscriber[] = [];
+	try {
+		await ready;
+		const net = broadcast.out.active.peek();
+		if (!net) throw new Error("no publication");
+		subscriptions.push(net.track("audio").subscribe(within(1000)));
+		await settle();
+		let state = 1;
+		const speech = () => {
+			state = (Math.imul(state, 1103515245) + 12345) | 0;
+			return (state >>> 8) / 0x1000000 - 0.5;
+		};
+		// The outgoing gate is still sending its hangover, but only silence crosses the cut.
+		await feed.push({ timestamp: Duration.ZERO, channels: [Float32Array.from({ length: 960 }, speech)] });
+		await feed.push({ timestamp: Duration.millis(20), channels: [new Float32Array(7680)] });
+		await feed.drain();
+		const sent = encoder.out.stats.peek().frames;
+		expect(sent).toBeGreaterThan(0);
+
+		const replacement = configured();
+		capture.out.format.set({ sampleRate: 24_000, channelCount: 1 });
+		await replacement;
+		await feed.push({ timestamp: Duration.millis(180), channels: [new Float32Array(480)] });
+		await feed.drain();
+		await settle();
+		expect(encoder.out.catalog.peek()?.sampleRate).toBe(Catalog.u53(24_000));
+		expect(encoder.out.stats.peek().frames).toBe(sent);
+
+		subscriptions.push(net.track("audio/1").subscribe(within(1000)));
+		await settle();
+		await feed.push({ timestamp: Duration.millis(200), channels: [Float32Array.from({ length: 480 }, speech)] });
+		await feed.drain();
+		expect(encoder.out.stats.peek().frames).toBeGreaterThan(sent);
+	} finally {
+		for (const sub of subscriptions) sub.close();
+		encoder.close();
+		broadcast.close();
+	}
+});
+
 // An Encoder wired to a fake capture feed, recording each written frame as [timestamp, payload bytes]
 // and how many frames each group carries.
 async function setup(order = new Order(), codec?: Codec, join?: Duration) {

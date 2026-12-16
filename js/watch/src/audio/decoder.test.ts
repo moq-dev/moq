@@ -32,7 +32,7 @@ let moduleLoaded: Promise<void> = Promise.resolve();
 
 class FakeContext extends EventTarget {
 	state: AudioContextState = "running";
-	readonly currentTime = 0;
+	currentTime = 0;
 	readonly baseLatency = 0;
 	readonly outputLatency = outputLatency;
 	readonly sampleRate: number;
@@ -125,7 +125,7 @@ class FakeWorklet {
 		const state: State = {
 			type: "state",
 			timestamp: ring.timestamp,
-			time: 0,
+			time: this.context.currentTime,
 			stalled: ring.stalled,
 			anchored: ring.anchored,
 			underruns: ring.underruns,
@@ -141,10 +141,12 @@ class FakeWorklet {
 	disconnect() {}
 }
 
+let decodedRate = 48_000;
+
 class FakeData {
-	readonly sampleRate = 48_000;
+	readonly sampleRate = decodedRate;
 	readonly numberOfChannels = 2;
-	readonly numberOfFrames = 960;
+	readonly numberOfFrames = this.sampleRate / 50;
 	readonly timestamp: number;
 	constructor(timestamp: number) {
 		this.timestamp = timestamp;
@@ -196,6 +198,7 @@ let audioSupport: (config: AudioDecoderConfig) => Promise<boolean>;
 beforeEach(() => {
 	audioSupport = async () => true;
 	frameTimestamp = 0;
+	decodedRate = 48_000;
 	codecs = 0;
 	codecErrors = [];
 	decodeThrows = undefined;
@@ -286,7 +289,7 @@ function feed() {
 	let currentConsumer: Container.Consumer | undefined;
 	const closed = new WeakSet<Container.Consumer>();
 	const queue: (Read | Error)[] = [];
-	const finished = new WeakSet<Container.Consumer>();
+	const finished = new WeakMap<Container.Consumer, (Read | Error)[]>();
 	let waiter:
 		| { consumer: Container.Consumer; resolve: (read: Read | undefined) => void; reject: (err: Error) => void }
 		| undefined;
@@ -294,7 +297,7 @@ function feed() {
 	spyOn(Container.Consumer.prototype, "next").mockImplementation(function (this: Container.Consumer) {
 		currentConsumer = this;
 		if (closed.has(this)) return Promise.resolve(undefined);
-		const read = queue.shift();
+		const read = (finished.get(this) ?? queue).shift();
 		if (read instanceof Error) return Promise.reject(read);
 		if (read || finished.has(this)) return Promise.resolve(read);
 		return new Promise<Read | undefined>((resolve, reject) => {
@@ -321,7 +324,7 @@ function feed() {
 	};
 	// Finish the track the current consumer reads.
 	const finish = () => {
-		if (currentConsumer) finished.add(currentConsumer);
+		if (currentConsumer) finished.set(currentConsumer, queue.splice(0));
 		waiter?.resolve(undefined);
 		waiter = undefined;
 	};
@@ -1318,18 +1321,178 @@ describe("Decoder across a rendition's absence", () => {
 		});
 	}
 
-	it("rebuilds the graph on a new channel count", async () => {
+	for (const silent of ["mute", "finish"]) {
+		it(`retires the playing rendition when the selected one signals ${silent} without PCM`, async () => {
+			const playback = await play(Duration.millis(100));
+			try {
+				await playback.play();
+				const [ring] = playback.rings();
+				playback.restore({ numberOfChannels: 1 });
+				await waitFor(playback.codecs, (n) => n === 2);
+				if (silent === "finish") playback.finish();
+				else playback.push({ kind: "end", group: 0n, end: Duration.ZERO });
+				await waitFor(playback.truncates, (n) => n === 1);
+				expect(ring.length).toBe(0);
+				if (silent === "finish") await waitFor(playback.ended, Boolean);
+				else expect(playback.ended()).toBe(false);
+			} finally {
+				playback.close();
+			}
+		});
+	}
+
+	it("keeps buffered audio when the replacement has only caught up with the speaker", async () => {
+		const clock = new Manual();
+		const installed = clock.install();
 		const playback = await play(Duration.millis(100));
 		try {
 			await playback.play();
+			const [ring] = playback.rings();
+			await clock.advance(Duration.millis(40));
+			ring.context.currentTime = 0.04;
+			ring.context.getOutputTimestamp = () => ({ contextTime: 0, performanceTime: 40 });
+			const output = [new Float32Array(1920), new Float32Array(1920)];
+			expect(ring.read(output)).toBe(1920);
+			await yieldNow();
+			expect(playback.timestamp()?.asMillis()).toBe(20);
 			playback.restore({ numberOfChannels: 1 });
-			await waitFor(
-				() => contexts.length,
-				(value) => value >= 2,
-			);
+			await waitFor(playback.codecs, (n) => n === 2);
+			// The output device already holds these packets. Neither can replace
+			// what the worklet still has to play from 60 ms onward.
+			frameTimestamp = 0;
+			await playback.play(2);
+			expect(playback.truncates()).toBe(0);
+			expect(ring.length).toBe(3840);
+			await playback.play(1);
+			expect(playback.truncates()).toBe(1);
+		} finally {
+			playback.close();
+			installed.close();
+		}
+	});
 
-			expect(contexts).toHaveLength(2);
-			expect(contexts[0].calls.close).toBe(1);
+	it("plays the first replacement packet when the declared tail has just drained", async () => {
+		const playback = await play(Duration.millis(100));
+		try {
+			await playback.play();
+			const [ring] = playback.rings();
+			playback.push({ kind: "end", group: 0n, end: Duration.micros(frameTimestamp + 20_000) });
+			await playback.caughtUp();
+			expect(drain(ring)).toBe(6 * 960);
+			playback.restore({ numberOfChannels: 1 });
+			await waitFor(playback.codecs, (n) => n === 2);
+			await playback.play(1);
+			expect(ring.read([new Float32Array(960), new Float32Array(960)])).toBe(960);
+		} finally {
+			playback.close();
+		}
+	});
+
+	it("keeps rendering when a replacement overlaps the playhead of a declared tail", async () => {
+		const playback = await play(Duration.millis(100));
+		try {
+			await playback.play();
+			const [ring] = playback.rings();
+			playback.push({ kind: "end", group: 0n, end: Duration.micros(frameTimestamp + 20_000) });
+			await playback.caughtUp();
+			const output = [new Float32Array(960), new Float32Array(960)];
+			expect(ring.read(output)).toBe(960);
+			playback.restore({ numberOfChannels: 1 });
+			await waitFor(playback.codecs, (n) => n === 2);
+			// First replacement packet starts exactly where the worklet is rendering.
+			frameTimestamp = 20_000;
+			await playback.play(1);
+			expect(playback.truncates()).toBe(1);
+			expect(ring.read(output)).toBe(960);
+		} finally {
+			playback.close();
+		}
+	});
+
+	it("decodes the outgoing audio held above the ring floor before switching", async () => {
+		const clock = new Manual();
+		const installed = clock.install();
+		const playback = await play(Duration.millis(1000), true);
+		try {
+			const timestamps = await playback.play(50);
+			playback.finish();
+			await waitFor(playback.sync.playing, Boolean);
+			const [ring] = playback.rings();
+			await waitFor(() => ring.playing, Boolean);
+			expect(playback.inserted().length).toBeLessThan(45);
+			playback.restore({ numberOfChannels: 1 });
+			await waitFor(playback.codecs, (n) => n === 2);
+			// The replacement overlaps only the final 100 ms of the outgoing second.
+			frameTimestamp = 900_000;
+			await playback.play(55);
+			await yieldNow();
+			expect(playback.truncates()).toBe(0);
+			await playOut(ring);
+			expect(playback.truncates()).toBe(1);
+			expect(playback.inserted().slice(0, 46)).toEqual(timestamps.slice(0, 46));
+		} finally {
+			playback.close();
+			installed.close();
+		}
+	});
+
+	it("keeps playing through a layout change until the replacement emits PCM", async () => {
+		const playback = await play(Duration.millis(100));
+		const close = spyOn(AudioDecoder.prototype, "close");
+		try {
+			await playback.play();
+			const [ring] = playback.rings();
+			playback.restore({ numberOfChannels: 1 });
+			await waitFor(playback.codecs, (value) => value === 2);
+			expect(contexts).toHaveLength(1);
+			expect(close).not.toHaveBeenCalled();
+			expect(playback.truncates()).toBe(0);
+			await playback.play(1);
+			expect(close).toHaveBeenCalledTimes(1);
+			expect(playback.truncates()).toBe(1);
+			expect(playback.rings()).toEqual([ring]);
+			expect(ring.length).toBe(7 * 960);
+		} finally {
+			playback.close();
+		}
+	});
+
+	it("cancels a rapid switch back without retiring or truncating the active decoder", async () => {
+		const playback = await play(Duration.millis(100));
+		const close = spyOn(AudioDecoder.prototype, "close");
+		try {
+			await playback.play();
+			playback.restore({ numberOfChannels: 1 });
+			await waitFor(playback.codecs, (value) => value === 2);
+			deferAudioOutput = true;
+			await playback.play(1);
+			playback.restore();
+			await waitFor(
+				() => close.mock.calls.length,
+				(n) => n === 1,
+			);
+			for (const emit of pendingAudio.splice(0)) emit();
+			expect(playback.truncates()).toBe(0);
+			expect(playback.codecs()).toBe(2);
+		} finally {
+			playback.close();
+		}
+	});
+
+	it("converts actual 24 kHz output onto the playing 48 kHz ring", async () => {
+		const playback = await play(Duration.millis(100));
+		try {
+			await playback.play();
+			const [ring] = playback.rings();
+			playback.restore({ sampleRate: 24_000 });
+			await waitFor(playback.codecs, (n) => n === 2);
+			decodedRate = 24_000;
+			await playback.play(2);
+			expect(playback.rings()).toEqual([ring]);
+			expect(playback.truncates()).toBe(1);
+			// 160 ms less the converter's sub-millisecond lookahead.
+			expect(ring.length).toBeGreaterThan(159 * 48);
+			expect(ring.length).toBeLessThanOrEqual(160 * 48);
 		} finally {
 			playback.close();
 		}

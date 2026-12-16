@@ -23,6 +23,7 @@
 		"test/interop/clients/js/{cc608,close,driver,media,portrait,whip-whep}.ts",
 		"test/cc608/inject.ts",
 		"test/interop/clients/js/*.browser.ts",
+		"test/interop/clients/js/public/gap-worklet.js",
 		"test/interop/clients/js/*/main.ts",
 		"test/interop/clients/js/src/{main,capture-idle,capture-channel-count}.ts",
 		"test/interop/clients/js-native/*.ts"

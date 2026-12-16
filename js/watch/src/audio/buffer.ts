@@ -99,6 +99,11 @@ export class Backpressure {
 		this.setLatency(delay, bound);
 	}
 
+	/** Where the worklet has already rendered to, ahead of what the speaker is playing. */
+	get playhead(): number | undefined {
+		return this.#playhead;
+	}
+
 	/** The ring's floor in samples: the part of the target held as decoded PCM. */
 	get floor(): number {
 		return this.#floor;
@@ -339,8 +344,6 @@ export class AudioBuffer {
 
 	// Backpressure runs off the playhead the worklet reports in its state messages.
 	#backpressure: Backpressure;
-	// Whether an end was declared since the last reset, which the next audio follows.
-	#declared = false;
 	// Where the latest declared end stands, until a reset that is not the next utterance. Audio before
 	// it is a finite tail, which the ring plays out however far it trails the clock.
 	#tail?: number;
@@ -611,7 +614,6 @@ export class AudioBuffer {
 		if (this.#tail !== undefined) this.#tail = Math.min(this.#tail, timestamp);
 		const msg: Truncate = { type: "truncate", timestamp };
 		this.#worklet.port.postMessage(msg);
-		if (this.#declared) this.next();
 	}
 
 	/**
@@ -620,7 +622,6 @@ export class AudioBuffer {
 	 * an underrun, until the next audio plays.
 	 */
 	end(timestamp: number): void {
-		this.#declared = true;
 		this.#tail = timestamp;
 		const msg: End = { type: "end", timestamp };
 		this.#worklet.port.postMessage(msg);
@@ -641,7 +642,6 @@ export class AudioBuffer {
 	}
 
 	#reset(next: boolean): void {
-		this.#declared = false;
 		if (!next) this.#tail = undefined;
 		this.#epoch++;
 		const msg: Reset = {
@@ -670,6 +670,12 @@ export class AudioBuffer {
 		}
 		// The worklet-reported playhead lags by a state-message interval, which only holds frames longer.
 		return this.#backpressure.wait(timestamp, signal);
+	}
+
+	/** Whether the output device already holds this entire packet, even if it hasn't sounded yet. */
+	rendered(end: number): boolean {
+		const head = this.#backpressure.playhead;
+		return head !== undefined && end <= head;
 	}
 
 	/**
