@@ -51,7 +51,7 @@
 		"typedoc-plugin-markdown"
 	],
 	// Installed by the Nix dev shell or the OS.
-	"ignoreBinaries": ["nix", "top"],
+	"ignoreBinaries": ["nix", "safaridriver", "top"],
 	"usedClassMembers": [
 		// Called implicitly by coercion and JSON.stringify.
 		"valueOf",

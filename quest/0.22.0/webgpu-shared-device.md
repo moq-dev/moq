@@ -29,7 +29,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#11961](https://github.com/moq-dev/moq/issues/11961)
-
-## Related
-
-- [A nightly macOS lane runs the browser tests in Chrome and Safari](/quest/0.22.0/macos-browser-lane.md) - macOS branded Chrome verification surface

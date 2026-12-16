@@ -62,6 +62,11 @@ harness:
     uv run --no-project python ../sh/js/install.py frozen
     cd interop/clients/js && bash ../../../../sh/local.sh bun test {{ replace(harness_browser_tests, "\n", " ") }}
 
+# macOS platform audio encoders. Enable Safari remote automation before running locally.
+priming-macos:
+    uv run --no-project python ../sh/js/install.py frozen
+    cd interop/clients/js && PRIMING_ENGINES=chrome,safari bun test ./priming.browser.ts
+
 # Cross-language media interop test, built from this checkout. Stands up a
 # relay and runs the publisher x subscriber matrix. Default: rust only (fast
 # sanity check). `interop --all` runs the full matrix: rust + python + go +

@@ -165,8 +165,12 @@ export async function run(
 				for (const channel of channels)
 					for (let i = 0; i < QUANTUM; i++) channel[i] = 0.5 * Math.sin((2 * Math.PI * (start + i)) / 48);
 			}
-			if (impulse >= start && impulse < start + QUANTUM)
-				for (const channel of channels) channel[impulse - start] = 1;
+			if (impulse >= start && impulse < start + QUANTUM) {
+				// The low-bitrate publish check needs a wider pulse to survive Opus's low-pass
+				// filter in Safari. Timing checks always use a single sample.
+				const offset = impulse - start;
+				for (const channel of channels) channel.fill(1, offset, offset + (bitrate === undefined ? 1 : 2));
+			}
 			enqueue({ timestamp: Duration.micros(at(start)), channels });
 		}
 
