@@ -9,8 +9,8 @@
 //! - Subscribing to a rung attaches it to a shared live decode of the source
 //!   (one subscription and one decoder per source, no matter how many rungs
 //!   are active); each rung resizes and encodes its own copy, group for group,
-//!   stopping at the end of the group in progress once the last subscriber
-//!   leaves.
+//!   finishing the current group when demand ends. [`Config::linger`] keeps
+//!   the session encoding across brief gaps in demand.
 //! - Fetching a specific group fetches that same group from the source and
 //!   transcodes just that group, unless every caller leaves before the
 //!   request is accepted, in which case nothing is encoded. Output groups
@@ -71,9 +71,9 @@ pub async fn run(
 ///
 /// Reads the source catalog, publishes the derivative catalog (selected rungs
 /// plus source renditions referenced via [`Config::source`]),
-/// and serves each rung just-in-time: a rung track only materializes when a
-/// consumer asks for it, and only encodes while consumed. Where `output` is
-/// announced (and how its path relates to the source) is the caller's business.
+/// and starts encoding each rung when a consumer asks for it. By default
+/// the rung finishes its open group when demand ends. [`Config::linger`]
+/// keeps it encoding across gaps. The caller chooses where to announce `output`.
 ///
 /// The split exists so a caller can attach [`active`] before any encoding
 /// starts. [`run`](Self::run) consumes the transcoder, so take the cursors you
@@ -174,7 +174,7 @@ impl Transcoder {
 						request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 					} else if let Some(rung) = video.rung(request.name()) {
 						tasks.spawn(rung::serve(rung, request));
-					} else if let Some(task) = derived.audio.serve(source, request) {
+					} else if let Some(task) = derived.audio.serve(source, request, config.effective_linger()) {
 						tasks.spawn(task);
 					}
 				},
@@ -294,6 +294,7 @@ mod tests {
 	mod export;
 	#[cfg(not(target_os = "linux"))]
 	mod hardware;
+	mod linger;
 	#[cfg(all(target_os = "linux", feature = "nvidia"))]
 	#[path = "hardware.rs"]
 	mod nvidia;
@@ -695,11 +696,7 @@ mod tests {
 		}
 	}
 
-	/// Drive the real ladder's live handlers one source group at a time. Native
-	/// codec threads don't participate in tokio's paused-clock idle detection, so
-	/// only the test may advance time or publish the next group.
-	async fn live_groups(config: Config, names: &[&str]) {
-		let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	async fn live_ladder(config: Config) -> (Source, pipeline::Pipeline) {
 		let source = source_catalog(320, 240);
 		// Probe as the transcoder does. Without a decoder, a live rung would
 		// wait for a decodable group that this fixture will never publish.
@@ -707,7 +704,7 @@ mod tests {
 		let (name, rendition) = catalog::choose_source(&source.catalog.snapshot().video, &mut decoders)
 			.await
 			.expect("decode the live source");
-		let mut ladder = pipeline::Pipeline::new(
+		let ladder = pipeline::Pipeline::new(
 			source.broadcast.consume(),
 			config,
 			active::Producer::default(),
@@ -719,6 +716,15 @@ mod tests {
 		.await
 		.unwrap();
 
+		(source, ladder)
+	}
+
+	/// Drive the real ladder's live handlers one source group at a time. Native
+	/// codec threads don't participate in tokio's paused-clock idle detection, so
+	/// only the test may advance time or publish the next group.
+	async fn live_groups(config: Config, names: &[&str]) {
+		let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+		let (source, mut ladder) = live_ladder(config).await;
 		let output = moq_net::broadcast::Info::default().produce();
 		let consumer = output.consume();
 		let mut requests = output.requests();

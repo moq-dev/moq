@@ -10,7 +10,9 @@ combined ladder and the transcoder never proxies what it doesn't re-encode.
 Nothing is encoded until someone asks, Cloudflare-style just-in-time per rung:
 
 - **Subscribe** to a rung and the transcoder decodes the source live, resizing
-  and re-encoding group for group until the last subscriber leaves. Every
+  and re-encoding group for group. By default it finishes the open group
+  when demand ends. Set `Config::linger` to keep audio and video rungs encoding
+  across brief gaps. A session budget disables linger for both. Every
   active rung of a source shares one subscription and one decoder, so decode
   cost scales with sources, not ladder depth.
 - **Fetch** a specific group and the transcoder fetches that same group from

@@ -302,6 +302,7 @@ impl Pipeline {
 		self.serving.insert(published.rung.name.clone(), retired);
 
 		Some(rung::Rung {
+			linger: self.config.effective_linger(),
 			source: self.rendition.track(&self.name).to_string(),
 			feed: self.feed.clone(),
 			broadcast: self.source.clone(),

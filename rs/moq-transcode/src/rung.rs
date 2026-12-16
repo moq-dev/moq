@@ -5,9 +5,10 @@
 //!
 //! - Any demand (`used`), including a fetch, starts a live loop that subscribes
 //!   to the source track (mirroring the aggregate subscription) and transcodes
-//!   group for group until the track goes `unused` again. The group open at
+//!   group for group until demand and any idle linger end. The group open at
 //!   that point is finished first, so a later reader of that sequence gets the
-//!   whole group rather than an aborted one. For audio and budgeted video only a
+//!   whole group. Retirement and shutdown cancel a lingering session immediately.
+//!   For audio and budgeted video only a
 //!   subscriber reaching the live edge counts, so a fetch never holds a session
 //!   its own encode then waits behind.
 //! - A fetch of a specific group (`requested_fill`) fetches that same group
@@ -28,6 +29,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use hang::catalog::VideoConfig;
@@ -50,9 +52,9 @@ const MAX_CONCURRENT_FETCHES: usize = 4;
 /// A rung's retirement signal: the receiving half of a flag the transcoder sets
 /// when the ladder no longer has room for this rung.
 ///
-/// Retiring drops the track at the next group boundary rather than dropping the
-/// task mid-group, so a subscriber reads out the group it is in. It drops rather
-/// than finishes because only a source finish ends a rung for good (see [`serve`]).
+/// Active subscribers read out the open group on retirement. A rung lingering
+/// without live demand stops immediately, even if its source is paused mid-group.
+/// Only a source finish ends a rung for good (see [`serve`]).
 /// A reader still wanting the track asks for it again, and the ladder refuses the
 /// retired name with [`moq_net::StreamError::NotFound`], so a reader (an HLS
 /// segment, say) answers it as missing rather than as a failure. One that already spent
@@ -92,6 +94,8 @@ impl Retire {
 #[derive(Clone)]
 pub(crate) struct Rung<M: Media = Video> {
 	pub media: M,
+	/// How long to keep this session running after demand disappears.
+	pub linger: Duration,
 	/// The source media track's name, looked up per group fetch rather than held:
 	/// a held track handle is interest in the source all the way to its publisher,
 	/// and an idle rung has none.
@@ -392,11 +396,48 @@ fn reaches_live(subscription: &moq_net::track::Subscription, edge: Option<u64>) 
 	})
 }
 
+/// A session can resume even after expiry, until it finishes the open group.
+/// Retirement alone makes that boundary final.
+enum Phase {
+	Active,
+	Lingering(Box<kio::clock::Sleep>),
+	Leaving,
+	Retiring,
+}
+
+impl Phase {
+	fn update(&mut self, wanted: bool, linger: Duration) {
+		match (&*self, wanted) {
+			(Self::Retiring, _) => {}
+			(_, true) => *self = Self::Active,
+			(Self::Active, false) if linger.is_zero() => *self = Self::Leaving,
+			(Self::Active, false) => *self = Self::Lingering(Box::new(kio::clock::sleep(linger))),
+			// Neither another frame nor a new group extends an idle interval.
+			_ => {}
+		}
+	}
+
+	async fn expired(&mut self) {
+		match self {
+			Self::Lingering(timer) => timer.await,
+			_ => std::future::pending().await,
+		}
+	}
+
+	fn stopping(&self) -> bool {
+		matches!(self, Self::Leaving | Self::Retiring)
+	}
+
+	/// An idle session can wait for demand again. A retired rung cannot.
+	fn at_boundary(&self) -> Option<Ended> {
+		matches!(self, Self::Retiring).then_some(Ended::Retired)
+	}
+}
+
 /// The live path: wait for demand, attach to the shared decode [`Feed`], and
-/// encode its frames group for group until demand goes away. The heavy lifting
-/// (subscription, decode) is shared with every other active rung of this
-/// source; only the per-rung resize and encode are this rung's, and both run on
-/// its encoder's thread.
+/// encode its frames group for group until demand and any idle linger end.
+/// All active rungs share the source subscription and decode. Each video
+/// rung resizes and encodes on its own encoder thread.
 ///
 /// Reports how it ended rather than ending the track: [`serve`] owns that, once
 /// the fetches in flight can no longer add a group.
@@ -413,16 +454,8 @@ async fn live<M: Media>(
 	let mut edge = None;
 	let mut retire = rung.retire.clone();
 	let mut ending = rung.ending.clone();
-	// Set once the ladder retires this rung. The track ends at the next group
-	// boundary rather than mid-group, so the last thing a subscriber gets is a
-	// complete group.
-	let mut retiring = false;
 
 	loop {
-		if retiring {
-			return Ok(Ended::Retired);
-		}
-
 		tokio::select! {
 			wanted = want.until(true, edge) => if wanted.is_err() {
 				// The output track closed; nothing more to serve.
@@ -430,12 +463,7 @@ async fn live<M: Media>(
 			},
 			// A broadcast end carries no error; stop the idle rung.
 			() = rung.broadcast.closed() => return Ok(Ended::Unfinished),
-			() = retire.fired() => {
-				// Retired while idle, which is the common case: the ladder is
-				// resized long before anyone asks for the rung it dropped.
-				retiring = true;
-				continue;
-			}
+			() = retire.fired() => return Ok(Ended::Retired),
 			() = ending.fired() => return Ok(Ended::Unfinished),
 		}
 
@@ -451,10 +479,7 @@ async fn live<M: Media>(
 				continue;
 			}
 			() = rung.broadcast.closed() => return Ok(Ended::Unfinished),
-			() = retire.fired() => {
-				retiring = true;
-				continue;
-			}
+			() = retire.fired() => return Ok(Ended::Retired),
 			// Before attaching a new feed: a source ending may never end the wait for a session.
 			() = ending.fired() => return Ok(Ended::Unfinished),
 		};
@@ -471,58 +496,42 @@ async fn live<M: Media>(
 			session: rung.media.start(session)?,
 			current: None,
 		};
-		// Set while demand is gone but a group is still open. A group name always
-		// means the same content, so the group is finished for whoever reads that
-		// sequence later instead of aborted, and the session ends at its boundary.
-		let mut leaving = false;
-
-		'session: loop {
+		let mut phase = Phase::Active;
+		let ended = 'session: loop {
+			if phase.stopping() && live.current.is_none() {
+				break 'session phase.at_boundary();
+			}
+			let active = matches!(phase, Phase::Active);
+			let lingering = matches!(phase, Phase::Lingering(_));
+			let retiring = matches!(phase, Phase::Retiring);
 			let item = tokio::select! {
-				item = listener.recv() => item,
-				unused = want.until(false, edge), if !leaving => {
-					if unused.is_ok() && live.current.is_some() {
-						leaving = true;
-						continue;
+				// A queued group must not get ahead of a ready expiry. Give a
+				// returning viewer first chance to keep the existing session.
+				biased;
+				changed = want.until(!active, edge), if !retiring => {
+					if changed.is_err() {
+						break 'session Some(Ended::Unfinished);
 					}
-					// Between groups, or the track closed: nothing to finish.
-					if let Some(output) = live.current.take() {
-						output.abort();
-					}
-					break 'session;
-				}
-				used = want.until(true, edge), if leaving => {
-					if used.is_ok() {
-						// Back before the group ended: carry on as if never gone.
-						leaving = false;
-						continue;
-					}
-					// The track closed under the group.
-					if let Some(output) = live.current.take() {
-						output.abort();
-					}
-					break 'session;
-				}
-				() = retire.fired(), if !retiring => {
-					retiring = true;
-					// Mid-group: ride it out and end the track when it closes.
-					// Nothing new is opened, so this costs at most one group.
-					if live.current.is_none() {
-						break 'session;
-					}
+					phase.update(!active, rung.linger);
 					continue;
 				}
+				_ = producer.closed(), if !active => break 'session Some(Ended::Unfinished),
+				() = retire.fired(), if !retiring => {
+					if lingering {
+						break 'session Some(Ended::Retired);
+					}
+					phase = Phase::Retiring;
+					continue;
+				}
+				// Active viewers still drain a finishing source through Item::Finished.
+				() = ending.fired(), if lingering => break 'session Some(Ended::Unfinished),
+				() = rung.broadcast.closed(), if lingering => break 'session Some(Ended::Unfinished),
+				() = phase.expired() => {
+					phase = Phase::Leaving;
+					continue;
+				}
+				item = listener.recv() => item,
 			};
-
-			// A subscription over past groups only reaches no group from here on, so it
-			// leaves before opening this one rather than holding the session through it.
-			if let Some(Item::Group(sequence)) = &item {
-				edge = edge.max(Some(*sequence));
-			}
-			// Demand can change without the `unused` or `used` branch seeing it,
-			// when the select picked this item instead. A returning viewer keeps
-			// the session rather than missing the next group while a new one
-			// attaches, and a departed one never opens another group.
-			leaving = !want.now(edge);
 
 			let Some(item) = item else {
 				// A failed feed abandons only the group in progress. Audio may
@@ -530,16 +539,19 @@ async fn live<M: Media>(
 				M::item(&mut live, Item::Lost).await?;
 				return Ok(Ended::Unfinished);
 			};
+			// Advancing the edge can leave a bounded subscription behind even
+			// though no subscription changed.
+			if let Item::Group(sequence) = &item {
+				edge = edge.max(Some(*sequence));
+				phase.update(want.now(edge), rung.linger);
+				if phase.stopping() {
+					break 'session phase.at_boundary();
+				}
+			}
 			if let Item::Skip(groups) = &item {
 				claims.skip_groups(groups.clone());
 			}
 			let opening = matches!(item, Item::Group(_));
-			if opening && (retiring || leaving) {
-				if let Some(output) = live.current.take() {
-					output.abort();
-				}
-				break 'session;
-			}
 			let finished = matches!(item, Item::Finished);
 			M::item(&mut live, item).await?;
 			if finished {
@@ -547,11 +559,20 @@ async fn live<M: Media>(
 			}
 			// A video cut may have awaited its encoder while the last viewer
 			// left. Before the first frame there is still nothing to finish.
-			if (opening || live.current.is_none()) && (retiring || !want.now(edge)) {
-				break 'session;
+			if opening || live.current.is_none() {
+				phase.update(want.now(edge), rung.linger);
+				if phase.stopping() {
+					break 'session phase.at_boundary();
+				}
 			}
+		};
+		if let Some(output) = live.current.take() {
+			output.abort();
 		}
 		M::item(&mut live, Item::Finished).await?;
+		if let Some(ended) = ended {
+			return Ok(ended);
+		}
 		// listener and encoder drop here, releasing the shared decode session
 		// (when this was the last rung) and the encoder.
 	}

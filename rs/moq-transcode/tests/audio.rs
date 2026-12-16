@@ -228,6 +228,7 @@ async fn two_rungs_share_demand_outside_the_video_budget() {
 	let (input, _catalog, track) = source();
 	let mut config = config();
 	config.sessions = moq_transcode::Sessions::new(std::num::NonZeroUsize::MIN);
+	config.linger = std::time::Duration::from_secs(10);
 	let mut second = AudioRung::new(encode::Codec::Opus);
 	second.layout = Some(moq_audio::Layout::Stereo);
 	config.audio.push(second);
@@ -248,7 +249,41 @@ async fn two_rungs_share_demand_outside_the_video_budget() {
 	}
 	assert!(output.active.try_next().is_none());
 	subs.clear();
+	let left = kio::clock::now();
 	assert!(!demand.wanted_changed().await.unwrap());
+	assert_eq!(kio::clock::now(), left);
+}
+
+/// A bounded live join loses interest as the edge advances. Its last
+/// packet and the following group's tail are still encoded during linger.
+#[tokio::test]
+async fn audio_linger_drains_the_tail_when_the_edge_passes_the_viewer() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let (input, _catalog, track) = source();
+	let mut config = config();
+	let linger = std::time::Duration::from_secs(1);
+	config.linger = linger;
+	let mut output = Output::new(input.consume(), config);
+	let mut rung = output.track().await;
+	let mut demand = track.demand();
+	let _viewer = rung
+		.subscribe(track::Subscription::default().with_ranges([track::Range::from(track::Start::LATEST).with_end(0)]))
+		.await
+		.unwrap();
+	while !demand.wanted_changed().await.unwrap() {}
+	track.append_group(pcm(0, 960)).unwrap().finish_at(20_000).unwrap();
+	assert_eq!(rung.largest().await.unwrap().group, 0);
+	track.append_group(pcm(20_000, 960)).unwrap().finish_at(40_000).unwrap();
+	tokio::select! {
+		_ = demand.wanted_changed() => panic!("released the source before expiry"),
+		position = rung.largest() => assert_eq!(position.unwrap().group, 20_000),
+	}
+	clock.advance(linger).unwrap();
+	assert!(!demand.wanted_changed().await.unwrap());
+	let mut tail = rung.fetch_group(20_000, None).await.unwrap();
+	while tail.read_frame().await.unwrap().is_some() {}
+	assert!(tail.finished().await.unwrap() > 0);
+	assert_eq!(tail.end(), Some(40_000));
 }
 
 #[tokio::test(start_paused = true)]

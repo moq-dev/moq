@@ -65,6 +65,7 @@ fn idle_rung() -> (Rung, moq_net::broadcast::Producer, tokio::sync::watch::Sende
 	};
 	let active = crate::active::Producer::default();
 	let rung = Rung {
+		linger: Duration::ZERO,
 		source: "video".into(),
 		feed: Feed::new(
 			broadcast.clone(),
@@ -786,6 +787,70 @@ async fn drain_past_a_reader_that_stopped(ending: bool) {
 		"the rest of the fill is refused at once, not fetched a group at a time"
 	);
 	drop(finished);
+}
+
+#[tokio::test]
+async fn linger_ends_without_another_frame() {
+	#[derive(Debug)]
+	enum Stop {
+		Expiry,
+		Retire,
+		Catalog,
+		Broadcast,
+		Source,
+		Output,
+	}
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	for stop in [
+		Stop::Expiry,
+		Stop::Retire,
+		Stop::Catalog,
+		Stop::Broadcast,
+		Stop::Source,
+		Stop::Output,
+	] {
+		let (mut rung, source, retire) = idle_rung();
+		let (catalog, ending) = Retire::channel();
+		rung.ending = ending;
+		rung.linger = Duration::from_secs(10);
+		let video = source.create_track("video", None).unwrap();
+		let demand = video.demand();
+		let output = moq_net::broadcast::Info::new().produce();
+		let mut track = output.create_track("out", None).unwrap();
+		let close = track.clone();
+		let claims = track.requests();
+		let viewer = track.subscribe(None);
+		let mut running = std::pin::pin!(live(&rung, &mut track, &claims));
+		assert!(futures::poll!(&mut running).is_pending());
+		until_wanted(&demand, true).await.unwrap();
+		drop(viewer);
+		assert!(futures::poll!(&mut running).is_pending());
+		match stop {
+			Stop::Expiry => {
+				clock.advance(rung.linger).unwrap();
+				assert!(futures::poll!(&mut running).is_pending());
+				until_wanted(&demand, false).await.unwrap();
+				continue;
+			}
+			Stop::Retire => retire.send(true).unwrap(),
+			Stop::Catalog => catalog.send(true).unwrap(),
+			Stop::Broadcast => source.close(),
+			Stop::Source => {
+				let _held = video.finish().unwrap();
+				assert!(matches!(running.await, Ok(Ended::Finished)));
+				continue;
+			}
+			Stop::Output => drop(close.finish().unwrap()),
+		}
+		let std::task::Poll::Ready(Ok(ended)) = futures::poll!(&mut running) else {
+			panic!("{stop:?} did not end the session immediately");
+		};
+		match stop {
+			Stop::Retire => assert!(matches!(ended, Ended::Retired)),
+			_ => assert!(matches!(ended, Ended::Unfinished), "{stop:?}"),
+		}
+		until_wanted(&demand, false).await.unwrap();
+	}
 }
 
 /// A session freed as the catalog ends goes unused by a rung waiting for one: it ends

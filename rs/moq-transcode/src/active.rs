@@ -129,9 +129,9 @@ impl Rendition {
 	/// This is the meter to bill: monotonic, never reset, and counting what was
 	/// produced rather than how long a pipeline stayed alive, so a group fetch
 	/// and a live session are charged the same way. Subtracting two reads bills
-	/// the span between them, and `frames / framerate` is the media seconds that
-	/// reached consumers. Frames that failed to reach the output group are not
-	/// counted.
+	/// the span between them. `frames / framerate` gives encoded media seconds,
+	/// including frames written during [`crate::Config::linger`] with no viewers.
+	/// Frames that failed to reach the output group are not counted.
 	pub fn frames(&self) -> u64 {
 		self.0.counts.lock().frames
 	}
