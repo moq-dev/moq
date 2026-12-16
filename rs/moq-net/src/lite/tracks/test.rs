@@ -19,6 +19,7 @@ fn roundtrip(event: &TracksEvent<'_>) -> TracksEvent<'static> {
 			name: name.into_owned().into(),
 		},
 		TracksEvent::Synced => TracksEvent::Synced,
+		TracksEvent::Incomplete => TracksEvent::Incomplete,
 	}
 }
 

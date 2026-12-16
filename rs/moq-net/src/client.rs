@@ -383,6 +383,7 @@ impl Client {
 				node: None,
 				// Older versions carry the credential in the URL query instead.
 				token: self.setup_token.clone().filter(|_| version.has_auth()),
+				track_resync: version.has_tracks(),
 				ietf: self.extensions.ietf && version.has_ietf(),
 				implementation: self.implementation(),
 			}

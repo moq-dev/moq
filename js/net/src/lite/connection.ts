@@ -508,6 +508,7 @@ export class Connection implements Session {
 			await writer.u53(DataType.Setup);
 			const probe = await ourProbe;
 			await new Setup({
+				trackResync: hasTracks(this.#version),
 				probe,
 				cost: this.#cost,
 				hop: this.hop,
@@ -582,7 +583,7 @@ export class Connection implements Session {
 		} else if (typ === StreamId.Tracks) {
 			if (!hasTracks(this.#version)) throw unsupported("TRACKS");
 			const msg = await TracksMessage.decode(stream.reader, this.#version);
-			await this.#publisher.runTracks(msg, stream);
+			await this.#publisher.runTracks(msg, stream, this.#peerSetup);
 		} else if (typ === StreamId.Probe) {
 			if (sessionStream) throw unsupported("PROBE");
 			// Before Setup Streams, wait for inspection to rule out a stub getStats.

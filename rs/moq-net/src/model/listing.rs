@@ -86,8 +86,13 @@ pub enum TracksEvent {
 	/// reported: at once without a [`Lister`], else once it [`synced`](Lister::synced), as a
 	/// relay's copy does on its moq-lite upstream's SYNCED. A copy of a moq-transport upstream
 	/// syncs at once with the tracks this hop already knows, since that upstream never signals a
-	/// complete list. Sent once; later events are live.
+	/// complete list. Sent once by [`Tracks::poll_next`], and again after each
+	/// [`Self::Incomplete`] by [`Tracks::poll_next_update`].
 	Synced,
+	/// The inventory is no longer complete. Keep the listed tracks and apply
+	/// changes until [`Self::Synced`] confirms the reconciled inventory.
+	/// Only reported by [`Tracks::poll_next_update`].
+	Incomplete,
 	/// A track is no longer listed, unfinished: its producer dropped or aborted before
 	/// declaring its end, or the route or handler that listed it withdrew. A handler may still
 	/// serve its name on request.
@@ -306,8 +311,10 @@ impl ListingState {
 	/// Drop the handler's answer: every track it listed, and its sync.
 	fn answer_clear(&mut self) {
 		let was = self.synced();
-		self.unanswer();
+		// A reader can wake on any withdrawal and drain its queue independently.
+		self.answered = false;
 		self.resync(was);
+		self.unanswer();
 	}
 
 	/// Unlist every track the handler's answer listed.
@@ -321,7 +328,6 @@ impl ListingState {
 		for key in answered {
 			let _ = self.answer_remove(&key, false);
 		}
-		self.answered = false;
 	}
 
 	/// End every reader with `end` and detach them.
@@ -455,6 +461,8 @@ enum SyncPhase {
 	Owed(HashSet<Key>),
 	/// SYNCED went out.
 	Sent,
+	/// Report the loss before any changes, even if recovery is already owed.
+	Incomplete(Option<HashSet<Key>>),
 }
 
 impl Queue {
@@ -487,27 +495,34 @@ impl Queue {
 
 	/// The change queued under `key` left the queue, so SYNCED no longer waits on it.
 	fn dequeued(&mut self, key: &Key) {
-		if let SyncPhase::Owed(owed) = &mut self.sync {
+		if let SyncPhase::Owed(owed) | SyncPhase::Incomplete(Some(owed)) = &mut self.sync {
 			owed.remove(key);
 		}
 	}
 
 	/// The listing synced: SYNCED goes out once what is queued now has been read.
 	fn sync(&mut self) {
-		if let SyncPhase::Waiting = self.sync {
-			self.sync = SyncPhase::Owed(self.pending.keys().cloned().collect());
+		let owed = || self.pending.keys().cloned().collect();
+		match &mut self.sync {
+			SyncPhase::Waiting => self.sync = SyncPhase::Owed(owed()),
+			SyncPhase::Incomplete(recovery @ None) => *recovery = Some(owed()),
+			_ => {}
 		}
 	}
 
-	/// The listing's answer restarted before this reader was told it synced.
+	/// Cancel an undelivered sync. A reader that saw it needs one loss,
+	/// however often the listing recovers and fails while the reader stalls.
 	fn unsync(&mut self) {
-		if let SyncPhase::Owed(_) = self.sync {
-			self.sync = SyncPhase::Waiting;
-		}
+		self.sync = match self.sync {
+			SyncPhase::Sent | SyncPhase::Incomplete(_) => SyncPhase::Incomplete(None),
+			SyncPhase::Waiting | SyncPhase::Owed(_) => SyncPhase::Waiting,
+		};
 	}
 
 	fn is_ready(&self) -> bool {
-		self.end.is_some() || !self.pending.is_empty() || matches!(self.sync, SyncPhase::Owed(_))
+		self.end.is_some()
+			|| !self.pending.is_empty()
+			|| matches!(self.sync, SyncPhase::Owed(_) | SyncPhase::Incomplete(_))
 	}
 
 	fn next(&mut self) -> Result<Option<TracksEvent>, Error> {
@@ -527,6 +542,10 @@ impl Queue {
 				return Ok(None);
 			}
 			None => {}
+		}
+		if let SyncPhase::Incomplete(recovery) = &mut self.sync {
+			self.sync = recovery.take().map_or(SyncPhase::Waiting, SyncPhase::Owed);
+			return Ok(Some(TracksEvent::Incomplete));
 		}
 		if let SyncPhase::Owed(owed) = &self.sync
 			&& owed.is_empty()
@@ -572,6 +591,7 @@ pub struct Tracks {
 	queue: kio::Shared<Queue>,
 	key: u64,
 	owner: Option<Owner>,
+	synced_once: bool,
 }
 
 impl Tracks {
@@ -579,11 +599,30 @@ impl Tracks {
 	/// the listing, such as an upstream refusing it.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<TracksEvent>, Error>> {
+		loop {
+			let synced = self.synced_once;
+			match ready!(self.poll_next_update(waiter))? {
+				Some(TracksEvent::Incomplete) => continue,
+				Some(TracksEvent::Synced) if synced => continue,
+				event => return Poll::Ready(Ok(event)),
+			}
+		}
+	}
+
+	/// Like [`Self::poll_next`], including loss and recovery of completeness.
+	///
+	/// Use this for every read when relying on a complete inventory. After
+	/// [`TracksEvent::Incomplete`], wait for another [`TracksEvent::Synced`].
+	/// Only hops negotiating track resync can report a loss upstream of them.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_next_update(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<TracksEvent>, Error>> {
 		let mut queue = ready!(self.queue.poll(waiter, |queue| match queue.is_ready() {
 			true => Poll::Ready(()),
 			false => Poll::Pending,
 		}));
-		Poll::Ready(queue.next())
+		let event = queue.next()?;
+		self.synced_once |= matches!(event, Some(TracksEvent::Synced));
+		Poll::Ready(Ok(event))
 	}
 
 	/// The broadcast being listed.
@@ -631,6 +670,7 @@ impl Consumer {
 			queue,
 			key,
 			owner,
+			synced_once: false,
 		})
 	}
 }
@@ -721,8 +761,7 @@ impl Lister {
 		state.listing.resync(was);
 	}
 
-	/// Keep the inventory while a new answer is pending. Readers already
-	/// synced keep following live changes.
+	/// Keep the inventory while a new answer is pending.
 	pub(crate) fn unsync(&self) {
 		let mut state = self.state.lock();
 		let was = state.listing.synced();
@@ -761,6 +800,7 @@ impl Drop for Lister {
 		let mut state = self.state.lock();
 		let was = state.listing.synced();
 		state.listing.lister = false;
+		state.listing.answered = false;
 		// Synced from here on, with only the producer's tracks.
 		state.listing.unanswer();
 		state.listing.resync(was);

@@ -43,8 +43,9 @@ export type Listed = { type: "track"; info: track.Info } | { type: "datagrams"; 
  *
  * `added`: a track the broadcast lists, with its kind and fixed properties. `synced`: every
  * track listed once the listing was complete (at once for a local broadcast, on its moq-lite
- * upstream's SYNCED for a session's copy), and still listed, was reported; sent once, and later
- * events are live. A session over moq-transport fails the listing instead, since that upstream
+ * upstream's SYNCED for a session's copy), and still listed, was reported. {@link Tracks.next}
+ * sends it once. {@link Tracks.nextUpdate} sends it again after each `incomplete`.
+ * A session over moq-transport fails the listing instead, since that upstream
  * never signals a complete list. `removed`: a track an earlier `added` reported is no longer listed,
  * unfinished: its producer aborted, or the answer that listed it withdrew it; a handler may still
  * serve its name on request. `finished`: a track an earlier `added` reported is no longer listed
@@ -57,6 +58,9 @@ export type TracksEvent =
 	| { kind: "synced" }
 	| { kind: "removed"; name: string; type: Kind }
 	| { kind: "finished"; name: string; type: Kind };
+
+/** A listing change, including loss of completeness until the next `synced`. */
+export type TracksUpdate = TracksEvent | { kind: "incomplete" };
 
 /** A producer whose track the listing lists. */
 type Own = { type: "track"; producer: track.Producer } | { type: "datagrams"; producer: datagram.Producer };
@@ -107,11 +111,11 @@ type Pending =
 	| { kind: "readd"; finished: boolean; listed: Listed };
 
 /**
- * Where one reader's SYNCED stands: the listing has not synced, SYNCED went out, or the keys of the
- * changes queued when it synced. Those lead the queue, so SYNCED goes out once they were read, and
+ * An incomplete event precedes queued changes, even when recovery is already owed. The keys of the
+ * changes queued at sync lead the queue, so SYNCED goes out once they were read, and
  * a change queued later never postpones it.
  */
-type Sync = "waiting" | "sent" | Set<string>;
+type Sync = "waiting" | "sent" | { kind: "owed"; keys: Set<string> } | { kind: "incomplete"; keys?: Set<string> };
 
 /** One reader's pending changes, keyed by kind and name in the order they happened. */
 class Queue {
@@ -145,19 +149,24 @@ class Queue {
 	/** Drop the change queued under `key`, so SYNCED no longer waits on it. */
 	dequeue(key: string) {
 		this.pending.delete(key);
-		if (this.sync instanceof Set) this.sync.delete(key);
+		if (typeof this.sync === "object") this.sync.keys?.delete(key);
 	}
 
 	/** The listing synced: SYNCED goes out once what is queued now was read. */
 	synced() {
-		if (this.sync !== "waiting") return;
-		this.sync = new Set(this.pending.keys());
+		if (this.sync === "waiting") this.sync = { kind: "owed", keys: new Set(this.pending.keys()) };
+		else if (typeof this.sync === "object" && this.sync.kind === "incomplete")
+			this.sync.keys ??= new Set(this.pending.keys());
+		else return;
 		this.wake();
 	}
 
-	/** The listing's answer restarted before this reader was told it synced. */
+	/** Cancel a pending sync, or report one loss if the reader already saw it. */
 	unsync() {
-		if (this.sync instanceof Set) this.sync = "waiting";
+		if (this.sync === "sent" || (typeof this.sync === "object" && this.sync.kind === "incomplete")) {
+			this.sync = { kind: "incomplete" };
+			this.wake();
+		} else this.sync = "waiting";
 	}
 
 	finish(end: Error | null) {
@@ -167,10 +176,10 @@ class Queue {
 	}
 
 	ready(): boolean {
-		return this.end !== undefined || this.pending.size > 0 || this.sync instanceof Set;
+		return this.end !== undefined || this.pending.size > 0 || typeof this.sync === "object";
 	}
 
-	next(): TracksEvent | undefined {
+	next(): TracksUpdate | undefined {
 		if (this.end) throw this.end;
 		if (this.end === null) {
 			// A clean end still reports each track that left before it, and how; an add the
@@ -181,9 +190,15 @@ class Queue {
 			}
 			return undefined;
 		}
-		if (this.sync instanceof Set && this.sync.size === 0) {
-			this.sync = "sent";
-			return { kind: "synced" };
+		if (typeof this.sync === "object") {
+			if (this.sync.kind === "incomplete") {
+				this.sync = this.sync.keys ? { kind: "owed", keys: this.sync.keys } : "waiting";
+				return { kind: "incomplete" };
+			}
+			if (this.sync.keys.size === 0) {
+				this.sync = "sent";
+				return { kind: "synced" };
+			}
 		}
 		const first = this.pending.entries().next();
 		if (first.done) throw new Error("a ready queue has a pending change");
@@ -273,7 +288,7 @@ export class Listing {
 		}
 		const queue = new Queue();
 		for (const [key, entry] of this.#live) queue.pending.set(key, { kind: "add", listed: entry.listed });
-		if (this.#synced()) queue.sync = new Set(queue.pending.keys());
+		if (this.#synced()) queue.synced();
 		this.#readers.add(queue);
 		if (owner) {
 			const older = this.#owners.get(owner);
@@ -346,6 +361,7 @@ export class Listing {
 	detachLister() {
 		const was = this.#synced();
 		this.#lister = false;
+		this.#answered = false;
 		// Synced from here on, with only the producer's tracks.
 		this.#unanswer();
 		this.#resync(was);
@@ -386,16 +402,14 @@ export class Listing {
 
 	/** Drop the answer: every track it listed, and its sync. */
 	answerClear() {
-		const was = this.#synced();
+		this.answerSynced(false);
 		this.#unanswer();
-		this.#resync(was);
 	}
 
 	#unanswer() {
 		for (const [key, entry] of [...this.#live]) {
 			if (entry.answered) this.#answerRemove(key, false);
 		}
-		this.#answered = false;
 	}
 
 	/**
@@ -440,6 +454,7 @@ export class Tracks {
 	#listing: Listing;
 	#queue: Queue;
 	#owner?: object;
+	#syncedOnce = false;
 
 	private constructor(listing: Listing, owner?: object) {
 		this.#listing = listing;
@@ -457,9 +472,24 @@ export class Tracks {
 	 */
 	async next(): Promise<TracksEvent | undefined> {
 		for (;;) {
-			if (this.#queue.ready()) return this.#queue.next();
-			await Signal.race(this.#queue.changed);
+			while (!this.#queue.ready()) await Signal.race(this.#queue.changed);
+			const event = this.#queue.next();
+			if (event?.kind === "incomplete" || (event?.kind === "synced" && this.#syncedOnce)) continue;
+			if (event?.kind === "synced") this.#syncedOnce = true;
+			return event;
 		}
+	}
+
+	/**
+	 * Like {@link next}, including loss and recovery of completeness. Use this for every read
+	 * when relying on a complete inventory. Keep the listed names on `incomplete` and apply
+	 * changes until the next `synced`. Only hops negotiating track resync can report upstream loss.
+	 */
+	async nextUpdate(): Promise<TracksUpdate | undefined> {
+		while (!this.#queue.ready()) await Signal.race(this.#queue.changed);
+		const event = this.#queue.next();
+		if (event?.kind === "synced") this.#syncedOnce = true;
+		return event;
 	}
 
 	/** The events as they arrive; leaving the loop early closes the listing. */

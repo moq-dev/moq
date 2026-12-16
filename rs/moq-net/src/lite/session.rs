@@ -330,6 +330,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	let peer_implementation = crate::setup::PeerImplementation::default();
 	let mut peer_setup_slot = PeerSetup::new(client, session.address())
 		.offer_ietf(our_setup.ietf)
+		.offer_track_resync(our_setup.track_resync)
 		.with_implementation(peer_implementation.clone());
 	// Without AUTH, the server checks a client's credential before its SETUP, which the
 	// client reads only after going live. With AUTH, the AUTH_OK to the connection's own

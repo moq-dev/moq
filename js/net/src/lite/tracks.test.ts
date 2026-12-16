@@ -281,6 +281,7 @@ test("a peer's malformed listing closes the session", async () => {
 		],
 		[{ kind: "removed", name: "a", type: "track" } as const],
 		[{ kind: "synced" } as const, { kind: "synced" } as const],
+		[{ kind: "synced" } as const, { kind: "incomplete" } as const],
 	]) {
 		const { subscriber, listed, closing } = handPlayed();
 		const tracks = subscriber.consume(Path.from("room")).tracks();
@@ -682,4 +683,40 @@ test("lite-06 cannot list over a session", async () => {
 	broadcast.close();
 	client.abort();
 	server.abort();
+});
+
+test("a synced listing loses and regains completeness through lite-07 and a front", async () => {
+	const pair = createMockTransportPair(ALPN_07);
+	const origin = new OriginProducer();
+	const route = origin.route(Path.from("room"));
+	const lister = wireOf(route.broadcast).lister();
+	lister.synced();
+	const [client, server] = await Promise.all([
+		connect({ url, transport: pair.client }),
+		accept({ transport: pair.server, url, publish: origin.consume() }),
+	]);
+	const front = new Front();
+	front.serve(wireOf(client).consume(Path.from("room")));
+	const tracks = front.consumer.tracks();
+	const legacy = front.consumer.tracks();
+	try {
+		expect(await tracks.nextUpdate()).toEqual({ kind: "synced" });
+		expect(await next(legacy)).toBe("synced");
+		lister.unsync();
+		expect(await tracks.nextUpdate()).toEqual({ kind: "incomplete" });
+		defined(route.broadcast.createTrack("late"));
+		expect(await tracks.nextUpdate()).toMatchObject({ kind: "added", name: "late" });
+		expect(await next(legacy)).toBe("+late");
+		lister.synced();
+		expect(await tracks.nextUpdate()).toEqual({ kind: "synced" });
+		route.broadcast.removeTrack("late");
+		expect(await next(legacy)).toBe("-late");
+	} finally {
+		tracks.close();
+		legacy.close();
+		front.consumer.close();
+		origin.close();
+		client.abort();
+		server.abort();
+	}
 });

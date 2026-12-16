@@ -104,7 +104,7 @@ import * as Fit from "./fit.ts";
 import { type Group as GroupMessage, readFrames } from "./group.ts";
 import { Probe } from "./probe.ts";
 import { Routed } from "./routed.ts";
-import { ProbeLevel, type Setup } from "./setup.ts";
+import { ProbeLevel, type Setup, trackResync } from "./setup.ts";
 import { StreamId } from "./stream.ts";
 import {
 	decodeSubscribeResponse,
@@ -1422,6 +1422,11 @@ export class Subscriber {
 					this.#tracks.release();
 					if (event.kind === "finished") lister.finish(event.name, event.type);
 					else lister.remove(event.name, event.type);
+				} else if (event.kind === "incomplete") {
+					if (!synced || !(await trackResync(this.#peerSetup, stop)))
+						throw new ProtocolViolation("unexpected TRACKS_INCOMPLETE");
+					synced = false;
+					lister.unsync();
 				} else {
 					if (synced) throw new ProtocolViolation("duplicate SYNCED");
 					synced = true;

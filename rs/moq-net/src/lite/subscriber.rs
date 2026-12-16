@@ -3063,6 +3063,7 @@ enum Listing {
 	/// Like [`Self::Removed`].
 	Finished(crate::broadcast::Kind, Option<Arc<str>>),
 	Synced,
+	Incomplete,
 }
 
 impl TracksRecv {
@@ -3093,6 +3094,7 @@ impl TracksRecv {
 			}
 		};
 		ready!(stream.writer.poll_flush(waiter))?;
+		let resync = ready!(source.subscriber.peer_setup.poll_track_resync(waiter));
 		loop {
 			ready!(self.budget.poll_yield(waiter));
 			// Resolved while the name is still the wire's: only a new listing copies it, and
@@ -3104,6 +3106,7 @@ impl TracksRecv {
 					lite::TracksEvent::Removed { kind, name } => Listing::Removed(kind, listed.known(kind, &name)),
 					lite::TracksEvent::Finished { kind, name } => Listing::Finished(kind, listed.known(kind, &name)),
 					lite::TracksEvent::Synced => Listing::Synced,
+					lite::TracksEvent::Incomplete => Listing::Incomplete,
 				})
 			}))
 			.optional(&source.subscriber.session)?;
@@ -3138,6 +3141,16 @@ impl TracksRecv {
 						name.ok_or_else(|| protocol_violation(&source.subscriber.session, "unknown listed track"))?;
 					self.listed.of(kind).remove(&name);
 					source.lister.finish(kind, name)?;
+				}
+				Listing::Incomplete => {
+					if !resync || !self.synced {
+						return Poll::Ready(Err(protocol_violation(
+							&source.subscriber.session,
+							"unexpected TRACKS_INCOMPLETE",
+						)));
+					}
+					self.synced = false;
+					source.lister.unsync();
 				}
 				Listing::Synced => {
 					if std::mem::replace(&mut self.synced, true) {

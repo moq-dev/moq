@@ -29,7 +29,7 @@ import {
 	wireOf,
 } from "./wire.ts";
 
-export { type Kind, type Listed, Tracks, type TracksEvent } from "./listing.ts";
+export { type Kind, type Listed, Tracks, type TracksEvent, type TracksUpdate } from "./listing.ts";
 
 let stampProducer: (producer: Producer, path: Path.Valid) => void;
 

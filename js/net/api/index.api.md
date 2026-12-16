@@ -122,6 +122,7 @@ export namespace Broadcast {
 		[Symbol.asyncIterator](): AsyncGenerator<Broadcast.TracksEvent, void, undefined>;
 		close(): void;
 		next(): Promise<Broadcast.TracksEvent | undefined>;
+		nextUpdate(): Promise<Broadcast.TracksUpdate | undefined>;
 	}
 	export type TracksEvent = {
 		kind: "added";
@@ -136,6 +137,9 @@ export namespace Broadcast {
 		type: Broadcast.Kind;
 	} | {
 		kind: "synced";
+	};
+	export type TracksUpdate = Broadcast.TracksEvent | {
+		kind: "incomplete";
 	};
 }
 

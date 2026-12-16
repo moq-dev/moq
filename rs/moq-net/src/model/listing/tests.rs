@@ -14,6 +14,7 @@ fn show(event: TracksEvent) -> String {
 		TracksEvent::Removed { kind, name } => format!("-{}", named(kind, name)),
 		TracksEvent::Finished { kind, name } => format!("~{}", named(kind, name)),
 		TracksEvent::Synced => "synced".into(),
+		TracksEvent::Incomplete => "incomplete".into(),
 	}
 }
 
@@ -813,4 +814,40 @@ fn a_lister_sees_the_broadcast_end() {
 		Poll::Ready(Err(Error::Closed))
 	));
 	assert!(matches!(lister.add("a", track::Info::default()), Err(Error::Closed)));
+}
+
+#[test]
+fn stalled_readers_see_one_loss_before_reconciliation() {
+	fn unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+	unwind_safe::<Tracks>();
+	unwind_safe::<TracksEvent>();
+	let broadcast = Info::new().produce();
+	let lister = broadcast.requests().lister().unwrap();
+	let mut updates = broadcast.consume().tracks().unwrap();
+	let mut legacy = broadcast.consume().tracks().unwrap();
+	let read = |reader: &mut Tracks| match reader.poll_next_update(&kio::Waiter::noop()) {
+		Poll::Ready(Ok(Some(event))) => show(event),
+		other => panic!("expected an update, got {other:?}"),
+	};
+	lister.synced();
+	assert_eq!(read(&mut updates), "synced");
+	assert_eq!(drain(&mut legacy), ["synced"]);
+	for _ in 0..3 {
+		lister.unsync();
+		lister.synced();
+	}
+	lister.unsync();
+	lister.add("a", track::Info::default()).unwrap();
+	lister.synced();
+	lister.add("b", track::Info::default()).unwrap();
+	for expected in ["incomplete", "+a", "synced", "+b"] {
+		assert_eq!(read(&mut updates), expected);
+	}
+	assert_eq!(drain(&mut legacy), ["+a", "+b"]);
+	lister.unsync();
+	lister.abort(Error::Stream(crate::StreamError::Unauthorized));
+	assert!(matches!(
+		updates.poll_next_update(&kio::Waiter::noop()),
+		Poll::Ready(Err(Error::Stream(crate::StreamError::Unauthorized)))
+	));
 }

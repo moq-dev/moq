@@ -2890,3 +2890,49 @@ async fn control_request_ends() {
 		}
 	}
 }
+
+/// A 0.22.3 subscriber omits Track Resync and rejects unknown events and duplicate SYNCED.
+/// Check every response byte through loss, recovery and another live change.
+#[kio::test]
+async fn tracks_stay_compatible_with_0_22_3() {
+	let version = Version::Lite07;
+	let origin = origin::Config::default().produce();
+	let (mut publisher, _) = grouped_publisher(origin.consume());
+	let shared = Arc::get_mut(&mut publisher.shared).unwrap();
+	shared.peer_setup = lite::PeerSetup::new(false, crate::transport::Address::Setup).offer_track_resync(true);
+	let (legacy, _) = lite::Setup::decode_slice(&[1, 0], version).unwrap();
+	shared.peer_setup.set(legacy).unwrap();
+	let source = broadcast::Info::new().produce();
+	let lister = source.requests().lister().unwrap();
+	let mut serving = TracksServe {
+		tracks: source.consume().tracks_as(shared.lister).unwrap(),
+	};
+	let log = crate::lite::test_transport::Log::default();
+	let mut writer = Writer::new(
+		crate::transport::boxed::SendStream::new(SinkSend::new(log.clone())),
+		version,
+	);
+	let mut drain = || {
+		while let Poll::Ready(result) = serving.poll(shared, &mut writer, &kio::Waiter::noop()) {
+			assert!(result.unwrap().is_continue());
+		}
+	};
+	lister.synced();
+	drain();
+	lister.unsync();
+	drain();
+	lister.add("a", datagram::Info::default()).unwrap();
+	lister.synced();
+	drain();
+	lister.remove(broadcast::Kind::Datagrams, "a").unwrap();
+	drain();
+	assert_eq!(
+		*log.writes.lock().unwrap(),
+		[
+			4, 0, // SYNCED
+			0, 6, 1, 1, b'a', 2, 0x80, 0, // TRACKS_ADD
+			1, 3, 1, 1, b'a', // TRACKS_REMOVE
+		]
+	);
+	assert!(log.resets().is_empty());
+}

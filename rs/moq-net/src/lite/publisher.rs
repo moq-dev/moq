@@ -2340,7 +2340,12 @@ impl Request for TracksServe {
 		// Pull an event only once the last is out, so a stalled requester's changes collapse
 		// in the listing's queue rather than pile up here.
 		ready!(writer.poll_flush(waiter))?;
-		let event = match ready!(self.tracks.poll_next(waiter))? {
+		let next = if ready!(shared.peer_setup.poll_track_resync(waiter)) {
+			self.tracks.poll_next_update(waiter)
+		} else {
+			self.tracks.poll_next(waiter)
+		};
+		let event = match ready!(next)? {
 			Some(crate::broadcast::TracksEvent::Added { name, info }) => lite::TracksEvent::Added {
 				name: name.to_string().into(),
 				info: match info {
@@ -2359,6 +2364,7 @@ impl Request for TracksServe {
 				name: name.to_string().into(),
 			},
 			Some(crate::broadcast::TracksEvent::Synced) => lite::TracksEvent::Synced,
+			Some(crate::broadcast::TracksEvent::Incomplete) => lite::TracksEvent::Incomplete,
 			None => return Poll::Ready(Ok(ControlFlow::Break(()))),
 		};
 		writer.buffer(&event)?;

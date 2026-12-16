@@ -5676,7 +5676,7 @@ impl FrontServe {
 					return Poll::Ready(FrontStep::Listing);
 				}
 				if let ListingReader::Reading { tracks, .. } = &mut state.reader
-					&& let Poll::Ready(result) = tracks.poll_next(waiter)
+					&& let Poll::Ready(result) = tracks.poll_next_update(waiter)
 				{
 					return Poll::Ready(FrontStep::Listed(result));
 				}
@@ -6467,6 +6467,8 @@ impl kio::Task for FrontServe {
 							state.unlist(kind, name.clone());
 							let _ = self.lister.finish(kind, name);
 						}
+						// This stream keeps its names and sends deltas through recovery.
+						Ok(Some(broadcast::TracksEvent::Incomplete)) => self.lister.unsync(),
 						Ok(Some(broadcast::TracksEvent::Synced)) => {
 							if let Some(answer) = partial.take() {
 								for (kind, name) in state.listed.difference(&answer.names) {

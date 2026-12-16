@@ -498,3 +498,30 @@ fn setup_request_target_syntax() {
 		assert!(matches!(decode(invalid), Err(DecodeError::InvalidValue)), "{invalid:?}");
 	}
 }
+
+#[test]
+fn track_resync_needs_two_empty_offers() {
+	let version = Version::Lite07;
+	let offer = Setup {
+		track_resync: true,
+		..Default::default()
+	};
+	let wire = offer.encode_bytes(version).unwrap();
+	assert_eq!(&wire[..], [3, 1, 8, 0]);
+	assert_eq!(Setup::decode_slice(&wire, version).unwrap().0, offer);
+	assert!(Setup::decode_slice(&[4, 1, 8, 1, 1], version).is_err());
+	assert!(offer.encode_bytes(Version::Lite06).is_err());
+	for local in [false, true] {
+		for remote in [false, true] {
+			let peer = PeerSetup::new(false, crate::transport::Address::Setup).offer_track_resync(local);
+			let waiter = kio::Waiter::noop();
+			assert_eq!(peer.poll_track_resync(&waiter).is_pending(), local);
+			peer.set(Setup {
+				track_resync: remote,
+				..Default::default()
+			})
+			.unwrap();
+			assert_eq!(peer.poll_track_resync(&waiter), std::task::Poll::Ready(local && remote));
+		}
+	}
+}

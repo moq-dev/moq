@@ -256,6 +256,7 @@ fn lite05_setup(path: Option<&str>, role: Option<Role>, hop: Option<Hop>) -> Vec
 		node: None,
 		token: None,
 		ietf: false,
+		track_resync: false,
 		implementation: None,
 	}
 	.encode(&mut crate::coding::Encoder::new(&mut buf, v.into()), v)

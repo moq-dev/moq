@@ -88,7 +88,7 @@ import {
 	type Within,
 } from "./internal.ts";
 import { grace } from "./ledger.ts";
-import { type Kind, keyOf, type Lister, type Tracks, type TracksEvent } from "./listing.ts";
+import { type Kind, keyOf, type Lister, type Tracks, type TracksUpdate } from "./listing.ts";
 import type * as Meta from "./meta.ts";
 import { Queue } from "./queue.ts";
 import { Skips } from "./skips.ts";
@@ -4083,7 +4083,7 @@ export class Front {
 					tracks: Tracks;
 					asked: number;
 					partial?: { names: Map<string, Named>; retried: boolean };
-					next?: Promise<{ event?: TracksEvent; err?: Error }>;
+					next?: Promise<{ event?: TracksUpdate; err?: Error }>;
 			  }
 			| { kind: "failed"; asked: number }
 			| { kind: "ended" };
@@ -4127,8 +4127,8 @@ export class Front {
 				}
 			}
 		};
-		const read = (reader: Tracks): Promise<{ event?: TracksEvent; err?: Error }> =>
-			reader.next().then(
+		const read = (reader: Tracks): Promise<{ event?: TracksUpdate; err?: Error }> =>
+			reader.nextUpdate().then(
 				(event) => ({ event }),
 				(err: unknown) => ({ err: err instanceof Error ? err : new Error(String(err)) }),
 			);
@@ -4217,6 +4217,9 @@ export class Front {
 					}
 				} else if (event.kind === "removed" || event.kind === "finished") {
 					unlist(listing, event);
+				} else if (event.kind === "incomplete") {
+					// The same stream keeps sending deltas for the names already listed.
+					lister.unsync();
 				} else {
 					if (reader.partial) {
 						for (const [key, { name, type }] of listing.listed) {

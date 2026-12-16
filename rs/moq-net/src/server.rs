@@ -247,6 +247,7 @@ impl Server {
 				hop: None,
 				node: None,
 				token: None,
+				track_resync: version.has_tracks(),
 				ietf: self.extensions.ietf && version.has_ietf(),
 				implementation: self.implementation(),
 			}

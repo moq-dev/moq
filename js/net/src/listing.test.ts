@@ -554,3 +554,29 @@ test("a lister sees the broadcast end", async () => {
 	broadcast.close();
 	expect(lister.closed.peek()).toBeNull();
 });
+
+test("a stalled listing reports one loss before the reconciled names and sync", async () => {
+	const broadcast = new BroadcastProducer();
+	const lister = wireOf(broadcast).lister();
+	const tracks = broadcast.consume().tracks();
+	lister.synced();
+	expect(await tracks.nextUpdate()).toEqual({ kind: "synced" });
+	lister.unsync();
+	lister.synced();
+	lister.unsync();
+	lister.add("gone", { type: "track", info: INFO });
+	lister.add("kept", { type: "track", info: INFO });
+	lister.synced();
+	lister.remove("gone");
+	lister.add("live", { type: "track", info: INFO });
+	expect(await tracks.nextUpdate()).toEqual({ kind: "incomplete" });
+	expect(await tracks.nextUpdate()).toMatchObject({ kind: "added", name: "kept" });
+	expect(await tracks.nextUpdate()).toEqual({ kind: "synced" });
+	expect(await tracks.nextUpdate()).toMatchObject({ kind: "added", name: "live" });
+	lister.unsync();
+	const failure = new NotFound("broadcast");
+	lister.abort(failure);
+	await expect(tracks.nextUpdate()).rejects.toBe(failure);
+	tracks.close();
+	broadcast.close();
+});
