@@ -358,6 +358,38 @@ fn reset_bills_only_proven_delivery() {
 	assert_eq!(billed(&registry), (140, 1));
 }
 
+#[test]
+fn excluded_egress_counts_partial_delivery_across_reset() {
+	use crate::stats::{Config, Registry, SessionInfo, Tier};
+
+	let mut config = Config::new();
+	let total = config.track_excluded_egress(".stats".parse().unwrap(), Tier::default());
+	let registry = Registry::new(config);
+	let session = registry
+		.tier(Tier::default())
+		.session(SessionInfo::new(crate::Path::empty()));
+	let stream = Acking::default();
+	let mut writer = Writer::new(stream.clone(), crate::lite::Version::Lite05);
+	writer.bill(
+		session
+			.egress(crate::Path::from_static(".stats/node"))
+			.meter()
+			.delegate(),
+	);
+	writer.buffer_varint(0).unwrap();
+	write_frame(&mut writer, 100, 100);
+	write_frame(&mut writer, 100, 100);
+	stream.send(1 + 102 + 2 + 80);
+	stream.ack(1 + 102 + 2 + 30);
+	writer.abort(&Error::Stream(StreamError::Cancel));
+	assert_eq!(total.bytes(), 130);
+	let mut report = stream.0.lock().unwrap().report.take().unwrap();
+	report(20, 60);
+	report(20, 60);
+	assert_eq!(total.bytes(), 140);
+	assert_eq!(billed(&registry), (0, 0));
+}
+
 /// The groups `registry` billed.
 fn billed_groups(registry: &crate::stats::Registry) -> u64 {
 	registry

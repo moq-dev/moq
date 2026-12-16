@@ -857,6 +857,69 @@ fn paths_under_exclude_are_no_op() {
 }
 
 #[test]
+fn excluded_egress_isolated_by_prefix_side_and_tier() {
+	let path = Path::from_static;
+	let tier = Tier::default();
+	let mut config = Config::new().with_tracks(true);
+	let all = config.track_excluded_egress(".stats".parse().unwrap(), tier.clone());
+	let node = config.track_excluded_egress(".stats/node".parse().unwrap(), tier.clone());
+	let observed = node.clone();
+	let stats = Registry::new(config);
+	let session = stats.tier(tier.clone()).session(SessionInfo::new(path("peer")));
+	let mut scope = session.egress(path(".stats/node")).track("data");
+	let _subscription = scope.subscribe();
+	let _announce = scope.announce();
+	scope.fetch();
+	scope.meter().datagram(100);
+	session.ingress(path(".stats/node")).meter().bytes(200);
+	session.egress(path(".stats2")).meter().bytes(7);
+	assert_eq!(all.bytes(), 0);
+
+	let bill = scope.bill();
+	scope.meter().bytes(300);
+	bill.deliver(11);
+	assert_eq!(observed.bytes(), 11);
+	session.egress(path(".stats/other")).meter().bytes(5);
+	session.retag(Tier::new(path("other")), path("peer"));
+	bill.deliver(400);
+	assert_eq!((all.bytes(), node.bytes()), (16, 11));
+	assert!(session.tracks().is_empty());
+
+	let report = drain(&stats);
+	assert_eq!(report.traffic.len(), 1);
+	assert_eq!(report.traffic[0].path, path(".stats2"));
+	assert_eq!(report.traffic[0].publisher.bytes, 7);
+	assert_eq!(report.sessions.len(), 2);
+	for row in report.sessions {
+		assert_eq!(row.presence.received_bytes, 0);
+		assert_eq!(row.presence.sent_bytes, if row.tier == tier { 7 } else { 0 });
+	}
+	session.retag(tier, path("peer"));
+	bill.deliver(3);
+	assert_eq!((all.bytes(), node.bytes(), observed.bytes()), (19, 14, 14));
+}
+
+#[test]
+fn aggregate_retags_excluded_egress_without_reopening_the_session() {
+	let mut config = Config::new();
+	let total = config.track_excluded_egress(".stats".parse().unwrap(), Tier::default());
+	let stats = Registry::aggregate(config);
+	let session = stats
+		.tier(Tier::new(Path::from_static("other")))
+		.session(SessionInfo::new(Path::empty()));
+	let scope = session.egress(Path::from_static(".stats/node"));
+	scope.meter().bytes(10);
+	session.retag(Tier::default(), Path::empty());
+	scope.meter().bytes(3);
+	assert_eq!(total.bytes(), 3);
+	let presence = stats.snapshot().sessions()[0].1;
+	assert_eq!(
+		(presence.sessions_started, presence.sessions_ended, presence.sent_bytes),
+		(1, 0, 0)
+	);
+}
+
+#[test]
 fn disabled_stats_are_noop() {
 	// A disabled registry, like a default session, allocates no shared state; every
 	// handle is empty and bumps are dropped.

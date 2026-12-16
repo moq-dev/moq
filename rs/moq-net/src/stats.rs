@@ -186,8 +186,9 @@
 //!
 //! # Cycles
 //!
-//! A [`Registry`] built with excluded prefixes ([`Config::exclude`]) returns
-//! empty handles (whose bumps no-op) for any path they match. The `moq-stats`
+//! A [`Registry`] omits paths matching [`Config::exclude`] from reports and
+//! snapshots. [`Config::track_excluded_egress`] counts delivered frame payload
+//! separately, visible only through the returned handle. The `moq-stats`
 //! publisher excludes its own top-level subtree this way, breaking the feedback
 //! loop where serving a stats broadcast would itself generate more stats
 //! traffic. [`Config::exclude_rooted`] does the same for a subtree under each
@@ -1199,6 +1200,17 @@ pub struct TrackTraffic {
 	pub datagrams: u64,
 }
 
+/// Delivered frame payload for one excluded subtree and tier. Clones share the total.
+#[derive(Clone, Debug)]
+pub struct ExcludedEgress(Arc<AtomicU64>);
+
+impl ExcludedEgress {
+	/// Cumulative outgoing frame payload bytes, unaffected by report drains.
+	pub fn bytes(&self) -> u64 {
+		self.0.load(Ordering::Relaxed)
+	}
+}
+
 /// Settings for a [`Registry`]. Construct with [`Config::new`] and chain the
 /// `with_*` setters, then hand it to [`Registry::new`].
 ///
@@ -1207,10 +1219,9 @@ pub struct TrackTraffic {
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct Config {
-	/// Prefixes whose broadcasts are not tracked: a path at or beneath one gets an
-	/// empty handle whose bumps no-op. A publisher excludes its own stats subtree
-	/// (`.stats`) this way, breaking the stats-of-stats feedback loop. Empty
-	/// (the default) tracks everything.
+	/// Prefixes whose broadcasts are omitted from ordinary traffic counters.
+	/// A publisher excludes its own stats subtree (`.stats`) this way, breaking
+	/// the stats-of-stats feedback loop. Empty by default.
 	pub exclude: Prefixes,
 	/// Prefixes matched against a path relative to the counting session's root:
 	/// a path at or beneath one under that root is not tracked for that session. A
@@ -1221,6 +1232,7 @@ pub struct Config {
 	/// [`Session::tracks`] and [`Session::track`]. Off (the default), sessions keep no
 	/// per-track state and count only their broadcasts and totals.
 	pub tracks: bool,
+	excluded_egress: Vec<(Prefix, Tier, ExcludedEgress)>,
 }
 
 impl Config {
@@ -1234,6 +1246,20 @@ impl Config {
 	pub fn with_exclude(mut self, prefix: Prefix) -> Self {
 		self.exclude.insert(prefix);
 		self
+	}
+
+	/// Exclude an absolute prefix from reports on every tier and count delivered
+	/// outgoing frame payload on `tier` alone. Each matching registration counts
+	/// independently. Registries built from clones of this config share the total.
+	///
+	/// Uses the same delivery point as ordinary frame bytes, including partial
+	/// delivery before a reset. In-process readers count on read or via [`Bill`].
+	/// Datagrams, framing and session-wide wire bytes are outside this count.
+	#[must_use]
+	pub fn track_excluded_egress(&mut self, prefix: Prefix, tier: Tier) -> ExcludedEgress {
+		let total = ExcludedEgress(Arc::default());
+		self.excluded_egress.push((prefix, tier, total.clone()));
+		total
 	}
 
 	/// Add a prefix to exclude under each session's root. May be chained to
@@ -1256,13 +1282,7 @@ impl Config {
 /// [`Registry::report`] to publish the counters as MoQ broadcasts.
 #[derive(Clone)]
 pub struct Registry {
-	/// Paths at or beneath these get empty handles (bumps no-op); see
-	/// [`Config::exclude`].
-	exclude: Prefixes,
-	/// The same, relative to the counting session's root; see [`Config::exclude_rooted`].
-	exclude_rooted: Prefixes,
-	/// Whether sessions keep their egress tracks apart; see [`Config::tracks`].
-	tracks: bool,
+	config: Config,
 	storage: Storage,
 }
 
@@ -1343,13 +1363,12 @@ impl Registry {
 		Self::with_storage(config, Storage::Full(Arc::default()))
 	}
 
-	fn with_storage(config: Config, storage: Storage) -> Self {
-		Self {
-			exclude: config.exclude,
-			exclude_rooted: config.exclude_rooted,
-			tracks: config.tracks,
-			storage,
+	fn with_storage(mut config: Config, storage: Storage) -> Self {
+		// Apply registrations here so replacing the public prefix set can't undo them.
+		for (prefix, ..) in &config.excluded_egress {
+			config.exclude.insert(prefix.clone());
 		}
+		Self { config, storage }
 	}
 
 	/// Collect node totals under the default tier without retaining path, label or tier history.
@@ -1376,9 +1395,7 @@ impl Registry {
 	/// Build a no-op registry: every handle is empty and all bumps are dropped.
 	pub fn disabled() -> Self {
 		Self {
-			exclude: Prefixes::new(),
-			exclude_rooted: Prefixes::new(),
-			tracks: false,
+			config: Config::default(),
 			storage: Storage::Disabled,
 		}
 	}
@@ -1421,12 +1438,13 @@ impl Registry {
 	#[cfg(feature = "async")]
 	pub(crate) fn publisher_meter(&self, path: impl Into<Path>, tier: &Tier) -> Meter {
 		Meter {
-			counters: self.entry(path, &Path::empty(), tier),
-			account: None,
-			connection_bytes: None,
-			side: Side::Publisher,
-			delegated: false,
-			group: false,
+			target: self.entry(path, &Path::empty(), tier).map(|counters| {
+				Arc::new(Target::Report {
+					counters,
+					account: None,
+				})
+			}),
+			..Meter::default()
 		}
 	}
 
@@ -1440,12 +1458,12 @@ impl Registry {
 		// Skip excluded paths (our own stats broadcasts and any sibling category
 		// under the same prefix) so serving a stats broadcast doesn't generate
 		// more stats.
-		if self.exclude.matches(path.as_str()) {
+		if self.config.exclude.matches(path.as_str()) {
 			return None;
 		}
-		if !self.exclude_rooted.is_empty()
+		if !self.config.exclude_rooted.is_empty()
 			&& let Some(relative) = path.strip_prefix(root)
-			&& self.exclude_rooted.matches(relative.as_str())
+			&& self.config.exclude_rooted.matches(relative.as_str())
 		{
 			return None;
 		}
@@ -1813,7 +1831,7 @@ impl Handle {
 				traffic,
 				generation: AtomicU64::new(0),
 				viewers: Mutex::new(HashMap::new()),
-				tracks: self.stats.tracks.then(Arc::default),
+				tracks: self.stats.config.tracks.then(Arc::default),
 				held: Mutex::new(Vec::new()),
 				wire: Mutex::new(Vec::new()),
 			}))),
@@ -1917,7 +1935,7 @@ impl Drop for Wire {
 
 /// Which side of a [`TierCounters`] a bump lands on: publisher (egress) or
 /// subscriber (ingress). `Default` is `Publisher`, chosen only so an empty
-/// [`Meter`] / [`Scope`] has one; it never records because its counters are `None`.
+/// [`Meter`] / [`Scope`] has one. An empty meter has no target.
 #[derive(Copy, Clone, Default)]
 enum Side {
 	#[default]
@@ -2273,6 +2291,12 @@ impl Session {
 		if let (Some(old), Some(new)) = (&current.presence, &presence)
 			&& Arc::ptr_eq(old, new)
 		{
+			// Aggregate registries share one presence row, but excluded egress
+			// still selects a tier. Refresh scopes without reopening the session.
+			if current.tier != tier && !inner.registry.config.excluded_egress.is_empty() {
+				current.tier = tier;
+				inner.generation.fetch_add(1, Ordering::Release);
+			}
 			return;
 		}
 		inner
@@ -2394,7 +2418,7 @@ impl Session {
 			};
 		};
 		let path = path.into();
-		let resolved = inner.resolve(&path);
+		let resolved = inner.resolve(&path, side, &inner.account);
 		Scope {
 			session: self.clone(),
 			tagged: Some(Box::new(Tagged {
@@ -2447,15 +2471,30 @@ impl Session {
 impl SessionInner {
 	/// The counters `path` records on under the current tier, tagged with the
 	/// generation they were resolved at.
-	fn resolve(&self, path: &Path) -> Resolved {
+	fn resolve(&self, path: &Path, side: Side, account: &Arc<Account>) -> Resolved {
 		let (generation, tier) = {
 			let current = self.traffic.current.lock().unwrap_or_else(PoisonError::into_inner);
 			(self.generation.load(Ordering::Relaxed), current.tier.clone())
 		};
-		Resolved {
-			generation,
-			counters: self.registry.entry(path, &self.root, &tier),
-		}
+		let target = if let Some(counters) = self.registry.entry(path, &self.root, &tier) {
+			Some(Arc::new(Target::Report {
+				counters,
+				account: Some(account.clone()),
+			}))
+		} else if matches!(side, Side::Publisher) {
+			let totals: Vec<_> = self
+				.registry
+				.config
+				.excluded_egress
+				.iter()
+				.filter(|(prefix, selected, _)| *selected == tier && prefix.matches(path.as_str()))
+				.map(|(_, _, total)| total.clone())
+				.collect();
+			(!totals.is_empty()).then(|| Arc::new(Target::Excluded(totals)))
+		} else {
+			None
+		};
+		Resolved { generation, target }
 	}
 
 	/// The counters for the track `name` of the broadcast at `path`, shared with every other
@@ -2521,17 +2560,38 @@ impl Drop for SessionInner {
 // derived handles (broadcast -> track -> group -> frame). A tagged origin creates a
 // [`Scope`] per broadcast, which resolves the per-`(path, tier)` counters again
 // only after [`Session::retag`]; child handles carry a cheap [`Meter`] for the
-// payload bumps, fixed to the tier the group started under. All of them are no-ops when empty (a
-// disabled registry, an excluded path, or an untagged caller), so an untagged
-// handle pays nothing.
+// payload bumps, fixed to the tier the group started under.
 // ---------------------------------------------------------------------------
 
-/// Payload bump handle carried by the group and frame model handles. Cheap to
-/// clone (an `Option<Arc>` plus a `Side`); empty when the broadcast is untracked.
+/// An excluded meter can reach only the selected totals, never a session or track.
+enum Target {
+	Report {
+		counters: Arc<TierCounters>,
+		account: Option<Arc<Account>>,
+	},
+	Excluded(Vec<ExcludedEgress>),
+}
+
+impl Target {
+	fn counters(&self) -> Option<&Arc<TierCounters>> {
+		match self {
+			Self::Report { counters, .. } => Some(counters),
+			_ => None,
+		}
+	}
+
+	fn account(&self) -> Option<&Arc<Account>> {
+		match self {
+			Self::Report { account, .. } => account.as_ref(),
+			_ => None,
+		}
+	}
+}
+
+/// Payload bump handle carried by the group and frame model handles.
 #[derive(Default)]
 pub(crate) struct Meter {
-	counters: Option<Arc<TierCounters>>,
-	account: Option<Arc<Account>>,
+	target: Option<Arc<Target>>,
 	connection_bytes: Option<bool>,
 	side: Side,
 	/// Set once a wire writer took over the payload counts, see [`Self::delegate`].
@@ -2545,8 +2605,7 @@ pub(crate) struct Meter {
 impl Clone for Meter {
 	fn clone(&self) -> Self {
 		Self {
-			counters: self.counters.clone(),
-			account: self.account.clone(),
+			target: self.target.clone(),
 			connection_bytes: self.connection_bytes,
 			side: self.side,
 			delegated: self.delegated,
@@ -2557,7 +2616,7 @@ impl Clone for Meter {
 
 impl Meter {
 	fn counters(&self) -> Option<&Counters> {
-		self.counters.as_ref().map(|c| self.side.counters(c))
+		self.target.as_deref()?.counters().map(|c| self.side.counters(c))
 	}
 
 	/// A frame of group `group` opened at `timestamp` on a live track's `timing`: count it
@@ -2614,7 +2673,7 @@ impl Meter {
 	}
 
 	fn track(&self) -> Option<&Carried> {
-		self.account.as_deref()?.track.as_ref()
+		self.target.as_deref()?.account()?.track.as_ref()
 	}
 
 	/// Hand the payload counts to the caller: this meter stops counting `frames`, `bytes` and
@@ -2693,11 +2752,15 @@ impl Meter {
 		self.transmitted(n);
 	}
 
-	/// Whether this meter attributes anything, i.e. the broadcast is tracked and the
-	/// handle was tagged. A caller holding a count that has to land exactly once can
-	/// keep it rather than drop it into an untagged meter.
+	/// Whether this meter records ordinary broadcast counters, including stale content.
 	pub(crate) fn is_tracked(&self) -> bool {
-		self.counters.is_some()
+		self.counters().is_some()
+	}
+
+	/// Whether a writer should follow delivery offsets for this meter.
+	#[cfg(feature = "async")]
+	pub(crate) fn bills_payload(&self) -> bool {
+		self.target.is_some()
 	}
 
 	/// Bump `inflated` by `n`, bytes a plain read inflated from a compressed group.
@@ -2726,6 +2789,12 @@ impl Meter {
 		if n == 0 || self.delegated {
 			return;
 		}
+		if let Some(Target::Excluded(totals)) = self.target.as_deref() {
+			for total in totals {
+				total.0.fetch_add(n, Ordering::Relaxed);
+			}
+			return;
+		}
 		if let Some(counters) = self.counters() {
 			counters.bytes.fetch_add(n, Ordering::Relaxed);
 		}
@@ -2737,7 +2806,7 @@ impl Meter {
 
 	/// Count `n` payload bytes the session sent or received.
 	fn session_bytes(&self, n: u64) {
-		if let Some(account) = &self.account {
+		if let Some(account) = self.target.as_deref().and_then(Target::account) {
 			account.traffic.record(|payload| {
 				match self.side {
 					Side::Publisher => &payload.sent,
@@ -2753,7 +2822,7 @@ impl Meter {
 		if n == 0 || self.delegated || !matches!(self.side, Side::Publisher) {
 			return;
 		}
-		if let Some(account) = &self.account
+		if let Some(account) = self.target.as_deref().and_then(Target::account)
 			&& self
 				.connection_bytes
 				.unwrap_or_else(|| account.traffic.wired.load(Ordering::Relaxed))
@@ -2954,8 +3023,7 @@ struct Tagged {
 	/// On an ingress scope, when the broadcast last completed a live frame, shared by
 	/// every clone so all its tracks count one publisher's stalls.
 	arrivals: Option<Arrivals>,
-	/// The egress track [`Scope::track`] narrowed this scope to. Kept here rather than on the
-	/// scope, since only a tagged scope narrows, so every handle carrying a scope stays as small.
+	/// The track this scope carries across tier changes, if tracked separately.
 	track: Option<Arc<Account>>,
 }
 
@@ -2963,8 +3031,7 @@ struct Tagged {
 #[derive(Clone)]
 struct Resolved {
 	generation: u64,
-	/// `None` when untracked.
-	counters: Option<Arc<TierCounters>>,
+	target: Option<Arc<Target>>,
 }
 
 impl Clone for Scope {
@@ -3011,7 +3078,7 @@ impl Scope {
 	/// The counters for the session's current tier. Skips the registry unless the
 	/// tier changed since the last call, so the per-group path stays cheap.
 	fn counters(&self) -> Option<Arc<TierCounters>> {
-		self.resolved()?.counters.clone()
+		self.resolved()?.target.as_deref()?.counters().cloned()
 	}
 
 	/// The scope's [`Resolved`], re-resolved first if the session changed tier since.
@@ -3026,7 +3093,7 @@ impl Scope {
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner);
 		if resolved.generation != generation {
-			*resolved = inner.resolve(&self.path);
+			*resolved = inner.resolve(&self.path, self.side, self.carried().unwrap_or(&inner.account));
 		}
 		Some(resolved)
 	}
@@ -3042,11 +3109,17 @@ impl Scope {
 			return self.clone();
 		};
 		// One lock for both the clone and the exclusion check, which a retag never changes.
-		let resolved = self.resolved().expect("tagged").clone();
-		let track = resolved
-			.counters
-			.is_some()
-			.then(|| inner.carry(tracks, &self.path, name));
+		let mut resolved = self.resolved().expect("tagged").clone();
+		let track = if let Some(Target::Report { counters, .. }) = resolved.target.as_deref() {
+			let account = inner.carry(tracks, &self.path, name);
+			resolved.target = Some(Arc::new(Target::Report {
+				counters: counters.clone(),
+				account: Some(account.clone()),
+			}));
+			Some(account)
+		} else {
+			None
+		};
 		Scope {
 			session: self.session.clone(),
 			tagged: Some(Box::new(Tagged {
@@ -3075,15 +3148,8 @@ impl Scope {
 	/// A payload [`Meter`] for a group/frame derived from this scope.
 	#[inline]
 	pub(crate) fn meter(&self) -> Meter {
-		let counters = self.counters();
-		// An excluded path counts nowhere, including its session's label.
-		let account = counters
-			.as_ref()
-			.and(self.session.inner.as_ref())
-			.map(|inner| self.carried().unwrap_or(&inner.account).clone());
 		Meter {
-			counters,
-			account,
+			target: self.resolved().and_then(|resolved| resolved.target.clone()),
 			connection_bytes: self.session.connection_bytes,
 			side: self.side,
 			delegated: self.billed,

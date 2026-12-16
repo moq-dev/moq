@@ -38,10 +38,6 @@ Implementation guidance:
 
 Public API: additive opt-in per-track activity readout on `moq_net::stats::{Config, Report}` (Rust-only, `moq-net`); no changes to `moq-stats` or `@moq/stats`. Wire: none.
 
-## Related
-
-- [Expose an atomic delivered-egress handle for an excluded stats prefix](/quest/0.22.x/stats-excluded-egress-handle.md) - sibling `moq_net::stats` registry/config enhancement
-
 ## Closes
 
 - [#11997](https://github.com/moq-dev/moq/issues/11997)

@@ -46,7 +46,7 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	/// A stream carrying several groups bills all of them to the first meter: a stream serves one
 	/// track, so they count alike. Mark each later group with [`Self::group`].
 	pub(crate) fn bill(&mut self, meter: crate::stats::Meter) {
-		if self.billing.is_none() && meter.is_tracked() {
+		if self.billing.is_none() && meter.bills_payload() {
 			self.billing = Some(Box::new(Billing::new(meter)));
 		}
 	}

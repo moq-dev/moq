@@ -100,6 +100,63 @@ async fn an_open_group_s_last_frame_counts_once_delivered() {
 	}
 }
 
+#[kio::test]
+async fn excluded_egress_counts_only_delivered_frames_outside_reports() {
+	for &version in VERSIONS {
+		let publisher = produce_origin(1);
+		let downstream = produce_origin(2);
+		let mut config = stats::Config::new().with_tracks(true);
+		let total = config.track_excluded_egress(".stats".parse().unwrap(), stats::Tier::default());
+		let registry = stats::Registry::new(config);
+		let session = registry
+			.tier(stats::Tier::default())
+			.session(stats::SessionInfo::new(moq_net::Path::from_static("peer")));
+		let mut options = MockConnectOptions::new(version.parse::<Version>().unwrap());
+		options.client_subscribe = Some(downstream.clone());
+		options.server_publish = Some(publisher.consume().with_hidden(true));
+		options.server_stats = session.clone();
+		let _pair = connect_mock(options).await;
+
+		for (path, size) in [(".stats/node", FRAME), ("room", 17)] {
+			let broadcast = publisher.route(path, moq_net::origin::RouteOptions::hidden()).unwrap();
+			let track = broadcast
+				.broadcast()
+				.create_track("data", Info::default().with_timescale(Timescale::MILLI))
+				.unwrap();
+			broadcast.announce().unwrap();
+			let remote = kio::clock::timeout(TIMEOUT, downstream.consume().follow(path, None).unwrap().available())
+				.await
+				.expect("broadcast timeout")
+				.unwrap()
+				.unwrap();
+			let mut live = remote
+				.track("data")
+				.unwrap()
+				.subscribe(Subscription::default())
+				.await
+				.unwrap();
+			subscribed(&track).await;
+			track
+				.append_group(Frame::new(Timestamp::ZERO, vec![b'x'; size]))
+				.unwrap()
+				.finish()
+				.unwrap();
+			let mut group = live.recv_group().await.unwrap().unwrap();
+			assert_eq!(group.read_frame().await.unwrap().unwrap().payload.len(), size);
+			// Reading the frame wakes the writer waiting on the memory stream's offset.
+			kio::clock::sim::yield_now().await;
+			assert_eq!(total.bytes(), FRAME as u64, "{version}: {path}");
+			assert!(session.tracks().iter().all(|entry| entry.path.as_str() == "room"));
+		}
+		let mut report = stats::Report::default();
+		registry.report(&mut report, moq_net::clock::Instant::now());
+		assert_eq!(report.traffic.len(), 1, "{version}");
+		assert_eq!(report.traffic[0].path.as_str(), "room");
+		assert_eq!(report.sessions[0].presence.sent_bytes, 17);
+		assert_eq!(sent(&registry), (17, 1), "{version}");
+	}
+}
+
 /// The track counters `registry`'s sessions keep as publisher: fetches, subscriptions opened,
 /// and viewers opened.
 fn requests(registry: &stats::Registry) -> (u64, u64, u64) {
