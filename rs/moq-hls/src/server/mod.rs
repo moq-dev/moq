@@ -17,13 +17,13 @@
 //! identity and a named one with the same text never share URLs. A publisher that restarts gets
 //! its own URLs, so a playlist URL never resets its media sequence. A replaced identity keeps
 //! serving its URLs while its broadcast stays open, but its playlists end at the segments listed
-//! before the replacement, even if its publisher keeps sending, so a player already on it plays
-//! those out and then reloads the master to reach the replacement. A recording cursor on it
-//! ends there too.
+//! before the replacement, even if its publisher keeps sending. Reload the master to reach the
+//! replacement. A recording cursor on the old identity ends there too.
 //!
-//! A broadcast that ends with nothing taking it over keeps serving its last identity's URLs, its
-//! playlists ended, so a player trailing the live edge plays out the tail. The server follows a
-//! broadcast only while it is requested or a [`Server::broadcaster`] handle to it lives: once no
+//! When a remote publisher disconnects without a replacement, its last identity's URLs linger.
+//! A playlist can list segments from metadata alone. Only cached media remains available,
+//! so a listed segment missing from the cache answers 404 with `Cache-Control: no-store`.
+//! The server follows a broadcast while requested or held by [`Server::broadcaster`]. Once no
 //! request is served from it for the playlist window plus a grace period, its subscriptions end,
 //! live or not, and the next request follows it afresh.
 //! A refused request answers a short plain-text reason, such as `publisher identity not live`
@@ -157,13 +157,13 @@ struct Followed {
 
 struct Identities {
 	/// The identity the master playlist and manifest list: the latest to take over, which keeps
-	/// serving its ended tail once nothing serves the path. A takeover no request has asked for
+	/// serving cached media once nothing serves the path. A takeover no request has asked for
 	/// is not listed here (see [`Serving::Pending`]).
 	current: Broadcaster,
 	/// Who serves the path now.
 	serving: Serving,
 	/// Every identity a listed URL still names, the current one included. A replaced
-	/// identity stays until its broadcast closes, so a player already on it plays out what it listed.
+	/// identity stays until its broadcast closes so its listed URLs still address the same stream.
 	by_id: HashMap<Arc<str>, Broadcaster>,
 	/// When the path was last used: first followed, or since, a lease that served something dropped.
 	used: Instant,

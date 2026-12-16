@@ -6300,7 +6300,7 @@ impl Consumer {
 
 	/// Whether reads go through [`Self::poll_resumed`]: the group carries on across route
 	/// changes, or a failure that ended it stands.
-	fn resumes(&self) -> bool {
+	pub(super) fn resumes(&self) -> bool {
 		self.carry
 			.as_ref()
 			.is_some_and(|carry| carry.recover.is_some() || carry.failed.is_some())

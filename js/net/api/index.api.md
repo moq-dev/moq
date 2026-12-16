@@ -508,6 +508,7 @@ export namespace Meta {
 	export class Group {
 		close(): void;
 		get end(): bigint | undefined;
+		finished(): Promise<number>;
 		get index(): number;
 		nextHeader(): Promise<Frame.Info | undefined>;
 		readonly start: bigint;
@@ -525,7 +526,10 @@ export namespace Meta {
 	};
 	export class Ordered {
 		close(abort?: Error): void;
+		isSkipped(start: bigint, end: bigint): boolean;
+		nextGroup(): Promise<Meta.Group | undefined>;
 		nextItem(): Promise<Meta.Item | undefined>;
+		nextSkip(): Promise<Track.Skip | undefined>;
 	}
 	export class Subscriber {
 		close(abort?: Error): void;

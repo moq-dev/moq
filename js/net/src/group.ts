@@ -1167,8 +1167,7 @@ interface Attempt {
 	cause: RecoverCause["kind"];
 	abort: AbortController;
 	result: Promise<void>;
-	settled: boolean;
-	replacement?: Replacement;
+	outcome?: { kind: "short" } | { kind: "settled"; replacement?: Replacement };
 }
 
 // `Consumer.expired`: judges the drift budget only while something listens, so racing it once
@@ -1254,6 +1253,8 @@ class Expired implements GetPromise<Error> {
 		this.#unwatch = undefined;
 	}
 }
+
+type ReadMode = "collect" | "stream" | "header" | "finish";
 
 // A consumer can finish from its own verdict or from the shared group state. Keep one stable
 // public handle while letting peek() observe either source synchronously, before signal
@@ -1414,6 +1415,8 @@ export class Consumer {
 	#attempt?: Attempt;
 	// The frame a replacement copy resumes at: frames below it were read from an earlier copy.
 	#skip = 0;
+	// Completion may move to a shorter copy before the metadata reader takes these.
+	#headers?: Queue<ReadGroupFrame>;
 	// One past the last frame handed to this reader's caller: frames a filtered read discarded
 	// below its `from` were never delivered.
 	#delivered = 0;
@@ -1451,7 +1454,7 @@ export class Consumer {
 	#flying?: Flying;
 	// Nothing could board it past the shed of the copy it reads, which then stands.
 	#grounded = false;
-	// Wakes a boarding wait this reader gave up.
+	// Wakes boarding on release and metadata completion when the last header drains.
 	#wake = new Signal(0);
 
 	private constructor(state: GroupState) {
@@ -1730,10 +1733,15 @@ export class Consumer {
 	// route that replaced the copy reads on from. A read that reaches the close (`decide`) judges
 	// it, once: recovery decides whether a newer route can continue it, and otherwise the read ends
 	// there for good, so every later look agrees. Until then it may go on, so the end is not yet final.
-	#continues(decide: boolean): boolean {
+	#continues(decide: boolean, finishing = false): boolean {
 		if (this.#ended || this.#released || !this.#recover || this.#verdict.peek()) return false;
 		const state = this.#state;
-		if (state.closed.peek() !== null || state.end !== undefined || this.#bufferedFrames().length > 0) return false;
+		if (
+			state.closed.peek() !== null ||
+			state.end !== undefined ||
+			(!finishing && this.#bufferedFrames().length > 0)
+		)
+			return false;
 		if (!decide) return true;
 		if (!this.#torn() && this.#recover.wants({ kind: "closed" })) {
 			this.#rejudge ??= this.#recover.changed.changed(() => {
@@ -1768,15 +1776,18 @@ export class Consumer {
 	// the reader's budget, which ends the group there as it would a stall. Returns whether to look
 	// again. Unless it may `decide`, a close no route took over yet is left for the next read to
 	// judge, as a wait for readability is no read.
-	async #readOn(decide: boolean): Promise<boolean> {
-		if (!this.#continues(false) || (!decide && !this.#recover?.wants({ kind: "closed" })) || !this.#continues(true))
+	async #readOn(decide: boolean, finishing = false): Promise<boolean> {
+		if (
+			!this.#continues(false, finishing) ||
+			(!decide && !this.#recover?.wants({ kind: "closed" })) ||
+			!this.#continues(true, finishing)
+		)
 			return false;
 		if (this.#expiry?.expired()) {
-			this.#end(true);
+			if (!finishing || decide) this.#end(true);
 			return false;
 		}
-		await this.#resume({ kind: "closed" });
-		return true;
+		return this.#resume({ kind: "closed" }, finishing ? "finish" : "collect");
 	}
 
 	// Whether a frame handed out to stream was cut short.
@@ -1790,6 +1801,9 @@ export class Consumer {
 		hooks.releaseGroupReader = (group, abort) => group.#release(abort);
 		hooks.groupDone = (group) => group.#done();
 		hooks.groupFinished = (group) => group.#state.closed;
+		hooks.finishGroupRead = async (group) => {
+			await group.#readFrame(0, false, "finish");
+		};
 		hooks.groupClosed = (group) => {
 			group.#quiet ??= group.#makeClosed(false);
 			return group.#quiet;
@@ -1816,7 +1830,7 @@ export class Consumer {
 		hooks.groupIndex = (group) => group.#index();
 		hooks.groupTimedId = (group, index, timescale) => timedId(group.#state, timescale, index);
 		hooks.readerTimedFrame = (group, id, timescale) => timedFrame(group.#state, id, timescale);
-		hooks.readerChanged = (group) => group.#changed(true);
+		hooks.readerChanged = (group) => group.#changed("header");
 		hooks.groupSettledFrames = (group) =>
 			group.#state.closed.peek() === null ? group.#state.total.peek() : undefined;
 		hooks.groupFirstFrame = (group) => group.#state.offset;
@@ -1847,7 +1861,7 @@ export class Consumer {
 			}
 		};
 		hooks.readGroupFrame = (group, compressed, from = 0, header = false) =>
-			group.#readFrame(from, compressed, true, header);
+			group.#readFrame(from, compressed, header ? "header" : "stream");
 		hooks.evictGroup = (group, lost, copy) => group.#evict(lost, copy);
 		hooks.refreshGroup = (group) => group.#state.charge?.touch();
 		hooks.flyGroup = (group, flights) => {
@@ -1945,9 +1959,10 @@ export class Consumer {
 	}
 
 	// The next change a parked read waits for.
-	#changed(header = false): GetPromise<unknown> {
+	#changed(mode?: ReadMode): GetPromise<unknown> {
 		const changed: Getter<unknown>[] = [this.#state.frames, this.#state.closed];
-		if (header && this.#state.flate) changed.push(this.#state.open);
+		if (mode === "header" && this.#state.flate) changed.push(this.#state.open);
+		if (mode === "finish") changed.push(this.#wake);
 		if (this.#expiry) changed.push(...this.#expiry.changed);
 		if (this.#recover) changed.push(this.#recover.changed);
 		return Signal.race(...changed);
@@ -1956,7 +1971,7 @@ export class Consumer {
 	// Continue from the serving route's copy once the one being read looks past itself for
 	// `cause`. Returns whether the read should look again; throws the error that ends the group
 	// once nothing can continue it, except past a short close, which then ends where it closed.
-	async #resume(cause: RecoverCause, header = false): Promise<boolean> {
+	async #resume(cause: RecoverCause, mode: ReadMode = "collect"): Promise<boolean> {
 		const recover = this.#recover;
 		if (this.#torn() || !recover?.wants(cause)) return false;
 		// A stall's attempt learns nothing of a failure or close since: ask again with it.
@@ -1964,19 +1979,19 @@ export class Consumer {
 		let attempt = this.#attempt;
 		if (!attempt) {
 			const abort = new AbortController();
-			const started: Attempt = { cause: cause.kind, abort, result: Promise.resolve(), settled: false };
+			const started: Attempt = { cause: cause.kind, abort, result: Promise.resolve() };
 			started.result = recover.replace(this.#index(), cause, abort.signal).then(
 				(replacement) => {
-					started.settled = true;
 					// Abandoned while it was out: nobody reads it.
 					if (abort.signal.aborted) replacement.discard();
-					else started.replacement = replacement;
+					else started.outcome = { kind: "settled", replacement };
 				},
 				(err: unknown) => {
-					started.settled = true;
 					if (abort.signal.aborted) return;
-					if (cause.kind === "closed") this.#end(false, err);
-					else this.#fail(err);
+					started.outcome = { kind: "settled" };
+					if (cause.kind !== "closed") this.#fail(err);
+					else if (mode === "finish" && this.#hasHeaders()) started.outcome = { kind: "short" };
+					else this.#end(false, err);
 				},
 			);
 			attempt = started;
@@ -1985,25 +2000,28 @@ export class Consumer {
 		// A failed copy never delivers again. A stalled one may first, and a short close waits on the
 		// reader's budget too.
 		if (cause.kind === "failed") await attempt.result;
-		else await race([attempt.result, this.#changed(header)]);
+		else await race([attempt.result, this.#changed(mode)]);
 		// The copy being read moved first: look again, keeping the attempt out.
-		if (!attempt.settled) return true;
+		const outcome = attempt.outcome;
+		if (!outcome) return true;
 		if (this.#attempt === attempt) this.#attempt = undefined;
+		// A refusal answers completion now, but the header reader may reach a newer route.
+		if (outcome.kind === "short") return mode !== "finish";
 		// Taken once: a concurrent read awaiting the same attempt looks again instead.
-		const replacement = attempt.replacement;
-		attempt.replacement = undefined;
+		const replacement = outcome.replacement;
+		outcome.replacement = undefined;
 		if (!replacement) return true;
 		if (
 			cause.kind === "stalled" &&
-			(this.#bufferedFrames().length > 0 ||
-				(header && this.#pendingHeader()) ||
+			((mode !== "finish" && this.#bufferedFrames().length > 0) ||
+				(mode === "header" && this.#pendingHeader()) ||
 				this.#state.closed.peek() !== undefined)
 		) {
 			// The copy being read delivered or ended meanwhile; keep reading it.
 			replacement.discard();
 			return true;
 		}
-		this.#adopt(replacement);
+		this.#adopt(replacement, mode);
 		return true;
 	}
 
@@ -2018,17 +2036,37 @@ export class Consumer {
 		if (!attempt) return;
 		this.#attempt = undefined;
 		attempt.abort.abort();
-		attempt.replacement?.discard();
+		if (attempt.outcome?.kind === "settled") attempt.outcome.replacement?.discard();
 	}
 
 	// Read the rest of the group from `replacement`, from the frame this one reached.
-	#adopt(replacement: Replacement): void {
+	#adopt(replacement: Replacement, mode: ReadMode): void {
 		const next = replacement.group.#state;
-		const index = this.#index();
+		let index = this.#index();
 		if (next.index > index) {
 			replacement.discard();
 			this.#fail(new Error(`group ${this.start} cannot resume at frame ${index}`));
 			return;
+		}
+		if (mode === "finish") {
+			// Keep only the plain headers. The replacement repeats the prefix, so skip it.
+			const keep = ({ timestamp, size }: FrameInfo) => {
+				this.#headers ??= new Queue();
+				this.#headers.push({
+					index: index++,
+					frame: { timestamp, payload: EMPTY },
+					inflated: size,
+				});
+			};
+			for (const frame of this.#bufferedFrames()) {
+				const size =
+					frame instanceof Chunked || frame instanceof Header
+						? frame.size
+						: (stored(frame)?.inflated ?? frame.payload.byteLength);
+				keep({ timestamp: frame.timestamp, size });
+			}
+			const pending = this.#state.pendingHeader;
+			if (pending?.index === index) keep(pending.info);
 		}
 		replacement.adopt();
 		// The copy left behind stops teeing into the state this consumer read.
@@ -2062,6 +2100,10 @@ export class Consumer {
 		return front !== undefined && !(front instanceof Chunked && front.done.peek() === undefined);
 	}
 
+	#hasHeaders(): boolean {
+		return !!this.#headers?.length || this.#bufferedFrames().length > 0 || this.#pendingHeader() !== undefined;
+	}
+
 	#pendingHeader() {
 		const pending = this.#state.pendingHeader;
 		return pending?.index === this.#index() ? pending : undefined;
@@ -2075,6 +2117,7 @@ export class Consumer {
 		compressed = false,
 		take: "whole" | "collect" | "stream" | "header" = "whole",
 	): ReadGroupFrame | undefined {
+		if (take === "header" && this.#headers?.length) return this.#headers.shift();
 		if (this.#aboard) this.#handOver();
 		const frames = this.#bufferedFrames();
 		const front = frames.first;
@@ -2226,7 +2269,7 @@ export class Consumer {
 	 * buffered, without waiting for its payload. Use it for a frame too large to hold whole.
 	 */
 	async nextFrame(): Promise<FrameConsumer | undefined> {
-		const read = await this.#readFrame(0, false, true);
+		const read = await this.#readFrame(0, false, "stream");
 		if (!read) return undefined;
 		return read.chunks ?? makeFrameConsumer(read.index, read.frame);
 	}
@@ -2234,8 +2277,7 @@ export class Consumer {
 	async #readFrame(
 		from: number,
 		compressed = false,
-		streaming = false,
-		header = false,
+		mode: ReadMode = "collect",
 	): Promise<ReadGroupFrame | undefined> {
 		const boarding = { boarded: false };
 		for (;;) {
@@ -2248,17 +2290,22 @@ export class Consumer {
 			// A whole read streams a frame still being written into its own buffer, rather
 			// than waiting for it whole while the group sheds its head.
 			const delivered = this.#delivered;
-			const read = this.#readBufferedFrame(compressed, header ? "header" : streaming ? "stream" : "collect");
+			// Completion follows the same recovery path, but resumes at the first unread header.
+			const read = mode === "finish" ? undefined : this.#readBufferedFrame(compressed, mode);
 			if (read) {
 				if (read.index < from) {
 					if (read.chunks) this.#streamed = undefined;
 					this.#delivered = delivered;
 					continue;
 				}
-				if (read.chunks && !streaming && !header) return this.#join(read.index, read.chunks);
+				if (mode === "header" && !this.#hasHeaders()) this.#wake.update((wake) => wake + 1);
+				if (read.chunks && mode === "collect") return this.#join(read.index, read.chunks);
 				return read;
 			}
 
+			// Completion can follow a replacement while the header reader still has work.
+			// Only a drained reader can give up on a stall or make a short close final.
+			const buffered = mode === "finish" && this.#hasHeaders();
 			const closed = this.#state.closed.peek();
 			if (closed instanceof Error) {
 				if (this.#state.shed && (await this.#board(boarding, from))) {
@@ -2271,29 +2318,28 @@ export class Consumer {
 					this.#refuse(refused);
 					continue;
 				}
-				if (await this.#resume({ kind: "failed", error: closed })) continue;
+				if (await this.#resume({ kind: "failed", error: closed }, mode)) continue;
 				this.#abandon();
 				throw closed;
 			}
 			if (closed !== undefined) {
 				// Closed short after a newer route took over, which may hold more. A close that
 				// failed the reader throws above.
-				if ((await this.#readOn(true)) || this.#verdict.peek()) continue;
+				if ((await this.#readOn(!buffered, mode === "finish")) || this.#verdict.peek()) continue;
 				// The copy finished the group: a replacement asked for meanwhile is moot.
 				this.#abandon();
 				this.#refresh();
 				return;
 			}
 
-			// Nothing buffered and the group is still open: this wait is the stall the
-			// drift budget bounds, and the only place it applies.
-			if (this.#expire()) continue;
+			// The drift budget bounds a stall only once the reader runs out of headers or frames.
+			if (!buffered && this.#expire()) continue;
 			// A stall while a newer route serves looks there too.
 			if (this.#recover?.wants({ kind: "stalled" })) {
-				await this.#resume({ kind: "stalled" }, header);
+				await this.#resume({ kind: "stalled" }, mode);
 				continue;
 			}
-			await this.#changed(header);
+			await this.#changed(mode);
 		}
 	}
 

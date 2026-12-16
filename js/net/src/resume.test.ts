@@ -9530,6 +9530,30 @@ for (const fetched of [false, true]) {
 	});
 }
 
+for (const failed of [false, true]) {
+	test(`metadata completion follows a replacement without consuming headers (failed: ${failed})`, async () => {
+		const { a, b, active, swap, close } = await setup();
+		defer(close);
+		const first = copy(a).write(0n, 1, false);
+		const sub = active.meta("seq").subscribe({ ranges: [{}] });
+		defer(() => sub.close());
+		const group = defined(await sub.recvGroup());
+		defer(() => group.close());
+		const finished = group.finished();
+		const replacement = copy(b).write(0n, 2, false);
+		defer(await swap());
+		if (failed) hooks.abortGroup(first, new Error("route failed"));
+		else first.finish();
+		expect(await isPending(finished)).toBeTrue();
+		replacement.finishAt(3n);
+		expect(await finished).toBe(0);
+		expect(group.end).toBe(3n);
+		expect((await group.nextHeader())?.size).toBe(3);
+		expect((await group.nextHeader())?.size).toBe(3);
+		expect(await group.nextHeader()).toBeUndefined();
+	});
+}
+
 for (const code of [StreamCode.Old, StreamCode.Evicted, StreamCode.TooFarBehind, StreamCode.DeliveryTimeout]) {
 	test(`a fetched group outlives its delivery giving up (${code})`, async () => {
 		const front = new Front();
@@ -9565,3 +9589,83 @@ for (const code of [StreamCode.Old, StreamCode.Evicted, StreamCode.TooFarBehind,
 		group.close();
 	});
 }
+
+test("metadata completion keeps unread headers beyond a shorter replacement", async () => {
+	const { a, b, active, swap, close } = await setup();
+	defer(close);
+	const first = copy(a).write(0n, 2, false);
+	const sub = active.meta("seq").subscribe({ ranges: [{}] });
+	defer(() => sub.close());
+	const group = defined(await sub.recvGroup());
+	defer(() => group.close());
+	const finished = group.finished();
+	const replacement = copy(b).write(0n, 1, false);
+	defer(await swap());
+	first.finish();
+	expect(await isPending(finished)).toBeTrue();
+	replacement.finish();
+	expect(await finished).toBe(0);
+	expect((await group.nextHeader())?.size).toBe(3);
+	expect((await group.nextHeader())?.size).toBe(3);
+	expect(await group.nextHeader()).toBeUndefined();
+});
+
+test("metadata completion leaves buffered live headers readable past the budget", async () => {
+	const { a, active, close } = await setup();
+	defer(close);
+	const track = timedCopy(a);
+	const sub = active.meta("seq").subscribe(joining(Duration.ZERO));
+	defer(() => sub.close());
+	track.write(0n, 2, false);
+	const group = defined(await sub.recvGroup());
+	defer(() => group.close());
+	const finished = group.finished();
+	track.write(1n);
+	expect(await isPending(finished)).toBeTrue();
+	expect((await group.nextHeader())?.size).toBe(3);
+	expect((await group.nextHeader())?.size).toBe(3);
+	await expectOld(finished);
+	await expectOld(group.nextHeader());
+});
+
+test("metadata completion leaves a short close open to a later route while headers remain", async () => {
+	const { a, b, active, swap, close } = await setup();
+	defer(close);
+	copy(a).write(0n);
+	const sub = active.meta("seq").subscribe({ ranges: [{}] });
+	defer(() => sub.close());
+	const group = defined(await sub.recvGroup());
+	defer(() => group.close());
+	expect(await group.finished()).toBe(0);
+	copy(b).write(0n, 2);
+	defer(await swap());
+	expect((await group.nextHeader())?.size).toBe(3);
+	expect((await group.nextHeader())?.size).toBe(3);
+	expect(await group.nextHeader()).toBeUndefined();
+});
+
+test("metadata completion can retry a refused continuation after draining headers", async () => {
+	const { a, b, origin, active, swap, close } = await setup();
+	defer(close);
+	const first = copy(a).write(0n, 1, false);
+	const sub = active.meta("seq").subscribe({ ranges: [{}] });
+	defer(() => sub.close());
+	const group = defined(await sub.recvGroup());
+	defer(() => group.close());
+	const next = copy(b);
+	defer(await swap());
+	first.finish();
+	const finished = group.finished();
+	expect(await isPending(finished)).toBeTrue();
+	hooks.dropTrackGroups(next.producer, 0n, 1n, { reason: "drop" });
+	expect(await finished).toBe(0);
+
+	const c = new BroadcastProducer();
+	defer(() => c.close());
+	copy(c).write(0n, 2);
+	defer(serve(origin, c, 0n));
+	await settle();
+	expect((await group.nextHeader())?.size).toBe(3);
+	expect((await group.nextHeader())?.size).toBe(3);
+	expect(await group.nextHeader()).toBeUndefined();
+});

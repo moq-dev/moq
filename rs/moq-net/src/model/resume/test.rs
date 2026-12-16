@@ -9610,3 +9610,36 @@ fn a_capped_reader_reports_no_passed_keys_of_a_drop_crossing_the_cap() {
 		assert!(drop.is_pending(), "key_order={key_order}: {drop:?}");
 	}
 }
+
+#[test]
+#[cfg(feature = "async")]
+fn metadata_completion_follows_a_short_copy_with_unread_headers() {
+	let routes = Producer::new();
+	let front = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	let mut sub = crate::meta::Consumer::new(front.consume())
+		.subscribe(Subscription::default().with_max(HOUR))
+		.now_or_never()
+		.unwrap()
+		.unwrap();
+	let mut short = a.create_empty(group::Info { start: 0 }).unwrap();
+	short.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
+	let mut reading = sub.recv_group().now_or_never().unwrap().unwrap().unwrap();
+	let b = copy();
+	let mut whole = b.create_empty(group::Info { start: 0 }).unwrap();
+	whole.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
+	whole.write_frame(Frame::new(ts(1), b"bb".as_ref())).unwrap();
+	routes.serve(b.consume());
+	short.finish().unwrap();
+	assert!(reading.finished().now_or_never().is_none());
+	whole.finish_at(2).unwrap();
+	assert_eq!(reading.finished().now_or_never().unwrap().unwrap(), 0);
+	assert_eq!(reading.end(), Some(2));
+	for size in [1, 2] {
+		assert_eq!(
+			reading.next_header().now_or_never().unwrap().unwrap().unwrap().size,
+			size
+		);
+	}
+}

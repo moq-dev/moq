@@ -1908,6 +1908,8 @@ interface Hooks {
 	groupClosed: (group: GroupConsumer) => GetPromise<Error | null>;
 	/** Settles once the group's producer closes it, read or not: when its {@link GroupConsumer.end} is known. Assigned by `group.ts`. */
 	groupFinished: (group: GroupConsumer) => GetPromise<Error | null>;
+	/** Wait for the logical group through route changes, leaving unread headers in place. */
+	finishGroupRead: (group: GroupConsumer) => Promise<void>;
 	/** Settles once the reader releases the group (`close` or an abort), however far it read. */
 	groupReleased: (group: GroupConsumer) => Promise<void>;
 	/** Whether a group reader still reads the copy it was mirrored from, not one its recovery moved it to. */

@@ -86,7 +86,7 @@ fn origin(config: moq_net::origin::Config) -> moq_net::origin::Producer {
 	origin
 }
 
-/// One publisher run of a broadcast: a catalog declaring its join interval and a single VP8
+/// One publisher run of a broadcast: a catalog declaring its join interval and a single video
 /// rendition.
 pub struct Publisher {
 	/// The route, which announces its path while it lives.
@@ -102,6 +102,16 @@ pub struct Publisher {
 impl Publisher {
 	/// Announce `path` on `origin` with `options` and publish its catalog.
 	pub fn new(origin: &moq_net::origin::Producer, path: &str, options: moq_net::origin::RouteOptions) -> Self {
+		Self::with_video(origin, path, options, video_config())
+	}
+
+	/// Publish with the given codec from the start of the track.
+	pub fn with_video(
+		origin: &moq_net::origin::Producer,
+		path: &str,
+		options: moq_net::origin::RouteOptions,
+		config: hang::catalog::VideoConfig,
+	) -> Self {
 		let route = origin.route(path, options).expect("publish");
 		let catalog =
 			moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), catalog_config()).expect("catalog");
@@ -111,7 +121,7 @@ impl Publisher {
 			.video(
 				track,
 				moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
-				video_config(),
+				config,
 			)
 			.expect("rendition");
 		drop(reserved);

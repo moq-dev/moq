@@ -1,5 +1,8 @@
 //! The HTTP serve path and the export's lookups, for broadcasts that cross a session.
 
+#[path = "../fixtures/avc.rs"]
+mod avc;
+
 use axum::http::StatusCode;
 use moq_hls::export::{Broadcaster, Route, renditions};
 
@@ -114,16 +117,59 @@ async fn a_publisher_dropping_its_tracks_first_serves_its_tail_until_idle() {
 	serves_its_tail_until_idle(End::TracksFirst).await;
 }
 
-/// A player trailing the live edge plays out what an ended broadcast listed, however its
-/// publisher went, until nothing requests the path for the window and its grace.
+// A payload subscription would warm both segments before the first GET.
+fn avc_frame(second: u64) -> moq_mux::container::Frame {
+	let key = second.is_multiple_of(2);
+	let nal = if key { 0x65 } else { 0x41 };
+	moq_mux::container::Frame::new(
+		moq_net::Timestamp::from_secs(second).unwrap(),
+		vec![0, 0, 0, 2, nal, 0x88],
+	)
+	.with_keyframe(key)
+}
+
+/// Two listed segments, only the first of which was requested while the publisher was live.
+struct Tail {
+	cached: String,
+	bytes: bytes::Bytes,
+	cold: String,
+}
+
+impl Tail {
+	async fn load(app: &axum::Router, media: &str) -> Self {
+		let playlist = listed(app, media, ".1.m4s").await;
+		let cached = media.replace("media.m3u8", &segment(&playlist, 0));
+		let cold = media.replace("media.m3u8", &segment(&playlist, 1));
+		let response = get(app, &cached).await;
+		assert_eq!(response.status(), StatusCode::OK);
+		assert!(!response.body().is_empty());
+		Self {
+			cached,
+			bytes: response.into_body(),
+			cold,
+		}
+	}
+
+	async fn assert_cached_only(&self, app: &axum::Router) {
+		let response = get(app, &self.cached).await;
+		assert_eq!(response.status(), StatusCode::OK);
+		assert_eq!(response.body(), &self.bytes);
+		assert_missing(&get(app, &self.cold).await);
+	}
+}
+
+/// An ended broadcast serves cached media until the path goes idle.
 async fn serves_its_tail_until_idle(end: End) {
 	let pair = Pair::connect().await;
-	let mut publisher = Publisher::new(&pair.publisher, "live", Default::default());
-	publisher.write(0, 5, 1);
+	let mut publisher = Publisher::with_video(&pair.publisher, "live", Default::default(), avc::avc1());
+	let video = publisher.media.as_mut().unwrap();
+	for second in 0..9 {
+		video.write(avc_frame(second)).unwrap();
+	}
 
 	let app = pair.server().router();
 	let media = media_uri(&app, "live").await;
-	let first = segment(&listed(&app, &media, ".0.m4s").await, 0);
+	let tail = Tail::load(&app, &media).await;
 
 	let remote = kio::clock::timeout(TIMEOUT, pair.subscriber.consume().request("live", None))
 		.await
@@ -146,8 +192,7 @@ async fn serves_its_tail_until_idle(end: End) {
 		.await
 		.expect("publisher close timed out");
 
-	let first = media.replace("media.m3u8", &first);
-	assert_eq!(get(&app, &first).await.status(), StatusCode::OK);
+	tail.assert_cached_only(&app).await;
 	let master = listed(&app, "/live/master.m3u8", TRACK).await;
 	assert_eq!(
 		media_uri(&app, "live").await,
@@ -156,7 +201,7 @@ async fn serves_its_tail_until_idle(end: End) {
 	);
 
 	kio::clock::sleep(std::time::Duration::from_secs(60)).await;
-	assert_missing(&get(&app, &first).await);
+	assert_missing(&get(&app, &tail.cached).await);
 }
 
 /// The server watches its whole scope, so a lookup rides one request to the peer rather than
@@ -242,7 +287,7 @@ async fn a_disconnected_sibling_publisher_ends_the_playlist() {
 	let catalog =
 		moq_mux::catalog::Producer::new(&mut catalog_broadcast.broadcast().clone(), catalog_config()).unwrap();
 	let reserved = catalog.reserve();
-	let mut config = video_config();
+	let mut config = avc::avc1();
 	config.broadcast = Some(moq_net::path::Relative::new("./source").unwrap());
 	let track = media_broadcast.broadcast().create_track(TRACK, timed()).unwrap();
 	let mut media = reserved
@@ -253,13 +298,13 @@ async fn a_disconnected_sibling_publisher_ends_the_playlist() {
 		)
 		.unwrap();
 	drop(reserved);
-	for second in 0..5 {
-		media.write(frame(second, 1)).unwrap();
+	for second in 0..9 {
+		media.write(avc_frame(second)).unwrap();
 	}
 
 	let app = pair.server().router();
 	let uri = media_uri(&app, "room/live").await;
-	let first = segment(&listed(&app, &uri, ".0.m4s").await, 0);
+	let tail = Tail::load(&app, &uri).await;
 
 	// Waited on rather than requested once: a client only asks about what it watches.
 	let remote_media = kio::clock::timeout(
@@ -282,8 +327,8 @@ async fn a_disconnected_sibling_publisher_ends_the_playlist() {
 		.expect("sibling close timed out");
 
 	let playlist = listed(&app, &uri, "#EXT-X-ENDLIST").await;
-	assert!(playlist.contains(&first), "{playlist}");
-	let response = get(&app, &uri.replace("media.m3u8", &first)).await;
-	assert_eq!(response.status(), StatusCode::OK);
+	assert_eq!(uri.replace("media.m3u8", &segment(&playlist, 0)), tail.cached);
+	assert_eq!(uri.replace("media.m3u8", &segment(&playlist, 1)), tail.cold);
+	tail.assert_cached_only(&app).await;
 	drop((catalog, catalog_broadcast, media));
 }

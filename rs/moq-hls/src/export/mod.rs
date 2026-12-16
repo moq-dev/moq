@@ -1,13 +1,16 @@
 //! Export: serve a MoQ broadcast as HLS or DASH, fetching media on demand.
 //!
 //! A [`Broadcaster`] subscribes to one broadcast's catalog and each rendition's media track.
-//! The exporter uses transport timestamps on timed tracks and reads them from the media
-//! container on untimed tracks. Playlists and manifests use those timestamps and the catalog's
-//! `sync.interval`. A segment read transmuxes the groups listed for that segment to CMAF. The media
-//! subscriptions that index each group count toward no stats session, so a source whose origin
-//! is metered counts its catalog and the media clients fetch, not media nobody requested. A broadcast whose catalog declares no
-//! interval gets no playlists. A `moq-archive` recording served by its
-//! `Consumer` is served the same way, and a segment GETs only its rendition's objects.
+//! Timed legacy, raw and LOC tracks use frame headers and declared group ends for audio
+//! and for avc1/hvc1 video with a complete catalog init. Other video needs keyframes
+//! to detect in-band resizes before listing a segment. Untimed tracks and CMAF fragments
+//! also use payload subscriptions. A hop without metadata support carries payloads.
+//!
+//! The index can fetch a group to distinguish a possible pause marker or time the
+//! final sample without a declared end. A successor can bound an unavailable group,
+//! but a failed final group fails the rendition instead of publishing an end list.
+//! These probes and the live index are unmetered. A segment request fetches and transmuxes
+//! its rendition's groups to CMAF. Playlists require the catalog's `sync.interval`.
 //!
 //! Every rendition numbers its groups into segments on the grid the interval draws (see the
 //! `grid` module), so every edge and every rendition agree on segment numbers without
@@ -864,6 +867,7 @@ impl kio::Task for WatchCatalog {
 #[cfg(test)]
 mod tests {
 	mod cursor;
+	mod metadata;
 	mod stalled;
 
 	use moq_net::frame::Frame;
@@ -3161,18 +3165,24 @@ mod tests {
 		origin: &moq_net::origin::Producer,
 		relay: &moq_net::origin::Producer,
 		version: &str,
-	) -> (moq_net::Session, moq_net::Session) {
+	) -> (moq_net::Session, moq_net::Session, moq_net::stats::Registry) {
 		let version: moq_net::Version = version.parse().unwrap();
 		let mut config = moq_net::transport::memory::Config::default();
 		config.protocol = Some(version.alpn().to_string());
 		let (client_transport, server_transport) = moq_net::transport::memory::pair(config);
+		let registry = moq_net::stats::Registry::new(Default::default());
 		let client = moq_net::Client::new()
+			.with_stats(
+				registry
+					.tier(Default::default())
+					.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static(""))),
+			)
 			.with_versions(version.into())
 			.with_publisher(origin.consume());
 		let server = moq_net::Server::new()
 			.with_versions(version.into())
 			.with_subscriber(relay.clone());
-		tokio::join!(
+		let (publisher, subscriber) = tokio::join!(
 			async {
 				let (session, driver) = client
 					.connect(moq_net::clock::Instant::now(), client_transport)
@@ -3189,7 +3199,8 @@ mod tests {
 				tokio::spawn(moq_net::clock::run(driver));
 				session
 			}
-		)
+		);
+		(publisher, subscriber, registry)
 	}
 
 	async fn live_fmp4_segments(version: Option<&str>, late: bool) {
@@ -5598,6 +5609,7 @@ mod tests {
 		// Group 3 opens segment 3 at 640x480 before the catalog says so.
 		media.sized_until(6_000, (640, 480), end);
 		kio::clock::sleep(Duration::from_millis(100)).await;
+		assert_eq!(numbers(&old.snapshot()), [0, 1, 2]);
 		let config = test.catalog.video.renditions.get_mut("video0").unwrap();
 		config.coded_width = Some(640);
 		config.coded_height = Some(480);
