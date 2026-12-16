@@ -3675,6 +3675,9 @@ impl Producer {
 	/// result, and what a peer announces through it at one of its exact paths, are told on every
 	/// version, as a broadcast is. A claim a moq-lite-07 peer sends through the result is still
 	/// passed on to other moq-lite-07 peers wherever it is filed, also beneath its own prefix.
+	/// Those peers then wait for an answer to a request beneath it that a moq-lite-06 peer is
+	/// refused at once, as beneath any broadcast a moq-lite-07 peer is told; the claim still
+	/// serves only the exact paths.
 	pub fn scope_exact(&self, root: impl TryInto<Path, Error: Into<Error>>, paths: &[Path]) -> Result<Producer, Error> {
 		let (root, scope) = scope_exact(&self.root, &self.scope, root, paths)?;
 		Ok(Producer {
