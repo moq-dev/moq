@@ -553,6 +553,11 @@ binds it too, so a fixed `--connect-bind` port with both `--connect` and a WAN
 cluster peer is refused at startup: use port 0, or drop `--connect` (unset
 `MOQ_CONNECT` if it supplies the URL).
 
+A process dialing several peers keeps running while one is down, so its log is
+how a supervisor sees lost redundancy: each peer logs `state="down"` at warn when
+its last session ends and `state="up"` at info when one serves again, with the
+peer's URL (no credentials) and `reconnects`, how often it has come back.
+
 ## Auth
 
 ```bash

@@ -200,8 +200,13 @@ Each live connection carries the `conn` ID its log lines use and its transport
 connected, kept across disconnects, failed attempts, and a redial for a new
 cost or token. It is null until the first successful connect, and the peer and
 its history go away once it is removed from the peer list.
+`reconnects` counts the peer's returns to service after that first connect,
+whether its session redialed, a failed attempt was retried, or a replaced dial
+took over once the old one had ended. A replacement that serves before the old
+session leaves is not one. `last_disconnected_seconds_ago` is the time since
+the peer's last session ended with none left, null until it first does.
 Peers that dialed this relay are not listed, since they declare no URL.
 
 ```json
-{ "nodes": [{ "node": "https://us-east.example.com/", "connections": [{ "id": 3, "transport": "webtransport" }], "last_connected_seconds_ago": 12.5 }] }
+{ "nodes": [{ "node": "https://us-east.example.com/", "connections": [{ "id": 3, "transport": "webtransport" }], "last_connected_seconds_ago": 12.5, "reconnects": 1, "last_disconnected_seconds_ago": 14.0 }] }
 ```

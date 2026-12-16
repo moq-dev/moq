@@ -64,9 +64,94 @@ fn configured_peers_list_before_they_connect_without_credentials() {
 	assert_eq!(
 		serde_json::to_value(nodes.observer().snapshot()).unwrap(),
 		serde_json::json!({
-			"nodes": [{ "node": "https://peer.example/relay", "connections": [], "last_connected_seconds_ago": null }]
+			"nodes": [{
+				"node": "https://peer.example/relay",
+				"connections": [],
+				"last_connected_seconds_ago": null,
+				"reconnects": 0,
+				"last_disconnected_seconds_ago": null,
+			}]
 		}),
 	);
+}
+
+fn history(nodes: &Nodes) -> (usize, u64, Option<kio::clock::Instant>) {
+	let snapshot = nodes.observer().snapshot();
+	let peer = &snapshot.peers[0];
+	(peer.connections.len(), peer.reconnects, peer.last_disconnected)
+}
+
+#[kio::test]
+async fn reconnects_count_each_return_however_the_session_came_back() {
+	let nodes = Nodes::default();
+	let dial = nodes.dial(&key("https://peer.example/"));
+	let connected = observation(Some(moq_tokio::Transport::Quic));
+	dial.observe(1, &connected);
+	assert_eq!(history(&nodes), (1, 0, None), "a first connect is no reconnect");
+
+	// The connection's own redial, seen going down and back.
+	kio::clock::sleep(std::time::Duration::from_secs(1)).await;
+	dial.observe(1, &observation(None));
+	let (_, _, down) = history(&nodes);
+	assert_eq!(down, Some(kio::clock::now()));
+	dial.observe(1, &connected);
+	assert_eq!(history(&nodes), (1, 1, down));
+
+	// A failed attempt ends the dial's sessions; the retry's session is a return.
+	dial.disconnected();
+	assert_eq!(history(&nodes).1, 1);
+	dial.observe(2, &connected);
+	assert_eq!(history(&nodes).1, 2);
+
+	// So is the first session of a dial replaced after the old one's ended.
+	drop(dial);
+	let replacement = nodes.dial(&key("https://peer.example/"));
+	replacement.observe(3, &connected);
+	assert_eq!(history(&nodes).1, 3);
+}
+
+#[test]
+fn overlapping_replacements_and_handovers_are_no_reconnect() {
+	let nodes = Nodes::default();
+	let first = nodes.dial(&key("https://peer.example/"));
+	let mut connected = observation(Some(moq_tokio::Transport::Quic));
+	first.observe(1, &connected);
+
+	// A token renewal's session serves before the old one leaves.
+	first.observe(2, &connected);
+	first.observe(1, &observation(None));
+	// A replaced dial whose session comes up before the old dial drops.
+	let replacement = nodes.dial(&key("https://peer.example/"));
+	replacement.observe(3, &connected);
+	drop(first);
+	// A GOAWAY handover counts a connect but no drop.
+	connected.connects += 1;
+	connected.last_connected = Some(kio::clock::now());
+	replacement.observe(3, &connected);
+	assert_eq!(history(&nodes), (1, 0, None));
+}
+
+#[test]
+fn a_drop_between_two_reads_still_counts() {
+	let nodes = Nodes::default();
+	let dial = nodes.dial(&key("https://peer.example/"));
+	let mut connected = observation(Some(moq_tokio::Transport::Quic));
+	dial.observe(1, &connected);
+
+	connected.connects += 1;
+	connected.disconnects += 1;
+	connected.last_connected = Some(kio::clock::now());
+	dial.observe(1, &connected);
+	let (sessions, reconnects, down) = history(&nodes);
+	assert_eq!((sessions, reconnects), (1, 1));
+	assert!(down.is_some());
+
+	// With another session serving through it, the peer never went down.
+	let other = nodes.dial(&key("https://peer.example/"));
+	other.observe(2, &connected);
+	connected.disconnects += 1;
+	dial.observe(1, &connected);
+	assert_eq!(history(&nodes), (2, 1, down));
 }
 
 #[test]
@@ -124,6 +209,15 @@ fn retired_peers_drop_their_history() {
 	nodes.retain(|_| false);
 	kept.observe(3, &observation(Some(moq_tokio::Transport::Quic)));
 	assert!(nodes.observer().snapshot().peers.is_empty());
+
+	// A peer added again starts a new history.
+	let returned = nodes.dial(&key("https://retired.example/"));
+	returned.observe(4, &observation(Some(moq_tokio::Transport::Quic)));
+	returned.disconnected();
+	nodes.retain(|_| false);
+	let again = nodes.dial(&key("https://retired.example/"));
+	again.observe(5, &observation(Some(moq_tokio::Transport::Quic)));
+	assert_eq!(history(&nodes), (1, 0, None));
 }
 
 #[kio::test]

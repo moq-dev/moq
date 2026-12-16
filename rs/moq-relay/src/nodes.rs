@@ -1,7 +1,9 @@
 //! The local cluster view shared by embedders and the internal `/nodes` endpoint.
 //!
 //! Lists every peer this relay is configured to dial, whether or not a session
-//! is up, with its live sessions and when one last connected. A peer's history
+//! is up, with its live sessions, when one last connected and disconnected, and
+//! how often it came back. Each change in whether any session serves logs one
+//! `state = "up"` or `"down"` event with the peer and its count. A peer's history
 //! is keyed by its dial identity, so it survives failed attempts and a dial
 //! restarted for a new cost or credential, and is retired only when the peer
 //! leaves the dial set. Accepted peer sessions are not listed: a peer declares
@@ -32,9 +34,46 @@ struct Peer {
 	/// Only the newest dial's serving leg publishes an address.
 	dial: Arc<PeerKey>,
 	observed_address: Option<std::net::SocketAddr>,
-	/// The owning dial and transport of each live session, by `conn` id.
-	connections: BTreeMap<u64, (Arc<PeerKey>, moq_tokio::Transport)>,
+	/// Each live session by `conn` id.
+	connections: BTreeMap<u64, Session>,
 	last_connected: Option<kio::clock::Instant>,
+	reconnects: u64,
+	last_disconnected: Option<kio::clock::Instant>,
+}
+
+struct Session {
+	/// The dial that owns it.
+	dial: Arc<PeerKey>,
+	transport: moq_tokio::Transport,
+	/// The connection's drop count when last observed.
+	disconnects: u64,
+}
+
+impl Peer {
+	fn up(&self) -> bool {
+		!self.connections.is_empty()
+	}
+
+	/// Log a change in whether any session serves, counting a return after the first connect.
+	fn transition(&mut self, peer: &PeerKey, was_up: bool, connected_before: bool) {
+		match (was_up, self.up()) {
+			(true, false) => self.went_down(peer),
+			(false, true) => self.came_up(peer, connected_before),
+			_ => {}
+		}
+	}
+
+	fn went_down(&mut self, peer: &PeerKey) {
+		self.last_disconnected = Some(kio::clock::now());
+		tracing::warn!(%peer, state = "down", reconnects = self.reconnects, "cluster peer down");
+	}
+
+	fn came_up(&mut self, peer: &PeerKey, reconnect: bool) {
+		if reconnect {
+			self.reconnects += 1;
+		}
+		tracing::info!(%peer, state = "up", reconnects = self.reconnects, "cluster peer up");
+	}
 }
 
 /// A read-only view of configured outbound peers. Clones advance independently.
@@ -93,6 +132,11 @@ pub struct PeerState {
 	/// Latest successful handshake, retained across disconnects until removal.
 	#[serde(rename = "last_connected_seconds_ago", serialize_with = "seconds_ago")]
 	pub last_connected: Option<kio::clock::Instant>,
+	/// Returns to service after the first connect, however the session came back.
+	pub reconnects: u64,
+	/// When the last live session ended, retained like `last_connected`.
+	#[serde(rename = "last_disconnected_seconds_ago", serialize_with = "seconds_ago")]
+	pub last_disconnected: Option<kio::clock::Instant>,
 }
 
 fn seconds_ago<S: serde::Serializer>(at: &Option<kio::clock::Instant>, serializer: S) -> Result<S::Ok, S::Error> {
@@ -128,9 +172,14 @@ impl State {
 				connections: entry
 					.connections
 					.iter()
-					.map(|(&id, &(_, transport))| PeerConnection { id, transport })
+					.map(|(&id, session)| PeerConnection {
+						id,
+						transport: session.transport,
+					})
 					.collect(),
 				last_connected: entry.last_connected,
+				reconnects: entry.reconnects,
+				last_disconnected: entry.last_disconnected,
 			})
 			.collect();
 		PeerSnapshot { peers }
@@ -168,6 +217,8 @@ impl Nodes {
 						observed_address: None,
 						connections: BTreeMap::new(),
 						last_connected: None,
+						reconnects: 0,
+						last_disconnected: None,
 					},
 				);
 				state.revision += 1;
@@ -243,8 +294,12 @@ impl Dial {
 			_ => None,
 		};
 		let last_connected = peer.last_connected.max(observation.last_connected);
-		let connectivity_changed =
-			peer.last_connected != last_connected || peer.connections.get(&id).map(|(_, t)| *t) != transport;
+		let seen = peer
+			.connections
+			.get(&id)
+			.map(|session| (session.transport, session.disconnects));
+		let connectivity_changed = peer.last_connected != last_connected
+			|| seen != transport.map(|transport| (transport, observation.disconnects));
 		let address_changed =
 			serving && Arc::ptr_eq(&peer.dial, &self.peer) && peer.observed_address != observation.observed_address;
 		if !connectivity_changed && !address_changed {
@@ -257,12 +312,29 @@ impl Dial {
 		if !connectivity_changed {
 			return;
 		}
+		let (was_up, connected_before) = (peer.up(), peer.last_connected.is_some());
 		peer.last_connected = last_connected;
-		if let Some(transport) = transport {
-			peer.connections.insert(id, (self.peer.clone(), transport));
-		} else {
-			peer.connections.remove(&id);
+		match transport {
+			Some(transport) => {
+				// Dropped and back between two reads, with no other session serving.
+				if seen.is_some_and(|(_, disconnects)| disconnects < observation.disconnects)
+					&& peer.connections.len() == 1
+				{
+					peer.went_down(&self.peer);
+					peer.came_up(&self.peer, true);
+				}
+				let session = Session {
+					dial: self.peer.clone(),
+					transport,
+					disconnects: observation.disconnects,
+				};
+				peer.connections.insert(id, session);
+			}
+			None => {
+				peer.connections.remove(&id);
+			}
 		}
+		peer.transition(&self.peer, was_up, connected_before);
 		state.revision += 1;
 	}
 
@@ -286,10 +358,11 @@ impl Dial {
 		if Arc::ptr_eq(&peer.dial, &self.peer) {
 			peer.observed_address = None;
 		}
-		let before = peer.connections.len();
+		let (before, was_up) = (peer.connections.len(), peer.up());
 		peer.connections
-			.retain(|&id, (dial, _)| !Arc::ptr_eq(dial, &self.peer) || !remove(id));
+			.retain(|&id, session| !Arc::ptr_eq(&session.dial, &self.peer) || !remove(id));
 		if peer.connections.len() != before {
+			peer.transition(&self.peer, was_up, true);
 			state.revision += 1;
 		}
 	}

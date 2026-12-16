@@ -431,6 +431,8 @@ struct State<S = moq_net::Session, E = Error, I = crate::client::DialInfo> {
 	last_connected: Option<kio::clock::Instant>,
 	/// Sessions replaced or disconnected, even between two polls of the monitor.
 	ended: u64,
+	/// Sessions that ended with nothing serving in their place: `ended` less the handovers.
+	disconnects: u64,
 }
 
 impl<S, E, I> Default for State<S, E, I> {
@@ -442,6 +444,7 @@ impl<S, E, I> Default for State<S, E, I> {
 			connects: 0,
 			last_connected: None,
 			ended: 0,
+			disconnects: 0,
 		}
 	}
 }
@@ -618,6 +621,7 @@ impl<S: Clone + PartialEq, E, I: Clone> State<S, E, I> {
 		match &mut self.lifecycle {
 			Lifecycle::Live(live) => {
 				self.ended += 1;
+				self.disconnects += 1;
 				self.lifecycle = Lifecycle::Offline {
 					failure: failure.or_else(|| live.migrating.take()?.failure),
 					predecessor: live.predecessor.take(),
@@ -650,7 +654,10 @@ impl<S: Clone + PartialEq, E, I: Clone> State<S, E, I> {
 	fn end(&mut self, err: Option<E>) -> bool {
 		match self.lifecycle {
 			Lifecycle::Closed(_) => return false,
-			Lifecycle::Live(_) => self.ended += 1,
+			Lifecycle::Live(_) => {
+				self.ended += 1;
+				self.disconnects += 1;
+			}
 			Lifecycle::Connecting { .. } | Lifecycle::Offline { .. } => {}
 		}
 		self.lifecycle_revision += 1;
@@ -887,6 +894,9 @@ pub struct Observation {
 	pub connects: u64,
 	/// When a session last connected, retained while offline.
 	pub last_connected: Option<kio::clock::Instant>,
+	/// How many sessions ended with nothing serving, so a drop and reconnect between two reads
+	/// still shows. A GOAWAY handover is not one.
+	pub disconnects: u64,
 	/// The current lifecycle phase and its data, distinct from cumulative statistics presence.
 	pub phase: Phase,
 }
@@ -901,6 +911,7 @@ impl Observation {
 			observed_address: None,
 			connects: 1,
 			last_connected: Some(kio::clock::now()),
+			disconnects: 0,
 			phase: Phase::Connected { transport, version },
 		}
 	}
@@ -913,6 +924,7 @@ impl Observation {
 			observed_address: None,
 			connects: 1,
 			last_connected: Some(kio::clock::now()),
+			disconnects: 1,
 			phase: Phase::Disconnected { failure: None },
 		}
 	}
@@ -960,6 +972,7 @@ impl State {
 			lifecycle_revision: self.lifecycle_revision,
 			connects: self.connects,
 			last_connected: self.last_connected,
+			disconnects: self.disconnects,
 			phase,
 		}
 	}
@@ -2455,6 +2468,22 @@ mod tests {
 		let mut config = crate::connect::Config::default();
 		config.tls.insecure = Some(true);
 		config.init(Default::default()).expect("build client")
+	}
+
+	#[test]
+	fn disconnects_count_drops_but_not_handovers() {
+		let mut state = State::<u8, (), ()>::default();
+		let now = kio::clock::now();
+		state.connected(1, (), None, now);
+		// A GOAWAY handover: the replacement serves in the same write.
+		state.connected(2, (), None, now);
+		assert_eq!(state.disconnects, 0);
+		// Dropped and back before any reader polls.
+		state.offline(None);
+		state.connected(3, (), None, now);
+		assert_eq!((state.connects, state.ended, state.disconnects), (3, 2, 1));
+		state.end(None);
+		assert_eq!(state.disconnects, 2);
 	}
 
 	#[test]
