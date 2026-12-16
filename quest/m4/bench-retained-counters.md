@@ -21,7 +21,3 @@ Guidance for the implementer, to confirm against the tree:
 - Verify each restored measure moves when it should: revert the fix it guards and confirm `retained_bytes` grows, then restore it.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [Adopt swole fast linker in moq](/quest/0.22.0/dev-loops/adopt-swole-runner.md) - the other swole bump moq waits on

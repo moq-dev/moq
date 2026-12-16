@@ -21,7 +21,7 @@ Decided 2026-11-28 (maintainer, `/quest-plan` 100x faster):
 Children in this epic cover the `moq`-specific wins and the adoption of `kixel-ai/swole`:
 
 1. JS/TS: parallel local checks and cached API reports and doc site builds shipped in [moq-dev/moq#11280](https://github.com/moq-dev/moq/pull/11280); [js-check-critical-path](/quest/0.22.0/dev-loops/js-check-critical-path.md) carries the rest
-2. [Adopt swole fast linker in moq](/quest/0.22.0/dev-loops/adopt-swole-runner.md) (waits on `kixel-ai/swole`; `swole test` and `quest.toml` polyglot caching were promoted to [swole-test-rollout](/quest/0.22.0/swole-test-rollout.md) and quest-task-cache (landed))
+2. Fast linker: settled in [moq-dev/moq#11624](https://github.com/moq-dev/moq/pull/11624) on `rust-lld`, rustc's default on `x86_64-unknown-linux-gnu` since 1.90; `mold` saved only 0.2 to 0.65 s per link against a 24 to 33 s warm `moq-net` edit-to-link loop and would split every `mbx` key, so nothing is configured. `swole test` and `quest.toml` polyglot caching were promoted to [swole-test-rollout](/quest/0.22.0/swole-test-rollout.md) and quest-task-cache (landed)
 
 Once all children merge, record a before/after table of warm incremental Rust (`moq-net`, `moq-wire`, `moq-ffi`), JS (`@moq/net`), and non-code `just check` wall and CPU times in the closing PR.
 
