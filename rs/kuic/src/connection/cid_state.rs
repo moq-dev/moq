@@ -574,3 +574,6 @@ mod tests {
 		assert!(state.active_seq.contains(&0));
 	}
 }
+
+#[cfg(test)]
+mod model;

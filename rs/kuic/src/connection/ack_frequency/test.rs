@@ -200,3 +200,55 @@ fn adaptive_max_ack_delay_bounds() {
 		);
 	}
 }
+
+/// The peer can still be using any request after the latest confirmed one, including
+/// one whose packet was declared lost or whose path disappeared.
+#[test]
+fn pto_covers_every_possible_peer_delay() {
+	let ms = Duration::from_millis;
+	let requests = [
+		(PathId(0), 1, 90),
+		(PathId(1), 1, 10),
+		(PathId(0), 2, 60),
+		(PathId(1), 2, 15),
+	];
+	for mut schedule in 0..10u32.pow(4) {
+		let mut state = AckFrequencyState::new(ms(25), ms(25));
+		for (seq, &(path, pn, d)) in requests.iter().enumerate() {
+			assert_eq!(
+				state.ack_frequency_sent(path, pn, delay(ms(d))).into_inner(),
+				seq as u64
+			);
+		}
+		let mut confirmed = None;
+		let mut lost = [false; 4];
+		for _ in 0..4 {
+			let action = (schedule % 10) as usize;
+			schedule /= 10;
+			if action >= 8 {
+				let path = PathId((action - 8) as u32);
+				state.forget_path(path);
+				for (i, r) in requests.iter().enumerate() {
+					lost[i] |= r.0 == path;
+				}
+			} else {
+				let i = action / 2;
+				let (path, pn, _) = requests[i];
+				if action.is_multiple_of(2) {
+					state.on_acked(path, pn);
+					if !lost[i] {
+						confirmed = confirmed.max(Some(i));
+					}
+				} else {
+					state.on_lost(path, pn);
+					lost[i] = true;
+				}
+			}
+			let possible = requests[confirmed.unwrap_or(0)..].iter().map(|r| r.2).max().unwrap();
+			assert!(state.max_ack_delay_for_pto() >= ms(possible));
+			if confirmed == Some(3) {
+				assert_eq!(state.max_ack_delay_for_pto(), ms(15));
+			}
+		}
+	}
+}

@@ -503,3 +503,46 @@ fn final_write_leaves_the_preemption_list_only_when_drained() {
 		}
 	}
 }
+
+#[test]
+fn lease_model_budget() {
+	use crate::model::pace::budget;
+	let session = shaping_session();
+	for connection in [2u8, 4, 8] {
+		for paused in 0..=connection / 2 {
+			for charge in 0..=connection {
+				session.inner.paused.store(paused.into(), Ordering::Release);
+				let fits = budget::fits(connection, paused, charge);
+				assert_eq!(session.inner.reserve(charge.into(), connection.into()), fits);
+				let expected = if fits { paused + charge } else { paused };
+				assert_eq!(session.inner.paused.load(Ordering::Acquire), u64::from(expected));
+			}
+		}
+		for stream in 1..=3u8 {
+			let pacing = Pacing::new(Some(ReceiveWindow::new(
+				std::num::NonZeroU64::new(connection.into()),
+				stream.into(),
+			)));
+			for slot in 0..3u8 {
+				let allowance = budget::allowance(connection, stream, slot);
+				assert_eq!(pacing.allowance(slot.into()), u64::from(allowance));
+				for current in 0..=stream {
+					let shaper = Shaper {
+						active: true,
+						stream: stream.into(),
+						allowance: allowance.into(),
+						current: current.into(),
+					};
+					for room in (0..=4u8).map(Some).chain([None]) {
+						for rest in 0..=3u8 {
+							assert_eq!(
+								shaper.window(room.map(u64::from), rest.into()),
+								budget::window(stream, current, allowance, room, rest).map(u64::from),
+							);
+						}
+					}
+				}
+			}
+		}
+	}
+}

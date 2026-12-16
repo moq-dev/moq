@@ -1697,6 +1697,11 @@ impl StreamsState {
 		self.peak_stream_receive_window = self.peak_stream_receive_window.max(window);
 	}
 
+	#[cfg(test)]
+	pub(super) fn shrink_debt(&self) -> u64 {
+		self.receive_window_shrink_debt
+	}
+
 	/// Set the receive_window, returning whether a `MAX_DATA` is due.
 	///
 	/// A shrink leaves the stuck verdict alone, since it changes neither the advertised limit nor

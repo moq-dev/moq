@@ -60,6 +60,7 @@ mod rate;
 mod realtime;
 mod rebinding;
 mod receive_ts;
+mod recovery_model;
 mod reset_stream_at;
 mod retired_cids;
 mod scream;

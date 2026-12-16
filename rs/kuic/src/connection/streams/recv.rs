@@ -634,3 +634,6 @@ mod tests {
 		);
 	}
 }
+
+#[cfg(test)]
+mod model;

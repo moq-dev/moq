@@ -875,3 +875,6 @@ impl StreamsState {
 		assert_eq!(ranked, self.ranks.len(), "ranks outlived their streams");
 	}
 }
+
+#[cfg(test)]
+mod model;

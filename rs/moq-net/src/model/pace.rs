@@ -416,3 +416,8 @@ impl Pace {
 
 #[cfg(test)]
 mod tests;
+
+// Share the finite environment with kuic's lease model without a dependency cycle.
+#[cfg(all(test, feature = "async"))]
+#[path = "../../../kuic/src/connection/streams/lease/budget.rs"]
+pub(crate) mod budget;

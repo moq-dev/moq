@@ -585,6 +585,33 @@ fn the_slowest_forgets_a_leaving_cursor_at_once() {
 	assert_eq!(pace.slowest(), None);
 }
 
+#[test]
+#[cfg(feature = "async")]
+fn lease_model_pace() {
+	// The largest shape carries eight units and admits four at a time.
+	for committed in 0..=8u8 {
+		let pace = Pace::default();
+		pace.commit(committed.into());
+		for read in 0..=committed {
+			pace.took(read.into());
+			for partial in 0..=4u8 {
+				for ahead in 1..=4u8 {
+					assert_eq!(
+						pace.ahead(partial.into(), ahead.into()),
+						budget::paced(ahead, committed, partial, read),
+					);
+					for owed in [false, true] {
+						assert_eq!(
+							pace.room(partial.into(), ahead.into(), || owed),
+							budget::room(ahead, committed + partial, read, owed).map(u64::from),
+						);
+					}
+				}
+			}
+		}
+	}
+}
+
 /// A reader boarding at the admission boundary keeps its next frame even if the
 /// writer immediately fills the entire window ahead of the fastest reader.
 #[test]

@@ -198,3 +198,6 @@ enum StreamHalf {
 	Send,
 	Recv,
 }
+
+#[cfg(test)]
+mod model;

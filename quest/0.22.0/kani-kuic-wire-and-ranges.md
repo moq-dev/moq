@@ -4,7 +4,7 @@
 
 `kuic`'s hostile-input wire codecs (`rs/kuic/src/{varint,packet,frame,transport_parameters}.rs`, plus `rs/kuic/src/token.rs`'s post-decrypt payload helpers as defense in depth), `VarInt::from_u64_unchecked` call sites, and `ArrayRangeSet` / `RangeSet` (`rs/kuic/src/range_set/`) carry bounded `#[cfg(kani)]` proofs checked by Nightly via `just rs kani kuic`, proving panic-freedom, arithmetic overflow-freedom, encode/decode roundtrip consistency, and range-set equivalence to a finite bitset reference model.
 
-Non-goals: proving `kuic` stream/loss/congestion state machines (owned by [quic-and-congestion](/quest/0.22.0/formal-invariants/quic-and-congestion.md) / [moq-dev/moq#11620](https://github.com/moq-dev/moq/pull/11620)), proving `rustls`/AEAD crypto primitives (owned upstream in `kixel-ai/rind`), or adding standalone `.tla` specs.
+Non-goals: proving `kuic` stream/loss/congestion state machines (owned by [moq-dev/moq#11620](https://github.com/moq-dev/moq/pull/11620)), proving `rustls`/AEAD crypto primitives (owned upstream in `kixel-ai/rind`), or adding standalone `.tla` specs.
 
 ## Plan
 
@@ -30,5 +30,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Prove implicit invariants in kuic and kongest, and retire ReceiveCredit.tla](/quest/0.22.0/formal-invariants/quic-and-congestion.md) - covers `kuic` stream/recovery/lease state machines and `kongest` arithmetic
+- [Prove implicit invariants in kuic and kongest, and retire ReceiveCredit.tla](https://github.com/moq-dev/moq/pull/11620) - covers `kuic` stream/recovery/lease state machines and `kongest` arithmetic
 - [Prove Linux cmsg bounds and termination in kuic-sock and moq-uring with Kani](/quest/0.22.0/kani-kuic-sock-cmsg.md) - sibling Kani proof on the UDP control-message boundary

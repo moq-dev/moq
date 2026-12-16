@@ -33,5 +33,11 @@ kio = { path = "../kio", features = ["runtime"] }
 stats_alloc = "0.1.10"
 workspace-hack = { path = "../workspace-hack" }
 
-[lints]
-workspace = true
+# Kani builds the same sources as the transport. Keep the workspace's clippy lints.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(verus_keep_ghost)"] }
+
+[lints.clippy]
+allow_attributes_without_reason = "warn"
+await_holding_lock = "deny"
+await_holding_invalid_type = "deny"

@@ -65,6 +65,14 @@ impl Jitter {
 	#[inline]
 	pub(crate) fn probe_after(self, interval: Duration) -> Duration {
 		let nanos = u64::try_from(interval.as_nanos()).unwrap_or(u64::MAX);
-		Duration::from_nanos(nanos - (nanos >> Self::SHIFT) * self.0)
+		Duration::from_nanos(self.probe_nanos(nanos))
+	}
+
+	#[inline]
+	fn probe_nanos(self, nanos: u64) -> u64 {
+		nanos - (nanos >> Self::SHIFT) * self.0
 	}
 }
+
+#[cfg(kani)]
+mod proofs;

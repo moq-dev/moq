@@ -965,7 +965,7 @@ impl Bbr3 {
             self.extra_acked_interval_start = Some(now);
             expected_delivered = 0;
         }
-        self.extra_acked_delivered += newly_acked;
+        self.extra_acked_delivered = self.extra_acked_delivered.saturating_add(newly_acked);
 
         let mut extra = self
             .extra_acked_delivered
@@ -1594,9 +1594,9 @@ impl Bbr3 {
     fn set_cwnd(&mut self, newly_acked: u64) {
         self.update_max_inflight();
         if self.full_bw_reached {
-            self.cwnd = Ord::min(self.cwnd + newly_acked, self.max_inflight);
+            self.cwnd = Ord::min(self.cwnd.saturating_add(newly_acked), self.max_inflight);
         } else if self.growing_window() {
-            self.cwnd += newly_acked;
+            self.cwnd = self.cwnd.saturating_add(newly_acked);
         }
         self.cwnd = Ord::max(self.cwnd, self.min_pipe_cwnd);
         self.bound_cwnd_for_probe_rtt();
@@ -1610,7 +1610,7 @@ impl Bbr3 {
     /// BBR.bw * BBR.min_rtt for `target_inflight`.
     fn update_max_inflight(&mut self) {
         let mut inflight_cap = self.bdp_multiple(self.bw, self.cwnd_gain);
-        inflight_cap += self.extra_acked;
+        inflight_cap = inflight_cap.saturating_add(self.extra_acked);
         self.max_inflight = self.quantization_budget(inflight_cap);
     }
 
@@ -1620,7 +1620,7 @@ impl Bbr3 {
         let mut inflight_cap = Ord::max(inflight_cap, self.offload_budget);
         inflight_cap = Ord::max(inflight_cap, self.min_pipe_cwnd);
         if self.state == BbrState::ProbeBw(ProbeBwSubstate::Up) {
-            inflight_cap += 2 * self.smss;
+            inflight_cap = inflight_cap.saturating_add(2 * self.smss);
         }
         inflight_cap
     }
@@ -1712,7 +1712,9 @@ impl Bbr3 {
             self.init_pacing_rate_from_rtt();
         }
         let rate = gain * self.bw * (100.0 - self.pacing_margin_percent) / 100.0;
-        if self.full_bw_reached || rate > self.pacing_rate {
+        // CE on an ACK-only packet can end Startup before the first delivery sample.
+        // Keep the initial rate until bandwidth can set the pace.
+        if (self.full_bw_reached && self.bw > 0.0) || rate > self.pacing_rate {
             self.pacing_rate = rate;
         }
     }
@@ -9281,3 +9283,6 @@ mod test {
         );
     }
 }
+
+#[cfg(kani)]
+mod proofs;

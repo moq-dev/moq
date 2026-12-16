@@ -341,8 +341,8 @@ jobs:
       fail-fast: false
       matrix:
         # The largest model gets a runner of its own, as do the warm model
-        # (its configs take about an hour together), the credit models
-        # (about 35 minutes), and the four large subscribe configs over two legs
+        # (its configs take about an hour together) and the four large
+        # subscribe configs over two legs
         # (about 100 minutes each here, past one leg's limit together;
         # SubscribeDedupThree's estimate is scaled from a local run); the
         # `rest` leg takes every other config, so a new one is checked without
@@ -355,9 +355,7 @@ jobs:
           - name: warm
             paths: rs/moq-net/verify/warm
           - name: rest
-            paths: ":!rs/moq-net/verify/resume :!rs/moq-net/verify/warm :!rs/moq-net/verify/credit :!rs/moq-net/verify/subscribe/SubscribeAccounting.cfg :!rs/moq-net/verify/subscribe/SubscribeAccountingPlainReset.cfg :!rs/moq-net/verify/subscribe/SubscribeDedup.cfg :!rs/moq-net/verify/subscribe/SubscribeDedupThree.cfg"
-          - name: credit
-            paths: rs/moq-net/verify/credit
+            paths: ":!rs/moq-net/verify/resume :!rs/moq-net/verify/warm :!rs/moq-net/verify/subscribe/SubscribeAccounting.cfg :!rs/moq-net/verify/subscribe/SubscribeAccountingPlainReset.cfg :!rs/moq-net/verify/subscribe/SubscribeDedup.cfg :!rs/moq-net/verify/subscribe/SubscribeDedupThree.cfg"
           - name: subscribe
             paths: rs/moq-net/verify/subscribe/SubscribeAccounting.cfg rs/moq-net/verify/subscribe/SubscribeAccountingPlainReset.cfg rs/moq-net/verify/subscribe/SubscribeDedup.cfg
           - name: subscribe dedup three

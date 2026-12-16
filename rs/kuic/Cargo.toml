@@ -68,6 +68,7 @@ cpu-time = "1.0.0"
 hex-literal = "1"
 # The tests and benches read time through the runtime, as the drivers do.
 kio = { path = "../kio", features = ["runtime", "sim"] }
+kla = { workspace = true }
 # The candidate controllers and BBR3's delay bound the simulated comparisons run.
 kongest = { path = "../kongest", features = ["lab"] }
 # The probe hooks GoogCC overrides, so the comparisons run it as it probes, the quiesce the
@@ -142,5 +143,11 @@ name = "dos"
 harness = false
 required-features = ["_fuzz"]
 
-[lints]
-workspace = true
+# Kani builds the same sources as the transport. Keep the workspace's clippy lints.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[lints.clippy]
+allow_attributes_without_reason = "warn"
+await_holding_lock = "deny"
+await_holding_invalid_type = "deny"

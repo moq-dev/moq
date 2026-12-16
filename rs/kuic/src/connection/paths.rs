@@ -226,17 +226,6 @@ impl PathData {
 		room < u64::from(self.current_mtu())
 	}
 
-	/// Account for transmission of `packet` with number `pn` in `space`
-	pub(super) fn sent(&mut self, pn: u64, packet: SentPacket, space: &mut NumberSpace) {
-		self.in_flight.insert(&packet);
-		if self.first_packet.is_none() {
-			self.first_packet = Some(pn);
-		}
-		if let Some(forgotten) = space.sent_packets.insert(pn, packet) {
-			self.remove_in_flight(&forgotten);
-		}
-	}
-
 	/// Remove `packet` with number `pn` from this path's congestion control counters, or return
 	/// `false` if `pn` was sent before this path was established.
 	pub(super) fn remove_in_flight(&mut self, packet: &SentPacket) -> bool {
@@ -493,6 +482,17 @@ impl<R: Route> Path<R> {
 		match self.prev.as_deref_mut() {
 			Some((_, prev)) if prev.generation() == generation => prev,
 			_ => &mut self.data,
+		}
+	}
+
+	/// Account for a transmission, including the padded ACK it may displace.
+	/// The packet space survives a migration, so the displaced packet may still
+	/// count against the previous address.
+	pub(super) fn sent(&mut self, space: SpaceId, pn: u64, packet: SentPacket) {
+		self.data.in_flight.insert(&packet);
+		self.data.first_packet.get_or_insert(pn);
+		if let Some(forgotten) = self.spaces[space].sent_packets.insert(pn, packet) {
+			self.remove_in_flight(&forgotten);
 		}
 	}
 
@@ -1230,3 +1230,9 @@ mod tests {
 		assert_eq!(answered, 16);
 	}
 }
+
+#[cfg(test)]
+mod model;
+
+#[cfg(kani)]
+mod proofs;

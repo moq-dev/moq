@@ -151,6 +151,7 @@ Changes on top of the upstream commit, besides the renames:
 - **MTU search stays above its confirmed size**: once a probe size is lost three times, the search probes only sizes between the largest acknowledged one and the lost one, and ends when none remain (or, as before, when the next step is under `minimum_change`). quinn's search with an `mtu::Config::minimum_change` of 1 or 2 re-probes the size it already confirmed, and with 1, losing that, probes and can adopt one below it, under the `min_mtu` floor. Not offered upstream yet.
 - **Routes** (`connection/route.rs`, `connection/forward.rs`): quinn's `Connection` is `Conn<R: Route>`, compiled once per route, behind a public `Connection` that holds one and forwards each public method to it. `Datagrams` borrows the connection's fields rather than the connection, so no public handle names a route. A ported fix applies to `impl<R: Route> Conn<R>` as it would to quinn's `impl Connection`, except where both routes share one body out of line: loss detection is `connection::detect_lost_packets` over a `LossContext`, the ACK's walk of the sent history `NumberSpace::newly_acked`, the spurious-loss undo `paths::spurious_loss`, and a DATAGRAM's receipt `DatagramState::received`. A new public method also needs its forward in `forward.rs`, with its documentation there. See [Routes](#routes).
 - **Packet-number spaces on the path** (`connection/spaces.rs`): quinn's `PacketSpace` is split in two. What an encryption level keeps whatever path its packets take (keys, CRYPTO, pending frames, packets sent in the key phase) stays in `Conn::spaces`; packet numbers, ACKs, sent and lost packets, ECN counts, and probes move to each path's `NumberSpace` (`Path::spaces`, kept as the route's `Route::Spaces`), as RFC 10069 numbers each path's packets apart. A ported fix touching `self.spaces[space]` has to find which half each field went to, and the path it belongs to.
+- **Padded ACKs across a migration**: when a full ACK history forgets a padded ACK, `Path::sent` removes its bytes from the address that sent it, including the previous address while its replacement validates. Removing it only from the current address left the old one charged if validation failed.
 - **Loss detection across a migration** ([moq-dev/moq#11210](https://github.com/moq-dev/moq/issues/11210)): `migrate` sets the loss detection timer again for the new 4-tuple, which stops the one armed for the old 4-tuple's packets until a send on the new one arms it, and a PTO with nothing in flight probes a handshake space only before the peer completed address validation, and only one the path still holds. The inherited code kept the stale timer, whose PTO then fired with nothing in flight past a `debug_assert!`, and the many-path route, which drops the handshake spaces, would have indexed one. Not offered upstream yet.
 - **An unoffered DATAGRAM is refused first**: a DATAGRAM frame when `datagram.receive_buffer` is unset closes the connection with `PROTOCOL_VIOLATION` (RFC 9221 section 3) before the receive rate cap is asked, which, once spent, dropped it as if lost.
 - **ECN counts only for protected packets** (RFC 9000 section 13.4.1): a Retry or Version Negotiation packet, which carries no packet number and could come from anyone, neither counts toward a packet number space's ECN counts nor turns on ECN feedback. The inherited code counted its IP codepoint in the Initial space, which the many-path route no longer holds once the handshake ends. Not offered upstream yet.
@@ -169,6 +170,19 @@ Changes on top of the upstream commit, besides the renames:
 - **Handshake messages stay in their space** (RFC 9001 section 4.1.3): `crypto::Session::read_handshake` takes the packet number space its CRYPTO data arrived in and feeds rustls through `read_hs_in_space`, so a TLS message split across spaces closes the connection with TLS's `unexpected_message` alert instead of being reassembled.
 
 Recheck the BBR3 changes when porting quinn#2481 updates, or if it merges, and the BBR3 reference heads above at each sync.
+
+### Invariant checks
+
+`just rs test -p kuic --lib` runs the small `kla` graphs, including the receive-credit guards, reassembly and reliable resets, selective ACK and loss, path migration, and recovery after a finite outage. Each graph checks a reachable witness. Recovery connects two seeded endpoints and drops up to three flights before allowing delivery.
+
+The receive-credit graph in [lease/model.rs](src/connection/streams/lease/model.rs) drives kuic on compact snapshots. Each stream carries one group. Bytes arrive in order with FIN on the last byte, grants can race a lease handback, and a reader releases credit at segment seals. The graph checks conservation, paused credit, shrinking the connection window, eviction order and termination under weak fairness per stream. A reader that repeatedly drops and renews interest can prevent termination, so `reopen` checks safety and absence of deadlock. The moq-net tests `lease_model_pace` and `lease_model_budget` compare the finite environment with the real pacing and reservation code.
+
+`just rs quic-sim` runs the six larger graphs in release mode with assertions and overflow checks. To run only these graphs in the development shell:
+
+```sh
+CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true \
+  just rs test --release -p kuic --lib --run-ignored only -E 'test(/^connection::streams::lease::model::/)'
+```
 
 ### Routes
 
