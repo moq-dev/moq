@@ -18,6 +18,7 @@ pub struct Writer<S: crate::transport::poll::SendStream, V> {
 	/// How much of `buffer` has already hit the stream.
 	flushed: usize,
 	version: V,
+	pub(super) log: crate::transport::boxed::ControlLog,
 	stats: crate::stats::Session,
 	/// Bytes the stream took through this writer.
 	written: u64,
@@ -33,6 +34,7 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 			buffer: Default::default(),
 			flushed: 0,
 			version,
+			log: Default::default(),
 			stats: Default::default(),
 			written: 0,
 			billing: None,
@@ -174,7 +176,7 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 		let n = result.map_err(|err| {
 			self.buffer.clear();
 			self.flushed = 0;
-			self.version.transport_error(err)
+			self.version.transport_error_with(err, |err| self.log.report(err))
 		})?;
 		let prefix = n.min(self.buffer.len() - self.flushed);
 		self.flushed += prefix;
@@ -225,7 +227,7 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 			}
 		}
 		let written = ready!(self.stream.as_mut().unwrap().poll_write_buf(waiter, buf))
-			.map_err(|err| self.version.transport_error(err))?;
+			.map_err(|err| self.version.transport_error_with(err, |err| self.log.report(err)))?;
 		self.written += written as u64;
 		self.ask();
 		Poll::Ready(Ok(written))
@@ -262,7 +264,7 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 			.as_mut()
 			.unwrap()
 			.finish()
-			.map_err(|err| self.version.transport_error(err))
+			.map_err(|err| self.version.transport_error_with(err, |err| self.log.report(err)))
 	}
 
 	/// Abort the stream with the given error.
@@ -314,9 +316,12 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 		let version = self.version.clone();
 		let mut stream = self.stream.take();
 		if let Some(stream) = &mut stream {
-			stream.finish().map_err(|err| version.transport_error(err))?;
+			stream
+				.finish()
+				.map_err(|err| version.transport_error_with(err, |err| self.log.report(err)))?;
 		}
 		Ok(Closing {
+			log: std::mem::take(&mut self.log),
 			stream,
 			version,
 			written: self.written,
@@ -330,7 +335,7 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 		self.poll_settle(waiter);
 		let closed = ready!(self.stream.as_mut().unwrap().poll_closed(waiter));
 		self.settle();
-		Poll::Ready(closed.map_err(|err| self.version.transport_error(err)))
+		Poll::Ready(closed.map_err(|err| self.version.transport_error_with(err, |err| self.log.report(err))))
 	}
 
 	/// Poll-friendly [`Self::close`] for a finished writer: once the peer acknowledges
@@ -372,6 +377,7 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 			buffer: std::mem::take(&mut self.buffer),
 			flushed: self.flushed,
 			version,
+			log: std::mem::take(&mut self.log),
 			stats: self.stats.clone(),
 			written: self.written,
 			billing: self.billing.take(),
@@ -545,6 +551,7 @@ impl<O> Billing<O> {
 ///
 /// Dropping it never resets the stream, so what was written still arrives.
 pub struct Closing<S: crate::transport::poll::SendStream, V> {
+	log: crate::transport::boxed::ControlLog,
 	stream: Option<S>,
 	version: V,
 	written: u64,
@@ -562,7 +569,7 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Closing<S, V> {
 		}
 		let closed = ready!(stream.poll_closed(waiter));
 		self.settle();
-		Poll::Ready(closed.map_err(|err| self.version.transport_error(err)))
+		Poll::Ready(closed.map_err(|err| self.version.transport_error_with(err, |err| self.log.report(err))))
 	}
 }
 

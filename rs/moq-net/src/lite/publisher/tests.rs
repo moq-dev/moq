@@ -306,6 +306,54 @@ fn probe_server(
 	ProbeServe::new(publisher.shared.clone(), publisher.runtime.clone(), stream)
 }
 
+async fn probe_control(transport: Transport) -> Control {
+	let version = Version::Lite07;
+	let stream = Stream::open(&transport, version)
+		.await
+		.unwrap()
+		.with_log(transport.control_log());
+	let estimate = kio::Producer::default();
+	let probe = probe_server(transport, stream, version, &estimate);
+	Control {
+		shared: probe.shared.clone(),
+		runtime: crate::clock::sim(),
+		state: ControlState::Probe(probe),
+	}
+}
+
+#[kio::test]
+async fn probe_cancel_propagates_without_warning() {
+	let session = ScriptedSession::new(Vec::new());
+	session.close(Close::ResetStream(StreamError::Cancel.to_code()));
+	let transport = Transport::new(session);
+	let mut serving = probe_control(transport.clone()).await;
+	let mut control = probe_control(transport).await;
+	let warnings = crate::test_tracing::capture(tracing::Level::WARN, || {
+		let waiter = kio::Waiter::noop();
+		let Poll::Ready(Err(err)) = serving.poll_serve(&waiter) else {
+			panic!("reset did not propagate")
+		};
+		assert_eq!(err.stream(), Some(&StreamError::Cancel));
+		assert!(kio::Task::poll(&mut control, &waiter).is_ready());
+	});
+	assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[kio::test]
+async fn probe_fault_warns_only_on_a_live_session() {
+	let transport = Transport::new(lite::test_transport::DeadStreamSession::bis(0).unmapped());
+	let mut live = probe_control(transport.clone()).await;
+	let mut closing = probe_control(transport.clone()).await;
+	let warnings = |control: &mut Control| {
+		crate::test_tracing::capture(tracing::Level::WARN, || {
+			assert!(kio::Task::poll(control, &kio::Waiter::noop()).is_ready());
+		})
+	};
+	assert_eq!(warnings(&mut live).len(), 1);
+	crate::transport::poll::Session::close(&transport, SessionError::Cancel.to_code(), "");
+	assert!(warnings(&mut closing).is_empty());
+}
+
 /// A subscriber that drops its PROBE stream and opens another can see the new
 /// stream's target land before the old stream's buffered targets and end, in any
 /// order: once the old stream ends, the new stream's target stands.

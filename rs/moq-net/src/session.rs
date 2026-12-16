@@ -991,7 +991,13 @@ impl Supervisor {
 			Poll::Ready(err) => match err.close_kind() {
 				// The transport only knows this side closed it, so the reason is ours.
 				crate::transport::CloseKind::Closed if err.session_error().is_none() => None,
-				_ => return Poll::Ready(self.version.transport_error(err)),
+				_ => {
+					return Poll::Ready(self.version.transport_error_with(err, |err| {
+						if self.version.is_lite() && !self.session.closing().is_local() {
+							tracing::warn!(%err, "session transport error");
+						}
+					}));
+				}
 			},
 			// A peer that is gone may never let a transport confirm a close, so a close this
 			// side sent, by a handle or the protocol, ends the session after three round trips

@@ -664,6 +664,13 @@ struct PresentToken {
 	state: PresentState,
 }
 
+#[cfg_attr(
+	target_pointer_width = "64",
+	expect(
+		clippy::large_enum_variant,
+		reason = "each active token holds its AUTH stream for the grant's lifetime, so boxing would add an allocation per presentation"
+	)
+)]
 enum PresentState {
 	Open {
 		token: bytes::Bytes,

@@ -2672,7 +2672,7 @@ impl ProbeStream {
 			if self.subscriber.draining.going_away.is_set() {
 				return Poll::Ready(Ok(()));
 			}
-			Stream::poll_open(&self.session, &mut self.open, self.subscriber.version, waiter)
+			Stream::poll_open_with_log(&self.session, &mut self.open, self.subscriber.version, waiter, self.session.control_log())
 		})?
 		.with_stats(self.subscriber.origin.stats());
 		stream.writer.buffer(&lite::ControlType::Probe)?;

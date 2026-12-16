@@ -368,7 +368,9 @@ impl Publisher {
 		while budget.poll_yield(waiter).is_ready() {
 			match Stream::poll_accept(&self.accept, self.shared.version, waiter) {
 				Poll::Ready(Ok(stream)) => {
-					let stream = stream.with_stats(self.shared.origin.stats());
+					let stream = stream
+						.with_log(self.accept.control_log())
+						.with_stats(self.shared.origin.stats());
 					self.children.push(Control {
 						shared: self.shared.clone(),
 						runtime: self.runtime.clone(),
