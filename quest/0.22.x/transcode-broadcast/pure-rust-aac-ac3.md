@@ -10,7 +10,7 @@ Non-goals: removing native AudioToolbox or Media Foundation backends on Apple/Wi
 
 Decided 2026-12-09 (maintainer, `/quest-import` of [moq-dev/moq#11172](https://github.com/moq-dev/moq/issues/11172), superseding the 2026-12-07 `kodecs-aac`/`kodecs-ac3` wait after `moq-dev/kodecs#222` and `#223` were closed):
 - ✅ Evaluate pure-Rust `rusty_aac` (Apache-2.0, MSRV 1.85, zero runtime deps, from `Remade-With-Rust/remade_ffmpeg_rs`) and `oxideav-ac3` (`0.0.12`, MSRV `1.95.0`) instead of waiting on `kodecs-aac`/`kodecs-ac3` (rejected: keeping this quest deadlocked on closed `kodecs#222`/`#223`).
-- ✅ Pull [rust-1-96-msrv](/quest/0.22.x/rust-1-96-msrv.md) forward from `m4` into `0.22.x` as a `Required` prerequisite so `oxideav-ac3 0.0.12`'s `1.95.0` MSRV (verified on crates.io, correcting the issue's `1.80` claim) is satisfied cleanly without per-crate library MSRV overrides (rejected: splitting AAC and AC-3 across separate quests; dropping `oxideav-ac3` on MSRV).
+- ✅ Pull rust-1-96-msrv forward from `m4` into `0.22.x` as a `Required` prerequisite so `oxideav-ac3 0.0.12`'s `1.95.0` MSRV (verified on crates.io, correcting the issue's `1.80` claim) is satisfied cleanly without per-crate library MSRV overrides (rejected: splitting AAC and AC-3 across separate quests; dropping `oxideav-ac3` on MSRV).
 
 Steps:
 1. **Audit both crates before wiring them in**:
@@ -25,11 +25,6 @@ Steps:
    - Add audio quality, framing, multichannel layout, and malformed-input tests in `rs/moq-audio` and `rs/moq-transcode`.
 
 Public API: additive codec availability on Linux (no breaking signatures). Wire: none.
-
-## Required
-
-- [Raise workspace MSRV to Rust 1.96 and adopt useful 1.92 to 1.96 features](/quest/0.22.x/rust-1-96-msrv.md) - `oxideav-ac3 0.0.12` declares `rust-version = "1.95.0"`
-- [JIT audio transcoding in moq-transcode (AAC to Opus and Windows AAC)](/quest/0.22.x/transcode-broadcast/audio-rungs.md) - provides the audio rung pipeline in `moq-transcode`
 
 ## Closes
 

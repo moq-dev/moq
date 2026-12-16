@@ -8,7 +8,8 @@ import type { Reference } from "./index";
  * Hash every file `generate` reads for `reference` plus each `extra` file or directory, such as
  * the generator and the lockfile, by path relative to `root`, so a checkout anywhere gets the same key.
  */
-export function fingerprint({ root, packages }: Pick<Reference, "root" | "packages">, extra: string[]): string {
+export function fingerprints({ root, packages }: Pick<Reference, "root" | "packages">, extra: string[]) {
+	const keys = new Map<string, string>();
 	root = realpathSync(root);
 	const paths = new Set<string>();
 
@@ -34,7 +35,12 @@ export function fingerprint({ root, packages }: Pick<Reference, "root" | "packag
 			throw new Error(ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n"));
 		},
 	};
-	for (const dir of packages) {
+	for (const path of extra) walk(path, paths);
+	const common = digest(root, paths);
+
+	for (const path of packages) {
+		const dir = realpathSync(path);
+		paths.clear();
 		// TypeDoc reads each package's manifest and its own option files, which TypeScript never opens.
 		for (const name of readdirSync(dir)) {
 			if (/^(package\.json|tsdoc\.json|typedoc\..+)$/.test(name)) paths.add(join(dir, name));
@@ -42,9 +48,17 @@ export function fingerprint({ root, packages }: Pick<Reference, "root" | "packag
 		const config = ts.getParsedCommandLineOfConfigFile(join(dir, "tsconfig.json"), undefined, configHost);
 		if (!config) throw new Error(`${dir}/tsconfig.json: unreadable`);
 		ts.createProgram({ rootNames: config.fileNames, options: config.options, host });
+		const key = createHash("sha256")
+			.update(common)
+			.update(relative(root, dir))
+			.update(digest(root, paths))
+			.digest("hex");
+		keys.set(dir, key);
 	}
-	for (const path of extra) walk(path, paths);
+	return keys;
+}
 
+function digest(root: string, paths: Set<string>) {
 	const files = new Map<string, string>();
 	for (const path of paths) {
 		const real = resolved(path);

@@ -150,7 +150,7 @@ export const METRICS = {
 		clock: "viewer",
 		aggregations: ["max"],
 		description:
-			"The longest audio took to return after a disturbance: from the ring stalling, or audio more than one codec frame off the median lag of the 5 s before, to audio back within a frame of it.",
+			"The longest stall or excursion until audio plays within one codec frame of its preceding 5 s median lag or within half a stretch hop (5 ms) of the shared clock.",
 	},
 	target_ms: {
 		unit: "ms",
@@ -601,7 +601,7 @@ export type Void = {
 /** Everything one row produced: the graded numbers and what makes them trustworthy. */
 export type Summary = {
 	/** Bumped when a metric's meaning changes, not when one is added. */
-	version: 1;
+	version: 2;
 	row: Row;
 	/** Graded window, after the warmup. */
 	windowMs: Ms;

@@ -37,8 +37,6 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    # The quest CLI, which also serves the quest guide and skills the stubs in
-    # .claude/skills call. Bump the rev to upgrade them.
     quest = {
       url = "github:kixel-ai/quest";
       inputs.flake-utils.follows = "flake-utils";
@@ -62,6 +60,7 @@
       flake-utils,
       rust-overlay,
       quest,
+      swole,
       ...
     }:
     let
@@ -87,13 +86,9 @@
           overlays = [ (import rust-overlay) ];
         };
 
-        # Pinned build toolchain (not latest stable) so `nix develop` and CI
-        # compile against a fixed rustc and the relay's MSRV can't creep up
-        # unnoticed. The floor is 1.98, not the 1.95 relay MSRV: earlier rustc
-        # strips Mach-O debuginfo with an llvm-objcopy that leaves the LINKEDIT
-        # string pool 4-byte aligned, which macOS 27's dyld refuses to load, so
-        # release-profile proc macros and cdylibs are a coin flip there. The
-        # crates still declare their own lower floors (Cargo.toml rust-version).
+        # Keep the dev shell and CI on the rust-toolchain.toml pin. The
+        # workspace MSRV is 1.96, but macOS release builds need at least 1.98
+        # for dyld to load stripped proc macros and cdylibs reliably.
         rust-stable = pkgs.rust-bin.stable."1.98.1".minimal;
         rust-toolchain = rust-stable.override {
           # `minimal` rather than `default`, which adds 740 MB of offline HTML
@@ -185,6 +180,7 @@
             cargo-semver-checks
             cargo-deny
             cargo-bloat
+            cargo-fuzz
             # The workspace-hack that gives every build one feature set per dependency.
             cargo-hakari
             # The generated per-crate Nix plan is formatted before release.
@@ -326,7 +322,7 @@
           ]
           # Apple's formatter, so `just swift check` checks formatting off macOS
           # too; the x86_64-linux merge queue is what enforces it. Elsewhere the
-          # check skips: nixpkgs marks the Swift compiler broken on aarch64-linux,
+          # check skips: the formatter is not provisioned on aarch64-linux,
           # and cache.nixos.org stopped carrying a Darwin swift-format, so a Mac
           # would compile the whole Swift toolchain for one formatter; macOS uses
           # Xcode's instead (sh/swift/format.sh).
@@ -470,7 +466,7 @@
             env ? { },
           }:
           pkgs.mkShell {
-            packages = baseDeps ++ [ quest-cli ] ++ packages;
+            packages = baseDeps ++ packages;
 
             # jemalloc's configure uses -O0 test builds, which conflict with
             # Nix's _FORTIFY_SOURCE hardening (requires -O).
@@ -492,10 +488,6 @@
               if [ -x "$shim" ]; then
                 export PATH="$(dirname "$shim"):$PATH"
               fi
-            ''
-            + ''
-              # Skills invoke quest directly, so keep it ahead of host installs.
-              export PATH="${quest-cli}/bin:$PATH"
             ''
             # Names the checkout this shell was entered for, so `quest test` runs
             # quest.toml's tasks here instead of entering the shell again; quest
@@ -526,12 +518,8 @@
                   # Without it, stdenv links every binary with an RPATH to
                   # `<checkout>/outputs/out/lib`, which never exists, so the same
                   # code built in two checkouts differs by its path and counts
-                  # different instructions (quest/0.22.0/repeatable-instruction-counts.md).
+                  # different instructions (bench/README.md, Instruction counts).
                   NIX_NO_SELF_RPATH = "1";
-
-                  # Local launchers need the exact build without evaluating the flake again.
-                  # QUEST_* belongs to quest itself.
-                  DEV_SHELL_QUEST = "${quest-cli}/bin/quest";
                 }
                 // env
                 // pkgs.lib.optionalAttrs full {
@@ -626,6 +614,10 @@
         legacyPackages = {
           inherit (pkgs) gst_all_1;
 
+          # Run the pinned benchmark tool through this flake so Nix uses
+          # our substituters. --inputs-from alone only resolves the pin.
+          swole = swole.packages.${system}.default;
+
           # `nix develop .#android -c just rs android` cross-compiles and lints the
           # Android backends locally, as android.yml does on its runner's NDK. Its
           # own nixpkgs instance accepts the Android SDK license and the NDK's
@@ -673,6 +665,10 @@
               env.ANDROID_NDK_HOME = "${ndk}/libexec/android-sdk/ndk/${ndkVersion}";
             }
           );
+
+          # Only the Swift interop client needs the compiler on Linux.
+          # Avoid downloading it for every default or FFI shell.
+          interop-swift = pkgs.swift.out;
 
           # Nightly conformance needs both pinned Moxygen endpoints. Keep this
           # C++ dependency build out of the default shell and flake checks.

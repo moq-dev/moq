@@ -106,9 +106,7 @@ pub(super) async fn load<S: ObjectStore>(store: &Store<S>, dvr: bool) -> Result<
 		}
 		for (name, mut records) in by_track {
 			records.sort();
-			let next_skip = records
-				.last()
-				.map_or(Ok(0), |(seq, _)| seq.checked_add(1).ok_or(Error::Overflow))?;
+			let next_skip = next_skip(&records)?;
 			match tracks.get_mut(&name) {
 				Some(Resumed::Held(track)) => {
 					track.next_skip = next_skip;
@@ -140,6 +138,25 @@ pub(super) async fn load<S: ObjectStore>(store: &Store<S>, dvr: bool) -> Result<
 	}
 
 	Ok(Some(tracks))
+}
+
+pub(super) fn next_skip(records: &[(u64, Path)]) -> Result<u64> {
+	records
+		.last()
+		.map_or(Ok(0), |(seq, _)| seq.checked_add(1).ok_or(Error::Overflow))
+}
+
+/// Without metadata even an undecodable stale end must not prevent recovery
+/// of an otherwise empty track.
+pub(super) fn expired(info_path: Path, media: bool, stored_end: bool) -> Resumed {
+	if media {
+		Resumed::Expired(info_path)
+	} else {
+		Resumed::Gone {
+			stored_end,
+			next_skip: 0,
+		}
+	}
 }
 
 async fn load_track<S: ObjectStore>(store: &Store<S>, dir: &Path) -> Result<Resumed> {
@@ -175,13 +192,7 @@ async fn load_track<S: ObjectStore>(store: &Store<S>, dir: &Path) -> Result<Resu
 		}
 	}
 	let Some((info, info_bytes)) = info else {
-		return Ok(match objects.is_empty() {
-			true => Resumed::Gone {
-				stored_end: end_path.is_some(),
-				next_skip: 0,
-			},
-			false => Resumed::Expired(info_path),
-		});
+		return Ok(expired(info_path, !objects.is_empty(), end_path.is_some()));
 	};
 	let timed = info.timescale.is_some();
 	let end = match end_path {

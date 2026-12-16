@@ -107,7 +107,11 @@ async fn spawn_server(
 	let (trigger, shutdown) = moq_relay::shutdown::Observer::new(window);
 	let server = net.server(moq.server_config(), shutdown.admission().clone())?;
 	let certificates = server.certificates();
-	let cluster = attach_lan(cluster.clone(), moq, &server)?;
+	let mut cluster = attach_lan(cluster.clone(), moq, &server)?;
+	// Cluster dials leave from the listening socket, the address peers reach this process at.
+	if let Some(dialer) = server.dialer() {
+		cluster = cluster.with_dialer(dialer);
+	}
 	// The auth server or public grant a `--listen` endpoint admits through. A
 	// LAN-mesh listener with neither admits its peers alone; any other config
 	// `init` refuses stops startup.
@@ -667,9 +671,7 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 
 /// Start each stage's endpoint on the attached Origin, returning the stdin/capture pipelines.
 ///
-/// Those run on this thread instead of the JoinSet: the platform capture stream is not Send,
-/// so their futures cannot be spawned. Synchronous so its temporaries never sit in the poll
-/// frame the pipelines run under.
+/// Keep setup synchronous so its temporaries stay out of the poll frames of the pipelines.
 fn spawn_stages(
 	moq: &MoqSide,
 	stages: Vec<Command>,
@@ -776,7 +778,7 @@ async fn detach(
 	cluster.close().await;
 }
 
-/// Run the non-Send pipelines on `local`, reporting each into `tasks`.
+/// Run the pipelines on `local`, reporting each into `tasks`.
 ///
 /// The report is what makes a local pipeline end the process on the same terms as a
 /// spawned stage: it returns on stdin EOF, and a panic surfaces as an error instead
@@ -881,13 +883,11 @@ fn spawn_import(
 				}
 			}
 			ImportSource::Srt(srt) => {
-				let program = srt.program();
-				let srt = srt.endpoint;
-				if let Some(addr) = srt.listen {
+				if let Some(addr) = srt.endpoint.listen {
 					let name = require_broadcast(name, "import srt --listen")?;
-					tasks.spawn(srt::listen_import(target(name), addr, srt.latency.into(), program));
-				} else if let Some(url) = srt.connect {
-					tasks.spawn(srt::connect_import(target(name), url, srt.latency.into(), program));
+					tasks.spawn(srt::listen_import(target(name), addr, srt));
+				} else if let Some(url) = srt.endpoint.connect.clone() {
+					tasks.spawn(srt::connect_import(target(name), url, srt));
 				}
 			}
 			ImportSource::Rtsp(rtsp) => {
@@ -989,6 +989,7 @@ fn spawn_export(
 			stitch: container.stitch,
 			fragment_duration: container.fragment_duration,
 			mux_rate: container.mux_rate,
+			tracks: container.tracks,
 			passthrough: container.passthrough,
 			rtp: container.rtp.map(|rtp| crate::subscribe::RtpArgs {
 				ssrc: Some(rtp.ssrc.unwrap_or(ssrc)),

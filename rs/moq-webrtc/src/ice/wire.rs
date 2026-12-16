@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use tokio::net::UdpSocket;
@@ -6,8 +6,24 @@ use tokio::sync::mpsc;
 
 use super::canonical;
 
-/// One inbound UDP datagram and the address it came from.
-pub type Packet = (Vec<u8>, SocketAddr);
+/// A routed datagram. Only authenticated checks can teach the agent a return path.
+pub struct Packet {
+	pub data: Vec<u8>,
+	pub src: SocketAddr,
+	pub dst_ip: Option<IpAddr>,
+	pub signed: bool,
+}
+
+impl Packet {
+	pub fn new(data: Vec<u8>, src: SocketAddr) -> Self {
+		Self {
+			data,
+			src,
+			dst_ip: None,
+			signed: false,
+		}
+	}
+}
 
 /// Bound on a session's inbound datagram queue, sized like a socket buffer: past
 /// it, datagrams are dropped rather than buffered, since ICE, DTLS, and RTP tolerate loss
@@ -67,7 +83,7 @@ pub fn reader(socket: Arc<UdpSocket>) -> Inbound {
 				res = socket.recv_from(&mut buf) => match res {
 					Ok((len, src)) => {
 						// Bounded like a socket buffer: drop on full.
-						if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send((buf[..len].to_vec(), canonical(src))) {
+						if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(Packet::new(buf[..len].to_vec(), canonical(src))) {
 							break;
 						}
 					}

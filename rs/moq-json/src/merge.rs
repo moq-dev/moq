@@ -100,7 +100,7 @@ impl<'de> serde::de::Visitor<'de> for Patch<'_> {
 			*self.target = Value::Object(Map::new());
 		}
 		let object = self.target.as_object_mut().expect("target is an object");
-		while let Some(Key(key)) = map.next_key::<Key<'de>>()? {
+		while let Some(key) = map.next_key_seed(Key)? {
 			if let Some(value) = object.get_mut(key.as_ref()) {
 				let remove = map.next_value_seed(Patch {
 					target: value,

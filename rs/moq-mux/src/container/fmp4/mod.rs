@@ -78,7 +78,7 @@ pub(crate) const MAX_TRACKS: usize = 256;
 #[cfg(test)]
 mod export_test;
 #[cfg(test)]
-mod import_test;
+pub(super) mod import_test;
 
 use std::time::Duration;
 
@@ -409,7 +409,7 @@ fn base_ticks(frame: &Frame, timescale: moq_net::Timescale) -> Result<u64> {
 
 /// Round an absolute timestamp to its nearest tick at the output scale. Refuses an
 /// [unscaled](Timestamp::unscaled) one, which has no time.
-fn timestamp_ticks(timestamp: Timestamp, timescale: moq_net::Timescale) -> Result<u64> {
+pub(super) fn timestamp_ticks(timestamp: Timestamp, timescale: moq_net::Timescale) -> Result<u64> {
 	let source_scale = u128::from(timestamp.scale().ok_or(moq_net::TimeOverflow)?.as_u64());
 	let scaled = u128::from(timestamp.value()) * u128::from(timescale.as_u64());
 	let ticks = (scaled + source_scale / 2) / source_scale;
@@ -1092,6 +1092,7 @@ fn build_mdia(timescale: u32, handler: &[u8; 4], is_video: bool, sample_entry: m
 				stsd: mp4_atom::Stsd {
 					codecs: vec![sample_entry],
 				},
+				stco: Some(mp4_atom::Stco::default()),
 				..Default::default()
 			},
 			..Default::default()

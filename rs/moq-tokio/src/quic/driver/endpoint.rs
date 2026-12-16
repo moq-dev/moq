@@ -11,7 +11,7 @@ use std::{
 		Arc,
 		atomic::{AtomicUsize, Ordering},
 	},
-	task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
+	task::{Context, Poll, Waker},
 };
 
 use bytes::BytesMut;
@@ -263,6 +263,12 @@ impl Endpoint {
 	/// Get the local `SocketAddr` the underlying socket is bound to
 	pub fn local_addr(&self) -> SocketAddr {
 		self.inner.state.lock().local_addr
+	}
+
+	/// Whether the endpoint still accepts new dials.
+	pub(crate) fn is_running(&self) -> bool {
+		let endpoint = self.inner.state.lock();
+		endpoint.recv_state.connections.lifecycle.is_running()
 	}
 
 	/// The rustls provider every dial's TLS config must be built on
@@ -641,19 +647,21 @@ impl State {
 	fn drive_recv(&mut self, cx: &mut Context<'_>, slot: &Slot) -> Result<bool, io::Error> {
 		let get_time = Instant::now;
 		self.recv_state.recv_limiter.start_cycle(get_time);
+		// A budgeted socket hasn't returned Pending, so it has no registration
+		// to wake the driver if the current socket and forwards are both idle.
+		let mut previous_ready = false;
 		if let Some(socket) = &self.prev_socket {
-			// We don't care about the `PollProgress` from old sockets.
-			let poll_res = self.recv_state.poll_socket(
+			match self.recv_state.poll_socket(
 				cx,
 				&mut self.inner,
 				self.forward.as_mut(),
 				&mut |cx, bufs, meta| socket.poll_recv(cx, bufs, meta),
 				slot,
-			);
-			if poll_res.is_err() {
-				self.prev_socket = None;
+			) {
+				Ok(progress) => previous_ready = progress.keep_going,
+				Err(_) => self.prev_socket = None,
 			}
-		};
+		}
 		let poll_res = self.recv_state.poll_socket(
 			cx,
 			&mut self.inner,
@@ -676,7 +684,7 @@ impl State {
 			// one anymore. TODO: Account for multiple outgoing connections.
 			self.prev_socket = None;
 		}
-		Ok(poll_res.keep_going || forwards?)
+		Ok(forwards? || poll_res.keep_going || (previous_ready && self.prev_socket.is_some()))
 	}
 
 	fn handle_events(&mut self, cx: &mut Context<'_>) -> bool {
@@ -778,24 +786,7 @@ fn respond(transmit: kuic::Transmit, response_buffer: &[u8], slot: &Slot) {
 	// lost due to congestion further along the link, which
 	// similarly relies on peer retries for recovery.
 
-	// Copied from rust 1.85's std::task::Waker::noop() implementation for backwards compatibility
-	const NOOP: RawWaker = {
-		const VTABLE: RawWakerVTable = RawWakerVTable::new(
-			// Cloning just returns a new no-op raw waker
-			|_| NOOP,
-			// `wake` does nothing
-			|_| {},
-			// `wake_by_ref` does nothing
-			|_| {},
-			// Dropping does nothing as we don't allocate anything
-			|_| {},
-		);
-		RawWaker::new(std::ptr::null(), &VTABLE)
-	};
-	// SAFETY: Copied from rust stdlib, the NOOP waker is thread-safe and doesn't violate the RawWakerVTable contract,
-	// it doesn't access the data pointer at all.
-	let waker = unsafe { Waker::from_raw(NOOP) };
-	let mut cx = Context::from_waker(&waker);
+	let mut cx = Context::from_waker(Waker::noop());
 	_ = slot.poll_send(
 		&udp_transmit(&transmit, &response_buffer[..transmit.size]),
 		Payload::Data,
@@ -804,7 +795,7 @@ fn respond(transmit: kuic::Transmit, response_buffer: &[u8], slot: &Slot) {
 }
 
 #[inline]
-fn proto_ecn(ecn: kuic_sock::udp::EcnCodepoint) -> kuic::EcnCodepoint {
+pub(super) fn proto_ecn(ecn: kuic_sock::udp::EcnCodepoint) -> kuic::EcnCodepoint {
 	match ecn {
 		kuic_sock::udp::EcnCodepoint::Ect0 => kuic::EcnCodepoint::Ect0,
 		kuic_sock::udp::EcnCodepoint::Ect1 => kuic::EcnCodepoint::Ect1,
@@ -1442,3 +1433,6 @@ mod tests {
 		}
 	}
 }
+
+#[cfg(test)]
+mod invariants;

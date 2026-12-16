@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { Producer as Broadcast } from "./broadcast.ts";
+import { StreamCode } from "./error.ts";
 import { randomHop } from "./hop.ts";
 import * as Identity from "./identity.ts";
 import { Publisher as IetfPublisher } from "./ietf/publisher.ts";
@@ -341,6 +342,73 @@ test("a pending local request changing routes withdraws the old route's work", a
 		await a.return?.();
 		await b.return?.();
 	}
+});
+
+test.each(["pending", "accept", "reject", "close"] as const)(
+	"wire demand follows a higher epoch when the old handler races it (%s)",
+	async (result) => {
+		const origin = new Producer();
+		const prefix = Path.from("room");
+		const id = Identity.random();
+		const old = origin.claim(prefix, { identity: { id, epoch: 1n } });
+		const pending = wireOf(origin.consume())
+			.demand(path, id)
+			.catch(() => undefined);
+		const request = (await old.requested().next()).value;
+		const newer = origin.claim(prefix, { identity: { id, epoch: 2n } });
+		const stale = new Broadcast();
+		const live = new Broadcast();
+		try {
+			if (result === "accept") request.serve(stale);
+			if (result === "reject") request.reject(new Error("obsolete"));
+			if (result === "close") old.close();
+			(await newer.requested().next()).value.serve(live);
+			expect((await pending)?.closed).toBe(live.closed);
+			if (result === "pending") await request.unwanted();
+		} finally {
+			origin.close();
+			stale.close();
+			live.close();
+		}
+	},
+);
+
+test("a newly published local broadcast takes over pending wire demand", async () => {
+	const origin = new Producer();
+	const claim = origin.claim(Path.from("room"));
+	const pending = wireOf(origin.consume()).demand(path);
+	const request = (await claim.requested().next()).value;
+	const local = origin.route(path);
+	expect((await pending)?.closed).toBe(local.broadcast.closed);
+	await request.unwanted();
+	local.close();
+	origin.close();
+});
+
+test("an unpinned wire request released by a job waits for a new subscription", async () => {
+	const origin = new Producer();
+	const claim = origin.claim(Path.from("room"));
+	const pending = wireOf(origin.consume()).demand(path);
+	const job = (await claim.requested().next()).value.route();
+	expect(await pending).toBeUndefined();
+	job.close();
+	origin.close();
+});
+
+test.each(["claim", "origin"])("wire demand preserves the %s close error without a replacement", async (which) => {
+	const origin = new Producer();
+	const claim = origin.claim(Path.from("room"));
+	const pending = wireOf(origin.consume()).demand(path);
+	await claim.requested().next();
+	if (which === "claim") {
+		claim.close();
+		await expect(pending).rejects.toMatchObject({ code: StreamCode.Unroutable });
+	} else {
+		const abort = new Error("origin aborted");
+		origin.close(abort);
+		await expect(pending).rejects.toBe(abort);
+	}
+	origin.close();
 });
 
 test("cancelling an old identity waiter does not decrement a new identity's demand", async () => {

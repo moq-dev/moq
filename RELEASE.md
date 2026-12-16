@@ -9,6 +9,10 @@ The maintainer opens the next phase with a PR that changes `phase`. After the `0
 `main` can be cut on demand in the additive phase; in the breaking phase it is cut only once its API and wire changes are final, so breaking work comes last and stays short.
 While `phase` is `additive`, `main`'s merge queue runs `just api-diff --deny --changed=BASE` on each group, diffing only the published surfaces its diff can change, so a break is refused before it lands; Nightly runs the whole `just api-diff --deny` on `main` and the cut PR's API diff denies too, so a break the scoping misses is reverted, or the maintainer opens the breaking phase.
 
+For the next breaking-phase audit, `just api-diff --since-minor` writes additions and breaks since the last breaking cut to `target/api-diff/report.md`.
+It uses the versions at `moq-net-v<minor>.0` from `version.json` and the first published FFI releases in that minor. The Rust additions list covers public paths and members documented on the host.
+Run it separately from `--deny` and `--changed=BASE`.
+
 - Before queueing any PR into `release` (a release cut, a backport, or a `release-plz` patch), confirm that `main`'s `quest/0/` holds no quest (besides its `README.md`).
 - Smoke clients call only the latest published APIs. A release cut updates `test/smoke/clients` to the APIs being published, then verifies the affected smoke lanes.
 - A release is cut by hand: a PR merging `main` into `release`, with a merge commit. After the pre-cut merge of `release` into `main`, run `just version 0.22.0` on `main` for the first shared cut, or the next shared minor for a later breaking cut, plus `just version --group <group> <minor>` for each version group a member broke, then `just rs cargo-nix`. Commit the resulting versions and lockfiles before opening the cut PR. Run `just version` to check them.
@@ -23,7 +27,7 @@ While `phase` is `additive`, `main`'s merge queue runs `just api-diff --deny --c
 A cut's kind follows what it carries since the last cut:
 
 - An **additive** cut carries no break. It publishes patches: `just version` is not run, release-plz proposes Rust patches on `release`, and each changed JS package and binding wrapper takes a patch bump on `main` before the cut PR (Go derives its patch in CI; FFI packages follow their Rust crate). It runs the readiness checks: the release-to-main merge, the API diff (no break), `just test wire-compat`, package dry-runs, draft checks, all-language interop, the smoke clients, and the kuic hardware comparison when the cut falls within `rs/kuic/AGENTS.md`'s measurement scope.
-- A **breaking** cut advances the shared minor with `just version`. Besides the readiness checks, it needs the migration audit (its `MIGRATE.md` sections), the API shape, feature, and Cargo feature reviews of what changed since the last breaking cut, and finalizing any unpublished wire version. The `0.22.0` cut skipped those three reviews (maintainer, 2026-12-05).
+- A **breaking** cut advances the shared minor with `just version`. During the breaking phase, the recurring advisor API audit (`audit-api.md`, reviewing additive changes since the last breaking cut for cleaner breaking shapes) files breaking redesign quests; besides the readiness checks, the cut itself needs the migration audit (its `MIGRATE.md` sections), the pre-cut delta API shape review (for APIs changed during the breaking phase), the feature and Cargo feature reviews of what changed since the last breaking cut, and finalizing any unpublished wire version. The `0.22.0` cut skipped the API shape, feature, and Cargo feature reviews (maintainer, 2026-12-05).
 
 # Versions
 
@@ -63,6 +67,9 @@ unrelated dependencies. It also advances Python and Kotlin
 bindings requirements to the cut's minor while allowing independent patches.
 Rust requirements are updated by
 `release-plz set-version` with changelog updates off, so published history stays intact.
+For both shared and `--group` cuts, `just version` adds a dated release heading
+below each bumped crate's non-empty `## [Unreleased]` heading, with a compare
+link when the changelog lists a previous version. It skips existing target headings.
 The recipe records the shared minor, named exemptions, and groups in `version.json`,
 which also holds the cycle's `phase` (see [Releases](#releases)); the check
 accepts `null`, `additive`, or `breaking`, and `null` disables the phase's
@@ -75,7 +82,8 @@ mismatched npm/Python lock entries, and stale bindings requirements.
 
 The nonpublishing fixture in `sh/version.test.py` verifies that release-plz's
 `update` engine, also used by `release-pr`, preserves a manually set unpublished
-minor despite breaking commits. `just gh test` runs the whole version suite on
+minor despite breaking commits. Local checks select it when the test, version
+script, release-plz config, or dev shell changes. The merge queue runs it on
 every check that touches the flake, a manifest, or the release-plz config, and
 on any tooling change sh/gh/tooling-tests.py cannot narrow, so a release-plz
 upgrade that breaks the cut fails before it lands.

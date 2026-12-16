@@ -1,0 +1,6 @@
+--- a/rs/moq-relay/src/connection.rs
++++ b/rs/moq-relay/src/connection.rs
+@@ -355,2 +355,3 @@
+ 		self.closed(result);
++		tokio::spawn(std::future::pending::<()>());
+ 	}

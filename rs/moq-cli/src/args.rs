@@ -34,6 +34,8 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use moq_mux::container::ts::{TrackFilter, TrackKind};
+
 use crate::publish::PublishFormat;
 use crate::subscribe::{CatalogFormatArg, SubscribeFormat};
 
@@ -294,6 +296,23 @@ impl Invocation {
 			));
 		}
 
+		for stage in &mut stages {
+			let endpoint = match stage {
+				Command::Import(Import {
+					source: ImportSource::Srt(args),
+					..
+				}) => &mut args.endpoint,
+				Command::Export(Export {
+					sink: ExportSink::Srt(args),
+					..
+				}) => &mut args.endpoint,
+				_ => continue,
+			};
+			endpoint
+				.resolve_passphrase()
+				.map_err(|err| ParseError::new(ParseErrorKind::ValueValidation, format!("error: {err}\n")))?;
+		}
+
 		Ok(Self {
 			log: cli.log,
 			moq: cli.moq,
@@ -383,7 +402,7 @@ impl Invocation {
 			}
 			if export.echo.is_some() {
 				if export.sink.container().is_none()
-					&& let Some(sink) = export.sink.ignores_selection()
+					&& let Some(sink) = export.sink.ignores_shared_selection()
 				{
 					anyhow::bail!("--echo reports what a container export reads, and `export {sink}` is not one");
 				}
@@ -431,9 +450,12 @@ impl Invocation {
 					anyhow::bail!("a video elementary stream has no audio; remove {flag}");
 				}
 			}
-			if let Some(sink) = export.sink.ignores_selection()
+			if let Some(sink) = export.sink.ignores_shared_selection()
 				&& let Some(flag) = export.select.flag()
 			{
+				if matches!(&export.sink, ExportSink::Ts(ts) if !ts.passthrough) {
+					anyhow::bail!("`export ts` takes --track after ts instead of {flag}");
+				}
 				anyhow::bail!("`export {sink}` can't select renditions; remove {flag}");
 			}
 		}
@@ -466,8 +488,14 @@ fn parse_error(
 	spec: &usage_rs::argv::spec::Spec<'_>,
 	root: &usage_rs::Command<'_>,
 	argv: &[&OsStr],
-	err: usage_rs::Error<'_, '_>,
+	mut err: usage_rs::Error<'_, '_>,
 ) -> ParseError {
+	// Usage echoes a failed conversion's input, including secrets in malformed URLs.
+	if let usage_rs::Error::InvalidValue(value) = &mut err
+		&& matches!(value.name, "passphrase" | "srt-connect")
+	{
+		value.value = "[redacted]".into();
+	}
 	let kind = match &err {
 		usage_rs::Error::Help { .. } | usage_rs::Error::HelpAll { .. } => ParseErrorKind::DisplayHelp,
 		usage_rs::Error::Version { .. } => ParseErrorKind::DisplayVersion,
@@ -605,7 +633,15 @@ impl MoqSide {
 			self.target.url.is_some() || self.serves() || self.cluster_dials(),
 			"a MoQ side is required: pass --connect <url> to dial a relay, a --listen option to self-host, --cluster-lan to mesh over the LAN, or --cluster-connect to join a cluster"
 		);
-		// The `--connect` client and the cluster's WAN dials each bind
+		// A listener's cluster dials leave from its socket, so they would ignore the bind.
+		anyhow::ensure!(
+			!(self.serves()
+				&& self.server_config().serves_quic()
+				&& (self.cluster_dials() || self.lan())
+				&& self.client.bind.is_some()),
+			"--connect-bind does not apply to cluster dials, which leave from the listening socket: drop it"
+		);
+		// Without a listener, the `--connect` client and the cluster's WAN dials each bind
 		// `--connect-bind` for QUIC, so a fixed port would collide halfway through startup.
 		anyhow::ensure!(
 			!(self.target.url.is_some()
@@ -985,7 +1021,7 @@ pub struct TsImport {
 	pub pcr_pid: Option<TsPid>,
 }
 
-/// An `import ts --pcr-pid` value: a PID that can carry a PCR, in decimal or `0x` hex.
+/// A TS PID in decimal or `0x` hex, excluding PAT and null packets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TsPid(pub u16);
 
@@ -999,9 +1035,52 @@ impl std::str::FromStr for TsPid {
 		};
 		match parsed {
 			Ok(pid @ 0x0001..=0x1ffe) => Ok(Self(pid)),
-			Ok(pid) => Err(format!("PID {pid:#06x} cannot carry a PCR; expected 0x0001..=0x1ffe")),
+			Ok(pid) => Err(format!("PID {pid:#06x} is reserved, expected 0x0001..=0x1ffe")),
 			Err(_) => Err(format!("expected a PID, got `{arg}`")),
 		}
+	}
+}
+
+/// One `export ts --track` alternative.
+#[derive(Clone)]
+struct TsTrack(TrackFilter);
+
+impl std::str::FromStr for TsTrack {
+	type Err = String;
+
+	fn from_str(arg: &str) -> Result<Self, Self::Err> {
+		if let Some(name) = arg.strip_prefix("name=") {
+			if name.is_empty() {
+				return Err("expected a track name after name=".into());
+			}
+			return Ok(Self(TrackFilter::Name(name.into())));
+		}
+		if let Some(pid) = arg.strip_prefix("pid=") {
+			return Ok(Self(TrackFilter::Pid(pid.parse::<TsPid>()?.0)));
+		}
+		let kind = |value| match value {
+			"video" => Ok(TrackKind::Video),
+			"audio" => Ok(TrackKind::Audio),
+			"scte35" => Ok(TrackKind::Scte35),
+			"teletext" => Ok(TrackKind::Teletext),
+			_ => Err(format!(
+				"invalid --track '{arg}', expected video, audio, scte35, teletext, lang=CODE, KIND:lang=CODE, pid=PID or name=NAME"
+			)),
+		};
+		let (kind, code) = if let Some(code) = arg.strip_prefix("lang=") {
+			(None, code)
+		} else if let Some((prefix, code)) = arg.split_once(":lang=") {
+			(Some(kind(prefix)?), code)
+		} else {
+			return Ok(Self(TrackFilter::Kind(kind(arg)?)));
+		};
+		if !(2..=3).contains(&code.len()) || !code.bytes().all(|b| b.is_ascii_alphabetic()) {
+			return Err(format!("expected a two- or three-letter ISO 639 code, got '{code}'"));
+		}
+		Ok(Self(TrackFilter::Language {
+			kind,
+			code: code.into(),
+		}))
 	}
 }
 
@@ -1138,8 +1217,8 @@ pub enum ExportSink {
 }
 
 impl ExportSink {
-	/// The sink's name when it doesn't apply selection, so the selection flags would be ignored.
-	fn ignores_selection(&self) -> Option<&'static str> {
+	/// Sinks that ignore the shared rendition flags. TS selects streams with its own --track.
+	fn ignores_shared_selection(&self) -> Option<&'static str> {
 		Some(match self {
 			Self::Fmp4(_) | Self::Mp4(_) | Self::Mkv(_) | Self::Flv(_) | Self::H264(_) | Self::H265(_) => return None,
 			Self::Ts(_) => "ts",
@@ -1182,6 +1261,7 @@ impl ExportSink {
 			stitch: false,
 			fragment_duration: None,
 			mux_rate: None,
+			tracks: Vec::new(),
 			passthrough: false,
 			output: None,
 			rtp: None,
@@ -1193,6 +1273,7 @@ impl ExportSink {
 			stitch: false,
 			fragment_duration: None,
 			mux_rate: None,
+			tracks: Vec::new(),
 			passthrough: false,
 			output: None,
 			rtp: None,
@@ -1218,6 +1299,7 @@ impl ExportSink {
 				stitch: args.stitch,
 				fragment_duration: None,
 				mux_rate: args.mux_rate,
+				tracks: args.tracks.iter().map(|filter| filter.0.clone()).collect(),
 				passthrough: args.passthrough,
 				output: None,
 				rtp: args.rtp.clone().map(|destination| crate::subscribe::RtpArgs {
@@ -1246,6 +1328,7 @@ pub struct ContainerSink {
 	pub stitch: bool,
 	pub fragment_duration: Option<Duration>,
 	pub mux_rate: Option<u64>,
+	pub tracks: Vec<TrackFilter>,
 	/// Write the passthrough track back out (`ts` only).
 	pub passthrough: bool,
 	/// The file a recording writes (`mp4` only); the rest write to stdout.
@@ -1351,8 +1434,16 @@ pub struct Transport {
 	#[usage(long)]
 	pub stitch: bool,
 
+	/// Subscribe to matching streams. Repeat for a union. Omit to take all. Program SI stays.
+	/// Use video, audio, scte35, teletext, pid=501 (or pid=0x1f5), name=TRACK, lang=eng
+	/// or KIND:lang=eng. Match the source code ignoring case. TS descriptors use three
+	/// letters. An audio rendition can also carry a two-letter language code.
+	/// The first catalog must match. Later catalogs can add or remove matches.
+	#[usage(long = "track", value_name = "FILTER", conflicts = "--passthrough")]
+	tracks: Vec<TsTrack>,
+
 	/// Pad the output with null packets to this constant rate, in bits per second.
-	/// Defaults to the multiplex rate the catalog recorded from a constant-rate
+	/// With --track the default is unpadded. Otherwise use the rate recorded from a constant-rate
 	/// source (`mpegts.muxRate`), plus 60,160 b/s (a packet every 25 ms slot) for
 	/// the export's own clock and framing, and below 50 ms of `--delay` at least two
 	/// AAC frames a slot. Use 0 to leave the output unpadded, even with a catalog rate.
@@ -1947,8 +2038,84 @@ mod tests {
 			] {
 				let err = export(&[flag, sink].concat()).unwrap().validate().unwrap_err();
 				assert!(err.to_string().contains(flag[0]), "{sink:?} {flag:?}: {err}");
+				if sink == ["ts"] {
+					assert!(err.to_string().contains("--track"), "{err}");
+				}
 			}
 		}
+	}
+
+	#[test]
+	fn export_ts_tracks() {
+		let args = [
+			"video",
+			"audio:lang=ENG",
+			"lang=fr",
+			"scte35",
+			"teletext",
+			"pid=0x1f5",
+			"pid=502",
+			"name=a:b=c",
+		];
+		let mut flags = vec!["ts", "--mux-rate", "2000000"];
+		for arg in args {
+			flags.extend(["--track", arg]);
+		}
+		let cli = export(&flags).unwrap();
+		cli.validate().unwrap();
+		let Command::Export(stage) = &cli.stages[0] else {
+			panic!()
+		};
+		assert_eq!(
+			stage.sink.container().unwrap().tracks,
+			[
+				TrackFilter::Kind(TrackKind::Video),
+				TrackFilter::Language {
+					kind: Some(TrackKind::Audio),
+					code: "ENG".into()
+				},
+				TrackFilter::Language {
+					kind: None,
+					code: "fr".into()
+				},
+				TrackFilter::Kind(TrackKind::Scte35),
+				TrackFilter::Kind(TrackKind::Teletext),
+				TrackFilter::Pid(501),
+				TrackFilter::Pid(502),
+				TrackFilter::Name("a:b=c".into()),
+			]
+		);
+		for bad in [
+			"",
+			"unknown",
+			"audio:",
+			"name=",
+			"lang=",
+			"lang=e1",
+			"audio:lang=english",
+			"data:lang=fra",
+			"pid=0",
+			"pid=0x1fff",
+			"pid=-1",
+			"pid=not-a-pid",
+		] {
+			assert!(export(&["ts", "--track", bad]).is_err(), "{bad}");
+		}
+		assert!(export(&["ts", "--track", "video", "--passthrough"]).is_err());
+		assert!(
+			export(&[
+				"ts",
+				"--passthrough",
+				"--rtp",
+				"udp://239.1.1.1:5004",
+				"--rtp-rate",
+				"26000000",
+				"--track",
+				"audio"
+			])
+			.is_err()
+		);
+		assert!(export(&["mkv", "--track", "video"]).is_err());
 	}
 
 	/// The WebRTC media socket flags configure the listener, so a dialer refuses them.
@@ -3095,6 +3262,22 @@ mod tests {
 			.moq
 			.validate()
 			.expect("--connect alone owns a fixed bind");
+	}
+
+	/// Cluster dials leave from the listening socket, so a dial bind beside a listener is
+	/// refused rather than ignored.
+	#[test]
+	fn a_listener_refuses_a_cluster_dial_bind() {
+		let parse = |flags: &[&str]| {
+			let args = ["moq"].iter().chain(flags).chain(&["import", "ts"]).copied();
+			Invocation::try_parse_from(args).expect("parse")
+		};
+		let peer = ["--cluster-connect", "https://relay.example"];
+		for listen in [&["--listen", "127.0.0.1:0"][..], &["--cluster-lan"][..]] {
+			let flags = [listen, &peer, &["--connect-bind", "127.0.0.1:0"][..]].concat();
+			let err = parse(&flags).moq.validate().unwrap_err().to_string();
+			assert!(err.contains("--connect-bind"), "{err}");
+		}
 	}
 
 	/// `--cluster-connect` / `--cluster-api-url` attach the process as a

@@ -3,6 +3,7 @@ import { yieldNow } from "@moq/clock";
 import { type Getter, Signal } from "@moq/signals";
 import { type Grant, Handle } from "./auth.ts";
 import { AuthSession, enforceGrant, renewCarried } from "./auth_session.ts";
+import { GrantView, Tally } from "./auth_tally.ts";
 import * as Path from "./path.ts";
 
 /** How many reactions `run` attached to each promise, by `then` on it. */
@@ -145,4 +146,50 @@ test("a token change renews the carried credential unless the URL pinned it", ()
 	lite.carry(new TextEncoder().encode("first"), false);
 	expect(lite.sessionCredential.peek()).toBeUndefined();
 	lite.close();
+});
+
+test("an unanswered session leaves an absent handle grant quiet", async () => {
+	const handle = new Handle();
+	let changes = 0;
+	const stop = handle.grant.subscribe(() => changes++);
+	const session = new AuthSession({
+		handle,
+		peerGrant: { publish: new Path.Prefixes(), subscribe: new Path.Prefixes() },
+	});
+	await yieldNow();
+	expect(changes).toBe(0);
+	session.close();
+	await yieldNow();
+	expect(changes).toBe(0);
+	stop();
+});
+
+test("a grant shrinking during authorization does not invalidate a sibling admitted in the same table", async () => {
+	const { promise: closed, resolve: close } = Promise.withResolvers<void>();
+	let closes = 0;
+	const quic = { closed, close: () => closes++ } as unknown as WebTransport;
+	const advertised = new Signal(
+		new Map([
+			[Path.from("pending"), 0],
+			[Path.from("live"), 0],
+		]),
+	);
+	const grant = new Tally();
+	const before = { publish: new Path.Prefixes([Path.Prefix.parse("live")]), subscribe: new Path.Prefixes() };
+	const after = { publish: new Path.Prefixes([Path.Prefix.parse("pending")]), subscribe: new Path.Prefixes() };
+	grant.replace(undefined, before);
+	const view = new GrantView(() => grant);
+	const auth = {
+		ready: async (path: Path.Valid) => {
+			if (path !== "pending") return false;
+			grant.replace(before, after);
+			view.revision.set(1);
+			return true;
+		},
+	} as unknown as AuthSession;
+	const enforcing = enforceGrant({ quic, advertised, grant: view, setupAnswered: Promise.resolve(), auth });
+	await yieldNow();
+	close();
+	await enforcing;
+	expect(closes).toBe(0);
 });

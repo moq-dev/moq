@@ -7,6 +7,16 @@ use moq_net::{
 	stats::{Registry, Tier},
 };
 
+/// LAN membership puts the proof in the path itself, even on failed admission.
+pub(crate) fn endpoint(request: &moq_auth::Request) -> moq_net::stats::Endpoint {
+	let path = if crate::cluster::Cluster::is_lan_path(&request.path) {
+		"/.cluster"
+	} else {
+		&request.path
+	};
+	moq_net::stats::Endpoint::new(path, request.transport.as_str())
+}
+
 impl From<&auth::Error> for RefusalKind {
 	// Exhaustive on purpose: a new `auth::Error` variant must pick its reason here.
 	fn from(err: &auth::Error) -> Self {
@@ -23,21 +33,17 @@ impl From<&auth::Error> for RefusalKind {
 	}
 }
 
-/// The shared registry when publishing is enabled, otherwise a private one that
+/// The shared registry when collection is enabled, otherwise a private one that
 /// keeps only the totals.
 #[derive(Clone)]
 pub(crate) struct Refusals {
 	registry: Registry,
-	/// Whether refusals keep the tier and root a decider named. Only a published
-	/// registry prunes those entries, so a private one would grow with every name.
-	attributed: bool,
 }
 
 impl Default for Refusals {
 	fn default() -> Self {
 		Self {
-			registry: Registry::new(Default::default()),
-			attributed: false,
+			registry: Registry::aggregate(Default::default()),
 		}
 	}
 }
@@ -47,27 +53,23 @@ impl Refusals {
 		if registry.is_enabled() {
 			Self {
 				registry: registry.clone(),
-				attributed: true,
 			}
 		} else {
 			Self::default()
 		}
 	}
-	pub(crate) fn record(&self, reason: RefusalKind) {
+	pub(crate) fn record(&self, reason: RefusalKind, request: &moq_auth::Request) {
 		self.registry
 			.tier(Tier::default())
-			.refuse(moq_net::stats::Refusal::new(Path::empty(), reason));
+			.refuse(moq_net::stats::Refusal::new(Path::empty(), reason).with_endpoint(endpoint(request)));
 	}
-	pub(crate) fn record_auth(&self, err: &auth::Error) {
+	pub(crate) fn record_auth(&self, err: &auth::Error, request: &moq_auth::Request) {
 		// The decider's root, or a refused grant's own label, names the stats entry.
 		let (tier, label) = match err {
 			auth::Error::Refused(refusal) => (&refusal.tier, &refusal.root),
 			auth::Error::Unenforced { tier, label, .. } => (tier, label),
-			_ => return self.record(err.into()),
+			_ => return self.record(err.into(), request),
 		};
-		if !self.attributed {
-			return self.record(err.into());
-		}
 		// A refusal only counts: one naming a tier or label invalid as a path counts
 		// under the default instead.
 		let tier = crate::configured_tier(tier.clone()).unwrap_or_default();
@@ -77,7 +79,7 @@ impl Refusals {
 			.unwrap_or_default();
 		self.registry
 			.tier(tier)
-			.refuse(moq_net::stats::Refusal::new(label, err.into()));
+			.refuse(moq_net::stats::Refusal::new(label, err.into()).with_endpoint(endpoint(request)));
 	}
 	pub(crate) fn snapshot(&self) -> moq_net::stats::Refusals {
 		let mut counts = moq_net::stats::Refusals::default();
@@ -100,35 +102,40 @@ mod tests {
 	fn typed_refusals_keep_only_decider_attribution() {
 		let registry = Registry::new(Default::default());
 		let refusals = Refusals::new(&registry);
+		let request = moq_auth::Request::new("test", moq_auth::Transport::Quic, "/");
 		for reason in [
 			moq_auth::refusal::Reason::Refused,
 			moq_auth::refusal::Reason::Forbidden,
 			moq_auth::refusal::Reason::Expired,
 		] {
-			for root in [None, Some("tenant")] {
+			for root in [None, Some("tenant/a"), Some("tenant/b")] {
 				for tier in [None, Some("edge")] {
 					let mut refusal = moq_auth::Refusal::default();
 					refusal.reason = reason;
 					refusal.root = root.map(str::to_owned);
 					refusal.tier = tier.map(str::to_owned);
 					let error = auth::Error::Refused(refusal);
-					refusals.record_auth(&error);
+					refusals.record_auth(&error, &request);
+					refusals.record_auth(&error, &request);
 				}
 			}
 		}
 		let mut report = moq_net::stats::Report::default();
 		registry.report(&mut report, moq_net::clock::Instant::now());
-		assert_eq!(report.sessions.len(), 4);
-		for entry in report.sessions {
-			assert!(["", "tenant"].contains(&entry.label.as_str()));
+		assert_eq!(report.sessions.len(), 6);
+		for entry in &report.sessions {
+			assert!(entry.closed);
+			assert!(["", "tenant/a", "tenant/b"].contains(&entry.label.as_str()));
 			assert!(["", "edge"].contains(&entry.tier.as_str()));
-			let presence = entry.presence;
+			let presence = &entry.presence;
 			assert_eq!(presence.sessions_started, 0);
-			assert_eq!(presence.sessions_refused.refused, 1);
-			assert_eq!(presence.sessions_refused.forbidden, 1);
-			assert_eq!(presence.sessions_refused.expired, 1);
+			assert_eq!(presence.sessions_refused.refused, 2);
+			assert_eq!(presence.sessions_refused.forbidden, 2);
+			assert_eq!(presence.sessions_refused.expired, 2);
 		}
-		assert_eq!(refusals.count(RefusalKind::Expired), 4);
+		registry.report(&mut report, moq_net::clock::Instant::now());
+		assert!(report.sessions.is_empty());
+		assert_eq!(refusals.count(RefusalKind::Expired), 12);
 	}
 
 	/// Nothing prunes a private registry, so it keeps one entry whatever names
@@ -140,7 +147,10 @@ mod tests {
 			let mut refusal = moq_auth::Refusal::default();
 			refusal.root = Some(format!("tenant-{index}"));
 			refusal.tier = Some(format!("tier-{index}"));
-			refusals.record_auth(&auth::Error::Refused(refusal));
+			refusals.record_auth(
+				&auth::Error::Refused(refusal),
+				&moq_auth::Request::new("test", moq_auth::Transport::Quic, "/"),
+			);
 		}
 		assert_eq!(refusals.registry.snapshot().sessions().len(), 1);
 		assert_eq!(refusals.count(RefusalKind::Refused), 64);

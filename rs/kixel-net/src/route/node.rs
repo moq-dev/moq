@@ -365,7 +365,6 @@ impl Node {
 	/// A node naming itself `me`, dating what it hears by `clock`, that carries claims
 	/// between its peers when it `forwards`, as a relay does.
 	pub fn new(me: NodeName, forwards: bool, clock: Deadlines) -> Self {
-		debug_assert!(me.relay != 0, "a node names a relay");
 		let mut router = Router::new(me, relay::debounce(relay::HOP));
 		if !forwards {
 			router.endpoint();
@@ -417,8 +416,8 @@ impl Node {
 	}
 
 	/// A node for the origin whose node is `relay`, that `forwards` as the origin does.
-	pub fn origin(relay: std::num::NonZeroU64, forwards: bool, clock: Deadlines) -> Self {
-		Self::new(NodeName::new(relay.get()), forwards, clock)
+	pub fn origin(relay: Id, forwards: bool, clock: Deadlines) -> Self {
+		Self::new(NodeName::new(relay), forwards, clock)
 	}
 
 	/// Whether `other` is this node, rather than another origin's.
@@ -551,6 +550,28 @@ impl Node {
 				false => Poll::Pending,
 			}));
 		}
+	}
+
+	/// Whether the node refuses every request for `broadcast` naming no node: it knows the
+	/// claims of its tier, and none of them is available, as when a newer epoch no route
+	/// reaches outranks an older one it still holds a way to.
+	///
+	/// A scoped reader that never saw the newer epoch may also miss its withdrawal.
+	/// After a refusal it waits for a change to its covering routes, so it may need a
+	/// fresh request once the tier clears.
+	pub fn blocks(&self, broadcast: &Broadcast) -> bool {
+		self.lock().router.blocks(broadcast)
+	}
+
+	/// Whether the known tier has no available way for the session `tag` to request
+	/// `broadcast` without naming a node. Unlike [`Self::blocks`], this excludes ways
+	/// back through that session or outside its view.
+	pub fn blocks_for(&self, tag: u64, broadcast: &Broadcast) -> bool {
+		let state = self.lock();
+		let Some(keys) = state.tags.get(&tag) else {
+			return state.router.blocks(broadcast);
+		};
+		state.router.blocks_for(broadcast, keys)
 	}
 
 	/// Let go of everything closed sessions left behind, which nothing serves again once
@@ -734,6 +755,12 @@ impl Stream {
 	/// Tell the other sessions what the messages taken in changed.
 	pub fn flush(&self) {
 		self.node.lock().flush(&self.node);
+	}
+
+	/// Price the session's link at `cost` before the peer answers anything: see
+	/// [`relay::Router::price`].
+	pub fn price(&self, cost: Metric) -> Result<(), Error> {
+		self.node.lock().router.price(self.key, cost)
 	}
 
 	/// Edit what this node asks the peer for, which never forwards for it.

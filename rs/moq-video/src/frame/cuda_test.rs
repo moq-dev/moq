@@ -674,3 +674,46 @@ fn cuda_resize_matches_cpu() {
 	assert!(mae(gpu.u(), cpu.u()) < 4, "GPU and CPU u disagree");
 	assert!(mae(gpu.v(), cpu.v()) < 4, "GPU and CPU v disagree");
 }
+
+fn gray_frame(pool: &Frames) -> Frame {
+	let frame = pool.alloc(Size::new(32, 32), 32).unwrap();
+	// SAFETY: allocation made its context current and the frame owns the full buffer.
+	unsafe { result::memset_d8_sync(frame.device_ptr(), 128, frame.buf.len) }.unwrap();
+	frame
+}
+
+#[test]
+#[ignore = "requires CUDA, run just rs nvidia"]
+fn resize_releases_idle_context() {
+	let ctx = CudaContext::new(0).unwrap();
+	let context = Arc::downgrade(&ctx);
+	let pool = Frames::new(&ctx);
+	let frame = gray_frame(&pool);
+	let mut target = Target::new(&ctx, Size::new(16, 16)).unwrap();
+	target.fill(&frame).unwrap();
+	let loaded = Arc::downgrade(&kernels(&ctx).unwrap());
+	drop(ctx);
+	drop(frame);
+	drop(pool);
+	assert!(loaded.upgrade().is_some());
+	drop(target);
+	assert!(loaded.upgrade().is_none());
+	assert!(context.upgrade().is_none());
+}
+
+#[test]
+#[ignore = "requires CUDA, run just rs nvidia"]
+fn resize_reuses_kernels_between_frames() {
+	let ctx = CudaContext::new(0).unwrap();
+	let pool = Frames::new(&ctx);
+	let resize = || {
+		let frame = gray_frame(&pool);
+		frame.resize(Size::new(16, 16)).unwrap();
+	};
+	resize();
+	let first = Arc::downgrade(&kernels(&ctx).unwrap());
+	resize();
+	assert!(Arc::ptr_eq(&first.upgrade().unwrap(), &kernels(&ctx).unwrap()));
+	drop(pool);
+	assert!(first.upgrade().is_none());
+}

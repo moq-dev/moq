@@ -53,9 +53,9 @@ impl Recorder {
 		let mut video = media.video.lock().unwrap();
 		let presentation = media.presentation.consume();
 		let mut shown = None;
-		if let Some(index) = presentation.present(video.iter().map(|frame| frame.timestamp), kio::clock::now()) {
+		if let Some(index) = presentation.present(video.iter().map(|frame| frame.timestamp()), kio::clock::now()) {
 			for _ in 0..=index {
-				shown = video.pop_front().map(|frame| frame.timestamp);
+				shown = video.pop_front().map(|frame| frame.timestamp());
 			}
 		}
 		if shown.is_some() {

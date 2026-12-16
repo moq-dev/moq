@@ -205,9 +205,9 @@ Sync(r, f) ==
             reps == IF bnd # None THEN capped
                     ELSE IF back # 0 THEN <<r.copies[back]>> ELSE <<>>
             at == IF bnd # None THEN back ELSE IF back # 0 THEN 1 ELSE 0
-            \* Each copy it replaces now, or drops with no boundary, keeps its skips.
+            \* Serve kept the outgoing skips. With no boundary also keep late skips on discarded copies.
             kept == r.kept \cup UNION {trk[r.copies[i].t].skp :
-                        i \in {j \in 1 .. Len(r.copies) : j # back /\ (bnd = None \/ ~r.copies[j].rep)}}
+                        i \in {j \in 1 .. Len(r.copies) : j # back /\ bnd = None}}
         IN
         IF at # 0 THEN
             \* Returning to a route reuses its copy, from the boundary.
@@ -336,8 +336,9 @@ Known(r) == r.kept \cup UNION {{g \in trk[r.copies[i].t].skp : g < End(r.copies[
 \* group the reader lacks under its cap, "keep" while it backs a group being
 \* read, else "no". A group any copy the reader holds declared skipped is
 \* waited for on none, whether or not this copy may still land it. The hour's
-\* budget never passes, so neither `since` (from the serving copy's edge or
-\* `Reader::drained`) nor `expired` is modelled.
+\* budget never passes, so neither `since` (from `Reader::drained` or a
+\* backfill) nor the serving copy's staleness verdict (`Copy::expired`) is
+\* modelled.
 Retains(c, dlv, known) ==
     LET backs(g) == g \in Landed(c.t)
                     \/ MayLand(c.t, g, g + 1, c.floor # None /\ c.floor <= g, {})
@@ -376,30 +377,32 @@ PollEnd(r, drained, waits) ==
     ELSE IF front.end = "ok" /\ (s = {} \/ \E c \in s : c.done # "no") THEN ok
     ELSE "no"
 
-\* One `poll_recv_group` on the logical track (`Reader::poll_first`, looked
-\* at again while it returns `None`: a late group on the serving copy sets
-\* `resumed`, so the next pass asks its route for what lies under its floor).
-RECURSIVE Pass(_)
-Pass(r1) ==
+\* A poll retries once under the lock. A second retry wakes the reader and
+\* yields with the backfill still armed, allowing another step before Read.
+RECURSIVE Pass(_, _)
+Pass(r1, retry) ==
+    LET Again(r) == IF retry THEN Pass(BackfillGaps(r), FALSE)
+                    ELSE [r |-> r, cid |-> 0, g |-> None]
+    IN
     LET sc == Scan(r1.copies, r1.dlv, r1.gen, 1, NoBest, FALSE)
         r2 == [r1 EXCEPT !.copies = sc.cs, !.resumed = @ \/ sc.late]
     IN
     IF sc.best.g # None THEN [r |-> Take(r2, sc.best), cid |-> r2.copies[sc.best.i].id, g |-> sc.best.g]
-    ELSE IF sc.late THEN Pass(BackfillGaps(r2))
+    ELSE IF sc.late THEN Again(r2)
     ELSE
         \* Nothing to hand out: only now are the drains rescanned.
         LET r3 == Rescan(r2)
         IN
-        IF r3.resumed THEN Pass(BackfillGaps(r3))
+        IF r3.resumed THEN Again(r3)
         ELSE
         LET drained == \E c \in Serving(r3) : c.done = "ok"
             lg == LetGo(r3)
             r4 == [r3 EXCEPT !.copies = lg.copies, !.kept = lg.skips]
         IN
-        IF lg.gaveUp THEN Pass(BackfillGaps([r4 EXCEPT !.resumed = TRUE]))
+        IF lg.gaveUp THEN Again([r4 EXCEPT !.resumed = TRUE])
         ELSE [r |-> [r4 EXCEPT !.ended = PollEnd(r4, drained, lg.waits)], cid |-> 0, g |-> None]
 
-Poll(r) == Pass(BackfillGaps(Sync(r, front)))
+Poll(r) == Pass(BackfillGaps(Sync(r, front)), TRUE)
 
 \* What a clean end owes the reader: every group its serving route held once
 \* complete, and, as `resume_model`'s oracle owes, every group all live routes
@@ -510,7 +513,10 @@ Serve(t) ==
     /\ front.switches < MaxSwitches \/ ~Live(front.cur)
     /\ front' = [front EXCEPT !.cur = t, !.gen = @ + 1,
                               !.switches = @ + (IF Live(front.cur) THEN 1 ELSE 0)]
-    /\ rd' = IF rd.ended = "no" THEN Sync(rd, front') ELSE rd
+    \* The front keeps the outgoing copy's skips once, before readers follow.
+    /\ rd' = IF rd.ended = "no"
+             THEN Sync([rd EXCEPT !.kept = @ \cup trk[front.cur].skp], front')
+             ELSE rd
     /\ UNCHANGED <<trk, reading>>
 
 \* The serving route's copy completed (`Front::track_ended`, `Action::Finish`).

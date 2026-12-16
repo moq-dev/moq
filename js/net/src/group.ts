@@ -173,6 +173,12 @@ class GroupState {
 		this.start = start;
 	}
 
+	discard(): void {
+		this.cacheBytes = 0;
+		this.flate = undefined;
+		this.frames.set(new Queue());
+	}
+
 	get pendingHeader() {
 		if (!this.flate || this.closed.peek() !== undefined) return undefined;
 		const open = this.open.peek();
@@ -284,6 +290,13 @@ function timedId(state: GroupState, timescale: Timescale, index: number): bigint
 	}
 	if (last) state.timedLast.current = { timescale, index: last.index, frame: new WeakRef(last.frame), id: last.id };
 	return prior;
+}
+
+function timedFrame(state: GroupState, id: bigint, timescale: Timescale): number | undefined {
+	const ids = timedIds(state, timescale);
+	if (!ids) return undefined;
+	const index = ids.findIndex((timed) => timed >= id);
+	return index === -1 ? state.frameCount : index;
 }
 
 function appendFrame(state: GroupState, frame: Frame) {
@@ -464,7 +477,7 @@ export class Producer {
 			return {
 				started: state.frameCount > state.offset || closed !== undefined,
 				failed: closed instanceof Error,
-				first: state.unverified || state.offset !== 0 ? undefined : state.firstTimestamp,
+				first: state.unverified ? undefined : state.firstTimestamp,
 				latest: state.unverified ? undefined : state.latestTimestamp,
 			};
 		};
@@ -560,13 +573,7 @@ export class Producer {
 			return offset > 0n ? offset : 0n;
 		};
 		hooks.groupSourceTimedId = (group, index, timescale) => timedId(group.#state, timescale, index);
-		hooks.groupTimedFrame = (group, id, timescale) => {
-			const state = group.#state;
-			const ids = timedIds(state, timescale);
-			if (!ids) return undefined;
-			const index = ids.findIndex((timed) => timed >= id);
-			return index === -1 ? state.frameCount : index;
-		};
+		hooks.groupTimedFrame = (group, id, timescale) => timedFrame(group.#state, id, timescale);
 		hooks.groupProgress = (group, fn) => {
 			const state = group.#state;
 			fn(state.frameCount);
@@ -1040,10 +1047,9 @@ export class Producer {
 	}
 
 	/**
-	 * Gives the group up for now, as dropping a Rust `group::Producer` unfinished does: readers that
-	 * have not drained it end with `StreamCode.Cancel`, and the track lets it go as it would an
-	 * evicted group, so a reader that still wants it asks a fill for it again, though an end declared
-	 * above it settles clean only once the group is created again whole, skipped, or dropped. A no-op
+	 * Gives the group up for now. Readers can drain buffered frames before they end with
+	 * `StreamCode.Cancel`. The track releases the group so a reader can request it again. A declared
+	 * end above it settles cleanly only once the group is recreated whole, skipped, or dropped. A no-op
 	 * once the group finished, aborted, or skipped. Mirrors the Rust `group::Producer::abort`.
 	 */
 	abort(): void {
@@ -1051,7 +1057,7 @@ export class Producer {
 	}
 
 	/**
-	 * Declares that the group will never exist: readers that have not drained it end with
+	 * Declares that the group will never exist. Unread frames are discarded, readers end with
 	 * `StreamCode.Skip`, and its track records the key skipped for good, refusing to create it again,
 	 * which a relay forwards. A no-op once the group finished, aborted, or skipped. Mirrors the Rust
 	 * `group::Producer::skip`.
@@ -1070,7 +1076,8 @@ export class Producer {
 			outcome ??= new Error("group finished while a frame was being written");
 			if (open.kind === "plain") cut = open.frame;
 		}
-		const held = outcome !== null && this.#holds > 0;
+		const skipped = outcome instanceof StreamError && outcome.code === StreamCode.Skip;
+		const held = !skipped && outcome !== null && this.#holds > 0;
 		// A held copy's duplicate continues each mirror from the frame it reached, so a mirror
 		// drops the frame cut short before its reader takes it. One whose reader took it lost it.
 		if (held && cut) {
@@ -1086,6 +1093,12 @@ export class Producer {
 		}
 		cut?.done.set(outcome);
 		this.#state.flate?.finish();
+		if (skipped) {
+			// A skip retracts the prefix too, including on a copy held for recovery.
+			this.#starts = new Queue();
+			this.#state.discard();
+			for (const mirror of this.#mirrors?.keys() ?? []) mirror.discard();
+		}
 		this.#state.closed.set(outcome);
 
 		if (!held) this.#failHeld();
@@ -1676,7 +1689,7 @@ export class Consumer {
 	// Whether the read may go on past a close of the copy being read that names no end (a FIN
 	// without GROUP_END), with every frame it delivered read: the group may hold more, which the
 	// route that replaced the copy reads on from. A read that reaches the close (`decide`) judges
-	// it, once: it goes on while a newer route serves or is being spliced in, and otherwise ends
+	// it, once: recovery decides whether a newer route can continue it, and otherwise the read ends
 	// there for good, so every later look agrees. Until then it may go on, so the end is not yet final.
 	#continues(decide: boolean): boolean {
 		if (this.#ended || this.#released || !this.#recover || this.#verdict.peek()) return false;
@@ -1751,6 +1764,8 @@ export class Consumer {
 		hooks.groupReads = (group, reads) => group.#mirrored.reads?.(reads);
 		hooks.groupTimestamp = (group) =>
 			group.#state.unverified || group.#state.offset !== 0 ? undefined : group.#state.firstTimestamp;
+		// Frame timestamps never decrease. A tail bounds earlier groups without placing frame zero.
+		hooks.groupMinimum = (group) => (group.#state.unverified ? undefined : group.#state.firstTimestamp);
 		hooks.groupLatest = (group) => (group.#state.unverified ? undefined : group.#state.latestTimestamp);
 		hooks.unverifyGroup = (group) => {
 			group.#state.unverified = true;
@@ -1761,6 +1776,8 @@ export class Consumer {
 		};
 		hooks.groupIndex = (group) => group.#index();
 		hooks.groupTimedId = (group, index, timescale) => timedId(group.#state, timescale, index);
+		hooks.readerTimedFrame = (group, id, timescale) => timedFrame(group.#state, id, timescale);
+		hooks.readerChanged = (group) => group.#changed(true);
 		hooks.groupSettledFrames = (group) =>
 			group.#state.closed.peek() === null ? group.#state.total.peek() : undefined;
 		hooks.groupFirstFrame = (group) => group.#state.offset;

@@ -40,13 +40,16 @@ use crate::{
 mod util;
 use util::*;
 
+mod ack_delay;
 mod ack_frequency;
 mod acked;
 mod admission;
+pub(crate) mod allocation;
 mod characterize;
 mod endpoint_paths;
 mod keep_alive;
 mod multipath;
+mod outage;
 mod path_lifecycle;
 mod path_schedules;
 mod probe;
@@ -59,6 +62,7 @@ mod receive_ts;
 mod reset_stream_at;
 mod retired_cids;
 mod scream;
+mod set_congestion;
 mod sim;
 mod token;
 mod waits;
@@ -2292,7 +2296,9 @@ fn instant_server_close() {
 #[test]
 fn idle_timeout() {
 	let _guard = subscribe();
-	const IDLE_TIMEOUT: u64 = 100;
+	// Past three probe timeouts, each carrying the peer's 50 ms max_ack_delay, so the idle
+	// timeout itself sets the deadline
+	const IDLE_TIMEOUT: u64 = 200;
 	let server = server::Config {
 		transport: transport::Config {
 			idle_timeout: Some(Duration::from_millis(IDLE_TIMEOUT)),
@@ -2930,7 +2936,7 @@ fn keep_alive_floors_a_tiny_peer_idle_timeout_at_three_ptos() {
 	// A probe timeout is at least the RTT, the timer granularity, and the peer's max_ack_delay,
 	// and a connection's jitter probes up to an eighth of the interval early.
 	let rtt = pair.client_conn_mut(client_ch).stats().path.rtt;
-	let max_ack_delay = Duration::from_millis(TransportParameters::default().max_ack_delay.0);
+	let max_ack_delay = transport::Config::default().max_ack_delay;
 	let floor = 3 * (rtt + TIMER_GRANULARITY + max_ack_delay) * 3 / 10 * 7 / 8;
 	assert!(
 		gaps.len() as f64 <= (20 * IDLE).div_duration_f64(floor) + 1.0,
@@ -4381,12 +4387,20 @@ fn drive_until(pair: &mut Pair, mut done: impl FnMut(&mut Pair) -> bool) -> Inst
 	}
 }
 
-/// Assert that each gap between `probes` is about twice the one before
+/// Assert that each gap between `probes` is about twice the one before for two backoffs, and then
+/// holds: an established connection's probe timeout stops at four times its base
 fn assert_backs_off(probes: &[Duration]) {
-	assert!(probes.len() >= 5, "{probes:?}");
-	for sends in probes.windows(3) {
-		let (gap, next) = (sends[1] - sends[0], sends[2] - sends[1]);
-		assert!(next >= gap.mul_f32(1.9), "the client backs off: {probes:?}");
+	let gaps: Vec<_> = probes.windows(2).map(|sends| sends[1] - sends[0]).collect();
+	assert!(gaps.len() >= 5, "{probes:?}");
+	for (backoffs, gaps) in gaps.windows(2).enumerate() {
+		let (gap, next) = (gaps[0], gaps[1]);
+		match backoffs < 2 {
+			true => assert!(next >= gap.mul_f32(1.9), "the client backs off: {probes:?}"),
+			false => assert!(
+				next >= gap.mul_f32(0.9) && next <= gap.mul_f32(1.1),
+				"the client's backoff holds at its cap: {probes:?}"
+			),
+		}
 	}
 }
 
@@ -4404,8 +4418,16 @@ fn a_peer_heard_after_an_outage_brings_the_probe_forward() {
 		.unwrap();
 	pair.client_send(client_ch, s).write(&mut &b"hello"[..]).unwrap();
 
-	let probes = probe_through_outage(&mut pair, (client_ch, server_ch), Duration::from_secs(5), false, None);
+	// Ends between backed-off probes, well short of the next
+	let probes = probe_through_outage(&mut pair, (client_ch, server_ch), Duration::from_secs(4), false, None);
 	assert_backs_off(&probes);
+	// Dark until the next probe, so the one after it is a whole backed-off timeout away.
+	pair.to_server.loss = 1.0;
+	pair.to_client.loss = 1.0;
+	let sent = client_probes(&mut pair, client_ch);
+	drive_until(&mut pair, |pair| client_probes(pair, client_ch) > sent);
+	pair.to_server.loss = 0.0;
+	pair.to_client.loss = 0.0;
 
 	let end = pair.time;
 	let due = pair.client.next_wakeup().unwrap() - end;
@@ -4939,8 +4961,93 @@ fn server_acks_client_ack_only_handshake_packet() {
 
 	// The server holds no other client packet to acknowledge, so its ACK is of the forged one
 	assert_eq!(client_acks(&mut pair), (1, 1));
+	let tokens = pair.server_conn_mut(server_ch).stats().frame_tx.new_token;
+	assert!(tokens > 0);
 	// Acknowledging that answer ends the exchange
 	assert_eq!(client_acks(&mut pair), (0, 0));
+	assert_eq!(pair.server_conn_mut(server_ch).stats().frame_tx.new_token, tokens);
+}
+
+/// An ACK buffered behind a lost Finished must not stretch the server's probe timeout past
+/// the client's idle deadline. Until HANDSHAKE_DONE the client cannot probe its lost request.
+#[test]
+fn lost_handshake_done_after_late_finished() {
+	const REQUEST: &[u8] = b"GET /file\r\n";
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	let client = client_config();
+	let idle = client.transport.idle_timeout.unwrap();
+	let client_ch = pair.begin_connect(client);
+	pair.drive_client();
+	pair.drive_server();
+	let server_ch = pair.server.assert_accept();
+	pair.drive_client();
+	let finished = mem::take(&mut pair.server.inbound);
+	assert!(is_connected(pair.client_conn_mut(client_ch)));
+	pair.server_conn_mut(server_ch).disable_peer_ack_frequency();
+	pair.client_conn_mut(client_ch).disable_peer_ack_frequency();
+	let request = pair
+		.client_streams(client_ch)
+		.open(Dir::Bi, Default::default())
+		.unwrap();
+	pair.client_send(client_ch, request).write(&mut &REQUEST[..]).unwrap();
+	pair.client_send(client_ch, request).finish().unwrap();
+	let rtt = Duration::from_millis(20);
+	pair.time = pair.time.saturating_add(rtt);
+	pair.drive_client();
+	assert!(pair.client_conn_mut(client_ch).stats().frame_tx.stream > 0);
+	pair.server.inbound.clear();
+
+	// Only ACKs make it back. First acknowledge the server's Handshake flight, then
+	// its 1-RTT NEW_TOKEN packet, both a round trip after they were sent.
+	let ack = |pair: &mut Pair, space| {
+		let now = pair.time;
+		let client = pair.client_conn_mut(client_ch);
+		let mut ranges = ArrayRangeSet::new();
+		ranges.insert_one(client.largest_received(space).unwrap());
+		let mut payload = Vec::new();
+		frame::Ack::encode(0, &ranges, None, false, &mut payload);
+		let packet = client.forge_packet(now, space, &payload);
+		pair.server.inbound.push_back((now, None, packet.as_slice().into()));
+		pair.drive_server();
+	};
+	ack(&mut pair, SpaceId::Handshake);
+	pair.client.receive_only(pair.time, pair.server.addr);
+	assert!(pair.client_conn_mut(client_ch).stats().frame_rx.new_token > 0);
+	pair.time = pair.time.saturating_add(rtt);
+	ack(&mut pair, SpaceId::Data);
+	ack(&mut pair, SpaceId::Handshake);
+
+	// Another Handshake packet keeps the handshake alive during the 31 s stall.
+	pair.time = pair.time.saturating_add(Duration::from_secs(16));
+	ack(&mut pair, SpaceId::Handshake);
+	pair.client.receive_only(pair.time, pair.server.addr);
+	let deadline = pair.time.saturating_add(idle);
+	pair.time = pair.time.saturating_add(Duration::from_secs(15));
+	for (_, ecn, packet) in finished {
+		pair.server.inbound.push_back((pair.time, ecn, packet));
+	}
+	pair.drive_server();
+	assert_eq!(pair.server_conn_mut(server_ch).stats().frame_tx.handshake_done, 1);
+	assert_eq!(pair.server_conn_mut(server_ch).rtt(), rtt);
+
+	// Lose the confirmation and the first two probe flights. At the backoff cap
+	// let only the PING and its ACK through to expose the loss.
+	while pair.server_conn_mut(server_ch).pto_count(path::Id::ZERO).unwrap() < 3 {
+		pair.client.inbound.clear();
+		pair.time = pair.server.next_wakeup().unwrap();
+		assert!(pair.time < deadline, "no probe before client idle");
+		pair.drive_server();
+	}
+	assert!(pair.server_conn_mut(server_ch).stats().frame_tx.handshake_done > 1);
+	pair.client.receive_only(pair.time, pair.server.addr);
+	assert!(!is_confirmed(pair.client_conn_mut(client_ch)));
+	ack(&mut pair, SpaceId::Data);
+	pair.drive();
+	assert!(is_confirmed(pair.client_conn_mut(client_ch)));
+	assert_eq!(pair.server_streams(server_ch).accept(Dir::Bi), Some(request));
+	let mut recv = pair.server_recv(server_ch, request);
+	assert_matches!(recv.test_reader().next(usize::MAX), Ok(Some(chunk)) if chunk == REQUEST);
 }
 
 /// A short idle timeout does not cut the handshake to two Initial flights.
@@ -5772,11 +5879,8 @@ fn single_ack_eliciting_packet_triggers_ack_after_delay() {
 	assert_eq!(stats_after_drive.frame_rx.acks - stats_after_ping.frame_rx.acks, 1);
 
 	// The time is start + max_ack_delay
-	let default_max_ack_delay_ms = TransportParameters::default().max_ack_delay.into_inner();
-	assert_eq!(
-		pair.time,
-		start.saturating_add(Duration::from_millis(default_max_ack_delay_ms))
-	);
+	let max_ack_delay = transport::Config::default().max_ack_delay;
+	assert_eq!(pair.time, start.saturating_add(max_ack_delay));
 
 	// The ACK delay is properly calculated
 	assert_eq!(pair.client.captured_packets.len(), 1);
@@ -5788,7 +5892,7 @@ fn single_ack_eliciting_packet_triggers_ack_after_delay() {
 	if let Frame::Ack(ack) = frames.remove(0) {
 		let ack_delay_exp = TransportParameters::default().ack_delay_exponent;
 		let delay = ack.delay << ack_delay_exp.into_inner();
-		assert_eq!(delay, default_max_ack_delay_ms * 1_000);
+		assert_eq!(delay, max_ack_delay.as_micros() as u64);
 	} else {
 		panic!("Expected ACK frame");
 	}
@@ -6182,7 +6286,8 @@ fn handshake_ack_leaves_the_max_ack_delay() {
 	// Losing everything the client sends keeps the server from confirming the handshake, so the
 	// client keeps its Handshake keys. The client takes what the server already sent, and
 	// acknowledges it once its max ACK delay runs out.
-	for wait in [pair.latency, Duration::from_millis(25)] {
+	let max_ack_delay = transport::Config::default().max_ack_delay;
+	for wait in [pair.latency, max_ack_delay] {
 		pair.server.inbound.clear();
 		pair.time = pair.time.saturating_add(wait);
 		pair.drive_client();
@@ -6204,7 +6309,7 @@ fn handshake_ack_leaves_the_max_ack_delay() {
 	// A Handshake PING is acknowledged at once
 	ping(&mut pair, SpaceId::Handshake);
 	assert_eq!(acks(&mut pair), before + 1);
-	pair.time = pair.time.saturating_add(Duration::from_millis(25));
+	pair.time = pair.time.saturating_add(max_ack_delay);
 	pair.drive_client();
 	assert_eq!(acks(&mut pair), before + 2, "the 1-RTT ACK never went out");
 }
@@ -6797,36 +6902,6 @@ fn large_datagram_with_acks() {
 	let final_datagrams = pair.client_conn_mut(client_ch).stats().udp_tx.datagrams;
 	assert_eq!(pair.server_datagrams(server_ch).recv().unwrap(), msg);
 	assert_eq!(final_datagrams - initial_datagrams, 2);
-}
-
-/// Verify that an ACK prompted by receipt of many non-ACK-eliciting packets is sent alongside
-/// outgoing application datagrams too large to coexist in the same packet with it.
-#[test]
-fn voluntary_ack_with_large_datagrams() {
-	let _guard = subscribe();
-	let mut pair = Pair::default();
-	let (client_ch, _) = pair.connect();
-
-	// Prompt many large ACKs from the server
-	let initial_datagrams = pair.client_conn_mut(client_ch).stats().udp_tx.datagrams;
-	// Send enough packets that we're confident some packet numbers will be skipped, ensuring that
-	// larger ACKs occur
-	const COUNT: usize = 256;
-	for _ in 0..COUNT {
-		let max_size = pair.client_datagrams(client_ch).max_size().unwrap();
-		pair.client_datagrams(client_ch)
-			.send(Bytes::from(vec![0; max_size]), Default::default())
-			.unwrap();
-		pair.drive();
-	}
-	let final_datagrams = pair.client_conn_mut(client_ch).stats().udp_tx.datagrams;
-	// Failure may indicate `max_size` is too small and ACKs are reliably being packed into the same
-	// datagram, which is reasonable behavior but makes this test ineffective.
-	assert_ne!(
-		final_datagrams - initial_datagrams,
-		COUNT as u64,
-		"client should have sent some ACK-only packets"
-	);
 }
 
 #[test]

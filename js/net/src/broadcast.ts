@@ -9,6 +9,7 @@ import * as cache from "./cache.ts";
 import * as datagram from "./datagram.ts";
 import { NotFound, StreamCode, StreamError } from "./error.ts";
 import type { Consumer as GroupConsumer } from "./group.ts";
+import { type Incarnation, incarnation } from "./hop.ts";
 import type * as Identity from "./identity.ts";
 import { holeError, hooks } from "./internal.ts";
 import { Listing, listTracks, makeLister, type Tracks } from "./listing.ts";
@@ -79,7 +80,7 @@ class BroadcastState {
 
 // A new track of the broadcast, caching into its pool: its metadata copy when `meta`.
 function createProducer(state: BroadcastState, name: string, meta = false): track.Producer {
-	const producer = hooks.pendingTrack(name);
+	const producer = hooks.pendingTrack(name, state.closed);
 	hooks.poolTrack(producer, state.pool);
 	if (meta) hooks.metaTrack(producer);
 	return producer;
@@ -117,6 +118,7 @@ function createDatagrams(
 		const existing = state.datagrams.get(name);
 		if (existing?.closed.peek() === undefined && existing) return undefined;
 		producer = new datagram.Producer(name, info);
+		hooks.bindDatagrams(producer, state.closed);
 		state.datagrams.set(name, producer);
 		void producer.closed.then(() => {
 			if (state.datagrams.get(name) === producer) state.datagrams.delete(name);
@@ -136,6 +138,7 @@ function datagrams(state: BroadcastState, name: string): datagram.Consumer {
 	const existing = liveDatagrams(state, name);
 	if (existing) return existing;
 	const producer = hooks.pendingDatagrams(name);
+	hooks.bindDatagrams(producer, state.closed);
 	const consumer = producer.consume();
 	if (!state.datagramServed) {
 		hooks.abortDatagrams(producer, new NotFound(`datagram track ${name}`));
@@ -380,7 +383,11 @@ async function fetchGroup(
 					// now: an in-progress group must keep receiving frames for its lifetime
 					// (mirrors Rust poll_fetch), and a failed group's unread frames stay in the
 					// cache's reach, expirable, until the caller lets them go.
-					void hooks.groupDone(recv.group).then(() => subscriber.close());
+					// A wire publisher still needs the timeline for Max Age while its FIN drains,
+					// even after the group reader has released its last frame.
+					if (options.drain && !options.drain.aborted)
+						options.drain.addEventListener("abort", () => subscriber.close(), { once: true });
+					else void hooks.groupDone(recv.group).then(() => subscriber.close());
 					return recv.group;
 				case "drop":
 					// A copy that failed for no verdict of its own (not stale, not skipped) says nothing of
@@ -593,6 +600,7 @@ interface Shared {
 	state: BroadcastState;
 	path: Path.Valid;
 	identity?: Identity.Valid;
+	epoch?: bigint;
 	unlisted?: boolean;
 }
 
@@ -612,6 +620,7 @@ export class Consumer {
 	#state: BroadcastState;
 	#path: Path.Valid;
 	#identity?: Identity.Valid;
+	#epoch?: bigint;
 	// Served on request through a route claiming a shorter prefix, which names no broadcast to list.
 	#unlisted: boolean;
 
@@ -622,6 +631,7 @@ export class Consumer {
 	protected constructor(shared?: Shared) {
 		this.#path = shared?.path ?? Path.empty();
 		this.#identity = shared?.identity;
+		this.#epoch = shared?.epoch;
 		this.#unlisted = shared?.unlisted ?? false;
 		if (shared) {
 			this.#state = shared.state;
@@ -659,7 +669,8 @@ export class Consumer {
 			if (target instanceof Consumer) target.#path = path;
 			else stampProducer(target, path);
 		};
-		hooks.stampIdentity = (target, identity) => {
+		hooks.stampIdentity = (target, identity, epoch) => {
+			target.#epoch = epoch;
 			target.#identity = identity;
 		};
 		hooks.stampUnlisted = (target) => {
@@ -702,6 +713,11 @@ export class Consumer {
 		return this.#identity;
 	}
 
+	/** The route incarnation at resolution, unchanged by later switches. Standalone broadcasts return undefined. */
+	get incarnation(): Incarnation | undefined {
+		return this.#identity === undefined ? undefined : incarnation(this.#identity, this.#epoch);
+	}
+
 	/**
 	 * Settles with `null` once the broadcast closes; a broadcast end carries no cause.
 	 * Peek it synchronously (`undefined` while open), observe it reactively, or `await` it.
@@ -737,6 +753,7 @@ export class Consumer {
 			state: this.#state,
 			path: this.#path,
 			identity: this.#identity,
+			epoch: this.#epoch,
 			unlisted: this.#unlisted,
 		} satisfies Shared as never;
 	}

@@ -41,9 +41,13 @@ fn fit(range: Range<u64>, mut max_len: usize) -> (u64, bool) {
 	if range.start != 0 {
 		max_len -= VarInt::size(unsafe { VarInt::from_u64_unchecked(range.start) });
 	}
-	if range.end - range.start < max_len as u64 {
+	let len = range.end - range.start;
+	if len < max_len as u64 {
 		encode_length = true;
-		max_len -= 8;
+		// The length takes no more bytes than all of `range`'s would, so only a range a few bytes
+		// short of filling the packet splits.
+		// SAFETY: stream offsets, and so lengths, stay below 2^62 (RFC 9000 section 4.5)
+		max_len -= VarInt::size(unsafe { VarInt::from_u64_unchecked(len) });
 	}
 	let end = range.end.min((max_len as u64).saturating_add(range.start));
 	(end, encode_length)
@@ -82,31 +86,39 @@ impl SendBuffer {
 		}
 
 		// A bandwidth probe's duplicate can deliver a range already queued for retransmission
-		self.retransmits.remove(range.clone());
-		self.acks.insert(range);
+		if !self.retransmits.is_empty() {
+			self.retransmits.remove(range.clone());
+		}
 
-		while self.acks.min() == Some(self.offset - self.unacked_len as u64) {
-			let prefix = self.acks.pop_min().unwrap();
-			let mut to_advance = (prefix.end - prefix.start) as usize;
+		let prefix = if range.start == base_offset && self.acks.is_empty() {
+			range
+		} else {
+			// Merge first so an overlapping or adjacent ACK extends this prefix.
+			self.acks.insert(range);
+			if self.acks.min() != Some(base_offset) {
+				return;
+			}
+			self.acks.pop_min().unwrap()
+		};
+		let mut to_advance = (prefix.end - prefix.start) as usize;
 
-			self.unacked_len -= to_advance;
-			while to_advance > 0 {
-				let front = self.unacked_segments.front_mut().expect("Expected buffered data");
+		self.unacked_len -= to_advance;
+		while to_advance > 0 {
+			let front = self.unacked_segments.front_mut().expect("Expected buffered data");
 
-				if front.data.len() <= to_advance {
-					to_advance -= front.data.len();
-					self.unacked_segments.pop_front();
-					self.front_trimmed = 0;
+			if front.data.len() <= to_advance {
+				to_advance -= front.data.len();
+				self.unacked_segments.pop_front();
+				self.front_trimmed = 0;
 
-					if self.unacked_segments.len() * 4 < self.unacked_segments.capacity() {
-						self.unacked_segments.shrink_to_fit();
-					}
-				} else {
-					front.data.advance(to_advance);
-					front.offset += to_advance as u64;
-					self.front_trimmed += to_advance;
-					to_advance = 0;
+				if self.unacked_segments.len() * 4 < self.unacked_segments.capacity() {
+					self.unacked_segments.shrink_to_fit();
 				}
+			} else {
+				front.data.advance(to_advance);
+				front.offset += to_advance as u64;
+				self.front_trimmed += to_advance;
+				to_advance = 0;
 			}
 		}
 	}
@@ -272,273 +284,4 @@ impl SendBuffer {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn fragment_with_length() {
-		let mut buf = SendBuffer::new();
-		const MSG: &[u8] = b"Hello, world!";
-		buf.write(MSG.into());
-		// 0 byte offset => 19 bytes left => 13 byte data isn't enough
-		// with 8 bytes reserved for length 11 payload bytes will fit
-		assert_eq!(buf.poll_transmit(19), (0..11, true));
-		assert_eq!(buf.poll_transmit(MSG.len() + 16 - 11), (11..MSG.len() as u64, true));
-		assert_eq!(buf.poll_transmit(58), (MSG.len() as u64..MSG.len() as u64, true));
-	}
-
-	#[test]
-	fn fragment_without_length() {
-		let mut buf = SendBuffer::new();
-		const MSG: &[u8] = b"Hello, world with some extra data!";
-		buf.write(MSG.into());
-		// 0 byte offset => 19 bytes left => can be filled by 34 bytes payload
-		assert_eq!(buf.poll_transmit(19), (0..19, false));
-		assert_eq!(buf.poll_transmit(MSG.len() - 19 + 1), (19..MSG.len() as u64, false));
-		assert_eq!(buf.poll_transmit(58), (MSG.len() as u64..MSG.len() as u64, true));
-	}
-
-	#[test]
-	fn reserves_encoded_offset() {
-		let mut buf = SendBuffer::new();
-
-		// Pretend we have more than 1 GB of data in the buffer
-		let chunk: Bytes = Bytes::from_static(&[0; 1024 * 1024]);
-		for _ in 0..1025 {
-			buf.write(chunk.clone());
-		}
-
-		const SIZE1: u64 = 64;
-		const SIZE2: u64 = 16 * 1024;
-		const SIZE3: u64 = 1024 * 1024 * 1024;
-
-		// Offset 0 requires no space
-		assert_eq!(buf.poll_transmit(16), (0..16, false));
-		buf.retransmit(0..16);
-		assert_eq!(buf.poll_transmit(16), (0..16, false));
-		let mut transmitted = 16u64;
-
-		// Offset 16 requires 1 byte
-		assert_eq!(
-			buf.poll_transmit((SIZE1 - transmitted + 1) as usize),
-			(transmitted..SIZE1, false)
-		);
-		buf.retransmit(transmitted..SIZE1);
-		assert_eq!(
-			buf.poll_transmit((SIZE1 - transmitted + 1) as usize),
-			(transmitted..SIZE1, false)
-		);
-		transmitted = SIZE1;
-
-		// Offset 64 requires 2 bytes
-		assert_eq!(
-			buf.poll_transmit((SIZE2 - transmitted + 2) as usize),
-			(transmitted..SIZE2, false)
-		);
-		buf.retransmit(transmitted..SIZE2);
-		assert_eq!(
-			buf.poll_transmit((SIZE2 - transmitted + 2) as usize),
-			(transmitted..SIZE2, false)
-		);
-		transmitted = SIZE2;
-
-		// Offset 16384 requires requires 4 bytes
-		assert_eq!(
-			buf.poll_transmit((SIZE3 - transmitted + 4) as usize),
-			(transmitted..SIZE3, false)
-		);
-		buf.retransmit(transmitted..SIZE3);
-		assert_eq!(
-			buf.poll_transmit((SIZE3 - transmitted + 4) as usize),
-			(transmitted..SIZE3, false)
-		);
-		transmitted = SIZE3;
-
-		// Offset 1GB requires 8 bytes
-		assert_eq!(
-			buf.poll_transmit(chunk.len() + 8),
-			(transmitted..transmitted + chunk.len() as u64, false)
-		);
-		buf.retransmit(transmitted..transmitted + chunk.len() as u64);
-		assert_eq!(
-			buf.poll_transmit(chunk.len() + 8),
-			(transmitted..transmitted + chunk.len() as u64, false)
-		);
-	}
-
-	#[test]
-	fn multiple_segments() {
-		let mut buf = SendBuffer::new();
-		const MSG: &[u8] = b"Hello, world!";
-		const MSG_LEN: u64 = MSG.len() as u64;
-
-		const SEG1: &[u8] = b"He";
-		buf.write(SEG1.into());
-		const SEG2: &[u8] = b"llo,";
-		buf.write(SEG2.into());
-		const SEG3: &[u8] = b" w";
-		buf.write(SEG3.into());
-		const SEG4: &[u8] = b"o";
-		buf.write(SEG4.into());
-		const SEG5: &[u8] = b"rld!";
-		buf.write(SEG5.into());
-
-		assert_eq!(aggregate_unacked(&buf), MSG);
-
-		assert_eq!(buf.poll_transmit(16), (0..8, true));
-		assert_eq!(get(&buf, 0..8), [SEG1, SEG2, SEG3]);
-		assert_eq!(get(&buf, 3..7), [&SEG2[1..], &SEG3[..1]]);
-
-		assert_eq!(buf.poll_transmit(16), (8..MSG_LEN, true));
-		assert_eq!(get(&buf, 8..MSG_LEN), [SEG4, SEG5]);
-		assert_eq!(get(&buf, 10..12), [&SEG5[1..3]]);
-
-		// A FIN alone carries no data
-		assert_eq!(buf.poll_transmit(42), (MSG_LEN..MSG_LEN, true));
-		assert!(get(&buf, MSG_LEN..MSG_LEN).concat().is_empty());
-
-		// Now drain the segments, which moves where the retained data starts
-		buf.ack(0..1);
-		assert_eq!(aggregate_unacked(&buf), &MSG[1..]);
-		assert_eq!(get(&buf, 1..3), [&SEG1[1..], &SEG2[..1]]);
-		buf.ack(0..3);
-		assert_eq!(aggregate_unacked(&buf), &MSG[3..]);
-		assert_eq!(get(&buf, 3..7), [&SEG2[1..], &SEG3[..1]]);
-		buf.ack(3..5);
-		assert_eq!(aggregate_unacked(&buf), &MSG[5..]);
-		buf.ack(7..9);
-		assert_eq!(aggregate_unacked(&buf), &MSG[5..]);
-		// Acknowledged data past a hole is still retained, and still found by offset
-		assert_eq!(get(&buf, 5..10), [&SEG2[3..], SEG3, SEG4, &SEG5[..1]]);
-		buf.ack(4..7);
-		assert_eq!(aggregate_unacked(&buf), &MSG[9..]);
-		buf.ack(0..MSG_LEN);
-		assert_eq!(aggregate_unacked(&buf), &[] as &[u8]);
-		assert!(get(&buf, MSG_LEN..MSG_LEN).concat().is_empty());
-	}
-
-	#[test]
-	fn retransmit() {
-		let mut buf = SendBuffer::new();
-		const MSG: &[u8] = b"Hello, world with extra data!";
-		buf.write(MSG.into());
-		// Transmit two frames
-		assert_eq!(buf.poll_transmit(16), (0..16, false));
-		assert_eq!(buf.poll_transmit(16), (16..23, true));
-		// Lose the first, but not the second
-		buf.retransmit(0..16);
-		// Ensure we only retransmit the lost frame, then continue sending fresh data
-		assert_eq!(buf.poll_transmit(16), (0..16, false));
-		assert_eq!(buf.poll_transmit(16), (23..MSG.len() as u64, true));
-		// Lose the second frame
-		buf.retransmit(16..23);
-		assert_eq!(buf.poll_transmit(16), (16..23, true));
-	}
-
-	/// A duplicate can deliver data before its original is declared lost, so a loss resends
-	/// only what no copy delivered
-	#[test]
-	fn retransmit_skips_acked() {
-		let mut buf = SendBuffer::new();
-		const MSG: &[u8] = b"Hello, world with extra data!";
-		buf.write(MSG.into());
-		assert_eq!(buf.poll_transmit(64), (0..29, true));
-		buf.ack(0..4);
-		buf.ack(10..20);
-		buf.retransmit(0..29);
-		assert_eq!(buf.poll_transmit(64), (4..10, true));
-		assert_eq!(buf.poll_transmit(64), (20..29, true));
-		assert_eq!(buf.poll_transmit(64), (29..29, true));
-	}
-
-	#[test]
-	fn duplicate() {
-		let mut buf = SendBuffer::new();
-		const MSG: &[u8] = b"Hello, world with extra data!";
-		buf.write(MSG.into());
-		assert_eq!(buf.poll_transmit(64), (0..29, true));
-		buf.ack(0..4);
-		// Starts past the acknowledged prefix and leaves nothing queued to retransmit
-		assert_eq!(buf.duplicate(0..29, 16), Some((4..19, false)));
-		assert_eq!(buf.poll_transmit(64), (29..29, true));
-		// Nothing past a truncation or the acknowledged prefix is sent again
-		buf.truncate(20);
-		assert_eq!(buf.duplicate(16..29, 64), Some((16..20, true)));
-		assert_eq!(buf.duplicate(0..4, 64), None);
-	}
-
-	#[test]
-	fn ack() {
-		let mut buf = SendBuffer::new();
-		const MSG: &[u8] = b"Hello, world!";
-		buf.write(MSG.into());
-		assert_eq!(buf.poll_transmit(16), (0..8, true));
-		buf.ack(0..8);
-		assert_eq!(aggregate_unacked(&buf), &MSG[8..]);
-	}
-
-	#[test]
-	fn reordered_ack() {
-		let mut buf = SendBuffer::new();
-		const MSG: &[u8] = b"Hello, world with extra data!";
-		buf.write(MSG.into());
-		assert_eq!(buf.poll_transmit(16), (0..16, false));
-		assert_eq!(buf.poll_transmit(16), (16..23, true));
-		buf.ack(16..23);
-		assert_eq!(aggregate_unacked(&buf), MSG);
-		buf.ack(0..16);
-		assert_eq!(aggregate_unacked(&buf), &MSG[23..]);
-		assert!(buf.acks.is_empty());
-	}
-
-	#[test]
-	fn truncate_keeps_prefix() {
-		let mut buf = SendBuffer::new();
-		buf.write(Bytes::from_static(b"Hello, "));
-		buf.write(Bytes::from_static(b"world!"));
-		assert_eq!(buf.poll_transmit(16), (0..8, true));
-		buf.ack(0..2);
-		buf.retransmit(2..8);
-
-		buf.truncate(9);
-		assert_eq!(aggregate_unacked(&buf), b"llo, wo");
-		assert_eq!(buf.offset(), 9);
-		assert_eq!(get(&buf, 4..9), [&b"o, "[..], &b"wo"[..]]);
-		// The lost range is retransmitted, then the unsent byte before the truncation
-		assert_eq!(buf.poll_transmit(16), (2..8, true));
-		assert_eq!(buf.poll_transmit(16), (8..9, true));
-		assert!(!buf.has_unsent_data());
-
-		// Late acks and losses past the truncation are ignored
-		buf.ack(9..13);
-		buf.retransmit(9..13);
-		assert!(!buf.has_unsent_data());
-		buf.ack(2..9);
-		assert!(buf.is_fully_acked());
-		assert_eq!(buf.buffered(), 0);
-	}
-
-	#[test]
-	fn truncate_acked_prefix() {
-		let mut buf = SendBuffer::new();
-		buf.write(Bytes::from_static(b"Hello, world!"));
-		assert_eq!(buf.poll_transmit(16), (0..8, true));
-		buf.ack(0..8);
-		buf.truncate(4);
-		assert!(buf.is_fully_acked());
-		assert!(!buf.has_unsent_data());
-		assert_eq!(buf.buffered(), 0);
-	}
-
-	fn aggregate_unacked(buf: &SendBuffer) -> Vec<u8> {
-		let mut result = Vec::new();
-		for segment in buf.unacked_segments.iter() {
-			result.extend_from_slice(&segment.data);
-		}
-		result
-	}
-
-	fn get(buf: &SendBuffer, offsets: Range<u64>) -> Vec<&[u8]> {
-		buf.get(offsets).collect()
-	}
-}
+mod test;

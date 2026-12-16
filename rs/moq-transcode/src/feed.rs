@@ -1,5 +1,5 @@
 //! The shared live decode: one source subscription and one decoder per
-//! broadcast, fanned out to every rung with live demand.
+//! source track, fanned out to every rung with live demand.
 //!
 //! Rungs used to subscribe and decode independently, so N active rungs decoded
 //! the same source N times. NVDEC throughput (and upstream bandwidth) then
@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use hang::catalog::VideoConfig;
 use moq_mux::container::Container as _;
+use moq_net::track::Position;
 use tokio::sync::broadcast;
 
 use crate::Error;
@@ -42,7 +43,7 @@ pub(crate) const CAPACITY: usize = 128;
 
 /// One item of the shared live feed, in stream order.
 #[derive(Clone)]
-pub(crate) enum Item {
+pub(crate) enum Item<T> {
 	/// Source starts its publisher declared it never produces, sent ahead of the group above
 	/// them, or with the next group when the skip trailed that one. A rung mirroring the source
 	/// declares them too, so a lite-07 reader of its output never waits on a pause between groups.
@@ -53,8 +54,8 @@ pub(crate) enum Item {
 	/// A decoded frame of the current group. Cloning is cheap (`Arc`), and a GPU
 	/// frame stays on the GPU for every receiving rung.
 	Frame {
-		frame: Arc<moq_video::Frame>,
-		ready: kio::clock::Instant,
+		frame: T,
+		ready: Option<kio::clock::Instant>,
 	},
 	/// The current group ended cleanly, with its exclusive end if known.
 	End(Option<u64>),
@@ -66,48 +67,145 @@ pub(crate) enum Item {
 	Lost,
 }
 
+/// One media type's decoder behind the shared subscription.
+pub(crate) trait Source: Clone + Send + Sync + 'static {
+	type Options: Send + Sync;
+	type Decoder: Send;
+	type Frame: Clone + Send;
+	/// Whether decoding a group depends on packets from earlier groups.
+	const CONTINUOUS: bool;
+
+	fn wire(&self) -> Result<moq_mux::catalog::hang::Wire, Error>;
+	fn open(&self, options: &Self::Options) -> impl Future<Output = Result<Self::Decoder, Error>> + Send;
+	fn decode(
+		decoder: &mut Self::Decoder,
+		frame: moq_mux::container::Frame,
+		cached: bool,
+		sender: &broadcast::Sender<Item<Self::Frame>>,
+	) -> impl Future<Output = Result<(), Error>> + Send;
+	fn boundary(
+		decoder: &mut Self::Decoder,
+		end: Option<moq_net::Timestamp>,
+		sender: &broadcast::Sender<Item<Self::Frame>>,
+	) -> impl Future<Output = Result<(), Error>> + Send;
+	/// Discard the tail of a group the source abandoned before its end.
+	fn lost(decoder: &mut Self::Decoder) -> impl Future<Output = Result<(), Error>> + Send;
+	fn finish(_decoder: &mut Self::Decoder, _sender: &broadcast::Sender<Item<Self::Frame>>) -> Result<(), Error> {
+		Ok(())
+	}
+}
+
+pub(crate) struct VideoDecoder {
+	sink: moq_video::decode::Sink,
+	// A decoder can hold cached pictures until a later input or flush.
+	cached: usize,
+}
+
+impl Source for VideoConfig {
+	type Options = moq_video::decode::Config;
+	type Decoder = VideoDecoder;
+	type Frame = Arc<moq_video::Frame>;
+	const CONTINUOUS: bool = false;
+
+	fn wire(&self) -> Result<moq_mux::catalog::hang::Wire, Error> {
+		Ok(moq_mux::catalog::hang::Wire::try_from(self)?)
+	}
+
+	async fn open(&self, options: &Self::Options) -> Result<Self::Decoder, Error> {
+		// The sink keeps a Windows decoder's COM apartment on its own thread.
+		Ok(VideoDecoder {
+			sink: moq_video::decode::Sink::open(self, options).await?,
+			cached: 0,
+		})
+	}
+
+	async fn decode(
+		decoder: &mut Self::Decoder,
+		frame: moq_mux::container::Frame,
+		cached: bool,
+		sender: &broadcast::Sender<Item<Self::Frame>>,
+	) -> Result<(), Error> {
+		decoder.cached += usize::from(cached);
+		decoder
+			.sink
+			.decode(frame.payload, frame.timestamp, frame.keyframe)
+			.await?;
+		pictures(decoder, sender)
+	}
+
+	async fn boundary(
+		decoder: &mut Self::Decoder,
+		_: Option<moq_net::Timestamp>,
+		sender: &broadcast::Sender<Item<Self::Frame>>,
+	) -> Result<(), Error> {
+		// A buffered decoder still owns this GOP's tail. It must precede the next IDR.
+		decoder.sink.flush().await?;
+		pictures(decoder, sender)?;
+		decoder.cached = 0;
+		Ok(())
+	}
+
+	async fn lost(decoder: &mut Self::Decoder) -> Result<(), Error> {
+		// The next IDR starts clean without reopening the hardware session.
+		decoder.sink.flush().await?;
+		while decoder.sink.receive()?.is_some() {}
+		decoder.cached = 0;
+		Ok(())
+	}
+}
+
+fn pictures(decoder: &mut VideoDecoder, sender: &broadcast::Sender<Item<Arc<moq_video::Frame>>>) -> Result<(), Error> {
+	while let Some(decoded) = decoder.sink.receive()? {
+		let _ = sender.send(Item::Frame {
+			frame: Arc::new(decoded),
+			ready: (decoder.cached == 0).then(kio::clock::now),
+		});
+		decoder.cached = decoder.cached.saturating_sub(1);
+	}
+	Ok(())
+}
+
 /// Handle to the shared live decode of one source track. Cloning shares the
 /// same underlying feed.
 #[derive(Clone)]
-pub(crate) struct Feed {
-	inner: Arc<Inner>,
+pub(crate) struct Feed<S: Source = VideoConfig> {
+	inner: Arc<Inner<S>>,
 }
 
-struct Inner {
-	/// The source broadcast, whose media track is looked up only while listeners
-	/// exist.
+struct Inner<S: Source> {
+	/// The source broadcast, queried for media only while listeners exist.
 	broadcast: moq_net::broadcast::Consumer,
 	/// The source media track's name.
 	name: String,
 	/// The source rendition's catalog entry (codec + container).
-	config: VideoConfig,
+	config: S,
 	/// The decoder: which implementation, and where its frames live.
-	decoder: moq_video::decode::Config,
-	state: Mutex<State>,
+	decoder: S::Options,
+	state: Mutex<State<S::Frame>>,
 }
 
-#[derive(Default)]
-struct State {
+struct State<T> {
 	listeners: usize,
-	/// The running decode session's channel; `None` while idle.
-	sender: Option<broadcast::Sender<Item>>,
-	task: Option<tokio::task::JoinHandle<()>>,
+	running: Option<Running<T>>,
 }
 
-impl Feed {
-	pub(crate) fn new(
-		broadcast: moq_net::broadcast::Consumer,
-		name: String,
-		config: VideoConfig,
-		decoder: moq_video::decode::Config,
-	) -> Self {
+struct Running<T> {
+	sender: broadcast::Sender<Item<T>>,
+	task: tokio::task::JoinHandle<()>,
+}
+
+impl<S: Source> Feed<S> {
+	pub(crate) fn new(broadcast: moq_net::broadcast::Consumer, name: String, config: S, decoder: S::Options) -> Self {
 		Self {
 			inner: Arc::new(Inner {
 				broadcast,
 				name,
 				config,
 				decoder,
-				state: Mutex::new(State::default()),
+				state: Mutex::new(State {
+					listeners: 0,
+					running: None,
+				}),
 			}),
 		}
 	}
@@ -115,22 +213,21 @@ impl Feed {
 	/// Attach to the live feed, starting the shared decode session if idle.
 	/// A listener attached mid-group sees frames without their [`Item::Group`];
 	/// wait for the next boundary before producing.
-	pub(crate) fn listen(&self) -> Listener {
+	pub(crate) fn listen(&self) -> Listener<S> {
 		let mut state = self.inner.state.lock().unwrap();
 		state.listeners += 1;
 		// A finished session may not have cleared itself yet (its final lock
 		// races this one); subscribing to it would only ever yield Closed, so
 		// treat it as idle and start fresh.
-		if state.task.as_ref().is_some_and(|task| task.is_finished()) {
-			state.sender = None;
-			state.task = None;
-		}
-		if state.sender.is_none() {
-			let (sender, _) = broadcast::channel(CAPACITY);
-			state.task = Some(tokio::spawn(run(self.inner.clone(), sender.clone())));
-			state.sender = Some(sender);
-		}
-		let receiver = state.sender.as_ref().expect("sender ensured above").subscribe();
+		let receiver = match &state.running {
+			Some(running) if !running.task.is_finished() => running.sender.subscribe(),
+			_ => {
+				let (sender, receiver) = broadcast::channel(CAPACITY);
+				let task = tokio::spawn(run(self.inner.clone(), sender.clone()));
+				state.running = Some(Running { sender, task });
+				receiver
+			}
+		};
 		Listener {
 			feed: self.clone(),
 			receiver,
@@ -140,16 +237,16 @@ impl Feed {
 
 /// One rung's attachment to the shared feed. Dropping it detaches; dropping
 /// the last one stops the shared subscription and decoder.
-pub(crate) struct Listener {
-	feed: Feed,
-	receiver: broadcast::Receiver<Item>,
+pub(crate) struct Listener<S: Source = VideoConfig> {
+	feed: Feed<S>,
+	receiver: broadcast::Receiver<Item<S::Frame>>,
 }
 
-impl Listener {
+impl<S: Source> Listener<S> {
 	/// The next feed item, or `None` when the feed died mid-stream (a source
 	/// error, or a decoder that would not open; a clean source end arrives as
 	/// [`Item::Finished`] first).
-	pub(crate) async fn recv(&mut self) -> Option<Item> {
+	pub(crate) async fn recv(&mut self) -> Option<Item<S::Frame>> {
 		match self.receiver.recv().await {
 			Ok(item) => Some(item),
 			Err(broadcast::error::RecvError::Lagged(_)) => Some(Item::Lost),
@@ -158,15 +255,14 @@ impl Listener {
 	}
 }
 
-impl Drop for Listener {
+impl<S: Source> Drop for Listener<S> {
 	fn drop(&mut self) {
 		let mut state = self.feed.inner.state.lock().unwrap();
 		state.listeners -= 1;
 		if state.listeners == 0 {
 			// Last listener out: stop decoding and release the subscription.
-			state.sender = None;
-			if let Some(task) = state.task.take() {
-				task.abort();
+			if let Some(running) = state.running.take() {
+				running.task.abort();
 			}
 		}
 	}
@@ -174,7 +270,7 @@ impl Drop for Listener {
 
 /// One decode session: runs until the source ends or errors, then clears
 /// itself from the feed state so the next listener starts a fresh session.
-async fn run(inner: Arc<Inner>, sender: broadcast::Sender<Item>) {
+async fn run<S: Source>(inner: Arc<Inner<S>>, sender: broadcast::Sender<Item<S::Frame>>) {
 	match decode(&inner, &sender).await {
 		// Dropping the sender after Finished closes every listener cleanly.
 		Ok(()) => {
@@ -187,32 +283,40 @@ async fn run(inner: Arc<Inner>, sender: broadcast::Sender<Item>) {
 	let mut state = inner.state.lock().unwrap();
 	// Only clear if this session is still the current one: a full teardown and
 	// restart may have raced this exit.
-	if state.sender.as_ref().is_some_and(|s| s.same_channel(&sender)) {
-		state.sender = None;
-		state.task = None;
+	if state
+		.running
+		.as_ref()
+		.is_some_and(|run| run.sender.same_channel(&sender))
+	{
+		state.running = None;
+	}
+}
+
+/// Video GOPs decode independently in arrival order. Audio must feed packets
+/// in presentation order even if QUIC delivered a newer group first.
+enum Groups {
+	Independent(Box<moq_net::track::Subscriber>),
+	Continuous(Box<moq_net::track::Ordered>),
+}
+
+impl Groups {
+	fn is_skipped(&self, range: std::ops::Range<u64>) -> bool {
+		match self {
+			Self::Independent(reader) => reader.is_skipped(range),
+			Self::Continuous(reader) => reader.is_skipped(range),
+		}
 	}
 }
 
 /// Subscribe to the source and decode group for group into the channel.
-/// Decodes at the stream's native size: the rungs share these frames, so
-/// per-rung sizing happens on their side (`Frame::resize`).
-async fn decode(inner: &Inner, sender: &broadcast::Sender<Item>) -> Result<(), Error> {
-	let container = moq_mux::catalog::hang::Wire::try_from(&inner.config)?;
-
-	// A `Sink` rather than a bare `Decoder`: this loop is a spawned task holding
-	// the codec across every `.await` below, so on a multi-thread runtime it would
-	// migrate workers and unbalance the per-thread COM apartment the Windows
-	// backend opens.
-	// Opened before subscribing, so a codec this host cannot decode fails here. `None` after a
-	// group failed to decode, until the next group opens a fresh one.
-	let mut decoder = Some(moq_video::decode::Sink::open(&inner.config, &inner.decoder).await?);
+async fn decode<S: Source>(inner: &Inner<S>, sender: &broadcast::Sender<Item<S::Frame>>) -> Result<(), Error> {
+	let container = inner.config.wire()?;
+	let mut decoder = Some(inner.config.open(&inner.decoder).await?);
 
 	// Starts at the live edge, and keeps a superseded group for [`SUPERSEDED`]:
 	// every rung mirrors each source group as a whole, so a tail dropped because the
 	// next group began costs viewers the entire output group.
 	// Ascending, since this loop finishes one group before it reads the next.
-	// Reading stays in arrival order: every group decodes independently from its
-	// own keyframe, so there is nothing for a sequence cursor to buy.
 	let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 		moq_net::track::Start::Live {
 			min: Some(std::time::Duration::ZERO),
@@ -220,21 +324,44 @@ async fn decode(inner: &Inner, sender: &broadcast::Sender<Item>) -> Result<(), E
 		},
 	)
 	.with_order(moq_net::track::Order::Ascending)]);
-	let mut subscriber = inner.broadcast.track(&inner.name)?.subscribe(subscription).await?;
+	let subscriber = inner.broadcast.track(&inner.name)?.subscribe(subscription).await?;
+	let mut subscriber = if S::CONTINUOUS {
+		Groups::Continuous(Box::new(subscriber.ordered()))
+	} else {
+		Groups::Independent(Box::new(subscriber))
+	};
 
 	let mut skips = Skips::default();
+	let mut join = None;
 	// A skip recording wakes this read, so one landing while the source pauses is named then.
 	// Asked after the read registers, so a skip recorded just before that is seen here instead.
 	while let Some(mut group) = kio::wait(|waiter| {
-		let read = subscriber.poll_recv_group(waiter);
+		let read = match &mut subscriber {
+			Groups::Independent(reader) => reader.poll_recv_group(waiter),
+			Groups::Continuous(reader) => reader.poll_next_group(waiter),
+		};
 		skips.recheck(&subscriber, sender);
 		read
 	})
 	.await?
 	{
+		// Freeze the source's live edge once. A relay may still be sending the
+		// cached prefix, even across groups, when our first group becomes readable.
+		let edge = *join.get_or_insert_with(|| {
+			let local = Position::new(group.start, group.frame_count().saturating_sub(1) as u64);
+			let waiter = &kio::Waiter::noop();
+			let largest = match &mut subscriber {
+				Groups::Independent(reader) => reader.poll_largest(waiter),
+				Groups::Continuous(reader) => reader.poll_largest(waiter),
+			};
+			match largest {
+				std::task::Poll::Ready(Some(reported)) => reported.max(local),
+				_ => local,
+			}
+		});
 		let sink = match &mut decoder {
 			Some(sink) => sink,
-			None => decoder.insert(moq_video::decode::Sink::open(&inner.config, &inner.decoder).await?),
+			None => decoder.insert(inner.config.open(&inner.decoder).await?),
 		};
 
 		// Sends only fail with zero receivers, which is fine: teardown aborts
@@ -244,7 +371,7 @@ async fn decode(inner: &Inner, sender: &broadcast::Sender<Item>) -> Result<(), E
 
 		// A lost group is never finished short, and every rung hears of it now
 		// rather than at a next group that may never come.
-		let item = match decode_group(&container, sink, &mut group, &mut skips, &subscriber, sender).await {
+		let item = match decode_group::<S>(&container, sink, &mut group, edge, &mut skips, &subscriber, sender).await {
 			Ok(true) => Item::End(group.end()),
 			Ok(false) => Item::Lost,
 			// A corrupt packet costs its own group, not every rung's track: each group decodes
@@ -260,6 +387,9 @@ async fn decode(inner: &Inner, sender: &broadcast::Sender<Item>) -> Result<(), E
 		let _ = sender.send(item);
 	}
 	skips.recheck(&subscriber, sender);
+	if let Some(decoder) = &mut decoder {
+		S::finish(decoder, sender)?;
+	}
 	Ok(())
 }
 
@@ -278,7 +408,7 @@ struct Skips {
 impl Skips {
 	/// Name the run below group `start` if the source declared it skipped, or keep it to ask
 	/// again.
-	fn arrived(&mut self, start: u64, subscriber: &moq_net::track::Subscriber, sender: &broadcast::Sender<Item>) {
+	fn arrived<T: Clone>(&mut self, start: u64, subscriber: &Groups, sender: &broadcast::Sender<Item<T>>) {
 		self.recheck(subscriber, sender);
 		let (from, pause) = self.after.unwrap_or((0, 0));
 		if pause < start {
@@ -290,7 +420,7 @@ impl Skips {
 	}
 
 	/// Name the run kept from an earlier group once the source declared it skipped.
-	fn recheck(&mut self, subscriber: &moq_net::track::Subscriber, sender: &broadcast::Sender<Item>) {
+	fn recheck<T: Clone>(&mut self, subscriber: &Groups, sender: &broadcast::Sender<Item<T>>) {
 		if let Some((from, pause, start)) = self.unproven
 			&& subscriber.is_skipped(pause..start)
 		{
@@ -300,7 +430,7 @@ impl Skips {
 	}
 
 	/// Group `start` ended as `item` says.
-	fn ended(&mut self, start: u64, item: &Item) {
+	fn ended<T>(&mut self, start: u64, item: &Item<T>) {
 		// A group arriving late below a newer one moves nothing back.
 		let next = start.saturating_add(1);
 		let pause = match item {
@@ -313,20 +443,22 @@ impl Skips {
 	}
 }
 
-/// Decode one source group into the channel, draining the decoder at its end. Returns whether
+/// Decode one source group into the channel. Returns whether
 /// the group arrived whole; a read that failed loses it, leaving the decoder empty for the next.
 ///
 /// An error is the decoder's or the container's, after which the decoder may hold anything.
-async fn decode_group(
+async fn decode_group<S: Source>(
 	container: &moq_mux::catalog::hang::Wire,
-	decoder: &mut moq_video::decode::Sink,
+	decoder: &mut S::Decoder,
 	group: &mut moq_net::group::Consumer,
+	edge: Position,
 	skips: &mut Skips,
-	subscriber: &moq_net::track::Subscriber,
-	sender: &broadcast::Sender<Item>,
+	subscriber: &Groups,
+	sender: &broadcast::Sender<Item<S::Frame>>,
 ) -> Result<bool, Error> {
 	let mut first = true;
 	let complete = loop {
+		let catching_up = Position::new(group.start, group.index()) <= edge;
 		let read = group.read_frame().await;
 		skips.recheck(subscriber, sender);
 		let wire = match read {
@@ -339,36 +471,22 @@ async fn decode_group(
 				break false;
 			}
 		};
-		for frame in container.decode(wire)? {
-			let timestamp = frame.timestamp;
-			// The first frame of a group is a keyframe by construction. This drives
-			// the decoder's gating and parameter-set injection; each rung asks its
-			// own encoder for an output IDR when it opens a group.
-			let keyframe = frame.keyframe || first;
+		for mut frame in container.decode(wire)? {
+			// Legacy has no keyframe bit. The first picture of a group is always a keyframe.
+			frame.keyframe |= first;
 			first = false;
-
-			decoder.decode(frame.payload, timestamp, keyframe).await?;
-			while let Some(decoded) = decoder.receive()? {
-				let _ = sender.send(Item::Frame {
-					frame: Arc::new(decoded),
-					ready: kio::clock::now(),
-				});
-			}
+			S::decode(decoder, frame, catching_up, sender).await?;
 		}
 	};
-	// A buffered decoder still owns this group's tail. Drain it before the
-	// boundary so those frames stay in this group rather than appearing after
-	// the next group's keyframe.
-	decoder.flush().await?;
 	if complete {
-		while let Some(decoded) = decoder.receive()? {
-			let _ = sender.send(Item::Frame {
-				frame: Arc::new(decoded),
-				ready: kio::clock::now(),
-			});
-		}
+		let end = group
+			.end()
+			.zip(group.timescale())
+			.map(|(end, scale)| moq_net::Timestamp::new(end, scale))
+			.transpose()?;
+		S::boundary(decoder, end, sender).await?;
 	} else {
-		while decoder.receive()?.is_some() {}
+		S::lost(decoder).await?;
 	}
 	Ok(complete)
 }
@@ -414,6 +532,46 @@ mod tests {
 				Item::Lost => return (key, frames, false),
 				Item::Skip(_) | Item::Group(_) | Item::Finished => panic!("group {key} never ended"),
 			}
+		}
+	}
+
+	#[tokio::test]
+	async fn the_reported_join_can_be_ahead_of_local_frames() {
+		let source = moq_net::broadcast::Info::default().produce();
+		let track = source
+			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let mut pictures = frames(0, 5);
+		let rest = pictures.split_off(1);
+		let mut writer = media_group(&track, Open::Append, pictures);
+		let mut group = writer.consume();
+		let subscriber = Groups::Independent(Box::new(track.subscribe(None)));
+		let feed = feed(&source);
+		let inner = &feed.inner;
+		let container = moq_mux::catalog::hang::Wire::try_from(&inner.config).unwrap();
+		let mut decoder = inner.config.open(&inner.decoder).await.unwrap();
+		let (sender, mut receiver) = broadcast::channel(CAPACITY);
+		let mut skips = Skips::default();
+		// The publisher reported frame 2, but only frame 0 has arrived here.
+		let decoding = decode_group::<VideoConfig>(
+			&container,
+			&mut decoder,
+			&mut group,
+			Position::new(0, 2),
+			&mut skips,
+			&subscriber,
+			&sender,
+		);
+		tokio::pin!(decoding);
+		assert!(futures::poll!(&mut decoding).is_pending());
+		extend(&mut writer, rest);
+		writer.finish().unwrap();
+		assert!(decoding.await.unwrap());
+		for index in 0..5 {
+			let Item::Frame { ready, .. } = receiver.try_recv().unwrap() else {
+				panic!("expected picture")
+			};
+			assert_eq!(ready.is_some(), index > 2);
 		}
 	}
 

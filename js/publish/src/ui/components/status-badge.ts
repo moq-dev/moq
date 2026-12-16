@@ -4,7 +4,8 @@ import { Camera, type End, Microphone, type State } from "../../source/index.ts"
 
 type Variant = "live" | "audio-only" | "video-only" | "warning" | "connecting" | "error";
 
-function deriveStatus(
+/** Status displayed by the badge. @internal */
+export function deriveStatus(
 	url: URL | undefined,
 	status: "connecting" | "connected" | "disconnected",
 	hasAudio: boolean,

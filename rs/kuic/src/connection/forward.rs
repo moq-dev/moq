@@ -512,6 +512,20 @@ impl Connection {
 		route!(&mut self.inner, c => c.set_probe_target(bytes_per_second))
 	}
 
+	/// Run congestion control with controllers `factory` builds, from `now` on
+	///
+	/// Each path, and each address a path still keeps from before a migration, gets a controller
+	/// built from what it measured (smoothed RTT and current MTU) with fresh delivery counters,
+	/// told the probe target and the ACK-frequency parameters in force. Paths opened or migrated
+	/// to later build from `factory` too. A new controller hears nothing of the packets sent
+	/// before it: their acknowledgements, losses, CE marks, and spurious losses go unreported,
+	/// and count toward no persistent congestion, though they still count in flight until
+	/// resolved. Whether the connection probes for bandwidth ([`Self::bandwidth_probes`]) follows
+	/// the new controller, and an attempt to reach the probe target starts over.
+	pub fn set_congestion(&mut self, now: Instant, factory: Arc<dyn congestion::Factory + Send + Sync>) {
+		route!(&mut self.inner, c => c.set_congestion(now, factory))
+	}
+
 	/// Resets path-specific settings.
 	///
 	/// This will force-reset several subsystems related to a specific network path.
@@ -553,8 +567,8 @@ impl Connection {
 	}
 
 	/// Whether [`send::Stream::reset_at`] still delivers its prefix to the peer's reader: the peer
-	/// accepts RESET_STREAM_AT. Otherwise it sends a RESET_STREAM once the prefix is acknowledged,
-	/// which lets the peer discard any of it not yet read. False until the peer's parameters arrive.
+	/// accepts RESET_STREAM_AT. Otherwise it sends a plain RESET_STREAM immediately.
+	/// False until the peer's parameters arrive.
 	pub fn reset_stream_at(&self) -> bool {
 		route!(&self.inner, c => c.reset_stream_at())
 	}
@@ -575,7 +589,7 @@ impl Connection {
 	///
 	/// A probe goes out once the peer has been unheard for the probe interval, the configured
 	/// [`Limits::ping_interval`] if it is shorter than the effective idle timeout, else one
-	/// derived from that timeout ([`transport::ping_interval`]); QUIC probes up to an eighth of
+	/// derived from that timeout ([`transport::ping_interval`]). Both probe up to an eighth of
 	/// it early, so idle connections don't probe in lockstep. The peer turns stale once unheard
 	/// for twice the interval, and live again on the next packet heard. Only the idle timeout
 	/// closes it.
@@ -642,6 +656,12 @@ impl Connection {
 	#[cfg(test)]
 	pub(crate) fn set_reordering(&mut self, packets: u32) {
 		route!(&mut self.inner, c => c.set_reordering(packets))
+	}
+
+	/// The `max_ack_delay` transport parameter the peer advertised
+	#[cfg(test)]
+	pub(crate) fn peer_max_ack_delay(&self) -> VarInt {
+		route!(&self.inner, c => c.peer_max_ack_delay())
 	}
 
 	/// Pretends the peer advertised `delay` as its min_ack_delay, as a stack with a coarser timer

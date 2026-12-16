@@ -360,31 +360,33 @@ async fn a_client_asks_only_about_what_is_watched() {
 	}
 }
 
-/// Each request has a stream of its own, so at a foreign peer the broader one waits for
+/// Each request has a stream of its own, so even with SOLICIT the broader one waits for
 /// the peer to close the narrower one's, which ends with a FIN on draft-18 and a
 /// reset on draft-22: a peer that never closes it never sees the two overlap.
 #[kio::test]
 async fn a_broader_watch_waits_for_the_narrower_to_leave_the_wire() {
-	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
-		let subscribe = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
-		let _front = watch(&subscribe, "cam/front");
-		let (log, _driver) = client(version, subscribe.clone(), None).await;
-		assert!(sent(&log, b"front").await, "{version:?}");
-		let opened = log.bi_opens();
+	for solicit in [None, Some(false), Some(true)] {
+		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
+			let subscribe = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+			let _front = watch(&subscribe, "cam/front");
+			let (log, _driver) = client(version, subscribe.clone(), solicit).await;
+			assert!(sent(&log, b"front").await, "{version:?}");
+			let opened = log.bi_opens();
 
-		let _cam = watch(&subscribe, "cam");
-		for _ in 0..ANNOUNCE_TURNS {
-			kio::clock::sleep(std::time::Duration::from_millis(1)).await;
-		}
-		assert_eq!(log.bi_opens(), opened, "{version:?} overlapped the narrower request");
-		let ended = log.trail().into_iter().any(|(_, sent)| match sent {
-			crate::lite::test_transport::Sent::Finish => super::super::request_stream::fin_cancels(version),
-			crate::lite::test_transport::Sent::Reset(_) | crate::lite::test_transport::Sent::ResetAt { .. } => {
-				!super::super::request_stream::fin_cancels(version)
+			let _cam = watch(&subscribe, "cam");
+			for _ in 0..ANNOUNCE_TURNS {
+				kio::clock::sleep(std::time::Duration::from_millis(1)).await;
 			}
-			crate::lite::test_transport::Sent::Write(_) => false,
-		});
-		assert!(ended, "{version:?} did not end the narrower request: {:?}", log.trail());
+			assert_eq!(log.bi_opens(), opened, "{version:?} overlapped the narrower request");
+			let ended = log.trail().into_iter().any(|(_, sent)| match sent {
+				crate::lite::test_transport::Sent::Finish => super::super::request_stream::fin_cancels(version),
+				crate::lite::test_transport::Sent::Reset(_) | crate::lite::test_transport::Sent::ResetAt { .. } => {
+					!super::super::request_stream::fin_cancels(version)
+				}
+				crate::lite::test_transport::Sent::Write(_) => false,
+			});
+			assert!(ended, "{version:?} did not end the narrower request: {:?}", log.trail());
+		}
 	}
 }
 
@@ -414,29 +416,6 @@ async fn a_request_ended_before_it_opened_does_not_block_the_broader_one() {
 		assert!(sent(&log, b"cam").await, "{version:?} never asked the broader prefix");
 		assert_eq!(log.bi_opens(), opened + 1, "{version:?} opened the replaced request");
 		assert!(!sent(&log, b"front").await, "{version:?} sent the replaced request");
-	}
-}
-
-/// A peer that declared MoQ Solicit is ours and holds overlapping requests, so a broader
-/// watch leaves the narrower request open, as on moq-lite: neither takes the other's
-/// routes over before it has synced.
-#[kio::test]
-async fn a_broader_watch_keeps_the_narrower_open_at_our_peer() {
-	for version in [Version::Draft18] {
-		let subscribe = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
-		let _front = watch(&subscribe, "cam/front");
-		let (log, _driver) = client(version, subscribe.clone(), Some(true)).await;
-		let asked = subscribe_namespace(version, "cam/front", RequestId(0)).await;
-		assert!(sent(&log, &asked).await, "{version:?}");
-
-		let _cam = watch(&subscribe, "cam");
-		let broader = subscribe_namespace(version, "cam", RequestId(2)).await;
-		assert!(sent(&log, &broader).await, "{version:?} never asked the broader prefix");
-		let ended = log
-			.trail()
-			.iter()
-			.any(|(_, sent)| !matches!(sent, crate::lite::test_transport::Sent::Write(_)));
-		assert!(!ended, "{version:?} ended the narrower request: {:?}", log.trail());
 	}
 }
 
@@ -1504,10 +1483,10 @@ fn setup_stream(version: Version, params: ietf::Parameters, after: &[u8]) -> Vec
 	buf
 }
 
-/// A GOAWAY with an empty New Session URI, and on draft-18 the control stream's Request ID.
-fn goaway(version: Version, request_id: Option<u64>) -> Vec<u8> {
+/// On draft-18 the control stream GOAWAY includes a Request ID.
+fn goaway(version: Version, uri: &str, request_id: Option<u64>) -> Vec<u8> {
 	let msg = ietf::GoAway {
-		new_session_uri: "".into(),
+		new_session_uri: uri.into(),
 		timeout: 0,
 		request_id: request_id.map(RequestId),
 	};
@@ -1573,7 +1552,7 @@ async fn a_server_setup_token_decodes_by_the_setup_rules() {
 async fn the_setup_stream_carries_only_goaways() {
 	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
 		let request_id = (version == Version::Draft18).then_some(0);
-		let one = goaway(version, request_id);
+		let one = goaway(version, "", request_id);
 		let two = [one.clone(), one.clone()].concat();
 		let unknown = frame(version, 0x3f, &[]);
 		let after_goaway = [one.clone(), unknown.clone()].concat();
@@ -1616,6 +1595,35 @@ async fn the_setup_stream_carries_only_goaways() {
 }
 
 #[kio::test]
+async fn only_a_server_can_redirect_with_goaway() {
+	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
+		for (client, uri, reject) in [
+			(false, "https://next.example", true),
+			(false, "", false),
+			(true, "https://next.example", false),
+		] {
+			let request_id = (version == Version::Draft18).then_some(u64::from(!client));
+			let session = crate::lite::test_transport::ScriptedSession::new(Vec::new())
+				.with_incoming_unis(vec![goaway(version, uri, request_id)]);
+			let recv = session.accept_uni().await.unwrap();
+			let (_handle, protocol) = crate::goaway::Handle::new(!client);
+			let mut goaways = ReadGoaways::new(Reader::new(recv, version), version, client, protocol.clone());
+			let result = goaways.poll(&kio::Waiter::noop());
+			if reject {
+				let Poll::Ready(err) = result else {
+					panic!("{version:?}: accepted a client redirect")
+				};
+				assert_eq!(SessionError::from(&err), SessionError::ProtocolViolation);
+				assert!(!protocol.going_away().is_set());
+			} else {
+				assert!(result.is_pending());
+				assert!(protocol.going_away().is_set());
+			}
+		}
+	}
+}
+
+#[kio::test]
 async fn a_control_stream_fin_or_reset_is_a_protocol_violation() {
 	use crate::lite::test_transport::{Close, DeadStreamSession, ScriptedSession};
 	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
@@ -1637,6 +1645,7 @@ async fn a_control_stream_fin_or_reset_is_a_protocol_violation() {
 		let mut goaways = ReadGoaways::new(
 			Reader::new(crate::transport::boxed::RecvStream::new(recv), version),
 			version,
+			true,
 			protocol,
 		);
 		let err = control_stream_error(kio::wait(|waiter| goaways.poll(waiter)).await);
@@ -1730,7 +1739,7 @@ async fn our_draft18_goaway_names_the_admitted_request_cutoff() {
 		);
 		handle.send(crate::goaway::Goaway::new()).unwrap();
 		assert!(setup.poll(&kio::Waiter::noop()).is_pending());
-		let sent = goaway(VERSION, Some(first + 6));
+		let sent = goaway(VERSION, "", Some(first + 6));
 		assert_eq!(occurrences(&log, &sent), 1, "client={client}");
 		control.accept(RequestId(first + 2)).unwrap();
 		assert!(matches!(control.accept(RequestId(first + 6)), Err(Error::GoingAway)));
@@ -1878,7 +1887,7 @@ fn subscribe_namespace_then(version: Version, request_id: u64, after: &[u8]) -> 
 #[kio::test]
 async fn a_request_stream_goaway_leaves_the_session_up() {
 	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
-		let one = goaway(version, None);
+		let one = goaway(version, "", None);
 
 		let distinct = vec![
 			subscribe_namespace_then(version, 1, &one),

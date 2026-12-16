@@ -4,6 +4,7 @@ import * as Msf from "@moq/msf";
 import type * as Moq from "@moq/net";
 import { Errors as NetError, Path, Track } from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+import { status } from "./flow.ts";
 
 import { toHang } from "./msf.ts";
 
@@ -24,25 +25,29 @@ function filterRenditions<T extends ReferencedRendition>(
 	return Object.fromEntries(Object.entries(renditions).filter(([, config]) => usable(config.broadcast)));
 }
 
+interface Coverage {
+	covered: Getter<boolean>;
+	exact: Getter<boolean>;
+	synced: Getter<boolean>;
+}
+
 // Whether an announced route covers `path`, and whether the origin has heard every attached
 // session's initial announcements for it, until closed. Hidden routes count: a service claim
 // under a `.`-named prefix is kept out of listings, but it still covers the renditions it would
 // produce, and this is never shown to anyone.
-function watchCovered(
-	origin: Moq.Origin.Reader,
-	path: Moq.Path.Valid,
-): { covered: Getter<boolean>; synced: Getter<boolean>; close: () => void } {
+function watchCovered(origin: Moq.Origin.Reader, path: Moq.Path.Valid): Coverage & { close: () => void } {
 	// Only the path and its ancestors can cover it, so routes beneath it (a viewer's echo, say)
 	// are neither listed nor waited on. `covering` and the check below keep a `Reader` that
 	// ignores the internal `exact` correct, if slower.
+	const covered = new Signal(false);
+	const exact = new Signal(false);
 	let announced: Moq.Announce.Consumer;
 	try {
 		announced = origin.announced(path, { hidden: true, covering: true, exact: true });
 	} catch {
 		// A path no session can ask about, such as one past the wire limits, is never covered.
-		return { covered: new Signal(false), synced: new Signal(true), close: () => {} };
+		return { covered, exact, synced: new Signal(true), close: () => {} };
 	}
-	const covered = new Signal(false);
 	const active = new Set<Moq.Path.Valid>();
 	void (async () => {
 		try {
@@ -53,13 +58,15 @@ function watchCovered(
 				if (entry.kind === "absent") active.delete(entry.prefix);
 				else active.add(entry.prefix);
 				covered.set(active.size > 0);
+				exact.set(active.has(path));
 			}
 		} catch {
 			// The origin closed under the watch; nothing covers the path any more.
 		}
 		covered.set(false);
+		exact.set(false);
 	})();
-	return { covered, synced: announced.synced, close: () => announced.close() };
+	return { covered, exact, synced: announced.synced, close: () => announced.close() };
 }
 
 // Every section carrying a `broadcast` reference must be listed here, same as `Catalog.checkResolvable`;
@@ -76,6 +83,9 @@ function filterCatalog(catalog: Catalog.Root, usable: Usable): Catalog.Root {
 		text: catalog.text
 			? { ...catalog.text, renditions: filterRenditions(catalog.text.renditions, usable) }
 			: undefined,
+		thumbnail: catalog.thumbnail
+			? { ...catalog.thumbnail, renditions: filterRenditions(catalog.thumbnail.renditions, usable) }
+			: undefined,
 		json: catalog.json ? { ...catalog.json, tracks: filterRenditions(catalog.json.tracks, usable) } : undefined,
 		binary: catalog.binary
 			? { ...catalog.binary, tracks: filterRenditions(catalog.binary.tracks, usable) }
@@ -86,7 +96,7 @@ function filterCatalog(catalog: Catalog.Root, usable: Usable): Catalog.Root {
 // An include whose catalog has been read: its ID and its broadcast's path.
 type Included = { id: string; path: Moq.Path.Valid; catalog: Catalog.Root };
 
-type Rendition = Catalog.VideoConfig | Catalog.AudioConfig;
+type Rendition = Catalog.VideoConfig | Catalog.AudioConfig | Catalog.TextConfig;
 
 // The broadcast and track a rendition reads, as one key: two entries with the same key are the
 // same media, whatever their IDs.
@@ -135,7 +145,7 @@ function mergeRenditions<T extends Rendition>(
 	return { renditions: Object.fromEntries(merged), first };
 }
 
-// The root catalog with each read include's usable video and audio renditions beside its own, as one
+// The root catalog with each include's usable video, audio and text renditions beside its own, as one
 // set to select from. The root's settings govern them all, since an include shares its timeline.
 // `root` is already filtered, so a stale entry of its own never hides an include's playable one, while
 // `raw` keeps every ID the root publishes reserved, so an include's ID never takes one over.
@@ -150,7 +160,7 @@ function withIncludes(
 
 	const taken = new Set([...Object.keys(raw.video?.renditions ?? {}), ...Object.keys(raw.audio?.renditions ?? {})]);
 	const seen = new Set<string>();
-	for (const renditions of [root.video?.renditions, root.audio?.renditions]) {
+	for (const renditions of [root.video?.renditions, root.audio?.renditions, root.text?.renditions]) {
 		for (const [id, config] of Object.entries(renditions ?? {})) {
 			const path = config.broadcast === undefined ? base : Path.tryResolve(base, config.broadcast);
 			if (path !== undefined) seen.add(mediaKey(path, Catalog.track(config, id)));
@@ -173,15 +183,26 @@ function withIncludes(
 		seen,
 		usable,
 	);
+	// Only video and audio share an ID namespace (Catalog.checkRenditions).
+	const text = mergeRenditions(
+		root.text?.renditions,
+		includes.map((include) => ({ include, renditions: include.catalog.text?.renditions })),
+		base,
+		new Set(Object.keys(raw.text?.renditions ?? {})),
+		seen,
+		usable,
+	);
 
 	// A root without a section of its own takes the display settings of the first include whose
 	// renditions made it in, so they describe media actually listed.
 	const videoSection = root.video ?? video.first?.catalog.video;
 	const audioSection = root.audio ?? audio.first?.catalog.audio;
+	const textSection = root.text ?? text.first?.catalog.text;
 	return {
 		...root,
 		video: videoSection && { ...videoSection, renditions: video.renditions },
 		audio: audioSection && { ...audioSection, renditions: audio.renditions },
+		text: textSection && { ...textSection, renditions: text.renditions },
 	};
 }
 
@@ -211,7 +232,7 @@ export type BroadcastInput = {
 
 	// Whether to follow the broadcast's announcements (`Origin.follow`), waiting for one before
 	// subscribing and moving to each restart. Defaults to true; pass false to request it once
-	// (`Origin.request`), subscribing immediately without waiting for an announcement.
+	// (`Origin.request`), ranking routes after covering sessions deliver their initial announcements.
 	follow: Getter<boolean>;
 
 	// Which catalog format to use. When `undefined` (the default), the format is
@@ -266,7 +287,7 @@ export type BroadcastOutput = {
 	// broadcast appears once that broadcast is announced, so this can change without a new catalog.
 	//
 	// It selects every include the catalog lists, as an HLS master does: it reads each include's
-	// catalog and lists its video and audio renditions beside its own as `<include>/<id>`, with a
+	// catalog and lists its video, audio and text renditions alongside its own as `<include>/<id>`, with a
 	// `broadcast` reference to where the media lives, so one selection spans them all. Only the
 	// selected rendition subscribes to media. One reading media already listed, such as the source
 	// an include relists, is left out, and an include's own `include` is never expanded.
@@ -295,10 +316,8 @@ export class Broadcast {
 	// its relay about the broadcasts a catalog actually references.
 	readonly #watches = new Map<
 		Moq.Path.Valid,
-		{
+		Coverage & {
 			origin: Moq.Origin.Reader;
-			covered: Getter<boolean>;
-			synced: Getter<boolean>;
 			close: () => void;
 			users: number;
 		}
@@ -371,12 +390,9 @@ export class Broadcast {
 	// a bare origin has no session at all; either way nobody has answered yet.
 	#runStatus(effect: Effect): void {
 		const progress = effect.get(this.#progress);
-		if (progress === "live" && effect.get(this.#finished) && !effect.get(this.in.tail)) {
-			this.#out.status.set("offline");
-			return;
-		}
 		if (progress !== "absent") {
-			this.#out.status.set(progress);
+			const finished = progress === "live" && effect.get(this.#finished);
+			this.#out.status.set(status(progress, false, finished, finished && effect.get(this.in.tail)));
 			return;
 		}
 
@@ -391,9 +407,17 @@ export class Broadcast {
 		let connecting = discovery === undefined;
 		// A session without discovery never announces, so there is nothing to wait for.
 		if (origin && discovery === true) {
-			connecting = !effect.get(this.#watchPath(effect, origin, effect.get(this.in.name)).synced);
+			const watch = this.#watchPath(effect, origin, effect.get(this.in.name));
+			// An exact announcement can sync before the follower delivers its handle.
+			// A broader claim alone says nothing about this broadcast being live.
+			connecting =
+				!effect.get(watch.synced) ||
+				(!effect.get(this.#resolve) &&
+					effect.get(this.in.follow) &&
+					!effect.get(this.out.active) &&
+					effect.get(watch.exact));
 		}
-		this.#out.status.set(connecting ? "connecting" : "offline");
+		this.#out.status.set(status(progress, connecting, false, false));
 	}
 
 	// Omit unreachable renditions. Announcements can restore a rendition, and a new origin or
@@ -458,11 +482,7 @@ export class Broadcast {
 	// naming it. That is how a rendition produced only on demand gets selected: its service claims
 	// a covering prefix, and nothing announces the exact path until this subscribes. `synced` tells
 	// `#runStatus` whether the broadcast's absence is known yet.
-	#watchPath(
-		effect: Effect,
-		origin: Moq.Origin.Reader,
-		path: Moq.Path.Valid,
-	): { covered: Getter<boolean>; synced: Getter<boolean> } {
+	#watchPath(effect: Effect, origin: Moq.Origin.Reader, path: Moq.Path.Valid): Coverage {
 		let entry = this.#watches.get(path);
 		if (!entry || entry.origin !== origin) {
 			entry?.close();

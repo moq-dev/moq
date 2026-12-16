@@ -307,7 +307,7 @@ pub struct Attempt<A> {
 	/// The connection credential, from [`Reconnect::with_tokens`].
 	token: Option<String>,
 	/// A [`Dials`] signer made `token` for this dial alone.
-	signed: bool,
+	signed: Option<Vec<auth::Token>>,
 	auth: Option<auth::Handle>,
 }
 
@@ -341,8 +341,8 @@ impl<A: Target> Attempt<A> {
 			};
 			client = client.with_token(token);
 		}
-		if self.signed {
-			client = client.signed();
+		if let Some(extras) = &self.signed {
+			client = client.signed(extras.clone());
 		}
 		if let Some(auth) = &self.auth {
 			client = client.with_auth(auth.clone());
@@ -568,6 +568,9 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 	///
 	/// An ended tokens handle ends the policy at its next walk.
 	pub fn with_tokens(mut self, tokens: auth::Tokens) -> Self {
+		if self.dials.is_some() {
+			tokens.drive();
+		}
 		self.tokens = Some(tokens);
 		self
 	}
@@ -585,7 +588,10 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 			replaced.close();
 		}
 		match dials.claim() {
-			true => self.dials = Some(dials),
+			true => {
+				self.tokens.as_ref().expect("installed tokens").drive();
+				self.dials = Some(dials);
+			}
 			false => self.done(Err(Failure::Taken.into())),
 		}
 		self
@@ -975,7 +981,6 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 	/// session's tokens.
 	fn attempt(&self, index: usize, signed: Option<Vec<auth::Token>>) -> (Attempt<A>, Option<auth::Dial>) {
 		let target = self.targets[index].clone();
-		let signing = signed.is_some();
 		let presented = match signed {
 			Some(tokens) => Some(auth::Tokens::preview_signed(target.url(), tokens)),
 			None => self.tokens.as_ref().map(|tokens| tokens.preview(target.url())),
@@ -986,7 +991,7 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 			Attempt {
 				target,
 				token,
-				signed: signing,
+				signed: presented.as_ref().and_then(auth::Dial::extras),
 				auth,
 			},
 			presented,

@@ -82,7 +82,7 @@ pub(super) fn cameras() -> Result<Vec<Camera>, Error> {
 /// Every camera on this Mac.
 #[cfg(target_os = "macos")]
 fn devices() -> Result<Vec<Retained<AVCaptureDevice>>, Error> {
-	let media = unsafe { AVMediaTypeVideo }.ok_or_else(|| Error::codec(anyhow::anyhow!("AVMediaTypeVideo")))?;
+	let media = video_media()?;
 	#[expect(
 		deprecated,
 		reason = "its replacement needs device-type constants that are macOS 14+, which would drop cameras on older systems"
@@ -100,7 +100,7 @@ fn devices() -> Result<Vec<Retained<AVCaptureDevice>>, Error> {
 		AVCaptureDeviceDiscoverySession, AVCaptureDevicePosition, AVCaptureDeviceTypeBuiltInTelephotoCamera,
 		AVCaptureDeviceTypeBuiltInUltraWideCamera, AVCaptureDeviceTypeBuiltInWideAngleCamera,
 	};
-	let media = unsafe { AVMediaTypeVideo }.ok_or_else(|| Error::codec(anyhow::anyhow!("AVMediaTypeVideo")))?;
+	let media = video_media()?;
 	// By value: linking `AVCaptureDeviceTypeExternal` would stop the library
 	// loading on iOS 16, and naming a type the system lacks raises.
 	let external = NSString::from_str(EXTERNAL);
@@ -132,98 +132,98 @@ const EXTERNAL: &str = "AVCaptureDeviceTypeExternal";
 
 /// Open the default (or requested) camera and stream its frames.
 pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<Stream, Error> {
-	let media = unsafe { AVMediaTypeVideo }.ok_or_else(|| Error::codec(anyhow::anyhow!("AVMediaTypeVideo")))?;
+	ensure_camera_access().await?;
+	#[cfg(target_os = "ios")]
+	let upright;
+	let (guard, device_id, rotation) = {
+		let device = match device {
+			Some(id) => {
+				let id = NSString::from_str(id);
+				unsafe { AVCaptureDevice::deviceWithUniqueID(&id) }
+					.ok_or_else(|| Error::SourceUnavailable(format!("no camera with id {id}")))?
+			}
+			None => unsafe { AVCaptureDevice::defaultDeviceWithMediaType(video_media()?) }
+				.ok_or_else(|| Error::SourceUnavailable("no default camera".to_string()))?,
+		};
 
-	// Gate on camera authorization before opening the device, so an unauthorized
-	// client gets a clear error (and a prompt on first run) instead of a silent
-	// first-frame timeout.
-	ensure_camera_access(media).await?;
-
-	let device = match device {
-		Some(id) => {
-			let id = NSString::from_str(id);
-			unsafe { AVCaptureDevice::deviceWithUniqueID(&id) }
-				.ok_or_else(|| Error::SourceUnavailable(format!("no camera with id {id}")))?
+		// Honoring these means picking an `activeFormat` and locking a frame
+		// duration, which this backend doesn't do yet. Say so rather than letting the
+		// camera quietly come up at its default mode. iOS takes the nearest session
+		// preset for a size instead (see `preset`).
+		#[cfg(target_os = "macos")]
+		if config.width.is_some() || config.height.is_some() || config.framerate.is_some() {
+			tracing::warn!("width/height/framerate are ignored for camera capture on macOS; using the device default");
 		}
-		None => unsafe { AVCaptureDevice::defaultDeviceWithMediaType(media) }
-			.ok_or_else(|| Error::SourceUnavailable("no default camera".to_string()))?,
+		#[cfg(target_os = "ios")]
+		if config.framerate.is_some() {
+			tracing::warn!("framerate is ignored for camera capture on iOS; using the device default");
+		}
+		let device_id = unsafe { device.uniqueID() }.to_string();
+
+		let input = unsafe { AVCaptureDeviceInput::deviceInputWithDevice_error(&device) }
+			.map_err(|e| Error::codec(anyhow::anyhow!("camera input: {e:?}")))?;
+
+		let chan = FrameChannel::new();
+		let delegate = Delegate::new(chan.clone(), device_id.clone());
+		let dispatch = DispatchQueue::new("dev.moq.video.capture", None);
+
+		let output = unsafe { AVCaptureVideoDataOutput::new() };
+		unsafe {
+			output.setVideoSettings(Some(&nv12_settings()));
+			// Drop late frames instead of queuing them; we want the newest.
+			output.setAlwaysDiscardsLateVideoFrames(true);
+			let proto = ProtocolObject::from_ref(&*delegate);
+			output.setSampleBufferDelegate_queue(Some(proto), Some(&dispatch));
+		}
+
+		let session = unsafe { AVCaptureSession::new() };
+
+		// Own the session (and register the failure observers) before configuring it,
+		// so an early return here still unregisters and releases everything. It also
+		// means a session that fails during `startRunning` is observed: that failure
+		// arrives as a runtime-error notification, which an observer added afterwards
+		// would miss.
+		let guard = SessionGuard::new(session.clone(), delegate, dispatch);
+
+		let configuration = SessionConfiguration::new(&session);
+		#[cfg(target_os = "ios")]
+		if let Some(preset) = preset(&device, &session, config) {
+			unsafe { session.setSessionPreset(preset) };
+		}
+		unsafe {
+			if !session.canAddInput(&input) {
+				return Err(Error::codec(anyhow::anyhow!("cannot add camera input")));
+			}
+			session.addInput(&input);
+			if !session.canAddOutput(&output) {
+				return Err(Error::codec(anyhow::anyhow!("cannot add video output")));
+			}
+			session.addOutput(&output);
+		}
+		drop(configuration);
+		// Before the session starts, so the first frame already has its turn.
+		#[cfg(target_os = "ios")]
+		let rotation = {
+			let rotation = Arc::new(Rotation::default());
+			upright = Upright::follow(&device, rotation.clone());
+			if upright.is_some() {
+				unrotated(&output);
+			}
+			upright.is_some().then_some(rotation)
+		};
+		#[cfg(target_os = "macos")]
+		let rotation: Option<Arc<Rotation>> = None;
+		unsafe { session.startRunning() };
+		(guard, device_id, rotation)
 	};
-
-	// Honoring these means picking an `activeFormat` and locking a frame
-	// duration, which this backend doesn't do yet. Say so rather than letting the
-	// camera quietly come up at its default mode. iOS takes the nearest session
-	// preset for a size instead (see `preset`).
-	#[cfg(target_os = "macos")]
-	if config.width.is_some() || config.height.is_some() || config.framerate.is_some() {
-		tracing::warn!("width/height/framerate are ignored for camera capture on macOS; using the device default");
-	}
-	#[cfg(target_os = "ios")]
-	if config.framerate.is_some() {
-		tracing::warn!("framerate is ignored for camera capture on iOS; using the device default");
-	}
-	let device_id = unsafe { device.uniqueID() }.to_string();
-
-	let input = unsafe { AVCaptureDeviceInput::deviceInputWithDevice_error(&device) }
-		.map_err(|e| Error::codec(anyhow::anyhow!("camera input: {e:?}")))?;
-
-	let chan = FrameChannel::new();
-	let delegate = Delegate::new(chan.clone(), device_id.clone());
-	let dispatch = DispatchQueue::new("dev.moq.video.capture", None);
-
-	let output = unsafe { AVCaptureVideoDataOutput::new() };
-	unsafe {
-		output.setVideoSettings(Some(&nv12_settings()));
-		// Drop late frames instead of queuing them; we want the newest.
-		output.setAlwaysDiscardsLateVideoFrames(true);
-		let proto = ProtocolObject::from_ref(&*delegate);
-		output.setSampleBufferDelegate_queue(Some(proto), Some(&dispatch));
-	}
-
-	let session = unsafe { AVCaptureSession::new() };
-
-	// Own the session (and register the failure observers) before configuring it,
-	// so an early return here still unregisters and releases everything. It also
-	// means a session that fails during `startRunning` is observed: that failure
-	// arrives as a runtime-error notification, which an observer added afterwards
-	// would miss.
-	let guard = SessionGuard::new(session.clone(), delegate, dispatch);
-
-	let configuration = SessionConfiguration::new(&session);
-	#[cfg(target_os = "ios")]
-	if let Some(preset) = preset(&device, &session, config) {
-		unsafe { session.setSessionPreset(preset) };
-	}
-	unsafe {
-		if !session.canAddInput(&input) {
-			return Err(Error::codec(anyhow::anyhow!("cannot add camera input")));
-		}
-		session.addInput(&input);
-		if !session.canAddOutput(&output) {
-			return Err(Error::codec(anyhow::anyhow!("cannot add video output")));
-		}
-		session.addOutput(&output);
-	}
-	drop(configuration);
-	// Before the session starts, so the first frame already has its turn.
-	#[cfg(target_os = "ios")]
-	let (rotation, upright) = {
-		let rotation = Arc::new(Rotation::default());
-		let upright = Upright::follow(&device, rotation.clone());
-		if upright.is_some() {
-			unrotated(&output);
-		}
-		(upright.is_some().then_some(rotation), upright)
-	};
-	#[cfg(target_os = "macos")]
-	let rotation: Option<Arc<Rotation>> = None;
-	unsafe { session.startRunning() };
+	let chan = guard.chan.clone();
 
 	// Await the first frame to learn the negotiated resolution (and to surface a
 	// permission failure as an error rather than a silent hang). An interrupted
 	// session, such as one opened by an app in the background, delivers once the
 	// interruption ends, so it waits on rather than failing.
 	let first = match kio::clock::timeout(FIRST_FRAME_TIMEOUT, chan.recv()).await {
-		Err(_) if unsafe { session.isInterrupted() } => {
+		Err(_) if unsafe { guard.session.isInterrupted() } => {
 			tracing::info!(device = %device_id, "camera interrupted while opening; waiting for it to resume");
 			chan.recv().await
 		}
@@ -447,6 +447,10 @@ fn nv12_settings() -> Retained<NSDictionary<NSString, AnyObject>> {
 	NSDictionary::from_slices(&[key], &[format])
 }
 
+fn video_media() -> Result<&'static AVMediaType, Error> {
+	unsafe { AVMediaTypeVideo }.ok_or_else(|| Error::codec(anyhow::anyhow!("AVMediaTypeVideo")))
+}
+
 /// Ensure the process is authorized to use the camera, prompting once if the
 /// decision hasn't been made yet.
 ///
@@ -456,26 +460,38 @@ fn nv12_settings() -> Retained<NSDictionary<NSString, AnyObject>> {
 /// prompt while the user decides. The prompt is attributed to the responsible
 /// app (the one that launched the process), so a bare CLI inherits its host
 /// app's grant.
-async fn ensure_camera_access(media: &AVMediaType) -> Result<(), Error> {
-	let status = unsafe { AVCaptureDevice::authorizationStatusForMediaType(media) };
+async fn ensure_camera_access() -> Result<(), Error> {
+	let status = unsafe { AVCaptureDevice::authorizationStatusForMediaType(video_media()?) };
 
 	if status == AVAuthorizationStatus::Authorized {
 		return Ok(());
 	}
 	if status == AVAuthorizationStatus::NotDetermined {
-		// requestAccess invokes the handler once, asynchronously, on an arbitrary
-		// queue. Bridge it to a oneshot we await, so the prompt doesn't block the
-		// runtime and a cancelled capture drops cleanly mid-prompt.
-		let (tx, rx) = tokio::sync::oneshot::channel();
-		let tx = Mutex::new(Some(tx));
-		let handler = RcBlock::new(move |granted: Bool| {
-			if let Some(tx) = tx.lock().unwrap().take() {
-				let _ = tx.send(granted.as_bool());
-			}
-		});
-		unsafe { AVCaptureDevice::requestAccessForMediaType_completionHandler(media, &handler) };
+		let prompt = request_camera_access(video_media()?);
+		return prompt.await;
+	}
 
-		return match kio::clock::timeout(ACCESS_TIMEOUT, rx).await {
+	// Denied or restricted: no prompt will appear, so fail fast with a fix.
+	Err(Error::PermissionDenied(format!(
+		"camera access is denied or restricted; enable it in {SETTINGS}"
+	)))
+}
+
+fn request_camera_access(media: &AVMediaType) -> impl Future<Output = Result<(), Error>> + Send + use<> {
+	// requestAccess invokes the handler once, asynchronously, on an arbitrary
+	// queue. Bridge it to a oneshot we await, so the prompt doesn't block the
+	// runtime and a cancelled capture drops cleanly mid-prompt.
+	let (tx, rx) = tokio::sync::oneshot::channel();
+	let tx = Mutex::new(Some(tx));
+	let handler = RcBlock::new(move |granted: Bool| {
+		if let Some(tx) = tx.lock().unwrap().take() {
+			let _ = tx.send(granted.as_bool());
+		}
+	});
+	unsafe { AVCaptureDevice::requestAccessForMediaType_completionHandler(media, &handler) };
+
+	async move {
+		match kio::clock::timeout(ACCESS_TIMEOUT, rx).await {
 			Ok(Ok(true)) => Ok(()),
 			Ok(Ok(false)) => Err(Error::PermissionDenied(format!(
 				"camera access; enable it in {SETTINGS}"
@@ -486,13 +502,8 @@ async fn ensure_camera_access(media: &AVMediaType) -> Result<(), Error> {
 			Err(_) => Err(Error::PermissionDenied(format!(
 				"timed out after {ACCESS_TIMEOUT:?} waiting for the camera-permission prompt"
 			))),
-		};
+		}
 	}
-
-	// Denied or restricted: no prompt will appear, so fail fast with a fix.
-	Err(Error::PermissionDenied(format!(
-		"camera access is denied or restricted; enable it in {SETTINGS}"
-	)))
 }
 
 /// Subscribe `delegate` to the notifications that mean the camera stopped
@@ -644,6 +655,15 @@ struct SessionGuard {
 	_dispatch: DispatchRetained<DispatchQueue>,
 }
 
+// SAFETY: configuration and startRunning finish synchronously before any
+// handoff. AVFoundation requires serialized session access, not a fixed thread:
+// the sole owner can query isInterrupted and stopRunning, never concurrently
+// with configuration or each other. NSNotificationCenter supports removal on
+// any thread. Callbacks share only an immutable device ID and a synchronized
+// FrameChannel, and the delegate and dispatch queue have no release affinity.
+#[cfg(target_os = "macos")]
+unsafe impl Send for SessionGuard {}
+
 impl SessionGuard {
 	/// Take ownership of a session and subscribe its delegate to the failure
 	/// notifications, which the guard unsubscribes on drop.
@@ -781,6 +801,15 @@ mod tests {
 		let dispatch = DispatchQueue::new("dev.moq.video.capture.test", None);
 		let guard = SessionGuard::new(session.clone(), delegate, dispatch);
 		(chan, session, guard)
+	}
+
+	#[cfg(target_os = "macos")]
+	#[tokio::test]
+	async fn drops_an_unstarted_session_on_another_thread() {
+		let (chan, session, guard) = wire("handoff");
+		drop(session);
+		std::thread::spawn(move || drop(guard)).join().unwrap();
+		assert!(chan.recv().await.unwrap().is_none());
 	}
 
 	/// CI has no camera, and `videoSettings` reads back nil until a device is

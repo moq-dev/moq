@@ -26,6 +26,16 @@ pub(crate) struct Sources {
 	pub named: bool,
 }
 
+/// Outcome of resolving an include rendition by identity token, kind, and name.
+#[cfg(feature = "server")]
+pub(crate) enum Lookup {
+	Found(Arc<Rendition>),
+	/// The include's identity is offline or has been replaced.
+	Ended,
+	/// No such include entry, or the live include lists no such rendition.
+	Unknown,
+}
+
 #[derive(Clone)]
 struct Context {
 	origin: moq_net::origin::Consumer,
@@ -175,7 +185,8 @@ impl Producer {
 		&self,
 		parent: &str,
 		query: Option<&str>,
-	) -> (Vec<master::VideoVariant>, Vec<master::AudioVariant>) {
+		sources: &mut super::Sources,
+	) -> (Vec<master::VideoVariant>, Vec<master::LiveAudio>) {
 		let state = self.state.read();
 		let mut video = Vec::new();
 		let mut audio = Vec::new();
@@ -192,6 +203,7 @@ impl Producer {
 				{
 					continue;
 				}
+				rendition.add_sources(sources);
 				let uri = master::include_uri(parent, id, &identity.id, &rendition, query);
 				match rendition.kind {
 					Kind::Video => video.push(master::VideoVariant {
@@ -201,13 +213,7 @@ impl Producer {
 						height: rendition.height,
 						codec: rendition.codec.clone(),
 					}),
-					Kind::Audio => audio.push(master::AudioVariant {
-						// Qualify the ID with its catalog; the renderer resolves any remaining NAME collision.
-						name: format!("{id}/{}", rendition.name),
-						uri,
-						bandwidth: rendition.bandwidth(),
-						codec: rendition.codec.clone(),
-					}),
+					Kind::Audio => audio.push(rendition.audio_variant(uri, Some(id))),
 				}
 			}
 		}
@@ -222,23 +228,32 @@ impl Producer {
 		at: &super::route::Include,
 		kind: Kind,
 		name: &str,
-	) -> Poll<crate::Result<Option<Arc<Rendition>>>> {
+	) -> Poll<crate::Result<Lookup>> {
 		let state = self.state.read();
 		let Some(entry) = state.entries.get(&at.id) else {
-			return Poll::Ready(Ok(None));
+			drop(state);
+			return Poll::Ready(Ok(if self.state.is_closed() {
+				Lookup::Ended
+			} else {
+				Lookup::Unknown
+			}));
 		};
 		match entry.current.poll_ref(waiter, |current| {
 			let identity = match &**current {
 				Current::Pending => return Poll::Pending,
 				Current::Failed(err) => return Poll::Ready(Err(err.clone())),
-				Current::Offline => return Poll::Ready(Ok(None)),
-				Current::Online(identity) if *identity.id != *at.token => return Poll::Ready(Ok(None)),
+				Current::Offline => return Poll::Ready(Ok(Lookup::Ended)),
+				Current::Online(identity) if *identity.id != *at.token => return Poll::Ready(Ok(Lookup::Ended)),
 				Current::Online(identity) => identity,
 			};
-			Poll::Ready(Ok(ready!(identity.renditions.poll_get(waiter, kind, name))))
+			let lookup = match ready!(identity.renditions.poll_get(waiter, kind, name)) {
+				Some(rendition) => Lookup::Found(rendition),
+				None => Lookup::Unknown,
+			};
+			Poll::Ready(Ok(lookup))
 		}) {
 			Poll::Ready(Ok(result)) => Poll::Ready(result),
-			Poll::Ready(Err(_)) => Poll::Ready(Ok(None)),
+			Poll::Ready(Err(_)) => Poll::Ready(Ok(Lookup::Ended)),
 			Poll::Pending => Poll::Pending,
 		}
 	}
@@ -395,7 +410,9 @@ mod tests {
 		// The catalog has been read, but the driver has not yet polled its follow task.
 		assert!(futures::poll!(lookup.as_mut()).is_pending());
 		let running = tokio::spawn(driver.run());
-		let rendition = lookup.await.unwrap().unwrap();
+		let Lookup::Found(rendition) = lookup.await.unwrap() else {
+			panic!("expected include rendition to be found");
+		};
 		assert_eq!(rendition.name, "v");
 		drop((rendition, include));
 		running.await.unwrap();

@@ -1,7 +1,9 @@
 import { expect, mock, spyOn, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { File as FileSource } from "./file.ts";
+import { Signal } from "@moq/signals";
+import * as Mediabunny from "mediabunny";
+import { File as FileSource, media } from "./file.ts";
 
 const flush = () => new Promise<void>((resolve) => queueMicrotask(resolve));
 
@@ -29,27 +31,34 @@ test("the file picker opens before yielding to media loading", () => {
 });
 
 test.each(["close", "clear", "disable"])("%s during media import does not start reading the file", async (action) => {
-	const { Input } = await import("mediabunny");
-	const canRead = spyOn(Input.prototype, "canRead").mockResolvedValue(false);
-	const { Signal } = await import("@moq/signals");
+	const started = Promise.withResolvers<void>();
+	const pending = Promise.withResolvers<typeof Mediabunny>();
+	using _load = spyOn(media, "load").mockImplementation(() => {
+		started.resolve();
+		return pending.promise;
+	});
+	using canRead = spyOn(Mediabunny.Input.prototype, "canRead").mockResolvedValue(false);
 	const enabled = new Signal(true);
 	const source = new FileSource({
 		file: new File([new Uint8Array([0])], "video.mp4", { type: "video/mp4" }),
 		enabled,
 	});
-	// The effect starts decoding in its first microtask. Teardown runs before import resumes.
-	queueMicrotask(() => {
+	try {
+		await started.promise;
+		const stopped = source.out.state.changed();
 		if (action === "close") source.close();
 		else if (action === "clear") source.file.set(undefined);
 		else enabled.set(false);
-	});
-	try {
-		await settle(20);
+		expect(await stopped).toEqual({ kind: "off" });
+
+		// The decoder registered its continuation first, so it runs before our assertions.
+		pending.resolve(Mediabunny);
+		await pending.promise;
 		expect(canRead).not.toHaveBeenCalled();
 		expect(source.out.source.peek()).toBeUndefined();
 	} finally {
 		source.close();
-		canRead.mockRestore();
+		pending.resolve(Mediabunny);
 	}
 });
 

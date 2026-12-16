@@ -210,6 +210,11 @@ static void on_broadcast(void *user_data, moq_error *error, moq_broadcast_consum
 	on_value(user_data, error, value);
 }
 
+static void on_audio(void *user_data, moq_error *error, moq_audio_consumer *value)
+{
+	on_value(user_data, error, value);
+}
+
 static void on_track(void *user_data, moq_error *error, moq_track_consumer *value)
 {
 	on_value(user_data, error, value);
@@ -243,6 +248,66 @@ static void *await(result *pending, const char *what)
 static void on_announce(void *user_data, moq_error *error, moq_announce_event *value)
 {
 	on_value(user_data, error, value);
+}
+
+static void on_token_status(void *user_data, moq_error *error, moq_token_status *value)
+{
+	on_value(user_data, error, value);
+}
+
+/* The default acceptor grants SETUP but refuses extra credentials. */
+static moq_token_watch *check_tokens(moq_session *session)
+{
+	moq_tokens *tokens = moq_session_tokens(session);
+	CHECK(tokens);
+	moq_token_watch *setup = NULL;
+	moq_error *error = moq_tokens_watch(tokens, "", &setup);
+	CHECK(error && error->tag == MOQ_ERROR_CONFIG);
+	moq_error_free(error);
+	ok(moq_tokens_watch(tokens, "setup", &setup), "watch setup");
+	moq_token_watch *extra = NULL;
+	ok(moq_tokens_watch(tokens, "extra", &extra), "watch extra");
+	moq_token_watch *late = NULL;
+	ok(moq_tokens_watch(tokens, "extra", &late), "watch late");
+	result initial = {0};
+	moq_task *task = moq_token_watch_next(extra, on_token_status, &initial);
+	moq_token_status *status = await(&initial, "initial status");
+	moq_task_free(task);
+	CHECK(status->verdict.tag == MOQ_TOKEN_VERDICT_PENDING && !status->grant);
+	moq_token_status_free(status);
+
+	const char *items[] = {"setup", "extra"};
+	moq_string_list both = {items, 2};
+	ok(moq_tokens_set(tokens, &both), "set tokens");
+	result changed = {0};
+	task = moq_token_watch_next(extra, on_token_status, &changed);
+	status = await(&changed, "extra verdict");
+	CHECK(status->verdict.tag == MOQ_TOKEN_VERDICT_REFUSED && !status->grant);
+	CHECK(status->verdict.refused.error.tag == MOQ_ERROR_UNSUPPORTED);
+	moq_token_status_free(status);
+	moq_task_free(task);
+
+	result delayed = {0};
+	task = moq_token_watch_next(late, on_token_status, &delayed);
+	status = await(&delayed, "late verdict");
+	CHECK(status->verdict.tag == MOQ_TOKEN_VERDICT_REFUSED && !status->grant);
+	moq_token_status_free(status);
+	moq_task_free(task);
+
+	moq_token_watch_cancel(setup);
+	result cancelled = {0};
+	task = moq_token_watch_next(setup, on_token_status, &cancelled);
+	CHECK(pump(&cancelled.done, 5000));
+	CHECK(cancelled.error && cancelled.error->tag == MOQ_ERROR_CANCELLED);
+	moq_error_free(cancelled.error);
+	moq_task_free(task);
+	status = moq_token_watch_status(setup);
+	CHECK(status->verdict.tag == MOQ_TOKEN_VERDICT_GRANTED && status->grant);
+	moq_token_status_free(status);
+	moq_token_watch_free(setup);
+	moq_token_watch_free(extra);
+	moq_tokens_free(tokens);
+	return late;
 }
 
 /* Over moq-lite-06, whose wire carries no identity, the session mints the announced one.
@@ -469,6 +534,9 @@ int main(int argc, char **argv)
 	moq_client_config client_config = moq_client_config_default();
 	client_config.tls.insecure = true;
 	client_config.versions = server_config.versions;
+	const char *credentials[] = {"setup"};
+	client_config.tokens.data = credentials;
+	client_config.tokens.len = 1;
 	client_config.implementation = MOQ_IMPLEMENTATION;
 	moq_client *client = NULL;
 	ok(moq_client_new(&client_config, &client), "client new");
@@ -492,6 +560,7 @@ int main(int argc, char **argv)
 	moq_task_free(accept_task);
 	moq_task_free(connect_task);
 	moq_task_free(serve_task);
+	moq_token_watch *late_watch = check_tokens(session);
 
 	/* Subscriber: resolve the announced broadcast and subscribe to its track. */
 	moq_origin_consumer *remote_origin = moq_session_consume(session);
@@ -501,6 +570,27 @@ int main(int argc, char **argv)
 	task = moq_following_available(following, on_broadcast, &available);
 	moq_broadcast_consumer *remote = await(&available, "available");
 	moq_task_free(task);
+	/* An Opus decoder opens at 48 kHz even when the catalog lists another rate. */
+	moq_track_producer *mic = NULL;
+	ok(moq_broadcast_producer_publish_track(broadcast, "mic", &info, &mic), "publish mic");
+	moq_audio_track_config config = {.id = "mic",
+					 .rendition = moq_audio_default(),
+					 .output = moq_audio_decoder_output_default()};
+	config.rendition.codec = "opus";
+	config.rendition.sample_rate = 32000;
+	config.rendition.channel_count = 1;
+	config.rendition.container.tag = MOQ_CONTAINER_LEGACY;
+	config.output.format = moq_audio_sample_format_f32();
+	result decoded = {0};
+	task = moq_audio_consumer_subscribe(remote, &config, on_audio, &decoded);
+	moq_audio_consumer *audio = await(&decoded, "subscribe audio");
+	moq_task_free(task);
+	CHECK(moq_audio_consumer_sample_rate(audio) == 48000);
+	CHECK(moq_audio_consumer_channels(audio) == 1);
+	moq_audio_consumer_free(audio);
+	moq_audio_sample_format_free(config.output.format);
+	moq_track_producer_free(mic);
+
 	result subscribed = {0};
 	task = moq_broadcast_consumer_subscribe_track(remote, "data", NULL, on_track, &subscribed);
 	moq_track_consumer *consumer = await(&subscribed, "subscribe_track");
@@ -552,7 +642,14 @@ int main(int argc, char **argv)
 	moq_client_free(closed);
 
 	ok(moq_broadcast_producer_close(broadcast), "broadcast close");
+	result shutdown = {0};
+	task = moq_token_watch_next(late_watch, on_token_status, &shutdown);
 	moq_session_cancel(session, 0);
+	CHECK(pump(&shutdown.done, 5000));
+	CHECK(shutdown.error && shutdown.error->tag == MOQ_ERROR_CLOSED);
+	moq_error_free(shutdown.error);
+	moq_task_free(task);
+	moq_token_watch_free(late_watch);
 	moq_session_cancel(served, 0);
 	moq_server_cancel(server);
 

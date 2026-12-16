@@ -1,81 +1,118 @@
 import type { Wall } from "@moq/clock";
+import { Derived, type Getter, Signal } from "@moq/signals";
 import type { Grant } from "./auth.ts";
-import { Prefix, Prefixes } from "./prefix.ts";
+import { Prefix, Prefixes, parts } from "./prefix.ts";
+import { Sorted } from "./util/sorted.ts";
 
 const NONE = new Prefixes();
+const ALL = Prefixes.all();
+type Direction = "publish" | "subscribe";
+type Source = Getter<Grant | undefined>;
 
-/**
- * How many grants hold each prefix and each expiry, so replacing one grant costs work in its
- * own prefixes rather than in every grant's: a peer re-granting one small token while others
- * hold large grants re-reads only the small one. Mirrors `rs/moq-net/src/auth/tally.rs`.
- *
- * @internal
- */
+/** A live reduced union, materialized only when a grant watcher reads it. @internal */
 export class Tally {
-	#publish = new Counts();
-	#subscribe = new Counts();
-	// By Unix milliseconds. Holds one entry per distinct expiry, at most one per token.
-	#expires = new Map<number, { at: Wall; count: number }>();
-	// The earliest of #expires, found again only when it is the one that goes: that moves the
-	// union, which then costs work in every grant anyway.
-	#earliest?: Wall;
+	readonly publish = new Counts();
+	readonly subscribe = new Counts();
+	#expires = new Sorted<number, { at: Wall; count: number }>(
+		(entry) => entry.at.asUnixMillis(),
+		(a, b) => a - b,
+	);
+	#snapshot?: Grant;
 
-	/**
-	 * Count `after` in place of `before`, either absent. Returns whether the union may have
-	 * changed: some prefix came or went with nothing above it still counted, or the earliest
-	 * expiry moved.
-	 */
+	/** Replace one token and report changes to coverage or earliest expiry. */
 	replace(before: Grant | undefined, after: Grant | undefined): boolean {
-		const publish = this.#publish.replace(before?.publish ?? NONE, after?.publish ?? NONE);
-		const subscribe = this.#subscribe.replace(before?.subscribe ?? NONE, after?.subscribe ?? NONE);
-		const earliest = this.#earliest;
-		if (after?.expires !== undefined) this.#count(after.expires);
-		if (before?.expires !== undefined) this.#uncount(before.expires);
-		const next = this.#earliest;
-		const expires = earliest === undefined || next === undefined ? earliest !== next : !earliest.eq(next);
-		return publish || subscribe || expires;
-	}
-
-	/** The paths any counted grant allows, lapsing at the earliest expiry. */
-	union(): Grant {
-		return { publish: this.#publish.prefixes(), subscribe: this.#subscribe.prefixes(), expires: this.#earliest };
-	}
-
-	// Count one more grant expiring at `at`.
-	#count(at: Wall) {
-		const key = at.asUnixMillis();
-		const held = this.#expires.get(key);
-		if (held) held.count += 1;
-		else this.#expires.set(key, { at, count: 1 });
-		if (this.#earliest === undefined || at.lt(this.#earliest)) this.#earliest = at;
-	}
-
-	// Count one grant expiring at `at` less.
-	#uncount(at: Wall) {
-		const key = at.asUnixMillis();
-		const held = this.#expires.get(key);
-		if (!held || --held.count > 0) return;
-		this.#expires.delete(key);
-		if (this.#earliest?.asUnixMillis() !== key) return;
-		this.#earliest = undefined;
-		for (const { at: other } of this.#expires.values()) {
-			if (this.#earliest === undefined || other.lt(this.#earliest)) this.#earliest = other;
+		const publish = this.publish.replace(before?.publish ?? NONE, after?.publish ?? NONE);
+		const subscribe = this.subscribe.replace(before?.subscribe ?? NONE, after?.subscribe ?? NONE);
+		const earliest = this.#expires.first()?.at.asUnixMillis();
+		if (after?.expires) {
+			const at = after.expires;
+			const held = this.#expires.ceil(at.asUnixMillis());
+			if (held?.at.eq(at)) held.count++;
+			else this.#expires.insert({ at, count: 1 });
 		}
+		if (before?.expires) {
+			const key = before.expires.asUnixMillis();
+			const held = this.#expires.ceil(key);
+			if (!held?.at.eq(before.expires)) throw new Error("expiry was never counted");
+			if (--held.count === 0) this.#expires.delete(key);
+		}
+		if (!publish && !subscribe && earliest === this.#expires.first()?.at.asUnixMillis()) return false;
+		this.#snapshot = undefined;
+		return true;
+	}
+
+	/** A snapshot that can outlive any subsequent edit. */
+	union(): Grant {
+		this.#snapshot ??= {
+			publish: new Prefixes(this.publish.members.from(Prefix.all())),
+			subscribe: new Prefixes(this.subscribe.members.from(Prefix.all())),
+			expires: this.#expires.first()?.at,
+		};
+		return this.#snapshot;
 	}
 }
 
-/** How many grants hold each prefix, by its canonical text. */
-class Counts {
-	#counts = new Map<string, { prefix: Prefix; count: number }>();
+/** A session getter whose internal readers can subscribe without copying the union. @internal */
+export class GrantView extends Derived<[Signal<number>], Grant | undefined> {
+	readonly revision: Signal<number>;
+	readonly current: () => Tally | undefined;
 
-	/**
-	 * Count `after` in place of `before`, walking both once in their shared canonical order so a
-	 * prefix in both costs nothing. Returns whether what they cover changed.
-	 */
+	constructor(current: () => Tally | undefined) {
+		const revision = new Signal(0);
+		super([revision], () => current()?.union());
+		this.revision = revision;
+		this.current = current;
+	}
+}
+
+/** Wake on grant changes without evaluating a lazy snapshot. @internal */
+export function changes(source?: Source) {
+	return source instanceof GrantView ? source.revision : source;
+}
+
+/** Read one direction directly from a session, or a supplied grant getter. @internal */
+export function members(source: Source | undefined, direction: Direction) {
+	return source instanceof GrantView ? source.current()?.[direction] : source?.peek()?.[direction];
+}
+
+interface Touch {
+	epoch: number;
+	prefix: Prefix;
+}
+
+class Counts {
+	#counts = new Sorted<Prefix, { prefix: Prefix; count: number }>((entry) => entry.prefix, Prefix.compare);
+	readonly members = new Sorted<Prefix, Prefix>((p) => p, Prefix.compare);
+	// One most recent touch per key. When tombstones exceed the live set,
+	// readers older than baseEpoch must compare with the current set again.
+	#last = new Map<string, number>();
+	readonly touches = new Sorted<number, Touch>(
+		(entry) => entry.epoch,
+		(a, b) => a - b,
+	);
+	epoch = 0;
+	baseEpoch = 0;
+
+	matches(path: string): boolean {
+		const segments = parts(path);
+		const star = segments.findIndex((part) => part.includes("*"));
+		const p = Prefix.parse(star < 0 ? path : segments.slice(0, star).join("/"));
+		return this.members.floor(p)?.matches(path) ?? false;
+	}
+
+	overlaps(path: string): boolean {
+		if (this.matches(path)) return true;
+		return !path.includes("*") && (this.members.ceil(Prefix.parse(path))?.overlaps(path) ?? false);
+	}
+
 	replace(before: Prefixes, after: Prefixes): boolean {
 		const left = before.toArray();
 		const right = after.toArray();
-		let changed = false;
+		const gone: Prefix[] = [];
+		const touched = new Map<string, Prefix>();
+		const flip = (p: Prefix) => {
+			if (!touched.delete(p.text)) touched.set(p.text, p);
+		};
 		let i = 0;
 		let j = 0;
 		while (i < left.length || j < right.length) {
@@ -83,48 +120,90 @@ class Counts {
 			if (order === 0) {
 				i++;
 				j++;
-			} else if (order < 0) {
-				changed = this.#remove(left[i++]) || changed;
-			} else {
-				changed = this.#add(right[j++]) || changed;
+			} else if (order < 0) gone.push(left[i++]);
+			else this.#add(right[j++], flip);
+		}
+		for (const p of gone) this.#remove(p, flip);
+		for (const prefix of touched.values()) {
+			const old = this.#last.get(prefix.text);
+			if (old !== undefined) this.touches.delete(old);
+			this.#last.set(prefix.text, ++this.epoch);
+			this.touches.insert({ epoch: this.epoch, prefix });
+		}
+		while (this.touches.size > 2 * this.members.size) {
+			const first = this.touches.first();
+			if (!first) throw new Error("missing oldest grant change");
+			this.#last.delete(first.prefix.text);
+			this.touches.delete(first.epoch);
+			this.baseEpoch = first.epoch;
+		}
+		return touched.size > 0;
+	}
+
+	#add(prefix: Prefix, flip: (p: Prefix) => void) {
+		const held = this.#counts.ceil(prefix);
+		if (held?.prefix.equals(prefix)) {
+			held.count++;
+			return;
+		}
+		this.#counts.insert({ prefix, count: 1 });
+		if (this.members.floor(prefix)?.matches(prefix.text)) return;
+		for (;;) {
+			const child = this.members.ceil(prefix);
+			if (!child || !prefix.matches(child.text)) break;
+			this.members.delete(child);
+			flip(child);
+		}
+		this.members.insert(prefix);
+		flip(prefix);
+	}
+
+	#remove(prefix: Prefix, flip: (p: Prefix) => void) {
+		const held = this.#counts.ceil(prefix);
+		if (!held?.prefix.equals(prefix)) throw new Error("prefix was never counted");
+		if (--held.count > 0) return;
+		this.#counts.delete(prefix);
+		if (!this.members.ceil(prefix)?.equals(prefix)) return;
+		this.members.delete(prefix);
+		flip(prefix);
+		let from = prefix;
+		for (;;) {
+			const child = this.#counts.ceil(from)?.prefix;
+			if (!child || !prefix.matches(child.text)) break;
+			this.members.insert(child);
+			flip(child);
+			// First possible sibling in segment order, skipping every hidden descendant.
+			from = Prefix.parse(`${child.text}\0`);
+		}
+	}
+}
+
+/** Coalesce all changes since one reader's last observation. @internal */
+export class Cursor {
+	#seen?: Counts | Prefixes;
+	#epoch = 0;
+	readonly held = new Map<string, Prefix>();
+
+	/** The maximal members this reader lost and gained, including after a reset. */
+	read(source: Source | undefined, direction: Direction) {
+		const next = members(source, direction) ?? ALL;
+		const gone: Prefix[] = [];
+		const came: Prefix[] = [];
+		if (!(next instanceof Counts) || next !== this.#seen || this.#epoch < next.baseEpoch) {
+			const all = next instanceof Counts ? next.members.from(Prefix.all()) : next;
+			const current = new Map(Array.from(all, (p) => [p.text, p]));
+			for (const p of this.held.values()) if (!current.has(p.text)) gone.push(p);
+			for (const p of current.values()) if (!this.held.has(p.text)) came.push(p);
+		} else {
+			for (const { prefix } of next.touches.from(this.#epoch + 1)) {
+				const present = next.members.ceil(prefix)?.equals(prefix) ?? false;
+				if (this.held.has(prefix.text) !== present) (present ? came : gone).push(prefix);
 			}
 		}
-		return changed;
-	}
-
-	/** The counted prefixes, reduced. */
-	prefixes(): Prefixes {
-		return new Prefixes(Array.from(this.#counts.values(), ({ prefix }) => prefix));
-	}
-
-	// Count `prefix` once more. Returns whether it covers more than before.
-	#add(prefix: Prefix): boolean {
-		const held = this.#counts.get(prefix.text);
-		if (held) {
-			held.count += 1;
-			return false;
-		}
-		this.#counts.set(prefix.text, { prefix, count: 1 });
-		return !this.#above(prefix);
-	}
-
-	// Count `prefix` once less. Returns whether it covers less than before.
-	#remove(prefix: Prefix): boolean {
-		const held = this.#counts.get(prefix.text);
-		// Never reached: a grant changes only through `Presented.regrant`, which counted it. As in
-		// rs/moq-net, a miscount leaves the union as it is rather than aborting a session's teardown.
-		if (!held) return false;
-		if (--held.count > 0) return false;
-		this.#counts.delete(prefix.text);
-		return !this.#above(prefix);
-	}
-
-	// Whether a prefix strictly above `prefix` is counted, so it covers `prefix` either way.
-	#above(prefix: Prefix): boolean {
-		const segments = prefix.segments;
-		for (let n = 0; n < segments.length; n++) {
-			if (this.#counts.has(segments.slice(0, n).join("/"))) return true;
-		}
-		return false;
+		for (const p of gone) this.held.delete(p.text);
+		for (const p of came) this.held.set(p.text, p);
+		this.#seen = next;
+		this.#epoch = next instanceof Counts ? next.epoch : 0;
+		return { gone, came };
 	}
 }

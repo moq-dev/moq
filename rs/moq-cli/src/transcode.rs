@@ -2,10 +2,9 @@
 //! transcoded ladder next to it.
 //!
 //! The derivative appears at `<broadcast>/transcode.hang` (or `--output`): its
-//! catalog references the source renditions directly and adds the lower rungs,
+//! catalog references the source renditions directly and adds derived rungs,
 //! which are only decoded and encoded while someone watches (or fetches) them.
-//! On an NVIDIA GPU the whole pipeline is GPU-resident (NVDEC -> CUDA resize ->
-//! NVENC); otherwise it falls back to software codecs.
+//! With NVIDIA hardware, NVDEC can pass CUDA frames directly to NVENC.
 
 use anyhow::Context;
 
@@ -23,10 +22,21 @@ pub struct Args {
 	/// A ladder rung as `size:bitrate` (short-side pixels : bits per second), repeatable,
 	/// e.g. `--rung 720:2500000 --rung 360:600000`. Short sides and bitrates must
 	/// increase together; input order does not matter. Rungs above the source
-	/// are dropped; a same-size rung needs a lower known bitrate.
+	/// are dropped. A same-size rung needs a lower known bitrate or deinterlacing.
 	/// Defaults to a 240p..1080p ladder capped by the default video cap formula.
 	#[usage(long = "rung")]
 	rungs: Vec<RungArg>,
+
+	/// Audio target as `codec[:bitrate][:layout]`, repeatable. For example,
+	/// `--audio-rung opus:96000:2` or `--audio-rung aac` (macOS and Windows).
+	/// Use mono (1) or stereo (2), as in `opus:mono` for the default bitrate.
+	/// Each language and label keeps its originals and gets missing targets on demand.
+	#[usage(long = "audio-rung")]
+	audio: Vec<AudioArg>,
+
+	/// Reference source video directly without opening a video decoder or encoder.
+	#[usage(long, requires = "--audio-rung", conflicts("--rung"))]
+	no_video_rungs: bool,
 
 	/// The video encoder: `auto` (hardware first), `hardware`, `software`, or a
 	/// backend name like `nvenc`.
@@ -38,12 +48,17 @@ pub struct Args {
 	#[usage(long, default = "auto")]
 	pub decoder: String,
 
-	/// Where decoded frames live: `native` (GPU-backed frames stay resident from
-	/// decode through encode) or `cpu` (decode to CPU pixels, resize on the CPU).
+	/// Deinterlace once before scaling: `auto` for interlaced video, `off` to
+	/// leave fields untouched, or `always` for mislabelled combed video.
+	#[usage(long, default = "auto")]
+	deinterlace: DeinterlaceArg,
+
+	/// Where decoded frames live: `native` (keep frames on the GPU when supported)
+	/// or `cpu` (decode to CPU pixels, resize on the CPU).
 	#[usage(long, default = "native")]
 	frames: OutputArg,
 
-	/// Encoder sessions that may serve viewers at once, across live rungs and fetched
+	/// Video encoder sessions that may serve viewers at once, across live rungs and fetched
 	/// groups; one more opens briefly to probe a new rung. Hardware encoders cap sessions
 	/// per device, so leave room for this plus one. Unlimited by default.
 	#[usage(long)]
@@ -96,6 +111,59 @@ impl std::str::FromStr for RungArg {
 	}
 }
 
+#[derive(Clone)]
+struct AudioArg(moq_transcode::AudioRung);
+
+impl std::str::FromStr for AudioArg {
+	type Err = String;
+
+	fn from_str(arg: &str) -> Result<Self, Self::Err> {
+		let mut fields = arg.split(':');
+		let codec = fields
+			.next()
+			.unwrap_or_default()
+			.parse::<moq_audio::encode::Codec>()
+			.map_err(|e| e.to_string())?;
+		let mut rung = moq_transcode::AudioRung::new(codec);
+		let layout = match (fields.next(), fields.next(), fields.next()) {
+			(None, None, None) => None,
+			(Some(name @ ("mono" | "stereo")), None, None) => Some(name),
+			(Some(""), Some(layout), None) => Some(layout),
+			(Some(rate), layout, None) => {
+				rung.bitrate = Some(moq_net::bandwidth::Rate::from_bps(
+					rate.parse().map_err(|e| format!("invalid bitrate `{rate}`: {e}"))?,
+				));
+				layout
+			}
+			_ => return Err(format!("expected codec[:bitrate][:layout], got `{arg}`")),
+		};
+		rung.layout = match layout {
+			Some("mono" | "1") => Some(moq_audio::Layout::Mono),
+			Some("stereo" | "2") => Some(moq_audio::Layout::Stereo),
+			Some(other) => return Err(format!("expected mono (1) or stereo (2), got `{other}`")),
+			None => None,
+		};
+		Ok(Self(rung))
+	}
+}
+
+#[derive(Clone, Copy)]
+struct DeinterlaceArg(moq_transcode::Deinterlace);
+
+impl std::str::FromStr for DeinterlaceArg {
+	type Err = String;
+
+	fn from_str(arg: &str) -> Result<Self, Self::Err> {
+		use moq_transcode::Deinterlace;
+		match arg {
+			"auto" => Ok(Self(Deinterlace::Auto)),
+			"off" => Ok(Self(Deinterlace::Off)),
+			"always" => Ok(Self(Deinterlace::Always)),
+			_ => Err(format!("expected auto, off or always, got `{arg}`")),
+		}
+	}
+}
+
 #[derive(Clone, Copy)]
 struct OutputArg(moq_video::Output);
 
@@ -115,7 +183,8 @@ impl std::str::FromStr for OutputArg {
 /// derivative back through the same session, and serve rungs until either ends.
 pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
 	let mut config = moq_transcode::Config::default();
-	if !args.rungs.is_empty() {
+	config.audio = args.audio.iter().map(|rung| rung.0).collect();
+	if args.no_video_rungs || !args.rungs.is_empty() {
 		config.ladder =
 			moq_transcode::Ladder::new(args.rungs.iter().map(|rung| rung.0)).context("invalid --rung ladder")?;
 	}
@@ -131,6 +200,7 @@ pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
 		"software" => moq_video::decode::Backend::Software,
 		name => moq_video::decode::Backend::Named(name.to_string()),
 	};
+	config.deinterlace = args.deinterlace.0;
 	config.output = args.frames.0;
 	if let Some(serving) = args.encoder_sessions {
 		config.sessions = moq_transcode::Sessions::new(serving);
@@ -243,7 +313,7 @@ impl Following {
 						Ok(Ok(())) => {}
 						// The identity ended cleanly before advertising anything to transcode.
 						Ok(Err(moq_transcode::Error::NoSource)) => {
-							tracing::info!(source = %self.source_path, "ended before its video was ready, waiting for it to return");
+							tracing::info!(source = %self.source_path, "ended before its media was ready, waiting for it to return");
 						}
 						Ok(Err(err)) => return Err(err).context("transcoding failed"),
 					}
@@ -256,6 +326,30 @@ impl Following {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn audio_layouts_with_and_without_a_bitrate() {
+		for (name, count, layout) in [
+			("mono", 1, moq_audio::Layout::Mono),
+			("stereo", 2, moq_audio::Layout::Stereo),
+		] {
+			for arg in [
+				format!("opus:{name}"),
+				format!("opus::{count}"),
+				format!("opus::{name}"),
+			] {
+				let rung = arg.parse::<AudioArg>().unwrap().0;
+				assert_eq!(rung.layout, Some(layout));
+				assert_eq!(rung.bitrate, None);
+			}
+			for arg in [format!("opus:32000:{name}"), format!("opus:32000:{count}")] {
+				let rung = arg.parse::<AudioArg>().unwrap().0;
+				assert_eq!(rung.layout, Some(layout));
+				assert_eq!(rung.bitrate.unwrap().as_bps(), 32_000);
+			}
+		}
+		assert!("opus:32000:6".parse::<AudioArg>().is_err());
+	}
 
 	/// A pending source catalog is a real run even before an encoder is needed. Replacing
 	/// that source must retire the old derivative and announce a fresh identity immediately.

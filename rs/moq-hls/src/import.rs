@@ -5,8 +5,8 @@
 //! `hang` broadcast + catalog). Classic HLS only for now (no LL-HLS partial
 //! segments on the import side).
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::io::SeekFrom;
 use std::time::Duration;
 
@@ -461,12 +461,15 @@ impl Sink {
 /// publishes it. The importer lives here (rather than on [`Import`]) so a rendition owns
 /// everything it needs to make progress.
 struct TrackState {
-	/// Human-readable name for logs, e.g. `video[0]` or `audio`.
+	/// Human-readable name for logs, e.g. `video[0]` or `audio[0]`.
 	label: String,
 	playlist: Url,
 	/// Which roles this playlist's importer publishes (a muxed variant alongside a
 	/// separate audio rendition publishes video only).
 	select: select::Broadcast,
+	// Keep the playlist metadata across init segment changes.
+	audio_lang: Option<String>,
+	audio_label: Option<String>,
 	sink: Sink,
 	/// The current init segment's importer, minted by [`Self::ensure_map`].
 	generation: Option<Generation>,
@@ -503,6 +506,8 @@ impl TrackState {
 			label,
 			playlist,
 			select,
+			audio_lang: None,
+			audio_label: None,
 			sink,
 			generation: None,
 			finished: None,
@@ -513,6 +518,11 @@ impl TrackState {
 			ended: false,
 			followed: false,
 		}
+	}
+
+	fn set_audio(&mut self, entry: &AlternativeMedia) {
+		self.audio_lang = entry.language.clone().filter(|lang| !lang.trim().is_empty());
+		self.audio_label = (!entry.name.trim().is_empty()).then(|| entry.name.clone());
 	}
 
 	/// Give up on this rendition's current importer generation after repeated failures.
@@ -714,6 +724,12 @@ impl TrackState {
 		// Held whole, so a transfer that fails part way leaves the current generation untouched.
 		let bytes = fetcher.open(&resource).await?.hold(MAX_INIT_BYTES).await?;
 		let mut importer = self.sink.importer(&self.select);
+		if let Some(lang) = &self.audio_lang {
+			importer = importer.with_audio_lang(lang);
+		}
+		if let Some(label) = &self.audio_label {
+			importer = importer.with_audio_label(label);
+		}
 
 		// The importer buffers internally, so a fully-parsed init segment leaves it
 		// initialized; any trailing partial atom just waits for the next segment. A
@@ -875,8 +891,8 @@ pub struct Import {
 	playlist: Url,
 	/// All discovered video variants (one per HLS rendition).
 	video: Vec<TrackState>,
-	/// Optional audio track shared across variants.
-	audio: Option<TrackState>,
+	/// Separate audio playlists shared across variants.
+	audio: Vec<TrackState>,
 }
 
 const _: () = {
@@ -896,7 +912,7 @@ impl Import {
 			fetcher,
 			playlist: cfg.playlist,
 			video: Vec::new(),
-			audio: None,
+			audio: Vec::new(),
 		})
 	}
 
@@ -1127,46 +1143,66 @@ impl Import {
 			return Ok(());
 		}
 
-		let master = m3u8_rs::parse_master_playlist_res(&body)
-			.map_err(|e| Error::ParsePlaylist(e.map(|e| e.code).to_string()))?;
+		let master = parse_master(&body)?;
 		let variants = select_variants(&master);
-		if variants.is_empty() {
-			return Err(Error::NoVariants);
-		}
+		let primary = variants.first().ok_or(Error::NoVariants)?;
 
-		// Choose an audio rendition first, so the video variants below know whether
-		// they need to drop their muxed audio.
-		if let Some(group_id) = variants.iter().find_map(|v| v.audio.as_deref()) {
-			if let Some(audio_tag) = select_audio(&master, group_id) {
-				if let Some(uri) = &audio_tag.uri {
-					let audio_url = resolve_uri(&base, uri)?;
-					// Boundaries follow the video variant; audio only reports its groups.
-					self.audio = Some(self.track("audio", audio_url, select_audio_only()));
-				} else {
-					warn!(%group_id, "audio rendition missing URI");
-				}
-			} else {
+		// Resolve the whole selection before committing it: a bad URI must not leave a
+		// partially discovered ladder for the next pass.
+		let mut audio = Vec::new();
+		let mut muxed = None;
+		if let Some(group_id) = primary.audio.as_deref() {
+			let mut entries: Vec<_> = master
+				.alternatives
+				.iter()
+				.filter(|alt| alt.media_type == AlternativeMediaType::Audio && alt.group_id == group_id)
+				.collect();
+			if entries.is_empty() {
 				warn!(%group_id, "audio group not found in master playlist");
+			}
+			// The default wins aliases of the same playlist, including the single
+			// in-band source. Otherwise keep the first entry in playlist order.
+			entries.sort_by_key(|entry| !entry.default);
+			let mut seen = HashSet::new();
+			for entry in entries {
+				let Some(uri) = &entry.uri else {
+					muxed.get_or_insert(entry);
+					continue;
+				};
+				let url = resolve_uri(&base, uri)?;
+				if seen.insert(url.clone()) {
+					let mut track = self.track(format!("audio[{}]", audio.len()), url, select_audio_only());
+					track.set_audio(entry);
+					audio.push(track);
+				}
 			}
 		}
 
-		// With a separate audio rendition, the variants are muxed but should publish
-		// video only so the audio isn't duplicated; otherwise import every track.
-		let variant_select = if self.audio.is_some() {
-			select_video_only()
-		} else {
-			select_muxed()
-		};
+		// Variants share audio. Without a separate group (or with an in-band entry),
+		// take it once from the highest-quality variant.
+		let mut video = Vec::new();
 		for (index, variant) in variants.iter().enumerate() {
-			let video_url = resolve_uri(&base, &variant.uri)?;
-			let track = self.track(format!("video[{index}]"), video_url, variant_select.clone());
-			self.video.push(track);
+			let url = resolve_uri(&base, &variant.uri)?;
+			let select = if index == 0 && (audio.is_empty() || muxed.is_some()) {
+				select_muxed()
+			} else {
+				select_video_only()
+			};
+			let mut track = self.track(format!("video[{index}]"), url, select);
+			if let Some(entry) = muxed.take() {
+				track.set_audio(entry);
+			}
+			video.push(track);
 		}
 
-		let audio_url = self.audio.as_ref().map(|a| redact(&a.playlist).to_string());
+		self.video = video;
+		self.audio = audio;
+		for track in &self.audio {
+			info!(audio = redact(&track.playlist).as_str(), "selected audio rendition");
+		}
 		info!(
 			video_variants = variants.len(),
-			audio = audio_url.as_deref().unwrap_or("none"),
+			audio_renditions = self.audio.len(),
 			"selected master playlist renditions"
 		);
 
@@ -1186,7 +1222,7 @@ fn refresh_delay(target_duration: Option<u64>, wrote_segments: usize) -> Duratio
 	base
 }
 
-/// Selection for a muxed rendition (the only source): publish every track.
+/// Selection for a variant carrying both video and audio.
 fn select_muxed() -> select::Broadcast {
 	select::Broadcast::default()
 		.video(select::Video::default())
@@ -1203,25 +1239,28 @@ fn select_audio_only() -> select::Broadcast {
 	select::Broadcast::default().audio(select::Audio::default())
 }
 
-fn select_audio<'a>(master: &'a MasterPlaylist, group_id: &str) -> Option<&'a AlternativeMedia> {
-	let mut first = None;
-	let mut default = None;
-
-	for alternative in master
-		.alternatives
-		.iter()
-		.filter(|alt| alt.media_type == AlternativeMediaType::Audio && alt.group_id == group_id)
-	{
-		if first.is_none() {
-			first = Some(alternative);
+fn parse_master(body: &[u8]) -> Result<MasterPlaylist> {
+	// m3u8-rs 6 treats empty quoted attributes as unquoted and silently
+	// drops the entire entry. Keep the source and treat blank metadata as absent.
+	let body = std::str::from_utf8(body).map_err(|e| Error::ParsePlaylist(e.to_string()))?;
+	let mut normalized = String::new();
+	let body = if body.contains("=\"\"") {
+		for line in body.split_inclusive('\n') {
+			if line.starts_with("#EXT-X-MEDIA:") {
+				normalized.push_str(
+					&line
+						.replace("NAME=\"\"", "NAME=\" \"")
+						.replace("LANGUAGE=\"\"", "LANGUAGE=\" \""),
+				);
+			} else {
+				normalized.push_str(line);
+			}
 		}
-		if alternative.default {
-			default = Some(alternative);
-			break;
-		}
-	}
-
-	default.or(first)
+		&normalized
+	} else {
+		body
+	};
+	m3u8_rs::parse_master_playlist_res(body.as_bytes()).map_err(|e| Error::ParsePlaylist(e.map(|e| e.code).to_string()))
 }
 
 fn select_variants(master: &MasterPlaylist) -> Vec<&VariantStream> {
@@ -1310,13 +1349,13 @@ fn select_variants(master: &MasterPlaylist) -> Vec<&VariantStream> {
 	// The map has no order of its own, so sort highest quality first: track names and
 	// logs stay stable across runs.
 	let mut selected: Vec<&VariantStream> = by_resolution.into_values().collect();
-	selected.sort_by_key(|variant| {
+	selected.sort_by_key(|&variant| {
 		// Widened so a hostile RESOLUTION neither panics nor wraps into a false rank.
 		let pixels = variant
 			.resolution
 			.map(|r| u128::from(r.width) * u128::from(r.height))
 			.unwrap_or(0);
-		std::cmp::Reverse((pixels, bandwidth(variant)))
+		(std::cmp::Reverse((pixels, bandwidth(variant))), &variant.uri)
 	});
 	selected
 }
@@ -1358,6 +1397,7 @@ fn bump_discontinuity(sequence: u64) -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
+	mod languages;
 	use super::*;
 	use moq_mux::catalog::Stream as _;
 	use std::path::{Path, PathBuf};
@@ -1628,10 +1668,7 @@ mod tests {
 		server.await.unwrap();
 
 		assert_eq!(import.video[0].playlist.as_str(), format!("{origin}/new/video.m3u8"));
-		assert_eq!(
-			import.audio.unwrap().playlist.as_str(),
-			format!("{origin}/new/audio.m3u8")
-		);
+		assert_eq!(import.audio[0].playlist.as_str(), format!("{origin}/new/audio.m3u8"));
 	}
 
 	#[tokio::test]
@@ -2135,13 +2172,12 @@ mod tests {
 		assert_eq!(import.video[0].next_sequence, Some(2));
 	}
 
-	/// One file holding the fixture's init and four segments that each open a group, and a playlist
+	/// One file holding the fixture's init and four complete fragments, and a playlist
 	/// listing the first `count` of them, ended with `EXT-X-ENDLIST` or not. The file is the same
 	/// whatever `count`, so rewriting the playlist models a live window growing.
 	fn recording(count: usize, end_list: bool) -> (Vec<u8>, String) {
-		// The fixture interleaves per-track moofs, so only fragments 0, 1, 2 and 4 open a group.
-		let (init, fragments) = fmp4_parts(5);
-		let segments: Vec<&Vec<u8>> = [0, 1, 2, 4].iter().map(|&k| &fragments[k]).collect();
+		// The fifth moof has no mdat, so stop before it.
+		let (init, segments) = fmp4_parts(4);
 		assert!(count <= segments.len());
 
 		let mut resource = init.clone();
@@ -2464,11 +2500,7 @@ mod tests {
 	/// `MissingMap`; the offset-less byte ranges would not resolve either.
 	#[tokio::test(start_paused = true)]
 	async fn joins_mid_window_using_prefix_map_and_byte_ranges() {
-		// Every HLS segment starts a decodable group, as a real one does. The fixture
-		// interleaves per-track moofs, so only fragments 0, 1, 2 and 4 open a group;
-		// fragment 3 continues an earlier one and is left out of the byte layout.
-		let (init, fragments) = fmp4_parts(5);
-		let segments: Vec<&Vec<u8>> = [0, 1, 2, 4].iter().map(|&k| &fragments[k]).collect();
+		let (init, segments) = fmp4_parts(4);
 
 		let mut resource = init.clone();
 		for segment in &segments {
@@ -3058,7 +3090,7 @@ mod tests {
 			.await
 			.expect("a decode failure is not retried");
 		assert!(
-			matches!(&run, Err(Error::Decode { rendition, .. }) if rendition == "audio"),
+			matches!(&run, Err(Error::Decode { rendition, .. }) if rendition == "audio[0]"),
 			"{run:?}"
 		);
 		std::fs::remove_dir_all(dir).unwrap();
@@ -3192,7 +3224,7 @@ mod tests {
 		assert_eq!(hls.video.len(), 1);
 		assert!(hls.video[0].select.has_video() && !hls.video[0].select.has_audio());
 
-		let audio = hls.audio.as_ref().expect("separate audio rendition");
+		let audio = hls.audio.first().expect("separate audio rendition");
 		assert!(audio.select.has_audio() && !audio.select.has_video());
 	}
 
@@ -3207,7 +3239,7 @@ mod tests {
 			video.m3u8?jwt=s3cret#f4ag\n"
 		);
 		let hls = discover(&master).await;
-		assert_eq!(hls.audio.as_ref().unwrap().playlist, audio);
+		assert_eq!(hls.audio[0].playlist, audio);
 
 		assert!(logs_contain("selected master playlist renditions"));
 		assert!(logs_contain("audio=\"https://example.com/audio.m3u8\""));
@@ -3227,7 +3259,7 @@ mod tests {
 
 		assert_eq!(hls.video.len(), 1);
 		assert!(hls.video[0].select.has_video() && hls.video[0].select.has_audio());
-		assert!(hls.audio.is_none());
+		assert!(hls.audio.is_empty());
 	}
 
 	/// The catalog consumer jumps to the newest snapshot, so this looks while the second

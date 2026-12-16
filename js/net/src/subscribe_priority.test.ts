@@ -8,9 +8,11 @@ import { Manual } from "@moq/clock/test";
 import { accept, connect, type Session } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
 import * as Ietf from "./ietf/index.ts";
+import { RequestOk } from "./ietf/request.ts";
+import { NativeSession } from "./ietf/session.ts";
 import { SubscribeUpdate } from "./ietf/subscribe.ts";
 import * as Lite from "./lite/index.ts";
-import { createMockTransportPair, type MockTransport } from "./mock.ts";
+import { createMockTransportPair, type MockTransport, settlesWithin } from "./mock.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { Writer } from "./stream.ts";
@@ -106,9 +108,31 @@ test.each(Object.values(Ietf.ALPN))("%s ends a subscription mid-update without a
 	const broadcast = broadcastRoute.broadcast;
 	const video = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
 	const [client, server] = await session(protocol, origin);
-	let closed: Error | null | undefined;
-	void client.closed.then((err) => {
-		closed = err;
+	// Let the subscriber send FIN as usual, but keep reading through the publisher's
+	// second REQUEST_OK. Cancelling the reader on local close would discard in-flight replies.
+	const drained = Promise.withResolvers<void>();
+	// A malformed response can close the session before the second decode.
+	void client.closed.then(() => drained.resolve());
+	let replies = 0;
+	const decode = RequestOk.decode;
+	const answers = spyOn(RequestOk, "decode").mockImplementation(async (...args) => {
+		const reply = await decode(...args);
+		if (++replies === 2) drained.resolve();
+		return reply;
+	});
+	const open = NativeSession.prototype.openBi;
+	const opened = spyOn(NativeSession.prototype, "openBi").mockImplementation(async function (
+		this: NativeSession,
+		options,
+	) {
+		const stream = await open.call(this, options);
+		if (this.client) {
+			const stop = stream.reader.stop.bind(stream.reader);
+			stream.reader.stop = (reason) => {
+				void drained.promise.then(() => stop(reason));
+			};
+		}
+		return stream;
 	});
 	try {
 		const remote = wireOf(client).consume(path);
@@ -120,12 +144,15 @@ test.each(Object.values(Ietf.ALPN))("%s ends a subscription mid-update without a
 		await priority(video, LOW);
 		// The publisher has read the update and is answering it as the subscription ends.
 		low.close();
+		await drained.promise;
+		expect(replies).toBe(2);
 		while (video.subscription.peek() !== undefined) await video.subscription.changed();
-		// Each hop is a task or two away, so this lets the subscriber read all the publisher wrote.
-		for (let i = 0; i < 20; i++) await yieldNow();
-		expect(closed).toBeUndefined();
+		expect(await settlesWithin(client.closed, clock)).toBe(false);
 		remote.close();
 	} finally {
+		drained.resolve();
+		opened.mockRestore();
+		answers.mockRestore();
 		yielding.mockRestore();
 		broadcast.close();
 		client.abort();

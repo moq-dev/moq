@@ -25,9 +25,9 @@ curl http://localhost:4443/fetch/demo/bbb.hang/catalog.json
 `moq announced` and `moq fetch` answer the same questions over MoQ; see
 [Inspect a relay](/bin/inspect).
 
-With [stats](/concept/stats) enabled, `/fetch` and `/announced` count as requests
-on the token's tier and root. Fetched payload counts against its broadcast path;
-neither endpoint counts as a connected session. Both endpoints return private,
+[Aggregate mode](/bin/relay/config#stats) counts `/fetch` and `/announced` as
+requests in node totals. Full mode also attributes requests to the token's tier
+and root and fetched payload to its broadcast path. Neither opens a session. Both endpoints return private,
 non-cacheable responses. `/fetch` serves binary data, so save it to a file or
 parse it as the track's format.
 
@@ -50,20 +50,26 @@ rather than forward the caller's `Host`.
 
 ### GET /metrics
 
-OpenMetrics text, which Prometheus scrapes natively: payload bytes, frames,
+Prometheus scrapes OpenMetrics text with payload bytes, frames,
 groups, announces, subscriptions, and viewers split by `tier` and `role`;
 requests and sessions by `tier`; and accept-loop counters per TCP listener. Payload counters accumulate for the
 node's lifetime and leave out the stats feed's own traffic. Every counter fed by
 sessions and requests, through the wire and control bytes below, counts only
-while [stats](/bin/relay/config#stats) are enabled. Host CPU and memory belong
-to a node exporter.
+when [stats](/bin/relay/config#stats) are collected. Aggregate mode combines
+all tiers under `tier=""`. Full mode keeps tiers separate. Host CPU and memory
+belong to a node exporter.
+
+`moq_relay_tokio_tx_oversized_total{worker}` counts data datagrams rejected as
+too large on the public Tokio QUIC listener. Each segment of a batched send
+counts separately. MTU probes and sends from a separate cluster listener are
+excluded. The shared runtime reports `worker="0"`.
 
 `moq_relay_inflated_bytes_total` counts the bytes the relay inflated from
 [compressed tracks](/concept/compression) for readers that cannot carry
 compression, once per group however many share the copy.
 
 `moq_relay_wire_tx_bytes_total` and `moq_relay_wire_rx_bytes_total` sum the
-per-session [transport counters](/concept/stats#sessions) by `tier`, including
+per-session [transport counters](/concept/stats#presence) by `tier`, including
 internal sessions and the stats feed. Compare them with payload to spot
 transport overhead and idle traffic. Transports that do not report them
 contribute zero.

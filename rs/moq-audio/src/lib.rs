@@ -74,9 +74,12 @@ mod activity;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod audiotoolbox;
 mod comfort;
+#[cfg(test)]
+mod differential;
 mod error;
 mod format;
 mod frame;
+#[cfg(test)]
 mod jitter;
 mod layout;
 mod level;
@@ -112,3 +115,4 @@ pub use format::Format;
 pub use frame::Frame;
 pub use layout::Layout;
 pub use level::Level;
+pub use resample::Converter;

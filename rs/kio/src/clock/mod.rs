@@ -17,10 +17,11 @@
 //!   keep one timeline whichever thread or runtime takes them.
 //!
 //! The `runtime` feature arms timers on tokio's clock. Without it, reads fall back
-//! to std, and waiting on the host clock panics. With `KIO_DENY_HOST_TIMERS=1` in the
+//! to std. Enter [`LiveDeadlines`] to drive host timers from your event loop instead.
+//! Without either backend, creating a host timer panics. With `KIO_DENY_HOST_TIMERS=1` in the
 //! environment, a host timer that waits exits the process, so a test that waits on
 //! real time fails every run; with `KIO_DENY_HOST_WALL=1`, so does reading [`wall`] or [`origin`]
-//! where it resolves to the host's wall clock (an unpaused runtime, a plain thread, or a
+//! where it resolves to the host's wall clock (an unpaused runtime, a plain thread, [`LiveDeadlines`], or a
 //! [`Deadlines`] queue with neither its own wall time nor an installed clock). One that needs real time calls [`host_time`].
 //!
 //! The `manual` feature adds `Manual::install`, which makes a [`Manual`] clock
@@ -54,7 +55,7 @@ mod timer;
 mod wall;
 
 pub use captured::Clock;
-pub use deadline::{Deadline, Deadlines, Entered};
+pub use deadline::{Deadline, Deadlines, Entered, LiveDeadlines};
 #[cfg(feature = "manual")]
 pub use installed::Installed;
 pub use instant::Instant;

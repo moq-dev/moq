@@ -173,28 +173,16 @@ impl Session {
 		self.handle_media(mid)
 	}
 
-	/// End an ingest cleanly after its final media: finish the sink's tracks and keep the
-	/// finished broadcast up for `linger`. `None` for an egress session, which publishes nothing.
-	pub fn finish(self, linger: std::time::Duration) -> Result<Option<moq_mux::Linger<Box<dyn MediaSink>>>> {
+	/// Finish an ingest and return its owner so a server can keep serving the tracks.
+	pub fn finish(self) -> Result<Option<(moq_net::broadcast::Producer, Box<dyn MediaSink>)>> {
 		match self.role {
-			MediaRole::Ingest(mut sink) => {
-				let broadcast = sink.finish()?;
-				Ok(Some(moq_mux::Linger::new([broadcast], sink, linger)))
-			}
+			MediaRole::Ingest(mut sink) => Ok(Some((sink.finish()?, sink))),
 			MediaRole::Egress(_) => Ok(None),
 		}
 	}
 
-	/// Drive the media session until it fails, the peer disconnects, or an egress has sent its
-	/// broadcast's end and closed; the last two are `Ok`.
+	/// Only a peer close_notify or a drained local close ends cleanly.
 	pub async fn run(&mut self) -> Result<()> {
-		// Any end but the peer's DELETE, a disconnect or an offer that never connected included,
-		// leaves an ingest's tracks to drop unfinished with the session.
-		self.run_loop().await
-	}
-
-	/// Returns `Ok` only when the peer disconnects or an egress closed after its broadcast's end.
-	async fn run_loop(&mut self) -> Result<()> {
 		loop {
 			let remb_at = self.rate.as_ref().and_then(IngestRate::remb_at);
 			tokio::select! {
@@ -258,11 +246,19 @@ impl Session {
 				} => self.send_remb(),
 
 				event = self.agent.next() => match event {
+					Ok(Event::Closed) => return Ok(()),
 					Ok(event) => {
 						self.handle_event(event)?;
 						self.settle()?;
 					}
-					Err(crate::ice::Error::Closed) => return Ok(()),
+					// A local close has no Event::Closed. Wait for the agent to flush
+					// the last datagrams before acknowledging the end to the caller.
+					Err(crate::ice::Error::Closed) => {
+						if matches!(self.role, MediaRole::Egress(_)) && self.writes_rx.is_none() {
+							return Ok(());
+						}
+						return Err(Error::Rtc("peer connection lost".into()));
+					}
 					Err(crate::ice::Error::Timeout) => return Err(Error::IceTimeout),
 					Err(crate::ice::Error::Rtc(err)) => return Err(Error::Rtc(err)),
 				},
@@ -887,9 +883,7 @@ pub fn rtc_config_with_codecs(codecs: &[str0m::format::Codec]) -> str0m::RtcConf
 pub(crate) fn rtc_config() -> str0m::RtcConfig {
 	str0m::RtcConfig::new()
 		.set_crypto_provider(Arc::new(rind_str0m::default_provider()))
-		// str0m's default today, pinned so a release that turns on DTLS 1.3 or
-		// version auto-selection changes the wire only when MoQ opts in.
-		.set_dtls_version(str0m::config::DtlsVersion::Dtls12)
+		.set_dtls_version(str0m::config::DtlsVersion::Auto)
 }
 
 /// Build a codec-restricted [`Rtc`] for the client egress path (which lets

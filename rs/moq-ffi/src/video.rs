@@ -748,6 +748,7 @@ impl Drop for MoqVideoProducer {
 #[uniffi::export]
 impl MoqVideoProducer {
 	/// A watch-only handle to whether this video track has subscribers.
+	/// Wait for demand before writing a finite clip without a lower rendition.
 	pub fn demand(&self) -> Result<Arc<MoqTrackDemand>, MoqError> {
 		let demand = match &*self.phase.lock().map_err(|_| panic_error())? {
 			VideoPhase::Idle(producer) => producer.demand(),
@@ -762,7 +763,8 @@ impl MoqVideoProducer {
 	/// A backend that pipelines publishes an earlier frame's output here, so a
 	/// call that emits nothing on the wire is normal rather than an error. While a
 	/// [`lower`](MoqVideoProducerOptions::lower) rung is disabled for lack of
-	/// bandwidth, the frame is dropped without encoding.
+	/// bandwidth, the frame is dropped without encoding. Without a lower rendition,
+	/// unwatched writes drop the frame and close the encoder until the next viewer.
 	///
 	/// Published against a [`MoqAllocator`], the encoder follows the bandwidth grant here,
 	/// before encoding, so it retunes between frames rather than mid-encode.
@@ -984,8 +986,7 @@ pub struct MoqVideoDecoderOutput {
 	/// How far behind the live edge to play: where a cold join starts and when a
 	/// stalled group is skipped. Same knob as
 	/// [`MoqAudioDecoderOutput::delay`](crate::audio::MoqAudioDecoderOutput::delay).
-	/// `None` keeps the moq-mux default of zero for both (start at the newest group,
-	/// skip aggressively).
+	/// `None` leaves `min` unset and sets `max` to zero.
 	#[uniffi(default = None)]
 	pub delay: Option<crate::consumer::MoqDelay>,
 	/// Keep each frame in the surface its decoder produced, for
@@ -999,8 +1000,8 @@ pub struct MoqVideoDecoderOutput {
 	/// [`MoqError::Unsupported`].
 	#[uniffi(default = false)]
 	pub surface: bool,
-	/// Where to start on a track that already holds groups, or `None` for the oldest. Same
-	/// knob as [`MoqAudioDecoderOutput::start`](crate::audio::MoqAudioDecoderOutput::start).
+	/// `None` selects `Oldest`, reaching back by `delay.max`.
+	/// To decode every cached group, pass a delay with both `min` and `max` unset.
 	#[uniffi(default = None)]
 	pub start: Option<crate::media::MoqDecodeStart>,
 	/// Which decoder to use. `None` prefers a platform hardware decoder, falling
@@ -1312,6 +1313,8 @@ impl MoqVideoConsumer {
 		let reference = catalog_video.broadcast.clone();
 		let cfg = video_config(catalog_video)?;
 		let mut options = moq_video::decode::Options::default();
+		// This binding exposes only an explicit playout delay.
+		options.estimate = false;
 		let backend = output.backend.map(Into::into).unwrap_or_default();
 		(options.decoder.output, options.decoder.backend) = decoder_output(output.surface, HAS_SURFACE, backend)?;
 		// Through the binding, which follows a cold claim onto its job.

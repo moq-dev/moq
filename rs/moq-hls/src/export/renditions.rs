@@ -7,7 +7,7 @@
 //! A [`Consumer`] is a cursor for a recorder that mirrors the *whole* broadcast: [`next`](Consumer::next)
 //! yields one [`Event`] at a time as renditions are added or removed, replaying the current
 //! set as [`Added`](Event::Added) when first consumed, and returning `None` once the catalog
-//! finishes cleanly, or an error when the recording is incomplete.
+//! finishes cleanly or another publisher takes over. An incomplete recording returns an error.
 
 use kio::clock::Wall;
 use std::collections::{BTreeMap, BTreeSet};
@@ -480,7 +480,7 @@ impl Fanout {
 			if restart {
 				rendition.restart(generation.clone());
 			} else {
-				rendition.label(generation.clone());
+				rendition.label_run(generation.clone());
 			}
 			true
 		});
@@ -535,36 +535,31 @@ impl Producer {
 			.map(|_| ())
 	}
 
-	/// Resolve once every enabled video rendition that listings do not refuse is
-	/// [advertised](Rendition::is_advertised), or, while none is left, once any enabled rendition
-	/// is, so a master playlist can list them.
-	///
-	/// A player keeps the variants of the first master it loads. Audio lists a segment before video
-	/// finishes its first GOP, and one rung of a ladder before another, so a master answered on
-	/// audio or one rung alone would never switch to the rest.
+	/// A player keeps the first master's variants. Wait for every enabled, non-refused
+	/// rendition, since either audio or video can list a segment first.
 	pub(crate) fn poll_advertised(&self, waiter: &kio::Waiter) -> Poll<()> {
-		self.state
-			.poll_ref(waiter, |current| {
-				let advertised = |rendition: &Arc<Rendition>| {
-					rendition.is_enabled() && (self.fanout.lazy || rendition.poll_advertised(waiter).is_ready())
-				};
-				let mut video = current
-					.renditions
-					.values()
-					.filter(|rendition| {
-						rendition.kind == Kind::Video
-							&& rendition.is_enabled()
-							&& rendition.poll_refused(waiter).is_pending()
-					})
-					.peekable();
-				let ready = if video.peek().is_some() {
-					video.all(advertised)
-				} else {
-					current.renditions.values().any(advertised)
-				};
-				if ready { Poll::Ready(()) } else { Poll::Pending }
-			})
-			.map(|_| ())
+		let poll = self.state.poll_ref(waiter, |current| {
+			let (renditions, _) = current.listed();
+			let advertised = |rendition: &Arc<Rendition>| {
+				rendition.is_enabled() && (self.fanout.lazy || rendition.poll_advertised(waiter).is_ready())
+			};
+			let mut listable = renditions
+				.values()
+				.filter(|rendition| rendition.is_enabled() && rendition.poll_refused(waiter).is_pending())
+				.peekable();
+			// A closed catalog can't add a rendition, so an empty or refused final set is settled.
+			let ready = if current.is_closed() || listable.peek().is_some() {
+				listable.all(advertised)
+			} else {
+				renditions.values().any(advertised)
+			};
+			if ready { Poll::Ready(()) } else { Poll::Pending }
+		});
+		match poll {
+			Poll::Ready(Ok(())) => Poll::Ready(()),
+			// Even after catalog closure the pending media window will wake this waiter.
+			Poll::Ready(Err(_)) | Poll::Pending => Poll::Pending,
+		}
 	}
 
 	/// Ready once a catalog was read, or the set closed.
@@ -656,7 +651,7 @@ impl Producer {
 			.map(|rendition| {
 				let target_duration = rendition.target_duration().max(baseline);
 				let rendition = Arc::new(rendition.pin(target_duration));
-				rendition.label(feed.generation.clone());
+				rendition.label_run(feed.generation.clone());
 				if let Some(err) = &feed.failed {
 					rendition.fail(err.clone());
 					rendition.close();
@@ -818,7 +813,7 @@ impl Producer {
 				// Survived the stale pass, so it decodes the same: keep its window, its cached
 				// init segment and its media sequence, and just take the new bitrate, framerate,
 				// and `enabled` flag.
-				rendition.refresh(video.bitrate, video.framerate, video.enabled);
+				rendition.refresh(video.into());
 				continue;
 			}
 			let interval = interval.expect("filtered above");
@@ -837,7 +832,7 @@ impl Producer {
 			}
 			let key = (Kind::Audio, name.clone());
 			if let Some(rendition) = current.renditions.get(&key) {
-				rendition.refresh(audio.bitrate, None, audio.enabled);
+				rendition.refresh(audio.into());
 				continue;
 			}
 			let interval = interval.expect("filtered above");
@@ -890,7 +885,7 @@ pub struct Consumer {
 }
 
 impl Consumer {
-	/// The next rendition change; `None` only after the catalog finishes cleanly.
+	/// The next rendition change, or `None` after a clean catalog end or publisher takeover.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<Event>>> {
 		let Some(event) = std::task::ready!(self.poll_event(waiter))? else {

@@ -1107,6 +1107,31 @@ async fn a_failed_put_fails_the_recording() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_failed_track_end_leaves_the_media_unsealed_for_restart() {
+	let store = store();
+	let interrupted = Store::new(store.inner().fork(), "rec");
+	interrupted.inner().fail_puts("video/end");
+	let broadcast = broadcast::Info::new().produce();
+	let mut video = broadcast.create_track("video", timed()).unwrap();
+	let task = spawn(&interrupted, &broadcast, config());
+	while video.subscription_changed().await.unwrap().is_none() {}
+	group(&video, &[(0, "a"), (100, "b")]);
+	video.finish_at(Position::new(0, 2)).unwrap();
+	broadcast.close();
+	assert!(task.await.unwrap().is_err());
+	assert_eq!(puts(&interrupted.inner().take(), "video/end"), 1);
+	assert!(!complete(&store).await);
+
+	// With the source gone, a fresh recorder can seal only what reached storage.
+	let (finisher, task) = spawn_finishable(&store, &broadcast, config());
+	finisher.finish();
+	finished(task).await;
+	assert!(complete(&store).await);
+	assert_eq!(end(&store, "video").await, Some(End::Finish(At { group: 0, frame: 2 })));
+	assert_eq!(stored_frames(&store, "video").await, ["0/a", "100/b"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_failed_resume_listing_writes_nothing() {
 	let store = store();
 	store
@@ -2281,4 +2306,86 @@ async fn a_zero_info_refresh_fails_the_run() {
 	let err = spawn(&store, &broadcast, config).await.unwrap().unwrap_err();
 	assert!(matches!(err, Error::InfoRefresh), "{err}");
 	assert!(store.inner().take().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_create_reply_retries_against_the_durable_info() {
+	let store = store();
+	let info = Info::new(0, None).unwrap();
+	store.inner().lose_reply(".info");
+	assert!(store.put_info("t", &info, PutMode::Create).await.is_err());
+	let (bytes, created) = store.put_info("t", &info, PutMode::Create).await.unwrap();
+	assert!(!created);
+	assert_eq!(Info::decode(&bytes).unwrap(), info);
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_after_broadcast_marker_failure_preserves_track_end() {
+	let store = store();
+	unsealed(&store, config()).await;
+	let broadcast = broadcast::Info::new().produce();
+	broadcast.close();
+	store.inner().fail_puts("rec/.end");
+	let (finish, task) = spawn_finishable(&store, &broadcast, config());
+	finish.finish();
+	assert!(task.await.unwrap().is_err());
+	assert!(!complete(&store).await);
+	let durable = end(&store, "video").await.unwrap();
+	let reopened = Store::new(store.inner().fork(), "rec");
+	let (finish, task) = spawn_finishable(&reopened, &broadcast, config());
+	finish.finish();
+	finished(task).await;
+	assert!(complete(&reopened).await);
+	assert_eq!(end(&reopened, "video").await, Some(durable));
+	assert_eq!(puts(&reopened.inner().take(), "video/end"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_finish_cannot_replace_an_unlisted_durable_end() {
+	let store = store();
+	store
+		.put_info("video", &Info::new(0, None).unwrap(), PutMode::Create)
+		.await
+		.unwrap();
+	store.inner().snapshot().await;
+	let path = object_store::path::Path::from("rec/video/end");
+	let durable = End::Finish(At { group: 5, frame: 0 });
+	store
+		.inner()
+		.put(&path, durable.encode().unwrap().into())
+		.await
+		.unwrap();
+	let broadcast = broadcast::Info::new().produce();
+	broadcast.close();
+	let (finish, task) = spawn_finishable(&store, &broadcast, config());
+	finish.finish();
+	let result = task.await.unwrap();
+	assert_eq!(end(&store, "video").await, Some(durable));
+	assert!(result.is_err());
+	assert!(!complete(&store).await);
+	store.inner().catch_up();
+	let (finish, task) = spawn_finishable(&store, &broadcast, config());
+	finish.finish();
+	finished(task).await;
+	assert!(complete(&store).await);
+	assert_eq!(end(&store, "video").await, Some(durable));
+}
+
+#[tokio::test(start_paused = true)]
+async fn matching_hidden_end_is_an_idempotent_finish() {
+	let store = store();
+	store
+		.put_info("video", &Info::new(0, None).unwrap(), PutMode::Create)
+		.await
+		.unwrap();
+	store.inner().snapshot().await;
+	let path = object_store::path::Path::from("rec/video/end");
+	let end = End::Finish(At { group: 0, frame: 0 });
+	store.inner().put(&path, end.encode().unwrap().into()).await.unwrap();
+	let broadcast = broadcast::Info::new().produce();
+	broadcast.close();
+	let (finish, task) = spawn_finishable(&store, &broadcast, config());
+	finish.finish();
+	finished(task).await;
+	assert!(complete(&store).await);
 }

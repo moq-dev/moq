@@ -2,11 +2,11 @@ use super::*;
 use crate::route::node::Attr;
 
 const ORIGIN: NodeName = NodeName {
-	relay: 9,
+	relay: crate::NodeId::new(9).unwrap(),
 	marked: false,
 };
 const FAR: NodeName = NodeName {
-	relay: 7,
+	relay: crate::NodeId::new(7).unwrap(),
 	marked: false,
 };
 
@@ -30,7 +30,7 @@ fn eager() -> Outbox {
 
 fn hop(relay: u64, session: u64) -> Hop {
 	Hop {
-		node: NodeName { relay, marked: false },
+		node: NodeName::new(crate::NodeId::new(relay).unwrap()),
 		session,
 	}
 }
@@ -65,7 +65,7 @@ fn queued(msg: Msg, existed: &[bool]) -> Queued<crate::Identity, Attr> {
 	Queued {
 		msg,
 		existed: crate::route::relay::Held::Each(existed.into()),
-		cleared: false,
+		clear: Clear::None,
 	}
 }
 
@@ -544,7 +544,7 @@ fn mixed_revisions_send_the_replacement_first() {
 /// be reversed only if the destination must itself wait for the source.
 #[test]
 fn only_cycles_can_break_handoff_order() {
-	let ids = [ORIGIN, FAR, NodeName::new(5)];
+	let ids = [ORIGIN, FAR, NodeName::new(crate::NodeId::new(5).unwrap())];
 	let edges = [(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1)];
 	for mask in 0..1 << edges.len() {
 		let moves: Vec<_> = edges
@@ -554,7 +554,7 @@ fn only_cycles_can_break_handoff_order() {
 			.collect();
 		let mut outbox = eager();
 		for (i, id) in ids.into_iter().enumerate() {
-			let path = offer(&[hop(id.relay, 0), hop(1, id.relay)]);
+			let path = offer(&[hop(id.relay.get(), 0), hop(1, id.relay.get())]);
 			outbox.flushed([queued(
 				Msg::Route {
 					origin: id,
@@ -870,4 +870,153 @@ fn announcements_make_room_before_they_arrive() {
 		.collect();
 	let sent: Vec<_> = sent(&mut outbox).into_iter().flat_map(announcements).collect();
 	assert_eq!(sent, expected);
+}
+
+#[test]
+fn held_withdrawal_precedes_same_identity_restart() {
+	for gone in [Change::Ended, Change::Lost] {
+		let mut outbox = eager();
+		outbox.flushed([announce_at("p", "i", live(1, false), false)]);
+		outbox.pop().unwrap();
+		let end = announce_at("p", "i", gone, true);
+		let restart = announce_at("p", "i", live(2, false), false);
+		outbox.flushed([end.clone(), restart.clone()]);
+		assert_eq!(sent(&mut outbox), [end.msg, restart.msg]);
+	}
+}
+
+#[test]
+fn repeated_route_grants_keep_only_the_last_snapshot() {
+	let mut outbox = Outbox::default();
+	let mut expected = Vec::new();
+	for round in 1..=100 {
+		if round > 1 {
+			outbox.flushed([Queued {
+				clear: Clear::Routes,
+				..queued(Msg::Edited, &[])
+			}]);
+			expected.push(Msg::Edited);
+		}
+		outbox.flushed([queued(Msg::Edited, &[])]);
+		expected.push(Msg::Edited);
+		route(&mut outbox, Some(offer(&[hop(9, round)])), false);
+		claims(&mut outbox, vec![(cast("p"), live(round, false))], &[false], round);
+		outbox.flushed([queued(Msg::Synced(Path::empty()), &[])]);
+		if round == 100 {
+			expected.push(Msg::Route {
+				origin: ORIGIN,
+				offer: Some(offer(&[hop(9, round)])),
+			});
+			expected.push(Msg::Claims {
+				origin: ORIGIN,
+				changes: vec![(cast("p"), live(round, false))],
+				floor: round,
+			});
+		}
+		expected.push(Msg::Synced(Path::empty()));
+	}
+	assert!(outbox.pending() <= expected.len());
+	assert_eq!(sent(&mut outbox), expected);
+}
+
+#[test]
+fn scoped_grant_sequences_preserve_markers_and_only_current_snapshots() {
+	use crate::route::relay::{HOP, Port, Role, Router};
+	for sequence in 0..64 {
+		let mut router = Router::new(ORIGIN, HOP);
+		for peer in [1usize, 2] {
+			router
+				.connect(
+					peer,
+					Port {
+						cost: 1,
+						priority: 0,
+						upstream: false,
+						local: false,
+						view_local: false,
+						role: Role::Endpoint,
+					},
+				)
+				.unwrap();
+			router.recv(peer, Msg::Edited).unwrap();
+		}
+		for path in ["a/x", "a/y", "ab/x", "ab/y"] {
+			router
+				.recv(1, announce_at(path, "i", live(1, false), false).msg)
+				.unwrap();
+		}
+		router.drain();
+		let mut outbox = eager();
+		let mut expected = Vec::new();
+		let mut active = BTreeSet::new();
+		for bit in 0..6 {
+			let path = Path::new(if sequence & (1 << bit) == 0 { "a" } else { "ab" }).unwrap();
+			let remove = if active.insert(path.clone()) {
+				Vec::new()
+			} else {
+				vec![path.clone()]
+			};
+			router
+				.edit(
+					2,
+					Edit {
+						remove,
+						add: vec![path.clone()],
+					},
+				)
+				.unwrap();
+			expected.push(Msg::Edited);
+			expected.push(Msg::Synced(path));
+			outbox.flushed(
+				router
+					.queued()
+					.into_iter()
+					.filter_map(|(to, queued)| (to == 2).then_some(queued)),
+			);
+			assert_eq!(outbox.pending(), expected.len() + 2 * active.len());
+		}
+		let mut markers = Vec::new();
+		let mut seen = BTreeSet::new();
+		for msg in sent(&mut outbox) {
+			match msg {
+				Msg::Announce { changes } => {
+					for ((path, _), change) in changes {
+						assert!(matches!(change, Change::Live(_)));
+						assert!(seen.insert(path));
+					}
+				}
+				Msg::Synced(ref prefix) => {
+					if !expected[markers.len() + 1..].contains(&msg) {
+						assert_eq!(seen.iter().filter(|path| path.has_prefix(prefix)).count(), 2);
+					}
+					markers.push(msg);
+				}
+				_ => markers.push(msg),
+			}
+		}
+		assert_eq!(markers, expected);
+	}
+}
+
+#[test]
+fn removing_a_read_keeps_only_withdrawals_the_peer_can_observe() {
+	let mut outbox = eager();
+	let end = announce_at("a/x", "i", Change::Ended, true);
+	outbox.flushed([
+		announce_at("a/y", "i", live(1, false), false),
+		queued(Msg::Synced(Path::new("a").unwrap()), &[]),
+	]);
+	outbox.flushed([
+		end.clone(),
+		announce_at("a/x", "i", live(2, false), false),
+		announce_at("a/y", "i", Change::Lost, true),
+	]);
+	outbox.flushed([Queued {
+		clear: Clear::Prefixes(vec![Path::new("a").unwrap()]),
+		..queued(Msg::Edited, &[])
+	}]);
+	assert_eq!(
+		sent(&mut outbox),
+		[Msg::Synced(Path::new("a").unwrap()), end.msg, Msg::Edited]
+	);
 }

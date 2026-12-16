@@ -7,6 +7,7 @@ import { type Computed, Derived, Effect, type Getter, getter, type Inputs, type 
 import { hosted } from "../assets.ts";
 import { base64ToBytes } from "../base64.ts";
 import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback.ts";
+import { audioStalled } from "../flow.ts";
 import { type Failure, failureMoved, mediaOrder, nextMedia, subscribeMedia } from "../media.ts";
 import { DELAY_MAX, type Sync, type Track } from "../sync.ts";
 import { AudioBuffer, holeWait } from "./buffer.ts";
@@ -295,7 +296,14 @@ export class Decoder {
 				complete,
 			};
 		});
-		this.#track = this.sync.track({ target: playout, startup });
+		this.#track = this.sync.track({
+			target: playout,
+			startup,
+			active: () => {
+				const phase = this.#phase.peek();
+				return phase.kind === "running" ? phase.consumer : undefined;
+			},
+		});
 		this.#signals.cleanup(() => this.#track.close());
 		this.#identity = this.#signals.computed((effect) => {
 			const config = effect.get(this.source.out.config);
@@ -499,7 +507,7 @@ export class Decoder {
 			});
 			effect.cleanup(() => this.#out.timestamp.set(undefined));
 			effect.run((inner) => {
-				this.#out.stalled.set(inner.get(ring.stalled) && !inner.get(ring.silent));
+				this.#out.stalled.set(audioStalled(inner.get(ring.stalled), () => inner.get(ring.silent)));
 			});
 			effect.cleanup(() => this.#out.stalled.set(true));
 			// Each ring counts from zero, so add only what this one counted to the cumulative stats.
@@ -717,7 +725,7 @@ export class Decoder {
 		);
 		const format =
 			config.container.kind === "loc"
-				? new Container.Loc.Format("audio")
+				? new Container.Loc.Format(config)
 				: config.container.kind === "raw"
 					? new Container.Raw.Format(config)
 					: config.container.kind === "cts"
@@ -1005,7 +1013,7 @@ export class Decoder {
 			format,
 			delay: this.#delay,
 			warmup: Duration.millis(config.warmup ?? 0).min(DELAY_MAX),
-			predecessor: continues ? outgoing.consumer : undefined,
+			predecessor: continues ? outgoing.consumer : this.#track.predecessor(path),
 			ordered,
 		});
 		effect.cleanup(() => consumer.close());

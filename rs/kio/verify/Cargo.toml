@@ -1,4 +1,4 @@
-# Proves the Verus proof in src/log.rs. It builds kio's sources with the `vstd` dependency
+# Verifies the log and channel version contracts. It builds kio's sources with the `vstd` dependency
 # and the `cargo verus` opt-in that kio's own manifest leaves out, so plain and downstream
 # builds of kio, Verus ones included, never resolve `vstd`. Its own workspace, so cargo
 # runs over kio's never build `vstd` either.
@@ -17,7 +17,7 @@ path = "../src/lib.rs"
 [dependencies]
 crossbeam-epoch = "0.9.21"
 rand = "0.10.1"
-smallvec = { version = "1.15", features = ["union"] }
+smallvec = { version = "1.15", features = ["const_new", "union"] }
 # Verus's specs and ghost types. Pinned to the release in nix/verus.nix.
 vstd = "=0.0.0-2026-11-22-0344"
 

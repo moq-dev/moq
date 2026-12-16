@@ -20,7 +20,7 @@ cd "$(git rev-parse --show-toplevel)"
 # beside that artifact's `.rmeta`, so the arguments, and the artifact, stay the
 # same from run to run, and a fresh build keeps the MIR it last wrote.
 rmeta=$(cargo rustc --locked -p kuic --lib --message-format=json-render-diagnostics -- --emit mir |
-    jq -r 'select(.reason == "compiler-artifact" and .target.name == "kuic") | .filenames[] | gsub("\\\\"; "/") | select(endswith(".rmeta"))')
+    jq --binary -r 'select(.reason == "compiler-artifact" and .target.name == "kuic") | .filenames[] | gsub("\\\\"; "/") | select(endswith(".rmeta"))')
 mir=$(dirname "$rmeta")/$(basename "$rmeta" .rmeta | sed 's/^lib//').mir
 if [[ ! -f $mir ]]; then
     echo "error: kuic's build left no MIR at $mir; rerun after \`cargo clean -p kuic\`" >&2

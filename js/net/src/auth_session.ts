@@ -1,7 +1,7 @@
 import { Duration, type Instant, now, sleep, wall, yieldNow } from "@moq/clock";
 import { type Dispose, type GetPromise, type Getter, Once, race, Signal } from "@moq/signals";
 import type { Credential, Grant, Issued, Request, Requests } from "./auth.ts";
-import { Tally } from "./auth_tally.ts";
+import { changes, GrantView, members, Tally } from "./auth_tally.ts";
 import { closeReason, error, ProtocolViolation, SessionCode, SessionError, StreamCode, StreamError } from "./error.ts";
 import * as Path from "./path.ts";
 import type { Reader, Stream, Writer } from "./stream.ts";
@@ -23,10 +23,19 @@ export async function decodePrefixes(r: Reader): Promise<Path.Prefixes> {
 
 /** Whether two grants allow the same paths and lapse together. */
 function grantsEqual(a: Grant | undefined, b: Grant | undefined): boolean {
-	if (a === undefined || b === undefined) return a === b;
+	if (a === b) return true;
+	if (a === undefined || b === undefined) return false;
 	const expires =
 		a.expires === undefined || b.expires === undefined ? a.expires === b.expires : a.expires.eq(b.expires);
 	return a.publish.equals(b.publish) && a.subscribe.equals(b.subscribe) && expires;
+}
+
+// Public Prefixes are mutable. Withdrawal must subtract exactly what the tally counted.
+function publishGrant(signal: Signal<Grant | undefined>, grant: Grant | undefined) {
+	if (grantsEqual(signal.peek(), grant)) return;
+	signal.set(
+		grant && { ...grant, publish: new Path.Prefixes(grant.publish), subscribe: new Path.Prefixes(grant.subscribe) },
+	);
 }
 
 /** The session or peer carries no AUTH exchange, or takes no tokens in band. */
@@ -119,7 +128,7 @@ class Presented {
 	readonly token: Uint8Array;
 	/** The session's own credential, presented at setup on this session alone. */
 	readonly setup: boolean;
-	/** The handle's token this presents, or undefined for the session's own credential. */
+	/** The token this presents, or undefined for the session's own credential. */
 	readonly owner?: Token;
 
 	#grant?: Grant;
@@ -165,7 +174,7 @@ export interface Pending extends Credential {
 	readonly inband: boolean;
 }
 
-/** A token the application added to a {@link Handle}, presented on every session of it. */
+/** A token shared by a handle, or a signed extra owned by one session. */
 class Token implements Pending {
 	readonly grant = new Signal<Grant | undefined>(undefined);
 	readonly answered: Promise<void>;
@@ -175,14 +184,14 @@ class Token implements Pending {
 	ended = false;
 	inband = false;
 
-	#state: HandleState;
+	readonly scope: HandleState | AuthSession;
 	#closed = new Once<Error | null>();
 	#answer!: () => void;
 	#refuse!: (err: Error) => void;
 
-	constructor(bytes: Uint8Array, state: HandleState) {
+	constructor(bytes: Uint8Array, owner: HandleState | AuthSession) {
 		this.bytes = bytes;
-		this.#state = state;
+		this.scope = owner;
 		this.answered = new Promise((resolve, reject) => {
 			this.#answer = resolve;
 			this.#refuse = reject;
@@ -213,18 +222,21 @@ class Token implements Pending {
 	}
 
 	get held(): boolean {
-		return this.#state.sessions.some((session) => session.grantOf(this) !== undefined);
+		return this.scope instanceof HandleState
+			? this.scope.sessions.some((session) => session.grantOf(this) !== undefined)
+			: !!this.grant.peek();
 	}
 
 	close() {
-		this.#state.withdraw(this);
+		this.scope.withdraw(this);
+		this.end(null);
 	}
 }
 
 /** The state behind one {@link Handle}: the tokens it presents, and every session it backs. */
 class HandleState {
-	/** The live session's union. */
-	readonly grant = new Signal<Grant | undefined>(undefined);
+	/** The live session's union, evaluated only on a public read. */
+	readonly grant = new GrantView(() => this.live?.grant.current());
 	/** Created by a session for itself, so it ends with that session. */
 	own = false;
 	/** Set once the handle ends. */
@@ -252,27 +264,43 @@ class HandleState {
 
 	attach(session: AuthSession) {
 		this.vacant();
+		const changed = this.grant.current() !== undefined;
 		this.sessions.push(session);
 		// The successor is live now, so its predecessor's grants no longer apply.
-		this.refresh();
+		this.refresh({ changed });
 	}
 
 	/** A session closed: it presents nothing anymore. A handle of its own ends with it. */
 	detach(session: AuthSession, err: Error) {
+		const live = this.live;
 		const index = this.sessions.indexOf(session);
 		if (index >= 0) this.sessions.splice(index, 1);
 		if (this.own) this.abort(err);
-		this.refresh();
+		if (session === live) {
+			// The closed session's scope still holds the union visible before close.
+			const next = this.grant.current();
+			const changed =
+				next && session.grant.current()
+					? !grantsEqual(session.scope.peek(), next.union())
+					: session.grant.current() !== next;
+			this.refresh({ changed });
+		} else this.revision.update((n) => n + 1);
 	}
 
-	/** Point the handle's grant, and each token's, at the live session. */
-	refresh() {
+	/** Only a session handover changes which presentation every token follows. */
+	refresh(update: { session?: AuthSession; token?: Token; changed: boolean }) {
 		const live = this.live;
-		const union = live?.grant.peek();
-		if (!grantsEqual(union, this.grant.peek())) this.grant.set(union);
-		for (const token of this.tokens) {
-			const grant = live?.grantOf(token);
-			if (!grantsEqual(grant, token.grant.peek())) token.grant.set(grant);
+		if (!update.session || update.session === live) {
+			if (update.changed) this.grant.revision.update((n) => n + 1);
+			const tokens = update.session
+				? update.token && this.tokens.has(update.token)
+					? [update.token]
+					: []
+				: this.tokens;
+			for (const token of tokens) {
+				const grant = live?.grantOf(token);
+				publishGrant(token.grant, grant);
+			}
 		}
 		this.revision.update((n) => n + 1);
 	}
@@ -668,16 +696,18 @@ export class AuthSession {
 	#draining: () => boolean;
 	#ended = new Signal(0);
 
-	#union = new Signal<Grant | undefined>(undefined);
-	// Every presented token's grant, counted, which the union is re-derived from only when it changes.
-	#tally = new Tally();
-	// The grants changed what the union covers since #recompute last derived it.
+	#grants: { kind: "pending" | "replied"; tally: Tally } | { kind: "closed"; last?: { scope: Tally; union: Tally } } =
+		{
+			kind: "pending",
+			tally: new Tally(),
+		};
 	#dirty = false;
-	// The union until the session ends, which is not a revocation: what the session covered
-	// ends with the session's own error, not as unauthorized.
-	#scope = new Signal<Grant | undefined>(undefined);
-	// The peer replied to some token, so the union is known even when empty.
-	#replied = false;
+	// Freeze the scope at close. A transport error is never a revocation.
+	#scope = new GrantView(() => {
+		if (this.#grants.kind === "closed") return this.#grants.last?.scope;
+		return this.#grants.kind === "replied" ? this.#grants.tally : undefined;
+	});
+	#union = new GrantView(() => (this.#grants.kind === "closed" ? this.#grants.last?.union : this.#scope.current()));
 	// Changed only through #add, #delete, and #answer, which keep #waiting and #setup in step.
 	#presented = new Set<Presented>();
 	// The handle's tokens as this session presents them, so a request carries only those.
@@ -697,7 +727,6 @@ export class AuthSession {
 	// The connection credential's own grant on this session, undefined until its first and once it ends.
 	#credentialGrant = new Signal<Grant | undefined>(undefined);
 	#silent: boolean;
-	#closed = false;
 	// The session credential this side's moq-transport requests carry, and whether the dial's
 	// URL brought it, which a token change leaves.
 	#carried = new Signal<Uint8Array | undefined>(undefined);
@@ -754,12 +783,12 @@ export class AuthSession {
 
 	/** Whether the session closed, which ended its tokens without any verdict. */
 	get isClosed(): boolean {
-		return this.#closed;
+		return this.#grants.kind === "closed";
 	}
 
 	/** Whether the session still takes new work: open, neither closing nor past a GOAWAY. */
 	get active(): boolean {
-		return !this.#closed && !this.#draining();
+		return !this.isClosed && !this.#draining();
 	}
 
 	/**
@@ -801,7 +830,7 @@ export class AuthSession {
 	}
 
 	/** The union of this session's grants, undefined until its peer first answers. */
-	get grant(): Getter<Grant | undefined> {
+	get grant(): GrantView {
 		return this.#union;
 	}
 
@@ -813,6 +842,17 @@ export class AuthSession {
 	/** Whether this session exchanges tokens at all. */
 	get negotiated(): boolean {
 		return this.#wire !== undefined;
+	}
+
+	/** Present a signed extra only here. Its lifetime ends with this session. */
+	present(value: string): Pending {
+		if (!this.#wire) throw new Unsupported();
+		if (!this.active) throw new StreamError(StreamCode.GoingAway);
+		const token = new Token(new TextEncoder().encode(value), this);
+		const presented = new Presented(token.bytes, false, token);
+		this.#byToken.set(token, presented);
+		this.#present(this.#wire, presented);
+		return token;
 	}
 
 	/** The handle's `token` grant on this session. */
@@ -865,7 +905,7 @@ export class AuthSession {
 			this.#byToken.delete(token);
 			this.#ended.update((n) => n + 1);
 		}
-		this.#recompute();
+		this.#recompute(presented.owner);
 	}
 
 	/**
@@ -908,7 +948,7 @@ export class AuthSession {
 			wake?.();
 		};
 		try {
-			while (this.#pending.peek() > 0 && !this.#union.peek()?.[direction].matches(path)) {
+			while (this.#pending.peek() > 0 && !this.#union.current()?.[direction].matches(path)) {
 				if (ended) return false;
 				if (started === undefined) {
 					started = now();
@@ -931,7 +971,7 @@ export class AuthSession {
 						reject(signal?.reason);
 					};
 					const pending = this.#pending.changed(done);
-					const grant = this.#union.changed(done);
+					const grant = this.#union.revision.changed(done);
 					wake = done;
 					signal?.addEventListener("abort", abort, { once: true });
 				});
@@ -988,16 +1028,19 @@ export class AuthSession {
 	 * session. A handle of the session's own ends with it, closing the requests.
 	 */
 	close(err: Error = new Error("session closed")) {
-		if (this.#closed) return;
-		this.#closed = true;
+		if (this.#grants.kind === "closed") return;
+		const last = this.#grants.kind === "replied" ? { scope: this.#grants.tally, union: new Tally() } : undefined;
+		this.#grants = { kind: "closed", last };
 		for (const presented of [...this.#presented]) {
 			presented.ended = true;
+			// Losing the session takes away the grant without revoking a peer's answer.
+			if (presented.owner?.scope === this) presented.owner.end(presented.owner.inband ? null : err);
 			this.#answer(presented, true);
-			this.#grant(presented, undefined);
 			presented.retry?.abort();
 			this.#delete(presented);
 		}
 		this.#byToken.clear();
+		this.#dirty = last !== undefined;
 		this.#recompute();
 		this.#state.detach(this, err);
 	}
@@ -1042,6 +1085,8 @@ export class AuthSession {
 							throw err;
 						throw new ProtocolViolation("malformed AUTH reply", { cause: err });
 					}
+					// The stream can have a buffered reply when its presentation ends.
+					if (presented.withdrawn || presented.ended) throw cancel();
 					if (!reply) {
 						// The peer ended the grant without revoking it, or closed without ever
 						// answering. Close our side too, which is what settles its Issued.closed.
@@ -1061,19 +1106,19 @@ export class AuthSession {
 						});
 						answered = granted = replied = true;
 						delay = undefined;
-						this.#replied = true;
+						this.#reply();
 						if (presented.setup) {
 							this.#credential.set(null);
 							this.#accepted.set(true);
 						}
 						this.#answered(presented);
-						this.#recompute();
+						this.#recompute(presented.owner);
 						continue;
 					}
 					console.warn("auth token refused", reply.refused);
 					// A refused setup token leaves an empty union, not an unknown (unrestricted)
 					// one. A grant the acceptor could not tell is unknown, not empty.
-					if (!(reply.refused instanceof Unsupported)) this.#replied = true;
+					if (!(reply.refused instanceof Unsupported)) this.#reply();
 					result = reply.refused;
 					replied = true;
 					refused = reply.undecided ? "undecided" : "final";
@@ -1106,10 +1151,10 @@ export class AuthSession {
 					result = new Unsupported();
 				} else {
 					result = error(err);
-					if (result instanceof ProtocolViolation && !this.#closed && this.violated.peek() === undefined) {
+					if (result instanceof ProtocolViolation && !this.isClosed && this.violated.peek() === undefined) {
 						this.violated.set(result);
 					}
-					if (!this.#closed) console.warn("auth token ended", result);
+					if (!this.isClosed) console.warn("auth token ended", result);
 				}
 			}
 			presented.stream = undefined;
@@ -1134,12 +1179,12 @@ export class AuthSession {
 			// Unanswered again, as on its first presentation: a request or publication the token
 			// might cover waits for the retry's verdict rather than being judged without it.
 			this.#answer(presented, false);
-			this.#recompute();
+			this.#recompute(presented.owner);
 			delay = delay === undefined ? RETRY_INITIAL : delay.mul(2).min(RETRY_MAX);
 			presented.retry = new AbortController();
 			await sleep(delay, { signal: presented.retry.signal }).catch(() => void 0);
 			presented.retry = undefined;
-			if (this.#closed || presented.withdrawn || presented.ended) {
+			if (this.isClosed || presented.withdrawn || presented.ended) {
 				refused = undefined;
 				result = null;
 				break;
@@ -1162,7 +1207,7 @@ export class AuthSession {
 			);
 		}
 		presented.ended = true;
-		this.#grant(presented, undefined);
+		if (!closed) this.#grant(presented, undefined);
 		// A token that ends unanswered counts as answered for enforcement: its refusal is
 		// the reply.
 		this.#answer(presented, true);
@@ -1181,14 +1226,18 @@ export class AuthSession {
 			this.#state.sessions.some((session) => session !== this && session.active && session.presents(owner));
 		// A handle of the session's own has no next session to present it, so any end is final.
 		const settled =
-			!this.#closed &&
+			!this.isClosed &&
 			!presented.withdrawn &&
 			!superseded &&
 			(this.#state.own || isVerdict(refused, granted, result));
-		if (owner && settled) this.#state.verdict(owner, result);
+		if (owner?.scope === this) {
+			const verdict = isVerdict(refused, granted, result);
+			if (verdict) owner.end(result ?? new Error("the peer ended the token"));
+			else owner.end(owner.inband ? null : result);
+		} else if (owner && settled) this.#state.verdict(owner, result);
 		// Closed before the union shrinks, so the scope never reads it as a revocation.
 		if (closed) this.close();
-		this.#recompute();
+		else this.#recompute(presented.owner);
 	}
 
 	/** The peer granted `presented`: it counts as answered, and so does the handle's token. */
@@ -1233,22 +1282,27 @@ export class AuthSession {
 
 	/** Set `presented`'s grant, counting it into the union in place of the one it held. */
 	#grant(presented: Presented, grant: Grant | undefined) {
-		if (presented.regrant(this.#tally, grant)) this.#dirty = true;
+		if (this.#grants.kind === "closed") return;
+		if (presented.regrant(this.#grants.tally, grant)) this.#dirty = true;
+		if (presented.owner?.scope === this) publishGrant(presented.owner.grant, grant);
 	}
 
-	// Re-derives the union only once the grants changed what it covers, or on the first reply.
-	#recompute() {
+	#reply() {
+		if (this.#grants.kind !== "pending") return;
+		this.#dirty = true;
+		this.#grants.kind = "replied";
+	}
+
+	#recompute(token?: Token) {
 		this.#recount();
-		const credential = this.#setup?.grant;
-		if (!grantsEqual(credential, this.#credentialGrant.peek())) this.#credentialGrant.set(credential);
-		// Undefined until the first reply, which every grant is; an empty union afterwards grants nothing.
-		if (this.#replied && (this.#dirty || this.#union.peek() === undefined)) {
-			this.#dirty = false;
-			const next = this.#tally.union();
-			if (!grantsEqual(next, this.#union.peek())) this.#union.set(next);
-			if (!this.#closed && !grantsEqual(next, this.#scope.peek())) this.#scope.set(next);
+		if (token === undefined) publishGrant(this.#credentialGrant, this.#setup?.grant);
+		const changed = this.#dirty;
+		this.#dirty = false;
+		if (changed) {
+			this.#union.revision.update((n) => n + 1);
+			if (!this.isClosed) this.#scope.revision.update((n) => n + 1);
 		}
-		this.#state.refresh();
+		if (!this.isClosed) this.#state.refresh({ session: this, token, changed });
 	}
 }
 
@@ -1290,17 +1344,19 @@ export async function enforceGrant({
 	// Every broadcast admitted so far that is still published.
 	const live = new Set<Path.Valid>();
 	for (;;) {
+		// After the first answer only new advertisements need judging. A pending
+		// authorization has its own grant waiter.
+		const current = members(grant, "publish");
 		let dispose: Dispose = () => {};
 		const woke = new Promise<"changed">((resolve) => {
 			const table = advertised.changed(() => resolve("changed"));
-			const granted = grant.changed(() => resolve("changed"));
+			const granted = current ? undefined : changes(grant)?.subscribe(() => resolve("changed"));
 			dispose = () => {
 				table();
-				granted();
+				granted?.();
 			};
 		});
 
-		const current = grant.peek();
 		const table = advertised.peek();
 		if (!table) {
 			dispose();
@@ -1310,36 +1366,40 @@ export async function enforceGrant({
 			for (const path of live) {
 				if (!table.has(path)) live.delete(path);
 			}
+			// The tally mutates in place while ready waits. Admit every covered sibling
+			// against the same grant before yielding to a possible revocation.
+			const pending: Path.Valid[] = [];
 			for (const path of table.keys()) {
 				if (live.has(path)) continue;
-				if (!current.publish.matches(path)) {
-					try {
-						await auth?.ready(path, "publish", { signal: ended.signal });
-					} catch (err) {
-						dispose();
-						if (ended.signal.aborted) return;
-						throw err;
-					}
-					// The session's close ends the wait without a verdict: nothing left to judge.
-					if (auth?.isClosed) {
-						dispose();
-						return;
-					}
-					// A broadcast withdrawn during the wait is no longer ours to judge.
-					if (!advertised.peek()?.has(path)) continue;
-					if (grant.peek()?.publish.matches(path)) {
-						live.add(path);
-						continue;
-					}
-					console.error(`publishing outside our grant; closing the session: broadcast=${path}`);
-					quic.close({
-						closeCode: SessionCode.Unauthorized,
-						reason: closeReason(`unauthorized: ${path}`),
-					});
+				if (current.matches(path)) live.add(path);
+				else pending.push(path);
+			}
+			for (const path of pending) {
+				try {
+					await auth?.ready(path, "publish", { signal: ended.signal });
+				} catch (err) {
+					dispose();
+					if (ended.signal.aborted) return;
+					throw err;
+				}
+				// The session's close ends the wait without a verdict: nothing left to judge.
+				if (auth?.isClosed) {
 					dispose();
 					return;
 				}
-				live.add(path);
+				// A broadcast withdrawn during the wait is no longer ours to judge.
+				if (!advertised.peek()?.has(path)) continue;
+				if (members(grant, "publish")?.matches(path)) {
+					live.add(path);
+					continue;
+				}
+				console.error(`publishing outside our grant; closing the session: broadcast=${path}`);
+				quic.close({
+					closeCode: SessionCode.Unauthorized,
+					reason: closeReason(`unauthorized: ${path}`),
+				});
+				dispose();
+				return;
 			}
 		}
 

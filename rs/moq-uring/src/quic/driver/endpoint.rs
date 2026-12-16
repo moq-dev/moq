@@ -23,13 +23,13 @@ use rustc_hash::FxHashMap;
 
 use super::super::{Error, endpoint::Config};
 use super::connection;
-use crate::quic::Connection;
+use crate::quic::{Connecting, Connection};
 use crate::shared::Shared;
 use crate::udp;
 use crate::worker::Owner;
 
-/// The accept side: connections whose handshake finished and nobody has
-/// claimed yet.
+/// Established connections that nobody has claimed yet.
+#[derive(Default)]
 struct Accepting {
 	queue: VecDeque<Connection>,
 }
@@ -45,6 +45,9 @@ pub(crate) struct Inner {
 	/// The routing table, and the server configuration it accepts with.
 	endpoint: RefCell<kuic::endpoint::Endpoint>,
 	accepting: RefCell<Option<Accepting>>,
+	/// Early offers still count against pending until TLS finishes, even
+	/// when taken by the application.
+	early: RefCell<BTreeMap<ConnectionHandle, (connection::Shared, Option<kio::clock::Instant>)>>,
 	/// Every live connection, looked up per received datagram.
 	///
 	/// FxHash rather than SipHash: kuic hands out the handle, and it
@@ -107,7 +110,7 @@ impl Endpoint {
 			}
 			None => None,
 		};
-		let accepting = server.is_some().then(|| Accepting { queue: VecDeque::new() });
+		let accepting = server.is_some().then(Accepting::default);
 		// Every `udp::Socket` refuses to fragment, so a probe too large for the
 		// path is lost rather than delivered in pieces, and discovery can trust
 		// what arrives. Each connection's transport still decides whether to probe.
@@ -123,6 +126,7 @@ impl Endpoint {
 			local,
 			endpoint: RefCell::new(endpoint),
 			accepting: RefCell::new(accepting),
+			early: RefCell::default(),
 			conns: RefCell::new(FxHashMap::default()),
 			peers: RefCell::new(BTreeMap::new()),
 			pending: Cell::new(0),
@@ -173,8 +177,22 @@ impl Endpoint {
 		if let Some(conn) = accepting.queue.pop_front() {
 			return Poll::Ready(Ok(conn));
 		}
+		self.inner.owner.on_stop(waiter);
 		waiter.register(&mut self.inner.accept_waiters.borrow_mut());
 		Poll::Pending
+	}
+
+	/// Take the next incoming connection once its TLS parameters are known.
+	/// Unlike [`Self::accept`], this can return before client authentication.
+	#[kio::wrapper]
+	pub fn poll_accept_connecting(&self, waiter: &kio::Waiter) -> Poll<Result<Connecting, Error>> {
+		if let Poll::Ready(result) = self.poll_accept(waiter) {
+			return Poll::Ready(result.map(Connecting));
+		}
+		match self.inner.early.borrow_mut().pop_first() {
+			Some((_, (shared, deadline))) => Poll::Ready(Ok(Connecting(connection::handle(shared, deadline)))),
+			None => Poll::Pending,
+		}
 	}
 
 	/// Dial `remote` through this endpoint's socket, verifying it as
@@ -228,6 +246,7 @@ impl Drop for Endpoint {
 		// Nobody will ever claim the queued connections; close them rather
 		// than leaving their drivers to idle out.
 		if let Some(accepting) = self.inner.accepting.borrow_mut().as_mut() {
+			self.inner.early.borrow_mut().clear();
 			for conn in accepting.queue.drain(..) {
 				conn.close_code(0, "endpoint closed");
 			}
@@ -419,12 +438,32 @@ impl Inner {
 		let shared = self.launch(key, conn);
 		shared.state.borrow_mut().active = Some(active);
 
-		// Hand the connection over once (if) its handshake completes.
+		// Keep enforcing the deadline and backlog even after early handoff.
 		self.pending.set(self.pending.get() + 1);
 		let inner = self.clone();
 		self.owner.spawn(async move {
-			let outcome = connection::establish(shared, deadline).await;
+			let mut handshake = std::pin::pin!(connection::establish(shared.clone(), deadline));
+			let mut offered = false;
+			let outcome = kio::wait(|waiter| {
+				let result = handshake.as_mut().poll(&mut waiter.context());
+				if result.is_pending()
+					&& !offered && inner.handles.get() > 0
+					&& matches!(
+						shared.conn.borrow_mut().poll_handshake_data(waiter),
+						Poll::Ready(Ok(()))
+					) {
+					inner.early.borrow_mut().insert(key, (shared.clone(), deadline));
+					offered = true;
+					inner.accept_waiters.borrow_mut().wake();
+				}
+				result
+			})
+			.await;
 			inner.pending.set(inner.pending.get() - 1);
+			// Only an unclaimed offer graduates to the established queue.
+			if offered && inner.early.borrow_mut().remove(&key).is_none() {
+				return;
+			}
 			let conn = match outcome {
 				Ok(conn) => conn,
 				Err(err) => {
@@ -442,7 +481,8 @@ impl Inner {
 				let accepting = accepting.as_mut().expect("accepted without a server config");
 				accepting.queue.push_back(conn);
 			}
-			inner.accept_waiters.borrow_mut().wake();
+			let mut waiters = inner.accept_waiters.borrow_mut().take();
+			waiters.wake();
 		});
 
 		Some(key)
@@ -542,7 +582,8 @@ impl Inner {
 		for conn in conns {
 			conn.fail(err.clone());
 		}
-		self.accept_waiters.borrow_mut().wake();
+		let mut waiters = self.accept_waiters.borrow_mut().take();
+		waiters.wake();
 	}
 }
 

@@ -39,6 +39,7 @@ use crate::{Error, Result, Server, abort::AbortOnDrop, listen::Socket as ShardSo
 /// ```
 pub struct Workers {
 	workers: Vec<Worker>,
+	metrics: Vec<crate::quic::Metrics>,
 	certificates: crate::tls::Certificates,
 	addr: SocketAddr,
 
@@ -121,6 +122,7 @@ impl Workers {
 		let shared = Arc::new(Shared::default());
 
 		let mut workers = Vec::with_capacity(count as usize);
+		let mut metrics = Vec::with_capacity(count as usize);
 		let mut certificates = None;
 
 		while let Some(member) = group.member().map_err(crate::quic::Error::BindSocket)? {
@@ -133,13 +135,13 @@ impl Workers {
 
 			let worker = Worker::spawn(server.worker(), member, core, shared.clone())?;
 
-			certificates.get_or_insert_with(|| {
-				worker
-					.server
-					.as_ref()
-					.expect("a freshly bound worker holds its server")
-					.certificates()
-			});
+			let bound = worker.server.as_ref().ok_or(Error::NoBackend("no worker server"))?;
+			certificates.get_or_insert_with(|| bound.certificates());
+			metrics.push(
+				bound
+					.quic_metrics()
+					.ok_or(Error::NoBackend("no QUIC listener configured"))?,
+			);
 			workers.push(worker);
 		}
 
@@ -160,6 +162,7 @@ impl Workers {
 
 		Ok(Self {
 			workers,
+			metrics,
 			// Every worker loads the same certificate files, so any one of them
 			// answers for the fingerprint endpoint.
 			certificates: certificates.expect("at least one worker"),
@@ -184,6 +187,20 @@ impl Workers {
 	/// The certificates every worker serves from the same live resolver.
 	pub fn certificates(&self) -> crate::tls::Certificates {
 		self.certificates.clone()
+	}
+
+	/// Live QUIC endpoint counters in worker order.
+	pub fn metrics(&self) -> &[crate::quic::Metrics] {
+		&self.metrics
+	}
+
+	/// Dial from the group's port, on the first worker's socket; see
+	/// [`crate::quic::Dialer`]. Its connections run on that worker, and the steering
+	/// that brings a connection's packets to its worker brings a dial's replies back to it.
+	pub fn dialer(&self) -> crate::quic::Dialer {
+		let server = self.workers.first().and_then(|worker| worker.server.as_ref());
+		let server = server.expect("a bound group holds every worker's server until split");
+		server.dialer().expect("a worker always serves QUIC")
 	}
 
 	/// How many workers share the port.
@@ -213,6 +230,7 @@ impl Workers {
 
 		Group {
 			workers: self.workers,
+			metrics: self.metrics,
 			certificates: self.certificates,
 			addr: self.addr,
 			_group: self._group,
@@ -262,6 +280,9 @@ fn materialize_bind(listen: &mut crate::listen::Config) -> Result<SocketAddr> {
 }
 
 #[cfg(test)]
+mod invariants;
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 
@@ -290,6 +311,7 @@ mod tests {
 /// [`Group::shutdown`] (off the caller's runtime) or by dropping the group.
 pub struct Group {
 	workers: Vec<Worker>,
+	metrics: Vec<crate::quic::Metrics>,
 	certificates: crate::tls::Certificates,
 	addr: SocketAddr,
 	shared: Arc<Shared>,
@@ -312,6 +334,11 @@ impl std::fmt::Debug for Group {
 }
 
 impl Group {
+	/// Live QUIC endpoint counters in worker order.
+	pub fn metrics(&self) -> &[crate::quic::Metrics] {
+		&self.metrics
+	}
+
 	/// The address every worker is bound to.
 	pub fn local_addr(&self) -> SocketAddr {
 		self.addr
@@ -471,6 +498,9 @@ fn join(threads: Vec<(u16, std::thread::JoinHandle<()>)>) {
 struct Shared {
 	shutdown: AtomicBool,
 	notify: tokio::sync::Notify,
+	/// Let the schedule checker interleave a cancel on either side of the load.
+	#[cfg(test)]
+	split_polls: bool,
 }
 
 impl Shared {
@@ -485,12 +515,19 @@ impl Shared {
 	/// Resolve once [`cancel`](Self::cancel) has run, whenever that was.
 	async fn stopped(&self) {
 		loop {
-			// Subscribe before reading the flag: a cancel between a false load
-			// and `notified()` would call `notify_waiters` with no waiter and
-			// this future would sleep through an already-true shutdown.
+			// Notified observes notify_waiters from creation, even before
+			// its first poll. Reading the flag first would open a gap.
 			let notified = self.notify.notified();
+			#[cfg(test)]
+			if self.split_polls {
+				tokio::task::yield_now().await;
+			}
 			if self.shutdown.load(Ordering::SeqCst) {
 				return;
+			}
+			#[cfg(test)]
+			if self.split_polls {
+				tokio::task::yield_now().await;
 			}
 			notified.await;
 		}

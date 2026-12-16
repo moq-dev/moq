@@ -1,12 +1,13 @@
 import { expect, test } from "bun:test";
 import { Duration, Wall } from "@moq/clock";
+import { Signal } from "@moq/signals";
 import fc from "fast-check";
 import type { Grant } from "./auth.ts";
-import { Tally } from "./auth_tally.ts";
+import { Cursor, GrantView, Tally } from "./auth_tally.ts";
 import { Prefix, Prefixes } from "./prefix.ts";
 
 // Nested, sibling, look-alike (`ab` beside `a`), and escaped (`b\/c` is one segment) prefixes.
-const TEXTS = ["", "a", "a/b", "a/b/c", "a/c", "ab", "b", "b\\/c", "b\\/c/d", "b/c"];
+const TEXTS = ["", "a", "a/b", "a/b/c", "a/b!", "a/b\0", "a/c", "ab", "b", "b\\/c", "b\\/c/d", "b/c"];
 const prefixes = fc.subarray(TEXTS).map((texts) => new Prefixes(texts.map((text) => Prefix.parse(text))));
 const expires = fc.option(
 	fc.integer({ min: 1, max: 4 }).map((secs) => Wall.UNIX_EPOCH.add(Duration.secs(secs))),
@@ -53,4 +54,43 @@ test("a tally's union matches a rebuild, and it reports exactly the replacements
 		}),
 		{ numRuns: 500 },
 	);
+});
+
+test("a stalled cursor reports the exact losses and gains including across evictions", () => {
+	fc.assert(
+		fc.property(
+			fc.array(fc.tuple(fc.nat({ max: 4 }), prefixes, fc.boolean()), { minLength: 1, maxLength: 48 }),
+			(steps) => {
+				const tally = new Tally();
+				const source = new GrantView(() => tally);
+				const cursor = new Cursor();
+				cursor.read(source, "publish");
+				const slots: (Grant | undefined)[] = [];
+				let held = new Set<string>();
+				for (const [i, [slot, publish, read]] of steps.entries()) {
+					const next = { publish, subscribe: new Prefixes() };
+					tally.replace(slots[slot], next);
+					slots[slot] = next;
+					expect(tally.publish.touches.size).toBeLessThanOrEqual(2 * tally.publish.members.size);
+					if (!read && i !== steps.length - 1) continue;
+					const rebuilt = new Set(rebuild(slots).publish.toJSON());
+					const { gone, came } = cursor.read(source, "publish");
+					expect(gone.map((p) => p.text).sort()).toEqual([...held].filter((p) => !rebuilt.has(p)).sort());
+					expect(came.map((p) => p.text).sort()).toEqual([...rebuilt].filter((p) => !held.has(p)).sort());
+					held = rebuilt;
+				}
+			},
+		),
+	);
+});
+
+test("a plain grant signal can change its prefixes in place", () => {
+	const source = new Signal({ publish: new Prefixes(), subscribe: new Prefixes() });
+	const cursor = new Cursor();
+	cursor.read(source, "publish");
+	const path = Prefix.parse("live");
+	source.mutate((grant) => {
+		grant.publish.insert(path);
+	});
+	expect(cursor.read(source, "publish")).toEqual({ came: [path], gone: [] });
 });

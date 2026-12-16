@@ -36,6 +36,21 @@ struct Case {
 	chunks: usize,
 }
 
+/// Swift async tasks open both codecs on a 512 KiB worker stack.
+#[test]
+fn opus_opens_on_a_swift_worker_stack() {
+	std::thread::Builder::new()
+		.stack_size(512 * 1024)
+		.spawn(|| {
+			let config = encode::Config::new(48_000, Layout::Mono);
+			let encoder = encode::Encoder::new(&config).unwrap();
+			decode::Decoder::new(&encoder.catalog(), &decode::Config::default()).unwrap();
+		})
+		.unwrap()
+		.join()
+		.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn opus_round_trip_48k_stereo() {
 	opus_roundtrip(Case {

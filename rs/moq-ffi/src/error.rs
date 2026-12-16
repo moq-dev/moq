@@ -274,9 +274,9 @@ pub enum MoqError {
 	#[error("closed")]
 	Closed,
 
-	/// The producer was dropped without finishing or aborting, so the content is incomplete,
+	/// The producer was dropped without finishing, so the content is incomplete,
 	/// with no cause to report. Asking again may find a producer that serves it.
-	#[error("dropped without a finish or abort")]
+	#[error("dropped without finishing")]
 	Dropped,
 
 	/// A call lost the race with an in-flight async operation, such as handing off a group

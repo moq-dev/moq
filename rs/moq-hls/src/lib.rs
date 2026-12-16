@@ -33,6 +33,8 @@
 	)
 )]
 
+#[cfg(all(feature = "async", feature = "_bench"))]
+pub mod bench;
 mod error;
 #[cfg(feature = "async")]
 pub mod export;

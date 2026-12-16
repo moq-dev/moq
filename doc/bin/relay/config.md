@@ -143,7 +143,7 @@ A set value also governs QMux sessions (WebSocket, `tcp://`, `tls://`,
 wait behind TCP's retransmit backoff.
 
 `ping_interval` is how long a peer may go unheard before a PING probes it, on
-QUIC and QMux alike (each QUIC connection probes up to an eighth of it early, so
+QUIC and QMux alike (each connection probes up to an eighth of it early, so
 idle connections don't all probe at once); the peer counts as stale once unheard for twice it. Leave
 it unset to derive it from the effective idle timeout (the one both ends settle on,
 floored as below): 3/10 of it, so
@@ -177,6 +177,8 @@ so the 4 MiB default caps one group stream at about 270 Mbps at a 100 ms RTT.
 Clients and peers share it, so a peer link carries one group stream as fast as
 a client connection does. It bounds no memory: the connection's `receive_window`
 caps what all of a peer's streams hold together.
+
+<a id="session-and-peer"></a>
 
 ## \[limits.client] and \[limits.peer]
 
@@ -366,7 +368,9 @@ See [Clustering](/bin/relay/cluster).
 Settings for outbound dials (cluster peers, auth API). Where and with what
 credential to dial come from `[cluster]`: `cluster.connect` names the peers, and
 `cluster.token` or a peer's `token` its credential. `[connect]` has no `url` or
-`tokens` key.
+`tokens` key. Cluster QUIC dials use the Tokio listener's address and port,
+so its address family must reach each peer. Set `connect.bind` only without a
+Tokio QUIC listener, such as on io\_uring workers without a cluster listener.
 
 ```toml
 [connect]
@@ -494,16 +498,20 @@ defaults that is two streams per client session and eight per peer link.
 
 ```toml
 [stats]
-enabled = true
+mode = "full"                        # Also selected by enabled = true.
 prefix = ".stats"                    # The broadcast appears at <prefix>/node/<node>.
 interval = "1s"                      # Time between snapshots. Default.
-node = "sjc/1"                       # Required with stats enabled on a clustered relay, so nodes do not overwrite each other.
+node = "sjc/1"                       # Required for clustered publishing.
 depth = 1                            # One bucket track per first N path segments (per tenant).
 linger = "5m"                        # Keep an empty bucket's track listed this long. Default.
 roots = true                         # Also give each root its own stats under <root>/<prefix>. Default false.
 ```
 
-Each node publishes its traffic and session counters as MoQ tracks, split by a
+For node totals on the internal [`/metrics`](./http#get-metrics) endpoint alone,
+set `mode = "aggregate"` (`--stats-mode=aggregate`). It combines all tiers under
+the empty label and publishes no broadcast. Omit `enabled` and `roots` in this mode.
+
+In full mode each node publishes its traffic and session counters as MoQ tracks, split by a
 **tier** label from the auth server's grant (`--cluster-tier` for links this
 relay dials and LAN peers it admits), which is what makes billing per customer or per region possible.
 Each run announces under a fresh [identity](/concept/moq-lite#publisher-identities),
@@ -602,9 +610,11 @@ steering its own connections by connection ID, so handoff needs
 `[runtime] workers` (tokio or io\_uring) and halves the most workers a relay
 runs to 128. The new relay serves the old one's worker count, logging a warning
 when the config asks for another. A relay still serving beside the one it
-replaced refuses a third until that one exits. A relay dialing static or API
-cluster peers needs `[connect] bind` on port 0: their shared dial socket on a
-fixed port is bound at startup and not handed on. Packets on the QUIC port that
+replaced refuses a third until that one exits. The QUIC listener is handed on.
+Handoff cannot transfer a separate fixed dial socket. Without a Tokio QUIC
+listener, including on io\_uring workers, use port 0 for `[connect] bind`.
+A fixed port prevents startup with static or API peers and makes
+`Cluster::connect` reject new peers. Packets on the QUIC port that
 are not QUIC, such as WebRTC, go to the newest relay, so a WebRTC session on the old
 relay ends at the handoff.
 

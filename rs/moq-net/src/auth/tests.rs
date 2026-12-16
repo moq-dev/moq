@@ -223,52 +223,34 @@ fn grant(publish: &[&str], subscribe: &[&str]) -> Grant {
 	}
 }
 
-/// What the peer granted confines the prefixes asked of it, whatever the limit is.
+/// The subscriber asks within the grant alone. The publisher intersects it
+/// with the limit, keeping the deeper member of any two nested prefixes.
 #[cfg(feature = "async")]
 #[test]
-fn the_granted_regions_follow_the_grant_alone() {
-	let permit = |granted: Option<&[&str]>, limit: Option<&[&str]>| Permit {
-		granted: granted.map(prefixes),
-		limit: limit.map(prefixes),
-	};
-	let path = crate::Path::from_static;
-	assert_eq!(permit(None, None).granted_regions(), None);
-	assert_eq!(permit(None, Some(&["a/b"])).granted_regions(), None);
-	assert_eq!(
-		permit(Some(&[""]), Some(&["a"])).granted_regions(),
-		None,
-		"a root grant"
-	);
-	assert_eq!(permit(Some(&["a"]), None).granted_regions(), Some(vec![path("a")]));
-	assert_eq!(
-		permit(Some(&["a", "b"]), Some(&["c"])).granted_regions(),
-		Some(vec![path("a"), path("b")])
-	);
-}
-
-/// What a publisher shows its peer lies within the regions of the grant and the limit
-/// together, the deeper of any two nested.
-#[cfg(feature = "async")]
-#[test]
-fn the_regions_follow_the_grant_and_the_limit() {
-	let permit = |granted: Option<&[&str]>, limit: Option<&[&str]>| Permit {
-		granted: granted.map(prefixes),
-		limit: limit.map(prefixes),
-	};
-	let path = crate::Path::from_static;
-	assert_eq!(permit(None, None).regions(), None);
-	assert_eq!(permit(None, Some(&["a/b"])).regions(), Some(vec![path("a/b")]));
-	assert_eq!(permit(Some(&[""]), Some(&["a"])).regions(), Some(vec![path("a")]));
-	assert_eq!(
-		permit(Some(&["a", "c/d"]), Some(&["a/b", "c", "e"])).regions(),
-		Some(vec![path("a/b"), path("c/d")])
-	);
-	assert_eq!(permit(Some(&[""]), Some(&[""])).regions(), None, "neither confines");
-	assert_eq!(
-		permit(Some(&["a"]), Some(&["b"])).regions(),
-		Some(vec![]),
-		"nothing in both"
-	);
+fn regions_follow_the_grant_and_limit() {
+	type Regions = Option<&'static [&'static str]>;
+	let cases: &[(Regions, Regions)] = &[
+		(None, None),
+		(None, Some(&["a/b"])),
+		(Some(&[""]), Some(&["a"])),
+		(Some(&["a"]), None),
+		(Some(&["a", "b"]), Some(&["c"])),
+		(Some(&["a", "c/d"]), Some(&["a/b", "c", "e"])),
+		(Some(&[""]), Some(&[""])),
+		(Some(&["a"]), Some(&["b"])),
+	];
+	for &(granted, limit) in cases {
+		let permit = Permit {
+			granted: granted.map(prefixes),
+			limit: limit.map(prefixes),
+		};
+		let view = View::from(&permit);
+		assert_eq!(view.granted.prefixes(), granted.map_or_else(Prefixes::all, prefixes));
+		assert_eq!(
+			view.granted.intersect(&view.limit).prefixes(),
+			permit.within(Prefixes::all())
+		);
+	}
 }
 
 /// A permit allows within a scope what the scope, the grant, and the limit all allow:
@@ -445,6 +427,28 @@ fn a_withdrawn_token_takes_no_grant() {
 	assert!(handle.poll_withdrawn(id, &kio::Waiter::noop()).is_ready());
 	handle.granted(id, Grant::all());
 	assert!(!handle.within_grant(Direction::Publish, "room"));
+}
+
+#[test]
+fn a_late_refusal_cannot_revoke_scope_after_close() {
+	let link = Link::new(true);
+	let _setup = link.present(Bytes::new(), true).unwrap();
+	let id = opened(&link);
+	link.close(Error::Stream(crate::StreamError::Cancel));
+	link.refused(id, false);
+	assert!(link.within_grant(Direction::Publish, "room"));
+}
+
+#[test]
+fn a_late_refusal_preserves_a_restrictive_grant_after_close() {
+	let link = Link::new(true);
+	let _setup = link.present(Bytes::new(), true).unwrap();
+	let id = opened(&link);
+	link.granted(id, grant(&["room"], &[]));
+	link.close(Error::Stream(crate::StreamError::Cancel));
+	link.refused(id, false);
+	assert!(link.within_grant(Direction::Publish, "room"));
+	assert!(!link.within_grant(Direction::Publish, "other"));
 }
 
 fn opened(link: &Link) -> u64 {

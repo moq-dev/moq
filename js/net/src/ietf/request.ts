@@ -2,7 +2,6 @@ import type { Reader, Writer } from "../stream.ts";
 import { toNumber } from "../util/bigint.ts";
 import * as Message from "./message.ts";
 import { Parameters } from "./parameters.ts";
-import * as Properties from "./properties.ts";
 import { type IetfVersion, isDraft23 } from "./version.ts";
 
 /// REQUEST_OK (0x07) - Generic success response for any request.
@@ -24,9 +23,8 @@ export class RequestOk {
 	}
 
 	static async #decode(r: Reader, version: IetfVersion): Promise<RequestOk> {
-		const parameters = await Parameters.decode(r, version, "request-ok");
-		await Properties.decode(r);
-		return new RequestOk({ parameters });
+		// TrackStatusOk and draft-23 FetchOk read their own trailing Track Properties.
+		return new RequestOk({ parameters: await Parameters.decode(r, version, "request-ok") });
 	}
 
 	static async decode(r: Reader, version: IetfVersion): Promise<RequestOk> {

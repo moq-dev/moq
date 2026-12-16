@@ -91,9 +91,9 @@ another stream, so it restarts.
 
 ## Topology
 
-List the peers each relay dials. That's the whole topology: a relay dials only
-peers from `connect`, [`api.url`](#dynamic-peer-lists), or
-[LAN discovery](#lan-discovery), never a URL learned from an announcement.
+A relay dials peers from `connect`, [`api.url`](#dynamic-peer-lists), embedded
+`Cluster::connect` registrations or [LAN discovery](#lan-discovery). It never
+dials a URL learned from an announcement.
 
 ```toml
 # us-west.toml
@@ -533,13 +533,16 @@ services.moq-relay = {
 };
 ```
 
-Each dialed session binds its own UDP socket on an ephemeral port of
-`connect.bind`'s address. Once `connect.backoff.timeout` (10s when unset or `none`,
-which would otherwise retry forever) passes without a session, the redial leaves from a
-fresh port, so a network path that drops one UDP flow can't hold a link down
-while other ports to the same peer would work. A fixed `connect.bind` port opts
-out: static and API peers then share one socket on that port, and a redial
-reuses it.
+Cluster QUIC dials and redials use the Tokio listener on `cluster.listen.bind`
+when set, otherwise `listen.bind`. Peers see the port they dial to reach this
+relay. Choose a listener that can reach every peer. For example, an IPv4-only
+listener cannot dial an IPv6-only peer. Leave `connect.bind` unset.
+
+Without a Tokio QUIC listener, including on io\_uring workers without a
+cluster listener, dials use `connect.bind`. Static and API peers share a client.
+An ephemeral port may change after failed attempts. LAN dials take their own
+ephemeral ports. Without static or API peers, the first `Cluster::connect`
+registration reserves a fixed dial port until cluster close.
 
 The `/nodes` [internal endpoint](/bin/relay/http#get-nodes) lists the peers
 this relay dials, including peers still retrying, with their live transports and

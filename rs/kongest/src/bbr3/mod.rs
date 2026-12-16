@@ -904,18 +904,19 @@ impl Bbr3 {
         }
     }
 
+    /// equivalent to IsProbingBW <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.3.9>
+    fn is_probing_bw(&self) -> bool {
+        matches!(
+            self.state,
+            BbrState::Startup | BbrState::ProbeBw(ProbeBwSubstate::Refill | ProbeBwSubstate::Up)
+        )
+    }
+
     /// equivalent to BBRAdaptLowerBoundsFromCongestion <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.5.10.3>
     fn adapt_lower_bounds_from_congestion(&mut self) {
-        match self.state {
-            BbrState::ProbeBw(ProbeBwSubstate::Refill)
-            | BbrState::ProbeBw(ProbeBwSubstate::Up)
-            | BbrState::Startup => {}
-            _ => {
-                if self.loss_in_round || self.ce_in_round {
-                    self.init_lower_bounds();
-                    self.loss_lower_bounds();
-                }
-            }
+        if (self.loss_in_round || self.ce_in_round) && !self.is_probing_bw() {
+            self.init_lower_bounds();
+            self.loss_lower_bounds();
         }
     }
 
@@ -1585,12 +1586,16 @@ impl Bbr3 {
         self.set_cwnd(newly_acked);
     }
 
+    fn growing_window(&self) -> bool {
+        self.cwnd < self.max_inflight || self.delivered < self.initial_cwnd
+    }
+
     /// equivalent to BBRSetCwnd <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.6.4.6>
     fn set_cwnd(&mut self, newly_acked: u64) {
         self.update_max_inflight();
         if self.full_bw_reached {
             self.cwnd = Ord::min(self.cwnd + newly_acked, self.max_inflight);
-        } else if self.cwnd < self.max_inflight || self.delivered < self.initial_cwnd {
+        } else if self.growing_window() {
             self.cwnd += newly_acked;
         }
         self.cwnd = Ord::max(self.cwnd, self.min_pipe_cwnd);
@@ -2267,11 +2272,9 @@ impl Controller for Bbr3 {
                 delivery,
             );
         }
-        // The ACK that ends a loss round acknowledges the first packet sent after that round's
-        // first loss, which is also what ends the recovery that loss began. The model steps
-        // judge the round they close, so they see the recovery as it was: otherwise Startup's
-        // high-loss exit, which asks for a full round in recovery, misses every round one
-        // recovery episode spans, and an application-limited sender never leaves Startup.
+        // A packet sent at recovery entry can end the loss round. Only a later send can
+        // also end recovery. When one ACK ends both, Startup's high-loss check must still
+        // see that the sender spent the whole round in recovery.
         if let Some(sent) = latest_sent {
             self.check_recovery_done(sent);
         }
@@ -2325,6 +2328,13 @@ impl Controller for Bbr3 {
         // No ACK may follow a loss timer, and a loss that ends ProbeBW_UP drops its gains.
         self.update_control_parameters(0);
         if loss.persistent {
+            // The loss round can end before recovery restores cwnd. Seed its first cut from
+            // the window before the collapse, as Linux BBRv3 does on entry to TCP_CA_Loss.
+            // https://github.com/google/bbr/blob/90210de4b779d40496dee0b89081780eeddf2a60/net/ipv4/tcp_bbr.c#L2329-L2335
+            // Ending ProbeBW_UP clears the round unless another loss follows in this batch.
+            if !self.is_probing_bw() && self.loss_in_round && self.inflight_shortterm == u64::MAX {
+                self.inflight_shortterm = self.cwnd.max(self.prior_cwnd);
+            }
             self.cwnd = self.min_pipe_cwnd;
         }
     }
@@ -2412,8 +2422,14 @@ impl Controller for Bbr3 {
         self.max_ack_delay = requested_max_ack_delay;
     }
 
-    fn in_startup(&self) -> bool {
+    fn needs_dense_acks(&self) -> bool {
+        // A round can start on an application-limited sample even while a keyframe
+        // fills the window. Wait for a whole round without blocking on it.
         self.state == BbrState::Startup
+            && (self.app_limited_rounds < MAX_FULL_BW_COUNT
+                || self.is_cwnd_limited
+                || self.cwnd_limited_this_round
+                || self.growing_window())
     }
 
     fn window(&self) -> u64 {
@@ -2649,6 +2665,8 @@ impl Factory for Config {
 
 #[cfg(test)]
 mod test {
+    mod recovery;
+
     use super::*;
     use crate::Acked;
     use std::cell::Cell;
@@ -8395,7 +8413,7 @@ mod test {
     fn spurious_startup_exit_resumes_startup_after_probe_rtt() {
         let mut sim = scripted();
         sim.round(0, 100, 10 * MS);
-        assert!(sim.bbr.in_startup());
+        assert_eq!(sim.bbr.state, BbrState::Startup);
         // Lose six discontiguous packets of the next round.
         let first = sim.pn;
         sim.send(10 * MS, 100);
@@ -8422,8 +8440,6 @@ mod test {
             assert!(now < 1000 * MS, "ProbeRTT never ended");
         }
         assert_eq!(sim.bbr.state, BbrState::Startup);
-        // Back in Startup, which it reports as such
-        assert!(sim.bbr.in_startup());
     }
 
     /// Packet size for the packet identity tests.

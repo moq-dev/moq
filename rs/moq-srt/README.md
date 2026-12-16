@@ -15,7 +15,7 @@ by its stream id `m=` mode:
   stream it to the caller, so `vlc srt://...` and `ffmpeg -i srt://...` can play
   any broadcast the origin carries (H.264/H.265 video, AAC/AC-3/MP2 audio).
 
-Pure Rust: SRT is provided by the sans-io [`kodecs-srt`](https://crates.io/crates/kodecs-srt), driven on tokio here, with no libsrt or ffmpeg dependency.
+Pure Rust: SRT is provided by the sans-io [`kodecs-srt`](https://crates.io/crates/kodecs-srt), driven on tokio here, with no libsrt or ffmpeg runtime dependency. The interop tests use FFmpeg with libsrt from the repository’s Nix dev shell.
 
 ## Library
 
@@ -52,6 +52,7 @@ while let Some(request) = server.accept().await {
             let path = moq_net::Path::from_static("live/cam0");
             tokio::spawn(async move { play.accept(moq_srt::Export::new(&consumer, path)).await });
         }
+        _ => continue, // Drop unsupported request types.
     }
     // ...or call `.reject(moq_srt::Reject::Forbidden)` on the `Publish` /
     // `Play` instead of `.accept()` to deny it.
@@ -67,6 +68,11 @@ caller with the wrong passphrase, or with none, is refused during the handshake,
 and so is an encrypted caller accepted without one, each with libsrt's reason
 and a typed `Error::Refused`; the listener keeps serving everyone else. `Client`
 encrypts its call with the same fields.
+
+For `moq import srt` and `moq export srt`, set `MOQ_SRT_PASSPHRASE` or pass
+`--passphrase`. A listener uses one passphrase for all callers. A dial can
+instead take `?passphrase=…` in its SRT `--connect` URL. Prefer the environment
+variable to keep the passphrase out of command arguments.
 
 `accept` runs the handshake and the session in one future. To admit, meter, or
 log only sessions whose handshake succeeded, split it:

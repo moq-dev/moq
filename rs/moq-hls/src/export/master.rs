@@ -69,7 +69,7 @@ pub(crate) fn include_uri(
 	uri
 }
 
-fn quoted_string(value: &str) -> String {
+pub(super) fn quoted_string(value: &str) -> String {
 	let mut quoted = String::with_capacity(value.len());
 	for character in value.chars() {
 		// `is_control` spans C0, DEL, and C1 (U+0080..=U+009F), all forbidden in a playlist.
@@ -121,17 +121,26 @@ pub struct AudioVariant {
 	pub codec: String,
 }
 
+// AudioVariant is publicly constructible. Keep its live metadata alongside it
+// until the next breaking release can add a language field.
+pub(crate) struct LiveAudio {
+	pub variant: AudioVariant,
+	pub lang: Option<String>,
+}
+
+type Audio<'a> = (&'a AudioVariant, Option<&'a str>);
+
 struct AudioGroup<'a> {
 	id: String,
 	bandwidth: u64,
 	codec: &'a str,
-	variants: Vec<&'a AudioVariant>,
+	variants: Vec<Audio<'a>>,
 }
 
-fn group_audio(audio: &[AudioVariant]) -> Vec<AudioGroup<'_>> {
-	let mut codecs = BTreeMap::<&str, Vec<&AudioVariant>>::new();
-	for variant in audio {
-		codecs.entry(&variant.codec).or_default().push(variant);
+fn group_audio<'a>(audio: impl Iterator<Item = Audio<'a>>) -> Vec<AudioGroup<'a>> {
+	let mut codecs = BTreeMap::<&str, Vec<Audio<'_>>>::new();
+	for (variant, lang) in audio {
+		codecs.entry(&variant.codec).or_default().push((variant, lang));
 	}
 
 	let multiple = codecs.len() > 1;
@@ -146,7 +155,7 @@ fn group_audio(audio: &[AudioVariant]) -> Vec<AudioGroup<'_>> {
 			},
 			bandwidth: variants
 				.iter()
-				.map(|variant| variant.bandwidth)
+				.map(|(variant, _)| variant.bandwidth)
 				.max()
 				.unwrap_or_default(),
 			codec,
@@ -180,28 +189,58 @@ fn render_video(out: &mut String, variant: &VideoVariant, audio: Option<&AudioGr
 /// A `"` or control character in a name, codec, or URI is percent-encoded, as is a leading
 /// `#` on a variant's URI line, so none can break out of its attribute or line.
 pub fn render(video: &[VideoVariant], audio: &[AudioVariant]) -> String {
+	render_inner(video, audio.iter().map(|variant| (variant, None)))
+}
+
+pub(crate) fn render_live(video: &[VideoVariant], audio: &[LiveAudio]) -> String {
+	render_inner(video, audio.iter().map(|audio| (&audio.variant, audio.lang.as_deref())))
+}
+
+fn render_inner<'a>(video: &[VideoVariant], audio: impl Iterator<Item = Audio<'a>> + Clone) -> String {
 	let mut out = String::new();
 	let _ = writeln!(out, "#EXTM3U");
 	let _ = writeln!(out, "#EXT-X-VERSION:{VERSION}");
 	// Every segment opens on a group, and every group on a keyframe.
 	let _ = writeln!(out, "#EXT-X-INDEPENDENT-SEGMENTS");
 
-	let audio_groups = group_audio(audio);
+	let audio_groups = group_audio(audio.clone());
 	for group in &audio_groups {
 		let mut names = std::collections::BTreeSet::new();
-		for (index, variant) in group.variants.iter().enumerate() {
+		let mut next_suffix = BTreeMap::new();
+		let mut languages = std::collections::BTreeSet::new();
+		for (index, &(variant, lang)) in group.variants.iter().enumerate() {
+			// RFC 8216 §4.3.4.1.1: only one automatic choice per language,
+			// including the group of renditions with no declared language.
+			let language = lang.filter(|lang| !lang.trim().is_empty()).map(quoted_string);
+			let autoselect = if languages.insert(language.as_deref().map(str::to_ascii_lowercase)) {
+				"YES"
+			} else {
+				"NO"
+			};
 			let default = if index == 0 { "YES" } else { "NO" };
-			let mut name = quoted_string(&variant.name);
+			let base = if variant.name.trim().is_empty() {
+				"Audio".to_owned()
+			} else {
+				quoted_string(&variant.name)
+			};
+			// Resume after this label's last match, skipping literal names like "Audio~".
+			let suffix = next_suffix.entry(base.clone()).or_insert(0);
+			let mut name = base;
+			name.extend(std::iter::repeat_n('~', *suffix));
 			while !names.insert(name.clone()) {
 				name.push('~');
+				*suffix += 1;
 			}
-			let _ = writeln!(
+			*suffix += 1;
+			let _ = write!(
 				out,
-				"#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"{}\",NAME=\"{}\",DEFAULT={default},AUTOSELECT=YES,URI=\"{}\"",
+				"#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"{}\",NAME=\"{name}\",DEFAULT={default},AUTOSELECT={autoselect}",
 				group.id,
-				name,
-				quoted_string(&variant.uri)
 			);
+			if let Some(language) = language {
+				let _ = write!(out, ",LANGUAGE=\"{language}\"");
+			}
+			let _ = writeln!(out, ",URI=\"{}\"", quoted_string(&variant.uri));
 		}
 	}
 
@@ -217,7 +256,7 @@ pub fn render(video: &[VideoVariant], audio: &[AudioVariant]) -> String {
 
 	// Audio-only broadcast: still expose a playable variant per audio rendition.
 	if video.is_empty() {
-		for variant in audio {
+		for (variant, _) in audio {
 			let _ = writeln!(
 				out,
 				"#EXT-X-STREAM-INF:BANDWIDTH={},CODECS=\"{}\"",
@@ -252,6 +291,19 @@ mod tests {
 			bandwidth,
 			codec: codec.into(),
 		}
+	}
+
+	#[test]
+	fn blank_audio_metadata_is_absent() {
+		let out = render_live(
+			&[],
+			&[LiveAudio {
+				variant: audio("  ", 128_000, "mp4a.40.2"),
+				lang: Some("  ".into()),
+			}],
+		);
+		assert!(!out.contains("LANGUAGE="));
+		assert!(out.contains(r#"NAME="Audio""#));
 	}
 
 	#[test]

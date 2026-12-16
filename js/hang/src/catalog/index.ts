@@ -46,6 +46,7 @@ export * from "./priority.ts";
 export * from "./root.ts";
 export * from "./stats.ts";
 export * from "./text.ts";
+export * from "./thumbnail.ts";
 export * from "./timeline.ts";
 export * from "./track.ts";
 export type { Color, Projection, VideoConfig } from "./video.ts";

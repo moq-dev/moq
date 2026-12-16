@@ -29,6 +29,8 @@ from moq_ffi import (
     MoqRange,
     MoqSubscription,
     MoqTimestamp,
+    MoqTokenStatus,
+    MoqTokenVerdict,
     MoqTrackInfo,
     MoqTrackRefresh,
     MoqWebSocketConfig,
@@ -228,7 +230,9 @@ class Subscription:
 
     ``delay`` is where a range with no start begins and how far a non-latest group may fall
     behind before it is skipped. ``ranges`` are the spans of the track to deliver, each with its
-    own priority and order, ``None`` for one :class:`Range` with no start.
+    own priority and order, ``None`` for one :class:`Range` with no start. With ``None``,
+    media readers request buffered or historical groups oldest first, including decoder
+    warmup. Live-edge joins and ordinary track subscriptions default to newest first.
 
     A bare ``Subscription()`` has moq-net's defaults, as :meth:`default` does.
     """
@@ -514,3 +518,15 @@ class Grant:
             subscribe=tuple(grant.subscribe),
             expires=grant.expires,
         )
+
+
+@dataclass(frozen=True)
+class TokenStatus:
+    """One token's latest verdict and its own grant on the live session."""
+
+    verdict: MoqTokenVerdict
+    grant: Grant | None
+
+    @staticmethod
+    def _from_ffi(status: MoqTokenStatus) -> TokenStatus:
+        return TokenStatus(verdict=status.verdict, grant=Grant._from_ffi(status.grant))

@@ -108,9 +108,10 @@ class DecoderOutput:
 
     ``delay.min`` is the playout delay, where a cold join starts; ``delay.max`` is how
     far behind the live edge a stalled group may fall before it is skipped. ``min`` defaults
-    to unstated, which the decoder starts as zero, and ``max`` to zero. ``start`` picks where
-    to begin on a track that already holds groups,
-    ``None`` for the oldest: a live player passes ``DecodeStart.LATEST``, which skips the
+    to unstated, which the decoder starts as zero, and ``max`` to zero. ``start=None``
+    selects ``DecodeStart.OLDEST``, reaching back by ``delay.max``.
+    To decode every cached group, pass ``delay=Delay(min=None, max=None)``.
+    A live player passes ``DecodeStart.LATEST``, which skips the
     cached backlog but reaches back by the playout delay, as far as the max delay and the
     track's max age keep groups, so a player switching renditions drops what it already showed.
     ``backend=None`` prefers a platform hardware decoder, falling back to software, and

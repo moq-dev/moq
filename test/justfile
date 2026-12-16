@@ -65,7 +65,7 @@ harness:
 # Cross-language media interop test, built from this checkout. Stands up a
 # relay and runs the publisher x subscriber matrix. Default: rust only (fast
 # sanity check). `interop --all` runs the full matrix: rust + python + go +
-# browser + C++ publish; everyone subscribes (incl. native node/bun JS, the
+# Kotlin + Swift + browser + C++ publish. Everyone subscribes (incl. native node/bun JS, the
 # libmoq C client, and the GStreamer moqsrc plugin). Other flags pass through, e.g.
 # `just test interop --publishers rust,python --subscribers rust,c`.
 # Finite track tails run too; `--tail` selects just the CLI FETCH close and Rust/Node/Bun tail checks.
@@ -138,6 +138,10 @@ interop-negative *args:
 [positional-arguments]
 media *args:
     ./interop/interop.sh --media --timeout 30 "$@"
+
+# Round-trip fake camera video through the WebRTC gateways in Chromium and Firefox.
+whip-whep:
+    bash ../sh/local.sh bash whip-whep.sh
 
 # Disrupts a real relay over real QUIC three ways: cancel a stalled reader, kill
 # the relay mid-group, and republish an interrupted publisher's name. Ordinary
@@ -273,6 +277,10 @@ ts-controls:
 drain *args:
     ./drain/run.sh {{ args }}
 
+# Linux relay growth under churn, on tokio and io_uring.
+soak backend="both":
+    bash ./soak/run.sh {{ quote(backend) }}
+
 # One steady passthrough broadcast (ffmpeg | import ts --passthrough -> relay -> export ts
 # --passthrough) at 60 groups/s, failing when any process's allocated heap keeps growing after
 # warm-up. Runs lite-07, then lite-06; `--version` picks one. See steady/README.md.
@@ -307,8 +315,13 @@ bare-fin:
     uv run --no-project python ../sh/js/install.py frozen
     just rs test -p moq-net --features async --lib bare_fin_interop owed_tail_death_interop --run-ignored all
 
-# Explore JSON snapshot codec sequences with a fresh replayable seed.
-json-properties:
+# Compare the native and browser jitter estimator, ring and time stretch.
+audio-properties:
+    uv run --no-project python ../sh/js/install.py frozen
+    just rs test -p moq-audio --lib audio_properties --run-ignored only
+
+# Exercise both receivers, then explore JSON and signals with a fresh replayable seed.
+json-properties: audio-properties
     bash ../sh/local.sh bash json-properties.sh
 
 # Check resume against its model of one logical track from a fresh replayable seed.

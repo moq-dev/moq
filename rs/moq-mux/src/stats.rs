@@ -242,6 +242,12 @@ impl<T: Default> Registry<T> {
 }
 
 impl Registry<Sent> {
+	/// Read under the lock so an Arc clone cannot make an ended track look live to eviction.
+	pub(crate) fn get(&self, name: &str) -> Option<hang::stats::Rendition> {
+		let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+		entries.get(name).map(|sent| sent.report())
+	}
+
 	/// What each enrolled track has written.
 	pub(crate) fn sent(&self) -> BTreeMap<String, hang::stats::Rendition> {
 		self.report(Sent::report)

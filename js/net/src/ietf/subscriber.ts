@@ -3,6 +3,7 @@ import { type Dispose, type GetPromise, type Getter, Once, race, Signal } from "
 import * as announce from "../announced.ts";
 import type { Grant } from "../auth.ts";
 import type { AuthSession } from "../auth_session.ts";
+import { changes, members } from "../auth_tally.ts";
 import * as broadcast from "../broadcast.ts";
 import type { Goaway } from "../connection/goaway.ts";
 import { BroadcastCache } from "../consume.ts";
@@ -22,10 +23,10 @@ import {
 	TimestampMismatch,
 	unauthorized,
 } from "../error.ts";
-import { type FillGroups, fillChanged, type Requests, wantedRuns } from "../fill.ts";
+import { askedAlone, type FillGroups, fillChanged, type Requests, wantedRuns } from "../fill.ts";
 import type * as netGroup from "../group.ts";
 import { Cost, routesEqual, UNKNOWN_HOP, type WireRoute } from "../hop.ts";
-import { dropHole, finalKey, hiddenBelow, hooks } from "../internal.ts";
+import { dropHole, finalKey, hiddenBelow, hooks, runGaps } from "../internal.ts";
 import type { Lister } from "../listing.ts";
 import * as Mint from "../mint.ts";
 import * as Path from "../path.ts";
@@ -328,8 +329,7 @@ export class Subscriber {
 
 	// Whether our grant no longer lets us subscribe to `broadcast`. No grant yet allows it.
 	#denied(broadcast: Path.Valid): boolean {
-		const grant = this.#grant?.peek();
-		return grant !== undefined && !grant.subscribe.matches(broadcast);
+		return members(this.#grant, "subscribe")?.matches(broadcast) === false;
 	}
 
 	/**
@@ -1040,7 +1040,7 @@ export class Subscriber {
 			const revoked = new Promise<typeof revokedEnded>((resolve) => {
 				revoke = () => resolve(revokedEnded);
 			});
-			disposeGrant = this.#grant?.subscribe(() => {
+			disposeGrant = changes(this.#grant)?.subscribe(() => {
 				if (this.#denied(broadcast)) revoke();
 			});
 			// The grant may have shrunk during setup, before this watcher existed.
@@ -1149,7 +1149,7 @@ export class Subscriber {
 	async #runHistory(broadcast: Path.Valid, request: track.Request, valid?: AbortSignal) {
 		const stop = new AbortController();
 		const signal = valid ? AbortSignal.any([valid, stop.signal]) : stop.signal;
-		const revoked = this.#grant?.subscribe(() => {
+		const revoked = changes(this.#grant)?.subscribe(() => {
 			if (this.#denied(broadcast)) stop.abort(unauthorized(broadcast));
 		});
 		let stream: RequestStream | undefined;
@@ -1276,7 +1276,10 @@ export class Subscriber {
 								);
 						}
 						for (let run = wantedRuns(fill)[0]; run; run = wantedRuns(fill)[0]) {
-							await this.#runRangeFetch(broadcast, producer, { fill, ...run, signal });
+							// Keep ascending order, splitting before a group requested on its own.
+							const alone = askedAlone(fill, run.start, run.end)[0]?.start;
+							const end = alone === run.start ? alone + 1n : (alone ?? run.end);
+							await this.#runRangeFetch(broadcast, producer, { fill, start: run.start, end, signal });
 						}
 					} catch (cause) {
 						fill.refuseGroups(fill.start, fill.end, error(cause));
@@ -1358,7 +1361,13 @@ export class Subscriber {
 			const response = await stream.next();
 			if (response?.type === RequestError.id) {
 				const err = await RequestError.decode(response.reader, version);
-				throw new Error(requestReason(err.errorCode, err.reasonPhrase, "fetch", version));
+				const refusal = new Error(requestReason(err.errorCode, err.reasonPhrase, "fetch", version));
+				// A reader may have joined after the request went out. A refusal of the
+				// wider FETCH says nothing about a group the publisher could serve alone.
+				const spared = askedAlone(fill, start, until);
+				for (const gap of runGaps(spared, start, until)) fill.refuseGroups(gap.start, gap.end, refusal);
+				stream.abort(refusal);
+				return;
 			}
 			// FETCH_OK through draft-22, REQUEST_OK from draft-23 on; each refuses the other's.
 			if (response?.type !== FetchOk.idFor(version)) throw new ProtocolViolation("expected FETCH_OK");

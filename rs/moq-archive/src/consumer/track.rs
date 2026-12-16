@@ -10,7 +10,7 @@ use moq_net::{Timescale, Timestamp, group, track};
 use object_store::ObjectStore;
 
 use super::Shared;
-use super::index::{self, Index, Start};
+use super::index::{Index, Start};
 use crate::layout::{At, End, Entry, Frame, Object, SkipSet};
 use crate::{Error, Info, Result};
 
@@ -107,6 +107,11 @@ impl Feed {
 	}
 }
 
+pub(super) enum Update {
+	Media(Arc<Object>),
+	LostContinuation(u64),
+}
+
 impl Live {
 	pub fn new(producer: track::Producer, requests: track::Requests) -> Self {
 		let timescale = producer.info().timescale;
@@ -131,9 +136,17 @@ impl Live {
 
 	/// Feed `objects`' entries from sequence `from` on, in order, answering the holes between
 	/// them by the skips the objects and the track's skip-only records, which `index` holds.
-	pub fn push(&mut self, objects: &[Arc<Object>], from: u64, index: &mut Index) -> Result<()> {
+	pub fn push(&mut self, objects: &[Update], from: u64, index: &mut Index) -> Result<()> {
+		self.check_continuation(index)?;
 		let mut next = self.reach.read().next();
-		for object in objects {
+		for update in objects {
+			let object = match update {
+				Update::Media(object) => object,
+				Update::LostContinuation(sequence) => {
+					self.lost(*sequence)?;
+					continue;
+				}
+			};
 			for (position, entry) in object.entries.iter().enumerate() {
 				if entry.sequence < from {
 					continue;
@@ -153,6 +166,7 @@ impl Live {
 				self.entry(entry, first)?;
 				next = Some(entry.sequence + 1);
 			}
+			self.check_continuation(index)?;
 		}
 		if let Some(next) = next
 			&& let Ok(mut reach) = self.reach.write()
@@ -165,6 +179,29 @@ impl Live {
 				}) => Reach::Open(*sequence, progress.consume()),
 				_ => Reach::Closed(next - 1),
 			};
+		}
+		Ok(())
+	}
+
+	/// A fill can discover and lose a continuation before the live cursor
+	/// ever lists it. Check under the index lock before closing its predecessor.
+	fn check_continuation(&mut self, index: &Index) -> Result<()> {
+		if let Some(object) = &self.newest {
+			let start = object.start()?;
+			if let Some(sequence) = index.torn((start.group, start.frame)) {
+				self.lost(sequence)?;
+			}
+		}
+		Ok(())
+	}
+
+	fn lost(&mut self, sequence: u64) -> Result<()> {
+		if let Some(open) = &mut self.open
+			&& open.sequence == sequence
+			&& let Some((group, _)) = open.feed.take()
+		{
+			group.abort();
+			self.requests.drop_groups(sequence..sequence + 1)?;
 		}
 		Ok(())
 	}
@@ -185,7 +222,7 @@ impl Live {
 		// rather than dropping it.
 		let open = match &mut self.open {
 			Some(open) => {
-				if open.next != first {
+				if open.next != first && !matches!(open.feed, Feed::Refused) {
 					return Err(Error::Sequence);
 				}
 				open
@@ -280,6 +317,7 @@ impl Live {
 	/// finishing, `None`, just past its newest stored group. The keys between are answered as a
 	/// hole the newest object bounds.
 	pub fn end(&mut self, end: Option<End>, index: &mut Index) -> Result<()> {
+		self.check_continuation(index)?;
 		self.close(None)?;
 		let next = self.reach.read().next().unwrap_or(0);
 		let at = match end {
@@ -303,7 +341,7 @@ impl Live {
 }
 
 /// How the keys of a hole, a run the archive holds no group for, read.
-enum Hole {
+pub(super) enum Hole {
 	/// Every object bounding it is version 3, which records each skip the source declared: the
 	/// recorded runs read as skipped, and the rest, which the source never said it skipped, as
 	/// not found.
@@ -321,7 +359,12 @@ impl Hole {
 	/// with the track's skip-only runs `index` holds, which also keeps the keys read as not found
 	/// for a record listed later to turn skipped. A hole below the oldest stored object has no
 	/// `lower`, and one past the newest, up to the end, has no `upper`.
-	fn new(range: ops::Range<u64>, lower: Option<&Object>, upper: Option<&Object>, index: &mut Index) -> Self {
+	pub(super) fn new(
+		range: ops::Range<u64>,
+		lower: Option<&Object>,
+		upper: Option<&Object>,
+		index: &mut Index,
+	) -> Self {
 		let bounds = [lower, upper];
 		let recorded =
 			bounds.iter().any(Option::is_some) && bounds.iter().flatten().all(|object| object.skips.is_some());
@@ -517,16 +560,11 @@ async fn load<S: ObjectStore>(
 	path: &object_store::path::Path,
 	timed: bool,
 ) -> std::result::Result<Arc<Object>, Read> {
-	let err = match super::object(shared, path, start, timed).await {
-		Ok(object) => return Ok(object),
-		Err(err) => err,
-	};
-	match index::pruned(shared.store.inner(), index, start).await {
-		Ok(true) => return Err(Read::Missing),
-		Ok(false) => tracing::warn!(%path, %err, "archived object is unavailable"),
-		Err(list) => tracing::warn!(%path, %err, %list, "archived object is unavailable to read or list"),
+	match super::object(shared, index, path, start, timed).await {
+		Ok(Some(object)) => Ok(object),
+		Ok(None) => Err(Read::Missing),
+		Err(_) => Err(Read::Failed),
 	}
-	Err(Read::Failed)
 }
 
 /// Answer `fill`'s `key` with group `sequence` from the objects holding it, drop the run of
@@ -731,6 +769,11 @@ async fn serve_stored<S: ObjectStore>(
 		// An untimed one's frames all share its key, so a tail needs only what holds it.
 		let timed = index.timed();
 		let (holding, after) = index.holding(sequence, if timed { 0 } else { frame });
+		if holding.iter().any(|(start, _)| index.torn(*start) == Some(sequence)) {
+			drop(index);
+			fill.drop_groups(sequence..sequence + 1);
+			return true;
+		}
 		(holding, after, timed, index.timescale)
 	};
 	// Past every group the index holds, which the recording may yet reach.
@@ -1011,11 +1054,11 @@ mod tests {
 			end: None,
 		};
 		live.push(
-			&[Arc::new(Object {
+			&[Update::Media(Arc::new(Object {
 				frame_start: 0,
 				entries: vec![entry],
 				skips: None,
-			})],
+			}))],
 			0,
 			&mut index(),
 		)

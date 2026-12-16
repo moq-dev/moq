@@ -229,6 +229,40 @@ fn transmitted_bytes_counts_only_beside_a_wire() {
 	assert_eq!((row.presence.sent_bytes, row.presence.transmitted_bytes), (12, Some(5)));
 }
 
+#[kio::test]
+async fn outcomes_follow_the_final_label_and_end_once() {
+	let registry = test_stats();
+	let label = Path::from_static("room");
+	let handle = registry.tier(Tier::default());
+	let mut outcomes = registry.outcomes(&label).unwrap();
+	let endpoint = Endpoint::new("/live", "quic");
+	drop(handle.session(SessionInfo::new(&label)));
+	let session = handle.session(SessionInfo::new(Path::empty()).with_endpoint(endpoint.clone()));
+	let clone = session.clone();
+	session.retag(Tier::default(), &label);
+	session.end(&crate::Error::IdleTimeout);
+	drop(session);
+	let noop = kio::Waiter::noop();
+	assert!(outcomes.poll_next(&noop).is_pending());
+	kio::clock::sleep(std::time::Duration::from_millis(250)).await;
+	drop(clone);
+	let std::task::Poll::Ready(Outcome::Failed {
+		reason,
+		duration_ms,
+		endpoint: got,
+		..
+	}) = outcomes.poll_next(&noop)
+	else {
+		panic!("missing abnormal end")
+	};
+	assert_eq!(reason, Failure::IdleTimeout);
+	assert_eq!(duration_ms, 250);
+	assert_eq!(got, Some(endpoint));
+	assert!(outcomes.poll_next(&noop).is_pending());
+	drop(outcomes);
+	assert!(registry.shared().outcomes.lock().is_empty());
+}
+
 #[test]
 fn outcomes_survive_clones_tier_changes_and_pruning() {
 	let stats = test_stats();
@@ -780,7 +814,7 @@ fn disabled_stats_are_noop() {
 	// A disabled registry, like a default session, allocates no shared state; every
 	// handle is empty and bumps are dropped.
 	let stats = Registry::default();
-	assert!(stats.shared.is_none());
+	assert!(!stats.is_enabled());
 	let session = stats
 		.tier(Tier::default())
 		.session(SessionInfo::new(crate::Path::from_static("root")));
@@ -1551,4 +1585,68 @@ async fn announced_holds_the_start_while_any_guard_does() {
 		Some(kio::clock::wall()),
 		"announced again after a gap starts over"
 	);
+}
+
+#[test]
+fn aggregate_reclaims_churn_without_a_scrape() {
+	let registry = Registry::aggregate(Config::new().with_exclude(".stats".parse().unwrap()));
+	let Storage::Aggregate(total) = &registry.storage else {
+		unreachable!()
+	};
+	let count = if cfg!(miri) { 4 } else { 4096 };
+	let mut guards = Vec::new();
+	for i in 0..count {
+		let path = Path::new(&format!("room/{i}")).unwrap();
+		let handle = registry.tier(Tier::new(path.clone()));
+		let info = || SessionInfo::new(path.clone()).with_root(path.clone());
+		let session = handle.session(info());
+		let wire = session.wire(counters(3, 4));
+		session.egress(Path::from_static(".stats/node/peer")).meter().bytes(13);
+		session.route_changed(2);
+		session.control(Message::Session, 5, false);
+		session.retag(Tier::default(), Path::empty());
+		assert_eq!(session.inner.as_ref().unwrap().generation.load(Relaxed), 0);
+		let scope = session.egress(&path);
+		let a = scope.subscribe();
+		let b = scope.subscribe();
+		scope.meter().bytes(7);
+		drop((a, b));
+		drop(session.ingress(&path).announce());
+		handle.request(info()).ingress(&path).meter().bytes(11);
+		guards.push(wire);
+	}
+	assert_eq!(total.sessions.bytes().live.len(), count);
+	let live_capacity = total.sessions.bytes().live.capacity();
+	let wire_capacity = total.wire.lock().capacity();
+	drop(guards);
+	assert!(total.sessions.bytes().live.is_empty());
+	assert!(total.wire.lock().is_empty());
+	if !cfg!(miri) {
+		assert!(total.sessions.bytes().live.capacity() < live_capacity);
+		assert!(total.wire.lock().capacity() < wire_capacity);
+	}
+	let snap = registry.snapshot();
+	let count = count as u64;
+	let sessions = snap.sessions();
+	assert_eq!(sessions.len(), 1);
+	let (tier, row) = &sessions[0];
+	assert_eq!(tier, &Tier::default());
+	assert_eq!(
+		(row.sessions_started, row.sessions_ended, row.requests),
+		(count, count, count)
+	);
+	assert_eq!((row.sent_bytes, row.received_bytes), (7 * count, 11 * count));
+	assert_eq!((row.wire_tx, row.wire_rx), (3 * count, 4 * count));
+	assert_eq!((row.routes.changed, row.routes.rewritten), (count, 2 * count));
+	assert_eq!(snap.control()[0].2.tx, 5 * count);
+	let traffic = &snap.traffic[&Tier::default()][Role::Publisher.idx()];
+	assert_eq!((traffic.broadcasts_started, traffic.broadcasts_ended), (count, count));
+	assert_eq!(traffic.subscriptions_started, 2 * count);
+	assert!(registry.outcomes(Path::empty()).is_none());
+	let full = test_stats();
+	drop(full.tier(Tier::default()).session(SessionInfo::new(Path::empty())));
+	let mut report = drain(&full);
+	assert!(!report.sessions.is_empty());
+	registry.report(&mut report, Instant::now());
+	assert!(report.sessions.is_empty() && report.traffic.is_empty());
 }

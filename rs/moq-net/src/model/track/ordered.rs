@@ -9,14 +9,11 @@ use super::*;
 ///
 /// # Age and skipping
 ///
-/// A live join's `max` applies as this cursor reads, exactly as it does on the
-/// arrival cursor: a group is skipped once its *reach*, where its immediate successor
-/// begins, is that far behind the newest frame on the track. Nothing weaker convicts it,
-/// because the reach is the only proof that *every* frame it could still hold is past the
-/// budget: a group's own timestamps say where it starts presenting, not where it stops,
-/// and an unstamped successor leaves it unbounded and therefore kept. A backlog inside
-/// the budget is still delivered whole, as a burst in order, which is what a decoder
-/// reading a gap-free key needs.
+/// A live join applies the same [budget](Start::Live) as the arrival cursor.
+/// The wall clock starts at the next arrival. Media time measures from a whole
+/// group's end or the lowest known timestamp in any higher group, even across holes.
+/// A backlog inside the budget is still delivered whole, in order.
+///
 ///
 /// The same budget follows a group already handed out: once newer content pulls that far
 /// ahead, a read still waiting on it ends with `Error::Stream(StreamError::Old)` and the cursor moves on.
@@ -293,7 +290,11 @@ impl Ordered {
 			self.started = true;
 			self.find_gap(true, waiter);
 		}
-		let read = self.read(waiter);
+		let mut scan = Scan::next(true);
+		let read = self.read(&mut scan, waiter);
+		if matches!(scan, Scan::Yielded) {
+			return Poll::Pending;
+		}
 		// After the read, which judged what it walked past: a group it handed out leaves only
 		// what that queued, and anything else judges the live edge for the gaps it parks on.
 		self.find_gap(!matches!(read, Poll::Ready(Ok(Some(_)))), waiter);
@@ -352,7 +353,7 @@ impl Ordered {
 	}
 
 	/// The next group in key order: the one held behind a gap, if the ranges still cover it.
-	pub(super) fn read(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<group::Consumer>>> {
+	pub(super) fn read(&mut self, scan: &mut Scan, waiter: &kio::Waiter) -> Poll<Result<Option<group::Consumer>>> {
 		if let Some(group) = self.held.take() {
 			let key = group.start;
 			// One step: the cursor runs first, refusing every group past this one, then the group
@@ -363,10 +364,11 @@ impl Ordered {
 			let mut failed = None;
 			if !self.inner.is_closed() {
 				let _ = group.poll_closed(waiter);
-				match self
-					.inner
-					.poll_group_in(true, Pick::Next, |_, lower| lower.key() < key, waiter)
-				{
+				match self.inner.poll_group_in(scan, |_, lower| lower.key() < key, waiter) {
+					Poll::Pending if matches!(scan, Scan::Yielded) => {
+						self.held = Some(group);
+						return Poll::Pending;
+					}
 					Poll::Pending | Poll::Ready(Ok(None)) => {}
 					Poll::Ready(Ok(Some(lower))) => {
 						self.held = Some(group);
@@ -401,7 +403,7 @@ impl Ordered {
 				return Poll::Ready(Err(err));
 			}
 		}
-		let read = self.inner.poll_next_group(waiter);
+		let read = self.inner.poll_group_in(scan, |_, _| true, waiter);
 		if let Poll::Ready(Ok(Some(group))) = &read {
 			// Handed out, so no later cut or drop of it is a gap.
 			self.inner.settle(group.start);

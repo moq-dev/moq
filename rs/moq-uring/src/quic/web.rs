@@ -27,7 +27,7 @@ use web_transport_proto as proto;
 /// The HTTP/3 ALPN used by WebTransport.
 pub const ALPN: &str = "h3";
 
-use super::{Connection, VarInt, recv as driver_recv, send as driver_send};
+use super::{Connecting, Connection, VarInt, recv as driver_recv, send as driver_send};
 
 /// Incoming WebTransport streams and their errors.
 pub mod recv;
@@ -143,11 +143,17 @@ impl Request {
 	/// future, which closes the connection with an HTTP/3 error, even if it
 	/// was never polled.
 	pub fn accept(conn: Connection) -> impl Future<Output = Result<Self, Error>> {
+		Self::accept_connecting(Connecting(conn))
+	}
+
+	/// Send SETTINGS as soon as ALPN is known, then wait for TLS before
+	/// reading the peer's HTTP/3 streams. Cancellation closes the connection.
+	pub fn accept_connecting(conn: Connecting) -> impl Future<Output = Result<Self, Error>> {
 		// The endpoint and driver retain this connection after the future is
 		// dropped. Own its close before returning, not at the first poll, so a
 		// deadline that has already passed cannot drop the future unguarded.
 		// The returned Request takes over that duty once the handshake succeeds.
-		let mut guard = Guard::new(conn.clone());
+		let mut guard = Guard::new(conn.0.clone());
 		async move {
 			match Self::handshake(conn).await {
 				Ok(request) => {
@@ -162,14 +168,15 @@ impl Request {
 		}
 	}
 
-	async fn handshake(conn: Connection) -> Result<Self, Error> {
+	async fn handshake(conn: Connecting) -> Result<Self, Error> {
 		// Our control stream: the SETTINGS advertising WebTransport support.
-		let mut control = conn.open_uni(Default::default()).await?;
+		let mut control = conn.0.open_uni(Default::default()).await?;
 		let mut settings = proto::Settings::default();
 		settings.enable_webtransport(1);
 		let mut buf = Vec::new();
 		settings.encode(&mut buf);
 		write_all(&mut control, &buf).await?;
+		let conn = conn.establish().await?;
 
 		// The peer's control stream carries its SETTINGS, but its QPACK
 		// streams race it, and an eager client's WebTransport streams can

@@ -43,15 +43,15 @@ use windows::Win32::Media::MediaFoundation::{
 	MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
 	MF_TRANSFORM_ASYNC_UNLOCK, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
 	MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_0_255, MFNominalRange_16_235,
-	MFSampleExtension_Discontinuity, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-	MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-	MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-	MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
-	MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoPrimaries_BT2020,
-	MFVideoPrimaries_EBU3213, MFVideoPrimaries_SMPTE170M, MFVideoTransFunc_709, MFVideoTransFunc_2084,
-	MFVideoTransFunc_HLG, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709, MFVideoTransferMatrix_BT2020_10,
-	eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_High,
-	eAVEncH265VProfile_Main_420_8,
+	MFSampleExtension_Discontinuity, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_HARDWARE,
+	MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+	MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER,
+	MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnum2, MFVideoFormat_H264,
+	MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
+	MFVideoPrimaries_BT2020, MFVideoPrimaries_EBU3213, MFVideoPrimaries_SMPTE170M, MFVideoTransFunc_709,
+	MFVideoTransFunc_2084, MFVideoTransFunc_HLG, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
+	MFVideoTransferMatrix_BT2020_10, eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR,
+	eAVEncH264VProfile_High, eAVEncH265VProfile_Main_420_8,
 };
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_I4, VT_UI4, VariantClear};
 use windows::core::{GUID, Interface};
@@ -60,7 +60,7 @@ use super::super::encoder::{Applied, Codec, Config, FrameDrops, Qp};
 use super::{Backend, Encoded, keyframe_annexb};
 use crate::color::{Matrix, Primaries, Range, Transfer};
 use crate::frame::{Surface, interleave_uv};
-use crate::mf::{ComGuard, Locked, memory_buffer, mf_err, pack_2x32};
+use crate::mf::{ComGuard, Locked, create_attributes, memory_buffer, mf_err, pack_2x32};
 use crate::{Color, Error, Frame};
 
 pub(crate) const NAME: &str = "mediafoundation";
@@ -162,7 +162,7 @@ impl MediaFoundation {
 		}
 		let format = OutputFormat::for_codec(config.codec);
 		let com = ComGuard::new()?;
-		let transform = enumerate_encoder(format.subtype)?;
+		let transform = enumerate_encoder(format.subtype, config.adapter_luid)?;
 
 		// Unlock the async interface before any other use (hardware MFTs are async).
 		let attrs = unsafe { transform.GetAttributes().map_err(|e| mf_err("MFT GetAttributes", e))? };
@@ -1072,8 +1072,8 @@ fn buffer_bytes(bitrate: u32, framerate: crate::FrameRate) -> u32 {
 	bytes.clamp(1, u64::from(u32::MAX)) as u32
 }
 
-/// Pick the first hardware encoder MFT (NV12 in, `subtype` out).
-fn enumerate_encoder(subtype: GUID) -> Result<IMFTransform, Error> {
+/// Pick a hardware encoder MFT (NV12 in, `subtype` out) on the export adapter, if any.
+fn enumerate_encoder(subtype: GUID, adapter_luid: Option<u64>) -> Result<IMFTransform, Error> {
 	let input = MFT_REGISTER_TYPE_INFO {
 		guidMajorType: MFMediaType_Video,
 		guidSubtype: MFVideoFormat_NV12,
@@ -1083,38 +1083,54 @@ fn enumerate_encoder(subtype: GUID) -> Result<IMFTransform, Error> {
 		guidSubtype: subtype,
 	};
 
+	let attributes = if let Some(luid) = adapter_luid {
+		let attrs = create_attributes(1)?;
+		// MFTEnum2 ignores a UINT64 here. It expects a LUID blob, LowPart first.
+		// SAFETY: SetBlob copies the eight bytes before the temporary expires.
+		unsafe { attrs.SetBlob(&MFT_ENUM_ADAPTER_LUID, &luid.to_le_bytes()) }
+			.map_err(|e| mf_err("set encoder adapter LUID", e))?;
+		Some(attrs)
+	} else {
+		None
+	};
+	let adapter = || adapter_luid.map_or_else(String::new, |luid| format!(" on adapter LUID {luid:#018x}"));
 	let mut activates: *mut Option<windows::Win32::Media::MediaFoundation::IMFActivate> = ptr::null_mut();
 	let mut count: u32 = 0;
+	// SAFETY: the filters live through enumeration and both outputs are writable.
 	unsafe {
-		MFTEnumEx(
+		MFTEnum2(
 			MFT_CATEGORY_VIDEO_ENCODER,
 			MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
 			Some(&input),
 			Some(&output),
+			attributes.as_ref(),
 			&mut activates,
 			&mut count,
 		)
-		.map_err(|e| mf_err("MFTEnumEx", e))?;
+		.map_err(|e| mf_err(&format!("MFTEnum2{}", adapter()), e))?;
 	}
 	if count == 0 {
-		return Err(Error::codec(anyhow::anyhow!("no hardware encoder found")));
+		return Err(Error::codec(anyhow::anyhow!("no hardware encoder found{}", adapter())));
 	}
 
+	// SAFETY: MFTEnum2 returned count owned activation pointers. Take all of
+	// them, including those after the first success, before freeing the array.
 	let entries = unsafe { std::slice::from_raw_parts_mut(activates, count as usize) };
-	let mut transform: Option<IMFTransform> = None;
-	for slot in entries.iter_mut() {
-		let Some(activate) = slot.take() else { continue };
-		if transform.is_none()
-			&& let Ok(mft) = unsafe { activate.ActivateObject::<IMFTransform>() }
-		{
-			transform = Some(mft);
+	let mut transform = None;
+	for activate in entries.iter_mut().filter_map(Option::take) {
+		if transform.as_ref().is_none_or(Result::is_err) {
+			// SAFETY: the activation object is live and COM is initialized at open.
+			transform = Some(unsafe { activate.ActivateObject::<IMFTransform>() });
 		}
 	}
+	// SAFETY: all COM references have been released from this task-allocated array.
 	unsafe {
 		windows::Win32::System::Com::CoTaskMemFree(Some(activates as *const std::ffi::c_void));
 	}
 
-	transform.ok_or_else(|| Error::codec(anyhow::anyhow!("failed to activate encoder MFT")))
+	transform
+		.ok_or_else(|| Error::codec(anyhow::anyhow!("no encoder activation object{}", adapter())))?
+		.map_err(|e| mf_err(&format!("activate encoder MFT{}", adapter()), e))
 }
 
 /// The Media Foundation output type for a codec: the format subtype enumerated
@@ -1196,227 +1212,4 @@ fn variant_bool(value: bool) -> VARIANT {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::super::test_util::{Scene, spend};
-	use super::*;
-
-	/// How the first hardware MFT for `codec` settles `qp`, or `None` without
-	/// one. Panics if the MFT refuses `qp`, so a refusal fails the test rather
-	/// than skipping it.
-	fn advertised(codec: Codec, qp: Qp) -> Option<Rate> {
-		let _com = ComGuard::new().ok()?;
-		let transform = enumerate_encoder(OutputFormat::for_codec(codec).subtype).ok()?;
-		let codec_api = transform.cast::<ICodecAPI>().ok()?;
-		Some(Rate::probe(&codec_api, qp).expect("the MFT refused the QP bounds"))
-	}
-
-	/// A still, detailed picture's periodic keyframe is held to a few frames of
-	/// the cap, which an NVIDIA RTX 500's MFT meets with a quantizer so coarse
-	/// the picture blurs (11 KB at 13 dB PSNR, against 37 dB for the frames
-	/// before it). A ceiling keeps it sharp by spending past the cap instead:
-	/// QP 34 took it to 89 KB there, and an RTX 5060 Ti's from 34 KB to 95 KB.
-	/// Skips without a hardware MFT, or one without a ceiling.
-	#[test]
-	fn a_qp_ceiling_keeps_a_still_keyframe_sharp() {
-		use super::super::test_util::still_keyframe;
-
-		let at = |qp| Config {
-			backend: crate::encode::Backend::Named(NAME.into()),
-			qp,
-			..Config::new(640, 360, crate::FrameRate::new(30, 1).unwrap())
-		};
-		let Some((held, _)) = still_keyframe(&at(Qp::default())) else {
-			eprintln!("skipping: no hardware H.264 MFT");
-			return;
-		};
-		let ceiling = Qp::default().with_max(34);
-		let rate = advertised(Codec::H264, ceiling).expect("an MFT encoded, so one enumerates");
-		if rate.ceiling != Ceiling::Set(34) {
-			eprintln!("skipping: the MFT has no quantizer ceiling ({rate})");
-			return;
-		}
-		let (sharp, _) = still_keyframe(&at(ceiling)).unwrap();
-		eprintln!("second keyframe: {held} bytes without a ceiling, {sharp} with QP 34");
-		assert!(
-			sharp > 2 * held,
-			"the ceiling did not sharpen the keyframe: {held} -> {sharp}"
-		);
-	}
-
-	/// The floor still holds a calm scene under a generous cap when a ceiling
-	/// is set too. Skips without a hardware MFT, or one without a floor; on one
-	/// without a ceiling it checks the floor alone.
-	#[test]
-	fn the_qp_floor_holds_under_a_ceiling() {
-		for codec in [Codec::H264, Codec::H265] {
-			let Some(rate) = advertised(codec, Qp::default()) else {
-				eprintln!("skipping: no hardware {codec:?} MFT");
-				continue;
-			};
-			if rate.floor.is_none() {
-				eprintln!("skipping: the {codec:?} MFT has no quantizer floor ({rate})");
-				continue;
-			}
-			let at = |qp| Config {
-				backend: crate::encode::Backend::Named(NAME.into()),
-				bitrate: Some(moq_net::bandwidth::Rate::from_bps(8_000_000)),
-				codec,
-				join: std::time::Duration::from_secs(10),
-				qp,
-				..Config::new(640, 360, crate::FrameRate::new(30, 1).unwrap())
-			};
-			let floored = spend(&at(Qp::default().with_min(36).with_max(40)), Scene::Calm, None).unwrap();
-			let unfloored = spend(&at(Qp::default().with_min(10).with_max(40)), Scene::Calm, None).unwrap();
-			assert!(
-				unfloored.mean > floored.mean * 3 / 2,
-				"{codec:?}: a floor of 36 {floored:?} against 10 {unfloored:?}"
-			);
-		}
-	}
-
-	/// `Auto` encodes 64x48, falling back past an MFT that refuses it (NVIDIA's
-	/// does), which takes the MFT refusing it at open.
-	#[cfg(feature = "openh264")]
-	#[test]
-	fn auto_encodes_a_refused_size() {
-		let size = crate::Size::new(64, 48);
-		let config = Config::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap());
-		let mut encoder = crate::encode::Encoder::new(&config).unwrap();
-		let surface = crate::Surface::rgba(&vec![0x80; size.pixels() as usize * 4], size).unwrap();
-		let frame = Frame::new(Timestamp::from_micros(0).unwrap(), surface);
-		let mut encoded = encoder.encode_all(&frame).unwrap();
-		encoded.extend(encoder.flush_all().unwrap());
-		assert!(!encoded.is_empty());
-		let named = Config {
-			backend: crate::encode::Backend::Named(NAME.into()),
-			..config
-		};
-		if crate::encode::Encoder::new(&named).is_err() {
-			assert_ne!(encoder.name(), NAME, "Auto chose an MFT that refused the size");
-		}
-	}
-
-	/// A cut before the first frame reaches the MFT, which `open` already
-	/// configured, and the first frame still encodes. Skips without a hardware
-	/// MFT.
-	#[test]
-	fn cut_before_the_first_frame() {
-		let mut config = Config::new(640, 360, crate::FrameRate::new(30, 1).unwrap());
-		config.backend = crate::encode::Backend::Named(NAME.into());
-		let Ok(mut encoder) = crate::encode::Encoder::new(&config) else {
-			eprintln!("skipping: no hardware H.264 MFT");
-			return;
-		};
-		let halved = encoder.bitrate().scaled(0.5);
-		encoder.set_bitrate(halved).unwrap();
-		assert_eq!(encoder.bitrate(), halved);
-		let size = crate::Size::new(640, 360);
-		let surface = crate::Surface::rgba(&vec![0x80; size.pixels() as usize * 4], size).unwrap();
-		let mut encoded = encoder
-			.encode_all(&Frame::new(Timestamp::from_micros(0).unwrap(), surface))
-			.unwrap();
-		encoded.extend(encoder.flush_all().unwrap());
-		assert!(!encoded.is_empty());
-	}
-
-	/// Reports how many encode calls hand out their own frame's access unit,
-	/// which is every one on an MFT that does not hold frames, and checks that
-	/// no call after the first waits for its output anywhere near a frame
-	/// interval, 500 ms at 2 fps. The first call configures the MFT, so it is
-	/// left out. Skips without a hardware MFT.
-	#[test]
-	fn output_leaves_with_its_frame() {
-		for fps in [2, 20, 60] {
-			let mut config = Config::new(640, 360, crate::FrameRate::new(fps, 1).unwrap());
-			config.backend = crate::encode::Backend::Named(NAME.into());
-			let Ok(mut encoder) = crate::encode::Encoder::new(&config) else {
-				eprintln!("skipping: no hardware H.264 MFT");
-				return;
-			};
-			let size = crate::Size::new(640, 360);
-			let (mut own, mut slowest) = (0, std::time::Duration::ZERO);
-			const FRAMES: u32 = 30;
-			for index in 0..FRAMES {
-				let shade = (index * 8) as u8;
-				let surface = crate::Surface::rgba(&vec![shade; 640 * 360 * 4], size).unwrap();
-				let timestamp = Timestamp::from_micros(u64::from(index) * 1_000_000 / u64::from(fps)).unwrap();
-				let start = kio::clock::Instant::now();
-				encoder.encode(&Frame::new(timestamp, surface)).unwrap();
-				if index > 0 {
-					slowest = slowest.max(start.elapsed());
-				}
-				while let Some(unit) = encoder.receive().unwrap() {
-					own += u32::from(unit.timestamp == timestamp);
-				}
-			}
-			eprintln!("{fps} fps: {own} of {FRAMES} frames out in their own call, slowest call {slowest:?}");
-			assert!(
-				slowest < std::time::Duration::from_millis(100),
-				"{fps} fps: an encode call blocked for {slowest:?}"
-			);
-		}
-	}
-
-	/// A calm scene spends well under a generous cap, held there by the
-	/// quantizer floor; a busy one, and a still one turning busy, are held to
-	/// the cap plus the buffer, and to a lower cap once `set_bitrate` moves it.
-	/// An MFT keeping its own buffer is allowed a second of it. One opening
-	/// keyframe, so the seconds measured are rate control's alone. Skips without
-	/// a hardware MFT, which GitHub's Windows runners lack.
-	#[test]
-	fn quality_under_a_cap() {
-		for codec in [Codec::H264, Codec::H265] {
-			let Some(rate) = advertised(codec, Qp::default()) else {
-				eprintln!("skipping: no hardware {codec:?} MFT");
-				continue;
-			};
-			eprintln!("{codec:?}: {rate}");
-			let mut config = Config::new(640, 360, crate::FrameRate::new(30, 1).unwrap());
-			config.backend = crate::encode::Backend::Named(NAME.into());
-			config.codec = codec;
-			config.join = std::time::Duration::from_secs(10);
-			let at = |bps: u64| Config {
-				bitrate: Some(moq_net::bandwidth::Rate::from_bps(bps)),
-				..config.clone()
-			};
-			let ceiling = |cap: u64| match rate.buffer {
-				true => cap + cap * u64::from(BUFFER_FRAMES) / 30,
-				false => 2 * cap,
-			};
-
-			let calm = spend(&at(8_000_000), Scene::Calm, None).unwrap();
-			eprintln!("{codec:?} calm under 8 Mbit/s: {calm:?}");
-			if rate.floor.is_some() {
-				assert!(
-					calm.mean < 8_000_000 / 3,
-					"{codec:?}: a calm scene filled the cap: {calm:?}"
-				);
-			}
-
-			let busy = spend(&at(2_000_000), Scene::Busy, None).unwrap();
-			eprintln!("{codec:?} busy under 2 Mbit/s: {busy:?}");
-			assert!(
-				busy.mean > 1_000_000,
-				"{codec:?}: a busy scene fell short of the cap: {busy:?}"
-			);
-			assert!(
-				busy.peak <= ceiling(2_000_000),
-				"{codec:?}: a busy scene broke the cap: {busy:?}"
-			);
-
-			let waking = spend(&at(2_000_000), Scene::Waking, None).unwrap();
-			eprintln!("{codec:?} still turning busy under 2 Mbit/s: {waking:?}");
-			assert!(
-				waking.peak <= ceiling(2_000_000),
-				"{codec:?}: a still scene turning busy broke the cap: {waking:?}"
-			);
-
-			let moved = spend(&at(2_000_000), Scene::Busy, Some(1_000_000)).unwrap();
-			eprintln!("{codec:?} busy, cap moved to 1 Mbit/s: {moved:?}");
-			assert!(
-				moved.peak <= ceiling(1_000_000),
-				"{codec:?}: the cap did not follow set_bitrate: {moved:?}"
-			);
-		}
-	}
-}
+mod tests;

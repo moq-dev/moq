@@ -13,7 +13,7 @@ use axum::routing::get;
 use bytes::Bytes;
 
 use super::{Server, Unserved, Visit};
-use crate::export::{Broadcaster, Kind, Rendition, Resource, Route, segments};
+use crate::export::{Broadcaster, Kind, Rendition, Resource, Route, Sources, segments};
 
 const M3U8: &str = "application/vnd.apple.mpegurl";
 const MPD: &str = "application/dash+xml";
@@ -71,6 +71,11 @@ impl Server {
 	/// [`router`](Self::router), for an embedder that parses and authorizes the request
 	/// itself.
 	///
+	/// Every 200 OK response carries [`Sources`] in its extensions. Share a cache entry only
+	/// when [`Sources::is_shareable`] and after authorizing the route and each source. Match
+	/// the query too on playlists and manifests, since child URLs carry it. A filtered master or
+	/// DASH manifest lists only visible sources, so never reuse it for a viewer with broader grants.
+	///
 	/// A refusal answers `no-store` with a short plain-text reason. Init and segment bytes
 	/// answer `public` for the playlist window; an embedder whose cache keys differ restamps
 	/// `Cache-Control`.
@@ -111,11 +116,11 @@ async fn master_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response {
 	// A master listing no variant is unplayable: wait for one that can start, else answer
 	// unavailable.
 	let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.advertised()).await;
-	let (video, audio) = broadcaster.variants(query);
+	let (video, audio, sources) = broadcaster.variants(query);
 	if video.is_empty() && audio.is_empty() {
 		return refused(StatusCode::NOT_FOUND, NO_RENDITIONS);
 	}
-	m3u8(crate::export::master::render(&video, &audio))
+	m3u8((crate::export::master::render_live(&video, &audio), sources))
 }
 
 async fn manifest(server: &Server, broadcast: &str, query: Option<&str>, live: bool) -> Response {
@@ -138,7 +143,7 @@ async fn manifest_of(broadcaster: &Broadcaster, query: Option<&str>) -> Response
 	// A player keeps the adaptation sets of the first manifest it loads, so wait for one video
 	// init rather than every init: a stuck rendition never holds a sibling that can play.
 	let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.video_init()).await;
-	match broadcaster.manifest(query) {
+	match broadcaster.manifest_with_sources(query) {
 		Ok(Some(manifest)) => mpd(manifest),
 		Ok(None) => refused(StatusCode::NOT_FOUND, NO_RENDITIONS),
 		Err(err) => server_error(err),
@@ -161,14 +166,14 @@ async fn media_of(rendition: &Arc<Rendition>, query: Option<&str>) -> Response {
 		// first segment can take longer than `READY_TIMEOUT`, and a 404 then would tell the player
 		// the rendition is missing while it is still starting. The wait ends with the client's
 		// connection, which drops the demand with it.
-		let response = match rendition.playlist(query).await {
+		let response = match rendition.playlist_with_sources(query).await {
 			Ok(Some(playlist)) => m3u8(playlist),
 			Ok(None) => refused(StatusCode::NOT_FOUND, NOT_PLAYABLE),
 			Err(err) => server_error(err),
 		};
 		return demanded(response, demand);
 	}
-	match kio::clock::timeout(READY_TIMEOUT, rendition.playlist(query)).await {
+	match kio::clock::timeout(READY_TIMEOUT, rendition.playlist_with_sources(query)).await {
 		Ok(Ok(Some(playlist))) => m3u8(playlist),
 		Ok(Ok(None)) | Err(_) => refused(StatusCode::NOT_FOUND, NOT_PLAYABLE),
 		Ok(Err(err)) => server_error(err),
@@ -182,7 +187,11 @@ async fn init(server: &Server, at: At<'_>, hash: &str) -> Response {
 		Err(refusal) => return refusal.response(),
 	};
 	let demand = rendition.demand();
-	let response = media_result(rendition.init(hash).await, server, "init segment not available");
+	let response = media_result(
+		rendition.init_with_sources(hash).await,
+		server,
+		"init segment not available",
+	);
 	let response = visit.answer(response);
 	if rendition.is_lazy() {
 		demanded(response, demand)
@@ -202,7 +211,7 @@ async fn segment(server: &Server, at: At<'_>, id: &segments::Id) -> Response {
 	// moment rather than answering a spurious 404.
 	let _ = kio::clock::timeout(READY_TIMEOUT, rendition.indexed(id)).await;
 	let response = visit.answer(media_result(
-		rendition.segment(id).await,
+		rendition.segment_with_sources(id).await,
 		server,
 		"segment not available",
 	));
@@ -297,36 +306,45 @@ async fn rendition_for(server: &Server, at: At<'_>) -> Result<(Visit, Arc<Rendit
 	let rendition = match &at.route.include {
 		// Resolve a cold edge's include before looking up its rendition. This
 		// bounds discovery only; the requested rendition's first encode waits below.
-		Some(include) => kio::clock::timeout(READY_TIMEOUT, broadcaster.include(include, at.kind, at.rendition))
-			.await
-			.unwrap_or(Ok(None))
-			.map_err(Refusal::Failed)?,
+		Some(include) => {
+			match kio::clock::timeout(READY_TIMEOUT, broadcaster.include(include, at.kind, at.rendition)).await {
+				Ok(Ok(crate::export::include::Lookup::Found(rendition))) => rendition,
+				Ok(Ok(crate::export::include::Lookup::Ended)) => return Err(Refusal::Ended),
+				Ok(Ok(crate::export::include::Lookup::Unknown)) | Err(_) => return Err(Refusal::Unknown),
+				Ok(Err(err)) => return Err(Refusal::Failed(err)),
+			}
+		}
 		None => {
 			let _ = kio::clock::timeout(READY_TIMEOUT, broadcaster.ready()).await;
-			broadcaster.rendition(at.kind, at.rendition)
+			broadcaster.rendition(at.kind, at.rendition).ok_or(Refusal::Unknown)?
 		}
 	};
-	let rendition = rendition.ok_or(Refusal::Unknown)?;
 	Ok((visit, rendition))
 }
 
-fn m3u8(body: String) -> Response {
+fn m3u8((body, sources): (String, Sources)) -> Response {
 	// Playlists mutate as the live edge advances, so they must not be cached.
 	(
+		axum::Extension(sources),
 		[(header::CONTENT_TYPE, M3U8), (header::CACHE_CONTROL, "no-cache")],
 		body,
 	)
 		.into_response()
 }
 
-fn mpd(body: String) -> Response {
+fn mpd((body, sources): (String, Sources)) -> Response {
 	// Like the playlists: the manifest mutates as the live edge advances.
-	([(header::CONTENT_TYPE, MPD), (header::CACHE_CONTROL, "no-cache")], body).into_response()
+	(
+		axum::Extension(sources),
+		[(header::CONTENT_TYPE, MPD), (header::CACHE_CONTROL, "no-cache")],
+		body,
+	)
+		.into_response()
 }
 
-fn media_result(result: crate::Result<Option<Bytes>>, server: &Server, missing: &'static str) -> Response {
+fn media_result(result: crate::Result<Option<(Bytes, Sources)>>, server: &Server, missing: &'static str) -> Response {
 	match result {
-		Ok(Some(bytes)) => media_bytes(bytes, server),
+		Ok(Some((bytes, sources))) => (axum::Extension(sources), media_bytes(bytes, server)).into_response(),
 		Ok(None) => refused(StatusCode::NOT_FOUND, missing),
 		Err(err) => server_error(err),
 	}
@@ -374,6 +392,8 @@ fn server_error(err: crate::Error) -> Response {
 
 #[cfg(test)]
 mod tests {
+	mod cold_master;
+
 	use super::*;
 
 	/// A millisecond track: the frames written here carry timestamps. It sets no publisher max
@@ -891,6 +911,11 @@ mod tests {
 		broadcaster.set_generation(Some("run-1")).unwrap();
 
 		let response = oneshot(app.clone(), &format!("/live/@{AT}/video/video0/media.m3u8")).await;
+		let expected = crate::export::Source {
+			path: moq_net::Path::from_static("live"),
+			identity: Some(RUN.parse().unwrap()),
+		};
+		assert!(response.extensions().get::<Sources>().unwrap().iter().eq([&expected]));
 		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
 		let playlist = String::from_utf8(body.to_vec()).unwrap();
 		assert!(playlist.contains("\nseg/run-1.523b5cf0.0.m4s\n"), "{playlist}");
@@ -901,10 +926,19 @@ mod tests {
 			.strip_suffix('"')
 			.unwrap();
 
-		assert_eq!(
-			status(&app, &format!("/live/@{AT}/video/video0/{init}")).await,
-			StatusCode::OK
-		);
+		for uri in [
+			"/live/master.m3u8".to_string(),
+			"/live/manifest.mpd".to_string(),
+			format!("/live/@{AT}/video/video0/{init}"),
+			format!("/live/@{AT}/video/video0/seg/run-1.523b5cf0.0.m4s"),
+		] {
+			let response = oneshot(app.clone(), &uri).await;
+			assert_eq!(response.status(), StatusCode::OK, "{uri}");
+			assert!(
+				response.extensions().get::<Sources>().unwrap().iter().eq([&expected]),
+				"{uri}"
+			);
+		}
 		assert_eq!(
 			status(&app, &format!("/live/@{AT}/video/video0/init.mp4")).await,
 			StatusCode::NOT_FOUND
@@ -914,10 +948,6 @@ mod tests {
 			StatusCode::NOT_FOUND
 		);
 
-		assert_eq!(
-			status(&app, &format!("/live/@{AT}/video/video0/seg/run-1.523b5cf0.0.m4s")).await,
-			StatusCode::OK
-		);
 		assert_eq!(
 			status(&app, &format!("/live/@{AT}/video/video0/seg/run-1.523b5cf0.t0.m4s")).await,
 			StatusCode::OK
@@ -1002,6 +1032,13 @@ mod tests {
 		}
 		let master = oneshot(app.clone(), "/room/live/master.m3u8").await;
 		assert_eq!(master.status(), StatusCode::OK);
+		let manifest = oneshot(app.clone(), "/room/live/manifest.mpd").await;
+		assert_eq!(manifest.status(), StatusCode::OK);
+		for response in [&master, &manifest] {
+			let sources = response.extensions().get::<Sources>().unwrap();
+			let paths: Vec<_> = sources.iter().map(|s| s.path.as_str()).collect();
+			assert_eq!(paths, ["room/live", "room/source"]);
+		}
 		let master = axum::body::to_bytes(master.into_body(), usize::MAX).await.unwrap();
 		let master = String::from_utf8(master.to_vec()).unwrap();
 		assert!(master.contains("video/video0/"));

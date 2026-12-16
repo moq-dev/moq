@@ -117,14 +117,13 @@ pub trait Controller: Send + Sync {
     ) {
     }
 
-    /// Whether the controller is in Startup (or slow start), still discovering the path's
-    /// bandwidth and RTT
+    /// Whether the controller currently needs dense acknowledgements, for example during
+    /// initial window growth.
     ///
-    /// A controller may return there later, as BBR3 does after a spurious-loss undo or ProbeRTT.
-    /// Defaults to `false` for a controller with no such phase. While this is `true`, kuic
-    /// defers its first adaptive ACK frequency request. Later requests follow the window
-    /// even if the controller returns to Startup or the connection changes paths.
-    fn in_startup(&self) -> bool {
+    /// Transports use this to keep the default dense feedback before their first
+    /// ACK-frequency reduction. Returning `true` again afterward does not undo that
+    /// reduction. Later updates follow [`Controller::window`].
+    fn needs_dense_acks(&self) -> bool {
         false
     }
 
@@ -398,7 +397,7 @@ const BASE_DATAGRAM_SIZE: u64 = 1200;
 
 /// Sends a packet through a controller that keeps no use for [`Delivery`], as the tests of
 /// controllers other than BBR3 do.
-#[cfg(test)]
+#[cfg(all(test, feature = "lab"))]
 pub(crate) trait StampSent: Controller {
     /// [`Controller::on_sent`] with an empty stamp, returned with whatever the controller wrote.
     fn stamp_sent(&mut self, sent: Sent) -> Packet {
@@ -408,7 +407,7 @@ pub(crate) trait StampSent: Controller {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "lab"))]
 impl<T: Controller + ?Sized> StampSent for T {}
 
 #[cfg(test)]

@@ -6,6 +6,12 @@ name: moq.sh
 # the newest moq-cli. `just check` covers the worker's dry-run bundle.
 
 on:
+  workflow_call:
+    inputs:
+      dry-run:
+        description: Test the installer without deploying
+        type: boolean
+        required: true
   push:
     branches: [release]
     paths:
@@ -19,7 +25,7 @@ permissions:
 # Deploys share one group, so a queued deploy replaces an older pending one;
 # each resolves the newest release itself.
 concurrency:
-  group: moq-sh-deploy
+  group: ${{ inputs.dry-run && 'moq-sh-test' || 'moq-sh-deploy' }}
   cancel-in-progress: false
 
 jobs:
@@ -51,7 +57,7 @@ jobs:
   deploy:
     name: Deploy
     needs: test
-    if: github.repository_owner == 'moq-dev' && github.ref == 'refs/heads/release'
+    if: inputs.dry-run != true && github.repository_owner == 'moq-dev' && github.ref == 'refs/heads/release'
     runs-on: ubuntu-latest
     # Write credentials live in the `publish` Environment, which only protected
     # refs can deploy to.

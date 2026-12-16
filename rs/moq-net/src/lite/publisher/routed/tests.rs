@@ -656,16 +656,30 @@ fn run(case: &Case) -> Result<(), TestCaseError> {
 	for (id, asked) in &sim.prefixes {
 		prop_assert!(sim.synced.contains(id), "no SYNCED for {:?} once drained", asked.path);
 	}
-	rederived(&sim.answer)
+	// Quiet changes have not reached the answer yet. Rebuild from the last
+	// grant the simulation saw it queue, independently of its region indexes.
+	let effective = sim
+		.grants
+		.last()
+		.unwrap()
+		.1
+		.map_or_else(Prefixes::all, |i| prefixes(GRANTS[i]));
+	rederived(&sim.answer, effective)
 }
 
 /// Once everything is out, the answer stands where re-deriving every prefix's reads and every
 /// claim from scratch leaves it, so a grant change that visits only what it reaches missed none.
-fn rederived(answer: &Answer) -> Result<(), TestCaseError> {
+fn rederived(answer: &Answer, expected: Prefixes) -> Result<(), TestCaseError> {
+	let regions: BTreeSet<_> = expected
+		.iter()
+		.filter_map(|prefix| answer.origin.root().join(&Path::new(prefix.as_str()).ok()?).ok())
+		.collect();
+	prop_assert_eq!(&answer.regions, &regions);
+	prop_assert_eq!(answer.shown.prefixes(), expected.intersect(&answer.origin.allowed()));
 	let mut reads = BTreeSet::new();
 	for prefix in answer.prefixes.values() {
 		let wanted = (prefix.path.as_ref())
-			.map(|path| answer.narrow(answer.regions.as_ref(), path))
+			.map(|path| answer.narrow(&regions, path))
 			.unwrap_or_default();
 		prop_assert_eq!(&prefix.reads, &wanted, "the reads of {:?}", prefix.path);
 		reads.extend(wanted);
@@ -1049,7 +1063,7 @@ fn withdrawn_routed_claims_give_back_their_room() {
 		local: false,
 		view_local: false,
 		role: crate::route::relay::Role::Routing(crate::route::NodeName {
-			relay: 7,
+			relay: crate::NodeId::new(7).unwrap(),
 			marked: false,
 		}),
 	};
@@ -1090,4 +1104,31 @@ fn a_backed_up_peer_still_edits_one_request_at_a_time() {
 	// The churn started and went while unsent, so none of it reaches the peer.
 	assert_eq!(events(&mut peer, &msgs), ["SYNCED 0", "a/kept"], "{msgs:?}");
 	answer.request(false, Vec::new(), vec![(path("b"), false)]).unwrap();
+}
+
+#[test]
+fn superseded_grants_neither_sync_early_nor_restart_surviving_claims() {
+	let origin = Hop::new(1).unwrap().produce();
+	let _claims: Vec<_> = (0..80)
+		.map(|i| origin.announce(format!("a/x/{i}"), origin::RouteInfo::new()).unwrap())
+		.collect();
+	let auth = crate::auth::Link::new(false);
+	auth.handle().authorize(&grant(1));
+	let mut answer = Answer::alone_on(origin.consume(), auth.clone());
+	let (mut writer, mut peer) = stream();
+	answer.request(false, Vec::new(), vec![(path(""), false)]).unwrap();
+	answer.main.flush();
+	let change = |answer: &mut Answer, index| {
+		auth.handle().authorize(&grant(index));
+		answer.poll_permit(&kio::Waiter::noop()).unwrap();
+	};
+	change(&mut answer, 3);
+	let initial = sent(&mut answer, &mut writer, &mut peer);
+	let seen = events(&mut peer, &initial);
+	assert_eq!(seen.len(), 81);
+	assert_eq!(seen.last().unwrap(), "SYNCED 0");
+	change(&mut answer, 1);
+	change(&mut answer, 3);
+	let again = sent(&mut answer, &mut writer, &mut peer);
+	assert!(again.is_empty(), "{again:?}");
 }

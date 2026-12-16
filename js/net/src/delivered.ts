@@ -56,6 +56,19 @@ export class Delivered {
 		return index >= 0 && end - 1n <= this.#runs[index][1];
 	}
 
+	/** Whether a new time range can skip placement without overlooking folded history. */
+	judged(start: bigint, end: bigint): boolean {
+		return this.covers(start, end) && !this.hasUnjudged(start, end);
+	}
+
+	/** Whether any key in the interval was folded outside the reader's ranges. */
+	hasUnjudged(start: bigint, end: bigint): boolean {
+		const folded = this.#unjudged;
+		if (!folded || start >= end) return false;
+		const index = folded.#below(end - 1n);
+		return index >= 0 && folded.#runs[index][1] >= start;
+	}
+
 	/** Record `key` as handed out; `false` when it already was. */
 	add(key: bigint): boolean {
 		if (this.has(key)) return false;

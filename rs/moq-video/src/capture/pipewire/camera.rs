@@ -28,8 +28,8 @@ use spa::pod::{ChoiceValue, Value};
 use spa::utils::ChoiceEnum;
 
 use super::{Capture, DEFAULT_FRAMERATE, Kind, Target, drm_format, err, linear_modifier, serialize_format};
-use crate::capture::mode::{self, Request};
-use crate::capture::v4l2::{DEFAULT_HEIGHT, DEFAULT_WIDTH, bounds};
+use crate::capture::mode::{self, DEFAULT_HEIGHT, DEFAULT_WIDTH, Request};
+use crate::capture::v4l2::bounds;
 use crate::capture::{Camera, Config, Mode, PIPEWIRE, Stream};
 use crate::{Error, FrameRate, Size};
 

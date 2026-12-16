@@ -75,6 +75,50 @@ const STANDALONE = 0x1;
 const RELATIVE_JOINING = 0x2;
 const ABSOLUTE_JOINING = 0x3;
 
+/** Write a tagged FETCH type (draft-18). @internal */
+export async function encodeFetchType(w: Writer, type: FetchType): Promise<void> {
+	switch (type.kind) {
+		case "standalone":
+			await w.u53(STANDALONE);
+			await Namespace.encodeTrack(w, type.trackNamespace, type.trackName);
+			await w.u62(type.start.group);
+			await w.u62(type.start.object);
+			await w.u62(type.end.group);
+			await w.u62(type.end.object);
+			break;
+		case "relativeJoining":
+			await w.u53(RELATIVE_JOINING);
+			await w.u62(type.subscription);
+			await w.u62(type.offset);
+			break;
+		case "absoluteJoining":
+			await w.u53(ABSOLUTE_JOINING);
+			await w.u62(type.subscription);
+			await w.u62(type.group);
+			break;
+		case "filtered":
+			throw new Error("filtered FETCH needs draft-22");
+	}
+}
+/** Read a tagged FETCH type (draft-18). @internal */
+export async function decodeFetchType(r: Reader): Promise<FetchType> {
+	const fetchType = await r.u53();
+	switch (fetchType) {
+		case STANDALONE: {
+			const { namespace, name } = await Namespace.decodeTrack(r);
+			const start = { group: await r.u62(), object: await r.u62() };
+			const end = { group: await r.u62(), object: await r.u62() };
+			return { kind: "standalone", trackNamespace: namespace, trackName: name, start, end };
+		}
+		case RELATIVE_JOINING:
+			return { kind: "relativeJoining", subscription: await r.u62(), offset: await r.u62() };
+		case ABSOLUTE_JOINING:
+			return { kind: "absoluteJoining", subscription: await r.u62(), group: await r.u62() };
+		default:
+			throw new Error(`unknown fetch type: ${fetchType}`);
+	}
+}
+
 /** A FETCH request. */
 export class Fetch {
 	static id = 0x16;
@@ -139,32 +183,11 @@ export class Fetch {
 			// The joining forms and the Fetch Type tag are gone in draft-22.
 			if (type.kind !== "filtered") throw new Error(`${type.kind} FETCH needs draft-18`);
 			await Namespace.encodeTrack(w, type.trackNamespace, type.trackName);
-			params.subscriptionFilter = type.filter;
+			if (type.filter.kind !== "unfiltered") params.subscriptionFilter = type.filter;
 			// The default is 1, so only the opt-out is worth bytes.
 			if (!this.propertiesWanted) params.includeProperties = false;
 		} else {
-			switch (type.kind) {
-				case "standalone":
-					await w.u53(STANDALONE);
-					await Namespace.encodeTrack(w, type.trackNamespace, type.trackName);
-					await w.u62(type.start.group);
-					await w.u62(type.start.object);
-					await w.u62(type.end.group);
-					await w.u62(type.end.object);
-					break;
-				case "relativeJoining":
-					await w.u53(RELATIVE_JOINING);
-					await w.u62(type.subscription);
-					await w.u62(type.offset);
-					break;
-				case "absoluteJoining":
-					await w.u53(ABSOLUTE_JOINING);
-					await w.u62(type.subscription);
-					await w.u62(type.group);
-					break;
-				case "filtered":
-					throw new Error("filtered FETCH needs draft-22");
-			}
+			await encodeFetchType(w, type);
 		}
 		await params.encode(w, version);
 	}
@@ -187,24 +210,7 @@ export class Fetch {
 			// Placeholder until the parameters name the filter.
 			type = { kind: "filtered", trackNamespace: namespace, trackName: name, filter: { kind: "unfiltered" } };
 		} else {
-			const fetchType = await r.u53();
-			switch (fetchType) {
-				case STANDALONE: {
-					const { namespace, name } = await Namespace.decodeTrack(r);
-					const start = { group: await r.u62(), object: await r.u62() };
-					const end = { group: await r.u62(), object: await r.u62() };
-					type = { kind: "standalone", trackNamespace: namespace, trackName: name, start, end };
-					break;
-				}
-				case RELATIVE_JOINING:
-					type = { kind: "relativeJoining", subscription: await r.u62(), offset: await r.u62() };
-					break;
-				case ABSOLUTE_JOINING:
-					type = { kind: "absoluteJoining", subscription: await r.u62(), group: await r.u62() };
-					break;
-				default:
-					throw new Error(`unknown fetch type: ${fetchType}`);
-			}
+			type = await decodeFetchType(r);
 		}
 
 		const params = await Parameters.decode(r, version, "fetch");

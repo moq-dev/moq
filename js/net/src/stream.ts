@@ -234,9 +234,13 @@ export class Stream {
 	 */
 	static async tryOpen(
 		quic: WebTransport,
-		options: OpenOptions & { signal: AbortSignal },
+		options: OpenOptions & {
+			signal: AbortSignal;
+			/** Fail with `StreamCredit` once the peer stops returning stream credit. */
+			stall?: boolean;
+		},
 	): Promise<Stream | undefined> {
-		const opened = await lines(quic).bi.open(options.sendOrder ?? 0, options.signal);
+		const opened = await lines(quic).bi.open(options.sendOrder ?? 0, options.signal, options.stall);
 		return opened && new Stream({ readable: opened.readable, writable: opened.writable, version: options.version });
 	}
 
@@ -883,6 +887,15 @@ export class Writer implements OpenStream {
 
 	#varint(hi: number, lo: number): Promise<void> {
 		return this.write(encodeTo(this.#scratch, hi, lo, this.version));
+	}
+
+	/** Save a transport write for small frames without copying large video payloads. */
+	async frame(header: Uint8Array, payload?: Uint8Array) {
+		if (!payload?.length) return this.write(header);
+		// Limit copies to audio-sized frames. Compare split and copy in bench/write.ts with a Chrome counting sink.
+		if (payload.length <= 2 * 1024) return this.write(concat([header, payload]));
+		await this.write(header);
+		await this.write(payload);
 	}
 
 	async write(v: Uint8Array) {

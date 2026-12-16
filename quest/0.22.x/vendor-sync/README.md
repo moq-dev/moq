@@ -60,11 +60,50 @@ This README's own work, once every child has merged:
 Only `/quest-delete` ends the recurrence.
 
 The 2026-11-05 scan found two new upstreams, each now a child: WebRTC
-(kongest's GoogCC) and SCReAMv2 (kongest's `scream`). The
-SCReAMv2 port recorded no upstream commit, so its first run establishes one.
+(kongest's GoogCC) and SCReAMv2 (kongest's `scream`).
 moq-audio's NetEq time stretch port, once part of the WebRTC child, was
 replaced by a stretch written from its published description. kongest's Cubic came from
 quinn and stays with the quinn child.
+
+The WebRTC child completed 2026-12-14 ([moq-dev/moq#11790](https://github.com/moq-dev/moq/pull/11790)).
+Its Goal is for kongest's GoogCC to carry every applicable upstream fix with
+its test. Start at `992bc4b5de` in `rs/kongest/src/gcc/mod.rs`. Clone
+`https://webrtc.googlesource.com/src` (Gitiles history needs a login) and diff
+`modules/congestion_controller/goog_cc`, `api/transport`, `api/units`,
+`modules/pacing` and `modules/remote_bitrate_estimator`. Preserve per-send ALR
+rounding, the 1 Mbit/s start and restarted probe clusters unless upstream
+fixes their causes. Check whether the [uplink bake-off](/quest/0.24/quic-realtime.md)
+kept GoogCC before re-creating this child. No WebRTC audio code remains.
+
+Since `556f7eec27`, ported packet-feedback startup pacing (`58a1c6d24a`).
+The remaining changes and the [Chrome security notices](https://chromereleases.googleblog.com/)
+showed no other applicable fix:
+
+- `15e289eca6`, `b693d56705` already hold. `received_with_send_info` excludes
+  ambiguous times before delay, probe and RTT estimation. `f2a0a603e9` and
+  `aca54d3c4d` handle same-SSRC retransmissions. QUIC never reuses packet
+  numbers and the port never erases a recorded loss on receipt.
+- `fbbec28adf` changes route notifications. A path change rebuilds our controller.
+- `1908620670`, `4e54e7227e`, `1ee212df21`, `8f9eeaa466` and `66d9a12aae`
+  affect receiver feedback generation and stats. QUIC supplies ACKs directly.
+- `8cc2c3a77e`, `065b5665b4`, `c4f645eb2b` and `8dcb8a415f` affect the RTP
+  router and queued pacer. Neither is ported, nor is TURN (`a3ebada8c6`).
+
+The SCReAMv2 child completed in [moq-dev/moq#11761](https://github.com/moq-dev/moq/pull/11761).
+Its Goal: port every queue-delay target fix with a test or record why it
+does not apply, and update the checked heads in `rs/kongest/src/scream.rs`.
+
+Decided 2026-12-14 (afk, /quest-afk): resume from draft-ietf-ccwg-rfc8298bis-screamv2-03
+and EricssonResearch/scream `master` at [`eef9e367`](https://github.com/EricssonResearch/scream/commit/eef9e3672347a2f8bcdbfe2015cf42f4a20fe825).
+Compare `code/ScreamV2Tx.cpp` and the draft separately. The reference already
+had jitter filtering at the previous baseline and uses different tuning
+(30 ms sampling cap and 200 RTTs after congestion versus 25 ms and 100 in
+the draft). Keep draft constants. Draft -03 counts delay backoff as congestion
+and already matches our two-datagram minimum. Keep taking `scl_t` after
+reduction as its comment suggests. Track the lowest window across reductions
+as the reference does. Skip L4S, competing-flow compensation including
+experimental adaptive targets, media queues and RTCP parsing (QUIC supplies
+feedback). Drop this child if the realtime bake-off removes SCReAMv2.
 
 The quinn child completed 2026-12-13 ([moq-dev/moq#11594](https://github.com/moq-dev/moq/pull/11594)).
 Its checked heads (quinn `main` through `d20d5fbe`, `0.11.x` through

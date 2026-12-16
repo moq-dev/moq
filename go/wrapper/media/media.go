@@ -463,9 +463,10 @@ func FlvContainerFormat() *ContainerFormat {
 	return ffi.MoqContainerFormatFlv()
 }
 
-// DecodeStart values. A decoder's zero value starts at the oldest group.
+// DecodeStart values. The zero value selects DecodeStartOldest.
 const (
-	// DecodeStartOldest decodes everything the track still holds: what a recorder, an export, or anything reading a finished track wants.
+	// DecodeStartOldest reaches back by Delay.Max (zero by default) plus any audio warmup.
+	// To decode every cached group, set Delay.MaxUnlimited and leave Delay.Min nil.
 	DecodeStartOldest = ffi.MoqDecodeStartOldest
 	// DecodeStartLatest joins at the group covering the live edge less the playout delay (plus an audio track's warmup), as far back as the max delay and the track's max age keep groups, and skips the older cached backlog: what a live player wants. A reopened decoder reaches back over media it may already have played, which a player switching renditions trims at what it played last.
 	DecodeStartLatest = ffi.MoqDecodeStartLatest

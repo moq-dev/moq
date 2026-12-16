@@ -336,6 +336,13 @@ impl From<Info> for Header {
 pub(crate) struct Buffer<const N: usize = 8>(ArrayVec<Frame, N>);
 
 #[cfg(any(test, feature = "_fuzz"))]
+impl<const N: usize> AsRef<[Frame]> for Buffer<N> {
+	fn as_ref(&self) -> &[Frame] {
+		self.filled()
+	}
+}
+
+#[cfg(any(test, feature = "_fuzz"))]
 impl<const N: usize> Buffer<N> {
 	/// An empty buffer with room for `N` frames.
 	pub fn new() -> Self {
@@ -443,14 +450,9 @@ impl Budget {
 	/// Take `size` bytes of the budget, or `None` if that is more than remains.
 	pub(super) fn reserve(&self, size: usize) -> Option<Reservation> {
 		let remaining = &self.0.0;
-		let mut left = remaining.load(Ordering::Relaxed);
-		loop {
-			let rest = left.checked_sub(size)?;
-			match remaining.compare_exchange_weak(left, rest, Ordering::Relaxed, Ordering::Relaxed) {
-				Ok(_) => break,
-				Err(actual) => left = actual,
-			}
-		}
+		remaining
+			.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(size))
+			.ok()?;
 		Some(Reservation {
 			budget: self.clone(),
 			size,
@@ -524,12 +526,20 @@ struct Identity {
 	key: group::ContentKey,
 }
 
+impl FrameContent {
+	fn forget(&mut self, original: *const Self) -> u64 {
+		let Some(identity) = self.identity.take() else { return 0 };
+		let charge = self.bill.get().map_or(0, cache::Extra::size);
+		identity
+			.owner
+			.forget_frame(identity.key, |row| row.0.as_ptr() == original, charge);
+		charge
+	}
+}
+
 impl Drop for FrameContent {
 	fn drop(&mut self) {
-		if let Some(identity) = self.identity.get() {
-			let charge = self.bill.get().map_or(0, cache::Extra::size);
-			identity.owner.forget_frame(identity.key, |row| row.is(self), charge);
-		}
+		self.forget(std::ptr::from_ref(self));
 	}
 }
 
@@ -543,13 +553,20 @@ impl SharedWeak {
 	pub(super) fn upgrade(&self) -> Option<Shared> {
 		self.0.upgrade().map(Shared)
 	}
-	/// Whether this is a handle on `content`.
-	fn is(&self, content: &FrameContent) -> bool {
-		std::ptr::eq(self.0.as_ptr(), content)
-	}
 }
 
 impl Shared {
+	/// Credit a shed only if this delivery actually released the canonical bill.
+	pub(super) fn release(self) -> u64 {
+		// into_inner moves the frame. Keep the original allocation alive and remove
+		// its row here, since Drop can no longer identify it by its address.
+		let original = self.downgrade();
+		let Some(mut frame) = Arc::into_inner(self.0) else {
+			return 0;
+		};
+		frame.forget(original.0.as_ptr())
+	}
+
 	pub(super) fn from_payload(payload: Payload) -> Self {
 		let size = payload.len();
 		Self(Arc::new(FrameContent {
@@ -1706,7 +1723,7 @@ impl Consumer {
 				}
 				Poll::Pending => (super::resume::Cause::Stalled, false),
 			};
-			let reroute = match &mut self.resume {
+			let replacement = match &mut self.resume {
 				Resume::Route(routed) => {
 					// A local eviction waits on its flight like a stalled read, watching
 					// for a route change even though the copy already failed.
@@ -1715,23 +1732,27 @@ impl Consumer {
 					} else {
 						&cause
 					};
-					routed.recover.wants(watch, waiter) && !(evicted && routed.recover.serves_copy())
-				}
-				_ => false,
-			};
-			let (route, frame, index) = match &mut self.resume {
-				Resume::None => return res,
-				Resume::Route(routed) if reroute => {
 					let Routed { recover, index, .. } = &mut **routed;
-					if self.state.read().sparse() {
-						return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
-					}
-					let mut replacement = match recover.poll(*index, &cause, waiter) {
-						Poll::Ready(Ok(group)) => group,
-						Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-						Poll::Pending => return Poll::Pending,
-					};
 					let index = *index;
+					let moved = recover.wants(watch, waiter);
+					if evicted && recover.serves_copy() {
+						// An incomplete copy must not stall a flight or send us back to the evicted one.
+						recover.held(index, |group| group.committed() as u64 > index)
+					} else if moved {
+						if self.state.read().sparse() {
+							return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
+						}
+						Some(ready!(recover.poll(index, &cause, waiter))?)
+					} else {
+						None
+					}
+					.map(|group| (group, index))
+				}
+				Resume::None => return res,
+				Resume::Arriving { .. } | Resume::Flight(_) => None,
+			};
+			let (route, frame, index) = match replacement {
+				Some((mut replacement, index)) => {
 					// A cached group can precede this frame's header. Keep the old generation
 					// until the replacement frame is actually available.
 					if let Some(expiry) = &mut self.expiry {
@@ -1751,7 +1772,7 @@ impl Consumer {
 				}
 				// Only the pool's eviction: any other failure is the group's own. It is no route's
 				// doing either, so a routed frame takes a flight too, until its route moves.
-				Resume::Arriving { .. } | Resume::Flight(_) | Resume::Route(_) => {
+				None => {
 					if !evicted || flown {
 						return res;
 					}

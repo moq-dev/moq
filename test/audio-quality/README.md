@@ -23,7 +23,7 @@ just test audio-quality --av --duration 85                     # audio beside a 
 The matrix is runtime x codec x profile: 14 browser rows and 14 [native rows](#native-rows), about 35
 minutes, plus 6 [replay rows](#traces) of recorded arrivals. `--profiles`, `--runtimes`, and `--codecs` take comma-separated
 lists; `--seed` replays a given impairment. The table prints either way, and only `--enforce` (which
-the nightly job passes) turns a breach into a failed run.
+the weekly job passes) turns a breach into a failed run.
 
 ## Rows
 
@@ -58,6 +58,19 @@ When the rate returns, the transport delivers the backlog, the queue's and every
 row grades the audio the player trimmed and how long audio took to return to the clock
 (`recover_ms`). Like the step, the change is timed from shaper startup, and `--duration` must
 exceed 30 s.
+
+Keep the outage in `recover_ms`: the listener hears the whole gap. To separate delivery from
+catch-up, run Chromium with `--capture`. At each sample subtract the largest `timestamp + duration`
+received by its `at` from its `clock`. Even a player skipping straight to the newest audio cannot
+get closer from behind. Compare that gap with the pre-stall median lag plus one frame.
+
+In [run 49172158894](https://github.com/moq-dev/moq/actions/runs/49172158894), 2 s after the first
+stalled sample the newest audio still trailed by 493 ms (Opus) and 447 ms (AAC). The first unstalled
+sample came 2255 and 2251 ms after onset respectively. Opus took another 751 ms to return within
+a frame, AAC was already there. Both native rows returned in 2749–2750 ms with no increase in
+the acceleration counter across the outage. Aim for recovery within about 2 s once current
+audio is available again. The 200 ms default stretch limits how much lag the player tries to
+make up at 10% before skipping.
 
 The AAC arm keeps ffmpeg's default PES packing, whose multi-frame bursts are the flush-span shape
 the reporter measured on the public relay (#3477). The source is a sine tone rather than a film, so a
@@ -152,7 +165,7 @@ the advertised height nearest its own. From those (`src/video.ts`):
   rungs it walks.
 
 A rate change before the graded window voids the row, since nothing measured what it did. The
-nightly job runs these rows reporting only: `budgets.json` has no A/V row until seven nights have
+weekly job runs these rows reporting only. `budgets.json` has no A/V row until seven scheduled runs have
 measured one by its note's rule, and an A/V row with no budget would fail an enforced run.
 
 ## Diagnosing live rows
@@ -169,7 +182,7 @@ decoder asks, not the target), so it adds no upstream subscription demand and st
 the target.
 Groups drain concurrently, so an earlier stalled group cannot hide a later arrival. Capture
 errors void the row. Capture adds local decoding and recording work; it is off by default and
-on in nightly so a run preserves the inputs for diagnosis. It also records native main-thread
+on in Weekly so a run preserves the inputs for diagnosis. It also records native main-thread
 long tasks in `<tag>.longtasks.json`, on the same viewer clock. `--trace` implies capture and adds a
 Chromium GC timeline in `<tag>.trace.json` and sampled CPU profile in `<tag>.profile.json`.
 Tracing can perturb playback; compare it with a separate
@@ -395,10 +408,10 @@ player's own count, which its stats panel shows, is read alongside:
   early. Its `p50` is where audio rests, so latency spent to buy fewer underruns shows there; its
   `p95` includes audio trailing through a stall. Natively, the presentation clock `moq play` paces
   video from (`sync::Consumer::position`).
-- `recover_ms`: the longest audio took to return after a disturbance: from the ring stalling, or
-  audio more than one codec frame off where it rested (its median lag over the 5 s before), either
-  way, to audio back within a frame of that rest: how long a stall costs, which a player may trade
-  against the audio it keeps. Budgeted on every browser and native row with a 1100 ms hiccup.
+- `recover_ms`: the longest stall or excursion until audio plays within one codec frame of its
+  recent rest (median lag over the preceding 5 s, excluding disturbances) or within 5 ms of the
+  shared clock (added in summary version 2). The stretch leaves that half hop alone, so audio can
+  settle there indefinitely. Budgeted on every browser and native row with a 1100 ms hiccup.
 - `converge_ms`: from first audio to the last time the target moved more than one 20 ms bucket from
   its final value.
 - `render_load`: Chromium's render capacity, the share of each quantum's budget the graph used.
@@ -436,9 +449,10 @@ unmeasured, a void row, or a row with no budget. Tightening a ceiling is a visib
 one needs a reason in review. The file's `note` says how the current ceilings were measured: the
 browser and native rows come from seven clean scheduled nightly runs, not a developer machine.
 
-The nightly `Audio quality` job runs the browser rows under `--enforce` and the native rows reporting
+The weekly `Audio quality` job runs the browser rows under `--enforce` and the native rows reporting
 only, until native congestion's A/V lag p95 and native Opus step's return to the clock hold their
-ceilings on every night, as the budget note records. It keeps every run directory for a week as the `audio-quality-run` artifact: each process's log, the shaper's counters, every row's raw
+ceilings on every run, as the budget note records. It keeps every run directory for 45 days as the
+`audio-quality-run` artifact, including each process's log, the shaper's counters, every row's raw
 samples and summary. The
 replays run under `--enforce` in `just ci` on every diff that touches the player's packages
 (`js/watch`, `js/hang`, `js/net`, `js/signals`, `js/clock`) or the harness (`test/audio-quality`,

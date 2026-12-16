@@ -106,9 +106,9 @@ MP4 parser. `import fmp4 --cmaf` publishes each fragment whole as
 timing.
 
 `import mp4` splits a regular MP4's audio and video the same way, applying
-each track's edit list, and reads a fragmented one too. It extracts no
-captions and skips subtitle tracks, so a captioned or subtitled fragmented file
-goes through `import fmp4`. A file with its `moov` first
+each track's edit list, and reads a fragmented one too. It extracts CEA-608
+captions from H.264 and H.265 video. For separate subtitle tracks in a
+fragmented file, use `import fmp4`. A file with its `moov` first
 (`-movflags +faststart`) publishes as it streams in. One with its `moov` last,
 as most recorders write it, publishes nothing until the `moov` arrives. The
 import holds up to 64 MiB of media until then, and refuses a file with more.
@@ -157,19 +157,35 @@ moq --connect https://relay.example.com/anon --broadcast camera.hang \
 
 The `fmp4`, `mp4`, `mkv`, `flv`, `h264`, and `h265` exports pick renditions with
 `--video-name`, `--audio-name`, `--video-codec`, `--audio-codec`, `--video <on|off>`,
-and `--audio <on|off>` (both default to `on`). `ts`, `archive`, and the gateways
-export everything and refuse these flags.
+and `--audio <on|off>` (both default to `on`). `archive` and the gateways refuse
+these flags. MPEG-TS has its own repeatable `--track` after `ts`.
 
 ```bash
 moq ... export --video off fmp4 > audio.mp4
 moq ... export --video-name hd --audio off mkv > hd.mkv
+moq ... export ts --track video --track audio:lang=eng --track scte35 > feed.ts
 ```
+
+`export ts` subscribes to every stream by default. Each `--track` adds matches
+by kind (`video`, `audio`, `teletext`, `scte35`), source PID (`pid=501` or
+`pid=0x1f5`), exact catalog name (`name=main`), or language (`lang=eng` or
+`audio:lang=eng`). Match the source's code ignoring case. TS language, teletext
+and subtitle descriptors use three letters. Audio renditions can also carry
+two-letter codes. `en` and `eng` are distinct.
+
+`video` and `audio` select the corresponding catalog renditions. For whole PES
+packets, `video` includes recognized video stream types and `audio` includes LATM
+AAC and DVB AC-3/E-AC-3. Use a PID or name for other private streams.
+Program SI always stays. The first catalog of each program must match an
+elementary stream. Later matches can come and go. A [selective export](/bin/ts#export) skips
+padding unless you specify `--mux-rate`. Passthrough carries the whole multiplex
+and refuses `--track`.
 
 Every export skips a disabled rendition (catalog `enabled: false`). `h264` and
 `h265` move to an enabled sibling when theirs is disabled, and back at its next
-keyframe when it re-enables. The muxed exports declare only enabled renditions
-in their header; one disabled afterwards keeps its track, idle until it
-re-enables.
+keyframe when it re-enables. `fmp4`, `mp4`, `mkv`, and `flv` declare only enabled
+renditions in their header. A rendition disabled afterwards keeps its track,
+idle until it re-enables.
 
 A rendition whose track fails ends alone while the export still reads another, with
 a warning: the muxed exports keep the other media, and the export fails only when
@@ -237,10 +253,10 @@ the opt-in `vpx` feature adds software VP8 and VP9 through the build host's
 libvpx. The log
 names the decoder each track opened.
 
-Playback starts at the newest group and trails the live edge by `--delay`. The
-default, `auto`, sizes the buffer to how unevenly audio arrives, with the same
-[algorithm](/concept/audio-jitter) as the browser player. A duration fixes the
-delay instead. Audio and video play from one clock and stay in sync while both
+Playback trails the live edge by `--delay`. The default, `auto`, measures how
+unevenly audio and video arrive with the browser player's
+[algorithm](/concept/audio-jitter) and follows the larger target. A duration
+fixes the delay. Audio and video play from one clock and stay in sync while both
 arrive on time. After a stall, video shows each late frame as it arrives, while
 audio slows down and falls behind the clock rather than dropping what arrives
 late, then speeds up until it is back on it. Audio that trails by more than
@@ -357,19 +373,27 @@ feature (links libpipewire).
 ```bash
 moq --connect https://relay.example.com/anon --broadcast cam.hang transcode
 moq ... transcode --rung 720:2500000 --rung 360:600000 --encoder nvenc --decoder nvdec
+moq ... transcode --no-video-rungs --audio-rung opus:32000:1
 ```
 
-Rung sizes are the coded frame's short side. A 1080x1920 portrait source
+Use `--audio-rung opus` to make AAC stereo or mono available to Opus players,
+including on Linux and on audio-only broadcasts. Repeat the flag for more
+targets. Choose `mono` (1) or `stereo` (2), as in `opus:mono` or `opus:96000:stereo`.
+Each language and label keeps its originals. A source with the requested codec
+and layout suffices if it meets the bitrate cap. Use `--no-video-rungs` to
+reference the original video without opening video codecs on this host. AAC output requires macOS or Windows.
+
+Video rung sizes are the coded frame's short side. A 1080x1920 portrait source
 produces 720x1280 and 360x640 rungs. Catalog rotation is preserved.
 
 Publishes `cam.hang/transcode.hang` whose catalog references the source's
-rendition and adds lower rungs that are decoded and encoded only while someone
-watches them. On NVIDIA the whole pipeline stays on the GPU. The source is the
+rendition and adds rungs only encoded while someone watches them. Interlaced
+sources can get a progressive rung at the same size. The source is the
 largest rendition this host can decode, so a software-only host transcodes
 from H.264 rather than a larger H.265 or AV1 one. When the source changes
 resolution, rungs are resolved again: one that no longer fits finishes, and
 one whose size changed comes back under a new name (`video/360p.2`). Requires
-the `transcode` feature, plus `openh264` on a host without a hardware encoder.
+the `transcode` feature, plus `openh264` for software H.264.
 A restarted source retires the old ladder and publishes a fresh derivative
 identity at the same output path. A clean end waits for the source to return;
 stop the command to finish following. A source catalog that fails, as a relay's
@@ -377,7 +401,7 @@ on-demand route refuses it before the publisher starts, waits for the next
 identity serving the source. An encoding failure ends the command.
 
 Hardware encoders cap open sessions per device, and a device shared with other work
-refuses one sooner. `--encoder-sessions N` lets at most N encoders serve at once, across
+refuses one sooner. `--encoder-sessions N` lets at most N video encoders serve at once, across
 live rungs and fetched groups, plus one that opens briefly to probe a new rung; past N, an
 encoder waits for one to close. Without it, every rung and fetch opens its own.
 
@@ -520,13 +544,14 @@ MoQ process and `moq-relay` on the LAN, with no other configuration. Without
 `--cluster-lan-secret`, anyone who can reach the listener joins, so leave it
 unset only on networks you trust. `--cluster-connect` is a MoQ side on its own,
 so it needs no `--connect`. `--connect-token` goes only to `--connect`, never to
-a cluster peer: give those `--cluster-token`. WAN cluster dials (`--cluster-connect`,
-`--cluster-api-url`) bind `--connect-bind`'s address. On port 0, each cluster
-session takes its own ephemeral port, so a redial leaves from a fresh one. A
-fixed port pins every WAN cluster dial to it, while LAN dials still take
-ephemeral ports. `--connect` binds it too, so a fixed `--connect-bind` port with
-both `--connect` and a WAN cluster peer is refused at startup: use port 0, or drop
-`--connect` (unset `MOQ_CONNECT` if it supplies the URL).
+a cluster peer: give those `--cluster-token`. Cluster QUIC dials leave from the
+listening socket (`--listen`, or the `--cluster-lan` listener), so a peer sees
+them come from the address it reaches this process at, and `--connect-bind` is
+refused beside them. With no listener, WAN cluster dials (`--cluster-connect`,
+`--cluster-api-url`) share a client on `--connect-bind`'s address. `--connect`
+binds it too, so a fixed `--connect-bind` port with both `--connect` and a WAN
+cluster peer is refused at startup: use port 0, or drop `--connect` (unset
+`MOQ_CONNECT` if it supplies the URL).
 
 ## Auth
 

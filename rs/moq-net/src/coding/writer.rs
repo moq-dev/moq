@@ -393,6 +393,12 @@ impl<V> Writer<crate::transport::boxed::SendStream, V> {
 		self.stream.as_ref().is_some_and(|stream| stream.held())
 	}
 
+	/// Whether all bytes of the finished stream are acknowledged, independent of its FIN.
+	pub(crate) fn acknowledged(&self) -> bool {
+		debug_assert!(self.buffer.is_empty());
+		self.stream.as_ref().unwrap().acknowledged()
+	}
+
 	/// Whether the peer acknowledged every byte [held](Self::hold), false when nothing is.
 	pub(crate) fn held_acked(&self) -> bool {
 		self.stream.as_ref().is_some_and(|stream| stream.held_acked())

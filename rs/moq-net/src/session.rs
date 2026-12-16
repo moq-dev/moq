@@ -457,8 +457,8 @@ impl Session {
 	/// transport acknowledged them, then closes the transport. Lite-05 and newer also wait for the subscriber to receive a subscription's tail.
 	/// Older Lite versions and IETF wait only for transport ACKs. Returns
 	/// [`Error::Timeout`] if that takes longer than one second, closing anyway, or
-	/// the session's terminal error if it ended some other way first. A track that
-	/// is still live never finishes, so finish or abort tracks before closing.
+	/// the session's terminal error if it ended some other way first. Before closing,
+	/// finish each live track or drop all its producer handles.
 	///
 	/// Both protocols withdraw this session's announcements and wait for their
 	/// delivery.
@@ -604,9 +604,8 @@ impl Session {
 	/// `PUBLISH_NAMESPACE` or `ANNOUNCE` and refuses `SUBSCRIBE_NAMESPACE`. This skips
 	/// discovery only: the peer still authorizes each request, and track listings fail with
 	/// [`StreamError::NotSupported`](crate::StreamError::NotSupported) on moq-lite-06 and
-	/// older. On moq-lite-07, the peer needs publish rights for the path. An attached
-	/// subscribe origin limits those rights to its scope. Attaching only a publish origin
-	/// grants none.
+	/// older. On moq-lite-07, the peer needs publish rights for the path. The default
+	/// grant covers the subscribe origin's scope, or all paths without a subscribe origin.
 	///
 	/// The read goes directly to the session under its auth grant. The exact paths of a
 	/// subscribe origin narrowed with
@@ -1522,21 +1521,13 @@ impl Slots {
 	/// they would run past the cap.
 	pub(crate) fn take(&self, count: usize) -> Result<Slot, Error> {
 		use std::sync::atomic::Ordering;
-		let mut live = self.live.load(Ordering::Acquire);
-		let held = loop {
-			let held = live
-				.checked_add(count)
-				.filter(|held| *held <= self.max)
-				.ok_or(Error::TooManyRequests)?;
-			match self
-				.live
-				.compare_exchange_weak(live, held, Ordering::AcqRel, Ordering::Acquire)
-			{
-				Ok(_) => break held,
-				Err(actual) => live = actual,
-			}
-		};
-		Ok(self.held(held, count))
+		let live = self
+			.live
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |live| {
+				live.checked_add(count).filter(|held| *held <= self.max)
+			})
+			.map_err(|_| Error::TooManyRequests)?;
+		Ok(self.held(live + count, count))
 	}
 
 	/// Count one entry the transport already bounds until the returned guard drops, past the

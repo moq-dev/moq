@@ -12,7 +12,9 @@
 
 import { Duration } from "@moq/clock";
 import { Time, Varint } from "@moq/net";
+import type { AudioConfig, VideoConfig } from "../catalog/index.ts";
 import type { Format as ContainerFormat } from "./format.ts";
+import { packetDuration } from "./legacy.ts";
 import type { Frame as ContainerFrame } from "./types.ts";
 
 // LOC's catalog convention: a frame with no 0x08 timescale property is in microseconds.
@@ -26,10 +28,15 @@ const MICROS = 1_000_000;
 export class Format implements ContainerFormat {
 	/** The kind of content carried by the track. */
 	readonly kind: "audio" | "video" | "data";
+	readonly #duration?: (payload: Uint8Array) => Duration | undefined;
 
-	/** Configure endpoint metadata for audio or video; opaque data is the default. */
-	constructor(kind: "audio" | "video" | "data" = "data") {
-		this.kind = kind;
+	/** Configure endpoint metadata for a media kind. Opaque data is the default. */
+	constructor(kind?: "audio" | "video" | "data");
+	/** Read codec packet durations when the audio catalog entry states them. */
+	constructor(config: AudioConfig | VideoConfig);
+	constructor(config: AudioConfig | VideoConfig | "audio" | "video" | "data" = "data") {
+		this.kind = typeof config === "string" ? config : "sampleRate" in config ? "audio" : "video";
+		if (typeof config !== "string" && "sampleRate" in config) this.#duration = packetDuration(config);
 	}
 
 	/** Return the video-frame or audio-source endpoint for an empty codec payload. */
@@ -41,7 +48,8 @@ export class Format implements ContainerFormat {
 	decode(frame: Uint8Array): ContainerFrame[] {
 		if (this.kind === "data" && frame.byteLength === 0) return [];
 		const loc = decode(frame);
-		return [{ payload: loc.payload, timestamp: micros(loc), keyframe: false }];
+		const duration = this.#duration?.(loc.payload);
+		return [{ payload: loc.payload, timestamp: micros(loc), keyframe: false, duration }];
 	}
 }
 

@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod test;
+
 use moq_net::frame::Frame;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -715,7 +718,7 @@ impl Publish {
 					false => Ok(()),
 				}
 			}
-			// A failed finish already ended every track, with an error where it could not finish.
+			// A failed finish consumes the importer and can leave tracks unfinished.
 			Err(err) => {
 				children.forget(Child::Container(id));
 				driver.check()?;
@@ -740,10 +743,13 @@ impl Publish {
 		{
 			return Err(moq_mux::Error::IdentityChanged(name.to_string()).into());
 		}
-		broadcast.video.insert(name.to_string(), config.clone());
-		let mut catalog = broadcast.catalog.modify(None)?;
-		catalog.video.renditions.insert(name.to_string(), config);
-		catalog.commit()?;
+		broadcast.catalog.mutate(
+			|catalog| {
+				catalog.video.renditions.insert(name.to_string(), config.clone());
+			},
+			None,
+		)?;
+		broadcast.video.insert(name.to_string(), config);
 		Ok(())
 	}
 
@@ -761,10 +767,13 @@ impl Publish {
 		{
 			return Err(moq_mux::Error::IdentityChanged(name.to_string()).into());
 		}
-		broadcast.audio.insert(name.to_string(), config.clone());
-		let mut catalog = broadcast.catalog.modify(None)?;
-		catalog.audio.renditions.insert(name.to_string(), config);
-		catalog.commit()?;
+		broadcast.catalog.mutate(
+			|catalog| {
+				catalog.audio.renditions.insert(name.to_string(), config.clone());
+			},
+			None,
+		)?;
+		broadcast.audio.insert(name.to_string(), config);
 		Ok(())
 	}
 
@@ -807,11 +816,8 @@ impl Publish {
 
 	/// Insert or replace a top-level application catalog section by name.
 	///
-	/// `value` is any JSON document. Errors if `name` is a HANG root (`video`, `audio`, `sync`, `text`,
-	/// `json`, `binary`, `stats`, `echo`, `include`, or the retired `archive`, `clock`,
-	/// `media`, and `timeline`) or an MSF root (`version`,
-	/// `generatedAt`, `isComplete`, `tracks`, or `initDataList`). The catalog is republished
-	/// automatically.
+	/// `value` is any JSON document. [`hang::catalog::Extra::set`] rejects reserved Hang
+	/// and MSF root names, including retired sections. Republishes the catalog automatically.
 	pub fn catalog_section_set(&mut self, broadcast: Id, name: &str, value: serde_json::Value) -> Result<(), Error> {
 		let catalog = self.catalog(broadcast)?;
 		let mut guard = catalog.modify(None)?;

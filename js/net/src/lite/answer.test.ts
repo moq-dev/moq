@@ -18,6 +18,7 @@ import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { type Getter, Once, Signal } from "@moq/signals";
 import fc from "fast-check";
 import type { Grant } from "../auth.ts";
+import { GrantView, Tally } from "../auth_tally.ts";
 import { ProtocolViolation } from "../error.ts";
 import { WireRoute } from "../hop.ts";
 import * as Identity from "../identity.ts";
@@ -453,5 +454,51 @@ test("an edit sent before the last was answered is refused", async () => {
 			await settle();
 		}
 		await running;
+	}
+});
+
+test("a grant change and its acknowledgement leave unrelated reads alone", async () => {
+	const tally = new Tally();
+	const view = new GrantView(() => tally);
+	const snapshots = spyOn(tally, "union");
+	const grant = (path: string) => ({ publish: patterns([path]), subscribe: patterns([]) });
+	tally.replace(undefined, grant("a"));
+	const sent: AnnounceBroadcast[] = [];
+	const { stream: fake } = stream((msgs) => sent.push(...msgs), false);
+	const route = WireRoute.normalize({ identity: Identity.parse("i1"), epoch: 0n });
+	let visited = false;
+	const table = new Map([
+		[
+			Path.from("a"),
+			[
+				{
+					ref: {},
+					get route() {
+						visited = true;
+						return route;
+					},
+				},
+			],
+		],
+	]);
+	const subject = answer(new Signal<Advertisements | undefined>(table), view, undefined, fake);
+	const running = subject.request(false, [], [{ prefix: Path.empty(), hidden: false }]);
+	try {
+		await settle();
+		expect(visited).toBe(true);
+		visited = false;
+		sent.length = 0;
+		tally.replace(undefined, grant("b"));
+		view.revision.update((n) => n + 1);
+		void subject.request(false, [], []);
+		await settle();
+		expect(sent).toEqual([{ status: "ok" }]);
+		expect(visited).toBe(false);
+		expect(snapshots).not.toHaveBeenCalled();
+		expect(view.peek()?.publish.toJSON()).toEqual(["a", "b"]);
+	} finally {
+		subject.close();
+		await running;
+		snapshots.mockRestore();
 	}
 });

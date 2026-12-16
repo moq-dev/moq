@@ -68,6 +68,10 @@ pub enum Error {
 	/// A catalog number is NaN or infinite, which JSON writes as `null` and readers refuse.
 	#[error("catalog {0} must be finite")]
 	NotFinite(&'static str),
+
+	/// A catalog field that cannot be negative is below zero.
+	#[error("catalog {0} must not be negative")]
+	Negative(&'static str),
 }
 
 /// A Result type alias for hang operations.

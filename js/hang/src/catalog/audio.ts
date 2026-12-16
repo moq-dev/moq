@@ -99,6 +99,11 @@ const AudioConfigFields = z.object({
  * Mirrors WebCodecs AudioDecoderConfig (https://w3c.github.io/webcodecs/#audio-decoder-config).
  */
 export const AudioConfigSchema = AudioConfigFields.check(
+	z.refine((c) => c.codec !== "pcm" || c.description === undefined, "PCM must omit description"),
+	z.refine(
+		(c) => c.codec !== "pcm" || c.bitrate === undefined || c.bitrate === c.sampleRate * c.numberOfChannels * 32,
+		"PCM bitrate must equal sampleRate * numberOfChannels * 32",
+	),
 	z.refine((c) => c.layout !== "ambisonic" || isAmbisonic(c.numberOfChannels), {
 		message: "ambisonic audio needs a square channel count of at least 4",
 	}),

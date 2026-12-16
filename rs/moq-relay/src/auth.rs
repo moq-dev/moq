@@ -195,7 +195,7 @@ pub enum Error {
 	Request(String),
 
 	/// The grant caps a bitrate that nothing under this session's transport enforces, such
-	/// as on WebSocket or a gateway without that direction's limit. Carries the grant's stats
+	/// as on HTTP or a gateway without that direction's limit. Carries the grant's stats
 	/// `label` and `tier` so the refusal is attributed to the credential that asked.
 	#[error("{reason}")]
 	#[non_exhaustive]
@@ -566,6 +566,9 @@ impl Lease {
 				}
 			};
 			tokio::select! {
+				// A queued renewal cannot revive a grant whose deadline has passed.
+				biased;
+				() = expire => return lease::Reason::Expired,
 				changed = self.consumer.changed() => match changed {
 					Ok(grant) => {
 						if let Err(reason) = still_valid(&grant) {
@@ -633,7 +636,6 @@ impl Lease {
 					},
 					Err(reason) => return reason,
 				},
-				() = expire => return lease::Reason::Expired,
 			}
 		}
 	}
@@ -1201,7 +1203,6 @@ pub fn request_for(auth: &Auth, request: &moq_tokio::server::Request) -> Request
 }
 
 /// Build an auth request from the path, credential, role, and implementation carried in SETUP.
-#[cfg(any(feature = "test-support", uring))]
 pub(crate) fn request_for_setup(
 	auth: &Auth,
 	setup: &moq_net::server::Handshake,
@@ -1260,6 +1261,7 @@ pub(crate) fn peer(identity: &moq_tokio::tls::PeerIdentity) -> Option<moq_auth::
 		let mut peer = moq_auth::Peer::new(identity.name().unwrap_or_else(|| fingerprint.clone()), fingerprint);
 		peer.chain = chain;
 		peer.expires = identity.expiry();
+		peer.serial = identity.serial();
 		peer.issuer = identity.issuer().unwrap_or_default();
 		peer
 	})

@@ -97,6 +97,7 @@ impl<E: CatalogExt> State<E> {
 		catalog.video.enabled().next().is_some()
 			|| catalog.audio.enabled().next().is_some()
 			|| !catalog.text.renditions.is_empty()
+			|| !catalog.thumbnail.is_empty()
 			|| !catalog.json.tracks.is_empty()
 			|| !catalog.binary.tracks.is_empty()
 			|| self.ext_tracks.as_ref().is_some_and(|lists| lists(&mut catalog.ext))
@@ -332,7 +333,7 @@ fn owner_key<C: 'static>(name: &str) -> (std::any::TypeId, String) {
 /// A live `Reserved` counts as one reserver; a [`Rendition`](super::Rendition) holds its own
 /// `Reserved` clone until it's fulfilled (or dropped), so an unresolved rendition keeps the gate
 /// shut too. See [`Reserved`](super::Reserved).
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 enum Gate {
 	/// Nothing ever reserved: an incremental producer publishes as it goes.
 	#[default]
@@ -789,8 +790,8 @@ impl<E: CatalogExt> Producer<E> {
 	/// on return the result is published, a no-op if the closure changed nothing. Independent owners
 	/// can each edit only their own sections, so they compose instead of clobbering one another.
 	///
-	/// This is [`modify`](Self::modify) opened at `timestamp` and committed for you; take the guard
-	/// to hold the lock across several edits, or to reach a [`Guard`] method like
+	/// On error the edit is discarded before releasing the lock. Use [`modify`](Self::modify)
+	/// to keep a failed edit for repair, or to reach a [`Guard`] method like
 	/// [`set_section`](Guard::set_section).
 	pub fn mutate(
 		&mut self,
@@ -799,7 +800,24 @@ impl<E: CatalogExt> Producer<E> {
 	) -> crate::Result<()> {
 		let mut guard = self.modify(timestamp)?;
 		f(&mut guard);
-		guard.commit()
+		let state = &guard.state;
+		let before = (state.clock.clone(), state.anchored, state.gate);
+		guard.hold = Some(kio::hold());
+		guard
+			.publish()
+			.and_then(|()| {
+				// A reservation can defer emission and its validation. Refuse invalid
+				// renditions while the caller can still correct this edit.
+				if matches!(guard.state.gate, Gate::Buffering { .. }) {
+					guard.check_renditions()?;
+				}
+				Ok(())
+			})
+			.inspect_err(|_| {
+				guard.restore();
+				let state = &mut *guard.state;
+				(state.clock, state.anchored, state.gate) = before;
+			})
 	}
 
 	/// Get mutable access to the catalog, publishing it after any changes stamped at `timestamp`.
@@ -1204,7 +1222,7 @@ impl<E: CatalogExt> Producer<E> {
 		let member = (role == std::any::TypeId::of::<hang::catalog::VideoConfig>()
 			|| role == std::any::TypeId::of::<hang::catalog::AudioConfig>())
 		.then(|| self.join(interval));
-		let sent = self.sent(rendition.name());
+		let sent = self.counters(rendition.name());
 		let mut producer = crate::container::Producer::with_rendition(track, container, rendition)
 			.with_member(member)
 			.with_bandwidth(self.bandwidth.clone())
@@ -1225,7 +1243,7 @@ impl<E: CatalogExt> Producer<E> {
 		C: crate::container::Container,
 		crate::Error: From<C::Error>,
 	{
-		let sent = self.sent(track.name());
+		let sent = self.counters(track.name());
 		Ok(crate::container::Producer::new(track, container)
 			.with_bandwidth(self.bandwidth.clone())
 			.with_sent(sent))
@@ -1233,8 +1251,16 @@ impl<E: CatalogExt> Producer<E> {
 
 	/// The counters a track writing under catalog key `name` bumps, for one that writes its groups
 	/// by hand rather than through a [`container::Producer`](crate::container::Producer).
-	pub(crate) fn sent(&self, name: &str) -> Arc<crate::stats::Sent> {
+	pub(crate) fn counters(&self, name: &str) -> Arc<crate::stats::Sent> {
 		self.sent.track(name)
+	}
+
+	/// Read the entry for catalog key `name` from [`stats`](Self::stats) without building the map.
+	///
+	/// Returns `None` if the key is absent. At the 1,024-key limit, new keys can evict ended
+	/// tracks. If every entry is live, a new key goes unreported.
+	pub fn sent(&self, name: &str) -> Option<hang::stats::Rendition> {
+		self.sent.get(name)
 	}
 
 	/// What each media track minted under this catalog has written, keyed by its catalog key: the
@@ -1491,6 +1517,13 @@ impl<E: CatalogExt> Guard<'_, E> {
 		}
 	}
 
+	/// Discard an edit before releasing the catalog lock.
+	fn restore(&mut self) {
+		if let Undo::Saved(before) = std::mem::replace(&mut self.undo, Undo::Internal) {
+			self.state.catalog = *before;
+		}
+	}
+
 	/// Update the MSFTS track in the same revision as its Hang passthrough entry.
 	pub(crate) fn mpeg2ts(&mut self, track: Option<moq_msf::Track>) {
 		self.state.msf.mpeg2ts = track;
@@ -1735,9 +1768,7 @@ impl<E: CatalogExt> DerefMut for Guard<'_, E> {
 impl Guard<'_, Extra> {
 	/// Set (or replace) a top-level application catalog section, republished on drop.
 	///
-	/// Errors if `name` is a HANG root (`video`, `audio`, `sync`, `text`, `json`, `binary`,
-	/// `stats`, `echo`, `include`, or the retired `archive`, `clock`, `media`, and `timeline`) or an
-	/// MSF root (`version`, `generatedAt`, `isComplete`, `tracks`, or `initDataList`).
+	/// [`Extra::set`] rejects reserved Hang and MSF root names, including retired sections.
 	pub fn set_section(&mut self, name: impl Into<String>, value: serde_json::Value) -> crate::Result<()> {
 		self.save();
 		self.state.catalog.ext.set(name, value)?;
@@ -1760,9 +1791,7 @@ impl<E: CatalogExt> Drop for Guard<'_, E> {
 		if std::thread::panicking() && !self.unwinding {
 			// The edit may be half done: publish nothing, and put back a caller's edit so the next
 			// publish doesn't carry it either.
-			if let Undo::Saved(before) = std::mem::replace(&mut self.undo, Undo::Internal) {
-				self.state.catalog = *before;
-			}
+			self.restore();
 			return;
 		}
 		if let Err(err) = self.publish() {
@@ -1823,10 +1852,9 @@ pub(crate) fn to_msf<E: CatalogExt>(catalog: &Catalog<E>, base: &moq_net::Path) 
 
 /// Convert the base media sections of a hang catalog into MSF tracks.
 ///
-/// MSF names a track by its absolute namespace and wire name. An unresolvable reference, one
-/// a reader would take as the catalog itself ([`names_catalog`](crate::catalog::msf::names_catalog)),
-/// is refused instead of advertising the track on the catalog's broadcast. A later rendition with
-/// the same identity replaces the earlier one.
+/// MSF names a track by its absolute namespace and wire name. Refuse references that current
+/// or older readers would mistake for the catalog broadcast, including shorter suffixes.
+/// A later rendition with the same identity replaces the earlier one.
 fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) -> moq_msf::Catalog<E> {
 	let mut tracks = Vec::new();
 	let reference = |id: &str, config: &dyn Reference| {
@@ -1840,8 +1868,11 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 				};
 				if target == *base {
 					None
-				} else if crate::catalog::msf::names_catalog(&target, base) {
-					tracing::error!(rendition = id, %rel, %base, "MSF readers would take this namespace as the catalog's own");
+				} else if super::msf::names_catalog(&target, base)
+					// Older readers also treat shorter suffixes as self. Remove once moq-mux and @moq/watch ship.
+					|| super::msf::names_catalog(base, &target)
+				{
+					tracing::error!(rendition = id, %rel, %base, "some MSF readers would take this namespace as the catalog's own");
 					return None;
 				} else {
 					Some(target.to_string())
@@ -1877,7 +1908,7 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 		track.codec = Some(config.codec.to_string());
 		track.width = config.coded_width;
 		track.height = config.coded_height;
-		track.framerate = config.framerate;
+		track.framerate = config.framerate.filter(|fps| *fps != 0.0);
 		track.bitrate = config.bitrate;
 		track.init_data = init_data.map(Into::into);
 		track.render_group = Some(1);
@@ -1975,6 +2006,8 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 
 #[cfg(test)]
 mod test {
+	mod framerate;
+
 	use std::collections::BTreeMap;
 
 	use super::super::hang::Consumer;
@@ -2232,19 +2265,24 @@ mod test {
 		}
 	}
 
-	/// A reader takes a namespace aligned with the catalog's tail as the catalog itself, so a
-	/// reference to such a broadcast is refused rather than read from the catalog's broadcast.
 	#[test]
-	fn msf_refuses_references_readers_would_take_as_the_catalog() {
-		let base = moq_net::Path::from_static("room/catalog");
-		for reference in ["../catalog", "./catalog/room/catalog"] {
-			let mut catalog = hang::Catalog::<()>::default();
+	fn msf_omits_self_namespace_and_refuses_ambiguous_references() {
+		let base = moq_net::Path::from_static("composition/composition");
+		let mut catalog = hang::Catalog::<()>::default();
+		for (id, reference) in [
+			("self", "composition"),
+			("parent", "."),
+			("longer", "guest/composition/composition"),
+		] {
 			let mut config = VideoConfig::new(hang::catalog::VideoCodec::VP8);
 			config.container = Container::Loc;
 			config.broadcast = Some(moq_net::path::Relative::new(reference).unwrap());
-			catalog.video.renditions.insert("video".into(), config);
-			assert!(to_msf_media::<()>(&catalog, &base).tracks.is_empty(), "{reference}");
+			catalog.video.renditions.insert(id.into(), config);
 		}
+		let msf = to_msf_media::<()>(&catalog, &base);
+		assert_eq!(msf.tracks.len(), 1);
+		assert_eq!(msf.tracks[0].name, "self");
+		assert_eq!(msf.tracks[0].namespace, None);
 	}
 
 	/// MSF names a track by namespace and name, but a reader keys renditions by name alone, so
@@ -2832,27 +2870,33 @@ mod test {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 
-		let result = catalog.mutate(
-			|catalog| {
-				catalog.video.renditions.insert(
-					"main".to_string(),
-					hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8),
-				);
-				catalog.audio.renditions.insert(
-					"main".to_string(),
-					hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2),
-				);
-			},
-			catalog.next_timestamp(),
-		);
-		assert!(matches!(
-			result,
-			Err(crate::Error::Hang(hang::Error::DuplicateRendition(id))) if id == "main"
-		));
-		assert!(
-			catalog.tracks().hang_track.largest().is_none(),
-			"the refused catalog reached the wire"
-		);
+		for buffered in [false, true] {
+			let reservation = buffered.then(|| catalog.reserve());
+			let before = catalog.snapshot();
+			let result = catalog.mutate(
+				|catalog| {
+					catalog.video.renditions.insert(
+						"main".to_string(),
+						hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8),
+					);
+					catalog.audio.renditions.insert(
+						"main".to_string(),
+						hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2),
+					);
+				},
+				catalog.next_timestamp(),
+			);
+			assert!(matches!(
+				result,
+				Err(crate::Error::Hang(hang::Error::DuplicateRendition(id))) if id == "main"
+			));
+			assert!(
+				catalog.tracks().hang_track.largest().is_none(),
+				"the refused catalog reached the wire"
+			);
+			assert_eq!(catalog.snapshot(), before);
+			drop(reservation);
+		}
 	}
 
 	#[test]
@@ -3112,6 +3156,20 @@ mod test {
 				.unwrap();
 		}
 		video
+	}
+
+	/// `sent` reads one track's counters as `stats` reports them, and enrolls no unknown key.
+	#[tokio::test(start_paused = true)]
+	async fn sent_reads_one_tracks_stats() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+		let _video = video0(&mut broadcast, &catalog, &[0, 2_000]);
+
+		let sent = catalog.sent("video0").unwrap();
+		assert_eq!((sent.frames, sent.bytes), (2, 2 * b"keyframe".len() as u64));
+		assert_eq!(Some(sent), catalog.stats().remove("video0"));
+		assert_eq!(catalog.sent("audio0"), None);
+		assert!(!catalog.stats().contains_key("audio0"));
 	}
 
 	/// A hinted track declares its hint, not what it measured, once a window has closed.

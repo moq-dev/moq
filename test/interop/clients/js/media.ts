@@ -165,6 +165,12 @@ if (
 }
 const publisherEngine = requestedPublisher as Engine;
 const playerEngine = requestedPlayer as Engine;
+if (publisherEngine !== "chromium" && selected.delete("capture-denial")) {
+	console.error(
+		`SKIP capture-denial: Playwright cannot change camera and microphone grants mid-context in ${publisherEngine}`,
+	);
+	if (selected.size === 0) process.exit(SKIPPED);
+}
 const wants = (name: Case) => selected.has(name);
 
 // process.exit narrows `url` above, but not inside the function declarations below.
@@ -872,17 +878,18 @@ async function capabilities(browser: Browser, engine: Engine, role: Role): Promi
 		} finally {
 			await page.close();
 		}
+		const publisher = native ? undefined : observed.get(publisherEngine)?.found;
 		console.error(`=== engine capabilities: ${engine} ${record.version} ===`);
 		for (const [name, ok] of Object.entries(record.found)) console.error(`  ${ok ? "yes" : "NO "} ${name}`);
 		console.error(
-			`  engine matrix: ${JSON.stringify({ engine, version: record.version, publisherMissing: missing(record.found, "publisher"), playerMissing: missing(record.found, "player") })}`,
+			`  engine matrix: ${JSON.stringify({ engine, version: record.version, publisherMissing: missing(record.found, "publisher"), playerMissing: missing(record.found, "player", publisher) })}`,
 		);
 		if (engine === "webkit")
 			console.error(
 				"  Playwright WebKit is not Safari; Safari transport and device defects still need a manual run",
 			);
 	}
-	const absent = missing(record.found, role);
+	const absent = missing(record.found, role, native ? undefined : observed.get(publisherEngine)?.found);
 	check(
 		absent.length === 0,
 		"capabilities",
@@ -901,16 +908,15 @@ const browsers: Browser[] = [];
 
 // One browser per role. Chromium's default autoplay behavior varies with engagement and when the
 // graph is built, so require a gesture in this QA run. Pages in one browser share a renderer
-// scheduler, and the one that is not frontmost is throttled and reported hidden. Chromium plays to
-// its fake output clock: on the private null sink interop.sh provides for Firefox, Chromium's graph
-// barely advances.
+// scheduler, and the one that is not frontmost is throttled and reported hidden.
 async function browserFor(role: Role, args: string[] = []): Promise<Browser> {
 	const engine = role === "publisher" ? publisherEngine : playerEngine;
 	console.error(`=== launching ${engine} ${role} ===`);
+	// Chromium barely advances on the private PulseAudio sink interop.sh starts for Firefox on
+	// Linux. Elsewhere leave output at its default. Headless Playwright already passes --mute-audio.
+	const output = process.platform === "linux" ? ["--disable-audio-output"] : [];
 	const browser = await launch(
-		engine === "chromium"
-			? ["--autoplay-policy=document-user-activation-required", "--disable-audio-output", ...args]
-			: [],
+		engine === "chromium" ? ["--autoplay-policy=document-user-activation-required", ...output, ...args] : [],
 		engine,
 	);
 	browsers.push(browser);

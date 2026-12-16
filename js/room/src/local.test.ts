@@ -55,7 +55,7 @@ function setup() {
 	return { local, bandwidth, screen: sources.at(-1) as FakeSource, broadcasts: { camera, screen: screenBroadcast } };
 }
 
-// Replays LeavingStopsPublishing in `verify/Room.tla`: a participant who has not joined, or has
+// Replays LeavingStopsPublishing in `flow.test.ts`: a participant who has not joined, or has
 // left, neither publishes nor encodes their screen, even with a live share.
 test("a screen share publishes only while joined", async () => {
 	const { local, screen, broadcasts } = setup();

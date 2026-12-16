@@ -1734,6 +1734,23 @@ async function livePlayback(burst: number, priority?: Signal<number>) {
 		sync,
 		enabled,
 		error: decoder.out.error,
+		// A muted preview observing the same arrivals through its own subscription.
+		preview(path: Moq.Path.Valid) {
+			enabled.set(false);
+			const consumer = new Container.Consumer(track.subscribe({ ranges: [{}] }), {
+				format: new Container.Legacy.Format("audio"),
+				delay: { min: Duration.millis(33), max: Duration.millis(33) },
+			});
+			const video = sync.track({ target: new Signal(Duration.millis(33)), active: () => ({ path, consumer }) });
+			const drain = async () => {
+				for (;;) {
+					const read = await consumer.next();
+					if (!read) return;
+					if (read.kind === "frame") video.received(read.frame.timestamp, read.frame.arrival);
+				}
+			};
+			return { consumer, video, drained: drain() };
+		},
 		// Lose one whole group without changing the following media timestamps or arrival cadence.
 		// An open fill nobody serves stands in for a session's feed, which owes the group until the
 		// reader gives up on it.
@@ -1812,6 +1829,28 @@ async function livePlayback(burst: number, priority?: Signal<number>) {
 			clock.installed.close();
 		},
 	};
+}
+
+for (const same of [true, false]) {
+	it(`first unmute ${same ? "inherits the preview estimate" : "starts cold on another media path"}`, async () => {
+		outputLatency = 0.1;
+		const playback = await livePlayback(1);
+		const { consumer, video, drained } = playback.preview(same ? Moq.Path.empty() : Moq.Path.from("other"));
+		try {
+			await playback.run(20_000);
+			const warm = consumer.spread.peek().asMillis();
+			expect(warm).toBeLessThan(33);
+			expect(playback.sync.out.delay.peek().asMillis()).toBe(33);
+			playback.enabled.set(true);
+			await playback.run(20_100);
+			expect(playback.sync.out.delay.peek().asMillis()).toBe((same ? warm : 100) + 10 + 100);
+		} finally {
+			video.close();
+			consumer.close();
+			await drained;
+			await playback.close();
+		}
+	});
 }
 
 // The arrival estimate and the ordered read are two subscriptions to one track, and the publisher

@@ -136,7 +136,7 @@ impl Pace {
 		if now < self.next {
 			return false;
 		}
-		self.next = now.saturating_add(self.interval);
+		self.next = super::channel::next_slot(self.next, now, self.interval);
 		true
 	}
 }

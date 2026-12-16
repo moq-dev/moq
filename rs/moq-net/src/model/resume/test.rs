@@ -6,6 +6,22 @@ use futures::FutureExt;
 use super::*;
 use crate::{SessionError, Timestamp, broadcast};
 
+#[test]
+fn retrying_a_read_yields_and_reopens_the_parked_read() {
+	let wake = Arc::new(Wake::default());
+	let task = kio::Waiter::new(wake.clone().into());
+	let mut idle = None;
+	let mut gate = Idle::start(&mut idle, &task);
+	// Repeated arrivals invalidate successive passes. A finite stream also terminates
+	// on a reader that incorrectly retries every pass inline.
+	let mut arrivals = 0..100;
+	let result = subscriber::retry(gate.waiter(), || arrivals.next().is_none().then_some(Poll::Ready(())));
+	gate.finish(&mut idle, (), result.is_pending());
+	assert!(result.is_pending());
+	assert!(wake.0.load(std::sync::atomic::Ordering::Relaxed));
+	assert!(!Idle::parked(&idle, (), &task));
+}
+
 /// A route's copy of the track.
 fn copy() -> track::Producer {
 	track::Producer::new(
@@ -225,6 +241,41 @@ fn a_routed_frame_evicted_while_arriving_resumes_on_a_flight() {
 	}
 	assert_eq!(rest, payload[2..], "past the bytes already read");
 	drop(arriving);
+}
+
+#[test]
+#[cfg(feature = "async")]
+fn an_evicted_frame_finishes_from_a_retained_copy_after_conclusion() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&logical, HOUR);
+	write(&a, 0);
+	let _lease = recv(&mut sub);
+	let b = copy();
+	routes.serve(b.consume());
+	let live = b.create_empty(group::Info { start: 1 }).unwrap();
+	let handle = live.handle();
+	let mut arriving = live
+		.create_frame(crate::frame::Info {
+			size: 4,
+			timestamp: ts(1),
+		})
+		.unwrap();
+	arriving.write(bytes::Bytes::from_static(b"ab")).unwrap();
+	let mut group = recv(&mut sub);
+	let waiter = kio::Waiter::noop();
+	let Poll::Ready(Ok(Some(mut frame))) = group.poll_next_frame(&waiter) else {
+		panic!("a frame")
+	};
+	assert!(matches!(frame.poll_read_chunk(&waiter), Poll::Ready(Ok(Some(chunk))) if chunk == b"ab"[..]));
+	let mut late = a.create_empty(group::Info { start: 1 }).unwrap();
+	late.write_frame(Frame::new(ts(1), b"abcd".as_ref())).unwrap();
+	late.finish().unwrap();
+	routes.conclude();
+	handle.shed_all();
+	assert!(matches!(frame.poll_read_chunk(&waiter), Poll::Ready(Ok(Some(chunk))) if chunk == b"cd"[..]));
 }
 
 /// A front that ends cleanly on the evicted copy, or concludes on it, replaces nothing, so
@@ -609,6 +660,14 @@ async fn a_routed_reader_places_a_range_past_one_still_waiting() {
 			})
 		]
 	);
+
+	// Once the initial snapshot is consumed, only the copy's new placement reaches the front.
+	assert!(floored.take_changes().is_none());
+	assert_eq!(floored.take_changes(), Some(BTreeSet::new()));
+	serving.time_starts([(500, Some(400))]);
+	assert_eq!(floored.take_changes(), Some(BTreeSet::from([0])));
+	assert_eq!(floored.resolved_range(0).unwrap().start, 400);
+	assert_eq!(floored.take_changes(), Some(BTreeSet::new()));
 }
 
 /// A switch asks the next copy for a live join the serving copy placed as that join,
@@ -717,6 +776,7 @@ fn a_front_reader_reports_its_ranges_as_a_plain_reader_does() {
 		assert!(!sub.covered(0, &RangeSet::from_iter([0..5])), "routed={routed}");
 		assert!(sub.covered(0, &RangeSet::from_iter([0..6])), "routed={routed}");
 		let unread = track::Unread {
+			after_expiry: None,
 			start: 0,
 			end: None,
 			delivered: &Delivered::default(),
@@ -765,6 +825,29 @@ fn an_ordered_read_ended_under_a_cap_reads_on_once_it_rises() {
 			rest.push(group.start);
 		}
 		assert_eq!(rest, [1, 2], "routed={routed}");
+	}
+}
+
+/// A copy yielding while it walks off stale groups can still have the first
+/// fresh group, ahead of what the new route already holds.
+#[kio::test]
+async fn ordered_expiry_does_not_let_a_new_route_pass_the_old_one() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&logical, Duration::from_millis(3));
+	append(&a, 0);
+	assert_eq!(drain(&mut sub, true), [0]);
+	for key in 1..=512 {
+		append(&a, key);
+	}
+	let b = copy();
+	append(&b, 513);
+	routes.serve(b.consume());
+	for key in 509..=513 {
+		let next = std::future::poll_fn(|cx| sub.poll_next_group(&kio::Waiter::new(cx.waker().clone()))).await;
+		assert_eq!(next.unwrap().unwrap().start, key);
 	}
 }
 
@@ -1889,6 +1972,88 @@ fn a_skip_on_a_replaced_copy_reaches_its_reader() {
 	assert_eq!(drain_skips(&mut sub), [1..3, 4..6]);
 }
 
+#[test]
+fn floor_skips_wake_the_remaining_reader() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = wire_copy();
+	routes.serve(a.consume());
+	let mut first = unlimited(&logical);
+	let mut other = unlimited(&logical);
+	write(&a, 0);
+	write(&a, 6);
+	for reader in [&mut first, &mut other] {
+		assert_eq!(drain(reader, false), [6, 0]);
+	}
+	let b = wire_copy();
+	write(&b, 6);
+	routes.serve(b.consume());
+	b.skip_groups(1..3);
+	for reader in [&mut first, &mut other] {
+		assert!(matches!(reader.poll_drop(&fresh()), Poll::Ready((run, track::Hole::Skip)) if run == (1..3)));
+	}
+	drop(first);
+	let wake = Arc::new(Wake::default());
+	let waiter = kio::Waiter::new(wake.clone().into());
+	assert!(other.poll_drop(&waiter).is_pending());
+	wake.0.store(false, std::sync::atomic::Ordering::Relaxed);
+	b.skip_groups(4..6);
+	assert!(wake.0.load(std::sync::atomic::Ordering::Relaxed));
+	assert!(matches!(other.poll_drop(&waiter), Poll::Ready((run, track::Hole::Skip)) if run == (4..6)));
+}
+
+#[test]
+fn floor_skips_follow_the_larger_boundary() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = wire_copy();
+	routes.serve(a.consume());
+	let mut high = unlimited(&logical);
+	write(&a, 0);
+	write(&a, 6);
+	let held = recv(&mut high);
+	let b = wire_copy();
+	write(&b, 6);
+	routes.serve(b.consume());
+	let mut low = unlimited(&logical);
+	drop(recv(&mut low));
+	// Only the earlier reader still holds A, so the next switch splits at 10 and 6.
+	write(&a, 10);
+	let c = wire_copy();
+	write(&c, 10);
+	c.skip_groups(1..3);
+	c.skip_groups(7..9);
+	routes.serve(c.consume());
+	assert!(matches!(low.poll_drop(&fresh()), Poll::Ready((run, track::Hole::Skip)) if run == (1..3)));
+	assert!(matches!(high.poll_drop(&fresh()), Poll::Ready((run, track::Hole::Skip)) if run == (1..3)));
+	assert!(matches!(high.poll_drop(&fresh()), Poll::Ready((run, track::Hole::Skip)) if run == (7..9)));
+	drop(held);
+}
+
+#[test]
+fn floor_skips_reach_a_promoted_fill() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = wire_copy();
+	routes.serve(a.consume());
+	let mut sub = unlimited(&logical);
+	write(&a, 0);
+	write(&a, 6);
+	assert_eq!(drain(&mut sub, false), [6, 0]);
+	let b = wire_copy();
+	write(&b, 6);
+	routes.serve(b.consume());
+	assert!(sub.poll_recv_group(&fresh()).is_pending());
+	let c = wire_copy();
+	write(&c, 7);
+	routes.serve(c.consume());
+	assert_eq!(drain(&mut sub, false), [7]);
+	// B's serving copy drained. Its fill is still waiting for the gap below 6.
+	routes.serve(b.consume());
+	b.skip_groups(1..3);
+	assert!(matches!(sub.poll_drop(&fresh()), Poll::Ready((run, track::Hole::Skip)) if run == (1..3)));
+}
+
 /// A skip the serving copy declared below the floor it was asked from reaches a reader still
 /// owed those groups while it reads a group of the backfill under that floor: the copy's own
 /// drop poll starts at its floor, and the backfill is let go of, keeping its skips, only
@@ -1925,6 +2090,15 @@ fn a_skip_below_the_serving_copys_floor_reaches_its_reader() {
 	}
 	skips.sort_by_key(|run| run.start);
 	assert_eq!(skips, [1..3, 4..6]);
+
+	// Releasing the backfill must not make every subsequent live skip consume the
+	// logical track's skip budget. The serving subscription reports those directly.
+	drop(held);
+	write(&b, 0);
+	drop(drain(&mut sub, false));
+	b.skip_groups(7..9);
+	assert!(matches!(sub.poll_drop(&fresh()), Poll::Ready((run, track::Hole::Skip)) if run == (7..9)));
+	assert_eq!(routes.skips.hole_end(7), None);
 }
 
 /// As [`a_skip_below_the_serving_copys_floor_reaches_its_reader`], with the serving copy
@@ -2413,6 +2587,157 @@ fn a_reader_takes_the_boundary_group_the_serving_copy_dropped() {
 	assert_eq!(dropped(&mut sub), []);
 }
 
+/// A replaced copy holding only the header of the group at its cap, the newest it holds,
+/// offers that group for the reader's budget after the serving copy passes the cap, and no
+/// longer, even though the reader never parks: it always finds a newer group to take. Handed
+/// out later, the read would continue from the serving copy's cached copy, past the budget.
+#[kio::test]
+async fn a_held_header_ages_out_while_the_reader_takes_newer_groups() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	let budget = Duration::from_secs(2);
+	let mut sub = subscribe(&logical, budget);
+	write(&a, 0);
+	assert_eq!(drain(&mut sub, false), [0]);
+	// Only the header of group 1 arrives through `a`, which raises the switch's boundary to it.
+	let _header = a.create_empty(group::Info { start: 1 }).unwrap();
+
+	let b = copy();
+	routes.serve(b.consume());
+	write(&b, 1);
+	// Newest first, the reader takes each newer group as it lands, and group 1 never goes first.
+	for key in 2..5 {
+		write(&b, key);
+		assert_eq!(recv(&mut sub).start, key);
+		kio::clock::sleep(Duration::from_secs(1)).await;
+	}
+	// Group 2 landed on the serving copy three seconds ago, past the budget.
+	assert_eq!(
+		drain(&mut sub, false),
+		Vec::<u64>::new(),
+		"a held header outlived the budget"
+	);
+}
+
+/// A replaced copy holding only the header of the group at its cap offers that group no longer
+/// than the reader's budget after its successor landed on the serving copy, however long the
+/// reader went without looking.
+#[kio::test]
+async fn a_held_header_ages_out_while_the_reader_pauses() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&logical, Duration::from_secs(2));
+	write(&a, 0);
+	assert_eq!(drain(&mut sub, false), [0]);
+	let _header = a.create_empty(group::Info { start: 1 }).unwrap();
+
+	let b = copy();
+	routes.serve(b.consume());
+	write(&b, 1);
+	write(&b, 2);
+	kio::clock::sleep(Duration::from_secs(3)).await;
+	assert_eq!(drain(&mut sub, false), [2], "a held header outlived the budget");
+}
+
+/// A fetched group raises the switch boundary but never joins the live arrivals.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_held_header_ages_out_past_a_fetched_group() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = received_copy();
+	let dynamic = a.requests();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&logical, Duration::from_secs(2));
+	write(&a, 0);
+	assert_eq!(drain(&mut sub, false), [0]);
+	let _header = a.create_empty(group::Info { start: 1 }).unwrap();
+	let fetching = a.consume().fetch_group(2, None);
+	let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
+	request.accept(None).unwrap().unwrap().finish().unwrap();
+	let _fetched = fetching.now_or_never().unwrap().unwrap();
+
+	let b = copy();
+	routes.serve(b.consume());
+	write(&b, 3);
+	kio::clock::sleep(Duration::from_secs(3)).await;
+	assert_eq!(drain(&mut sub, false), [3]);
+}
+
+/// The successor's arrival is on the serving track behind the inner front.
+#[kio::test]
+async fn a_held_header_ages_out_behind_a_nested_front() {
+	let routes = Producer::new();
+	let outer = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&outer, Duration::from_secs(2));
+	write(&a, 0);
+	assert_eq!(drain(&mut sub, false), [0]);
+	let _header = a.create_empty(group::Info { start: 1 }).unwrap();
+
+	let inner_routes = Producer::new();
+	let inner = logical(&inner_routes);
+	let b = copy();
+	inner_routes.serve(b.consume());
+	routes.serve(inner.consume());
+	write(&b, 2);
+	assert_eq!(recv(&mut sub).start, 2);
+	kio::clock::sleep(Duration::from_secs(3)).await;
+	assert!(sub.poll_recv_group(&kio::Waiter::noop()).is_pending());
+}
+
+/// A backlog delivered at once can still age out the header by presentation time.
+#[test]
+fn a_held_header_ages_out_by_presentation_time() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&logical, Duration::from_secs(2));
+	write(&a, 0);
+	assert_eq!(drain(&mut sub, false), [0]);
+	let _header = a.create_empty(group::Info { start: 1 }).unwrap();
+
+	let b = copy();
+	routes.serve(b.consume());
+	// Group `key` presents at `key` seconds: the newest is three seconds past where group 1 ends.
+	for key in 1..6 {
+		let mut group = b.create_empty(group::Info { start: key }).unwrap();
+		group.write_frame(Frame::new(ts(key * 1000), b"x".as_ref())).unwrap();
+		group.finish().unwrap();
+	}
+	let read = drain(&mut sub, false);
+	assert!(!read.contains(&1), "a held header outlived the budget: {read:?}");
+}
+
+/// A replaced copy's group under the reader's local cap is judged only by the serving copy's
+/// groups under that cap: newer groups it holds past the cap for other readers supersede nothing
+/// of this reader's, even under no budget at all.
+#[test]
+fn a_capped_reader_takes_a_held_group_the_serving_copy_passed_past_its_cap() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = copy();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&logical, Duration::ZERO);
+	sub.set_range(..2);
+	write(&a, 0);
+	assert_eq!(drain(&mut sub, false), [0]);
+	write(&a, 1);
+
+	let b = copy();
+	for key in 2..5 {
+		write(&b, key);
+	}
+	routes.serve(b.consume());
+	assert_eq!(drain(&mut sub, false), [1], "a fresh group under the cap was lost");
+}
+
 /// A received stale run the reader held back is unknown again once a new upstream
 /// subscription supersedes it on the serving copy, which may deliver it, so it is not
 /// reported meanwhile.
@@ -2580,8 +2905,9 @@ fn a_lowered_start_waits_on_a_route_yet_to_answer() {
 	assert_eq!(settled, [(1..2, StreamError::NotFound)]);
 }
 
-/// A lowered start walks many kept skips interleaved with the serving copy's stale verdicts
-/// that do not settle the reader, scanning those verdicts only up to each next skip.
+/// A lowered start walks as many kept skips as a track holds, interleaved with the serving
+/// copy's stale verdicts that do not settle the reader, scanning those verdicts only up to each
+/// next skip.
 #[test]
 #[cfg(feature = "async")]
 fn a_lowered_start_walks_kept_skips_among_unsettled_verdicts() {
@@ -2590,7 +2916,7 @@ fn a_lowered_start_walks_kept_skips_among_unsettled_verdicts() {
 	let a = wire_copy();
 	routes.serve(a.consume());
 	let mut sub = unlimited(&logical);
-	const SKIPS: u64 = 30_000;
+	const SKIPS: u64 = track::MAX_FINAL_RUNS as u64;
 	for key in (0..2 * SKIPS).step_by(2) {
 		a.skip_groups(key..key + 1);
 	}
@@ -3034,7 +3360,8 @@ const SHORT: Duration = Duration::from_millis(50);
 
 /// The group a peek reserves, to take later.
 fn peek(sub: &mut track::Subscriber, ordered: bool) -> track::Reserved {
-	let Poll::Ready(Ok(Some(reserved))) = sub.poll_peek_group(ordered, track::Pick::Next, &kio::Waiter::noop()) else {
+	let Poll::Ready(Ok(Some(reserved))) = sub.poll_peek_group(&mut track::Scan::next(ordered), &kio::Waiter::noop())
+	else {
 		panic!("a group to reserve")
 	};
 	reserved
@@ -3809,9 +4136,8 @@ fn a_late_group_on_a_parked_route_asks_it_nothing() {
 	assert_eq!(drain(&mut sub, false), [1]);
 }
 
-/// A time start an edit adds under the serving copy's resume point, over history the
-/// reader's budget folded before any range held it, reads the groups the route holds there:
-/// placed at its time, it owes what the fold took, which the backfill then asks for.
+/// The fold counted every key below the resume point, but no range judged the time
+/// the edit adds. Only the replacement can place it at the containing group.
 #[test]
 #[cfg(feature = "async")]
 fn an_added_time_start_over_folded_history_below_the_resume_point_reads_it() {
@@ -3823,15 +4149,13 @@ fn an_added_time_start_over_folded_history_below_the_resume_point_reads_it() {
 	let mut sub = logical.consume().subscribe(latest).now_or_never().unwrap().unwrap();
 	write(&a, 10);
 	assert_eq!(drain(&mut sub, false), [10]);
-	write(&a, 12);
-	assert_eq!(drain(&mut sub, false), [12]);
-	let b = copy();
-	for key in [7, 10, 12] {
-		write(&b, key);
-	}
+	write(&a, 11);
+	assert_eq!(drain(&mut sub, false), [11]);
+	assert!(sub.record().delivered.is_unjudged(5));
+	let b = track::Request::new(Arc::new(broadcast::Info::default()), "video");
 	routes.serve(b.consume());
-	write(&b, 13);
-	assert_eq!(drain(&mut sub, false), [13]);
+	assert!(drain(&mut sub, false).is_empty());
+	a.abort(Error::Stream(StreamError::Cancel)).unwrap();
 
 	sub.edit(track::Edit {
 		placed: Default::default(),
@@ -3846,7 +4170,23 @@ fn an_added_time_start_over_folded_history_below_the_resume_point_reads_it() {
 		)],
 	})
 	.unwrap();
-	assert_eq!(drain(&mut sub, false), [7]);
+	assert!(drain(&mut sub, false).is_empty());
+	assert!(sub.resolved_range(1).is_none());
+	let mut b = b.accept(crate::track::Info::timed());
+	b.received();
+	b.anchored();
+	b.start_at(11).unwrap();
+	// The live feed cannot answer the history request. Keep asking until it is placed.
+	assert!(sub.poll_recv_group(&fresh()).is_pending());
+	assert!(asked_for(&b, 5), "{:?}", b.subscription());
+	for key in [4, 7, 11, 13] {
+		write(&b, key);
+	}
+	b.skip_groups(5..7);
+	let mut read = drain(&mut sub, false);
+	read.sort_unstable();
+	assert_eq!(sub.resolved_range(1).map(|r| r.start), Some(4));
+	assert_eq!(read, [4, 7, 13]);
 }
 
 /// A bounded read through a nested front ends once its window is handed out, and not
@@ -4128,7 +4468,7 @@ fn a_lost_drain_under_a_backfill_is_asked_with_a_time_start_at_the_resume_point(
 	routes.serve(b.consume());
 	assert_eq!(peek(&mut sub, false).key(), 4);
 	assert!(!asked_for(&b, 1), "{:?}", b.subscription());
-	a.evict(1);
+	a.evict_expired_group(1);
 	assert_eq!(drain(&mut sub, false), [4, 1]);
 	assert!(asked_for(&b, 1), "{:?}", b.subscription());
 }
@@ -4156,8 +4496,8 @@ fn a_group_a_draining_copy_loses_is_backfilled() {
 		// for neither.
 		assert_eq!(peek(&mut sub, false).key(), 3);
 		match debt {
-			true => a.evict_for_debt(2),
-			false => a.evict(2),
+			true => a.evict(2),
+			false => a.evict_expired_group(2),
 		}
 		assert_eq!(drain(&mut sub, false), [3, 1], "debt {debt}");
 		// Parked with group 2 lost to a reader that already waits on the rest.
@@ -4194,7 +4534,7 @@ fn an_ordered_read_asks_for_a_lost_drain_before_passing_it() {
 	assert_eq!(group.start, 1);
 	assert!(!asked_for(&b, 2), "{:?}", b.subscription());
 	write(&b, 2);
-	a.evict(2);
+	a.evict_expired_group(2);
 	assert_eq!(drain(&mut sub, true), [2, 3]);
 }
 
@@ -4232,7 +4572,7 @@ fn an_ordered_read_waits_for_a_lost_group_the_serving_route_answers_late() {
 		write(&a, 2);
 		write(&a, 3);
 		if before {
-			a.evict(2);
+			a.evict_expired_group(2);
 		}
 		let mut b = received_copy();
 		let fills = b.requests();
@@ -4259,7 +4599,7 @@ fn an_ordered_read_waits_for_a_lost_group_the_serving_route_answers_late() {
 		};
 		assert_eq!(group.start, 1);
 		if !before {
-			a.evict(2);
+			a.evict_expired_group(2);
 		}
 		assert_eq!(drain(&mut sub, true), [0u64; 0], "{case}");
 		assert!(asked_for(&b, 2), "{case}: {:?}", b.subscription());
@@ -4317,7 +4657,7 @@ fn an_ordered_bounded_read_waits_for_a_lost_groups_head() {
 		panic!("the replaced copy's group 1");
 	};
 	assert_eq!(group.start, 1);
-	a.evict(2);
+	a.evict_expired_group(2);
 	assert_eq!(drain(&mut sub, true), [0u64; 0]);
 	let track::Received::Group(mut tail) = b.create_group_at(group::Info { start: 2 }, 1, 0..0).unwrap() else {
 		panic!("nothing else holds group 2");
@@ -4349,7 +4689,7 @@ fn an_ordered_read_waits_for_a_lost_group_while_the_serving_route_is_unanswered(
 	for key in 1..4 {
 		write(&a, key);
 	}
-	a.evict(2);
+	a.evict_expired_group(2);
 	let request = track::Request::new(Arc::new(broadcast::Info::default()), "video");
 	routes.serve(request.consume());
 	assert_eq!(drain(&mut sub, true), [1]);
@@ -4382,7 +4722,7 @@ fn an_ordered_read_reads_a_drain_its_copy_got_again_without_its_head() {
 		panic!("the replaced copy's group 1");
 	};
 	assert_eq!(group.start, 1);
-	a.evict(2);
+	a.evict_expired_group(2);
 	let track::Received::Group(mut tail) = a.create_group_at(group::Info { start: 2 }, 1, 0..0).unwrap() else {
 		panic!("nothing else holds group 2");
 	};
@@ -4435,7 +4775,7 @@ async fn a_group_a_draining_copy_gives_up_is_backfilled() {
 		// still does.
 		kio::clock::sleep(Duration::from_millis(1200)).await;
 		if evicted {
-			a.evict(1);
+			a.evict_expired_group(1);
 		}
 		if drops {
 			assert_eq!(dropped(&mut sub), []);
@@ -5934,7 +6274,7 @@ fn the_fronts_subscription_keeps_where_a_live_join_resolved() {
 	let mut sub = routes.consume().subscribe(preferences.clone(), None);
 	let mut record = Record::default();
 	let Poll::Ready(Ok(Some(candidate))) =
-		sub.poll_peek_group(false, track::Pick::Next, false, &mut record, &kio::Waiter::noop())
+		sub.poll_peek_group(&mut track::Scan::next(false), false, &mut record, &kio::Waiter::noop())
 	else {
 		panic!("a group to reserve")
 	};
@@ -5989,7 +6329,7 @@ fn the_fronts_subscription_leaves_changed_ranges_past_a_failed_copy() {
 	let mut sub = routes.consume().subscribe(preferences.clone(), None);
 	let mut record = Record::default();
 	let Poll::Ready(Ok(Some(candidate))) =
-		sub.poll_peek_group(false, track::Pick::Next, false, &mut record, &kio::Waiter::noop())
+		sub.poll_peek_group(&mut track::Scan::next(false), false, &mut record, &kio::Waiter::noop())
 	else {
 		panic!("a group to reserve")
 	};
@@ -6042,7 +6382,7 @@ fn the_fronts_subscription_starts_a_time_range_where_the_serving_copy_resolves_i
 		let mut sub = routes.consume().subscribe(preferences.clone(), None);
 		let mut record = Record::default();
 		let Poll::Ready(Ok(Some(candidate))) =
-			sub.poll_peek_group(false, track::Pick::Next, false, &mut record, &kio::Waiter::noop())
+			sub.poll_peek_group(&mut track::Scan::next(false), false, &mut record, &kio::Waiter::noop())
 		else {
 			panic!("a group to reserve")
 		};
@@ -6070,7 +6410,7 @@ fn the_fronts_subscription_starts_a_time_range_where_the_serving_copy_resolves_i
 			true => {
 				routes.serve(b.consume());
 				assert!(matches!(
-					sub.poll_peek_group(false, track::Pick::Next, false, &mut record, &kio::Waiter::noop()),
+					sub.poll_peek_group(&mut track::Scan::next(false), false, &mut record, &kio::Waiter::noop()),
 					Poll::Ready(Ok(Some(_)))
 				));
 			}
@@ -6118,7 +6458,7 @@ fn a_placed_live_join_keeps_its_place_once_the_change_log_overflows() {
 		let mut record = Record::default();
 		let mut next = |sub: &mut Subscriber| {
 			let Poll::Ready(Ok(Some(candidate))) =
-				sub.poll_peek_group(false, track::Pick::Next, false, &mut record, &kio::Waiter::noop())
+				sub.poll_peek_group(&mut track::Scan::next(false), false, &mut record, &kio::Waiter::noop())
 			else {
 				panic!("a group to reserve")
 			};
@@ -7764,7 +8104,7 @@ async fn a_clean_drain_ends_the_wait_for_a_replaced_copys_unread_group_after_a_b
 /// one track: a cursor never forgets what it still holds to hand out.
 #[kio::test]
 async fn a_replaced_copys_unread_late_groups_outlive_the_serving_copys_stale_verdict() {
-	for routed in [false, true] {
+	for (routed, expire) in [(false, false), (true, false), (true, true)] {
 		let routes = Producer::new();
 		let logical = logical(&routes);
 		let a = copy();
@@ -7774,7 +8114,7 @@ async fn a_replaced_copys_unread_late_groups_outlive_the_serving_copys_stale_ver
 		write(&a, 0);
 		write(&a, 5);
 		// Held, so the replaced copy stays subscribed.
-		let _held = recv(&mut sub);
+		let held = recv(&mut sub);
 		assert_eq!(drain(&mut sub, false), [0]);
 		let b = copy();
 		if routed {
@@ -7789,7 +8129,17 @@ async fn a_replaced_copys_unread_late_groups_outlive_the_serving_copys_stale_ver
 		for key in [4, 2, 1] {
 			write(&a, key);
 		}
-		assert_eq!(drain(&mut sub, false), [6, 2, 1], "routed {routed}");
+		drop(held);
+		let _ = sub.poll_drop(&fresh());
+		if expire {
+			// Without a group read, retention ends when the local successors age out.
+			kio::clock::sleep(budget).await;
+			let _ = sub.poll_drop(&fresh());
+			assert!(a.subscription().is_none());
+			assert_eq!(drain(&mut sub, false), [6]);
+		} else {
+			assert_eq!(drain(&mut sub, false), [6, 2, 1], "routed {routed}");
+		}
 	}
 }
 
@@ -7830,6 +8180,52 @@ async fn a_widened_budget_reads_late_groups_landing_on_an_expired_copy_past_a_ha
 		// Wide enough to read the copy again and keep 2 and 1, not 4: 5 arrived past it.
 		sub.update(Subscription::default().with_max(ms(2000))).unwrap();
 		assert_eq!(drain(&mut sub, false), [2, 1], "routed {routed}");
+	}
+}
+
+/// Only the replaced copy holds the finished group at the switch boundary. Its successor
+/// across the switch makes it stale for one second's budget but fresh for two.
+#[kio::test]
+async fn a_widened_budget_recovers_the_switch_boundary() {
+	for nested in [false, true] {
+		let routes = Producer::new();
+		let outer = logical(&routes);
+		let inner_routes = Producer::new();
+		let inner = logical(&inner_routes);
+		let a = copy();
+		if nested {
+			inner_routes.serve(a.consume());
+			routes.serve(inner.consume());
+		} else {
+			routes.serve(a.consume());
+		}
+		let mut sub = subscribe(&outer, Duration::from_secs(1));
+		write(&a, 0);
+		let held = recv(&mut sub);
+		assert_eq!(held.start, 0);
+		if !nested {
+			drop(held);
+		}
+		write(&a, 1);
+
+		let b = copy();
+		routes.serve(b.consume());
+		write(&b, 2);
+		assert_eq!(recv(&mut sub).start, 2);
+		kio::clock::sleep(Duration::from_millis(1500)).await;
+		write(&b, 3);
+		assert_eq!(recv(&mut sub).start, 3);
+		if nested {
+			// The lease keeps the copy while an idle read skips 1. Once 2 goes stale too,
+			// handing out 4 must still leave the gap at 1 open for a wider budget.
+			assert!(sub.poll_recv_group(&kio::Waiter::noop()).is_pending());
+			kio::clock::sleep(Duration::from_millis(1100)).await;
+			write(&b, 4);
+			assert_eq!(drain(&mut sub, false), [4]);
+		}
+		let wider = Duration::from_secs(if nested { 3 } else { 2 });
+		sub.update(Subscription::default().with_max(wider)).unwrap();
+		assert_eq!(drain(&mut sub, false), [1], "nested {nested}");
 	}
 }
 
@@ -8887,9 +9283,12 @@ fn nested_fronts_compact_fresh_skips(base: u64) {
 	const SPACING: u64 = 17;
 	let outer_pool = crate::cache::Pool::new(crate::cache::Config::default().with_capacity(1));
 	let inner_pool = crate::cache::Pool::new(crate::cache::Config::default().with_capacity(1));
-	// Tight source capacity keeps the newest few declared skips while evicting older ones
-	// well before the 16-run full-scan watermark.
-	let source_pool = crate::cache::Pool::new(crate::cache::Config::default().with_capacity(3 * 1024));
+	// Expire the source's skip proofs before the 16-run full-scan watermark.
+	let source_pool = crate::cache::Pool::new(
+		crate::cache::Config::default()
+			.with_capacity(3 * 1024)
+			.with_expiry(Duration::from_secs(4)),
+	);
 
 	let outer_broadcast = Arc::new(broadcast::Info {
 		pool: outer_pool.clone(),
@@ -8937,6 +9336,8 @@ fn nested_fronts_compact_fresh_skips(base: u64) {
 	let mut most_outer = 0;
 	let mut most_inner = 0;
 	for n in 0..200u64 {
+		elapse(&source, Duration::from_secs(1));
+		source.broadcast().pool.sweep();
 		let key = base + n * SPACING;
 		let mut group = source.create_empty(group::Info { start: key }).unwrap();
 		group.write_frame(Frame::new(ts(key), &b"x"[..])).unwrap();
@@ -8955,7 +9356,7 @@ fn nested_fronts_compact_fresh_skips(base: u64) {
 	});
 	assert!(
 		!earliest_retained,
-		"source pool must evict older skips to exercise short skip retention"
+		"source pool must expire older skips to exercise short skip retention"
 	);
 	assert!(
 		most_outer <= 4,

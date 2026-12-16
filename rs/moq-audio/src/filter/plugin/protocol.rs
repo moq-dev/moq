@@ -93,10 +93,7 @@ impl Request {
 	}
 
 	/// The next request, or `None` at a clean end of input.
-	#[cfg_attr(
-		not(any(test, feature = "plugin-host")),
-		expect(dead_code, reason = "the host side, built with `plugin-host`")
-	)]
+	#[cfg(any(test, feature = "plugin-host"))]
 	pub(crate) fn read(input: &mut impl BufRead) -> io::Result<Option<Self>> {
 		let Some(tag) = read_tag(input)? else { return Ok(None) };
 		Ok(Some(match tag {
@@ -131,10 +128,7 @@ impl Request {
 }
 
 impl Response {
-	#[cfg_attr(
-		not(any(test, feature = "plugin-host")),
-		expect(dead_code, reason = "the host side, built with `plugin-host`")
-	)]
+	#[cfg(any(test, feature = "plugin-host"))]
 	pub(crate) fn write(&self, out: &mut impl Write) -> io::Result<()> {
 		match self {
 			Self::Opened { name, latency } => {
@@ -175,10 +169,7 @@ impl Response {
 }
 
 /// Cut a message to what the reader accepts, on a character boundary.
-#[cfg_attr(
-	not(any(test, feature = "plugin-host")),
-	expect(dead_code, reason = "the host side, built with `plugin-host`")
-)]
+#[cfg(any(test, feature = "plugin-host"))]
 fn truncate(message: &str) -> &str {
 	if message.len() <= MAX_STRING {
 		return message;
@@ -208,21 +199,13 @@ fn path_bytes(path: &std::path::Path) -> Vec<u8> {
 }
 
 /// The inverse of [`path_bytes`].
-#[cfg(unix)]
-#[cfg_attr(
-	not(any(test, feature = "plugin-host")),
-	expect(dead_code, reason = "the host side, built with `plugin-host`")
-)]
+#[cfg(all(unix, any(test, feature = "plugin-host")))]
 fn bytes_path(bytes: Vec<u8>) -> io::Result<PathBuf> {
 	use std::os::unix::ffi::OsStringExt;
 	Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
 }
 
-#[cfg(windows)]
-#[cfg_attr(
-	not(any(test, feature = "plugin-host")),
-	expect(dead_code, reason = "the host side, built with `plugin-host`")
-)]
+#[cfg(all(windows, any(test, feature = "plugin-host")))]
 fn bytes_path(bytes: Vec<u8>) -> io::Result<PathBuf> {
 	use std::os::windows::ffi::OsStringExt;
 	let (pairs, odd) = bytes.as_chunks::<2>();
@@ -260,10 +243,7 @@ fn read_tag(input: &mut impl BufRead) -> io::Result<Option<u8>> {
 	input.bytes().next().transpose()
 }
 
-#[cfg_attr(
-	not(any(test, feature = "plugin-host")),
-	expect(dead_code, reason = "the host side, built with `plugin-host`")
-)]
+#[cfg(any(test, feature = "plugin-host"))]
 fn read_u8(input: &mut impl Read) -> io::Result<u8> {
 	let mut buf = [0u8; 1];
 	input.read_exact(&mut buf)?;

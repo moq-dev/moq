@@ -618,7 +618,7 @@ fn serve_worker(spawn: Spawn) -> bool {
 	let accept_failures = failures.clone();
 	handle.spawn(async move {
 		loop {
-			match endpoint.accept().await {
+			match endpoint.accept_connecting().await {
 				Ok(conn) => {
 					accept_handle.spawn(serve_connection(accept_handle.clone(), conn, serve.clone()));
 				}
@@ -639,7 +639,7 @@ fn serve_worker(spawn: Spawn) -> bool {
 }
 
 /// Accept one connection on its worker, then serve it through [`Connection`](crate::Connection).
-async fn serve_connection(handle: moq_uring::Handle, conn: moq_uring::quic::Connection, serve: Serve) {
+async fn serve_connection(handle: moq_uring::Handle, conn: moq_uring::quic::Connecting, serve: Serve) {
 	let remote = conn.remote_address();
 	// Like the tokio listener, a connection that never reaches its SETUP is no session.
 	let request = match moq_tokio::panic::isolate(accept(handle, conn, &serve)).await {
@@ -663,24 +663,19 @@ async fn serve_connection(handle: moq_uring::Handle, conn: moq_uring::quic::Conn
 /// started at the connection's first packet and enforced through the QUIC handshake.
 async fn accept(
 	handle: moq_uring::Handle,
-	conn: moq_uring::quic::Connection,
+	conn: moq_uring::quic::Connecting,
 	serve: &Serve,
 ) -> anyhow::Result<Request> {
 	let deadline = conn.handshake().deadline;
 
-	// Read the link facts now: the handshake below consumes the connection.
 	let remote = conn.remote_address();
-	let sni = conn.server_name().map(str::to_owned);
-	// TLS validated this against the configured roots before the connection
-	// existed, so a chain here is an authenticated peer.
-	let identity = conn.peer_identity().map(|chain| serve.tls.peer(chain));
 
 	// Browsers speak WebTransport; everyone else raw QUIC. The moq version
 	// rides the ALPN for raw QUIC and the WebTransport subprotocol for `h3`.
 	let mut alpn = conn.protocol().map(str::to_owned);
 	let (conn, url) = match conn.protocol() {
 		Some("h3") => {
-			let request = within(deadline, moq_uring::quic::web::Request::accept(conn))
+			let request = within(deadline, moq_uring::quic::web::Request::accept_connecting(conn))
 				.await
 				.context("WebTransport handshake failed")?;
 			let url = request.request().url.clone();
@@ -700,9 +695,15 @@ async fn accept(
 				.context("WebTransport response failed")?;
 			(session, Some(url))
 		}
-		_ => (moq_uring::quic::web::Session::raw(conn), None),
+		_ => (
+			moq_uring::quic::web::Session::raw(within(deadline, conn.establish()).await?),
+			None,
+		),
 	};
 
+	// Both transports have completed TLS, including client certificate validation.
+	let sni = conn.connection().server_name().map(str::to_owned);
+	let identity = conn.connection().peer_identity().map(|chain| serve.tls.peer(chain));
 	let session = moq_uring::transport::Local::new(conn.clone());
 	let handshake = serve
 		.moq

@@ -8,6 +8,7 @@ import { Duration } from "@moq/clock";
 import { type Dispose, race } from "@moq/signals";
 import type * as Announce from "../announced.ts";
 import { routesEqual, type WireRoute } from "../hop.ts";
+import type * as Identity from "../identity.ts";
 import { coveringPrefixes } from "../internal.ts";
 import type { Claim, Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
@@ -22,20 +23,13 @@ export const DISCOVERY_REMOVED =
 /** How long an announce request outlives its last watcher, so a watcher torn down and rebuilt reuses it. */
 const LINGER = Duration.millis(2000);
 
-/**
- * Names one route a session reports: its prefix, and on lite-07 the identity whose claim it is,
- * since a stream reports each identity's claim at a path as its own route.
- */
-type Key = string;
-
-function keyOf(prefix: Path.Valid, route: WireRoute): Key {
-	return route.claimed && route.identity !== undefined ? `${prefix}\u0000${route.identity}` : prefix;
-}
+// Lite-07 reports each identity separately. Older streams report one route per prefix.
+type Key = Identity.Valid | undefined;
 
 /** One announce request open on the session, and the routes it currently reports. */
 interface Interest {
 	readonly announced: Announce.Routes;
-	readonly reported: Set<Key>;
+	readonly reported: Map<Path.Valid, Set<Key>>;
 	/** The pending close, set while nothing at or beneath the prefix is watched. */
 	linger?: () => void;
 	/** Narrower requests nothing watches any more, kept open until this one goes. */
@@ -99,23 +93,33 @@ export function forwardAnnounced(conn: Session, origin: OriginProducer): void {
 	let blind = false;
 
 	const interests = new Map<Path.Valid, Interest>();
-	const routes = new Map<Key, Reported>();
+	const routes = new Map<Path.Valid, Map<Key, Reported>>();
 
 	void serveRequests(conn, origin);
 
 	const report = (interest: Interest, event: Announce.RouteEvent) => {
 		const { prefix, route } = event;
-		const key = keyOf(prefix, route);
+		const key = route.claimed ? route.identity : undefined;
 		if (event.kind === "end" || event.kind === "offline") {
-			unreport(interest, key, event.kind === "end");
+			unreport(interest, prefix, key, event.kind === "end");
 			return;
 		}
-		interest.reported.add(key);
+		let keys = interest.reported.get(prefix);
+		if (!keys) {
+			keys = new Set();
+			interest.reported.set(prefix, keys);
+		}
+		keys.add(key);
 
-		const existing = routes.get(key);
+		let reported = routes.get(prefix);
+		if (!reported) {
+			reported = new Map();
+			routes.set(prefix, reported);
+		}
+		const existing = reported.get(key);
 		if (!existing) {
 			const handle = originWire.receive(prefix, route);
-			routes.set(key, { prefix, handle, reporters: new Map([[interest, route]]) });
+			reported.set(key, { prefix, handle, reporters: new Map([[interest, route]]) });
 			void drive(handle, conn);
 			return;
 		}
@@ -147,17 +151,22 @@ export function forwardAnnounced(conn: Session, origin: OriginProducer): void {
 		}
 	};
 
-	/** Stop `interest` reporting the route `key` names, which its peer `ended` rather than lost. */
-	const unreport = (interest: Interest, key: Key, ended = false) => {
-		interest.reported.delete(key);
-		const existing = routes.get(key);
+	/** Stop reporting one route, distinguishing an explicit end from a lost session. */
+	const unreport = (interest: Interest, prefix: Path.Valid, key: Key, ended = false) => {
+		const keys = interest.reported.get(prefix);
+		if (!keys?.delete(key)) return;
+		if (!keys.size) interest.reported.delete(prefix);
+		const reported = routes.get(prefix);
+		if (!reported) return;
+		const existing = reported.get(key);
 		if (!existing) return;
 		const driving = existing.reporters.keys().next().value === interest;
 		if (!existing.reporters.delete(interest)) return;
 
 		const next = existing.reporters.values().next();
 		if (next.done) {
-			routes.delete(key);
+			reported.delete(key);
+			if (!reported.size) routes.delete(prefix);
 			if (ended) wireOf(existing.handle).end();
 			else existing.handle.close();
 		} else if (driving) {
@@ -198,7 +207,7 @@ export function forwardAnnounced(conn: Session, origin: OriginProducer): void {
 		// Hidden and covering routes are mirrored too; each local reader opts in on its own.
 		const interest: Interest = {
 			announced: conn.routes(prefix, { hidden: true, covering: true, claims: true }),
-			reported: new Set(),
+			reported: new Map(),
 			held: new Map(),
 		};
 		interests.set(prefix, interest);
@@ -228,7 +237,9 @@ export function forwardAnnounced(conn: Session, origin: OriginProducer): void {
 			} finally {
 				synced();
 				snapshot();
-				for (const reported of [...interest.reported]) unreport(interest, reported);
+				for (const [path, keys] of interest.reported) {
+					for (const key of keys) unreport(interest, path, key);
+				}
 
 				interest.announced.close();
 				interest.linger?.();

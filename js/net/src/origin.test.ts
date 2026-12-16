@@ -7,12 +7,21 @@ import { type Consumer as BroadcastConsumer, Producer as BroadcastProducer } fro
 import { askedFirst } from "./claim.test-util.ts";
 import { defined } from "./defined.test-util.ts";
 import { StreamCode, StreamError } from "./error.ts";
-import { type Cost, toHop, WireRoute } from "./hop.ts";
+import { type Cost, type Incarnation, routeInfo, toHop, WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
-import { arrival, compareRoutes, hooks, mostSpecific, presented, spreadHash, superseded } from "./internal.ts";
+import {
+	arrival,
+	bestOfTier,
+	compareRoutes,
+	hooks,
+	mostSpecific,
+	presented,
+	spreadHash,
+	superseded,
+} from "./internal.ts";
 import * as Mint from "./mint.ts";
 import { SessionBroadcast, textFrame } from "./mock.ts";
-import type { Consumer, Table } from "./origin.ts";
+import type { Claim, Consumer, Table } from "./origin.ts";
 import { Producer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { readsFrom } from "./resume.test-util";
@@ -332,6 +341,22 @@ test("a superseded broadcast closes, and its subscribers keep reading", async ()
 	track.finish();
 	track.close();
 	origin.close();
+});
+
+test("claim-served requests end with the origin's close reason", async () => {
+	for (const abort of [undefined, new Error("shutdown")]) {
+		const origin = new Producer();
+		const upstream = new BroadcastProducer();
+		serve(origin, Path.from("room"), provider(upstream));
+		const request = origin.consume().request(Path.from("room/alice"));
+		await settle();
+		expect(request.active.peek()).toBeDefined();
+
+		origin.close(abort);
+		expect(request.closed.peek()).toBe(abort ?? null);
+		request.close();
+		upstream.close();
+	}
 });
 
 test("closing the origin closes every routed broadcast", async () => {
@@ -819,6 +844,8 @@ test("discovery reflects the attached sessions", async () => {
 test("followers share no subscription and follow discovery", () => {
 	const origin = new Producer();
 	const wire = wireOf(origin);
+	// A follower only joins a routing slot once a route covers its path.
+	const claim = origin.claim(Path.empty());
 
 	const subscribers = new Map<Signal<unknown>, number>();
 	const subscribe = Signal.prototype.subscribe;
@@ -854,6 +881,7 @@ test("followers share no subscription and follow discovery", () => {
 
 	for (const request of requests) request.close();
 	seeing();
+	claim.close();
 	origin.close();
 });
 
@@ -2033,7 +2061,11 @@ test("announced lists what lies beneath the prefix while covering views and sess
 	const covering = await announcedView(reader, prefix, { covering: true });
 	expect([...selected.peek().keys()]).toEqual([Path.from("room/lobby/chat")]);
 	expect([...covering.peek().keys()].sort()).toEqual([Path.from("room"), Path.from("room/lobby/chat")]);
-	expect(Array.from(wireOf(reader).advertised.peek()?.keys() ?? []).sort()).toEqual([
+	const advertised = wireOf(reader).advertised;
+	const before = advertised.peek();
+	// Grant-only wakes must be distinguishable from changes to the scoped table.
+	expect(advertised.peek()).toBe(before);
+	expect(Array.from(before?.keys() ?? []).sort()).toEqual([
 		Path.from("cam.hang"),
 		Path.from("room"),
 		Path.from("room/lobby/chat"),
@@ -2041,6 +2073,7 @@ test("announced lists what lies beneath the prefix while covering views and sess
 
 	const nested = origin.claim(Path.from("project/room/lobby/mic"));
 	await new Promise<void>((resolve) => setImmediate(resolve));
+	expect(advertised.peek()?.has(Path.from("room/lobby/mic"))).toBe(true);
 	expect(selected.peek().has(Path.from("room/lobby/mic"))).toBe(true);
 	overlap.setCost(2n);
 	overlap.close();
@@ -2516,7 +2549,8 @@ test("a serving session closing releases quiet origin change listeners", async (
 		for (let i = 0; i < 10; i++) {
 			const closed = new Once<null>();
 			const pending = race([wireOf(origin).changed(), closed]);
-			expect(listeners).toBe(5);
+			// Requests, the combined route table, and sessions.
+			expect(listeners).toBe(3);
 			closed.set(null);
 			expect(await pending).toBeNull();
 			expect(listeners).toBe(0);
@@ -3129,6 +3163,93 @@ test("a broadcast above a pinned request of another identity shadows nothing", a
 	await demanded.catch(() => {});
 });
 
+// Compare each incremental update with the original full pick, including both identities
+// of a restart. Keep the listings and follower open across the entire trace.
+test("received claims settle at the full pick after each arrival, change and withdrawal", async () => {
+	const pool = Path.from("pool");
+	const path = Path.from("pool/job");
+	const identities = ["a", "b", "c"].map(Identity.parse);
+	const step = fc.record({
+		slot: fc.integer({ min: 0, max: 7 }),
+		change: fc.constantFrom("price", "epoch", "identity", "drain", "end"),
+		identity: fc.constantFrom(...identities),
+		cost: fc.bigInt({ min: 0n, max: 3n }),
+	});
+	await fc.assert(
+		fc.asyncProperty(fc.array(step, { minLength: 20, maxLength: 60 }), async (steps) => {
+			const origin = new Producer();
+			const broadcast = new BroadcastProducer();
+			const scoped = origin.scope(path, Path.Prefixes.all());
+			const listing = await announcedView(origin);
+			const covering = await announcedView(scoped, undefined, { covering: true });
+			const follower = origin.follow(path);
+			const held = new Map<number, { claim: Claim; route: WireRoute; arrival: number }>();
+			const serving: Promise<void>[] = [];
+			let next = 0;
+			try {
+				for (const { slot, change, identity, cost } of steps) {
+					const item = held.get(slot);
+					if (!item) {
+						const route = WireRoute.normalize({ identity, cost, claimed: true, draining: false });
+						const claim = wireOf(origin).receive(pool, route);
+						held.set(slot, { claim, route, arrival: next++ });
+						serving.push(
+							(async () => {
+								for await (const request of claim.requested()) request.serve(broadcast);
+							})(),
+						);
+					} else if (change === "end") {
+						wireOf(item.claim).end();
+						held.delete(slot);
+					} else {
+						const old = item.route;
+						switch (change) {
+							case "price":
+								item.route = { ...old, cost };
+								break;
+							case "drain":
+								item.route = { ...old, draining: !old.draining };
+								break;
+							case "epoch":
+								item.route = { ...old, epoch: (old.epoch ?? 0n) + 1n };
+								break;
+							case "identity":
+								item.route = { ...old, identity };
+								break;
+						}
+						if (item.route.identity !== old.identity || item.route.epoch !== old.epoch)
+							item.arrival = next++;
+						wireOf(item.claim).update(item.route);
+					}
+					await settle();
+					const filed = [...held.values()]
+						.sort((a, b) => b.arrival - a.arrival)
+						.map(({ route, arrival }, order) => ({
+							prefix: pool,
+							depth: 1,
+							candidate: route,
+							route,
+							arrival,
+							order,
+						}));
+					const expected = bestOfTier(path, filed)?.route;
+					expect(listing.peek().get(pool)).toEqual(bestOfTier(pool, filed)?.route);
+					expect(covering.peek().get(Path.empty())).toEqual(expected);
+					expect(follower.active.peek()?.identity).toBe(expected?.identity);
+				}
+			} finally {
+				follower.close();
+				await listing.close();
+				await covering.close();
+				origin.close();
+				broadcast.close();
+				await Promise.all(serving);
+			}
+		}),
+		{ seed: 0x6d6f71, numRuns: 60 },
+	);
+});
+
 // Differential: a listing kept current one changed path at a time presents what a listing opened
 // afresh does, on the same origin after every write and on an origin rebuilt from the final routes.
 test("a listing updated per changed path matches one built from scratch", async () => {
@@ -3351,6 +3472,70 @@ test("the newest epoch of an identity is announced in place over a cheaper one",
 });
 
 const NEWER = Identity.parse("01900000-0000-7000-8000-000000000002");
+
+test("signals notify on a new epoch of the same route identity", async () => {
+	const route = WireRoute.normalize({ identity: Identity.random(), epoch: 1n });
+	const first = routeInfo(route);
+	const next = routeInfo({ ...route, epoch: 2n });
+	const token = new Signal(defined(first.incarnation));
+	const info = new Signal(first);
+	let observedToken: Incarnation | undefined;
+	let observedRoute: typeof first | undefined;
+	token.changed((value) => {
+		observedToken = value;
+	});
+	info.changed((value) => {
+		observedRoute = value;
+	});
+
+	token.set(defined(next.incarnation));
+	info.set(next);
+	await yieldNow();
+	expect(observedToken).toBe(next.incarnation);
+	expect(observedRoute).toBe(next);
+});
+
+test("a resolution matches its route incarnation", async () => {
+	const origin = new Producer();
+	const path = Path.from("live");
+	const routes = origin.consume().routes();
+	const source = new BroadcastProducer();
+	const standalone = source.consume();
+	expect(standalone.incarnation).toBeUndefined();
+	standalone.close();
+	const tokens = new Set<Incarnation>();
+	const held = [];
+	for (const [identity, epoch, cost, kind] of [
+		[IDENTITY, 1n, 3n, "start"],
+		[IDENTITY, 2n, 2n, "update"],
+		[NEWER, 2n, 1n, "restart"],
+	] as const) {
+		const close = serve(origin, path, () => source.consume(), { identity, epoch, cost, hops: [PEER] });
+		const event = defined(await routes.next());
+		expect(event.kind).toBe(kind);
+		const token = defined(routeInfo(event.route).incarnation);
+		expect(tokens.has(token)).toBe(false);
+		tokens.add(token);
+		const request = origin.consume().request(path);
+		await settle();
+		const resolved = defined(request.active.peek());
+		expect(resolved.incarnation).toBe(token);
+		const listing = origin.consume().announced();
+		expect((await listing.next())?.route.incarnation).toBe(token);
+		listing.close();
+		held.push({ close, request, resolved, token });
+	}
+	for (const { close, request, resolved, token } of held) {
+		const clone = resolved.clone();
+		expect(clone.incarnation).toBe(token);
+		clone.close();
+		request.close();
+		close();
+	}
+	source.close();
+	routes.close();
+	origin.close();
+});
 
 test("demand held across an identity change asks again, unless it named the old identity", async () => {
 	const origin = new Producer();

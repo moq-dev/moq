@@ -143,6 +143,10 @@ test("unsupported after AUTH_OK is an AUTH_ERROR on the wire", async () => {
 	expect((reply as AuthError).code).toBe(0x30);
 });
 
+test("an unknown AUTH reply closes its session", async () => {
+	await assertSessionViolation(await roundTrip((w) => w.u53(2)));
+});
+
 test("malformed AUTH_OK closes its session", async () => {
 	for (const pattern of ["room/**", "/room", Array(33).fill("room").join("/"), undefined]) {
 		const reader = await roundTrip(async (w) => {

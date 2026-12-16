@@ -7,6 +7,7 @@
 import type * as Moq from "@moq/net";
 import * as Publish from "@moq/publish";
 import { Effect, type Getter, type GetterInit, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+import { publishScreen } from "./flow.ts";
 import { type Preview, serve, type UserProps, userFields } from "./metadata.ts";
 import { broadcastPath, KIND } from "./path.ts";
 
@@ -196,7 +197,7 @@ export class Local {
 		this.#signals.cleanup(() => cameraBroadcast.close());
 
 		this.#signals.run((effect) => {
-			this.#screenPublished.set(effect.get(this.enabled) && effect.get(this.#screenLive));
+			this.#screenPublished.set(publishScreen(effect.get(this.enabled), () => effect.get(this.#screenLive)));
 		});
 
 		const screenBroadcast = new Publish.Broadcast({

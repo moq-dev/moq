@@ -125,6 +125,12 @@ public enum Audio {
             try await ffi.next()
         }
 
+        /// Delivered PCM sample rate in Hz after resampling.
+        public var sampleRate: UInt32 { ffi.sampleRate() }
+
+        /// Delivered PCM channel count after remixing.
+        public var channels: UInt32 { ffi.channels() }
+
         /// The playout delay to hold ahead of the playhead: the fixed `DecoderOutput.delay.min`,
         /// or with `DecoderOutput.estimate` the estimate from every frame read so far.
         public var delay: TimeInterval { ffi.delay() }

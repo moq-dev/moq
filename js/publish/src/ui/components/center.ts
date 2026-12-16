@@ -10,6 +10,12 @@ const OPTIONS: { id: SourceType; label: string; svg: string }[] = [
 	{ id: "file", label: "File", svg: file },
 ];
 
+/** Sources available when the picker opens. */
+export function sourceOptions() {
+	const canShare = typeof navigator !== "undefined" && typeof navigator.mediaDevices?.getDisplayMedia === "function";
+	return OPTIONS.filter((option) => option.id !== "screen" || canShare);
+}
+
 function pick(publish: MoqPublish, source: SourceType) {
 	publish.source = source;
 	publish.visible = "always";
@@ -19,10 +25,18 @@ function pick(publish: MoqPublish, source: SourceType) {
 
 function sourcePicker(parent: Effect, publish: MoqPublish): HTMLElement {
 	const picker = DOM.create("div", { className: "picker" });
-	picker.appendChild(DOM.create("div", { className: "picker-title" }, "Choose a source to go live"));
+	const error = parent.get(publish.cameraError);
+	const title = error?.name === "NotFoundError" ? "No camera found" : "Camera unavailable";
+	picker.appendChild(
+		DOM.create(
+			"div",
+			{ className: "picker-title", role: error ? "alert" : undefined },
+			error ? title : "Choose a source to go live",
+		),
+	);
 
 	const options = DOM.create("div", { className: "picker-options" });
-	for (const opt of OPTIONS) {
+	for (const opt of sourceOptions()) {
 		const button = DOM.create("button", { className: "picker-option", type: "button" });
 		button.append(icon(opt.svg), DOM.create("span", {}, opt.label));
 		parent.event(button, "click", () => pick(publish, opt.id));

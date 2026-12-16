@@ -3,7 +3,7 @@
 
 use kio::clock::Wall;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Poll, ready};
 use std::time::Duration;
@@ -16,7 +16,7 @@ use moq_mux::container::fmp4::Muxer;
 
 use super::driver::Owner;
 use super::playlist::{Segment, Snapshot};
-use super::{grid, mpd, renditions, segments};
+use super::{Source, Sources, grid, mpd, renditions, segments};
 use crate::Result;
 
 /// Fallback advertised bitrates when the catalog doesn't carry one.
@@ -80,11 +80,11 @@ impl Kind {
 const FEED_MAX_DELAY: Duration = Duration::from_secs(30);
 
 fn feed_range() -> moq_net::track::Range {
-	moq_net::track::Start::Live {
+	moq_net::track::Range::from(moq_net::track::Start::Live {
 		min: Some(FEED_MAX_DELAY),
 		max: Some(FEED_MAX_DELAY),
-	}
-	.into()
+	})
+	.with_order(moq_net::track::Order::Ascending)
 }
 
 /// A built init segment, with the content hash that versions its URL (`init.{hash}.mp4`).
@@ -133,6 +133,7 @@ enum Config {
 /// The broadcast serving this rendition's media. A sibling that ends ends the rendition: it is
 /// never rebound onto whatever serves the path next.
 struct Media {
+	catalog: Source,
 	lazy: bool,
 	handle: Mutex<Handle>,
 	track: String,
@@ -259,6 +260,7 @@ impl Media {
 			let _ = handle.poll_capture(track, &kio::Waiter::noop());
 		}
 		Ok(Self {
+			catalog: Source::new(source.broadcast().info()),
 			lazy,
 			handle: Mutex::new(handle),
 			track: track.to_string(),
@@ -279,11 +281,16 @@ impl Media {
 		self.poll_sync(&kio::Waiter::noop(), window)
 	}
 
-	/// Register the bound broadcast's close and retain its track before new lookups are refused.
+	/// Register a sibling broadcast's close and retain its track before new lookups are refused.
 	fn poll_sync(&self, waiter: &kio::Waiter, window: &segments::Producer) -> Arc<moq_mux::Binding> {
 		let mut handle = self.handle.lock().expect("media lock poisoned");
 		if !self.lazy && handle.binding.poll_broadcast(waiter).is_ready() {
 			let _ = handle.poll_capture(&self.track, waiter);
+		}
+		// The catalog watcher already owns the lifetime of its own broadcast. Only a
+		// sibling can end independently and needs a close waiter per rendition.
+		if !self.sibling {
+			return handle.binding.clone();
 		}
 		// Closed for good: a cold claim's broadcast closing hands off to its job instead. Once
 		// `Capture::Ready` holds a broadcast, watch that captured broadcast directly so a failed
@@ -295,12 +302,22 @@ impl Media {
 					&& handle.binding.poll_closed(waiter).is_ready()
 			}
 		};
-		if self.sibling && closed {
+		if closed {
 			// End and Restart both drain only the pinned identity. Looking its path up again
 			// could serve a replacement under the old track's rows.
 			window.end();
 		}
 		handle.binding.clone()
+	}
+
+	/// Opening the track settles the binding before it can list rows. The pin survives even
+	/// when a lazy watcher releases its track or a replacement takes over the path.
+	fn source(&self) -> Option<Source> {
+		let handle = self.handle.lock().expect("media lock poisoned");
+		match handle.binding.poll_broadcast(&kio::Waiter::noop()) {
+			Poll::Ready(Ok(broadcast)) => Some(Source::new(broadcast.info())),
+			_ => None,
+		}
 	}
 
 	/// The settled authorization refusal of this rendition's referenced broadcast.
@@ -500,6 +517,39 @@ struct At {
 	media: moq_net::Timestamp,
 }
 
+/// Catalog hints that can change without replacing the media or its window.
+pub(super) struct Metadata {
+	bitrate: Option<u64>,
+	framerate: Option<f64>,
+	enabled: bool,
+	lang: Option<String>,
+	label: Option<String>,
+}
+
+impl From<&AudioConfig> for Metadata {
+	fn from(config: &AudioConfig) -> Self {
+		Self {
+			bitrate: config.bitrate,
+			framerate: None,
+			enabled: config.enabled,
+			lang: config.lang.clone().filter(|lang| !lang.trim().is_empty()),
+			label: config.label.clone().filter(|label| !label.trim().is_empty()),
+		}
+	}
+}
+
+impl From<&VideoConfig> for Metadata {
+	fn from(config: &VideoConfig) -> Self {
+		Self {
+			bitrate: config.bitrate,
+			framerate: config.framerate,
+			enabled: config.enabled,
+			lang: None,
+			label: config.label.clone().filter(|label| !label.trim().is_empty()),
+		}
+	}
+}
+
 /// A single HLS rendition: master-playlist metadata, its window over its media track's groups
 /// numbered on the broadcast's grid (which renders its media playlist), and on-demand segment
 /// fetching.
@@ -508,16 +558,7 @@ pub struct Rendition {
 	pub name: String,
 	/// Whether this rendition is video or audio.
 	pub kind: Kind,
-	/// Advertised bitrate for the master playlist `BANDWIDTH` attribute; read through
-	/// [`bandwidth`](Self::bandwidth), refreshed in place by [`refresh`](Self::refresh).
-	bitrate: RwLock<Option<u64>>,
-	/// The latest catalog framerate (video only), refreshed in place by [`refresh`](Self::refresh):
-	/// the DASH `frameRate`.
-	framerate: RwLock<Option<f64>>,
-	/// Whether the catalog currently enables the rendition, refreshed in place by
-	/// [`refresh`](Self::refresh). A disabled rendition keeps its window and media playlist but
-	/// is left out of the master playlist and the DASH manifest.
-	enabled: AtomicBool,
+	metadata: RwLock<Metadata>,
 	/// Coded width, for the master playlist `RESOLUTION` (video only).
 	pub width: Option<u32>,
 	/// Coded height, for the master playlist `RESOLUTION` (video only).
@@ -772,7 +813,7 @@ impl Rendition {
 	/// The advertised bitrate in bits per second, for the master playlist `BANDWIDTH` attribute
 	/// and the DASH `bandwidth`. Falls back to a per-kind default when the catalog carries none.
 	pub fn bandwidth(&self) -> u64 {
-		self.bitrate().unwrap_or(default_bandwidth(self.kind))
+		self.metadata().bitrate.unwrap_or(default_bandwidth(self.kind))
 	}
 
 	/// Update mutable catalog metadata without resetting the rendition.
@@ -781,26 +822,46 @@ impl Rendition {
 	/// this is the common update by far: rebuilding the rendition for it would reset the playlist
 	/// window, the cached init segment, and `EXT-X-MEDIA-SEQUENCE` several times a minute. A
 	/// disable keeps all three too, so a rendition that re-enables resumes where it was.
-	pub(crate) fn refresh(&self, bitrate: Option<u64>, framerate: Option<f64>, enabled: bool) {
-		*self.bitrate.write().expect("bitrate lock poisoned") = bitrate;
-		*self.framerate.write().expect("framerate lock poisoned") = framerate;
-		self.enabled.store(enabled, Ordering::Relaxed);
+	pub(super) fn refresh(&self, metadata: Metadata) {
+		*self.metadata.write().expect("metadata lock poisoned") = metadata;
+	}
+
+	fn metadata(&self) -> std::sync::RwLockReadGuard<'_, Metadata> {
+		self.metadata.read().expect("metadata lock poisoned")
+	}
+
+	/// The audio rendition's BCP-47 language, when known.
+	pub fn lang(&self) -> Option<String> {
+		self.metadata().lang.clone()
+	}
+
+	/// The latest display label, when supplied by the catalog.
+	pub fn label(&self) -> Option<String> {
+		self.metadata().label.clone()
+	}
+
+	/// Take the language and label from the same catalog update.
+	pub(super) fn audio_variant(&self, uri: String, include: Option<&str>) -> super::master::LiveAudio {
+		let metadata = self.metadata();
+		let name = metadata.label.clone().unwrap_or_else(|| match include {
+			Some(id) => format!("{id}/{}", self.name),
+			None => self.name.clone(),
+		});
+		super::master::LiveAudio {
+			variant: super::master::AudioVariant {
+				name,
+				uri,
+				bandwidth: metadata.bitrate.unwrap_or(DEFAULT_AUDIO_BITRATE),
+				codec: self.codec.clone(),
+			},
+			lang: metadata.lang.clone(),
+		}
 	}
 
 	/// Whether the catalog enables this rendition, so the master playlist and DASH manifest
 	/// list it. The media playlist serves either way.
 	pub(crate) fn is_enabled(&self) -> bool {
-		self.enabled.load(Ordering::Relaxed)
-	}
-
-	/// The latest catalog bitrate, preserving `None` for the per-kind default.
-	fn bitrate(&self) -> Option<u64> {
-		*self.bitrate.read().expect("bitrate lock poisoned")
-	}
-
-	/// The latest catalog framerate.
-	fn framerate(&self) -> Option<f64> {
-		*self.framerate.read().expect("framerate lock poisoned")
+		self.metadata().enabled
 	}
 
 	/// Build a video rendition numbering its media track's groups on a grid of `interval`, timed
@@ -827,9 +888,7 @@ impl Rendition {
 			container,
 			name,
 			kind: Kind::Video,
-			bitrate: RwLock::new(config.bitrate),
-			framerate: RwLock::new(config.framerate),
-			enabled: AtomicBool::new(config.enabled),
+			metadata: RwLock::new(config.into()),
 			width: config.coded_width,
 			height: config.coded_height,
 			codec: config.codec.to_string(),
@@ -872,9 +931,7 @@ impl Rendition {
 			container,
 			name,
 			kind: Kind::Audio,
-			bitrate: RwLock::new(config.bitrate),
-			framerate: RwLock::new(None),
-			enabled: AtomicBool::new(config.enabled),
+			metadata: RwLock::new(config.into()),
 			width: None,
 			height: None,
 			codec: config.codec.to_string(),
@@ -1147,7 +1204,7 @@ impl Rendition {
 	}
 
 	/// List every segment URL under `generation` from now on, keeping the run's rows and init.
-	pub(crate) fn label(&self, generation: Option<Arc<str>>) {
+	pub(crate) fn label_run(&self, generation: Option<Arc<str>>) {
 		self.run_mut().generation = generation;
 	}
 
@@ -1293,9 +1350,14 @@ impl Rendition {
 	/// argument rather than a [`Config`](super::Config) field because one broadcaster fans out
 	/// to viewers holding different tokens.
 	pub fn media_playlist(&self, query: Option<&str>) -> Result<Option<String>> {
+		Ok(self.media_playlist_with_sources(query)?.map(|(body, _)| body))
+	}
+
+	/// [`media_playlist`](Self::media_playlist) and the sources from the same window snapshot.
+	pub(crate) fn media_playlist_with_sources(&self, query: Option<&str>) -> Result<Option<(String, Sources)>> {
 		// Read the run before the rows (see `restart`).
 		let run = self.run();
-		let snapshot = self.snapshot_as(run.generation.clone())?;
+		let (snapshot, sources) = self.snapshot_as(run.generation.clone())?;
 		if snapshot.segments.is_empty() && !snapshot.finished {
 			return Ok(None);
 		}
@@ -1313,7 +1375,7 @@ impl Rendition {
 			},
 			false => String::new(),
 		};
-		Ok(Some(super::render_media(&snapshot, &init, query)))
+		Ok(Some((super::render_media(&snapshot, &init, query), sources)))
 	}
 
 	/// Wait until the media playlist is servable, then render it: at least one segment is
@@ -1325,6 +1387,11 @@ impl Rendition {
 	///
 	/// A failed rendition or catalog fails it as in [`media_playlist`](Self::media_playlist).
 	pub async fn playlist(&self, query: Option<&str>) -> Result<Option<String>> {
+		Ok(self.playlist_with_sources(query).await?.map(|(body, _)| body))
+	}
+
+	/// [`playlist`](Self::playlist) and the sources from the rendered window.
+	pub(crate) async fn playlist_with_sources(&self, query: Option<&str>) -> Result<Option<(String, Sources)>> {
 		let mut playlist = Playlist::Start;
 		kio::wait(|waiter| playlist.poll(self, waiter, query)).await
 	}
@@ -1338,11 +1405,11 @@ impl Rendition {
 	/// Snapshot the media playlist, or the error its rendition failed with.
 	#[cfg(test)]
 	pub(crate) fn try_snapshot(&self) -> Result<Snapshot> {
-		self.snapshot_as(self.generation())
+		self.snapshot_as(self.generation()).map(|(snapshot, _)| snapshot)
 	}
 
 	/// Snapshot the media playlist from the current window, labeled `generation`.
-	fn snapshot_as(&self, generation: Option<Arc<str>>) -> Result<Snapshot> {
+	fn snapshot_as(&self, generation: Option<Arc<str>>) -> Result<(Snapshot, Sources)> {
 		self.media.sync(&self.live);
 		let window = self.live.window();
 		if let Some(err) = self.failure(&window) {
@@ -1350,7 +1417,18 @@ impl Rendition {
 		}
 		let finished = window.ended;
 		let inherited = self.inherited(&window.segments);
-		Ok(self.snapshot_from_window(inherited, window, finished, generation))
+		// Collect only after trimming, once per owner, before the snapshot loses row ownership.
+		let mut sources = Sources::default();
+		for rows in inherited.chunk_by(|a, b| Arc::ptr_eq(&a.0, &b.0)) {
+			rows[0].0.add_sources(&mut sources);
+		}
+		if !window.segments.is_empty() || (finished && inherited.is_empty()) {
+			self.add_sources(&mut sources);
+		}
+		Ok((
+			self.snapshot_from_window(inherited, window, finished, generation),
+			sources,
+		))
 	}
 
 	/// Why listings refuse: the referenced media is denied, or the window failed.
@@ -1380,6 +1458,22 @@ impl Rendition {
 	/// its siblings stay available.
 	pub(crate) fn failed_alone(&self) -> bool {
 		self.fanout.failure().is_none() && self.check().is_err()
+	}
+
+	pub(super) fn add_sources(&self, sources: &mut Sources) {
+		let binding = self.media.source();
+		// Lazy includes name the catalog by an opaque ID in the URL. A cache needs its
+		// path too. Before media resolves, the catalog alone can supply an init.
+		if self.media.lazy || binding.is_none() {
+			sources.0.insert(self.media.catalog.clone());
+		}
+		sources.0.extend(binding);
+	}
+
+	fn sources(&self) -> Sources {
+		let mut sources = Sources::default();
+		self.add_sources(&mut sources);
+		sources
 	}
 
 	/// Whether a track query pins this rendition's media identity.
@@ -1515,7 +1609,7 @@ impl Rendition {
 			.filter(|(_, d)| *d > 0)
 			.collect();
 		let (framerate, sample_rate, channel_count) = match &self.config {
-			Config::Video(_) => (self.framerate(), None, None),
+			Config::Video(_) => (self.metadata().framerate, None, None),
 			Config::Audio(config) => (None, Some(config.sample_rate), Some(config.channel_count)),
 		};
 		Ok(Some(mpd::Representation {
@@ -1592,6 +1686,11 @@ impl Rendition {
 	/// media remains usable after its broadcast ends or is replaced; replacement media is never
 	/// read.
 	pub async fn init(&self, hash: &str) -> Result<Option<Bytes>> {
+		Ok(self.init_with_sources(hash).await?.map(|(body, _)| body))
+	}
+
+	/// [`init`](Self::init) and its media binding or, while unresolved, its catalog.
+	pub(crate) async fn init_with_sources(&self, hash: &str) -> Result<Option<(Bytes, Sources)>> {
 		// A predecessor's segments still listed map its init, which was built before any playlist
 		// listed them (see `media_playlist`), so it is served without building this identity's.
 		// Only the identity supplying the bytes is authorized: a denied one leaves them to this
@@ -1600,12 +1699,14 @@ impl Rendition {
 			if let Some(init) = rendition.built_init(&rendition.run()).filter(|init| init.hash == hash)
 				&& rendition.authorize().is_ok()
 			{
-				return Ok(Some(init.bytes.clone()));
+				return Ok(Some((init.bytes.clone(), rendition.sources())));
 			}
 		}
 		let mut load = LoadInit::default();
 		let init = kio::wait(|waiter| load.poll(self, waiter)).await?;
-		Ok(init.filter(|init| init.hash == hash).map(|init| init.bytes.clone()))
+		Ok(init
+			.filter(|init| init.hash == hash)
+			.map(|init| (init.bytes.clone(), self.sources())))
 	}
 
 	/// The current CMAF init segment, whatever its hash, built on first request and cached.
@@ -1702,6 +1803,11 @@ impl Rendition {
 	/// Concurrent requests for one segment, under either of its names, share one group fetch and
 	/// one transmux.
 	pub async fn segment(self: &Arc<Self>, id: &segments::Id) -> Result<Option<Bytes>> {
+		Ok(self.segment_with_sources(id).await?.map(|(body, _)| body))
+	}
+
+	/// [`segment`](Self::segment) and the source of the groups muxed into it.
+	pub(crate) async fn segment_with_sources(self: &Arc<Self>, id: &segments::Id) -> Result<Option<(Bytes, Sources)>> {
 		// A predecessor's segments still listed, its cut among them, are muxed under its config. A
 		// config that returns gets its tag back, but the identities' segment numbers never overlap.
 		let owner = self
@@ -1715,7 +1821,9 @@ impl Rendition {
 		// Each request authorized and matched the run above, and matches it again below.
 		let segment = owner.coalesce(id, fetch).await?;
 		// A generation change while fetching may have swapped the rows under the lookup.
-		Ok(segment.filter(|_| owner.generation().as_deref() == id.generation.as_deref()))
+		Ok(segment
+			.filter(|_| owner.generation().as_deref() == id.generation.as_deref())
+			.map(|body| (body, owner.sources())))
 	}
 
 	/// The fetch of `fetch`'s row already under way, else `fetch` itself, shared with every later
@@ -1853,6 +1961,15 @@ impl Fetch {
 		self.sizing.is_some()
 	}
 
+	/// After a pending poll, only a group already in hand can be waiting for more frames.
+	/// A span lookup or a retry still looking for a copy says nothing about whether it is open.
+	pub(crate) fn waiting_group(&self) -> Option<u64> {
+		let Fetching::Groups { group: Some(read), .. } = &self.state else {
+			return None;
+		};
+		matches!(read.state, GroupReading::Reading { .. }).then_some(read.sequence)
+	}
+
 	/// The row fetched.
 	pub(crate) fn row(&self) -> &segments::Row {
 		&self.row
@@ -1904,6 +2021,8 @@ impl Fetch {
 			.and_then(|content| moq_net::Timestamp::from_micros(content.as_micros() as u64).ok());
 		let end = declared.or(content);
 		let fragment = muxer.fragment(row.segment as u32, frames, end)?;
+		#[cfg(feature = "_bench")]
+		crate::bench::FRAGMENTS.with(|n| n.set(n.get() + 1));
 		// Inline codec metadata was already decoded from these completed groups.
 		// Reuse it instead of fetching a newer, possibly unfinished group.
 		if let Some(bytes) = muxer.init()? {
@@ -1940,6 +2059,8 @@ impl Fetch {
 					self.state = Fetching::Track { binding, epoch };
 				}
 				Fetching::Track { binding, epoch } => {
+					#[cfg(feature = "_bench")]
+					ready!(crate::bench::poll_range(waiter));
 					let Some(source) = ready!(rendition.media.poll_group_track(binding, waiter))? else {
 						return Poll::Ready(Ok(false));
 					};
@@ -1948,6 +2069,11 @@ impl Fetch {
 						return Poll::Ready(Ok(false));
 					};
 					let span = source.span(first, last);
+					#[cfg(feature = "_bench")]
+					crate::bench::RANGES.with(|n| {
+						let (ranges, groups) = n.get();
+						n.set((ranges + 1, groups + row.groups.len()));
+					});
 					self.state = Fetching::Groups {
 						_binding: binding.clone(),
 						epoch: *epoch,
@@ -2125,7 +2251,7 @@ impl Playlist {
 		rendition: &Rendition,
 		waiter: &kio::Waiter,
 		query: Option<&str>,
-	) -> Poll<Result<Option<String>>> {
+	) -> Poll<Result<Option<(String, Sources)>>> {
 		let result = ready!(self.poll_state(rendition, waiter, query));
 		*self = Self::Done;
 		Poll::Ready(result)
@@ -2136,7 +2262,7 @@ impl Playlist {
 		rendition: &Rendition,
 		waiter: &kio::Waiter,
 		query: Option<&str>,
-	) -> Poll<Result<Option<String>>> {
+	) -> Poll<Result<Option<(String, Sources)>>> {
 		loop {
 			match self {
 				Self::Start => {
@@ -2172,7 +2298,7 @@ impl Playlist {
 						Some(previous) => &**previous,
 						None if *mapped => rendition,
 						None => {
-							let rendered = rendition.media_playlist(query)?;
+							let rendered = rendition.media_playlist_with_sources(query)?;
 							if rendered.is_some() {
 								return Poll::Ready(Ok(rendered));
 							}
@@ -2187,14 +2313,14 @@ impl Playlist {
 					*load = LoadInit::default();
 					if inherited.pop().is_none() {
 						// This identity's own init, which it maps.
-						return Poll::Ready(rendition.media_playlist(query));
+						return Poll::Ready(rendition.media_playlist_with_sources(query));
 					}
 				}
 				Self::Again(load) => {
 					if ready!(load.poll(rendition, waiter))?.is_none() {
 						return Poll::Ready(Ok(None));
 					}
-					return Poll::Ready(rendition.media_playlist(query));
+					return Poll::Ready(rendition.media_playlist_with_sources(query));
 				}
 				Self::Done => panic!("polled a finished playlist render"),
 			}
@@ -3165,8 +3291,14 @@ impl InitRead {
 	reason = "one per segment request, and the reading variant is the working state"
 )]
 enum Span {
-	Subscribing { pending: moq_net::track::Subscribing },
-	Reading(moq_net::track::Ordered),
+	Subscribing {
+		pending: moq_net::track::Subscribing,
+	},
+	Reading {
+		ordered: moq_net::track::Ordered,
+		// One budget covers both skipped items and consecutive groups read by Fetch.
+		budget: kio::coop::Budget,
+	},
 }
 
 impl Span {
@@ -3185,15 +3317,19 @@ impl Span {
 		if let Self::Subscribing { pending } = self {
 			match ready!(pending.poll_ok(waiter)) {
 				Ok(subscriber) => {
-					*self = Self::Reading(subscriber.ordered());
+					*self = Self::Reading {
+						ordered: subscriber.ordered(),
+						budget: kio::coop::Budget::new(32),
+					};
 				}
 				Err(err) => return Poll::Ready(unservable(err)),
 			}
 		}
-		let Self::Reading(ordered) = self else {
+		let Self::Reading { ordered, budget } = self else {
 			unreachable!("subscribed above");
 		};
 		loop {
+			ready!(budget.poll_yield(waiter));
 			let item = match ready!(ordered.poll_next_item(waiter)) {
 				Ok(item) => item,
 				Err(err) => return Poll::Ready(unservable(err)),
@@ -3430,6 +3566,9 @@ fn net_errors(err: &moq_mux::Error) -> impl Iterator<Item = &moq_net::Error> {
 	std::iter::successors(Some(err as &(dyn std::error::Error + 'static)), |err| err.source())
 		.filter_map(|err| err.downcast_ref::<moq_net::Error>())
 }
+#[cfg(test)]
+mod test;
+
 #[cfg(test)]
 mod tests {
 	use super::*;

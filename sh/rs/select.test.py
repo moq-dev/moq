@@ -673,6 +673,13 @@ class SelectTest(unittest.TestCase):
         # A library that reads its own tests/ still reaches its dependents.
         self.assertIn("moq-cli", self.selected_crates("rs/moq-json/tests/vectors.json"))
 
+    def test_shared_json_regressions_select_the_codec(self):
+        for codec in ("snapshot", "window"):
+            path = f"vectors/json/{codec}-regressions.json"
+            with self.subTest(path=path):
+                self.assertRegex(path, dispatch_scope())
+                self.assertIn("moq-json", self.selected_crates(path))
+
     def test_a_fuzz_shim_selects_the_crate_it_fuzzes(self):
         # fuzz/ is outside the workspace, so its shims would otherwise select nothing.
         self.assertIn("moq-net", self.selected_crates("fuzz/fuzz_targets/moq-net/lite.rs"))
@@ -847,6 +854,28 @@ class MetadataTest(unittest.TestCase):
         (call,) = self.calls.read_text().splitlines()
         self.assertTrue(call.startswith("rs test --workspace --exclude moq-gst --features "), call)
         self.assertTrue(call.endswith(" --no-tests=pass -E package(=dependent) | package(=renamed)"), call)
+
+    def test_windows_workspace_features_use_lf(self):
+        jq = self.scratch / "jq"
+        jq.write_text(
+            "#!/usr/bin/env bash\nset -eo pipefail\n"
+            f'real="{shutil.which("jq")}"\n'
+            'if [[ $1 == --binary || $1 == -b ]]; then exec "$real" "$@"; fi\n'
+            '"$real" "$@" | awk \'{printf "%s\\r\\n", $0}\'\n'
+        )
+        jq.chmod(0o755)
+        metadata = self.metadata()
+        for package in metadata["packages"]:
+            package["targets"][0]["required-features"] = ["play"]
+        self.fixture.write_text(json.dumps(metadata))
+        (self.scratch / "cargo").write_text(
+            '#!/bin/sh\nif [ "$1" = metadata ]; then cat "$TEST_METADATA"; else printf "%s\\n" "$@"; fi\n'
+        )
+        result = subprocess.run(
+            ["bash", "sh/rs/select.sh", "platform", "--all"], cwd=ROOT, env=self.env, capture_output=True, check=True
+        )
+        self.assertIn(b" dependent/play seed/play\n", result.stdout)
+        self.assertNotIn(b"\r", result.stdout)
 
     def test_every_jq_failure_stops_selection_even_after_partial_output(self):
         jq = self.scratch / "jq"

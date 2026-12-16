@@ -9,7 +9,7 @@ just rs fuzz token
 ```
 
 The targets are `token` and `jwk`. Extra arguments pass through to libFuzzer, so
-`just rs fuzz token -- -max_total_time=300` bounds a run. The Nightly workflow runs each
+`just rs fuzz token -- -max_total_time=300` bounds a run. The Weekly workflow runs each
 for five minutes, resumes from the previous run's minimized corpus, and uploads failure
 inputs as workflow artifacts.
 
@@ -19,7 +19,7 @@ The target bodies are not in the shims in `fuzz/fuzz_targets/moq-auth/`; they ar
 (`src/fuzz.rs`), because they verify without the clock through a private method, and so
 `just check` replays them on the pinned stable toolchain.
 
-`just rs fuzz` regenerates `seeds/` from `moq_auth::fuzz::seeds()` before each run: the
+`just rs fuzz` regenerates `fuzz/seeds/<target>/` from `moq_auth::fuzz::seeds()` before each run: the
 tokens the fixed keys sign, every token, payload, key, and set in `tests/corpus.json`, and
 the fixed keys alone and as a set. See [moq-mux's README](../../moq-mux/fuzz/README.md)
 for the corpus layout and calling `cargo fuzz` directly.

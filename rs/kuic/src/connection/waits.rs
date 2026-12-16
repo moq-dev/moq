@@ -207,6 +207,15 @@ impl Waits {
 		self.transmit.wake();
 	}
 
+	/// Drivers unable to poll transmit under socket backpressure still wait for close.
+	pub(crate) fn wake_timer(&mut self) {
+		if self.transmit.is_empty() {
+			self.wake_closed();
+		} else {
+			self.wake_transmit();
+		}
+	}
+
 	/// The handshake's negotiated parameters became available
 	pub(crate) fn handshake_data(&mut self) {
 		self.handshake_data.set();

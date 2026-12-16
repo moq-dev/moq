@@ -17,14 +17,46 @@ assert.equal(
 	"no workflow may land around the merge queue",
 );
 
-// Queue is the one merge group build: the main and release rulesets require the
-// `Merge queue / CI` context, which queue-pr.yml reports (skipped) on their PRs and the build below
-// reports from the merge queue, on a `public` runner, without secrets.
+// Queue is the one merge group and Kixel Queue candidate build: the main and
+// release rulesets require the `Merge queue / CI` context, which queue-pr.yml
+// reports (skipped) on release PRs (main lands via Kixel Queue with
+// `--candidate-check`) and the build below reports from the queue, on a
+// `public` runner, without secrets.
+const candidateRef = "refs/heads/quest-queue/main/candidate";
+const candidatePush = `github.event_name == 'push' && !github.event.deleted && github.ref == '${candidateRef}'`;
+const assertExactCandidateGuard = (
+	steps: { name?: string; if?: string; env?: Record<string, string>; run?: string; uses?: string }[],
+	label: string,
+) => {
+	const guardIndex = steps.findIndex((s) => s.name === "Verify candidate ref");
+	const checkoutIndex = steps.findIndex((s) => s.uses?.startsWith("actions/checkout@"));
+	assert.ok(guardIndex >= 0 && guardIndex < checkoutIndex, `${label} must verify the candidate ref before checkout`);
+	const guard = steps[guardIndex];
+	assert.equal(guard.if, "github.event_name == 'push'", `${label} candidate guard runs on push`);
+	// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
+	assert.equal(guard.env?.REF, "${{ github.ref }}", `${label} candidate guard reads github.ref via env`);
+	for (const [ref, ok] of [
+		[candidateRef, true],
+		["refs/heads/Quest-Queue/main/candidate", false],
+		["refs/heads/main", false],
+	] as const) {
+		const run = Bun.spawnSync(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", guard.run ?? ""], {
+			env: { ...process.env, REF: ref },
+		});
+		assert.equal(run.exitCode === 0, ok, `${label} candidate guard at ${ref}`);
+	}
+};
+
 const queue = await workflow("queue");
 // Inside the call, github.workflow is this name, which rust-cache's self-hosted guard requires.
 assert.equal(queue.name, "Queue");
-assert.deepEqual(Object.keys(queue.on), ["merge_group"], "a skipped job here would report on PRs and groups alike");
+assert.deepEqual(
+	Object.keys(queue.on).sort(),
+	["merge_group", "push"],
+	"a skipped job here would report on PRs and groups alike",
+);
 assert.deepEqual(queue.on.merge_group, { types: ["checks_requested"] });
+assert.deepEqual(queue.on.push, { branches: ["quest-queue/main/candidate"] });
 assert.equal(queue.concurrency, undefined, "a cancelled group would report Merge queue / CI cancelled");
 assert.deepEqual(queue.permissions, { contents: "read" });
 assert.deepEqual(Object.keys(queue.jobs), ["build", "nvidia"]);
@@ -41,33 +73,192 @@ assert.ok(!JSON.stringify(queue).includes("secrets."), "the merge queue build ge
 const nvidia = await workflow("queue-nvidia");
 assert.equal(queue.jobs.nvidia.uses, "moq-dev/moq/.github/workflows/queue-nvidia.yml@main");
 assert.equal(queue.jobs.nvidia.needs, "build");
-assert.equal(queue.jobs.nvidia.if, "github.event.merge_group.base_ref == 'refs/heads/main'");
+assert.equal(
+	queue.jobs.nvidia.if,
+	"github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main'",
+);
 assert.equal(
 	queue.jobs.nvidia.with.affected,
 	// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
 	"${{ needs.build.outputs.nvidia != 'false' }}",
 );
-assert.deepEqual(Object.keys(nvidia.on), ["workflow_call"]);
+// Post-land NVIDIA observation runs directly on queue-nvidia.yml for non-merge-queue
+// pushes to protected main rather than on quest-queue/main/candidate (which
+// quest-land cancels once Merge queue / CI passes).
+assert.equal(nvidia.name, "NVIDIA");
+assert.deepEqual(Object.keys(nvidia.on).sort(), ["push", "workflow_call"]);
+assert.deepEqual(nvidia.on.push, { branches: ["main"] });
+assert.equal(nvidia.concurrency, undefined, "a later unaffected push must not cancel a pending affected run");
 assert.deepEqual(nvidia.on.workflow_call.inputs.affected, {
-	description: "The group's diff can affect the NVIDIA tests.",
+	description: "The group's diff can affect the NVIDIA tests (used by merge_group callers).",
 	type: "boolean",
-	required: true,
+	required: false,
+	default: true,
 });
 assert.deepEqual(nvidia.permissions, { contents: "read" });
+const mainPush =
+	"github.event_name == 'push' && !github.event.deleted && github.ref_protected && github.ref == 'refs/heads/main' && github.workflow == 'NVIDIA' && github.actor != 'github-merge-queue[bot]'";
 assert.equal(
 	nvidia.jobs.nvidia.if,
-	"inputs.affected && github.repository == 'moq-dev/moq' && github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')",
+	`github.repository == 'moq-dev/moq' && ((inputs.affected && github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) || (${mainPush}))`,
 );
 assert.deepEqual(nvidia.jobs.nvidia["runs-on"], ["self-hosted", "public-nvidia", "nixos"]);
-assert.equal(nvidia.jobs.nvidia.steps[0].with["persist-credentials"], false);
-assert.equal(nvidia.jobs.nvidia.steps.at(-1).run, "exec nix develop --command just rs nvidia");
+const nvidiaSteps = nvidia.jobs.nvidia.steps as {
+	name?: string;
+	id?: string;
+	if?: string;
+	env?: Record<string, string>;
+	run?: string;
+	uses?: string;
+	with?: Record<string, unknown>;
+}[];
+const nvidiaGuardIndex = nvidiaSteps.findIndex((s) => s.name === "Verify main ref");
+const nvidiaCheckoutIndex = nvidiaSteps.findIndex((s) => s.uses?.startsWith("actions/checkout@"));
+assert.ok(
+	nvidiaGuardIndex >= 0 && nvidiaGuardIndex < nvidiaCheckoutIndex,
+	"queue-nvidia must verify the main ref and caller workflow before checkout",
+);
+const nvidiaGuard = nvidiaSteps[nvidiaGuardIndex];
+assert.equal(nvidiaGuard.if, "github.event_name == 'push'");
+// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
+assert.equal(nvidiaGuard.env?.REF, "${{ github.ref }}");
+// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
+assert.equal(nvidiaGuard.env?.WORKFLOW, "${{ github.workflow }}");
+for (const [workflowName, ref, ok] of [
+	["NVIDIA", "refs/heads/main", true],
+	["NVIDIA", "refs/heads/MAIN", false],
+	["NVIDIA", candidateRef, false],
+	["nvidia", "refs/heads/main", false],
+	["Queue", "refs/heads/main", false],
+] as const) {
+	const run = Bun.spawnSync(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", nvidiaGuard.run ?? ""], {
+		env: { ...process.env, WORKFLOW: workflowName, REF: ref },
+	});
+	assert.equal(run.exitCode === 0, ok, `queue-nvidia main guard at ${workflowName}@${ref}`);
+}
+const nvidiaCheckout = nvidiaSteps[nvidiaCheckoutIndex];
+assert.equal(nvidiaCheckout.with?.["persist-credentials"], false);
+const fetchDepthExpr = nvidiaCheckout.with?.["fetch-depth"];
+assert.equal(
+	fetchDepthExpr,
+	// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
+	"${{ github.event_name == 'push' && '0' || '1' }}",
+);
+const evalFetchDepth = new Function(
+	"github",
+	`return (${String(fetchDepthExpr).replace(/^\$\{\{\s*|\s*\}\}$/g, "")});`,
+);
+assert.equal(evalFetchDepth({ event_name: "push" }), "0");
+assert.equal(evalFetchDepth({ event_name: "merge_group" }), "1");
+const nvidiaScopeIndex = nvidiaSteps.findIndex((s) => s.name === "NVIDIA test scope");
+const nvidiaCacheIndex = nvidiaSteps.findIndex((s) => s.name === "Rust cache");
+const nvidiaRunIndex = nvidiaSteps.findIndex((s) => s.name === "NVIDIA tests");
+assert.ok(
+	nvidiaScopeIndex > nvidiaCheckoutIndex && nvidiaScopeIndex < nvidiaCacheIndex && nvidiaCacheIndex < nvidiaRunIndex,
+	"queue-nvidia computes push scope after checkout and before cache/tests",
+);
+const nvidiaScopeStep = nvidiaSteps[nvidiaScopeIndex];
+assert.equal(nvidiaScopeStep.id, "scope");
+assert.equal(nvidiaScopeStep.if, "github.event_name == 'push'");
+// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
+assert.equal(nvidiaScopeStep.env?.BEFORE, "${{ github.event.before }}");
+assert.equal(nvidiaSteps[nvidiaCacheIndex].if, "github.event_name != 'push' || steps.scope.outputs.affected == 'true'");
+assert.equal(nvidiaSteps[nvidiaRunIndex].if, "github.event_name != 'push' || steps.scope.outputs.affected == 'true'");
+assert.equal(nvidiaSteps[nvidiaRunIndex].run, "exec nix develop --command just rs nvidia");
 assert.ok(!JSON.stringify(nvidia).includes("secrets."));
 
-// queue-pr.yml reports `Merge queue / CI` skipped on main PRs, and on a dispatched
-// open main PR head, with nothing but `checks: write` and `pull-requests: read`.
+// Exercise queue-nvidia's push scope step across normal, missing/zero, non-ancestor, and failing cases.
+const nvidiaScopeRepo = mkdtempSync(join(tmpdir(), "moq-nvidia-scope-"));
+try {
+	const git = (...args: string[]) => {
+		const run = Bun.spawnSync(
+			["git", "-C", nvidiaScopeRepo, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...args],
+			{
+				env: {
+					...process.env,
+					GIT_AUTHOR_NAME: "t",
+					GIT_AUTHOR_EMAIL: "t@t",
+					GIT_COMMITTER_NAME: "t",
+					GIT_COMMITTER_EMAIL: "t@t",
+				},
+			},
+		);
+		assert.equal(run.exitCode, 0, `git ${args.join(" ")}: ${run.stderr}`);
+		return run.stdout.toString().trim();
+	};
+	git("init", "-q", "-b", "main");
+	writeFileSync(join(nvidiaScopeRepo, "a.txt"), "1\n");
+	git("add", "a.txt");
+	git("commit", "-q", "-m", "first");
+	const first = git("rev-parse", "HEAD");
+	writeFileSync(join(nvidiaScopeRepo, "a.txt"), "2\n");
+	git("commit", "-q", "-am", "second");
+	git("checkout", "-q", "--orphan", "other");
+	writeFileSync(join(nvidiaScopeRepo, "a.txt"), "other\n");
+	git("commit", "-q", "-am", "unrelated");
+	const unrelated = git("rev-parse", "HEAD");
+	git("checkout", "-q", "main");
+
+	const bin = join(nvidiaScopeRepo, ".bin");
+	Bun.spawnSync(["mkdir", bin]);
+	writeFileSync(join(bin, "nix"), '#!/usr/bin/env bash\nshift 2\nexec "$@"\n', { mode: 0o755 });
+	writeFileSync(
+		join(bin, "just"),
+		'#!/usr/bin/env bash\nprintf "%s\\n" "$*" > "$JUST_ARGS"\nprintf "%s\\n" "$FAKE_AFFECTED"\nexit "$FAKE_EXIT"\n',
+		{ mode: 0o755 },
+	);
+	const ghOut = join(nvidiaScopeRepo, ".github-output");
+	const justArgs = join(nvidiaScopeRepo, ".just-args");
+	const runScope = (before: string, fakeAffected = "true", fakeExit = "0") => {
+		writeFileSync(ghOut, "");
+		rmSync(justArgs, { force: true });
+		return Bun.spawnSync(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", nvidiaScopeStep.run ?? ""], {
+			cwd: nvidiaScopeRepo,
+			env: {
+				...process.env,
+				PATH: `${bin}:${process.env.PATH}`,
+				BEFORE: before,
+				GITHUB_OUTPUT: ghOut,
+				JUST_ARGS: justArgs,
+				FAKE_AFFECTED: fakeAffected,
+				FAKE_EXIT: fakeExit,
+			},
+		});
+	};
+
+	const affectedRun = runScope(first, "true");
+	assert.equal(affectedRun.exitCode, 0, affectedRun.stderr.toString());
+	assert.equal(readFileSync(ghOut, "utf8"), "affected=true\n");
+	assert.equal(readFileSync(justArgs, "utf8").trim(), `rs nvidia-affected ${first}`);
+
+	const unaffectedRun = runScope(first, "false");
+	assert.equal(unaffectedRun.exitCode, 0, unaffectedRun.stderr.toString());
+	assert.equal(readFileSync(ghOut, "utf8"), "affected=false\n");
+	assert.equal(readFileSync(justArgs, "utf8").trim(), `rs nvidia-affected ${first}`);
+
+	for (const [label, before] of [
+		["zero sha", "0".repeat(40)],
+		["empty before", ""],
+		["missing sha", "f".repeat(40)],
+		["unrelated commit", unrelated],
+	] as const) {
+		const fallback = runScope(before, "false");
+		assert.equal(fallback.exitCode, 0, `${label}: ${fallback.stderr.toString()}`);
+		assert.equal(readFileSync(ghOut, "utf8"), "affected=true\n", `${label} falls back to affected=true`);
+		assert.equal(await Bun.file(justArgs).exists(), false, `${label} skips just rs nvidia-affected`);
+	}
+
+	assert.notEqual(runScope(first, "maybe").exitCode, 0, "invalid affected output fails loud");
+	assert.notEqual(runScope(first, "true", "1").exitCode, 0, "failing nvidia-affected fails loud");
+} finally {
+	rmSync(nvidiaScopeRepo, { recursive: true, force: true });
+}
+
+// queue-pr.yml reports `Merge queue / CI` skipped on release PRs, and on a dispatched
+// open PR head, with nothing but `checks: write` and `pull-requests: read`.
 const queuePr = await workflow("queue-pr");
 assert.deepEqual(Object.keys(queuePr.on).sort(), ["pull_request", "workflow_dispatch"]);
-assert.deepEqual(queuePr.on.pull_request.branches, ["main", "release"]);
+assert.deepEqual(queuePr.on.pull_request.branches, ["release"]);
 assert.ok(queuePr.on.pull_request.types.includes("edited"), "retargeting a PR must report the context");
 assert.equal(queuePr.on.pull_request.paths, undefined, "the required context must always report");
 assert.ok(queuePr.on.workflow_dispatch.inputs.sha.required);
@@ -135,12 +326,16 @@ try {
 
 // queue-build.yml is the build queue.yml calls at main, the workflow the
 // `public` runner group admits for this repository. Only that call runs it, and it builds
-// only in the merge queue, on a `public` runner, read-only and without secrets.
+// only in the merge queue or Kixel Queue's main candidate, on a `public` runner,
+// read-only and without secrets.
 assert.deepEqual(Object.keys(build.on), ["workflow_call"]);
 assert.deepEqual(build.permissions, { contents: "read" });
 assert.deepEqual(Object.keys(build.jobs), ["build"]);
 assert.equal(build.jobs.build.name, "CI");
-assert.equal(build.jobs.build.if, "github.repository == 'moq-dev/moq' && github.event_name == 'merge_group'");
+assert.equal(
+	build.jobs.build.if,
+	`github.repository == 'moq-dev/moq' && (github.event_name == 'merge_group' || (${candidatePush}))`,
+);
 assert.deepEqual(build.jobs.build["runs-on"], ["self-hosted", "public"]);
 assert.equal(build.jobs.build.permissions, undefined, "the build keeps the workflow's read-only token");
 // A hung build must report before the queue's timeout: 90 minutes on main, 240 on
@@ -148,18 +343,19 @@ assert.equal(build.jobs.build.permissions, undefined, "the build keeps the workf
 assert.equal(
 	build.jobs.build["timeout-minutes"],
 	// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
-	"${{ github.event.merge_group.base_ref == 'refs/heads/release' && 170 || 80 }}",
+	"${{ github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/release' && 170 || 80 }}",
 );
 assert.ok(
 	!JSON.stringify(build).includes("secrets."),
 	"the merge queue build gets no secrets, only the read-only job token",
 );
-const buildCheckout = build.jobs.build.steps.find((step: { uses?: string }) =>
+assertExactCandidateGuard(build.jobs.build.steps, "queue-build");
+const buildCheckoutIndex = build.jobs.build.steps.findIndex((step: { uses?: string }) =>
 	step.uses?.startsWith("actions/checkout@"),
 );
+const buildCheckout = build.jobs.build.steps[buildCheckoutIndex];
 assert.equal(buildCheckout.with["persist-credentials"], false);
-// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
-assert.equal(build.jobs.build.env.BASE, "${{ github.event.merge_group.base_sha }}");
+assert.equal(build.jobs.build.env.BASE, undefined, "BASE is resolved after checkout for merge_group and push");
 // A failed or cancelled build fails `Merge queue / CI` itself, so the group drops at once.
 // A cancel or timeout signals only the step's process; exec makes that just, so
 // the dispatcher hears it and prints what a hung lane waits on.
@@ -168,13 +364,26 @@ const gates = [build.jobs.build.steps, nightly.jobs.gate.steps]
 	.filter((step: { run?: string }) => /\bjust (ci|gate|api-diff)\b(?!-)/.test(step.run ?? ""));
 assert.equal(gates.length, 4);
 for (const step of gates) assert.match(step.run, /^exec nix develop --command just (ci|gate|api-diff)\b/m, step.name);
-// A main group checks its diff and, while the cycle is additive, refuses a break
-// of a published API its diff can change; a release group runs every module and
-// refuses any break, unless it is a cut outside the additive phase.
-const release = "github.event.merge_group.base_ref == 'refs/heads/release'";
+// A main group or candidate checks its diff and, while the cycle is additive,
+// refuses a break of a published API its diff can change; a release group runs
+// every module and refuses any break, unless it is a cut outside the additive phase.
+const release = "github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/release'";
 const step = (name: string) => build.jobs.build.steps.find((s: { name?: string }) => s.name === name);
-assert.equal(step("Check").if, release.replace("==", "!="));
+const resolveBaseIndex = build.jobs.build.steps.findIndex((s: { name?: string }) => s.name === "Resolve base");
+const checkIndex = build.jobs.build.steps.findIndex((s: { name?: string }) => s.name === "Check");
+assert.ok(
+	resolveBaseIndex > buildCheckoutIndex && resolveBaseIndex < checkIndex,
+	"Resolve base runs after checkout and before Check",
+);
+assert.equal(
+	step("Check").if,
+	"github.event_name != 'merge_group' || github.event.merge_group.base_ref != 'refs/heads/release'",
+);
 assert.match(step("Check").run, /just ci "\$BASE"$/m);
+assert.equal(
+	step("NVIDIA test scope").if,
+	"github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main'",
+);
 assert.match(step("NVIDIA test scope").run, /just rs nvidia-affected "\$BASE"/);
 // biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
 assert.equal(build.jobs.build.outputs.nvidia, "${{ steps.nvidia.outputs.affected }}");
@@ -185,16 +394,28 @@ assert.match(step("Gate").run, /just gate$/m);
 assert.equal(step("API diff").if, undefined);
 assert.match(step("API diff").run, /^args=\(--deny\)$/m);
 assert.match(step("API diff").run, /^exec nix develop --command just api-diff "\$\{args\[@\]\}"$/m);
-// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
-assert.equal(step("API diff").env.REF, "${{ github.event.merge_group.base_ref }}");
-// Run the step in a scratch repository: on release, only a merge whose second
-// parent is on main, outside the additive phase, drops --deny; on main, only the
-// additive phase runs it, scoped to the group's diff.
+assert.equal(
+	step("API diff").env.REF,
+	// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
+	"${{ github.event_name == 'merge_group' && github.event.merge_group.base_ref || github.ref }}",
+);
+assert.equal(
+	step("Keep the API diff report").if,
+	// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
+	"${{ !cancelled() && steps.api-diff.outputs.ran && ((github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/release') || steps.api-diff.outcome == 'failure') }}",
+);
+// Run Resolve base and API diff in a scratch repository:
+// - Resolve base uses merge_group.base_sha on merge_group, and git merge-base
+//   refs/remotes/origin/main HEAD on push (fetching origin main if absent).
+// - API diff on release drops --deny only for a merge whose second parent is on
+//   main outside the additive phase; on main or quest-queue/main/candidate,
+//   only the additive phase runs it, scoped to the diff.
 const apiRepo = mkdtempSync(join(tmpdir(), "moq-queue-api-diff-"));
+const originRepo = mkdtempSync(join(tmpdir(), "moq-queue-origin-"));
 try {
-	const git = (...args: string[]) => {
+	const gitAt = (cwd: string, ...args: string[]) => {
 		const run = Bun.spawnSync(
-			["git", "-C", apiRepo, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...args],
+			["git", "-C", cwd, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...args],
 			{
 				env: {
 					...process.env,
@@ -208,13 +429,16 @@ try {
 		assert.equal(run.exitCode, 0, `git ${args.join(" ")}: ${run.stderr}`);
 		return run.stdout.toString().trim();
 	};
+	const git = (...args: string[]) => gitAt(apiRepo, ...args);
 	const commit = (message: string, phase: string) => {
 		writeFileSync(join(apiRepo, "version.json"), JSON.stringify({ phase, message }));
 		git("add", "version.json");
 		git("commit", "-q", "-m", message);
 		return git("rev-parse", "HEAD");
 	};
+	gitAt(originRepo, "init", "-q", "--bare");
 	git("init", "-q", "-b", "release");
+	git("remote", "add", "origin", originRepo);
 	const base = commit("release", "breaking");
 	git("checkout", "-q", "-b", "main");
 	const mainBreaking = commit("main breaking", "breaking");
@@ -224,6 +448,46 @@ try {
 	const backport = commit("backport", "breaking");
 	git("update-ref", "refs/remotes/origin/main", mainBreaking);
 	git("branch", "-f", "main", mainAdditive);
+
+	// Verify Resolve base for merge_group and candidate pushes (including multi-commit
+	// batches, merge commits where HEAD^2 != merge-base, and missing origin/main ref).
+	const ghEnv = join(apiRepo, ".github-env");
+	const resolveBase = (env: Record<string, string>) => {
+		writeFileSync(ghEnv, "");
+		return Bun.spawnSync(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step("Resolve base").run], {
+			cwd: apiRepo,
+			env: { ...process.env, GITHUB_ENV: ghEnv, ...env },
+		});
+	};
+	const mg = resolveBase({ EVENT_NAME: "merge_group", MERGE_GROUP_BASE: base });
+	assert.equal(mg.exitCode, 0, mg.stderr.toString());
+	assert.equal(readFileSync(ghEnv, "utf8"), `BASE=${base}\n`);
+
+	git("checkout", "-q", "-b", "candidate", mainBreaking);
+	commit("pick 1", "additive");
+	commit("pick 2", "additive");
+	const candidatePushRun = resolveBase({ EVENT_NAME: "push", MERGE_GROUP_BASE: "" });
+	assert.equal(candidatePushRun.exitCode, 0, candidatePushRun.stderr.toString());
+	assert.equal(readFileSync(ghEnv, "utf8"), `BASE=${mainBreaking}\n`, "push uses merge-base with origin/main");
+
+	// When refs/remotes/origin/main is missing, Resolve base fetches origin main.
+	git("push", "-q", "origin", `${mainBreaking}:refs/heads/main`);
+	git("update-ref", "-d", "refs/remotes/origin/main");
+	const fetchedPushRun = resolveBase({ EVENT_NAME: "push", MERGE_GROUP_BASE: "" });
+	assert.equal(fetchedPushRun.exitCode, 0, fetchedPushRun.stderr.toString());
+	assert.equal(readFileSync(ghEnv, "utf8"), `BASE=${mainBreaking}\n`, "push fetches origin main when absent");
+
+	assert.notEqual(
+		resolveBase({ EVENT_NAME: "workflow_dispatch", MERGE_GROUP_BASE: "" }).exitCode,
+		0,
+		"unexpected event fails",
+	);
+	assert.notEqual(
+		resolveBase({ EVENT_NAME: "merge_group", MERGE_GROUP_BASE: "not-a-sha" }).exitCode,
+		0,
+		"invalid merge_group base SHA fails",
+	);
+
 	const bin = join(apiRepo, ".bin");
 	Bun.spawnSync(["mkdir", bin]);
 	// `nix develop --command <cmd...>` runs the command; `just` prints its arguments.
@@ -257,17 +521,19 @@ try {
 		"api-diff --deny base=BASE",
 		"a single-parent group, even of main's change, denies",
 	);
-	// A main group diffs against the published releases, so it leaves the JS baseline on `release`.
+	// A main group or candidate diffs against the published releases, so it leaves the JS baseline on `release`.
 	const onMain = (phase: string) => () => {
 		writeFileSync(join(apiRepo, "version.json"), JSON.stringify({ phase }));
 		git("commit", "-q", "-am", phase);
 	};
-	assert.equal(
-		diff(onMain("additive"), "refs/heads/main"),
-		`api-diff --deny --changed=${base}`,
-		"an additive main group denies a break its diff can make",
-	);
-	assert.equal(diff(onMain("breaking"), "refs/heads/main"), "", "a breaking main group skips the diff");
+	for (const ref of ["refs/heads/main", candidateRef]) {
+		assert.equal(
+			diff(onMain("additive"), ref),
+			`api-diff --deny --changed=${base}`,
+			`an additive ${ref} denies a break its diff can make`,
+		);
+		assert.equal(diff(onMain("breaking"), ref), "", `a breaking ${ref} skips the diff`);
+	}
 	assert.equal(
 		diff(() => {
 			git("rm", "-q", "version.json");
@@ -276,8 +542,14 @@ try {
 		"api-diff --deny base=BASE",
 		"a release group before the first shared cut has no version.json and denies",
 	);
+	const badRef = Bun.spawnSync(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step("API diff").run], {
+		cwd: apiRepo,
+		env: { PATH: `${bin}:${process.env.PATH}`, REF: "refs/heads/other", BASE: base, GITHUB_OUTPUT: output },
+	});
+	assert.notEqual(badRef.exitCode, 0, "API diff rejects an unexpected ref");
 } finally {
 	rmSync(apiRepo, { recursive: true, force: true });
+	rmSync(originRepo, { recursive: true, force: true });
 }
 
 // Every other workflow stays out of pull requests and main's merge groups:
@@ -327,8 +599,26 @@ assert.deepEqual(Object.keys(platform.jobs).sort(), ["macos", "windows"]);
 assert.equal(nightly.jobs.platform.uses, "./.github/workflows/platform.yml");
 assert.deepEqual(platform.on.push.branches, ["release"]);
 
-// Nightly covers what the merge queue skips.
-for (const name of ["x11", "android", "cpp", "oss-scanner", "runner-vm", "features"]) {
+// Only release checks can turn Nightly red.
+const signal = await workflow("nightly-signal");
+const weekly = await workflow("weekly");
+for (const name of ["oss-scanner", "runner-vm", "quic-interop", "ietf-conformance", "kani"]) {
+	assert.ok(signal.jobs[name]);
+	assert.equal(nightly.jobs[name], undefined);
+}
+assert.equal(signal.jobs.android.with.emulator, true);
+assert.equal(nightly.jobs.android.with?.emulator ?? false, false);
+assert.equal(nightly.jobs["release-moq-sh"].with["dry-run"], true);
+assert.equal(nightly.jobs.tests.with.weekly, false);
+assert.equal(weekly.jobs.tests.with.weekly, true);
+const suites = await workflow("suite-tests");
+const recipes = (job: string) =>
+	suites.jobs[job].strategy.matrix.include.map((lane: { recipe: string }) => lane.recipe);
+const slow = ["rs miri", "rs miri-seeds", "test drill-sensitivity", "test route-bench", "test steady"];
+assert.deepEqual(recipes("weekly").sort(), slow);
+assert.ok(recipes("tests").includes("rs uring"));
+assert.ok(slow.every((recipe) => !recipes("tests").includes(recipe)));
+for (const name of ["x11", "android", "cpp", "features"]) {
 	assert.ok(
 		Object.values(nightly.jobs).some(
 			(job) => (job as { uses?: string }).uses === `./.github/workflows/${name}.yml`,

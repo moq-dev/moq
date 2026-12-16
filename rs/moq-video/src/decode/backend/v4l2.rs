@@ -559,8 +559,8 @@ impl Backend for V4l2 {
 		Ok(())
 	}
 
-	fn receive(&mut self) -> Result<Option<Frame>, Error> {
-		Ok(self.ready.pop_front())
+	fn receive(&mut self) -> Result<Option<super::Picture>, Error> {
+		Ok(self.ready.pop_front().map(Into::into))
 	}
 
 	fn flush(&mut self) -> Result<(), Error> {

@@ -94,6 +94,7 @@ export namespace Broadcast {
 		get closed(): Signals.GetPromise<null>;
 		datagrams(name: string): Datagram.Consumer;
 		get identity(): Identity.Valid | undefined;
+		get incarnation(): Origin.Incarnation | undefined;
 		meta(name: string): Meta.Consumer;
 		get path(): Path.Valid;
 		track(name: string): Track.Consumer;
@@ -247,6 +248,8 @@ export namespace Connection {
 		bytesLost?: number;
 		bytesReceived?: number;
 		bytesSent?: number;
+		creditStalled?: Clock.Duration;
+		creditStalls?: number;
 		datagramsUnrouted?: number;
 		estimatedSendRate?: number;
 		packetsLost?: number;
@@ -387,6 +390,9 @@ export namespace Errors {
 	export class Stream extends Error {
 		constructor(code: StreamCode, options?: Errors.StreamOptions);
 		readonly code: StreamCode;
+	}
+	export class StreamCredit extends Error {
+		constructor();
 	}
 	export interface StreamOptions {
 		cause?: unknown;
@@ -560,6 +566,9 @@ export namespace Origin {
 		readonly closed: Signals.GetPromise<Error | null>;
 		readonly path: Path.Valid;
 	}
+	export type Incarnation = {
+		readonly [brand]: true;
+	};
 	export class Producer implements Origin.Table {
 		constructor(options?: Origin.ProducerOptions);
 		announced(prefix?: Path.Valid, options?: Announce.Options): Announce.Consumer;
@@ -618,6 +627,7 @@ export namespace Origin {
 		readonly cost: Origin.Cost;
 		readonly draining: boolean;
 		readonly identity: Identity.Valid;
+		readonly incarnation?: Origin.Incarnation;
 	}
 	export interface RouteOptions {
 		auth?: Auth.Credential;
@@ -767,6 +777,7 @@ export namespace Track {
 		dropGroups(start: bigint, end: bigint): void;
 		readonly end: bigint;
 		readonly floor: bigint;
+		frameStart(key: bigint): number;
 		isWanted(key: bigint): boolean;
 		get order(): Track.Order;
 		get priority(): number;

@@ -25,8 +25,9 @@ pub struct MoqDimensions {
 /// Where an audio or video decoder starts on a track that already holds groups.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Enum)]
 pub enum MoqDecodeStart {
-	/// The oldest group the track still holds, decoding everything cached. What a recorder,
-	/// an export, or anything reading a finished track wants.
+	/// Reach back by the maximum delay (zero by default) plus any audio warmup.
+	/// Pass a delay with both `min` and `max` unset
+	/// to decode every cached group.
 	#[default]
 	Oldest,
 	/// The group covering the live edge less the playout delay (and an audio track's warmup),
@@ -608,7 +609,7 @@ impl MoqMediaTimebase {
 impl Drop for MoqMediaTimebase {
 	fn drop(&mut self) {
 		if let Some(broadcast) = self.broadcast.upgrade()
-			&& let Some(state) = broadcast.state.lock().unwrap().as_mut()
+			&& let Some(state) = broadcast.state.lock().unwrap().open()
 		{
 			state.timebases.remove(&(Arc::as_ptr(&self.key) as usize));
 		}
@@ -985,10 +986,8 @@ impl MoqMediaCatalogProducer {
 	/// Set an application catalog section from JSON, refusing reserved section names.
 	///
 	/// `json` is any JSON document. Errors with [`MoqError::Json`] if it doesn't parse, or with
-	/// the reserved-section error if `name` is a HANG root (`video`, `audio`, `sync`, `text`, `json`,
-	/// `binary`, `stats`, `echo`, `include`, or the retired `archive`, `clock`, `media`,
-	/// and `timeline`) or an MSF root (`version`, `generatedAt`, `isComplete`, `tracks`, or
-	/// `initDataList`).
+	/// the reserved-section error if `name` is a reserved Hang or MSF root name,
+	/// including retired sections.
 	pub fn set_section(&self, name: String, json: String) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let value: serde_json::Value = serde_json::from_str(&json)?;
@@ -1578,7 +1577,8 @@ impl MoqRendition {
 pub struct MoqMediaTrackConfig {
 	/// The catalog rendition to subscribe to.
 	pub rendition: MoqRendition,
-	/// Live delivery options, or defaults when absent.
+	/// Live delivery options, or defaults when absent. Without explicit ranges, a buffered
+	/// media join asks for the oldest group first. Explicit ranges keep their own order.
 	#[uniffi(default = None)]
 	pub subscription: Option<MoqSubscription>,
 }
@@ -1749,7 +1749,8 @@ mod read_tests {
 			[moq_net::track::Range::from(moq_net::track::Start::Live {
 				min: Some(DELAY + WARMUP),
 				max: Some(DELAY + WARMUP),
-			})]
+			})
+			.with_order(moq_net::track::Order::Ascending)]
 		);
 	}
 
@@ -2010,12 +2011,13 @@ impl MoqMediaTrackConsumer {
 		// subscription if init parsing fails.
 		let media = media_container(container, kind)?;
 		let binding = broadcast.binding(reference.as_deref())?;
-		let (subscription, delay) = match subscription {
-			Some(subscription) => subscription.resolve()?,
-			None => (
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]),
-				Default::default(),
-			),
+		let options = subscription.unwrap_or_else(crate::consumer::moq_subscription_defaults);
+		let edge = options.delay.min.or(options.delay.max) == Some(std::time::Duration::ZERO);
+		let (subscription, delay) = if options.ranges.is_none() && (!edge || !warmup.is_zero()) {
+			let range = moq_net::track::Range::ALL.with_order(moq_net::track::Order::Ascending);
+			(range.into(), options.delay.into())
+		} else {
+			options.resolve()?
 		};
 		let playout = moq_mux::container::Playout::new(delay, warmup);
 		let subscription = playout.subscription(subscription);

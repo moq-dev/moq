@@ -116,7 +116,7 @@ Classify each quest by **release compatibility** first (per
    - every live non-quest path reference (including `sh/gh/test-inventory.allow`,
      `test/mesh-replay/script.toml`, `test/quic-interop/cases.toml`,
      `.claude/skills/`, `flake.nix`, `bench/README.md`, `infra/README.md`,
-     `BREAKING.md`, `.github/`, `sh/`, and source `#[ignore]` / comment paths
+     `.github/`, `sh/`, and source `#[ignore]` / comment paths
      in `rs/` and `js/`), and
    - any remaining active prose inside `quest/` that still tells implementers to
      file release blockers into or gate on retired `m0`/`quest/m0/` or

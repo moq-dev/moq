@@ -11,7 +11,7 @@ import { codecNumber, countSchema, renditions } from "./section.ts";
 const AV1 = /^av01\.[0-2]\.[0-9]{2}[MH]\.[0-9]{2}(\.[01]\.[01]{2}[0-3]\.[0-9]{2}\.[0-9]{2}\.[0-9]{2}\.[01])?$/;
 
 // vp09.<profile>.<level>.<bitDepth>, optionally followed by all five color fields, each two digits.
-const VP9 = /^vp09(\.[0-9]{2}){3}((\.[0-9]{2}){5})?$/;
+const VP9 = /^vp09(\.[0-9]{2}){3}((\.[0-9]{2}){4}\.0[01])?$/;
 
 // hvc1/hev1.<space?><profile>.<compatibility>.<tier><level>[.<constraint>]{0,6}
 function hevcValid(codec: string): boolean {
@@ -176,7 +176,7 @@ export const VideoConfigSchema = z.object({
 	interlaced: z.optional(z.boolean()),
 
 	// The maximum frame rate of the video in frames per second.
-	framerate: z.optional(z.number()),
+	framerate: z.optional(z.number().check(z.gte(0))),
 
 	// The most frames that can precede a frame in decode order and follow it in presentation order,
 	// as H.264 max_num_reorder_frames and HEVC sps_max_num_reorder_pics count them. 0 declares that

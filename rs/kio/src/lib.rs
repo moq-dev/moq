@@ -27,6 +27,9 @@
 //! [`clock`] is the time those waits run on: logical instants, wall time,
 //! deadlines, timers, and a deterministic simulator for tests.
 //!
+//! [`sim_always!`] and [`sim_sometimes!`] mark invariants and edge cases in library code
+//! for the simulator to check; without the `sim` feature they compile to nothing.
+//!
 //! With the `model` feature, `kio::model` checks a pure state machine by visiting every
 //! state it can reach, printing the shortest trace to a broken rule.
 //!
@@ -43,7 +46,7 @@
 //! [`Lock`] and each channel behind a [`Producer`], [`Consumer`], or [`Shared`] has a class,
 //! the type it guards and where it was made (the call to `new` or `default`), and taking a lock while
 //! holding another records that order between their classes. Once one thread takes classes
-//! in an order another took them the other way, the process exits with both backtraces,
+//! in an order another took them the other way, the process exits with the acquisition sites,
 //! whether or not the two ever collided; nesting two locks of one class counts too.
 //! Release builds compile none of it.
 
@@ -62,6 +65,7 @@ use std::{
 	sync::atomic::{AtomicUsize, Ordering},
 };
 
+mod assert;
 mod channel;
 mod lock;
 mod order;
@@ -183,20 +187,12 @@ pub(crate) struct Counts {
 
 impl Counts {
 	/// Add a consumer only while one already exists, so demand never goes from zero to one here.
-	// A hand-rolled loop: `fetch_update` is deprecated from Rust 1.99 and its replacement,
-	// `try_update`, needs 1.95, above the 1.91 floor.
 	pub fn join_consumers(&self) -> bool {
-		let mut count = self.consumers.load(Ordering::Acquire);
-		while count > 0 {
-			match self
-				.consumers
-				.compare_exchange_weak(count, count + 1, Ordering::AcqRel, Ordering::Acquire)
-			{
-				Ok(_) => return true,
-				Err(actual) => count = actual,
-			}
-		}
-		false
+		self.consumers
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+				(count > 0).then_some(count + 1)
+			})
+			.is_ok()
 	}
 }
 
@@ -208,3 +204,6 @@ impl Default for Counts {
 		}
 	}
 }
+
+#[cfg(test)]
+mod invariants;

@@ -2,6 +2,7 @@ import { ProtocolViolation } from "../error.ts";
 import type { Reader, Writer } from "../stream.ts";
 import { decodeUtf8 } from "../util/utf8.ts";
 import { AUTHORIZATION_TOKEN } from "./token.ts";
+import { Version } from "./version.ts";
 
 /// Setup Option key constants (separate namespace from Message Parameters).
 export const SetupOption = {
@@ -10,6 +11,8 @@ export const SetupOption = {
 	MaxAuthTokenCacheSize: 4n,
 	Authority: 5n,
 	Implementation: 7n,
+	MaxRequestUpdates: 8n,
+	Flate: 0x40b6an,
 	/** HOP_ID, from the MoQ Cluster extension. See `cluster.ts`. */
 	HopId: 0x40b54n,
 	/** RELAY_COST, from the MoQ Cluster extension. See `cluster.ts`. */
@@ -99,13 +102,19 @@ export class SetupOptions {
 		let prevType = 0n;
 		let i = 0;
 		while (!(await r.done())) {
+			if (i >= 64) throw new ProtocolViolation("too many Setup Options");
 			const delta = await r.u62();
 			const id = i === 0 ? delta : prevType + delta;
+			if (id > 0xffff_ffff_ffff_ffffn) throw new ProtocolViolation("Setup Option type exceeds 64 bits");
 			prevType = id;
 			i++;
 
 			if (id % 2n === 0n) {
-				if (KNOWN_SETUP_OPTIONS.includes(id) && params.vars.has(id)) {
+				const known =
+					id === SetupOption.MaxRequestUpdates
+						? r.version !== Version.DRAFT_18
+						: KNOWN_SETUP_OPTIONS.includes(id);
+				if (known && params.vars.has(id)) {
 					throw new Error(`duplicate parameter id: ${id.toString()}`);
 				}
 				const varint = await r.u62();
@@ -115,6 +124,7 @@ export class SetupOptions {
 					throw new Error(`duplicate parameter id: ${id.toString()}`);
 				}
 				const size = await r.u53();
+				if (size > 0xffff) throw new ProtocolViolation("Setup Option exceeds 65535 bytes");
 				const bytes = await r.read(size);
 				params.setBytes(id, bytes);
 			}

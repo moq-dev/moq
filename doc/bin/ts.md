@@ -115,19 +115,21 @@ wrap (every 26.5 hours), so a jump of more than half a wrap reads as a rewind.
 
 ### Export
 
-The export rebuilds PES headers, packets, the PCR (on the first video PID, else
-audio, else a PCR-only PID), and PAT/PMT, every 100 ms while media flows and at
+[`export ts --track`](/bin/cli#export) subscribes only to the selected elementary
+streams and program SI. The PCR rides the first video rendition's PID, else
+an audio rendition's PID, else a PCR-only PID for whole PES packets or sections.
+The export rebuilds PES headers and packets and sends PAT/PMT every 100 ms while media flows and at
 each keyframe, with each SI table at half its DVB maximum, so the gaps an analyser
 measures stay inside TR 101 290's limits. Padded, a copy adds no packets while
 the same tables are still in the receiver's 1,536-byte system buffer, so frequent
 keyframes cost nothing extra; a PMT spanning several packets repeats too, as fast
-as that buffer takes it. It pads to the source's constant mux rate when the
+as that buffer takes it. Without `--track` it pads to the source's constant mux rate when the
 catalog recorded one, plus 60,160 b/s (a packet every 25 ms) for its own clock
 and PES framing, since a source such as FFmpeg's default audio-only output has
 no null packets to make room for them. Below 50 ms of `--delay`, audio can't
 go out a slot ahead, so a padded AAC export runs at least at the rate each slot
 needs for two AAC frames. Set `--mux-rate` to pad to an explicit rate with
-each PCR within 500 ns of its byte position. Variable-rate sources export
+each PCR within 500 ns of its byte position. Variable-rate and selective exports run
 unpadded by default. Use `--mux-rate 0` to disable padding for any source.
 
 Each media frame is placed as early as the receiver's buffers admit, up to
@@ -247,7 +249,7 @@ An importer joining a live feed waits for what it needs before publishing.
 - **Semantic:** the import waits for the PAT, PMT, and a PCR, and publishes the
   catalog with the first media. A constant mux rate follows as a catalog update
   once two seconds of PCR have measured it; a variable-rate source never records
-  one. An export without `--mux-rate` waits up to those two seconds for the rate
+  one. An export without `--track` or `--mux-rate` waits up to those two seconds for the rate
   before it starts, so a variable-rate source costs it one wait. A subscriber
   joins at a keyframe, and the export puts a PAT and PMT ahead of it. From
   there a late exporter writes the same packets as a running one, but for

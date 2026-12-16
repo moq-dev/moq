@@ -90,11 +90,11 @@ Restored 2026-11-12 in m4 (maintainer, `/quest-import` of
 [moq-dev/moq#8423](https://github.com/moq-dev/moq/pull/8423) pruned it from
 m5 for want of a consumer. The consumer: MPEG-TS trunks under a fixed
 `moq export ts --delay`, which compete with SRT on delivering whatever can
-still arrive within the delay. The outage loss that issue measured belongs to
-[Buffered exports pick their group order by measurement](/quest/0.22.x/export-order.md)
-and [A path that's back is used within an RTT](/quest/0.22.x/quic-path-return.md),
-not this quest: the early probe never exceeds the congestion window, which is
-full of unacknowledged packets during an outage. This quest is the
+still arrive within the delay. The issue's outage loss depends on
+[the export order measurements](https://github.com/moq-dev/moq/pull/11871)
+and [congestion recovery](https://github.com/moq-dev/moq/pull/11901).
+The early probe respects the congestion window, which fills with
+unacknowledged packets during an outage. This quest is the
 "below the deadline, recovery gets faster" half and the datagram expiry.
 Rejected: restoring `quic-careful-resume` too, whose gain is reasoned, not
 measured. (Superseded 2026-12-08, maintainer, `/quest-plan`: re-opened in

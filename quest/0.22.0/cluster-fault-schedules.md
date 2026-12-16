@@ -19,7 +19,7 @@ find the bugs scripted tests miss.
 
 - ✅ m4 (rejected: m1): it cannot start before the relay runs on the sim.
 - ✅ The simulated soak lives here (rejected: only the
-  [real-process soak](/quest/0.22.0/relay-soak.md)): after the schedule ends and
+  [real-process soak](/test/soak/README.md)): after the schedule ends and
   the survivors go quiet, every table (routes, announces, sessions, cached
   groups past their age, streams, timers) returns to its baseline. Hours of
   simulated churn cost seconds, and a leak replays from its seed.
@@ -39,7 +39,7 @@ Agent's choices, for the implementer to revisit:
   one at a time, must each fail some seed within the nightly budget. Report
   which do not, since those are the drills this cannot replace. Reuse
   `test/drill/mutations` to prove sensitivity and rely on `sim_sometimes!`
-  reachability assertions from [sim-assertions](/quest/0.22.0/sim-assertions.md)
+  reachability assertions from `kio::clock::sim::Assertions`
   for continuous coverage rather than maintaining a separate persistent patch
   set for simulated schedules.
 - Build on `rs/moq-relay/tests/integration/quic_sim.rs`: a relay serves a
@@ -61,5 +61,4 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Add sim_always! and sim_sometimes! assertions with Replay aggregation to kio](/quest/0.22.0/sim-assertions.md) - proves declared fault and recovery paths fire across seeded `Replay` schedules
 - [moq's sim suites run under adversarial schedules](/quest/0.22.0/sim-adversarial-sweep.md) - clears live `kio::clock::sim` scheduler and lost-wakeup findings first

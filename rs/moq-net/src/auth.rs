@@ -56,24 +56,14 @@ use crate::{Error, Prefixes, Result, SessionError, clock::Instant};
 #[cfg(feature = "_fuzz")]
 mod bench;
 mod tally;
+#[cfg(feature = "async")]
+pub(crate) use tally::{Delta, Members};
 mod tokens;
 
 #[cfg(feature = "_fuzz")]
 pub use bench::TokenBench;
 pub(crate) use tokens::{Dial, jwt, locate};
 pub use tokens::{EmptyToken, Token, TokenStatus, TokenWatch, Tokens};
-
-/// Classify malformed AUTH messages separately from transport and local failures.
-pub(crate) fn protocol_error(err: Error) -> Error {
-	match err {
-		Error::Decode(_)
-		| Error::BoundsExceeded(_)
-		| Error::WrongSize
-		| Error::UnexpectedMessage
-		| Error::UnexpectedStream => Error::ProtocolViolation,
-		err => err,
-	}
-}
 
 /// `ready!` for a `kio::Shared` poll, which yields a guard rather than a result.
 macro_rules! ready_or {
@@ -160,11 +150,11 @@ struct Attached {
 	goaway: Option<std::sync::Arc<crate::goaway::Handle>>,
 	/// Every token this session presented that has not been withdrawn.
 	slots: BTreeMap<u64, Slot>,
+	/// Signed AUTH tokens belonging only to this session.
+	extras: BTreeMap<Bytes, u64>,
 	/// Tokens waiting for the driver to open their stream.
 	opening: VecDeque<u64>,
-	/// The union of every open token's grant, `None` until the peer first replies.
-	union: Option<Grant>,
-	/// Every open token's grant, counted, which `union` is re-derived from only when it changes.
+	/// The reduced union of open tokens, frozen at session close.
 	granted: tally::Tally,
 	/// The peer replied to some token, so the union is known even when empty.
 	replied: bool,
@@ -172,15 +162,13 @@ struct Attached {
 	/// peer's terms: its AUTH tokens and the moq-transport tokens its requests carry. A route
 	/// token, on a PUBLISH_NAMESPACE or PUBLISH, never joins them.
 	issued: BTreeMap<u64, Grant>,
-	/// The limit and every issued grant, counted, which `scope` is re-derived from only when it
-	/// changes.
+	/// The limit and every issued grant.
 	scoped: tally::Tally,
 	/// The newest request-carried token granted, by its place in the order the peer
 	/// presented them; `0` before any. It and no older one holds a grant in `issued`.
 	newest_request: u64,
-	/// The session's scope for the peer: the limit and every issued grant, `None` while the
-	/// limit is.
-	scope: Option<Grant>,
+	/// Issued grants only constrain the peer after the application sets a limit.
+	limited: bool,
 	/// Bumped whenever the union or the scope changes, so the session's per-stream
 	/// gates can skip re-matching paths on every wakeup.
 	epoch: u64,
@@ -303,14 +291,14 @@ impl Attached {
 			closed: None,
 			goaway: None,
 			slots: BTreeMap::new(),
+			extras: BTreeMap::new(),
 			opening: VecDeque::new(),
-			union: None,
 			granted: tally::Tally::default(),
 			replied: false,
 			issued: BTreeMap::new(),
 			scoped: tally::Tally::default(),
 			newest_request: 0,
-			scope: None,
+			limited: false,
 			epoch: 0,
 			acceptance: Acceptance::Accepted,
 			carried: Carried::default(),
@@ -398,92 +386,61 @@ impl Attached {
 		};
 		let before = std::mem::replace(&mut slot.phase, phase);
 		let changed = self.granted.replace(before.grant(), slot.phase.grant());
-		self.recompute(changed);
+		if changed {
+			self.epoch += 1;
+		}
 	}
 
 	/// Forget token `id`, counting any grant it held out of the union.
 	fn remove(&mut self, id: u64) {
 		if let Some(slot) = self.slots.remove(&id) {
 			let changed = self.granted.replace(slot.phase.grant(), None);
-			self.recompute(changed);
+			if changed {
+				self.epoch += 1;
+			}
 		}
 	}
 
-	/// Re-derive the union once the grants `changed` what it covers, or once the peer first
-	/// replies. Costs work in the whole union only then.
-	fn recompute(&mut self, changed: bool) {
-		// A closed session's union holds its last value: its tokens ended with the session,
-		// not by any verdict, and its driver may still judge a broadcast on that wakeup.
-		// The handle's watchers skip a closed session anyway.
-		if self.closed.is_some() {
-			return;
-		}
-		let first = self.union.is_none() && (self.replied || !self.granted.is_empty());
-		if !changed && !first {
-			return;
-		}
-		let union = self.granted.union();
-		if self.union.as_ref() != Some(&union) {
-			self.union = Some(union);
-			self.epoch += 1;
-		}
-	}
-
-	/// Re-derive the scope once the limit or an issued grant `changed` it, `None` while the
-	/// session sets no limit.
 	fn rescope(&mut self, limited: bool, changed: bool) {
-		let scope = match limited {
-			true if !changed && self.scope.is_some() => return,
-			true => Some(self.scoped.union()),
-			false => None,
-		};
-		if self.scope != scope {
-			self.scope = scope;
+		if self.limited != limited || (limited && changed) {
+			self.limited = limited;
 			self.epoch += 1;
 		}
 	}
 
-	/// The union's and the scope's prefixes for `direction`, each `None` while
-	/// unrestricted.
-	fn parts(&self, direction: Direction) -> (Option<&Prefixes>, Option<&Prefixes>) {
-		// The peer's grant names what we may do; the scope names what the peer may,
-		// so what we send is what the peer may subscribe to, and the other way around.
-		match direction {
-			Direction::Publish => (
-				self.union.as_ref().map(|union| &union.publish),
-				self.scope.as_ref().map(|scope| &scope.subscribe),
-			),
-			Direction::Subscribe => (
-				self.union.as_ref().map(|union| &union.subscribe),
-				self.scope.as_ref().map(|scope| &scope.publish),
-			),
-		}
+	/// The peer grants what we may do. Our limit names the opposite direction.
+	fn parts(&self, direction: Direction) -> (Option<&tally::Counts>, Option<&tally::Counts>) {
+		let (grant, limit) = match direction {
+			Direction::Publish => (&self.granted.publish, &self.scoped.subscribe),
+			Direction::Subscribe => (&self.granted.subscribe, &self.scoped.publish),
+		};
+		(self.replied.then_some(grant), self.limited.then_some(limit))
 	}
 
 	/// What `direction` allows right now.
 	fn permit(&self, direction: Direction) -> Permit {
 		let (granted, limit) = self.parts(direction);
 		Permit {
-			granted: granted.cloned(),
-			limit: limit.cloned(),
+			granted: granted.map(|c| c.members.prefixes()),
+			limit: limit.map(|c| c.members.prefixes()),
 		}
 	}
 
 	/// Whether `direction` allows `path` right now, without copying the prefixes.
 	fn allows(&self, direction: Direction, path: &str) -> bool {
 		let (granted, limit) = self.parts(direction);
-		granted.is_none_or(|granted| granted.matches(path)) && limit.is_none_or(|limit| limit.matches(path))
+		granted.is_none_or(|c| c.members.matches(path)) && limit.is_none_or(|c| c.members.matches(path))
 	}
 }
 
 impl State {
 	/// The session the handle backs now: the newest one still open.
-	fn live(&self) -> Option<&Attached> {
+	fn live(&self) -> Option<(u64, &Attached)> {
 		self.links
-			.values()
+			.iter()
 			.rev()
-			.map(|link| &**link)
-			.find(|link| link.closed.is_none())
+			.find(|(_, link)| link.closed.is_none())
+			.map(|(&id, link)| (id, &**link))
 	}
 
 	/// Record a session's answer to token `id`: an acceptance settles [`Credential::answered`],
@@ -577,6 +534,35 @@ impl State {
 	}
 }
 
+/// A route consumer's last observed members. Unrestricted is the root member.
+#[cfg(feature = "async")]
+pub(crate) struct View {
+	epoch: u64,
+	grant_epoch: Option<u64>,
+	limit_epoch: Option<u64>,
+	pub(crate) granted: Members,
+	pub(crate) limit: Members,
+}
+
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+impl From<&Permit> for View {
+	fn from(permit: &Permit) -> Self {
+		Self {
+			epoch: 0,
+			grant_epoch: None,
+			limit_epoch: None,
+			granted: permit.granted.clone().unwrap_or_else(Prefixes::all).into(),
+			limit: permit.limit.clone().unwrap_or_else(Prefixes::all).into(),
+		}
+	}
+}
+
+#[cfg(feature = "async")]
+pub(crate) struct Changes {
+	pub(crate) granted: Delta,
+	pub(crate) limit: Delta,
+}
+
 /// What one direction of a session allows: the grant the peer gave this side (the
 /// union of its tokens) and the limit this side set on the peer, each `None`
 /// while unrestricted.
@@ -611,7 +597,7 @@ impl Permit {
 	}
 
 	/// The paths `scope` holds that both allow too.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg(test)]
 	pub(crate) fn within(&self, scope: Prefixes) -> Prefixes {
 		[&self.granted, &self.limit]
 			.into_iter()
@@ -620,7 +606,7 @@ impl Permit {
 	}
 
 	/// The paths `scope` holds that the limit allows too: what the peer may offer us there.
-	#[cfg(feature = "async")]
+	#[cfg(all(test, feature = "async"))]
 	pub(crate) fn limiting(&self, scope: Prefixes) -> Prefixes {
 		match &self.limit {
 			Some(limit) => scope.intersect(limit),
@@ -637,69 +623,6 @@ impl Permit {
 	/// own grant does not decide.
 	pub(crate) fn within_limit(&self, path: &str) -> bool {
 		self.limit.as_ref().is_none_or(|limit| limit.matches(path))
-	}
-
-	/// The prefixes the peer's grant confines this direction to, or `None` while it
-	/// grants everything: asking for one of them, rather than a prefix above it, is a
-	/// request the peer's floors can certify.
-	#[cfg(feature = "async")]
-	pub(crate) fn granted_regions(&self) -> Option<Vec<crate::Path>> {
-		confining(self.granted.as_ref()?)
-	}
-
-	/// The prefixes the grant and the limit together confine this direction to, or `None`
-	/// while neither does: every path both allow lies within one of them.
-	#[cfg(feature = "async")]
-	pub(crate) fn regions(&self) -> Option<Vec<crate::Path>> {
-		// Neither confining anything leaves every path; otherwise what both allow can never
-		// be every path.
-		fn confines(prefixes: &Option<Prefixes>) -> Option<&Prefixes> {
-			prefixes.as_ref().filter(|prefixes| !prefixes.matches(""))
-		}
-		match (confines(&self.granted), confines(&self.limit)) {
-			(None, None) => None,
-			(Some(one), None) | (None, Some(one)) => confining(one),
-			(Some(granted), Some(limit)) => confining(&granted.intersect(limit)),
-		}
-	}
-
-	/// What the peer granted, or `None` when it grants everything.
-	#[cfg(feature = "async")]
-	pub(crate) fn grant(&self) -> Option<&Prefixes> {
-		self.granted.as_ref()
-	}
-
-	/// The prefixes of the grant that `covered` does not cover, each as the path holding
-	/// what it shows. `None` covers everything.
-	#[cfg(feature = "async")]
-	pub(crate) fn beyond(&self, covered: Option<&Prefixes>) -> Vec<(crate::Prefix, crate::Path)> {
-		let Some(covered) = covered else {
-			return Vec::new();
-		};
-		let granted = match &self.granted {
-			Some(granted) => granted.clone(),
-			None => Prefixes::all(),
-		};
-		(granted.into_iter())
-			.filter(|prefix| !covered.matches(prefix.as_str()))
-			.filter_map(|prefix| {
-				// A prefix too long for a path covers nothing a peer could name.
-				let region = crate::Path::new(prefix.as_str()).ok()?;
-				Some((prefix, region))
-			})
-			.collect()
-	}
-
-	/// Whether the peer granted both the same, whatever limit either set.
-	#[cfg(feature = "async")]
-	pub(crate) fn same_grant(&self, other: &Self) -> bool {
-		self.granted == other.granted
-	}
-
-	/// Whether both set the same limit on the peer, whatever either was granted.
-	#[cfg(feature = "async")]
-	pub(crate) fn same_limit(&self, other: &Self) -> bool {
-		self.limit == other.limit
 	}
 
 	/// Whether this allows everything `other` does.
@@ -729,21 +652,6 @@ pub(crate) fn differing<'a>(a: &'a Prefixes, b: &'a Prefixes) -> (Vec<&'a crate:
 			(Some(_), None) => only_a.extend(a.next()),
 			(_, Some(_)) => only_b.extend(b.next()),
 		}
-	}
-}
-
-/// The paths `prefixes` confine every path to, or `None` when they allow every path. A
-/// prefix too long for a path confines to nothing a peer could name, so it drops.
-#[cfg(feature = "async")]
-fn confining(prefixes: &Prefixes) -> Option<Vec<crate::Path>> {
-	match prefixes.matches("") {
-		true => None,
-		false => Some(
-			prefixes
-				.iter()
-				.filter_map(|prefix| crate::Path::new(prefix.as_str()).ok())
-				.collect(),
-		),
 	}
 }
 
@@ -1119,6 +1027,25 @@ impl Link {
 		self.read(|link, _| link.active())
 	}
 
+	/// Queue signed extras before the driver can send a request. They never enter State::tokens.
+	#[cfg(any(feature = "async", test))]
+	pub(crate) fn signed(&self, extras: &[Token]) {
+		self.with_state(|state, id| {
+			let link = attached(&mut state.links, id);
+			for token in extras {
+				let id = state.next_id;
+				state.next_id += 1;
+				let value = Bytes::copy_from_slice(token.as_str().as_bytes());
+				if link.offer(id, &value).is_some() {
+					// A signed extra never rides a request, even on moq-transport.
+					link.slots.get_mut(&id).expect("offered").verdict =
+						Some(Err(Error::Stream(crate::StreamError::NotSupported)));
+				}
+				link.extras.insert(value, id);
+			}
+		});
+	}
+
 	/// Present a token: the session's own credential at setup, presented on this session
 	/// alone, or else one of the handle's, presented on every session.
 	pub(crate) fn present(&self, token: Bytes, setup: bool) -> Result<Credential> {
@@ -1480,7 +1407,10 @@ impl Link {
 				link.acceptance = Acceptance::Accepted;
 			}
 			slot.verdict = Some(Ok(()));
-			link.replied = true;
+			if !link.replied {
+				link.replied = true;
+				link.epoch += 1;
+			}
 			link.set(id, Phase::Granted(grant));
 			state.answer(id, Ok(Answer::Granted));
 			// Latch a set this grant completed, before a later revocation can replace its answer.
@@ -1532,7 +1462,6 @@ impl Link {
 			let Some(slot) = link.slots.get(&id) else {
 				return;
 			};
-			link.replied = true;
 			let phase = match slot.phase {
 				Phase::Pending { backoff } | Phase::Refused { backoff, .. } => Phase::Refused { backoff, undecided },
 				// A refusal after a grant revokes it.
@@ -1542,6 +1471,10 @@ impl Link {
 				},
 				_ => return,
 			};
+			if !link.replied {
+				link.replied = true;
+				link.epoch += 1;
+			}
 			link.set(id, phase);
 		});
 	}
@@ -1674,7 +1607,7 @@ impl Link {
 				return Poll::Ready(());
 			};
 			let (granted, _) = link.parts(direction);
-			if granted.is_some_and(|grant| grant.matches(path))
+			if granted.is_some_and(|c| c.members.matches(path))
 				|| !link
 					.slots
 					.values()
@@ -1688,13 +1621,20 @@ impl Link {
 		Poll::Ready(())
 	}
 
-	/// The union once it changed since `epoch` last saw it, advancing `epoch`. It
-	/// only ever changes into `Some`: no answer yet is the initial state.
-	pub(crate) fn poll_union(&self, epoch: &mut u64, waiter: &kio::Waiter) -> Poll<Option<Grant>> {
-		let state = ready_or!(self.poll_epoch(*epoch, waiter));
+	/// Read changes against this consumer's last observation, under the epoch lock.
+	#[cfg(feature = "async")]
+	pub(crate) fn poll_changes(&self, direction: Direction, view: &mut View, waiter: &kio::Waiter) -> Poll<Changes> {
+		let state = ready_or!(self.poll_epoch(view.epoch, waiter));
 		let link = &state.links[&self.id()];
-		*epoch = link.epoch;
-		Poll::Ready(link.union.clone())
+		view.epoch = link.epoch;
+		let (granted, limit) = link.parts(direction);
+		let changes = |counts: Option<&tally::Counts>, seen: &mut Option<u64>, members: &Members| {
+			counts.map_or_else(Delta::default, |c| c.since(seen, members))
+		};
+		Poll::Ready(Changes {
+			granted: changes(granted, &mut view.grant_epoch, &view.granted),
+			limit: changes(limit, &mut view.limit_epoch, &view.limit),
+		})
 	}
 
 	/// What `direction` allows once it may have changed since `epoch` last saw it,
@@ -1706,10 +1646,21 @@ impl Link {
 		Poll::Ready(link.permit(direction))
 	}
 
-	/// What `direction` allows right now.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn permit(&self, direction: Direction) -> Permit {
-		self.read(|link, _| link.permit(direction))
+	/// Seed the reader and its cursors from the same version of the link.
+	#[cfg(feature = "async")]
+	pub(crate) fn view(&self, direction: Direction) -> View {
+		self.read(|link, _| {
+			let (granted, limit) = link.parts(direction);
+			let members =
+				|counts: Option<&tally::Counts>| counts.map_or_else(|| Prefixes::all().into(), |c| c.members.clone());
+			View {
+				epoch: link.epoch,
+				grant_epoch: granted.map(|c| c.epoch),
+				limit_epoch: limit.map(|c| c.epoch),
+				granted: members(granted),
+				limit: members(limit),
+			}
+		})
 	}
 
 	/// Whether the scope set for the peer leaves out no path in either direction, as when
@@ -1761,7 +1712,7 @@ impl Link {
 	pub(crate) fn within_grant(&self, direction: Direction, path: &str) -> bool {
 		self.read(|link, _| {
 			let (granted, _) = link.parts(direction);
-			granted.is_none_or(|granted| granted.matches(path))
+			granted.is_none_or(|c| c.members.matches(path))
 		})
 	}
 
@@ -1770,7 +1721,7 @@ impl Link {
 	pub(crate) fn within_limit(&self, direction: Direction, path: &str) -> bool {
 		self.read(|link, _| {
 			let (_, scope) = link.parts(direction);
-			scope.is_none_or(|scope| scope.matches(path))
+			scope.is_none_or(|c| c.members.matches(path))
 		})
 	}
 
@@ -1840,8 +1791,6 @@ impl Link {
 					slot.phase = Phase::Ended(err.clone());
 				}
 			}
-			// The union holds its last value from here, so nothing is counted any more.
-			link.granted = Default::default();
 			Some(match state.bound {
 				true => state.abort(err.clone()),
 				false => None,
@@ -2019,11 +1968,21 @@ enum Selector {
 }
 
 impl Selector {
-	fn current<'a>(&self, state: &'a State) -> Option<&'a Grant> {
+	/// A handover can replace the session with one at the same union revision.
+	fn revision(&self, state: &State) -> Option<(u64, u64)> {
+		let Self::Union = self else { return None };
+		let (id, link) = state.live()?;
+		link.replied.then_some((id, link.granted.revision))
+	}
+
+	fn current(&self, state: &State) -> Option<Grant> {
 		match *self {
-			Self::Union => state.live()?.union.as_ref(),
-			Self::Token(id) => state.live()?.slots.get(&id)?.phase.grant(),
-			Self::Setup { link, id } => state.links.get(&link)?.slots.get(&id)?.phase.grant(),
+			Self::Union => {
+				let (_, link) = state.live()?;
+				link.replied.then(|| link.granted.union())
+			}
+			Self::Token(id) => state.live()?.1.slots.get(&id)?.phase.grant().cloned(),
+			Self::Setup { link, id } => state.links.get(&link)?.slots.get(&id)?.phase.grant().cloned(),
 		}
 	}
 
@@ -2053,22 +2012,26 @@ pub struct Watch {
 	state: kio::Shared<State>,
 	selector: Selector,
 	last: Option<Grant>,
+	revision: Option<(u64, u64)>,
 }
 
 impl Watch {
 	fn new(state: kio::Shared<State>, selector: Selector) -> Self {
-		let mut watch = Self {
+		let (last, revision) = {
+			let state = state.read();
+			(selector.current(&state), selector.revision(&state))
+		};
+		Self {
 			state,
 			selector,
-			last: None,
-		};
-		watch.last = watch.peek();
-		watch
+			last,
+			revision,
+		}
 	}
 
 	/// The grant right now.
 	pub fn peek(&self) -> Option<Grant> {
-		self.selector.current(&self.state.read()).cloned()
+		self.selector.current(&self.state.read())
 	}
 
 	/// The grant once it differs from the last one this watch returned (or saw at
@@ -2080,16 +2043,25 @@ impl Watch {
 	/// token ended for good.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_changed(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Grant>>> {
-		let last = &self.last;
 		let selector = self.selector;
+		let mut changed = None;
 		let state = ready_or!(self.state.poll(waiter, |state| {
-			match selector.current(state) != last.as_ref() || selector.ended(state).is_some() {
+			let revision = selector.revision(state);
+			if !matches!(selector, Selector::Union) || revision != self.revision {
+				let current = selector.current(state);
+				if current != self.last {
+					changed = Some((current, revision));
+					return Poll::Ready(());
+				}
+				self.revision = revision;
+			}
+			match selector.ended(state).is_some() {
 				true => Poll::Ready(()),
 				false => Poll::Pending,
 			}
 		}));
-		let current = selector.current(&state).cloned();
-		if current != self.last {
+		if let Some((current, revision)) = changed {
+			self.revision = revision;
 			self.last = current.clone();
 			return Poll::Ready(Ok(current));
 		}
@@ -3201,16 +3173,28 @@ impl Gate {
 		if self.poll_token_ended(waiter).is_ready() {
 			return Poll::Ready(());
 		}
-		let mut epoch = self.epoch;
-		while let Poll::Ready(permit) = self.poll_permit(&mut epoch, waiter) {
-			self.epoch = epoch;
-			let path = self.path.as_str();
-			self.within_limit = permit.within_limit(path);
-			let allowed = match self.part {
-				Part::Both => permit.matches(path),
-				Part::Announced(_) => permit.granted(path),
+		let path = self.path.as_str();
+		// A route token replaces the session limit and may change independently.
+		if let Some(token) = &self.token {
+			let token = token.held();
+			self.within_limit = match self.direction {
+				Direction::Publish => token.grant.subscribe.matches(path),
+				Direction::Subscribe => token.grant.publish.matches(path),
 			};
-			if !allowed {
+			if !self.within_limit {
+				return Poll::Ready(());
+			}
+		}
+		while let Poll::Ready(state) = self.handle.poll_epoch(self.epoch, waiter) {
+			let link = &state.links[&self.handle.id()];
+			self.epoch = link.epoch;
+			let (grant, limit) = link.parts(self.direction);
+			if self.token.is_none() {
+				self.within_limit = limit.is_none_or(|c| c.members.matches(path));
+			}
+			if grant.is_some_and(|c| !c.members.matches(path))
+				|| (matches!(self.part, Part::Both) && !self.within_limit)
+			{
 				return Poll::Ready(());
 			}
 		}
@@ -3280,7 +3264,7 @@ pub(crate) fn unauthorized_reason(path: &crate::Path) -> String {
 #[derive(Default)]
 pub(crate) struct Enforce {
 	epoch: u64,
-	permit: Option<Prefixes>,
+	replied: bool,
 	/// Every broadcast admitted so far, still announced.
 	live: std::collections::HashSet<crate::Path>,
 	setup: bool,
@@ -3307,11 +3291,12 @@ impl Enforce {
 			ready_or!(handle.poll_setup_answered(waiter));
 			self.setup = true;
 		}
-		while let Poll::Ready(union) = handle.poll_union(&mut self.epoch, waiter) {
-			self.permit = union.map(|grant| grant.publish);
+		while let Poll::Ready(state) = handle.poll_epoch(self.epoch, waiter) {
+			let link = &state.links[&handle.id()];
+			self.epoch = link.epoch;
+			self.replied = link.replied;
 		}
-		// No grant yet (the peer never answered with one): nothing to check against.
-		if self.permit.is_none() {
+		if !self.replied {
 			return Poll::Pending;
 		}
 

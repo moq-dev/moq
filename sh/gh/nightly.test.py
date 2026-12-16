@@ -165,17 +165,32 @@ class NightlyTest(unittest.TestCase):
                     '[[ "$*" != "$NIGHTLY_FAIL" && ( -z ${NIGHTLY_FAIL_LIKE:-} || "$*" != $NIGHTLY_FAIL_LIKE ) ]]\n'
                 )
                 stub.chmod(0o755)
-            # Answers `gh run list` by applying its --jq filter to NIGHTLY_RUNS.
+            # Apply the real gh filters to run and job fixtures.
             gh = scratch / "gh"
             gh.write_text(
                 "#!/usr/bin/env bash\n"
+                "data=$NIGHTLY_RUNS\n"
+                "if [[ $1 == api ]]; then data=$BENCH_JOBS; fi\n"
+                'if [[ $* == *"/runs/4/jobs"* ]]; then data=$SKIPPED_JOBS; fi\n'
+                'if [[ $* == *"workflow weekly.yml"* ]]; then data=${WEEKLY_RUNS:-[]}; fi\n'
                 "while [[ $1 != --jq ]]; do shift; done\n"
-                'printf "%s" "$NIGHTLY_RUNS" | jq -r "$2"\n'
+                'printf "%s" "$data" | jq -r "$2"\n'
             )
             gh.chmod(0o755)
             env = dict(
                 os.environ,
                 PATH=f"{scratch}:{os.environ['PATH']}",
+                BENCH_JOB="io_uring benchmarks",
+                BENCH_JOBS=json.dumps(
+                    {
+                        "jobs": [
+                            {
+                                "name": "Nightly (io_uring benchmarks)",
+                                "steps": [{"name": "Run workload", "conclusion": "success"}],
+                            }
+                        ]
+                    }
+                ),
                 BENCH_RESULTS=str(scratch / "results"),
                 NIGHTLY_CALLS=str(calls),
                 NIGHTLY_FAIL=fail,
@@ -219,7 +234,7 @@ class NightlyTest(unittest.TestCase):
                 runs.append(args[args.index("--", args.index("bench")) + 1 :])
         return runs
 
-    def test_paired_base_is_the_previous_scheduled_nightly(self):
+    def test_paired_base_uses_the_latest_workload_across_the_split(self):
         # Nightly checks out shallowly, so the test builds the history it resolves against.
         with tempfile.TemporaryDirectory() as repo:
             git = [
@@ -252,6 +267,63 @@ class NightlyTest(unittest.TestCase):
             for base, path in self.swole:
                 self.assertEqual(base, head)
                 self.assertRegex(path, r"/results/swole/uring-\w+\.json$")
+            # A newer run that only reached setup or ran a different group is ineligible.
+            weekly = [{"databaseId": 4, "headSha": head}, {"databaseId": 3, "headSha": parent}]
+            skipped = {
+                "jobs": [
+                    {
+                        "name": "reports / Nightly (io_uring benchmarks)",
+                        "steps": [{"name": "Run workload", "conclusion": "skipped"}],
+                    },
+                    {
+                        "name": "reports / Nightly (Rust bench targets)",
+                        "steps": [{"name": "Run workload", "conclusion": "success"}],
+                    },
+                ]
+            }
+            result, _ = self.run_group(
+                "rust-uring",
+                cwd=repo,
+                BENCH_BASE="previous-nightly",
+                NIGHTLY_RUNS=runs,
+                WEEKLY_RUNS=json.dumps(weekly),
+                SKIPPED_JOBS=json.dumps(skipped),
+                BENCH_JOBS=json.dumps(
+                    {
+                        "jobs": [
+                            {
+                                "name": "reports / Nightly (io_uring benchmarks)",
+                                "steps": [{"name": "Run workload", "conclusion": "success"}],
+                            }
+                        ]
+                    }
+                ),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual({base for base, _ in self.swole}, {parent})
+
+            # Only historical Nightly used the supplemental job for HLS. Once Weekly
+            # runs gateways, use its own baseline even when supplemental ran later.
+            def workload(name):
+                step = {"name": "Run workload", "conclusion": "success"}
+                return json.dumps({"jobs": [{"name": f"Nightly ({name})", "steps": [step]}]})
+
+            gateway = "Rust gateway benchmarks"
+            supplemental = "Rust supplemental benchmarks"
+            for prior, expected in (([], head), (weekly, parent)):
+                result, calls = self.run_group(
+                    "rust-gateways",
+                    cwd=repo,
+                    BENCH_BASE="previous-nightly",
+                    BENCH_JOB=gateway,
+                    NIGHTLY_RUNS=json.dumps([{"databaseId": 4, "headSha": head}]),
+                    WEEKLY_RUNS=json.dumps(prior),
+                    SKIPPED_JOBS=workload(supplemental),
+                    BENCH_JOBS=workload(gateway),
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([base for base, _ in self.swole], [expected])
+                self.assertEqual(self.swole_cargo(calls), [["--locked", "-p", "moq-hls", "--bench", "hls_export"]])
             # A named revision reaches swole as its commit.
             result, _ = self.run_group("rust-uring", cwd=repo, BENCH_BASE="HEAD~1")
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -283,7 +355,7 @@ class NightlyTest(unittest.TestCase):
                 NIGHTLY_RUNS=json.dumps([{"databaseId": 1, "headSha": head}]),
             )
             self.assertEqual(result.returncode, 1)
-            self.assertIn("no previous scheduled Nightly", result.stderr)
+            self.assertIn("no previous scheduled benchmark", result.stderr)
             self.assertEqual(calls, [])
             # A failed pair times the head alone into the same report and lists the label as
             # unpaired, so the group still reports and the gate fails on it.
@@ -362,7 +434,10 @@ class NightlyTest(unittest.TestCase):
         result, calls = self.run_group("js", "js bench reader")
         self.assertEqual(result.returncode, 1)
         self.assertIn("just js bench frames", calls)
-        self.assertEqual(calls[-1], "just js clock-bench")
+        self.assertEqual(
+            calls[-4:],
+            ["just js clock-bench", "just js room-bench", "just js auth-bench", "just js stats-bench"],
+        )
         self.assertIn("failed: just js bench reader", result.stderr)
 
     def test_binding_runner_fails_without_its_report(self):
@@ -377,6 +452,9 @@ class NightlyTest(unittest.TestCase):
     def test_bench_targets_share_one_invocation(self):
         result, calls = self.run_group("rust-bench")
         self.assertEqual(result.returncode, 0, result.stderr)
+        # Running the input flake directly would ignore moq's binary cache.
+        runner = next(shlex.split(line)[2] for line in calls if line.startswith("nix run "))
+        self.assertEqual(runner, f"{ROOT}#swole")
         self.assertEqual(
             [run[:5] for run in self.swole_cargo(calls)],
             [
@@ -406,16 +484,17 @@ class NightlyTest(unittest.TestCase):
         # Without the flake's substituter, the dev shell builds uncached tools from
         # source and outlasts short jobs: the benchmark site timed out before publishing.
         # A self-hosted runner VM's own Nix already names the cache, as Queue relies on.
-        workflow = (ROOT / ".github/workflows/nightly.yml").read_text()
-        jobs = re.split(r"^  (?=[\w-]+:\n)", workflow.split("\njobs:\n", 1)[1], flags=re.M)
-        for job in jobs:
-            if "nix develop" in job and "runs-on: [self-hosted" not in job:
-                self.assertIn("uses: ./.github/actions/nix", job, job.splitlines()[0])
+        for name in ("nightly", "suite-native", "suite-kani", "suite-tests", "suite-weekly", "sizes"):
+            workflow = (ROOT / f".github/workflows/{name}.yml").read_text()
+            jobs = re.split(r"^  (?=[\w-]+:\n)", workflow.split("\njobs:\n", 1)[1], flags=re.M)
+            for job in jobs:
+                if "nix develop" in job and "runs-on: [self-hosted" not in job:
+                    self.assertIn("uses: ./.github/actions/nix", job, job.splitlines()[0])
 
     def test_every_tla_leg_path_exists(self):
         # A leg naming a deleted config checks nothing and fails Nightly; an
         # exclusion naming one silently stops excluding.
-        workflow = (ROOT / ".github/workflows/nightly.yml").read_text()
+        workflow = (ROOT / ".github/workflows/suite-weekly.yml").read_text()
         job = re.search(r"^  tla:\n(.*?)^  \S", workflow, re.M | re.S)
         self.assertIsNotNone(job)
         paths = [p for line in re.findall(r"^ +paths: (.+)$", job[1], re.M) for p in line.strip('"').split()]
@@ -424,7 +503,7 @@ class NightlyTest(unittest.TestCase):
         self.assertEqual(missing, [], "TLA+ matrix paths that no longer exist")
 
     def test_benchmark_tests_stay_out_of_cargo_bench(self):
-        workflow = (ROOT / ".github/workflows/nightly.yml").read_text()
+        workflow = (ROOT / ".github/workflows/suite-weekly.yml").read_text()
         for group in RUST_TEST_GROUPS:
             self.assertIn(f"recipe: gh nightly {group}\n", workflow)
             result, calls = self.run_group(group)
@@ -492,10 +571,10 @@ class FuzzTest(unittest.TestCase):
             target = root / "fuzz/fuzz_targets/moq-net/lite.rs"
             target.parent.mkdir(parents=True)
             target.touch()
-            corpus = root / "rs/moq-net/fuzz/corpus/lite"
+            corpus = root / "fuzz/corpus/lite"
             corpus.mkdir(parents=True)
             (corpus / "discovery").write_bytes(b"from the previous run")
-            seeds = root / "rs/moq-net/fuzz/seeds/lite"
+            seeds = root / "fuzz/seeds/lite"
             seeds.mkdir(parents=True)
             (seeds / "generated").write_bytes(b"generated seed")
             (root / "Cargo.lock").write_text("root lockfile")
@@ -542,15 +621,15 @@ class FuzzTest(unittest.TestCase):
             calls,
             [
                 "run --locked -q --manifest-path rs/moq-net/Cargo.toml --features _fuzz --example fuzz-seeds -- "
-                "rs/moq-net/fuzz/seeds",
-                "fuzz run --fuzz-dir fuzz lite rs/moq-net/fuzz/corpus/lite rs/moq-net/fuzz/seeds/lite -- -runs=2",
+                "fuzz/seeds",
+                "fuzz run --fuzz-dir fuzz lite fuzz/corpus/lite fuzz/seeds/lite -- -runs=2",
             ],
         )
 
     def test_minimization_only_rewrites_the_evolved_corpus(self):
         result, calls = self.run_fuzz("--minimize", "lite")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls, ["fuzz cmin --fuzz-dir fuzz lite rs/moq-net/fuzz/corpus/lite"])
+        self.assertEqual(calls, ["fuzz cmin --fuzz-dir fuzz lite fuzz/corpus/lite"])
 
     def test_every_shim_is_a_target_of_the_fuzz_package(self):
         # sh/rs/fuzz.sh finds a target by its shim; cargo-fuzz builds it by its `[[bin]]`.

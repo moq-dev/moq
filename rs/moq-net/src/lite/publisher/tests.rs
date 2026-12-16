@@ -214,7 +214,12 @@ async fn withdraw_before_init_sends_the_initial_burst() {
 
 	let mut run = AnnounceRun::new(crate::Path::default(), self_origin, Version::Lite01);
 	run.withdraw(&mut stream, &consumer, &mut announced).unwrap();
-	let _ = kio::wait(|waiter| Poll::Ready(run.poll(&mut stream, &consumer, &mut announced, waiter))).await;
+	let _ = kio::wait(|waiter| {
+		Poll::Ready(run.poll(&mut stream, &consumer, &mut announced, waiter, || {
+			Error::ProtocolViolation
+		}))
+	})
+	.await;
 
 	let writes = log.writes.lock().unwrap();
 	assert_eq!(
@@ -1775,9 +1780,16 @@ enum Fin {
 	Running,
 }
 
-/// What the publisher sends for a bounded SUBSCRIBE of group 3 whose FIN lands `fin`: the
+#[derive(Clone, Copy)]
+enum Tail {
+	GroupOnly,
+	HeldSkip,
+	ForgottenSkip,
+}
+
+/// What the publisher sends for a bounded SUBSCRIBE starting at group 3: the
 /// subscribe stream's bytes, then each group stream's, by stream.
-async fn bounded_subscribe(fin: Fin) -> Vec<(usize, Sent)> {
+async fn bounded_subscribe(fin: Fin, tail: Tail) -> Vec<(usize, Sent)> {
 	let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 	let broadcast = origin.route("room", crate::origin::RouteOptions::hidden()).unwrap();
 	let mut dynamic = broadcast.broadcast().requests();
@@ -1816,7 +1828,10 @@ async fn bounded_subscribe(fin: Fin) -> Vec<(usize, Sent)> {
 		max_delay: None,
 		ranges: vec![lite::Range {
 			start: position(3),
-			end: position(4),
+			end: position(match tail {
+				Tail::GroupOnly => 4,
+				Tail::HeldSkip | Tail::ForgottenSkip => 6,
+			}),
 			priority: 0,
 			order: crate::track::Order::Ascending,
 		}],
@@ -1849,12 +1864,43 @@ async fn bounded_subscribe(fin: Fin) -> Vec<(usize, Sent)> {
 		.expect("track requested")
 		.unwrap()
 		.accept(crate::track::Info::timed());
-	for key in [0, 3, 5] {
+	let keys: &[u64] = match tail {
+		Tail::GroupOnly => &[0, 3, 5],
+		Tail::HeldSkip | Tail::ForgottenSkip => {
+			track.received();
+			&[0, 3]
+		}
+	};
+	for &key in keys {
 		let mut group = track.create_empty(group::Info { start: key }).unwrap();
 		group
 			.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
 			.unwrap();
 		group.finish().unwrap();
+	}
+	if !matches!(tail, Tail::GroupOnly) {
+		let requests = track.requests();
+		assert!(!drive(&mut serve).await);
+		// The skip lands between poll_track's drop probe and group read. That read
+		// adopts it before the publisher gets to drain queued reports.
+		track.skip_groups(4..6);
+		track.create_empty(group::Info { start: 6 }).unwrap().finish().unwrap();
+		track.set_fed(track::Fed::none());
+		let RequestState::Serve(SubscribeServe::Run(run)) = &mut serve.state else {
+			panic!("subscription should still be running");
+		};
+		let waiter = kio::Waiter::noop();
+		assert!(run.track.poll_recv_group(&waiter).is_pending());
+		assert!(requests.poll_requested_fill(&waiter).is_pending());
+		if matches!(tail, Tail::ForgottenSkip) {
+			track.forget_drops(4..6);
+			assert!(!drive(&mut serve).await, "{:?}", session.log.trail());
+			let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
+				panic!("the missing skip must be filled");
+			};
+			assert_eq!(fill.start().group..fill.end(), 4..6);
+			fill.skip_groups(4..6);
+		}
 	}
 	if let Fin::Running = fin {
 		assert!(!drive(&mut serve).await, "{fin:?}: ended before its FIN");
@@ -1867,18 +1913,26 @@ async fn bounded_subscribe(fin: Fin) -> Vec<(usize, Sent)> {
 	sent
 }
 
+#[kio::test]
+async fn a_skip_forgotten_before_reporting_finishes_on_the_wire() {
+	let held = bounded_subscribe(Fin::WithSubscribe, Tail::HeldSkip).await;
+	let filled = bounded_subscribe(Fin::WithSubscribe, Tail::ForgottenSkip).await;
+	assert!(filled.contains(&(0, Sent::Finish)));
+	assert_eq!(filled, held);
+}
+
 /// A lite-07 bounded SUBSCRIBE answers alike whenever its FIN lands: the one engine serving
 /// every SUBSCRIBE sends the same START, group, and end, whether the FIN shares the
 /// SUBSCRIBE's packet or follows it while the track resolves or once it runs.
 #[kio::test]
 async fn a_subscriber_fin_answers_alike_whenever_it_lands() {
-	let with = bounded_subscribe(Fin::WithSubscribe).await;
+	let with = bounded_subscribe(Fin::WithSubscribe, Tail::GroupOnly).await;
 	assert!(
 		with.iter().any(|(id, sent)| *id > 0 && matches!(sent, Sent::Write(_))),
 		"no group went out: {with:?}"
 	);
 	for fin in [Fin::Resolving, Fin::Running] {
-		assert_eq!(bounded_subscribe(fin).await, with, "{fin:?}");
+		assert_eq!(bounded_subscribe(fin, Tail::GroupOnly).await, with, "{fin:?}");
 	}
 }
 
@@ -2141,7 +2195,7 @@ async fn served_group(info: crate::track::Info, ietf: bool) -> Vec<u8> {
 	let origin = crate::origin::Config::default().produce();
 	let broadcast = origin.route("room", crate::origin::RouteOptions::hidden()).unwrap();
 	broadcast.announce().unwrap();
-	let track = broadcast.broadcast().create_track("video", info).unwrap();
+	let track = broadcast.broadcast().received_track("video", info).unwrap();
 	let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 	for (millis, payload) in [(0, &b"key"[..]), (33, b"delta")] {
 		group
@@ -2378,4 +2432,335 @@ async fn send_group_ranks_by_the_subscriber_then_the_publisher() {
 	assert_eq!(groups.len(), 3);
 	assert!(groups[1].1 > groups[0].1, "the publisher's priority breaks the tie");
 	assert!(groups[2].1 > groups[1].1, "the subscriber's priority dominates");
+}
+
+/// A newer epoch the router holds unavailable blocks the tier of a superseded one filed
+/// beneath it, though the origin was never served the newer epoch, only the older: a
+/// request pinning the identity and naming no node is refused, as one naming a node is,
+/// rather than resolve the superseded epoch from the origin.
+#[kio::test]
+async fn a_blocked_tier_refuses_a_request_naming_no_node() {
+	use crate::route::relay;
+	let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+	let identity = crate::Identity::random();
+	let name = |relay| crate::route::NodeName::new(crate::NodeId::new(relay).unwrap());
+	let mut hops = Hops::new();
+	hops.push(crate::Hop::new(10).unwrap()).unwrap();
+	// Epoch 1 of `src`, filed a level beneath its prefix.
+	let older = crate::origin::RouteInfo::new()
+		.with_identity(identity.clone(), 1)
+		.with_hops(hops)
+		.with_node(Some(name(10)))
+		.with_lane(crate::model::origin::Lane {
+			above: 1,
+			..Default::default()
+		});
+	let _older = origin.forward("src/a", older).unwrap();
+	// A routing neighbour's snapshot gives the router node 20's epoch 2 of `src` already
+	// unavailable, so no way to it ever serves the origin.
+	let port = relay::Port {
+		cost: 1,
+		priority: 0,
+		upstream: false,
+		local: false,
+		view_local: false,
+		role: relay::Role::Routing(name(7)),
+	};
+	let routing = origin.route_node().connect(crate::lite::session_tag(), port).unwrap();
+	routing.recv(relay::Msg::Edited).unwrap();
+	let offer = relay::Offer {
+		path: [
+			relay::Hop {
+				node: name(20),
+				session: 0,
+			},
+			relay::Hop {
+				node: name(7),
+				session: 4,
+			},
+		]
+		.into(),
+		draining: false,
+		priority: i8::MAX,
+		cost: 1,
+		marked: false,
+	};
+	let route = relay::Msg::Route {
+		origin: name(20),
+		offer: Some(offer),
+	};
+	routing.recv(route).unwrap();
+	let newer = relay::Claim {
+		item: crate::route::node::Attr { epoch: 2, above: 0 },
+		cost: 0,
+		priority: i8::MAX,
+		draining: false,
+		unavailable: true,
+		chain: Vec::new(),
+		marked: false,
+	};
+	let claims = relay::Msg::Claims {
+		origin: name(20),
+		changes: vec![(
+			(crate::Path::from_static("src"), identity.clone()),
+			relay::Change::Live(newer),
+		)],
+		floor: 1,
+	};
+	routing.recv(claims).unwrap();
+	routing.flush();
+	let node = origin.route_node();
+	assert!(
+		node.blocks(&(crate::Path::from_static("src/a"), identity.clone())),
+		"the newer epoch blocks the tier"
+	);
+
+	let session = ScriptedSession::new(Vec::new());
+	let transport = crate::driver::Transport::new(session.clone());
+	let stream = Stream::open(&transport, Version::Lite07).await.unwrap();
+	let estimate = kio::Producer::default();
+	let probe = probe_server(transport, stream, Version::Lite07, &estimate);
+	let filtered = probe.shared.poll_node_filter(
+		origin.consume(),
+		&crate::Path::from_static("src/a/b"),
+		Some(&identity),
+		None,
+		&kio::Waiter::noop(),
+	);
+	assert!(
+		matches!(filtered, Poll::Ready(None)),
+		"a blocked tier must refuse a request naming no node"
+	);
+}
+
+/// The origin's own claims carry only the best identity at each prefix, so the router
+/// knows nothing of a second local identity there: a request pinning that one and naming
+/// no node finds no blocked tier, and the origin's lookup serves it.
+#[kio::test]
+async fn a_request_naming_no_node_pins_a_local_identity_the_router_never_heard() {
+	let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+	let local = |identity: &crate::Identity, hops: &[u64]| {
+		let mut chain = Hops::new();
+		for hop in hops {
+			chain.push(crate::Hop::new(*hop).unwrap()).unwrap();
+		}
+		crate::origin::RouteInfo::new()
+			.with_identity(identity.clone(), 0)
+			.with_hops(chain)
+	};
+	let (best, other) = (crate::Identity::random(), crate::Identity::random());
+	let _best = origin.forward("src", local(&best, &[10])).unwrap();
+	let _other = origin.forward("src", local(&other, &[10, 11])).unwrap();
+	let node = origin.route_node();
+	let claim = (crate::Path::from_static("src"), other.clone());
+	assert!(!node.blocks(&claim), "the router knows no claim of it");
+
+	let session = ScriptedSession::new(Vec::new());
+	let transport = crate::driver::Transport::new(session.clone());
+	let stream = Stream::open(&transport, Version::Lite07).await.unwrap();
+	let estimate = kio::Producer::default();
+	let probe = probe_server(transport, stream, Version::Lite07, &estimate);
+	let filtered = probe.shared.poll_node_filter(
+		origin.consume(),
+		&crate::Path::from_static("src/b"),
+		Some(&other),
+		None,
+		&kio::Waiter::noop(),
+	);
+	assert!(
+		matches!(filtered, Poll::Ready(Some(_))),
+		"a local identity the router never heard resolves through the origin"
+	);
+}
+
+/// The router's closest admitted claimant may lead only back
+/// through the peer asking while another claimant serves: a request naming no node from
+/// that peer finds no blocked tier, and the origin's lookup, which excludes routes through
+/// the peer, takes the other claimant.
+#[kio::test]
+async fn a_request_naming_no_node_takes_another_claimant_than_one_behind_its_peer() {
+	use crate::route::relay;
+	let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+	let identity = crate::Identity::random();
+	let room = (crate::Path::from_static("src"), identity.clone());
+	let name = |relay| crate::route::NodeName::new(crate::NodeId::new(relay).unwrap());
+	let routing = |peer: u64| relay::Port {
+		cost: 1,
+		priority: 0,
+		upstream: false,
+		local: false,
+		view_local: false,
+		role: relay::Role::Routing(name(peer)),
+	};
+	// `claimant` claims `room` through the neighbour `peer`, at `cost`.
+	let claims = |stream: &crate::route::node::Stream, claimant: u64, peer: u64, cost: u64| {
+		stream.recv(relay::Msg::Edited).unwrap();
+		let offer = relay::Offer {
+			path: [
+				relay::Hop {
+					node: name(claimant),
+					session: 0,
+				},
+				relay::Hop {
+					node: name(peer),
+					session: 4,
+				},
+			]
+			.into(),
+			draining: false,
+			priority: i8::MAX,
+			cost,
+			marked: false,
+		};
+		let route = relay::Msg::Route {
+			origin: name(claimant),
+			offer: Some(offer),
+		};
+		stream.recv(route).unwrap();
+		let claim = relay::Claim {
+			item: crate::route::node::Attr { epoch: 0, above: 0 },
+			cost: 0,
+			priority: i8::MAX,
+			draining: false,
+			unavailable: false,
+			chain: Vec::new(),
+			marked: false,
+		};
+		let changes = vec![(room.clone(), relay::Change::Live(claim))];
+		let msg = relay::Msg::Claims {
+			origin: name(claimant),
+			changes,
+			floor: 1,
+		};
+		stream.recv(msg).unwrap();
+		stream.flush();
+	};
+
+	let session = ScriptedSession::new(Vec::new());
+	let transport = crate::driver::Transport::new(session.clone());
+	let stream = Stream::open(&transport, Version::Lite07).await.unwrap();
+	let estimate = kio::Producer::default();
+	let probe = probe_server(transport, stream, Version::Lite07, &estimate);
+	let node = origin.route_node();
+	// The cheaper claimant is reached only through the peer asking.
+	let asker = node.connect(probe.shared.peer_setup.tag(), routing(7)).unwrap();
+	claims(&asker, 9, 7, 1);
+	let tag = probe.shared.peer_setup.tag();
+	assert!(node.blocks_for(tag, &room), "the only way leads back to the asker");
+	let other = node.connect(crate::lite::session_tag(), routing(8)).unwrap();
+	claims(&other, 5, 8, 50);
+	// The other claimant's route, as the session reaching it lands it in the origin.
+	let mut hops = Hops::new();
+	hops.push(crate::Hop::new(5).unwrap()).unwrap();
+	let info = crate::origin::RouteInfo::new()
+		.with_identity(identity.clone(), 0)
+		.with_hops(hops)
+		.with_node(Some(name(5)));
+	let _other = origin.forward("src", info).unwrap();
+
+	let waiter = kio::Waiter::noop();
+	assert_eq!(node.poll_forward(tag, None, &room, &waiter), Poll::Ready(None));
+	assert!(!node.blocks(&room), "the tier holds an available claim");
+	let filtered = probe.shared.poll_node_filter(
+		origin.consume(),
+		&crate::Path::from_static("src/b"),
+		Some(&identity),
+		None,
+		&waiter,
+	);
+	assert!(
+		matches!(filtered, Poll::Ready(Some(_))),
+		"a pick only back through the peer leaves the origin's lookup to answer"
+	);
+}
+
+/// Drive the dispatcher as well as the child task. A complete but empty message
+/// body is invalid for every request below. After a request even one byte is too many.
+#[kio::test]
+async fn control_request_ends() {
+	use kio::Task as _;
+	use lite::ControlType::*;
+	async fn dispatch(session: ScriptedSession, version: Version) -> Option<u32> {
+		let log = session.log.clone();
+		let transport = Transport::new(session);
+		let stream = Stream::open(&transport, version).await.unwrap();
+		let estimate = kio::Producer::default();
+		let probe = probe_server(transport, stream, version, &estimate);
+		probe.shared.peer_setup.set(lite::Setup::default()).unwrap();
+		let mut control = Control {
+			shared: probe.shared,
+			runtime: crate::clock::sim(),
+			state: ControlState::Start {
+				stream: probe.stream.unwrap(),
+			},
+		};
+		assert!(control.poll(&kio::Waiter::noop()).is_ready());
+		log.closes().first().map(|c| c.0)
+	}
+	let v = Version::Lite07;
+	let old = Version::Lite06;
+	let announce = lite::AnnounceRequest {
+		prefix: crate::Path::empty(),
+		exclude_hop: Hop::UNKNOWN,
+	}
+	.encode_bytes(old)
+	.unwrap();
+	let auth = lite::Auth {
+		token: Default::default(),
+	}
+	.encode_bytes(v)
+	.unwrap();
+	// A type has no invalid complete encoding. An incomplete varint cuts only this stream.
+	for (script, close) in [
+		(vec![], Close::Fin),
+		(vec![], Close::ResetStream(StreamError::Cancel.to_code())),
+		(vec![0x80], Close::Fin),
+	] {
+		let session = ScriptedSession::new(script);
+		session.close(close);
+		assert_eq!(dispatch(session, v).await, None);
+	}
+	for (version, kind, request) in [
+		(v, Auth, &[][..]),
+		(v, Probe, &[]),
+		(v, Goaway, &[]),
+		(v, Track, &[]),
+		(v, Tracks, &[]),
+		(v, Subscribe, &[]),
+		(v, Datagrams, &[]),
+		(old, Announce, &[]),
+		(old, Announce, &announce),
+		(v, Auth, &auth),
+	] {
+		if request.is_empty() {
+			let mut script = kind.encode_bytes(version).unwrap().to_vec();
+			script.extend_from_slice(&[2, 1]);
+			assert_eq!(
+				dispatch(ScriptedSession::eof(script), version).await,
+				matches!(kind, Announce | Auth).then(|| SessionError::ProtocolViolation.to_code()),
+				"truncated {kind:?}"
+			);
+		}
+		for close in [
+			Some(Close::Fin),
+			Some(Close::ResetStream(StreamError::Internal.to_code())),
+			None,
+		] {
+			let mut script = kind.encode_bytes(version).unwrap().to_vec();
+			script.extend_from_slice(request);
+			if close.is_none() {
+				script.push(0);
+			}
+			let session = ScriptedSession::new(script);
+			if let Some(close) = close {
+				session.close(close);
+			}
+			assert_eq!(
+				dispatch(session, version).await,
+				(close.is_none() || (matches!(close, Some(Close::Fin)) && kind == Auth && request.is_empty()))
+					.then(|| SessionError::ProtocolViolation.to_code()),
+				"{kind:?} {close:?} {request:?}"
+			);
+		}
+	}
 }

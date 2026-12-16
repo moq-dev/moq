@@ -42,6 +42,73 @@ use crate::{Config, Error, active, rung};
 /// one loop. Bounded so a source cycling through endless sizes cannot grow it.
 const PROBED_PICTURES: usize = 4;
 
+/// The first picture and later source moves both wait for a track timescale.
+/// An audio ladder can already be serving during either wait.
+pub(crate) enum VideoState {
+	Waiting(catalog::Decoders),
+	Serving(Box<Pipeline>),
+}
+
+impl VideoState {
+	pub(crate) async fn follow(&mut self, video: &Video) -> Result<Option<Move>, Error> {
+		match self {
+			Self::Serving(ladder) => Ok(ladder.follow(video).await),
+			Self::Waiting(decoders) => match catalog::choose_source(video, decoders).await {
+				Ok((name, rendition)) => Ok(Some(Move { name, rendition })),
+				Err(Error::NoSource) => Ok(None),
+				Err(err) => Err(err),
+			},
+		}
+	}
+
+	pub(crate) async fn adopt(
+		&mut self,
+		next: Move,
+		scale: moq_net::Timescale,
+		source: &moq_net::broadcast::Consumer,
+		config: &Config,
+		active: &active::Producer,
+	) -> Result<(), Error> {
+		match self {
+			Self::Serving(ladder) => ladder.adopt(next, scale).await,
+			Self::Waiting(decoders) => {
+				let ladder = Pipeline::new(
+					source.clone(),
+					config.clone(),
+					active.clone(),
+					decoders.clone(),
+					next.name,
+					next.rendition,
+					scale,
+				)
+				.await?;
+				*self = Self::Serving(Box::new(ladder));
+			}
+		}
+		Ok(())
+	}
+
+	pub(crate) fn rungs(&self) -> &[Published] {
+		match self {
+			Self::Waiting(_) => &[],
+			Self::Serving(ladder) => ladder.rungs(),
+		}
+	}
+
+	pub(crate) fn rung(&mut self, name: &str) -> Option<rung::Rung> {
+		match self {
+			Self::Waiting(_) => None,
+			Self::Serving(ladder) => ladder.rung(name),
+		}
+	}
+
+	pub(crate) fn end(&self) {
+		if let Self::Serving(ladder) = self {
+			ladder.end();
+		}
+	}
+}
+
 /// Everything a transcoder publishes for one source rendition.
 pub(crate) struct Pipeline {
 	source: moq_net::broadcast::Consumer,
@@ -161,7 +228,7 @@ impl Pipeline {
 		source: &VideoConfig,
 		carry: &[Published],
 	) -> Result<(Vec<Published>, bool), Error> {
-		let resolved = catalog::resolve_rungs(&self.config.ladder, source_name, source)?;
+		let resolved = catalog::resolve_rungs(&self.config.ladder, self.config.deinterlace, source_name, source)?;
 
 		let mut published = Vec::new();
 		let mut refused = None;
@@ -238,12 +305,14 @@ impl Pipeline {
 			source: self.rendition.track(&self.name).to_string(),
 			feed: self.feed.clone(),
 			broadcast: self.source.clone(),
-			config: self.rendition.clone(),
 			scale: self.scale,
-			transcode: self.config.clone(),
-			active: self.active.clone(),
-			rendition: self.active.rendition(&published.rung),
-			info: published.rung.clone(),
+			media: rung::Video {
+				config: self.rendition.clone(),
+				transcode: self.config.clone(),
+				active: self.active.clone(),
+				rendition: self.active.rendition(&published.rung),
+				info: published.rung.clone(),
+			},
 			retire,
 			ending: self.ending.1.clone(),
 		})

@@ -11,21 +11,24 @@ import { IncludeSchema } from "./include.ts";
 import { JsonSchema } from "./json.ts";
 import type { RelativeBroadcast } from "./path.ts";
 import { PRIORITY } from "./priority.ts";
-import { renditions, SKIPPED } from "./section.ts";
+import { countSchema, renditions, SKIPPED } from "./section.ts";
 import { StatsSchema } from "./stats.ts";
 import { TextSchema } from "./text.ts";
+import { ThumbnailSchema } from "./thumbnail.ts";
 import { TimelineSchema } from "./timeline.ts";
 import { track } from "./track.ts";
 import { UnsupportedVersion, VERSION, VersionSchema } from "./version.ts";
-import { VideoSchema } from "./video.ts";
+import { VideoConfigSchema, VideoSchema } from "./video.ts";
 
 export { UnsupportedVersion, VERSION } from "./version.ts";
+
+const PidSchema = z.number().check(z.int(), z.gte(1), z.lte(0x1ffe));
 
 /** The track carrying a whole MPEG-2 transport stream as raw 188-byte packets. */
 export const PassthroughTrackSchema = z.looseObject({
 	track: z.string(),
 	randomAccess: z._default(z.boolean(), false),
-	pcrPid: z.optional(z.number().check(z.int(), z.gte(1), z.lte(0x1ffe))),
+	pcrPid: z.optional(PidSchema),
 });
 
 /** A Hang MPEG-TS passthrough track and its pacing PID. */
@@ -40,10 +43,27 @@ const RootVersionSchema = VersionSchema.check(
 	}),
 );
 
+const BaseSchema = z.looseObject({
+	// First, so it is checked before any section.
+	version: z.optional(RootVersionSchema),
+	video: z.optional(VideoSchema),
+	audio: z.optional(AudioSchema),
+	// The broadcast's timeline, omitted when it holds nothing.
+	sync: z.optional(TimelineSchema),
+	stats: z.optional(StatsSchema),
+	echo: z.optional(EchoSchema),
+	text: z.optional(TextSchema),
+	thumbnail: z.optional(ThumbnailSchema),
+	json: z.optional(JsonSchema),
+	binary: z.optional(BinarySchema),
+	include: z.optional(renditions(IncludeSchema, "include")),
+	mpegts: z.optional(z.looseObject({ passthrough: z.optional(PassthroughTrackSchema) })),
+});
+
 /**
  * The root catalog: the base sections every hang broadcast carries.
  *
- * The media sections are `video`, `audio`, and `text`, alongside `sync`, the broadcast's timeline:
+ * The media sections are `video`, `audio`, `text`, and `thumbnail`, alongside `sync`, the broadcast's timeline:
  * its `clock` (the one wall-clock mapping) and its join `interval`. `json` and `binary` list application data tracks that aren't media. A section is omitted
  * when it holds no tracks. `stats` names the publisher's media snapshot track, `echo`
  * solicits viewer feedback under a relative broadcast prefix, and `include` lists whole
@@ -56,7 +76,7 @@ const RootVersionSchema = VersionSchema.check(
  * namespaced key (`com.example.telemetry`): every section defined here must have its shape when
  * present, or parsing refuses the whole catalog, the same as Rust. The `mpegts` section
  * (draft-lcurley-moq-mpegts) is an extension with a typed passthrough entry. Other MPEG-TS
- * metadata passes through unchanged.
+ * metadata is checked for valid PIDs, SI keys, and carriage, then preserved unchanged.
  *
  * The root `version` is the oldest moq-hang draft that reads the catalog correctly, absent while
  * that is 3, and parsing throws {@link UnsupportedVersion} when it is above {@link VERSION}. Each
@@ -64,24 +84,80 @@ const RootVersionSchema = VersionSchema.check(
  * an entry whose `version` is above {@link VERSION}; {@link skipped} reports it. A publisher writes
  * the entry versions with {@link encode}.
  */
-export const RootSchema = z.looseObject({
-	// First, so it is checked before any section.
-	version: z.optional(RootVersionSchema),
-	video: z.optional(VideoSchema),
-	audio: z.optional(AudioSchema),
-	// The broadcast's timeline, omitted when it holds nothing.
-	sync: z.optional(TimelineSchema),
-	stats: z.optional(StatsSchema),
-	echo: z.optional(EchoSchema),
-	text: z.optional(TextSchema),
-	json: z.optional(JsonSchema),
-	binary: z.optional(BinarySchema),
-	include: z.optional(renditions(IncludeSchema, "include")),
-	mpegts: z.optional(z.looseObject({ passthrough: z.optional(PassthroughTrackSchema) })),
-});
+export const RootSchema = BaseSchema.check(
+	z.refine((root) => validMpegts(root), "invalid MPEG-TS metadata or conflicting track"),
+);
 
 /** The root catalog object: the media sections, `sync`, the data track sections, plus any app extensions. */
 export type Root = z.infer<typeof RootSchema>;
+
+// Validate the extension without replacing its opaque metadata on a round trip.
+const SiPid = z.string().check(
+	z.regex(/^[1-9][0-9]{0,3}$/),
+	z.refine((key) => Number(key) <= 8190),
+);
+const TableId = z.string().check(
+	z.regex(/^(0|[1-9][0-9]{0,2})$/),
+	z.refine((key) => Number(key) <= 255),
+);
+// z.record skips an own "__proto__" key. Inspect every JSON member, as for rendition IDs.
+const MapSchema = z.custom<Record<string, unknown>>(
+	(value) => typeof value === "object" && value !== null && !Array.isArray(value),
+);
+const Metadata = z.object({
+	passthrough: z.optional(PassthroughTrackSchema),
+	program: z.optional(z.object({ pmtPid: PidSchema })),
+	tracks: z.optional(MapSchema),
+	si: z.optional(MapSchema),
+});
+const StreamType = z.number().check(z.int(), z.gte(0), z.lte(255));
+const Stream = z.object({
+	pid: PidSchema,
+	verbatim: z.optional(z.object({ streamType: StreamType, framing: z.literal("section") })),
+	pesPacket: z.optional(z.object({ streamType: StreamType })),
+});
+const Table = z.object({ track: z.string() });
+// Published catalogs before table IDs carried inline sections.
+const Inline = z.strictObject({ sections: z.array(z.string()), interval: z.optional(z.number()) });
+
+function validMpegts(root: z.infer<typeof BaseSchema>, base?: Moq.Path.Valid): boolean {
+	if (!root.mpegts) return true;
+	const metadata = Metadata.safeParse(root.mpegts);
+	if (!metadata.success) return false;
+	const { tracks, si, passthrough } = metadata.data;
+	for (const [pid, tables] of Object.entries(si ?? {})) {
+		const map = MapSchema.safeParse(tables);
+		if (!SiPid.safeParse(pid).success || !map.success) return false;
+		if (Object.hasOwn(map.data, "sections")) {
+			if (!Inline.safeParse(tables).success) return false;
+			continue;
+		}
+		for (const [key, value] of Object.entries(map.data)) {
+			const entry = Table.safeParse(value);
+			if (!TableId.safeParse(key).success || !entry.success || entry.data.track === passthrough?.track)
+				return false;
+		}
+	}
+	const undecoded = new Set<string>();
+	for (const [name, value] of Object.entries(tracks ?? {})) {
+		const entry = Stream.safeParse(value);
+		if (!entry.success || name === passthrough?.track) return false;
+		const { verbatim, pesPacket } = entry.data;
+		if (verbatim && pesPacket) return false;
+		if (verbatim || pesPacket) undecoded.add(name);
+	}
+	if (!undecoded.size && !passthrough) return true;
+	for (const section of [root.video, root.audio, root.text]) {
+		for (const [id, config] of Object.entries(section?.renditions ?? {})) {
+			// Export indexes both media and undecoded streams by ID.
+			if (undecoded.has(id)) return false;
+			if (config.broadcast && (base === undefined || Path.tryResolve(base, config.broadcast) !== base)) continue;
+			const name = track(config, id);
+			if (name === passthrough?.track || undecoded.has(name)) return false;
+		}
+	}
+	return true;
+}
 
 /** The catalog entries a reader skipped because a newer moq-hang draft defines them. */
 export interface Skipped {
@@ -93,6 +169,8 @@ export interface Skipped {
 	audio: Record<string, number>;
 	/** Skipped text renditions. */
 	text: Record<string, number>;
+	/** Skipped still image renditions. */
+	thumbnail?: Record<string, number>;
 	/** Skipped JSON tracks. */
 	json: Record<string, number>;
 	/** Skipped binary tracks. */
@@ -115,6 +193,7 @@ export function skipped(root: Root): Skipped | undefined {
 		video: of(root.video?.renditions),
 		audio: of(root.audio?.renditions),
 		text: of(root.text?.renditions),
+		thumbnail: of(root.thumbnail?.renditions),
 		json: of(root.json?.tracks),
 		binary: of(root.binary?.tracks),
 		include: of(root.include),
@@ -180,15 +259,15 @@ export class DuplicateRendition extends Error {
 	}
 }
 
-/** Refuse an update with an ID naming both a video and an audio rendition. */
+/** Refuse conflicting rendition IDs or MPEG-TS track metadata. */
 export function checkRenditions(root: Root): Root {
 	const audio = root.audio?.renditions ?? {};
 	const duplicate = Object.keys(root.video?.renditions ?? {}).find((id) => Object.hasOwn(audio, id));
 	if (duplicate !== undefined) throw new DuplicateRendition(duplicate);
+	if (!validMpegts(root)) throw new Error("invalid MPEG-TS metadata or conflicting track");
 	return root;
 }
 
-/**
 /**
  * The catalog as a publisher writes it: refused as every reader refuses it, with each entry's
  * `version` computed rather than carried, so an edit can't claim less than an entry uses, and an
@@ -198,22 +277,42 @@ export function checkRenditions(root: Root): Root {
  * Takes the parsed catalog, never this function's own output: an unknown container or projection
  * is written as its original object, which no longer reads as the parsed wrapper.
  *
- * Throws {@link DuplicateRendition}. Mirrors Rust's catalog serializer.
+ * Throws {@link DuplicateRendition} for conflicting IDs, an error for invalid MPEG-TS metadata,
+ * or a schema error for malformed entries, including invalid frame rates.
  */
 export function encode(root: Root): Root {
 	checkRenditions(root);
 	const value = { ...root };
 	delete value.version;
 	if (value.sync && value.sync.clock === undefined && value.sync.interval === undefined) delete value.sync;
-	if (value.video)
-		value.video = { ...value.video, renditions: versioned(unwrapped(value.video.renditions), entryVersion) };
+	if (value.video) {
+		const renditions = versioned(unwrapped(value.video.renditions), entryVersion);
+		for (const config of Object.values(renditions)) {
+			VideoConfigSchema.shape.framerate.parse(config.framerate);
+			if (config.framerate === 0) delete config.framerate;
+		}
+		value.video = { ...value.video, renditions };
+	}
 	if (value.audio)
 		value.audio = { ...value.audio, renditions: versioned(unwrapped(value.audio.renditions), entryVersion) };
 	if (value.text)
 		value.text = { ...value.text, renditions: versioned(unwrapped(value.text.renditions), entryVersion) };
+	if (value.thumbnail) {
+		const renditions = versioned(value.thumbnail.renditions, (id, entry) => {
+			// A hand-built u53 can be zero or wider than a pixel dimension.
+			countSchema.parse(entry.width);
+			countSchema.parse(entry.height);
+			return entryVersion(id, entry);
+		});
+		if (Object.keys(renditions).length) value.thumbnail = { ...value.thumbnail, renditions };
+		else delete value.thumbnail;
+	}
 	if (value.json) value.json = { ...value.json, tracks: versioned(value.json.tracks, entryVersion) };
 	if (value.binary) value.binary = { ...value.binary, tracks: versioned(value.binary.tracks, entryVersion) };
 	if (value.include) value.include = versioned(value.include, () => undefined);
+	// Check what the reader sees after recomputing versions. Returning the parsed copy
+	// would wrap unknown kinds again and strip extension fields.
+	RootSchema.parse(value);
 	return value;
 }
 
@@ -237,6 +336,7 @@ export function checkResolvable(root: Root, base: Moq.Path.Valid): Root {
 		root.video?.renditions,
 		root.audio?.renditions,
 		root.text?.renditions,
+		root.thumbnail?.renditions,
 		root.json?.tracks,
 		root.binary?.tracks,
 		root.include,
@@ -246,6 +346,7 @@ export function checkResolvable(root: Root, base: Moq.Path.Valid): Root {
 			if (broadcast && Path.tryResolve(base, broadcast) === undefined) throw new EscapingBroadcast(broadcast);
 		}
 	}
+	if (!validMpegts(root, base)) throw new Error("invalid MPEG-TS metadata or conflicting track");
 	if (root.echo && Path.tryResolve(base, root.echo.path) === undefined) throw new EscapingBroadcast(root.echo.path);
 	return root;
 }
@@ -268,7 +369,7 @@ export type WatchConfig = {
  * need: one stays deliverable until it falls `delay` behind the live edge.
  *
  * Throws {@link UnsupportedVersion}, {@link DuplicateRendition}, or {@link EscapingBroadcast} on an
- * update that fails validation. `broadcast` references are checked against the handle's `path` and
+ * update that fails validation. Invalid MPEG-TS metadata also throws. `broadcast` references are checked against the handle's `path` and
  * yielded unresolved.
  */
 export async function* watch(broadcast: Moq.Broadcast.Consumer, config?: WatchConfig): AsyncIterable<Moq.Timed<Root>> {

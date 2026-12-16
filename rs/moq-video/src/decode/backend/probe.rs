@@ -219,8 +219,8 @@ impl Backend for Reorder {
 		Ok(())
 	}
 
-	fn receive(&mut self) -> Result<Option<Frame>, Error> {
-		Ok(self.ready.pop_front())
+	fn receive(&mut self) -> Result<Option<super::Picture>, Error> {
+		Ok(self.ready.pop_front().map(Into::into))
 	}
 
 	fn flush(&mut self) -> Result<(), Error> {
@@ -248,8 +248,8 @@ impl Backend for Immediate {
 		Ok(())
 	}
 
-	fn receive(&mut self) -> Result<Option<Frame>, Error> {
-		Ok(self.0.pop_front())
+	fn receive(&mut self) -> Result<Option<super::Picture>, Error> {
+		Ok(self.0.pop_front().map(Into::into))
 	}
 
 	fn flush(&mut self) -> Result<(), Error> {
@@ -291,8 +291,8 @@ impl Backend for Native {
 		Ok(())
 	}
 
-	fn receive(&mut self) -> Result<Option<Frame>, Error> {
-		Ok(self.0.pop_front())
+	fn receive(&mut self) -> Result<Option<super::Picture>, Error> {
+		Ok(self.0.pop_front().map(Into::into))
 	}
 
 	fn flush(&mut self) -> Result<(), Error> {
@@ -333,8 +333,8 @@ impl Backend for Probe {
 		Ok(())
 	}
 
-	fn receive(&mut self) -> Result<Option<Frame>, Error> {
-		Ok(self.0.pop_front())
+	fn receive(&mut self) -> Result<Option<super::Picture>, Error> {
+		Ok(self.0.pop_front().map(Into::into))
 	}
 
 	fn flush(&mut self) -> Result<(), Error> {
@@ -351,7 +351,7 @@ impl Backend for BlockingFlush {
 		Ok(())
 	}
 
-	fn receive(&mut self) -> Result<Option<Frame>, Error> {
+	fn receive(&mut self) -> Result<Option<super::Picture>, Error> {
 		Ok(None)
 	}
 
@@ -371,12 +371,18 @@ impl Backend for BlockingFlush {
 
 impl Backend for Buffered {
 	fn decode(&mut self, _access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<(), Error> {
-		self.ready.extend(self.held.replace(frame(timestamp)?));
+		// A contrasting second row makes field interpolation observable
+		// even for streams the software decoder cannot decode.
+		let mut pixels = vec![0x80; I420::len(SIZE)?];
+		let stride = SIZE.width as usize;
+		pixels[stride..2 * stride].fill(0xf0);
+		let picture = Frame::new(timestamp, Surface::I420(I420::new(SIZE, pixels)?));
+		self.ready.extend(self.held.replace(picture));
 		Ok(())
 	}
 
-	fn receive(&mut self) -> Result<Option<Frame>, Error> {
-		Ok(self.ready.pop_front())
+	fn receive(&mut self) -> Result<Option<super::Picture>, Error> {
+		Ok(self.ready.pop_front().map(Into::into))
 	}
 
 	fn flush(&mut self) -> Result<(), Error> {

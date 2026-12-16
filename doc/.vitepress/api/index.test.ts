@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createMarkdownRenderer } from "vitepress";
+import { fingerprints } from "./fingerprint";
 import { generate } from "./index";
 
 const md = await createMarkdownRenderer(join(dirname(fileURLToPath(import.meta.url)), "../.."));
@@ -52,7 +53,23 @@ async function render(packages: Record<string, Package>) {
 		}
 	}
 	const out = join(root, "out");
-	await generate({ root, packages: Object.keys(packages).map((name) => join(root, name)), out, docs: root });
+	// Exercise the same real-path boundary as macOS's /var -> /private/var.
+	const checkout = join(root, "checkout");
+	symlinkSync(root, checkout, "junction");
+	const reference = {
+		root: checkout,
+		packages: Object.keys(packages).map((name) => join(checkout, name)),
+		out,
+		docs: root,
+	};
+	if (packages.user) {
+		await generate(reference, fingerprints(reference, []));
+		// A fresh user of a cached owner must still resolve re-exports to the owner.
+		write("user/src/added.ts", "export const added = 1;");
+		await generate(reference, fingerprints(reference, []));
+	} else {
+		await generate(reference);
+	}
 	return (page: string) => {
 		const text = readFileSync(join(out, page), "utf8");
 		// VitePress refuses a page whose anchors collide, which the build would hit.

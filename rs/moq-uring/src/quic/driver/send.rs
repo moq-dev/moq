@@ -147,7 +147,7 @@ impl Stream {
 		self.0.reset(None, error_code);
 	}
 
-	/// Close the send stream immediately, but still deliver the data before `offset`.
+	/// Reset immediately, keeping the bytes before `offset` only with RESET_STREAM_AT.
 	///
 	/// See [`kuic::send::Stream::reset_at`].
 	///
@@ -372,19 +372,20 @@ impl Half {
 	fn poll_acked(&self, waiter: &kio::Waiter, offset: Offset) -> Poll<Result<(), Error>> {
 		let mut conn = self.shared.conn.borrow_mut();
 		let mut stream = conn.send_stream(self.id);
-		// A stop fails the wait even for bytes the peer already acknowledged, which still count.
-		if ready!(stream.poll_acked(waiter, offset)).is_ok() || stream.acked_len() >= u64::from(offset) {
-			return Poll::Ready(Ok(()));
-		}
+		let err = match ready!(stream.poll_acked(waiter, offset)) {
+			Ok(()) => return Poll::Ready(Ok(())),
+			// A stop fails the wait even for bytes the peer already acknowledged, which still count.
+			Err(_) if stream.acked_len() >= u64::from(offset) => return Poll::Ready(Ok(())),
+			Err(kuic::send::Error::Stopped(code)) => return Poll::Ready(Err(Error::Stopped(code))),
+			Err(err) => err,
+		};
+		drop(conn);
 		// A held stream is never released, and a reset consumes its handle, so only the peer's
 		// stop or the connection's loss leaves its bytes unacknowledged.
-		let stopped = stream.stopped().ok().flatten();
-		drop(conn);
-		Poll::Ready(Err(match (stopped, self.shared.closed()) {
-			(Some(code), _) => Error::Stopped(code),
-			(None, Some(err)) => Error::Connection(err),
-			(None, None) => unreachable!("a held stream's acknowledgment failed while the connection lives"),
-		}))
+		match self.shared.closed() {
+			Some(closed) => Poll::Ready(Err(Error::Connection(closed))),
+			None => unreachable!("a held stream's acknowledgment failed while the connection lives: {err:?}"),
+		}
 	}
 
 	fn set_group(&mut self, group: Option<&Group>) {

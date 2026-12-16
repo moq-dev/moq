@@ -13,12 +13,9 @@ The version is `cpp/moq/VERSION`. Delete this quest once the release exists.
 [moq-dev/obs](https://github.com/moq-dev/obs) builds and releases its OBS
 plugin against these archives once they publish.
 
-The nightly C++ release check passes: the
-[2026-10-20 Nightly](https://github.com/moq-dev/moq/actions/runs/39421743227),
-which failed only in unrelated lanes, checked the installed consumers of all
-four packaged archives. It packages this run's prebuilt moq-ffi input,
-while a tag with `cpp/moq/FFI_VERSION` unset builds moq-ffi from source, a
-path no nightly checks. So if the pin is still unset, first dispatch
-`release-cpp.yml` on the ref to be tagged without `prebuilt-test`: it runs
-the tag's source build and archive check on all four hosts, and publishes nothing.
-This quest owns that dry run, tagging, and verifying the published downloads.
+Decided 2026-12-14 (afk, /quest-afk): Dispatch `release-cpp.yml` on the
+ref to be tagged with `prebuilt-test` off. This exercises the shared C/C++
+release pin in `cpp/moq/FFI_VERSION` (or a source build after a minor cut)
+and checks all four packaged archives without publishing. Nightly uses
+same-run inputs. This quest owns the dry run, tagging, and verification
+of the published downloads.

@@ -1035,7 +1035,7 @@ mod tests {
 	#[test]
 	fn presets_reach_the_session_without_buffering_frames() {
 		for codec in [Codec::H264, Codec::H265] {
-			for preset in [Preset::LowLatency] {
+			for preset in [Preset::LowLatency, Preset::Balanced, Preset::Quality] {
 				let config = Config {
 					codec,
 					preset,

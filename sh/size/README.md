@@ -11,12 +11,13 @@ date and commit. Download those runs' `nightly-size-history` artifacts for
 `sizes.json` and JS metafiles before rebuilding: the release sizes are actual
 uploaded archives, and a local build on another platform is not a replacement.
 
-Nightly passes its own run, so the sizes are the shipping artifacts for every
+Shipping sizes skips runs with failed release producers. It reads the triggering
+Nightly run, so the sizes are the shipping artifacts for every
 release target, Linux `x86_64` and `aarch64` included, without rebuilding them. Any
 retained run works locally too. Each release job's `Build` step durations are
 recorded and summarized but never compared, since hosted build time is noisy.
-The Go mirror's 100 MiB file limit is enforced by the Go FFI package step;
-the report tracks those staticlibs. Each target's moq-ffi shared library is also
+The report tracks the static libraries bundled in the Go FFI module.
+`sh/go/modzip` enforces Go's module zip limits. Each target's moq-ffi shared library is also
 tracked deflated, as the jar, AAR and wheel store it, so one target's growth
 shows apart from the packages that bundle several; `just rs ffi-size [TARGET...]`
 reports the same numbers for a local build, before and after a change.
@@ -29,13 +30,13 @@ series keep their history. A retained artifact that goes missing, including by
 rename, is refused: review the change, then start a fresh history by reporting
 without one.
 
-A threshold failure **does write history** before returning failure. Nightly
+A threshold failure **does write history** before returning failure. Shipping sizes
 uploads that history even when the check fails, then the next run uses it as
 its daily baseline. An intended jump therefore fails the **daily comparison**
 once against the previous point, rather than every night against the last
 passing point.
 
-The thirty-day comparison still applies. A step over 10% can keep Nightly red
+The thirty-day comparison still applies. A step over 10% can keep Shipping sizes red
 until a post-jump point becomes the anchor, thirty days after that point was
 recorded. Recording acceptance does not waive this comparison. To accept a
 measured daily step, record the causing commits, before/after byte counts, and
@@ -46,9 +47,9 @@ alone does not resolve it. Confirm every applicable comparison, the measured
 revision, and its baselines before declaring the regression resolved.
 
 A report refused for invalid input or missing artifacts writes no history, so
-Nightly keeps loading the retained one. Only a reviewed restart of **all**
+Shipping sizes keeps loading the retained one. Only a reviewed restart of **all**
 artifact series calls for a fresh history. Reporting locally without `--history`
-creates one; Nightly's existing full reset deletes every retained history
+creates one; the existing full reset deletes every retained history
 artifact (including diagnostic metafiles), and does not belong in routine growth
 acceptance:
 
@@ -57,8 +58,8 @@ gh api --paginate 'repos/{owner}/{repo}/actions/artifacts?name=nightly-size-hist
     --jq '.artifacts[].id' | xargs -I{} gh api -X DELETE 'repos/{owner}/{repo}/actions/artifacts/{}'
 ```
 
-A regression fails Nightly and reaches its existing alert workflow. The job
+A regression fails Shipping sizes and reaches the alert workflow. The job
 summary carries the byte counts, build times and FFI crate attribution, the
-latter from the symbol-preserving `profiling` profile. Each night's byte counts
+latter from the symbol-preserving `profiling` profile. The latest available byte counts each week
 also join the [benchmark table](https://git.moq.dev/bench/), whose history
 outlives the 45-day artifacts.

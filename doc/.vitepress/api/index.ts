@@ -1,5 +1,7 @@
 // Renders the JS API reference from the TSDoc in every published `@moq/*` package's source:
 // one TypeDoc run over all of them, written as VitePress markdown with a sidebar.
+
+import { createHash } from "node:crypto";
 import {
 	cpSync,
 	existsSync,
@@ -12,14 +14,24 @@ import {
 	rmSync,
 	statSync,
 	utimesSync,
+	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Application, type Reflection, type ReflectionGroup, ReflectionKind, type TypeDocOptions } from "typedoc";
+import {
+	Application,
+	type JSONOutput,
+	normalizePath,
+	type Reflection,
+	type ReflectionGroup,
+	ReflectionKind,
+	type TypeDocOptions,
+	ValidatingFileRegistry,
+} from "typedoc";
 import { MarkdownPageEvent, type PluginOptions } from "typedoc-plugin-markdown";
 import { dedupe } from "./dedupe";
-import { fingerprint } from "./fingerprint";
+import { fingerprints } from "./fingerprint";
 import { EntrypointRouter } from "./router";
 import { finish, Theme } from "./theme";
 
@@ -36,7 +48,7 @@ export interface Reference {
 }
 
 /** Render the reference, throwing on any TypeDoc warning, such as an unresolved link or an unexported type an export names. */
-export async function generate({ root, packages, out, docs }: Reference) {
+export async function generate({ root, packages, out, docs }: Reference, models?: Map<string, string>) {
 	// TypeScript reports sources by real path, so compare against real paths, such as macOS's `/var` -> `/private/var`.
 	root = realpathSync(root);
 	packages = packages.map((dir) => realpathSync(dir));
@@ -122,12 +134,55 @@ export async function generate({ root, packages, out, docs }: Reference) {
 			throw new Error(`TypeDoc: ${app.logger.errorCount} errors and ${app.logger.warningCount} warnings`);
 		}
 	};
-	const project = await app.convert();
+	// TypeDoc packages mode serializes each program before resolving cross-package links.
+	// Keep that boundary and the original package order. Even an unchanged package can
+	// acquire different links when another package adds or removes a re-export.
+	const project = models ? await merge(app, root, models, check) : await app.convert();
 	if (!project) throw new Error("TypeDoc: conversion failed");
 	app.validate(project);
 	check();
 	await app.generateOutputs(project);
 	check();
+}
+
+async function merge(app: Application, root: string, models: Map<string, string>, check: () => void) {
+	const { options, files } = app;
+	const projectRoot = normalizePath(root);
+	const projects: JSONOutput.ProjectReflection[] = [];
+	for (const [dir, key] of models) {
+		const path = join(root, "node_modules/.cache/moq-models", `${manifest(dir).name}.json`);
+		const cached = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : undefined;
+		if (cached?.key === key) {
+			projects.push(cached.model);
+			continue;
+		}
+		const opts = options.copyForPackage(dir);
+		await opts.read(app.logger, dir);
+		// As in TypeDoc's packages strategy, defer link validation until all targets exist.
+		opts.setValue("validation", { invalidLink: false, unusedMergeModuleWith: false });
+		app.options = opts;
+		app.files = new ValidatingFileRegistry(opts.getValue("basePath"));
+		const project = await app.convert();
+		if (!project) throw new Error(`TypeDoc: conversion failed for ${dir}`);
+		app.validate(project);
+		check();
+		const model = app.serializer.projectToObject(project, projectRoot);
+		projects.push(model);
+		mkdirSync(dirname(path), { recursive: true });
+		const temp = `${path}.${process.pid}`;
+		writeFileSync(temp, JSON.stringify({ key, model }));
+		renameSync(temp, path);
+	}
+	app.options = options;
+	app.files = files;
+	const result = app.deserializer.reviveProjects(options.getValue("name"), projects, {
+		projectRoot,
+		registry: files,
+		alwaysCreateEntryPointModule: options.getValue("alwaysCreateEntryPointModule"),
+	});
+	app.converter.addProjectDocuments(result);
+	app.trigger(Application.EVENT_PROJECT_REVIVE, result);
+	return result;
 }
 
 interface Manifest {
@@ -160,9 +215,24 @@ if (import.meta.main) {
 	}
 	const out = join(here, "../../lib/js/api");
 	const reference = { root, packages: [...published.values()], out, docs: join(here, "../..") };
+	if (process.env.GITHUB_ACTIONS === "true") {
+		await generate(reference);
+	} else {
+		await local(reference, here);
+	}
+}
+
+async function local(reference: Reference, here: string) {
+	const { root, out, packages } = reference;
 	// Shared by every checkout on the machine, so a fresh worktree reuses what another rendered.
 	const cache = join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "moq/api-reference");
-	const entry = join(cache, fingerprint(reference, [here, join(root, "bun.lock"), join(root, "patches")]));
+	const keys = fingerprints(reference, [here, join(root, "bun.lock"), join(root, "patches")]);
+	const entry = join(
+		cache,
+		createHash("sha256")
+			.update([...keys.values()].join(""))
+			.digest("hex"),
+	);
 	if (existsSync(entry)) {
 		// The modification time orders entries by last use for pruning.
 		const now = new Date();
@@ -172,9 +242,9 @@ if (import.meta.main) {
 		console.log(`API reference: inputs unchanged, reusing ${entry}`);
 	} else {
 		const started = performance.now();
-		await generate(reference);
+		await generate(reference, keys);
 		console.log(
-			`API reference: ${published.size} packages in ${((performance.now() - started) / 1000).toFixed(1)}s`,
+			`API reference: ${packages.length} packages in ${((performance.now() - started) / 1000).toFixed(1)}s`,
 		);
 		// Staged then renamed, so a concurrent reader never sees a partial entry.
 		mkdirSync(cache, { recursive: true });

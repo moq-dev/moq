@@ -4,8 +4,7 @@ pub(crate) enum Input {
 	/// Accepting input.
 	#[default]
 	Open,
-	/// A chunk was refused part way, so no later chunk can continue it. `finish` still ends the
-	/// tracks with what was accepted.
+	/// A chunk was refused part way, so no later chunk can continue it.
 	Refused(crate::Error),
 	/// Finishing failed, ending every track: every later call reports this cause.
 	Failed(crate::Error),

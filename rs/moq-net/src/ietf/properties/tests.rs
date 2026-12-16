@@ -504,3 +504,43 @@ fn mandatory_properties_are_found() {
 	w.varint(1).unwrap();
 	assert!(!mandatory_in(&below));
 }
+
+#[test]
+fn forwarded_bytes_leave_room_for_both_replies() {
+	use crate::coding::Encode;
+	use crate::ietf::{Location, SubscribeOk, TrackStatusOk};
+
+	let info = crate::track::Info::timed()
+		.with_priority(i8::MIN)
+		.with_refresh(crate::track::Refresh::default().with_ratio(1))
+		.with_compression(crate::track::Compression::Deflate);
+	let largest = Some(Location {
+		group: u64::MAX,
+		object: u64::MAX,
+	});
+	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
+		let list = |size| TrackProperties {
+			version,
+			values: vec![Property {
+				id: 0x41,
+				// One byte for the key and three for the length.
+				value: Value::Bytes(vec![0; size - 4].into()),
+			}],
+		};
+		assert_eq!(list(MAX_FORWARDED_BYTES + 1).refused(&info), Some(Refused::Unsupported));
+		let forwarded = list(MAX_FORWARDED_BYTES);
+		assert_eq!(forwarded.refused(&info), None);
+		let properties = Properties {
+			unknown: forwarded.values,
+			..Properties::restated(&info)
+		};
+		SubscribeOk {
+			track_alias: u64::MAX,
+			largest,
+			properties: properties.clone(),
+		}
+		.encode_bytes(version)
+		.unwrap();
+		TrackStatusOk { largest, properties }.encode_bytes(version).unwrap();
+	}
+}

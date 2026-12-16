@@ -1,7 +1,7 @@
 import type { Effect } from "@moq/signals";
-import type MoqWatch from "../../element.ts";
+import type { Indicators } from "../indicators.ts";
 
-export function offlineIndicator(parent: Effect, watch: MoqWatch): HTMLElement {
+export function offlineIndicator(parent: Effect, indicators: Indicators): HTMLElement {
 	const container = document.createElement("div");
 	container.className = "watch-ui__offline-indicator";
 	container.setAttribute("role", "status");
@@ -13,8 +13,8 @@ export function offlineIndicator(parent: Effect, watch: MoqWatch): HTMLElement {
 	container.appendChild(text);
 
 	parent.run((effect) => {
-		const offline = effect.get(watch.broadcast.out.status) === "offline";
-		container.style.display = offline ? "" : "none";
+		const value = effect.get(indicators)?.offline;
+		container.style.display = value ? "" : "none";
 	});
 
 	return container;

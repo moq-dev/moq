@@ -51,8 +51,9 @@ internal constructor(
         session.consume().follow(path, identity)
 
     /**
-     * Resolve one stream of the broadcast at [path] as soon as it can be served: a local broadcast
-     * at the exact path, the best announced route covering it, or a dynamic fallback on the origin.
+     * Unless pinned, a request waits for covering sessions' initial announcements. Resolve one
+     * stream of the broadcast at [path]: a local broadcast at the exact path, the best announced
+     * route covering it, or a dynamic fallback on the origin.
      *
      * Unlike [follow] this does not wait for a future announcement; it throws when neither can
      * serve the path. Pass an [identity] to refuse any other stream.

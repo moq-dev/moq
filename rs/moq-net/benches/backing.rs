@@ -337,7 +337,7 @@ impl Cache {
 		for track in (0..media.tracks).filter(|track| media.is_video(*track)) {
 			let groups = &mut self.groups[track];
 			for group in groups.drain(..keep.evict(groups.len())) {
-				group.evict();
+				self.tracks[track].evict(group.start);
 			}
 		}
 	}

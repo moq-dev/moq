@@ -170,6 +170,27 @@ func TestPublishAudioLifecycle(t *testing.T) {
 	}
 }
 
+func TestBroadcastCloseEndsFills(t *testing.T) {
+	broadcast, err := moq.NewBroadcastProducer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	track, err := broadcast.PublishTrack("events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requests, err := track.Requests()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := broadcast.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for fill, err := range requests.All(context.Background()) {
+		t.Fatalf("unexpected fill after close: %v, %v", fill, err)
+	}
+}
+
 func TestCatalogFinishThenClose(t *testing.T) {
 	broadcast, err := moq.NewBroadcastProducer()
 	if err != nil {
@@ -373,6 +394,9 @@ func TestAudioConsumerDelay(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer estimated.Cancel()
+	if fixed.SampleRate() != 48000 || fixed.Channels() != 1 {
+		t.Fatalf("decoded PCM = %d Hz, %d channels, want 48000 Hz mono", fixed.SampleRate(), fixed.Channels())
+	}
 	if got := fixed.Delay(); got != fixedDelay {
 		t.Fatalf("fixed delay = %v, want %v", got, fixedDelay)
 	}
@@ -506,7 +530,7 @@ func testDecodeVideoFrame(t *testing.T, surface bool) {
 		t.Fatal(err)
 	}
 
-	// Seed the track so a subscriber joining below lands on encoded media.
+	// Exercise an encoder that rested before the decoder subscribed.
 	rgba := make([]byte, 320*240*4)
 	for i := range rgba {
 		rgba[i] = 0x80

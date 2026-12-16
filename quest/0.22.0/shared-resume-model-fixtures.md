@@ -16,8 +16,7 @@ Decided 2026-12-12 (maintainer, `/quest-plan`):
 
 Steps:
 
-1. **Wire `vectors/` into CI selection** (if not already present from [shared-json-property-fixtures](/quest/0.22.0/shared-json-property-fixtures.md) or [vectors-and-test-layout](/quest/0.22.0/repo-layout/vectors-and-test-layout.md)):
-   - Add `vectors/` to `module rs` and `module js` in `sh/dispatch.sh`.
+1. **Verify CI selection for the new corpus**:
    - Confirm `sh/rs/reads.sh` and `sh/js/workspace.py` detect the relative cross-tree reads into `vectors/resume-model/regressions.json` and cover the selection in `sh/rs/select.test.py`.
 2. **Share one JSON schema backed directly by the runtime types** (no translation layer between runtime `Case`, printed failure output, and committed fixture):
    - Derive `serde::Serialize` and `serde::Deserialize` on `Case`, `Op`, `Spec`, and `Budget` in `rs/moq-net/src/model/resume_model.rs` matching JS's existing tagged-union shape (`kind` in `"up" | "down" | "write" | "giveUp" | "close" | "end" | "advance" | "expire" | "join" | "leave" | "ranges" | "bounds" | "read"`, `budget` in `"hour" | "short"`, optional `range: [start, end]`, `finish: bool`, optional `local: bool` with `#[serde(default)]`). Use `#[serde(skip_serializing_if = "Option::is_none")]` on every `Option` field (`Spec.range`, `Op::Write.group`, `Op::Close.group`, `Op::Ranges.range`, `Op::Bounds.range`) so Rust omits absent fields instead of emitting `null` where JS checks `=== undefined`.
@@ -39,5 +38,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Share json-properties regression fixtures and failure export across Rust and JS](/quest/0.22.0/shared-json-property-fixtures.md) - sibling shared failure-history corpus for `moq-json` and `@moq/json`
 - [Centralize shared vectors/, fix moq-interop paths, and group test/](/quest/0.22.0/repo-layout/vectors-and-test-layout.md) - moves remaining cross-language fixtures into `vectors/`

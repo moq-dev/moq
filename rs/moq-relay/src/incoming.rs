@@ -6,14 +6,12 @@ use crate::auth;
 ///
 /// The auth decider sees the path, query, token, and role the SETUP carried, so the
 /// client must send its path in-band.
-#[cfg(feature = "test-support")]
 pub struct Accepted {
 	handshake: moq_net::server::Handshake,
 	transport: moq_auth::Transport,
 	identity: Option<String>,
 }
 
-#[cfg(feature = "test-support")]
 impl Accepted {
 	/// Wraps `handshake`, reported to the auth decider as arriving over `transport`.
 	pub fn new(handshake: moq_net::server::Handshake, transport: moq_auth::Transport) -> Self {
@@ -26,6 +24,7 @@ impl Accepted {
 
 	/// Reports `identity`, the peer the transport's own handshake verified, to the decider
 	/// as [`moq_auth::Request::identity`]. The relay's own listeners verify no such peer.
+	#[cfg(feature = "test-support")]
 	pub fn with_identity(mut self, identity: impl Into<String>) -> Self {
 		self.identity = Some(identity.into());
 		self
@@ -33,8 +32,8 @@ impl Accepted {
 }
 
 /// A session whose SETUP awaits the relay's reply: what a [`Connection`](crate::Connection)
-/// needs from its request. Native requests, io_uring workers' requests, plus in-memory
-/// accepted sessions with `test-support`.
+/// needs from its request. Native requests, io_uring workers' requests, and bare handshakes
+/// from embedders or tests.
 pub(crate) trait Incoming: Sized {
 	/// The running session's protocol driver.
 	type Driver: Send + 'static;
@@ -128,7 +127,12 @@ impl Incoming for moq_tokio::server::Request {
 		}))
 	}
 
-	fn with_quic_limits(self, limits: kuic::Limits) -> anyhow::Result<Self> {
+	fn with_quic_limits(self, mut limits: kuic::Limits) -> anyhow::Result<Self> {
+		// QMux takes window and stream limits, but only the upgraded IO paces.
+		if matches!(self.transport(), moq_tokio::Transport::WebSocket) {
+			limits.receive_rate = None;
+			limits.send_rate = None;
+		}
 		Ok(moq_tokio::server::Request::with_quic_limits(self, limits)?)
 	}
 
@@ -185,7 +189,6 @@ impl Incoming for moq_tokio::server::Request {
 	}
 }
 
-#[cfg(feature = "test-support")]
 impl Incoming for Accepted {
 	/// Polled on the connection's own task, so it needs no runtime to spawn on.
 	type Driver = moq_net::Driver;

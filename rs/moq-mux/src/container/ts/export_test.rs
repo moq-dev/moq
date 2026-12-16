@@ -73,7 +73,7 @@ const PPS: &[u8] = &[0x68, 0xce, 0x3c, 0x80];
 const PPS1: &[u8] = &[0x68, 0x4e, 0x3c, 0x80];
 
 // libklvanc public-sample SCTE-35 cue: splice_info_section, table_id 0xFC, 30 bytes.
-const CUE: &[u8] = &[
+pub(super) const CUE: &[u8] = &[
 	0xfc, 0x30, 0x1b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xf0, 0x0a, 0x05, 0x00, 0x00, 0x2b, 0xb4, 0x7f,
 	0xdf, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0xad, 0x25, 0xe8, 0x39,
 ];
@@ -1294,7 +1294,7 @@ async fn export_decodes_where_the_source_did() {
 /// A broadcast of one H.264 rendition declaring `reorder`, with a group of `stamps` (ms, in
 /// decode order) for each entry, exported as a recording.
 /// The producers stay alive with the export, so it reads the retained tracks.
-async fn export_declared(reorder: u8, groups: &[&[u64]]) -> (Export<crate::catalog::Consumer>, impl Sized) {
+pub(super) async fn export_declared(reorder: u8, groups: &[&[u64]]) -> (Export<crate::catalog::Consumer>, impl Sized) {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
 	let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
@@ -9406,6 +9406,11 @@ async fn a_moved_rendition_continues_on_its_pid() {
 /// track's queued frames as the new one's.
 #[tokio::test(start_paused = true)]
 async fn a_rendition_moved_to_another_aac_configuration_fails() {
+	moved_aac_configuration(false).await;
+	moved_aac_configuration(true).await;
+}
+
+async fn moved_aac_configuration(reselect: bool) {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
 	let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
@@ -9419,14 +9424,35 @@ async fn a_rendition_moved_to_another_aac_configuration_fails() {
 		.await
 		.unwrap()
 		.with_replay();
+	let mut language = |code: &str| {
+		let mut snapshot = catalog.modify(None).unwrap();
+		snapshot.audio.renditions.get_mut("main").unwrap().lang = Some(code.into());
+	};
+	if reselect {
+		language("eng");
+		export = export.with_tracks([super::TrackFilter::Language {
+			kind: None,
+			code: "eng".into(),
+		}]);
+	}
 	for ms in (0..200).step_by(20) {
 		write_aac(&mut old, ms);
 	}
-	assert!(!drain_frames(&mut export).await.is_empty(), "the PMT went out");
+	if reselect {
+		// Switch away and back while the original frames still wait behind the delay.
+		poll_frames(&mut export);
+		assert!(old.demand().wanted());
+		language("fra");
+		poll_frames(&mut export);
+		assert!(!old.demand().wanted());
+	} else {
+		assert!(!drain_frames(&mut export).await.is_empty(), "the PMT went out");
+	}
 
 	{
 		let mut guard = catalog.modify(None).unwrap();
 		let config = guard.audio.renditions.get_mut("main").unwrap();
+		config.lang = Some("eng".into());
 		config.track = Some("next".to_string());
 		config.sample_rate = 44_100;
 		config.description = Some(Bytes::from_static(&[0x12, 0x10]));
@@ -10793,7 +10819,8 @@ async fn a_subscription_states_the_whole_delay() {
 			[moq_net::track::Range::from(moq_net::track::Start::Live {
 				min: Some(min),
 				max: Some(delay),
-			})],
+			})
+			.with_order(moq_net::track::Order::Descending)],
 			"replay: {replay}"
 		);
 		drop((live, catalog));
@@ -13230,14 +13257,11 @@ async fn an_ffmpeg_audio_source_exports_at_its_recorded_rate() {
 	assert!(Clocked::of(&ts).rate() > Clocked::of(data).rate() + crate::container::ts::schedule::PACKET);
 }
 
-/// An FFmpeg TS of audio alone whose rate the import measures only after the export's tables, while
-/// its clock is still acquired, keeps its audio on time at the rate with any delay that carries the
-/// source: the send-ahead the rate needs grows before anything is due, since the anchor then gives
-/// the track sent latest the delay. A delay shorter than the source's PES packing drops frames at any
-/// rate, so it is not swept; at 300 ms, `eac3` still drops a frame the given rate keeps
-/// (`quest/0.22.0/ts-export-audio-rate.md`).
+/// The input and output PES cadences drift across each other. At short delays even
+/// one shared release key can cost a frame when the rate arrives after the anchor.
+/// Longer delays cover learning the rate during acquisition.
 #[tokio::test(start_paused = true)]
-async fn an_ffmpeg_audio_source_measured_while_its_clock_is_acquired_keeps_its_audio_on_time() {
+async fn an_ffmpeg_audio_source_keeps_its_audio_when_the_rate_arrives() {
 	for (name, data) in [
 		("aac", &include_bytes!("test_data/ffmpeg_aac.ts")[..]),
 		("aac_pulse", include_bytes!("test_data/ffmpeg_aac_pulse.ts")),
@@ -13247,21 +13271,28 @@ async fn an_ffmpeg_audio_source_measured_while_its_clock_is_acquired_keeps_its_a
 		("opus", include_bytes!("test_data/ffmpeg_opus.ts")),
 	] {
 		let recorded = Clocked::of(data).rate();
-		for delay in [500, 2000, 3000].map(Duration::from_millis) {
-			let (ts, dropped) = paced_export(data, Rate::Measured, delay).await;
-			assert_eq!(dropped, 0, "{name}, {delay:?}: every frame made its deadline");
-			let out = Clocked::of(&ts).rate();
-			assert!(
-				out > recorded,
-				"{name}, {delay:?}: padded to {out} b/s, no more than the recorded {recorded}"
-			);
+		for delay in (200..=500).step_by(25).chain([2000, 3000]).map(Duration::from_millis) {
+			// A 186 ms PES leaves less than one transport slot at 200 ms.
+			let rates: &[_] = if delay == Duration::from_millis(200) {
+				&[Rate::Wait, Rate::Given(recorded + super::schedule::PACKET)]
+			} else {
+				&[Rate::Measured]
+			};
+			for &rate in rates {
+				let (ts, dropped) = paced_export(data, rate, delay).await;
+				assert_eq!(dropped, 0, "{name}, {rate:?}, {delay:?}: every frame made its deadline");
+				let out = Clocked::of(&ts).rate();
+				assert!(
+					out > recorded,
+					"{name}, {rate:?}, {delay:?}: padded to {out} b/s, no more than the recorded {recorded}"
+				);
+			}
 		}
 	}
 }
 
-/// A rate measured mid-stream at a delay shorter than the source sends its audio ahead leaves the
-/// send-ahead nowhere to grow, so the export refuses it naming the delay: FFmpeg packs 186 ms of
-/// audio a PES, which a 100 ms delay cannot hold.
+/// FFmpeg packs 186 ms of audio per PES. The export names the 100 ms delay
+/// that cannot hold it when the import reports the rate.
 #[tokio::test(start_paused = true)]
 async fn a_rate_measured_at_a_delay_shorter_than_the_source_sends_ahead_names_the_delay() {
 	let data = include_bytes!("test_data/ffmpeg_ac3.ts");
@@ -13276,11 +13307,8 @@ async fn a_rate_measured_at_a_delay_shorter_than_the_source_sends_ahead_names_th
 	assert!(!err.contains("raise the multiplex rate"), "{err}");
 }
 
-/// A rate measured just after the source stalled once, so the frames it sent meanwhile arrived at
-/// once with little to spare, exports at the rate rather than refusing it: the frames around the
-/// stall had the delay to spare, which the send-ahead grows by, so a stall before the first whole
-/// second, across its end, or in the stretch since leaves the export running. Frames a later stall
-/// holds past their deadline drop as any late frame does.
+/// A single stall is not a sustained shortfall, whether it lands within the
+/// first measurement window, across its end or after it.
 #[tokio::test(start_paused = true)]
 async fn a_rate_measured_after_a_stall_does_not_refuse_the_delay() {
 	for (name, data) in [
@@ -13519,4 +13547,378 @@ async fn unpadded_mp2_keeps_within_its_decoder_buffer() {
 		peak = peak.max(arrived - removed);
 	}
 	assert!(peak <= B, "B peaked at {peak} of its {B} bytes");
+}
+
+/// Observe the subscriptions on the upstream side of a real lite session. No producer
+/// exists for the excluded streams, so even a short-lived request would reach the handler.
+#[tokio::test(start_paused = true)]
+async fn selection_only_requests_matches_and_si_at_the_relay() {
+	use super::{TrackFilter, TrackKind};
+	use crate::container::test_util::{Link, origin};
+	let publisher = origin();
+	let relay = origin();
+	let (route, mut catalog) = publish_live::<tscat::Ext>(&publisher, Default::default());
+	let mut requests = route.broadcast().requests();
+	{
+		let mut snapshot = catalog.modify(None).unwrap();
+		for (name, language) in [("eng", b"eng"), ("fra", b"fra")] {
+			let mut config = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);
+			config.description = Some(Bytes::from_static(&[0x11, 0x90]));
+			snapshot.audio.renditions.insert(name.into(), config);
+			let mut entry = tscat::Track::new(if name == "eng" { 501 } else { 502 });
+			entry.descriptors.push(tscat::Descriptor {
+				tag: 0x0a,
+				data: [language.as_slice(), &[0]].concat().into(),
+			});
+			snapshot.ext.mpegts.tracks.insert(name.into(), entry);
+		}
+		// This codec would reject the whole export if the filter ran after video_kind.
+		snapshot
+			.video
+			.renditions
+			.insert("bad".into(), VideoConfig::new(hang::catalog::VP9::default()));
+		for (name, pid) in [("keep", 503), ("skip", 504)] {
+			let mut entry = tscat::Track::new(pid);
+			entry.pes_packet = Some(tscat::PesPacket::new(0x06));
+			snapshot.ext.mpegts.tracks.insert(name.into(), entry);
+		}
+		snapshot.ext.mpegts.si.entry(0x11).or_default().insert(
+			0x42,
+			tscat::SiEntry {
+				track: "sdt".into(),
+				..Default::default()
+			},
+		);
+	}
+	let _link = Link::new(&publisher, &relay).await;
+	let source = crate::source::resolved(&relay, "live").await;
+	let stream = source.catalog::<tscat::Ext>(Default::default()).await.unwrap();
+	let mut export = Export::new(source, stream, Duration::from_secs(1))
+		.with_replay()
+		.with_tracks([
+			TrackFilter::Language {
+				kind: Some(TrackKind::Audio),
+				code: "ENG".into(),
+			},
+			TrackFilter::Name("keep".into()),
+		]);
+	let mut wanted = std::collections::BTreeSet::from(["eng", "keep", "sdt"]);
+	let mut held = Vec::new();
+	let mut audio = None;
+	let start = kio::clock::now();
+	loop {
+		tokio::select! {
+			biased;
+			request = requests.requested_track() => {
+				let request = request.unwrap();
+				assert!(wanted.remove(request.name()), "unexpected subscription to {}", request.name());
+				let is_audio = request.name() == "eng";
+				let track = request.accept(hang::container::track_info(hang::catalog::PRIORITY.audio));
+				if is_audio {
+					audio = Some(Producer::new(track, HangWire::legacy(Kind::Audio)));
+				} else {
+					held.push(track);
+				}
+				if wanted.is_empty() {
+					assert_eq!(kio::clock::now(), start, "selection waited for the source rate");
+					for ms in (0..120).step_by(20) {
+						write_aac(audio.as_mut().unwrap(), ms);
+					}
+				}
+			}
+			frame = kio::clock::timeout(DRAIN, export.next()) => {
+				let frame = frame.unwrap_or_else(|_| panic!("missing requests: {wanted:?}")).unwrap().unwrap();
+				assert!(wanted.is_empty());
+				assert_packet_aligned(&frame.payload);
+				break;
+			}
+		}
+	}
+	assert!(requests.poll_requested_track(&kio::Waiter::noop()).is_pending());
+}
+
+#[tokio::test(start_paused = true)]
+async fn selection_rejects_no_initial_match_even_with_si() {
+	let origin = crate::source::produce_origin();
+	let (_route, mut catalog) = publish_live::<tscat::Ext>(&origin, Default::default());
+	{
+		let mut snapshot = catalog.modify(None).unwrap();
+		snapshot.ext.mpegts.si.entry(0x11).or_default().insert(
+			0x42,
+			tscat::SiEntry {
+				track: "sdt".into(),
+				..Default::default()
+			},
+		);
+		snapshot
+			.ext
+			.mpegts
+			.tracks
+			.insert("orphan".into(), tscat::Track::new(501));
+	}
+	let source = crate::source::resolved(&origin, "live").await;
+	let stream = source.catalog::<tscat::Ext>(Default::default()).await.unwrap();
+	let mut export = Export::new(source, stream, Duration::ZERO).with_tracks([super::TrackFilter::Pid(501)]);
+	let err = export.next().await.unwrap_err();
+	assert!(err.to_string().contains("no elementary stream"), "{err}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn selection_survives_a_stitched_replacement() {
+	let origin = crate::source::produce_origin();
+	let publish = || {
+		let (route, mut catalog) = publish_bare(&origin, Some(&moq_net::Identity::random()));
+		let mut broadcast = route.broadcast().clone();
+		let mut keep = aac_rendition(&mut broadcast, &mut catalog, "keep");
+		let skip = aac_rendition(&mut broadcast, &mut catalog, "skip");
+		for ms in (0..120).step_by(20) {
+			write_aac(&mut keep, ms);
+		}
+		(route, catalog, keep, skip)
+	};
+	let first = publish();
+	let export = open_export(crate::source::resolved(&origin, "live").await, RECORDING_MAX_AGE)
+		.await
+		.unwrap()
+		.with_replay()
+		.with_tracks([super::TrackFilter::Name("keep".into())]);
+	let mut follower = super::Follower::new(export).unwrap().with_stitch(true);
+	let (frames, end) = drain_follower(&mut follower).await;
+	assert!(!frames.is_empty() && end.is_none());
+	assert!(first.2.demand().wanted());
+	assert!(!first.3.demand().wanted());
+	let second = publish();
+	let (frames, end) = drain_follower(&mut follower).await;
+	assert!(!frames.is_empty() && end.is_none());
+	assert!(second.2.demand().wanted());
+	assert!(!second.3.demand().wanted());
+}
+
+/// At both packet phases the last slot holds only four of the five packets an 800-byte AAC frame needs.
+/// A backlog arriving in its last slot loses that frame, not the whole export.
+#[tokio::test(start_paused = true)]
+async fn audio_too_late_to_fit_does_not_stop_a_padded_export() {
+	for rate in [4 * super::schedule::PACKET, 242_000] {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+		let mut audio = aac_rendition(&mut broadcast, &mut catalog, "a.aac");
+		let mut export = open_export(crate::source::announced(&consumer).await, Duration::from_millis(500))
+			.await
+			.unwrap()
+			.with_mux_rate(rate)
+			.unwrap();
+		let start = kio::clock::now();
+		let mut out = Vec::new();
+		for ms in (0..=2000).step_by(20) {
+			let arrival = if ms >= 1000 { ms.max(1590) } else { ms };
+			let until = start.saturating_add(Duration::from_millis(arrival));
+			while let Ok(next) = kio::clock::timeout_at(until, export.next()).await {
+				out.push(next.unwrap().unwrap());
+			}
+			if ms == 1000 {
+				audio
+					.write(Frame {
+						decode: None,
+						timestamp: Timestamp::from_millis(60_005 + ms).unwrap(),
+						duration: None,
+						payload: Bytes::from(vec![0x21; 800]),
+						keyframe: true,
+					})
+					.unwrap();
+				audio.cut(None).unwrap();
+			} else {
+				write_aac(&mut audio, ms);
+			}
+			out.extend(poll_frames(&mut export));
+		}
+		assert!(export.dropped() > 0);
+		let _finished = audio.finish().unwrap();
+		catalog.finish().unwrap();
+		out.extend(drain_frames(&mut export).await);
+		assert_eq!(access_units(&out), 101 - export.dropped() as usize);
+	}
+}
+
+/// A stall consumes the spare just before a slow rate arrives. Each AAC unit
+/// needs five packets and the new rate carries only four per slot.
+#[tokio::test(start_paused = true)]
+async fn a_late_rate_waits_for_fresh_audio_spare() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(
+		&mut broadcast,
+		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
+	)
+	.unwrap();
+	let mut audio = aac_rendition(&mut broadcast, &mut catalog, "a.aac");
+	catalog
+		.modify(None)
+		.unwrap()
+		.ext
+		.mpegts
+		.program_descriptors
+		.push(tscat::Descriptor {
+			tag: 0x80,
+			data: Bytes::from_static(&[1]),
+		});
+	let source = crate::source::announced(&consumer).await;
+	let stream = source
+		.catalog::<tscat::Ext>(crate::catalog::CatalogFormat::Hang)
+		.await
+		.unwrap();
+	let mut measured = Export::new(source, stream, Duration::from_millis(500));
+	assert!(poll_frames(&mut measured).is_empty());
+	kio::clock::sleep(super::mux_rate::WAIT).await;
+	let start = kio::clock::now();
+	let mut out = Vec::new();
+	for ms in (0..6000).step_by(60) {
+		let arrival = if ms >= 600 { ms.max(1090) } else { ms };
+		let until = start.saturating_add(Duration::from_millis(arrival));
+		while let Ok(next) = kio::clock::timeout_at(until, measured.next()).await {
+			out.push(next.unwrap().unwrap());
+		}
+		if ms == 1140 {
+			assert!(!out.is_empty());
+			assert!(
+				measured.stats().release.margin.is_some_and(|ms| ms < 25),
+				"{:?}",
+				measured.stats().release.margin
+			);
+			catalog.modify(None).unwrap().ext.mpegts.mux_rate = Some(3 * super::schedule::PACKET);
+		}
+		audio
+			.write(Frame {
+				decode: None,
+				timestamp: Timestamp::from_millis(60_005 + ms).unwrap(),
+				duration: None,
+				payload: Bytes::from(vec![0x21; 800]),
+				keyframe: true,
+			})
+			.unwrap();
+		audio.cut(None).unwrap();
+		out.extend(poll_frames(&mut measured));
+	}
+	let _finished = audio.finish().unwrap();
+	catalog.finish().unwrap();
+	out.extend(drain_frames(&mut measured).await);
+	assert_eq!(access_units(&out), 100 - measured.dropped() as usize);
+	// Measure only the padded stream. The first null marks the switch on the wire.
+	let bytes: Vec<_> = out.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
+	let first = bytes
+		.as_chunks::<188>()
+		.0
+		.iter()
+		.position(|packet| *packet == super::export::NULL_PACKET)
+		.expect("padding began");
+	let padded = &bytes[first * 188..];
+	assert_eq!(Clocked::of(padded).rate(), 240_640);
+	for pair in pcr_positions(padded).windows(2) {
+		assert_eq!(pair[1].0 - pair[0].0, 4);
+	}
+}
+
+/// Once the import has had a full rate window, an absent rate must cost no
+/// more latency than explicit unpadded output. A later rate still takes effect.
+#[tokio::test(start_paused = true)]
+async fn an_expired_rate_wait_keeps_unpadded_latency_until_the_rate_arrives() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(
+		&mut broadcast,
+		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
+	)
+	.unwrap();
+	let mut audio = aac_rendition(&mut broadcast, &mut catalog, "a.aac");
+	catalog
+		.modify(None)
+		.unwrap()
+		.ext
+		.mpegts
+		.program_descriptors
+		.push(tscat::Descriptor {
+			tag: 0x80,
+			data: Bytes::from_static(&[1]),
+		});
+	let source = crate::source::announced(&consumer).await;
+	let open = || async {
+		let stream = source
+			.catalog::<tscat::Ext>(crate::catalog::CatalogFormat::Hang)
+			.await
+			.unwrap();
+		Export::new(source.clone(), stream, Duration::from_millis(500))
+	};
+	let mut measured = open().await;
+	assert!(poll_frames(&mut measured).is_empty());
+	kio::clock::sleep(super::mux_rate::WAIT).await;
+	let mut unpadded = open().await.with_mux_rate(0).unwrap();
+	let start = kio::clock::now();
+	let mut padded = false;
+	for ms in (0..4000).step_by(20) {
+		kio::clock::sleep_until(start.saturating_add(Duration::from_millis(ms))).await;
+		if ms == 2000 {
+			catalog.modify(None).unwrap().ext.mpegts.mux_rate = Some(4 * super::schedule::PACKET);
+		}
+		write_aac(&mut audio, ms);
+		let actual = poll_frames(&mut measured);
+		let reference = poll_frames(&mut unpadded);
+		if ms < 2000 {
+			assert_eq!(
+				actual.last().map(|f| f.timestamp),
+				reference.last().map(|f| f.timestamp),
+				"at {ms} ms"
+			);
+		} else {
+			padded |= actual
+				.iter()
+				.any(|frame| frame.payload.as_chunks::<188>().0.contains(&super::export::NULL_PACKET));
+		}
+	}
+	assert!(padded);
+	assert_eq!(measured.dropped(), 0);
+}
+
+#[test]
+fn mpegts_catalog_rejects_invalid_pids_before_assignment() {
+	for pid in [0, 8191, 8192] {
+		let mut catalog = hang::Catalog::<tscat::Ext>::default();
+		catalog.ext.mpegts.tracks.insert("data".into(), tscat::Track::new(pid));
+		assert!(
+			catalog
+				.ext
+				.mpegts
+				.validate_catalog(&catalog, &moq_net::Path::new("a/pub").unwrap())
+				.is_err()
+		);
+	}
+}
+
+#[test]
+fn mpegts_catalog_decodes_only_valid_metadata() {
+	use serde_json::json;
+	for pid in [0, 1, 8190, 8191, 8192] {
+		for section in [
+			json!({"tracks":{"a":{"pid":pid}}}),
+			json!({"program":{"programNumber":1,"transportStreamId":2,"pmtPid":pid}}),
+			json!({"passthrough":{"track":"ts","pcrPid":pid}}),
+			json!({"si":{pid.to_string():{"0":{"track":"si"}}}}),
+		] {
+			assert_eq!(
+				serde_json::from_value::<tscat::Mpegts>(section.clone()).is_ok(),
+				(1..=8190).contains(&pid),
+				"{section}"
+			);
+		}
+	}
+}
+
+#[test]
+fn mpegts_catalog_matches_hang_validation() {
+	let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("test_data/catalog.json")).unwrap();
+	for case in cases {
+		let catalog = serde_json::from_value::<hang::Catalog<tscat::Ext>>(case["catalog"].clone());
+		let base = moq_net::Path::new(case["base"].as_str().unwrap_or("a/pub")).unwrap();
+		let valid = catalog.is_ok_and(|catalog| catalog.ext.mpegts.validate_catalog(&catalog, &base).is_ok());
+		assert_eq!(valid, case["valid"], "{case}");
+	}
 }

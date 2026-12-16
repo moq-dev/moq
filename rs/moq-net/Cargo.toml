@@ -33,8 +33,8 @@ _fuzz = ["async", "kio/sim", "kixel-net/_fuzz"]
 _relay = []
 
 # `Client::with_solicit` and `Server::with_solicit`, which let a test act as a moq-transport
-# peer without MoQ Solicit, and `group::Finished::evict`, which evicts a group as the cache
-# pool does. Meant for dev-dependencies. Off by default and left out of docs.rs.
+# peer without MoQ Solicit, and `track::Producer::evict`, which evicts an open or finished
+# group as the cache pool does. Meant for dev-dependencies. Off by default and left out of docs.rs.
 test-support = ["kixel-net/test-support"]
 
 [dependencies]
@@ -76,6 +76,10 @@ swole = { workspace = true }
 # dependency feature set.
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "test-util", "time"] }
 workspace-hack = { path = "../workspace-hack" }
+
+[[example]]
+name = "fuzz-corpus"
+required-features = ["_fuzz"]
 
 # Writes the generated fuzzer corpus to disk. Needs the `_fuzz` feature, so a default
 # `--all-targets` build skips it rather than failing to find the module.
@@ -170,6 +174,11 @@ required-features = ["_fuzz"]
 
 [[bench]]
 name = "track"
+harness = false
+required-features = ["async"]
+
+[[bench]]
+name = "contended"
 harness = false
 required-features = ["async"]
 

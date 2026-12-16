@@ -12,16 +12,18 @@ use crate::Result;
 use crate::catalog::hang::CatalogExt;
 use crate::container::Frame;
 use crate::container::fmp4;
-use crate::container::isobmff::Error;
+use crate::container::isobmff::{Captioned, Error};
 
 /// Imports an MP4, fed in chunks split anywhere, into a MoQ broadcast.
 ///
 /// Each sample becomes one [`Legacy`](Container::Legacy) frame, as the fMP4 import unwraps a
-/// fragment's, published once its last byte arrives, with its track's edit list applied as
+/// fragment's, published once its bytes and edit decision are available, as
 /// [`Sample`] describes. The tracks, samples, and times are those a [`Reader`](super::Reader)
 /// indexes, and a track it skips is skipped here too. A fragmented file publishes the samples its
 /// `moov` lists, as ffmpeg's `frag_keyframe` without `empty_moov` writes them, then each
-/// fragment's.
+/// fragment's. Across fragments an edit can retain pictures from the preceding keyframe
+/// (up to 1024) or up to 16 reordered pictures at the end. H.264 and H.265 video
+/// keeps its SEI and also publishes each embedded CEA-608 channel as a text track in presentation order.
 ///
 /// A regular MP4 says where its samples lie only in its `moov`. With the `moov` first, as a file
 /// written for streaming has it, each sample publishes as it arrives and the import holds no more
@@ -32,7 +34,7 @@ use crate::container::isobmff::Error;
 /// tables as it publishes rather than indexing them, so a table of identical sizes, which costs the
 /// `moov` nothing per sample, costs the import nothing either.
 ///
-/// Samples publish in file order, so one that starts before the previous one ends, such as a track
+/// Samples are read in file order, so one that starts before the previous one ends, such as a track
 /// stored out of decode order or two samples sharing bytes, is refused with
 /// [`BackwardsDataOffset`](Error::BackwardsDataOffset). Each sample must also arrive before
 /// the next `moof`, which a fragment's media follows, or it is refused with
@@ -91,8 +93,8 @@ struct File {
 	tracks: Option<Vec<Output>>,
 	/// The `moov`'s `mvex`, whose defaults the fragments of a track it skips take.
 	trex: mp4_atom::Moov,
-	/// Where the last published sample ends in the file.
-	published: u64,
+	/// Where the last sample read ends in the file, including undecided pictures.
+	consumed: u64,
 	/// The first video track, whose keyframes audio groups follow.
 	video: Option<usize>,
 	/// What the `moov` still allows its tables to list that no media byte bounds.
@@ -150,6 +152,9 @@ struct Output {
 	/// The samples to publish, in decode order. Empty only once its tables and fragments listed
 	/// none more.
 	samples: VecDeque<Sample>,
+	/// Bytes already read for the prefix of the presenter's undecided pictures. Once
+	/// released, those pictures lead `samples` until these bytes have been published.
+	saved: VecDeque<Bytes>,
 	/// Whether this is the video track audio groups follow, which notes its keyframes.
 	followed: bool,
 	/// The keyframes of a followed track, as each presents, from the latest at or before the
@@ -185,7 +190,15 @@ impl Output {
 			return Ok(false);
 		};
 		let queued = self.samples.len();
-		match self.presenter.present(raw, &mut self.samples)? {
+		if self.presenter.replaces_preroll(raw) {
+			self.saved.clear();
+		}
+		let presented = self.presenter.present(raw, &mut self.samples)?;
+		// Reaching either picture bound can discard the entire undecided prefix.
+		if self.samples.is_empty() && self.presenter.undecided().is_empty() {
+			self.saved.clear();
+		}
+		match presented {
 			Presented::Ended => {
 				// Nothing listed later presents, so a long fragmented stream holds none of it.
 				self.declared.clear();
@@ -223,6 +236,16 @@ impl Output {
 	/// Pull samples until `depth` are queued or none more is listed.
 	fn fill(&mut self, depth: usize, allowance: &mut Allowance) -> Result<()> {
 		while self.samples.len() < depth && self.pull(allowance)? {}
+		if self.samples.is_empty()
+			&& self
+				.presenter
+				.undecided()
+				.iter()
+				.skip(self.saved.len())
+				.any(|sample| sample.size as usize > fmp4::MAX_HELD_BYTES)
+		{
+			return Err(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge).into());
+		}
 		Ok(())
 	}
 
@@ -275,7 +298,10 @@ const AUDIO_GROUP: std::time::Duration = std::time::Duration::from_secs(1);
 const AUDIO_GROUP_FRAMES: u32 = 8;
 
 enum Media {
-	Video(crate::container::Producer<crate::catalog::hang::Wire, VideoConfig>),
+	Video(
+		crate::container::Producer<crate::catalog::hang::Wire, VideoConfig>,
+		Option<Box<Captioned>>,
+	),
 	Audio(crate::container::Producer<crate::catalog::hang::Wire, AudioConfig>),
 }
 
@@ -283,7 +309,7 @@ impl Media {
 	/// Whether no group is open, so the next frame opens one.
 	fn needs_keyframe(&self) -> bool {
 		match self {
-			Self::Video(track) => track.needs_keyframe(),
+			Self::Video(track, _) => track.needs_keyframe(),
 			Self::Audio(track) => track.needs_keyframe(),
 		}
 	}
@@ -291,21 +317,19 @@ impl Media {
 	/// Record a frame's reorder delay, which the catalog's jitter covers.
 	fn reorder(&mut self, delay: std::time::Duration) {
 		match self {
-			Self::Video(track) => track.reorder(delay),
+			Self::Video(track, _) => track.reorder(delay),
 			Self::Audio(track) => track.reorder(delay),
-		}
-	}
-
-	fn write(&mut self, frame: Frame) -> Result<()> {
-		match self {
-			Self::Video(track) => track.write(frame),
-			Self::Audio(track) => track.write(frame),
 		}
 	}
 
 	fn end(&mut self) -> Result<()> {
 		match self {
-			Self::Video(track) => track.end(),
+			Self::Video(track, captions) => {
+				if let Some(source) = captions {
+					source.captions.end();
+				}
+				track.end()
+			}
 			Self::Audio(track) => track.end(),
 		}
 	}
@@ -345,7 +369,7 @@ impl<E: CatalogExt> Import<E> {
 	/// Parse `data`, a chunk of the file split anywhere.
 	///
 	/// A refused chunk fails the import: later input is refused with the same error, and
-	/// [`finish`](Self::finish) ends the tracks with what was published.
+	/// [`finish`](Self::finish) returns the same error and drops the tracks unfinished.
 	pub fn decode(&mut self, data: &[u8]) -> Result<()> {
 		self.input.check()?;
 		let result = self.drain(data);
@@ -450,7 +474,10 @@ impl<E: CatalogExt> Import<E> {
 			let output = self.broadcast.unique_track(suffix, self.catalog.track_info(priority));
 			let wire = crate::catalog::hang::Wire::new(&Container::Legacy, kind)?;
 			let media = match declared.config.clone() {
-				Config::Video(config) => Media::Video(reserved.video(output, wire, config)?),
+				Config::Video(config) => Media::Video(
+					reserved.video(output, wire, config)?,
+					Captioned::new(&moov.atom.trak[declared.index], &self.catalog),
+				),
 				Config::Audio(config) => Media::Audio(reserved.audio(output, wire, config)?),
 			};
 			let mut output = Output {
@@ -458,6 +485,7 @@ impl<E: CatalogExt> Import<E> {
 				presenter: Presenter::new(declared.edit),
 				declared,
 				samples: VecDeque::new(),
+				saved: VecDeque::new(),
 				followed: video == Some(index),
 				keyframes: VecDeque::new(),
 				reached: None,
@@ -498,8 +526,7 @@ impl<E: CatalogExt> Import<E> {
 		// A fragment's media follows it, so a sample listed earlier that has not arrived lies
 		// elsewhere. Holding it would let fragments pointing past their media queue samples
 		// without end.
-		if let Some(index) = next(tracks) {
-			let sample = tracks[index].samples[0];
+		if let Some((_, sample)) = next(tracks) {
 			return Err(Error::SampleOutsideMedia {
 				offset: sample.offset,
 				size: sample.size,
@@ -518,28 +545,52 @@ impl<E: CatalogExt> Import<E> {
 		for track in tracks.iter_mut() {
 			track.fill(1, &mut file.allowance)?;
 		}
-		file.trim();
-		Ok(())
+		self.publish()
 	}
 
-	/// Publish every sample whose bytes arrived, in file order.
+	/// Read samples in file order and publish each once its edit decision is known.
 	fn publish(&mut self) -> Result<()> {
 		let file = &mut self.file;
 		let Some(tracks) = &mut file.tracks else {
 			return Ok(());
 		};
-		while let Some(index) = next(tracks) {
-			let sample = *tracks[index].samples.front().expect("the next track has a sample");
-			if sample.offset < file.published {
-				return Err(Error::BackwardsDataOffset.into());
-			}
-			let end = sample
-				.offset
-				.checked_add(u64::from(sample.size))
-				.ok_or(Error::InvalidDataOffset)?;
-			if end > file.position {
-				break;
-			}
+		while let Some((index, sample)) = next(tracks) {
+			let track = &mut tracks[index];
+			let payload = if !track.samples.is_empty()
+				&& let Some(payload) = track.saved.pop_front()
+			{
+				payload
+			} else {
+				if sample.offset < file.consumed {
+					return Err(Error::BackwardsDataOffset.into());
+				}
+				let end = sample
+					.offset
+					.checked_add(u64::from(sample.size))
+					.ok_or(Error::InvalidDataOffset)?;
+				if end > file.position {
+					break;
+				}
+				file.consumed = end;
+				// The held media is in file order, without overlaps.
+				let at = file.held.partition_point(|held| held.end() <= sample.offset);
+				let held = file
+					.held
+					.get(at)
+					.filter(|held| held.start <= sample.offset && end <= held.end())
+					.ok_or(Error::SampleOutsideMedia {
+						offset: sample.offset,
+						size: sample.size,
+					})?;
+				let start = (sample.offset - held.start) as usize;
+				let payload = Bytes::copy_from_slice(&held.data[start..start + sample.size as usize]);
+
+				if track.samples.is_empty() {
+					track.saved.push_back(payload);
+					continue;
+				}
+				payload
+			};
 			// The first sample is ready, so anchor the clock now rather than when the moov arrived,
 			// on the earliest sample queued: a picture decoding after the first keyframe may present
 			// before it.
@@ -558,20 +609,6 @@ impl<E: CatalogExt> Import<E> {
 			let track = &mut tracks[index];
 			track.samples.pop_front();
 			track.fill(1, &mut file.allowance)?;
-			file.published = end;
-			// The held media is in file order, without overlaps.
-			let at = file.held.partition_point(|held| held.end() <= sample.offset);
-			let held = file
-				.held
-				.get(at)
-				.filter(|held| held.start <= sample.offset && end <= held.end())
-				.ok_or(Error::SampleOutsideMedia {
-					offset: sample.offset,
-					size: sample.size,
-				})?;
-			let start = (sample.offset - held.start) as usize;
-			let payload = Bytes::copy_from_slice(&held.data[start..start + sample.size as usize]);
-
 			let timescale = track.declared.timescale;
 			let source = sample.timestamp(timescale)?;
 			let timestamp = self.timebase.shift(source)?;
@@ -581,7 +618,7 @@ impl<E: CatalogExt> Import<E> {
 				duration => Some(Timestamp::new(u64::from(duration), timescale)?),
 			};
 			let keyframe = match (&track.media, file.video) {
-				(Media::Video(_), _) => sample.keyframe,
+				(Media::Video(..), _) => sample.keyframe,
 				(Media::Audio(_), video) => {
 					// The video keyframe the sample follows, `None` before the video's first one or in a
 					// file without video, and whether no video queued or listed presents after it.
@@ -656,13 +693,31 @@ impl<E: CatalogExt> Import<E> {
 			{
 				track.media.reorder(Timestamp::new(delay, timescale)?.try_into()?);
 			}
-			track.media.write(Frame {
+			let frame = Frame {
 				timestamp,
 				decode: None,
 				duration,
 				payload,
 				keyframe,
-			})?;
+			};
+			match &mut track.media {
+				Media::Audio(output) => output.write(frame)?,
+				Media::Video(output, captions) => {
+					if let Some(source) = captions {
+						source.scanner.push(&frame.payload);
+					}
+					output.write(frame)?;
+					if let Some(source) = captions {
+						// An edit can place the first decode before the start of the timeline.
+						let decode = Timestamp::new(sample.dts.max(0) as u64, timescale)
+							.ok()
+							.and_then(|dts| self.timebase.shift(dts).ok());
+						source
+							.captions
+							.push(timestamp, decode, keyframe, source.scanner.finish());
+					}
+				}
+			}
 		}
 		file.trim();
 		Ok(())
@@ -671,11 +726,15 @@ impl<E: CatalogExt> Import<E> {
 	/// Finish every track and return the [`Finished`] import.
 	///
 	/// Input that ends before the `moov`, inside it or a `moof`, or before a sample they list is
-	/// refused, but the tracks still end with what was published, as they do after a refused
-	/// [`decode`](Self::decode). Either way every track has ended, so a failed finish can't be
-	/// retried.
+	/// refused. On truncation or a refused [`decode`](Self::decode), this returns the error
+	/// and drops the tracks unfinished so readers can distinguish an incomplete file.
 	pub fn finish(mut self) -> Result<Finished<E>> {
-		self.finish_in_place()?;
+		self.input.check()?;
+		self.complete()?;
+		self.initial_reservation = None;
+		for track in self.file.tracks.iter_mut().flatten() {
+			track.media.end()?;
+		}
 		let tracks = self
 			.file
 			.tracks
@@ -689,27 +748,6 @@ impl<E: CatalogExt> Import<E> {
 			_catalog: self.catalog.clone(),
 			_tracks: tracks,
 		})
-	}
-
-	fn finish_in_place(&mut self) -> Result<()> {
-		let mut result = match &self.input {
-			crate::container::Input::Finished => return Ok(()),
-			crate::container::Input::Failed(err) => return Err(err.clone()),
-			crate::container::Input::Refused(_) => Ok(()),
-			crate::container::Input::Open => self.complete(),
-		};
-		self.initial_reservation = None;
-		for track in self.file.tracks.iter_mut().flatten() {
-			// End every track even on refusal, keeping the first error.
-			result = result.and(track.media.end());
-		}
-		match &result {
-			// A refusal keeps refusing input with its own cause.
-			Ok(()) if matches!(self.input, crate::container::Input::Refused(_)) => {}
-			Ok(()) => self.input = crate::container::Input::Finished,
-			Err(err) => self.input = crate::container::Input::Failed(err.clone()),
-		}
-		result
 	}
 
 	/// Check that the input held the whole file: its `moov`, and every sample listed.
@@ -731,14 +769,11 @@ impl<E: CatalogExt> Import<E> {
 		}
 		let tracks = file.tracks.as_ref().ok_or(Error::NoMoov)?;
 		match next(tracks) {
-			Some(index) => {
-				let sample = tracks[index].samples[0];
-				Err(Error::SampleOutsideMedia {
-					offset: sample.offset,
-					size: sample.size,
-				}
-				.into())
+			Some((_, sample)) => Err(Error::SampleOutsideMedia {
+				offset: sample.offset,
+				size: sample.size,
 			}
+			.into()),
 			None => Ok(()),
 		}
 	}
@@ -814,8 +849,8 @@ impl File {
 			}
 			// After it, only what the next sample or a later one takes.
 			Some(tracks) => match next(tracks) {
-				Some(index) => {
-					let floor = tracks[index].samples[0].offset;
+				Some((_, sample)) => {
+					let floor = sample.offset;
 					let skip = usize::try_from(floor.saturating_sub(start)).unwrap_or(usize::MAX);
 					match bytes.get(skip..) {
 						Some(bytes) => (start.max(floor), bytes),
@@ -841,7 +876,7 @@ impl File {
 	/// Where the next sample to publish ends in the file, once the `moov` arrived.
 	fn next_end(&self) -> Option<u64> {
 		let tracks = self.tracks.as_ref()?;
-		let sample = tracks[next(tracks)?].samples[0];
+		let (_, sample) = next(tracks)?;
 		Some(sample.offset.saturating_add(u64::from(sample.size)))
 	}
 
@@ -851,7 +886,7 @@ impl File {
 		let Some(tracks) = &mut self.tracks else {
 			return;
 		};
-		let floor = next(tracks).map_or(u64::MAX, |index| tracks[index].samples[0].offset);
+		let floor = next(tracks).map_or(u64::MAX, |(_, sample)| sample.offset);
 		while let Some(held) = self.held.front_mut() {
 			if held.end() <= floor {
 				self.held.pop_front();
@@ -940,14 +975,19 @@ impl Body {
 	}
 }
 
-/// The track whose next sample comes first in the file.
-fn next(tracks: &[Output]) -> Option<usize> {
+/// Read in file order, including pictures whose edit decision awaits another fragment.
+fn next(tracks: &[Output]) -> Option<(usize, Sample)> {
 	tracks
 		.iter()
 		.enumerate()
-		.filter_map(|(index, track)| Some((index, track.samples.front()?.offset)))
-		.min_by_key(|&(_, offset)| offset)
-		.map(|(index, _)| index)
+		.filter_map(|(index, track)| {
+			let sample = track
+				.samples
+				.front()
+				.or_else(|| track.presenter.undecided().get(track.saved.len()))?;
+			Some((index, *sample))
+		})
+		.min_by_key(|(_, sample)| sample.offset)
 }
 
 /// An MP4 import that [finished](Import::finish): every track has ended, and they can still be
@@ -980,6 +1020,7 @@ impl<E: CatalogExt> Drop for Import<E> {
 
 #[cfg(test)]
 mod tests {
+	mod captions;
 	use std::io::Cursor;
 
 	use mp4_atom::Encode;
@@ -1813,6 +1854,10 @@ mod tests {
 			import.decode(&data),
 			Err(crate::Error::Cmaf(Error::SampleOutsideMedia { .. }))
 		));
+		assert!(matches!(
+			import.finish(),
+			Err(crate::Error::Cmaf(Error::SampleOutsideMedia { .. }))
+		));
 	}
 
 	/// An empty video keyframe publishes nothing, so audio doesn't open a group at it either.
@@ -1953,10 +1998,8 @@ mod tests {
 		assert_eq!(config.jitter, None, "{config:?}");
 	}
 
-	/// A `moof` at file offset `start` with `count` one-byte pictures of track 1 decoding from
-	/// `time`, the first a keyframe when `keyframe` is set and the rest not, then the `mdat`
-	/// holding them.
-	fn gop_fragment(start: u64, count: u32, time: u64, keyframe: bool) -> Vec<u8> {
+	/// One-byte video pictures, non-sync unless the run overrides their flags.
+	fn gop_fragment(start: u64, time: u64, samples: mp4_atom::TrunSamples) -> Vec<u8> {
 		let build = |len: i32| mp4_atom::Moof {
 			traf: vec![mp4_atom::Traf {
 				tfhd: mp4_atom::Tfhd {
@@ -1972,10 +2015,7 @@ mod tests {
 				}),
 				trun: vec![mp4_atom::Trun {
 					data_offset: Some(len + 8),
-					samples: mp4_atom::TrunSamples::Inherited {
-						count,
-						first_flags: keyframe.then_some(0),
-					},
+					samples: samples.clone(),
 				}],
 				..Default::default()
 			}],
@@ -1986,8 +2026,46 @@ mod tests {
 		let len = data.len() as i32;
 		data.clear();
 		build(len).encode(&mut data).unwrap();
-		data.extend(super::super::index::tests::mp4_box(b"mdat", &vec![0; count as usize]));
+		data.extend(super::super::index::tests::mp4_box(
+			b"mdat",
+			&vec![time as u8; samples.len()],
+		));
 		data
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn edits_across_non_keyframe_fragments_match_the_reader() {
+		use super::super::index::tests::{edit, video};
+		// The first edit starts in the second fragment. For the second edit, the
+		// picture at 400 ms is needed by the B-frame at 200 ms in the next fragment.
+		for (entry, offset, count) in [(edit(0, Some(300)), 0, 5), (edit(300, Some(0)), 300, 3)] {
+			let trak = video(moov(stbl(0), vec![entry])).trak.remove(0);
+			let mut data = empty_moov(vec![trak]);
+			let first = vec![
+				mp4_atom::TrunEntry {
+					flags: Some(0),
+					cts: Some(0),
+					..Default::default()
+				},
+				mp4_atom::TrunEntry {
+					flags: Some(0x0001_0000),
+					cts: Some(offset),
+					..Default::default()
+				},
+			];
+			data.extend(gop_fragment(data.len() as u64, 0, first.into()));
+			data.extend(gop_fragment(
+				data.len() as u64,
+				200,
+				mp4_atom::TrunSamples::Inherited {
+					count: 3,
+					first_flags: None,
+				},
+			));
+			let expected = from_zero(indexed(&data));
+			assert_eq!(expected[0].len(), count);
+			assert_eq!(streamed(&data, 7).await, expected);
+		}
 	}
 
 	/// A fragmented stream of one keyframe and then only pictures that aren't, all before an
@@ -2009,7 +2087,14 @@ mod tests {
 			let mut data = empty_moov(vec![trak]);
 			for index in 0..fragments {
 				let time = u64::from(index * COUNT) * 100;
-				data.extend(gop_fragment(data.len() as u64, COUNT, time, index == 0));
+				data.extend(gop_fragment(
+					data.len() as u64,
+					time,
+					mp4_atom::TrunSamples::Inherited {
+						count: COUNT,
+						first_flags: (index == 0).then_some(0),
+					},
+				));
 			}
 
 			let (mut import, _catalog, _consumer) = import();
@@ -2112,7 +2197,13 @@ mod tests {
 	/// Dropping an import before its input ended leaves every track unfinished, so a subscriber
 	/// can't take what arrived for the whole file. Only [`Import::finish`] ends them.
 	#[tokio::test(start_paused = true)]
-	async fn dropping_an_unfinished_import_leaves_its_tracks_unfinished() {
+	async fn truncated_import_leaves_its_tracks_unfinished() {
+		for finish in [false, true] {
+			unfinished(finish).await;
+		}
+	}
+
+	async fn unfinished(finish: bool) {
 		let data = include_bytes!("test_data/faststart.mp4");
 		let (mut import, catalog, consumer) = import();
 		import.decode(&data[..data.len() * 3 / 4]).unwrap();
@@ -2137,7 +2228,11 @@ mod tests {
 			let track = consumer.track(name).unwrap().subscribe(replay).await.unwrap();
 			readers.push((name.clone(), crate::container::Consumer::new(track, container)));
 		}
-		drop(import);
+		if finish {
+			assert!(import.finish().is_err());
+		} else {
+			drop(import);
+		}
 		for (name, mut reader) in readers {
 			let end = loop {
 				match kio::clock::timeout(std::time::Duration::from_secs(5), reader.read_frame())

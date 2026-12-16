@@ -14,6 +14,7 @@ from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
+    InputAudioRawFrame,
     LLMContextFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
@@ -76,16 +77,39 @@ def _fake_reply(n: int) -> str:
 class _FakeSTT(STTService):
     def __init__(self) -> None:
         super().__init__(settings=STTSettings(model=None, language=None))
+        self._first_ns: int | None = None
+        self._heard_ns: int | None = None
 
     async def run_stt(self, audio: bytes):
         yield None
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
-        if isinstance(frame, UserStartedSpeakingFrame):
-            await self.push_frame(
-                TranscriptionFrame("tell me more", "caller", datetime.now(UTC).isoformat(), finalized=True)
-            )
+        if (
+            isinstance(frame, InputAudioRawFrame)
+            and frame.pts is not None
+            and frame.sample_rate > 0
+            and frame.num_channels > 0
+        ):
+            samples = len(frame.audio) // (2 * frame.num_channels)
+            if samples > 0:
+                end_ns = frame.pts + samples * 1_000_000_000 // frame.sample_rate
+                if self._first_ns is None or frame.pts < self._first_ns:
+                    self._first_ns = frame.pts
+                if self._heard_ns is None or end_ns > self._heard_ns:
+                    self._heard_ns = end_ns
+        elif isinstance(frame, UserStartedSpeakingFrame):
+            text = "tell me more"
+            if self._first_ns is not None and self._heard_ns is not None and self._heard_ns > self._first_ns:
+                words = text.split()
+                span_start = max(self._first_ns, self._heard_ns - len(words) * int(_FAKE_WORD_S * 1_000_000_000))
+                step = (self._heard_ns - span_start) // len(words)
+                if step > 0:
+                    await self._call_event_handler(
+                        "on_word_timestamps",
+                        [(word, span_start + i * step, span_start + (i + 1) * step) for i, word in enumerate(words)],
+                    )
+            await self.push_frame(TranscriptionFrame(text, "caller", datetime.now(UTC).isoformat(), finalized=True))
 
 
 class _FakeLLM(FrameProcessor):
@@ -135,8 +159,11 @@ class _FakeTTS(TTSService):
         words = text.split()
         if context_id != self._context:
             self._context, self._context_s = context_id, 0.0
+        starts = [self._context_s + i * _FAKE_WORD_S for i in range(len(words))]
         await self.add_word_timestamps(
-            [(word, self._context_s + i * _FAKE_WORD_S) for i, word in enumerate(words)], context_id
+            list(zip(words, starts)),
+            context_id,
+            word_ends=[start + _FAKE_TONE_S for start in starts],
         )
         self._context_s += len(words) * _FAKE_WORD_S
         for _ in words:

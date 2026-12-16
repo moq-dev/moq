@@ -11,7 +11,7 @@ use std::{
 		Arc, Condvar, Mutex,
 		atomic::{AtomicBool, AtomicUsize, Ordering},
 	},
-	task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
+	task::{Context, Poll, Waker},
 };
 
 use crate::quic::driver::Duration;
@@ -1907,6 +1907,39 @@ async fn connect_self(endpoint: &Endpoint) -> (Connection, Connection) {
 	.unwrap()
 }
 
+/// Whether a connection offers moq-net its probe target follows the controller `set_congestion`
+/// swaps in, and every offer is the one target, so a session holding it keeps steering the
+/// connection across swaps
+#[tokio::test]
+async fn probe_follows_set_congestion() {
+	let _guard = subscribe();
+	let endpoint = endpoint();
+	let (conn, server) = connect_self(&endpoint).await;
+	// kuic's default, BBR3, probes for bandwidth.
+	let probe = conn.probe().expect("BBR3 probes");
+	let target = moq_net::bandwidth::Rate::from_bps(8_000_000);
+	probe.set_target(target);
+
+	conn.set_congestion(Arc::new(kongest::cubic::Config::default()));
+	assert!(conn.probe().is_none(), "CUBIC never probes");
+	assert!(conn.stats().path.cwnd < u64::MAX);
+
+	conn.set_congestion(Arc::new(kongest::bbr3::Config::default()));
+	let probe = conn.probe().expect("BBR3 probes again");
+	assert_eq!(probe.target(), target, "one target across swaps");
+
+	// The swapped-in controller carries the connection.
+	let mut send = conn.open_uni(Default::default()).await.unwrap();
+	send.write_all(&[0xab_u8; 64 * 1024][..]).await.unwrap();
+	drop(send.finish());
+	let mut recv = server.accept_uni().await.unwrap();
+	let data = timeout(Duration::from_secs(10), recv.read_to_end(usize::MAX))
+		.await
+		.expect("timed out")
+		.unwrap();
+	assert_eq!(data.len(), 64 * 1024);
+}
+
 /// Wait until the peer's STOP_SENDING has been processed
 async fn stop_sending_received(conn: &Connection) {
 	timeout(Duration::from_secs(10), async {
@@ -2611,48 +2644,19 @@ impl WakeCounter {
 	}
 }
 
+impl std::task::Wake for WakeCounter {
+	fn wake(self: Arc<Self>) {
+		self.wake_by_ref();
+	}
+
+	fn wake_by_ref(self: &Arc<Self>) {
+		self.wakes.fetch_add(1, Ordering::SeqCst);
+	}
+}
+
 fn new_count_waker() -> (Waker, Arc<WakeCounter>) {
-	// instance of WakeCounter
 	let counter = Arc::new(WakeCounter::default());
-
-	// convert
-	let waker = unsafe { Waker::from_raw(raw_waker(counter.clone())) };
-	(waker, counter)
-}
-
-fn raw_waker(counter: Arc<WakeCounter>) -> RawWaker {
-	// Store an Arc<WakeCounter> behind the raw pointer.
-	let ptr = Arc::into_raw(counter) as *const ();
-	RawWaker::new(ptr, &VTABLE)
-}
-
-static VTABLE: RawWakerVTable = RawWakerVTable::new(clone_waker, wake_waker, wake_by_ref_waker, drop_waker);
-
-unsafe fn clone_waker(data: *const ()) -> RawWaker {
-	// SAFETY: pointer always comes from `Arc::into_raw()` (see `raw_waker()`)
-	let arc = unsafe { Arc::<WakeCounter>::from_raw(data as *const WakeCounter) };
-	let cloned = arc.clone();
-	std::mem::forget(arc);
-	raw_waker(cloned)
-}
-
-unsafe fn wake_waker(data: *const ()) {
-	// SAFETY: pointer always comes from `Arc::into_raw()` (see `raw_waker()`)
-	let arc = unsafe { Arc::<WakeCounter>::from_raw(data as *const WakeCounter) };
-	arc.wakes.fetch_add(1, Ordering::SeqCst);
-	// arc drops here
-}
-
-unsafe fn wake_by_ref_waker(data: *const ()) {
-	// SAFETY: pointer always comes from `Arc::into_raw()` (see `raw_waker()`)
-	let arc = unsafe { Arc::<WakeCounter>::from_raw(data as *const WakeCounter) };
-	arc.wakes.fetch_add(1, Ordering::SeqCst);
-	std::mem::forget(arc);
-}
-
-unsafe fn drop_waker(data: *const ()) {
-	// SAFETY: pointer always comes from `Arc::into_raw()` (see `raw_waker()`)
-	drop(unsafe { Arc::<WakeCounter>::from_raw(data as *const WakeCounter) });
+	(Waker::from(counter.clone()), counter)
 }
 
 /// A dial to an address the host cannot route fails at once with `NO_VIABLE_PATH`, rather than at

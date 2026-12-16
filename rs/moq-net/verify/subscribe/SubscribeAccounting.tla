@@ -249,7 +249,9 @@ StreamFinAt(i) ==
 
 \* A stream fails and resets. It expires stale ("old", `poll_given_up`): before it opened,
 \* waiting for stream credit (`give_way`, `shed`), so nothing of it reached the wire; while
-\* serving; or after its FIN, before the acknowledgement (`GroupState::Closed`). Or it is
+\* serving; or after its FIN with bytes still unacknowledged (`GroupState::Closed`).
+\* The model leaves payload delivery nondeterministic: once only the FIN remains, expiry
+\* takes no step and StreamAckAt can still settle the stream. Or it is
 \* reset while serving, evicted or preempted with TOO_FAR_BEHIND for a group that outranks
 \* it ("evicted"). Or the publisher retracts the group while serving it, before it finished
 \* whole (`group::Producer::skip`), which the track records skipped for good ("skip"). A

@@ -4,7 +4,7 @@ import { Manual } from "@moq/clock/test";
 import { Effect } from "@moq/signals";
 import * as Ietf from "../ietf/index.ts";
 import * as Lite from "../lite/index.ts";
-import { createMockTransportPair, type MockTransport } from "../mock.ts";
+import { createMockTransportPair, type MockTransport, manual } from "../mock.ts";
 import { type AcceptProps, accept as acceptSession, type ConnectProps, connect as connectSession } from "./index.ts";
 import { Reload } from "./reload.ts";
 import { canEstimate, estimates, type TransportStats, transportStats } from "./stats.ts";
@@ -76,9 +76,23 @@ test("stats() snapshots the transport on demand", async () => {
 	}
 });
 
+test("stats() exposes WebSocket credit stalls without enabling rate estimates", async () => {
+	const pair = createMockTransportPair(Lite.ALPN_06);
+	Object.assign(pair.client, { transport: "websocket" });
+	const url = new URL("https://example.com/");
+	const [client, server] = await Promise.all([connect(url, { transport: pair.client }), accept(pair.server, url)]);
+	try {
+		pair.client.stats = { creditStalls: 2, creditStalled: Duration.millis(17) };
+		expect(await client.stats()).toMatchObject(pair.client.stats);
+		expect(estimates(client)).toBe(false);
+	} finally {
+		client.abort();
+		server.abort();
+	}
+});
+
 test("stats() has no transport counters on a transport without getStats", async () => {
 	const pair = createMockTransportPair(Lite.ALPN_06);
-	// Shadow the mock's getStats to imitate the qmux/WebSocket fallback.
 	(pair.client as unknown as { getStats?: unknown }).getStats = undefined;
 	const url = new URL("https://example.com/");
 	const [client, server] = await Promise.all([connect(url, { transport: pair.client }), accept(pair.server, url)]);
@@ -147,6 +161,27 @@ for (const kind of kinds) {
 		});
 	}
 }
+
+test("lite opens SETUP during inspection and shares its only sample", async () => {
+	using clock = manual();
+	const pair = createMockTransportPair(Lite.ALPN_06);
+	const sample = Promise.withResolvers<Awaited<ReturnType<typeof pair.client.getStats>>>();
+	const stats = spyOn(pair.client, "getStats").mockImplementation(() => sample.promise);
+	const open = spyOn(pair.client, "createUnidirectionalStream");
+	const url = new URL("https://example.com/");
+	const pending = connect(url, { transport: pair.client });
+	await clock.advance(Duration.ZERO);
+	const opened = open.mock.calls.length;
+	sample.resolve({ datagrams: {}, smoothedRtt: 12 });
+	const client = await pending;
+	try {
+		await clock.advance(Duration.ZERO);
+		expect(stats).toHaveBeenCalledTimes(1);
+		expect(opened).toBeGreaterThan(0);
+	} finally {
+		client.abort();
+	}
+});
 
 // Safari's stub getStats() reports a 0 RTT: decided once at setup, it reads as no getStats().
 test("a session whose getStats reports a 0 RTT at setup is treated as having none", async () => {

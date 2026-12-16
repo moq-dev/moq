@@ -322,7 +322,7 @@ pub enum LimitsError {
 /// Whether a session heard from its peer lately, on a transport that probes a quiet peer.
 ///
 /// The transport probes once the peer has been unheard for its PING interval, the configured
-/// one if it is shorter than the idle timeout, else 3/10 of that timeout (QUIC up to an eighth
+/// one if it is shorter than the idle timeout, else 3/10 of that timeout (QUIC and QMux up to an eighth
 /// early, so idle sessions don't probe in lockstep), and reports the peer
 /// [`Stale`](Self::Stale) once unheard for twice the interval. Any packet the peer sends counts as
 /// hearing it, so a busy session pays nothing. Only the idle timeout closes a quiet peer.
@@ -974,13 +974,11 @@ pub mod poll {
 		/// for exactly that reason.
 		fn reset(&mut self, code: u32);
 
-		/// Like [`reset`](Self::reset), but still deliver every byte before `offset`.
+		/// Reset the stream, preserving the bytes before `offset` when
+		/// [`Session::reliable_reset`] is true and the peer has not stopped the stream.
 		///
-		/// The peer reads those bytes before the reset's error only where the session's
-		/// [`reliable_reset`](Session::reliable_reset) says so; otherwise the transport may send a
-		/// plain reset once it delivered them, which lets the peer discard any it has not read. A
-		/// peer that stopped the stream gets the reset without them. Takes `&mut self` for the
-		/// same reasons as [`reset`](Self::reset).
+		/// Otherwise the transport may reset immediately and discard the entire prefix.
+		/// Takes `&mut self` for the same reasons as [`reset`](Self::reset).
 		fn reset_at(&mut self, offset: &Self::Offset, code: u32);
 
 		/// Poll until the stream is closed by either side.

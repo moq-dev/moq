@@ -7,10 +7,11 @@
  * @module
  */
 
-import { Prefix } from "@moq/net/prefix";
+import { Prefix, parts } from "@moq/net/prefix";
 import * as z from "zod/mini";
 import * as Path from "./path.ts";
 import {
+	MAX_SEGMENTS,
 	paths,
 	UnixSecondsSchema,
 	WireAccessSchema,
@@ -19,20 +20,29 @@ import {
 	writtenPublish,
 } from "./wire.ts";
 
-// A path the relay could name: no `*`, no empty segment, valid escapes, at most 32 segments.
-const PathSchema = z.string().check(
-	z.refine(
-		(path) => {
-			try {
-				Prefix.parse(path);
-				return true;
-			} catch {
-				return false;
-			}
-		},
-		{ message: "invalid path" },
-	),
-);
+function pathSchema(validate: (path: string) => void) {
+	return z.string().check(
+		z.refine(
+			(path) => {
+				try {
+					validate(path);
+					return true;
+				} catch {
+					return false;
+				}
+			},
+			{ message: "invalid path" },
+		),
+	);
+}
+
+const PathSchema = pathSchema(Prefix.parse);
+
+// Roots and mounts are literal paths, so a star is ordinary segment content.
+const GrantPathSchema = pathSchema((path) => {
+	Path.signable(path);
+	if (parts(path).length > MAX_SEGMENTS) throw new Error("too many path segments");
+});
 
 // A refusal's root, attribution only: read normalized, and as absent when no path can spell it, so
 // a server copying a legacy token's root never costs the reason, as `moq_auth::Refusal` reads it.
@@ -118,6 +128,8 @@ export const PeerSchema = z.object({
 	expires: z.optional(UnixSecondsSchema),
 	/** The issuer's distinguished name. */
 	issuer: z.string(),
+	/** Leaf certificate serial in lowercase hex without leading zeros, or "0" for zero. */
+	serial: z.optional(z.string()),
 });
 /** A value parsed by {@link PeerSchema}. */
 export type Peer = z.infer<typeof PeerSchema>;
@@ -257,9 +269,9 @@ const GrantWireSchema = z.strictObject({
 	/** What the session may subscribe to, relative to the root: prefixes, or `{path, rate}` with a bitrate cap. */
 	subscribe: z.optional(WrittenAccessSchema),
 	/** The path the prefixes are relative to, replacing the dialed one. Absent means the dialed path. */
-	root: z.optional(z.string()),
+	root: z.optional(GrantPathSchema),
 	/** Subtrees read from elsewhere: each path, relative to the root, resolves at the absolute path it maps to. Read-only. */
-	mounts: z.optional(z.record(z.string(), z.string())),
+	mounts: z.optional(z.record(GrantPathSchema, GrantPathSchema)),
 	/** When the session closes, as whole unix seconds. */
 	expires: z.optional(UnixSecondsSchema),
 	/** How long until the relay asks again, in whole seconds. Zero would be a tight loop. */

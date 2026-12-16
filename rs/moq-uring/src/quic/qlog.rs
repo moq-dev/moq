@@ -192,19 +192,11 @@ impl Inner {
 	}
 
 	fn reserve(&self, bytes: usize) -> bool {
-		let mut memory = self.memory.load(Ordering::Relaxed);
-		loop {
-			let Some(next) = memory.checked_add(bytes).filter(|next| *next <= MEMORY_MAX) else {
-				return false;
-			};
-			match self
-				.memory
-				.compare_exchange_weak(memory, next, Ordering::Relaxed, Ordering::Relaxed)
-			{
-				Ok(_) => return true,
-				Err(actual) => memory = actual,
-			}
-		}
+		self.memory
+			.try_update(Ordering::Relaxed, Ordering::Relaxed, |memory| {
+				memory.checked_add(bytes).filter(|next| *next <= MEMORY_MAX)
+			})
+			.is_ok()
 	}
 
 	fn release(&self, bytes: usize) {

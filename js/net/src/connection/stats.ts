@@ -14,7 +14,7 @@ import { transportOf } from "./transport.ts";
  * a caller computing a rate wants to choose its own sampling instants. Snapshot twice
  * and divide by the interval you measured.
  *
- * Every field is optional. The qmux/WebSocket fallback reports nothing; see
+ * Every field is optional. The qmux/WebSocket fallback reports only send-credit stalls. See
  * {@link Probe} for what the peer measures.
  *
  * The field names match Rust's `moq_net::session::Stats` but the counters keep each
@@ -34,6 +34,12 @@ export interface Stats {
 
 	/** Estimated send bandwidth from the congestion controller, in bits per second. */
 	estimatedSendRate?: number;
+
+	/** Times a write blocked on exhausted connection credit (MAX_DATA), including a current wait. */
+	creditStalls?: number;
+
+	/** Cumulative time blocked on MAX_DATA across all streams, counting overlapping waits once. */
+	creditStalled?: Duration;
 
 	/** Total bytes sent on streams and datagrams, excluding retransmissions and QUIC overhead. */
 	bytesSent?: number;
@@ -91,12 +97,12 @@ export interface Probe {
 }
 
 /**
- * The subset of the W3C `WebTransportConnectionStats` dictionary we consume.
+ * The W3C `WebTransportConnectionStats` fields we consume and QMux send-credit counters.
  * `getStats()` is not in TypeScript's DOM lib yet, so it is declared here.
  *
  * @internal
  */
-export interface TransportStats {
+export interface TransportStats extends Pick<Stats, "creditStalls" | "creditStalled"> {
 	smoothedRtt?: number;
 	estimatedSendRate?: number | null;
 	bytesSent?: number;
@@ -120,15 +126,17 @@ const stubs = new WeakSet<WebTransport>();
  *
  * @internal
  */
-export async function inspect(quic: WebTransport): Promise<void> {
+export async function inspect(quic: WebTransport): Promise<TransportStats | undefined> {
 	const getStats = statsOf(quic);
 	if (!getStats) return;
 	try {
 		const stats = await getStats();
-		if (stats.smoothedRtt === 0 && stats.estimatedSendRate == null) stubs.add(quic);
+		if (stats.smoothedRtt !== 0 || stats.estimatedSendRate != null) return stats;
+		stubs.add(quic);
 	} catch {
 		// A transport that can't answer now may later; `transportStats` handles the rejection.
 	}
+	return undefined;
 }
 
 /**
@@ -148,14 +156,18 @@ export function statsOf(quic: WebTransport): (() => Promise<TransportStats>) | u
  *
  * @internal
  */
-export async function transportStats(quic: WebTransport): Promise<Stats> {
-	const getStats = statsOf(quic);
-	if (!getStats) return {};
+export async function transportStats(
+	quic: WebTransport,
+	initial?: Promise<TransportStats | undefined>,
+): Promise<Stats> {
 	try {
-		const stats = await getStats();
+		const stats = await (initial ?? statsOf(quic)?.());
+		if (!stats) return {};
 		return {
 			rtt: stats.smoothedRtt !== undefined ? Duration.millis(stats.smoothedRtt) : undefined,
 			estimatedSendRate: stats.estimatedSendRate ?? undefined,
+			creditStalls: stats.creditStalls,
+			creditStalled: stats.creditStalled,
 			bytesSent: stats.bytesSent,
 			bytesReceived: stats.bytesReceived,
 			bytesLost: stats.bytesLost,
@@ -178,12 +190,12 @@ export function canEstimate(quic: WebTransport): boolean {
 	return transportOf(quic) === "webtransport" && statsOf(quic) !== undefined;
 }
 
-// The sessions whose transport can report a send-rate estimate.
-const estimating = new WeakSet<Session>();
+// Stub detection can finish after the session constructor runs.
+const estimating = new WeakMap<Session, WebTransport>();
 
-/** Record whether `session`'s transport `quic` can report a send-rate estimate. @internal */
+/** Remember the transport so estimates() can check it after inspection. @internal */
 export function detect(session: Session, quic: WebTransport): void {
-	if (canEstimate(quic)) estimating.add(session);
+	estimating.set(session, quic);
 }
 
 /**
@@ -192,5 +204,6 @@ export function detect(session: Session, quic: WebTransport): void {
  * @internal
  */
 export function estimates(session: Session): boolean {
-	return estimating.has(session);
+	const quic = estimating.get(session);
+	return quic !== undefined && canEstimate(quic);
 }

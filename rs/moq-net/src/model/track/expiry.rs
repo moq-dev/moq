@@ -73,6 +73,21 @@ pub(in super::super) fn settles(budget: &Budget, coverage: &Coverage, start: u64
 	budget <= stale && (above >= end || reads(above..end))
 }
 
+/// Where `hole` over `run` starts settling a reader judging under `budget` with `coverage`:
+/// the run's start, or else the start of one of the reader's ranges inside it, that piece
+/// judged as a run of its own, since the keys below it lie outside what the reader reads.
+/// `None` when no part of it settles the reader; see [`settles`].
+pub(super) fn settled_from(budget: &Budget, coverage: &Coverage, run: &ops::Range<u64>, hole: &Hole) -> Option<u64> {
+	if settles(budget, coverage, run.start, hole) {
+		return Some(run.start);
+	}
+	let (groups, _) = coverage.as_ref()?;
+	(groups.runs(run.start.saturating_add(1)))
+		.map(|held| *held.start())
+		.take_while(|start| *start < run.end)
+		.find(|start| settles(budget, coverage, *start, hole))
+}
+
 /// The exclusive end a reader of `groups` stops at: its own `cap`, or where its ranges end,
 /// whichever is lower, `None` when it reads on past the live edge.
 pub(super) fn bound(groups: &Cover, cap: Option<u64>) -> Option<u64> {

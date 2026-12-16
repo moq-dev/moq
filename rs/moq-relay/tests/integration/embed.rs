@@ -556,3 +556,81 @@ fn embedded_loader_refuses_obsolete_file_settings() {
 	assert!(error.to_string().contains("[server]"), "{error}");
 	assert!(error.to_string().contains("[listen]"), "{error}");
 }
+
+#[tokio::test]
+async fn peer_handles_forward_and_withdraw_an_embedded_broadcast() {
+	use moq_relay::cluster::Peer;
+
+	kio::clock::host_time();
+	let _ = rind_rustls::default_provider().install_default();
+	let dir = tempfile::tempdir().unwrap();
+	let (cert, key) = certificate(dir.path());
+	let mut config = http_and_quic(&cert, &key, "127.0.0.1:0".into());
+	config.connect.tls.insecure = Some(true);
+	config.drain_timeout = Some(Duration::ZERO.into());
+	let relay = Relay::load(config).await.unwrap().with_signals(false);
+	let cluster = relay.cluster().clone();
+	let trigger = relay.shutdown_trigger().clone();
+	let ready = relay.ready();
+
+	for peer in [
+		Peer::new("https://["),
+		Peer::new("ftp://peer.example"),
+		Peer::new("https://peer.example").with_cost(0),
+		Peer::new("https://peer.example")
+			.with_mount("a", "b")
+			.with_mount("a/c", "d"),
+	] {
+		assert!(cluster.connect(peer).is_err());
+	}
+
+	let mut listen = moq_tokio::listen::Config::default();
+	listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	let mut server = listen.init(Default::default()).unwrap().listen().await.unwrap();
+	let peer = Peer::new(format!("tcp://{}/", server.tcp_local_addr().unwrap()));
+	let broadcast = cluster.origin.route("live", Default::default()).unwrap();
+	let track = broadcast.broadcast().create_track("video", timed()).unwrap();
+	track
+		.append_group(Frame::new(moq_net::Timestamp::ZERO, b"hello".as_ref()))
+		.unwrap()
+		.finish()
+		.unwrap();
+
+	let first = relay.cluster().connect(peer.clone()).unwrap();
+	let running = tokio::spawn(relay.run());
+	ready.wait().await.unwrap();
+	kio::clock::timeout(TIMEOUT, async {
+		let mut first = Some(first);
+		for _ in 0..2 {
+			let handle = first.take().unwrap_or_else(|| cluster.connect(peer.clone()).unwrap());
+			let origin = moq_tokio::origin::spawn();
+			let consumer = origin.consume();
+			let mut routes = consumer.routes();
+			let session = server
+				.accept()
+				.await
+				.unwrap()
+				.with_subscriber(origin)
+				.ok()
+				.await
+				.unwrap();
+			let (route, active) = next_update(&mut routes).await.unwrap();
+			assert!(active);
+			assert_eq!(route.prefix.as_str(), "live");
+			let other = cluster.connect(peer.clone()).unwrap();
+			drop(handle);
+			let received = consumer.request("live", None).await.unwrap();
+			let mut subscription = received.track("video").unwrap().subscribe(None).await.unwrap();
+			let mut group = subscription.recv_group().await.unwrap().unwrap();
+			assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"hello");
+			drop(other);
+			session.closed().await;
+			let (route, active) = next_update(&mut routes).await.unwrap();
+			assert!(!active);
+			assert_eq!(route.prefix.as_str(), "live");
+		}
+	})
+	.await
+	.expect("peer did not forward or withdraw the broadcast");
+	stop(trigger, running).await;
+}

@@ -16,6 +16,8 @@
 //! }
 //! ```
 
+pub mod schedule;
+
 use std::ffi::{OsStr, OsString};
 use std::process::Command;
 

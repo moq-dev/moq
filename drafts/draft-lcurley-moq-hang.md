@@ -61,7 +61,9 @@ informative:
 
 --- abstract
 
-Hang is the media format built on top of moq-lite {{moql}}: a live JSON catalog describing a broadcast's audio, video, text, and data tracks, and a container framing each media payload with its presentation timestamp.
+Hang is a media format built on top of moq-lite {{moql}}.
+A live JSON catalog describes a broadcast's audio, video, text, thumbnail, and data tracks.
+Containers frame audio, video, and text payloads with their presentation timestamps.
 Every gateway shares this format so media ingested over one protocol can be served over another.
 
 --- note_Note_to_Readers
@@ -79,7 +81,7 @@ Every JSON frame is UTF-8 JSON {{!RFC8259}}; a reader MUST refuse any frame in w
 
 - **Catalog**: A live JSON track (`catalog.json`) describing a broadcast's tracks and renditions.
 - **Container**: Per-frame encapsulation pairing a media payload with its timestamp.
-- **Rendition**: One alternative encoding of a video, audio, or text track.
+- **Rendition**: One alternative encoding of video, audio, text, or a thumbnail.
 
 
 # Catalog {#catalog}
@@ -99,6 +101,7 @@ type Catalog = {
   "video": VideoSchema | undefined,
   "audio": AudioSchema | undefined,
   "text": TextSchema | undefined,
+  "thumbnail": ThumbnailSchema | undefined,
   "json": JsonTracks | undefined,
   "binary": BinaryTracks | undefined,
   "sync": TimelineSchema | undefined,
@@ -119,7 +122,7 @@ Dynamic data belongs in separate tracks ({{data}}), keeping catalog updates rare
 
 ## Version {#catalog-version}
 `version` is the oldest draft number of this specification that reads the enclosing object correctly (defaulting to `3` when absent).
-Both the root catalog and every map entry (audio, video, or text rendition, data track, or include) MAY carry `version`.
+Both the root catalog and every map entry (rendition, data track, or include) MAY carry `version`.
 
 - Consumers MUST ignore unknown fields.
 - Consumers MUST refuse any `version` that is not a non-negative integer, and MUST refuse a catalog whose root `version` exceeds the draft they implement (SHOULD prompt to upgrade).
@@ -140,6 +143,7 @@ A track name always refers to the same content. The following fields determine a
 - Video uses `codec`, `description`, `container`, `displayAspectWidth`, `displayAspectHeight`, and `interlaced`.
 - Audio uses `codec`, `description`, `container`, `sampleRate`, and `numberOfChannels`.
 - Text uses `format`, `container`, and `channel`.
+- Thumbnails use `mime`, `width`, and `height`.
 
 Publishers MUST NOT change these fields for an existing track name, and MUST NOT reuse a removed track name with a different identity; identity changes require a new track name (optionally keeping the rendition ID via `track`) or a new broadcast Identity {{moql}}.
 Consumers MAY configure a decoder, demuxer, or cue parser once per track from the catalog.
@@ -150,7 +154,7 @@ All other rendition fields (`codedWidth`, `codedHeight`, `bitrate`, `framerate`,
 A consumer MUST refuse a catalog if any `renditions`, `tracks`, or `include` value is not an object, or if any entry it does not skip for its `version` ({{catalog-version}}) is not an object or has a defined field with the wrong type or out of range (unknown fields never make an entry malformed).
 
 Integer ranges:
-- `codedWidth`, `codedHeight`, `displayAspectWidth`, `displayAspectHeight`, `sampleRate`, `numberOfChannels`, `sync.clock.timescale`: `1..=2^32-1`.
+- `codedWidth`, `codedHeight`, `displayAspectWidth`, `displayAspectHeight`, thumbnail `width` and `height`, `sampleRate`, `numberOfChannels`, `sync.clock.timescale`: `1..=2^32-1`.
 - `display.width`, `display.height`: `0..=2^32-1`.
 - `sync.interval`: `1..=2^53-1`.
 - `bitrate`, `jitter`, `warmup`, `delay`, `sync.clock.wall`: `0..=2^53-1`.
@@ -160,7 +164,7 @@ A `codec` starting with a known prefix below MUST match its parameter syntax (un
 
 - `avc1.` or `avc3.`: exactly 6 hex digits.
 - `hvc1.` or `hev1.`: ISO/IEC 14496-15 fields: optional profile space (`A`-`C`) + decimal profile, up to 32-bit hex compatibility flags, `L`/`H` + decimal level, up to 6 hex constraint bytes (one trailing empty field tolerated).
-- `vp09.`: 3 or 8 two-digit decimal fields.
+- `vp09.`: 3 or 8 two-digit decimal fields. The eighth field, when present, MUST be `00` or `01`.
 - `av01.`: profile `0`–`2`, 2-digit level + tier `M`/`H`, 2-digit bit depth, and optionally all of monochrome, chroma, colour, and range fields.
 - `mp4a.40.`: decimal object type `0`–`255`.
 
@@ -187,7 +191,9 @@ The value is a relative path spelled per {{moql}} (no leading, trailing, or doub
 
 Publishers MUST NOT emit absolute paths or references escaping above the consumer's authorized root; consumers MUST reject any catalog containing one.
 
-An MSF {{moqmsf}} gateway maps the resolved path to absolute `namespace` (and derives a relative `broadcast` on import, treating an absent `namespace` or one matching the catalog path's trailing segments as the catalog broadcast itself).
+An MSF {{moqmsf}} gateway maps the resolved path to an absolute `namespace` and derives a relative `broadcast` on import.
+An absent `namespace`, an exact match, or a namespace ending in the entire nonempty catalog path on segment boundaries names the catalog broadcast.
+The gateway resolves all other namespaces from its connection root, so importing `composition` from `composition/composition` yields `.`.
 A gateway MUST preserve the namespace/track pair or refuse the rendition, never substituting the catalog broadcast for an unrepresentable reference.
 
 Within one Identity {{moql}} of the catalog broadcast, a consumer reads each referenced path from the first broadcast resolved there (keeping catalog and renditions aligned across replacements), or MAY follow that path's announcements, restarting the rendition on each Identity that serves it.
@@ -239,6 +245,7 @@ type VideoSchema = {
 type VideoDecoderConfigExtensions = {
   "displayAspectWidth": number | undefined,
   "displayAspectHeight": number | undefined,
+  "framerate": number | undefined,
   "preference": number | undefined,
   "reorder": number | undefined,
   "color": Color | undefined,
@@ -252,6 +259,7 @@ Each rendition extends {{webcodecs}} `VideoDecoderConfig` with {{common}} and `V
 
 - `display`: target render size in pixels (separate from decoder identity).
 - `displayAspectWidth` / `displayAspectHeight`: whole-picture display aspect ratio (not sample aspect ratio; omitted for square pixels). Both MUST appear together; a lone one MUST be ignored.
+- `framerate`: maximum frames per second, a non-negative number that MAY be fractional. Zero or absence means unknown.
 - `preference`: signed 32-bit integer (default `0`; write only when non-zero). Automatic selection MUST choose among enabled, decodable renditions with the highest `preference` before applying local criteria.
 - `reorder`: maximum decode-to-presentation reorder depth (`0`–`255`, matching H.264 `max_num_reorder_frames` / HEVC `sps_max_num_reorder_pics`; `0` means decode order equals presentation order; omit if unknown). Immutable once declared. Publishers MUST NOT exceed it; consumers authoring decode times derive the `n`-th frame's DTS from the group's `(n - reorder)`-th earliest PTS (with the first `reorder` frames placed before the earliest PTS and after the previous group's last DTS), MUST refuse deeper reordering, and SHOULD refuse values impossible for the codec/level.
 - `color`: decoded pixel signaling (not part of track identity; omit unspecified fields, preferring elementary-stream values over container values):
@@ -383,6 +391,30 @@ Each word has `text`, `start` and `end`, and MAY have a `speaker` and a `confide
 Each entity has string `label` and `value`, a `words` object, and optional `confidence` in the same range.
 An entity's `words.start` and `words.end` are integer word indices, not seconds. Readers MUST refuse a revision with entities unless it is final, words are present, and every entity satisfies `0 <= words.start < words.end <= n`, where `n` is the segment's word count.
 
+## Thumbnails {#thumbnail}
+
+~~~
+type ThumbnailSchema = {
+  "renditions": Map<RenditionId, {
+    "version": number | undefined,
+    "broadcast": string | undefined,
+    "track": string | undefined,
+    "mime": string,
+    "width": number,
+    "height": number,
+  }>,
+}
+~~~
+
+Each rendition names a timed track ({{field-broadcast}}, {{field-track}}) of still images of the broadcast.
+Each group MUST contain exactly one frame holding a complete image of the stated media type (`mime`, e.g., `image/png` or `image/jpeg`) and pixel dimensions, without a container prefix.
+Consumers ignore renditions they cannot decode.
+
+The group starts at the sampling time on the broadcast clock ({{clock}}), advanced by one track tick past the preceding start if necessary.
+For an on-demand track, a publisher advertises a refresh interval {{moql}} and samples the latest available picture when a request becomes due, even when the picture has not changed.
+The first live join requests the first image immediately. Subsequent requests within the interval coalesce.
+A relay can answer with an image already in flight. A consumer needing an image sampled after a particular event MUST check the timestamp.
+
 ## Data Tracks {#data}
 Non-media application tracks are split by payload encoding into `json` (UTF-8 JSON values) and `binary` (opaque bytes):
 
@@ -492,6 +524,8 @@ Rules:
 
 
 # Container {#container}
+These rules apply to container-framed tracks. Thumbnails ({{thumbnail}}) and application data ({{data}}) have their own group and frame layouts.
+
 ~~~
 type Container =
   { "kind": "legacy" } |
@@ -615,6 +649,9 @@ This document has no IANA actions.
 ## moq-hang-04
 {:numbered="false"}
 
+- Defined the range of video `framerate` and the meaning of zero.
+- Added the optional `thumbnail` section for still image renditions ({{thumbnail}}).
+- Restricted the VP9 full-range flag to `00` or `01`.
 - Added optional audio rendition `lang` and grouped MSF audio alternatives by language.
 - An AAC frame's timestamp includes encoder priming: publishers stamp frames earlier by the priming, which an AudioSpecificConfig cannot declare.
 - Added `transport.sentBytes` and `transport.uptime`.
@@ -637,6 +674,7 @@ This document has no IANA actions.
 - Added an optional `track` field to video, audio, text, `json`, and `binary` entries naming the track in its broadcast; the entry's key is its ID and names the track when `track` is absent. A consumer MUST reject a catalog using one ID for both a video and an audio rendition.
 - A `broadcast` reference and an echo `path` are spelled like a path: one with an empty segment or a lone `\` refuses the catalog instead of collapsing.
 - Specified conversion between relative broadcast references and MSF track namespaces without changing track identity.
+- MSF import resolves shorter namespaces from the connection root even when they match the end of the catalog path.
 - Fixed a track's identity for its name ({{identity}}), including `format` and `container` for text renditions. Other fields update in place within their own rules.
 - A malformed audio or video rendition ({{malformed}}) refuses the catalog.
 - Added the `transcript` text format ({{transcript}}).

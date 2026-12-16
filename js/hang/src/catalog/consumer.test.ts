@@ -39,6 +39,7 @@ test("the shared containment check covers every section carrying a broadcast ref
 		["video", "renditions"],
 		["audio", "renditions"],
 		["text", "renditions"],
+		["thumbnail", "renditions"],
 		["json", "tracks"],
 		["binary", "tracks"],
 	]) {

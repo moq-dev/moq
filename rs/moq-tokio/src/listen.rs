@@ -107,7 +107,7 @@ pub struct Config {
 	#[usage(skip)]
 	pub(crate) listen: Option<String>,
 
-	/// Plaintext qmux TCP listener (`--listen-tcp-bind`, no TLS).
+	/// QMux TCP listener (`--listen-tcp-bind`), plaintext unless `--listen-tcp-tls` is set.
 	#[usage(flatten)]
 	#[serde(default)]
 	pub tcp: crate::tcp::Config,

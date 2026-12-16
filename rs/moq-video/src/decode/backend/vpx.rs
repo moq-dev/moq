@@ -276,8 +276,8 @@ impl Backend for Vpx {
 		Ok(())
 	}
 
-	fn receive(&mut self) -> Result<Option<Frame>, Error> {
-		Ok(self.ready.pop_front())
+	fn receive(&mut self) -> Result<Option<super::Picture>, Error> {
+		Ok(self.ready.pop_front().map(Into::into))
 	}
 
 	/// libvpx decodes without delay here, so nothing is ever held back.

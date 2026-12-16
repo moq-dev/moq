@@ -39,7 +39,7 @@ Follow `rs/moq-net/verify/README.md`. Replay on the real stack in `rs/moq-net/te
 
 ## Coverage
 
-Sync commit: `7cab21e65bd3dfd031d76e02a1a2f62df3918faf`, plus the re-armed backfill of a group a draining replaced copy's cache evicts, which needs no step here: no cache evicts a held group (see Not covered). Run `git log 7cab21e65b.. -- rs/moq-net/src/model/resume.rs rs/moq-net/src/model/resume rs/moq-net/src/model/front.rs rs/moq-net/src/model/origin.rs rs/moq-net/src/model/track.rs rs/moq-net/src/model/track rs/moq-net/src/lite/subscriber.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
+Sync commit: `a943b7156746e28f5990b866debc8f760868811c`, plus the re-armed backfill of a group a draining replaced copy's cache evicts, which needs no step here: no cache evicts a held group (see Not covered). Run `git log a943b71567.. -- rs/moq-net/src/model/resume.rs rs/moq-net/src/model/resume rs/moq-net/src/model/front.rs rs/moq-net/src/model/origin.rs rs/moq-net/src/model/track.rs rs/moq-net/src/model/track rs/moq-net/src/lite/subscriber.rs` to see what changed since. Follow Coverage in `rs/moq-net/verify/README.md` after a change to a covered function.
 
 | Code | Model |
 | --- | --- |

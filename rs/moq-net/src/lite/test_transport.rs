@@ -1387,19 +1387,10 @@ impl poll::Session for ScriptedSession {
 			},
 			None => SinkSend::new(self.log.clone()),
 		};
-		let mut count = self.unacked_unis.load(Ordering::Relaxed);
-		send.unacked_fin = loop {
-			let Some(left) = count.checked_sub(1) else {
-				break false;
-			};
-			match self
-				.unacked_unis
-				.compare_exchange_weak(count, left, Ordering::Relaxed, Ordering::Relaxed)
-			{
-				Ok(_) => break true,
-				Err(actual) => count = actual,
-			}
-		};
+		send.unacked_fin = self
+			.unacked_unis
+			.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| count.checked_sub(1))
+			.is_ok();
 		Poll::Ready(Ok(send.opened(options)))
 	}
 

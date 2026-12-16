@@ -19,5 +19,5 @@ try {
 }
 ```
 
-See the [guide](https://moq.dev/lib/js/clock) for origins, interval behavior,
+See the [guide](https://doc.moq.dev/lib/js/clock) for origins, interval behavior,
 and the distinction between elapsed time and wall time.

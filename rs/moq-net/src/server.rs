@@ -752,7 +752,7 @@ impl Peer {
 			path: setup.path.clone(),
 			role: setup.role,
 			// Lite-07 declares a Node ID where older versions declare a Hop ID.
-			origin: setup.hop.or(setup.node.and_then(|node| crate::route::hop(node.relay))),
+			origin: setup.hop.or(setup.node.map(|node| crate::Hop::from(node.relay))),
 			token: setup.token.clone(),
 			implementation: setup.implementation.clone(),
 		}
@@ -855,7 +855,7 @@ impl PausedIetf {
 			session,
 			version.into(),
 			None,
-			crate::driver::Protocol::Ietf(protocol),
+			crate::driver::Protocol::Ietf(Box::new(protocol)),
 			crate::session::Handles {
 				peer_node,
 				stats: server.stats.clone(),

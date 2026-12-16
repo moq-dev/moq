@@ -6,6 +6,7 @@ import { AuthSession } from "../auth_session.ts";
 import { type Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "../broadcast.ts";
 import { WireRoute } from "../hop.ts";
 import * as Identity from "../identity.ts";
+import { mint } from "../mint.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { closeUnwanted } from "../util/announce.ts";
@@ -86,7 +87,7 @@ class FakeSession {
 	}
 
 	routes(scope: Path.Valid = Path.empty(), options?: Announce.RouteOptions): Announce.Routes {
-		const stream = new Announce.Producer();
+		const stream = new Announce.Producer(options);
 		this.requests.push({
 			scope,
 			hidden: options?.hidden,
@@ -207,6 +208,33 @@ test("the origin holds each identity's claim at a prefix", async () => {
 
 	unpinned.close();
 	pinned.close();
+	watch.close();
+	session.die();
+	origin.close();
+});
+
+test.each([
+	["same text", "pool/a", mint("x"), "pool/a", Identity.parse("x")],
+	["embedded NUL", "pool/a", Identity.parse("b\0x"), "pool/a\0b", Identity.parse("x")],
+] as const)("a claim survives withdrawal of a distinct claim with %s", async (_, first, a, second, b) => {
+	const origin = new OriginProducer();
+	const session = new FakeSession();
+	forwardAnnounced(session.session, origin);
+	const watch = origin.routes(Path.from("pool"));
+	await settle();
+	const stream = session.stream("pool");
+	const route = { ...WireRoute.default, identity: a, claimed: true };
+	start(stream, first, route);
+	start(stream, second, { ...route, identity: b });
+	stream.synced();
+	await settle();
+	stream.append({ prefix: Path.from(first), kind: "end", route });
+	await settle();
+	const request = origin.request(Path.from(second), { identity: b });
+	await settle();
+	expect(request.active.peek()?.identity).toBe(b);
+	expect(session.pins).toEqual([b]);
+	request.close();
 	watch.close();
 	session.die();
 	origin.close();
@@ -366,6 +394,9 @@ test("a follower is a watch on its path", async () => {
 	expect(request.active.peek()).toBeUndefined();
 
 	start(session.stream("room/alice"), "room/alice");
+	await settle();
+	expect(request.active.peek()).toBeUndefined();
+	session.stream("room/alice").synced();
 	await settle();
 	expect(request.active.peek()).toBeDefined();
 
@@ -586,6 +617,7 @@ test("a discovery failure under a live session retracts what it fed and answers 
 	const watched = origin.follow(path);
 	await settle();
 	start(session.stream("room"), "room");
+	session.stream("room").synced();
 	await settle();
 	expect(wireOf(origin).routes(path)).toBe(true);
 	expect(watched.active.peek()).toBeDefined();
@@ -724,9 +756,13 @@ test("a scoped session filters discovered routes and requests under its root", a
 	const denied = origin.request(Path.from("tenant/room/bob/video"));
 	await settle();
 	expect(events).toEqual(["start tenant/room/alice/chat", "start tenant/room/bob/chat"]);
+	expect(session.consumes(Path.from("room/bob/chat"))).toBe(0);
+	session.stream("room/bob/chat").synced();
+	await settle();
 	expect(session.consumes(Path.from("room/bob/chat"))).toBe(1);
 	expect(session.consumes(Path.from("room/bob/video"))).toBe(0);
 
+	session.stream("room/alice/chat").synced();
 	const routed = origin.request(Path.from("tenant/room/alice/chat"));
 	await settle();
 	expect(session.consumes(Path.from("room/alice/chat"))).toBe(1);

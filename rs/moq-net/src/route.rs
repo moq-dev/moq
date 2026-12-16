@@ -19,12 +19,6 @@ pub(crate) fn close(err: Error) -> crate::stats::RouteClose {
 	}
 }
 
-/// The lite-06 hop a relay travels as, so a relay translating a claim for a lite-06
-/// peer recognizes it coming back.
-pub(crate) fn hop(relay: Id) -> Option<crate::Hop> {
-	std::num::NonZeroU64::new(relay).map(crate::Hop::from)
-}
-
 /// A region one of two sets of regions holds and the other lacks: only what lies at, above, or
 /// beneath it can read otherwise under one than under the other.
 pub(crate) struct Moved {
@@ -55,13 +49,15 @@ impl Moved {
 			.collect()
 	}
 
-	/// Where `before` and `after`, each relative to `root`, disagree.
-	pub(crate) fn scopes(root: &crate::Path, before: &crate::Prefixes, after: &crate::Prefixes) -> Vec<Self> {
+	/// Only changed members can overlap another changed member on the opposite side:
+	/// a member common to both reduced sets is disjoint from every difference.
+	#[cfg(feature = "async")]
+	pub(crate) fn scopes(root: &crate::Path, delta: &crate::auth::Delta) -> Vec<Self> {
 		let absolute = |prefix: &crate::Prefix| {
 			let path = crate::Path::new(prefix.as_str()).ok()?;
 			root.join(&path).ok()
 		};
-		let moved = |prefix: &crate::Prefix, other: &crate::Prefixes| {
+		let moved = |prefix: &crate::Prefix, other: &std::collections::BTreeSet<crate::Prefix>| {
 			// The deepest path a peer could name along it, which claims above it lie at or above.
 			let (at, whole) = match absolute(prefix) {
 				Some(path) => (path, true),
@@ -79,14 +75,20 @@ impl Moved {
 			Self {
 				at,
 				whole,
-				covered: other.matches(prefix.as_str()),
+				covered: other
+					.range(..=prefix)
+					.next_back()
+					.is_some_and(|p| p.matches(prefix.as_str())),
 				// One too deep for a path holds nothing a peer could name.
-				kept: beneath(other, prefix).filter_map(absolute).collect(),
+				kept: other
+					.range(prefix..)
+					.take_while(|p| prefix.matches(p.as_str()))
+					.filter_map(absolute)
+					.collect(),
 			}
 		};
-		let (gone, came) = crate::auth::differing(before, after);
-		(gone.into_iter().map(|prefix| moved(prefix, after)))
-			.chain(came.into_iter().map(|prefix| moved(prefix, before)))
+		(delta.gone.iter().map(|prefix| moved(prefix, &delta.came)))
+			.chain(delta.came.iter().map(|prefix| moved(prefix, &delta.gone)))
 			.collect()
 	}
 
@@ -135,15 +137,5 @@ fn outside<'a, V>(
 				return Some((path, value));
 			}
 		}
-	})
-}
-
-/// The members of `prefixes` strictly beneath `prefix`, which sort right after it.
-fn beneath<'a>(prefixes: &'a crate::Prefixes, prefix: &'a crate::Prefix) -> impl Iterator<Item = &'a crate::Prefix> {
-	let members = prefixes.iter().as_slice();
-	let at = members.partition_point(|member| member <= prefix);
-	members[at..].iter().take_while(move |member| {
-		let mut parts = kixel_net::path::parts(member.as_str());
-		kixel_net::path::parts(prefix.as_str()).all(|part| parts.next() == Some(part))
 	})
 }

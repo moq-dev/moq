@@ -340,7 +340,7 @@ fn grow_tx(tx: &mut Tx, config: &Config, metrics: &Counters) -> bool {
 }
 
 /// The registered provided-buffer ring: kernel-shared memory we own.
-struct BufRing {
+pub(crate) struct BufRing {
 	/// The buffer group id the ring is registered under.
 	bgid: u16,
 	ptr: NonNull<types::BufRingEntry>,
@@ -351,6 +351,7 @@ struct BufRing {
 
 impl BufRing {
 	fn new(entries: u16, bgid: u16) -> Self {
+		debug_assert!(entries.is_power_of_two());
 		let layout = Layout::from_size_align(entries as usize * std::mem::size_of::<types::BufRingEntry>(), 4096)
 			.expect("buffer ring layout");
 		// SAFETY: layout is non-zero.
@@ -365,9 +366,13 @@ impl BufRing {
 		}
 	}
 
+	fn index(&self) -> usize {
+		usize::from(self.tail & self.mask)
+	}
+
 	/// Stage one buffer for the kernel; call [`publish`](Self::publish) after.
 	fn add(&mut self, bid: u16, addr: *mut u8, len: usize) {
-		let index = (self.tail & self.mask) as usize;
+		let index = self.index();
 		// SAFETY: index is masked into the allocation.
 		let entry = unsafe { &mut *self.ptr.as_ptr().add(index) };
 		entry.set_addr(addr as u64);
@@ -532,7 +537,9 @@ impl SockShared {
 		tx.free.push(id);
 		self.metrics.tx_pool_in_use_bytes.sub(self.config.tx_buffer_len as u64);
 		tx.stalled = false;
-		tx.waiters.wake();
+		let mut waiters = tx.waiters.take();
+		drop(tx);
+		waiters.wake();
 	}
 
 	fn stage_tx(&self, id: u16) {
@@ -548,14 +555,18 @@ impl SockShared {
 			tx.free.push(id);
 			self.metrics.tx_pool_in_use_bytes.sub(self.config.tx_buffer_len as u64);
 			tx.stalled = false;
-			tx.waiters.wake();
+			let mut waiters = tx.waiters.take();
+			drop(tx);
+			waiters.wake();
 		}
 	}
 
 	fn fail_rx(&self, code: i32) {
 		let mut rx = self.rx.borrow_mut();
 		rx.error.get_or_insert(code);
-		rx.waiters.wake();
+		let mut waiters = rx.waiters.take();
+		drop(rx);
+		waiters.wake();
 	}
 
 	/// A send to `to` found no route, which says nothing about the socket, so
@@ -572,13 +583,17 @@ impl SockShared {
 		if !reports.iter().any(|(addr, _)| *addr == to) {
 			reports.push((to, code));
 		}
-		rx.waiters.wake();
+		let mut waiters = rx.waiters.take();
+		drop(rx);
+		waiters.wake();
 	}
 
 	fn fail_tx(&self, code: i32) {
 		let mut tx = self.tx.borrow_mut();
 		tx.error.get_or_insert(code);
-		tx.waiters.wake();
+		let mut waiters = tx.waiters.take();
+		drop(tx);
+		waiters.wake();
 	}
 
 	/// `op` is lost, which QUIC recovers like any other loss: log it, at most once an interval,
@@ -629,14 +644,20 @@ impl Drop for SockShared {
 		// Every op referencing our buffers has completed (ops own an `Rc` of
 		// us), so the kernel is done; give the buffer group id back once it
 		// has let go of the ring.
-		if let Some(ring) = &self.rx.get_mut().ring
+		if let Some(ring) = self.rx.get_mut().ring.take()
 			&& let Some(shared) = self.owner.upgrade()
 		{
 			let unregistered = shared.ring.borrow().submitter().unregister_buf_ring(ring.bgid);
 			match unregistered {
 				Ok(()) => shared.bgids.borrow_mut().give(ring.bgid),
-				// Still registered, so the id stays out of circulation.
-				Err(err) => tracing::warn!(%err, bgid = ring.bgid, "failed to unregister a buffer ring"),
+				Err(err) => {
+					// Registration may survive the socket. Keep both the allocation
+					// and its id until the IoUring itself has been destroyed.
+					// Fail the worker as for a failed cancel: continuing to open
+					// sockets could strand another allocation and id each time.
+					shared.bgids.borrow_mut().retired.push(ring);
+					shared.fail(err);
+				}
 			}
 		}
 	}
@@ -746,7 +767,7 @@ impl Socket {
 			let mut ring = BufRing::new(rx_cap, bgid);
 			// SAFETY: the ring allocation lives in `SockShared`, which the
 			// armed receive's `Op` keeps alive until its terminal CQE, and is
-			// unregistered before it drops.
+			// retained until unregistration or destruction of the IoUring.
 			let registered = unsafe {
 				shared
 					.ring
@@ -770,6 +791,7 @@ impl Socket {
 			None
 		};
 
+		// SAFETY: zero integers and null pointers are valid in the C header.
 		let mut hdr: Box<libc::msghdr> = Box::new(unsafe { std::mem::zeroed() });
 		hdr.msg_namelen = NAME_LEN as libc::socklen_t;
 		hdr.msg_controllen = CONTROL_LEN;
@@ -846,9 +868,8 @@ impl Socket {
 		let mut rx = self.shared.rx.borrow_mut();
 		if let Some(queued) = rx.queue.pop_front() {
 			let buf = &rx.bufs[queued.bid as usize];
-			// SAFETY: `start..start + len` is in bounds; the allocation is
-			// stable and the range is exclusively this packet's (see Packet).
-			let ptr = unsafe { NonNull::new_unchecked(buf.data.as_ptr().cast_mut().add(queued.start)) };
+			let payload = &buf.data[queued.start..][..queued.len];
+			let ptr = NonNull::from(payload).cast();
 			return Poll::Ready(Ok(Packet {
 				sock: self.shared.clone(),
 				bid: queued.bid,
@@ -867,6 +888,7 @@ impl Socket {
 		if self.shared.worker_gone() {
 			return Poll::Ready(Err(Shared::gone_error()));
 		}
+		self.shared.owner.on_stop(waiter);
 		waiter.register(&mut rx.waiters);
 		Poll::Pending
 	}
@@ -925,6 +947,7 @@ impl Socket {
 			tx.stalled = true;
 			self.shared.metrics.tx_stalls.add(1);
 		}
+		self.shared.owner.on_stop(waiter);
 		waiter.register(&mut tx.waiters);
 		Poll::Pending
 	}
@@ -1071,7 +1094,7 @@ impl TxBuf {
 			));
 		}
 		let shared = match self.sock.owner.upgrade() {
-			Some(shared) if !shared.stopped.get() => shared,
+			Some(shared) if !shared.stopped() => shared,
 			_ => return Err(Shared::gone_error()),
 		};
 
@@ -1104,12 +1127,10 @@ impl TxBuf {
 			if slot.headers.len() < staged {
 				slot.headers.resize_with(staged, SendHdr::zeroed);
 			}
-			// SAFETY: the slot is checked out, so it cannot be sent from again
+			// The slot is checked out, so it cannot be sent from again
 			// (and its payload and headers cannot change) until every send
 			// below completes and returns it to the free list.
-			(slot.data.as_mut_ptr(), unsafe {
-				NonNull::new_unchecked(slot.headers.as_mut_ptr())
-			})
+			(slot.data.as_mut_ptr(), NonNull::new(slot.headers.as_mut_ptr()).unwrap())
 		};
 		let staging = Staging {
 			sock: sock.clone(),
@@ -1376,7 +1397,9 @@ fn send_one(
 		.build()
 		.user_data(key);
 	if let Err(err) = shared.push(&entry) {
-		shared.ops.borrow_mut().remove(key as usize);
+		// Dropping the send can wake a new submitter inline.
+		let op = shared.ops.borrow_mut().remove(key as usize);
+		drop(op);
 		return Err(err);
 	}
 	staging.sock.metrics.tx_sends.add(1);
@@ -1385,7 +1408,7 @@ fn send_one(
 
 /// Arm (or re-arm) the socket's receive. Failure is recorded on the socket.
 pub(crate) fn arm_recv(shared: &Rc<Shared>, sock: &Rc<SockShared>) {
-	if sock.closed.get() || shared.stopped.get() {
+	if sock.closed.get() || shared.stopped() {
 		return;
 	}
 	let mut rx = sock.rx.borrow_mut();
@@ -1533,7 +1556,9 @@ pub(crate) fn on_recv(
 			}
 			buf.outstanding += 1;
 			rx.queue.push_back(queued);
-			rx.waiters.wake();
+			let mut waiters = rx.waiters.take();
+			drop(rx);
+			waiters.wake();
 		}
 		// A dropped (truncated/malformed) receive: UDP loss semantics. The
 		// buffer space it consumed still has to recycle.
@@ -1711,7 +1736,7 @@ const LOST_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60
 /// buffer `op` still holds. Runs before `op` drops, so the slot stays leased.
 fn resend_unsegmented(op: &SendOp, base: NonNull<u8>, one: &SendOne) -> io::Result<()> {
 	let shared = match op.sock.owner.upgrade() {
-		Some(shared) if !shared.stopped.get() => shared,
+		Some(shared) if !shared.stopped() => shared,
 		_ => return Err(Shared::gone_error()),
 	};
 	let segment = usize::from(one.segment.expect("only a GSO send is resent"));
@@ -1722,9 +1747,9 @@ fn resend_unsegmented(op: &SendOp, base: NonNull<u8>, one: &SendOne) -> io::Resu
 		if headers.len() < segments {
 			headers.resize_with(segments, SendHdr::zeroed);
 		}
-		// SAFETY: the kernel completed the train's only `sendmsg`, so nothing
+		// The kernel completed the train's only `sendmsg`, so nothing
 		// points at these headers until the sends below stage them.
-		unsafe { NonNull::new_unchecked(headers.as_mut_ptr()) }
+		NonNull::new(headers.as_mut_ptr()).unwrap()
 	};
 	let staging = Staging {
 		sock: op.sock.clone(),

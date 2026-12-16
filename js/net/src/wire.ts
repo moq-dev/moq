@@ -24,8 +24,23 @@ import { checkName } from "./util/utf8.ts";
 /** A routed recovery can skip a prefix already read from a known plain track. */
 export interface FetchOptions extends track.FetchGroupOptions {
 	frameStart?: number;
+	/** Keep judging the group's Max Age through transport acknowledgement, until this aborts. */
+	drain?: AbortSignal;
 	/** Continue a delivery already held by this reader despite an untyped drop. */
 	recovering?: boolean;
+}
+
+/** What a publisher can prove about a FETCH without starting a live subscription. */
+export interface FetchState {
+	isLive: boolean;
+	finalKey?: bigint;
+	latestKey?: bigint;
+	/** Largest actual object in wire units, only when the copy proves its ID. */
+	largest?: { group: bigint; object: bigint };
+	/** A feed may report a group before its objects arrive. */
+	reported?: track.Position;
+	skippedBelow(key: bigint): bigint;
+	group(key: bigint): import("./group.ts").Producer | undefined;
 }
 
 /** The protocol-facing operations behind a broadcast handle. */
@@ -101,7 +116,7 @@ export interface OriginProducer {
 	 * Hold the origin's announcement streams overlapping `prefix` unsynced until
 	 * the returned dispose: a session holds one while its peer's initial set is in flight.
 	 */
-	snapshot(prefix: Path.Valid): Dispose;
+	snapshot(prefix: Path.Valid, kind?: "session" | "offline"): Dispose;
 	readonly requests: Getter<ReadonlyMap<Path.Valid, RequestSlot>>;
 	changed(): GetPromise<unknown>;
 	/** Whether sessions should answer the request with a blind subscription right now. */
@@ -173,7 +188,7 @@ export interface Advertised {
 	readonly exact?: boolean;
 	/** The only paths it serves, when its handle is limited to exact paths; unset for all it covers. */
 	readonly only?: Exactly;
-	/** The absolute path it is filed at, when it serves only that one; see `RouteEntry.alone` in origin.ts. */
+	/** The absolute path it is filed at, when it serves only that one; see `Filing.alone` in ranking.ts. */
 	readonly alone?: Path.Valid;
 	/** Its place, newest first, among the claims filed with it; unset when that is its place in its row. */
 	readonly order?: number;

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <future>
 #include <memory>
 #include <vector>
 
@@ -33,3 +34,4 @@ inline std::shared_ptr<moq::MediaTrackConsumer> media;
 inline std::vector<uint8_t> opus_init;
 inline std::vector<uint8_t> packet;
 inline std::vector<uint8_t> rgba;
+inline std::future<void> viewer_done;

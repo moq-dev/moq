@@ -1088,6 +1088,8 @@ enum Joined<G> {
 	Group {
 		end: Location,
 		cache: track::Consumer,
+		/// Keep the advertised head readable even if the producer drops before PUBLISH_DONE.
+		head: Option<group::Consumer>,
 		/// The subscription's namespace, which the fetch is held to the grant on.
 		namespace: crate::Path,
 		/// The subscription's ranking, which the fetch joins.
@@ -1474,26 +1476,25 @@ impl SubscribeRequest {
 	///
 	/// The end is exclusive, and End Object 0 reads the whole group, which is that prefix
 	/// when `largest` is the last Object ID a group can hold.
-	fn save_join(
-		&self,
-		filter: Filter,
-		largest: Option<Location>,
-		cache: &track::Consumer,
-		ranking: &Ranking<GroupOf<Transport>>,
-	) {
+	fn save_join(&self, filter: Filter, largest: Option<Location>, serve: &TrackServe) {
 		let Some(join) = &self.join else {
 			return;
 		};
 		let joined = match (filter, largest) {
-			(Filter::NextObject, Some(largest)) => Joined::Group {
-				end: Location {
-					group: largest.group,
-					object: largest.object.checked_add(1).unwrap_or(0),
-				},
-				cache: cache.clone(),
-				namespace: self.msg.track_namespace.clone(),
-				ranking: ranking.clone(),
-			},
+			(Filter::NextObject, Some(largest)) => {
+				// A lookup by name can resolve to nothing once the producer drops.
+				let cache = serve.track.serving_copy();
+				Joined::Group {
+					end: Location {
+						group: largest.group,
+						object: largest.object.checked_add(1).unwrap_or(0),
+					},
+					head: cache.peek_group(largest.group),
+					cache,
+					namespace: self.msg.track_namespace.clone(),
+					ranking: serve.ranking.clone(),
+				}
+			}
 			(Filter::NextObject, None) => Joined::Empty,
 			_ => Joined::Unsupported,
 		};
@@ -1729,7 +1730,7 @@ impl Serving {
 						if resuming {
 							serve.opened = request.acked.clone().expect("acked before serving");
 							Publisher::buffer_request_ok(&mut stream.writer, edge.largest)?;
-							request.save_join(self.filter, edge.largest, &cache, &serve.ranking);
+							request.save_join(self.filter, edge.largest, &serve);
 							resolved.step = ResolvedStep::Resumed { track: serve, cache };
 						} else {
 							resolved.step = ResolvedStep::Properties {
@@ -1757,7 +1758,7 @@ impl Serving {
 								Ok(properties) => properties,
 								Err(err) => return Poll::Ready(Ok(Subscribed::Refused(err.to_string(), err, None))),
 							};
-						request.save_join(self.filter, edge.largest, &cache, &serve.ranking);
+						request.save_join(self.filter, edge.largest, &serve);
 
 						// The fill (when one was requested) runs alongside on its own fetch stream;
 						// its failures reset that stream and never touch the subscription. Every
@@ -4501,6 +4502,7 @@ impl Joining {
 				cache,
 				namespace,
 				ranking,
+				..
 			})) => return Poll::Ready(Ok(Ok((end, cache, namespace, ranking)))),
 			Ok(None) => match publisher.version {
 				Version::Draft18 => JoinRefusal::InvalidJoiningRequestId,
@@ -5250,6 +5252,14 @@ impl FetchOpen {
 					if let Err(err) = res {
 						return Poll::Ready(Ok(FetchEnd::Abort(admitted, err)));
 					}
+					// FETCH_OK is out and the response owns its group. A resume may
+					// already have saved a different head under this request ID.
+					if let Some(id) = admitted.subscription
+						&& let Some(Some(Joined::Group { end, head, .. })) = self.publisher.joins.lock().get_mut(&id)
+						&& end.group == start.group
+					{
+						*head = None;
+					}
 					let respond = FetchRespond::new(&self.publisher, &admitted, start, self.request_id, write);
 					self.state = FetchState::Respond {
 						admitted,
@@ -5700,13 +5710,20 @@ enum NamespaceWork {
 	Sync(crate::Path),
 }
 
+/// The grant and routes used to compute NAMESPACE_COUNT before flushing REQUEST_OK.
+struct CountedNamespaces {
+	permit: crate::auth::Permit,
+	epoch: u64,
+	routes: Vec<crate::announce::Announce>,
+}
+
 /// Forward origin (un)announces to the peer until the loop ends, leaving a token still being
 /// verified in the [`Namespaces`] it runs over: [`NamespaceLoop`]'s body.
 struct ForwardNamespaces {
 	announced: crate::origin::Routes,
 	prefix: crate::Path,
 	/// The routes counted before the loop started, applied ahead of any change.
-	initial: Vec<crate::announce::Announce>,
+	initial: Option<CountedNamespaces>,
 	finished: bool,
 	/// Registered on the first poll, as the loop starts.
 	withdrawing: Option<crate::session::Withdrawing>,
@@ -5733,6 +5750,11 @@ enum ForwardState {
 	Start,
 	/// Waiting on the peer's SETUP, which says which extensions an advertisement carries.
 	Setup,
+	/// Keep at most one counted name buffered so a stalled write can recheck its grant.
+	Counted {
+		routes: std::vec::IntoIter<crate::announce::Announce>,
+		pending: Option<crate::Path>,
+	},
 	/// Streaming updates (origin route (un)announces), until the peer closes its side.
 	Run,
 	/// The origin is gone and everything is withdrawn: finish the stream and wait for
@@ -5750,7 +5772,7 @@ impl ForwardNamespaces {
 		publisher: &Publisher,
 		announced: crate::origin::Routes,
 		prefix: crate::Path,
-		initial: Vec<crate::announce::Announce>,
+		initial: Option<CountedNamespaces>,
 	) -> Self {
 		Self {
 			announced,
@@ -5782,12 +5804,38 @@ impl ForwardNamespaces {
 				}
 				ForwardState::Setup => {
 					ready!(publisher.peer_setup.poll_get(waiter));
-					(ns.permit, ns.epoch) = publisher.permit_now(ns.gate.as_ref());
-					self.work = std::mem::take(&mut self.initial)
-						.into_iter()
-						.map(|update| NamespaceWork::Apply(update, true))
-						.collect();
-					self.state = ForwardState::Run;
+					if let Some(initial) = self.initial.take() {
+						// A wider grant is a live update after the counted batch. Keep its old
+						// epoch so poll_event reconciles even the routes we skipped.
+						ns.permit = initial.permit;
+						ns.epoch = initial.epoch;
+						self.state = ForwardState::Counted {
+							routes: initial.routes.into_iter(),
+							pending: None,
+						};
+					} else {
+						(ns.permit, ns.epoch) = publisher.permit_now(ns.gate.as_ref());
+						self.state = ForwardState::Run;
+					}
+				}
+				ForwardState::Counted { routes, pending } => {
+					if let Some(path) = pending {
+						// Skipping a revoked name would leave the peer waiting for the advertised count.
+						if !publisher.permit_now(ns.gate.as_ref()).0.matches(path.as_str()) {
+							return Poll::Ready(Err(Error::Stream(StreamError::Unauthorized)));
+						}
+						ready!(ns.target.stream().expect("inline count").writer.poll_flush(waiter))?;
+						*pending = None;
+					}
+					let Some(update) = routes.next() else {
+						self.state = ForwardState::Run;
+						continue;
+					};
+					let path = self.prefix.rejoin(&update.prefix);
+					publisher.apply_update(ns, &self.prefix, update, true)?;
+					if !ns.target.stream().expect("inline count").writer.is_flushed() {
+						*pending = Some(path);
+					}
 				}
 				ForwardState::Run => {
 					if let Some(res) = ready!(self.poll_run(waiter, publisher, ns))? {
@@ -6070,7 +6118,7 @@ impl NamespaceLoop {
 		announced: crate::origin::Routes,
 		prefix: crate::Path,
 		ns: Namespaces,
-		initial: Vec<crate::announce::Announce>,
+		initial: Option<CountedNamespaces>,
 	) -> Self {
 		Self {
 			ns,
@@ -6132,7 +6180,7 @@ impl PublishNamespaces {
 			.discovery(!hidden || self.publisher.origin.includes_hidden());
 
 		let ns = Namespaces::new(peer, Target::Requests);
-		let run = NamespaceLoop::new(&self.publisher, origin.routes(), crate::Path::empty(), ns, Vec::new());
+		let run = NamespaceLoop::new(&self.publisher, origin.routes(), crate::Path::empty(), ns, None);
 		self.run.insert(run).poll(waiter, &self.publisher)
 	}
 }
@@ -6175,7 +6223,7 @@ struct Acknowledged {
 	peer: cluster::Peer,
 	hidden: bool,
 	announced: crate::origin::Routes,
-	initial: Vec<crate::announce::Announce>,
+	initial: Option<CountedNamespaces>,
 }
 
 enum NamespaceServeState {
@@ -6190,7 +6238,7 @@ enum NamespaceServeState {
 		hidden: bool,
 		// Boxed: the routes cursor dwarfs every other state.
 		announced: Box<crate::origin::Routes>,
-		initial: Vec<crate::announce::Announce>,
+		initial: Option<CountedNamespaces>,
 		/// Taken once buffered.
 		ok: Option<ietf::RequestOk>,
 	},
@@ -6261,9 +6309,9 @@ impl NamespaceOpen {
 	/// MoQ Active Count: take what is advertised now, so the OK can say how many NAMESPACE
 	/// messages carry it. They go out first, ahead of any change.
 	fn count(&mut self, peer: cluster::Peer, hidden: bool, mut announced: crate::origin::Routes) {
-		let (permit, _) = self.publisher.permit_now(Some(&self.gate));
-		let initial = Publisher::snapshot(&mut announced);
-		let count = initial
+		let (permit, epoch) = self.publisher.permit_now(Some(&self.gate));
+		let routes = Publisher::snapshot(&mut announced);
+		let count = routes
 			.iter()
 			.filter(|update| permit.matches(self.prefix.rejoin(&update.prefix).as_str()))
 			.filter(|update| self.publisher.select(&update.route, &peer).wanted())
@@ -6272,7 +6320,7 @@ impl NamespaceOpen {
 			peer,
 			hidden,
 			announced: Box::new(announced),
-			initial,
+			initial: Some(CountedNamespaces { permit, epoch, routes }),
 			ok: Some(ietf::RequestOk {
 				largest: None,
 				active: Some(count as u64),
@@ -6342,7 +6390,7 @@ impl NamespaceOpen {
 								peer,
 								hidden,
 								announced: Box::new(announced),
-								initial: Vec::new(),
+								initial: None,
 								ok: Some(ietf::RequestOk {
 									largest: None,
 									active: None,
@@ -7897,12 +7945,6 @@ impl GroupServe {
 	/// Fill in the header flags and the read slice from the group's relay state.
 	fn describe(&mut self, wire: Option<group::Wire>) -> Result<(), Error> {
 		let relayed = wire.is_some();
-		// Deriving moq-timestamp IDs from a moq-lite or local copy needs the group from frame 0:
-		// an offset copy (`first_frame > 0`) would miss a run of tied timestamps before it that
-		// pushed the IDs higher.
-		if !relayed && self.timed && self.group.first_frame() > 0 {
-			return Err(Error::Stream(StreamError::NotSupported));
-		}
 		// A moq-transport publisher's objects carry its own Prior Group ID Gap, which passes
 		// through untouched, and only frame 0 names ours.
 		if wire.is_some() || self.slice.skip > 0 {
@@ -8023,6 +8065,12 @@ impl GroupServe {
 						return Poll::Ready(Err(Error::Stream(StreamError::Cancel)));
 					}
 					let wire = match ready!(self.group.poll_wire(waiter)) {
+						// Earlier ties can lift every subsequent Object ID. Recover before slicing,
+						// then describe the replacement once its own relay state settles.
+						Ok(None) if self.timed && self.group.first_frame() > 0 => {
+							ready!(self.group.poll_head(waiter))?;
+							continue;
+						}
 						Ok(wire) => wire,
 						Err(err) => {
 							self.state = GroupState::Done;

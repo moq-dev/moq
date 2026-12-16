@@ -134,13 +134,13 @@ async fn an_include_does_not_hide_the_parents_first_variants() {
 		id: "rung/a".into(),
 		token: child_url.to_string(),
 	};
-	assert!(
+	assert!(matches!(
 		broadcaster
 			.include(&at, crate::export::Kind::Video, "same")
 			.await
-			.unwrap()
-			.is_some()
-	);
+			.unwrap(),
+		crate::export::include::Lookup::Found(_)
+	));
 	let mut pending = Box::pin(request(&server, "/room/live/master.m3u8"));
 	assert!(futures::poll!(pending.as_mut()).is_pending());
 	frames(&parent.video, 0);
@@ -345,11 +345,13 @@ async fn idle_release_keeps_an_ended_playlists_inherited_segments() {
 		id: "rung/a".into(),
 		token: child_url.to_string(),
 	};
-	let rendition = broadcaster
+	let crate::export::include::Lookup::Found(rendition) = broadcaster
 		.include(&at, crate::export::Kind::Video, "same")
 		.await
 		.unwrap()
-		.unwrap();
+	else {
+		panic!("expected include rendition to be found");
+	};
 	assert!(rendition.pinned());
 }
 
@@ -399,13 +401,13 @@ async fn an_include_answers_the_master_when_no_own_rendition_is_listable() {
 		id: "rung/a".into(),
 		token: child_url.to_string(),
 	};
-	assert!(
+	assert!(matches!(
 		broadcaster
 			.include(&at, crate::export::Kind::Video, "same")
 			.await
-			.unwrap()
-			.is_some()
-	);
+			.unwrap(),
+		crate::export::include::Lookup::Found(_)
+	));
 	// Disabled own renditions can't be listed, so the master needn't wait out its timeout.
 	let start = kio::clock::now();
 	let (status, body) = request(&server, "/room/live/master.m3u8").await;
@@ -549,14 +551,35 @@ async fn a_late_identity_replaces_an_include_entry() {
 	master(&server, &old_uri, true).await;
 	assert!(!old.video.demand().wanted());
 	let new = publish(&origin, "room/ladder", &second, &catalog());
-	let listed = master(&server, &format!("include/rung%2Fa/video/same/@{second_url}"), true).await;
+	let new_uri = format!("include/rung%2Fa/video/same/@{second_url}");
+	let listed = master(&server, &new_uri, true).await;
 	assert!(!listed.contains(&old_uri));
 	assert!(!new.video.demand().wanted());
 	assert_eq!(
-		request(&server, &format!("/room/live/@{root_url}/{old_uri}/media.m3u8"))
-			.await
-			.0,
-		StatusCode::NOT_FOUND
+		request(&server, &format!("/room/live/@{root_url}/{old_uri}/media.m3u8")).await,
+		(StatusCode::NOT_FOUND, "publisher identity not live".into())
+	);
+	assert_eq!(
+		request(
+			&server,
+			&format!("/room/live/@{root_url}/include/rung%2Fa/video/missing/@{second_url}/media.m3u8")
+		)
+		.await,
+		(StatusCode::NOT_FOUND, "unknown rendition".into())
+	);
+	assert_eq!(
+		request(
+			&server,
+			&format!("/room/live/@{root_url}/include/missing/video/same/@{second_url}/media.m3u8")
+		)
+		.await,
+		(StatusCode::NOT_FOUND, "unknown rendition".into())
+	);
+	drop((old, new));
+	master(&server, "include/", false).await;
+	assert_eq!(
+		request(&server, &format!("/room/live/@{root_url}/{new_uri}/media.m3u8")).await,
+		(StatusCode::NOT_FOUND, "publisher identity not live".into())
 	);
 }
 
@@ -580,6 +603,15 @@ async fn includes_take_the_roots_grid_and_denied_ones_are_not_advertised() {
 	let prefixes = moq_net::Prefixes::from("room/live".parse::<moq_net::Prefix>().unwrap());
 	let denied = Server::new(origin.consume().scope("", &prefixes).unwrap(), Default::default());
 	master(&denied, "include/", false).await;
+	for (viewer, expected) in [(&server, vec![&child, &root]), (&denied, vec![&root])] {
+		let broadcaster = viewer.broadcaster("room/live").await.unwrap();
+		let (_, sources) = broadcaster.master_playlist_with_sources(None);
+		assert!(sources.is_shareable());
+		assert_eq!(sources.len(), expected.len());
+		assert!(sources.clone().into_iter().eq((&sources).into_iter().cloned()));
+		let ids: Vec<_> = sources.iter().map(|source| source.identity.as_ref().unwrap()).collect();
+		assert_eq!(ids, expected);
+	}
 	for resource in ["media.m3u8", "init.abcd.mp4", "seg/abcd.0.m4s"] {
 		assert_eq!(
 			request(
@@ -671,4 +703,104 @@ async fn a_named_server_lists_no_minted_include() {
 	master(&named, &format!("@{root_url}/video/same"), true).await;
 	kio::clock::sleep(Duration::from_secs(1)).await;
 	master(&named, "include/", false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn master_refreshes_included_audio_metadata_without_replacing_the_rendition() {
+	let origin = moq_tokio::origin::spawn();
+	let mut root = parent_catalog();
+	let audio = root.audio.renditions.get_mut("sound").unwrap();
+	audio.label = Some("  ".into());
+	audio.lang = Some("en".into());
+	let parent = publish(&origin, "room/live", &Identity::random(), &root);
+	frames(&parent.video, 0);
+	frames(&parent.audio, 0);
+	let child = Identity::random();
+	let mut value = catalog();
+	let audio = value.audio.renditions.get_mut("sound").unwrap();
+	audio.label = Some("Commentary".into());
+	audio.lang = Some("EN".into());
+	let mut include = publish(&origin, "room/ladder", &child, &value);
+	let server = Server::new(origin.consume(), Default::default());
+	let broadcaster = server.broadcaster("room/live").await.unwrap();
+	let at = crate::export::Include {
+		id: "rung/a".into(),
+		token: crate::export::token(&child).to_string(),
+	};
+	let crate::export::include::Lookup::Found(rendition) = broadcaster
+		.include(&at, crate::export::Kind::Audio, "sound")
+		.await
+		.unwrap()
+	else {
+		panic!("expected included audio rendition");
+	};
+	let (status, body) = request(&server, "/room/live/master.m3u8").await;
+	assert_eq!(status, StatusCode::OK);
+	assert!(
+		body.contains(r#"NAME="sound",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE="en""#),
+		"{body}"
+	);
+	assert!(
+		body.contains(r#"NAME="Commentary",DEFAULT=NO,AUTOSELECT=NO,LANGUAGE="EN""#),
+		"{body}"
+	);
+
+	let audio = value.audio.renditions.get_mut("sound").unwrap();
+	audio.label = Some("Français".into());
+	audio.lang = Some("fr\"\n#INJECT".into());
+	include.catalog.update(&value, Timestamp::ZERO).unwrap();
+	let listed = master(&server, "Français", true).await;
+	assert!(
+		listed.contains(r#"AUTOSELECT=YES,LANGUAGE="fr%22%0A#INJECT""#),
+		"{listed}"
+	);
+	assert_eq!(rendition.label().as_deref(), Some("Français"));
+	assert_eq!(rendition.lang(), value.audio.renditions["sound"].lang);
+	assert!(!include.audio.demand().wanted());
+}
+
+#[tokio::test(start_paused = true)]
+async fn included_resources_name_both_catalog_and_referenced_media() {
+	let origin = moq_tokio::origin::spawn();
+	let root = Identity::random();
+	let child = Identity::random();
+	let media = Identity::random();
+	let _parent = publish(&origin, "room/live", &root, &parent_catalog());
+	let mut value = catalog();
+	value.video.renditions.get_mut("same").unwrap().broadcast = Some(moq_net::path::Relative::new("./other").unwrap());
+	let _include = publish(&origin, "room/ladder", &child, &value);
+	let other = publish(&origin, "room/other", &media, &catalog());
+	frames(&other.video, 0);
+	let server = Server::new(origin.consume(), Default::default());
+	let base = format!(
+		"/room/live/@{}/include/rung%2Fa/video/same/@{}",
+		crate::export::token(&root),
+		crate::export::token(&child)
+	);
+	let get = async |resource: &str| {
+		let uri = format!("{base}/{resource}");
+		let response = server
+			.router()
+			.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+			.await
+			.unwrap();
+		assert_eq!(response.status(), StatusCode::OK, "{resource}");
+		let sources = response.extensions().get::<crate::export::Sources>().unwrap();
+		assert!(
+			sources
+				.iter()
+				.map(|s| s.identity.as_ref())
+				.eq([Some(&child), Some(&media)]),
+			"{resource}: {sources:?}"
+		);
+		axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap()
+	};
+	let playlist = String::from_utf8(get("media.m3u8").await.to_vec()).unwrap();
+	let init = playlist
+		.lines()
+		.find_map(|line| line.strip_prefix("#EXT-X-MAP:URI=\""))
+		.unwrap()
+		.trim_end_matches('"');
+	get(init).await;
+	get(playlist.lines().find(|line| line.starts_with("seg/")).unwrap()).await;
 }

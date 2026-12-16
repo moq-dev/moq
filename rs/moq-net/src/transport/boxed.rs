@@ -70,25 +70,27 @@ impl Session {
 		options: SendOptions<'_, Group>,
 		preempt: u32,
 	) -> Poll<Result<SendStream, Error>> {
-		let SendStream(Sender::Own(stream)) = ready!(self.poll_open_uni(open, waiter, options))? else {
-			unreachable!("a stream is listed only here");
-		};
-		let listed = Arc::new(Listed {
-			state: Mutex::new(ListedState {
-				stream,
-				group: options.group.map(|group| group.rank.clone()),
-				priority: options.priority,
-				preempt,
-				status: Status::Open,
-				waiters: Default::default(),
-			}),
-		});
-		let key = self.opens.list(&listed);
-		Poll::Ready(Ok(SendStream(Sender::Listed(Listing {
-			listed,
-			lines: self.opens.clone(),
-			key: Some(key),
-		}))))
+		open.poll(&self.opens, Dir::Uni, waiter, &options, |waiter| {
+			let SendStream(Sender::Own(stream)) = ready!(self.inner.session.poll_open_uni(waiter, options))? else {
+				unreachable!("a stream is listed only here");
+			};
+			let listed = Arc::new(Listed {
+				state: Mutex::new(ListedState {
+					stream,
+					group: options.group.map(|group| group.rank.clone()),
+					priority: options.priority,
+					preempt,
+					status: Status::Open,
+					waiters: Default::default(),
+				}),
+			});
+			let key = self.opens.list(&listed);
+			Poll::Ready(Ok(SendStream(Sender::Listed(Listing {
+				listed,
+				lines: self.opens.clone(),
+				key: Some(key),
+			}))))
+		})
 	}
 
 	/// The session's open group streams, the lowest ranked first.
@@ -197,19 +199,11 @@ impl Shared<dyn ErasedSession> {
 	/// half the `connection` window.
 	fn reserve(&self, charge: u64, connection: u64) -> bool {
 		let cap = connection / 2;
-		let mut paused = self.paused.load(Ordering::Acquire);
-		loop {
-			let Some(total) = paused.checked_add(charge).filter(|total| *total <= cap) else {
-				return false;
-			};
-			match self
-				.paused
-				.compare_exchange_weak(paused, total, Ordering::AcqRel, Ordering::Acquire)
-			{
-				Ok(_) => return true,
-				Err(actual) => paused = actual,
-			}
-		}
+		self.paused
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |paused| {
+				paused.checked_add(charge).filter(|total| *total <= cap)
+			})
+			.is_ok()
 	}
 }
 
@@ -425,6 +419,15 @@ impl Held {
 		Self { stream, floor: None }
 	}
 
+	/// A FIN adds no bytes to the offset, so this can precede its acknowledgment.
+	fn acknowledged(&self) -> bool {
+		let offset = self.stream.offset();
+		matches!(
+			self.stream.poll_acked(&kio::Waiter::noop(), &offset),
+			Poll::Ready(Ok(()))
+		)
+	}
+
 	/// Reset with `code`, still delivering what precedes the floor.
 	fn reset(&mut self, code: u32) {
 		match &self.floor {
@@ -488,6 +491,11 @@ impl SendStream {
 	/// Whether [`Self::hold`] marked the bytes every later reset still delivers.
 	pub(crate) fn held(&self) -> bool {
 		self.read(|held| held.floor.is_some())
+	}
+
+	/// Whether the peer acknowledged everything written so far.
+	pub(crate) fn acknowledged(&self) -> bool {
+		self.read(Held::acknowledged)
 	}
 
 	/// Whether the peer acknowledged every byte [held](Self::hold), false when nothing is.
@@ -597,12 +605,7 @@ impl Listed {
 	/// Whether the peer acknowledged everything written to it, always so for a transport that
 	/// cannot see acknowledgments.
 	pub(super) fn acknowledged(&self) -> bool {
-		let state = self.lock();
-		let offset = state.stream.stream.offset();
-		matches!(
-			state.stream.stream.poll_acked(&kio::Waiter::noop(), &offset),
-			Poll::Ready(Ok(()))
-		)
+		self.lock().stream.acknowledged()
 	}
 
 	/// Reset the stream to make room, failing its writer with the reset's code, still delivering
@@ -694,10 +697,10 @@ impl RecvStream {
 	}
 
 	/// Reserve the connection credit this stream holds while ingest stops reading it, returning
-	/// whether it may stop: not once the session's paused streams hold half its connection
-	/// window, nor on a transport that reports no window.
-	pub(crate) fn pause(&mut self) -> bool {
-		self.0.pause()
+	/// whether it may stop. A reopened shaped stream must fit its slot. All paused streams together
+	/// must fit half the connection window. A transport reporting no window cannot pause.
+	pub(crate) fn pause(&mut self, reopened: bool) -> bool {
+		self.0.pause(reopened)
 	}
 
 	/// Return the credit [`Self::pause`] reserved, as ingest reads the stream again.
@@ -922,7 +925,7 @@ trait ErasedRecv: Send + Sync {
 	fn shape(&mut self, room: Option<u64>, unsealed: u64);
 	fn shaper(&mut self) -> Shaper;
 	fn shaped(&mut self, window: u64);
-	fn pause(&mut self) -> bool;
+	fn pause(&mut self, reopened: bool) -> bool;
 	fn resume(&mut self);
 }
 
@@ -1206,7 +1209,7 @@ impl<T: poll::RecvStream + Send + Sync> ErasedRecv for Budgeted<T> {
 		}
 	}
 
-	fn pause(&mut self) -> bool {
+	fn pause(&mut self, reopened: bool) -> bool {
 		if self.held.is_some() {
 			return true;
 		}
@@ -1232,17 +1235,13 @@ impl<T: poll::RecvStream + Send + Sync> ErasedRecv for Budgeted<T> {
 		if shared.paused.load(Ordering::Acquire).saturating_add(least) > pacing.cap {
 			return false;
 		}
-		// A transport that shapes says what the stream holds; any other holds its full credit.
-		let credit = match unshaped {
-			true => None,
-			false => {
-				let allowance = self.allowance(&pacing);
-				Budgeted::set_window(self, allowance)
-			}
+		// A gate can close again over credit granted while nobody was owed the group.
+		// Shrinking the window cannot revoke that grant. Read on until it fits this slot.
+		let allowance = self.allowance(&pacing);
+		let charge = match Budgeted::set_window(self, allowance) {
+			Some(credit) if reopened && credit > allowance => return false,
+			credit => credit.unwrap_or(receive.stream).min(connection),
 		};
-		let charge = credit.unwrap_or(receive.stream).min(connection);
-		// Refused, it reads on and sheds, still holding only its shaped credit, so it may pause
-		// once others resume.
 		if !shared.reserve(charge, connection) {
 			return false;
 		}

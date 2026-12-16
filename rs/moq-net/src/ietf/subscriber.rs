@@ -3815,8 +3815,6 @@ struct OnceRequest {
 
 /// What the request went out with.
 struct Sent {
-	/// Whether the peer's SETUP negotiated compressed properties.
-	flate: bool,
 	/// The revision of the session credential it carries, if any.
 	credential: Option<u64>,
 	priority: i8,
@@ -3856,8 +3854,7 @@ enum OnceStep {
 		target: Target,
 		open: crate::transport::open::Open,
 	},
-	/// Writing the SUBSCRIBE, or the update resuming a held subscription, once the peer's
-	/// SETUP says what it takes.
+	/// Writing the SUBSCRIBE, or the update resuming a held subscription.
 	Write {
 		target: Target,
 		req: OnceRequest,
@@ -4023,10 +4020,9 @@ impl SubscribeOnce {
 				OnceStep::Open { target, open } => {
 					self.open(waiter, this, broadcast_path, track_name, group_fetches, target, open)
 				}
-				OnceStep::Write { target, req, held } => match this.peer_setup.poll_get(waiter) {
-					Poll::Ready(peer) => self.write(this, broadcast_path, track_name, target, req, held, peer),
-					Poll::Pending => Flow::Wait(OnceStep::Write { target, req, held }),
-				},
+				OnceStep::Write { target, req, held } => {
+					self.write(this, broadcast_path, track_name, target, req, held)
+				}
 				OnceStep::Answer(answering) => {
 					self.answer(waiter, this, broadcast_path, track_name, group_fetches, answering)
 				}
@@ -4311,7 +4307,6 @@ impl SubscribeOnce {
 		target: Target,
 		mut req: OnceRequest,
 		held: Option<tracks::Resumed>,
-		peer: peer::Peer,
 	) -> Flow {
 		// The aggregate is read now: a subscriber can join while the request ID and stream
 		// were awaited. Updates follow its priority from here, but no draft lets one change
@@ -4323,7 +4318,6 @@ impl SubscribeOnce {
 			None => this.credential(),
 		};
 		let sent = Sent {
-			flate: peer.flate,
 			credential,
 			priority: aggregate.as_ref().map(|s| s.policy().priority).unwrap_or(0),
 			// Without an Established subscription, a relay includes the request it holds.
@@ -4419,10 +4413,15 @@ impl SubscribeOnce {
 	) -> Flow {
 		let _ = group_fetches.poll(waiter);
 		let Answering { req, held, resumed, .. } = &mut answering;
-		let response = match req.stream.writer.poll_flush(waiter) {
-			Poll::Ready(Ok(())) => this.poll_read_answer(waiter, &mut req.stream, &mut req.messages, held.as_mut()),
-			Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-			Poll::Pending => Poll::Pending,
+		// The SUBSCRIBE goes out without waiting on the peer's SETUP, but its answer is read
+		// against whether that SETUP negotiated compressed properties.
+		let flate = this.peer_setup.poll_get(waiter).map(|peer| peer.flate);
+		let response = match (req.stream.writer.poll_flush(waiter), flate) {
+			(Poll::Ready(Err(err)), _) => Poll::Ready(Err(err)),
+			(Poll::Ready(Ok(())), Poll::Ready(_)) => {
+				this.poll_read_answer(waiter, &mut req.stream, &mut req.messages, held.as_mut())
+			}
+			_ => Poll::Pending,
 		};
 		// A local terminal ended the wait for the answer, so the peer still holds the request
 		// to cancel.
@@ -4465,7 +4464,9 @@ impl SubscribeOnce {
 		// and a request goes once refusing it sticks.
 		let abandoned = match waited {
 			AnswerWait::Response(res) => {
-				return self.accept(this, broadcast_path, track_name, answering, unanswered, res);
+				// An answer read means the SETUP arrived; only one read decodes compressed properties.
+				let flate = flate == Poll::Ready(true);
+				return self.accept(this, broadcast_path, track_name, answering, unanswered, res, flate);
 			}
 			AnswerWait::Gone => true,
 			AnswerWait::Unused if answering.resumed.is_some() => true,
@@ -4540,7 +4541,9 @@ impl SubscribeOnce {
 
 	/// Take in the answer. SUBSCRIBE_OK commits the model's immutable metadata before the
 	/// alias releases any data stream that arrived ahead of this control response.
-	/// `unanswered` when a local terminal ended the wait, so the peer still holds the request.
+	/// `unanswered` when a local terminal ended the wait, so the peer still holds the request,
+	/// and `flate` when the peer's SETUP negotiated compressed properties.
+	#[expect(clippy::too_many_arguments, reason = "one step's state, split from the machine")]
 	fn accept(
 		&mut self,
 		this: &Subscriber,
@@ -4549,6 +4552,7 @@ impl SubscribeOnce {
 		answering: Answering,
 		unanswered: bool,
 		response: Result<Answer, Error>,
+		flate: bool,
 	) -> Flow {
 		let Answering {
 			req,
@@ -4567,7 +4571,7 @@ impl SubscribeOnce {
 			// A track that needs a property we do not understand, or carries more than we
 			// could forward, is neither processed nor forwarded: the subscription is
 			// cancelled and the subscribers refused.
-			Ok(accepted) => match refused(&accepted.properties, this.version, sent.flate).map(Error::from) {
+			Ok(accepted) => match refused(&accepted.properties, this.version, flate).map(Error::from) {
 				Some(err) => {
 					tracing::debug!(broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, %err, "subscribe refused");
 					// Refuse before waiting on the peer to acknowledge the cancellation.
@@ -6641,6 +6645,7 @@ impl OpenGroup {
 		reading: &mut Reading,
 	) -> Poll<Result<Opened, Error>> {
 		let key = header.group_id;
+		let headless = || self.headless || fill.read().headless(key);
 		// Stats (groups/frames/bytes) are counted in the model as the group is written,
 		// through the tagged `track::Producer`. A group the copy already holds arrived twice,
 		// and the model has one producer per group, so the second stream is refused.
@@ -6719,16 +6724,17 @@ impl OpenGroup {
 					// FIRST_OBJECT claim independently. Plain readers see only frame ordinals. A
 					// head that was owed and never came is the exception: the stream is the same
 					// unstitchable tail it is when it arrives before the fill settles, below,
-					// unless it claims FIRST_OBJECT: a group may start past object 0.
+					// unless an actual object starts the group at zero or claims FIRST_OBJECT.
+					// An empty stream proves neither, even with FIRST_OBJECT set.
 					if !fill.read().outstanding() {
-						let start = first.map_or(0, |first| first.id);
-						if start != 0 && !header.flags.first_object && (self.headless || fill.read().headless(key)) {
+						let start = first.map(|first| first.id);
+						if start.is_none_or(|id| id != 0 && !header.flags.first_object) && headless() {
 							tracing::warn!(key, start, "no fill to stitch a mid-group stream onto");
 							// Never arriving whole, the group is dropped so readers stop owing it.
 							track.give_up(key..key + 1, crate::track::Hole::Drop);
 							return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 						}
-						return Poll::Ready(Ok(Opened::Group(create(track)?, start)));
+						return Poll::Ready(Ok(Opened::Group(create(track)?, start.unwrap_or(0))));
 					}
 
 					// The first object's ID delta is its absolute Object ID (see `next_object_id`).
@@ -6768,13 +6774,13 @@ impl OpenGroup {
 					let claimed = ready!(poll_claim_fill(fill, track, key, start, self.timed, reading, waiter))?;
 					return Poll::Ready(match (start, claimed) {
 						(Some(start), Some((producer, _))) => Ok(Opened::Group(producer, start)),
-						(Some(start), None) => {
+						(None, Some((producer, next))) => Ok(Opened::Group(producer, next)),
+						(None, None) if !headless() => Ok(Opened::Group(create(track)?, 0)),
+						(start, None) => {
 							tracing::warn!(key, start, "no fill to stitch a mid-group stream onto");
 							track.give_up(key..key + 1, crate::track::Hole::Drop);
 							Err(Error::Stream(crate::StreamError::NotSupported))
 						}
-						(None, Some((producer, next))) => Ok(Opened::Group(producer, next)),
-						(None, None) => Ok(Opened::Group(create(track)?, 0)),
 					});
 				}
 			}

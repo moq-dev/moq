@@ -328,7 +328,7 @@ impl Source {
 			true => None,
 			false => {
 				let mut following = self.origin.follow(path, None);
-				// Issue the request now: a handler answers it whether or not anyone reads yet.
+				// Ask now if discovery has settled. Otherwise the first read resumes the wait.
 				match poll_first(&mut following, &kio::Waiter::noop()) {
 					// The follower hands an identity out once, so an answer on hand is pinned now.
 					Poll::Ready(Ok(broadcast)) => {
@@ -393,6 +393,7 @@ impl Source {
 		self.retain_valid_references("video", &mut catalog.video.renditions);
 		self.retain_valid_references("audio", &mut catalog.audio.renditions);
 		self.retain_valid_references("text", &mut catalog.text.renditions);
+		self.retain_valid_references("thumbnail", &mut catalog.thumbnail.renditions);
 		self.retain_valid_references("json", &mut catalog.json.tracks);
 		self.retain_valid_references("binary", &mut catalog.binary.tracks);
 	}
@@ -433,9 +434,9 @@ impl Source {
 		kio::wait(|waiter| binding.poll_broadcast(waiter)).await
 	}
 
-	/// Start one broadcast request now and retain its result for repeated reads.
+	/// Start discovery now and retain the resolved broadcast for repeated reads.
 	///
-	/// Unlike [`resolve`](Self::resolve), this issues the request without awaiting or polling.
+	/// If covering sessions are still announcing, poll the binding to issue the request after sync.
 	/// A path nothing announces yet resolves once something does, and a remote or dynamic
 	/// handler may answer later. A client session that only discovers what is watched is asked
 	/// about the path while the binding waits. Until a track answers on the broadcast, a track
@@ -473,6 +474,17 @@ impl Source {
 	) -> crate::Result<moq_net::track::Subscriber> {
 		let (_, subscriber) = self.bind(rel)?.subscribe(name, None).await?;
 		Ok(subscriber)
+	}
+
+	/// Follow the publisher identities serving the catalog path, independently of the held broadcast.
+	///
+	/// Unlike [`follow(None)`](Self::follow), the first result is whoever serves the path now,
+	/// which may already be a replacement. Following does not move the source's pin.
+	/// Fails if the origin cannot follow this path within its scope.
+	pub fn identities(&self) -> crate::Result<crate::follow::Identities> {
+		Ok(crate::follow::Identities::following(
+			self.origin.follow(&self.path, None)?,
+		))
 	}
 
 	/// Follow the broadcast a rendition's reference names across its announcements.
@@ -1217,36 +1229,41 @@ mod tests {
 		assert!(source.broadcast().is_clone(&first));
 	}
 
-	/// A sibling resolves through the session that announces it, even while another lazily
-	/// discovering session on the origin never answers its announce request.
+	/// A pin can use the healthy session immediately. A sibling's first lookup ranks all
+	/// covering routes, so it waits until the stalled session disconnects.
 	#[tokio::test(start_paused = true)]
-	async fn a_stalled_session_does_not_hold_up_a_sibling() {
+	async fn a_sibling_waits_for_covering_sessions() {
 		use crate::container::test_util::Link;
 
 		let healthy = produce_origin();
-		let _catalog = healthy.route("a/pub", Default::default()).unwrap();
+		let catalog_route = healthy.route("a/pub", Default::default()).unwrap();
 		let _sibling = healthy.route("a/source", Default::default()).unwrap();
 		let stalled = produce_origin();
 		let subscriber = produce_origin();
 		let _healthy = Link::lazy(&healthy, &subscriber, true).await;
-		let _stalled = Link::lazy(&stalled, &subscriber, false).await;
+		let stalled_link = Link::lazy(&stalled, &subscriber, false).await;
 
 		let timeout = std::time::Duration::from_secs(5);
 		let consumer = subscriber.consume();
-		let catalog = kio::clock::timeout(timeout, consumer.follow("a/pub", None).unwrap().available())
-			.await
-			.expect("the catalog resolves")
-			.unwrap()
-			.unwrap();
+		let catalog = kio::clock::timeout(
+			timeout,
+			consumer.follow("a/pub", catalog_route.identity()).unwrap().available(),
+		)
+		.await
+		.expect("the catalog resolves")
+		.unwrap()
+		.unwrap();
 		let source = Source::new(consumer, catalog);
-		let sibling = kio::clock::timeout(timeout, source.resolve(Some(&Relative::new("./source").unwrap())))
+		let sibling = source.bind(Some(&Relative::new("./source").unwrap())).unwrap();
+		assert!(kio::clock::timeout(timeout, sibling.broadcast()).await.is_err());
+		drop(stalled_link);
+		let sibling = kio::clock::timeout(timeout, sibling.broadcast())
 			.await
-			.expect("the sibling resolves without the stalled session")
+			.expect("the sibling resolves once the stalled session leaves")
 			.unwrap();
 		assert!(!sibling.is_closed());
 
-		// Nothing serves a later sibling yet and the stalled session never syncs, so its
-		// lookup keeps waiting rather than failing, and resolves once it is published.
+		// A sibling absent at sync still resolves once it is published.
 		let binding = source.bind(Some(&Relative::new("./late").unwrap())).unwrap();
 		settle().await;
 		assert!(binding.poll_broadcast(&kio::Waiter::noop()).is_pending());

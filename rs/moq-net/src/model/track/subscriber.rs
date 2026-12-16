@@ -61,6 +61,8 @@ impl Reported {
 
 /// Unread groups a logical reader can still take from a replaced copy.
 pub(in super::super) struct Unread<'a> {
+	/// Once the cap expires, only a group fresh by its own successor still counts.
+	pub after_expiry: Option<&'a kio::Waiter>,
 	pub start: u64,
 	pub end: Option<u64>,
 	pub delivered: &'a Delivered,
@@ -314,6 +316,13 @@ impl Subscriber {
 		Consumer::new(self.name.clone(), state)
 	}
 
+	/// Keep the copy serving this subscription for a later read of its cache.
+	#[cfg(feature = "async")]
+	pub(crate) fn serving_copy(&self) -> Consumer {
+		let track = self.consume();
+		track.serving().unwrap_or(track).with_stats(self.stats.clone())
+	}
+
 	/// Create a handle for updating this subscriber's delivery preferences.
 	pub fn control(&self) -> Control {
 		match &self.inner {
@@ -407,25 +416,24 @@ impl Subscriber {
 		let admit = |_: &mut Self, reserved: &Reserved| {
 			above.is_none_or(|above| reserved.rank().is_some_and(|rank| rank > above))
 		};
-		self.poll_group_in(false, Pick::Ranked, admit, waiter)
+		self.poll_group_in(&mut Scan::Arrival(Pick::Ranked), admit, waiter)
 	}
 
 	/// The next group an arrival read picks, or in key order for `ordered`, skipping any
 	/// already handed out.
 	pub(super) fn poll_group(&mut self, ordered: bool, waiter: &kio::Waiter) -> Poll<Result<Option<group::Consumer>>> {
-		self.poll_group_in(ordered, Pick::Next, |_, _| true, waiter)
+		self.poll_group_in(&mut Scan::next(ordered), |_, _| true, waiter)
 	}
 
-	/// [`Self::poll_group`], picking as `pick` says, and refusing the group picked unless
+	/// [`Self::poll_group`], picking as `scan` says, and refusing the group picked unless
 	/// `admit` takes it.
 	pub(super) fn poll_group_in(
 		&mut self,
-		ordered: bool,
-		pick: Pick,
+		scan: &mut Scan,
 		admit: impl FnOnce(&mut Self, &Reserved) -> bool,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<Option<group::Consumer>>> {
-		let res = self.poll_group_unsettled(ordered, pick, admit, waiter);
+		let res = self.poll_group_unsettled(scan, admit, waiter);
 		// What the read settled is billed now, and pays what it can of its readers' debt. The
 		// group it hands out stays above the fold until its reader accounts for it.
 		let handed = match &res {
@@ -438,13 +446,12 @@ impl Subscriber {
 
 	pub(super) fn poll_group_unsettled(
 		&mut self,
-		ordered: bool,
-		pick: Pick,
+		scan: &mut Scan,
 		admit: impl FnOnce(&mut Self, &Reserved) -> bool,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<Option<group::Consumer>>> {
 		// Ahead of the meter: a read that parks again counts only what a peek skipped.
-		let walk = idle::Walk::new(ordered);
+		let walk = idle::Walk::new(scan.ordered());
 		match &self.inner {
 			Inner::Plain(cursor) if cursor.parked(walk, waiter) => {
 				if cursor.stale != stats::Content::default() && self.stats.is_tagged() {
@@ -456,7 +463,7 @@ impl Subscriber {
 			Inner::Resume(resume, _) if resume.parked(walk, waiter) => return Poll::Pending,
 			_ => {}
 		}
-		let res = match self.poll_peek_group(ordered, pick, waiter) {
+		let res = match self.poll_peek_group(scan, waiter) {
 			Poll::Ready(Ok(Some(reserved))) => match admit(self, &reserved) {
 				true => return Poll::Ready(self.take(reserved).map(Some)),
 				// Refused, it may age out with nothing else to wake the read, which then passes it.
@@ -491,12 +498,12 @@ impl Subscriber {
 	/// hands out that exact group, even if its producer evicted it meanwhile.
 	pub(in super::super) fn poll_peek_group(
 		&mut self,
-		ordered: bool,
-		pick: Pick,
+		scan: &mut Scan,
 		waiter: &kio::Waiter,
 	) -> Poll<std::result::Result<Option<Reserved>, Failure>> {
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
+				let ordered = scan.ordered();
 				// A front's copy learns it is read in key order only from the read.
 				if ordered && !cursor.key_order {
 					cursor.key_order = true;
@@ -513,11 +520,13 @@ impl Subscriber {
 				// A group this read found due but could not let go.
 				let mut kept = None;
 				let polled = loop {
-					let peeked = match ordered {
-						true => cursor.poll_peek_next(parked),
-						false => cursor.poll_peek_recv(pick, parked),
+					let peeked = match scan {
+						Scan::Arrival(pick) => cursor.poll_peek_recv(*pick, parked),
+						Scan::Ordered(_) => cursor.poll_peek_next(scan, parked),
+						Scan::Yielded => unreachable!(),
 					};
 					let peeked = match peeked {
+						Poll::Pending if matches!(scan, Scan::Yielded) => break Poll::Pending,
 						Poll::Pending => {
 							// A read that only skipped since its last hand-out settles its write-offs too.
 							cursor.retire_written_off();
@@ -567,7 +576,7 @@ impl Subscriber {
 				polled
 			}
 			Inner::Resume(resume, logical) => {
-				let polled = resume.poll_peek_group(ordered, pick, self.parks, &mut logical.record, waiter);
+				let polled = resume.poll_peek_group(scan, self.parks, &mut logical.record, waiter);
 				polled.map(|res| res.map(|candidate| candidate.map(|candidate| Reserved::Resume(Box::new(candidate)))))
 			}
 		}
@@ -692,6 +701,22 @@ impl Subscriber {
 				}
 			}
 			Inner::Resume(resume, _) => resume.skipped_in(groups, waiter),
+		}
+	}
+
+	/// Skip an arrival reservation judged stale by a successor on another copy. Only a
+	/// wider budget may offer it again, as for a successor on this copy.
+	pub(in super::super) fn skip_stale(&mut self, reserved: Reserved) {
+		match (&mut self.inner, reserved) {
+			(Inner::Plain(cursor), Reserved::Plain(peeked)) => {
+				let key = peeked.group.start;
+				cursor.advance_arrival(key, peeked.arrival.expect("an unordered reservation"));
+				if let Poll::Ready(Ok(drift)) = cursor.poll_drift(&cursor.servable, &kio::Waiter::noop()) {
+					cursor.write_off_stale(key, peeked.group.content(), &drift, Stale::Budget);
+				}
+			}
+			(Inner::Resume(resume, _), Reserved::Resume(candidate)) => resume.skip_stale(*candidate),
+			_ => unreachable!("a reservation is skipped on the subscriber that made it"),
 		}
 	}
 
@@ -909,6 +934,7 @@ impl Subscriber {
 						.is_settled()
 						.then(|| window.groups().map(std::borrow::Cow::Borrowed))
 						.flatten(),
+					reports: cursor.drops.is_some(),
 				};
 				let skips: Option<&dyn SkipLookup> = cursor.drops.is_none().then_some(state);
 				match cursor.misses.as_deref_mut() {
@@ -1023,11 +1049,21 @@ impl Subscriber {
 			.floor()
 			.max(budget.floor(state.cache_state().upstream.live_floor))
 			.max(unread.start);
+		let local = unread
+			.after_expiry
+			.map(|waiter| (cursor.servable.below(unread.end), waiter));
 		let eligible = |key: u64| {
 			key >= floor
 				&& super::super::subscription::before_end(key, unread.end)
 				&& cursor.filter.window.contains(key)
 				&& !unread.delivered.contains(key)
+				&& local.as_ref().is_none_or(|(servable, waiter)| {
+					key >= cursor.next_key
+						&& state.arrival(key, servable).is_some()
+						&& state
+							.poll_stale(key, &cursor.servable, budget.at(key), None, waiter)
+							.is_none()
+				})
 		};
 		// What a widening owes, the walk has yet to take in, or lifting the local cap would:
 		// a group past it is unread, not gone.
@@ -1149,6 +1185,7 @@ impl Subscriber {
 	}
 
 	/// The key cursor behind [`Ordered`], which owns the only public door to it.
+	#[cfg(test)]
 	pub(in super::super) fn poll_next_group(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<group::Consumer>>> {
 		self.poll_group(true, waiter)
 	}
@@ -1466,6 +1503,22 @@ impl Subscriber {
 		Some(start?.max(self.bounds().start))
 	}
 
+	/// Range placements to check since the last call, or all after a rebuild.
+	/// Only the owner (a publisher or the parent reader of a copy) drains these IDs.
+	pub(crate) fn take_changes(&mut self) -> Option<BTreeSet<u64>> {
+		match &mut self.inner {
+			Inner::Plain(cursor) => {
+				// A placement check alone need not recount every upstream ask. Reads still
+				// check refusals and the serving copy's policy on every sync.
+				if cursor.sync_placements() {
+					cursor.ask();
+				}
+				cursor.filter.window.take_changes()
+			}
+			Inner::Resume(resume, _) => resume.take_changes(),
+		}
+	}
+
 	/// Each of this subscriber's ranges keyed in `keys` as resolved here, in that order: its
 	/// first group and exclusive end, `None` while open, or `None` for one whose start still
 	/// waits on the live feed or a lookup, or that isn't held. One empty as given, or that only
@@ -1704,6 +1757,14 @@ impl Subscriber {
 				first_open(cursor.filter.window.runs(from), |key| state.hole_end(key, true))
 			}
 			Inner::Resume(resume, _) => resume.next_in_range(from),
+		}
+	}
+
+	/// Whether a successor below the copy's cap starts this reader's wall clock for `key`.
+	pub(in super::super) fn has_successor(&self, key: u64, cap: Option<u64>) -> bool {
+		match &self.inner {
+			Inner::Plain(cursor) => cursor.state.read().arrival(key, &cursor.servable.below(cap)).is_some(),
+			Inner::Resume(resume, _) => resume.has_successor(key, cap),
 		}
 	}
 
@@ -2905,7 +2966,7 @@ impl Request {
 	/// already aborted, or is aborted that way, the returned [`Producer`] is inert: writes
 	/// fail with the abort error, as if it had been aborted immediately after accepting.
 	pub fn accept(self, info: impl Into<Option<Info>>) -> Producer {
-		self.stage(info).commit()
+		self.stage(info.into().unwrap_or_default().authored()).commit()
 	}
 
 	/// Mint the track's [`Producer`] without resolving any subscriber yet, so content

@@ -15,7 +15,7 @@ mod endpoint;
 pub mod recv;
 pub mod send;
 
-pub use connection::Connection;
+pub use connection::{Connecting, Connection};
 pub use endpoint::Endpoint;
 
 pub(crate) use connection::Shared;

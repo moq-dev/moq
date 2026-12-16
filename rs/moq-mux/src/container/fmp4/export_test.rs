@@ -474,15 +474,12 @@ async fn cmaf_source_to_cmaf_export_passthrough() {
 async fn single_track_export_init_matches_fragment_track_id() {
 	use crate::catalog::Stream;
 
-	let data = include_bytes!("test_data/bbb.mp4");
-
 	let mut producer = moq_net::broadcast::Info::new().produce();
 	let consumer = producer.consume();
 
 	let catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
 	let mut importer = crate::container::fmp4::Import::new(producer, catalog.reserve());
-	let buf = BytesMut::from(data.as_slice());
-	let _ = importer.decode(&buf);
+	importer.decode(super::import_test::BBB_COMPLETE).unwrap();
 
 	// Audio only: unselected video is dropped, so this is a single-track export.
 	let catalog_stream = crate::catalog::Consumer::<()>::new(&consumer, crate::catalog::CatalogFormat::Hang)
@@ -1107,6 +1104,26 @@ fn live_av() -> (Live, crate::container::Producer<crate::catalog::hang::Wire>) {
 		catalog.modify(None).unwrap().audio.renditions.insert(name, config);
 	});
 	(live, audio)
+}
+
+#[tokio::test(start_paused = true)]
+async fn synthesized_init_has_empty_chunk_offsets() {
+	use mp4_atom::Decode;
+
+	let (mut live, mut audio) = live_av();
+	live.track.write(video_frame(0, true)).unwrap();
+	audio.write(raw_frame(0, &[0x08, 0xaa], true)).unwrap();
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
+	let init = chunk_now(&mut exporter).await.init().expect("init");
+	let mut data = init.as_ref();
+	mp4_atom::Ftyp::decode(&mut data).unwrap();
+	let moov = mp4_atom::Moov::decode(&mut data).unwrap();
+	assert_eq!(moov.trak.len(), 2);
+	for trak in moov.trak {
+		let stbl = trak.mdia.minf.stbl;
+		assert!(stbl.stco.expect("missing stco").entries.is_empty());
+		assert!(stbl.co64.is_none());
+	}
 }
 
 /// Three GOPs of three 30 fps frames and twelve 20 ms Opus packets cut into groups of
@@ -3143,4 +3160,52 @@ async fn the_start_follows_the_min_delay_apart_from_the_skip_budget() {
 		assert_eq!(samples, expected, "min {min:?}");
 		assert_stats_match(&exporter, &fragments);
 	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn video_group_start_respects_the_previous_decode_end() {
+	check_group_start(Live::avc3(), video_frame).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn audio_group_start_respects_the_previous_decode_end() {
+	use hang::catalog::{AudioCodec, AudioConfig};
+	check_group_start(Live::audio(AudioConfig::new(AudioCodec::Opus, 48_000, 2)), |us, key| {
+		raw_frame(us, &[0x08, 0xaa], key)
+	})
+	.await;
+}
+
+async fn check_group_start(mut live: Live, frame: impl Fn(u64, bool) -> crate::container::Frame) {
+	// The next keyframe presents later, but rounds to the previous sample's tick.
+	for (us, key) in [(0, true), (20_000, false), (20_001, true), (1_000_000, true)] {
+		live.track.write(frame(us, key)).unwrap();
+	}
+	live.track.end().unwrap();
+	let mut export = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let init = chunk_now(&mut export).await.init().unwrap();
+	let fragments = drain_now(&mut export).await;
+	assert_eq!(fragments.len(), 3);
+	let scale = track_scales(&init)[&1].as_u64();
+	let mut producer = moq_net::broadcast::Info::new().produce();
+	let catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
+	let mut import = crate::container::fmp4::Import::new(producer, catalog.reserve());
+	import.decode(&init).unwrap();
+	let mut end = 0;
+	for (fragment, pts) in fragments.iter().zip([0, scale / 50, scale]) {
+		let traf = super::first_traf(&fragment.data);
+		let start = traf.tfdt.unwrap().base_media_decode_time;
+		assert_eq!(start, pts.max(end));
+		let offset = traf.trun[0].samples.iter().next().unwrap().cts.unwrap_or_default();
+		assert_eq!(i128::from(start) + i128::from(offset), i128::from(pts));
+		end = start
+			+ traf.trun[0]
+				.samples
+				.iter()
+				.map(|s| u64::from(s.duration.unwrap()))
+				.sum::<u64>();
+		import.decode(&fragment.data).unwrap();
+	}
+	let _finished = import.finish().unwrap();
 }

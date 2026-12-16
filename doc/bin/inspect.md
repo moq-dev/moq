@@ -66,8 +66,8 @@ until it is produced.
 
 ## Stats
 
-A relay with [`[stats]`](/bin/relay/config#stats) enabled publishes its
-counters as ordinary broadcasts under `.stats`, so the same tools read them.
+[Full mode](/bin/relay/config#stats) publishes counters as broadcasts under
+`.stats`. Aggregate mode exposes totals only on the internal [`/metrics`](/bin/relay/http#get-metrics) endpoint.
 Dial the `.stats` path, which the token must cover:
 
 ```bash

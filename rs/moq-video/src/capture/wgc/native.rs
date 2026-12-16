@@ -14,11 +14,19 @@ use windows::Graphics::Capture::{
 };
 use windows::Graphics::DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat};
 use windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus;
+use windows::Win32::Devices::Display::{
+	DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+	DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+	DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+	GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+};
 use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW};
+use windows::Win32::Graphics::Gdi::{
+	EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFOEXW, MonitorFromWindow,
+};
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::Threading::{
 	OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -29,7 +37,8 @@ use windows::Win32::UI::HiDpi::{
 	DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-	EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+	EnumWindows, GWL_EXSTYLE, GetShellWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW,
+	GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, WS_EX_TOOLWINDOW,
 };
 use windows::core::{IInspectable, Interface, PWSTR, factory, h};
 
@@ -48,7 +57,7 @@ const WINDOW_POLL: Duration = Duration::from_millis(250);
 
 pub(in crate::capture) async fn open(config: &Config) -> Result<Stream, Error> {
 	let rate = framerate(config);
-	let chan = FrameChannel::repeating(interval(rate));
+	let chan = FrameChannel::repeating(rate.interval());
 	let signal = Arc::new(Signal::default());
 	let label = config.source.label();
 	let handle = std::thread::Builder::new()
@@ -103,10 +112,6 @@ fn scaled(config: &Config, native: Size) -> Option<Size> {
 		config.width.map_or(native.width, |width| width.max(2)),
 		config.height.map_or(native.height, |height| height.max(2)),
 	))
-}
-
-fn interval(rate: FrameRate) -> Duration {
-	Duration::from_nanos(1_000_000_000 * u64::from(rate.denominator()) / u64::from(rate.numerator()))
 }
 
 struct Guard {
@@ -314,10 +319,12 @@ impl Capture {
 			.StartCapture()
 			.map_err(|e| error("start WGC", e))?;
 		let mut startup = Startup::new(Instant::now());
-		let interval = interval(framerate(config));
+		let interval = framerate(config).interval();
 		let mut opened = None;
 		let mut settle = None;
 		let mut pending: Option<Captured> = None;
+		// Limit GPU conversions even when the desktop changes every refresh.
+		// The channel enforces delivery spacing across both changes and repeats.
 		let mut pace = Pace::new(interval, Instant::now());
 		loop {
 			let resize_deadline = settle.as_ref().and_then(Settle::deadline);
@@ -493,17 +500,83 @@ unsafe extern "system" fn collect_monitor(
 	true.into()
 }
 
+fn wide(value: &[u16]) -> String {
+	String::from_utf16_lossy(&value[..value.iter().position(|v| *v == 0).unwrap_or(value.len())])
+}
+
+/// Join GDI sources to physical targets by active path, independent of the
+/// order EnumDisplayMonitors returns them. Remote sessions can lack a topology.
+fn display_names() -> windows::core::Result<Vec<(String, String)>> {
+	let (mut paths, mut modes) = (0, 0);
+	// SAFETY: both counts are writable and size the two arrays passed below.
+	unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes) }.ok()?;
+	let mut path_info = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
+	let mut mode_info = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
+	// SAFETY: counts match the allocated arrays. A changed topology can fail the
+	// call, in which case enumeration still has its numbered display labels.
+	unsafe {
+		QueryDisplayConfig(
+			QDC_ONLY_ACTIVE_PATHS,
+			&mut paths,
+			path_info.as_mut_ptr(),
+			&mut modes,
+			mode_info.as_mut_ptr(),
+			None,
+		)
+	}
+	.ok()?;
+	let mut names = Vec::new();
+	for path in path_info.into_iter().take(paths as usize) {
+		let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+			header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+				r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+				size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+				adapterId: path.sourceInfo.adapterId,
+				id: path.sourceInfo.id,
+			},
+			..Default::default()
+		};
+		let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+			header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+				r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+				size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+				adapterId: path.targetInfo.adapterId,
+				id: path.targetInfo.id,
+			},
+			..Default::default()
+		};
+		// SAFETY: each repr(C) packet begins with its matching header and size.
+		unsafe {
+			if DisplayConfigGetDeviceInfo(&raw mut source.header) != 0
+				|| DisplayConfigGetDeviceInfo(&raw mut target.header) != 0
+			{
+				continue;
+			}
+		}
+		let name = wide(&target.monitorFriendlyDeviceName);
+		if !name.trim().is_empty() {
+			names.push((wide(&source.viewGdiDeviceName), name));
+		}
+	}
+	Ok(names)
+}
+
 pub(in crate::capture) fn displays() -> Result<Vec<Display>, Error> {
 	let _dpi = DpiContext::enter()?;
+	let names = display_names().unwrap_or_default();
 	Ok(monitors()?
 		.into_iter()
 		.enumerate()
 		.map(|(index, monitor)| {
 			let rect = monitor.info.monitorInfo.rcMonitor;
-			let name = &monitor.info.szDevice;
+			let device = wide(&monitor.info.szDevice);
 			Display {
 				id: format!("display:{index}"),
-				name: String::from_utf16_lossy(&name[..name.iter().position(|v| *v == 0).unwrap_or(name.len())]),
+				name: names
+					.iter()
+					.find(|(id, _)| *id == device)
+					.map(|(_, name)| name.clone())
+					.unwrap_or_else(|| format!("Display {}", index + 1)),
 				width: (rect.right - rect.left).max(0) as u32,
 				height: (rect.bottom - rect.top).max(0) as u32,
 			}
@@ -562,10 +635,20 @@ pub(in crate::capture) fn windows() -> Result<Vec<Window>, Error> {
 }
 
 unsafe extern "system" fn collect_window(handle: HWND, data: LPARAM) -> windows::core::BOOL {
-	if unsafe { IsWindowVisible(handle) }.as_bool() {
+	// SAFETY: EnumWindows supplied this HWND. A vanished window fails visibility.
+	if !hidden(handle)
+		&& !shell_or_tool(handle)
+		&& unsafe { !MonitorFromWindow(handle, MONITOR_DEFAULTTONULL).0.is_null() }
+	{
+		// SAFETY: EnumWindows passes the exclusive vector pointer from windows().
 		unsafe { &mut *(data.0 as *mut Vec<HWND>) }.push(handle);
 	}
 	true.into()
+}
+
+fn shell_or_tool(handle: HWND) -> bool {
+	// SAFETY: both queries accept a top-level HWND and retain no references.
+	unsafe { handle == GetShellWindow() || GetWindowLongW(handle, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 }
 }
 
 fn app_name(handle: HWND) -> String {
@@ -1116,3 +1199,6 @@ mod tests {
 		}
 	}
 }
+
+#[cfg(test)]
+mod test;

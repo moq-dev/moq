@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
+import { Path } from "@moq/net";
 import * as z from "zod/mini";
 import { u53 } from "./integers.ts";
 import type { RelativeBroadcast } from "./path.ts";
 import {
 	checkRenditions,
+	checkResolvable,
 	DuplicateRendition,
 	encode,
 	type Root,
@@ -20,9 +22,47 @@ import { track } from "./track.ts";
 
 test("base catalog preserves unknown sections", () => {
 	const extended = { video: { renditions: {} }, scte35: { spliceId: 42 } };
-	const parsed = RootSchema.parse(extended) as Record<string, unknown>;
+	const parsed = RootSchema.parse(extended);
 	// A base consumer validates the known fields but keeps the unknown section untouched.
 	expect(parsed.scte35).toEqual({ spliceId: 42 });
+	expect(encode(parsed)).toEqual(extended);
+});
+
+test("encode refuses the same malformed renditions as decode", () => {
+	const container = { kind: "legacy" } as const;
+	const video = { codec: "avc1.64001f", container };
+	const audio = { codec: "opus", container, sampleRate: u53(48_000), numberOfChannels: u53(2) };
+	const refuse = (root: Root) => {
+		expect(RootSchema.safeParse(root).success).toBe(false);
+		expect(() => encode(root)).toThrow();
+	};
+	for (const fov of [0, -90, 360.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+		const projection = { kind: "equirectangular", fov } as const;
+		refuse({ video: { renditions: { video, bad: { ...video, projection } } } });
+	}
+	for (const field of ["codedWidth", "codedHeight", "displayAspectWidth", "displayAspectHeight"]) {
+		refuse({ video: { renditions: { bad: { ...video, [field]: u53(0) } } } });
+	}
+	for (const field of ["sampleRate", "numberOfChannels"]) {
+		refuse({ audio: { renditions: { bad: { ...audio, [field]: u53(0) } } } });
+	}
+	for (const channels of [1, 2, 6, 8]) {
+		const bad = { ...audio, layout: "ambisonic", numberOfChannels: u53(channels) };
+		refuse({ audio: { renditions: { audio, bad } } });
+	}
+});
+
+test("thumbnail tracks round-trip with their image size and reference", () => {
+	const small = { track: "preview.jpg", mime: "image/jpeg", width: u53(320), height: u53(180) };
+	const catalog = { thumbnail: { renditions: { small: { version: 4, ...small } } } };
+	const parsed = RootSchema.parse(catalog);
+	expect(parsed.thumbnail?.renditions.small).toEqual(small);
+	expect(encode(parsed)).toEqual(catalog);
+	expect(encode({ thumbnail: { renditions: {} } })).toEqual({});
+	for (const width of [u53(0), u53(2 ** 32)]) {
+		const invalid = { ...small, width };
+		expect(() => encode({ thumbnail: { renditions: { invalid } } })).toThrow();
+	}
 });
 
 test("extended schema validates app sections", () => {
@@ -224,6 +264,17 @@ test("an old root archive is ignored", () => {
 const avc = { codec: "avc1.64001f", container: { kind: "legacy" } };
 const opus = { codec: "opus", sampleRate: 48000, numberOfChannels: 2, container: { kind: "legacy" } };
 
+test("publishers refuse negative frame rates and accept zero and fractional rates", () => {
+	const root = RootSchema.parse({ video: { renditions: { hd: { ...avc, framerate: 29.97 } } } });
+	const hd = root.video?.renditions.hd;
+	if (!hd) throw new Error("missing video rendition");
+	expect(encode(root).video?.renditions.hd?.framerate).toBe(29.97);
+	hd.framerate = 0;
+	expect(encode(root).video?.renditions.hd?.framerate).toBeUndefined();
+	hd.framerate = -0.5;
+	expect(() => encode(root)).toThrow();
+});
+
 test("a rendition without a track name subscribes to its ID", () => {
 	const parsed = RootSchema.parse({ video: { renditions: { hd: avc } }, audio: { renditions: { en: opus } } });
 	const video = parsed.video?.renditions.hd;
@@ -322,6 +373,7 @@ test("a newer entry is skipped", () => {
 		video: { renditions: { compat: avc, next: { version: 5, codec: 42 } } },
 		audio: { renditions: { next: { version: 6 } } },
 		text: { renditions: { next: { version: 5 } } },
+		thumbnail: { renditions: { next: { version: 5 } } },
 		json: { tracks: { next: { version: 5 } } },
 		binary: { tracks: { next: { version: 5, mode: [] } } },
 		include: { next: { version: 5, broadcast: 7 } },
@@ -335,6 +387,7 @@ test("a newer entry is skipped", () => {
 		video: { next: 5 },
 		audio: { next: 6 },
 		text: { next: 5 },
+		thumbnail: { next: 5 },
 		json: { next: 5 },
 		binary: { next: 5 },
 		include: { next: 5 },
@@ -388,4 +441,37 @@ test("encode writes unknown containers and projections back verbatim", () => {
 
 	// Reparsing the written catalog lands on the same value.
 	expect(RootSchema.parse(written)).toEqual(RootSchema.parse(catalog));
+});
+
+test("MPEG-TS rejects reserved and out-of-range PIDs", () => {
+	for (const pid of [0, 1, 8190, 8191, 8192, 1.5]) {
+		for (const mpegts of [
+			{ tracks: { a: { pid } } },
+			{ program: { programNumber: 1, transportStreamId: 2, pmtPid: pid } },
+			{ passthrough: { track: "ts", pcrPid: pid } },
+			{ si: { [pid]: { 0: { track: "si" } } } },
+		])
+			expect(RootSchema.safeParse({ mpegts }).success).toBe(pid === 1 || pid === 8190);
+	}
+});
+
+const mpegtsCases = (await Bun.file(
+	new URL("../../../../rs/moq-mux/src/container/ts/test_data/catalog.json", import.meta.url),
+).json()) as { valid: boolean; base?: string; catalog: unknown }[];
+
+test("MPEG-TS catalog validation agrees with moq-mux", () => {
+	for (const { valid, base, catalog } of mpegtsCases) {
+		if (base) {
+			const parsed = RootSchema.parse(catalog);
+			const resolve = () => checkResolvable(parsed, Path.from(base));
+			if (valid) expect(resolve).not.toThrow();
+			else expect(resolve).toThrow();
+		} else expect(RootSchema.safeParse(catalog).success).toBe(valid);
+	}
+});
+
+test("a publisher cannot add a conflicting MPEG-TS track after parsing", () => {
+	const root = RootSchema.parse({ video: { renditions: { ts: avc } } });
+	root.mpegts = { passthrough: { track: "ts", randomAccess: false } };
+	expect(() => encode(root)).toThrow();
 });

@@ -1326,7 +1326,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			self.keep_stats(pid, Some(stats::Stream::new(".ts", stats::Class::Data)));
 			drop(section);
 		}
-		self.unclocked.remove(&pid);
 		if let Some(stream) = self.streams.get_mut(&pid)
 			&& let Stream::PesPacket(stream) = &mut *stream
 		{
@@ -1341,20 +1340,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			);
 		}
 		units += self.finish_stream(pid)?;
-		if let Some(stream) = self.streams.get(&pid) {
-			// A verbatim entry leaves with its stream; a decoded track's is recorded here.
-			if let Some(name) = self.recorded_media.remove(&pid)
-				&& stream.media_track_name().is_some()
-				&& let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit()?.ext)
-			{
-				mpegts.tracks.remove(&name);
-			}
-		}
-		if let Some(stream) = self.streams.remove(&pid) {
-			// Finishing can publish a held frame, which its counters then include.
-			self.keep_stats(pid, stream.stats());
-			drop(stream);
-		}
+		// Retire the rendition first. A snapshot that still offers it without its PID
+		// or language would make a selective export cancel the track before its tail.
+		drop(self.retire_stream(pid));
+		self.remove_media_track(pid)?;
 		if unplaced > 0 {
 			*self.unplaced.entry(pid.as_u16()).or_default() += unplaced;
 		}
@@ -1529,6 +1518,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			&& let Some(stream @ (Stream::H264 { .. } | Stream::H265 { .. })) = self.streams.get_mut(&pid)
 		{
 			// Video names no format it refuses.
+			let _record = self.catalog.reserve();
 			let units = stream.write(pending, false)?.units;
 			self.published |= units > 0;
 			self.liveness.delivered(pid.as_u16(), units);
@@ -1564,6 +1554,12 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			return self.damage(pid, &malformed!("PES payload truncated before its declared length"));
 		}
 
+		// Configuring lazy audio releases its own reservation inside write. Keep the first
+		// snapshot gated until record_media_track adds the PID and language alongside it.
+		let _record = (self.supports_mpegts
+			&& matches!(stream, Stream::Aac(_) | Stream::Legacy(_))
+			&& !self.recorded_media.contains_key(&pid))
+		.then(|| self.catalog.reserve());
 		let Wrote { units, refused } = stream.write(pending, batched)?;
 		self.published |= units > 0;
 		self.liveness.delivered(pid.as_u16(), units);
@@ -1691,12 +1687,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// The refused stream may have been the last that moves the program clock, which the PCR
 		// then has to advance across a wrap for the streams left.
 		self.media_clock &= self.streams.values().any(Stream::media);
-		// A verbatim entry leaves with its stream; a decoded track's was recorded apart.
-		if let Some(name) = self.recorded_media.remove(&pid)
-			&& let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit()?.ext)
-		{
-			mpegts.tracks.remove(&name);
-		}
+		self.remove_media_track(pid)?;
 		*self.refused.entry(pid.as_u16()).or_default() += 1;
 		tracing::warn!(pid = pid.as_u16(), why, "refused a stream");
 		Ok(())
@@ -1842,6 +1833,16 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		Ok(())
 	}
 
+	/// Remove the metadata recorded separately for a decoded track. Verbatim streams own theirs.
+	fn remove_media_track(&mut self, pid: Pid) -> Result<()> {
+		if let Some(name) = self.recorded_media.remove(&pid)
+			&& let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit()?.ext)
+		{
+			mpegts.tracks.remove(&name);
+		}
+		Ok(())
+	}
+
 	/// Pick the imported program from a whole PAT and learn its PMT PID, so `decode_at`
 	/// reassembles that PMT and no other. A PAT naming another PID for the program moves the
 	/// reassembler there, and the catalog's `program.pmtPid` with it.
@@ -1854,6 +1855,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		let Some((entry, alone)) = select(self.program, pat)? else {
 			return Ok(());
 		};
+		ensure!(
+			(1..=8190).contains(&entry.pmt_pid.as_u16()),
+			"invalid PMT PID {}",
+			entry.pmt_pid.as_u16()
+		);
 		let identity = (pat.transport_stream_id, entry.program_number);
 		if let Some((transport_stream_id, program_number)) = self.identity
 			&& (transport_stream_id, program_number) != identity
@@ -1968,7 +1974,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			self.streams.values().all(Stream::placed),
 			"TS private PES reached end of input without a media timestamp"
 		);
-		// EOF releases the decoder reservations of a short source.
+		// EOF can configure the last decoder too. Publish its PID with its rendition.
+		let _record = self.reserve();
 		self.initial_reservation = None;
 		for pid in self.streams.keys().copied().collect::<Vec<_>>() {
 			let units = self.finish_stream(pid)?;
@@ -2196,16 +2203,10 @@ impl Retained {
 			if add == 0 {
 				return true;
 			}
-			let mut held = used.load(Ordering::Relaxed);
-			loop {
-				let Some(sum) = held.checked_add(add).filter(|&sum| sum <= max) else {
-					return false;
-				};
-				match used.compare_exchange_weak(held, sum, Ordering::Relaxed, Ordering::Relaxed) {
-					Ok(_) => return true,
-					Err(actual) => held = actual,
-				}
-			}
+			used.try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+				held.checked_add(add).filter(|&sum| sum <= max)
+			})
+			.is_ok()
 		};
 		ensure!(
 			reserve(&self.staging.bytes, bytes, STAGING_BYTES_MAX),

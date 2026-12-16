@@ -1,0 +1,54 @@
+name: Native checks
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: BBB rendition alignment
+            recipe: pub check-bbb
+            shell: .#rs
+            uncached: true
+          # libmoq's C fixtures link a Rust staticlib from outside cargo, so a
+          # stale `rs/libmoq/native-libs/*.txt` breaks them and no cargo build.
+          - name: libmoq C fixtures
+            recipe: rs c-tests
+            shell: .#rs
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # mbx inherits a prediction manifest from earlier Cargo.lock states in history.
+          fetch-depth: 0
+          filter: blob:none
+
+      - uses: ./.github/actions/nix
+
+      # Writes from `main`, like every Rust cache user there.
+      - name: Rust cache
+        if: ${{ !matrix.uncached }}
+        uses: ./.github/actions/rust-cache
+
+      # Inside the job's hour, so a workload that overruns fails the job, where the
+      # failure-based triage sees it, instead of cancelling it, and later steps still run.
+      - name: Run workload
+        id: workload
+        timeout-minutes: 55
+        run: nix develop ${{ matrix.shell }} --command just ${{ matrix.recipe }}
+        env:
+          NEXTEST_PROFILE: default

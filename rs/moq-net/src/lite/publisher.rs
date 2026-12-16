@@ -1,4 +1,5 @@
 use crate::driver::Transport;
+use crate::transport::open::{Admit, Cursor};
 use crate::transport::poll::Session as _;
 
 use crate::model::record::Report;
@@ -7,7 +8,7 @@ use crate::{SessionError, datagram, frame, group, origin, track};
 use rangemap::RangeMap;
 use std::{
 	borrow::Cow,
-	collections::{BTreeMap, HashMap, VecDeque},
+	collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
 	ops::{Bound, ControlFlow, Range},
 	sync::{
 		Arc, Mutex,
@@ -27,7 +28,8 @@ use crate::{
 	util::{Idle, SendCell},
 };
 
-use super::Version;
+use super::{Version, error::protocol_violation};
+use crate::coding::{Recv as Received, ResetKind};
 
 #[cfg(test)]
 mod accounting_model;
@@ -187,8 +189,10 @@ impl Shared {
 	/// the node `node` that claims it: this node's own when it serves the claim itself,
 	/// else the claim it follows to `node`. `None` when nothing reaches that node or the
 	/// way would lead back to the peer. A request naming no node resolves through any
-	/// route. Waits while the session the request would leave on has yet to serve the claim,
-	/// whether or not the request names a node.
+	/// route, unless it pins an identity whose tier the router knows blocked, as when a
+	/// newer epoch no route reaches outranks the rest: it is then `None` too. Waits while the
+	/// session the request would leave on has yet to serve the claim, whether or not the
+	/// request names a node.
 	fn poll_node_filter(
 		&self,
 		origin: origin::Consumer,
@@ -203,11 +207,15 @@ impl Shared {
 			// serving it lands its route in the origin, each on its own task. A peer that
 			// asks the moment it hears must find that route, not an origin without one.
 			if let Some(claim) = claim {
-				let _ = ready!(
-					origin
-						.route_node()
-						.poll_forward(self.peer_setup.tag(), None, &claim, waiter)
-				);
+				let node = origin.route_node();
+				let tag = self.peer_setup.tag();
+				let via = ready!(node.poll_forward(tag, None, &claim, waiter));
+				// The origin filters out the peer's own and hidden routes before ranking
+				// epochs. Only fall back if it can still serve the winning tier or the
+				// router knows no claim of this identity.
+				if via.is_none() && node.blocks_for(tag, &claim) {
+					return Poll::Ready(None);
+				}
 			}
 			return Poll::Ready(Some(origin));
 		};
@@ -320,12 +328,15 @@ impl Publisher {
 impl Publisher {
 	/// What the session's route layer answers the peer from (lite-07). `routing` is
 	/// whether this side's SETUP declared a Node ID.
-	pub fn route_publish(&self, routing: bool) -> super::subscriber::route_stream::Publish {
+	pub fn route_publish(
+		&self,
+		start: super::subscriber::route_stream::Start,
+	) -> super::subscriber::route_stream::Publish {
 		super::subscriber::route_stream::Publish {
 			origin: self.shared.origin.clone(),
 			auth: self.shared.auth.clone(),
 			withdrawal: self.shared.withdrawal.clone(),
-			routing,
+			start,
 		}
 	}
 
@@ -393,7 +404,7 @@ impl Publisher {
 		let mut run = AnnounceRun::new(crate::Path::default(), self_origin, version);
 		run.auth =
 			auth.map(|handle| crate::auth::Gate::new(handle, crate::Path::empty(), crate::auth::Direction::Publish));
-		kio::wait(|waiter| run.poll(stream, origin, announced, waiter)).await
+		kio::wait(|waiter| run.poll(stream, origin, announced, waiter, || Error::ProtocolViolation)).await
 	}
 }
 
@@ -433,13 +444,9 @@ impl kio::Task for Control {
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
 		if let Err(err) = ready!(self.poll_serve(waiter)) {
-			let err = lite::error::control(&mut self.shared.session.clone(), err);
 			// A requester may give up before its request is even read: routine, like a
 			// request cancelled later (`RequestServe::poll`).
-			match is_cancel(&err) {
-				true => tracing::debug!(%err, "control stream cancelled"),
-				false => tracing::warn!(%err, "control stream error"),
-			}
+			tracing::debug!(%err, "control stream ended");
 		}
 		Poll::Ready(())
 	}
@@ -450,12 +457,10 @@ impl Control {
 		loop {
 			match &mut self.state {
 				ControlState::Start { stream } => {
-					let kind = match ready!(stream.reader.poll_decode::<lite::ControlType>(waiter)) {
-						Ok(kind) => Some(kind),
-						// The only way a type decodes invalid is an unknown value.
-						Err(Error::Decode(crate::DecodeError::InvalidValue)) => None,
-						Err(err) => return Poll::Ready(Err(err)),
-					};
+					// An unknown extension type is still a well-formed varint.
+					let kind =
+						ready!(stream.reader.poll_recv_with(waiter, |r| r.varint())).required(&self.shared.session)?;
+					let kind = lite::ControlType::try_from(kind).ok();
 					let version = self.shared.version;
 					// PROBE is lite-03+, GOAWAY lite-04+, the Track Stream lite-05+, and the Auth and
 					// Tracks Streams lite-07+.
@@ -501,7 +506,9 @@ impl Control {
 						}
 						lite::ControlType::Auth => ControlState::Auth(AuthServe::new(self.shared.clone(), stream)?),
 						lite::ControlType::Goaway => ControlState::Goaway { stream },
-						lite::ControlType::Session => return Poll::Ready(Err(Error::UnexpectedStream)),
+						lite::ControlType::Session => {
+							return Poll::Ready(Err(protocol_violation(&self.shared.session, Error::UnexpectedStream)));
+						}
 					};
 				}
 				ControlState::Announce(serve) => return serve.poll(waiter),
@@ -516,12 +523,16 @@ impl Control {
 					let uri = ready!(
 						stream
 							.reader
-							.poll_decode_with(waiter, |r| { Ok(lite::Goaway::decode(r, version)?.uri.into_owned()) })
-					)?;
+							.poll_recv_with(waiter, |r| { Ok(lite::Goaway::decode(r, version)?.uri.into_owned()) })
+					)
+					.required(&self.shared.session)?;
 					tracing::info!(uri_len = uri.len(), "received goaway");
 
 					if !self.shared.client && !uri.is_empty() {
-						return Poll::Ready(Err(Error::ProtocolViolation));
+						return Poll::Ready(Err(protocol_violation(
+							&self.shared.session,
+							"client sent a GOAWAY redirect",
+						)));
 					}
 					// moq-lite has no timeout field on the wire.
 					let goaway = match uri.is_empty() {
@@ -529,7 +540,10 @@ impl Control {
 						false => crate::goaway::Goaway::redirect(uri),
 					};
 
-					self.shared.goaway.record(goaway)?;
+					self.shared
+						.goaway
+						.record(goaway)
+						.map_err(|err| protocol_violation(&self.shared.session, err))?;
 					return Poll::Ready(Ok(()));
 				}
 				ControlState::Done => return Poll::Ready(Ok(())),
@@ -555,6 +569,14 @@ struct AuthServe {
 	unsupported: bool,
 }
 
+impl Shared {
+	fn auth_violation(&self) -> Error {
+		let err = protocol_violation(&self.session, "malformed AUTH stream");
+		self.auth.close(err.clone());
+		err
+	}
+}
+
 impl AuthServe {
 	fn new(shared: Arc<Shared>, stream: Stream<Transport, Version>) -> Result<Self, Error> {
 		// The Auth Stream is lite-07+ only.
@@ -572,22 +594,12 @@ impl AuthServe {
 	}
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
-		let res = ready!(self.poll_serve(waiter)).map_err(crate::auth::protocol_error);
+		let res = ready!(self.poll_serve(waiter));
 		let err = match res {
 			Ok(()) if self.unsupported => Error::Stream(StreamError::NotSupported),
 			Ok(()) => Error::Stream(StreamError::Cancel),
 			Err(err) => {
-				match &err {
-					Error::Stream(StreamError::Cancel)
-					| Error::Stream(StreamError::NotSupported)
-					| Error::Stream(_)
-					| Error::Session(_)
-					| Error::Transport(_)
-					| Error::IdleTimeout => {
-						tracing::debug!(%err, "auth stream ended")
-					}
-					err => tracing::warn!(%err, "auth stream error"),
-				}
+				tracing::debug!(%err,"auth stream ended");
 				if let Some(stream) = self.stream.take() {
 					stream.writer.abort(&err);
 				}
@@ -596,10 +608,6 @@ impl AuthServe {
 		};
 		if let Some(serving) = &self.serving {
 			serving.end(err.clone());
-		}
-		if matches!(err, Error::ProtocolViolation) {
-			self.shared.auth.close(err.clone());
-			return Poll::Ready(Err(err));
 		}
 		Poll::Ready(Ok(()))
 	}
@@ -610,7 +618,13 @@ impl AuthServe {
 		let issue = match &self.serving {
 			Some(serving) => serving.issue.clone(),
 			None => {
-				let msg = ready!(stream.reader.poll_decode::<lite::Auth>(waiter))?;
+				let msg = match ready!(stream.reader.poll_recv::<lite::Auth>(waiter)) {
+					Received::Message(msg) => msg,
+					Received::Reset(err, _) => return Poll::Ready(Err(err)),
+					Received::Ended | Received::Truncated(_) | Received::Malformed(_) => {
+						return Poll::Ready(Err(self.shared.auth_violation()));
+					}
+				};
 				let serving = crate::auth::Serving::new(self.shared.auth.clone());
 				let issue = serving.issue.clone();
 				match self.shared.auth.acceptor() {
@@ -648,15 +662,15 @@ impl AuthServe {
 
 			// The presenter withdrew the token, by FIN or by a cancelling reset, or its
 			// stream died.
-			if let Poll::Ready(res) = stream.reader.poll_read_chunk(waiter, 1).map(|res| {
-				res.and_then(|chunk| match chunk {
-					None => Ok(()),
-					Some(_) => Err(Error::ProtocolViolation),
-				})
-			}) {
+			if let Poll::Ready(res) = stream.reader.poll_recv::<NoUpdate>(waiter) {
 				match res {
-					Ok(()) | Err(Error::Stream(crate::StreamError::Cancel)) => {}
-					Err(err) => return Poll::Ready(Err(err)),
+					Received::Ended => {}
+					Received::Reset(_, ResetKind::Stream(code)) if code == StreamError::Cancel.to_code() => {}
+					Received::Reset(err, _) => return Poll::Ready(Err(err)),
+					Received::Truncated(_) | Received::Malformed(_) => {
+						return Poll::Ready(Err(self.shared.auth_violation()));
+					}
+					Received::Message(never) => match never {},
 				}
 				// That is why the token ended, whether or not our own FIN reaches a
 				// presenter that left.
@@ -843,23 +857,10 @@ impl ProbeServe {
 		// The stream carried the target, so it lapses with it, back to another open
 		// stream's target if a replacement already sent one.
 		self.shared.clear_peer_target(self.id);
-		match res {
-			Ok(()) => tracing::debug!("probe stream closed"),
-			Err(err) => {
-				self.stream.take().expect("stream present").writer.abort(&err);
-				match err {
-					// The session or the peer ended it cleanly: not an error for the control stream.
-					Error::Stream(StreamError::Cancel) | Error::Session(crate::SessionError::Cancel) => {
-						tracing::debug!(%err, "probe stream cancelled")
-					}
-					err => {
-						tracing::warn!(%err, "probe stream error");
-						return Poll::Ready(Err(err));
-					}
-				}
-			}
+		if let Err(err) = &res {
+			self.stream.take().expect("stream present").writer.abort(err);
 		}
-		Poll::Ready(Ok(()))
+		Poll::Ready(res)
 	}
 
 	fn poll_probe(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
@@ -874,7 +875,11 @@ impl ProbeServe {
 			// consumed so buffered bytes cannot hide the peer's FIN or a malformed
 			// complete message.
 			loop {
-				match stream.reader.poll_decode_maybe::<lite::Probe>(waiter) {
+				match stream
+					.reader
+					.poll_recv::<lite::Probe>(waiter)
+					.map(|msg| msg.optional(&self.shared.session))
+				{
 					Poll::Ready(Ok(Some(probe))) => {
 						let target = probe.bitrate.map(crate::bandwidth::Rate::from_bps);
 						self.shared
@@ -996,7 +1001,7 @@ impl AnnounceServe {
 		// Reading the ANNOUNCE_REQUEST.
 		let interest = wait!(Decode => {
 			let stream = self.stream.as_mut().expect("stream present");
-			stream.reader.poll_decode::<lite::AnnounceRequest>(waiter)
+			stream.reader.poll_recv::<lite::AnnounceRequest>(waiter).map(|msg| msg.announce().required(&self.shared.session))
 		})?;
 		let prefix: crate::Path = interest.prefix.clone();
 		// The identity whose routes we filter out. Lite-04/05 carry it per
@@ -1027,7 +1032,7 @@ impl AnnounceServe {
 			if withdrawing {
 				run.withdraw(stream, origin, announced)?;
 			}
-			let res = ready!(run.poll(stream, origin, announced, waiter));
+			let res = ready!(run.poll(stream, origin, announced, waiter, || protocol_violation(&self.shared.session,"unexpected bytes after ANNOUNCE_REQUEST")));
 			if let Err(err) = res {
 				Self::abort(&mut self.stream, origin.root(), err);
 			}
@@ -1038,17 +1043,7 @@ impl AnnounceServe {
 
 	/// End the stream on an error, quietly when the session is only closing.
 	fn abort(stream: &mut Option<Stream<Transport, Version>>, prefix: &crate::Path, err: Error) {
-		match &err {
-			Error::Stream(StreamError::Cancel)
-			| Error::Session(crate::SessionError::Cancel)
-			| Error::Transport(_)
-			| Error::IdleTimeout => {
-				tracing::debug!(%prefix, "announcing cancelled");
-			}
-			err => {
-				tracing::warn!(%err, %prefix, "announcing error");
-			}
-		}
+		tracing::debug!(%err, %prefix, "announce stream ended");
 		stream.take().expect("stream present").writer.abort(&err);
 	}
 
@@ -1462,6 +1457,7 @@ impl AnnounceRun {
 		origin: &origin::Consumer,
 		announced: &mut origin::Routes,
 		waiter: &kio::Waiter,
+		violation: impl FnOnce() -> Error,
 	) -> Poll<Result<(), Error>> {
 		if matches!(self.phase, AnnouncePhase::Init) {
 			// Start from the grant the setup token earns, so the initial set never
@@ -1510,8 +1506,13 @@ impl AnnounceRun {
 				continue;
 			}
 
-			if let Poll::Ready(res) = stream.reader.poll_closed(waiter) {
-				return Poll::Ready(res);
+			if let Poll::Ready(res) = stream.reader.poll_recv::<NoUpdate>(waiter) {
+				return Poll::Ready(match res {
+					Received::Ended => Ok(()),
+					Received::Reset(err, _) => Err(err),
+					Received::Malformed(_) | Received::Truncated(_) => Err(violation()),
+					Received::Message(never) => match never {},
+				});
 			}
 			if self.initial == Some(0) {
 				stream.writer.buffer(&lite::AnnounceBroadcast::Synced { prefix: 0 })?;
@@ -1571,18 +1572,6 @@ impl AnnounceRun {
 			}
 		}
 	}
-}
-
-/// Whether an error means the stream was walked away from, rather than a fault worth a warning.
-fn is_cancel(err: &Error) -> bool {
-	// TODO better classify WebTransport errors.
-	matches!(
-		err,
-		Error::Stream(StreamError::Cancel)
-			| Error::Session(crate::SessionError::Cancel)
-			| Error::Transport(_)
-			| Error::IdleTimeout
-	)
 }
 
 /// One kind of request stream (TRACK, SUBSCRIBE, FETCH), served by [`RequestServe`].
@@ -1663,7 +1652,7 @@ trait Request: Sized {
 
 /// The update of a request that takes none: any byte after the request is a violation.
 #[derive(Debug)]
-enum NoUpdate {}
+pub(super) enum NoUpdate {}
 
 impl<'a> Decode<'a, Version> for NoUpdate {
 	fn decode(_: &mut Decoder<'a>, _: Version) -> Result<Self, DecodeError> {
@@ -1783,8 +1772,6 @@ struct RequestServe<R: Request> {
 	track: Cow<'static, str>,
 	// A reply that always has another group ready still lets the session's other tasks run.
 	budget: kio::coop::Budget,
-	// The requester's update failed to decode: the peer's fault, unlike a failed reply.
-	malformed: bool,
 	// The requester cleanly FINed its send direction (accepted on lite-07 SUBSCRIBE: no further
 	// updates, deliver the requested ranges and FIN once accounted for).
 	peer_fin: bool,
@@ -1831,7 +1818,6 @@ impl<R: Request> RequestServe<R> {
 			broadcast: Default::default(),
 			track: Default::default(),
 			budget: kio::coop::Budget::new(32),
-			malformed: false,
 			peer_fin: false,
 		}
 	}
@@ -1857,23 +1843,9 @@ impl<R: Request> RequestServe<R> {
 				tracing::debug!(broadcast = %crate::path::Rooted(self.shared.origin.root(), &self.broadcast), track = %self.track(), "{} complete", R::KIND);
 				Poll::Ready(Ok(()))
 			}
-			// The peer's own malformed bytes are a control violation, even after request setup.
-			Err(err) if matches!(self.state, RequestState::Decode) || self.malformed => Poll::Ready(Err(err)),
+			Err(err) if matches!(self.state, RequestState::Decode) => Poll::Ready(Err(err)),
 			Err(err) => {
-				match &err {
-					err if is_cancel(err) => {
-						tracing::debug!(broadcast = %crate::path::Rooted(self.shared.origin.root(), &self.broadcast), track = %self.track(), "{} cancelled", R::KIND)
-					}
-					Error::Stream(StreamError::Unauthorized) => {
-						tracing::info!(broadcast = %crate::path::Rooted(self.shared.origin.root(), &self.broadcast), track = %self.track(), "{} unauthorized", R::KIND)
-					}
-					Error::Stream(StreamError::Old) => {
-						tracing::debug!(broadcast = %crate::path::Rooted(self.shared.origin.root(), &self.broadcast), track = %self.track(), "{} expired", R::KIND)
-					}
-					err => {
-						tracing::warn!(broadcast = %crate::path::Rooted(self.shared.origin.root(), &self.broadcast), track = %self.track(), %err, "{} error", R::KIND)
-					}
-				}
+				tracing::debug!(broadcast = %crate::path::Rooted(self.shared.origin.root(), &self.broadcast), track = %self.track(), %err, "{} ended", R::KIND);
 				self.stream.take().expect("stream present").writer.abort(&err);
 				Poll::Ready(Ok(()))
 			}
@@ -1942,7 +1914,8 @@ impl<R: Request> RequestServe<R> {
 			match &mut self.state {
 				RequestState::Decode => {
 					let version = self.shared.version;
-					let msg = ready!(stream.reader.poll_decode_with(waiter, |r| R::decode(r, version)))?;
+					let msg = ready!(stream.reader.poll_recv_with(waiter, |r| R::decode(r, version)))
+						.required(&self.shared.session)?;
 					self.history = Some(R::Update::state(&msg, version));
 					let (broadcast, track) = R::target(&msg);
 					self.broadcast = broadcast.clone();
@@ -2050,19 +2023,13 @@ impl<R: Request> RequestServe<R> {
 					if delivered {
 						self.settle();
 					}
-					let closed = ready!(self.poll_closed(waiter));
-					// Let go of the request now, not when the serve is dropped.
+					// A FIN or reset both release the hold. A stray byte closes the
+					// session in poll_requester before we let go of the request.
+					let _ = ready!(self.poll_closed(waiter));
 					self.state = RequestState::Finish {
 						finished: true,
 						stale: None,
 					};
-					// A FIN or a reset both end the requester's interest; only a stray byte
-					// is a fault.
-					if let Err(err) = closed
-						&& !is_cancel(&err)
-					{
-						return Poll::Ready(Err(err));
-					}
 					if delivered {
 						return Poll::Ready(Ok(()));
 					}
@@ -2098,15 +2065,17 @@ impl<R: Request> RequestServe<R> {
 	/// its send direction.
 	fn poll_requester(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Resolved<R>>, Error>> {
 		let stream = self.stream.as_mut().expect("stream present");
-		let res = ready!(stream.reader.poll_decode_maybe::<R::Update>(waiter)).and_then(|update| {
-			let Some(update) = update else { return Ok(None) };
-			let history = self.history.as_mut().expect("seeded by the request");
-			Ok(Some(update.resolve(history)?))
-		});
-		if let Err(err) = &res {
-			self.malformed = matches!(err, Error::Decode(_));
-		}
-		Poll::Ready(res)
+		let update = ready!(stream.reader.poll_recv::<R::Update>(waiter)).optional(&self.shared.session)?;
+		let Some(update) = update else {
+			return Poll::Ready(Ok(None));
+		};
+		let history = self.history.as_mut().expect("seeded by the request");
+		Poll::Ready(
+			update
+				.resolve(history)
+				.map(Some)
+				.map_err(|err| protocol_violation(&self.shared.session, err)),
+		)
 	}
 
 	/// Ready with `Old` once a finishing reply's group goes stale while its bytes wait.
@@ -3917,22 +3886,6 @@ impl Steerings {
 	}
 }
 
-/// Which groups a run's cursor hands out.
-#[derive(Clone, Copy)]
-enum Admit {
-	/// None: a group waits for credit it can make room for, so the backlog waits in the cache.
-	None,
-	/// Any, in the subscription's order.
-	All,
-	/// Any, the group ranked highest by the policy it would go out at now first: one that gave
-	/// way may wait among them, or the ranges rank at more than one policy.
-	Best,
-	/// Behind a group waiting for credit it cannot make room for, ranked here: the group ranked
-	/// highest by the policy it would go out at now, if it outranks that one; see
-	/// [`TrackRun::poll_track`].
-	Above((i8, i64)),
-}
-
 /// What one lite-07 range ranks its groups by: its policy, until a group ages past its budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Steering {
@@ -4226,10 +4179,13 @@ enum Single {
 
 /// A lite-07 subscription's answers, one per range.
 struct Ranges {
-	/// Each live range's answer, by Range ID.
-	states: std::collections::BTreeMap<u64, RangeState>,
-	/// How many of `states` still wait, so a pass with none waiting costs nothing.
-	waiting: usize,
+	/// Only unanswered IDs are needed: retirement and an answer both forget the range.
+	waiting: BTreeMap<u64, Unstarted>,
+	/// Placed ranges waiting for the live edge or the start of the whole feed.
+	edge: BTreeSet<u64>,
+	feed: BTreeSet<u64>,
+	/// New or changed placements to answer on the next pass.
+	due: BTreeSet<u64>,
 	/// How many of those waiting start at the oldest group, so a pass with none costs nothing.
 	oldest: usize,
 	delivery: Delivery,
@@ -4237,16 +4193,6 @@ struct Ranges {
 	/// delivery to resolve or for the first SUBSCRIBE_START, `Duration::MAX` with none held. An
 	/// unjudged `OLD` among them names no wider, since a widening since never judged it.
 	held_narrowest: Duration,
-}
-
-/// One lite-07 range's answer.
-#[derive(Clone, Copy, Debug)]
-enum RangeState {
-	/// No SUBSCRIBE_START yet: the range as it was asked.
-	Waiting(Unstarted),
-	/// Answered by its SUBSCRIBE_START, or by SUBSCRIBE_END at group 0 on a track that ended
-	/// before its first group.
-	Started,
 }
 
 /// Where a lite-07 subscription's delivery starts, and what holds the drops a subscriber
@@ -4278,8 +4224,10 @@ impl Answer {
 				held_end: None,
 			}),
 			(true, true) => Self::Ranges(Ranges {
-				states: Default::default(),
-				waiting: 0,
+				waiting: BTreeMap::new(),
+				edge: BTreeSet::new(),
+				feed: BTreeSet::new(),
+				due: BTreeSet::new(),
 				oldest: 0,
 				delivery: Delivery::Unresolved {
 					served: None,
@@ -4324,7 +4272,7 @@ impl Answer {
 	/// How many lite-07 ranges still wait for their SUBSCRIBE_START.
 	fn waiting(&self) -> usize {
 		match self {
-			Self::Ranges(ranges) => ranges.waiting,
+			Self::Ranges(ranges) => ranges.waiting.len(),
 			_ => 0,
 		}
 	}
@@ -4369,51 +4317,37 @@ impl Ranges {
 	/// Ask range `id` as `asked`, waiting for its SUBSCRIBE_START.
 	fn ask(&mut self, id: u64, asked: Unstarted) {
 		self.retire(id);
-		self.states.insert(id, RangeState::Waiting(asked));
-		self.waiting += 1;
+		self.waiting.insert(id, asked);
 		self.oldest += usize::from(asked.oldest);
 	}
 
-	/// Forget range `id`: one retired before its start resolved is owed no SUBSCRIBE_START.
+	/// A retired or answered range is owed no further SUBSCRIBE_START.
 	fn retire(&mut self, id: u64) {
-		if let Some(RangeState::Waiting(asked)) = self.states.remove(&id) {
-			self.waiting -= 1;
+		if let Some(asked) = self.waiting.remove(&id) {
 			self.oldest -= usize::from(asked.oldest);
-		}
-	}
-
-	/// Mark range `id` answered.
-	fn answer(&mut self, id: u64) {
-		if let Some(state) = self.states.get_mut(&id) {
-			if let RangeState::Waiting(asked) = state {
-				self.waiting -= 1;
-				self.oldest -= usize::from(asked.oldest);
-			}
-			*state = RangeState::Started;
+			self.edge.remove(&id);
+			self.feed.remove(&id);
+			self.due.remove(&id);
 		}
 	}
 
 	/// The ranges still waiting, by Range ID, each as it was asked.
 	fn waiting(&self) -> impl Iterator<Item = (u64, Unstarted)> + '_ {
-		self.states.iter().filter_map(|(id, state)| match state {
-			RangeState::Waiting(asked) => Some((*id, *asked)),
-			RangeState::Started => None,
-		})
+		self.waiting.iter().map(|(&id, &asked)| (id, asked))
 	}
 
-	/// The Range IDs still waiting, lowest first.
-	fn waiting_ids(&self) -> Vec<u64> {
-		match self.waiting {
-			0 => Vec::new(),
-			_ => self.waiting().map(|(id, _)| id).collect(),
-		}
-	}
-
-	/// How range `id` was asked, while it waits.
 	fn asked(&self, id: u64) -> Option<Unstarted> {
-		match self.states.get(&id) {
-			Some(RangeState::Waiting(asked)) => Some(*asked),
-			_ => None,
+		self.waiting.get(&id).copied()
+	}
+
+	/// Recheck only IDs the window placed since the last pass. Its first snapshot and a
+	/// rebuild invalidate all placements, including those held for the edge or feed.
+	fn refresh(&mut self, track: &mut track::Subscriber) {
+		match track.take_changes() {
+			Some(ids) => self
+				.due
+				.extend(ids.into_iter().filter(|id| self.waiting.contains_key(id))),
+			None => self.due.extend(self.waiting.keys().copied()),
 		}
 	}
 }
@@ -4475,12 +4409,9 @@ struct TrackRun {
 	/// withholds credit. One that cannot make room gives way to a group that outranks it
 	/// (see [`Self::stuck`]).
 	opening: Option<GroupServe>,
-	/// The group waiting for credit moved where it ranks, which the track side ranks against the
-	/// cache before it may take credit.
-	rerank: bool,
-	/// A group that waited for credit gave way since the cursor last had nothing left to hand
-	/// out, so the place refills by rank rather than in the subscription's order: see
-	/// [`Self::give_way`].
+	/// Admission and re-ranking for the one place, independent of its stream and cache.
+	cursor: Cursor,
+	/// Refill by rank until the cache drains after a group gives way.
 	gave_way: bool,
 	/// The groups with a stream, serving or awaiting the acknowledgement of their FIN.
 	children: kio::Tasks<GroupServe>,
@@ -4647,7 +4578,7 @@ impl TrackRun {
 			scanned: 0..0,
 			end_sent: false,
 			opening: None,
-			rerank: false,
+			cursor: Cursor::default(),
 			gave_way: false,
 			children: kio::Tasks::new(),
 			idle: None,
@@ -5230,20 +5161,39 @@ impl TrackRun {
 		let Some(ranges) = self.answer.ranges() else {
 			return Ok(false);
 		};
-		let ids = ranges.waiting_ids();
-		if ids.is_empty() {
+		if ranges.waiting.is_empty() {
 			return Ok(false);
 		}
-		let asked: Vec<Unstarted> = ids.iter().map(|id| ranges.asked(*id).expect("waiting")).collect();
 		let largest = self.settled_largest(finished, waiter);
 		let per_range = self.per_range(waiter);
-		// A received copy is never the source, so skip the serving-copy lookup there.
+		let ranges = self.answer.ranges().expect("lite-07");
+		if finished {
+			ranges.due.extend(ranges.waiting.keys().copied());
+		} else {
+			ranges.refresh(&mut self.track);
+		}
+		if largest != lite::Edge::Unknown {
+			ranges.due.append(&mut ranges.edge);
+		}
+		if !ranges.feed.is_empty() && (!per_range || self.track.poll_start(waiter).is_ready()) {
+			ranges.due.append(&mut ranges.feed);
+		}
+		if ranges.due.is_empty() {
+			return Ok(false);
+		}
+		let ids = std::mem::take(&mut ranges.due);
 		let own = !per_range && self.track.reads_source(waiter);
 		let resolved = self.track.resolved_keys(ids.iter().copied());
 		let mut answers = Vec::new();
 		let mut lowest = from;
-		for ((id, asked), resolved) in ids.into_iter().zip(asked).zip(resolved) {
+		for (id, resolved) in ids.into_iter().zip(resolved) {
+			let asked = ranges.waiting[&id];
+			ranges.edge.remove(&id);
+			ranges.feed.remove(&id);
 			if asked.live && largest == lite::Edge::Unknown {
+				if resolved.is_some() {
+					ranges.edge.insert(id);
+				}
 				continue;
 			}
 			let start = match resolved {
@@ -5283,7 +5233,10 @@ impl TrackRun {
 						(false, _) if per_range => match self.track.poll_start(waiter) {
 							Poll::Ready(source) => Some(resolved.start.max(source.unwrap_or(from))),
 							Poll::Pending if finished => Some(resolved.start.max(from)),
-							Poll::Pending => continue,
+							Poll::Pending => {
+								ranges.feed.insert(id);
+								continue;
+							}
 						},
 						(false, _) => Some(resolved.start.max(from)),
 					};
@@ -5371,15 +5324,12 @@ impl TrackRun {
 		// without one, and the cursor fills its place.
 		// One that moved where it ranks, aging out of a range, is ranked anew against the cache
 		// before it may take credit.
-		if self.opening.as_mut().is_some_and(|opening| opening.poll_rank(waiter)) {
-			self.rerank = true;
-			Idle::disarm(&mut self.idle);
-		}
-		let polled = match self.rerank {
-			true => None,
-			false => (self.opening.as_mut())
-				.map(|opening| opening.poll_open(&mut self.ctx.session, self.ctx.group.as_ref(), waiter)),
-		};
+		self.rerank(waiter);
+		let polled = self
+			.opening
+			.as_mut()
+			.filter(|_| self.cursor.can_open())
+			.map(|opening| opening.poll_open(&mut self.ctx.session, self.ctx.group.as_ref(), waiter));
 		if let Some(Poll::Ready(res)) = polled {
 			// The track side takes groups again.
 			Idle::disarm(&mut self.idle);
@@ -5564,24 +5514,18 @@ impl TrackRun {
 		// outranks it, and the waiting one goes back to the cache unread. Nothing ranked lower
 		// is handed out, so none holds back one ranked higher: the backlog waits in the cache,
 		// which ages and evicts it. Behind a group that can make room, it waits there too.
-		let admit = match (&self.opening, self.stuck()) {
-			// Free credit goes to the best group too where ranges rank at more than one policy.
-			(None, _) if self.gave_way || self.ctx.steer_seen.mixed => Admit::Best,
-			(None, _) => Admit::All,
-			(Some(_), None) => Admit::None,
-			(Some(_), Some(waiting)) => Admit::Above(waiting),
-		};
+		let admit = self.stuck();
 		let polled = poll_recv_next(&mut self.track, admit, emit_boundary, waiter);
-		// With nothing left to hand out, no group that gave way waits unread.
-		if polled.is_pending() && matches!(admit, Admit::Best) {
-			self.gave_way = false;
-		}
-		// Ranked anew, the group still waiting may take credit once the cursor found no group to
-		// take its place. Not before: a drop or start answered above returns ahead of the cursor,
-		// and a boundary or a group passed over below leaves the next contender unlooked at.
-		let reranked = std::mem::take(&mut self.rerank);
-		if (reranked || forwarded) && polled.is_pending() {
-			return Poll::Ready(Ok(ControlFlow::Continue(())));
+		// A boundary or a skipped group leaves the next contender unexamined. Complete
+		// the pass only on an empty read or when we actually take the new group.
+		if polled.is_pending() {
+			if admit == Admit::Best {
+				self.gave_way = false;
+			}
+			let reranked = self.cursor.take_rerank();
+			if reranked || forwarded {
+				return Poll::Ready(Ok(ControlFlow::Continue(())));
+			}
 		}
 		if let Poll::Ready(res) = polled {
 			match res? {
@@ -5592,7 +5536,6 @@ impl TrackRun {
 					// the subscriber settled it for good.
 					let key = group.start;
 					if self.answer.emits_range() && self.track.record_mut().told(key) {
-						self.rerank = reranked;
 						return Poll::Ready(Ok(ControlFlow::Continue(())));
 					}
 					let Some(group) = position_group(group, &self.frames, !self.ctx.version.has_ranges()) else {
@@ -5608,7 +5551,6 @@ impl TrackRun {
 								self.drop_range(key..key + 1, &hole, writer)?;
 							}
 						}
-						self.rerank = reranked;
 						return Poll::Ready(Ok(ControlFlow::Continue(())));
 					};
 					match &mut self.answer {
@@ -5637,7 +5579,6 @@ impl TrackRun {
 					// even if trailing groups (below it) are still in flight, then
 					// keep serving them until the live edge reaches the boundary.
 					self.end_sent = true;
-					self.rerank = reranked;
 					// Lite-05/06 carry the name's datagrams on this subscription, keyed in the
 					// groups' space: the end covers the highest datagram sent, everything above
 					// the stream's own end is dropped, and no later datagram is sent. Keys below
@@ -5661,6 +5602,7 @@ impl TrackRun {
 					}
 				}
 				Recv::Finished => {
+					let reranked = self.cursor.take_rerank();
 					// A group waiting for credit is still in flight too. One whose open this pass
 					// skipped to re-rank it gets that open now, since nothing is left to outrank it.
 					if !self.children.is_empty() || self.opening.is_some() {
@@ -5698,7 +5640,7 @@ impl TrackRun {
 						match final_key(fin) {
 							0 => self.answer_empty(),
 							fin => {
-								self.resolve_held(fin, writer)?;
+								self.resolve_held(self.floor, Some(fin), writer)?;
 								answered = true;
 							}
 						}
@@ -5742,10 +5684,36 @@ impl TrackRun {
 		// its start: answer it now, with the drops held for that start, so the subscriber
 		// learns every group's fate without a FIN.
 		if self.unservable() {
-			self.resolve_held(self.floor, writer)?;
+			self.resolve_held(self.floor, Some(self.floor), writer)?;
 			// No group can resolve a range still waiting either.
 			self.report_started(true, writer, waiter)?;
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
+		}
+		// An open track may have only drops. Once the feed and edge are known, name
+		// them after a proven start, without waiting for a group that may never come.
+		let held = match &self.answer {
+			Answer::Single(Single::Waiting {
+				first: None, skipped, ..
+			})
+			| Answer::Ranges(Ranges {
+				delivery: Delivery::Unresolved { served: None, skipped },
+				..
+			}) => !skipped.is_empty(),
+			_ => false,
+		};
+		if held
+			&& let Poll::Ready(source) = self.track.poll_start(waiter)
+			&& self.largest(waiter) != lite::Edge::Unknown
+		{
+			// A copy placing each range upstream can vouch for history below its feed.
+			let floor = if self.per_range(waiter) {
+				self.floor
+			} else {
+				source.unwrap_or(self.floor)
+			};
+			if self.resolve_held(floor, None, writer)? {
+				return Poll::Ready(Ok(ControlFlow::Continue(())));
+			}
 		}
 		// One-shot bounded SUBSCRIBE (subscriber already FINed): close cleanly once every
 		// range is answered, every group stream has drained, and every group is accounted for.
@@ -5778,12 +5746,22 @@ impl TrackRun {
 		let Some(ranges) = self.answer.ranges() else {
 			return false;
 		};
-		let ids = ranges.waiting_ids();
-		if self.track.resolved_keys(ids).iter().all(Option::is_some) {
+		if ranges.waiting.is_empty() || self.track.poll_start(waiter).is_ready() {
 			return false;
 		}
-		// Pending while a range waits on the copy to place it, which the copy's answer wakes.
-		self.track.poll_start(waiter).is_pending()
+		// Register before checking: the read may have placed another range since report_started.
+		if ranges.delivery.from().is_some() {
+			ranges.refresh(&mut self.track);
+			if !ranges.due.is_empty() {
+				waiter.waker().wake_by_ref();
+				return true;
+			}
+			return ranges.waiting.len() > ranges.edge.len() + ranges.feed.len();
+		}
+		self.track
+			.resolved_keys(ranges.waiting.keys().copied())
+			.iter()
+			.any(Option::is_none)
 	}
 
 	/// Lite-07, on a track that ended before its first group: its SUBSCRIBE_END at group 0
@@ -5792,9 +5770,11 @@ impl TrackRun {
 		let Some(ranges) = self.answer.ranges() else {
 			return;
 		};
-		for id in ranges.waiting_ids() {
-			ranges.answer(id);
-		}
+		ranges.waiting.clear();
+		ranges.edge.clear();
+		ranges.feed.clear();
+		ranges.due.clear();
+		ranges.oldest = 0;
 		ranges.delivery = Delivery::Answered { from: 0 };
 	}
 
@@ -5994,7 +5974,7 @@ impl TrackRun {
 		let Some(ranges) = self.answer.ranges() else {
 			return Ok(());
 		};
-		ranges.answer(start.id);
+		ranges.retire(start.id);
 		let held = match &mut ranges.delivery {
 			Delivery::Withheld { from, held } => {
 				let held = std::mem::take(held);
@@ -6053,11 +6033,11 @@ impl TrackRun {
 	/// Where each of the SUBSCRIBE's ranges still waiting for its answer starts once delivery
 	/// starts at `start`, by Range ID: `None` for one with no group there, and absent for one
 	/// still waiting to resolve, whose answer [`Self::report_started`] sends once it does.
-	fn starts(&mut self, start: u64) -> Vec<(u64, Option<u64>)> {
+	fn starts(&mut self, start: u64, ids: impl std::ops::RangeBounds<u64>) -> Vec<(u64, Option<u64>)> {
 		let Some(ranges) = self.answer.ranges() else {
 			return Vec::new();
 		};
-		let asked: Vec<(u64, Unstarted)> = ranges.waiting().filter(|(id, _)| *id < self.initial).collect();
+		let asked: Vec<_> = ranges.waiting.range(ids).map(|(&id, &asked)| (id, asked)).collect();
 		let ids: Vec<u64> = asked.iter().map(|(id, _)| *id).collect();
 		let resolved = self.track.resolved_keys(ids.iter().copied());
 		let unresolved: Vec<u64> = (ids.iter().zip(&resolved))
@@ -6071,7 +6051,7 @@ impl TrackRun {
 		// A range reaching back to the oldest group, on a copy placing each range as its
 		// upstream answered it, starts where the copy's feed does, which it may not know yet.
 		let per_range = self.per_range(&kio::Waiter::noop());
-		let reaches = per_range && self.track.poll_start(&kio::Waiter::noop()).is_pending();
+		let feed = per_range.then(|| self.track.poll_start(&kio::Waiter::noop()));
 		let own = !per_range && self.track.reads_source(&kio::Waiter::noop());
 		let mut starts = Vec::new();
 		for ((id, asked), resolved) in asked.into_iter().zip(resolved) {
@@ -6081,7 +6061,15 @@ impl TrackRun {
 				// the groups it holds, before those the join is owed arrive.
 				Some(resolved) => match asked.joins {
 					true => (self.track.join_start(resolved.start, Duration::MAX), resolved.end),
-					false if reaches && !resolved.floored => continue,
+					false
+						if !resolved.floored
+							&& let Some(feed) = feed =>
+					{
+						match feed {
+							Poll::Ready(source) => (resolved.start.max(source.unwrap_or(start)), resolved.end),
+							Poll::Pending => continue,
+						}
+					}
 					// On the track's own publisher, at the keys the source names from where it
 					// starts, as a range an update adds starts (see [`Self::report_started`]).
 					false
@@ -6246,16 +6234,27 @@ impl TrackRun {
 	}
 
 	/// Resolve a start no group resolved: the lowest range start the cursor resolves, or
-	/// `none` when no range starts anywhere, never above a group lite-07 already served while
-	/// delivery was unresolved, as [`Self::start`] does.
+	/// the explicit pre-07 floor. Without either, wait unless the caller supplies a fallback.
+	/// As in [`Self::start`], never start above a group lite-07 already served.
 	fn resolve_held(
 		&mut self,
-		none: u64,
+		floor: u64,
+		fallback: Option<u64>,
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
-	) -> Result<(), Error> {
+	) -> Result<bool, Error> {
+		// An update may have replaced every initial range before the first answer.
 		let start = match self.ctx.version.has_ranges() {
-			true => self.starts(self.floor).into_iter().filter_map(|(_, start)| start).min(),
-			false => None,
+			true => {
+				let starts = self.starts(floor, ..);
+				// An unplaced range could start below every one answered now.
+				let partial = fallback.is_none() && starts.len() < self.answer.waiting();
+				let first = starts.into_iter().filter_map(|(_, start)| start).min();
+				first.map(|start| if partial { floor } else { start })
+			}
+			false => self.requested.start().map(|start| start.max(floor)),
+		};
+		let Some(start) = start.or(fallback) else {
+			return Ok(false);
 		};
 		let served = match &self.answer {
 			Answer::Ranges(Ranges {
@@ -6264,8 +6263,8 @@ impl TrackRun {
 			}) => *served,
 			_ => None,
 		};
-		let start = start.unwrap_or(none);
-		self.resolve(served.map_or(start, |served| served.min(start)), writer)
+		self.resolve(served.map_or(start, |served| served.min(start)), writer)?;
+		Ok(true)
 	}
 
 	/// Lite-07, on a track known to have no group yet: answer each range starting at the oldest
@@ -6360,7 +6359,7 @@ impl TrackRun {
 		};
 		let largest = self.largest(&kio::Waiter::noop());
 		let mut lowest = start;
-		for (id, at) in self.starts(start) {
+		for (id, at) in self.starts(start, ..self.initial) {
 			let asked = self
 				.answer
 				.ranges()
@@ -6476,18 +6475,27 @@ impl TrackRun {
 		self.open(group, frame_start);
 	}
 
-	/// The rank of the group waiting for stream credit, if it cannot make room among this
-	/// subscription's streams: it ranks below every one it could take over, none included, so a
-	/// group that outranks it takes its place, while one that outranks a stream would take that
-	/// stream over now. With none of its own, it waits on other subscriptions' credit, which a
-	/// higher-ranked group may preempt where it may not. A finished stream waiting for its
-	/// acknowledgement can't be taken over, so it isn't ranked.
-	fn stuck(&self) -> Option<(i8, i64)> {
-		let waiting = self.opening.as_ref()?.rank();
-		let mut held = (self.children.iter())
+	/// Refresh the waiting rank before the open, even on a pass that would otherwise park.
+	fn rerank(&mut self, waiter: &kio::Waiter) {
+		if self.opening.as_mut().is_some_and(|opening| opening.poll_rank(waiter)) {
+			self.cursor.rerank();
+			Idle::disarm(&mut self.idle);
+		}
+	}
+
+	/// What the cursor may read given whether the waiting group is stuck. A finished
+	/// stream awaiting acknowledgement cannot be taken over, so it has no vote.
+	fn stuck(&self) -> Admit {
+		let held = self
+			.children
+			.iter()
 			.filter(|serve| serve.serving())
 			.map(GroupServe::rank);
-		held.all(|held| held > waiting).then_some(waiting)
+		self.cursor.admit(
+			self.opening.as_ref().map(GroupServe::rank),
+			held,
+			self.gave_way || self.ctx.steer_seen.mixed,
+		)
 	}
 
 	/// The live ranges covering the group at `key`, for the policy it goes out at; none when
@@ -6516,18 +6524,18 @@ impl TrackRun {
 	/// account for it as for any group never handed out. At most one group per subscription
 	/// waits for credit.
 	fn give_way(&mut self) {
-		let Some(waiting) = self.opening.take() else {
+		let Some(waiting) = self.cursor.take(&mut self.opening) else {
 			return;
 		};
 		let key = waiting.key;
 		tracing::debug!(subscribe = self.ctx.id, track = %self.ctx.track_name, key, "giving way to a higher-ranked group");
 		waiting.give_way();
+		self.gave_way = true;
 		if self.answer.emits_range() {
 			debug_assert!(!self.track.record().folded(key), "a held group stays above the fold");
 			self.track.record_mut().untell(key..key + 1);
 		}
 		self.track.give_back(key);
-		self.gave_way = true;
 	}
 
 	/// Open a group machine streaming `group` from `frame_start`, which waits for stream
@@ -6654,11 +6662,13 @@ impl CoverageBench {
 			})
 			.collect();
 		let bounds = Bounds::new(&wire, None);
-		let track = track::Producer::new(
+		let mut track = track::Producer::new(
 			Arc::new(crate::broadcast::Info::default()),
 			"bench",
 			track::Info::default(),
 		);
+		// Keep the feed start pending so partial coverage still exercises held drops.
+		track.request_start(Some(0)).unwrap();
 		let subscriber = track.subscribe(bounds.groups());
 		let steer = kio::Producer::new(Steer::default());
 		let ctx = Subscription {
@@ -7676,11 +7686,9 @@ impl GroupServe {
 				GroupState::Closed { writer, .. } => {
 					let res = match writer.poll_closed(waiter) {
 						Poll::Ready(res) => res,
-						// Those bytes still hold the connection until acknowledged, so a group
-						// gone stale meanwhile releases them like one still serving, even after a
-						// lite-07 GROUP_END: stale bytes would fill the send window and stall the
-						// streams behind them.
-						Poll::Pending if self.group.poll_expired(waiter) => {
+						// Free stale bytes from the send window, including any GROUP_END.
+						// A bare FIN holds no bytes, and resetting it can turn clean EOF into loss.
+						Poll::Pending if self.group.poll_expired(waiter) && !writer.acknowledged() => {
 							let GroupState::Closed { mut writer, ended } =
 								std::mem::replace(&mut self.state, GroupState::Done)
 							else {

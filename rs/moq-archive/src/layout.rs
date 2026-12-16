@@ -470,6 +470,7 @@ impl SkipRecord {
 
 /// Disjoint, non-adjacent half-open skip runs, coalesced on insert.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(Hash))]
 pub(crate) struct SkipSet {
 	runs: BTreeMap<u64, u64>,
 }

@@ -83,9 +83,9 @@ export type EncoderInput = {
 	// Whether to serve this rendition. Defaults to true. When false it stops taking capture, ending the
 	// epoch, but stays in the catalog with `enabled: false` and its last config, and stays registered so a
 	// subscriber still gets an idle track. Audio retained before the disable stays too: a subscriber
-	// still gets it encoded, and it expires on the broadcast's `maxAge`. The codec stays configured, so
-	// re-enabling resumes at once. For a pause the rendition comes back from, such as push-to-talk, use
-	// `muted` instead, which costs subscribers no catalog update.
+	// still gets it encoded, and it expires on the broadcast's `maxAge`. Opus stays configured. AAC
+	// finishes outstanding chunks and restarts, discarding the last priming interval of audio.
+	// For push-to-talk, use `muted` instead, which costs subscribers no catalog update.
 	enabled: Getter<boolean>;
 
 	// The broadcast to register the rendition on. Undefined resolves the config but has nowhere to publish.
@@ -256,9 +256,9 @@ export class Encoder {
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<EncoderOutput> = this.#out;
 
-	// The encode chain currently publishing, or undefined while nothing is. The read loop pushes
-	// into this; frames that arrive while it's undefined are dropped, which the framer treats as a
-	// discontinuity and re-anchors on.
+	// Capture keeps reading during the codec probe. Until the pipeline can resample and frame
+	// the PCM, retain it at the capture rate, scoped to this source and track.
+	#pending: Backlog | undefined;
 	#pipeline: Pipeline | undefined;
 	#encoding = false;
 	// How far back retained audio is replayed (see replayBudget): the live joins' reach, and for
@@ -278,10 +278,6 @@ export class Encoder {
 	// so chunks it still held when the track went away surface after the resume; they sit below the
 	// marker and are dropped.
 	#floor: Duration | undefined;
-
-	// The end of the newest retained frame replayed into the encoder. Chunks below it are history
-	// caught up behind the live edge, not frames written late, so they never raise the catalog delay.
-	#history: Duration | undefined;
 
 	// The last valid join, which #runConfig validates.
 	#join = Container.JOIN;
@@ -404,7 +400,13 @@ export class Encoder {
 				// The config rebuilds when the channel count moves, so skip anything that arrives
 				// mid-swap rather than framing it wrong.
 				const pipeline = this.#pipeline;
-				if (pipeline && pipeline.channelCount === frame.channels.length) {
+				if (!pipeline) {
+					if (!this.#pending || !this.in.enabled.peek() || this.muted.peek()) continue;
+					const samples = frame.channels[0]?.length;
+					if (!samples || frame.channels.length !== format.channelCount) continue;
+					const end = frame.timestamp.add(Duration.secs(samples / format.sampleRate));
+					this.#pending.push(frame, end, MediaClock.now());
+				} else if (pipeline.channelCount === frame.channels.length) {
 					try {
 						pipeline.push(frame);
 					} catch (error) {
@@ -478,6 +480,18 @@ export class Encoder {
 		effect.proxy(rendition.config, this.out.catalog);
 		effect.proxy<Report.RenditionInput | undefined>(rendition.stats, this.out.stats);
 
+		effect.run((effect) => {
+			const capture = effect.get(this.in.capture);
+			if (!capture || !effect.get(capture.out.frames) || !effect.get(rendition.track)) return;
+			const format = effect.get(capture.out.format);
+			if (!format || effect.get(this.#out.error) || effect.get(this.#failures)) return;
+			const retention = effect.get(broadcast.in.maxAge) ?? Container.MAX_AGE;
+			this.#pending = new Backlog(retention, format.sampleRate);
+			effect.cleanup(() => {
+				this.#pending = undefined;
+			});
+		});
+
 		// The pipeline outlives any one subscription: it is built as soon as capture runs and
 		// #encode reads the live producer per frame rather than subscribing to it. Rebuilding on a
 		// swap would close the AudioEncoder, which discards every chunk the codec still holds, and
@@ -488,7 +502,8 @@ export class Encoder {
 			const format = capture ? effect.get(capture.out.format) : undefined;
 			const fatal = effect.get(this.#out.error);
 			const resolved = effect.get(this.#config);
-			if (!format || fatal || !resolved) return;
+			// A new channel layout cannot feed the old codec while its replacement is probing.
+			if (!format || fatal || !resolved || format.channelCount !== resolved.catalog.numberOfChannels) return;
 
 			// Raw history needs a finite bound, so an unlimited max age keeps the media default's worth.
 			const maxAge = effect.get(broadcast.in.maxAge) ?? Container.MAX_AGE;
@@ -752,9 +767,9 @@ export class Encoder {
 				// marker goes down once every chunk before it is out, or the end of the open group when
 				// encoding stopped. Chunks are stamped from here, never by the codec: Chrome and Firefox
 				// stamp input after a gap as if it were contiguous. Every browser emits one chunk per
-				// input, in order, so a codec that holds a chunk only delays its stamp, and neither a
-				// break nor a stop needs a flush.
-				const owed: ({ timestamp: Duration } | { cut: Duration } | { close: Duration })[] = [];
+				// input in order, except for the padding an AAC flush can append.
+				const owed: ({ timestamp: Duration; history: boolean } | { cut: Duration } | { close: Duration })[] =
+					[];
 				// Write every break and group end the codec has caught up with.
 				const settle = () => {
 					for (let next = owed[0]; next && !("timestamp" in next); next = owed[0]) {
@@ -764,11 +779,19 @@ export class Encoder {
 					}
 				};
 
+				// While AAC drains, keep later submissions out of the codec and its timestamp queue.
+				type Command =
+					| { data: AudioFrame; timestamp: Duration; history: boolean }
+					| { cut: Duration }
+					| { close: Duration };
+				let pending: Command[] | undefined;
 				const encoder = new AudioEncoder({
 					output: (frame) => {
 						if (frame.type !== "key") {
 							throw new Error("only key frames are supported");
 						}
+						// A flush can emit the lookahead and padding after the last owed chunk.
+						if (pending && !owed.length) return;
 						const input = owed.shift();
 						if (!input || !("timestamp" in input)) {
 							this.#abort(new Error("the audio encoder emitted a chunk for no input"));
@@ -801,8 +824,8 @@ export class Encoder {
 							} else {
 								live.start = start;
 							}
-							const history = this.#history !== undefined && timestamp.lt(this.#history);
-							if (!history && this.#estimator.write(timestamp.asMicros(), order, keyframe)) {
+							// Catch-up behind the live edge says nothing about steady-state encoding delay.
+							if (!input.history && this.#estimator.write(timestamp.asMicros(), order, keyframe)) {
 								this.#estimate.set({ ...this.#estimator.estimate });
 							}
 						}
@@ -850,13 +873,64 @@ export class Encoder {
 					}, at.saturatingSub(clock()));
 				});
 
-				// End the epoch where the submitted audio ends, once the codec has emitted all of it: a
-				// marker placed while chunks are still owed would drop them as pre-gap.
+				// AAC keeps samples even after emitting a chunk for every input. Drain any owed
+				// chunks before the marker, then discard that lookahead by restarting the codec.
+				// Opus carries its pre-skip in the catalog and continues without a restart.
+				const restart = () => {
+					encoder.reset();
+					encoder.configure(encoderConfig);
+				};
+				// Return true when the next command must wait for an AAC flush.
+				const process = (command: Command): boolean => {
+					if ("data" in command) {
+						encode(command.data, command.timestamp, command.history);
+						return false;
+					}
+					owed.push(command);
+					settle();
+					if ("cut" in command && config.codec === AAC_CODEC) {
+						if (owed.length) return true;
+						restart();
+					}
+					return false;
+				};
+				const send = (command: Command) => {
+					if ("close" in command) {
+						const last = (pending ?? owed).at(-1);
+						if (last && "close" in last) return;
+					}
+					if (pending) {
+						pending.push(command);
+						return;
+					}
+					if (!process(command)) return;
+
+					const queue: Command[] = [];
+					pending = queue;
+					effect.spawn(async () => {
+						try {
+							let flush = true;
+							for (;;) {
+								if (flush) {
+									await encoder.flush();
+									if (aborted.aborted) return;
+									if (owed.length) throw new Error("AAC flush left missing chunks");
+									restart();
+								}
+								const next = queue.shift();
+								if (!next) break;
+								flush = process(next);
+							}
+							pending = undefined;
+						} catch (error) {
+							if (!aborted.aborted) this.#abort(error);
+						}
+					});
+				};
 				const cut = () => {
 					if (contiguous === undefined) return;
-					owed.push({ cut: contiguous });
+					send({ cut: contiguous });
 					contiguous = undefined;
-					settle();
 				};
 
 				// Encode one frame ending at `end`, breaking the timeline first if it does not continue the
@@ -866,11 +940,16 @@ export class Encoder {
 				// Both move earlier by the priming the catalog can't signal: the chunk for an input carries
 				// that much audio from before it, so the markers follow where the emitted audio ends.
 				const stamp = (at: Duration) => Math.max(0, Math.round(at.asMicros() - shift));
-				const submit = (data: AudioFrame, end: Duration) => {
-					const micros = stamp(data.timestamp);
-					const timestamp = Duration.micros(micros);
+				const submit = (data: AudioFrame, end: Duration, history: boolean) => {
+					const timestamp = Duration.micros(stamp(data.timestamp));
 					if (contiguous !== undefined && !timestamp.eq(contiguous)) cut();
 
+					send({ data, timestamp, history });
+					contiguous = Duration.micros(stamp(end));
+					this.#next = contiguous;
+				};
+
+				const encode = (data: AudioFrame, timestamp: Duration, history: boolean) => {
 					const joinedLength = data.channels.reduce((total, channel) => total + channel.length, 0);
 					const joined = new Float32Array(joinedLength);
 
@@ -884,16 +963,17 @@ export class Encoder {
 						sampleRate: config.sampleRate,
 						numberOfFrames: data.channels[0].length,
 						numberOfChannels: data.channels.length,
-						timestamp: micros,
+						timestamp: timestamp.asMicros(),
 						data: joined,
 						transfer: [joined.buffer],
 					});
 
-					owed.push({ timestamp });
-					encoder.encode(frame);
-					frame.close();
-					contiguous = Duration.micros(stamp(end));
-					this.#next = contiguous;
+					owed.push({ timestamp, history });
+					try {
+						encoder.encode(frame);
+					} finally {
+						frame.close();
+					}
 				};
 
 				// Encode a captured frame now, or retain it until a subscriber wants it.
@@ -902,7 +982,8 @@ export class Encoder {
 					breakPending = false;
 					if (this.#encoding && backlog.empty) {
 						if (pending) cut();
-						submit(data, end);
+						// Only startup replay pushes before the pipeline is published.
+						submit(data, end, this.#pipeline === undefined);
 						return;
 					}
 					// It waits for a subscriber. Started here rather than from the backlog, which may not
@@ -923,8 +1004,7 @@ export class Encoder {
 							// A pause broke the timeline here.
 							if (backlog.takeCut()) cut();
 							backlog.shift();
-							submit(entry.frame, entry.end);
-							this.#history = this.#next;
+							submit(entry.frame, entry.end, true);
 						}
 						deadline.set(backlog.deadline);
 						// The audio retained before a pause is all encoded, so the break follows it, even
@@ -939,10 +1019,7 @@ export class Encoder {
 					// grow the queue behind a chunk the codec holds.
 					stop: () => {
 						if (contiguous === undefined) return;
-						const last = owed.at(-1);
-						if (last && "close" in last) return;
-						owed.push({ close: contiguous });
-						settle();
+						send({ close: contiguous });
 					},
 					push: (captured: AudioFrame) => {
 						if (paused) return;
@@ -967,10 +1044,20 @@ export class Encoder {
 					},
 				};
 
-				// A disable or a mute stops taking capture but keeps the codec and retained audio, so a
-				// subscriber still gets that history and resuming needs no reconfigure. Neither flushes:
-				// the codec emits what it owes on its own, and a flush would send its lookahead tail at
-				// once, a frame ahead of its media.
+				// Replay before the next read, even if capture has already ended. The normal push path
+				// still gates speech and retains codec-sized frames when there's no demand.
+				const retained = this.#pending;
+				if (retained) {
+					retained.expire(clock(), this.#budget);
+					try {
+						for (let frame = retained.shift(); frame; frame = retained.shift()) pipeline.push(frame);
+					} catch (error) {
+						this.#abort(error);
+						return;
+					}
+				}
+
+				// A disable or mute stops capture but keeps retained audio reachable.
 				effect.run((toggle) => {
 					if (toggle.get(this.in.enabled) && !toggle.get(this.muted)) {
 						paused = false;

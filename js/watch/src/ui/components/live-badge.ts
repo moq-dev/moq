@@ -3,25 +3,6 @@ import { formatMillis } from "@moq/ui";
 import type MoqWatch from "../../element.ts";
 import type { UiState } from "../state.ts";
 
-type Variant = "live" | "loading" | "connecting" | "error";
-
-function deriveStatus(
-	url: URL | undefined,
-	connection: "connecting" | "connected" | "disconnected",
-	broadcast: "connecting" | "offline" | "loading" | "live" | "error" | "unsupported",
-): { variant: Variant; text: string } {
-	if (!url) return { variant: "error", text: "No URL" };
-	if (connection === "disconnected") return { variant: "error", text: "Disconnected" };
-	// Connected but still hearing the relay's announcements reads the same to a viewer.
-	if (connection === "connecting" || broadcast === "connecting") return { variant: "connecting", text: "Connecting" };
-	if (broadcast === "offline") return { variant: "error", text: "Offline" };
-	if (broadcast === "error") return { variant: "error", text: "Refused" };
-	if (broadcast === "unsupported") return { variant: "error", text: "Update player" };
-	if (broadcast === "loading") return { variant: "loading", text: "Loading" };
-	if (broadcast === "live") return { variant: "live", text: "Live" };
-	return { variant: "loading", text: "Connected" };
-}
-
 /**
  * Compact status pill. Shows a pulsing dot + LIVE when streaming, plus the
  * current buffer latency. Clicking jumps to the Latency tab.
@@ -42,17 +23,11 @@ export function liveBadge(parent: Effect, watch: MoqWatch, state: UiState): HTML
 	button.append(dot, text, latency);
 
 	parent.run((effect) => {
-		const url = effect.get(watch.connection.url);
-		const conn = effect.get(watch.connection.status);
-		const broadcast = effect.get(watch.broadcast.out.status);
-		const { variant, text: label } = deriveStatus(url, conn, broadcast);
-
-		// The center overlay already explains an offline, refused, or unsupported broadcast;
-		// don't duplicate it in the bar.
-		button.style.display =
-			broadcast === "offline" || broadcast === "error" || broadcast === "unsupported" ? "none" : "";
-		button.dataset.variant = variant;
-		text.textContent = label.toUpperCase();
+		const badge = effect.get(state.indicators)?.badge;
+		button.style.display = badge ? "" : "none";
+		if (!badge) return;
+		button.dataset.variant = badge.variant;
+		text.textContent = badge.text.toUpperCase();
 	});
 
 	parent.run((effect) => {

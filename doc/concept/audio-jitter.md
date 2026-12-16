@@ -54,8 +54,8 @@ through an ordered track reader whose own live join's `max` is what the ring hol
 the delay plus the stretch threshold, past which the ring would skip the hole's
 audio anyway, and plays each gap that reader reports as the hole. The reader
 gives up on a missing group by the same two clocks as any stale group: once the
-newest frame is that far past where the group after it starts, or that group
-arrived that long ago. A late burst that fills a hole a moment after the group
+newest frame is that far past the earliest frame known in any group after it, or
+the group after it arrived that long ago. A late burst that fills a hole a moment after the group
 past it lands still plays it, and a viewer resuming behind a replayed backlog
 does not hold the live audio for the backlog's oldest group. That reader's
 budget is its own: a second subscription to the same track, read in arrival
@@ -312,6 +312,8 @@ timestamp holds them still, since a frame more than `WINDOW` behind the newest
 is not measured, and that holds its own stall open: it freezes its own
 broadcast's estimate, at no cost beyond the four numbers.
 
+<a id="the-joins-backlog"></a>
+
 ### The join's backlog
 
 A subscription opens with the backlog its relay holds, delivered faster than real
@@ -495,10 +497,6 @@ constant offset between tracks cancels out of `measured`: a video encoder that
 flushes 200 ms behind the audio encoder produces the same video target as one
 that does not, and its frames would all arrive 200 ms late for the shared clock.
 
-Natively, only audio estimates its target yet: `moq play`'s video holds no
-estimator of its own, so under `--delay auto` the shared clock follows audio's
-target alone, or a constant 100 ms with no audio.
-
 The catalog `delay` field carries that offset. It is an addend, not a floor,
 because nothing on this page contains it, and it is never lowered.
 
@@ -579,8 +577,11 @@ the arrival-minus-media `offsets`, and gives the `reference` offset after each r
 
 A track that replaces another in the same slot and on the same broadcast path,
 such as the new name a codec change publishes under, continues the outgoing
-track's histogram, prior weight included, instead of starting over. The path's
-arrivals did not change with the name; a track on another path starts from the prior.
+track's histogram, prior weight included, instead of starting over. In the
+browser, a track without its own same-path predecessor continues an
+active sibling's histogram on that path. Unmuting can therefore use what video
+has learned. The rendition's resolved broadcast path counts, including any
+override. Without a match the track starts from the prior.
 Restarting would drop the target to the cold-start 100 ms at the switch, then
 raise it as the lateness is relearned, and the playout follows both moves. Only the
 reference window restarts, so the new track's frames are measured against its
@@ -623,9 +624,18 @@ raised to the output latency, as [Fixed targets](#fixed-targets) describes.
 
 ## Rise, fall, startup, and the ceiling
 
-There is **no separate rise or fall limiter**. The histogram is the only
-dynamic, and a second rate limit on top of it would be two knobs describing one
-behaviour.
+The **target** has no separate rise or fall limiter. Subscriptions, buffer
+sizes and the speaker clock use it immediately. A newly unmuted output needs
+its full lead even when video has been playing closer to live.
+
+During automatic browser playback, video absorbs a rise of up to 500 ms by
+playing at 90% speed until it reaches the target. Each change counts from
+the delay already reached, even if the previous target was higher. This trades
+a brief lead over newly joined audio for continuous motion. Larger rises,
+decreases below the current delay, startup, a new timeline
+and explicit delay changes take effect immediately. Native parity for this
+pacing and same-path handoff belongs in `moq_mux::sync` alongside
+[`moq_audio::playout`](/lib/rs/moq-audio).
 
 The asymmetry a playout target needs falls out of the shape rather than being
 dialled in. An underrun is an audible glitch and excess buffer is latency nobody
@@ -852,8 +862,8 @@ Every player plays received PCM onto the shared clock by one rule driven by
 audio's lag behind that clock: native playback in `rs/moq-audio`, and the
 browser in the AudioWorklet's ring in `js/watch`, live or buffered. Neither
 generates replacement audio for a missing packet, so a hole in the media plays
-as a hole. The estimator above is unchanged. Both share the decision, the
-splice, and the [corpus](#stretch-corpus) below.
+as a hole. Both share the decision, the splice, and the
+[corpus](#stretch-corpus) below.
 
 So in steady state audio plays on the shared clock at the playout delay. Audio
 off the clock by less than the `stretch` threshold plays faster or slower onto
@@ -862,7 +872,13 @@ content; past the threshold it snaps onto the clock, as video does. When the
 audio received ahead of the playhead is about to run out, playback slows down
 to bridge the gap, never trailing the clock past the threshold. A congestion
 stall within the threshold costs a slowdown, a gap, and a catch-up; one past it
-costs a skip. Audio that arrives trailing the clock past the threshold, such as a
+costs a skip. The default 200 ms threshold limits **media lag** before a
+skip. Silence can last longer while the network catches up. Once current
+audio returns, making up 200 ms at 10% takes about 2 s. It can take longer
+as the rate tapers near the clock or while the last 500 ms of buffer depth
+show too little room to speed up.
+
+Audio that arrives trailing the clock past the threshold, such as a
 publisher's replayed history ahead of the live edge, is decoded only to warm the
 codec and never reaches the playout buffer, so playback starts at the live edge
 instead of anchoring on the backlog. The exception is audio up to an end the

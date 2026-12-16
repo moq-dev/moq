@@ -605,6 +605,7 @@ impl poll::SendStream for SendStream {
 		}
 		match ready!(stream.poll_acked(waiter, *offset)) {
 			Ok(()) => Poll::Ready(Ok(())),
+			Err(send::Error::Stopped(code)) => Poll::Ready(Err(Error::StreamStop(code.into_inner()))),
 			Err(send::Error::ConnectionLost) => Poll::Ready(Err(state.lost())),
 			Err(_) => Poll::Ready(Err(Error::StreamClosed)),
 		}
@@ -665,8 +666,7 @@ impl poll::SendStream for SendStream {
 		self.reset_with(None, code);
 	}
 
-	/// RESET_STREAM_AT toward a peer that accepts it, otherwise a RESET_STREAM once the link
-	/// took the bytes before `offset`, which lets the peer discard any it has not read.
+	/// Send RESET_STREAM_AT after its prefix when negotiated, otherwise reset immediately.
 	fn reset_at(&mut self, offset: &send::Offset, code: u32) {
 		self.reset_with(Some(*offset), code);
 	}
@@ -775,22 +775,22 @@ impl RecvStream {
 		// kuic wakes the driver for any credit the lease frees, and the reader of any stream
 		// it evicts.
 		let result = state.conn.recv_stream(self.id).poll_lease(waiter, want);
-		let code = match ready!(result) {
-			Ok(lease) => return Poll::Ready(Ok(Some(lease))),
-			Err(recv::Error::Evicted) => return Poll::Ready(Err(Error::Evicted)),
-			Err(recv::Error::TooLarge) => return Poll::Ready(Err(Error::LeaseTooLarge)),
-			Err(recv::Error::Reset(code)) => code.into_inner(),
+		Poll::Ready(match ready!(result) {
+			Ok(lease) => Ok(Some(lease)),
+			Err(recv::Error::Evicted) => Err(Error::Evicted),
+			Err(recv::Error::TooLarge) => Err(Error::LeaseTooLarge),
+			// The read reached the reset, which freed the stream.
+			Err(recv::Error::Reset(code)) => {
+				self.end = RecvEnd::Reset(code.into_inner());
+				Err(Error::StreamReset(code.into_inner()))
+			}
+			// A smaller read still takes the bytes left before the reset.
+			Err(recv::Error::Truncated(code)) => Err(Error::StreamReset(code.into_inner())),
 			// The connection was lost, once everything that arrived before it was taken. The
 			// stream being gone means the same, since only a lost connection does that to one
 			// we hold.
-			Err(_) => return Poll::Ready(Err(state.lost())),
-		};
-		// A read with nothing left before the reset freed the stream, while one wanting more
-		// than is left keeps it for a smaller read.
-		if state.conn.recv_stream(self.id).received_reset().is_err() {
-			self.end = RecvEnd::Reset(code);
-		}
-		Poll::Ready(Err(Error::StreamReset(code)))
+			Err(_) => Err(state.lost()),
+		})
 	}
 }
 

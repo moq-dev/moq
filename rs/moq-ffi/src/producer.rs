@@ -198,7 +198,7 @@ pub(crate) trait Child: Send + Sync {
 	/// A track that already finished ends at its declared end.
 	fn close(&self);
 
-	/// Whether this only serves a track's fills, which a close cancels before releasing any
+	/// Whether this only serves a track's fills, which a close ends before releasing any
 	/// producer: the release could otherwise end its wait with the track's verdict first.
 	fn serves(&self) -> bool {
 		false
@@ -322,7 +322,23 @@ impl Children {
 /// A broadcast in which tracks can be published.
 #[derive(uniffi::Object)]
 pub struct MoqBroadcastProducer {
-	pub(crate) state: std::sync::Mutex<Option<BroadcastProducer>>,
+	pub(crate) state: std::sync::Mutex<BroadcastState>,
+	closed: std::sync::Condvar,
+}
+
+pub(crate) enum BroadcastState {
+	Open(Box<BroadcastProducer>),
+	Closing(std::thread::ThreadId),
+	Closed,
+}
+
+impl BroadcastState {
+	pub(crate) fn open(&mut self) -> Option<&mut BroadcastProducer> {
+		match self {
+			Self::Open(state) => Some(state),
+			Self::Closing(_) | Self::Closed => None,
+		}
+	}
 }
 
 /// A handler for requests for tracks in a broadcast.
@@ -343,23 +359,39 @@ struct RequestsInner {
 /// Serves on-demand fetches of uncached groups for one track.
 #[derive(uniffi::Object)]
 pub struct MoqTrackRequests {
-	reads: Polled<moq_net::track::Requests>,
+	// Broadcast close takes the handler. Explicit cancellation ends the Polled itself.
+	reads: Polled<Option<FillHandler>>,
+}
+
+struct FillHandler {
+	requests: moq_net::track::Requests,
+	/// Dropping the handler wakes every parked fill call, even on an unaccepted request.
+	ended: kio::Producer<()>,
 }
 
 impl MoqTrackRequests {
-	/// Wrap `inner` as a child of the broadcast `children` belongs to, so the broadcast's close
-	/// cancels it, as it does a handler on a request never accepted.
+	/// Register even handlers on requests that haven't been accepted yet.
 	fn child(inner: moq_net::track::Requests, children: &Children) -> Result<Arc<Self>, MoqError> {
 		children.adopt(Arc::new(Self {
-			reads: Polled::new(inner),
+			reads: Polled::new(Some(FillHandler {
+				requests: inner,
+				ended: kio::Producer::new(()),
+			})),
 		}))
+	}
+
+	fn with_requests<T>(&self, f: impl FnOnce(&moq_net::track::Requests) -> T) -> Result<T, MoqError> {
+		self.reads
+			.peek(|handler| handler.as_ref().map(|handler| f(&handler.requests)))
+			.flatten()
+			.ok_or(MoqError::Cancelled)
 	}
 }
 
 impl Child for MoqTrackRequests {
 	fn close(&self) {
 		let _guard = crate::ffi::enter();
-		self.reads.cancel();
+		drop(self.reads.peek_mut(Option::take));
 	}
 
 	fn serves(&self) -> bool {
@@ -378,14 +410,15 @@ impl MoqBroadcastProducer {
 			moq_mux::catalog::Config::default().with_catalog(moq_mux::catalog::hang::Catalog::<Extra>::default());
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, config)?;
 		Ok(Self {
-			state: std::sync::Mutex::new(Some(BroadcastProducer {
+			closed: std::sync::Condvar::new(),
+			state: std::sync::Mutex::new(BroadcastState::Open(Box::new(BroadcastProducer {
 				children: Children::new(broadcast.clone()),
 				broadcast,
 				catalog,
 				timebases: Default::default(),
 				driver,
 				ended: false,
-			})),
+			}))),
 		})
 	}
 
@@ -402,7 +435,7 @@ impl MoqBroadcastProducer {
 		f: impl FnOnce(&mut BroadcastProducer) -> Result<R, MoqError>,
 	) -> Result<R, MoqError> {
 		let mut guard = self.state.lock().unwrap();
-		let state = guard.as_mut().ok_or(MoqError::Closed)?;
+		let state = guard.open().ok_or(MoqError::Closed)?;
 		state.driver.check()?;
 		let result = f(state);
 		state.driver.check()?;
@@ -486,11 +519,34 @@ impl MoqBroadcastProducer {
 	/// calls fail with `Closed`. Finish a track first to end it cleanly. Every later call on this producer fails with `Closed`; closing again is a no-op.
 	pub fn close(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		// Hold the lock through shutdown so a concurrent close() returns only once it is done.
-		let mut guard = self.state.lock().unwrap();
-		let Some(mut state) = guard.take() else {
+		// An inline reader can call back on this thread. Only other threads can wait
+		// for shutdown, which itself needs that reader to return.
+		let owner = std::thread::current().id();
+		let mut guard = self
+			.closed
+			.wait_while(
+				self.state.lock().unwrap(),
+				|state| matches!(state, BroadcastState::Closing(id) if *id != owner),
+			)
+			.unwrap();
+		if !matches!(*guard, BroadcastState::Open(_)) {
 			return Ok(());
+		}
+
+		// Signal after even the last producer drops, including on error or unwind.
+		struct Complete<'a>(&'a MoqBroadcastProducer);
+		impl Drop for Complete<'_> {
+			fn drop(&mut self) {
+				*self.0.state.lock().unwrap() = BroadcastState::Closed;
+				self.0.closed.notify_all();
+			}
+		}
+		let _complete = Complete(self);
+		let BroadcastState::Open(mut state) = std::mem::replace(&mut *guard, BroadcastState::Closing(owner)) else {
+			unreachable!()
 		};
+		drop(guard);
+
 		// The broadcast first, so a track it releases next reads to its readers as the broadcast
 		// leaving rather than as a renewal to wait on, then its children, so none outlives it, and
 		// both before the catalog so they end even if finalizing the catalog fails.
@@ -586,15 +642,20 @@ impl MoqTrackRequests {
 	/// Cached groups are served without reaching this method. A reader's time start that no
 	/// cached group places asks for the group starting at that time, as any other.
 	///
-	/// `None` once the track's last producer closed or dropped, finished or not; the broadcast
-	/// holds a finished track for late readers until it closes. This handler doesn't keep the
-	/// track open, so a fill loop ends with it. Errors with the abort once the
-	/// track is aborted. Once its broadcast closes, it ends with `Cancelled` or `None`, whichever
-	/// it sees first. Call `cancel()` to stop serving it sooner.
+	/// Returns `None` when the broadcast closes or the track's last producer drops. This handler
+	/// doesn't keep the track open. The broadcast keeps a finished track for late readers until
+	/// it closes. An abort returns the track's error. Explicit [cancellation](Self::cancel)
+	/// returns [`MoqError::Cancelled`].
 	pub async fn requested_fill(&self) -> Result<Option<Arc<MoqFill>>, MoqError> {
 		let fill = self
 			.reads
-			.wait(|requests, waiter| requests.poll_requested_fill(waiter).map_err(Into::into))
+			.wait(|handler, waiter| {
+				let Some(handler) = handler else {
+					return Poll::Ready(Ok(None));
+				};
+				let _ = handler.ended.poll_closed(waiter);
+				handler.requests.poll_requested_fill(waiter).map_err(Into::into)
+			})
 			.await?;
 		Ok(fill.map(|fill| Arc::new(MoqFill::new(fill))))
 	}
@@ -608,10 +669,7 @@ impl MoqTrackRequests {
 	pub fn create_group(&self, frame: MoqFrame) -> Result<Arc<MoqGroupProducer>, MoqError> {
 		let _guard = crate::ffi::enter();
 		let timestamp: moq_net::Timestamp = frame.timestamp.try_into()?;
-		let group = self
-			.reads
-			.peek(|requests| requests.create_group(Frame::new(timestamp, frame.payload)))
-			.ok_or(MoqError::Cancelled)??;
+		let group = self.with_requests(|requests| requests.create_group(Frame::new(timestamp, frame.payload)))??;
 		Ok(Arc::new(MoqGroupProducer::from_inner(group)))
 	}
 
@@ -623,9 +681,7 @@ impl MoqTrackRequests {
 	/// and one still being written ends skipped.
 	pub fn skip_groups(&self, start: u64, end: u64) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		self.reads
-			.peek(|requests| requests.skip_groups(start..end))
-			.ok_or(MoqError::Cancelled)
+		self.with_requests(|requests| requests.skip_groups(start..end))
 	}
 
 	/// Declare that groups `start` up to the exclusive `end` will not be produced by this
@@ -639,9 +695,7 @@ impl MoqTrackRequests {
 	/// it fails and records nothing.
 	pub fn drop_groups(&self, start: u64, end: u64) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		self.reads
-			.peek(|requests| requests.drop_groups(start..end))
-			.ok_or(MoqError::Cancelled)??;
+		self.with_requests(|requests| requests.drop_groups(start..end))??;
 		Ok(())
 	}
 
@@ -985,7 +1039,7 @@ impl MoqTrackProducer {
 		f: impl FnOnce(moq_net::track::Producer, Option<&Children>) -> Result<T, MoqError>,
 	) -> Result<Arc<T>, MoqError> {
 		// Taken for the whole construction, so a racing adopt finds the handle closed. `f` runs
-		// outside the lock: it may take the broadcast's, which a close holds while it takes this one.
+		// outside the lock: it may wake readers that call back into this handle.
 		let (raw, phase) = {
 			let mut guard = self.phase.lock().unwrap();
 			let raw = guard.raw()?.clone();
@@ -1390,8 +1444,8 @@ mod metadata_tests {
 		for _ in 0..3 {
 			track.finish().unwrap();
 		}
-		let state = broadcast.state.lock().unwrap();
-		let kept = match &*state.as_ref().unwrap().children.family.lock().unwrap() {
+		let mut state = broadcast.state.lock().unwrap();
+		let kept = match &*state.open().unwrap().children.family.lock().unwrap() {
 			Family::Open { kept, .. } => kept.len(),
 			_ => unreachable!("the broadcast is still open"),
 		};

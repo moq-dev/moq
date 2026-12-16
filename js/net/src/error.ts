@@ -304,6 +304,20 @@ export class RefusedRedirect extends Error {
 }
 
 /**
+ * A lite-07 subscription could not open its streams: the peer stopped returning bidirectional
+ * stream credit, which its open subscriptions hold. Other versions wait. Mirrors the Rust
+ * `Error::StreamCredit`.
+ *
+ * @public
+ */
+export class StreamCredit extends Error {
+	constructor() {
+		super("insufficient bidirectional stream credit");
+		this.name = "StreamCredit";
+	}
+}
+
+/**
  * The dial and the MoQ handshake together outlived the connect's `timeout` option.
  *
  * A caller can retry it. Mirrors the Rust `Error::ConnectTimeout`.
@@ -343,6 +357,16 @@ export class ProtocolViolation extends Error {
 
 /** Package-internal compatibility names used by the wire implementation. */
 export { Session as SessionError, Stream as StreamError, TooFarBehind as Lagged };
+
+/**
+ * A served track's or group's error as its subscriber reads it. A violation it carries is another
+ * session's, which leaves this one open: a reset saying SESSION_CLOSED would send a viewer waiting
+ * on a route change, so it reads as a malformed track instead.
+ */
+export function servedError<E>(err: E): E | Stream {
+	if (!(err instanceof ProtocolViolation)) return err;
+	return new Stream(StreamCode.MalformedTrack, { message: err.message, cause: err });
+}
 
 /** The WebTransport-shaped fields a stream reset code arrives in. */
 type StreamErrorLike = { source?: unknown; streamErrorCode?: unknown };

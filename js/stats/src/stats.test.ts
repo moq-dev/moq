@@ -7,6 +7,8 @@ import {
 	bucketTrack,
 	Consumer,
 	Nodes,
+	OutcomeSchema,
+	outcomesTrack,
 	PresenceSchema,
 	parseBucketTrack,
 	parseNodePath,
@@ -69,17 +71,22 @@ test("a bucket follows the listing to each new run", async () => {
 		frame: { tiers: { "": { paths: { cam: { publisher: { bytes: 9 } } } } } },
 	});
 
-	// A new run replaces the old one, whose counters start over.
+	// The next run starts its counters over.
 	const second = publish(broadcast, "bucket.e2.json");
+	first.finish();
 	broadcast.removeTrack("bucket.e1.json");
 	second.update({ epoch: "e2", tiers: {} }, key());
 	expect(await bucket.next()).toMatchObject({ kind: "frame", frame: { epoch: "e2", tiers: {} } });
 
 	// Another bucket's run is not this one's.
 	publish(broadcast, "acme/bucket.e3.json").update({ epoch: "e3" }, key());
+	second.finish();
 	broadcast.removeTrack("bucket.e2.json");
 	expect(await bucket.next()).toEqual({ kind: "ended" });
 
+	const resumed = publish(broadcast, "bucket.e4.json");
+	resumed.update({ epoch: "e4" }, key());
+	expect(await bucket.next()).toMatchObject({ kind: "frame", frame: { epoch: "e4" } });
 	bucket.close();
 	expect(await bucket.next()).toBeUndefined();
 	origin.close();
@@ -209,5 +216,64 @@ test("a bucket reader refuses a bucket no track name could carry", () => {
 	const consumer = new Consumer(origin.route(Path.from(".stats/node/a")).broadcast.consume());
 	for (const bucket of ["/acme", "acme/", "acme//live"]) expect(() => consumer.bucket(bucket)).toThrow();
 	consumer.bucket("acme/live").close();
+	origin.close();
+});
+
+test("outcomes preserve distinct records across groups", async () => {
+	const origin = new Origin.Producer();
+	const broadcast = origin.route(Path.from(".stats/node/a")).broadcast;
+	expect(outcomesTrack("")).toBe("outcomes.json");
+	const track = defined(broadcast.createTrack("team/outcomes.json"));
+	const reader = new Consumer(broadcast.consume()).outcomes("team");
+	const encoder = new Json.Stream.Encoder();
+	const events: unknown[] = await Bun.file(new URL("../../../rs/moq-stats/outcomes.json", import.meta.url)).json();
+	const future = { type: "refused", at: 0, endpoint: null, reason: "future" };
+	track.appendGroup({ timestamp: key(), payload: encoder.encode(future) }).finish();
+	await expect(reader.next()).rejects.toThrow();
+	for (const event of events) {
+		const group = track.appendGroup({ timestamp: key(), payload: encoder.encode(event) });
+		group.finish();
+		expect(event).toEqual(await reader.next());
+	}
+	expect(OutcomeSchema.safeParse({ type: "failed", at: 0, reason: "transport", endpoint: null }).success).toBe(false);
+	reader.close();
+	origin.close();
+});
+
+test("a slow bucket reader drains the active run before switching or reporting listing failure", async () => {
+	const origin = new Origin.Producer();
+	const broadcast = origin.route(Path.from(".stats/node/a")).broadcast;
+	const consumer = broadcast.consume();
+	const tracks = consumer.tracks();
+	consumer.tracks = () => tracks;
+	const bucket = new Consumer(consumer).bucket("");
+	const first = publish(broadcast, "bucket.one.json");
+	first.update({ epoch: "one" }, key());
+	expect(await bucket.next()).toMatchObject({ kind: "frame", frame: { epoch: "one" } });
+
+	// Unlisting leaves the subscription open for the final counters.
+	broadcast.removeTrack("bucket.one.json");
+	const pending = bucket.next();
+	const skipped = publish(broadcast, "bucket.two.json");
+	skipped.update({ epoch: "two" }, key());
+	await yieldNow();
+	skipped.finish();
+	broadcast.removeTrack("bucket.two.json");
+	const live = publish(broadcast, "bucket.three.json");
+	live.update({ epoch: "three" }, key());
+	first.update({ epoch: "one", tiers: { "": {} } }, key());
+	first.finish();
+	expect(await pending).toMatchObject({ kind: "frame", frame: { epoch: "one", tiers: { "": {} } } });
+	expect(await bucket.next()).toMatchObject({ kind: "frame", frame: { epoch: "three" } });
+
+	const failure = new Error("listing failed");
+	tracks.next = async () => {
+		throw failure;
+	};
+	live.update({ epoch: "three", tiers: { "": {} } }, key());
+	live.finish();
+	expect(await bucket.next()).toMatchObject({ kind: "frame", frame: { epoch: "three", tiers: { "": {} } } });
+	await expect(bucket.next()).rejects.toBe(failure);
+	expect(await bucket.next()).toBeUndefined();
 	origin.close();
 });

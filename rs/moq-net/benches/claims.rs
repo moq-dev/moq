@@ -154,6 +154,26 @@ fn token_moving(bench: &mut TokenBench) {
 	bench.regrant();
 }
 
+fn attached(tokens: usize) -> Box<dyn FnMut()> {
+	Box::new(ClaimBench::consumers(tokens, false))
+}
+
+/// One AUTH_OK moving a region the publisher and subscriber both read.
+#[bench(args = TOKENS, setup = attached)]
+fn consumers(bench: &mut Box<dyn FnMut()>) {
+	bench();
+}
+
+fn discovering(tokens: usize) -> Box<dyn FnMut()> {
+	Box::new(ClaimBench::consumers(tokens, true))
+}
+
+/// The same grant change while a root reader asks for every permitted region.
+#[bench(args = INTERESTS, setup = discovering)]
+fn discovery(bench: &mut Box<dyn FnMut()>) {
+	bench();
+}
+
 /// One revocation and one restoration, each ending or starting every claim.
 #[bench(args = CLAIMS, setup = GrantBench::new, items = |claims: usize| 2 * claims)]
 fn revoke(bench: &mut GrantBench) {

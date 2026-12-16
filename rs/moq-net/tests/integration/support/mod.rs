@@ -1,6 +1,7 @@
 //! Shared test support for moq-net integration tests.
 
 pub mod harness;
+pub mod lite07;
 pub mod mock;
 pub mod schedule;
 

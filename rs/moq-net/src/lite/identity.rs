@@ -57,9 +57,9 @@ pub(super) fn decode_node(r: &mut Decoder<'_>, version: Version) -> Result<Optio
 	if !version.has_routes() {
 		return Ok(None);
 	}
-	Ok(match r.varint()? {
-		0 => None,
-		relay => Some(NodeName {
+	Ok(match crate::NodeId::new(r.varint()?) {
+		None => None,
+		Some(relay) => Some(NodeName {
 			relay,
 			marked: r.bool()?,
 		}),

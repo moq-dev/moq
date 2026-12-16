@@ -257,8 +257,8 @@ impl Config {
 
 /// Server for accepting MoQ connections.
 ///
-/// Accepts QUIC (and optionally WebSocket), plus plaintext qmux over TCP
-/// (`--listen-tcp-bind`) and Unix sockets (`--listen-unix-bind`). Create via
+/// Accepts QUIC and optionally WebSocket, plus QMux over TCP (`--listen-tcp-bind`,
+/// with TLS if `--listen-tcp-tls` is set) or plaintext Unix sockets (`--listen-unix-bind`). Create via
 /// [`crate::listen::Config::init`] or [`Config::init`].
 pub struct Server {
 	admission: kuic_sock::admission::Admission,
@@ -334,10 +334,10 @@ impl Server {
 
 		// The QUIC backend and a `tls://` listener verify client certificates; the
 		// other qmux listeners (plaintext tcp/unix/websocket) never ask for one, so a
-		// server with neither would ignore the CA. A caller opening
+		// server with neither would ignore client authentication. A caller opening
 		// only the streams owns QUIC elsewhere.
 		let tcp_tls = build_streams && config.tcp.bind.is_some() && config.tcp.tls == Some(true);
-		let client_auth = !config.tls.root.is_empty();
+		let client_auth = !config.tls.root.is_empty() || config.tls.any_client_cert;
 		if parts.quic() && !build_quic && !tcp_tls && client_auth {
 			return Err(Error::MtlsUnsupported);
 		}
@@ -466,13 +466,15 @@ impl Server {
 	/// self-signed server. The handle tracks cert hot reloads, so hold it rather
 	/// than the values it returns.
 	///
-	/// Empty when no TLS-bearing backend is configured (e.g. a stream-only server).
+	/// Empty when the server has no TLS identity, as with plaintext TCP alone.
 	pub fn certificates(&self) -> crate::tls::Certificates {
 		if let Some(quic) = self.quic.as_ref() {
 			return quic.certificates();
 		}
-		// No QUIC backend (e.g. a stream-only `--listen-tcp-bind`): no certificates.
-		crate::tls::Certificates::default()
+		self.tls_stream
+			.as_ref()
+			.map(|tls| tls.serve.certificates())
+			.unwrap_or_default()
 	}
 
 	/// The accept-loop health of every listener this server owns that performs a real
@@ -661,10 +663,21 @@ impl Server {
 		}
 	}
 
+	/// Live counters for the QUIC endpoint, or `None` on a stream-only server.
+	pub fn quic_metrics(&self) -> Option<crate::quic::Metrics> {
+		self.quic.as_ref().map(|server| server.quic.inner.slot.metrics.clone())
+	}
+
 	/// The address the QUIC listener bound to, useful when the config asked for
 	/// port 0, or `None` on a stream-only server, which has no QUIC listener.
 	pub fn local_addr(&self) -> Option<net::SocketAddr> {
 		self.quic.as_ref().map(crate::quic::Server::local_addr)
+	}
+
+	/// Dial from this server's QUIC listening socket, or `None` on a stream-only server;
+	/// see [`crate::quic::Dialer`].
+	pub fn dialer(&self) -> Option<crate::quic::Dialer> {
+		self.quic.as_ref().map(crate::quic::Server::dialer)
 	}
 
 	/// Closes the QUIC connections once this server has been handed away.
@@ -704,8 +717,8 @@ pub struct Listener {
 }
 
 impl Listener {
-	/// Returns the next partially established session, across every configured
-	/// transport (QUIC, WebSocket, and plaintext qmux over TCP/Unix).
+	/// Returns the next partially established session across all transports
+	/// configured on the [`Server`].
 	///
 	/// This returns a [Request] instead of a session so the connection can be
 	/// rejected early on an invalid path or missing auth. Call [Request::ok] or
@@ -749,6 +762,11 @@ impl Listener {
 		self.server.local_addr()
 	}
 
+	/// See [`Server::dialer`].
+	pub fn dialer(&self) -> Option<crate::quic::Dialer> {
+		self.server.dialer()
+	}
+
 	/// The address the WebSocket listener from [`Config::websocket`] bound to, if one was set.
 	pub fn websocket_local_addr(&self) -> Option<net::SocketAddr> {
 		self.server.websocket_local_addr()
@@ -764,6 +782,11 @@ impl Listener {
 	/// See [`Server::certificates`], which is also readable before listening.
 	pub fn certificates(&self) -> crate::tls::Certificates {
 		self.server.certificates()
+	}
+
+	/// Live counters for the QUIC endpoint, or `None` on a stream-only listener.
+	pub fn quic_metrics(&self) -> Option<crate::quic::Metrics> {
+		self.server.quic_metrics()
 	}
 
 	/// The accept-loop health of every listener that performs a real `accept(2)`.
@@ -1189,7 +1212,7 @@ pub(crate) struct Incoming {
 	/// `tls://`, the CONNECT authority on WebTransport. `None` on the plaintext stream
 	/// bindings.
 	pub authority: Option<String>,
-	/// The peer's validated mTLS identity, captured at the transport handshake (before
+	/// The peer's mTLS identity, captured at the transport handshake (before
 	/// the MoQ SETUP), when the backend supports it.
 	pub identity: Option<crate::tls::PeerIdentity>,
 	/// When the whole accept must finish; see [`moq_net::Server::deadline`].
@@ -1229,7 +1252,7 @@ pub(crate) enum Under {
 }
 
 impl Incoming {
-	/// A TCP session's facts. On `tls://` these are the SNI, and the client
+	/// A TCP session's facts. On `tls://` these are the ALPN, SNI, and client
 	/// certificate the verifier of `tls` already accepted.
 	pub(crate) fn tcp(
 		session: &qmux::Session,
@@ -1239,6 +1262,13 @@ impl Incoming {
 		deadline: Option<kio::clock::Instant>,
 		active: kuic_sock::admission::Admitted,
 	) -> Self {
+		// QMux splits the rustls ALPN at the version prefix. Plain TCP negotiates
+		// its application protocol in-band and has no ALPN.
+		let alpn = tls.and_then(|_| {
+			session
+				.protocol()
+				.map(|protocol| format!("{}{protocol}", session.version().prefix()))
+		});
 		let server_name = session.server_name().map(str::to_owned);
 		let identity = tls
 			.zip(session.peer_certificates())
@@ -1250,7 +1280,7 @@ impl Incoming {
 				remote,
 				local,
 				server_name: server_name.clone(),
-				..Default::default()
+				alpn,
 			},
 			// Like raw QUIC, the SNI is the only authority a `tls://` client offers.
 			authority: server_name,
@@ -1258,12 +1288,6 @@ impl Incoming {
 			deadline,
 			active,
 		}
-	}
-
-	/// Report the ALPN the connection's TLS handshake negotiated.
-	pub(crate) fn with_alpn(mut self, alpn: Option<String>) -> Self {
-		self.link.alpn = alpn;
-		self
 	}
 }
 
@@ -1294,8 +1318,8 @@ pub(crate) struct Accepted<S> {
 }
 
 /// What the transport knows about an accepted session's link, reported to whoever
-/// authorizes it. Every field is optional: a unix socket has no addresses, and a qmux
-/// stream negotiates no ALPN.
+/// authorizes it. Every field is optional: a Unix socket has no IP addresses, and
+/// plaintext `tcp://` negotiates no ALPN.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Link {
@@ -1305,7 +1329,7 @@ pub struct Link {
 	pub local: Option<net::SocketAddr>,
 	/// The SNI the client presented, when the transport carried TLS.
 	pub server_name: Option<String>,
-	/// The negotiated application protocol: the TLS ALPN on raw QUIC, the chosen
+	/// The negotiated application protocol: the TLS ALPN on raw QUIC and `tls://`, the chosen
 	/// sub-protocol on WebTransport and WebSocket.
 	pub alpn: Option<String>,
 }
@@ -1347,6 +1371,8 @@ pub struct Request {
 	under: Under,
 	/// What [`Request::ok`] applies to the connection before answering SETUP.
 	quic_limits: kuic::Limits,
+	/// The congestion control [`Request::ok`] switches a QUIC connection to, if any.
+	congestion: Option<crate::quic::CongestionControl>,
 }
 
 impl Request {
@@ -1367,6 +1393,7 @@ impl Request {
 			handshake: Box::new(handshake),
 			under,
 			quic_limits: Default::default(),
+			congestion: None,
 		})
 	}
 
@@ -1413,8 +1440,8 @@ impl Request {
 	}
 
 	/// Assign the Node ID this peer's routes are attributed to; see
-	/// [`moq_net::server::Handshake::with_peer_node`]. Derive it from [`Self::peer_identity`],
-	/// never from something coarser.
+	/// [`moq_net::server::Handshake::with_peer_node`]. Derive it from the authorized
+	/// [fingerprint](crate::tls::PeerIdentity::fingerprint) of [`Self::peer_identity`].
 	pub fn with_peer_node(mut self, node: moq_net::NodeId) -> Self {
 		*self.handshake = (*self.handshake).with_peer_node(node);
 		self
@@ -1456,6 +1483,20 @@ impl Request {
 		Ok(self)
 	}
 
+	/// Run this connection's congestion control with `congestion` in place of the listener's
+	/// `[quic] congestion_control`, from when [`Self::ok`] accepts it, replacing any set before.
+	///
+	/// The connection ran the listener's controller through its handshake, so the new one starts
+	/// from the RTT and MTU measured there and hears nothing of the packets sent before it. The
+	/// session sees the new controller from its first message: whether it can probe for
+	/// bandwidth decides the probe level its SETUP reply advertises. Paths the connection opens
+	/// or migrates to later build from `congestion` too. Does nothing on a transport without
+	/// congestion control of its own (qmux streams: WebSocket, `tcp://`, `tls://`, `unix://`).
+	pub fn with_congestion(mut self, congestion: crate::quic::CongestionControl) -> Self {
+		self.congestion = Some(congestion);
+		self
+	}
+
 	/// Resolve once the accept deadline passes, having refused the session with the timeout
 	/// code; never, without a deadline. See [`moq_net::server::Handshake::poll_expired`].
 	///
@@ -1492,7 +1533,13 @@ impl Request {
 		match &self.under {
 			#[cfg(test)]
 			Under::Opaque => {}
-			Under::Quic(quic) => quic.set_limits(limits).expect("validated by with_quic_limits"),
+			Under::Quic(quic) => {
+				quic.set_limits(limits).expect("validated by with_quic_limits");
+				// Before SETUP, so moq-net reads the new controller's probing.
+				if let Some(congestion) = self.congestion.clone() {
+					quic.set_congestion(congestion.into());
+				}
+			}
 			Under::Qmux(qmux) => {
 				if let Err(err) = qmux.set_limits(limits) {
 					self.handshake.close(moq_net::SessionError::Internal.into());
@@ -1654,17 +1701,18 @@ impl Request {
 		self.handshake.token()
 	}
 
-	/// The client certificate chain the peer presented, if any, validated
-	/// against a configured [`crate::tls::Listen::root`] during the handshake.
+	/// The client certificate chain presented during the QUIC or `tls://` handshake, if any.
 	///
-	/// Captured at the transport handshake (before the SETUP). The QUIC backend and the
-	/// `tls://` TCP listener support mTLS; other transports always return `None`. Use it to grant
-	/// elevated access or to close the session once the certificate expires (see
-	/// [`crate::tls::PeerIdentity::expiry`]).
+	/// With [`crate::tls::Listen::root`], TLS validates the chain against the configured CAs.
+	/// With [`crate::tls::Listen::any_client_cert`], only possession of the leaf key is proven.
+	/// Check the fingerprint before granting access. Anyone can claim a name or issuer.
 	pub fn peer_identity(&self) -> Option<crate::tls::PeerIdentity> {
 		self.incoming.identity.clone()
 	}
 }
+
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {
@@ -1735,6 +1783,7 @@ mod tests {
 			.expect("accept timeout")
 			.expect("accept");
 
+		assert_eq!(request.link().alpn, None);
 		let window = request.qmux_window();
 		assert_eq!(
 			window.connection,
@@ -2140,6 +2189,7 @@ mod tests {
 				handshake: Box::new(handshake),
 				under: Under::Opaque,
 				quic_limits: Default::default(),
+				congestion: None,
 			};
 			(request, client)
 		});
@@ -2921,7 +2971,7 @@ mod tests {
 		assert!(fingerprints[0].chars().all(|c| c.is_ascii_hexdigit()));
 	}
 
-	/// A stream-only server has no TLS backend, so there's nothing to pin. This
+	/// A Unix-only server has no TLS backend, so there's nothing to pin. This
 	/// must report empty rather than panic.
 	#[cfg(unix)]
 	#[tokio::test]

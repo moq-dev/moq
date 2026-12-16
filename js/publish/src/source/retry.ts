@@ -1,4 +1,4 @@
-import { Duration } from "@moq/clock";
+import { Duration, type Instant, now } from "@moq/clock";
 import { type Effect, Signal } from "@moq/signals";
 
 /**
@@ -59,11 +59,14 @@ export class Retry {
 		const state = this.#state;
 		if (state.kind === "spent") return false;
 
-		const wait = state.wait;
-		if (wait !== undefined) {
-			this.#state = { ...state, wait: undefined };
-			effect.timer(() => this.#rerun.update((rerun) => rerun + 1), Duration.millis(wait));
-			return false;
+		// A redundant settings notification can rerun the effect mid-backoff. Keep the original deadline.
+		if (state.until !== undefined) {
+			const remaining = state.until.since(now());
+			if (!remaining.isZero()) {
+				effect.timer(() => this.#rerun.update((rerun) => rerun + 1), remaining);
+				return false;
+			}
+			this.#state = { ...state, until: undefined };
 		}
 
 		return true;
@@ -71,15 +74,7 @@ export class Retry {
 
 	/** Spends budget and reruns the effect, returning whether another attempt is allowed. */
 	failed(error: Error): boolean {
-		const state = this.#state;
-		if (state.kind === "trying" && state.failures < Retry.LIMIT) {
-			// Equal jitter, so a page with several captures doesn't reopen them all on the same tick.
-			const wait = state.delay * (0.5 + Math.random() / 2);
-			const delay = Math.min(state.delay * Retry.DELAY.multiplier, Retry.DELAY.max);
-			this.#state = { kind: "trying", failures: state.failures + 1, delay, wait };
-		} else {
-			this.#state = { kind: "spent", error };
-		}
+		this.#state = failure(this.#state, error, now(), Math.random());
 		this.#rerun.update((rerun) => rerun + 1);
 		return this.#state.kind === "trying";
 	}
@@ -123,10 +118,15 @@ export class Retry {
 		effect.event(track, "ended", () => this.ended());
 	}
 
+	/** A manual retry may interrupt backoff or revive a spent budget, but never cancel an open request. */
+	get waiting(): boolean {
+		return this.#state.kind === "spent" || this.#state.until !== undefined;
+	}
+
 	/** Refund the budget, because something changed that makes another attempt worth trying. */
 	refund(): void {
 		const state = this.#state;
-		if (state.kind === "trying" && state.failures === 0 && state.wait === undefined) return;
+		if (state.kind === "trying" && state.failures === 0) return;
 
 		this.#state = fresh();
 		this.#rerun.update((rerun) => rerun + 1);
@@ -136,12 +136,29 @@ export class Retry {
 // Where a capture's budget stands. Its cause is kept only once spent, so a retry stays quiet.
 type State =
 	// Attempts allowed: the failures so far, the next backoff, and the pause the next attempt still
-	// owes, set by `failed` and paid by `begin`.
-	| { kind: "trying"; failures: number; delay: number; wait?: DOMHighResTimeStamp }
+	// owes, set by `failed` and cleared when the next attempt begins.
+	| { kind: "trying"; failures: number; delay: number; until?: Instant }
 	// Out of budget until the settings, device list, or permission change.
 	| { kind: "spent"; error: Error };
 
 // No failures, and none of the pause they earn.
-function fresh(): State {
+export function fresh(): State {
 	return { kind: "trying", failures: 0, delay: Retry.DELAY.initial };
+}
+
+/** Spend a capture attempt, with the jitter sample supplied by the caller. @internal */
+export function failure(state: State, error: Error, at: Instant, random: number): State {
+	if (state.kind === "trying" && state.failures < Retry.LIMIT) {
+		// Equal jitter, so a page with several captures doesn't reopen them all on the same tick.
+		const wait = state.delay * (0.5 + random / 2);
+		const delay = Math.min(state.delay * Retry.DELAY.multiplier, Retry.DELAY.max);
+		return {
+			kind: "trying",
+			failures: state.failures + 1,
+			delay,
+			until: at.saturatingAdd(Duration.millis(wait)),
+		};
+	} else {
+		return { kind: "spent", error };
+	}
 }

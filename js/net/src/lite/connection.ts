@@ -9,7 +9,7 @@ import { DirectBroadcasts } from "../connection/direct.ts";
 import type { Goaway as Received } from "../connection/goaway.ts";
 import type { Liveness } from "../connection/liveness.ts";
 import type { Session } from "../connection/session.ts";
-import { detect, type Probe, type Stats, statsOf, type TransportStats, transportStats } from "../connection/stats.ts";
+import { detect, inspect, type Probe, type Stats, type TransportStats, transportStats } from "../connection/stats.ts";
 import { type Transport, transportOf } from "../connection/transport.ts";
 import {
 	closeError,
@@ -463,7 +463,7 @@ export class Connection implements Session {
 		return announce.list(this.#subscriber.routes(prefix, options));
 	}
 
-	/** Every route change at or beneath `prefix`, for code that forwards routes. @internal */
+	/** Coalesced route changes at or beneath `prefix`, for code that forwards routes. @internal */
 	routes(prefix?: Path.Valid, options?: announce.RouteOptions): announce.Routes {
 		return this.#subscriber.routes(prefix, options);
 	}
@@ -493,10 +493,11 @@ export class Connection implements Session {
 	// (lite-06 removed ANNOUNCE_REQUEST's exclude_hop for it). Lite-07 sends none: only a node
 	// that forwards declares a Node ID.
 	async #sendSetup(): Promise<void> {
+		const sample = lines(this.#quic).initial ?? inspect(this.#quic);
 		const writer = await Writer.open(this.#quic, { version: this.#version });
 		try {
 			await writer.u53(DataType.Setup);
-			const probe = await probeLevel(this.#quic, this.#version);
+			const probe = probeLevel(await sample, this.#version);
 			await new Setup({
 				probe,
 				cost: this.#cost,
@@ -572,6 +573,8 @@ export class Connection implements Session {
 			await this.#publisher.runTracks(msg, stream);
 		} else if (typ === StreamId.Probe) {
 			if (this.#version === Version.DRAFT_01 || this.#version === Version.DRAFT_02) throw unsupported("PROBE");
+			// A peer can open PROBE before inspection has ruled out a stub getStats.
+			await lines(this.#quic).initial;
 			await this.#publisher.runProbe(stream);
 		} else if (typ === StreamId.Auth) {
 			if (!hasAuth(this.#version)) throw unsupported("AUTH");
@@ -701,28 +704,16 @@ function unsupported(what: string): StreamError {
  *
  * `Report` claims we can measure and periodically report, so it is only truthful
  * when a metric this version can carry actually exists. The qmux/WebSocket fallback
- * implements no `getStats()` at all, and even a transport that has one may report
- * neither figure. Advertising `Report` and then holding the subscriber's PROBE
- * stream open with nothing to send is the state this avoids; the subscriber's own
- * gate then skips a stream it could not use.
+ * reports only send-credit stalls, which PROBE cannot carry. Without a reportable
+ * metric the subscriber can skip opening a stream that would sit idle.
  *
  * Mirrors `ProbeLevel::detect` in `moq-net`, including its limitation: a metric
  * that only appears after SETUP reads as unsupported here.
  *
  * @internal
  */
-export async function probeLevel(quic: WebTransport, version: Version): Promise<ProbeLevel> {
-	const getStats = statsOf(quic);
-	if (!getStats) return ProbeLevel.None;
-
-	// A transport that can't answer tells us nothing, which is itself an answer.
-	let stats: TransportStats;
-	try {
-		stats = await getStats();
-	} catch {
-		return ProbeLevel.None;
-	}
-
+export function probeLevel(stats: TransportStats | undefined, version: Version): ProbeLevel {
+	if (!stats) return ProbeLevel.None;
 	const rtt = hasProbeRtt(version) ? stats.smoothedRtt : undefined;
 	return probeBitrate(stats.estimatedSendRate) !== undefined || rtt != null ? ProbeLevel.Report : ProbeLevel.None;
 }

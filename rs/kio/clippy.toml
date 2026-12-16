@@ -11,7 +11,7 @@ disallowed-methods = [
     { path = "tokio::time::sleep_until", reason = "sleep on the ambient clock: kio::clock::sleep_until()" },
     { path = "tokio::time::timeout", reason = "use the ambient clock: kio::clock::timeout()" },
     { path = "tokio::time::interval", reason = "use the ambient clock: kio::clock::interval()" },
-    { path = "core::sync::atomic::Atomic::fetch_update", reason = "deprecated in Rust 1.99 and try_update needs 1.95: loop on compare_exchange_weak" },
+    { path = "core::sync::atomic::Atomic::fetch_update", reason = "deprecated in Rust 1.99, use try_update instead" },
 ]
 
 # kio's lock guards, which `await_holding_lock` doesn't know: a `Lock`'s and a channel's.

@@ -30,7 +30,8 @@ use moq_mux::codec::{annexb, h264, h265};
 use moq_net::Timestamp;
 
 use super::backend::{self, Codec};
-use crate::{Color, Error, Frame, Output, Size};
+use super::vui::Sequence;
+use crate::{Color, Deinterlace, Error, Frame, Output, Size};
 
 /// Which decoder implementation to use. `#[non_exhaustive]` so new selection
 /// strategies can be added without breaking external `match`es.
@@ -61,9 +62,13 @@ pub enum Backend {
 pub struct Config {
 	/// Which backend to use.
 	pub backend: Backend,
+	/// Convert interlaced pictures to progressive frames before scaling.
+	/// The CPU filter can return I420 even for native output. VideoToolbox
+	/// uploads the filtered pixels back to NV12 for native consumers.
+	pub deinterlace: Deinterlace,
 	/// Where decoded pictures live.
 	///
-	/// [`Output::Native`] hands back whatever the backend decoded into: a
+	/// [`Output::Native`] normally hands back whatever the backend decoded into: a
 	/// `CVPixelBuffer` from VideoToolbox, a Direct3D11 texture from Media
 	/// Foundation, a CUDA buffer from NVDEC, a DMA-BUF from VAAPI, CPU I420 from
 	/// OpenH264. A consumer that draws imports those directly (`render::Renderer`),
@@ -139,7 +144,7 @@ impl Conversion {
 	}
 }
 
-/// The most colour switches a decoder waits on. Each one is a keyframe whose
+/// The most sequence switches a decoder waits on. Each one is a keyframe whose
 /// pictures the backend still holds behind earlier ones, so a decoder never needs
 /// more than it holds pictures: at most 16 for H.264 and H.265, and this leaves
 /// room for a hardware pipeline beyond that, as the consumer's arrivals do.
@@ -168,15 +173,14 @@ pub struct Decoder {
 	conversion: Conversion,
 	output: Output,
 	got_keyframe: bool,
-	/// The space the stream's pictures are in: what the last keyframe's SPS
-	/// signalled, or the guess for the catalog's coded size. Labels the pictures
-	/// a backend hands back unlabelled, which keeps their space once a decoder
-	/// scale or a resize moves them across 576 lines.
-	color: Option<Color>,
-	/// Spaces later keyframes switched to, each from that keyframe's timestamp.
+	/// Field coding and color space at the current output timestamp. Before
+	/// the first SPS, infer the space from the catalog's original coded size.
+	sequence: Sequence,
+	deinterlace: Deinterlace,
+	/// Sequence changes, each from that keyframe's presentation timestamp.
 	/// A reordering backend can still be holding pictures from before the
-	/// switch, which keep the old space until output reaches the keyframe.
-	switches: VecDeque<(Timestamp, Option<Color>)>,
+	/// switch, which keep the old settings until output reaches the keyframe.
+	switches: VecDeque<(Timestamp, Sequence)>,
 	/// Set by [`flush`](Self::flush) until the tail is received or more input
 	/// arrives, so a switch no picture reached still applies to the next stream.
 	flushed: bool,
@@ -253,7 +257,8 @@ impl Decoder {
 			size.validate("decoder scale hint")?;
 		}
 
-		let backend = backend::open(&stream(catalog, codec, &conversion), config)?;
+		let stream = stream(catalog, codec, &conversion);
+		let backend = backend::open(&stream, config)?;
 		tracing::debug!(decoder = backend.name(), "opened video decoder");
 		Ok(Self {
 			backend,
@@ -261,7 +266,11 @@ impl Decoder {
 			conversion,
 			output: config.output,
 			got_keyframe: false,
-			color: declared(catalog),
+			sequence: Sequence {
+				color: declared(catalog),
+				interlaced: false,
+			},
+			deinterlace: config.deinterlace.for_stream(stream.interlaced),
 			switches: VecDeque::new(),
 			flushed: false,
 			_thread_bound: PhantomData,
@@ -310,25 +319,25 @@ impl Decoder {
 		Ok(())
 	}
 
-	/// Record the space a keyframe at `timestamp` switched to, if it signalled one.
-	fn switch(&mut self, timestamp: Timestamp, signalled: Option<Option<Color>>) {
+	/// Record the sequence a keyframe at `timestamp` switched to, if it signalled one.
+	fn switch(&mut self, timestamp: Timestamp, signalled: Option<Sequence>) {
 		// Nothing decoded before a keyframe presents at or after it, so a switch there was
 		// never going to be reached: only timestamps that run backwards leave one.
 		while self.switches.back().is_some_and(|(at, _)| *at >= timestamp) {
 			self.switches.pop_back();
 		}
-		let Some(color) = signalled else { return };
-		if self.switches.back().map_or(self.color, |(_, color)| *color) == color {
+		let Some(sequence) = signalled else { return };
+		if self.switches.back().map_or(self.sequence, |(_, sequence)| *sequence) == sequence {
 			return;
 		}
 		// A backend that drops pictures leaves switches no output reaches. The oldest is
 		// applied early rather than kept, so the queue stays bounded.
 		if self.switches.len() == SWITCHES
-			&& let Some((_, color)) = self.switches.pop_front()
+			&& let Some((_, sequence)) = self.switches.pop_front()
 		{
-			self.color = color;
+			self.sequence = sequence;
 		}
-		self.switches.push_back((timestamp, color));
+		self.switches.push_back((timestamp, sequence));
 	}
 
 	/// Pop the oldest ready raw frame, or `None` while the decoder holds the rest.
@@ -339,9 +348,9 @@ impl Decoder {
 		let Some(frame) = self.backend.receive()? else {
 			// The tail is out, so a switch no picture reached still applies.
 			if std::mem::take(&mut self.flushed)
-				&& let Some((_, color)) = self.switches.drain(..).next_back()
+				&& let Some((_, sequence)) = self.switches.drain(..).next_back()
 			{
-				self.color = color;
+				self.sequence = sequence;
 			}
 			return Ok(None);
 		};
@@ -367,18 +376,44 @@ impl Decoder {
 	/// about it when decoding to the CPU directly is cheaper than downloading
 	/// afterwards (VAAPI). A surface with no CPU path fails here rather than
 	/// arriving GPU-resident at a caller that said it could not take one.
-	fn deliver(&mut self, frame: Frame) -> Result<Frame, Error> {
+	fn deliver(&mut self, picture: backend::Picture) -> Result<Frame, Error> {
+		let backend::Picture { mut frame, scan } = picture;
 		// Every backend returns pictures in presentation order, and nothing decoded
 		// after a keyframe is shown before it, so a picture's timestamp says which
 		// side of a switch it is on.
-		while let Some(&(at, color)) = self.switches.front()
+		while let Some(&(at, sequence)) = self.switches.front()
 			&& frame.timestamp >= at
 		{
-			self.color = color;
+			self.sequence = sequence;
 			self.switches.pop_front();
 		}
-		let mut surface = self.output.convert(frame.surface)?;
-		if let Some(color) = self.color {
+		let mut surface = if self.deinterlace.filter(self.sequence.interlaced, scan) {
+			// Label before downloading: CoreVideo otherwise infers primaries
+			// from the matrix alone, which would mask the stream's own label.
+			if let Some(color) = self.sequence.color {
+				frame.surface.label(color);
+			}
+			#[cfg(apple)]
+			let native = self.output == Output::Native && matches!(frame.surface, crate::Surface::PixelBuffer(_));
+			let mut pixels = frame.surface.into_i420()?;
+			crate::deinterlace::interpolate(&mut pixels);
+			let surface = crate::Surface::I420(pixels);
+			// Surface-only Apple consumers require IOSurface-backed NV12. An
+			// upload alone is planar, so transfer it into the native pool.
+			#[cfg(apple)]
+			let surface = if native {
+				let planar = surface.into_pixel_buffer()?;
+				let mut buffer = planar.resize(planar.width(), planar.height())?;
+				buffer.color = planar.color;
+				crate::Surface::PixelBuffer(buffer)
+			} else {
+				surface
+			};
+			surface
+		} else {
+			self.output.convert(frame.surface)?
+		};
+		if let Some(color) = self.sequence.color {
 			surface.label(color);
 		}
 		Ok(Frame::new(frame.timestamp, surface))
@@ -495,6 +530,7 @@ fn stream(catalog: &VideoConfig, codec: Codec, conversion: &Conversion) -> backe
 	};
 	backend::Stream {
 		codec,
+		interlaced: catalog.interlaced,
 		h264_profile: match &catalog.codec {
 			VideoCodec::H264(h264) => Some(h264.profile),
 			_ => None,

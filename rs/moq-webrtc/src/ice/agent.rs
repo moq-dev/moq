@@ -10,7 +10,7 @@ use str0m::net::{Protocol, Receive};
 use str0m::{Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::UdpSocket;
 
-use super::{Inbound, Socket};
+use super::{Inbound, Packet, Socket};
 
 /// Backstop deadline for reaching a connected ICE state, covering the one case
 /// str0m's agent deliberately never times out: a peer that provides no remote
@@ -30,7 +30,7 @@ const CHECKS: usize = 64;
 /// Why an [`Agent`] stopped.
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum Error {
-	/// The peer disconnected, str0m closed the connection, or the inbound queue ended.
+	/// str0m finished draining the connection.
 	#[error("peer connection closed")]
 	Closed,
 
@@ -73,7 +73,8 @@ pub struct Agent {
 	/// Whether `socket` is AF_INET6, which needs IPv4 destinations mapped.
 	socket_v6: bool,
 	/// The host candidates advertised to the peer. Each inbound datagram is tagged
-	/// with the one whose family matches its source: str0m drops a STUN request
+	/// with the reached IP when advertised, else a family match behind NAT.
+	/// str0m drops a STUN request
 	/// whose destination is not a local candidate, and a wildcard bind is not one.
 	/// Never empty.
 	locals: Vec<SocketAddr>,
@@ -82,7 +83,7 @@ pub struct Agent {
 	/// When str0m next wants a timeout, as of the last drain.
 	timeout: Instant,
 	/// Datagrams the socket refused for lack of buffer space, sent first next time.
-	outbox: VecDeque<(Vec<u8>, SocketAddr)>,
+	outbox: VecDeque<(Vec<u8>, SocketAddr, Option<IpAddr>)>,
 	phase: Phase,
 	/// Close once connected with nothing due, which [`Agent::close`] asked for.
 	closing: bool,
@@ -151,8 +152,7 @@ impl Agent {
 		self.closing = true;
 	}
 
-	/// Drive the connection until str0m surfaces an [`Event`]. ICE disconnection is
-	/// reported as [`Error::Closed`] instead.
+	/// Drive the connection until str0m surfaces an [`Event`]. Losing ICE consent fails the session.
 	///
 	/// Cancel safe: the connection is always drained between calls, and a datagram
 	/// the socket could not take yet is kept and sent first on the next call.
@@ -162,8 +162,14 @@ impl Agent {
 				return Ok(event);
 			}
 			// Sent before reporting an end too, which may have queued a close_notify.
-			while let Some((data, dst)) = self.outbox.front() {
-				match self.socket.send_to(data, *dst).await {
+			while let Some((data, dst, ip)) = self.outbox.front() {
+				match self
+					.socket
+					.writable()
+					.await
+					.and_then(|()| self.try_send(data, *dst, *ip))
+				{
+					Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
 					Ok(_) => {}
 					Err(err) => tracing::warn!(%err, dst = %dst, "send failed"),
 				}
@@ -199,12 +205,12 @@ impl Agent {
 			if deadline > now {
 				tokio::select! {
 					packet = self.inbound.packets.recv() => {
-						let Some((data, src)) = packet else {
+						let Some(packet) = packet else {
 							// Every sender dropped: nothing more will arrive.
-							self.fail(Error::Closed);
+							self.fail(Error::Rtc("media socket closed".into()));
 							continue;
 						};
-						self.receive(&data, src);
+						self.receive(packet);
 						continue;
 					}
 					_ = kio::clock::sleep_until(deadline) => {}
@@ -257,13 +263,18 @@ impl Agent {
 						}
 						checks.push_back((check.trans_id(), transmit.destination));
 					}
-					self.send(&transmit.contents, transmit.destination)
+					let ip = self
+						.inbound
+						.route
+						.as_ref()
+						.and_then(|route| route.source(transmit.destination, transmit.source));
+					self.send(&transmit.contents, transmit.destination, ip)
 				}
 				Output::Event(event) => {
 					if let str0m::Event::IceConnectionStateChange(state) = &event {
 						tracing::debug!(?state, "ice state");
 						if *state == IceConnectionState::Disconnected {
-							return self.fail(Error::Closed);
+							return self.fail(Error::Rtc("ICE disconnected".into()));
 						}
 						if state.is_connected() {
 							// Take each claimed address the peer proved it is at.
@@ -288,15 +299,31 @@ impl Agent {
 		}
 	}
 
+	fn try_send(&self, data: &[u8], dst: SocketAddr, src_ip: Option<IpAddr>) -> std::io::Result<()> {
+		let Some(route) = &self.inbound.route else {
+			return self.socket.try_send_to(data, dst).map(|_| ());
+		};
+		let transmit = kuic_sock::udp::Transmit {
+			destination: dst,
+			src_ip,
+			contents: data,
+			ecn: None,
+			segment_size: None,
+		};
+		self.socket.try_io(tokio::io::Interest::WRITABLE, || {
+			route.state.try_send(self.socket.as_ref().into(), &transmit)
+		})
+	}
+
 	/// Send without waiting, keeping the datagram for later when the socket is full.
-	fn send(&mut self, data: &[u8], dst: SocketAddr) {
+	fn send(&mut self, data: &[u8], dst: SocketAddr, ip: Option<IpAddr>) {
 		let dst = to_family(dst, self.socket_v6);
-		match self.socket.try_send_to(data, dst) {
+		match self.try_send(data, dst, ip) {
 			Ok(_) => {}
 			// Changes can keep coming while the socket stays full, so the backlog is
 			// bounded like the inbound queue; ICE, DTLS, and RTP recover the loss.
 			Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && self.outbox.len() < crate::ice::INBOX => {
-				self.outbox.push_back((data.to_vec(), dst))
+				self.outbox.push_back((data.to_vec(), dst, ip))
 			}
 			Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
 				tracing::debug!(%dst, len = data.len(), "dropped a datagram: the socket is full")
@@ -305,8 +332,27 @@ impl Agent {
 		}
 	}
 
-	fn receive(&mut self, data: &[u8], src: SocketAddr) {
-		let local = pick_local(&self.locals, src);
+	fn receive(&mut self, packet: Packet) {
+		let Packet {
+			data,
+			src,
+			dst_ip,
+			signed,
+		} = packet;
+		let data = data.as_slice();
+		// On a reused address the previous session can still send an encrypted
+		// ACK. Until a Hello selects the version, dimpl cannot decrypt a DTLS
+		// 1.3 unified record (RFC 9147 §4.1) and mistakes it for the first response.
+		if matches!(data.first(), Some(32..=63)) && self.rtc.direct_api().dtls_protocol_version().is_none() {
+			return;
+		}
+		let reached = dst_ip.map(|ip| ip.to_canonical());
+		let local = self
+			.locals
+			.iter()
+			.copied()
+			.find(|addr| Some(addr.ip()) == reached)
+			.unwrap_or_else(|| pick_local(&self.locals, src));
 		// Anything can arrive on a public socket, so a datagram that is not STUN,
 		// DTLS, or RTP is noise, not a failure.
 		let Ok(receive) = Receive::new(Protocol::Udp, src, local, data) else {
@@ -314,6 +360,7 @@ impl Agent {
 			return;
 		};
 		// Before str0m sees it, since the answer may be what connects ICE.
+		let mut learn = signed;
 		if self.inbound.route.is_some()
 			&& let Phase::Establishing { checks, answered, .. } = &mut self.phase
 			&& answered.len() < CHECKS
@@ -321,6 +368,10 @@ impl Agent {
 			&& answers_check(checks, data, src)
 		{
 			answered.push(src);
+			learn = true;
+		}
+		if learn && let (Some(route), Some(ip)) = (&mut self.inbound.route, dst_ip) {
+			route.learn(src, local, ip);
 		}
 		let result = self
 			.rtc_mut()
@@ -405,215 +456,4 @@ fn pick_local(locals: &[SocketAddr], src: SocketAddr) -> SocketAddr {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn pick_local_matches_address_family() {
-		let v4: SocketAddr = "1.2.3.4:5000".parse().unwrap();
-		let v6: SocketAddr = "[2001:db8::1]:5000".parse().unwrap();
-		let locals = vec![v4, v6];
-		assert_eq!(pick_local(&locals, "9.9.9.9:1".parse().unwrap()), v4);
-		assert_eq!(pick_local(&locals, "[2001:db8::2]:1".parse().unwrap()), v6);
-		// No same-family candidate falls back to the first.
-		assert_eq!(pick_local(&[v4], "[2001:db8::2]:1".parse().unwrap()), v4);
-	}
-
-	/// An agent on a fresh socket, which tokio reports unwritable until the runtime
-	/// polls it, so every send waits in the outbox until the test yields.
-	fn unpolled() -> Agent {
-		let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-		socket.set_nonblocking(true).unwrap();
-		let socket = Arc::new(UdpSocket::from_std(socket).unwrap());
-		let local = socket.local_addr().unwrap();
-		let socket = Socket::new(socket.clone(), vec![local], crate::ice::reader(socket)).unwrap();
-		Agent::new(crate::session::rtc_config().build(Instant::now().into_std()), socket).unwrap()
-	}
-
-	#[tokio::test]
-	async fn outbox_is_bounded() {
-		let mut agent = unpolled();
-		let dst = agent.locals[0];
-		for _ in 0..crate::ice::INBOX + 10 {
-			agent.send(&[1; 100], dst);
-		}
-		assert_eq!(agent.outbox.len(), crate::ice::INBOX);
-	}
-
-	/// A peer that answers but never sends: DTLS gives up on its handshake before ICE
-	/// connects, which reports as ICE never connecting rather than a DTLS failure.
-	#[tokio::test(start_paused = true)]
-	async fn a_handshake_giving_up_before_ice_connects_is_a_timeout() {
-		let mut offerer = crate::session::rtc_config().build(Instant::now().into_std());
-		let mut api = offerer.sdp_api();
-		api.add_media(
-			str0m::media::MediaKind::Audio,
-			str0m::media::Direction::SendOnly,
-			None,
-			None,
-			None,
-		);
-		let (offer, pending) = api.apply().unwrap();
-		let answer = crate::session::rtc_config()
-			.build(Instant::now().into_std())
-			.sdp_api()
-			.accept_offer(offer)
-			.unwrap();
-		offerer.sdp_api().accept_answer(pending, answer).unwrap();
-
-		let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-		let local = socket.local_addr().unwrap();
-		let socket = Socket::new(socket.clone(), vec![local], crate::ice::reader(socket)).unwrap();
-		let mut agent = Agent::new(offerer, socket).unwrap();
-		// Hold the deadline past the handshake's retransmissions, so DTLS
-		// deterministically gives up first.
-		let held = Instant::now().saturating_add(Duration::from_secs(3600));
-		agent.phase = Phase::Establishing {
-			started: held,
-			checks: VecDeque::new(),
-			answered: Vec::new(),
-		};
-
-		let err = loop {
-			match agent.next().await {
-				Ok(_) => continue,
-				Err(err) => break err,
-			}
-		};
-		assert!(matches!(err, Error::Timeout), "{err:?}");
-		assert!(Instant::now() < held, "the deadline fired, not DTLS");
-		// The reason sticks: driving the agent again reports it again.
-		let again = agent.next().await;
-		assert!(matches!(again, Err(Error::Timeout)), "{again:?}");
-	}
-
-	/// Facing an ICE-lite offerer, which never sends a check, the answerer checks the
-	/// offer's candidate on its own.
-	#[tokio::test]
-	async fn an_ice_lite_offerers_candidate_is_checked_unprompted() {
-		let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-		let now = Instant::now().into_std();
-		let mut offerer = crate::session::rtc_config().set_ice_lite(true).build(now);
-		offerer.add_local_candidate(str0m::Candidate::host(peer.local_addr().unwrap(), "udp").unwrap());
-		let mut api = offerer.sdp_api();
-		api.add_media(
-			str0m::media::MediaKind::Audio,
-			str0m::media::Direction::SendOnly,
-			None,
-			None,
-			None,
-		);
-		let (offer, _) = api.apply().unwrap();
-		// An offerer taking the DTLS client role, with no SSRCs declared, leaves the
-		// answerer no DTLS or media timer that would start ICE's clock instead.
-		let offer: String = offer
-			.to_sdp_string()
-			.replace("a=setup:actpass", "a=setup:active")
-			.split_inclusive("\r\n")
-			.filter(|line| !line.starts_with("a=ssrc"))
-			.collect();
-		let offer = str0m::change::SdpOffer::from_sdp_string(&offer).unwrap();
-
-		let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-		let local = socket.local_addr().unwrap();
-		let mut answerer = crate::session::rtc_config().build(now);
-		answerer.add_local_candidate(str0m::Candidate::host(local, "udp").unwrap());
-		answerer.sdp_api().accept_offer(offer).unwrap();
-		let socket = Socket::new(socket.clone(), vec![local], crate::ice::reader(socket)).unwrap();
-		let mut agent = Agent::new(answerer, socket).unwrap();
-
-		let mut buf = [0u8; 1500];
-		tokio::select! {
-			received = peer.recv_from(&mut buf) => {
-				let (len, src) = received.unwrap();
-				assert_eq!(src, local);
-				// A STUN Binding request.
-				assert!(len >= 20 && buf[..2] == [0x00, 0x01], "{:?}", &buf[..len]);
-			}
-			err = async { loop { if let Err(err) = agent.next().await { break err } } } => {
-				panic!("the agent ended without a check: {err:?}");
-			}
-		}
-	}
-
-	/// A close sends every frame written before it: str0m packetizes a frame only on a
-	/// timeout, so closing at once would drop what it still queued.
-	#[tokio::test]
-	async fn a_close_sends_what_was_written_first() {
-		use str0m::media::{Direction, Frequency, MediaKind, MediaTime};
-		const FRAMES: u64 = 50;
-
-		let now = Instant::now().into_std();
-		let mut sender = crate::session::rtc_config().build(now);
-		let mut receiver = crate::session::rtc_config().build(now);
-		// Candidates go into the SDP, so bind before the exchange.
-		let sender_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-		let receiver_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-		for (rtc, socket) in [(&mut sender, &sender_socket), (&mut receiver, &receiver_socket)] {
-			let local = socket.local_addr().unwrap();
-			rtc.add_local_candidate(str0m::Candidate::host(local, "udp").unwrap());
-		}
-		let mut api = sender.sdp_api();
-		let mid = api.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
-		let (offer, pending) = api.apply().unwrap();
-		let answer = receiver.sdp_api().accept_offer(offer).unwrap();
-		sender.sdp_api().accept_answer(pending, answer).unwrap();
-		let agent = |rtc, socket: Arc<UdpSocket>| {
-			let local = socket.local_addr().unwrap();
-			Agent::new(
-				rtc,
-				Socket::new(socket.clone(), vec![local], crate::ice::reader(socket)).unwrap(),
-			)
-			.unwrap()
-		};
-		let mut sender = agent(sender, sender_socket);
-		let mut receiver = agent(receiver, receiver_socket);
-
-		while !(sender.rtc().is_connected() && receiver.rtc().is_connected()) {
-			tokio::select! {
-				event = sender.next() => { event.unwrap(); }
-				event = receiver.next() => { event.unwrap(); }
-			}
-		}
-
-		// Every frame written back to back, each through its own guard, which drains it as
-		// str0m requires before the next write, then the close.
-		let pt = (sender.rtc_mut().writer(mid).unwrap().payload_params().next().unwrap()).pt();
-		for n in 0..FRAMES {
-			let time = MediaTime::new(960 * n, Frequency::FORTY_EIGHT_KHZ);
-			(sender.rtc_mut().writer(mid).unwrap())
-				.write(pt, now, time, vec![0xfc, n as u8])
-				.unwrap();
-		}
-		sender.close();
-
-		let mut received = 0;
-		let mut sending = true;
-		loop {
-			tokio::select! {
-				event = sender.next(), if sending => match event {
-					Ok(_) => {}
-					Err(Error::Closed) => sending = false,
-					Err(err) => panic!("the sender failed: {err:?}"),
-				},
-				event = receiver.next() => match event {
-					Ok(Event::MediaData(_)) => received += 1,
-					Ok(_) => {}
-					// The sender's close_notify ends the receiver.
-					Err(Error::Closed) => break,
-					Err(err) => panic!("the receiver failed: {err:?}"),
-				},
-			}
-		}
-		assert_eq!(received, FRAMES, "frames written before the close were lost");
-	}
-
-	#[test]
-	fn mapped_addresses_round_trip() {
-		let v4: SocketAddr = "1.2.3.4:5000".parse().unwrap();
-		let mapped = to_family(v4, true);
-		assert_eq!(mapped, "[::ffff:1.2.3.4]:5000".parse().unwrap());
-		assert_eq!(canonical(mapped), v4);
-		assert_eq!(to_family(v4, false), v4);
-	}
-}
+mod test;

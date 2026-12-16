@@ -111,6 +111,14 @@ def h264_init() -> bytes:
     return sps + pps
 
 
+async def test_broadcast_close_ends_fill_iteration():
+    broadcast = moq.BroadcastProducer()
+    track = broadcast.publish_track("events")
+    requests = track.requests()
+    broadcast.close()
+    assert [fill async for fill in requests] == []
+
+
 async def test_fetch_of_a_dropped_group_is_not_found():
     broadcast = moq.BroadcastProducer()
     track = broadcast.publish_track("events")
@@ -1888,6 +1896,7 @@ async def test_audio_consumer_reports_its_playout_delay():
 
     fixed = await moq.audio.Consumer.subscribe(broadcast_consumer, "mic", rendition, output(timedelta(milliseconds=80)))
     estimated = await moq.audio.Consumer.subscribe(broadcast_consumer, "mic", rendition, output(None))
+    assert (fixed.sample_rate, fixed.channels) == (48_000, 1)
     assert fixed.delay == timedelta(milliseconds=80)
     initial = estimated.delay
 
@@ -1929,7 +1938,7 @@ async def test_decode_video_frame():
         track="camera",
     )
 
-    # Seed the track so a subscriber joining below lands on encoded media.
+    # Exercise an encoder that rested before the decoder subscribed.
     rgba = bytes([0x80]) * (320 * 240 * 4)
     await video.cut()
     for i in range(10):

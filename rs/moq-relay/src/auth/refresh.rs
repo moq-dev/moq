@@ -593,6 +593,9 @@ fn refuse(request: auth::Request, err: super::Error) {
 }
 
 #[cfg(test)]
+mod model;
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 	use futures::FutureExt;
@@ -655,7 +658,9 @@ mod tests {
 	}
 
 	/// A client session and the server session `lease` was prepared for, before supervision.
-	async fn connect(lease: super::super::Lease) -> (moq_net::Session, moq_net::Session, super::super::Lease) {
+	pub(super) async fn connect(
+		lease: super::super::Lease,
+	) -> (moq_net::Session, moq_net::Session, super::super::Lease) {
 		connect_origins(lease, moq_tokio::origin::spawn(), moq_tokio::origin::spawn()).await
 	}
 

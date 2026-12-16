@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `MoqAudioConsumer::sample_rate` and `channels` report the decoded PCM rate and channel count as soon as the subscription opens.
+
 ## [0.22.0](https://github.com/moq-dev/moq/compare/moq-ffi-v0.4.29...moq-ffi-v0.22.0) - 2026-12-06
 
 ### Added

@@ -16,7 +16,3 @@ Follow-up fixes for [moq-dev/moq#11411](https://github.com/moq-dev/moq/pull/1141
 ## Closes
 
 - [#11481](https://github.com/moq-dev/moq/issues/11481)
-
-## Related
-
-- [Expire kuic admission grants by liveness, not credit-event count](/quest/0.22.x/kuic-grant-expiry.md) - sibling follow-up from `#11411`

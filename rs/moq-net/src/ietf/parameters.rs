@@ -159,6 +159,20 @@ impl Encode<Version> for Parameters {
 }
 
 impl Parameters {
+	/// An endpoint keeps only the last value for repeated unknown Setup Options.
+	#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
+	pub(crate) fn endpoint_options(&mut self) -> bool {
+		let before = self.vars.len() + self.bytes.len();
+		// Types follow delta order, so equal keys are adjacent. Keep the last in each run.
+		self.vars.reverse();
+		self.vars.dedup_by_key(|p| p.0);
+		self.vars.reverse();
+		self.bytes.reverse();
+		self.bytes.dedup_by_key(|p| p.0);
+		self.bytes.reverse();
+		before != self.vars.len() + self.bytes.len()
+	}
+
 	pub fn get_varint(&self, kind: ParameterVarInt) -> Option<u64> {
 		self.vars.iter().find(|(k, _)| *k == kind).map(|(_, v)| *v)
 	}

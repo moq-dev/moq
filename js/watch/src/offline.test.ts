@@ -1,4 +1,4 @@
-// The OfflineMeansOffline and RefusalIsExplained paths in `verify/Watch.tla`: the player reads
+// The OfflineMeansOffline and RefusalIsExplained paths in `flow.test.ts`: the player reads
 // "connecting" rather than "offline" until a session could have announced the broadcast, so the
 // viewer is never told OFFLINE about its own connection, and a refused token says why.
 import { expect, test } from "bun:test";
@@ -15,6 +15,8 @@ import { defined } from "./defined.test-util.ts";
 import type MoqWatch from "./element.ts";
 import { offlineIndicator } from "./ui/components/offline-indicator.ts";
 import { refusedIndicator } from "./ui/components/refused-indicator.ts";
+import { observeIndicators } from "./ui/indicators.ts";
+import type { Tab } from "./ui/state.ts";
 import { waitFor } from "./wait-for.test-util.ts";
 
 const url = new URL("https://relay.example/room");
@@ -108,10 +110,16 @@ test("the badge says CONNECTING or DISCONNECTED in place of OFFLINE, and a refus
 			status: new Signal<string>("connecting"),
 			error: new Signal<Error | undefined>(undefined),
 		},
+		controls: { paused: new Signal(false) },
+		video: {
+			source: {
+				out: { catalog: new Signal(undefined), config: new Signal(undefined), error: new Signal(undefined) },
+			},
+		},
+		audio: { in: { enabled: new Signal(false) }, source: { out: { catalog: new Signal(undefined) } } },
 		broadcast: { out: { status: new Signal("connecting"), error: new Signal(undefined) } },
 		sync: { out: { delay: new Signal({ asMillis: () => 0 }) } },
 	} as unknown as MoqWatch;
-	const state = { tab: new Signal("latency"), panel: new Signal(false) } as never;
 
 	// `@moq/ui` defines a custom element at import, so give it a base class first.
 	const element = globalThis.HTMLElement;
@@ -121,9 +129,15 @@ test("the badge says CONNECTING or DISCONNECTED in place of OFFLINE, and a refus
 	const effect = new Effect();
 	type Made = (typeof made)[number];
 	try {
-		const badge = liveBadge(effect, watch, state) as unknown as Made;
-		const offline = offlineIndicator(effect, watch) as unknown as Made;
-		const refused = refusedIndicator(effect, watch) as unknown as Made;
+		const indicators = observeIndicators(effect, watch);
+		const badge = liveBadge(effect, watch, {
+			indicators,
+			tab: new Signal<Tab>("latency"),
+			panel: new Signal(false),
+			chrome: new Signal(true),
+		}) as unknown as Made;
+		const offline = offlineIndicator(effect, indicators) as unknown as Made;
+		const refused = refusedIndicator(effect, indicators) as unknown as Made;
 		for (const status of ["connecting", "disconnected"]) {
 			(watch.connection.status as Signal<string>).set(status);
 			await waitFor(

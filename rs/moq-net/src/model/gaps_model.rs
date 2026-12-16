@@ -134,7 +134,7 @@ impl Copy {
 			Op::Drop(start, end) => self.track.drop_received(start..end, Vec::new()),
 			Op::Old(start, end) => drop(self.track.give_up(start..end, Hole::stale(Duration::from_secs(1)))),
 			Op::Evict(key) => match self.cached.remove(&key) {
-				true => self.track.evict(key),
+				true => self.track.evict_expired_group(key),
 				false => return None,
 			},
 			Op::End(end) => self.track.finish_at(Position::group(end)).ok()?,

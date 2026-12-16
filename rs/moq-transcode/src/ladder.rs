@@ -3,7 +3,7 @@
 /// One candidate output rendition: a target resolution (by short side) and bitrate.
 ///
 /// The other side is derived from the source aspect ratio at runtime, and a rung is
-/// only offered when it is strictly below the source (see [`Ladder`]).
+/// filtered against the source (see [`Ladder::yields`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Rung {
@@ -133,8 +133,10 @@ impl Ladder {
 
 	/// The rungs this ladder yields from a source catalog's `video`, lowest first, for a
 	/// transcode starting on this snapshot on a host that decodes every codec this crate
-	/// supports: those no larger than the rendition it would decode and below its
-	/// advertised bitrate, keeping one at equal resolution only when that bitrate is known.
+	/// supports. Smaller rungs must undercut any advertised source bitrate.
+	/// At equal resolution a rung needs a known bitrate to
+	/// undercut or an interlaced source to convert to progressive video. This
+	/// assumes the default [`crate::Deinterlace::Auto`].
 	///
 	/// Pure, so a caller can list a transcode's candidate rungs without running one.
 	/// A transcode can publish others: it omits any rung its encoder refuses, a host
@@ -149,8 +151,7 @@ impl Ladder {
 
 impl Default for Ladder {
 	/// The default ladder: 240p to 1080p, each rung capped at `moq_video`'s default cap for a
-	/// 16:9 picture of its size at 30 fps H.264, filtered against the source at runtime so only
-	/// strictly-lower renditions are offered.
+	/// 16:9 picture of its size at 30 fps H.264, filtered against the source at runtime.
 	fn default() -> Self {
 		Self::new([240, 360, 480, 720, 1080].map(|short_side| {
 			let width = (short_side * 16 / 9) & !1;

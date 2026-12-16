@@ -310,7 +310,12 @@ impl Muxer {
 	///
 	/// `end`, when the caller knows where the content ends (such as the next segment's start),
 	/// times the last presented sample if neither its codec nor a duration marker does, and caps a
-	/// duration a sample carries itself, such as a CMAF `trun` entry's, so none runs past it.
+	/// duration a sample carries itself, such as a CMAF `trun` entry's.
+	///
+	/// HLS uses each segment's first PTS for `tfdt` and its own `end` for timing. Keeping no
+	/// decode state across segments makes each URL byte-identical across edges and request
+	/// orders. Decode spans can still overlap when boundary timestamps round to the same
+	/// tick or a fixed-duration codec packet extends into the next segment.
 	pub fn fragment(&self, sequence: u32, frames: &[Frame], end: Option<Timestamp>) -> crate::Result<Bytes> {
 		let frames = self.resolve_durations(frames, end)?;
 		Ok(super::encode_fragment(self.fragment_info(sequence), &frames)?)

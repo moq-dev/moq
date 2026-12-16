@@ -4,12 +4,13 @@ import { acceptable } from "../flate/group.ts";
 import type * as netGroup from "../group.ts";
 import { hooks } from "../internal.ts";
 import { decodePayload, receiveFrame, type WirePayload } from "../payload.ts";
-import type { Cursor, Reader, Writer } from "../stream.ts";
+import { type Cursor, type Reader, UnexpectedEnd, type Writer } from "../stream.ts";
 import * as Time from "../time.ts";
 import { toNumber } from "../util/bigint.ts";
 import { isDecodeError } from "../util/decode_error.ts";
 import { RESERVED } from "../util/key.ts";
 import * as Message from "./message.ts";
+import { DataType } from "./stream.ts";
 import { hasFrameBounds, type Version } from "./version.ts";
 
 export class Group {
@@ -59,6 +60,11 @@ export class Group {
 
 	async encode(w: Writer, version: Version): Promise<void> {
 		return Message.encode(w, (w) => this.#encode(w, version));
+	}
+
+	/** Write the stream type and length-prefixed GROUP together. */
+	encodeStream(w: Writer, version: Version): Promise<void> {
+		return Message.encode(w, (w) => this.#encode(w, version), { id: DataType.Group });
 	}
 
 	static async decode(r: Reader, version: Version): Promise<Group> {
@@ -195,7 +201,8 @@ export async function readFrames(
 	} catch (err: unknown) {
 		// A frame this hop cannot decode is a malformed track to everyone it forwards the group
 		// to, as the Rust `StreamError::from(Decode)` says, rather than a bare internal error.
-		if (isDecodeError(err) && !(err instanceof StreamError)) throw malformed(error(err).message, err);
+		if (err instanceof UnexpectedEnd || (isDecodeError(err) && !(err instanceof StreamError)))
+			throw malformed(error(err).message, err);
 		throw err;
 	}
 }

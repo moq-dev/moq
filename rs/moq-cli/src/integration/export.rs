@@ -22,6 +22,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::task::JoinHandle;
 
+use crate::publish::tests::AV1;
+
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// Five seconds of CBR HEVC and Opus, which leaves media to come once an export has waited out
 /// the PCR-rate window and its delay (`ffmpeg -i scte35/bbb5s.ts -c copy -muxrate 400000 -f mpegts
@@ -29,8 +31,6 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const LONG: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/bbb5s_cbr.ts");
 /// The first 771 packets (about 2.9 s) of [`LONG`].
 const CLIP: &[u8] = LONG.split_at(144_948).0;
-/// Fragmented AV1, which the TS export does not carry.
-const AV1: &[u8] = include_bytes!("../../../moq-mux/src/container/fmp4/test_data/av1.mp4");
 
 type Output = Arc<Mutex<Vec<u8>>>;
 type Arrivals = Arc<Mutex<Vec<(Instant, usize)>>>;
@@ -1366,4 +1366,87 @@ async fn an_interrupted_mp4_recording_is_finished() {
 
 	drop(stdin);
 	assert!(wait(&mut publisher).await.success());
+}
+
+/// A real publisher and transcoder on the relay, watched through the native Opus decoder.
+#[cfg(feature = "transcode")]
+#[tokio::test]
+async fn audio_only_transcode() {
+	use moq_mux::catalog::Stream as _;
+	kio::clock::host_time(); // loopback QUIC and child processes
+	let relay = relay().await;
+	let mut source = relay.origin.follow("demo", None).unwrap();
+	let mut publisher = moq(&relay, &["import", "fmp4"]).stdin(Stdio::piped()).spawn().unwrap();
+	let mut stdin = publisher.stdin.take().unwrap();
+	let clip = include_bytes!("../../../moq-audio/src/decode/test_data/aac-44100-stereo.mp4");
+	let split = clip
+		.windows(4)
+		.enumerate()
+		.filter(|(_, tag)| *tag == b"moof")
+		.nth(4)
+		.unwrap()
+		.0 - 4;
+	stdin.write_all(&clip[..split]).await.unwrap();
+	let mut routes = relay.origin.routes();
+	kio::clock::timeout(TIMEOUT, async {
+		while source.available().await.unwrap().is_none() {}
+		let mut child = moq(
+			&relay,
+			&[
+				"transcode",
+				"--no-video-rungs",
+				"--audio-rung",
+				"opus:96000:2",
+				"--audio-rung",
+				"opus:mono",
+			],
+		)
+		.spawn()
+		.unwrap();
+		let watch = async {
+			// The demo prefix also routes paths below it before the derivative exists.
+			while routes.next().await.unwrap().announce.prefix.as_str() != "demo/transcode.hang" {}
+			let mut derived = relay.origin.follow("demo/transcode.hang", None).unwrap();
+			let output = derived.available().await.unwrap().unwrap();
+			let mut catalogs =
+				moq_mux::catalog::Consumer::<()>::hang(output.track(hang::Catalog::DEFAULT_NAME).unwrap());
+			let catalog = catalogs.next().await.unwrap().unwrap().value;
+			let audio = &catalog.audio;
+			assert_eq!(audio.renditions.len(), 3);
+			assert!(audio.enabled().any(
+				|(_, entry)| entry.broadcast.is_some() && matches!(entry.codec, hang::catalog::AudioCodec::AAC(_))
+			));
+			let (name, opus) = audio
+				.enabled()
+				.find(|(_, entry)| entry.broadcast.is_none() && entry.channel_count == 2)
+				.unwrap();
+			assert_eq!(opus.codec, hang::catalog::AudioCodec::Opus);
+			assert_eq!(opus.bitrate, Some(96_000));
+			let mut player = moq_audio::decode::Consumer::new(&output, opus, name, Default::default())
+				.await
+				.unwrap();
+			// Wait for the subscription to reach the live encoder before completing the clip.
+			let mut probe = output.track(name).unwrap().subscribe(None).await.unwrap();
+			assert_eq!(probe.recv_group().await.unwrap().unwrap().start, 0);
+			stdin.write_all(&clip[split..]).await.unwrap();
+			loop {
+				let Some(event) = player.read().await.unwrap() else {
+					panic!("no audio")
+				};
+				if let moq_audio::decode::Read::Frame(frame) = event
+					&& frame.data.iter().any(|&sample| sample != 0)
+				{
+					break;
+				}
+			}
+		};
+		tokio::select! {
+			status = child.wait() => panic!("transcoder exited before playback: {status:?}"),
+			() = watch => {}
+		}
+		child.kill().await.unwrap();
+	})
+	.await
+	.expect("no transcoded audio over QUIC");
+	publisher.kill().await.unwrap();
 }

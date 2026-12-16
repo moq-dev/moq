@@ -1,11 +1,10 @@
 //! Just-in-time live transcoding for hang broadcasts.
 //!
 //! [`run`] consumes a source broadcast and fills a derivative broadcast: a
-//! catalog advertising lower renditions (rungs) of the source video plus
-//! references back to the source renditions, and one output video track per
-//! rung. The catalog is published immediately and deterministically (codec
-//! strings are computed from the ladder, not the bitstream), but nothing is
-//! encoded until a subscriber actually asks:
+//! catalog advertising video rungs and optional [`Config::audio`] targets,
+//! plus references back to the source renditions, and one output track per
+//! rung. Audio-only sources need no video encoder or video track. The catalog
+//! advertises the codecs each encoder opens before any media is encoded:
 //!
 //! - Subscribing to a rung attaches it to a shared live decode of the source
 //!   (one subscription and one decoder per source, no matter how many rungs
@@ -15,22 +14,30 @@
 //! - Fetching a specific group fetches that same group from the source and
 //!   transcodes just that group, unless every caller leaves before the
 //!   request is accepted, in which case nothing is encoded. Output groups
-//!   mirror source group starts 1:1, so the group starting at N on every rung
-//!   is the same content as the source group starting at N.
+//!   use source group keys, so players can switch renditions at the same cut.
 //!
-//! The codec work is `moq-video`: hardware where available (NVDEC + NVENC on
+//! Audio uses `moq-audio`. A continuous live source keeps its decoder, sample
+//! converter and encoder across cuts. Each group carries the packets readied
+//! by its input, with their own presentation timestamps. A group too short
+//! to release any packet has its start skipped. The transport cache holds
+//! the only replayable copies of live spans. After 64 spans the smallest
+//! idle gap is sealed too, bounding history without reopening live keys.
+//! Elsewhere a standalone fetch drains a fresh pipeline and marks the end
+//! before padded terminal packets.
+//!
+//! Video uses `moq-video`: hardware where available (NVDEC + NVENC on
 //! Linux, VideoToolbox on macOS, Media Foundation on Windows), with the opt-in
-//! `openh264` feature providing H.264 software fallback, which a GPU-less host needs. On an NVIDIA GPU the whole pipeline is
-//! GPU-resident: NVDEC decodes and scales in hardware and NVENC encodes the
-//! CUDA frame in place, with no CPU copies. macOS and Windows also resize on
-//! the GPU; set [`Config::output`] to `Output::Cpu` to decode to CPU
-//! pixels and resize there.
+//! `openh264` feature providing H.264 software fallback. NVDEC can deinterlace
+//! before scaling and pass CUDA frames directly to NVENC. Other decoders
+//! use a CPU filter when deinterlacing. Set [`Config::output`] to `Output::Cpu`
+//! to always decode to CPU pixels and resize there.
 
 #![warn(missing_docs)]
 
 pub mod active;
 pub mod ladder;
 
+mod audio;
 mod catalog;
 mod config;
 mod error;
@@ -42,8 +49,9 @@ mod testing;
 
 use moq_mux::catalog::Stream as _;
 
-pub use config::{Config, Decoder, Encoder, Sessions};
+pub use config::{AudioRung, Config, Decoder, Encoder, Sessions};
 pub use ladder::{Ladder, Rung};
+pub use moq_video::Deinterlace;
 
 pub use error::Error;
 
@@ -61,8 +69,8 @@ pub async fn run(
 
 /// A transcoder, split from the future that drives it.
 ///
-/// Reads the source catalog, publishes the derivative catalog (rungs strictly
-/// below the source, plus source renditions referenced via [`Config::source`]),
+/// Reads the source catalog, publishes the derivative catalog (selected rungs
+/// plus source renditions referenced via [`Config::source`]),
 /// and serves each rung just-in-time: a rung track only materializes when a
 /// consumer asks for it, and only encodes while consumed. Where `output` is
 /// announced (and how its path relates to the source) is the caller's business.
@@ -91,7 +99,7 @@ impl Transcoder {
 	/// Synchronous, and everything a consumer can race is in place by the time
 	/// it returns, so announce `output` after this rather than before.
 	///
-	/// Fails on quantizer bounds no encoder opens with (see [`Encoder::qp`]), before
+	/// Fails on invalid quantizer bounds or an unavailable audio target before
 	/// registering anything on `output`.
 	pub fn new(
 		source: moq_net::broadcast::Consumer,
@@ -99,6 +107,12 @@ impl Transcoder {
 		config: Config,
 	) -> Result<Self, Error> {
 		config.encoder.qp.validate()?;
+		for (index, target) in config.audio.iter().enumerate() {
+			if config.audio[..index].contains(target) {
+				return Err(moq_audio::Error::Unsupported(format!("duplicate audio rung: {target:?}")).into());
+			}
+			target.probe()?;
+		}
 
 		// The catalog starts empty and fills in during `run`, exactly like a
 		// media importer that hasn't seen parameter sets yet.
@@ -115,7 +129,7 @@ impl Transcoder {
 		})
 	}
 
-	/// A cursor over the renditions this transcoder produces.
+	/// A cursor over video renditions only. Audio uses no video sessions or meters.
 	///
 	/// Each call returns an independent cursor, positioned before the ladder so
 	/// it reports every rendition once and everything already encoding. See
@@ -135,108 +149,73 @@ impl Transcoder {
 			active,
 		} = &mut self;
 
-		// The source catalog drives everything; wait for a snapshot with a usable
-		// video rendition (the first may precede the source publishing its video),
-		// and for its track's timescale, which a newer snapshot supersedes.
 		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(source.track(hang::Catalog::DEFAULT_NAME)?);
-		let mut decoders = catalog::Decoders::new(config.decoder());
-		let prologue = async {
-			let mut next = catalogs.next().await?;
-			loop {
-				let Some(snapshot) = next else {
-					return Err(Error::NoSource);
-				};
-				match catalog::choose_source(&snapshot.value.video, &mut decoders).await {
-					Ok((name, config)) => {
-						let resolving = pipeline::timescale(source, hang::catalog::Reference::track(&config, &name));
-						tokio::select! {
-							scale = resolving => match scale {
-								Ok(scale) => return Ok((name, config, scale, snapshot)),
-								Err(err) => tracing::debug!(%err, source = %name, "no timescale for the source yet; waiting for a catalog update"),
-							},
-							update = catalogs.next() => {
-								next = update?;
-								continue;
-							}
-						}
-					}
-					Err(Error::NoSource) => {
-						tracing::debug!("no transcodable rendition yet; waiting for a catalog update")
-					}
-					Err(err) => return Err(err),
-				}
-				next = catalogs.next().await?;
-			}
-		};
-		// A closed source may keep its catalog open, so neither a snapshot nor the timescale ends the
-		// wait on their own.
-		let (source_name, source_config, scale, mut snapshot) = tokio::select! {
-			result = prologue => result?,
-			() = source.closed() => return Err(moq_net::Error::Stream(moq_net::StreamError::Cancel).into()),
-		};
-		// The ladder, the shared decode behind it, and the rungs serving off it.
-		// Resolved again on every source catalog snapshot, so a source that resizes
-		// mid-stream takes the ladder with it.
-		let mut ladder = pipeline::Pipeline::new(
-			source.clone(),
-			config.clone(),
-			active.clone(),
-			decoders,
-			source_name,
-			source_config,
-			scale,
-		)
-		.await?;
-
-		// Publish the derivative catalog before any encoder exists, so subscribers
-		// can pick a rung immediately. Commit so a catalog that cannot be published fails
-		// here rather than serving rungs nobody can discover.
-		derived.publish(&mut snapshot, ladder.rungs())?;
+		let mut video = pipeline::VideoState::Waiting(catalog::Decoders::new(config.decoder()));
+		// Queue early track requests until there is a catalog to answer from.
+		#[derive(PartialEq)]
+		enum State {
+			Waiting,
+			Serving,
+			Draining,
+		}
+		let mut state = State::Waiting;
 
 		// Serve rung requests and follow source catalog updates until the source ends.
 		let mut tasks = tokio::task::JoinSet::new();
 		// A move onto another source track, waiting on its timescale, with the snapshot that
 		// asked for it. A newer snapshot drops it.
 		let mut moving: Option<Moving> = None;
-		// Set once the source catalog finished cleanly: the source is ending, so the ladder stops
-		// following it and starts no rung, idle rungs end, and the rungs still serving finish what
-		// their source tracks send.
-		let mut ended = false;
-		loop {
-			if ended && tasks.is_empty() {
-				break;
-			}
+		// Once the catalog ends, serving rungs drain their source tracks and idle ones stop.
+		while state != State::Draining || !tasks.is_empty() {
 			tokio::select! {
-				request = dynamic.requested_track() => {
-					// Err means the broadcast closed; nothing left to serve.
+				request = dynamic.requested_track(), if state != State::Waiting => {
 					let Ok(request) = request else { break };
-					let rung = match ended {
-						true => None,
-						false => ladder.rung(request.name()),
-					};
-					match rung {
-						Some(rung) => { tasks.spawn(rung::serve(rung, request)); }
-						None => request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound)),
+					if state == State::Draining {
+						request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+					} else if let Some(rung) = video.rung(request.name()) {
+						tasks.spawn(rung::serve(rung, request));
+					} else if let Some(task) = derived.audio.serve(source, request) {
+						tasks.spawn(task);
 					}
 				},
-				update = catalogs.next(), if !ended => match update {
+				update = catalogs.next(), if state != State::Draining => match update {
 					Ok(Some(mut snapshot)) => {
+						let audio = derived.audio.follow(source, &snapshot.value.audio, config)?;
+						// A pending video timescale must never hold an audio snapshot back.
 						moving = None;
-						if let Some(next) = ladder.follow(&snapshot.value.video).await {
-							let scale = Box::pin(pipeline::timescale(source, next.track()));
-							moving = Some(Moving { next, scale, snapshot: snapshot.clone() });
+						let next = if config.ladder.rungs().is_empty() && !config.audio.is_empty() {
+							None
+						} else {
+							match video.follow(&snapshot.value.video).await {
+								Ok(next) => next,
+								Err(err) if audio || state == State::Serving => {
+									tracing::warn!(%err, "could not select a video source, keeping audio live");
+									None
+								}
+								Err(err) => return Err(err),
+							}
+						};
+						if audio || state == State::Serving {
+							derived.publish(&mut snapshot, video.rungs())?;
+							state = State::Serving;
 						}
-						derived.publish(&mut snapshot, ladder.rungs())?;
+						if let Some(next) = next {
+							let scale = Box::pin(pipeline::timescale(source, next.track()));
+							moving = Some(Moving { next, scale, snapshot });
+						}
 					}
 					// The source is ending: so does the derivative catalog, but a rung mid-group
 					// still finishes it, and a rung finishes its track once its source track does.
+					Ok(None) if state == State::Waiting => return Err(Error::NoSource),
 					Ok(None) => {
-						ended = true;
 						moving = None;
-						ladder.end();
+						video.end();
+						derived.audio.end();
 						derived.finish()?;
+						state = State::Draining;
 					}
 					// The catalog track died, which says nothing of the source media: wind down.
+					Err(err) if state == State::Waiting => return Err(err.into()),
 					Err(err) => {
 						tracing::debug!(%err, "source catalog ended");
 						break;
@@ -247,15 +226,28 @@ impl Transcoder {
 					match scale {
 						// Republished just past the snapshot that asked for the move.
 						Ok(scale) => {
-							ladder.adopt(next, scale).await;
-							derived.publish(&mut snapshot, ladder.rungs())?;
+							if let Err(err) = video.adopt(next, scale, source, config, active).await {
+								if state == State::Waiting {
+									return Err(err);
+								}
+								// Audio is already advertised. Video stays waiting until the next snapshot.
+								tracing::warn!(%err, "could not start the video ladder, keeping audio live");
+								continue;
+							}
+							derived.publish(&mut snapshot, video.rungs())?;
+							state = State::Serving;
 						}
 						// Keep serving the ladder that works; the next snapshot tries again.
 						Err(err) => tracing::warn!(%err, "could not resolve the new source's timescale"),
 					}
 				},
 				// A closed source may keep its catalog track open, so the catalog alone may never end.
-				() = source.closed() => break,
+				() = source.closed() => {
+					if state == State::Waiting {
+						return Err(moq_net::Error::Stream(moq_net::StreamError::Cancel).into());
+					}
+					break;
+				},
 				Some(result) = tasks.join_next() => match result {
 					Ok(Ok(())) => {}
 					Ok(Err(err)) => tracing::warn!(%err, "rung failed"),
@@ -270,7 +262,7 @@ impl Transcoder {
 		// source-media-end or broadcast-close, so awaiting it could hang here forever.
 		tasks.shutdown().await;
 
-		if !ended {
+		if state != State::Draining {
 			derived.finish()?;
 		}
 		output.close();
@@ -298,6 +290,8 @@ impl Moving {
 
 #[cfg(test)]
 mod tests {
+	mod deinterlace;
+	mod export;
 	#[cfg(not(target_os = "linux"))]
 	mod hardware;
 	#[cfg(all(target_os = "linux", feature = "nvidia"))]
@@ -1494,9 +1488,18 @@ mod tests {
 
 		// Real frames, so the counters are counting encoding rather than intent.
 		let mut group = subscriber.next_group().await.unwrap().unwrap();
-		group.read_frame().await.unwrap().unwrap();
-		assert!(rendition.frames() > 0);
+		while group.read_frame().await.unwrap().is_some() {}
+		assert_eq!(rendition.frames(), 5);
+		assert_eq!(rendition.lateness().p99(), None, "cached join");
 		assert!(rendition.bytes() > 0);
+
+		media_group(&source._track, Open::Append, testing::frames(10, 5))
+			.finish()
+			.unwrap();
+		let mut group = subscriber.next_group().await.unwrap().unwrap();
+		while group.read_frame().await.unwrap().is_some() {}
+		assert_eq!(rendition.frames(), 10);
+		assert!(rendition.lateness().p99().is_some(), "live after catch-up");
 
 		// Demand gone: the rung stops encoding and the cursor reports the edge.
 		drop(group);

@@ -1,7 +1,7 @@
 //! The runtime backend: tokio's clock, paused tokio included. The only module, with
 //! the simulator, that reads a host clock.
 //!
-//! Without the `runtime` feature there are no timers, and reads fall back to std.
+//! Without the `runtime` feature there are no tokio timers, and reads fall back to std.
 #![expect(clippy::disallowed_methods, reason = "this backend is where the host clock is read")]
 
 #[cfg(feature = "runtime")]
@@ -178,6 +178,19 @@ pub(crate) fn host_now() -> Instant {
 	now()
 }
 
+/// The host origin even when the surrounding runtime is paused.
+pub(super) fn host_anchor() -> (Instant, Wall) {
+	#[cfg(feature = "runtime")]
+	{
+		guard::host_wall_read(ORIGIN_READ);
+		*ANCHOR.get_or_init(|| (real_now(), wall()))
+	}
+	#[cfg(not(feature = "runtime"))]
+	anchor()
+}
+
+pub(super) use guard::live_fired;
+
 /// The std instant the runtime clock counts from, as [`read`] picks it.
 #[cfg(feature = "runtime")]
 fn std_base() -> std::time::Instant {
@@ -263,8 +276,8 @@ pub fn host_time() {
 /// Fails a test that waits on, or reads the wall time of, the host clock, each switched on by
 /// its own variable in the environment.
 ///
-/// Only the host backend waits in real time; paused tokio, the simulator, a
-/// [`Manual`](crate::clock::Manual) clock, and a [`Deadlines`](crate::clock::Deadlines)
+/// Live deadlines always use host time, even on paused tokio. Paused tokio's own timers,
+/// the simulator, a [`Manual`](crate::clock::Manual) clock, and a [`Deadlines`](crate::clock::Deadlines)
 /// queue all move only when told. A watchdog that its future beats never fires, so
 /// only waits that ran out count: a negative proof, a settle sleep, a real interval.
 /// A wall read counts whenever it reaches the host's wall clock, since it then moves with the
@@ -281,7 +294,6 @@ mod guard {
 	};
 
 	/// The variable that denies waits on the host clock, which the repository's test runner sets.
-	#[cfg(feature = "runtime")]
 	const TIMERS: &str = "KIO_DENY_HOST_TIMERS";
 	/// The variable that denies reads of the host's wall time.
 	const WALL: &str = "KIO_DENY_HOST_WALL";
@@ -325,11 +337,26 @@ mod guard {
 		denies(set(WALL, &DENIED))
 	}
 
+	fn timers_denied() -> bool {
+		static DENIED: OnceLock<bool> = OnceLock::new();
+		denies(set(TIMERS, &DENIED))
+	}
+
+	/// A live queue only stores future arms, even inside a paused runtime.
+	pub(in crate::clock) fn live_fired() {
+		if timers_denied() {
+			exit(
+				TIMERS,
+				"a live deadline fired on the host clock",
+				"or await the event it waits for",
+			);
+		}
+	}
+
 	/// A host timer that waited `waited` fired.
 	#[cfg(feature = "runtime")]
 	pub(super) fn fired(waited: std::time::Duration) {
-		static DENIED: OnceLock<bool> = OnceLock::new();
-		if denies(set(TIMERS, &DENIED)) && running() {
+		if timers_denied() && running() {
 			exit(
 				TIMERS,
 				&format!("a {waited:?} timer fired on the host clock"),
@@ -488,7 +515,7 @@ mod paused {
 }
 
 #[cfg(all(test, feature = "runtime"))]
-mod tests {
+pub(super) mod tests {
 	use std::time::Duration;
 
 	/// Paused tokio time moves `now()` and nothing else does, so measurements
@@ -675,7 +702,7 @@ mod tests {
 	/// guard's variable exited it, if any. In that child, run `case` and return.
 	///
 	/// Call it from the test's own thread, which libtest names after the test.
-	fn guard(exits: Option<&str>, case: fn()) {
+	pub(in crate::clock) fn guard(exits: Option<&str>, case: fn()) {
 		if std::env::var_os(GUARD_CHILD).is_some() {
 			case();
 			return;

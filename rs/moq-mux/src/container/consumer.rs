@@ -805,8 +805,12 @@ impl<F: Container> Consumer<F> {
 				let group = self.group;
 				(Item::Frame { group, frame, arrived }, resume)
 			}
-			Some(Event::FrameEnd { end, opens: true }) => (Item::End { group: self.group, end }, end),
-			Some(Event::FrameEnd { end, opens: false }) => return Poll::Ready(Ok(Some(Item::FrameEnd(end)))),
+			// Audio marks the terminal drain wherever it begins in the group. Only
+			// video uses a trailing marker for the previous picture's duration.
+			Some(Event::FrameEnd { end, opens: false }) if self.format.kind() != super::Kind::Audio => {
+				return Poll::Ready(Ok(Some(Item::FrameEnd(end))));
+			}
+			Some(Event::FrameEnd { end, .. }) => (Item::End { group: self.group, end }, end),
 			Some(Event::GroupEnd) => return Poll::Ready(Ok(Some(Item::GroupEnd))),
 			Some(Event::Cut { observed }) => return Poll::Ready(Ok(Some(Item::Cut { observed }))),
 			None => return Poll::Ready(Ok(None)),
@@ -5478,7 +5482,7 @@ mod tests {
 			buffer.poll_min_timestamp(&waiter, &FailingDecode, false),
 			Poll::Ready(Some(ts(0)))
 		);
-		group.evict();
+		track.evict(group.start);
 
 		let _ = buffer.look_all(&waiter, &FailingDecode);
 		assert!(
@@ -5983,14 +5987,14 @@ mod tests {
 		}
 		let group0 = group0.finish().unwrap();
 		write_group(&mut track, &[ts(30_000)]);
-		let _track = track.finish().unwrap();
+		let _track = track.clone().finish().unwrap();
 
 		// Take the first frame only, leaving the second unread.
 		let first = consumer.read_frame().await.unwrap().unwrap();
 		assert_eq!(first.timestamp, ts(0));
 
 		// Eviction aborts the finished group while the reader is still inside it.
-		group0.evict();
+		track.evict(group0.start);
 
 		let rest = read_all(&mut consumer).await.unwrap();
 		assert_eq!(rest.len(), 2, "expected the held frame then group 1, got {rest:?}");

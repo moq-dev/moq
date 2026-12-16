@@ -48,6 +48,10 @@
 //! `track_gap_flush` forgets every remembered gap in one hand-out, each below an aborted
 //! group still cached: the successor they share must be found once, not once per gap.
 //!
+//! `track_empty_join` places a live join over a run of empty groups beneath a stamped edge, each
+//! stale by the edge's first frame: the join must find that frame once, not once per group, so a
+//! slope over the run means each group scans the rest.
+//!
 //! `track_wall` is the wall-clock half of staleness, swept over tracks sharing one driven
 //! pool and the groups each caches: a collection pass with a parked read's deadline armed on
 //! every track (`idle`, none due, and `due`, every one due at once), and re-polling one of
@@ -134,7 +138,7 @@
 
 use std::fmt;
 use std::hint::black_box;
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant as WallInstant};
 
@@ -143,6 +147,9 @@ use moq_net::clock::Instant;
 use bytes::Bytes;
 use moq_net::{Timestamp, broadcast, cache, frame::Frame, group, track};
 use swole::{Iterations, bench};
+
+mod track_setup;
+use track_setup::{CACHE_CAPACITY, PAYLOAD, at, timed};
 
 /// One case's parameters, named as the case is.
 #[derive(Clone)]
@@ -161,18 +168,6 @@ fn case<T>(name: String, params: T) -> Case<T> {
 	Case { name, params }
 }
 
-/// A millisecond track: the frames written here carry timestamps.
-fn timed() -> track::Info {
-	track::Info::default()
-		.with_max_age(None)
-		.with_timescale(moq_net::Timescale::MILLI)
-}
-
-/// Where the group at `key` starts on a [`timed`] track: groups start strictly in key order.
-fn at(key: u64) -> Timestamp {
-	Timestamp::from_millis(key).unwrap()
-}
-
 /// The groups from the one containing `start` through the one containing `end`.
 fn span(start: u64, end: u64) -> track::Range {
 	track::Range::from(track::Start::Time(start)).with_end(end)
@@ -188,12 +183,6 @@ const FANOUT: [usize; 4] = [1, 8, 64, 512];
 
 /// Aborted-prefix sizes spanning a cache hit through a long stale scan.
 const ABORTED: [usize; 4] = [1, 8, 64, 512];
-
-/// Small shared payload so the benchmark measures model overhead, not allocation.
-const PAYLOAD: usize = 64;
-
-/// Small enough to reach steady-state eviction while warming up.
-const CACHE_CAPACITY: u64 = 64 * 1024;
 
 /// Steady viewers that stay subscribed while others churn.
 const STEADY: [usize; 4] = [1, 100, 1000, 10_000];
@@ -223,9 +212,6 @@ const WIDENING_CACHED: [u64; 3] = [64, 1024, 16_384];
 
 /// Cached groups one widening newly covers.
 const WIDENED: u64 = 8;
-
-/// Concurrent publishers sharing one relay-style cache pool.
-const WRITERS: [usize; 4] = [1, 2, 4, 8];
 
 /// Tracks sharing one expiring pool: the table a due collection pass walks.
 const SWEPT: [usize; 4] = [1, 64, 1_024, 16_384];
@@ -976,59 +962,6 @@ fn track_fetch_expiry(fetched: &mut FetchReaders) {
 	fetched.poll();
 }
 
-/// Write `iterations` single-frame groups across independent tracks sharing one pool.
-fn parallel_write(pool: &cache::Pool, writers: usize, iterations: u64) -> Duration {
-	let barrier = Arc::new(Barrier::new(writers + 1));
-	std::thread::scope(|scope| {
-		let handles: Vec<_> = (0..writers)
-			.map(|writer| {
-				let pool = pool.clone();
-				let barrier = barrier.clone();
-				let iterations = iterations / writers as u64 + u64::from((writer as u64) < iterations % writers as u64);
-				scope.spawn(move || {
-					let mut info = broadcast::Info::default();
-					info.pool = pool;
-					let broadcast = broadcast::Producer::new(info);
-					let track = broadcast.create_track("bench", timed()).unwrap();
-					let payload = Bytes::from_static(&[0; PAYLOAD]);
-					// Arrive once setup is done, then park until the main thread has stamped the clock.
-					barrier.wait();
-					barrier.wait();
-					for key in 0..iterations {
-						let group = track.append_group(Frame::new(at(key), payload.clone())).unwrap();
-						group.finish().unwrap();
-					}
-				})
-			})
-			.collect();
-
-		// The first wait returns once every writer has built its producer, keeping setup out
-		// of the interval. The second releases them, so no write lands before the stamp.
-		barrier.wait();
-		let start = WallInstant::now();
-		barrier.wait();
-		for handle in handles {
-			handle.join().unwrap();
-		}
-		start.elapsed()
-	})
-}
-
-fn shared_pool(writers: usize) -> (cache::Pool, usize) {
-	let config = cache::Config::default()
-		.with_capacity(CACHE_CAPACITY)
-		.with_expiry(cache::DEFAULT_EXPIRY);
-	(cache::Pool::new(config), writers)
-}
-
-/// Each iteration is one frame write, wherever it landed, so the per-iteration time is already
-/// the number to compare across writer counts. Timed by the writers' span, without their setup.
-#[bench(args = WRITERS, setup = shared_pool)]
-fn track_parallel_write(input: &(cache::Pool, usize), iterations: Iterations) -> Duration {
-	let (pool, writers) = input;
-	parallel_write(pool, *writers, iterations.get())
-}
-
 #[bench(args = ABORTED, setup = AbortedScan::new, items = |aborted| aborted)]
 fn track_aborted_scan(scan: &AbortedScan) {
 	scan.scan();
@@ -1097,6 +1030,14 @@ mod drops {
 		let (readers, runs, reported, span) = case.params;
 		DropSet::new(readers, runs, reported, span)
 	}
+}
+
+/// One live join over a run of empty groups beneath a stamped edge whose span outruns the
+/// join's budget (built with the `_fuzz` feature, which reaches the crate-private join).
+#[cfg(feature = "_fuzz")]
+#[bench(args = [16u64, 256, 4096], setup = moq_net::fuzz::EmptyJoin::new, items = |empty| empty)]
+fn track_empty_join(join: &moq_net::fuzz::EmptyJoin) -> u64 {
+	join.join()
 }
 
 /// `hold` restores the runs and records each drop adds, outside the measurement.

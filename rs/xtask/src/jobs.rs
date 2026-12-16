@@ -87,6 +87,7 @@ git grep --untracked -nE '(^|[^[:alnum:]_])(set_var|remove_var)[[:space:]]*\(' -
 				lint("cargo fmt --all --check");
 				lint("rustfmt --check --edition 2024 fuzz/fuzz_targets/*/*.rs");
 				if env::var_os("CI_STRICT").is_some_and(|value| !value.is_empty()) {
+					lint(r#"python3 sh/rs/c_char.py "$@""#);
 					lint(r#"RUSTDOCFLAGS="-D warnings" bash sh/local.sh cargo doc --locked --no-deps "$@""#);
 				}
 				lint("cargo shear --deny-warnings");
@@ -98,7 +99,7 @@ cargo sort --check --no-format . "${manifests[@]}""#,
 				lint(
 					"cargo hakari generate --diff || { echo 'Regenerate with cargo hakari generate and just rs cargo-nix' >&2; exit 1; }",
 				);
-				for manifest in ["rs/kio/verify", "rs/moq-net/verify-verus"] {
+				for manifest in ["rs/kio/verify", "rs/moq-net/verify-verus", "rs/moq-relay/verify"] {
 					lint(&format!(
 						"cargo metadata --locked --format-version 1 --manifest-path {manifest}/Cargo.toml >/dev/null"
 					));

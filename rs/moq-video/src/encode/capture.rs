@@ -17,6 +17,7 @@
 //! the next larger through [`Options::lower`](super::Options::lower).
 
 use moq_mux::catalog::hang::CatalogExt;
+use std::sync::{Arc, Weak};
 use std::task::Poll;
 
 use moq_net::Timestamp;
@@ -275,6 +276,8 @@ impl State {
 struct Published {
 	state: State,
 	revision: u64,
+	// Observers must not keep a retired track's share of the uplink reserved.
+	reservation: Weak<moq_net::bandwidth::Reservation>,
 }
 
 /// A new publication's state, before its driver runs.
@@ -284,6 +287,7 @@ fn starting() -> kio::Producer<Published> {
 			status: Status::Starting,
 		},
 		revision: 0,
+		reservation: Weak::new(),
 	})
 }
 
@@ -367,6 +371,15 @@ impl std::fmt::Debug for Publication {
 }
 
 impl Publication {
+	/// The allocator's current grant for the original capture, excluding scaled renditions.
+	///
+	/// Returns `None` before the probe finishes, without a bandwidth estimate, or after
+	/// capture ends. While unwatched this is the share a viewer would get on joining.
+	pub fn grant(&self) -> Option<moq_net::bandwidth::Rate> {
+		let reservation = self.state.read().reservation.upgrade()?;
+		reservation.rate()
+	}
+
 	/// Return the latest state without waiting.
 	pub fn state(&self) -> State {
 		self.state.read().state.clone()
@@ -468,8 +481,7 @@ impl<E: CatalogExt> Driver<E> {
 	/// leaves the track running; drop the [`Driver`] or this future to stop it.
 	///
 	/// Frames are stamped on the catalog's clock, so a concurrent audio publish into the
-	/// same catalog stays aligned. Off macOS and iOS the future is `Send` and can be
-	/// spawned; on macOS the capture session is `!Send`, so await it on a local task there.
+	/// same catalog stays aligned. Except on iOS, the future is `Send` and can be spawned.
 	pub async fn run(self) -> Result<(), Error> {
 		self.run_from(DeviceSource).await
 	}
@@ -588,13 +600,9 @@ fn capture_tracks<E: CatalogExt>(
 	Ok(tracks)
 }
 
-/// Off macOS and iOS, [`Driver::run`]'s future must stay `Send` so a server can
-/// `tokio::spawn` it: the encoder runs on its own thread and the capture guard
-/// is `Send` there. This is never called; it exists only to fail compilation if
-/// the future ever regains a `!Send` component. Apple platforms are exempt (the
-/// objc capture session is `!Send`).
-#[cfg(not(apple))]
-#[allow(dead_code, reason = "a compile-time `Send` assertion, never called")]
+/// Keep the capture driver spawnable on multi-threaded runtimes.
+#[cfg(not(target_os = "ios"))]
+#[expect(dead_code, reason = "compile-time Send assertion")]
 fn assert_driver_send(driver: Driver) {
 	fn is_send<T: Send>(_: &T) {}
 	is_send(&driver.run());
@@ -783,7 +791,7 @@ async fn run_step(producer: &mut Producer, work: Work) -> Result<(), Error> {
 			if cut {
 				producer.cut().await?;
 			}
-			producer.write(frame).await?;
+			producer.write_captured(frame).await?;
 		}
 	}
 	Ok(())
@@ -885,11 +893,16 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 	let mut turn = Turn::new(catalog.clone());
 	let on_demand = options.on_demand;
 	// Off demand the captured rendition encodes unwatched, so a late viewer finds the recent past.
-	let retained = (!on_demand).then(|| producers.len() - 1);
+	let original = producers.len() - 1;
+	let retained = (!on_demand).then_some(original);
 	// The last timestamp sent to an encoder, which a reopened camera's frames must exceed.
 	let mut last: Option<Timestamp> = None;
 
 	loop {
+		// Draining the previous camera can move the capture to a new track too.
+		if let Ok(mut published) = state.write() {
+			published.reservation = Arc::downgrade(producers[original].reservation());
+		}
 		// On demand, idle until a viewer subscribes. The catalog renditions were published when
 		// the tracks were created, so a subscriber can get here without a frame ever having been
 		// encoded. Either way a track ending is a clean exit.
@@ -999,7 +1012,13 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 							}
 						}
 						// A write can move the rendition to a new track.
-						lane.demand = producer.demand();
+						let demand = producer.demand();
+						if index == original && demand.name() != lane.demand.name()
+							&& let Ok(mut published) = state.write()
+						{
+							published.reservation = Arc::downgrade(producer.reservation());
+						}
+						lane.demand = demand;
 						idle[index] = Some(producer);
 					},
 					// A read error is terminal for this selection (the source is gone or was
@@ -1379,7 +1398,6 @@ mod tests {
 
 				let (opens, rx) = tokio::sync::mpsc::unbounded_channel();
 				let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-				// Local: a capture stream is `!Send` on macOS, so each test runs on a `LocalSet`.
 				let mut capturing = catalog.clone();
 				let task = tokio::task::spawn_local(async move {
 					let mut source = Opens(rx);
@@ -1927,6 +1945,8 @@ mod tests {
 	/// Publish fixtures: the real capture publish against sources that answer, or never do, on cue.
 	#[cfg(feature = "openh264")]
 	mod publish {
+		mod grant;
+
 		use std::collections::VecDeque;
 		use std::sync::Arc;
 		use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2160,7 +2180,7 @@ mod tests {
 			}
 		}
 
-		/// Run `test` on a `LocalSet`, since capture streams are `!Send` on macOS.
+		/// Run the test and its locally spawned capture tasks together.
 		///
 		/// Off Apple, encoding waits on an OS thread, so a blocking task keeps Tokio from
 		/// auto-advancing the paused clock to a timer deadline while that thread answers.

@@ -45,7 +45,7 @@ whether or not its session carries the compression.
 }
 ```
 
-Each rendition extends the WebCodecs `VideoDecoderConfig` or
+Each video or audio rendition extends the WebCodecs `VideoDecoderConfig` or
 `AudioDecoderConfig`. Every WebCodecs codec is fair game; H.264, H.265, VP8,
 VP9, AV1, AAC, and Opus are what the tools produce today. Properties shared by
 every video rendition (display size, rotation, flip) sit at the section root.
@@ -65,7 +65,7 @@ A few things the catalog can express beyond decoder config:
 - **Labels.** Any rendition may carry a human-readable `label` for a track picker. The map key stays the rendition's ID, so labels need not be unique and renaming one doesn't rename the track.
 - **Audio languages.** Set a BCP-47 `lang` on each audio rendition whose language is known. A track picker can group renditions by tag. Watch first looks for a supported, enabled rendition matching the browser's language preferences, then falls back to its usual container and catalog order. Use `watch.controls.audio.target.set({ lang: "es-419" })` to choose a language or `{ name: "audio/es" }` to pin one rendition. See [publishing alternate audio and captions](/lib/js/publish#alternate-audio-and-captions).
 - **Renditions in another broadcast.** A rendition may point at a relative broadcast path, so a transcoder can publish a ladder that adds low rungs and references the source's original rendition without re-publishing its bytes. The path resolves against where the consumer found the catalog, so a reference that escapes above the root names nothing and the catalog is rejected. `@moq/watch` and `moqsrc` follow a referenced path's announcements like their own, restarting the rendition on each identity that serves it; every other reader, such as `moq play`, the exporters, and the bindings, waits for the first one announced and keeps it, and an exporter ends the rendition with it. Which [stream](/concept/moq-lite#publisher-identities) serves the path comes from its announcements, never the catalog; see [identity and recovery](/concept/identity).
-- **Whole includes.** A root `include` map names whole broadcasts, such as transcoded renditions of the source, by the same relative path as a rendition's reference. They share the listing catalog's PTS timeline and root settings, including its clock and join interval. Listing one opens nothing, so an include produced on demand starts only once a viewer selects it. `@moq/watch` selects every include it lists, as an HLS master does: it reads each include's catalog and offers its video and audio renditions beside the broadcast's own, as `<include>/<id>`, to the same rendition selection, subscribing media only for the rendition it picks. `broadcast.include(effect, id)` reads one include as a broadcast of its own. Its rendition IDs stay its own.
+- **Whole includes.** A root `include` map names whole broadcasts, such as transcoded renditions of the source, by the same relative path as a rendition's reference. They share the listing catalog's PTS timeline and root settings, including its clock and join interval. Listing one opens nothing, so an include produced on demand starts only once a viewer selects it. `@moq/watch` reads each included catalog and lists its video, audio and text renditions alongside the root's own. Use `<include>/<id>` to select an included rendition, including captions or a transcript. Only selected renditions subscribe to media. `broadcast.include(effect, id)` reads one include as a broadcast of its own. Its rendition IDs stay its own.
 - **Track names.** The map key is a rendition's ID and, by default, its track name. A rendition sets `track` only when the two must differ, such as two renditions of same-named tracks in different broadcasts, or a rendition whose media changed and so needs a new name; readers subscribe to `track` when present. An ID can't name both a video and an audio rendition.
 - **Jitter.** A rendition can say how much media it writes behind a frame's timestamp, in whole milliseconds rounded up: the reorder delay of B-frames and the span of a fragment or batch written together. It is measured from media timestamps alone, never the time a frame was written, so neither a constant encoder delay nor a capture clock counts. It describes the publisher, never the network, only grows over the life of a stream, and a player sizes its buffer to at least this much. A `0` is read as absent.
 - **Delay.** A rendition can also say how far its frames' timestamps persistently trail those another rendition already wrote, so a video encoder running 200 ms behind audio advertises `delay: 200` on video. The publisher takes the least any frame trails within each window of a second or more and keeps the largest window, so lateness only some frames have, such as B-frame reorder, is left to jitter. A rendition alone measures none. It follows the same rules as jitter. A player holds the largest `delay + jitter` among the renditions it subscribes to, and never subtracts one rendition's `delay` from another's.
@@ -107,18 +107,45 @@ There is no WebCodecs decoder for text, so a consumer parses each cue itself.
 is `subtitle` (dialogue) or `caption` (all audio). A `transcript` rendition carries
 one utterance per group, each frame a JSON revision of one of its segments with
 optional word timings and speaker labels. A `cea608` rendition carries one
-CEA-608 caption channel (see the [hang draft](/draft/moq-hang#text)). The fMP4,
+CEA-608 caption channel (see the [hang draft](/draft/moq-hang#text)). The MP4, fMP4,
 MPEG-TS, FLV, and MKV importers extract these from H.264 and H.265 caption SEI
-and leave the SEI in the video; the regular MP4 importer, MPEG-TS passthrough,
+and leave the SEI in the video. MPEG-TS passthrough,
 single-track codec importers, and raw codec streams do not. Bad caption data never stops the video or audio: a malformed
 caption message is skipped. Each frame's timestamp is the cue's start time on the
 same media clock, so cues schedule against the same playhead.
 
+## Thumbnails
+
+To show a preview without subscribing to video, pick a `thumbnail` rendition
+by image type and size. Each group contains one complete image.
+
+```json
+{
+  "thumbnail": {
+    "renditions": {
+      "preview": { "mime": "image/jpeg", "width": 320, "height": 180 },
+      "full": { "mime": "image/png", "width": 1920, "height": 1080 }
+    }
+  }
+}
+```
+
+In Rust, use one `moq_video::thumbnail::Producer` per rendition. Call
+`update` with each captured or decoded frame and drive `refresh` alongside
+capture. The surface must support CPU readback through `Surface::to_rgba`.
+
+The first live reader triggers the first encode. Later joins and
+[`refresh()` requests](/concept/moq-lite#refresh) share the next encode once
+the track's interval permits it, even on a static screen. Remote refresh
+requires moq-lite 07 at every hop. A reader can receive a cached image or
+one already in flight. To see the result of an action, request a refresh
+once it settles and check the sampling time on the broadcast clock. Request
+again if the image predates the action.
+
 ## Data tracks
 
-Not everything in a broadcast is media: a chat log, a telemetry feed, a
-thumbnail, a serialized game state. The `json` and `binary` sections list these
-as plain tracks, split by whether a generic consumer can parse the payload.
+List application data such as chat, telemetry, or serialized state in
+`json` or `binary` according to the payload format.
 
 ```json
 {
@@ -130,16 +157,14 @@ as plain tracks, split by whether a generic consumer can parse the payload.
   },
   "binary": {
     "tracks": {
-      "thumbnail": { "mode": "snapshot", "mime": "image/jpeg" }
+      "state": { "mode": "snapshot", "mime": "application/cbor" }
     }
   }
 }
 ```
 
-Unlike the media sections these are not renditions: each entry is a distinct
-track, not an alternative to choose between. `mode` is required and says how
-groups compose the frames, because reading an append log as a latest-value
-document would silently discard everything but the last payload:
+Each entry is a distinct track. Its required `mode` tells readers how to
+combine frames across groups.
 
 - `snapshot` is lossy. Each group supersedes the previous one, so a consumer reads only the newest. A JSON track may follow the first frame with merge-patch deltas.
 - `stream` is an ordered log: one payload per frame, all in a single group that is never rolled. Retention is still bounded by the group cache, and a consumer that falls behind fails the read rather than silently resuming mid-log.
@@ -195,7 +220,7 @@ describes a demultiplexed stream, is in
 
 ## Container
 
-The `container.kind` on each rendition says how frames are framed:
+The `container.kind` on video, audio, and text renditions specifies the frame layout.
 
 | Kind | Frame layout | Use |
 | --- | --- | --- |

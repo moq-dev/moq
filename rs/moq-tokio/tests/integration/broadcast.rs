@@ -86,6 +86,69 @@ async fn receive_hello(sub_consumer: &moq_net::origin::Consumer, announcements: 
 	assert_eq!(&frame.payload[..], b"hello");
 }
 
+#[tokio::test]
+async fn quic_driver_task_inherits_connection_span() {
+	use tracing::Instrument;
+
+	#[derive(Clone, Default)]
+	struct Logs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+	impl std::io::Write for Logs {
+		fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+			self.0.lock().unwrap().write(data)
+		}
+
+		fn flush(&mut self) -> std::io::Result<()> {
+			Ok(())
+		}
+	}
+
+	kio::clock::host_time();
+	let logs = Logs::default();
+	let writer = logs.clone();
+	let subscriber = tracing_subscriber::fmt()
+		.with_ansi(false)
+		.with_max_level(tracing::Level::DEBUG)
+		.with_writer(move || writer.clone())
+		.finish();
+	let _guard = tracing::subscriber::set_default(subscriber);
+	// A second dispatcher keeps callsites first hit on another test thread from caching no interest.
+	let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
+	let (pub_origin, _broadcast, _track) = hello_track();
+	let (mut server, addr) = test_server().await;
+	let accept = async {
+		server
+			.accept()
+			.await
+			.unwrap()
+			.with_publisher(&pub_origin)
+			.ok()
+			.instrument(tracing::info_span!("conn", id = 12345))
+			.await
+			.unwrap()
+	};
+	let sub_origin = moq_tokio::origin::spawn();
+	let consumer = sub_origin.consume();
+	let mut announcements = consumer.announced();
+	let client = test_client().with_subscriber(sub_origin);
+	let url = format!("moqt://localhost:{}", addr.port()).parse().unwrap();
+	let (_session, connection) = tokio::join!(accept, connect_once(client, url));
+	let (_client, _connection) = connection.unwrap();
+
+	// The publisher driver must have handled the subscription before the frame arrives.
+	receive_hello(&consumer, &mut announcements).await;
+	let logs = String::from_utf8(std::mem::take(&mut *logs.0.lock().unwrap())).unwrap();
+	let line = logs
+		.lines()
+		.find(|line| line.contains("subscribed started"))
+		.expect("missing publisher subscription log");
+	assert!(
+		line.contains("conn{id=12345}"),
+		"driver lost the connection span: {line}"
+	);
+}
+
 async fn broadcast_test(server_version: Option<&str>, cases: impl IntoIterator<Item = (&'static str, &'static str)>) {
 	use moq_tokio::Transport;
 

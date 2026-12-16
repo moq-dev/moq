@@ -1,5 +1,5 @@
 import { Duration, Elapsed, Instant, now, sleepUntil, timeout } from "@moq/clock";
-import { Credit, StreamLimit, Window } from "./credit.ts";
+import { Credit, SendCreditStats, StreamLimit, Window } from "./credit.ts";
 import {
 	resetCode,
 	SessionError,
@@ -524,16 +524,14 @@ function sendBufferSize(bytes: number): number {
 
 /** Options for accepting a QMux Session on an already-negotiated socket.
  *
- * The handshake is done by the time [[Session.accept]] is called, so the
- * subprotocol options ({@link SessionOptions.protocols}, `versions`,
- * `requireProtocol`) don't apply - see [[selectSubprotocol]], which consumes
- * them during the upgrade instead.
+ * Pass {@link SessionOptions.protocols}, `versions` and `requireProtocol` to
+ * {@link selectSubprotocol} during the upgrade, before calling {@link Session.accept}.
  */
 export interface AcceptOptions extends Pick<SessionOptions, "config" | "sendBufferSize"> {
 	/** The negotiated `Sec-WebSocket-Protocol` value, for hosts that don't expose
 	 *  it on the socket.
 	 *
-	 *  [[Session.accept]] reads `socket.protocol` by default, which is where the
+	 *  {@link Session.accept} reads `socket.protocol` by default, which is where the
 	 *  wire-format version comes from. Set this when the socket reports an empty
 	 *  protocol despite one having been negotiated - otherwise the session refuses the socket. Pass the full wire value (e.g. `"qmux-02.moq-lite-04"`), not
 	 *  the bare app protocol. */
@@ -599,7 +597,7 @@ const BARE_ALPNS = ["qmux-02", "qmux-01", "qmux-00"] as const;
  *
  * Expansion rules per bare entry's `versions` value: single `Version`
  * emits one pair; an array emits one pair per element; `null` emits one
- * pair per [[QMUX_VERSIONS]] entry. Entries already in `{qmux-VV}.{alpn}`
+ * pair per supported QMux version. Entries already in `{qmux-VV}.{alpn}`
  * pair form pass through. Unless `requireProtocol` is true, the bare version
  * ALPNs (`qmux-02`, `qmux-01`, `qmux-00`) are appended after the
  * prefixed pairs so a peer that doesn't pin an app protocol can still
@@ -638,30 +636,26 @@ export function resolveSubprotocols(
 
 /** Choose the `Sec-WebSocket-Protocol` value to accept from a client's offer.
  *
- * The server role performs the WebSocket handshake itself (`Deno.upgradeWebSocket`,
- * `ws`, `Bun.serve`, ...), so it - not this library - picks the subprotocol. This
- * is the server-side mirror of [[resolveSubprotocols]]: it expands the same
- * `protocols` + `versions` pair into the wire forms this session supports, in
- * preference order, and returns the first one the client offered. Pass the result
- * to the host's upgrade call, then hand the accepted socket to [[Session.accept]],
- * which derives the wire-format version from it.
+ * Expands `protocols` and `versions` into wire forms in server preference order
+ * and returns the first one the client offered. Pass that value to both the
+ * host's upgrade call and {@link Session.accept} so the session knows the wire
+ * version even when the host leaves `socket.protocol` empty, as Deno does.
  *
  * `offered` accepts the raw `Sec-WebSocket-Protocol` header (comma-separated) or
  * an already-split list. Returns `undefined` when nothing matches, which the
  * caller should turn into a failed upgrade rather than accepting the socket:
  * completing the handshake with no supported subprotocol is refused.
  *
- * Preference is ours, not the client's - the first entry in `protocols` that the
- * client also offered wins, matching the Rust `qmux::ws::Server`.
- *
  * @example
- * ```ts
+ * ```js
  * const protocol = selectSubprotocol(req.headers.get("sec-websocket-protocol"), {
  *   protocols: ["moq-transport-18"],
  *   versions: { "moq-transport-18": null },
  * });
  * if (!protocol) return new Response("no supported protocol", { status: 400 });
  * const { socket, response } = Deno.upgradeWebSocket(req, { protocol });
+ * handle(Session.accept(socket, { protocol }));
+ * return response;
  * ```
  */
 export function selectSubprotocol(
@@ -800,8 +794,9 @@ export class Session {
 	// create that refuses to wait judges the peer's real limit, not the zero placeholder.
 	#paramsSettled = Promise.withResolvers<void>();
 
+	readonly #creditStats = new SendCreditStats();
 	// Peer credit is unavailable until its transport parameters arrive.
-	#connCredit = new Credit(0n);
+	#connCredit = new Credit(0n, this.#creditStats);
 
 	// The connection receive window (MAX_DATA), which every peer byte charges.
 	#recvData: Window;
@@ -852,7 +847,7 @@ export class Session {
 	 * Pass an already-connected `WebSocket` (or `WebSocketStream`) instead of a
 	 * URL to run the client role over a socket you opened yourself - the
 	 * subprotocol was chosen when you created it, so `options.protocols` and
-	 * `options.versions` are ignored. See [[Session.accept]] for the server role.
+	 * `options.versions` are ignored. See {@link Session.accept} for the server role.
 	 */
 	constructor(source: string | URL | WebSocketLike | WebSocketStreamLike, options?: SessionOptions) {
 		if (options?.requireUnreliable) {
@@ -921,10 +916,9 @@ export class Session {
 	/** Open a QMux session as the **server**, over a socket you have already
 	 *  accepted from an HTTP upgrade.
 	 *
-	 * The host performs the WebSocket handshake (`Deno.upgradeWebSocket`, `ws`,
-	 * ...), so by the time you get here the subprotocol is already negotiated:
-	 * the wire-format version and `.protocol` are read off the socket rather than
-	 * advertised. Use [[selectSubprotocol]] to pick that value during the upgrade.
+	 * The host performs the WebSocket handshake. Use {@link selectSubprotocol} during
+	 * the upgrade and pass the result as {@link AcceptOptions.protocol} if the host
+	 * leaves `socket.protocol` empty, as Deno does.
 	 *
 	 * The returned session is a `WebTransport`, identical to a client session
 	 * apart from the stream-id role - so it accepts peer-initiated streams and
@@ -935,10 +929,11 @@ export class Session {
 	 * frame limit. The session refuses a larger message, but only once it is buffered.
 	 *
 	 * @example
-	 * ```ts
+	 * ```js
 	 * const { socket, response } = Deno.upgradeWebSocket(req, { protocol });
-	 * const session = Session.accept(socket, { config });
-	 * await session.ready;
+	 * const session = Session.accept(socket, { protocol, config });
+	 * handle(session); // Return the upgrade response before waiting for session.ready.
+	 * return response;
 	 * ```
 	 */
 	static accept(socket: WebSocketLike | WebSocketStreamLike, options?: AcceptOptions): Session {
@@ -1074,7 +1069,7 @@ export class Session {
 		this.#connCredit.close();
 		this.#bidiStreamCredit.close();
 		this.#uniStreamCredit.close();
-		this.#connCredit = new Credit(0n);
+		this.#connCredit = new Credit(0n, this.#creditStats);
 		this.#bidiStreamCredit = new Credit(0n);
 		this.#uniStreamCredit = new Credit(0n);
 		// Our own idle deadline applies until the peer's parameters arrive, counted from the
@@ -2086,9 +2081,9 @@ export class Session {
 		return "reliable-only" as const;
 	}
 
-	/** Reports no counters: the WebSocket exposes none. `datagrams` is required by the W3C dictionary. */
+	/** Cumulative MAX_DATA stalls and their duration, including an ongoing wait. `datagrams` is required by the W3C dictionary. */
 	async getStats() {
-		return { datagrams: {} };
+		return { datagrams: {}, ...this.#creditStats.snapshot() };
 	}
 }
 

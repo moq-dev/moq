@@ -270,6 +270,30 @@ fn self_signed() -> CertificateDer<'static> {
 }
 
 #[test]
+fn peer_identity_serial_is_unpadded_lowercase_hex() {
+	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+	for (serial, expected) in [
+		(vec![0], "0"),
+		(vec![0x0a, 0xbc], "abc"),
+		// DER adds a zero sign byte before a high bit. Keep all 20 octets of magnitude.
+		(vec![0xfe; 20], "fefefefefefefefefefefefefefefefefefefefe"),
+	] {
+		let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+		params.serial_number = Some(serial.into());
+		let cert = params.self_signed(&key).unwrap();
+		assert_eq!(
+			PeerIdentity::from_chain(vec![cert.into()]).serial().as_deref(),
+			Some(expected)
+		);
+	}
+	assert_eq!(PeerIdentity::from_chain(Vec::new()).serial(), None);
+	assert_eq!(
+		PeerIdentity::from_chain(vec![CertificateDer::from(vec![1, 2, 3])]).serial(),
+		None
+	);
+}
+
+#[test]
 fn peer_identity_expiry_reads_not_after() {
 	// notAfter at a whole second so the round-trip is exact.
 	let not_after = ::time::OffsetDateTime::from_unix_timestamp(2_000_000_000).unwrap();
@@ -543,6 +567,50 @@ fn client_auth_is_off_until_configured() {
 		..Default::default()
 	};
 	assert!(matches!(require.client_auth(provider), Err(Error::RequireRoots)));
+}
+
+#[test]
+fn any_client_cert_requires_proof_of_the_leaf_key() {
+	let listen = Listen {
+		generate: vec!["localhost".into()],
+		any_client_cert: true,
+		..Default::default()
+	};
+	let server = listen.load().unwrap().config(Vec::new()).unwrap();
+	let identity = Identity::generate(["client"]).unwrap();
+	let mut client = Connect {
+		insecure: Some(true),
+		identity: Some(identity.clone()),
+		..Default::default()
+	}
+	.build()
+	.unwrap();
+	handshake_kinds(Arc::new(client.clone()), server.clone()).unwrap();
+	// Bypass the normal key-pair check to present the same leaf with a different signer.
+	let other = Identity::generate(["other"]).unwrap();
+	let mismatched = rustls::sign::CertifiedKey::new(identity.key.rustls.cert.clone(), other.key.rustls.key.clone());
+	client.client_auth_cert_resolver = Arc::new(IdentityResolver(Arc::new(mismatched)));
+	assert!(handshake_kinds(Arc::new(client), server).is_err());
+}
+
+#[test]
+fn any_client_cert_rejects_rooted_policy() {
+	let mut listen = Listen {
+		any_client_cert: true,
+		..Default::default()
+	};
+	assert!(listen.configured());
+	listen.require = true;
+	assert!(matches!(
+		listen.client_auth(crypto::provider()),
+		Err(Error::ConflictingClientRoots)
+	));
+	listen.require = false;
+	listen.root.push("ca.pem".into());
+	assert!(matches!(
+		listen.client_auth(crypto::provider()),
+		Err(Error::ConflictingClientRoots)
+	));
 }
 
 /// A plain-TLS embedder receives a working config from the shared identity.

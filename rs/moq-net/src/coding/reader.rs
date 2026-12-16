@@ -110,27 +110,41 @@ const WAKE_BUDGET: usize = 64 * 1024;
 
 /// How a [`Reader`] read ended, told apart where the reader knows which it was, so a caller
 /// never has to match an [`Error`] to tell a cut stream from malformed bytes.
+#[derive(Debug)]
 pub(crate) enum Recv<T> {
 	/// The next message.
 	Message(T),
 	/// The stream finished cleanly between messages.
 	Ended,
-	/// The stream was reset, or finished inside a message: the reason it gave.
-	Reset(Error),
+	/// The transport stopped the read.
+	Reset(Error, ResetKind),
+	/// The peer sent FIN inside a message.
+	Truncated(Error),
 	/// The bytes are not a valid message.
 	Malformed(DecodeError),
 }
 
+/// Which transport scope supplied a read failure, before mapping its code.
+#[derive(Debug)]
+pub(crate) enum ResetKind {
+	Session,
+	Stream(u32),
+	Transport,
+}
+
 /// Why a read gave up, before a caller picks [`Recv`] or an [`Error`].
 enum Fault {
-	Reset(Error),
+	Ended,
+	Truncated,
+	Reset(Error, ResetKind),
 	Malformed(DecodeError),
 }
 
 impl From<Fault> for Error {
 	fn from(fault: Fault) -> Self {
 		match fault {
-			Fault::Reset(err) => err,
+			Fault::Ended | Fault::Truncated => DecodeError::Short.into(),
+			Fault::Reset(err, _) => err,
 			Fault::Malformed(err) => err.into(),
 		}
 	}
@@ -162,7 +176,7 @@ pub(crate) trait Pause {
 
 	/// Reserve the credit this stream holds while paused, returning whether it may pause. A
 	/// stream outside any session always may.
-	fn pause(&mut self) -> bool {
+	fn pause(&mut self, _reopened: bool) -> bool {
 		true
 	}
 
@@ -187,8 +201,8 @@ impl Pause for crate::transport::boxed::RecvStream {
 		crate::transport::boxed::RecvStream::shaped(self, window)
 	}
 
-	fn pause(&mut self) -> bool {
-		crate::transport::boxed::RecvStream::pause(self)
+	fn pause(&mut self, reopened: bool) -> bool {
+		crate::transport::boxed::RecvStream::pause(self, reopened)
 	}
 
 	fn resume(&mut self) {
@@ -274,7 +288,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 	where
 		V: Into<Form> + Copy,
 	{
-		self.poll_fault(waiter, consume, decode).map_err(Error::from)
+		self.poll_fault(waiter, consume, false, decode).map_err(Error::from)
 	}
 
 	/// [`Self::poll_with_sized`], keeping a reset apart from malformed bytes.
@@ -282,6 +296,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 		&mut self,
 		waiter: &kio::Waiter,
 		consume: bool,
+		optional: bool,
 		mut decode: impl FnMut(&mut Decoder<'_>) -> Result<T, DecodeError>,
 	) -> Poll<Result<(T, usize), Fault>>
 	where
@@ -291,8 +306,21 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 		loop {
 			let want = self.want.max(1);
 			let (version, evicted) = (&self.version, &mut self.evicted);
-			let mut lease = ready!(self.stream.poll_lease(waiter, want))
-				.map_err(|err| Fault::Reset(read_error(version, evicted, err)))?;
+			let mut lease = ready!(self.stream.poll_lease(waiter, want)).map_err(|err| {
+				use crate::transport::Error as _;
+				let kind = if err.session_error().is_some() {
+					ResetKind::Session
+				} else if let Some(code) = err.stream_error() {
+					ResetKind::Stream(code)
+				} else {
+					ResetKind::Transport
+				};
+				Fault::Reset(read_error(version, evicted, err), kind)
+			})?;
+			if optional && !lease.has_remaining() {
+				lease.release();
+				return Poll::Ready(Err(Fault::Ended));
+			}
 
 			// Decode against the first chunk, or a copy of as much as the last attempt needed
 			// when that spans chunks. Only a message cut across chunks pays for the copy.
@@ -346,7 +374,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 				}
 				// Stream closed while we still need more data.
 				if lease.is_fin() {
-					return Poll::Ready(Err(Fault::Reset(DecodeError::Short.into())));
+					return Poll::Ready(Err(Fault::Truncated));
 				}
 				self.want = need;
 				// The lease keeps every byte for the retry, which copies them again, so a
@@ -386,32 +414,6 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 		self.poll_with(waiter, true, |r| T::decode(r, version))
 	}
 
-	/// [`Self::poll_decode`] with `decode` in place of the type's own decoder, for a
-	/// message whose bounds come from the session.
-	pub(crate) fn poll_decode_with<T: Debug>(
-		&mut self,
-		waiter: &kio::Waiter,
-		decode: impl FnMut(&mut Decoder<'_>) -> Result<T, DecodeError>,
-	) -> Poll<Result<T, Error>>
-	where
-		V: Into<Form> + Copy,
-	{
-		self.poll_with(waiter, true, decode)
-	}
-
-	/// [`Self::poll_decode_maybe`] with `decode` in place of the type's own decoder, for a
-	/// message read in place, whose borrowed fields `decode` resolves before the bytes go.
-	pub(crate) fn poll_decode_maybe_with<T: Debug>(
-		&mut self,
-		waiter: &kio::Waiter,
-		decode: impl FnMut(&mut Decoder<'_>) -> Result<T, DecodeError>,
-	) -> Poll<Result<Option<T>, Error>>
-	where
-		V: Into<Form> + Copy,
-	{
-		self.poll_with_maybe(waiter, true, decode)
-	}
-
 	/// [`Self::poll_decode`], also returning the bytes it consumed, for a handshake to
 	/// count once the session's stats are known.
 	#[cfg_attr(feature = "async", kio::wrapper)]
@@ -444,15 +446,24 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 	where
 		V: Into<Form> + Copy,
 	{
-		match ready!(self.poll_has_more(waiter)) {
-			Err(err) => return Poll::Ready(Recv::Reset(err)),
-			Ok(false) => return Poll::Ready(Recv::Ended),
-			Ok(true) => {}
-		}
 		let version = self.version;
-		Poll::Ready(match ready!(self.poll_fault(waiter, true, |r| T::decode(r, version))) {
+		self.poll_recv_with(waiter, |r| T::decode(r, version))
+	}
+
+	/// Receive a message whose decoder borrows fields or uses session bounds.
+	pub(crate) fn poll_recv_with<T: Debug>(
+		&mut self,
+		waiter: &kio::Waiter,
+		decode: impl FnMut(&mut Decoder<'_>) -> Result<T, DecodeError>,
+	) -> Poll<Recv<T>>
+	where
+		V: Into<Form> + Copy,
+	{
+		Poll::Ready(match ready!(self.poll_fault(waiter, true, true, decode)) {
 			Ok((message, _)) => Recv::Message(message),
-			Err(Fault::Reset(err)) => Recv::Reset(err),
+			Err(Fault::Ended) => Recv::Ended,
+			Err(Fault::Truncated) => Recv::Truncated(DecodeError::Short.into()),
+			Err(Fault::Reset(err, kind)) => Recv::Reset(err, kind),
 			Err(Fault::Malformed(err)) => Recv::Malformed(err),
 		})
 	}
@@ -567,7 +578,13 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 			let paced = match self.unreleased {
 				0 => {
 					let paced = frame.poll_ready(waiter, window);
-					self.poll_pace(waiter, paced, || frame.room(window, 0), frame.unsealed() as u64)
+					self.poll_pace(
+						waiter,
+						frame.group(),
+						paced,
+						|| frame.room(window, 0),
+						frame.unsealed() as u64,
+					)
 				}
 				_ => Poll::Ready(Ok(())),
 			};
@@ -681,11 +698,12 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 		self.frame = group.payload(header);
 		let window = self.stream.window();
 		let paced = group.poll_admit(waiter, header, window);
-		self.poll_pace(waiter, paced, || group.room(window), 0)
+		self.poll_pace(waiter, group, paced, || group.room(window), 0)
 	}
 
 	/// Wait out `paced`, the group's pace gate, if the session has room for the credit this
-	/// stream holds while paused (see [`Pause`]); otherwise read on, and the group sheds.
+	/// stream holds while paused and a reopened gate fits its slot (see [`Pause`]).
+	/// Otherwise read on, and the group sheds.
 	/// Once open, the stream's credit is sized to the `room` the writer has left, at least
 	/// the `unsealed` rest of its segment.
 	///
@@ -694,6 +712,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 	fn poll_pace(
 		&mut self,
 		waiter: &kio::Waiter,
+		group: &crate::group::Producer,
 		paced: Poll<()>,
 		room: impl FnOnce() -> Option<u64>,
 		unsealed: u64,
@@ -708,7 +727,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 				self.stream.shape(room, unsealed);
 				Poll::Ready(Ok(()))
 			}
-			Poll::Pending if self.stream.pause() => {
+			Poll::Pending if self.stream.pause(group.was_unpaced()) => {
 				let err = ready!(self.stream.poll_reset(waiter));
 				Poll::Ready(Err(read_error(&self.version, &mut self.evicted, err)))
 			}

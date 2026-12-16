@@ -148,7 +148,7 @@ struct Refreshed {
 	/// Tracks new since the last refresh, with their index.
 	added: Vec<(String, moq_net::track::Info, Arc<Mutex<Index>>)>,
 	/// Each track's new objects, fed live from the sequence given.
-	pushes: Vec<(String, Vec<Arc<Object>>, u64)>,
+	pushes: Vec<(String, Vec<track::Update>, u64)>,
 	/// Each track's keys answered as not found that skip-only records listed since cover.
 	late: Vec<(String, Vec<std::ops::Range<u64>>)>,
 	/// Each track's clean end, if it has one, on the final listing.
@@ -343,6 +343,11 @@ impl<S: ObjectStore> Consumer<S> {
 	}
 }
 
+/// A track marker can be revoked on continuation until the broadcast seals.
+pub(crate) fn replay_end<T>(sealed: bool, marker: Option<T>) -> Option<T> {
+	marker.filter(|_| sealed)
+}
+
 /// List the prefix for added tracks and `.end`, then each track after its newest key, and GET
 /// what each track's live feed takes next. `expired` names the tracks already confirmed to have
 /// lost their `.info`.
@@ -393,7 +398,7 @@ async fn refresh<S: ObjectStore>(
 	}
 
 	let mut ends = Vec::new();
-	for track in tracks {
+	'tracks: for track in tracks {
 		let timed = track.index.lock().unwrap().timed();
 		let listed = index::refresh(store.inner(), &track.index, ended).await?;
 		// Listed after the objects, so a skip recorded before them is known when they are fed.
@@ -407,22 +412,37 @@ async fn refresh<S: ObjectStore>(
 			ends.push((track.name.clone(), listed.end));
 		}
 
-		let (objects, from) = match track.started {
-			// Everything new, in order.
-			true => (listed.objects, 0),
-			// Only the newest sequence: fills serve the rest.
+		let (objects, from, newest) = match track.started {
+			true => (listed.objects, 0, None),
 			false => {
-				let Some((start, path)) = track.index.lock().unwrap().newest() else {
-					continue;
-				};
-				let newest = object(&shared, &path, start, timed).await?;
-				let sequence = newest.entries.last().ok_or(Error::Empty)?.sequence;
-				(track.index.lock().unwrap().holding(sequence, 0).0, sequence)
+				// A lifecycle batch may expire the newest before older objects.
+				// Walk strictly backwards, even if reconciliation finds newer keys.
+				let mut candidate = track.index.lock().unwrap().newest();
+				loop {
+					let Some((start, path)) = candidate else {
+						continue 'tracks;
+					};
+					let Some(newest) = object(&shared, &track.index, &path, start, timed).await? else {
+						candidate = track.index.lock().unwrap().at(start);
+						continue;
+					};
+					let sequence = newest.entries.last().ok_or(Error::Empty)?.sequence;
+					let holding = track.index.lock().unwrap().holding(sequence, 0).0;
+					break (holding, sequence, Some((start, newest)));
+				}
 			}
 		};
 		let mut fetched = Vec::with_capacity(objects.len());
 		for (start, path) in objects {
-			fetched.push(object(&shared, &path, start, timed).await?);
+			let loaded = match &newest {
+				Some((key, object)) if *key == start => Some(object.clone()),
+				_ => object(&shared, &track.index, &path, start, timed).await?,
+			};
+			match loaded {
+				Some(object) => fetched.push(track::Update::Media(object)),
+				None if start.1 > 0 => fetched.push(track::Update::LostContinuation(start.0)),
+				None => {}
+			}
 		}
 		if !fetched.is_empty() {
 			refreshed.pushes.push((track.name, fetched, from));
@@ -433,8 +453,15 @@ async fn refresh<S: ObjectStore>(
 }
 
 /// The object at `path`, from the cache or one GET, checked against the key it is listed under.
-async fn object<S: ObjectStore>(shared: &Shared<S>, path: &Path, start: Start, timed: bool) -> Result<Arc<Object>> {
-	shared
+/// Only a confirming listing turns an unavailable object into a retention gap.
+async fn object<S: ObjectStore>(
+	shared: &Shared<S>,
+	index: &Mutex<Index>,
+	path: &Path,
+	start: Start,
+	timed: bool,
+) -> Result<Option<Arc<Object>>> {
+	let result = shared
 		.cache
 		.get_or_insert_async(path, async {
 			let bytes = shared.store.inner().get(path).await?.bytes().await?;
@@ -445,7 +472,21 @@ async fn object<S: ObjectStore>(shared: &Shared<S>, path: &Path, start: Start, t
 			}
 			Ok(Arc::new(object))
 		})
-		.await
+		.await;
+	match result {
+		Ok(object) => Ok(Some(object)),
+		Err(err) => match index::pruned(shared.store.inner(), index, start).await {
+			Ok(true) => Ok(None),
+			Ok(false) => {
+				tracing::warn!(%path, %err, "archived object is unavailable");
+				Err(err)
+			}
+			Err(list) => {
+				tracing::warn!(%path, %err, %list, "archived object is unavailable to read or list");
+				Err(err)
+			}
+		},
+	}
 }
 
 /// Adapt a boxed future into a [`kio::Tasks`] task.

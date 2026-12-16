@@ -21,6 +21,8 @@ if [[ "${1:-}" == --changed ]]; then
             "" | README.md | doc/*.md | quest/*.md) continue ;;
             py/* | test/interop/clients/python/*) client=python ;;
             go/* | test/interop/clients/go/*) client=go ;;
+            kt/* | test/interop/clients/kt/*) client=kt ;;
+            swift/* | test/interop/clients/swift/*) client=swift ;;
             cpp/moq/FFI_VERSION | cpp/moq/cmake/moq-ffi.cmake | rs/libmoq/native-libs/*)
                 full="$path"
                 break

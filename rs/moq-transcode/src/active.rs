@@ -1,4 +1,4 @@
-//! Which renditions are encoding, and how much each has produced.
+//! Which video renditions are encoding, and how much each has produced.
 //!
 //! Nothing is encoded until a consumer asks for a rung, so a transcoder that is
 //! publishing a catalog and a transcoder that is saturating a GPU look identical
@@ -143,10 +143,13 @@ impl Rendition {
 		self.0.counts.lock().bytes
 	}
 
-	/// Time from each decoded picture arriving at this rung to its encoded frame reaching the track.
+	/// Steady-state live encode time from decoded picture availability to output on the track.
 	///
-	/// Counts across all of the rendition's pipelines, including time waiting in the shared live
-	/// feed. Snapshots stay readable while idle and never create demand for the rendition.
+	/// Includes time queued behind other live pictures, discounting any remaining startup delay.
+	/// Excludes on-demand fetches, initial encoder startup, cached catch-up and pictures
+	/// queued during that work. These still
+	/// count toward [`Self::frames`] and [`Self::bytes`].
+	/// Snapshots stay readable while idle and never create demand for the rendition.
 	/// An output with no unambiguous pending input timestamp contributes no sample.
 	pub fn lateness(&self) -> Lateness {
 		self.0.counts.lock().lateness.clone()
@@ -378,7 +381,7 @@ impl Drop for Guard {
 	}
 }
 
-/// A cursor over the renditions this transcoder produces.
+/// A cursor over the video renditions this transcoder produces.
 ///
 /// Shaped like [`moq_net::announce::Consumer`]: it yields one rendition at a
 /// time rather than a snapshot of the whole ladder, and it starts before the

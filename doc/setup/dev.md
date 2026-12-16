@@ -61,9 +61,8 @@ bindings, and the repository lints over every file run as the tasks
 through `quest test`, which skips a task or JS package whose inputs match a pass
 recorded on this host. `CHECK_RERUN=1 just check` runs them anyway.
 
-Repository gates and quest checks use the dev shell’s quest executable through
-`sh/quest.sh`, reporting its path. Enter this checkout’s dev shell to use its pin. Use
-`bash sh/quest.sh review --base origin/main` for a local review with that build,
+Repository gates and checks use `quest` on `PATH`. Install [Quest](https://github.com/kixel-ai/quest/blob/main/SETUP.md) before entering the dev shell. Use
+`bash sh/quest.sh review --base origin/main` for a local review,
 or `bash sh/quest.sh gate COMMAND [ARGS...]` to admit a standalone build.
 Outside the dev shell, explicit host toolchains (`ALLOW_HOST_TOOLCHAIN=1`, or Windows without Nix)
 report the selected quest executable and version alongside the repository pin;
@@ -123,7 +122,7 @@ On WSL, use the Nix dev shell as on Linux. If you cloned with
 running `just install`. CRLF line endings in an older checkout can break Nix
 builds and shell scripts, and prevent reuse of cached builds.
 
-Nix isn't available on native Windows, so `setup.bat` installs the toolchain with
+Nix isn't available on native Windows, so `.\sh\setup.bat` installs the toolchain with
 winget: Git, Rust, Bun, Node, just, CMake, FFmpeg, and the Visual Studio Build Tools.
 Run it from an Administrator terminal on a fresh machine, and re-run it after
 reopening the terminal if it reports tools missing from `PATH`.
@@ -133,12 +132,16 @@ WebCodecs fallback, with Nix. On Windows it downloads the published package of
 the same version instead, and fails until npm has that version.
 
 Run `just` recipes from **Git Bash**, not PowerShell or `cmd`: they need
-`bash`. `just dev` probes for a free TCP and UDP port starting at 4443. If a rebuild fails with "Access is denied",
-a previous relay is still running:
+`bash`. `just dev` probes for a free TCP and UDP port starting at 4443.
 
-```bat
-taskkill /IM moq-relay.exe /F
-taskkill /IM moq.exe /F
+If a rebuild fails with "Access is denied", stop your previous demo with Ctrl+C
+in its console. To run it in the background from PowerShell, save the Git Bash
+process at launch and stop only its tree when you're done.
+
+```powershell
+$demo = Start-Process "$env:ProgramFiles\Git\bin\bash.exe" -ArgumentList '-c "just dev"' -PassThru
+# Later, in the same PowerShell session
+if (!$demo.HasExited) { taskkill /PID $demo.Id /T /F }
 ```
 
 ## Before opening a pull request

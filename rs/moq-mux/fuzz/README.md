@@ -16,7 +16,7 @@ The targets are `fmp4`, `mp4`, `mkv`, `ts`, `flv`, `cmaf`, `annexb`, `catalog`,
 `mp4_repair`, and `loc`. Extra arguments pass through to libFuzzer, so
 `just rs fuzz fmp4 -- -max_total_time=300` bounds a run.
 
-The Nightly workflow runs every target for five minutes, resumes from the previous run's
+The Weekly workflow runs every target for five minutes, resumes from the previous run's
 minimized corpus, and uploads failure inputs as workflow artifacts.
 
 ## How it fits together
@@ -27,11 +27,10 @@ allocator. `just check` replays the same bodies on the pinned stable toolchain, 
 included, so a failure found here becomes a regression test that CI runs without anyone
 installing cargo-fuzz.
 
-`just rs fuzz` regenerates `seeds/` from `moq_mux::fuzz::seeds()` before each run: the
-crate's media fixtures, wrapped in each target's framing. libFuzzer writes what it
-discovers to `corpus/<target>/`, which is kept across runs and gitignored along with
-`seeds/`. `just rs fuzz --minimize <target>` shrinks the corpus once it
-has grown.
+`just rs fuzz` regenerates `fuzz/seeds/<target>/` from `moq_mux::fuzz::seeds()`
+before each run. The seeds wrap the crate's media fixtures in each target's framing.
+libFuzzer saves discoveries in `fuzz/corpus/<target>/`. Git ignores
+both directories. `just rs fuzz --minimize <target>` shrinks only the saved corpus.
 
 Every target is a binary of the one `fuzz/` package at the repository root, its own
 workspace so nothing else compiles libFuzzer. Call `cargo fuzz` directly from the root

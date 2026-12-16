@@ -191,6 +191,14 @@ rm -rf "$TARGET_BASE"
                     "interop --publishers rust,python,go --subscribers rust,python,go,c --parallel",
                 ],
             ),
+            (
+                "kt/moq/Moq.kt\nswift/Sources/Moq/Client.swift\ntest/interop/clients/kt/Main.kt\ntest/interop/clients/swift/main.swift\n",
+                "--changed main",
+                [
+                    "interop scope: publishers=rust,kt,swift subscribers=rust,kt,swift",
+                    "interop --publishers rust,kt,swift --subscribers rust,kt,swift",
+                ],
+            ),
             ("doc/lib/c/README.md\n", "--changed main", ["interop scope: no client changes"]),
             (
                 "go/wrapper/b.go\nrs/moq-ffi/src/lib.rs\n",

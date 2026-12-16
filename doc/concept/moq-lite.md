@@ -95,9 +95,8 @@ table. On a single session, a reader can also call `Session::consume_broadcast`
 (`session.consumeBroadcast` in JavaScript) to issue `SUBSCRIBE`, `FETCH`, and `TRACKS`
 directly without prior discovery. Use a path that stays bound to one publisher identity
 throughout the read, since direct requests name only the path. On `moq-lite-07`, the
-peer needs publish rights for that path. A Rust session with a subscribe origin grants
-those rights within its scope. A session with only a publish origin grants none, so
-the peer refuses direct requests with `Unauthorized`.
+peer needs publish rights for that path. A Rust session grants those rights within
+its subscribe origin's scope, or on all paths if no subscribe origin is attached.
 
 Retracting a route stops new requests from resolving through it
 and leaves subscriptions already in flight alone until each track ends or its
@@ -106,8 +105,10 @@ and waits up to one second for them to be delivered. An abort skips that.
 
 A broadcast has no finished state. Online means announced, and offline means
 no route is left. The end of content is a track FIN: the publisher finishes
-each track, and a hang broadcast also finishes its catalog. A track that stops
-without finishing is dropped instead, which subscribers see as an error, and relays as a lost route. A finished track stays servable to the subscribers it already has, including through a relay
+each track, and a hang broadcast also finishes its catalog. If the publisher drops
+an unfinished track while the broadcast is open, a relay asks the same source
+for it again. Only after the broadcast closes does the relay treat the drop as
+a lost route. A finished track stays available to existing subscribers, even through a relay
 whose upstream session has since gone. How long a finished broadcast stays
 announced for late readers is the application's retention policy, such as the
 `--linger` of [`moq import`](/bin/cli), not a protocol state.
@@ -152,9 +153,8 @@ as before.
   timeline. A relay drops its copy of the old stream, so a new subscriber never
   sees its cached groups.
 
-The identity and the epoch travel on moq-lite 07, which
-is opt-in. `ANNOUNCE_START` carries the identity and epoch, `ANNOUNCE_UPDATE`
-a higher epoch, and `TRACK`, `TRACKS`, `SUBSCRIBE` and `FETCH` name the identity they
+The identity and the epoch travel on moq-lite 07. `ANNOUNCE_START` carries the identity and epoch, `ANNOUNCE_UPDATE`
+a higher epoch, and `TRACK`, `TRACKS` and `SUBSCRIBE` name the identity they
 pin. A restart onto another identity, or a higher epoch of the same one, is
 advertised before the old one is withdrawn, so the path is never absent. Older
 moq-lite versions and moq-transport carry no identity, so the receiving session
@@ -401,30 +401,14 @@ way, once: evicted again before it is read, it is reported as dropped. A relay m
 moq-lite-07 carries range by range and older wire versions as the single span
 covering them.
 
-A group is addressed by its start: where it starts in the track's timescale,
-or a bare number that grows with each group on a track without one. A time
-start is the group containing that time, the newest starting at or before it,
-and a time end includes the group containing it, so neither waits on a frame.
-A group that ended whole at a declared end contains no time past it: a time
-start in the pause before the next group starts at that next group.
-Older moq-lite versions and moq-transport carry a group ID equal to the start,
-so a time goes upstream as that ID, where a start selects the first group at or
-after it rather than the one containing it. A live join goes to a moq-transport
+[Addressing by time](/concept/time-addressing) explains how to seek to a
+group, declare its end, and interpret group IDs on older connections.
+A live join goes to a moq-transport
 publisher as a join at its latest group. A moq-transport subscriber's relative
 filter or joining FETCH is served for the current or next group and refused
 `NOT_SUPPORTED` for one counting further back, since group IDs here are starts
 and no arithmetic on them counts groups. moq-lite 01 and 02 carry no start, so every
 subscription there starts at the live group.
-
-A group ends one of three ways: finished at the time it ends, so it is whole;
-closed, so every frame written arrives but it may have held more, as when a
-relay stops sending a group that went stale; or aborted with an error. A
-finished group's end also bounds how long it stays fresh, so the last group of
-a paused track still ages out. Over moq-lite 07 groups
-never overlap: a group runs from its start to its end, and the time
-between one group's end and the next group's start belongs to no group and is
-reported as skipped, so a reader sees a gap at once. Older versions and
-moq-transport carry no end.
 
 Order only decides what goes first, never what is skipped, so catching up oldest
 first needs a history range, or a live join whose max covers the backlog. When a relay serves subscribers
@@ -433,10 +417,11 @@ subscription, it asks upstream at the highest priority, newest first if any of t
 asks it, and still sends each subscriber its groups in that subscriber's own order. Over
 moq-transport the upstream order is fixed by whichever subscriber arrived first.
 
-A live join's max starts counting when a group's successor arrives, on two clocks, and
-whichever reaches it first skips the group: the wall clock since the successor
-arrived at this hop, and how far the successor's first timestamp trails the
-live edge. Media time catches a backlog delivered as a burst; the wall clock
+A live join skips a superseded group once either clock reaches its max.
+The wall clock starts when the next group arrives at this hop. Media time
+measures how far the group's end trails the live edge. For a gap or an
+incomplete group, use the earliest frame time known in any higher group.
+Media time catches a backlog delivered as a burst; the wall clock
 catches a publisher whose timestamps stall and an untimed track. The newest
 group has no successor, so it is never skipped. Both ends apply it: the
 publisher skips a group rather than sending it, and the subscriber skips it
@@ -448,7 +433,7 @@ doesn't match is refused. No receiver fills in an arrival time, so an untimed
 track is judged by the wall clock alone. Tracks from moq-lite before 05, or from
 moq-transport without an `ID_TIMESCALE`, arrive
 untimed. moq-lite 05 and 06 cannot declare an untimed track, so there it goes
-out as milliseconds, each frame stamped 0; the work-in-progress 07 carries it
+out as milliseconds, each frame stamped 0; 07 carries it
 without a timescale, each frame at its group's start.
 
 A group starts at its first frame's timestamp and is created with that frame,
@@ -485,17 +470,15 @@ The Rust and JS libraries give an authored track
 zero, the live edge only, unless its publisher asks for more or for no limit;
 media tracks declare 30 seconds, so a segmented egress can still find its
 segments. A relay bounds what it keeps with its own cache, not the publisher's
-default. Max age ages a group by the
-same two clocks as a live join's max, and makes the newest group stale only once it
-finished whole and its own end stands in for a successor. A fetch
+default. Max age uses the same two clocks as a live join's max. A fetch
 obeys the same bound and names none of its own.
 moq-transport drops it: its `MAX_CACHE_DURATION` would also expire the newest group,
 so a hop past one keeps superseded groups only as long as its own cache allows.
 
 A moq-lite 07 relay trusts the declared max age: it serves a finished group it holds to a
 fetch or a bounded range without asking upstream while the max age keeps the group fresh,
-and refuses one as old itself once a successor or the group's own end proves it past. A
-group it holds with neither, and no live subscription that would bring a successor, expires
+and refuses one as old itself once a successor proves it past. A
+group it holds without a successor, and no live subscription that would bring a successor, expires
 by its arrival at the relay instead, at once under a max age of zero: the next read of it
 is a cache miss that asks upstream, and readers already holding it read on.
 

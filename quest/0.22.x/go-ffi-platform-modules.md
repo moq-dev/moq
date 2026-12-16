@@ -29,7 +29,3 @@ static GOPROXY layout:
 - Link-test all four targets in CI. darwin and windows are unverified.
   Windows keeps `-L${SRCDIR} -lmoq_ffi` rather than naming `moq_ffi.lib`.
 - `sh/go/stage.sh` stages the host's lib module and `replace`s it too.
-
-## Required
-
-- [Go module proxy](/quest/0.22.x/go-module-proxy.md) - only our proxy can add modules under `moq.dev/moq-ffi` without another git mirror

@@ -259,7 +259,7 @@ async fn unenforced_cap_refusals_keep_the_grants_label_and_tier() {
 	}));
 	let request = auth.request(Transport::WebSocket, "/room");
 	let Err(err) = cluster.admit_session(&auth, request, None).await else {
-		panic!("a WebSocket session admitted a cap it cannot enforce");
+		panic!("a session admitted a cap without a pacer");
 	};
 	decider.await.unwrap();
 	assert_eq!(http::StatusCode::from(&err), http::StatusCode::FORBIDDEN);

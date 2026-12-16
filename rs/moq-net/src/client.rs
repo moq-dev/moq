@@ -21,7 +21,7 @@ pub struct Client {
 	setup_token: Option<setup::Token>,
 	/// A [`Dials`](crate::reconnect::Dials) signer made `setup_token` for this dial alone, so
 	/// it is presented once, in SETUP, and never on requests.
-	signed: bool,
+	signed: Option<Vec<crate::auth::Token>>,
 	cost: Option<u64>,
 	peer_node: Option<crate::NodeId>,
 	limits: crate::session::Limits,
@@ -183,15 +183,15 @@ impl Client {
 	/// [`Token::OUT_OF_BAND`](setup::Token::OUT_OF_BAND) reaches it; another type fails
 	/// the handshake.
 	pub fn with_token(mut self, token: setup::Token) -> Self {
-		self.signed = false;
+		self.signed = None;
 		self.setup_token = Some(token);
 		self
 	}
 
 	/// Mark this dial as one a [`Dials`](crate::reconnect::Dials) signer made: its SETUP token,
 	/// if any, is presented once, and requests carry no credential, not even the URL's own.
-	pub(crate) fn signed(mut self) -> Self {
-		self.signed = true;
+	pub(crate) fn signed(mut self, extras: Vec<crate::auth::Token>) -> Self {
+		self.signed = Some(extras);
 		self
 	}
 
@@ -298,7 +298,13 @@ impl Client {
 	/// or one of its own. `requests` for moq-transport, where a request carries a token.
 	fn link(&self, supported: bool, requests: bool) -> Result<crate::auth::Link, Error> {
 		match &self.auth {
-			Some(handle) => crate::auth::Link::attach(handle, supported, requests),
+			Some(handle) => {
+				let link = crate::auth::Link::attach(handle, supported, requests)?;
+				if let Some(extras) = &self.signed {
+					link.signed(extras);
+				}
+				Ok(link)
+			}
 			None if requests => Ok(crate::auth::Link::ietf()),
 			None => Ok(crate::auth::Link::new(supported)),
 		}
@@ -479,7 +485,7 @@ impl Client {
 				// An anonymous dial carries none until a token change brings one. A signed dial's
 				// requests carry nothing, whatever its URL holds or a token change brings.
 				match &self.setup_token {
-					_ if self.signed => auth.carry(None, true),
+					_ if self.signed.is_some() => auth.carry(None, true),
 					Some(token) => auth.carry(Some(token.clone()), false),
 					None => {
 						let jwt = self.url.as_ref().and_then(crate::auth::jwt).map(|jwt| setup::Token {
@@ -521,7 +527,7 @@ impl Client {
 					session,
 					version,
 					None,
-					crate::driver::Protocol::Ietf(protocol),
+					crate::driver::Protocol::Ietf(Box::new(protocol)),
 					crate::session::Handles {
 						peer_node,
 						stats: self.stats.clone(),

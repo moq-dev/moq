@@ -167,7 +167,7 @@ export async function decodeAuthReplyMaybe(r: Reader, version: Version): Promise
 		case AuthError.id:
 			return AuthError.decode(r, version);
 		default:
-			throw new Error(`unknown auth reply type: ${typ}`);
+			throw new ProtocolViolation(`unknown auth reply type: ${typ}`);
 	}
 }
 

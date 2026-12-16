@@ -54,7 +54,7 @@ select_packages() {
     metadata=$(cargo metadata --format-version 1 --no-deps)
 
     # The separator is normalized first so Windows paths split too.
-    metadata=$(jq '.workspace_root |= gsub("\\\\"; "/") | .packages |= map(.manifest_path |= gsub("\\\\"; "/"))' <<<"$metadata")
+    metadata=$(jq --binary '.workspace_root |= gsub("\\\\"; "/") | .packages |= map(.manifest_path |= gsub("\\\\"; "/"))' <<<"$metadata")
 
     local seeds targets readers edges selected
     # A crate's `benches/`, `tests/`, and `examples/` build only its own
@@ -67,7 +67,7 @@ select_packages() {
     # targets. sh/rs/reads.sh lists the reads as globs, made regexes here. A
     # read is followed through the files it reads: a change to a module that an
     # included module includes in turn reaches the crate at the top.
-    readers=$(bash sh/rs/reads.sh | jq -nrR --rawfile list "$list" '
+    readers=$(bash sh/rs/reads.sh | jq --binary -nrR --rawfile list "$list" '
         def escape: gsub("(?<c>[.+?^$()\\[\\]{}|\\\\])"; "\\\(.c)");
         def regex: split("**/") | map(split("**") | map(split("*") | map(escape) | join("[^/]*")) | join(".*"))
             | "^\(join("(.*/)?"))(/.*)?$";
@@ -81,7 +81,7 @@ select_packages() {
     # directory is its deepest prefix, so a nested crate such as kio-macros (at
     # rs/kio/macros) owns its own files. Prints `<crate> target|library`.
     local owned
-    owned=$(jq -r --rawfile list "$list" --arg readers "$readers" '
+    owned=$(jq --binary -r --rawfile list "$list" --arg readers "$readers" '
         (.workspace_root | sub("/?$"; "/")) as $root
         | [.packages[] | {name, dir: (.manifest_path | ltrimstr($root) | rtrimstr("Cargo.toml"))}]
         | sort_by(-(.dir | length)) as $crates
@@ -111,7 +111,7 @@ select_packages() {
         # and its manifest builds them all; the crate's lint checks and resolves them.
         sed -nE 's#^fuzz/fuzz_targets/([^/]+)/.*#\1#p' "$list"
         if grep -qx 'fuzz/Cargo\.toml' "$list"; then ls fuzz/fuzz_targets; fi
-        jq -r --rawfile list "$list" '
+        jq --binary -r --rawfile list "$list" '
             def resolve: gsub("\\\\"; "/") | reduce split("/")[] as $s ([];
                 if $s == ".." then .[:-1] elif $s == "." then . else . + [$s] end) | join("/");
             ($list | split("\n") | map(select(. != ""))) as $paths
@@ -123,7 +123,7 @@ select_packages() {
                     | ltrimstr($root) | sub("[^/]*$"; ""); . as $dir | any($paths[]; startswith($dir))))
             | .name' <<<"$metadata"
     } | sort -u)
-    edges=$(jq -r '.packages[] | .name as $name | .dependencies[] | "\($name) \(.name) \(.kind // "normal")"' <<<"$metadata")
+    edges=$(jq --binary -r '.packages[] | .name as $name | .dependencies[] | "\($name) \(.name) \(.kind // "normal")"' <<<"$metadata")
 
     # A library is rebuilt when a normal or build dependency changed, so walk
     # those edges backwards until the selection stops growing. A dev-dependency
@@ -158,7 +158,7 @@ select_packages() {
     # pulled from crates.io (kio) makes `--package kio` ambiguous, and cargo
     # refuses before compiling anything.
     local pkg_flags
-    pkg_flags=$(jq -r --arg selected "$selected" '
+    pkg_flags=$(jq --binary -r --arg selected "$selected" '
 		($selected | split("\n")) as $want
 		| .packages[]
 		| select(.name as $name | $want | index($name) != null)
@@ -234,7 +234,7 @@ platform_crates() {
 # required features are off without a word. $2 is `tests` for tested targets
 # (`.test`), or `all` for `--all-targets`.
 required_features() {
-    cargo metadata --locked --format-version 1 --no-deps | jq -r --arg names "$1" --arg all "$packages" --arg which "$2" '
+    cargo metadata --locked --format-version 1 --no-deps | jq --binary -r --arg names "$1" --arg all "$packages" --arg which "$2" '
         ($names | split(" ") | map(select(. != ""))) as $want
         | .packages[]
         | select($all == "ALL" or (.name as $n | $want | index($n) != null))
@@ -256,7 +256,7 @@ required_features() {
 # Features are bare names, which Cargo enables on each selected package that has
 # them, since a qualified `moq-uring/_fuzz` is refused under `--package` on macOS.
 lint_target_args() {
-    cargo metadata --locked --format-version 1 --no-deps | jq -r --arg names "$1" --arg all "$packages" '
+    cargo metadata --locked --format-version 1 --no-deps | jq --binary -r --arg names "$1" --arg all "$packages" '
         ($names | split(" ") | map(select(. != ""))) as $want
         | [
             .packages[]
@@ -276,7 +276,7 @@ lint_target_args() {
 # has a library target, else `false`. `cargo clippy --lib` fails on a selection
 # of bin-only crates, such as moq-cli, rather than skipping them.
 has_lib() {
-    cargo metadata --locked --format-version 1 --no-deps | jq -r --arg names "$1" --arg all "$packages" '
+    cargo metadata --locked --format-version 1 --no-deps | jq --binary -r --arg names "$1" --arg all "$packages" '
         ($names | split(" ") | map(select(. != ""))) as $want
         | any(
             .packages[];
@@ -429,7 +429,7 @@ case "$action" in
         # (CI_STRICT), which the merge queue runs, lints every selected crate.
         if [[ "$action" == cross && -z "${CI_STRICT:-}" ]]; then
             if [[ "$packages" == ALL ]]; then
-                packages=$(cargo metadata --locked --format-version 1 --no-deps | jq -r '.packages[] | "--package \(.id)"' | tr '\n' ' ')
+                packages=$(cargo metadata --locked --format-version 1 --no-deps | jq --binary -r '.packages[] | "--package \(.id)"' | tr '\n' ' ')
             fi
             platform=" $(
                 set -e

@@ -7,7 +7,7 @@
 //! a publisher ends its content by finishing its tracks, and goes offline by closing.
 //!
 //! [Info] is the broadcast's static metadata, fixed for its lifetime.
-use crate::{cache, datagram, stats, track};
+use crate::{cache, datagram, origin::Incarnation, stats, track};
 use std::{
 	collections::{HashSet, VecDeque},
 	sync::{
@@ -383,7 +383,7 @@ impl Producer {
 		// Fulfilling a pending request wakes its readers, who may be polled inline and look this
 		// broadcast up again: hold the wakes until the lock drops.
 		let _hold = kio::hold();
-		let (name, info) = (name.into(), info.into().unwrap_or_default());
+		let (name, info) = (name.into(), info.into().unwrap_or_default().authored());
 		let mut state = self.state.lock();
 		// A queued renewal this info would change is answered as its handler would answer it,
 		// ending the readers that hold the old info. Under the lock, so the name passes straight
@@ -496,6 +496,12 @@ impl Producer {
 		self.state.lock().datagram_source = Some(source);
 	}
 
+	/// Simulate a subscriber committing a received track, including its relay metadata.
+	#[cfg(any(all(test, feature = "async"), feature = "_fuzz"))]
+	pub(crate) fn received_track(&self, name: &str, info: track::Info) -> Option<track::Producer> {
+		Some(self.reserve_track(name)?.stage(info).commit())
+	}
+
 	/// Reserve a track by name without finalizing its [`track::Info`], or `None` while a
 	/// live track holds the name.
 	///
@@ -550,7 +556,7 @@ impl Producer {
 		let mut state = self.state.lock();
 		let name = state.unique_name(suffix);
 		// Minted under the same lock, so no live track can hold the name.
-		self.insert_created(state, name.into(), info.into().unwrap_or_default())
+		self.insert_created(state, name.into(), info.into().unwrap_or_default().authored())
 			.expect("a minted name is free")
 	}
 
@@ -587,6 +593,7 @@ impl Producer {
 	pub fn consume(&self) -> Consumer {
 		Consumer {
 			info: self.info.clone(),
+			epoch: None,
 			alive: self.alive.token.consume(),
 			state: self.state.clone(),
 			stats: stats::Scope::default(),
@@ -596,8 +603,8 @@ impl Producer {
 	/// End the broadcast for good, whether or not other clones are still alive.
 	///
 	/// Retracts its announcement and local discovery; a later [`super::origin::Route::announce`] fails
-	/// with [`Error::Closed`]. Tracks already handed out carry on and end with their
-	/// own finish or abort. Every later [`Consumer::track`], and every name reserved or
+	/// with [`Error::Closed`]. Tracks already handed out carry on until their producers
+	/// finish them or drop the last handle. Every later [`Consumer::track`], and every name reserved or
 	/// still queued for a handler, answers [`StreamError::Unroutable`](crate::StreamError::Unroutable): the same answer an
 	/// origin gives for a path nobody publishes. A request a [`Requests`] already took is
 	/// left for that handler to answer.
@@ -1021,6 +1028,7 @@ impl Requests {
 	pub fn consume(&self) -> Consumer {
 		Consumer {
 			info: self.info.clone(),
+			epoch: None,
 			alive: self.alive.token.consume(),
 			state: self.state.clone(),
 			stats: stats::Scope::default(),
@@ -1145,8 +1153,10 @@ impl Requests {
 /// Its close signal means this broadcast object ended, not that the path went
 /// offline: announcements say whether a path is live, and a new publisher may
 /// announce the same path again.
+#[derive(Clone)]
 pub struct Consumer {
 	info: Arc<Info>,
+	epoch: Option<u64>,
 	// Broadcast liveness (read-only): watched for close.
 	alive: kio::Consumer<()>,
 	// Track registry plus request queue; a track handle's requests read the registry and enqueue.
@@ -1155,17 +1165,6 @@ pub struct Consumer {
 	// handoff. Inherited by the tracks subscribed through this handle. Empty (no-op)
 	// for an untagged broadcast.
 	stats: stats::Scope,
-}
-
-impl Clone for Consumer {
-	fn clone(&self) -> Self {
-		Self {
-			info: self.info.clone(),
-			alive: self.alive.clone(),
-			state: self.state.clone(),
-			stats: self.stats.clone(),
-		}
-	}
 }
 
 impl Consumer {
@@ -1192,15 +1191,19 @@ impl Consumer {
 		self
 	}
 
-	/// Stamp the identity of the route this handle was resolved through, overriding
-	/// [`Info::identity`].
-	pub(super) fn with_identity(mut self, identity: Option<crate::Identity>) -> Self {
-		if self.info.identity != identity {
-			let mut info = (*self.info).clone();
-			info.identity = identity;
-			self.info = Arc::new(info);
+	/// Stamp the route that answered this request, overriding [`Info::identity`].
+	pub(super) fn with_incarnation(mut self, Incarnation(identity, epoch): Incarnation) -> Self {
+		if self.info.identity.as_ref() != Some(&identity) {
+			Arc::make_mut(&mut self.info).identity = Some(identity);
 		}
+		self.epoch = Some(epoch);
 		self
+	}
+
+	/// The [route incarnation](crate::origin::RouteInfo::incarnation) at resolution,
+	/// unchanged by later switches. Standalone broadcasts return `None`.
+	pub fn incarnation(&self) -> Option<Incarnation> {
+		Some(Incarnation(self.info.identity.clone()?, self.epoch?))
 	}
 
 	/// The broadcast's metadata, as reached through this handle.
@@ -1504,6 +1507,7 @@ impl WeakConsumer {
 	pub fn consume(&self) -> Consumer {
 		Consumer {
 			info: self.info.clone(),
+			epoch: None,
 			alive: self.alive.consume(),
 			state: self.state.clone(),
 			stats: stats::Scope::default(),

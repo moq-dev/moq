@@ -68,7 +68,25 @@ const room = new Room({ origin: connection.origin, viewers: connection.viewers, 
 
 `Local` publishes through `Publish.Broadcast`, which encodes while enabled: while `camera.enabled` is on, the camera's hd and sd renditions encode even when nobody in the room watches, so a member who arrives late can fetch the last few seconds. While `microphone.enabled` is on, the microphone keeps raw audio and encodes it once someone listens. Turn either off to stop that capture.
 
-hang.live should depend on this package for `Room`, `Local`, `Remote`, and the `hang/*.json` metadata tracks (`Metadata`). `Local` serves metadata on its camera broadcast. To serve metadata on a `Publish.Broadcast` you manage yourself, keep the handle returned by `Metadata.serve`:
+If you render your own media, use `Roster` in place of `Room`. It watches announcements without opening players or subscribing to metadata. Observe `participants` for joins and leaves and each participant's `camera` and `screen` signals for path changes.
+
+```ts
+import { Roster } from "@moq/room";
+import { Effect } from "@moq/signals";
+
+const roster = new Roster({ origin: connection.origin, identity });
+const view = new Effect((effect) => {
+	for (const [id, paths] of effect.get(roster.out.participants)) {
+		console.log(id, effect.get(paths.camera), effect.get(paths.screen));
+	}
+});
+
+// When leaving:
+view.close();
+roster.close();
+```
+
+`Local` serves metadata on its camera broadcast. To serve metadata on a `Publish.Broadcast` you manage yourself, keep the handle returned by `Metadata.serve`:
 
 ```ts
 import { Metadata } from "@moq/room";

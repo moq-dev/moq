@@ -113,19 +113,42 @@ const CAPS_EX_MULTITRACK: u32 = 0x02;
 /// renditions); reconnect and the ModEx timestamp extensions are not supported.
 const SUPPORTED_CAPS_EX: u32 = CAPS_EX_MULTITRACK;
 
-#[derive(Clone, Debug, Default)]
-struct ClientCapabilities {
+#[derive(Clone, Debug)]
+pub(crate) struct Capabilities {
 	multitrack: bool,
 	video: FourCcSupport,
 	audio: FourCcSupport,
 }
 
-impl ClientCapabilities {
-	fn new(caps_ex: u32, video: FourCcSupport, audio: FourCcSupport) -> Self {
+impl Default for Capabilities {
+	fn default() -> Self {
+		Self::new(0, FourCcSupport::default(), FourCcSupport::default())
+	}
+}
+
+impl Capabilities {
+	fn new(caps_ex: u32, mut video: FourCcSupport, mut audio: FourCcSupport) -> Self {
+		let multitrack = caps_ex & CAPS_EX_MULTITRACK != 0;
+		// Single-track players can also receive classic FLV CodecIDs.
+		if !multitrack {
+			video.fourccs.push(*b"avc1");
+			audio.fourccs.extend([*b"mp4a", *b".mp3"]);
+		}
 		Self {
-			multitrack: caps_ex & CAPS_EX_MULTITRACK != 0,
+			multitrack,
 			video,
 			audio,
+		}
+	}
+
+	/// Push sends one rendition per kind. An ingest's explicit list replaces
+	/// the classic defaults for that kind, even when the list is empty.
+	pub(crate) fn ingest(video: Option<FourCcSupport>, audio: Option<FourCcSupport>) -> Self {
+		let classic = Self::default();
+		Self {
+			multitrack: false,
+			video: video.unwrap_or(classic.video),
+			audio: audio.unwrap_or(classic.audio),
 		}
 	}
 
@@ -370,7 +393,7 @@ impl Server {
 										}
 										_ => Conn(Transport::Plain(stream)),
 									};
-									accept_until_request(conn, peer).await
+									accept_until_request(conn, peer, advertised_connect_properties).await
 								})
 								.await;
 								match outcome {
@@ -493,7 +516,9 @@ impl<S: Stream> Request<S> {
 	/// `play`. The handshake must finish in five seconds; wrap the call in
 	/// [`kio::clock::timeout`] to also bound the wait for a publish or play request.
 	pub async fn handshake(stream: S, peer: SocketAddr) -> Result<Option<Self>> {
-		accept_until_request(stream, peer).await.map_err(crate::Error::session)
+		accept_until_request(stream, peer, advertised_connect_properties)
+			.await
+			.map_err(crate::Error::session)
 	}
 
 	/// The RTMP app name (the path component of `rtmp://host/<app>/<key>`).
@@ -996,7 +1021,7 @@ impl<S: Stream> Live<S> {
 						self.ready = Some(Ready::Message(Message::new(MessageKind::Data, data, timestamp.value)));
 					}
 					ServerSessionEvent::PublishStreamFinished { .. } => self.ready = Some(Ready::Unpublished),
-					other => tracing::trace!(%peer, ?other, "ignoring RTMP event"),
+					other => tracing::trace!(%peer, kind = event_kind(&other), "ignoring RTMP event"),
 				},
 				Some(ServerSessionResult::UnhandleableMessageReceived(_)) => {
 					tracing::trace!(%peer, "ignoring unhandleable RTMP message");
@@ -1075,7 +1100,7 @@ pub struct Play<S = Conn> {
 	tc_url: Option<String>,
 	peer: SocketAddr,
 	/// Enhanced-RTMP capabilities advertised by the player in its connect object.
-	capabilities: ClientCapabilities,
+	capabilities: Capabilities,
 }
 
 impl<S: Stream> Play<S> {
@@ -1411,9 +1436,9 @@ impl<'a> Export<'a> {
 ///
 /// A multitrack client receives every enabled rendition, so it must play them all. A
 /// single-track client receives the best enabled rendition of each kind it can play.
-fn play_selection(
+pub(crate) fn play_selection(
 	catalog: &moq_mux::catalog::hang::Catalog,
-	capabilities: &ClientCapabilities,
+	capabilities: &Capabilities,
 ) -> std::result::Result<select::Broadcast, String> {
 	let video_playable = |config: &VideoConfig| plays_video(capabilities, config.codec.kind());
 	let video_refused = if capabilities.multitrack {
@@ -1428,11 +1453,8 @@ fn play_selection(
 		catalog.video.enabled().next().map(|(_, config)| config)
 	};
 	if let Some(config) = video_refused {
-		return Err(match video_fourcc(config.codec.kind(), capabilities.multitrack) {
-			Some(fourcc) => format!(
-				"client did not advertise required RTMP FourCC {}",
-				fourcc_label(&fourcc)
-			),
+		return Err(match video_fourcc(config.codec.kind()) {
+			Some(fourcc) => format!("peer did not advertise required RTMP FourCC {}", fourcc_label(&fourcc)),
 			None => format!("RTMP can't carry video codec {}", config.codec),
 		});
 	}
@@ -1450,11 +1472,8 @@ fn play_selection(
 		catalog.audio.enabled().next().map(|(_, config)| config)
 	};
 	if let Some(config) = audio_refused {
-		return Err(match audio_fourcc(&config.codec, capabilities.multitrack) {
-			Some(fourcc) => format!(
-				"client did not advertise required RTMP FourCC {}",
-				fourcc_label(&fourcc)
-			),
+		return Err(match audio_fourcc(&config.codec) {
+			Some(fourcc) => format!("peer did not advertise required RTMP FourCC {}", fourcc_label(&fourcc)),
 			None => format!("RTMP can't carry audio codec {}", config.codec),
 		});
 	}
@@ -1492,18 +1511,11 @@ fn play_selection(
 }
 
 /// Whether a client with `capabilities` can play `codec` over FLV.
-fn plays_audio(capabilities: &ClientCapabilities, codec: &AudioCodec) -> bool {
-	match audio_fourcc(codec, capabilities.multitrack) {
-		Some(fourcc) => capabilities.supports_audio(&fourcc),
-		// Every client plays AAC and MP3 by their legacy CodecIDs; nothing else goes without a FourCC.
-		None => matches!(codec, AudioCodec::AAC(_) | AudioCodec::Mp3),
-	}
+fn plays_audio(capabilities: &Capabilities, codec: &AudioCodec) -> bool {
+	audio_fourcc(codec).is_some_and(|fourcc| capabilities.supports_audio(&fourcc))
 }
 
-/// Codec families this client can play.
-///
-/// AAC and MP3 need no FourCC on a single-track client.
-fn playable_audio_kinds(capabilities: &ClientCapabilities) -> Vec<AudioCodecKind> {
+fn playable_audio_kinds(capabilities: &Capabilities) -> Vec<AudioCodecKind> {
 	let samples = [
 		AudioCodec::AAC(hang::catalog::AAC { profile: 2 }),
 		AudioCodec::Mp3,
@@ -1524,18 +1536,13 @@ fn playable_audio_kinds(capabilities: &ClientCapabilities) -> Vec<AudioCodecKind
 }
 
 /// Whether a client with `capabilities` can play `kind` over FLV.
-fn plays_video(capabilities: &ClientCapabilities, kind: VideoCodecKind) -> bool {
-	match video_fourcc(kind, capabilities.multitrack) {
-		Some(fourcc) => capabilities.supports_video(&fourcc),
-		// Every client plays H.264 by its legacy CodecID; nothing else goes without a FourCC.
-		None => kind == VideoCodecKind::H264,
-	}
+fn plays_video(capabilities: &Capabilities, kind: VideoCodecKind) -> bool {
+	video_fourcc(kind).is_some_and(|fourcc| capabilities.supports_video(&fourcc))
 }
 
-/// The enhanced-RTMP FourCC a client must advertise to play `kind`, if any.
-fn video_fourcc(kind: VideoCodecKind, multitrack: bool) -> Option<[u8; 4]> {
+fn video_fourcc(kind: VideoCodecKind) -> Option<[u8; 4]> {
 	match kind {
-		VideoCodecKind::H264 if multitrack => Some(*b"avc1"),
+		VideoCodecKind::H264 => Some(*b"avc1"),
 		VideoCodecKind::H265 => Some(*b"hvc1"),
 		VideoCodecKind::AV1 => Some(*b"av01"),
 		VideoCodecKind::VP9 => Some(*b"vp09"),
@@ -1543,14 +1550,14 @@ fn video_fourcc(kind: VideoCodecKind, multitrack: bool) -> Option<[u8; 4]> {
 	}
 }
 
-fn audio_fourcc(codec: &AudioCodec, multitrack: bool) -> Option<[u8; 4]> {
+fn audio_fourcc(codec: &AudioCodec) -> Option<[u8; 4]> {
 	match codec {
-		AudioCodec::AAC(_) if multitrack => Some(*b"mp4a"),
-		AudioCodec::Mp3 if multitrack => Some(*b".mp3"),
+		AudioCodec::AAC(_) => Some(*b"mp4a"),
+		AudioCodec::Mp3 => Some(*b".mp3"),
 		AudioCodec::Opus => Some(*b"Opus"),
 		AudioCodec::Ac3 => Some(*b"ac-3"),
 		AudioCodec::Ec3 => Some(*b"ec-3"),
-		AudioCodec::AAC(_) | AudioCodec::Mp3 | AudioCodec::Flac | AudioCodec::Mp2 | AudioCodec::Unknown(_) => None,
+		AudioCodec::Flac | AudioCodec::Mp2 | AudioCodec::Unknown(_) => None,
 		_ => None,
 	}
 }
@@ -1568,9 +1575,31 @@ fn trim_app(mut app: String) -> String {
 	app
 }
 
+// Event fields can contain credentials and media. Only log static variant names.
+fn event_kind(event: &ServerSessionEvent) -> &'static str {
+	match event {
+		ServerSessionEvent::ConnectionRequested { .. } => "ConnectionRequested",
+		ServerSessionEvent::PublishStreamRequested { .. } => "PublishStreamRequested",
+		ServerSessionEvent::PublishStreamFinished { .. } => "PublishStreamFinished",
+		ServerSessionEvent::DataReceived { .. } => "DataReceived",
+		ServerSessionEvent::AudioDataReceived { .. } => "AudioDataReceived",
+		ServerSessionEvent::VideoDataReceived { .. } => "VideoDataReceived",
+		ServerSessionEvent::UnhandleableAmf0Command { .. } => "UnhandleableAmf0Command",
+		ServerSessionEvent::UnhandleableAmf0Data { .. } => "UnhandleableAmf0Data",
+		ServerSessionEvent::PlayStreamRequested { .. } => "PlayStreamRequested",
+		ServerSessionEvent::PlayStreamFinished { .. } => "PlayStreamFinished",
+		ServerSessionEvent::AcknowledgementReceived { .. } => "AcknowledgementReceived",
+		ServerSessionEvent::PingResponseReceived { .. } => "PingResponseReceived",
+	}
+}
+
 /// Run one connection's handshake and connect exchange, returning a [`Request`]
 /// once the client issues `publish` or `play` (or `None` if it disconnects first).
-async fn accept_until_request<S: Stream>(mut stream: S, peer: SocketAddr) -> anyhow::Result<Option<Request<S>>> {
+async fn accept_until_request<S: Stream>(
+	mut stream: S,
+	peer: SocketAddr,
+	properties: impl Fn() -> HashMap<String, Amf0Value>,
+) -> anyhow::Result<Option<Request<S>>> {
 	let remaining = kio::clock::timeout(HANDSHAKE_TIMEOUT, run_handshake(&mut stream, peer))
 		.await
 		.map_err(|_| anyhow::anyhow!("RTMP handshake timed out"))??;
@@ -1587,7 +1616,7 @@ async fn accept_until_request<S: Stream>(mut stream: S, peer: SocketAddr) -> any
 		work.extend(results);
 	}
 
-	let mut client_capabilities = ClientCapabilities::default();
+	let mut client_capabilities = Capabilities::default();
 	let mut tc_url = None;
 
 	let mut buffer = [0u8; READ_BUFFER];
@@ -1606,7 +1635,9 @@ async fn accept_until_request<S: Stream>(mut stream: S, peer: SocketAddr) -> any
 						video_fourccs,
 						audio_fourccs,
 					} => {
-						client_capabilities = ClientCapabilities::new(caps_ex, video_fourccs, audio_fourccs);
+						let client_video_fourccs = video_fourccs.fourccs.len();
+						let client_audio_fourccs = audio_fourccs.fourccs.len();
+						client_capabilities = Capabilities::new(caps_ex, video_fourccs, audio_fourccs);
 						tc_url = dialed;
 						let tc_url_host = tc_url
 							.as_deref()
@@ -1620,14 +1651,14 @@ async fn accept_until_request<S: Stream>(mut stream: S, peer: SocketAddr) -> any
 							tc_url_host = ?tc_url_host,
 							caps_ex,
 							client_multitrack = client_capabilities.multitrack,
-							client_video_fourccs = client_capabilities.video.fourccs.len(),
-							client_audio_fourccs = client_capabilities.audio.fourccs.len(),
+							client_video_fourccs,
+							client_audio_fourccs,
 							"rtmp connect"
 						);
 						// Advertise the enhanced-RTMP codecs we ingest, and our capsEx, in
 						// the connect _result.
 						session
-							.set_connect_response_properties(advertised_connect_properties())
+							.set_connect_response_properties(properties())
 							.map_err(|e| anyhow::anyhow!("rtmp connect properties: {e:?}"))?;
 						let results = session
 							.accept()
@@ -1663,7 +1694,9 @@ async fn accept_until_request<S: Stream>(mut stream: S, peer: SocketAddr) -> any
 							capabilities: client_capabilities.clone(),
 						})));
 					}
-					other => tracing::trace!(%peer, ?other, "ignoring RTMP event before publish/play"),
+					other => {
+						tracing::trace!(%peer, kind = event_kind(&other), "ignoring RTMP event before publish/play")
+					}
 				},
 				ServerSessionResult::UnhandleableMessageReceived(_) => {
 					tracing::trace!(%peer, "ignoring unhandleable RTMP message");
@@ -1755,7 +1788,7 @@ async fn pump<S: Stream, R: Stream>(
 						None
 					}
 					other => {
-						tracing::trace!(%peer, ?other, "ignoring RTMP event");
+						tracing::trace!(%peer, kind = event_kind(&other), "ignoring RTMP event");
 						None
 					}
 				},
@@ -1899,7 +1932,7 @@ async fn flush_play_work<W: AsyncWrite + Unpin>(
 				return Ok(true);
 			}
 			ServerSessionResult::RaisedEvent(other) => {
-				tracing::trace!(%peer, ?other, "ignoring RTMP event during play")
+				tracing::trace!(%peer, kind = event_kind(&other), "ignoring RTMP event during play")
 			}
 			ServerSessionResult::UnhandleableMessageReceived(_) => {}
 		}
@@ -2124,6 +2157,7 @@ mod tests {
 	use super::*;
 
 	mod identity;
+	mod push;
 
 	#[tokio::test(start_paused = true)]
 	async fn a_silent_peer_cannot_hold_a_handshake() {
@@ -2499,11 +2533,11 @@ mod tests {
 			.unwrap();
 	}
 
-	/// Encoders carry tokens in `app` and `tcUrl` (OBS's Server field takes a full URL), so no
-	/// log event may repeat either, whether in the query, the path, or the userinfo.
+	/// Encoders carry tokens in `app`, `tcUrl`, and the stream key, so no
+	/// log event may repeat them, whether in the query, the path, or the userinfo.
 	#[tokio::test(start_paused = true)]
 	#[tracing_test::traced_test]
-	async fn connect_logs_leak_no_credentials() {
+	async fn connect_and_ignored_event_logs_leak_no_credentials() {
 		const SECRET: &str = "s3cr3t-tok3n";
 
 		let (client, server) = tokio::io::duplex(64 * 1024);
@@ -2530,9 +2564,16 @@ mod tests {
 						ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => work
 							.push_back(
 								session
-									.request_publishing("cam0".to_string(), PublishMode::Live)
+									.request_publishing(format!("private-camera?jwt={SECRET}"), PublishMode::Live)
 									.unwrap(),
 							),
+						ClientSessionResult::RaisedEvent(ClientSessionEvent::PublishRequestAccepted) => {
+							stream
+								.write_all(&session.stop_publishing().unwrap().bytes)
+								.await
+								.unwrap();
+							return;
+						}
 						_ => {}
 					}
 				}
@@ -2547,13 +2588,24 @@ mod tests {
 			let Some(Request::Publish(publish)) = Request::handshake(server, peer).await.unwrap() else {
 				panic!("expected a publish request");
 			};
-			drop(publish.open().await.unwrap());
+			let mut published = publish.open().await.unwrap();
+			let State::Live(live) = &mut published.state else {
+				panic!("expected a live publish");
+			};
+			// Route the client's key-bearing teardown through the playback loop, where it is ignored.
+			let mut bytes = Vec::new();
+			live.stream.read_to_end(&mut bytes).await.unwrap();
+			live.work.extend(live.session.handle_input(&bytes).unwrap());
+			flush_play_work(&mut live.work, &mut live.stream, peer).await.unwrap();
 		};
 		tokio::join!(client, server);
 
 		assert!(logs_contain("rtmp connect"), "the connect event never logged");
 		assert!(logs_contain("rtmp publish opened"), "the publish event never logged");
 		assert!(logs_contain("ingest.test"), "the dialed host should still be logged");
+		assert!(logs_contain("ignoring RTMP event during play"));
+		assert!(logs_contain("PublishStreamFinished"));
+		assert!(!logs_contain("private-camera"));
 		assert!(!logs_contain(SECRET), "a credential reached the logs");
 	}
 
@@ -3320,25 +3372,25 @@ mod tests {
 		);
 		catalog.video.renditions.insert("c".to_string(), rendition(h264, 720));
 
-		fn best(catalog: &moq_mux::catalog::hang::Catalog, capabilities: &ClientCapabilities) -> Option<String> {
+		fn best(catalog: &moq_mux::catalog::hang::Catalog, capabilities: &Capabilities) -> Option<String> {
 			let select = play_selection(catalog, capabilities).unwrap();
 			let mut catalog = catalog.clone();
 			select.retain(&mut catalog);
 			catalog.video.ranked().next().map(|(name, _)| name.clone())
 		}
 
-		let legacy = ClientCapabilities::default();
+		let legacy = Capabilities::default();
 		assert_eq!(best(&catalog, &legacy).as_deref(), Some("c"));
 
 		let hevc = FourCcSupport {
 			any: false,
 			fourccs: vec![*b"hvc1"],
 		};
-		let enhanced = ClientCapabilities::new(0, hevc.clone(), FourCcSupport::default());
+		let enhanced = Capabilities::new(0, hevc.clone(), FourCcSupport::default());
 		assert_eq!(best(&catalog, &enhanced).as_deref(), Some("b"));
 
 		// Multitrack carries every rendition, so one the client can't decode refuses the play.
-		let multitrack = ClientCapabilities::new(CAPS_EX_MULTITRACK, hevc.clone(), FourCcSupport::default());
+		let multitrack = Capabilities::new(CAPS_EX_MULTITRACK, hevc.clone(), FourCcSupport::default());
 		assert!(play_selection(&catalog, &multitrack).is_err());
 
 		// A disabled rendition is never selected, so a single-track client gets the best enabled
@@ -3349,7 +3401,7 @@ mod tests {
 			any: false,
 			fourccs: vec![*b"avc1"],
 		};
-		let h264_only = ClientCapabilities::new(CAPS_EX_MULTITRACK, avc, FourCcSupport::default());
+		let h264_only = Capabilities::new(CAPS_EX_MULTITRACK, avc, FourCcSupport::default());
 		assert!(
 			play_selection(&catalog, &h264_only).is_err(),
 			"b is enabled and is H.265"
@@ -3390,7 +3442,7 @@ mod tests {
 			audio(AudioCodec::AAC(hang::catalog::AAC { profile: 2 }), 64_000),
 		);
 
-		let legacy = ClientCapabilities::default();
+		let legacy = Capabilities::default();
 		let select = play_selection(&catalog, &legacy).expect("aac is playable");
 		let mut kept = catalog.clone();
 		select.retain(&mut kept);
@@ -3431,7 +3483,7 @@ mod tests {
 			any: false,
 			fourccs: vec![*b"ac-3"],
 		};
-		let select = play_selection(&ac3, &ClientCapabilities::new(0, FourCcSupport::default(), support)).unwrap();
+		let select = play_selection(&ac3, &Capabilities::new(0, FourCcSupport::default(), support)).unwrap();
 		let mut kept = ac3.clone();
 		select.retain(&mut kept);
 		assert_eq!(
@@ -3440,7 +3492,7 @@ mod tests {
 		);
 
 		// Multitrack still requires every rendition.
-		let multitrack = ClientCapabilities::new(
+		let multitrack = Capabilities::new(
 			CAPS_EX_MULTITRACK,
 			FourCcSupport::default(),
 			FourCcSupport {
@@ -3467,37 +3519,19 @@ mod tests {
 			any: false,
 			fourccs: vec![*b"vp09"],
 		};
-		assert!(
-			play_selection(
-				&catalog,
-				&ClientCapabilities::new(0, video_support, FourCcSupport::default())
-			)
-			.is_ok()
-		);
+		assert!(play_selection(&catalog, &Capabilities::new(0, video_support, FourCcSupport::default())).is_ok());
 
 		let audio_support = FourCcSupport {
 			any: false,
 			fourccs: vec![*b"vp09"],
 		};
-		assert!(
-			play_selection(
-				&catalog,
-				&ClientCapabilities::new(0, FourCcSupport::default(), audio_support)
-			)
-			.is_err()
-		);
+		assert!(play_selection(&catalog, &Capabilities::new(0, FourCcSupport::default(), audio_support)).is_err());
 
 		let wildcard = FourCcSupport {
 			any: true,
 			fourccs: Vec::new(),
 		};
-		assert!(
-			play_selection(
-				&catalog,
-				&ClientCapabilities::new(0, wildcard, FourCcSupport::default())
-			)
-			.is_ok()
-		);
+		assert!(play_selection(&catalog, &Capabilities::new(0, wildcard, FourCcSupport::default())).is_ok());
 	}
 
 	/// End-to-end multitrack egress: publish a broadcast carrying two H.264

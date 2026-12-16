@@ -63,6 +63,15 @@ pub(crate) async fn dial(client: &Client, url: Url, source: moq_mux::Source) -> 
 		return Err(Error::HttpStatus(res.status().as_u16()));
 	}
 
+	// A redirect can move the session. Only delete resources on the answering origin.
+	let resource = res
+		.headers()
+		.get(reqwest::header::LOCATION)
+		.and_then(|value| value.to_str().ok())
+		.filter(|value| !value.trim().is_empty() && !value.trim_start().starts_with('#'))
+		.and_then(|location| res.url().join(location).ok())
+		.filter(|resource| resource.scheme() == res.url().scheme() && resource.origin() == res.url().origin());
+
 	let body = res.text().await.map_err(crate::Error::http)?;
 	let answer = SdpAnswer::from_sdp_string(&body).map_err(|err| Error::InvalidSdp(err.to_string()))?;
 
@@ -74,5 +83,35 @@ pub(crate) async fn dial(client: &Client, url: Url, source: moq_mux::Source) -> 
 	for mid in mids {
 		session.open_media(mid)?;
 	}
-	session::end("whip client", session.run().await)
+	session::end("whip client", session.run().await)?;
+
+	// Some servers rely solely on the DTLS close_notify sent by the session.
+	let Some(mut resource) = resource else {
+		return Ok(());
+	};
+	if resource.origin() == url.origin() {
+		if resource.query().is_none() {
+			resource.set_query(url.query());
+		}
+		// reqwest extracts URL userinfo into Authorization before sending the POST.
+		if resource.username().is_empty() && resource.password().is_none() {
+			resource.set_username(url.username()).expect("HTTP URL has a host");
+			resource.set_password(url.password()).expect("HTTP URL has a host");
+		}
+	}
+
+	// Do not follow a redirect that could replay the DELETE against another origin.
+	let res = reqwest::Client::builder()
+		.redirect(reqwest::redirect::Policy::none())
+		.build()
+		.map_err(Error::http)?
+		.delete(resource)
+		.send()
+		.await
+		.map_err(Error::http)?;
+	// The peer may already have released the resource on close_notify.
+	if !res.status().is_success() && res.status() != reqwest::StatusCode::NOT_FOUND {
+		return Err(Error::HttpStatus(res.status().as_u16()));
+	}
+	Ok(())
 }

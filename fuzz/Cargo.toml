@@ -1,4 +1,4 @@
-# The libFuzzer harness for every crate. `just rs fuzz <target>` drives it, and nightly.yml
+# The libFuzzer harness for every crate. `just rs fuzz <target>` drives it, and suite-weekly.yml
 # runs every target.
 #
 # Its own workspace, outside the root one: libFuzzer needs a nightly toolchain and sanitizer
@@ -9,7 +9,7 @@
 # One package, so every target shares one feature-unified build of the instrumented crates.
 # Each target is a shim in `fuzz_targets/<crate>/` calling a body in that crate's `fuzz`
 # module, where the crate's own tests replay the regressions committed under
-# `rs/<crate>/fuzz/`. Its corpus and seeds are kept there too. The `sock_cmsg` and
+# `rs/<crate>/fuzz/regressions/`. The `sock_cmsg` and
 # `uring_cmsg` bodies exist only on Linux, so other hosts build one target at a time.
 #
 # Cargo's default release profile is deliberate: the root's fat LTO drops the

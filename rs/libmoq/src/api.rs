@@ -926,13 +926,13 @@ pub struct moq_delay {
 	/// How far a non-latest group may fall behind the live edge before it is skipped, in
 	/// microseconds. Zero skips immediately. Enforced by the publisher's cache and by any
 	/// local buffering. It bounds only ranges with no start: a range with a start is history,
-	/// delivered in full and bounded only by the publisher's max age. It bounds lateness, never
-	/// the start.
+	/// delivered in full and bounded only by the publisher's max age. For `MOQ_DECODE_START_OLDEST`, it also sets
+	/// how far back decoding starts, plus any audio warmup.
 	/// Ignored when `max_unlimited` is set.
 	pub max_us: u64,
 	/// No subscriber max: wait on a stalled group as long as the publisher's max age allows.
 	pub max_unlimited: bool,
-	/// Whether `min_us` is stated. When false, a consumer starts its minimum as zero, so a range
+	/// Whether `min_us` is stated. When false, a raw track consumer uses zero, so a range
 	/// with no start joins at the latest group; give a range a time start to reach back.
 	pub min_stated: bool,
 }
@@ -2917,8 +2917,8 @@ pub extern "C" fn moq_origin_follow_cancel(task: u32) -> i32 {
 	})
 }
 
-/// Request a broadcast from an origin by path, resolving one publisher identity as soon as it
-/// can be served.
+/// Request a broadcast from an origin by path, resolving one publisher identity.
+/// Unless pinned, the request waits for covering sessions' initial announcements.
 ///
 /// Owns discovery of the path and retries route churn while resolving one publisher identity.
 /// It fails as unroutable once discovery has synced without a covering route, including a

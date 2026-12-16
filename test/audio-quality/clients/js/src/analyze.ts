@@ -83,14 +83,17 @@ function slope(xs: number[], ys: number[]): number | null {
 /** How far before a disturbance audio's resting point is read from. */
 const REST_MS = 5000;
 
+/** Half a 10 ms stretch hop: inside this lag the player already holds on the shared clock. */
+const HALF_HOP_MS = 5;
+
 /** One codec frame of a row, the tolerance for audio being back where it rested. */
 const frameMs = (row: Row): Ms => (row.codec === "aac" ? (1024 / row.rate) * 1000 : BUCKET_MS);
 
 /**
  * The longest time audio took to return after a disturbance, in ms, or null when it never had a
  * resting point to leave. Audio rests at the median lag of the {@link REST_MS} before each sample,
- * leaving out earlier disturbances; one starts at the first sample stalled or more than `frame` off
- * that rest, either way, and ends at the next sample back within `frame` of it. One still open at
+ * leaving out earlier disturbances. A stall or excursion beyond both a frame from rest and half a
+ * hop from the clock ends when playing within either tolerance. One still open at
  * the end lasts to the last sample, so a later one, always shorter, cannot raise the longest. Samples
  * before `from` only set the rest, so where audio settled during a tune-in is its rest at `from`.
  */
@@ -113,7 +116,9 @@ export function recovery(
 		const rest = median(before);
 		if (rest === undefined) continue;
 		longest ??= 0;
-		const back = (s: Point) => !s.stalled && s.lag !== undefined && Math.abs(s.lag - rest) <= frame;
+		// After a reference change audio can settle on the clock and never revisit its former lag.
+		const back = (s: Point) =>
+			!s.stalled && s.lag !== undefined && (Math.abs(s.lag - rest) <= frame || Math.abs(s.lag) <= HALF_HOP_MS);
 		if (back(onset) || (onset.lag === undefined && !onset.stalled)) continue;
 		let end = samples.findIndex((s, j) => j > i && back(s));
 		if (end < 0) end = samples.length - 1;
@@ -245,8 +250,6 @@ export function analyze(input: Input): Summary {
 		const lag = lagOf(s);
 		return lag === undefined ? [] : [lag];
 	});
-	// Measured against where audio rested before each disturbance, not zero: a player may settle a
-	// little either side of the clock, and how far is `av_lag_ms_p50`'s to grade.
 	// The warmup's last `REST_MS` sets where audio rests going into the window, so a disturbance at its
 	// start is measured too.
 	const recover = recovery(
@@ -370,7 +373,7 @@ export function analyze(input: Input): Summary {
 	];
 
 	return {
-		version: 1,
+		version: 2,
 		row,
 		windowMs: round(t1 - t0) ?? 0,
 		warmupMs,

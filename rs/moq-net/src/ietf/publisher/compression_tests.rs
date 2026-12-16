@@ -517,6 +517,62 @@ async fn a_local_timed_group_takes_timestamp_ids_on_every_draft() {
 	}
 }
 
+/// A local suffix starts on a tie. Only frame 0 reveals that the requested object
+/// at ID 6 is the second frame at 5 ms.
+#[kio::test]
+async fn a_timed_suffix_fetches_the_head_on_every_draft() {
+	use crate::lite::test_transport::{Log, SinkSession};
+
+	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
+		let info = track::Info::timed().with_timescale(Timescale::MILLI);
+		let track = track::Producer::new(Arc::new(crate::broadcast::Info::default()), "video", info.clone());
+		let requests = track.requests();
+		let mut subscriber = track.subscribe(None);
+		let mut tail = track.create_empty(group::Info { start: 0 }).unwrap();
+		tail.start_at(1).unwrap();
+		let time = Timestamp::from_millis(5).unwrap();
+		tail.write_frame(Frame::new(time, b"b".as_slice())).unwrap();
+		tail.finish().unwrap();
+
+		let log = Log::default();
+		let group = subscriber.recv_group().await.unwrap().unwrap();
+		assert_eq!(group.first_frame(), 1);
+		let mut track_serve = TrackServe::new(
+			crate::driver::Transport::new(SinkSession::new(log.clone())),
+			subscriber,
+			RequestId(1),
+			version,
+			ServeRange::default(),
+		);
+		let mut serve = track_serve.serve_group(
+			group,
+			GroupSlice {
+				skip: 6,
+				until: Some(7),
+			},
+		);
+		let waiter = kio::Waiter::noop();
+		assert!(serve.poll_serve(&waiter).is_pending(), "{version}");
+		let fill = requests.requested_fill_group().await.unwrap();
+		assert_eq!((fill.key(), fill.frame_start()), (0, 0));
+		let mut whole = fill.accept(info).unwrap().unwrap();
+		for payload in [b"a", b"b"] {
+			whole.write_frame(Frame::new(time, payload.as_slice())).unwrap();
+		}
+		whole.finish().unwrap();
+		kio::wait(|waiter| serve.poll_serve(waiter)).await.unwrap();
+
+		let written = log.writes.lock().unwrap();
+		let mut r = crate::coding::Decoder::new(&written, version.into());
+		let header = ietf::GroupHeader::decode(&mut r, version).unwrap();
+		assert!(header.flags.has_extensions);
+		assert_eq!(r.varint().unwrap(), 6, "{version}");
+		assert!(!r.bytes().unwrap().is_empty(), "{version}: TIMESTAMP_TIE");
+		assert_eq!(r.bytes().unwrap(), b"b");
+		assert!(r.is_empty());
+	}
+}
+
 /// Pool pressure sheds the frames an open timed stream already read, after which the copy
 /// only estimates its last moq-timestamp Object ID from its latest timestamp. With a tied
 /// trailing frame that estimate is the last data ID itself, so END_OF_GROUP takes the stream's

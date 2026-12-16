@@ -16,8 +16,8 @@ mod cache_pins;
 mod cluster_close;
 #[cfg(feature = "test-support")]
 mod cluster_drain;
-mod cluster_fresh_port;
 mod cluster_idle;
+mod cluster_one_socket;
 #[cfg(feature = "test-support")]
 mod cluster_two_sessions;
 #[cfg(feature = "test-support")]
@@ -52,7 +52,6 @@ mod runtime_workers;
 mod session_revalidate;
 mod shutdown_signal;
 mod smoke;
-#[cfg(feature = "test-support")]
 mod stack;
 #[cfg(feature = "test-support")]
 mod stalled_reader;
@@ -129,7 +128,7 @@ fn signed_client(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathB
 
 	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("client keypair");
 	let mut params = rcgen::CertificateParams::new(vec!["client.localhost".to_string()]).expect("client params");
-	params.serial_number = Some(1u64.into());
+	params.serial_number = Some(0xabcdu64.into());
 	params.use_authority_key_identifier_extension = true;
 	params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
 	let cert = params.signed_by(&key, &ca).expect("signed client cert");

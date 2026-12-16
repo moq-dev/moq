@@ -1,3 +1,4 @@
+import { Duration, type Instant, now } from "@moq/clock";
 import { TransportCode, TransportError } from "./error.ts";
 import { MAX_STREAMS } from "./frame.ts";
 import { VarInt } from "./varint.ts";
@@ -19,6 +20,32 @@ export function replenishWindow(consumed: bigint, currentMax: bigint, window: bi
 	return null;
 }
 
+/** Connection-wide MAX_DATA waits, shared by all sending streams. */
+export class SendCreditStats {
+	#count = 0;
+	#total = Duration.ZERO;
+	#since?: Instant;
+
+	start(): void {
+		if (this.#since) return;
+		this.#since = now();
+		this.#count++;
+	}
+
+	end(): void {
+		if (!this.#since) return;
+		this.#total = this.#total.add(now().since(this.#since));
+		this.#since = undefined;
+	}
+
+	snapshot(): { creditStalls?: number; creditStalled?: Duration } {
+		return {
+			creditStalls: this.#count,
+			creditStalled: this.#since ? this.#total.add(now().since(this.#since)) : this.#total,
+		};
+	}
+}
+
 /** Credit the peer grants us to send, as MAX_DATA, MAX_STREAM_DATA, or MAX_STREAMS.
  *
  * Callers can synchronously try to claim credit, or await until credit becomes
@@ -32,7 +59,10 @@ export class Credit {
 	// A Set, so an aborted claim unlinks itself in O(1).
 	#waiters = new Set<{ resolve: () => void; reject: (err: Error) => void }>();
 
-	constructor(max: bigint) {
+	readonly #stats?: SendCreditStats;
+
+	constructor(max: bigint, stats?: SendCreditStats) {
+		this.#stats = stats;
 		this.#used = 0n;
 		this.#max = max;
 	}
@@ -92,10 +122,12 @@ export class Credit {
 			};
 			const abort = () => {
 				this.#waiters.delete(waiter);
+				if (!this.#waiters.size) this.#stats?.end();
 				reject(signal?.reason);
 			};
 			signal?.addEventListener("abort", abort, { once: true });
 			this.#waiters.add(waiter);
+			this.#stats?.start();
 		});
 	}
 
@@ -112,6 +144,7 @@ export class Credit {
 	 *  `reason` (if provided) becomes the rejection error; the first reason wins. */
 	close(reason?: Error): void {
 		this.#closed ??= reason ?? new Error("closed");
+		this.#stats?.end();
 		const waiters = this.#waiters;
 		this.#waiters = new Set();
 		for (const { reject } of waiters) reject(this.#closed);
@@ -124,6 +157,7 @@ export class Credit {
 	}
 
 	#wake(): void {
+		this.#stats?.end();
 		const waiters = this.#waiters;
 		this.#waiters = new Set();
 		for (const { resolve } of waiters) resolve();

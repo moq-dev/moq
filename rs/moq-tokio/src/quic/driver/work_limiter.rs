@@ -59,7 +59,12 @@ impl WorkLimiter {
 	/// Requires that previous work was tracked using `record_work`.
 	pub(crate) fn allow_work(&mut self, now: impl Fn() -> Instant) -> bool {
 		match self.mode {
-			Mode::Measure => (now() - self.start_time.unwrap()) < self.desired_cycle_time,
+			// A manual or simulated clock may stand still for the whole poll.
+			// Apply the same one-nanosecond floor as the historic estimate.
+			Mode::Measure => {
+				(self.completed as u128) < self.desired_cycle_time.as_nanos()
+					&& (now() - self.start_time.unwrap()) < self.desired_cycle_time
+			}
 			Mode::HistoricData => self.completed < self.allowed,
 		}
 	}

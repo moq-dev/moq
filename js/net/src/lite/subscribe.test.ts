@@ -456,6 +456,23 @@ test("a lite-07 range may end partway through a group, stopping it there", async
 	expect(positionFrames([empty, { start: { absolute: 9n, frame: 3 } }])).toEqual(new Map([[9n, 3]]));
 });
 
+test("lite-07 keeps empty ranges ending at Position(0, 0) on subscriptions and edits", async () => {
+	const version = Version.DRAFT_07;
+	const end = { absolute: 0n, frame: 0 };
+	for (const range of [{ end }, { start: end, end }]) {
+		const props = { priority: 0, ranges: [range] };
+		const sub = new Subscribe({ ...props, id: 0n, broadcast: Path.from("room"), track: "video" });
+		const read = async (msg: Subscribe | SubscribeUpdate) =>
+			new Reader(undefined, await encodeMessage(version, msg), version);
+		const initial = await Subscribe.decode(await read(sub), version);
+		const edit = await SubscribeUpdate.decode(await read(new SubscribeUpdate(props)), version);
+		for (const span of [initial, spanOf(version, edit.ranges ?? [])]) {
+			expect(span.ranges).toEqual([range]);
+			expect(requestedRanges(span)).toEqual([{ start: 1n, end: 0n }]);
+		}
+	}
+});
+
 test("lite-07 sends an absolute anchor as a Position at frame 0", async () => {
 	const update = new SubscribeUpdate({
 		priority: 0,
@@ -877,10 +894,11 @@ test("max delay is carried only before lite-07", async () => {
 		(await encodeMessage(version, new SubscribeUpdate({ priority: 0, maxDelay, ranges: [] }))).slice(3);
 	expect(await field(Version.DRAFT_07, 250)).toEqual(await field(Version.DRAFT_07, null));
 
-	for (const version of [Version.DRAFT_01, Version.DRAFT_03, Version.DRAFT_06, Version.DRAFT_07]) {
+	for (const version of [Version.DRAFT_01, Version.DRAFT_02, Version.DRAFT_03, Version.DRAFT_06, Version.DRAFT_07]) {
 		for (const maxDelay of [null, 0, 250, Number.MAX_SAFE_INTEGER - 1]) {
 			const expected = {
 				[Version.DRAFT_01]: null,
+				[Version.DRAFT_02]: null,
 				[Version.DRAFT_03]: maxDelay,
 				[Version.DRAFT_06]: maxDelay,
 				[Version.DRAFT_07]: null,
@@ -890,7 +908,12 @@ test("max delay is carried only before lite-07", async () => {
 			expect((await Subscribe.decode(new Reader(undefined, subscribe, version), version)).maxDelay).toBe(
 				expected,
 			);
-			const update = await encodeMessage(version, new SubscribeUpdate({ priority: 3, maxDelay, ranges: [] }));
+			const message = new SubscribeUpdate({ priority: 3, maxDelay, ranges: [] });
+			if (version === Version.DRAFT_01 || version === Version.DRAFT_02) {
+				await expect(encodeMessage(version, message)).rejects.toThrow();
+				continue;
+			}
+			const update = await encodeMessage(version, message);
 			expect((await SubscribeUpdate.decode(new Reader(undefined, update, version), version)).maxDelay).toBe(
 				expected,
 			);

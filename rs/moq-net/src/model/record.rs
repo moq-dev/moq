@@ -193,6 +193,9 @@ pub(super) struct Standing<'a> {
 	/// while a live join waits or a start is still being looked up, when no gap can be known
 	/// to lie outside them.
 	pub ranges: Option<std::borrow::Cow<'a, Cover>>,
+	/// Whether the reader reports what it gives up to its wire, as a drop poll does: a run
+	/// given up beside the record is then settled only once reported, never by a debt.
+	pub reports: bool,
 }
 
 /// One past the declared skip run holding `key`, if `key` was declared skipped.
@@ -416,7 +419,8 @@ impl Record {
 			return Vec::new();
 		};
 		let gaps = self.walk(reader, beside, u64::MAX, false).gaps;
-		let excess = gaps.len().saturating_sub(ranges.runs(0).count());
+		// Once each gap has a run to pay for it, the remaining runs cannot change the decision.
+		let excess = gaps.len().saturating_sub(ranges.runs(0).take(gaps.len()).count());
 		match excess {
 			0 => Vec::new(),
 			excess => {
@@ -488,9 +492,9 @@ impl Record {
 
 	/// Raise the floor over the final prefix: each run from it up to the lowest one that is
 	/// not final. Final are the groups handed out, every report, and this reader's own
-	/// verdicts: its stale skips and what `beside` gave up, which a wider budget would offer
-	/// again only while they were held. Not final are the runs given up and not reported yet,
-	/// and the keys nothing settled.
+	/// verdicts. What `beside` gave up counts only for readers without a drop poll. A
+	/// reporting reader must report it first. An unreported gap stops this stretch,
+	/// but the walk continues at the next settled key.
 	///
 	/// A reader that started above its floor, as at a sparse-key track's live edge or its
 	/// oldest group, never settles the keys below its start, so each final stretch from its
@@ -783,7 +787,8 @@ impl Record {
 							self.delivered.settled_run_end(end),
 							self.written_off.get(&end).map(|run| run.end),
 							self.skipped.run_end(end),
-							beside.given_up_end(end),
+							// Its wire would never hear of one the drop poll has yet to report.
+							beside.given_up_end(end).filter(|_| !reader.reports),
 						],
 						Fold::Retire { .. } => [self.delivered.run_end(end), None, None, None],
 						Fold::Immutable => [self.delivered.settled_run_end(end), None, None, None],

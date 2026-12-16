@@ -14,7 +14,7 @@ use super::{Routed, Subscriber};
 
 /// The forwarding node the peer declares.
 const PEER: NodeName = NodeName {
-	relay: 7,
+	relay: crate::NodeId::new(7).unwrap(),
 	marked: false,
 };
 
@@ -318,6 +318,33 @@ async fn an_answered_edit_drops_the_claims_of_a_removed_prefix() {
 	assert!(served(&routed).is_empty());
 	let again = routed.receive(Wire::End { id: 0, lost: false });
 	assert!(matches!(again, Err(Error::ProtocolViolation)), "{again:?}");
+}
+
+#[kio::test]
+async fn removal_retires_only_the_named_subtree_even_when_the_root_overflows() {
+	let (mut subscriber, _consumer) = subscriber();
+	subscriber.origin = subscriber.origin.scope("root", &crate::Prefixes::all()).unwrap();
+	let mut routed = Routed::new(&subscriber, 1, &Permit::default(), None, None).unwrap();
+	for prefix in ["a", "ab"] {
+		routed.update([Open(Path::from_static(prefix), subscriber.origin.snapshot(prefix))]);
+	}
+	pump(&mut routed, &subscriber);
+	for name in ["a", "a/live", "ab/live"] {
+		routed.receive(start(name)).unwrap();
+	}
+	let long = Path::new(&format!("a/{}", "x".repeat(Path::MAX_BYTES - 2))).unwrap();
+	routed
+		.receive(Wire::Start {
+			suffix: PathRef::literal(long),
+			identity: Identity::random(),
+			claim: claim(0),
+		})
+		.unwrap();
+	assert!(routed.claims[&3].path.is_none());
+	routed.update([Close(Path::from_static("a"))]);
+	pump(&mut routed, &subscriber);
+	assert_eq!(routed.claims.len(), 1);
+	routed.receive(Wire::End { id: 2, lost: false }).unwrap();
 }
 
 /// What the peer sends counts against the session's announce cap, one slot per live
@@ -668,7 +695,7 @@ async fn a_batch_ends_only_at_its_floor() {
 async fn a_route_to_the_same_node_keeps_its_route_id() {
 	let (subscriber, _consumer) = forwarding();
 	let other = NodeName {
-		relay: 9,
+		relay: crate::NodeId::new(9).unwrap(),
 		marked: false,
 	};
 	let mut routed = routing(&subscriber);
@@ -1011,7 +1038,10 @@ async fn a_routing_neighbours_withdrawals_and_errors_count() {
 	let (mut subscriber, _consumer) = forwarding();
 	let registry = counted(&mut subscriber);
 	let mut routed = routing(&subscriber);
-	let far = NodeName { relay: 8, ..PEER };
+	let far = NodeName {
+		relay: crate::NodeId::new(8).unwrap(),
+		..PEER
+	};
 	routed.receive(route(far)).unwrap();
 	routed.receive(Wire::Drain { node: far }).unwrap();
 	let hop = Hop { node: PEER, session: 1 };
@@ -1073,7 +1103,10 @@ async fn a_claim_refused_in_serve_counts_once_across_route_changes() {
 	let registry = counted(&mut subscriber);
 	subscriber.origin = subscriber.origin.exclude("live").unwrap();
 	let mut routed = routing(&subscriber);
-	let far = NodeName { relay: 8, ..PEER };
+	let far = NodeName {
+		relay: crate::NodeId::new(8).unwrap(),
+		..PEER
+	};
 	routed.receive(route(far)).unwrap();
 	routed.receive(start("live/a")).unwrap();
 	routed.receive(Wire::Floor { id: 0, revision: 1 }).unwrap();
@@ -1126,7 +1159,7 @@ async fn ended_routes_and_claims_give_back_their_room() {
 	// Routes to as many other nodes, each ended.
 	for relay in 0..BURST {
 		let node = NodeName {
-			relay: 100 + relay,
+			relay: crate::NodeId::new(100 + relay).unwrap(),
 			marked: false,
 		};
 		routed.receive(route(node)).unwrap();
@@ -1161,7 +1194,7 @@ fn a_claim_on_an_exact_origin_is_filed_at_its_exact_paths() {
 		let filed = super::filing(
 			origin,
 			origin.root(),
-			&permit.limiting(origin.allowed()),
+			&crate::auth::Members::from(origin.allowed()).intersect(&crate::auth::View::from(permit).limit),
 			&Path::new(path).unwrap(),
 		);
 		filed.iter().map(ToString::to_string).collect::<Vec<_>>()
@@ -1225,7 +1258,28 @@ async fn a_limit_change_files_every_claim_as_a_full_refile_would() {
 			let scope = permit.limiting(subscriber.origin.allowed());
 			for wire in routed.claims.values() {
 				let path = wire.path.as_ref().unwrap();
-				let filing = super::filing(&subscriber.origin, &routed.root, &scope, path);
+				let relative = path.strip_prefix(&routed.root).unwrap();
+				// Nothing is filed for a path the origin would refuse, and an origin limited to exact
+				// paths files where it files a producer's claim.
+				let covers = |at: &Path| {
+					at.strip_prefix(&routed.root)
+						.is_some_and(|at| scope.matches(at.as_str()))
+				};
+				let exact = match subscriber.origin.publishable(path) {
+					true => subscriber.origin.filed_exact(path, covers),
+					false => Some(Vec::new()),
+				};
+				let filing: Vec<_> = exact.unwrap_or_else(|| {
+					crate::origin::filed(&scope, &relative, |p| {
+						routed
+							.root
+							.join(p)
+							.is_ok_and(|path| subscriber.origin.publishable(&path))
+					})
+					.into_iter()
+					.map(|(p, _)| routed.root.join(&p).unwrap())
+					.collect()
+				});
 				assert_eq!(wire.filed, filing, "{path} under {permit:?}");
 			}
 		}

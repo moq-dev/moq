@@ -66,6 +66,7 @@ pub use server::{Response, Server, whep, whip};
 
 #[cfg(all(test, feature = "server"))]
 mod tests {
+	mod clean_end;
 	use std::time::Duration;
 
 	/// The next route and whether it is active.
@@ -224,8 +225,7 @@ mod tests {
 
 	/// A bare str0m WHEP viewer of `url`, an audio line alone: the task driving it, which ends
 	/// with the server's close, and each payload it receives, until the channel closes with that
-	/// task. Unlike [`Client::pull`], which drops its output tracks when the session ends, it
-	/// keeps everything that arrived.
+	/// task. This observes RTP directly, before conversion back to MoQ.
 	async fn raw_view(
 		url: url::Url,
 	) -> (
@@ -548,8 +548,9 @@ mod tests {
 					.await
 					.unwrap();
 					let answer = response.answer.clone();
+					let location = format!("/whip/ingested/{}", response.resource_id);
 					tokio::spawn(response.run());
-					answer
+					([(axum::http::header::LOCATION, location)], answer)
 				}
 			}),
 		);
@@ -612,8 +613,9 @@ mod tests {
 					request.rate = Some(rate);
 					let response = server::whip::accept(&server, request).await.unwrap();
 					let answer = response.answer.clone();
+					let location = format!("/whip/ingested/{}", response.resource_id);
 					sessions.send(tokio::spawn(response.run())).await.unwrap();
-					answer
+					([(axum::http::header::LOCATION, location)], answer)
 				}
 			}),
 		);
@@ -764,10 +766,11 @@ mod tests {
 						.await
 						.unwrap();
 						let answer = response.answer.clone();
+						let location = format!("/whip/ingested/{}", response.resource_id);
 						let id = response.resource_id.clone();
 						let task = tokio::spawn(response.run());
 						sources.send((id, task)).await.unwrap();
-						answer
+						([(axum::http::header::LOCATION, location)], answer)
 					}
 				}),
 			)
