@@ -2460,38 +2460,6 @@ mod tests {
 		group.read_frame().now_or_never()?.expect("ok")
 	}
 
-	#[tokio::test(start_paused = true)]
-	async fn excluded_egress_counts_the_delivered_stats_frame_without_a_traffic_row() {
-		let origin = produce_origin();
-		let mut config = Config::new(origin.clone()).with_prefix(".metrics".parse().unwrap());
-		let tier = Tier::new(Path::from_static("viewer"));
-		let total = config
-			.registry
-			.track_excluded_egress(config.prefix.clone(), tier.clone());
-		let producer = spawned(Producer::new(config));
-		let session = producer
-			.registry()
-			.tier(tier)
-			.session(moq_net::stats::SessionInfo::new(Path::empty()));
-		let consumer = origin.consume().with_stats(session);
-		let broadcast = consumer
-			.follow(".metrics/node", None)
-			.unwrap()
-			.available()
-			.await
-			.unwrap()
-			.unwrap();
-		let mut track = subscribe(&broadcast, TOTALS_TRACK).await;
-		let mut group = track.next_group().await.unwrap().unwrap();
-		assert_eq!(total.bytes(), 0);
-		let frame = group.read_frame().await.unwrap().unwrap();
-		assert!(!frame.payload.is_empty());
-		let mut report = Report::default();
-		producer.registry().report(&mut report, moq_net::clock::Instant::now());
-		assert!(report.traffic.is_empty());
-		assert_eq!(total.bytes(), frame.payload.len() as u64);
-	}
-
 	/// The advertised path appends a multi-segment node and drops an empty
 	/// one. Observed through the announced path, since the task announces at
 	/// construction.

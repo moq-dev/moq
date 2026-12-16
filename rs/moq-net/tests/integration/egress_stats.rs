@@ -105,7 +105,8 @@ async fn excluded_egress_counts_only_delivered_frames_outside_reports() {
 	for &version in VERSIONS {
 		let publisher = produce_origin(1);
 		let downstream = produce_origin(2);
-		let mut config = stats::Config::new().with_tracks(true);
+		let mut config = stats::Config::new().with_tracks(true).with_track_activity(1);
+		let running = config.track_excluded_egress(".stats".parse().unwrap(), stats::Tier::default());
 		let total = config.track_excluded_egress(".stats".parse().unwrap(), stats::Tier::default());
 		let registry = stats::Registry::new(config);
 		let session = registry
@@ -117,7 +118,7 @@ async fn excluded_egress_counts_only_delivered_frames_outside_reports() {
 		options.server_stats = session.clone();
 		let _pair = connect_mock(options).await;
 
-		for (path, size) in [(".stats/node", FRAME), ("room", 17)] {
+		for (path, size) in [(".stats/node", FRAME), (".stats/other", 23), ("room", 17)] {
 			let broadcast = publisher.route(path, moq_net::origin::RouteOptions::hidden()).unwrap();
 			let track = broadcast
 				.broadcast()
@@ -136,20 +137,32 @@ async fn excluded_egress_counts_only_delivered_frames_outside_reports() {
 				.await
 				.unwrap();
 			subscribed(&track).await;
-			track
+			let mut open = track
 				.append_group(Frame::new(Timestamp::ZERO, vec![b'x'; size]))
-				.unwrap()
-				.finish()
 				.unwrap();
 			let mut group = live.recv_group().await.unwrap().unwrap();
 			assert_eq!(group.read_frame().await.unwrap().unwrap().payload.len(), size);
 			// Reading the frame wakes the writer waiting on the memory stream's offset.
 			kio::clock::sim::yield_now().await;
 			assert_eq!(total.bytes(), FRAME as u64, "{version}: {path}");
+			if path == ".stats/node" {
+				assert_eq!(running.bytes(), FRAME as u64);
+				total.clone().stop();
+				open.write_frame(Frame::new(Timestamp::from_micros(1000).unwrap(), vec![b'y'; 31]))
+					.unwrap();
+				assert_eq!(group.read_frame().await.unwrap().unwrap().payload.len(), 31);
+				kio::clock::sim::yield_now().await;
+				assert_eq!(running.bytes(), FRAME as u64 + 31, "{version}");
+				assert_eq!(total.bytes(), FRAME as u64, "{version}: open group");
+			}
+			open.finish().unwrap();
 			assert!(session.tracks().iter().all(|entry| entry.path.as_str() == "room"));
 		}
+		assert_eq!(running.bytes(), FRAME as u64 + 31 + 23, "{version}");
 		let mut report = stats::Report::default();
 		registry.report(&mut report, moq_net::clock::Instant::now());
+		assert_eq!(report.track_activity.len(), 1, "{version}");
+		assert_eq!(report.track_activity[0].path.as_str(), "room");
 		assert_eq!(report.traffic.len(), 1, "{version}");
 		assert_eq!(report.traffic[0].path.as_str(), "room");
 		assert_eq!(report.sessions[0].presence.sent_bytes, 17);

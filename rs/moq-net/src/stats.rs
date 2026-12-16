@@ -1231,14 +1231,40 @@ pub struct TrackTraffic {
 	pub datagrams: u64,
 }
 
-/// Delivered frame payload for one excluded subtree and tier. Clones share the total.
+/// Delivered frame payload for one excluded subtree and tier. Clones share the total and stop together.
 #[derive(Clone, Debug)]
-pub struct ExcludedEgress(Arc<AtomicU64>);
+pub struct ExcludedEgress(Arc<Mutex<EgressState>>);
+
+// Serialize the cutoff with delivery, including meters already held by open streams.
+#[derive(Debug)]
+enum EgressState {
+	Counting(u64),
+	Stopped(u64),
+}
 
 impl ExcludedEgress {
 	/// Cumulative outgoing frame payload bytes, unaffected by report drains.
 	pub fn bytes(&self) -> u64 {
-		self.0.load(Ordering::Relaxed)
+		match *self.0.lock().unwrap_or_else(PoisonError::into_inner) {
+			EgressState::Counting(bytes) | EgressState::Stopped(bytes) => bytes,
+		}
+	}
+
+	/// Permanently freeze [`Self::bytes`] for this registration across all registries and streams.
+	///
+	/// The subtree stays excluded from reports. Other registrations keep counting.
+	/// Calling this again has no effect.
+	pub fn stop(&self) {
+		let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+		if let EgressState::Counting(bytes) = *state {
+			*state = EgressState::Stopped(bytes);
+		}
+	}
+
+	fn deliver(&self, n: u64) {
+		if let EgressState::Counting(bytes) = &mut *self.0.lock().unwrap_or_else(PoisonError::into_inner) {
+			*bytes = bytes.wrapping_add(n);
+		}
 	}
 }
 
@@ -1287,13 +1313,14 @@ impl Config {
 	/// Exclude an absolute prefix from reports on every tier and count delivered
 	/// outgoing frame payload on `tier` alone. Each matching registration counts
 	/// independently. Registries built from clones of this config share the total.
+	/// Call [`ExcludedEgress::stop`] to end collection. Dropping the handle leaves it running.
 	///
 	/// Uses the same delivery point as ordinary frame bytes, including partial
 	/// delivery before a reset. In-process readers count on read or via [`Bill`].
 	/// Datagrams, framing and session-wide wire bytes are outside this count.
 	#[must_use]
 	pub fn track_excluded_egress(&mut self, prefix: Prefix, tier: Tier) -> ExcludedEgress {
-		let total = ExcludedEgress(Arc::default());
+		let total = ExcludedEgress(Arc::new(Mutex::new(EgressState::Counting(0))));
 		self.excluded_egress.push((prefix, tier, total.clone()));
 		total
 	}
@@ -2900,7 +2927,7 @@ impl Meter {
 		}
 		if let Some(Target::Excluded(totals)) = self.target.as_deref() {
 			for total in totals {
-				total.0.fetch_add(n, Ordering::Relaxed);
+				total.deliver(n);
 			}
 			return;
 		}
