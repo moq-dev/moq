@@ -109,6 +109,8 @@ impl Info {
 
 #[derive(Default)]
 struct BroadcastState {
+	#[cfg(debug_assertions)]
+	reuse: track::Recent,
 	// Weak references for deduplication. Doesn't prevent track auto-close.
 	// Keyed by the track's shared `Arc<str>` name (the same Arc the handle holds) and its
 	// copy: a metadata copy is an entry apart from the payload one.
@@ -185,6 +187,10 @@ impl BroadcastState {
 	fn cache_track(&mut self, weak: track::TrackWeak) -> Option<track::TrackWeak> {
 		if let Some(live) = self.tracks.insert(weak.key().clone(), weak.clone()) {
 			return Some(live);
+		}
+		#[cfg(debug_assertions)]
+		if !self.relayed && self.datagram_source.is_none() && !weak.key().meta {
+			self.reuse.attach(&weak);
 		}
 		for cached in self.demands.values_mut() {
 			// A handle that stops polling must not pin every track it was handed. Headroom

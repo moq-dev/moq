@@ -534,15 +534,25 @@ impl Producer {
 	/// a group this track holds, or below an earlier append, is [`StreamError::TimestampMismatch`],
 	/// like a rewound frame (a skipped start is [`Error::Skipped`]).
 	///
-	/// The same broadcast, track, and group start always name the same content, and nothing
-	/// checks it: the broadcast remembers nothing of an earlier producer of the name. A
-	/// recreated track, or a restarted publisher keeping its identity, keeps its starts moving
-	/// forward, as its media time does, or uses a new track name or identity. Reusing a start
-	/// only corrupts this broadcast for its readers.
+	/// The same broadcast, track, and group start must always name the same content.
+	/// Keep starts moving forward for new content or use a fresh track name or broadcast
+	/// identity. In debug builds a local broadcast remembers recent names and logs a
+	/// rewind or a changed first frame at the last appended start, without rejecting it.
+	/// This includes first frames committed through [`Self::append_frame`]. Rewinds are
+	/// reported once per publication. Release builds keep no such history.
 	pub fn append_group(&self, mut frame: frame::Frame) -> Result<group::Producer> {
 		let (group, timestamp) = self.append_first(frame.timestamp, frame.payload.len() as u64)?;
 		frame.timestamp = timestamp;
-		open_with(group, frame)
+		#[cfg(debug_assertions)]
+		let reuse = self.state.read().reuse.get().cloned();
+		#[cfg(debug_assertions)]
+		let append = reuse.map(|check| (check, frame.payload.clone()));
+		let group = open_with(group, frame)?;
+		#[cfg(debug_assertions)]
+		if let Some((check, payload)) = append {
+			check.append(timestamp.value(), payload);
+		}
+		Ok(group)
 	}
 
 	/// [`Self::append_group`] with its first frame streamed: the group exists once this
@@ -550,7 +560,10 @@ impl Producer {
 	pub fn append_frame(&self, frame: frame::Info) -> Result<frame::Producer> {
 		let (group, timestamp) = self.append_first(frame.timestamp, frame.size)?;
 		// It ends the group itself when it refuses the frame.
-		group.create_frame(frame::Info { timestamp, ..frame })
+		let frame = group.create_frame(frame::Info { timestamp, ..frame })?;
+		#[cfg(debug_assertions)]
+		let frame = frame.with_reuse(self.state.read().reuse.get().cloned());
+		Ok(frame)
 	}
 
 	/// Validate the first frame and reserve its group with one track lock.
@@ -705,9 +718,15 @@ impl Producer {
 			false => TailState::Local,
 		};
 		match std::mem::take(&mut state.outcome) {
-			Outcome::Open => state
-				.refuse_dropped_past(end)
-				.and_then(|()| state.declare(end, tail, false)),
+			Outcome::Open => {
+				state.refuse_dropped_past(end)?;
+				state.declare(end, tail, false)?;
+				#[cfg(debug_assertions)]
+				if let (Some(check), Some(fin)) = (state.reuse.get(), end.final_key()) {
+					check.finish(fin);
+				}
+				Ok(())
+			}
 			Outcome::Ending(declared) if declared.at == end => {
 				state.outcome = Outcome::Ending(declared);
 				Ok(())
@@ -1795,8 +1814,8 @@ impl Requests {
 	///
 	/// A start another group holds is replaced: the new group takes the slot, and readers
 	/// already draining the old one keep their own handle. The same broadcast, track, and
-	/// group start always name the same content, and nothing checks it, as with
-	/// [`Producer::append_group`]. Two writers that may race to one start use
+	/// group start must always name the same content. This method allows out-of-order
+	/// replay and does not compare frame bytes. Two writers that may race to one start use
 	/// [`Self::claim_group`] instead.
 	pub fn create_group(&self, frame: frame::Frame) -> Result<group::Producer> {
 		self.writer()?.create_group(frame)

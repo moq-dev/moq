@@ -1384,7 +1384,7 @@ impl TrackState {
 	/// Mint the Producer, holding waiting subscribers until [`Self::commit`].
 	pub(super) fn stage(&mut self, info: Info) {
 		self.publication = Publication::Staged;
-		self.install(info);
+		self.install(Some(info));
 	}
 
 	/// Resolve waiting subscribers with what the minted Producer wrote.
@@ -1396,7 +1396,7 @@ impl TrackState {
 	/// Mint the Producer and resolve waiting subscribers at once.
 	pub(super) fn publish(&mut self, info: Info) {
 		self.publication = Publication::Published;
-		self.install(info);
+		self.install(Some(info));
 	}
 
 	pub(super) fn poll_info(&self) -> Poll<Result<Info>> {
@@ -3099,8 +3099,13 @@ impl TrackState {
 		}
 	}
 
-	/// Attach the publisher's immutable metadata without replacing it with local cache policy.
-	pub(super) fn install(&mut self, info: Info) {
+	/// A fill without publisher metadata needs provisional info for the cache only.
+	fn install(&mut self, info: Option<Info>) {
+		#[cfg(debug_assertions)]
+		if let (Some(check), Some(info)) = (self.reuse.get(), &info) {
+			check.info(info);
+		}
+		let info = info.unwrap_or_else(|| Info::default().with_max_age(None));
 		self.cache.set_publisher(info.priority);
 		// A replaced max age moves every parked read's budget.
 		if self.info.replace(info).is_some() {
@@ -3121,6 +3126,8 @@ impl TrackState {
 			broadcast.edges.clone(),
 		);
 		let state = kio::Producer::new(Self {
+			#[cfg(debug_assertions)]
+			reuse: Default::default(),
 			meta,
 			broadcast,
 			cache,
@@ -3153,6 +3160,10 @@ impl TrackState {
 	/// may deliver history as well, which the timeline tells apart as its frames complete.
 	/// Made under the track lock, so a [`group::Fresh`] until the track holds it.
 	pub(super) fn new_group(&self, info: group::Info, track: Info, live: bool) -> group::Fresh {
+		#[cfg(debug_assertions)]
+		if let Some(check) = self.reuse.get() {
+			check.group(info.start);
+		}
 		let group = match self.meta {
 			true => group::Producer::new_meta(info, track, self.cache.clone()),
 			false => group::Producer::new(info, track, self.cache.clone()),
@@ -4064,6 +4075,12 @@ impl TrackState {
 		let next = self.next_key();
 		let end = self.settled_edge();
 		self.set_end(Position::group(end))?;
+		// An unwanted track also declares an end internally, but only a publisher's
+		// explicit finish constrains a future publication.
+		#[cfg(debug_assertions)]
+		if let Some(check) = self.reuse.get() {
+			check.finish(end);
+		}
 		if next >= end {
 			return Ok(());
 		}
@@ -4921,7 +4938,7 @@ impl TrackState {
 		// provisional info claims no publisher max age, not an authored track's zero: the
 		// publisher's real bound is unknown until its metadata arrives.
 		if self.info.is_none() {
-			self.install(info.unwrap_or_else(|| Info::default().with_max_age(None)));
+			self.install(info);
 		}
 		let info = self.info.clone().unwrap();
 
@@ -5043,7 +5060,7 @@ impl TrackState {
 			return Err(err.clone());
 		}
 		if self.info.is_none() {
-			self.install(info.unwrap_or_else(|| Info::default().with_max_age(None)));
+			self.install(info);
 		}
 		let info = self.info.clone().unwrap();
 		let mut group = self.new_group(group::Info { start: key }, info.clone(), false);

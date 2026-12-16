@@ -917,6 +917,8 @@ impl Default for Backend {
 /// that fails it: the group tells the track, taking this lock again. A group made under it
 /// is a [`group::Fresh`] until handed out.
 pub(crate) struct TrackState {
+	#[cfg(debug_assertions)]
+	reuse: OnceLock<Arc<reuse::Check>>,
 	// Whether this is a metadata copy, holding each frame's header alone: a broadcast entry
 	// apart from the payload copy, which no payload reader is ever handed.
 	meta: bool,
@@ -1069,6 +1071,10 @@ mod flight;
 mod ordered;
 mod producer;
 mod production;
+#[cfg(debug_assertions)]
+mod reuse;
+#[cfg(debug_assertions)]
+pub(super) use reuse::{Check as ReuseCheck, Recent};
 #[cfg_attr(
 	not(feature = "async"),
 	expect(dead_code, reason = "only ranked reads consult the memo")

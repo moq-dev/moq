@@ -29851,3 +29851,29 @@ fn a_skip_forgotten_before_reporting_is_filled() {
 		assert!(dynamic.poll_requested_fill(&waiter).is_pending());
 	}
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn reuse_ignores_provisional_fill_info() {
+	for flight in [false, true] {
+		let broadcast = broadcast::Info::new().produce();
+		let events = crate::test_tracing::capture(tracing::Level::ERROR, || {
+			let request = broadcast.reserve_track("audio").unwrap();
+			let group = {
+				let mut state = request.state.write().ok().unwrap();
+				if flight {
+					state.insert_flight(0, group::Bounds::default(), None).unwrap()
+				} else {
+					state
+						.insert_group_request(0, group::Bounds::default(), None)
+						.unwrap()
+						.unwrap()
+				}
+			};
+			group.finish().unwrap();
+			drop(request.accept(None));
+			drop(broadcast.create_track("audio", None).unwrap());
+		});
+		assert!(events.is_empty(), "{events:?}");
+	}
+}

@@ -1318,6 +1318,8 @@ impl FrameBuf {
 /// segment being written, whatever size was declared.
 #[must_use = "dropping an unfinished frame aborts its group; call `finish()` or `abort()`"]
 pub struct Producer {
+	#[cfg(debug_assertions)]
+	reuse: Option<Arc<super::track::ReuseCheck>>,
 	group: Option<group::Producer>,
 	buf: FrameBuf,
 	info: Info,
@@ -1341,6 +1343,8 @@ impl std::ops::Deref for Producer {
 impl Producer {
 	pub(super) fn new(group: group::Producer, buf: FrameBuf, info: Info, admission: Option<Admission>) -> Self {
 		Self {
+			#[cfg(debug_assertions)]
+			reuse: None,
 			group: Some(group),
 			buf,
 			info,
@@ -1348,6 +1352,12 @@ impl Producer {
 			stats: stats::Meter::default(),
 			admission,
 		}
+	}
+
+	#[cfg(debug_assertions)]
+	pub(super) fn with_reuse(mut self, check: Option<Arc<super::track::ReuseCheck>>) -> Self {
+		self.reuse = check;
+		self
 	}
 
 	/// Attach the parent group's ingress meter, so written chunks bump `bytes`.
@@ -1442,6 +1452,8 @@ impl Producer {
 		}
 		let payload = self.buf.freeze();
 		let mut group = self.group.take().expect("frame owns its group");
+		#[cfg(debug_assertions)]
+		let append = self.reuse.take().map(|check| (check, payload.clone()));
 		let committed = group.frame_commit(Cached {
 			timestamp: self.info.timestamp,
 			payload,
@@ -1450,6 +1462,10 @@ impl Producer {
 		});
 		self.done = true;
 		committed?;
+		#[cfg(debug_assertions)]
+		if let Some((check, payload)) = append {
+			check.append(self.info.timestamp.value(), payload);
+		}
 		Ok(group)
 	}
 
