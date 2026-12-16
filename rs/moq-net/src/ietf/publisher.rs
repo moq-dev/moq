@@ -1067,7 +1067,7 @@ pub(super) struct Publisher {
 
 /// Authorization selected by dispatch: a standalone path or a live parent subscription.
 enum FetchGate {
-	Standalone(crate::auth::Gate),
+	Standalone(origin::Admission),
 	Joining { id: RequestId, auth: crate::auth::Link },
 }
 
@@ -1100,8 +1100,8 @@ enum Joined<G> {
 		cache: track::Consumer,
 		/// Keep the advertised head readable even if the producer drops before PUBLISH_DONE.
 		head: Option<group::Consumer>,
-		/// The subscription's namespace, which the fetch is held to the grant on.
-		namespace: crate::Path,
+		/// The subscription's original selection, including its source grant.
+		namespace: crate::auth::Publication,
 		/// The subscription's ranking, which the fetch joins.
 		ranking: Ranking<G>,
 	},
@@ -1182,7 +1182,7 @@ struct SubscribeRequest {
 	stream: Stream<Transport, Version>,
 	/// Its serving parameters follow the updates applied while paused.
 	msg: ietf::Subscribe<'static>,
-	gate: crate::auth::Gate,
+	gate: origin::Admission,
 	/// Registered at dispatch, before either request task can be polled.
 	join: Option<Join<GroupOf<Transport>>>,
 	/// Held for the life of the subscription, and by the verification of a token it waits
@@ -1227,6 +1227,10 @@ enum SubscribeState {
 	Verify {
 		verdict: crate::auth::RequestVerdict,
 		slot: crate::auth::Hold,
+	},
+	Select {
+		slot: crate::auth::Hold,
+		verified: Option<Result<crate::auth::Grant, crate::auth::Refusal>>,
 	},
 	/// Withdrawn before an answer: waiting for its verifications to let go of the credit.
 	Release,
@@ -1300,9 +1304,31 @@ impl SubscribeRequest {
 						drop(slot);
 						continue;
 					};
-					// A grant joined the scope, which now judges the request as it would a
-					// tokenless one.
-					Next::Step(match self.gate.admit(verified) {
+					Next::Step(SubscribeState::Select {
+						slot,
+						verified: Some(verified),
+					})
+				}
+				SubscribeState::Select { .. } => {
+					let selected = ready!(self.publisher.poll_until_withdrawn(
+						&mut self.stream,
+						super::request_stream::fin_cancels(self.publisher.version),
+						waiter,
+						|waiter| self.gate.poll_select(waiter),
+					));
+					let SubscribeState::Select { slot, verified } = std::mem::replace(state, SubscribeState::Release)
+					else {
+						unreachable!()
+					};
+					let Some(selected) = selected else { continue };
+					let allowed = selected
+						.map_err(crate::auth::Refusal::from)
+						.and_then(|()| match verified {
+							Some(answer) => self.gate.auth.admit(answer),
+							None if self.gate.auth.allows() => Ok(()),
+							None => Err(Error::Stream(StreamError::Unauthorized).into()),
+						});
+					Next::Step(match allowed {
 						Ok(()) => self.admitted(slot),
 						Err(refusal) => self.refuse(&refusal.error, &refusal.reason, None)?,
 					})
@@ -1336,7 +1362,7 @@ impl SubscribeRequest {
 	/// End the subscription with PUBLISH_DONE, which takes the request's stream.
 	fn publish_done(self, finished: Finished) -> SubscribeServe {
 		let Finished { served, streams, kept } = finished;
-		let gate = self.gate;
+		let gate = self.gate.auth;
 		let retain = kept.map(|(join, slot)| Retain {
 			_join: join,
 			gate,
@@ -1371,7 +1397,7 @@ impl SubscribeRequest {
 		// credential); it only adds to the scope, so a request the scope already covers goes on
 		// while it verifies. What the peer granted us bounds what we send either way, and never
 		// stands in for our authorization of it.
-		let gate = &self.gate;
+		let gate = &self.gate.auth;
 		let token = match &msg.authorization_token {
 			Some(token)
 				if publisher
@@ -1383,7 +1409,7 @@ impl SubscribeRequest {
 			}
 			_ => None,
 		};
-		if token.is_none() && !gate.allows() {
+		if token.is_none() && !self.gate.pending() && !gate.allows() {
 			return self.refuse(&Error::Stream(StreamError::Unauthorized), "not granted", None);
 		}
 		// Legal requests we can't honor are refused one at a time, never by closing the
@@ -1403,11 +1429,14 @@ impl SubscribeRequest {
 		let slot: crate::auth::Hold = Arc::new((publisher.subscriptions.hold(), self.credit.consume()));
 		// Every subscription is gated so it ends once what the peer granted us stops covering
 		// it, or the scope does.
-		Ok(match token.and_then(|token| gate.present(token, Some(slot.clone()))) {
-			Some(verdict) => SubscribeState::Verify { verdict, slot },
-			None if gate.allows() => self.admitted(slot),
-			None => self.refuse(&Error::Stream(StreamError::Unauthorized), "not granted", None)?,
-		})
+		Ok(
+			match token.and_then(|token| gate.present(token, Some(slot.clone()), self.gate.pending())) {
+				Some(verdict) => SubscribeState::Verify { verdict, slot },
+				None if self.gate.pending() => SubscribeState::Select { slot, verified: None },
+				None if gate.allows() => self.admitted(slot),
+				None => self.refuse(&Error::Stream(StreamError::Unauthorized), "not granted", None)?,
+			},
+		)
 	}
 
 	/// The broadcast the request names, for its logs.
@@ -1434,7 +1463,7 @@ impl SubscribeRequest {
 	/// Ready once the subscription's authority ends: the gate on what the peer granted us and
 	/// on the scope.
 	fn poll_ended(&mut self, waiter: &kio::Waiter) -> Poll<crate::auth::Refusal> {
-		if self.gate.poll_denied(waiter).is_ready() {
+		if self.gate.auth.poll_denied(waiter).is_ready() {
 			tracing::info!(broadcast = %self.broadcast(), track = %self.msg.track_name, "subscription no longer authorized");
 			return Poll::Ready(Error::Stream(StreamError::Unauthorized).into());
 		}
@@ -1503,7 +1532,7 @@ impl SubscribeRequest {
 					},
 					head: cache.peek_group(largest.group),
 					cache,
-					namespace: self.msg.track_namespace.clone(),
+					namespace: self.gate.auth.publication(),
 					ranking: serve.ranking.clone(),
 				}
 			}
@@ -1626,14 +1655,15 @@ impl Serving {
 			let stream = &mut request.stream;
 			match &mut self.step {
 				ServingStep::Resolve(resolve) => {
-					let broadcast = match ready!(resolve.poll(waiter, &request.publisher, stream)) {
-						Ok(Some(broadcast)) => broadcast,
-						// The reason is the origin's, not ours: a dynamic router refusing on
-						// authorization or a drain says so, and only an unroutable path means the
-						// broadcast is not here.
-						Err(err) => return Poll::Ready(Ok(refused(err, request.msg.rendezvous, false, None))),
-						Ok(None) => return Poll::Ready(Ok(Subscribed::Withdrawn)),
-					};
+					let broadcast =
+						match ready!(resolve.poll(waiter, &request.publisher, stream, request.gate.selected())) {
+							Ok(Some(broadcast)) => broadcast,
+							// The reason is the origin's, not ours: a dynamic router refusing on
+							// authorization or a drain says so, and only an unroutable path means the
+							// broadcast is not here.
+							Err(err) => return Poll::Ready(Ok(refused(err, request.msg.rendezvous, false, None))),
+							Ok(None) => return Poll::Ready(Ok(Subscribed::Withdrawn)),
+						};
 					let datagrams = serving_datagrams(request, &broadcast);
 					let track = broadcast.track(&request.msg.track_name);
 					self.step = ServingStep::Resolved(Resolved {
@@ -2820,7 +2850,7 @@ impl Publisher {
 		path: &crate::Path,
 	) -> Result<Option<crate::broadcast::Consumer>, Error> {
 		let mut resolve = Resolve::new(self.session.clone(), path.clone(), fin_cancels);
-		kio::wait(|waiter| resolve.poll(waiter, self, stream)).await
+		kio::wait(|waiter| resolve.poll(waiter, self, stream, None)).await
 	}
 
 	/// Our origin handle with [`Self::exclude`] applied, the view both the data plane
@@ -2908,11 +2938,7 @@ impl Publisher {
 					return Err(Error::WrongSize);
 				}
 				tracing::debug!(message = ?msg, "received subscribe");
-				let gate = crate::auth::Gate::new(
-					this.auth.clone(),
-					msg.track_namespace.clone(),
-					crate::auth::Direction::Publish,
-				);
+				let gate = this.origin.request_gate(&this.auth, &msg.track_namespace, None);
 				let mut task = this.serve_subscribe_stream(stream, msg.into_owned(), gate);
 				let mut serve = serve;
 				Box::new(move |waiter: &kio::Waiter| {
@@ -3030,11 +3056,7 @@ impl Publisher {
 					return Err(Error::WrongSize);
 				}
 				tracing::debug!(message = ?msg, "received track_status");
-				let gate = crate::auth::Gate::new(
-					this.auth.clone(),
-					msg.track_namespace.clone(),
-					crate::auth::Direction::Publish,
-				);
+				let gate = this.origin.request_gate(&this.auth, &msg.track_namespace, None);
 				// Owned, since the task outlives the body it was read from.
 				let msg = msg.into_owned();
 				let mut task = TrackStatusServe::new(this, stream, msg, gate);
@@ -3075,11 +3097,7 @@ impl Publisher {
 		stream: Stream<Transport, Version>,
 		msg: ietf::Subscribe<'static>,
 	) -> impl std::future::Future<Output = Result<(), Error>> {
-		let gate = crate::auth::Gate::new(
-			self.auth.clone(),
-			msg.track_namespace.clone(),
-			crate::auth::Direction::Publish,
-		);
+		let gate = self.origin.request_gate(&self.auth, &msg.track_namespace, None);
 		let mut serve = self.serve_subscribe_stream(stream, msg, gate);
 		kio::wait(move |waiter| serve.poll(waiter))
 	}
@@ -3089,7 +3107,7 @@ impl Publisher {
 		self,
 		stream: Stream<Transport, Version>,
 		msg: ietf::Subscribe<'static>,
-		gate: crate::auth::Gate,
+		gate: origin::Admission,
 	) -> SubscribeServe {
 		// Register during dispatch, before either request task can be polled.
 		let join = (!Filter::is_draft20(self.version)).then(|| self.register_join(msg.request_id));
@@ -3438,9 +3456,9 @@ impl Publisher {
 	/// still replace it until then.
 	fn fetch_gate(&self, msg: &ietf::Fetch<'_>) -> FetchGate {
 		match &msg.fetch_type {
-			FetchType::Standalone { namespace, .. } | FetchType::Filtered { namespace, .. } => FetchGate::Standalone(
-				crate::auth::Gate::new(self.auth.clone(), namespace.clone(), crate::auth::Direction::Publish),
-			),
+			FetchType::Standalone { namespace, .. } | FetchType::Filtered { namespace, .. } => {
+				FetchGate::Standalone(self.origin.request_gate(&self.auth, namespace, None))
+			}
 			FetchType::RelativeJoining {
 				subscriber_request_id, ..
 			}
@@ -3487,11 +3505,7 @@ impl Publisher {
 		stream: Stream<Transport, Version>,
 		msg: ietf::TrackStatus<'static>,
 	) -> impl std::future::Future<Output = Result<(), Error>> {
-		let gate = crate::auth::Gate::new(
-			self.auth.clone(),
-			msg.track_namespace.clone(),
-			crate::auth::Direction::Publish,
-		);
+		let gate = self.origin.request_gate(&self.auth, &msg.track_namespace, None);
 		self.serve_track_status_stream(stream, msg, gate)
 	}
 
@@ -3501,7 +3515,7 @@ impl Publisher {
 		self,
 		stream: Stream<Transport, Version>,
 		msg: ietf::TrackStatus<'static>,
-		gate: crate::auth::Gate,
+		gate: origin::Admission,
 	) -> Result<(), Error> {
 		let mut serve = TrackStatusServe::new(self, stream, msg, gate);
 		kio::wait(|waiter| serve.poll(waiter)).await
@@ -4290,7 +4304,11 @@ impl Resolve {
 		waiter: &kio::Waiter,
 		publisher: &Publisher,
 		stream: &mut Stream<Transport, Version>,
+		selected: Option<&crate::broadcast::Consumer>,
 	) -> Poll<Result<Option<crate::broadcast::Consumer>, Error>> {
+		if let Some(broadcast) = selected {
+			return Poll::Ready(Ok(Some(broadcast.clone())));
+		}
 		let origin = wait!(Origin => match publisher.poll_withdrawn(&mut self.session, stream, self.fin_cancels, waiter) {
 			Poll::Ready(()) => Poll::Ready(None),
 			Poll::Pending => publisher.poll_serving_origin(waiter).map(Some),
@@ -4330,13 +4348,13 @@ enum AdmitState {
 impl Admit {
 	fn new(
 		publisher: &Publisher,
-		gate: &crate::auth::Gate,
+		gate: &origin::Admission,
 		token: Option<super::token::RequestToken>,
 		fin_cancels: bool,
 	) -> Self {
 		let credit = kio::Producer::<()>::default();
 		let hold: crate::auth::Hold = Arc::new(credit.consume());
-		let state = match token.and_then(|token| gate.present(token.0, Some(hold))) {
+		let state = match token.and_then(|token| gate.auth.present(token.0, Some(hold), gate.pending())) {
 			Some(verdict) => AdmitState::Verifying(verdict),
 			None => AdmitState::Admitted,
 		};
@@ -4355,7 +4373,7 @@ impl Admit {
 		waiter: &kio::Waiter,
 		publisher: &Publisher,
 		stream: &mut Stream<Transport, Version>,
-		gate: &mut crate::auth::Gate,
+		gate: &mut origin::Admission,
 	) -> Poll<std::result::Result<bool, crate::auth::Refusal>> {
 		if let AdmitState::Verifying(verdict) = &self.state {
 			if publisher
@@ -4365,12 +4383,23 @@ impl Admit {
 				self.state = AdmitState::Releasing;
 			} else {
 				let answer = ready!(verdict.poll_grant(waiter));
+				ready!(gate.poll_select(waiter))?;
 				self.state = AdmitState::Admitted;
-				gate.admit(answer)?;
+				gate.auth.admit(answer)?;
 			}
 		}
 		match self.state {
-			AdmitState::Admitted => Poll::Ready(Ok(true)),
+			AdmitState::Admitted => {
+				if gate.pending()
+					&& publisher
+						.poll_withdrawn(&mut self.session, stream, self.fin_cancels, waiter)
+						.is_ready()
+				{
+					return Poll::Ready(Ok(false));
+				}
+				ready!(gate.poll_select(waiter))?;
+				Poll::Ready(Ok(true))
+			}
 			AdmitState::Verifying(_) => unreachable!("answered above"),
 			AdmitState::Releasing => {
 				ready!(publisher.poll_released(waiter, &self.credit));
@@ -4439,7 +4468,12 @@ impl FetchPreparing {
 }
 
 /// What a joining FETCH inherits from the subscription it names.
-type JoinedFetch = (Location, track::Consumer, crate::Path, Ranking<GroupOf<Transport>>);
+type JoinedFetch = (
+	Location,
+	track::Consumer,
+	crate::auth::Publication,
+	Ranking<GroupOf<Transport>>,
+);
 
 /// A joining FETCH's subscription, or the refusal to answer the FETCH with.
 type JoinAnswer = Result<JoinedFetch, JoinRefusal>;
@@ -4634,13 +4668,13 @@ enum FetchState {
 	/// Verifying a standalone FETCH's own token.
 	Admit {
 		admit: Admit,
-		gate: crate::auth::Gate,
+		gate: origin::Admission,
 		request: FetchRequest,
 	},
 	/// Resolving a standalone FETCH's broadcast under its gate.
 	Resolve {
 		resolve: Resolve,
-		gate: crate::auth::Gate,
+		gate: origin::Admission,
 		request: FetchRequest,
 	},
 	/// Waiting on the subscription a joining FETCH names.
@@ -4889,8 +4923,8 @@ impl FetchOpen {
 
 	/// A standalone FETCH its token admitted: checked against the grant and its range, then
 	/// resolved like a SUBSCRIBE, since the peer must have seen the announcement to name it.
-	fn admitted(&mut self, gate: crate::auth::Gate, request: FetchRequest) -> Result<(), Error> {
-		if !gate.allows() {
+	fn admitted(&mut self, gate: origin::Admission, request: FetchRequest) -> Result<(), Error> {
+		if !gate.auth.allows() {
 			return self.reject(&Error::Stream(StreamError::Unauthorized), "not granted");
 		}
 		let FetchRequest {
@@ -5063,11 +5097,11 @@ impl FetchOpen {
 					}
 				}
 				FetchState::Resolve { resolve, gate, .. } => {
-					if let Some(err) = ready!(poll_gate_refusal(gate, waiter)) {
+					if let Some(err) = ready!(poll_gate_refusal(&mut gate.auth, waiter)) {
 						self.reject(&err, &err.to_string())?;
 						continue;
 					}
-					let resolved = ready!(resolve.poll(waiter, &self.publisher, stream));
+					let resolved = ready!(resolve.poll(waiter, &self.publisher, stream, gate.selected()));
 
 					let FetchState::Resolve { gate, request, .. } =
 						std::mem::replace(&mut self.state, FetchState::Done)
@@ -5111,7 +5145,7 @@ impl FetchOpen {
 						end: request.end,
 					};
 					self.state = FetchState::Setup {
-						admitted: Admitted::new(gate, None, ranking),
+						admitted: Admitted::new(gate.auth, None, ranking),
 						track,
 						range,
 						largest_filter: request.largest_filter,
@@ -5150,7 +5184,7 @@ impl FetchOpen {
 					};
 					// The cache outlives the subscription, so the fetch holds its own gate rather than
 					// trusting the cache.
-					let gate = crate::auth::Gate::new(auth, namespace, crate::auth::Direction::Publish);
+					let gate = namespace.gate(auth);
 					let start = match fetch_type {
 						FetchType::RelativeJoining { group_offset: 0, .. } => end.group,
 						FetchType::RelativeJoining { .. } => {
@@ -5425,7 +5459,7 @@ struct TrackStatusOpen {
 	namespace: crate::Path,
 	track_name: std::borrow::Cow<'static, str>,
 	properties_wanted: bool,
-	gate: crate::auth::Gate,
+	gate: origin::Admission,
 	state: TrackStatusState,
 }
 
@@ -5473,7 +5507,7 @@ impl TrackStatusServe {
 		publisher: Publisher,
 		stream: Stream<Transport, Version>,
 		msg: ietf::TrackStatus<'static>,
-		gate: crate::auth::Gate,
+		gate: origin::Admission,
 	) -> Self {
 		Self::Open(TrackStatusOpen {
 			publisher,
@@ -5555,7 +5589,7 @@ impl TrackStatusOpen {
 							continue;
 						}
 					}
-					if !self.gate.allows() {
+					if !self.gate.auth.allows() {
 						self.reject(&Error::Stream(StreamError::Unauthorized))?;
 						continue;
 					}
@@ -5563,11 +5597,11 @@ impl TrackStatusOpen {
 					self.state = TrackStatusState::Resolve(resolve);
 				}
 				TrackStatusState::Resolve(resolve) => {
-					if let Some(err) = ready!(poll_gate_refusal(&mut self.gate, waiter)) {
+					if let Some(err) = ready!(poll_gate_refusal(&mut self.gate.auth, waiter)) {
 						self.reject(&err)?;
 						continue;
 					}
-					let broadcast = match ready!(resolve.poll(waiter, &self.publisher, stream)) {
+					let broadcast = match ready!(resolve.poll(waiter, &self.publisher, stream, self.gate.selected())) {
 						Ok(Some(broadcast)) => broadcast,
 						Ok(None) => return Poll::Ready(Ok(TrackStatusEnd::Done)),
 						Err(err) => {
@@ -5598,7 +5632,7 @@ impl TrackStatusOpen {
 					if super::request_stream::poll_cancel(stream, finished, messages, fin_cancels, waiter).is_ready() {
 						return Poll::Ready(Ok(TrackStatusEnd::Done));
 					}
-					if self.gate.poll_denied(waiter).is_ready() {
+					if self.gate.auth.poll_denied(waiter).is_ready() {
 						self.reject(&Error::Stream(StreamError::Unauthorized))?;
 						continue;
 					}
@@ -5632,7 +5666,7 @@ impl TrackStatusOpen {
 				}
 				TrackStatusState::Respond { properties, track } => {
 					let res = 'respond: {
-						if self.gate.poll_denied(waiter).is_ready() {
+						if self.gate.auth.poll_denied(waiter).is_ready() {
 							break 'respond Err(Error::Stream(StreamError::Unauthorized));
 						}
 						if let Some(properties) = properties.take() {

@@ -21,6 +21,8 @@ export type PlayerInput = {
 	enabled: Getter<boolean>;
 	/** Follow the broadcast's announcements, waiting for one before subscribing. */
 	follow: Getter<boolean>;
+	/** Read a known path on this connection without discovery. Overrides `follow` and `origin`. */
+	direct?: Getter<Pick<Moq.Connection, "status" | "consumeBroadcast"> | undefined>;
 	/** Catalog format override, or automatic detection when absent. */
 	catalogFormat: Getter<CatalogFormat | undefined>;
 	/** Catalog supplied when the format is `manual`. */
@@ -122,6 +124,7 @@ export class Player {
 	#audioEnabled = new Signal(false);
 	#captionsEnabled = new Signal(false);
 	#tail = new Signal(false);
+	#playable = new Signal<boolean | undefined>(undefined);
 	#signals = new Effect();
 
 	constructor(props: PlayerProps = {}) {
@@ -130,6 +133,7 @@ export class Player {
 			name: getter(props.name ?? Path.empty()),
 			enabled: getter(props.enabled ?? true),
 			follow: getter(props.follow ?? true),
+			direct: getter(props.direct),
 			catalogFormat: getter<CatalogFormat | undefined>(props.catalogFormat),
 			catalog: getter(props.catalog),
 			paused: getter(props.paused ?? false),
@@ -159,7 +163,7 @@ export class Player {
 			},
 		};
 
-		this.broadcast = new Broadcast({ ...this.in, tail: this.#tail });
+		this.broadcast = new Broadcast({ ...this.in, tail: this.#tail, playable: this.#playable });
 		this.#signals.cleanup(() => this.broadcast.close());
 
 		const videoSource = new Video.Source({
@@ -246,6 +250,17 @@ export class Player {
 				this.#videoRate,
 				rate === undefined ? undefined : Math.max(0, rate - (effect.get(audioBitrate) ?? 0)),
 			);
+		});
+
+		// Captions need a media clock, and instant playback never runs the audio decoder.
+		// Pausing, hiding the tab or draining a decoder does not invalidate its selection.
+		this.#signals.run((effect) => {
+			const video = effect.get(this.in.video.visible) !== "never";
+			const audio = !effect.get(this.in.audio.muted) && !effect.get(this.sync.out.instant);
+			const selected =
+				(video && !!effect.get(videoSource.out.config)) || (audio && !!effect.get(audioSource.out.config));
+			const probing = (video && effect.get(videoSource.pending)) || (audio && effect.get(audioSource.pending));
+			this.#playable.set(!probing && (video || audio) ? selected : undefined);
 		});
 
 		// A finished broadcast stays live while the media being played has some of it left, so it reads

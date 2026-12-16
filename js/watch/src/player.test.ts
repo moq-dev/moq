@@ -195,10 +195,8 @@ test("Player claims its viewer only while it downloads, and an override replaces
 	viewers.close();
 });
 
-test("Player selects video from its viewer grant less audio, moving up as the grant rises", async () => {
-	// Bun has no WebCodecs or Web Audio: accept every rendition so selection runs, and park the
-	// audio graph, which builds for any selected rendition, before it needs a worklet.
-	using _decoders = stubSupport({ video: () => true, audio: () => true });
+// Bun has no Web Audio. Park the graph for selected audio before it needs a worklet.
+function stubAudioContext(): Disposable {
 	const context = Object.getOwnPropertyDescriptor(globalThis, "AudioContext");
 	globalThis.AudioContext = class extends EventTarget {
 		state = "running";
@@ -207,7 +205,17 @@ test("Player selects video from its viewer grant less audio, moving up as the gr
 		resume = async () => {};
 		close = async () => {};
 	} as unknown as typeof AudioContext;
+	return {
+		[Symbol.dispose]() {
+			if (context) Object.defineProperty(globalThis, "AudioContext", context);
+			else Reflect.deleteProperty(globalThis, "AudioContext");
+		},
+	};
+}
 
+test("Player selects video from its viewer grant less audio, moving up as the grant rises", async () => {
+	using _decoders = stubSupport({ video: () => true, audio: () => true });
+	using _context = stubAudioContext();
 	const estimate = new Signal<number | undefined>(undefined);
 	const viewers = new Bandwidth.Viewers(estimate);
 	const visible = new Signal<"always" | "never">("always");
@@ -274,7 +282,87 @@ test("Player selects video from its viewer grant less audio, moving up as the gr
 	} finally {
 		player.close();
 		viewers.close();
-		if (context) Object.defineProperty(globalThis, "AudioContext", context);
-		else delete (globalThis as { AudioContext?: unknown }).AudioContext;
+	}
+});
+
+const alternatives = ["unselected captions", "selected captions", "instant audio"];
+test.each(alternatives)("%s cannot hide a direct video refusal", async (other) => {
+	using _context = stubAudioContext();
+	using _audio = stubSupport({ audio: () => true });
+	const instant = other === "instant audio";
+	const original = Object.getOwnPropertyDescriptor(globalThis, "VideoDecoder");
+	Object.defineProperty(globalThis, "VideoDecoder", {
+		configurable: true,
+		value: class {
+			static async isConfigSupported() {
+				return { supported: true };
+			}
+			configure() {}
+			close() {}
+		},
+	});
+	const owner = new Origin.Producer();
+	const name = Path.from("replay/a");
+	const recording = owner.route(name).broadcast;
+	const visible = new Signal<"always" | "never">("always");
+	const video = { codec: "vp8", container: { kind: "legacy" } };
+	const audio = { codec: "opus", sampleRate: 48000, numberOfChannels: 2, container: { kind: "legacy" } };
+	const catalog = new Signal(
+		Catalog.RootSchema.parse({
+			video: { renditions: { missing: video } },
+			audio: instant ? { renditions: { audio } } : undefined,
+			text: { renditions: { en: { format: "vtt", container: { kind: "raw" } } } },
+		}),
+	);
+	const player = new Player({
+		name,
+		direct: { status: new Signal("connected" as const), consumeBroadcast: () => recording.consume() },
+		catalogFormat: "manual",
+		catalog,
+		video: { visible },
+		audio: { muted: !instant },
+		delay: instant ? "instant" : "auto",
+		text: { target: other === "selected captions" ? "en" : undefined },
+	});
+	try {
+		await waitFor(player.broadcast.out.catalog, (value) => !!value?.text && !value.video?.renditions.missing);
+		if (instant) await waitFor(player.audio.source.out.track, (value) => value === "audio");
+		if (other === "selected captions") await waitFor(player.text.out.track, (value) => value === "en");
+		await yieldNow();
+		expect(player.broadcast.out.status.peek()).toBe("error");
+		expect(player.broadcast.out.error.peek()).toBeInstanceOf(Error);
+		recording.createTrack("working");
+		catalog.set(Catalog.RootSchema.parse({ video: { renditions: { missing: video, working: video } } }));
+		await waitFor(player.video.source.out.track, (value) => value === "working");
+		await waitFor(player.broadcast.out.status, (value) => value === "live");
+		visible.set("never");
+		await waitFor(player.video.in.enabled, (value) => !value);
+		await yieldNow();
+		expect(player.broadcast.out.error.peek()).toBeUndefined();
+		expect(player.broadcast.out.status.peek()).toBe("live");
+	} finally {
+		player.close();
+		owner.close();
+		if (original) Object.defineProperty(globalThis, "VideoDecoder", original);
+		else Reflect.deleteProperty(globalThis, "VideoDecoder");
+	}
+});
+
+test("Player can switch between direct and announced broadcasts", async () => {
+	const owner = new Origin.Producer();
+	const name = Path.from("replay/a");
+	const selected = owner.route(Path.from("recording")).broadcast;
+	const connection = { status: new Signal("connected" as const), consumeBroadcast: () => selected.consume() };
+	const direct = new Signal<typeof connection | undefined>(connection);
+	const player = new Player({ origin: owner, name, direct, catalogFormat: "manual", catalog: {} });
+	try {
+		await waitFor(player.broadcast.out.active, (broadcast) => broadcast?.path === Path.from("recording"));
+		direct.set(undefined);
+		owner.route(name);
+		await waitFor(player.broadcast.out.active, (broadcast) => broadcast?.path === name);
+		expect(selected.closed.peek()).toBeUndefined();
+	} finally {
+		player.close();
+		owner.close();
 	}
 });

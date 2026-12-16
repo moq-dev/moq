@@ -101,6 +101,7 @@ export class Broadcast {
 export type BroadcastInput = {
 	catalog: Signals.Getter<Hang.Catalog.Root | undefined>;
 	catalogFormat: Signals.Getter<CatalogFormat | undefined>;
+	direct?: Signals.Getter<Pick<Net.Connection, "consumeBroadcast" | "status"> | undefined>;
 	enabled: Signals.Getter<boolean>;
 	follow: Signals.Getter<boolean>;
 	name: Signals.Getter<Net.Path.Valid>;
@@ -161,6 +162,7 @@ export type PlayerInput = {
 	catalog: Signals.Getter<Hang.Catalog.Root | undefined>;
 	catalogFormat: Signals.Getter<CatalogFormat | undefined>;
 	delay: Signals.Getter<Delay>;
+	direct?: Signals.Getter<Pick<Net.Connection, "consumeBroadcast" | "status"> | undefined>;
 	enabled: Signals.Getter<boolean>;
 	follow: Signals.Getter<boolean>;
 	lookahead: Signals.Getter<Clock.Duration>;

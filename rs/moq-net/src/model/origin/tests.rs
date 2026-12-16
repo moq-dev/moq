@@ -2,6 +2,12 @@ use super::*;
 use crate::frame::Frame;
 
 #[test]
+fn consumer_is_unwind_safe() {
+	fn assert_unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+	assert_unwind_safe::<Consumer>();
+}
+
+#[test]
 fn max_hops_caps_at_the_wire_bound() {
 	assert_eq!(Config::default().max_hops.get(), MAX_HOPS);
 	for (max, effective) in [(1, 1), (6, 6), (32, 32), (33, 32), (usize::MAX, 32)] {
@@ -6909,6 +6915,7 @@ fn internal_route_requests_are_closed_on_teardown() {
 		panic!("front requested its route");
 	};
 	drop(driver);
+	let request = request.0;
 	assert!(matches!(request.producer.read().resolved, Some(Err(Error::Closed))));
 }
 
@@ -11675,4 +11682,64 @@ async fn a_fetch_refused_after_the_table_moved_asks_its_route_again() {
 	group.finish().unwrap();
 	let mut fetched = fetching.await.unwrap();
 	assert_eq!(&fetched.read_frame().await.unwrap().unwrap().payload[..], b"a");
+}
+
+#[cfg(feature = "async")]
+#[kio::test]
+async fn unlisted_selections_keep_their_identity_source_and_bill() {
+	let producer = origin(1).produce();
+	let source = Path::from_static("tenant/camera");
+	let alias = Path::from_static("tenant/replay");
+	let path = Path::from_static("replay");
+	let first = broadcast::Info::new().produce();
+	let second = broadcast::Info::new().produce();
+	let _track = first.create_track("video", track::Info::timed()).unwrap();
+	let original = Unlisted::new(source.clone(), &first);
+	let current = Arc::new(std::sync::Mutex::new(original.clone()));
+	let index = current.clone();
+	let handler = move |miss: Request<UnlistedClaim>| {
+		assert_eq!(miss.path().as_str(), "tenant/replay");
+		let entry = index.lock().unwrap();
+		assert!(miss.requester().permits(&entry.source));
+		assert!(!miss.requester().permits(&Path::from_static("other/camera")));
+		miss.serve_unlisted(entry.clone());
+	};
+	let stats = stats::Registry::new(stats::Config::new().with_tracks(true));
+	let session = stats
+		.tier(Default::default())
+		.session(stats::SessionInfo::new(Path::empty()));
+	let consumer = producer
+		.scope("tenant", &Prefixes::all())
+		.unwrap()
+		.consume()
+		.with_stats(session.clone())
+		.with_unlisted(handler);
+	let auth = crate::auth::Link::new(true);
+	let mut grant = crate::auth::Grant::default();
+	grant.subscribe = scopes(&["camera"]);
+	auth.handle().authorize(&crate::auth::Grant::default());
+	let mut old = consumer.request_gate(&auth, &path, Some(original.identity()));
+	// A request token can provide the first source grant after dispatch.
+	auth.handle().authorize(&grant);
+	let waiter = &kio::Waiter::noop();
+	assert!(matches!(old.poll_select(waiter), Poll::Ready(Ok(()))));
+	assert!(old.auth.poll_denied(&kio::Waiter::noop()).is_pending());
+	let held = old.selected().unwrap();
+	assert_eq!(held.info().path, path);
+	let _sub = held.track("video").unwrap().subscribe(None).await.unwrap();
+	assert_eq!(session.track(&alias, "video").unwrap().egress.subscriptions, 1);
+	assert!(session.track(&source, "video").is_none());
+	*current.lock().unwrap() = Unlisted::new(source, &second);
+	let mut fresh = consumer.request_gate(&auth, &path, None);
+	assert!(matches!(fresh.poll_select(waiter), Poll::Ready(Ok(()))));
+	assert_ne!(fresh.selected().unwrap().info().identity, held.info().identity);
+	assert_eq!(held.info().identity.as_ref(), Some(original.identity()));
+	let mut stale = consumer.request_gate(&auth, &path, Some(original.identity()));
+	assert!(matches!(stale.poll_select(waiter), Poll::Ready(Err(_))));
+	let _explicit = producer.route(alias, RouteOptions::default()).unwrap();
+	let explicit = consumer.request_gate(&auth, &path, None);
+	assert!(!explicit.pending());
+	assert!(!explicit.auth.allows());
+	auth.handle().authorize(&crate::auth::Grant::default());
+	assert!(old.auth.poll_denied(&kio::Waiter::noop()).is_ready());
 }

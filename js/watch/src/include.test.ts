@@ -8,6 +8,7 @@ import { key } from "../../json/src/key.test-util.ts";
 import { wireOf } from "../../net/src/wire.ts";
 import { Broadcast } from "./broadcast.ts";
 import { defined } from "./defined.test-util.ts";
+import { subscribeMedia } from "./media.ts";
 import { Sync } from "./sync.ts";
 import * as Text from "./text/index.ts";
 import { Source } from "./video/source.ts";
@@ -673,5 +674,54 @@ it("renders a selected transcript from an include when the root has no text", as
 		broadcast.close();
 		extra.close();
 		origin.close();
+	}
+});
+
+it("retries a refused direct include when its consumer is replaced", async () => {
+	const owner = new Origin.Producer();
+	const root = publish(owner, "room/main.hang");
+	const first = publish(owner, "room/first.hang");
+	const next = publish(owner, "room/next.hang");
+	const catalog = new Json.Snapshot.Producer<Catalog.Root>({
+		track: defined(next.createTrack(Catalog.TRACK)),
+		deltas: false,
+	});
+	let selected = first;
+	const parent = new Broadcast({
+		name: Path.from("room/main.hang"),
+		catalogFormat: "manual",
+		catalog: Catalog.RootSchema.parse({ include: { extra: { broadcast: "./extra.hang" } } }),
+		direct: {
+			status: new Signal("connected" as const),
+			consumeBroadcast: (path) => (path === "room/extra.hang" ? selected : root).consume(),
+		},
+	});
+	const selection = new Effect();
+	try {
+		const child = parent.include(selection, "extra");
+		await waitFor(child.out.status, (value) => value === "error");
+		catalog.update({ video: { renditions: { missing: video("vp8") } } }, key());
+		selected = next;
+		first.close();
+		await waitFor(child.out.status, (value) => value === "live");
+		expect(child.out.error.peek()).toBeUndefined();
+		await waitFor(parent.out.catalog, (value) => !!value?.video?.renditions["extra/missing"]);
+		await defined(
+			subscribeMedia(selection, {
+				broadcast: defined(child.out.active.peek()),
+				track: "missing",
+				priority: 0,
+				delay: new Signal({}),
+			}),
+		).closed;
+		await yieldNow();
+		expect(child.out.status.peek()).toBe("error");
+		expect(child.out.catalog.peek()?.video?.renditions.missing).toBeUndefined();
+		expect(parent.out.catalog.peek()?.video?.renditions["extra/missing"]).toBeUndefined();
+	} finally {
+		selection.close();
+		parent.close();
+		catalog.close();
+		owner.close();
 	}
 });

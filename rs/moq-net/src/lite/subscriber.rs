@@ -3138,6 +3138,18 @@ impl TracksRecv {
 }
 
 impl SourceServe {
+	fn gate(&self) -> crate::auth::Gate {
+		if self.route.is_none() {
+			crate::auth::Gate::direct(self.subscriber.auth.clone(), self.path.clone())
+		} else {
+			crate::auth::Gate::new(
+				self.subscriber.auth.clone(),
+				self.path.clone(),
+				crate::auth::Direction::Subscribe,
+			)
+		}
+	}
+
 	fn new(mut subscriber: Subscriber, minted: MintedSource) -> Self {
 		if subscriber.version.has_datagrams() && !subscriber.version.has_datagram_tracks() {
 			subscriber.legacy_datagrams = Default::default();
@@ -3183,11 +3195,7 @@ impl SourceServe {
 						listed: TracksListed::default(),
 						synced: false,
 						budget: kio::coop::Budget::new(32),
-						gate: crate::auth::Gate::new(
-							self.subscriber.auth.clone(),
-							self.path.clone(),
-							crate::auth::Direction::Subscribe,
-						),
+						gate: self.gate(),
 						unanswered: Some(self.dynamic.validity().start()),
 					});
 				}
@@ -3241,6 +3249,7 @@ impl kio::Task for SourceServe {
 			}
 			if let Poll::Ready(Ok(request)) = self.datagram_requests.poll_requested(waiter) {
 				let serve = DatagramServe::new(
+					self.gate(),
 					self.subscriber.clone(),
 					self.path.clone(),
 					(self.identity.clone(), self.node),
@@ -3379,6 +3388,7 @@ enum DatagramState {
 
 impl DatagramServe {
 	fn new(
+		gate: crate::auth::Gate,
 		subscriber: Subscriber,
 		path: Path,
 		(identity, node): (Option<crate::Identity>, Option<crate::route::NodeName>),
@@ -3389,7 +3399,7 @@ impl DatagramServe {
 		let id = subscriber.next_id.fetch_add(1, atomic::Ordering::Relaxed);
 		Self {
 			open: Default::default(),
-			gate: crate::auth::Gate::new(subscriber.auth.clone(), path.clone(), crate::auth::Direction::Subscribe),
+			gate,
 			_working: subscriber.session.work().start(),
 			closed: subscriber.session.clone(),
 			subscriber,
@@ -4874,6 +4884,9 @@ impl TrackServe {
 	/// Watches whether the session still lets us receive this broadcast from the peer:
 	/// our grant, and the ceiling on what the peer may publish.
 	fn gate(&self) -> crate::auth::Gate {
+		if self.route.is_none() {
+			return crate::auth::Gate::direct(self.subscriber.auth.clone(), self.path.clone());
+		}
 		crate::auth::Gate::new(
 			self.subscriber.auth.clone(),
 			self.path.clone(),
@@ -8212,12 +8225,14 @@ impl Drop for SubFillRun {
 		if matches!(self.state, SubFillState::Done) {
 			return;
 		}
-		let err = match self
-			.serve
-			.subscriber
-			.auth
-			.allows(crate::auth::Direction::Subscribe, self.serve.path.as_str())
-		{
+		let auth = &self.serve.subscriber.auth;
+		let direction = crate::auth::Direction::Subscribe;
+		let path = self.serve.path.as_str();
+		let allowed = match self.serve.route {
+			Some(_) => auth.allows(direction, path),
+			None => auth.within_limit(direction, path),
+		};
+		let err = match allowed {
 			false => Some(Error::Stream(crate::StreamError::Unauthorized)),
 			true => info_failed(&self.info),
 		};

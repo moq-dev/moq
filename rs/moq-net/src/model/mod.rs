@@ -72,15 +72,15 @@ pub mod origin {
 	#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 	pub(crate) use super::origin_impl::Footprint;
 	#[cfg(feature = "async")]
-	// private: capability gap
-	pub(crate) use super::origin_impl::Lookup;
-	#[cfg(feature = "async")]
 	pub(crate) use super::origin_impl::Mounted;
 	#[cfg(all(feature = "async", test))]
 	pub(crate) use super::origin_impl::filed;
+	#[cfg(feature = "async")]
+	// private: capability gap
+	pub(crate) use super::origin_impl::{Admission, Lookup};
 	pub use super::origin_impl::{
-		Claim, Config, Consumer, Cost, Driver, Incarnation, Link, Priority, Producer, Request, Requesting, Route,
-		RouteInfo, RouteOptions,
+		Claim, Config, Consumer, Cost, Driver, Incarnation, Link, ListedClaim, Priority, Producer, Request, Requester,
+		Requesting, Route, RouteInfo, RouteOptions, Unlisted, UnlistedClaim,
 	};
 	#[cfg(feature = "async")]
 	pub(crate) use super::origin_impl::{DirectParams, Lane, NodeFilter, validate_direct_path};

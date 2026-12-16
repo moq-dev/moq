@@ -946,9 +946,12 @@ async fn a_request_for_a_claim_shown_waits_for_its_route() {
 	let dial = crate::Client::new()
 		.with_versions(version.into())
 		.with_subscriber(reader.clone());
-	let serve = crate::Server::new()
-		.with_versions(version.into())
-		.with_publisher(subscriber.origin.consume());
+	let serve = crate::Server::new().with_versions(version.into()).with_publisher(
+		subscriber
+			.origin
+			.consume()
+			.with_unlisted(|_| panic!("an announced claim still landing its route is not an unlisted miss")),
+	);
 	let (_client, _server) = futures::join!(
 		async {
 			let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();

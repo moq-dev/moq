@@ -259,6 +259,7 @@ export default class MoqWatch extends HTMLElement {
 	// Broadcast configuration owned here and wired into `broadcast` as inputs.
 	#name = new Signal<Moq.Path.Valid>(Moq.Path.empty());
 	#follow = new Signal(true);
+	#direct = new Signal(false);
 	#catalogFormat = new Signal<CatalogFormat | undefined>(undefined);
 	#catalog = new Signal<Catalog.Root | undefined>(undefined);
 	#echo = new Signal<string | undefined>(undefined);
@@ -302,6 +303,7 @@ export default class MoqWatch extends HTMLElement {
 			enabled: this.#enabled,
 			name: this.#name,
 			follow: this.#follow,
+			direct: new Derived([this.#direct], (direct) => (direct ? this.connection : undefined)),
 			catalogFormat: this.#catalogFormat,
 			catalog: this.#catalog,
 			...this.controls,
@@ -640,6 +642,14 @@ export default class MoqWatch extends HTMLElement {
 	set audioPriority(value: number) {
 		this.controls.audio.priority.set(parsePriority("audio", String(value)));
 		this.#accept("audio-priority");
+	}
+
+	/** Read a known unlisted path directly on this connection. Overrides `follow`. */
+	get direct(): boolean {
+		return this.#direct.peek();
+	}
+	set direct(value: boolean) {
+		this.#direct.set(value);
 	}
 
 	/** Whether to follow the broadcast's announcements, waiting for one before subscribing, mirrored by the `follow` attribute. */

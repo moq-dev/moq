@@ -3,6 +3,18 @@ import type * as Moq from "@moq/net";
 import { Errors as NetError } from "@moq/net";
 import { type Effect, type Getter, type GetterInit, getter } from "@moq/signals";
 
+// A direct broadcast is lazy. Its first verdict may arrive on any media
+// subscription, even after the catalog finished or when it was supplied locally.
+// Key by the individual consumer handle, never by a shared path or session.
+type Refused = (track: string, error: Error) => void;
+const verdicts = new WeakMap<Moq.Broadcast.Consumer, Refused>();
+
+/** @internal */
+export function watchDirect(effect: Effect, consumer: Moq.Broadcast.Consumer, refused: Refused) {
+	verdicts.set(consumer, refused);
+	effect.cleanup(() => verdicts.delete(consumer));
+}
+
 /**
  * Open a media subscription at a fixed time or join live at its min delay. Once a seek
  * delivers its first group, keep that placement and apply live expiry there.
@@ -32,6 +44,13 @@ export function subscribeMedia(
 		.track(props.track)
 		.subscribe(Container.subscription(props.delay.peek(), { ranges: [initial] }));
 	effect.cleanup(() => subscriber.close());
+	if (verdicts.has(props.broadcast)) {
+		void subscriber.closed.then((error) => {
+			if (error && !effect.abort.aborted && NetError.retry(error) !== NetError.Retry.Same) {
+				verdicts.get(props.broadcast)?.(props.track, error);
+			}
+		});
+	}
 
 	effect.run((inner) => {
 		// A time start has no expiry. Once resolved, name its group as an already placed

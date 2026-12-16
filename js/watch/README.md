@@ -136,6 +136,26 @@ signals under `controls.video`, `controls.audio`, and `controls.text`.
 `Broadcast`, `Sync`, and the `Video`, `Audio`, and `Text` components remain
 available when an application needs a different pipeline.
 
+### Play a known unlisted broadcast
+
+Pass the connection directly to `Player` or `Broadcast` to request a path that
+doesn't appear in announcements, even when discovery is enabled.
+
+```typescript
+const player = new Watch.Player({
+    direct: connection,
+    name: Watch.Net.Path.from("replay/a"),
+    video: { canvas },
+});
+```
+
+On `<moq-watch>`, set the JavaScript property `watch.direct = true`. Direct
+playback uses the current session and reconnects with it. The relay checks
+permission for the mapped source. After a refusal, start a fresh request
+to retry. Use a stable path for the duration of
+playback, since separate tracks can be requested at different times.
+Setting `follow: false` alone still uses ordinary origin routing.
+
 ## UI Web Component
 
 `@moq/watch` includes a Web Component UI overlay (`<moq-watch-ui>`) with playback controls, volume, buffering indicator, unsupported catalog and codec notices, quality selector, and stats panel. It is built on top of `@moq/signals` with no framework dependency.

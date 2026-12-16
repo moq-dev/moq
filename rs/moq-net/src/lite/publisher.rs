@@ -183,12 +183,6 @@ impl Shared {
 		}
 	}
 
-	/// Watches whether the session still lets us serve `broadcast` to the peer: our
-	/// grant, and the ceiling on what the peer may subscribe to.
-	fn gate(&self, broadcast: &crate::Path) -> crate::auth::Gate {
-		crate::auth::Gate::new(self.auth.clone(), broadcast.clone(), crate::auth::Direction::Publish)
-	}
-
 	/// The routes a request for `identity` at `broadcast` resolves through when it names
 	/// the node `node` that claims it: this node's own when it serves the claim itself,
 	/// else the claim it follows to `node`. `None` when nothing reaches that node or the
@@ -1786,7 +1780,7 @@ struct RequestServe<R: Request> {
 	// The updates that arrived before the reply started, folded into one.
 	update: Option<Resolved<R>>,
 	/// Ends the request, even mid-reply, once the session stops allowing its broadcast.
-	gate: Option<crate::auth::Gate>,
+	gate: Option<crate::origin::Admission>,
 	// Log context, filled in after the decode. Relative to the origin's root, so a path
 	// too long under it is refused by the lookup, on this stream alone.
 	broadcast: crate::Path,
@@ -1877,7 +1871,8 @@ impl<R: Request> RequestServe<R> {
 
 	fn poll_serve(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		if let Some(gate) = &mut self.gate
-			&& gate.poll_denied(waiter).is_ready()
+			&& !gate.pending()
+			&& gate.auth.poll_denied(waiter).is_ready()
 		{
 			return Poll::Ready(Err(Error::Stream(StreamError::Unauthorized)));
 		}
@@ -1952,33 +1947,47 @@ impl<R: Request> RequestServe<R> {
 						self.subscription = Some((id, self.shared.subscriptions.hold()));
 					}
 					tracing::debug!(broadcast = %crate::path::Rooted(self.shared.origin.root(), &self.broadcast), track = %track, request = ?msg, "{} started", R::KIND);
-					// Checked before anything is resolved, so a broadcast the session does not
-					// allow is never served, not just cut off later.
-					let mut gate = self.shared.gate(R::target(&msg).0);
-					let denied = gate.poll_denied(waiter).is_ready();
-					self.gate = Some(gate);
 					self.state = RequestState::Resolve { msg, requesting: None };
-					if denied {
-						return Poll::Ready(Err(Error::Stream(StreamError::Unauthorized)));
-					}
 				}
 				RequestState::Resolve { msg, requesting } => {
-					if requesting.is_none() {
-						// The peer requested this exact path, so it has already seen an
-						// announcement for it. The immediate lookup resolves it at once, is
-						// served on demand by the route covering it (an `origin::Claim`), or
-						// errors when there is none.
+					if self.gate.is_none() {
+						// A claim can reach the reader before its route lands. Wait for that
+						// route and exclude the ingress peer before deciding this is a miss.
 						let origin = ready!(self.shared.poll_serving_origin(waiter));
-						let path = R::target(msg).0.clone();
-						let filtered =
-							self.shared
-								.poll_node_filter(origin, &path, R::identity(msg), R::node(msg), waiter);
-						let Some(origin) = ready!(filtered) else {
+						let path = R::target(msg).0;
+						let identity = R::identity(msg);
+						let node = R::node(msg);
+						let Some(origin) = ready!(self.shared.poll_node_filter(origin, path, identity, node, waiter))
+						else {
 							return Poll::Ready(Err(Error::Stream(StreamError::Unroutable)));
 						};
-						*requesting = Some(origin.lookup(path, R::identity(msg)).into_inner());
+						let mut admission = if node.is_some() {
+							crate::origin::Admission::table(crate::auth::Gate::new(
+								self.shared.auth.clone(),
+								path.clone(),
+								crate::auth::Direction::Publish,
+							))
+						} else {
+							origin.request_gate(&self.shared.auth, path, identity)
+						};
+						if !admission.pending() {
+							if admission.auth.poll_denied(waiter).is_ready() {
+								return Poll::Ready(Err(Error::Stream(StreamError::Unauthorized)));
+							}
+							*requesting = Some(origin.lookup(path.clone(), identity).into_inner());
+						}
+						self.gate = Some(admission);
 					}
-					let broadcast = ready!(requesting.as_ref().expect("requesting").poll_ok(waiter))?;
+					let broadcast = if let Some(lookup) = requesting {
+						ready!(lookup.poll_ok(waiter))?
+					} else {
+						let admission = self.gate.as_mut().expect("resolved origin");
+						ready!(admission.poll_select(waiter))?;
+						if admission.auth.poll_denied(waiter).is_ready() {
+							return Poll::Ready(Err(Error::Stream(StreamError::Unauthorized)));
+						}
+						admission.selected().expect("unlisted selection").clone()
+					};
 					// Any placeholder but `Decode`, so a failed start is answered on the stream.
 					let RequestState::Resolve { mut msg, .. } = std::mem::replace(
 						&mut self.state,

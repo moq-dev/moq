@@ -1,5 +1,6 @@
 use std::{
 	collections::{BTreeMap, HashMap},
+	panic::RefUnwindSafe,
 	path::PathBuf,
 	pin::Pin,
 	sync::{
@@ -1850,12 +1851,15 @@ impl Cluster {
 	}
 }
 
+type UnlistedHandler = dyn Fn(origin::Request<origin::UnlistedClaim>) + Send + Sync + RefUnwindSafe;
+
 /// The state a [`Cluster`] handle shares among its clones.
 ///
 /// Held once because the handle is cloned for every connection and every task serving it,
 /// and these fields are about a kilobyte.
 #[derive(Clone)]
 pub(crate) struct Shared {
+	unlisted: Arc<Mutex<Option<Arc<UnlistedHandler>>>>,
 	client_limits: moq_net::session::Limits,
 	peer_limits: moq_net::session::Limits,
 	peer_quic: crate::limits::Quic,
@@ -2338,6 +2342,7 @@ impl Cluster {
 			origin,
 			stats,
 			shared: Arc::new(Shared {
+				unlisted: Default::default(),
 				client_limits: client.resolve()?,
 				peer_limits: peer.resolve()?,
 				peer_quic: peer.quic,
@@ -2400,6 +2405,21 @@ impl Cluster {
 		result.inspect_err(|err| self.shared.refusals.record_auth(err, &request))
 	}
 
+	/// Handle unlisted claims on subsequently admitted client sessions across
+	/// all listeners. Peers never consult this handler. See [`origin::Consumer::with_unlisted`].
+	pub fn on_unlisted(
+		&self,
+		handler: impl Fn(origin::Request<origin::UnlistedClaim>) + Send + Sync + RefUnwindSafe + 'static,
+	) {
+		let previous = self
+			.shared
+			.unlisted
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.replace(Arc::new(handler));
+		drop(previous);
+	}
+
 	fn scope_session(&self, lease: auth::Lease, request: &moq_auth::Request) -> Result<Scoped, auth::Error> {
 		let mut admitted = self.scope_fixed(lease, request)?;
 		let mut bound = admitted.lease.granted().clone();
@@ -2412,10 +2432,22 @@ impl Cluster {
 		}
 		if request.role != Some(moq_auth::Role::Publisher) {
 			admitted.subscriber = self.subscriber(&bound).map(|origin| {
-				origin
+				let consumer = origin
 					.consume()
 					.with_hidden(bound.link.is_some())
-					.with_stats(admitted.stats.clone())
+					.with_stats(admitted.stats.clone());
+				if bound.link.is_none()
+					&& let Some(handler) = self
+						.shared
+						.unlisted
+						.lock()
+						.unwrap_or_else(PoisonError::into_inner)
+						.as_ref()
+				{
+					let handler = handler.clone();
+					return consumer.with_unlisted(move |request| handler(request));
+				}
+				consumer
 			});
 		}
 		Ok(admitted)

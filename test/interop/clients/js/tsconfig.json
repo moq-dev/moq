@@ -21,6 +21,7 @@
 		"capture-channel-count.browser.ts",
 		"buffering",
 		"watch-ui",
+		"unlisted.browser.ts",
 		"publish-ui.browser.ts",
 		"publish-ui",
 		"media.ts",

@@ -5,6 +5,7 @@ use std::{
 	collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
 	fmt,
 	num::{NonZeroU64, NonZeroUsize},
+	panic::RefUnwindSafe,
 	sync::Arc,
 	sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 	task::{Context, Poll, Wake, Waker, ready},
@@ -2952,7 +2953,7 @@ impl Producer {
 	/// An exact route at the absolute `full` path, answering `request` on its first
 	/// announce when it is a job's.
 	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
-	fn exact(&self, full: Path, options: RouteOptions, request: Option<Request>) -> Result<Route, Error> {
+	fn exact(&self, full: Path, options: RouteOptions, request: Option<ListedClaim>) -> Result<Route, Error> {
 		publish_path(&full)?;
 		if !self.scope.permits(&full) || !self.scope.publishes(&full) {
 			return Err(Error::Stream(crate::StreamError::Unauthorized));
@@ -3240,7 +3241,7 @@ impl Producer {
 				keepalive: std::sync::Mutex::new(Some(self.tasks.keepalive())),
 			}),
 			server: serve,
-			publisher,
+			publisher: publisher.map(Arc::new),
 		})
 	}
 
@@ -3574,7 +3575,7 @@ pub struct Claim {
 	server: kio::Shared<ServeState>,
 	/// Present for an application's claim, whose requests may create their own exact
 	/// routes. A session-forwarded request can only serve its peer's broadcast.
-	publisher: Option<Producer>,
+	publisher: Option<Arc<Producer>>,
 }
 
 /// What a [`Route`] and a [`Claim`] share: the advertisement and how it is changed.
@@ -3597,11 +3598,11 @@ struct RouteControl {
 	/// The identity and epoch the route advertises.
 	identity: (Identity, u64),
 	/// The request a job's route releases when it first announces.
-	request: Option<Request>,
+	request: Option<ListedClaim>,
 }
 
 impl RouteControl {
-	fn new(options: RouteOptions, announcement: &AnnounceProducer, request: Option<Request>) -> Self {
+	fn new(options: RouteOptions, announcement: &AnnounceProducer, request: Option<ListedClaim>) -> Self {
 		let identity = announcement.identity().expect("a route just inserted has its entries");
 		Self {
 			options,
@@ -3878,13 +3879,14 @@ impl Claim {
 			// discoverable via the weak cache across the same window.
 			let producer = state.requests.get(&path).expect("popped key must be pending").clone();
 			drop(state);
-			let request = Request {
+			let request = ListedClaim {
 				path,
 				producer,
 				home: self.server.clone(),
 				publisher: self.publisher.clone(),
 			};
-			if self.publisher.is_some() && self.publishes(&request.path) {
+			let request = Request(request);
+			if self.publisher.is_some() && self.publishes(request.path()) {
 				// Only a request pinned to this claim's identity reaches it while a broadcast
 				// this origin publishes wins the path, such as the job answering it: that
 				// stream is not the claim's, so the claim refuses rather than start another.
@@ -8686,9 +8688,77 @@ impl ServeState {
 	}
 }
 
+/// The viewer of an individual request. A shared, announced claim instead
+/// aggregates readers and has no single requester.
+pub struct Requester {
+	identity: Option<Identity>,
+	root: Path,
+	scope: OriginScope,
+	auth: crate::auth::Link,
+}
+
+impl Requester {
+	/// The identity the viewer pinned, if any.
+	pub fn identity(&self) -> Option<&Identity> {
+		self.identity.as_ref()
+	}
+
+	/// Whether this viewer can currently read an absolute, pre-mount path.
+	/// The session checks this independently for the lifetime of the answer.
+	pub fn permits(&self, source: &Path) -> bool {
+		self.scope.permits(source)
+			&& source.strip_prefix(&self.root).is_some_and(|relative| {
+				self.auth
+					.within_limit(crate::auth::Direction::Publish, relative.as_str())
+			})
+	}
+}
+
+/// A local selection. Clone the same selection for repeated requests and create
+/// a fresh one when replacing its contents. Existing reads retain their selection.
+/// Direct requests only name a path, so keep the mapping stable across separate
+/// requests that need the same content (for example, a catalog and its media).
+#[derive(Clone)]
+#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "session answers are async-only"))]
+pub struct Unlisted {
+	identity: Identity,
+	source: Path,
+	broadcast: broadcast::Consumer,
+}
+
+impl Unlisted {
+	/// Bind a fresh identity to a held broadcast and the absolute path authorizing it.
+	pub fn new(source: Path, broadcast: impl Consume<broadcast::Consumer>) -> Self {
+		Self {
+			identity: Identity::random(),
+			source,
+			broadcast: broadcast.consume(),
+		}
+	}
+
+	/// The identity a pinned request must name to read this selection.
+	pub fn identity(&self) -> &Identity {
+		&self.identity
+	}
+}
+
+type Handler = dyn Fn(Request<UnlistedClaim>) + Send + Sync + RefUnwindSafe;
+type Reply = Option<Result<Unlisted, Error>>;
+
+/// An individual viewer's claim on a table miss. Only an authorized
+/// selection can answer it. Dropping the request refuses it.
+pub struct UnlistedClaim {
+	path: Path,
+	requester: Arc<Requester>,
+	producer: kio::Producer<Reply>,
+}
+
 /// A pending request for a broadcast to be served on demand.
 ///
-/// Yielded by [`Claim::poll_requested`]. The requester is awaiting inside
+/// For an [unlisted claim](Consumer::with_unlisted), inspect the requester
+/// and answer with `serve_unlisted` or `reject` on `Request<UnlistedClaim>`.
+///
+/// For a listed claim, yielded by [`Claim::poll_requested`]. The requester is awaiting inside
 /// [`Consumer::request`]. Answer it one of three ways: [`serve`](Self::serve) a
 /// broadcast already held, under the prefix route's identity; create the path's own
 /// exact route with [`route`](Self::route), a stream of its own; or
@@ -8701,7 +8771,10 @@ impl ServeState {
 ///     request.serve(broadcast);
 /// }
 /// ```
-pub struct Request {
+pub struct Request<C = ListedClaim>(C);
+
+/// A listed claim shared by all readers waiting on the same path.
+pub struct ListedClaim {
 	// Absolute path that was requested.
 	path: Path,
 
@@ -8715,13 +8788,47 @@ pub struct Request {
 
 	// Applications can create routes in this origin; a session-forwarded request
 	// can only serve its peer's already-routed broadcast.
-	publisher: Option<Producer>,
+	publisher: Option<Arc<Producer>>,
+}
+
+impl Request<UnlistedClaim> {
+	/// The absolute path that was requested.
+	pub fn path(&self) -> &Path {
+		&self.0.path
+	}
+
+	/// The viewer whose grant will govern this selection.
+	pub fn requester(&self) -> &Requester {
+		&self.0.requester
+	}
+
+	/// Serve an unlisted selection under its source grant.
+	pub fn serve_unlisted(self, selection: Unlisted) {
+		self.answer(Ok(selection));
+	}
+
+	/// Refuse this viewer's request.
+	pub fn reject(self, err: Error) {
+		self.answer(Err(err));
+	}
+
+	fn answer(self, answer: Result<Unlisted, Error>) {
+		if let Ok(mut pending) = self.0.producer.write() {
+			*pending = Some(answer);
+		}
+	}
+
+	/// Ready once the viewer no longer waits for the answer.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_unwanted(&self, waiter: &kio::Waiter) -> Poll<()> {
+		self.0.producer.poll_wanted_changed(waiter, true).map(|_| ())
+	}
 }
 
 impl Request {
 	/// The absolute path that was requested.
 	pub fn path(&self) -> &Path {
-		&self.path
+		&self.0.path
 	}
 
 	/// Answer with the path's own exact route, owning a new broadcast.
@@ -8748,12 +8855,13 @@ impl Request {
 	/// nothing, once the request was released or its prefix route retracted. Otherwise it
 	/// fails as [`Producer::route`] does.
 	pub fn route(self, options: RouteOptions) -> Result<Route, Error> {
-		let publisher = self
+		let claim = self.0;
+		let publisher = claim
 			.publisher
 			.clone()
 			.ok_or(Error::Stream(crate::StreamError::Unroutable))?;
-		let path = self.path.clone();
-		publisher.exact(path, options, Some(self))
+		let path = claim.path.clone();
+		publisher.exact(path, options, Some(claim))
 	}
 
 	/// Serve a held broadcast under this prefix route without announcing an exact route.
@@ -8763,14 +8871,14 @@ impl Request {
 	/// route to serve different content there. For a job that may restart independently,
 	/// use [`Self::route`], whose route carries its own identity.
 	pub fn serve(self, broadcast: impl Consume<broadcast::Consumer>) {
-		let broadcast = broadcast.consume();
-		let _ = ServeState::resolve(&self.home, &self.path, &self.producer, Ok(broadcast));
-		// `self.producer` drops here, closing the channel; the value is still observable.
+		let claim = self.0;
+		let _ = ServeState::resolve(&claim.home, &claim.path, &claim.producer, Ok(broadcast.consume()));
 	}
 
 	/// Reject the request, resolving every awaiting requester with `err`.
 	pub fn reject(self, err: Error) {
-		let _ = ServeState::resolve(&self.home, &self.path, &self.producer, Err(err));
+		let claim = self.0;
+		let _ = ServeState::resolve(&claim.home, &claim.path, &claim.producer, Err(err));
 	}
 
 	/// Ready once no requester waits on the answer any more: each left, or the relay
@@ -8779,11 +8887,11 @@ impl Request {
 	pub fn poll_unwanted(&self, waiter: &kio::Waiter) -> Poll<()> {
 		// A front adds a requester only through `kio::Producer::join`, which never takes
 		// the count from zero, so once unwanted it stays so.
-		self.producer.poll_wanted_changed(waiter, true).map(|_| ())
+		self.0.producer.poll_wanted_changed(waiter, true).map(|_| ())
 	}
 }
 
-impl Drop for Request {
+impl Drop for ListedClaim {
 	fn drop(&mut self) {
 		// Handed off but neither accepted nor rejected: drop the still-pending entry so its
 		// producer clone (plus this one) closes the channel, resolving coalesced requesters to
@@ -9158,6 +9266,7 @@ impl Consume<track::Consumer> for track::Consumer {
 /// resolve a path into a broadcast, call [`Self::request`].
 #[derive(Clone)]
 pub struct Consumer {
+	unlisted: Option<Arc<Handler>>,
 	// Identity of the origin this consumer was derived from.
 	node: NonZeroU64,
 	max_hops: NonZeroUsize,
@@ -9214,9 +9323,170 @@ pub struct Consumer {
 	timers: Deadlines,
 }
 
+#[cfg(feature = "async")]
+struct Miss {
+	state: Resolution,
+	path: Path,
+	requester: Arc<Requester>,
+	stats: stats::Scope,
+}
+
+#[cfg(feature = "async")]
+enum Resolution {
+	Pending { handler: Arc<Handler>, name: Path },
+	Asked(kio::Consumer<Reply>),
+}
+
+#[cfg(feature = "async")]
+enum Source {
+	Table,
+	Miss(Box<Miss>),
+	Selected(Box<broadcast::Consumer>),
+}
+
+/// A session request retains its own authority, never shared with other
+/// requests for the same path. A joining FETCH inherits just the authority.
+#[cfg(feature = "async")]
+pub(crate) struct Admission {
+	pub auth: crate::auth::Gate,
+	source: Source,
+}
+
+#[cfg(feature = "async")]
+impl Admission {
+	pub fn table(gate: crate::auth::Gate) -> Self {
+		Self {
+			auth: gate,
+			source: Source::Table,
+		}
+	}
+
+	pub fn pending(&self) -> bool {
+		matches!(self.source, Source::Miss(_))
+	}
+
+	pub fn selected(&self) -> Option<&broadcast::Consumer> {
+		match &self.source {
+			Source::Selected(broadcast) => Some(broadcast),
+			_ => None,
+		}
+	}
+
+	/// Run the handler only after request credentials have joined the session.
+	pub fn poll_select(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
+		let Source::Miss(miss) = &mut self.source else {
+			return Poll::Ready(Ok(()));
+		};
+		let answer = loop {
+			match &miss.state {
+				Resolution::Pending { handler, name } => {
+					let producer = kio::Producer::default();
+					let answer = producer.consume();
+					handler(Request(UnlistedClaim {
+						path: name.clone(),
+						requester: miss.requester.clone(),
+						producer,
+					}));
+					miss.state = Resolution::Asked(answer);
+				}
+				Resolution::Asked(answer) => break answer,
+			}
+		};
+		let answer = ready!(answer.poll(waiter, |state| match &**state {
+			Some(answer) => Poll::Ready(answer.clone()),
+			None => Poll::Pending,
+		}))
+		.map_err(|_| Error::Stream(crate::StreamError::Unroutable))??;
+		if miss.requester.identity().is_some_and(|id| id != answer.identity()) {
+			return Poll::Ready(Err(Error::Stream(crate::StreamError::Unroutable)));
+		}
+		let Some(source) = answer
+			.source
+			.strip_prefix(&miss.requester.root)
+			.filter(|_| miss.requester.scope.permits(&answer.source))
+		else {
+			return Poll::Ready(Err(Error::Stream(crate::StreamError::Unauthorized)));
+		};
+		self.auth.select(source);
+		self.source = Source::Selected(Box::new(
+			answer
+				.broadcast
+				.with_incarnation(Incarnation(answer.identity, 0))
+				.with_path(miss.path.clone())
+				.with_stats(miss.stats.clone()),
+		));
+		Poll::Ready(Ok(()))
+	}
+}
+
 impl Consumer {
+	/// Handle session requests on a table miss without creating any advertisement.
+	/// The consumer's static scope must cover both names. The live session
+	/// subscribe limit must cover the selected source. The peer must allow
+	/// publication at the requested name.
+	///
+	/// The handler receives an owned [`Request<UnlistedClaim>`](Request) outside the table lock. It can
+	/// hand the request to another task for asynchronous resolution. Do not
+	/// block the driver. Dropping the request refuses it.
+	pub fn with_unlisted(
+		mut self,
+		handler: impl Fn(Request<UnlistedClaim>) + Send + Sync + RefUnwindSafe + 'static,
+	) -> Self {
+		self.unlisted = Some(Arc::new(handler));
+		self
+	}
+
+	#[cfg(feature = "async")]
+	pub(crate) fn request_gate(&self, auth: &crate::auth::Link, path: &Path, identity: Option<&Identity>) -> Admission {
+		let gate = crate::auth::Gate::new(auth.clone(), path.clone(), crate::auth::Direction::Publish);
+		let mut admission = Admission::table(gate);
+		let Some(handler) = &self.unlisted else {
+			return admission;
+		};
+		let Ok(named) = self.root.join(path) else {
+			return admission;
+		};
+		if self.link != Link::Local
+			|| !self.scope.permits(&named)
+			|| !auth.within_grant(crate::auth::Direction::Publish, path.as_str())
+		{
+			return admission;
+		}
+		let Some(absolute) = self.scope.resolve(&named) else {
+			return admission;
+		};
+		{
+			let state = self.shared.lock();
+			let horizon = self.horizon.effective(&state.routes, &absolute);
+			if state.closed
+				|| state
+					.best_route(&absolute, horizon, &HashSet::new(), |_| true)
+					.is_some()
+			{
+				return admission;
+			}
+		}
+		let requester = Arc::new(Requester {
+			root: self.root.clone(),
+			scope: self.scope.clone(),
+			identity: identity.cloned(),
+			auth: auth.clone(),
+		});
+		admission.source = Source::Miss(Box::new(Miss {
+			state: Resolution::Pending {
+				handler: handler.clone(),
+				name: named.clone(),
+			},
+			path: path.clone(),
+			requester,
+			stats: self.stats.egress(&named),
+		}));
+		admission
+	}
+
 	fn from_producer(producer: &Producer, stats: stats::Session) -> Self {
 		Self {
+			unlisted: None,
 			node: producer.node,
 			max_hops: producer.max_hops,
 			scope: producer.scope.clone(),
@@ -9303,6 +9573,7 @@ impl Consumer {
 		// is the same whichever handle creates it. No `..self` here, so a new per-handle
 		// field cannot leak in.
 		let own = |upstream, local| Self {
+			unlisted: None,
 			node: self.node,
 			max_hops: self.max_hops,
 			scope: OriginScope::default(),

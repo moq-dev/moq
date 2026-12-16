@@ -193,6 +193,7 @@ interface SubscribeSetup {
  * reads a fetch the old one opened.
  */
 interface Consumed {
+	readonly direct?: boolean;
 	readonly identity?: Identity.Valid;
 	readonly id?: number;
 	readonly valid?: AbortSignal;
@@ -204,6 +205,7 @@ interface Consumed {
 // What a request names to pin it: the serving identity, and on lite-07 its publisher node and the
 // depth of the route's prefix.
 interface Pin {
+	readonly direct?: boolean;
 	readonly identity?: Identity.Valid;
 	readonly node?: bigint;
 	readonly depth?: number;
@@ -596,8 +598,9 @@ export class Subscriber {
 	}
 
 	// Whether our grant no longer lets us subscribe to `broadcast`.
-	#denied(broadcast: Path.Valid): boolean {
-		return members(this.#grant, "subscribe")?.matches(broadcast) === false;
+	#denied(broadcast: Path.Valid, source: Consumed): boolean {
+		// A direct name may be authorized by its source, known only to the peer.
+		return !source.direct && members(this.#grant, "subscribe")?.matches(broadcast) === false;
 	}
 
 	/**
@@ -1094,6 +1097,7 @@ export class Subscriber {
 	/** Consume a named broadcast directly over this session without coupling to announcement state. */
 	consumeDirect(path: Path.Valid): broadcast.Consumer {
 		const consumed = {
+			direct: true,
 			identity: undefined,
 			id: this.#consumeNext++,
 			valid: undefined,
@@ -1188,7 +1192,7 @@ export class Subscriber {
 		};
 		void unused();
 		const grant = changes(this.#grant)?.subscribe(() => {
-			if (this.#denied(path)) cancel.abort(unauthorized(path));
+			if (this.#denied(path, consumed)) cancel.abort(unauthorized(path));
 		});
 		try {
 			if (
@@ -1202,7 +1206,7 @@ export class Subscriber {
 				until: () => Promise.resolve(request.closed),
 			});
 			if (ready === false) throw new StreamError(StreamCode.Cancel);
-			if (this.#denied(path)) throw unauthorized(path);
+			if (this.#denied(path, consumed)) throw unauthorized(path);
 			signal.throwIfAborted();
 			if (!hasDatagramTracks(this.version)) {
 				await this.#legacyDatagramRequest(consumed, consumer, request, signal);
@@ -1358,9 +1362,9 @@ export class Subscriber {
 		const refused = unauthorized(broadcast);
 		const revoked = new AbortController();
 		const disposeGrant = changes(this.#grant)?.subscribe(() => {
-			if (this.#denied(broadcast)) revoked.abort(refused);
+			if (this.#denied(broadcast, consumed)) revoked.abort(refused);
 		});
-		if (this.#denied(broadcast)) {
+		if (this.#denied(broadcast, consumed)) {
 			disposeGrant?.();
 			lister.abort(refused);
 			return;
@@ -1487,7 +1491,7 @@ export class Subscriber {
 			legacyKey: JSON.stringify([consumed.id, request.name]),
 		};
 		const disposeGrant = changes(this.#grant)?.subscribe(() => {
-			if (state.revoked || !this.#denied(broadcast)) return;
+			if (state.revoked || !this.#denied(broadcast, consumed)) return;
 			state.revoked = refused;
 			console.debug(`subscribe revoked: id=${id} broadcast=${broadcast} track=${request.name}`);
 			state.cancel.abort(refused);
@@ -1495,7 +1499,7 @@ export class Subscriber {
 			state.stream?.abort(refused);
 		});
 		try {
-			if (this.#denied(broadcast)) {
+			if (this.#denied(broadcast, consumed)) {
 				request.reject(refused);
 				return;
 			}
@@ -2223,7 +2227,7 @@ export class Subscriber {
 		}
 		await this.#auth?.ready(broadcast, "subscribe", { signal: hold });
 		hold?.throwIfAborted();
-		if (this.#denied(broadcast)) throw unauthorized(broadcast);
+		if (this.#denied(broadcast, pin)) throw unauthorized(broadcast);
 		const deadline = new Deadline();
 		const { info, stream } = await deadline.wait(this.#trackInfo(broadcast, pin, track, hold, deadline));
 		if (hold && !hold.aborted) hold.addEventListener("abort", () => stream.close(), { once: true });
@@ -2341,10 +2345,10 @@ export class Subscriber {
 				throw new StreamError(StreamCode.Cancel, { message: "cancel" });
 			}
 			const disposeGrant = changes(this.#grant)?.subscribe(() => {
-				if (this.#denied(broadcast)) hooks.abortGroup(group, refused);
+				if (this.#denied(broadcast, consumed)) hooks.abortGroup(group, refused);
 			});
 			void group.closed.then(() => disposeGrant?.());
-			if (this.#denied(broadcast)) throw refused;
+			if (this.#denied(broadcast, consumed)) throw refused;
 
 			const { identity, valid } = consumed;
 			const cancel = new AbortController();
@@ -2721,7 +2725,7 @@ export class Subscriber {
 				while ((await this.#auth?.ready(broadcast, "subscribe", { signal, until: () => leaving })) === false) {
 					if (left.signal.aborted) return fresh;
 				}
-				if (this.#denied(broadcast)) throw unauthorized(broadcast);
+				if (this.#denied(broadcast, consumed)) throw unauthorized(broadcast);
 				const opened = await this.#exchange(
 					{ sendOrder: sendOrder({ priority }), version: this.version },
 					async (stream) => {

@@ -901,3 +901,103 @@ async fn runner_yields_after_an_immediately_closed_session() {
 	run.await.unwrap();
 	assert_eq!(node.shutdown.drained().await.forced, 0);
 }
+
+// Older wires admit a subscription optimistically, then report refusal on its first read.
+async fn refused(broadcast: &moq_net::broadcast::Consumer, name: &str) -> bool {
+	let Ok(mut sub) = broadcast.track(name).unwrap().subscribe(None).await else {
+		return true;
+	};
+	sub.recv_group().await.is_err()
+}
+
+fn read_grant(source: &str) -> moq_auth::Grant {
+	moq_auth::Grant::new(moq_auth::Prefixes::new(), source.parse::<moq_auth::Prefix>().unwrap())
+}
+
+async fn viewer(
+	cluster: &Cluster,
+	version: moq_net::Version,
+	grant: moq_auth::Grant,
+) -> (moq_net::Session, moq_auth::lease::Producer) {
+	let (auth, mut admissions) = auth::Auth::embedded("relay");
+	let (owner, lease) = moq_auth::lease::Producer::new(grant);
+	let received = moq_relay::sim::origin();
+	let mut routes = received.consume().with_hidden(true).routes();
+	let client = moq_net::Client::new().with_subscriber(received);
+	let (session, ()) = futures::future::join(crate::memory::connect(client, version, cluster, &auth), async {
+		admissions.next().await.unwrap().grant(lease);
+	})
+	.await;
+	let session = session.unwrap();
+	kio::wait(|waiter| routes.poll_synced(waiter)).await;
+	assert!(routes.poll_next(&kio::Waiter::noop()).is_pending());
+	(session, owner)
+}
+
+#[kio::test]
+async fn unlisted_direct_reads_follow_each_viewers_source_grant() {
+	use moq_net::{Path, broadcast, origin, track};
+	for &version in moq_net::Version::ALL {
+		let recording = broadcast::Info::new().produce();
+		let video = recording
+			.create_track(
+				"video",
+				track::Info::default().with_timescale(moq_net::Timescale::MILLI),
+			)
+			.unwrap();
+		let _audio = recording.create_track("audio", track::Info::default()).unwrap();
+		let answer = origin::Unlisted::new(Path::from_static("camera/a"), &recording);
+		let cluster = crate::memory::cluster();
+		cluster.on_unlisted(move |request| {
+			if request.path().as_str() == "replay/a" {
+				request.serve_unlisted(answer.clone());
+			}
+		});
+		let (first, narrow) = viewer(&cluster, version, read_grant("camera/a")).await;
+		let (second, _keep) = viewer(&cluster, version, read_grant("camera")).await;
+		let (denied, _deny) = viewer(&cluster, version, read_grant("replay")).await;
+		let a = first.consume_broadcast("replay/a").unwrap();
+		let b = second.consume_broadcast("replay/a").unwrap();
+		let mut one = a.track("video").unwrap().subscribe(None).await.unwrap();
+		let mut two = b.track("video").unwrap().subscribe(None).await.unwrap();
+		let blocked = denied.consume_broadcast("replay/a").unwrap();
+		assert!(refused(&blocked, "video").await, "{version}");
+		if let Some(grant) = first.auth().grant().peek() {
+			assert!(grant.subscribe.matches("camera/a"));
+			assert!(!grant.subscribe.matches("replay/a"));
+			assert!(grant.publish.is_empty());
+		}
+		let send = |ms, payload: &'static [u8]| {
+			video
+				.append_group(Frame::new(moq_net::Timestamp::from_millis(ms).unwrap(), payload))
+				.unwrap()
+				.finish()
+				.unwrap();
+		};
+		send(0, b"first");
+		for sub in [&mut one, &mut two] {
+			let mut group = sub.recv_group().await.unwrap().unwrap();
+			assert_eq!(group.read_frame().await.unwrap().unwrap().payload, b"first".as_ref());
+		}
+		narrow.update(read_grant("camera/b"));
+		assert!(one.recv_group().await.is_err(), "{version}");
+		assert!(refused(&a, "audio").await, "{version}");
+		send(1, b"next");
+		let mut group = two.recv_group().await.unwrap().unwrap();
+		assert_eq!(group.read_frame().await.unwrap().unwrap().payload, b"next".as_ref());
+		let mut routes = cluster.origin.consume().with_hidden(true).routes();
+		kio::wait(|waiter| routes.poll_synced(waiter)).await;
+		assert!(routes.poll_next(&kio::Waiter::noop()).is_pending());
+	}
+}
+
+#[kio::test]
+async fn peers_never_consult_the_unlisted_resolver() {
+	let cluster = crate::memory::cluster();
+	cluster.on_unlisted(|_| panic!("a peer must not reach the local resolver"));
+	let mut grant = read_grant("replay");
+	grant.link = Some(Link::Peer);
+	let (peer, _lease) = viewer(&cluster, newest(), grant).await;
+	let alias = peer.consume_broadcast("replay/a").unwrap();
+	assert!(refused(&alias, "video").await);
+}
