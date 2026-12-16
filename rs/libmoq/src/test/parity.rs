@@ -208,6 +208,7 @@ fn client_once_and_server_quic_options_parse() {
 
 #[test]
 fn session_tokens_and_grants() {
+	crate::ffi::start_host_clock();
 	let served = id(moq_origin_create());
 	let server_cb = Callback::new();
 	let (server, addr, fingerprint) = listen(&server_cb);

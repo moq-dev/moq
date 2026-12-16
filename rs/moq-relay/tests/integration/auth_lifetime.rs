@@ -1399,6 +1399,7 @@ async fn the_drain_waits_for_a_closed_session_to_report_its_end() {
 /// with a client certificate, and over WebSocket where none can be presented.
 #[tokio::test]
 async fn a_certificate_admits_only_what_the_server_grants() {
+	kio::clock::host_time(); // QUIC over real UDP.
 	let _ = rind_rustls::default_provider().install_default();
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (root, client_cert, client_key) = signed_client(dir.path());
@@ -1509,6 +1510,7 @@ async fn an_mtls_client_ingests_here() {
 /// asks nobody for a certificate, so the same peer dialing it arrives anonymous.
 #[tokio::test]
 async fn the_cluster_listener_requires_a_certificate() {
+	kio::clock::host_time(); // QUIC over real UDP.
 	let _ = rind_rustls::default_provider().install_default();
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (root, client_cert, client_key) = signed_client(dir.path());
@@ -1628,6 +1630,7 @@ async fn the_cluster_listener_requires_a_certificate() {
 /// entering from, admitted by `moq auth serve` with the peer link role when requested,
 /// or `None` when it entered here.
 async fn mtls_route_source(mtls_peer: bool) -> Option<moq_net::NodeId> {
+	kio::clock::host_time(); // QUIC over real UDP.
 	let _ = rind_rustls::default_provider().install_default();
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (root, client_cert, client_key) = signed_client(dir.path());

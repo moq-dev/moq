@@ -16670,7 +16670,7 @@ rec {
           {
             name = "kio";
             packageId = "kio";
-            features = [ "runtime" ];
+            features = [ "manual" ];
           }
           {
             name = "moq-tokio";

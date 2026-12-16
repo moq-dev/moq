@@ -60,7 +60,15 @@ impl std::ops::Deref for Runtime {
 
 /// The runtime, started on first use.
 pub(crate) fn runtime() -> &'static Runtime {
-	RUNTIME.get_or_init(|| Runtime::new(false))
+	RUNTIME.get_or_init(|| Runtime::new(cfg!(test)))
+}
+
+/// Start the binding runtime on the host clock for real I/O, driver tests and benchmarks.
+#[cfg(test)]
+pub(crate) fn start_host_clock() {
+	kio::clock::host_time();
+	let runtime = RUNTIME.get_or_init(|| Runtime::new(false));
+	assert!(runtime.clock.is_none(), "run under nextest");
 }
 
 /// Start the runtime on a [`kio::clock::Manual`] clock that only a test moves.

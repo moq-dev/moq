@@ -4,7 +4,7 @@ use moq_video::{I420, Size, Surface};
 
 /// A progressive bitstream carrying alternating fields. A size change could
 /// hide the comb by averaging rows, so check this at native resolution.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn always_filters_mislabelled_video() {
 	let mut config = Config::default();
 	config.encoder.backend = moq_video::encode::Backend::Software;

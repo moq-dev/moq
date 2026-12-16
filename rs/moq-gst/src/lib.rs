@@ -7,6 +7,8 @@ mod block;
 mod connection;
 mod sink;
 mod source;
+#[cfg(test)]
+mod test;
 
 use block::block_on;
 
