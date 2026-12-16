@@ -16,7 +16,6 @@ import { waitFor } from "../wait-for.test-util.ts";
 import { stubSupport } from "../webcodecs.test-util.ts";
 import { Decoder } from "./decoder.ts";
 import { Source } from "./source.ts";
-import { supported } from "./supported.ts";
 
 function config(fields: Record<string, unknown>): Catalog.VideoConfig {
 	return Catalog.VideoConfigSchema.parse({
@@ -253,12 +252,14 @@ async function guardedPlayback(
 	lookahead = 0,
 	{
 		fields = {},
+		backup,
 		initial,
 		feeds,
 		priority,
 		prefill,
 	}: {
 		fields?: Partial<Catalog.VideoConfig>;
+		backup?: Promise<boolean>;
 		initial?: Delay;
 		feeds?: Feeds;
 		priority?: Signal<number>;
@@ -294,9 +295,12 @@ async function guardedPlayback(
 		return read;
 	});
 	if (live) next.mockRestore();
+	const probes: string[] = [];
 	class Codec {
 		// Like Safari, which rejects `avc3.*` but decodes the same stream as `avc1.*`.
 		static async isConfigSupported(config: VideoDecoderConfig) {
+			probes.push(config.codec);
+			if (backup !== undefined && config.codec === "vp8") return { supported: await backup, config };
 			return { supported: !config.codec.startsWith("avc3."), config };
 		}
 		state = "unconfigured";
@@ -384,7 +388,9 @@ async function guardedPlayback(
 	let mediaProducer = producer;
 	const active = new Signal<Moq.Broadcast.Consumer>(producer.consume());
 	const media = new Signal<Moq.Broadcast.Consumer>(producer.consume());
-	const catalog = new Signal<Catalog.Root>({ video: { renditions: { video } } });
+	const renditions: Record<string, Catalog.VideoConfig> =
+		backup !== undefined ? { backup: config({ codec: "vp8", preference: -1 }), video } : { video };
+	const catalog = new Signal<Catalog.Root>({ video: { renditions } });
 	const broadcast = new Signal<Broadcast | undefined>({
 		in: { name: new Signal(Moq.Path.from("watched")) },
 		out: { catalog, active },
@@ -443,6 +449,7 @@ async function guardedPlayback(
 		switchRendition(track = "replacement", fields: Partial<Catalog.VideoConfig> = {}) {
 			catalog.set({ video: { renditions: { [track]: { ...video, ...fields } } } });
 		},
+		probes,
 		configures,
 		enabled,
 		catalog,
@@ -595,13 +602,36 @@ it("promoting from no active track holds its picture and timestamp until a frame
 	}
 });
 
+it("plays buffered video while a fallback probe hangs and keeps the decoder when it resolves", async () => {
+	const clock = manualAt(0);
+	const backup = Promise.withResolvers<boolean>();
+	const feeds = new Feeds();
+	const playback = await guardedPlayback("legacy", [], [], false, 1000, { backup: backup.promise, feeds });
+	try {
+		feeds.push(0, sample(0n, 0), sample(0n, 100_000, false));
+		await clock.advance(100);
+		expect(playback.sync.playing.peek()).toBe(true);
+		expect(playback.decoder.out.frame.peek()?.timestamp).toBe(100_000);
+		expect(playback.probes).toEqual(["avc1.640028", "vp8"]);
+		backup.resolve(true);
+		await clock.advance(0);
+		expect(Object.keys(playback.decoder.source.out.available.peek())).toEqual(["backup", "video"]);
+		expect(playback.codecs.peek()).toBe(1);
+		expect(playback.closed.size).toBe(0);
+	} finally {
+		playback.close();
+		clock.installed.close();
+	}
+});
+
 it("configures an avc3 rendition with the avc1 string WebCodecs accepted, leaving the catalog untouched", async () => {
 	const playback = await guardedPlayback("legacy", [sample(10n, 1000)], [], false, 0, {
 		fields: { codec: "avc3.640028" },
 	});
 	try {
 		const rendition = playback.catalog.peek().video?.renditions?.video;
-		expect(rendition && (await supported(rendition))).toBe(true);
+		expect(playback.probes).toEqual(["avc3.640028", "avc1.640028"]);
+		expect(playback.decoder.source.out.config.peek()?.codec).toBe("avc3.640028");
 		expect(rendition?.codec).toBe("avc3.640028");
 		expect(playback.configures.at(-1)?.codec).toBe("avc1.640028");
 	} finally {

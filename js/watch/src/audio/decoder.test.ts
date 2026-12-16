@@ -2239,6 +2239,8 @@ it("starts above the decoded audio floor without expanding PCM storage", async (
 });
 
 it("waits for video support before allowing audio-only startup", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
 	const playback = await play(Duration.millis(100), true);
 	let resolve!: (supported: boolean) => void;
 	using _decoder = stubSupport({
@@ -2250,6 +2252,7 @@ it("waits for video support before allowing audio-only startup", async () => {
 	const source = new VideoSource({
 		broadcast: {
 			out: {
+				active: new Signal(undefined),
 				catalog: new Signal({
 					video: {
 						renditions: {
@@ -2267,6 +2270,9 @@ it("waits for video support before allowing audio-only startup", async () => {
 		const ring = playback.rings()[0];
 		expect(ring).toBeDefined();
 		expect(ring.read([new Float32Array(960), new Float32Array(960)])).toBe(0);
+		await clock.advance(Duration.millis(201));
+		expect(playback.sync.playing.peek()).toBe(false);
+		expect(ring.read([new Float32Array(960), new Float32Array(960)])).toBe(0);
 		resolve(false);
 		await waitFor(playback.sync.playing, (value) => Boolean(value));
 		expect(ring.read([new Float32Array(960), new Float32Array(960)])).toBe(960);
@@ -2274,6 +2280,7 @@ it("waits for video support before allowing audio-only startup", async () => {
 		video.close();
 		source.close();
 		playback.close();
+		installed.close();
 	}
 });
 

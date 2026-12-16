@@ -116,7 +116,10 @@ test("the badge says CONNECTING or DISCONNECTED in place of OFFLINE, and a refus
 				out: { catalog: new Signal(undefined), config: new Signal(undefined), error: new Signal(undefined) },
 			},
 		},
-		audio: { in: { enabled: new Signal(false) }, source: { out: { catalog: new Signal(undefined) } } },
+		audio: {
+			in: { enabled: new Signal(false) },
+			source: { out: { catalog: new Signal(undefined), error: new Signal(undefined) } },
+		},
 		broadcast: { out: { status: new Signal("connecting"), error: new Signal(undefined) } },
 		sync: { out: { delay: new Signal({ asMillis: () => 0 }) } },
 	} as unknown as MoqWatch;

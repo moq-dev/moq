@@ -2,34 +2,17 @@ import { Duration, type Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Moq from "@moq/net";
-import {
-	type Computed,
-	Derived,
-	Effect,
-	type Getter,
-	getter,
-	type Inputs,
-	Once,
-	type Readonlys,
-	Signal,
-} from "@moq/signals";
+import { Derived, Effect, type Getter, getter, type Inputs, Once, type Readonlys, Signal } from "@moq/signals";
 import { rotateDimensions } from "@moq/video";
 import { base64ToBytes } from "../base64.ts";
 import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback.ts";
 import { videoBuffering } from "../flow.ts";
 import { type Failure, failureMoved, mediaOrder, nextMedia, subscribeMedia } from "../media.ts";
 import type { Sync, Track } from "../sync.ts";
-import {
-	type DecoderConfig,
-	displayAspect,
-	hardwareAcceleration,
-	type PlaybackIdentity,
-	playbackIdentity,
-} from "./config.ts";
+import { type DecoderConfig, displayAspect, hardwareAcceleration } from "./config.ts";
 import { caughtUp, renditionJitter, switchJitter } from "./playhead.ts";
 import { Recovery } from "./recovery.ts";
 import type { Source } from "./source.ts";
-import { accepted } from "./supported.ts";
 
 // The amount of time to wait before considering the video to be buffering.
 const BUFFERING = Duration.millis(500);
@@ -178,7 +161,6 @@ export class Decoder {
 	// The consumer the last released rendition read, and its path, so a rendition resumed after a pause
 	// or a hidden tab continues its arrival estimate: the viewer's stop says nothing about the path.
 	#retired?: { path: Moq.Path.Valid; consumer: Container.Consumer };
-	readonly #identity: Computed<PlaybackIdentity | undefined>;
 
 	#signals = new Effect();
 
@@ -237,10 +219,6 @@ export class Decoder {
 			},
 		});
 		this.#signals.cleanup(() => this.#clock.close());
-		this.#identity = this.#signals.computed((effect) => {
-			const config = effect.get(this.source.out.config);
-			return config ? playbackIdentity(config) : undefined;
-		});
 
 		this.#signals.run(this.#runJitter.bind(this));
 		this.#signals.run(this.#runPending.bind(this));
@@ -286,7 +264,7 @@ export class Decoder {
 		const enabled = effect.get(this.in.enabled);
 		const broadcast = effect.get(this.source.in.broadcast);
 		const track = effect.get(this.source.out.track);
-		const playback = effect.get(this.#identity);
+		const playback = effect.get(this.source.playback);
 		const selection = this.#selection.peek();
 
 		// Honor a per-rendition `broadcast` override: subscribe on the resolved source
@@ -630,8 +608,6 @@ class Rendition {
 	// Decoded frames waiting to be rendered.
 	#buffered = new Signal<Container.BufferedRanges>([]);
 
-	// The codec string WebCodecs accepted for this track, resolved before its first configure.
-	#codec?: string;
 	// Codec description from the last configure, reused after a playhead reset.
 	#description?: Uint8Array;
 
@@ -831,7 +807,6 @@ class Rendition {
 	}
 
 	async #runLegacy(effect: Effect, sub: Moq.Track.Subscriber, decoder: VideoDecoder): Promise<void> {
-		if (!(await this.#accept(effect))) return;
 		const format =
 			this.config.container.kind === "loc"
 				? new Container.Loc.Format("video")
@@ -911,7 +886,6 @@ class Rendition {
 		const abort = effect.abort;
 		const Cmaf = await import("@moq/hang/cmaf");
 		if (abort.aborted) return;
-		if (!(await this.#accept(effect))) return;
 
 		const initSegment = base64ToBytes(container.init);
 		const init = Cmaf.decodeInitSegment(initSegment);
@@ -1092,22 +1066,10 @@ class Rendition {
 		return rendered !== undefined && timestamp.lt(rendered);
 	}
 
-	// Resolve the codec string WebCodecs accepts once per track, from the probe the source ran, so Safari
-	// opens an `avc3.*` rendition as `avc1.*`. False when torn down meanwhile.
-	async #accept(effect: Effect): Promise<boolean> {
-		if (this.#codec !== undefined) return true;
-		const codec = await accepted(this.config);
-		if (effect.abort.aborted) return false;
-		if (codec === undefined) throw new Error(`video: WebCodecs does not support codec ${this.config.codec}`);
-		this.#codec = codec;
-		return true;
-	}
-
 	#configure(decoder: VideoDecoder): void {
-		if (this.#codec === undefined) throw new Error("video: configured before the codec was accepted");
 		this.#submitted = undefined;
 		decoder.configure({
-			codec: this.#codec,
+			codec: this.config.codec,
 			description: this.#description,
 			...displayAspect(this.config),
 			optimizeForLatency: this.config.optimizeForLatency,

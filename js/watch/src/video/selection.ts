@@ -166,7 +166,7 @@ function orientedRenditions(
 /** Whether the receive rate steers selection: not with nothing to select, or a pinned rendition or bitrate. */
 export function steers(available: Record<string, Catalog.VideoConfig>, target: Target | undefined): boolean {
 	if (Object.keys(available).length === 0) return false;
-	return !(target?.name && target.name in available) && target?.bitrate === undefined;
+	return !(target?.name && Object.hasOwn(available, target.name)) && target?.bitrate === undefined;
 }
 
 // Pick among the enabled renditions, given the receive rate if known.
@@ -176,7 +176,7 @@ export function choose(
 	target: Target | undefined,
 	rate: number | undefined,
 ): string | undefined {
-	if (target?.name && target.name in available) return target.name;
+	if (target?.name && Object.hasOwn(available, target.name)) return target.name;
 	if (Object.keys(available).length === 0) return undefined;
 
 	if (rate != null && steers(available, target)) {

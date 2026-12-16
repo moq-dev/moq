@@ -2,7 +2,7 @@ import type { Connection } from "@moq/net";
 import type { Effect, Getter } from "@moq/signals";
 import type { Status } from "../broadcast.ts";
 import type { Player } from "../player.ts";
-import { primary, unsupported } from "./components/primary.ts";
+import { primary } from "./components/primary.ts";
 
 type Input = {
 	url?: URL;
@@ -70,7 +70,8 @@ export function observeIndicators(parent: Effect, player: Viewer): Indicators {
 	return parent.computed((effect) => {
 		const { video, audio, broadcast, connection, controls } = player;
 		const { kind, source } = primary(effect, player);
-		const codec = unsupported(effect, source)
+		// Startup can finish while disabled renditions are still being checked.
+		const codec = effect.get(source.out.error)
 			? {
 					kind,
 					names: [

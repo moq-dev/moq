@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { yieldNow } from "@moq/clock";
+import { Duration, yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import { Path } from "@moq/net";
 import { Signal } from "@moq/signals";
@@ -690,4 +691,208 @@ describe("Source viewer ceiling", () => {
 			source.close();
 		}
 	});
+});
+
+it("keeps the rate-selected track as slower probes raise its ceiling", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const low = Promise.withResolvers<boolean>();
+	const high = Promise.withResolvers<boolean>();
+	const probes: string[] = [];
+	answer = ({ codec }) => {
+		probes.push(codec);
+		if (codec === "vp8") return low.promise;
+		if (codec === "avc1.640028") return high.promise;
+		return true;
+	};
+	const source = new Source({
+		broadcast: mockBroadcast({
+			low: config("vp8", { bitrate: 400_000 }),
+			high: config("avc1.640028", { bitrate: 2_000_000 }),
+			mid: config("avc1.64001f", { bitrate: 800_000 }),
+		}),
+		rate: 1_000_000,
+	});
+	const tracks: (string | undefined)[] = [];
+	const unsubscribe = source.out.track.subscribe((name) => tracks.push(name));
+	try {
+		await clock.advance(Duration.ZERO);
+		expect(source.out.track.peek()).toBe("mid");
+		expect(source.out.ceiling.peek()).toBe(1_000_000);
+		expect(probes[0]).toBe("avc1.64001f");
+		high.resolve(true);
+		await clock.fire();
+		expect(source.out.ceiling.peek()).toBe(2_500_000);
+		low.resolve(true);
+		await clock.advance(Duration.ZERO);
+		expect(Object.keys(source.out.available.peek())).toHaveLength(3);
+		expect(tracks).toEqual(["mid"]);
+		expect(source.out.ceiling.peek()).toBe(2_500_000);
+	} finally {
+		unsubscribe();
+		source.close();
+		installed.close();
+	}
+});
+
+it("releases shared startup once only disabled probes remain, without declaring them unsupported", async () => {
+	const disabled = Promise.withResolvers<boolean>();
+	answer = ({ codec }) => (codec === "vp8" ? disabled.promise : false);
+	const source = new Source({
+		broadcast: mockBroadcast({ off: config("vp8", { enabled: false }), main: config("avc1.640028") }),
+	});
+	try {
+		await waitFor(source.pending, Boolean);
+		await waitFor(source.pending, (pending) => !pending);
+		expect(source.out.error.peek()).toBeUndefined();
+		disabled.resolve(true);
+		await waitFor(source.out.available, (available) => Object.hasOwn(available, "off"));
+		expect(source.out.track.peek()).toBeUndefined();
+	} finally {
+		source.close();
+	}
+});
+
+it("starts a fallback even if the initial preference hangs", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const preferred = Promise.withResolvers<boolean>();
+	const calls: string[] = [];
+	answer = ({ codec }) => {
+		calls.push(codec);
+		return codec === "vp8" || preferred.promise;
+	};
+	const main = (jitter: number) => config("avc1.640028", { preference: 1, jitter });
+	const renditions = { backup: config("vp8"), main: main(0) };
+	const { broadcast, catalog } = mutableBroadcast(renditions);
+	const source = new Source({ broadcast });
+	try {
+		await clock.advance(Duration.millis(150));
+		expect(source.out.track.peek()).toBeUndefined();
+		catalog.set({ video: { renditions: { ...renditions, main: main(10) } } });
+		await clock.advance(Duration.millis(51));
+		expect(source.out.track.peek()).toBe("backup");
+		expect(source.pending.peek()).toBe(false);
+		expect(source.out.error.peek()).toBeUndefined();
+		expect(Object.keys(source.out.available.peek())).toEqual(["backup"]);
+		const latest = main(20);
+		catalog.set({ video: { renditions: { ...renditions, main: latest } } });
+		await clock.advance(Duration.ZERO);
+		expect(source.pending.peek()).toBe(false);
+		preferred.resolve(true);
+		await clock.advance(Duration.ZERO);
+		expect(source.out.track.peek()).toBe("main");
+		expect(source.out.config.peek()).toEqual(latest);
+		expect(calls).toEqual(["avc1.640028", "vp8"]);
+	} finally {
+		source.close();
+		installed.close();
+	}
+});
+
+it.each([true, false])("starts directly on the best supported 1080p track (AV1 supported: %s)", async (av1) => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const preferred = Promise.withResolvers<boolean>();
+	const second = Promise.withResolvers<boolean>();
+	answer = ({ codec }) => {
+		if (codec === "av01.0.08M.08") return preferred.promise;
+		if (codec === "avc1.640028") return second.promise;
+		return true;
+	};
+	const hd = { codedWidth: 1920, codedHeight: 1080 };
+	const source = new Source({
+		broadcast: mockBroadcast({
+			low: config("vp8", { codedWidth: 640, codedHeight: 360 }),
+			"av1-1080": config("av01.0.08M.08", { ...hd, preference: 1 }),
+			"avc-1080": config("avc1.640028", hd),
+		}),
+		target: { height: 1080 },
+	});
+	const tracks: (string | undefined)[] = [];
+	const unsubscribe = source.out.track.subscribe((track) => tracks.push(track));
+	try {
+		await clock.advance(Duration.millis(100));
+		preferred.resolve(av1);
+		await clock.advance(Duration.millis(50));
+		expect(tracks).toEqual(av1 ? ["av1-1080"] : []);
+		second.resolve(true);
+		await clock.advance(Duration.ZERO);
+		expect(tracks).toEqual([av1 ? "av1-1080" : "avc-1080"]);
+	} finally {
+		unsubscribe();
+		source.close();
+		installed.close();
+	}
+});
+
+it.each([true, false])(
+	"ranks slow answers for 200 ms after the first playable result (best within grace: %s)",
+	async (early) => {
+		const clock = new Manual();
+		const installed = clock.install();
+		const low = Promise.withResolvers<boolean>();
+		const mid = Promise.withResolvers<boolean>();
+		const high = Promise.withResolvers<boolean>();
+		answer = ({ codec }) => (codec === "vp8" ? low.promise : codec === "avc1.640028" ? mid.promise : high.promise);
+		const source = new Source({
+			broadcast: mockBroadcast({
+				low: config("vp8"),
+				mid: config("avc1.640028", { preference: 1 }),
+				high: config("av01.0.08M.08", { preference: 2 }),
+			}),
+		});
+		const tracks: (string | undefined)[] = [];
+		const unsubscribe = source.out.track.subscribe((track) => tracks.push(track));
+		try {
+			await clock.advance(Duration.millis(301));
+			expect(source.pending.peek()).toBe(true);
+			low.resolve(true);
+			await clock.advance(Duration.millis(1));
+			mid.resolve(true);
+			await clock.advance(Duration.millis(198));
+			expect(source.pending.peek()).toBe(true);
+			expect(tracks).toEqual([]);
+			if (!early) {
+				await clock.advance(Duration.millis(1));
+				expect(tracks).toEqual(["mid"]);
+			}
+			high.resolve(true);
+			await clock.advance(Duration.ZERO);
+			expect(tracks).toEqual(early ? ["high"] : ["mid", "high"]);
+			expect(source.pending.peek()).toBe(false);
+		} finally {
+			unsubscribe();
+			source.close();
+			installed.close();
+		}
+	},
+);
+
+it("rechecks conflicting limits against the supported subset before publishing", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const over = Promise.withResolvers<boolean>();
+	const large = Promise.withResolvers<boolean>();
+	answer = ({ codec }) => (codec === "vp8" ? over.promise : codec === "avc1.640028" ? large.promise : true);
+	const source = new Source({
+		broadcast: mockBroadcast({
+			large: config("avc1.640028", { codedWidth: 640, codedHeight: 360, bitrate: 2_000_000 }),
+			small: config("avc1.64001f", { codedWidth: 320, codedHeight: 180, bitrate: 1_500_000 }),
+			over: config("vp8", { codedWidth: 1920, codedHeight: 1080, bitrate: 500_000 }),
+		}),
+		target: { height: 720, bitrate: 1_000_000 },
+	});
+	try {
+		await clock.advance(Duration.ZERO);
+		large.resolve(true);
+		await clock.advance(Duration.millis(50));
+		expect(source.out.track.peek()).toBeUndefined();
+		over.resolve(false);
+		await clock.advance(Duration.ZERO);
+		expect(source.out.track.peek()).toBe("small");
+	} finally {
+		source.close();
+		installed.close();
+	}
 });

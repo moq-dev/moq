@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import * as Catalog from "@moq/hang/catalog";
 import { stubSupport } from "../webcodecs.test-util.ts";
 import { displayAspect } from "./config.ts";
-import { supported } from "./supported.ts";
+import { accepted } from "./supported.ts";
 
 function config(fields: Record<string, unknown>): Catalog.VideoConfig {
 	return Catalog.VideoConfigSchema.parse({
@@ -29,9 +29,9 @@ test("a lone display aspect dimension is ignored rather than failing the probe",
 		},
 	});
 
-	expect(await supported(config({ displayAspectWidth: 16 }))).toBe(true);
-	expect(await supported(config({ displayAspectHeight: 9 }))).toBe(true);
-	expect(await supported(config({ displayAspectWidth: 16, displayAspectHeight: 9 }))).toBe(true);
+	expect(await accepted(config({ displayAspectWidth: 16 }))).toBe("avc1.640028");
+	expect(await accepted(config({ displayAspectHeight: 9 }))).toBe("avc1.640028");
+	expect(await accepted(config({ displayAspectWidth: 16, displayAspectHeight: 9 }))).toBe("avc1.640028");
 
 	expect(
 		probes.map(({ displayAspectWidth, displayAspectHeight }) => [displayAspectWidth, displayAspectHeight]),
