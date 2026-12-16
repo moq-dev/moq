@@ -41,7 +41,6 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [A nightly macOS lane runs the browser tests in Chrome and Safari](/quest/0.22.0/macos-browser-lane.md) - macOS Safari/Chrome runner setup this extends
 - [Fix shared sync clock deadband, underflow clamping, and active-audio rise easing](/quest/0.22.0/audio-playout-fixes/sync-clock.md) - shared deadband and active-audio rise rules verified here
 - [Fix browser audio playout correctness, clicks, and clock lifecycle](/quest/0.22.0/audio-playout-fixes/browser-playout.md) - browser fixes verified on Safari
 - [Fix native Rust audio ring, resampler, clicks, backlog, and device bugs](/quest/0.22.0/audio-playout-fixes/native-playout.md) - native resampler and timestamp fixes verified here
