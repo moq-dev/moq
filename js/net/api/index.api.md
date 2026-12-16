@@ -565,6 +565,7 @@ export namespace Origin {
 		close(): void;
 		readonly closed: Signals.GetPromise<Error | null>;
 		readonly path: Path.Valid;
+		readonly synced: Signals.Getter<boolean>;
 	}
 	export type Incarnation = {
 		readonly [brand]: true;

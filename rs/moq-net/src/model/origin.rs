@@ -8926,6 +8926,11 @@ pub struct Requesting {
 }
 
 impl Requesting {
+	/// A lookup is awaiting an answer, as opposed to watching for a route to appear.
+	pub(super) fn awaiting_answer(&self) -> bool {
+		self.request.is_some()
+	}
+
 	/// Poll for the requested identity, retrying only after its covering routes change.
 	pub fn poll_ok(&mut self, waiter: &kio::Waiter) -> Poll<Result<broadcast::Consumer, Error>> {
 		loop {

@@ -1135,7 +1135,7 @@ async fn serve_fetch(
 	headers: http::HeaderMap,
 	State(state): State<Arc<WebState>>,
 ) -> axum::response::Result<ServeGroup> {
-	// The path containts a broadcast/track
+	// The path contains a broadcast/track
 	let mut path: Vec<&str> = path.split('/').collect();
 	let track = path.pop().unwrap().to_string();
 
@@ -1165,16 +1165,15 @@ async fn serve_fetch(
 	// The lease outlives this handler: the body streams after it returns, so the
 	// response holds the lease and ends it when the last frame is served.
 	let result = kio::clock::timeout_at(deadline, async {
-		// NOTE: The auth token is already scoped to the broadcast.
-		// Block until a route covers the broadcast (within the fetch deadline) so
-		// freshly-connected subscribers don't get a spurious 404 before the announce arrives.
+		// The origin is scoped to the broadcast. Drain its announcements before
+		// treating sync on that same cursor as proof the path is missing.
 		let mut following = origin.follow("", None).map_err(|_| StatusCode::NOT_FOUND)?;
-		let broadcast = following
-			.available()
-			.await
-			.ok()
-			.flatten()
-			.ok_or(StatusCode::NOT_FOUND)?;
+		let broadcast = kio::wait(|waiter| match following.poll_available(waiter) {
+			Poll::Ready(result) => Poll::Ready(result.ok().flatten()),
+			Poll::Pending => following.poll_synced(waiter).map(|()| None),
+		})
+		.await
+		.ok_or(StatusCode::NOT_FOUND)?;
 		let start = match params.group {
 			FetchGroup::Num(start) => Some(start),
 			FetchGroup::Latest => None,
@@ -1684,9 +1683,7 @@ mod tests {
 		}
 	}
 
-	/// A group the track's max age has dropped is gone, which is a 404 rather than a 500.
-	#[tokio::test(start_paused = true)]
-	async fn http_fetch_of_an_expired_group_is_not_found() {
+	fn fetch_state() -> Arc<WebState> {
 		let dir = TempDir::new().unwrap();
 		let (_, cert, _) = make_certs(&dir);
 		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(cert).unwrap()).unwrap();
@@ -1697,7 +1694,96 @@ mod tests {
 		.init("test", &moq_tokio::tls::Connect::default(), false)
 		.unwrap();
 		let cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
-		let broadcast = cluster
+		Builder::new(auth, cluster, certificates, Config::default())
+			.build()
+			.state
+	}
+
+	async fn fetch_room(state: Arc<WebState>) -> Response {
+		serve_fetch(
+			Path("room/video".into()),
+			Query(FetchParams {
+				auth: AuthQuery { jwt: None },
+				group: FetchGroup::Latest,
+			}),
+			None,
+			None,
+			ConnectInfo("127.0.0.1:1234".parse().unwrap()),
+			"/fetch/room/video".parse().unwrap(),
+			http::HeaderMap::new(),
+			State(state),
+		)
+		.await
+		.into_response()
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn http_fetch_synced_miss_is_immediate() {
+		let state = fetch_state();
+		let now = kio::clock::now();
+		assert_eq!(fetch_room(state).await.status(), StatusCode::NOT_FOUND);
+		assert_eq!(kio::clock::now(), now);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn http_fetch_waits_for_sync_before_ranking_announced_routes() {
+		let state = fetch_state();
+		let upstream = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
+		let (client, server) = link(upstream.origin.consume(), state.cluster.origin.clone()).await;
+		let mut pending = std::pin::pin!(fetch_room(state.clone()));
+		assert!(futures::poll!(&mut pending).is_pending());
+
+		let route = state.cluster.origin.route("room", Default::default()).unwrap();
+		let track = route
+			.broadcast()
+			.create_track("video", moq_net::track::Info::default())
+			.unwrap();
+		track
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(0), b"hello".as_ref()))
+			.unwrap()
+			.finish()
+			.unwrap();
+		// The delayed peer could still announce a cheaper route for either request.
+		let mut fresh = std::pin::pin!(fetch_room(state.clone()));
+		assert!(futures::poll!(&mut pending).is_pending());
+		assert!(futures::poll!(&mut fresh).is_pending());
+
+		let mut routes = state.cluster.origin.consume().routes();
+		assert!(routes.try_next().is_some());
+		kio::wait(|waiter| routes.poll_synced(waiter)).await;
+		let now = kio::clock::now();
+		for response in [pending.await, fresh.await] {
+			assert_eq!(response.status(), StatusCode::OK);
+			let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+			assert_eq!(&body[..], b"hello");
+		}
+		assert_eq!(kio::clock::now(), now);
+		client.abort();
+		server.abort();
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn http_fetch_missing_waits_for_upstream_sync() {
+		let state = fetch_state();
+		let upstream = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
+		let (client, server) = link(upstream.origin.consume(), state.cluster.origin.clone()).await;
+		let mut fetch = std::pin::pin!(fetch_room(state.clone()));
+		assert!(futures::poll!(&mut fetch).is_pending());
+		let routes = state.cluster.origin.consume().routes();
+		kio::wait(|waiter| routes.poll_synced(waiter)).await;
+		let now = kio::clock::now();
+		assert_eq!(fetch.await.status(), StatusCode::NOT_FOUND);
+		assert_eq!(kio::clock::now(), now);
+		client.abort();
+		server.abort();
+	}
+
+	/// A group the track's max age has dropped is gone, which is a 404 rather than a 500.
+	#[tokio::test(start_paused = true)]
+	async fn http_fetch_of_an_expired_group_is_not_found() {
+		let state = fetch_state();
+		let broadcast = state
+			.cluster
 			.origin
 			.route("room", moq_net::origin::RouteOptions::default())
 			.unwrap();
@@ -1721,9 +1807,6 @@ mod tests {
 				.unwrap();
 			group.finish().unwrap();
 		}
-		let state = Builder::new(auth, cluster, certificates, Config::default())
-			.build()
-			.state;
 		let status = serve_fetch(
 			Path("room/video".into()),
 			Query(FetchParams {
@@ -1795,10 +1878,12 @@ mod tests {
 		// latency, so a refusal of the claim's read sent before the job's route would beat it
 		// here, and the single ask on `Reroute` would find the claim again.
 		let mid = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
-		let links = [
-			link(worker_origin.consume(), mid.origin.clone()).await,
-			link(mid.origin.consume(), cluster.origin.clone()).await,
-		];
+		let first = link(worker_origin.consume(), mid.origin.clone()).await;
+		// Each relay answers discovery from its own table. The middle relay must
+		// know the claim before it answers the fetch relay's initial request.
+		let mut claims = mid.origin.consume().routes();
+		assert_eq!(claims.next().await.unwrap().announce.prefix.as_str(), "job");
+		let links = [first, link(mid.origin.consume(), cluster.origin.clone()).await];
 
 		let state = Builder::new(auth, cluster, certificates, Config::default())
 			.build()
@@ -1874,22 +1959,23 @@ mod tests {
 		config.protocol = Some(version.alpn().to_string());
 		config.latency = std::time::Duration::from_millis(50);
 		let (client_link, server_link) = moq_net::transport::memory::pair(config);
-		let server = tokio::spawn(crate::task::boxed(async move {
-			let handshake = moq_net::Server::new()
+		// Return only once the subscriber is attached and can hold discovery open.
+		let client = tokio::spawn(crate::task::boxed(async move {
+			let (_session, driver) = moq_net::Client::new()
 				.with_versions(version.into())
-				.handshake(moq_net::clock::Instant::now(), server_link)
+				.with_publisher(publisher)
+				.connect(moq_net::clock::Instant::now(), client_link)
 				.await
 				.unwrap();
-			let (_session, driver) = handshake.with_subscriber(subscriber).ok().await.unwrap();
 			let _ = moq_net::clock::run(driver).await;
 		}));
-		let (session, driver) = moq_net::Client::new()
+		let (session, driver) = moq_net::Server::new()
 			.with_versions(version.into())
-			.with_publisher(publisher)
-			.connect(moq_net::clock::Instant::now(), client_link)
+			.with_subscriber(subscriber)
+			.accept(moq_net::clock::Instant::now(), server_link)
 			.await
 			.unwrap();
-		let client = tokio::spawn(crate::task::boxed(async move {
+		let server = tokio::spawn(crate::task::boxed(async move {
 			let _session = session;
 			let _ = moq_net::clock::run(driver).await;
 		}));

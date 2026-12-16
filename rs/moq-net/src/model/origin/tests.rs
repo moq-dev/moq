@@ -2426,6 +2426,8 @@ async fn follow_ranks_claims_after_sync() {
 		);
 		assert!(winner.poll_requested(&waiter).is_pending());
 		drop(snapshot);
+		// Sync can arrive between a fetch polling availability and checking for a miss.
+		assert!(following.poll_synced(&waiter).is_pending());
 		let resolved = serve_through(winner, "pipe/u/job", async {
 			Ok(following.available().await?.unwrap())
 		})

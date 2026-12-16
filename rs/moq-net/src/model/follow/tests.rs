@@ -308,6 +308,16 @@ async fn announced_hands_out_the_identity_again_after_an_end() {
 	assert!(again.is_clone(&first), "the route above did not carry the identity on");
 }
 
+#[kio::test]
+async fn synced_when_only_another_identity_is_announced() {
+	let origin = Hop::new(1).unwrap().produce();
+	let _other = origin.route("live", RouteOptions::default()).unwrap();
+	let mut following = origin.consume().follow("live", Identity::random()).unwrap();
+	let waiter = kio::Waiter::noop();
+	assert!(following.poll_available(&waiter).is_pending());
+	assert!(following.poll_synced(&waiter).is_ready());
+}
+
 /// An announced request that pins an identity ends when another identity takes over instead of
 /// following it.
 #[kio::test]

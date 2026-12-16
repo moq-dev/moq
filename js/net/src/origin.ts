@@ -2321,6 +2321,7 @@ let makeRequesting: (
 let makeFollowing: (
 	path: Path.Valid,
 	active: Getter<broadcast.Consumer | undefined>,
+	synced: Getter<boolean>,
 	closed: Once<Error | null>,
 	dispose: Dispose,
 ) => Following;
@@ -2445,6 +2446,9 @@ export class Following {
 	 */
 	readonly active: Getter<broadcast.Consumer | undefined>;
 
+	/** Whether this follower has processed its sources' initial announcements and resolved any matching claim. */
+	readonly synced: Getter<boolean>;
+
 	/**
 	 * Settles on refusal, origin shutdown, or explicit close.
 	 * Waits through gaps in announcements for a later start, even when pinned to an identity.
@@ -2457,17 +2461,19 @@ export class Following {
 	private constructor(
 		path: Path.Valid,
 		active: Getter<broadcast.Consumer | undefined>,
+		synced: Getter<boolean>,
 		closed: GetPromise<Error | null>,
 		dispose: Dispose,
 	) {
 		this.path = path;
 		this.active = active;
+		this.synced = synced;
 		this.closed = closed;
 		this.#dispose = dispose;
 	}
 
 	static {
-		makeFollowing = (path, active, closed, dispose) => new Following(path, active, closed, dispose);
+		makeFollowing = (path, active, synced, closed, dispose) => new Following(path, active, synced, closed, dispose);
 	}
 
 	/** Withdraw the follower. The path stays routed for any other open request. Idempotent. */
@@ -2697,7 +2703,19 @@ export class Consumer implements Reader {
 			throw error;
 		}
 
-		return makeFollowing(path, active, closed, () => finish(null));
+		const synced = new Derived(
+			[this.#state.snapshots, this.#state.sessions, closed, active, watched.version],
+			(snapshots, sessions, end, value) => {
+				if (end !== undefined) return true;
+				if (sessions.discovery !== sessions.total) return false;
+				for (const prefix of coveringPrefixes(absolute)) if (snapshots.has(prefix)) return false;
+				// Discovery can finish while an announced handler is preparing its answer.
+				if (value) return true;
+				if (identity === undefined) return !this.#state.identity(absolute);
+				return !(this.#state.best(absolute, identity) instanceof ServeState);
+			},
+		);
+		return makeFollowing(path, active, synced, closed, () => finish(null));
 	}
 
 	// One resolution of `path`. A follower's (`announced`) takes only an announced front and
