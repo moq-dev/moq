@@ -183,7 +183,13 @@ impl Scenario for Deferred {
 		let (current, second) = Signal::new();
 		let mut park = crate::Park::default();
 		let mut list = crate::WaiterList::new();
-		park.hold(&std::task::Context::from_waker(&first)).register(&mut list);
+		assert!(
+			park.poll(&std::task::Context::from_waker(&first), |waiter| {
+				waiter.register(&mut list);
+				Poll::<()>::Pending
+			})
+			.is_pending()
+		);
 		let mut hold = Some(crate::hold());
 		let mut replaced = false;
 		let mut delivered = false;
@@ -195,9 +201,14 @@ impl Scenario for Deferred {
 				}
 				Replace => {
 					replaced = true;
-					let waiter = park.hold(&std::task::Context::from_waker(&second));
-					waiter.register(&mut list);
-					waiter.register(&mut list);
+					assert!(
+						park.poll(&std::task::Context::from_waker(&second), |waiter| {
+							waiter.register(&mut list);
+							waiter.register(&mut list);
+							Poll::<()>::Pending
+						})
+						.is_pending()
+					);
 				}
 				Release => {
 					drop(hold.take());

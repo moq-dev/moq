@@ -10,7 +10,7 @@ fn a_read_stays_parked_until_woken_or_disarmed() {
 
 	let mut list = kio::WaiterList::new();
 	let mut idle = Idle::start(&mut slot, &task);
-	idle.waiter().register(&mut list);
+	idle.with_waiter(|waiter| waiter.register(&mut list));
 	idle.finish(&mut slot, (), true);
 	assert!(Idle::parked(&slot, (), &task));
 
@@ -18,7 +18,7 @@ fn a_read_stays_parked_until_woken_or_disarmed() {
 	assert!(!Idle::parked(&slot, (), &task), "a wake reopens the read");
 
 	let mut idle = Idle::start(&mut slot, &task);
-	idle.waiter().register(&mut list);
+	idle.with_waiter(|waiter| waiter.register(&mut list));
 	idle.finish(&mut slot, (), true);
 	assert!(Idle::parked(&slot, (), &task));
 	Idle::disarm(&mut slot);
@@ -55,8 +55,10 @@ fn a_reopen_reaches_the_gates_the_read_nests_in() {
 
 		// The outer read parks through the inner one, as an ordered read parks on its cursor.
 		let mut outer = Idle::start(&mut outer_slot, &waiter);
-		let inner = Idle::start(&mut inner_slot, outer.waiter());
-		inner.finish(&mut inner_slot, (), true);
+		outer.with_waiter(|waiter| {
+			let inner = Idle::start(&mut inner_slot, waiter);
+			inner.finish(&mut inner_slot, (), true);
+		});
 		outer.finish(&mut outer_slot, (), true);
 		assert!(Idle::parked(&outer_slot, (), &waiter));
 
@@ -98,15 +100,16 @@ fn a_waiter_parked_past_its_records_is_retired() {
 	for (lists, retired) in [(1, false), (17, true)] {
 		let mut idle = Idle::start(&mut slot, &task);
 		let mut parked: Vec<_> = (0..lists).map(|_| kio::WaiterList::new()).collect();
-		let waiter = idle.waiter();
-		for list in &mut parked {
-			waiter.register(list);
-		}
+		idle.with_waiter(|waiter| {
+			for list in &mut parked {
+				waiter.register(list);
+			}
+		});
 		idle.finish(&mut slot, (), true);
 		assert!(Idle::parked(&slot, (), &task));
 
 		let mut idle = Idle::start(&mut slot, &task);
-		idle.waiter();
+		idle.with_waiter(|_| ());
 		assert_eq!(parked.iter().all(kio::WaiterList::is_empty), retired);
 		idle.finish(&mut slot, (), false);
 	}

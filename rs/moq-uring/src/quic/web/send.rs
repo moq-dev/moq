@@ -489,7 +489,7 @@ impl Future for Finished {
 	type Output = Result<Option<u32>, Error>;
 	fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
 		let this = &mut *self;
-		this.stream.poll_closed(this.park.hold(cx))
+		this.park.poll(cx, |waiter| this.stream.poll_closed(waiter))
 	}
 }
 

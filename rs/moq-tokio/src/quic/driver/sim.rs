@@ -127,26 +127,27 @@ impl AsyncUdpSocket for Socket {
 		meta: &mut [RecvMeta],
 	) -> Poll<io::Result<usize>> {
 		let mut park = self.park.lock().unwrap();
-		let waiter = park.hold(cx);
-		let mut received = 0;
-		for (buf, meta) in bufs.iter_mut().zip(meta.iter_mut()) {
-			let Poll::Ready(datagram) = self.udp.poll_recv(waiter) else {
-				break;
-			};
-			let len = datagram.contents.len().min(buf.len());
-			buf[..len].copy_from_slice(&datagram.contents[..len]);
-			*meta = RecvMeta::default();
-			meta.addr = datagram.from;
-			meta.len = len;
-			meta.stride = len;
-			meta.ecn = datagram.ecn.map(super::udp_ecn);
-			meta.dst_ip = Some(self.udp.local_addr().ip());
-			received += 1;
-		}
-		if received == 0 {
-			return Poll::Pending;
-		}
-		Poll::Ready(Ok(received))
+		park.poll(cx, |waiter| {
+			let mut received = 0;
+			for (buf, meta) in bufs.iter_mut().zip(meta.iter_mut()) {
+				let Poll::Ready(datagram) = self.udp.poll_recv(waiter) else {
+					break;
+				};
+				let len = datagram.contents.len().min(buf.len());
+				buf[..len].copy_from_slice(&datagram.contents[..len]);
+				*meta = RecvMeta::default();
+				meta.addr = datagram.from;
+				meta.len = len;
+				meta.stride = len;
+				meta.ecn = datagram.ecn.map(super::udp_ecn);
+				meta.dst_ip = Some(self.udp.local_addr().ip());
+				received += 1;
+			}
+			if received == 0 {
+				return Poll::Pending;
+			}
+			Poll::Ready(Ok(received))
+		})
 	}
 
 	fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {

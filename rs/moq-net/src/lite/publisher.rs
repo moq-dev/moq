@@ -5491,7 +5491,7 @@ impl TrackRun {
 			return Poll::Pending;
 		}
 		let mut idle = Idle::start(&mut self.idle, waiter);
-		let polled = self.poll_track(writer, idle.waiter());
+		let polled = idle.with_waiter(|waiter| self.poll_track(writer, waiter));
 		idle.finish(&mut self.idle, (), polled.is_pending());
 		polled
 	}

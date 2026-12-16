@@ -826,7 +826,7 @@ impl SessionAccept {
 		loop {
 			// Accept any new streams.
 			if self.uni_end.is_none()
-				&& let Poll::Ready(res) = self.conn.poll_accept_uni(self.uni_park.hold(cx))
+				&& let Poll::Ready(res) = self.uni_park.poll(cx, |waiter| self.conn.poll_accept_uni(waiter))
 			{
 				// Start decoding the header and add the future to the list of pending streams.
 				match res {
@@ -889,7 +889,7 @@ impl SessionAccept {
 		loop {
 			// Accept any new streams.
 			if self.bi_end.is_none()
-				&& let Poll::Ready(res) = self.conn.poll_accept_bi(self.bi_park.hold(cx))
+				&& let Poll::Ready(res) = self.bi_park.poll(cx, |waiter| self.conn.poll_accept_bi(waiter))
 			{
 				// Start decoding the header and add the future to the list of pending streams.
 				match res {

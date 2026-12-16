@@ -4706,8 +4706,7 @@ fn mint_sources<K: Clone + Send + Sync + 'static>(
 	// Cleared before polling, so a request landing mid-pass queues the route again.
 	entry.wake.popped();
 	let cx = std::task::Context::from_waker(&entry.waker);
-	let route_waiter = entry.park.hold(&cx);
-	while let Poll::Ready(Some(request)) = entry.dynamic.poll_requested(route_waiter) {
+	while let Poll::Ready(Some(request)) = entry.park.poll(&cx, |waiter| entry.dynamic.poll_requested(waiter)) {
 		// The request path is absolute; the wire (and our origin handle)
 		// speak paths relative to the session's root.
 		let Some(path) = request.path().strip_prefix(root) else {

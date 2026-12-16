@@ -91,12 +91,13 @@ impl<T: Transport> Future for Driver<T> {
 	fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
 		let this = self.get_mut();
 		this.recv_wake.track(cx.waker());
-		let waiter = this.park.hold(cx);
+
 		let recv = Recv {
 			waiter: &this.recv,
 			wake: &this.recv_wake,
 		};
-		waiter.batch(|| this.run.poll(waiter, &recv))
+		this.park
+			.poll(cx, |waiter| waiter.batch(|| this.run.poll(waiter, &recv)))
 	}
 }
 

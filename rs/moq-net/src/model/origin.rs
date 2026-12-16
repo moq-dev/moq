@@ -5632,15 +5632,14 @@ impl FrontServe {
 			let Some(io) = self.tracks.get_mut(&name) else { continue };
 			io.ready.popped();
 			let waker = Waker::from(io.ready.clone());
-			let waiter = io.park.hold(&Context::from_waker(&waker));
-			let step = (|| {
+			let step = io.park.poll(&Context::from_waker(&waker), |waiter| {
 				if let Some(asked) = &mut io.query {
 					if asked.info.is_none()
 						&& let Poll::Ready(result) = asked.query.poll(waiter)
 					{
 						match result {
 							Ok(info) => asked.info = Some(info),
-							Err(err) => return Some(FrontStep::Info(name.clone(), asked.source, Err(err))),
+							Err(err) => return Poll::Ready(FrontStep::Info(name.clone(), asked.source, Err(err))),
 						}
 					}
 					// An awaited copy follows the readers, or it may never send the group
@@ -5671,7 +5670,7 @@ impl FrontServe {
 							|| asked.copy.poll_grouped(waiter).is_ready()
 							|| asked.copy.poll_complete(waiter).is_ready())
 					{
-						return Some(FrontStep::Info(name.clone(), asked.source, Ok(info.clone())));
+						return Poll::Ready(FrontStep::Info(name.clone(), asked.source, Ok(info.clone())));
 					}
 				}
 				follow_demand(&mut io.held, None, io.logical.accepted(), &io.weak, &io.routes, waiter);
@@ -5689,7 +5688,7 @@ impl FrontServe {
 						}
 					};
 					let delivered = copy.latest_key().is_some();
-					return Some(FrontStep::Ended(name.clone(), *source, result, delivered));
+					return Poll::Ready(FrontStep::Ended(name.clone(), *source, result, delivered));
 				}
 				if let Some(watch) = &mut io.watch {
 					// Judged against the readers' budget as it stands, which their edits move. Only
@@ -5708,7 +5707,7 @@ impl FrontServe {
 							if let Poll::Ready(verdict) =
 								standby.poll(io.copy.as_ref().map(|(_, copy, _)| copy), budget, waiter)
 							{
-								return Some(FrontStep::Standby(name.clone(), verdict));
+								return Poll::Ready(FrontStep::Standby(name.clone(), verdict));
 							}
 						}
 					}
@@ -5723,11 +5722,11 @@ impl FrontServe {
 					(false, false) => matches!(io.weak.poll_wanted(waiter), Poll::Ready(Ok(()))),
 				};
 				if edge {
-					return Some(FrontStep::Demand(name.clone()));
+					return Poll::Ready(FrontStep::Demand(name.clone()));
 				}
-				None
-			})();
-			if let Some(step) = step {
+				Poll::Pending
+			});
+			if let Poll::Ready(step) = step {
 				// A ready answer did not park on its next edge. Revisit this track
 				// once the machine has consumed the event and applied its actions.
 				io.ready.wake_by_ref();
@@ -6150,13 +6149,10 @@ impl kio::Task for FrontServe {
 			}
 
 			let mut park = std::mem::take(&mut self.park);
-			let Poll::Ready(step) = self.poll_step(park.hold(&waiter.context())) else {
+			let Poll::Ready(step) = park.poll(&waiter.context(), |waiter| self.poll_step(waiter)) else {
 				self.park = park;
 				return Poll::Pending;
 			};
-			// Before the step runs, so nothing it touches wakes the front for a wait that
-			// is over.
-			drop(park);
 
 			let event = match step {
 				FrontStep::Assigned(request) => {
@@ -10574,8 +10570,10 @@ impl futures::Stream for Routes {
 
 	fn poll_next(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Option<Self::Item>> {
 		let this = self.get_mut();
-		let waiter = this.park.hold(cx).clone();
-		this.poll_next(&waiter)
+		let mut park = std::mem::take(&mut this.park);
+		let result = park.poll(cx, |waiter| this.poll_next(waiter));
+		this.park = park;
+		result
 	}
 }
 

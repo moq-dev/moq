@@ -514,64 +514,63 @@ impl Subscriber {
 					return Poll::Pending;
 				}
 				let mut idle = idle::Idle::start(&mut cursor.idle, waiter);
-				// Taken once for the whole read: taking it again may retire it for a fresh one,
-				// dropping what the read registered on so far.
-				let parked = idle.waiter();
 				// A group this read found due but could not let go.
 				let mut kept = None;
-				let polled = loop {
-					let peeked = match scan {
-						Scan::Arrival(pick) => cursor.poll_peek_recv(*pick, parked),
-						Scan::Ordered(_) => cursor.poll_peek_next(scan, parked),
-						Scan::Yielded => unreachable!(),
-					};
-					let peeked = match peeked {
-						Poll::Pending if matches!(scan, Scan::Yielded) => break Poll::Pending,
-						Poll::Pending => {
-							// A read that only skipped since its last hand-out settles its write-offs too.
-							cursor.retire_written_off();
-							break match !self.parks && cursor.is_exhausted(parked) {
-								true => {
-									if ordered && let Some(end) = cursor.filter.window.end() {
-										cursor.pass_end(cursor.end_key.map_or(end, |cap| cap.min(end)));
+				let polled = idle.with_waiter(|parked| {
+					loop {
+						let peeked = match scan {
+							Scan::Arrival(pick) => cursor.poll_peek_recv(*pick, parked),
+							Scan::Ordered(_) => cursor.poll_peek_next(scan, parked),
+							Scan::Yielded => unreachable!(),
+						};
+						let peeked = match peeked {
+							Poll::Pending if matches!(scan, Scan::Yielded) => break Poll::Pending,
+							Poll::Pending => {
+								// A read that only skipped since its last hand-out settles its write-offs too.
+								cursor.retire_written_off();
+								break match !self.parks && cursor.is_exhausted(parked) {
+									true => {
+										if ordered && let Some(end) = cursor.filter.window.end() {
+											cursor.pass_end(cursor.end_key.map_or(end, |cap| cap.min(end)));
+										}
+										Poll::Ready(Ok(None))
 									}
-									Poll::Ready(Ok(None))
-								}
-								false => Poll::Pending,
-							};
-						}
-						// Classified by the cursor's own filter, which only its sync just now set.
-						Poll::Ready(Err(err)) => {
-							break Poll::Ready(Err(match cursor.filter.refused.is_some() {
-								true => Failure::Refused(err),
-								false => Failure::Ended(err),
-							}));
-						}
-						Poll::Ready(Ok(None)) => break Poll::Ready(Ok(None)),
-						Poll::Ready(Ok(Some(peeked))) => peeked,
-					};
-					// A bounded range reads a group held from before it asked only while the max
-					// age keeps it fresh: one that outlived it unfed leaves the cache, so the read
-					// finds a miss and asks upstream, as it would had the cache never held it. One
-					// that stays, as on a closed copy, is served as held.
-					let key = peeked.group.start;
-					if kept != Some(key) && cursor.filter.window.reads_bounded(key) {
-						let opened = cursor.subscription.opened();
-						let due = cursor.state.read().expiring(key, opened);
-						if due.is_some() {
-							drop(peeked);
-							if !TrackState::expire(due, key, opened) {
-								kept = Some(key);
+									false => Poll::Pending,
+								};
 							}
-							continue;
+							// Classified by the cursor's own filter, which only its sync just now set.
+							Poll::Ready(Err(err)) => {
+								break Poll::Ready(Err(match cursor.filter.refused.is_some() {
+									true => Failure::Refused(err),
+									false => Failure::Ended(err),
+								}));
+							}
+							Poll::Ready(Ok(None)) => break Poll::Ready(Ok(None)),
+							Poll::Ready(Ok(Some(peeked))) => peeked,
+						};
+						// A bounded range reads a group held from before it asked only while the max
+						// age keeps it fresh: one that outlived it unfed leaves the cache, so the read
+						// finds a miss and asks upstream, as it would had the cache never held it. One
+						// that stays, as on a closed copy, is served as held.
+						let key = peeked.group.start;
+						if kept != Some(key) && cursor.filter.window.reads_bounded(key) {
+							let opened = cursor.subscription.opened();
+							let due = cursor.state.read().expiring(key, opened);
+							if due.is_some() {
+								drop(peeked);
+								if !TrackState::expire(due, key, opened) {
+									kept = Some(key);
+								}
+								continue;
+							}
 						}
+						if !cursor.record.delivered.contains(peeked.group.start) {
+							break Poll::Ready(Ok(Some(Reserved::Plain(peeked))));
+						}
+						// A replay advances only this copy's cursor, as an ordinary read would.
+						cursor.take(peeked);
 					}
-					if !cursor.record.delivered.contains(peeked.group.start) {
-						break Poll::Ready(Ok(Some(Reserved::Plain(peeked))));
-					}
-					// A replay advances only this copy's cursor, as an ordinary read would.
-					cursor.take(peeked);
-				};
+				});
 				idle.finish(&mut cursor.idle, walk, polled.is_pending());
 				polled
 			}
@@ -2651,8 +2650,9 @@ impl Future for Refreshing {
 
 	fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
 		let this = self.get_mut();
-		let waiter = this.park.hold(cx);
-		Refreshing::poll_request(&mut this.ticket, &mut this.failover, waiter)
+		this.park.poll(cx, |waiter| {
+			Refreshing::poll_request(&mut this.ticket, &mut this.failover, waiter)
+		})
 	}
 }
 

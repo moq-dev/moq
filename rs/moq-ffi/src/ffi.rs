@@ -732,7 +732,7 @@ impl<T> Polled<T> {
 			return Poll::Ready(Err(MoqError::Cancelled));
 		}
 		self.state.poll(waiter, |state, cx| match state.as_mut() {
-			Some(state) => poll(state, park.hold(cx)),
+			Some(state) => park.poll(cx, |waiter| poll(state, waiter)),
 			None => Poll::Ready(Err(MoqError::Cancelled)),
 		})
 	}

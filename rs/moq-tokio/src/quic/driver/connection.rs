@@ -136,11 +136,10 @@ impl Future for Connecting {
 	type Output = Result<Connection, Error>;
 	fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
 		let this = &mut *self;
-		let waiter = this.park.hold(cx);
-		let connected = ready!(poll_established(
+		let connected = ready!(this.park.poll(cx, |waiter| poll_established(
 			waiter,
 			this.conn.as_ref().expect("used after yielding Ready")
-		));
+		)));
 		let conn = this.conn.take().unwrap();
 		Poll::Ready(connected.map(|()| Connection(conn)))
 	}
@@ -191,53 +190,55 @@ impl Future for ConnectionDriver {
 
 	fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
 		let this = self.get_mut();
-		let waiter = this.park.hold(cx);
-		let conn = &mut *this.conn.state.lock();
-		let _guard = this.span.enter();
-		// Every packet this poll opens or seals pays one DIT toggle rather than one per rind call.
-		let _dit = moq_crypto::cpu::Dit::hold();
+		this.park.poll(cx, |waiter| {
+			let cx = &mut waiter.context();
+			let conn = &mut *this.conn.state.lock();
+			let _guard = this.span.enter();
+			// Every packet this poll opens or seals pays one DIT toggle rather than one per rind call.
+			let _dit = moq_crypto::cpu::Dit::hold();
 
-		if let Err(e) = conn.process_conn_events(cx) {
-			conn.terminate(e);
-			return Poll::Ready(Ok(()));
-		}
-		// A new target waits for the next poll: probing only resends data in flight, so it has
-		// nothing to send until a write or an ACK polls anyway. A controller that never probes
-		// ignores it.
-		conn.inner
-			.set_probe_target(this.conn.shared.probe.target().as_bps() / 8);
-		let mut keep_going = conn.drive_transmit(waiter, cx).inspect_err(|_| {
-			// Transmit failed, so close the connection and clean state before returning the error.
-			if !conn.inner.is_closed() {
-				conn.implicit_close();
+			if let Err(e) = conn.process_conn_events(cx) {
+				conn.terminate(e);
+				return Poll::Ready(Ok(()));
 			}
-		})?;
-		// If a timer expires, there might be more to transmit. When we transmit something, we
-		// might need to reset a timer. Hence, we must loop until neither happens.
-		keep_going |= conn.drive_timer(cx);
-		conn.forward_endpoint_events();
+			// A new target waits for the next poll: probing only resends data in flight, so it has
+			// nothing to send until a write or an ACK polls anyway. A controller that never probes
+			// ignores it.
+			conn.inner
+				.set_probe_target(this.conn.shared.probe.target().as_bps() / 8);
+			let mut keep_going = conn.drive_transmit(waiter, cx).inspect_err(|_| {
+				// Transmit failed, so close the connection and clean state before returning the error.
+				if !conn.inner.is_closed() {
+					conn.implicit_close();
+				}
+			})?;
+			// If a timer expires, there might be more to transmit. When we transmit something, we
+			// might need to reset a timer. Hence, we must loop until neither happens.
+			keep_going |= conn.drive_timer(cx);
+			conn.forward_endpoint_events();
 
-		// Every datagram sent or received passes through this poll.
-		record(&this.conn.shared.wire, &conn.inner.stats());
+			// Every datagram sent or received passes through this poll.
+			record(&this.conn.shared.wire, &conn.inner.stats());
 
-		// A local close still reaches a driver whose socket holds output back, which skips
-		// `poll_transmit` and so parks nothing there, to re-arm the timer for its closing
-		// period. Waiting on the close consumes no transmit.
-		conn.check_lost(waiter);
-		if !conn.inner.is_drained() {
-			// Otherwise `poll_transmit` parked the waiter for the application's next call, and the
-			// ingress channel, the timer, and the socket hold the context.
-			if keep_going {
-				// If the connection hasn't processed all tasks, schedule it again
-				cx.waker().wake_by_ref();
+			// A local close still reaches a driver whose socket holds output back, which skips
+			// `poll_transmit` and so parks nothing there, to re-arm the timer for its closing
+			// period. Waiting on the close consumes no transmit.
+			conn.check_lost(waiter);
+			if !conn.inner.is_drained() {
+				// Otherwise `poll_transmit` parked the waiter for the application's next call, and the
+				// ingress channel, the timer, and the socket hold the context.
+				if keep_going {
+					// If the connection hasn't processed all tasks, schedule it again
+					cx.waker().wake_by_ref();
+				}
+				return Poll::Pending;
 			}
-			return Poll::Pending;
-		}
-		// A close kuic never managed to send (the server's anti-amplification limit can
-		// withhold it) is published here too.
-		let reason = conn.inner.error().cloned();
-		conn.publish(reason.expect("drained connections always have an error"));
-		Poll::Ready(Ok(()))
+			// A close kuic never managed to send (the server's anti-amplification limit can
+			// withhold it) is published here too.
+			let reason = conn.inner.error().cloned();
+			conn.publish(reason.expect("drained connections always have an error"));
+			Poll::Ready(Ok(()))
+		})
 	}
 }
 

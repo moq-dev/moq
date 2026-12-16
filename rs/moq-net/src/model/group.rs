@@ -5854,12 +5854,13 @@ impl Consumer {
 			return Poll::Pending;
 		}
 		let mut gate = self.idle.is_some().then(|| Idle::start(&mut self.idle, waiter));
-		let read = gate.as_mut().map_or(waiter, |gate| gate.waiter());
-		// Read once, carried across route changes when the group came from a front. One call
-		// site keeps the read inline: a second costs every frame drained a call frame.
-		let res = match !self.resumes() {
+		let mut read = |read: &kio::Waiter| match !self.resumes() {
 			true => self.poll_read_frame_once(read, take),
 			false => self.poll_resumed(read, |this, waiter| this.poll_read_frame_once(waiter, take)),
+		};
+		let res = match &mut gate {
+			Some(gate) => gate.with_waiter(read),
+			None => read(waiter),
 		};
 		let parked = res.is_pending();
 		match gate {

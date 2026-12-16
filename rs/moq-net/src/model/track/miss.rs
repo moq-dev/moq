@@ -1809,12 +1809,14 @@ impl Misses {
 			let _ = expiry.track.poll(&kio::Waiter::noop(), |state| {
 				let mut idle = Idle::start(slot, &task);
 				expiry.wall = None;
-				let parked = idle.waiter();
-				let (stale, arrived, reusable) = self.expired(state, drift, parked, &mut expiry.wall);
-				if let Some(at) = expiry.wall {
-					state.cache.watch_wall(at, parked);
-				}
-				self.settle_expired(state, drift, given_up, stale, arrived);
+				let reusable = idle.with_waiter(|parked| {
+					let (stale, arrived, reusable) = self.expired(state, drift, parked, &mut expiry.wall);
+					if let Some(at) = expiry.wall {
+						state.cache.watch_wall(at, parked);
+					}
+					self.settle_expired(state, drift, given_up, stale, arrived);
+					reusable
+				});
 				idle.finish(slot, (), reusable);
 				Poll::<()>::Pending
 			});

@@ -1307,7 +1307,7 @@ impl MoqGroupProducer {
 						size,
 						timestamp: moq_net::Timestamp::unscaled(group.start),
 					};
-					group.poll_ready(park.hold(cx), &frame).map(Ok)
+					park.poll(cx, |waiter| group.poll_ready(waiter, &frame)).map(Ok)
 				}
 				// The next write reports why.
 				GroupPhase::Finished(_) => Poll::Ready(Ok(())),

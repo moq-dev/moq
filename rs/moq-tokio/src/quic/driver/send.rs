@@ -343,7 +343,7 @@ impl Future for Finished {
 
 	fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
 		let this = self.get_mut();
-		this.half.stream.poll_closed(this.park.hold(cx))
+		this.park.poll(cx, |waiter| this.half.stream.poll_closed(waiter))
 	}
 }
 
@@ -550,11 +550,12 @@ impl Drop for Half {
 impl tokio::io::AsyncWrite for Stream {
 	fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, mut buf: &[u8]) -> Poll<io::Result<usize>> {
 		let this = self.get_mut();
-		if !matches!(this.half.state, HalfState::Open(..)) {
-			return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-		}
-		let waiter = this.park.hold(cx);
-		this.half.poll_write(waiter, &mut buf, false).map_err(Into::into)
+		this.park.poll(cx, |waiter| {
+			if !matches!(this.half.state, HalfState::Open(..)) {
+				return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+			}
+			this.half.poll_write(waiter, &mut buf, false).map_err(Into::into)
+		})
 	}
 
 	fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {

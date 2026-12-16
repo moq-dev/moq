@@ -287,7 +287,7 @@ mod container_export_idle {
 	fn poll(idle: &mut Idle) {
 		let _runtime = idle.runtime.enter();
 		let cx = Context::from_waker(Waker::noop());
-		assert!(idle.opened.poll_next(idle.park.hold(&cx)).is_pending());
+		assert!(idle.park.poll(&cx, |waiter| idle.opened.poll_next(waiter)).is_pending());
 	}
 
 	const TRACKS: [usize; 3] = [1, 4, 16];

@@ -416,7 +416,7 @@ impl Future for Accept {
 			handshake,
 			park,
 		} = self.get_mut();
-		Self::resolve(server, timer, handshake, park.hold(cx))
+		park.poll(cx, |waiter| Self::resolve(server, timer, handshake, waiter))
 	}
 }
 

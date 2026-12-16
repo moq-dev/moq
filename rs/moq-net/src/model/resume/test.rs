@@ -15,7 +15,8 @@ fn retrying_a_read_yields_and_reopens_the_parked_read() {
 	// Repeated arrivals invalidate successive passes. A finite stream also terminates
 	// on a reader that incorrectly retries every pass inline.
 	let mut arrivals = 0..100;
-	let result = subscriber::retry(gate.waiter(), || arrivals.next().is_none().then_some(Poll::Ready(())));
+	let result =
+		gate.with_waiter(|waiter| subscriber::retry(waiter, || arrivals.next().is_none().then_some(Poll::Ready(()))));
 	gate.finish(&mut idle, (), result.is_pending());
 	assert!(result.is_pending());
 	assert!(wake.0.load(std::sync::atomic::Ordering::Relaxed));

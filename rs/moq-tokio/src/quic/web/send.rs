@@ -366,8 +366,10 @@ impl Drop for Stream {
 impl tokio::io::AsyncWrite for Stream {
 	fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, mut buf: &[u8]) -> Poll<io::Result<usize>> {
 		let this = self.get_mut();
-		let waiter = this.park.hold(cx).clone();
-		this.poll_write_buf(&waiter, &mut buf).map_err(|err| match err {
+		let mut park = std::mem::take(&mut this.park);
+		let result = park.poll(cx, |waiter| this.poll_write_buf(waiter, &mut buf));
+		this.park = park;
+		result.map_err(|err| match err {
 			Error::ClosedStream => io::ErrorKind::BrokenPipe.into(),
 			err => io::Error::other(err),
 		})
@@ -523,7 +525,7 @@ impl Future for Finished {
 	type Output = Result<Option<u32>, Error>;
 	fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
 		let this = &mut *self;
-		this.stream.poll_closed(this.park.hold(cx))
+		this.park.poll(cx, |waiter| this.stream.poll_closed(waiter))
 	}
 }
 

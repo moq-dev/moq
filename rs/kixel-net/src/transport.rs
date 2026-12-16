@@ -657,7 +657,7 @@ pub mod poll {
 
 				fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
 					let this = &mut *self;
-					this.inner.$poll(this.park.hold(cx))
+					this.park.poll(cx, |waiter| this.inner.$poll(waiter))
 				}
 			}
 		};
@@ -684,7 +684,7 @@ pub mod poll {
 
 				fn poll(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
 					let this = self.get_mut();
-					this.session.$poll(this.park.hold(cx), this.options)
+					this.park.poll(cx, |waiter| this.session.$poll(waiter, this.options))
 				}
 			}
 		};
@@ -1074,7 +1074,7 @@ pub mod poll {
 
 		fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
 			let this = &mut *self;
-			this.stream.poll_write(this.park.hold(cx), this.buf)
+			this.park.poll(cx, |waiter| this.stream.poll_write(waiter, this.buf))
 		}
 	}
 
@@ -1090,7 +1090,8 @@ pub mod poll {
 
 		fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
 			let this = &mut *self;
-			this.stream.poll_write_buf(this.park.hold(cx), this.buf)
+			this.park
+				.poll(cx, |waiter| this.stream.poll_write_buf(waiter, this.buf))
 		}
 	}
 
@@ -1106,11 +1107,12 @@ pub mod poll {
 
 		fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
 			let this = &mut *self;
-			let waiter = this.park.hold(cx);
-			while !this.chunk.is_empty() {
-				ready!(this.stream.poll_write_buf(waiter, &mut this.chunk))?;
-			}
-			Poll::Ready(Ok(()))
+			this.park.poll(cx, |waiter| {
+				while !this.chunk.is_empty() {
+					ready!(this.stream.poll_write_buf(waiter, &mut this.chunk))?;
+				}
+				Poll::Ready(Ok(()))
+			})
 		}
 	}
 
@@ -1256,7 +1258,8 @@ pub mod poll {
 
 		fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
 			let this = &mut *self;
-			this.stream.poll_read_chunk(this.park.hold(cx), this.max)
+			this.park
+				.poll(cx, |waiter| this.stream.poll_read_chunk(waiter, this.max))
 		}
 	}
 

@@ -306,7 +306,9 @@ impl Future for Finished {
 
 	fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
 		let this = self.get_mut();
-		poll_closed(&this.0.shared, this.0.id, this.0.park.hold(cx))
+		this.0
+			.park
+			.poll(cx, |waiter| poll_closed(&this.0.shared, this.0.id, waiter))
 	}
 }
 

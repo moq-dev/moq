@@ -274,8 +274,7 @@ impl Observer {
 	fn drain(&mut self, waker: &Waker) {
 		let cx = Context::from_waker(waker);
 		loop {
-			let waiter = self.park.hold(&cx);
-			match self.consumer.poll_changed(waiter) {
+			match self.park.poll(&cx, |waiter| self.consumer.poll_changed(waiter)) {
 				Poll::Ready(Ok(rate)) => self.last = Some(rate),
 				Poll::Ready(Err(err)) => panic!("estimate closed: {err}"),
 				Poll::Pending => return,

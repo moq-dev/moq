@@ -2030,11 +2030,11 @@ async fn a_catalog_subscription_never_requests_track_status() {
 				let Some(serving) = dynamic.as_mut() else { return };
 				let mut park = self.park.lock().unwrap();
 				let waker = Waker::from(self.clone());
-				let waiter = park.hold(&Context::from_waker(&waker));
-				let Poll::Ready(Ok(request)) = serving.poll_requested_track(waiter) else {
+				let Poll::Ready(Ok(request)) = park.poll(&Context::from_waker(&waker), |waiter| {
+					serving.poll_requested_track(waiter)
+				}) else {
 					return;
 				};
-				*park = kio::Park::default();
 				(dynamic.take().unwrap(), request)
 			};
 			let version = self.version;

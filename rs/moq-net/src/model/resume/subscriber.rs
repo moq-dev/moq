@@ -82,8 +82,7 @@ impl Subscriber {
 			return Poll::Pending;
 		}
 		let mut idle = Idle::start(&mut self.idle, waiter);
-		let polled = {
-			let waiter = idle.waiter();
+		let polled = idle.with_waiter(|waiter| {
 			let mut reader = self.reader();
 			// Registered before looking, so a route change from here on wakes the read,
 			// even on a path that parks without looking at the route.
@@ -105,7 +104,7 @@ impl Subscriber {
 				record.delivered.forget_below(end);
 			}
 			polled
-		};
+		});
 		idle.finish(&mut self.idle, walk, polled.is_pending());
 		polled
 	}
