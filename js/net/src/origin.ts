@@ -1452,6 +1452,9 @@ class OriginState {
 			const ranking = this.filed.get(prefix);
 			if (!ranking) continue;
 			if (exact || identity === undefined) {
+				// `source` here always resolved through a filing this path admits, or comes from
+				// `alternates`, which lists only such: every filing of one source carries its handle's
+				// one limit, so this admission check never fails. It stays as a guard.
 				const row = ranking.get(source);
 				if (row && row.route.identity === identity && (!row.exact || prefix === path) && admitted(row, path))
 					return true;
