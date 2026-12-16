@@ -3,6 +3,18 @@ use crate::coding::{Decode, Encoder};
 use crate::frame::Frame;
 use crate::{Timescale, Timestamp};
 #[test]
+fn timed_end_waits_for_the_group_fin_id() {
+	let mut group = group::Info { start: 10 }.produce();
+	group
+		.write_frame(Frame::new(Timestamp::from_millis(10).unwrap(), b"x".as_slice()))
+		.unwrap();
+	let reader = group.consume();
+	assert_eq!(timed_end(&reader, 1), None);
+	group.finish_at(30).unwrap();
+	assert_eq!(timed_end(&reader, 1), Some(21));
+}
+
+#[test]
 fn sealed_compression_refuses_incompatible_egress() {
 	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
 		let mut sealed = Vec::new();
@@ -627,7 +639,7 @@ async fn a_shed_timed_group_ends_past_its_last_tied_id() {
 			consumer.last_object_edge().unwrap().estimated,
 			"{version}: the copy shed what the stream read"
 		);
-		group.finish_at(1066).unwrap();
+		group.finish_at(1033).unwrap();
 		kio::wait(|waiter| serve.poll_serve(waiter)).await.unwrap();
 
 		let written = log.writes.lock().unwrap().clone();
@@ -649,7 +661,11 @@ async fn a_shed_timed_group_ends_past_its_last_tied_id() {
 			objects.push((id, status));
 			prior = Some(id);
 		}
-		assert_eq!(objects, [(0, 0), (33, 0), (34, 0), (35, END_OF_GROUP)], "{version}");
+		assert_eq!(
+			objects,
+			[(0, 0), (33, 0), (34, 0), (35, 0), (36, END_OF_GROUP)],
+			"{version}"
+		);
 	}
 }
 

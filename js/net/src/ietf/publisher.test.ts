@@ -2695,6 +2695,45 @@ test.each(IETF_VERSIONS)("version %d: only an absolute start replays history", a
 	}
 });
 
+test("a timed fill includes GROUP_FIN at the largest safe integer", async () => {
+	const fx = fixture();
+	const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const end = BigInt(Number.MAX_SAFE_INTEGER);
+	hooks.createEmpty(track, 0n).finishAt(end);
+	const { client, ok } = await runSubscribe(
+		fx,
+		new Subscribe({
+			requestId: 7n,
+			trackNamespace: Path.from("test"),
+			trackName: "video",
+			subscriberPriority: 0,
+			filter: { kind: "nextObject" },
+			fill: { filter: { kind: "relative", groups: 1n }, rangeFilters: false },
+		}),
+	);
+	try {
+		expect(ok.largest).toEqual({ groupId: 0n, objectId: end });
+		expect((await readFill(await nextUni(fx.uni))).objects).toEqual([
+			{ group: 0, id: Number.MAX_SAFE_INTEGER, payload: "" },
+		]);
+	} finally {
+		client.close();
+		fx.close();
+	}
+});
+
+test("the cached Largest Object keeps every bit of GROUP_FIN", () => {
+	const fx = fixture();
+	try {
+		const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+		const end = 9007199254740993n;
+		hooks.createEmpty(track, 0n).finishAt(end);
+		expect(hooks.cachedLargest(track, Timescale.MILLI)).toEqual({ groupId: 0n, objectId: end });
+	} finally {
+		fx.close();
+	}
+});
+
 /**
  * The draft's own current-group join: a Next Object subscription for the live tail, plus a
  * StartGroup=1 fill for the head already published. The two must meet exactly, so the head
@@ -4837,7 +4876,7 @@ test("draft-22: narrowing gives up an excluded group's open stream", async () =>
 		await RequestOk.decode(client.reader, fx.version);
 		expect(await reading).toMatchObject({ code: StreamCode.Cancel });
 		// The publisher remains usable; only this subscription stopped its old group.
-		open.writeFrame({ payload: new Uint8Array([2]), timestamp: Timestamp.now() });
+		open.writeFrame({ payload: new Uint8Array([2]), timestamp: Timestamp.fromMillis(Number(open.start)) });
 		writeGroup(track, 1);
 		const next = await nextUni(fx.uni);
 		expect((await readGroup(next)).sequence).toBe(1n);
@@ -5263,7 +5302,7 @@ test.each(EVERY_DRAFT)(
 				[1100, "f3"],
 			] as const)
 				group.writeFrame({ payload: new TextEncoder().encode(payload), timestamp: Timestamp.fromMillis(ms) });
-			group.finish();
+			group.finishAt(1133n);
 
 			const reader = new Reader(await nextUni(fx.uni), undefined, version);
 			expect((await GroupMessage.decode(reader, version)).groupId).toBe(1000n);
@@ -5282,12 +5321,43 @@ test.each(EVERY_DRAFT)(
 				{ id: 34, tie: 1n, payload: "f2" },
 				{ id: 100, payload: "f3" },
 			]);
+			// Read the normal empty object without interpreting its properties as a media frame.
+			expect(await reader.u53()).toBe(32);
+			const block = new Cursor(await reader.read(await reader.u53()), version);
+			expect([block.u62(), block.u62(), block.remaining]).toEqual([0x40b74n, 0n, 0]);
+			expect([await reader.u53(), await reader.u53()]).toEqual([0, 0]);
 		} finally {
 			fx.close();
 			client.close();
 		}
 	},
 );
+
+test("a tied GROUP_FIN above the safe integer limit still ends the stream", async () => {
+	const version = Version.DRAFT_23;
+	const fx = fixture(version);
+	const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const { client } = await runSubscribe(
+		fx,
+		new Subscribe({ requestId: 7n, trackNamespace: Path.from("test"), trackName: "video", subscriberPriority: 0 }),
+	);
+	try {
+		const group = hooks.createEmpty(track, 0n);
+		for (const ms of [0, Number.MAX_SAFE_INTEGER])
+			group.writeFrame({ payload: new Uint8Array([1]), timestamp: Timestamp.fromMillis(ms) });
+		group.finishAt(BigInt(Number.MAX_SAFE_INTEGER));
+		const reader = new Reader(await nextUni(fx.uni), undefined, version);
+		const header = await GroupMessage.decode(reader, version);
+		const read = () => reader.decode((c) => Frame.decode(c, header.flags, false, true));
+		await read();
+		await read();
+		expect(await read()).toMatchObject({ groupFin: true, tie: 1n });
+		expect(await read()).toMatchObject({ idDelta: 0, payload: undefined });
+	} finally {
+		fx.close();
+		client.close();
+	}
+});
 
 // A copy that never held frame 0 can't prove the Object IDs its frames take, so it serves none
 // rather than guessing. Mirrors the Rust `TimedIds::at` refusing with Unsupported.
@@ -5301,7 +5371,8 @@ test.each(EVERY_DRAFT)("%s: a group without its first frame is not served", asyn
 	try {
 		const group = hooks.receiveGroup(track, { start: 1000n, offset: 2 });
 		group.writeFrame({ payload: new TextEncoder().encode("f2"), timestamp: Timestamp.fromMillis(1066) });
-		group.finish();
+		group.finishAt(1100n);
+		expect(hooks.groupLastTimedId(group, Timescale.MILLI)).toBe(100n);
 
 		const reader = new Reader(await nextUni(fx.uni), undefined, version);
 		expect((await GroupMessage.decode(reader, version)).groupId).toBe(1000n);
@@ -5313,17 +5384,26 @@ test.each(EVERY_DRAFT)("%s: a group without its first frame is not served", asyn
 });
 
 /**
- * A timed stream starting past Object 0 still starts at frame 0 when frame 0's ID reaches the start,
- * whether frame 0 is written before the stream opens or after.
+ * A timed stream starting past Object 0 still starts at the first object when its ID reaches the start,
+ * including an empty group whose only object is GROUP_FIN.
  */
-test.each(EVERY_DRAFT.flatMap(([alpn, version]) => [false, true].map((late) => [alpn, version, late] as const)))(
-	"%s: a timed filter past Object 0 that reaches frame 0 sets FIRST_OBJECT (late %p)",
-	async (_alpn, version, late) => {
+test.each(
+	EVERY_DRAFT.flatMap(([alpn, version]) =>
+		(["early", "late", "empty"] as const).map((mode) => [alpn, version, mode] as const),
+	),
+)(
+	"%s: a timed filter past Object 0 that reaches the first object sets FIRST_OBJECT (%s)",
+	async (_alpn, version, mode) => {
+		const late = mode === "late";
 		const fx = fixture(version);
 		const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 		const group = hooks.createEmpty(track, 1000n);
 		// Frame 0 presents 30 ms past its group's start: Object ID 30.
 		const write = () => {
+			if (mode === "empty") {
+				group.finishAt(1030n);
+				return;
+			}
 			group.writeFrame({ payload: new TextEncoder().encode("f0"), timestamp: Timestamp.fromMillis(1030) });
 			group.finish();
 		};
@@ -5336,7 +5416,7 @@ test.each(EVERY_DRAFT.flatMap(([alpn, version]) => [false, true].map((late) => [
 				trackName: "video",
 				subscriberPriority: 0,
 				groupOrder: "ascending",
-				filter: { kind: "absolute", startGroup: 1000n, startObject: 10n, endGroup: 1001n, endObject: 0n },
+				filter: { kind: "absolute", startGroup: 1000n, startObject: 30n, endGroup: 1001n, endObject: 0n },
 			}),
 		);
 		try {

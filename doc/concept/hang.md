@@ -244,11 +244,15 @@ timestamp alone, without rewriting the fragment. An untimed track's frames carry
 no timestamp, so their samples present at `tfdt`. A timed CMAF track declares the
 init segment's `mdhd` timescale, so the frame timestamp lands on a media tick.
 
-A Legacy, LOC, or raw video publisher can close the last frame's duration with an empty
-codec payload whose timestamp is that frame's exclusive end. Consumers treat it
-as metadata and never pass it to a decoder. This lets a group close immediately
-without waiting for the next frame. Audio has codec-defined durations, and CMAF
-carries sample durations directly, so neither needs per-group duration markers.
+On timed Legacy, LOC, and raw video tracks, finish the group at the exclusive
+end of its last picture. With moq-lite-07 or [moq-timestamp](/draft/moq-timestamp),
+readers can infer a missing duration while that picture is still buffered and
+known to be last in presentation order. A later end updates the timeline only.
+Older trailing empty codec payloads still decode if every frame precedes the
+next group. A marker at the next keyframe's time violates that rule and can
+cost a whole group. Retire those publishers before upgrading relays. Upgrade
+readers before sending timed ends over moq-transport, since an older reader
+may treat the end as an empty frame.
 Audio retains its separate terminal marker before codec drain packets, allowing
 consumers to discard encoder padding beyond the source endpoint. On a data
 track, a group of one object with no bytes marks a discontinuity. Every other

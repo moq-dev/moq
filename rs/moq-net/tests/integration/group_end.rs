@@ -1,8 +1,7 @@
 #![cfg(feature = "async")]
 
 //! A group finished whole reaches the next hop with its end, over a subscription and over a
-//! fetch, and a closed one without it. Lite-07 says which with GROUP_END; earlier versions
-//! end every group with a bare FIN, so each arrives closed.
+//! fetch, and a closed one without it. Lite-07 carries GROUP_END, moq-transport carries GROUP_FIN.
 
 use crate::WithMax as _;
 use crate::support;
@@ -16,7 +15,13 @@ use support::harness::{MockConnectOptions, connect_mock};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-const VERSIONS: &[&str] = &["moq-lite-07"];
+const VERSIONS: &[&str] = &[
+	"moq-transport-18",
+	"moq-transport-20",
+	"moq-transport-22",
+	"moq-transport-23",
+	"moq-lite-07",
+];
 
 fn produce_origin(hop: u64) -> moq_net::origin::Producer {
 	let mut config = moq_net::origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
@@ -38,8 +43,11 @@ fn publish(origin: &moq_net::origin::Producer) -> (moq_net::origin::Route, moq_n
 		.unwrap();
 	broadcast.announce().unwrap();
 	for (start, end) in [(0, Some(500)), (1000, None)] {
-		let group = track
+		let mut group = track
 			.append_group(Frame::new(Timestamp::from_millis(start).unwrap(), b"x".as_slice()))
+			.unwrap();
+		group
+			.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), Vec::new()))
 			.unwrap();
 		match end {
 			Some(end) => group.finish_at(end).unwrap(),
@@ -51,12 +59,15 @@ fn publish(origin: &moq_net::origin::Producer) -> (moq_net::origin::Route, moq_n
 
 /// Read `group` to its end, returning where it says it ends.
 async fn read_to_end(mut group: moq_net::group::Consumer) -> Option<u64> {
-	while kio::clock::timeout(TIMEOUT, group.read_frame())
+	let mut payloads = Vec::new();
+	while let Some(frame) = kio::clock::timeout(TIMEOUT, group.read_frame())
 		.await
 		.expect("read timeout")
 		.unwrap()
-		.is_some()
-	{}
+	{
+		payloads.push(frame.payload.to_vec());
+	}
+	assert_eq!(payloads, [b"x".to_vec(), vec![]]);
 	group.end()
 }
 
@@ -127,7 +138,7 @@ async fn round(version: &str) -> (Vec<(u64, Option<u64>)>, Option<u64>) {
 		);
 	} else {
 		assert!(
-			fetch_pair.client_transport.bidi_types().contains(&FETCH),
+			fetch_pair.client_transport.bidi_types().contains(&0x16),
 			"{version}: no FETCH"
 		);
 	}
@@ -138,10 +149,7 @@ async fn round(version: &str) -> (Vec<(u64, Option<u64>)>, Option<u64>) {
 async fn a_finished_group_arrives_with_its_end() {
 	for version in VERSIONS {
 		let (subscribed, fetched) = round(version).await;
-		let whole = match *version {
-			"moq-lite-07" => Some(500),
-			_ => None,
-		};
+		let whole = Some(500);
 		assert_eq!(subscribed, [(0, whole), (1000, None)], "{version}: subscribed");
 		assert_eq!(fetched, whole, "{version}: fetched");
 	}

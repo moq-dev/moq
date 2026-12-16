@@ -482,7 +482,8 @@ test("copy fill: a filled group stops downloading once every reader left or pass
 			.subscribe(everyRange({ ...WIDE, ranges: [{ start: 0n, end: 0n }] }, topPolicy(WIDE) ?? {}));
 		group?.close();
 		history.close();
-		source.writeFrame({ payload: enc.encode("old 0 more"), timestamp: Timestamp.fromMillis(1) });
+		// Still below group 1's start.
+		source.writeFrame({ payload: enc.encode("old 0 more"), timestamp: Timestamp.fromMillis(0) });
 		const reached = await behind.recvGroup();
 		expect(reached?.start).toBe(0n);
 		expect(dec.decode((await reached?.readFrame())?.payload)).toBe("old 0");

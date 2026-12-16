@@ -5443,13 +5443,15 @@ fn a_join_after_the_end_measures_an_evicted_edge() {
 }
 
 /// A live join measures the edge by the newest group, so evicting an older group whose
-/// later frames run past it moves the start nowhere.
+/// later frames run past it, a copy received from past its first frame and so never checked
+/// against its neighbors, moves the start nowhere.
 #[test]
 #[cfg(feature = "async")]
 fn a_join_ignores_an_evicted_older_group_running_past_the_edge() {
 	let read = |evicted: bool| {
 		let producer = track_producer("test", Info::timed());
 		let mut old = producer.create_empty(group::Info { start: 1000 }).unwrap();
+		old.start_at(1).unwrap();
 		old.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
 			.unwrap();
 		for millis in [2000, 3000] {
@@ -7218,7 +7220,9 @@ fn a_parked_read_watches_its_edge_abort() {
 	head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(b"head")))
 		.unwrap();
 	append_at(&mut producer, 1000); // the successor bounds the head's reach
+	// Received from past its first frame, so never checked against its neighbors.
 	let mut between = producer.append_next().unwrap();
+	between.start_at(1).unwrap();
 	let mut edge = producer.append_next().unwrap();
 	edge.write_frame(Frame::new(
 		Timestamp::from_millis(2000).unwrap(),
@@ -7343,8 +7347,10 @@ fn a_parked_read_watches_its_overtaken_edge_abort() {
 	head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(b"head")))
 		.unwrap();
 	append_at(&mut producer, 1000); // the successor bounds the head's reach
-	// Starts below the edge but presents past the deadline.
+	// Starts below the edge but presents past the deadline: received from past its first
+	// frame, so never checked against its neighbors.
 	let mut long = producer.append_next().unwrap();
+	long.start_at(1).unwrap();
 	for millis in [1500, 10_000] {
 		long.write_frame(Frame::new(
 			Timestamp::from_millis(millis).unwrap(),
@@ -7883,7 +7889,7 @@ fn a_long_group_is_not_stale_while_its_tail_reaches_the_edge() {
 
 	// Group 0 spans 0..2000ms; group 1 starts at 2000ms, where group 0 ends.
 	let mut long = producer.append_next().unwrap();
-	for ms in [0u64, 500, 1000, 1500, 2000] {
+	for ms in [0u64, 500, 1000, 1500, 1999] {
 		long.write_frame(Frame::new(
 			Timestamp::from_millis(ms).unwrap(),
 			bytes::Bytes::from_static(b"x"),
@@ -8552,10 +8558,12 @@ fn an_evicted_live_edge_convicts_nothing() {
 #[cfg(feature = "async")]
 fn a_lower_key_is_never_the_live_edge() {
 	let producer = track_producer("test", Info::timed());
-	// A high timestamp on a lower key is not a live edge: a group whose frames run
-	// past where its successor starts sits there. Only groups above the candidate
-	// anchor the measure, so it cannot convict the group that follows it.
+	// A high timestamp on a lower key is not a live edge: a copy received from past its
+	// first frame, never checked against its neighbors, may run past where its successor
+	// starts. Only groups above the candidate anchor the measure, so it cannot convict the
+	// group that follows it.
 	let mut straggler = producer.create_empty(0u64.into()).unwrap();
+	straggler.start_at(1).unwrap();
 	for millis in [0, 60_000] {
 		straggler
 			.write_frame(Frame::new(
@@ -9950,6 +9958,19 @@ fn finish_at_declares_a_future_boundary() {
 		.expect("should not block")
 		.expect("would have errored");
 	assert!(done.is_none(), "track completes once the boundary is reached");
+}
+
+#[test]
+fn an_empty_group_bounds_its_neighbors() {
+	let track = track_producer("test", Info::timed());
+	let at = |ms| Timestamp::from_millis(ms).unwrap();
+	track.append_empty(at(10)).unwrap().finish_at(30).unwrap();
+	assert!(track.append_group(Frame::new(at(20), b"x".as_slice())).is_err());
+	track
+		.append_group(Frame::new(at(30), b"x".as_slice()))
+		.unwrap()
+		.finish()
+		.unwrap();
 }
 
 /// A start is a timestamp: a timed track converts it into its timescale, an untimed track
@@ -22473,7 +22494,8 @@ async fn a_reader_keeps_the_keys_below_a_fetched_group_ended_in_a_gap() {
 }
 
 /// A fetched group ended by its own end judges itself by it, not by the group above, whose
-/// leading frames may start before that end.
+/// leading frames may start before that end: copies received from past their first frame,
+/// never checked against their neighbors.
 #[kio::test]
 #[cfg(feature = "async")]
 async fn a_reader_keeps_a_fetched_group_its_own_end_keeps_fresh() {
@@ -22486,6 +22508,7 @@ async fn a_reader_keeps_a_fetched_group_its_own_end_keeps_fresh() {
 	write_group(&producer, 0);
 	for (key, first) in [(200, 150), (230, 160)] {
 		let mut group = producer.create_empty(group::Info { start: key }).unwrap();
+		group.start_at(1).unwrap();
 		group
 			.write_frame(Frame::new(Timestamp::from_millis(first).unwrap(), &b"x"[..]))
 			.unwrap();
@@ -23659,6 +23682,87 @@ fn every_write_path_refuses_a_rewind() {
 	assert!(handle.is_aborted(), "a refused frame aborts its group");
 }
 
+/// A start inside a neighbor's span, appended or created, is refused before the call records
+/// anything: no group lands, the newest key stays put, and an append skips nothing below it,
+/// so the starts between the spans stay open to create.
+#[test]
+fn a_refused_start_leaves_the_track_as_it_was() {
+	let producer = track_producer("test", Info::timed());
+	let requests = producer.requests();
+	let frame = |millis| Frame::new(Timestamp::from_millis(millis).unwrap(), &b"x"[..]);
+	producer.append_group(frame(10)).unwrap().finish().unwrap();
+	// Created ahead of the appends, running to 40 ms: its span is [30, 41).
+	let mut ahead = requests.create_group(frame(30)).unwrap();
+	ahead.write_frame(frame(40)).unwrap();
+	let snapshot = || {
+		let state = producer.state.read();
+		let c = state.cache_state();
+		(
+			c.max_key,
+			c.production.appended,
+			c.lookup.keys().copied().collect::<Vec<_>>(),
+		)
+	};
+	let before = snapshot();
+
+	for refused in [producer.append_group(frame(35)), requests.create_group(frame(35))] {
+		assert!(refused.is_err());
+	}
+	assert_eq!(snapshot(), before);
+	requests.create_group(frame(20)).unwrap().finish().unwrap();
+	producer.append_group(frame(41)).unwrap().finish().unwrap();
+}
+
+/// A frame of a lower group at or past a higher group's start, and an end past it, are
+/// refused on every write path: spans never overlap, whichever group lands first.
+#[test]
+fn a_lower_group_stays_below_a_higher_start() {
+	let producer = track_producer("test", Info::timed());
+	let at = |millis| Timestamp::from_millis(millis).unwrap();
+	let mut lower = producer.append_group(Frame::new(at(10), &b"x"[..])).unwrap();
+	producer
+		.append_group(Frame::new(at(20), &b"x"[..]))
+		.unwrap()
+		.finish()
+		.unwrap();
+
+	let refused = lower.write_frame(Frame::new(at(20), &b"x"[..]));
+	assert!(refused.is_err());
+	let mut frames = frame::Buffer::<4>::new();
+	for millis in [15, 25] {
+		frames
+			.push(frame::Frame::new(at(millis), bytes::Bytes::from_static(b"x")))
+			.unwrap();
+	}
+	assert!(lower.write_frames(&mut frames).is_err());
+	assert_eq!(frames.len(), 2, "the batch is left to retry");
+	lower.write_frame(Frame::new(at(19), &b"x"[..])).unwrap();
+	let handle = lower.handle();
+	assert!(handle.check_end(21).is_err());
+	assert!(
+		lower
+			.create_frame(frame::Info {
+				size: 1,
+				timestamp: at(20)
+			})
+			.is_err()
+	);
+	assert!(handle.is_aborted(), "a refused streamed frame aborts its group");
+
+	// The end of a finished group bounds the next start, and the end at a start is adjacent.
+	let mut next = producer.append_group(Frame::new(at(30), &b"x"[..])).unwrap();
+	next.write_frame(Frame::new(at(35), &b"x"[..])).unwrap();
+	next.finish_at(50).unwrap();
+	for millis in [36, 49] {
+		assert!(producer.append_group(Frame::new(at(millis), &b"x"[..])).is_err());
+	}
+	producer
+		.append_group(Frame::new(at(50), &b"x"[..]))
+		.unwrap()
+		.finish()
+		.unwrap();
+}
+
 /// Eviction is not a key prefix: a group stamped after its predecessor was evicted
 /// is still held above it, though an older group survives below.
 #[test]
@@ -23699,8 +23803,11 @@ fn a_late_group_below_the_watermark_is_unverified() {
 		));
 	}
 	let late = start_at_millis(&producer, 1, 2900).unwrap();
-	assert_eq!(late.handle().bound(), None, "a late group bounds nothing");
-	assert_eq!(late.handle().timestamp(), None, "nor drives media-time expiry");
+	assert_eq!(
+		late.handle().timestamp(),
+		None,
+		"a late group drives no media-time expiry"
+	);
 
 	// Group 2 really started before late group 1 claimed to.
 	start_at_millis(&producer, 2, 2500).unwrap().finish().unwrap();
@@ -23717,7 +23824,11 @@ fn a_replaced_aborted_group_still_bounds_later_ones() {
 		.abort(Error::Stream(StreamError::Cancel))
 		.unwrap();
 	let replacement = start_at_millis(&producer, 0, 500).unwrap();
-	assert_eq!(replacement.handle().bound(), None, "a late replacement bounds nothing");
+	assert_eq!(
+		replacement.handle().timestamp(),
+		None,
+		"a late replacement is unverified"
+	);
 	assert!(matches!(
 		start_at_millis(&producer, 1, 600),
 		Err(Error::Stream(StreamError::TimestampMismatch))

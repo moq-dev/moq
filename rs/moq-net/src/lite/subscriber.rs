@@ -2080,28 +2080,52 @@ impl FrameIngest {
 		timestamp: Option<Timestamp>,
 		inflated: Option<u64>,
 		size: u64,
-	) -> Result<frame::Header, Error> {
+	) -> Result<IngestPhase, Error> {
 		// A frame that says nothing a plain frame would not keeps no fields.
 		let fields = match &mut self.records {
 			Some(records) => {
 				let (id, block) = records.pending.take().expect("a record precedes each frame");
-				let lite::ietf::Decoded { properties, gap } = lite::ietf::decode_properties(&block, self.framing)?;
+				let lite::ietf::Decoded {
+					properties,
+					gap,
+					fin_tie,
+				} = lite::ietf::decode_properties(&block, self.framing)?;
 				let plain = id == group.frame_count() as u64 && properties.is_empty();
 				if !plain && !records.relayed {
 					return Err(Error::MalformedTrack);
 				}
 				// Only a frame we accept names the keys below its group.
 				group.mark_gap(id, gap)?;
+				if let Some(tie) = fin_tie {
+					let end = group
+						.key
+						.checked_add(id)
+						.and_then(|sum| sum.checked_sub(tie))
+						.ok_or(Error::MalformedTrack)?;
+					let stamp = timestamp.ok_or(Error::MalformedTrack)?;
+					if size != 0
+						|| inflated.is_some_and(|size| size != 0)
+						|| ((!self.empty || self.frame_start != 0) && stamp.value() != end)
+					{
+						return Err(Error::MalformedTrack);
+					}
+					group
+						.handle()
+						.set_group_fin(end, crate::model::object::Fields { id, properties })?;
+					return Ok(IngestPhase::Object);
+				}
 				(!plain).then(|| Arc::new(crate::model::object::Fields { id, properties }))
 			}
 			None => None,
 		};
 		let timestamp = Timestamp::received(timestamp, group.key);
 		self.empty = false;
-		Ok(frame::Header {
-			info: frame::Info { size, timestamp },
-			fields,
-			inflated,
+		Ok(IngestPhase::Admit {
+			header: frame::Header {
+				info: frame::Info { size, timestamp },
+				fields,
+				inflated,
+			},
 		})
 	}
 
@@ -2150,7 +2174,7 @@ impl FrameIngest {
 				}
 				IngestPhase::Object => {
 					let Some(code) = ready!(reader.poll_varint_maybe(waiter))? else {
-						return Poll::Ready(Ok(None));
+						return Poll::Ready(Ok(group.handle().group_fin()));
 					};
 					let records = self.records.as_mut().expect("the Group State came first");
 					let (id, end) = lite::ietf::decode_object(records.prior, code)?;
@@ -2197,7 +2221,7 @@ impl FrameIngest {
 					if ready!(reader.poll_has_more(waiter))? {
 						return Poll::Ready(Err(Error::MalformedTrack));
 					}
-					return Poll::Ready(Ok(None));
+					return Poll::Ready(Ok(group.handle().group_fin()));
 				}
 				IngestPhase::Length => {
 					let Some(length) = ready!(self.poll_header_varint(reader, true, waiter))? else {
@@ -2286,8 +2310,7 @@ impl FrameIngest {
 						self.phase = IngestPhase::Size { timestamp, inflated };
 						continue;
 					};
-					let header = self.header(group, timestamp, inflated, size)?;
-					self.phase = IngestPhase::Admit { header };
+					self.phase = self.header(group, timestamp, inflated, size)?;
 				}
 				IngestPhase::Size { timestamp, inflated } => {
 					let (timestamp, inflated) = (*timestamp, *inflated);
@@ -2295,8 +2318,7 @@ impl FrameIngest {
 					let Some(size) = ready!(self.poll_header_varint(reader, boundary, waiter))? else {
 						return Poll::Ready(Ok(None));
 					};
-					let header = self.header(group, timestamp, inflated, size)?;
-					self.phase = IngestPhase::Admit { header };
+					self.phase = self.header(group, timestamp, inflated, size)?;
 				}
 				IngestPhase::Admit { header } => {
 					ready!(reader.poll_admit(waiter, group, header))?;

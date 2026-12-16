@@ -4803,7 +4803,7 @@ export class Front {
 		}
 	}
 
-	largest(name: string, meta = false, timescale?: Timescale): track.Position | undefined {
+	largest(name: string, meta = false, timescale?: Timescale) {
 		const source = this.#source;
 		return source && (meta ? source.meta : source.wire).largest(name, timescale);
 	}

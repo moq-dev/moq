@@ -111,26 +111,4 @@ impl Container for Wire {
 	fn end(&self, frame: &container::Frame) -> Option<moq_net::Timestamp> {
 		(self.0 != Kind::Data && frame.payload.is_empty()).then_some(frame.timestamp)
 	}
-
-	fn finish_group(
-		&self,
-		group: &mut crate::container::Writer<'_>,
-		end: Option<moq_net::Timestamp>,
-	) -> Result<(), Self::Error> {
-		if self.0 == Kind::Video
-			&& let Some(timestamp) = end
-		{
-			self.write(
-				group,
-				&[container::Frame {
-					timestamp,
-					decode: None,
-					payload: bytes::Bytes::new(),
-					keyframe: false,
-					duration: None,
-				}],
-			)?;
-		}
-		Ok(())
-	}
 }

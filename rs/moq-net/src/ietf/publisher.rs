@@ -6871,8 +6871,7 @@ impl TrackServe {
 		if self.terminal.end.get().is_none()
 			&& let Poll::Ready(Ok(end)) = self.track.poll_finished(waiter)
 		{
-			// Only once the wire Object ID for `end.frame` is known, which a timed track learns
-			// once the group commits the frame before it.
+			// A timed group's GROUP_FIN can still move the terminal ID until the group settles.
 			if let Some(end) = self.wire_end(end) {
 				let _ = self.terminal.end.set(end);
 			}
@@ -7489,7 +7488,31 @@ impl FetchGroupWrite {
 							self.index += 1;
 							self.state = FetchGroupState::Partial { frame, chunk: None };
 						}
-						FillStep::Done => return Poll::Ready(self.finish()),
+						FillStep::Done => {
+							if let Some(fin) = group_fin(&self.group, &self.ids, self.version, None)? {
+								self.index = fin.id;
+								if self.index >= self.slice.skip && !Self::capped(self.slice, self.index) {
+									Publisher::buffer_fetch_object(
+										stream,
+										FetchObjectInfo {
+											key: self.key,
+											object: fin.id,
+											prior: fetch_prior(self.prior, fin.id)?,
+											priority: self.priority,
+											inflated: self.group.stored_compressed().then_some(0),
+											tie: None,
+											version: self.version,
+											fields: Some(&fin),
+											source: self.group.ietf().or(Some(self.version)),
+										},
+									)?;
+									stream.buffer_varint(0)?;
+									self.prior = Some(fin.id);
+									self.index += 1;
+								}
+							}
+							return Poll::Ready(self.finish());
+						}
 					}
 				}
 				FetchGroupState::Batch { next, payload } => {
@@ -7972,10 +7995,17 @@ impl GroupServe {
 		flags.has_extensions |= wire.as_ref().is_some_and(|wire| wire.extensions) || self.group_gap > 0 || timed_egress;
 		flags.first_object = match &wire {
 			Some(wire) => wire.first_object && self.slice.skip <= wire.first_id,
-			// A timed slice past Object 0 still starts at frame 0 when frame 0's ID reaches it.
-			None => {
-				self.slice.skip == 0 || (self.timed && self.group.timed_id(0).is_some_and(|id| id >= self.slice.skip))
-			}
+			// A timed slice may still include the first object, even when that's GROUP_FIN.
+			None if self.slice.skip == 0 => true,
+			None if self.timed => self
+				.group
+				.timed_id(0)
+				.or_else(|| {
+					let edge = self.group.last_object_edge()?;
+					(edge.next_frame == 0).then_some(edge.id)
+				})
+				.is_some_and(|id| id >= self.slice.skip),
+			None => false,
 		};
 		// A stream capped by the range stops before the group may end, so its FIN cannot
 		// claim END_OF_GROUP. Our own group may close without saying it is whole, which only
@@ -8286,17 +8316,53 @@ impl GroupServe {
 										}
 									}
 									Poll::Ready(Ok(None)) => {
-										if !self.ended
-											&& let Some(end) = Self::end_object(
+										if self.marked || self.ended {
+											break 'serve Ok(());
+										}
+										let gap =
+											(self.group.index() == 0 && self.group_gap > 0).then_some(self.group_gap);
+										let fin = group_fin(&self.group, &self.ids, self.version, gap)?;
+										let end_oid = match &fin {
+											Some(fin) => fin.id.checked_add(1).ok_or(Error::MalformedTrack)?,
+											None => Self::end_id(
 												&self.group,
-												self.terminal.as_deref(),
-												self.msg.group_id,
-												self.relayed,
-												Self::end_id(
-													&self.group,
-													(self.timed && !self.relayed).then_some(&self.ids),
-												),
-											) && end.id >= self.slice.skip && self
+												(self.timed && !self.relayed).then_some(&self.ids),
+											),
+										};
+										if let Some(fin) = fin {
+											if self.slice.until.is_some_and(|until| fin.id >= until) {
+												break 'serve Ok(());
+											}
+											if fin.id >= self.slice.skip {
+												buffer_object(
+													writer,
+													Object {
+														delta: object_delta(self.prior_object, fin.id)?,
+														group_gap: None,
+														tie: None,
+														size: 0,
+														inflated: self.group.stored_compressed().then_some(0),
+														status: 0,
+														fields: Some(&fin),
+													},
+													ObjectEncoding {
+														extensions: true,
+														version: self.version,
+														source: self.group.ietf().or(Some(self.version)),
+													},
+												)?;
+												self.prior_object = Some(fin.id);
+												// Flush this last object even when no status follows.
+												self.ended = true;
+											}
+										}
+										if let Some(end) = Self::end_object(
+											&self.group,
+											self.terminal.as_deref(),
+											self.msg.group_id,
+											self.relayed,
+											end_oid,
+										) && end.id >= self.slice.skip && self
 											.slice
 											.until
 											.is_none_or(|until| end.id < until)
@@ -8327,14 +8393,13 @@ impl GroupServe {
 										// Not after an END_OF_GROUP already took that Object ID: a
 										// track finished while it waited to flush ends on its own
 										// stream instead.
-										let end_oid = Self::end_id(
-											&self.group,
-											(self.timed && !self.relayed).then_some(&self.ids),
-										);
-										if !self.marked
-											&& !self.ended && let Some(end) =
+										if let Some(end) =
 											self.terminal.as_ref().and_then(|terminal| terminal.end.get())
 											&& end.group == self.msg.group_id && end.frame == end_oid
+											&& end_oid >= self.slice.skip && self
+											.slice
+											.until
+											.is_none_or(|until| end_oid < until)
 										{
 											writer.buffer_varint(object_delta(self.prior_object, end.frame)?)?;
 											if self.msg.flags.has_extensions {
@@ -8343,6 +8408,9 @@ impl GroupServe {
 											writer.buffer_varint(0)?;
 											writer.buffer_varint(END_OF_TRACK)?;
 											self.marked = true;
+											continue;
+										}
+										if self.ended {
 											continue;
 										}
 										break 'serve Ok(());
@@ -8578,6 +8646,32 @@ fn misses_head(group: &group::Consumer, skip: u64) -> bool {
 			.is_some_and(|wire| !wire.first_object && skip < wire.first_id)
 }
 
+/// Only an actual end reached by reading the group can produce GROUP_FIN. A range cap
+/// or a bare FIN carries none. Relays keep the publisher's Object ID and property block.
+fn group_fin(
+	group: &group::Consumer,
+	ids: &TimedIds,
+	version: Version,
+	gap: Option<u64>,
+) -> Result<Option<Arc<crate::model::object::Fields>>, Error> {
+	let Some(end) = group
+		.end()
+		.filter(|_| group.timescale().is_some() && group.index() >= group.frame_count() as u64)
+	else {
+		return Ok(None);
+	};
+	if let Some(fin) = group.group_fin() {
+		return Ok(Some(fin));
+	}
+	Ok(Some(Arc::new(super::object::group_fin(
+		group.start,
+		ids.prior,
+		end,
+		version,
+		gap,
+	)?)))
+}
+
 /// The Object ID of the group's last object on egress: the relayed one, a moq-timestamp ID
 /// on a timed track, or the last ordinal.
 fn group_last_id(group: &group::Consumer) -> Option<u64> {
@@ -8591,11 +8685,15 @@ fn timed_end(group: &group::Consumer, frame: u64) -> Option<u64> {
 	if frame == 0 {
 		return Some(0);
 	}
-	let frame = match group.settled_frames() {
-		Some(0) => return None,
-		Some(frames) => frame.min(frames as u64),
-		None => frame,
-	};
+	let frames = group.settled_frames()? as u64;
+	if frames == 0 {
+		return None;
+	}
+	let frame = frame.min(frames);
+	if frame == frames && group.end().is_some() {
+		let edge = group.last_object_edge()?;
+		return (!edge.estimated).then_some(edge.id)?.checked_add(1);
+	}
 	// A relayed copy serves its upstream's IDs verbatim, which need not be the ones its
 	// timestamps derive, so only its last relayed data object places an end after it: an
 	// END_OF_GROUP already relayed holds that ID, and is no object the end follows.

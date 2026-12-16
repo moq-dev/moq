@@ -19,6 +19,7 @@ import {
 	Skipped,
 	StreamCode,
 	StreamError,
+	TimestampMismatch,
 	toTransport,
 } from "../error.ts";
 import { Encoder } from "../flate/encoder.ts";
@@ -2759,6 +2760,58 @@ test("a lite-07 GROUP_END accounts for the starts inside its group's span", asyn
 		expect(hooks.holeEnd(track, 1200n, false)).toBe(1500n);
 	} finally {
 		responses.mockRestore();
+		track.close();
+		subscriber.close();
+	}
+});
+
+// Lite-07: a GROUP_END past the next group's start would hold that start inside the group's span,
+// so it fails only its group with TimestampMismatch; an end at that start is adjacent, and taken.
+// Mirrors the Rust `a_group_end_past_the_next_start_is_refused`.
+test.each([
+	[1001n, false],
+	[1000n, true],
+])("a lite-07 GROUP_END %p past its start fails its group unless the next starts there", async (end, taken) => {
+	const version = Version.DRAFT_07;
+	const { quic, streams, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	const track = subscriber
+		.consume(Path.from("room"))
+		.track("video")
+		.subscribe({ ranges: [{}] });
+	try {
+		await opened(0);
+		await answerTrackInfo(streams[0], version, 1000);
+		await (await opened(1)).reading;
+
+		// Each frame 0 at its group's start, the higher group's first.
+		for (const [key, delta] of [
+			[2000n, undefined],
+			[1000n, end],
+		] as const) {
+			const stream = handStream(version);
+			stream.write(await liteFrame(new Uint8Array([1])));
+			if (delta !== undefined) {
+				stream.write(
+					await Writer.collect(version, async (w) => {
+						await w.u53(0);
+						await w.u62(delta);
+					}),
+				);
+			}
+			stream.finish();
+			await subscriber.runGroup(new Group({ subscribe: 0n, key }), stream.reader);
+		}
+		const groups = new Map<bigint, Awaited<ReturnType<typeof track.recvGroup>>>();
+		for (let i = 0; i < 2; i++) {
+			const group = await track.recvGroup();
+			if (group) groups.set(group.start, group);
+		}
+		const lower = groups.get(1000n);
+		expect((await lower?.readFrame())?.timestamp?.value).toBe(1000);
+		if (taken) expect(lower?.end).toBe(2000n);
+		else expect(await lower?.closed).toBeInstanceOf(TimestampMismatch);
+	} finally {
 		track.close();
 		subscriber.close();
 	}

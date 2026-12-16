@@ -19,6 +19,7 @@ import type { Consumer as FrameConsumer } from "./frame.ts";
 import type { Frame, Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { isAnonymous, type WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
+import type { MessageLocation } from "./ietf/parameters.ts";
 import * as Path from "./path.ts";
 import type { Timescale, Timestamp } from "./time.ts";
 import type {
@@ -632,6 +633,18 @@ export type Recv =
 	 * Mirrors the Rust `track::Failure`.
 	 */
 	| { kind: "error"; error: Error; refused?: true };
+
+/**
+ * A track's spans as one group it holds sees them, in raw counts of the track's timescale (a key on
+ * a scale-less track). Each check throws `TimestampMismatch`, or returns the commit to run once
+ * every track the group joined accepted the write. Mirrors the Rust `track::Neighbors`.
+ */
+export interface GroupSpans {
+	/** Check frame 0 at `start`: past the span below and before the start above. */
+	admit: (start: bigint) => () => void;
+	/** Check that the group reaches `next`, past a frame or at its end, without passing the start above. */
+	reach: (next: bigint) => () => void;
+}
 
 /** A package-internal frame read as the group stores it. */
 export interface ReadGroupFrame {
@@ -1341,8 +1354,8 @@ interface Hooks {
 	 * {@link StagedTrack.commit} is there when the first reader looks; assigned by `track.ts`.
 	 */
 	stageRequest: (request: Request, info: InfoInit) => StagedTrack;
-	/** The newest frame a producer's cache holds, read without subscribing; assigned by `track.ts`. */
-	cachedLargest: (producer: Producer, timescale?: Timescale) => Position | undefined;
+	/** The largest wire object a producer's cache holds, read without subscribing; assigned by `track.ts`. */
+	cachedLargest: (producer: Producer, timescale?: Timescale) => MessageLocation | undefined;
 	/** Snapshot the publisher’s edge and read its cache without making a live request. */
 	fetchState: (producer: Producer) => FetchState;
 	/**
@@ -1681,8 +1694,8 @@ interface Hooks {
 	/** A group the subscriber's track still caches, as a fresh read handle. */
 	cachedGroup: (subscriber: Subscriber, key: bigint, from?: number) => GroupConsumer | undefined;
 	/**
-	 * The moq-timestamp Object ID of frame `index` of the group cached at `key`, as
-	 * {@link groupTimedId} reads it from {@link cachedGroup}'s copy, without mirroring the group:
+	 * The last Object ID through frame `index` of the group cached at `key`, including GROUP_FIN
+	 * after the final frame. Read directly from {@link cachedGroup}'s copy without mirroring it:
 	 * a join reads it, so its cost must not grow with the group. Undefined when that copy cannot
 	 * prove it.
 	 */
@@ -1848,9 +1861,9 @@ interface Hooks {
 	/** Frame count without creating a read handle. */
 	groupFrameCount: (group: GroupProducer) => number;
 	/**
-	 * The moq-timestamp Object ID of a group's last frame at `timescale`: a copy without frame 0
+	 * The group's last Object ID including GROUP_FIN at `timescale`: a copy without frame 0
 	 * answers its last timestamp's offset from the start, which the ID is never below. Undefined
-	 * before any frame. Assigned by `group.ts`.
+	 * before any object. Assigned by `group.ts`.
 	 */
 	groupLastTimedId: (group: GroupProducer, timescale: Timescale) => bigint | undefined;
 	/**
@@ -1859,19 +1872,15 @@ interface Hooks {
 	 * Assigned by `group.ts`.
 	 */
 	groupTimedFrame: (group: GroupProducer, id: bigint, timescale: Timescale) => number | undefined;
-	/** As {@link groupTimedId}, read from the group itself rather than a mirror. Assigned by `group.ts`. */
+	/** As {@link cachedTimedId}, read from the group itself. Assigned by `group.ts`. */
 	groupSourceTimedId: (group: GroupProducer, index: number, timescale: Timescale) => bigint | undefined;
 	/**
 	 * Cap a group at `frames` for a track end inside it, so later writes past it throw.
 	 * Throws `ProtocolViolation` if a frame at or past the cap already exists.
 	 */
 	limitGroup: (group: GroupProducer, frames: number) => void;
-	/**
-	 * Check a group's first frame against a track it joined before the frame lands. `admit`
-	 * throws `TimestampMismatch` on a rewind, or returns the commit to run once every track
-	 * the group joined accepted it.
-	 */
-	admitGroupStart: (group: GroupProducer, admit: (start: Timestamp) => () => void) => void;
+	/** Check a group's frames and end against the spans of a track it joined; assigned by `group.ts`. */
+	spanGroup: (group: GroupProducer, spans: GroupSpans) => void;
 	/** Call `fn` as a group aborts, before its readers can look; assigned by `group.ts`. */
 	onGroupAbort: (group: GroupProducer, fn: (error: Error) => void) => void;
 	/**

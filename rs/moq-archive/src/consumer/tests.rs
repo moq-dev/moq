@@ -109,11 +109,10 @@ impl Archive {
 	}
 }
 
-/// Frame `index` of `sequence`, its payload naming both. A timed one is `index` ticks past its
-/// group's start, which is its key.
+/// Adjacent groups have one tick each. The payload still identifies each frame.
 fn frame(timed: bool, sequence: u64, index: u64) -> Frame {
 	Frame {
-		timestamp: timed.then_some(sequence + index),
+		timestamp: timed.then_some(sequence),
 		payload: Bytes::from(format!("{sequence}/{index}")),
 	}
 }
@@ -1214,7 +1213,12 @@ fn at(millis: u64) -> Option<u64> {
 /// Group `sequence`'s frames `frames` on a timed track, keyed by its first frame's time:
 /// `sequence` seconds.
 fn timed(sequence: u64, frames: std::ops::Range<u64>) -> Entry {
-	self::frames(true, sequence * 1000, frames)
+	let start = sequence * 1000;
+	let mut entry = self::frames(true, start, frames.clone());
+	for (frame, index) in entry.frames.iter_mut().zip(frames) {
+		frame.timestamp = Some(start + index);
+	}
+	entry
 }
 
 /// Groups `sequences` of a timed track, two to an object, each group starting at its

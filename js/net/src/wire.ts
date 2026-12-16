@@ -14,6 +14,7 @@ import type * as datagram from "./datagram.ts";
 import type { Consumer as GroupConsumer } from "./group.ts";
 import type { WireRoute } from "./hop.ts";
 import type * as Identity from "./identity.ts";
+import type { MessageLocation } from "./ietf/parameters.ts";
 import type { Lister, Tracks } from "./listing.ts";
 import type * as origin from "./origin.ts";
 import type * as Path from "./path.ts";
@@ -63,11 +64,8 @@ export interface Broadcast {
 	subscribe(name: string, options?: track.Subscription, audience?: Audience): track.Subscriber;
 	/** The track's properties; `hold` keeps the track wanted until it aborts, the way a held TRACK stream does, and aborting it before the answer abandons the lookup. */
 	resolveTrackInfo(name: string, hold?: AbortSignal): Promise<track.Info>;
-	/**
-	 * The newest frame the track's cache holds, read without subscribing; `undefined` while it holds
-	 * none. With `timescale`, its `frame` is that frame's moq-timestamp Object ID at that scale.
-	 */
-	largest(name: string, timescale?: Timescale): track.Position | undefined;
+	/** The largest cached wire object, including a timed group's end when known. */
+	largest(name: string, timescale?: Timescale): MessageLocation | undefined;
 	/**
 	 * The copy of track `name` the source holds now, read without subscribing or requesting it:
 	 * what a standby compares its reports with. Undefined while nothing serves it, and absent where

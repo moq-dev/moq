@@ -18,9 +18,10 @@ export function statusDefined(status: number): boolean {
 	return status === 0 || status === GROUP_END || status === END_OF_TRACK;
 }
 
-// MOQ Object Property ids. Both are even, so their values are bare varints.
+// MOQ Object Property ids. Even types carry bare varints.
 const PRIOR_GROUP_ID_GAP = 0x3cn;
 const TIMESTAMP_TIE = 0x40b72n;
+const GROUP_FIN = 0x40b74n;
 const IMMUTABLE_PROPERTIES = 0x0bn;
 
 // draft-18 adds bit 0x40 (FIRST_OBJECT) to the subgroup header type per spec
@@ -55,11 +56,13 @@ export function objectTime(timescale: Timescale | undefined, key: bigint, object
 export interface DecodedObjectProperties {
 	groupGap?: bigint;
 	tie?: bigint;
+	/** The last normal object declares the group end instead of carrying a frame. */
+	groupFin?: boolean;
 }
 
-/** Encode the Properties block of an object carrying an optional Prior Group ID Gap and/or Timestamp Tie. */
+/** Encode the Properties block of an object carrying a Prior Group ID Gap or timing properties. */
 export function encodeObjectProperties(
-	{ groupGap, tie }: { groupGap?: bigint; tie?: bigint },
+	{ groupGap, tie, groupFin }: DecodedObjectProperties,
 	version: IetfVersion,
 ): Uint8Array | undefined {
 	const parts: Uint8Array[] = [];
@@ -70,13 +73,17 @@ export function encodeObjectProperties(
 	}
 	if (tie !== undefined && tie > 0n) {
 		parts.push(encodeVarint(TIMESTAMP_TIE - prev, version), encodeVarint(tie, version));
+		prev = TIMESTAMP_TIE;
+	}
+	if (groupFin) {
+		parts.push(encodeVarint(GROUP_FIN - prev, version), encodeVarint(0, version));
 	}
 	return parts.length > 0 ? concat(parts) : undefined;
 }
 
 /**
  * Decode an object's Properties block, consuming all of it, for the Prior Group ID Gap and
- * Timestamp Tie, outside or inside Immutable Properties. Every other property is skipped.
+ * timing properties, outside or inside Immutable Properties. Every other property is skipped.
  */
 export function decodeObjectProperties(c: Cursor): DecodedObjectProperties {
 	return decodeProperties(c, false);
@@ -85,6 +92,7 @@ export function decodeObjectProperties(c: Cursor): DecodedObjectProperties {
 function decodeProperties(c: Cursor, immutable: boolean): DecodedObjectProperties {
 	let groupGap: bigint | undefined;
 	let tie: bigint | undefined;
+	let groupFin: boolean | undefined;
 	let sealed = false;
 	let prevType = 0n;
 	const malformed = (message: string) => new StreamError(StreamCode.MalformedTrack, { message });
@@ -100,6 +108,9 @@ function decodeProperties(c: Cursor, immutable: boolean): DecodedObjectPropertie
 			} else if (id === TIMESTAMP_TIE) {
 				if (tie !== undefined) throw malformed("repeated Timestamp Tie");
 				tie = value;
+			} else if (id === GROUP_FIN) {
+				if (groupFin || value !== 0n) throw malformed("invalid GROUP_FIN");
+				groupFin = true;
 			}
 			continue;
 		}
@@ -121,12 +132,16 @@ function decodeProperties(c: Cursor, immutable: boolean): DecodedObjectPropertie
 			if (groupGap !== undefined) throw malformed("repeated Prior Group ID Gap");
 			groupGap = inner.groupGap;
 		}
+		if (inner.groupFin) {
+			if (groupFin) throw malformed("repeated GROUP_FIN");
+			groupFin = true;
+		}
 		if (inner.tie !== undefined) {
 			if (tie !== undefined) throw malformed("repeated Timestamp Tie");
 			tie = inner.tie;
 		}
 	}
-	return { groupGap, tie };
+	return { groupGap, tie, groupFin };
 }
 
 export interface GroupFlags {
@@ -294,6 +309,8 @@ export class Frame {
 	groupGap?: bigint;
 	/** The Timestamp Tie (`0x40B72`) subtracted from `Group ID + Object ID`. */
 	tie?: bigint;
+	/** The last normal object declares the group end instead of carrying a frame. */
+	groupFin?: boolean;
 	/**
 	 * An END_OF_TRACK marker: no object at or past its location exists. At object 0 its group
 	 * does not exist either, so the track ends at that group; later in a group it ends after it.
@@ -309,12 +326,21 @@ export class Frame {
 		streamed,
 		groupGap,
 		tie,
+		groupFin,
 		endOfTrack = false,
-	}: { payload?: Uint8Array; streamed?: number; groupGap?: bigint; tie?: bigint; endOfTrack?: boolean } = {}) {
+	}: {
+		payload?: Uint8Array;
+		streamed?: number;
+		groupGap?: bigint;
+		tie?: bigint;
+		groupFin?: boolean;
+		endOfTrack?: boolean;
+	} = {}) {
 		this.payload = payload;
 		this.streamed = streamed;
 		this.groupGap = groupGap;
 		this.tie = tie;
+		this.groupFin = groupFin;
 		this.endOfTrack = endOfTrack;
 	}
 
@@ -335,7 +361,7 @@ export class Frame {
 		const header = [encodeVarint(idDelta, version)];
 
 		if (flags.hasExtensions) {
-			const properties = encodeObjectProperties({ groupGap: this.groupGap, tie: this.tie }, version);
+			const properties = encodeObjectProperties(this, version);
 			header.push(encodeVarint(properties?.byteLength ?? 0, version));
 			if (properties) header.push(properties);
 		}
@@ -377,6 +403,7 @@ export class Frame {
 
 		let groupGap: bigint | undefined;
 		let tie: bigint | undefined;
+		let groupFin: boolean | undefined;
 		let hasProperties = false;
 		if (flags.hasExtensions) {
 			const extensionsLength = c.u53();
@@ -387,11 +414,13 @@ export class Frame {
 			const decoded = c.exact(extensionsLength, decodeObjectProperties);
 			groupGap = decoded.groupGap;
 			tie = decoded.tie;
+			groupFin = decoded.groupFin;
 		}
 
 		const payloadLength = c.u53();
 
 		if (payloadLength > 0) {
+			if (groupFin) throw new StreamError(StreamCode.MalformedTrack, { message: "nonempty GROUP_FIN" });
 			if (delta !== 0 && !offset && !sparse) throw new ObjectIdGap(delta);
 			const payload = decodePayload(c, payloadLength);
 			const frame = new Frame({
@@ -428,7 +457,7 @@ export class Frame {
 		}
 
 		if (status === 0) {
-			const frame = new Frame({ payload: new Uint8Array(0), groupGap, tie });
+			const frame = new Frame({ payload: new Uint8Array(0), groupGap, tie, groupFin });
 			frame.idDelta = delta;
 			return frame;
 		}
@@ -449,7 +478,7 @@ export interface FetchPosition {
 	/** The group's sequence number. */
 	group: bigint;
 	/** The object's id within that group. */
-	object: number;
+	object: number | bigint;
 	/**
 	 * Whether this is the stream's first object, which carries the priority the rest inherit,
 	 * and its absolute ids unless an End of Range came before it.
@@ -458,7 +487,7 @@ export interface FetchPosition {
 	/** The group of the prior object or End of Range when this object starts a different group. */
 	previousGroup?: bigint;
 	/** The Object ID of the prior object in the same group, when skipping IDs. */
-	previousObject?: number;
+	previousObject?: number | bigint;
 }
 
 /**
@@ -480,23 +509,27 @@ export class FetchFrame {
 	priority: number;
 	/** Optional Timestamp Tie (`0x40B72`) property. */
 	tie?: bigint;
+	/** The last normal object declares the group end instead of carrying a frame. */
+	groupFin?: boolean;
 
 	constructor({
 		payload,
 		streamed,
 		priority,
 		tie,
-	}: { payload?: Uint8Array; streamed?: number; priority: number; tie?: bigint }) {
+		groupFin,
+	}: { payload?: Uint8Array; streamed?: number; priority: number; tie?: bigint; groupFin?: boolean }) {
 		this.payload = payload ?? new Uint8Array(0);
 		this.streamed = streamed;
 		this.priority = priority;
 		this.tie = tie;
+		this.groupFin = groupFin;
 	}
 
 	/** Encode this object at `position`, with optional properties. */
 	async encode(w: Writer, position: FetchPosition, version: IetfVersion): Promise<void> {
 		const previous = position.previousGroup;
-		const properties = encodeObjectProperties({ tie: this.tie }, version);
+		const properties = encodeObjectProperties(this, version);
 		const propFlag = properties ? FETCH_PROPERTIES : 0;
 		// Everything before the payload goes out as one write, as in Frame.encode.
 		const header: Uint8Array[] = [];
@@ -517,11 +550,12 @@ export class FetchFrame {
 			);
 			if (position.first) header.push(Uint8Array.of(this.priority));
 		} else {
-			const step = position.previousObject === undefined ? 1 : position.object - position.previousObject;
+			const step =
+				position.previousObject === undefined ? 1n : BigInt(position.object) - BigInt(position.previousObject);
 			if (step > 1) {
 				header.push(
 					encodeVarint(FETCH_OBJECT_ID | propFlag, version),
-					encodeVarint(step - objectDeltaBias(version), version),
+					encodeVarint(step - BigInt(objectDeltaBias(version)), version),
 				);
 			} else {
 				// Same group and priority; the Object ID is the prior one plus one.
@@ -642,6 +676,8 @@ export type FetchedObject =
 			priority?: number;
 			/** Optional Timestamp Tie (`0x40B72`) decoded from object properties. */
 			tie?: bigint;
+			/** The last normal object declares the group end instead of carrying a frame. */
+			groupFin?: boolean;
 			/** The object payload; empty for an empty object, and `undefined` when it streams after the object. */
 			payload?: Uint8Array;
 			/** The payload length; past one segment, the payload follows on the stream. */
@@ -656,20 +692,21 @@ export type FetchedObject =
 export function decodeFetchObject(c: Cursor): FetchedObject {
 	const header = decodeFetchHeader(c);
 	if (header.kind !== "object") return header;
-	const tie = header.properties === undefined ? undefined : c.exact(header.properties, decodeObjectProperties).tie;
+	const { tie, groupFin } = header.properties === undefined ? {} : c.exact(header.properties, decodeObjectProperties);
 	// A fetch stream carries no Object Status: a zero length is simply an empty object.
 	const length = c.u53();
+	if (groupFin && length > 0) throw new StreamError(StreamCode.MalformedTrack, { message: "nonempty GROUP_FIN" });
 	const payload = decodePayload(c, length);
 	const { group, subgroup, subgroupId, object, priority } = header;
-	return { kind: "object", group, subgroup, subgroupId, object, priority, tie, payload, size: length };
+	return { kind: "object", group, subgroup, subgroupId, object, priority, tie, groupFin, payload, size: length };
 }
 
 /** Decode through the optional property length, before the properties and payload. @internal */
-export function decodeFetchHeader(
-	c: Cursor,
-):
+export function decodeFetchHeader(c: Cursor):
 	| Exclude<FetchedObject, { kind: "object" }>
-	| (Omit<Extract<FetchedObject, { kind: "object" }>, "size" | "payload" | "tie"> & { properties?: number }) {
+	| (Omit<Extract<FetchedObject, { kind: "object" }>, "size" | "payload" | "tie" | "groupFin"> & {
+			properties?: number;
+	  }) {
 	// Any 62-bit value is a legal field, so an unknown one is a violation, not a decode failure.
 	const wide = c.varint();
 	if (wide.hi !== 0 || wide.lo >= FETCH_NAMED) {

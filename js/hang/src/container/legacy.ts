@@ -70,13 +70,11 @@ export class Format implements ContainerFormat {
 		if (typeof config !== "string" && "sampleRate" in config) this.#duration = packetDuration(config);
 	}
 
-	/** Write the final video frame's end timestamp before the group closes. */
+	/** @deprecated No container trailer is needed. Close the group with `group.finishAt(end)` in track ticks. */
+	// fallow-ignore-next-line unused-class-member
 	finishGroup(group: Moq.Group.Producer, end?: Duration) {
-		if (this.kind !== "video" || end === undefined) return;
-		group.writeFrame({
-			payload: encodeFrame(new Uint8Array(), end),
-			timestamp: Time.Timestamp.fromMicros(micros(end)),
-		});
+		void group;
+		void end;
 	}
 
 	/** Return the video-frame or audio-source endpoint for an empty codec payload. */
@@ -123,12 +121,6 @@ function keyOf(track: Moq.Track.Producer, timestamp: number): bigint {
 	const scale = track.timescale;
 	if (!scale) throw new Moq.Errors.TimestampMismatch();
 	return BigInt(Time.floorAt(Time.Timestamp.fromMicros(timestamp), scale));
-}
-
-// Whether a group starting at `timestamp` microseconds starts past every group on `track`.
-function startsPast(track: Moq.Track.Producer, timestamp: number): boolean {
-	const largest = track.largest();
-	return largest === undefined || keyOf(track, timestamp) > largest.group;
 }
 
 // The first whole microsecond whose start on `track` is at least `key`.
@@ -229,20 +221,26 @@ export class Producer {
 		// the old content's last frames, continues the open group instead. With none open it is
 		// refused, before anything changes.
 		const behind = this.#newest !== undefined && timestamp <= this.#newest;
-		// With no group open, one landing on the latest group's start, such as media resuming right
-		// at a discontinuity's marker, or inside the span of the group a cut ended whole, starts at
-		// the first start past both instead.
-		// The span first, since a marker may start at its end.
-		if (keyframe && !behind && !this.#group) {
-			if (this.#ended !== undefined && keyOf(this.#track, timestamp) < this.#ended) {
-				timestamp = startAt(this.#track, this.#ended);
-			}
+		// Distinct presentation times can round down to the same transport tick. Keep
+		// those pictures together, or move a new group past the last occupied tick.
+		let opens = false;
+		if (keyframe && !behind) {
+			const key = keyOf(this.#track, timestamp);
+			const latest = this.#newest === undefined ? undefined : keyOf(this.#track, this.#newest);
 			const largest = this.#track.largest()?.group;
-			if (largest !== undefined && keyOf(this.#track, timestamp) === largest) {
-				timestamp = startAt(this.#track, largest + 1n);
+			if (this.#group) {
+				opens = (latest === undefined || key > latest) && (largest === undefined || key > largest);
+			} else {
+				let start = key;
+				if (latest !== undefined && start <= latest) start = latest + 1n;
+				if (this.#ended !== undefined && start < this.#ended) start = this.#ended;
+				if (largest !== undefined && start < largest)
+					throw new Error("a keyframe must start after the previous group");
+				if (start === largest) start++;
+				if (start !== key) timestamp = startAt(this.#track, start);
+				opens = true;
 			}
 		}
-		const opens = keyframe && !behind && startsPast(this.#track, timestamp);
 		// Dropped: a keyframe with no group to continue, and a frame presenting with the groups
 		// before its own, such as a leading picture after a splice.
 		if (keyframe && behind && !this.#group) {
@@ -250,7 +248,6 @@ export class Producer {
 			return;
 		}
 		if (!keyframe && !this.#group && this.#skipping) return;
-		if (keyframe && !opens && !this.#group) throw new Error("a keyframe must start after the previous group");
 		if (!opens && this.#group && !keyframe) {
 			if (this.#ceiling !== undefined && timestamp <= this.#ceiling) {
 				this.#tainted = true;
@@ -314,10 +311,9 @@ export class Producer {
 	 * it, and the closing group ends whole at the marker. Without the marker, a group's reach runs to
 	 * its successor's first frame, so the group before a pause reads as live until whatever resumes
 	 * it, and a subscriber joining mid-break is handed that stale media. The marker bounds it, and it
-	 * is the latest group a joiner lands on. The marker never starts below a frame the closing group
-	 * holds, a video track's end marker at `end` included, nor inside the span of a group a cut ended
-	 * whole, so on a video track a keyframe resuming at
-	 * `end` is stamped one unit of the track's timescale later. An empty payload is data on a data track, so its marker is one object with no bytes
+	 * is the latest group a joiner lands on. The marker starts after every frame and at or past any declared group end.
+	 * On video, an explicit `end` times the last picture, so the marker starts there and a
+	 * keyframe resuming there moves one tick later. An empty payload is data on a data track, so its marker is one object with no bytes
 	 * at all. No marker is written until a frame follows the last one. Throws if `end` precedes a
 	 * frame of the open group.
 	 */
@@ -330,15 +326,17 @@ export class Producer {
 		const written = this.#group && this.#end !== undefined ? this.#end : undefined;
 		const edge = end ?? (written === undefined ? this.#liveEdge : Math.max(this.#liveEdge ?? written, written));
 		// The marker starts one unit of the track's timescale before the live edge, so media resuming
-		// right at the edge still starts after it, but not below the newest frame, nor a video
-		// track's end marker at `end`, since the closing group ends whole at the marker and never
-		// below a frame of its own; and past the newest group, since starts strictly increase.
+		// right at the edge still starts after it. A video endpoint also times the final
+		// picture, so keep the full duration before the break.
 		let marker: Time.Timestamp | undefined;
 		if (!this.#marked && edge !== undefined) {
 			let start = keyOf(this.#track, edge) - 1n;
 			const endpoint = this.#group && this.#format.kind === "video" && !this.#reordered ? end : undefined;
-			const newest = keyOf(this.#track, Math.max(this.#newest ?? 0, endpoint ?? 0));
-			if (start < newest) start = newest;
+			if (this.#newest !== undefined) {
+				const newest = keyOf(this.#track, this.#newest);
+				if (start <= newest) start = newest + 1n;
+			}
+			if (endpoint !== undefined && start < keyOf(this.#track, endpoint)) start = keyOf(this.#track, endpoint);
 			// Nor inside the span of a group a cut ended whole, which runs to its End.
 			if (this.#ended !== undefined && start < this.#ended) start = this.#ended;
 			const largest = this.#track.largest()?.group;
@@ -391,13 +389,12 @@ export class Producer {
 		if (end !== undefined && this.#end !== undefined && end < this.#end) {
 			throw new Error("group endpoint precedes a frame of its own");
 		}
-		end ??= this.#end !== undefined && this.#interval !== undefined ? this.#end + this.#interval : undefined;
-		// A presentation endpoint cannot bound the decode-order tail after reordering.
-		const bound = this.#reordered ? undefined : end;
-		this.#format.finishGroup(this.#group, bound === undefined ? undefined : Duration.micros(bound));
-		// A group ends whole where its content stops, which bounds its reach once superseded.
-		const at =
-			whole !== undefined ? BigInt(whole.value) : bound === undefined ? undefined : keyOf(this.#track, bound);
+		// Presentation order can bound a whole group, but cannot estimate a reordered tail.
+		if (!this.#reordered && this.#end !== undefined && this.#interval !== undefined) {
+			end ??= this.#end + this.#interval;
+		}
+		// A group ends whole where its content stops, which bounds its reach without a successor.
+		const at = whole !== undefined ? BigInt(whole.value) : end === undefined ? undefined : keyOf(this.#track, end);
 		if (at !== undefined && at > this.#group.start) {
 			this.#group.finishAt(at);
 			this.#ended = at;

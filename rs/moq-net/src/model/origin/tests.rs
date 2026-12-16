@@ -3521,8 +3521,8 @@ async fn announce_stats_follow_the_advertisement() {
 
 /// Ingress timeliness samples a live timed track's complete frames: their bytes by
 /// drift, one stall per pause of the publisher's broadcast however many tracks resume,
-/// and a group starting below the newest timestamp of the group before it. An untimed
-/// track is left out.
+/// and a group starting below the newest timestamp of the group before it, which the track
+/// refuses. An untimed track is left out.
 #[kio::test]
 async fn ingress_timeliness_samples_live_timed_frames() {
 	let registry = stats::Registry::new(stats::Config::new());
@@ -3575,11 +3575,7 @@ async fn ingress_timeliness_samples_live_timed_frames() {
 		.finish()
 		.unwrap();
 	// A group starting below the newest timestamp of the group before it.
-	video
-		.append_group(Frame::new(at(1200), b"rew".as_ref()))
-		.unwrap()
-		.finish()
-		.unwrap();
+	assert!(video.append_group(Frame::new(at(1200), b"rew".as_ref())).is_err());
 	// An untimed track samples nothing.
 	let mut untimed = data
 		.append_group(Frame::new(crate::Timestamp::unscaled(0), b"data".as_ref()))
@@ -3591,13 +3587,13 @@ async fn ingress_timeliness_samples_live_timed_frames() {
 
 	let traffic = ingress();
 	assert_eq!(traffic.drift.buckets()[0], 8 + 2);
-	assert_eq!(traffic.drift.buckets()[5], 4 + 3 + 2, "1 s to 2 s late");
-	assert_eq!(traffic.drift.total(), 3 + 5 + 4 + 5 + 3 + 2 + 2);
+	assert_eq!(traffic.drift.buckets()[5], 4 + 2, "1 s to 2 s late");
+	assert_eq!(traffic.drift.total(), 3 + 5 + 4 + 5 + 2 + 2);
 	assert_eq!(traffic.stalls, 1, "one pause of the broadcast");
 	assert_eq!(traffic.timestamp_regressions, 1);
 	assert_eq!(
 		traffic.bytes,
-		3 + 5 + 4 + 5 + 3 + 2 + 2 + 4 + 4,
+		3 + 5 + 4 + 5 + 2 + 2 + 4 + 4,
 		"the untimed track still counts its bytes"
 	);
 }

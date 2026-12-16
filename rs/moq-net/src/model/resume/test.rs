@@ -149,7 +149,7 @@ async fn a_failed_route_waits_for_a_reordered_group_header() {
 		let b = received_copy();
 		let dynamic = b.requests();
 		let mut newer = b.create_empty(group::Info { start: 1 }).unwrap();
-		newer.write_frame(Frame::new(ts(1), b"newer".as_ref())).unwrap();
+		newer.write_frame(Frame::new(ts(2), b"newer".as_ref())).unwrap();
 		newer.finish().unwrap();
 		routes.serve(b.consume());
 		open.handle()

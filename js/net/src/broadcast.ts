@@ -342,7 +342,7 @@ async function resolveTrackInfo(
 }
 
 // The newest frame cached for `name`, without subscribing: undefined when nobody serves it yet.
-function largest(state: BroadcastState, name: string, meta = false, timescale?: Timescale): track.Position | undefined {
+function largest(state: BroadcastState, name: string, meta = false, timescale?: Timescale) {
 	const producer = lookup(state, name, meta && state.meta);
 	return producer && hooks.cachedLargest(producer, timescale);
 }

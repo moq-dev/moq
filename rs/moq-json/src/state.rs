@@ -164,7 +164,7 @@ pub(crate) struct Rolling {
 	/// Watches for a joiner wanting a group past the largest written.
 	refresh: Refresh,
 
-	/// The newest timestamp written, which a refresh restates at. A group's timestamps never
+	/// The newest edit timestamp, which a timed refresh must pass. A group's timestamps never
 	/// decrease, so a later write may not go below it, nor a new group start before it.
 	/// `None` before the first write.
 	at: Option<moq_net::Timestamp>,
@@ -247,8 +247,10 @@ impl Rolling {
 		// close (already aborted) fails the write, taking the group just published with it rather
 		// than leaving it to drop as `Dropped`.
 		if let Some(previous) = self.group.take()
-			&& let Err(err) = previous.finish()
-		{
+			&& let Err(err) = match timestamp.scale() {
+				Some(_) => previous.finish_at(group.start),
+				None => previous.finish(),
+			} {
 			group.abort();
 			return Err(err.into());
 		}
@@ -295,7 +297,19 @@ impl Rolling {
 		if !crate::starts_past(&self.track, at) {
 			return self.refresh.park(waiter);
 		}
-		Poll::Ready(Ok(at))
+		// A timed edit already occupies this tick in the old group. Scale-less edits
+		// carry the old group's key, leaving the caller's new key free.
+		let Some(scale) = at.scale() else {
+			return Poll::Ready(Ok(at));
+		};
+		let Some(next) = at
+			.value()
+			.checked_add(1)
+			.and_then(|value| moq_net::Timestamp::new(value, scale).ok())
+		else {
+			return self.refresh.park(waiter);
+		};
+		Poll::Ready(Ok(next))
 	}
 
 	/// Finish any open group and the underlying track.

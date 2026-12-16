@@ -550,6 +550,10 @@ fn is_started_is_visible_when_poll_started_wakes() {
 
 		fn wake_by_ref(self: &Arc<Self>) {
 			self.woken.store(true, Ordering::SeqCst);
+			assert!(
+				!self.handle.cache.spans_locked(),
+				"inline reader could deadlock writing a sibling"
+			);
 			if self.handle.is_started() {
 				self.started_on_wake.store(true, Ordering::SeqCst);
 			}
@@ -627,14 +631,14 @@ fn is_started_is_visible_when_poll_started_wakes() {
 		}),
 	);
 
-	// 4. finish on an empty group
+	// 4. finish_at on an empty group
 	let producer = Info { start: 0 }.produce();
 	let handle = producer.handle.clone();
 	check(
-		"finish",
+		"finish_at",
 		&handle,
 		Box::new(move || {
-			let _ = producer.finish().unwrap();
+			let _ = producer.finish_at(10).unwrap();
 		}),
 	);
 
@@ -3865,8 +3869,11 @@ async fn batch_ingress_records_live_timing() {
 	first.write_batch(&[frame(0), frame(500)]).unwrap();
 	first.finish().unwrap();
 	kio::clock::sleep(std::time::Duration::from_secs(2)).await;
-	let mut second = track.create_empty(Info { start: 400 }).unwrap();
-	second.write_batch(&[frame(400), frame(600)]).unwrap();
+	// A rejected overlap counts as a regression, but only completed frames contribute drift.
+	let mut overlap = track.create_empty(Info { start: 400 }).unwrap();
+	assert!(overlap.write_batch(&[frame(400), frame(600)]).is_err());
+	let mut second = track.create_empty(Info { start: 600 }).unwrap();
+	second.write_batch(&[frame(600), frame(700)]).unwrap();
 	second.finish().unwrap();
 	let (_, _, traffic) = registry
 		.snapshot()

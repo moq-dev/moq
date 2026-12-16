@@ -29,6 +29,7 @@ import {
 	type Expiry,
 	type Flights,
 	type GroupRecover,
+	type GroupSpans,
 	hooks,
 	type ReadGroupFrame,
 	type RecoverCause,
@@ -405,9 +406,13 @@ export class Producer {
 	// past the track's end is refused rather than served as content that does not exist.
 	#limit?: number;
 
-	// The tracks this group joined before its first frame, each checking that frame's
-	// timestamp against its neighbors' starts.
-	#admits?: ((start: Timestamp) => () => void)[];
+	// The spans of each track this group joined, which check its frames and end against its
+	// neighbors' (see `hooks.spanGroup`).
+	#spans?: GroupSpans[];
+	// Whether frame 0 fit between its neighbors, so each later frame stays below the start
+	// above and raises the group's span. A copy started past frame 0 never checks its frames: a
+	// start read off a later frame is not where the group began. Mirrors the Rust `Origin`.
+	#checked = false;
 
 	// Called as the group aborts, before any signal subscriber runs (see `hooks.onGroupAbort`).
 	#aborted?: ((error: Error) => void)[];
@@ -563,16 +568,25 @@ export class Producer {
 		hooks.groupLastTimedId = (group, timescale) => {
 			const state = group.#state;
 			const last = state.frameCount - 1;
-			if (last < 0) return undefined;
-			const id = timedId(state, timescale, last);
+			const end = hooks.groupWholeEnd(group);
+			if (last < 0) return end === undefined ? undefined : end - state.start;
+			const id = hooks.groupSourceTimedId(group, last, timescale);
 			if (id !== undefined) return id;
-			// A copy without frame 0 answers its last timestamp's offset, which the ID is never below.
+			// Without frame 0 the timestamp offset is a lower bound on the last Object ID.
+			if (end !== undefined) return end - state.start;
 			const latest = state.latestTimestamp;
 			if (latest === undefined) return undefined;
 			const offset = BigInt(floorAt(latest, timescale)) - state.start;
 			return offset > 0n ? offset : 0n;
 		};
-		hooks.groupSourceTimedId = (group, index, timescale) => timedId(group.#state, timescale, index);
+		hooks.groupSourceTimedId = (group, index, timescale) => {
+			const state = group.#state;
+			const id = timedId(state, timescale, index);
+			const end = hooks.groupWholeEnd(group);
+			return id !== undefined && index === state.frameCount - 1 && end !== undefined
+				? timestampObjectId(state.start, id, end).id
+				: id;
+		};
 		hooks.groupTimedFrame = (group, id, timescale) => timedFrame(group.#state, id, timescale);
 		hooks.groupProgress = (group, fn) => {
 			const state = group.#state;
@@ -589,9 +603,9 @@ export class Producer {
 			for (const frame of state.frames.peek()) checkTimed(track, state.start, frame);
 			state.track = track;
 		};
-		hooks.admitGroupStart = (group, admit) => {
-			group.#admits ??= [];
-			group.#admits.push(admit);
+		hooks.spanGroup = (group, spans) => {
+			group.#spans ??= [];
+			group.#spans.push(spans);
 		};
 		hooks.onGroupAbort = (group, fn) => {
 			group.#aborted ??= [];
@@ -925,13 +939,29 @@ export class Producer {
 			BigInt(floorAt(frame.timestamp, track.timescale)) !== this.#state.start
 		)
 			throw new TimestampMismatch();
-		// Frame 0 must fit between its neighbors in every track it joined, checked before
-		// any of them records it, so a refusal leaves the group and its tracks as they were.
-		if (this.#admits && frame.timestamp.scale !== undefined && this.#state.total.peek() === 0) {
-			const start = frame.timestamp;
-			return this.#admits.map((admit) => admit(start));
+		// Each frame must fit between its neighbors in every track it joined, checked before any
+		// of them records it, so a refusal leaves the group and its tracks as they were.
+		const spans = this.#spans;
+		if (!spans) return undefined;
+		const at = this.#raw(frame.timestamp);
+		if (at === undefined) return undefined;
+		if (this.#state.total.peek() === 0) {
+			const commits = spans.map((span) => span.admit(at));
+			commits.push(() => {
+				this.#checked = true;
+			});
+			return commits;
 		}
-		return undefined;
+		return this.#checked ? spans.map((span) => span.reach(at + 1n)) : undefined;
+	}
+
+	// `timestamp` as a raw count in the track's timescale, or a scale-less track's key: undefined
+	// before the track says which timescale it is in.
+	#raw(timestamp: Timestamp): bigint | undefined {
+		if (timestamp.scale === undefined) return BigInt(timestamp.value);
+		const timescale = this.#state.track?.timescale;
+		// A streamed frame keeps the timestamp it was created with, in any scale.
+		return timescale == null ? undefined : BigInt(floorAt(timestamp, timescale));
 	}
 
 	#append(frame: Frame, commits: (() => void)[] | undefined) {
@@ -956,9 +986,7 @@ export class Producer {
 	}
 
 	#recordAdmission(commits: (() => void)[] | undefined) {
-		if (!commits) return;
-		this.#admits = undefined;
-		for (const commit of commits) commit();
+		for (const commit of commits ?? []) commit();
 	}
 
 	// Shed the front past the live tail budget.
@@ -1027,13 +1055,24 @@ export class Producer {
 	/**
 	 * Ends the group whole at `end`, the exclusive end of its presentation in the track's
 	 * timescale, returning it as {@link Finished}, as the Rust `group::Producer::finish_at`. An
-	 * `end` below the group's start, or below its highest frame timestamp, throws
-	 * {@link TimestampMismatch}; one equal to either is accepted.
+	 * `end` below the group's start, below its highest frame timestamp, or past the start of the
+	 * next group its track holds throws {@link TimestampMismatch}; one equal to any of them is
+	 * accepted.
 	 */
 	finishAt(end: bigint): Finished {
 		if (end < this.start || end < this.#highest(this.#state.latest)) throw new TimestampMismatch();
-		if (this.#state.closed.peek() === undefined) this.#state.end = end;
+		if (this.#state.closed.peek() !== undefined) return this;
+		// Checked even on a copy started past frame 0: the end it declares is the whole group's.
+		// A whole empty group has no frame 0 to bind its start. A partial copy starts past zero.
+		const commits = this.#state.total.peek() === 0 ? this.#spans?.map((span) => span.admit(this.start)) : undefined;
+		const ends = this.#spans?.map((span) => span.reach(end));
+		this.#state.end = end;
 		this.#end(null);
+		// A frame still being written fails the group instead, which then reaches nothing.
+		if (this.#state.closed.peek() === null) {
+			this.#recordAdmission(commits);
+			this.#recordAdmission(ends);
+		}
 		return this;
 	}
 

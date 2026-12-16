@@ -258,7 +258,7 @@ test("a joiner over the ratio gets a fresh header", async () => {
 	}
 });
 
-test("a window refresh reuses the newest timestamp", async () => {
+test("a window refresh starts one tick after the newest edit", async () => {
 	const track = new Track.Producer("test", {
 		timescale: Time.Timescale.MILLI,
 		refresh: { ratio: 0 },
@@ -274,15 +274,15 @@ test("a window refresh reuses the newest timestamp", async () => {
 	producer.finish();
 	joiner.close();
 
-	// The restated header opens at the newest timestamp written, and carries the window as it stands.
+	// The restated header opens just past the newest timestamp written, and carries the window as it stands.
 	expect(await groups(track)).toEqual([
 		[3, 10],
-		[1, 30],
+		[1, 31],
 	]);
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
 	const event = await consumer.next();
 	expect(event?.value).toEqual({ push: { index: 1, value: { n: 1 } } });
-	expect(event?.at?.as(Time.Timescale.MILLI)).toBe(30);
+	expect(event?.at?.as(Time.Timescale.MILLI)).toBe(31);
 });
 
 // An op may carry its group's start, but a new group must start past it, so a refresh whose newest
@@ -311,7 +311,7 @@ test("a window refresh after an older edit waits for a later one", async () => {
 	// The later edit rides as an op in the open group, and the refresh restates the window after it.
 	expect(await groups(track)).toEqual([
 		[3, 30],
-		[1, 40],
+		[1, 41],
 	]);
 });
 

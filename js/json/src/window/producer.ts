@@ -1,7 +1,7 @@
 import type * as Moq from "@moq/net";
 import type { Time } from "@moq/net";
 
-import { frameTime, startsPast } from "../time.ts";
+import { frameTime, noteEdit, refreshTime } from "../time.ts";
 import type { Span } from "./decoder.ts";
 import { type Config as CodecConfig, type Encoded, Encoder } from "./encoder.ts";
 
@@ -14,9 +14,9 @@ import { type Config as CodecConfig, type Encoded, Encoder } from "./encoder.ts"
  *
  * A group of ops runs until a reader asks for a fresh one, judged by the track's `refresh` (a join
  * once the ops outweigh its ratio times the header, or a subscriber's `refresh()`, each waiting out
- * its interval), and the producer restates the window there at the newest timestamp written. On a
- * scale-less track that timestamp names the group, so while it is the newest group's own key the
- * refresh waits for a later edit, since two groups never share a key. Set `refresh` when creating
+ * its interval), and the producer restates the window one tick past the latest timed edit,
+ * or at its scale-less key. A refresh waits for an edit past the newest group's start.
+ * Set `refresh` when creating
  * the track, or readers never ask.
  *
  * @public
@@ -31,13 +31,11 @@ export class Producer<T> {
 
 	// The sequence of the newest group written; nothing is restated before one.
 	#largest?: bigint;
-	// The newest timestamp written, which a refresh restates the window at. An edit may carry its
-	// group's start, never an earlier one, and a new group must start past it. Undefined before the
-	// first write.
+	// Latest edit timestamp, before any restatement.
 	#at?: Time.Timestamp;
 	// Stops watching the track's demand.
 	#unwatch?: () => void;
-	// A scale-less refresh that waits for a key past the newest group's, which the next write answers.
+	// A refresh that waits for a key past the newest group's, which the next write answers.
 	#deferred = false;
 	// The refresh failure that stopped publishing, which every later edit and finish reports.
 	#failed?: Error;
@@ -57,10 +55,10 @@ export class Producer<T> {
 	#refresh(asked: boolean): void {
 		this.#deferred = false;
 		if (this.#finished || !asked || this.#largest === undefined) return;
-		// Two groups never share a key, so a scale-less refresh at the newest group's own key waits for
+		// Two groups never share a key, so a refresh at the newest group's own key waits for
 		// a later write. Checked before encoding, since a header dropped unwritten resets the encoder.
-		const at = this.#at;
-		if (at === undefined || !startsPast(this.#track, at)) {
+		const at = refreshTime(this.#track, this.#at);
+		if (at === undefined) {
 			this.#deferred = true;
 			return;
 		}
@@ -128,7 +126,10 @@ export class Producer<T> {
 	// Remember `at` if it is the newest timestamp written, then answer a deferred refresh it may
 	// unblock: a scale-less refresh waits for a key past the open group's.
 	#advance(at: Time.Timestamp): void {
-		if (this.#at === undefined || this.#at.isBefore(at)) this.#at = at;
+		if (this.#at === undefined || this.#at.isBefore(at)) {
+			this.#at = at;
+			noteEdit(this.#track, at);
+		}
 		if (this.#deferred) this.#refresh(this.#track.demand().refresh.peek());
 	}
 
@@ -147,7 +148,8 @@ export class Producer<T> {
 			this.#largest = group.start;
 
 			// The previous group is complete; no more frames will be appended to it.
-			this.#group?.finish();
+			if (at.scale === undefined) this.#group?.finish();
+			else this.#group?.finishAt(group.start);
 			this.#group = group;
 			encoded.commit();
 			return;

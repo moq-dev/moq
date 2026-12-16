@@ -637,6 +637,8 @@ impl Head {
 struct Relay {
 	// Known before frames arrive.
 	wire: Option<Wire>,
+	// GROUP_FIN is a normal object on the wire, but occupies no frame ordinal.
+	group_fin: Option<(u64, Arc<super::object::Fields>)>,
 	// The terminal object, learned at the stream tail.
 	end_object: Option<Arc<super::object::Fields>>,
 	// The newest object ID before the terminal object, which a publisher's Largest names
@@ -1125,13 +1127,42 @@ enum Timeline {
 	Timed { start: Timestamp, latest: Timestamp },
 }
 
-/// How a timed group's start was checked against its neighbors' (see
-/// [`track::Neighbors`]), which decides whether it bounds theirs.
+/// How far a write admitting frame 0 took its group's span once it committed: its start, if
+/// frame 0 bound it, and the lowest start the group after it may now take, unless the copy
+/// started mid-group and so was never checked (see [`Origin::Unchecked`]). A later frame
+/// raises the span as its check passes ([`track::Spans::frame`]), so it leaves nothing here.
+#[derive(Clone, Copy, Default)]
+struct Reached {
+	bound: Option<u64>,
+	next: Option<u64>,
+}
+
+impl Reached {
+	/// A write that took a group to `latest`, which when `admitted` checked its frame 0 and,
+	/// when `bound`, started it there.
+	fn new(checked: Checked, bound: Option<u64>, latest: u64) -> Self {
+		Self {
+			bound,
+			next: (checked.admitted && checked.origin != Origin::Unchecked).then(|| latest.saturating_add(1)),
+		}
+	}
+}
+
+/// What a frame write's check found: how the group holds its start, and whether this write
+/// admitted frame 0, whose span its commit then binds and raises.
+#[derive(Clone, Copy)]
+struct Checked {
+	origin: Origin,
+	admitted: bool,
+}
+
+/// How a group's start was checked against its neighbors' (see [`track::Spans::neighbors`]), which
+/// decides whether it bounds theirs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Origin {
-	/// Not checked: untimed, started past frame 0, written with no open track, or received
-	/// from a session. A start read off a later frame is not where the group began, and a
-	/// received one may not be media time, so it bounds nothing.
+	/// Not checked: started past frame 0, or written with no open track. A start read off a
+	/// later frame is not where the group began, so it bounds nothing, and its later frames
+	/// are not checked either.
 	#[default]
 	Unchecked,
 	/// Frame 0 fit between its neighbors, so its start bounds theirs.
@@ -1143,8 +1174,11 @@ pub(super) enum Origin {
 }
 
 impl GroupState {
-	/// Refuse a write that would advance the group to `next_index`, past the track's end.
+	/// No frame may follow GROUP_FIN or reach past the track's end.
 	fn admit(&self, next_index: usize) -> Result<()> {
+		if self.relay.as_ref().is_some_and(|relay| relay.group_fin.is_some()) {
+			return Err(Error::MalformedTrack);
+		}
 		match self.limit {
 			Some(limit) if next_index > limit => Err(Error::Closed),
 			_ => Ok(()),
@@ -2023,33 +2057,52 @@ impl GroupState {
 	/// On a [keyed](Producer::keyed) group, a timed frame 0 off the group's `key` is
 	/// [`StreamError::TimestampMismatch`] too, since lite-07 could not carry it.
 	///
-	/// Frame 0 is also checked against the track's `neighbors`. Anything but a timed frame 0
-	/// checked under an open local track is unchecked, including a relayed copy's first object
-	/// when it starts mid-group.
-	fn check_frame(&self, neighbors: Option<&track::Neighbors>, key: u64, timestamp: Timestamp) -> Result<Origin> {
+	/// Frame 0 checked under an open local track (`admit`) must start at or past the span
+	/// below and before the start above, and its start then bounds its neighbors'; every frame
+	/// after it stays below the start above. Any other frame 0 is unchecked, including a
+	/// relayed copy's first object when it starts mid-group: with no known start, that copy's
+	/// frames are neither checked nor a bound.
+	///
+	/// `latest` is the highest frame the write carries, `timestamp`'s own for a single frame,
+	/// which the start above caps. A later frame raises the group's span past it as it passes.
+	fn check_frame(
+		&self,
+		spans: &mut track::Spans,
+		admit: bool,
+		key: u64,
+		timestamp: Timestamp,
+		latest: Timestamp,
+	) -> Result<Checked> {
 		if let Timeline::Timed { latest, .. } = self.timeline
 			&& timestamp.value() < latest.value()
 		{
 			return Err(Error::Stream(StreamError::TimestampMismatch));
 		}
 		let first = self.next_index == 0 && !self.wire().is_some_and(|wire| !wire.first_object);
-		match (neighbors, timestamp.timed()) {
-			(_, Some(start)) if first && self.keyed && start.value() != key => {
-				Err(Error::Stream(StreamError::TimestampMismatch))
-			}
-			(Some(neighbors), Some(start)) if first => neighbors.admit(start),
-			_ => Ok(self.origin),
+		if first && self.keyed && timestamp.timed().is_some_and(|start| start.value() != key) {
+			return Err(Error::Stream(StreamError::TimestampMismatch));
 		}
+		let origin = match (first && admit, self.origin) {
+			(true, _) => {
+				let neighbors = spans.neighbors(key);
+				let origin = neighbors.admit(timestamp.value())?;
+				neighbors.frame(latest.value())?;
+				origin
+			}
+			(false, Origin::Unchecked) => Origin::Unchecked,
+			(false, origin) => spans.frame(key, latest.value()).map(|()| origin)?,
+		};
+		Ok(Checked {
+			origin,
+			admitted: first && admit,
+		})
 	}
 
-	/// Settle how the group holds its start, returning it if frame 0 just became a bound.
-	fn settle(&mut self, origin: Origin) -> Option<Timestamp> {
+	/// Settle how the group holds its start, returning whether frame 0 just became a bound.
+	fn settle(&mut self, origin: Origin) -> bool {
 		let bound = origin == Origin::Bound && self.origin != Origin::Bound;
 		self.origin = origin;
-		match self.timeline {
-			Timeline::Timed { start, .. } if bound => Some(start),
-			_ => None,
-		}
+		bound
 	}
 
 	/// Record a frame's place in presentation time: the first frame starts the group,
@@ -2246,7 +2299,9 @@ impl GroupState {
 		}
 		// The header state and terminal object outlive the frames.
 		if let Some(relay) = &mut self.relay {
-			relay.bytes = size_of::<Relay>() as u64 + relay.end_object.as_ref().map_or(0, |fields| fields.heap());
+			relay.bytes = size_of::<Relay>() as u64
+				+ relay.end_object.as_ref().map_or(0, |fields| fields.heap())
+				+ relay.group_fin.as_ref().map_or(0, |(_, fields)| fields.heap());
 			self.charge.add(relay.bytes);
 		}
 		// Billed once the group's own charge is gone, so the head only takes its place.
@@ -2613,11 +2668,11 @@ impl Producer {
 
 	/// The track to check this group's start against, while frame 0 may still be unwritten.
 	///
-	/// The caller holds its lock until the frame is recorded, so the check and the stamp are
-	/// one step against every other group's (locks are ordered track then group). Only a
-	/// timed group not yet checked pays for it, once.
+	/// The caller holds its lock until the frame is recorded, so whether the cache still holds
+	/// the group is settled with its span (locks are ordered track, spans, then group). Only a
+	/// group not yet checked pays for it, once.
 	fn first_frame_track(&self) -> Option<kio::Producer<track::TrackState>> {
-		if self.handle.track.timescale.is_none() || self.handle.alive.checked.load(Ordering::Relaxed) {
+		if self.handle.alive.checked.load(Ordering::Relaxed) {
 			return None;
 		}
 		self.handle.cache.track()
@@ -2681,8 +2736,10 @@ impl Producer {
 	/// is [`Timestamp::unscaled`] at this group's start; a frame that doesn't match its track
 	/// is [`StreamError::TimestampMismatch`]. So is one below the previous frame's timestamp: a
 	/// group's timestamps never decrease, so a stream with B-frames stamps decode time and
-	/// carries presentation time in its payload. The frame's [`frame::Frame::created`] is
-	/// replaced with when it enters this group, so a frame copied from another group is restamped.
+	/// carries presentation time in its payload. So is one at or past the start of a group above
+	/// this one on its track, since a lower group's frames come before a higher group's. The
+	/// frame's [`frame::Frame::created`] is replaced with when it enters this group, so a frame
+	/// copied from another group is restamped.
 	pub fn write_frame(&mut self, frame: frame::Frame) -> Result<()> {
 		// A metadata copy holds no payload, so nothing writes one into it.
 		if self.handle.alive.meta {
@@ -2721,9 +2778,10 @@ impl Producer {
 			return Err(Error::Stream(StreamError::FrameTooLarge));
 		}
 
+		let _hold = kio::hold();
 		let producer = self.first_frame_track();
 		let track = producer.as_ref().map(|producer| (producer, producer.read()));
-		let neighbors = track.as_ref().map(|(_, state)| state.neighbors(self.handle.info.start));
+		let mut spans = self.handle.cache.spans();
 		let mut state = modify(&self.handle.state)?;
 		if state.outcome.frames().is_some() {
 			return Err(Error::Closed);
@@ -2734,7 +2792,13 @@ impl Producer {
 			.checked_add(1)
 			.ok_or(Error::BoundsExceeded(crate::coding::BoundsExceeded))?;
 		state.admit(next_index)?;
-		let origin = state.check_frame(neighbors.as_ref(), self.handle.info.start, timestamp)?;
+		let checked = state.check_frame(
+			&mut spans,
+			track.is_some(),
+			self.handle.info.start,
+			timestamp,
+			timestamp,
+		)?;
 		debug_assert!(state.partial.is_none(), "a frame is already open");
 		let inflated = declared.unwrap_or(payload.len() as u64);
 		let payload = match &mut state.flate {
@@ -2760,7 +2824,7 @@ impl Producer {
 		if state.content.is_some()
 			&& let Err(err) = state.canonicalize(state.next_index, &mut entry)
 		{
-			return Err(self.abort_conflict(state, (neighbors, track), err));
+			return Err(self.abort_conflict(state, (spans, track), err));
 		}
 		if declared.is_none() {
 			self.stats.accepted(&self.timing, self.handle.info.start, timestamp);
@@ -2775,13 +2839,13 @@ impl Producer {
 		let now = state.commit(entry);
 		state.next_index = next_index;
 		state.wrote = true;
-		let bound = state.settle(origin);
+		let bound = state.settle(checked.origin);
 		self.handle.alive.checked.store(true, Ordering::Relaxed);
 		let first = self.handle.mark_started();
 		self.advance_largest(&state);
 		drop(state);
-		// The group's lock is released first: indexing reads it back through its slot.
-		self.handle.frame_started(track, first, bound);
+		let reached = Reached::new(checked, bound.then_some(timestamp.value()), timestamp.value());
+		self.handle.frame_started(track, spans, reached, first);
 
 		// With the group lock released (lock order is track then group), settle
 		// eviction debt if enough has been written since the track last paid.
@@ -2853,9 +2917,10 @@ impl Producer {
 		}
 
 		let count = frames.len();
+		let _hold = kio::hold();
 		let producer = frames.first().and_then(|_| self.first_frame_track());
 		let track = producer.as_ref().map(|producer| (producer, producer.read()));
-		let neighbors = track.as_ref().map(|(_, state)| state.neighbors(start));
+		let mut spans = self.handle.cache.spans();
 		let mut state = modify(&self.handle.state)?;
 		if state.outcome.frames().is_some() {
 			return Err(Error::Closed);
@@ -2869,10 +2934,13 @@ impl Producer {
 			.checked_add(count)
 			.ok_or(Error::BoundsExceeded(crate::coding::BoundsExceeded))?;
 		state.admit(next_index)?;
-		let origin = state.check_frame(
-			neighbors.as_ref(),
+		let last = prev.expect("nonempty batch validated above");
+		let checked = state.check_frame(
+			&mut spans,
+			track.is_some(),
 			start,
 			self.handle.track.rescale_in(first.timestamp, start)?,
+			last,
 		)?;
 
 		let wanted = self.handle.state.wanted();
@@ -2917,7 +2985,7 @@ impl Producer {
 				continue;
 			}
 			if let Err(err) = state.canonicalize(state.next_index + offset, &mut entry) {
-				return Err(self.abort_conflict(state, (neighbors, track), err));
+				return Err(self.abort_conflict(state, (spans, track), err));
 			}
 			prepared.extend([entry]);
 		}
@@ -2926,13 +2994,17 @@ impl Producer {
 		}
 		debug_assert_eq!(state.next_index, next_index);
 		state.wrote = true;
-		let bound = state.settle(origin);
+		let bound = state.settle(checked.origin);
 		self.handle.alive.checked.store(true, Ordering::Relaxed);
 		let first = self.handle.mark_started();
 		self.advance_largest(&state);
+		let start = match state.timeline {
+			Timeline::Timed { start, .. } => start.value(),
+			Timeline::Empty | Timeline::Untimed => self.handle.info.start,
+		};
 		drop(state);
-		// The group's lock is released first: indexing reads it back through its slot.
-		self.handle.frame_started(track, first, bound);
+		let reached = Reached::new(checked, bound.then_some(start), last.value());
+		self.handle.frame_started(track, spans, reached, first);
 		self.handle.cache.settle(now);
 		if let Some(latest) = prev.and_then(Timestamp::timed) {
 			self.handle.cache.wakes().presented(latest);
@@ -2951,8 +3023,9 @@ impl Producer {
 	/// build it with doesn't have to match the track. A frame the group cannot take
 	/// aborts the group with the error: [`StreamError::FrameTooLarge`] if the declared size
 	/// exceeds 32 MiB, what a copy holds (refused before allocating),
-	/// [`StreamError::TimestampMismatch`] if the timestamp can't be converted or falls below the
-	/// previous frame's, or [`Error::Closed`] once the group finished.
+	/// [`StreamError::TimestampMismatch`] if the timestamp can't be converted, falls below the
+	/// previous frame's, or reaches the start of a group above this one, or [`Error::Closed`]
+	/// once the group finished.
 	///
 	/// The declared size is allocated up front while the frames in flight through the
 	/// origin handle fit its budget, and grows with the bytes written past that, so a
@@ -3006,9 +3079,10 @@ impl Producer {
 		}
 		let scratch = self.handle.track.compressed() && header.inflated.is_none();
 
+		let _hold = kio::hold();
 		let producer = self.first_frame_track();
 		let track = producer.as_ref().map(|producer| (producer, producer.read()));
-		let neighbors = track.as_ref().map(|(_, state)| state.neighbors(self.handle.info.start));
+		let mut spans = self.handle.cache.spans();
 		let mut state = modify(&self.handle.state)?;
 		if state.outcome.frames().is_some() {
 			return Err(Error::Closed);
@@ -3019,7 +3093,13 @@ impl Producer {
 			.checked_add(1)
 			.ok_or(Error::BoundsExceeded(crate::coding::BoundsExceeded))?;
 		state.admit(next_index)?;
-		let origin = state.check_frame(neighbors.as_ref(), self.handle.info.start, timestamp)?;
+		let checked = state.check_frame(
+			&mut spans,
+			track.is_some(),
+			self.handle.info.start,
+			timestamp,
+			timestamp,
+		)?;
 		// Only one frame is ever in flight, so the declared size is the most the cache
 		// can grow by before the next check.
 		let metadata_bytes = header.fields.as_ref().map_or(0, |fields| fields.heap());
@@ -3076,12 +3156,12 @@ impl Producer {
 		// Opening the frame is enough: the header carries the timestamp, so the group's
 		// place in time is known before a single payload byte streams in.
 		state.stamp(timestamp);
-		let bound = state.settle(origin);
+		let bound = state.settle(checked.origin);
 		self.handle.alive.checked.store(true, Ordering::Relaxed);
 		let first = self.handle.mark_started();
 		drop(state);
-		// The group's lock is released first: indexing reads it back through its slot.
-		self.handle.frame_started(track, first, bound);
+		let reached = Reached::new(checked, bound.then_some(timestamp.value()), timestamp.value());
+		self.handle.frame_started(track, spans, reached, first);
 
 		// With the group lock released (lock order is track then group), settle
 		// eviction debt if enough has been written since the track last paid.
@@ -3218,16 +3298,29 @@ impl Producer {
 	///
 	/// Once superseded, the group ages in media time from `end` (see
 	/// [`track::Info::max_age`]). Its span, from its start to `end`, holds no other group's
-	/// start, so no successor may start before `end`. An `end` below the group's start or
-	/// below any of its frames' timestamps is [`StreamError::TimestampMismatch`], which aborts the
-	/// group; one equal to either is a group that presents no further. Fails with the abort
-	/// error if the group was already aborted.
+	/// start, so no successor may start before `end`. An `end` below the group's start, below
+	/// any of its frames' timestamps, or past the start of a group above it on its track is
+	/// [`StreamError::TimestampMismatch`], which aborts the group; one equal to either of the
+	/// first two is a group that presents no further. Fails with the abort error if the group
+	/// was already aborted.
 	pub fn finish_at(self, end: u64) -> Result<Finished> {
-		if let Err(err) = self.handle.check_end(end) {
-			let _ = self.handle.abort(err.clone());
-			return Err(err);
-		}
-		self.end(Some(end))
+		// Held from the check through the end, so no group starts inside the span meanwhile.
+		let _hold = kio::hold();
+		let cache = self.handle.cache.clone();
+		let producer = self.first_frame_track();
+		let track = producer.as_ref().map(|producer| producer.read());
+		let spans = cache.spans();
+		let cached = track.is_some_and(|track| track.caches(&self.handle));
+		let bind = match self.handle.check_end_under(&spans, end) {
+			Ok(origin) => cached && origin == Origin::Bound,
+			Err(err) => {
+				// An abort may reach the track, which no spans guard may wait on.
+				drop(spans);
+				let _ = self.handle.abort(err.clone());
+				return Err(err);
+			}
+		};
+		self.end(Some((end, spans, bind)))
 	}
 
 	/// End the group without saying where it ends, returning the [`Finished`] group: every
@@ -3240,7 +3333,9 @@ impl Producer {
 		self.end(None)
 	}
 
-	fn end(self, end: Option<u64>) -> Result<Finished> {
+	/// End the group at `end`, raising its span to it under the `spans` guard that checked it.
+	fn end(self, declared: Option<(u64, MutexGuard<'_, track::Spans>, bool)>) -> Result<Finished> {
+		let end = declared.as_ref().map(|(end, ..)| *end);
 		let mut state = modify(&self.handle.state)?;
 		debug_assert!(state.partial.is_none(), "a frame is already open");
 		let fin = state.next_index;
@@ -3259,6 +3354,12 @@ impl Producer {
 		}
 		let first = self.handle.mark_started();
 		drop(state);
+		if let Some((end, mut spans, bind)) = declared {
+			if bind {
+				spans.bind(self.start, self.start);
+			}
+			spans.extend(self.start, end);
+		}
 		// An empty group counts as content once it ends.
 		if first {
 			self.handle.reveal_started();
@@ -3460,15 +3561,28 @@ impl Finished {
 
 impl Handle {
 	/// Check a GROUP_END even while an in-flight frame owns the writer.
+	#[cfg(any(feature = "async", test))]
 	pub(crate) fn check_end(&self, end: u64) -> Result<()> {
-		let highest = match self.state.read().timeline {
+		self.check_end_under(&self.cache.spans(), end).map(|_| ())
+	}
+
+	// A whole empty group has no frame 0 to admit its start. A partial copy still bounds
+	// its end against the next start, but never binds a start of its own.
+	fn check_end_under(&self, spans: &track::Spans, end: u64) -> Result<Origin> {
+		let state = self.state.read();
+		let highest = match state.timeline {
 			Timeline::Timed { latest, .. } => latest.value(),
 			Timeline::Empty | Timeline::Untimed => 0,
 		};
-		match end < self.start.max(highest) {
-			true => Err(Error::Stream(StreamError::TimestampMismatch)),
-			false => Ok(()),
+		if end < self.start.max(highest) {
+			return Err(Error::Stream(StreamError::TimestampMismatch));
 		}
+		let neighbors = spans.neighbors(self.start);
+		neighbors.end(end)?;
+		if state.next_index == 0 && state.range_end != Some(0) && state.wire().is_none_or(|wire| wire.first_object) {
+			return neighbors.admit(self.start);
+		}
+		Ok(Origin::Unchecked)
 	}
 
 	#[cfg(feature = "async")]
@@ -3517,6 +3631,32 @@ impl Handle {
 			}
 		}
 		Ok(())
+	}
+
+	/// Keep GROUP_FIN for replay through a relay, independently of a following status object.
+	#[cfg(feature = "async")]
+	pub(crate) fn set_group_fin(&self, end: u64, fields: super::object::Fields) -> Result<()> {
+		let mut state = modify(&self.state)?;
+		if state.relay.as_ref().is_some_and(|relay| relay.group_fin.is_some()) {
+			return Err(Error::MalformedTrack);
+		}
+		let bytes = fields.heap();
+		state.charge.add(bytes);
+		let relay = state.relay();
+		relay.bytes += bytes;
+		relay.group_fin = Some((end, Arc::new(fields)));
+		Ok(())
+	}
+
+	#[cfg(feature = "async")]
+	pub(crate) fn group_fin(&self) -> Option<u64> {
+		self.state
+			.read()
+			.relay
+			.as_ref()?
+			.group_fin
+			.as_ref()
+			.map(|(end, _)| *end)
 	}
 
 	#[cfg(feature = "async")]
@@ -4280,21 +4420,30 @@ impl Handle {
 		!self.alive.started.swap(true, Ordering::Release)
 	}
 
-	/// Publish the checked timestamp bound and first frame under the track guard
-	/// already used to read the group's neighbors.
+	/// Record how far a frame just written took the group's span under the spans guard its
+	/// check held, then publish its first frame under the track guard, if any, already used to
+	/// check its start. The group's lock is released first: whether the cache still holds the
+	/// group is read through its slot.
 	fn frame_started(
 		&self,
 		track: Option<(&kio::Producer<track::TrackState>, kio::Ref<'_, track::TrackState>)>,
+		mut spans: MutexGuard<'_, track::Spans>,
+		reached: Reached,
 		first: bool,
-		bound: Option<Timestamp>,
 	) {
+		if let (Some(start), Some((_, state))) = (reached.bound, &track)
+			&& state.caches(self)
+		{
+			spans.bind(self.start, start);
+		}
+		if let Some(next) = reached.next {
+			spans.extend(self.start, next);
+		}
+		// Revealing may write the track, which no spans guard may wait on.
+		drop(spans);
 		match track {
-			Some((producer, state)) => {
-				state.first_frame(self.start, bound);
-				if first {
-					self.reveal_under(producer, state);
-				}
-			}
+			Some((producer, state)) if first => self.reveal_under(producer, state),
+			Some(_) => {}
 			None if first => self.reveal_started(),
 			None => {}
 		}
@@ -4331,16 +4480,6 @@ impl Handle {
 		let state = self.state.read();
 		match state.timeline {
 			Timeline::Timed { start, .. } if state.origin != Origin::Unverified => Some(start),
-			_ => None,
-		}
-	}
-
-	/// The start this group lends its neighbors' rewind check: its first frame's timestamp,
-	/// once frame 0 was checked to fit between theirs.
-	pub(super) fn bound(&self) -> Option<Timestamp> {
-		let state = self.state.read();
-		match state.timeline {
-			Timeline::Timed { start, .. } if state.origin == Origin::Bound => Some(start),
 			_ => None,
 		}
 	}
@@ -5079,7 +5218,20 @@ impl Consumer {
 	pub(crate) fn last_object_edge(&self) -> Option<ObjectEdge> {
 		let state = self.cursor.state.read();
 		let next_frame = state.next_index as u64;
-		let (id, estimated) = if let Some(wire) = state.wire() {
+		let (id, estimated) = if self.timescale().is_some()
+			&& let Outcome::Finished(_, Some(end)) | Outcome::Released(_, Some(end), _) = state.outcome
+		{
+			if let Some((_, fin)) = state.relay.as_ref().and_then(|relay| relay.group_fin.as_ref()) {
+				(fin.id, false)
+			} else {
+				let prior = state
+					.next_index
+					.checked_sub(1)
+					.and_then(|last| state.timed_id(self.start, last));
+				let (id, _) = crate::ietf::object::timestamp_object_id(self.start, prior, end);
+				(id, prior.is_none() && next_frame > 0)
+			}
+		} else if let Some(wire) = state.wire() {
 			(wire.last?, false)
 		} else {
 			let last = state.next_index.checked_sub(1)?;
@@ -5124,7 +5276,7 @@ impl Consumer {
 	#[cfg(feature = "async")]
 	pub(crate) fn is_finished_empty(&self) -> bool {
 		let state = self.cursor.state.read();
-		matches!(state.outcome, Outcome::Finished(0, _))
+		matches!(state.outcome, Outcome::Finished(0, end) if end.is_none() || self.timescale().is_none())
 			&& state.offset == 0
 			&& state.range_end.is_none()
 			&& state.wire().is_none_or(|wire| wire.first_object && wire.last.is_none())
@@ -5145,6 +5297,12 @@ impl Consumer {
 			.poll(waiter, |state| state.poll_wire())
 			.map(|res| Ok(res.unwrap_or_else(|_| self.wire())));
 		self.poll_expired_if_blocked(waiter, res)
+	}
+
+	/// Whether this cursor emits compressed slices with their inflated sizes.
+	#[cfg(feature = "async")]
+	pub(crate) fn stored_compressed(&self) -> bool {
+		self.cursor.compressed && self.cursor.raw
 	}
 
 	/// Recover the copy from frame zero as a read would, without consuming that frame.
@@ -5182,6 +5340,11 @@ impl Consumer {
 	/// The index of the first frame the group holds (see `Producer::start_at`).
 	pub(crate) fn first_frame(&self) -> u64 {
 		self.cursor.state.read().offset as u64
+	}
+
+	#[cfg(feature = "async")]
+	pub(crate) fn group_fin(&self) -> Option<Arc<super::object::Fields>> {
+		Some(self.cursor.state.read().relay.as_ref()?.group_fin.as_ref()?.1.clone())
 	}
 
 	#[cfg(feature = "async")]

@@ -2127,8 +2127,8 @@ mod tests {
 
 		// The first group loses the access units still in the splitter at the disable, the
 		// marker breaks the timeline, and the resumed group opens on the keyframe: three
-		// access units and the end marker `finish` bounds the last one with.
-		assert_eq!(collect_groups(subscriber).await, vec![2, 1, 4]);
+		// access units, bounded by the group end.
+		assert_eq!(collect_groups(subscriber).await, vec![2, 1, 3]);
 	}
 
 	/// A keyframe dropped while disabled still configures the importer: an AV1 stream may send

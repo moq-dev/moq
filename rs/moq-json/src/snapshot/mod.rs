@@ -644,9 +644,9 @@ mod test {
 		assert_eq!(frames(&mut fresh), vec![(restated, json!({ "n": 3 }))]);
 	}
 
-	/// A refresh restates the value at the newest timestamp written rather than inventing one.
+	/// A timed refresh starts one track tick past the last edit.
 	#[test]
-	fn a_refresh_reuses_the_newest_timestamp() {
+	fn a_refresh_starts_after_the_newest_timestamp() {
 		let ms = |n| moq_net::Timestamp::from_millis(n).unwrap();
 		let (mut producer, _track) = producer_on(
 			cfg(true),
@@ -663,8 +663,8 @@ mod test {
 			Poll::Ready(Ok(()))
 		));
 		let mut fresh = groups(&mut late).pop().expect("the fresh group");
-		assert_eq!(fresh.start, 103);
-		assert_eq!(frames(&mut fresh), vec![(ms(103), json!({ "n": 3 }))]);
+		assert_eq!(fresh.start, 104);
+		assert_eq!(frames(&mut fresh), vec![(ms(104), json!({ "n": 3 }))]);
 	}
 
 	/// A group's timestamps never decrease, so an update below the newest one is refused.
@@ -704,8 +704,8 @@ mod test {
 			Poll::Ready(Ok(()))
 		));
 		let mut fresh = groups(&mut late).pop().expect("the fresh group");
-		assert_eq!(fresh.start, 103);
-		assert_eq!(frames(&mut fresh), vec![(ms(103), json!({ "n": 3 }))]);
+		assert_eq!(fresh.start, 104);
+		assert_eq!(frames(&mut fresh), vec![(ms(104), json!({ "n": 3 }))]);
 
 		producer.update(&json!({ "n": 4 }), ms(104)).unwrap();
 		let _finished = producer.finish().unwrap();

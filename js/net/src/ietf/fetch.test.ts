@@ -316,3 +316,22 @@ test("draft-23: sparse timed FETCH starts at the first matching Object ID and pr
 	expect(objects[0]).toMatchObject({ kind: "object", object: 41, tie: 1n, payload: Uint8Array.of(2) });
 	expect(fx.track.demand().wanted.peek()).toBeFalse();
 });
+
+test("draft-23: FETCH caps before GROUP_FIN and can select just the marker", async () => {
+	using fx = await serve(Version.DRAFT_23, ALPN.DRAFT_23);
+	fx.track.appendGroup(frame(0)).finishAt(40n);
+	const prefix = await fx.fetch(range(Version.DRAFT_23, at(0, 0), at(0, 1)));
+	expect(prefix.objects).toHaveLength(1);
+	const tail = await fx.fetch(range(Version.DRAFT_23, at(0, 40), at(0, 41)));
+	expect(tail.ok.endLocation).toEqual(at(0, 40));
+	expect(tail.ok.largest).toEqual(at(0, 40));
+	expect(tail.objects[0]).toMatchObject({ object: 40, groupFin: true });
+});
+
+test("draft-23: GROUP_FIN is the sole object of a timed empty group", async () => {
+	using fx = await serve(Version.DRAFT_23, ALPN.DRAFT_23);
+	hooks.createEmpty(fx.track, 0n).finishAt(40n);
+	const tail = await fx.fetch(filtered({ kind: "absolute", startGroup: 0n, startObject: 40n }));
+	expect(tail.ok.largest).toEqual(at(0, 40));
+	expect(tail.objects[0]).toMatchObject({ object: 40, groupFin: true });
+});

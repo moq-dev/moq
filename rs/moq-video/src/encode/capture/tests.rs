@@ -473,13 +473,12 @@ mod clock {
 				// The device goes away and comes back numbering from zero again.
 				camera.close();
 				let camera = fixture.camera();
-				let pushed = Instant::now();
 				camera.push_native(surface(), us(0));
 				let reopened = read(&mut track).await;
-				let arrived = fixture.at(Instant::now());
-				assert!(reopened >= resumed, "{reopened}us rewound across the reopen");
-				let early = u64::try_from(SAMPLING.as_micros()).unwrap();
-				assert!(reopened + early >= fixture.at(pushed) && reopened <= arrived + ROUNDING);
+				// With the clock still pinned, the previous frame occupies its tick,
+				// the discontinuity takes the next, and the keyframe follows it.
+				assert_eq!(resumed, fixture.at(Instant::now()) + 1);
+				assert_eq!(reopened, resumed + 2);
 				fixture.finish().await;
 			})
 			.await
@@ -888,7 +887,7 @@ mod publish {
 				while let Some(mut group) = subscriber.recv_group().await.unwrap() {
 					while let Some(wire) = group.read_frame().await.unwrap() {
 						for frame in format.decode(wire).unwrap() {
-							// A duration marker closes the group but is not an encoded picture.
+							// A discontinuity carries no encoded picture.
 							if format.end(&frame).is_none() {
 								published.send((group.start, frame.payload.len())).unwrap();
 							}

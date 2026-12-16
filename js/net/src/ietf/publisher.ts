@@ -1081,7 +1081,7 @@ export class Publisher {
 										? live
 										: undefined;
 								const resume = streaming ? streaming.slice.until : slice.skip;
-								if (resume !== undefined) slice.skip = Math.max(slice.skip, resume);
+								if (resume !== undefined && resume > slice.skip) slice.skip = resume;
 								const group =
 									resume !== undefined &&
 									(!range.end || range.end.group >= next.group) &&
@@ -1203,14 +1203,14 @@ export class Publisher {
 			const reached =
 				wireEnd !== undefined &&
 				(range.end === undefined ||
-					(wireEnd.object === 0
+					(wireEnd.object === 0n
 						? range.end.group >= wireEnd.group ||
 							(range.end.group + 1n === wireEnd.group &&
 								(range.end.object === undefined ||
 									this.#objectCapReachesEnd(track, range.end.group, range.end.object, timescale)))
 						: range.end.group > wireEnd.group ||
 							(range.end.group === wireEnd.group &&
-								(range.end.object === undefined || range.end.object + 1n >= BigInt(wireEnd.object)))));
+								(range.end.object === undefined || range.end.object + 1n >= wireEnd.object))));
 			if (!datagramTrack && ended && !publishError && wireEnd !== undefined && reached && !streams.terminalSent) {
 				await this.#runEndOfTrack({
 					requestId: msg.requestId,
@@ -1409,7 +1409,7 @@ export class Publisher {
 			// Opens wait for stream credit in send order, and the place ranks this one against
 			// the subscription's other groups while it waits.
 			// Watch the group while the open waits, and release that watch once it settles.
-			const place = ranking.reserve(group.start, slice.skip);
+			const place = ranking.reserve(group.start, frameBound(slice.skip));
 			const opened = Promise.withResolvers<void>();
 			let failure: Error | undefined;
 			const abandoned = givenUp
@@ -1435,11 +1435,11 @@ export class Publisher {
 			}
 			streams.opened += 1;
 			// A REQUEST_UPDATE re-ranks the subscription, so a group already on the wire follows it.
-			ranking.add(stream, group.start, slice.skip);
+			ranking.add(stream, group.start, frameBound(slice.skip));
 
 			// Object 0 names the keys just below this group the track declared skipped, a
 			// best-effort drop signal; a stream starting past object 0 carries no object 0.
-			const groupGap = slice.skip === 0 ? hooks.skippedBelow(track, group.start) : 0n;
+			const groupGap = slice.skip === 0n ? hooks.skippedBelow(track, group.start) : 0n;
 			const header = new GroupMessage({
 				trackAlias: requestId,
 				groupId: group.start,
@@ -1457,7 +1457,7 @@ export class Publisher {
 					// Only honest when the stream really starts at the group's first object;
 					// a trimmed head starts partway through. A timed slice past Object 0 may still
 					// start at frame 0, which its first read below settles.
-					firstObject: slice.skip === 0,
+					firstObject: slice.skip === 0n,
 				},
 			});
 
@@ -1494,22 +1494,25 @@ export class Publisher {
 				// requested range, so skipping them is not a gap. A moq-timestamp ID follows the
 				// one before it, so a timed read walks from frame 0.
 				const readNext = () =>
-					race([hooks.readGroupFrame(group, false, ids ? 0 : slice.skip), closed, stopped]);
+					race([hooks.readGroupFrame(group, false, ids ? 0 : frameBound(slice.skip)), closed, stopped]);
 				// A timed slice past Object 0 starts at frame 0 only when frame 0's ID reaches it, so its
 				// header waits on the first read, which the loop below then sends, as the Rust
 				// `describe` waits for a write. A slice that selects nothing needs no frame.
 				let held: { read: Awaited<ReturnType<typeof readNext>> } | undefined;
 				if (
 					timescale !== undefined &&
-					slice.skip > 0 &&
+					slice.skip > 0n &&
 					(slice.until === undefined || slice.until > slice.skip)
 				) {
 					const read = await readNext();
 					// Frame 0's ID counts from the group's start alone.
 					if (read && read.index === 0) {
 						const dts = BigInt(floorAt(read.frame.timestamp, timescale));
+						header.flags.firstObject = timestampObjectId(group.start, undefined, dts).id >= slice.skip;
+					} else if (read === undefined && group.frameCount === 0 && group.end !== undefined) {
+						// A whole empty group starts with GROUP_FIN.
 						header.flags.firstObject =
-							timestampObjectId(group.start, undefined, dts).id >= BigInt(slice.skip);
+							timestampObjectId(group.start, undefined, group.end).id >= slice.skip;
 					}
 					held = { read };
 				}
@@ -1532,9 +1535,9 @@ export class Publisher {
 					if (!read) break;
 
 					const { id, tie } = ids ? ids.next(read) : { id: BigInt(read.index), tie: undefined };
-					next = Number(id) + 1;
-					if (slice.until !== undefined && Number(id) >= slice.until) break;
-					if (Number(id) < slice.skip) continue;
+					next = id + 1n;
+					if (slice.until !== undefined && id >= slice.until) break;
+					if (id < slice.skip) continue;
 
 					// A frame written in pieces streams its payload after the header.
 					const chunks = read.chunks;
@@ -1549,9 +1552,24 @@ export class Publisher {
 					if (chunks) await send(() => sendPayload(chunks, (chunk) => stream.write(chunk), stream.closed));
 				}
 
+				if (ended && ids && group.end !== undefined) {
+					const { id, tie } = ids.finish(group.end);
+					if (id >= slice.skip && (slice.until === undefined || id < slice.until)) {
+						const delta = priorObject === undefined ? id : id - priorObject - 1n;
+						const fin = new Frame({
+							payload: new Uint8Array(0),
+							groupFin: true,
+							tie,
+							groupGap: group.frameCount === 0 ? groupGap : undefined,
+						});
+						await send(() => fin.encode(stream, header.flags, this.#session.version, delta));
+						priorObject = id;
+					}
+				}
+
 				// The track ends right after this group's last object, so the marker rides this
 				// stream rather than a separate one.
-				const last = ids ? ids.nextMin() : group.frameCount;
+				const last = ids ? ids.nextMin() : BigInt(group.frameCount);
 				const end = hooks.subscriberEnd(track);
 				const inRange = last >= slice.skip && (slice.until === undefined || last < slice.until);
 				const marked = ended && inRange && end?.group === group.start && end.frame === group.frameCount;
@@ -1559,10 +1577,10 @@ export class Publisher {
 				// END_OF_TRACK below marks that place or the range misses it: a filter starting
 				// past the group's end, or one stopping short of it.
 				if (ended && !marked && inRange) {
-					const endDelta = priorObject === undefined ? BigInt(last) : BigInt(last) - priorObject - 1n;
+					const endDelta = priorObject === undefined ? last : last - priorObject - 1n;
 					await send(() => new Frame().encode(stream, header.flags, this.#session.version, endDelta));
 				} else if (marked) {
-					const endDelta = priorObject === undefined ? BigInt(last) : BigInt(last) - priorObject - 1n;
+					const endDelta = priorObject === undefined ? last : last - priorObject - 1n;
 					await send(() =>
 						new Frame({ endOfTrack: true }).encode(stream, header.flags, this.#session.version, endDelta),
 					);
@@ -1607,21 +1625,20 @@ export class Publisher {
 	 * before `final` when `timescale` is set, else `final` itself. Undefined when this copy cannot
 	 * prove that ID, which is no end to declare. Mirrors the Rust `wire_end`.
 	 */
-	#wireEnd(
-		track: TrackSubscriber,
-		final: TrackPosition,
-		timescale: Timescale | undefined,
-	): { group: bigint; object: number } | undefined {
-		if (!timescale || final.frame <= 0) return { group: final.group, object: final.frame };
+	#wireEnd(track: TrackSubscriber, final: TrackPosition, timescale: Timescale | undefined): Location | undefined {
+		if (!timescale || final.frame <= 0) return { group: final.group, object: BigInt(final.frame) };
 		const cached = hooks.cachedGroup(track, final.group);
 		if (!cached) return undefined;
 		try {
 			const settled = hooks.groupSettledFrames(cached);
 			// An empty finished group was delivered, moving the subscriber's live edge past it.
-			if (settled === 0) return { group: final.group + 1n, object: 0 };
+			if (settled === 0) return { group: final.group + 1n, object: 0n };
 			const frame = settled === undefined ? final.frame : Math.min(final.frame, settled);
 			const id = hooks.groupTimedId(cached, frame - 1, timescale);
-			return id === undefined ? undefined : { group: final.group, object: Number(id) + 1 };
+			if (id === undefined) return undefined;
+			const last =
+				frame === settled && cached.end !== undefined ? timestampObjectId(cached.start, id, cached.end).id : id;
+			return { group: final.group, object: last + 1n };
 		} finally {
 			cached.close();
 		}
@@ -1641,9 +1658,13 @@ export class Publisher {
 		if (cached) {
 			try {
 				const count = hooks.groupSettledFrames(cached) ?? cached.frameCount;
-				if (count === 0) return true;
+				if (count === 0) return !timescale || cached.end === undefined || cap >= cached.end - group;
 				const last = timescale ? hooks.groupTimedId(cached, count - 1, timescale) : BigInt(count - 1);
-				return last !== undefined && cap >= last;
+				if (last === undefined) return false;
+				return (
+					cap >=
+					(timescale && cached.end !== undefined ? timestampObjectId(group, last, cached.end).id : last)
+				);
 			} finally {
 				cached.close();
 			}
@@ -1659,7 +1680,7 @@ export class Publisher {
 	async #runEndOfTrack(options: {
 		requestId: bigint;
 		group: bigint;
-		wireObject: number;
+		wireObject: bigint;
 		publisherPriority: number;
 		unsubscribed: Promise<void>;
 		streams: StreamCount;
@@ -1682,7 +1703,7 @@ export class Publisher {
 					hasSubgroupObject: false,
 					hasEnd: false,
 					hasPriority: true,
-					firstObject: wireObject === 0,
+					firstObject: wireObject === 0n,
 				},
 			});
 			await header.encode(stream, version);
@@ -1892,8 +1913,8 @@ export class Publisher {
 					timescale: info.timescale ?? undefined,
 					cancelled: signal,
 					slice: {
-						skip: frameBound(skip),
-						until: result.until === undefined ? undefined : frameBound(result.until),
+						skip,
+						until: result.until,
 					},
 					tail: result.complete ? result.endOfTrack : undefined,
 				});
@@ -1979,10 +2000,10 @@ export class Publisher {
 		let next = slice.skip;
 		const from =
 			timescale && slice.skip
-				? (hooks.readerTimedFrame(group, BigInt(slice.skip), timescale) ?? 0)
+				? (hooks.readerTimedFrame(group, slice.skip, timescale) ?? 0)
 				: timescale
 					? 0
-					: slice.skip;
+					: frameBound(slice.skip);
 		const prior = timescale && from > 0 ? hooks.groupTimedId(group, from - 1, timescale) : undefined;
 		const ids = timescale && new TimedIds(group.start, timescale, from, prior);
 
@@ -2000,11 +2021,18 @@ export class Publisher {
 				race([hooks.readGroupFrame(group, false, from), out.stream.closed]),
 				cancelled,
 			);
-			if (!frame) break;
+			if (!frame) {
+				if (ids && group.end !== undefined) {
+					const { id, tie } = ids.finish(group.end);
+					if (id >= slice.skip && (slice.until === undefined || id < slice.until))
+						await out.object(group.start, undefined, cancelled, id, tie);
+				}
+				break;
+			}
 			const timed = ids?.next(frame);
-			const oid = timed ? Number(timed.id) : frame.index;
+			const oid = timed?.id ?? BigInt(frame.index);
 			const tie = timed?.tie;
-			next = oid + 1;
+			next = oid + 1n;
 			if (slice.until !== undefined && oid >= slice.until) break;
 			if (oid < slice.skip) continue;
 			await out.object(group.start, frame, cancelled, oid, tie);
@@ -2691,7 +2719,7 @@ export class Publisher {
 				const timescale = info.timescale ?? undefined;
 				const largest = wireOf(broadcast).largest(msg.trackName, timescale);
 				answer = new TrackStatusOk({
-					largest: largest && { groupId: largest.group, objectId: BigInt(largest.frame) },
+					largest,
 					properties: trackProperties(info, msg.propertiesWanted),
 				});
 			} catch (err: unknown) {
@@ -2818,9 +2846,8 @@ interface ServeRange {
 	end?: EndLocation;
 }
 
-// A filter keeps its peer-chosen Object IDs as bigint. Its derived frame selection
-// bound can stop at the model's count ceiling: no object exists at or above it,
-// so clamping either a skip or an exclusive end selects exactly the same frames.
+// Only frame ordinals and stream ranks are numbers. Timed Object IDs and
+// their exclusive filter bounds can exceed the safe integer range.
 function frameBound(object: bigint): number {
 	return object > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(object);
 }
@@ -2831,7 +2858,7 @@ class FetchWriter {
 	readonly #version: IetfVersion;
 	/** The track's Publisher Priority on the wire, which the first object states for all. */
 	readonly #priority: number;
-	#previousObject?: number;
+	#previousObject?: bigint;
 
 	constructor({ stream, version, priority }: { stream: Writer; version: IetfVersion; priority: number }) {
 		this.stream = stream;
@@ -2842,14 +2869,15 @@ class FetchWriter {
 	/** Write `read` of group `key`, following the prior object of that group, if any. */
 	async object(
 		key: bigint,
-		read: ReadGroupFrame,
+		read: ReadGroupFrame | undefined,
 		stop: AbortSignal,
-		object = read.index,
+		object: bigint,
 		tie?: bigint,
 	): Promise<void> {
-		const chunks = read.chunks;
+		const chunks = read?.chunks;
 		const obj = new FetchFrame({
-			payload: chunks ? undefined : read.frame.payload,
+			groupFin: !read,
+			payload: chunks ? undefined : read?.frame.payload,
 			streamed: chunks?.size || undefined,
 			priority: this.#priority,
 			tie,
@@ -2989,10 +3017,10 @@ function rangeGroups(range: ServeRange): Groups {
 /** The slice of one group a subscription's {@link ServeRange} selects. */
 interface GroupSlice {
 	/** Objects dropped from the front; also the first written object's absolute id. */
-	skip: number;
+	skip: bigint;
 
 	/** One past the last object to write, when the filter ends inside this group. */
-	until?: number;
+	until?: bigint;
 }
 
 /** The stream serving a subscription's highest group, as it was opened. */
@@ -3035,8 +3063,8 @@ class TimedIds {
 	}
 
 	/** The lowest ID the next frame can take. */
-	nextMin(): number {
-		return this.#prior === undefined ? 0 : Number(this.#prior) + 1;
+	nextMin(): bigint {
+		return this.#prior === undefined ? 0n : this.#prior + 1n;
 	}
 
 	/**
@@ -3050,6 +3078,15 @@ class TimedIds {
 			});
 		const dts = BigInt(floorAt(read.frame.timestamp, this.#timescale));
 		this.#index++;
+		return this.#assign(dts);
+	}
+
+	/** GROUP_FIN takes the next timestamp ID without advancing the frame ordinal. */
+	finish(end: bigint): { id: bigint; tie?: bigint } {
+		return this.#assign(end);
+	}
+
+	#assign(dts: bigint): { id: bigint; tie?: bigint } {
 		const { id, tie } = timestampObjectId(this.#start, this.#prior, dts);
 		this.#prior = id;
 		return { id, tie: tie > 0n ? tie : undefined };
@@ -3060,6 +3097,14 @@ class TimedIds {
 function liveEdge(track: TrackSubscriber, timescale: Timescale | undefined): LiveEdge {
 	const latest = hooks.latestKey(track);
 	const largest = hooks.objectLargest(track);
+	// A finished group with no frames has just one wire object, GROUP_FIN.
+	if (timescale && latest !== undefined && (!largest || largest.group < latest)) {
+		const end = hooks.wholeEnd(track, latest);
+		if (end !== undefined) {
+			const object = end - latest;
+			return { latest, largest: { group: latest, object }, next: { group: latest, object: object + 1n } };
+		}
+	}
 	if (!largest) return latest === undefined ? {} : { latest, next: { group: latest, object: 0n } };
 
 	const group = largest.group;
@@ -3124,9 +3169,8 @@ function filterRange(filter: Filter.Filter, edge: LiveEdge): ServeRange {
  */
 function groupSlice(range: ServeRange, key: bigint): GroupSlice {
 	return {
-		skip: range.start?.group === key ? frameBound(range.start.object) : 0,
-		until:
-			range.end?.group === key && range.end.object !== undefined ? frameBound(range.end.object + 1n) : undefined,
+		skip: range.start?.group === key ? range.start.object : 0n,
+		until: range.end?.group === key && range.end.object !== undefined ? range.end.object + 1n : undefined,
 	};
 }
 

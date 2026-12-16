@@ -202,6 +202,22 @@ impl Muxer {
 				out.push(frame);
 			}
 		}
+		// A skipped prefix can hold the last picture in presentation order. Only infer
+		// a duration when every wire frame is accounted for by a decoded picture.
+		if group.index() == out.len() as u64
+			&& matches!(self.kind, Kind::Video(_))
+			&& !matches!(self.catalog_container(), CatalogContainer::Cts)
+			&& let Some(end) = crate::container::group_end(group)
+			&& let Some(last) = out.iter_mut().reduce(|a, b| {
+				if crate::container::timestamp_before(b.timestamp, a.timestamp) {
+					a
+				} else {
+					b
+				}
+			}) && last.duration.is_none()
+		{
+			last.duration = timestamp_gap(last.timestamp, end, self.timescale)?;
+		}
 		let mut out = std::mem::take(out);
 		if let Some(first) = out.first_mut() {
 			first.keyframe = true;
@@ -494,10 +510,10 @@ mod tests {
 		assert_eq!(decoded[1].timestamp.as_micros().unwrap(), 10_033_000);
 	}
 
-	/// A duration marker times the group's last sample through fmp4 (and HLS, which
+	/// A group end times the group's last sample through fmp4 (and HLS, which
 	/// uses the same [`Muxer::read`] / [`Muxer::fragment`] path).
 	#[tokio::test]
-	async fn a_duration_marker_times_the_trailing_sample() {
+	async fn the_group_end_times_the_trailing_sample() {
 		let track = moq_net::broadcast::Info::new()
 			.produce()
 			.create_track("v", timed())
@@ -511,8 +527,10 @@ mod tests {
 
 		let mut group = subscriber.next_group().await.unwrap().expect("a group");
 		let mut muxer = video_muxer();
+		let suffix = muxer.read(&mut group.clone().with_range(1..)).await.unwrap();
+		assert_eq!(suffix[0].duration, None);
 		let frames = muxer.read(&mut group).await.unwrap();
-		assert_eq!(frames.len(), 2, "the marker is not a sample");
+		assert_eq!(frames.len(), 2, "the end is not a sample");
 		assert_eq!(frames[1].duration.unwrap().as_micros().unwrap(), 33_000);
 
 		let fragment = muxer.fragment(0, &frames, None).unwrap();

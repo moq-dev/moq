@@ -23,6 +23,9 @@ pub struct GroupConsumer<F: Container> {
 	// How many media frames we have returned, so the first one can be marked a keyframe.
 	index: u64,
 
+	// A presentation end cannot time a decode-order tail below an earlier picture.
+	presentation: Option<super::Presentation>,
+
 	// Whether a read or decode failed, which ends the group.
 	fault: Fault<F::Error>,
 }
@@ -40,6 +43,8 @@ impl<F: Container> GroupConsumer<F> {
 	/// Decode `group` with the given container format.
 	pub fn new(group: moq_net::group::Consumer, format: F) -> Self {
 		Self {
+			// A skipped prefix may contain a later picture in presentation order.
+			presentation: (group.index() == 0).then(super::Presentation::default),
 			group,
 			format,
 			pending: VecDeque::new(),
@@ -75,7 +80,16 @@ impl<F: Container> GroupConsumer<F> {
 				None => Ok(None),
 			}) {
 				Ok(Some(frames)) => frames,
-				Ok(None) => break,
+				Ok(None) => {
+					if let Some(last) = self.pending.back_mut()
+						&& let Some(presentation) = &self.presentation
+						&& presentation.highest == Some(last.timestamp)
+						&& let Some(bound) = presentation.end(&self.group)
+					{
+						super::close_duration(last, bound);
+					}
+					break;
+				}
 				Err(err) => {
 					self.fault = Fault::Pending(err);
 					break;
@@ -89,6 +103,11 @@ impl<F: Container> GroupConsumer<F> {
 						super::close_duration(last, bound);
 					}
 				} else {
+					if self.format.kind() == super::Kind::Video
+						&& let Some(presentation) = &mut self.presentation
+					{
+						presentation.observe(&self.format, &frame);
+					}
 					self.pending.push_back(frame);
 				}
 			}
@@ -114,6 +133,9 @@ impl<F: Container> GroupConsumer<F> {
 		Some(frame)
 	}
 }
+
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {
@@ -210,9 +232,9 @@ mod tests {
 		}
 	}
 
-	/// An empty payload times the previous frame and is not returned as media.
+	/// The group end times the final video frame.
 	#[tokio::test]
-	async fn a_duration_marker_times_the_last_frame() {
+	async fn the_group_end_times_the_last_frame() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast.create_track("media", timed()).unwrap();
 		let consumer = broadcast.consume();
@@ -226,6 +248,13 @@ mod tests {
 		let _finished = media.finish().unwrap();
 
 		let group = consumer.track("media").unwrap().fetch_group(1_000, None).await.unwrap();
+		let mut prefix = GroupConsumer::new(
+			group.clone().with_range(..1),
+			Hang::legacy(crate::container::Kind::Video),
+		);
+		assert_eq!(prefix.read().await.unwrap().unwrap().duration, None);
+		assert!(prefix.read().await.unwrap().is_none());
+
 		let mut group = GroupConsumer::new(group, Hang::legacy(crate::container::Kind::Video));
 
 		let first = group.read().await.unwrap().unwrap();
@@ -237,6 +266,14 @@ mod tests {
 		assert_eq!(second.duration, Some(moq_net::Timestamp::from_micros(33_000).unwrap()));
 
 		assert!(group.read().await.unwrap().is_none());
+	}
+
+	#[test]
+	fn duration_preserves_submicrosecond_ticks() {
+		let mut picture = frame(0, b"keyframe", true);
+		picture.timestamp = moq_net::Timestamp::from_nanos(1500).unwrap();
+		super::super::close_duration(&mut picture, moq_net::Timestamp::from_nanos(2000).unwrap());
+		assert_eq!(picture.duration, Some(moq_net::Timestamp::from_nanos(500).unwrap()));
 	}
 
 	/// A live video group hands back each frame as it lands, rather than holding it until a

@@ -1839,7 +1839,11 @@ async fn json_snapshot_refreshes_for_a_joiner() {
 	})
 	.await
 	.expect("timed out waiting for the refresh");
-	assert_eq!(refreshed.start(), 3000, "the restatement starts at the value's time");
+	assert_eq!(
+		refreshed.start(),
+		3001,
+		"the restatement starts one tick after the value"
+	);
 	let consumer = MoqJsonSnapshotConsumer::new(&broadcast.consume().unwrap(), "meta".into(), None).unwrap();
 	let value = kio::clock::timeout(TIMEOUT, consumer.next())
 		.await
@@ -3640,15 +3644,15 @@ async fn media_group_decodes_arrival_order_groups() {
 	assert!(frame.keyframe);
 
 	// A newer group lands while the first is stalled mid-way.
-	let second = open_legacy(&track, 2, 1_040_000, b"c");
+	let second = open_legacy(&track, 3, 1_040_000, b"c");
 	let second_media = recv_media_group(&consumer).await;
-	assert_eq!(second_media.start(), 2);
+	assert_eq!(second_media.start(), 3);
 	let frame = next_media(&second_media).await.unwrap().expect("expected a frame");
 	assert_eq!(frame.payload, b"c");
 	assert_eq!(micros(frame.timestamp), 1_040_000);
 
 	// The stalled group resumes and is still delivered.
-	write_legacy(&mut first, 3, 1_020_000, b"b");
+	write_legacy(&mut first, 2, 1_020_000, b"b");
 	let frame = next_media(&first_media)
 		.await
 		.unwrap()

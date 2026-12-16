@@ -1,6 +1,8 @@
 import { Duration, Instant, now } from "@moq/clock";
 import type * as Moq from "@moq/net";
+import { Time } from "@moq/net";
 import { Effect, type Getter, type GetterInit, getter, Once, race, Signal } from "@moq/signals";
+import { Format as CtsFormat } from "./cts.ts";
 import type { Format } from "./format.ts";
 import { Jitter } from "./jitter.ts";
 import type { BufferedRanges, Frame, ReceivedFrame } from "./types.ts";
@@ -195,6 +197,7 @@ interface Group {
 	// Timestamps in microseconds, kept as numbers since every frame updates them.
 	start?: number; // First decoded timestamp
 	minMedia?: number; // Lowest decodable timestamp
+	scale?: Time.Timescale; // Transport ticks per second, from the rescaled wire frame.
 	latest?: number; // The timestamp of the latest known frame
 	end?: number; // The furthest presentation point so far, i.e. max(timestamp + duration)
 	fault?: Error; // The payload that failed to decode, an error after the buffered frames are delivered.
@@ -692,6 +695,7 @@ export class Consumer {
 				group.end = end;
 			}
 		}
+		group.scale = wire.timestamp.scale;
 		const rest = wire.payload.byteLength - views;
 		if (decoded.length > 0 && rest > 0) {
 			group.costs[group.costs.length - 1] += rest;
@@ -704,6 +708,23 @@ export class Consumer {
 	#ended(group: Group): Error | null | undefined {
 		if (!group.consumer.done) return undefined;
 		return group.consumer.closed.peek() ?? null;
+	}
+
+	// The end can arrive after the final frame has already been delivered live.
+	#timeEnd(group: Group, tail?: ReceivedFrame): void {
+		const end = group.consumer.end;
+		if (end === undefined || !group.scale) return;
+		// CTS carries a decode boundary. Only a presentation boundary can time a picture.
+		if (this.#format instanceof CtsFormat) return;
+		// The tick count can exceed the safe integer range even when the presentation time fits.
+		const scale = BigInt(group.scale);
+		const micros = end * BigInt(Time.Timescale.MICRO);
+		const at = Number(micros / scale) + Number(micros % scale) / group.scale;
+		if (at > Number.MAX_SAFE_INTEGER) return;
+		if (group.end === undefined || group.end < at) group.end = at;
+		if (tail && !tail.duration && tail.timestamp.asMicros() === group.latest && at > group.latest) {
+			tail.duration = Duration.micros(at - group.latest);
+		}
 	}
 
 	// Move the cursor past `group` to `next`, recording where the group's content ends. next()'s
@@ -832,6 +853,9 @@ export class Consumer {
 				if (successor === undefined || max - successor < threshold) break;
 			}
 
+			// A live tail may have finished since its last picture was delivered.
+			const ended = this.#ended(first);
+			if (ended === null && first.media && this.#format.kind === "video") this.#timeEnd(first);
 			this.#groups.shift();
 			stamped--;
 			this.#pass(first, this.#groups[0]?.consumer.start);
@@ -844,7 +868,6 @@ export class Consumer {
 			const discarded = first.frames.some((frame) => this.#format.end?.(frame) === undefined);
 			// Adjacency proves nothing is missing only once the group finished cleanly: a truncated
 			// or still-open group may have lost its tail.
-			const ended = this.#ended(first);
 			const truncated = ended instanceof Error;
 			// The publisher declares the starts it never produced, so a run it skipped holds no group.
 			const declared =
@@ -1111,6 +1134,11 @@ export class Consumer {
 						}
 						return this.#emit({ kind: "end", group: key, end });
 					}
+					// Only a complete group times its final picture. A reordered tail may
+					// present before another picture we already read.
+					if (this.#format.kind === "video" && head.frames.length === 0 && this.#ended(head) === null) {
+						this.#timeEnd(head, frame);
+					}
 					this.#mediaGroup = key;
 
 					const at = frame.timestamp.asMicros();
@@ -1147,6 +1175,15 @@ export class Consumer {
 					// between skipped or its first frame continues this group's timeline, as Rust's
 					// `poll_continues` does, and otherwise waits for the hole like any other.
 					if (key === this.#active) {
+						if (
+							settled === null &&
+							head.media &&
+							head.consumer.end !== undefined &&
+							this.#format.kind === "video"
+						) {
+							this.#timeEnd(head);
+							if (head.end !== undefined) this.#advance(head.end);
+						}
 						this.#pass(head, key + 1n);
 						if (settled === null && head.end !== undefined && this.#start?.group === key)
 							this.#reachedEnd(head.end);

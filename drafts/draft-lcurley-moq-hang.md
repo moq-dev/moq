@@ -558,7 +558,7 @@ Each frame is a timestamp in microseconds, encoded as a QUIC variable-length int
 That prefix is the frame's presentation time; consumers MUST read it rather than the transport timestamp.
 A Group's transport timestamps never decrease ({{moql}}), so a publisher stamps each frame's transport timestamp with the newest presentation time so far in its Group: a B-frame rides at the frame before it, and a Group starts at its first frame's presentation time (its keyframe's, except on `cea608` tracks, whose groups need not start on a keyframe).
 
-- **Video**: an empty codec payload marks the exclusive presentation end of the preceding frame (SHOULD end each group when known; MAY estimate from cadence, never from batching/reorder delay; omit for reordered video if the preceding decode-order frame's end is unknown). Consumers skip it and MUST NOT pass it to a decoder. H.264 without `description` is Annex B; with `description`, AVCC.
+- **Video**: on timed tracks, publishers SHOULD declare the group end in `GROUP_END` when known and MAY estimate it from cadence, never from batching delay. It bounds the last picture in presentation order, which may differ from the last frame in decode order. Consumers MUST skip a legacy empty codec payload after a picture and use its timestamp as that picture's exclusive end. H.264 without `description` is Annex B; with `description`, AVCC.
 - **Audio**: an empty codec payload marks the exclusive source-media endpoint for terminal trimming, placed *before* any codec drain packets in the same group; consumers decode drain packets and discard samples at or after the endpoint until a later group. AAC (`mp4a.40.*`) without `description` is one ADTS frame per payload; with AudioSpecificConfig in `description`, one raw AAC access unit.
 - **Text**: cue bytes in the declared `format`.
 - **Data**: empty payloads are data, without endpoint semantics.
@@ -680,6 +680,7 @@ This document has no IANA actions.
 - Added the `transcript` text format ({{transcript}}).
 - Defined `bitrate`, `jitter`, `delay`, `enabled` (replacing `stalled`), video `preference`, `reorder`, `displayAspectWidth`/`displayAspectHeight`, `color`, `projection`, `stereo`, `interlaced`, audio `layout`, `warmup`, Opus pre-skip, ADTS vs raw AAC, `ttml` framing, and MSF text conversion.
 - Added optional `bitrate`, `jitter`, and `delay` fields to `json` and `binary` track entries.
+- Video groups use `GROUP_END` instead of a trailing empty codec payload to time the last picture.
 - Replaced the live-edge floor with non-overlapping group spans and open-GOP continuation rules.
 - A data track marks a discontinuity with a group of one object with no bytes; an object with no bytes on an audio or video track (outside `raw`), or sharing its group, is malformed.
 - Timed CMAF samples from the frame timestamp; `tfdt` is relative within the fragment.

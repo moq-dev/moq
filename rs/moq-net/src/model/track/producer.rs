@@ -22,18 +22,24 @@ impl Writer<'_> {
 			.is_some_and(|generation| state.cache_state().fills.read().generation() != generation)
 	}
 
-	/// `timestamp` in the track's timescale, for a group's first frame of `size` bytes:
-	/// refused before the group exists, so a refused frame leaves no group behind.
+	/// `timestamp` in the track's timescale, for a group's first frame of `size` bytes, which
+	/// starts the group at its key: refused before the group exists, so a refused frame leaves
+	/// no group behind. That includes a start inside a neighbor's span, which frame 0 checks
+	/// again as it lands.
 	pub(super) fn first_frame(&self, timestamp: Timestamp, size: u64) -> Result<Timestamp> {
 		if size > group::MAX_CACHE_BYTES {
 			return Err(Error::Stream(StreamError::FrameTooLarge));
 		}
+		let state = self.modify()?;
 		// A request not yet accepted has no timescale to place the frame by.
-		self.modify()?
+		let timestamp = state
 			.info
 			.as_ref()
 			.ok_or(Error::Stream(StreamError::NotFound))?
-			.rescale(timestamp)
+			.rescale(timestamp)?;
+		let start = timestamp.value();
+		state.cache.spans().neighbors(start).admit(start)?;
+		Ok(timestamp)
 	}
 
 	pub(super) fn create_group(&self, mut frame: frame::Frame) -> Result<group::Producer> {
@@ -531,8 +537,10 @@ impl Producer {
 	/// before the first, even after [`Requests::create_group`]), as [`Requests::skip_groups`]
 	/// would: consecutive appends name the span between their starts. A drop given there stays
 	/// a drop. The skipped starts are then final: creating one is refused. A start at or before
-	/// a group this track holds, or below an earlier append, is [`StreamError::TimestampMismatch`],
-	/// like a rewound frame (a skipped start is [`Error::Skipped`]).
+	/// a group this track holds, below an earlier append, or at or below the latest frame of the
+	/// group before it or inside that group's finished span ([`group::Producer::finish_at`]) is
+	/// [`StreamError::TimestampMismatch`], like a rewound frame (a skipped start is
+	/// [`Error::Skipped`]), refused before the append skips or records anything.
 	///
 	/// The same broadcast, track, and group start must always name the same content.
 	/// Keep starts moving forward for new content or use a fresh track name or broadcast
@@ -573,7 +581,7 @@ impl Producer {
 		}
 		let state = self.modify()?;
 		let timestamp = self.info.rescale(timestamp)?;
-		let group = self.append_locked(state, timestamp.value())?;
+		let group = self.append_locked(state, timestamp.value(), Some(timestamp))?;
 		Ok((group, timestamp))
 	}
 
@@ -583,11 +591,17 @@ impl Producer {
 	pub(crate) fn append_empty(&self, start: Timestamp) -> Result<group::Producer> {
 		let state = self.modify()?;
 		let start = self.info.rescale(start)?.value();
-		self.append_locked(state, start)
+		self.append_locked(state, start, None)
 	}
 
-	/// The next group at `start`, the group's key in the track's timescale, with no frame yet.
-	fn append_locked(&self, mut state: kio::Mut<'_, TrackState>, start: u64) -> Result<group::Producer> {
+	/// The next group at `start`, the group's key in the track's timescale, with no frame yet:
+	/// the key of the `first` frame that will start it, if known.
+	fn append_locked(
+		&self,
+		mut state: kio::Mut<'_, TrackState>,
+		start: u64,
+		first: Option<Timestamp>,
+	) -> Result<group::Producer> {
 		// Reserved, so every group fits an exclusive range.
 		if start == u64::MAX {
 			return Err(coding::BoundsExceeded.into());
@@ -607,6 +621,15 @@ impl Producer {
 		if state.cache_state().production.appended.is_some_and(|head| start < head) {
 			return Err(Error::Stream(StreamError::TimestampMismatch));
 		}
+		// Inside a neighbor's span, refused before the append records anything; frame 0 checks
+		// it again as it lands.
+		if let Some(first) = first
+			&& let Err(err) = state.cache.spans().neighbors(start).admit(start)
+		{
+			// Counted as the group would count the frame it refuses, had it opened it.
+			state.ingress.meter().opened(state.ingest.timing(), start, first);
+			return Err(err);
+		}
 
 		let group = state.new_group(group::Info { start }, self.info.clone(), true);
 		state.cap(&group.handle())?;
@@ -621,7 +644,7 @@ impl Producer {
 
 	#[cfg(all(test, feature = "async"))]
 	pub(super) fn append_key(&self, start: u64) -> Result<group::Producer> {
-		self.append_locked(self.modify()?, start)
+		self.append_locked(self.modify()?, start, None)
 	}
 
 	/// [`Self::append_empty`] one past every group this track holds, or at 0 on an empty
@@ -630,7 +653,7 @@ impl Producer {
 	pub(crate) fn append_next(&self) -> Result<group::Producer> {
 		let state = self.modify()?;
 		let start = state.next_key();
-		self.append_locked(state, start)
+		self.append_locked(state, start, None)
 	}
 
 	/// Append a group holding only `frame`, whose timestamp is where the group starts.
@@ -1811,6 +1834,9 @@ impl Requests {
 	/// answers. A start already skipped is refused with [`Error::Skipped`], a timestamp that
 	/// doesn't match the track with [`StreamError::TimestampMismatch`] (as
 	/// [`Producer::write_frame`] says), and a request not yet accepted with [`StreamError::NotFound`](StreamError::NotFound).
+	/// Spans never overlap, so a start at or below a lower group's latest frame or inside its
+	/// finished span, or at or past a higher group's start, is
+	/// [`StreamError::TimestampMismatch`] too, refused before any group exists.
 	///
 	/// A start another group holds is replaced: the new group takes the slot, and readers
 	/// already draining the old one keep their own handle. The same broadcast, track, and

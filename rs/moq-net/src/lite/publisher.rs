@@ -7394,7 +7394,7 @@ impl GroupServe {
 		};
 		let header = writer.buffer(&lite::DataType::Group).and_then(|()| writer.buffer(&msg));
 		let records = match header {
-			Ok(()) => (self.ctx.object_records).then(|| lite::ietf::Records::new(self.end.is_some())),
+			Ok(()) => self.ctx.object_records.then(lite::ietf::Records::default),
 			Err(err) => {
 				// The header wrote nothing, so the group-stream reset has nothing to pin
 				// it to this subscription. The run loop reads the slot and resets the
@@ -7528,7 +7528,7 @@ impl GroupServe {
 								}
 							}
 							if let Some(records) = records {
-								match records.poll_state(writer, &mut self.group, waiter) {
+								match records.poll_state(writer, &mut self.group, self.end.is_some(), waiter) {
 									Poll::Ready(Ok(())) => {}
 									Poll::Ready(Err(err)) => break 'serve Err(err),
 									Poll::Pending => return Poll::Pending,
@@ -7617,10 +7617,12 @@ impl GroupServe {
 									}
 									// Taken, so the next pass finishes once the record flushed.
 									Poll::Ready(Ok(_)) => match records.take() {
-										Some(mut records) => match records.end(writer, &self.group) {
-											Ok(()) => continue,
-											Err(err) => break 'serve Err(err),
-										},
+										Some(mut records) => {
+											match records.end(writer, &self.group, &mut self.clock, self.ctx.meta) {
+												Ok(()) => continue,
+												Err(err) => break 'serve Err(err),
+											}
+										}
 										None => {
 											match buffer_group_end(
 												writer,
@@ -7687,10 +7689,12 @@ impl GroupServe {
 										*frame = payload;
 									}
 									Poll::Ready(Ok(None)) => match records.take() {
-										Some(mut records) => match records.end(writer, &self.group) {
-											Ok(()) => continue,
-											Err(err) => break 'serve Err(err),
-										},
+										Some(mut records) => {
+											match records.end(writer, &self.group, &mut self.clock, self.ctx.meta) {
+												Ok(()) => continue,
+												Err(err) => break 'serve Err(err),
+											}
+										}
 										None => {
 											match buffer_group_end(
 												writer,

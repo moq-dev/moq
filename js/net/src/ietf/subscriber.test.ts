@@ -10,7 +10,7 @@ import { type Hop, toHop, UNKNOWN_HOP } from "../hop.ts";
 import { hooks } from "../internal.ts";
 import { createMockTransportPair, frameText, manual, settlesWithin } from "../mock.ts";
 import * as Path from "../path.ts";
-import { Reader, Stream } from "../stream.ts";
+import { encodeVarint, Reader, Stream } from "../stream.ts";
 import { everyRange, withMax } from "../subscription.test-util.ts";
 import { Tail } from "../tail.ts";
 import { Timescale, Timestamp } from "../time.ts";
@@ -922,6 +922,33 @@ test.each(VERSIONS)(
 		track.close();
 	},
 );
+
+test.each(VERSIONS)("%p: GROUP_FIN alone before END_OF_TRACK ends after the empty group", async (version) => {
+	const { subscriber, track } = await subscribeTrack({ version, properties: { timescale: Timescale.MICRO } });
+	const props = [...encodeVarint(0x40b74, version), 0];
+	const objects = Uint8Array.of(40, props.length, ...props, 0, 0, 0, 0, 0, 4);
+	await subscriber.handleGroup(stampedGroup(7n), new Reader(undefined, objects, version));
+	expect(hooks.subscriberEnd(track)).toEqual({ group: 8n, frame: 0 });
+	track.close();
+});
+
+test.each(VERSIONS)("%p: an opaque relay preserves GROUP_FIN beside an ordinary empty object", async (version) => {
+	const { subscriber, track } = await subscribeTrack({
+		version,
+		properties: { timescale: Timescale.MICRO },
+		subscription: withMax({ delay: { max: null }, ranges: [{ start: 7n }] }),
+	});
+	// A stock server forwards the properties verbatim. No SETUP option, media codec or end status.
+	const props = [...encodeVarint(0x40b72, version), 1, 2, 0];
+	const objects = Uint8Array.of(...encodeStamped([]), 0, 0, 0, 0, 0, props.length, ...props, 0, 0);
+	await subscriber.handleGroup(stampedGroup(7n), new Reader(undefined, objects, version));
+	const group = await track.ordered().nextGroup();
+	expect((await group?.readFrame())?.payload).toEqual(Uint8Array.of(42));
+	expect((await group?.readFrame())?.payload).toEqual(new Uint8Array(0));
+	expect(await group?.readFrame()).toBeUndefined();
+	expect(group?.end).toBe(8n);
+	track.close();
+});
 
 test.each(VERSIONS)(
 	"%p: a timed group whose first object misses its Group ID is refused, not the track",

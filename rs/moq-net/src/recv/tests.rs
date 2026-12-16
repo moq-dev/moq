@@ -110,3 +110,40 @@ fn a_transport_eviction_is_asked_again_not_passed() {
 		}
 	}
 }
+
+/// A GROUP_END past the next group's start breaks the span rule, so it is refused as a local
+/// `finish_at` is, with [`crate::StreamError::TimestampMismatch`], aborting the group: a relay
+/// serves no overlapping span downstream. An end at that start is adjacent, and taken.
+#[test]
+#[cfg(feature = "async")]
+fn a_group_end_past_the_next_start_is_refused() {
+	use crate::track;
+
+	for (end, taken) in [(3, false), (2, true)] {
+		let copy = track::Producer::new(
+			std::sync::Arc::new(crate::broadcast::Info::default()),
+			"video",
+			track::Info::timed(),
+		);
+		copy.received();
+		let at = |millis| crate::Timestamp::from_millis(millis).unwrap();
+		let open = |key: u64| match copy.create_group_at(group::Info { start: key }, 0, 0..0) {
+			Ok(track::Received::Group(group)) => Group::new(group),
+			_ => panic!("group {key} opens"),
+		};
+		let mut lower = open(1);
+		lower.write_frame(frame::Frame::new(at(1), &b"x"[..])).unwrap();
+		let mut higher = open(2);
+		higher.write_frame(frame::Frame::new(at(2), &b"x"[..])).unwrap();
+		let handle = lower.handle().clone();
+		match taken {
+			true => lower.finish_at(end).unwrap(),
+			false => assert!(matches!(
+				lower.finish_at(end),
+				Err(Error::Stream(crate::StreamError::TimestampMismatch))
+			)),
+		}
+		assert_eq!(handle.is_aborted(), !taken, "end {end}");
+		higher.finish().unwrap();
+	}
+}

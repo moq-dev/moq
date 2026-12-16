@@ -3236,15 +3236,16 @@ test.each([
 			.subscribe(withMax({ order: "descending", delay: { max: Duration.millis(30_000) } }));
 		try {
 			// Unfinished, so its stream holds the only credit until the newer group resets it.
+			// Its frames stay below the newer group's start.
 			const older = hooks.appendNext(producer);
-			older.writeFrame(textFrame("a"));
+			older.writeFrame(textFrame("a", Timestamp.fromMillis(0)));
 			const reset = await settled(subscriber.recvGroup(), "the older group");
 			if (!reset) throw new Error("no older group");
 			expect(reset.start).toBe(0n);
 			expect(await settled(reset.readFrame().then(frameText), "its first frame")).toBe("a");
 
 			const newer = hooks.appendNext(producer);
-			newer.writeFrame(textFrame("new"));
+			newer.writeFrame(textFrame("new", Timestamp.fromMillis(1)));
 			newer.finish();
 			const group = await settled(subscriber.recvGroup(), "the newer group taking the older one's credit");
 			expect(group?.start).toBe(1n);
@@ -3253,7 +3254,7 @@ test.each([
 					code: StreamCode.TooFarBehind,
 				});
 
-			older.writeFrame(textFrame("b"));
+			older.writeFrame(textFrame("b", Timestamp.fromMillis(0)));
 			older.finish();
 			if (routed) {
 				expect(await settled(reset.readFrame().then(frameText), "the missing suffix")).toBe("b");

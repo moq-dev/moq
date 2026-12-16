@@ -1062,15 +1062,15 @@ function after(a: Position, b: Position): boolean {
 // A source group retained in the producer cache, with the mirror handed to each sink
 // so eviction can drop them together, and its last access, which the cache pool ages it by.
 // `arrived` is when the group joined this track, which its mirrors age a predecessor from.
-// `bound` is its first frame's timestamp once checked to fit between its neighbors', which
-// bounds theirs; `unverified` marks one accepted below the eviction watermark instead.
+// `bound` marks one whose frame 0 fit between its neighbors', so its span (see `Span`) bounds
+// theirs; `unverified` marks one accepted below the eviction watermark instead.
 // `fetched` marks one a fill answered, which the feed never promised.
 type CachedGroup = {
 	group: GroupProducer;
 	charge: cache.Charge;
 	mirrors: Map<TrackState, GroupConsumer>;
 	arrived: Instant;
-	bound?: Timestamp;
+	bound?: boolean;
 	unverified?: boolean;
 	fetched?: boolean;
 };
@@ -1091,10 +1091,13 @@ function keepLowest(record: Departed, other: Departed["first"]): void {
 	if (other && (!record.first || other.start < record.first.start)) record.first = other;
 }
 
-// A group's checked start, kept by key.
-interface CheckedStart {
+// A checked group's span, kept by key (`start`): where its frame 0 landed, and the lowest start the
+// group after it may take, past its latest frame and at or past the end it finished at. Raw counts
+// in the track's timescale, or keys on a scale-less track. Mirrors the Rust `track::Spans`.
+interface Span {
 	start: bigint;
-	first: Timestamp;
+	first: bigint;
+	next: bigint;
 }
 
 // Only an untyped legacy drop leaves the reason for a lost delivery unknown.
@@ -1636,9 +1639,9 @@ export class Producer {
 	// resolve out of key order, still holds the end, so a later track abort reports its error rather
 	// than a clean end. Mirrors the Rust `TrackState::cut`.
 	#cut: Run | undefined;
-	// The cached groups' checked starts, sorted by key, so a first frame finds its
-	// neighbors' with a search.
-	#bounds: CheckedStart[] = [];
+	// The cached groups' checked spans, sorted by key, so a frame finds its neighbors' with a
+	// search.
+	#bounds: Span[] = [];
 	// The keys of the cached groups, sorted: what time starts and live joins resolve against, as
 	// the Rust `TrackState::lookup` keys them.
 	#keys: bigint[] = [];
@@ -1663,10 +1666,10 @@ export class Producer {
 	// Counts changes to how a time start is placed other than by groups arriving or drops: the wire,
 	// `#timeStarts`, and `#startsAtKeys`. Mirrors the Rust `TrackState::placing`.
 	#placing = 0;
-	// The highest-key checked start evicted. Eviction is not a key prefix, so a
-	// group above it is checked against it as well as its cached neighbors; one at or below
-	// it may have lost its lower bound. One entry, so nothing grows with the cache.
-	#evicted?: CheckedStart;
+	// The highest-key checked span evicted. Eviction is not a key prefix, so a group above it is
+	// checked against it as well as its cached neighbors; one at or below it may have lost its
+	// lower bound. One entry, so nothing grows with the cache.
+	#evicted?: Span;
 	// The live groups the cache let go of, sorted by key: only the lowest between two cached groups,
 	// still the immediate successor of the group below it, which a read judges by and a time start
 	// past it is not placed in. Mirrors the Rust `TrackState::departed`.
@@ -1811,7 +1814,7 @@ export class Producer {
 			createGroup: (frame) => this.#create(frame),
 			createFrame: (info) => {
 				this.#checkFirst(info.size);
-				const group = this.#createGroup(this.#keyOf(info.timestamp), 0, { replace: true });
+				const group = this.#createGroup(this.#keyOf(info.timestamp), 0, { replace: true, first: true });
 				return opened(group, () => group.createFrame(info));
 			},
 			dropGroups: (start, end) => {
@@ -2318,11 +2321,23 @@ export class Producer {
 					: group && !hooks.groupHeadless(group) && hooks.groupFrameCount(group) === at.frame + 1
 						? hooks.groupLastTimedId(group, timescale)
 						: undefined);
+			// A finished empty group has one wire object and no frame ordinal.
+			const latest =
+				timescale && latestKey !== undefined && (!at || at.group < latestKey)
+					? cachedSource(producer, latestKey)
+					: undefined;
+			const groupEnd = latest && hooks.groupWholeEnd(latest);
+			const largest =
+				latest && groupEnd !== undefined && hooks.groupFrameCount(latest) === 0
+					? { group: latest.start, object: groupEnd - latest.start }
+					: at && object !== undefined
+						? { group: at.group, object }
+						: undefined;
 			return {
 				isLive,
 				latestKey,
 				finalKey: end && finalKey(end),
-				largest: at && object !== undefined ? { group: at.group, object } : undefined,
+				largest,
 				reported: producer.#copy ? state.largest.peek() : undefined,
 				skippedBelow: (key) => skippedBelow(state, key),
 				group: (key) => cachedSource(producer, key),
@@ -3259,53 +3274,72 @@ export class Producer {
 		if (at > 0) keepLowest(departed[at - 1], gone.first);
 	}
 
-	// The starts a first frame of group `key` must fall between: the nearest checked
-	// starts cached on either side, since groups land out of key order, and the eviction
-	// watermark. Throws {@link TimestampMismatch} on a rewind or a tie: starts strictly increase.
-	// Returns whether the group is late, at or below the watermark, where its floor may be gone,
-	// so the watermark caps it instead and it is accepted unverified. Mirrors the Rust
-	// `Neighbors::admit`.
-	#admit(key: bigint, start: Timestamp): boolean {
+	// Where group `key` must start and the start above it its frames and end stay below: the
+	// nearest checked spans cached on either side, since groups land out of key order, and the
+	// eviction watermark. A group at or below the watermark is late: its floor may be gone, so the
+	// watermark caps it instead. Mirrors the Rust `Spans::neighbors`.
+	#neighbors(key: bigint): { floor?: bigint; ceiling?: bigint; late: boolean } {
 		const bounds = this.#bounds;
 		const index = lowerBound(bounds, key);
-		let floor = bounds[index - 1]?.first;
-		let ceiling = bounds[bounds[index]?.start === key ? index + 1 : index]?.first;
+		const floor = bounds[index - 1]?.next;
+		const ceiling = bounds[bounds[index]?.start === key ? index + 1 : index]?.first;
 		const evicted = this.#evicted;
-		const late = evicted !== undefined && key <= evicted.start;
 		// The evicted group itself, fetched again, starts where it did: only its neighbors bound it.
-		if (evicted && key < evicted.start) {
-			if (ceiling === undefined || evicted.first.isBefore(ceiling)) ceiling = evicted.first;
-		} else if (evicted && !late) {
-			if (floor === undefined || floor.isBefore(evicted.first)) floor = evicted.first;
+		if (evicted === undefined || key === evicted.start) return { floor, ceiling, late: evicted !== undefined };
+		if (key < evicted.start) {
+			return { floor, ceiling: ceiling === undefined ? evicted.first : min(ceiling, evicted.first), late: true };
 		}
-		if ((floor && !floor.isBefore(start)) || (ceiling && !start.isBefore(ceiling))) throw new TimestampMismatch();
+		return { floor: floor === undefined ? evicted.next : max(floor, evicted.next), ceiling, late: false };
+	}
+
+	// Throw {@link TimestampMismatch} for frame 0 of group `key` at `start` inside the span below,
+	// or at or past the start above, else return whether the group is late: starts strictly
+	// increase, and none lands inside a lower group's span. Mirrors the Rust `Neighbors::admit`.
+	#admitStart(key: bigint, start: bigint): boolean {
+		const { floor, ceiling, late } = this.#neighbors(key);
+		if ((floor !== undefined && start < floor) || (ceiling !== undefined && start >= ceiling)) {
+			throw new TimestampMismatch();
+		}
 		return late;
 	}
 
 	// Record a cached group's checked start: a bound for its neighbors, or unverified. Either
 	// indexes where it starts, an unverified one only where a local handler serves the history,
 	// as the Rust `index_start` does.
-	#record(entry: CachedGroup, start: Timestamp, late: boolean): void {
+	#record(entry: CachedGroup, start: bigint, late: boolean): void {
 		const key = entry.group.start;
 		if (late) {
 			entry.unverified = true;
 			for (const mirror of entry.mirrors.values()) hooks.unverifyGroup(mirror);
 			return;
 		}
-		entry.bound = start;
-		sortedInsert(this.#bounds, { start: key, first: start });
+		// A copy the cache already let go of bounds nothing.
+		if (this.#cached.get(key) !== entry) return;
+		entry.bound = true;
+		sortedInsert(this.#bounds, { start: key, first: start, next: start + 1n });
 	}
 
-	// Drop a group's checked start as it leaves the cache, raising the watermark to it when
-	// it was evicted.
+	// Group `key` reached `next`, past a frame or at its end: no later group starts below it. Only
+	// a group still bound, or the watermark's, has a span to raise: a writer the cache let go of
+	// may still write past where it was evicted. Mirrors the Rust `Spans::extend`.
+	#extend(key: bigint, next: bigint): void {
+		const bounds = this.#bounds;
+		const at = bounds[lowerBound(bounds, key)];
+		const span = this.#evicted?.start === key ? this.#evicted : at?.start === key ? at : undefined;
+		if (span && next > span.next) span.next = next;
+	}
+
+	// Drop a group's checked span as it leaves the cache, raising the watermark to it when it was
+	// evicted.
 	#unbound(entry: CachedGroup, evicted = false): void {
+		if (!entry.bound) return;
+		entry.bound = false;
 		const key = entry.group.start;
-		const start = entry.bound;
-		if (start === undefined) return;
-		sortedRemove(this.#bounds, key);
-		if (evicted && (this.#evicted === undefined || key > this.#evicted.start)) {
-			this.#evicted = { start: key, first: start };
-		}
+		const index = lowerBound(this.#bounds, key);
+		const span = this.#bounds[index];
+		if (span?.start !== key) return;
+		this.#bounds.splice(index, 1);
+		if (evicted && (this.#evicted === undefined || key > this.#evicted.start)) this.#evicted = span;
 	}
 
 	// The cached group at the newest key written, if still cached.
@@ -3325,19 +3359,21 @@ export class Producer {
 		);
 	}
 
-	// The newest frame in the cache, as {@link Subscriber.largest} reads it from a sink:
-	// unknown once the newest group is evicted, since what is left cannot say where the edge is.
-	// With `timescale`, its frame is the last frame's moq-timestamp Object ID at that scale.
-	#cachedLargest(timescale?: Timescale): Position | undefined {
+	// An evicted newest group leaves the cache unable to prove the wire edge.
+	#cachedLargest(timescale?: Timescale) {
 		const latest = this.#state.latest;
 		if (latest === undefined || !this.#cached.has(latest)) return undefined;
 
-		let largest: Position | undefined;
+		let largest: ReturnType<BroadcastWire["largest"]>;
 		for (const { group } of this.#cache) {
 			const count = hooks.groupFrameCount(group);
-			if (count > hooks.groupOffset(group) && (largest === undefined || group.start > largest.group)) {
+			if (
+				(count > hooks.groupOffset(group) ||
+					(timescale && hooks.groupWholeEnd(group) !== undefined && count === 0)) &&
+				(largest === undefined || group.start > largest.groupId)
+			) {
 				const timed = timescale && hooks.groupLastTimedId(group, timescale);
-				largest = { group: group.start, frame: timed === undefined ? count - 1 : Number(timed) };
+				largest = { groupId: group.start, objectId: timed ?? BigInt(count - 1) };
 			}
 		}
 		return largest;
@@ -3452,9 +3488,16 @@ export class Producer {
 			// records nothing, so a reader that still wants the key asks a fill for it again.
 		});
 		const key = group.start;
-		hooks.admitGroupStart(group, (start) => {
-			const late = this.#admit(key, start);
-			return () => this.#record(entry, start, late);
+		hooks.spanGroup(group, {
+			admit: (start) => {
+				const late = this.#admitStart(key, start);
+				return () => this.#record(entry, start, late);
+			},
+			reach: (next) => {
+				const ceiling = this.#neighbors(key).ceiling;
+				if (ceiling !== undefined && next > ceiling) throw new TimestampMismatch();
+				return () => this.#extend(key, next);
+			},
 		});
 		this.#cache.add(entry);
 		this.#cached.set(group.start, entry);
@@ -3571,8 +3614,10 @@ export class Producer {
 	 *
 	 * A timed track converts the timestamp into its timescale, rounding down, as {@link writeFrame}
 	 * does; a scale-less track takes {@link Timestamp.unscaled} at the group's key. A timestamp that
-	 * doesn't match the track, or at or before a group this track holds, throws
-	 * {@link TimestampMismatch}, like a rewound frame, before any group exists.
+	 * doesn't match the track, at or before a group this track holds, or at or below the latest
+	 * frame of the group before it or inside that group's finished span ({@link GroupProducer.finishAt})
+	 * throws {@link TimestampMismatch}, like a rewound frame, before the append skips or records
+	 * anything.
 	 *
 	 * Appending says the producer will not go back, so it skips every start below the new group
 	 * that it never produced or dropped, from just past its previous append (from 0 before the
@@ -3592,7 +3637,7 @@ export class Producer {
 	 */
 	appendGroup(frame: Frame): GroupProducer {
 		this.#checkFirst(frame.payload.byteLength);
-		const group = this.#appendAt(this.#keyOf(frame.timestamp));
+		const group = this.#appendAt(this.#keyOf(frame.timestamp), true);
 		return opened(group, () => {
 			group.writeFrame(frame);
 			return group;
@@ -3605,7 +3650,7 @@ export class Producer {
 	 */
 	appendFrame(info: FrameInfo): FrameProducer {
 		this.#checkFirst(info.size);
-		const group = this.#appendAt(this.#keyOf(info.timestamp));
+		const group = this.#appendAt(this.#keyOf(info.timestamp), true);
 		return opened(group, () => group.createFrame(info));
 	}
 
@@ -3616,11 +3661,13 @@ export class Producer {
 		if (!Number.isSafeInteger(size) || size < 0) throw new RangeError("invalid frame size");
 	}
 
-	// Append a group at `key`, past every group held, skipping what it leaves below.
-	#appendAt(key: bigint): GroupProducer {
+	// Append a group at `key`, past every group held, skipping what it leaves below. With `first`,
+	// its frame 0 lands at its key, checked against its neighbors before the track records anything.
+	#appendAt(key: bigint, first = false): GroupProducer {
 		if (key < this.#received) throw new TimestampMismatch();
 		this.#writable(key);
 		this.#refuseSkipped(key);
+		if (first) this.#admitStart(key, key);
 		const group = this.#newGroup(key);
 		this.#bind(group);
 		this.#cap(group);
@@ -3764,7 +3811,7 @@ export class Producer {
 	// group there: what {@link Requests.createGroup} writes.
 	#create(frame: Frame): GroupProducer {
 		this.#checkFirst(frame.payload.byteLength);
-		const group = this.#createGroup(this.#keyOf(frame.timestamp), 0, { replace: true });
+		const group = this.#createGroup(this.#keyOf(frame.timestamp), 0, { replace: true, first: true });
 		return opened(group, () => {
 			group.writeFrame(frame);
 			return group;
@@ -3772,16 +3819,22 @@ export class Producer {
 	}
 
 	// `replace` lets a live copy of the key go; without it only a copy that failed, or one a
-	// copy from frame 0 can serve better, gives way, and any other throws.
+	// copy from frame 0 can serve better, gives way, and any other throws. With `first`, its
+	// frame 0 lands at its key, checked against its neighbors before the track records anything.
 	#createGroup(
 		key: bigint,
 		start: number,
-		{ fetched = false, replace = false }: { fetched?: boolean; replace?: boolean } = {},
+		{
+			fetched = false,
+			replace = false,
+			first = false,
+		}: { fetched?: boolean; replace?: boolean; first?: boolean } = {},
 	): GroupProducer {
 		this.#writable(key);
 		// A skip says the key will never be produced, so it is final. A drop is not: a
 		// publisher may re-create a group it cut or aborted.
 		this.#refuseSkipped(key);
+		if (first) this.#admitStart(key, key);
 		const existing = this.#cached.get(key);
 		let kept: Map<TrackState, GroupConsumer> | undefined;
 		const failed = existing?.group.closed.peek() instanceof Error ? existing.group : undefined;

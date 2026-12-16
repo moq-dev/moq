@@ -400,63 +400,12 @@ impl TrackState {
 		}
 	}
 
-	/// The starts a first frame of group `key` must fall between: the nearest checked
-	/// starts cached on either side, since groups land out of key order, and the
-	/// eviction watermark. A group at or below the watermark is late: its floor may be gone,
-	/// so the watermark caps it instead.
-	///
-	/// Usually one group lookup each way; only unstarted or partial neighbors are skipped.
-	pub(in super::super) fn neighbors(&self, key: u64) -> Neighbors {
-		let bounds = self.cache_state().bounds.lock().unwrap_or_else(PoisonError::into_inner);
-		let below = bounds.range(..key).next_back().map(|(_, start)| *start);
-		let above = bounds
-			.range((Bound::Excluded(key), Bound::Unbounded))
-			.next()
-			.map(|(_, start)| *start);
-		drop(bounds);
-		match self.cache_state().eviction.evicted {
-			// The evicted group itself, fetched again, starts where it did.
-			Some((evicted, _)) if key == evicted => Neighbors {
-				floor: below,
-				ceiling: above,
-				late: true,
-			},
-			Some((evicted, start)) if key < evicted => Neighbors {
-				floor: below,
-				ceiling: Some(above.map_or(start, |above| above.earlier(start))),
-				late: true,
-			},
-			Some((_, start)) => Neighbors {
-				floor: Some(below.map_or(start, |below| below.later(start))),
-				ceiling: above,
-				late: false,
-			},
-			None => Neighbors {
-				floor: below,
-				ceiling: above,
-				late: false,
-			},
-		}
-	}
-
-	/// Group `key` wrote its first frame: share a just-checked `bound` with its neighbors.
-	pub(in super::super) fn first_frame(&self, key: u64, bound: Option<Timestamp>) {
-		if let Some(bound) = bound {
-			self.share_bound(key, bound);
-		}
-	}
-
-	/// Record group `key`'s just-checked `start` as a bound for its neighbors. A group
-	/// stamped after it left the cache bounds nothing.
-	pub(super) fn share_bound(&self, key: u64, start: Timestamp) {
-		if self.cache_state().lookup.get(&key).and_then(Slot::bound) != Some(start) {
-			return;
-		}
-		self.cache_state()
-			.bounds
-			.lock()
-			.unwrap_or_else(PoisonError::into_inner)
-			.insert(key, start);
+	/// Whether `group` is still a copy the cache holds at its key, so its span bounds its
+	/// neighbors': a group that left the cache before it started bounds nothing.
+	pub(in super::super) fn caches(&self, group: &group::Handle) -> bool {
+		self.cache_ref()
+			.and_then(|c| c.lookup.get(&group.start))
+			.is_some_and(|slot| slot.copies().any(|copy| copy.is_copy(group)))
 	}
 
 	/// Remove a group without keeping its successor clock in a departure record.
@@ -468,10 +417,11 @@ impl TrackState {
 		Some(slot)
 	}
 
-	/// Take group `key` out of the cache, raising the eviction watermark to its start.
+	/// Take group `key` out of the cache, raising the eviction watermark to its span.
 	fn take_slot(&mut self, key: u64) -> Option<Slot> {
 		// Judged while the slot still shows whether a copy of it finished.
 		self.retire_cut();
+		self.cache.spans().evict(key);
 		let slot = self.remove_slot(key)?;
 		// Its copies may live on for their holders, but no longer as the live edge, nor held,
 		// pinned, or kept in a floor.
@@ -480,15 +430,6 @@ impl TrackState {
 			for mark in cache::Mark::ALL {
 				group.cache_mark(mark, false);
 			}
-		}
-		if let Some(start) = slot.bound()
-			&& self
-				.cache_state_mut()
-				.eviction
-				.evicted
-				.is_none_or(|(evicted, _)| key > evicted)
-		{
-			self.cache_state_mut().eviction.evicted = Some((key, start));
 		}
 		Some(slot)
 	}
@@ -2912,14 +2853,11 @@ impl TrackState {
 		});
 		let lookup = &c.lookup;
 		c.visible.retain(|key| lookup.contains_key(key));
-		c.bounds
-			.get_mut()
-			.unwrap_or_else(PoisonError::into_inner)
-			.retain(|key, _| lookup.contains_key(key));
+		cache.spans().retain(|key| lookup.contains_key(&key));
 		(resume, OpenGroups { groups, err })
 	}
 
-	/// Take `key` out of the cache, along with its checked start.
+	/// Take `key` out of the cache, along with its checked span.
 	pub(super) fn remove_slot(&mut self, key: u64) -> Option<Slot> {
 		let slot = self.cache_state_mut().lookup.remove(&key)?;
 		self.cache_state_mut().visible.remove(&key);
@@ -2955,11 +2893,7 @@ impl TrackState {
 			self.rearm_drops(run);
 		}
 		self.trim_drops();
-		self.cache_state_mut()
-			.bounds
-			.get_mut()
-			.unwrap_or_else(PoisonError::into_inner)
-			.remove(&key);
+		self.cache.spans().remove(key);
 		Some(slot)
 	}
 
@@ -3336,11 +3270,7 @@ impl TrackState {
 			self.floor_moved(demoted);
 		}
 		if replaced.is_some() {
-			self.cache_state_mut()
-				.bounds
-				.get_mut()
-				.unwrap_or_else(PoisonError::into_inner)
-				.remove(&key);
+			self.cache.spans().remove(key);
 		}
 		self.cache.wakes().arrived(key..=key);
 		if visible {

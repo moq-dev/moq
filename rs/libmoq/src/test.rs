@@ -8088,8 +8088,8 @@ fn video_raw_publish_from_many_threads() {
 		.join()
 		.unwrap();
 
-	// The raw track also carries the container's end marker.
-	for _ in 0..8 + 1 {
+	// The group end times the last picture without adding a ninth frame.
+	for _ in 0..8 {
 		assert_eq!(moq_consume_track_read_free(id(frames.recv())), 0);
 	}
 	assert_eq!(frames.recv_terminal(), 0);

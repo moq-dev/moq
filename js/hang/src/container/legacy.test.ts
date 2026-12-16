@@ -45,11 +45,26 @@ test("Legacy Producer keys groups in a millisecond track's timescale", async () 
 	producer.finish();
 
 	expect(await groups(subscriber)).toEqual([
-		// Its end marker at the next keyframe, which it ends whole at.
-		{ start: 1n, end: 34n, frames: [1_400, 1_900, 34_700] },
-		{ start: 34n, end: 68n, frames: [34_700, 68_100] },
-		// Not below the newest frame's millisecond, so the marker starts there.
-		{ start: 68n, end: undefined, frames: [68_000] },
+		{ start: 1n, end: 34n, frames: [1_400, 1_900] },
+		{ start: 34n, end: 69n, frames: [34_700, 68_100] },
+		// The discontinuity must start after the last frame's tick.
+		{ start: 69n, end: undefined, frames: [69_000] },
+	]);
+});
+
+test("keyframes sharing a delta's tick continue the group or move past a cut", async () => {
+	const media = track(Time.Timescale.MILLI);
+	const subscriber = media.subscribe({ ranges: [{ order: "ascending" }] });
+	const producer = new Producer(media, new Format("video"));
+	producer.encode(new Uint8Array([1]), Duration.micros(0), true);
+	producer.encode(new Uint8Array([2]), Duration.micros(2_100), false);
+	producer.encode(new Uint8Array([3]), Duration.micros(2_200), true);
+	producer.cut(Duration.micros(2_300));
+	producer.encode(new Uint8Array([4]), Duration.micros(2_400), true);
+	producer.finish();
+	expect(await groups(subscriber)).toEqual([
+		{ start: 0n, end: 2n, frames: [0, 2_100, 2_200] },
+		{ start: 3n, end: undefined, frames: [3_000] },
 	]);
 });
 
@@ -63,10 +78,8 @@ test("Legacy Producer keys groups in a nanosecond track's timescale", async () =
 	producer.finish();
 
 	expect(await groups(subscriber)).toEqual([
-		{ start: 1_000_000n, end: 2_000_000n, frames: [1_000, 2_000] },
-		// A group never ends below a frame of its own, here its end marker at 3ms, so the marker
-		// group starts there rather than a nanosecond before, and this group ends whole at it.
-		{ start: 2_000_000n, end: 3_000_000n, frames: [2_000, 3_000] },
+		{ start: 1_000_000n, end: 2_000_000n, frames: [1_000] },
+		{ start: 2_000_000n, end: 3_000_000n, frames: [2_000] },
 		{ start: 3_000_000n, end: undefined, frames: [3_000] },
 	]);
 });
@@ -194,7 +207,7 @@ test("Legacy Producer starts video resuming at a discontinuity's end past its ma
 
 		const key = (micros: number) => BigInt(Time.floorAt(Time.Timestamp.fromMicros(micros), scale));
 		expect(await groups(subscriber)).toEqual([
-			{ start: 0n, end: key(33_000), frames: [0, 33_000] },
+			{ start: 0n, end: key(33_000), frames: [0] },
 			{ start: key(33_000), end: undefined, frames: [33_000] },
 			// Stamped at the first start past the marker, on the wire too.
 			{ start: key(at), end: undefined, frames: [at] },
@@ -218,7 +231,7 @@ test("Legacy Producer moves a picture with the parameter sets a marker moved", a
 	expect((await groups(subscriber))[2]).toEqual({
 		start: 33_001n,
 		end: 99_000n,
-		frames: [33_001, 33_001, 66_000, 99_000],
+		frames: [33_001, 33_001, 66_000],
 	});
 });
 

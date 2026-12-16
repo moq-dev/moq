@@ -851,11 +851,6 @@ struct CacheState {
 	// edge a join measures from (see `latest_live`).
 	newest_produced: Option<u64>,
 
-	// The checked starts cached groups hold, by key (see [`group::Origin::Bound`]), so a
-	// first frame finds its neighbors without walking groups not yet stamped. Filled through
-	// the read guard a first frame holds, so it needs its own lock, never contended.
-	bounds: Mutex<BTreeMap<u64, Timestamp>>,
-
 	// The key of the newest cached group: the live edge, protected from
 	// eviction by never entering the eviction order until no producer remains.
 	// Tracked separately from `max_key`, which a reserved key can push past
@@ -1037,32 +1032,6 @@ struct Arrived {
 	stamp: u32,
 }
 
-/// The starts a group's first frame must fall between: a timed track never holds a group
-/// whose start is at or before the one before it. Read under the track lock and checked
-/// under it, so no two groups stamped concurrently can each accept a rewind.
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Neighbors {
-	floor: Option<Timestamp>,
-	ceiling: Option<Timestamp>,
-	// At or below the eviction watermark, where the floor may have been evicted.
-	late: bool,
-}
-
-impl Neighbors {
-	/// Refuse a `start` that rewinds past a neighbor's, or ties one, with
-	/// [`StreamError::TimestampMismatch`], or say how the group holds it: starts strictly increase.
-	pub(super) fn admit(&self, start: Timestamp) -> Result<group::Origin> {
-		if self.floor.is_some_and(|floor| start <= floor) || self.ceiling.is_some_and(|ceiling| start >= ceiling) {
-			return Err(Error::Stream(StreamError::TimestampMismatch));
-		}
-		Ok(if self.late {
-			group::Origin::Unverified
-		} else {
-			group::Origin::Bound
-		})
-	}
-}
-
 mod consumer;
 mod copies;
 mod cursor;
@@ -1083,6 +1052,7 @@ pub(super) use reuse::{Check as ReuseCheck, Recent};
 )]
 mod proven;
 mod slot;
+mod spans;
 mod state;
 mod subscriber;
 mod upstream;
@@ -1134,6 +1104,7 @@ pub(super) use producer::{DemandState, TrackWeak};
 pub(crate) use producer::{EdgesBench, JoinBench, RankedBench};
 pub(super) use slot::{BORN_OVERHEAD, CACHE_OVERHEAD, RUN_OVERHEAD};
 use slot::{Lent, Slot, reached};
+pub(super) use spans::Spans;
 pub use subscriber::{Control, Refreshing, Request, Subscriber};
 use subscriber::{Inner, Logical, Reported, Ticket, skips};
 pub(super) use subscriber::{Reserved, SkipsSeen, Taking, Unread};

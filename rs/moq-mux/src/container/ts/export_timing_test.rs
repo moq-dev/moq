@@ -273,7 +273,15 @@ impl Live {
 				self.send_audio();
 			} else {
 				let tick = self.tick;
-				let keyframe = tick.is_multiple_of(GOP);
+				// After a backwards clock step, the next keyframe can still overlap this
+				// group's frames. Keep it in the open group as the media producer does.
+				let keyframe = tick.is_multiple_of(GOP) && {
+					let at = self.video_frame(tick).timestamp;
+					self.group
+						.as_mut()
+						.and_then(|group| group.writer().latest())
+						.is_none_or(|last| at > last)
+				};
 				if keyframe && let Some(group) = self.group.take() {
 					match std::mem::take(&mut self.stalling) {
 						true => self.stalled.push(group),

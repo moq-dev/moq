@@ -63,9 +63,8 @@
 use crate::util::SendCell;
 use std::collections::BTreeMap;
 use std::ops::Bound;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI8, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::{Poll, ready};
 use std::time::Duration;
 
@@ -1505,6 +1504,10 @@ pub(super) struct Track {
 	// lock.
 	admits: track::Admits,
 
+	// The spans the track's groups hold, which a group's frame writes and end check and raise
+	// without the track lock.
+	spans: Mutex<track::Spans>,
+
 	// Whether a fill handler can refly part of a live group, kept by the track's fills: what
 	// the cache sheds of one is then a performance choice, which it makes more freely.
 	refly: Arc<AtomicBool>,
@@ -1713,6 +1716,7 @@ impl Track {
 			declared: AtomicBool::new(false),
 			readers: Readers::default(),
 			admits: track::Admits::default(),
+			spans: Mutex::default(),
 			refly: Arc::default(),
 		})
 	}
@@ -1728,6 +1732,16 @@ impl Track {
 	/// What the track's cursors admit.
 	pub(super) fn admits(&self) -> &track::Admits {
 		&self.admits
+	}
+
+	/// The spans the track's groups hold, locked: after the track lock, before any group's.
+	pub(super) fn spans(&self) -> MutexGuard<'_, track::Spans> {
+		self.spans.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
+	#[cfg(test)]
+	pub(super) fn spans_locked(&self) -> bool {
+		self.spans.try_lock().is_err()
 	}
 
 	/// The flag the track's fills keep [`Self::reflyable`] in.

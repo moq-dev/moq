@@ -183,11 +183,6 @@ impl Slot {
 		}
 	}
 
-	/// The checked start of whichever copy began at frame 0.
-	pub(super) fn bound(&self) -> Option<Timestamp> {
-		self.copies().find_map(group::Handle::bound)
-	}
-
 	/// Abort every copy this slot holds.
 	pub(super) fn abort(&self, abort: impl Into<group::Abort>) {
 		let abort = abort.into();
