@@ -1517,12 +1517,9 @@ impl<R: Route> Conn<R> {
 
 			builder.finish_and_track(now, self, sent_frames, buf);
 
-			self.qlog.emit_recovery_metrics(
-				self.paths[path].pto_count,
-				&mut self.paths[path].data,
-				now,
-				self.orig_rem_cid,
-			);
+			let p = &mut self.paths[path];
+			self.qlog
+				.emit_recovery_metrics(p.pto_count, &mut p.data, now, self.orig_rem_cid);
 		}
 
 		// Exhausting the packet spaces also catches a partial poll that drains the source.
@@ -1545,12 +1542,12 @@ impl<R: Route> Conn<R> {
 		// A full window outranks the pacer: the pacer only matters once the window opens. The
 		// check charged a packet still being built a whole segment, so the window is full only if
 		// the finished packets left no room for another.
-		let limit = match (cwnd_blocked && self.paths[path].data.window_full(), pacing_until) {
+		let limit = match (cwnd_blocked && data.window_full(), pacing_until) {
 			(true, _) => Some(CongestionLimit::Window),
 			(false, Some(until)) => Some(CongestionLimit::Pacing { until }),
 			(false, None) => None,
 		};
-		self.paths[path].congestion_wait = limit.map(|limit| (now, limit));
+		p.congestion_wait = limit.map(|limit| (now, limit));
 
 		// Send MTU probe if necessary. Only probe validated paths: probes bypass the
 		// anti-amplification check above, and until a migrated path is validated, its budget is
@@ -1561,11 +1558,11 @@ impl<R: Route> Conn<R> {
 		if DATA
 			&& buf.is_empty()
 			&& self.state.is_established()
-			&& self.paths[path].data.validated
-			&& self.paths[path].data.challenge.is_none()
+			&& p.data.validated
+			&& p.data.challenge.is_none()
 			&& !send_blocked
 			&& !rate_blocked
-			&& let Some(probe_size) = self.paths[path].data.mtud.poll_transmit(now)
+			&& let Some(probe_size) = p.data.mtud.poll_transmit(now)
 			&& self.mtu_probe_cleared(now, path, probe_size)
 		{
 			let space_id = SpaceId::Data;
@@ -1591,9 +1588,9 @@ impl<R: Route> Conn<R> {
 				..Default::default()
 			};
 			builder.finish_and_track(now, self, Some(sent_frames), buf);
-			self.paths[path].data.mtud.on_probe_sent(pn, probe_size);
-
-			self.paths[path].stats.sent_plpmtud_probes += 1;
+			let p = &mut self.paths[path];
+			p.data.mtud.on_probe_sent(pn, probe_size);
+			p.stats.sent_plpmtud_probes += 1;
 			num_datagrams = 1;
 
 			trace!(?probe_size, "writing MTUD probe");
