@@ -1,4 +1,5 @@
 mod clean_end;
+mod wire;
 use std::time::Duration;
 
 /// The next route and whether it is active.

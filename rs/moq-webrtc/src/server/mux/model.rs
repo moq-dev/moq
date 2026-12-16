@@ -323,7 +323,7 @@ impl Machine for State {
 					let delivered = target.sender.try_send(Packet::new(data.clone(), src)).is_ok();
 					if delivered {
 						let gate = self.gate.as_mut().unwrap();
-						gate.driver.receive(&data, src);
+						gate.driver.receive(&StunMessage::parse(&data).unwrap(), src);
 						if matches!(reply, Reply::Success) && gate.sent == Some((n, port)) {
 							gate.proved.get_or_insert(port);
 						}

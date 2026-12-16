@@ -196,7 +196,8 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 
 	let answer = rtc.sdp_api().accept_offer(offer).map_err(Error::rtc)?;
 	let resource_id = sdp::new_resource_id();
-	let socket = crate::ice::Socket::new(mux.socket(), mux.candidates().to_vec(), inbound)?;
+	let socket =
+		crate::ice::Socket::new(mux.socket(), mux.candidates().to_vec(), inbound)?.with_stats(subscriber.stats());
 	let mut session = session::Session::egress(rtc, socket, source, raw_packets)?;
 	if let Some(limit) = rate {
 		session.pace(limit);

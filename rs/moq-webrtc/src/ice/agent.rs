@@ -1,7 +1,6 @@
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
@@ -9,9 +8,8 @@ use kio::clock::Instant;
 use str0m::ice::{StunMessage, TransId};
 use str0m::net::{Protocol, Receive};
 use str0m::{Event, IceConnectionState, Input, Output, Rtc};
-use tokio::net::UdpSocket;
 
-use super::{Inbound, Packet, Socket};
+use super::{Packet, Socket};
 
 /// Backstop deadline for reaching a connected ICE state, covering the one case
 /// str0m's agent deliberately never times out: a peer that provides no remote
@@ -21,11 +19,10 @@ use super::{Inbound, Packet, Socket};
 /// one. Set above str0m's own exhaustion so a slow but real peer is not clipped.
 const ESTABLISH_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How many of its latest binding requests an establishing agent remembers the
+/// How many of its latest binding requests an agent remembers the
 /// destination of, and how many addresses that answered one. str0m paces a new check
 /// every 50 ms, so this spans the last few seconds of checks and their retransmits; an
-/// answer to an older one only fails to confirm, and the address then waits for its
-/// holder to end.
+/// older answer cannot be attributed or confirm an address.
 const CHECKS: usize = 64;
 
 /// Why an [`Agent`] stopped.
@@ -68,7 +65,7 @@ enum Phase {
 	/// ICE has yet to connect; the [`ESTABLISH_TIMEOUT`] runs from `started`.
 	Establishing {
 		started: Instant,
-		checks: Option<Checks>,
+		answered: Option<Vec<SocketAddr>>,
 		closing: bool,
 	},
 	Connected {
@@ -80,21 +77,12 @@ enum Phase {
 
 /// Drives one [`Rtc`] over a UDP socket until the connection ends.
 pub struct Agent {
-	policy: moq_net::DialPolicy,
 	pub(crate) egress: Option<Box<crate::rate::Egress>>,
 	rtc: Rtc,
 	raw_packets: bool,
-	/// Send side, possibly shared by several agents (a demuxed server socket).
-	socket: Arc<UdpSocket>,
-	/// Whether `socket` is AF_INET6, which needs IPv4 destinations mapped.
+	socket: Socket,
+	/// Whether the UDP socket needs IPv4 destinations mapped.
 	socket_v6: bool,
-	/// The host candidates advertised to the peer. Each inbound datagram is tagged
-	/// with the reached IP when advertised, else a family match behind NAT.
-	/// str0m drops a STUN request
-	/// whose destination is not a local candidate, and a wildcard bind is not one.
-	/// Never empty.
-	locals: Vec<SocketAddr>,
-	inbound: Inbound,
 	driver: Driver<Event>,
 }
 
@@ -105,6 +93,8 @@ pub(crate) struct Driver<E, const N: usize = CHECKS> {
 	timeout: Instant,
 	/// Datagrams the socket refused for lack of buffer space, sent first next time.
 	outbox: VecDeque<Outgoing>,
+	/// Consent checks still need attribution after ICE connects.
+	recent: VecDeque<(TransId, SocketAddr)>,
 	phase: Phase,
 }
 
@@ -127,9 +117,10 @@ impl<E, const N: usize> Driver<E, N> {
 			events: VecDeque::new(),
 			timeout: now,
 			outbox: VecDeque::new(),
+			recent: VecDeque::new(),
 			phase: Phase::Establishing {
 				started: now,
-				checks: shared.then(Checks::default),
+				answered: shared.then(Vec::new),
 				closing: false,
 			},
 		}
@@ -209,31 +200,31 @@ impl<E, const N: usize> Driver<E, N> {
 	fn sent(&mut self, data: &[u8], dst: SocketAddr, result: std::io::Result<()>) {
 		if let Err(err) = result {
 			tracing::warn!(%err, %dst, "send failed");
-		} else if let Phase::Establishing {
-			checks: Some(checks), ..
-		} = &mut self.phase
-			&& let Some(check) = stun(data).filter(|m| m.is_binding_request())
-		{
-			if checks.recent.len() == N {
-				checks.recent.pop_front();
+		} else if let Some(check) = stun(data).filter(|m| m.is_binding_request()) {
+			if self.recent.len() == N {
+				self.recent.pop_front();
 			}
-			checks.recent.push_back((check.trans_id(), canonical(dst)));
+			self.recent.push_back((check.trans_id(), canonical(dst)));
 		}
 	}
 
-	/// Whether the datagram newly answered a sent check, proving the path from `src`.
-	pub(crate) fn receive(&mut self, data: &[u8], src: SocketAddr) -> bool {
-		if let Phase::Establishing {
-			checks: Some(checks), ..
-		} = &mut self.phase
-			&& checks.answered.len() < N
-			&& !checks.answered.contains(&src)
-			&& answers_check(&checks.recent, data, src)
-		{
-			checks.answered.push(src);
-			return true;
+	/// A failed answer counts too, but only a successful one can prove a path.
+	pub(crate) fn receive(&mut self, answer: &StunMessage<'_>, src: SocketAddr) -> Answer {
+		if !answers_check(&self.recent, answer, src) {
+			return Answer::Unmatched;
 		}
-		false
+		if let Phase::Establishing {
+			answered: Some(answered),
+			..
+		} = &mut self.phase
+			&& answer.is_successful_binding_response()
+			&& answered.len() < N
+			&& !answered.contains(&src)
+		{
+			answered.push(src);
+			return Answer::Learn;
+		}
+		Answer::Matched
 	}
 
 	/// Only the first ICE connection can transfer claims, and only on proved paths.
@@ -241,9 +232,9 @@ impl<E, const N: usize> Driver<E, N> {
 		if state == IceConnectionState::Disconnected {
 			self.fail(Error::Rtc("ICE disconnected".into()));
 		} else if state.is_connected()
-			&& let Phase::Establishing { checks, closing, .. } = &mut self.phase
+			&& let Phase::Establishing { answered, closing, .. } = &mut self.phase
 		{
-			let answered = checks.take().map(|checks| checks.answered).unwrap_or_default();
+			let answered = answered.take().unwrap_or_default();
 			self.phase = Phase::Connected { closing: *closing };
 			return answered;
 		}
@@ -258,28 +249,6 @@ impl<E, const N: usize> Driver<E, N> {
 	}
 }
 
-pub(crate) fn try_send(
-	socket: &UdpSocket,
-	route: Option<&crate::server::Route>,
-	data: &[u8],
-	dst: SocketAddr,
-	src_ip: Option<IpAddr>,
-) -> std::io::Result<()> {
-	let Some(route) = route else {
-		return socket.try_send_to(data, dst).map(|_| ());
-	};
-	let transmit = kuic_sock::udp::Transmit {
-		destination: dst,
-		src_ip,
-		contents: data,
-		ecn: None,
-		segment_size: None,
-	};
-	socket.try_io(tokio::io::Interest::WRITABLE, || {
-		route.state.try_send(socket.into(), &transmit)
-	})
-}
-
 impl Agent {
 	/// Drive `rtc` over `socket`.
 	#[cfg(test)]
@@ -288,24 +257,15 @@ impl Agent {
 	}
 
 	pub fn with_raw_packets(rtc: Rtc, socket: Socket, raw_packets: bool) -> std::io::Result<Self> {
-		let Socket {
-			policy,
-			udp: socket,
-			locals,
-			inbound,
-		} = socket;
-		let socket_v6 = socket.local_addr()?.is_ipv6();
+		let socket_v6 = socket.sender.udp.local_addr()?.is_ipv6();
 		let now = Instant::now();
 		let mut agent = Self {
-			policy,
 			egress: None,
 			raw_packets,
 			rtc,
+			driver: Driver::new(now, socket.sender.route.is_some()),
 			socket,
 			socket_v6,
-			locals,
-			driver: Driver::new(now, inbound.route.is_some()),
-			inbound,
 		};
 		// str0m's ICE has no clock, and asks for no timeout, until its first one. Without
 		// it a side that hears no checks, such as one facing an ICE-lite peer, would never
@@ -380,8 +340,8 @@ impl Agent {
 				Action::Event(event) => return Ok(Some(event)),
 				Action::Failed(err) => return Err(err),
 				Action::Send((data, dst, ip)) => {
-					let result = match self.socket.writable().await {
-						Ok(()) => poll_send(&self.socket, &self.inbound, data, *dst, *ip),
+					let result = match self.socket.sender.udp.writable().await {
+						Ok(()) => poll_send(&self.socket.sender, data, *dst, *ip),
 						Err(err) => Poll::Ready(Err(err)),
 					};
 					if let Poll::Ready(result) = result {
@@ -399,12 +359,12 @@ impl Agent {
 				Action::Timeout => {}
 				Action::Wait(deadline) => tokio::select! {
 					result = async {
-						self.egress.as_mut().expect("paced viewer").flush(&self.socket, self.inbound.route.as_ref()).await
+						self.egress.as_mut().expect("paced viewer").flush(&self.socket.sender).await
 					}, if self.egress.is_some() => {
 						result.map_err(Error::rtc)?;
 						return Ok(None);
 					}
-					packet = self.inbound.packets.recv() => {
+					packet = self.socket.packets.recv() => {
 						let Some(packet) = packet else {
 							// Every sender dropped: nothing more will arrive.
 							self.driver.fail(Error::Rtc("media socket closed".into()));
@@ -439,7 +399,8 @@ impl Agent {
 				}
 				Output::Transmit(mut transmit) => {
 					let ip = self
-						.inbound
+						.socket
+						.sender
 						.route
 						.as_ref()
 						.and_then(|route| route.source(transmit.destination, transmit.source));
@@ -449,7 +410,7 @@ impl Agent {
 						&& matches!(transmit.contents.first(), Some(128..=191))
 					{
 						transmit.destination = to_family(transmit.destination, self.socket_v6);
-						match egress.transmit(&mut self.rtc, &self.socket, self.inbound.route.as_ref(), ip, transmit) {
+						match egress.transmit(&mut self.rtc, &self.socket.sender, ip, transmit) {
 							Ok(Some(control)) => self.send(&control.contents, control.destination, ip),
 							Ok(None) => {}
 							Err(err) => return self.driver.fail(Error::Rtc(err)),
@@ -462,7 +423,7 @@ impl Agent {
 					if let str0m::Event::IceConnectionStateChange(state) = &event {
 						tracing::debug!(?state, "ice state");
 						let confirmed = self.driver.ice(*state);
-						if let Some(route) = &self.inbound.route {
+						if let Some(route) = &self.socket.sender.route {
 							for addr in confirmed {
 								route.confirm(addr);
 							}
@@ -480,11 +441,11 @@ impl Agent {
 	/// Send without waiting, keeping the datagram for later when the socket is full.
 	fn send(&mut self, data: &[u8], dst: SocketAddr, ip: Option<IpAddr>) {
 		// Check before either sending or enqueueing. The policy never changes.
-		if !self.policy.allows(dst.ip()) {
+		if !self.socket.policy.allows(dst.ip()) {
 			return;
 		}
 		let dst = to_family(dst, self.socket_v6);
-		let result = poll_send(&self.socket, &self.inbound, data, dst, ip);
+		let result = poll_send(&self.socket.sender, data, dst, ip);
 		self.driver.transmit(data, dst, ip, result);
 	}
 
@@ -497,7 +458,7 @@ impl Agent {
 		} = packet;
 		let data = data.as_slice();
 		// ICE can learn peer-reflexive candidates from incoming connectivity checks.
-		if !self.policy.allows(src.ip()) {
+		if !self.socket.policy.allows(src.ip()) {
 			return;
 		}
 		// On a reused address the previous session can still send an encrypted
@@ -508,11 +469,12 @@ impl Agent {
 		}
 		let reached = dst_ip.map(|ip| ip.to_canonical());
 		let local = self
+			.socket
 			.locals
 			.iter()
 			.copied()
 			.find(|addr| Some(addr.ip()) == reached)
-			.unwrap_or_else(|| pick_local(&self.locals, src));
+			.unwrap_or_else(|| pick_local(&self.socket.locals, src));
 		// Anything can arrive on a public socket, so a datagram that is not STUN,
 		// DTLS, or RTP is noise, not a failure.
 		let Ok(receive) = Receive::new(Protocol::Udp, src, local, data) else {
@@ -521,10 +483,27 @@ impl Agent {
 		};
 		// Before str0m sees it, since the answer may be what connects ICE.
 		let mut learn = signed;
-		if self.driver.receive(data, src) {
-			learn = true;
+		let ours = match stun(data) {
+			Some(request) if request.is_binding_request() => self
+				.socket
+				.sender
+				.route
+				.as_ref()
+				.is_none_or(|route| route.named_by(&request)),
+			Some(answer) if super::binding_response(&answer) => match self.driver.receive(&answer, src) {
+				Answer::Unmatched => false,
+				Answer::Matched => true,
+				Answer::Learn => {
+					learn = true;
+					true
+				}
+			},
+			_ => true,
+		};
+		if ours {
+			self.socket.received(data.len());
 		}
-		if learn && let (Some(route), Some(ip)) = (&mut self.inbound.route, dst_ip) {
+		if learn && let (Some(route), Some(ip)) = (&mut self.socket.sender.route, dst_ip) {
 			route.learn(src, local, ip);
 		}
 		let result = self
@@ -537,32 +516,29 @@ impl Agent {
 }
 
 fn poll_send(
-	socket: &UdpSocket,
-	inbound: &Inbound,
+	socket: &super::Sender,
 	data: &[u8],
 	dst: SocketAddr,
 	src_ip: Option<IpAddr>,
 ) -> Poll<std::io::Result<()>> {
-	let result = try_send(socket, inbound.route.as_ref(), data, dst, src_ip);
+	let result = socket.try_send(data, dst, src_ip);
 	if result
 		.as_ref()
 		.is_err_and(|err| err.kind() == std::io::ErrorKind::WouldBlock)
 	{
-		Poll::Pending
-	} else {
-		Poll::Ready(result)
+		return Poll::Pending;
 	}
+	Poll::Ready(result)
 }
 
-/// Paths proved during ICE establishment on a shared socket.
-#[derive(Default)]
-#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq, Hash))]
-struct Checks {
-	recent: VecDeque<(TransId, SocketAddr)>,
-	answered: Vec<SocketAddr>,
+/// How to attribute a binding response and whether to remember its return path.
+pub(crate) enum Answer {
+	Unmatched,
+	Matched,
+	Learn,
 }
 
-/// Whether a datagram from `src` answers a check this agent sent to `src`, which proves
+/// Whether a binding response matches a check this agent sent to `src`, which proves
 /// the peer is there: only `src` saw that check's transaction ID. That is the check RFC 8445
 /// §7.2.5.2.1 asks for and str0m skips, pairing a response with its check by transaction
 /// ID alone, so a peer could answer its own check from a spoofed source.
@@ -571,12 +547,8 @@ struct Checks {
 /// source of whatever datagram connected it: once any pair is valid, str0m may report the
 /// connection while handling another datagram, such as a spoofed request after one switched
 /// its role to controlling.
-fn answers_check(checks: &VecDeque<(TransId, SocketAddr)>, data: &[u8], src: SocketAddr) -> bool {
-	let Some(message) = stun(data) else {
-		return false;
-	};
-	let id = message.trans_id();
-	message.is_successful_binding_response() && checks.iter().any(|check| *check == (id, src))
+fn answers_check(checks: &VecDeque<(TransId, SocketAddr)>, message: &StunMessage<'_>, src: SocketAddr) -> bool {
+	checks.contains(&(message.trans_id(), src))
 }
 
 /// Parse a datagram as STUN, which alone starts with 0..=3 (RFC 7983).

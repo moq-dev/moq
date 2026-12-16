@@ -4,6 +4,11 @@ use moq_net::bandwidth::{Cap, Rate};
 
 use super::*;
 
+async fn sender() -> Sender {
+	let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+	Sender::new(udp.into(), None)
+}
+
 #[test]
 fn dropped_groups_stay_dropped_until_the_next_boundary() {
 	let limit = Limit::new(Cap::new(Rate::from_kbps(8)));
@@ -79,11 +84,11 @@ fn depleted_video_credit_delays_audio_before_packetization() {
 
 #[tokio::test(start_paused = true)]
 async fn idle_viewer_earns_credit_after_unpause() {
-	let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+	let socket = sender().await;
 	let limit = Limit::new(Cap::new(Rate::ZERO));
 	let mut viewer = Egress::new(limit.clone(), Instant::now());
 	limit.set(Cap::new(Rate::from_kbps(8)));
-	viewer.flush(&socket, None).await.unwrap();
+	viewer.flush(&socket).await.unwrap();
 	tokio::time::advance(Duration::from_secs(1)).await;
 	assert!(viewer.admit("v".into(), true, 1000, Instant::now()));
 }
@@ -114,8 +119,8 @@ async fn only_sent_frames_are_billed() {
 			.map(|(_, _, t)| t.bytes)
 			.sum::<u64>()
 	};
-	let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-	socket.writable().await.unwrap();
+	let socket = sender().await;
+	socket.udp.writable().await.unwrap();
 	let now = Instant::now();
 	let limit = Limit::new(Cap::new(Rate::from_kbps(8)));
 	let mut viewer = Egress::new(limit.clone(), now);
@@ -126,7 +131,7 @@ async fn only_sent_frames_are_billed() {
 		charge: None,
 		bytes: 1,
 	};
-	let local = socket.local_addr().unwrap();
+	let local = socket.udp.local_addr().unwrap();
 
 	// Credit was available at packetization, but expiry or a pause won before UDP.
 	for pause in [false, true] {
@@ -145,7 +150,7 @@ async fn only_sent_frames_are_billed() {
 		} else {
 			tokio::time::advance(Duration::from_millis(100)).await;
 		}
-		viewer.flush(&socket, None).await.unwrap();
+		viewer.flush(&socket).await.unwrap();
 		assert!(!viewer.pending());
 		assert_eq!(billed(), 0);
 	}
@@ -158,11 +163,11 @@ async fn only_sent_frames_are_billed() {
 		}
 		viewer.packetized(Group::Video { start: true }, Some((bill.clone(), 1)));
 		while viewer.pending() {
-			viewer.flush(&socket, None).await.unwrap();
+			viewer.flush(&socket).await.unwrap();
 		}
 		assert_eq!(billed(), u64::from(dst == local));
 	}
-	assert_eq!(socket.recv(&mut [0]).await.unwrap(), 1);
+	assert_eq!(socket.udp.recv(&mut [0]).await.unwrap(), 1);
 }
 
 #[test]
@@ -195,14 +200,14 @@ fn paused_audio_is_skipped_before_packetization() {
 
 #[tokio::test(start_paused = true)]
 async fn underfunded_audio_expires_and_stale_writes_are_skipped() {
-	let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+	let socket = sender().await;
 	let now = Instant::now();
 	let limit = Limit::new(Cap::new(Rate::from_kbps(8)));
 	let mut viewer = Egress::new(limit.clone(), now);
 	viewer.meter.charge(1000, now).unwrap();
 	let expires = now.saturating_add(Duration::from_millis(100));
 	viewer.offer_audio(audio(now, 200), now);
-	viewer.flush(&socket, None).await.unwrap();
+	viewer.flush(&socket).await.unwrap();
 	assert_eq!(Instant::now(), expires);
 	assert!(!viewer.pending());
 	assert_eq!(viewer.meter.pacer().unwrap().available(expires), 100);
@@ -223,11 +228,11 @@ fn rtp_padding_and_repair_headers_are_not_media() {
 
 #[tokio::test(start_paused = true)]
 async fn oversized_opus_preempts_without_starving_video() {
-	let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-	socket.writable().await.unwrap();
+	let socket = sender().await;
+	socket.udp.writable().await.unwrap();
 	let packet = |bytes| Packet {
 		data: vec![1; bytes],
-		dst: socket.local_addr().unwrap(),
+		dst: socket.udp.local_addr().unwrap(),
 		ip: None,
 		charge: None,
 		bytes: bytes as u64,
@@ -242,22 +247,22 @@ async fn oversized_opus_preempts_without_starving_video() {
 		let now = Instant::now();
 		viewer.offer_audio(audio(now, 160), now);
 		assert!(viewer.take_ready_audio(now).is_none());
-		viewer.flush(&socket, None).await.unwrap();
+		viewer.flush(&socket).await.unwrap();
 		let request = viewer.take_ready_audio(Instant::now()).unwrap();
 		let AudioLane::Queued { packets, .. } = &mut viewer.audio else {
 			unreachable!()
 		};
 		packets.push_back(packet(160));
 		viewer.packetized(request.group, None);
-		viewer.flush(&socket, None).await.unwrap();
+		viewer.flush(&socket).await.unwrap();
 		assert!(viewer.audio_idle());
 		// Start or resume earning the video excess between Opus arrivals.
 		assert!(viewer.ready_at(1100, Instant::now()).unwrap() > at(ms));
 	}
 	// 1,580 bytes less the 128-byte burst at 32 bytes/ms takes 45.375 ms.
-	viewer.flush(&socket, None).await.unwrap();
+	viewer.flush(&socket).await.unwrap();
 	assert!(Instant::now() >= start.saturating_add(Duration::from_micros(45_375)));
 	assert!(Instant::now() < at(60));
-	viewer.flush(&socket, None).await.unwrap();
+	viewer.flush(&socket).await.unwrap();
 	assert!(!viewer.pending());
 }

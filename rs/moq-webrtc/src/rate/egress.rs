@@ -11,10 +11,10 @@ use str0m::media::Mid;
 use str0m::net::Transmit;
 use str0m::rtp::RawPacket;
 use str0m::{Event, Output, Rtc};
-use tokio::net::UdpSocket;
 
 use super::Meter;
 use crate::egress::{Group, WriteRequest};
+use crate::ice::Sender;
 
 struct Packet {
 	data: Vec<u8>,
@@ -186,8 +186,7 @@ impl Egress {
 	pub fn transmit(
 		&mut self,
 		rtc: &mut Rtc,
-		socket: &UdpSocket,
-		route: Option<&crate::server::Route>,
+		socket: &Sender,
 		ip: Option<IpAddr>,
 		tx: Transmit,
 	) -> Result<Option<Transmit>, String> {
@@ -215,7 +214,7 @@ impl Egress {
 				let bytes = payload_size(&plain[prefix.len()..], header.has_padding, resend)?;
 				if resend {
 					self.repair(bytes, Instant::now(), || {
-						crate::ice::try_send(socket, route, &tx.contents, tx.destination, ip)
+						socket.try_send(&tx.contents, tx.destination, ip)
 					});
 				} else {
 					let queue = if params.spec().codec.is_audio() {
@@ -262,7 +261,7 @@ impl Egress {
 
 	/// Cancel safe. Return to the session after each packet so it can poll audio
 	/// before spending the next packet's credit on video.
-	pub async fn flush(&mut self, socket: &UdpSocket, route: Option<&crate::server::Route>) -> std::io::Result<()> {
+	pub async fn flush(&mut self, socket: &Sender) -> std::io::Result<()> {
 		if !self.pending() {
 			let cap = self.limit.changed().await;
 			self.meter.set(cap, Instant::now());
@@ -292,12 +291,12 @@ impl Egress {
 			AudioLane::Waiting(_) => return Ok(()),
 		};
 		let packet = queue.front().expect("checked the active head");
-		let sent = crate::ice::try_send(socket, route, &packet.data, packet.dst, packet.ip);
+		let sent = socket.try_send(&packet.data, packet.dst, packet.ip);
 		if matches!(&sent, Err(err) if err.kind() == std::io::ErrorKind::WouldBlock) {
 			tokio::select! {
 				_ = self.limit.changed() => {},
 				_ = wait_until(expires) => {},
-				ready = socket.writable() => ready?,
+				ready = socket.udp.writable() => ready?,
 			}
 			self.update(Instant::now());
 			return Ok(());

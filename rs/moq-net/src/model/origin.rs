@@ -2754,9 +2754,8 @@ impl Producer {
 		self
 	}
 
-	/// The ingress stats context this handle was tagged with.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn stats(&self) -> &stats::Session {
+	/// The ingress context set by [`Self::with_stats`], for registering a gateway's wire counters.
+	pub fn stats(&self) -> &stats::Session {
 		&self.stats
 	}
 
@@ -9883,9 +9882,8 @@ impl Consumer {
 		self.hidden.include
 	}
 
-	/// The egress stats context this handle was tagged with.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn stats(&self) -> &stats::Session {
+	/// The egress context set by [`Self::with_stats`], for registering a gateway's wire counters.
+	pub fn stats(&self) -> &stats::Session {
 		&self.stats
 	}
 

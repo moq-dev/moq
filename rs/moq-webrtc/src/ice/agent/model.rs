@@ -18,33 +18,22 @@ fn only_sent_checks_are_recorded() {
 	driver.transmit(request, dst, None, Poll::Pending);
 	driver.complete_send(Err(std::io::ErrorKind::Other.into()));
 	driver.transmit(request, dst, None, Poll::Pending);
-	let Phase::Establishing {
-		checks: Some(checks), ..
-	} = &driver.phase
-	else {
-		unreachable!()
-	};
-	assert!(checks.recent.is_empty(), "a failed or pending send was recorded");
+	assert!(driver.recent.is_empty(), "a failed or pending send was recorded");
 	driver.complete_send(Ok(()));
 	let mut reply = [0; 256];
 	let len = StunMessage::binding_reply(id, DST)
 		.to_bytes(Some(b"pwd"), &mut reply, |k, p| hmac.sha1_hmac(k, p))
 		.unwrap();
-	driver.receive(&reply[..len], DST);
+	let answer = stun(&reply[..len]).unwrap();
+	driver.receive(&answer, DST);
 	for port in 1..=CHECKS as u16 + 1 {
 		let src = SocketAddr::new(DST.ip(), port);
 		driver.transmit(request, src, None, Poll::Ready(Ok(())));
-		driver.receive(&reply[..len], src);
-		driver.receive(&reply[..len], src);
+		driver.receive(&answer, src);
+		driver.receive(&answer, src);
 	}
-	let Phase::Establishing {
-		checks: Some(checks), ..
-	} = &driver.phase
-	else {
-		unreachable!()
-	};
-	assert_eq!(checks.recent.len(), CHECKS);
-	assert_eq!(checks.recent[0].1.port(), 2);
+	assert_eq!(driver.recent.len(), CHECKS);
+	assert_eq!(driver.recent[0].1.port(), 2);
 	let confirmed = driver.ice(IceConnectionState::Connected);
 	assert_eq!(confirmed.len(), CHECKS);
 	assert_eq!(confirmed[0], DST);

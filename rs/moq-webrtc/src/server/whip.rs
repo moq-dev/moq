@@ -211,7 +211,8 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	let identity = route.identity();
 
 	let resource_id = sdp::new_resource_id();
-	let socket = crate::ice::Socket::new(mux.socket(), mux.candidates().to_vec(), inbound)?;
+	let socket =
+		crate::ice::Socket::new(mux.socket(), mux.candidates().to_vec(), inbound)?.with_stats(publisher.stats());
 	let mut session = session::Session::ingest(rtc, socket, sink, raw_packets)?;
 	let mut cap = None;
 	if let Some(mut rate) = rate {

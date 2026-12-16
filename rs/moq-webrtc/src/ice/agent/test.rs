@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use tokio::net::UdpSocket;
+
 use super::*;
 
 #[test]
@@ -26,7 +29,7 @@ fn unpolled(policy: moq_net::DialPolicy) -> Agent {
 #[tokio::test]
 async fn outbox_is_bounded() {
 	let mut agent = unpolled(Default::default());
-	let dst = agent.locals[0];
+	let dst = agent.socket.locals()[0];
 	for _ in 0..crate::ice::INBOX + 10 {
 		agent.send(&[1; 100], dst, None);
 	}
@@ -64,7 +67,7 @@ async fn a_handshake_giving_up_before_ice_connects_is_a_timeout() {
 	agent.driver.phase = Phase::Establishing {
 		started: held,
 		closing: false,
-		checks: None,
+		answered: None,
 	};
 
 	let err = loop {
@@ -232,6 +235,113 @@ fn mapped_addresses_round_trip() {
 	assert_eq!(to_family(v4, false), v4);
 }
 
+/// The mux fans out answers during a re-offer, even for the connected holder's
+/// consent checks. Only the agent that sent the check counts the reply.
+#[tokio::test]
+async fn a_shared_answer_counts_once() {
+	use moq_net::stats;
+
+	let server = crate::Server::bind("127.0.0.1:0".parse().unwrap(), Default::default())
+		.await
+		.unwrap();
+	let mux = server.mux();
+	let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+	let addr = peer.local_addr().unwrap();
+	let registry = stats::Registry::new(stats::Config::new());
+	let register = |label: &'static str| {
+		let (creds, inbound, registration) = mux.register();
+		let stats = registry
+			.tier(stats::Tier::new(moq_net::Path::from_static(label)))
+			.session(stats::SessionInfo::new(moq_net::Path::empty()));
+		let socket = Socket::new(mux.socket(), mux.candidates().to_vec(), inbound)
+			.unwrap()
+			.with_stats(&stats);
+		let rtc = crate::session::rtc_config()
+			.set_local_ice_credentials(creds.clone())
+			.build(Instant::now().into_std());
+		(Agent::new(rtc, socket).unwrap(), creds, registration)
+	};
+	let (mut holder, first, _a) = register("a");
+	let (mut claimant, second, _b) = register("b");
+	let encode = |message: StunMessage<'_>, password: &str| {
+		let mut buf = vec![0; 1024];
+		let hmac = rind_str0m::default_provider().sha1_hmac_provider;
+		let len = message
+			.to_bytes(Some(password.as_bytes()), &mut buf, |key, parts| {
+				hmac.sha1_hmac(key, parts)
+			})
+			.unwrap();
+		buf.truncate(len);
+		buf
+	};
+	for (agent, creds) in [(&mut holder, &first), (&mut claimant, &second)] {
+		let name = format!("{}:peer", creds.ufrag);
+		let request = StunMessage::binding_request(&name, TransId::new(), true, 0, 1, false);
+		peer.send_to(&encode(request, &creds.pass), mux.local_addr())
+			.await
+			.unwrap();
+		agent.socket.packets.recv().await.unwrap();
+	}
+
+	// A probe with a stale ufrag falls through to the holder of this address.
+	let stray = StunMessage::binding_request("stale:peer", TransId::new(), true, 0, 1, false);
+	peer.send_to(&encode(stray, "pass"), mux.local_addr()).await.unwrap();
+	let packet = holder.socket.packets.recv().await.unwrap();
+	holder.receive(packet);
+
+	holder.driver.ice(IceConnectionState::Connected);
+	// A Binding Indication keeps the mapping alive without answering a check.
+	let indication = str0m::ice::StunMessageBuilder::new()
+		.binding()
+		.indication()
+		.build(TransId::new());
+	let keepalive = encode(indication, "pass");
+	peer.send_to(&keepalive, mux.local_addr()).await.unwrap();
+	let packet = holder.socket.packets.recv().await.unwrap();
+	holder.receive(packet);
+	assert_eq!(registry.snapshot().sessions()[0].1.wire_rx, keepalive.len() as u64);
+
+	let id = TransId::new();
+	let check = encode(
+		StunMessage::binding_request("peer:local", id, true, 0, 1, false),
+		"pass",
+	);
+	holder.socket.sender.udp.writable().await.unwrap();
+	holder.send(&check, addr, None);
+	let mut buf = [0; 1024];
+	let len = peer.recv(&mut buf).await.unwrap();
+	assert_eq!(len, check.len());
+	let answer = encode(StunMessage::binding_reply(id, mux.local_addr()), "pass");
+	peer.send_to(&answer, mux.local_addr()).await.unwrap();
+	for agent in [&mut holder, &mut claimant] {
+		let packet = agent.socket.packets.recv().await.unwrap();
+		assert_eq!(packet.data, answer);
+		agent.receive(packet);
+	}
+	drop((holder, claimant));
+	let rows = registry.snapshot().sessions();
+	assert_eq!(
+		(rows[0].1.wire_tx, rows[0].1.wire_rx),
+		(len as u64, (keepalive.len() + answer.len()) as u64)
+	);
+	assert_eq!((rows[1].1.wire_tx, rows[1].1.wire_rx), (0, 0));
+}
+
+impl Agent {
+	/// Once the sender stops, a marker from its socket fences every datagram
+	/// still in flight on loopback, including any control traffic after media.
+	pub(crate) async fn drain_loopback(&mut self, sender: &UdpSocket) {
+		sender.send_to(&[], self.socket.locals()[0]).await.unwrap();
+		loop {
+			let packet = self.socket.packets.recv().await.unwrap();
+			if packet.data.is_empty() {
+				return;
+			}
+			self.receive(packet);
+		}
+	}
+}
+
 #[tokio::test]
 async fn dial_policy_guards_immediate_and_queued_sends() {
 	let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -240,7 +350,7 @@ async fn dial_policy_guards_immediate_and_queued_sends() {
 	let mut agent = unpolled(moq_net::DialPolicy::public());
 	agent.send(&[1], dst, None);
 	assert!(agent.driver.outbox.is_empty());
-	agent.socket.writable().await.unwrap();
+	agent.socket.sender.udp.writable().await.unwrap();
 	agent.send(&[2], dst, None);
 	assert_eq!(
 		peer.recv_from(&mut [0]).unwrap_err().kind(),

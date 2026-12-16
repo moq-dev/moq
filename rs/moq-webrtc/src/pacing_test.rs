@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 use kio::clock::Instant;
@@ -11,13 +12,13 @@ use crate::{Server, ice, session, whip};
 
 async fn peer(
 	direction: Direction,
-	lose_second: bool,
+	before_loss: Option<Arc<AtomicU64>>,
 	mixed: bool,
 ) -> (ice::Agent, str0m::media::Mid, String, str0m::change::SdpPendingOffer) {
 	let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
 	let local = udp.local_addr().unwrap();
 	let mut inbound = ice::reader(udp.clone());
-	if lose_second {
+	if let Some(bytes) = before_loss {
 		// Hide exactly one primary from str0m. The next sequence number prompts a
 		// real encrypted NACK, and only an RTX response can complete the frame.
 		let (tx, rx) = tokio::sync::mpsc::channel(ice::INBOX);
@@ -25,6 +26,7 @@ async fn peer(
 		tokio::spawn(async move {
 			let mut seen = 0;
 			while let Some(packet) = network.recv().await {
+				bytes.fetch_add(packet.data.len() as u64, Relaxed);
 				if matches!(packet.data.as_slice(), [128..=191, pt, ..] if !(64..96).contains(&(pt & 127))) {
 					seen += 1;
 					if seen == 2 {
@@ -88,7 +90,7 @@ async fn send_unfinished_packet(capped: bool) {
 		.await
 		.unwrap();
 	let origin = moq_tokio::origin::spawn();
-	let (mut peer, mid, offer, pending) = peer(Direction::SendOnly, false, false).await;
+	let (mut peer, mid, offer, pending) = peer(Direction::SendOnly, None, false).await;
 	let mut request = whip::Request::new(&origin, moq_net::Path::from_static("live"), &offer);
 	let cap = Cap::new(Rate::from_kbps(1));
 	request.rate = capped.then(|| Limit::new(cap));
@@ -172,7 +174,8 @@ async fn view_frame(capped: bool, lose_second: bool, burst: Duration) {
 		payload: payload.clone().into(),
 	})
 	.unwrap();
-	let (mut peer, _, offer, pending) = peer(Direction::RecvOnly, lose_second, mixed).await;
+	let before_loss = lose_second.then(|| Arc::new(AtomicU64::default()));
+	let (mut peer, _, offer, pending) = peer(Direction::RecvOnly, before_loss.clone(), mixed).await;
 	let registry = moq_net::stats::Registry::new(moq_net::stats::Config::new());
 	let stats = registry
 		.tier(Default::default())
@@ -255,4 +258,10 @@ async fn view_frame(capped: bool, lose_second: bool, burst: Duration) {
 	.await
 	.expect("oversized frame stalled");
 	session.abort();
+	if let Some(bytes) = before_loss {
+		// Both the lost primary and its repair crossed the sender's socket.
+		assert!(session.await.unwrap_err().is_cancelled());
+		peer.drain_loopback(&server.mux().socket()).await;
+		assert_eq!(registry.snapshot().sessions()[0].1.wire_tx, bytes.load(Relaxed));
+	}
 }
