@@ -479,6 +479,8 @@ struct Claim {
 	/// The first segment this identity will not list: the one after its open segment, else the
 	/// one after the newest it listed. Final once a retired identity's window closes.
 	next: u64,
+	/// The last listed end, including media credited past a grid line before a resize.
+	covered: Option<moq_net::Timestamp>,
 	/// Set by [`Rendition::retire`]: only the groups it had already read are listed.
 	retired: bool,
 	/// A segment waits on a later one to start before it is listed.
@@ -745,6 +747,7 @@ impl kio::Task for Idle {
 			rendition.live.cut();
 		} else {
 			rendition.live.clear();
+			claim.covered = None;
 			rendition.previous.lock().expect("previous lock poisoned").take();
 		}
 		Poll::Ready(())
@@ -1411,12 +1414,12 @@ impl Rendition {
 	/// Snapshot the media playlist from the current window, labeled `generation`.
 	fn snapshot_as(&self, generation: Option<Arc<str>>) -> Result<(Snapshot, Sources)> {
 		self.media.sync(&self.live);
-		let window = self.live.window();
+		let mut window = self.live.window();
 		if let Some(err) = self.failure(&window) {
 			return Err(err);
 		}
 		let finished = window.ended;
-		let inherited = self.inherited(&window.segments);
+		let inherited = self.playlist_rows(&mut window.segments);
 		// Collect only after trimming, once per owner, before the snapshot loses row ownership.
 		let mut sources = Sources::default();
 		for rows in inherited.chunk_by(|a, b| Arc::ptr_eq(&a.0, &b.0)) {
@@ -1511,6 +1514,23 @@ impl Rendition {
 			Err(_) => Poll::Ready(()),
 			Ok(()) => Poll::Pending,
 		}
+	}
+
+	/// Apply the same live edge to init loading, source attribution and rendering.
+	fn playlist_rows(&self, own: &mut Vec<segments::Row>) -> Vec<(Arc<Rendition>, segments::Row)> {
+		let mut inherited = self.inherited(own);
+		// hls.js loads the last entry even when it has no duration. Publish covered
+		// slots only with the media that follows, even across a track replacement.
+		let covered = |row: &segments::Row| row.stop && row.duration.is_zero();
+		while own.last().is_some_and(covered) {
+			own.pop();
+		}
+		if own.is_empty() {
+			while inherited.last().is_some_and(|(_, row)| covered(row)) {
+				inherited.pop();
+			}
+		}
+		inherited
 	}
 
 	/// The snapshot listing `inherited` (see [`inherited`](Self::inherited)), then `window`.
@@ -2277,8 +2297,8 @@ impl Playlist {
 					// Build the inits the listed segments map. An inline-codec init needs a keyframe
 					// group fetched first. Building it caches, so the player's follow-up GET of the
 					// init is free.
-					let own = rendition.live.window().segments;
-					let mut inherited = rendition.inherited(&own);
+					let mut own = rendition.live.window().segments;
+					let mut inherited = rendition.playlist_rows(&mut own);
 					inherited.dedup_by(|(a, _), (b, _)| Arc::ptr_eq(a, b));
 					let mapped = !own.is_empty() || inherited.is_empty();
 					// Loaded in reverse, popping the oldest first.
@@ -2662,6 +2682,7 @@ impl Follow {
 				rendition.live.clear();
 				*broken = true;
 				*whole = false;
+				claim.covered = None;
 				continue;
 			};
 			if segment < claim.start {
@@ -2688,7 +2709,7 @@ impl Follow {
 							media,
 							start,
 							end: at.place,
-							content: Some(at.media),
+							content: grid::ContentEnd::Inferred(at.media),
 							whole,
 						};
 						(slot, true)
@@ -2714,7 +2735,7 @@ impl Follow {
 				*whole = true;
 			}
 			claim.next = segment + 1;
-			let mut row = row(&rendition, slot, *broken);
+			let mut row = row(&rendition, slot, *broken, &mut claim.covered);
 			if last {
 				// Where it stopped reading is this edge's own, so the cut gets a URL of its own.
 				row.tag = segments::cut(&row.tag, row.groups.last(), row.end).into();
@@ -2786,20 +2807,19 @@ impl WatchMedia {
 						return Poll::Ready(Ok(()));
 					}
 					ready!(previous.live.poll_closed(waiter));
-					let (next, boundary) = {
+					let (next, boundary, covered) = {
 						let claim = previous.claim();
-						(claim.next, claim.boundary)
+						(claim.next, claim.boundary, claim.covered)
 					};
-					// Another track, or the same name in another broadcast, numbers its groups afresh.
-					let continues = self
-						.rendition
-						.upgrade()
-						.is_some_and(|rendition| rendition.continues(previous));
-					follow.after = boundary.filter(|_| continues);
+					// The playlist timeline continues even when a new track numbers its groups afresh.
 					if let Some(rendition) = self.rendition.upgrade() {
 						let mut claim = rendition.claim();
 						claim.start = claim.start.max(next);
 						claim.next = claim.next.max(next);
+						claim.covered = covered;
+						if rendition.continues(previous) {
+							follow.after = boundary;
+						}
 					}
 					self.step = Step::Bind;
 				}
@@ -3117,8 +3137,13 @@ fn first_frame(
 }
 
 /// The row listing `slot`, starting a new discontinuity when `broken`.
-fn row(rendition: &Rendition, slot: grid::Slot, broken: bool) -> segments::Row {
-	let (segment, groups, pts, media, end, content, stop) = match slot {
+fn row(
+	rendition: &Rendition,
+	slot: grid::Slot,
+	broken: bool,
+	covered: &mut Option<moq_net::Timestamp>,
+) -> segments::Row {
+	let (segment, groups, pts, media, end, content) = match slot {
 		// Listed as a gap rather than as a segment every request for would refuse.
 		grid::Slot::Media {
 			segment,
@@ -3133,7 +3158,7 @@ fn row(rendition: &Rendition, slot: grid::Slot, broken: bool) -> segments::Row {
 				?groups,
 				"a segment holds more groups than one request fetches; listing it as a gap"
 			);
-			(segment, Default::default(), start, start, end, None, true)
+			(segment, Default::default(), start, start, end, None)
 		}
 		// Timed from where its EXTINF starts, which a group resuming past its line puts at the line.
 		grid::Slot::Media {
@@ -3144,17 +3169,31 @@ fn row(rendition: &Rendition, slot: grid::Slot, broken: bool) -> segments::Row {
 			end,
 			content,
 			..
-		} => (segment, groups, start, media, end, content, false),
-		grid::Slot::Gap { segment, pts, end } => (segment, Default::default(), pts, pts, end, None, true),
+		} => (segment, groups, start, media, end, Some(content)),
+		grid::Slot::Gap { segment, pts, end } => (segment, Default::default(), pts, pts, end, None),
 		grid::Slot::Reset => unreachable!("a reset lists no row"),
 	};
+	// A GOP can cross a line before we know whether the next group will leave that
+	// slot empty. Credit the media now, then count only uncovered time in later slots.
+	// Otherwise hls.js extends EXTINF to the decoded end and counts the gap again.
+	let pts = covered.take().filter(|at| *at > pts).unwrap_or(pts);
 	let start = super::span(pts);
-	let end = super::span(end).max(start);
+	let mut end = if end < pts { pts } else { end };
+	if let Some(grid::ContentEnd::Declared(at)) = content
+		&& at > end
+		&& super::span(at) - super::span(end) > rendition.segment / grid::SLACK
+		&& super::span(at) - start <= Duration::from_secs(rendition.target_duration)
+	{
+		end = at;
+	}
+	*covered = Some(end);
+	let end = super::span(end);
 	let duration = end - start;
-	// RFC 8216 4.3.3.1 requires every EXTINF, rounded to the nearest second, to fit the target
-	// duration. A group overrunning the interval is listed anyway: refusing it loses content, and
-	// splitting or skipping it renumbers the segments after it (RFC 8216 6.2.2). It is listed at its
-	// first line, so its EXTINF understates its media and the gaps after it overstate theirs.
+	// A replacement track can repeat an entire slot already played on its predecessor.
+	// Keep the number, but never offer that media as a zero-duration fragment.
+	let content = content.filter(|_| !duration.is_zero());
+	let stop = content.is_none();
+	// A final group may exceed the target even without borrowing from a gap.
 	if !stop && duration.as_secs_f64().round() as u64 > rendition.target_duration {
 		rendition.overrun(segment, duration);
 	}
@@ -3162,16 +3201,16 @@ fn row(rendition: &Rendition, slot: grid::Slot, broken: bool) -> segments::Row {
 		index: segment,
 		segment,
 		tag: rendition.tag.clone(),
-		groups,
+		groups: if stop { Default::default() } else { groups },
 		duration,
 		pts,
-		media,
+		media: if stop { pts } else { media },
 		end,
 		discontinuity: rendition.fanout.stamp(&rendition.key(), broken, end),
 		stop,
 		// Listed once a later segment started or the track ended, so its groups are all complete.
 		complete: !stop,
-		content: content.map(super::span),
+		content: content.map(|end| super::span(end.timestamp())),
 	}
 }
 

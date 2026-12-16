@@ -4745,6 +4745,8 @@ mod tests {
 		assert_eq!(listed, [(1, Duration::from_millis(2_000))], "group 2 never started");
 	}
 
+	mod long_gop;
+
 	// A recording refuses a listed segment whose media is gone, but reports a grid slot the
 	// rendition holds nothing for (after an overrun) as a gap that keeps its number, so a recorder
 	// can tell it from rows it missed.

@@ -78,6 +78,8 @@ jobs:
             shell: .#rs
           - recipe: rs hls-conformance
             shell: .#rs
+          - recipe: test hls-player
+            shell: .#default
           - recipe: rs quic-stress
             shell: .#rs
           - recipe: rs audio-devices

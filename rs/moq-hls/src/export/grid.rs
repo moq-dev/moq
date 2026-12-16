@@ -27,10 +27,9 @@
 //! A segment starts at its first group's start, or at its line when that group starts after it, as
 //! a group resuming from a pause does, and a gap at its line; its `EXTINF` runs to the next
 //! segment's start. Every segment then starts after the line before its own and ends at or before
-//! the next, so every `EXTINF` fits twice the segment length, the target duration. A group
-//! overrunning the segment length is listed at its first line, so its `EXTINF` understates its
-//! media, and the gaps after it overstate theirs; the playlist timeline still meets the media again
-//! at the next segment.
+//! the next, so every `EXTINF` fits twice the segment length, the target duration. These are grid
+//! boundaries. When a declared long GOP fits the target, the rendition extends its listing into the
+//! following slots to account for the media they already contain, without renumbering them.
 
 use std::time::Duration;
 
@@ -48,7 +47,7 @@ pub(crate) const RULES: u32 = 4;
 
 /// How far past a line, as a fraction of the segment length, a group may start and still start that
 /// line's segment: a sixteenth, at least a frame at 24 fps on the shortest segment.
-const SLACK: u128 = 16;
+pub(super) const SLACK: u32 = 16;
 
 /// The segment length on a join interval of `interval`: the smallest whole multiple of it that is
 /// at least [`MIN_SEGMENT`]. It derives from the interval alone, so every edge agrees, and a line
@@ -121,6 +120,21 @@ impl Groups {
 	}
 }
 
+/// Only a declared stop proves how much of the next slot this segment covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContentEnd {
+	Declared(Timestamp),
+	Inferred(Timestamp),
+}
+
+impl ContentEnd {
+	pub(super) fn timestamp(self) -> Timestamp {
+		match self {
+			Self::Declared(at) | Self::Inferred(at) => at,
+		}
+	}
+}
+
 /// One segment the grid completed, oldest first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Slot {
@@ -141,10 +155,8 @@ pub(crate) enum Slot {
 		start: Timestamp,
 		/// Where its `EXTINF` ends: the next segment's start.
 		end: Timestamp,
-		/// Where its last group's content ends, when known: its GROUP_END, else a marker's or the
-		/// next group's first frame, the end its fragment times its last sample by. It matches the
-		/// fragment only when the caller declared that group's end before feeding its successor.
-		content: Option<Timestamp>,
+		/// The last group's GROUP_END or marker, else the bound for timing its last sample.
+		content: ContentEnd,
 		/// Whether every group of its slot is known: the grid placed a group in an earlier slot
 		/// first, or its first group starts at or before its line, so no earlier group shares it.
 		/// A segment whose first group starts after its line may follow earlier groups of the same
@@ -226,7 +238,7 @@ impl Grid {
 		let length = length.as_nanos().max(1);
 		Self {
 			length,
-			slack: length / SLACK,
+			slack: length / u128::from(SLACK),
 			pending: None,
 			open: None,
 			closed: None,
@@ -357,8 +369,7 @@ impl Grid {
 		if reached && let Some(open) = self.open.take() {
 			let segment = open.segment;
 			let end = self.line(segment + 1);
-			let content = open.stop;
-			out.push(self.media(open, end, content));
+			out.push(self.media(open, end, ContentEnd::Declared(at)));
 			self.closed = Some(segment);
 		}
 		out
@@ -415,7 +426,7 @@ impl Grid {
 				.flatten()
 				.find(|end| super::nanos(*end) > super::nanos(open.pts))
 				.unwrap_or(open.pts);
-			out.push(self.media(open, end, Some(end)));
+			out.push(self.media(open, end, ContentEnd::Inferred(end)));
 		}
 		out
 	}
@@ -430,7 +441,7 @@ impl Grid {
 	}
 
 	/// The completed segment `open`, its `EXTINF` ending at `end` and its content at `content`.
-	fn media(&self, open: Open, end: Timestamp, content: Option<Timestamp>) -> Slot {
+	fn media(&self, open: Open, end: Timestamp, content: ContentEnd) -> Slot {
 		Slot::Media {
 			segment: open.segment,
 			start: self.start(open.segment, open.pts),
@@ -457,7 +468,9 @@ impl Grid {
 			}
 			Some(open) if segment > open.segment => {
 				let previous = open.segment;
-				let content = Some(open.stop.unwrap_or(group.media));
+				let content = open
+					.stop
+					.map_or(ContentEnd::Inferred(group.media), ContentEnd::Declared);
 				let end = self.boundary(previous + 1, segment, group.pts);
 				out.push(self.media(open, end, content));
 				Some(previous)
@@ -906,24 +919,25 @@ mod test {
 		assert_eq!(grid.group(1, ms(100), ms(100)), [Slot::Reset]);
 	}
 
+	fn content(slots: Vec<Slot>) -> Vec<u128> {
+		slots
+			.into_iter()
+			.filter_map(|slot| match slot {
+				Slot::Media { content, .. } => Some(content.timestamp().as_millis().unwrap()),
+				_ => None,
+			})
+			.collect()
+	}
+
 	/// A group's GROUP_END is where its content stops, whatever completes its segment, also for a
 	/// group placed later by its successor.
 	#[test]
 	fn a_group_end_stops_its_content() {
-		let content = |slots: Vec<Slot>| -> Vec<Option<u64>> {
-			slots
-				.into_iter()
-				.filter_map(|slot| match slot {
-					Slot::Media { content, .. } => Some(content.map(|at| at.as_millis().unwrap() as u64)),
-					_ => None,
-				})
-				.collect()
-		};
 		let mut grid = Grid::new(Duration::from_secs(2), 256);
 		grid.group(0, ms(0), ms(0));
 		assert!(grid.end(ms(1500)).is_empty());
-		assert_eq!(content(grid.group(1, ms(4000), ms(4000))), [Some(1500)]);
-		assert_eq!(content(grid.finish(Some(ms(4500)), Some(ms(5000)))), [Some(5000)]);
+		assert_eq!(content(grid.group(1, ms(4000), ms(4000))), [1500]);
+		assert_eq!(content(grid.finish(Some(ms(4500)), Some(ms(5000)))), [5000]);
 
 		// Off the grid, it waits for its successor to place it, here past the line at 2 s, and
 		// keeps its end.
@@ -933,7 +947,7 @@ mod test {
 		grid.group(1, ms(500), ms(500));
 		assert!(grid.end(ms(1500)).is_empty());
 		assert!(grid.pending());
-		assert_eq!(content(grid.group(2, ms(4000), ms(4000))), [Some(500), Some(1500)]);
+		assert_eq!(content(grid.group(2, ms(4000), ms(4000))), [500, 1500]);
 	}
 
 	/// An edge seeing a segment's first group start after its line can't tell no earlier group
@@ -1048,27 +1062,18 @@ mod test {
 	/// running through the pause to the group that resumes.
 	#[test]
 	fn a_marker_stops_the_content() {
-		let content = |slots: Vec<Slot>| -> Vec<Option<u64>> {
-			slots
-				.into_iter()
-				.filter_map(|slot| match slot {
-					Slot::Media { content, .. } => Some(content.map(|at| at.as_millis().unwrap() as u64)),
-					_ => None,
-				})
-				.collect()
-		};
 		let mut grid = Grid::new(Duration::from_secs(2), 256);
 		grid.group(0, ms(0), ms(0));
 		grid.group(1, ms(1000), ms(1000));
 		assert!(content(grid.stop(ms(1500))).is_empty(), "the slot is still open");
-		assert_eq!(content(grid.group(2, ms(8000), ms(8000))), [Some(1500)]);
+		assert_eq!(content(grid.group(2, ms(8000), ms(8000))), [1500]);
 
 		// A GROUP_END before the marker stops the content first, as the fragment reads it.
 		let mut grid = Grid::new(Duration::from_secs(2), 256);
 		grid.group(0, ms(0), ms(0));
 		grid.end(ms(1200));
 		grid.stop(ms(1500));
-		assert_eq!(content(grid.group(1, ms(8000), ms(8000))), [Some(1200)]);
+		assert_eq!(content(grid.group(1, ms(8000), ms(8000))), [1200]);
 
 		// The track ending after a marker ends at the marker.
 		let mut grid = Grid::new(Duration::from_secs(2), 256);
@@ -1081,13 +1086,13 @@ mod test {
 		grid.group(0, ms(0), ms(0));
 		grid.stop(ms(300));
 		grid.group(1, ms(1000), ms(1000));
-		assert_eq!(content(grid.group(2, ms(2000), ms(2000))), [Some(2000)]);
+		assert_eq!(content(grid.group(2, ms(2000), ms(2000))), [2000]);
 
 		// A group placed at a start below its first frame ends the content before it at that frame,
 		// not at its start: the last sample keeps its whole duration.
 		let mut grid = Grid::new(Duration::from_secs(2), 256);
 		grid.group(0, ms(0), ms(100));
-		assert_eq!(content(grid.group(2000, ms(2000), ms(2100))), [Some(2100)]);
+		assert_eq!(content(grid.group(2000, ms(2000), ms(2100))), [2100]);
 	}
 
 	/// A group going back past the open slot resets the numbering.

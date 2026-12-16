@@ -159,10 +159,10 @@ pub(crate) struct Row {
 	pub groups: super::grid::Groups,
 	/// Presentation duration.
 	pub duration: Duration,
-	/// Where its `EXTINF` starts on the grid, which numbers and times the playlist.
+	/// Where its `EXTINF` starts, after any time covered by the preceding segment.
 	pub pts: moq_net::Timestamp,
 	/// Where its media starts: its first group's first sample, which its CMAF `tfdt` carries, and
-	/// so what its DASH `S@t` and wall-clock time name. Its line for a gap.
+	/// so what its DASH `S@t` and wall-clock time name. For a gap this is its adjusted start.
 	pub media: moq_net::Timestamp,
 	/// The segment's ending presentation timestamp (`pts + duration`), for window eviction.
 	pub end: Duration,
