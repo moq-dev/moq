@@ -327,14 +327,13 @@ export class Front<K> {
 
 	/** The best serving or shadowing claim of one pinned identity, regardless of the front. */
 	of(identity: Identity.Valid | undefined): Row<K> | undefined {
-		return this.#own(identity)[0];
+		return this.#own(identity);
 	}
 
 	// Within one identity, specificity comes first, then epoch within that tier.
 	// Only the winner competes with the other identities, irrespective of epoch.
-	#own(identity: Identity.Valid | undefined): [Row<K> | undefined, number] {
+	#own(identity: Identity.Valid | undefined): Row<K> | undefined {
 		let best: Row<K> | undefined;
-		let copies = 0;
 		for (const at of this.#prefixes) {
 			const ranking = this.#filed.get(at);
 			if (!ranking) continue;
@@ -342,15 +341,25 @@ export class Front<K> {
 				const row = at === this.path ? filing : rank(this.path, filing.key, filing);
 				if (!best || compareOwn(row, best) < 0) best = row;
 			}
-			copies += ranking.count(identity);
 		}
-		return [best, copies];
+		return best;
+	}
+
+	/** Whether more than one copy of one identity is filed along this path. */
+	#copied(identity: Identity.Valid | undefined): boolean {
+		let copies = 0;
+		for (const at of this.#prefixes) {
+			copies += this.#filed.get(at)?.count(identity) ?? 0;
+			if (copies > 1) return true;
+		}
+		return false;
 	}
 
 	#insert(identity: Identity.Valid | undefined): void {
-		const [best, copies] = this.#own(identity);
+		const best = this.#own(identity);
 		if (!best) return;
-		if (best.only && copies > 1) {
+		// Only a winner limited to exact paths can leave a copy that serves the path behind it.
+		if (best.only && this.#copied(identity)) {
 			this.#limited.add(identity);
 			if (!admitted(best, this.path)) this.#hiding.add(identity);
 		}
