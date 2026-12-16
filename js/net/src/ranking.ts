@@ -61,6 +61,69 @@ class Copies<K> {
 	}
 }
 
+// Build the indexes on the second key or when handing out a live Map iterator.
+// Keep them across withdrawals so iterators stay live and returning rivals reuse them.
+class Index<K> {
+	readonly rows = new Map<K, Row<K>>();
+	readonly sorted = new Sorted<Row<K>, Row<K>>((row) => row, compare);
+	readonly identities = new Map<Identity.Valid | undefined, Row<K> | Copies<K>>();
+
+	set(row: Row<K>): void {
+		const { key, route, arrival } = row;
+		const old = this.rows.get(key);
+		const identity = route.identity;
+		if (old) this.#remove(old, old.arrival === arrival && old.route.identity === identity);
+		this.rows.set(key, row);
+		const own = this.identities.get(identity);
+		if (!own || own === old) {
+			this.identities.set(identity, row);
+			this.sorted.insert(row);
+			return;
+		}
+		const copies = own instanceof Copies ? own : new Copies<K>();
+		if (!(own instanceof Copies)) {
+			copies.add(own);
+			this.identities.set(identity, copies);
+		}
+		const first = copies.here.first();
+		if (first) this.sorted.delete(first);
+		copies.add(row);
+		this.sorted.insert(copies.here.first() ?? row);
+	}
+
+	/** Drop the route `key`, if held. */
+	delete(key: K): void {
+		const row = this.rows.get(key);
+		if (!row) return;
+		this.rows.delete(key);
+		this.#remove(row, false);
+	}
+
+	#remove(row: Row<K>, keep: boolean) {
+		const identity = row.route.identity;
+		const own = this.identities.get(identity);
+		if (own instanceof Copies) {
+			const first = own.here.first();
+			if (first) this.sorted.delete(first);
+			own.delete(row);
+			const next = own.here.first();
+			if (next) {
+				if (own.here.size === 1) this.identities.set(identity, next);
+				this.sorted.insert(next);
+				return;
+			}
+		} else {
+			this.sorted.delete(row);
+		}
+		if (!keep) this.identities.delete(identity);
+	}
+}
+
+// SameValueZero, as used by Map, also matches NaN and treats both signs of zero alike.
+function sameKey<K>(a: K, b: K): boolean {
+	return a === b || Object.is(a, b);
+}
+
 /**
  * The routes covering one path, kept in the order {@link bestOfTier} ranks them, so that a route
  * arriving, changing, or leaving costs a log factor in the routes held, and the best one is read
@@ -74,21 +137,25 @@ class Copies<K> {
  */
 export class Ranking<K> {
 	readonly path: Path.Valid;
-	readonly #rows = new Map<K, Row<K>>();
-	readonly #sorted: Sorted<Row<K>, Row<K>>;
-	readonly #identities = new Map<Identity.Valid | undefined, Row<K> | Copies<K>>();
+	#state?: Row<K> | Index<K>;
 
 	constructor(path: Path.Valid) {
 		this.path = path;
-		this.#sorted = new Sorted<Row<K>, Row<K>>(
-			(row) => row,
-			(a, b) => compare(a, b),
-		);
 	}
 
 	/** How many routes it holds. */
 	get size(): number {
-		return this.#rows.size;
+		const state = this.#state;
+		return state instanceof Index ? state.rows.size : state ? 1 : 0;
+	}
+
+	#index(): Index<K> {
+		const state = this.#state;
+		if (state instanceof Index) return state;
+		const index = new Index<K>();
+		if (state) index.set(state);
+		this.#state = index;
+		return index;
 	}
 
 	/**
@@ -97,78 +164,51 @@ export class Ranking<K> {
 	 * is replayed in; one arriving anew, restarted, moves it last, as the newest.
 	 */
 	set(key: K, filing: Filing): void {
-		const old = this.#rows.get(key);
-		const identity = filing.route.identity;
-		if (old) this.#remove(old, old.arrival === filing.arrival && old.route.identity === identity);
+		const state = this.#state;
 		const row = rank(this.path, key, filing);
-		this.#rows.set(key, row);
-		const own = this.#identities.get(identity);
-		if (!own || own === old) {
-			this.#identities.set(identity, row);
-			this.#sorted.insert(row);
-			return;
-		}
-		const copies = own instanceof Copies ? own : new Copies<K>();
-		if (!(own instanceof Copies)) {
-			copies.add(own);
-			this.#identities.set(identity, copies);
-		}
-		const first = copies.here.first();
-		if (first) this.#sorted.delete(first);
-		copies.add(row);
-		this.#sorted.insert(copies.here.first() ?? row);
+		if (!state || (!(state instanceof Index) && sameKey(state.key, key))) this.#state = row;
+		else this.#index().set(row);
 	}
 
 	/** Drop the route `key`, if held. */
 	delete(key: K): void {
-		const row = this.#rows.get(key);
-		if (!row) return;
-		this.#rows.delete(key);
-		this.#remove(row, false);
-	}
-
-	#remove(row: Row<K>, keep: boolean) {
-		const identity = row.route.identity;
-		const own = this.#identities.get(identity);
-		if (own instanceof Copies) {
-			const first = own.here.first();
-			if (first) this.#sorted.delete(first);
-			own.delete(row);
-			const next = own.here.first();
-			if (next) {
-				if (own.here.size === 1) this.#identities.set(identity, next);
-				this.#sorted.insert(next);
-				return;
-			}
-		} else {
-			this.#sorted.delete(row);
-		}
-		if (!keep) this.#identities.delete(identity);
+		const state = this.#state;
+		if (state instanceof Index) state.delete(key);
+		else if (state && sameKey(state.key, key)) this.#state = undefined;
 	}
 
 	/** The current filing of a particular source. */
 	get(key: K): Filing | undefined {
-		return this.#rows.get(key);
+		const state = this.#state;
+		if (state instanceof Index) return state.rows.get(key);
+		return state && sameKey(state.key, key) ? state : undefined;
 	}
 
 	/** All filings, including those superseded by another epoch. */
 	values(): Iterable<Filing & { readonly key: K }> {
-		return this.#rows.values();
+		return this.#index().rows.values();
 	}
 
 	/** The best route, as {@link bestOfTier} picks it among every route held. */
 	best(): (Filing & { readonly key: K }) | undefined {
-		return this.#sorted.first();
+		const state = this.#state;
+		return state instanceof Index ? state.sorted.first() : state;
 	}
 
 	/** The identities its routes carry, oldest first: by when each was filed, or last arrived anew. */
 	identities(): Iterable<Identity.Valid | undefined> {
-		return this.#identities.keys();
+		return this.#index().identities.keys();
+	}
+
+	#own(identity: Identity.Valid | undefined): Row<K> | Copies<K> | undefined {
+		const state = this.#state;
+		if (state instanceof Index) return state.identities.get(identity);
+		return state?.route.identity === identity ? state : undefined;
 	}
 
 	/** Every copy of this identity, including standbys that cannot currently win. */
 	*copies(identity: Identity.Valid): Generator<Row<K>> {
-		const own = this.#identities.get(identity);
+		const own = this.#own(identity);
 		if (!own) return;
 		if (!(own instanceof Copies)) yield own;
 		else {
@@ -179,7 +219,7 @@ export class Ranking<K> {
 
 	/** The candidates of this identity that can win at `path`. */
 	*of(identity: Identity.Valid | undefined, path: Path.Valid): Generator<Row<K>> {
-		const own = this.#identities.get(identity);
+		const own = this.#own(identity);
 		if (!own) return;
 		if (!(own instanceof Copies)) {
 			yield own;
