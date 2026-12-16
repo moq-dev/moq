@@ -24052,6 +24052,50 @@ fn a_stale_run_settles_once_the_open_range_reaches_it() {
 	assert_eq!(reader.poll_drop(&waiter), Poll::Ready((5..6, Hole::stale(budget))));
 }
 
+/// Expanding the local cap reveals a drop with no track write. An unchanged poll
+/// by another task must also arm that task for the next drop.
+#[test]
+fn a_parked_drop_scan_follows_the_cap_and_waiter() {
+	let producer = track_producer("test", Info::timed());
+	let mut reader = producer.subscribe(replay().with_range(0..));
+	producer.skip_groups(2..3);
+	reader.set_range(0..2);
+	let noop = kio::Waiter::noop();
+	assert!(reader.poll_queued_drop(&noop).is_pending());
+	reader.set_range(0..4);
+	assert_eq!(reader.poll_queued_drop(&noop), Poll::Ready((2..3, Hole::Skip)));
+	assert!(reader.poll_queued_drop(&noop).is_pending());
+	let (flag, waiter) = Flag::waiter();
+	assert!(reader.poll_queued_drop(&waiter).is_pending());
+	assert!(!flag.take());
+	producer.skip_groups(3..4);
+	assert!(flag.take());
+	assert_eq!(reader.poll_queued_drop(&waiter), Poll::Ready((3..4, Hole::Skip)));
+}
+
+/// A probe can ask a fill and hear its refusal even when a queue-only poll has
+/// already seen the current track version.
+#[test]
+fn a_parked_drop_scan_still_probes_and_hears_a_fill() {
+	let mut producer = track_producer("test", Info::timed());
+	let requests = producer.requests();
+	producer.start_at(1).unwrap();
+	write_group(&producer, 1);
+	let mut reader = producer.subscribe(replay().with_range(0..));
+	let (flag, waiter) = Flag::waiter();
+	assert!(reader.poll_queued_drop(&waiter).is_pending());
+	assert!(requests.poll_requested_fill(&waiter).is_pending());
+	assert!(reader.poll_drop(&waiter).is_pending());
+	let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
+		panic!("the probe asks for group 0");
+	};
+	assert!(reader.poll_drop(&waiter).is_pending());
+	flag.take();
+	fill.refuse_groups(0..1, Error::Stream(StreamError::NotFound));
+	assert!(flag.take());
+	assert!(matches!(reader.poll_drop(&waiter), Poll::Ready((run, _)) if run == (0..1)));
+}
+
 /// A queue-only poll, which judges no drift, still reports the received stale runs the
 /// last probing poll found settled, rather than forgetting them until the next probe.
 #[test]

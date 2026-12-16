@@ -44,7 +44,7 @@ Sync commit: `c7ed2634a8852e1a65a444a1e28ecd7c297922e4`, for ResumeReader and St
 | `rs/moq-net/src/model/resume/reader.rs` `Reader::sync`, `boundary`; `rs/moq-net/src/model/resume/copy.rs` `Copy::cap` (copy reuse, new copy at the boundary, replaced copies capped) | `Sync`, `Boundary`, `Cap`, `Serve` |
 | `rs/moq-net/src/model/resume/reader.rs` `Reader::backfill`, `backfill_gaps`, `rescan_drains`; `rs/moq-net/src/model/resume/copy.rs` `Copy::drains`, `Copy::may_drain` | `Backfill`, `BackfillGaps`, `Rescan`, `DrainsBy` |
 | `rs/moq-net/src/model/resume/reader.rs` `Reader::poll_first`, `deliverable`, `take`; `rs/moq-net/src/model/resume/copy.rs` `Copy::done` | `Poll`, `Pass`, `Scan`, `Peek`, `Deliverable`, `Take` |
-| `rs/moq-net/src/model/track/cursor.rs` `Cursor::poll_recv_with` (Group Order pick) | `Peek` |
+| `rs/moq-net/src/model/track/cursor.rs` `Cursor::poll_recv_with`, `Cursor::pick_arrival` (Group Order pick) | `Peek` |
 | `rs/moq-net/src/model/resume/reader.rs` `Reader::let_go`; `rs/moq-net/src/model/resume/copy.rs` `Copy::retains` | `LetGo`, `Retains` |
 | `rs/moq-net/src/model/resume/reader.rs` `Reader::poll_end` | `PollEnd` |
 | `rs/moq-net/src/model/resume.rs` `Producer::splice`, `serve_from`, `Producer::end`, `Phase::Finished` | `Serve`, `FrontFinish`, `FrontFail` |

@@ -1065,51 +1065,49 @@ pub(super) struct Heads {
 	pub(super) filled: BTreeMap<u64, group::Consumer>,
 }
 
-/// The keys a [`DropCursor`] reports from: a cursor's span, narrowed to its window, and
-/// the drift that says which received stale runs settle it.
-pub(super) struct Within<'a> {
-	pub(super) span: ops::Range<u64>,
-	pub(super) window: &'a Window,
-	pub(super) revision: u64,
-	pub(super) drift: Option<&'a Drift>,
+/// The keys a [`DropCursor`] reports from: a cursor's span, narrowed to its window.
+struct Within<'a> {
+	span: ops::Range<u64>,
+	window: &'a Window,
+	revision: u64,
 }
 
 /// The span, window revision, and the budget and coverage that settle received stale runs
 /// (see [`Drift::settles`]) a [`DropCursor`] last scanned the whole span under; between them
 /// it folds in only the runs that changed, and what the window gained.
-pub(super) type DropScan = (ops::Range<u64>, u64, Option<(Budget, Coverage)>);
+type ScanKey = (ops::Range<u64>, u64, Option<(Budget, Coverage)>);
 
 /// What a wire publisher's cursor gave up, found as it changes rather than by rescanning
 /// the cache on every poll.
+#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 pub(super) struct DropCursor {
-	/// What [`Record::pending`] last folded in; see [`DropScan`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(super) scanned: Option<DropScan>,
+	track: kio::Watch<TrackState>,
+	scan: DropScan,
+}
+
+#[derive(Default)]
+#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+struct DropScan {
+	/// What [`Record::pending`] last folded in; see [`ScanKey`].
+	scanned: Option<ScanKey>,
 	/// The [`Drops::changes`] revision [`Record::pending`] folded in.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(super) seen: u64,
+	seen: u64,
 	/// The window's missable groups as of [`Self::scanned`]'s revision, so a window that only grew
 	/// since folds in what it gained rather than rescanning the span.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(super) missable: Option<Cover>,
+	missable: Option<Cover>,
 	/// The corresponding full window, whose keys a declared skip can settle.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(super) groups: Option<Cover>,
+	groups: Option<Cover>,
 	/// The budget and coverage of the last drift judged, which settle received stale runs
 	/// until the next: a queue-only poll judges none, and must not unsettle them.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(super) drift: Option<(Budget, Coverage)>,
+	drift: Option<(Budget, Coverage)>,
 }
 
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 impl DropCursor {
-	pub(super) fn new() -> Self {
+	fn new(state: &kio::Consumer<TrackState>) -> Self {
 		Self {
-			scanned: None,
-			seen: 0,
-			missable: None,
-			groups: None,
-			drift: None,
+			track: kio::Watch::new(state.clone()),
+			scan: DropScan::default(),
 		}
 	}
 
@@ -1121,11 +1119,20 @@ impl DropCursor {
 			record.pending.insert(gap, Pending::own(hole.clone()));
 		}
 	}
+}
+
+#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+impl DropScan {
+	fn matches(&self, within: &Within<'_>) -> bool {
+		self.scanned.as_ref().is_some_and(|(span, revision, drift)| {
+			*span == within.span && *revision == within.revision && *drift == self.drift
+		})
+	}
 
 	/// What a scan of `span` would newly find since the last, when the span is the same and
 	/// the window and the reader's coverage only grew: the runs the window gained, and each
 	/// received stale run a wider coverage now settles. `None` when anything else moved.
-	pub(super) fn grown(
+	fn grown(
 		&self,
 		state: &TrackState,
 		window: &Window,
@@ -1171,7 +1178,7 @@ impl DropCursor {
 	}
 
 	/// The lowest unreported run of `within` given up, now marked reported, with why.
-	pub(super) fn next(
+	fn next(
 		&mut self,
 		record: &mut Record,
 		state: &TrackState,
@@ -1183,18 +1190,9 @@ impl DropCursor {
 		// stale run does, since out-of-window and unsettling runs were skipped and may be owed
 		// now; otherwise fold in only the runs that changed and what the window gained, so a
 		// drop costs each cursor the runs it touches, even one that starts a range.
-		if let Some(drift) = within.drift {
-			self.drift = Some((drift.budget.clone(), drift.coverage.clone()));
-		}
 		let rescan = std::mem::take(&mut record.rescan);
 		let revision = state.cache_state().drops.changes.revision();
-		let same_scan = !rescan
-			&& self
-				.scanned
-				.as_ref()
-				.is_some_and(|(old_span, old_revision, old_drift)| {
-					old_span == span && *old_revision == within.revision && old_drift == &self.drift
-				});
+		let same_scan = !rescan && self.matches(within);
 		if same_scan && self.seen == revision && record.pending.is_empty() {
 			return None;
 		}
@@ -1478,7 +1476,7 @@ impl Cursor {
 		let walks = (self.filter.revision, self.fill_view());
 		self.sync();
 		if self.drops.is_none() {
-			self.drops = Some(Box::new(DropCursor::new()));
+			self.drops = Some(Box::new(DropCursor::new(&self.state)));
 			if let Some(misses) = &self.misses {
 				for run in misses.given_up().iter() {
 					for skipped in misses.skipped().overlapping(run) {
@@ -1491,15 +1489,10 @@ impl Cursor {
 				}
 			}
 		}
-		let mut judged = None;
-		if probe
-			&& self.filter.refused.is_none()
-			&& let Poll::Ready(Ok(drift)) = self.poll_drift(&self.servable, waiter)
-		{
+		if probe && self.filter.refused.is_none() {
 			// From where the reader reads next: an ordered one asks nothing below what it took.
 			let from = self.next_key.max(self.floor());
-			self.probe(from, &drift, waiter);
-			judged = Some(drift);
+			self.probe(from, false, waiter);
 		}
 		// The window settled, or a fill was asked or answered, on this poll's waiter rather
 		// than the one the group read parked on: that read, and every gate it nests in, reads
@@ -1513,24 +1506,24 @@ impl Cursor {
 			span: floor..self.end_key.unwrap_or(u64::MAX).max(floor),
 			window: &self.filter.window,
 			revision: self.filter.revision,
-			drift: judged.as_ref(),
 		};
-		let drops = match &mut self.drops {
-			Some(drops) => drops,
-			None => self.drops.insert(Box::new(DropCursor::new())),
-		};
+		let drops = self.drops.get_or_insert_with(|| Box::new(DropCursor::new(&self.state)));
 		let record = &mut self.record;
 		let withdrawable = self.withdrawn.is_some();
-		let next = match self.state.poll(waiter, |state| {
+		// Only the final scan is versioned. A probe may still hear a lookup, a fill
+		// or a deadline without a track write. A pending scan drained the queue, so
+		// changes to the delivery record alone cannot produce a run until a rescan.
+		if record.rescan || !record.pending.is_empty() || !drops.scan.matches(&within) {
+			drops.track.reset();
+		}
+		let next = match drops.track.poll(waiter, |state| {
 			drops
+				.scan
 				.next(record, state, &within, withdrawable)
 				.map_or(Poll::Pending, Poll::Ready)
 		}) {
 			Poll::Ready(Ok(range)) => Poll::Ready(range),
-			Poll::Ready(Err(state)) => drops
-				.next(record, &state, &within, withdrawable)
-				.map_or(Poll::Pending, Poll::Ready),
-			Poll::Pending => Poll::Pending,
+			Poll::Ready(Err(_)) | Poll::Pending => Poll::Pending,
 		};
 		if let Poll::Ready((ref gap, Hole::Skip)) = next
 			&& let Some(misses) = &mut self.misses
@@ -2073,28 +2066,27 @@ impl Cursor {
 		}
 	}
 
-	/// The next cached group still owed in `order`; see [`Self::first_owed`].
-	pub(super) fn next_owed(&mut self, order: Order) -> Option<group::Handle> {
-		self.first_owed(order == Order::Ascending)
-	}
-
 	/// The lowest cached group still owed, or with `ascending` false the highest, consuming
 	/// the spans scanned on the way: only one the arrivals could have delivered, never
 	/// fetched backfill or a withheld group. The group itself stays owed until
 	/// [`Self::advance_arrival`] takes it, so a peek keeps it.
-	pub(super) fn first_owed(&mut self, ascending: bool) -> Option<group::Handle> {
-		if self.filter.owed.is_empty() {
+	fn first_owed(
+		state: &TrackState,
+		filter: &mut Filter,
+		mut misses: Option<&mut miss::Misses>,
+		ascending: bool,
+	) -> Option<group::Handle> {
+		if filter.owed.is_empty() {
 			return None;
 		}
-		let state = self.state.read();
 		// Nothing is read from the cache now, so leave what is owed until it is.
-		if !state.serves_bounded(&self.filter.window) {
+		if !state.serves_bounded(&filter.window) {
 			return None;
 		}
 		loop {
 			let run = match ascending {
-				true => self.filter.owed.first(),
-				false => self.filter.owed.last(),
+				true => filter.owed.first(),
+				false => filter.owed.last(),
 			}
 			.cloned()?;
 			let mut slots = state.cache_state().lookup.range(run.clone()).map(|(_, slot)| slot);
@@ -2106,7 +2098,7 @@ impl Cursor {
 			// What it passes over abandoned before it went out is lost to the cache, so a miss
 			// to judge again.
 			let mut pass = |span: ops::RangeInclusive<u64>| {
-				if let Some(misses) = &mut self.misses {
+				if let Some(misses) = &mut misses {
 					for (&key, _) in state
 						.cache_state()
 						.lookup
@@ -2116,7 +2108,7 @@ impl Cursor {
 						misses.reopen(key..key.saturating_add(1));
 					}
 				}
-				self.filter.owed.remove(span);
+				filter.owed.remove(span);
 			};
 			let Some(group) = found else {
 				pass(run);
@@ -2539,25 +2531,25 @@ impl Cursor {
 	/// group is only ever judged against content that could actually be served in its
 	/// place. Read fresh each poll, so a mid-stream [`Control::update`] applies
 	/// to the very next group, and shared across every candidate that poll walks off, so
-	/// discarding a backlog of N groups costs one scan rather than N. Only ever
-	/// [`Poll::Ready`]; the track ending surfaces as the error the caller was going to
-	/// get anyway.
+	/// discarding a backlog of N groups costs one scan rather than N. The snapshot
+	/// is always ready, even on a closed track with buffered groups to drain.
 	pub(super) fn poll_drift(&self, servable: &Servable, waiter: &kio::Waiter) -> Poll<Result<Drift>> {
 		// Parked on the preferences, whose change the next sync of the window applies.
 		let _ = self.subscription.poll_ref(waiter, |_| Poll::<()>::Pending);
 		let budget = self.filter.window.budget();
-		let coverage = self.coverage();
-		self.poll(waiter, |state| {
-			let bound = state.max_age_bound();
-			let naming_bound = state.stale_naming_bound();
-			Poll::Ready(Ok(Drift {
-				budget: budget.clone().clamped(bound),
-				naming: (bound != naming_bound).then(|| budget.clone().clamped(naming_bound)),
-				bound,
-				edge: state.drift_edge(servable),
-				coverage: coverage.clone(),
-			}))
-		})
+		Poll::Ready(Ok(self.drift(&self.state.read(), servable, budget)))
+	}
+
+	fn drift(&self, state: &TrackState, servable: &Servable, budget: Budget) -> Drift {
+		let bound = state.max_age_bound();
+		let naming_bound = state.stale_naming_bound();
+		Drift {
+			naming: (bound != naming_bound).then(|| budget.clone().clamped(naming_bound)),
+			budget: budget.clamped(bound),
+			bound,
+			edge: state.drift_edge(servable),
+			coverage: self.coverage(),
+		}
 	}
 
 	/// The first group in `groups` the track still owes (`TrackState::owed`), past what this
@@ -3140,27 +3132,45 @@ impl Cursor {
 
 	/// Ask fills for what this cursor misses from `from`, and take in what they answered,
 	/// parking `waiter` on the fills still out. Whatever it gives up goes to the drop cursor.
-	/// `taken` is what its subscriber handed out, which an eviction never makes a miss.
 	///
 	/// A live reader that takes each group as it arrives never misses one, so most probes
 	/// find nothing to ask and hold no fill: those skip the fills, the subscription, and
 	/// the answers entirely, paying only for the judgement that the new groups arrived.
-	pub(super) fn probe(&mut self, from: u64, drift: &Drift, waiter: &kio::Waiter) {
+	fn probe(&mut self, from: u64, reoffer: bool, waiter: &kio::Waiter) -> Drift {
+		let _ = self.subscription.poll_ref(waiter, |_| Poll::<()>::Pending);
 		self.let_go_kept_out();
-		self.look_up(waiter);
+		let mut given_up = Vec::new();
+		// Re-offering a skip, advancing a lookup or releasing a join can lock the
+		// track again. On the live path none is held, so resolve drift and judge
+		// the arrivals under the same guard. Chase any new fills after releasing it.
+		let shared = self.filter.window.is_settled()
+			&& self.filter.lookups.is_empty()
+			&& (!reoffer || self.record.skipped.is_empty())
+			&& self.misses.as_ref().is_none_or(|misses| misses.lowest().is_none());
+		// Building a layered budget can sort the subscriber's ranges.
+		let budget = self.filter.window.budget();
+		let (drift, state) = if shared {
+			let state = self.state.read();
+			(self.drift(&state, &self.servable, budget), Some(state))
+		} else {
+			let drift = self.drift(&self.state.read(), &self.servable, budget);
+			if reoffer {
+				self.reoffer(&drift.budget);
+			}
+			self.look_up(waiter);
+			(drift, None)
+		};
 		if let Some(drops) = &mut self.drops {
-			drops.drift = Some((drift.budget.clone(), drift.coverage.clone()));
+			drops.scan.drift = Some((drift.budget.clone(), drift.coverage.clone()));
 		}
-		self.rejudge(drift);
 		let (window, cap, revision) = (&self.filter.window, self.end_key, self.filter.revision);
 		let misses = self.misses.get_or_insert_with(Box::default);
-		let mut given_up = Vec::new();
+		Self::rejudge(misses, &mut self.record, &mut self.withdrawn, &drift);
 		misses.retain((from, revision, cap), window.missable_groups(), || {
 			below(window.missable(from), cap)
 		});
-		// One lock for the judgement, since every subscriber of the track probes through it.
 		let asks = {
-			let state = self.state.read();
+			let state = state.unwrap_or_else(|| self.state.read());
 			if self.drops.is_some() {
 				misses.reopen_unreported(&state, &self.record);
 			}
@@ -3186,7 +3196,7 @@ impl Cursor {
 						.collect()
 				},
 				taken,
-				drift,
+				&drift,
 				&mut given_up,
 				waiter,
 			)
@@ -3195,7 +3205,7 @@ impl Cursor {
 			&self.state,
 			&asks,
 			|| asking(&self.subscription, self.key_order),
-			drift,
+			&drift,
 			self.record.owes(),
 			&mut given_up,
 			waiter,
@@ -3210,6 +3220,7 @@ impl Cursor {
 		if !self.filter.window.is_settled() && self.sync() {
 			waiter.waker().wake_by_ref();
 		}
+		drift
 	}
 
 	/// Judge again what this cursor's misses gave up as stale that `drift` no longer settles,
@@ -3218,16 +3229,12 @@ impl Cursor {
 	/// reader's does not share. What it already told stands: a
 	/// gap an [`Ordered`] returned, or any drop a wire publisher reported. A gap an
 	/// [`Ordered`] has yet to return is taken back from it.
-	pub(super) fn rejudge(&mut self, drift: &Drift) {
-		let Some(misses) = &mut self.misses else {
-			return;
-		};
+	fn rejudge(misses: &mut miss::Misses, record: &mut Record, withdrawn: &mut Option<RangeSet<u64>>, drift: &Drift) {
 		let widened = misses.retake(drift);
-		let record = &mut self.record;
 		let mut untold = false;
 		for run in widened.iter() {
 			let mut open = record.untold(run.clone());
-			if self.withdrawn.is_some() {
+			if withdrawn.is_some() {
 				for (dropped, report) in record.reported.overlapping(run) {
 					if *report == Report::Withdrawable {
 						open.insert(dropped.start.max(run.start)..dropped.end.min(run.end));
@@ -3245,7 +3252,7 @@ impl Cursor {
 				for range in stale {
 					record.pending.remove(range);
 				}
-				if let Some(withdrawn) = &mut self.withdrawn
+				if let Some(withdrawn) = withdrawn
 					&& record.reported.overlapping(open).next().is_some()
 				{
 					record.untell(open.clone());
@@ -3328,10 +3335,8 @@ impl Cursor {
 			self.admit();
 
 			// One scan for the whole poll, so walking a backlog off stays linear in its size.
-			let mut drift = ready!(self.poll_drift(&self.servable, waiter))?;
-			self.reoffer(&drift.budget);
 			let revision = self.filter.revision;
-			self.probe(self.floor(), &drift, waiter);
+			let mut drift = self.probe(self.floor(), true, waiter);
 			// A time start's lookup the probe took in may have been refused.
 			if let Some(err) = &self.filter.refused {
 				return Poll::Ready(Err(err.clone()));
@@ -3362,21 +3367,31 @@ impl Cursor {
 	) -> Poll<Result<Walked>> {
 		self.poll_heads(waiter);
 		self.expire_heads(&drift, waiter);
+		// When nothing is waiting, the empty pick drains and parks in one poll.
+		// A backlog needs every arrival before picking, including after skipping a key.
+		let mut drain = true;
 		loop {
-			// What arrived since the last look is owed too, so the pick below sees every group
-			// held unread, buffered or re-offered by a widening, and hands out the first in the
-			// subscription's order. A late lower group is owed once it arrives, never passed over.
-			if self.take_arrivals() {
+			let held = !self.filter.owed.is_empty()
+				|| self.misses.as_ref().is_some_and(|misses| misses.has_filled())
+				|| self.heads.as_ref().is_some_and(|heads| !heads.filled.is_empty());
+			if held && drain && self.take_arrivals() {
 				drift = ready!(self.poll_drift(&self.servable, waiter))?;
 			}
+			drain = true;
 			// Read once, so an update landing mid-pick applies to the next pick whole.
 			let order = self.subscription.read().policy().order;
-			ready!(self.write_off_oldest(order, &drift, waiter))?;
+			// A newest-first read settles stale gaps before handing out anything newer.
+			if held && order == Order::Descending {
+				while let Some((group, taken, Some(stale))) = self.pick_arrival(Order::Ascending, &drift, true) {
+					self.advance_arrival(group.start, taken);
+					self.write_off_stale(group.start, group.content(), &drift, stale);
+				}
+			}
 			// A ranked read falls back to the subscription's order only for what no range ranks,
 			// which the drift budget gives up below.
 			let ranked = match pick {
 				#[cfg(feature = "async")]
-				Pick::Ranked => self.best_unread(&drift),
+				Pick::Ranked if held => self.best_unread(&drift),
 				_ => None,
 			};
 			if let Some((consumer, taken, rank)) = ranked {
@@ -3391,31 +3406,8 @@ impl Cursor {
 					rank: Some(rank),
 				})));
 			}
-			// A fill answers what the arrivals never deliver, backfill and heads, which go in the
-			// same order. A tie goes to the arrival.
-			let (owed, filled, head) = (self.next_owed(order), self.next_filled(order), self.next_head(order));
-			let ascending = order == Order::Ascending;
-			let keys = [
-				owed.as_ref().map(|group| (group.start, Taken::Owed)),
-				filled.as_ref().map(|group| (group.start, Taken::Filled)),
-				head.as_ref().map(|group| (group.start, Taken::Head)),
-			];
-			let pick = keys.into_iter().flatten().reduce(|first, next| {
-				let goes_first = match ascending {
-					true => next.0 < first.0,
-					false => next.0 > first.0,
-				};
-				if goes_first { next } else { first }
-			});
-			// Only the group handed out is consumed.
-			let first = match pick.map(|(_, taken)| taken) {
-				Some(Taken::Owed) => owed.map(|group| (group.consume(), Taken::Owed)),
-				Some(Taken::Filled) => filled.map(|group| (group.consume(), Taken::Filled)),
-				Some(Taken::Head) => head.map(|group| (group, Taken::Head)),
-				None => None,
-			};
-			let (consumer, taken) = match first {
-				Some((consumer, taken)) => (consumer, taken),
+			let (consumer, taken, stale) = match self.pick_arrival(order, &drift, false) {
+				Some(first) => first,
 				None => {
 					let index = Cell::new(self.index);
 					let floor = self.floor();
@@ -3468,13 +3460,14 @@ impl Cursor {
 					if self.owe_arrivals() {
 						drift = ready!(self.poll_drift(&self.servable, waiter))?;
 					}
+					drain = false;
 					continue;
 				}
 			};
 
 			// Drop a group the drift budget has given up on and keep scanning, so one
 			// poll walks a whole backlog off rather than handing it out group by group.
-			if let Some(stale) = ready!(self.poll_stale(consumer.start, &drift, waiter))? {
+			if let Some(stale) = stale {
 				self.advance_arrival(consumer.start, taken);
 				self.write_off_stale(consumer.start, consumer.content(), &drift, stale);
 				continue;
@@ -3492,52 +3485,47 @@ impl Cursor {
 		}
 	}
 
-	/// Write off the stale groups at the old end of what a newest-first read holds, owed,
-	/// filled, or a head, oldest first, until one is fresh: the drift budget gives up the oldest first, and an
-	/// arrival-order walk judged them before handing out anything newer. So what it gives up
-	/// is settled before the groups above go out, and a publisher resolving where delivery
-	/// starts from the lowest group still held finds a fresh one. Each group is judged once.
-	pub(super) fn write_off_oldest(&mut self, order: Order, drift: &Drift, waiter: &kio::Waiter) -> Poll<Result<()>> {
-		if order == Order::Ascending {
-			return Poll::Ready(Ok(()));
+	/// Pick in delivery order across live arrivals, backfill and heads. Judge the
+	/// winner while still holding the cache lookup guard. When walking off the stale
+	/// prefix, leave the first fresh group unconsumed for the actual pick.
+	fn pick_arrival(
+		&mut self,
+		order: Order,
+		drift: &Drift,
+		stale_only: bool,
+	) -> Option<(group::Consumer, Taken, Option<Stale>)> {
+		let filled = self.next_filled(order);
+		let head = self.next_head(order);
+		if self.filter.owed.is_empty() && filled.is_none() && head.is_none() {
+			return None;
 		}
-		loop {
-			// The lowest of what the arrivals, fills, and heads hold, as a pick ascending would
-			// take it.
-			let (owed, filled, head) = (
-				self.first_owed(true),
-				self.next_filled(Order::Ascending),
-				self.next_head(Order::Ascending),
-			);
-			let keys = [
-				owed.as_ref().map(|group| (group.start, Taken::Owed)),
-				filled.as_ref().map(|group| (group.start, Taken::Filled)),
-				head.as_ref().map(|group| (group.start, Taken::Head)),
-			];
-			let lowest = keys
-				.into_iter()
-				.flatten()
-				.reduce(|first, next| if next.0 < first.0 { next } else { first });
-			let Some((key, taken)) = lowest else {
-				break;
-			};
-			let Some(stale) = ready!(self.poll_stale(key, drift, waiter))? else {
-				break;
-			};
-			// Only a group written off is consumed, for the content it gives up: the fresh one
-			// usually goes out next, consumed by the pick.
-			let content = match taken {
-				Taken::Owed => owed.expect("picked").consume().content(),
-				Taken::Filled => filled.expect("picked").consume().content(),
-				Taken::Head => head.expect("picked").content(),
-			};
-			self.advance_arrival(key, taken);
-			self.write_off_stale(key, content, drift, stale);
+		let ascending = order == Order::Ascending;
+		let state = self.state.read();
+		let owed = Self::first_owed(&state, &mut self.filter, self.misses.as_deref_mut(), ascending);
+		// A tie goes to the arrival.
+		let keys = [
+			owed.as_ref().map(|group| (group.start, Taken::Owed)),
+			filled.as_ref().map(|group| (group.start, Taken::Filled)),
+			head.as_ref().map(|group| (group.start, Taken::Head)),
+		];
+		let (key, taken) = keys.into_iter().flatten().reduce(|first, next| {
+			let goes_first = if ascending { next.0 < first.0 } else { next.0 > first.0 };
+			if goes_first { next } else { first }
+		})?;
+		let stale = state.stale(key, &drift.edge, drift.budget.at(key));
+		drop(state);
+		if stale_only && stale.is_none() {
+			return None;
 		}
-		Poll::Ready(Ok(()))
+		let consumer = match taken {
+			Taken::Owed => owed?.consume(),
+			Taken::Filled => filled?.consume(),
+			Taken::Head => head?,
+		};
+		Some((consumer, taken, stale))
 	}
 
-	/// Owe the [`Filter::arrived`] groups this cursor reads, for [`Self::next_owed`] to pick
+	/// Owe the [`Filter::arrived`] groups this cursor reads, for [`Self::pick_arrival`] to pick
 	/// from, emptying it. A group beyond the cap or outside the ranges is passed holding
 	/// nothing: a widening finds it in the cache again. The first group to arrive places a live
 	/// join, which may land above it, and a later one may settle where a time end falls. Returns
@@ -3570,6 +3558,10 @@ impl Cursor {
 	/// newest-first read holding an old group may never do, so this keeps a run per cached
 	/// group at O(1) per arrival amortized.
 	pub(super) fn prune_owed(&mut self) {
+		// A single run is already bounded even if the cache just emptied.
+		if self.filter.owed.len() <= 1 {
+			return;
+		}
 		let state = self.state.read();
 		if self.filter.owed.len() <= state.cache_state().lookup.len().saturating_mul(2)
 			|| !state.serves_bounded(&self.filter.window)
@@ -3832,9 +3824,8 @@ impl Cursor {
 			}
 			let floor = next.max(self.floor());
 			// One scan for the whole poll, so walking a backlog off stays linear in its size.
-			let mut drift = ready!(self.poll_drift(&self.servable, waiter))?;
 			let revision = self.filter.revision;
-			self.probe(floor, &drift, waiter);
+			let mut drift = self.probe(floor, false, waiter);
 			// A time start's lookup the probe took in may have been refused.
 			if let Some(err) = &self.filter.refused {
 				return Poll::Ready(Err(err.clone()));

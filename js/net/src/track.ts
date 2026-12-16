@@ -7515,7 +7515,7 @@ export class Subscriber {
 		const drift = this.#drift();
 		this.#reoffer(drift.budget);
 		// Newest first, the stale groups at the oldest end are written off before one is picked,
-		// as the Rust `write_off_oldest` does, so their verdicts settle first.
+		// as in Rust's `Cursor::poll_recv_with`, so their verdicts settle first.
 		const ascending = this.#state.update.policy().order === "ascending";
 		if (!ascending) {
 			const dropped = this.#writeOffOldest(groups, start, end, drift, dispositions);
@@ -7612,7 +7612,7 @@ export class Subscriber {
 	}
 
 	// Write off the stale groups at the oldest end of `groups` within `[start, end)`, up to the first
-	// one still fresh. Mirrors the Rust `Cursor::write_off_oldest`.
+	// one still fresh. Mirrors the newest-first loop in Rust's `Cursor::poll_recv_with`.
 	#writeOffOldest(
 		groups: GroupConsumer[],
 		start: bigint,

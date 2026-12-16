@@ -191,6 +191,41 @@ result; [Relay CPU](#relay-cpu-2026-11-16) explains it. The run directories
 stayed in the measuring checkout's disposable `.tmp/bench`; the numbers above
 are the record.
 
+## Relay track contention (2026-12-13)
+
+[Track lock passes](https://github.com/moq-dev/moq/pull/11546) measured
+[the implementation](https://github.com/moq-dev/moq/commit/0cb3afa97f7b8f1d098e607dbab97253494e30f4)
+against [pinned main](https://github.com/moq-dev/moq/commit/66c787556e0236b95a304892c6ccc78f18f448ef)
+on the same 64-core aarch64 host. Each cell gives the median per delivered
+frame on main → implementation over five alternating QUIC pairs. The
+relay used CPUs 0–15 and the generator 16–31. The PR records the sampling
+method, ranges and reproduction commands.
+
+| Workload | Workers | Futex instructions (k) | Total instructions (k) | Relay CPU (µs) |
+| --- | ---: | ---: | ---: | ---: |
+| chat | 2 | 0.87 → 0.95 | 158.55 → 158.07 | 58.23 → 57.63 |
+| chat | 8 | 14.86 → 12.02 | 204.44 → 198.48 | 97.20 → 90.40 |
+| chat | 16 | 36.30 → 28.34 | 253.68 → 243.08 | 182.41 → 148.28 |
+| fanout | 2 | 1.18 → 1.33 | 162.95 → 161.79 | 56.97 → 57.10 |
+| fanout | 8 | 13.50 → 10.48 | 217.08 → 211.03 | 111.32 → 89.99 |
+| fanout | 16 | 27.59 → 19.08 | 268.18 → 251.13 | 161.80 → 142.23 |
+
+The [maintainer decision](https://github.com/moq-dev/moq/pull/11546#issuecomment-7679693069)
+uses [release](https://github.com/moq-dev/moq/commit/f8e55106298772b88e8f2634a81054f53f9613a1)
+as the CPU ceiling. In direct two-worker pairs CPU fell from 75.65 to
+54.54 µs for chat and 78.11 to 59.27 µs for fanout. At 8 and 16 workers,
+the highest implementation result was below the lowest release result
+in the earlier sweep. These worker-specific comparisons use task-clock
+in the counter window. The shared-runtime November results below used
+different revisions and hardware.
+
+At two workers futex work rose in three of five pairs in each workload.
+At 16 it fell by 22% and 31% respectively by median. Single-thread
+`just bench-fanout` used about 5.8% fewer model instructions per group and
+1% fewer through the session at 64 and 512 subscribers. The
+[track-lock quest](/quest/0.22.x/relay-track-lock.md) keeps the two-worker
+target and the remaining setup and lock work.
+
 ## Relay CPU (2026-11-16)
 
 `main`'s extra relay CPU in `chat` and `fanout` is work under a track's
@@ -208,9 +243,10 @@ pinned CPUs, this one on 32.
 lock per drop poll, reading the revision that says whether a stale run
 received from upstream may be gone even when the reader held none;
 [moq-dev/moq#8979](https://github.com/moq-dev/moq/pull/8979) skips that read
-when nothing was received. The rest is accepted for the cut as the cost of drop
-forwarding and fills; [Track lock passes](/quest/0.22.x/relay-track-lock.md)
-plans cutting it.
+when nothing was received. The cut accepted the remaining cost of forwarding
+drops and filling gaps. [Track lock passes](https://github.com/moq-dev/moq/pull/11546)
+measures the remaining contention against a fixed revision of `main` after
+both features shipped.
 
 All runs on `fedora` (32 CPUs, shared: one-minute load 24 to 66), `release`
 at [ca3b801a6c](https://github.com/moq-dev/moq/commit/ca3b801a6c), `main`
