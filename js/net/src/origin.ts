@@ -3334,15 +3334,13 @@ export class Consumer implements Reader {
 					scope.shares(head, filing.only, filing.alone),
 			);
 		};
-		// The root's row stands for a request at the root, where this scope may ask for it: only one
-		// that serves the root itself, as a request there resolves. A listing rooted beneath the root
-		// sees it only through its own members, as a row above them.
+		// The root's row stands for a request at the root where the root is itself a listed member,
+		// which this scope may then ask for: only one that serves the root, as a request there
+		// resolves. Otherwise it serves the listing only through its members, as a row above them.
+		// With no member, nothing is seen at all.
 		const rooted = (filing: Filing) => {
 			if (!filing.only) return true;
-			if (!named.has(root) && heads.length > 0) return above(root, filing);
-			return scope.matches(root)
-				? filing.only.admits(root) && sharing(root, filing)
-				: above(filing.prefix, filing);
+			return named.has(root) ? filing.only.admits(root) && sharing(root, filing) : above(root, filing);
 		};
 		const at = (path: Path.Valid): Presented | undefined => {
 			if (key(path) === Path.empty()) path = root;
