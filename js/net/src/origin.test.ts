@@ -5162,3 +5162,30 @@ test("a listing rooted at a filing shows an identity's older copy past its newer
 		}
 	}
 });
+
+// One identity's copies can sit at different filing prefixes: a plain one at `room` and a newer
+// exact one filed at `room/a`. The newer ranks first beneath `room/a` but serves only `room/a`
+// itself, so it must not hide the plain copy from a path beneath it.
+test("an identity's exact copy at a deeper filing does not hide its plain copy beneath it", async () => {
+	const origin = new Producer();
+	const x = Identity.random();
+	const lower = origin.claim(Path.from("room"), { identity: { id: x, epoch: 1n }, cost: 1n });
+	const other = origin.claim(Path.from("room"), { cost: 5n });
+	const newer = origin
+		.scopeExact(Path.empty(), [Path.from("room/a")])
+		.claim(Path.from("room"), { identity: { id: x, epoch: 2n }, cost: 10n });
+	await settle();
+	const view = await announcedView(origin.scope(Path.from("room/a/z"), Path.Prefixes.all()), Path.empty(), {
+		covering: true,
+	});
+	expect(view.peek().get(Path.empty())?.identity).toBe(x);
+	const request = origin.consume().request(Path.from("room/a/z"));
+	const { value: asked } = await lower.requested().next();
+	expect(asked).toBeDefined();
+	await view.close();
+	request.close();
+	newer.close();
+	other.close();
+	lower.close();
+	origin.close();
+});
