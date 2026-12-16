@@ -14,9 +14,9 @@ configs with no QUIC stack or async runtime, and `watch` reloads their files whe
 
 ## Provider
 
-MoQ's native transports run on rustls' process-default `CryptoProvider`, installing rind's when
-none is. rind requires only the CPU features its target enables at compile time, so it runs
-on every CPU the target does:
+Set `tls::Listen::provider` or `tls::Connect::provider` in Rust to choose a `CryptoProvider`
+per listener or dialer. By default both use rustls' process default, installing rind if needed.
+A listener that verifies client certificates needs a TLS 1.3 SHA-256 suite for peer fingerprints.
 
 - `provider::provider()` returns the process default, first installing rind's when none is.
   Install another (ring, aws-lc-rs, ...) before building any config to run the transports on it:

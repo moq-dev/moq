@@ -387,6 +387,10 @@ impl Config {
 
 /// The settings only an embedder can set, which no file or flag spells.
 struct Programmatic {
+	listen_provider: Option<moq_tokio::crypto::Provider>,
+	connect_provider: Option<moq_tokio::crypto::Provider>,
+	https_provider: Option<moq_tokio::crypto::Provider>,
+	cluster_provider: Option<moq_tokio::crypto::Provider>,
 	identity: Option<moq_tokio::tls::Identity>,
 	connect_identity: Option<moq_tokio::tls::Identity>,
 	any_client_cert: bool,
@@ -408,6 +412,10 @@ impl Programmatic {
 	fn of(config: &Config) -> Self {
 		let tls = &config.listen.tls;
 		Self {
+			listen_provider: config.listen.tls.provider.clone(),
+			connect_provider: config.connect.tls.provider.clone(),
+			https_provider: config.web.https.provider.clone(),
+			cluster_provider: config.cluster.listen.provider.clone(),
 			identity: tls.identity.clone(),
 			connect_identity: config.connect.tls.identity.clone(),
 			any_client_cert: tls.any_client_cert,
@@ -429,6 +437,10 @@ impl Programmatic {
 	}
 
 	fn restore(self, config: &mut Config) {
+		config.listen.tls.provider = self.listen_provider;
+		config.connect.tls.provider = self.connect_provider;
+		config.web.https.provider = self.https_provider;
+		config.cluster.listen.provider = self.cluster_provider;
 		let tls = &mut config.listen.tls;
 		tls.identity = self.identity;
 		tls.any_client_cert = self.any_client_cert;
@@ -1650,6 +1662,13 @@ max_streams = 64
 		let resolver: Arc<dyn rustls::server::ResolvesServerCert> =
 			Arc::new(rustls::server::ResolvesServerCertUsingSni::new());
 		let mut config = parsed.config;
+		let new_provider = || Arc::new(rind_rustls::default_provider());
+		let providers = [new_provider(), new_provider(), new_provider(), new_provider()];
+		let [listen, connect, https, cluster] = providers.clone();
+		config.listen.tls.provider = Some(listen);
+		config.connect.tls.provider = Some(connect);
+		config.web.https.provider = Some(https);
+		config.cluster.listen.provider = Some(cluster);
 		config.listen.tls.identity = Some(identity.clone());
 		let outbound = moq_tokio::tls::Identity::generate(["peer.test"]).unwrap();
 		config.connect.tls.identity = Some(outbound.clone());
@@ -1668,6 +1687,15 @@ max_streams = 64
 			.merge_into(&cli, &usage_rs::config::EnvLayer::from_process(), Some(source))
 			.unwrap();
 		assert_eq!(config.cluster.max_hops, Some(7), "the file was merged");
+		let kept = [
+			config.listen.tls.provider.as_ref(),
+			config.connect.tls.provider.as_ref(),
+			config.web.https.provider.as_ref(),
+			config.cluster.listen.provider.as_ref(),
+		];
+		for (kept, original) in kept.into_iter().zip(providers) {
+			assert!(Arc::ptr_eq(kept.unwrap(), &original));
+		}
 		let tls = &config.listen.tls;
 		assert_eq!(
 			tls.identity.as_ref().map(|identity| identity.fingerprint()),

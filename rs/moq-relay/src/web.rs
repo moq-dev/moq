@@ -90,6 +90,11 @@ pub struct Http {
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
 pub struct Https {
+	/// Override the process-default rustls provider for this HTTPS and WSS listener.
+	#[usage(skip)]
+	#[serde(skip)]
+	pub provider: Option<moq_tokio::crypto::Provider>,
+
 	/// Socket address to bind the HTTPS listener to, serving `cert`/`key`.
 	#[usage(
 		long = "web-https-listen",
@@ -172,10 +177,8 @@ pub struct Https {
 	pub acme_tls_alpn01: bool,
 }
 
-// The released `Https` and `Config` were unwind safe. A resolver is not
-// necessarily `RefUnwindSafe`, but these are plain settings: nothing here reads
-// the resolver, rustls only calls it through a TLS config built later, so a
-// panic caught around them cannot leave them half-updated.
+// These settings only forward the provider and resolver to the TLS builder.
+// A panic in either cannot leave the settings half-updated.
 impl std::panic::UnwindSafe for Https {}
 impl std::panic::RefUnwindSafe for Https {}
 impl std::panic::UnwindSafe for Config {}
@@ -369,6 +372,7 @@ impl Web {
 				("--web-https-key", !https.key.is_empty()),
 				("--web-https-root", !https.root.is_empty()),
 				("web::Https::resolver", https.resolver.is_some()),
+				("web::Https::provider", https.provider.is_some()),
 				("web::Https::acme_tls_alpn01", https.acme_tls_alpn01),
 			] {
 				anyhow::ensure!(!set, "{flag} requires --web-https-listen");
@@ -679,6 +683,7 @@ fn build_https_config(https: &Https) -> anyhow::Result<(moq_tokio::tls::Serve, A
 	);
 
 	let mut tls = moq_tokio::tls::Listen::default();
+	tls.provider = https.provider.clone();
 	tls.cert = https.cert.clone();
 	tls.key = https.key.clone();
 	tls.root = https.root.clone();
@@ -2480,6 +2485,51 @@ mod tests {
 		serving.abort();
 	}
 
+	/// The public QUIC and HTTPS/WSS ports enforce independent key exchanges.
+	#[tokio::test]
+	async fn per_listener_crypto_providers() {
+		kio::clock::host_time();
+		let provider = |group| {
+			let mut provider = rind_rustls::default_provider();
+			provider.kx_groups = vec![group];
+			Arc::new(provider)
+		};
+		let quic = provider(rind_rustls::kx_group::X25519);
+		let web = provider(rind_rustls::kx_group::SECP256R1);
+		let dir = TempDir::new().unwrap();
+		let (_, cert, key) = make_certs(&dir);
+		let mut config = crate::Config::default();
+		config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
+		config.listen.tls.generate = vec!["localhost".into()];
+		config.listen.tls.provider = Some(quic.clone());
+		config.web.https.listen = Some("127.0.0.1:0".parse().unwrap());
+		config.web.https.cert = vec![cert];
+		config.web.https.key = vec![key];
+		config.web.https.provider = Some(web.clone());
+		config.auth.public = vec![moq_auth::Prefix::all()];
+		let relay = crate::Relay::load(config).await.unwrap().with_signals(false);
+		let udp = relay.quic_addr().unwrap();
+		let https = relay.web_addrs().https.unwrap();
+		let ready = relay.ready();
+		let trigger = relay.shutdown_trigger().clone();
+		let running = tokio::spawn(crate::task::boxed(relay.run()));
+		ready.wait().await.unwrap();
+
+		for (provider, matches_quic) in [(quic, true), (web, false)] {
+			let mut config = moq_tokio::connect::Config::default();
+			config.tls.provider = Some(provider);
+			config.tls.insecure = Some(true);
+			let client = config.init(Default::default()).unwrap().with_reconnect(false);
+			for (scheme, addr, expected) in [("moqt", udp, matches_quic), ("wss", https, !matches_quic)] {
+				let url: url::Url = format!("{scheme}://{addr}/room").parse().unwrap();
+				let result = client.connect(url.clone()).await;
+				assert_eq!(result.is_ok(), expected, "{url}: {result:?}");
+			}
+		}
+		trigger.start();
+		running.await.unwrap().unwrap();
+	}
+
 	/// A `tls://` dial to the HTTPS port lands a MoQ session served with the listen
 	/// identity rather than `https.cert`, while the port keeps serving HTTPS.
 	#[tokio::test]
@@ -2821,7 +2871,10 @@ mod tests {
 		}
 
 		type Set = fn(&mut Https);
-		let cases: [(&str, Set); 5] = [
+		let cases: [(&str, Set); 6] = [
+			("web::Https::provider", |https| {
+				https.provider = Some(moq_tokio::crypto::provider())
+			}),
 			("--web-https-cert", |https| https.cert = vec!["cert.pem".into()]),
 			("--web-https-key", |https| https.key = vec!["key.pem".into()]),
 			("--web-https-root", |https| https.root = vec!["ca.pem".into()]),

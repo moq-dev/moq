@@ -95,6 +95,8 @@ pub(crate) async fn proxy(upstream: SocketAddr) -> Proxy {
 fn client(bind: SocketAddr) -> Client {
 	let mut config = moq_tokio::connect::Config::default();
 	config.bind = Some(bind);
+	// Both the initial and replacement endpoints must use this exact handle.
+	config.tls.provider = Some(Arc::new(rind_rustls::default_provider()));
 	config.tls.insecure = Some(true);
 	config.timeout = Some(DIAL.into());
 	config.backoff.initial = Some(Duration::ZERO.into());

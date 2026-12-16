@@ -49,7 +49,7 @@ fn no_sha256_still_serves_files() {
 			.tls13()
 			.is_some_and(|suite| suite.common.hash_provider.algorithm() != rustls::crypto::hash::HashAlgorithm::SHA256)
 	});
-	provider.install_default().unwrap();
+	let provider = Arc::new(provider);
 
 	let dir = tempfile::tempdir().unwrap();
 	let cert_path = dir.path().join("cert.pem");
@@ -64,15 +64,30 @@ fn no_sha256_still_serves_files() {
 		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
 	)
 	.unwrap();
-	let serve = Listen {
+	let mut config = Listen {
+		provider: Some(provider.clone()),
 		cert: vec![cert_path],
 		key: vec![key_path],
 		..Default::default()
-	}
-	.load()
-	.unwrap();
+	};
+	let serve = config.load().unwrap();
 	assert!(serve.certificates().fingerprints().is_empty());
 	serve.config(Vec::new()).unwrap();
+
+	let chain = vec![cert.der().clone()];
+	let connect = Connect {
+		provider: Some(provider),
+		..Default::default()
+	};
+	for peer in [serve.peer(chain.clone()), connect.peer(chain).unwrap()] {
+		assert_eq!(peer.fingerprint(), None);
+		assert!(matches!(peer.lineage(), Err(Error::NoSha256)));
+	}
+	config.any_client_cert = true;
+	assert!(matches!(config.load(), Err(Error::NoSha256)));
+	config.any_client_cert = false;
+	config.root = config.cert.clone();
+	assert!(matches!(config.load(), Err(Error::NoSha256)));
 }
 
 #[test]
@@ -588,7 +603,8 @@ fn any_client_cert_requires_proof_of_the_leaf_key() {
 	handshake_kinds(Arc::new(client.clone()), server.clone()).unwrap();
 	// Bypass the normal key-pair check to present the same leaf with a different signer.
 	let other = Identity::generate(["other"]).unwrap();
-	let mismatched = rustls::sign::CertifiedKey::new(identity.key.rustls.cert.clone(), other.key.rustls.key.clone());
+	let signer = other.pair.sign(client.crypto_provider()).unwrap();
+	let mismatched = rustls::sign::CertifiedKey::new(vec![identity.pair.cert.clone()], signer.key.clone());
 	client.client_auth_cert_resolver = Arc::new(IdentityResolver(Arc::new(mismatched)));
 	assert!(handshake_kinds(Arc::new(client), server).is_err());
 }
@@ -645,7 +661,10 @@ fn external_resolver_answers_every_handshake() {
 	}
 
 	let identity = Identity::generate(["localhost"]).unwrap();
-	let resolver = Arc::new(Counting(identity.certified().rustls.clone(), Default::default()));
+	let resolver = Arc::new(Counting(
+		identity.pair.sign(&crypto::provider()).unwrap(),
+		Default::default(),
+	));
 	let serve = Listen {
 		resolver: Some(resolver.clone()),
 		..Default::default()
@@ -713,7 +732,7 @@ fn external_resolver_retains_client_roots() {
 async fn deprecated_serve_resolver_refuses_other_sources() {
 	let identity = Identity::generate(["localhost"]).unwrap();
 	let resolver: Arc<dyn rustls::server::ResolvesServerCert> = Arc::new(rustls::sign::SingleCertAndKey::from(
-		identity.certified().rustls.clone(),
+		identity.pair.sign(&crypto::provider()).unwrap(),
 	));
 	let mixed = Listen {
 		generate: vec!["localhost".into()],
@@ -749,7 +768,8 @@ async fn resolver_falls_through_to_loaded_certificates() {
 	}
 
 	let managed = Identity::generate(["managed.test"]).unwrap();
-	let resolver: Arc<dyn rustls::server::ResolvesServerCert> = Arc::new(Managed(managed.certified().rustls.clone()));
+	let resolver: Arc<dyn rustls::server::ResolvesServerCert> =
+		Arc::new(Managed(managed.pair.sign(&crypto::provider()).unwrap()));
 	let fallback = Identity::generate(["localhost"]).unwrap();
 	let listen = Listen {
 		resolver: Some(resolver.clone()),
@@ -777,8 +797,8 @@ async fn resolver_falls_through_to_loaded_certificates() {
 		serve.config(Vec::new()).unwrap(),
 		listen.server_config(Vec::new()).unwrap(),
 	] {
-		assert_eq!(&served(server.clone(), "managed.test"), managed.certified().leaf());
-		assert_eq!(&served(server, "localhost"), fallback.certified().leaf());
+		assert_eq!(&served(server.clone(), "managed.test"), &managed.pair.cert);
+		assert_eq!(&served(server, "localhost"), &fallback.pair.cert);
 	}
 
 	// A generated certificate falls through the same way.
@@ -802,7 +822,7 @@ async fn resolver_falls_through_to_loaded_certificates() {
 async fn listen_resolver_serves_load_and_server_config() {
 	let identity = Identity::generate(["localhost"]).unwrap();
 	let resolver: Arc<dyn rustls::server::ResolvesServerCert> = Arc::new(rustls::sign::SingleCertAndKey::from(
-		identity.certified().rustls.clone(),
+		identity.pair.sign(&crypto::provider()).unwrap(),
 	));
 	let listen = Listen {
 		resolver: Some(resolver),
@@ -828,7 +848,7 @@ async fn listen_resolver_serves_load_and_server_config() {
 #[test]
 fn peer_identity_reports_the_published_fingerprint() {
 	let identity = Identity::generate(["mesh.invalid"]).unwrap();
-	let chain = vec![identity.certified().leaf().clone()];
+	let chain = vec![identity.pair.cert.clone()];
 	let peer = PeerIdentity::from_chain(chain);
 	assert_eq!(peer.fingerprint().as_deref(), Some(identity.fingerprint()));
 }
@@ -894,6 +914,7 @@ fn lineage_ends_at_the_listener_root() {
 
 	let lineage = |chain: &[&CertificateDer<'static>]| {
 		PeerIdentity {
+			provider: crypto::provider(),
 			chain: chain.iter().map(|cert| (*cert).clone()).collect(),
 			roots: Arc::from([stranger.clone(), root.clone()]),
 		}
@@ -984,6 +1005,7 @@ fn client_roots_keep_a_rotated_out_root() {
 	load(&new);
 	assert_eq!(roots.current().len(), 2, "a reloaded root is held once");
 	let peer = PeerIdentity {
+		provider,
 		chain: vec![leaf.clone()],
 		roots: roots.current(),
 	};

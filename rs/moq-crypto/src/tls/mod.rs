@@ -289,19 +289,6 @@ pub(crate) struct Certified {
 }
 
 impl Certified {
-	/// Load `chain` and `key`, building the rustls signer and keeping the DER.
-	pub(crate) fn new(
-		provider: &crypto::Provider,
-		chain: Vec<CertificateDer<'static>>,
-		key: PrivateKeyDer<'static>,
-	) -> Result<Self> {
-		let signer = provider.key_provider.load_private_key(key.clone_key())?;
-		Ok(Self::signed(
-			provider,
-			Arc::new(rustls::sign::CertifiedKey::new(chain, signer)),
-		))
-	}
-
 	/// Wrap a loaded signer, fingerprinting its leaf on `provider`.
 	fn signed(provider: &crypto::Provider, rustls: Arc<rustls::sign::CertifiedKey>) -> Self {
 		let fingerprint = sha(provider)
@@ -312,15 +299,13 @@ impl Certified {
 
 	/// The leaf certificate, which is what a fingerprint identifies.
 	pub fn leaf(&self) -> &CertificateDer<'static> {
-		// `new` and `Identity::generate` are the only constructors and both reject an
-		// empty chain, so there is always a leaf.
+		// Generated certificates have one leaf and load_key_pair rejects empty files.
 		&self.rustls.cert[0]
 	}
 }
 
 impl fmt::Debug for Certified {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-		// Never derive: the DER private key would print in full.
 		formatter
 			.debug_struct("Certified")
 			.field("chain", &self.rustls.cert.len())
@@ -344,23 +329,25 @@ impl fmt::Debug for Certified {
 /// long as the process and a restart is a new principal.
 #[derive(Clone)]
 pub struct Identity {
-	key: Arc<Certified>,
+	pair: Arc<Generated>,
 	fingerprint: String,
 }
 
 impl Identity {
 	/// Generate a fresh identity, valid for `hostnames`.
 	///
+	/// The process default computes the pin. Each listener or dialer loads
+	/// the signing key with its own provider.
+	///
 	/// Pass the names a dialer will use in its SNI. A peer dialed by socket
 	/// address has no name to check, and pinning skips the check anyway, so one
 	/// placeholder name is enough there.
 	pub fn generate(hostnames: impl IntoIterator<Item = impl Into<String>>) -> Result<Self> {
 		let hostnames: Vec<String> = hostnames.into_iter().map(Into::into).collect();
-		let provider = crypto::provider();
-		let key = Arc::new(generate(&provider, &hostnames)?);
+		let pair = Arc::new(generate(&hostnames)?);
 		// An identity exists to be pinned, so it needs a fingerprint.
-		let fingerprint = key.fingerprint.clone().ok_or(Error::NoSha256)?;
-		Ok(Self { key, fingerprint })
+		let fingerprint = hex::encode(sha(&crypto::provider())?.hash(pair.cert.as_ref()));
+		Ok(Self { pair, fingerprint })
 	}
 
 	/// The certificate's SHA-256 fingerprint, hex encoded.
@@ -369,11 +356,6 @@ impl Identity {
 	/// The same value [`Certificates::fingerprints`] reports for the served certificate.
 	pub fn fingerprint(&self) -> &str {
 		&self.fingerprint
-	}
-
-	/// The certificate and key, in both the rustls and the DER form a backend may need.
-	pub(crate) fn certified(&self) -> Arc<Certified> {
-		self.key.clone()
 	}
 }
 
@@ -453,6 +435,11 @@ impl rustls::client::ResolvesClientCert for ReloadingClientCert {
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Connect {
+	/// Override the process-default rustls provider for this dialer.
+	#[usage(skip)]
+	#[serde(skip)]
+	pub provider: Option<crypto::Provider>,
+
 	/// Trust the TLS root at this path, encoded as PEM.
 	///
 	/// This value can be provided multiple times for multiple roots.
@@ -1032,7 +1019,7 @@ impl Connect {
 	/// [`host_name`](Self::host_name) is only validated here: a standalone caller must pass
 	/// it to its own connector as the server name, as MoQ's transports do.
 	pub fn build(&self) -> Result<rustls::ClientConfig> {
-		let provider = crypto::provider();
+		let provider = self.provider.clone().unwrap_or_else(crypto::provider);
 		let verification = self.verification()?;
 		if let Some(name) = &self.host_name {
 			server_name(name)?;
@@ -1168,6 +1155,7 @@ impl Connect {
 			return None;
 		}
 		Some(PeerIdentity {
+			provider: self.provider.clone().unwrap_or_else(crypto::provider),
 			chain,
 			roots: self.trusted.current(),
 		})
@@ -1182,7 +1170,7 @@ impl Connect {
 			if self.cert.is_some() || self.key.is_some() {
 				return Err(Error::ConflictingClientAuth);
 			}
-			let resolver = Arc::new(IdentityResolver(identity.certified().rustls.clone()));
+			let resolver = Arc::new(IdentityResolver(identity.pair.sign(builder.crypto_provider())?));
 			return Ok(builder.with_client_cert_resolver(resolver));
 		}
 
@@ -1201,12 +1189,28 @@ impl Connect {
 	}
 }
 
+/// Keep the DER so one identity can be used by roles with different signing backends.
+struct Generated {
+	cert: CertificateDer<'static>,
+	key: PrivateKeyDer<'static>,
+}
+
+impl Generated {
+	fn sign(&self, provider: &crypto::Provider) -> Result<Arc<rustls::sign::CertifiedKey>> {
+		let signer = provider.key_provider.load_private_key(self.key.clone_key())?;
+		Ok(Arc::new(rustls::sign::CertifiedKey::new(
+			vec![self.cert.clone()],
+			signer,
+		)))
+	}
+}
+
 /// Generate a self-signed certificate and key for `hostnames`.
 ///
 /// Valid for two weeks starting yesterday: WebTransport refuses anything longer,
 /// and the backdating absorbs clock drift between two hosts that have never
 /// agreed on a time source.
-fn generate(provider: &crypto::Provider, hostnames: &[String]) -> Result<Certified> {
+fn generate(hostnames: &[String]) -> Result<Generated> {
 	let key_pair = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
 
 	let mut params = rcgen::CertificateParams::new(hostnames)?;
@@ -1221,7 +1225,10 @@ fn generate(provider: &crypto::Provider, hostnames: &[String]) -> Result<Certifi
 	// Convert the rcgen types to the rustls ones.
 	let key = PrivatePkcs8KeyDer::from(key_pair.serialize_der());
 
-	Certified::new(provider, vec![cert.into()], key.into())
+	Ok(Generated {
+		cert: cert.into(),
+		key: key.into(),
+	})
 }
 
 /// Build a [`rustls::RootCertStore`] from a list of custom PEM roots.
@@ -1269,6 +1276,15 @@ pub fn init_android(env: &mut jni::Env, context: jni::objects::JObject) -> Resul
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Listen {
+	/// Override the process-default rustls provider for this listener.
+	///
+	/// With client authentication, a TLS 1.3 SHA-256 suite is required to
+	/// fingerprint every accepted certificate. An external resolver supplies
+	/// its own signing keys.
+	#[usage(skip)]
+	#[serde(skip)]
+	pub provider: Option<crypto::Provider>,
+
 	/// Load the given certificate from disk.
 	#[usage(
 		long = "listen-tls-cert",
@@ -1428,7 +1444,7 @@ impl Listen {
 	/// File-backed certificates reload on the file watcher's thread, so this needs no runtime.
 	pub fn load(&self) -> Result<Serve> {
 		self.refuse_deprecated()?;
-		let provider = crypto::provider();
+		let provider = self.provider.clone().unwrap_or_else(crypto::provider);
 		let certs = Arc::new(ServeCerts::new(provider.clone()));
 		certs.load_certs(self)?;
 		let ClientAuth { verifier, roots } = self.client_auth(provider)?;
@@ -1453,6 +1469,7 @@ impl Listen {
 			|| self.require
 			|| self.identity.is_some()
 			|| self.resolver.is_some()
+			|| self.provider.is_some()
 	}
 
 	/// The released spellings in use, each paired with what replaced it.
@@ -1518,6 +1535,10 @@ impl Listen {
 	///
 	/// QUIC and plain TLS share this policy, including TLS on the HTTPS port.
 	pub(crate) fn client_auth(&self, provider: crypto::Provider) -> Result<ClientAuth> {
+		// An accepted client certificate must always yield a fingerprint for auth.
+		if self.any_client_cert || !self.root.is_empty() {
+			sha(&provider)?;
+		}
 		match (self.root.is_empty(), self.require, self.any_client_cert) {
 			(false, _, true) | (true, true, true) => Err(Error::ConflictingClientRoots),
 			(false, _, false) => self.client_verifier(provider),
@@ -1723,6 +1744,7 @@ impl Serve {
 	/// Only pass a chain TLS accepted: nothing here re-verifies it.
 	pub fn peer(&self, chain: Vec<CertificateDer<'static>>) -> PeerIdentity {
 		PeerIdentity {
+			provider: self.0.certs.provider.clone(),
 			chain,
 			roots: self.0.roots.current(),
 		}
@@ -1738,16 +1760,22 @@ impl Serve {
 /// callers can inspect it, e.g. [`expiry`](Self::expiry).
 #[derive(Debug, Clone)]
 pub struct PeerIdentity {
+	provider: crypto::Provider,
 	chain: Vec<CertificateDer<'static>>,
 	/// Every custom root the verifying side had trusted when it built this.
 	roots: Arc<[CertificateDer<'static>]>,
 }
+
+// The chain and roots stay immutable even if a provider primitive panics.
+impl std::panic::UnwindSafe for PeerIdentity {}
+impl std::panic::RefUnwindSafe for PeerIdentity {}
 
 impl PeerIdentity {
 	/// A chain with no listener roots behind it.
 	#[cfg(test)]
 	pub(crate) fn from_chain(chain: Vec<CertificateDer<'static>>) -> Self {
 		Self {
+			provider: crypto::provider(),
 			chain,
 			roots: Arc::new([]),
 		}
@@ -1768,7 +1796,7 @@ impl PeerIdentity {
 	/// `None` for an empty chain, or when the crypto provider has no TLS 1.3 SHA-256 suite.
 	pub fn fingerprint(&self) -> Option<String> {
 		let leaf = self.chain.first()?;
-		Some(hex::encode(sha(&crypto::provider()).ok()?.hash(leaf.as_ref())))
+		Some(hex::encode(sha(&self.provider).ok()?.hash(leaf.as_ref())))
 	}
 
 	/// The peer's name: the leaf's first SAN DNS name, else its CN, else its
@@ -1816,8 +1844,7 @@ impl PeerIdentity {
 		}
 
 		let (leaf, presented) = self.chain.split_first().ok_or(Error::Empty)?;
-		let provider = crypto::provider();
-		let sha = sha(&provider)?;
+		let sha = sha(&self.provider)?;
 		let fingerprint = |der: &[u8]| hex::encode(sha.hash(der));
 		let leaf_cert = webpki::EndEntityCert::try_from(leaf).map_err(|err| Error::Lineage(err.to_string()))?;
 		let candidates: Vec<&CertificateDer<'static>> = presented.iter().chain(self.roots.iter()).collect();
@@ -1848,7 +1875,7 @@ impl PeerIdentity {
 			Err(webpki::Error::UnknownIssuer)
 		};
 		let result = leaf_cert.verify_for_usage(
-			provider.signature_verification_algorithms.all,
+			self.provider.signature_verification_algorithms.all,
 			&anchors,
 			presented,
 			UnixTime::now(),
@@ -2288,7 +2315,10 @@ impl ServeCerts {
 		}
 
 		if let Some(identity) = &config.identity {
-			certs.push(identity.certified());
+			certs.push(Arc::new(Certified::signed(
+				&self.provider,
+				identity.pair.sign(&self.provider)?,
+			)));
 		}
 
 		self.set_certs(certs);
@@ -2306,7 +2336,10 @@ impl ServeCerts {
 			return Ok(existing.clone());
 		}
 
-		let certified = Arc::new(generate(&self.provider, hostnames)?);
+		let certified = Arc::new(Certified::signed(
+			&self.provider,
+			generate(hostnames)?.sign(&self.provider)?,
+		));
 		*generated = Some(certified.clone());
 		Ok(certified)
 	}

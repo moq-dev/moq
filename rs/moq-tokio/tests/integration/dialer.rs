@@ -87,6 +87,7 @@ async fn a_dialer_leaves_from_the_listener_and_closes_only_its_dials() {
 async fn closing_the_listener_ends_quic_redials() {
 	let (peer, mut sessions) = peer().await;
 	let mut config = moq_tokio::listen::Config::default();
+	config.tls.provider = Some(std::sync::Arc::new(rind_rustls::default_provider()));
 	config.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.tls.generate = vec!["localhost".into()];
 	let listener = config.init(Default::default()).unwrap().listen().await.unwrap();
@@ -94,6 +95,11 @@ async fn closing_the_listener_ends_quic_redials() {
 	config.connect = template();
 	config.connect.websocket.enabled = Some(true);
 	config.dialer = listener.dialer();
+	let mut mismatch = config.clone();
+	mismatch.connect.tls.provider = Some(moq_tokio::crypto::provider());
+	assert!(mismatch.dialable(&"moqt://localhost/".parse().unwrap()).is_err());
+	assert!(mismatch.init().is_err(), "the endpoint uses a different provider");
+	// An unset provider inherits the listener's handle, including on redial.
 	let client = config.init().unwrap();
 	let connection = socket_step(connect(&client, peer)).await.unwrap();
 	let _session = socket_step(sessions.recv()).await.unwrap();

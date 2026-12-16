@@ -3408,8 +3408,10 @@ impl Cluster {
 				.collect();
 		}
 		if let Some(fingerprint) = target.and_then(|target| target.fingerprint.as_deref()) {
-			connect.tls = moq_tokio::tls::Connect::default();
-			connect.tls.fingerprint = vec![fingerprint.to_string()];
+			let mut pinned = moq_tokio::tls::Connect::default();
+			pinned.provider = connect.tls.provider;
+			pinned.fingerprint = vec![fingerprint.to_string()];
+			connect.tls = pinned;
 		}
 		let mut quic = self.shared.quic.as_deref().cloned().unwrap_or_default();
 		self.shared.peer_quic.dial(&mut quic);

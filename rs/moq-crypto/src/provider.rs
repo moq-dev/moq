@@ -13,9 +13,8 @@ pub type Provider = Arc<CryptoProvider>;
 
 /// Return rustls' process-default provider, first installing rind's when none is installed.
 ///
-/// Every config the transports build reads this one handle, so a dial always runs on its
-/// endpoint's provider. Install yours with [`CryptoProvider::install_default`] before anything
-/// calls this, as rustls' own builders require: afterwards, rustls refuses another install.
+/// TLS configs without an explicit provider use this handle. To change the default,
+/// call [`CryptoProvider::install_default`] before anything calls this.
 pub fn provider() -> Provider {
 	if let Some(installed) = CryptoProvider::get_default() {
 		return installed.clone();
@@ -29,8 +28,7 @@ pub fn provider() -> Provider {
 
 /// Return a rind rustls provider, whatever the process installed.
 ///
-/// For crypto that stays on rind. It is not the handle [`provider`] installs, so the transports
-/// never build on it.
+/// This is a distinct handle from the one [`provider`] installs.
 pub fn rind() -> Provider {
 	static RIND: LazyLock<Provider> = LazyLock::new(|| Arc::new(rind_rustls::default_provider()));
 	RIND.clone()
