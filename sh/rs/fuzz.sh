@@ -30,11 +30,6 @@ if [[ ${#shims[@]} -ne 1 ]]; then
     echo "rs: expected one fuzz target named $target, found ${#shims[@]}: ${shims[*]}" >&2
     exit 1
 fi
-# The shim's directory is named after its crate. Weekly's fuzz job finds the corpus
-# directory to cache the same way (.github/workflows/suite-weekly.yml, Locate corpus).
-crate=$(basename "$(dirname "${shims[0]}")")
-dir=rs/$crate/fuzz
-
 if ! command -v cargo-fuzz >/dev/null 2>&1; then
     echo "rs: cargo-fuzz is missing: cargo install --locked cargo-fuzz" >&2
     exit 1
@@ -49,11 +44,14 @@ if ! sysroot=$(rustup run nightly rustc --print sysroot 2>/dev/null); then
     fi
 fi
 
+corpora=("fuzz/corpus/$target")
+mkdir -p "${corpora[0]}"
 if [[ "$action" == run ]]; then
+    crate=$(basename "$(dirname "${shims[0]}")")
     # By manifest, since a crate may also depend on its own published release (qmux, moq-auth).
-    cargo run --locked -q --manifest-path rs/"$crate"/Cargo.toml --features _fuzz --example fuzz-seeds -- "$dir"/seeds
+    cargo run --locked -q --manifest-path rs/"$crate"/Cargo.toml --features _fuzz --example fuzz-seeds -- fuzz/seeds
+    corpora+=("fuzz/seeds/$target")
 fi
-mkdir -p "$dir"/corpus/"$target"
 
 # fuzz/ is its own workspace, so nothing building the root one compiles libFuzzer. Its
 # gitignored lockfile starts from the root's every time, so the crates under test resolve
@@ -74,8 +72,4 @@ export PATH="$sysroot/bin:$PATH"
 # Fail here before an overflow becomes a hard error on stable.
 export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-D recursion_depth_exceeding_limit"
 
-corpora=("$dir"/corpus/"$target")
-if [[ "$action" == run ]]; then
-    corpora+=("$dir"/seeds/"$target")
-fi
 cargo fuzz "$action" --fuzz-dir fuzz "$target" "${corpora[@]}" "$@"

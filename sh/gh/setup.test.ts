@@ -167,12 +167,8 @@ test("weekly fuzzing restores and saves minimized target-specific corpora", asyn
 	expect(run).toBeGreaterThan(restore);
 	expect(minimize).toBeGreaterThan(run);
 	expect(save).toBeGreaterThan(minimize);
-	// A concrete path: a glob over rs/* restores a renamed crate's directory and breaks the workspace.
-	const locate = steps.findIndex((step: Step) => step.id === "corpus");
-	expect(locate).toBeGreaterThan(0);
-	expect(restore).toBeGreaterThan(locate);
 	const cached = steps[restore].with;
-	expect(cached.path).toBe("${{ steps.corpus.outputs.path }}");
+	expect(cached.path).toBe("fuzz/corpus/${{ matrix.target }}");
 	expect(cached.key).toContain("${{ matrix.target }}");
 	expect(cached.key).toContain("${{ github.run_id }}-${{ github.run_attempt }}");
 	expect(cached.key).toStartWith(cached["restore-keys"].trim());
@@ -186,6 +182,7 @@ test("weekly fuzzing restores and saves minimized target-specific corpora", asyn
 	const replay = steps.findIndex((step: Step) => step.name === "Replay minimized wire corpus in js/net");
 	expect(replay).toBeGreaterThan(minimize);
 	expect(replay).toBeLessThan(save);
+	expect(steps[replay].env.CORPUS).toBe(cached.path);
 	expect(steps[replay].run).toContain("just rs fuzz-corpus");
 	expect(steps[minimize].run).toBe("nix develop .#rs --command just rs fuzz --minimize ${{ matrix.target }}");
 	expect(steps.find((step: Step) => step.name === "Preserve failure inputs").if).toBe("${{ failure() }}");

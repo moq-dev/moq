@@ -16,7 +16,7 @@ The targets are `packet`, `params`, `streamid`, `streams`, `frame`, `connection`
 Extra arguments pass through to libFuzzer, so `just rs fuzz connection -- -max_total_time=300`
 bounds a run.
 
-The Nightly workflow runs every target for five minutes, resumes from the previous run's
+The Weekly workflow runs every target for five minutes, resumes from the previous run's
 minimized corpus, and uploads failure inputs as workflow artifacts.
 
 ## How it fits together
@@ -29,11 +29,9 @@ module (`src/fuzz.rs`), and the shims are one line each. Two reasons:
 - `just check` replays the same bodies on the pinned stable toolchain, so a crash found
   here becomes a regression test that CI runs without anyone installing cargo-fuzz.
 
-`just rs fuzz` regenerates `seeds/` from `kuic::fuzz::seeds()` before each run, so
-the corpus follows the code instead of rotting beside it. libFuzzer writes what it
-discovers to `corpus/<target>/`, which is kept across runs and gitignored along with
-`seeds/`. `just rs fuzz --minimize <target>` shrinks
-the corpus once it has grown.
+`just rs fuzz` regenerates `fuzz/seeds/<target>/` from `kuic::fuzz::seeds()`
+before each run. libFuzzer saves discoveries in `fuzz/corpus/<target>/`. Git ignores
+both directories. `just rs fuzz --minimize <target>` shrinks only the saved corpus.
 
 Every target is a binary of the one `fuzz/` package at the repository root, its own
 workspace so nothing else compiles libFuzzer. Call `cargo fuzz` directly from the root

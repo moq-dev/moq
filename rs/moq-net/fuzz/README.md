@@ -31,7 +31,7 @@ Weekly replays each minimized `lite`, `ietf`, `varint`, `announce` and `path` co
 From the repository root, after `just js install frozen`, replay a directory locally with
 
 ```bash
-just rs fuzz-corpus lite rs/moq-net/fuzz/corpus/lite
+just rs fuzz-corpus lite fuzz/corpus/lite
 ```
 
 Each line is one observation. A wire record's hex starts **after** the selectors.
@@ -63,11 +63,9 @@ module (`src/fuzz.rs`), and the shims are one line each. Two reasons:
 - `just check` replays the same bodies on the pinned stable toolchain, so a crash found
   here becomes a regression test that CI runs without anyone installing cargo-fuzz.
 
-`just rs fuzz` regenerates `seeds/` from `moq_net::fuzz::seeds()` before each run, so
-the corpus follows the dispatch instead of rotting beside it. libFuzzer writes what it
-discovers to `corpus/<target>/`, which is kept across runs and gitignored along with
-`seeds/`. `just rs fuzz --minimize <target>` shrinks
-the corpus once it has grown.
+`just rs fuzz` regenerates `fuzz/seeds/<target>/` from `moq_net::fuzz::seeds()`
+before each run. libFuzzer saves discoveries in `fuzz/corpus/<target>/`. Git ignores
+both directories. `just rs fuzz --minimize <target>` shrinks only the saved corpus.
 
 Every target is a binary of the one `fuzz/` package at the repository root, its own
 workspace so nothing else compiles libFuzzer. Call `cargo fuzz` directly from the root
@@ -126,7 +124,7 @@ serve a group, subscribe, fetch) at every version, so the fuzzer starts past SET
 minute run makes about 25,000 executions at 50 to 90 a second, and coverage still climbs at
 the end: the next fifteen minutes add about 4% more edges.
 
-`seeds/` also holds length prefixes at and one past each cap (a moq-lite message's size,
+`fuzz/seeds/<target>/` also holds length prefixes at and one past each cap (a moq-lite message's size,
 a moq-transport length, a frame, a property or extension block), so every rejection path
 starts with an input beside it.
 

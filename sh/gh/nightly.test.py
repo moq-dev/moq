@@ -571,10 +571,10 @@ class FuzzTest(unittest.TestCase):
             target = root / "fuzz/fuzz_targets/moq-net/lite.rs"
             target.parent.mkdir(parents=True)
             target.touch()
-            corpus = root / "rs/moq-net/fuzz/corpus/lite"
+            corpus = root / "fuzz/corpus/lite"
             corpus.mkdir(parents=True)
             (corpus / "discovery").write_bytes(b"from the previous run")
-            seeds = root / "rs/moq-net/fuzz/seeds/lite"
+            seeds = root / "fuzz/seeds/lite"
             seeds.mkdir(parents=True)
             (seeds / "generated").write_bytes(b"generated seed")
             (root / "Cargo.lock").write_text("root lockfile")
@@ -621,15 +621,15 @@ class FuzzTest(unittest.TestCase):
             calls,
             [
                 "run --locked -q --manifest-path rs/moq-net/Cargo.toml --features _fuzz --example fuzz-seeds -- "
-                "rs/moq-net/fuzz/seeds",
-                "fuzz run --fuzz-dir fuzz lite rs/moq-net/fuzz/corpus/lite rs/moq-net/fuzz/seeds/lite -- -runs=2",
+                "fuzz/seeds",
+                "fuzz run --fuzz-dir fuzz lite fuzz/corpus/lite fuzz/seeds/lite -- -runs=2",
             ],
         )
 
     def test_minimization_only_rewrites_the_evolved_corpus(self):
         result, calls = self.run_fuzz("--minimize", "lite")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls, ["fuzz cmin --fuzz-dir fuzz lite rs/moq-net/fuzz/corpus/lite"])
+        self.assertEqual(calls, ["fuzz cmin --fuzz-dir fuzz lite fuzz/corpus/lite"])
 
     def test_every_shim_is_a_target_of_the_fuzz_package(self):
         # sh/rs/fuzz.sh finds a target by its shim; cargo-fuzz builds it by its `[[bin]]`.
