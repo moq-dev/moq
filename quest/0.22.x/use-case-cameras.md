@@ -22,7 +22,3 @@ and `moq-rtsp`.
 - Add a row to `doc/concept/use-case/index.md`.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [Comparison page](/quest/0.22.x/use-case-compare.md) - same doc set

@@ -53,7 +53,7 @@ It opens the watch, publish, and stats pages in your browser (or visit <http://l
 
 ## What You Can Build
 
-Pick your use case to jump straight to the docs, tools, and source folders:
+[Compare MoQ, WebRTC, and LL-HLS](https://doc.moq.dev/concept/use-case/compare) or pick a use case below.
 
 | Use case | Replaces | Tools & libraries in this repo | Docs |
 | --- | --- | --- | --- |

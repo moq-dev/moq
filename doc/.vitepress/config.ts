@@ -211,6 +211,7 @@ export default defineConfig({
 							text: "Use cases",
 							link: "/concept/use-case/",
 							items: [
+								{ text: "MoQ, WebRTC, or LL-HLS?", link: "/concept/use-case/compare" },
 								{ text: "vs HLS/DASH", link: "/concept/use-case/distribution" },
 								{ text: "vs RTMP/SRT", link: "/concept/use-case/contribution" },
 								{ text: "vs WebRTC", link: "/concept/use-case/conferencing" },
