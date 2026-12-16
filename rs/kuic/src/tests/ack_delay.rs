@@ -286,7 +286,12 @@ struct Direction {
 fn run(seed: u64, delay: Duration, workload: Workload) -> Packets {
 	entropy::reseed(seed);
 	let (mut pair, client) = pair(delay, LATENCY);
-	let (client_ch, server_ch) = pair.connect_with(client);
+	// Isolate the advertised delay on the one-way path. An adaptive sender
+	// changes when flow-control frames come back, hiding the piggyback opportunity.
+	let (client_ch, server_ch) = match workload {
+		Workload::Video { bidirectional: false } => pair.connect_without_ack_frequency(client),
+		_ => pair.connect_with(client),
+	};
 	pair.drive();
 	pair.to_server.bottleneck = Some(Bottleneck::new(RATE, BUFFER, false));
 	pair.to_client.bottleneck = Some(Bottleneck::new(RATE, BUFFER, false));
@@ -425,7 +430,7 @@ fn run(seed: u64, delay: Duration, workload: Workload) -> Packets {
 }
 
 /// Video one way: the receiver has nothing to ride on, so its ACKs go alone at whatever pace the
-/// sender's adaptive ACK_FREQUENCY or the Ack-Eliciting Threshold sets, either way. The sender
+/// default Ack-Eliciting Threshold sets. The sender
 /// acknowledges the receiver's flow-control frames, and at 50 ms every such ACK waits for the
 /// next frame, 33 ms on, rather than going alone when 25 ms runs out first.
 #[test]

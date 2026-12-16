@@ -272,7 +272,7 @@ impl Controller for Cubic {
     }
 
     /// Slow start until a congestion event sets ssthresh, and again after an undo restores it
-    fn in_startup(&self) -> bool {
+    fn needs_dense_acks(&self) -> bool {
         self.state.ssthresh == u64::MAX
     }
 

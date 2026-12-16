@@ -157,11 +157,11 @@ fn reordering_ack_declares_loss() {
 
 struct Script {
 	window: u64,
-	in_startup: bool,
+	needs_dense_acks: bool,
 	request: Option<(u64, Duration)>,
 }
 
-/// A controller whose window and Startup phase the test sets
+/// A controller whose window and ACK requirements the test sets
 #[derive(Clone)]
 struct Scripted {
 	scripts: Arc<Scripts>,
@@ -183,8 +183,8 @@ impl Controller for Scripted {
 		self.scripts.paths.lock().unwrap()[self.index].request = Some((threshold, delay));
 	}
 
-	fn in_startup(&self) -> bool {
-		self.scripts.paths.lock().unwrap()[self.index].in_startup
+	fn needs_dense_acks(&self) -> bool {
+		self.scripts.paths.lock().unwrap()[self.index].needs_dense_acks
 	}
 
 	fn window(&self) -> u64 {
@@ -207,10 +207,10 @@ struct Scripts {
 }
 
 impl Scripts {
-	fn set(&self, n: usize, in_startup: bool, window: u64) {
+	fn set(&self, n: usize, needs_dense_acks: bool, window: u64) {
 		let mut paths = self.paths.lock().unwrap();
 		paths[n].window = window;
-		paths[n].in_startup = in_startup;
+		paths[n].needs_dense_acks = needs_dense_acks;
 	}
 }
 
@@ -220,7 +220,7 @@ impl Factory for Scripts {
 			let mut paths = self.paths.lock().unwrap();
 			paths.push(Script {
 				window: 10 * u64::from(init.mtu),
-				in_startup: true,
+				needs_dense_acks: true,
 				request: None,
 			});
 			paths.len() - 1
@@ -279,10 +279,10 @@ fn ping(pair: &mut Pair, client_ch: ConnectionHandle) -> Vec<(u64, u64)> {
 	thresholds(&sent_ack_frequency(pair, Pair::drive))
 }
 
-/// Leaving Startup with too small a window does not latch the gate open. Once a request
-/// actually went out, a return to Startup continues to track the window.
+/// Relaxing the ACK requirement with too small a window does not latch the gate open. Once a request
+/// went out, kuic tracks the window even if the controller needs dense ACKs again.
 #[test]
-fn startup_gates_only_the_first_request() {
+fn dense_acks_gate_only_the_first_request() {
 	let _guard = subscribe();
 	let (mut pair, client_ch, _, scripts) = scripted_client();
 	let window = quarters(pair.client_conn_mut(client_ch), 6);

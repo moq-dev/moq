@@ -1,4 +1,4 @@
-//! [`Controller::in_startup`] reports each controller's Startup, or slow start, as it stands.
+//! Dense ACK feedback during initial congestion window growth.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,12 +35,45 @@ fn bbr3_leaves_startup_at_full_bandwidth() {
     let mut now = start;
     for _ in 0..4 {
         round(&mut *bbr, &mut delivery, &mut now, u64::MAX);
-        assert!(bbr.in_startup());
+        assert!(bbr.needs_dense_acks());
     }
     for _ in 0..4 {
         round(&mut *bbr, &mut delivery, &mut now, 40);
     }
-    assert!(!bbr.in_startup());
+    assert!(!bbr.needs_dense_acks());
+}
+
+/// Application-limited samples keep BBR3 in Startup, even after window growth stops.
+#[test]
+fn bbr3_relaxes_dense_acks_during_app_limited_startup() {
+    let mut now = Instant::ZERO;
+    let mut bbr = Arc::new(bbr3::Config::default()).build(Init::new(now, MSS, RTT));
+    let mut delivery = Delivery::default();
+    let initial_window = bbr.window();
+    for _ in 0..initial_window.div_ceil(u64::from(MSS)) {
+        assert!(bbr.needs_dense_acks());
+        bbr.on_app_limited(0, &mut delivery);
+        round(&mut *bbr, &mut delivery, &mut now, 1);
+    }
+    assert!(!bbr.needs_dense_acks());
+
+    // A non-application-limited round resets the count even after window growth stops.
+    round(&mut *bbr, &mut delivery, &mut now, 1);
+    assert!(bbr.needs_dense_acks());
+    for dense in [true, true, false] {
+        bbr.on_app_limited(0, &mut delivery);
+        round(&mut *bbr, &mut delivery, &mut now, 1);
+        assert_eq!(bbr.needs_dense_acks(), dense);
+    }
+
+    // Window pressure matters in both the current round and the previous one.
+    bbr.on_cwnd_limited();
+    assert!(bbr.needs_dense_acks());
+    for dense in [true, false] {
+        bbr.on_app_limited(0, &mut delivery);
+        round(&mut *bbr, &mut delivery, &mut now, 1);
+        assert_eq!(bbr.needs_dense_acks(), dense);
+    }
 }
 
 /// CUBIC is in slow start until its first congestion event, and back in it when that event proves
@@ -52,7 +85,7 @@ fn cubic_leaves_slow_start_at_first_loss() {
     let mut delivery = Delivery::default();
     let mut now = start;
     round(&mut *cubic, &mut delivery, &mut now, u64::MAX);
-    assert!(cubic.in_startup());
+    assert!(cubic.needs_dense_acks());
 
     let sent = Sent::new(now, MSS, u64::from(MSS));
     let packet = delivery.on_sent(sent);
@@ -60,9 +93,9 @@ fn cubic_leaves_slow_start_at_first_loss() {
     let loss = Loss::new(now, &lost, 0);
     delivery.on_loss(&loss);
     cubic.on_loss(loss, &delivery);
-    assert!(!cubic.in_startup());
+    assert!(!cubic.needs_dense_acks());
 
     cubic.on_spurious_loss();
     assert_eq!(cubic.metrics().ssthresh, Some(u64::MAX));
-    assert!(cubic.in_startup());
+    assert!(cubic.needs_dense_acks());
 }

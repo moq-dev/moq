@@ -1585,12 +1585,16 @@ impl Bbr3 {
         self.set_cwnd(newly_acked);
     }
 
+    fn growing_window(&self) -> bool {
+        self.cwnd < self.max_inflight || self.delivered < self.initial_cwnd
+    }
+
     /// equivalent to BBRSetCwnd <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.6.4.6>
     fn set_cwnd(&mut self, newly_acked: u64) {
         self.update_max_inflight();
         if self.full_bw_reached {
             self.cwnd = Ord::min(self.cwnd + newly_acked, self.max_inflight);
-        } else if self.cwnd < self.max_inflight || self.delivered < self.initial_cwnd {
+        } else if self.growing_window() {
             self.cwnd += newly_acked;
         }
         self.cwnd = Ord::max(self.cwnd, self.min_pipe_cwnd);
@@ -2412,8 +2416,14 @@ impl Controller for Bbr3 {
         self.max_ack_delay = requested_max_ack_delay;
     }
 
-    fn in_startup(&self) -> bool {
+    fn needs_dense_acks(&self) -> bool {
+        // A round can start on an application-limited sample even while a keyframe
+        // fills the window. Wait for a whole round without blocking on it.
         self.state == BbrState::Startup
+            && (self.app_limited_rounds < MAX_FULL_BW_COUNT
+                || self.is_cwnd_limited
+                || self.cwnd_limited_this_round
+                || self.growing_window())
     }
 
     fn window(&self) -> u64 {
@@ -8395,7 +8405,7 @@ mod test {
     fn spurious_startup_exit_resumes_startup_after_probe_rtt() {
         let mut sim = scripted();
         sim.round(0, 100, 10 * MS);
-        assert!(sim.bbr.in_startup());
+        assert_eq!(sim.bbr.state, BbrState::Startup);
         // Lose six discontiguous packets of the next round.
         let first = sim.pn;
         sim.send(10 * MS, 100);
@@ -8422,8 +8432,6 @@ mod test {
             assert!(now < 1000 * MS, "ProbeRTT never ended");
         }
         assert_eq!(sim.bbr.state, BbrState::Startup);
-        // Back in Startup, which it reports as such
-        assert!(sim.bbr.in_startup());
     }
 
     /// Packet size for the packet identity tests.

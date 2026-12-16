@@ -4,9 +4,9 @@ use crate::{Duration, VarInt};
 
 /// Test override for the adaptive sender's acknowledgement policy
 ///
-/// With 1-RTT keys and peer support, this pins the ack-eliciting threshold even during Startup.
-/// The effective delay and reordering threshold still follow the path. A reordering change or
-/// a delay change of more than 25% triggers another request.
+/// With 1-RTT keys and peer support, this pins the ack-eliciting threshold even while
+/// the controller needs dense ACKs. The effective delay and reordering threshold still follow
+/// the path. A reordering change or a delay change of more than 25% triggers another request.
 ///
 /// The implementation follows
 /// [draft-ietf-quic-ack-frequency-14](https://www.ietf.org/archive/id/draft-ietf-quic-ack-frequency-14.html),
