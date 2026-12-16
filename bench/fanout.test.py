@@ -1,11 +1,10 @@
 import importlib.util
 import json
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-
-import tomllib
 
 spec = importlib.util.spec_from_file_location("fanout", Path(__file__).with_name("fanout.py"))
 fanout = importlib.util.module_from_spec(spec)

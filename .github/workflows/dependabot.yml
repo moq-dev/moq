@@ -1,7 +1,7 @@
 name: Dependabot
 
 # Requests landing for Dependabot updates through the same pinned-head gate
-# as other PRs. dependabot.yml holds new versions for seven days.
+# as other PRs. dependabot.yml holds new versions for one day.
 #
 # `pull_request_target` rather than `pull_request`: Dependabot runs with a
 # read-only token and no access to secrets, so a `pull_request` run could

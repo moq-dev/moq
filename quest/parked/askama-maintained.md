@@ -16,5 +16,5 @@ its template syntax. Verify binding generation after the upgrade.
 
 ## Related
 
-- [Dependency audit](/quest/0.22.x/audit-deps.md) - recheck the rest of the dependency graph
+- [Dependency audit](/quest/0.24/audit-deps.md) - recheck the rest of the dependency graph
 - [Switch to rust2's exporter](/quest/0.23/ffi-exporter.md) - askama reaches the lock only through `uniffi_bindgen`, which that switch deletes

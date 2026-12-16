@@ -10,10 +10,9 @@ import functools
 import json
 import re
 import subprocess
+import tomllib
 import unittest
 from pathlib import Path
-
-import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 

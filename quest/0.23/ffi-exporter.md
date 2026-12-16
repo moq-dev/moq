@@ -106,8 +106,10 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
   `pyproject.toml`. `release-swift-lib.yml`, `release-py.yml`, and
   `sh/swift/{package,verify,publish}.sh` keep packaging the hand-written
   wrappers, against the new FFI package.
-  - ✅ Floors rise to Python 3.11 (the stable ABI's first with the buffer
-    protocol), macOS 13 and Swift 6.2, with iOS 16 unchanged, and moq-ffi
+  - ✅ Keep the Python 3.11 floor set by the
+    [maintainer decision](https://github.com/moq-dev/moq/pull/11817#issuecomment-7714900395)
+    (the stable ABI's first with the buffer protocol). Raise the floors to
+    macOS 13 and Swift 6.2, with iOS 16 unchanged. moq-ffi
     ships no sdist, since a source build needs the nightly exporter
     (rejected: keep Python 3.10; keep macOS 12.3 by gating `Swift.Duration`
     APIs; a pre-exported sdist).
@@ -260,7 +262,7 @@ generated C type names become CamelCase, every generated C async callback gains
 `bool cancelled`, the generated record
 `MoqAudioEncoderFinished` becomes `MoqAudioEncoderFinish` in every language,
 the FFI Swift module
-becomes `MoqFfi`, moq-ffi's floors rise to Python 3.11, macOS 13, and Swift
+becomes `MoqFfi`, moq-ffi's floors rise to macOS 13 and Swift
 6.2 with no sdist, and any other generated name the wrappers
 re-export may change, each listed in the PR.
 Wire: none.

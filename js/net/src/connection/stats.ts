@@ -97,8 +97,9 @@ export interface Probe {
 }
 
 /**
- * The W3C `WebTransportConnectionStats` fields we consume and QMux send-credit counters.
- * `getStats()` is not in TypeScript's DOM lib yet, so it is declared here.
+ * The counters we read from `getStats()` and QMux send-credit counters.
+ * TypeScript's `WebTransportConnectionStats` still omits `estimatedSendRate`,
+ * `bytesSent`, and `bytesLost`.
  *
  * @internal
  */

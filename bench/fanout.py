@@ -13,9 +13,8 @@ import math
 import os
 import re
 import subprocess
-from pathlib import Path
-
 import tomllib
+from pathlib import Path
 
 # Group deliveries per measurement: subscribers times cycles, so every subscriber count
 # runs about as long. The session harness costs about ten times the model's per group, and

@@ -6,12 +6,11 @@ import json
 import sys
 import tempfile
 import threading
+import tomllib
 import unittest
 import unittest.mock
 from pathlib import Path
 from types import SimpleNamespace
-
-import tomllib
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("replay", HERE / "replay.py")

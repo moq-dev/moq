@@ -133,4 +133,4 @@ behavior follows quinn's fixes.
 
 ## Related
 
-- [Dependency audit](/quest/0.22.x/audit-deps.md) - covers crates cargo-deny can see
+- [Dependency audit](/quest/0.24/audit-deps.md) - covers crates cargo-deny can see

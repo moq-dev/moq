@@ -10,7 +10,7 @@ description: Async pub/sub for Python via the moq-rs package
 `moq-rs` on PyPI (the `moq` name was taken), imported as `moq`. It wraps the
 generated `moq-ffi` bindings in asyncio: async context managers for sessions,
 async iterators for announcements, groups, and frames, and no `Moq` prefixes.
-Python 3.10+, with wheels for Linux x86\_64/aarch64, macOS arm64, and Windows
+Python 3.11+, with wheels for Linux x86\_64/aarch64, macOS arm64, and Windows
 x64.
 
 `moq.media` owns catalog snapshots, encoded-media importers, and container consumers.
