@@ -415,6 +415,7 @@ impl Config {
 /// The settings only an embedder can set, which no file or flag spells.
 struct Programmatic {
 	cluster_shutdown: Option<crate::shutdown::Observer>,
+	stats_registry: moq_net::stats::Config,
 	listen_provider: Option<moq_tokio::crypto::Provider>,
 	connect_provider: Option<moq_tokio::crypto::Provider>,
 	https_provider: Option<moq_tokio::crypto::Provider>,
@@ -441,6 +442,7 @@ impl Programmatic {
 		let tls = &config.listen.tls;
 		Self {
 			cluster_shutdown: config.cluster_shutdown.clone(),
+			stats_registry: config.stats.registry.clone(),
 			listen_provider: config.listen.tls.provider.clone(),
 			connect_provider: config.connect.tls.provider.clone(),
 			https_provider: config.web.https.provider.clone(),
@@ -467,6 +469,7 @@ impl Programmatic {
 
 	fn restore(self, config: &mut Config) {
 		config.cluster_shutdown = self.cluster_shutdown;
+		config.stats.registry = self.stats_registry;
 		config.listen.tls.provider = self.listen_provider;
 		config.connect.tls.provider = self.connect_provider;
 		config.web.https.provider = self.https_provider;
@@ -1755,6 +1758,7 @@ max_streams = 64
 		let custom: Arc<dyn kongest::Factory + Send + Sync> = Arc::new(kongest::Unlimited);
 		let mut config = parsed.config;
 		config.listen.implementation = Some("listener/1".into());
+		config.stats.registry.tracks = true;
 		config.connect.implementation = Some("dialer/2".into());
 		config.connect.backoff.healthy = Some(std::time::Duration::from_secs(7).into());
 		config.quic.congestion_control = Some(moq_tokio::quic::CongestionControl::Custom(custom.clone()));
@@ -1777,6 +1781,7 @@ max_streams = 64
 		merge(&mut kept, "[cluster]\nmax_hops = 7\n").unwrap();
 		assert_eq!(kept.cluster.max_hops, Some(7), "the file was merged");
 		assert_eq!(kept.listen.implementation.as_deref(), Some("listener/1"));
+		assert!(kept.stats.registry.tracks);
 		assert_eq!(kept.connect.implementation.as_deref(), Some("dialer/2"));
 		assert_eq!(
 			kept.connect.backoff.healthy,

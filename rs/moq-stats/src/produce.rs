@@ -24,6 +24,15 @@ use crate::{
 pub struct Config {
 	/// Origin the stats broadcast is created on.
 	pub origin: origin::Producer,
+	/// Collection settings. The publisher always adds its own prefix exclusions.
+	///
+	/// Before calling [`Producer::new`], keep the handle returned by
+	/// [`track_excluded_egress`](moq_net::stats::Config::track_excluded_egress)
+	/// on this field to measure delivered frame bytes for a prefix and tier.
+	/// A registration for [`Self::prefix`] covers direct reads of the node and
+	/// root broadcasts. Reads through a root mount are counted under the
+	/// requested absolute path, so register `<root>/<prefix>` separately.
+	pub registry: moq_net::stats::Config,
 	/// Top-level path stats are published under (default `.stats`), never empty. The full
 	/// advertised path is `<prefix>/node/<node>` (or `<prefix>/node` when
 	/// `node` is unset), announced under a fresh [`Identity`](moq_net::Identity) each time. Also the
@@ -82,6 +91,7 @@ pub struct Config {
 impl std::fmt::Debug for Config {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("Config")
+			.field("registry", &self.registry)
 			.field("prefix", &self.prefix)
 			.field("node", &self.node)
 			.field("interval", &self.interval)
@@ -98,6 +108,7 @@ impl Config {
 	pub fn new(origin: origin::Producer) -> Self {
 		Self {
 			origin,
+			registry: Default::default(),
 			prefix: ".stats".parse().expect("a constant prefix parses"),
 			node: None,
 			interval: Duration::from_secs(1),
@@ -105,6 +116,12 @@ impl Config {
 			linger: DEFAULT_LINGER,
 			roots: false,
 		}
+	}
+
+	/// Set the collection settings used to build the registry. See [`Self::registry`].
+	pub fn with_registry(mut self, registry: moq_net::stats::Config) -> Self {
+		self.registry = registry;
+		self
 	}
 
 	/// Override the top-level prefix (default `.stats`). [`Producer::new`] refuses an empty one.
@@ -188,6 +205,7 @@ impl Producer {
 		}
 		let Config {
 			origin,
+			registry,
 			prefix,
 			node,
 			interval,
@@ -201,7 +219,7 @@ impl Producer {
 		let node = node.filter(|p| !p.is_empty());
 
 		let path = Path::new(prefix.as_str()).map_err(crate::Error::InvalidPrefix)?;
-		let mut registry = moq_net::stats::Config::new().with_exclude(prefix.clone());
+		let mut registry = registry.with_exclude(prefix.clone());
 		if roots {
 			// Where a relay mounts each root's view: a read there counts as no root's traffic.
 			registry = registry.with_exclude_rooted(prefix);
@@ -2440,6 +2458,38 @@ mod tests {
 		use futures::FutureExt;
 		let mut group = track.next_group().now_or_never()?.expect("ok")?;
 		group.read_frame().now_or_never()?.expect("ok")
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn excluded_egress_counts_the_delivered_stats_frame_without_a_traffic_row() {
+		let origin = produce_origin();
+		let mut config = Config::new(origin.clone()).with_prefix(".metrics".parse().unwrap());
+		let tier = Tier::new(Path::from_static("viewer"));
+		let total = config
+			.registry
+			.track_excluded_egress(config.prefix.clone(), tier.clone());
+		let producer = spawned(Producer::new(config));
+		let session = producer
+			.registry()
+			.tier(tier)
+			.session(moq_net::stats::SessionInfo::new(Path::empty()));
+		let consumer = origin.consume().with_stats(session);
+		let broadcast = consumer
+			.follow(".metrics/node", None)
+			.unwrap()
+			.available()
+			.await
+			.unwrap()
+			.unwrap();
+		let mut track = subscribe(&broadcast, TOTALS_TRACK).await;
+		let mut group = track.next_group().await.unwrap().unwrap();
+		assert_eq!(total.bytes(), 0);
+		let frame = group.read_frame().await.unwrap().unwrap();
+		assert!(!frame.payload.is_empty());
+		let mut report = Report::default();
+		producer.registry().report(&mut report, moq_net::clock::Instant::now());
+		assert!(report.traffic.is_empty());
+		assert_eq!(total.bytes(), frame.payload.len() as u64);
 	}
 
 	/// The advertised path appends a multi-segment node and drops an empty

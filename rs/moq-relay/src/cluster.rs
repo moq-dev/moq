@@ -4261,15 +4261,21 @@ mod tests {
 	}
 
 	/// With root stats on, a client scoped to a root reads that root's view at
-	/// `.stats/node` under it, cannot publish there, and reading it counts nowhere.
+	/// `.stats/node` under it, cannot publish there, and generates no traffic row.
 	#[tokio::test(start_paused = true)]
 	async fn a_root_reads_its_own_stats() {
-		let cluster = Cluster::spawn(Options::default().with_stats(crate::stats::Config {
-			enabled: true,
+		let mut config = crate::stats::Config {
+			mode: Some(crate::stats::Mode::Full),
 			roots: true,
 			..Default::default()
-		}))
-		.expect("cluster");
+		};
+		let direct = config
+			.registry
+			.track_excluded_egress(".stats".parse().unwrap(), Tier::default());
+		let mounted = config
+			.registry
+			.track_excluded_egress("a/.stats".parse().unwrap(), Tier::default());
+		let cluster = Cluster::spawn(Options::default().with_stats(config)).expect("cluster");
 		let grant = || moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
 		let lease = |root| auth::Lease::new(root, moq_auth::lease::Consumer::fixed(grant())).unwrap();
 		let (a, b) = (lease("/a"), lease("/b"));
@@ -4278,7 +4284,7 @@ mod tests {
 				moq_net::stats::SessionInfo::new(&lease.granted().label).with_root(lease.granted().root.clone()),
 			)
 		};
-		let (session_a, _session_b) = (session(&a), session(&b));
+		let (session_a, session_b) = (session(&a), session(&b));
 
 		let options = moq_net::origin::RouteOptions::default;
 		let publisher = cluster.publisher(a.granted()).expect("publish grant");
@@ -4289,36 +4295,33 @@ mod tests {
 			assert!(publisher.route(path, options()).is_err(), "route {path}");
 		}
 
-		let consumer = cluster
-			.subscriber(a.granted())
-			.expect("subscribe grant")
-			.consume()
-			.with_stats(session_a);
-		let path = Path::from_static(".stats/node");
-		let broadcast = kio::clock::timeout(
-			std::time::Duration::from_secs(5),
-			consumer.follow(&path, None).unwrap().available(),
-		)
-		.await
-		.expect("root a's view is published")
-		.unwrap()
-		.unwrap();
-		let stats = moq_stats::Consumer::new(broadcast);
-		let mut totals = stats.totals().expect("totals");
-		let frame = kio::wait(|waiter| totals.poll_next(waiter))
-			.await
-			.expect("read")
-			.expect("frame");
-		assert_eq!(
-			frame[""].sessions.sessions_started, 1,
-			"root a's own session, not root b's"
-		);
+		// Read both mounts so the unregistered one still exercises automatic exclusion.
+		for (lease, session) in [(&b, session_b), (&a, session_a)] {
+			let consumer = cluster
+				.subscriber(lease.granted())
+				.expect("subscribe grant")
+				.consume()
+				.with_stats(session);
+			let broadcast = consumer
+				.follow(".stats/node", None)
+				.unwrap()
+				.available()
+				.await
+				.unwrap()
+				.unwrap();
+			let stats = moq_stats::Consumer::new(broadcast);
+			let mut totals = stats.totals().expect("totals");
+			let frame = kio::wait(|waiter| totals.poll_next(waiter)).await.unwrap().unwrap();
+			assert_eq!(frame[""].sessions.sessions_started, 1, "only the root's own session");
+		}
+		assert!(mounted.bytes() > 0);
+		assert_eq!(direct.bytes(), 0, "the mount bills the requested path");
 
 		let mut report = moq_net::stats::Report::default();
 		cluster.stats.report(&mut report, moq_net::clock::Instant::now());
 		assert!(
 			report.traffic.iter().all(|row| !row.path.as_str().contains(".stats")),
-			"reading root stats is uncounted: {:?}",
+			"reading root stats generated traffic: {:?}",
 			report.traffic
 		);
 	}
