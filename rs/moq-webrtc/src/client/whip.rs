@@ -9,7 +9,6 @@
 
 use str0m::{
 	Candidate,
-	change::SdpAnswer,
 	format::Codec,
 	media::{Direction, MediaKind},
 };
@@ -24,7 +23,7 @@ pub(crate) async fn dial(client: &Client, url: Url, source: moq_mux::Source) -> 
 		return Err(Error::NoRenditions);
 	}
 
-	let socket = session::bind_udp().await?;
+	let socket = session::bind_udp(client.policy.clone()).await?;
 	// Restrict to codecs the catalog can actually source so the remote
 	// answer doesn't pick a codec we have no rendition for.
 	let mut rtc = session::rtc_with_codecs(&codecs);
@@ -49,20 +48,7 @@ pub(crate) async fn dial(client: &Client, url: Url, source: moq_mux::Source) -> 
 	}
 	let (offer, pending) = api.apply().ok_or(Error::NoSdpChanges)?;
 
-	let res = client
-		.http()
-		.post(url.clone())
-		.header(reqwest::header::CONTENT_TYPE, "application/sdp")
-		.header(reqwest::header::ACCEPT, "application/sdp")
-		.body(offer.to_sdp_string())
-		.send()
-		.await
-		.map_err(crate::Error::http)?;
-
-	if !res.status().is_success() {
-		return Err(Error::HttpStatus(res.status().as_u16()));
-	}
-
+	let res = client.exchange(&url, offer).await?;
 	// A redirect can move the session. Only delete resources on the answering origin.
 	let resource = res
 		.headers()
@@ -72,9 +58,7 @@ pub(crate) async fn dial(client: &Client, url: Url, source: moq_mux::Source) -> 
 		.and_then(|location| res.url().join(location).ok())
 		.filter(|resource| resource.scheme() == res.url().scheme() && resource.origin() == res.url().origin());
 
-	let body = res.text().await.map_err(crate::Error::http)?;
-	let answer = SdpAnswer::from_sdp_string(&body).map_err(|err| Error::InvalidSdp(err.to_string()))?;
-
+	let answer = client.answer(res).await?;
 	rtc.sdp_api().accept_answer(pending, answer).map_err(Error::rtc)?;
 	// The URL routinely carries the auth token in its query, or userinfo.
 	tracing::info!(url = %moq_tokio::RedactedUrl::new(&url), "whip client connected");
@@ -100,18 +84,5 @@ pub(crate) async fn dial(client: &Client, url: Url, source: moq_mux::Source) -> 
 		}
 	}
 
-	// Do not follow a redirect that could replay the DELETE against another origin.
-	let res = reqwest::Client::builder()
-		.redirect(reqwest::redirect::Policy::none())
-		.build()
-		.map_err(Error::http)?
-		.delete(resource)
-		.send()
-		.await
-		.map_err(Error::http)?;
-	// The peer may already have released the resource on close_notify.
-	if !res.status().is_success() && res.status() != reqwest::StatusCode::NOT_FOUND {
-		return Err(Error::HttpStatus(res.status().as_u16()));
-	}
-	Ok(())
+	client.delete(resource).await
 }

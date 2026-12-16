@@ -80,6 +80,7 @@ enum Phase {
 
 /// Drives one [`Rtc`] over a UDP socket until the connection ends.
 pub struct Agent {
+	policy: moq_net::DialPolicy,
 	pub(crate) egress: Option<Box<crate::rate::Egress>>,
 	rtc: Rtc,
 	raw_packets: bool,
@@ -288,6 +289,7 @@ impl Agent {
 
 	pub fn with_raw_packets(rtc: Rtc, socket: Socket, raw_packets: bool) -> std::io::Result<Self> {
 		let Socket {
+			policy,
 			udp: socket,
 			locals,
 			inbound,
@@ -295,6 +297,7 @@ impl Agent {
 		let socket_v6 = socket.local_addr()?.is_ipv6();
 		let now = Instant::now();
 		let mut agent = Self {
+			policy,
 			egress: None,
 			raw_packets,
 			rtc,
@@ -476,6 +479,10 @@ impl Agent {
 
 	/// Send without waiting, keeping the datagram for later when the socket is full.
 	fn send(&mut self, data: &[u8], dst: SocketAddr, ip: Option<IpAddr>) {
+		// Check before either sending or enqueueing. The policy never changes.
+		if !self.policy.allows(dst.ip()) {
+			return;
+		}
 		let dst = to_family(dst, self.socket_v6);
 		let result = poll_send(&self.socket, &self.inbound, data, dst, ip);
 		self.driver.transmit(data, dst, ip, result);
@@ -489,6 +496,10 @@ impl Agent {
 			signed,
 		} = packet;
 		let data = data.as_slice();
+		// ICE can learn peer-reflexive candidates from incoming connectivity checks.
+		if !self.policy.allows(src.ip()) {
+			return;
+		}
 		// On a reused address the previous session can still send an encrypted
 		// ACK. Until a Hello selects the version, dimpl cannot decrypt a DTLS
 		// 1.3 unified record (RFC 9147 §4.1) and mistakes it for the first response.

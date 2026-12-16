@@ -13,18 +13,19 @@ fn pick_local_matches_address_family() {
 
 /// An agent on a fresh socket, which tokio reports unwritable until the runtime
 /// polls it, so every send waits in the outbox until the test yields.
-fn unpolled() -> Agent {
+fn unpolled(policy: moq_net::DialPolicy) -> Agent {
 	let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
 	socket.set_nonblocking(true).unwrap();
 	let socket = Arc::new(UdpSocket::from_std(socket).unwrap());
 	let local = socket.local_addr().unwrap();
-	let socket = Socket::new(socket.clone(), vec![local], crate::ice::reader(socket)).unwrap();
+	let mut socket = Socket::new(socket.clone(), vec![local], crate::ice::reader(socket)).unwrap();
+	socket.policy = policy;
 	Agent::new(crate::session::rtc_config().build(Instant::now().into_std()), socket).unwrap()
 }
 
 #[tokio::test]
 async fn outbox_is_bounded() {
-	let mut agent = unpolled();
+	let mut agent = unpolled(Default::default());
 	let dst = agent.locals[0];
 	for _ in 0..crate::ice::INBOX + 10 {
 		agent.send(&[1; 100], dst, None);
@@ -229,4 +230,20 @@ fn mapped_addresses_round_trip() {
 	assert_eq!(mapped, "[::ffff:1.2.3.4]:5000".parse().unwrap());
 	assert_eq!(canonical(mapped), v4);
 	assert_eq!(to_family(v4, false), v4);
+}
+
+#[tokio::test]
+async fn dial_policy_guards_immediate_and_queued_sends() {
+	let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+	peer.set_nonblocking(true).unwrap();
+	let dst = peer.local_addr().unwrap();
+	let mut agent = unpolled(moq_net::DialPolicy::public());
+	agent.send(&[1], dst, None);
+	assert!(agent.driver.outbox.is_empty());
+	agent.socket.writable().await.unwrap();
+	agent.send(&[2], dst, None);
+	assert_eq!(
+		peer.recv_from(&mut [0]).unwrap_err().kind(),
+		std::io::ErrorKind::WouldBlock
+	);
 }

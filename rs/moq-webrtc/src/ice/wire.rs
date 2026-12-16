@@ -33,6 +33,8 @@ pub const INBOX: usize = 256;
 /// The UDP socket an [`super::Agent`] runs on: where it sends, what it receives,
 /// and the host candidates it is reachable at.
 pub struct Socket {
+	/// Remote addresses the agent may exchange datagrams with.
+	pub(crate) policy: moq_net::DialPolicy,
 	/// Sends datagrams, possibly shared by several agents (a demuxed server socket).
 	pub(crate) udp: Arc<UdpSocket>,
 	/// The host candidates advertised to the peer, not the socket's bind address.
@@ -54,7 +56,12 @@ impl Socket {
 		// ICE on a real socket races the network on the host clock: pacing, checks, and
 		// retransmits fire whenever the scheduler lets them.
 		kio::clock::host_time();
-		Ok(Self { udp, locals, inbound })
+		Ok(Self {
+			udp,
+			locals,
+			inbound,
+			policy: Default::default(),
+		})
 	}
 
 	/// The advertised host candidates, which are never empty.

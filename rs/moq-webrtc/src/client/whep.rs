@@ -8,7 +8,6 @@
 
 use str0m::{
 	Candidate,
-	change::SdpAnswer,
 	media::{Direction, MediaKind},
 };
 use url::Url;
@@ -23,7 +22,7 @@ pub(crate) async fn dial(
 ) -> Result<()> {
 	let sink = Box::new(IngestSink::new(broadcast, catalog));
 
-	let socket = session::bind_udp().await?;
+	let socket = session::bind_udp(client.policy.clone()).await?;
 	let mut rtc = session::rtc_config().build(kio::clock::now().into_std());
 	for addr in socket.locals() {
 		let cand = Candidate::host(*addr, "udp").map_err(Error::rtc)?;
@@ -39,23 +38,8 @@ pub(crate) async fn dial(
 	];
 	let (offer, pending) = api.apply().ok_or(Error::NoSdpChanges)?;
 
-	let res = client
-		.http()
-		.post(url.clone())
-		.header(reqwest::header::CONTENT_TYPE, "application/sdp")
-		.header(reqwest::header::ACCEPT, "application/sdp")
-		.body(offer.to_sdp_string())
-		.send()
-		.await
-		.map_err(crate::Error::http)?;
-
-	if !res.status().is_success() {
-		return Err(Error::HttpStatus(res.status().as_u16()));
-	}
-
-	let body = res.text().await.map_err(crate::Error::http)?;
-	let answer = SdpAnswer::from_sdp_string(&body).map_err(|err| Error::InvalidSdp(err.to_string()))?;
-
+	let res = client.exchange(&url, offer).await?;
+	let answer = client.answer(res).await?;
 	rtc.sdp_api().accept_answer(pending, answer).map_err(Error::rtc)?;
 	// The URL routinely carries the auth token in its query, or userinfo.
 	tracing::info!(url = %moq_tokio::RedactedUrl::new(&url), "whep client connected");

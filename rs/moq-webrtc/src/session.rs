@@ -955,10 +955,12 @@ pub fn rtc_with_codecs(codecs: &[str0m::format::Codec]) -> Rtc {
 ///
 /// The client paths are 1:1 (one socket per dialed session, no demux); the
 /// server paths share one socket via `crate::server::mux` instead.
-pub async fn bind_udp() -> Result<crate::ice::Socket> {
+pub async fn bind_udp(policy: moq_net::DialPolicy) -> Result<crate::ice::Socket> {
 	let udp = Arc::new(UdpSocket::bind(("0.0.0.0", 0)).await?);
 	let locals = advertised_candidates(&[], udp.local_addr()?)?;
-	Ok(crate::ice::Socket::new(udp.clone(), locals, crate::ice::reader(udp))?)
+	let mut socket = crate::ice::Socket::new(udp.clone(), locals, crate::ice::reader(udp))?;
+	socket.policy = policy;
+	Ok(socket)
 }
 
 /// The ICE host candidates to advertise for a socket bound at `local`, validated.

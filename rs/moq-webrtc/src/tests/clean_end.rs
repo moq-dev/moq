@@ -192,16 +192,8 @@ async fn delete_without_close_notify_finishes_and_lingers() {
 	);
 	let (offer, _) = api.apply().unwrap();
 	let client = Client::new().unwrap();
-	let response = client
-		.http()
-		.post(format!("http://{address}/live"))
-		.header(reqwest::header::CONTENT_TYPE, "application/sdp")
-		.body(offer.to_sdp_string())
-		.send()
-		.await
-		.unwrap()
-		.error_for_status()
-		.unwrap();
+	let url = format!("http://{address}/live").parse().unwrap();
+	let response = client.exchange(&url, offer).await.unwrap();
 	let location = response
 		.url()
 		.join(response.headers()[reqwest::header::LOCATION].to_str().unwrap())
@@ -213,14 +205,7 @@ async fn delete_without_close_notify_finishes_and_lingers() {
 		.subscribe(None)
 		.await
 		.unwrap();
-	client
-		.http()
-		.delete(location)
-		.send()
-		.await
-		.unwrap()
-		.error_for_status()
-		.unwrap();
+	client.delete(location).await.unwrap();
 	while catalog.recv_group().await.unwrap().is_some() {}
 	assert!(!broadcast.is_closed());
 	http.abort();

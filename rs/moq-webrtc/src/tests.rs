@@ -187,16 +187,8 @@ async fn raw_view_on(
 	api.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
 	let (offer, pending) = api.apply().unwrap();
 	let client = Client::new().unwrap();
-	let answer = (client.http().post(url))
-		.header(reqwest::header::CONTENT_TYPE, "application/sdp")
-		.body(offer.to_sdp_string())
-		.send()
-		.await
-		.unwrap()
-		.text()
-		.await
-		.unwrap();
-	let answer = str0m::change::SdpAnswer::from_sdp_string(&answer).unwrap();
+	let res = client.exchange(&url, offer).await.unwrap();
+	let answer = client.answer(res).await.unwrap();
 	rtc.sdp_api().accept_answer(pending, answer).unwrap();
 	let mut agent = crate::ice::Agent::new(rtc, socket).unwrap();
 

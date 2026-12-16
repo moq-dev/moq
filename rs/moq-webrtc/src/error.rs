@@ -72,6 +72,10 @@ pub enum Error {
 	/// An internal video bridge could not be initialized.
 	#[error("video bridge initialization failed")]
 	BridgeFailed,
+
+	/// The dial policy refused the destination. Do not retry this URL.
+	#[error("dial refused by policy")]
+	DialRefused,
 }
 
 impl From<std::io::Error> for Error {
@@ -83,6 +87,14 @@ impl From<std::io::Error> for Error {
 impl Error {
 	/// An HTTP failure, kept opaque so the HTTP client stays out of this crate's API.
 	pub(crate) fn http(err: reqwest::Error) -> Self {
+		use std::error::Error as _;
+		let mut source = err.source();
+		while let Some(cause) = source {
+			if cause.downcast_ref::<crate::client::Refused>().is_some() {
+				return Self::DialRefused;
+			}
+			source = cause.source();
+		}
 		// reqwest prints the full URL in its error, and a dialed URL routinely
 		// carries the auth token in its query, or userinfo.
 		Self::Http(std::sync::Arc::new(err.without_url()))

@@ -78,6 +78,9 @@ pub struct Connect {
 	/// `rtmp://host[:1935]/<app>` or `rtmps://host[:443]/<app>`, without the stream key.
 	pub url: Url,
 
+	/// Which resolved destinations to dial. Defaults to every address.
+	pub policy: moq_net::DialPolicy,
+
 	/// The TLS client configuration for `rtmps://`, which requires one.
 	pub tls: Option<std::sync::Arc<rustls::ClientConfig>>,
 }
@@ -86,7 +89,11 @@ impl Connect {
 	/// Dial `url` (`rtmp://host[:port]/<app>` or `rtmps://...`), without TLS until
 	/// [`with_tls`](Self::with_tls) supplies it.
 	pub fn new(url: Url) -> Self {
-		Self { url, tls: None }
+		Self {
+			url,
+			policy: Default::default(),
+			tls: None,
+		}
 	}
 
 	/// Use `tls` to dial `rtmps://`; it decides which server certificates to trust.
@@ -216,11 +223,19 @@ impl Client<Conn> {
 		};
 
 		kio::clock::timeout(crate::server::REQUEST_TIMEOUT, async {
-			let stream = match &target.host {
-				url::Host::Domain(name) => TcpStream::connect((name.as_str(), target.port)).await?,
-				url::Host::Ipv4(ip) => TcpStream::connect((*ip, target.port)).await?,
-				url::Host::Ipv6(ip) => TcpStream::connect((*ip, target.port)).await?,
+			// RTMP URLs can also represent numeric addresses as domains. Resolve once and
+			// pass only checked addresses to TCP, retaining the original host for TLS.
+			let mut addresses: Vec<std::net::SocketAddr> = match &target.host {
+				url::Host::Domain(name) => tokio::net::lookup_host((name.as_str(), target.port)).await?.collect(),
+				url::Host::Ipv4(ip) => vec![(*ip, target.port).into()],
+				url::Host::Ipv6(ip) => vec![(*ip, target.port).into()],
 			};
+			let nonempty = !addresses.is_empty();
+			addresses.retain(|addr| connect.policy.allows(addr.ip()));
+			if nonempty && addresses.is_empty() {
+				return Err(crate::Error::DialRefused);
+			}
+			let stream = TcpStream::connect(addresses.as_slice()).await?;
 			crate::server::configure_socket(&stream, stream.peer_addr()?);
 			let conn = match tls {
 				Some(connector) => {
@@ -977,6 +992,9 @@ impl Publisher {
 		Ok(())
 	}
 }
+
+#[cfg(test)]
+mod policy_test;
 
 #[cfg(test)]
 mod test;

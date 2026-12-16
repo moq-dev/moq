@@ -25,6 +25,10 @@ pub enum Error {
 	/// The RTMP peer cannot receive the broadcast's codecs.
 	#[error("unsupported: {0}")]
 	Unsupported(String),
+
+	/// The dial policy refused the destination. Do not retry this URL.
+	#[error("dial refused by policy")]
+	DialRefused,
 }
 
 impl From<std::io::Error> for Error {
