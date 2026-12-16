@@ -4,7 +4,7 @@ import * as Catalog from "@moq/hang/catalog";
 import { Legacy, MAX_AGE } from "@moq/hang/container";
 import { Snapshot } from "@moq/json";
 import { Connection, Identity, Origin, Path, Time } from "@moq/net";
-import { Effect } from "@moq/signals";
+import { Effect, Signal } from "@moq/signals";
 import type { Frame, RateStep } from "../../../test/audio-quality/clients/js/src/schema.ts";
 import { video } from "../../../test/audio-quality/clients/js/src/video.ts";
 import recorded from "../../../test/audio-quality/traces/relay-mic-stall.json";
@@ -37,16 +37,21 @@ const LADDER = [
 const TOP = LADDER[0].bitrate / 0.8 + AUDIO;
 const NAME = Path.from("live.hang");
 
-function publish(server: Origin.Producer, publisher: number) {
+function publish(
+	server: Origin.Producer,
+	publisher: number,
+	{ timed = true, warmup }: { timed?: boolean; warmup?: number } = {},
+) {
 	const route = server.route(NAME, { identity: { id: Identity.parse(`feed-${publisher}`), epoch: 0n } });
 	const { broadcast } = route;
-	const media = (name: string, kind: "audio" | "video") =>
-		new Legacy.Producer(
-			defined(broadcast.createTrack(name, { timescale: Time.Timescale.MICRO, maxAge: MAX_AGE })),
-			new Legacy.Format(kind),
-		);
-	const audio = media("mic", "audio");
-	const pictures = LADDER.map(({ name, height }) => ({ track: media(name, "video"), height }));
+	const media = (name: string) =>
+		defined(broadcast.createTrack(name, { timescale: timed ? Time.Timescale.MICRO : undefined, maxAge: MAX_AGE }));
+	const mic = media("mic");
+	const audio = new Legacy.Producer(mic, new Legacy.Format("audio"));
+	const pictures = LADDER.map(({ name, height }) => ({
+		track: new Legacy.Producer(media(name), new Legacy.Format("video")),
+		height,
+	}));
 	const catalog = new Snapshot.Producer<Catalog.Root>({
 		track: defined(broadcast.createTrack(Catalog.TRACK)),
 		deltas: false,
@@ -77,6 +82,7 @@ function publish(server: Origin.Producer, publisher: number) {
 						sampleRate: RATE,
 						numberOfChannels: 1,
 						bitrate: AUDIO,
+						warmup,
 					}),
 				},
 			},
@@ -84,6 +90,20 @@ function publish(server: Origin.Producer, publisher: number) {
 		Time.Timestamp.unscaled(0n),
 	);
 	return {
+		pruneAudio(before: Duration) {
+			const requests = mic.requests();
+			requests.dropGroups(0n, BigInt(before.asMicros()));
+			requests.close();
+		},
+		marker(at: Duration) {
+			audio.discontinuity(at);
+			for (const { track } of pictures) track.discontinuity(at);
+		},
+		finish() {
+			audio.finish();
+			for (const { track } of pictures) track.finish();
+			catalog.finish();
+		},
 		write(timestamp: number, sound: boolean, picture: boolean) {
 			const pts = Duration.millis(timestamp);
 			if (sound) audio.encode(new Uint8Array([0xf8]), pts, true); // 20 ms Opus TOC
@@ -100,6 +120,232 @@ function publish(server: Origin.Producer, publisher: number) {
 		},
 	};
 }
+
+for (const kind of ["sealed", "growing", "local"]) {
+	const sealed = kind !== "growing";
+	test(`DVR plays a ${kind} recording from its retained opening through a switch`, async () => {
+		using clock = manual();
+		clock.jump(Duration.secs(1));
+		const origin = new Origin.Producer();
+		const source = kind === "local" ? origin : new Origin.Producer();
+		const recording = publish(source, 1);
+		const url = new URL("https://relay.example/");
+		const link = createMockTransportPair(ALPN_07);
+		using device = browser(undefined);
+		const sessions =
+			source === origin
+				? []
+				: await Promise.all([
+						Connection.accept({ transport: link.server, url, publish: source.consume() }),
+						Connection.connect({ transport: link.client, url, consume: origin }),
+					]);
+		const first = 3 * GOP;
+		const end = first + 4 * GOP;
+		const write = (from: number, to: number) => {
+			for (let pts = from; pts < to; pts += PACKET) recording.write(pts, true, pts % FRAME === 0);
+		};
+		write(first, end - GOP);
+		if (sealed) {
+			write(end - GOP, end);
+			recording.finish();
+		}
+
+		const target = new Signal({ name: "hd" });
+		const paused = new Signal(false);
+		const player = new Player({
+			origin,
+			name: NAME,
+			catalogFormat: "hang",
+			mode: "dvr",
+			paused,
+			delay: kind === "local" ? "auto" : Duration.millis(DELAY),
+			lookahead: kind === "local" ? Duration.ZERO : Duration.millis(460),
+			video: { canvas: device.canvas, visible: "always", backend: "2d", target },
+		});
+		try {
+			await clock.advance(Duration.millis(DECODE));
+			expect(device.refresh()?.timestamp).toBe(first * 1000);
+			expect(player.sync.now()?.asMillis()).toBe(first);
+			expect(player.video.out.ended.peek()).toBe(false);
+			expect(player.video.out.stats.peek()?.frames).toBeLessThan((end - first) / FRAME);
+			expect(player.audio.out.ended.peek()).toBe(false);
+			const audible: number[] = [];
+			const pictures = new Map<number, number>();
+			for (let i = 0; i * QUANTUM_MS < end - first + FRAME; i++) {
+				const elapsed = i * QUANTUM_MS;
+				if (device.quantum()?.some((sample) => sample !== 0)) audible.push(elapsed);
+				const picture = device.refresh();
+				if (picture) pictures.set(picture.timestamp / 1000, picture.displayHeight);
+				if (elapsed > 0 && elapsed % GOP === 0) {
+					expect(player.audio.out.timestamp.peek()?.asMillis()).toBe(first + elapsed);
+					expect(picture?.timestamp).toBe(Math.min(first + elapsed, end - FRAME) * 1000);
+				}
+				if (elapsed === GOP + 5 * FRAME) {
+					target.set({ name: "sd" });
+					if (!sealed) {
+						write(end - GOP, end);
+						recording.finish();
+					}
+				}
+				if (elapsed === GOP + 15 * FRAME) {
+					paused.set(true);
+					await clock.advance(Duration.ZERO);
+					const position = player.sync.now();
+					const frames = player.video.out.stats.peek()?.frames;
+					const stalls = player.video.out.stats.peek()?.stalls;
+					await clock.advance(Duration.secs(10));
+					expect(player.sync.now()).toEqual(position);
+					expect(player.video.out.stats.peek()?.frames).toBe(frames);
+					expect(player.video.out.stalled.peek()).toBe(false);
+					expect(player.video.out.stats.peek()?.stalls).toBe(stalls);
+					paused.set(false);
+				}
+				await clock.advance(Duration.millis(QUANTUM_MS));
+			}
+			expect([...pictures.keys()]).toEqual(
+				Array.from({ length: (end - first) / FRAME }, (_, i) => first + i * FRAME),
+			);
+			expect(pictures.get(first)).toBe(1080);
+			expect(pictures.get(end - FRAME)).toBe(360);
+			expect(audible[0]).toBeLessThan(FRAME);
+			expect(audible.at(-1)).toBeGreaterThan(end - first - FRAME);
+			expect(player.audio.out.stats.peek()?.skips).toBe(0);
+			expect(player.video.out.ended.peek()).toBe(true);
+			expect(player.audio.out.ended.peek()).toBe(true);
+			expect(player.broadcast.out.status.peek()).toBe("offline");
+		} finally {
+			player.close();
+			recording.close();
+			for (const session of sessions) session.abort();
+			if (source !== origin) source.close();
+			origin.close();
+			await clock.advance(Duration.ZERO);
+		}
+	});
+}
+
+test.each(["marker", "warmup"])("DVR starts across a sparse opening with %s", async (opening) => {
+	using clock = manual();
+	clock.jump(Duration.secs(1));
+	using device = browser(undefined);
+	const origin = new Origin.Producer();
+	const pruned = opening === "warmup";
+	const recording = publish(origin, 1, { warmup: pruned ? 80 : undefined });
+	if (pruned) recording.pruneAudio(Duration.millis(GOP));
+	else recording.marker(Duration.millis(100));
+	recording.write(GOP, true, true);
+	if (pruned) {
+		// Only the latest 20 ms remains before the mute,
+		// so the decoder trims the entire retained opening for its 80 ms warmup.
+		recording.marker(Duration.millis(GOP + PACKET));
+	}
+	recording.write(5 * GOP, true, true);
+	recording.finish();
+	const player = new Player({
+		origin,
+		name: NAME,
+		catalogFormat: "hang",
+		mode: "dvr",
+		delay: Duration.millis(100),
+		lookahead: Duration.millis(400),
+		video: { canvas: device.canvas, visible: "always", backend: "2d" },
+	});
+	try {
+		await clock.advance(Duration.millis(DECODE));
+		expect(player.sync.now()?.asMillis()).toBe(GOP);
+		expect(device.refresh()?.timestamp).toBe(GOP * 1000);
+		let firstSound: number | undefined;
+		for (let i = 0; i * QUANTUM_MS < 4 * GOP + FRAME; i++) {
+			if (device.quantum()?.some((sample) => sample !== 0)) firstSound ??= i * QUANTUM_MS;
+			await clock.advance(Duration.millis(QUANTUM_MS));
+		}
+		// The fake device reports the end of each quantum before the manual
+		// clock advances. Audio resumes one quantum after the new picture.
+		if (pruned) expect(firstSound).toBe(4 * GOP + QUANTUM_MS);
+		expect(device.refresh()?.timestamp).toBe(5 * GOP * 1000);
+		expect(player.video.out.ended.peek()).toBe(true);
+		expect(player.audio.out.ended.peek()).toBe(true);
+	} finally {
+		player.close();
+		recording.close();
+		origin.close();
+		await clock.advance(Duration.ZERO);
+	}
+});
+
+test("paused DVR keeps the first audible packet across a mute with delayed decoder output", async () => {
+	using clock = manual();
+	clock.jump(Duration.secs(1));
+	using device = browser(undefined, Duration.millis(DECODE));
+	const origin = new Origin.Producer();
+	const recording = publish(origin, 1, { warmup: 80 });
+	recording.pruneAudio(Duration.millis(GOP));
+	// Four packets prime the decoder. Only the fifth plays before the mute.
+	for (let at = GOP; at < GOP + 5 * PACKET; at += PACKET) recording.write(at, true, at === GOP);
+	recording.marker(Duration.millis(GOP + 5 * PACKET));
+	recording.write(5 * GOP, true, true);
+	recording.finish();
+	const paused = new Signal(true);
+	const player = new Player({
+		origin,
+		name: NAME,
+		catalogFormat: "hang",
+		mode: "dvr",
+		paused,
+		delay: Duration.millis(100),
+		lookahead: Duration.millis(400),
+		video: { canvas: device.canvas, visible: "always", backend: "2d" },
+	});
+	try {
+		await clock.advance(Duration.secs(10));
+		expect(player.sync.now()?.asMillis()).toBe(GOP);
+		expect(player.audio.out.stats.peek()?.frames).toBe(5);
+		paused.set(false);
+		await clock.advance(Duration.ZERO);
+		const audible: number[] = [];
+		for (let i = 0; i * QUANTUM_MS < 4 * GOP + FRAME; i++) {
+			if (device.quantum()?.some((sample) => sample !== 0)) audible.push(i * QUANTUM_MS);
+			await clock.advance(Duration.millis(QUANTUM_MS));
+		}
+		expect(audible[0]).toBe(80);
+		expect(audible.at(-1)).toBeGreaterThan(4 * GOP);
+		expect(player.audio.out.ended.peek()).toBe(true);
+	} finally {
+		player.close();
+		recording.close();
+		origin.close();
+		await clock.advance(Duration.ZERO);
+	}
+});
+
+test("switching from DVR to live retries untimed renditions", async () => {
+	using clock = manual();
+	using device = browser(undefined);
+	const origin = new Origin.Producer();
+	const recording = publish(origin, 1, { timed: false });
+	const mode = new Signal<"live" | "dvr">("dvr");
+	const player = new Player({
+		origin,
+		name: NAME,
+		catalogFormat: "hang",
+		mode,
+		video: { canvas: device.canvas, visible: "always", backend: "2d" },
+	});
+	try {
+		await clock.advance(Duration.ZERO);
+		expect(player.audio.out.error.peek()).toBeDefined();
+		expect(player.video.out.error.peek()).toBeDefined();
+		mode.set("live");
+		await clock.advance(Duration.ZERO);
+		expect(player.audio.out.error.peek()).toBeUndefined();
+		expect(player.video.out.error.peek()).toBeUndefined();
+	} finally {
+		player.close();
+		recording.close();
+		origin.close();
+		await clock.advance(Duration.ZERO);
+	}
+});
 
 type Arrival = { at: number; timestamp: number; sound: boolean; picture: boolean };
 type Display = { at: number; timestamp?: number; ui: NonNullable<ReturnType<Indicators["peek"]>>; stalled: boolean };

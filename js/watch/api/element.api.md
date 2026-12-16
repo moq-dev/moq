@@ -7,6 +7,7 @@ import { CatalogFormat } from "@moq/watch";
 import { Clock } from "@moq/watch";
 import { Delay } from "@moq/watch";
 import { Hang } from "@moq/watch";
+import { Mode } from "@moq/watch";
 import { Net } from "@moq/watch";
 import { Signals } from "@moq/watch";
 import { Sync } from "@moq/watch";
@@ -67,6 +68,8 @@ export default class extends HTMLElement {
 	set follow(value: boolean);
 	get lookahead(): Clock.Duration;
 	set lookahead(value: Clock.Duration);
+	get mode(): Mode;
+	set mode(value: Mode);
 	get muted(): boolean;
 	set muted(value: boolean);
 	get name(): Net.Path.Valid;

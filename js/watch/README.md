@@ -66,6 +66,7 @@ The simplest way to watch a stream:
 | `url`            | string                     | required      | Relay server URL                         |
 | `name`           | string                     | required      | Broadcast name/path                      |
 | `versions`       | comma-separated list       | stable versions | Protocol versions to offer, most preferred first, like `moq-transport-18,moq-lite-06` |
+| `mode`           | `live`, `dvr`              | `live`        | Join live or start at the oldest retained media on timed tracks. |
 | `paused`         | boolean                    | false         | Pause playback                           |
 | `muted`          | boolean                    | false         | Mute audio without changing volume       |
 | `visible`        | never, distance, or always | `20%`         | When to download video (see below)       |
@@ -80,6 +81,11 @@ The simplest way to watch a stream:
 | `captions`       | string                     | off           | Text rendition to render. |
 | `catalog-format` | hang, msf, manual          | auto-detected | The catalog format; detected from the name suffix unless set. |
 | `echo`           | path segment               | -             | The viewer's feedback name: once the catalog solicits feedback, publish `<echo path>/<name>.echo` reporting what each rendition received and played. |
+
+Set `mode="dvr"` on the element or pass `mode: "dvr"` to `Player` for a recording.
+Playback starts at the retained opening even when earlier groups have been pruned.
+The player reads ahead by `delay` plus `lookahead` (one second of lookahead when unset or zero).
+Pausing holds that position. A growing recording can keep appending until the publisher finishes it.
 
 Property and built-in UI changes reflect into attributes. Invalid URLs, numbers, durations,
 version lists, echo names, and rendering/catalog modes are refused: their property setters throw, and malformed markup

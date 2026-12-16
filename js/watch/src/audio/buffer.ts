@@ -415,6 +415,12 @@ export class AudioBuffer {
 		if (playing) {
 			this.#signals.run((effect) => {
 				const msg: Playing = { type: "playing", playing: effect.get(playing), epoch: this.#epoch };
+				// The first audio can be well after the opening picture. Give the
+				// worklet its clock before it can play even one quantum early.
+				if (buffered && msg.playing && clock) {
+					const heard = this.#sounding() ?? this.#context.currentTime - this.#lead.peek().asSecs();
+					this.#sendClock(heard);
+				}
 				worklet.port.postMessage(msg);
 			});
 		}
@@ -433,13 +439,7 @@ export class AudioBuffer {
 				this.#accelerated.set(Duration.millis(data.accelerated));
 				this.#silent.set(data.silent);
 				if (data.epoch === this.#epoch) {
-					if (clock) {
-						const msg: Clock = {
-							type: "clock",
-							...this.#read(clock.position(), clock.out.reference.peek(), heard),
-						};
-						this.#worklet.port.postMessage(msg);
-					}
+					this.#sendClock(heard);
 					// The clock as the ring played the reported playhead, on the ring's timeline.
 					const at = this.#offset === undefined ? undefined : this.#offset + data.time * 1_000_000;
 					this.#backpressure.observe(data.anchored ? data.timestamp : undefined, data.stalled, at);
@@ -508,6 +508,13 @@ export class AudioBuffer {
 		const [at, next] = rendered;
 		const projected = at.timestamp + (heard - at.time) * 1_000_000;
 		return Math.max(0, next ? Math.min(projected, next.timestamp) : Math.min(projected, at.timestamp));
+	}
+
+	#sendClock(heard: number | undefined): void {
+		const clock = this.#sync;
+		if (!clock) return;
+		const msg: Clock = { type: "clock", ...this.#read(clock.position(), clock.out.reference.peek(), heard) };
+		this.#worklet.port.postMessage(msg);
 	}
 
 	// Where the shared clock stands, in the ring's coordinates, against the context time sounding at

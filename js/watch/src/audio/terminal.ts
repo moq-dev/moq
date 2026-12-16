@@ -210,6 +210,15 @@ export class Terminal {
 		this.#resetEpoch();
 	}
 
+	/** Whether a submitted packet can leave audio after the trims applied by span(). */
+	playable(timestamp: Duration, duration: Duration | undefined): boolean {
+		const start = timestamp.asMicros() - this.delay;
+		const first = Math.max(start, this.#epoch ?? start, this.#before ?? start);
+		if (this.#end !== undefined && first >= this.#end) return false;
+		// Only a known packet end can prove the whole packet is priming.
+		return duration === undefined || start + duration.asMicros() > first;
+	}
+
 	/** Remove codec pre-skip and terminal padding from one decoded sample. */
 	span(sample: SampleSpan): DecodedSpan {
 		const epoch = this.#epoch ?? sample.timestamp;

@@ -3191,6 +3191,13 @@ export class Subscriber {
 			}
 			if (hooks.trackReleased(entry.track).peek() !== undefined) return;
 			if (entry.sent !== sent || !this.#covered(entry)) continue;
+			// A bounded reader may widen its window after draining it. FIN would
+			// retire the update stream before it could ask for the remaining groups.
+			const cap = capOf(entry.live);
+			if (cap !== undefined && entry.end !== undefined && cap < entry.end) {
+				await Signal.race(entry.tail.changed, hooks.trackReleased(entry.track));
+				continue;
+			}
 			// The copy's own tail settles with the subscription's, which its readers wait on, whatever
 			// fill is still out.
 			if (entry.stream.kind !== "reading") return;

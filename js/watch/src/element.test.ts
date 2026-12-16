@@ -32,3 +32,11 @@ test("catalog formats refuse unknown values rather than selecting detection", ()
 	expect(parseCatalogFormat(null)).toBeUndefined();
 	for (const invalid of ["", "guess"]) expect(() => parseCatalogFormat(invalid)).toThrow("catalog-format");
 });
+
+test("only an explicit DVR mode starts in history", () => {
+	const { parseMode } = require("./element");
+	expect(parseMode(null)).toBe("live");
+	expect(parseMode("live")).toBe("live");
+	expect(parseMode("dvr")).toBe("dvr");
+	expect(() => parseMode("")).toThrow("mode");
+});

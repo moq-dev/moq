@@ -17794,6 +17794,11 @@ rec {
             features = [ "provider" ];
           }
           {
+            name = "moq-tokio";
+            packageId = "moq-tokio";
+            usesDefaultFeatures = false;
+          }
+          {
             name = "object_store";
             packageId = "object_store";
             usesDefaultFeatures = false;

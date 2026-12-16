@@ -155,6 +155,13 @@ export interface ConsumerProps {
 	 * long a hole is waited for, so size it to what the player can still play late.
 	 */
 	ordered?: Moq.Track.Ordered;
+	/** On a drained range, widen it and resume reading, or return false at the track end. @internal */
+	refill?: {
+		open: (start: bigint) => void;
+		next: (media: boolean) => Promise<boolean>;
+		/** The reader clears this once it has usable input for startup. */
+		priming?: boolean;
+	};
 }
 
 /** One item of a {@link Consumer.next} read, in delivery order. Mirrors Rust's `container::Read`. */
@@ -329,6 +336,10 @@ export class Consumer {
 	 */
 	readonly finished: Getter<boolean> = this.#finished;
 
+	#drained = new Signal(false);
+	/** All media in a bounded window has arrived, even if shorter than the startup floor. @internal */
+	readonly drained: Getter<boolean> = this.#drained;
+
 	#jitter: Jitter;
 	// The publisher's largest group when the subscription began: one at or below it was produced
 	// before, so dropping it unread skips the join's backlog.
@@ -359,7 +370,9 @@ export class Consumer {
 		const ordered = props.ordered ?? track.ordered();
 		this.#ordered = ordered;
 		this.#format = props.format;
-		this.#delay = getter(props.delay ?? {});
+		// A bounded history reader controls its own horizon. A burst of groups
+		// inside it says nothing about the age of its oldest frame.
+		this.#delay = getter(props.refill ? { max: null } : (props.delay ?? {}));
 		this.#maxBuffer = props.maxBuffer ?? DEFAULT_MAX_BUFFER;
 		this.#warmup = (props.warmup ?? Duration.ZERO).min(DELAY_MAX);
 		this.#jitter = props.predecessor ? props.predecessor.#jitter.fork() : new Jitter();
@@ -375,7 +388,7 @@ export class Consumer {
 			this.#joined = (await ordered.largest())?.group;
 			this.#joinBacklog();
 		});
-		this.#signals.spawn(this.#run.bind(this, ordered));
+		this.#signals.spawn(this.#run.bind(this, ordered, props.refill));
 		if (this.#observing) this.#signals.spawn(this.#observe.bind(this));
 		this.#signals.cleanup(() => {
 			if (this.#observing) this.#track.close();
@@ -396,7 +409,8 @@ export class Consumer {
 	}
 
 	// Read groups in key order from `ordered`, noting each gap it reports on the group after it.
-	async #run(ordered: Moq.Track.Ordered) {
+	async #run(ordered: Moq.Track.Ordered, refill: ConsumerProps["refill"]) {
+		let opening = true;
 		try {
 			for (;;) {
 				// Past the max buffer, later groups wait in the transport's cache.
@@ -404,7 +418,15 @@ export class Consumer {
 				if (this.#signals.abort.aborted) break;
 
 				const item = await ordered.nextItem();
-				if (!item) break;
+				if (!item) {
+					if (!refill) break;
+					const media: boolean = !opening || (await this.#opening(refill));
+					if (this.#signals.abort.aborted) break;
+					if (!(await refill.next(media))) break;
+					if (media) this.#drained.set(false);
+					opening = !media;
+					continue;
+				}
 				// Closed while the read waited: cleanup already ran, so nothing would release it.
 				if (this.#signals.abort.aborted) {
 					item.group?.close();
@@ -419,6 +441,7 @@ export class Consumer {
 				// Delivery starts at the first group: the reader already skipped what is too stale to
 				// play, and waited for the groups below it that its feed owed.
 				if (this.#active === undefined) this.#active = item.group.start;
+				if (opening) refill?.open(item.group.start);
 				this.#add(item.group, this.#gap);
 				this.#gap = false;
 			}
@@ -430,6 +453,20 @@ export class Consumer {
 		} catch (err) {
 			this.#finish(err instanceof Error ? err : new Error(String(err)));
 		}
+	}
+
+	// A cursor can drain while the group's frames are still in flight. Only a
+	// settled window distinguishes silence from a late stream.
+	async #opening(refill: NonNullable<ConsumerProps["refill"]>): Promise<boolean> {
+		const signal = this.#signals.abort;
+		while (!signal.aborted && !this.#settled()) await this.#park();
+		if (signal.aborted || this.#mediaStart === undefined) return false;
+		this.#drained.set(true);
+
+		// Only probe past a nonempty window when the reader consumed it
+		// entirely for priming and is waiting for more input.
+		while (!signal.aborted && refill.priming && (this.#groups.length || !this.#notify)) await this.#park();
+		return !signal.aborted && !refill.priming;
 	}
 
 	// Tell the estimate when the groups the ordered read gave up below `end` landed, if the publisher's
@@ -566,6 +603,7 @@ export class Consumer {
 			// However the watch ends, the reader looks at the group again: it may have ended or failed.
 			this.#notify?.();
 			this.#notify = undefined;
+			this.#wake();
 			this.#settle();
 		}
 	}
@@ -574,7 +612,11 @@ export class Consumer {
 	#settle(): void {
 		// A closed consumer abandoned whatever was still arriving.
 		if (!this.#delivered || this.#finished.peek() || this.#signals.abort.aborted) return;
-		if (this.#groups.every((group) => group.fault !== undefined || group.consumer.done)) this.#finished.set(true);
+		if (this.#settled()) this.#finished.set(true);
+	}
+
+	#settled(): boolean {
+		return this.#groups.every((group) => group.fault !== undefined || group.consumer.done);
 	}
 
 	// Take and decode every wire frame the transport already holds, oldest group first, each only while

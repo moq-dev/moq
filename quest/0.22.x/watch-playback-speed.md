@@ -20,7 +20,7 @@ Implementation guidance:
   - Enforce live-edge invariant: when `speed != 1`, mute/stop audio downloads and playback; when a historical playhead catches up to the live edge, automatically reset effective speed back to `1` and restore normal live playback (including audio if unmuted).
 - **Scaled `Sync` playhead (`js/watch/src/sync.ts`)**:
   - Scale the historical playhead advance rate by `speed` while playing (`deltaMedia = deltaWall * speed`), re-anchoring smoothly whenever `speed` changes so changing speed never jumps the current playhead backward or forward.
-  - Scale the sliding `Range.end` lookahead window in [Sliding-window DVR/VOD playback mode in @moq/watch](/quest/0.22.x/watch-dvr-mode.md) appropriately with `speed` (staying bounded in memory and bytes).
+  - Scale the sliding `Range.end` lookahead window in `@moq/watch` DVR mode appropriately with `speed` (staying bounded in memory and bytes).
 - **Modest-speed whole-group mode vs. high-speed thumbnail skimming (`js/watch/src/video/`)**:
   - At modest speeds (e.g., up to sustainable decode/receive capacity, such as `<= 2x`-`4x` or driven by receive-rate / decode-rate / rendition bitrate budget), play whole-group video over the sliding `Range.end` DVR window, preferring a lighter video rendition when bandwidth or decode rate is constrained.
   - At high speeds (past sustainable whole-group video decode), switch to skimming the catalog's `thumbnail` track along the playhead's time range (reusing [Watch thumbnail previews and hover playback](/quest/0.22.x/watch-thumbnail-preview.md)'s thumbnail discovery/decoding) and stop full video decoding until speed drops back to normal/modest range, painting thumbnails onto the player's canvas.
@@ -39,7 +39,6 @@ Public API: additive `speed` input on `Player` (`@moq/watch`) and `speed` attrib
 
 ## Required
 
-- [Sliding-window DVR/VOD playback mode in @moq/watch](/quest/0.22.x/watch-dvr-mode.md) - provides the bounded sliding `Range.end` DVR engine and historical `Sync` playhead
 - [Watch thumbnail previews and hover playback](/quest/0.22.x/watch-thumbnail-preview.md) - provides catalog `thumbnail` track discovery and decoding in `@moq/watch`
 
 ## Related

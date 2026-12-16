@@ -6,7 +6,7 @@ import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from
 import * as Audio from "./audio/index.ts";
 import { Broadcast, type CatalogFormat } from "./broadcast.ts";
 import { hasTail, videoEnabled } from "./flow.ts";
-import { type Delay, STRETCH, Sync } from "./sync.ts";
+import { type Delay, type Mode, STRETCH, Sync } from "./sync.ts";
 import * as Text from "./text/index.ts";
 import * as Video from "./video/index.ts";
 import { holdViewer } from "./viewer.ts";
@@ -29,6 +29,8 @@ export type PlayerInput = {
 	catalog: Getter<Catalog.Root | undefined>;
 	/** Pause media and captions. */
 	paused: Getter<boolean>;
+	/** Start at the live edge (default) or the oldest retained media on timed tracks. */
+	mode?: Getter<Mode>;
 	/** Playback distance from the live edge. */
 	delay: Getter<Delay>;
 	/** Future-dated media held beyond the live edge. */
@@ -128,6 +130,7 @@ export class Player {
 	#signals = new Effect();
 
 	constructor(props: PlayerProps = {}) {
+		const mode = getter<Mode>(props.mode ?? "live");
 		this.in = {
 			origin: getter(props.origin),
 			name: getter(props.name ?? Path.empty()),
@@ -137,6 +140,7 @@ export class Player {
 			catalogFormat: getter<CatalogFormat | undefined>(props.catalogFormat),
 			catalog: getter(props.catalog),
 			paused: getter(props.paused ?? false),
+			mode,
 			delay: getter(props.delay ?? "auto"),
 			lookahead: getter(props.lookahead ?? Duration.ZERO),
 			stretch: getter(props.stretch ?? STRETCH),
@@ -183,8 +187,15 @@ export class Player {
 		this.text = new Text.Source({ broadcast: this.broadcast, target: this.in.text.target });
 		this.#signals.cleanup(() => this.text.close());
 
-		this.sync = new Sync({ delay: this.in.delay, lookahead: this.in.lookahead, stretch: this.in.stretch });
+		this.sync = new Sync({ mode, delay: this.in.delay, lookahead: this.in.lookahead, stretch: this.in.stretch });
 		this.#signals.cleanup(() => this.sync.close());
+		this.#signals.run((effect) => {
+			this.sync.pause(effect.get(mode) === "dvr" && effect.get(this.in.paused));
+		});
+		const identity = this.#signals.computed((effect) => effect.get(this.broadcast.out.active)?.closed);
+		this.#signals.run((effect) => {
+			if (effect.get(mode) === "dvr" && effect.get(identity)) this.sync.reset();
+		});
 
 		this.video = new Video.Decoder({
 			source: videoSource,
@@ -279,15 +290,20 @@ export class Player {
 		});
 
 		this.#signals.run((effect) => {
-			this.#captionsEnabled.set(effect.get(this.in.enabled) && !effect.get(this.in.paused));
+			this.#captionsEnabled.set(
+				effect.get(this.in.enabled) && (effect.get(mode) === "dvr" || !effect.get(this.in.paused)),
+			);
 		});
 		this.#signals.run((effect) => {
-			this.#audioEnabled.set(effect.get(this.in.enabled) && effect.get(this.emitter.out.enabled));
+			// Pausing history parks the ring and the subscriptions at the same playhead.
+			const audio =
+				effect.get(mode) === "dvr" ? !effect.get(this.in.audio.muted) : effect.get(this.emitter.out.enabled);
+			this.#audioEnabled.set(effect.get(this.in.enabled) && audio);
 		});
 		this.#signals.run((effect) => {
 			const visible = effect.get(this.renderer.out.visible);
 			const enabled = effect.get(this.in.enabled);
-			const paused = enabled && effect.get(this.in.paused);
+			const paused = enabled && effect.get(mode) === "live" && effect.get(this.in.paused);
 			// A custom compositor has no canvas paint to wait for. Its stream starts with
 			// the first paced picture, which can come after the built-in startup poster.
 			const ready =

@@ -162,6 +162,28 @@ describe("wait", () => {
 	afterEach(() => installed.close());
 	const nowMs = () => now().since(Instant.ZERO).asMillis();
 
+	it("DVR starts at the earlier opening and ignores bursts far ahead of playback", async () => {
+		const sync = new Sync({ mode: "dvr" });
+		const target = new Signal(Duration.millis(50));
+		const video = sync.track({ target, startup: new Signal({ start: Duration.secs(4), end: Duration.secs(6) }) });
+		const audio = sync.track({ target, startup: new Signal({ start: Duration.secs(3), end: Duration.secs(5) }) });
+		try {
+			video.received(Duration.secs(4));
+			audio.received(Duration.secs(3));
+			await clock.advance(Duration.ZERO);
+			expect(sync.now()).toEqual(Duration.secs(3));
+			video.received(Duration.secs(90));
+			target.set(Duration.secs(2));
+			await clock.advance(Duration.secs(1));
+			expect(sync.now()).toEqual(Duration.secs(4));
+			expect(audio.presentable(Duration.secs(4))).toBe(true);
+		} finally {
+			audio.close();
+			video.close();
+			sync.close();
+		}
+	});
+
 	it("continues a rise from the current presentation position and snaps at timeline and mode boundaries", async () => {
 		const delay = new Signal<Delay>("auto");
 		const sync = new Sync({ delay });

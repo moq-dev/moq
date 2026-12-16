@@ -66,11 +66,25 @@ class AudioCodec {
 	constructor(init: AudioDecoderInit) {
 		this.init = init;
 	}
-	configure() {}
-	reset() {}
-	async flush() {}
-	close() {}
+	state: CodecState = "unconfigured";
+	#drained = false;
+	configure() {
+		this.state = "configured";
+		this.#drained = false;
+	}
+	reset() {
+		this.state = "unconfigured";
+	}
+	async flush() {
+		// The libav fallback drains the codec until its next configuration.
+		if (this.#drained) throw new Error("audio decoder already drained");
+		this.#drained = true;
+	}
+	close() {
+		this.state = "closed";
+	}
 	decode({ timestamp }: EncodedAudioChunkInit) {
+		if (this.#drained) throw new Error("audio decoder already drained");
 		this.init.output({
 			timestamp,
 			sampleRate: RATE,
@@ -108,7 +122,7 @@ class Picture {
 }
 
 /** Install WebCodecs, canvas refresh and the two ends of the real render processor's port. */
-export function browser(transport: unknown) {
+export function browser(transport: unknown, audioDelay?: Duration) {
 	const callbacks = new Map<number, FrameRequestCallback>();
 	let id = 0;
 	let worklet: FakeWorklet | undefined;
@@ -142,6 +156,19 @@ export function browser(transport: unknown) {
 		}
 	}
 
+	class DelayedAudioCodec extends AudioCodec {
+		#last = Promise.resolve();
+		override decode(chunk: EncodedAudioChunkInit) {
+			this.#last = sleep(audioDelay ?? Duration.ZERO).then(() => {
+				if (this.state === "configured") super.decode(chunk);
+			});
+		}
+		override async flush() {
+			await this.#last;
+			await super.flush();
+		}
+	}
+
 	class VideoCodec {
 		static async isConfigSupported(config: VideoDecoderConfig) {
 			return { supported: true, config };
@@ -166,6 +193,10 @@ export function browser(transport: unknown) {
 			this.reset();
 			this.state = "closed";
 		}
+		#last = Promise.resolve();
+		flush() {
+			return this.#last;
+		}
 		decode({ type, data, timestamp }: EncodedVideoChunkInit) {
 			const [height, publisher, key] = data as Uint8Array;
 			if (this.state !== "configured" || (type === "key") !== !!key || (!key && this.#publisher !== publisher))
@@ -173,7 +204,7 @@ export function browser(transport: unknown) {
 			this.#publisher = publisher;
 			submitted ??= now();
 			const { signal } = this.#pending;
-			void sleep(Duration.millis(DECODE), { signal }).then(
+			this.#last = sleep(Duration.millis(DECODE), { signal }).then(
 				() => {
 					if (signal.aborted) return;
 					decoded ??= now();
@@ -204,7 +235,7 @@ export function browser(transport: unknown) {
 		AudioWorkletNode: FakeWorklet,
 		GainNode: FakeGain,
 		AudioEncoder: class {},
-		AudioDecoder: AudioCodec,
+		AudioDecoder: audioDelay ? DelayedAudioCodec : AudioCodec,
 		VideoDecoder: VideoCodec,
 		EncodedAudioChunk: Chunk,
 		EncodedVideoChunk: Chunk,
@@ -238,6 +269,7 @@ export function browser(transport: unknown) {
 			const pending = [...callbacks.values()];
 			callbacks.clear();
 			for (const fn of pending) fn(now().since(Instant.ZERO).asMillis());
+			return painted;
 		},
 		get painted() {
 			return painted;

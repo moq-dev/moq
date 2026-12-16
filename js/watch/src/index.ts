@@ -23,7 +23,7 @@ export * as Audio from "./audio/index.ts";
 export * from "./broadcast.ts";
 export { toHang } from "./msf.ts";
 export * from "./player.ts";
-export { type Delay, Sync, type SyncInput, type SyncOutput, type SyncProps } from "./sync.ts";
+export { type Delay, type Mode, Sync, type SyncInput, type SyncOutput, type SyncProps } from "./sync.ts";
 /** Caption and subtitle playback. */
 export * as Text from "./text/index.ts";
 /** Video rendition selection, decoding, and rendering. */

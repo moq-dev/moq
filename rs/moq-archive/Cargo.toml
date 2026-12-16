@@ -35,6 +35,7 @@ axum = { workspace = true }
 kio = { path = "../kio", features = ["manual"] }
 kla = { workspace = true }
 moq-crypto = { path = "../moq-crypto", default-features = false, features = ["provider"] }
+moq-tokio = { path = "../moq-tokio", default-features = false }
 object_store = { workspace = true, features = ["fs", "aws-base", "reqwest"] }
 s3s = "0.17"
 s3s-fs = "0.17"

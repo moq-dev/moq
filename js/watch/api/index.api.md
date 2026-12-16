@@ -135,6 +135,8 @@ export interface Fanout<T> {
 
 export * as Hang from "@moq/hang";
 
+export type Mode = "dvr" | "live";
+
 export * as Net from "@moq/net";
 
 export class Player {
@@ -166,6 +168,7 @@ export type PlayerInput = {
 	enabled: Signals.Getter<boolean>;
 	follow: Signals.Getter<boolean>;
 	lookahead: Signals.Getter<Clock.Duration>;
+	mode?: Signals.Getter<Mode>;
 	name: Signals.Getter<Net.Path.Valid>;
 	origin: Signals.Getter<Net.Origin.Reader | undefined>;
 	paused: Signals.Getter<boolean>;
@@ -205,6 +208,7 @@ export class Sync {
 export type SyncInput = {
 	delay: Signals.Getter<Delay>;
 	lookahead: Signals.Getter<Clock.Duration>;
+	mode?: Signals.Getter<Mode>;
 	stretch: Signals.Getter<Clock.Duration>;
 };
 

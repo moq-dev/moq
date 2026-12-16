@@ -1106,9 +1106,9 @@ class Reader implements ResumeSource {
 			// group holds it, until the track concludes.
 			if (!this.route.concluded && copyFailed(copy)) continue;
 			if (!copy.from || !sameSpans(copy.from, ranges)) continue;
-			// A closed copy's subscriber is no longer updated, so its own resolution is of the ranges
-			// it had then; the one it took when asked for these answers instead.
-			const own = copy.sub.closed.peek() === undefined ? hooks.servingResolved(copy.sub) : (copy.resolved ?? []);
+			// A failed copy no longer updates its subscriber. Use its last resolution.
+			const own =
+				copy.sub.closed.peek() instanceof Error ? (copy.resolved ?? []) : hooks.servingResolved(copy.sub);
 			const cap = copyEnd(copy);
 			// A failover cap at or below where a range starts empties the copy's range, which then
 			// says nothing of where the reader's own range starts. One at or below where it ends cut
@@ -1261,7 +1261,10 @@ class Reader implements ResumeSource {
 	#update(copy: Copy): void {
 		// A closed copy still resolves replaced ranges against the groups it holds, for the window.
 		const wire = this.#wire(copy);
-		if (copy.sub.closed.peek() === undefined) {
+		const closed = copy.sub.closed.peek();
+		if (!(closed instanceof Error)) {
+			// A clean finish can still have retained groups beyond a drained range.
+			if (closed === null && typeof copy.done === "number") copy.done = undefined;
 			// Restated, as the reader's ranges were, unless they only retuned a live join's max: a join
 			// whose max alone changed is then placed afresh rather than retuned where the copy placed
 			// the old one. Mirrors the Rust `Copy::ask_whole`.

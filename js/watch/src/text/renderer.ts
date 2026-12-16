@@ -1,11 +1,10 @@
 import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
-import type * as Moq from "@moq/net";
 import { Errors as NetError } from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys } from "@moq/signals";
 import type { VTTCue, VTTRegion } from "media-captions";
-import { mediaOrder, nextMedia, subscribeMedia } from "../media.ts";
+import { mediaOrder, nextMedia, subscribeDvr, subscribeMedia } from "../media.ts";
 import type { Sync, Track } from "../sync.ts";
 import * as Cea608 from "./cea608/index.ts";
 import * as Grid from "./grid.ts";
@@ -310,8 +309,23 @@ export class Renderer {
 			return;
 		}
 
+		const dvr = effect.get(this.sync.mode) === "dvr";
+		const props = { broadcast: active, track: Catalog.track(config, track), priority: Catalog.PRIORITY.text };
+		const delay = new Derived([this.sync.out.maxDelay], (max) => ({ min: max, max }));
+		const order = new Derived([this.sync.out.buffered], mediaOrder);
+		const subscribe = async () => {
+			if (dvr) return subscribeDvr(effect, this.sync, props);
+			return { sub: subscribeMedia(effect, { ...props, delay, order }), refill: undefined };
+		};
+
 		if (config.format === "cea608") {
-			this.#runCea608(effect, container, Catalog.track(config, track), config.channel, active, format);
+			effect.spawn(async () => {
+				const { sub, refill } = await subscribe();
+				if (!sub || effect.abort.aborted) return;
+				const consumer = new Container.Consumer(sub, { format, delay, refill });
+				effect.cleanup(() => consumer.close());
+				this.#runCea608(effect, container, config.channel, consumer);
+			});
 			return;
 		}
 
@@ -346,16 +360,8 @@ export class Renderer {
 				effect.cleanup(() => renderer?.destroy());
 			}
 
-			const sub = subscribeMedia(effect, {
-				broadcast: active,
-				track: Catalog.track(config, track),
-				priority: Catalog.PRIORITY.text,
-				// Joins as audio and video do, the shared max delay back and oldest first while buffered, so
-				// a buffered player shows the cues of a reply written in one burst from its opening.
-				delay: new Derived([this.sync.out.maxDelay], (max) => ({ min: max, max })),
-				order: new Derived([this.sync.out.buffered], mediaOrder),
-			});
-			if (!sub) return;
+			const { sub, refill } = await subscribe();
+			if (!sub || abort.aborted) return;
 			const store: CueStore = { cues: [], clears: [] };
 			// A group task can finish after teardown destroyed the renderer, so it must not touch it then.
 			const commit = () => {
@@ -380,13 +386,19 @@ export class Renderer {
 			// Accept groups and read each in its own task, like `Container.Consumer` does for media. A
 			// group whose stream stalls then delays only its own cue instead of every later one.
 			effect.spawn(async () => {
+				let opened = false;
 				for (;;) {
 					const group = await sub.recvGroup().catch((err) => {
 						if (!(err instanceof NetError.Stream)) throw err;
 						console.debug("captions subscription ended", err);
 						return undefined;
 					});
-					if (!group) break;
+					if (!group) {
+						if (!refill || sub.closed.peek() instanceof Error || !(await refill.next(opened))) break;
+						continue;
+					}
+					if (!opened) refill?.open(group.start);
+					opened = true;
 
 					effect.spawn(async () => {
 						try {
@@ -444,17 +456,9 @@ export class Renderer {
 	#runCea608(
 		effect: Effect,
 		container: HTMLElement,
-		track: string,
 		channel: Cea608.Channel | undefined,
-		broadcast: Moq.Broadcast.Consumer,
-		format: Container.Format,
+		consumer: Container.Consumer,
 	): void {
-		// Joins as the other captions do, the shared max delay back and oldest first while buffered.
-		const delay = new Derived([this.sync.out.maxDelay], (max) => ({ min: max, max }));
-		const order = new Derived([this.sync.out.buffered], mediaOrder);
-		const sub = subscribeMedia(effect, { broadcast, track, priority: Catalog.PRIORITY.text, delay, order });
-		if (!sub) return;
-
 		const grid = Grid.create();
 		container.appendChild(grid);
 		effect.cleanup(() => grid.remove());
@@ -474,8 +478,6 @@ export class Renderer {
 		effect.animate(tick);
 
 		// The container consumer reads the groups in sequence order and reports what it gave up as a gap.
-		const consumer = new Container.Consumer(sub, { format, delay });
-		effect.cleanup(() => consumer.close());
 		effect.spawn(async () => {
 			let finished = false;
 			try {

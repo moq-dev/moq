@@ -1331,6 +1331,100 @@ async fn a_completed_archive_reads_a_time_range() {
 	);
 }
 
+// Raw Opus packets and pictures for the Player's test codecs, one second per object.
+async fn media(archive: &Archive, name: &str, start: u64) {
+	let step = if name == "audio" { 20 } else { 40 };
+	let frames = (start..start + 1000)
+		.step_by(step)
+		.map(|time| Frame {
+			timestamp: Some(time),
+			payload: if name == "audio" {
+				Bytes::from_static(&[0xf8])
+			} else {
+				Bytes::from(vec![108, 1, u8::from(time == start)])
+			},
+		})
+		.collect();
+	let group = Entry {
+		sequence: start,
+		end: Some(start + 1000),
+		frames,
+	};
+	archive.object(name, 0, vec![group]).await;
+}
+
+/// Play a pruned archive across multiple windows on one lite-07 session, with both
+/// a stored end and a Finisher triggered by the player's first picture.
+#[tokio::test]
+#[ignore = "requires Bun; run by just test js-peers"]
+async fn dvr_interop() {
+	use std::process::Stdio;
+	use tokio::io::{AsyncBufReadExt, BufReader};
+
+	for sealed in [true, false] {
+		let archive = Archive::new();
+		let tracks = ["audio", "video"];
+		for name in tracks {
+			archive.track(name, 0, true).await;
+			for start in (0..6000).step_by(1000) {
+				media(&archive, name, start).await;
+			}
+			for start in [0, 1000, 2000] {
+				archive.prune(name, start).await;
+			}
+			if sealed {
+				media(&archive, name, 6000).await;
+				archive.end(name, End::Finish(At { group: 6001, frame: 0 })).await;
+			}
+		}
+		if sealed {
+			archive.complete().await;
+		}
+		let origin = moq_tokio::origin::spawn();
+		let route = origin
+			.route("recording", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		let consumer = Consumer::open(archive.store.clone(), route.broadcast().clone(), Config::default())
+			.await
+			.unwrap();
+		let finish = consumer.finisher();
+		let _run = tokio::spawn(consumer.run());
+		route.announce().unwrap();
+
+		let ws = moq_tokio::websocket::Listener::bind("127.0.0.1:0".parse().unwrap())
+			.await
+			.unwrap();
+		let url = format!("ws://{}", ws.local_addr().unwrap());
+		let mut config = moq_tokio::server::Config::default();
+		config.listen.version = vec!["moq-lite-07".parse().unwrap()];
+		config.websocket = Some(ws);
+		let mut server = config.init_streams().unwrap().listen().await.unwrap();
+		let player = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
+			.join("../../test/interop/watch.ts");
+		let mut child = tokio::process::Command::new("bun")
+			.arg(player)
+			.arg(url)
+			.stdout(Stdio::piped())
+			.kill_on_drop(true)
+			.spawn()
+			.unwrap();
+		let request = tokio::select! {
+			request = server.accept() => request.unwrap(),
+			status = child.wait() => panic!("player exited before connecting: {status:?}"),
+		};
+		let _session = request.with_publisher(&origin).ok().await.unwrap();
+		let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+		assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("playing"));
+		if !sealed {
+			for name in tracks {
+				media(&archive, name, 6000).await;
+			}
+			finish.finish();
+		}
+		assert!(child.wait().await.unwrap().success());
+	}
+}
+
 /// A time older than every stored object reaches back to the oldest stored group.
 #[tokio::test(start_paused = true)]
 async fn a_time_before_the_archive_starts_at_its_oldest_group() {

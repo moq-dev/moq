@@ -4199,6 +4199,7 @@ dependencies = [
  "kla",
  "moq-crypto",
  "moq-net",
+ "moq-tokio",
  "object_store",
  "percent-encoding",
  "quick_cache",
