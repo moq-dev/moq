@@ -5115,3 +5115,50 @@ test("a listing beneath a filing shows an identity's plain copy past its newer e
 		origin.close();
 	}
 });
+
+// A covering listing rooted at `room`, by a reader that may ask only for paths beneath it, passes
+// over an identity's newer copy through exact paths that serve none of them, to its older copy
+// that does, as a request beneath `room` resolves. The rows here are filed at `room` itself, so
+// the front for `room` would otherwise answer from that filing alone.
+test("a listing rooted at a filing shows an identity's older copy past its newer exact one", async () => {
+	const cases = [
+		// The reader's prefix, X's older copy through `scope(room)` (cost, epoch), X's newer exact copy.
+		{ reader: "prefix", exact: [Path.from("room")], older: [5n, 1n], newer: [10n, 2n], other: 10n },
+		{
+			reader: "exact",
+			exact: [Path.from("room"), Path.from("room/a/b")],
+			older: [1n, 1n],
+			newer: [10n, 2n],
+			other: 5n,
+		},
+	] as const;
+	for (const c of cases) {
+		for (const early of [true, false]) {
+			const origin = new Producer();
+			const x = Identity.random();
+			const y = Identity.random();
+			const readerHandle =
+				c.reader === "prefix"
+					? origin.scope(Path.empty(), new Path.Prefixes([Path.Prefix.parse(Path.from("room/a"))]))
+					: origin.scopeExact(Path.empty(), [Path.from("room/a/b")]);
+			const reader = readerHandle.scope(Path.from("room"), Path.Prefixes.all()).consume();
+			const view = early ? await announcedView(reader, Path.empty(), { covering: true }) : undefined;
+			const older = origin
+				.scope(Path.empty(), new Path.Prefixes([Path.Prefix.parse(Path.from("room"))]))
+				.claim(Path.from("room"), { identity: { id: x, epoch: c.older[1] }, cost: c.older[0] });
+			const newer = origin
+				.scopeExact(Path.empty(), [...c.exact])
+				.claim(Path.from("room"), { identity: { id: x, epoch: c.newer[1] }, cost: c.newer[0] });
+			const peer = wireOf(origin).receive(Path.from("room"), WireRoute.normalize({ identity: y, cost: c.other }));
+			await settle();
+			const late = early ? undefined : await announcedView(reader, Path.empty(), { covering: true });
+			const shown = (view ?? late)?.peek().get(Path.empty())?.identity;
+			await (view ?? late)?.close();
+			expect({ reader: c.reader, early, shown }).toEqual({ reader: c.reader, early, shown: x });
+			peer.close();
+			newer.close();
+			older.close();
+			origin.close();
+		}
+	}
+});

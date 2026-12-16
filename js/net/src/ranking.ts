@@ -308,9 +308,11 @@ export class Front<K> {
 	best(): (Filing & { readonly key: K }) | undefined {
 		if (this.#truncated && !this.size) {
 			// An exact claim at its own depth outranks every ancestor. Leave the front
-			// unbuilt until a withdrawal or a change of Above makes them compete.
-			const exact = this.#filed.get(this.path)?.best();
-			if (exact && (exact.route.above ?? 0n) === 0n) return exact;
+			// unbuilt until a withdrawal or a change of Above makes them compete, or while an
+			// identity's first copy there is limited to exact paths, which only a built front notes.
+			const here = this.#filed.get(this.path);
+			const exact = here?.best();
+			if (exact && (exact.route.above ?? 0n) === 0n && !here?.limited) return exact;
 			this.#truncated = false;
 			this.#limited.clear();
 			this.#hiding.clear();
