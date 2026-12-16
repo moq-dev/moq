@@ -940,7 +940,7 @@ fn a_prefix_asked_again_in_one_edit_is_asked_afresh() {
 			2,
 			Edit {
 				remove: Vec::new(),
-				add: vec![p("live")],
+				add: vec![p("live"), p("lively")],
 			},
 		)
 		.unwrap();
@@ -949,9 +949,23 @@ fn a_prefix_asked_again_in_one_edit_is_asked_afresh() {
 		changes: vec![(room.clone(), live(0))],
 	};
 	router.recv(2, announce.clone()).unwrap();
+	let sibling = (p("lively"), 7);
+	let exact = (p("live"), 8);
+	router
+		.recv(
+			2,
+			Msg::Announce {
+				changes: vec![
+					(sibling.clone(), live(0)),
+					(exact.clone(), live(0)),
+					((room.0.clone(), 9), live(0)),
+				],
+			},
+		)
+		.unwrap();
 	router.recv(2, Msg::Synced(p("live"))).unwrap();
 	assert_eq!(router.is_synced(2, &p("live")), Some(true));
-	assert!(router.peers[&2].given.contains_key(&room));
+	assert!(router.peers[&2].given(&room).is_some());
 
 	router
 		.ask(
@@ -964,11 +978,12 @@ fn a_prefix_asked_again_in_one_edit_is_asked_afresh() {
 		.unwrap();
 	router.recv(2, Msg::Edited).unwrap();
 	assert_eq!(router.is_synced(2, &p("live")), Some(false));
-	assert!(!router.peers[&2].given.contains_key(&room), "the peer dropped it too");
+	assert!(router.peers[&2].given(&room).is_none(), "the peer dropped it too");
+	assert_eq!(router.peers[&2].broadcasts().collect::<Vec<_>>(), [sibling]);
 	router.recv(2, announce).unwrap();
 	router.recv(2, Msg::Synced(p("live"))).unwrap();
 	assert_eq!(router.is_synced(2, &p("live")), Some(true));
-	assert!(router.peers[&2].given.contains_key(&room));
+	assert!(router.peers[&2].given(&room).is_some());
 }
 
 /// A request from a marked neighbour never follows a claim that reached this node

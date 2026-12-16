@@ -5,7 +5,9 @@ use crate::{Prefixes, auth::Grant};
 
 /// Prefixes drawn from a small tree, so grants nest, overlap, and repeat.
 fn prefixes() -> impl Strategy<Value = Prefixes> {
-	let prefix = prop::sample::select(vec!["", "a", "a/b", "a/b/c", "a/c", "b", "b/a", "c\\/d", "c"]);
+	let prefix = prop::sample::select(vec![
+		"", "a", "a/b", "a/b/c", "a/b!", "a/b\0", "a/c", "b", "b/a", "c\\/d", "c",
+	]);
 	prop::collection::vec(prefix, 0..4).prop_map(|texts| {
 		texts
 			.into_iter()
@@ -43,6 +45,34 @@ proptest! {
 			prop_assert_eq!(changed, rebuilt != union);
 			prop_assert_eq!(tally.is_empty(), slots.iter().all(|slot| slot.as_ref().is_none_or(|grant| *grant == Grant::default())));
 			union = rebuilt;
+		}
+	}
+}
+
+#[cfg(feature = "async")]
+proptest! {
+	/// A stalled consumer must see exactly the same edits as a fresh comparison,
+	/// even across a parent hiding descendants and an eviction of old keys.
+	#[test]
+	fn coalesces_since_last_read(steps in prop::collection::vec((0usize..5, prefixes(), any::<bool>()), 1..48)) {
+		let mut counts = super::Counts::default();
+		let mut slots: [Prefixes; 5] = Default::default();
+		let mut seen = Some(0);
+		let mut held = super::Members::default();
+		let last = steps.len() - 1;
+		for (i, (slot, next, read)) in steps.into_iter().enumerate() {
+			counts.replace(&slots[slot], &next);
+			slots[slot] = next;
+			prop_assert!(counts.changes.len() <= 2 * counts.members.0.len());
+			prop_assert_eq!(counts.last.len(), counts.changes.len());
+			if read || i == last {
+				let rebuilt: Prefixes = slots.iter().flat_map(|s| s.iter().cloned()).collect();
+				let expected = super::Delta::between(&held, &rebuilt.into());
+				let delta = counts.since(&mut seen, &held);
+				prop_assert_eq!(&delta.gone, &expected.gone);
+				prop_assert_eq!(&delta.came, &expected.came);
+				held.apply(&delta);
+			}
 		}
 	}
 }

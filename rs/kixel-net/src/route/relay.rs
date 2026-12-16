@@ -529,6 +529,39 @@ pub struct Edit {
 	pub add: Vec<Path>,
 }
 
+impl Edit {
+	/// Validate against the unchanged prefixes by lookup, in either direction. A refused
+	/// edit leaves the entire set intact, including any earlier edits still awaiting OK.
+	fn apply(&self, asks: &mut BTreeSet<Path>, routing: bool) -> Result<(), Error> {
+		let mut removing: BTreeSet<&str> = BTreeSet::new();
+		for prefix in &self.remove {
+			if !asks.contains(prefix) || !removing.insert(prefix.as_str()) {
+				return Err(Error::UnknownPrefix);
+			}
+		}
+		let held = |prefix: &str| asks.contains(prefix) && !removing.contains(prefix);
+		let mut adding: BTreeSet<Path> = BTreeSet::new();
+		for prefix in &self.add {
+			let above = heads(prefix).any(|head| held(head) || adding.contains(head));
+			let below = within_set(asks, prefix).any(|below| !removing.contains(below.as_str()))
+				|| within_set(&adding, prefix).next().is_some();
+			if above || below {
+				return Err(Error::Nested);
+			}
+			adding.insert(prefix.clone());
+		}
+		let count = asks.len() - removing.len() + adding.len();
+		if routing && count != 0 && !(count == 1 && (held("") || adding.contains(""))) {
+			return Err(Error::Partial);
+		}
+		for prefix in &self.remove {
+			asks.remove(prefix);
+		}
+		asks.extend(adding);
+		Ok(())
+	}
+}
+
 /// A message on the announce stream, either way.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(test, derive(Hash))]
@@ -699,6 +732,8 @@ struct Peer<I, A> {
 	asked: BTreeMap<Path, bool>,
 	/// The edits of that set it has yet to answer, oldest first.
 	asking: VecDeque<Edit>,
+	/// What this node asks for after every queued edit, for validating the next one.
+	projected: BTreeSet<Path>,
 	/// What it asks this node for, none inside another.
 	asks: BTreeSet<Path>,
 	/// The forwarding nodes it offers a route to.
@@ -707,7 +742,7 @@ struct Peer<I, A> {
 	/// named ended the route, until its next offer or explicit end.
 	sent: BTreeMap<NodeName, Option<Offer>>,
 	/// Claims it gave this node, as an endpoint or across a grant.
-	given: Claims<I, A>,
+	given: BTreeMap<Path, BTreeMap<I, Claim<A>>>,
 	/// Claims this node announced to it, by path, as an endpoint or across a grant.
 	told: BTreeMap<Path, BTreeMap<I, Told<A>>>,
 }
@@ -742,6 +777,29 @@ struct Source<N> {
 	/// Its port is [`Port::local`], kept past the session so a claim it left behind is
 	/// still known for one that entered here.
 	local: bool,
+}
+
+/// Drop exactly the paths covered by an edit, including the prefix itself.
+fn remove_region<'a, V>(map: &'a mut BTreeMap<Path, V>, prefix: &Path) -> impl Iterator<Item = (Path, V)> + 'a {
+	let paths: Vec<_> = map
+		.get_key_value(prefix)
+		.into_iter()
+		.chain(below(map, prefix))
+		.map(|(path, _)| path.clone())
+		.collect();
+	paths.into_iter().filter_map(|path| map.remove_entry(&path))
+}
+
+impl<I: Ord + Clone, A> Peer<I, A> {
+	fn given(&self, (path, id): &Broadcast<I>) -> Option<&Claim<A>> {
+		self.given.get(path)?.get(id)
+	}
+
+	fn broadcasts(&self) -> impl Iterator<Item = Broadcast<I>> + '_ {
+		self.given
+			.iter()
+			.flat_map(|(path, claims)| claims.keys().map(move |id| (path.clone(), id.clone())))
+	}
 }
 
 impl<I, A> Peer<I, A> {
@@ -1202,6 +1260,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				answering: false,
 				asked: BTreeMap::new(),
 				asking: VecDeque::new(),
+				projected: ask.clone(),
 				asks: BTreeSet::new(),
 				offers: BTreeSet::new(),
 				sent: BTreeMap::new(),
@@ -1234,25 +1293,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		if state.routing().is_some() {
 			return Err(Error::Partial);
 		}
-		// As the set stands once every edit before this one is answered.
-		let mut set: BTreeSet<Path> = state.asked.keys().cloned().collect();
-		for pending in &state.asking {
-			for prefix in &pending.remove {
-				set.remove(prefix);
-			}
-			set.extend(pending.add.iter().cloned());
-		}
-		for prefix in &edit.remove {
-			if !set.remove(prefix) {
-				return Err(Error::UnknownPrefix);
-			}
-		}
-		for prefix in &edit.add {
-			if within_any(prefix, &set) || within_set(&set, prefix).next().is_some() {
-				return Err(Error::Nested);
-			}
-			set.insert(prefix.clone());
-		}
+		edit.apply(&mut state.projected, false)?;
 		state.asking.push_back(edit.clone());
 		self.send(peer, Msg::Ask(edit));
 		Ok(())
@@ -1260,17 +1301,10 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 
 	/// What this node asks `peer` for, once the neighbour answers every edit.
 	pub fn asking(&self, peer: N) -> BTreeSet<Path> {
-		let Some(state) = self.peers.get(&peer) else {
-			return BTreeSet::new();
-		};
-		let mut set: BTreeSet<Path> = state.asked.keys().cloned().collect();
-		for pending in &state.asking {
-			for prefix in &pending.remove {
-				set.remove(prefix);
-			}
-			set.extend(pending.add.iter().cloned());
-		}
-		set
+		self.peers
+			.get(&peer)
+			.map(|state| state.projected.clone())
+			.unwrap_or_default()
 	}
 
 	/// Whether `peer` has answered every edit of what this node asks it for.
@@ -1372,8 +1406,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			}
 		}
 		let lost: Vec<_> = gone
-			.given
-			.into_keys()
+			.broadcasts()
 			.map(|broadcast| {
 				self.ungive(&broadcast, peer);
 				(broadcast, Change::Lost)
@@ -1415,12 +1448,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		state.draining = true;
 		let Some(node) = state.routing() else {
 			// The claims it gave this node now lead through a draining neighbour.
-			let broadcasts: Vec<_> = state
-				.given
-				.keys()
-				.cloned()
-				.map(|broadcast| (broadcast, Change::Lost))
-				.collect();
+			let broadcasts: Vec<_> = state.broadcasts().map(|broadcast| (broadcast, Change::Lost)).collect();
 			self.restate_batch(broadcasts);
 			self.done();
 			return;
@@ -1446,7 +1474,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		}
 		state.stale = stale;
 		let origins: Vec<NodeName> = state.offers.iter().copied().collect();
-		let broadcasts: Vec<Broadcast<I>> = state.given.keys().cloned().collect();
+		let broadcasts: Vec<Broadcast<I>> = state.broadcasts().collect();
 		for origin in origins {
 			self.reselect(origin);
 		}
@@ -1463,40 +1491,12 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	/// what the added prefixes cover follows, closed by SYNCED for each. A routing neighbour asks for the whole
 	/// tree or nothing, since it forwards for every node behind it.
 	pub fn edit(&mut self, peer: N, edit: Edit) -> Result<(), Error> {
-		let state = self.peers.get(&peer).ok_or(Error::UnknownNeighbor)?;
-		// Checked against what the edit changes alone: the prefixes asked for already never
-		// nest, so an edit costs what it carries, however many the peer asks for.
-		let asks = &state.asks;
-		let mut removing: BTreeSet<&str> = BTreeSet::new();
-		for prefix in &edit.remove {
-			if !asks.contains(prefix) || !removing.insert(prefix.as_str()) {
-				return Err(Error::UnknownPrefix);
-			}
-		}
-		let held = |prefix: &str| asks.contains(prefix) && !removing.contains(prefix);
-		let mut adding: BTreeSet<Path> = BTreeSet::new();
-		for prefix in &edit.add {
-			let above = heads(prefix).any(|head| held(head) || adding.contains(head));
-			let below = within_set(asks, prefix).any(|below| !removing.contains(below.as_str()))
-				|| within_set(&adding, prefix).next().is_some();
-			if above || below {
-				return Err(Error::Nested);
-			}
-			adding.insert(prefix.clone());
-		}
-		let was_empty = asks.is_empty();
-		let is_empty = asks.len() - removing.len() + adding.len() == 0;
+		let state = self.peers.get_mut(&peer).ok_or(Error::UnknownNeighbor)?;
 		let routing = state.routing().is_some();
-		let whole = asks.len() - removing.len() + adding.len() == 1 && (held("") || adding.contains(""));
-		if routing && !is_empty && !whole {
-			return Err(Error::Partial);
-		}
+		let was_empty = state.asks.is_empty();
+		edit.apply(&mut state.asks, routing)?;
+		let is_empty = state.asks.is_empty();
 		let mut edited = Queued::new(Msg::Edited);
-		let state = self.peers.get_mut(&peer).expect("a neighbour");
-		for prefix in &edit.remove {
-			state.asks.remove(prefix);
-		}
-		state.asks.extend(adding);
 		if routing {
 			if !was_empty && is_empty {
 				edited.clear = Clear::Routes;
@@ -1532,13 +1532,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		for prefix in &edit.remove {
 			// Both sides drop what it covered at the marker.
 			let state = self.peers.get_mut(&peer).expect("a neighbour");
-			let inside: Vec<Path> = (state.told.get_key_value(prefix).map(|(path, _)| path).into_iter())
-				.chain(below(&state.told, prefix).map(|(path, _)| path))
-				.cloned()
-				.collect();
-			for path in inside {
-				state.told.remove(&path);
-			}
+			remove_region(&mut state.told, prefix).for_each(drop);
 			self.unask(prefix, peer);
 		}
 		if !edit.remove.is_empty() {
@@ -1608,12 +1602,9 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				let mut lost = Vec::new();
 				for prefix in &edit.remove {
 					peer.asked.remove(prefix);
-					lost.extend(
-						peer.given
-							.keys()
-							.filter(|(path, _)| super::prefix::within(path, prefix))
-							.cloned(),
-					);
+					for (path, claims) in remove_region(&mut peer.given, prefix) {
+						lost.extend(claims.into_keys().map(|id| (path.clone(), id)));
+					}
 				}
 				for prefix in &edit.add {
 					peer.asked.insert(prefix.clone(), false);
@@ -1621,7 +1612,6 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				let restated: Vec<_> = lost
 					.into_iter()
 					.map(|broadcast| {
-						self.peers.get_mut(&from).expect("a neighbour").given.remove(&broadcast);
 						self.ungive(&broadcast, from);
 						(broadcast, Change::Lost)
 					})
@@ -2719,10 +2709,10 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				// available. A neighbour that moved to it no longer gives the run it gave.
 				Change::Live(claim)
 					if claim.unavailable
-						&& !(self.peers[&from].given.get(&broadcast))
+						&& !(self.peers[&from].given(&broadcast))
 							.is_some_and(|had| precedence(&had.item) == precedence(&claim.item)) =>
 				{
-					match self.peers[&from].given.contains_key(&broadcast) {
+					match self.peers[&from].given(&broadcast).is_some() {
 						true => Change::Lost,
 						false => continue,
 					}
@@ -2736,7 +2726,10 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			let peer = self.peers.get_mut(&from).expect("a neighbour");
 			match change {
 				Change::Live(claim) => {
-					peer.given.insert(broadcast.clone(), claim.clone());
+					peer.given
+						.entry(broadcast.0.clone())
+						.or_default()
+						.insert(broadcast.1.clone(), claim.clone());
 					let (by, epoch) = (given_of(&claim), claim.item.epoch());
 					self.givers.entry(broadcast.clone()).or_default().insert(from, claim);
 					// A neighbour that gives another announcer's claim, or a newer epoch, holds
@@ -2749,7 +2742,12 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 					touched.insert(broadcast, Change::Lost);
 				}
 				cause => {
-					if peer.given.remove(&broadcast).is_some() {
+					if let Some(claims) = peer.given.get_mut(&broadcast.0)
+						&& claims.remove(&broadcast.1).is_some()
+					{
+						if claims.is_empty() {
+							peer.given.remove(&broadcast.0);
+						}
 						self.ungive(&broadcast, from);
 						touched.insert(broadcast, cause);
 					}
@@ -3871,6 +3869,14 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		let mut givers: BTreeMap<Broadcast<I>, BTreeMap<N, Claim<A>>> = BTreeMap::new();
 		let mut askers: BTreeMap<Path, BTreeSet<N>> = BTreeMap::new();
 		for (peer, state) in &self.peers {
+			let mut projected: BTreeSet<_> = state.asked.keys().cloned().collect();
+			for edit in &state.asking {
+				for path in &edit.remove {
+					assert!(projected.remove(path));
+				}
+				projected.extend(edit.add.iter().cloned());
+			}
+			assert_eq!(state.projected, projected, "pending requests");
 			for (origin, offer) in &state.sent {
 				sent_to.entry(*origin).or_default().insert(*peer);
 				for hop in offer.iter().flat_map(|offer| offer.path.iter()) {
@@ -3882,11 +3888,14 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 						.insert(*origin);
 				}
 			}
-			for (broadcast, claim) in &state.given {
-				givers
-					.entry(broadcast.clone())
-					.or_default()
-					.insert(*peer, claim.clone());
+			for (path, claims) in &state.given {
+				assert!(!claims.is_empty());
+				for (id, claim) in claims {
+					givers
+						.entry((path.clone(), id.clone()))
+						.or_default()
+						.insert(*peer, claim.clone());
+				}
 			}
 			if state.routing().is_none() {
 				for prefix in &state.asks {

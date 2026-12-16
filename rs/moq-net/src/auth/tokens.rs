@@ -353,7 +353,7 @@ impl Configured {
 	/// Where the peer stands on the latest dial's connection credential.
 	fn credential_status(&self, state: &State) -> TokenStatus {
 		let grant = match self.session.as_ref() {
-			Some(&Connected::Slot { link, id }) => Selector::Setup { link, id }.current(state).cloned(),
+			Some(&Connected::Slot { link, id }) => Selector::Setup { link, id }.current(state),
 			_ => None,
 		};
 		TokenStatus {
@@ -656,7 +656,7 @@ impl TokenWatch {
 
 /// Where the peer stands on the token held on its own AUTH stream as `id`.
 fn held_status(state: &State, id: u64) -> TokenStatus {
-	let grant = Selector::Token(id).current(state).cloned();
+	let grant = Selector::Token(id).current(state);
 	let verdict = state
 		.tokens
 		.get(&id)

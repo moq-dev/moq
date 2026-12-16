@@ -59,6 +59,39 @@ pub struct ClaimBench {
 }
 
 impl ClaimBench {
+	/// One token moving a region both directions of a lite-07 session read.
+	pub fn consumers(tokens: usize, root: bool) -> impl FnMut() {
+		let mut tokens = crate::auth::TokenBench::new(tokens, "x", true);
+		let mut answer = crate::lite::GrantBench::listen(tokens.link.clone());
+		let mut bench = Self::new(0, ClaimShape::Shared, 16);
+		let path = Path::new("x").unwrap();
+		if !root {
+			bench.routed.update([
+				crate::discovery::Change::Close(Path::empty()),
+				crate::discovery::Change::Open(path.clone(), bench.subscriber.origin.snapshot(path.clone())),
+			]);
+			bench.pump();
+		}
+		let mut refresh = move |tokens: &crate::auth::TokenBench, widened: bool| {
+			let first = bench.routed.next_prefix;
+			answer.refresh();
+			bench.routed.poll_permit(&tokens.link, &kio::Waiter::noop()).unwrap();
+			bench.pump();
+			for prefix in first..bench.routed.next_prefix {
+				bench.routed.receive(Wire::Synced { prefix }).unwrap();
+			}
+			bench.routed.release();
+			assert_eq!(bench.routed.asking.contains(&path), widened);
+		};
+		refresh(&tokens, false);
+		let mut widened = false;
+		move || {
+			tokens.regrant();
+			widened = !widened;
+			refresh(&tokens, widened);
+		}
+	}
+
 	/// Resolve the stacked path as a front does on a wake.
 	pub fn reader(&self) -> Identity {
 		self.subscriber.origin.reader_identity(&Self::shared(self.bytes))

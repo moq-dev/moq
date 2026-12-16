@@ -131,6 +131,8 @@ describe.each([Lite.ALPN_07])("%s", (protocol) => {
 		// Only moq-transport requests carry a token.
 		expect(wireOf(second.client).auth.carried(token)).toBeUndefined();
 
+		// Editing a public snapshot must not change which prefixes withdrawal removes.
+		token.grant.peek()?.publish.insert(Path.Prefix.parse("other"));
 		token.close();
 		expect(await token.closed).toBeNull();
 		await waitFor(handle.grant, (g) => g?.publish.size === 0);
@@ -947,6 +949,32 @@ test("lite-07 refuses a token added to a session's own handle after a GOAWAY", a
 	}
 });
 
+test("a buffered reply cannot change a closed session's scope", async () => {
+	const original = LiteAuthWire.prototype.read;
+	const buffered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const read = spyOn(LiteAuthWire.prototype, "read").mockImplementation(async function (this: LiteAuthWire, stream) {
+		const reply = await original.call(this, stream);
+		buffered.resolve();
+		await release.promise;
+		return reply;
+	});
+	const { client, server } = await connect({ publish: new OriginProducer(), protocol: Lite.ALPN_07 });
+	try {
+		await buffered.promise;
+		client.abort();
+		server.abort();
+		release.resolve();
+		await yieldNow();
+		for (const session of [client, server]) {
+			expect(wireOf(session).auth.scope.peek()).toBeUndefined();
+			expect(wireOf(session).auth.grant.peek()).toBeUndefined();
+		}
+	} finally {
+		read.mockRestore();
+	}
+});
+
 test("lite-07 ignores a draining session's late refusal once its successor granted", async () => {
 	const protocol = Lite.ALPN_07;
 	const handle = new Handle();
@@ -977,6 +1005,12 @@ test("lite-07 ignores a draining session's late refusal once its successor grant
 		await refused;
 		expect(token.closed.peek()).toBeUndefined();
 		expect(token.grant.peek()?.publish.equals(patterns("second"))).toBe(true);
+		let changes = 0;
+		const stop = handle.grant.subscribe(() => changes++);
+		client.abort();
+		await yieldNow();
+		stop();
+		expect(changes).toBe(0);
 	} finally {
 		for (const grant of issued) grant.close();
 		client.abort();
@@ -1077,10 +1111,23 @@ test("lite-07 a token granted on a draining session stays held until its success
 		const successorSetup = await successorRequests.next();
 		if (!successorSetup) throw new Error("missing successor setup token");
 		issued.push(successorSetup.accept(grant([], [])));
-		expect(await successorRequests.next()).toBeDefined();
+		const successorToken = await successorRequests.next();
+		if (!successorToken) throw new Error("missing successor token");
 		// The live session has not answered, but the draining one still grants it.
 		expect(token.grant.peek()).toBeUndefined();
 		expect(token.held).toBe(true);
+
+		// Closing the successor reveals the same grant on the draining session.
+		issued.push(successorToken.accept(grant(["a"], [])));
+		await waitFor(handle.grant, (g) => g?.publish.equals(patterns("a")) === true);
+		let changes = 0;
+		const stop = handle.grant.subscribe(() => changes++);
+		next.client.abort();
+		await next.client.closed;
+		await yieldNow();
+		stop();
+		expect(handle.grant.peek()?.publish.equals(patterns("a"))).toBe(true);
+		expect(changes).toBe(0);
 	} finally {
 		client.abort();
 		server.abort();

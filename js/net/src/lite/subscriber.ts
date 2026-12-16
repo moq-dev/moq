@@ -3,6 +3,7 @@ import { type Dispose, Effect, type GetPromise, type Getter, Once, race, Signal 
 import * as announce from "../announced.ts";
 import type { Grant } from "../auth.ts";
 import type { AuthSession } from "../auth_session.ts";
+import { changes, members } from "../auth_tally.ts";
 import * as broadcast from "../broadcast.ts";
 import type { Goaway as Received } from "../connection/goaway.ts";
 import type { Probe as ProbeStats } from "../connection/stats.ts";
@@ -591,8 +592,7 @@ export class Subscriber {
 
 	// Whether our grant no longer lets us subscribe to `broadcast`.
 	#denied(broadcast: Path.Valid): boolean {
-		const grant = this.#grant?.peek();
-		return grant !== undefined && !grant.subscribe.matches(broadcast);
+		return members(this.#grant, "subscribe")?.matches(broadcast) === false;
 	}
 
 	/**
@@ -1182,7 +1182,7 @@ export class Subscriber {
 				cancel.abort(new StreamError(StreamCode.Cancel));
 		};
 		void unused();
-		const grant = this.#grant?.subscribe(() => {
+		const grant = changes(this.#grant)?.subscribe(() => {
 			if (this.#denied(path)) cancel.abort(unauthorized(path));
 		});
 		try {
@@ -1352,7 +1352,7 @@ export class Subscriber {
 		// Armed before the first check and held to the end, so a shrink is never missed.
 		const refused = unauthorized(broadcast);
 		const revoked = new AbortController();
-		const disposeGrant = this.#grant?.subscribe(() => {
+		const disposeGrant = changes(this.#grant)?.subscribe(() => {
 			if (this.#denied(broadcast)) revoked.abort(refused);
 		});
 		if (this.#denied(broadcast)) {
@@ -1481,7 +1481,7 @@ export class Subscriber {
 			consumedId: consumed.id,
 			legacyKey: JSON.stringify([consumed.id, request.name]),
 		};
-		const disposeGrant = this.#grant?.subscribe(() => {
+		const disposeGrant = changes(this.#grant)?.subscribe(() => {
 			if (state.revoked || !this.#denied(broadcast)) return;
 			state.revoked = refused;
 			console.debug(`subscribe revoked: id=${id} broadcast=${broadcast} track=${request.name}`);
@@ -2318,7 +2318,7 @@ export class Subscriber {
 				if (group.closed.peek() === undefined && group.demand().wanted.peek()) continue;
 				throw new StreamError(StreamCode.Cancel, { message: "cancel" });
 			}
-			const disposeGrant = this.#grant?.subscribe(() => {
+			const disposeGrant = changes(this.#grant)?.subscribe(() => {
 				if (this.#denied(broadcast)) hooks.abortGroup(group, refused);
 			});
 			void group.closed.then(() => disposeGrant?.());

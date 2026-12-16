@@ -13,6 +13,7 @@
 import { type Dispose, type GetPromise, type Getter, race } from "@moq/signals";
 import type * as announce from "../announced.ts";
 import type { Grant } from "../auth.ts";
+import { Cursor, changes } from "../auth_tally.ts";
 import type { Goaway } from "../connection/goaway.ts";
 import type { BroadcastCache } from "../consume.ts";
 import { error, ProtocolViolation, peerEnded } from "../error.ts";
@@ -130,15 +131,13 @@ export class Routed {
 	/** Synced requests surviving the edit, indexed by path and hidden visibility. */
 	#ready = new Map<Path.Valid, boolean>();
 	#desired?: Map<Path.Valid, boolean>;
-	/** Grant certified by the last OK, minus subsequent revocations. */
-	#covered?: Path.Prefixes;
-	/** What the grant shows beyond what #covered certifies, indexed. */
-	#widening = new Regions([]);
-	/** The widening's regions before and after the last grant change: the readers whose SYNCED it can move. */
-	#rewidened: Path.Valid[] = [];
+	#grant = new Cursor();
+	#epoch = 0;
+	/** Unanswered widenings, indexed for readers joining before an OK. */
+	#widening = new Regions();
 	#nextPrefix = 0n;
 	/** One edit at a time, from collecting synchronous changes through ANNOUNCE_OK. */
-	#editing?: { kind: "collecting" } | { kind: "sent"; remove: Set<bigint>; add: bigint[]; grant?: Path.Prefixes };
+	#editing?: { kind: "collecting" } | { kind: "sent"; remove: Set<bigint>; add: bigint[]; epoch: number };
 	/** The peer finished its stream: it answers nothing more. */
 	#finished = false;
 	/** This side finished its stream: it asks for nothing more. */
@@ -146,8 +145,6 @@ export class Routed {
 	/** The grant showed a reader more since the last edit: the next goes even when it changes
 	 * nothing, since its ANNOUNCE_OK follows what the change shows under a wider prefix. */
 	#regranted = false;
-	/** What our grant lets us subscribe to, as last seen. */
-	#granted?: Path.Prefixes;
 
 	// Each live claim holds one of the session's announce slots.
 	#claims: SlotMap<bigint, Live>;
@@ -170,9 +167,8 @@ export class Routed {
 		this.#claims = new SlotMap(session.slots);
 		// A draining peer ranks its claims last from the GOAWAY itself.
 		this.#stopDrain = session.goaway?.changed(() => this.#drain());
-		this.#granted = session.grant?.peek()?.subscribe;
-		this.#covered = this.#granted;
-		this.#stopGrant = session.grant?.subscribe(() => this.#ask(false));
+		this.#grant.read(session.grant, "subscribe");
+		this.#stopGrant = changes(session.grant)?.subscribe(() => this.#ask(false));
 	}
 
 	// A subscriber can attach a reader or a queued announce can change a claim before
@@ -198,29 +194,45 @@ export class Routed {
 	// in the peer's answer, unheard here: the next edit goes, since its answer follows the change,
 	// and the readers there and any reader arriving before that answer wait for it. Elsewhere, and
 	// on a narrowing, nothing new can arrive, and a reader stays synced. Mirrors rs/moq-net.
-	#regrant(): void {
-		const next = this.#session.grant?.peek()?.subscribe;
-		const granted = this.#granted;
-		if (next === granted || (next && granted?.equals(next))) return;
-		this.#granted = next;
-		if (next) {
-			this.#covered = this.#covered?.intersect(next) ?? next;
-			if (this.#editing?.kind === "sent") this.#editing.grant = this.#editing.grant?.intersect(next) ?? next;
+	#regrant(): Path.Valid[] {
+		const { gone, came } = this.#grant.read(this.#session.grant, "subscribe");
+		if (!gone.length && !came.length) return [];
+		this.#epoch++;
+		const lost = new Map<Path.Valid, number | undefined>();
+		const changed: Path.Valid[] = [];
+		for (const p of gone) {
+			const path = p.text as Path.Valid;
+			lost.set(path, this.#widening.delete(path));
+			changed.push(path);
 		}
-		const widened = this.#widening.paths;
-		this.#widening = new Regions(gained(this.#covered, next));
-		this.#rewidened = [...widened, ...this.#widening.paths];
-		// Only the prefixes asked and the readers a region the grant now shows overlaps, found by
-		// lookup, so a change elsewhere visits none of them.
-		const regions = gained(granted, next);
-		if (regions.length === 0) return;
-		this.#askedRegions ??= new Regions(Array.from(this.#asked.values(), (asked) => asked.path));
-		const asked = this.#askedRegions;
-		if (regions.some((region) => asked.touches(region))) this.#regranted = true;
-		for (const scope of this.#touching(regions)) {
-			this.#regranted = true;
-			for (const reader of scope.readers) reader.announced.behind();
+		const gained: Path.Valid[] = [];
+		for (const p of came) {
+			const path = p.text as Path.Valid;
+			if (Path.check(path) !== undefined) continue;
+			// A narrower child inherits the parent's outstanding OK, if any.
+			let parent: Path.Valid | undefined;
+			for (const head of coveringPrefixes(path)) {
+				if (lost.has(head)) {
+					parent = head;
+					break;
+				}
+			}
+			const epoch = parent === undefined ? this.#epoch : lost.get(parent);
+			if (epoch === undefined) continue;
+			this.#widening.add(path, epoch);
+			changed.push(path);
+			if (parent === undefined) gained.push(path);
 		}
+		if (gained.length) {
+			this.#askedRegions ??= new Regions(Array.from(this.#asked.values(), (asked) => asked.path));
+			const asked = this.#askedRegions;
+			if (gained.some((region) => asked.touches(region))) this.#regranted = true;
+			for (const scope of this.#touching(gained)) {
+				this.#regranted = true;
+				for (const reader of scope.readers) reader.announced.behind();
+			}
+		}
+		return changed;
 	}
 
 	/** Feed `announced` what the stream carries for `request`, until its last consumer leaves. */
@@ -288,14 +300,13 @@ export class Routed {
 	// Keep only the current demand and fold the rest of this turn into one edit.
 	#ask(changed: boolean): void {
 		if (this.#finished || this.#silent || this.#closing) return;
-		const previous = this.#granted;
-		this.#regrant();
-		if ((changed || previous !== this.#granted) && this.#desired) {
+		const regions = this.#regrant();
+		if ((changed || regions.length) && this.#desired) {
 			if (changed) this.#desired = undefined;
 			// Reconsider deferred SYNCEDs once per burst even if the wire is busy: every reader's
 			// after a demand change, and after a grant change only those its widening moved past.
 			if (this.#editing?.kind === "sent") {
-				const rewidened = changed ? undefined : this.#rewidened;
+				const rewidened = changed ? undefined : regions;
 				queueMicrotask(() => this.#release(rewidened && this.#touching(rewidened)));
 			}
 		}
@@ -332,7 +343,7 @@ export class Routed {
 			this.#askedRegions = undefined;
 			added.push(id);
 		}
-		this.#editing = { kind: "sent", remove: new Set(remove), add: added, grant: this.#granted };
+		this.#editing = { kind: "sent", remove: new Set(remove), add: added, epoch: this.#epoch };
 		this.#release();
 		console.debug(`announced: remove=${remove.join(",")} add=${add.map(({ prefix }) => prefix).join(",")}`);
 		// However large, the edit goes whole, in as many messages as it takes. A peer that stopped
@@ -628,8 +639,7 @@ export class Routed {
 				if (within) this.#end(id, true);
 			}
 		}
-		this.#covered = editing.grant;
-		this.#widening = new Regions(gained(this.#covered, this.#granted));
+		this.#widening.acknowledge(editing.epoch);
 		// What the readers want may have moved while the peer answered.
 		this.#send();
 	}
@@ -749,28 +759,39 @@ function presentedAt(reader: Reader, path: Path.Valid): Path.Valid | undefined {
 
 /** A set of paths, indexed for whether a path lies at, above, or beneath one, without a scan of them. */
 class Regions {
-	readonly paths: readonly Path.Valid[];
-	readonly #index?: ReturnType<typeof overlapping<object>>;
+	#epochs = new Map<Path.Valid, number>();
+	#below = new Map<Path.Valid, number>();
 
-	constructor(paths: Path.Valid[]) {
-		this.paths = paths;
-		if (paths.length > 0) this.#index = overlapping(new Map(paths.map((path) => [path, {}])));
+	constructor(paths: Path.Valid[] = []) {
+		for (const path of paths) this.add(path, 0);
+	}
+
+	add(path: Path.Valid, epoch: number) {
+		if (!this.#epochs.has(path)) {
+			for (const head of coveringPrefixes(path)) this.#below.set(head, (this.#below.get(head) ?? 0) + 1);
+		}
+		this.#epochs.set(path, epoch);
+	}
+
+	delete(path: Path.Valid): number | undefined {
+		const epoch = this.#epochs.get(path);
+		if (epoch === undefined) return;
+		this.#epochs.delete(path);
+		for (const head of coveringPrefixes(path)) {
+			const count = this.#below.get(head);
+			if (count && count > 1) this.#below.set(head, count - 1);
+			else this.#below.delete(head);
+		}
+		return epoch;
+	}
+
+	acknowledge(through: number) {
+		for (const [path, epoch] of this.#epochs) if (epoch <= through) this.delete(path);
 	}
 
 	touches(path: Path.Valid): boolean {
-		return this.#index !== undefined && !this.#index(path).next().done;
+		if (this.#below.has(path)) return true;
+		for (const head of coveringPrefixes(path)) if (this.#epochs.has(head)) return true;
+		return false;
 	}
-}
-
-// The prefixes holding what the grant `next` shows that `before` did not: each of its prefixes
-// `before` does not cover, less any too long for a path, which covers nothing a peer could name.
-// Empty for a narrowing. Mirrors rs/moq-net's `Permit::beyond`.
-function gained(before: Path.Prefixes | undefined, next: Path.Prefixes | undefined): Path.Valid[] {
-	if (!before) return [];
-	if (!next) return [Path.empty()];
-	return next
-		.toArray()
-		.filter((prefix) => !before.matches(prefix.text))
-		.map((prefix) => prefix.text as Path.Valid)
-		.filter((region) => Path.check(region) === undefined);
 }

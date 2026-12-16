@@ -3,6 +3,7 @@ import { type Dispose, type GetPromise, type Getter, Once, race, Signal } from "
 import * as announce from "../announced.ts";
 import type { Grant } from "../auth.ts";
 import type { AuthSession } from "../auth_session.ts";
+import { changes, members } from "../auth_tally.ts";
 import * as broadcast from "../broadcast.ts";
 import type { Goaway } from "../connection/goaway.ts";
 import { BroadcastCache } from "../consume.ts";
@@ -328,8 +329,7 @@ export class Subscriber {
 
 	// Whether our grant no longer lets us subscribe to `broadcast`. No grant yet allows it.
 	#denied(broadcast: Path.Valid): boolean {
-		const grant = this.#grant?.peek();
-		return grant !== undefined && !grant.subscribe.matches(broadcast);
+		return members(this.#grant, "subscribe")?.matches(broadcast) === false;
 	}
 
 	/**
@@ -1040,7 +1040,7 @@ export class Subscriber {
 			const revoked = new Promise<typeof revokedEnded>((resolve) => {
 				revoke = () => resolve(revokedEnded);
 			});
-			disposeGrant = this.#grant?.subscribe(() => {
+			disposeGrant = changes(this.#grant)?.subscribe(() => {
 				if (this.#denied(broadcast)) revoke();
 			});
 			// The grant may have shrunk during setup, before this watcher existed.
@@ -1149,7 +1149,7 @@ export class Subscriber {
 	async #runHistory(broadcast: Path.Valid, request: track.Request, valid?: AbortSignal) {
 		const stop = new AbortController();
 		const signal = valid ? AbortSignal.any([valid, stop.signal]) : stop.signal;
-		const revoked = this.#grant?.subscribe(() => {
+		const revoked = changes(this.#grant)?.subscribe(() => {
 			if (this.#denied(broadcast)) stop.abort(unauthorized(broadcast));
 		});
 		let stream: RequestStream | undefined;

@@ -165,6 +165,10 @@ class Scope {
 		return out;
 	}
 
+	// The origin replaces its table on each write. Preserve that identity through the
+	// projection so grant-only wakes can reuse the publisher's claim index.
+	#projections = new WeakMap<Advertisements, Advertisements>();
+
 	/**
 	 * The advertisements that may serve this scope, relative to its root. Every prefix at or
 	 * above the root presents as the empty path, as far above it as its claim is above the root,
@@ -172,6 +176,8 @@ class Scope {
 	 */
 	projectRoutes(values: Advertisements | undefined): Advertisements | undefined {
 		if (!values || this === Scope.all) return values;
+		const cached = this.#projections.get(values);
+		if (cached) return cached;
 		const out = new Map<Path.Valid, readonly Advertised[]>();
 		const covering: [Path.Valid, Advertised[]][] = [];
 		const allowed = this.allowed;
@@ -238,6 +244,7 @@ class Scope {
 				ranked.map(({ value }) => value),
 			);
 		}
+		this.#projections.set(values, out);
 		return out;
 	}
 }

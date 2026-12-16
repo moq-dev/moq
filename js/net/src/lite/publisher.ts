@@ -4,6 +4,7 @@ import type { Grant } from "../auth.ts";
 import { Gate } from "../auth_gate.ts";
 import type { AuthSession } from "../auth_session.ts";
 import { enforceGrant } from "../auth_session.ts";
+import { changes, members } from "../auth_tally.ts";
 import type { Audience } from "../bandwidth.ts";
 import type * as broadcast from "../broadcast.ts";
 import { statsOf } from "../connection/stats.ts";
@@ -1152,10 +1153,10 @@ export class Publisher {
 		// does not let us publish.
 		const visible = (table: Advertisements): Map<Path.Valid, Advertised> => {
 			const out = presented(msg.prefix, table, carries, { root: this.#publish && wireOf(this.#publish).root });
-			const grant = this.#grant?.peek();
+			const grant = members(this.#grant, "publish");
 			if (grant) {
 				for (const suffix of [...out.keys()]) {
-					if (!grant.publish.matches(Path.join(msg.prefix, suffix))) out.delete(suffix);
+					if (!grant.matches(Path.join(msg.prefix, suffix))) out.delete(suffix);
 				}
 			}
 			return out;
@@ -1166,7 +1167,7 @@ export class Publisher {
 		// afterwards would sleep through it, leaving the change unannounced until something
 		// unrelated moved. A grant change re-diffs the same way, withdrawing what it no longer
 		// covers and announcing what it now does.
-		const arm = () => nextChange(this.#advertised, this.#grant);
+		const arm = () => nextChange(this.#advertised, changes(this.#grant));
 		let { changed, dispose } = arm();
 
 		try {

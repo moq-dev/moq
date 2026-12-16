@@ -123,8 +123,6 @@ struct Running {
 	streams: Vec<Arc<node::Stream>>,
 	routed: Routed,
 	answer: Answer,
-	/// The subscribe permit's epoch last applied.
-	epoch: u64,
 	/// Whether the route layer last heard the peer is stale.
 	stale: bool,
 	stall: Stall,
@@ -261,7 +259,7 @@ impl RouteStream {
 				Poll::Pending => (lite::DEFAULT_COST, None, false),
 			},
 		};
-		let permit = subscriber.auth.permit(crate::auth::Direction::Subscribe);
+		let permit = subscriber.auth.view(crate::auth::Direction::Subscribe);
 
 		let answering = self.publish.origin.route_node();
 		let shared = answering.same(&subscriber.origin.route_node());
@@ -269,7 +267,7 @@ impl RouteStream {
 		let mut routed = Routed::new(
 			subscriber,
 			link_cost,
-			&permit,
+			permit,
 			shared.then_some(&self.publish.origin),
 			routing,
 		)?;
@@ -305,7 +303,7 @@ impl RouteStream {
 		);
 		// A routing peer is sent everything and sends anything, so neither grant may
 		// leave part of the tree out.
-		if routing.is_some() && !(answer.whole() && super::routed::whole(&permit)) {
+		if routing.is_some() && !(answer.whole() && routed.whole()) {
 			return Poll::Ready(Err(Error::Stream(crate::StreamError::Unauthorized)));
 		}
 		let wants = std::mem::take(&mut self.wants);
@@ -326,7 +324,6 @@ impl RouteStream {
 			streams,
 			routed,
 			answer,
-			epoch: 0,
 			stale: false,
 			stall: Stall {
 				session: subscriber.session.clone(),
@@ -366,15 +363,12 @@ impl Running {
 			}
 		}
 
-		let direction = crate::auth::Direction::Subscribe;
-		while let Poll::Ready(permit) = subscriber.auth.poll_permit(direction, &mut self.epoch, waiter) {
-			if let Err(err) = self.routed.limit(&permit) {
-				// A narrowed grant is not the route layer's; only what the node refused is.
-				if let Some(kind) = self.routed.cause() {
-					subscriber.origin.stats().route_closed(kind);
-				}
-				return Poll::Ready(Err(err));
+		if let Err(err) = self.routed.poll_permit(&subscriber.auth, waiter) {
+			// A narrowed grant is not the route layer's; only what the node refused is.
+			if let Some(kind) = self.routed.cause() {
+				subscriber.origin.stats().route_closed(kind);
 			}
+			return Poll::Ready(Err(err));
 		}
 
 		// What the node queued goes out before the peer's next messages are read, and

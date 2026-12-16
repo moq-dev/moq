@@ -4,6 +4,7 @@ import type { Credential, Grant } from "../auth.ts";
 import { Gate } from "../auth_gate.ts";
 import type { AuthSession } from "../auth_session.ts";
 import { enforceGrant } from "../auth_session.ts";
+import { changes } from "../auth_tally.ts";
 import type { Audience } from "../bandwidth.ts";
 import type * as broadcast from "../broadcast.ts";
 import { Withdrawal } from "../connection/withdrawal.ts";
@@ -2098,7 +2099,7 @@ export class Publisher {
 				// A grant change re-diffs the same way, withdrawing what it no longer covers.
 				// The loop top re-reads the table, so an ended origin still stops it there.
 				// A token that ended leaves the request carrying it to be made again without.
-				const { changed, dispose } = nextChange(this.#advertised, this.#grant, this.#auth?.ended);
+				const { changed, dispose } = nextChange(this.#advertised, changes(this.#grant), this.#auth?.ended);
 
 				const advertised = this.#advertised.peek();
 				const root = this.#publish && wireOf(this.#publish).root;
@@ -2232,7 +2233,7 @@ export class Publisher {
 				// changed. A grant change re-diffs the same way, withdrawing what it no longer
 				// covers; the loop top re-reads the table, so an ended origin still stops it there.
 				// A token that ended leaves the request carrying it to be made again without.
-				const change = nextChange(this.#advertised, this.#grant, this.#auth?.ended, this.#lapsed);
+				const change = nextChange(this.#advertised, changes(this.#grant), this.#auth?.ended, this.#lapsed);
 				dispose = change.dispose;
 
 				// The peer no longer holds a namespace whose request ended while idle. The wait

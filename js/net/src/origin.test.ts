@@ -2008,7 +2008,11 @@ test("announced lists what lies beneath the prefix while covering views and sess
 	const covering = await announcedView(reader, prefix, { covering: true });
 	expect([...selected.peek().keys()]).toEqual([Path.from("room/lobby/chat")]);
 	expect([...covering.peek().keys()].sort()).toEqual([Path.from("room"), Path.from("room/lobby/chat")]);
-	expect(Array.from(wireOf(reader).advertised.peek()?.keys() ?? []).sort()).toEqual([
+	const advertised = wireOf(reader).advertised;
+	const before = advertised.peek();
+	// Grant-only wakes must be distinguishable from changes to the scoped table.
+	expect(advertised.peek()).toBe(before);
+	expect(Array.from(before?.keys() ?? []).sort()).toEqual([
 		Path.from("cam.hang"),
 		Path.from("room"),
 		Path.from("room/lobby/chat"),
@@ -2016,6 +2020,7 @@ test("announced lists what lies beneath the prefix while covering views and sess
 
 	const nested = origin.claim(Path.from("project/room/lobby/mic"));
 	await new Promise<void>((resolve) => setImmediate(resolve));
+	expect(advertised.peek()?.has(Path.from("room/lobby/mic"))).toBe(true);
 	expect(selected.peek().has(Path.from("room/lobby/mic"))).toBe(true);
 	overlap.setCost(2n);
 	overlap.close();

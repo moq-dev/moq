@@ -76,12 +76,14 @@ pub mod origin {
 	pub(crate) use super::origin_impl::Lookup;
 	#[cfg(feature = "async")]
 	pub(crate) use super::origin_impl::Mounted;
+	#[cfg(all(feature = "async", test))]
+	pub(crate) use super::origin_impl::filed;
 	pub use super::origin_impl::{
 		Claim, Config, Consumer, Cost, Driver, Incarnation, Link, Priority, Producer, Request, Requesting, Route,
 		RouteInfo, RouteOptions,
 	};
 	#[cfg(feature = "async")]
-	pub(crate) use super::origin_impl::{DirectParams, Lane, NodeFilter, filed, validate_direct_path};
+	pub(crate) use super::origin_impl::{DirectParams, Lane, NodeFilter, validate_direct_path};
 
 	// Relay-level: every route change, for forwarding and stats. Apps read
 	// `announce` and `follow` instead.

@@ -320,6 +320,33 @@ async fn an_answered_edit_drops_the_claims_of_a_removed_prefix() {
 	assert!(matches!(again, Err(Error::ProtocolViolation)), "{again:?}");
 }
 
+#[kio::test]
+async fn removal_retires_only_the_named_subtree_even_when_the_root_overflows() {
+	let (mut subscriber, _consumer) = subscriber();
+	subscriber.origin = subscriber.origin.scope("root", &crate::Prefixes::all()).unwrap();
+	let mut routed = Routed::new(&subscriber, 1, &Permit::default(), None, None).unwrap();
+	for prefix in ["a", "ab"] {
+		routed.update([Open(Path::from_static(prefix), subscriber.origin.snapshot(prefix))]);
+	}
+	pump(&mut routed, &subscriber);
+	for name in ["a", "a/live", "ab/live"] {
+		routed.receive(start(name)).unwrap();
+	}
+	let long = Path::new(&format!("a/{}", "x".repeat(Path::MAX_BYTES - 2))).unwrap();
+	routed
+		.receive(Wire::Start {
+			suffix: PathRef::literal(long),
+			identity: Identity::random(),
+			claim: claim(0),
+		})
+		.unwrap();
+	assert!(routed.claims[&3].path.is_none());
+	routed.update([Close(Path::from_static("a"))]);
+	pump(&mut routed, &subscriber);
+	assert_eq!(routed.claims.len(), 1);
+	routed.receive(Wire::End { id: 2, lost: false }).unwrap();
+}
+
 /// What the peer sends counts against the session's announce cap, one slot per live
 /// claim, so the claims held never pass it.
 #[kio::test]
@@ -1192,7 +1219,16 @@ async fn a_limit_change_files_every_claim_as_a_full_refile_would() {
 			let scope = permit.limiting(subscriber.origin.allowed());
 			for wire in routed.claims.values() {
 				let path = wire.path.as_ref().unwrap();
-				let filing = super::filing(&subscriber.origin, &routed.root, &scope, path);
+				let relative = path.strip_prefix(&routed.root).unwrap();
+				let filing: Vec<_> = crate::origin::filed(&scope, &relative, |p| {
+					routed
+						.root
+						.join(p)
+						.is_ok_and(|path| subscriber.origin.publishable(&path))
+				})
+				.into_iter()
+				.map(|(p, _)| routed.root.join(&p).unwrap())
+				.collect();
 				assert_eq!(wire.filed, filing, "{path} under {permit:?}");
 			}
 		}

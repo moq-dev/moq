@@ -5,6 +5,7 @@ import { type Getter, Signal } from "@moq/signals";
 import type { RouteOptions } from "../announced.ts";
 import type { Grant } from "../auth.ts";
 import type { AuthSession } from "../auth_session.ts";
+import { GrantView, Tally } from "../auth_tally.ts";
 import { Viewers } from "../bandwidth.ts";
 import type { Probe as ProbeStats } from "../connection/stats.ts";
 import { answered } from "../demand.ts";
@@ -201,7 +202,7 @@ test("closing the subscriber suppresses probe stream warnings", async () => {
 // Drives a Subscriber's announce stream directly: the harness plays the peer, writing
 // forged announce messages into the stream the subscriber opens. On lite-07 they are the
 // peer's Announce Stream instead, delivered in order as the session does.
-function announceHarness(version: Version, origin = 1n, grant?: Signal<Grant | undefined>, limits: Limits = LIMITS) {
+function announceHarness(version: Version, origin = 1n, grant?: Getter<Grant | undefined>, limits: Limits = LIMITS) {
 	const routed = version === Version.DRAFT_07;
 	const reading = Promise.withResolvers<void>();
 	let inbound!: ReadableStreamDefaultController<Uint8Array>;
@@ -794,7 +795,7 @@ test("a lite-07 grant gaining a prefix too long for a path keeps every reader sy
 	await settle();
 	expect(everything.synced.peek()).toBe(true);
 
-	// Like Rust's `Permit::beyond`, a prefix no path can name covers nothing the peer could answer.
+	// A prefix no path can name covers nothing the peer could answer.
 	grant.set(subscribe("a", `b${"x".repeat(Path.MAX_BYTES)}`));
 	await settle();
 	expect(everything.synced.peek()).toBe(true);
@@ -5827,6 +5828,35 @@ test("a lite-07 copy coalesces joins its unanswered probe already asks", async (
 	} finally {
 		for (const reader of readers) reader.close();
 		broadcast.close();
+		subscriber.close();
+	}
+});
+
+test("an old OK cannot release a region revoked and granted again", async () => {
+	const tally = new Tally();
+	const grant = new GrantView(() => tally);
+	const region = { publish: new Path.Prefixes(), subscribe: Path.Prefixes.parse(["a"]) };
+	const { subscriber, ok, settle } = announceHarness(Version.DRAFT_07, 1n, grant);
+	const all = subscriber.routes();
+	try {
+		await ok();
+		await subscriber.announce({ status: "synced", prefix: 0n });
+		const change = async (before?: Grant, after?: Grant) => {
+			tally.replace(before, after);
+			grant.revision.update((n) => n + 1);
+			await settle();
+		};
+		await change(undefined, region);
+		expect(all.synced.peek()).toBe(false);
+		await change(region);
+		expect(all.synced.peek()).toBe(true);
+		await change(undefined, region);
+		await ok();
+		expect(all.synced.peek()).toBe(false);
+		await ok();
+		expect(all.synced.peek()).toBe(true);
+	} finally {
+		all.close();
 		subscriber.close();
 	}
 });

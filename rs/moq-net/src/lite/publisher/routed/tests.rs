@@ -656,16 +656,30 @@ fn run(case: &Case) -> Result<(), TestCaseError> {
 	for (id, asked) in &sim.prefixes {
 		prop_assert!(sim.synced.contains(id), "no SYNCED for {:?} once drained", asked.path);
 	}
-	rederived(&sim.answer)
+	// Quiet changes have not reached the answer yet. Rebuild from the last
+	// grant the simulation saw it queue, independently of its region indexes.
+	let effective = sim
+		.grants
+		.last()
+		.unwrap()
+		.1
+		.map_or_else(Prefixes::all, |i| prefixes(GRANTS[i]));
+	rederived(&sim.answer, effective)
 }
 
 /// Once everything is out, the answer stands where re-deriving every prefix's reads and every
 /// claim from scratch leaves it, so a grant change that visits only what it reaches missed none.
-fn rederived(answer: &Answer) -> Result<(), TestCaseError> {
+fn rederived(answer: &Answer, expected: Prefixes) -> Result<(), TestCaseError> {
+	let regions: BTreeSet<_> = expected
+		.iter()
+		.filter_map(|prefix| answer.origin.root().join(&Path::new(prefix.as_str()).ok()?).ok())
+		.collect();
+	prop_assert_eq!(&answer.regions, &regions);
+	prop_assert_eq!(answer.shown.prefixes(), expected.intersect(&answer.origin.allowed()));
 	let mut reads = BTreeSet::new();
 	for prefix in answer.prefixes.values() {
 		let wanted = (prefix.path.as_ref())
-			.map(|path| answer.narrow(answer.regions.as_ref(), path))
+			.map(|path| answer.narrow(&regions, path))
 			.unwrap_or_default();
 		prop_assert_eq!(&prefix.reads, &wanted, "the reads of {:?}", prefix.path);
 		reads.extend(wanted);
