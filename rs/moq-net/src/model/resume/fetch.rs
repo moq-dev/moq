@@ -3,9 +3,9 @@ use super::*;
 /// A fetch of one group through whichever route serves the logical track.
 pub(in super::super) struct Fetching {
 	pub(super) route: Consumer,
-	pub(super) key: u64,
+	pub(in super::super) key: u64,
 	pub(super) options: track::FetchOptions,
-	pub(super) logical: kio::Consumer<track::TrackState>,
+	pub(super) logical: kio::Consumer<track::RoutedState>,
 	/// The fetch in flight, and the copy it went to.
 	pub(super) pending: Option<Asked>,
 	/// The generation of a finished track's last copy that failed this fetch, which leaves

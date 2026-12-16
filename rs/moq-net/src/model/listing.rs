@@ -21,7 +21,7 @@ use std::{
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{BroadcastState, Consumer};
+use super::{Consumer, SharedBroadcast};
 use crate::model::{ordered::Ordered, slots::Slots};
 use crate::{Error, datagram, track};
 
@@ -353,7 +353,7 @@ impl ListingState {
 /// track's teardown guard, so it drops with the last producer, or when the track aborts;
 /// by a datagram track until it ends.
 pub(in crate::model) struct Unlist {
-	state: kio::Shared<BroadcastState>,
+	state: SharedBroadcast,
 	key: Key,
 	token: u64,
 	/// Whether the track declared its end, so readers see it finish rather than vanish.
@@ -362,12 +362,7 @@ pub(in crate::model) struct Unlist {
 
 impl Unlist {
 	/// List `name` now, from inside the broadcast's lock.
-	pub(super) fn list(
-		state: &kio::Shared<BroadcastState>,
-		listing: &mut ListingState,
-		name: Arc<str>,
-		info: Listed,
-	) -> Self {
+	pub(super) fn list(state: &SharedBroadcast, listing: &mut ListingState, name: Arc<str>, info: Listed) -> Self {
 		let kind = info.kind();
 		let token = listing.list_own(name.clone(), info);
 		Self {
@@ -404,7 +399,7 @@ impl Drop for Unlist {
 
 /// Lists a reserved track once it is accepted with its info.
 pub(in crate::model) struct ListOnAccept {
-	pub(super) state: kio::Shared<BroadcastState>,
+	pub(super) state: SharedBroadcast,
 	pub(super) name: Arc<str>,
 }
 
@@ -647,12 +642,12 @@ impl Consumer {
 /// publisher behind the handler holds and keep it current, then [`clear`](Self::clear)
 /// once [`poll_unwanted`](Self::poll_unwanted). Dropping it clears what it listed.
 pub struct Lister {
-	state: kio::Shared<BroadcastState>,
+	state: SharedBroadcast,
 }
 
 impl Lister {
 	/// Fails with [`Error::Duplicate`] while the broadcast has another.
-	pub(super) fn new(state: kio::Shared<BroadcastState>) -> Result<Self, Error> {
+	pub(super) fn new(state: SharedBroadcast) -> Result<Self, Error> {
 		{
 			let mut state = state.lock();
 			if state.listing.lister {

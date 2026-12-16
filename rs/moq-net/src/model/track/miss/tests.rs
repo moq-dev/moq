@@ -36,7 +36,7 @@ fn a_refused_fill_wakes_at_the_live_gaps_deadline() {
 		}
 		let requests = handled.then(|| track.requests());
 		let state = track.state.consume();
-		let fills = state.read().cache_state().fills.clone();
+		let fills = state.read().data.fills.clone();
 		let mut misses = Misses::default();
 		let mut given_up = Vec::new();
 		misses.ask(
@@ -295,7 +295,7 @@ async fn a_recreated_accounted_group_clears_its_earlier_fill_refusal() {
 		&mut given_up,
 		&waiter,
 	);
-	let fills = state.cache_state().fills.clone();
+	let fills = state.data.fills.clone();
 	drop(state);
 	misses.ask(
 		&track.state.consume(),
@@ -323,8 +323,8 @@ async fn a_recreated_accounted_group_clears_its_earlier_fill_refusal() {
 	track.drop_groups(2..3);
 	track.modify().unwrap().uncache(2);
 	let state = track.state.read();
-	assert!(state.cache_state().drops.map.contains_key(&2));
-	assert!(!state.cache_state().lookup.contains_key(&2));
+	assert!(state.data.drops.map.contains_key(&2));
+	assert!(!state.data.lookup.contains_key(&2));
 	misses.judge(
 		&state,
 		(0, 0, None),
@@ -338,7 +338,7 @@ async fn a_recreated_accounted_group_clears_its_earlier_fill_refusal() {
 		&waiter,
 	);
 	assert!(misses.refused.contains(&2));
-	let revision = state.cache_state().production.arrivals.changes().revision();
+	let revision = state.data.production.arrivals.changes().revision();
 	drop(state);
 	track
 		.create_empty(crate::group::Info { start: 2 })
@@ -346,13 +346,10 @@ async fn a_recreated_accounted_group_clears_its_earlier_fill_refusal() {
 		.finish()
 		.unwrap();
 	let state = track.state.read();
+	assert!(state.data.drops.map.is_empty(), "recreation removed the last drop run");
+	assert!(state.data.production.arrivals.covers(2..3));
 	assert!(
-		state.cache_state().drops.map.is_empty(),
-		"recreation removed the last drop run"
-	);
-	assert!(state.cache_state().production.arrivals.covers(2..3));
-	assert!(
-		state.cache_state().production.arrivals.changes().revision() > revision,
+		state.data.production.arrivals.changes().revision() > revision,
 		"the real incarnation invalidates its current run"
 	);
 	misses.judge(
@@ -378,7 +375,7 @@ async fn a_recreated_accounted_group_clears_its_earlier_fill_refusal() {
 async fn releasing_both_pieces_of_a_split_join_drops_it_once() {
 	let broadcast = crate::broadcast::Info::default().produce();
 	let track = broadcast.create_track("split", crate::track::Info::default()).unwrap();
-	let fills = track.state.read().cache_state().fills.clone();
+	let fills = track.state.read().data.fills.clone();
 	fills.lock().add_handler();
 	let mut misses = Misses::default();
 	let mut given_up = Vec::new();
@@ -443,7 +440,7 @@ async fn an_aborted_live_group_is_asked_again_after_a_fill_refusal() {
 		&mut given_up,
 		&waiter,
 	);
-	let fills = state.cache_state().fills.clone();
+	let fills = state.data.fills.clone();
 	drop(state);
 	misses.ask(
 		&track.state.consume(),
@@ -466,10 +463,7 @@ async fn an_aborted_live_group_is_asked_again_after_a_fill_refusal() {
 		.abort(Error::Stream(crate::StreamError::Cancel))
 		.unwrap();
 	let state = track.state.read();
-	assert!(
-		!state.cache_state().lookup.contains_key(&2),
-		"the track reclaims it at once"
-	);
+	assert!(!state.data.lookup.contains_key(&2), "the track reclaims it at once");
 	let asks = misses.judge(
 		&state,
 		(0, 0, None),
@@ -530,7 +524,7 @@ async fn a_refused_group_evicted_after_it_arrived_is_asked_again() {
 		&mut given_up,
 		&waiter,
 	);
-	let fills = state.cache_state().fills.clone();
+	let fills = state.data.fills.clone();
 	drop(state);
 	let asking = Asking {
 		priority: 0,
@@ -547,7 +541,7 @@ async fn a_refused_group_evicted_after_it_arrived_is_asked_again() {
 		.unwrap();
 	track.modify().unwrap().evict_for_debt(2);
 	let state = track.state.read();
-	assert!(!state.cache_state().lookup.contains_key(&2));
+	assert!(!state.data.lookup.contains_key(&2));
 	let asks = misses.judge(
 		&state,
 		(0, 0, None),
@@ -927,7 +921,7 @@ fn expiring_by_successor_matches_each_key_judged_alone() {
 		let waiter = kio::Waiter::noop();
 		let (mut stale, mut arrived) = (RangeSet::new(), RangeSet::new());
 		for key in misses.wanted.iter().flat_map(|run| run.clone()) {
-			let walked = (state.cache_state().lookup.get(&key)).is_some_and(|slot| slot.is_walked());
+			let walked = (state.data.lookup.get(&key)).is_some_and(|slot| slot.is_walked());
 			if walked {
 				arrived.insert(key..key + 1);
 			} else if state.poll_drifted_wall(key, &drift.edge.servable, drift.budget.at(key), None, &waiter, |_| {}) {
@@ -1042,7 +1036,7 @@ fn expiring_by_successor_matches_each_key_judged_alone() {
 					match next(2) {
 						0 => drop(state.uncache(key)),
 						// Recorded for the groups below it, as the pool lets a group go.
-						_ if state.cache_state().lookup.contains_key(&key) => {
+						_ if state.data.lookup.contains_key(&key) => {
 							state.evict_group(key, crate::group::Abort::Evicted);
 							groups.retain(|group| group.start != key);
 						}
@@ -1150,7 +1144,7 @@ async fn a_moved_window_is_judged_as_the_whole_window_would_be() {
 		if next(2) == 0 {
 			track.start_at(next(KEYS / 2)).unwrap();
 		}
-		let fills = track.state.read().cache_state().fills.clone();
+		let fills = track.state.read().data.fills.clone();
 		fills.lock().add_handler();
 		let fixed = runs(6);
 		let mut shared = Cover::new(fixed.clone());

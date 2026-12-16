@@ -83,7 +83,7 @@ pub(super) enum Inner {
 
 /// A front's logical track, held so it counts as a reader, and what its reader settled.
 pub(super) struct Logical {
-	pub(super) state: kio::Consumer<TrackState>,
+	pub(super) state: kio::Consumer<RoutedState>,
 	pub(super) record: Record,
 	/// Whether a publisher polled this reader's drops: only then does its record report what
 	/// it hands out. A debt fold raising the floor is no sign of it.
@@ -180,23 +180,7 @@ pub struct Control {
 	/// A reader that follows a route, whose copies take the new preferences at once.
 	pub(super) mirror: Option<super::super::resume::Mirror>,
 	/// What [`Self::refresh`] asks.
-	pub(super) target: Target,
-}
-
-/// The track a reader's refresh asks: its own, or for a front's reader, the copy serving it.
-#[derive(Clone)]
-pub(super) enum Target {
-	Plain(kio::ConsumerPassive<TrackState>),
-	Front(kio::ConsumerPassive<TrackState>),
-}
-
-impl Target {
-	pub(super) fn request(&self) -> Refreshing {
-		match self {
-			Self::Plain(state) => TrackState::request(state),
-			Self::Front(logical) => Refreshing::front(logical),
-		}
-	}
+	pub(super) target: Passive,
 }
 
 /// What a [`Control`] needs to republish a plain cursor's [`Published`] window.
@@ -309,11 +293,7 @@ impl Subscriber {
 	/// Read this subscription's track cache without sharing its cursor.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn consume(&self) -> Consumer {
-		let state = match &self.inner {
-			Inner::Plain(cursor) => cursor.state.passive(),
-			Inner::Resume(_, logical) => logical.state.passive(),
-		};
-		Consumer::new(self.name.clone(), state)
+		Consumer::new(self.name.clone(), self.target())
 	}
 
 	/// Keep the copy serving this subscription for a later read of its cache.
@@ -344,10 +324,10 @@ impl Subscriber {
 		}
 	}
 
-	pub(super) fn target(&self) -> Target {
+	pub(super) fn target(&self) -> Passive {
 		match &self.inner {
-			Inner::Plain(cursor) => Target::Plain(cursor.state.passive()),
-			Inner::Resume(_, logical) => Target::Front(logical.state.passive()),
+			Inner::Plain(cursor) => Backend::Cached(cursor.state.passive()),
+			Inner::Resume(_, logical) => Backend::Routed(logical.state.passive()),
 		}
 	}
 
@@ -676,12 +656,7 @@ impl Subscriber {
 		let Some(owed) = cursor.unanswered(&state, groups) else {
 			return false;
 		};
-		if let Some(folds) = state
-			.cache_state()
-			.production
-			.arrivals
-			.folds_at(owed, state.arrival_grace())
-		{
+		if let Some(folds) = state.data.production.arrivals.folds_at(owed, state.arrival_grace()) {
 			state.cache.watch_wall(folds, waiter);
 		}
 		true
@@ -767,7 +742,7 @@ impl Subscriber {
 	/// [`Self::cached_in`]. A front's logical track caches none of its own.
 	pub(in super::super) fn cached(&self) -> u64 {
 		match &self.inner {
-			Inner::Plain(cursor) => cursor.state.read().cache_state().cached,
+			Inner::Plain(cursor) => cursor.state.read().data.cached,
 			Inner::Resume(..) => 0,
 		}
 	}
@@ -780,7 +755,7 @@ impl Subscriber {
 		};
 		let state = cursor.state.read();
 		// Nothing cached since leaves no slot to look up.
-		state.cache_state().cached > seen
+		state.data.cached > seen
 			&& groups.iter().any(|run| {
 				(state.walk(run.start, cursor.end_key, &cursor.filter.window))
 					.take_while(|slot| slot.group.start < run.end)
@@ -1046,7 +1021,7 @@ impl Subscriber {
 		let budget = cursor.filter.window.budget().clamped(state.max_age_bound());
 		let floor = cursor
 			.floor()
-			.max(budget.floor(state.cache_state().upstream.live_floor))
+			.max(budget.floor(state.data.upstream.live_floor))
 			.max(unread.start);
 		let local = unread
 			.after_expiry
@@ -1077,7 +1052,7 @@ impl Subscriber {
 				};
 				*run.start() <= end
 					&& state
-						.cache_state()
+						.data
 						.lookup
 						.range(*run.start()..=end)
 						.any(|(key, slot)| eligible(*key) && slot.is_walked())
@@ -1087,7 +1062,7 @@ impl Subscriber {
 			&& (state.arrivals_from(cursor.index).any(|entry| {
 				eligible(entry.key)
 					&& state
-						.cache_state()
+						.data
 						.lookup
 						.get(&entry.key)
 						.is_some_and(|slot| slot.stamp == entry.stamp && slot.is_walked())
@@ -1275,7 +1250,7 @@ impl Subscriber {
 						let ordered::SkipSource::Plain { seen, scanned } = &mut skips.source else {
 							unreachable!("plain subscriber uses plain skip cursor")
 						};
-						let drops = &state.cache_state().drops;
+						let drops = &state.data.drops;
 						let fin = state.final_key().unwrap_or(u64::MAX);
 						let span = min_key..end_key.unwrap_or(u64::MAX).min(fin).max(min_key);
 						let current = (span.clone(), window_rev);
@@ -1549,7 +1524,7 @@ impl Subscriber {
 			Inner::Plain(cursor) => {
 				let known = |state: &TrackState| {
 					let ended = state.outcome.is_final() || state.declared().is_some();
-					match state.cache_state().upstream.edge {
+					match state.data.upstream.edge {
 						EdgeSource::Cache => true,
 						EdgeSource::Answer { answered } => answered || ended,
 						EdgeSource::FirstGroup { .. } => state.largest().is_some() || ended,
@@ -1622,7 +1597,7 @@ impl Subscriber {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn places_as_upstream(&mut self, waiter: &kio::Waiter) -> bool {
 		match &mut self.inner {
-			Inner::Plain(cursor) => cursor.state.read().cache_state().upstream.anchors == Anchors::Wire,
+			Inner::Plain(cursor) => cursor.state.read().data.upstream.anchors == Anchors::Wire,
 			Inner::Resume(resume, _) => resume.places_as_upstream(waiter),
 		}
 	}
@@ -1636,10 +1611,8 @@ impl Subscriber {
 			Inner::Plain(cursor) => cursor.state.read().join_start(placed, budget),
 			// Cloned out first, so the logical track's lock is released before the copy's is taken.
 			Inner::Resume(_, logical) => {
-				let routes = logical.state.read().routes().cloned();
-				routes
-					.and_then(|routes| routes.serving())
-					.map_or(placed, |copy| copy.join_start(placed, budget))
+				let routes = logical.state.read().data.clone();
+				routes.serving().map_or(placed, |copy| copy.join_start(placed, budget))
 			}
 		}
 	}
@@ -1651,9 +1624,9 @@ impl Subscriber {
 		match &self.inner {
 			Inner::Plain(cursor) => cursor.state.read().fresh_start(placed, budget, cap),
 			Inner::Resume(_, logical) => {
-				let routes = logical.state.read().routes().cloned();
+				let routes = logical.state.read().data.clone();
 				routes
-					.and_then(|routes| routes.serving())
+					.serving()
 					.map_or(placed, |copy| copy.fresh_start(placed, budget, cap))
 			}
 		}
@@ -2087,7 +2060,7 @@ impl Subscriber {
 		match &self.inner {
 			Inner::Plain(cursor) => {
 				let state = cursor.state.read();
-				let slot = state.cache_state().lookup.get(&key).filter(|slot| slot.serves_end())?;
+				let slot = state.data.lookup.get(&key).filter(|slot| slot.serves_end())?;
 				Some(slot.serving().consume())
 			}
 			Inner::Resume(resume, _) => resume.peek_group(key),
@@ -2399,7 +2372,7 @@ impl Subscriber {
 			Inner::Plain(cursor) => cursor
 				.state
 				.read()
-				.cache_state()
+				.data
 				.drops
 				.map
 				.overlapping(&run)
@@ -2426,7 +2399,7 @@ impl Subscriber {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn stale_revision(&self) -> u64 {
 		match &self.inner {
-			Inner::Plain(cursor) => cursor.state.read().cache_state().drops.stale_revision,
+			Inner::Plain(cursor) => cursor.state.read().data.drops.stale_revision,
 			Inner::Resume(..) => 0,
 		}
 	}
@@ -2434,7 +2407,7 @@ impl Subscriber {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn latest_key(&self) -> Option<u64> {
 		match &self.inner {
-			Inner::Plain(cursor) => cursor.state.read().cache_state().max_key,
+			Inner::Plain(cursor) => cursor.state.read().data.max_key,
 			Inner::Resume(resume, _) => resume.latest(),
 		}
 	}
@@ -2478,8 +2451,8 @@ impl Subscriber {
 		match &self.inner {
 			Inner::Plain(cursor) => TrackState::ask(cursor.state.read(), ask),
 			Inner::Resume(_, logical) => {
-				let routes = logical.state.read().routes().cloned();
-				if let Some(copy) = routes.and_then(|routes| routes.serving()) {
+				let routes = logical.state.read().data.clone();
+				if let Some(copy) = routes.serving() {
 					copy.ask(ask);
 				}
 			}
@@ -2503,7 +2476,7 @@ pub struct Refreshing {
 /// logical track is open, it asks the copy serving next, so only the logical track closing
 /// rejects it.
 pub(super) struct Failover {
-	pub(super) logical: kio::ConsumerPassive<TrackState>,
+	pub(super) logical: kio::ConsumerPassive<RoutedState>,
 	pub(super) routes: super::super::resume::Consumer,
 	/// The route generation of the copy last asked.
 	pub(super) asked: u64,
@@ -2579,10 +2552,8 @@ impl Refreshing {
 	}
 
 	/// A request on the logical track `logical`, asking the copy its routes serve.
-	pub(super) fn front(logical: &kio::ConsumerPassive<TrackState>) -> Self {
-		let Some(routes) = logical.read().routes().cloned() else {
-			return Self::done();
-		};
+	pub(super) fn front(logical: &kio::ConsumerPassive<RoutedState>) -> Self {
+		let routes = logical.read().data.clone();
 		let (asked, copy, _) = routes.answering();
 		let copy = copy.map(|copy| copy.request()).filter(|copy| !copy.is_done());
 		// A logical track already closed still rejects, as a plain track does.
@@ -2785,7 +2756,7 @@ impl Request {
 		home: broadcast::Home,
 		generation: u64,
 	) -> Self {
-		let fills = state.read().cache_ref().map(|c| c.fills.clone()).unwrap_or_default();
+		let fills = state.read().data.fills.clone();
 		let dynamic = Requests {
 			name: name.clone(),
 			state: state.clone(),
@@ -2851,18 +2822,6 @@ impl Request {
 		self
 	}
 
-	/// Serve the track from a front's routes, read straight from their copies; see
-	/// [`super::super::resume`]. Applied at once, so a fetch made before [`Self::accept`] already
-	/// reaches the copy whose info is still in flight.
-	pub(in super::super) fn routes(self, routes: super::super::resume::Consumer) -> Self {
-		if let Ok(mut state) = self.state.write() {
-			// What its copies declared skipped is billed to the logical track.
-			routes.bind_skips(&state.cache);
-			*state.backend = Backend::Routed(routes);
-		}
-		self
-	}
-
 	/// Accept the track with its start pending at `floor`, the first group its source was
 	/// asked for (`None` for the live edge), until the source says where its feed starts
 	/// with [`Producer::start_at`].
@@ -2902,7 +2861,10 @@ impl Request {
 
 	/// A [`Consumer`] for the eventual track, usable before the request is accepted.
 	pub fn consume(&self) -> Consumer {
-		Consumer::new(self.name.clone(), self.state.passive().consume_passive())
+		Consumer::new(
+			self.name.clone(),
+			Backend::Cached(self.state.passive().consume_passive()),
+		)
 	}
 
 	/// Create a [`Requests`] handle that serves on-demand fetches of uncached
@@ -2914,21 +2876,12 @@ impl Request {
 
 	/// Watch subscriber demand without keeping the track alive.
 	pub fn demand(&self) -> Demand {
-		Demand::new(self.name.clone(), self.state.passive())
+		Demand::new(self.name.clone(), Backend::Cached(self.state.passive()))
 	}
 
-	/// Join the eventual track's demand, for a request made through its broadcast.
-	pub(in super::super) fn join(
-		&self,
-		subscription: Option<&Subscription>,
-	) -> (kio::Consumer<TrackState>, Option<Preferences>) {
-		let preferences = subscription.map(|value| Preferences::register(self.state.read(), value.clone()));
-		(self.state.consume(), preferences)
-	}
-
-	/// Read the eventual track without joining its demand.
-	pub(in super::super) fn peek(&self) -> kio::ConsumerPassive<TrackState> {
-		self.state.passive().consume_passive()
+	/// The track being requested, without joining its demand.
+	pub(in super::super) fn peek(&self) -> Passive {
+		Backend::Cached(self.state.passive().consume_passive())
 	}
 
 	/// Mark this request as taken by a dynamic handler, which alone decides its answer.
@@ -3054,13 +3007,6 @@ impl Request {
 		let (subs, bound) = (state.subscriptions.clone(), state.demand_bound());
 		drop(state);
 		snapshot_subscription(&subs, bound)
-	}
-
-	/// Arm `waiter` for the next change to the demand of everyone waiting, without reading
-	/// it; see [`Producer::watch_subscription`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn watch_subscription(&self, waiter: &kio::Waiter) {
-		watch_combined(&self.state, waiter);
 	}
 
 	/// The aggregate [`subscription`](Self::subscription) once it changes, or `None` once

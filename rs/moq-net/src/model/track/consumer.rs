@@ -29,12 +29,63 @@ pub struct Consumer {
 #[derive(Clone)]
 pub(super) enum Source {
 	/// One track instance, from its producer or request.
-	Track(kio::ConsumerPassive<TrackState>),
+	Track(Passive),
 	/// Whatever the broadcast serves under the name when a request is made, asking for
 	/// the track only then. Once the broadcast has ended, the track it served when the
 	/// handle was made, if any: a handle already handed out keeps reading it. Boxed so the
 	/// handle stays small.
-	Broadcast(Box<broadcast::Consumer>, Option<kio::ConsumerPassive<TrackState>>),
+	Broadcast(Box<broadcast::Consumer>, Option<Passive>),
+}
+
+impl Passive {
+	pub(super) fn request(&self) -> Refreshing {
+		match self {
+			Backend::Cached(copy) => TrackState::request(copy),
+			Backend::Routed(front) => Refreshing::front(front),
+		}
+	}
+
+	pub(in super::super) fn join(&self, subscription: Option<&Subscription>) -> (Active, Option<Preferences>) {
+		match self {
+			Backend::Cached(state) => {
+				let preferences =
+					subscription.map(|value| Preferences::register(Backend::Cached(state.read()), value.clone()));
+				(Backend::Cached(state.consume()), preferences)
+			}
+			Backend::Routed(state) => {
+				let preferences =
+					subscription.map(|value| Preferences::register(Backend::Routed(state.read()), value.clone()));
+				(Backend::Routed(state.consume()), preferences)
+			}
+		}
+	}
+
+	fn is_clone(&self, other: &Self) -> bool {
+		match (self, other) {
+			(Backend::Cached(a), Backend::Cached(b)) => a.is_clone(b),
+			(Backend::Routed(a), Backend::Routed(b)) => a.is_clone(b),
+			_ => false,
+		}
+	}
+}
+
+impl Active {
+	fn passive(&self) -> Passive {
+		match self {
+			Backend::Cached(copy) => Backend::Cached(copy.passive()),
+			Backend::Routed(front) => Backend::Routed(front.passive()),
+		}
+	}
+
+	fn poll_info(&self, waiter: &kio::Waiter) -> Poll<Result<Info>> {
+		dispatch!(self, |state| Poll::Ready(
+			ready!(state.poll(waiter, |state| state.poll_info())).map_err(|e| e
+				.outcome
+				.aborted()
+				.cloned()
+				.unwrap_or(Error::Dropped))?
+		))
+	}
 }
 
 impl SkipLookup for kio::Consumer<TrackState> {
@@ -47,14 +98,19 @@ impl SkipLookup for kio::Consumer<TrackState> {
 impl Consumer {
 	/// Look up declared skips on this track (or its serving route) under a single read lock.
 	pub(in super::super) fn with_skips(&self, f: &mut dyn FnMut(SkipEnd<'_>)) {
-		if let Some(serving) = self.serving() {
-			serving.with_skips(f);
-			return;
-		}
-		let _ = self.with_state(|state| {
-			let state = state?.read();
-			f(&|key| state.skip_end(key));
-			Some(())
+		self.with_backend(|state| match state {
+			Some(Backend::Cached(copy)) => {
+				let state = copy.read();
+				f(&|key| state.skip_end(key));
+			}
+			Some(Backend::Routed(front)) => {
+				let routes = front.read().data.clone();
+				match routes.serving() {
+					Some(serving) => serving.with_skips(f),
+					None => f(&|_| None),
+				}
+			}
+			None => {}
 		});
 	}
 }
@@ -88,14 +144,14 @@ impl Consumer {
 
 	/// Whether these handles resolve to the same cached track, without subscribing.
 	pub(in super::super) fn same_channel(&self, other: &Self) -> bool {
-		self.with_state(|left| {
-			other.with_state(|right| left.zip(right).is_some_and(|(left, right)| left.is_clone(right)))
+		self.with_backend(|left| {
+			other.with_backend(|right| left.zip(right).is_some_and(|(left, right)| left.is_clone(right)))
 		})
 	}
 
 	/// An already declared end, without resolving a pending subscription or registering a wake.
 	pub(in super::super) fn declared_end(&self) -> Option<Position> {
-		self.with_state(|state| state?.read().declared())
+		self.with_backend(|state| dispatch!(state?, |channel| channel.read().declared()))
 	}
 
 	/// The first frame at or past `from` of group `key` this copy lacks and still waits for, or
@@ -109,7 +165,10 @@ impl Consumer {
 		if let Some(serving) = self.serving() {
 			return serving.owed_from(key, from);
 		}
-		self.with_state(|state| state?.read().owed_from(key, from))
+		self.with_backend(|state| match state? {
+			Backend::Cached(copy) => copy.read().owed_from(key, from),
+			Backend::Routed(_) => Some(from),
+		})
 	}
 
 	/// The newest group this copy holds and how many of its frames it committed, or `None`
@@ -122,17 +181,17 @@ impl Consumer {
 		}
 		self.with_state(|state| {
 			let state = state?.read();
-			let key = state.cache_ref()?.latest_group?;
+			let key = state.data.latest_group?;
 			let committed = state.cached_handle(key).map_or(0, |group| group.committed());
 			(committed != 0).then_some((key, committed))
 		})
 	}
 
-	pub(super) fn new(name: Arc<str>, state: kio::ConsumerPassive<TrackState>) -> Self {
-		let (broadcast, meta) = {
-			let state = state.read();
+	pub(super) fn new(name: Arc<str>, state: Passive) -> Self {
+		let (broadcast, meta) = dispatch!(&state, |channel| {
+			let state = channel.read();
 			(state.broadcast.clone(), state.meta)
-		};
+		});
 		Self {
 			name,
 			meta,
@@ -150,7 +209,7 @@ impl Consumer {
 		key: Key,
 		info: Arc<broadcast::Info>,
 		broadcast: broadcast::Consumer,
-		current: Option<kio::ConsumerPassive<TrackState>>,
+		current: Option<Passive>,
 	) -> Self {
 		Self {
 			name: key.name,
@@ -164,10 +223,7 @@ impl Consumer {
 
 	/// The track a request made now reads, joined to its consumer count. A broadcast
 	/// that cannot serve the name answers with a track closed with its error.
-	pub(super) fn resolve(
-		&self,
-		subscription: Option<&Subscription>,
-	) -> (kio::Consumer<TrackState>, Option<Preferences>) {
+	pub(super) fn resolve(&self, subscription: Option<&Subscription>) -> (Active, Option<Preferences>) {
 		let state = match &self.source {
 			Source::Track(state) => state.clone(),
 			Source::Broadcast(broadcast, current) => match broadcast.resolve_track(&self.key(), subscription) {
@@ -181,17 +237,26 @@ impl Consumer {
 				}
 			},
 		};
-		let preferences = subscription.map(|value| Preferences::register(state.read(), value.clone()));
-		(state.consume(), preferences)
+		state.join(subscription)
 	}
 
 	/// Run `f` on the track instance this handle reads now, without joining its consumer
 	/// count: `None` when an open broadcast serves nothing under the name now.
-	pub(super) fn with_state<R>(&self, f: impl FnOnce(Option<&kio::ConsumerPassive<TrackState>>) -> R) -> R {
+	pub(super) fn with_backend<R>(&self, f: impl FnOnce(Option<&Passive>) -> R) -> R {
 		match &self.source {
 			Source::Track(state) => f(Some(state)),
 			Source::Broadcast(broadcast, current) => f(broadcast.peek_track(&self.key(), current.as_ref()).as_ref()),
 		}
+	}
+
+	/// A logical track has no local cache, even while it waits for a serving copy.
+	pub(super) fn with_state<R>(&self, f: impl FnOnce(Option<&kio::ConsumerPassive<TrackState>>) -> R) -> R {
+		self.with_backend(|state| {
+			f(match state {
+				Some(Backend::Cached(copy)) => Some(copy),
+				_ => None,
+			})
+		})
 	}
 
 	/// What a broadcast holds this track under.
@@ -266,20 +331,20 @@ impl Consumer {
 	/// whatever it last declared, since nothing will resolve it anymore.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn poll_state_start(state: &kio::Consumer<TrackState>, waiter: &kio::Waiter) -> Poll<Option<u64>> {
-		let res = state.poll(waiter, |state| match state.cache_state().upstream.start {
+		let res = state.poll(waiter, |state| match state.data.upstream.start {
 			FeedStart::Pending(_) if state.outcome.aborted().is_none() => Poll::Pending,
 			start => Poll::Ready(start.key()),
 		});
 		match ready!(res) {
 			Ok(start) => Poll::Ready(start),
-			Err(state) => Poll::Ready(state.cache_state().upstream.start.key()),
+			Err(state) => Poll::Ready(state.data.upstream.start.key()),
 		}
 	}
 
 	/// The narrowest budget an upstream subscription feeding this copy asked (see
 	/// [`Producer::judge_under`]), `None` while none asked one.
 	pub(crate) fn judged_under(&self) -> Option<Duration> {
-		self.with_state(|state| state?.read().cache_ref()?.upstream.judging)
+		self.with_state(|state| state?.read().data.upstream.judging)
 	}
 
 	/// A legacy drop has no reason, even when we inferred a budget. It cannot overrule
@@ -287,7 +352,7 @@ impl Consumer {
 	pub(in super::super) fn superseded(&self, key: u64) -> bool {
 		self.with_state(|state| {
 			let state = state?.read();
-			let cache = state.cache_ref()?;
+			let cache = &state.data;
 			let Hole::Old { max_age, .. } = cache.drops.map.get(&key)? else {
 				return None;
 			};
@@ -321,9 +386,7 @@ impl Consumer {
 		if let Some(serving) = self.serving() {
 			return serving.is_moq_transport_upstream();
 		}
-		self.with_state(|state| {
-			state.is_some_and(|state| state.read().cache_ref().is_some_and(|c| c.upstream.moq_transport))
-		})
+		self.with_state(|state| state.is_some_and(|state| state.read().data.upstream.moq_transport))
 	}
 
 	/// The newest group, when it is already cached: resolved synchronously, without
@@ -334,7 +397,7 @@ impl Consumer {
 		if let Some(serving) = self.serving() {
 			return serving.peek_latest();
 		}
-		let key = self.with_state(|state| state?.read().cache_ref()?.max_key)?;
+		let key = self.with_state(|state| state?.read().data.max_key)?;
 		self.peek_group(key)
 	}
 
@@ -349,7 +412,7 @@ impl Consumer {
 		self.with_state(|state| {
 			state?
 				.read()
-				.cache_ref()?
+				.data
 				.lookup
 				.range(..key)
 				.rev()
@@ -369,7 +432,7 @@ impl Consumer {
 		}
 		self.with_state(|state| {
 			let state = state?.read();
-			let slot = state.cache_ref()?.lookup.get(&key).filter(|slot| slot.serves_end())?;
+			let slot = state.data.lookup.get(&key).filter(|slot| slot.serves_end())?;
 			Some(slot.serving().consume())
 		})
 	}
@@ -385,23 +448,21 @@ impl Consumer {
 	/// group, the error a dropped or cut group was given up with, or `None` once it is gone.
 	/// A front's logical track answers from the copy serving it, which holds its groups.
 	pub(crate) fn poll_group(&self, key: u64, waiter: &kio::Waiter) -> Poll<Result<Option<group::Consumer>>> {
-		self.with_state(|state| {
-			let Some(state) = state else {
-				return Poll::Ready(Ok(None));
-			};
-			// A routed track holds no groups of its own, even before a copy serves it. Checked
-			// inside the poll: the front may attach routes while this read waits on the cache.
-			let mut attached = None;
-			let res = state.poll(waiter, |state| {
-				if let Some(routes) = state.routes() {
-					attached = Some(routes.clone());
-					return Poll::Ready(Poll::Pending);
+		self.with_backend(|state| {
+			let state = match state {
+				None => return Poll::Ready(Ok(None)),
+				Some(Backend::Routed(front)) => {
+					let routes = front.read().data.clone();
+					return routes.poll_group(key, waiter);
 				}
+				Some(Backend::Cached(copy)) => copy,
+			};
+			let res = state.poll(waiter, |state| {
 				let grace = state.arrival_grace();
 				let now = state.cache.pool().now_wall();
 				let res = state.poll_arrival(key, now, grace, waiter);
 				if res.is_pending() {
-					let Some(at) = state.cache_state().production.arrivals.folds_at(key, grace) else {
+					let Some(at) = state.data.production.arrivals.folds_at(key, grace) else {
 						// No later arrival yet: only this wait uses the track's change channel.
 						return Poll::Pending;
 					};
@@ -410,9 +471,6 @@ impl Consumer {
 				// A known gap waits on its own arrival and deadline, not unrelated writes.
 				Poll::Ready(res)
 			});
-			if let Some(routes) = attached {
-				return routes.poll_group(key, waiter);
-			}
 			let res = match res {
 				Poll::Ready(Ok(res)) => res,
 				Poll::Ready(Err(_)) => Poll::Ready(Ok(None)),
@@ -457,8 +515,9 @@ impl Consumer {
 			};
 			let state = state.read();
 			state
-				.cache_ref()
-				.and_then(|c| c.lookup.get(&key))
+				.data
+				.lookup
+				.get(&key)
 				.map_or_else(Vec::new, |slot| slot.copies().cloned().collect())
 		});
 		// With the track lock released (lock order is track then group): adopting settles
@@ -485,15 +544,22 @@ impl Consumer {
 		live: &Arc<Live>,
 		waiter: &kio::Waiter,
 	) -> Poll<Duration> {
-		if let Some(serving) = self.serving() {
-			return serving.poll_stale(key, budget, within, live, waiter);
-		}
-		let servable = Servable::within(within, live);
-		self.with_state(|state| {
-			let Some(state) = state else {
-				return Poll::Pending;
+		self.with_backend(|state| {
+			let copy = match state {
+				Some(Backend::Cached(copy)) => copy,
+				Some(Backend::Routed(front)) => {
+					// The copy can change or appear for the first time while we park on it.
+					let routes = front.read().data.clone();
+					routes.register(waiter);
+					return match routes.serving() {
+						Some(copy) => copy.poll_stale(key, budget, within, live, waiter),
+						None => Poll::Pending,
+					};
+				}
+				None => return Poll::Pending,
 			};
-			let state = state.read();
+			let servable = Servable::within(within, live);
+			let state = copy.read();
 			let clamped = clamp_max_delay(budget, state.max_age_bound());
 			state.cache.wakes().watch_held(key, waiter);
 			match state.poll_drifted(key, &servable, clamped, None, waiter) {
@@ -505,7 +571,7 @@ impl Consumer {
 
 	/// How many groups arrived here so far; see [`Self::poll_arrived`].
 	pub(in super::super) fn arrived(&self) -> usize {
-		self.with_state(|state| state.map_or(0, |state| state.read().cache_ref().map_or(0, |c| c.next_arrival)))
+		self.with_state(|state| state.map_or(0, |state| state.read().data.next_arrival))
 	}
 
 	/// Ready once more than `seen` groups arrived here. A received copy still takes the groups
@@ -515,11 +581,9 @@ impl Consumer {
 			let Some(state) = state else {
 				return Poll::Pending;
 			};
-			match state.poll(waiter, |state| {
-				match state.cache_ref().is_some_and(|c| c.next_arrival > seen) {
-					true => Poll::Ready(()),
-					false => Poll::Pending,
-				}
+			match state.poll(waiter, |state| match state.data.next_arrival > seen {
+				true => Poll::Ready(()),
+				false => Poll::Pending,
 			}) {
 				Poll::Ready(Ok(())) => Poll::Ready(()),
 				_ => Poll::Pending,
@@ -540,10 +604,16 @@ impl Consumer {
 		if let Some(serving) = self.serving() {
 			return serving.may_land(groups, floor, grace, delivered, waiter);
 		}
-		self.with_state(|state| {
-			state.is_some_and(|state| {
-				!state.is_closed() && state.read().may_land(groups, floor, grace, delivered, waiter)
-			})
+		self.with_backend(|state| match state {
+			Some(Backend::Cached(copy)) => {
+				!copy.is_closed() && copy.read().may_land(groups, floor, grace, delivered, waiter)
+			}
+			Some(Backend::Routed(front)) if !front.is_closed() => {
+				// As an empty cache answers: with the floor, every key before the end may land.
+				let open = groups.start..groups.end.min(front.read().final_key().unwrap_or(u64::MAX));
+				floor && !open.is_empty() && !delivered.is_some_and(|delivered| delivered.covers(open))
+			}
+			_ => false,
 		})
 	}
 
@@ -552,7 +622,7 @@ impl Consumer {
 		if let Some(serving) = self.serving() {
 			return serving.is_proven();
 		}
-		self.with_state(|state| state.is_some_and(|state| state.read().cache_ref().is_some_and(|c| c.upstream.proven)))
+		self.with_state(|state| state.is_some_and(|state| state.read().data.upstream.proven))
 	}
 
 	/// The wall clock this track's cache judges ages by.
@@ -560,8 +630,8 @@ impl Consumer {
 		if let Some(serving) = self.serving() {
 			return serving.now();
 		}
-		self.with_state(|state| match state {
-			Some(state) => state.read().cache.pool().now_wall(),
+		self.with_backend(|state| match state {
+			Some(state) => dispatch!(state, |channel| channel.read().cache.pool().now_wall()),
 			None => super::super::clock::wall(),
 		})
 	}
@@ -571,15 +641,15 @@ impl Consumer {
 		if let Some(serving) = self.serving() {
 			return serving.poll_wall(at, waiter);
 		}
-		self.with_state(|state| {
+		self.with_backend(|state| {
 			let Some(state) = state else {
 				return Poll::Ready(());
 			};
-			let state = state.read();
-			if state.cache.pool().now_wall() >= at {
+			let cache = dispatch!(state, |channel| channel.read().cache.clone());
+			if cache.pool().now_wall() >= at {
 				return Poll::Ready(());
 			}
-			state.cache.watch_wall(at, waiter);
+			cache.watch_wall(at, waiter);
 			Poll::Pending
 		})
 	}
@@ -647,11 +717,7 @@ impl Consumer {
 
 	/// Request a new group from the identity this handle reads; see [`Subscriber::refresh`].
 	pub(super) fn request(&self) -> Refreshing {
-		self.with_state(|state| match state {
-			Some(state) if state.read().routes().is_some() => Refreshing::front(state),
-			Some(state) => TrackState::request(state),
-			None => Refreshing::done(),
-		})
+		self.with_backend(|state| state.map_or_else(Refreshing::done, Passive::request))
 	}
 
 	/// Whether the cache is fed live, so the newest object it holds is the track's largest.
@@ -665,9 +731,7 @@ impl Consumer {
 		self.with_state(|state| {
 			state.is_some_and(|state| {
 				let state = state.read();
-				state.cache_ref().is_some_and(|c| c.upstream.feed.is_live())
-					&& state.minted()
-					&& !state.outcome.is_released()
+				state.data.upstream.feed.is_live() && state.minted() && !state.outcome.is_released()
 			})
 		})
 	}
@@ -701,20 +765,23 @@ impl Consumer {
 	/// that drop rather than asked upstream again, as the copy's own readers are.
 	pub(crate) fn fetch_range(&self, key: u64, mut request: FetchOptions) -> kio::Pending<Fetching> {
 		let state = self.resolve(None).0;
-		{
-			let state = state.read();
-			if state
-				.cache_ref()
-				.is_none_or(|c| c.lookup.get(&key).is_none_or(Slot::is_aborted))
-				|| state.info.as_ref().is_none_or(|info| info.compressed())
-			{
-				request.options.frame_start = 0;
+		let (cold, compressed) = match &state {
+			Backend::Cached(copy) => {
+				let state = copy.read();
+				(
+					state.data.lookup.get(&key).is_none_or(Slot::is_aborted),
+					state.info.as_ref().is_none_or(Info::compressed),
+				)
 			}
-			// A compressed stream needs the entire dictionary; an unknown track is conservative
-			// until TRACK_INFO has told the relay which representation it will receive.
-			if state.info.as_ref().is_none_or(|info| info.compressed()) {
-				request.end = None;
-			}
+			Backend::Routed(front) => (true, front.read().info.as_ref().is_none_or(Info::compressed)),
+		};
+		if cold || compressed {
+			request.options.frame_start = 0;
+		}
+		// A compressed stream needs the entire dictionary. An unknown track is conservative
+		// until TRACK_INFO has told the relay which representation it will receive.
+		if compressed {
+			request.end = None;
 		}
 		self.fetching(key, request)
 	}
@@ -733,24 +800,40 @@ impl Consumer {
 		// Nothing more feeds a whole group, so no route needs to stay up for it: the copy a
 		// front parked serves it without reviving the logical track for one read.
 		if let Some((state, group)) = self.parked_whole(key, options.frame_start) {
-			let fills = state.read().cache_ref().map(|c| c.fills.clone());
+			let fills = state.read().data.fills.clone();
 			return kio::Pending::new(Fetching {
-				state,
-				fills,
-				key,
-				frame_start: options.frame_start,
-				frame_end,
-				priority: options.priority,
-				judges_drift: true,
-				result: None,
-				hit: Some(Box::new(group)),
+				backend: Backend::Cached(CachedFetch {
+					state,
+					fills,
+					key,
+					frame_start: options.frame_start,
+					frame_end,
+					priority: options.priority,
+					judges_drift: true,
+					result: None,
+					hit: Some(Box::new(group)),
+				}),
 				stats: self.stats.clone(),
-				resume: None,
 			});
 		}
 
-		let state = self.resolve(None).0;
-
+		let state = match self.resolve(None).0 {
+			Backend::Routed(front) => {
+				let routes = front.read().data.clone();
+				return kio::Pending::new(Fetching {
+					backend: Backend::Routed(crate::util::SendBox::new(routes.fetch_group(
+						key,
+						FetchOptions {
+							options,
+							end: frame_end,
+						},
+						front,
+					))),
+					stats: self.stats.clone(),
+				});
+			}
+			Backend::Cached(copy) => copy,
+		};
 		let opened = state.read().cache.pool().now_wall();
 		kio::Pending::new(Fetching::cached_or_queued(
 			state,
@@ -777,7 +860,10 @@ impl Consumer {
 
 	/// The front's routes, on a logical track.
 	pub(super) fn routes(&self) -> Option<super::super::resume::Consumer> {
-		self.with_state(|state| state?.read().routes().cloned())
+		self.with_backend(|state| match state? {
+			Backend::Cached(_) => None,
+			Backend::Routed(front) => Some(front.read().data.clone()),
+		})
 	}
 
 	/// Every run the publisher declared skipped, on a front's logical track those of the copies
@@ -808,41 +894,41 @@ impl Consumer {
 		below: u64,
 		waiter: &kio::Waiter,
 	) -> RangeSet<u64> {
-		if let Some(routes) = self.routes() {
-			routes.register(waiter);
-			let mut found = routes.skips().since(&mut seen.revision, false, &(0..below), waiter);
-			if let (generation, Some(serving), _) = routes.answering() {
-				let mut read = match seen.serving.take() {
-					Some((read_at, read)) if read_at == generation => read,
-					_ => Box::default(),
-				};
-				found.extend(serving.skips_since(&mut read, below, waiter).iter().cloned());
-				seen.serving = Some((generation, read));
-			}
-			return found;
-		}
-		self.with_state(|state| {
-			// Read once under the lock: a closed channel still runs this before it says so.
-			let mut found = RangeSet::new();
-			let _ = state?.poll(waiter, |state| {
-				// The front may attach routes since `routes()` was read: the next poll reads them.
-				let Some(c) = state.cache_ref() else {
-					return Poll::<()>::Pending;
-				};
-				// Most readers only need to register their own waiter on the shared scan.
-				if seen.revision == c.drops.changes.revision() {
-					return Poll::Pending;
+		self.with_backend(|state| match state {
+			Some(Backend::Routed(front)) => {
+				let routes = front.read().data.clone();
+				routes.register(waiter);
+				let mut found = routes.skips().since(&mut seen.revision, false, &(0..below), waiter);
+				if let (generation, Some(serving), _) = routes.answering() {
+					let mut read = match seen.serving.take() {
+						Some((read_at, read)) if read_at == generation => read,
+						_ => Box::default(),
+					};
+					found.extend(serving.skips_since(&mut read, below, waiter).iter().cloned());
+					seen.serving = Some((generation, read));
 				}
-				found = (c.drops.changes.since(seen.revision))
-					.filter(|run| run.start < below && state.skipped(run.start))
-					.map(|run| run.start..run.end.min(below))
-					.collect();
-				seen.revision = c.drops.changes.revision();
-				Poll::<()>::Pending
-			});
-			Some(found)
+				found
+			}
+			Some(Backend::Cached(copy)) => {
+				// Read once under the lock: a closed channel still runs this before it says so.
+				let mut found = RangeSet::new();
+				let _ = copy.poll(waiter, |state| {
+					let c = &state.data;
+					// Most readers only need to register their own waiter on the shared scan.
+					if seen.revision == c.drops.changes.revision() {
+						return Poll::Pending;
+					}
+					found = (c.drops.changes.since(seen.revision))
+						.filter(|run| run.start < below && state.skipped(run.start))
+						.map(|run| run.start..run.end.min(below))
+						.collect();
+					seen.revision = c.drops.changes.revision();
+					Poll::<()>::Pending
+				});
+				found
+			}
+			None => RangeSet::new(),
 		})
-		.unwrap_or_default()
 	}
 
 	/// The parts of `groups` the publisher declared skipped, never to be produced. Parks
@@ -902,10 +988,9 @@ impl Consumer {
 				return Vec::new();
 			};
 			let state = state.read();
-			let Some(c) = state.cache_ref() else {
-				return Vec::new();
-			};
-			c.lookup
+			state
+				.data
+				.lookup
 				.range(span)
 				.filter(|(_, slot)| slot.serves_end())
 				.map(|(key, _)| *key)
@@ -941,17 +1026,16 @@ impl Consumer {
 	/// Whether `position` is the largest and its group ended there, so no frame follows it. A
 	/// front's logical track asks the route serving it.
 	pub(in super::super) fn largest_finished(&self, position: Position) -> bool {
-		self.with_state(|state| {
+		self.with_backend(|state| {
 			let Some(state) = state else {
 				return false;
 			};
-			let (routes, cache) = {
-				let state = state.read();
-				(state.routes().cloned(), state.cache.clone())
-			};
-			match routes {
-				Some(routes) => routes.largest_finished(position),
-				None => cache.largest_finished(position),
+			match state {
+				Backend::Routed(front) => {
+					let routes = front.read().data.clone();
+					routes.largest_finished(position)
+				}
+				Backend::Cached(copy) => copy.read().cache.largest_finished(position),
 			}
 		})
 	}
@@ -965,56 +1049,27 @@ impl Consumer {
 		bounds: Bounds,
 		waiter: &kio::Waiter,
 	) -> Poll<Option<Position>> {
-		self.with_state(|state| {
+		self.with_backend(|state| {
 			let Some(state) = state else {
 				return Poll::Ready(None);
 			};
-			// Poll the route only once the guard drops: it locks a copy's own track state.
-			let backend = {
-				let guard = state.read();
-				match guard.routes() {
-					Some(routes) => Err(routes.clone()),
-					None => Ok(guard.cache.clone()),
+			match state {
+				Backend::Routed(front) => {
+					let routes = front.read().data.clone();
+					routes.poll_largest(seen, bounds, waiter)
 				}
-			};
-			let cache = match backend {
-				Ok(cache) => cache,
-				Err(routes) => return routes.poll_largest(seen, bounds, waiter),
-			};
-			let mut live_attached = None;
-			let mut ended_attached = None;
-			let polled = poll_largest(
-				&cache,
-				seen,
-				bounds,
-				waiter,
-				|waiter| {
-					state
-						.poll(waiter, |state| {
-							if let Some(routes) = state.routes() {
-								live_attached = Some(routes.clone());
-								return Poll::Ready(());
-							}
-							largest_live(state, waiter)
-						})
-						.map(|_| ())
-				},
-				|waiter| {
-					state
-						.poll(waiter, |state| {
-							if let Some(routes) = state.routes() {
-								ended_attached = Some(routes.clone());
-								return Poll::Ready(());
-							}
-							largest_ended(state, waiter)
-						})
-						.map(|_| ())
-				},
-			);
-			if let Some(routes) = live_attached.or(ended_attached) {
-				return routes.poll_largest(seen, bounds, waiter);
+				Backend::Cached(copy) => {
+					let cache = copy.read().cache.clone();
+					poll_largest(
+						&cache,
+						seen,
+						bounds,
+						waiter,
+						|waiter| copy.poll(waiter, |state| largest_live(state, waiter)).map(|_| ()),
+						|waiter| copy.poll(waiter, |state| largest_ended(state, waiter)).map(|_| ()),
+					)
+				}
 			}
-			polled
 		})
 	}
 
@@ -1022,7 +1077,7 @@ impl Consumer {
 		if let Some(serving) = self.serving() {
 			return serving.latest_key();
 		}
-		self.with_state(|state| state?.read().cache_ref()?.max_key)
+		self.with_state(|state| state?.read().data.max_key)
 	}
 
 	/// See [`TrackState::skipped_below`].
@@ -1041,35 +1096,28 @@ impl Consumer {
 		if let Some(serving) = self.serving() {
 			return serving.max_age_bound();
 		}
-		self.with_state(|state| state.and_then(|state| state.read().max_age_bound()))
+		self.with_backend(|state| dispatch!(state?, |channel| channel.read().max_age_bound()))
 	}
 
 	/// Ready once [`Self::latest_key`] is `Some`: the track holds a group. Stays pending
 	/// on a track that closed without one.
 	pub(in super::super) fn poll_grouped(&self, waiter: &kio::Waiter) -> Poll<()> {
-		self.with_state(|state| {
+		self.with_backend(|state| {
 			let Some(state) = state else {
 				return Poll::Pending;
 			};
-			// Checked inside the poll: the front may attach routes while this read waits.
-			let mut attached = None;
-			let polled = state.poll(waiter, |state| match &*state.backend {
-				Backend::Routed(routes) => {
-					attached = Some(routes.clone());
-					Poll::Ready(())
+			match state {
+				Backend::Routed(front) => {
+					let routes = front.read().data.clone();
+					routes.poll_grouped(waiter)
 				}
-				Backend::Cached(c) => match c.max_key {
+				Backend::Cached(copy) => match copy.poll(waiter, |state| match state.data.max_key {
 					Some(_) => Poll::Ready(()),
 					None => Poll::Pending,
+				}) {
+					Poll::Ready(Ok(())) => Poll::Ready(()),
+					_ => Poll::Pending,
 				},
-			});
-			if let Some(routes) = attached {
-				return routes.poll_grouped(waiter);
-			}
-			match polled {
-				Poll::Ready(Ok(())) => Poll::Ready(()),
-				Poll::Ready(Err(closed)) if closed.cache_ref().and_then(|c| c.max_key).is_some() => Poll::Ready(()),
-				_ => Poll::Pending,
 			}
 		})
 	}
@@ -1100,7 +1148,7 @@ impl Consumer {
 		if let Some(serving) = self.serving() {
 			return serving.final_key();
 		}
-		self.with_state(|state| state?.read().final_key())
+		self.with_backend(|state| dispatch!(state?, |channel| channel.read().final_key()))
 	}
 
 	/// The frame-precise point a replacement route should resume from: one past the
@@ -1115,13 +1163,17 @@ impl Consumer {
 	/// The error that aborted the track, kept even when the abort came after its declared end
 	/// settled and so ended its readers cleanly.
 	pub(in super::super) fn aborted(&self) -> Option<Error> {
-		self.with_state(|state| state?.read().outcome.aborted().cloned())
+		self.with_backend(|state| dispatch!(state?, |channel| channel.read().outcome.aborted().cloned()))
 	}
 
 	/// Poll for the track closing: no producer is left to write it, so nothing more
 	/// will ever arrive. A name the broadcast serves nothing under reads as closed.
 	pub(in super::super) fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<()> {
-		self.with_state(|state| state.map_or(Poll::Ready(()), |state| state.poll_closed(waiter)))
+		self.with_backend(|state| {
+			state.map_or(Poll::Ready(()), |state| {
+				dispatch!(state, |channel| channel.poll_closed(waiter))
+			})
+		})
 	}
 
 	/// Poll for the track reaching a terminal state: `Ok(())` once it is complete
@@ -1129,9 +1181,11 @@ impl Consumer {
 	/// completing. This tells a track that truly ended from one whose serving route
 	/// died mid-stream.
 	pub(in super::super) fn poll_complete(&self, waiter: &kio::Waiter) -> Poll<Result<()>> {
-		self.with_state(|state| {
-			let Some(state) = state else {
-				return Poll::Ready(Err(Error::Dropped));
+		self.with_backend(|state| {
+			let state = match state {
+				Some(Backend::Routed(front)) => return RoutedState::poll_complete(front, waiter),
+				Some(Backend::Cached(copy)) => copy,
+				None => return Poll::Ready(Err(Error::Dropped)),
 			};
 			match ready!(state.poll(waiter, |state| {
 				if state.is_complete() {
@@ -1163,7 +1217,7 @@ pub(super) enum Placeholder {
 pub struct Subscribing {
 	pub(super) name: Arc<str>,
 	pub(super) broadcast: Arc<broadcast::Info>,
-	pub(super) state: kio::Consumer<TrackState>,
+	pub(super) state: Active,
 	pub(super) subscription: Preferences,
 	pub(super) stats: stats::Scope,
 	/// The connection the subscriber serves, if a session's: see [`Self::seat`].
@@ -1187,7 +1241,7 @@ impl Subscribing {
 		match self.admits.as_deref_mut() {
 			Some(Placeholder::Reader(counted)) => counted.set(admitted),
 			_ => {
-				let cache = self.state.read().cache.clone();
+				let cache = dispatch!(&self.state, |channel| channel.read().cache.clone());
 				let counted = admits::Counted::new(cache, admitted, Some(front));
 				self.admits = Some(Box::new(Placeholder::Reader(counted)));
 			}
@@ -1198,7 +1252,7 @@ impl Subscribing {
 	/// group while none of them counts on the track: their own reading starts later, and a
 	/// group that lands first is still theirs.
 	pub(in super::super) fn stand_in(&mut self, front: Front) {
-		let cache = self.state.read().cache.clone();
+		let cache = dispatch!(&self.state, |channel| channel.read().cache.clone());
 		self.admits = Some(Box::new(Placeholder::StandIn(admits::StandIn::new(cache, front))));
 	}
 
@@ -1218,14 +1272,15 @@ impl Subscribing {
 
 	/// Lend `head` to group `key` of the subscribed copy; see [`Consumer::lend_head`].
 	pub(in super::super) fn lend_head(&self, key: u64, head: Arc<group::Head>) {
-		let copies = self.state.read().lend(key, &head);
+		let Backend::Cached(copy) = &self.state else { return };
+		let copies = copy.read().lend(key, &head);
 		if copies.is_empty() {
 			return;
 		}
 		for group in copies {
 			group.adopt_head(&head);
 		}
-		self.state.read().settle_loan(key);
+		copy.read().settle_loan(key);
 	}
 
 	/// Resolve the same track's info with this subscription already registered.
@@ -1241,43 +1296,40 @@ impl Subscribing {
 	/// How long the upstream that refused the track asked to wait before asking again.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn retry(&self) -> Option<Duration> {
-		self.state.read().outcome.retry()
+		dispatch!(&self.state, |channel| channel.read().outcome.retry())
 	}
 
 	/// Poll until the peer confirms the subscription, yielding the [`Subscriber`].
 	/// Errors if the track is aborted or not found.
 	pub fn poll_ok(&self, waiter: &kio::Waiter) -> Poll<Result<Subscriber>> {
-		// Wait until the track info is available
-		let info = ready!(self.state.poll(waiter, |state| state.poll_info()))
-			.map_err(|e| e.outcome.aborted().cloned().unwrap_or(Error::Dropped))??;
-
-		let resume = self.state.read().routes().cloned();
-		// Resolved, so a history read is judged now: a logical track asks the copy serving it
-		// too, which holds what the front has not read yet.
-		self.subscription.settle(|subscription| {
-			self.state.read().reached(subscription)
-				|| (resume.as_ref())
-					.and_then(|routes| routes.serving())
-					.is_some_and(|copy| copy.reached(subscription))
-		});
-		let inner = match resume {
-			Some(resume) => Inner::Resume(
-				Box::new(resume.subscribe(self.subscription.clone(), self.audience)),
-				Logical {
-					state: self.state.clone(),
-					record: Record::default(),
-					dropping: false,
-					key_order: false,
-				},
-			),
-			None => Inner::Plain(Cursor::new(self.state.clone(), self.subscription.clone(), self.front())),
+		let info = ready!(self.state.poll_info(waiter))?;
+		let inner = match &self.state {
+			Backend::Routed(front) => {
+				let routes = front.read().data.clone();
+				self.subscription
+					.settle(|subscription| routes.serving().is_some_and(|copy| copy.reached(subscription)));
+				Inner::Resume(
+					Box::new(routes.subscribe(self.subscription.clone(), self.audience)),
+					Logical {
+						state: front.clone(),
+						record: Record::default(),
+						dropping: false,
+						key_order: false,
+					},
+				)
+			}
+			Backend::Cached(copy) => {
+				self.subscription
+					.settle(|subscription| copy.read().reached(subscription));
+				Inner::Plain(Cursor::new(copy.clone(), self.subscription.clone(), self.front()))
+			}
 		};
 		// A fetch counted as one when it was requested, and counts as a subscription and viewer
 		// only once a change makes it live (see `Subscriber::joined`).
 		let stats_sub = (!self.subscription.read().fetches()).then(|| self.stats.subscribe());
 		let seat = (self.audience).map(|audience| {
 			// Seating wakes allocator watchers, so release the state guard first.
-			let subscriptions = self.state.read().subscriptions.clone();
+			let subscriptions = dispatch!(&self.state, |channel| channel.read().subscriptions.clone());
 			Seat::new(subscriptions, audience)
 		});
 		Poll::Ready(Ok(Subscriber {
@@ -1323,7 +1375,7 @@ impl kio::Task for Subscribing {
 pub struct Resolving {
 	pub(super) name: Arc<str>,
 	pub(super) broadcast: Arc<broadcast::Info>,
-	pub(super) state: kio::Consumer<TrackState>,
+	pub(super) state: Active,
 	pub(super) stats: stats::Scope,
 }
 
@@ -1331,14 +1383,14 @@ impl Resolving {
 	/// How long the upstream that refused the track asked to wait before asking again.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn retry(&self) -> Option<Duration> {
-		self.state.read().outcome.retry()
+		dispatch!(&self.state, |channel| channel.read().outcome.retry())
 	}
 
 	/// A handle on the track instance this resolves, whatever its broadcast serves later.
 	pub fn track(&self) -> Consumer {
 		Consumer {
 			name: self.name.clone(),
-			meta: self.state.read().meta,
+			meta: dispatch!(&self.state, |channel| channel.read().meta),
 			broadcast: self.broadcast.clone(),
 			source: Source::Track(self.state.passive()),
 			stats: self.stats.clone(),
@@ -1348,10 +1400,7 @@ impl Resolving {
 
 	/// Poll until the track's [`Info`] is known, without subscribing to its groups.
 	pub fn poll_ok(&self, waiter: &kio::Waiter) -> Poll<Result<Info>> {
-		// Wait until the track info is available
-		let info = ready!(self.state.poll(waiter, |state| state.poll_info()))
-			.map_err(|e| e.outcome.aborted().cloned().unwrap_or(Error::Dropped))??;
-		Poll::Ready(Ok(info))
+		self.state.poll_info(waiter)
 	}
 }
 
@@ -1403,29 +1452,29 @@ pub(crate) struct FetchOptions {
 /// [`group::Consumer`] once the group lands in the track's cache (already present,
 /// or produced after a wire FETCH), or `Error::Stream(StreamError::NotFound)` if it can never exist.
 pub struct Fetching {
-	pub(super) state: kio::Consumer<TrackState>,
-	pub(super) fills: Option<kio::Shared<FillState>>,
-	pub(super) key: u64,
+	backend: Backend<CachedFetch, crate::util::SendBox<super::super::resume::Fetching>>,
+	stats: stats::Scope,
+}
+
+struct CachedFetch {
+	state: kio::Consumer<TrackState>,
+	fills: kio::Shared<FillState>,
+	key: u64,
 	// This caller's own start, so a cached group that begins above it is a miss
 	// rather than a short answer.
-	pub(super) frame_start: u64,
-	pub(super) frame_end: Option<u64>,
-	// This caller's priority, for a fetch that moves to a front's routes.
-	pub(super) priority: i8,
+	frame_start: u64,
+	frame_end: Option<u64>,
+	// This caller's priority, for a recovery fetch.
+	priority: i8,
 	// Whether this fetch refuses a group the publisher's max age expired, judged across the
 	// whole cache. A cursor's head fill leaves it to the cursor, which judges its window.
-	pub(super) judges_drift: bool,
+	judges_drift: bool,
 	// The fill this fetch joined; `None` on a cache hit, or when no handler existed to
 	// queue on. Boxed: a miss already allocates, and the handle stays small.
-	pub(super) result: Option<Box<fill::Join>>,
+	result: Option<Box<fill::Join>>,
 	// The group already cached when the fetch was made, held so it stays wanted.
 	// Boxed: a group consumer dwarfs the rest of the handle.
-	pub(super) hit: Option<Box<group::Consumer>>,
-	// Egress stats scope, so the resolved group carries a payload meter (and counts
-	// as one delivered group). Empty (no-op) for an untagged track.
-	pub(super) stats: stats::Scope,
-	// A front's logical track: fetched from whichever route serves it. Boxed: rare.
-	pub(super) resume: Option<crate::util::SendBox<super::super::resume::Fetching>>,
+	hit: Option<Box<group::Consumer>>,
 }
 
 impl Fetching {
@@ -1445,57 +1494,32 @@ impl Fetching {
 		};
 		let due = state.read().expiring(key, opened);
 		TrackState::expire(due, key, opened);
-		enum Mode {
-			Routed(super::super::resume::Consumer),
-			Cached(kio::Shared<FillState>, Poll<Result<group::Consumer>>),
-		}
-		let mode = {
+		let (fills, cached) = {
 			let state = state.read();
-			match &*state.backend {
-				Backend::Routed(routes) => Mode::Routed(routes.clone()),
-				Backend::Cached(c) => Mode::Cached(c.fills.clone(), state.poll_fetch_cached(key, frames)),
-			}
+			(state.data.fills.clone(), state.poll_fetch_cached(key, frames))
 		};
-		match mode {
-			// A front's logical track caches nothing: the serving route answers.
-			Mode::Routed(resume) => Self {
-				state: state.clone(),
-				fills: None,
+		let result = match cached.is_pending() {
+			true => queue(&fills, key, &request),
+			false => None,
+		};
+		// Hold a hit until the caller polls, so an abandoned fetch cannot abort it.
+		let hit = match cached {
+			Poll::Ready(Ok(group)) => Some(Box::new(group)),
+			_ => None,
+		};
+		Self {
+			backend: Backend::Cached(CachedFetch {
+				state,
+				fills,
 				key,
 				frame_start: request.options.frame_start,
 				frame_end: request.end,
 				priority: request.options.priority,
 				judges_drift: true,
-				result: None,
-				hit: None,
-				stats,
-				resume: Some(crate::util::SendBox::new(resume.fetch_group(key, request, state))),
-			},
-			Mode::Cached(fills, cached) => {
-				let result = match cached.is_pending() {
-					true => queue(&fills, key, &request),
-					false => None,
-				};
-				// Hold a hit until the caller polls: the held consumer keeps the group wanted,
-				// so an abandoned fetch filling it can't abort it in between.
-				let hit = match cached {
-					Poll::Ready(Ok(group)) => Some(Box::new(group)),
-					_ => None,
-				};
-				Self {
-					state,
-					fills: Some(fills),
-					key,
-					frame_start: request.options.frame_start,
-					frame_end: request.end,
-					priority: request.options.priority,
-					judges_drift: true,
-					result,
-					hit,
-					stats,
-					resume: None,
-				}
-			}
+				result,
+				hit,
+			}),
+			stats,
 		}
 	}
 
@@ -1503,7 +1527,9 @@ impl Fetching {
 	/// its own window when it hands it out, where a newer group outside that window
 	/// supersedes nothing.
 	pub(super) fn unjudged(mut self) -> Self {
-		self.judges_drift = false;
+		if let Backend::Cached(fetch) = &mut self.backend {
+			fetch.judges_drift = false;
+		}
 		self
 	}
 }
@@ -1512,13 +1538,23 @@ impl kio::Task for Fetching {
 	type Output = Result<group::Consumer>;
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
-		let res = ready!(self.poll_answer(waiter));
-		// Taken, so a batch fill this fetch joined may serve its next group, though the
-		// caller keeps the fetch and its join.
-		if let Some(join) = &self.result {
-			join.took(self.key);
+		// No group can occupy the exclusive end, even if a route has yet to arrive.
+		if dispatch!(&self.backend, |fetch| fetch.key) == u64::MAX {
+			return Poll::Ready(Err(Error::Stream(StreamError::NotFound)));
 		}
-		Poll::Ready(res)
+		let result = match &mut self.backend {
+			Backend::Routed(resume) => ready!(kio::Task::poll(&mut **resume, waiter)),
+			Backend::Cached(fetch) => {
+				let result = ready!(fetch.poll_answer(waiter));
+				// Taken, so a batch fill can serve its next group even if the caller
+				// keeps this fetch and its join.
+				if let Some(join) = &fetch.result {
+					join.took(fetch.key);
+				}
+				result
+			}
+		};
+		Poll::Ready(result.map(|group| group.with_meter(self.stats.meter())))
 	}
 }
 
@@ -1526,18 +1562,22 @@ impl Fetching {
 	/// Why an accepted group disappeared before this fetch could take it.
 	/// A refusal has no accepted stream and must stand on its own.
 	pub(in super::super) fn lost_answer(&self) -> Option<Error> {
-		let outcome = self.result.as_ref()?.outcome().read();
-		if !outcome.is_accepted(self.key) || outcome.refused(self.key).is_some() {
+		let Backend::Cached(fetch) = &self.backend else {
+			return None;
+		};
+		let outcome = fetch.result.as_ref()?.outcome().read();
+		if !outcome.is_accepted(fetch.key) || outcome.refused(fetch.key).is_some() {
 			return None;
 		}
-		let partial = outcome.accepted_copy(self.key);
+		let partial = outcome.accepted_copy(fetch.key);
 		drop(outcome);
 		let group = partial.or_else(|| {
-			self.state
+			fetch
+				.state
 				.read()
-				.cache_ref()?
+				.data
 				.lookup
-				.get(&self.key)
+				.get(&fetch.key)
 				.map(|slot| slot.serving().clone())
 		})?;
 		match group.poll_closed(&kio::Waiter::noop()) {
@@ -1545,155 +1585,89 @@ impl Fetching {
 			_ => None,
 		}
 	}
+}
 
-	fn attach_route(&mut self, routes: &super::super::resume::Consumer) {
-		let options = group::Fetch {
-			priority: self.priority,
-			frame_start: self.frame_start,
+impl CachedFetch {
+	fn poll_answer(&self, waiter: &kio::Waiter) -> Poll<Result<group::Consumer>> {
+		let key = self.key;
+		let frame_start = self.frame_start;
+		let cache = {
+			let state = self.state.read();
+			let budget = clamp_max_delay(Duration::MAX, state.max_age_bound());
+			let _ = state.cache.wakes().watch_landing(key, waiter);
+			if self.judges_drift && state.poll_drifted(key, &Servable::ALL, budget, None, waiter) {
+				return Poll::Ready(Err(Error::Stream(StreamError::Old)));
+			}
+			state.cache.clone()
 		};
-		self.fills = None;
-		self.result = None;
-		self.hit = None;
-		self.resume = Some(crate::util::SendBox::new(routes.fetch_group(
-			self.key,
-			FetchOptions {
-				options,
-				end: self.frame_end,
-			},
-			self.state.clone(),
-		)));
-	}
 
-	pub(super) fn poll_answer(&mut self, waiter: &kio::Waiter) -> Poll<Result<group::Consumer>> {
-		loop {
-			if let Some(resume) = &mut self.resume {
-				let group = ready!(kio::Task::poll(&mut **resume, waiter))?;
-				return Poll::Ready(Ok(group.with_meter(self.stats.meter())));
-			}
-			let key = self.key;
-			let frame_start = self.frame_start;
-			let cache = {
-				let state = self.state.read();
-				// Made before a front took its logical track, which caches nothing: the serving
-				// route answers instead. Checked under the same read guard as the cache read so
-				// a concurrent `attach_routes` never lands in between.
-				if let Some(routes) = state.routes().cloned() {
-					drop(state);
-					self.attach_route(&routes);
-					continue;
-				}
-				let budget = clamp_max_delay(Duration::MAX, state.max_age_bound());
-				let _ = state.cache.wakes().watch_landing(key, waiter);
-				if self.judges_drift && state.poll_drifted(key, &Servable::ALL, budget, None, waiter) {
-					return Poll::Ready(Err(Error::Stream(StreamError::Old)));
-				}
-				state.cache.clone()
-			};
+		// Hand back a consumer sitting where the caller asked rather than at the group's
+		// own start. Coverage was checked first, so this can only skip frames they excluded.
+		let expiry: Arc<dyn group::Expiry> = Arc::new(FetchExpiry {
+			reading: Reading::new(self.state.clone(), cache),
+			key,
+			priority: self.priority,
+			superseded: Superseded::default(),
+		});
+		let resolve = |group: group::Consumer| {
+			group
+				.with_range(frame_start..)
+				.with_end(self.frame_end)
+				.with_expiry(expiry.clone())
+		};
+		if let Some(group) = &self.hit {
+			return Poll::Ready(Ok(resolve((**group).clone())));
+		}
 
-			// Hand back a consumer sitting where the caller asked rather than at the group's
-			// own start. Coverage was checked first, so this can only skip frames they excluded.
-			let expiry: Arc<dyn group::Expiry> = Arc::new(FetchExpiry {
-				state: self.state.passive(),
-				cache,
-				reading: Reading::new(self.state.clone()),
-				key,
-				priority: self.priority,
-				superseded: Superseded::default(),
-			});
-			let resolve = |group: group::Consumer| {
-				group
-					.with_range(frame_start..)
-					.with_end(self.frame_end)
-					.with_meter(self.stats.meter())
-					.with_expiry(expiry.clone())
-			};
-			if let Some(group) = &self.hit {
-				return Poll::Ready(Ok(resolve((**group).clone())));
-			}
+		let frames = group::Bounds {
+			start: frame_start,
+			end: self.frame_end,
+		};
+		let poll_cached = || match self.state.poll(waiter, |state| state.poll_fetch_cached(key, frames)) {
+			Poll::Ready(Ok(res)) => Poll::Ready(res.map(resolve)),
+			Poll::Ready(Err(closed)) => Poll::Ready(Err(closed.outcome.aborted().cloned().unwrap_or(Error::Dropped))),
+			Poll::Pending => Poll::Pending,
+		};
+		if let Poll::Ready(res) = poll_cached() {
+			return Poll::Ready(res);
+		}
 
-			// Track side: the cached group, the abort error, past-final, or a route that
-			// attached concurrently. The outer error is the channel closing without any of those.
-			let frames = group::Bounds {
-				start: frame_start,
-				end: self.frame_end,
-			};
-			enum Step {
-				Done(Result<group::Consumer>),
-				Routed(super::super::resume::Consumer),
-			}
-			let poll_cached = |waiter: &kio::Waiter| match self.state.poll(waiter, |state| {
-				if let Some(routes) = state.routes() {
-					return Poll::Ready(Step::Routed(routes.clone()));
-				}
-				state.poll_fetch_cached(key, frames).map(Step::Done)
+		// Handler side.
+		let Some(result) = self.result.as_ref() else {
+			// Never queued: no handler existed when the fetch was made. Fail fast while
+			// that's still true; a handler that appeared since may yet fill the cache.
+			return match self.fills.poll(waiter, |fills| match fills.has_handlers() {
+				false => Poll::Ready(()),
+				true => Poll::Pending,
 			}) {
-				Poll::Ready(Ok(Step::Done(res))) => Poll::Ready(Step::Done(res.map(resolve))),
-				Poll::Ready(Ok(Step::Routed(routes))) => Poll::Ready(Step::Routed(routes)),
-				Poll::Ready(Err(closed)) => Poll::Ready(Step::Done(Err(closed
-					.outcome
-					.aborted()
-					.cloned()
-					.unwrap_or(Error::Dropped)))),
+				Poll::Ready(_guard) => Poll::Ready(Err(Error::Stream(StreamError::NotFound))),
 				Poll::Pending => Poll::Pending,
 			};
-			match poll_cached(waiter) {
-				Poll::Ready(Step::Done(res)) => return Poll::Ready(res),
-				Poll::Ready(Step::Routed(routes)) => {
-					self.attach_route(&routes);
-					continue;
-				}
-				Poll::Pending => {}
-			}
+		};
 
-			// Handler side.
-			let Some(result) = self.result.as_ref() else {
-				// No group is ever created at the reserved key, so no handler is asked for it.
-				if key == u64::MAX {
-					return Poll::Ready(Err(Error::Stream(StreamError::NotFound)));
-				}
-				// Never queued: no handler existed when the fetch was made. Fail fast while
-				// that's still true; a handler that appeared since may yet fill the cache.
-				let Some(fills) = &self.fills else {
-					return Poll::Ready(Err(Error::Stream(StreamError::NotFound)));
-				};
-				return match fills.poll(waiter, |fills| match fills.has_handlers() {
-					false => Poll::Ready(()),
-					true => Poll::Pending,
-				}) {
-					Poll::Ready(_guard) => Poll::Ready(Err(Error::Stream(StreamError::NotFound))),
-					Poll::Pending => Poll::Pending,
-				};
-			};
-
-			// An answered fill fails a joined fetch the cache cannot cover. The channel
-			// closing without an answer means its handlers went away.
-			let (err, partial) = match result.outcome().poll(waiter, |outcome| match outcome.refused(key) {
-				Some(err) => Poll::Ready((err.clone(), None)),
-				None if outcome.is_accepted(key) => {
-					Poll::Ready((Error::Stream(StreamError::NotFound), outcome.partial(key, frames)))
-				}
-				None => Poll::Pending,
-			}) {
-				Poll::Ready(Ok(res)) => res,
-				Poll::Ready(Err(_closed)) => (Error::Stream(StreamError::NotFound), None),
-				Poll::Pending => return Poll::Pending,
-			};
-			// An accept caches the group before it answers the channel, which may land
-			// between the track check above and this one: look again before failing.
-			match poll_cached(waiter) {
-				Poll::Ready(Step::Done(res)) => return Poll::Ready(res),
-				Poll::Ready(Step::Routed(routes)) => {
-					self.attach_route(&routes);
-					continue;
-				}
-				Poll::Pending => {}
+		// An answered fill fails a joined fetch the cache cannot cover. The channel
+		// closing without an answer means its handlers went away.
+		let (err, partial) = match result.outcome().poll(waiter, |outcome| match outcome.refused(key) {
+			Some(err) => Poll::Ready((err.clone(), None)),
+			None if outcome.is_accepted(key) => {
+				Poll::Ready((Error::Stream(StreamError::NotFound), outcome.partial(key, frames)))
 			}
-			// A later copy displaced the one accepted for this fetch from the cache.
-			if let Some(group) = partial.as_ref().and_then(group::Handle::try_consume) {
-				return Poll::Ready(Ok(resolve(group)));
-			}
-			return Poll::Ready(Err(err));
+			None => Poll::Pending,
+		}) {
+			Poll::Ready(Ok(res)) => res,
+			Poll::Ready(Err(_closed)) => (Error::Stream(StreamError::NotFound), None),
+			Poll::Pending => return Poll::Pending,
+		};
+		// An accept caches the group before it answers the channel, which may land
+		// between the track check above and this one: look again before failing.
+		if let Poll::Ready(res) = poll_cached() {
+			return Poll::Ready(res);
 		}
+		// A later copy displaced the one accepted for this fetch from the cache.
+		if let Some(group) = partial.as_ref().and_then(group::Handle::try_consume) {
+			return Poll::Ready(Ok(resolve(group)));
+		}
+		Poll::Ready(Err(err))
 	}
 }
 

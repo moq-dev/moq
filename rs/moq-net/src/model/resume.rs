@@ -784,7 +784,7 @@ impl Consumer {
 		&self,
 		key: u64,
 		options: track::FetchOptions,
-		logical: kio::Consumer<track::TrackState>,
+		logical: kio::Consumer<track::RoutedState>,
 	) -> Fetching {
 		Fetching {
 			route: self.clone(),

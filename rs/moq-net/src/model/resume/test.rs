@@ -40,24 +40,22 @@ fn received_copy() -> track::Producer {
 }
 
 /// The logical track `routes` serves.
-fn logical(routes: &Producer) -> track::Producer {
-	track::Request::new(Arc::new(broadcast::Info::default()), "video")
-		.routes(routes.consume())
+fn logical(routes: &Producer) -> track::RouteProducer {
+	track::RouteRequest::new(Arc::new(broadcast::Info::default()), "video", routes.consume())
 		.accept(crate::track::Info::timed())
 }
 
-fn subscribe(logical: &track::Producer, max_delay: Duration) -> track::Subscriber {
+fn subscribe(logical: &track::RouteProducer, max_delay: Duration) -> track::Subscriber {
+	subscribe_to(logical.consume(), max_delay)
+}
+
+fn subscribe_to(consumer: track::Consumer, max_delay: Duration) -> track::Subscriber {
 	let subscription = Subscription::default().with_max(max_delay);
-	logical
-		.consume()
-		.subscribe(subscription)
-		.now_or_never()
-		.unwrap()
-		.unwrap()
+	consumer.subscribe(subscription).now_or_never().unwrap().unwrap()
 }
 
 /// A reader of every group from the oldest, as history: none goes stale.
-fn history(logical: &track::Producer) -> track::Subscriber {
+fn history(logical: &track::RouteProducer) -> track::Subscriber {
 	let all = Subscription::default().with_ranges([track::Range::ALL]);
 	logical.consume().subscribe(all).now_or_never().unwrap().unwrap()
 }
@@ -88,7 +86,7 @@ fn a_tracks_abort_wakes_its_handed_out_group_and_keeps_finished_history() {
 		let logical = logical(&routes);
 		let source = copy();
 		routes.serve(source.consume());
-		let mut sub = subscribe(if routed { &logical } else { &source }, HOUR);
+		let mut sub = subscribe_to(if routed { logical.consume() } else { source.consume() }, HOUR);
 		let mut history = source.create_empty(group::Info { start: 0 }).unwrap();
 		history.write_frame(Frame::new(ts(0), b"history".as_ref())).unwrap();
 		history.finish().unwrap();
@@ -749,13 +747,8 @@ fn a_front_reader_reports_its_ranges_as_a_plain_reader_does() {
 		let logical = logical(&routes);
 		let a = copy();
 		routes.serve(a.consume());
-		let track = if routed { &logical } else { &a };
-		let mut sub = track
-			.consume()
-			.subscribe(subscription.clone())
-			.now_or_never()
-			.unwrap()
-			.unwrap();
+		let track = if routed { logical.consume() } else { a.consume() };
+		let mut sub = track.subscribe(subscription.clone()).now_or_never().unwrap().unwrap();
 		assert!(drain(&mut sub, false).is_empty());
 		assert_eq!(sub.floor(), None, "routed={routed}: the start names no group");
 		for sequence in 0..4 {
@@ -805,13 +798,8 @@ fn an_ordered_read_ended_under_a_cap_reads_on_once_it_rises() {
 			write(&a, sequence);
 		}
 		let _finished = a.clone().finish().unwrap();
-		let track = if routed { &logical } else { &a };
-		let sub = track
-			.consume()
-			.subscribe(subscription.clone())
-			.now_or_never()
-			.unwrap()
-			.unwrap();
+		let track = if routed { logical.consume() } else { a.consume() };
+		let sub = track.subscribe(subscription.clone()).now_or_never().unwrap().unwrap();
 		let mut ordered = sub.ordered().with_range(..1);
 		let noop = kio::Waiter::noop();
 		let next = |ordered: &mut track::Ordered| match ordered.poll_next_group(&noop) {
@@ -860,7 +848,10 @@ fn a_front_reader_counts_the_groups_its_budget_skips() {
 		let logical = logical(&routes);
 		let a = copy();
 		routes.serve(a.consume());
-		let mut sub = subscribe(if routed { &logical } else { &a }, Duration::from_secs(1));
+		let mut sub = subscribe_to(
+			if routed { logical.consume() } else { a.consume() },
+			Duration::from_secs(1),
+		);
 		for second in 0..4 {
 			append(&a, second * 1000);
 		}
@@ -1170,6 +1161,85 @@ fn a_short_group_a_nested_replacement_lacks_reads_on_once_it_lands() {
 	}
 }
 
+/// A reader waiting on an inner front's expiry must follow its first copy and
+/// wake again when a different copy takes over.
+#[test]
+fn a_nested_front_wakes_a_stale_check_on_each_switch() {
+	let routes = Producer::new();
+	let front = logical(&routes);
+	let track = front.consume();
+	let live = Arc::default();
+	let wake = Arc::new(Wake::default());
+	let waiter = kio::Waiter::new(wake.clone().into());
+	let stale = || track.poll_stale(0, Duration::ZERO, None, &live, &waiter);
+	assert!(stale().is_pending());
+	let a = copy();
+	routes.serve(a.consume());
+	assert!(wake.0.swap(false, std::sync::atomic::Ordering::Relaxed));
+	assert!(stale().is_pending());
+	let b = copy();
+	write(&b, 0);
+	write(&b, 1);
+	routes.serve(b.consume());
+	assert!(wake.0.load(std::sync::atomic::Ordering::Relaxed));
+	assert!(stale().is_ready());
+}
+
+/// A recovered group alone keeps the nested front in demand and ages against the
+/// copy that supplied its frames, even after the original subscriber has gone.
+#[test]
+fn a_recovered_group_follows_the_nested_replacement() {
+	for (fetched, closed) in [(false, false), (true, false), (false, true), (true, true)] {
+		let routes = Producer::new();
+		let front = logical(&routes);
+		let a = copy();
+		routes.serve(a.consume());
+		let mut first = a.create_empty(group::Info { start: 0 }).unwrap();
+		first.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
+		let mut sub = (!fetched).then(|| subscribe(&front, HOUR));
+		let mut reading = match &mut sub {
+			Some(sub) => recv(sub),
+			None => front.consume().fetch_group(0, None).now_or_never().unwrap().unwrap(),
+		};
+		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
+
+		let inner_routes = Producer::new();
+		let inner = logical(&inner_routes);
+		let b = copy();
+		let mut rest = b.create_empty(group::Info { start: 0 }).unwrap();
+		for (ms, frame) in [(0, b"a"), (1, b"b")] {
+			rest.write_frame(Frame::new(ts(ms), frame.as_ref())).unwrap();
+		}
+		inner_routes.serve(b.consume());
+		let open = if closed {
+			rest.finish_at(2).unwrap();
+			write(&b, 2);
+			drop(b.finish().unwrap());
+			None
+		} else {
+			Some((b, rest))
+		};
+		routes.serve(inner.consume());
+		assert_eq!(read(&mut reading), Some(b"b".to_vec()));
+		drop(sub);
+		assert!(inner.weak().is_wanted(), "replacement lost demand, fetched={fetched}");
+		assert!(!a.demand().wanted(), "replaced copy still wanted, fetched={fetched}");
+
+		let noop = kio::Waiter::noop();
+		if let Some((b, _)) = &open {
+			write(&a, 2);
+			assert!(!reading.poll_aged(Duration::ZERO, &noop));
+			write(b, 2);
+		}
+		assert!(reading.poll_aged(Duration::ZERO, &noop));
+		if let Some((_, rest)) = open {
+			rest.finish_at(2).unwrap();
+		}
+		assert_eq!(read(&mut reading), None);
+		assert!(!inner.weak().is_wanted());
+	}
+}
+
 /// A switch asks the new copy for the newest group handed out from past the frames the
 /// copies hold of it, never again from its first: the rest of one still arriving, and
 /// nothing of a finished one. The reader reads the group on from the part the new copy
@@ -1222,7 +1292,7 @@ fn a_switch_resumes_the_newest_group_past_the_frames_held() {
 	let mut second = subscribe(&front, HOUR);
 	write(&a, 5);
 	assert_eq!(recv(&mut first).start, 5);
-	let demand = front.subscription().unwrap();
+	let demand = front.weak().subscription().unwrap().0;
 	assert_eq!(routes.subscription(demand.clone(), 2).resume, Some(Position::new(5, 1)));
 	assert_eq!(recv(&mut second).start, 5);
 	assert_eq!(routes.subscription(demand, 2).resume, Some(Position::new(5, 1)));
@@ -1404,7 +1474,8 @@ fn a_query_resuming_a_new_copy_lends_it_the_head() {
 	assert_eq!(recv(&mut holder).start, 0);
 
 	let b = copy();
-	let _held = routes.subscribe(&b.consume(), track.subscription().unwrap(), 1);
+	let (demand, subscribers) = track.weak().subscription().unwrap();
+	let _held = routes.subscribe(&b.consume(), demand, subscribers);
 	assert_eq!(b.subscription().unwrap().resume, Some(Position::new(0, 1)));
 	write(&a, 1);
 	assert_eq!(recv(&mut holder).start, 1);
@@ -1452,9 +1523,8 @@ async fn a_stalled_group_parks_when_the_routes_close() {
 fn a_malformed_compressed_frame_fails_the_read() {
 	let info = crate::track::Info::timed().with_compression(crate::track::Compression::Deflate);
 	let routes = Producer::new();
-	let logical = track::Request::new(Arc::new(broadcast::Info::default()), "video")
-		.routes(routes.consume())
-		.accept(info.clone());
+	let logical =
+		track::RouteRequest::new(Arc::new(broadcast::Info::default()), "video", routes.consume()).accept(info.clone());
 	let a = track::Producer::new(Arc::new(broadcast::Info::default()), "video", info);
 	routes.serve(a.consume());
 	let mut sub = subscribe(&logical, Duration::from_secs(10));
@@ -1494,9 +1564,7 @@ fn a_compressed_group_without_its_head_fails_the_read() {
 	});
 	let info = crate::track::Info::timed().with_compression(crate::track::Compression::Deflate);
 	let routes = Producer::new();
-	let logical = track::Request::new(broadcast.clone(), "video")
-		.routes(routes.consume())
-		.accept(info.clone());
+	let logical = track::RouteRequest::new(broadcast.clone(), "video", routes.consume()).accept(info.clone());
 	let a = track::Producer::new(broadcast.clone(), "video", info.clone());
 	routes.serve(a.consume());
 	let mut sub = subscribe(&logical, Duration::from_secs(10));
@@ -1934,7 +2002,7 @@ fn drain_skips(sub: &mut track::Subscriber) -> Vec<std::ops::Range<u64>> {
 }
 
 /// A reader of every group the publisher kept, live from the oldest.
-fn unlimited(logical: &track::Producer) -> track::Subscriber {
+fn unlimited(logical: &track::RouteProducer) -> track::Subscriber {
 	let subscription = Subscription::default().with_max(None);
 	logical
 		.consume()
@@ -2397,8 +2465,8 @@ fn pending_copy() -> (track::Request, track::Requests) {
 }
 
 /// The logical track `routes` serves, before any copy is spliced.
-fn unaccepted(routes: &Producer) -> track::Request {
-	track::Request::new(Arc::new(broadcast::Info::default()), "video").routes(routes.consume())
+fn unaccepted(routes: &Producer) -> track::RouteRequest {
+	track::RouteRequest::new(Arc::new(broadcast::Info::default()), "video", routes.consume())
 }
 
 /// A stage withdrawn with none after it takes no fetch, and withdrawing or splicing an
@@ -2985,7 +3053,7 @@ fn an_untold_run_is_reported_again_after_a_rescan() {
 		let logical = logical(&routes);
 		let a = copy();
 		routes.serve(a.consume());
-		let mut sub = subscribe(if routed { &logical } else { &a }, HOUR);
+		let mut sub = subscribe_to(if routed { logical.consume() } else { a.consume() }, HOUR);
 		write(&a, 0);
 		assert_eq!(drain(&mut sub, false), [0]);
 		a.drop_groups(2..4);
@@ -5672,7 +5740,7 @@ fn a_backfill_places_a_raised_start_beside_a_waiting_range() {
 /// the reader.
 fn read_to_8() -> (
 	Producer,
-	track::Producer,
+	track::RouteProducer,
 	track::Producer,
 	track::Producer,
 	track::Subscriber,
@@ -6190,9 +6258,8 @@ async fn an_untimed_group_no_route_continues_is_given_up_by_wall_clock() {
 	let untimed = || track::Producer::new(Arc::new(broadcast::Info::default()), "video", info());
 	for warm in [false, true] {
 		let routes = Producer::new();
-		let logical = track::Request::new(Arc::new(broadcast::Info::default()), "video")
-			.routes(routes.consume())
-			.accept(info());
+		let logical =
+			track::RouteRequest::new(Arc::new(broadcast::Info::default()), "video", routes.consume()).accept(info());
 		let a = untimed();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, Duration::from_secs(1));
@@ -6563,7 +6630,7 @@ fn the_readers_list_tracks_the_live_readers() {
 	for sub in &mut live {
 		assert_eq!(recv(sub).start, 5);
 	}
-	let demand = front.subscription().unwrap();
+	let demand = front.weak().subscription().unwrap().0;
 	assert_eq!(routes.subscription(demand.clone(), 5).start(), Some(5));
 	for _ in 0..64 {
 		drop(history(&front));
@@ -6585,7 +6652,7 @@ fn the_fronts_subscription_resumes_from_each_readers_floor() {
 	let mut second = history(&front);
 	write(&a, 5);
 	assert_eq!(recv(&mut first).start, 5);
-	let demand = front.subscription().unwrap();
+	let demand = front.weak().subscription().unwrap().0;
 	// One reader has not read anything yet, so it still needs the oldest range.
 	assert_eq!(routes.subscription(demand.clone(), 2).start(), None);
 	assert_eq!(recv(&mut second).start, 5);
@@ -6598,7 +6665,10 @@ fn the_fronts_subscription_resumes_from_each_readers_floor() {
 	// the capped copy's to drain, or asked of the new route once a switch finds it missing.
 	assert_eq!(routes.subscription(demand.clone(), 2).start(), Some(10));
 	let pending = history(&front);
-	assert_eq!(routes.subscription(front.subscription().unwrap(), 3).start(), None);
+	assert_eq!(
+		routes.subscription(front.weak().subscription().unwrap().0, 3).start(),
+		None
+	);
 	drop(pending);
 	drop(second);
 	assert_eq!(routes.subscription(demand, 1).start(), Some(10));
@@ -6643,7 +6713,7 @@ struct Held {
 	waiter: kio::Waiter,
 	_route: (
 		Producer,
-		track::Producer,
+		track::RouteProducer,
 		track::Producer,
 		group::Producer,
 		track::Subscriber,
@@ -6788,6 +6858,54 @@ fn a_group_no_route_continues_wakes_when_it_lands_late() {
 	assert!(held.woken(), "the held group's own landing wakes it");
 }
 
+/// A nested fetch starts on the copy the inner front ended on, but the frame
+/// header comes from its new route. Only the latter can age the stalled payload.
+#[test]
+#[cfg(feature = "async")]
+fn a_recovered_frame_ages_on_the_copy_that_delivered_its_header() {
+	let outer_routes = Producer::new();
+	let outer = logical(&outer_routes);
+	let inner_routes = Producer::new();
+	let inner = logical(&inner_routes);
+	let first = copy();
+	inner_routes.serve(first.consume());
+	outer_routes.serve(inner.consume());
+	let mut sub = subscribe(&outer, Duration::ZERO);
+	let info = crate::frame::Info {
+		size: 4,
+		timestamp: ts(0),
+	};
+	let original = first.create_empty(group::Info { start: 0 }).unwrap();
+	let mut frame = original.create_frame(info).unwrap();
+	frame.write(b"ab".as_ref()).unwrap();
+	let mut group = recv(&mut sub);
+	let mut chunks = group.next_frame().now_or_never().unwrap().unwrap().unwrap();
+	assert_eq!(
+		&chunks.read_chunk().now_or_never().unwrap().unwrap().unwrap()[..],
+		b"ab"
+	);
+
+	let last = copy();
+	let _empty = last.create_empty(group::Info { start: 0 }).unwrap();
+	inner_routes.serve(last.consume());
+	write(&last, 1);
+	let _last = last.finish().unwrap();
+	inner_routes.end(Ok(()));
+	let current = copy();
+	let replacement = current.create_empty(group::Info { start: 0 }).unwrap();
+	let mut rest = replacement.create_frame(info).unwrap();
+	rest.write(b"abc".as_ref()).unwrap();
+	inner_routes.serve(current.consume());
+	frame.abort_with(Error::Stream(StreamError::Evicted));
+	assert_eq!(&chunks.read_chunk().now_or_never().unwrap().unwrap().unwrap()[..], b"c");
+	assert!(chunks.read_chunk().now_or_never().is_none());
+	write(&current, 1);
+	assert!(matches!(
+		chunks.read_chunk().now_or_never(),
+		Some(Err(Error::Stream(StreamError::Old)))
+	));
+}
+
 #[test]
 #[cfg(feature = "async")]
 fn a_half_read_frame_waits_for_the_replacement_header() {
@@ -6881,7 +6999,7 @@ fn a_failed_replaced_copy_backfills_once() {
 }
 
 /// A bounded reader of keys up to `end`, with an hour's budget.
-fn subscribe_until(logical: &track::Producer, end: u64) -> track::Subscriber {
+fn subscribe_until(logical: &track::RouteProducer, end: u64) -> track::Subscriber {
 	let subscription = Subscription::default().with_ranges([track::Range {
 		start: crate::track::Start::Time(0),
 		end: Some(end),
@@ -6961,7 +7079,7 @@ fn the_fronts_subscription_resumes_at_the_lowest_boundary_when_one_reader_keeps_
 		write(&a, 8);
 		assert_eq!(drain(keeper, false), Vec::<u64>::new());
 		assert_eq!(drain(other, false), Vec::<u64>::new());
-		let resume = routes.subscription(front.subscription().unwrap(), 2).resume;
+		let resume = routes.subscription(front.weak().subscription().unwrap().0, 2).resume;
 		assert_eq!(resume, Some(Position::new(7, 1)), "keeper_first={keeper_first}");
 		drop(reading);
 	}
@@ -8118,7 +8236,7 @@ async fn a_replaced_copys_unread_late_groups_outlive_the_serving_copys_stale_ver
 		let a = copy();
 		routes.serve(a.consume());
 		let budget = Duration::from_secs(1);
-		let mut sub = subscribe(if routed { &logical } else { &a }, budget);
+		let mut sub = subscribe_to(if routed { logical.consume() } else { a.consume() }, budget);
 		write(&a, 0);
 		write(&a, 5);
 		// Held, so the replaced copy stays subscribed.
@@ -8162,7 +8280,7 @@ async fn a_widened_budget_reads_late_groups_landing_on_an_expired_copy_past_a_ha
 		let logical = logical(&routes);
 		let a = copy();
 		routes.serve(a.consume());
-		let mut sub = subscribe(if routed { &logical } else { &a }, ms(1000));
+		let mut sub = subscribe_to(if routed { logical.consume() } else { a.consume() }, ms(1000));
 		write(&a, 0);
 		write(&a, 5);
 		// Held, so the replaced copy stays subscribed once it expires.
@@ -8248,7 +8366,7 @@ async fn a_widened_budget_reads_an_expired_copys_groups_past_a_hand_out() {
 		let logical = logical(&routes);
 		let a = copy();
 		routes.serve(a.consume());
-		let mut sub = subscribe(if routed { &logical } else { &a }, ms(1000));
+		let mut sub = subscribe_to(if routed { logical.consume() } else { a.consume() }, ms(1000));
 		write(&a, 0);
 		write(&a, 5);
 		// Held, so the replaced copy stays subscribed once it expires.
@@ -8908,9 +9026,8 @@ fn a_reader_folds_from_the_oldest_group_it_read() {
 		..Default::default()
 	});
 	let routes = Producer::new();
-	let logical = track::Request::new(broadcast.clone(), "audio")
-		.routes(routes.consume())
-		.accept(crate::track::Info::timed());
+	let logical =
+		track::RouteRequest::new(broadcast.clone(), "audio", routes.consume()).accept(crate::track::Info::timed());
 	let a = track::Producer::new(broadcast, "audio", crate::track::Info::timed());
 	routes.serve(a.consume());
 	let mut sub = None;
@@ -9012,9 +9129,8 @@ fn front_reader() -> (crate::cache::Pool, impl Sized, track::Producer, track::Su
 		..Default::default()
 	});
 	let routes = Producer::new();
-	let logical = track::Request::new(broadcast.clone(), "audio")
-		.routes(routes.consume())
-		.accept(crate::track::Info::timed());
+	let logical =
+		track::RouteRequest::new(broadcast.clone(), "audio", routes.consume()).accept(crate::track::Info::timed());
 	let source = track::Producer::new(broadcast, "audio", crate::track::Info::timed());
 	source.received();
 	routes.serve(source.consume());
@@ -9043,9 +9159,8 @@ fn a_front_reader_on_a_sparse_live_track_keeps_a_bounded_record() {
 		..Default::default()
 	});
 	let routes = Producer::new();
-	let logical = track::Request::new(broadcast.clone(), "audio")
-		.routes(routes.consume())
-		.accept(crate::track::Info::timed());
+	let logical =
+		track::RouteRequest::new(broadcast.clone(), "audio", routes.consume()).accept(crate::track::Info::timed());
 	let source = track::Producer::new(broadcast, "audio", crate::track::Info::timed());
 	source.received();
 	routes.serve(source.consume());
@@ -9101,8 +9216,7 @@ fn an_unlimited_front_reader_compacts_sparse_delivered_runs_under_debt() {
 		..Default::default()
 	});
 	let routes = Producer::new();
-	let logical = track::Request::new(logical_broadcast, "sparse")
-		.routes(routes.consume())
+	let logical = track::RouteRequest::new(logical_broadcast, "sparse", routes.consume())
 		.accept(crate::track::Info::timed().with_max_age(None));
 	let source = track::Producer::new(
 		source_broadcast,
@@ -9200,9 +9314,8 @@ fn an_ordered_front_reader_coalesces_the_keys_between_groups_in_logical_reported
 			..Default::default()
 		});
 		let routes = Producer::new();
-		let logical = track::Request::new(broadcast.clone(), "video")
-			.routes(routes.consume())
-			.accept(crate::track::Info::timed());
+		let logical =
+			track::RouteRequest::new(broadcast.clone(), "video", routes.consume()).accept(crate::track::Info::timed());
 		let source = track::Producer::new(broadcast, "video", crate::track::Info::timed());
 		source.received();
 		routes.serve(source.consume());
@@ -9312,12 +9425,10 @@ fn nested_fronts_compact_fresh_skips(base: u64) {
 	});
 
 	let outer_routes = Producer::new();
-	let outer = track::Request::new(outer_broadcast, "nested")
-		.routes(outer_routes.consume())
+	let outer = track::RouteRequest::new(outer_broadcast, "nested", outer_routes.consume())
 		.accept(crate::track::Info::timed().with_max_age(None));
 	let inner_routes = Producer::new();
-	let inner = track::Request::new(inner_broadcast, "nested")
-		.routes(inner_routes.consume())
+	let inner = track::RouteRequest::new(inner_broadcast, "nested", inner_routes.consume())
 		.accept(crate::track::Info::timed().with_max_age(None));
 	let source = track::Producer::new(
 		source_broadcast,
@@ -9406,12 +9517,10 @@ fn nested_fronts_coalesce_superseded_keys_between_groups() {
 			})
 		};
 		let outer_routes = Producer::new();
-		let outer = track::Request::new(info(&outer_pool), "video")
-			.routes(outer_routes.consume())
+		let outer = track::RouteRequest::new(info(&outer_pool), "video", outer_routes.consume())
 			.accept(crate::track::Info::timed());
 		let inner_routes = Producer::new();
-		let inner = track::Request::new(info(&inner_pool), "video")
-			.routes(inner_routes.consume())
+		let inner = track::RouteRequest::new(info(&inner_pool), "video", inner_routes.consume())
 			.accept(crate::track::Info::timed());
 		let source = track::Producer::new(info(&pool()), "video", crate::track::Info::timed());
 		source.received();

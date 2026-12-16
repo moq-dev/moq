@@ -21,6 +21,7 @@ use crate::Error;
 
 use super::slots::Slots;
 use super::{RequestQueue, WeakCache, WeakEntry};
+use track::{Backend, dispatch};
 
 #[path = "listing.rs"]
 mod listing;
@@ -110,6 +111,7 @@ impl Info {
 // Pending requests can themselves lead back to broadcasts and their tracks.
 // Prove the graph once, before embedding it in the session's task sets.
 type BroadcastState = crate::util::SendCell<BroadcastData>;
+type SharedBroadcast = kio::Shared<BroadcastState>;
 
 #[derive(Default)]
 struct BroadcastData {
@@ -129,7 +131,7 @@ struct BroadcastData {
 	// and waiting for a dynamic handler to accept or deny them. A request leaves
 	// here once handed out (the handler caches it in `tracks`, so lookups keep
 	// coalescing onto it there).
-	requests: RequestQueue<track::Key, track::Request>,
+	requests: TrackRequests,
 
 	// The tracks the broadcast lists, and the readers listing them; see [`Tracks`].
 	listing: listing::ListingState,
@@ -160,6 +162,51 @@ struct BroadcastData {
 	// Whether its handler serves a metadata copy apart from the payload one; see
 	// [`Consumer::track_meta`].
 	meta: bool,
+}
+
+/// A front serves only logical tracks. Keep one queue of the right type, so each
+/// pending lookup carries only what its handler will take.
+type Routed = (track::RouteRequest, super::resume::Producer);
+type Queue<T> = RequestQueue<track::Key, T>;
+type TrackRequests = Backend<Queue<track::Request>, Queue<Routed>>;
+
+impl Default for TrackRequests {
+	fn default() -> Self {
+		Self::Cached(Queue::default())
+	}
+}
+
+impl TrackRequests {
+	fn is_empty(&self) -> bool {
+		dispatch!(self, |queue| queue.is_empty())
+	}
+
+	fn has_handlers(&self) -> bool {
+		dispatch!(self, |queue| queue.has_handlers())
+	}
+
+	fn peek(&self, key: &track::Key) -> Option<track::Passive> {
+		match self {
+			Self::Cached(queue) => Some(queue.get(key)?.peek()),
+			Self::Routed(queue) => Some(queue.get(key)?.0.peek()),
+		}
+	}
+
+	fn reject(&mut self, err: Error) {
+		match self {
+			Self::Cached(queue) => {
+				for request in queue.drain_queued() {
+					request.reject(err.clone());
+				}
+			}
+			Self::Routed(queue) => {
+				for (request, routes) in queue.drain_queued() {
+					routes.end(Err(err.clone()));
+					request.reject(err.clone());
+				}
+			}
+		}
+	}
 }
 
 impl BroadcastState {
@@ -217,9 +264,7 @@ impl BroadcastState {
 	/// still serving it, and the handler answers or drops it. So is a track that carries
 	/// its info: an end there is that publisher's call, and its cache stays readable.
 	fn reject_unserved(&mut self, err: Error) {
-		for request in self.requests.drain_queued() {
-			request.reject(err.clone());
-		}
+		self.requests.reject(err.clone());
 		for request in self.datagram_requests.drain(..) {
 			request.reject(err.clone());
 		}
@@ -252,11 +297,11 @@ impl BroadcastState {
 	}
 
 	/// The track serving `key` now, published or requested, read without joining its demand.
-	fn peek(state: &mut kio::Mut<'_, Self>, key: &track::Key) -> Option<kio::ConsumerPassive<track::TrackState>> {
+	fn peek(state: &mut kio::Mut<'_, Self>, key: &track::Key) -> Option<track::Passive> {
 		if let Some(weak) = Self::live_track(state, key) {
 			return Some(weak.peek());
 		}
-		state.requests.get(key).map(|pending| pending.peek())
+		state.requests.peek(key)
 	}
 
 	/// The entry a lookup of `name` reads: the metadata copy only where the handler serves
@@ -295,7 +340,7 @@ pub struct Producer {
 
 	// Track registry plus the dynamic request queue, mutated by producers and
 	// consumers alike under one lock.
-	state: kio::Shared<BroadcastState>,
+	state: SharedBroadcast,
 
 	// Ingress stats scope, set by a tagged `origin::Producer` at
 	// `route`. Inherited by the tracks this producer creates. Empty
@@ -306,13 +351,25 @@ pub struct Producer {
 impl Producer {
 	/// Create a producer for the given broadcast metadata. Prefer [`Info::produce`].
 	pub fn new(info: Info) -> Self {
-		let state = kio::Shared::<BroadcastState>::default();
+		let state = SharedBroadcast::default();
 		Self {
 			info: Arc::new(info),
 			alive: Alive::new(state.clone()),
 			state,
 			stats: stats::Scope::default(),
 		}
+	}
+
+	/// A front keeps payload and metadata requests apart. Each route decides which
+	/// underlying copy serves them.
+	pub(super) fn front(info: Info) -> Self {
+		let broadcast = Self::new(info);
+		{
+			let mut state = broadcast.state.lock();
+			state.requests = Backend::Routed(Queue::default());
+			state.meta = true;
+		}
+		broadcast
 	}
 
 	/// Attach an ingress stats scope, inherited by the tracks created on this
@@ -400,11 +457,13 @@ impl Producer {
 		// to the new track; the ended track's producer drops after it, since its last guard looks
 		// this broadcast up.
 		let key = track::Key::payload(name.clone());
-		let replaced = match state.requests.get(&key) {
-			Some(request) if request.conflicts(&info) => state
-				.requests
-				.take(&key)
-				.map(|request| request.unlisted().accept(info.clone())),
+		let Backend::Cached(queue) = &mut state.requests else {
+			return None;
+		};
+		let replaced = match queue.get(&key) {
+			Some(request) if request.conflicts(&info) => {
+				queue.take(&key).map(|request| request.unlisted().accept(info.clone()))
+			}
 			_ => None,
 		};
 		let track = self.insert_created(state, name, info);
@@ -423,7 +482,9 @@ impl Producer {
 		// request: its consumers resolve against this very producer. Without
 		// this they would be stranded, since the name is taken the moment the
 		// track exists, so no handler could ever serve their queue entry.
-		if let Some(request) = state.requests.take(&track::Key::payload(name.clone())) {
+		if let Backend::Cached(queue) = &mut state.requests
+			&& let Some(request) = queue.take(&track::Key::payload(name.clone()))
+		{
 			// Listed below, under the lock this holds, rather than by the accept.
 			let track = request
 				.unlisted()
@@ -659,7 +720,7 @@ impl Producer {
 /// a snapshot, and acting on it is exactly what invalidates it.
 struct Alive {
 	token: kio::Producer<()>,
-	state: kio::Shared<BroadcastState>,
+	state: SharedBroadcast,
 	// Run once the broadcast ends: on close or the last producer-side handle dropping.
 	// The route owning the broadcast retracts through it. `None` for a standalone broadcast.
 	on_close: kio::Lock<Option<Box<dyn FnOnce() + Send>>>,
@@ -670,7 +731,7 @@ struct Alive {
 }
 
 impl Alive {
-	fn new(state: kio::Shared<BroadcastState>) -> Arc<Self> {
+	fn new(state: SharedBroadcast) -> Arc<Self> {
 		Arc::new(Self {
 			token: kio::Producer::default(),
 			state,
@@ -682,6 +743,8 @@ impl Alive {
 	/// End the broadcast. See [`Producer::close`].
 	fn close(&self) {
 		{
+			// A rejected route can wake a reader that looks up another track inline.
+			let _hold = kio::hold();
 			let mut state = self.state.lock();
 			if std::mem::replace(&mut state.closing, true) {
 				return;
@@ -893,7 +956,7 @@ pub struct Requests {
 	info: Arc<Info>,
 	// Keeps the broadcast alive while a handler exists (mirrors a producer).
 	alive: Arc<Alive>,
-	state: kio::Shared<BroadcastState>,
+	state: SharedBroadcast,
 	// Ingress stats scope, applied to the tracks this handler serves. Empty (no-op)
 	// for an untagged broadcast.
 	stats: stats::Scope,
@@ -904,11 +967,11 @@ pub struct Requests {
 }
 
 /// Counts one live [`Requests`], rejecting the queued requests when the last one drops.
-struct Handler(kio::Shared<BroadcastState>);
+struct Handler(SharedBroadcast);
 
 impl Handler {
-	fn new(state: kio::Shared<BroadcastState>) -> Self {
-		state.lock().requests.add_handler();
+	fn new(state: SharedBroadcast) -> Self {
+		dispatch!(&mut state.lock().requests, |queue| queue.add_handler());
 		Self(state)
 	}
 }
@@ -925,13 +988,12 @@ impl Drop for Handler {
 	fn drop(&mut self) {
 		// Decrement and reject under one lock, so a `track` call that saw a live
 		// handler through the same lock can't slip a request past the rejection.
+		let _hold = kio::hold();
 		let mut state = self.0.lock();
-		if state.requests.remove_handler() {
+		if dispatch!(&mut state.requests, |queue| queue.remove_handler()) {
 			// No handlers left to fulfill pending requests; reject them so consumers
 			// don't block forever on tracks nobody will serve.
-			for request in state.requests.drain_queued() {
-				request.reject(Error::Dropped);
-			}
+			state.requests.reject(Error::Dropped);
 		}
 	}
 }
@@ -940,7 +1002,7 @@ impl Drop for Handler {
 /// its last producer leaves with `Unroutable`, and a track a [`Requests`] handler served is
 /// requested again through it.
 #[derive(Clone)]
-pub(super) struct Home(kio::Shared<BroadcastState>);
+pub(super) struct Home(SharedBroadcast);
 
 impl Home {
 	/// Whether the broadcast closed, taking no new track.
@@ -968,7 +1030,6 @@ impl Home {
 		let mut state = self.0.lock();
 		let weak = request.weak();
 		if state.closing
-			|| state.requests.join(weak.key()).is_some()
 			|| state
 				.tracks
 				.get(weak.key())
@@ -976,12 +1037,18 @@ impl Home {
 		{
 			return Err(request);
 		}
-		state.requests.insert(weak.key().clone(), request)
+		let Backend::Cached(queue) = &mut state.requests else {
+			return Err(request);
+		};
+		if queue.get(weak.key()).is_some() {
+			return Err(request);
+		}
+		queue.insert(weak.key().clone(), request)
 	}
 }
 
 impl Requests {
-	fn new(info: Arc<Info>, alive: Arc<Alive>, state: kio::Shared<BroadcastState>, stats: stats::Scope) -> Self {
+	fn new(info: Arc<Info>, alive: Arc<Alive>, state: SharedBroadcast, stats: stats::Scope) -> Self {
 		Self {
 			info,
 			alive,
@@ -1002,6 +1069,36 @@ impl Requests {
 	/// knows to stop and release its handle.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_requested_track(&mut self, waiter: &kio::Waiter) -> Poll<Result<track::Request, Error>> {
+		let request = ready!(self.poll_pending(
+			waiter,
+			|requests| match requests {
+				Backend::Cached(queue) => Some(queue),
+				Backend::Routed(_) => None,
+			},
+			track::Request::weak
+		))?;
+		Poll::Ready(Ok(request.claim().with_stats(self.stats.clone()).renewable()))
+	}
+
+	/// Take a front's logical track together with the routes its readers already watch.
+	pub(super) fn poll_routed(&mut self, waiter: &kio::Waiter) -> Poll<Result<Routed, Error>> {
+		let (request, routes) = ready!(self.poll_pending(
+			waiter,
+			|requests| match requests {
+				Backend::Routed(queue) => Some(queue),
+				Backend::Cached(_) => None,
+			},
+			|(request, _)| request.weak()
+		))?;
+		Poll::Ready(Ok((request.claim(), routes)))
+	}
+
+	fn poll_pending<T>(
+		&self,
+		waiter: &kio::Waiter,
+		select: fn(&mut TrackRequests) -> Option<&mut Queue<T>>,
+		weak: fn(&T) -> track::TrackWeak,
+	) -> Poll<Result<T, Error>> {
 		// A source that no longer names the identity that minted it takes no new track:
 		// ending it refuses what is queued with `Unroutable`, while the tracks it handed
 		// out run on. Checked outside the broadcast lock, since the selection reads the origin.
@@ -1009,29 +1106,24 @@ impl Requests {
 			self.alive.close();
 		}
 		let mut state = ready!(self.state.poll(waiter, |state| {
-			if state.requests.has_queued() || state.closing {
+			if dispatch!(&state.requests, |queue| queue.has_queued()) || state.closing {
 				Poll::Ready(())
 			} else {
 				Poll::Pending
 			}
 		}));
 
-		if state.closing && !state.requests.has_queued() {
-			return Poll::Ready(Err(Error::Closed));
-		}
-
-		let name = state.requests.pop().expect("predicate guaranteed a request");
-		let pending = state.requests.remove(&name).expect("popped key must be pending");
+		let queue = select(&mut state.requests).ok_or(Error::Closed)?;
+		let name = queue.pop().ok_or(Error::Closed)?;
+		let pending = queue.remove(&name).expect("popped key must be pending");
 		// Cache the served track so concurrent lookups coalesce onto it. If a live track already
 		// holds the name (a publish raced the request), `insert` keeps it rather than shadowing it.
-		let _ = state.cache_track(pending.weak());
+		let _ = state.cache_track(weak(&pending));
 		// Claimed after the lock is released, since claiming wakes the track's subscribers
 		// and an inline executor can re-enter the broadcast from that wake. A close landing
 		// in between rejects the request, as it would one still queued.
 		drop(state);
-		// Attribute the served track to this broadcast's ingress scope (no-op untagged).
-		// Only a track a handler serves is asked for again when its producer drops while read.
-		Poll::Ready(Ok(pending.claim().with_stats(self.stats.clone()).renewable()))
+		Poll::Ready(Ok(pending))
 	}
 
 	/// Create a consumer that can subscribe to tracks in this broadcast.
@@ -1086,12 +1178,12 @@ impl Requests {
 pub struct DatagramRequests {
 	// Keeps the broadcast alive while a handler exists, as `Requests` does.
 	alive: Arc<Alive>,
-	state: kio::Shared<BroadcastState>,
+	state: SharedBroadcast,
 	stats: stats::Scope,
 }
 
 impl DatagramRequests {
-	fn new(alive: Arc<Alive>, state: kio::Shared<BroadcastState>, stats: stats::Scope) -> Self {
+	fn new(alive: Arc<Alive>, state: SharedBroadcast, stats: stats::Scope) -> Self {
 		state.lock().datagram_handlers += 1;
 		Self { alive, state, stats }
 	}
@@ -1170,7 +1262,7 @@ pub struct Consumer {
 	// Broadcast liveness (read-only): watched for close.
 	alive: kio::Consumer<()>,
 	// Track registry plus request queue; a track handle's requests read the registry and enqueue.
-	state: kio::Shared<BroadcastState>,
+	state: SharedBroadcast,
 	// Egress stats scope, set by a tagged `origin::Consumer` at the broadcast
 	// handoff. Inherited by the tracks subscribed through this handle. Empty (no-op)
 	// for an untagged broadcast.
@@ -1402,7 +1494,7 @@ impl Consumer {
 		&self,
 		key: &track::Key,
 		subscription: Option<&track::Subscription>,
-	) -> Result<(kio::Consumer<track::TrackState>, Option<track::Preferences>), Error> {
+	) -> Result<(track::Active, Option<track::Preferences>), Error> {
 		let mut state = loop {
 			let mut state = self.state.lock();
 
@@ -1427,35 +1519,38 @@ impl Consumer {
 			// requested again, rather than handing back a consumer of a dead track.
 		};
 
-		if let Some(pending) = state.requests.join(key) {
-			// Coalesce onto a queued request for the same name. Joining under the lock
-			// wakes no subscription observer: only a handler that popped the request
-			// can watch its subscriptions, and popping moves it to `tracks`.
+		// Only a handler that already took the request can be watching demand, so
+		// joining a queued request under the broadcast lock wakes no observer.
+		if let Some(pending) = state.requests.peek(key) {
 			return Ok(pending.join(subscription));
 		}
 
-		// Allocate the name once and share the same Arc across the request, the
-		// requests map, and the FIFO order. The request inherits the broadcast's
-		// cache pool through its `Arc<Info>`, same as a producer-created track.
-		let request = track::Request::new(self.info.clone(), key.clone()).homed(Home(self.state.clone()));
-		let resolved = request.join(subscription);
-
-		// With no handler alive to serve it, the request is dropped: `NotFound` beats
-		// handing back a consumer that would only resolve `Dropped`.
-		if state.requests.insert(key.clone(), request).is_err() {
-			return Err(Error::Stream(crate::StreamError::NotFound));
+		// The first reader must already watch the front's routes. A cache writer
+		// (and the fill queue and renewal it owns) belongs only to a copy.
+		match &mut state.requests {
+			Backend::Cached(queue) => {
+				let request = track::Request::new(self.info.clone(), key.clone()).homed(Home(self.state.clone()));
+				let resolved = request.peek().join(subscription);
+				queue
+					.insert(key.clone(), request)
+					.map_err(|_| Error::Stream(crate::StreamError::NotFound))?;
+				Ok(resolved)
+			}
+			Backend::Routed(queue) => {
+				let routes = super::resume::Producer::new();
+				let request = track::RouteRequest::new(self.info.clone(), key.clone(), routes.consume());
+				let resolved = request.peek().join(subscription);
+				queue
+					.insert(key.clone(), (request, routes))
+					.map_err(|_| Error::Stream(crate::StreamError::NotFound))?;
+				Ok(resolved)
+			}
 		}
-
-		Ok(resolved)
 	}
 
 	/// Read the track serving `name` now, without joining its demand or requesting it.
 	/// Once the broadcast has ended, `ended` stands in for a track it no longer serves.
-	pub(super) fn peek_track(
-		&self,
-		key: &track::Key,
-		ended: Option<&kio::ConsumerPassive<track::TrackState>>,
-	) -> Option<kio::ConsumerPassive<track::TrackState>> {
+	pub(super) fn peek_track(&self, key: &track::Key, ended: Option<&track::Passive>) -> Option<track::Passive> {
 		let mut state = self.state.lock();
 		BroadcastState::peek(&mut state, key).or_else(|| ended.filter(|_| state.closing).cloned())
 	}
@@ -1509,7 +1604,7 @@ impl Consumer {
 pub(crate) struct WeakConsumer {
 	info: Arc<Info>,
 	alive: kio::ConsumerPassive<()>,
-	state: kio::Shared<BroadcastState>,
+	state: SharedBroadcast,
 }
 
 impl WeakConsumer {
@@ -1550,7 +1645,7 @@ impl super::WeakEntry for WeakConsumer {
 /// [`poll_wanted_changed`](Self::poll_wanted_changed) reports the current value.
 pub struct Demand {
 	alive: kio::ConsumerPassive<()>,
-	state: kio::Shared<BroadcastState>,
+	state: SharedBroadcast,
 	// This handle's inbox in [`BroadcastState::demands`].
 	inbox: u64,
 	// One watcher per track, each counting its track in `wanted` while the track is wanted,
@@ -1568,7 +1663,7 @@ impl Clone for Demand {
 }
 
 impl Demand {
-	fn new(alive: kio::ConsumerPassive<()>, state: kio::Shared<BroadcastState>) -> Self {
+	fn new(alive: kio::ConsumerPassive<()>, state: SharedBroadcast) -> Self {
 		let inbox = {
 			let mut state = state.lock();
 			let open = state

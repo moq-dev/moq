@@ -801,7 +801,7 @@ impl Pool {
 		self.advance(now, false, None);
 		let tracks: Vec<_> = self.inner.tracks.lock().values().filter_map(Weak::upgrade).collect();
 		for track in tracks {
-			if let Some(state) = track.state.upgrade() {
+			if let Some(state) = track.track() {
 				state.read().date_cache_accesses(self.now());
 			}
 		}
@@ -1236,7 +1236,7 @@ impl Edges {
 				writer.shed_own(self);
 				continue;
 			}
-			let Some(state) = track.state.upgrade() else {
+			let Some(state) = track.track() else {
 				continue;
 			};
 			let Ok(mut state) = state.write() else {
@@ -1446,8 +1446,8 @@ pub(super) struct Track {
 	// Rotating position of the expiry scan over the track's eviction order.
 	expiry_cursor: AtomicUsize,
 
-	// The track that pays this account off, holding the groups being charged.
-	state: kio::Weak<TrackState>,
+	// Only a cached copy has groups to reclaim. A front charges its readers directly.
+	state: Option<kio::Weak<TrackState>>,
 
 	// What keys this account in the pool's deadlines, sweep registry, and edge lists.
 	id: Id,
@@ -1673,6 +1673,11 @@ impl Track {
 		next
 	}
 
+	/// A logical track has no groups, edges or expiry work to register with the pool.
+	pub(super) fn routed(pool: Pool) -> Arc<Self> {
+		Self::unregistered(pool, Default::default(), Edges::default())
+	}
+
 	/// A standalone account for tests and benchmarks.
 	#[cfg(any(test, all(feature = "async", feature = "_fuzz")))]
 	pub(super) fn new(
@@ -1691,8 +1696,6 @@ impl Track {
 		if let Some(inner) = &edges.budget {
 			inner.tracks.fetch_add(1, Ordering::Relaxed);
 		}
-		// A capacity can shrink under an idle track, which `Pool::resize` then reaches here.
-		let pool_expires = pool.expiry().is_some() || pool.capacity().is_some();
 		Arc::new(Self {
 			pool,
 			frames,
@@ -1708,9 +1711,9 @@ impl Track {
 			written: AtomicU64::new(0),
 			next_expiry: AtomicU64::new(0),
 			expiry_cursor: AtomicUsize::new(0),
-			state: kio::Weak::new(),
+			state: None,
 			id: Id::default(),
-			swept: pool_expires,
+			swept: false,
 			wakes: Default::default(),
 			largest: Default::default(),
 			declared: AtomicBool::new(false),
@@ -1723,7 +1726,10 @@ impl Track {
 
 	/// Install the back link before the sweep registry can reach the account.
 	pub(super) fn attach(self: &mut Arc<Self>, state: kio::Weak<TrackState>) {
-		Arc::get_mut(self).expect("a new account is unshared").state = state;
+		let track = Arc::get_mut(self).expect("a new account is unshared");
+		track.state = Some(state);
+		// A capacity can shrink under an idle track, which `Pool::resize` then reaches here.
+		track.swept = track.pool.expiry().is_some() || track.pool.capacity().is_some();
 		if self.swept {
 			self.pool.register(self);
 		}
@@ -1765,9 +1771,14 @@ impl Track {
 		&self.frames
 	}
 
+	/// Read retained history even after the last producer closed the track.
+	pub(super) fn read_track<R>(&self, read: impl FnOnce(&TrackState) -> R) -> Option<R> {
+		self.state.as_ref()?.read(read)
+	}
+
 	/// The track holding this account's groups, while it is still open.
 	pub(super) fn track(&self) -> Option<kio::Producer<TrackState>> {
-		self.state.upgrade()
+		self.state.as_ref()?.upgrade()
 	}
 
 	/// How much recent history the track keeps past pressure as a floor behind its live edge,
@@ -1802,7 +1813,7 @@ impl Track {
 	/// Give up the track's floor, its session past its budget. Takes the track lock: call
 	/// with none held.
 	fn release_floor(&self) {
-		if let Some(state) = self.state.upgrade()
+		if let Some(state) = self.track()
 			&& let Ok(mut state) = state.write()
 		{
 			state.release_floor();
@@ -1861,7 +1872,7 @@ impl Track {
 		let Some(excess) = edges.excess() else {
 			return;
 		};
-		let Some(state) = self.state.upgrade() else {
+		let Some(state) = self.track() else {
 			return;
 		};
 		let Ok(mut state) = state.write() else {
@@ -1883,7 +1894,7 @@ impl Track {
 	/// Shed the frames readers took of this track's live edge, which a reclaim unlisted first.
 	fn shed_taken(&self) {
 		std::sync::atomic::fence(Ordering::SeqCst);
-		let Some(state) = self.state.upgrade() else {
+		let Some(state) = self.track() else {
 			return;
 		};
 		let Ok(mut state) = state.write() else {
@@ -2062,10 +2073,23 @@ impl Track {
 		if self.pool.excess().is_none() {
 			return;
 		}
-		if let Some(state) = self.state.upgrade()
-			&& let Ok(mut state) = state.write()
-		{
-			state.charge_debt();
+		if let Some(copy) = &self.state {
+			if let Some(state) = copy.upgrade()
+				&& let Ok(mut state) = state.write()
+			{
+				state.charge_debt();
+			}
+		} else {
+			// A front has no cold groups to evict. Its retained skips settle their own
+			// bill, so pass only current pressure to its readers and carry no remainder.
+			let written = self.take_written();
+			self.pool.reclaim_held();
+			if written > 0
+				&& let Some(accrued) = self.pool.accrue(written)
+			{
+				let mut debt = accrued.min(self.pool.reclaimable());
+				self.owe_readers(&mut debt);
+			}
 		}
 	}
 
@@ -2074,7 +2098,7 @@ impl Track {
 	/// channel no longer grants the lock, and the sweep expires what stale consumers still
 	/// hold. Takes the track lock: call with none held.
 	pub(super) fn reclaim(&self, share: u64) -> u64 {
-		let Some(state) = self.state.upgrade() else {
+		let Some(state) = self.track() else {
 			return 0;
 		};
 		let Ok(mut state) = state.write() else {
@@ -2103,11 +2127,14 @@ impl Track {
 		}
 		// Counts as a producer while it lives, which is why `track::Producer` gates
 		// its teardown on its own clone count rather than the state's.
-		let Some(state) = self.state.upgrade() else {
+		let Some(state) = self.track() else {
 			// An ended track's channel is closed, but a stale consumer can still hold its
 			// groups: the sweep expires them in place, or they would never go.
-			if full && scan_expiry {
-				self.state.read(|state| state.expire_closed(state.expiry_scan_drain()));
+			if full
+				&& scan_expiry
+				&& let Some(state) = &self.state
+			{
+				state.read(|state| state.expire_closed(state.expiry_scan_drain()));
 			}
 			return;
 		};
@@ -2206,7 +2233,7 @@ impl Pin {
 impl Drop for Pin {
 	fn drop(&mut self) {
 		// An ended track takes no write: its groups go with their consumers, pins and all.
-		if let Some(state) = self.track.state.upgrade()
+		if let Some(state) = self.track.track()
 			&& let Ok(mut state) = state.write()
 		{
 			state.unpin(self.id);

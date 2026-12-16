@@ -3305,7 +3305,7 @@ impl Expiry for Switch {
 		self.is_expired(recover, waiter).is_some()
 	}
 
-	fn for_track(&self, _: &track::Consumer) -> Arc<dyn Expiry> {
+	fn for_replacement(&self, _: &crate::model::resume::Replacement) -> Arc<dyn Expiry> {
 		Arc::new(self.clone())
 	}
 
@@ -3576,9 +3576,7 @@ fn a_sparse_replacement_cannot_end_a_batch_cleanly() {
 	let routes = crate::model::resume::Producer::new();
 	let broadcast = Arc::new(crate::broadcast::Info::default());
 	let copy = || track::Producer::new(broadcast.clone(), "video", track::Info::timed());
-	let front = track::Request::new(broadcast.clone(), "video")
-		.routes(routes.consume())
-		.accept(track::Info::timed());
+	let front = track::RouteRequest::new(broadcast.clone(), "video", routes.consume()).accept(track::Info::timed());
 	let old = copy();
 	routes.serve(old.consume());
 	let mut sub = front.consume().subscribe(None).now_or_never().unwrap().unwrap();

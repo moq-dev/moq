@@ -13,7 +13,7 @@ Decided 2026-12-15 (maintainer, `/quest-plan` on core formal proofs):
 
 Implementation guidance:
 
-- Coordinate with [routed-track-typed-backend](/quest/0.22.x/routed-track-typed-backend.md) ([moq-dev/moq#11929](https://github.com/moq-dev/moq/pull/11929)) if it has merged before starting; target the current `cache.rs` implementation directly without adding drift-prone mirrors.
+- Coordinate with [routed-track-typed-backend](https://github.com/moq-dev/moq/pull/11929) if it has merged before starting; target the current `cache.rs` implementation directly without adding drift-prone mirrors.
 - **Verus (`rs/moq-net/verify-verus/`, run by `just rs verify`):**
   - Extract/annotate the pure accounting and debt-accrual arithmetic in `rs/moq-net/src/model/cache.rs` (and `rs/moq-net/src/model/track/state.rs`'s debt cap/payment math) using `#[cfg_attr(verus_keep_ghost, verus_spec(...))]` (no `vstd` in normal builds) and prove:
     1. **Sequential / quiescent charge conservation:** Unsigned pool totals (`used`, `recorded`) never underflow, and in any quiescent state (after all concurrent footprint updates complete) `used`, `pinned`, `pins`, `floating`, `fill_held`, and per-session `live_edges` (`EdgesInner::used`) reconcile to the exact sum of active charges (preserving the intentional `AtomicI64` signedness in `cache.rs:219-237, 1029-1032` where transient footprint flips may dip those signed counters below zero under concurrency).
@@ -31,5 +31,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Separate routed and cached tracks at creation](/quest/0.22.x/routed-track-typed-backend.md) - refactors `cache.rs` alongside routed/cached track separation
+- [Separate routed and cached tracks at creation](https://github.com/moq-dev/moq/pull/11929) - refactors `cache.rs` alongside routed/cached track separation
 - [Prove core implicit invariants and retire Rust TLA+ models](/quest/0.22.0/formal-invariants/README.md) - sibling core formal verification epic

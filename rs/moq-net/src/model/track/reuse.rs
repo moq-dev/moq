@@ -30,7 +30,10 @@ pub(in super::super) struct Check {
 
 impl Recent {
 	pub(in super::super) fn attach(&mut self, track: &TrackWeak) {
-		let state = track.state.read();
+		dispatch!(&track.state, |channel| self.attach_state(track, &channel.read()));
+	}
+
+	fn attach_state<B>(&mut self, track: &TrackWeak, state: &super::State<B>) {
 		state.reuse.get_or_init(|| {
 			let entry = self
 				.0

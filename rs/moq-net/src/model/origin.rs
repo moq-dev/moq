@@ -4866,10 +4866,10 @@ impl Watching {
 /// The logical track the front answers its readers with.
 enum Logical {
 	/// Until the first copy says what it is.
-	Requested(track::Request),
+	Requested(track::RouteRequest),
 	/// Accepted with that copy's info. Nothing writes it: its readers read the serving
 	/// route's copy through `routes`.
-	Accepted(track::Producer),
+	Accepted(track::RouteProducer),
 	/// Finished, aborted, or refused.
 	Ended,
 }
@@ -4880,12 +4880,12 @@ impl Logical {
 		if let Self::Requested(_) = self
 			&& let Self::Requested(request) = std::mem::replace(self, Self::Ended)
 		{
-			*self = Self::Accepted(request.stage(info).commit());
+			*self = Self::Accepted(request.accept(info));
 		}
 	}
 
 	/// The accepted track, whose readers' demand the copy follows.
-	fn accepted(&mut self) -> Option<&mut track::Producer> {
+	fn accepted(&mut self) -> Option<&mut track::RouteProducer> {
 		match self {
 			Self::Accepted(accepted) => Some(accepted),
 			_ => None,
@@ -4929,14 +4929,11 @@ impl TrackIo {
 			Logical::Requested(request) => {
 				self.routes.end(result.clone());
 				let err = result.err().unwrap_or(Error::Stream(crate::StreamError::NotFound));
-				match retry {
-					Some(retry) => request.refuse(err, retry),
-					None => request.reject(err),
-				}
+				request.refuse(err, retry);
 			}
 			Logical::Accepted(accepted) => {
-				let _ = match &result {
-					Ok(()) => accepted.finish().map(drop),
+				match &result {
+					Ok(()) => accepted.finish(),
 					// A failed track refuses newcomers too, so they ask afresh.
 					Err(err) => accepted.abort(err.clone()),
 				};
@@ -5045,7 +5042,7 @@ struct InFlight {
 fn follow_demand(
 	held: &mut Option<super::resume::Held>,
 	copy: Option<&track::Consumer>,
-	accepted: Option<&mut track::Producer>,
+	accepted: Option<&mut track::RouteProducer>,
 	weak: &track::TrackWeak,
 	routes: &super::resume::Producer,
 	waiter: &kio::Waiter,
@@ -5079,7 +5076,7 @@ impl InFlight {
 		match self.logical {
 			Logical::Requested(request) => request.reject(Error::Stream(crate::StreamError::Cancel)),
 			Logical::Accepted(accepted) => {
-				let _ = accepted.abort(Error::Stream(crate::StreamError::Cancel));
+				accepted.abort(Error::Stream(crate::StreamError::Cancel));
 			}
 			Logical::Ended => {}
 		}
@@ -5122,7 +5119,7 @@ impl Drop for FrontServeRun {
 	fn drop(&mut self) {
 		let close = |logical: &mut Logical| {
 			if let Logical::Accepted(accepted) = std::mem::replace(logical, Logical::Ended) {
-				let _ = accepted.abort(Error::Closed);
+				accepted.abort(Error::Closed);
 			}
 		};
 		match &mut self.state {
@@ -5230,7 +5227,7 @@ fn pick<'a>(
 /// What [`FrontServe::poll_step`] returns: one thing that happened.
 enum FrontStep {
 	/// Boxed, as it dwarfs every other step.
-	Assigned(Box<track::Request>),
+	Assigned(Box<(track::RouteRequest, super::resume::Producer)>),
 	Resolved(Result<broadcast::Consumer, Error>),
 	SourceClosed(u64),
 	Info(track::Key, u64, Result<track::Info, Error>),
@@ -5626,7 +5623,7 @@ impl FrontServe {
 
 	/// Wait for the next thing to happen, the one place the front parks.
 	fn poll_step(&mut self, waiter: &kio::Waiter) -> Poll<FrontStep> {
-		if let Poll::Ready(Ok(request)) = self.dynamic.poll_requested_track(waiter) {
+		if let Poll::Ready(Ok(request)) = self.dynamic.poll_routed(waiter) {
 			return Poll::Ready(FrontStep::Assigned(Box::new(request)));
 		}
 		if let Some(upstream) = &self.upstream
@@ -6219,21 +6216,17 @@ impl kio::Task for FrontServe {
 
 			let event = match step {
 				FrontStep::Assigned(request) => {
-					let request = *request;
-					let name = track::Key {
-						name: request.name().into(),
-						meta: request.meta(),
-					};
+					let (request, routes) = *request;
+					let name = request.key().clone();
 					let track_ready = crate::util::QueueWake::new(name.clone(), self.ready.clone());
 					track_ready.wake_by_ref();
-					let routes = super::resume::Producer::new();
 					self.tracks.insert(
 						name.clone(),
 						TrackIo {
 							ready: track_ready,
 							park: Default::default(),
 							weak: request.weak(),
-							logical: Logical::Requested(request.routes(routes.consume())),
+							logical: Logical::Requested(request),
 							routes,
 							query: None,
 							staged: None,
@@ -10382,7 +10375,7 @@ impl Consumer {
 		// request. The watcher materializes the path from the best covering
 		// route, resolves the channel, and switches the front between routes for
 		// as long as one serves.
-		let broadcast = broadcast::Producer::new(broadcast::Info {
+		let broadcast = broadcast::Producer::front(broadcast::Info {
 			pool: self.pool.clone(),
 			cache_duration: self.cache_duration,
 			path: absolute.clone(),
@@ -10391,9 +10384,6 @@ impl Consumer {
 			frames: Default::default(),
 			edges: Default::default(),
 		});
-		// Each route's source decides which copy a metadata reader gets; the front keeps
-		// the two apart either way.
-		broadcast.serve_meta();
 		let request = kio::Producer::new(PendingFront::Selected(Incarnation(best, epoch)));
 		let consumer = request.consume();
 		// The front starts held by this request; see [`Front::new`].

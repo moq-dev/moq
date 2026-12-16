@@ -5053,7 +5053,7 @@ pub(super) trait Expiry: Send + Sync + std::panic::UnwindSafe + std::panic::RefU
 	-> bool;
 
 	/// Keep the reader's budget and cap while following a replacement track's edge.
-	fn for_track(&self, track: &track::Consumer) -> Arc<dyn Expiry>;
+	fn for_replacement(&self, replacement: &super::resume::Replacement) -> Arc<dyn Expiry>;
 
 	/// What the reader asks a fill with, such as the flight it boards.
 	fn asking(&self) -> super::track::Asking;
@@ -5180,6 +5180,11 @@ pub(crate) struct ObjectEdge {
 }
 
 impl Consumer {
+	/// The cache that delivered this cursor, even if a front has switched again since.
+	pub(super) fn source(&self) -> &Arc<cache::Track> {
+		&self.cursor.cache
+	}
+
 	/// The final frame count once the group has settled (finished or released), or `None`
 	/// while frames may still arrive.
 	#[cfg(feature = "async")]
@@ -5650,7 +5655,7 @@ impl Consumer {
 			// is parked on the old copy.
 			Idle::disarm(&mut self.idle);
 			recover.adopt(&replacement);
-			self.expiry = self.expiry.as_ref().map(|expiry| expiry.for_track(&replacement.copy));
+			self.expiry = self.expiry.as_ref().map(|expiry| expiry.for_replacement(&replacement));
 			self.cursor = replacement.group.cursor;
 			self.cursor.index = index;
 			self.cursor.at(index);

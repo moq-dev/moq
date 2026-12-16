@@ -548,7 +548,7 @@ fn unread_window_leaves_room_for_a_fitting_fill() {
 	};
 	assert!(fill.next_run().is_some_and(|run| run.contains(&9)));
 	write_group(&producer, 9);
-	assert!(producer.state.read().cache_state().fill_holds.holds(9));
+	assert!(producer.state.read().data.fill_holds.holds(9));
 	let size = pool.held();
 	assert!(size > 0);
 	pool.resize(pool.used());

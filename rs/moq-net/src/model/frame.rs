@@ -1674,17 +1674,18 @@ impl Consumer {
 			};
 			let (route, frame, index) = match replacement {
 				Some((mut replacement, index)) => {
-					// A cached group can precede this frame's header. Keep the old generation
-					// until the replacement frame is actually available.
-					if let Some(expiry) = &mut self.expiry {
-						expiry.policy = expiry.policy.for_track(&replacement.copy);
-					}
 					// A stored compressed frame continues from the replacement's stored form,
 					// where the byte offset means the same thing. A flight never carries one.
 					if self.inflated.is_some() {
 						replacement.group = replacement.group.compressed();
 					}
-					match replacement.group.poll_next_frame(waiter) {
+					// A nested fetch can change caches while reading the header. The resulting
+					// cache also judges a pending header, but only a frame advances the generation.
+					let next = replacement.group.poll_next_frame(waiter);
+					if let Some(expiry) = &mut self.expiry {
+						expiry.policy = expiry.policy.for_replacement(&replacement);
+					}
+					match next {
 						Poll::Ready(Ok(Some(frame))) => (Some(replacement), frame, index),
 						Poll::Ready(Ok(None)) => return Poll::Ready(Err(Error::WrongSize)),
 						Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),

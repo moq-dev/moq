@@ -6,14 +6,8 @@
 diff --git a/rs/moq-net/src/model/track/consumer.rs b/rs/moq-net/src/model/track/consumer.rs
 --- a/rs/moq-net/src/model/track/consumer.rs
 +++ b/rs/moq-net/src/model/track/consumer.rs
-@@ -1595,8 +1595,8 @@
- 					.with_meter(self.stats.meter())
- 					.with_expiry(expiry.clone())
- 			};
--			if let Some(group) = &self.hit {
--				return Poll::Ready(Ok(resolve((**group).clone())));
-+			if self.hit.is_some() {
-+				return Poll::Pending;
- 			}
- 
- 			// Track side: the cached group, the abort error, past-final, or a route that
+@@ -1596,2 +1596,2 @@ impl CachedFetch {
+-		if let Some(group) = &self.hit {
+-			return Poll::Ready(Ok(resolve((**group).clone())));
++		if self.hit.is_some() {
++			return Poll::Pending;
