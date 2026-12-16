@@ -47,6 +47,11 @@ const KEYFRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30)
 /// minimum report interval, which a sender keeping it reports within.
 const REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Observe sustained progress across multiple frames before releasing a possible replay.
+const SETTLE_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
+/// Allow arrival jitter in either direction during live playback.
+const SETTLE_JITTER: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// The most frames a session holds while it waits for its sender reports: past it, the session is
 /// placed at once, so a camera's frame rate never sizes what the wait keeps.
 const MAX_HELD: usize = 1024;
@@ -187,17 +192,15 @@ impl Client {
 	/// Publishes the session's H.264 and H.265 video and AAC audio, starting on a keyframe.
 	/// Audio the stack cannot play is skipped with a warning.
 	///
-	/// Each frame lands on the catalog's clock at its capture: where the camera's RTCP sender report
-	/// for its stream says it was taken, or, for a stream without a usable report, no later than
-	/// any of its frames arrived. The session waits up to 5 s after its first frame (RFC 3550's
-	/// minimum report interval: a camera reporting less often is placed on its arrivals) for every
-	/// stream's report to agree with its arrivals, holding the catalog and each stream's frames
-	/// since its latest keyframe meanwhile. It stops waiting sooner once it holds 1024 frames or
-	/// 32 MiB, or when the session ends or its timeline jumps. Streams are placed apart, since a camera's `rtptime` need not
-	/// align them, so a stream without a report trails its capture by the camera's encoding and
-	/// the network. A clock fixed before the session (a shared catalog, or
-	/// [`Config::with_clock`](moq_mux::catalog::Config::with_clock)) is shifted onto, so several
-	/// sessions sharing a catalog line up by wall time.
+	/// Compatible RTCP sender reports preserve relative capture times even with a common
+	/// camera clock error. Other streams are placed independently. RTP-Info is ignored
+	/// until [Retina exposes PLAY origins](https://github.com/scottlamb/retina/issues/175).
+	///
+	/// The session holds the catalog and frames for up to 5 s after the first frame to
+	/// let live arrivals bound a replay. It releases early when every stream has a usable
+	/// report and its arrival bound settles over 250 ms of playback, at 1024 frames or
+	/// 32 MiB, on session end, or on a timestamp jump. Frames before a fixed catalog
+	/// clock's zero are dropped and video starts at the next keyframe.
 	///
 	/// By default pulls one session. With [`Config::on_demand`], waits for the initial catalog
 	/// renditions, then tears down the session whenever no media track is wanted. Demand for
@@ -598,17 +601,25 @@ struct Stream {
 	clock: StreamClock,
 }
 
+/// Evidence for placing an RTP clock before publishing its first frame.
+#[derive(Clone, Copy)]
+struct Arrivals {
+	/// Latest possible origin in Unix microseconds across all frames, including replay.
+	bound: i128,
+	highest_pts: i64,
+	window_pts_us: i128,
+	window_at: kio::clock::Instant,
+	live: bool,
+}
+
 /// Where one stream's RTP time zero is on the wall clock, in Unix microseconds.
-///
-/// Each stream counts from its own first packet, so each is placed on its own.
 #[derive(Clone, Copy)]
 enum StreamClock {
 	/// Not placed yet.
 	Unplaced {
 		/// Where the camera's latest sender report puts it.
 		report: Option<i128>,
-		/// The latest it can be: no frame was captured after it arrived. `None` before a frame.
-		bound: Option<i128>,
+		arrivals: Option<Arrivals>,
 	},
 	/// Placed, for good: moving it would step the stream's timestamps.
 	Placed(i128),
@@ -626,7 +637,7 @@ impl Stream {
 			fresh: true,
 			clock: StreamClock::Unplaced {
 				report: None,
-				bound: None,
+				arrivals: None,
 			},
 		}
 	}
@@ -651,29 +662,38 @@ impl Stream {
 	}
 
 	/// Note a frame `elapsed` units of `rate` Hz in, which arrived at `arrival`.
-	fn arrived(&mut self, elapsed: i64, rate: u32, arrival: i128) {
-		if let StreamClock::Unplaced { bound, .. } = &mut self.clock {
-			let zero = arrival - micros(elapsed, rate);
-			*bound = Some(bound.map_or(zero, |bound| bound.min(zero)));
+	fn arrived(&mut self, elapsed: i64, rate: u32, arrival: i128, received: kio::clock::Instant) {
+		let StreamClock::Unplaced { arrivals, .. } = &mut self.clock else {
+			return;
+		};
+		let pts = micros(elapsed, rate);
+		let zero = arrival - pts;
+		// Wall time bounds placement. Only monotonic time can measure playback pace.
+		let bound = arrivals.map_or(zero, |a| a.bound.min(zero));
+		if let Some(a) = arrivals {
+			a.bound = bound;
+			// B-frames arrive after their future reference. Only advancing PTS measures pace.
+			if elapsed <= a.highest_pts {
+				return;
+			}
+			a.highest_pts = elapsed;
+			// Aggregated AAC frames share a packet arrival. Only the first measures pace.
+			if matches!(self.track, Track::Aac { .. }) && self.last.is_some_and(|(_, at)| at == received) {
+				return;
+			}
+			let duration = received.saturating_duration_since(a.window_at);
+			if (pts - a.window_pts_us).abs_diff(duration.as_micros() as i128) <= SETTLE_JITTER.as_micros() {
+				a.live = duration >= SETTLE_WINDOW;
+				return;
+			}
 		}
-	}
-
-	/// Whether the stream's sender report settles its placement, or it no longer needs one.
-	///
-	/// A later frame only lowers the bound, so a report capturing frames too long before they
-	/// arrived may still agree with the arrivals once live frames follow a replayed burst. A report
-	/// that never agrees, from a camera clock set wrong, settles nothing either: the stream waits out
-	/// the report interval as without one, since a replay drains for a while and holds the bound
-	/// late until it is over.
-	fn reported(&self) -> bool {
-		match self.clock {
-			StreamClock::Placed(_) => true,
-			StreamClock::Unplaced { report: None, .. } => false,
-			StreamClock::Unplaced {
-				report: Some(report),
-				bound,
-			} => bound.is_none_or(|bound| usable(report, bound)),
-		}
+		*arrivals = Some(Arrivals {
+			bound,
+			highest_pts: elapsed,
+			window_pts_us: pts,
+			window_at: received,
+			live: false,
+		});
 	}
 
 	/// Place the stream at its sender report, or at its arrivals when it has none or the report is
@@ -681,7 +701,7 @@ impl Stream {
 	fn place(&mut self, stream_id: usize) -> Option<i128> {
 		let (report, bound) = match self.clock {
 			StreamClock::Placed(zero) => return Some(zero),
-			StreamClock::Unplaced { report, bound } => (report, bound?),
+			StreamClock::Unplaced { report, arrivals } => (report, arrivals?.bound),
 		};
 		let zero = match report {
 			Some(report) => {
@@ -731,6 +751,7 @@ struct Ingest {
 	max_forward: std::time::Duration,
 	/// Every stream's timestamp base, so the session shifts onto the catalog's clock by one offset.
 	timebase: moq_mux::catalog::Timebase,
+	catalog: moq_mux::catalog::Producer,
 	/// Whether the session is placed on the catalog's clock yet.
 	timing: Timing,
 }
@@ -744,7 +765,11 @@ enum Timing {
 	/// Placed: the timebase's zero is `reference`, in Unix microseconds, [`LEAD`] before the
 	/// earliest stream zero, so each stream's timestamps are its own moved by its zero's distance
 	/// from it. Placed `at` that instant, which a stream's wait for its first keyframe counts from.
-	Placed { reference: i128, at: kio::clock::Instant },
+	Placed {
+		reference: i128,
+		catalog_zero: Option<i128>,
+		at: kio::clock::Instant,
+	},
 }
 
 struct Waiting {
@@ -821,8 +846,7 @@ const NTP_UNIX: i128 = 2_208_988_800;
 
 /// An NTP timestamp (Q32.32 seconds since 1900) in Unix microseconds.
 ///
-/// NTP seconds wrap in 2036; a value below 2^31 is read as the next era (RFC 4330 §3), so a camera
-/// clock never set (zero) reads as 2036, far from any arrival.
+/// NTP seconds wrap in 2036. Values below 2^31 belong to the next era (RFC 4330 §3).
 fn ntp_unix_micros(ntp: u64) -> i128 {
 	let mut secs = i128::from(ntp >> 32);
 	if secs < 1 << 31 {
@@ -849,7 +873,11 @@ fn sender_report(rtcp: &retina::rtcp::ReceivedCompoundPacket) -> Option<(usize, 
 	let Some(Ok(Some(report))) = rtcp.pkts().next().map(|pkt| pkt.as_sender_report()) else {
 		return None;
 	};
-	let zero = ntp_unix_micros(report.ntp_timestamp().0) - micros(at.elapsed(), at.clock_rate().get());
+	let ntp = report.ntp_timestamp().0;
+	if ntp == 0 {
+		return None;
+	}
+	let zero = ntp_unix_micros(ntp) - micros(at.elapsed(), at.clock_rate().get());
 	Some((rtcp.stream_id(), zero))
 }
 
@@ -922,6 +950,7 @@ impl Ingest {
 			started: false,
 			max_forward: client.max_forward,
 			timebase: catalog.timebase(),
+			catalog: catalog.clone(),
 			timing: Timing::waiting(catalog, client.report_wait),
 		};
 		for source in tracks {
@@ -1013,13 +1042,13 @@ impl Ingest {
 						self.expire(true)?;
 						return Ok(Some(Jump));
 					}
-					stream.last = Some((elapsed, received));
 					if matches!(stream.clock, StreamClock::Unplaced { .. }) {
 						let now = kio::clock::now();
 						let arrival = unix_micros(kio::clock::wall())
 							- now.saturating_duration_since(received).as_micros() as i128;
-						stream.arrived(elapsed, rate, arrival);
+						stream.arrived(elapsed, rate, arrival, received);
 					}
+					stream.last = Some((elapsed, received));
 				}
 			}
 		}
@@ -1037,8 +1066,8 @@ impl Ingest {
 		self.expire(false)
 	}
 
-	/// Whether a session still waiting can be placed: once it holds a frame, and every stream
-	/// reported, the wait is over, the hold is full, or the session is `ending`.
+	/// Even a plausible report may be a fast camera replaying old frames. Wait for
+	/// every stream to advance at live pace before trusting its arrival bound.
 	fn ready(&self, ending: bool) -> bool {
 		let Timing::Waiting(waiting) = &self.timing else {
 			return false;
@@ -1050,7 +1079,44 @@ impl Ingest {
 			|| waiting.held.len() >= MAX_HELD
 			|| waiting.bytes >= MAX_HELD_BYTES
 			|| kio::clock::now() >= since.saturating_add(waiting.wait)
-			|| self.streams.iter().flatten().all(Stream::reported)
+			|| self.streams.iter().flatten().all(|s| {
+				matches!(s.clock,
+					StreamClock::Unplaced { report: Some(report), arrivals: Some(Arrivals { bound, live: true, .. }) } if usable(report, bound)
+				)
+			})
+	}
+
+	/// Retain the camera's relative offsets even if its wall clock is wrong. The
+	/// smallest arrival minus capture across the group bounds one common correction.
+	fn align(&mut self) {
+		let mapping = |s: &Stream| match s.clock {
+			StreamClock::Unplaced {
+				report: Some(origin),
+				arrivals: Some(a),
+			} => Some((origin, a.bound - origin)),
+			_ => None,
+		};
+		let mut latencies = self
+			.streams
+			.iter()
+			.flatten()
+			.filter_map(mapping)
+			.map(|(_, latency)| latency);
+		let mut reports = latencies.clone();
+		let Some(first) = reports.next() else { return };
+		let Some(rest) = reports.min() else { return };
+		let bound = first.min(rest);
+		// A common wall-clock error preserves relative times. Incompatible
+		// latencies mean the reports cannot describe the same sender clock.
+		if latencies.any(|latency| latency - bound > MAX_CAPTURE_LATENCY.as_micros() as i128) {
+			return;
+		}
+		let shift = if usable(0, bound) { bound.min(0) } else { bound };
+		for stream in self.streams.iter_mut().flatten() {
+			if let Some((origin, _)) = mapping(stream) {
+				stream.clock = StreamClock::Placed(origin + shift);
+			}
+		}
 	}
 
 	/// Place a session still waiting once its report wait is over, or once it ends, and publish
@@ -1059,7 +1125,7 @@ impl Ingest {
 		if !self.ready(ending) {
 			return Ok(None);
 		}
-		// Every stream holding a frame is placed. The earliest of their zeros is the timebase's.
+		self.align();
 		let reference = self
 			.streams
 			.iter_mut()
@@ -1071,19 +1137,23 @@ impl Ingest {
 
 		// A host whose wall clock is unset has no wall to place on: the timebase then anchors on the
 		// first frame's arrival, as any importer's does.
-		if kio::clock::wall() >= moq_net::clock::EPOCH {
+		let catalog_zero = if kio::clock::wall() >= moq_net::clock::EPOCH {
 			let wall = u64::try_from(reference)
 				.ok()
 				.and_then(|micros| kio::clock::Wall::UNIX_EPOCH.checked_add(std::time::Duration::from_micros(micros)))
 				.ok_or_else(|| Error::Rtsp(format!("the session starts before 1970, at {reference} µs")))?;
 			self.timebase.place(moq_net::Timestamp::ZERO, wall)?;
-		}
+			Some(unix_micros(self.catalog.clock().wall_clock(moq_net::Timestamp::ZERO)?))
+		} else {
+			None
+		};
 
 		// The session is placed: the catalog may go out.
 		let Timing::Waiting(waiting) = std::mem::replace(
 			&mut self.timing,
 			Timing::Placed {
 				reference,
+				catalog_zero,
 				at: kio::clock::now(),
 			},
 		) else {
@@ -1122,13 +1192,20 @@ impl Ingest {
 			),
 			_ => return Ok(None),
 		};
-		let Timing::Placed { reference, .. } = self.timing else {
+		let Timing::Placed {
+			reference,
+			catalog_zero,
+			..
+		} = self.timing
+		else {
 			unreachable!("frames publish once the session is placed");
 		};
 		let Some(stream) = self.streams.get_mut(stream_id).and_then(Option::as_mut) else {
 			return Ok(None);
 		};
 
+		// Even a picture before catalog zero may update the next keyframe's parameters.
+		stream.fresh |= changed;
 		let elapsed = timestamp.elapsed();
 		let rate = timestamp.clock_rate().get();
 		// A stream whose first frame came after the session was placed is placed on that frame.
@@ -1139,6 +1216,13 @@ impl Ingest {
 			// before PLAY: the timebase has no time for it, so drop it.
 			return Ok(None);
 		};
+		// A fixed catalog can start after this session's zero. Test the signed shift
+		// in whole ticks before asking Timebase to represent it as an unsigned timestamp.
+		if let Some(origin) = catalog_zero
+			&& i128::from(units) + ((reference - origin) * i128::from(rate)).div_euclid(1_000_000) < 0
+		{
+			return Ok(None);
+		}
 		let pts = moq_net::Timestamp::from_scale(units, u64::from(rate)).map_err(moq_mux::Error::from)?;
 		let pts = self.timebase.shift(pts)?;
 		if let Some(after) = stream.resume.as_ref().and_then(|resume| resume.after)
@@ -1152,8 +1236,6 @@ impl Ingest {
 
 		match &mut stream.track {
 			Track::Video(video) => {
-				// Before any drop, so the next clean keyframe still gets retina's new parameters.
-				stream.fresh |= changed;
 				if stream.opened.is_some_and(|opened| elapsed < opened) {
 					return Ok(None);
 				}

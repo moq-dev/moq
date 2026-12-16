@@ -46,17 +46,23 @@ loop {
 }
 ```
 
-Each frame lands on the catalog's clock at its capture, so `sync.clock` gives
-its wall time: where the camera's RTCP sender report for its stream says it was
-taken, or, for a stream without a usable report, no later than any of its
-frames arrived, which trails the capture by the camera's encoding and the
-network. A session waits up to 5 s after its first frame (RFC 3550's minimum
-report interval; a camera reporting less often is placed on its arrivals) for
-every stream's report to agree with its arrivals, holding the catalog and each
-stream's frames since its latest keyframe meanwhile. It stops waiting sooner
-once it holds 1024 frames or 32 MiB, or when the session ends or its timeline
-jumps. Each stream is placed
-on its own, since a camera's `rtptime` need not align them.
+Compatible RTCP sender reports preserve the capture offset between audio and
+video. If the camera clock is wrong, the earliest arrival relative to capture
+bounds a common correction. Streams with missing or incompatible reports are
+timed independently. The client ignores RTP-Info until
+[Retina exposes each stream's PLAY origin](https://github.com/scottlamb/retina/issues/175).
+
+The client holds the catalog and frames for up to 5 s after the first frame.
+Live arrivals can reveal a fast camera clock hidden by replayed video. The
+wait ends early when every stream has a usable report and its media clock
+keeps pace with arrivals for at least 250 ms. If media time advances more
+than 50 ms faster or slower than arrivals over that window, the stream
+starts a new window. Only frames that advance presentation time count
+toward pacing. All frames still bound the capture time.
+
+The wait also ends at 1024 frames or 32 MiB, on session end, or on a timestamp
+jump. Frames before the catalog clock's zero are dropped and video starts at
+the next keyframe.
 
 A clock fixed before the session, by a shared catalog or
 `Config::with_clock`, is shifted onto. Two sessions, such as a camera's SD and

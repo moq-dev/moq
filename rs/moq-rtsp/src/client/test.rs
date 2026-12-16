@@ -728,7 +728,7 @@ async fn a_lossy_first_keyframe_is_dropped() {
 async fn a_lossy_keyframe_keeps_the_held_group() {
 	kio::clock::host_time(); // real RTSP sockets, and the report wait is real time
 	let server = Server::bind(vec![Media::H264 { sprop: true }]).await;
-	let (broadcast, catalog, pull) = pull(client(server.url()).waiting(10 * WAIT));
+	let (broadcast, catalog, pull) = pull(client(server.url()).waiting(Duration::from_millis(200)));
 
 	let mut session = within("PLAY", server.accept(0)).await;
 	let captured = wall_now();
@@ -757,7 +757,7 @@ async fn a_lossy_keyframe_keeps_the_held_group() {
 async fn a_gradual_refresh_keeps_the_held_idr() {
 	kio::clock::host_time(); // real RTSP sockets, and the report wait is real time
 	let server = Server::bind(vec![Media::H264 { sprop: true }]).await;
-	let (broadcast, catalog, pull) = pull(client(server.url()).waiting(10 * WAIT));
+	let (broadcast, catalog, pull) = pull(client(server.url()).waiting(Duration::from_millis(200)));
 
 	let mut session = within("PLAY", server.accept(0)).await;
 	let captured = wall_now();
@@ -870,7 +870,7 @@ async fn the_catalog_clock_times_a_frame_at_its_arrival() {
 async fn a_sender_report_times_the_session_at_capture() {
 	kio::clock::host_time(); // real RTSP sockets, and the report wait is real time
 	let server = Server::bind(vec![Media::H265]).await;
-	let client = client(server.url()).waiting(WAIT);
+	let client = client(server.url()).waiting(Duration::from_millis(200));
 	let (broadcast, catalog, pull) = pull(client);
 
 	let mut session = within("PLAY", server.accept(1000)).await;
@@ -1076,7 +1076,7 @@ async fn a_session_ending_during_its_report_wait_publishes_what_it_held() {
 async fn a_held_keyframe_keeps_its_parameter_sets() {
 	kio::clock::host_time(); // real RTSP sockets, and the report wait is real time
 	let server = Server::bind(vec![Media::H264 { sprop: true }]).await;
-	let client = client(server.url()).waiting(10 * WAIT);
+	let client = client(server.url()).waiting(Duration::from_millis(200));
 	let (broadcast, catalog, pull) = pull(client);
 
 	let mut session = within("PLAY", server.accept(0)).await;
@@ -1139,7 +1139,7 @@ async fn an_audio_only_session_is_timed_on_its_first_frame() {
 async fn a_camera_clock_slightly_ahead_is_timed_at_arrival() {
 	kio::clock::host_time(); // real RTSP sockets, and the report wait is real time
 	let server = Server::bind(vec![Media::H265]).await;
-	let client = client(server.url()).waiting(10 * WAIT);
+	let client = client(server.url()).waiting(Duration::from_millis(200));
 	let (broadcast, catalog, pull) = pull(client);
 
 	let mut session = within("PLAY", server.accept(0)).await;
@@ -1219,8 +1219,8 @@ async fn two_sessions_sharing_a_catalog_each_land_at_capture() {
 		tokio::spawn(async move { client.pull(&broadcast, &catalog).await })
 	};
 	let pulls = [
-		spawn(client(first.url()).waiting(10 * WAIT)),
-		spawn(client(second.url()).waiting(10 * WAIT)),
+		spawn(client(first.url()).waiting(Duration::from_millis(200))),
+		spawn(client(second.url()).waiting(Duration::from_millis(200))),
 	];
 
 	let mut a = within("PLAY", first.accept(0)).await;
@@ -1299,7 +1299,7 @@ async fn frames_replayed_from_before_rtptime_publish() {
 	kio::clock::host_time(); // real RTSP sockets, and the report wait is real time
 	// retina reads `rtptime` only when playing several streams.
 	let server = Server::bind(vec![Media::H264 { sprop: true }, Media::Aac]).await;
-	let (broadcast, catalog, pull) = pull(client(server.url()).waiting(10 * WAIT));
+	let (broadcast, catalog, pull) = pull(client(server.url()).waiting(Duration::from_millis(200)));
 
 	// The live start, 1.05 s after the keyframe the server replays first.
 	let live = 10 * 90_000;
@@ -1334,7 +1334,7 @@ async fn frames_replayed_from_before_rtptime_publish() {
 async fn a_report_during_a_replay_waits_for_the_live_frames() {
 	kio::clock::host_time(); // real RTSP sockets, and the report wait is real time
 	let server = Server::bind(vec![Media::H265]).await;
-	let (broadcast, catalog, pull) = pull(client(server.url()).waiting(10 * WAIT));
+	let (broadcast, catalog, pull) = pull(client(server.url()).waiting(Duration::from_millis(200)));
 
 	let mut session = within("PLAY", server.accept(0)).await;
 	// The replayed keyframe was captured 8 s ago, and the live frame is now.
@@ -1388,34 +1388,39 @@ async fn a_replay_with_a_wrong_camera_clock_publishes_nothing_in_the_future() {
 	}
 }
 
+mod replay_clock;
+
+fn test_stream() -> Stream {
+	let (broadcast, catalog) = broadcast();
+	let track = broadcast.unique_track(".aac", catalog.track_info(hang::catalog::PRIORITY.audio));
+	let config = aac::config(fake::AAC_CONFIG).unwrap();
+	Stream::new(
+		Track::Aac {
+			import: Box::new(aac::Import::new(track, catalog.reserve(), config).unwrap()),
+			join: moq_mux::container::Join::default(),
+		},
+		None,
+	)
+}
+
 /// The same replay, on exact arrivals: a report too far off to time the stream settles nothing,
 /// so the replay alone can't place it, and the live frame's arrival puts the replayed keyframe
 /// exactly as far before it as their timestamps are apart.
 #[test]
 fn a_replay_with_a_wrong_camera_clock_is_placed_on_its_live_frames() {
 	let _clock = kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
-	let (broadcast, catalog) = broadcast();
-	let track = broadcast.unique_track(".aac", catalog.track_info(hang::catalog::PRIORITY.audio));
-	let config = aac::config(fake::AAC_CONFIG).unwrap();
-	let mut stream = Stream::new(
-		Track::Aac {
-			import: Box::new(aac::Import::new(track, catalog.reserve(), config).unwrap()),
-			join: moq_mux::container::Join::default(),
-		},
-		None,
-	);
+	let mut stream = test_stream();
+	let at = kio::clock::Instant::ZERO;
 	let rate = 90_000;
 	let start: i128 = 1_800_000_000_000_000;
 	// The replayed keyframe and the next frame, 40 ms later, arrive together.
-	stream.arrived(0, rate, start);
-	stream.arrived(3_600, rate, start + 1_000);
+	stream.arrived(0, rate, start, at);
+	stream.arrived(3_600, rate, start + 1_000, at.saturating_add(Duration::from_millis(1)));
 	// A camera clock 15 min ahead.
 	stream.report(start + 900_000_000);
-	assert!(!stream.reported(), "a report far from the replay settles nothing");
 
 	// The first live frame, captured 300 ms after the replayed keyframe, arrives 5 ms later.
-	stream.arrived(27_000, rate, start + 5_000);
-	assert!(!stream.reported(), "nor from the live frames");
+	stream.arrived(27_000, rate, start + 5_000, at.saturating_add(Duration::from_millis(5)));
 	assert_eq!(stream.place(0), Some(start + 5_000 - 300_000));
 }
 
@@ -1425,7 +1430,7 @@ fn a_replay_with_a_wrong_camera_clock_is_placed_on_its_live_frames() {
 async fn streams_starting_apart_are_placed_apart() {
 	kio::clock::host_time(); // real RTSP sockets, and the report wait is real time
 	let server = Server::bind(vec![Media::H265, Media::Aac]).await;
-	let (broadcast, catalog, pull) = pull(client(server.url()).waiting(10 * WAIT));
+	let (broadcast, catalog, pull) = pull(client(server.url()).waiting(Duration::from_millis(200)));
 
 	let mut session = within("PLAY", server.accept(0)).await;
 	let captured = wall_now() - 1_200_000;
@@ -1506,6 +1511,7 @@ async fn a_wait_expires_at_its_deadline() {
 		started: false,
 		max_forward: MAX_FORWARD,
 		timebase: catalog.timebase(),
+		catalog: catalog.clone(),
 		timing: Timing::Waiting(Box::new(Waiting {
 			gate: catalog.reserve(),
 			wait: REPORT_INTERVAL,
