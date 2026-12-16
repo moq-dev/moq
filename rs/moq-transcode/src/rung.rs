@@ -3,14 +3,11 @@
 //! Nothing is encoded until someone asks, via the two demand paths moq-net
 //! exposes on the output track:
 //!
-//! - Any demand (`used`), including a fetch, starts a live loop that subscribes
-//!   to the source track (mirroring the aggregate subscription) and transcodes
-//!   group for group until demand and any idle linger end. The group open at
-//!   that point is finished first, so a later reader of that sequence gets the
-//!   whole group. Retirement and shutdown cancel a lingering session immediately.
-//!   For audio and budgeted video only a
-//!   subscriber reaching the live edge counts, so a fetch never holds a session
-//!   its own encode then waits behind.
+//! - A subscription reaching the live edge starts the shared source decode
+//!   and a live encoder for this rung. Once the last such subscriber leaves,
+//!   the encoder rides out any linger and finishes the open group so later
+//!   readers get the whole group. Retirement and shutdown cancel linger.
+//!   Queries, fetches and past-only subscriptions never keep this loop live.
 //! - A fetch of a specific group (`requested_fill`) fetches that same group
 //!   from the source and transcodes just that group with a fresh encoder. A
 //!   reader's time start fetches the source group containing that time, which
@@ -281,14 +278,14 @@ pub(crate) fn serve<M: Media>(
 	let claims = dynamic.clone();
 	// In the source's timescale, so each output group has its source group's key.
 	let info = hang::container::track_info(M::PRIORITY).with_timescale(rung.scale);
-	let mut producer = request.accept(info);
+	let producer = request.accept(info);
 	async move {
 		let (finished, mut finishing) = tokio::sync::watch::channel(false);
 
 		let live = async {
 			// Released as the live path ends, so it holds admission open no longer than that.
 			let claims = claims;
-			let result = live(&rung, &mut producer, &claims).await;
+			let result = live(&rung, &producer, &claims).await;
 			let _ = finished.send(true);
 			result
 		};
@@ -316,7 +313,7 @@ pub(crate) fn serve<M: Media>(
 	}
 }
 
-/// Wait until some subscriber wants the track, or none does, returning at once if
+/// Wait until the track has demand, or none, returning at once if
 /// that already holds. A fresh clone reports the current value first, so a
 /// change seen through [`moq_net::track::Demand::wanted`] instead is never missed.
 pub(crate) async fn until_wanted(demand: &moq_net::track::Demand, wanted: bool) -> moq_net::Result<()> {
@@ -325,58 +322,22 @@ pub(crate) async fn until_wanted(demand: &moq_net::track::Demand, wanted: bool) 
 	Ok(())
 }
 
-/// Who keeps the live path running: any demand on the track, or under a session budget
-/// only a subscriber that reaches the live edge. A fetch is demand too, and so is a
-/// subscription over past groups only, which a lite-07 relay sends for a run of fills: a
-/// live encode either started would hold the serving session its fills then wait behind.
-struct Want {
-	demand: moq_net::track::Demand,
-	/// The track, watched for subscribers that reach the live edge, when a budget is set.
-	subscribers: Option<moq_net::track::Producer>,
-}
-
-impl Want {
-	fn new<M: Media>(rung: &Rung<M>, producer: &moq_net::track::Producer) -> Self {
-		Self {
-			demand: producer.demand(),
-			subscribers: rung
-				.media
-				.sessions()
-				.is_none_or(crate::Sessions::is_set)
-				.then(|| producer.clone()),
-		}
+/// Wait for a subscription reaching the live edge to appear or disappear.
+/// The edge only advances, so it cannot turn history into live demand. The
+/// live loop rechecks demand on each new group for ranges the edge passes.
+async fn until_live(track: &moq_net::track::Producer, wanted: bool, edge: Option<u64>) -> moq_net::Result<()> {
+	// Read through the change cursor alone so no change after a read is missed.
+	// The accepted track's cursor is untouched, so its clone starts at no subscriber.
+	let mut cursor = track.clone();
+	let mut subscription = None;
+	let noop = kio::Waiter::noop();
+	while let std::task::Poll::Ready(changed) = cursor.poll_subscription_changed(&noop) {
+		subscription = changed?;
 	}
-
-	/// Whether the live path is wanted now, with `edge` the newest source group it has seen.
-	fn now(&self, edge: Option<u64>) -> bool {
-		match &self.subscribers {
-			Some(track) => track.subscription().is_some_and(|sub| reaches_live(&sub, edge)),
-			None => self.demand.wanted(),
-		}
+	while subscription.as_ref().is_some_and(|sub| reaches_live(sub, edge)) != wanted {
+		subscription = cursor.subscription_changed().await?;
 	}
-
-	/// Wait until the live path is wanted, or not, returning at once if that already holds.
-	///
-	/// Under a budget it wakes on subscription changes, not on the edge moving. The edge only
-	/// grows, which never makes a subscription reach it, and the live loop checks [`Self::now`]
-	/// on every item for one the edge has passed.
-	async fn until(&self, wanted: bool, edge: Option<u64>) -> moq_net::Result<()> {
-		let Some(track) = &self.subscribers else {
-			return until_wanted(&self.demand, wanted).await;
-		};
-		// Read through the change cursor alone, so a change after any read is reported. A clone
-		// copies it, and nothing polls the accepted track's, so it starts at no subscriber.
-		let mut cursor = track.clone();
-		let mut subscription = None;
-		let noop = kio::Waiter::noop();
-		while let std::task::Poll::Ready(changed) = cursor.poll_subscription_changed(&noop) {
-			subscription = changed?;
-		}
-		while subscription.as_ref().is_some_and(|sub| reaches_live(sub, edge)) != wanted {
-			subscription = cursor.subscription_changed().await?;
-		}
-		Ok(())
-	}
+	Ok(())
 }
 
 /// Whether `subscription` reaches the live edge, the newest source group `edge`: some range is
@@ -446,10 +407,10 @@ impl Phase {
 /// produced a group above the one this path reaches.
 async fn live<M: Media>(
 	rung: &Rung<M>,
-	producer: &mut moq_net::track::Producer,
+	producer: &moq_net::track::Producer,
 	claims: &moq_net::track::Requests,
 ) -> Result<Ended, Error> {
-	let want = Want::new(rung, producer);
+	let live_wanted = |edge| producer.subscription().is_some_and(|sub| reaches_live(&sub, edge));
 	// The newest source group this rung has seen start, which a subscription has to reach.
 	let mut edge = None;
 	let mut retire = rung.retire.clone();
@@ -457,7 +418,7 @@ async fn live<M: Media>(
 
 	loop {
 		tokio::select! {
-			wanted = want.until(true, edge) => if wanted.is_err() {
+			wanted = until_live(producer, true, edge) => if wanted.is_err() {
 				// The output track closed; nothing more to serve.
 				return Ok(Ended::Unfinished);
 			},
@@ -472,7 +433,7 @@ async fn live<M: Media>(
 		// a closing broadcast gives up the wait.
 		let session = tokio::select! {
 			session = async { match rung.media.sessions() { Some(budget) => budget.serve().await, None => None } } => session,
-			unused = want.until(false, edge) => {
+			unused = until_live(producer, false, edge) => {
 				if unused.is_err() {
 					return Ok(Ended::Unfinished);
 				}
@@ -508,7 +469,7 @@ async fn live<M: Media>(
 				// A queued group must not get ahead of a ready expiry. Give a
 				// returning viewer first chance to keep the existing session.
 				biased;
-				changed = want.until(!active, edge), if !retiring => {
+				changed = until_live(producer, !active, edge), if !retiring => {
 					if changed.is_err() {
 						break 'session Some(Ended::Unfinished);
 					}
@@ -543,7 +504,7 @@ async fn live<M: Media>(
 			// though no subscription changed.
 			if let Item::Group(sequence) = &item {
 				edge = edge.max(Some(*sequence));
-				phase.update(want.now(edge), rung.linger);
+				phase.update(live_wanted(edge), rung.linger);
 				if phase.stopping() {
 					break 'session phase.at_boundary();
 				}
@@ -560,7 +521,7 @@ async fn live<M: Media>(
 			// A video cut may have awaited its encoder while the last viewer
 			// left. Before the first frame there is still nothing to finish.
 			if opening || live.current.is_none() {
-				phase.update(want.now(edge), rung.linger);
+				phase.update(live_wanted(edge), rung.linger);
 				if phase.stopping() {
 					break 'session phase.at_boundary();
 				}

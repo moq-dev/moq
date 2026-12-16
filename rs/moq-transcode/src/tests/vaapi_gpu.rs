@@ -26,13 +26,7 @@ async fn vaapi_fetch_keeps_the_buffered_tail() {
 	let source = source_broadcast(1, 5);
 	let output = moq_net::broadcast::Info::default().produce();
 	let consumer = output.consume();
-	// With a session budget, only a subscription can start live encoding.
-	// A fetch alone must exercise the fetched group's own decoder drain.
-	let config = Config {
-		sessions: Sessions::new(std::num::NonZeroUsize::MIN),
-		..config()
-	};
-	let transcoder = Transcoder::new(source.broadcast.consume(), output, config).unwrap();
+	let transcoder = Transcoder::new(source.broadcast.consume(), output, config()).unwrap();
 	let track = consumer.track("video/120p").unwrap();
 	tokio::select! {
 		biased;

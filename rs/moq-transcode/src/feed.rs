@@ -210,6 +210,12 @@ impl<S: Source> Feed<S> {
 		}
 	}
 
+	/// Observe attachment synchronously, before the spawned decoder task gets to run.
+	#[cfg(test)]
+	pub(crate) fn has_listeners(&self) -> bool {
+		self.inner.state.lock().unwrap().listeners != 0
+	}
+
 	/// Attach to the live feed, starting the shared decode session if idle.
 	/// A listener attached mid-group sees frames without their [`Item::Group`];
 	/// wait for the next boundary before producing.

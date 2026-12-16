@@ -183,7 +183,7 @@ impl Sessions {
 	}
 
 	/// Whether a budget is set.
-	pub(crate) fn is_set(&self) -> bool {
+	fn is_set(&self) -> bool {
 		self.0.is_some()
 	}
 
