@@ -822,6 +822,7 @@ pub(crate) struct Link {
 
 /// Removes a session from its handle once nothing holds its [`Link`].
 struct Detach {
+	bindings: crate::origin::Bindings,
 	state: kio::Shared<State>,
 	id: u64,
 	/// Route tokens, indexed only while at least one naming request holds them. Kept out of
@@ -983,12 +984,17 @@ impl Link {
 		Ok(Self {
 			handle: handle.clone(),
 			attached: std::sync::Arc::new(Detach {
+				bindings: Default::default(),
 				state: handle.state.clone(),
 				id,
 				request_tokens: Default::default(),
 				session_tokens: Default::default(),
 			}),
 		})
+	}
+
+	pub(crate) fn bindings(&self) -> &crate::origin::Bindings {
+		&self.attached.bindings
 	}
 
 	/// The handle this session is built on.
@@ -2980,7 +2986,10 @@ enum Part {
 	Direct,
 	// The peer granted us publication at the requested path. Its own read
 	// permission must cover the source selected for this particular request.
-	Unlisted(crate::Path),
+	Unlisted {
+		source: crate::Path,
+		_binding: std::sync::Arc<crate::origin::Binding>,
+	},
 	/// The peer's grant and the scope both.
 	Both,
 	/// The peer's grant, and the scope once the announce that stood in for it closes.
@@ -3013,15 +3022,18 @@ impl Gate {
 		}
 	}
 
-	pub(crate) fn select(&mut self, source: crate::Path) {
+	pub(crate) fn select(&mut self, source: crate::Path, binding: std::sync::Arc<crate::origin::Binding>) {
 		self.within_limit = self.handle.within_limit(self.direction, source.as_str());
-		self.part = Part::Unlisted(source);
+		self.part = Part::Unlisted {
+			source,
+			_binding: binding,
+		};
 		self.epoch = 0;
 	}
 
 	fn limit_path(&self) -> &str {
 		match &self.part {
-			Part::Unlisted(source) => source.as_str(),
+			Part::Unlisted { source, .. } => source.as_str(),
 			_ => self.path.as_str(),
 		}
 	}
@@ -3117,7 +3129,7 @@ impl Gate {
 		let path = self.path.as_str();
 		(matches!(self.part, Part::Direct) || self.handle.within_grant(self.direction, path))
 			&& match &self.part {
-				Part::Both | Part::Direct | Part::Unlisted(_) => match &self.token {
+				Part::Both | Part::Direct | Part::Unlisted { .. } => match &self.token {
 					Some(token) => {
 						let token = token.held();
 						match self.direction {

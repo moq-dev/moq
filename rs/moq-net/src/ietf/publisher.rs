@@ -1167,6 +1167,14 @@ enum SubscribeServe {
 		request: SubscribeRequest,
 		state: SubscribeState,
 	},
+	/// Deliver a buffered REQUEST_ERROR without holding the selection or join.
+	Refuse(super::request_stream::Reject),
+	/// A withdrawn request keeps its stream credit until verification stops.
+	Release {
+		publisher: Publisher,
+		credit: kio::Producer<()>,
+		_stream: Stream<Transport, Version>,
+	},
 	/// Ending the subscription with PUBLISH_DONE, which closes the request.
 	PublishDone {
 		publisher: Publisher,
@@ -1214,14 +1222,18 @@ struct Finished {
 /// Where a step of an open SUBSCRIBE leaves it.
 enum Next {
 	Step(SubscribeState),
+	End(SubscribeEnd),
+}
+
+enum SubscribeEnd {
+	Refuse,
+	Release,
 	PublishDone(Finished),
 }
 
 enum SubscribeState {
 	/// Not polled yet: the request's checks run on its first poll.
 	Start,
-	/// Refused: delivering the REQUEST_ERROR already buffered.
-	Refuse(super::request_stream::Deliver),
 	/// Verifying the request's AUTHORIZATION TOKEN, a session token whose grant joins the
 	/// scope, holding the subscription's slot with the credit.
 	Verify {
@@ -1232,8 +1244,6 @@ enum SubscribeState {
 		slot: crate::auth::Hold,
 		verified: Option<Result<crate::auth::Grant, crate::auth::Refusal>>,
 	},
-	/// Withdrawn before an answer: waiting for its verifications to let go of the credit.
-	Release,
 	/// Admitted, serving under its authority.
 	Serve {
 		serving: Box<Serving>,
@@ -1248,13 +1258,43 @@ impl SubscribeServe {
 		loop {
 			*self = match std::mem::replace(self, SubscribeServe::Done) {
 				SubscribeServe::Open { mut request, mut state } => match request.poll(waiter, &mut state) {
-					Poll::Ready(Ok(Some(finished))) => request.publish_done(finished),
-					Poll::Ready(res) => return Poll::Ready(res.map(drop)),
+					Poll::Ready(Ok(SubscribeEnd::PublishDone(finished))) => request.publish_done(finished),
+					Poll::Ready(Ok(SubscribeEnd::Refuse)) => {
+						SubscribeServe::Refuse(super::request_stream::Reject::buffered(request.stream, Ok(())))
+					}
+					Poll::Ready(Ok(SubscribeEnd::Release)) => SubscribeServe::Release {
+						publisher: request.publisher,
+						credit: request.credit,
+						_stream: request.stream,
+					},
+					Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
 					Poll::Pending => {
 						*self = SubscribeServe::Open { request, state };
 						return Poll::Pending;
 					}
 				},
+				SubscribeServe::Refuse(mut reject) => {
+					let res = reject.poll(waiter);
+					if res.is_pending() {
+						*self = SubscribeServe::Refuse(reject);
+					}
+					return res;
+				}
+				SubscribeServe::Release {
+					publisher,
+					credit,
+					_stream,
+				} => {
+					if publisher.poll_released(waiter, &credit).is_pending() {
+						*self = SubscribeServe::Release {
+							publisher,
+							credit,
+							_stream,
+						};
+						return Poll::Pending;
+					}
+					return Poll::Ready(Ok(()));
+				}
 				SubscribeServe::PublishDone {
 					publisher,
 					credit,
@@ -1277,15 +1317,11 @@ impl SubscribeServe {
 }
 
 impl SubscribeRequest {
-	/// Ready with how the subscription ends: `Some` with PUBLISH_DONE, `None` once it ended
-	/// without one.
-	fn poll(&mut self, waiter: &kio::Waiter, state: &mut SubscribeState) -> Poll<Result<Option<Finished>, Error>> {
+	/// Stop holding the admission as soon as only stream teardown remains.
+	fn poll(&mut self, waiter: &kio::Waiter, state: &mut SubscribeState) -> Poll<Result<SubscribeEnd, Error>> {
 		loop {
 			let next = match state {
-				SubscribeState::Start => Next::Step(self.start()?),
-				SubscribeState::Refuse(deliver) => {
-					return deliver.poll(waiter, &mut self.stream.writer).map_ok(|()| None);
-				}
+				SubscribeState::Start => self.start()?,
 				SubscribeState::Verify { verdict, .. } => {
 					let fin_cancels = super::request_stream::fin_cancels(self.publisher.version);
 					// The subscriber cancelling or the session closing withdraws the token.
@@ -1295,14 +1331,13 @@ impl SubscribeRequest {
 						waiter,
 						|waiter| verdict.poll_grant(waiter)
 					));
-					let SubscribeState::Verify { verdict, slot } = std::mem::replace(state, SubscribeState::Release)
+					let SubscribeState::Verify { verdict, slot } = std::mem::replace(state, SubscribeState::Done)
 					else {
 						unreachable!("matched above");
 					};
 					drop(verdict);
 					let Some(verified) = verified else {
-						drop(slot);
-						continue;
+						return Poll::Ready(Ok(SubscribeEnd::Release));
 					};
 					Next::Step(SubscribeState::Select {
 						slot,
@@ -1316,11 +1351,13 @@ impl SubscribeRequest {
 						waiter,
 						|waiter| self.gate.poll_select(waiter),
 					));
-					let SubscribeState::Select { slot, verified } = std::mem::replace(state, SubscribeState::Release)
+					let SubscribeState::Select { slot, verified } = std::mem::replace(state, SubscribeState::Done)
 					else {
 						unreachable!()
 					};
-					let Some(selected) = selected else { continue };
+					let Some(selected) = selected else {
+						return Poll::Ready(Ok(SubscribeEnd::Release));
+					};
 					let allowed = selected
 						.map_err(crate::auth::Refusal::from)
 						.and_then(|()| match verified {
@@ -1328,14 +1365,10 @@ impl SubscribeRequest {
 							None if self.gate.auth.allows() => Ok(()),
 							None => Err(Error::Stream(StreamError::Unauthorized).into()),
 						});
-					Next::Step(match allowed {
-						Ok(()) => self.admitted(slot),
+					match allowed {
+						Ok(()) => Next::Step(self.admitted(slot)),
 						Err(refusal) => self.refuse(&refusal.error, &refusal.reason, None)?,
-					})
-				}
-				SubscribeState::Release => {
-					ready!(self.publisher.poll_released(waiter, &self.credit));
-					return Poll::Ready(Ok(None));
+					}
 				}
 				SubscribeState::Serve { serving, .. } => {
 					// Polled first, so the request never acts on authority that already ended.
@@ -1354,7 +1387,7 @@ impl SubscribeRequest {
 			};
 			match next {
 				Next::Step(next) => *state = next,
-				Next::PublishDone(finished) => return Poll::Ready(Ok(Some(finished))),
+				Next::End(end) => return Poll::Ready(Ok(end)),
 			}
 		}
 	}
@@ -1378,12 +1411,12 @@ impl SubscribeRequest {
 
 impl SubscribeRequest {
 	/// Check the request before admitting it, refusing what it cannot have.
-	fn start(&mut self) -> Result<SubscribeState, Error> {
+	fn start(&mut self) -> Result<Next, Error> {
 		let publisher = &self.publisher;
 		let msg = &self.msg;
 		if let Some(error) = super::namespace::refusal(&msg.track_namespace, publisher.version) {
 			self.stream.writer.buffer_message(ietf::RequestError::ID, &error)?;
-			return Ok(SubscribeState::Refuse(super::request_stream::Deliver::new()));
+			return Ok(Next::End(SubscribeEnd::Refuse));
 		}
 		// Logged beside the root rather than joined, so a namespace too long under it is
 		// refused by the lookup, on this request alone.
@@ -1424,16 +1457,16 @@ impl SubscribeRequest {
 					retry_interval: 0,
 				},
 			)?;
-			return Ok(SubscribeState::Refuse(super::request_stream::Deliver::new()));
+			return Ok(Next::End(SubscribeEnd::Refuse));
 		}
 		let slot: crate::auth::Hold = Arc::new((publisher.subscriptions.hold(), self.credit.consume()));
 		// Every subscription is gated so it ends once what the peer granted us stops covering
 		// it, or the scope does.
 		Ok(
 			match token.and_then(|token| gate.present(token, Some(slot.clone()), self.gate.pending())) {
-				Some(verdict) => SubscribeState::Verify { verdict, slot },
-				None if self.gate.pending() => SubscribeState::Select { slot, verified: None },
-				None if gate.allows() => self.admitted(slot),
+				Some(verdict) => Next::Step(SubscribeState::Verify { verdict, slot }),
+				None if self.gate.pending() => Next::Step(SubscribeState::Select { slot, verified: None }),
+				None if gate.allows() => Next::Step(self.admitted(slot)),
 				None => self.refuse(&Error::Stream(StreamError::Unauthorized), "not granted", None)?,
 			},
 		)
@@ -1454,10 +1487,10 @@ impl SubscribeRequest {
 
 	/// Refuse the request with `err`, delivering its REQUEST_ERROR next, as
 	/// [`subscribe_refusal`] words it.
-	fn refuse(&mut self, err: &Error, reason: &str, retry: Option<Duration>) -> Result<SubscribeState, Error> {
+	fn refuse(&mut self, err: &Error, reason: &str, retry: Option<Duration>) -> Result<Next, Error> {
 		let error = subscribe_refusal(err, reason, self.publisher.version, retry);
-		let deliver = self.publisher.reject_subscribe(&mut self.stream.writer, &error)?;
-		Ok(SubscribeState::Refuse(deliver))
+		self.stream.writer.buffer_message(ietf::RequestError::ID, &error)?;
+		Ok(Next::End(SubscribeEnd::Refuse))
 	}
 
 	/// Ready once the subscription's authority ends: the gate on what the peer granted us and
@@ -1494,20 +1527,20 @@ impl SubscribeRequest {
 		};
 
 		Ok(match subscribed {
-			Ok(Ok(Subscribed::Served(served, streams))) => Next::PublishDone(Finished { served, streams, kept }),
-			Ok(Ok(Subscribed::Refused(reason, err, retry))) => {
-				Next::Step(self.refuse(track_failure(&err), &reason, retry)?)
+			Ok(Ok(Subscribed::Served(served, streams))) => {
+				Next::End(SubscribeEnd::PublishDone(Finished { served, streams, kept }))
 			}
+			Ok(Ok(Subscribed::Refused(reason, err, retry))) => self.refuse(track_failure(&err), &reason, retry)?,
 			// Nobody is left to answer.
-			Ok(Ok(Subscribed::Withdrawn)) => Next::Step(SubscribeState::Release),
+			Ok(Ok(Subscribed::Withdrawn)) => Next::End(SubscribeEnd::Release),
 			Ok(Err(err)) => return Err(err),
 			Err(refusal) => match &self.acked {
-				Some(opened) => Next::PublishDone(Finished {
+				Some(opened) => Next::End(SubscribeEnd::PublishDone(Finished {
 					served: Served::Track(Err(refusal.error)),
 					streams: opened.load(Ordering::Relaxed),
 					kept,
-				}),
-				None => Next::Step(self.refuse(&refusal.error, &refusal.reason, None)?),
+				})),
+				None => self.refuse(&refusal.error, &refusal.reason, None)?,
 			},
 		})
 	}
@@ -3353,20 +3386,6 @@ impl Publisher {
 		writer.buffer_message(ietf::RequestOk::ID, &ietf::RequestOk { largest, active: None })
 	}
 
-	/// Refuse a SUBSCRIBE, returning the delivery that ends its request stream.
-	///
-	/// Delivering the error is the other half of the job: [`Writer`] resets on drop, and a
-	/// reset discards data the peer has not acknowledged, so ending without its
-	/// acknowledgement leaves the subscriber waiting on a request we already refused.
-	fn reject_subscribe(
-		&self,
-		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
-		error: &ietf::RequestError<'_>,
-	) -> Result<super::request_stream::Deliver, Error> {
-		writer.buffer_message(ietf::RequestError::ID, error)?;
-		Ok(super::request_stream::Deliver::new())
-	}
-
 	/// Buffer a subscribe error on the bidi stream writer.
 	fn buffer_subscribe_error(
 		&self,
@@ -4625,7 +4644,6 @@ enum FetchServe {
 	/// without the finish the answer is discarded before the peer ever reads it, exactly as
 	/// it would be for a refusal.
 	Close {
-		_admitted: Admitted,
 		_track: track::Consumer,
 		answered: Answered,
 	},
@@ -4651,9 +4669,9 @@ enum FetchEnd {
 	/// Nothing more to say on it.
 	Done,
 	/// Reset it with the error: no REQUEST_ERROR can follow FETCH_OK.
-	Abort(Admitted, Error),
+	Abort(Error),
 	/// Finish it, the response written from the track it read.
-	Answered(Admitted, track::Consumer),
+	Answered(track::Consumer),
 }
 
 #[allow(
@@ -4748,13 +4766,12 @@ impl FetchServe {
 			*self = match std::mem::replace(self, FetchServe::Done) {
 				FetchServe::Open(mut open) => match open.poll(waiter) {
 					Poll::Ready(Ok(FetchEnd::Done)) => return Poll::Ready(Ok(())),
-					Poll::Ready(Ok(FetchEnd::Abort(_admitted, err))) => {
+					Poll::Ready(Ok(FetchEnd::Abort(err))) => {
 						open.stream.writer.abort(&err);
 						return Poll::Ready(Err(err));
 					}
-					Poll::Ready(Ok(FetchEnd::Answered(admitted, track))) => match Answered::new(open.stream) {
+					Poll::Ready(Ok(FetchEnd::Answered(track))) => match Answered::new(open.stream) {
 						Some(answered) => FetchServe::Close {
-							_admitted: admitted,
 							_track: track,
 							answered,
 						},
@@ -4766,18 +4783,10 @@ impl FetchServe {
 						return Poll::Pending;
 					}
 				},
-				FetchServe::Close {
-					_admitted,
-					_track,
-					mut answered,
-				} => {
+				FetchServe::Close { _track, mut answered } => {
 					// The peer dropping the stream first is a normal end.
 					if answered.closing.poll(waiter).is_pending() {
-						*self = FetchServe::Close {
-							_admitted,
-							_track,
-							answered,
-						};
+						*self = FetchServe::Close { _track, answered };
 						return Poll::Pending;
 					}
 					return Poll::Ready(Ok(()));
@@ -4796,7 +4805,7 @@ impl FetchOpen {
 		Ok(())
 	}
 
-	/// Refuse the FETCH with `err`. See [`Publisher::reject_subscribe`] for why the close is
+	/// Refuse the FETCH with `err`. See [`super::request_stream::Deliver`] for why the close is
 	/// not optional.
 	fn reject(&mut self, err: &Error, reason: &str) -> Result<(), Error> {
 		let kind = request::Kind::Fetch;
@@ -5300,7 +5309,7 @@ impl FetchOpen {
 						unreachable!("answering");
 					};
 					if let Err(err) = res {
-						return Poll::Ready(Ok(FetchEnd::Abort(admitted, err)));
+						return Poll::Ready(Ok(FetchEnd::Abort(err)));
 					}
 					// FETCH_OK is out and the response owns its group. A resume may
 					// already have saved a different head under this request ID.
@@ -5337,17 +5346,15 @@ impl FetchOpen {
 						}
 						ready!(respond.poll(waiter))
 					};
-					let FetchState::Respond { admitted, track, .. } =
-						std::mem::replace(&mut self.state, FetchState::Done)
-					else {
+					let FetchState::Respond { track, .. } = std::mem::replace(&mut self.state, FetchState::Done) else {
 						unreachable!("responding");
 					};
 					return Poll::Ready(Ok(match res {
 						// The fetch stream, if open, reset as it dropped with the response. Once
 						// FETCH_OK is out, no REQUEST_ERROR can follow it, so the reset is the
 						// whole refusal.
-						Err(err) => FetchEnd::Abort(admitted, err),
-						Ok(()) => FetchEnd::Answered(admitted, track),
+						Err(err) => FetchEnd::Abort(err),
+						Ok(()) => FetchEnd::Answered(track),
 					}));
 				}
 				FetchState::Reject(deliver) => {
@@ -5443,7 +5450,8 @@ impl FetchRespond {
 enum TrackStatusServe {
 	/// Answering on the request stream.
 	Open(TrackStatusOpen),
-	/// The answer is all this stream carries. See [`Publisher::reject_subscribe`] for why the
+	Reject(super::request_stream::Reject),
+	/// The answer is all this stream carries. See [`super::request_stream::Deliver`] for why the
 	/// close is not optional.
 	Close {
 		answered: Answered,
@@ -5465,6 +5473,8 @@ struct TrackStatusOpen {
 
 /// How a [`TrackStatusOpen`] leaves its request stream.
 enum TrackStatusEnd {
+	/// Deliver the buffered refusal.
+	Reject,
 	/// Nothing more to say on it.
 	Done,
 	/// Reset it with the error.
@@ -5497,7 +5507,6 @@ enum TrackStatusState {
 		properties: Option<ietf::Properties>,
 		track: track::Consumer,
 	},
-	Reject(super::request_stream::Deliver),
 	/// Between two steps.
 	Done,
 }
@@ -5524,6 +5533,9 @@ impl TrackStatusServe {
 		loop {
 			*self = match std::mem::replace(self, TrackStatusServe::Done) {
 				TrackStatusServe::Open(mut open) => match open.poll(waiter) {
+					Poll::Ready(Ok(TrackStatusEnd::Reject)) => {
+						TrackStatusServe::Reject(super::request_stream::Reject::buffered(open.stream, Ok(())))
+					}
 					Poll::Ready(Ok(TrackStatusEnd::Done)) => return Poll::Ready(Ok(())),
 					Poll::Ready(Ok(TrackStatusEnd::Abort(err))) => {
 						open.stream.writer.abort(&err);
@@ -5542,6 +5554,13 @@ impl TrackStatusServe {
 						return Poll::Pending;
 					}
 				},
+				TrackStatusServe::Reject(mut reject) => {
+					let res = reject.poll(waiter);
+					if res.is_pending() {
+						*self = TrackStatusServe::Reject(reject);
+					}
+					return res;
+				}
 				TrackStatusServe::Close { mut answered, _track } => {
 					if answered.closing.poll(waiter).is_pending() {
 						*self = TrackStatusServe::Close { answered, _track };
@@ -5557,11 +5576,10 @@ impl TrackStatusServe {
 
 impl TrackStatusOpen {
 	/// Refuse the TRACK_STATUS with `err`, delivered on the following polls.
-	fn reject(&mut self, err: &Error) -> Result<(), Error> {
+	fn reject(&mut self, err: &Error) -> Poll<Result<TrackStatusEnd, Error>> {
 		let (kind, reason) = (request::Kind::TrackStatus, err.to_string());
 		super::request_stream::buffer_error(&mut self.stream.writer, kind, err, &reason, self.publisher.version)?;
-		self.state = TrackStatusState::Reject(super::request_stream::Deliver::new());
-		Ok(())
+		Poll::Ready(Ok(TrackStatusEnd::Reject))
 	}
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<TrackStatusEnd, Error>> {
@@ -5574,8 +5592,7 @@ impl TrackStatusOpen {
 				TrackStatusState::Start(token) => {
 					if let Some(error) = super::namespace::refusal(&self.namespace, self.publisher.version) {
 						stream.writer.buffer_message(ietf::RequestError::ID, &error)?;
-						self.state = TrackStatusState::Reject(super::request_stream::Deliver::new());
-						continue;
+						return Poll::Ready(Ok(TrackStatusEnd::Reject));
 					}
 					let admit = Admit::new(&self.publisher, &self.gate, token.take(), fin_cancels);
 					self.state = TrackStatusState::Admit(admit);
@@ -5585,35 +5602,30 @@ impl TrackStatusOpen {
 						Ok(true) => {}
 						Ok(false) => return Poll::Ready(Ok(TrackStatusEnd::Done)),
 						Err(refusal) => {
-							self.reject(&refusal.error)?;
-							continue;
+							return self.reject(&refusal.error);
 						}
 					}
 					if !self.gate.auth.allows() {
-						self.reject(&Error::Stream(StreamError::Unauthorized))?;
-						continue;
+						return self.reject(&Error::Stream(StreamError::Unauthorized));
 					}
 					let resolve = Resolve::new(self.publisher.session.clone(), self.namespace.clone(), fin_cancels);
 					self.state = TrackStatusState::Resolve(resolve);
 				}
 				TrackStatusState::Resolve(resolve) => {
 					if let Some(err) = ready!(poll_gate_refusal(&mut self.gate.auth, waiter)) {
-						self.reject(&err)?;
-						continue;
+						return self.reject(&err);
 					}
 					let broadcast = match ready!(resolve.poll(waiter, &self.publisher, stream, self.gate.selected())) {
 						Ok(Some(broadcast)) => broadcast,
 						Ok(None) => return Poll::Ready(Ok(TrackStatusEnd::Done)),
 						Err(err) => {
-							self.reject(track_failure(&err))?;
-							continue;
+							return self.reject(track_failure(&err));
 						}
 					};
 					let track = match broadcast.track(&self.track_name) {
 						Ok(track) => track,
 						Err(err) => {
-							self.reject(track_failure(&err))?;
-							continue;
+							return self.reject(track_failure(&err));
 						}
 					};
 					self.state = TrackStatusState::Info {
@@ -5633,8 +5645,7 @@ impl TrackStatusOpen {
 						return Poll::Ready(Ok(TrackStatusEnd::Done));
 					}
 					if self.gate.auth.poll_denied(waiter).is_ready() {
-						self.reject(&Error::Stream(StreamError::Unauthorized))?;
-						continue;
+						return self.reject(&Error::Stream(StreamError::Unauthorized));
 					}
 					let info = ready!(query.poll_ok(waiter));
 					let TrackStatusState::Info { track, .. } =
@@ -5661,7 +5672,7 @@ impl TrackStatusOpen {
 								track,
 							}
 						}
-						Err(err) => self.reject(track_failure(&err))?,
+						Err(err) => return self.reject(track_failure(&err)),
 					}
 				}
 				TrackStatusState::Respond { properties, track } => {
@@ -5690,12 +5701,6 @@ impl TrackStatusOpen {
 					};
 					return Poll::Ready(Ok(TrackStatusEnd::Answered(track)));
 				}
-				TrackStatusState::Reject(deliver) => {
-					let res = ready!(deliver.poll(waiter, &mut stream.writer));
-					self.state = TrackStatusState::Done;
-					return Poll::Ready(res.map(|()| TrackStatusEnd::Done));
-				}
-
 				TrackStatusState::Done => panic!("polled after it finished"),
 			}
 		}

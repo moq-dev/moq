@@ -11855,16 +11855,102 @@ async fn unlisted_selections_keep_their_identity_source_and_bill() {
 	assert_eq!(session.track(&alias, "video").unwrap().egress.subscriptions, 1);
 	assert!(session.track(&source, "video").is_none());
 	*current.lock().unwrap() = Unlisted::new(source, &second);
-	let mut fresh = consumer.request_gate(&auth, &path, None);
+	let mut same = consumer.request_gate(&auth, &path, None);
+	assert!(matches!(same.poll_select(waiter), Poll::Ready(Ok(()))));
+	assert_eq!(same.selected().unwrap().info().identity, held.info().identity);
+	let another = crate::auth::Link::new(true);
+	another.handle().authorize(&grant);
+	let mut fresh = consumer.request_gate(&another, &path, None);
 	assert!(matches!(fresh.poll_select(waiter), Poll::Ready(Ok(()))));
 	assert_ne!(fresh.selected().unwrap().info().identity, held.info().identity);
 	assert_eq!(held.info().identity.as_ref(), Some(original.identity()));
-	let mut stale = consumer.request_gate(&auth, &path, Some(original.identity()));
+	let mut stale = consumer.request_gate(&another, &path, Some(original.identity()));
 	assert!(matches!(stale.poll_select(waiter), Poll::Ready(Err(_))));
+	auth.handle().authorize(&crate::auth::Grant::default());
+	assert!(old.auth.poll_denied(waiter).is_ready());
+	assert!(fresh.auth.poll_denied(waiter).is_pending());
+	let mut narrowed = consumer.request_gate(&auth, &path, None);
+	assert!(matches!(narrowed.poll_select(waiter), Poll::Ready(Ok(()))));
+	assert!(narrowed.auth.poll_denied(waiter).is_ready());
+
+	auth.handle().authorize(&grant);
 	let _explicit = producer.route(alias, RouteOptions::default()).unwrap();
 	let explicit = consumer.request_gate(&auth, &path, None);
 	assert!(!explicit.pending());
 	assert!(!explicit.auth.allows());
-	auth.handle().authorize(&crate::auth::Grant::default());
-	assert!(old.auth.poll_denied(&kio::Waiter::noop()).is_ready());
+}
+
+#[cfg(feature = "async")]
+#[test]
+fn unlisted_waiters_share_one_claim_until_cancelled_or_closed() {
+	let producer = origin(1).produce();
+	let claim = Arc::new(std::sync::Mutex::new(None));
+	let queue = claim.clone();
+	let consumer = producer.consume().with_unlisted(move |request| {
+		assert!(queue.lock().unwrap().replace(request).is_none());
+	});
+	let auth = crate::auth::Link::new(true);
+	let path = Path::from_static("alias");
+	let request = || consumer.request_gate(&auth, &path, None);
+	let waiter = &kio::Waiter::noop();
+	let mut first = request();
+	let mut second = request();
+	assert!(first.poll_select(waiter).is_pending());
+	assert!(second.poll_select(waiter).is_pending());
+	let take = || claim.lock().unwrap().take().unwrap();
+	let pending = take();
+	drop(first);
+	assert!(pending.poll_unwanted(waiter).is_pending());
+	drop(second);
+	assert!(pending.poll_unwanted(waiter).is_ready());
+
+	let mut active = request();
+	assert!(active.poll_select(waiter).is_pending());
+	let a = broadcast::Info::new().produce();
+	take().serve_unlisted(Unlisted::new(path.clone(), &a));
+	assert!(matches!(active.poll_select(waiter), Poll::Ready(Ok(()))));
+	// Dispatch precedes token verification. A broadcast closed during
+	// verification must not be selected when that request is admitted.
+	let mut replacement = request();
+	a.close();
+	assert!(replacement.poll_select(waiter).is_pending());
+	drop(active);
+	let b = broadcast::Info::new().produce();
+	take().serve_unlisted(Unlisted::new(path.clone(), &b));
+	assert!(matches!(replacement.poll_select(waiter), Poll::Ready(Ok(()))));
+	let mut joined = request();
+	assert!(matches!(joined.poll_select(waiter), Poll::Ready(Ok(()))));
+}
+
+#[cfg(feature = "async")]
+#[test]
+fn unlisted_refused_pin_does_not_refuse_an_unpinned_waiter() {
+	let producer = origin(1).produce();
+	let claim = Arc::new(std::sync::Mutex::new(None));
+	let queue = claim.clone();
+	let consumer = producer.consume().with_unlisted(move |request| {
+		assert!(queue.lock().unwrap().replace(request).is_none());
+	});
+	let auth = crate::auth::Link::new(true);
+	let path = Path::from_static("alias");
+	let pin = Identity::random();
+	let waiter = &kio::Waiter::noop();
+	let take = || claim.lock().unwrap().take().unwrap();
+	let mut pinned = consumer.request_gate(&auth, &path, Some(&pin));
+	let mut current = consumer.request_gate(&auth, &path, None);
+	assert!(pinned.poll_select(waiter).is_pending());
+	assert!(current.poll_select(waiter).is_pending());
+	let old = take();
+	assert_eq!(old.requester().identity(), Some(&pin));
+	drop(old);
+	assert!(current.poll_select(waiter).is_pending());
+	assert!(matches!(pinned.poll_select(waiter), Poll::Ready(Err(_))));
+	let fresh = take();
+	assert!(fresh.requester().identity().is_none());
+	let broadcast = broadcast::Info::new().produce();
+	fresh.serve_unlisted(Unlisted::new(path.clone(), &broadcast));
+	assert!(matches!(current.poll_select(waiter), Poll::Ready(Ok(()))));
+	let mut stale = consumer.request_gate(&auth, &path, Some(&pin));
+	assert!(matches!(stale.poll_select(waiter), Poll::Ready(Err(_))));
+	assert!(claim.lock().unwrap().is_none());
 }

@@ -1911,6 +1911,7 @@ impl<R: Request> RequestServe<R> {
 						// Drop the reply mid-flight: anything half-sent is cancelled rather than
 						// completed for nobody. A request that never started moves its name into
 						// the log context, as `start` would.
+						self.gate = None;
 						if let RequestState::Resolve { mut msg, .. } = std::mem::replace(
 							&mut self.state,
 							RequestState::Finish {
@@ -2064,6 +2065,7 @@ impl<R: Request> RequestServe<R> {
 					// A FIN or reset both release the hold. A stray byte closes the
 					// session in poll_requester before we let go of the request.
 					let _ = ready!(self.poll_closed(waiter));
+					self.gate = None;
 					self.state = RequestState::Finish {
 						finished: true,
 						stale: None,
@@ -2083,12 +2085,14 @@ impl<R: Request> RequestServe<R> {
 						stream.writer.finish()?;
 						*finished = true;
 					}
+					// Only transport teardown remains once the subscriber has settled its tail.
 					// A transport ACK does not say the application read the tail, and a
 					// receiver may drop unread bytes on close: the subscriber FINs once its
 					// tail accounting settles, so wait for that unless it already FINed.
 					if R::GRACEFUL && self.shared.version.waits_for_subscriber_fin() && !self.peer_fin {
 						ready!(self.poll_closed(waiter))?;
 					}
+					self.gate = None;
 					let stream = self.stream.as_mut().expect("stream present");
 					return match stream.writer.poll_close(waiter) {
 						Poll::Ready(closed) => Poll::Ready(closed),

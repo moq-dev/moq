@@ -8911,8 +8911,8 @@ impl Requester {
 
 /// A local selection. Clone the same selection for repeated requests and create
 /// a fresh one when replacing its contents. Existing reads retain their selection.
-/// Direct requests only name a path, so keep the mapping stable across separate
-/// requests that need the same content (for example, a catalog and its media).
+/// Overlapping requests for the same path on a session share one selection
+/// until the last request ends or the broadcast closes.
 #[derive(Clone)]
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "session answers are async-only"))]
 pub struct Unlisted {
@@ -8999,7 +8999,11 @@ impl Request<UnlistedClaim> {
 
 	/// Serve an unlisted selection under its source grant.
 	pub fn serve_unlisted(self, selection: Unlisted) {
-		self.answer(Ok(selection));
+		if self.requester().identity().is_some_and(|id| id != selection.identity()) {
+			self.reject(Error::Stream(crate::StreamError::Unroutable));
+		} else {
+			self.answer(Ok(selection));
+		}
 	}
 
 	/// Refuse this viewer's request.
@@ -9518,18 +9522,75 @@ pub struct Consumer {
 	timers: Deadlines,
 }
 
-#[cfg(feature = "async")]
-struct Miss {
-	state: Resolution,
+/// Each session indexes its own in-flight and active selections. Only the
+/// requests hold them alive, including a FETCH that outlasts its SUBSCRIBE.
+#[derive(Default)]
+pub(crate) struct Bindings(std::sync::Mutex<HashMap<Path, std::sync::Weak<Binding>>>);
+
+#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "session answers are async-only"))]
+pub(crate) struct Binding {
+	session: crate::auth::Link,
 	path: Path,
-	requester: Arc<Requester>,
-	stats: stats::Scope,
+	identity: Option<Identity>,
+	answer: kio::Consumer<Reply>,
 }
 
 #[cfg(feature = "async")]
-enum Resolution {
-	Pending { handler: Arc<Handler>, name: Path },
-	Asked(kio::Consumer<Reply>),
+impl Binding {
+	fn acquire(requester: &Requester, path: &Path) -> (Arc<Self>, Option<kio::Producer<Reply>>) {
+		let session = &requester.auth;
+		let mut bindings = session.bindings().0.lock().unwrap();
+		let previous = bindings.get(path).and_then(std::sync::Weak::upgrade);
+		if let Some(binding) = &previous {
+			let answer = binding.answer.read();
+			let live = match &*answer {
+				None => !answer.is_closed(),
+				Some(Ok(selection)) => !selection.broadcast.is_closed(),
+				Some(Err(_)) => false,
+			};
+			if live {
+				return (binding.clone(), None);
+			}
+		}
+		let ask = kio::Producer::default();
+		let binding = Arc::new(Self {
+			session: session.clone(),
+			path: path.clone(),
+			answer: ask.consume(),
+			identity: requester.identity.clone(),
+		});
+		bindings.insert(path.clone(), Arc::downgrade(&binding));
+		// Retiring a closed selection can run its destructor, which takes this lock.
+		drop(bindings);
+		(binding, Some(ask))
+	}
+}
+
+impl Drop for Binding {
+	fn drop(&mut self) {
+		let mut bindings = self
+			.session
+			.bindings()
+			.0
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		if bindings
+			.get(&self.path)
+			.is_some_and(|entry| std::ptr::eq(entry.as_ptr(), self))
+		{
+			bindings.remove(&self.path);
+		}
+	}
+}
+
+#[cfg(feature = "async")]
+struct Miss {
+	path: Path,
+	binding: Option<Arc<Binding>>,
+	handler: Arc<Handler>,
+	name: Path,
+	requester: Arc<Requester>,
+	stats: stats::Scope,
 }
 
 #[cfg(feature = "async")]
@@ -9540,7 +9601,7 @@ enum Source {
 }
 
 /// A session request retains its own authority, never shared with other
-/// requests for the same path. A joining FETCH inherits just the authority.
+/// requests for the same path. A joining FETCH inherits the source gate and binding.
 #[cfg(feature = "async")]
 pub(crate) struct Admission {
 	pub auth: crate::auth::Gate,
@@ -9572,26 +9633,31 @@ impl Admission {
 		let Source::Miss(miss) = &mut self.source else {
 			return Poll::Ready(Ok(()));
 		};
-		let answer = loop {
-			match &miss.state {
-				Resolution::Pending { handler, name } => {
-					let producer = kio::Producer::default();
-					let answer = producer.consume();
-					handler(Request(UnlistedClaim {
-						path: name.clone(),
+		let (binding, answer) = loop {
+			let binding = miss.binding.get_or_insert_with(|| {
+				let (binding, ask) = Binding::acquire(&miss.requester, &miss.path);
+				if let Some(producer) = ask {
+					(miss.handler)(Request(UnlistedClaim {
+						path: miss.name.clone(),
 						requester: miss.requester.clone(),
 						producer,
 					}));
-					miss.state = Resolution::Asked(answer);
 				}
-				Resolution::Asked(answer) => break answer,
+				binding
+			});
+			let reply = ready!(binding.answer.poll(waiter, |state| match &**state {
+				Some(answer) => Poll::Ready(answer.clone()),
+				None => Poll::Pending,
+			}))
+			.unwrap_or_else(|_| Err(Error::Stream(crate::StreamError::Unroutable)));
+			match reply {
+				Ok(answer) => break (binding, answer),
+				// A refusal can be specific to the identity that prompted the lookup.
+				// Let a different pin (or an unpinned reader) make its own claim.
+				Err(_) if binding.identity != miss.requester.identity => miss.binding = None,
+				Err(err) => return Poll::Ready(Err(err)),
 			}
 		};
-		let answer = ready!(answer.poll(waiter, |state| match &**state {
-			Some(answer) => Poll::Ready(answer.clone()),
-			None => Poll::Pending,
-		}))
-		.map_err(|_| Error::Stream(crate::StreamError::Unroutable))??;
 		if miss.requester.identity().is_some_and(|id| id != answer.identity()) {
 			return Poll::Ready(Err(Error::Stream(crate::StreamError::Unroutable)));
 		}
@@ -9602,7 +9668,7 @@ impl Admission {
 		else {
 			return Poll::Ready(Err(Error::Stream(crate::StreamError::Unauthorized)));
 		};
-		self.auth.select(source);
+		self.auth.select(source, binding.clone());
 		self.source = Source::Selected(Box::new(
 			answer
 				.broadcast
@@ -9619,6 +9685,11 @@ impl Consumer {
 	/// The consumer's static scope must cover both names. The live session
 	/// subscribe limit must cover the selected source. The peer must allow
 	/// publication at the requested name.
+	///
+	/// The first requester supplies the lookup identity. A refusal applies to
+	/// waiters with that same identity. Concurrent and later requests reuse the selection
+	/// while any read is active and the broadcast is open. Each request still
+	/// checks its own identity and live grant. Explicit routes take precedence.
 	///
 	/// The handler receives an owned [`Request<UnlistedClaim>`](Request) outside the table lock. It can
 	/// hand the request to another task for asynchronous resolution. Do not
@@ -9668,11 +9739,10 @@ impl Consumer {
 			auth: auth.clone(),
 		});
 		admission.source = Source::Miss(Box::new(Miss {
-			state: Resolution::Pending {
-				handler: handler.clone(),
-				name: named.clone(),
-			},
 			path: path.clone(),
+			binding: None,
+			handler: handler.clone(),
+			name: named.clone(),
 			requester,
 			stats: self.stats.egress(&named),
 		}));

@@ -78,6 +78,7 @@ pub mod origin {
 	#[cfg(feature = "async")]
 	// private: capability gap
 	pub(crate) use super::origin_impl::{Admission, Lookup};
+	pub(crate) use super::origin_impl::{Binding, Bindings};
 	pub use super::origin_impl::{
 		Claim, Config, Consumer, Cost, Driver, Incarnation, Link, ListedClaim, Priority, Producer, Request, Requester,
 		Requesting, Route, RouteInfo, RouteOptions, Unlisted, UnlistedClaim,
