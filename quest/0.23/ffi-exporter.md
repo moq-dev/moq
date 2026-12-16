@@ -87,6 +87,9 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
   right after `user_data` (when set, `error` is NULL and `value` is empty; a
   Rust panic aborts). `c/moq/test/probe.c`'s callbacks take `cancelled` and
   release `user_data`.
+- Decided 2026-12-14 (afk, /quest-afk): include the generated C binding crate
+  in Nightly's `just rs tsan media` when the exporter replaces `rs/libmoq`.
+  Exercise callback delivery and teardown across the generated boundary.
 - **Route identity name**: the Identity rename
   ([moq-dev/moq#9720](https://github.com/moq-dev/moq/pull/9720)) renamed
   `Route::instance()` to `Route::identity()`, which also avoids the old C++

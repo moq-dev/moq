@@ -100,10 +100,19 @@ jobs:
           - recipe: cpp sanitize
             shell: .#ffi
             runner: ubuntu-24.04
-          # kio's library suite under ThreadSanitizer, at near-native speed. On x86: the
-          # test binary segfaults at startup on the ARM runner (11-28, 11-29), before any
-          # test runs, which points at TSan's shadow layout against its address space.
-          - recipe: rs tsan
+          # Give the core model checks, relay drills and native codecs separate
+          # 55-minute budgets. TSan binaries crash at startup on the ARM runner.
+          - recipe: rs tsan core
+            shell: .#rs
+            runner: ubuntu-24.04
+            nightly: true
+            components: rust-src
+          - recipe: rs tsan relay
+            shell: .#rs
+            runner: ubuntu-24.04
+            nightly: true
+            components: rust-src
+          - recipe: rs tsan media
             shell: .#rs
             runner: ubuntu-24.04
             nightly: true

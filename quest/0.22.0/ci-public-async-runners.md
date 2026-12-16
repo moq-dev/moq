@@ -2,7 +2,7 @@
 
 ## Goal
 
-Move `moq`'s trusted async x86_64 Linux CI jobs (`nightly`'s six x86_64 reusable workflows: `ietf-conformance`, `quic-interop`, `runner-vm`, `android`, `c`, `cpp`, plus `nightly`'s `rs tsan` matrix row; the daily `smoke`, `interop`, `ts`, and `video` workflows; and the weekly `smoke-toolchain` workflow) from GitHub's hosted runners to the self-hosted `public-async` runners on upstream `main`, keeping releases, publishing, benchmark/timing and `instructions` measurement jobs, non-x86 legs, and branch/fork dispatches on hosted runners.
+Move `moq`'s trusted async x86_64 Linux CI jobs (`nightly`'s six x86_64 reusable workflows: `ietf-conformance`, `quic-interop`, `runner-vm`, `android`, `c`, `cpp`, plus `nightly`'s `rs tsan` matrix rows; the daily `smoke`, `interop`, `ts`, and `video` workflows; and the weekly `smoke-toolchain` workflow) from GitHub's hosted runners to the self-hosted `public-async` runners on upstream `main`, keeping releases, publishing, benchmark/timing and `instructions` measurement jobs, non-x86 legs, and branch/fork dispatches on hosted runners.
 
 ## Plan
 
@@ -15,13 +15,13 @@ Implementation:
    runs-on: ${{ github.ref == 'refs/heads/main' && github.repository == 'moq-dev/moq' && fromJSON('["self-hosted","public-async"]') || 'ubuntu-latest' }}
    ```
    (Substitute `'ubuntu-24.04'` where the workflow currently uses `ubuntu-24.04`.)
-   - For `nightly.yml`'s `rs tsan` matrix row (`runner: ubuntu-24.04` at `runs-on: ${{ matrix.runner || 'ubuntu-24.04-arm' }}`), switch only when `matrix.runner == 'ubuntu-24.04'` on upstream `main`:
+   - For `suite-tests.yml`'s `rs tsan core`, `rs tsan relay`, and `rs tsan media` matrix rows (`runner: ubuntu-24.04` at `runs-on: ${{ matrix.runner || 'ubuntu-24.04-arm' }}`), switch only when `matrix.runner == 'ubuntu-24.04'` on upstream `main`:
      ```yaml
      runs-on: ${{ matrix.runner == 'ubuntu-24.04' && github.ref == 'refs/heads/main' && github.repository == 'moq-dev/moq' && fromJSON('["self-hosted","public-async"]') || matrix.runner || 'ubuntu-24.04-arm' }}
      ```
    - For the six reusable workflows called by `nightly.yml` (two of which, `quic-interop.yml` and `runner-vm.yml`, also support direct `workflow_dispatch`), pass a runner input from `nightly.yml` (defaulting to `ubuntu-24.04` when invoked directly) or apply the same `github.ref == 'refs/heads/main' && github.repository == 'moq-dev/moq'` guard after allowlisting all six.
 3. **Scope boundaries:**
-   - Switch `nightly`'s six x86_64 reusable workflows and `rs tsan` matrix row (keeping its ARM legs and benchmark/measurement rows hosted), plus the x86_64 Linux jobs in `smoke.yml` (keeping its non-Linux matrix legs hosted), `interop.yml`, `ts.yml`, `video.yml`, and `smoke-toolchain.yml`.
+   - Switch `nightly`'s six x86_64 reusable workflows and `rs tsan` matrix rows (keeping its ARM legs and benchmark/measurement rows hosted), plus the x86_64 Linux jobs in `smoke.yml` (keeping its non-Linux matrix legs hosted), `interop.yml`, `ts.yml`, `video.yml`, and `smoke-toolchain.yml`.
    - Keep `instructions.yml` on `ubuntu-24.04`: it is a measurement workflow whose Kixel Quest `kixel-bisect/*` branch dispatches cannot run on main-only `public-async` and must match nightly `main` runs' runner class, fingerprint, path length, and host load (`bench/README.md`, `.github/workflows/instructions.yml`), consistent with the measurement-job exclusion from [kixel-ai/dotfiles#993](https://github.com/kixel-ai/dotfiles/pull/993).
    - Jobs that only read with a secret (such as R2 corpus downloads) may move; jobs that publish, deploy, or push stay hosted.
 4. **Verify privileges and durations:** Check each switched workflow's first run on `main` after landing. Any job requiring a kernel module, `/dev` device, or container privilege unavailable on `public-async` stays on its hosted runner with the reason documented. Report before/after durations and any jobs kept hosted.

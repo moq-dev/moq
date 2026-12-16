@@ -498,9 +498,10 @@ miri *args:
 miri-seeds seeds="8":
     bash sh/rs/miri-seeds.sh "$1"
 
-# Run kio's and moq-net's library tests under ThreadSanitizer (nightly with rust-src, Linux). A pass covers only the schedules exercised.
-tsan:
-    bash sh/rs/tsan.sh
+# Run ThreadSanitizer on Linux x86_64 (nightly with rust-src). Select core, relay, media or all.
+[positional-arguments]
+tsan suite="all":
+    bash sh/rs/tsan.sh "$1"
 
 # Prove moq-auth path splitting and moq-net's Kani harnesses (`#[cfg(kani)] mod proofs`): the varint codecs, the
 # `Decoder` primitives, the lite size prefix and timestamp deltas, and the `varint` fuzz

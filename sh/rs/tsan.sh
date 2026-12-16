@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
-# Run kio's and moq-net's library tests under ThreadSanitizer (Linux). A pass covers
-# only the schedules exercised. Nightly Rust provides the sanitizer and `-Zbuild-std`.
+# Linux x86_64, nightly Rust with rust-src. TSan gives dynamic evidence for the
+# concurrent schedules these tests exercise, not an exhaustive proof.
 set -euo pipefail
+
+suite=${1:-all}
+case "$suite" in
+    all | core | relay | media) ;;
+    *)
+        echo "usage: $0 [all|core|relay|media]" >&2
+        exit 2
+        ;;
+esac
 
 cd "$(git rev-parse --show-toplevel)"
 
@@ -16,8 +25,39 @@ fi
 # An explicit --target keeps the sanitizer off build scripts and proc macros, and
 # -Zbuild-std instruments std so TSan sees its locks and atomics. Use the
 # equivalent environment setting because mbx bypasses Cargo's -Z flags.
-# Optimize the instrumented model checks. Run each library in one process so
-# ThreadSanitizer can also catch races between tests that share globals.
-CARGO_UNSTABLE_BUILD_STD='' CARGO_PROFILE_TEST_OPT_LEVEL=1 RUSTFLAGS="-Zsanitizer=thread" \
-    "$cargo_cmd" test --locked -p kio -p moq-net --lib --all-features \
-    --target "$host" --target-dir "${CARGO_TARGET_DIR:-$PWD/target}/tsan"
+export CARGO_UNSTABLE_BUILD_STD='' CARGO_PROFILE_TEST_OPT_LEVEL=1 RUSTFLAGS="-Zsanitizer=thread"
+common=(--locked --target "$host" --target-dir "${CARGO_TARGET_DIR:-$PWD/target}/tsan")
+
+if [[ $suite == core || $suite == all ]]; then
+    # Keep each library in one process to catch races between tests sharing globals.
+    "$cargo_cmd" test "${common[@]}" -p kio -p moq-net --lib --all-features
+fi
+
+# Isolate application tests in their own processes. In particular, moq-ffi tests
+# install different clocks and shut down a process-wide runtime.
+export TSAN_OPTIONS="${TSAN_OPTIONS:+$TSAN_OPTIONS:}suppressions=$PWD/sh/rs/tsan.supp"
+nextest=(bash sh/rs/nextest.sh "$cargo_cmd" nextest run)
+if [[ $suite == relay || $suite == all ]]; then
+    # Keep the system allocator for TSan's interceptors. The kernel updates
+    # io_uring rings outside TSan's view; the uring lane covers those workers.
+    # TSan defers SIGUSR2 while the supervisor is parked in Rust's raw futex
+    # wait, which only that signal would wake. Leave those two process tests
+    # to normal nextest, keeping in-process handoff and shutdown under TSan.
+    "${nextest[@]}" "${common[@]}" -p moq-relay --features test-support \
+        --lib --test integration --test drills \
+        -E 'not ((binary(=integration) & test(/(^|[:_])uring([:_]|$)/))
+            | test(/^uring::tests::worker::/)
+            | test(=handoff::a_relay_no_successor_takes_over_from_drains)
+            | test(=handoff::a_restart_starts_the_new_relay_beside_the_old))'
+fi
+
+if [[ $suite == media || $suite == all ]]; then
+    # Instrument native media dependencies, including vendored OpenH264.
+    # cc reads TARGET_* only for cross-compilation, so name the triple explicitly.
+    for flags in "CFLAGS_${host//-/_}" "CXXFLAGS_${host//-/_}"; do
+        export "$flags=${!flags:-} -fsanitize=thread"
+    done
+    "${nextest[@]}" "${common[@]}" -p moq-ffi -p moq-transcode --lib
+    # Exercise device code without sound servers or a separately built plugin.
+    "${nextest[@]}" "${common[@]}" -p moq-audio --features capture,playback --lib --tests
+fi
