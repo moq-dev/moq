@@ -12,7 +12,7 @@
 use kio::clock::Wall;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
-use std::task::Poll;
+use std::task::{Poll, ready};
 use std::time::Duration;
 
 use moq_mux::catalog::hang::Catalog;
@@ -341,18 +341,19 @@ impl Producer {
 		self.state.read().listed().0.is_empty()
 	}
 
-	/// Whether any rendition could still be listed: enabled and not failed on its own.
+	/// Whether the root still has tracks awaiting its interval or a rendition it can list.
 	#[cfg_attr(
 		not(feature = "server"),
 		allow(dead_code, reason = "only the `server` feature uses it")
 	)]
 	pub fn listable(&self) -> bool {
-		self.state
-			.read()
-			.listed()
-			.0
-			.values()
-			.any(|rendition| rendition.is_enabled() && !rendition.failed_alone())
+		let current = self.state.read();
+		!current.waiting.is_empty()
+			|| current
+				.listed()
+				.0
+				.values()
+				.any(|rendition| rendition.is_enabled() && !rendition.failed_alone())
 	}
 
 	/// Release every rendition the map is holding.
@@ -540,9 +541,8 @@ impl Producer {
 	pub(crate) fn poll_advertised(&self, waiter: &kio::Waiter) -> Poll<()> {
 		let poll = self.state.poll_ref(waiter, |current| {
 			let (renditions, _) = current.listed();
-			let advertised = |rendition: &Arc<Rendition>| {
-				rendition.is_enabled() && (self.fanout.lazy || rendition.poll_advertised(waiter).is_ready())
-			};
+			let advertised =
+				|rendition: &Arc<Rendition>| rendition.is_enabled() && rendition.poll_advertised(waiter).is_ready();
 			let mut listable = renditions
 				.values()
 				.filter(|rendition| rendition.is_enabled() && rendition.poll_refused(waiter).is_pending())
@@ -562,8 +562,29 @@ impl Producer {
 		}
 	}
 
+	/// Whether any included rendition can be listed, once the catalog and all enabled
+	/// bindings have answered. No media track is needed to advertise a lazy rendition.
+	pub(super) fn poll_included(&self, waiter: &kio::Waiter) -> Poll<bool> {
+		let mut settled = Poll::Pending;
+		let _ = self.state.poll_ref(waiter, |current| {
+			// Until the root supplies its grid even an enabled rendition has no binding.
+			if !current.is_closed() && current.sync.is_none_or(|sync| sync.interval.is_none()) {
+				return Poll::Pending;
+			}
+			let mut listable = false;
+			for rendition in current.listed().0.values() {
+				if rendition.is_enabled() && rendition.poll_refused(waiter).is_pending() {
+					listable |= ready!(rendition.poll_resolved(waiter));
+				}
+			}
+			settled = Poll::Ready(listable);
+			// An empty catalog is settled, but a new variant can end the wait for an offline sibling.
+			if listable { Poll::Ready(()) } else { Poll::Pending }
+		});
+		settled
+	}
+
 	/// Ready once a catalog was read, or the set closed.
-	#[cfg(feature = "server")]
 	pub(crate) fn poll_catalogued(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.state
 			.poll_ref(waiter, |current| {

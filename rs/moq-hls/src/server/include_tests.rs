@@ -8,7 +8,7 @@ use moq_mux::catalog::hang::Catalog;
 use moq_net::{Identity, Timestamp, track};
 use tower::ServiceExt;
 
-use super::Server;
+use super::{READY_TIMEOUT, Server};
 
 struct Published {
 	route: moq_net::origin::Route,
@@ -32,6 +32,12 @@ fn catalog() -> Catalog {
 }
 
 fn publish(origin: &moq_net::origin::Producer, path: &str, identity: &Identity, value: &Catalog) -> Published {
+	let mut published = announce(origin, path, identity);
+	published.catalog.update(value, Timestamp::ZERO).unwrap();
+	published
+}
+
+fn announce(origin: &moq_net::origin::Producer, path: &str, identity: &Identity) -> Published {
 	let route = origin
 		.route(
 			path,
@@ -42,8 +48,7 @@ fn publish(origin: &moq_net::origin::Producer, path: &str, identity: &Identity, 
 	let track = publication
 		.create_track(hang::Catalog::DEFAULT_NAME, hang::Catalog::default_track_info())
 		.unwrap();
-	let mut catalog = moq_json::snapshot::Producer::new(track, Default::default());
-	catalog.update(value, Timestamp::ZERO).unwrap();
+	let catalog = moq_json::snapshot::Producer::new(track, Default::default());
 	let video = publication
 		.create_track("same", hang::container::track_info(1))
 		.unwrap();
@@ -117,6 +122,142 @@ fn parent_catalog() -> Catalog {
 		Include::new(moq_net::path::Relative::new("./ladder").unwrap()),
 	);
 	catalog
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_master_waits_for_the_included_catalog_without_demanding_media() {
+	let origin = moq_tokio::origin::spawn();
+	let root = Identity::random();
+	let mut value = parent_catalog();
+	value.audio.renditions.clear();
+	let parent = publish(&origin, "room/live", &root, &value);
+	frames(&parent.video, 0);
+	let mut child = announce(&origin, "room/ladder", &Identity::random());
+	let server = Server::new(origin.consume(), Default::default());
+	let broadcaster = server.broadcaster("room/live").await.unwrap();
+	broadcaster.ready().await;
+	let mut demand = child.catalog.demand();
+	while !demand.wanted_changed().await.unwrap() {}
+
+	let mut first = std::pin::pin!(request(&server, "/room/live/master.m3u8"));
+	assert!(futures::poll!(&mut first).is_pending());
+	child.catalog.update(&catalog(), Timestamp::ZERO).unwrap();
+	let start = kio::clock::now();
+	let (status, body) = first.await;
+	assert!(start.elapsed() < READY_TIMEOUT);
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert!(
+		body.contains(&format!("@{}/video/same/", crate::export::token(&root))),
+		"{body}"
+	);
+	assert!(body.contains("include/rung%2Fa/video/same/"), "{body}");
+	assert!(!child.video.demand().wanted());
+	assert!(!child.audio.demand().wanted());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_master_waits_for_every_included_binding() {
+	let origin = moq_tokio::origin::spawn();
+	let mut value = parent_catalog();
+	value.video.renditions.clear();
+	value.audio.renditions.clear();
+	value.include.insert(
+		"first".into(),
+		Include::new(moq_net::path::Relative::new("./first").unwrap()),
+	);
+	let _parent = publish(&origin, "room/live", &Identity::random(), &value);
+	let first = Identity::random();
+	let _first = publish(&origin, "room/first", &first, &catalog());
+	let other = origin.claim("room/other", Default::default()).unwrap();
+	let mut value = catalog();
+	value.video.renditions.get_mut("same").unwrap().broadcast = Some(moq_net::path::Relative::new("./other").unwrap());
+	let _child = publish(&origin, "room/ladder", &Identity::random(), &value);
+	let server = Server::new(origin.consume(), Default::default());
+	let broadcaster = server.broadcaster("room/live").await.unwrap();
+	let at = crate::export::Include {
+		id: "first".into(),
+		token: crate::export::token(&first).to_string(),
+	};
+	broadcaster
+		.include(&at, crate::export::Kind::Video, "same")
+		.await
+		.unwrap();
+	let binding = other.requested().await.unwrap();
+	let mut pending = std::pin::pin!(request(&server, "/room/live/master.m3u8"));
+	assert!(futures::poll!(&mut pending).is_pending());
+	binding.serve(moq_net::broadcast::Info::new().produce());
+	let start = kio::clock::now();
+	let (status, body) = pending.await;
+	assert!(start.elapsed() < READY_TIMEOUT);
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert!(body.contains("include/first/video/same/"), "{body}");
+	assert!(body.contains("include/rung%2Fa/video/same/"), "{body}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_offline_include_waits_only_when_it_could_supply_the_first_variant() {
+	for own in [false, true] {
+		let origin = moq_tokio::origin::spawn();
+		let mut value = parent_catalog();
+		value.audio.renditions.clear();
+		if !own {
+			value.video.renditions.clear();
+		}
+		let parent = publish(&origin, "room/live", &Identity::random(), &value);
+		frames(&parent.video, 0);
+		let server = Server::new(origin.consume(), Default::default());
+		let start = kio::clock::now();
+		let (status, body) = request(&server, "/room/live/master.m3u8").await;
+		if own {
+			assert_eq!(status, StatusCode::OK, "{body}");
+			assert!(start.elapsed() < READY_TIMEOUT);
+		} else {
+			assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+			assert_eq!(start.elapsed(), READY_TIMEOUT);
+		}
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_denied_include_does_not_cut_short_the_wait_for_the_parents_interval() {
+	let origin = moq_tokio::origin::spawn();
+	let mut value = parent_catalog();
+	value.audio.renditions.clear();
+	value.sync.interval = None;
+	let mut parent = publish(&origin, "room/live", &Identity::random(), &value);
+	let prefixes = moq_net::Prefixes::from("room/live".parse::<moq_net::Prefix>().unwrap());
+	let server = Server::new(origin.consume().scope("", &prefixes).unwrap(), Default::default());
+	let _broadcaster = server.broadcaster("room/live").await.unwrap();
+	let mut demand = parent.video.demand();
+	while !demand.wanted_changed().await.unwrap() {}
+	let mut first = std::pin::pin!(request(&server, "/room/live/master.m3u8"));
+	assert!(futures::poll!(&mut first).is_pending());
+	frames(&parent.video, 0);
+	value.sync.interval = Some(Duration::from_secs(2));
+	parent.catalog.update(&value, Timestamp::ZERO).unwrap();
+	let start = kio::clock::now();
+	let (status, body) = first.await;
+	assert!(start.elapsed() < READY_TIMEOUT);
+	assert_eq!(status, StatusCode::OK, "{body}");
+	assert!(body.contains("/video/same/media.m3u8"), "{body}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_or_denied_include_settles_even_without_own_variants() {
+	let origin = moq_tokio::origin::spawn();
+	let mut value = parent_catalog();
+	value.video.renditions.clear();
+	value.audio.renditions.clear();
+	let _parent = publish(&origin, "room/live", &Identity::random(), &value);
+	let _child = publish(&origin, "room/ladder", &Identity::random(), &Catalog::default());
+	let prefixes = moq_net::Prefixes::from("room/live".parse::<moq_net::Prefix>().unwrap());
+	for viewer in [origin.consume(), origin.consume().scope("", &prefixes).unwrap()] {
+		let server = Server::new(viewer, Default::default());
+		let start = kio::clock::now();
+		let (status, body) = request(&server, "/room/live/master.m3u8").await;
+		assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+		assert!(start.elapsed() < READY_TIMEOUT);
+	}
 }
 
 #[tokio::test(start_paused = true)]
@@ -438,7 +579,11 @@ async fn an_include_rendition_is_listed_once_its_broadcast_resolves() {
 	value.video.renditions.get_mut("same").unwrap().broadcast = Some(moq_net::path::Relative::new("./other").unwrap());
 	let _include = publish(&origin, "room/ladder", &child, &value);
 	let server = Server::new(origin.consume(), Default::default());
-	let listed = master(&server, &format!("@{root_url}/video/same"), true).await;
+	let start = kio::clock::now();
+	let (status, listed) = request(&server, "/room/live/master.m3u8").await;
+	assert_eq!(start.elapsed(), READY_TIMEOUT);
+	assert_eq!(status, StatusCode::OK, "{listed}");
+	assert!(listed.contains(&format!("@{root_url}/video/same")), "{listed}");
 	assert!(
 		!listed.contains("include/"),
 		"a pending binding may yet be denied: {listed}"
@@ -546,7 +691,19 @@ async fn a_late_identity_replaces_an_include_entry() {
 	frames(&parent.audio, 0);
 	let server = Server::new(origin.consume(), Default::default());
 	master(&server, "include/", false).await;
+	// A cold lookup for a specific identity still waits for its first announcement.
+	let broadcaster = server.broadcaster("room/live").await.unwrap();
+	let at = crate::export::Include {
+		id: "rung/a".into(),
+		token: first_url.to_string(),
+	};
+	let mut lookup = std::pin::pin!(broadcaster.include(&at, crate::export::Kind::Video, "same"));
+	assert!(futures::poll!(&mut lookup).is_pending());
 	let old = publish(&origin, "room/ladder", &first, &catalog());
+	assert!(matches!(
+		lookup.await.unwrap(),
+		crate::export::include::Lookup::Found(_)
+	));
 	let old_uri = format!("include/rung%2Fa/video/same/@{first_url}");
 	master(&server, &old_uri, true).await;
 	assert!(!old.video.demand().wanted());
@@ -655,15 +812,17 @@ async fn a_refused_include_is_listed_once_announced() {
 		.claim("room/ladder", moq_net::origin::RouteOptions::default())
 		.unwrap();
 	let server = Server::new(origin.consume(), Default::default());
-	let refuse = async {
-		let request = kio::clock::timeout(Duration::from_secs(5), claim.requested())
-			.await
-			.expect("never asked")
-			.unwrap();
-		drop(request.route(moq_net::origin::RouteOptions::hidden()).unwrap());
-	};
-	let own = format!("@{root_url}/video/same");
-	let (listed, ()) = futures::join!(master(&server, &own, true), refuse);
+	let broadcaster = server.broadcaster("room/live").await.unwrap();
+	broadcaster.ready().await;
+	let answer = claim.requested().await.unwrap();
+	let start = kio::clock::now();
+	let mut first = std::pin::pin!(request(&server, "/room/live/master.m3u8"));
+	assert!(futures::poll!(&mut first).is_pending());
+	drop(answer.route(moq_net::origin::RouteOptions::hidden()).unwrap());
+	let (status, listed) = first.await;
+	assert!(start.elapsed() < READY_TIMEOUT);
+	assert_eq!(status, StatusCode::OK, "{listed}");
+	assert!(listed.contains(&format!("@{root_url}/video/same")), "{listed}");
 	assert!(!listed.contains("include/"), "{listed}");
 	// The refusing route is not asked again on a timer.
 	assert!(

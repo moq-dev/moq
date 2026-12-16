@@ -442,23 +442,21 @@ impl Broadcaster {
 		self.renditions.poll_ready(waiter)
 	}
 
-	/// Ready once the [master playlist](Self::master_playlist) lists every enabled audio and
-	/// video rendition of this broadcast that hasn't been refused. If none can be listed, an
-	/// included rendition can satisfy the wait. Players keep the first master they load, so
-	/// serve it once ready or after a bounded wait chosen by the caller.
+	/// Ready once the [master playlist](Self::master_playlist) can list the enabled, non-refused
+	/// renditions and every include has settled its catalog and broadcast bindings. An offline
+	/// include waits for an announcement only if nothing else can be listed. Players keep their
+	/// first master, so serve it once ready or after a bounded wait chosen by the caller.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_advertised(&self, waiter: &kio::Waiter) -> Poll<()> {
 		let own = self.renditions.poll_advertised(waiter);
-		let include = self
-			.include
-			.as_ref()
-			.is_some_and(|include| include.poll_advertised(waiter).is_ready());
-		// Includes alone answer only while no own rendition could still be listed.
-		if own.is_ready() || (!self.renditions.listable() && include) {
-			Poll::Ready(())
-		} else {
-			Poll::Pending
+		let Some(include) = &self.include else { return own };
+		// The root watcher installs its includes before publishing the first rendition set.
+		ready!(self.renditions.poll_catalogued(waiter));
+		let listable = self.renditions.listable();
+		if ready!(include.poll_advertised(waiter, listable)) && !listable {
+			return Poll::Ready(());
 		}
+		own
 	}
 
 	/// Version every segment URL with `generation`, a label for the publisher run the
