@@ -35,8 +35,8 @@ pub use kixel_net::Rate;
 
 /// A rate cap: the sustained rate media may arrive or leave at, and the burst above it.
 ///
-/// What it counts is up to whoever enforces it: a WebRTC ingest counts depacketized media
-/// payload, leaving RTP, SRTP, and UDP overhead outside it.
+/// What it counts is up to whoever enforces it: WebRTC counts RTP media payload,
+/// leaving RTP headers, padding, SRTP, and UDP overhead outside it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Cap {

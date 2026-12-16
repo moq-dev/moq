@@ -74,13 +74,15 @@ enum Phase {
 	Connected {
 		closing: bool,
 	},
-	/// The connection ended, for this reason: every later [`Agent::next`] reports it.
+	/// The connection ended, for this reason: every later [`Agent::drive`] reports it.
 	Failed(Error),
 }
 
 /// Drives one [`Rtc`] over a UDP socket until the connection ends.
 pub struct Agent {
+	pub(crate) egress: Option<Box<crate::rate::Egress>>,
 	rtc: Rtc,
+	raw_packets: bool,
 	/// Send side, possibly shared by several agents (a demuxed server socket).
 	socket: Arc<UdpSocket>,
 	/// Whether `socket` is AF_INET6, which needs IPv4 destinations mapped.
@@ -255,9 +257,36 @@ impl<E, const N: usize> Driver<E, N> {
 	}
 }
 
+pub(crate) fn try_send(
+	socket: &UdpSocket,
+	route: Option<&crate::server::Route>,
+	data: &[u8],
+	dst: SocketAddr,
+	src_ip: Option<IpAddr>,
+) -> std::io::Result<()> {
+	let Some(route) = route else {
+		return socket.try_send_to(data, dst).map(|_| ());
+	};
+	let transmit = kuic_sock::udp::Transmit {
+		destination: dst,
+		src_ip,
+		contents: data,
+		ecn: None,
+		segment_size: None,
+	};
+	socket.try_io(tokio::io::Interest::WRITABLE, || {
+		route.state.try_send(socket.into(), &transmit)
+	})
+}
+
 impl Agent {
 	/// Drive `rtc` over `socket`.
+	#[cfg(test)]
 	pub fn new(rtc: Rtc, socket: Socket) -> std::io::Result<Self> {
+		Self::with_raw_packets(rtc, socket, false)
+	}
+
+	pub fn with_raw_packets(rtc: Rtc, socket: Socket, raw_packets: bool) -> std::io::Result<Self> {
 		let Socket {
 			udp: socket,
 			locals,
@@ -266,6 +295,8 @@ impl Agent {
 		let socket_v6 = socket.local_addr()?.is_ipv6();
 		let now = Instant::now();
 		let mut agent = Self {
+			egress: None,
+			raw_packets,
 			rtc,
 			socket,
 			socket_v6,
@@ -289,8 +320,20 @@ impl Agent {
 		&self.rtc
 	}
 
+	// The RTX mapping needs mutable direct API access, but reading it produces
+	// no output and must not drain the RTC for every incoming packet.
+	pub(crate) fn charge_ingress(
+		&mut self,
+		history: &mut crate::rate::History,
+		meter: &mut crate::rate::Meter,
+		header: &str0m::rtp::RtpHeader,
+		data: &[u8],
+	) -> Result<(), moq_net::bandwidth::Cap> {
+		history.charge(meter, &mut self.rtc, header, data, Instant::now())
+	}
+
 	/// Change the connection through a guard that drains what the change produced
-	/// when dropped: transmits are sent, and events wait for [`Agent::next`].
+	/// when dropped: transmits are sent, and events wait for [`Agent::drive`].
 	pub fn rtc_mut(&mut self) -> RtcMut<'_> {
 		RtcMut(self)
 	}
@@ -301,7 +344,7 @@ impl Agent {
 	}
 
 	/// Close the connection with an RTCP BYE and a DTLS close_notify once it has sent
-	/// everything written to it, after which [`Agent::next`] reports [`Error::Closed`].
+	/// everything written to it, after which [`Agent::drive`] reports [`Error::Closed`].
 	///
 	/// str0m packetizes a written frame only on a timeout, and holds media until DTLS and
 	/// SRTP are up, so the close waits for a connection with nothing due. A peer that never
@@ -310,21 +353,32 @@ impl Agent {
 		self.driver.close();
 	}
 
-	/// Drive the connection until str0m surfaces an [`Event`]. Losing ICE consent fails the session.
+	#[cfg(test)]
+	pub async fn next(&mut self) -> Result<Event, Error> {
+		loop {
+			if let Some(event) = self.drive().await? {
+				return Ok(event);
+			}
+		}
+	}
+
+	/// Drive until an event, a cap change or a paced frame draining (`None`).
+	/// Losing ICE consent fails the session.
 	///
 	/// Cancel safe: the connection is always drained between calls, and a datagram
 	/// the socket could not take yet is kept and sent first on the next call.
-	pub async fn next(&mut self) -> Result<Event, Error> {
+	pub async fn drive(&mut self) -> Result<Option<Event>, Error> {
 		loop {
-			match self
-				.driver
-				.next(Instant::now(), self.rtc.is_alive(), self.rtc.is_connected())
-			{
-				Action::Event(event) => return Ok(event),
+			match self.driver.next(
+				Instant::now(),
+				self.rtc.is_alive(),
+				self.rtc.is_connected() && !self.egress.as_ref().is_some_and(|e| e.pending()),
+			) {
+				Action::Event(event) => return Ok(Some(event)),
 				Action::Failed(err) => return Err(err),
 				Action::Send((data, dst, ip)) => {
 					let result = match self.socket.writable().await {
-						Ok(()) => try_send(&self.socket, &self.inbound, data, *dst, *ip),
+						Ok(()) => poll_send(&self.socket, &self.inbound, data, *dst, *ip),
 						Err(err) => Poll::Ready(Err(err)),
 					};
 					if let Poll::Ready(result) = result {
@@ -341,6 +395,12 @@ impl Agent {
 				}
 				Action::Timeout => {}
 				Action::Wait(deadline) => tokio::select! {
+					result = async {
+						self.egress.as_mut().expect("paced viewer").flush(&self.socket, self.inbound.route.as_ref()).await
+					}, if self.egress.is_some() => {
+						result.map_err(Error::rtc)?;
+						return Ok(None);
+					}
 					packet = self.inbound.packets.recv() => {
 						let Some(packet) = packet else {
 							// Every sender dropped: nothing more will arrive.
@@ -364,7 +424,7 @@ impl Agent {
 	/// Poll str0m until it asks for a timeout: transmits are sent, events queued.
 	fn drain(&mut self) {
 		while !matches!(self.driver.phase, Phase::Failed(_)) {
-			let output = match self.rtc.poll_output() {
+			let output = match super::poll_output(&mut self.rtc, self.raw_packets) {
 				Ok(output) => output,
 				Err(err) => return self.driver.fail(Error::output(err, &self.driver.phase)),
 			};
@@ -374,12 +434,25 @@ impl Agent {
 					self.driver.timeout = Instant::from_std(timeout);
 					return;
 				}
-				Output::Transmit(transmit) => {
+				Output::Transmit(mut transmit) => {
 					let ip = self
 						.inbound
 						.route
 						.as_ref()
 						.and_then(|route| route.source(transmit.destination, transmit.source));
+					// RTP and RTCP share the 128..192 range (RFC 7983). Keep STUN and
+					// DTLS independent of the media clock, even at a zero rate.
+					if let Some(egress) = &mut self.egress
+						&& matches!(transmit.contents.first(), Some(128..=191))
+					{
+						transmit.destination = to_family(transmit.destination, self.socket_v6);
+						match egress.transmit(&mut self.rtc, &self.socket, self.inbound.route.as_ref(), ip, transmit) {
+							Ok(Some(control)) => self.send(&control.contents, control.destination, ip),
+							Ok(None) => {}
+							Err(err) => return self.driver.fail(Error::Rtc(err)),
+						}
+						continue;
+					}
 					self.send(&transmit.contents, transmit.destination, ip)
 				}
 				Output::Event(event) => {
@@ -404,7 +477,7 @@ impl Agent {
 	/// Send without waiting, keeping the datagram for later when the socket is full.
 	fn send(&mut self, data: &[u8], dst: SocketAddr, ip: Option<IpAddr>) {
 		let dst = to_family(dst, self.socket_v6);
-		let result = try_send(&self.socket, &self.inbound, data, dst, ip);
+		let result = poll_send(&self.socket, &self.inbound, data, dst, ip);
 		self.driver.transmit(data, dst, ip, result);
 	}
 
@@ -452,27 +525,14 @@ impl Agent {
 	}
 }
 
-fn try_send(
+fn poll_send(
 	socket: &UdpSocket,
 	inbound: &Inbound,
 	data: &[u8],
 	dst: SocketAddr,
 	src_ip: Option<IpAddr>,
 ) -> Poll<std::io::Result<()>> {
-	let result = if let Some(route) = &inbound.route {
-		let transmit = kuic_sock::udp::Transmit {
-			destination: dst,
-			src_ip,
-			contents: data,
-			ecn: None,
-			segment_size: None,
-		};
-		socket.try_io(tokio::io::Interest::WRITABLE, || {
-			route.state.try_send(socket.into(), &transmit)
-		})
-	} else {
-		socket.try_send_to(data, dst).map(|_| ())
-	};
+	let result = try_send(socket, inbound.route.as_ref(), data, dst, src_ip);
 	if result
 		.as_ref()
 		.is_err_and(|err| err.kind() == std::io::ErrorKind::WouldBlock)

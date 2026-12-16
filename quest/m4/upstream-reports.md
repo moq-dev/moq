@@ -49,15 +49,21 @@ maintainer a draft instead:
 
 Not to be filed:
 
+- **str0m:** 0.26 logs `Event::RawPacket` at debug level in `Rtc::poll_output`.
+  Its derived `Debug` exposes plaintext RTP in both directions. Redact the
+  bytes in `RawPacket`'s `Debug` and show the payload length instead. Until
+  then, moq-webrtc suppresses tracing during polls with raw events enabled
+  ([#11916](https://github.com/moq-dev/moq/pull/11916)). A report needs
+  maintainer approval and a check of the upstream AI policy.
+
 - **str0m/dimpl:** the DTLS retry budget runs out before ICE picks a
   path, found in #7379. Not filed while the
   [WebRTC epic](/quest/m3/webrtc/README.md) vendored str0m. Since
   2026-11-16 moq-webrtc [returns to upstream](https://github.com/moq-dev/moq/pull/8963),
-  so this and three more become candidates once their quests show the
+  so this and two more become candidates once their quests show the
   public API cannot do it: [DTLS waits for ICE](/quest/m4/webrtc-dtls-after-ice.md),
-  [the typed DTLS timeout](/quest/m4/webrtc-dtls-timeout.md),
-  [several bandwidth lines](/quest/parked/webrtc-sdp-bandwidth.md), and the
-  NACK hook of [WHEP pacing](/quest/0.22.x/rtc-pacing.md). Each needs the
+  [the typed DTLS timeout](/quest/m4/webrtc-dtls-timeout.md), and
+  [several bandwidth lines](/quest/parked/webrtc-sdp-bandwidth.md). Each needs the
   maintainer's approval and a read of the repository's AI policy before it
   is filed.
 - **str0m:** no setting refuses an offered data channel, so moq-webrtc

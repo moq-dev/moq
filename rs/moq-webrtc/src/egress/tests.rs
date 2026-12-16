@@ -47,14 +47,13 @@ fn catalog_codecs_ignores_codecs_available_only_via_escaping_references() {
 	valid_video.broadcast = Some(Relative::new("./source").unwrap());
 	catalog.video.renditions.insert("vp8".to_string(), valid_video);
 
-	let (writes_tx, writes_rx) = mpsc::channel(1);
 	let egress = EgressSource {
 		timelines: watch::Sender::new(HashMap::new()),
 		source,
 		catalog: watch::channel(catalog).1,
 		catalog_end: None,
-		writes_tx: Some(writes_tx),
-		writes_rx: Some(writes_rx),
+		writes_tx: None,
+		writes: None,
 	};
 
 	assert_eq!(egress.catalog_codecs(), vec![Codec::Vp8]);
@@ -248,9 +247,9 @@ fn frame(millis: u64, payload: &'static [u8], keyframe: bool) -> moq_mux::contai
 }
 
 /// The payload of the next write, required without another frame arriving, counted as
-/// [`dispatch`] counts what str0m takes.
-async fn written(writes: &mut mpsc::Receiver<WriteRequest>) -> Bytes {
-	let request = kio::clock::timeout(Duration::from_millis(10), writes.recv())
+/// an uncapped session counts what str0m takes.
+async fn written(writes: &mut Writes) -> Bytes {
+	let request = kio::clock::timeout(Duration::from_millis(10), writes.recv(true))
 		.await
 		.expect("a frame is written")
 		.expect("the pump is alive");
@@ -260,8 +259,8 @@ async fn written(writes: &mut mpsc::Receiver<WriteRequest>) -> Bytes {
 }
 
 /// Nothing is written without another frame arriving.
-async fn idle(writes: &mut mpsc::Receiver<WriteRequest>) {
-	let next = kio::clock::timeout(Duration::from_millis(10), writes.recv()).await;
+async fn idle(writes: &mut Writes) {
+	let next = kio::clock::timeout(Duration::from_millis(10), writes.recv(true)).await;
 	assert!(
 		next.is_err(),
 		"unexpected write: {:?}",
@@ -415,8 +414,8 @@ async fn a_fallback_switches_the_payload_type() {
 		.on_track(Mid::from("0"), vec![format(Codec::Vp8, 96), format(Codec::Vp9, 98)])
 		.unwrap();
 
-	let next = async |writes: &mut mpsc::Receiver<WriteRequest>| {
-		let write = kio::clock::timeout(Duration::from_millis(10), writes.recv())
+	let next = async |writes: &mut Writes| {
+		let write = kio::clock::timeout(Duration::from_millis(10), writes.recv(true))
 			.await
 			.expect("a frame is written")
 			.expect("the pump is alive");
@@ -828,13 +827,14 @@ async fn a_write_before_the_peer_connects_counts_nothing() {
 	assert!(!server.is_connected());
 
 	let request = WriteRequest {
+		group: Group::Video { start: true },
 		mid,
 		pt,
 		time: MediaTime::new(0, Frequency::NINETY_KHZ),
 		payload: Bytes::from_static(b"frame"),
 		charge: (bill, 5),
 	};
-	dispatch(&mut server, request, kio::clock::now());
+	assert!(!dispatch(&mut server, &request, kio::clock::now()));
 	let billed: u64 = (registry.snapshot().traffic().into_iter())
 		.map(|(_, _, traffic)| traffic.bytes)
 		.sum();
@@ -934,7 +934,7 @@ async fn replace_sibling(offline: bool, audio: bool, start: u64) {
 	replacement.write(frame(start + 200, b"video", true)).unwrap();
 	let mut times = std::collections::HashMap::new();
 	for _ in 0..=usize::from(audio) {
-		let request = kio::clock::timeout(Duration::from_secs(1), writes.recv())
+		let request = kio::clock::timeout(Duration::from_secs(1), writes.recv(true))
 			.await
 			.unwrap()
 			.unwrap();
@@ -946,7 +946,7 @@ async fn replace_sibling(offline: bool, audio: bool, start: u64) {
 		assert_eq!(first - times[b"audio".as_slice()], Duration::from_millis(200));
 	}
 	replacement.write(frame(start + 233, b"delta", false)).unwrap();
-	let delta = kio::clock::timeout(Duration::from_secs(1), writes.recv())
+	let delta = kio::clock::timeout(Duration::from_secs(1), writes.recv(true))
 		.await
 		.unwrap()
 		.unwrap();

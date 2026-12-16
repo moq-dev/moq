@@ -1,14 +1,14 @@
 //! The ICE side of a str0m peer connection: one UDP socket, its candidates, and
 //! the loop that drives an [`str0m::Rtc`](str0m::Rtc) over it.
 //!
-//! str0m is sans-IO, so [`Agent::next`] alternates between feeding it datagrams
+//! str0m is sans-IO, so [`Agent::drive`] alternates between feeding it datagrams
 //! and timeouts and draining what it produces (transmits, events, the next
 //! timeout).
 //!
 //! str0m requires every mutation of an `Rtc` to be followed by draining its output
 //! to a timeout before the next one. The agent owns that cycle: [`Agent::rtc`] is
 //! read only, and the [`RtcMut`] guard from [`Agent::rtc_mut`] drains when dropped,
-//! queueing the events for [`Agent::next`].
+//! queueing the events for [`Agent::drive`].
 //!
 //! A dual-stack socket (`[::]`) reports an IPv4 peer as an IPv4-mapped IPv6
 //! address and refuses a send to a real `V4` destination. Neither form leaks past
@@ -18,7 +18,18 @@
 mod agent;
 mod wire;
 
+/// str0m 0.26 debug-logs raw events with their entire plaintext payload before
+/// returning them. Scope suppression to the synchronous poll, including the
+/// second poll used to pair an encrypted transmit with its raw event.
+pub(crate) fn poll_output(rtc: &mut str0m::Rtc, raw_packets: bool) -> Result<str0m::Output, str0m::RtcError> {
+	if raw_packets {
+		tracing::dispatcher::with_default(&tracing::Dispatch::none(), || rtc.poll_output())
+	} else {
+		rtc.poll_output()
+	}
+}
+
 #[cfg(test)]
 pub(crate) use agent::Driver;
-pub(crate) use agent::{Agent, Error, canonical};
+pub(crate) use agent::{Agent, Error, canonical, try_send};
 pub(crate) use wire::{INBOX, Inbound, Packet, Socket, reader};

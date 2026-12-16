@@ -7,7 +7,7 @@ its ICE driver, on crates.io str0m and its DTLS with rind as the crypto
 provider. The places str0m does not fit are handled at moq-webrtc's
 boundary or fixed upstream, and each is written down: the DTLS handshake
 racing ICE, the DTLS timeout's type, one `b=` line per media section, and
-retransmits that cannot be charged to a rate cap.
+charging retransmits to a rate cap.
 
 Non-goals: TURN; DTLS 1.3 as a requirement; data channels; a fork or a
 vendored copy before a fix has been shown to need one.
@@ -30,10 +30,14 @@ up: one `b=` line per SDP media section
 ([moq-dev/moq#7373](https://github.com/moq-dev/moq/pull/7373)), DTLS
 retransmits running out before ICE connects
 ([moq-dev/moq#7379](https://github.com/moq-dev/moq/pull/7379)), no hook to
-charge or serve NACK resends ([rtc-pacing](/quest/0.22.x/rtc-pacing.md)), and
+charge or serve NACK resends, and
 `std::time::Instant` in a `kio::clock` workspace. Vendoring landed on
 2026-11-07 ([moq-dev/moq#8163](https://github.com/moq-dev/moq/pull/8163))
 with a trim of what MoQ did not use.
+
+Decided 2026-12-14 (afk, /quest-afk): charge WHEP repairs at the UDP
+boundary. Upstream str0m exposes both the datagram and its plaintext RTP
+metadata, so no internal NACK hook is needed.
 
 What still holds from that plan:
 
@@ -59,7 +63,3 @@ on evidence that a needed fix cannot land any other way.
 Docs a change makes stale (crate names, `doc/lib/rs`,
 `doc/setup/upgrade.md`, other quests naming a crate or module) change in the
 PR that makes them stale.
-
-## Related
-
-- [moq-webrtc paces WHEP viewers](/quest/0.22.x/rtc-pacing.md) - needs retransmits charged to the cap, which upstream has no hook for

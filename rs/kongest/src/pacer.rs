@@ -1,5 +1,7 @@
 //! Pacing of packet transmissions.
 
+pub(crate) mod payload;
+
 use kio::clock::Instant;
 use std::time::Duration;
 

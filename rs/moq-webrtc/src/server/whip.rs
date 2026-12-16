@@ -114,8 +114,9 @@ pub struct Request<'a> {
 	/// A live cap on the media the publisher sends, or `None` (the default) to never cap it.
 	///
 	/// [`accept`] steers the encoder under it with TIAS and REMB and closes a session that runs
-	/// past the cap plus its burst. Clones share the cap, so every session handed a clone is
-	/// capped at it, each on its own.
+	/// past the cap plus its burst. This counts authenticated RTP payload even for
+	/// incomplete frames, excluding padding and redundant RTX probes. Clones
+	/// share the cap, with independent credit for each session.
 	pub rate: Option<moq_net::bandwidth::Limit>,
 }
 
@@ -189,7 +190,9 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	// and a guard the session task holds for its lifetime (unregisters on exit).
 	let mux = server.mux();
 	let (creds, inbound, registration) = mux.register();
+	let raw_packets = rate.is_some();
 	let mut rtc = session::rtc_config()
+		.enable_raw_packets(raw_packets)
 		.set_local_ice_credentials(creds)
 		.build(kio::clock::now().into_std());
 	for addr in mux.candidates() {
@@ -209,7 +212,7 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 
 	let resource_id = sdp::new_resource_id();
 	let socket = crate::ice::Socket::new(mux.socket(), mux.candidates().to_vec(), inbound)?;
-	let mut session = session::Session::ingest(rtc, socket, sink)?;
+	let mut session = session::Session::ingest(rtc, socket, sink, raw_packets)?;
 	let mut cap = None;
 	if let Some(mut rate) = rate {
 		cap = rate.get();

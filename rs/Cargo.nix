@@ -22729,6 +22729,10 @@ rec {
             features = [ "runtime" ];
           }
           {
+            name = "kongest";
+            packageId = "kongest";
+          }
+          {
             name = "kuic-sock";
             packageId = "kuic-sock";
           }

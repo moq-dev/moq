@@ -5046,6 +5046,7 @@ dependencies = [
  "hang",
  "kio",
  "kla",
+ "kongest",
  "kuic-sock",
  "moq-crypto",
  "moq-mux",
