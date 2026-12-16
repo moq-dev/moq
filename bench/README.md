@@ -727,13 +727,13 @@ process CPU (user + system, every thread) per MB into
 `$MOQ_BENCH_DIR/<runner>.json`. `MOQ_BENCH_SECONDS` sets each case's time
 budget (default 1); every received frame is checked byte for byte.
 
-The binding benchmark itself lives in
-[rust2](https://github.com/kixel-ai/rust2/blob/main/bench/ffi/README.md), with
-the UniFFI fork whose changes it measures: its `just bench-ffi` runs these
-runners nightly at a pinned moq revision, against the fork, and reports each
-wrapper's ratio to Rust. So that they keep working here, moq's Weekly workflow runs every
-runner at a token budget without measuring it: `just gh nightly bindings` on
-Linux, and `just swift bench` in a separate macOS job.
+MoQ's Weekly workflow runs these binding runners at a token budget as unmeasured
+smoke checks so they keep working here: `just gh nightly bindings` on Linux, and
+`just swift bench` in a separate macOS job. Binding overhead is no longer
+measured against these runners in rust2 (its UniFFI fork and `just bench-ffi`
+harness were retired); [rust2](https://github.com/kixel-ai/rust2/blob/main/bench/ffi/README.md)
+now measures `rust2-ffi` bindings with `just ffi bench` against its own exporter
+stand-in.
 
 ## Headless JS packages
 
@@ -1042,7 +1042,7 @@ Malformed, empty, nonfinite, or duplicate measurements fail validation. The
 weekly artifacts retain the reports, raw JS output, nextest JUnit reports, and
 each swole run's `--report` JSON, with every measure it took (CPU time, page
 faults, context switches, and the perf counters the runner allows), for 45 days. Relay load, audio
-quality, and the binding runners (measured in rust2, above) do not enter the
+quality, and the binding runners (unmeasured smoke checks, above) do not enter the
 table.
 
 Render the table from the published history:
