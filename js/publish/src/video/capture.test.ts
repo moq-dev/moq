@@ -201,6 +201,7 @@ function frameSource() {
 		source: { frames, frameRate: 30 },
 		push: (timestamp: number) => controller.enqueue(new Frame(undefined, { timestamp }) as unknown as VideoFrame),
 		end: () => controller.close(),
+		fail: (error: Error) => controller.error(error),
 		[Symbol.dispose]() {
 			if (original) Object.defineProperty(globalThis, "VideoFrame", original);
 			else Reflect.deleteProperty(globalThis, "VideoFrame");
@@ -390,6 +391,30 @@ test("the held frame is closed when replaced, when an unread copy is dropped, an
 
 	capture.close();
 	expect(open()).toEqual([]);
+});
+
+test("a failed capture releases held and unread replays before readers see the error", async () => {
+	using input = frameSource();
+	const capture = new Capture({ source: input.source });
+	const effect = new Effect();
+	try {
+		const frames = await capture.out.frames.changed();
+		if (!frames) throw new Error("no fanout");
+		const reader = frames.subscribe(effect).getReader();
+		input.push(1_000);
+		(await reader.read()).value?.close();
+		const unread = frames.subscribe(effect).getReader();
+		expect(open()).toHaveLength(2);
+		const error = new Error("capture failed");
+		input.fail(error);
+		await expect(reader.read()).rejects.toBe(error);
+		expect(open()).toEqual([]);
+		await expect(unread.read()).rejects.toBe(error);
+		await expect(frames.subscribe(effect).getReader().read()).rejects.toBe(error);
+	} finally {
+		effect.close();
+		capture.close();
+	}
 });
 
 test("a source that ends releases the held frame and still drains queued frames", async () => {

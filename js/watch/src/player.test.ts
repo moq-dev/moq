@@ -1,8 +1,8 @@
 import { expect, mock, test } from "bun:test";
-import { yieldNow } from "@moq/clock";
+import { Duration, yieldNow } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import { Bandwidth, Origin, Path } from "@moq/net";
-import { Signal } from "@moq/signals";
+import { Effect, Signal } from "@moq/signals";
 import { waitFor } from "./wait-for.test-util.ts";
 import { stubSupport } from "./webcodecs.test-util.ts";
 
@@ -83,6 +83,70 @@ test("Player owns the shared pipeline and feeds output policy into decoders", as
 		expect(player.textRenderer.in.enabled.peek()).toBe(false);
 	} finally {
 		player.close();
+	}
+});
+
+test("a paused player without a canvas stops downloading after its first paced frame", async () => {
+	const original = Object.getOwnPropertyDescriptor(globalThis, "VideoDecoder");
+	const ready = Promise.withResolvers<VideoDecoderInit>();
+	Object.defineProperty(globalThis, "VideoDecoder", {
+		configurable: true,
+		value: class {
+			static async isConfigSupported() {
+				return { supported: true };
+			}
+			constructor(callbacks: VideoDecoderInit) {
+				ready.resolve(callbacks);
+			}
+			configure() {}
+			close() {}
+		},
+	});
+	const origin = new Origin.Producer();
+	const name = Path.from("paused");
+	const publication = origin.route(name);
+	publication.broadcast.createTrack("video");
+	const video = Catalog.VideoConfigSchema.parse({ codec: "vp8", container: { kind: "legacy" } });
+	const paused = new Signal(true);
+	const player = new Player({
+		origin,
+		name,
+		paused,
+		delay: "instant",
+		catalogFormat: "manual",
+		catalog: { video: { renditions: { video } } },
+		video: { visible: "always" },
+	});
+	const scope = new Effect();
+	try {
+		const reader = player.video.frames.subscribe(scope).getReader();
+		const codec = await ready.promise;
+		const clock = player.sync.track({ target: new Signal<Duration | undefined>(undefined) });
+		scope.cleanup(() => clock.close());
+		clock.received(Duration.ZERO);
+		const picture = {
+			timestamp: 0,
+			clone() {
+				return { ...this };
+			},
+			close() {},
+		};
+		codec.output(picture as unknown as VideoFrame);
+		const frame = (await reader.read()).value;
+		expect(frame?.timestamp).toBe(0);
+		frame?.close();
+		await yieldNow();
+		expect(player.video.in.enabled.peek()).toBe(false);
+		paused.set(false);
+		await yieldNow();
+		expect(player.video.in.enabled.peek()).toBe(true);
+	} finally {
+		scope.close();
+		player.close();
+		publication.broadcast.close();
+		origin.close();
+		if (original) Object.defineProperty(globalThis, "VideoDecoder", original);
+		else Reflect.deleteProperty(globalThis, "VideoDecoder");
 	}
 });
 

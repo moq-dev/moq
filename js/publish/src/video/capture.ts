@@ -1,6 +1,6 @@
 import { Duration, Instant, now, sleepUntil } from "@moq/clock";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, race, Signal } from "@moq/signals";
-import { Fanout } from "../fanout.ts";
+import { Distributor, type Fanout } from "@moq/video";
 import * as MediaClock from "../media-clock.ts";
 import { TrackProcessor } from "./processor.ts";
 import { normalizeSource, type Source } from "./types.ts";
@@ -22,9 +22,11 @@ type CaptureDisplay = { width: number; height: number; scale?: number };
 
 /** Signals the capture derives. */
 export type CaptureOutput = {
-	// The captured frames, replaced whenever the source changes. Subscribe for a stream of your own,
-	// starting with a copy of the current picture; each reader owns the frames it receives and must
-	// close them.
+	/**
+	 * Captured frames, replaced whenever the source changes. A subscriber starts with a copy of
+	 * the current picture and must close each frame it receives. Use
+	 * `latestFrame(effect, capture.out.frames)` to follow replacements and borrow the latest.
+	 */
 	frames: Getter<Fanout<VideoFrame> | undefined>;
 	// The captured dimensions and source scale, sampled together for each frame.
 	display: Getter<{ width: number; height: number; scale?: number } | undefined>;
@@ -112,7 +114,7 @@ const REPEAT = Duration.millis(250);
 // late viewer, an encoder resuming after a demand gap) waits for a change that may never come. For
 // the readers already attached, the held frame repeats once the source is quiet for REPEAT.
 // Video only: replaying audio would repeat sound.
-class Frames extends Fanout<VideoFrame> {
+class Frames extends Distributor<VideoFrame> {
 	// The newest frame through, owned here and dropped once closed. Boxed because the source pull
 	// that fills it is built before super().
 	readonly #held: Held;
@@ -335,8 +337,8 @@ class Frames extends Fanout<VideoFrame> {
 		);
 	}
 
-	override close(): void {
-		super.close();
+	override close(failure?: { error: unknown }): void {
+		super.close(failure);
 		this.#held.frame?.close();
 		this.#held.frame = undefined;
 

@@ -128,6 +128,10 @@ export * as Clock from "@moq/clock";
 
 export type Delay = Clock.Duration | "auto" | "instant";
 
+export interface Fanout<T> {
+	subscribe(effect: Signals.Effect, queue?: number): ReadableStream<T>;
+}
+
 export * as Hang from "@moq/hang";
 
 export * as Net from "@moq/net";
@@ -254,6 +258,7 @@ export namespace Video {
 	export class Decoder {
 		constructor(props: Video.DecoderProps);
 		close(): void;
+		readonly frames: Fanout<VideoFrame>;
 		readonly in: Signals.Readonlys<Video.DecoderInput>;
 		readonly out: Signals.Readonlys<Video.DecoderOutput>;
 		readonly source: Video.Source;
@@ -341,6 +346,8 @@ export namespace Video {
 }
 
 export function assets(url: URL | string): void;
+
+export function latestFrame(effect: Signals.Effect, frames: Fanout<VideoFrame> | Signals.Getter<Fanout<VideoFrame> | undefined>): Signals.Getter<VideoFrame | undefined>;
 
 export function toHang(msf: Catalog, base?: Net.Path.Valid): Hang.Catalog.Root;
 ```

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
 import { Effect } from "@moq/signals";
-import { Fanout } from "./fanout.ts";
+import { Distributor } from "./fanout.ts";
 
 // A stream we can feed by hand, so a test controls exactly when values arrive.
 function pushable<T>(): { stream: ReadableStream<T>; push: (value: T) => void; close: () => void } {
@@ -52,14 +52,14 @@ describe("Fanout", () => {
 		for (const queue of INVALID_QUEUES) {
 			const source = new ReadableStream<number>();
 
-			expect(() => new Fanout(source, { queue })).toThrow(RangeError);
+			expect(() => new Distributor(source, { queue })).toThrow(RangeError);
 			expect(source.locked).toBe(false);
 		}
 	});
 
 	test("rejects invalid per-reader queue limits", () => {
 		const source = pushable<number>();
-		const fanout = new Fanout(source.stream);
+		const fanout = new Distributor(source.stream);
 		const effect = new Effect();
 
 		for (const queue of INVALID_QUEUES) {
@@ -73,7 +73,7 @@ describe("Fanout", () => {
 	// The whole point: one source, several encoders, none of them stealing from the others.
 	test("delivers every value to every reader", async () => {
 		const source = pushable<number>();
-		const fanout = new Fanout(source.stream);
+		const fanout = new Distributor(source.stream);
 		const effect = new Effect();
 
 		const a = fanout.subscribe(effect);
@@ -93,7 +93,7 @@ describe("Fanout", () => {
 	// A second reader used to be impossible: pipeThrough/getReader locks the one stream.
 	test("lets a reader attach after another is already reading", async () => {
 		const source = pushable<number>();
-		const fanout = new Fanout(source.stream);
+		const fanout = new Distributor(source.stream);
 		const effect = new Effect();
 
 		const a = fanout.subscribe(effect);
@@ -114,7 +114,7 @@ describe("Fanout", () => {
 	// Head-of-line blocking would be worse than dropping: the source is a live capture.
 	test("drops a slow reader's oldest without starving the others", async () => {
 		const source = pushable<number>();
-		const fanout = new Fanout(source.stream, { queue: 2 });
+		const fanout = new Distributor(source.stream, { queue: 2 });
 		const effect = new Effect();
 
 		const slow = fanout.subscribe(effect);
@@ -135,7 +135,7 @@ describe("Fanout", () => {
 
 	test("stops delivering once its effect is torn down", async () => {
 		const source = pushable<number>();
-		const fanout = new Fanout(source.stream);
+		const fanout = new Distributor(source.stream);
 		const effect = new Effect();
 
 		const stream = fanout.subscribe(effect);
@@ -153,7 +153,7 @@ describe("Fanout", () => {
 	// close it out from under the other. Content equality can't catch that; identity can.
 	test("gives each reader its own copy", async () => {
 		const source = pushable<{ id: number }>();
-		const fanout = new Fanout(source.stream, {
+		const fanout = new Distributor(source.stream, {
 			clone: (value) => ({ ...value }),
 			release: () => {},
 		});
@@ -181,7 +181,7 @@ describe("Fanout", () => {
 		const source = pushable<{ id: number }>();
 		const released: number[] = [];
 
-		const fanout = new Fanout(source.stream, {
+		const fanout = new Distributor(source.stream, {
 			queue: 1,
 			clone: (value) => ({ ...value }),
 			release: (value) => released.push(value.id),
@@ -210,7 +210,7 @@ describe("Fanout", () => {
 		const source = pushable<{ id: number }>();
 		const released: number[] = [];
 
-		const fanout = new Fanout(source.stream, { release: (value) => released.push(value.id) });
+		const fanout = new Distributor(source.stream, { release: (value) => released.push(value.id) });
 
 		source.push({ id: 7 });
 		await flush();
@@ -229,7 +229,7 @@ describe("Fanout", () => {
 			},
 		});
 
-		const fanout = new Fanout(source);
+		const fanout = new Distributor(source);
 		const effect = new Effect();
 
 		const a = fanout.subscribe(effect).getReader();
@@ -262,7 +262,7 @@ describe("Fanout", () => {
 			},
 		});
 
-		const fanout = new Fanout(source);
+		const fanout = new Distributor(source);
 		await flush();
 
 		fanout.close();
@@ -277,7 +277,7 @@ describe("Fanout", () => {
 
 	test("a reader that wasn't waiting drains its queue before the source's end", async () => {
 		const source = pushable<number>();
-		const fanout = new Fanout(source.stream);
+		const fanout = new Distributor(source.stream);
 		const effect = new Effect();
 
 		const stream = fanout.subscribe(effect);
@@ -298,7 +298,7 @@ describe("Fanout", () => {
 	test("the owner's close after a clean end still discards what readers queued", async () => {
 		const source = pushable<number>();
 		const released: number[] = [];
-		const fanout = new Fanout(source.stream, { release: (value) => released.push(value) });
+		const fanout = new Distributor(source.stream, { release: (value) => released.push(value) });
 		const effect = new Effect();
 
 		const stream = fanout.subscribe(effect);
@@ -315,7 +315,7 @@ describe("Fanout", () => {
 
 	test("closes its readers when the source ends", async () => {
 		const source = pushable<number>();
-		const fanout = new Fanout(source.stream);
+		const fanout = new Distributor(source.stream);
 		const effect = new Effect();
 
 		const stream = fanout.subscribe(effect);

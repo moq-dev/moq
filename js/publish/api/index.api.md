@@ -440,4 +440,6 @@ export namespace Video {
 }
 
 export function assets(url: URL | string): void;
+
+export function latestFrame(effect: Signals.Effect, frames: Fanout<VideoFrame> | Signals.Getter<Fanout<VideoFrame> | undefined>): Signals.Getter<VideoFrame | undefined>;
 ```

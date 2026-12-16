@@ -273,9 +273,15 @@ export class Player {
 			const visible = effect.get(this.renderer.out.visible);
 			const enabled = effect.get(this.in.enabled);
 			const paused = enabled && effect.get(this.in.paused);
-			this.#videoEnabled.set(
-				videoEnabled(enabled, visible, paused, paused && visible && !!effect.get(this.renderer.painted)),
-			);
+			// A custom compositor has no canvas paint to wait for. Its stream starts with
+			// the first paced picture, which can come after the built-in startup poster.
+			const ready =
+				paused &&
+				visible &&
+				(effect.get(this.in.video.canvas)
+					? !!effect.get(this.renderer.painted)
+					: effect.get(this.video.out.paced));
+			this.#videoEnabled.set(videoEnabled(enabled, visible, paused, ready));
 		});
 	}
 

@@ -91,6 +91,11 @@ catalog-bench:
     uv run --no-project python ../sh/js/install.py frozen
     bun publish/bench/catalog.ts
 
+# Sweep paced video frame distribution over decoders x readers.
+video-fanout-bench:
+    uv run --no-project python ../sh/js/install.py frozen
+    bun video/bench/fanout.ts
+
 # Sweep QMux record decoding over record size x frames per record.
 qmux-record-bench:
     uv run --no-project python ../sh/js/install.py frozen

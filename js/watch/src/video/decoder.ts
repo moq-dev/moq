@@ -3,7 +3,7 @@ import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Moq from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Inputs, Once, type Readonlys, Signal } from "@moq/signals";
-import { rotateDimensions } from "@moq/video";
+import { Distributor, type Fanout, rotateDimensions } from "@moq/video";
 import { base64ToBytes } from "../base64.ts";
 import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback.ts";
 import { videoBuffering } from "../flow.ts";
@@ -89,9 +89,11 @@ export type DecoderOutput = {
 	/**
 	 * The current frame to render.
 	 *
-	 * @internal Feeds the renderer; a `VideoFrame` cannot leave the decoding thread.
+	 * @internal Borrowed by the built-in renderer on the decoding thread.
 	 */
 	frame: Getter<VideoFrame | undefined>;
+	/** @internal A canvas-free player can pause after delivering its first paced picture. */
+	paced: Getter<boolean>;
 
 	/**
 	 * Whether the current frame weaves two fields, per the rendition that decoded it.
@@ -132,12 +134,24 @@ export class Decoder {
 	readonly source: Source;
 	/** The clock that schedules playback. */
 	readonly sync: Sync;
+	readonly #frames = new Distributor<VideoFrame>(undefined, {
+		clone: (frame) => frame.clone(),
+		release: (frame) => frame.close(),
+	});
+	/**
+	 * Paced pictures from the active rendition, starting with the next frame. Subscriptions
+	 * survive rendition changes and end on decoder close. Each reader must close its own
+	 * frames. Use `latestFrame(effect, decoder.frames)` to borrow just the newest picture.
+	 */
+	readonly frames: Fanout<VideoFrame> = this.#frames;
+
 	// Video's hold on the clock: its target, startup span, arrivals, and paced frames.
 	readonly #clock: Track;
 
 	readonly #out = {
 		error: new Signal<Error | undefined>(undefined),
 		frame: new Signal<VideoFrame | undefined>(undefined),
+		paced: new Signal(false),
 		interlaced: new Signal<boolean>(false),
 		timestamp: new Signal<Duration | undefined>(undefined),
 		display: new Signal<{ width: number; height: number } | undefined>(undefined),
@@ -167,7 +181,13 @@ export class Decoder {
 	// What each rendition delivered, for the feedback a viewer reports.
 	#tally = new Tally();
 
+	#publish(frame: VideoFrame): void {
+		this.#frames.publish(frame);
+		this.#out.paced.set(true);
+	}
+
 	#clearCurrentFrame(): void {
+		this.#out.paced.set(false);
 		this.#out.frame.update((prev) => {
 			prev?.close();
 			return undefined;
@@ -338,6 +358,9 @@ export class Decoder {
 		const predecessor = previous?.path === active.path ? previous.consumer : undefined;
 
 		const rendition = new Rendition({
+			onFrame: (track, frame) => {
+				if (track === this.#active.peek()) this.#publish(frame);
+			},
 			sync: this.sync,
 			clock: this.#clock,
 			broadcast: active,
@@ -396,6 +419,9 @@ export class Decoder {
 
 			// Promote the rendition; #runActive will be in charge of it now.
 			this.#active.set(rendition);
+			// A replacement has already played its handoff picture while it was pending.
+			const frame = rendition.frame.peek();
+			if (frame && rendition.timestamp.peek() !== undefined) this.#publish(frame);
 
 			// This effect is done; close it to avoid a useless re-run.
 			effect.close();
@@ -539,12 +565,13 @@ export class Decoder {
 	/** Stop and release everything this holds. */
 	close() {
 		this.#clearCurrentFrame();
-
+		this.#frames.close();
 		this.#signals.close();
 	}
 }
 
 interface RenditionProps {
+	onFrame: (track: Rendition, frame: VideoFrame) => void;
 	sync: Sync;
 	// Video's hold on the clock, shared by every rendition: their frames are one timeline.
 	clock: Track;
@@ -573,6 +600,7 @@ interface RenditionProps {
 
 /** One rendition's playback through one WebCodecs decoder. */
 class Rendition {
+	readonly #onFrame: RenditionProps["onFrame"];
 	error = new Signal<Error | undefined>(undefined);
 	sync: Sync;
 	clock: Track;
@@ -640,6 +668,7 @@ class Rendition {
 	#signals = new Effect();
 
 	constructor(props: RenditionProps) {
+		this.#onFrame = props.onFrame;
 		this.sync = props.sync;
 		this.clock = props.clock;
 		this.broadcast = props.broadcast;
@@ -765,6 +794,8 @@ class Rendition {
 						return;
 					}
 
+					// Deliver each paced picture before the renderer signal can coalesce a burst.
+					this.#onFrame(this, frame);
 					this.timestamp.set(timestamp);
 
 					// Trim the decode buffer as frames are rendered

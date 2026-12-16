@@ -519,6 +519,74 @@ async function guardedPlayback(
 	};
 }
 
+it("clones paced frames only for attached readers, independently of the renderer", async () => {
+	const playback = await guardedPlayback("legacy", [sample(0n, 0)]);
+	const effect = new Effect();
+	try {
+		const { decoder, pictures } = playback;
+		const before = pictures.length;
+		playback.emit(1);
+		await waitFor(decoder.out.timestamp, (timestamp) => timestamp?.asMicros() === 1);
+		// Codec output, rendition and renderer. No extra copy for the idle stream.
+		expect(pictures.length - before).toBe(3);
+
+		const a = decoder.frames.subscribe(effect).getReader();
+		const b = decoder.frames.subscribe(effect).getReader();
+		playback.emit(2);
+		playback.emit(3);
+		for (const timestamp of [2, 3]) {
+			const first = defined((await a.read()).value);
+			const second = defined((await b.read()).value);
+			expect(first.timestamp).toBe(timestamp);
+			expect(second.timestamp).toBe(timestamp);
+			first.close();
+			expect((second as unknown as Picture).closed).toBe(false);
+			second.close();
+		}
+		expect((decoder.out.frame.peek() as unknown as Picture).closed).toBe(false);
+		await a.cancel();
+		await b.cancel();
+		const after = pictures.length;
+		playback.emit(4);
+		await waitFor(decoder.out.timestamp, (timestamp) => timestamp?.asMicros() === 4);
+		expect(pictures.length - after).toBe(3);
+	} finally {
+		effect.close();
+		playback.close();
+	}
+	expect(playback.pictures.every((picture) => picture.closed)).toBe(true);
+});
+
+it("keeps readers across promotion and drains queued frames when the decoder closes", async () => {
+	const playback = await guardedPlayback("legacy", [sample(0n, 0)]);
+	const effect = new Effect();
+	try {
+		const { decoder } = playback;
+		const reader = decoder.frames.subscribe(effect).getReader();
+		decoder.frames.subscribe(effect);
+		playback.emit(200_000);
+		const first = defined((await reader.read()).value);
+		expect(first.timestamp).toBe(200_000);
+		first.close();
+		playback.switchRendition();
+		await waitFor(playback.codecs, (count) => count === 2);
+		playback.emit(0);
+		await yieldNow();
+		playback.emit(210_000);
+		const replacement = defined((await reader.read()).value);
+		expect(replacement.timestamp).toBe(210_000);
+		const pending = reader.read();
+		decoder.close();
+		expect((await pending).done).toBe(true);
+		expect((replacement as unknown as Picture).closed).toBe(false);
+		replacement.close();
+		expect(playback.pictures.every((picture) => picture.closed)).toBe(true);
+	} finally {
+		effect.close();
+		playback.close();
+	}
+});
+
 for (const kind of ["legacy", "cmaf"] as const) {
 	for (const teardown of ["replacement", "disable", "failure", "close"] as const) {
 		it(`releases late ${kind} output after ${teardown} without retaining a clone`, async () => {
@@ -1637,6 +1705,8 @@ it("buffered video holds its poster until its own span reaches the floor", async
 	const playback = await guardedPlayback("legacy", [], [], true, 1000);
 	if (!playback.track) throw new Error("missing video track");
 	const group = hooks.createEmpty(playback.track, 0n);
+	const effect = new Effect();
+	const reader = playback.decoder.frames.subscribe(effect).getReader();
 	try {
 		group.writeFrame(legacyFrame(Duration.micros(0)));
 		await waitFor(playback.decoder.out.frame, (value) => value?.timestamp === 0);
@@ -1648,7 +1718,14 @@ it("buffered video holds its poster until its own span reaches the floor", async
 		group.writeFrame(legacyFrame(Duration.micros(100_000)));
 		await clock.advance(40);
 		expect(playback.decoder.out.frame.peek()?.timestamp).toBe(40_000);
+		// Only the two paced pictures, with no extra copy of the startup poster.
+		for (const timestamp of [0, 40_000]) {
+			const frame = defined((await reader.read()).value);
+			expect(frame.timestamp).toBe(timestamp);
+			frame.close();
+		}
 	} finally {
+		effect.close();
 		group.finish();
 		playback.close();
 		clock.installed.close();

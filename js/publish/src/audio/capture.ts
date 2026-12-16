@@ -2,8 +2,8 @@ import * as Browser from "@moq/browser";
 import { Duration, now, wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import { type Computed, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+import { Distributor, type Fanout } from "@moq/video";
 import { hosted } from "../assets.ts";
-import { Fanout } from "../fanout.ts";
 import * as MediaClock from "../media-clock.ts";
 import { follow } from "../media-timeline.ts";
 // A blob: URL, or a hosted file when assets() is set; see vite-plugin-worklet.
@@ -172,7 +172,7 @@ export class Capture {
 	#runSamples(source: SampleSource, effect: Effect): void {
 		const { sampleRate, channelCount } = source;
 
-		const fanout = new Fanout(source.samples.pipeThrough(planar()), { queue: QUEUE });
+		const fanout = new Distributor(source.samples.pipeThrough(planar()), { queue: QUEUE });
 		effect.cleanup(() => fanout.close());
 
 		effect.set(this.#out.format, { sampleRate, channelCount }, undefined);
@@ -186,7 +186,7 @@ export class Capture {
 		// Keep the readers attached across graph swaps. A new Fanout would consume the first quantum
 		// before an encoder could subscribe to it.
 		let output!: ReadableStreamDefaultController<AudioFrame>;
-		const frames = new Fanout(
+		const frames = new Distributor(
 			new ReadableStream<AudioFrame>(
 				{
 					start(controller) {
