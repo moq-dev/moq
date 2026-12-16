@@ -30,12 +30,13 @@ import {
 	routeHops,
 } from "./internal.ts";
 import * as Path from "./path.ts";
-import { type Filing, Ranking, Front as RouteFront } from "./ranking.ts";
+import { admitted, bestAmong, type Filing, Ranking, Front as RouteFront } from "./ranking.ts";
 import { type Alternates, Front } from "./resume.ts";
 import { closeUnwanted } from "./util/announce.ts";
 import {
 	type Advertised,
 	type Advertisements,
+	type Exactly,
 	type InterestListener,
 	registerWire,
 	type Served,
@@ -52,36 +53,155 @@ class Scope {
 	readonly root: Path.Valid;
 	/** The absolute prefixes this handle reaches; unset for every path. */
 	readonly allowed?: Path.Prefixes;
+	/**
+	 * The absolute exact paths this handle is limited to within `allowed`: each reaches itself but
+	 * nothing beneath it, unless that is one of them too. Unset for no limit. Only local filtering:
+	 * what the handle asks its peer about stays `allowed`.
+	 */
+	readonly exact?: ReadonlySet<Path.Valid>;
 
-	constructor(root: Path.Valid, allowed?: Path.Prefixes) {
+	constructor(root: Path.Valid, allowed?: Path.Prefixes, exact?: ReadonlySet<Path.Valid>) {
 		this.root = root;
 		this.allowed = allowed;
+		this.exact = exact;
 	}
 
 	narrow(root: Path.Valid, prefixes: Path.Prefixes): Scope {
 		const joined = Path.encode(Path.join(this.root, root));
-		const rooted = prefixes.rooted(joined);
-		const allowed = this.allowed?.intersect(rooted) ?? rooted;
-		if (allowed.size === 0) throw new Error("origin scopes do not overlap");
-		return new Scope(joined, allowed);
+		return this.#limit(joined, prefixes.rooted(joined), this.exact);
 	}
 
-	matches(path: Path.Valid): boolean {
-		return this.allowed?.matches(path) ?? true;
+	/** {@link narrow}, limited to exactly the root-relative `paths`. Mirrors rs/moq-net's `scope_exact`. */
+	narrowExact(root: Path.Valid, paths: Iterable<Path.Valid>): Scope {
+		const joined = Path.encode(Path.join(this.root, root));
+		const absolute = [...paths].map((path) => Path.encode(Path.join(joined, path)));
+		return this.#limit(joined, new Path.Prefixes(absolute.map((path) => Path.Prefix.parse(path))), absolute);
 	}
 
 	/**
-	 * Where a claim at the absolute `prefix` is filed, so each place serves its whole subtree:
-	 * the prefix itself when this scope covers it, and otherwise each of its prefixes beneath
-	 * it, with how many segments beneath the claim's prefix it lies. Mirrors rs/moq-net's `filed`.
+	 * This scope rooted at `root`, narrowed to `rooted` and, when given, to exactly the `paths` it
+	 * already reaches. With exact paths, `allowed` keeps only the prefixes naming them, so it never
+	 * holds one a dropped exact path left behind. Mirrors rs/moq-net's `OriginScope::limit`.
 	 */
-	filed(prefix: Path.Valid): [Path.Valid, bigint][] {
-		if (!this.allowed || this.allowed.matches(prefix)) return [[prefix, 0n]];
+	#limit(root: Path.Valid, rooted: Path.Prefixes, paths?: Iterable<Path.Valid>): Scope {
+		let allowed = this.allowed?.intersect(rooted) ?? rooted;
+		let exact: Set<Path.Valid> | undefined;
+		if (paths) {
+			exact = new Set();
+			for (const path of paths) if (allowed.matches(path) && this.admits(path)) exact.add(path);
+			allowed = allowed.intersect(new Path.Prefixes([...exact].map((path) => Path.Prefix.parse(path))));
+		}
+		if (allowed.size === 0) throw new Error("origin scopes do not overlap");
+		return new Scope(root, allowed, exact);
+	}
+
+	/** Every path at or above one of the exact paths, built on first use. */
+	#covered?: Set<string>;
+
+	/** The exact paths in order, built on first use. */
+	#sorted?: Path.Valid[];
+
+	/** The exact paths at or beneath `prefix`: itself looked up, the rest the run starting `prefix/`. */
+	*#exactFrom(prefix: Path.Valid): Generator<Path.Valid> {
+		if (!this.exact) return;
+		if (prefix === Path.empty()) {
+			yield* this.exact;
+			return;
+		}
+		if (this.exact.has(prefix)) yield prefix;
+		this.#sorted ??= [...this.exact].sort();
+		const sorted = this.#sorted;
+		const below = `${prefix}/`;
+		let lo = 0;
+		let hi = sorted.length;
+		while (lo < hi) {
+			const mid = (lo + hi) >>> 1;
+			if (sorted[mid] < below) lo = mid + 1;
+			else hi = mid;
+		}
+		for (; sorted[lo]?.startsWith(below); lo++) yield sorted[lo];
+	}
+
+	/** Whether one of the exact paths at or beneath the absolute `prefix` passes `test`; true for no limit. */
+	some(prefix: Path.Valid, test: (path: Path.Valid) => boolean): boolean {
+		if (!this.exact) return true;
+		for (const path of this.#exactFrom(prefix)) if (test(path)) return true;
+		return false;
+	}
+
+	/**
+	 * Whether an advertisement filed at or above the absolute `from`, limited to `only` when
+	 * given, serves a path at or beneath `from` that this scope may ask for: for one that serves
+	 * only the path it is filed at (`alone`), that path. Mirrors rs/moq-net's `TableCursor::shares`.
+	 */
+	shares(from: Path.Valid, only: Exactly | undefined, alone?: Path.Valid): boolean {
+		if (!only) return true;
+		if (alone !== undefined) return Path.hasPrefix(from, alone) && this.matches(alone);
+		// Neither scope changes once made, so each row is worked out once, not on every route change.
+		let known = this.#shared.get(only);
+		if (!known) {
+			known = new Map();
+			this.#shared.set(only, known);
+		}
+		let shares = known.get(from);
+		if (shares === undefined) {
+			shares = only.some(from, (path) => this.matches(path));
+			known.set(from, shares);
+		}
+		return shares;
+	}
+
+	/** What {@link shares} found, by the advertising handle's limit and then the row. */
+	#shared = new WeakMap<Exactly, Map<Path.Valid, boolean>>();
+
+	matches(path: Path.Valid): boolean {
+		return (this.allowed?.matches(path) ?? true) && this.admits(path);
+	}
+
+	/** Whether the absolute `path` itself survives the exact paths: one of them. */
+	admits(path: Path.Valid): boolean {
+		return this.exact?.has(path) ?? true;
+	}
+
+	/** Whether a route at the absolute `prefix` covers one of the exact paths: one at or beneath it. */
+	reaches(prefix: Path.Valid): boolean {
+		if (!this.exact) return true;
+		if (!this.#covered) {
+			this.#covered = new Set([""]);
+			for (const exact of this.exact) {
+				for (let at = exact.indexOf("/"); at !== -1; at = exact.indexOf("/", at + 1)) {
+					this.#covered.add(exact.slice(0, at));
+				}
+				this.#covered.add(exact);
+			}
+		}
+		return this.#covered.has(prefix);
+	}
+
+	/**
+	 * Where a claim at the absolute `prefix` is filed, so each place serves its whole subtree,
+	 * with how many segments beneath the claim's prefix it lies: without exact paths the prefix
+	 * itself when this scope covers it, and otherwise each of its prefixes beneath it. With exact
+	 * paths, a claim made here (`spread`) is filed at every exact path at or beneath the prefix.
+	 * A peer's announcement is filed at the prefix alone when it is an exact path, and otherwise
+	 * at each exact path beneath it: it may be a broadcast, which serves nothing deeper. Mirrors
+	 * rs/moq-net's `filed`.
+	 */
+	filed(prefix: Path.Valid, spread = true): [Path.Valid, bigint][] {
+		if (!this.exact && (!this.allowed || this.allowed.matches(prefix))) return [[prefix, 0n]];
 		const depth = Path.parts(prefix).length;
-		return this.allowed
-			.toArray()
-			.map((member) => member.text as Path.Valid)
-			.filter((at) => Path.check(at) === undefined && Path.hasPrefix(prefix, at))
+		// With exact paths, a listing shows a route only at one of them, so the claim is filed at
+		// each it covers rather than at the prefixes naming them.
+		const places = this.exact
+			? !spread && this.exact.has(prefix)
+				? [prefix]
+				: [...this.#exactFrom(prefix)]
+			: (this.allowed?.toArray() ?? []).map((member) => member.text as Path.Valid);
+		return places
+			.filter(
+				(at) =>
+					Path.check(at) === undefined && Path.hasPrefix(prefix, at) && (this.allowed?.matches(at) ?? true),
+			)
 			.map((at) => [at, BigInt(Path.parts(at).length - depth)]);
 	}
 
@@ -106,9 +226,13 @@ class Scope {
 		const rooted = new Path.Prefixes([Path.Prefix.parse(Path.encode(Path.join(this.root, prefix)))]);
 		if (!this.allowed) return rooted;
 		// A grant can still name a path the wire refuses, past its limits or ending in an escaped
-		// `/`; no session could ask about it.
+		// `/`; no session could ask about it. Nor is a member holding no exact path listed.
 		const listed = this.allowed.intersect(rooted).toArray();
-		return new Path.Prefixes(listed.filter((member) => Path.tryDecode(member.text) !== undefined));
+		return new Path.Prefixes(
+			listed.filter(
+				(member) => Path.tryDecode(member.text) !== undefined && this.reaches(member.text as Path.Valid),
+			),
+		);
 	}
 
 	/** The root-relative prefixes this scope asks its peer about: its own, already disjoint. */
@@ -141,15 +265,28 @@ class Scope {
 
 	/** Whether this scope allows everything beneath the root-relative `prefix`. */
 	covers(prefix: Path.Valid): boolean {
-		if (!this.allowed) return true;
+		// An exact path never reaches what lies beneath it.
+		return !this.exact && this.allows(prefix);
+	}
+
+	/** Whether this scope allows the root-relative `path` itself. */
+	allows(path: Path.Valid): boolean {
+		if (this === Scope.all) return true;
 		// A peer's prefix may fit the wire alone and overflow once joined: nothing allowed lies there.
-		const path = Path.tryJoin(this.root, prefix);
-		return path !== undefined && Path.check(path) === undefined && this.allowed.matches(path);
+		const joined = Path.tryJoin(this.root, path);
+		return joined !== undefined && Path.check(joined) === undefined && this.matches(joined);
+	}
+
+	/** Whether this scope allows anything at or beneath the root-relative `prefix`. */
+	shows(prefix: Path.Valid): boolean {
+		if (this === Scope.all) return true;
+		const joined = Path.tryJoin(this.root, prefix);
+		return joined !== undefined && this.overlaps(joined);
 	}
 
 	/** Whether this scope allows anything beneath the absolute `prefix`. */
 	overlaps(prefix: Path.Valid): boolean {
-		return this.allowed?.overlaps(prefix) ?? true;
+		return (this.allowed?.overlaps(prefix) ?? true) && this.reaches(prefix);
 	}
 
 	/** The exact paths within this scope, relative to its root. */
@@ -180,15 +317,19 @@ class Scope {
 		if (cached) return cached;
 		const out = new Map<Path.Valid, readonly Advertised[]>();
 		const covering: [Path.Valid, Advertised[]][] = [];
-		const allowed = this.allowed;
 		const rootDepth = Path.parts(this.root).length;
 		for (const [path, candidates] of values) {
 			const relative = Path.stripPrefix(this.root, path);
 			const above = relative === null || relative === Path.empty();
 			if (above && !Path.hasPrefix(path, this.root)) continue;
 			// A route serves the whole subtree it is filed at, so it may serve this scope when the two overlap.
-			if (allowed && !allowed.overlaps(path)) continue;
-			const visible = candidates;
+			if (!this.overlaps(path)) continue;
+			// One limited to exact paths stays only while one of them, at or beneath both the row and the
+			// root, is a path this scope may ask for: whoever reads this row keeps those that serve the
+			// path asked for.
+			const from = above ? this.root : path;
+			const shown = ({ only, alone }: Advertised) => this.shares(from, only, alone);
+			const visible = candidates.every(shown) ? candidates : candidates.filter(shown);
 			if (visible.length === 0) continue;
 			if (!above) {
 				out.set(relative, visible);
@@ -344,8 +485,8 @@ interface Resolution {
 type Source = ServeState | broadcast.Consumer;
 type Picked = Filing & { readonly key: Source };
 
-function present({ key, route, exact }: Picked): Presented {
-	return { ref: key, route, exact, lost: key instanceof ServeState ? () => key.lost : undefined };
+function present({ key, route, exact, only, alone }: Picked): Presented {
+	return { ref: key, route, exact, only, alone, lost: key instanceof ServeState ? () => key.lost : undefined };
 }
 
 /** Whether `slot` still serves an older epoch while it waits on its identity's newer one: nobody joins it meanwhile. */
@@ -588,6 +729,8 @@ function nameable(path: Path.Valid): void {
 interface Created {
 	producer: broadcast.Producer;
 	front: broadcast.Consumer;
+	/** Its own path, when its handle is limited to exact paths: it shadows nothing beneath it. */
+	only?: Exactly;
 }
 
 // End a created broadcast the origin no longer routes. Consumer handles never end a produced
@@ -654,11 +797,28 @@ class OriginState {
 		return [pending, () => this.#listings.delete(pending)];
 	}
 
-	/** File or withdraw one advertisement before any request can reroute. */
-	file(prefix: Path.Valid, key: Source, route: WireRoute | undefined, originated: boolean): void {
+	/**
+	 * File or withdraw one advertisement before any request can reroute. One from a handle limited
+	 * to exact paths carries the limit: `only` those paths, or `alone` its filing.
+	 */
+	file(
+		prefix: Path.Valid,
+		key: Source,
+		route: WireRoute | undefined,
+		originated: boolean,
+		limit?: { readonly only?: Exactly; readonly alone?: Path.Valid },
+	): void {
 		const exact = key instanceof broadcast.Consumer;
 		const previous = this.filed.get(prefix)?.get(key);
-		const filing = route && { prefix, depth: Path.parts(prefix).length, arrival: arrival(key), route, exact };
+		const filing = route && {
+			prefix,
+			depth: Path.parts(prefix).length,
+			arrival: arrival(key),
+			route,
+			exact,
+			only: limit?.only,
+			alone: limit?.alone,
+		};
 		const change = (table: Map<Path.Valid, Ranking<Source>>) => {
 			let ranking = table.get(prefix);
 			if (filing) {
@@ -707,10 +867,18 @@ class OriginState {
 		return this.#active.get(path)?.front ?? new RouteFront(path, this.filed);
 	}
 
-	/** A broadcast above the path can win the tier but cannot answer the request. */
+	/**
+	 * A broadcast above the path can win the tier but cannot answer the request. One from a handle
+	 * limited to exact paths is no claim on a path outside them at all, as in Rust's
+	 * `RouteEntry::authorizes`: when the front puts one first, the best of the rest is found.
+	 */
 	best(path: Path.Valid, identity?: Identity.Valid, table = this.filed): Source | undefined {
 		const front = table === this.filed ? this.front(path) : new RouteFront(path, table);
-		const row = identity === undefined ? front.best() : front.of(identity);
+		let row = identity === undefined ? front.best() : front.of(identity);
+		if (row && (!admitted(row, path) || (identity === undefined && front.hides))) {
+			const pinned = identity === undefined ? undefined : { id: identity };
+			row = bestAmong(path, table, (filing) => admitted(filing, path), undefined, pinned);
+		}
 		return row?.exact && row.prefix !== path ? undefined : row?.key;
 	}
 
@@ -1132,8 +1300,10 @@ class OriginState {
 			const ranked: { entry: ServeState; depth: number; route: WireRoute }[] = [];
 			let depth = 0;
 			for (const prefix of coveringPrefixes(path)) {
-				for (const { key: entry, route } of this.filed.get(prefix)?.copies(identity) ?? []) {
+				for (const row of this.filed.get(prefix)?.copies(identity) ?? []) {
+					const { key: entry, route } = row;
 					if (!(entry instanceof ServeState) || (route.epoch ?? 0n) !== (epoch ?? 0n)) continue;
+					if (!admitted(row, path)) continue;
 					ranked.push({ entry, depth, route });
 				}
 				depth++;
@@ -1141,7 +1311,8 @@ class OriginState {
 			ranked.sort(
 				(a, b) => a.depth - b.depth || compareRoutes(a.route, b.route) || arrival(b.entry) - arrival(a.entry),
 			);
-			return ranked.map(({ entry }) => entry);
+			// A claim filed at nested exact paths is one route, however many of its filings admit the path.
+			return [...new Set(ranked.map(({ entry }) => entry))];
 		};
 		const routes = new Signal<readonly object[]>(entries());
 		const update = () => {
@@ -1281,10 +1452,23 @@ class OriginState {
 			const ranking = this.filed.get(prefix);
 			if (!ranking) continue;
 			if (exact || identity === undefined) {
+				// `source` here always resolved through a filing this path admits, or comes from
+				// `alternates`, which lists only such: every filing of one source carries its handle's
+				// one limit, so this admission check never fails. It stays as a guard.
 				const row = ranking.get(source);
-				if (row && row.route.identity === identity && (!row.exact || prefix === path)) return true;
+				if (row && row.route.identity === identity && (!row.exact || prefix === path) && admitted(row, path))
+					return true;
 			} else {
-				for (const row of ranking.of(identity, path)) if (!row.exact || prefix === path) return true;
+				let hidden = false;
+				for (const row of ranking.of(identity, path)) {
+					if ((!row.exact || prefix === path) && admitted(row, path)) return true;
+					hidden ||= row.only !== undefined;
+				}
+				// A copy from an exact handle can stand in the identity's place without serving the
+				// path, ahead of a lower copy of the identity that does: look past it.
+				if (hidden)
+					for (const row of ranking.copies(identity))
+						if ((!row.exact || prefix === path) && admitted(row, path)) return true;
 			}
 		}
 		return false;
@@ -1724,6 +1908,12 @@ export class Producer implements Table {
 
 	static {
 		exactRoute = (producer, path, options, request) => producer.#exact(path, options, request);
+		hooks.alternateRoutes = (producer, path, identity, epoch) => {
+			const alternates = producer.#state.alternates(path, identity, epoch);
+			const routes = alternates.alternates.routes.peek();
+			alternates.close();
+			return routes;
+		};
 	}
 
 	/** An origin; see {@link ProducerOptions}. */
@@ -1788,6 +1978,30 @@ export class Producer implements Table {
 	scope(root: Path.Valid, prefixes: Path.Prefixes): Producer {
 		if (this.#borrowed?.closed) throw new Error("origin handle is closed");
 		return this.#derive(this.#scope.narrow(root, prefixes), this.#priority);
+	}
+
+	/**
+	 * Narrow this handle to exactly `paths` beneath `root`, presenting paths relative to that root:
+	 * each path itself, but nothing beneath it unless that is in `paths` too. As {@link scope}, but a
+	 * broadcast beneath one of the paths is neither published, read, nor discovered through the
+	 * result; what a session asks its peer about still names each path as a prefix. The result
+	 * borrows the origin; see {@link close}.
+	 *
+	 * A claim through the result is announced at each exact path at or beneath its prefix. What a
+	 * peer announces through the result is filed at its own prefix when that is one of the exact
+	 * paths, since it may be a broadcast that serves nothing deeper, and otherwise at each exact
+	 * path beneath it. A plain listing for a reader limited to a deeper exact path, such as
+	 * `room/a/b` beneath a peer's claim on `room`, then shows nothing, though its request is
+	 * served; a covering listing shows the claim.
+	 *
+	 * A moq-lite-07 peer is not told a claim through the result for now: it would read the claim
+	 * as serving every path beneath the exact paths, and the claim cannot carry the limit yet. Its
+	 * moq-lite-06 and moq-transport peers are, and a broadcast through the result is told on every
+	 * version.
+	 */
+	scopeExact(root: Path.Valid, paths: Iterable<Path.Valid>): Producer {
+		if (this.#borrowed?.closed) throw new Error("origin handle is closed");
+		return this.#derive(this.#scope.narrowExact(root, paths), this.#priority);
 	}
 
 	/**
@@ -1878,7 +2092,12 @@ export class Producer implements Table {
 		const front = producer.consume();
 		const announced = () => this.#state.local.get(path) === front;
 		const retract = () => this.#retractExact(path, front);
-		const entry = { producer, front };
+		const only = this.#scope.exact && {
+			admits: (at: Path.Valid) => at === path,
+			reaches: (prefix: Path.Valid) => Path.hasPrefix(prefix, path),
+			some: (prefix: Path.Valid, test: (at: Path.Valid) => boolean) => Path.hasPrefix(prefix, path) && test(path),
+		};
+		const entry = { producer, front, only };
 		const previous = created.get(path);
 		created.set(path, entry);
 		if (previous) {
@@ -1960,7 +2179,7 @@ export class Producer implements Table {
 		if (this.#state.closed.peek() !== undefined) throw new Error("origin is closed");
 		if (this.#state.created.get(path)?.front !== front) throw new Error("broadcast is closed");
 		this.#state.local.set(path, front);
-		this.#state.file(path, front, route, true);
+		this.#state.file(path, front, route, true, { only: this.#state.created.get(path)?.only });
 		this.#state.rebuildOriginated();
 		this.#state.refreshBeneath(path);
 	}
@@ -2018,13 +2237,17 @@ export class Producer implements Table {
 		server.onChange = (path) => this.#state.refresh(path);
 		server.onReject = (path, err) => this.#state.refuse(path, server, err);
 		if (publishes) server.publishes = (path) => this.#state.publishes(path, server.route.identity);
-		const filed = this.#scope.filed(prefix);
+		const filed = this.#scope.filed(prefix, originated);
 		if (filed.length === 0) throw new Error("prefix is outside the origin scope");
+		// A claim from a handle limited to exact paths carries the limit. Made here, or filed at an
+		// exact path beneath its prefix, each filing serves only its own path (Rust's `alone`).
+		const exact = this.#scope.exact && this.#scope;
 		const file = () => {
 			for (const [at, below] of filed) {
 				const route = server.route;
 				const lowered = below === 0n ? route : { ...route, above: (route.above ?? 0n) + below };
-				this.#state.file(at, server, lowered, originated);
+				const alone = exact && (originated || below > 0n) ? at : undefined;
+				this.#state.file(at, server, lowered, originated, exact ? { only: exact, alone } : undefined);
 			}
 		};
 		const refresh = () => {
@@ -2509,6 +2732,12 @@ export class Consumer implements Reader {
 			local: (path, identity) => this.#local(scope.path(path), identity),
 			demand: (path, identity, signal) => this.#demand(scope.path(path), identity, signal),
 			covers: (prefix: Path.Valid) => scope.covers(prefix),
+			shows: (prefix: Path.Valid, advertised?: Advertised) => {
+				if (!scope.shows(prefix)) return false;
+				if (!advertised?.only) return true;
+				const at = Path.tryJoin(scope.root, prefix);
+				return at !== undefined && scope.shares(at, advertised.only, advertised.alone);
+			},
 			allowed: scope.allowed?.rebase(scope.root),
 			root: scope.root,
 		});
@@ -3030,7 +3259,7 @@ export class Consumer implements Reader {
 		let listed = this.#scope.listed(prefix);
 		// An exact listing asks what could serve the path itself, which a scope reaching only
 		// beneath it never lets this handle request: nothing to list or wait on.
-		if (reach === "above" && !this.#scope.covers(prefix)) listed = new Path.Prefixes();
+		if (reach === "above" && !this.#scope.allows(prefix)) listed = new Path.Prefixes();
 		void producer.closed.then(this.#state.watch(listed.toArray().map((member) => member.text as Path.Valid)));
 		void this.#runAnnounced(producer, listed, options?.hidden ?? false, reach);
 		const consumer = producer.consume();
@@ -3041,7 +3270,8 @@ export class Consumer implements Reader {
 
 	/** What one announcement listing presents of the table, by path or in full. */
 	#view(listed: Path.Prefixes, hidden: boolean, reach: Reach): ListingView {
-		const root = this.#scope.root;
+		const scope = this.#scope;
+		const root = scope.root;
 		// The members are disjoint, so at most one lies at or above a path: found among the path's
 		// own prefixes. Those beneath a path are a contiguous run of the sorted texts.
 		const heads = listed.toArray().map((member) => member.text as Path.Valid);
@@ -3068,10 +3298,15 @@ export class Consumer implements Reader {
 		// segment hidden beneath the member the path falls under hides it; a member beneath the path
 		// sees it whole.
 		const seen = (path: Path.Valid) => {
+			// A route beneath an exact path, and not one itself, serves nothing in scope.
+			if (!scope.reaches(path)) return false;
 			if (reach !== "beneath" && beneath(path)) return true;
 			if (reach === "above") return false;
 			const head = covering(path);
-			return head !== undefined && (hidden || !hiddenBelow(head, path));
+			// A route between two nested exact paths serves the deeper one, so a covering reader
+			// sees it, as Rust's covering cursor does; a plain listing shows only an exact path.
+			const admitted = scope.admits(path) || reach === "both";
+			return head !== undefined && admitted && (hidden || !hiddenBelow(head, path));
 		};
 		// A covering listing folds every ancestor into the same root row. A beneath-only
 		// listing sees at most the root filing itself, even on a change above it.
@@ -3084,11 +3319,41 @@ export class Consumer implements Reader {
 			if (relative !== null) return relative;
 			return Path.hasPrefix(path, root) ? Path.empty() : undefined;
 		};
+		// One limited to exact paths shows only while it serves a path at or beneath `from` that
+		// this scope may ask for, as the rows a peer is told keep it.
+		const sharing = (from: Path.Valid, { only, alone }: Filing) => scope.shares(from, only, alone);
+		// A row above the listed members serves the listing only through them: from each one
+		// beneath it, an exact listing asking for that member itself.
+		const above = (path: Path.Valid, filing: Filing) => {
+			if (!filing.only) return true;
+			const members = heads.filter((head) => head !== path && Path.hasPrefix(path, head));
+			if (members.length === 0) return sharing(path, filing);
+			return members.some(
+				(head) =>
+					(reach !== "above" || (filing.only?.admits(head) ?? true)) &&
+					scope.shares(head, filing.only, filing.alone),
+			);
+		};
+		// The root's row stands for a request at the root where the root is itself a listed member,
+		// which this scope may then ask for: only one that serves the root, as a request there
+		// resolves. Otherwise it serves the listing only through its members, as a row above them.
+		// With no member, nothing is seen at all.
+		const rooted = (filing: Filing) => {
+			if (!filing.only) return true;
+			return named.has(root) ? filing.only.admits(root) && sharing(root, filing) : above(root, filing);
+		};
 		const at = (path: Path.Valid): Presented | undefined => {
 			if (key(path) === Path.empty()) path = root;
 			if (!seen(path)) return undefined;
-			const row =
-				path === root && coveringRoot ? this.#state.front(root).best() : this.#state.filed.get(path)?.best();
+			const covers = path === root && coveringRoot;
+			const keep = path === root ? rooted : (filing: Filing) => above(path, filing);
+			const front = covers ? this.#state.front(root) : this.#state.filed.get(path);
+			let row = front?.best();
+			// The front puts the best route first, whoever reads it: past one this reader passes over,
+			// or while an identity's best copy is limited to exact paths and may hide a lower one, the
+			// best of the rest.
+			if (row && (!keep(row) || front?.limited))
+				row = bestAmong(path, this.#state.filed, keep, covers ? undefined : [path]);
 			return row && present(row);
 		};
 		return {

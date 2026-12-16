@@ -864,6 +864,56 @@ fn presented(consumer: origin::Consumer, prefix: &str) -> Vec<(String, u64)> {
 	shown
 }
 
+/// A claim through a handle limited to exact paths is not told to a lite-07 peer, which would read
+/// it as serving every path beneath them: the route layer cannot carry the limit yet. A broadcast
+/// through the same handle serves only its own path, so it is told as any other.
+#[test]
+fn a_claim_through_exact_paths_is_not_told_on_lite07() {
+	for early in [false, true] {
+		let origin = Hop::new(1).unwrap().produce();
+		if early {
+			origin.route_node();
+		}
+		let exact = origin.scope_exact("", &[path("room"), path("room/a/b")]).unwrap();
+		let _claim = exact.claim("room", origin::RouteOptions::default()).unwrap();
+		origin.route_node();
+		for prefix in ["", "room", "room/a", "room/a/b", "room/b"] {
+			assert!(
+				presented(origin.consume(), prefix).is_empty(),
+				"early {early}: {prefix}"
+			);
+		}
+		let _room = exact.route("room", origin::RouteOptions::default()).unwrap();
+		origin.route_node();
+		assert_eq!(
+			presented(origin.consume(), ""),
+			[("room".to_string(), 0)],
+			"early {early}"
+		);
+	}
+}
+
+/// A route announced at its own exact path through such a handle, as a peer's broadcast relayed
+/// through it is, is told to a lite-07 peer as a broadcast is: only claims made through it are held
+/// back.
+#[test]
+fn an_announcement_at_its_exact_path_is_told_on_lite07() {
+	for early in [false, true] {
+		let origin = Hop::new(1).unwrap().produce();
+		if early {
+			origin.route_node();
+		}
+		let exact = origin.scope_exact("", &[path("room"), path("room/a/b")]).unwrap();
+		let _room = exact.announce("room", origin::RouteInfo::new()).unwrap();
+		origin.route_node();
+		assert_eq!(
+			presented(origin.consume(), ""),
+			[("room".to_string(), 0)],
+			"early {early}"
+		);
+	}
+}
+
 /// A producer granted `a/b` that claims `a` is shown at `a/b`, one segment above it, and only
 /// within `a/b`: a peer asking beside it is shown nothing a request would fail Unroutable on.
 #[test]
@@ -876,6 +926,54 @@ fn a_claim_is_shown_no_broader_than_its_grant() {
 	assert_eq!(presented(origin.consume(), ""), [("a/b".to_string(), 1)]);
 	assert!(presented(origin.consume(), "a/q").is_empty());
 	assert_eq!(presented(origin.consume(), "a/b/c"), [("a/b/c".to_string(), 2)]);
+}
+
+/// A handle limited to exact `room` shows a lite-07 peer the claims that serve `room`, never one
+/// beneath it, though what it asks about and its grant stay the prefix `room`.
+#[test]
+fn an_exact_scope_shows_no_claim_beneath_its_paths() {
+	let origin = Hop::new(1).unwrap().produce();
+	let _all = origin.announce("", origin::RouteInfo::new()).unwrap();
+	let _room = origin.announce("room", origin::RouteInfo::new()).unwrap();
+	let _private = origin.announce("room/private", origin::RouteInfo::new()).unwrap();
+	origin.route_node();
+	let exact = || origin.consume().scope_exact("", &[path("room")]).unwrap();
+	assert_eq!(presented(exact(), ""), [("".to_string(), 0), ("room".to_string(), 0)]);
+	// Asked for `room`, the claim of everything is shown there, one segment above it.
+	assert_eq!(
+		presented(exact(), "room"),
+		[("room".to_string(), 0), ("room".to_string(), 1)]
+	);
+	assert!(presented(exact(), "room/private").is_empty());
+	assert!(presented(exact(), "lobby").is_empty());
+	// Scoped to the prefix, the peer is shown the claim beneath it too.
+	let prefixed = origin.consume().scope("", &prefixes(&["room"])).unwrap();
+	assert_eq!(
+		presented(prefixed, "room"),
+		[
+			("room".to_string(), 0),
+			("room".to_string(), 1),
+			("room/private".to_string(), 0)
+		]
+	);
+}
+
+/// An exact mount shows the claim at its target at its point, never one beneath the target.
+#[test]
+fn an_exact_mount_shows_no_claim_beneath_its_target() {
+	let origin = Hop::new(1).unwrap().produce();
+	let _target = origin.announce("t", origin::RouteInfo::new()).unwrap();
+	let _beneath = origin.announce("t/b", origin::RouteInfo::new()).unwrap();
+	origin.route_node();
+	let mounted = || {
+		(origin.mount_exact("m", "t").unwrap())
+			.scope("", &prefixes(&["m"]))
+			.unwrap()
+			.consume()
+	};
+	assert_eq!(presented(mounted(), "m"), [("m".to_string(), 0)]);
+	assert_eq!(presented(mounted(), ""), [("m".to_string(), 0)]);
+	assert!(presented(mounted(), "m/b").is_empty());
 }
 
 /// A mount names the claim beneath its point: filed at its grant beneath the target, it is

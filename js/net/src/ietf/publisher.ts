@@ -25,7 +25,15 @@ import {
 } from "../error.ts";
 import type * as group from "../group.ts";
 import type { Hop, WireRoute } from "../hop.ts";
-import { datagramTrackInfo, firstEligible, hiddenBelow, hooks, presented, type ReadGroupFrame } from "../internal.ts";
+import {
+	claiming,
+	datagramTrackInfo,
+	firstEligible,
+	hiddenBelow,
+	hooks,
+	presented,
+	type ReadGroupFrame,
+} from "../internal.ts";
 import type { Consumer as OriginConsumer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { sendPayload } from "../payload.ts";
@@ -2102,9 +2110,10 @@ export class Publisher {
 				const { changed, dispose } = nextChange(this.#advertised, changes(this.#grant), this.#auth?.ended);
 
 				const advertised = this.#advertised.peek();
-				const root = this.#publish && wireOf(this.#publish).root;
+				const origin = this.#publish && wireOf(this.#publish);
+				const shows = (advertised: Advertised, path: Path.Valid) => origin?.shows(path, advertised) ?? true;
 				const updated = advertised
-					? presented(prefix, advertised, carries, { root })
+					? presented(prefix, advertised, carries, { root: origin?.root, shows })
 					: new Map<Path.Valid, Advertised>();
 				// A fresh pass sends a NAMESPACE for every entry, ahead of any change.
 				if (!answered) {
@@ -2254,12 +2263,15 @@ export class Publisher {
 					break;
 				}
 
+				const origin = this.#publish && wireOf(this.#publish);
 				const updated = new Map<Path.Valid, Advertised>();
 				for (const [covered, candidates] of advertised) {
 					// Only peers that declared MoQ Hidden filter unsolicited discovery, and
 					// nothing our grant does not cover reaches the peer at all.
 					if ((this.#hidden && hiddenBelow(Path.empty(), covered)) || !this.#gate.allows(covered)) continue;
-					const best = firstEligible(candidates);
+					// A claim above the served root may serve only paths beneath it, not the root itself.
+					const at = origin && Path.tryJoin(origin.root, covered);
+					const best = firstEligible(at === undefined ? candidates : claiming(candidates, at));
 					if (best) updated.set(covered, best);
 				}
 				// Another broadcast at the path starts its backoff fresh, as a refusal does.

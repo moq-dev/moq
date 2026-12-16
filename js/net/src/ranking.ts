@@ -3,6 +3,7 @@ import type * as Identity from "./identity.ts";
 import { compareRoutes, coveringPrefixes, routeHops, routeKey } from "./internal.ts";
 import type * as Path from "./path.ts";
 import { Sorted } from "./util/sorted.ts";
+import type { Exactly } from "./wire.ts";
 
 /** A route filed at `prefix`, `depth` segments deep, and {@link arrival}d `arrival`th. @internal */
 export interface Filing {
@@ -12,6 +13,24 @@ export interface Filing {
 	readonly route: WireRoute;
 	/** A local broadcast serves only its filing, but shadows broader claims beneath it. */
 	readonly exact?: boolean;
+	/** The exact paths its handle is limited to, if any: it serves and shadows only those. */
+	readonly only?: Exactly;
+	/** Its filing, when it serves only that path: a claim from an exact handle filed at each exact path. */
+	readonly alone?: Path.Valid;
+}
+
+/**
+ * Whether `filing` may serve, or shadow, the absolute `path` at or beneath where it is filed: one
+ * from a handle limited to exact paths claims nothing else.
+ *
+ * Unlike Rust's `RouteEntry::authorizes`, this does not also check `alone`. It need not: the only
+ * paths where that check would differ are exact paths strictly beneath an `alone` filing, and the
+ * claim is filed at each of those too, under the same server. That deeper filing is more specific,
+ * so it ranks ahead of the `alone` one in its identity's place and in the front, and whichever of
+ * the two answers, the same server serves. @internal
+ */
+export function admitted(filing: Filing, path: Path.Valid): boolean {
+	return filing.only?.admits(path) ?? true;
 }
 
 interface Row<K> extends Filing {
@@ -77,6 +96,9 @@ export class Ranking<K> {
 	readonly #rows = new Map<K, Row<K>>();
 	readonly #sorted: Sorted<Row<K>, Row<K>>;
 	readonly #identities = new Map<Identity.Valid | undefined, Row<K> | Copies<K>>();
+	// Identities with several copies whose first is limited to exact paths: it may not serve a path
+	// beneath where a lower copy does. Empty without exact paths.
+	readonly #limited = new Set<Identity.Valid | undefined>();
 
 	constructor(path: Path.Valid) {
 		this.path = path;
@@ -116,7 +138,19 @@ export class Ranking<K> {
 		const first = copies.here.first();
 		if (first) this.#sorted.delete(first);
 		copies.add(row);
-		this.#sorted.insert(copies.here.first() ?? row);
+		const next = copies.here.first() ?? row;
+		this.#sorted.insert(next);
+		this.#limit(identity, next);
+	}
+
+	#limit(identity: Identity.Valid | undefined, first: Row<K> | undefined) {
+		if (first?.only) this.#limited.add(identity);
+		else if (this.#limited.size > 0) this.#limited.delete(identity);
+	}
+
+	/** Whether an identity's first copy here is limited to exact paths while it has others. */
+	get limited(): boolean {
+		return this.#limited.size > 0;
 	}
 
 	/** Drop the route `key`, if held. */
@@ -135,6 +169,7 @@ export class Ranking<K> {
 			if (first) this.#sorted.delete(first);
 			own.delete(row);
 			const next = own.here.first();
+			this.#limit(identity, own.here.size > 1 ? next : undefined);
 			if (next) {
 				if (own.here.size === 1) this.#identities.set(identity, next);
 				this.#sorted.insert(next);
@@ -164,6 +199,12 @@ export class Ranking<K> {
 	/** The identities its routes carry, oldest first: by when each was filed, or last arrived anew. */
 	identities(): Iterable<Identity.Valid | undefined> {
 		return this.#identities.keys();
+	}
+
+	/** How many copies of this identity it holds. */
+	count(identity: Identity.Valid | undefined): number {
+		const own = this.#identities.get(identity);
+		return own instanceof Copies ? own.here.size : own ? 1 : 0;
 	}
 
 	/** Every copy of this identity, including standbys that cannot currently win. */
@@ -203,6 +244,8 @@ function rank<K>(path: Path.Valid, key: K, filing: Filing): Row<K> {
 		arrival: filing.arrival,
 		route: filing.route,
 		exact: filing.exact,
+		only: filing.only,
+		alone: filing.alone,
 		key,
 		specificity: filing.depth - Number(filing.route.above ?? 0n),
 		below: filing.prefix === path ? undefined : path,
@@ -225,6 +268,10 @@ export class Front<K> {
 	readonly #rows: Row<K>[] = [];
 	// While truncated, every omitted candidate ranks behind every retained one.
 	#truncated = true;
+	// Identities with more than one copy here whose best is from a handle limited to exact paths,
+	// and those of them it does not even admit at this path: a lower copy may serve where it does not.
+	readonly #limited = new Set<Identity.Valid | undefined>();
+	readonly #hiding = new Set<Identity.Valid | undefined>();
 
 	constructor(path: Path.Valid, filed: ReadonlyMap<Path.Valid, Ranking<K>>) {
 		this.path = path;
@@ -237,11 +284,23 @@ export class Front<K> {
 		return this.#rows.length;
 	}
 
+	/** Whether an identity's best copy here, limited to exact paths, may hide a lower one that serves the path. */
+	get hides(): boolean {
+		return this.#hiding.size > 0;
+	}
+
+	/** Whether an identity's best copy here is limited to exact paths while it has others. */
+	get limited(): boolean {
+		return this.#limited.size > 0;
+	}
+
 	/** Reconsider just this identity after its filing changed. */
 	update(identity: Identity.Valid | undefined): void {
 		if (this.#truncated && !this.size) return; // Next best() rebuilds.
 		const i = this.#rows.findIndex((row) => row.route.identity === identity);
 		if (i >= 0) this.#rows.splice(i, 1);
+		this.#limited.delete(identity);
+		this.#hiding.delete(identity);
 		this.#insert(identity);
 	}
 
@@ -249,10 +308,14 @@ export class Front<K> {
 	best(): (Filing & { readonly key: K }) | undefined {
 		if (this.#truncated && !this.size) {
 			// An exact claim at its own depth outranks every ancestor. Leave the front
-			// unbuilt until a withdrawal or a change of Above makes them compete.
-			const exact = this.#filed.get(this.path)?.best();
-			if (exact && (exact.route.above ?? 0n) === 0n) return exact;
+			// unbuilt until a withdrawal or a change of Above makes them compete, or while an
+			// identity's first copy there is limited to exact paths, which only a built front notes.
+			const here = this.#filed.get(this.path);
+			const exact = here?.best();
+			if (exact && (exact.route.above ?? 0n) === 0n && !here?.limited) return exact;
 			this.#truncated = false;
+			this.#limited.clear();
+			this.#hiding.clear();
 			const identities = new Set<Identity.Valid | undefined>();
 			for (const at of this.#prefixes) {
 				for (const id of this.#filed.get(at)?.identities() ?? []) identities.add(id);
@@ -264,11 +327,17 @@ export class Front<K> {
 
 	/** The best serving or shadowing claim of one pinned identity, regardless of the front. */
 	of(identity: Identity.Valid | undefined): Row<K> | undefined {
-		// Within one identity, specificity comes first, then epoch within that tier.
-		// Only the winner competes with the other identities, irrespective of epoch.
+		return this.#own(identity);
+	}
+
+	// Within one identity, specificity comes first, then epoch within that tier.
+	// Only the winner competes with the other identities, irrespective of epoch.
+	#own(identity: Identity.Valid | undefined): Row<K> | undefined {
 		let best: Row<K> | undefined;
 		for (const at of this.#prefixes) {
-			for (const filing of this.#filed.get(at)?.of(identity, this.path) ?? []) {
+			const ranking = this.#filed.get(at);
+			if (!ranking) continue;
+			for (const filing of ranking.of(identity, this.path)) {
 				const row = at === this.path ? filing : rank(this.path, filing.key, filing);
 				if (!best || compareOwn(row, best) < 0) best = row;
 			}
@@ -276,9 +345,24 @@ export class Front<K> {
 		return best;
 	}
 
+	/** Whether more than one copy of one identity is filed along this path. */
+	#copied(identity: Identity.Valid | undefined): boolean {
+		let copies = 0;
+		for (const at of this.#prefixes) {
+			copies += this.#filed.get(at)?.count(identity) ?? 0;
+			if (copies > 1) return true;
+		}
+		return false;
+	}
+
 	#insert(identity: Identity.Valid | undefined): void {
-		const best = this.of(identity);
+		const best = this.#own(identity);
 		if (!best) return;
+		// Only a winner limited to exact paths can leave a copy that serves the path behind it.
+		if (best.only && this.#copied(identity)) {
+			this.#limited.add(identity);
+			if (!admitted(best, this.path)) this.#hiding.add(identity);
+		}
 		const rows = this.#rows;
 		let i = rows.length;
 		while (i > 0 && compare(best, rows[i - 1]) < 0) i--;
@@ -310,4 +394,31 @@ function compare<K>(a: Row<K>, b: Row<K>): number {
 	const held = Number(!a.route.claimed) - Number(!b.route.claimed);
 	if (held !== 0) return held;
 	return a.route.claimed ? b.arrival - a.arrival : a.arrival - b.arrival;
+}
+
+/**
+ * The best route covering `path` among those `keep` admits, ranked as {@link Front} ranks them:
+ * within one identity only its best kept route competes. A full scan, for a reader or request that
+ * passes over routes the incremental front would put first. @internal
+ */
+export function bestAmong<K>(
+	path: Path.Valid,
+	filed: ReadonlyMap<Path.Valid, Ranking<K>>,
+	keep: (filing: Filing & { readonly key: K }) => boolean,
+	prefixes: Iterable<Path.Valid> = coveringPrefixes(path),
+	identity?: { readonly id: Identity.Valid | undefined },
+): (Filing & { readonly key: K }) | undefined {
+	const own = new Map<Identity.Valid | undefined, Row<K>>();
+	for (const at of prefixes) {
+		for (const filing of filed.get(at)?.values() ?? []) {
+			if (identity && filing.route.identity !== identity.id) continue;
+			if (!keep(filing)) continue;
+			const row = rank(path, filing.key, filing);
+			const best = own.get(row.route.identity);
+			if (!best || compareOwn(row, best) < 0) own.set(row.route.identity, row);
+		}
+	}
+	let best: Row<K> | undefined;
+	for (const row of own.values()) if (!best || compare(row, best) < 0) best = row;
+	return best;
 }

@@ -19,6 +19,7 @@ import type { Consumer as FrameConsumer } from "./frame.ts";
 import type { Frame, Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { isAnonymous, type WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
+import type { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
 import type { Timescale, Timestamp } from "./time.ts";
 import type {
@@ -100,6 +101,15 @@ export function hiddenBelow(prefix: Path.Valid, path: Path.Valid): boolean {
 }
 
 /**
+ * Those of the `candidates` that serve the absolute path `at`, at or beneath where they are filed:
+ * one whose handle is limited to exact paths serves only those.
+ */
+export function claiming<T extends Advertised>(candidates: readonly T[], at: Path.Valid): readonly T[] {
+	if (candidates.every(({ only }) => only?.admits(at) ?? true)) return candidates;
+	return candidates.filter(({ only }) => only?.admits(at) ?? true);
+}
+
+/**
  * Where each carried route lands under the requested prefix: its suffix beneath the
  * prefix, or the empty suffix for a route above it, where the most specific such route
  * wins the way a request through the prefix would resolve. Only a candidate `shows` admits
@@ -131,7 +141,7 @@ export function presented(
 		if (!carries(covered)) continue;
 		if (Path.hasPrefix(covered, prefix)) {
 			const depth = Path.parts(covered).length;
-			candidates.forEach((candidate, order) => {
+			claiming(candidates, at).forEach((candidate, order) => {
 				if (!shows(candidate, prefix)) return;
 				// Hold the empty suffix's place in the order the table lists its first claim.
 				if (covering.length === 0) out.set(Path.empty(), candidate);
@@ -1029,6 +1039,13 @@ export function finalKey(end: Position): bigint {
 
 /** The package-internal hooks, each assigned in its owning class's `static {}` block. */
 interface Hooks {
+	/** The other routes of `identity` that could serve `path` on `origin`, as a standby picks among them. */
+	alternateRoutes: (
+		origin: OriginProducer,
+		path: Path.Valid,
+		identity: Identity.Valid,
+		epoch: bigint | undefined,
+	) => readonly object[];
 	/** Make a request for an unanswered datagram track. */
 	datagramRequest: (producer: datagram.Producer, pending: Set<datagram.Request>) => datagram.Request;
 	/** End a received datagram track if its last consumer left. */

@@ -1307,14 +1307,20 @@ fn refused(err: route::Error, cause: &mut Option<RouteClose>) -> Error {
 /// Where the node files the peer's claim at the absolute `path`, as the origin files a
 /// producer's claim: there when `scope`, the permit's limit within the origin's, covers it, and
 /// otherwise at each of their prefixes beneath it, so a route through the session serves
-/// the whole subtree it is filed at. None when the origin would refuse it (an excluded
-/// subtree or a mount) or the session may carry nothing beneath it.
+/// the whole subtree it is filed at. An origin limited to exact paths files it there only when
+/// `path` is one of them, since the peer's route may be a broadcast that serves nothing deeper,
+/// and otherwise at each exact path beneath it. None when the origin would refuse it (an
+/// excluded subtree or a mount) or the session may carry nothing beneath it.
 fn filing(origin: &crate::origin::Producer, root: &Path, scope: &crate::auth::Members, path: &Path) -> Vec<Path> {
 	let Some(relative) = path.strip_prefix(root) else {
 		return Vec::new();
 	};
 	if !origin.publishable(path) {
 		return Vec::new();
+	}
+	let covers = |at: &Path| at.strip_prefix(root).is_some_and(|at| scope.matches(at.as_str()));
+	if let Some(filed) = origin.filed_exact(path, covers) {
+		return filed;
 	}
 	if scope.matches(relative.as_str()) {
 		return vec![path.clone()];
