@@ -17725,7 +17725,10 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
-            features = [ "async" ];
+            features = [
+              "_archive"
+              "async"
+            ];
           }
           {
             name = "object_store";
@@ -20489,6 +20492,7 @@ rec {
           ];
         };
         resolvedDefaultFeatures = [
+          "_archive"
           "_fuzz"
           "_relay"
           "async"

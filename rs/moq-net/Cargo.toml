@@ -30,6 +30,9 @@ async = ["dep:futures", "dep:slab", "kio/async", "kio/runtime", "kixel-net/async
 # `fuzz` module. Its session targets run on kio's simulated clock. Off by default.
 _fuzz = ["async", "kio/sim", "kixel-net/_fuzz"]
 
+# Object-store cache deadlines private to moq-archive.
+_archive = []
+
 # `Client::with_ietf` and `Server::with_ietf`, which offer the lite-07 `ietf` extension:
 # private to moq-relay's own links. Off by default and left out of docs.rs.
 _relay = []

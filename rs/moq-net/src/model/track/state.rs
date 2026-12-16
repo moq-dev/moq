@@ -512,11 +512,22 @@ impl TrackState {
 			&& !self.fill_held(key)
 	}
 
-	/// Let group `key` go if [`Self::unfed_expired`] still holds, a live one as lost to the
+	/// Archive deadlines also apply to unbounded reads. A reader already holding
+	/// the group drains its copy while later lookups go back through the store.
+	pub(super) fn archive_expired(&self, key: u64) -> bool {
+		#[cfg(feature = "_archive")]
+		if let Some(at) = self.data.lookup.get(&key).and_then(|slot| slot.expires) {
+			return kio::clock::wall() >= at;
+		}
+		let _ = key;
+		false
+	}
+
+	/// Let group `key` go if its deadline still holds, a live one as lost to the
 	/// cache, as an eviction does, but without failing it: a reader holding it reads on.
 	/// Returns whether it did.
 	fn expire_unfed(&mut self, key: u64, opened: crate::clock::Instant) -> bool {
-		if !self.unfed_expired(key, opened) {
+		if !self.archive_expired(key) && !self.unfed_expired(key, opened) {
 			return false;
 		}
 		let slot = self.data.lookup.get(&key).expect("a cached group");
@@ -530,7 +541,7 @@ impl TrackState {
 	/// The account leading to the track to take [`Self::expire_unfed`] on, once it is due: its
 	/// lock is taken only then.
 	pub(super) fn expiring(&self, key: u64, opened: crate::clock::Instant) -> Option<Arc<cache::Track>> {
-		self.unfed_expired(key, opened).then(|| self.cache.clone())
+		(self.archive_expired(key) || self.unfed_expired(key, opened)).then(|| self.cache.clone())
 	}
 
 	/// [`Self::expire_unfed`] on the track `cache` accounts for, which [`Self::expiring`] found
@@ -3148,6 +3159,8 @@ impl TrackState {
 				visible,
 				filled,
 				arrived: now,
+				#[cfg(feature = "_archive")]
+				expires: None,
 				head: None,
 			},
 		);

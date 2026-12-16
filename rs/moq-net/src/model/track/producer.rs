@@ -1851,6 +1851,17 @@ impl Requests {
 		self.state.read().holding_group(start, 0).is_some()
 	}
 
+	/// Set the expiry of a cached group by storage time. Multiple
+	/// objects can hold a group, so it leaves the cache with the first one to expire.
+	#[cfg(feature = "_archive")]
+	pub fn expire_at(&self, key: u64, at: kio::clock::Wall) {
+		if let Ok(mut state) = Writer(&self.state, Some(self.generation)).modify()
+			&& let Some(slot) = state.data.lookup.get_mut(&key)
+		{
+			slot.expires = Some(slot.expires.map_or(at, |previous| previous.min(at)));
+		}
+	}
+
 	/// Record that the publisher has no copy of `groups`, at any start: none will arrive now,
 	/// so a reader waiting on one moves past it as not found, a group still arriving in them
 	/// ends, the declared end does not wait for them, and a relay serving this track forwards

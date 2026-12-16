@@ -533,7 +533,10 @@ impl Subscriber {
 						// finds a miss and asks upstream, as it would had the cache never held it. One
 						// that stays, as on a closed copy, is served as held.
 						let key = peeked.group.start;
-						if kept != Some(key) && cursor.filter.window.reads_bounded(key) {
+						if kept != Some(key)
+							&& (cursor.filter.window.reads_bounded(key)
+								|| (cfg!(feature = "_archive") && cursor.state.read().archive_expired(key)))
+						{
 							let opened = cursor.subscription.opened();
 							let due = cursor.state.read().expiring(key, opened);
 							if due.is_some() {

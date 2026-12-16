@@ -8,6 +8,10 @@ use super::*;
 pub(super) struct Slot {
 	pub(super) group: group::Handle,
 
+	// An archive dates a cached copy by its storage object, independently of arrival here.
+	#[cfg(feature = "_archive")]
+	pub(super) expires: Option<kio::clock::Wall>,
+
 	// Incarnation stamp, echoed by this slot's arrival entry (if any). A re-served
 	// key (an aborted group re-created by the publisher or re-fetched as
 	// backfill) gets a fresh stamp, so a historical arrival entry can't resolve to
