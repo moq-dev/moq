@@ -1035,7 +1035,7 @@ async fn admit_http(
 	request.tls = mtls.and_then(|Extension(MtlsPeer(identity))| auth::peer(&identity));
 	// The listener's timeout bounds admission as it bounds the request headers. An
 	// HTTP read has no handshake deadline to inherit, so the bound starts here.
-	let admit = state.auth.admit(request.clone());
+	let admit = state.auth.admit_http(request.clone(), headers);
 	let lease = match state.timeout {
 		Some(timeout) => kio::clock::timeout(timeout, admit)
 			.await

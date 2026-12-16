@@ -43,6 +43,8 @@ pub struct Config {
 	/// `end`, each one JSON POST carrying everything the relay knows. `https://`
 	/// presents the `--connect-tls-*` identity, `unix://` speaks HTTP over a socket,
 	/// and `http://` is accepted for a loopback host only.
+	/// For `/announced` and `/fetch`, POSTs also carry valid W3C `traceparent`
+	/// and `tracestate` headers. These are client-supplied and untrusted.
 	#[usage(long = "auth-url", env = "MOQ_AUTH_URL", setting = "auth.url")]
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub url: Option<Url>,
@@ -912,6 +914,15 @@ impl Auth {
 	/// A grant that caps a bitrate is refused: nothing here holds the session to it.
 	pub async fn admit(&self, request: Request) -> Result<Lease, Error> {
 		self.admit_paced(request, None).await
+	}
+
+	/// Scope trace headers to this read and its lease, even on a shared HTTP connection.
+	pub(crate) async fn admit_http(&self, request: Request, headers: &http::HeaderMap) -> Result<Lease, Error> {
+		let mut auth = self.clone();
+		if let Decider::Server(client) = &mut auth.decider {
+			client.set_trace_context(headers);
+		}
+		auth.admit(request).await
 	}
 
 	/// [Admit](Self::admit) a session whose connection `pacer` holds to a capped grant.

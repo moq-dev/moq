@@ -9,6 +9,8 @@ use url::Url;
 use crate::lease::{self, Due, DueTimers, Reason};
 use crate::{Bytes, Error, Event, Grant, Refusal, Request, Token};
 
+mod trace;
+
 /// Every request is bounded so a hung server refuses rather than parks the session.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -38,9 +40,11 @@ impl<T> Clone for Client<T> {
 }
 
 /// Sends the client's authorization requests as JSON over HTTP.
+#[derive(Clone)]
 pub struct Http {
 	http: reqwest::Client,
 	url: Url,
+	trace: Option<trace::Trace>,
 }
 
 impl Client<Http> {
@@ -93,7 +97,20 @@ impl Client<Http> {
 		Ok(Self::with_transport(Http {
 			http: builder.use_preconfigured_tls(tls).build()?,
 			url,
+			trace: None,
 		}))
+	}
+
+	/// Set the W3C trace headers for subsequent leases on this client clone.
+	///
+	/// Each header is limited to 512 bytes. A missing, invalid or repeated
+	/// `traceparent` clears both. Invalid `tracestate` is dropped independently. The headers
+	/// accompany each POST for the lease, outside the authorization JSON.
+	pub fn set_trace_context(&mut self, headers: &reqwest::header::HeaderMap) {
+		let trace = trace::Trace::extract(headers);
+		if trace.is_some() || self.transport.trace.is_some() {
+			Arc::make_mut(&mut self.transport).trace = trace;
+		}
 	}
 }
 
@@ -330,19 +347,26 @@ pub trait Server: Send + Sync + 'static {
 	fn end(&self, request: &Request) -> impl Future<Output = crate::Result<()>> + Send;
 }
 
+impl Http {
+	fn post(&self, request: &Request) -> reqwest::RequestBuilder {
+		let mut post = self.http.post(self.url.clone()).json(request);
+		if let Some(trace) = &self.trace {
+			post = post.header("traceparent", &trace.parent);
+			if let Some(state) = &trace.state {
+				post = post.header("tracestate", state);
+			}
+		}
+		post
+	}
+}
+
 impl Server for Http {
 	/// A 2xx carries the grant, a 401 or 403 refuses, and everything else, a redirect
 	/// included, is an outage the caller decides about. A JSON refusal carries its reason and
 	/// verified attribution; other bodies refuse without attribution, as `forbidden` on a 403
 	/// and `refused` on a 401.
 	async fn request(&self, request: &Request) -> Result<Grant, Failure> {
-		let response = self
-			.http
-			.post(self.url.clone())
-			.json(request)
-			.send()
-			.await
-			.map_err(http_unavailable)?;
+		let response = self.post(request).send().await.map_err(http_unavailable)?;
 		let status = response.status();
 		if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
 			let body = reply(response).await.ok().flatten().unwrap_or_default();
@@ -357,7 +381,7 @@ impl Server for Http {
 	}
 
 	async fn end(&self, request: &Request) -> crate::Result<()> {
-		let response = self.http.post(self.url.clone()).json(request).send().await?;
+		let response = self.post(request).send().await?;
 		check(response.status()).map_err(Into::into)
 	}
 }
