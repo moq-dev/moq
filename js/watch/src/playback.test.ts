@@ -108,6 +108,7 @@ type Scenario = {
 	latency?: Duration;
 	arrivals?: Arrival[];
 	schedule?: RateStep[];
+	animationHold?: { from: number; to: number };
 	fault?: "goaway" | "drop" | "restart";
 };
 const FAULT = START + GOP + 15 * FRAME;
@@ -120,7 +121,14 @@ function paced(duration: number): Arrival[] {
 	});
 }
 
-async function replay({ duration, latency, arrivals = paced(duration), schedule = [], fault }: Scenario) {
+async function replay({
+	duration,
+	latency,
+	arrivals = paced(duration),
+	schedule = [],
+	fault,
+	animationHold,
+}: Scenario) {
 	using clock = manual();
 	clock.jump(Duration.secs(1)); // A performanceTime of zero means the speaker has no position yet.
 	const start = now();
@@ -198,7 +206,8 @@ async function replay({ duration, latency, arrivals = paced(duration), schedule 
 		}
 	}
 	const paint = (at: number) => {
-		const picture = device.paint();
+		if (!animationHold || at < animationHold.from || at >= animationHold.to) device.refresh();
+		const picture = device.painted;
 		const timestamp = picture && picture.timestamp / 1000;
 		const last = frames.at(-1);
 		if (picture && (last?.timestamp !== timestamp || last?.publisher !== picture.publisher)) {
@@ -342,7 +351,7 @@ function startup({ stages }: Row) {
 function steady(row: Row, from: number, to: number) {
 	const { video_freezes_total, video_skew_ms } = video({ ...row, from, to });
 	expect(video_freezes_total).toBe(0);
-	// Audio reports every five quanta, and drawing waits for the next refresh. Neither
+	// Audio reports every five quanta, and we sample the canvas on refresh. Neither
 	// quantization should move the two playheads a whole video frame apart.
 	expect(video_skew_ms.length).toBeGreaterThan(0);
 	expect(video_skew_ms.length).toBe(row.frames.filter((f) => f.at >= from && f.at <= to).length);
@@ -426,6 +435,12 @@ test("a cold viewer paints the first keyframe without waiting for audio", async 
 	expect(() => startup({ ...row, stages: { ...row.stages, rendered: row.frames[0].at + REFRESH } })).toThrow();
 	const late = row.frames.map((f) => ({ ...f, audio: f.timestamp - 2 * FRAME }));
 	expect(() => steady({ ...row, frames: late }, from, row.to)).toThrow();
+});
+
+test("the canvas stays in sync while the browser withholds animation callbacks", async () => {
+	// Chromium can keep running media tasks and canvas reads between long animation frames.
+	const row = await replay({ duration: 3 * GOP, animationHold: { from: GOP, to: 2 * GOP } });
+	steady(row, PLAYING, row.to);
 });
 
 const staircase = [

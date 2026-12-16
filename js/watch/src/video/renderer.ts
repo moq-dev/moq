@@ -70,8 +70,7 @@ export class Renderer {
 	readonly out: Readonlys<RendererOutput>;
 
 	/**
-	 * The most recently painted frame, updated after each rAF paint. A paused poster stops
-	 * downloading once one is painted.
+	 * The most recently painted frame. A paused player stops downloading once it has a poster.
 	 *
 	 * @internal A `VideoFrame` cannot leave the thread that paints it.
 	 */
@@ -88,6 +87,7 @@ export class Renderer {
 		};
 
 		this.#video = new Video.Renderer({
+			timing: "media",
 			canvas: this.in.canvas,
 			frame: this.decoder.out.frame,
 			display: this.decoder.out.display,

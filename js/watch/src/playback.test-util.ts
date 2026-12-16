@@ -234,10 +234,12 @@ export function browser(transport: unknown) {
 		get readings() {
 			return readings;
 		},
-		paint() {
+		refresh() {
 			const pending = [...callbacks.values()];
 			callbacks.clear();
 			for (const fn of pending) fn(now().since(Instant.ZERO).asMillis());
+		},
+		get painted() {
 			return painted;
 		},
 		quantum() {

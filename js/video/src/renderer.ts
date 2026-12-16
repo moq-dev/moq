@@ -30,7 +30,10 @@ export type RendererInput = {
 };
 
 /** Constructor options for {@link Renderer}. */
-export type RendererProps = Inputs<RendererInput>;
+export type RendererProps = Inputs<RendererInput> & {
+	/** Draw on the next refresh (default), or as soon as the media clock releases a picture. */
+	timing?: "animation" | "media";
+};
 
 /** Signals the renderer writes. */
 export type RendererOutput = {
@@ -49,7 +52,7 @@ export type RendererOutput = {
 type Surface = Gpu | Canvas2D;
 
 /**
- * Draws video frames into a canvas, once per animation frame, through WebGPU or Canvas2D.
+ * Draws video frames into a canvas through WebGPU or Canvas2D.
  *
  * The graphics API is chosen once per canvas, before touching it, since a canvas keeps the first
  * kind of context it hands out. A lost GPU device is replaced; with no replacement the renderer
@@ -67,6 +70,7 @@ export class Renderer {
 	readonly out: Readonlys<RendererOutput> = this.#out;
 
 	#surface = new Signal<Surface | undefined>(undefined);
+	readonly #timing: "animation" | "media";
 	#signals = new Effect();
 
 	constructor(props?: RendererProps) {
@@ -78,8 +82,8 @@ export class Renderer {
 			backend: getter(props?.backend ?? "auto"),
 		};
 
+		this.#timing = props?.timing ?? "animation";
 		this.#signals.run(this.#runSurface.bind(this));
-		this.#signals.run(this.#runResize.bind(this));
 		this.#signals.run((effect) => {
 			const frame = effect.get(this.in.frame)?.clone();
 			effect.cleanup(() => frame?.close());
@@ -194,19 +198,15 @@ export class Renderer {
 		}
 	}
 
-	#runResize(effect: Effect): void {
-		const values = effect.getAll([this.in.canvas, this.in.display]);
-		if (!values) return;
-		const [canvas, display] = values;
-
-		// Setting the size clears the canvas, even to the same value.
-		if (canvas.width !== display.width || canvas.height !== display.height) {
+	#runRender(effect: Effect, frame: VideoFrame | undefined): void {
+		// Setting the size clears the canvas, even to the same value. Resize before drawing.
+		const canvas = effect.get(this.in.canvas);
+		const display = effect.get(this.in.display);
+		if (canvas && display && (canvas.width !== display.width || canvas.height !== display.height)) {
 			canvas.width = display.width;
 			canvas.height = display.height;
 		}
-	}
 
-	#runRender(effect: Effect, frame: VideoFrame | undefined): void {
 		const surface = effect.get(this.#surface);
 		if (!surface) {
 			this.#out.frame.update((current) => {
@@ -218,18 +218,19 @@ export class Renderer {
 
 		const presentation = effect.get(this.in.presentation);
 
-		// A resize clears the canvas, so paint again afterwards.
-		effect.get(this.in.display);
-
-		// Draw at the display's refresh rate. Always draw, even when paused, to show the last frame.
-		effect.animate(() => {
+		const draw = () => {
 			surface.draw(frame, presentation);
 
 			this.#out.frame.update((current) => {
 				current?.close();
 				return frame?.clone();
 			});
-		});
+		};
+
+		// Coalesce preview bursts on refresh. Playback is already paced and audio keeps
+		// advancing when the browser throttles animation callbacks.
+		if (this.#timing === "media") draw();
+		else effect.animate(draw);
 	}
 
 	/** Stop drawing and release the canvas context, the GPU device, and the painted frame. */
