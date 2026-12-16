@@ -318,8 +318,8 @@ impl Followed {
 		self.identities.lock().unwrap().used = kio::clock::now();
 	}
 
-	fn used(&self) -> Instant {
-		self.identities.lock().unwrap().used
+	fn idle_deadline(&self, linger: Duration) -> Instant {
+		self.identities.lock().unwrap().used.saturating_add(linger)
 	}
 
 	/// Hold the path followed until the returned lease drops. Taken under the pool lock.
@@ -338,7 +338,7 @@ impl Followed {
 
 	/// Whether no lease holds the path and no use came within `linger` of now.
 	fn idle(&self, linger: Duration) -> bool {
-		*self.leases.read() == 0 && self.used().saturating_add(linger) <= kio::clock::now()
+		*self.leases.read() == 0 && self.idle_deadline(linger) <= kio::clock::now()
 	}
 
 	/// Ready once no lease holds the path.
@@ -587,7 +587,7 @@ impl Server {
 			followed: Arc::downgrade(&followed),
 			identities: Some(identities),
 			served: Some(broadcast),
-			idle: Box::pin(kio::clock::sleep(linger)),
+			idle: Box::pin(kio::clock::sleep_until(followed.idle_deadline(linger))),
 			linger,
 			failed: false,
 		};
@@ -651,7 +651,7 @@ struct Follow {
 	/// The path's identities, until following them fails for good.
 	identities: Option<moq_net::origin::Following>,
 	served: Option<moq_net::broadcast::Consumer>,
-	/// Fires a linger after the last use, re-armed as requests arrive and leases drop.
+	/// Re-armed for the latest use only once the previous deadline fires.
 	idle: Pin<Box<kio::clock::Sleep>>,
 	linger: Duration,
 	/// The last poll failed, and none has waited since.
@@ -687,17 +687,13 @@ impl kio::Task for Follow {
 			let (Some(inner), Some(followed)) = (self.inner.upgrade(), self.followed.upgrade()) else {
 				return Poll::Ready(());
 			};
-			// A use re-arms the timer lazily: the old deadline wakes this, which re-arms it for the
-			// use's linger.
-			let idle = followed.used().saturating_add(self.linger);
-			if self.idle.deadline() != idle {
-				self.idle.as_mut().reset(idle);
-			}
 			if waiter.poll_future(self.idle.as_mut()).is_ready() && followed.poll_unleased(waiter).is_ready() {
 				if inner.forget_idle(&self.name, &followed, self.linger) {
 					return Poll::Ready(());
 				}
-				// A use or lease landed since: neither wait above registered for it, so re-arm on it.
+				// A later use or a racing lease kept the path alive. Resetting a still-parked
+				// timer would wake this task on a spurious poll, so only re-arm here.
+				self.idle.as_mut().reset(followed.idle_deadline(self.linger));
 				continue;
 			}
 			followed.forget_closed(waiter);

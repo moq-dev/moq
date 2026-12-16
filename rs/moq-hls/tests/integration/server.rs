@@ -3,6 +3,8 @@
 #[path = "../fixtures/avc.rs"]
 mod avc;
 
+use std::time::Duration;
+
 use axum::http::StatusCode;
 use moq_hls::export::{Broadcaster, Route, renditions};
 
@@ -19,15 +21,32 @@ async fn caller_drives_the_server() {
 
 	let driving = kio::clock::sim::spawn(server.take_driver().unwrap().run());
 	assert!(server.clone().take_driver().is_none());
-	let route = Route::parse("/live/master.m3u8").unwrap();
-	let response = server.respond(&route, Default::default()).await;
-	assert_eq!(response.status(), StatusCode::OK);
-	let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-	assert!(
-		std::str::from_utf8(&body)
-			.unwrap()
-			.contains(&format!("/video/{TRACK}/media.m3u8"))
+	let app = server.router();
+	let media = media_uri(&app, "live").await;
+	let playlist = get(&app, &media).await;
+	assert_eq!(playlist.status(), StatusCode::OK);
+	let uri = media.replace("media.m3u8", &segment(std::str::from_utf8(playlist.body()).unwrap(), 0));
+	let first = get(&app, &uri).await;
+	assert_eq!(first.status(), StatusCode::OK);
+	assert!(!first.body().is_empty());
+
+	kio::clock::sleep(Duration::from_millis(1279)).await;
+	assert_eq!(get(&app, &media).await.status(), StatusCode::OK);
+	let warm = get(&app, &uri).await;
+	assert_eq!(warm.status(), StatusCode::OK);
+	assert_eq!(warm.body(), first.body());
+
+	// Observe eviction without renewing the lease. Demand must last a full window plus
+	// the idle grace from the warm GET, past the original deadline.
+	let used = kio::clock::now();
+	let mut demand = publisher.route.broadcast().demand();
+	assert!(demand.wanted_changed().await.unwrap());
+	assert!(!demand.wanted_changed().await.unwrap());
+	assert_eq!(
+		used.elapsed(),
+		moq_hls::export::Config::default().window + Duration::from_secs(30)
 	);
+	drop(app);
 
 	let current = server.broadcaster("live").await.expect("announced");
 	let mut events = current.renditions();
