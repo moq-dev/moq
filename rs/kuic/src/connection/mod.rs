@@ -619,7 +619,7 @@ impl<R: Route> Conn<R> {
 		assert!(max_datagrams != 0);
 		// A write that blocked on the peer's credit, or the congestion controller, woke this call:
 		// date its wait from here.
-		self.streams.settle_grants(now, self.state.is_closed());
+		let send_window_full = self.streams.prepare_transmit(now, self.state.is_closed());
 		self.observe_waits(now);
 		self.forget_retired_new_cids();
 		if let Some(conn) = R::many(self) {
@@ -636,10 +636,10 @@ impl<R: Route> Conn<R> {
 			if data != R::ZERO && !self.sends_on(data) {
 				return None;
 			}
-			let transmit = self.transmit_on::<true>(now, data, max_datagrams, buf)?;
+			let transmit = self.transmit_on::<true>(now, data, max_datagrams, buf, send_window_full)?;
 			return Some((transmit, R::local_handle(self, data)));
 		}
-		self.transmit_paths(now, data, max_datagrams, buf)
+		self.transmit_paths(now, data, max_datagrams, buf, send_window_full)
 	}
 
 	/// Path 0 starts with a handshake CID. Other paths wait for both confirmation and a
@@ -665,6 +665,7 @@ impl<R: Route> Conn<R> {
 		data: R::Path,
 		max_datagrams: usize,
 		buf: &mut Vec<u8>,
+		send_window_full: bool,
 	) -> Option<(Transmit, Option<crate::path::Local>)> {
 		// Each path's pacer keeps its own deadline, so the order they send in moves none
 		let mut next = self.owing_path(data, None);
@@ -674,13 +675,13 @@ impl<R: Route> Conn<R> {
 			conn.route.others_owe = false;
 		}
 		while let Some(path) = next {
-			if let Some(transmit) = self.transmit_on::<false>(now, path, max_datagrams, buf) {
+			if let Some(transmit) = self.transmit_on::<false>(now, path, max_datagrams, buf, send_window_full) {
 				return Some((transmit, R::local_handle(self, path)));
 			}
 			next = self.owing_path(data, Some(path));
 		}
 		let transmit = match self.sends_on(data) {
-			true => self.transmit_on::<true>(now, data, max_datagrams, buf),
+			true => self.transmit_on::<true>(now, data, max_datagrams, buf, send_window_full),
 			false => None,
 		};
 		Some((transmit?, R::local_handle(self, data)))
@@ -714,6 +715,7 @@ impl<R: Route> Conn<R> {
 		path: R::Path,
 		max_datagrams: usize,
 		buf: &mut Vec<u8>,
+		send_window_full: bool,
 	) -> Option<Transmit> {
 		debug_assert!(self.sends_on(path), "{path} may not send");
 		let max_datagrams = match self.config.segmentation_offload {
@@ -1524,10 +1526,9 @@ impl<R: Route> Conn<R> {
 		}
 
 		// Exhausting the packet spaces also catches a partial poll that drains the source.
-		// A full local send buffer prevents writes from reaching this queue; it is a sender
-		// limit, not evidence that the application has no more data.
-		let app_limited =
-			rate_blocked || (space_idx == spaces.len() && !send_blocked && !self.streams.send_window_full());
+		// A full local send buffer, including reserved headroom, prevents writes from reaching
+		// this queue even when the application has more data.
+		let app_limited = rate_blocked || (space_idx == spaces.len() && !send_blocked && !send_window_full);
 		let p = &mut self.paths[path];
 		p.app_limited = app_limited;
 		let data = &mut p.data;

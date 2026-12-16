@@ -279,9 +279,9 @@ impl<K: Copy, D> Schedule<K, D> {
 		self.grouped > 0
 	}
 
-	/// The priority of the group a stream belongs to, or `None` while ungrouped.
-	pub(super) fn slot_priority(&self, slot: &Slot) -> Option<i64> {
-		slot.group.map(|group| self.groups[group].priority)
+	/// The priority and index of the group a stream belongs to, or `None` while ungrouped.
+	pub(super) fn slot_group(&self, slot: &Slot) -> Option<(i64, usize)> {
+		slot.group.map(|group| (self.groups[group].priority, group))
 	}
 
 	/// How many distinct priorities above `priority` have a group some stream names, up to `cap`.
