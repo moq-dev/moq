@@ -2,7 +2,7 @@ import { ProtocolViolation } from "../error.ts";
 import { type Cost, type Hop, MAX_HOPS, toHop, UNKNOWN_HOP, wireHop } from "../hop.ts";
 import type * as Identity from "../identity.ts";
 import * as Path from "../path.ts";
-import { encodeVarint, type Reader, type Writer } from "../stream.ts";
+import { type Cursor, encodeVarint, type Reader, type Writer } from "../stream.ts";
 import { SEGMENT_BYTES } from "../util/limits.ts";
 import { decodeUtf8 } from "../util/utf8.ts";
 import { decodeRoute, encodeRoute } from "./identity.ts";
@@ -195,13 +195,13 @@ async function encodeHops(w: Writer, version: Version, hops: Hop[] = []) {
 	}
 }
 
-async function decodeHops(r: Reader, version: Version): Promise<Hop[]> {
+function decodeHops(r: Cursor, version: Version): Hop[] {
 	switch (version) {
 		case Version.DRAFT_01:
 		case Version.DRAFT_02:
 			return [];
 		case Version.DRAFT_03: {
-			const count = await r.u53();
+			const count = r.u53();
 			if (count > MAX_HOPS) throw new Error(`hop count ${count} exceeds maximum ${MAX_HOPS}`);
 			// Lite03 carries only a hop count, not individual ids, so every entry is
 			// the reserved "no identity" id.
@@ -209,11 +209,11 @@ async function decodeHops(r: Reader, version: Version): Promise<Hop[]> {
 		}
 		default: {
 			// Lite04+: hop count + individual Hop varints.
-			const count = await r.u53();
+			const count = r.u53();
 			if (count > MAX_HOPS) throw new Error(`hop count ${count} exceeds maximum ${MAX_HOPS}`);
 			const hops: Hop[] = [];
 			for (let i = 0; i < count; i++) {
-				hops.push(toHop(await r.u62()));
+				hops.push(toHop(r.u62()));
 			}
 			checkHops(hops);
 			return hops;
@@ -231,13 +231,13 @@ async function encodePath(w: Writer, version: Version, suffix: Path.Valid, base:
 	await w.string(Path.encode(suffix));
 }
 
-async function decodePath(r: Reader, version: Version): Promise<{ suffix: Path.Valid; pathBase?: Base }> {
-	if (!hasAnnounceCompression(version)) return { suffix: Path.decode(await r.string()) };
-	const distance = await r.u62();
-	const keep = await r.u53();
+function decodePath(r: Cursor, version: Version): { suffix: Path.Valid; pathBase?: Base } {
+	if (!hasAnnounceCompression(version)) return { suffix: Path.decode(r.string()) };
+	const distance = r.u62();
+	const keep = r.u53();
 	// A distance of 0 names nothing, so a keep without a base is a violation.
 	if (distance === 0n && keep !== 0) throw new ProtocolViolation("announce keep without a base");
-	const suffix = Path.decode(await r.string());
+	const suffix = Path.decode(r.string());
 	return distance === 0n ? { suffix } : { suffix, pathBase: { distance, keep } };
 }
 
@@ -253,10 +253,10 @@ async function encodeRouteCost(w: Writer, version: Version, cost: Cost | undefin
 	if (version === Version.DRAFT_06) await w.u62(MAX_COST);
 }
 
-async function decodeRouteCost(r: Reader, version: Version): Promise<Cost | undefined> {
+function decodeRouteCost(r: Cursor, version: Version): Cost | undefined {
 	if (!hasRouteCost(version)) return undefined;
-	const cost = saturate(await r.u62());
-	if (version === Version.DRAFT_06) await r.u62();
+	const cost = saturate(r.u62());
+	if (version === Version.DRAFT_06) r.u62();
 	return cost;
 }
 
@@ -274,18 +274,18 @@ async function encodeClaim(w: Writer, claim: Claim) {
 
 /** Decode a lite-07 claim of `epoch`. A chain past the limit or naming Node ID 0, and a flag this
  * version does not define, fail the stream: no sender builds one. Mirrors rs/moq-net. */
-async function decodeClaim(r: Reader, epoch: bigint): Promise<Claim> {
+function decodeClaim(r: Cursor, epoch: bigint): Claim {
 	// Costs saturate at 2^62-1 on every version, so a larger one reads as the ceiling.
-	const cost = saturate(await r.u62());
-	const above = await r.u62();
-	const flags = await r.u8();
+	const cost = saturate(r.u62());
+	const above = r.u62();
+	const flags = r.u8();
 	if (flags & ~(UNAVAILABLE | DRAINING | MARKED)) throw new ProtocolViolation(`unknown claim flags ${flags}`);
-	const priority = fromWire(await r.u8());
-	const count = await r.u62();
+	const priority = fromWire(r.u8());
+	const count = r.u62();
 	if (count > BigInt(CHAIN_MAX)) throw new ProtocolViolation(`claim chain of ${count} nodes`);
 	const chain: bigint[] = [];
 	for (let i = 0n; i < count; i++) {
-		const node = await r.u62();
+		const node = r.u62();
 		if (node === 0n) throw new ProtocolViolation("Node ID 0 names no node");
 		chain.push(node);
 	}
@@ -317,13 +317,13 @@ async function encodeRequest(w: Writer, more: boolean, remove: bigint[], add: Ad
 /** Decode an ANNOUNCE_REQUEST body. The prefixes are the sender's own, so one that is no path
  * fails the message rather than being refused. Each entry takes bytes, so the body bounds both
  * counts before either loop runs out. */
-async function decodeRequest(r: Reader): Promise<AnnounceBroadcast> {
-	const more = await r.bool();
+function decodeRequest(r: Cursor): AnnounceBroadcast {
+	const more = r.bool();
 	const remove: bigint[] = [];
-	for (let left = await r.u62(); left > 0n; left--) remove.push(await r.u62());
+	for (let left = r.u62(); left > 0n; left--) remove.push(r.u62());
 	const add: Add[] = [];
-	for (let left = await r.u62(); left > 0n; left--) {
-		add.push({ prefix: Path.decode(await r.string()), hidden: await r.bool() });
+	for (let left = r.u62(); left > 0n; left--) {
+		add.push({ prefix: Path.decode(r.string()), hidden: r.bool() });
 	}
 	return { status: "request", more, remove, add };
 }
@@ -474,33 +474,30 @@ function announce06Type(msg: AnnounceBroadcast, version: Version): number {
 	}
 }
 
-async function decodeAnnounce06Body(r: Reader, typ: number, version: Version): Promise<AnnounceBroadcast> {
+function decodeAnnounce06Body(r: Cursor, typ: number, version: Version): AnnounceBroadcast {
 	switch (typ) {
 		case ANNOUNCE_START: {
-			const path = await decodePath(r, version);
-			const served = await decodeRoute(r, version);
+			const path = decodePath(r, version);
 			if (hasRoutes(version)) {
-				// Every lite-07 claim names its identity.
-				if (served.identity === undefined) throw new ProtocolViolation("a claim without an identity");
-				const claim = await decodeClaim(r, served.epoch ?? 0n);
-				return { status: "start", ...path, identity: served.identity, claim };
+				const { identity, epoch } = decodeRoute(r);
+				return { status: "start", ...path, identity, claim: decodeClaim(r, epoch) };
 			}
-			const hops = await decodeHops(r, version);
-			return { status: "active", suffix: path.suffix, hops, cost: await decodeRouteCost(r, version) };
+			const hops = decodeHops(r, version);
+			return { status: "active", suffix: path.suffix, hops, cost: decodeRouteCost(r, version) };
 		}
 		case ANNOUNCE_END: {
-			const id = await r.u62();
-			return hasRoutes(version) ? { status: "endedId", id, lost: await r.bool() } : { status: "endedId", id };
+			const id = r.u62();
+			return hasRoutes(version) ? { status: "endedId", id, lost: r.bool() } : { status: "endedId", id };
 		}
 		case ANNOUNCE_UPDATE: {
-			const id = await r.u62();
-			if (hasRoutes(version)) return { status: "change", id, claim: await decodeClaim(r, await r.u62()) };
-			const hops = await decodeHops(r, version);
-			return { status: "update", id, hops, cost: await decodeRouteCost(r, version) };
+			const id = r.u62();
+			if (hasRoutes(version)) return { status: "change", id, claim: decodeClaim(r, r.u62()) };
+			const hops = decodeHops(r, version);
+			return { status: "update", id, hops, cost: decodeRouteCost(r, version) };
 		}
 		case SYNCED:
 			if (!hasSynced(version)) break;
-			return { status: "synced", prefix: await r.u62() };
+			return { status: "synced", prefix: r.u62() };
 		case ANNOUNCE_REQUEST:
 			if (!hasRoutes(version)) break;
 			return decodeRequest(r);
@@ -520,7 +517,7 @@ async function decodeAnnounce06Body(r: Reader, typ: number, version: Version): P
 	if (hasRoutes(version)) throw new ProtocolViolation(`unknown announce message type ${typ}`);
 	// Lite06 skips the length-prefixed body so a build that predates a type negotiating
 	// the same ALPN does not kill the announce stream.
-	await r.readAll();
+	r.read(r.remaining);
 	return { status: "skipped" };
 }
 
@@ -543,16 +540,16 @@ async function encodeLegacyBody(w: Writer, msg: AnnounceBroadcast, version: Vers
 	}
 }
 
-async function decodeLegacyBody(r: Reader, version: Version): Promise<AnnounceBroadcast> {
-	const status = await r.u8();
+function decodeLegacyBody(r: Cursor, version: Version): AnnounceBroadcast {
+	const status = r.u8();
 	// On lite-05 an update travels as a duplicate `active`, but the explicit update status
 	// is accepted on decode and treated the same. Older versions never defined it.
 	const active = status === STATUS_ACTIVE || (status === STATUS_UPDATE && hasAnnounceOk(version));
 	if (status !== STATUS_ENDED && !active) {
 		throw new Error("invalid announce status");
 	}
-	const suffix = Path.decode(await r.string());
-	const hops = await decodeHops(r, version);
+	const suffix = Path.decode(r.string());
+	const hops = decodeHops(r, version);
 	return active ? { status: "active", suffix, hops } : { status: "ended", suffix };
 }
 
@@ -565,26 +562,25 @@ export async function encodeAnnounceBroadcast(w: Writer, msg: AnnounceBroadcast,
 	return Message.encode(w, (w) => encodeLegacyBody(w, msg, version));
 }
 
+// Wait only for a complete message. Its fields decode synchronously within the declared
+// length, so a short body cannot borrow bytes from the next announcement.
+function readAnnounce(r: Cursor, version: Version): AnnounceBroadcast {
+	const typ = hasAnnounceId(version) ? r.u53() : undefined;
+	const size = r.u53();
+	if (size > MAX_MESSAGE_SIZE) throw new Error(`message too large: ${size} bytes (max ${MAX_MESSAGE_SIZE})`);
+	return r.exact(size, (body) =>
+		typ === undefined ? decodeLegacyBody(body, version) : decodeAnnounce06Body(body, typ, version),
+	);
+}
+
 /** Decode one announcement, including its type discriminator (lite-06+) and length prefix. */
-export async function decodeAnnounceBroadcast(r: Reader, version: Version): Promise<AnnounceBroadcast> {
-	if (hasAnnounceId(version)) {
-		const typ = await r.u53();
-		return Message.decode(r, (r) => decodeAnnounce06Body(r, typ, version));
-	}
-	return Message.decode(r, (r) => decodeLegacyBody(r, version));
+export function decodeAnnounceBroadcast(r: Reader, version: Version): Promise<AnnounceBroadcast> {
+	return r.decode((c) => readAnnounce(c, version));
 }
 
 /** Like {@link decodeAnnounceBroadcast} but resolves `undefined` on a clean FIN. */
-export async function decodeAnnounceBroadcastMaybe(
-	r: Reader,
-	version: Version,
-): Promise<AnnounceBroadcast | undefined> {
-	if (hasAnnounceId(version)) {
-		if (await r.done()) return undefined;
-		const typ = await r.u53();
-		return Message.decode(r, (r) => decodeAnnounce06Body(r, typ, version));
-	}
-	return Message.decodeMaybe(r, (r) => decodeLegacyBody(r, version));
+export function decodeAnnounceBroadcastMaybe(r: Reader, version: Version): Promise<AnnounceBroadcast | undefined> {
+	return r.decodeMaybe((c) => readAnnounce(c, version));
 }
 
 /**

@@ -30,6 +30,7 @@ import * as Path from "../path.ts";
 import { type Reader, Readers, Stream, Writer } from "../stream.ts";
 import { Observed } from "../util/observed.ts";
 import { withTimeout } from "../util/timeout.ts";
+import { Budget } from "../util/yield.ts";
 import { registerWire } from "../wire.ts";
 import { type AnnounceBroadcast, AnnounceRequest, decodeAnnounceBroadcastMaybe } from "./announce.ts";
 import { AnnounceStream } from "./announce_stream.ts";
@@ -60,6 +61,9 @@ import {
 	Version,
 	versionName,
 } from "./version.ts";
+
+// A buffered initial listing can span thousands of messages without yielding to the browser.
+const announceBudget = new Budget();
 
 /**
  * Constructor options for {@link Connection}.
@@ -662,6 +666,8 @@ export class Connection implements Session {
 	// code of its own.
 	async #runAnnounce(stream: Reader) {
 		for (;;) {
+			const pause = announceBudget.poll();
+			if (pause !== undefined) await pause;
 			let msg: AnnounceBroadcast | undefined;
 			try {
 				msg = await decodeAnnounceBroadcastMaybe(stream, this.#version);

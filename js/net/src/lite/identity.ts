@@ -1,7 +1,7 @@
 import { ProtocolViolation } from "../error.ts";
 import * as Identity from "../identity.ts";
 import * as Mint from "../mint.ts";
-import type { Reader, Writer } from "../stream.ts";
+import type { Cursor, Reader, Writer } from "../stream.ts";
 import { decodeUtf8 } from "../util/utf8.ts";
 import { hasIdentity, hasRoutes, type Version } from "./version.ts";
 
@@ -56,11 +56,10 @@ export async function encodeRoute(
 }
 
 /** Decode the identity and epoch an announcement serves; see {@link encodeRoute}. */
-export async function decodeRoute(r: Reader, version: Version): Promise<{ identity?: Identity.Valid; epoch?: bigint }> {
-	if (!hasIdentity(version)) return {};
-	const bytes = await r.read(await r.u53());
-	const identity = decode(bytes, await r.bool());
-	return { identity, epoch: await r.u62() };
+export function decodeRoute(r: Cursor): { identity: Identity.Valid; epoch: bigint } {
+	const bytes = r.read(r.u53());
+	const identity = decode(bytes, r.bool());
+	return { identity, epoch: r.u62() };
 }
 
 async function encode(w: Writer, identity: Identity.Valid): Promise<void> {
