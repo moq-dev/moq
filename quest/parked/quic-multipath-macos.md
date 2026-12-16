@@ -32,4 +32,4 @@ Public API: none; the Linux config starts working on macOS. Wire: none.
 
 ## Related
 
-- [QUIC multipath](/quest/m3/quic-multipath/README.md) - the decisions this builds on
+- [QUIC multipath](/quest/0.23/quic-multipath/README.md) - the decisions this builds on

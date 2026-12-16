@@ -4,7 +4,7 @@
 
 Exhaustively check `kixel-net`'s `route::relay::Router`, `route::node::Node` session turnover, and `route::node::outbox::Outbox` coalescing state machines directly with `kla` for safety on every transition and weak-fairness settling and delivery liveness after bounded churn, fixing small non-breaking counterexamples inline and keeping shortest negative witnesses plus reproducible fix issues for larger ones.
 
-Non-goals: modifying or retiring the unbounded Agda proof in `rs/moq-net/verify/route-algebra/`, replacing sticky next-hop induction or Kani equivalence owned by [route-algebra-rust-proof](/quest/0.22.x/route-algebra-rust-proof.md), warm-pull liveness owned by [cache-routing/select](/quest/m3/cache-routing/select.md), or any public API, wire, or JS changes.
+Non-goals: modifying or retiring the unbounded Agda proof in `rs/moq-net/verify/route-algebra/`, replacing sticky next-hop induction or Kani equivalence owned by [route-algebra-rust-proof](/quest/0.22.x/route-algebra-rust-proof.md), warm-pull liveness owned by [cache-routing/select](/quest/0.23/cache-routing/select.md), or any public API, wire, or JS changes.
 
 ## Plan
 
@@ -40,4 +40,4 @@ Public API: none. Wire: none.
 
 - [Route algebra Rust proof](/quest/0.22.x/route-algebra-rust-proof.md) - owns Agda sticky next-hop induction and Kani equivalence
 - [A route's forwarding and advertising decide reachability in one place](/quest/m4/route-forward-states.md) - route reachability and waiting reasons
-- [Relays pull each broadcast from a warm copy, ranked by reader](/quest/m3/cache-routing/select.md) - owns warm-pull liveness and `WarmSettle.tla` retirement
+- [Relays pull each broadcast from a warm copy, ranked by reader](/quest/0.23/cache-routing/select.md) - owns warm-pull liveness and `WarmSettle.tla` retirement

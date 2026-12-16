@@ -14,7 +14,7 @@ order, digits before letters), so finished version directories retire with
 - [0](/quest/0/README.md) (permanent first milestone, replacing `0-urgent` and
   retired `m0`): release blockers and urgent fixes that block every release
   (broken release checks, regressions and flakes found in release-check suites
-  by a release check or Nightly batch, [kuic landing-count](/quest/m3/kuic-perf/landing.md)
+  by a release check or Nightly batch, [kuic landing-count](/quest/0.22.0/kuic-perf/landing.md)
   regressions, and fixes that cannot wait for their milestone, breaking or not).
   `quest land` currently files merge-queue `flaky/` disables into the first
   milestone in `comparePaths` order (`0`, via
@@ -43,7 +43,7 @@ order, digits before letters), so finished version directories retire with
   change.
 - [0.23](/quest/0.23/README.md) (breaking API and wire): all semver-breaking
   changes for `0.23` (public API, CLI, config, env-var, binding, and wire or
-  catalog/container format breaks including `kixel-01-wip` and
+  catalog/container format breaks including `kixel-00-wip` and
   `moq-lite-08-wip`), plus the recurring breaking-phase `audit-api.md` and
   `remove-deprecated-apis.md`. Blocked on `0.22.0` and `0.22.x` and parked while
   `version.json` `phase = "additive"`; opens when the maintainer finishes or

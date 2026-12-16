@@ -32,7 +32,9 @@ aggregation and measured link-cost policy outside the basic setup.
 
 Use generic public examples and validate CLI/config examples against the
 implemented help. Cross-link `doc/bin/relay/cluster.md` and identity guidance
-without duplicating reference material. Route health adds its section in m3.
+without duplicating reference material.
+[Route-health validation](/quest/0.22.x/route-health/README.md) adds the
+failover section once this page exists.
 
 Public API/wire: documentation only, reflecting completed implementations.
 
@@ -100,11 +102,11 @@ states each of them, so they outlive this quest; later route work keeps them.
 - Non-goals: measured RTT/loss pricing by default, TURN, browser transit,
   full link-state topology, cross-operator economic exchange rates, and
   administrative routing cost domains. Node routes are the cold cost that
-  [cache-aware routing](/quest/m3/cache-routing/README.md)'s per-broadcast
+  [cache-aware routing](/quest/0.23/cache-routing/README.md)'s per-broadcast
   warm routes rank against (decided 2026-11-08, maintainer).
 
 ## Related
 
 - [Route wakes](/quest/m3/route-wakes.md) - local work follows affected fronts rather than the whole covered table
-- [Cache-aware routing](/quest/m3/cache-routing/README.md) - per-broadcast warm routes ranked against node routes
-- [kixel-net](/quest/m3/kixel-net/README.md) - extracts this route layer into `rs/kixel-net` and `kixel-00-wip` for `0.23`
+- [Cache-aware routing](/quest/0.23/cache-routing/README.md) - per-broadcast warm routes ranked against node routes
+- [kixel-net](/quest/0.23/kixel-net/README.md) - extracts this route layer into `rs/kixel-net` and `kixel-00-wip` for `0.23`

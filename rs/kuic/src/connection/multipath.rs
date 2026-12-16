@@ -95,7 +95,7 @@ impl Default for ManyState {
 ///
 /// Kept by the many-path route alone, so a connection on one path holds none of them; the public
 /// path API adds them to [`FrameStats`](super::FrameStats)
-/// (`quest/m3/quic-multipath/path-api.md`).
+/// (`quest/0.23/quic-multipath/path-api.md`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
 	not(any(test, feature = "_fuzz")),
@@ -429,7 +429,7 @@ impl Multipath {
 }
 
 /// What only a test, the simulator, or the fuzz target asks a connection until the public path
-/// API lands (`quest/m3/quic-multipath/path-api.md`)
+/// API lands (`quest/0.23/quic-multipath/path-api.md`)
 #[cfg_attr(
 	not(any(test, feature = "_fuzz")),
 	allow(dead_code, reason = "crate-private until the public path API lands")

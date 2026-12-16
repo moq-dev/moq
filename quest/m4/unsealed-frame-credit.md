@@ -23,7 +23,7 @@ and the lease is released per segment
 (`rs/kuic/src/connection/streams/lease.rs`), so crediting earlier means
 either the budget charges a segment as it fills or the transport holds
 credit for bytes the model already counts. It is a design change of its own,
-as [unbounded groups](/quest/m3/unbounded-groups/README.md) made the release
+as [unbounded groups](/quest/0.22.x/unbounded-groups/README.md) made the release
 per segment.
 
 Reproduce with `quic_sim::many_groups_carry_their_highest_priorities_losslessly`
@@ -47,4 +47,4 @@ Public API: none expected. Wire: none.
 ## Related
 
 - [`verify-credit` skill](/.claude/skills/verify-credit/SKILL.md) - models the credit this changes
-- [Unbounded groups](/quest/m3/unbounded-groups/README.md) - decided the per-segment release
+- [Unbounded groups](/quest/0.22.x/unbounded-groups/README.md) - decided the per-segment release

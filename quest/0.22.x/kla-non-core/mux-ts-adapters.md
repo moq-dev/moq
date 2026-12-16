@@ -15,7 +15,7 @@ Scope:
 
 1. **Identity handoff and release stitching (`ts/follower.rs`, `ts/release.rs`)**:
    - Check a small liveness-only `kla::live` handover skeleton (`Serving::{Ours, Gone, ...}`, `pending` identity acquisition, `follow_timer`, draining buffered output before switching clocks, returning identity resume) proving handoff and departure always drain and settle cleanly without stranding buffered output or wedging on a disappearing pending identity.
-   - Replay unmodified `Follower` + `Release` with `kla::history` over bounded identity arrival/departure/return, `follow_timer` expiry, clock-break, and late-object/stall-shedding sequences, verifying `discontinuity` counts, clean `departed` error ordering after drain, and no dropped seam packets on warm stitch. (Keep randomized jitter/clock-drift property coverage in [ts-verify/proptest](/quest/m3/ts-verify/proptest.md), while this quest owns exhaustive state-machine sequences.)
+   - Replay unmodified `Follower` + `Release` with `kla::history` over bounded identity arrival/departure/return, `follow_timer` expiry, clock-break, and late-object/stall-shedding sequences, verifying `discontinuity` counts, clean `departed` error ordering after drain, and no dropped seam packets on warm stitch. (Keep randomized jitter/clock-drift property coverage in [ts-verify/proptest](/quest/0.22.x/ts-verify/proptest.md), while this quest owns exhaustive state-machine sequences.)
 2. **Multi-program multiplex adapter (`ts/programs.rs`)**:
    - Replay unmodified `Programs` with `kla::history` over bounded PAT revisions (adding, moving PMT PIDs, retiring, and re-adding programs), late-PMT `PMT_LIMIT` deadlines, and shared elementary/PMT PIDs.
    - Prove `NoOrphanedBroadcasts` (every retired program finishes its tracks and unannounces; a returning program gets a fresh identity), `UnclaimedGatingSound` (unclaimed PIDs count only once every listed program has its PMT or is late), and `SharedPidTallyConserved` (retiring the program timing a shared PID hands ownership using the existing successor rule, including carrier preference for programs carrying the elementary stream over earlier read-only readers, without losing or double-counting tallies).
@@ -30,5 +30,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Harden MPEG-TS software verification](/quest/m3/ts-verify/README.md) - complementary fuzzing and real SRT/GStreamer interop
-- [Add proptest state-machine verification for jitter](/quest/m3/ts-verify/proptest.md) - owns randomized `jitter.rs` arrival-timing and clock-drift property tests; this quest owns exhaustive `Follower`/`Release`/`Programs` state-machine histories
+- [Harden MPEG-TS software verification](/quest/0.22.x/ts-verify/README.md) - complementary fuzzing and real SRT/GStreamer interop
+- [Add proptest state-machine verification for jitter](/quest/0.22.x/ts-verify/proptest.md) - owns randomized `jitter.rs` arrival-timing and clock-drift property tests; this quest owns exhaustive `Follower`/`Release`/`Programs` state-machine histories

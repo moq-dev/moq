@@ -10,7 +10,7 @@ Imported 2026-12-07 from [moq-dev/moq#11112](https://github.com/moq-dev/moq/issu
 
 Verified state:
 - `js/net/src/group.ts:1296-1298, 1411-1415, 1471-1475, 1605-1607, 1927-1959` marks any mid-frame cut on a streamed or `#join()`-ed chunked frame as `#torn()`, permanently disabling `#recovers()` and `#resume()`, and `js/net/src/frame.ts:257-300` reads from a single `#frame` with no recovery state machine.
-- Rust `rs/moq-net/src/model/frame.rs:1555-1576, 1668-1777` already settles the exact design (`enum Resume { None, Arriving, Route(Box<Routed>), Flight(Box<track::Refly>) }`, matching `quest/m3/unbounded-groups/README.md:26-33`): refetch the interrupted frame whole from a replacement route or flight, validate matching declared `size` and `inflated` (protocol violation on mismatch), and skip already-delivered bytes locally.
+- Rust `rs/moq-net/src/model/frame.rs:1555-1576, 1668-1777` already settles the exact design (`enum Resume { None, Arriving, Route(Box<Routed>), Flight(Box<track::Refly>) }`, matching `quest/0.22.x/unbounded-groups/README.md:26-33`): refetch the interrupted frame whole from a replacement route or flight, validate matching declared `size` and `inflated` (protocol violation on mismatch), and skip already-delivered bytes locally.
 
 Implementation guidance:
 - Port Rust's `frame::Consumer` `Resume` state machine into `js/net/src/frame.ts`, `group.ts`, and `resume.ts` for both streaming `readChunk()` and whole-frame `readFrame()` (`#join()`).

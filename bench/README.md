@@ -582,7 +582,7 @@ the NMI watchdog holds one). It also refuses when repetitions of one binary
 spread more than 3% (0.6% on a quiet host), or copies of one side more than 15%
 (placement alone moved them up to 9% in cycles and 12% in refills). Those mean
 the host was not quiet, and it names how busy the pinned CPU's SMT sibling was.
-The hardware pass needs the quiet measurement host (`quest/m3/kuic-perf/README.md`)
+The hardware pass needs the quiet measurement host (`quest/0.22.0/kuic-perf/README.md`)
 and takes about 15 minutes, plus the relay rounds.
 
 ### Fan-out

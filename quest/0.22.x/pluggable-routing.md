@@ -20,6 +20,6 @@ The [maintainer decision](https://github.com/moq-dev/moq/pull/11130#issuecomment
 
 ## Related
 
-- [Kixel network split](/quest/m3/kixel-net/README.md)
+- [Kixel network split](/quest/0.23/kixel-net/README.md)
 - [Play known unlisted broadcasts directly in @moq/watch](/quest/0.22.x/watch-direct-unlisted.md) - paired `@moq/watch` direct unlisted playback mode closing [#11954](https://github.com/moq-dev/moq/issues/11954)
 - [#11954](https://github.com/moq-dev/moq/issues/11954) - server-side unlisted local broadcast source-grant resolution folded here

@@ -21,7 +21,7 @@ Recommended, open to review:
 
 - In kuic, a flag on the send stream and a default in the transport
   config, read by the scheduler seam
-  [striping](/quest/m3/quic-multipath/stripe.md) leaves. QUIC stream offsets
+  [striping](/quest/0.23/quic-multipath/stripe.md) leaves. QUIC stream offsets
   already drop a duplicate at the receiver, so nothing changes on the wire.
 - In moq-net, a session option marks streams at or above a priority as
   redundant, so no track API and no moq-lite field is needed. Settle the
@@ -41,8 +41,8 @@ Public API: additive in kuic, moq-tokio, and moq-net. Wire: none.
 
 ## Required
 
-- [A bonded connection sends on every available path at once](/quest/m3/quic-multipath/stripe.md) - the scheduler seam and the measurements to compare against
+- [A bonded connection sends on every available path at once](/quest/0.23/quic-multipath/stripe.md) - the scheduler seam and the measurements to compare against
 
 ## Related
 
-- [QUIC multipath](/quest/m3/quic-multipath/README.md) - the decisions this builds on
+- [QUIC multipath](/quest/0.23/quic-multipath/README.md) - the decisions this builds on

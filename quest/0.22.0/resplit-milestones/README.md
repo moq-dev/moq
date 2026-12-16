@@ -26,7 +26,8 @@ Classify each quest by **release compatibility** first (per
    public API break and no wire change):
    - Bug fixes and regressions in shipped code (such as `ts-import-bugs`,
      `ts-export-bugs`, PSI cache eviction, keep-alive jitter, and shipped crash
-     or protocol fixes).
+     or protocol fixes, including WebRTC, MediaCodec input drops, stalled
+     ended-track reads and BBR3 pacing collapse).
    - Development velocity and test/CI confidence (`ci/`, `interop-green/`,
      `test-flakes-N`, local dev-loops, test pruning, and test-harness
      guardrails; also move `quest/0.22.x/test-flakes-6/` into `0.22.0` once
@@ -43,28 +44,31 @@ Classify each quest by **release compatibility** first (per
    - Additive features that downstream consumers wait on (`transcribe`,
      `cluster-routing`, `embedder-slots/drain-exempt`, `relay-handoff-routes`,
      `hls-archive-vod`, `archive-dvr`, `payload-send-counter`, RTMP forward,
-     archive finish/handoff, `quic-multipath`, `quic-path-return`,
-     `route-health`, `tls-any-client-cert`, `qos`, `stats`,
+     archive finish/handoff, `layers`, `quic-path-return`,
+     `tls-any-client-cert`, `qos`, `stats`,
      `session-outcome-records`, `session-handover`, `tracks-limit`,
      `one-port`, `uring-demux`, `rate-websocket`,
-     `rtc-pacing`, `srt-rate-handle`, `route-wakes`, `cache-routing`,
+     `rtc-pacing`, `srt-rate-handle`,
      `gpu-health`, LL-HLS, CMAF-to-fMP4 remux, ML-DSA JWT,
      `quic-address-discovery`, `relay-one-socket`, Linux/ALSA capture,
      `capture-cursor`, `capture-portal-session`, `hang-thumbnail`,
-     `quic-deadline`, `quic-multipath-redundancy`, unpublished `moq-e2ee`
-     format).
+     `quic-deadline`, unpublished `moq-e2ee` format).
    - Remaining verification, hardening, and quality work outside the prioritized
      `0.22.0` core verification wave (`kla-non-core`, `kuic-cc-sim`, `ts-verify`,
-     gateway/JS parser fuzzing, `video-quality`, `video-frame-drops`), agent
+     gateway/JS parser fuzzing, `video-quality`, `unbounded-groups`,
+     `route-health` validation and private kuic multipath hardening), agent
      guardrails, recurring audits, and relay/transport performance work.
 4. **`0.23`** (all breaking changes: API, CLI, config, env-var, binding, and
    wire):
    - Breaking API changes (`ffi-exporter`, `c/`, `embedder-slots` breaking
      children `cid-generator` and `external-sockets`, `error-matches`,
-     `moq-tokio-bin-split`, `kio-drop-model`, and breaking fixes or removals).
-   - Wire-changing and combined API+wire work (`kixel-net` for `kixel-01-wip`
-     and `moq-lite-08-wip`, `unbounded-groups`, `ts-descriptor-in-place`, and any
-     catalog or container format break).
+     `moq-tokio-bin-split`, `kio-drop-model`, the route-health standby bindings,
+     the `quic-multipath` path API and Linux driver, and their dependents).
+   - Wire-changing and combined API+wire work (`kixel-net` for `kixel-00-wip`
+     and `moq-lite-08-wip`, `cache-routing`, `ts-descriptor-in-place`, and any
+     catalog or container format break). The `agent` epic requires Hang
+     rendition windows in this milestone. Place `route-wakes` here too because
+     it requires `cache-routing`.
 5. **`0.24`** (next cycle and low-priority work nobody waits on yet):
    - Benchmarks, speculative optimizations, tooling, and lower-priority
      features (most of legacy `m4`), plus `/quest/0.24/cycle-cut.md`,
@@ -105,7 +109,9 @@ Classify each quest by **release compatibility** first (per
    once [moq-dev/moq#11238](https://github.com/moq-dev/moq/pull/11238) merges,
    using the rubric above. If any legacy quest is still
    actively claimed by an open PR, record a `## Waiting` item on that PR or
-   finish moving all unclaimed quests first.
+   finish moving all unclaimed quests first. Leave `quest/m3/proxy/README.md`
+   at that exact path until its downstream wait clears. Its absence signals
+   that PROXY shipped. Follow its deletion plan before retiring `m3`.
 2. Confirm `quest/0.23/` holds at least one quest (the `## Required` chain
    already blocks `0.23` on `0.22.0` and `0.22.x`, and `0.24` on `0.23`) and
    `/quest/0.24/cycle-cut.md` exists, then replace `quest/parked/README.md`'s

@@ -10,4 +10,4 @@ Every file agents load from this repository (`AGENTS.md`/`CLAUDE.md` at all dept
 
 ## Related
 
-- [Agent instructions slimming and executable lints](/quest/m3/agent-instructions/README.md) - 2026-12-04 ablation-backed instruction pruning and lint epic
+- [Agent instructions slimming and executable lints](/quest/0.22.x/agent-instructions/README.md) - 2026-12-04 ablation-backed instruction pruning and lint epic

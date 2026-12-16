@@ -1,5 +1,5 @@
 //! Three ways to find a warm copy, measured on [`WarmSim`] over the multicast
-//! prototype's route rule, for the pick `quest/m3/cache-routing/select.md` builds.
+//! prototype's route rule, for the pick `quest/0.23/cache-routing/select.md` builds.
 //!
 //! Each shape is built under every [`Arm`], then a script of reader changes and link
 //! closes runs in phases, each settled before the next: what each broadcast's tree

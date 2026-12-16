@@ -36,6 +36,7 @@ Public API: none. Wire: none.
 
 ## Required
 
+- [Recover a stalled read on an ended track](/quest/0.22.0/ended-track-stall.md) - verify the open failover finding before retiring the models and skills
 - [A front's ordered read never passes a lost group a copy still owes (Rust and JS)](/quest/0.22.0/resume-owed-gap-fixes.md) - fixes known `resume.rs` owed-group ordering bugs before retiring `ResumeReader.tla`
 - [Preserve in-window groups when returning to a previously capped route copy](/quest/0.22.0/resume-capped-copy-return.md) - fixes returning capped-copy backfill and checks `/verify-resume` before it retires
 
