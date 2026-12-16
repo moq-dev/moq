@@ -889,7 +889,7 @@ impl Server {
 			Some(host) => {
 				let (socket, seed) = host.bind(listen.port()).map_err(Error::BindSocket)?;
 				endpoint_config.rng_seed = Some(seed);
-				Some(Box::new(socket) as Box<dyn driver::endpoint::AsyncUdpSocket>)
+				Some(driver::endpoint::Socket::from(socket))
 			}
 			None => None,
 		};
@@ -906,21 +906,14 @@ impl Server {
 					None => crate::bind::udp(crate::bind::Udp::new(listen)).map_err(Error::BindSocket)?,
 				};
 				let dual_stack = crate::bind::udp_is_dual_stack(&socket);
-				(
-					driver::wrap_udp_socket(socket).map_err(Error::CreateEndpoint)?,
-					dual_stack,
-				)
+				(socket.into(), dual_stack)
 			}
 		};
-		let socket = demux.wrap(socket);
-		let (quic, peers) = match forward {
-			Some(Forwarding { forward, watcher }) => (
-				driver::endpoint::Endpoint::forwarding(endpoint_config, socket, forward),
-				Some(watcher),
-			),
-			None => (driver::endpoint::Endpoint::new(endpoint_config, socket), None),
-		};
-		let quic = quic.map_err(endpoint_error)?;
+		let (forward, peers) = forward
+			.map(|Forwarding { forward, watcher }| (forward, watcher))
+			.unzip();
+		let quic = driver::endpoint::Endpoint::start(endpoint_config, socket, forward, |socket| demux.wrap(socket))
+			.map_err(endpoint_error)?;
 		demux.attach(&quic);
 
 		Ok(Self {

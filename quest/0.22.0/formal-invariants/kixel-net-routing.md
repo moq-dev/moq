@@ -38,7 +38,6 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Prove moq-net reconnect and routing invariants with kla and retire Handover TLA+](/quest/0.22.0/formal-invariants/moq-net-reconnect-warm.md) - sibling `kla` proof quest from which this routing work was split (claimed and deleted by open [moq-dev/moq#11931](https://github.com/moq-dev/moq/pull/11931))
 - [Route algebra Rust proof](/quest/0.22.x/route-algebra-rust-proof.md) - owns Agda sticky next-hop induction and Kani equivalence
 - [A route's forwarding and advertising decide reachability in one place](/quest/m4/route-forward-states.md) - route reachability and waiting reasons
 - [Relays pull each broadcast from a warm copy, ranked by reader](/quest/m3/cache-routing/select.md) - owns warm-pull liveness and `WarmSettle.tla` retirement

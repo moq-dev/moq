@@ -27,7 +27,9 @@ jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
 # on one of its hosts, and `sim::Network` routes a client's dials over in-memory links.
 # It also exposes the `decline_solicit` field of `connect::Config` and `listen::Config`,
 # which acts as a moq-transport peer without MoQ Solicit.
-test-support = ["kio/sim", "kuic/sim", "moq-net/test-support"]
+test-support = ["_manual", "kio/sim", "kuic/sim", "moq-net/test-support"]
+# Keep QUIC on the runtime that owns an installed clock, including in FFI tests.
+_manual = ["kio/manual"]
 # The `ietf` field of `connect::Config` and `listen::Config`, which offers the lite-07 `ietf`
 # extension on moq-relay's own links. Private and hidden from the docs.
 _relay = ["moq-net/_relay"]

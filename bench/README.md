@@ -317,8 +317,8 @@ nix develop --command just bench-shard
 nix develop --command just bench-shard "0 1 8 24" "64 512"
 ```
 
-Zero shards is the shared runtime with one Tokio thread per usable CPU; any
-other count is that many unpinned Tokio workers. The table reports CPU per
+Zero shards uses one Tokio worker per usable CPU plus one QUIC I/O thread.
+Other counts select that many unpinned Tokio workers. The table reports CPU per
 connection, so a steering, dispatch, or per-shard cost that grows with either
 axis reads as a slope. Linux only, since nothing else steers a reuseport
 group. Run the sweep locally when changing relay sharding; its measurements

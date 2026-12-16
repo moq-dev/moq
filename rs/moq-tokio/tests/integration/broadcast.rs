@@ -167,7 +167,8 @@ async fn broadcast_test(server_version: Option<&str>, cases: impl IntoIterator<I
 			expected.insert((transport, version)),
 			"duplicate {scheme} {version} case"
 		);
-		let url: url::Url = format!("{scheme}://localhost:{}", addr.port()).parse().unwrap();
+		// One accept per case. Racing both localhost addresses can complete two raw QUIC handshakes.
+		let url: url::Url = format!("{scheme}://[::1]:{}", addr.port()).parse().unwrap();
 		subscribers.spawn(async move {
 			let sub_origin = moq_tokio::origin::spawn();
 			let sub_consumer = sub_origin.consume();

@@ -67,7 +67,7 @@ pub struct Config {
 	#[serde(default)]
 	pub log: moq_tokio::Log,
 
-	/// How QUIC work is laid out over threads. One shared runtime unless
+	/// How QUIC work is laid out over threads. One receive thread and a shared pool unless
 	/// `runtime.workers` is set.
 	#[usage(flatten)]
 	#[serde(default)]

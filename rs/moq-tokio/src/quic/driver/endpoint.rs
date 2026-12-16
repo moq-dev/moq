@@ -28,14 +28,13 @@ use tracing::{Instrument, Span};
 pub use super::incoming::Incoming;
 pub use crate::quic::driver::runtime::AsyncUdpSocket;
 use crate::quic::driver::{
-	ConnectionEvent, Duration, IO_LOOP_BOUND, Instant, RECV_TIME_BOUND, VarInt,
+	ConnectionEvent, Duration, IO_LOOP_BOUND, Instant, VarInt,
 	connection::{Connecting, Watch},
 	events,
 	forward::Forward,
 	mutex::Mutex,
 	runtime::{Payload, Slot, wrap_udp_socket},
 	udp_transmit,
-	work_limiter::WorkLimiter,
 };
 pub use kuic::endpoint::{CidGenerator, Config, ConnectError};
 
@@ -56,7 +55,7 @@ enum SocketKind {
 }
 
 impl Socket {
-	/// Register the socket with the current tokio runtime
+	/// Register a real socket with the QUIC reactor
 	fn into_async(self) -> io::Result<Box<dyn AsyncUdpSocket>> {
 		match self.0 {
 			SocketKind::Std(socket) => wrap_udp_socket(socket),
@@ -121,21 +120,26 @@ impl Endpoint {
 
 	/// Run an endpoint on `socket`, serving incoming connections if [`Config::server`] is set
 	///
-	/// The endpoint's tasks run on the caller's tokio runtime, else moq-tokio's fallback. With
-	/// the `test-support` feature, an endpoint made inside `kio::clock::sim::run` runs them on the simulator.
+	/// Connections run on the caller's tokio runtime, else moq-tokio's fallback. On a worker
+	/// pool, real sockets share a dedicated I/O thread. With `test-support`, endpoints made
+	/// inside `kio::clock::sim::run` run on the simulator.
 	pub fn new(config: Config, socket: impl Into<Socket>) -> Result<Self, Error> {
-		Self::start(config, socket.into(), None)
+		Self::start(config, socket.into(), None, std::convert::identity)
 	}
 
-	/// [`new`](Self::new), forwarding each packet whose QUIC-LB server ID names another server
-	/// and accepting the packets those servers forward here.
-	pub(crate) fn forwarding(config: Config, socket: impl Into<Socket>, forward: Forward) -> Result<Self, Error> {
-		Self::start(config, socket.into(), Some(forward))
-	}
-
-	fn start(config: Config, socket: Socket, forward: Option<Forward>) -> Result<Self, Error> {
+	pub(crate) fn start(
+		config: Config,
+		socket: Socket,
+		forward: Option<Forward>,
+		wrap: impl FnOnce(Box<dyn AsyncUdpSocket>) -> Box<dyn AsyncUdpSocket>,
+	) -> Result<Self, Error> {
 		let runtime = crate::runtime::Spawner::current();
-		let socket = socket.into_async()?;
+		// Decide before the demux erases the socket's origin.
+		let io = match &socket.0 {
+			SocketKind::Std(_) => runtime.quic_io()?,
+			SocketKind::Custom(_) => runtime.clone(),
+		};
+		let socket = wrap(socket.into_async()?);
 		let addr = socket.local_addr()?;
 		let allow_mtud = !socket.may_fragment();
 		let max_receive_segments = socket.max_receive_segments();
@@ -146,11 +150,11 @@ impl Endpoint {
 			addr,
 			max_udp_payload_size,
 			max_receive_segments,
-			runtime.clone(),
+			runtime,
 			forward,
 		);
-		let driver = EndpointDriver(rc.clone(), None);
-		runtime.spawn(
+		let driver = EndpointDriver::run(rc.clone());
+		io.spawn(
 			async {
 				if let Err(e) = driver.await {
 					tracing::error!("I/O error: {}", e);
@@ -434,6 +438,14 @@ pub(crate) struct EndpointDriver(
 	Option<Pin<Box<kio::clock::Sleep>>>,
 );
 
+impl EndpointDriver {
+	fn run(endpoint: EndpointRef) -> impl Future<Output = io::Result<()>> {
+		// Receive and control work each have an explicit bound. Tokio's shared task
+		// budget can otherwise run out on reads before a single Drained event is handled.
+		tokio::task::unconstrained(Self(endpoint, None))
+	}
+}
+
 impl Future for EndpointDriver {
 	type Output = Result<(), io::Error>;
 
@@ -529,7 +541,7 @@ pub(crate) struct EndpointInner {
 	ref_count: AtomicUsize,
 	/// The socket, which connections send through without keeping it open
 	pub(crate) slot: Arc<Slot>,
-	/// Where the endpoint's and its connections' tasks run
+	/// Where the connection drivers run, independently of the socket's reactor
 	pub(crate) runtime: crate::runtime::Spawner,
 	/// What [`Endpoint::dial`] connects with
 	#[cfg(test)]
@@ -645,21 +657,21 @@ pub(crate) struct State {
 
 impl State {
 	fn drive_recv(&mut self, cx: &mut Context<'_>, slot: &Slot) -> Result<bool, io::Error> {
-		let get_time = Instant::now;
-		self.recv_state.recv_limiter.start_cycle(get_time);
 		// A budgeted socket hasn't returned Pending, so it has no registration
 		// to wake the driver if the current socket and forwards are both idle.
-		let mut previous_ready = false;
+		let mut previous_busy = false;
 		if let Some(socket) = &self.prev_socket {
-			match self.recv_state.poll_socket(
+			let poll_res = self.recv_state.poll_socket(
 				cx,
 				&mut self.inner,
 				self.forward.as_mut(),
 				&mut |cx, bufs, meta| socket.poll_recv(cx, bufs, meta),
 				slot,
-			) {
-				Ok(progress) => previous_ready = progress.keep_going,
-				Err(_) => self.prev_socket = None,
+			);
+			if let Ok(progress) = poll_res {
+				previous_busy = progress.keep_going;
+			} else {
+				self.prev_socket = None;
 			}
 		}
 		let poll_res = self.recv_state.poll_socket(
@@ -668,23 +680,20 @@ impl State {
 			self.forward.as_mut(),
 			&mut |cx, bufs, meta| slot.poll_recv(cx, bufs, meta),
 			slot,
-		);
-		// Polled even when the socket used up the budget, which still admits one forward, so a
-		// busy socket cannot starve them.
+		)?;
+		// Give forwards their own turn even when the public socket is still readable.
 		let forwards = match self.forward.as_mut() {
 			Some(forward) => self
 				.recv_state
-				.poll_forwards(cx, &mut self.inner, forward, self.ipv6, slot),
-			None => Ok(false),
+				.poll_forwards(cx, &mut self.inner, forward, self.ipv6, slot)?,
+			None => false,
 		};
-		self.recv_state.recv_limiter.finish_cycle(get_time);
-		let poll_res = poll_res?;
 		if poll_res.received_connection_packet {
 			// Traffic has arrived on self.socket, therefore there is no need for the abandoned
 			// one anymore. TODO: Account for multiple outgoing connections.
 			self.prev_socket = None;
 		}
-		Ok(forwards? || poll_res.keep_going || (previous_ready && self.prev_socket.is_some()))
+		Ok(poll_res.keep_going || forwards || (previous_busy && self.prev_socket.is_some()))
 	}
 
 	fn handle_events(&mut self, cx: &mut Context<'_>) -> bool {
@@ -722,7 +731,7 @@ impl State {
 				.senders
 				.get_mut(&ch)
 				.unwrap()
-				.send(ConnectionEvent::Proto(event));
+				.send(ConnectionEvent::NewIdentifiers(event));
 		}
 
 		true
@@ -805,6 +814,8 @@ pub(super) fn proto_ecn(ecn: kuic_sock::udp::EcnCodepoint) -> kuic::EcnCodepoint
 
 #[derive(Debug)]
 struct ConnectionSet {
+	/// Largest GRO train the socket can return in one receive slot.
+	max_receive_segments: usize,
 	/// Senders for communicating with the endpoint's connections
 	senders: FxHashMap<ConnectionHandle, events::Sender>,
 	/// The same connections, for a stall report
@@ -844,7 +855,7 @@ impl ConnectionSet {
 		slot: Arc<Slot>,
 		runtime: &crate::runtime::Spawner,
 	) -> Connecting {
-		let (send, recv) = events::channel();
+		let (send, recv) = events::channel(self.max_receive_segments);
 		match &self.lifecycle {
 			Lifecycle::Running => {
 				self.senders.insert(handle, send);
@@ -968,7 +979,6 @@ struct RecvState {
 	recv_buf: Box<[u8]>,
 	/// Reused buffer that received datagrams are copied into and split into owned slices.
 	datagrams: BytesMut,
-	recv_limiter: WorkLimiter,
 	/// Maps the kernel's receive timestamps, which count on the wall clock, onto `Instant`s
 	wall: kio::clock::WallMap,
 }
@@ -983,6 +993,7 @@ impl RecvState {
 		let recv_buf = vec![0; datagram_capacity * BATCH_SIZE];
 		Self {
 			connections: ConnectionSet {
+				max_receive_segments,
 				senders: FxHashMap::default(),
 				watches: FxHashMap::default(),
 				draining: FxHashSet::default(),
@@ -992,7 +1003,6 @@ impl RecvState {
 			incoming: VecDeque::new(),
 			recv_buf: recv_buf.into(),
 			datagrams: BytesMut::with_capacity(datagram_capacity),
-			recv_limiter: WorkLimiter::new(RECV_TIME_BOUND),
 			wall: kio::clock::WallMap::default(),
 		}
 	}
@@ -1005,6 +1015,9 @@ impl RecvState {
 		recv: &mut PollRecv<'_>,
 		slot: &Slot,
 	) -> Result<PollProgress, io::Error> {
+		// Yielding after one slow batch can put the shared socket behind thousands of
+		// runnable connections. Budget by datagram and always finish the batch we read.
+		let mut work = 0;
 		let mut received_connection_packet = false;
 		let mut metas = [RecvMeta::default(); BATCH_SIZE];
 		let mut iovs: [IoSliceMut<'_>; BATCH_SIZE] = {
@@ -1021,9 +1034,8 @@ impl RecvState {
 		loop {
 			match recv(cx, &mut iovs, &mut metas) {
 				Poll::Ready(Ok(msgs)) => {
-					// A demuxing socket can hand back an empty batch after diverting every
-					// datagram it read; that read is still work, or a flood of it never yields.
-					self.recv_limiter.record_work(msgs.max(1));
+					// A demuxing socket may divert the whole batch. Even an empty read costs work.
+					work += msgs.max(1);
 					// Each batch's own time, both its arrival and the connection's `now`: one read
 					// before the batches could predate the send of a packet a later batch acknowledges.
 					let received = Instant::now();
@@ -1052,6 +1064,10 @@ impl RecvState {
 						);
 						while !data.is_empty() {
 							let buf = data.split_to(meta.stride.min(data.len()));
+							if !data.is_empty() {
+								// Count each extra datagram in a GRO buffer.
+								work += 1;
+							}
 							if let Some(forward) = forward.as_deref_mut()
 								&& forward.route(&buf, meta.addr, meta.dst_ip, meta.ecn, || {
 									endpoint.is_stateless_reset(meta.addr, &buf)
@@ -1085,20 +1101,20 @@ impl RecvState {
 				// Ignore ECONNRESET as it's undefined in QUIC and may be injected by an
 				// attacker
 				Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::ConnectionReset => {
-					self.recv_limiter.record_work(1);
+					work += 1;
 				}
 				// Ignore EMSGSIZE as we're currently not handling ICMPv4 Fragmentation Needed
 				// and ICMPv6 Packet Too Big (PTB) messages since they cannot be authenticated,
 				// and Datagram Packetization Layer Path MTU Discovery (DPLPMTUD) works without
 				// it anyways.
 				Poll::Ready(Err(e)) if is_msg_size_err(&e) => {
-					self.recv_limiter.record_work(1);
+					work += 1;
 				}
 				Poll::Ready(Err(e)) => {
 					return Err(e);
 				}
 			}
-			if !self.recv_limiter.allow_work(Instant::now) {
+			if work >= IO_LOOP_BOUND {
 				return Ok(PollProgress {
 					received_connection_packet,
 					keep_going: true,
@@ -1134,7 +1150,7 @@ impl RecvState {
 					.senders
 					.get_mut(&handle)
 					.unwrap()
-					.send(ConnectionEvent::Proto(event));
+					.send(ConnectionEvent::Datagram(event));
 				return true;
 			}
 			Some(DatagramEvent::Response(transmit)) => {
@@ -1145,7 +1161,7 @@ impl RecvState {
 		false
 	}
 
-	/// Process the packets other servers forwarded here, returning whether the work limiter
+	/// Process the packets other servers forwarded here, returning whether the receive budget
 	/// stopped before they ran out.
 	fn poll_forwards(
 		&mut self,
@@ -1155,7 +1171,7 @@ impl RecvState {
 		ipv6: bool,
 		slot: &Slot,
 	) -> Result<bool, io::Error> {
-		loop {
+		for _ in 0..IO_LOOP_BOUND {
 			match forward.poll_recv(cx) {
 				Poll::Ready(Ok(Some(unwrapped))) => {
 					// The client's address as this socket would have reported it, so the
@@ -1186,11 +1202,8 @@ impl RecvState {
 				Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::ConnectionReset || is_msg_size_err(&e) => {}
 				Poll::Ready(Err(e)) => return Err(e),
 			}
-			self.recv_limiter.record_work(1);
-			if !self.recv_limiter.allow_work(Instant::now) {
-				return Ok(true);
-			}
 		}
+		Ok(true)
 	}
 }
 
@@ -1200,7 +1213,6 @@ impl fmt::Debug for RecvState {
 			.field("incoming", &self.incoming)
 			.field("connections", &self.connections)
 			// recv_buf too large
-			.field("recv_limiter", &self.recv_limiter)
 			.finish_non_exhaustive()
 	}
 }
@@ -1209,230 +1221,12 @@ impl fmt::Debug for RecvState {
 struct PollProgress {
 	/// Whether a datagram was routed to an existing connection
 	received_connection_packet: bool,
-	/// Whether datagram handling was interrupted early by the work limiter for fairness
+	/// Whether datagram handling was interrupted early by the receive budget for fairness
 	keep_going: bool,
 }
 
 #[cfg(all(test, any(unix, windows)))]
-mod tests {
-	use std::net::UdpSocket;
-
-	use kuic_sock::udp::Transmit;
-
-	use super::*;
-
-	#[test]
-	fn ignored_receive_errors_respect_work_budget() {
-		let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-		let size_error = socket
-			.send_to(&vec![0; 65_536], socket.local_addr().unwrap())
-			.unwrap_err();
-		assert!(is_msg_size_err(&size_error));
-
-		for error in [io::ErrorKind::ConnectionReset.into(), size_error] {
-			let mut endpoint = kuic::endpoint::Endpoint::new(Config::default(), true).unwrap();
-			let (tx, _rx) = mpsc::unbounded_channel();
-			let mut state = RecvState::new(tx, 1, Config::default().max_udp_payload_size);
-			let now = Instant::now();
-
-			// Calibrate the next receive cycles to allow two work items each.
-			state.recv_limiter.start_cycle(|| now);
-			state.recv_limiter.record_work(2);
-			state.recv_limiter.finish_cycle(|| now.saturating_add(RECV_TIME_BOUND));
-
-			let socket = ErrorSocket {
-				error,
-				remaining: AtomicUsize::new(5),
-			};
-			let slot = Slot::new(Box::new(UnusedSocket));
-			let mut cx = Context::from_waker(Waker::noop());
-			for (remaining, keep_going) in [(3, true), (1, true), (0, false)] {
-				state.recv_limiter.start_cycle(|| now);
-				let progress = state
-					.poll_socket(
-						&mut cx,
-						&mut endpoint,
-						None,
-						&mut |cx, bufs, meta| socket.poll_recv(cx, bufs, meta),
-						&slot,
-					)
-					.unwrap();
-				state.recv_limiter.finish_cycle(|| now);
-				assert_eq!(socket.remaining.load(Ordering::Relaxed), remaining);
-				assert_eq!(progress.keep_going, keep_going);
-				assert!(!progress.received_connection_packet);
-			}
-		}
-	}
-
-	#[derive(Default)]
-	struct Woken(std::sync::atomic::AtomicBool);
-
-	impl std::task::Wake for Woken {
-		fn wake(self: Arc<Self>) {
-			self.0.store(true, Ordering::Relaxed);
-		}
-	}
-
-	/// Closes the endpoint on drop without awaiting it, as `Listener::drop` does
-	struct CloseOnDrop(Endpoint);
-
-	impl Drop for CloseOnDrop {
-		fn drop(&mut self) {
-			drop(self.0.close(VarInt::from_u32(0), "server shutdown"));
-		}
-	}
-
-	/// A driver that panics still wakes its waiters as it unwinds. A waiter's accept then panics
-	/// on the poisoned state, and the listener that unwinding drops closes the endpoint without a
-	/// second panic, which would abort the process past any `catch_unwind`.
-	#[test]
-	fn endpoint_driver_panic_does_not_abort() {
-		let endpoint = Endpoint {
-			inner: EndpointRef::new(
-				Slot::new(Box::new(PanickingSocket)),
-				kuic::endpoint::Endpoint::new(Config::default(), true).unwrap(),
-				"127.0.0.1:0".parse().unwrap(),
-				Config::default().max_udp_payload_size,
-				1,
-				crate::runtime::Spawner::current(),
-				None,
-			),
-		};
-		let woken = Arc::new(Woken::default());
-		let waiter = kio::Waiter::new(Waker::from(woken.clone()));
-		assert!(endpoint.poll_accept(&waiter).is_pending());
-
-		let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-			// Owned inside the catch, so it drops while unwinding.
-			let mut driver = std::pin::pin!(EndpointDriver(endpoint.inner.clone(), None));
-			let _ = driver.as_mut().poll(&mut Context::from_waker(Waker::noop()));
-		}))
-		.unwrap_err();
-		assert_eq!(panic.downcast_ref::<&str>(), Some(&"receive panic"));
-
-		assert!(woken.0.load(Ordering::Relaxed));
-		let listener = CloseOnDrop(endpoint.clone());
-		std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-			let _ = listener.0.poll_accept(&waiter);
-		}))
-		.expect_err("accepting on a poisoned endpoint panics");
-		drop(endpoint);
-	}
-
-	/// The last handle dropping wakes a driver parked on an endpoint another holder's panic
-	/// poisoned, so it ends and releases the socket instead of keeping it bound.
-	#[test]
-	fn last_handle_wakes_driver_on_poisoned_endpoint() {
-		let endpoint = Endpoint {
-			inner: EndpointRef::new(
-				Slot::new(Box::new(UnusedSocket)),
-				kuic::endpoint::Endpoint::new(Config::default(), true).unwrap(),
-				"127.0.0.1:0".parse().unwrap(),
-				Config::default().max_udp_payload_size,
-				1,
-				crate::runtime::Spawner::current(),
-				None,
-			),
-		};
-		let woken = Arc::new(Woken::default());
-		let mut driver = std::pin::pin!(EndpointDriver(endpoint.inner.clone(), None));
-		assert!(
-			driver
-				.as_mut()
-				.poll(&mut Context::from_waker(&Waker::from(woken.clone())))
-				.is_pending()
-		);
-
-		std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-			let _state = endpoint.inner.state.lock();
-			panic!("holder panic");
-		}))
-		.unwrap_err();
-		assert!(!woken.0.load(Ordering::Relaxed));
-
-		drop(endpoint);
-		assert!(woken.0.load(Ordering::Relaxed));
-	}
-
-	/// A socket whose receive panics, as a bug in the driver might
-	#[derive(Debug)]
-	struct PanickingSocket;
-
-	impl AsyncUdpSocket for PanickingSocket {
-		fn poll_recv(
-			&self,
-			_cx: &mut Context<'_>,
-			_bufs: &mut [IoSliceMut<'_>],
-			_meta: &mut [RecvMeta],
-		) -> Poll<io::Result<usize>> {
-			panic!("receive panic");
-		}
-
-		fn try_send(&self, _transmit: &Transmit<'_>) -> io::Result<()> {
-			unreachable!("the driver panics before sending")
-		}
-
-		fn poll_writable(&self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-			unreachable!("the driver panics before sending")
-		}
-
-		fn local_addr(&self) -> io::Result<SocketAddr> {
-			Ok("127.0.0.1:0".parse().unwrap())
-		}
-	}
-
-	#[derive(Debug)]
-	struct ErrorSocket {
-		error: io::Error,
-		remaining: AtomicUsize,
-	}
-
-	impl ErrorSocket {
-		fn poll_recv(
-			&self,
-			_cx: &mut Context<'_>,
-			_bufs: &mut [IoSliceMut<'_>],
-			_meta: &mut [RecvMeta],
-		) -> Poll<io::Result<usize>> {
-			if self.remaining.load(Ordering::Relaxed) == 0 {
-				return Poll::Pending;
-			}
-			self.remaining.fetch_sub(1, Ordering::Relaxed);
-			Poll::Ready(Err(match self.error.raw_os_error() {
-				Some(code) => io::Error::from_raw_os_error(code),
-				None => self.error.kind().into(),
-			}))
-		}
-	}
-
-	/// A socket the test never sends a response through
-	#[derive(Debug)]
-	struct UnusedSocket;
-
-	impl AsyncUdpSocket for UnusedSocket {
-		fn poll_recv(
-			&self,
-			_cx: &mut Context<'_>,
-			_bufs: &mut [IoSliceMut<'_>],
-			_meta: &mut [RecvMeta],
-		) -> Poll<io::Result<usize>> {
-			Poll::Pending
-		}
-
-		fn try_send(&self, _transmit: &Transmit<'_>) -> io::Result<()> {
-			unreachable!("ignored receive errors must not produce responses")
-		}
-
-		fn poll_writable(&self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-			unreachable!("ignored receive errors must not produce responses")
-		}
-
-		fn local_addr(&self) -> io::Result<SocketAddr> {
-			Ok("127.0.0.1:0".parse().unwrap())
-		}
-	}
-}
+mod test;
 
 #[cfg(test)]
 mod invariants;

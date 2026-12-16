@@ -914,7 +914,7 @@ impl State {
 				Poll::Ready(Some(ConnectionEvent::Rebind)) => {
 					self.inner.local_address_changed();
 				}
-				Poll::Ready(Some(ConnectionEvent::Proto(event))) => {
+				Poll::Ready(Some(ConnectionEvent::Datagram(event) | ConnectionEvent::NewIdentifiers(event))) => {
 					self.inner.handle_event(event);
 				}
 				Poll::Ready(Some(ConnectionEvent::Close { reason, error_code })) => {

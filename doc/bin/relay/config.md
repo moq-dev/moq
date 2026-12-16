@@ -270,8 +270,8 @@ is bounded where it connects.
 
 ## \[runtime]
 
-By default one work-stealing runtime serves every connection off one UDP
-socket. On Linux, QUIC can instead run on single-threaded workers, each with
+By default one thread reads the UDP socket and a shared worker pool handles
+connections. On Linux, QUIC can instead run on single-threaded workers, each with
 its own socket on the listen address (`SO_REUSEPORT`), so a connection is
 handled start to finish by one worker thread and its packets never cross
 threads. `pin = true` also keeps that thread on one core, and needs `workers`.

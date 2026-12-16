@@ -2,10 +2,12 @@
 //!
 //! A caller outside tokio, such as a C binding polling futures from its own event
 //! loop, gets a process-wide multi-threaded runtime instead of a panic. Its workers
-//! drive the sockets, timers, and tasks the entry points create, and wake whatever
-//! executor polls the futures. A caller inside tokio never starts it.
+//! drive connections and timers. Real QUIC sockets on a worker pool share a
+//! dedicated I/O thread. A caller inside tokio never starts the fallback.
 
 use std::{pin::Pin, sync::OnceLock};
+
+mod quic;
 
 /// Enter the fallback runtime until the guard drops, unless the caller is already in one
 /// or in the `kio::clock` simulator, which runs what the guard would hand the fallback.
@@ -40,6 +42,25 @@ impl Spawner {
 		Self::Tokio(tokio::runtime::Handle::try_current().unwrap_or_else(|_| fallback().handle().clone()))
 	}
 
+	/// Only a worker pool benefits from taking the socket out of its run queue. A
+	/// current-thread worker already owns its shard, and a simulation owns its clock.
+	pub(crate) fn multi_thread(&self) -> bool {
+		#[cfg(feature = "_manual")]
+		if kio::clock::Installed::current().is_some() {
+			return false;
+		}
+		matches!(self, Self::Tokio(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+	}
+
+	/// Keep the UDP reactor and real endpoint drivers together, away from the thousands
+	/// of connection tasks competing for worker time during a join storm.
+	pub(crate) fn quic_io(&self) -> std::io::Result<Self> {
+		match self {
+			Self::Tokio(pool) if self.multi_thread() => quic::get(pool).map(Self::Tokio),
+			_ => Ok(self.clone()),
+		}
+	}
+
 	/// Run `future` in the background, with nobody to join it.
 	pub(crate) fn spawn<F>(&self, future: F)
 	where
@@ -53,6 +74,18 @@ impl Spawner {
 			Self::Sim => drop(kio::clock::sim::spawn(task)),
 		}
 	}
+}
+
+/// Register a real QUIC socket on the reactor that drives its endpoint.
+pub(crate) fn udp_socket(socket: std::net::UdpSocket) -> std::io::Result<tokio::net::UdpSocket> {
+	kio::clock::host_time();
+	let runtime = Spawner::current().quic_io()?;
+	let _guard = match &runtime {
+		Spawner::Tokio(handle) => handle.enter(),
+		#[cfg(feature = "test-support")]
+		Spawner::Sim => return Err(std::io::Error::other("a simulated endpoint needs a simulated socket")),
+	};
+	tokio::net::UdpSocket::from_std(socket)
 }
 
 /// Run `future` in the background with nobody to join it, where [`Spawner::current`] picks.

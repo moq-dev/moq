@@ -19476,7 +19476,10 @@ rec {
         ];
         features = {
           "openh264" = [ "moq-video/openh264" ];
-          "testing" = [ "kio/manual" ];
+          "testing" = [
+            "kio/manual"
+            "moq-tokio/_manual"
+          ];
         };
         resolvedDefaultFeatures = [
           "openh264"
@@ -21719,6 +21722,7 @@ rec {
           }
         ];
         features = {
+          "_manual" = [ "kio/manual" ];
           "_relay" = [ "moq-net/_relay" ];
           "default" = [
             "env-filter"
@@ -21731,6 +21735,7 @@ rec {
             "dep:tikv-jemalloc-ctl"
           ];
           "test-support" = [
+            "_manual"
             "kio/sim"
             "kuic/sim"
             "moq-net/test-support"
@@ -21739,6 +21744,7 @@ rec {
           "watch" = [ "moq-crypto/watch" ];
         };
         resolvedDefaultFeatures = [
+          "_manual"
           "_relay"
           "default"
           "env-filter"
