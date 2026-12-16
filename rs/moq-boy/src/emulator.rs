@@ -5,8 +5,10 @@
 //! at least one viewer is holding it (union semantics - "anarchy mode").
 
 use anyhow::{Context, Result};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+
+use crate::input::ViewerId;
 
 use boytacean::gb::{AudioProvider, GameBoy, GameBoyMode};
 use boytacean::pad::PadKey;
@@ -17,7 +19,7 @@ pub const WIDTH: u32 = 160;
 pub const HEIGHT: u32 = 144;
 
 /// Game Boy button inputs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Button {
 	Up,
@@ -64,7 +66,7 @@ pub struct Emulator {
 	gb: GameBoy,
 	rom: Vec<u8>,
 	/// Per-viewer held buttons.
-	viewers: HashMap<crate::input::ViewerId, HashSet<Button>>,
+	viewers: BTreeMap<ViewerId, BTreeSet<Button>>,
 }
 
 impl Emulator {
@@ -85,7 +87,7 @@ impl Emulator {
 		Ok(Self {
 			gb,
 			rom,
-			viewers: HashMap::new(),
+			viewers: BTreeMap::new(),
 		})
 	}
 
@@ -132,12 +134,23 @@ impl Emulator {
 	}
 
 	/// Get the union of all currently pressed buttons across all viewers.
-	pub fn pressed_buttons(&self) -> HashSet<Button> {
+	pub fn pressed_buttons(&self) -> BTreeSet<Button> {
 		self.viewers.values().flatten().copied().collect()
 	}
 
+	/// Only viewers holding buttons, in stable order for JSON merge patches.
+	pub fn viewer_buttons(&self) -> BTreeMap<ViewerId, Vec<Button>> {
+		self.viewers
+			.iter()
+			.map(|(id, buttons)| (id.clone(), buttons.iter().copied().collect()))
+			.collect()
+	}
+
 	/// Set the full button state for a viewer, replacing any previous state.
-	pub fn set_buttons(&mut self, viewer: &str, buttons: HashSet<Button>) {
+	pub fn set_buttons(&mut self, viewer: &str, buttons: BTreeSet<Button>) {
+		if buttons.is_empty() {
+			return self.viewer_left(viewer);
+		}
 		self.viewers.insert(viewer.to_string(), buttons);
 		self.sync_buttons();
 	}
@@ -160,3 +173,6 @@ impl Emulator {
 		}
 	}
 }
+
+#[cfg(test)]
+mod test;

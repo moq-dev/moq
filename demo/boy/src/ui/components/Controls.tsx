@@ -1,4 +1,4 @@
-import { For } from "solid-js";
+import { createMemo, For, Show } from "solid-js";
 import { useGameUI } from "../hooks/use-boy-ui";
 import { createPair } from "../solid.ts";
 
@@ -116,18 +116,13 @@ function MetaButtons() {
 	);
 }
 
-/**
- * A single game button with mouse/touch input and active highlight.
- * The "active" state comes from the server status track (any player pressing).
- */
+/** A local press fills the key. A remote press adds a ring and a count. */
 function GameButton(props: { className: string; label: string; name: string }) {
 	const ctx = useGameUI();
 	const game = ctx.game;
 
-	const isActive = () => {
-		const status = ctx.status();
-		return status?.buttons.includes(props.name) ?? false;
-	};
+	const input = createMemo(() => ctx.players().button(props.name));
+	const others = () => input().otherPlayers;
 
 	const onMouseDown = (e: MouseEvent) => {
 		e.stopPropagation();
@@ -164,15 +159,33 @@ function GameButton(props: { className: string; label: string; name: string }) {
 		<button
 			type="button"
 			class={props.className}
-			classList={{ "boy__btn--active": isActive() }}
+			classList={{
+				"boy__btn--active": input().selfPressed,
+				"boy__btn--combined": input().combined && !input().selfPressed,
+				"boy__btn--remote": others().length > 0,
+			}}
+			style={{ "--player": others()[0]?.color }}
+			aria-label={props.name}
+			aria-pressed={input().selfPressed}
+			aria-description={
+				others().length
+					? `Held on command routes ${others()
+							.map((p) => p.id)
+							.join(", ")}`
+					: undefined
+			}
 			data-button={props.name}
 			onMouseDown={onMouseDown}
 			onMouseUp={onMouseUp}
 			onMouseLeave={onMouseLeave}
 			onTouchStart={onTouchStart}
 			onTouchEnd={onTouchEnd}
+			onTouchCancel={onTouchEnd}
 		>
 			{props.label}
+			<Show when={others().length}>
+				<span class="boy__press-count">+{others().length}</span>
+			</Show>
 		</button>
 	);
 }

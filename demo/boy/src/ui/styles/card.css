@@ -4,11 +4,8 @@
 	border: 1px solid var(--boy-border);
 	border-radius: var(--spacing-8);
 	overflow: hidden;
-	cursor: pointer;
 	transition: border-color 0.3s ease;
 	width: 320px;
-	height: auto;
-	aspect-ratio: 10 / 9;
 }
 
 .boy__card:hover {
@@ -21,7 +18,6 @@
 	height: 100%;
 	border-radius: 0;
 	border: none;
-	aspect-ratio: auto;
 	display: flex;
 	flex-direction: row;
 	justify-content: space-around;
@@ -31,10 +27,25 @@
 	display: none;
 }
 
+.boy__screen {
+	width: 100%;
+	min-width: 0;
+}
+
+.boy__card--expanded .boy__screen {
+	height: 100%;
+	display: flex;
+	flex-direction: column;
+	justify-content: center;
+	max-width: 640px;
+	align-self: center;
+}
+
 /* Video canvas */
 .boy__video {
 	width: 100%;
-	height: 100%;
+	aspect-ratio: 10 / 9;
+	cursor: pointer;
 	object-fit: contain;
 	display: block;
 	image-rendering: pixelated;
@@ -47,24 +58,82 @@
 }
 
 .boy__card--expanded .boy__video {
-	flex: 1;
-	min-width: 0;
-	max-width: 640px;
+	height: 100%;
+	min-height: 0;
 	max-height: 576px;
-	align-self: center;
 }
 
-/* Session label overlay */
-.boy__label {
-	position: absolute;
-	top: var(--spacing-8);
-	right: var(--spacing-8);
-	background: var(--color-black-alpha-70);
-	color: var(--boy-accent);
+/* Reserve space below the canvas so live input never covers the game or shifts the grid. */
+.boy__players {
+	background: var(--color-black-alpha-85);
+	color: var(--color-white);
+	font: 0.75rem / 1.5 monospace;
+	border-radius: var(--spacing-8);
+	padding: var(--spacing-8);
+}
+
+.boy__heading,
+.boy__inputs,
+.boy__player {
+	display: flex;
+	align-items: center;
+	gap: var(--spacing-8);
+}
+
+.boy__heading {
+	justify-content: space-between;
+	min-height: 1.375rem;
+}
+
+.boy__card--expanded .boy__heading {
+	flex-wrap: wrap;
+}
+
+.boy__name,
+.boy__id {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.boy__mode {
+	flex: none;
+	color: var(--color-white);
+	background: var(--color-white-alpha-15);
 	padding: var(--spacing-2) var(--spacing-8);
-	border-radius: var(--spacing-4);
-	font-family: monospace;
-	font-size: 0.7rem;
+	border-radius: 1rem;
+}
+
+.boy__inputs {
+	overflow: hidden;
+	min-height: 1.5rem;
+}
+
+.boy__card--expanded .boy__inputs {
+	overflow-x: auto;
+	scrollbar-width: thin;
+	min-height: 2rem;
+}
+
+.boy__player {
+	flex: none;
+	white-space: nowrap;
+	font-weight: bold;
+	color: var(--player);
+	padding-top: var(--spacing-4);
+}
+
+.boy__player::before {
+	content: "";
+	width: 0.6rem;
+	height: 0.6rem;
+	background: currentColor;
+	border-radius: 50%;
+}
+
+.boy__id {
+	max-width: 8ch;
+	font-weight: normal;
 }
 
 /* Side panels (expanded only) */
@@ -91,7 +160,13 @@
 		overflow-y: auto;
 	}
 
+	.boy__card--expanded .boy__screen {
+		height: auto;
+		flex-shrink: 0;
+	}
+
 	.boy__card--expanded .boy__video {
+		height: auto;
 		max-width: 100%;
 		max-height: none;
 	}
@@ -99,6 +174,7 @@
 	.boy__panel,
 	.boy__panel--left,
 	.boy__panel--right {
+		box-sizing: border-box;
 		width: 100%;
 		border-left: none;
 		border-right: none;
