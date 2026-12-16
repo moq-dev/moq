@@ -254,7 +254,7 @@ impl Held {
 
 impl State {
 	fn start_activity(&mut self, slot: u64, stats: &stats::Scope) {
-		if let Some(reader) = stats.datagram_activity()
+		if let Some(mut reader) = stats.datagram_activity()
 			&& (self.info.is_none() || reader.open())
 		{
 			self.activity.insert(slot, reader);

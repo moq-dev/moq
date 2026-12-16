@@ -143,8 +143,10 @@
 //! tracks it serves its peer, stream and datagram alike, and each one's egress
 //! ([`Session::tracks`], [`Session::track`]). These never enter a [`Registry`]
 //! readout. Independently, [`Config::track_activity`] lets [`Registry::report`] show
-//! how long each track has had readers across all sessions. Neither option adds
-//! demand or publishes per-track rows in `moq-stats`. Both are off by default.
+//! how long each track has had readers across all sessions. [`Config::with_activity_windows`]
+//! records intervals for selected tiers through [`Registry::activity_windows`] even
+//! when `moq-stats` owns the drain. All three are off by default, add no demand,
+//! and publish no per-track rows in `moq-stats`.
 //!
 //! Counters are cumulative. A counter going
 //! backwards across reads means the underlying entry was garbage collected
@@ -217,6 +219,7 @@ use crate::{
 mod outcomes;
 mod routes;
 mod timeliness;
+mod windows;
 pub use outcomes::{Endpoint, Failure, Failures, Outcome, Outcomes, RefusalKind, Refusals};
 use outcomes::{FailureCounters, RefusalCounters};
 use routes::RouteCounters;
@@ -224,6 +227,7 @@ pub use routes::{RouteClose, RouteCloses, RouteRefusal, RouteRefusals, Routes, W
 use timeliness::{Arrivals, HistogramCounters};
 pub use timeliness::{DRIFT_WINDOW, Histogram, STALL};
 pub(crate) use timeliness::{Ingest, Timing};
+pub use windows::{ActivitySnapshot, ActivityWindow, ActivityWindows};
 
 /// Cumulative atomic counters for a single `(tier, role)` on a broadcast.
 ///
@@ -1294,6 +1298,7 @@ pub struct Config {
 	/// their slots until the broadcast retires, even while idle. Further names
 	/// still count toward broadcast traffic. Ignored by [`Registry::aggregate`].
 	pub track_activity: usize,
+	windows: Option<Arc<windows::Selection>>,
 	excluded_egress: Vec<(Prefix, Tier, ExcludedEgress)>,
 }
 
@@ -1378,6 +1383,7 @@ struct Shared {
 	/// so a snapshot sees each entry either here or live, never both or neither.
 	retired: Lock<Snapshot>,
 	outcomes: outcomes::Listeners,
+	windows: Option<Arc<windows::Source>>,
 	entries: Lock<HashMap<Path, Arc<BroadcastEntry>>>,
 	/// Connected-session gauges keyed by `(tier, (root, label))`. Independent of any
 	/// broadcast; surfaced on the per-tier session tracks and in the totals and
@@ -1414,7 +1420,7 @@ impl BroadcastEntry {
 	}
 
 	/// Get-or-create the counters for `tier` on this broadcast.
-	fn tier(&self, tier: &Tier) -> Arc<TierCounters> {
+	fn tier(&self, tier: &Tier, path: &Path, windows: Option<&Arc<windows::Source>>) -> Arc<TierCounters> {
 		self.tiers
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner)
@@ -1422,6 +1428,7 @@ impl BroadcastEntry {
 			.or_insert_with(|| {
 				Arc::new(TierCounters {
 					activity: self.activity.clone(),
+					windows: windows.and_then(|source| source.recorder(path, tier)),
 					..Default::default()
 				})
 			})
@@ -1474,12 +1481,18 @@ struct TierCounters {
 	publisher: Counters,
 	subscriber: Counters,
 	activity: Option<Arc<TrackActivity>>,
+	// Bound the session driver's Send proof through every payload meter.
+	windows: Option<SendCell<windows::Recorder>>,
 }
 
 impl Registry {
 	/// Build an enabled registry from `config`.
 	pub fn new(config: Config) -> Self {
-		Self::with_storage(config, Storage::Full(Arc::default()))
+		let shared = Shared {
+			windows: config.windows.as_ref().map(windows::Source::new),
+			..Default::default()
+		};
+		Self::with_storage(config, Storage::Full(Arc::new(shared)))
 	}
 
 	fn with_storage(mut config: Config, storage: Storage) -> Self {
@@ -1594,10 +1607,10 @@ impl Registry {
 		let entry = shared
 			.entries
 			.lock()
-			.entry(path)
+			.entry(path.clone())
 			.or_insert_with(|| Arc::new(BroadcastEntry::new(self.config.track_activity)))
 			.clone();
-		Some(entry.tier(tier))
+		Some(entry.tier(tier, &path, shared.windows.as_ref()))
 	}
 
 	/// Get-or-create the session gauge for `label` under `root` on `tier`. `None`
@@ -3243,12 +3256,14 @@ impl Scope {
 		let (Some(inner), Some(tagged), Side::Publisher) = (&scope.session.inner, &mut scope.tagged, scope.side) else {
 			return scope;
 		};
-		// A retag never changes exclusions or the broadcast's activity map.
+		// Keep the name across retags, even if this tier is outside the selection.
 		let resolved = tagged.resolved.get_mut().unwrap_or_else(PoisonError::into_inner);
 		let Some(Target::Report { counters, .. }) = resolved.target.as_deref() else {
 			return scope;
 		};
-		tagged.activity_name = counters.activity.as_ref().map(|_| name.into());
+		tagged.activity_name = (counters.activity.is_some()
+			|| inner.registry.full().is_some_and(|s| s.windows.is_some()))
+		.then(|| name.into());
 		if let Some(tracks) = &inner.tracks {
 			let account = inner.carry(tracks, &self.path, name);
 			resolved.target = Some(Arc::new(Target::Report {
@@ -3278,7 +3293,7 @@ impl Scope {
 	pub(crate) fn datagram_activity(&self) -> Option<DatagramActivity> {
 		let name = self.activity_name()?;
 		Some(DatagramActivity {
-			name: name.clone(),
+			reader: TrackReader::new(name),
 			counters: self.counters()?,
 		})
 	}
@@ -3326,10 +3341,10 @@ impl Scope {
 				viewer = Some((self.session.clone(), self.path.clone()));
 			}
 		}
-		let activity = self
-			.activity_name()
-			.filter(|name| counters.as_ref().is_some_and(|c| c.open_track(name)))
-			.cloned();
+		let activity = self.activity_name().and_then(|name| {
+			let mut reader = TrackReader::new(name);
+			reader.open(counters.as_ref()?).then_some(reader)
+		});
 		Subscription {
 			counters,
 			viewer,
@@ -3389,8 +3404,8 @@ pub(crate) struct Subscription {
 	/// `Some((session, path))` on the egress side, to release the viewer refcount. With
 	/// `counters`, it also tells the side: only an egress subscription opens a viewer.
 	viewer: Option<(Session, Path)>,
-	/// Name of the registry window this subscription opened.
-	activity: Option<Arc<str>>,
+	/// Activity recorded at subscription time, independent of later retags.
+	activity: Option<TrackReader>,
 	/// Counts this among its egress track's open subscriptions.
 	_track: Reading,
 }
@@ -3405,8 +3420,8 @@ impl Drop for Subscription {
 			None => Side::Subscriber,
 		};
 		if let Some(counters) = &self.counters {
-			if let Some(name) = &self.activity {
-				counters.close_track(name);
+			if let Some(reader) = self.activity.take() {
+				reader.close(counters);
 			}
 			// Release pairs with the readout's Acquire load of `subscriptions_ended`.
 			side.counters(counters)
@@ -3419,16 +3434,52 @@ impl Drop for Subscription {
 /// Holds the tier until the reader leaves, even if its session changes tier.
 pub(crate) struct DatagramActivity {
 	counters: Arc<TierCounters>,
-	name: Arc<str>,
+	reader: TrackReader,
 }
 
 impl DatagramActivity {
-	pub(crate) fn open(&self) -> bool {
-		self.counters.open_track(&self.name)
+	pub(crate) fn open(&mut self) -> bool {
+		self.reader.open(&self.counters)
 	}
 
 	pub(crate) fn close(self) {
-		self.counters.close_track(&self.name);
+		self.reader.close(&self.counters);
+	}
+}
+
+// The report and the tier-filtered history have independent caps.
+struct TrackReader {
+	name: Arc<str>,
+	report: bool,
+	window: Option<windows::Admission>,
+}
+
+impl TrackReader {
+	fn new(name: &Arc<str>) -> Self {
+		Self {
+			name: name.clone(),
+			report: false,
+			window: None,
+		}
+	}
+
+	fn open(&mut self, counters: &TierCounters) -> bool {
+		self.report = counters.open_track(&self.name);
+		self.window = counters.windows.as_ref().map(|windows| windows.open(&self.name));
+		self.report || self.window.is_some()
+	}
+
+	fn close(self, counters: &TierCounters) {
+		if self.report {
+			counters.close_track(&self.name);
+		}
+		if let Some(admission) = self.window {
+			counters
+				.windows
+				.as_ref()
+				.expect("selected tier")
+				.close(&self.name, admission);
+		}
 	}
 }
 

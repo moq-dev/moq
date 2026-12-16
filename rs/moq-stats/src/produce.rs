@@ -2742,19 +2742,27 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn short_lived_sub_is_surfaced() {
+	async fn short_lived_sub_is_surfaced_alongside_activity_windows() {
 		// A subscription that opens AND closes within a single drain window
 		// must still surface as a complete broadcasts start/end cycle. The
 		// cumulative counters retain broadcasts_started=1/broadcasts_ended=1, and the
 		// entry surfaces because it moved, even though it's net-idle by drain time.
-		let (producer, origin) = test_producer(Some("sjc"));
+		let origin = produce_origin();
+		let registry = moq_net::stats::Config::new().with_activity_windows([Tier::default()], 1);
+		let producer = spawned(Producer::new(Config::new(origin.clone()).with_registry(registry)));
+		let activity = producer.registry().activity_windows().unwrap();
 		{
 			// Subscribe, read one 123-byte frame, then drop everything within the
 			// first interval so the open and close both land before the drain.
 			let _f = feed(producer.registry(), Tier::default(), "foo/bar", true, 1, 123).await;
+			assert_eq!(activity.snapshot().unwrap().windows[0].end, None);
 		}
 
+		// A read between close and the publisher tick must leave the final traffic row intact.
+		let closed = activity.snapshot().unwrap();
+		assert_eq!(closed.windows[0].end, Some(Instant::now()));
 		drive_tick().await;
+		assert_eq!(activity.snapshot().unwrap().windows[0].end, closed.windows[0].end);
 
 		let (_, broadcast) = announced(&origin).await;
 		let frame = read_egress(&broadcast).await;
