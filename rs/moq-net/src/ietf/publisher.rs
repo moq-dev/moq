@@ -6490,7 +6490,6 @@ struct TrackServe {
 	datagrams: Option<DatagramForward>,
 	datagram_track: Option<track::Producer>,
 	session: Transport,
-	track: track::Subscriber,
 	request_id: RequestId,
 	version: Version,
 	range: ServeRange,
@@ -6509,6 +6508,8 @@ struct TrackServe {
 	live: Option<LiveGroup>,
 	/// The groups with a stream, serving or awaiting the acknowledgement of their FIN.
 	children: kio::Tasks<GroupServe>,
+	/// Drop the writers first so their final ACK polls precede the viewer's closing lag sample.
+	track: track::Subscriber,
 	/// The subscriber priority, which every group stream follows while it is open.
 	priority: kio::Producer<i8>,
 	/// Where the group streams are ranked: the subscription's send group, or the session's
@@ -7517,7 +7518,7 @@ impl FetchGroupWrite {
 							};
 							Publisher::buffer_fetch_object(stream, header)?;
 							stream.buffer_varint(frame.size)?;
-							stream.frame(frame.size);
+							stream.frame(frame.size, None);
 							self.prior = Some(self.index);
 							self.index += 1;
 							self.state = FetchGroupState::Partial { frame, chunk: None };
@@ -7650,7 +7651,7 @@ impl FetchPayloadWrite {
 		stream: &mut Writer<Ranked<crate::transport::boxed::SendStream>, Version>,
 	) -> Poll<Result<(), Error>> {
 		stream.buffer_varint(self.payload.len() as u64)?;
-		stream.frame(self.payload.len() as u64);
+		stream.frame(self.payload.len() as u64, None);
 		Poll::Ready(wait!(Payload => if self.payload.is_empty() {
 			stream.poll_flush(waiter)
 		} else {
@@ -8274,6 +8275,7 @@ impl GroupServe {
 										delta,
 										group_gap: (ordinal == 0 && self.group_gap > 0).then_some(self.group_gap),
 										tie,
+										timestamp: Some(batched.frame.timestamp),
 										size: batched.payload.len() as u64,
 										inflated: batched.inflated,
 										status: 0,
@@ -8332,6 +8334,7 @@ impl GroupServe {
 												group_gap: (ordinal == 0 && self.group_gap > 0)
 													.then_some(self.group_gap),
 												tie,
+												timestamp: Some(next.timestamp),
 												size: next.size,
 												inflated: next.inflated,
 												status: 0,
@@ -8377,6 +8380,7 @@ impl GroupServe {
 														size: 0,
 														inflated: self.group.stored_compressed().then_some(0),
 														status: 0,
+														timestamp: None,
 														fields: Some(&fin),
 													},
 													ObjectEncoding {
@@ -8410,6 +8414,7 @@ impl GroupServe {
 													size: 0,
 													inflated: None,
 													status: 3,
+													timestamp: None,
 													fields: Some(&end),
 												},
 												ObjectEncoding {
@@ -8513,6 +8518,7 @@ use super::object::END_OF_TRACK;
 
 /// An object's header, with private relay fields when it came from an IETF peer.
 struct Object<'a> {
+	timestamp: Option<crate::Timestamp>,
 	delta: u64,
 	/// The Prior Group ID Gap our own object names, if any.
 	group_gap: Option<u64>,
@@ -8583,7 +8589,7 @@ fn buffer_object<W: crate::transport::poll::SendStream>(
 	}
 	// A status object carries no frame.
 	if object.status == 0 {
-		writer.frame(object.size);
+		writer.frame(object.size, object.timestamp);
 	}
 	Ok(())
 }

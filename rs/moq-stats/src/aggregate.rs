@@ -329,6 +329,16 @@ impl Mergeable for Traffic {
 			|| self.stale.bytes < prev.stale.bytes
 			|| self.stale.frames < prev.stale.frames
 			|| self.stale.groups < prev.stale.groups
+			|| self.dropped.bytes < prev.dropped.bytes
+			|| self.dropped.frames < prev.dropped.frames
+			|| self.dropped.groups < prev.dropped.groups
+			|| self.dropped.datagrams < prev.dropped.datagrams
+			|| self
+				.lag
+				.buckets()
+				.iter()
+				.zip(prev.lag.buckets())
+				.any(|(now, prev)| now < prev)
 			|| self.timestamp_regressions < prev.timestamp_regressions
 			|| self.stalls < prev.stalls
 			|| self
@@ -2210,6 +2220,30 @@ mod tests {
 			}
 		}
 		assert_eq!(traffic.inner.nodes.len(), 3, "one entry per identity");
+	}
+
+	#[test]
+	fn viewer_lag_merges_and_detects_resets_per_counter() {
+		let old: Traffic =
+			serde_json::from_str(r#"{"lag":{"50ms":7,"inf":1},"dropped":{"bytes":12,"groups":1,"frames":2}}"#).unwrap();
+		let mut merged = old;
+		Traffic::merge(
+			&mut merged,
+			serde_json::from_str(r#"{"lag":{"50ms":3,"1s":4},"dropped":{"bytes":9,"frames":1,"groups":1}}"#).unwrap(),
+		);
+		assert_eq!(merged.lag.buckets(), &[10, 0, 0, 0, 4, 0, 0, 1]);
+		assert_eq!(
+			(merged.dropped.bytes, merged.dropped.frames, merged.dropped.groups),
+			(21, 3, 2)
+		);
+		assert!(!merged.regressed(&old));
+		for field in ["bytes", "groups", "frames"] {
+			let mut lower = serde_json::to_value(merged).unwrap();
+			lower["dropped"][field] = 0.into();
+			assert!(serde_json::from_value::<Traffic>(lower).unwrap().regressed(&old));
+		}
+		merged.lag = serde_json::from_str(r#"{"50ms":500}"#).unwrap();
+		assert!(merged.regressed(&old));
 	}
 
 	/// Nodes' timeliness counters merge bucket by bucket, and each is a counter a reset

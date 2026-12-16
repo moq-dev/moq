@@ -3289,7 +3289,7 @@ fn buffer_frame_info<W: crate::transport::poll::SendStream>(
 	}
 	// A metadata header delivers no frame: only a payload counts toward the delivered frames.
 	if payload {
-		writer.frame(size);
+		writer.frame(size, Some(timestamp));
 	}
 	Ok(())
 }
@@ -4413,7 +4413,6 @@ const QUIET_RUNS: usize = 32;
 /// waiting for stream credit.
 struct TrackRun {
 	ctx: Subscription,
-	track: track::Subscriber,
 	// The read cursor's floor and cap, assigned together on every move.
 	floor: u64,
 	cap: Bound<u64>,
@@ -4467,6 +4466,8 @@ struct TrackRun {
 	gave_way: bool,
 	/// The groups with a stream, serving or awaiting the acknowledgement of their FIN.
 	children: SendCell<kio::Tasks<GroupServe>>,
+	/// Drop the writers first so their final ACK polls precede the viewer's closing lag sample.
+	track: track::Subscriber,
 	/// The track side's last poll, if it parked; see [`Self::poll_step`].
 	idle: Option<Box<Idle>>,
 	/// Whether [`Self::poll_track`] parked waiting for [`Self::children`] to drain.

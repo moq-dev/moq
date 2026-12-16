@@ -522,12 +522,14 @@ node's totals count everything since its run began, so billing reads those;
 a bucket's per-path traffic and per-label sessions and HTTP requests are for
 dashboards. Session counters report how close sessions come to the
 per-session limits, past which one is closed with `TOO_MANY_REQUESTS`.
-The ingress side of the totals and prefix tracks also reports each publisher's
-[timeliness](/concept/stats#traffic): how late its live media arrives against
-the track's own clock, its stalls, and timestamps that go backwards, measured by
-the relay with no help from the publisher. A publisher connected over
-`moq-lite-06` or older reports none, since the relay's copy of its tracks keeps
-no timescale. The Prometheus `/metrics` endpoint does not export them yet.
+Node totals, bucket totals and prefix tracks report
+[publisher timing and viewer lag](/concept/stats#traffic). Ingress timing
+requires a timescale, absent on tracks received over `moq-lite-06` or older.
+On egress, `interval` sets how often the relay samples each viewer's lag.
+Route switches and subscription close also trigger a sample. A shorter
+interval captures briefer stalls. Only transports that observe
+peer acknowledgments report lag and dropped frames. Prometheus `/metrics`
+omits these measurements.
 With `roots`, a session also reads its own root's stats at `<prefix>/node/<node>`
 under that root with a grant on the root alone, and sees nothing of other roots;
 leave it off when a root's members should not see its traffic.

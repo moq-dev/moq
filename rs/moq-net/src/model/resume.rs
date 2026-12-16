@@ -728,6 +728,7 @@ impl Consumer {
 			ReaderLock::new(Mutex::new(Reader {
 				id: Reader::next_id(),
 				this: this.clone(),
+				frontier: Weak::new(),
 				route: self.clone(),
 				subscription: subscription.clone(),
 				audience,

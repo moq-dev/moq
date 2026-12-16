@@ -277,3 +277,14 @@ test("a slow bucket reader drains the active run before switching or reporting l
 	expect(await bucket.next()).toBeUndefined();
 	origin.close();
 });
+
+test("keeps viewer lag and drops only when the sender reports them", () => {
+	const dropped = { bytes: 7, frames: 1, groups: 1, datagrams: 0 };
+	const reported = TrafficSchema.parse({ lag: { "100ms": 9, inf: 3 }, dropped });
+	expect(reported).toMatchObject({ lag: { "50ms": 0, "100ms": 9, inf: 3 }, dropped });
+	const unsupported = TrafficSchema.parse({});
+	expect(unsupported).not.toHaveProperty("lag");
+	expect(unsupported).not.toHaveProperty("dropped");
+	expect(unsupported.stale).toEqual({ bytes: 0, frames: 0, groups: 0 });
+	expect(TrafficSchema.safeParse({ lag: { inf: -1 } }).success).toBe(false);
+});

@@ -63,10 +63,10 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	///
 	/// It asks the transport nothing: this runs per frame on every subscriber stream, and the
 	/// serve loop's next park, close or drop bills what was delivered by then.
-	pub(crate) fn frame(&mut self, size: u64) {
+	pub(crate) fn frame(&mut self, size: u64, timestamp: Option<crate::Timestamp>) {
 		let start = self.written + (self.buffer.len() - self.flushed) as u64;
 		if let Some(billing) = &mut self.billing {
-			billing.delivery.frame(start, size);
+			billing.delivery.frame(start, size, timestamp);
 		}
 	}
 
@@ -350,7 +350,7 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	/// Let go of a stream [`Self::poll_closed`] found closed, so the [`Drop`] fallback cannot
 	/// reset it.
 	pub(crate) fn release(&mut self) {
-		self.stream = None;
+		self.take_stream();
 	}
 
 	/// Set the priority within the stream's send group, or session-wide when ungrouped.
@@ -513,6 +513,7 @@ impl<O> Billing<O> {
 		written: u64,
 		waiter: &kio::Waiter,
 	) {
+		self.delivery.written(written);
 		self.transmit(stream);
 		loop {
 			let Ack::Asking(asked) = &mut self.ack else {
@@ -520,11 +521,12 @@ impl<O> Billing<O> {
 			};
 			// The oldest first: a transport acknowledges a prefix, so the rest wait behind a
 			// pending one.
+			let mut acknowledged = None;
 			while let Some((offset, through)) = asked.front() {
 				match stream.poll_acked(waiter, offset) {
 					Poll::Pending => break,
 					Poll::Ready(Ok(())) => {
-						self.delivery.deliver(*through);
+						acknowledged = Some(*through);
 						asked.pop_front();
 					}
 					Poll::Ready(Err(_)) => {
@@ -538,6 +540,11 @@ impl<O> Billing<O> {
 						break;
 					}
 				}
+			}
+			// A burst acknowledges one prefix. Settle all its frames and advance
+			// the viewer once, without taking its lock for every offset.
+			if let Some(through) = acknowledged {
+				self.delivery.deliver(through);
 			}
 			// A new offset alone outstanding is polled, which registers the waiter on it.
 			if matches!(self.ack, Ack::Asking(_)) && !self.ask(stream, written, true) {
@@ -614,8 +621,10 @@ impl<S: crate::transport::poll::SendStream> Writer<S, ietf::Version> {
 }
 
 impl<S: crate::transport::poll::SendStream, V> Writer<S, V> {
-	fn reset_stream(&mut self, code: u32) {
-		let Some(mut stream) = self.stream.take() else { return };
+	/// A STOP after FIN can leave an acknowledged prefix inside the last
+	/// frame, just as a local reset can. Observe it before releasing the stream.
+	fn take_stream(&mut self) -> Option<S> {
+		let stream = self.stream.take()?;
 		if let Some(mut billing) = self.billing.take() {
 			billing.poll(&stream, self.written, &kio::Waiter::noop());
 			let Billing {
@@ -638,7 +647,13 @@ impl<S: crate::transport::poll::SendStream, V> Writer<S, V> {
 				);
 			}
 		}
-		stream.reset(code);
+		Some(stream)
+	}
+
+	fn reset_stream(&mut self, code: u32) {
+		if let Some(mut stream) = self.take_stream() {
+			stream.reset(code);
+		}
 	}
 }
 

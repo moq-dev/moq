@@ -2065,3 +2065,27 @@ fn reuse_reports_one_rewind_per_publication() {
 	assert_eq!(events.len(), 2, "{events:?}");
 	assert!(events.iter().all(|event| event.contains("before the last group")));
 }
+
+#[kio::test]
+async fn viewer_lag_excludes_metadata_sharing_a_payload_cache() {
+	let registry = stats::Registry::new(Default::default());
+	let session = registry
+		.tier(Default::default())
+		.session(stats::SessionInfo::new(crate::Path::empty()))
+		.with_peer_acks(true);
+	let broadcast = Info::new().produce();
+	let video = broadcast.create_track("video", track::Info::timed()).unwrap();
+	let consumer = broadcast
+		.consume()
+		.with_stats(session.egress(crate::Path::from_static("live")));
+	let _meta = consumer.track_meta("video").unwrap().subscribe(None).await.unwrap();
+	let _payload = consumer.track("video").unwrap().subscribe(None).await.unwrap();
+	let _group = video
+		.append_group(Frame::new(crate::Timestamp::ZERO, vec![0; 10]))
+		.unwrap();
+	let mut report = stats::Report::default();
+	registry.report(&mut report, kio::clock::now());
+	let traffic = report.traffic[0].publisher;
+	assert_eq!((traffic.active_broadcasts(), traffic.active_subscriptions()), (1, 2));
+	assert_eq!(traffic.lag.total(), 10);
+}

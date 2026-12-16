@@ -189,7 +189,9 @@ impl Writer<'_> {
 		let track = state.info.clone().unwrap();
 		// Whatever holds the key lets it go; readers draining it keep their own handle.
 		state.displace(info.start);
-		let mut group = state.new_group(info, track, true);
+		// An upstream subscription can also answer fills outside the ranges feeding the copy.
+		let live = !matches!(admit, Admit::Received(_)) || state.data.upstream.fed.covers(info.start);
+		let mut group = state.new_group(info, track, live);
 		if start != 0 {
 			group.bound(group::Bounds { start, end: None })?;
 		}

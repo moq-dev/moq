@@ -712,7 +712,10 @@ impl Subscriber {
 			self.hand_out(group.start, ordered);
 		}
 		self.count_stale(&meter);
-		res.map(|group| group.with_meter(meter))
+		res.map(|group| {
+			let meter = meter.for_group(self.stats_sub.as_ref(), group.start);
+			group.with_meter(meter)
+		})
 	}
 
 	/// [`Self::take`] for a single-copy resume reader, folding both this subscriber's and the
@@ -2237,11 +2240,28 @@ impl Subscriber {
 		Ok(())
 	}
 
+	/// Forward the outer viewer to the reader that actually owns the live
+	/// cache. A replaced nested reader may keep draining, but loses this viewer.
+	pub(in super::super) fn follow(&self, frontier: Option<&Arc<stats::Frontier>>) {
+		match &self.inner {
+			Inner::Plain(cursor) => {
+				if let Some(frontier) = frontier {
+					frontier.follow(Some(cursor.cache.produced.clone()));
+				}
+			}
+			Inner::Resume(resume, _) => resume.follow(frontier),
+		}
+	}
+
 	/// Count a fetch a change made live as a subscription and viewer from now on, its fetch
 	/// still counted. Once it counts as one, nothing changes that.
 	pub(super) fn joined(&mut self) {
 		if self.stats_sub.is_none() && !self.preferences().read().fetches() {
-			self.stats_sub = Some(self.stats.subscribe());
+			let sub = self.stats.subscribe();
+			if let Some(frontier) = &sub.frontier {
+				self.follow(Some(frontier));
+			}
+			self.stats_sub = Some(sub);
 		}
 	}
 

@@ -1217,9 +1217,8 @@ pub struct Producer {
 	info: Info,
 	// Set once the frame is committed (finished) or aborted, so Drop is a no-op.
 	done: bool,
-	// Ingress payload meter, inherited from the parent group. Counts each written
-	// chunk's bytes. Empty (no-op) for an untagged group.
-	stats: stats::Meter,
+	// A scratch frame counts its stored bytes only when the group compresses it.
+	scratch: bool,
 	// The frame's share of the origin's [`Budget`], if it got one, held until it ends.
 	admission: Option<Admission>,
 }
@@ -1233,7 +1232,13 @@ impl std::ops::Deref for Producer {
 }
 
 impl Producer {
-	pub(super) fn new(group: group::Producer, buf: FrameBuf, info: Info, admission: Option<Admission>) -> Self {
+	pub(super) fn new(
+		group: group::Producer,
+		buf: FrameBuf,
+		info: Info,
+		admission: Option<Admission>,
+		scratch: bool,
+	) -> Self {
 		Self {
 			#[cfg(debug_assertions)]
 			reuse: None,
@@ -1241,7 +1246,7 @@ impl Producer {
 			buf,
 			info,
 			done: false,
-			stats: stats::Meter::default(),
+			scratch,
 			admission,
 		}
 	}
@@ -1249,12 +1254,6 @@ impl Producer {
 	#[cfg(debug_assertions)]
 	pub(super) fn with_reuse(mut self, check: Option<Arc<super::track::ReuseCheck>>) -> Self {
 		self.reuse = check;
-		self
-	}
-
-	/// Attach the parent group's ingress meter, so written chunks bump `bytes`.
-	pub(super) fn with_meter(mut self, meter: stats::Meter) -> Self {
-		self.stats = meter;
 		self
 	}
 
@@ -1307,8 +1306,16 @@ impl Producer {
 			return Err(Error::WrongSize);
 		}
 		// Ingress payload: count the chunk's bytes as they're written.
-		self.stats.bytes(len as u64);
-		self.buf.write_chunk(chunk)
+		self.buf.write_chunk(chunk)?;
+		if !self.scratch {
+			let group = self.group();
+			if self.buf.written(Ordering::Relaxed) == len {
+				group.produced(self.info.timestamp, len as u64);
+			} else {
+				group.chunk(len as u64);
+			}
+		}
+		Ok(())
 	}
 
 	/// Poll until the group's writer may take more of this frame from upstream, at most

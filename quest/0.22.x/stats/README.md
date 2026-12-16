@@ -99,7 +99,7 @@ kind.
   Gauges are carried but never summed.
 - **On main.** Every change is additive: optional sections on
   `#[non_exhaustive]` catalog types, and new types. The line left the
-  [QoS](/quest/0.22.x/qos/README.md) line, which keeps the relay's moq-stats
+  QoS line, which keeps the relay's moq-stats
   changes.
 - **Media types live in `@moq/hang`.** `@moq/stats` reads only the relay's
   `moq-stats` format; amended 2026-11-11, when the demo's relay-stats reader
@@ -118,8 +118,3 @@ media checks moq.pro planned against the pre-#4510 `.stats` broadcast are
 generic, so they join this line as [client health](/doc/concept/stats.md#health)
 and [preflight](/quest/0.22.x/stats/preflight.md). moq.pro keeps the per-project
 connection view and the dashboard flow.
-
-## Related
-
-- [QoS](/quest/0.22.x/qos/README.md) - the relay's delivery counters; the
-  combined per-broadcast verdict reading both lives downstream

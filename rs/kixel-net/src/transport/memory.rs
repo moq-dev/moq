@@ -482,6 +482,9 @@ impl poll::Session for Session {
 		Some(super::ReceiveWindow::new(None, self.conn().config.stream_buffer as u64))
 	}
 
+	fn peer_acks(&self) -> bool {
+		true
+	}
 	/// A reset queues behind the prefix it keeps, which the reader still drains.
 	fn reliable_reset(&self) -> bool {
 		true
@@ -498,11 +501,18 @@ struct Channel {
 	written: u64,
 	/// The bytes the reader took, which stand in for acknowledged ones.
 	taken: u64,
+	/// A reliable reset leaves its prefix readable after the writer drops.
+	observer: Option<Observer>,
 	/// How the channel closed, once it has.
 	end: Option<End>,
 	/// When a finish reaches the reader under [`Config::latency`], until the reader
 	/// takes it: the writer counts it acknowledged only then.
 	finished: Option<kio::clock::Instant>,
+}
+
+struct Observer {
+	offset: u64,
+	report: Box<dyn FnMut(u64, u64) + Send + Sync>,
 }
 
 /// One write, and when it reaches the reader under [`Config::latency`].
@@ -564,6 +574,9 @@ impl Channel {
 			kept > 0
 		});
 		self.queued = self.messages.iter().map(|message| message.bytes.len()).sum();
+		if self.queued == 0 {
+			self.observer = None;
+		}
 		// Nothing is left in flight for the writer to wait on.
 		self.finished = None;
 	}
@@ -625,6 +638,14 @@ impl poll::SendStream for SendStream {
 			return channel.acked(*offset);
 		}
 		closed.map(Err)
+	}
+
+	fn observe_acks(&self, &offset: &u64, mut report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
+		let mut channel = self.channel.lock();
+		report(0, offset.saturating_sub(channel.taken));
+		if offset > channel.taken && channel.queued > 0 {
+			channel.observer = Some(Observer { offset, report });
+		}
 	}
 
 	fn poll_write(&mut self, waiter: &kio::Waiter, buf: &[u8]) -> Poll<Result<usize, Error>> {
@@ -827,6 +848,13 @@ impl poll::Chunks for Chunks {
 		};
 		channel.queued -= chunk.len();
 		channel.taken += chunk.len() as u64;
+		if let Some(mut observer) = channel.observer.take() {
+			let pending = observer.offset.saturating_sub(channel.taken);
+			(observer.report)(0, pending);
+			if pending > 0 && channel.queued > 0 {
+				channel.observer = Some(observer);
+			}
+		}
 
 		Poll::Ready(Ok(Some(chunk)))
 	}

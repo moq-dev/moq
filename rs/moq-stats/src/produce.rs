@@ -1244,7 +1244,7 @@ impl BucketTrack {
 			tier.paths.entries.push((
 				entry.path.clone(),
 				PathUsage {
-					publisher: publisher.then_some(entry.publisher),
+					publisher: publisher.then_some(path_row(entry.publisher)),
 					subscriber: subscriber.then_some(path_row(entry.subscriber)),
 					announced: crate::Announced {
 						publisher: entry.announced.publisher.map(unix_millis),
@@ -1322,9 +1322,11 @@ impl BucketTrack {
 	}
 }
 
-/// `traffic` as a bucket track's per-path row carries it: without the ingress timeliness
+/// `traffic` as a bucket track's per-path row carries it: without the viewer and ingress timeliness
 /// counters, which the totals and prefix tracks report, so a row per path stays small.
 fn path_row(mut traffic: Traffic) -> Traffic {
+	traffic.lag = Default::default();
+	traffic.dropped = Default::default();
 	traffic.drift = Default::default();
 	traffic.timestamp_regressions = 0;
 	traffic.stalls = 0;
@@ -1937,13 +1939,23 @@ mod tests {
 		downstream: &origin::Producer,
 		version: moq_net::Version,
 	) -> [moq_net::Session; 2] {
+		metered_link(upstream, downstream, version, Default::default()).await
+	}
+
+	async fn metered_link(
+		upstream: &origin::Producer,
+		downstream: &origin::Producer,
+		version: moq_net::Version,
+		session: moq_net::stats::Session,
+	) -> [moq_net::Session; 2] {
 		let mut config = moq_net::transport::memory::Config::default();
-		config.protocol = Some(version.to_string());
+		config.protocol = Some(version.alpn().to_string());
 		let (client_transport, server_transport) = moq_net::transport::memory::pair(config);
 		let client = moq_net::Client::new()
 			.with_versions(version.into())
 			.with_subscriber(downstream.clone().with_link(origin::Link::Peer));
 		let server = moq_net::Server::new()
+			.with_stats(session)
 			.with_versions(version.into())
 			.with_publisher(upstream.consume().with_hidden(true));
 		let client = async {
@@ -1952,7 +1964,10 @@ mod tests {
 			session
 		};
 		let server = async {
-			let (session, driver) = server.accept(kio::clock::now(), server_transport).await.unwrap();
+			let (session, driver) = server
+				.accept(kio::clock::now(), std::sync::Arc::new(server_transport))
+				.await
+				.unwrap();
 			tokio::spawn(moq_net::clock::run(driver));
 			session
 		};
@@ -4135,6 +4150,58 @@ mod tests {
 			frame = pumping(&mut drain, acme.next()).await.unwrap().unwrap();
 		}
 		assert_eq!(frame.tiers[""].labels.keys().collect::<Vec<_>>(), ["acme", "acme/more"]);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn viewer_lag_reaches_totals_and_prefixes_but_not_path_rows() {
+		for &version in moq_net::Version::ALL {
+			let (producer, origin) = bucketed_producer(DEFAULT_LINGER);
+			let (_, stats) = announced(&origin).await;
+			let session = producer
+				.registry()
+				.tier(Tier::default())
+				.session(moq_net::stats::SessionInfo::new(Path::empty()));
+			let source = produce_origin();
+			let route = source.route("demo/live", Default::default()).unwrap();
+			let video = route.broadcast().create_track("video", timed()).unwrap();
+			let (edge, _cache) = relay();
+			let _link = metered_link(&source, &edge, version, session).await;
+			let consumer = edge.consume();
+			let mut routes = consumer.routes();
+			let (_, active) = next_update(&mut routes).await.unwrap();
+			assert!(active);
+			let broadcast = consumer.request("demo/live", None).await.unwrap();
+			let mut viewer = broadcast.track("video").unwrap().subscribe(None).await.unwrap();
+			let mut open = video
+				.append_group(moq_net::frame::Frame::new(Timestamp::ZERO, vec![0; 10]))
+				.unwrap();
+			let mut group = viewer.recv_group().await.unwrap().unwrap();
+			for total in [10, 20] {
+				if total > 10 {
+					open.write_frame(moq_net::frame::Frame::new(
+						Timestamp::from_millis(100).unwrap(),
+						vec![0; 10],
+					))
+					.unwrap();
+				}
+				assert_eq!(group.read_frame().await.unwrap().unwrap().payload.len(), 10);
+				drive_tick().await;
+				let traffic = default_totals(&stats).await.publisher;
+				assert_eq!(traffic.lag.total(), total, "{version}");
+				assert_eq!(traffic.lag.buckets()[0], total, "{version}");
+				assert_eq!(traffic.dropped.frames, 0);
+			}
+			let mut track = hold_prefix(&stats, "demo").await;
+			let frame = last_prefix(&mut track).unwrap();
+			assert_eq!(frame[""].publisher.lag.total(), 20);
+			assert_eq!(frame[""].children["live"].publisher.lag.total(), 20);
+			let bucket = read_bucket(&stats, "demo").await;
+			let tier = &bucket.tiers[""];
+			assert_eq!(tier.publisher.lag.total(), 20);
+			let row = &tier.paths["demo/live"].publisher;
+			assert_eq!(row.bytes, 20);
+			assert!(row.lag.is_empty());
+		}
 	}
 
 	/// The ingress timeliness counters reach the totals, the prefix tracks, and a bucket's

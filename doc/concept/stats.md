@@ -470,12 +470,35 @@ limit: the track then ends with `FRAME_TOO_LARGE` instead of going stale.
 | `datagrams` | Datagrams of datagram tracks delivered. A datagram belongs to no group, so it counts in neither `groups` nor `frames`. |
 | `inflated` | Bytes inflated from compressed groups for plain readers, counted once per group however many share the copy. Not part of `bytes`, which counts payload as stored or sent. |
 | `stale` | Payload skipped because it aged past a subscriber's latency budget, with `bytes`, `frames`, and `groups`. Disjoint from the top-level payload counters. |
-| `drift` | Ingress only: the bytes of each complete frame of a live track with a timescale, by how late it arrived against the track's own best pace over the last 60 seconds: its arrival minus its timestamp, less the lowest such offset in that window. Keys are each bucket's exclusive upper edge, `50ms`, `100ms`, `250ms`, `500ms`, `1s`, `2s`, `5s`, then `inf`; empty buckets are left out. A publisher that sends each frame as it is due stays under `50ms` while its frames' transfer times vary by less than 44 ms over the window: a clock 100 ppm off adds up to 6 ms across it. A frame that takes longer to arrive than the window's quickest, as a large frame does on a constant-rate link or any frame delayed by network jitter, reads late by the difference, and a publisher falling behind climbs further. History, which arrives behind the clock by design, is left out: a fetched group, or a frame of a group older than one whose frames already arrived, as when a viewer reaches back. Untimed tracks are left out too. |
+| `lag` | Egress only. Each sample weighs the live bytes stored since the last sample for each payload viewer of a timed track. Historical fills and metadata-only subscriptions contribute nothing. Lag is the gap from the newest acknowledged frame to the newest group's highest timestamp, or the stall time if longer. |
+| `dropped` | Egress only. Frames left incomplete when a group stream ends. Counts each affected frame and group once. Only written payload bytes still unacknowledged count toward `dropped.bytes`, so a partially delivered frame contributes only its missing suffix. Headers never count and `datagrams` is always zero. |
+| `drift` | Ingress only. Bytes of each complete live frame by how late it arrived against the track's best pace over the last 60 seconds. This is arrival time minus timestamp, less the lowest such offset in the window. Transfer time and network jitter both affect it. Excludes untimed tracks, fetched groups, and groups older than one already arriving. |
 | `timestamp_regressions` | Ingress only: frames of a live track with a timescale whose timestamp is below the newest of the group before theirs, a timeline gone backwards. Within a group, the relay already refuses a frame below its predecessor. On `moq-lite-07`, where a group is keyed by its start, a group starting before the previous group's start reads as an earlier group, so only an overlap counts. |
 | `stalls` | Ingress only: gaps of more than one second between two complete frames of one publisher's broadcast, on any of its live tracks with a timescale: a publisher that stopped sending, or a frame that took more than a second to arrive. A gap spanning any of the broadcast's tracks' upstream feeds stopping is none, so a viewer pausing a track, or leaving a relay that drops its upstream subscription, reads as no stall. Only a frame of a track sending at least twice a second ends a gap, so a broadcast of sparse tracks alone, such as captions, a data track, or a node's own `.stats` telemetry, counts none. |
 
-`drift`, `timestamp_regressions`, and `stalls` reach the totals, the prefix
-tracks, and each bucket's totals, but not a bucket's per-path rows.
+The last five fields appear on node totals, bucket totals and
+`<path>/prefix.json` tracks. Bucket `paths` rows omit them. Both histograms
+count bytes in disjoint buckets keyed by exclusive upper edge (`50ms`,
+`100ms`, `250ms`, `500ms`, `1s`, `2s`, `5s`, then `inf`). Empty buckets are
+omitted. Subtract successive samples to get an interval and sum matching
+buckets across nodes.
+
+For `drift`, a publisher clock off by 100 ppm adds up to 6 ms over the
+60-second window. Frames sent on time stay under `50ms` when their transfer
+times vary by less than 44 ms. A large frame on a constant-rate link can
+read late even if the publisher sent it on time.
+
+The relay samples lag at each report, route change and subscription close.
+It starts at the edge when the viewer joins. Stall time grows during intervals
+with new media and resets when the peer acknowledges a complete frame, even
+when timestamps repeat within an open group. On a route switch, the relay
+samples the old source and skips bytes already held by its replacement.
+Acknowledgments after close can still settle delivered and dropped bytes,
+but lag is final at close. This measures network delivery. Playback can lag further.
+Only senders that observe peer acknowledgments contribute. A native relay
+serving a browser over WebTransport can report both fields. A browser
+sending over WebTransport and a qmux sender omit both. Each field stays
+absent until it has data.
 
 ### Presence
 

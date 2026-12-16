@@ -341,7 +341,8 @@ impl Client {
 			.stats
 			.clone()
 			.with_audience(allocator.audience())
-			.with_wire(session.wire());
+			.with_wire(session.wire())
+			.with_peer_acks(session.peer_acks());
 		let publish = self.publish.clone().map(|origin| origin.with_stats(egress));
 		let subscribe = self
 			.subscribe

@@ -906,6 +906,7 @@ pub(super) trait ErasedSession: Send + Sync {
 	fn wire(&self) -> Option<Wire>;
 	fn probe(&self) -> Option<Probe>;
 	fn receive_window(&self) -> Option<ReceiveWindow>;
+	fn peer_acks(&self) -> bool;
 	fn reliable_reset(&self) -> bool;
 	fn set_limits(&self, limits: Limits) -> Result<(), LimitsError>;
 	fn probes(&self) -> bool;
@@ -1054,6 +1055,10 @@ impl<S: poll::Boxable> ErasedSession for S {
 
 	fn receive_window(&self) -> Option<ReceiveWindow> {
 		poll::Session::receive_window(self)
+	}
+
+	fn peer_acks(&self) -> bool {
+		poll::Session::peer_acks(self)
 	}
 
 	fn reliable_reset(&self) -> bool {
@@ -1369,6 +1374,10 @@ impl poll::Session for Session {
 
 	fn receive_window(&self) -> Option<ReceiveWindow> {
 		self.inner.session.receive_window()
+	}
+
+	fn peer_acks(&self) -> bool {
+		self.inner.session.peer_acks()
 	}
 
 	fn reliable_reset(&self) -> bool {

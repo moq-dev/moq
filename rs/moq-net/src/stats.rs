@@ -216,10 +216,12 @@ use crate::{
 	util::{SendCell, shrink},
 };
 
+mod lag;
 mod outcomes;
 mod routes;
 mod timeliness;
 mod windows;
+pub(crate) use lag::{Frontier, Produced};
 pub use outcomes::{Endpoint, Failure, Failures, Outcome, Outcomes, RefusalKind, Refusals};
 use outcomes::{FailureCounters, RefusalCounters};
 use routes::RouteCounters;
@@ -271,6 +273,8 @@ pub(crate) struct Counters {
 	stale: ContentCounters,
 	// Ingress only: live frames' bytes by how late they arrived against their track's clock.
 	drift: HistogramCounters,
+	lag: HistogramCounters,
+	dropped: ContentCounters,
 	timestamp_regressions: AtomicU64,
 	stalls: AtomicU64,
 	// The announce guards held now and when the count last rose from zero, under one
@@ -302,6 +306,7 @@ impl ContentCounters {
 			bytes: self.bytes.load(Ordering::Relaxed),
 			frames: self.frames.load(Ordering::Relaxed),
 			groups: self.groups.load(Ordering::Relaxed),
+			datagrams: 0,
 		}
 	}
 
@@ -354,6 +359,8 @@ impl Counters {
 			inflated,
 			stale,
 			drift,
+			lag: self.lag.snapshot(),
+			dropped: self.dropped.snapshot(),
 			timestamp_regressions,
 			stalls,
 		}
@@ -370,7 +377,7 @@ impl Counters {
 
 /// Payload-volume counters for content with the same delivery outcome.
 ///
-/// This is the nested shape used by [`Traffic::stale`]. The successfully
+/// This is the nested shape used by [`Traffic::stale`] and [`Traffic::dropped`]. The successfully
 /// delivered equivalents remain as top-level [`Traffic`] fields for wire
 /// compatibility with existing stats consumers.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -383,14 +390,31 @@ pub struct Content {
 	pub frames: u64,
 	/// Cumulative groups.
 	pub groups: u64,
+	/// Datagrams never wait on stream acknowledgments.
+	pub datagrams: u64,
 }
 
 impl Content {
+	// Keep the original three-field stale object on the wire.
+	fn serialize_stale<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		use serde::ser::SerializeStruct;
+		let mut object = serializer.serialize_struct("Content", 3)?;
+		object.serialize_field("bytes", &self.bytes)?;
+		object.serialize_field("frames", &self.frames)?;
+		object.serialize_field("groups", &self.groups)?;
+		object.end()
+	}
+
+	fn is_empty(&self) -> bool {
+		*self == Self::default()
+	}
+
 	/// Fold another readout into this one, counter by counter.
 	pub(crate) fn add(&mut self, other: Self) {
 		self.bytes = self.bytes.saturating_add(other.bytes);
 		self.frames = self.frames.saturating_add(other.frames);
 		self.groups = self.groups.saturating_add(other.groups);
+		self.datagrams = self.datagrams.saturating_add(other.datagrams);
 	}
 }
 
@@ -639,7 +663,16 @@ pub struct Traffic {
 	/// [`Start::Live`](crate::track::Start::Live) `max`. Disjoint from the top-level payload
 	/// counters: skipped content is never handed over. A steady rate here means
 	/// subscribers are consistently behind the live edge.
+	#[serde(serialize_with = "Content::serialize_stale")]
 	pub stale: Content,
+	/// Egress on transports that observe peer acknowledgments. Each report weighs the
+	/// timed bytes produced for each viewer by the lag of its last acknowledged frame.
+	#[serde(skip_serializing_if = "Histogram::is_empty")]
+	pub lag: Histogram,
+	/// Written payload still unacknowledged at stream end. A partial frame
+	/// counts once, with only its undelivered bytes. Datagrams never contribute.
+	#[serde(skip_serializing_if = "Content::is_empty")]
+	pub dropped: Content,
 	/// Ingress only: the bytes of each complete frame of a live timed track, by how late
 	/// it arrived against the track's best pace over the last [`DRIFT_WINDOW`] (its
 	/// arrival minus its timestamp, less the lowest such offset in the window). A
@@ -679,6 +712,8 @@ impl Traffic {
 		self.datagrams = self.datagrams.saturating_add(other.datagrams);
 		self.inflated = self.inflated.saturating_add(other.inflated);
 		self.stale.add(other.stale);
+		self.lag.add(&other.lag);
+		self.dropped.add(other.dropped);
 		self.drift.add(&other.drift);
 		self.timestamp_regressions = self.timestamp_regressions.saturating_add(other.timestamp_regressions);
 		self.stalls = self.stalls.saturating_add(other.stalls);
@@ -1478,6 +1513,7 @@ impl ActiveTime {
 /// the bump-path call sites always know which side they're on at compile time.
 #[derive(Default)]
 struct TierCounters {
+	frontiers: lag::Frontiers,
 	publisher: Counters,
 	subscriber: Counters,
 	activity: Option<Arc<TrackActivity>>,
@@ -1655,6 +1691,7 @@ impl Registry {
 				snap.sessions.insert(Tier::default(), presence);
 				snap.activity.insert(Tier::default(), activity);
 				total.sessions.control(snap.control.entry(Tier::default()).or_default());
+				total.traffic.frontiers.sample(now);
 				let traffic = snap.traffic.entry(Tier::default()).or_default();
 				traffic[Role::Publisher.idx()] = total.traffic.publisher.snapshot();
 				traffic[Role::Subscriber.idx()] = total.traffic.subscriber.snapshot();
@@ -1708,7 +1745,7 @@ impl Registry {
 	/// resets. Leaves the report empty for disabled and aggregate registries.
 	///
 	/// `now` is the drain's time, usually [`Instant::now`], which dates each
-	/// session's activity window and includes open track activity up to that instant.
+	/// session's activity window, open track activity and viewer lag samples.
 	pub fn report(&self, report: &mut Report, now: Instant) {
 		report.traffic.clear();
 		report.sessions.clear();
@@ -1724,6 +1761,7 @@ impl Registry {
 			let free = Arc::strong_count(entry) == 1;
 			let mut tiers = entry.tiers.lock().unwrap_or_else(PoisonError::into_inner);
 			tiers.retain(|tier, counters| {
+				counters.frontiers.sample(now);
 				let closed = free && Arc::strong_count(counters) == 1;
 				let (publisher, publisher_since) = counters.publisher.readout();
 				let (subscriber, subscriber_since) = counters.subscriber.readout();
@@ -1985,6 +2023,7 @@ impl Handle {
 			}))),
 			audience: None,
 			connection_bytes: None,
+			peer_acks: false,
 		}
 	}
 }
@@ -2136,6 +2175,7 @@ pub struct Session {
 	/// A client can reuse the same context for connections with different byte counters.
 	/// Unbound scopes follow the counters registered directly through [`Session::wire`].
 	connection_bytes: Option<bool>,
+	peer_acks: bool,
 }
 
 /// Which peak a [`Session::hold`] raises.
@@ -2322,6 +2362,12 @@ impl Drop for Carried {
 }
 
 impl Session {
+	#[cfg(any(feature = "async", test))]
+	pub(crate) fn with_peer_acks(mut self, peer_acks: bool) -> Self {
+		self.peer_acks = peer_acks;
+		self
+	}
+
 	#[cfg(any(feature = "async", test))]
 	pub(crate) fn with_wire(mut self, wire: Option<crate::transport::Wire>) -> Self {
 		self.connection_bytes = Some(wire.is_some_and(|wire| wire.counts_bytes()));
@@ -2740,6 +2786,7 @@ impl Target {
 /// Payload bump handle carried by the group and frame model handles.
 #[derive(Default)]
 pub(crate) struct Meter {
+	frontier: Option<(Arc<Frontier>, u64)>,
 	target: Option<Arc<Target>>,
 	connection_bytes: Option<bool>,
 	side: Side,
@@ -2755,6 +2802,7 @@ impl Clone for Meter {
 	fn clone(&self) -> Self {
 		Self {
 			target: self.target.clone(),
+			frontier: self.frontier.clone(),
 			connection_bytes: self.connection_bytes,
 			side: self.side,
 			delegated: self.delegated,
@@ -2764,6 +2812,13 @@ impl Clone for Meter {
 }
 
 impl Meter {
+	pub(crate) fn for_group(mut self, subscription: Option<&Subscription>, group: u64) -> Self {
+		self.frontier = subscription
+			.and_then(|sub| sub.frontier.clone())
+			.map(|frontier| (frontier, group));
+		self
+	}
+
 	fn counters(&self) -> Option<&Counters> {
 		self.target.as_deref()?.counters().map(|c| self.side.counters(c))
 	}
@@ -2995,7 +3050,11 @@ pub(crate) struct Delivery {
 	meter: Meter,
 	/// Each frame not yet wholly delivered, oldest first: where its payload starts and ends,
 	/// and whether it is the first of its group on this stream.
-	frames: std::collections::VecDeque<(u64, u64, bool)>,
+	frames: std::collections::VecDeque<PendingFrame>,
+	/// The last write boundary, which can split a frame or its header.
+	written: u64,
+	/// Frames beyond the final transmitted prefix, pruned by a reset.
+	discarded: Content,
 	/// Whether the next frame is the first of a group.
 	opens: bool,
 	/// The stream offset billed through.
@@ -3006,11 +3065,17 @@ pub(crate) struct Delivery {
 
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 impl Delivery {
+	pub(crate) fn written(&mut self, written: u64) {
+		self.written = written;
+	}
+
 	pub(crate) fn new(meter: Meter) -> Self {
 		Self {
 			meter,
 			frames: Default::default(),
 			opens: true,
+			discarded: Content::default(),
+			written: 0,
 			through: 0,
 			sent: 0,
 		}
@@ -3022,9 +3087,13 @@ impl Delivery {
 	}
 
 	/// A frame whose payload is the stream's `start..start + size`, after every earlier one.
-	pub(crate) fn frame(&mut self, start: u64, size: u64) {
-		self.frames
-			.push_back((start, start + size, std::mem::take(&mut self.opens)));
+	pub(crate) fn frame(&mut self, start: u64, size: u64, timestamp: Option<Timestamp>) {
+		self.frames.push_back(PendingFrame {
+			start,
+			end: start + size,
+			opens: std::mem::take(&mut self.opens),
+			timestamp,
+		});
 	}
 
 	/// Whether a frame's payload the stream took before offset `written` waits on delivery.
@@ -3042,8 +3111,8 @@ impl Delivery {
 		self.frames
 			.iter()
 			.rev()
-			.find(|&&(_, end, _)| end <= through)
-			.is_some_and(|&(_, end, _)| end > after)
+			.find(|frame| frame.end <= through)
+			.is_some_and(|frame| frame.end > after)
 	}
 
 	/// Bill the payload before stream offset `through`, which never goes back. Delivered bytes
@@ -3054,16 +3123,25 @@ impl Delivery {
 		}
 		self.transmit(through);
 		let (mut bytes, mut frames) = (0, 0);
-		while let Some(&(start, end, opens)) = self.frames.front() {
-			bytes += end.min(through).saturating_sub(start.max(self.through));
-			if end > through {
+		let mut newest: Option<Timestamp> = None;
+		while let Some(frame) = self.frames.front() {
+			bytes += frame.payload(self.through, through);
+			if frame.end > through {
 				break;
 			}
 			frames += 1;
-			if opens {
+			if let Some(time) = frame.timestamp
+				&& newest.is_none_or(|prev| time > prev)
+			{
+				newest = Some(time);
+			}
+			if frame.opens {
 				self.meter.group();
 			}
 			self.frames.pop_front();
+		}
+		if let (Some((frontier, group)), Some(time)) = (&self.meter.frontier, newest) {
+			frontier.ack(*group, time);
 		}
 		self.through = through;
 		self.meter.frames(frames);
@@ -3075,8 +3153,13 @@ impl Delivery {
 	pub(crate) fn after_reset(&mut self, sent: u64, acked: u64) {
 		self.transmit(sent);
 		self.deliver(acked.min(sent));
-		while self.frames.back().is_some_and(|&(start, ..)| start >= sent) {
-			self.frames.pop_back();
+		while self
+			.frames
+			.back()
+			.is_some_and(|frame| frame.start >= sent && frame.end > sent)
+		{
+			let frame = self.frames.pop_back().unwrap();
+			frame.discard(self.through, self.written, &mut self.discarded);
 		}
 		if self.frames.capacity() > self.frames.len() * 2 {
 			self.frames.shrink_to_fit();
@@ -3088,14 +3171,14 @@ impl Delivery {
 		self.frames
 			.iter()
 			.rev()
-			.find(|&&(start, ..)| start < written)
-			.is_some_and(|&(_, end, _)| end > written)
+			.find(|frame| frame.start < written)
+			.is_some_and(|frame| frame.end > written)
 	}
 
 	/// Whether a frame's payload the stream took before offset `written` has yet to count as
 	/// transmitted.
 	pub(crate) fn untransmitted(&self, written: u64) -> bool {
-		self.sent < written && self.frames.back().is_some_and(|&(_, end, _)| end > self.sent)
+		self.sent < written && self.frames.back().is_some_and(|frame| frame.end > self.sent)
 	}
 
 	/// Count the session's payload before stream offset `through` as transmitted, which never
@@ -3105,15 +3188,56 @@ impl Delivery {
 			return;
 		}
 		// Frames wholly transmitted stay queued for their acknowledgment; skip them.
-		let first = self.frames.partition_point(|&(_, end, _)| end <= self.sent);
+		let first = self.frames.partition_point(|frame| frame.end <= self.sent);
 		let bytes: u64 = self
 			.frames
 			.range(first..)
-			.take_while(|&&(start, ..)| start < through)
-			.map(|&(start, end, _)| end.min(through).saturating_sub(start.max(self.sent)))
+			.take_while(|frame| frame.start < through)
+			.map(|frame| frame.payload(self.sent, through))
 			.sum();
 		self.sent = through;
 		self.meter.transmitted(bytes);
+	}
+}
+
+struct PendingFrame {
+	start: u64,
+	end: u64,
+	opens: bool,
+	timestamp: Option<Timestamp>,
+}
+
+impl PendingFrame {
+	/// Payload overlapping a stream interval, excluding the frame header.
+	fn payload(&self, from: u64, through: u64) -> u64 {
+		self.end.min(through).saturating_sub(self.start.max(from))
+	}
+
+	fn discard(&self, acked: u64, written: u64, dropped: &mut Content) {
+		// A partially delivered frame still counts once. Only its missing
+		// suffix contributes bytes. A status-only object carries no frame.
+		if self.timestamp.is_some() && (self.start < written || self.end <= written) {
+			dropped.bytes += self.payload(acked, written);
+			dropped.frames += 1;
+		}
+	}
+}
+
+impl Drop for Delivery {
+	fn drop(&mut self) {
+		// Only live subscriptions have a frontier, and each of their streams
+		// carries one group. A reset observer can still finish some frames.
+		if self.meter.frontier.is_some()
+			&& let Some(counters) = self.meter.counters()
+		{
+			for frame in &self.frames {
+				frame.discard(self.through, self.written, &mut self.discarded);
+			}
+			if self.discarded.frames > 0 {
+				self.discarded.groups = 1;
+				counters.dropped.add(self.discarded);
+			}
+		}
 	}
 }
 
@@ -3205,6 +3329,13 @@ impl Clone for Scope {
 }
 
 impl Scope {
+	/// Metadata readers count as viewers but never send frame payloads to acknowledge.
+	pub(crate) fn metadata(&self) -> Self {
+		let mut scope = self.clone();
+		scope.session.peer_acks = false;
+		scope
+	}
+
 	/// Whether this scope was tagged, a cheap pre-check that never resolves: an untagged
 	/// scope's [`Meter`] counts nothing, but a tagged one's may count nothing either, when
 	/// the registry is disabled or excludes its path, so [`Meter::is_tracked`] decides.
@@ -3302,6 +3433,7 @@ impl Scope {
 	#[inline]
 	pub(crate) fn meter(&self) -> Meter {
 		Meter {
+			frontier: None,
 			target: self.resolved().and_then(|resolved| resolved.target.clone()),
 			connection_bytes: self.session.connection_bytes,
 			side: self.side,
@@ -3345,7 +3477,12 @@ impl Scope {
 			let mut reader = TrackReader::new(name);
 			reader.open(counters.as_ref()?).then_some(reader)
 		});
+		let frontier = counters
+			.as_ref()
+			.filter(|_| viewer.is_some() && self.session.peer_acks)
+			.map(Frontier::open);
 		Subscription {
+			frontier,
 			counters,
 			viewer,
 			activity,
@@ -3400,6 +3537,7 @@ impl Scope {
 #[derive(Default)]
 #[must_use = "drop the guard to record the subscription as closed"]
 pub(crate) struct Subscription {
+	pub(crate) frontier: Option<Arc<Frontier>>,
 	counters: Option<Arc<TierCounters>>,
 	/// `Some((session, path))` on the egress side, to release the viewer refcount. With
 	/// `counters`, it also tells the side: only an egress subscription opens a viewer.
@@ -3412,6 +3550,9 @@ pub(crate) struct Subscription {
 
 impl Drop for Subscription {
 	fn drop(&mut self) {
+		if let Some(frontier) = &self.frontier {
+			frontier.close();
+		}
 		let side = match &self.viewer {
 			Some((session, path)) => {
 				session.viewer_close(path);

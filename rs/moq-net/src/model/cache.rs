@@ -1434,6 +1434,7 @@ impl Default for Id {
 /// is a no-op.
 #[derive(Default)]
 pub(super) struct Track {
+	pub(super) produced: crate::stats::Produced,
 	pool: Pool,
 
 	// Gross bytes charged by this track's groups (payload plus overhead), never
@@ -1716,6 +1717,7 @@ impl Track {
 			swept: false,
 			wakes: Default::default(),
 			largest: Default::default(),
+			produced: Default::default(),
 			declared: AtomicBool::new(false),
 			readers: Readers::default(),
 			admits: track::Admits::default(),

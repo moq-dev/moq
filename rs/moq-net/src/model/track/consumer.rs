@@ -319,6 +319,7 @@ impl Consumer {
 			state,
 			subscription,
 			audience: self.stats.audience(),
+			frontier: Weak::new(),
 			stats: self.stats.clone(),
 			admits: None,
 		})
@@ -1215,6 +1216,8 @@ pub(super) enum Placeholder {
 /// The pollable state of a [`Consumer::subscribe`]; awaited via the
 /// [`kio::Pending`] wrapper, whose `DerefMut` exposes [`Self::update`].
 pub struct Subscribing {
+	/// A nested front can start following a viewer before its reader resolves.
+	frontier: Weak<stats::Frontier>,
 	pub(super) name: Arc<str>,
 	pub(super) broadcast: Arc<broadcast::Info>,
 	pub(super) state: Active,
@@ -1228,6 +1231,24 @@ pub struct Subscribing {
 }
 
 impl Subscribing {
+	/// Follow a physical copy immediately. A nested front needs its own
+	/// reader to follow subsequent switches, so resolve it when possible.
+	pub(in super::super) fn follow(&mut self, frontier: Option<&Arc<stats::Frontier>>) -> bool {
+		self.frontier = frontier.map(Arc::downgrade).unwrap_or_default();
+		let Some(frontier) = frontier else { return false };
+		match &self.state {
+			Backend::Cached(copy) => {
+				let produced = copy.read().cache.produced.clone();
+				frontier.follow(Some(produced));
+				false
+			}
+			Backend::Routed(_) => {
+				frontier.follow(None);
+				true
+			}
+		}
+	}
+
 	/// Count every group from `floor` below `cap` as admitted for a reader of `front` until
 	/// the subscriber's cursor counts what it reads, for a reader that resolves this later:
 	/// until then nothing knows which of them it will pick up, and one it would must not read
@@ -1324,26 +1345,31 @@ impl Subscribing {
 				Inner::Plain(Cursor::new(copy.clone(), self.subscription.clone(), self.front()))
 			}
 		};
-		// A fetch counted as one when it was requested, and counts as a subscription and viewer
-		// only once a change makes it live (see `Subscriber::joined`).
-		let stats_sub = (!self.subscription.read().fetches()).then(|| self.stats.subscribe());
 		let seat = (self.audience).map(|audience| {
 			// Seating wakes allocator watchers, so release the state guard first.
 			let subscriptions = dispatch!(&self.state, |channel| channel.read().subscriptions.clone());
 			Seat::new(subscriptions, audience)
 		});
-		Poll::Ready(Ok(Subscriber {
+		let mut subscriber = Subscriber {
 			name: self.name.clone(),
 			broadcast: self.broadcast.clone(),
 			info,
 			inner,
 			stats: self.stats.clone(),
-			stats_sub,
+			stats_sub: None,
 			_seat: seat,
 			largest: Reported::default(),
 			parks: false,
 			held: None,
-		}))
+		};
+		// A fetch counts as a viewer only once a change makes it live.
+		subscriber.joined();
+		if let Inner::Resume(resume, _) = &subscriber.inner
+			&& let Some(frontier) = self.frontier.upgrade()
+		{
+			resume.follow(Some(&frontier));
+		}
+		Poll::Ready(Ok(subscriber))
 	}
 
 	/// Change the subscription preferences before (or after) it resolves.

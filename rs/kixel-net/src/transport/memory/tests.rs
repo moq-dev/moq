@@ -229,6 +229,14 @@ fn reset_at_delivers_the_prefix() {
 
 	ready(write(&mut send, &Bytes::from_static(b"head"))).unwrap();
 	ready(write(&mut send, &Bytes::from_static(b"er-body"))).unwrap();
+	let reports = Arc::new(std::sync::Mutex::new(Vec::new()));
+	let observed = reports.clone();
+	send.observe_acks(
+		&send.offset(),
+		Box::new(move |unsent, unacked| {
+			observed.lock().unwrap().push((unsent, unacked));
+		}),
+	);
 	send.reset_at(&6, 7);
 	let at = 6;
 	assert!(send.poll_acked(&noop(), &at).is_pending(), "the prefix is still owed");
@@ -239,6 +247,8 @@ fn reset_at_delivers_the_prefix() {
 	assert_eq!(ready(read(&mut recv, 4)).unwrap().unwrap(), "head");
 	assert_eq!(ready(read(&mut recv, usize::MAX)).unwrap().unwrap(), "er");
 	assert!(ready(send.poll_acked(&noop(), &at)).is_ok());
+	assert_eq!(*reports.lock().unwrap(), [(0, 11), (0, 7), (0, 5)]);
+	assert_eq!(Arc::strong_count(&reports), 1);
 	assert!(matches!(ready(read(&mut recv, usize::MAX)), Err(Error::Reset(7))));
 
 	let (mut send, mut recv) = uni(&a, &b);

@@ -35,6 +35,7 @@ pub(super) fn keyed_resolution(
 
 /// A [`Subscriber`]'s state.
 pub(super) struct Reader {
+	pub(super) frontier: Weak<stats::Frontier>,
 	/// The first exclusive end any copy declared, refined by a matching mid-group end. A copy
 	/// declaring another breaks the track's identity, which hurts only its own broadcast, so
 	/// nothing checks that copies agree.
@@ -119,6 +120,22 @@ impl Drop for Reader {
 }
 
 impl Reader {
+	/// Only the serving subscription feeds lag. Backfills and copies still
+	/// draining under a cap no longer describe the live edge.
+	pub(super) fn follow(&mut self, frontier: Option<&Arc<stats::Frontier>>) {
+		let Some(copy) = self.copies.last_mut() else { return };
+		match &mut copy.sub {
+			Sub::Ready(sub) => sub.follow(frontier),
+			Sub::Pending(pending) => {
+				if pending.follow(frontier) {
+					// Register the inner reader now, even when the viewer is blocked
+					// on stream credit. A pending answer attaches it on resolution.
+					let _ = copy.poll_ready(self.groups, &kio::Waiter::noop());
+				}
+			}
+		}
+	}
+
 	pub(super) fn next_id() -> u64 {
 		static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 		NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -474,10 +491,20 @@ impl Reader {
 		self.drops = RangeMap::new();
 		self.received = RangeSet::new();
 		self.received_checked = None;
-		let Some(track) = serving else { return };
-		if self.copies.last().is_some_and(|copy| copy.generation == generation) {
+		if serving.is_some() && self.copies.last().is_some_and(|copy| copy.generation == generation) {
 			return;
 		}
+		let frontier = self.frontier.upgrade();
+		if frontier.is_some() {
+			// Stop listening to switches on a copy that may keep draining.
+			self.follow(None);
+		}
+		let Some(track) = serving else {
+			if let Some(frontier) = frontier {
+				frontier.follow(None);
+			}
+			return;
+		};
 		// Where the reader placed its ranges, which the new copy's floor raises. Never the serving
 		// copy's own resolution: its floor or cap clamped what it was asked, so a range wholly
 		// below its floor resolves empty there, which would empty the new copy's range too, and a
@@ -553,6 +580,9 @@ impl Reader {
 				}
 			}
 			self.copies.push(copy);
+			if let Some(frontier) = frontier {
+				self.follow(Some(&frontier));
+			}
 			return;
 		}
 		let floor = boundary;
@@ -584,6 +614,9 @@ impl Reader {
 		};
 		copy.reading(self.front(), self.groups);
 		self.copies.push(copy);
+		if let Some(frontier) = frontier {
+			self.follow(Some(&frontier));
+		}
 		self.learn_end(None);
 	}
 

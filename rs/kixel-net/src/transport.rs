@@ -550,6 +550,12 @@ pub mod poll {
 			None
 		}
 
+		/// Whether [`SendStream::poll_acked`] observes the peer's acknowledgments.
+		/// Leave false when it observes only handoff to a reliable link or local buffering.
+		fn peer_acks(&self) -> bool {
+			false
+		}
+
 		/// Whether [`SendStream::reset_at`] still delivers its prefix to the peer's reader, such as
 		/// over raw QUIC with RESET_STREAM_AT negotiated, but never over WebTransport, whose browser
 		/// API may discard it anyway. A plain RESET_STREAM lets the peer discard bytes it has not
@@ -787,6 +793,10 @@ pub mod poll {
 
 		fn receive_window(&self) -> Option<super::ReceiveWindow> {
 			(**self).receive_window()
+		}
+
+		fn peer_acks(&self) -> bool {
+			(**self).peer_acks()
 		}
 
 		fn reliable_reset(&self) -> bool {

@@ -305,6 +305,8 @@ impl TrackEntry {
 /// A subscription's accepted copy of its track.
 struct Accepted {
 	producer: track::Producer,
+	/// A separate recovery supplies history even where the feed overlaps it.
+	recovery: bool,
 	/// How to read the track, from its TRACK_INFO.
 	framing: lite::Framing,
 }
@@ -456,7 +458,14 @@ impl TrackEntry {
 
 	#[cfg(test)]
 	fn accepted(producer: track::Producer, framing: lite::Framing, tail: kio::Producer<Tail>) -> Self {
-		Self::new(Some(Accepted { producer, framing }), tail)
+		Self::new(
+			Some(Accepted {
+				producer,
+				framing,
+				recovery: false,
+			}),
+			tail,
+		)
 	}
 
 	/// Park a group stream whose `hdr` arrived before the copy, opening its [`Reading`] now so
@@ -666,10 +675,15 @@ impl TrackEntry {
 		mut reading: Reading,
 		now: crate::clock::Instant,
 	) -> Result<Open, Error> {
-		let TrackTarget::Copy(Accepted { producer, framing }) = &self.target else {
+		let TrackTarget::Copy(Accepted {
+			producer,
+			framing,
+			recovery,
+		}) = &self.target
+		else {
 			return Err(Error::Stream(crate::StreamError::Cancel));
 		};
-		let group = match received {
+		let mut group = match received {
 			Ok(track::Received::Group(group)) => group,
 			Ok(track::Received::Held(arriving)) => {
 				return Ok(Open::Duplicate(Duplicate {
@@ -702,6 +716,9 @@ impl TrackEntry {
 				return Err(err);
 			}
 		};
+		if *recovery {
+			group.historical();
+		}
 		if version.has_track_stream() {
 			reading.writing(&group.handle());
 		}
@@ -5259,6 +5276,7 @@ impl TrackServe {
 		let mut establish = self.register(
 			request,
 			Some(Accepted {
+				recovery: false,
 				producer: producer.clone(),
 				framing,
 			}),
@@ -5293,6 +5311,7 @@ impl TrackServe {
 			return;
 		};
 		let copy = Accepted {
+			recovery: false,
 			producer: producer.clone(),
 			framing,
 		};

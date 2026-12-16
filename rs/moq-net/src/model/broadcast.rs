@@ -1361,7 +1361,7 @@ impl Consumer {
 		// lookup is also attributed to the track on the session reading it; a metadata one
 		// sends no payload, so it counts toward the broadcast alone.
 		let stats = match meta {
-			true => self.stats.clone(),
+			true => self.stats.metadata(),
 			false => self.stats.track(name),
 		};
 		Ok(track::Consumer::lookup(key, self.info.clone(), self.clone(), current).with_stats(stats))

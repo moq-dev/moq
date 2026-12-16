@@ -3011,11 +3011,11 @@ impl TrackState {
 			true => group::Producer::new_meta(info, track, self.cache.clone()),
 			false => group::Producer::new(info, track, self.cache.clone()),
 		};
-		let group = group.with_meter(self.data.ingress.meter());
-		group::Fresh::new(match live {
-			true => group.with_timing(self.data.ingest.timing().clone()),
-			false => group,
-		})
+		let mut group = group.with_meter(self.data.ingress.meter());
+		if live {
+			group.live(self.data.ingest.timing().clone());
+		}
+		group::Fresh::new(group)
 	}
 
 	/// Record a written key. It raises the largest too, so a later group below it never
@@ -4795,7 +4795,14 @@ impl TrackState {
 					&& frames.start == 0
 					&& frames.end.is_none()
 					&& self.data.newest_produced.is_none_or(|newest| key > newest);
-				let placement = if live { Placement::Publish } else { Placement::Backfill };
+				let placement = if live {
+					// A whole fill promoted to the feed advances viewer lag, but is still
+					// a fetch for ingress timing.
+					group.live(Default::default());
+					Placement::Publish
+				} else {
+					Placement::Backfill
+				};
 				self.insert_group(&group.handle(), placement, true)
 			}
 		}

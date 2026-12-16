@@ -417,11 +417,14 @@ impl moq_net::transport::poll::SendStream for Stream {
 		}
 	}
 
-	fn observe_acks(&self, offset: &send::Offset, report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
+	fn observe_acks(&self, offset: &send::Offset, mut report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
 		match &self.state {
 			State::Open { stream, .. } => stream.observe_acks(*offset, report),
 			State::Finished { stream, .. } => stream.observe_acks(*offset, report),
-			State::Reset { .. } | State::Unsent(_) => {}
+			State::Reset { ended, .. } | State::Unsent(ended) => {
+				let offset = u64::from(*offset);
+				report(offset.saturating_sub(ended.sent), offset.saturating_sub(ended.acked));
+			}
 			State::Transitioning => unreachable!("transient state"),
 		}
 	}

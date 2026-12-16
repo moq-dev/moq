@@ -21,6 +21,16 @@ pub(super) fn retry<T>(waiter: &kio::Waiter, mut poll: impl FnMut() -> Option<Po
 }
 
 impl Subscriber {
+	pub(in super::super) fn follow(&self, frontier: Option<&Arc<stats::Frontier>>) {
+		let mut reader = self.reader();
+		reader.frontier = frontier.map(Arc::downgrade).unwrap_or_default();
+		if reader.route.serving().is_some() {
+			reader.follow(frontier);
+		} else if let Some(frontier) = frontier {
+			frontier.follow(None);
+		}
+	}
+
 	pub(super) fn reader(&self) -> MutexGuard<'_, Reader> {
 		self.reader.lock().unwrap_or_else(PoisonError::into_inner)
 	}

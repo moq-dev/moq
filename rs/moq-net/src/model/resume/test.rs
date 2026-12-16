@@ -9611,6 +9611,57 @@ fn a_capped_reader_reports_no_passed_keys_of_a_drop_crossing_the_cap() {
 	}
 }
 
+#[kio::test]
+async fn viewer_lag_tracks_only_the_serving_copy_across_splices() {
+	let registry = stats::Registry::new(Default::default());
+	let session = registry
+		.tier(Default::default())
+		.session(stats::SessionInfo::new(crate::Path::empty()))
+		.with_peer_acks(true);
+	let routes = Producer::new();
+	let inner = logical(&routes);
+	let outer = Producer::new();
+	let logical = logical(&outer);
+	outer.serve(inner.consume());
+	let first = copy();
+	let second = copy();
+	routes.serve(first.consume());
+	let _sub = logical
+		.consume()
+		.with_stats(session.egress(crate::Path::from_static("live")))
+		.subscribe(None)
+		.await
+		.unwrap();
+	let append = |track: &track::Producer, ms, bytes| {
+		track
+			.append_group(Frame::new(ts(ms), vec![0; bytes]))
+			.unwrap()
+			.finish()
+			.unwrap();
+	};
+	append(&first, 0, 10);
+	append(&second, 0, 10);
+	let staged = routes.stage(second.consume());
+	routes.splice(second.consume(), staged);
+	append(&first, 100, 20);
+	append(&second, 100, 20);
+	routes.serve(first.consume());
+	append(&first, 500, 30);
+	append(&second, 500, 30);
+	let third = copy();
+	append(&third, 500, 30);
+	outer.serve(third.consume());
+	// An inner switch on the draining copy cannot steal the frontier back.
+	routes.serve(second.consume());
+	append(&second, 700, 40);
+	let mut report = stats::Report::default();
+	registry.report(&mut report, kio::clock::now());
+	assert_eq!(report.traffic[0].publisher.lag.total(), 60);
+	append(&third, 700, 40);
+	registry.report(&mut report, kio::clock::now());
+	assert_eq!(report.traffic[0].publisher.lag.buckets(), &[10, 0, 20, 0, 70, 0, 0, 0]);
+}
+
 #[test]
 #[cfg(feature = "async")]
 fn metadata_completion_follows_a_short_copy_with_unread_headers() {

@@ -990,6 +990,10 @@ impl poll::Session for Recorder {
 		self.inner.receive_window()
 	}
 
+	fn peer_acks(&self) -> bool {
+		self.inner.peer_acks()
+	}
+
 	fn reliable_reset(&self) -> bool {
 		self.inner.reliable_reset()
 	}

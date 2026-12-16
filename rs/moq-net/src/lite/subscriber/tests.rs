@@ -4331,6 +4331,49 @@ async fn a_recovery_prefers_old_to_its_start_only_for_the_named_groups() {
 	}
 }
 
+#[kio::test]
+async fn viewer_lag_excludes_recovery_and_fill_ranges_on_a_live_copy() {
+	let version = Version::Lite07;
+	let serve = serve_over(crate::lite::test_transport::ScriptedSession::new(Vec::new()), version);
+	let copy = track::Producer::new(Default::default(), "video", track::Info::timed());
+	copy.received();
+	let registry = crate::stats::Registry::new(Default::default());
+	let session = registry
+		.tier(Default::default())
+		.session(crate::stats::SessionInfo::new(crate::Path::empty()))
+		.with_peer_acks(true);
+	let _viewer = copy
+		.consume()
+		.with_stats(session.egress(crate::Path::from_static("live")))
+		.subscribe(None)
+		.await
+		.unwrap();
+	let mut live = TrackEntry::accepted(copy.clone(), Default::default(), Default::default());
+	let write = |entry: &mut TrackEntry, key| {
+		let Open::Group(mut opened) = entry
+			.open(&lite07_header(key), version, serve.subscriber.runtime.now())
+			.unwrap()
+		else {
+			panic!("a fresh group");
+		};
+		opened
+			.group
+			.write_frame(Frame::new(crate::Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
+			.unwrap();
+		opened.group.finish().unwrap();
+	};
+	copy.set_fed(track::Fed::Groups(std::iter::once(5..u64::MAX).collect()));
+	write(&mut live, 5);
+	write(&mut live, 1);
+	// A separate recovery can overlap demand and still supplies only history.
+	copy.set_fed(track::Fed::All);
+	let _recovery = fills::Recovery::new(&serve, &copy, 2..4, 0);
+	write(serve.subscriber.subscribes.lock().values_mut().next().unwrap(), 2);
+	let mut report = crate::stats::Report::default();
+	registry.report(&mut report, kio::clock::now());
+	assert_eq!(report.traffic[0].publisher.lag.total(), 1);
+}
+
 /// A lite-07 recovery whose proven tail forgot its lowest run still waits, after the publisher's
 /// FIN, for the groups above what it forgot, which may still land; only the part below is
 /// refused, with a retryable UNROUTABLE.
@@ -6001,6 +6044,7 @@ async fn an_idle_cancel_owes_the_group_no_parked_stream_took() {
 	let framing = lite::Framing::new(track.info(), version);
 	subscriber.subscribes.lock().get_mut(&0).unwrap().accept(
 		Accepted {
+			recovery: false,
 			producer: track.clone(),
 			framing,
 		},
@@ -6118,6 +6162,7 @@ async fn a_group_that_beats_its_track_info_waits_for_it() {
 	let framing = lite::Framing::new(track.info(), version);
 	subscriber.subscribes.lock().get_mut(&0).unwrap().accept(
 		Accepted {
+			recovery: false,
 			producer: track.clone(),
 			framing,
 		},
@@ -6180,6 +6225,7 @@ async fn a_burst_of_group_streams_opens_its_groups_in_order() {
 	let framing = lite::Framing::new(track.info(), version);
 	entry.accept(
 		Accepted {
+			recovery: false,
 			producer: track.clone(),
 			framing,
 		},
@@ -6233,6 +6279,7 @@ async fn a_failed_parked_stream_withdraws_its_group() {
 	let framing = lite::Framing::new(track.info(), version);
 	entry.accept(
 		Accepted {
+			recovery: false,
 			producer: track.clone(),
 			framing,
 		},

@@ -1832,6 +1832,7 @@ impl GroupState {
 			// The warm head's frames, then the tail run past the gap a shed left after them.
 			frames: (self.warm().len() + self.next_index.saturating_sub(self.held())) as u64,
 			groups: 1,
+			datagrams: 0,
 		}
 	}
 
@@ -1861,6 +1862,7 @@ impl GroupState {
 			bytes,
 			frames: (warm.len() + tail.len()) as u64,
 			groups: 0,
+			datagrams: 0,
 		}
 	}
 
@@ -2357,6 +2359,8 @@ pub struct Producer {
 	stats: stats::Meter,
 	/// The track's timeline at ingest, which a live group's frames sample.
 	timing: stats::Timing,
+	/// Only the live feed contributes to the lag edge shared by the track's viewers.
+	live: bool,
 }
 
 /// Shared group state without permission to write frames or finish the group.
@@ -2628,6 +2632,7 @@ impl Producer {
 			},
 			stats: stats::Meter::default(),
 			timing: stats::Timing::default(),
+			live: false,
 		}
 	}
 
@@ -2649,9 +2654,16 @@ impl Producer {
 
 	/// Sample the track's ingress `timing` with this group's frames: only a live group
 	/// does, since a fetched one arrives behind the track's clock by design.
-	pub(super) fn with_timing(mut self, timing: stats::Timing) -> Self {
+	pub(super) fn live(&mut self, timing: stats::Timing) {
+		self.live = true;
 		self.timing = timing;
-		self
+	}
+
+	/// A recovery shares the feed's cache but its frames are history.
+	#[cfg(feature = "async")]
+	pub(crate) fn historical(&mut self) {
+		self.live = false;
+		self.timing = stats::Timing::default();
 	}
 
 	/// The parent track's timescale, or `None` when it declared no timeline.
@@ -2857,8 +2869,8 @@ impl Producer {
 
 		// Ingress payload: one whole frame written. A header alone delivers no frame.
 		if declared.is_none() {
+			self.produced(timestamp, size);
 			self.stats.frames(1);
-			self.stats.bytes(size);
 			self.stats
 				.completed(&self.timing, self.handle.info.start, timestamp, size, created);
 		}
@@ -2935,13 +2947,8 @@ impl Producer {
 			.ok_or(Error::BoundsExceeded(crate::coding::BoundsExceeded))?;
 		state.admit(next_index)?;
 		let last = prev.expect("nonempty batch validated above");
-		let checked = state.check_frame(
-			&mut spans,
-			track.is_some(),
-			start,
-			self.handle.track.rescale_in(first.timestamp, start)?,
-			last,
-		)?;
+		let first_time = self.handle.track.rescale_in(first.timestamp, start)?;
+		let checked = state.check_frame(&mut spans, track.is_some(), start, first_time, last)?;
 
 		let wanted = self.handle.state.wanted();
 		let mut stored = 0;
@@ -3010,6 +3017,12 @@ impl Producer {
 			self.handle.cache.wakes().presented(latest);
 		}
 		self.stats.frames(count as u64);
+		if self.live {
+			self.handle
+				.cache
+				.produced
+				.record(self.handle.info.start, first_time, last, stored);
+		}
 		self.stats.bytes(stored);
 		Ok(())
 	}
@@ -3037,7 +3050,7 @@ impl Producer {
 	/// [`Self::create_frame`] with the moq-transport object fields a relay forwards.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn create_object(mut self, frame: frame::Header) -> Result<frame::Producer> {
-		let meter = self.chunk_meter(frame.inflated);
+		let scratch = self.handle.track.compressed() && frame.inflated.is_none();
 		// A metadata copy holds no payload, so nothing streams one into it.
 		let opened = match self.handle.alive.meta {
 			true => Err(Error::Stream(StreamError::NotSupported)),
@@ -3050,16 +3063,25 @@ impl Producer {
 				return Err(err);
 			}
 		};
-		Ok(frame::Producer::new(self, buf, info, admission).with_meter(meter))
+		Ok(frame::Producer::new(self, buf, info, admission, scratch))
 	}
 
-	/// The meter a streamed frame's chunks bump: none for a plain frame a compressed group
-	/// compresses on commit, which counts its stored slice then, as `bytes` counts payload
-	/// as stored.
-	fn chunk_meter(&self, inflated: Option<u64>) -> stats::Meter {
-		match self.handle.track.compressed() && inflated.is_none() {
-			true => stats::Meter::default(),
-			false => self.stats.clone(),
+	/// More bytes of a frame whose first chunk already recorded its timestamp.
+	pub(super) fn chunk(&self, bytes: u64) {
+		self.stats.bytes(bytes);
+		if self.live && self.timescale().is_some() {
+			self.handle.cache.produced.chunk(bytes);
+		}
+	}
+
+	/// Stored payload, in the track's scale. A batch commits in timestamp order.
+	pub(super) fn produced(&self, timestamp: Timestamp, bytes: u64) {
+		self.stats.bytes(bytes);
+		if self.live {
+			self.handle
+				.cache
+				.produced
+				.record(self.handle.info.start, timestamp, timestamp, bytes);
 		}
 	}
 
@@ -3216,7 +3238,8 @@ impl Producer {
 		let partial = state.partial.take();
 		let mut frame = frame;
 		let mut inflated = 0;
-		if partial.as_ref().is_some_and(|partial| partial.scratch) {
+		let scratch = partial.as_ref().is_some_and(|partial| partial.scratch);
+		if scratch {
 			let flate = state.flate.as_mut().expect("scratch only opens on a compressed group");
 			inflated = frame.payload.len() as u64;
 			frame.payload = flate.deflate(&frame.payload.contiguous(0)).into();
@@ -3227,7 +3250,6 @@ impl Producer {
 			state.written += size;
 			let charged = if state.content.is_none() { size } else { 0 };
 			now = state.charge.add(charged);
-			self.stats.bytes(size);
 		} else if let Some(size) = partial.as_ref().and_then(|partial| partial.inflated) {
 			// Declared when it opened.
 			inflated = size;
@@ -3268,6 +3290,10 @@ impl Producer {
 		// eviction debt and age idle content out, reusing the tick above.
 		self.handle.cache.settle(now);
 		let (timestamp, bytes, created) = arrived;
+		// Empty frames have no first chunk to publish their timestamp.
+		if scratch || bytes == 0 {
+			self.produced(timestamp, bytes);
+		}
 		self.stats
 			.completed(&self.timing, self.handle.info.start, timestamp, bytes, created);
 		Ok(())
