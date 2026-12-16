@@ -1437,6 +1437,33 @@ mod tests {
 		assert_eq!(shutdown.drained().await.forced, 1);
 	}
 
+	/// A zero final timeout leaves a peer's reconnect grace intact until shutdown.
+	#[tokio::test(start_paused = true)]
+	async fn final_shutdown_caps_a_peer_reconnect() {
+		let (producer, consumer) = lease::Producer::new(grant("a", 3000));
+		let lease = super::super::Lease::new("/room", consumer).unwrap();
+		let (client, session, lease) = connect(lease).await;
+		let (_, external) = crate::shutdown::Observer::new(Duration::from_secs(5));
+		let (finish, peers) = crate::shutdown::Observer::new(Duration::ZERO);
+		let serving = peers.with_external(&external).serve();
+		let supervising = tokio::spawn(crate::task::boxed(crate::connection::supervise(
+			session, lease, serving, None,
+		)));
+		producer.revoke(lease::Reason::Reconnect);
+		let draining = client.draining();
+		kio::wait(|waiter| draining.poll(waiter))
+			.await
+			.expect("reconnect GOAWAY");
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		assert!(!supervising.is_finished());
+		finish.start();
+		kio::clock::timeout(Duration::from_secs(1), supervising)
+			.await
+			.expect("final drain waited for reconnect grace")
+			.unwrap()
+			.unwrap();
+	}
+
 	/// The session's last credential revoked with a reconnect drains the session, as the
 	/// connection lease does, rather than closing it with no GOAWAY. A connection lease
 	/// revoked after its grant expired has already left the session and drains nothing.

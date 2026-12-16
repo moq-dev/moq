@@ -127,8 +127,8 @@ impl Drain {
 			assert_eq!(entry.closed.is_some(), self.saw(Close));
 		}
 		let accepted = !self.saw(Close);
-		assert_eq!(observer.accepted_left().now_or_never().is_some(), !accepted);
-		assert_eq!(observer.accepted_open().now_or_never().is_some(), accepted);
+		assert_eq!(observer.wait_accepted(false).now_or_never().is_some(), !accepted);
+		assert_eq!(observer.wait_accepted(true).now_or_never().is_some(), accepted);
 		assert_eq!(observer.tally().open, ids.len() + usize::from(accepted));
 		assert_eq!(
 			observer.tally().ending,

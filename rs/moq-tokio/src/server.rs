@@ -1114,13 +1114,22 @@ impl StreamListeners {
 	async fn shutdown(&mut self) {
 		// Drop sockets that were bound but never accepted, so the address frees
 		// even when `run` never started the loops.
-		let tasks = match std::mem::replace(&mut self.phase, StreamPhase::Stopped(Vec::new())) {
-			StreamPhase::Serving { tasks, .. } | StreamPhase::Stopped(tasks) => tasks,
+		let tasks = match &mut self.phase {
+			StreamPhase::Serving { tasks, .. } | StreamPhase::Stopped(tasks) => std::mem::take(tasks),
 			StreamPhase::Unbound(_) | StreamPhase::Bound(_) => Vec::new(),
 		};
-		for task in tasks {
+		// A final close can cancel close_streams mid-join. Keep every outstanding
+		// handle on the listener so that close can finish joining them.
+		self.phase = StreamPhase::Stopped(tasks);
+		let StreamPhase::Stopped(tasks) = &mut self.phase else {
+			unreachable!()
+		};
+		for task in tasks.iter() {
 			task.abort();
+		}
+		while let Some(task) = tasks.last_mut() {
 			let _ = task.await;
+			tasks.pop();
 		}
 	}
 }

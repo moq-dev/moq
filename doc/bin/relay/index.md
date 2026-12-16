@@ -94,8 +94,10 @@ relay.with_web(web).run().await?;
 - `run` drains on SIGTERM or SIGINT from the moment it serves. Before that they
   keep their default action, and still do after a startup error. To own the signals, for
   example to leave DNS before draining, call `with_signals(false)` and fire
-  `shutdown_trigger()` yourself. The drain reaches only MoQ sessions, so stop any extra listener
-  (RTMP, SRT, ...) on your own deadline.
+  `shutdown_trigger()` yourself. To keep `cluster.listen` and peer dials running
+  while public ports refuse new connections, set `Config::cluster_shutdown`
+  to a separate observer and fire its trigger when peers should drain.
+  Stop extra listeners on your own deadline.
 - To serve MoQ from your own `moq_tokio::server::Config`, set its `admission`
   from `relay.shutdown().admission()` and pass `relay.shutdown().clone()` to
   `Connection::with_shutdown`, so the drain waits for its handshakes too.
@@ -125,9 +127,10 @@ relay.with_web(web).run().await?;
   `moq_net::Client`. Pin the peer node from the identity your transport
   authenticated, start the session driver, and return the session. The link
   retries with backoff even at startup, handles GOAWAY as a peer restart,
-  and stops dialing and drains when the relay shuts down. If you manage the
-  sessions yourself, call `PeerLink::drain` at shutdown or drop the link
-  when disconnected. The relay waits for every link to leave.
+  and stops dialing and drains when `cluster_shutdown` (by default
+  `relay.shutdown()`) starts. If you manage sessions yourself, stop redialing
+  then and pass the live session to `PeerLink::drain` or drop an idle link.
+  Shutdown waits for every `PeerLink` indefinitely. Never count it with `serve()`.
 - To decide admissions yourself, leave `[auth]` empty and answer
   `relay.admissions()`; see [Authentication](/bin/relay/auth#in-process).
 - To serve WebRTC media (WHIP, WHEP) on the QUIC port, take `relay.webrtc()`:

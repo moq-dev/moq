@@ -1966,8 +1966,9 @@ impl Admitted {
 	/// the session within both the admission and SETUP roles, clearing any default
 	/// origins on the [`moq_net::Server`]. Each request is checked against the live
 	/// grant, so lease updates and in-band AUTH can widen or narrow publish and
-	/// subscribe prefixes without reconnecting. Counts the session in the relay's drain before the
-	/// SETUP reply, abandons a reply still pending at the drain's deadline, then holds
+	/// subscribe prefixes without reconnecting. Counts the session before the SETUP
+	/// reply in the external drain, or the [cluster drain](crate::Config::cluster_shutdown)
+	/// for a link grant. Abandons a reply pending at that drain's deadline, then holds
 	/// the session with [`supervise`](crate::supervise), which brings re-checks,
 	/// revocation, and the drain's GOAWAY. Pass the `registration` from
 	/// [`Registry::register`](crate::session::Registry::register) to have a push on the
@@ -2020,7 +2021,8 @@ impl std::fmt::Debug for Admitted {
 /// It counts in the relay's drain from the moment it is taken, as the relay's own
 /// dialed links do, and the drain waits for that count with no deadline: one never
 /// drained or dropped keeps [`Relay::run`](crate::Relay::run) from returning. Once
-/// [`Relay::shutdown`](crate::Relay::shutdown) starts, stop redialing the link, then
+/// the [cluster drain](crate::Config::cluster_shutdown) starts (by default,
+/// [`Relay::shutdown`](crate::Relay::shutdown)), stop redialing the link, then
 /// pass the live session to [`drain`](Self::drain), or drop the link if no session is
 /// up; a session redialed after that runs uncounted and is cut off when the relay
 /// exits. When the peer drains, [`Session::draining`](moq_net::Session::draining)
@@ -2088,7 +2090,7 @@ impl Default for PeerLinkConfig {
 }
 
 impl PeerLink {
-	/// Run this link until relay shutdown or a terminal reconnect result.
+	/// Run this link until the [cluster drain](crate::Config::cluster_shutdown) or a terminal reconnect result.
 	///
 	/// Each dial receives the link's origins, limits, stats and a stable random peer ID.
 	/// Override it with [`moq_net::Client::with_peer_node`] when the peer identity is known.
@@ -2435,9 +2437,13 @@ impl Cluster {
 	/// Fails with [`auth::Error::Forbidden`] when the grant allows neither the role
 	/// `request` asks for nor, without one, either direction.
 	pub fn scope(&self, lease: auth::Lease, request: &moq_auth::Request) -> Result<Admitted, auth::Error> {
+		let shutdown = match lease.granted().link {
+			Some(_) => &self.shared.shutdown,
+			None => self.shared.shutdown.clients(),
+		};
 		Ok(Admitted {
 			session: self.scope_session(lease, request)?,
-			shutdown: self.shared.shutdown.clone(),
+			shutdown: shutdown.clone(),
 			own_node: self.origin.node(),
 		})
 	}
@@ -3474,7 +3480,7 @@ impl Cluster {
 							};
 							let old = std::mem::replace(&mut live, *next);
 							tracing::info!("a session presenting the new token connected; draining the old one");
-							retiring.push(old.retire(dial, self.shared.shutdown.drain_timeout));
+							retiring.push(old.retire(dial, shutdown.clients().drain_timeout));
 							retry = Redial::default();
 						}
 						Ok(()) => dial.observe(next.id, &next.observation),
@@ -3532,11 +3538,11 @@ impl Cluster {
 		// A replacement that published its session before the drain decides gets a GOAWAY
 		// too; one still connecting just stops.
 		if let Renewal::Replacing(leg) = renewal {
-			retiring.push(leg.retire(dial, self.shared.shutdown.drain_timeout));
+			retiring.push(leg.retire(dial, shutdown.clients().drain_timeout));
 		}
 		// Drained like an accepted session, so the peer hears GOAWAY and moves its
 		// routes before this relay goes, rather than seeing the link drop as a crash.
-		let ((), ()) = tokio::join!(
+		tokio::join!(
 			// A first dial still running just stops, and a session published before the
 			// drain's stop decision gets the GOAWAY too.
 			async {
@@ -3544,7 +3550,8 @@ impl Cluster {
 				// The monitor may still be live until the aborted reconnect task exits.
 				dial.serving_drained(live.id);
 			},
-			async { while retiring.next().await.is_some() {} }
+			// Rotation uses the normal grace, bounded by the final shutdown deadline.
+			shutdown.until_deadline(async { while retiring.next().await.is_some() {} })
 		);
 		Ok(())
 	}
@@ -3854,6 +3861,31 @@ mod tests {
 	use super::*;
 	use crate::Config as RelayConfig;
 	use moq_net::frame::Frame;
+
+	#[tokio::test]
+	async fn scoped_sessions_drain_by_grant() {
+		let (stop, external) = crate::shutdown::Observer::new(Duration::ZERO);
+		let (finish, peers) = crate::shutdown::Observer::new(Duration::ZERO);
+		let options = Options {
+			shutdown: Some(peers.with_external(&external)),
+			..Default::default()
+		};
+		let (cluster, _driver) = Cluster::new(options).unwrap();
+		let scope = |link| {
+			let mut grant = moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
+			grant.link = link;
+			let lease = auth::Lease::new("/", moq_auth::lease::Consumer::fixed(grant)).unwrap();
+			let request = moq_auth::Request::new("embedder", moq_auth::Transport::Quic, "/");
+			cluster.scope(lease, &request).unwrap().shutdown
+		};
+		let client = scope(None);
+		let peer = scope(Some(moq_auth::Link::Peer));
+		stop.start();
+		assert!(client.deadline().is_some());
+		assert!(peer.deadline().is_none());
+		finish.start();
+		assert!(peer.deadline().is_some());
+	}
 
 	#[test]
 	fn programmatic_peers_require_named_stats() {

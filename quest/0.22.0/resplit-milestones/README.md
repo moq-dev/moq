@@ -42,7 +42,7 @@ Classify each quest by **release compatibility** first (per
      backport ports.
 3. **`0.22.x`** (patch-safe additive: no public API break and no wire change):
    - Additive features that downstream consumers wait on (`transcribe`,
-     `cluster-routing`, `embedder-slots/drain-exempt`, `relay-handoff-routes`,
+     `cluster-routing`, `relay-handoff-routes`,
      `hls-archive-vod`, `archive-dvr`, `payload-send-counter`, RTMP forward,
      archive finish/handoff, `layers`, `quic-path-return`,
      `tls-any-client-cert`, `qos`, `stats`,
@@ -83,8 +83,7 @@ Classify each quest by **release compatibility** first (per
 
 - Move quests and epics with `quest mv` so internal `/quest/...` links rewrite
   automatically. Keep epics intact in the milestone their outcome needs (unless
-  an epic cleanly splits into a patch-safe part and a breaking part, as with
-  `embedder-slots/drain-exempt` vs `cid-generator` and `external-sockets`).
+  an epic cleanly splits into a patch-safe part and a breaking part).
 - **Prerequisite clamping:** `quest check` rejects any `Required` link pointing
   to a later milestone (`0 < 0.22.0 < 0.22.x < 0.23 < 0.24 < m3..m5 < parked`).
   Every moved quest must land no earlier than its latest `Required`

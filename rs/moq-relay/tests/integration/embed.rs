@@ -529,7 +529,11 @@ fn embedded_cli_merges_only_relay_settings() {
 		std::ffi::OsStr::new("9"),
 	])
 	.expect("parse embedding CLI");
+	let (_, observer) = moq_relay::shutdown::Observer::new(TIMEOUT);
+	parsed.relay.cluster_shutdown = Some(observer);
 	parsed.relay.merge(&cli).unwrap();
+	assert_eq!(parsed.relay.cluster_shutdown.as_ref().unwrap().drain_timeout, TIMEOUT);
+	assert!(!toml::to_string(&parsed.relay).unwrap().contains("cluster_shutdown"));
 	assert_eq!(parsed.worker_name.as_deref(), Some("recorder"));
 	assert_eq!(parsed.relay.cluster.max_hops, Some(9));
 	assert_eq!(parsed.relay.source("cluster.max_hops"), Some("--cluster-max-hops"));
@@ -633,4 +637,183 @@ async fn peer_handles_forward_and_withdraw_an_embedded_broadcast() {
 	.await
 	.expect("peer did not forward or withdraw the broadcast");
 	stop(trigger, running).await;
+}
+
+/// A peer can still receive a new announcement from a peer connected before the cutoff.
+#[tokio::test]
+async fn cluster_listener_outlives_external_drain() {
+	use futures::FutureExt;
+	use moq_relay::shutdown::Observer;
+
+	kio::clock::host_time();
+	moq_tokio::crypto::install_default();
+	let dir = tempfile::tempdir().unwrap();
+	let (root, cert, key) = crate::signed_client(dir.path());
+	let (server_cert, server_key) = certificate(dir.path());
+	let (finish, peers) = Observer::new(Duration::ZERO);
+	let mut config = Config::default();
+	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.listen.tls.generate = vec!["localhost".into()];
+	config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.web.http.listen = Some("127.0.0.1:0".parse().unwrap());
+	config.cluster.listen.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.cluster.listen.cert = vec![server_cert];
+	config.cluster.listen.key = vec![server_key];
+	config.cluster.listen.root = vec![root];
+	config.drain_timeout = Some(Duration::ZERO.into());
+	config.cluster_shutdown = Some(peers.clone());
+	let mut relay = Relay::load(config).await.unwrap().with_signals(false);
+	let mut admissions = relay.admissions().unwrap();
+	tokio::spawn(async move {
+		while let Some(admission) = admissions.next().await {
+			let mut grant = moq_auth::Grant::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
+			grant.link = admission.request.tls.is_some().then_some(moq_auth::Link::Peer);
+			admission.grant(moq_auth::lease::Consumer::fixed(grant));
+		}
+	});
+	let public = relay.quic_addr().unwrap();
+	let tcp = relay.tcp_addr().unwrap();
+	let http = relay.web_addrs().http.unwrap();
+	let internal = relay.cluster_addr().unwrap();
+	#[cfg(target_os = "linux")]
+	let sockets = bound(socket2::Type::DGRAM, internal.port());
+	let trigger = relay.shutdown_trigger().clone();
+	let external = relay.shutdown().clone();
+	let ready = relay.ready();
+	let running = tokio::spawn(relay.run());
+	ready.wait().await.unwrap();
+
+	let mut peer_config = moq_tokio::connect::Config::default();
+	peer_config.tls.insecure = Some(true);
+	peer_config.tls.cert = Some(cert);
+	peer_config.tls.key = Some(key);
+	let peer = peer_config.init(Default::default()).unwrap().with_reconnect(false);
+	let url = format!("moql://{internal}/").parse::<url::Url>().unwrap();
+	let published = moq_tokio::origin::spawn();
+	let first = peer
+		.clone()
+		.with_publisher(published.consume())
+		.connect(url.clone())
+		.await
+		.unwrap();
+	let goaway = first.draining().unwrap();
+	assert_eq!(external.tally().open, 0, "peer counted against the external cutoff");
+
+	trigger.start();
+	assert!(external.admission().enter().is_none(), "external admission stayed open");
+	assert!(
+		client()
+			.connect(format!("moql://{public}/").parse::<url::Url>().unwrap())
+			.await
+			.is_err()
+	);
+	external.drained().await;
+	assert!(tokio::net::TcpStream::connect(tcp).await.is_err());
+	assert!(tokio::net::TcpStream::connect(http).await.is_err());
+	assert!(!running.is_finished());
+	assert!(kio::wait(|waiter| goaway.poll(waiter)).now_or_never().is_none());
+
+	let received = moq_tokio::origin::spawn();
+	let late = peer.with_subscriber(received.clone()).connect(url).await.unwrap();
+	let _route = published.route("live", Default::default()).unwrap();
+	received
+		.consume()
+		.follow("live", None)
+		.unwrap()
+		.available()
+		.await
+		.unwrap()
+		.expect("announcement crossed both peers");
+	assert_eq!(peers.tally().open, 2);
+
+	finish.start();
+	running.await.unwrap().unwrap();
+	assert_eq!(peers.tally().open, 0);
+	#[cfg(target_os = "linux")]
+	assert!(!sockets.is_empty() && sockets.is_disjoint(&open_sockets()));
+	let _ = first.closed().await;
+	let _ = late.closed().await;
+}
+
+/// Only the manual clock can cut the legacy client. The relay must still
+/// forward to the peer it dialed and be able to start another dial afterwards.
+#[tokio::test]
+async fn dialed_peer_outlives_external_drain() {
+	use futures::FutureExt;
+	use moq_relay::{cluster::Peer, shutdown::Observer};
+
+	let clock = crate::manual();
+	let window = Duration::from_secs(1);
+	let (finish, peers) = Observer::new(Duration::ZERO);
+	let mut config = Config::default();
+	public_auth(&mut config);
+	config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	config.drain_timeout = Some(window.into());
+	config.cluster_shutdown = Some(peers.clone());
+	let relay = Relay::load(config).await.unwrap().with_signals(false);
+	let tcp = relay.tcp_addr().unwrap();
+	let trigger = relay.shutdown_trigger().clone();
+	let mut external = relay.shutdown().clone();
+	let cluster = relay.cluster().clone();
+	let mut listen = moq_tokio::listen::Config::default();
+	listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
+	let mut server = listen.init(Default::default()).unwrap().listen().await.unwrap();
+	let peer = Peer::new(format!("tcp://{}/", server.tcp_local_addr().unwrap()));
+	let dial = cluster.connect(peer.clone()).unwrap();
+	let running = tokio::spawn(relay.run());
+	let received = moq_tokio::origin::spawn();
+	let session = server
+		.accept()
+		.await
+		.unwrap()
+		.with_subscriber(received.clone())
+		.ok()
+		.await
+		.unwrap();
+
+	// Lite-03 has neither GOAWAY nor an acceptance message. Wait on the
+	// relay's own tally with the clock frozen.
+	let mut legacy = moq_tokio::connect::Config::default();
+	legacy.version = vec!["moq-lite-03".parse().unwrap()];
+	let _straggler = legacy
+		.init(Default::default())
+		.unwrap()
+		.with_reconnect(false)
+		.connect(format!("tcp://{tcp}/").parse::<url::Url>().unwrap());
+	assert_eq!(external.changed().await.open, 1);
+	trigger.start();
+	assert!(external.drained().now_or_never().is_none());
+	assert!(external.admission().enter().is_none());
+	clock.advance(window).unwrap();
+	let summary = external.drained().await;
+	assert_eq!((summary.forced, summary.elapsed), (1, window));
+	assert_eq!(peers.tally().open, 1);
+	assert!(
+		kio::wait(|waiter| session.draining().poll(waiter))
+			.now_or_never()
+			.is_none()
+	);
+	let _broadcast = cluster.origin.route("live", Default::default()).unwrap();
+	received
+		.consume()
+		.follow("live", None)
+		.unwrap()
+		.available()
+		.await
+		.unwrap()
+		.expect("dial remained usable");
+	drop(dial);
+	session.closed().await;
+	let _new = cluster.connect(peer).unwrap();
+	let new = server
+		.accept()
+		.await
+		.unwrap()
+		.with_subscriber(received)
+		.ok()
+		.await
+		.unwrap();
+	finish.start();
+	running.await.unwrap().unwrap();
+	new.closed().await;
 }

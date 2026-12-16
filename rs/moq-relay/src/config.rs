@@ -129,6 +129,24 @@ pub struct Config {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub drain_timeout: Option<moq_tokio::cli::Duration>,
 
+	/// Separate final drain for the dedicated cluster listener and dialed peer links.
+	///
+	/// By default peers drain with every other session. To keep them serving,
+	/// create a [trigger and observer](crate::shutdown::Observer::new) and set
+	/// this observer before [loading the relay](crate::Relay::load). Starting
+	/// [the relay drain](crate::Relay::shutdown_trigger) then refuses new external
+	/// connections immediately. After the external sessions drain, the relay
+	/// continues serving peers until you start the final trigger. Starting the
+	/// final trigger first starts both drains. Keep the trigger until you fire it,
+	/// even after a shutdown signal or socket handoff.
+	///
+	/// Peers on public ports still drain with clients. Closing the web listeners
+	/// also ends the RTMP incoming stream. The final timeout bounds peer shutdown
+	/// only. Lease reconnects and token rotation still use `drain_timeout`.
+	#[usage(skip)]
+	#[serde(skip)]
+	pub cluster_shutdown: Option<crate::shutdown::Observer>,
+
 	/// If provided, load the configuration from this file.
 	#[serde(default)]
 	#[usage(value_hint = usage_rs::ValueHint::FilePath, extensions("toml"))]
@@ -396,6 +414,7 @@ impl Config {
 
 /// The settings only an embedder can set, which no file or flag spells.
 struct Programmatic {
+	cluster_shutdown: Option<crate::shutdown::Observer>,
 	listen_provider: Option<moq_tokio::crypto::Provider>,
 	connect_provider: Option<moq_tokio::crypto::Provider>,
 	https_provider: Option<moq_tokio::crypto::Provider>,
@@ -421,6 +440,7 @@ impl Programmatic {
 	fn of(config: &Config) -> Self {
 		let tls = &config.listen.tls;
 		Self {
+			cluster_shutdown: config.cluster_shutdown.clone(),
 			listen_provider: config.listen.tls.provider.clone(),
 			connect_provider: config.connect.tls.provider.clone(),
 			https_provider: config.web.https.provider.clone(),
@@ -446,6 +466,7 @@ impl Programmatic {
 	}
 
 	fn restore(self, config: &mut Config) {
+		config.cluster_shutdown = self.cluster_shutdown;
 		config.listen.tls.provider = self.listen_provider;
 		config.connect.tls.provider = self.connect_provider;
 		config.web.https.provider = self.https_provider;
