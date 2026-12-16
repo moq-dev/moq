@@ -142,10 +142,11 @@
 //! With [`Config::tracks`] on, each [`Session`] also keeps, for itself alone, the
 //! tracks it serves its peer, stream and datagram alike, and each one's egress
 //! ([`Session::tracks`], [`Session::track`]). These never enter a [`Registry`]
-//! readout, so published stats gain no per-track rows. Off (the default), a session
-//! keeps no per-track state at all.
+//! readout. Independently, [`Config::track_activity`] lets [`Registry::report`] show
+//! how long each track has had readers across all sessions. Neither option adds
+//! demand or publishes per-track rows in `moq-stats`. Both are off by default.
 //!
-//! Counters are strictly monotonic (only `fetch_add`); a counter going
+//! Counters are cumulative. A counter going
 //! backwards across reads means the underlying entry was garbage collected
 //! (see [`Registry::report`]) and re-created. Downstream consumers should
 //! treat decreases as a fresh segment, summing across resets when computing
@@ -201,6 +202,7 @@ use std::{
 		Arc, Mutex, MutexGuard, PoisonError, Weak,
 		atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence},
 	},
+	time::Duration,
 };
 
 use kio::Lock;
@@ -1102,9 +1104,8 @@ impl Snapshot {
 	}
 }
 
-/// The per-broadcast detail [`Registry::report`] fills: one traffic entry per
-/// `(broadcast, tier)` and one session entry per `(tier, root, label)`. Entries are
-/// unordered. Reuse one across drains to keep its capacity.
+/// The detail [`Registry::report`] fills. Entries are unordered. Reuse one across drains
+/// to keep its capacity.
 #[derive(Debug, Default, Clone)]
 #[non_exhaustive]
 pub struct Report {
@@ -1112,6 +1113,36 @@ pub struct Report {
 	pub traffic: Vec<TrafficEntry>,
 	/// Per-`(tier, root, label)` connected-session presence.
 	pub sessions: Vec<SessionEntry>,
+	/// Per-track egress activity, when enabled by [`Config::track_activity`].
+	pub track_activity: Vec<TrackActivityEntry>,
+}
+
+/// Live subscriptions to one track across all sessions and tiers on this node.
+/// Counts stream subscriptions and demand-adding datagram readers once the publisher
+/// accepts the track. Pending or rejected requests never reserve a slot.
+/// [`Self::active_subscriptions`] is zero while the track is idle.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct TrackActivityEntry {
+	/// The absolute broadcast path.
+	pub path: Path,
+	/// The track name within the broadcast.
+	pub name: Arc<str>,
+	/// Cumulative subscriptions opened.
+	pub subscriptions_started: u64,
+	/// Cumulative subscriptions dropped.
+	pub subscriptions_ended: u64,
+	/// Time with at least one open subscription, counting overlapping readers once.
+	pub active_duration: Duration,
+	/// Final readout before the registry retires the broadcast and all its track rows.
+	pub closed: bool,
+}
+
+impl TrackActivityEntry {
+	/// Subscriptions currently open on this track.
+	pub fn active_subscriptions(&self) -> u64 {
+		self.subscriptions_started.saturating_sub(self.subscriptions_ended)
+	}
 }
 
 /// One `(broadcast, tier)` row of a [`Report`].
@@ -1230,8 +1261,13 @@ pub struct Config {
 	pub exclude_rooted: Prefixes,
 	/// Whether each [`Session`] keeps the tracks it serves its peer apart, for
 	/// [`Session::tracks`] and [`Session::track`]. Off (the default), sessions keep no
-	/// per-track state and count only their broadcasts and totals.
+	/// per-track traffic counters. Independent of [`Self::track_activity`].
 	pub tracks: bool,
+	/// Maximum distinct track names per broadcast in [`Report::track_activity`].
+	/// Zero (the default) disables collection. The first names subscribed to keep
+	/// their slots until the broadcast retires, even while idle. Further names
+	/// still count toward broadcast traffic. Ignored by [`Registry::aggregate`].
+	pub track_activity: usize,
 	excluded_egress: Vec<(Prefix, Tier, ExcludedEgress)>,
 }
 
@@ -1272,6 +1308,12 @@ impl Config {
 	/// Keep each session's egress tracks apart. See [`Self::tracks`].
 	pub fn with_tracks(mut self, tracks: bool) -> Self {
 		self.tracks = tracks;
+		self
+	}
+
+	/// Record activity for up to this many tracks per broadcast. See [`Self::track_activity`].
+	pub fn with_track_activity(mut self, limit: usize) -> Self {
+		self.track_activity = limit;
 		self
 	}
 }
@@ -1328,12 +1370,19 @@ type SessionKey = (Path, Path);
 /// never touches this map.
 struct BroadcastEntry {
 	tiers: Mutex<HashMap<Tier, Arc<TierCounters>>>,
+	activity: Option<Arc<TrackActivity>>,
 }
 
 impl BroadcastEntry {
-	fn new() -> Self {
+	fn new(limit: usize) -> Self {
 		Self {
 			tiers: Mutex::new(HashMap::new()),
+			activity: (limit > 0).then(|| {
+				Arc::new(TrackActivity {
+					limit,
+					tracks: Mutex::default(),
+				})
+			}),
 		}
 	}
 
@@ -1343,8 +1392,50 @@ impl BroadcastEntry {
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner)
 			.entry(tier.clone())
-			.or_default()
+			.or_insert_with(|| {
+				Arc::new(TierCounters {
+					activity: self.activity.clone(),
+					..Default::default()
+				})
+			})
 			.clone()
+	}
+}
+
+/// All tiers share one cap and one set of activity windows. Only subscription edges
+/// and reports take this lock, never payload delivery.
+struct TrackActivity {
+	limit: usize,
+	tracks: Mutex<HashMap<Arc<str>, ActiveTime>>,
+}
+
+#[derive(Default)]
+struct ActiveTime {
+	started: u64,
+	ended: u64,
+	elapsed: Duration,
+	since: Option<Instant>,
+}
+
+impl ActiveTime {
+	fn open(&mut self) {
+		self.since.get_or_insert_with(Instant::now);
+		self.started += 1;
+	}
+
+	fn close(&mut self) {
+		self.ended += 1;
+		if self.started == self.ended {
+			self.elapsed = self.duration(Instant::now());
+			self.since = None;
+		}
+	}
+
+	fn duration(&self, now: Instant) -> Duration {
+		self.elapsed
+			+ self
+				.since
+				.map_or(Duration::ZERO, |since| now.saturating_duration_since(since))
 	}
 }
 
@@ -1355,6 +1446,7 @@ impl BroadcastEntry {
 struct TierCounters {
 	publisher: Counters,
 	subscriber: Counters,
+	activity: Option<Arc<TrackActivity>>,
 }
 
 impl Registry {
@@ -1476,7 +1568,7 @@ impl Registry {
 			.entries
 			.lock()
 			.entry(path)
-			.or_insert_with(|| Arc::new(BroadcastEntry::new()))
+			.or_insert_with(|| Arc::new(BroadcastEntry::new(self.config.track_activity)))
 			.clone();
 		Some(entry.tier(tier))
 	}
@@ -1568,17 +1660,19 @@ impl Registry {
 	/// Clears `report`, keeping its capacity so a caller draining on an
 	/// interval reuses one report instead of allocating per drain, then fills
 	/// every `(broadcast, tier)` traffic readout and every `(tier, root, label)`
-	/// session gauge. Entries no guard references anymore are dropped after
+	/// session gauge. Enabled track activity rows close with their broadcast.
+	/// Entries no guard references anymore are dropped after
 	/// their final readout, which is marked `closed`, so a publisher draining on
 	/// an interval sees the closing readout exactly once. A pruned path that
 	/// sees traffic again restarts from zero; see the module docs on counter
 	/// resets. Leaves the report empty for disabled and aggregate registries.
 	///
 	/// `now` is the drain's time, usually [`Instant::now`], which dates each
-	/// session's activity window.
+	/// session's activity window and includes open track activity up to that instant.
 	pub fn report(&self, report: &mut Report, now: Instant) {
 		report.traffic.clear();
 		report.sessions.clear();
+		report.track_activity.clear();
 		let Some(shared) = self.full() else { return };
 		self.collect_wire();
 		let mut retired = shared.retired.lock();
@@ -1611,7 +1705,21 @@ impl Registry {
 				}
 				!closed
 			});
-			!free || !tiers.is_empty()
+			let closed = free && tiers.is_empty();
+			if let Some(activity) = &entry.activity {
+				let tracks = activity.tracks.lock().unwrap_or_else(PoisonError::into_inner);
+				report
+					.track_activity
+					.extend(tracks.iter().map(|(name, windows)| TrackActivityEntry {
+						path: path.clone(),
+						name: name.clone(),
+						subscriptions_started: windows.started,
+						subscriptions_ended: windows.ended,
+						active_duration: windows.duration(now),
+						closed,
+					}));
+			}
+			!closed
 		});
 
 		shared.sessions.lock().retain(|tier, labels| {
@@ -2425,6 +2533,7 @@ impl Session {
 				resolved: Mutex::new(resolved),
 				arrivals: matches!(side, Side::Subscriber).then(Arrivals::default),
 				track: None,
+				activity_name: None,
 			})),
 			side,
 			path,
@@ -3025,6 +3134,8 @@ struct Tagged {
 	arrivals: Option<Arrivals>,
 	/// The track this scope carries across tier changes, if tracked separately.
 	track: Option<Arc<Account>>,
+	/// A lookup reserves no registry slot. Only a live reader can claim one.
+	activity_name: Option<Arc<str>>,
 }
 
 /// A [`Scope`]'s counters and the session tier generation they belong to.
@@ -3043,6 +3154,7 @@ impl Clone for Scope {
 					resolved: Mutex::new(tagged.resolved.lock().unwrap_or_else(PoisonError::into_inner).clone()),
 					arrivals: tagged.arrivals.clone(),
 					track: tagged.track.clone(),
+					activity_name: tagged.activity_name.clone(),
 				})
 			}),
 			side: self.side,
@@ -3098,39 +3210,27 @@ impl Scope {
 		Some(resolved)
 	}
 
-	/// This scope narrowed to the track `name`, so an egress session also counts the track's
-	/// subscriptions and payload apart. Unchanged on the ingress side, when untracked, or
-	/// unless [`Config::tracks`] asked to keep tracks apart.
+	/// Narrow an egress scope for per-session traffic or registry activity.
 	pub(crate) fn track(&self, name: &str) -> Scope {
-		let (Some(inner), Some(tagged), Side::Publisher) = (&self.session.inner, &self.tagged, self.side) else {
-			return self.clone();
+		let mut scope = self.clone();
+		let (Some(inner), Some(tagged), Side::Publisher) = (&scope.session.inner, &mut scope.tagged, scope.side) else {
+			return scope;
 		};
-		let Some(tracks) = &inner.tracks else {
-			return self.clone();
+		// A retag never changes exclusions or the broadcast's activity map.
+		let resolved = tagged.resolved.get_mut().unwrap_or_else(PoisonError::into_inner);
+		let Some(Target::Report { counters, .. }) = resolved.target.as_deref() else {
+			return scope;
 		};
-		// One lock for both the clone and the exclusion check, which a retag never changes.
-		let mut resolved = self.resolved().expect("tagged").clone();
-		let track = if let Some(Target::Report { counters, .. }) = resolved.target.as_deref() {
+		tagged.activity_name = counters.activity.as_ref().map(|_| name.into());
+		if let Some(tracks) = &inner.tracks {
 			let account = inner.carry(tracks, &self.path, name);
 			resolved.target = Some(Arc::new(Target::Report {
 				counters: counters.clone(),
 				account: Some(account.clone()),
 			}));
-			Some(account)
-		} else {
-			None
-		};
-		Scope {
-			session: self.session.clone(),
-			tagged: Some(Box::new(Tagged {
-				resolved: Mutex::new(resolved),
-				arrivals: tagged.arrivals.clone(),
-				track,
-			})),
-			side: self.side,
-			path: self.path.clone(),
-			billed: self.billed,
+			tagged.track = Some(account);
 		}
+		scope
 	}
 
 	/// The egress track [`Self::track`] narrowed this scope to.
@@ -3138,11 +3238,22 @@ impl Scope {
 		self.tagged.as_ref()?.track.as_ref()
 	}
 
-	/// A guard counting one datagram reader that adds demand among the open subscriptions of
-	/// the track this scope was narrowed to. Datagram readers count toward no [`Traffic`]
-	/// subscription or viewer, so nothing else changes.
+	/// Count a demand-adding reader in per-session traffic, even while awaiting a publisher.
 	pub(crate) fn read_datagrams(&self) -> Reading {
 		Reading::open(self.carried())
+	}
+
+	fn activity_name(&self) -> Option<&Arc<str>> {
+		self.tagged.as_ref()?.activity_name.as_ref()
+	}
+
+	/// A datagram reader can join before the publisher accepts the track.
+	pub(crate) fn datagram_activity(&self) -> Option<DatagramActivity> {
+		let name = self.activity_name()?;
+		Some(DatagramActivity {
+			name: name.clone(),
+			counters: self.counters()?,
+		})
 	}
 
 	/// A payload [`Meter`] for a group/frame derived from this scope.
@@ -3188,9 +3299,14 @@ impl Scope {
 				viewer = Some((self.session.clone(), self.path.clone()));
 			}
 		}
+		let activity = self
+			.activity_name()
+			.filter(|name| counters.as_ref().is_some_and(|c| c.open_track(name)))
+			.cloned();
 		Subscription {
 			counters,
 			viewer,
+			activity,
 			_track: Reading::open(self.carried()),
 		}
 	}
@@ -3246,6 +3362,8 @@ pub(crate) struct Subscription {
 	/// `Some((session, path))` on the egress side, to release the viewer refcount. With
 	/// `counters`, it also tells the side: only an egress subscription opens a viewer.
 	viewer: Option<(Session, Path)>,
+	/// Name of the registry window this subscription opened.
+	activity: Option<Arc<str>>,
 	/// Counts this among its egress track's open subscriptions.
 	_track: Reading,
 }
@@ -3260,11 +3378,52 @@ impl Drop for Subscription {
 			None => Side::Subscriber,
 		};
 		if let Some(counters) = &self.counters {
+			if let Some(name) = &self.activity {
+				counters.close_track(name);
+			}
 			// Release pairs with the readout's Acquire load of `subscriptions_ended`.
 			side.counters(counters)
 				.subscriptions_ended
 				.fetch_add(1, Ordering::Release);
 		}
+	}
+}
+
+/// Holds the tier until the reader leaves, even if its session changes tier.
+pub(crate) struct DatagramActivity {
+	counters: Arc<TierCounters>,
+	name: Arc<str>,
+}
+
+impl DatagramActivity {
+	pub(crate) fn open(&self) -> bool {
+		self.counters.open_track(&self.name)
+	}
+
+	pub(crate) fn close(self) {
+		self.counters.close_track(&self.name);
+	}
+}
+
+impl TierCounters {
+	/// Claim a slot only once the publisher has answered this track.
+	fn open_track(&self, name: &Arc<str>) -> bool {
+		let Some(activity) = &self.activity else { return false };
+		let mut tracks = activity.tracks.lock().unwrap_or_else(PoisonError::into_inner);
+		if tracks.len() < activity.limit {
+			tracks.entry(name.clone()).or_default().open();
+		} else if let Some(windows) = tracks.get_mut(name) {
+			windows.open();
+		} else {
+			return false;
+		}
+		true
+	}
+
+	fn close_track(&self, name: &str) {
+		let activity = self.activity.as_ref().expect("tracked reader");
+		let mut tracks = activity.tracks.lock().unwrap_or_else(PoisonError::into_inner);
+		tracks.get_mut(name).expect("held until broadcast retirement").close();
 	}
 }
 

@@ -1300,9 +1300,9 @@ impl Consumer {
 		if let Some(source) = &state.datagram_source {
 			let source = source.clone().ok_or(Error::Stream(crate::StreamError::Unroutable))?;
 			drop(state);
-			return Ok(source
-				.datagrams_inner(name, counted)?
-				.with_stats(self.stats.track(name)));
+			// Join under the serving scope. Even a short-lived source reader would
+			// leave a cumulative activity row there.
+			return source.with_stats(self.stats.clone()).datagrams_inner(name, counted);
 		}
 		if let Some(live) = state.datagrams.get(name)
 			&& let Some(consumer) = live.try_consume(self.stats.track(name), counted)
@@ -1337,7 +1337,7 @@ impl Consumer {
 		if let Some(source) = &state.datagram_source {
 			let source = source.clone()?;
 			drop(state);
-			return Some(source.datagrams_live(name)?.with_stats(self.stats.track(name)));
+			return source.with_stats(self.stats.clone()).datagrams_live(name);
 		}
 		state.datagrams.get(name)?.observe(self.stats.track(name))
 	}
